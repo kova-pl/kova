@@ -27,6 +27,9 @@ struct FnSymbol {
     bool is_pub = true;
     std::string defining_pkg;
     Span span{};
+    bool is_pure = false;
+    bool is_no_alloc = false;
+    bool may_suspend = false;
 };
 
 class SymbolTable {

@@ -73,6 +73,9 @@ private:
     SemTypeId current_fn_ret_ = kInvalidType;
     bool in_pure_fn_ = false;
     bool in_defer_ = false;
+    bool in_no_alloc_fn_ = false;
+    bool in_may_suspend_fn_ = false;
+    std::string current_fn_name_;
     std::string current_mono_fn_;
     std::string current_pkg_;
     std::unordered_map<std::string, SemTypeId> active_type_subst_;
@@ -85,6 +88,7 @@ private:
     std::unordered_map<std::string, std::vector<const ImplDecl*>> generic_impls_;
     std::unordered_map<std::string, std::unordered_map<std::string, const FnDecl*>> impl_methods_;
     std::unordered_map<std::string, std::unordered_set<std::string>> trait_impls_;
+    std::unordered_map<std::string, std::string> trait_defining_pkg_;
     std::unordered_map<std::string, SemTypeId> mono_struct_cache_;
     std::unordered_map<std::string, size_t> mono_fn_cache_;
     // Map mangled struct name -> (template name, concrete type args) for generic impl method instantiation

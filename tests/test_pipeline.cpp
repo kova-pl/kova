@@ -163,6 +163,48 @@ void test_multifile_arena_app_llvm() {
 
 }  // namespace
 
+void test_issue6_traits_effects_and_domain_scope() {
+    keel::AstContext ast;
+    keel::DiagEngine diag;
+    keel::FileAst merged;
+    auto parse_into = [&](const std::string& pkg, const std::string& code) {
+        keel::SourceFile src(pkg + ".keel", code);
+        keel::Lexer lex(src, diag);
+        auto toks = lex.tokenize();
+        keel::Parser parser(src, toks, ast, diag);
+        auto f = parser.parse_file();
+        for (auto d : f.decls) {
+            ast.decls.get(d.index).package_name = pkg;
+            merged.decls.push_back(d);
+        }
+    };
+    parse_into("pkg.tr", "pub trait Show { fn show(self) void }\n");
+    parse_into("pkg.ty", "pub struct Boxed { x: i64 }\n");
+    parse_into("pkg.third",
+        "impl Show for Boxed { fn show(self) void {} }\n"
+        "impl Show for Boxed { fn show(self) void {} }\n"
+        "@may_suspend fn net_call() void {}\n"
+        "@no_alloc fn fast_path() void { let _b = new Boxed { x: 1 } }\n"
+        "fn biz() void { net_call(); with (io: 1) {} }\n");
+
+    keel::sema::Checker checker(ast, diag);
+    (void)checker.check(merged);
+
+    bool e217 = false, e218 = false, e219 = false, e220 = false, e221 = false;
+    for (const auto& d : diag.diagnostics()) {
+        if (d.code == "E0217") e217 = true;
+        if (d.code == "E0218") e218 = true;
+        if (d.code == "E0219") e219 = true;
+        if (d.code == "E0220") e220 = true;
+        if (d.code == "E0221") e221 = true;
+    }
+    check(e217, "expected E0217 (orphan rule)");
+    check(e218, "expected E0218 (overlapping impl)");
+    check(e219, "expected E0219 (@no_alloc violation)");
+    check(e220, "expected E0220 (@may_suspend violation)");
+    check(e221, "expected E0221 (DomainScope root-only slot in non-main)");
+}
+
 void test_issue20_manifest_and_default_dag() {
     uint64_t fp = keel::build::generate_fingerprint("order_gw");
     check(keel::build::verify_fingerprint("order_gw", fp), "generated 64-bit fingerprint must verify");
@@ -359,6 +401,7 @@ int main() {
     test_issue4_visibility_and_bmeta();
     test_issue5_value_view_move_defer_placement();
     test_issue20_manifest_and_default_dag();
+    test_issue6_traits_effects_and_domain_scope();
     test_sema_rejects_unhandled_result_and_immutable_assign();
     test_sema_rejects_move_pure_and_trait_bounds();
     test_hello_world_llvm();

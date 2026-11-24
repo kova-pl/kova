@@ -324,6 +324,8 @@ void Checker::collect_decls(const FileAst& file) {
             }
             SemTypeId tid = res_.types.add(SemType{std::move(es)});
             res_.symbols.define_type(e->name, tid);
+        } else if (auto* tr = std::get_if<TraitDecl>(&d.kind)) {
+            trait_defining_pkg_[tr->name] = d.package_name;
         } else if (auto* fn = std::get_if<FnDecl>(&d.kind)) {
             if (!fn->type_params.empty()) {
                 generic_fns_[fn->name] = fn;
@@ -360,6 +362,11 @@ void Checker::collect_decls(const FileAst& file) {
             sym.is_pub = fn->is_pub;
             sym.defining_pkg = d.package_name;
             sym.span = d.span;
+            for (const auto& a : fn->annotations) {
+                if (a.name == "pure") sym.is_pure = true;
+                if (a.name == "no_alloc") sym.is_no_alloc = true;
+                if (a.name == "may_suspend") sym.may_suspend = true;
+            }
             for (const auto& p : fn->params) {
                 sym.param_names.push_back(p.name);
                 sym.param_types.push_back(resolve_type(p.type));
@@ -381,7 +388,25 @@ void Checker::collect_decls(const FileAst& file) {
             if (imp->trait_type.valid()) {
                 if (auto* tn = std::get_if<NamedType>(&ast_.types.get(imp->trait_type.index).kind)) {
                     if (!tn->path.empty()) {
-                        trait_impls_[tn->path.back()].insert(type_name);
+                        const std::string& tr_name = tn->path.back();
+                        if (trait_impls_[tr_name].contains(type_name)) {
+                            diag_.error("E0218", d.span,
+                                        "overlapping `impl " + tr_name + " for " + type_name + "`");
+                        }
+                        if (!d.package_name.empty()) {
+                            std::string tr_pkg = trait_defining_pkg_.contains(tr_name) ? trait_defining_pkg_[tr_name] : "";
+                            std::string ty_pkg;
+                            if (target < res_.types.size()) {
+                                if (auto* st = std::get_if<StructTypeSem>(&res_.types.get(target).kind)) ty_pkg = st->defining_pkg;
+                            }
+                            if (!tr_pkg.empty() && !ty_pkg.empty() &&
+                                d.package_name != tr_pkg && d.package_name != ty_pkg) {
+                                diag_.error("E0217", d.span,
+                                            "orphan rule violation: cannot `impl " + tr_name + " for " + type_name +
+                                                "` in package `" + d.package_name + "`");
+                            }
+                        }
+                        trait_impls_[tr_name].insert(type_name);
                     }
                 }
             }
@@ -468,8 +493,13 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     const auto* sym = res_.symbols.lookup_fn(lookup_name);
     current_fn_ret_ = sym ? sym->ret_type : res_.types.void_type();
     current_mono_fn_ = mangled_name;
+    current_fn_name_ = fn.name;
     in_pure_fn_ = std::any_of(fn.annotations.begin(), fn.annotations.end(),
                               [](const Annotation& a) { return a.name == "pure"; });
+    in_no_alloc_fn_ = std::any_of(fn.annotations.begin(), fn.annotations.end(),
+                                  [](const Annotation& a) { return a.name == "no_alloc"; });
+    in_may_suspend_fn_ = std::any_of(fn.annotations.begin(), fn.annotations.end(),
+                                     [](const Annotation& a) { return a.name == "may_suspend"; });
     moved_vars_.clear();
 
     res_.symbols.push_scope();
@@ -695,6 +725,9 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 return res_.types.unknown_type();
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
                 if (e.op == TokenKind::KwNew) {
+                    if (in_no_alloc_fn_) {
+                        diag_.error("E0219", node.span, "`@no_alloc` function cannot allocate with `new`");
+                    }
                     SemTypeId inner = check_expr(e.operand);
                     if (inner < res_.types.size()) {
                         if (auto* st = std::get_if<StructTypeSem>(&res_.types.get(inner).kind); st && st->is_view) {
@@ -779,7 +812,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 }
                 SemTypeId lt = check_expr(e.lhs);
                 SemTypeId rt = check_expr(e.rhs, lt);
-                if (e.op == TokenKind::PlusPlus) return res_.types.string_type();
+                if (e.op == TokenKind::PlusPlus) { if (in_no_alloc_fn_) diag_.error("E0219", node.span, "`@no_alloc` function cannot concatenate strings"); return res_.types.string_type(); }
                 switch (e.op) {
                     case TokenKind::EqEq:
                     case TokenKind::BangEq:
@@ -939,6 +972,12 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             return sym ? sym->ret_type : res_.types.void_type();
                         }
                         if (const auto* fn = res_.symbols.lookup_fn(name)) {
+                            if (fn->may_suspend && !in_may_suspend_fn_) {
+                                diag_.error("E0220", node.span,
+                                            "cannot call `@may_suspend` function `" + name +
+                                                "` from non-suspending function `" + current_fn_name_ + "`",
+                                            "annotate `" + current_fn_name_ + "` with `@may_suspend`");
+                            }
                             if (!fn->is_builtin && !fn->is_pub && !fn->defining_pkg.empty() &&
                                 !current_pkg_.empty() && fn->defining_pkg != current_pkg_) {
                                 diag_.error("E0211", node.span,
@@ -1099,7 +1138,13 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 return tt;
             } else if constexpr (std::is_same_v<T, WithExpr>) {
                 res_.symbols.push_scope();
-                for (const auto& b : e.bindings) (void)check_expr(b.value);
+                for (const auto& b : e.bindings) {
+                    if ((b.name == "io" || b.name == "clock" || b.name == "rng") && current_fn_name_ != "main") {
+                        diag_.error("E0221", node.span,
+                                    "DomainScope slot `" + b.name + "` can only be bound at domain root (`main` / `test`)");
+                    }
+                    (void)check_expr(b.value);
+                }
                 SemTypeId bt = check_expr(e.body, expected);
                 res_.symbols.pop_scope();
                 return bt;
