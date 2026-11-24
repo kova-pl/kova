@@ -74,9 +74,14 @@ target_link_options(keel_codegen INTERFACE -Wl,--as-needed)
 add_dependencies(keel_codegen keel_rt)
 keel_enable_warnings(keel_codegen)
 
-# 6. driver: CLI pipeline orchestration (check / build / run)
+# 5.5 build: Manifest (keel.mod / keel.work), fingerprint & Step DAG
+add_library(keel_build STATIC src/build/manifest.cpp)
+target_link_libraries(keel_build PUBLIC keel_frontend)
+keel_enable_warnings(keel_build)
+
+# 6. driver: CLI pipeline orchestration (check / build / run / fmt / init)
 add_library(keel_driver STATIC src/driver/driver.cpp src/driver/loader.cpp)
-target_link_libraries(keel_driver PUBLIC keel_codegen)
+target_link_libraries(keel_driver PUBLIC keel_codegen keel_build)
 keel_enable_warnings(keel_driver)
 
 # CLI binary

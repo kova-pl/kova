@@ -2,6 +2,7 @@
 
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/common/diag.hpp"
+#include "keel/build/manifest.hpp"
 #include "keel/driver/loader.hpp"
 #include "keel/frontend/formatter.hpp"
 #include <fstream>
@@ -29,29 +30,30 @@ void print_usage(std::ostream& out) {
 }  // namespace
 
 int run_cli(int argc, char** argv) {
-    if (argc < 3) {
+    if (argc < 2) {
         print_usage(std::cerr);
         return 2;
     }
 
     Options opts;
     const std::string_view sub = argv[1];
-    if (sub == "check") {
-        opts.command = Options::Command::Check;
-    } else if (sub == "build") {
-        opts.command = Options::Command::Build;
-    } else if (sub == "run") {
-        opts.command = Options::Command::Run;
-    } else if (sub == "fmt") {
-        opts.command = Options::Command::Fmt;
-    } else {
+    if (sub == "check") opts.command = Options::Command::Check;
+    else if (sub == "build") opts.command = Options::Command::Build;
+    else if (sub == "run") opts.command = Options::Command::Run;
+    else if (sub == "fmt") opts.command = Options::Command::Fmt;
+    else if (sub == "init") opts.command = Options::Command::Init;
+    else {
         std::cerr << "unknown command: " << sub << "\n";
         print_usage(std::cerr);
         return 2;
     }
 
-    opts.input_path = argv[2];
-    for (int i = 3; i < argc; ++i) {
+    int start_i = 2;
+    if (argc >= 3 && std::string_view(argv[2]).size() > 0 && argv[2][0] != '-') {
+        opts.input_path = argv[2];
+        start_i = 3;
+    }
+    for (int i = start_i; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--syntax-only") {
             opts.syntax_only = true;
@@ -67,6 +69,14 @@ int run_cli(int argc, char** argv) {
             opts.fmt_check = true;
         } else if (arg == "--emit-bmeta") {
             opts.emit_bmeta = true;
+        } else if (arg == "--eject-build") {
+            opts.eject_build = true;
+        } else if (arg == "--lib") {
+            opts.init_mode = "lib";
+        } else if (arg == "--bin") {
+            opts.init_mode = "bin";
+        } else if (arg == "--work") {
+            opts.init_mode = "work";
         } else if (arg == "-o" && i + 1 < argc) {
             opts.output_path = argv[++i];
         } else {
@@ -79,27 +89,59 @@ int run_cli(int argc, char** argv) {
 }
 
 int execute(const Options& opts) {
-    if (opts.command == Options::Command::Fmt) {
-        std::ifstream ifs(opts.input_path);
-        if (!ifs) { std::cerr << "error: cannot open `" << opts.input_path << "`\n"; return 2; }
+    if (opts.command == Options::Command::Init) {
+        std::string name = opts.input_path.empty() ? "keel_app" : opts.input_path;
+        std::string err;
+        if (!build::init_package(".", name, opts.init_mode, err)) {
+            std::cerr << "error: " << err << "\n";
+            return 1;
+        }
+        return 0;
+    }
+    Options eff = opts;
+    if (eff.input_path.empty() && std::filesystem::exists("keel.mod")) {
+        std::ifstream mf("keel.mod");
+        std::ostringstream mb;
+        mb << mf.rdbuf();
+        build::Manifest mod;
+        std::string err;
+        if (!build::parse_keel_mod(mb.str(), mod, err)) {
+            std::cerr << "error: " << err << "\n";
+            return 1;
+        }
+        auto dag = build::synthesize_default_dag(".", mod);
+        if (eff.eject_build) {
+            std::ofstream bf("build.keel");
+            bf << build::eject_build_keel(mod, dag);
+            return 0;
+        }
+        eff.input_path = !dag.entry_bin.empty() ? dag.entry_bin : dag.entry_lib;
+        if (eff.output_path == "a.out" && !mod.name.empty()) {
+            std::filesystem::create_directories("keel-out/bin");
+            eff.output_path = "keel-out/bin/" + mod.name;
+        }
+    }
+    if (eff.command == Options::Command::Fmt) {
+        std::ifstream ifs(eff.input_path);
+        if (!ifs) { std::cerr << "error: cannot open `" << eff.input_path << "`\n"; return 2; }
         std::ostringstream buf;
         buf << ifs.rdbuf();
         std::string orig = buf.str();
-        SourceFile sf(opts.input_path, orig);
+        SourceFile sf(eff.input_path, orig);
         std::string formatted = Formatter::format(sf);
         if (opts.fmt_check) {
             return (formatted == orig) ? 0 : 1;
         }
-        std::ofstream ofs(opts.input_path);
+        std::ofstream ofs(eff.input_path);
         ofs << formatted;
         return 0;
     }
     DiagEngine diag;
     LoadedProgram prog;
     ModuleLoader loader(diag);
-    (void)loader.load(opts.input_path, prog);
+    (void)loader.load(eff.input_path, prog);
 
-    const SourceFile fallback_src(opts.input_path, "");
+    const SourceFile fallback_src(eff.input_path, "");
     const SourceFile& primary_src = prog.sources.empty() ? fallback_src : *prog.sources.front();
 
     if (opts.dump_ast) {
@@ -160,7 +202,7 @@ int execute(const Options& opts) {
         return 1;
     }
 
-    std::string bin_path = opts.output_path;
+    std::string bin_path = eff.output_path;
     bool temp_bin = false;
     if (opts.command == Options::Command::Run) {
         bin_path = (fs::current_path() / ".keelc_run_bin").string();

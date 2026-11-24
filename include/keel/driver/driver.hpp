@@ -5,7 +5,7 @@
 namespace keel::driver {
 
 struct Options {
-    enum class Command { Check, Build, Run, Fmt };
+    enum class Command { Check, Build, Run, Fmt, Init };
     Command command = Command::Check;
     std::string input_path;
     std::string output_path = "a.out";
@@ -16,6 +16,8 @@ struct Options {
     bool emit_llvm = false;
     bool fmt_check = false;
     bool emit_bmeta = false;
+    bool eject_build = false;
+    std::string init_mode = "bin";
 };
 
 int run_cli(int argc, char** argv);

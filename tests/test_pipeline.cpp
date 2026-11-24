@@ -1,5 +1,6 @@
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/common/diag.hpp"
+#include "keel/build/manifest.hpp"
 #include "keel/driver/loader.hpp"
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
@@ -9,6 +10,7 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -160,6 +162,40 @@ void test_multifile_arena_app_llvm() {
 }
 
 }  // namespace
+
+void test_issue20_manifest_and_default_dag() {
+    uint64_t fp = keel::build::generate_fingerprint("order_gw");
+    check(keel::build::verify_fingerprint("order_gw", fp), "generated 64-bit fingerprint must verify");
+    check(!keel::build::verify_fingerprint("hijacked_pkg", fp), "fingerprint must reject mismatched package name");
+
+    namespace fs = std::filesystem;
+    fs::path tmp = fs::current_path() / ".keelc_test_pkg_20";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+
+    std::string err;
+    check(keel::build::init_package(tmp.string(), "hello_pkg", "bin", err), "init_package should succeed");
+
+    std::ifstream mf(tmp / "keel.mod");
+    std::ostringstream mb;
+    mb << mf.rdbuf();
+    keel::build::Manifest mod;
+    check(keel::build::parse_keel_mod(mb.str(), mod, err), "parse_keel_mod should succeed");
+    check(mod.name == "hello_pkg" && keel::build::verify_fingerprint(mod.name, mod.fingerprint),
+          "parsed manifest name and fingerprint should match");
+
+    auto dag = keel::build::synthesize_default_dag(tmp.string(), mod);
+    check(!dag.entry_bin.empty(), "default DAG should detect src/main.keel");
+    std::string ejected = keel::build::eject_build_keel(mod, dag);
+    check(ejected.find("b.add_exe") != std::string::npos, "--eject-build should emit valid build.keel");
+
+    int rc = -1;
+    std::string out = compile_and_run_keel(dag.entry_bin, "init_pkg_20", rc);
+    check(rc == 0 && out.find("Hello from hello_pkg!") != std::string::npos,
+          "default DAG src/main.keel should compile & run cleanly");
+
+    fs::remove_all(tmp, ec);
+}
 
 void test_issue5_value_view_move_defer_placement() {
     const std::string bad =
@@ -322,6 +358,7 @@ int main() {
     test_issue3_scalars_and_canonical_error_unions();
     test_issue4_visibility_and_bmeta();
     test_issue5_value_view_move_defer_placement();
+    test_issue20_manifest_and_default_dag();
     test_sema_rejects_unhandled_result_and_immutable_assign();
     test_sema_rejects_move_pure_and_trait_bounds();
     test_hello_world_llvm();
