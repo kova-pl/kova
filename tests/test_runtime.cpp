@@ -1,4 +1,5 @@
 #include "keel/runtime/rt_core.h"
+#include "keel/runtime/rt_mem.h"
 
 #include <iostream>
 
@@ -11,6 +12,34 @@ void check(bool cond, const char* msg) {
         std::cerr << "[FAIL] " << msg << "\n";
         ++g_failed;
     }
+}
+
+void test_issue13_chunk_abi_and_borrow_guard() {
+    keel_chunk_mgr_t* mgr = keel_chunk_mgr_create(65536);
+    check(mgr != nullptr, "chunk mgr create should succeed");
+    keel_managed_ref_t ref = keel_chunk_mgr_alloc(mgr, 64);
+    check(ref.ptr != nullptr && keel_chunk_validate(ref), "allocated managed ref must validate");
+
+    // O(1) bitmask header lookup
+    keel_chunk_hdr_t* hdr = keel_chunk_from_ptr(ref.ptr);
+    check(hdr != nullptr && hdr->mgr_id == mgr->mgr_id && hdr->live_objects == 1,
+          "O(1) bitmask header lookup must recover chunk metadata");
+
+    // Runtime RW borrow-count guard
+    check(keel_borrow_read_begin(ref.ptr), "first shared read borrow should succeed");
+    check(keel_borrow_read_begin(ref.ptr), "second shared read borrow should succeed");
+    check(!keel_borrow_write_begin(ref.ptr), "mut write borrow during active read must conflict");
+    keel_borrow_read_end(ref.ptr);
+    keel_borrow_read_end(ref.ptr);
+
+    check(keel_borrow_write_begin(ref.ptr), "exclusive write borrow should succeed once readers finish");
+    check(!keel_borrow_read_begin(ref.ptr), "read borrow during active mut write must conflict");
+    check(!keel_borrow_write_begin(ref.ptr), "reentrant mut write borrow must conflict");
+    keel_borrow_write_end(ref.ptr);
+
+    // Destroy advances generation and recycles chunk without munmap
+    keel_chunk_mgr_destroy(mgr);
+    check(!keel_chunk_validate(ref), "stale ref after destroy must fail generation validation");
 }
 
 void test_issue12_runtime_core() {
@@ -42,6 +71,7 @@ void test_issue12_runtime_core() {
 
 int main() {
     test_issue12_runtime_core();
+    test_issue13_chunk_abi_and_borrow_guard();
 
     if (g_failed == 0) {
         std::cout << "All keel runtime tests passed!\n";
