@@ -68,6 +68,21 @@ struct TypeNode {
     std::variant<NamedType, SliceType, DynType, FnType, UnionType, VoidType, ErrorType> kind;
 };
 
+// ---------------- Match Patterns ----------------
+struct WildcardPat {};
+struct IntPat { int64_t value = 0; };
+struct BoolPat { bool value = false; };
+struct VariantPat {
+    std::string enum_name;   // empty for Ok / Err / Some / None
+    std::string variant;     // e.g. "Some", "None", "Ok", "Err", "NotFound"
+    std::vector<std::string> bindings;  // e.g. ["id"]
+};
+
+struct MatchPattern {
+    Span span{};
+    std::variant<WildcardPat, IntPat, BoolPat, VariantPat> kind;
+};
+
 // ---------------- Expressions ----------------
 struct IntExpr { std::string text; };
 struct FloatExpr { std::string text; };
@@ -138,7 +153,7 @@ struct IfExpr {
 };
 struct MatchArm {
     Span span{};
-    std::string pattern;  // Simplified Stage-0 pattern summary
+    MatchPattern pat;
     ExprId body{};
 };
 struct MatchExpr {
@@ -246,7 +261,7 @@ struct FnDecl {
     std::vector<TypeParam> type_params;
     std::vector<Param> params;
     TypeId ret_type{};
-    ExprId body{};  // invalid if signature-only in trait
+    ExprId body{};
 };
 
 struct TraitDecl {
@@ -260,7 +275,7 @@ struct TraitDecl {
 struct ImplDecl {
     std::vector<Annotation> annotations;
     std::vector<TypeParam> type_params;
-    TypeId trait_type{};   // optional
+    TypeId trait_type{};
     TypeId target_type{};
     std::vector<DeclId> methods;
 };
@@ -274,7 +289,7 @@ struct TypeAliasDecl {
 };
 
 struct TestDecl {
-    TokenKind kind = TokenKind::KwTest;  // test / fuzz / bench
+    TokenKind kind = TokenKind::KwTest;
     std::vector<Annotation> annotations;
     std::string name;
     ExprId body{};

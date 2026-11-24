@@ -13,7 +13,7 @@ struct Options {
     bool json_diag = false;
     bool dump_ast = false;
     bool dump_ir = false;
-    bool emit_c = false;
+    bool emit_llvm = false;
 };
 
 int run_cli(int argc, char** argv);

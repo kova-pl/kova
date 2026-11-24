@@ -1,6 +1,6 @@
 #include "keel/driver/driver.hpp"
 
-#include "keel/codegen/c_backend.hpp"
+#include "keel/codegen/llvm_backend.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/common/source.hpp"
 #include "keel/frontend/ast.hpp"
@@ -21,9 +21,9 @@ namespace {
 
 void print_usage(std::ostream& out) {
     out << "Usage:\n"
-        << "  keelc check <file.keel> [--syntax-only] [--format=json] [--dump-ast] [--dump-ir]\n"
-        << "  keelc build <file.keel> [-o <output>] [--emit-c] [--dump-ir]\n"
-        << "  keelc run   <file.keel> [--dump-ir]\n";
+        << "  keelc check <file.keel> [--syntax-only] [--format=json] [--dump-ast] [--dump-ir] [--emit-llvm]\n"
+        << "  keelc build <file.keel> [-o <output>] [--emit-llvm] [--dump-ir]\n"
+        << "  keelc run   <file.keel> [--emit-llvm] [--dump-ir]\n";
 }
 
 }  // namespace
@@ -59,8 +59,8 @@ int run_cli(int argc, char** argv) {
             opts.dump_ast = true;
         } else if (arg == "--dump-ir") {
             opts.dump_ir = true;
-        } else if (arg == "--emit-c") {
-            opts.emit_c = true;
+        } else if (arg == "--emit-llvm") {
+            opts.emit_llvm = true;
         } else if (arg == "-o" && i + 1 < argc) {
             opts.output_path = argv[++i];
         } else {
@@ -101,7 +101,7 @@ int execute(const Options& opts) {
         return diag.has_errors() ? 1 : 0;
     }
 
-    // 2. Sema: Name Resolution & Type Checking
+    // 2. Sema: Name Resolution, Generics Monomorphization & Type Checking
     sema::Checker checker(ast, diag);
     auto sema_res = checker.check(file);
 
@@ -111,7 +111,7 @@ int execute(const Options& opts) {
         return 1;
     }
 
-    // 3. IR Lowering (includes block-scoped LIFO defer expansion)
+    // 3. IR Lowering (LIFO defer + context pop cleanups, error union widening)
     ir::Lowerer lowerer(ast, sema_res);
     auto ir_mod = lowerer.lower(file);
 
@@ -119,19 +119,31 @@ int execute(const Options& opts) {
         ir::dump_ir(ir_mod, std::cout);
     }
 
+    // 4. LLVM 23 Backend
+    codegen::LlvmBackend backend;
+    if (opts.emit_llvm) {
+        std::string llvm_ir;
+        std::string err;
+        if (!backend.emit_llvm_ir(ir_mod, llvm_ir, err)) {
+            std::cerr << "error[E0300]: " << err << "\n";
+            return 1;
+        }
+        std::cout << llvm_ir;
+    }
+
     if (opts.command == Options::Command::Check) {
         if (opts.json_diag) diag.emit_json(src, std::cout);
         return 0;
     }
 
-    // 4. Codegen: Fast Debug C11 Native Backend
-    codegen::CBackend backend;
-    std::string c_src = backend.emit_c(ir_mod);
-    if (opts.emit_c) {
-        std::cout << c_src;
+    namespace fs = std::filesystem;
+    const fs::path obj_path = fs::current_path() / ".keelc_stage0.o";
+    std::string err;
+    if (!backend.compile_object(ir_mod, obj_path.string(), err)) {
+        std::cerr << "error[E0301]: " << err << "\n";
+        return 1;
     }
 
-    namespace fs = std::filesystem;
     std::string bin_path = opts.output_path;
     bool temp_bin = false;
     if (opts.command == Options::Command::Run) {
@@ -139,16 +151,17 @@ int execute(const Options& opts) {
         temp_bin = true;
     }
 
-    std::string err;
-    if (!codegen::CBackend::compile_native(c_src, bin_path, err)) {
-        std::cerr << "error[E0300]: " << err << "\n";
+    const bool linked = codegen::LlvmBackend::link_executable(obj_path.string(), bin_path, err);
+    std::error_code ec;
+    fs::remove(obj_path, ec);
+    if (!linked) {
+        std::cerr << "error[E0302]: " << err << "\n";
         return 1;
     }
 
     if (opts.command == Options::Command::Run) {
         const std::string run_cmd = "\"" + bin_path + "\"";
         const int rc = std::system(run_cmd.c_str());
-        std::error_code ec;
         if (temp_bin) fs::remove(bin_path, ec);
         return rc == 0 ? 0 : 1;
     }

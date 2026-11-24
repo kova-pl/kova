@@ -6,21 +6,58 @@
 #include "keel/sema/type.hpp"
 
 #include <unordered_map>
+#include <vector>
 
 namespace keel::sema {
+
+struct MonoFnInstance {
+    std::string mangled_name;
+    const FnDecl* ast_fn = nullptr;
+    std::unordered_map<std::string, SemTypeId> type_subst;
+    std::vector<SemTypeId> param_types;
+    SemTypeId ret_type = kInvalidType;
+    SemTypeId self_type = kInvalidType;  // set for impl methods
+};
 
 struct SemaResult {
     TypePool types;
     SymbolTable symbols;
+    // Per-AST-expr resolved type (for non-generic bodies) and per-mono-instance map
     std::unordered_map<uint32_t, SemTypeId> expr_types;
-    std::unordered_map<uint32_t, SemTypeId> decl_ret_types;
+    // Resolved mangled callee name for CallExpr (covers generic calls, impl methods, enum constructors)
+    std::unordered_map<uint32_t, std::string> resolved_calls;
+    // Resolved context.get[T]() -> target SemTypeId
+    std::unordered_map<uint32_t, SemTypeId> context_get_types;
+    // Resolved monomorphized structs & functions for IR lowering
+    std::vector<SemTypeId> mono_structs;
+    std::vector<MonoFnInstance> mono_fns;
+    // Per-monomorphized-function expr types (keyed by mangled_name -> expr_id -> SemTypeId)
+    std::unordered_map<std::string, std::unordered_map<uint32_t, SemTypeId>> mono_expr_types;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, std::string>> mono_resolved_calls;
 
-    [[nodiscard]] SemTypeId type_of(ExprId id) const noexcept {
+    [[nodiscard]] SemTypeId type_of(ExprId id, const std::string& mono_fn = {}) const noexcept {
         if (!id.valid()) return types.void_type();
+        if (!mono_fn.empty()) {
+            if (auto mf = mono_expr_types.find(mono_fn); mf != mono_expr_types.end()) {
+                if (auto it = mf->second.find(id.index); it != mf->second.end()) return it->second;
+            }
+        }
         if (auto it = expr_types.find(id.index); it != expr_types.end()) {
             return it->second;
         }
         return types.unknown_type();
+    }
+
+    [[nodiscard]] std::string call_target(ExprId id, const std::string& mono_fn = {}) const {
+        if (!mono_fn.empty()) {
+            if (auto mf = mono_resolved_calls.find(mono_fn); mf != mono_resolved_calls.end()) {
+                if (auto it = mf->second.find(id.index); it != mf->second.end()) return it->second;
+            }
+        }
+        if (auto it = resolved_calls.find(id.index); it != resolved_calls.end()) {
+            return it->second;
+        }
+        return {};
     }
 };
 
@@ -35,15 +72,31 @@ private:
     DiagEngine& diag_;
     SemaResult res_;
     SemTypeId current_fn_ret_ = kInvalidType;
+    std::string current_mono_fn_;
+    std::unordered_map<std::string, SemTypeId> active_type_subst_;
+    uint64_t next_context_id_ = 1;
+
+    // Generic templates & impl methods
+    std::unordered_map<std::string, const StructDecl*> generic_structs_;
+    std::unordered_map<std::string, const FnDecl*> generic_fns_;
+    std::unordered_map<std::string, std::unordered_map<std::string, const FnDecl*>> impl_methods_;
+    std::unordered_map<std::string, SemTypeId> mono_struct_cache_;
+    std::unordered_map<std::string, size_t> mono_fn_cache_;
 
     void register_builtins();
     void collect_decls(const FileAst& file);
-    void check_fn_body(const FnDecl& fn);
+    void check_fn_body(const FnDecl& fn, SemTypeId self_type = kInvalidType,
+                       const std::string& mangled_name = {});
+
+    SemTypeId instantiate_struct(const StructDecl* decl, const std::vector<SemTypeId>& targs, Span span);
+    std::string instantiate_fn(const FnDecl* decl, const std::vector<SemTypeId>& targs, Span span);
 
     SemTypeId resolve_type(TypeId id);
     SemTypeId check_expr(ExprId id, SemTypeId expected = kInvalidType);
     void check_stmt(StmtId id);
     bool is_lvalue_mutable(ExprId id, Span span);
+    void record_expr_type(ExprId id, SemTypeId ty);
+    void record_call_target(ExprId id, std::string target);
 };
 
 }  // namespace keel::sema

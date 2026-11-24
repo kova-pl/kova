@@ -23,12 +23,23 @@ struct StructFieldSem {
 struct StructTypeSem {
     std::string name;
     bool is_value = false;
+    bool is_context_value = false;
+    uint64_t context_type_id = 0;
     std::vector<StructFieldSem> fields;
+};
+
+struct EnumVariantSem {
+    std::string name;
+    std::vector<SemTypeId> payload_types;
 };
 
 struct EnumTypeSem {
     std::string name;
-    std::vector<std::string> variants;
+    std::vector<EnumVariantSem> variants;
+};
+
+struct ErrorUnionTypeSem {
+    std::vector<SemTypeId> members;
 };
 
 struct OptionTypeSem {
@@ -46,7 +57,7 @@ struct FnTypeSem {
 };
 
 struct SemType {
-    std::variant<PrimType, StructTypeSem, EnumTypeSem, OptionTypeSem, ResultTypeSem, FnTypeSem> kind;
+    std::variant<PrimType, StructTypeSem, EnumTypeSem, ErrorUnionTypeSem, OptionTypeSem, ResultTypeSem, FnTypeSem> kind;
 };
 
 class TypePool {
@@ -93,6 +104,15 @@ public:
         return add(SemType{ResultTypeSem{ok, err}});
     }
 
+    SemTypeId make_error_union(std::vector<SemTypeId> members) {
+        for (SemTypeId i = 0; i < types_.size(); ++i) {
+            if (auto* u = std::get_if<ErrorUnionTypeSem>(&types_[i].kind)) {
+                if (u->members == members) return i;
+            }
+        }
+        return add(SemType{ErrorUnionTypeSem{std::move(members)}});
+    }
+
     [[nodiscard]] SemType& get(SemTypeId id) noexcept { return types_[id]; }
     [[nodiscard]] const SemType& get(SemTypeId id) const noexcept { return types_[id]; }
     [[nodiscard]] size_t size() const noexcept { return types_.size(); }
@@ -105,24 +125,66 @@ public:
     [[nodiscard]] bool is_option(SemTypeId id) const noexcept {
         return id < types_.size() && std::holds_alternative<OptionTypeSem>(types_[id].kind);
     }
-    [[nodiscard]] bool is_numeric(SemTypeId id) const noexcept {
-        return id == i64_id_ || id == f64_id_;
+    [[nodiscard]] bool is_error_union(SemTypeId id) const noexcept {
+        return id < types_.size() && std::holds_alternative<ErrorUnionTypeSem>(types_[id].kind);
+    }
+    [[nodiscard]] int error_union_member_index(SemTypeId union_id, SemTypeId member_id) const noexcept {
+        if (!is_error_union(union_id)) return -1;
+        const auto& u = std::get<ErrorUnionTypeSem>(types_[union_id].kind);
+        for (size_t i = 0; i < u.members.size(); ++i) {
+            if (u.members[i] == member_id) return static_cast<int>(i);
+        }
+        return -1;
     }
 
-    [[nodiscard]] bool compatible(SemTypeId a, SemTypeId b) const noexcept {
-        if (a == b) return true;
-        if (is_error(a) || is_error(b) || is_unknown(a) || is_unknown(b)) return true;
-        if (auto* oa = std::get_if<OptionTypeSem>(&types_[a].kind)) {
-            if (auto* ob = std::get_if<OptionTypeSem>(&types_[b].kind)) {
+    [[nodiscard]] bool compatible(SemTypeId expected, SemTypeId actual) const noexcept {
+        if (expected == actual) return true;
+        if (is_error(expected) || is_error(actual) || is_unknown(expected) || is_unknown(actual)) return true;
+        if (is_error_union(expected) && error_union_member_index(expected, actual) >= 0) return true;
+        if (auto* oa = std::get_if<OptionTypeSem>(&types_[expected].kind)) {
+            if (auto* ob = std::get_if<OptionTypeSem>(&types_[actual].kind)) {
                 return compatible(oa->inner, ob->inner);
             }
         }
-        if (auto* ra = std::get_if<ResultTypeSem>(&types_[a].kind)) {
-            if (auto* rb = std::get_if<ResultTypeSem>(&types_[b].kind)) {
+        if (auto* ra = std::get_if<ResultTypeSem>(&types_[expected].kind)) {
+            if (auto* rb = std::get_if<ResultTypeSem>(&types_[actual].kind)) {
                 return compatible(ra->ok, rb->ok) && compatible(ra->err, rb->err);
             }
         }
         return false;
+    }
+
+    [[nodiscard]] std::string mangle(SemTypeId id) const {
+        if (id >= types_.size()) return "inv";
+        return std::visit(
+            [&](const auto& v) -> std::string {
+                using T = std::decay_t<decltype(v)>;
+                if constexpr (std::is_same_v<T, PrimType>) {
+                    switch (v.kind) {
+                        case PrimType::Kind::Void: return "void";
+                        case PrimType::Kind::Bool: return "bool";
+                        case PrimType::Kind::I64: return "i64";
+                        case PrimType::Kind::F64: return "f64";
+                        case PrimType::Kind::String: return "String";
+                        default: return "unk";
+                    }
+                } else if constexpr (std::is_same_v<T, StructTypeSem>) {
+                    return v.name;
+                } else if constexpr (std::is_same_v<T, EnumTypeSem>) {
+                    return v.name;
+                } else if constexpr (std::is_same_v<T, ErrorUnionTypeSem>) {
+                    std::string s = "Union";
+                    for (auto m : v.members) s += "_" + mangle(m);
+                    return s;
+                } else if constexpr (std::is_same_v<T, OptionTypeSem>) {
+                    return "Opt_" + mangle(v.inner);
+                } else if constexpr (std::is_same_v<T, ResultTypeSem>) {
+                    return "Res_" + mangle(v.ok) + "_" + mangle(v.err);
+                } else {
+                    return "fn";
+                }
+            },
+            types_[id].kind);
     }
 
     [[nodiscard]] std::string to_string(SemTypeId id) const {
@@ -145,6 +207,13 @@ public:
                     return v.name;
                 } else if constexpr (std::is_same_v<T, EnumTypeSem>) {
                     return v.name;
+                } else if constexpr (std::is_same_v<T, ErrorUnionTypeSem>) {
+                    std::string s;
+                    for (size_t i = 0; i < v.members.size(); ++i) {
+                        if (i > 0) s += " | ";
+                        s += to_string(v.members[i]);
+                    }
+                    return s;
                 } else if constexpr (std::is_same_v<T, OptionTypeSem>) {
                     return "Option[" + to_string(v.inner) + "]";
                 } else if constexpr (std::is_same_v<T, ResultTypeSem>) {

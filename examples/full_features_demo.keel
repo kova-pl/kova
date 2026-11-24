@@ -1,0 +1,139 @@
+package demo.full
+
+@value
+@context_value
+pub struct RequestTrace {
+    pub trace_id: String,
+    pub tenant_id: i64,
+}
+
+pub struct Pair[A, B] {
+    pub first: A,
+    pub second: B,
+}
+
+pub struct Counter {
+    pub value: i64,
+}
+
+impl Counter {
+    fn doubled(self) -> i64 {
+        return self.value * 2
+    }
+}
+
+pub enum OrderErr {
+    NotFound(i64),
+    InvalidAmount,
+}
+
+pub enum DbErr {
+    Timeout,
+}
+
+fn identity[T](x: T) -> T {
+    return x
+}
+
+fn fetch_price(id: i64) -> Result[i64, OrderErr] {
+    if id == 404 {
+        return Err(OrderErr.NotFound(404))
+    }
+    if id < 0 {
+        return Err(OrderErr.InvalidAmount)
+    }
+    return Ok(id * 10)
+}
+
+fn query_db(ok: bool) -> Result[i64, DbErr] {
+    if !ok {
+        return Err(DbErr.Timeout)
+    }
+    return Ok(5)
+}
+
+fn process_order(id: i64, db_ok: bool) -> Result[i64, OrderErr | DbErr] {
+    defer println("[defer] release order scope")
+    let base = try fetch_price(id)
+    let bonus = try query_db(db_ok)
+    let tenant = match context.get[RequestTrace]() {
+        Some(t) => t.tenant_id,
+        None => 0,
+    }
+    return Ok(base + bonus + tenant)
+}
+
+pub fn main() -> i64 {
+    println("=== Keel LLVM 23 Full Features Demo ===")
+
+    // 1. Generics (struct + explicit & inferred generic functions)
+    let p = Pair[i64, String] { first: identity[i64](21), second: identity("keel") }
+    assert_eq(p.first, 21)
+    println("generic pair: " ++ p.second)
+
+    // 2. impl method
+    let c = Counter { value: 21 }
+    assert_eq(c.doubled(), 42)
+
+    // 3. Scoped context + with + context.get[T]()
+    let outside = match context.get[RequestTrace]() {
+        Some(t) => t.tenant_id,
+        None => -1,
+    }
+    assert_eq(outside, -1)
+
+    let total = with (RequestTrace { trace_id: "req-99", tenant_id: 7 }) {
+        process_order(10, true) catch |_| {
+            -1
+        }
+    }
+    print_str("order total with context: ")
+    print_i64(total)
+    assert_eq(total, 112)
+
+    // Verify context popped automatically after `with` block
+    let after_with = context.get[RequestTrace]() orelse RequestTrace { trace_id: "none", tenant_id: 0 }
+    assert_eq(after_with.tenant_id, 0)
+
+    // 4. Error union + try + catch + match payload extraction
+    let err_code = process_order(404, true) catch |e| {
+        match e {
+            OrderErr.NotFound(missing_id) => missing_id,
+            OrderErr.InvalidAmount => -2,
+            DbErr.Timeout => -3,
+            _ => -9,
+        }
+    }
+    print_str("matched OrderErr.NotFound payload: ")
+    print_i64(err_code)
+    assert_eq(err_code, 404)
+
+    let db_code = process_order(1, false) catch |e| {
+        match e {
+            DbErr.Timeout => 504,
+            _ => 0,
+        }
+    }
+    assert_eq(db_code, 504)
+
+    // 5. for-range + break/continue + if-expr + as cast
+    let mut acc = 0
+    for i in 1..=6 {
+        if i == 3 {
+            continue
+        }
+        if i == 6 {
+            break
+        }
+        acc += i
+    }
+    // 1 + 2 + 4 + 5 = 12
+    assert_eq(acc, 12)
+    let bonus = if acc == 12 { 100 } else { 0 }
+    let as_f = bonus as f64
+    let back_i = as_f as i64
+    assert_eq(back_i, 100)
+
+    println("=== All LLVM 23 Features Passed ===")
+    return 0
+}

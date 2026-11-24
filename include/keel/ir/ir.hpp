@@ -22,11 +22,21 @@ struct IrStringLit { std::string value; };
 struct IrBoolLit { bool value = false; };
 struct IrVoidLit {};
 struct IrVar { std::string name; };
-struct IrEnumLit { std::string enum_name; std::string variant; };
+struct IrEnumLit {
+    std::string enum_name;
+    std::string variant;
+    int32_t tag = 0;
+    std::vector<IrExprPtr> payload;
+};
+struct IrWidenError {
+    int32_t member_index = 0;
+    IrExprPtr inner;
+};
 struct IrUnary { TokenKind op = TokenKind::Invalid; IrExprPtr operand; };
 struct IrBinary { TokenKind op = TokenKind::Invalid; IrExprPtr lhs; IrExprPtr rhs; };
+struct IrCast { IrExprPtr expr; sema::SemTypeId target = sema::kInvalidType; };
 struct IrCall { std::string callee; std::vector<IrExprPtr> args; };
-struct IrField { IrExprPtr base; std::string field; };
+struct IrField { IrExprPtr base; std::string field; uint32_t field_index = 0; };
 struct IrStructLit {
     std::string struct_name;
     std::vector<std::pair<std::string, IrExprPtr>> fields;
@@ -34,9 +44,12 @@ struct IrStructLit {
 struct IrWrap {
     enum class Kind : uint8_t { Ok, Err, Some, None };
     Kind kind = Kind::Ok;
-    IrExprPtr value;  // null for None
+    IrExprPtr value;
 };
-struct IrTry { IrExprPtr expr; };
+struct IrTry {
+    IrExprPtr expr;
+    std::vector<IrStmtPtr> cleanup_on_err;  // LIFO defers + context pops executed before early return
+};
 struct IrOrelse { IrExprPtr lhs; IrExprPtr fallback; };
 struct IrCatch {
     IrExprPtr lhs;
@@ -44,13 +57,48 @@ struct IrCatch {
     std::vector<IrStmtPtr> handler_stmts;
     IrExprPtr handler_tail;
 };
+struct IrIfExpr {
+    IrExprPtr cond;
+    std::vector<IrStmtPtr> then_stmts;
+    IrExprPtr then_tail;
+    std::vector<IrStmtPtr> else_stmts;
+    IrExprPtr else_tail;
+};
+struct IrMatchArm {
+    enum class PatKind : uint8_t { Wildcard, Int, Bool, Some, None, Ok, Err, EnumVariant, ErrorUnionVariant };
+    PatKind pat_kind = PatKind::Wildcard;
+    int64_t int_val = 0;
+    int32_t union_member_idx = -1;
+    sema::SemTypeId enum_type = sema::kInvalidType;
+    std::vector<std::string> bindings;
+    std::vector<sema::SemTypeId> binding_types;
+    std::vector<IrStmtPtr> body_stmts;
+    IrExprPtr body_tail;
+};
+struct IrMatch {
+    IrExprPtr scrutinee;
+    std::vector<IrMatchArm> arms;
+};
+struct IrContextGet {
+    uint64_t context_type_id = 0;
+    sema::SemTypeId value_type = sema::kInvalidType;
+};
+struct IrWithExpr {
+    struct PushItem {
+        uint64_t context_type_id = 0;
+        IrExprPtr value;
+    };
+    std::vector<PushItem> pushes;
+    std::vector<IrStmtPtr> body_stmts;
+    IrExprPtr body_tail;
+};
 
 struct IrExpr {
     sema::SemTypeId type = sema::kInvalidType;
     std::variant<
         IrIntLit, IrFloatLit, IrStringLit, IrBoolLit, IrVoidLit,
-        IrVar, IrEnumLit, IrUnary, IrBinary, IrCall, IrField,
-        IrStructLit, IrWrap, IrTry, IrOrelse, IrCatch>
+        IrVar, IrEnumLit, IrWidenError, IrUnary, IrBinary, IrCast, IrCall, IrField,
+        IrStructLit, IrWrap, IrTry, IrOrelse, IrCatch, IrIfExpr, IrMatch, IrContextGet, IrWithExpr>
         kind;
 };
 
@@ -66,7 +114,7 @@ struct IrAssign {
     IrExprPtr value;
 };
 struct IrReturn {
-    IrExprPtr value;  // optional
+    IrExprPtr value;
 };
 struct IrExprStmt {
     IrExprPtr expr;
@@ -83,9 +131,21 @@ struct IrWhile {
     IrExprPtr cond;
     std::vector<IrStmtPtr> body;
 };
+struct IrForRange {
+    std::string binding;
+    IrExprPtr start;
+    IrExprPtr end;
+    bool inclusive = false;
+    std::vector<IrStmtPtr> body;
+};
+struct IrBreak {};
+struct IrContinue {};
+struct IrContextPop {
+    uint64_t context_type_id = 0;
+};
 
 struct IrStmt {
-    std::variant<IrLet, IrAssign, IrReturn, IrExprStmt, IrBlock, IrIf, IrWhile> kind;
+    std::variant<IrLet, IrAssign, IrReturn, IrExprStmt, IrBlock, IrIf, IrWhile, IrForRange, IrBreak, IrContinue, IrContextPop> kind;
 };
 
 struct IrParam {

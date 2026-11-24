@@ -950,13 +950,45 @@ ExprId Parser::parse_match_expr() {
         while (!at_end() && !at(TokenKind::RBrace)) {
             const uint32_t astart = cur().offset;
             MatchArm arm;
-            // Collect tokens up to `=>` as Stage-0 pattern text
-            std::string pat;
-            while (!at_end() && !at(TokenKind::FatArrow) && !at(TokenKind::RBrace)) {
-                if (!pat.empty()) pat += ' ';
-                pat += text_of(advance());
+            MatchPattern mp;
+            mp.span = cur().span();
+            if (match(TokenKind::Underscore)) {
+                mp.kind = WildcardPat{};
+            } else if (at(TokenKind::IntLit)) {
+                std::string t(text_of(advance()));
+                mp.kind = IntPat{std::strtoll(t.c_str(), nullptr, 0)};
+            } else if (at(TokenKind::Minus) && peek().kind == TokenKind::IntLit) {
+                advance();
+                std::string t(text_of(advance()));
+                mp.kind = IntPat{-std::strtoll(t.c_str(), nullptr, 0)};
+            } else if (at(TokenKind::KwTrue) || at(TokenKind::KwFalse)) {
+                mp.kind = BoolPat{advance().kind == TokenKind::KwTrue};
+            } else if (at(TokenKind::Ident)) {
+                VariantPat vp;
+                std::string first(text_of(advance()));
+                if (match(TokenKind::Dot)) {
+                    vp.enum_name = std::move(first);
+                    if (at(TokenKind::Ident)) vp.variant = std::string(text_of(advance()));
+                } else {
+                    vp.variant = std::move(first);
+                }
+                if (match(TokenKind::LParen)) {
+                    while (!at_end() && !at(TokenKind::RParen)) {
+                        if (at(TokenKind::Ident) || at(TokenKind::Underscore)) {
+                            vp.bindings.emplace_back(text_of(advance()));
+                        } else {
+                            advance();
+                        }
+                        if (!match(TokenKind::Comma)) break;
+                    }
+                    expect(TokenKind::RParen, "`)`");
+                }
+                mp.kind = std::move(vp);
+            } else {
+                while (!at_end() && !at(TokenKind::FatArrow) && !at(TokenKind::RBrace)) advance();
+                mp.kind = WildcardPat{};
             }
-            arm.pattern = std::move(pat);
+            arm.pat = std::move(mp);
             if (expect(TokenKind::FatArrow, "`=>`")) {
                 arm.body = at(TokenKind::LBrace) ? parse_block() : parse_expr(0, true);
             }

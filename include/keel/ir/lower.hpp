@@ -4,6 +4,8 @@
 #include "keel/ir/ir.hpp"
 #include "keel/sema/checker.hpp"
 
+#include <variant>
+
 namespace keel::ir {
 
 class Lowerer {
@@ -16,16 +18,25 @@ public:
 private:
     const AstContext& ast_;
     const sema::SemaResult& sema_;
-    // Stack of deferred AST expressions per lexical block (emitted LIFO on block exit / return)
-    std::vector<std::vector<ExprId>> defer_scopes_;
+    std::string current_mono_fn_;
+    sema::SemTypeId current_fn_ret_ = sema::kInvalidType;
+
+    struct DeferCleanup { ExprId expr; };
+    struct ContextPopCleanup { uint64_t type_id = 0; };
+    using CleanupItem = std::variant<DeferCleanup, ContextPopCleanup>;
+
+    std::vector<std::vector<CleanupItem>> cleanup_scopes_;
     int tmp_counter_ = 0;
 
     std::string fresh_tmp(std::string_view prefix);
-    IrFunction lower_fn(const FnDecl& fn);
+    IrFunction lower_fn(const FnDecl& fn, const std::string& mangled_name,
+                        const std::vector<sema::SemTypeId>& param_types, sema::SemTypeId ret_type);
     std::vector<IrStmtPtr> lower_block_stmts(const BlockExpr& blk, bool is_fn_root);
     void lower_stmt(StmtId id, std::vector<IrStmtPtr>& out);
     IrExprPtr lower_expr(ExprId id);
-    void emit_defers(size_t from_scope_idx, std::vector<IrStmtPtr>& out);
+    IrExprPtr maybe_widen_result(IrExprPtr expr, sema::SemTypeId target_type);
+    void emit_cleanups(size_t from_scope_idx, std::vector<IrStmtPtr>& out);
+    std::vector<IrStmtPtr> snapshot_cleanups(size_t from_scope_idx);
 };
 
 }  // namespace keel::ir
