@@ -1,6 +1,7 @@
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/build/manifest.hpp"
+#include "keel/build/step_dag.hpp"
 #include "keel/comptime/eval.hpp"
 #include "keel/driver/loader.hpp"
 #include "keel/frontend/lexer.hpp"
@@ -164,6 +165,41 @@ void test_multifile_arena_app_llvm() {
 }
 
 }  // namespace
+
+void test_issue21_step_dag_and_lazypath() {
+    keel::build::StepDag dag;
+    auto gen = dag.add_step({0, "proto-gen", keel::build::StepKind::Run, false, "", {}, {}});
+    auto lp = dag.make_generated_output(gen, "order.pb.keel");
+    auto srv = dag.add_step({0, "order-gw", keel::build::StepKind::CompileExe, false, "", {}, {}});
+    dag.consume_lazy_path(srv, lp);
+    auto inst = dag.add_step({0, "install", keel::build::StepKind::Install, false, "bin/order-gw", {}, {}});
+    dag.depend_on(inst, srv);
+    // Unmounted step must be pruned out!
+    (void)dag.add_step({0, "unused-tool", keel::build::StepKind::CompileExe, false, "", {}, {}});
+
+    std::string err;
+    check(dag.validate(err), "valid StepDag should pass validation");
+    auto order = dag.prune_and_schedule(inst);
+    check(order.size() == 3 && order[0] == gen && order[1] == srv && order[2] == inst,
+          "reverse-reachable pruning must exclude unused-tool and preserve topological order");
+
+    // Verify source-readonly guard: Install depending on UpdateSourceFiles must fail
+    keel::build::StepDag bad_dag;
+    auto upd = bad_dag.add_step({0, "gen-src", keel::build::StepKind::UpdateSourceFiles, true, "", {}, {}});
+    auto ins2 = bad_dag.add_step({0, "install", keel::build::StepKind::Install, false, "bin/x", {}, {}});
+    bad_dag.depend_on(ins2, upd);
+    check(!bad_dag.validate(err) && err.find("UpdateSourceFiles") != std::string::npos,
+          "Install depending on UpdateSourceFiles must be rejected");
+
+    // Verify cycle detection
+    keel::build::StepDag cyc;
+    auto a = cyc.add_step({0, "a", keel::build::StepKind::Run, false, "", {}, {}});
+    auto b = cyc.add_step({0, "b", keel::build::StepKind::Run, false, "", {}, {}});
+    cyc.depend_on(a, b);
+    cyc.depend_on(b, a);
+    check(!cyc.validate(err) && err.find("cycle") != std::string::npos,
+          "StepDag cycle must be rejected");
+}
 
 void test_issue9_dual_track_and_type_metadata() {
     const std::string path = std::string(KEELC_EXAMPLE_DIR) + "/full_features_demo.keel";
@@ -534,6 +570,7 @@ int main() {
     test_issue7_comptime_and_annotations();
     test_issue8_tir_mgr_graph_and_policy();
     test_issue9_dual_track_and_type_metadata();
+    test_issue21_step_dag_and_lazypath();
     test_sema_rejects_unhandled_result_and_immutable_assign();
     test_sema_rejects_move_pure_and_trait_bounds();
     test_hello_world_llvm();

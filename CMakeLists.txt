@@ -81,7 +81,7 @@ add_dependencies(keel_codegen keel_rt)
 keel_enable_warnings(keel_codegen)
 
 # 5.5 build: Manifest (keel.mod / keel.work), fingerprint & Step DAG
-add_library(keel_build STATIC src/build/manifest.cpp)
+add_library(keel_build STATIC src/build/manifest.cpp src/build/step_dag.cpp)
 target_link_libraries(keel_build PUBLIC keel_frontend)
 keel_enable_warnings(keel_build)
 
