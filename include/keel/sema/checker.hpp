@@ -20,12 +20,15 @@ struct MonoFnInstance {
     SemTypeId self_type = kInvalidType;
 };
 
+enum class NewPlacement : uint8_t { ContextMem, DirectTarget };
+
 struct SemaResult {
     TypePool types;
     SymbolTable symbols;
     std::unordered_map<uint32_t, SemTypeId> expr_types;
     std::unordered_map<uint32_t, std::string> resolved_calls;
     std::unordered_map<uint32_t, SemTypeId> context_get_types;
+    std::unordered_map<uint32_t, NewPlacement> new_placements;
     std::vector<SemTypeId> mono_structs;
     std::vector<MonoFnInstance> mono_fns;
     std::unordered_map<std::string, std::unordered_map<uint32_t, SemTypeId>> mono_expr_types;
@@ -69,6 +72,7 @@ private:
     SemaResult res_;
     SemTypeId current_fn_ret_ = kInvalidType;
     bool in_pure_fn_ = false;
+    bool in_defer_ = false;
     std::string current_mono_fn_;
     std::string current_pkg_;
     std::unordered_map<std::string, SemTypeId> active_type_subst_;

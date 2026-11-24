@@ -25,6 +25,7 @@ struct StructFieldSem {
 struct StructTypeSem {
     std::string name;
     bool is_value = false;
+    bool is_view = false;
     bool is_context_value = false;
     uint64_t context_type_id = 0;
     std::vector<StructFieldSem> fields;
@@ -201,6 +202,23 @@ public:
     }
     [[nodiscard]] bool is_option(SemTypeId id) const noexcept {
         return id < types_.size() && std::holds_alternative<OptionTypeSem>(types_[id].kind);
+    }
+    [[nodiscard]] bool is_deep_value(SemTypeId id) const noexcept {
+        if (id >= types_.size()) return false;
+        return std::visit([&](const auto& v) -> bool {
+            using T = std::decay_t<decltype(v)>;
+            if constexpr (std::is_same_v<T, PrimType>) {
+                return v.kind != PrimType::Kind::ArenaMgr;
+            } else if constexpr (std::is_same_v<T, StructTypeSem>) {
+                return v.is_value && !v.is_view;
+            } else if constexpr (std::is_same_v<T, EnumTypeSem>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, OptionTypeSem>) {
+                return is_deep_value(v.inner);
+            } else {
+                return false;
+            }
+        }, types_[id].kind);
     }
     [[nodiscard]] bool is_error_union(SemTypeId id) const noexcept {
         return id < types_.size() && std::holds_alternative<ErrorUnionTypeSem>(types_[id].kind);

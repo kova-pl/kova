@@ -75,11 +75,13 @@ SemTypeId Checker::instantiate_struct(const StructDecl* decl, const std::vector<
 
     bool is_val = std::any_of(decl->annotations.begin(), decl->annotations.end(),
                               [](const Annotation& a) { return a.name == "value"; });
+    bool is_view = std::any_of(decl->annotations.begin(), decl->annotations.end(),
+                               [](const Annotation& a) { return a.name == "view"; });
     bool is_ctx = std::any_of(decl->annotations.begin(), decl->annotations.end(),
                               [](const Annotation& a) { return a.name == "context_value"; });
     uint64_t ctx_id = is_ctx ? next_context_id_++ : 0;
 
-    SemTypeId tid = res_.types.add(SemType{StructTypeSem{mangled, is_val, is_ctx, ctx_id, {}}});
+    SemTypeId tid = res_.types.add(SemType{StructTypeSem{mangled, is_val, is_view, is_ctx, ctx_id, {}, ""}});
     mono_struct_cache_[mangled] = tid;
     mono_struct_origin_[mangled] = {decl->name, targs};
     res_.symbols.define_type(mangled, tid);
@@ -307,10 +309,12 @@ void Checker::collect_decls(const FileAst& file) {
             }
             bool is_val = std::any_of(s->annotations.begin(), s->annotations.end(),
                                       [](const Annotation& a) { return a.name == "value"; });
+            bool is_view = std::any_of(s->annotations.begin(), s->annotations.end(),
+                                       [](const Annotation& a) { return a.name == "view"; });
             bool is_ctx = std::any_of(s->annotations.begin(), s->annotations.end(),
                                       [](const Annotation& a) { return a.name == "context_value"; });
             uint64_t ctx_id = is_ctx ? next_context_id_++ : 0;
-            SemTypeId tid = res_.types.add(SemType{StructTypeSem{s->name, is_val, is_ctx, ctx_id, {}, d.package_name}});
+            SemTypeId tid = res_.types.add(SemType{StructTypeSem{s->name, is_val, is_view, is_ctx, ctx_id, {}, d.package_name}});
             res_.symbols.define_type(s->name, tid);
         } else if (auto* e = std::get_if<EnumDecl>(&d.kind)) {
             EnumTypeSem es;
@@ -407,6 +411,27 @@ void Checker::collect_decls(const FileAst& file) {
                     res_.symbols.define_fn(std::move(sym));
                     mono_fn_cache_[mangled] = res_.mono_fns.size();
                     res_.mono_fns.push_back(std::move(inst));
+                }
+            }
+        }
+    }
+
+    // 3. Validate recursive @value deep immutability (E0213)
+    for (auto did : file.decls) {
+        const auto& d = ast_.decls.get(did.index);
+        if (auto* s = std::get_if<StructDecl>(&d.kind)) {
+            if (!s->type_params.empty()) continue;
+            if (auto tid = res_.symbols.lookup_type(s->name)) {
+                const auto& st = std::get<StructTypeSem>(res_.types.get(*tid).kind);
+                if (st.is_value) {
+                    for (const auto& f : st.fields) {
+                        if (!res_.types.is_deep_value(f.type)) {
+                            diag_.error("E0213", d.span,
+                                        "`@value` struct `" + st.name + "` cannot contain non-value field `" +
+                                            f.name + ": " + res_.types.to_string(f.type) + "`",
+                                        "mark the field type `@value` or remove `@value` from `" + st.name + "`");
+                        }
+                    }
                 }
             }
         }
@@ -526,6 +551,20 @@ void Checker::check_stmt(StmtId id) {
                 SemTypeId declared = s.type.valid() ? resolve_type(s.type) : kInvalidType;
                 SemTypeId init_t = check_expr(s.init, declared);
                 SemTypeId final_t = (declared != kInvalidType) ? declared : init_t;
+                if (s.init.valid()) {
+                    if (auto* id_init = std::get_if<IdentExpr>(&ast_.exprs.get(s.init.index).kind)) {
+                        if (id_init->path.size() == 1 && init_t < res_.types.size()) {
+                            if (auto* st = std::get_if<StructTypeSem>(&res_.types.get(init_t).kind)) {
+                                if (!st->is_value && !st->is_view) {
+                                    diag_.error("E0215", node.span,
+                                                "stack mutable struct `" + id_init->path[0] +
+                                                    "` cannot be implicitly copied",
+                                                "use `move " + id_init->path[0] + "` to transfer ownership");
+                                }
+                            }
+                        }
+                    }
+                }
                 if (declared != kInvalidType && !res_.types.compatible(declared, init_t)) {
                     diag_.error("E0202", node.span,
                                 "type mismatch in `let " + s.name + "`: expected `" +
@@ -551,6 +590,16 @@ void Checker::check_stmt(StmtId id) {
                 SemTypeId lhs_t = check_expr(s.target);
                 (void)is_lvalue_mutable(s.target, node.span);
                 SemTypeId rhs_t = check_expr(s.value, lhs_t);
+                if (std::holds_alternative<FieldExpr>(ast_.exprs.get(s.target.index).kind)) {
+                    const auto& rv = ast_.exprs.get(s.value.index);
+                    if (auto* u = std::get_if<UnaryExpr>(&rv.kind); u && u->op == TokenKind::KwNew) {
+                        res_.new_placements[s.value.index] = NewPlacement::DirectTarget;
+                    } else if (auto* c = std::get_if<CallExpr>(&rv.kind); c && c->args.size() == 1) {
+                        if (auto* u2 = std::get_if<UnaryExpr>(&ast_.exprs.get(c->args[0].index).kind); u2 && u2->op == TokenKind::KwNew) {
+                            res_.new_placements[c->args[0].index] = NewPlacement::DirectTarget;
+                        }
+                    }
+                }
                 if (!res_.types.compatible(lhs_t, rhs_t)) {
                     diag_.error("E0202", node.span,
                                 "cannot assign `" + res_.types.to_string(rhs_t) + "` to `" +
@@ -565,7 +614,10 @@ void Checker::check_stmt(StmtId id) {
                                     "`, found `" + res_.types.to_string(val_t) + "`");
                 }
             } else if constexpr (std::is_same_v<T, DeferStmt>) {
+                bool prev_defer = in_defer_;
+                in_defer_ = true;
                 (void)check_expr(s.expr);
+                in_defer_ = prev_defer;
             } else if constexpr (std::is_same_v<T, WhileStmt>) {
                 SemTypeId cond_t = check_expr(s.cond, res_.types.bool_type());
                 if (!res_.types.compatible(cond_t, res_.types.bool_type())) {
@@ -644,6 +696,13 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
                 if (e.op == TokenKind::KwNew) {
                     SemTypeId inner = check_expr(e.operand);
+                    if (inner < res_.types.size()) {
+                        if (auto* st = std::get_if<StructTypeSem>(&res_.types.get(inner).kind); st && st->is_view) {
+                            diag_.error("E0214", node.span,
+                                        "`@view` struct `" + st->name + "` is stack-only and cannot be allocated with `new`");
+                        }
+                    }
+                    res_.new_placements[id.index] = NewPlacement::ContextMem;
                     return res_.types.make_heap_ref(inner);
                 }
                 if (e.op == TokenKind::KwMove) {
@@ -662,6 +721,11 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     return op_t;
                 }
                 if (e.op == TokenKind::KwTry) {
+                    if (in_defer_) {
+                        diag_.error("E0216", node.span,
+                                    "`try` is forbidden inside `defer`",
+                                    "handle errors locally inside `defer` with `catch |_| {}`");
+                    }
                     SemTypeId inner = check_expr(e.operand);
                     if (!res_.types.is_result(inner)) {
                         if (!res_.types.is_error(inner)) {

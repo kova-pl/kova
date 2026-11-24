@@ -161,6 +161,69 @@ void test_multifile_arena_app_llvm() {
 
 }  // namespace
 
+void test_issue5_value_view_move_defer_placement() {
+    const std::string bad =
+        "struct MutBox { x: i64 }\n"
+        "@value struct BadVal { m: MutBox }\n"
+        "@view struct HeaderView { len: i64 }\n"
+        "enum E { Fail }\n"
+        "fn fallible() Result[i64, E] { return Ok(1) }\n"
+        "fn test_bad() Result[void, E] {\n"
+        "    let v = new HeaderView { len: 4 }\n"
+        "    let a = MutBox { x: 1 }\n"
+        "    let b = a\n"
+        "    defer { let _x = try fallible() }\n"
+        "    return Ok(void)\n"
+        "}\n";
+    keel::SourceFile src("issue5_bad.keel", bad);
+    keel::DiagEngine diag;
+    keel::Lexer lex(src, diag);
+    auto toks = lex.tokenize();
+    keel::AstContext ast;
+    keel::Parser parser(src, toks, ast, diag);
+    auto file = parser.parse_file();
+    keel::sema::Checker checker(ast, diag);
+    (void)checker.check(file);
+
+    bool e213 = false, e214 = false, e215 = false, e216 = false;
+    for (const auto& d : diag.diagnostics()) {
+        if (d.code == "E0213") e213 = true;
+        if (d.code == "E0214") e214 = true;
+        if (d.code == "E0215") e215 = true;
+        if (d.code == "E0216") e216 = true;
+    }
+    check(e213, "expected E0213 (@value containing mutable struct)");
+    check(e214, "expected E0214 (new @view struct)");
+    check(e215, "expected E0215 (implicit copy of stack mutable struct without move)");
+    check(e216, "expected E0216 (try inside defer)");
+
+    // Verify new_placements: standalone `let x = new Node{}` -> ContextMem, `sess.n = new Node{}` -> DirectTarget
+    const std::string good =
+        "struct Node { v: i64 }\n"
+        "struct Sess { n: Node }\n"
+        "fn test_place() void {\n"
+        "    let x = new Node { v: 1 }\n"
+        "    let s = new Sess { n: Node { v: 0 } }\n"
+        "    s.n = new Node { v: 2 }\n"
+        "}\n";
+    keel::SourceFile src2("issue5_place.keel", good);
+    keel::DiagEngine d2;
+    keel::Lexer l2(src2, d2);
+    auto t2 = l2.tokenize();
+    keel::AstContext a2;
+    keel::Parser p2(src2, t2, a2, d2);
+    auto f2 = p2.parse_file();
+    keel::sema::Checker c2(a2, d2);
+    auto res2 = c2.check(f2);
+
+    int ctx_cnt = 0, direct_cnt = 0;
+    for (const auto& [eid, pl] : res2.new_placements) {
+        if (pl == keel::sema::NewPlacement::ContextMem) ++ctx_cnt;
+        if (pl == keel::sema::NewPlacement::DirectTarget) ++direct_cnt;
+    }
+    check(ctx_cnt == 2 && direct_cnt == 1, "expected 2 ContextMem and 1 DirectTarget new placements");
+}
+
 void test_issue4_visibility_and_bmeta() {
     // 1. Cross-package private fn call (E0211) & pub struct with private field construction (E0212)
     keel::AstContext ast;
@@ -258,6 +321,7 @@ void test_issue3_scalars_and_canonical_error_unions() {
 int main() {
     test_issue3_scalars_and_canonical_error_unions();
     test_issue4_visibility_and_bmeta();
+    test_issue5_value_view_move_defer_placement();
     test_sema_rejects_unhandled_result_and_immutable_assign();
     test_sema_rejects_move_pure_and_trait_bounds();
     test_hello_world_llvm();
