@@ -23,7 +23,8 @@ function(keel_enable_warnings target)
 endfunction()
 
 # 0. runtime: Static native runtime linked into compiled Keel executables
-add_library(keel_rt STATIC src/runtime/keel_rt.c)
+add_library(keel_rt STATIC src/runtime/keel_rt.c src/runtime/rt_core.c)
+target_include_directories(keel_rt PUBLIC include)
 set_target_properties(keel_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # 1. common: Source, Span, DiagEngine, Arena
@@ -113,3 +114,8 @@ target_compile_definitions(keelc_pipeline_tests PRIVATE
 )
 keel_enable_warnings(keelc_pipeline_tests)
 add_test(NAME keelc_pipeline_tests COMMAND keelc_pipeline_tests)
+
+add_executable(keelc_runtime_tests tests/test_runtime.cpp)
+target_link_libraries(keelc_runtime_tests PRIVATE keel_rt)
+keel_enable_warnings(keelc_runtime_tests)
+add_test(NAME keelc_runtime_tests COMMAND keelc_runtime_tests)
