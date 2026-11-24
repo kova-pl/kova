@@ -23,7 +23,7 @@ function(keel_enable_warnings target)
 endfunction()
 
 # 0. runtime: Static native runtime linked into compiled Keel executables
-add_library(keel_rt STATIC src/runtime/keel_rt.c src/runtime/rt_core.c src/runtime/rt_mem.c src/runtime/rt_types.c)
+add_library(keel_rt STATIC src/runtime/keel_rt.c src/runtime/rt_core.c src/runtime/rt_mem.c src/runtime/rt_types.c src/runtime/rt_coro.c)
 target_include_directories(keel_rt PUBLIC include)
 set_target_properties(keel_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
 

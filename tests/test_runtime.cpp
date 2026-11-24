@@ -1,6 +1,8 @@
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_types.h"
+#include "keel/runtime/rt_coro.h"
+#include <vector>
 
 #include <iostream>
 
@@ -13,6 +15,53 @@ void check(bool cond, const char* msg) {
         std::cerr << "[FAIL] " << msg << "\n";
         ++g_failed;
     }
+}
+
+struct CoroTrace {
+    std::vector<int> log;
+};
+
+void coro_worker_a(void* arg) {
+    auto* t = static_cast<CoroTrace*>(arg);
+    t->log.push_back(1);
+    keel_coro_yield();
+    t->log.push_back(3);
+}
+
+void coro_worker_b(void* arg) {
+    auto* t = static_cast<CoroTrace*>(arg);
+    t->log.push_back(2);
+    keel_coro_yield();
+    t->log.push_back(4);
+}
+
+void test_issue15_stackful_coro_and_task_mgr() {
+    keel_task_mgr_t mgr;
+    keel_task_mgr_init(&mgr, KEEL_CONC_LOCAL, 2);
+
+    CoroTrace trace;
+    check(keel_task_mgr_spawn(&mgr, coro_worker_a, &trace) == KEEL_SPAWN_OK, "spawn A should succeed");
+    check(keel_task_mgr_spawn(&mgr, coro_worker_b, &trace) == KEEL_SPAWN_OK, "spawn B should succeed");
+    check(keel_task_mgr_spawn(&mgr, coro_worker_a, &trace) == KEEL_SPAWN_OVERLOADED,
+          "exceeding max_tasks must return KEEL_SPAWN_OVERLOADED backpressure");
+
+    keel_task_mgr_run_all(&mgr);
+    check(trace.log.size() == 4 && trace.log[0] == 1 && trace.log[1] == 2 &&
+              trace.log[2] == 3 && trace.log[3] == 4,
+          "x86_64 stackful coroutines must interleave [1, 2, 3, 4] via yield/resume");
+
+    keel_task_mgr_shutdown(&mgr);
+    check(keel_task_mgr_spawn(&mgr, coro_worker_a, &trace) == KEEL_SPAWN_SHUTTING_DOWN,
+          "spawn after shutdown must return KEEL_SPAWN_SHUTTING_DOWN");
+
+    keel_chan_i64_t ch;
+    keel_chan_i64_init(&ch, 2);
+    check(keel_chan_i64_try_send(&ch, 10) && keel_chan_i64_try_send(&ch, 20), "channel send within cap");
+    check(!keel_chan_i64_try_send(&ch, 30), "bounded channel must reject when full");
+    int64_t v1 = 0, v2 = 0;
+    check(keel_chan_i64_try_recv(&ch, &v1) && keel_chan_i64_try_recv(&ch, &v2) && v1 == 10 && v2 == 20,
+          "channel recv FIFO order");
+    keel_chan_i64_free(&ch);
 }
 
 void test_issue14_sso_arc_utf8_vec_and_cycle() {
@@ -112,6 +161,7 @@ int main() {
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();
     test_issue14_sso_arc_utf8_vec_and_cycle();
+    test_issue15_stackful_coro_and_task_mgr();
 
     if (g_failed == 0) {
         std::cout << "All keel runtime tests passed!\n";
