@@ -51,7 +51,7 @@ target_link_libraries(keel_sema PUBLIC keel_frontend)
 keel_enable_warnings(keel_sema)
 
 # 4. ir: Typed Mid-level IR, LIFO defer/context lowering & error union widening
-add_library(keel_ir STATIC src/ir/lower.cpp)
+add_library(keel_ir STATIC src/ir/lower.cpp src/ir/analysis.cpp)
 target_link_libraries(keel_ir PUBLIC keel_sema)
 keel_enable_warnings(keel_ir)
 

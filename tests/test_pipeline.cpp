@@ -5,6 +5,7 @@
 #include "keel/driver/loader.hpp"
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
+#include "keel/ir/analysis.hpp"
 #include "keel/ir/lower.hpp"
 #include "keel/sema/bmeta.hpp"
 #include "keel/sema/checker.hpp"
@@ -163,6 +164,46 @@ void test_multifile_arena_app_llvm() {
 }
 
 }  // namespace
+
+void test_issue8_tir_mgr_graph_and_policy() {
+    const std::string code =
+        "struct Item { x: i64 }\n"
+        "struct Cache { slot: i64 }\n"
+        "fn cross_mgr() void {\n"
+        "    let global_cache = new Cache { slot: 0 }\n"
+        "    let req = arena_create(1024)\n"
+        "    defer arena_destroy(req)\n"
+        "    with (mem: req) {\n"
+        "        let tmp = new Item { x: 7 }\n"
+        "        global_cache.slot = tmp.x\n"
+        "    }\n"
+        "}\n";
+    keel::SourceFile src("issue8.keel", code);
+    keel::DiagEngine diag;
+    keel::Lexer lex(src, diag);
+    auto toks = lex.tokenize();
+    keel::AstContext ast;
+    keel::Parser parser(src, toks, ast, diag);
+    auto file = parser.parse_file();
+    keel::sema::Checker checker(ast, diag);
+    auto sema = checker.check(file);
+    keel::ir::Lowerer lowerer(ast, sema);
+    auto ir_mod = lowerer.lower(file);
+
+    keel::ir::TirAnalyzer analyzer(diag);
+    keel::ir::MgrPolicy policy{{"Global", "ConnPool", "Request"}};
+    auto res = analyzer.analyze(ir_mod, policy);
+
+    check(!res.mgr_graph.edges.empty(), "mgr-graph should record Global -> Request hold edge");
+    check(res.mgr_graph.to_mermaid().find("Global -->|cross_mgr.slot| Request") != std::string::npos,
+          "mgr-graph Mermaid export should include cross-manager edge");
+    check(res.mgr_graph.to_json().find("\"may-hold\"") != std::string::npos,
+          "mgr-graph JSON export should include may-hold edge");
+
+    bool e241 = false;
+    for (const auto& d : diag.diagnostics()) if (d.code == "E0241") e241 = true;
+    check(e241, "expected E0241 @mgr_policy violation when Global holds Request");
+}
 
 void test_issue7_comptime_and_annotations() {
     const std::string code =
@@ -460,6 +501,7 @@ int main() {
     test_issue20_manifest_and_default_dag();
     test_issue6_traits_effects_and_domain_scope();
     test_issue7_comptime_and_annotations();
+    test_issue8_tir_mgr_graph_and_policy();
     test_sema_rejects_unhandled_result_and_immutable_assign();
     test_sema_rejects_move_pure_and_trait_bounds();
     test_hello_world_llvm();
