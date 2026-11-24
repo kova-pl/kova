@@ -1,0 +1,314 @@
+#pragma once
+
+#include "keel/arena.hpp"
+#include "keel/source.hpp"
+#include "keel/token.hpp"
+
+#include <ostream>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace keel {
+
+struct TypeTag {};
+struct ExprTag {};
+struct StmtTag {};
+struct DeclTag {};
+
+using TypeId = Handle<TypeTag>;
+using ExprId = Handle<ExprTag>;
+using StmtId = Handle<StmtTag>;
+using DeclId = Handle<DeclTag>;
+
+struct Annotation {
+    Span span{};
+    std::string name;
+    std::vector<std::string> args;
+};
+
+struct TypeParam {
+    Span span{};
+    std::string name;
+    std::vector<TypeId> bounds;
+};
+
+struct Param {
+    Span span{};
+    bool is_mut = false;
+    bool is_own = false;
+    std::string name;
+    TypeId type{};
+};
+
+// ---------------- Types ----------------
+struct NamedType {
+    std::vector<std::string> path;
+    std::vector<TypeId> type_args;
+};
+struct SliceType {
+    bool is_mut = false;
+    TypeId elem{};
+};
+struct DynType {
+    TypeId trait_type{};
+};
+struct FnType {
+    std::vector<TypeId> params;
+    TypeId ret{};
+};
+struct UnionType {
+    std::vector<TypeId> members;
+};
+struct VoidType {};
+struct ErrorType {};
+
+struct TypeNode {
+    Span span{};
+    std::variant<NamedType, SliceType, DynType, FnType, UnionType, VoidType, ErrorType> kind;
+};
+
+// ---------------- Expressions ----------------
+struct IntExpr { std::string text; };
+struct FloatExpr { std::string text; };
+struct StringExpr { std::string text; };
+struct CharExpr { std::string text; };
+struct BoolExpr { bool value = false; };
+struct VoidExpr {};
+struct ContextExpr {};
+struct IdentExpr {
+    std::vector<std::string> path;
+    std::vector<TypeId> type_args;
+};
+struct UnaryExpr {
+    TokenKind op = TokenKind::Invalid;
+    ExprId operand{};
+};
+struct BinaryExpr {
+    TokenKind op = TokenKind::Invalid;
+    ExprId lhs{};
+    ExprId rhs{};
+};
+struct CastExpr {
+    ExprId expr{};
+    TypeId target{};
+};
+struct CallExpr {
+    ExprId callee{};
+    std::vector<ExprId> args;
+};
+struct IndexExpr {
+    ExprId base{};
+    ExprId index{};
+};
+struct FieldExpr {
+    ExprId base{};
+    std::string field;
+    std::vector<TypeId> type_args;
+};
+struct StructLitField {
+    std::string name;
+    ExprId value{};
+};
+struct StructLitExpr {
+    std::vector<std::string> path;
+    std::vector<TypeId> type_args;
+    std::vector<StructLitField> fields;
+};
+struct ArrayLitExpr {
+    std::vector<ExprId> elems;
+};
+struct ClosureExpr {
+    std::vector<std::string> params;
+    ExprId body{};
+};
+struct CatchExpr {
+    ExprId lhs{};
+    std::string err_binding;  // "_" or ident
+    ExprId handler{};
+};
+struct BlockExpr {
+    std::vector<StmtId> stmts;
+    ExprId tail{};
+};
+struct IfExpr {
+    ExprId cond{};
+    ExprId then_branch{};
+    ExprId else_branch{};
+};
+struct MatchArm {
+    Span span{};
+    std::string pattern;  // Simplified Stage-0 pattern summary
+    ExprId body{};
+};
+struct MatchExpr {
+    ExprId scrutinee{};
+    std::vector<MatchArm> arms;
+};
+struct WithBinding {
+    std::string name;  // e.g. "mem", "task", "err", or "" for @context_value expr
+    ExprId value{};
+};
+struct WithExpr {
+    std::vector<WithBinding> bindings;
+    ExprId body{};
+};
+struct ErrorExpr {};
+
+struct ExprNode {
+    Span span{};
+    std::variant<
+        IntExpr, FloatExpr, StringExpr, CharExpr, BoolExpr, VoidExpr, ContextExpr,
+        IdentExpr, UnaryExpr, BinaryExpr, CastExpr, CallExpr, IndexExpr, FieldExpr,
+        StructLitExpr, ArrayLitExpr, ClosureExpr, CatchExpr, BlockExpr, IfExpr,
+        MatchExpr, WithExpr, ErrorExpr>
+        kind;
+};
+
+// ---------------- Statements ----------------
+struct LetStmt {
+    bool is_mut = false;
+    std::string name;
+    TypeId type{};
+    ExprId init{};
+};
+struct AssignStmt {
+    TokenKind op = TokenKind::Eq;
+    ExprId target{};
+    ExprId value{};
+};
+struct ReturnStmt {
+    ExprId value{};
+};
+struct DeferStmt {
+    ExprId expr{};
+};
+struct WhileStmt {
+    ExprId cond{};
+    ExprId body{};
+};
+struct ForStmt {
+    std::string binding;
+    ExprId iter{};
+    ExprId body{};
+};
+struct BreakStmt {};
+struct ContinueStmt {};
+struct ExprStmt {
+    ExprId expr{};
+};
+
+struct StmtNode {
+    Span span{};
+    std::variant<
+        LetStmt, AssignStmt, ReturnStmt, DeferStmt,
+        WhileStmt, ForStmt, BreakStmt, ContinueStmt, ExprStmt>
+        kind;
+};
+
+// ---------------- Declarations ----------------
+struct FieldDecl {
+    Span span{};
+    bool is_pub = false;
+    std::vector<Annotation> annotations;
+    std::string name;
+    TypeId type{};
+};
+
+struct StructDecl {
+    bool is_pub = false;
+    std::vector<Annotation> annotations;
+    std::string name;
+    std::vector<TypeParam> type_params;
+    std::vector<FieldDecl> fields;
+};
+
+struct EnumVariant {
+    Span span{};
+    std::string name;
+    std::vector<TypeId> tuple_fields;
+    std::vector<FieldDecl> struct_fields;
+};
+
+struct EnumDecl {
+    bool is_pub = false;
+    std::vector<Annotation> annotations;
+    std::string name;
+    std::vector<TypeParam> type_params;
+    std::vector<EnumVariant> variants;
+};
+
+struct FnDecl {
+    bool is_pub = false;
+    bool is_comptime = false;
+    std::vector<Annotation> annotations;
+    std::string name;
+    std::vector<TypeParam> type_params;
+    std::vector<Param> params;
+    TypeId ret_type{};
+    ExprId body{};  // invalid if signature-only in trait
+};
+
+struct TraitDecl {
+    bool is_pub = false;
+    std::vector<Annotation> annotations;
+    std::string name;
+    std::vector<TypeParam> type_params;
+    std::vector<DeclId> methods;
+};
+
+struct ImplDecl {
+    std::vector<Annotation> annotations;
+    std::vector<TypeParam> type_params;
+    TypeId trait_type{};   // optional
+    TypeId target_type{};
+    std::vector<DeclId> methods;
+};
+
+struct TypeAliasDecl {
+    bool is_pub = false;
+    std::vector<Annotation> annotations;
+    std::string name;
+    std::vector<TypeParam> type_params;
+    TypeId target{};
+};
+
+struct TestDecl {
+    TokenKind kind = TokenKind::KwTest;  // test / fuzz / bench
+    std::vector<Annotation> annotations;
+    std::string name;
+    ExprId body{};
+};
+
+struct DeclNode {
+    Span span{};
+    std::variant<StructDecl, EnumDecl, FnDecl, TraitDecl, ImplDecl, TypeAliasDecl, TestDecl> kind;
+};
+
+struct ImportDecl {
+    Span span{};
+    std::vector<std::string> path;
+    std::string alias;
+};
+
+struct AstContext {
+    Pool<TypeNode> types;
+    Pool<ExprNode> exprs;
+    Pool<StmtNode> stmts;
+    Pool<DeclNode> decls;
+
+    TypeId add_type(TypeNode node) { return TypeId{types.emplace(std::move(node))}; }
+    ExprId add_expr(ExprNode node) { return ExprId{exprs.emplace(std::move(node))}; }
+    StmtId add_stmt(StmtNode node) { return StmtId{stmts.emplace(std::move(node))}; }
+    DeclId add_decl(DeclNode node) { return DeclId{decls.emplace(std::move(node))}; }
+};
+
+struct FileAst {
+    std::vector<std::string> package_path;
+    std::vector<ImportDecl> imports;
+    std::vector<DeclId> decls;
+};
+
+void dump_ast(const AstContext& ctx, const FileAst& file, std::ostream& out);
+
+}  // namespace keel

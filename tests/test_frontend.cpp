@@ -1,0 +1,134 @@
+#include "keel/ast.hpp"
+#include "keel/diag.hpp"
+#include "keel/lexer.hpp"
+#include "keel/parser.hpp"
+#include "keel/source.hpp"
+
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+
+namespace {
+
+int g_failed = 0;
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::cerr << "[FAIL] " << msg << "\n";
+        ++g_failed;
+    }
+}
+
+std::string read_file(const std::string& path) {
+    std::ifstream ifs(path);
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    return ss.str();
+}
+
+void test_lexer_asi_and_comments() {
+    const std::string code =
+        "/* outer /* nested */ still comment */\n"
+        "let x = foo()\n"
+        "  .bar()\n"
+        "  orelse 42\n"
+        "return x\n";
+    keel::SourceFile src("inline.keel", code);
+    keel::DiagEngine diag;
+    keel::Lexer lex(src, diag);
+    auto toks = lex.tokenize();
+
+    check(!diag.has_errors(), "nested comment & ASI should lex without errors");
+
+    int synthetic_semis = 0;
+    for (const auto& t : toks) {
+        if (t.kind == keel::TokenKind::Semi && t.is_synthetic_semi()) {
+            ++synthetic_semis;
+        }
+    }
+    // Line 1 (`foo()` followed by `.bar()`) & Line 2 (`.bar()` followed by `orelse`) MUST NOT insert ASI semi.
+    // Line 3 (`orelse 42`) and Line 4 (`return x`) SHOULD insert ASI semi.
+    check(synthetic_semis == 2, "ASI should insert exactly 2 synthetic semicolons");
+}
+
+void test_pratt_precedence() {
+    const std::string code =
+        "fn calc(a: i64, b: i64) -> i64 {\n"
+        "    return a + b * 2 == 10 && true || false\n"
+        "}\n";
+    keel::SourceFile src("pratt.keel", code);
+    keel::DiagEngine diag;
+    keel::Lexer lex(src, diag);
+    auto toks = lex.tokenize();
+    keel::AstContext ctx;
+    keel::Parser parser(src, toks, ctx, diag);
+    auto file = parser.parse_file();
+
+    check(!diag.has_errors(), "Pratt expression should parse cleanly");
+    check(file.decls.size() == 1, "expected 1 fn decl");
+
+    std::ostringstream dump;
+    keel::dump_ast(ctx, file, dump);
+    const std::string out = dump.str();
+    // Top-level binary op in return should be `||`
+    check(out.find("(bin ||") != std::string::npos, "Pratt top operator should be ||");
+    check(out.find("(bin &&") != std::string::npos, "Pratt should parse && under ||");
+    check(out.find("(bin *") != std::string::npos, "Pratt should parse * with tighter binding");
+}
+
+void test_fixture_pass(const std::string& rel_path, size_t expected_decls) {
+    const std::string full = std::string(KEELC_FIXTURE_DIR) + "/" + rel_path;
+    keel::SourceFile src(full, read_file(full));
+    keel::DiagEngine diag;
+    keel::Lexer lex(src, diag);
+    auto toks = lex.tokenize();
+    keel::AstContext ctx;
+    keel::Parser parser(src, toks, ctx, diag);
+    auto file = parser.parse_file();
+
+    if (diag.has_errors()) {
+        diag.emit_human(src, std::cerr);
+    }
+    check(!diag.has_errors(), ("fixture should pass: " + rel_path).c_str());
+    check(file.decls.size() == expected_decls, ("unexpected decl count in " + rel_path).c_str());
+}
+
+void test_fixture_fail_and_json() {
+    const std::string full = std::string(KEELC_FIXTURE_DIR) + "/fail/bad_syntax.keel";
+    keel::SourceFile src(full, read_file(full));
+    keel::DiagEngine diag;
+    keel::Lexer lex(src, diag);
+    auto toks = lex.tokenize();
+    keel::AstContext ctx;
+    keel::Parser parser(src, toks, ctx, diag);
+    auto file = parser.parse_file();
+
+    check(diag.has_errors(), "bad_syntax.keel should report errors");
+    check(diag.error_count() >= 2, "parser should recover and report multiple errors");
+    check(!file.decls.empty(), "parser should still recover valid declarations");
+
+    std::ostringstream json;
+    diag.emit_json(src, json);
+    const std::string j = json.str();
+    check(j.find("\"diagnostics\"") != std::string::npos, "JSON output should include diagnostics key");
+    check(j.find("\"code\": \"E01") != std::string::npos, "JSON output should include parser error code");
+}
+
+}  // namespace
+
+int main() {
+    test_lexer_asi_and_comments();
+    test_pratt_precedence();
+    test_fixture_pass("pass/order_service.keel", 5);
+    test_fixture_pass("pass/managers_traits.keel", 6);
+    test_fixture_fail_and_json();
+
+    if (g_failed == 0) {
+        std::cout << "All keelc Stage-0 frontend tests passed!\n";
+        return 0;
+    }
+    std::cerr << g_failed << " test(s) failed.\n";
+    return 1;
+}

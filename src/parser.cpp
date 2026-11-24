@@ -1,0 +1,1299 @@
+#include "keel/parser.hpp"
+
+#include <sstream>
+
+namespace keel {
+
+const Token& Parser::cur() const noexcept {
+    return tokens_[pos_ < tokens_.size() ? pos_ : tokens_.size() - 1];
+}
+
+const Token& Parser::peek(size_t ahead) const noexcept {
+    const size_t idx = pos_ + ahead;
+    return tokens_[idx < tokens_.size() ? idx : tokens_.size() - 1];
+}
+
+const Token& Parser::advance() noexcept {
+    const Token& t = cur();
+    if (pos_ + 1 < tokens_.size()) ++pos_;
+    return t;
+}
+
+bool Parser::match(TokenKind kind) noexcept {
+    if (at(kind)) {
+        advance();
+        return true;
+    }
+    return false;
+}
+
+bool Parser::expect(TokenKind kind, std::string_view what) {
+    if (at(kind)) {
+        advance();
+        return true;
+    }
+    diag_.error("E0101", cur().span(),
+                "expected " + std::string(what) + ", found `" + std::string(token_kind_name(cur().kind)) + "`");
+    return false;
+}
+
+void Parser::skip_semis() noexcept {
+    while (at(TokenKind::Semi)) {
+        advance();
+    }
+}
+
+void Parser::sync_to_stmt_boundary() noexcept {
+    while (!at_end()) {
+        if (at(TokenKind::Semi)) {
+            advance();
+            return;
+        }
+        if (at(TokenKind::RBrace)) return;
+        switch (cur().kind) {
+            case TokenKind::KwLet:
+            case TokenKind::KwReturn:
+            case TokenKind::KwDefer:
+            case TokenKind::KwIf:
+            case TokenKind::KwWhile:
+            case TokenKind::KwFor:
+            case TokenKind::KwMatch:
+            case TokenKind::KwWith:
+                return;
+            default:
+                advance();
+                break;
+        }
+    }
+}
+
+void Parser::sync_to_decl_boundary() noexcept {
+    while (!at_end()) {
+        switch (cur().kind) {
+            case TokenKind::At:
+            case TokenKind::KwPub:
+            case TokenKind::KwStruct:
+            case TokenKind::KwEnum:
+            case TokenKind::KwTrait:
+            case TokenKind::KwImpl:
+            case TokenKind::KwFn:
+            case TokenKind::KwComptime:
+            case TokenKind::KwType:
+            case TokenKind::KwTest:
+            case TokenKind::KwFuzz:
+            case TokenKind::KwBench:
+                return;
+            default:
+                advance();
+                break;
+        }
+    }
+}
+
+std::vector<std::string> Parser::parse_path() {
+    std::vector<std::string> segs;
+    if (at(TokenKind::Ident)) {
+        segs.emplace_back(text_of(advance()));
+    } else {
+        diag_.error("E0102", cur().span(), "expected identifier in path");
+        return segs;
+    }
+    while (match(TokenKind::Dot)) {
+        if (at(TokenKind::Ident)) {
+            segs.emplace_back(text_of(advance()));
+        } else {
+            diag_.error("E0102", cur().span(), "expected identifier after `.`");
+            break;
+        }
+    }
+    return segs;
+}
+
+std::vector<Annotation> Parser::parse_annotations() {
+    std::vector<Annotation> out;
+    while (at(TokenKind::At)) {
+        const uint32_t start = advance().offset;
+        Annotation a;
+        if (at(TokenKind::Ident)) {
+            a.name = std::string(text_of(advance()));
+        } else {
+            diag_.error("E0103", cur().span(), "expected annotation name after `@`");
+            break;
+        }
+        if (match(TokenKind::LParen)) {
+            int depth = 1;
+            std::string arg;
+            while (!at_end() && depth > 0) {
+                if (at(TokenKind::LParen)) {
+                    ++depth;
+                    arg += text_of(advance());
+                } else if (at(TokenKind::RParen)) {
+                    --depth;
+                    if (depth == 0) {
+                        advance();
+                        if (!arg.empty()) a.args.push_back(std::move(arg));
+                        break;
+                    }
+                    arg += text_of(advance());
+                } else if (depth == 1 && match(TokenKind::Comma)) {
+                    a.args.push_back(std::move(arg));
+                    arg.clear();
+                } else {
+                    if (!arg.empty()) arg += ' ';
+                    arg += text_of(advance());
+                }
+            }
+        }
+        a.span = Span{start, cur().offset - start};
+        out.push_back(std::move(a));
+        skip_semis();
+    }
+    return out;
+}
+
+std::vector<TypeParam> Parser::parse_type_params() {
+    std::vector<TypeParam> params;
+    if (!match(TokenKind::LBracket)) return params;
+    while (!at_end() && !at(TokenKind::RBracket)) {
+        const uint32_t start = cur().offset;
+        TypeParam tp;
+        if (at(TokenKind::Ident)) {
+            tp.name = std::string(text_of(advance()));
+        } else {
+            diag_.error("E0104", cur().span(), "expected type parameter name");
+            break;
+        }
+        if (match(TokenKind::Colon)) {
+            tp.bounds.push_back(parse_type());
+            while (match(TokenKind::Plus)) {
+                tp.bounds.push_back(parse_type());
+            }
+        }
+        tp.span = Span{start, cur().offset - start};
+        params.push_back(std::move(tp));
+        if (!match(TokenKind::Comma)) break;
+    }
+    expect(TokenKind::RBracket, "`]`");
+    return params;
+}
+
+FileAst Parser::parse_file() {
+    FileAst file;
+    skip_semis();
+
+    if (match(TokenKind::KwPackage)) {
+        file.package_path = parse_path();
+        skip_semis();
+    }
+
+    while (at(TokenKind::KwImport)) {
+        const uint32_t start = advance().offset;
+        ImportDecl imp;
+        imp.path = parse_path();
+        if (match(TokenKind::KwAs)) {
+            if (at(TokenKind::Ident)) {
+                imp.alias = std::string(text_of(advance()));
+            } else {
+                diag_.error("E0105", cur().span(), "expected alias identifier after `as`");
+            }
+        }
+        imp.span = Span{start, cur().offset - start};
+        file.imports.push_back(std::move(imp));
+        skip_semis();
+    }
+
+    while (!at_end()) {
+        skip_semis();
+        if (at_end()) break;
+        const size_t before = pos_;
+        DeclId d = parse_decl();
+        if (d.valid()) {
+            file.decls.push_back(d);
+        }
+        if (pos_ == before) {
+            advance();
+        }
+        skip_semis();
+    }
+    return file;
+}
+
+DeclId Parser::parse_decl() {
+    const uint32_t start = cur().offset;
+    auto annos = parse_annotations();
+    const bool is_pub = match(TokenKind::KwPub);
+    const bool is_comptime = match(TokenKind::KwComptime);
+
+    switch (cur().kind) {
+        case TokenKind::KwStruct: return parse_struct(is_pub, std::move(annos), start);
+        case TokenKind::KwEnum: return parse_enum(is_pub, std::move(annos), start);
+        case TokenKind::KwTrait: return parse_trait(is_pub, std::move(annos), start);
+        case TokenKind::KwImpl: return parse_impl(std::move(annos), start);
+        case TokenKind::KwFn: return parse_fn(is_pub, is_comptime, std::move(annos), start, true);
+        case TokenKind::KwType: return parse_type_alias(is_pub, std::move(annos), start);
+        case TokenKind::KwTest:
+        case TokenKind::KwFuzz:
+        case TokenKind::KwBench:
+            return parse_test_decl(std::move(annos), start);
+        default:
+            diag_.error("E0106", cur().span(),
+                        "expected top-level declaration, found `" + std::string(token_kind_name(cur().kind)) + "`");
+            sync_to_decl_boundary();
+            return DeclId{};
+    }
+}
+
+DeclId Parser::parse_struct(bool is_pub, std::vector<Annotation> annos, uint32_t start) {
+    advance();  // struct
+    StructDecl s;
+    s.is_pub = is_pub;
+    s.annotations = std::move(annos);
+    if (at(TokenKind::Ident)) {
+        s.name = std::string(text_of(advance()));
+    } else {
+        diag_.error("E0107", cur().span(), "expected struct name");
+    }
+    s.type_params = parse_type_params();
+
+    if (match(TokenKind::LBrace)) {
+        skip_semis();
+        while (!at_end() && !at(TokenKind::RBrace)) {
+            const uint32_t fstart = cur().offset;
+            FieldDecl f;
+            f.annotations = parse_annotations();
+            f.is_pub = match(TokenKind::KwPub);
+            if (at(TokenKind::Ident)) {
+                f.name = std::string(text_of(advance()));
+            } else {
+                diag_.error("E0108", cur().span(), "expected field name");
+                sync_to_stmt_boundary();
+                skip_semis();
+                continue;
+            }
+            expect(TokenKind::Colon, "`:`");
+            f.type = parse_type();
+            f.span = Span{fstart, cur().offset - fstart};
+            s.fields.push_back(std::move(f));
+            match(TokenKind::Comma);
+            skip_semis();
+        }
+        expect(TokenKind::RBrace, "`}`");
+    }
+    return ctx_.add_decl(DeclNode{Span{start, cur().offset - start}, std::move(s)});
+}
+
+DeclId Parser::parse_enum(bool is_pub, std::vector<Annotation> annos, uint32_t start) {
+    advance();  // enum
+    EnumDecl e;
+    e.is_pub = is_pub;
+    e.annotations = std::move(annos);
+    if (at(TokenKind::Ident)) {
+        e.name = std::string(text_of(advance()));
+    } else {
+        diag_.error("E0109", cur().span(), "expected enum name");
+    }
+    e.type_params = parse_type_params();
+
+    if (expect(TokenKind::LBrace, "`{`")) {
+        skip_semis();
+        while (!at_end() && !at(TokenKind::RBrace)) {
+            const uint32_t vstart = cur().offset;
+            EnumVariant v;
+            if (at(TokenKind::Ident)) {
+                v.name = std::string(text_of(advance()));
+            } else {
+                diag_.error("E0110", cur().span(), "expected enum variant name");
+                sync_to_stmt_boundary();
+                skip_semis();
+                continue;
+            }
+            if (match(TokenKind::LParen)) {
+                while (!at_end() && !at(TokenKind::RParen)) {
+                    v.tuple_fields.push_back(parse_type());
+                    if (!match(TokenKind::Comma)) break;
+                }
+                expect(TokenKind::RParen, "`)`");
+            } else if (match(TokenKind::LBrace)) {
+                skip_semis();
+                while (!at_end() && !at(TokenKind::RBrace)) {
+                    const uint32_t fstart = cur().offset;
+                    FieldDecl f;
+                    if (at(TokenKind::Ident)) f.name = std::string(text_of(advance()));
+                    expect(TokenKind::Colon, "`:`");
+                    f.type = parse_type();
+                    f.span = Span{fstart, cur().offset - fstart};
+                    v.struct_fields.push_back(std::move(f));
+                    match(TokenKind::Comma);
+                    skip_semis();
+                }
+                expect(TokenKind::RBrace, "`}`");
+            }
+            v.span = Span{vstart, cur().offset - vstart};
+            e.variants.push_back(std::move(v));
+            match(TokenKind::Comma);
+            skip_semis();
+        }
+        expect(TokenKind::RBrace, "`}`");
+    }
+    return ctx_.add_decl(DeclNode{Span{start, cur().offset - start}, std::move(e)});
+}
+
+DeclId Parser::parse_trait(bool is_pub, std::vector<Annotation> annos, uint32_t start) {
+    advance();  // trait
+    TraitDecl t;
+    t.is_pub = is_pub;
+    t.annotations = std::move(annos);
+    if (at(TokenKind::Ident)) {
+        t.name = std::string(text_of(advance()));
+    } else {
+        diag_.error("E0111", cur().span(), "expected trait name");
+    }
+    t.type_params = parse_type_params();
+
+    if (expect(TokenKind::LBrace, "`{`")) {
+        skip_semis();
+        while (!at_end() && !at(TokenKind::RBrace)) {
+            const uint32_t mstart = cur().offset;
+            auto mannos = parse_annotations();
+            const bool mpub = match(TokenKind::KwPub);
+            const bool mct = match(TokenKind::KwComptime);
+            if (at(TokenKind::KwFn)) {
+                t.methods.push_back(parse_fn(mpub, mct, std::move(mannos), mstart, true));
+            } else {
+                diag_.error("E0112", cur().span(), "expected `fn` inside trait");
+                sync_to_stmt_boundary();
+            }
+            skip_semis();
+        }
+        expect(TokenKind::RBrace, "`}`");
+    }
+    return ctx_.add_decl(DeclNode{Span{start, cur().offset - start}, std::move(t)});
+}
+
+DeclId Parser::parse_impl(std::vector<Annotation> annos, uint32_t start) {
+    advance();  // impl
+    ImplDecl imp;
+    imp.annotations = std::move(annos);
+    imp.type_params = parse_type_params();
+
+    TypeId first = parse_type();
+    if (match(TokenKind::KwFor)) {
+        imp.trait_type = first;
+        imp.target_type = parse_type();
+    } else {
+        imp.target_type = first;
+    }
+
+    if (expect(TokenKind::LBrace, "`{`")) {
+        skip_semis();
+        while (!at_end() && !at(TokenKind::RBrace)) {
+            const uint32_t mstart = cur().offset;
+            auto mannos = parse_annotations();
+            const bool mpub = match(TokenKind::KwPub);
+            const bool mct = match(TokenKind::KwComptime);
+            if (at(TokenKind::KwFn)) {
+                imp.methods.push_back(parse_fn(mpub, mct, std::move(mannos), mstart, true));
+            } else {
+                diag_.error("E0113", cur().span(), "expected `fn` inside impl");
+                sync_to_stmt_boundary();
+            }
+            skip_semis();
+        }
+        expect(TokenKind::RBrace, "`}`");
+    }
+    return ctx_.add_decl(DeclNode{Span{start, cur().offset - start}, std::move(imp)});
+}
+
+DeclId Parser::parse_fn(bool is_pub, bool is_comptime, std::vector<Annotation> annos,
+                        uint32_t start, bool allow_body) {
+    advance();  // fn
+    FnDecl f;
+    f.is_pub = is_pub;
+    f.is_comptime = is_comptime;
+    f.annotations = std::move(annos);
+
+    if (at(TokenKind::Ident)) {
+        f.name = std::string(text_of(advance()));
+    } else {
+        diag_.error("E0114", cur().span(), "expected function name");
+    }
+    f.type_params = parse_type_params();
+
+    if (expect(TokenKind::LParen, "`(`")) {
+        while (!at_end() && !at(TokenKind::RParen)) {
+            const uint32_t pstart = cur().offset;
+            Param p;
+            p.is_mut = match(TokenKind::KwMut);
+            p.is_own = match(TokenKind::KwOwn);
+            if (!p.is_mut) p.is_mut = match(TokenKind::KwMut);
+            if (at(TokenKind::Ident)) {
+                p.name = std::string(text_of(advance()));
+            } else {
+                diag_.error("E0115", cur().span(), "expected parameter name");
+                break;
+            }
+            if (match(TokenKind::Colon)) {
+                p.type = parse_type();
+            }
+            p.span = Span{pstart, cur().offset - pstart};
+            f.params.push_back(std::move(p));
+            if (!match(TokenKind::Comma)) break;
+        }
+        expect(TokenKind::RParen, "`)`");
+    }
+
+    if (match(TokenKind::Arrow)) {
+        f.ret_type = parse_type();
+    }
+    if (allow_body && at(TokenKind::LBrace)) {
+        f.body = parse_block();
+    } else {
+        match(TokenKind::Semi);
+    }
+    return ctx_.add_decl(DeclNode{Span{start, cur().offset - start}, std::move(f)});
+}
+
+DeclId Parser::parse_type_alias(bool is_pub, std::vector<Annotation> annos, uint32_t start) {
+    advance();  // type
+    TypeAliasDecl t;
+    t.is_pub = is_pub;
+    t.annotations = std::move(annos);
+    if (at(TokenKind::Ident)) {
+        t.name = std::string(text_of(advance()));
+    } else {
+        diag_.error("E0116", cur().span(), "expected type alias name");
+    }
+    t.type_params = parse_type_params();
+    expect(TokenKind::Eq, "`=`");
+    t.target = parse_type();
+    return ctx_.add_decl(DeclNode{Span{start, cur().offset - start}, std::move(t)});
+}
+
+DeclId Parser::parse_test_decl(std::vector<Annotation> annos, uint32_t start) {
+    TestDecl t;
+    t.kind = advance().kind;
+    t.annotations = std::move(annos);
+    if (at(TokenKind::StringLit)) {
+        t.name = std::string(text_of(advance()));
+    } else {
+        diag_.error("E0117", cur().span(), "expected test name string literal");
+    }
+    if (at(TokenKind::LBrace)) {
+        t.body = parse_block();
+    } else {
+        expect(TokenKind::LBrace, "`{`");
+    }
+    return ctx_.add_decl(DeclNode{Span{start, cur().offset - start}, std::move(t)});
+}
+
+// ---------------- Types ----------------
+
+TypeId Parser::parse_type() {
+    const uint32_t start = cur().offset;
+    TypeId first = parse_primary_type();
+    if (!at(TokenKind::Pipe)) return first;
+
+    UnionType u;
+    u.members.push_back(first);
+    while (match(TokenKind::Pipe)) {
+        u.members.push_back(parse_primary_type());
+    }
+    return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, std::move(u)});
+}
+
+TypeId Parser::parse_primary_type() {
+    const uint32_t start = cur().offset;
+    if (match(TokenKind::KwVoid)) {
+        return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, VoidType{}});
+    }
+    if (match(TokenKind::LBracket)) {
+        expect(TokenKind::RBracket, "`]`");
+        const bool is_mut = match(TokenKind::KwMut);
+        TypeId elem = parse_primary_type();
+        return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, SliceType{is_mut, elem}});
+    }
+    if (match(TokenKind::KwDyn)) {
+        TypeId inner = parse_primary_type();
+        return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, DynType{inner}});
+    }
+    if (match(TokenKind::KwFn)) {
+        FnType fn;
+        if (expect(TokenKind::LParen, "`(`")) {
+            while (!at_end() && !at(TokenKind::RParen)) {
+                match(TokenKind::KwMut);
+                match(TokenKind::KwOwn);
+                match(TokenKind::KwMut);
+                fn.params.push_back(parse_type());
+                if (!match(TokenKind::Comma)) break;
+            }
+            expect(TokenKind::RParen, "`)`");
+        }
+        if (match(TokenKind::Arrow)) {
+            fn.ret = parse_type();
+        }
+        return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, std::move(fn)});
+    }
+    if (at(TokenKind::Ident)) {
+        NamedType nt;
+        nt.path = parse_path();
+        if (at(TokenKind::LBracket)) {
+            nt.type_args = parse_type_arg_list();
+        }
+        return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, std::move(nt)});
+    }
+    diag_.error("E0120", cur().span(),
+                "expected type, found `" + std::string(token_kind_name(cur().kind)) + "`");
+    return ctx_.add_type(TypeNode{cur().span(), ErrorType{}});
+}
+
+std::vector<TypeId> Parser::parse_type_arg_list() {
+    std::vector<TypeId> args;
+    if (!match(TokenKind::LBracket)) return args;
+    while (!at_end() && !at(TokenKind::RBracket)) {
+        args.push_back(parse_type());
+        if (!match(TokenKind::Comma)) break;
+    }
+    expect(TokenKind::RBracket, "`]`");
+    return args;
+}
+
+// ---------------- Statements & Blocks ----------------
+
+ExprId Parser::parse_block() {
+    const uint32_t start = cur().offset;
+    expect(TokenKind::LBrace, "`{`");
+    BlockExpr blk;
+    skip_semis();
+
+    while (!at_end() && !at(TokenKind::RBrace)) {
+        const size_t before = pos_;
+        StmtId st = parse_stmt();
+        if (st.valid()) {
+            const bool has_semi = match(TokenKind::Semi);
+            skip_semis();
+            // If last item before '}' is an expression without explicit/ASI semi, treat as tail expr.
+            if (!has_semi && at(TokenKind::RBrace)) {
+                if (auto* es = std::get_if<ExprStmt>(&ctx_.stmts.get(st.index).kind)) {
+                    blk.tail = es->expr;
+                    break;
+                }
+            }
+            blk.stmts.push_back(st);
+        } else {
+            sync_to_stmt_boundary();
+        }
+        if (pos_ == before) advance();
+        skip_semis();
+    }
+    expect(TokenKind::RBrace, "`}`");
+    return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, std::move(blk)});
+}
+
+StmtId Parser::parse_stmt() {
+    switch (cur().kind) {
+        case TokenKind::KwLet: return parse_let_stmt();
+        case TokenKind::KwReturn: return parse_return_stmt();
+        case TokenKind::KwDefer: return parse_defer_stmt();
+        case TokenKind::KwWhile: return parse_while_stmt();
+        case TokenKind::KwFor: return parse_for_stmt();
+        case TokenKind::KwBreak: {
+            const Span s = advance().span();
+            return ctx_.add_stmt(StmtNode{s, BreakStmt{}});
+        }
+        case TokenKind::KwContinue: {
+            const Span s = advance().span();
+            return ctx_.add_stmt(StmtNode{s, ContinueStmt{}});
+        }
+        default: {
+            const uint32_t start = cur().offset;
+            ExprId e = parse_expr(0, true);
+            if (is_assign_op(cur().kind)) {
+                const TokenKind op = advance().kind;
+                ExprId val = parse_expr(0, true);
+                return ctx_.add_stmt(StmtNode{Span{start, cur().offset - start}, AssignStmt{op, e, val}});
+            }
+            return ctx_.add_stmt(StmtNode{Span{start, cur().offset - start}, ExprStmt{e}});
+        }
+    }
+}
+
+StmtId Parser::parse_let_stmt() {
+    const uint32_t start = advance().offset;  // let
+    LetStmt s;
+    s.is_mut = match(TokenKind::KwMut);
+    if (at(TokenKind::Ident) || at(TokenKind::Underscore)) {
+        s.name = std::string(text_of(advance()));
+    } else {
+        diag_.error("E0130", cur().span(), "expected variable name after `let`");
+    }
+    if (match(TokenKind::Colon)) {
+        s.type = parse_type();
+    }
+    if (expect(TokenKind::Eq, "`=`")) {
+        s.init = parse_expr(0, true);
+    }
+    return ctx_.add_stmt(StmtNode{Span{start, cur().offset - start}, std::move(s)});
+}
+
+StmtId Parser::parse_return_stmt() {
+    const uint32_t start = advance().offset;  // return
+    ReturnStmt r;
+    if (!at(TokenKind::Semi) && !at(TokenKind::RBrace) && !at_end()) {
+        r.value = parse_expr(0, true);
+    }
+    return ctx_.add_stmt(StmtNode{Span{start, cur().offset - start}, r});
+}
+
+StmtId Parser::parse_defer_stmt() {
+    const uint32_t start = advance().offset;  // defer
+    ExprId e = at(TokenKind::LBrace) ? parse_block() : parse_expr(0, true);
+    return ctx_.add_stmt(StmtNode{Span{start, cur().offset - start}, DeferStmt{e}});
+}
+
+StmtId Parser::parse_while_stmt() {
+    const uint32_t start = advance().offset;  // while
+    ExprId cond = parse_expr(0, false);       // NoStructExpr
+    ExprId body = parse_block();
+    return ctx_.add_stmt(StmtNode{Span{start, cur().offset - start}, WhileStmt{cond, body}});
+}
+
+StmtId Parser::parse_for_stmt() {
+    const uint32_t start = advance().offset;  // for
+    ForStmt f;
+    if (at(TokenKind::Ident) || at(TokenKind::Underscore)) {
+        f.binding = std::string(text_of(advance()));
+    } else {
+        diag_.error("E0131", cur().span(), "expected loop binding after `for`");
+    }
+    expect(TokenKind::KwIn, "`in`");
+    f.iter = parse_expr(0, false);  // NoStructExpr
+    f.body = parse_block();
+    return ctx_.add_stmt(StmtNode{Span{start, cur().offset - start}, std::move(f)});
+}
+
+// ---------------- Expressions (Pratt) ----------------
+
+bool Parser::is_assign_op(TokenKind k) noexcept {
+    switch (k) {
+        case TokenKind::Eq:
+        case TokenKind::PlusEq:
+        case TokenKind::MinusEq:
+        case TokenKind::StarEq:
+        case TokenKind::SlashEq:
+        case TokenKind::PercentEq:
+        case TokenKind::AmpEq:
+        case TokenKind::PipeEq:
+        case TokenKind::CaretEq:
+        case TokenKind::ShlEq:
+        case TokenKind::ShrEq:
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::pair<uint8_t, uint8_t> Parser::infix_bp(TokenKind k) noexcept {
+    switch (k) {
+        case TokenKind::KwOrelse:
+        case TokenKind::KwCatch:   return {20, 21};
+        case TokenKind::PipePipe:  return {30, 31};
+        case TokenKind::AmpAmp:    return {40, 41};
+        case TokenKind::EqEq:
+        case TokenKind::BangEq:
+        case TokenKind::Lt:
+        case TokenKind::Le:
+        case TokenKind::Gt:
+        case TokenKind::Ge:        return {50, 51};
+        case TokenKind::DotDot:
+        case TokenKind::DotDotEq:  return {60, 61};
+        case TokenKind::Pipe:      return {70, 71};
+        case TokenKind::Caret:     return {80, 81};
+        case TokenKind::Amp:       return {90, 91};
+        case TokenKind::Shl:
+        case TokenKind::Shr:       return {100, 101};
+        case TokenKind::Plus:
+        case TokenKind::Minus:
+        case TokenKind::PlusPlus:  return {110, 111};
+        case TokenKind::Star:
+        case TokenKind::Slash:
+        case TokenKind::Percent:   return {120, 121};
+        default:                   return {0, 0};
+    }
+}
+
+bool Parser::looks_like_generic_args() const noexcept {
+    if (!at(TokenKind::LBracket)) return false;
+    int depth = 0;
+    size_t i = pos_;
+    while (i < tokens_.size()) {
+        const auto k = tokens_[i].kind;
+        if (k == TokenKind::LBracket) {
+            ++depth;
+        } else if (k == TokenKind::RBracket) {
+            --depth;
+            if (depth == 0) {
+                const auto next_k = (i + 1 < tokens_.size()) ? tokens_[i + 1].kind : TokenKind::Eof;
+                return next_k == TokenKind::LParen || next_k == TokenKind::LBrace ||
+                       next_k == TokenKind::Dot;
+            }
+        } else if (k == TokenKind::Semi || k == TokenKind::LBrace || k == TokenKind::RBrace ||
+                   k == TokenKind::Eof) {
+            return false;
+        }
+        ++i;
+    }
+    return false;
+}
+
+ExprId Parser::parse_expr(uint8_t min_bp, bool allow_struct_lit) {
+    ExprId lhs = parse_prefix(allow_struct_lit);
+
+    while (!at_end()) {
+        // Postfix operators (bp 140)
+        if (140 >= min_bp) {
+            if (at(TokenKind::Dot)) {
+                advance();
+                const uint32_t start = ctx_.exprs.get(lhs.index).span.offset;
+                std::string field;
+                if (at(TokenKind::Ident) || at(TokenKind::IntLit)) {
+                    field = std::string(text_of(advance()));
+                } else {
+                    diag_.error("E0140", cur().span(), "expected field or method name after `.`");
+                }
+                std::vector<TypeId> targs;
+                if (looks_like_generic_args()) {
+                    targs = parse_type_arg_list();
+                }
+                lhs = ctx_.add_expr(ExprNode{Span{start, cur().offset - start},
+                                             FieldExpr{lhs, std::move(field), std::move(targs)}});
+                continue;
+            }
+            if (at(TokenKind::LParen) && !cur().after_newline()) {
+                const uint32_t start = ctx_.exprs.get(lhs.index).span.offset;
+                auto args = parse_call_args();
+                lhs = ctx_.add_expr(ExprNode{Span{start, cur().offset - start},
+                                             CallExpr{lhs, std::move(args)}});
+                continue;
+            }
+            if (at(TokenKind::LBracket) && !cur().after_newline()) {
+                const uint32_t start = ctx_.exprs.get(lhs.index).span.offset;
+                advance();
+                ExprId idx = parse_expr(0, true);
+                expect(TokenKind::RBracket, "`]`");
+                lhs = ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, IndexExpr{lhs, idx}});
+                continue;
+            }
+            if (at(TokenKind::KwAs)) {
+                const uint32_t start = ctx_.exprs.get(lhs.index).span.offset;
+                advance();
+                TypeId target = parse_primary_type();
+                lhs = ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, CastExpr{lhs, target}});
+                continue;
+            }
+        }
+
+        const auto [lbp, rbp] = infix_bp(cur().kind);
+        if (lbp == 0 || lbp < min_bp) break;
+
+        const TokenKind op = advance().kind;
+        const uint32_t start = ctx_.exprs.get(lhs.index).span.offset;
+        if (op == TokenKind::KwCatch) {
+            std::string binding;
+            if (match(TokenKind::Pipe)) {
+                if (at(TokenKind::Ident) || at(TokenKind::Underscore)) {
+                    binding = std::string(text_of(advance()));
+                }
+                expect(TokenKind::Pipe, "`|`");
+            }
+            ExprId handler = at(TokenKind::LBrace) ? parse_block() : parse_expr(rbp, allow_struct_lit);
+            lhs = ctx_.add_expr(ExprNode{Span{start, cur().offset - start},
+                                         CatchExpr{lhs, std::move(binding), handler}});
+            continue;
+        }
+
+        ExprId rhs = parse_expr(rbp, allow_struct_lit);
+        lhs = ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, BinaryExpr{op, lhs, rhs}});
+    }
+    return lhs;
+}
+
+ExprId Parser::parse_prefix(bool allow_struct_lit) {
+    const uint32_t start = cur().offset;
+    switch (cur().kind) {
+        case TokenKind::IntLit: {
+            auto t = advance();
+            return ctx_.add_expr(ExprNode{t.span(), IntExpr{std::string(text_of(t))}});
+        }
+        case TokenKind::FloatLit: {
+            auto t = advance();
+            return ctx_.add_expr(ExprNode{t.span(), FloatExpr{std::string(text_of(t))}});
+        }
+        case TokenKind::StringLit: {
+            auto t = advance();
+            return ctx_.add_expr(ExprNode{t.span(), StringExpr{std::string(text_of(t))}});
+        }
+        case TokenKind::CharLit: {
+            auto t = advance();
+            return ctx_.add_expr(ExprNode{t.span(), CharExpr{std::string(text_of(t))}});
+        }
+        case TokenKind::KwTrue:
+        case TokenKind::KwFalse: {
+            auto t = advance();
+            return ctx_.add_expr(ExprNode{t.span(), BoolExpr{t.kind == TokenKind::KwTrue}});
+        }
+        case TokenKind::KwVoid: {
+            auto t = advance();
+            return ctx_.add_expr(ExprNode{t.span(), VoidExpr{}});
+        }
+        case TokenKind::KwContext: {
+            auto t = advance();
+            return ctx_.add_expr(ExprNode{t.span(), ContextExpr{}});
+        }
+        case TokenKind::Minus:
+        case TokenKind::Bang:
+        case TokenKind::Tilde:
+        case TokenKind::KwTry:
+        case TokenKind::KwMove:
+        case TokenKind::KwNew: {
+            const TokenKind op = advance().kind;
+            ExprId operand = parse_expr(130, allow_struct_lit);
+            return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, UnaryExpr{op, operand}});
+        }
+        case TokenKind::LParen: {
+            advance();
+            ExprId inner = parse_expr(0, true);
+            expect(TokenKind::RParen, "`)`");
+            return inner;
+        }
+        case TokenKind::LBracket: {
+            advance();
+            ArrayLitExpr arr;
+            while (!at_end() && !at(TokenKind::RBracket)) {
+                arr.elems.push_back(parse_expr(0, true));
+                if (!match(TokenKind::Comma)) break;
+            }
+            expect(TokenKind::RBracket, "`]`");
+            return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, std::move(arr)});
+        }
+        case TokenKind::LBrace:
+            return parse_block();
+        case TokenKind::KwIf:
+            return parse_if_expr();
+        case TokenKind::KwMatch:
+            return parse_match_expr();
+        case TokenKind::KwWith:
+            return parse_with_expr();
+        case TokenKind::Pipe:
+        case TokenKind::PipePipe:
+            return parse_closure_expr();
+        case TokenKind::Ident: {
+            std::vector<std::string> path;
+            path.emplace_back(text_of(advance()));
+            std::vector<TypeId> targs;
+            if (looks_like_generic_args()) {
+                targs = parse_type_arg_list();
+            }
+            if (allow_struct_lit && at(TokenKind::LBrace)) {
+                advance();  // {
+                skip_semis();
+                StructLitExpr lit;
+                lit.path = std::move(path);
+                lit.type_args = std::move(targs);
+                while (!at_end() && !at(TokenKind::RBrace)) {
+                    StructLitField f;
+                    if (at(TokenKind::Ident)) {
+                        f.name = std::string(text_of(advance()));
+                    } else {
+                        diag_.error("E0141", cur().span(), "expected field name in struct literal");
+                        break;
+                    }
+                    if (match(TokenKind::Colon)) {
+                        f.value = parse_expr(0, true);
+                    } else {
+                        // Shorthand `{ name }`
+                        f.value = ctx_.add_expr(ExprNode{cur().span(), IdentExpr{{f.name}, {}}});
+                    }
+                    lit.fields.push_back(std::move(f));
+                    match(TokenKind::Comma);
+                    skip_semis();
+                }
+                expect(TokenKind::RBrace, "`}`");
+                return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, std::move(lit)});
+            }
+            return ctx_.add_expr(ExprNode{Span{start, cur().offset - start},
+                                          IdentExpr{std::move(path), std::move(targs)}});
+        }
+        default:
+            diag_.error("E0142", cur().span(),
+                        "expected expression, found `" + std::string(token_kind_name(cur().kind)) + "`");
+            return ctx_.add_expr(ExprNode{cur().span(), ErrorExpr{}});
+    }
+}
+
+ExprId Parser::parse_if_expr() {
+    const uint32_t start = advance().offset;  // if
+    ExprId cond = parse_expr(0, false);       // NoStructExpr
+    ExprId then_b = parse_block();
+    ExprId else_b{};
+    if (match(TokenKind::KwElse)) {
+        else_b = at(TokenKind::KwIf) ? parse_if_expr() : parse_block();
+    }
+    return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, IfExpr{cond, then_b, else_b}});
+}
+
+ExprId Parser::parse_match_expr() {
+    const uint32_t start = advance().offset;  // match
+    MatchExpr m;
+    m.scrutinee = parse_expr(0, false);       // NoStructExpr
+    if (expect(TokenKind::LBrace, "`{`")) {
+        skip_semis();
+        while (!at_end() && !at(TokenKind::RBrace)) {
+            const uint32_t astart = cur().offset;
+            MatchArm arm;
+            // Collect tokens up to `=>` as Stage-0 pattern text
+            std::string pat;
+            while (!at_end() && !at(TokenKind::FatArrow) && !at(TokenKind::RBrace)) {
+                if (!pat.empty()) pat += ' ';
+                pat += text_of(advance());
+            }
+            arm.pattern = std::move(pat);
+            if (expect(TokenKind::FatArrow, "`=>`")) {
+                arm.body = at(TokenKind::LBrace) ? parse_block() : parse_expr(0, true);
+            }
+            arm.span = Span{astart, cur().offset - astart};
+            m.arms.push_back(std::move(arm));
+            match(TokenKind::Comma);
+            skip_semis();
+        }
+        expect(TokenKind::RBrace, "`}`");
+    }
+    return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, std::move(m)});
+}
+
+ExprId Parser::parse_with_expr() {
+    const uint32_t start = advance().offset;  // with
+    WithExpr w;
+    if (expect(TokenKind::LParen, "`(`")) {
+        while (!at_end() && !at(TokenKind::RParen)) {
+            WithBinding b;
+            if (at(TokenKind::Ident) && peek().kind == TokenKind::Colon) {
+                b.name = std::string(text_of(advance()));
+                advance();  // :
+                b.value = parse_expr(0, true);
+            } else {
+                b.value = parse_expr(0, true);
+            }
+            w.bindings.push_back(std::move(b));
+            if (!match(TokenKind::Comma)) break;
+        }
+        expect(TokenKind::RParen, "`)`");
+    }
+    w.body = parse_block();
+    return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, std::move(w)});
+}
+
+ExprId Parser::parse_closure_expr() {
+    const uint32_t start = cur().offset;
+    ClosureExpr c;
+    if (match(TokenKind::PipePipe)) {
+        // zero-arg closure `|| body`
+    } else if (match(TokenKind::Pipe)) {
+        while (!at_end() && !at(TokenKind::Pipe)) {
+            if (at(TokenKind::Ident) || at(TokenKind::Underscore)) {
+                c.params.emplace_back(text_of(advance()));
+            } else {
+                diag_.error("E0143", cur().span(), "expected closure parameter");
+                break;
+            }
+            if (match(TokenKind::Colon)) {
+                (void)parse_type();
+            }
+            if (!match(TokenKind::Comma)) break;
+        }
+        expect(TokenKind::Pipe, "`|`");
+    }
+    c.body = at(TokenKind::LBrace) ? parse_block() : parse_expr(0, true);
+    return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, std::move(c)});
+}
+
+std::vector<ExprId> Parser::parse_call_args() {
+    std::vector<ExprId> args;
+    expect(TokenKind::LParen, "`(`");
+    while (!at_end() && !at(TokenKind::RParen)) {
+        args.push_back(parse_expr(0, true));
+        if (!match(TokenKind::Comma)) break;
+    }
+    expect(TokenKind::RParen, "`)`");
+    return args;
+}
+
+// ---------------- AST Dumper ----------------
+
+namespace {
+
+void indent(std::ostream& out, int depth) {
+    for (int i = 0; i < depth; ++i) out << "  ";
+}
+
+std::string join_path(const std::vector<std::string>& p) {
+    std::string s;
+    for (size_t i = 0; i < p.size(); ++i) {
+        if (i > 0) s += '.';
+        s += p[i];
+    }
+    return s;
+}
+
+std::string fmt_type(const AstContext& ctx, TypeId id) {
+    if (!id.valid()) return "_";
+    const auto& t = ctx.types.get(id.index);
+    return std::visit(
+        [&](const auto& v) -> std::string {
+            using T = std::decay_t<decltype(v)>;
+            if constexpr (std::is_same_v<T, VoidType>) {
+                return "void";
+            } else if constexpr (std::is_same_v<T, ErrorType>) {
+                return "<err>";
+            } else if constexpr (std::is_same_v<T, NamedType>) {
+                std::string s = join_path(v.path);
+                if (!v.type_args.empty()) {
+                    s += '[';
+                    for (size_t i = 0; i < v.type_args.size(); ++i) {
+                        if (i > 0) s += ", ";
+                        s += fmt_type(ctx, v.type_args[i]);
+                    }
+                    s += ']';
+                }
+                return s;
+            } else if constexpr (std::is_same_v<T, SliceType>) {
+                return (v.is_mut ? "[]mut " : "[]") + fmt_type(ctx, v.elem);
+            } else if constexpr (std::is_same_v<T, DynType>) {
+                return "dyn " + fmt_type(ctx, v.trait_type);
+            } else if constexpr (std::is_same_v<T, FnType>) {
+                std::string s = "fn(";
+                for (size_t i = 0; i < v.params.size(); ++i) {
+                    if (i > 0) s += ", ";
+                    s += fmt_type(ctx, v.params[i]);
+                }
+                s += ")";
+                if (v.ret.valid()) s += " -> " + fmt_type(ctx, v.ret);
+                return s;
+            } else if constexpr (std::is_same_v<T, UnionType>) {
+                std::string s;
+                for (size_t i = 0; i < v.members.size(); ++i) {
+                    if (i > 0) s += " | ";
+                    s += fmt_type(ctx, v.members[i]);
+                }
+                return s;
+            }
+        },
+        t.kind);
+}
+
+void dump_expr(const AstContext& ctx, ExprId id, std::ostream& out, int depth);
+
+void dump_stmt(const AstContext& ctx, StmtId id, std::ostream& out, int depth) {
+    if (!id.valid()) return;
+    indent(out, depth);
+    const auto& s = ctx.stmts.get(id.index);
+    std::visit(
+        [&](const auto& v) {
+            using T = std::decay_t<decltype(v)>;
+            if constexpr (std::is_same_v<T, LetStmt>) {
+                out << "(let " << (v.is_mut ? "mut " : "") << v.name;
+                if (v.type.valid()) out << " : " << fmt_type(ctx, v.type);
+                out << "\n";
+                dump_expr(ctx, v.init, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, AssignStmt>) {
+                out << "(assign " << token_kind_name(v.op) << "\n";
+                dump_expr(ctx, v.target, out, depth + 1);
+                dump_expr(ctx, v.value, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, ReturnStmt>) {
+                out << "(return";
+                if (v.value.valid()) {
+                    out << "\n";
+                    dump_expr(ctx, v.value, out, depth + 1);
+                    indent(out, depth);
+                }
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, DeferStmt>) {
+                out << "(defer\n";
+                dump_expr(ctx, v.expr, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, WhileStmt>) {
+                out << "(while\n";
+                dump_expr(ctx, v.cond, out, depth + 1);
+                dump_expr(ctx, v.body, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, ForStmt>) {
+                out << "(for " << v.binding << "\n";
+                dump_expr(ctx, v.iter, out, depth + 1);
+                dump_expr(ctx, v.body, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, BreakStmt>) {
+                out << "(break)\n";
+            } else if constexpr (std::is_same_v<T, ContinueStmt>) {
+                out << "(continue)\n";
+            } else if constexpr (std::is_same_v<T, ExprStmt>) {
+                out << "(expr\n";
+                dump_expr(ctx, v.expr, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            }
+        },
+        s.kind);
+}
+
+void dump_expr(const AstContext& ctx, ExprId id, std::ostream& out, int depth) {
+    if (!id.valid()) return;
+    indent(out, depth);
+    const auto& e = ctx.exprs.get(id.index);
+    std::visit(
+        [&](const auto& v) {
+            using T = std::decay_t<decltype(v)>;
+            if constexpr (std::is_same_v<T, IntExpr>) {
+                out << "(int " << v.text << ")\n";
+            } else if constexpr (std::is_same_v<T, FloatExpr>) {
+                out << "(float " << v.text << ")\n";
+            } else if constexpr (std::is_same_v<T, StringExpr>) {
+                out << "(str " << v.text << ")\n";
+            } else if constexpr (std::is_same_v<T, CharExpr>) {
+                out << "(char " << v.text << ")\n";
+            } else if constexpr (std::is_same_v<T, BoolExpr>) {
+                out << "(bool " << (v.value ? "true" : "false") << ")\n";
+            } else if constexpr (std::is_same_v<T, VoidExpr>) {
+                out << "(void)\n";
+            } else if constexpr (std::is_same_v<T, ContextExpr>) {
+                out << "(context)\n";
+            } else if constexpr (std::is_same_v<T, IdentExpr>) {
+                out << "(ident " << join_path(v.path) << ")\n";
+            } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+                out << "(unary " << token_kind_name(v.op) << "\n";
+                dump_expr(ctx, v.operand, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+                out << "(bin " << token_kind_name(v.op) << "\n";
+                dump_expr(ctx, v.lhs, out, depth + 1);
+                dump_expr(ctx, v.rhs, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, CastExpr>) {
+                out << "(as " << fmt_type(ctx, v.target) << "\n";
+                dump_expr(ctx, v.expr, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                out << "(call\n";
+                dump_expr(ctx, v.callee, out, depth + 1);
+                for (auto a : v.args) dump_expr(ctx, a, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, IndexExpr>) {
+                out << "(index\n";
+                dump_expr(ctx, v.base, out, depth + 1);
+                dump_expr(ctx, v.index, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, FieldExpr>) {
+                out << "(field ." << v.field << "\n";
+                dump_expr(ctx, v.base, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, StructLitExpr>) {
+                out << "(struct_lit " << join_path(v.path) << " fields=" << v.fields.size() << ")\n";
+            } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
+                out << "(array elems=" << v.elems.size() << ")\n";
+            } else if constexpr (std::is_same_v<T, ClosureExpr>) {
+                out << "(closure params=" << v.params.size() << "\n";
+                dump_expr(ctx, v.body, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, CatchExpr>) {
+                out << "(catch |" << v.err_binding << "|\n";
+                dump_expr(ctx, v.lhs, out, depth + 1);
+                dump_expr(ctx, v.handler, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, BlockExpr>) {
+                out << "(block\n";
+                for (auto s : v.stmts) dump_stmt(ctx, s, out, depth + 1);
+                if (v.tail.valid()) dump_expr(ctx, v.tail, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, IfExpr>) {
+                out << "(if\n";
+                dump_expr(ctx, v.cond, out, depth + 1);
+                dump_expr(ctx, v.then_branch, out, depth + 1);
+                if (v.else_branch.valid()) dump_expr(ctx, v.else_branch, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, MatchExpr>) {
+                out << "(match arms=" << v.arms.size() << ")\n";
+            } else if constexpr (std::is_same_v<T, WithExpr>) {
+                out << "(with bindings=" << v.bindings.size() << "\n";
+                dump_expr(ctx, v.body, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, ErrorExpr>) {
+                out << "(error_expr)\n";
+            }
+        },
+        e.kind);
+}
+
+void dump_decl(const AstContext& ctx, DeclId id, std::ostream& out, int depth) {
+    indent(out, depth);
+    const auto& d = ctx.decls.get(id.index);
+    std::visit(
+        [&](const auto& v) {
+            using T = std::decay_t<decltype(v)>;
+            if constexpr (std::is_same_v<T, StructDecl>) {
+                out << "(struct " << v.name << " fields=" << v.fields.size() << ")\n";
+            } else if constexpr (std::is_same_v<T, EnumDecl>) {
+                out << "(enum " << v.name << " variants=" << v.variants.size() << ")\n";
+            } else if constexpr (std::is_same_v<T, TraitDecl>) {
+                out << "(trait " << v.name << " methods=" << v.methods.size() << ")\n";
+            } else if constexpr (std::is_same_v<T, ImplDecl>) {
+                out << "(impl ";
+                if (v.trait_type.valid()) out << fmt_type(ctx, v.trait_type) << " for ";
+                out << fmt_type(ctx, v.target_type) << " methods=" << v.methods.size() << ")\n";
+            } else if constexpr (std::is_same_v<T, FnDecl>) {
+                out << "(fn " << v.name << " -> " << fmt_type(ctx, v.ret_type) << "\n";
+                if (v.body.valid()) dump_expr(ctx, v.body, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, TypeAliasDecl>) {
+                out << "(type " << v.name << " = " << fmt_type(ctx, v.target) << ")\n";
+            } else if constexpr (std::is_same_v<T, TestDecl>) {
+                out << "(" << token_kind_name(v.kind) << " " << v.name << "\n";
+                dump_expr(ctx, v.body, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            }
+        },
+        d.kind);
+}
+
+}  // namespace
+
+void dump_ast(const AstContext& ctx, const FileAst& file, std::ostream& out) {
+    out << "(file";
+    if (!file.package_path.empty()) {
+        out << " package=" << join_path(file.package_path);
+    }
+    out << " imports=" << file.imports.size() << "\n";
+    for (auto d : file.decls) {
+        dump_decl(ctx, d, out, 1);
+    }
+    out << ")\n";
+}
+
+}  // namespace keel
