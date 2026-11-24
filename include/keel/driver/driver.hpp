@@ -1,0 +1,22 @@
+#pragma once
+
+#include <string>
+
+namespace keel::driver {
+
+struct Options {
+    enum class Command { Check, Build, Run };
+    Command command = Command::Check;
+    std::string input_path;
+    std::string output_path = "a.out";
+    bool syntax_only = false;
+    bool json_diag = false;
+    bool dump_ast = false;
+    bool dump_ir = false;
+    bool emit_c = false;
+};
+
+int run_cli(int argc, char** argv);
+int execute(const Options& opts);
+
+}  // namespace keel::driver

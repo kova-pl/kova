@@ -1,4 +1,4 @@
-#include "keel/lexer.hpp"
+#include "keel/frontend/lexer.hpp"
 
 #include <cctype>
 #include <unordered_map>

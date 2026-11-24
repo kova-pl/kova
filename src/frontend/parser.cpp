@@ -1,4 +1,4 @@
-#include "keel/parser.hpp"
+#include "keel/frontend/parser.hpp"
 
 #include <sstream>
 

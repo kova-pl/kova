@@ -1,6 +1,6 @@
 #pragma once
 
-#include "keel/source.hpp"
+#include "keel/common/source.hpp"
 
 #include <ostream>
 #include <string>

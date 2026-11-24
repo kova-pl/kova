@@ -1,9 +1,9 @@
 #pragma once
 
-#include "keel/ast.hpp"
-#include "keel/diag.hpp"
-#include "keel/source.hpp"
-#include "keel/token.hpp"
+#include "keel/frontend/ast.hpp"
+#include "keel/common/diag.hpp"
+#include "keel/common/source.hpp"
+#include "keel/frontend/token.hpp"
 
 #include <span>
 #include <vector>

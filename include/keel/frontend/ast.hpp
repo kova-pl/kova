@@ -1,8 +1,8 @@
 #pragma once
 
-#include "keel/arena.hpp"
-#include "keel/source.hpp"
-#include "keel/token.hpp"
+#include "keel/common/arena.hpp"
+#include "keel/common/source.hpp"
+#include "keel/frontend/token.hpp"
 
 #include <ostream>
 #include <string>

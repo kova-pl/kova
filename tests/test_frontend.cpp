@@ -1,8 +1,8 @@
-#include "keel/ast.hpp"
-#include "keel/diag.hpp"
-#include "keel/lexer.hpp"
-#include "keel/parser.hpp"
-#include "keel/source.hpp"
+#include "keel/frontend/ast.hpp"
+#include "keel/common/diag.hpp"
+#include "keel/frontend/lexer.hpp"
+#include "keel/frontend/parser.hpp"
+#include "keel/common/source.hpp"
 
 #include <cstdlib>
 #include <fstream>

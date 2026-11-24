@@ -1,8 +1,8 @@
 #pragma once
 
-#include "keel/diag.hpp"
-#include "keel/source.hpp"
-#include "keel/token.hpp"
+#include "keel/common/diag.hpp"
+#include "keel/common/source.hpp"
+#include "keel/frontend/token.hpp"
 
 #include <vector>
 

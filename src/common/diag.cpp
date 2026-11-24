@@ -1,4 +1,4 @@
-#include "keel/diag.hpp"
+#include "keel/common/diag.hpp"
 
 #include <algorithm>
 #include <string_view>

@@ -1,17 +1,22 @@
-# keelc (Stage-0 C++23 Bootstrap Compiler Skeleton)
+# keelc (Stage-0 C++23 Bootstrap Compiler)
 
-`keelc` 是 **Keel（龙骨）v0.1** 的 Stage-0 宿主编译器前端骨架（C++23），用于在自举前快速验证 `keel_v0.1_grammar.md` 词法/语法、诊断协议与后续类型检查 / Fast Debug 后端的接入。整体设计保持轻量、扁平、易替换。
+`keelc` 是 **Keel（龙骨）v0.1** 的 Stage-0 宿主编译器（C++23），按清晰的单向依赖分层拆分，便于后续自举时按模块平滑替换。
 
-## 目录结构
+## 模块架构
 
-- `include/keel/source.hpp`：源码缓冲、行列映射与 8 字节 `Span`
-- `include/keel/diag.hpp` / `src/diag.cpp`：结构化诊断（人类终端格式 + `--format=json`）
-- `include/keel/token.hpp` / `include/keel/lexer.hpp` / `src/lexer.cpp`：12 字节扁平 Token、37 个保留关键字、嵌套块注释与 Go/Swift 风格 ASI
-- `include/keel/arena.hpp` / `include/keel/ast.hpp`：索引句柄（32-bit `NodeId`）+ 扁平 `std::vector` Arena AST 与 S-expr 风格的 AST Dump
-- `include/keel/parser.hpp` / `src/parser.cpp`：LL(1) 递归下降声明/类型/语句解析 + Pratt 表达式解析器 + 语句级错误恢复
-- `src/main.cpp`：命令行入口（`keelc check <file> [--format=json] [--dump-ast]`）
-- `tests/`：单元测试与正反例 `.keel` 夹具
-- `docs/keel_v0.1_grammar.md`：冻结版 Keel v0.1 EBNF 文法参考
+```text
+keel_common   (include/keel/common,   src/common)   ── SourceFile, Span, DiagEngine (Human + JSON), Arena
+      ▲
+keel_frontend (include/keel/frontend, src/frontend) ── 12B Token, Lexer+ASI, Arena AST, LL(1)+Pratt Parser
+      ▲
+keel_sema     (include/keel/sema,     src/sema)     ── TypePool, SymbolTable, Checker (Result/mut/@value/try/catch/orelse)
+      ▲
+keel_ir       (include/keel/ir,       src/ir)       ── Structured Typed IR, 块级 LIFO defer 展开, IR Dumper
+      ▲
+keel_codegen  (include/keel/codegen,  src/codegen)  ── Fast Debug C11 原生代码生成后端 (cc -O0)
+      ▲
+keel_driver   (include/keel/driver,   src/driver)   ── CLI 编排 (check / build / run)
+```
 
 ## 构建与测试
 
@@ -24,7 +29,14 @@ ctest --test-dir build --output-on-failure
 ## CLI 使用示例
 
 ```bash
-./build/keelc check tests/pass/order_service.keel --dump-ast
-./build/keelc check tests/fail/bad_syntax.keel
-./build/keelc check tests/fail/bad_syntax.keel --format=json
+# 直接编译并运行端到端 Demo
+./build/keelc run examples/order_demo.keel
+
+# 编译为原生可执行文件（可加 --dump-ir / --emit-c 观察中间产物）
+./build/keelc build examples/order_demo.keel -o build/order_demo
+./build/order_demo
+
+# 语法与语义检查（支持 --syntax-only / --format=json / --dump-ast / --dump-ir）
+./build/keelc check tests/fail/unhandled_result.keel
+./build/keelc check tests/fail/unhandled_result.keel --format=json
 ```
