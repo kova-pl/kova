@@ -1,6 +1,7 @@
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/build/manifest.hpp"
+#include "keel/build/options.hpp"
 #include "keel/build/step_dag.hpp"
 #include "keel/comptime/eval.hpp"
 #include "keel/driver/loader.hpp"
@@ -165,6 +166,46 @@ void test_multifile_arena_app_llvm() {
 }
 
 }  // namespace
+
+void test_issue22_build_options_and_links_native() {
+    keel::build::BuildOptions opts;
+    opts.declare_bool("io_uring", "Use Linux io_uring backend", false);
+    opts.declare_i64("max_conns", "Max connections per core", 65536);
+
+    std::string err;
+    check(opts.apply_flag("io_uring", "true", err), "valid bool flag should apply");
+    check(!opts.apply_flag("max_conns", "not_a_number", err), "invalid i64 flag must fail");
+    check(opts.render_help().find("-Dio_uring=<bool>") != std::string::npos, "help menu should list options");
+
+    std::string cfg_src = opts.emit_build_cfg_keel();
+    check(cfg_src.find("pub fn io_uring() bool { return true }") != std::string::npos,
+          "emitted build_cfg.keel should contain typed getter");
+
+    // Verify emitted build_cfg.keel parses & type-checks cleanly through keelc!
+    keel::SourceFile sf("build_cfg.keel", cfg_src);
+    keel::DiagEngine diag;
+    keel::Lexer lex(sf, diag);
+    auto toks = lex.tokenize();
+    keel::AstContext ast;
+    keel::Parser parser(sf, toks, ast, diag);
+    auto file = parser.parse_file();
+    keel::sema::Checker checker(ast, diag);
+    (void)checker.check(file);
+    check(!diag.has_errors(), "emitted build_cfg.keel must parse and pass sema cleanly");
+
+    // Verify TargetTriple parsing
+    keel::build::TargetTriple tt;
+    check(keel::build::TargetTriple::parse("aarch64-linux-musl", tt) &&
+              tt.arch == "aarch64" && tt.os == "linux" && tt.abi == "musl",
+          "TargetTriple should parse aarch64-linux-musl");
+
+    // Verify links_native global uniqueness guard
+    keel::build::Manifest m1; m1.name = "pkg_a"; m1.links_native = "z";
+    keel::build::Manifest m2; m2.name = "pkg_b"; m2.links_native = "z";
+    check(!keel::build::validate_links_native_unique({m1, m2}, err) &&
+              err.find("duplicate `links_native") != std::string::npos,
+          "duplicate links_native across packages must be rejected");
+}
 
 void test_issue21_step_dag_and_lazypath() {
     keel::build::StepDag dag;
@@ -571,6 +612,7 @@ int main() {
     test_issue8_tir_mgr_graph_and_policy();
     test_issue9_dual_track_and_type_metadata();
     test_issue21_step_dag_and_lazypath();
+    test_issue22_build_options_and_links_native();
     test_sema_rejects_unhandled_result_and_immutable_assign();
     test_sema_rejects_move_pure_and_trait_bounds();
     test_hello_world_llvm();
