@@ -3,6 +3,7 @@
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/build/manifest.hpp"
+#include "keel/comptime/eval.hpp"
 #include "keel/driver/loader.hpp"
 #include "keel/frontend/formatter.hpp"
 #include <fstream>
@@ -152,6 +153,17 @@ int execute(const Options& opts) {
         if (opts.json_diag) diag.emit_json(primary_src, std::cout);
         else if (diag.has_errors()) diag.emit_human(primary_src, std::cerr);
         return diag.has_errors() ? 1 : 0;
+    }
+
+    // 1.5 Comptime 4-stage annotation pipeline (@cfg -> @preview -> builtin validation)
+    {
+        comptime::ComptimeEngine ct(prog.ast, diag);
+        ct.run_annotation_pipeline(prog.merged_file);
+        if (diag.has_errors()) {
+            if (opts.json_diag) diag.emit_json(primary_src, std::cout);
+            else diag.emit_human(primary_src, std::cerr);
+            return 1;
+        }
     }
 
     // 2. Sema: Name Resolution, Generics Monomorphization & Type Checking

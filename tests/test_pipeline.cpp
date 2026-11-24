@@ -1,6 +1,7 @@
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/build/manifest.hpp"
+#include "keel/comptime/eval.hpp"
 #include "keel/driver/loader.hpp"
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
@@ -162,6 +163,62 @@ void test_multifile_arena_app_llvm() {
 }
 
 }  // namespace
+
+void test_issue7_comptime_and_annotations() {
+    const std::string code =
+        "@cfg(target_os: \"windows\")\n"
+        "fn win_only() void {}\n"
+        "@preview(\"simd_v1\")\n"
+        "fn prev_fn() void {}\n"
+        "@unknown_magic\n"
+        "fn bad_anno() void {}\n"
+        "struct UserRow { id: i64, name: String }\n"
+        "comptime fn sum_to(n: i64) i64 {\n"
+        "    let mut acc = 0\n"
+        "    let mut i = 1\n"
+        "    while i <= n { acc += i; i += 1 }\n"
+        "    return acc\n"
+        "}\n"
+        "comptime fn div_zero() i64 { return 10 / 0 }\n"
+        "comptime fn inf_loop() i64 { while true {} return 0 }\n";
+    keel::SourceFile src("issue7.keel", code);
+    keel::DiagEngine diag;
+    keel::Lexer lex(src, diag);
+    auto toks = lex.tokenize();
+    keel::AstContext ast;
+    keel::Parser parser(src, toks, ast, diag);
+    auto file = parser.parse_file();
+
+    keel::comptime::ComptimeConfig cfg;
+    cfg.target_os = "linux";
+    cfg.max_steps = 200;
+    keel::comptime::ComptimeEngine ct(ast, diag, cfg);
+    ct.run_annotation_pipeline(file);
+
+    bool e230 = false, e231 = false;
+    for (const auto& d : diag.diagnostics()) {
+        if (d.code == "E0230") e230 = true;
+        if (d.code == "E0231") e231 = true;
+    }
+    check(e230, "expected E0230 for unenabled @preview feature");
+    check(e231, "expected E0231 for unknown annotation");
+
+    auto fields = ct.meta_fields(file, "UserRow");
+    check(fields.size() == 2 && fields[0] == "id" && fields[1] == "name", "meta.fields reflection should return field names");
+
+    auto res = ct.eval_fn(file, "sum_to", {int64_t(10)});
+    check(std::holds_alternative<int64_t>(res) && std::get<int64_t>(res) == 55, "comptime sum_to(10) should be 55");
+
+    (void)ct.eval_fn(file, "div_zero");
+    (void)ct.eval_fn(file, "inf_loop");
+    bool e232 = false, e234 = false;
+    for (const auto& d : diag.diagnostics()) {
+        if (d.code == "E0232") e232 = true;
+        if (d.code == "E0234") e234 = true;
+    }
+    check(e232, "expected E0232 on comptime div by zero");
+    check(e234, "expected E0234 on comptime infinite loop step budget");
+}
 
 void test_issue6_traits_effects_and_domain_scope() {
     keel::AstContext ast;
@@ -402,6 +459,7 @@ int main() {
     test_issue5_value_view_move_defer_placement();
     test_issue20_manifest_and_default_dag();
     test_issue6_traits_effects_and_domain_scope();
+    test_issue7_comptime_and_annotations();
     test_sema_rejects_unhandled_result_and_immutable_assign();
     test_sema_rejects_move_pure_and_trait_bounds();
     test_hello_world_llvm();

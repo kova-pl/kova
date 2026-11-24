@@ -40,6 +40,11 @@ add_library(keel_frontend STATIC
 target_link_libraries(keel_frontend PUBLIC keel_common)
 keel_enable_warnings(keel_frontend)
 
+# 2.5 comptime: 4-stage annotation pipeline & bounded comptime evaluator
+add_library(keel_comptime STATIC src/comptime/eval.cpp)
+target_link_libraries(keel_comptime PUBLIC keel_frontend)
+keel_enable_warnings(keel_comptime)
+
 # 3. sema: TypePool, SymbolTable, Generics Monomorphization & Type Checker
 add_library(keel_sema STATIC src/sema/checker.cpp src/sema/bmeta.cpp)
 target_link_libraries(keel_sema PUBLIC keel_frontend)
@@ -81,7 +86,7 @@ keel_enable_warnings(keel_build)
 
 # 6. driver: CLI pipeline orchestration (check / build / run / fmt / init)
 add_library(keel_driver STATIC src/driver/driver.cpp src/driver/loader.cpp)
-target_link_libraries(keel_driver PUBLIC keel_codegen keel_build)
+target_link_libraries(keel_driver PUBLIC keel_codegen keel_build keel_comptime)
 keel_enable_warnings(keel_driver)
 
 # CLI binary
