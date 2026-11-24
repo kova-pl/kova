@@ -24,6 +24,8 @@ struct FnSymbol {
     std::vector<SemTypeId> param_types;
     SemTypeId ret_type = kInvalidType;
     bool is_builtin = false;
+    bool is_pub = true;
+    std::string defining_pkg;
     Span span{};
 };
 

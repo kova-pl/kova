@@ -26,18 +26,18 @@ void Checker::register_builtins() {
     res_.symbols.define_type("Bytes", res_.types.bytes_type());
     res_.symbols.define_type("ArenaMgr", res_.types.arena_mgr_type());
 
-    res_.symbols.define_fn(FnSymbol{"println", {"msg"}, {res_.types.string_type()}, res_.types.void_type(), true, {}});
-    res_.symbols.define_fn(FnSymbol{"print_str", {"msg"}, {res_.types.string_type()}, res_.types.void_type(), true, {}});
-    res_.symbols.define_fn(FnSymbol{"print_i64", {"v"}, {res_.types.i64_type()}, res_.types.void_type(), true, {}});
-    res_.symbols.define_fn(FnSymbol{"print_f64", {"v"}, {res_.types.f64_type()}, res_.types.void_type(), true, {}});
-    res_.symbols.define_fn(FnSymbol{"print_bool", {"b"}, {res_.types.bool_type()}, res_.types.void_type(), true, {}});
-    res_.symbols.define_fn(FnSymbol{"assert_eq", {"a", "b"}, {res_.types.i64_type(), res_.types.i64_type()}, res_.types.void_type(), true, {}});
+    res_.symbols.define_fn(FnSymbol{"println", {"msg"}, {res_.types.string_type()}, res_.types.void_type(), true, true, "", {}});
+    res_.symbols.define_fn(FnSymbol{"print_str", {"msg"}, {res_.types.string_type()}, res_.types.void_type(), true, true, "", {}});
+    res_.symbols.define_fn(FnSymbol{"print_i64", {"v"}, {res_.types.i64_type()}, res_.types.void_type(), true, true, "", {}});
+    res_.symbols.define_fn(FnSymbol{"print_f64", {"v"}, {res_.types.f64_type()}, res_.types.void_type(), true, true, "", {}});
+    res_.symbols.define_fn(FnSymbol{"print_bool", {"b"}, {res_.types.bool_type()}, res_.types.void_type(), true, true, "", {}});
+    res_.symbols.define_fn(FnSymbol{"assert_eq", {"a", "b"}, {res_.types.i64_type(), res_.types.i64_type()}, res_.types.void_type(), true, true, "", {}});
 
     // MemManager Arena runtime built-ins
-    res_.symbols.define_fn(FnSymbol{"arena_create", {"budget"}, {res_.types.i64_type()}, res_.types.arena_mgr_type(), true, {}});
-    res_.symbols.define_fn(FnSymbol{"arena_destroy", {"mgr"}, {res_.types.arena_mgr_type()}, res_.types.void_type(), true, {}});
-    res_.symbols.define_fn(FnSymbol{"arena_used", {"mgr"}, {res_.types.arena_mgr_type()}, res_.types.i64_type(), true, {}});
-    res_.symbols.define_fn(FnSymbol{"arena_live", {"mgr"}, {res_.types.arena_mgr_type()}, res_.types.i64_type(), true, {}});
+    res_.symbols.define_fn(FnSymbol{"arena_create", {"budget"}, {res_.types.i64_type()}, res_.types.arena_mgr_type(), true, true, "", {}});
+    res_.symbols.define_fn(FnSymbol{"arena_destroy", {"mgr"}, {res_.types.arena_mgr_type()}, res_.types.void_type(), true, true, "", {}});
+    res_.symbols.define_fn(FnSymbol{"arena_used", {"mgr"}, {res_.types.arena_mgr_type()}, res_.types.i64_type(), true, true, "", {}});
+    res_.symbols.define_fn(FnSymbol{"arena_live", {"mgr"}, {res_.types.arena_mgr_type()}, res_.types.i64_type(), true, true, "", {}});
 }
 
 void Checker::record_expr_type(ExprId id, SemTypeId ty) {
@@ -91,7 +91,7 @@ SemTypeId Checker::instantiate_struct(const StructDecl* decl, const std::vector<
     }
     std::vector<StructFieldSem> fields;
     for (const auto& f : decl->fields) {
-        fields.push_back(StructFieldSem{f.name, resolve_type(f.type)});
+        fields.push_back(StructFieldSem{f.name, resolve_type(f.type), f.is_pub});
     }
     std::get<StructTypeSem>(res_.types.get(tid).kind).fields = std::move(fields);
     active_type_subst_ = std::move(saved_subst);
@@ -310,7 +310,7 @@ void Checker::collect_decls(const FileAst& file) {
             bool is_ctx = std::any_of(s->annotations.begin(), s->annotations.end(),
                                       [](const Annotation& a) { return a.name == "context_value"; });
             uint64_t ctx_id = is_ctx ? next_context_id_++ : 0;
-            SemTypeId tid = res_.types.add(SemType{StructTypeSem{s->name, is_val, is_ctx, ctx_id, {}}});
+            SemTypeId tid = res_.types.add(SemType{StructTypeSem{s->name, is_val, is_ctx, ctx_id, {}, d.package_name}});
             res_.symbols.define_type(s->name, tid);
         } else if (auto* e = std::get_if<EnumDecl>(&d.kind)) {
             EnumTypeSem es;
@@ -335,7 +335,7 @@ void Checker::collect_decls(const FileAst& file) {
             if (auto tid = res_.symbols.lookup_type(s->name)) {
                 auto& st = std::get<StructTypeSem>(res_.types.get(*tid).kind);
                 for (const auto& f : s->fields) {
-                    st.fields.push_back(StructFieldSem{f.name, resolve_type(f.type)});
+                    st.fields.push_back(StructFieldSem{f.name, resolve_type(f.type), f.is_pub});
                 }
             }
         } else if (auto* e = std::get_if<EnumDecl>(&d.kind)) {
@@ -353,6 +353,8 @@ void Checker::collect_decls(const FileAst& file) {
             if (!fn->type_params.empty()) continue;
             FnSymbol sym;
             sym.name = fn->name;
+            sym.is_pub = fn->is_pub;
+            sym.defining_pkg = d.package_name;
             sym.span = d.span;
             for (const auto& p : fn->params) {
                 sym.param_names.push_back(p.name);
@@ -427,7 +429,9 @@ SemaResult Checker::check(const FileAst& file) {
         const auto& d = ast_.decls.get(did.index);
         if (auto* fn = std::get_if<FnDecl>(&d.kind)) {
             if (fn->type_params.empty() && fn->body.valid()) {
+                current_pkg_ = d.package_name;
                 check_fn_body(*fn);
+                current_pkg_.clear();
             }
         }
     }
@@ -871,6 +875,11 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             return sym ? sym->ret_type : res_.types.void_type();
                         }
                         if (const auto* fn = res_.symbols.lookup_fn(name)) {
+                            if (!fn->is_builtin && !fn->is_pub && !fn->defining_pkg.empty() &&
+                                !current_pkg_.empty() && fn->defining_pkg != current_pkg_) {
+                                diag_.error("E0211", node.span,
+                                            "cannot call private function `" + name + "` from package `" + fn->defining_pkg + "`");
+                            }
                             if (e.args.size() != fn->param_types.size()) {
                                 diag_.error("E0202", node.span,
                                             "function `" + name + "` expects " +
@@ -947,6 +956,17 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     }
                 }
                 const auto* st = std::get_if<StructTypeSem>(&res_.types.get(tid).kind);
+                if (st && !st->defining_pkg.empty() && !current_pkg_.empty() && st->defining_pkg != current_pkg_) {
+                    for (const auto& sf : st->fields) {
+                        if (!sf.is_pub) {
+                            diag_.error("E0212", node.span,
+                                        "cannot construct struct `" + st->name + "` with private field `" + sf.name +
+                                            "` outside package `" + st->defining_pkg + "`",
+                                        "use a public constructor function or mark fields `pub`");
+                            break;
+                        }
+                    }
+                }
                 for (const auto& f : e.fields) {
                     SemTypeId fexp = kInvalidType;
                     if (st) {

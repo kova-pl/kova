@@ -15,6 +15,7 @@ struct Options {
     bool dump_ir = false;
     bool emit_llvm = false;
     bool fmt_check = false;
+    bool emit_bmeta = false;
 };
 
 int run_cli(int argc, char** argv);

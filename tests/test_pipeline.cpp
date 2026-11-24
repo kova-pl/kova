@@ -4,6 +4,7 @@
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
 #include "keel/ir/lower.hpp"
+#include "keel/sema/bmeta.hpp"
 #include "keel/sema/checker.hpp"
 
 #include <cstdio>
@@ -160,6 +161,61 @@ void test_multifile_arena_app_llvm() {
 
 }  // namespace
 
+void test_issue4_visibility_and_bmeta() {
+    // 1. Cross-package private fn call (E0211) & pub struct with private field construction (E0212)
+    keel::AstContext ast;
+    keel::DiagEngine diag;
+    auto parse_into = [&](const std::string& pkg, const std::string& code, keel::FileAst& merged) {
+        keel::SourceFile src(pkg + ".keel", code);
+        keel::Lexer lex(src, diag);
+        auto toks = lex.tokenize();
+        keel::Parser parser(src, toks, ast, diag);
+        auto f = parser.parse_file();
+        for (auto d : f.decls) {
+            ast.decls.get(d.index).package_name = pkg;
+            merged.decls.push_back(d);
+        }
+    };
+    keel::FileAst merged;
+    parse_into("pkg.a",
+        "pub struct Secret { key: i64 }\n"
+        "fn hidden() i64 { return 1 }\n", merged);
+    parse_into("pkg.b",
+        "pub fn caller() i64 {\n"
+        "    let s = Secret { key: 42 }\n"
+        "    return hidden() + s.key\n"
+        "}\n", merged);
+    keel::sema::Checker checker(ast, diag);
+    (void)checker.check(merged);
+
+    bool has_e0211 = false, has_e0212 = false;
+    for (const auto& d : diag.diagnostics()) {
+        if (d.code == "E0211") has_e0211 = true;
+        if (d.code == "E0212") has_e0212 = true;
+    }
+    check(has_e0211, "expected E0211 on cross-package private fn call");
+    check(has_e0212, "expected E0212 on cross-package construction of pub struct with private field");
+
+    // 2. .bmeta fingerprint must remain identical when only private fn body or comments change
+    auto bmeta_fp = [&](const std::string& code) -> uint64_t {
+        keel::SourceFile src("m.keel", code);
+        keel::DiagEngine d2;
+        keel::Lexer l2(src, d2);
+        auto t2 = l2.tokenize();
+        keel::AstContext a2;
+        keel::Parser p2(src, t2, a2, d2);
+        auto f2 = p2.parse_file();
+        keel::sema::Checker c2(a2, d2);
+        auto s2 = c2.check(f2);
+        return keel::sema::BmetaEmitter::emit(f2, a2, s2).semantic_fingerprint;
+    };
+    uint64_t fp1 = bmeta_fp("package p\npub fn api(x: i64) i64 { return helper(x) }\nfn helper(x: i64) i64 { return x + 1 }\n");
+    uint64_t fp2 = bmeta_fp("package p\n// comment changed\npub fn api(x: i64) i64 { return helper(x) }\nfn helper(x: i64) i64 { return x * 99 }\n");
+    uint64_t fp3 = bmeta_fp("package p\npub fn api(x: i32) i32 { return x }\n");
+    check(fp1 == fp2, ".bmeta fingerprint must stay identical when only comments/private impl change");
+    check(fp1 != fp3, ".bmeta fingerprint must change when public signature changes");
+}
+
 void test_issue3_scalars_and_canonical_error_unions() {
     keel::sema::TypePool tp;
     auto ea = tp.add(keel::sema::SemType{keel::sema::EnumTypeSem{"ErrA", {}}});
@@ -201,6 +257,7 @@ void test_issue3_scalars_and_canonical_error_unions() {
 
 int main() {
     test_issue3_scalars_and_canonical_error_unions();
+    test_issue4_visibility_and_bmeta();
     test_sema_rejects_unhandled_result_and_immutable_assign();
     test_sema_rejects_move_pure_and_trait_bounds();
     test_hello_world_llvm();

@@ -98,7 +98,13 @@ bool ModuleLoader::load_file(const std::string& path, LoadedProgram& out) {
     if (out.merged_file.package_path.empty() && !parsed.package_path.empty()) {
         out.merged_file.package_path = parsed.package_path;
     }
+    std::string pkg_str;
+    for (size_t i = 0; i < parsed.package_path.size(); ++i) {
+        if (i > 0) pkg_str += '.';
+        pkg_str += parsed.package_path[i];
+    }
     for (auto d : parsed.decls) {
+        out.ast.decls.get(d.index).package_name = pkg_str;
         out.merged_file.decls.push_back(d);
     }
     return !diag_.has_errors();

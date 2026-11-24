@@ -310,6 +310,7 @@ struct DeclNode {
     Span span{};
     std::variant<StructDecl, EnumDecl, FnDecl, TraitDecl, ImplDecl, TypeAliasDecl, TestDecl> kind;
     std::string doc_comment;
+    std::string package_name;
 };
 
 struct ImportDecl {

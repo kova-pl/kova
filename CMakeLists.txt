@@ -41,7 +41,7 @@ target_link_libraries(keel_frontend PUBLIC keel_common)
 keel_enable_warnings(keel_frontend)
 
 # 3. sema: TypePool, SymbolTable, Generics Monomorphization & Type Checker
-add_library(keel_sema STATIC src/sema/checker.cpp)
+add_library(keel_sema STATIC src/sema/checker.cpp src/sema/bmeta.cpp)
 target_link_libraries(keel_sema PUBLIC keel_frontend)
 keel_enable_warnings(keel_sema)
 

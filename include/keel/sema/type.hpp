@@ -19,6 +19,7 @@ struct PrimType {
 struct StructFieldSem {
     std::string name;
     SemTypeId type = kInvalidType;
+    bool is_pub = true;
 };
 
 struct StructTypeSem {
@@ -27,6 +28,7 @@ struct StructTypeSem {
     bool is_context_value = false;
     uint64_t context_type_id = 0;
     std::vector<StructFieldSem> fields;
+    std::string defining_pkg;
 };
 
 struct HeapRefSem {

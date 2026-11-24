@@ -7,6 +7,7 @@
 #include <fstream>
 #include <sstream>
 #include "keel/ir/lower.hpp"
+#include "keel/sema/bmeta.hpp"
 #include "keel/sema/checker.hpp"
 
 #include <cstdlib>
@@ -64,6 +65,8 @@ int run_cli(int argc, char** argv) {
             opts.emit_llvm = true;
         } else if (arg == "--check") {
             opts.fmt_check = true;
+        } else if (arg == "--emit-bmeta") {
+            opts.emit_bmeta = true;
         } else if (arg == "-o" && i + 1 < argc) {
             opts.output_path = argv[++i];
         } else {
@@ -117,6 +120,11 @@ int execute(const Options& opts) {
         if (opts.json_diag) diag.emit_json(primary_src, std::cout);
         else diag.emit_human(primary_src, std::cerr);
         return 1;
+    }
+
+    if (opts.emit_bmeta) {
+        auto bm = sema::BmetaEmitter::emit(prog.merged_file, prog.ast, sema_res);
+        std::cout << bm.canonical_json;
     }
 
     // 3. IR Lowering (LIFO defer + context/mem pop cleanups, error union widening)

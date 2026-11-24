@@ -70,6 +70,7 @@ private:
     SemTypeId current_fn_ret_ = kInvalidType;
     bool in_pure_fn_ = false;
     std::string current_mono_fn_;
+    std::string current_pkg_;
     std::unordered_map<std::string, SemTypeId> active_type_subst_;
     std::unordered_set<std::string> moved_vars_;
     uint64_t next_context_id_ = 1;
