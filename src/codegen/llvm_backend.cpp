@@ -6,6 +6,7 @@
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/Passes/PassBuilder.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Support/CodeGen.h>
 #include <llvm/Support/FileSystem.h>
@@ -222,7 +223,19 @@ private:
 
     void declare_types() {
         for (auto tid : mod_.enum_types) (void)llvm_type(tid);
-        for (auto tid : mod_.struct_types) (void)llvm_type(tid);
+        llvm::StructType* meta_ty = llvm::StructType::get(ctx_, {i64_ty(), i64_ty(), i64_ty()});
+        uint64_t type_id = 1;
+        for (auto tid : mod_.struct_types) {
+            llvm::Type* st = llvm_type(tid);
+            const auto& sem = std::get<sema::StructTypeSem>(tp_.get(tid).kind);
+            auto* init = llvm::ConstantStruct::get(
+                meta_ty, {llvm::ConstantInt::get(i64_ty(), 8),
+                          llvm::ConstantInt::get(i64_ty(), 8),
+                          llvm::ConstantInt::get(i64_ty(), type_id++)});
+            new llvm::GlobalVariable(*llvm_mod_, meta_ty, true, llvm::GlobalValue::InternalLinkage,
+                                     init, "keel_type_meta_" + sem.name);
+            (void)st;
+        }
     }
 
     void declare_functions() {
@@ -528,10 +541,16 @@ private:
                 return is_fp ? builder_.CreateFMul(l, r)
                              : emit_checked_i64_op(llvm::Intrinsic::smul_with_overflow, l, r);
             case TokenKind::Slash:
-            case TokenKind::SlashEq:
+            case TokenKind::SlashEq: {
                 if (is_fp) return builder_.CreateFDiv(l, r);
                 emit_trap_branch(builder_.CreateICmpEQ(r, llvm::ConstantInt::get(i64_ty(), 0)), "division by zero");
+                llvm::Value* is_min = builder_.CreateICmpEQ(
+                    l, llvm::ConstantInt::get(i64_ty(), static_cast<uint64_t>(INT64_MIN), true));
+                llvm::Value* is_neg1 = builder_.CreateICmpEQ(
+                    r, llvm::ConstantInt::get(i64_ty(), static_cast<uint64_t>(-1), true));
+                emit_trap_branch(builder_.CreateAnd(is_min, is_neg1), "signed division overflow (MIN / -1)");
                 return builder_.CreateSDiv(l, r);
+            }
             case TokenKind::Percent:
             case TokenKind::PercentEq:
                 emit_trap_branch(builder_.CreateICmpEQ(r, llvm::ConstantInt::get(i64_ty(), 0)), "modulo by zero");
@@ -544,9 +563,17 @@ private:
             case TokenKind::Caret:
             case TokenKind::CaretEq:   return builder_.CreateXor(l, r);
             case TokenKind::Shl:
-            case TokenKind::ShlEq:     return builder_.CreateShl(l, r);
+            case TokenKind::ShlEq: {
+                llvm::Value* oob = builder_.CreateICmpUGE(r, llvm::ConstantInt::get(i64_ty(), 64));
+                emit_trap_branch(oob, "shift count out of bounds");
+                return builder_.CreateShl(l, r);
+            }
             case TokenKind::Shr:
-            case TokenKind::ShrEq:     return builder_.CreateAShr(l, r);
+            case TokenKind::ShrEq: {
+                llvm::Value* oob = builder_.CreateICmpUGE(r, llvm::ConstantInt::get(i64_ty(), 64));
+                emit_trap_branch(oob, "shift count out of bounds");
+                return builder_.CreateAShr(l, r);
+            }
             case TokenKind::EqEq:      return is_fp ? builder_.CreateFCmpOEQ(l, r) : builder_.CreateICmpEQ(l, r);
             case TokenKind::BangEq:    return is_fp ? builder_.CreateFCmpONE(l, r) : builder_.CreateICmpNE(l, r);
             case TokenKind::Lt:        return is_fp ? builder_.CreateFCmpOLT(l, r) : builder_.CreateICmpSLT(l, r);
@@ -1059,13 +1086,32 @@ private:
 
 }  // namespace
 
+namespace {
+void run_release_o2(llvm::Module& m) {
+    llvm::LoopAnalysisManager lam;
+    llvm::FunctionAnalysisManager fam;
+    llvm::CGSCCAnalysisManager cgam;
+    llvm::ModuleAnalysisManager mam;
+    llvm::PassBuilder pb;
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+    auto mpm = pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
+    mpm.run(m, mam);
+}
+}  // namespace
+
 bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
                                std::string& ir_out,
-                               std::string& error_out) {
+                               std::string& error_out,
+                               const CodegenOptions& opts) {
     llvm::LLVMContext ctx;
     LlvmLowerer lowerer(mod, ctx);
     auto llvm_mod = lowerer.build(error_out);
     if (!llvm_mod) return false;
+    if (opts.release_opt) run_release_o2(*llvm_mod);
 
     llvm::raw_string_ostream os(ir_out);
     llvm_mod->print(os, nullptr);
@@ -1074,7 +1120,8 @@ bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
 
 bool LlvmBackend::compile_object(const ir::IrModule& mod,
                                  const std::string& obj_path,
-                                 std::string& error_out) {
+                                 std::string& error_out,
+                                 const CodegenOptions& opts) {
     ensure_native_target_initialized();
 
     llvm::LLVMContext ctx;
@@ -1093,9 +1140,11 @@ bool LlvmBackend::compile_object(const ir::IrModule& mod,
         return false;
     }
 
+    if (opts.release_opt) run_release_o2(*llvm_mod);
     llvm::TargetOptions opt;
+    const auto opt_lvl = opts.release_opt ? llvm::CodeGenOptLevel::Aggressive : llvm::CodeGenOptLevel::None;
     std::unique_ptr<llvm::TargetMachine> tm(
-        target->createTargetMachine(triple, "generic", "", opt, llvm::Reloc::PIC_));
+        target->createTargetMachine(triple, "generic", "", opt, llvm::Reloc::PIC_, std::nullopt, opt_lvl));
     if (!tm) {
         error_out = "LLVM failed to create TargetMachine";
         return false;

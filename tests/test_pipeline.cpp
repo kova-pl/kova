@@ -165,6 +165,37 @@ void test_multifile_arena_app_llvm() {
 
 }  // namespace
 
+void test_issue9_dual_track_and_type_metadata() {
+    const std::string path = std::string(KEELC_EXAMPLE_DIR) + "/full_features_demo.keel";
+    keel::DiagEngine diag;
+    keel::driver::LoadedProgram prog;
+    keel::driver::ModuleLoader loader(diag);
+    check(loader.load(path, prog), "load full_features_demo for dual-track");
+    keel::sema::Checker checker(prog.ast, diag);
+    auto sema = checker.check(prog.merged_file);
+    keel::ir::Lowerer lowerer(prog.ast, sema);
+    auto ir_mod = lowerer.lower(prog.merged_file);
+
+    keel::codegen::LlvmBackend backend;
+    std::string dbg_ir, rel_ir, err;
+    check(backend.emit_llvm_ir(ir_mod, dbg_ir, err, {false}), "Debug LLVM IR should emit");
+    check(backend.emit_llvm_ir(ir_mod, rel_ir, err, {true}), "Release O2 LLVM IR should emit");
+    check(dbg_ir.find("keel_type_meta_Counter") != std::string::npos, "TypeMetadata global should be emitted");
+
+    namespace fs = std::filesystem;
+    const std::string obj = (fs::current_path() / ".keelc_test_rel.o").string();
+    const std::string bin = (fs::current_path() / ".keelc_test_rel").string();
+    check(backend.compile_object(ir_mod, obj, err, {true}), "Release O2 compile_object should succeed");
+    check(keel::codegen::LlvmBackend::link_executable(obj, bin, err), "Release O2 link should succeed");
+    std::error_code ec;
+    fs::remove(obj, ec);
+    int rc = -1;
+    std::string out = run_and_capture("\"" + bin + "\"", rc);
+    fs::remove(bin, ec);
+    check(rc == 0 && out.find("=== All LLVM 23 Features Passed ===") != std::string::npos,
+          "Release O2 native binary must match Debug behavior");
+}
+
 void test_issue8_tir_mgr_graph_and_policy() {
     const std::string code =
         "struct Item { x: i64 }\n"
@@ -502,6 +533,7 @@ int main() {
     test_issue6_traits_effects_and_domain_scope();
     test_issue7_comptime_and_annotations();
     test_issue8_tir_mgr_graph_and_policy();
+    test_issue9_dual_track_and_type_metadata();
     test_sema_rejects_unhandled_result_and_immutable_assign();
     test_sema_rejects_move_pure_and_trait_bounds();
     test_hello_world_llvm();

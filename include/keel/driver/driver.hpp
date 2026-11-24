@@ -17,6 +17,7 @@ struct Options {
     bool fmt_check = false;
     bool emit_bmeta = false;
     bool eject_build = false;
+    bool release_opt = false;
     std::string init_mode = "bin";
 };
 

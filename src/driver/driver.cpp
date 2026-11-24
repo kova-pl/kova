@@ -72,6 +72,8 @@ int run_cli(int argc, char** argv) {
             opts.emit_bmeta = true;
         } else if (arg == "--eject-build") {
             opts.eject_build = true;
+        } else if (arg == "--release") {
+            opts.release_opt = true;
         } else if (arg == "--lib") {
             opts.init_mode = "lib";
         } else if (arg == "--bin") {
@@ -194,7 +196,7 @@ int execute(const Options& opts) {
     if (opts.emit_llvm) {
         std::string llvm_ir;
         std::string err;
-        if (!backend.emit_llvm_ir(ir_mod, llvm_ir, err)) {
+        if (!backend.emit_llvm_ir(ir_mod, llvm_ir, err, codegen::CodegenOptions{opts.release_opt})) {
             std::cerr << "error[E0300]: " << err << "\n";
             return 1;
         }
@@ -209,7 +211,7 @@ int execute(const Options& opts) {
     namespace fs = std::filesystem;
     const fs::path obj_path = fs::current_path() / ".keelc_stage0.o";
     std::string err;
-    if (!backend.compile_object(ir_mod, obj_path.string(), err)) {
+    if (!backend.compile_object(ir_mod, obj_path.string(), err, codegen::CodegenOptions{opts.release_opt})) {
         std::cerr << "error[E0301]: " << err << "\n";
         return 1;
     }
