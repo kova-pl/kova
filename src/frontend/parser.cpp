@@ -180,6 +180,16 @@ std::vector<TypeParam> Parser::parse_type_params() {
 FileAst Parser::parse_file() {
     FileAst file;
     skip_semis();
+    while (at(TokenKind::DocComment)) {
+        auto txt = text_of(cur());
+        if (txt.starts_with("//!")) {
+            file.module_docs.emplace_back(txt);
+            advance();
+            skip_semis();
+        } else {
+            break;
+        }
+    }
 
     if (match(TokenKind::KwPackage)) {
         file.package_path = parse_path();
@@ -237,28 +247,37 @@ FileAst Parser::parse_file() {
 }
 
 DeclId Parser::parse_decl() {
+    std::string doc;
+    while (at(TokenKind::DocComment)) {
+        if (!doc.empty()) doc += '\n';
+        doc += text_of(advance());
+        skip_semis();
+    }
     const uint32_t start = cur().offset;
     auto annos = parse_annotations();
     const bool is_pub = match(TokenKind::KwPub);
     const bool is_comptime = match(TokenKind::KwComptime);
 
+    DeclId res{};
     switch (cur().kind) {
-        case TokenKind::KwStruct: return parse_struct(is_pub, std::move(annos), start);
-        case TokenKind::KwEnum: return parse_enum(is_pub, std::move(annos), start);
-        case TokenKind::KwTrait: return parse_trait(is_pub, std::move(annos), start);
-        case TokenKind::KwImpl: return parse_impl(std::move(annos), start);
-        case TokenKind::KwFn: return parse_fn(is_pub, is_comptime, std::move(annos), start, true);
-        case TokenKind::KwType: return parse_type_alias(is_pub, std::move(annos), start);
+        case TokenKind::KwStruct: res = parse_struct(is_pub, std::move(annos), start); break;
+        case TokenKind::KwEnum: res = parse_enum(is_pub, std::move(annos), start); break;
+        case TokenKind::KwTrait: res = parse_trait(is_pub, std::move(annos), start); break;
+        case TokenKind::KwImpl: res = parse_impl(std::move(annos), start); break;
+        case TokenKind::KwFn: res = parse_fn(is_pub, is_comptime, std::move(annos), start, true); break;
+        case TokenKind::KwType: res = parse_type_alias(is_pub, std::move(annos), start); break;
         case TokenKind::KwTest:
         case TokenKind::KwFuzz:
         case TokenKind::KwBench:
-            return parse_test_decl(std::move(annos), start);
+            res = parse_test_decl(std::move(annos), start); break;
         default:
             diag_.error("E0106", cur().span(),
                         "expected top-level declaration, found `" + std::string(token_kind_name(cur().kind)) + "`");
             sync_to_decl_boundary();
             return DeclId{};
     }
+    if (res.valid() && !doc.empty()) ctx_.decls.get(res.index).doc_comment = std::move(doc);
+    return res;
 }
 
 DeclId Parser::parse_struct(bool is_pub, std::vector<Annotation> annos, uint32_t start) {
@@ -443,6 +462,7 @@ DeclId Parser::parse_fn(bool is_pub, bool is_comptime, std::vector<Annotation> a
             Param p;
             p.is_mut = match(TokenKind::KwMut);
             p.is_own = match(TokenKind::KwOwn);
+            p.is_move = match(TokenKind::KwMove);
             if (!p.is_mut) p.is_mut = match(TokenKind::KwMut);
             if (at(TokenKind::Ident)) {
                 p.name = std::string(text_of(advance()));
@@ -461,6 +481,9 @@ DeclId Parser::parse_fn(bool is_pub, bool is_comptime, std::vector<Annotation> a
     }
 
     if (match(TokenKind::Arrow)) {
+        f.ret_type = parse_type();
+    } else if (at(TokenKind::Ident) || at(TokenKind::KwVoid) || at(TokenKind::LBracket) ||
+               at(TokenKind::KwDyn) || at(TokenKind::KwFn)) {
         f.ret_type = parse_type();
     }
     if (allow_body && at(TokenKind::LBrace)) {
@@ -639,7 +662,16 @@ StmtId Parser::parse_let_stmt() {
     const uint32_t start = advance().offset;  // let
     LetStmt s;
     s.is_mut = match(TokenKind::KwMut);
-    if (at(TokenKind::Ident) || at(TokenKind::Underscore)) {
+    if (match(TokenKind::LParen)) {
+        while (!at_end() && !at(TokenKind::RParen)) {
+            if (at(TokenKind::Ident) || at(TokenKind::Underscore)) {
+                s.tuple_bindings.emplace_back(text_of(advance()));
+            }
+            if (!match(TokenKind::Comma)) break;
+        }
+        expect(TokenKind::RParen, "`)`");
+        s.name = "_tuple";
+    } else if (at(TokenKind::Ident) || at(TokenKind::Underscore)) {
         s.name = std::string(text_of(advance()));
     } else {
         diag_.error("E0130", cur().span(), "expected variable name after `let`");
@@ -1003,6 +1035,18 @@ ExprId Parser::parse_match_expr() {
                 mp.kind = IntPat{-std::strtoll(t.c_str(), nullptr, 0)};
             } else if (at(TokenKind::KwTrue) || at(TokenKind::KwFalse)) {
                 mp.kind = BoolPat{advance().kind == TokenKind::KwTrue};
+            } else if (match(TokenKind::Dot)) {
+                VariantPat vp;
+                if (at(TokenKind::Ident)) vp.variant = std::string(text_of(advance()));
+                if (match(TokenKind::LParen)) {
+                    while (!at_end() && !at(TokenKind::RParen)) {
+                        if (at(TokenKind::Ident) || at(TokenKind::Underscore)) vp.bindings.emplace_back(text_of(advance()));
+                        else advance();
+                        if (!match(TokenKind::Comma)) break;
+                    }
+                    expect(TokenKind::RParen, "`)`");
+                }
+                mp.kind = std::move(vp);
             } else if (at(TokenKind::Ident)) {
                 VariantPat vp;
                 std::string first(text_of(advance()));
@@ -1029,6 +1073,9 @@ ExprId Parser::parse_match_expr() {
                 mp.kind = WildcardPat{};
             }
             arm.pat = std::move(mp);
+            if (match(TokenKind::KwIf)) {
+                arm.guard = parse_expr(0, false);
+            }
             if (expect(TokenKind::FatArrow, "`=>`")) {
                 arm.body = at(TokenKind::LBrace) ? parse_block() : parse_expr(0, true);
             }
@@ -1092,6 +1139,11 @@ std::vector<ExprId> Parser::parse_call_args() {
     std::vector<ExprId> args;
     expect(TokenKind::LParen, "`(`");
     while (!at_end() && !at(TokenKind::RParen)) {
+        if (at(TokenKind::Ident) && peek().kind == TokenKind::Colon) {
+            advance();
+            advance();
+        }
+        match(TokenKind::KwMut);
         args.push_back(parse_expr(0, true));
         if (!match(TokenKind::Comma)) break;
     }

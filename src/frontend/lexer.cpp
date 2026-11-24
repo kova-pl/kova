@@ -415,6 +415,12 @@ std::vector<Token> Lexer::tokenize() {
             continue;
         }
         if (c == '/' && peek(1) == '/') {
+            if (peek(2) == '/' || peek(2) == '!') {
+                const uint32_t start = pos_;
+                skip_line_comment();
+                raw.push_back(Token{TokenKind::DocComment, 0, start, pos_ - start});
+                continue;
+            }
             skip_line_comment();
             continue;
         }

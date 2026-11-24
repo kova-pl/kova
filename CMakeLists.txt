@@ -35,6 +35,7 @@ keel_enable_warnings(keel_common)
 add_library(keel_frontend STATIC
     src/frontend/lexer.cpp
     src/frontend/parser.cpp
+    src/frontend/formatter.cpp
 )
 target_link_libraries(keel_frontend PUBLIC keel_common)
 keel_enable_warnings(keel_frontend)

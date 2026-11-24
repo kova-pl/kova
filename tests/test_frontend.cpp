@@ -2,6 +2,7 @@
 #include "keel/common/diag.hpp"
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
+#include "keel/frontend/formatter.hpp"
 #include "keel/common/source.hpp"
 
 #include <cstdlib>
@@ -118,8 +119,41 @@ void test_fixture_fail_and_json() {
 
 }  // namespace
 
+void test_v01_grammar_and_fmt() {
+    const std::string code =
+        "//! Module doc\n"
+        "/// Function doc\n"
+        "pub fn settle(move x: i64, mut y: i64) i64 {\n"
+        "  let (a, b) = pair(uid: x, mut y)\n"
+        "  return match a {\n"
+        "    .Pending => 0,\n"
+        "    _ if b > 0 => b,\n"
+        "    _ => 1,\n"
+        "  }\n"
+        "}\n";
+    keel::SourceFile src("v01.keel", code);
+    keel::DiagEngine diag;
+    keel::Lexer lex(src, diag);
+    auto toks = lex.tokenize();
+    keel::AstContext ctx;
+    keel::Parser parser(src, toks, ctx, diag);
+    auto file = parser.parse_file();
+
+    check(!diag.has_errors(), "v0.1 arrowless fn, move param, named args, tuple let, match guard should parse");
+    check(file.module_docs.size() == 1, "expected 1 module doc comment");
+    check(file.decls.size() == 1 && !ctx.decls.get(file.decls[0].index).doc_comment.empty(),
+          "expected decl doc comment preserved");
+
+    std::string fmt1 = keel::Formatter::format(src);
+    keel::SourceFile src2("v01.keel", fmt1);
+    std::string fmt2 = keel::Formatter::format(src2);
+    check(fmt1 == fmt2, "keel fmt must be idempotent");
+    check(fmt1.find("    let (a, b)") != std::string::npos, "keel fmt should normalize to 4-space indentation");
+}
+
 int main() {
     test_lexer_asi_and_comments();
+    test_v01_grammar_and_fmt();
     test_pratt_precedence();
     test_fixture_pass("pass/order_service.keel", 5);
     test_fixture_pass("pass/managers_traits.keel", 6);

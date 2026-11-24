@@ -37,6 +37,7 @@ struct Param {
     Span span{};
     bool is_mut = false;
     bool is_own = false;
+    bool is_move = false;
     std::string name;
     TypeId type{};
 };
@@ -162,6 +163,7 @@ struct IfLetExpr {
 struct MatchArm {
     Span span{};
     MatchPattern pat;
+    ExprId guard{};
     ExprId body{};
 };
 struct MatchExpr {
@@ -192,6 +194,7 @@ struct ExprNode {
 struct LetStmt {
     bool is_mut = false;
     std::string name;
+    std::vector<std::string> tuple_bindings;
     TypeId type{};
     ExprId init{};
 };
@@ -306,6 +309,7 @@ struct TestDecl {
 struct DeclNode {
     Span span{};
     std::variant<StructDecl, EnumDecl, FnDecl, TraitDecl, ImplDecl, TypeAliasDecl, TestDecl> kind;
+    std::string doc_comment;
 };
 
 struct ImportDecl {
@@ -328,6 +332,7 @@ struct AstContext {
 };
 
 struct FileAst {
+    std::vector<std::string> module_docs;
     std::vector<std::string> package_path;
     std::vector<ImportDecl> imports;
     std::vector<DeclId> decls;

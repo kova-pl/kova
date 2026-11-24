@@ -3,6 +3,9 @@
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/driver/loader.hpp"
+#include "keel/frontend/formatter.hpp"
+#include <fstream>
+#include <sstream>
 #include "keel/ir/lower.hpp"
 #include "keel/sema/checker.hpp"
 
@@ -18,7 +21,8 @@ void print_usage(std::ostream& out) {
     out << "Usage:\n"
         << "  keelc check <file.keel> [--syntax-only] [--format=json] [--dump-ast] [--dump-ir] [--emit-llvm]\n"
         << "  keelc build <file.keel> [-o <output>] [--emit-llvm] [--dump-ir]\n"
-        << "  keelc run   <file.keel> [--emit-llvm] [--dump-ir]\n";
+        << "  keelc run   <file.keel> [--emit-llvm] [--dump-ir]\n"
+        << "  keelc fmt   <file.keel> [--check]\n";
 }
 
 }  // namespace
@@ -37,6 +41,8 @@ int run_cli(int argc, char** argv) {
         opts.command = Options::Command::Build;
     } else if (sub == "run") {
         opts.command = Options::Command::Run;
+    } else if (sub == "fmt") {
+        opts.command = Options::Command::Fmt;
     } else {
         std::cerr << "unknown command: " << sub << "\n";
         print_usage(std::cerr);
@@ -56,6 +62,8 @@ int run_cli(int argc, char** argv) {
             opts.dump_ir = true;
         } else if (arg == "--emit-llvm") {
             opts.emit_llvm = true;
+        } else if (arg == "--check") {
+            opts.fmt_check = true;
         } else if (arg == "-o" && i + 1 < argc) {
             opts.output_path = argv[++i];
         } else {
@@ -68,6 +76,21 @@ int run_cli(int argc, char** argv) {
 }
 
 int execute(const Options& opts) {
+    if (opts.command == Options::Command::Fmt) {
+        std::ifstream ifs(opts.input_path);
+        if (!ifs) { std::cerr << "error: cannot open `" << opts.input_path << "`\n"; return 2; }
+        std::ostringstream buf;
+        buf << ifs.rdbuf();
+        std::string orig = buf.str();
+        SourceFile sf(opts.input_path, orig);
+        std::string formatted = Formatter::format(sf);
+        if (opts.fmt_check) {
+            return (formatted == orig) ? 0 : 1;
+        }
+        std::ofstream ofs(opts.input_path);
+        ofs << formatted;
+        return 0;
+    }
     DiagEngine diag;
     LoadedProgram prog;
     ModuleLoader loader(diag);
