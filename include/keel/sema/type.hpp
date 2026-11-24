@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <variant>
+#include <algorithm>
 #include <vector>
 
 namespace keel::sema {
@@ -11,7 +12,7 @@ using SemTypeId = uint32_t;
 inline constexpr SemTypeId kInvalidType = 0xFFFF'FFFFu;
 
 struct PrimType {
-    enum class Kind : uint8_t { Void, Bool, I64, F64, String, ArenaMgr, Error, Unknown };
+    enum class Kind : uint8_t { Void, Bool, I8, I16, I32, I64, I128, U8, U16, U32, U64, U128, ISize, USize, F32, F64, Char, String, Bytes, ArenaMgr, Error, Unknown };
     Kind kind = Kind::Unknown;
 };
 
@@ -69,9 +70,23 @@ public:
     TypePool() {
         void_id_ = add(SemType{PrimType{PrimType::Kind::Void}});
         bool_id_ = add(SemType{PrimType{PrimType::Kind::Bool}});
+        i8_id_ = add(SemType{PrimType{PrimType::Kind::I8}});
+        i16_id_ = add(SemType{PrimType{PrimType::Kind::I16}});
+        i32_id_ = add(SemType{PrimType{PrimType::Kind::I32}});
         i64_id_ = add(SemType{PrimType{PrimType::Kind::I64}});
+        i128_id_ = add(SemType{PrimType{PrimType::Kind::I128}});
+        u8_id_ = add(SemType{PrimType{PrimType::Kind::U8}});
+        u16_id_ = add(SemType{PrimType{PrimType::Kind::U16}});
+        u32_id_ = add(SemType{PrimType{PrimType::Kind::U32}});
+        u64_id_ = add(SemType{PrimType{PrimType::Kind::U64}});
+        u128_id_ = add(SemType{PrimType{PrimType::Kind::U128}});
+        isize_id_ = add(SemType{PrimType{PrimType::Kind::ISize}});
+        usize_id_ = add(SemType{PrimType{PrimType::Kind::USize}});
+        f32_id_ = add(SemType{PrimType{PrimType::Kind::F32}});
         f64_id_ = add(SemType{PrimType{PrimType::Kind::F64}});
+        char_id_ = add(SemType{PrimType{PrimType::Kind::Char}});
         string_id_ = add(SemType{PrimType{PrimType::Kind::String}});
+        bytes_id_ = add(SemType{PrimType{PrimType::Kind::Bytes}});
         arena_mgr_id_ = add(SemType{PrimType{PrimType::Kind::ArenaMgr}});
         error_id_ = add(SemType{PrimType{PrimType::Kind::Error}});
         unknown_id_ = add(SemType{PrimType{PrimType::Kind::Unknown}});
@@ -79,7 +94,38 @@ public:
 
     [[nodiscard]] SemTypeId void_type() const noexcept { return void_id_; }
     [[nodiscard]] SemTypeId bool_type() const noexcept { return bool_id_; }
+    [[nodiscard]] SemTypeId i8_type() const noexcept { return i8_id_; }
+    [[nodiscard]] SemTypeId i16_type() const noexcept { return i16_id_; }
+    [[nodiscard]] SemTypeId i32_type() const noexcept { return i32_id_; }
     [[nodiscard]] SemTypeId i64_type() const noexcept { return i64_id_; }
+    [[nodiscard]] SemTypeId i128_type() const noexcept { return i128_id_; }
+    [[nodiscard]] SemTypeId u8_type() const noexcept { return u8_id_; }
+    [[nodiscard]] SemTypeId u16_type() const noexcept { return u16_id_; }
+    [[nodiscard]] SemTypeId u32_type() const noexcept { return u32_id_; }
+    [[nodiscard]] SemTypeId u64_type() const noexcept { return u64_id_; }
+    [[nodiscard]] SemTypeId u128_type() const noexcept { return u128_id_; }
+    [[nodiscard]] SemTypeId isize_type() const noexcept { return isize_id_; }
+    [[nodiscard]] SemTypeId usize_type() const noexcept { return usize_id_; }
+    [[nodiscard]] SemTypeId f32_type() const noexcept { return f32_id_; }
+    [[nodiscard]] SemTypeId char_type() const noexcept { return char_id_; }
+    [[nodiscard]] SemTypeId bytes_type() const noexcept { return bytes_id_; }
+    [[nodiscard]] bool is_int(SemTypeId id) const noexcept {
+        if (id >= types_.size()) return false;
+        if (auto* p = std::get_if<PrimType>(&types_[id].kind)) {
+            switch (p->kind) {
+                case PrimType::Kind::I8: case PrimType::Kind::I16: case PrimType::Kind::I32:
+                case PrimType::Kind::I64: case PrimType::Kind::I128: case PrimType::Kind::ISize:
+                case PrimType::Kind::U8: case PrimType::Kind::U16: case PrimType::Kind::U32:
+                case PrimType::Kind::U64: case PrimType::Kind::U128: case PrimType::Kind::USize:
+                    return true;
+                default: return false;
+            }
+        }
+        return false;
+    }
+    [[nodiscard]] bool is_float(SemTypeId id) const noexcept {
+        return id == f32_id_ || id == f64_id_;
+    }
     [[nodiscard]] SemTypeId f64_type() const noexcept { return f64_id_; }
     [[nodiscard]] SemTypeId string_type() const noexcept { return string_id_; }
     [[nodiscard]] SemTypeId arena_mgr_type() const noexcept { return arena_mgr_id_; }
@@ -120,12 +166,23 @@ public:
     }
 
     SemTypeId make_error_union(std::vector<SemTypeId> members) {
-        for (SemTypeId i = 0; i < types_.size(); ++i) {
-            if (auto* u = std::get_if<ErrorUnionTypeSem>(&types_[i].kind)) {
-                if (u->members == members) return i;
+        std::vector<SemTypeId> flat;
+        for (auto m : members) {
+            if (is_error_union(m)) {
+                for (auto sub : std::get<ErrorUnionTypeSem>(types_[m].kind).members) flat.push_back(sub);
+            } else {
+                flat.push_back(m);
             }
         }
-        return add(SemType{ErrorUnionTypeSem{std::move(members)}});
+        std::sort(flat.begin(), flat.end());
+        flat.erase(std::unique(flat.begin(), flat.end()), flat.end());
+        if (flat.size() == 1) return flat[0];
+        for (SemTypeId i = 0; i < types_.size(); ++i) {
+            if (auto* u = std::get_if<ErrorUnionTypeSem>(&types_[i].kind)) {
+                if (u->members == flat) return i;
+            }
+        }
+        return add(SemType{ErrorUnionTypeSem{std::move(flat)}});
     }
 
     [[nodiscard]] SemType& get(SemTypeId id) noexcept { return types_[id]; }
@@ -158,7 +215,15 @@ public:
     [[nodiscard]] bool compatible(SemTypeId expected, SemTypeId actual) const noexcept {
         if (expected == actual) return true;
         if (is_error(expected) || is_error(actual) || is_unknown(expected) || is_unknown(actual)) return true;
-        if (is_error_union(expected) && error_union_member_index(expected, actual) >= 0) return true;
+        if (is_error_union(expected)) {
+            if (error_union_member_index(expected, actual) >= 0) return true;
+            if (is_error_union(actual)) {
+                const auto& sub = std::get<ErrorUnionTypeSem>(types_[actual].kind).members;
+                bool all_in = true;
+                for (auto m : sub) if (error_union_member_index(expected, m) < 0) { all_in = false; break; }
+                if (all_in) return true;
+            }
+        }
         if (auto* ha = std::get_if<HeapRefSem>(&types_[expected].kind)) {
             if (auto* hb = std::get_if<HeapRefSem>(&types_[actual].kind)) {
                 return compatible(ha->inner, hb->inner);
@@ -186,9 +251,23 @@ public:
                     switch (v.kind) {
                         case PrimType::Kind::Void: return "void";
                         case PrimType::Kind::Bool: return "bool";
+                        case PrimType::Kind::I8: return "i8";
+                        case PrimType::Kind::I16: return "i16";
+                        case PrimType::Kind::I32: return "i32";
                         case PrimType::Kind::I64: return "i64";
+                        case PrimType::Kind::I128: return "i128";
+                        case PrimType::Kind::U8: return "u8";
+                        case PrimType::Kind::U16: return "u16";
+                        case PrimType::Kind::U32: return "u32";
+                        case PrimType::Kind::U64: return "u64";
+                        case PrimType::Kind::U128: return "u128";
+                        case PrimType::Kind::ISize: return "isize";
+                        case PrimType::Kind::USize: return "usize";
+                        case PrimType::Kind::F32: return "f32";
                         case PrimType::Kind::F64: return "f64";
+                        case PrimType::Kind::Char: return "char";
                         case PrimType::Kind::String: return "String";
+                        case PrimType::Kind::Bytes: return "Bytes";
                         case PrimType::Kind::ArenaMgr: return "ArenaMgr";
                         default: return "unk";
                     }
@@ -233,9 +312,23 @@ public:
                     switch (v.kind) {
                         case PrimType::Kind::Void: return "void";
                         case PrimType::Kind::Bool: return "bool";
+                        case PrimType::Kind::I8: return "i8";
+                        case PrimType::Kind::I16: return "i16";
+                        case PrimType::Kind::I32: return "i32";
                         case PrimType::Kind::I64: return "i64";
+                        case PrimType::Kind::I128: return "i128";
+                        case PrimType::Kind::U8: return "u8";
+                        case PrimType::Kind::U16: return "u16";
+                        case PrimType::Kind::U32: return "u32";
+                        case PrimType::Kind::U64: return "u64";
+                        case PrimType::Kind::U128: return "u128";
+                        case PrimType::Kind::ISize: return "isize";
+                        case PrimType::Kind::USize: return "usize";
+                        case PrimType::Kind::F32: return "f32";
                         case PrimType::Kind::F64: return "f64";
+                        case PrimType::Kind::Char: return "char";
                         case PrimType::Kind::String: return "String";
+                        case PrimType::Kind::Bytes: return "Bytes";
                         case PrimType::Kind::ArenaMgr: return "ArenaMgr";
                         case PrimType::Kind::Error: return "<error>";
                         case PrimType::Kind::Unknown: return "_";
@@ -274,8 +367,9 @@ private:
     std::vector<SemType> types_;
     SemTypeId void_id_ = 0;
     SemTypeId bool_id_ = 0;
-    SemTypeId i64_id_ = 0;
-    SemTypeId f64_id_ = 0;
+    SemTypeId i8_id_ = 0, i16_id_ = 0, i32_id_ = 0, i64_id_ = 0, i128_id_ = 0;
+    SemTypeId u8_id_ = 0, u16_id_ = 0, u32_id_ = 0, u64_id_ = 0, u128_id_ = 0;
+    SemTypeId isize_id_ = 0, usize_id_ = 0, f32_id_ = 0, f64_id_ = 0, char_id_ = 0, bytes_id_ = 0;
     SemTypeId string_id_ = 0;
     SemTypeId arena_mgr_id_ = 0;
     SemTypeId error_id_ = 0;

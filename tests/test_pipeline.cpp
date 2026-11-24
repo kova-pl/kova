@@ -1,6 +1,8 @@
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/driver/loader.hpp"
+#include "keel/frontend/lexer.hpp"
+#include "keel/frontend/parser.hpp"
 #include "keel/ir/lower.hpp"
 #include "keel/sema/checker.hpp"
 
@@ -158,7 +160,47 @@ void test_multifile_arena_app_llvm() {
 
 }  // namespace
 
+void test_issue3_scalars_and_canonical_error_unions() {
+    keel::sema::TypePool tp;
+    auto ea = tp.add(keel::sema::SemType{keel::sema::EnumTypeSem{"ErrA", {}}});
+    auto eb = tp.add(keel::sema::SemType{keel::sema::EnumTypeSem{"ErrB", {}}});
+    auto u_ab = tp.make_error_union({ea, eb});
+    auto u_ba = tp.make_error_union({eb, ea});
+    auto u_aba = tp.make_error_union({ea, eb, ea});
+    check(u_ab == u_ba && u_ab == u_aba, "Error union A|B, B|A, A|B|A must canonicalize to identical SemTypeId");
+    check(!tp.compatible(tp.i64_type(), tp.i32_type()), "i32 must not implicitly widen to i64");
+    check(!tp.compatible(tp.u64_type(), tp.i64_type()), "i64 must not implicitly convert to u64");
+
+    // Verify `let _ = fallible()` is rejected with E0204 and i32->i64 mismatch with E0202
+    const std::string code =
+        "enum E1 { A }\n"
+        "fn f() Result[i64, E1] { return Ok(1) }\n"
+        "fn g() void {\n"
+        "    let x: i32 = 10\n"
+        "    let y: i64 = x\n"
+        "    let _ = f()\n"
+        "}\n";
+    keel::SourceFile src("issue3.keel", code);
+    keel::DiagEngine diag;
+    keel::Lexer lex(src, diag);
+    auto toks = lex.tokenize();
+    keel::AstContext ast;
+    keel::Parser parser(src, toks, ast, diag);
+    auto file = parser.parse_file();
+    keel::sema::Checker checker(ast, diag);
+    (void)checker.check(file);
+
+    bool has_e0202 = false, has_e0204 = false;
+    for (const auto& d : diag.diagnostics()) {
+        if (d.code == "E0202") has_e0202 = true;
+        if (d.code == "E0204") has_e0204 = true;
+    }
+    check(has_e0202, "expected E0202 on implicit i32 -> i64 conversion");
+    check(has_e0204, "expected E0204 on `let _ = fallible()`");
+}
+
 int main() {
+    test_issue3_scalars_and_canonical_error_unions();
     test_sema_rejects_unhandled_result_and_immutable_assign();
     test_sema_rejects_move_pure_and_trait_bounds();
     test_hello_world_llvm();

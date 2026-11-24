@@ -130,9 +130,23 @@ private:
                     switch (v.kind) {
                         case sema::PrimType::Kind::Void: return void_ty();
                         case sema::PrimType::Kind::Bool: return i1_ty();
-                        case sema::PrimType::Kind::I64: return i64_ty();
+                        case sema::PrimType::Kind::I8:
+                        case sema::PrimType::Kind::U8: return i8_ty();
+                        case sema::PrimType::Kind::I16:
+                        case sema::PrimType::Kind::U16: return llvm::Type::getInt16Ty(ctx_);
+                        case sema::PrimType::Kind::I32:
+                        case sema::PrimType::Kind::U32:
+                        case sema::PrimType::Kind::Char: return i32_ty();
+                        case sema::PrimType::Kind::I64:
+                        case sema::PrimType::Kind::U64:
+                        case sema::PrimType::Kind::ISize:
+                        case sema::PrimType::Kind::USize: return i64_ty();
+                        case sema::PrimType::Kind::I128:
+                        case sema::PrimType::Kind::U128: return llvm::Type::getInt128Ty(ctx_);
+                        case sema::PrimType::Kind::F32: return llvm::Type::getFloatTy(ctx_);
                         case sema::PrimType::Kind::F64: return f64_ty();
-                        case sema::PrimType::Kind::String: return ptr_ty();
+                        case sema::PrimType::Kind::String:
+                        case sema::PrimType::Kind::Bytes: return ptr_ty();
                         case sema::PrimType::Kind::ArenaMgr: return ptr_ty();
                         default: return i64_ty();
                     }
@@ -550,9 +564,12 @@ private:
             [&](const auto& e) -> llvm::Value* {
                 using T = std::decay_t<decltype(e)>;
                 if constexpr (std::is_same_v<T, ir::IrIntLit>) {
-                    return llvm::ConstantInt::get(i64_ty(), static_cast<uint64_t>(e.value), true);
+                    llvm::Type* it = llvm_type(expr.type);
+                    return llvm::ConstantInt::get(it->isIntegerTy() ? it : static_cast<llvm::Type*>(i64_ty()),
+                                                  static_cast<uint64_t>(e.value), true);
                 } else if constexpr (std::is_same_v<T, ir::IrFloatLit>) {
-                    return llvm::ConstantFP::get(f64_ty(), e.value);
+                    llvm::Type* ft = llvm_type(expr.type);
+                    return llvm::ConstantFP::get(ft->isFloatingPointTy() ? ft : f64_ty(), e.value);
                 } else if constexpr (std::is_same_v<T, ir::IrStringLit>) {
                     return builder_.CreateGlobalString(e.value);
                 } else if constexpr (std::is_same_v<T, ir::IrBoolLit>) {

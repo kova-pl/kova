@@ -7,13 +7,23 @@ namespace keel::sema {
 void Checker::register_builtins() {
     res_.symbols.define_type("void", res_.types.void_type());
     res_.symbols.define_type("bool", res_.types.bool_type());
+    res_.symbols.define_type("i8", res_.types.i8_type());
+    res_.symbols.define_type("i16", res_.types.i16_type());
+    res_.symbols.define_type("i32", res_.types.i32_type());
     res_.symbols.define_type("i64", res_.types.i64_type());
-    res_.symbols.define_type("i32", res_.types.i64_type());
-    res_.symbols.define_type("u64", res_.types.i64_type());
-    res_.symbols.define_type("usize", res_.types.i64_type());
+    res_.symbols.define_type("i128", res_.types.i128_type());
+    res_.symbols.define_type("u8", res_.types.u8_type());
+    res_.symbols.define_type("u16", res_.types.u16_type());
+    res_.symbols.define_type("u32", res_.types.u32_type());
+    res_.symbols.define_type("u64", res_.types.u64_type());
+    res_.symbols.define_type("u128", res_.types.u128_type());
+    res_.symbols.define_type("isize", res_.types.isize_type());
+    res_.symbols.define_type("usize", res_.types.usize_type());
+    res_.symbols.define_type("f32", res_.types.f32_type());
     res_.symbols.define_type("f64", res_.types.f64_type());
-    res_.symbols.define_type("f32", res_.types.f64_type());
+    res_.symbols.define_type("char", res_.types.char_type());
     res_.symbols.define_type("String", res_.types.string_type());
+    res_.symbols.define_type("Bytes", res_.types.bytes_type());
     res_.symbols.define_type("ArenaMgr", res_.types.arena_mgr_type());
 
     res_.symbols.define_fn(FnSymbol{"println", {"msg"}, {res_.types.string_type()}, res_.types.void_type(), true, {}});
@@ -278,7 +288,6 @@ SemTypeId Checker::resolve_type(TypeId id) {
             } else if constexpr (std::is_same_v<T, UnionType>) {
                 std::vector<SemTypeId> members;
                 for (auto m : v.members) members.push_back(resolve_type(m));
-                if (members.size() == 1) return members[0];
                 return res_.types.make_error_union(std::move(members));
             } else {
                 return res_.types.unknown_type();
@@ -519,6 +528,11 @@ void Checker::check_stmt(StmtId id) {
                                     res_.types.to_string(declared) + "`, found `" +
                                     res_.types.to_string(init_t) + "`");
                 }
+                if (s.name == "_" && res_.types.is_result(init_t)) {
+                    diag_.error("E0204", node.span,
+                                "cannot discard `" + res_.types.to_string(init_t) + "` with `let _`",
+                                "handle the Result with `try` or explicit `catch |_| {}`");
+                }
                 if (s.name != "_") {
                     moved_vars_.erase(s.name);
                     res_.symbols.define_var(VarSymbol{s.name, final_t, s.is_mut, node.span});
@@ -585,8 +599,10 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
         [&](const auto& e) -> SemTypeId {
             using T = std::decay_t<decltype(e)>;
             if constexpr (std::is_same_v<T, IntExpr>) {
+                if (expected != kInvalidType && res_.types.is_int(expected)) return expected;
                 return res_.types.i64_type();
             } else if constexpr (std::is_same_v<T, FloatExpr>) {
+                if (expected != kInvalidType && res_.types.is_float(expected)) return expected;
                 return res_.types.f64_type();
             } else if constexpr (std::is_same_v<T, StringExpr>) {
                 return res_.types.string_type();
