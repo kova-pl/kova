@@ -1,6 +1,6 @@
-# keelc (Stage-0 C++23 + LLVM 23 Bootstrap Compiler)
+# keelc (Stage-0 C++23 + Static LLVM 23 + Embedded LLD)
 
-`keelc` 是 **Keel（龙骨）v0.1** 的 Stage-0 宿主编译器（C++23 + **LLVM 23**），采用严格单向依赖的 6 层模块架构，直接将 Keel IR 降级为 LLVM IR 并通过 LLVM `TargetMachine` 生成原生目标文件（`.o`）与可执行文件。
+`keelc` 是 **Keel（龙骨）v0.1** 的 Stage-0 宿主编译器（C++23），**静态链接 LLVM 23 并内嵌 `lld` ELF 链接器**：编译出的 `keelc` 二进制本身不依赖系统 `libLLVM.so` / `liblld.so`，也不调用外部 `cc` 或 `ld` 进程。
 
 ## 模块架构
 
@@ -9,40 +9,41 @@ keel_common   (include/keel/common,   src/common)   ── SourceFile, Span, Dia
       ▲
 keel_frontend (include/keel/frontend, src/frontend) ── 12B Token, Lexer+ASI, Arena AST, LL(1)+Pratt Parser
       ▲
-keel_sema     (include/keel/sema,     src/sema)     ── TypePool, SymbolTable, 泛型单态化, impl 方法, Result/mut/match/context 校验
+keel_sema     (include/keel/sema,     src/sema)     ── TypePool, SymbolTable, 泛型单态化/impl[T]/Trait 约束, move/@pure/Result/new 校验
       ▲
-keel_ir       (include/keel/ir,       src/ir)       ── Typed IR, LIFO defer + context 清理, 错误联合提升, IR Dumper
+keel_ir       (include/keel/ir,       src/ir)       ── Typed IR, LIFO defer + context/mem 清理, 错误联合提升, if let 降级
       ▲
-keel_codegen  (include/keel/codegen,  src/codegen)  ── LLVM 23 原生后端 (Keel IR → LLVM IR → verifyModule → TargetMachine .o)
+keel_codegen  (include/keel/codegen,  src/codegen)  ── Static LLVM 23 (IR → .o) + 进程内 lldELF 链接器 + 溢出检查内建指令
       ▲
-keel_driver   (include/keel/driver,   src/driver)   ── CLI 编排 (check / build / run)
+keel_driver   (include/keel/driver,   src/driver)   ── 多文件 ModuleLoader (拓扑排序/循环依赖检测) + CLI (check / build / run)
 
-keel_rt       (src/runtime/keel_rt.c)               ── 静态原生运行时 (I/O、字符串拼接、线程局部 @context_value 栈)
+keel_rt       (src/runtime/keel_rt.c)               ── 静态运行时 (Arena MemManager、context.mem/ctx 栈、keel_trap、I/O)
 ```
 
-## 依赖与构建
+## 构建与测试
 
-需要支持 C++23 的编译器与 **LLVM 23**（`llvm-23-dev`）：
+构建 `keelc` 本身需要 C++23 编译器与 LLVM 23 / LLD 23 静态开发库（`llvm-23-dev`、`liblld-23-dev`、`libpolly-23-dev`）；生成的 `keelc` 二进制运行时**零 LLVM/LLD 动态库依赖**：
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
+readelf -d build/keelc | grep NEEDED
 ```
 
 ## CLI 使用示例
 
 ```bash
-# 编译 Hello World 原生可执行文件并运行
+# 1. 编译 Hello World 原生可执行文件并运行
 ./build/keelc build examples/hello.keel -o build/hello
 ./build/hello
 
-# 直接运行全特性 Demo（泛型、match 模式匹配、with/context.get[T]()、Result/错误联合/try/catch、defer LIFO、impl、for 区间）
+# 2. 运行多文件综合 Demo（跨文件 import、Arena MemManager + new 堆分配、..base、move、if let、泛型 impl[T]、Trait 约束、安全整数运算）
+./build/keelc run examples/multifile_app/main.keel
+
+# 3. 运行全特性单文件 Demo（泛型、match、with/context.get[T]()、错误联合 + try/catch + defer）
 ./build/keelc run examples/full_features_demo.keel
 
-# 查看 LLVM 23 IR 输出
+# 4. 查看 LLVM 23 IR 输出
 ./build/keelc check examples/hello.keel --emit-llvm
-
-# 语法与语义检查（支持 --syntax-only / --format=json / --dump-ast / --dump-ir）
-./build/keelc check tests/fail/unhandled_result.keel --format=json
 ```

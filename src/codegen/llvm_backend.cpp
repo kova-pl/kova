@@ -1,6 +1,7 @@
 #include "keel/codegen/llvm_backend.hpp"
 
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
@@ -14,11 +15,14 @@
 #include <llvm/Target/TargetOptions.h>
 #include <llvm/TargetParser/Host.h>
 #include <llvm/TargetParser/Triple.h>
+#include <lld/Common/Driver.h>
 
 #include <cstdlib>
 #include <memory>
 #include <unordered_map>
 #include <vector>
+
+LLD_HAS_DRIVER(elf)
 
 namespace keel::codegen {
 namespace {
@@ -31,6 +35,13 @@ void ensure_native_target_initialized() {
         return true;
     }();
     (void)init;
+}
+
+std::string find_first_existing(std::initializer_list<std::string> candidates) {
+    for (const auto& c : candidates) {
+        if (llvm::sys::fs::exists(c)) return c;
+    }
+    return {};
 }
 
 class LlvmLowerer {
@@ -79,9 +90,7 @@ private:
     std::unordered_map<sema::SemTypeId, llvm::Type*> type_cache_;
     std::unordered_map<std::string, llvm::Function*> fn_map_;
 
-    // Lexical variable scopes: name -> (alloca ptr, SemTypeId)
     std::vector<std::unordered_map<std::string, std::pair<llvm::AllocaInst*, sema::SemTypeId>>> scopes_;
-    // Active loop targets for break / continue
     std::vector<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>> loop_stack_;
 
     llvm::Function* cur_llvm_fn_ = nullptr;
@@ -124,8 +133,11 @@ private:
                         case sema::PrimType::Kind::I64: return i64_ty();
                         case sema::PrimType::Kind::F64: return f64_ty();
                         case sema::PrimType::Kind::String: return ptr_ty();
+                        case sema::PrimType::Kind::ArenaMgr: return ptr_ty();
                         default: return i64_ty();
                     }
+                } else if constexpr (std::is_same_v<T, sema::HeapRefSem>) {
+                    return ptr_ty();  // 8-byte managed heap reference
                 } else if constexpr (std::is_same_v<T, sema::StructTypeSem>) {
                     auto* st = llvm::StructType::create(ctx_, "struct." + v.name);
                     type_cache_[id] = st;
@@ -138,12 +150,10 @@ private:
                     st->setBody(fields);
                     return st;
                 } else if constexpr (std::is_same_v<T, sema::EnumTypeSem>) {
-                    // Tagged enum: { i32 tag, [32 x i8] payload }
                     auto* st = llvm::StructType::create(ctx_, "enum." + v.name);
                     st->setBody({i32_ty(), llvm::ArrayType::get(i8_ty(), 32)});
                     return st;
                 } else if constexpr (std::is_same_v<T, sema::ErrorUnionTypeSem>) {
-                    // Error union: { i32 member_idx, [40 x i8] payload }
                     auto* st = llvm::StructType::create(ctx_, "errunion." + tp_.mangle(id));
                     st->setBody({i32_ty(), llvm::ArrayType::get(i8_ty(), 40)});
                     return st;
@@ -176,6 +186,7 @@ private:
             auto* fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, name, llvm_mod_.get());
             fn_map_[name] = fn;
         };
+        decl("keel_trap", void_ty(), {ptr_ty()});
         decl("keel_println", void_ty(), {ptr_ty()});
         decl("keel_print_str", void_ty(), {ptr_ty()});
         decl("keel_print_i64", void_ty(), {i64_ty()});
@@ -183,6 +194,13 @@ private:
         decl("keel_print_bool", void_ty(), {i1_ty()});
         decl("keel_assert_eq", void_ty(), {i64_ty(), i64_ty()});
         decl("keel_str_concat", ptr_ty(), {ptr_ty(), ptr_ty()});
+        decl("keel_arena_create", ptr_ty(), {i64_ty()});
+        decl("keel_arena_destroy", void_ty(), {ptr_ty()});
+        decl("keel_arena_used", i64_ty(), {ptr_ty()});
+        decl("keel_arena_live", i64_ty(), {ptr_ty()});
+        decl("keel_arena_alloc", ptr_ty(), {ptr_ty(), i64_ty()});
+        decl("keel_mem_push", void_ty(), {ptr_ty()});
+        decl("keel_mem_pop", void_ty(), {});
         decl("keel_ctx_push", void_ty(), {i64_ty(), ptr_ty()});
         decl("keel_ctx_pop", void_ty(), {i64_ty()});
         decl("keel_ctx_get", ptr_ty(), {i64_ty()});
@@ -258,12 +276,29 @@ private:
         if (auto* v = std::get_if<ir::IrVar>(&e.kind)) {
             if (auto* found = lookup_var(v->name)) return found->first;
         } else if (auto* f = std::get_if<ir::IrField>(&e.kind)) {
+            if (tp_.is_heap_ref(f->base->type)) {
+                sema::SemTypeId inner = std::get<sema::HeapRefSem>(tp_.get(f->base->type).kind).inner;
+                llvm::Value* heap_ptr = emit_expr(*f->base);
+                return builder_.CreateStructGEP(llvm_type(inner), heap_ptr, f->field_index, f->field + "_hptr");
+            }
             llvm::Value* base_ptr = emit_lvalue_ptr(*f->base);
             if (base_ptr) {
                 return builder_.CreateStructGEP(llvm_type(f->base->type), base_ptr, f->field_index, f->field + "_ptr");
             }
         }
         return nullptr;
+    }
+
+    void emit_trap_branch(llvm::Value* trap_cond, const char* msg) {
+        auto* trap_bb = llvm::BasicBlock::Create(ctx_, "trap", cur_llvm_fn_);
+        auto* ok_bb = llvm::BasicBlock::Create(ctx_, "trap.ok", cur_llvm_fn_);
+        builder_.CreateCondBr(trap_cond, trap_bb, ok_bb);
+
+        builder_.SetInsertPoint(trap_bb);
+        builder_.CreateCall(fn_map_["keel_trap"], {builder_.CreateGlobalString(msg)});
+        builder_.CreateUnreachable();
+
+        builder_.SetInsertPoint(ok_bb);
     }
 
     void emit_stmt(const ir::IrStmt& stmt) {
@@ -296,10 +331,8 @@ private:
                         if (!builder_.GetInsertBlock()->hasTerminator()) {
                             builder_.CreateRet(coerce_value(v, s.value->type, cur_fn_ret_));
                         }
-                    } else {
-                        if (!builder_.GetInsertBlock()->hasTerminator()) {
-                            builder_.CreateRetVoid();
-                        }
+                    } else if (!builder_.GetInsertBlock()->hasTerminator()) {
+                        builder_.CreateRetVoid();
                     }
                 } else if constexpr (std::is_same_v<T, ir::IrExprStmt>) {
                     (void)emit_expr(*s.expr);
@@ -389,6 +422,8 @@ private:
                 } else if constexpr (std::is_same_v<T, ir::IrContextPop>) {
                     builder_.CreateCall(fn_map_["keel_ctx_pop"],
                                         {llvm::ConstantInt::get(i64_ty(), s.context_type_id)});
+                } else if constexpr (std::is_same_v<T, ir::IrMemPop>) {
+                    builder_.CreateCall(fn_map_["keel_mem_pop"], {});
                 }
             },
             stmt.kind);
@@ -398,14 +433,10 @@ private:
         if (!v || from_ty == to_ty) return v;
         llvm::Type* dst_t = llvm_type(to_ty);
         if (v->getType() == dst_t) return v;
-        // Widen enum into error union if needed
         if (tp_.is_error_union(to_ty)) {
             int idx = tp_.error_union_member_index(to_ty, from_ty);
-            if (idx >= 0) {
-                return pack_error_union(to_ty, idx, v);
-            }
+            if (idx >= 0) return pack_error_union(to_ty, idx, v);
         }
-        // Re-pack Result[T, E1] -> Result[T, E1 | E2] or Option[unknown] -> Option[T]
         if (tp_.is_option(to_ty) && tp_.is_option(from_ty)) {
             auto* slot = create_entry_alloca(dst_t, "opt_coerce");
             builder_.CreateStore(llvm::Constant::getNullValue(dst_t), slot);
@@ -454,24 +485,43 @@ private:
         builder_.CreateStore(llvm::Constant::getNullValue(ut), slot);
         builder_.CreateStore(llvm::ConstantInt::get(i32_ty(), member_idx),
                              builder_.CreateStructGEP(ut, slot, 0));
-        llvm::Value* payload_ptr = builder_.CreateStructGEP(ut, slot, 1);
-        builder_.CreateStore(inner_val, payload_ptr);
+        builder_.CreateStore(inner_val, builder_.CreateStructGEP(ut, slot, 1));
         return builder_.CreateLoad(ut, slot);
+    }
+
+    llvm::Value* emit_checked_i64_op(llvm::Intrinsic::ID intr_id, llvm::Value* l, llvm::Value* r) {
+        llvm::Function* fn = llvm::Intrinsic::getOrInsertDeclaration(llvm_mod_.get(), intr_id, {i64_ty()});
+        llvm::Value* pair = builder_.CreateCall(fn, {l, r});
+        llvm::Value* val = builder_.CreateExtractValue(pair, 0);
+        llvm::Value* ovf = builder_.CreateExtractValue(pair, 1);
+        emit_trap_branch(ovf, "integer overflow");
+        return val;
     }
 
     llvm::Value* emit_binary_op(TokenKind op, llvm::Value* l, llvm::Value* r, sema::SemTypeId ty) {
         const bool is_fp = (ty == tp_.f64_type());
         switch (op) {
             case TokenKind::Plus:
-            case TokenKind::PlusEq:    return is_fp ? builder_.CreateFAdd(l, r) : builder_.CreateAdd(l, r);
+            case TokenKind::PlusEq:
+                return is_fp ? builder_.CreateFAdd(l, r)
+                             : emit_checked_i64_op(llvm::Intrinsic::sadd_with_overflow, l, r);
             case TokenKind::Minus:
-            case TokenKind::MinusEq:   return is_fp ? builder_.CreateFSub(l, r) : builder_.CreateSub(l, r);
+            case TokenKind::MinusEq:
+                return is_fp ? builder_.CreateFSub(l, r)
+                             : emit_checked_i64_op(llvm::Intrinsic::ssub_with_overflow, l, r);
             case TokenKind::Star:
-            case TokenKind::StarEq:    return is_fp ? builder_.CreateFMul(l, r) : builder_.CreateMul(l, r);
+            case TokenKind::StarEq:
+                return is_fp ? builder_.CreateFMul(l, r)
+                             : emit_checked_i64_op(llvm::Intrinsic::smul_with_overflow, l, r);
             case TokenKind::Slash:
-            case TokenKind::SlashEq:   return is_fp ? builder_.CreateFDiv(l, r) : builder_.CreateSDiv(l, r);
+            case TokenKind::SlashEq:
+                if (is_fp) return builder_.CreateFDiv(l, r);
+                emit_trap_branch(builder_.CreateICmpEQ(r, llvm::ConstantInt::get(i64_ty(), 0)), "division by zero");
+                return builder_.CreateSDiv(l, r);
             case TokenKind::Percent:
-            case TokenKind::PercentEq: return builder_.CreateSRem(l, r);
+            case TokenKind::PercentEq:
+                emit_trap_branch(builder_.CreateICmpEQ(r, llvm::ConstantInt::get(i64_ty(), 0)), "modulo by zero");
+                return builder_.CreateSRem(l, r);
             case TokenKind::PlusPlus:  return builder_.CreateCall(fn_map_["keel_str_concat"], {l, r});
             case TokenKind::Amp:
             case TokenKind::AmpEq:     return builder_.CreateAnd(l, r);
@@ -514,6 +564,44 @@ private:
                         return builder_.CreateLoad(llvm_type(found->second), found->first, e.name);
                     }
                     return llvm::Constant::getNullValue(llvm_type(expr.type));
+                } else if constexpr (std::is_same_v<T, ir::IrNew>) {
+                    llvm::Value* init_val = emit_expr(*e.init);
+                    llvm::Type* inner_ty = llvm_type(e.init->type);
+                    const uint64_t sz = llvm_mod_->getDataLayout().getTypeAllocSize(inner_ty);
+                    llvm::Value* heap_ptr = builder_.CreateCall(
+                        fn_map_["keel_arena_alloc"],
+                        {llvm::ConstantPointerNull::get(ptr_ty()),
+                         llvm::ConstantInt::get(i64_ty(), sz > 0 ? sz : 8)});
+                    builder_.CreateStore(init_val, heap_ptr);
+                    return heap_ptr;
+                } else if constexpr (std::is_same_v<T, ir::IrIntOp>) {
+                    llvm::Value* l = emit_expr(*e.lhs);
+                    llvm::Value* r = emit_expr(*e.rhs);
+                    if (e.op_name == "wrapping_add") return builder_.CreateAdd(l, r);
+                    if (e.op_name == "wrapping_sub") return builder_.CreateSub(l, r);
+                    if (e.op_name == "wrapping_mul") return builder_.CreateMul(l, r);
+                    if (e.op_name == "saturating_add") {
+                        auto* fn = llvm::Intrinsic::getOrInsertDeclaration(
+                            llvm_mod_.get(), llvm::Intrinsic::sadd_sat, {i64_ty()});
+                        return builder_.CreateCall(fn, {l, r});
+                    }
+                    if (e.op_name == "saturating_sub") {
+                        auto* fn = llvm::Intrinsic::getOrInsertDeclaration(
+                            llvm_mod_.get(), llvm::Intrinsic::ssub_sat, {i64_ty()});
+                        return builder_.CreateCall(fn, {l, r});
+                    }
+                    llvm::Intrinsic::ID id = (e.op_name == "checked_add") ? llvm::Intrinsic::sadd_with_overflow
+                                           : (e.op_name == "checked_sub") ? llvm::Intrinsic::ssub_with_overflow
+                                                                          : llvm::Intrinsic::smul_with_overflow;
+                    auto* fn = llvm::Intrinsic::getOrInsertDeclaration(llvm_mod_.get(), id, {i64_ty()});
+                    llvm::Value* pair = builder_.CreateCall(fn, {l, r});
+                    llvm::Value* val = builder_.CreateExtractValue(pair, 0);
+                    llvm::Value* ovf = builder_.CreateExtractValue(pair, 1);
+                    llvm::Type* opt_t = llvm_type(expr.type);
+                    auto* slot = create_entry_alloca(opt_t, "chk.opt");
+                    builder_.CreateStore(builder_.CreateNot(ovf), builder_.CreateStructGEP(opt_t, slot, 0));
+                    builder_.CreateStore(val, builder_.CreateStructGEP(opt_t, slot, 1));
+                    return builder_.CreateLoad(opt_t, slot);
                 } else if constexpr (std::is_same_v<T, ir::IrEnumLit>) {
                     llvm::Type* et = llvm_type(expr.type);
                     auto* slot = create_entry_alloca(et, "enum_val");
@@ -522,7 +610,6 @@ private:
                                          builder_.CreateStructGEP(et, slot, 0));
                     if (!e.payload.empty()) {
                         llvm::Value* payload_ptr = builder_.CreateStructGEP(et, slot, 1);
-                        // Pack tuple payload sequentially (1st element at offset 0, etc.)
                         uint64_t off = 0;
                         for (const auto& pe : e.payload) {
                             llvm::Value* pv = emit_expr(*pe);
@@ -541,8 +628,7 @@ private:
                     if (e.op == TokenKind::Minus) {
                         return (expr.type == tp_.f64_type()) ? builder_.CreateFNeg(v) : builder_.CreateNeg(v);
                     }
-                    if (e.op == TokenKind::Bang) return builder_.CreateNot(v);
-                    if (e.op == TokenKind::Tilde) return builder_.CreateNot(v);
+                    if (e.op == TokenKind::Bang || e.op == TokenKind::Tilde) return builder_.CreateNot(v);
                     return v;
                 } else if constexpr (std::is_same_v<T, ir::IrBinary>) {
                     llvm::Value* l = emit_expr(*e.lhs);
@@ -550,20 +636,16 @@ private:
                     return emit_binary_op(e.op, l, r, e.lhs->type);
                 } else if constexpr (std::is_same_v<T, ir::IrCast>) {
                     llvm::Value* v = emit_expr(*e.expr);
-                    if (e.expr->type == tp_.i64_type() && e.target == tp_.f64_type()) {
-                        return builder_.CreateSIToFP(v, f64_ty());
-                    }
-                    if (e.expr->type == tp_.f64_type() && e.target == tp_.i64_type()) {
-                        return builder_.CreateFPToSI(v, i64_ty());
-                    }
-                    if (e.expr->type == tp_.bool_type() && e.target == tp_.i64_type()) {
-                        return builder_.CreateZExt(v, i64_ty());
-                    }
+                    if (e.expr->type == tp_.i64_type() && e.target == tp_.f64_type()) return builder_.CreateSIToFP(v, f64_ty());
+                    if (e.expr->type == tp_.f64_type() && e.target == tp_.i64_type()) return builder_.CreateFPToSI(v, i64_ty());
+                    if (e.expr->type == tp_.bool_type() && e.target == tp_.i64_type()) return builder_.CreateZExt(v, i64_ty());
                     return v;
                 } else if constexpr (std::is_same_v<T, ir::IrCall>) {
                     std::string target = e.callee;
                     if (target == "println" || target == "print_str" || target == "print_i64" ||
-                        target == "print_f64" || target == "print_bool" || target == "assert_eq") {
+                        target == "print_f64" || target == "print_bool" || target == "assert_eq" ||
+                        target == "arena_create" || target == "arena_destroy" ||
+                        target == "arena_used" || target == "arena_live") {
                         target = "keel_" + target;
                     }
                     llvm::Function* callee = fn_map_[target];
@@ -571,17 +653,33 @@ private:
                     std::vector<llvm::Value*> args;
                     for (size_t i = 0; i < e.args.size(); ++i) {
                         llvm::Value* av = emit_expr(*e.args[i]);
+                        // Auto-deref HeapRefSem if method takes value `self`
+                        if (i == 0 && tp_.is_heap_ref(e.args[i]->type) &&
+                            callee->arg_size() > 0 && !callee->getArg(0)->getType()->isPointerTy()) {
+                            sema::SemTypeId inner = std::get<sema::HeapRefSem>(tp_.get(e.args[i]->type).kind).inner;
+                            av = builder_.CreateLoad(llvm_type(inner), av);
+                        }
                         args.push_back(av);
                     }
                     llvm::CallInst* ci = builder_.CreateCall(callee, args);
                     return callee->getReturnType()->isVoidTy() ? nullptr : static_cast<llvm::Value*>(ci);
                 } else if constexpr (std::is_same_v<T, ir::IrField>) {
+                    if (tp_.is_heap_ref(e.base->type)) {
+                        sema::SemTypeId inner = std::get<sema::HeapRefSem>(tp_.get(e.base->type).kind).inner;
+                        llvm::Value* heap_ptr = emit_expr(*e.base);
+                        llvm::Value* gep = builder_.CreateStructGEP(llvm_type(inner), heap_ptr, e.field_index, e.field);
+                        return builder_.CreateLoad(llvm_type(expr.type), gep);
+                    }
                     llvm::Value* bv = emit_expr(*e.base);
                     return builder_.CreateExtractValue(bv, {e.field_index}, e.field);
                 } else if constexpr (std::is_same_v<T, ir::IrStructLit>) {
                     llvm::Type* st = llvm_type(expr.type);
                     auto* slot = create_entry_alloca(st, e.struct_name);
-                    builder_.CreateStore(llvm::Constant::getNullValue(st), slot);
+                    if (e.spread_base) {
+                        builder_.CreateStore(emit_expr(*e.spread_base), slot);
+                    } else {
+                        builder_.CreateStore(llvm::Constant::getNullValue(st), slot);
+                    }
                     const auto& st_sem = std::get<sema::StructTypeSem>(tp_.get(expr.type).kind);
                     for (const auto& f : e.fields) {
                         uint32_t fidx = 0;
@@ -603,8 +701,7 @@ private:
                     auto* slot = create_entry_alloca(wt, "wrap");
                     builder_.CreateStore(llvm::Constant::getNullValue(wt), slot);
                     if (e.kind == ir::IrWrap::Kind::Ok) {
-                        builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 1),
-                                             builder_.CreateStructGEP(wt, slot, 0));
+                        builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 1), builder_.CreateStructGEP(wt, slot, 0));
                         if (e.value) {
                             const auto& rs = std::get<sema::ResultTypeSem>(tp_.get(expr.type).kind);
                             llvm::Value* v = emit_expr(*e.value);
@@ -614,8 +711,7 @@ private:
                             }
                         }
                     } else if (e.kind == ir::IrWrap::Kind::Err) {
-                        builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 0),
-                                             builder_.CreateStructGEP(wt, slot, 0));
+                        builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 0), builder_.CreateStructGEP(wt, slot, 0));
                         if (e.value) {
                             const auto& rs = std::get<sema::ResultTypeSem>(tp_.get(expr.type).kind);
                             llvm::Value* v = emit_expr(*e.value);
@@ -625,8 +721,7 @@ private:
                             }
                         }
                     } else if (e.kind == ir::IrWrap::Kind::Some) {
-                        builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 1),
-                                             builder_.CreateStructGEP(wt, slot, 0));
+                        builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 1), builder_.CreateStructGEP(wt, slot, 0));
                         if (e.value) {
                             const auto& os = std::get<sema::OptionTypeSem>(tp_.get(expr.type).kind);
                             llvm::Value* v = emit_expr(*e.value);
@@ -636,8 +731,7 @@ private:
                             }
                         }
                     } else {
-                        builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 0),
-                                             builder_.CreateStructGEP(wt, slot, 0));
+                        builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 0), builder_.CreateStructGEP(wt, slot, 0));
                     }
                     return builder_.CreateLoad(wt, slot);
                 } else if constexpr (std::is_same_v<T, ir::IrTry>) {
@@ -648,7 +742,6 @@ private:
                     builder_.CreateCondBr(is_ok, ok_bb, err_bb);
 
                     builder_.SetInsertPoint(err_bb);
-                    // Execute LIFO defers + context pops before early error return!
                     emit_stmts(e.cleanup_on_err);
                     const auto& in_r = std::get<sema::ResultTypeSem>(tp_.get(e.expr->type).kind);
                     const auto& fn_r = std::get<sema::ResultTypeSem>(tp_.get(cur_fn_ret_).kind);
@@ -658,8 +751,7 @@ private:
                     llvm::Type* ret_t = llvm_type(cur_fn_ret_);
                     auto* ret_slot = create_entry_alloca(ret_t, "try.ret_err");
                     builder_.CreateStore(llvm::Constant::getNullValue(ret_t), ret_slot);
-                    builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 0),
-                                         builder_.CreateStructGEP(ret_t, ret_slot, 0));
+                    builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 0), builder_.CreateStructGEP(ret_t, ret_slot, 0));
                     builder_.CreateStore(widened, builder_.CreateStructGEP(ret_t, ret_slot, 2));
                     builder_.CreateRet(builder_.CreateLoad(ret_t, ret_slot));
 
@@ -681,11 +773,18 @@ private:
                     builder_.CreateBr(end_bb);
 
                     builder_.SetInsertPoint(none_bb);
-                    llvm::Value* fb = emit_expr(*e.fallback);
+                    push_scope();
+                    emit_stmts(e.fallback_stmts);
                     if (!builder_.GetInsertBlock()->hasTerminator()) {
-                        if (fb) builder_.CreateStore(coerce_value(fb, e.fallback->type, expr.type), res_slot);
-                        builder_.CreateBr(end_bb);
+                        if (e.fallback) {
+                            llvm::Value* fb = emit_expr(*e.fallback);
+                            if (fb && !builder_.GetInsertBlock()->hasTerminator()) {
+                                builder_.CreateStore(coerce_value(fb, e.fallback->type, expr.type), res_slot);
+                            }
+                        }
+                        if (!builder_.GetInsertBlock()->hasTerminator()) builder_.CreateBr(end_bb);
                     }
+                    pop_scope();
 
                     builder_.SetInsertPoint(end_bb);
                     return builder_.CreateLoad(res_t, res_slot);
@@ -823,7 +922,6 @@ private:
 
                         builder_.SetInsertPoint(arm_bb);
                         push_scope();
-                        // Bind pattern variables
                         if (!arm.bindings.empty()) {
                             if (arm.pat_kind == ir::IrMatchArm::PatKind::Some ||
                                 arm.pat_kind == ir::IrMatchArm::PatKind::Ok) {
@@ -875,9 +973,7 @@ private:
                         pop_scope();
                         if (!builder_.GetInsertBlock()->hasTerminator()) builder_.CreateBr(end_bb);
 
-                        if (next_bb != end_bb) {
-                            builder_.SetInsertPoint(next_bb);
-                        }
+                        if (next_bb != end_bb) builder_.SetInsertPoint(next_bb);
                     }
 
                     builder_.SetInsertPoint(end_bb);
@@ -906,7 +1002,10 @@ private:
                     builder_.SetInsertPoint(end_bb);
                     return builder_.CreateLoad(opt_t, opt_slot);
                 } else if constexpr (std::is_same_v<T, ir::IrWithExpr>) {
-                    // Push all @context_value structs onto thread-local context stack
+                    if (e.mem_push) {
+                        llvm::Value* mgr = emit_expr(*e.mem_push);
+                        builder_.CreateCall(fn_map_["keel_mem_push"], {mgr});
+                    }
                     for (const auto& p : e.pushes) {
                         llvm::Value* val = emit_expr(*p.value);
                         llvm::Type* vt = llvm_type(p.value->type);
@@ -924,11 +1023,13 @@ private:
                     }
                     pop_scope();
 
-                    // Pop in reverse (LIFO) order on normal scope exit
                     if (!builder_.GetInsertBlock()->hasTerminator()) {
                         for (auto it = e.pushes.rbegin(); it != e.pushes.rend(); ++it) {
                             builder_.CreateCall(fn_map_["keel_ctx_pop"],
                                                 {llvm::ConstantInt::get(i64_ty(), it->context_type_id)});
+                        }
+                        if (e.mem_push) {
+                            builder_.CreateCall(fn_map_["keel_mem_pop"], {});
                         }
                     }
                     return tail_val;
@@ -1004,11 +1105,65 @@ bool LlvmBackend::compile_object(const ir::IrModule& mod,
 bool LlvmBackend::link_executable(const std::string& obj_path,
                                   const std::string& exe_path,
                                   std::string& error_out) {
-    const std::string cmd = "cc \"" + obj_path + "\" \"" + std::string(KEEL_RT_LIB_PATH) +
-                            "\" -o \"" + exe_path + "\"";
-    const int rc = std::system(cmd.c_str());
-    if (rc != 0) {
-        error_out = "linker failed with exit code " + std::to_string(rc);
+    const std::string scrt1 = find_first_existing({
+        "/usr/lib/x86_64-linux-gnu/Scrt1.o",
+        "/usr/lib/aarch64-linux-gnu/Scrt1.o",
+        "/usr/lib64/Scrt1.o",
+        "/usr/lib/Scrt1.o",
+    });
+    const std::string crti = find_first_existing({
+        "/usr/lib/x86_64-linux-gnu/crti.o",
+        "/usr/lib/aarch64-linux-gnu/crti.o",
+        "/usr/lib64/crti.o",
+        "/usr/lib/crti.o",
+    });
+    const std::string crtn = find_first_existing({
+        "/usr/lib/x86_64-linux-gnu/crtn.o",
+        "/usr/lib/aarch64-linux-gnu/crtn.o",
+        "/usr/lib64/crtn.o",
+        "/usr/lib/crtn.o",
+    });
+    const std::string dyn_linker = find_first_existing({
+        "/lib64/ld-linux-x86-64.so.2",
+        "/lib/ld-linux-aarch64.so.1",
+        "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+    });
+    const std::string lib_dir = find_first_existing({
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib64",
+        "/usr/lib",
+    });
+
+    std::vector<std::string> arg_storage;
+    arg_storage.push_back("ld.lld");
+    arg_storage.push_back("-pie");
+    arg_storage.push_back("--eh-frame-hdr");
+    if (!dyn_linker.empty()) {
+        arg_storage.push_back("-dynamic-linker");
+        arg_storage.push_back(dyn_linker);
+    }
+    arg_storage.push_back("-o");
+    arg_storage.push_back(exe_path);
+    if (!scrt1.empty()) arg_storage.push_back(scrt1);
+    if (!crti.empty()) arg_storage.push_back(crti);
+    arg_storage.push_back(obj_path);
+    arg_storage.push_back(std::string(KEEL_RT_LIB_PATH));
+    if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
+    arg_storage.push_back("-lc");
+    if (!crtn.empty()) arg_storage.push_back(crtn);
+
+    std::vector<const char*> args;
+    args.reserve(arg_storage.size());
+    for (const auto& a : arg_storage) args.push_back(a.c_str());
+
+    std::string out_buf, err_buf;
+    llvm::raw_string_ostream out_os(out_buf);
+    llvm::raw_string_ostream err_os(err_buf);
+
+    lld::Result res = lld::lldMain(args, out_os, err_os, {{lld::Gnu, &lld::elf::link}});
+    if (res.retCode != 0) {
+        error_out = "embedded lld failed (exit " + std::to_string(res.retCode) + "): " + err_buf;
         return false;
     }
     return true;

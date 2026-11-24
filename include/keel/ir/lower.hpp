@@ -23,7 +23,8 @@ private:
 
     struct DeferCleanup { ExprId expr; };
     struct ContextPopCleanup { uint64_t type_id = 0; };
-    using CleanupItem = std::variant<DeferCleanup, ContextPopCleanup>;
+    struct MemPopCleanup {};
+    using CleanupItem = std::variant<DeferCleanup, ContextPopCleanup, MemPopCleanup>;
 
     std::vector<std::vector<CleanupItem>> cleanup_scopes_;
     int tmp_counter_ = 0;

@@ -7,12 +7,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Locate LLVM 23 (check standard Debian/Ubuntu LLVM 23 prefix automatically)
+# Locate LLVM 23 & LLD 23 (static libraries so `keelc` has zero runtime LLVM/LLD .so dependency)
 find_package(LLVM REQUIRED CONFIG HINTS "/usr/lib/llvm-23/lib/cmake/llvm" NO_DEFAULT_PATH)
 if(LLVM_VERSION_MAJOR LESS 23)
     message(FATAL_ERROR "LLVM 23+ is required, found ${LLVM_PACKAGE_VERSION}")
 endif()
-message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION} (${LLVM_DIR})")
+find_package(LLD REQUIRED CONFIG HINTS "/usr/lib/llvm-23/lib/cmake/lld" NO_DEFAULT_PATH)
+message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION} (static) + LLD (${LLD_DIR})")
 
 function(keel_enable_warnings target)
     target_compile_options(${target} PRIVATE
@@ -23,6 +24,7 @@ endfunction()
 
 # 0. runtime: Static native runtime linked into compiled Keel executables
 add_library(keel_rt STATIC src/runtime/keel_rt.c)
+set_target_properties(keel_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # 1. common: Source, Span, DiagEngine, Arena
 add_library(keel_common STATIC src/common/diag.cpp)
@@ -47,26 +49,32 @@ add_library(keel_ir STATIC src/ir/lower.cpp)
 target_link_libraries(keel_ir PUBLIC keel_sema)
 keel_enable_warnings(keel_ir)
 
-# 5. codegen: Native LLVM 23 Backend (Keel IR -> LLVM IR -> TargetMachine .o -> link)
+# 5. codegen: Static LLVM 23 + Embedded LLD 23 Native Backend
 add_library(keel_codegen STATIC src/codegen/llvm_backend.cpp)
 target_link_libraries(keel_codegen PUBLIC keel_ir)
-target_include_directories(keel_codegen SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_include_directories(keel_codegen SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
 separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
 target_compile_definitions(keel_codegen PRIVATE
     ${LLVM_DEFINITIONS_LIST}
     KEEL_RT_LIB_PATH="$<TARGET_FILE:keel_rt>"
 )
-if(TARGET LLVM)
-    target_link_libraries(keel_codegen PRIVATE LLVM)
-else()
-    llvm_map_components_to_libnames(keel_llvm_libs core native support target mc passes)
-    target_link_libraries(keel_codegen PRIVATE ${keel_llvm_libs})
-endif()
+llvm_map_components_to_libnames(keel_llvm_libs
+    core ${LLVM_TARGETS_TO_BUILD} support target targetparser mc object bitwriter
+    lto dtlto demangle option debuginfodwarf binaryformat remarks
+)
+find_library(KEEL_LLD_ELF_STATIC NAMES liblldELF.a PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
+find_library(KEEL_LLD_COMMON_STATIC NAMES liblldCommon.a PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
+target_link_libraries(keel_codegen PRIVATE
+    ${KEEL_LLD_ELF_STATIC}
+    ${KEEL_LLD_COMMON_STATIC}
+    ${keel_llvm_libs}
+)
+target_link_options(keel_codegen INTERFACE -Wl,--as-needed)
 add_dependencies(keel_codegen keel_rt)
 keel_enable_warnings(keel_codegen)
 
 # 6. driver: CLI pipeline orchestration (check / build / run)
-add_library(keel_driver STATIC src/driver/driver.cpp)
+add_library(keel_driver STATIC src/driver/driver.cpp src/driver/loader.cpp)
 target_link_libraries(keel_driver PUBLIC keel_codegen)
 keel_enable_warnings(keel_driver)
 

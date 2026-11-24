@@ -34,12 +34,21 @@ struct IrWidenError {
 };
 struct IrUnary { TokenKind op = TokenKind::Invalid; IrExprPtr operand; };
 struct IrBinary { TokenKind op = TokenKind::Invalid; IrExprPtr lhs; IrExprPtr rhs; };
+struct IrIntOp {
+    std::string op_name;  // wrapping_add, checked_add, saturating_add, ...
+    IrExprPtr lhs;
+    IrExprPtr rhs;
+};
 struct IrCast { IrExprPtr expr; sema::SemTypeId target = sema::kInvalidType; };
 struct IrCall { std::string callee; std::vector<IrExprPtr> args; };
 struct IrField { IrExprPtr base; std::string field; uint32_t field_index = 0; };
 struct IrStructLit {
     std::string struct_name;
     std::vector<std::pair<std::string, IrExprPtr>> fields;
+    IrExprPtr spread_base;  // optional `..base`
+};
+struct IrNew {
+    IrExprPtr init;  // value to store in arena-allocated heap slot
 };
 struct IrWrap {
     enum class Kind : uint8_t { Ok, Err, Some, None };
@@ -48,9 +57,9 @@ struct IrWrap {
 };
 struct IrTry {
     IrExprPtr expr;
-    std::vector<IrStmtPtr> cleanup_on_err;  // LIFO defers + context pops executed before early return
+    std::vector<IrStmtPtr> cleanup_on_err;
 };
-struct IrOrelse { IrExprPtr lhs; IrExprPtr fallback; };
+struct IrOrelse { IrExprPtr lhs; std::vector<IrStmtPtr> fallback_stmts; IrExprPtr fallback; };
 struct IrCatch {
     IrExprPtr lhs;
     std::string err_binding;
@@ -88,6 +97,7 @@ struct IrWithExpr {
         uint64_t context_type_id = 0;
         IrExprPtr value;
     };
+    IrExprPtr mem_push;  // optional `with (mem: arena)`
     std::vector<PushItem> pushes;
     std::vector<IrStmtPtr> body_stmts;
     IrExprPtr body_tail;
@@ -97,8 +107,8 @@ struct IrExpr {
     sema::SemTypeId type = sema::kInvalidType;
     std::variant<
         IrIntLit, IrFloatLit, IrStringLit, IrBoolLit, IrVoidLit,
-        IrVar, IrEnumLit, IrWidenError, IrUnary, IrBinary, IrCast, IrCall, IrField,
-        IrStructLit, IrWrap, IrTry, IrOrelse, IrCatch, IrIfExpr, IrMatch, IrContextGet, IrWithExpr>
+        IrVar, IrEnumLit, IrWidenError, IrUnary, IrBinary, IrIntOp, IrCast, IrCall, IrField,
+        IrStructLit, IrNew, IrWrap, IrTry, IrOrelse, IrCatch, IrIfExpr, IrMatch, IrContextGet, IrWithExpr>
         kind;
 };
 
@@ -143,9 +153,10 @@ struct IrContinue {};
 struct IrContextPop {
     uint64_t context_type_id = 0;
 };
+struct IrMemPop {};
 
 struct IrStmt {
-    std::variant<IrLet, IrAssign, IrReturn, IrExprStmt, IrBlock, IrIf, IrWhile, IrForRange, IrBreak, IrContinue, IrContextPop> kind;
+    std::variant<IrLet, IrAssign, IrReturn, IrExprStmt, IrBlock, IrIf, IrWhile, IrForRange, IrBreak, IrContinue, IrContextPop, IrMemPop> kind;
 };
 
 struct IrParam {

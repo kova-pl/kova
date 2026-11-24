@@ -16,6 +16,8 @@ void Lowerer::emit_cleanups(size_t from_scope_idx, std::vector<IrStmtPtr>& out) 
                 out.push_back(std::make_unique<IrStmt>(IrStmt{IrExprStmt{lower_expr(d->expr)}}));
             } else if (auto* c = std::get_if<ContextPopCleanup>(&*it)) {
                 out.push_back(std::make_unique<IrStmt>(IrStmt{IrContextPop{c->type_id}}));
+            } else if (std::holds_alternative<MemPopCleanup>(*it)) {
+                out.push_back(std::make_unique<IrStmt>(IrStmt{IrMemPop{}}));
             }
         }
     }
@@ -35,7 +37,6 @@ IrModule Lowerer::lower(const FileAst& file) {
         mod.package_name += file.package_path[i];
     }
 
-    // Collect concrete structs (non-generic + monomorphized) and enums
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
         if (auto* s = std::get_if<StructDecl>(&d.kind)) {
@@ -46,11 +47,8 @@ IrModule Lowerer::lower(const FileAst& file) {
             if (auto tid = sema_.symbols.lookup_type(e->name)) mod.enum_types.push_back(*tid);
         }
     }
-    for (auto tid : sema_.mono_structs) {
-        mod.struct_types.push_back(tid);
-    }
+    for (auto tid : sema_.mono_structs) mod.struct_types.push_back(tid);
 
-    // Lower monomorphized generic functions & impl methods
     for (const auto& inst : sema_.mono_fns) {
         if (inst.ast_fn && inst.ast_fn->body.valid()) {
             current_mono_fn_ = inst.mangled_name;
@@ -59,7 +57,6 @@ IrModule Lowerer::lower(const FileAst& file) {
         }
     }
 
-    // Lower non-generic top-level functions
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
         if (auto* fn = std::get_if<FnDecl>(&d.kind)) {
@@ -160,9 +157,7 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
                 out.push_back(std::make_unique<IrStmt>(
                     IrStmt{IrAssign{s.op, lower_expr(s.target), lower_expr(s.value)}}));
             } else if constexpr (std::is_same_v<T, DeferStmt>) {
-                if (!cleanup_scopes_.empty()) {
-                    cleanup_scopes_.back().push_back(DeferCleanup{s.expr});
-                }
+                if (!cleanup_scopes_.empty()) cleanup_scopes_.back().push_back(DeferCleanup{s.expr});
             } else if constexpr (std::is_same_v<T, ReturnStmt>) {
                 bool any_cleanup = false;
                 for (const auto& sc : cleanup_scopes_) {
@@ -219,8 +214,7 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
                     if (ie->else_branch.valid()) {
                         if (auto* eb = std::get_if<BlockExpr>(&ast_.exprs.get(ie->else_branch.index).kind)) {
                             else_s = lower_block_stmts(*eb, false);
-                        } else if (std::holds_alternative<IfExpr>(ast_.exprs.get(ie->else_branch.index).kind)) {
-                            // else if -> wrap as ExprStmt in else_s
+                        } else {
                             else_s.push_back(std::make_unique<IrStmt>(IrStmt{IrExprStmt{lower_expr(ie->else_branch)}}));
                         }
                     }
@@ -250,7 +244,6 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
             } else if constexpr (std::is_same_v<T, FloatExpr>) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrFloatLit{std::strtod(e.text.c_str(), nullptr)}});
             } else if constexpr (std::is_same_v<T, StringExpr>) {
-                // Unquote string literal
                 std::string unquoted;
                 if (e.text.size() >= 2 && e.text.front() == '"' && e.text.back() == '"') {
                     for (size_t i = 1; i + 1 < e.text.size(); ++i) {
@@ -283,6 +276,12 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, IrVar{name}});
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+                if (e.op == TokenKind::KwNew) {
+                    return std::make_unique<IrExpr>(IrExpr{ty, IrNew{lower_expr(e.operand)}});
+                }
+                if (e.op == TokenKind::KwMove) {
+                    return lower_expr(e.operand);
+                }
                 if (e.op == TokenKind::KwTry) {
                     return std::make_unique<IrExpr>(
                         IrExpr{ty, IrTry{lower_expr(e.operand), snapshot_cleanups(0)}});
@@ -290,13 +289,20 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrUnary{e.op, lower_expr(e.operand)}});
             } else if constexpr (std::is_same_v<T, BinaryExpr>) {
                 if (e.op == TokenKind::KwOrelse) {
-                    return std::make_unique<IrExpr>(IrExpr{ty, IrOrelse{lower_expr(e.lhs), lower_expr(e.rhs)}});
+                    IrOrelse o;
+                    o.lhs = lower_expr(e.lhs);
+                    if (auto* blk = std::get_if<BlockExpr>(&ast_.exprs.get(e.rhs.index).kind)) {
+                        for (auto st : blk->stmts) lower_stmt(st, o.fallback_stmts);
+                        if (blk->tail.valid()) o.fallback = lower_expr(blk->tail);
+                    } else {
+                        o.fallback = lower_expr(e.rhs);
+                    }
+                    return std::make_unique<IrExpr>(IrExpr{ty, std::move(o)});
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, IrBinary{e.op, lower_expr(e.lhs), lower_expr(e.rhs)}});
             } else if constexpr (std::is_same_v<T, CastExpr>) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrCast{lower_expr(e.expr), ty}});
             } else if constexpr (std::is_same_v<T, CallExpr>) {
-                // 1. context.get[T]()
                 if (auto it = sema_.context_get_types.find(id.index); it != sema_.context_get_types.end()) {
                     uint64_t ctx_id = 0;
                     if (auto* st = std::get_if<sema::StructTypeSem>(&sema_.types.get(it->second).kind)) {
@@ -305,8 +311,13 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrContextGet{ctx_id, it->second}});
                 }
                 const auto& callee_node = ast_.exprs.get(e.callee.index);
-                // 2. Enum payload constructor or impl method call
                 if (auto* fe = std::get_if<FieldExpr>(&callee_node.kind)) {
+                    std::string target = sema_.call_target(id, current_mono_fn_);
+                    // Built-in i64 safe arithmetic methods
+                    if (target.starts_with("__i64_") && e.args.size() == 1) {
+                        return std::make_unique<IrExpr>(
+                            IrExpr{ty, IrIntOp{target.substr(6), lower_expr(fe->base), lower_expr(e.args[0])}});
+                    }
                     const auto base_ty = sema_.type_of(fe->base, current_mono_fn_);
                     if (base_ty < sema_.types.size()) {
                         if (auto* en = std::get_if<sema::EnumTypeSem>(&sema_.types.get(base_ty).kind)) {
@@ -319,16 +330,14 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                             return std::make_unique<IrExpr>(
                                 IrExpr{ty, IrEnumLit{en->name, fe->field, tag, std::move(payload)}});
                         }
-                        std::string target = sema_.call_target(id, current_mono_fn_);
                         if (!target.empty()) {
                             std::vector<IrExprPtr> args;
-                            args.push_back(lower_expr(fe->base));  // self
+                            args.push_back(lower_expr(fe->base));
                             for (auto a : e.args) args.push_back(lower_expr(a));
                             return std::make_unique<IrExpr>(IrExpr{ty, IrCall{std::move(target), std::move(args)}});
                         }
                     }
                 }
-                // 3. Direct call / Ok / Err / Some / generic call
                 if (auto* id_e = std::get_if<IdentExpr>(&callee_node.kind)) {
                     const std::string name = id_e->path.empty() ? "" : id_e->path.back();
                     if (name == "Ok" && e.args.size() == 1) {
@@ -351,15 +360,18 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrVoidLit{}});
             } else if constexpr (std::is_same_v<T, FieldExpr>) {
                 const auto base_ty = sema_.type_of(e.base, current_mono_fn_);
-                if (base_ty < sema_.types.size()) {
-                    if (auto* en = std::get_if<sema::EnumTypeSem>(&sema_.types.get(base_ty).kind)) {
+                const auto deref_ty = sema_.types.is_heap_ref(base_ty)
+                                          ? std::get<sema::HeapRefSem>(sema_.types.get(base_ty).kind).inner
+                                          : base_ty;
+                if (deref_ty < sema_.types.size()) {
+                    if (auto* en = std::get_if<sema::EnumTypeSem>(&sema_.types.get(deref_ty).kind)) {
                         int32_t tag = 0;
                         for (size_t i = 0; i < en->variants.size(); ++i) {
                             if (en->variants[i].name == e.field) { tag = static_cast<int32_t>(i); break; }
                         }
                         return std::make_unique<IrExpr>(IrExpr{ty, IrEnumLit{en->name, e.field, tag, {}}});
                     }
-                    if (auto* st = std::get_if<sema::StructTypeSem>(&sema_.types.get(base_ty).kind)) {
+                    if (auto* st = std::get_if<sema::StructTypeSem>(&sema_.types.get(deref_ty).kind)) {
                         uint32_t fidx = 0;
                         for (size_t i = 0; i < st->fields.size(); ++i) {
                             if (st->fields[i].name == e.field) { fidx = static_cast<uint32_t>(i); break; }
@@ -373,6 +385,9 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 sl.struct_name = sema_.types.mangle(ty);
                 for (const auto& f : e.fields) {
                     sl.fields.emplace_back(f.name, lower_expr(f.value));
+                }
+                if (e.spread_base.valid()) {
+                    sl.spread_base = lower_expr(e.spread_base);
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(sl)});
             } else if constexpr (std::is_same_v<T, CatchExpr>) {
@@ -404,6 +419,51 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     }
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(ie)});
+            } else if constexpr (std::is_same_v<T, IfLetExpr>) {
+                // Desugar `if let Some(v) = expr { then } else { else }` directly to IrMatch!
+                IrMatch m;
+                m.scrutinee = lower_expr(e.scrutinee);
+                const auto scr_t = m.scrutinee->type;
+
+                IrMatchArm then_arm;
+                if (e.variant == "Some") {
+                    then_arm.pat_kind = IrMatchArm::PatKind::Some;
+                    if (sema_.types.is_option(scr_t)) {
+                        then_arm.binding_types.push_back(
+                            std::get<sema::OptionTypeSem>(sema_.types.get(scr_t).kind).inner);
+                    }
+                } else if (e.variant == "Ok") {
+                    then_arm.pat_kind = IrMatchArm::PatKind::Ok;
+                    if (sema_.types.is_result(scr_t)) {
+                        then_arm.binding_types.push_back(
+                            std::get<sema::ResultTypeSem>(sema_.types.get(scr_t).kind).ok);
+                    }
+                } else {
+                    then_arm.pat_kind = IrMatchArm::PatKind::Err;
+                    if (sema_.types.is_result(scr_t)) {
+                        then_arm.binding_types.push_back(
+                            std::get<sema::ResultTypeSem>(sema_.types.get(scr_t).kind).err);
+                    }
+                }
+                if (!e.binding.empty()) then_arm.bindings.push_back(e.binding);
+                if (auto* tb = std::get_if<BlockExpr>(&ast_.exprs.get(e.then_branch.index).kind)) {
+                    for (auto s : tb->stmts) lower_stmt(s, then_arm.body_stmts);
+                    if (tb->tail.valid()) then_arm.body_tail = lower_expr(tb->tail);
+                }
+                m.arms.push_back(std::move(then_arm));
+
+                IrMatchArm else_arm;
+                else_arm.pat_kind = IrMatchArm::PatKind::Wildcard;
+                if (e.else_branch.valid()) {
+                    if (auto* eb = std::get_if<BlockExpr>(&ast_.exprs.get(e.else_branch.index).kind)) {
+                        for (auto s : eb->stmts) lower_stmt(s, else_arm.body_stmts);
+                        if (eb->tail.valid()) else_arm.body_tail = lower_expr(eb->tail);
+                    } else {
+                        else_arm.body_tail = lower_expr(e.else_branch);
+                    }
+                }
+                m.arms.push_back(std::move(else_arm));
+                return std::make_unique<IrExpr>(IrExpr{ty, std::move(m)});
             } else if constexpr (std::is_same_v<T, MatchExpr>) {
                 IrMatch m;
                 m.scrutinee = lower_expr(e.scrutinee);
@@ -484,7 +544,10 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 cleanup_scopes_.emplace_back();
                 for (const auto& b : e.bindings) {
                     auto val = lower_expr(b.value);
-                    if (val->type < sema_.types.size()) {
+                    if (b.name == "mem" || val->type == sema_.types.arena_mgr_type()) {
+                        w.mem_push = std::move(val);
+                        cleanup_scopes_.back().push_back(MemPopCleanup{});
+                    } else if (val->type < sema_.types.size()) {
                         if (auto* st = std::get_if<sema::StructTypeSem>(&sema_.types.get(val->type).kind)) {
                             if (st->is_context_value && st->context_type_id != 0) {
                                 w.pushes.push_back(IrWithExpr::PushItem{st->context_type_id, std::move(val)});
@@ -505,8 +568,6 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
         },
         node.kind);
 }
-
-// ---------------- IR Dumper ----------------
 
 void dump_ir(const IrModule& mod, std::ostream& out) {
     out << "module " << (mod.package_name.empty() ? "<anon>" : mod.package_name) << "\n";

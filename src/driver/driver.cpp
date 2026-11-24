@@ -2,18 +2,13 @@
 
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/common/diag.hpp"
-#include "keel/common/source.hpp"
-#include "keel/frontend/ast.hpp"
-#include "keel/frontend/lexer.hpp"
-#include "keel/frontend/parser.hpp"
+#include "keel/driver/loader.hpp"
 #include "keel/ir/lower.hpp"
 #include "keel/sema/checker.hpp"
 
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
-#include <sstream>
 #include <string_view>
 
 namespace keel::driver {
@@ -73,53 +68,43 @@ int run_cli(int argc, char** argv) {
 }
 
 int execute(const Options& opts) {
-    std::ifstream ifs(opts.input_path);
-    if (!ifs) {
-        std::cerr << "error: cannot open file `" << opts.input_path << "`\n";
-        return 2;
-    }
-    std::ostringstream buf;
-    buf << ifs.rdbuf();
-
-    SourceFile src(opts.input_path, buf.str());
     DiagEngine diag;
+    LoadedProgram prog;
+    ModuleLoader loader(diag);
+    (void)loader.load(opts.input_path, prog);
 
-    // 1. Frontend: Lexer + Parser
-    Lexer lexer(src, diag);
-    auto tokens = lexer.tokenize();
-    AstContext ast;
-    Parser parser(src, tokens, ast, diag);
-    auto file = parser.parse_file();
+    const SourceFile fallback_src(opts.input_path, "");
+    const SourceFile& primary_src = prog.sources.empty() ? fallback_src : *prog.sources.front();
 
     if (opts.dump_ast) {
-        dump_ast(ast, file, std::cout);
+        dump_ast(prog.ast, prog.merged_file, std::cout);
     }
 
     if (diag.has_errors() || opts.syntax_only) {
-        if (opts.json_diag) diag.emit_json(src, std::cout);
-        else if (diag.has_errors()) diag.emit_human(src, std::cerr);
+        if (opts.json_diag) diag.emit_json(primary_src, std::cout);
+        else if (diag.has_errors()) diag.emit_human(primary_src, std::cerr);
         return diag.has_errors() ? 1 : 0;
     }
 
     // 2. Sema: Name Resolution, Generics Monomorphization & Type Checking
-    sema::Checker checker(ast, diag);
-    auto sema_res = checker.check(file);
+    sema::Checker checker(prog.ast, diag);
+    auto sema_res = checker.check(prog.merged_file);
 
     if (diag.has_errors()) {
-        if (opts.json_diag) diag.emit_json(src, std::cout);
-        else diag.emit_human(src, std::cerr);
+        if (opts.json_diag) diag.emit_json(primary_src, std::cout);
+        else diag.emit_human(primary_src, std::cerr);
         return 1;
     }
 
-    // 3. IR Lowering (LIFO defer + context pop cleanups, error union widening)
-    ir::Lowerer lowerer(ast, sema_res);
-    auto ir_mod = lowerer.lower(file);
+    // 3. IR Lowering (LIFO defer + context/mem pop cleanups, error union widening)
+    ir::Lowerer lowerer(prog.ast, sema_res);
+    auto ir_mod = lowerer.lower(prog.merged_file);
 
     if (opts.dump_ir) {
         ir::dump_ir(ir_mod, std::cout);
     }
 
-    // 4. LLVM 23 Backend
+    // 4. Static LLVM 23 + Embedded LLD 23 Backend
     codegen::LlvmBackend backend;
     if (opts.emit_llvm) {
         std::string llvm_ir;
@@ -132,7 +117,7 @@ int execute(const Options& opts) {
     }
 
     if (opts.command == Options::Command::Check) {
-        if (opts.json_diag) diag.emit_json(src, std::cout);
+        if (opts.json_diag) diag.emit_json(primary_src, std::cout);
         return 0;
     }
 

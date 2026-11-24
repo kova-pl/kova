@@ -129,6 +129,7 @@ struct StructLitExpr {
     std::vector<std::string> path;
     std::vector<TypeId> type_args;
     std::vector<StructLitField> fields;
+    ExprId spread_base{};  // optional `..base`
 };
 struct ArrayLitExpr {
     std::vector<ExprId> elems;
@@ -148,6 +149,13 @@ struct BlockExpr {
 };
 struct IfExpr {
     ExprId cond{};
+    ExprId then_branch{};
+    ExprId else_branch{};
+};
+struct IfLetExpr {
+    std::string variant;   // "Some", "Ok", "Err"
+    std::string binding;
+    ExprId scrutinee{};
     ExprId then_branch{};
     ExprId else_branch{};
 };
@@ -175,7 +183,7 @@ struct ExprNode {
     std::variant<
         IntExpr, FloatExpr, StringExpr, CharExpr, BoolExpr, VoidExpr, ContextExpr,
         IdentExpr, UnaryExpr, BinaryExpr, CastExpr, CallExpr, IndexExpr, FieldExpr,
-        StructLitExpr, ArrayLitExpr, ClosureExpr, CatchExpr, BlockExpr, IfExpr,
+        StructLitExpr, ArrayLitExpr, ClosureExpr, CatchExpr, BlockExpr, IfExpr, IfLetExpr,
         MatchExpr, WithExpr, ErrorExpr>
         kind;
 };
@@ -304,6 +312,7 @@ struct ImportDecl {
     Span span{};
     std::vector<std::string> path;
     std::string alias;
+    std::vector<std::string> items;
 };
 
 struct AstContext {

@@ -189,7 +189,25 @@ FileAst Parser::parse_file() {
     while (at(TokenKind::KwImport)) {
         const uint32_t start = advance().offset;
         ImportDecl imp;
-        imp.path = parse_path();
+        if (at(TokenKind::Ident)) {
+            imp.path.emplace_back(text_of(advance()));
+            while (match(TokenKind::Dot)) {
+                if (match(TokenKind::LBrace)) {
+                    while (!at_end() && !at(TokenKind::RBrace)) {
+                        if (at(TokenKind::Ident)) imp.items.emplace_back(text_of(advance()));
+                        if (!match(TokenKind::Comma)) break;
+                    }
+                    expect(TokenKind::RBrace, "`}`");
+                    break;
+                }
+                if (at(TokenKind::Ident)) {
+                    imp.path.emplace_back(text_of(advance()));
+                } else {
+                    diag_.error("E0102", cur().span(), "expected identifier after `.`");
+                    break;
+                }
+            }
+        }
         if (match(TokenKind::KwAs)) {
             if (at(TokenKind::Ident)) {
                 imp.alias = std::string(text_of(advance()));
@@ -900,6 +918,12 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
                 lit.path = std::move(path);
                 lit.type_args = std::move(targs);
                 while (!at_end() && !at(TokenKind::RBrace)) {
+                    if (match(TokenKind::DotDot)) {
+                        lit.spread_base = parse_expr(0, true);
+                        match(TokenKind::Comma);
+                        skip_semis();
+                        continue;
+                    }
                     StructLitField f;
                     if (at(TokenKind::Ident)) {
                         f.name = std::string(text_of(advance()));
@@ -932,6 +956,22 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
 
 ExprId Parser::parse_if_expr() {
     const uint32_t start = advance().offset;  // if
+    if (match(TokenKind::KwLet)) {
+        IfLetExpr il;
+        if (at(TokenKind::Ident)) il.variant = std::string(text_of(advance()));
+        if (match(TokenKind::LParen)) {
+            match(TokenKind::KwMut);
+            if (at(TokenKind::Ident) || at(TokenKind::Underscore)) il.binding = std::string(text_of(advance()));
+            expect(TokenKind::RParen, "`)`");
+        }
+        expect(TokenKind::Eq, "`=`");
+        il.scrutinee = parse_expr(0, false);
+        il.then_branch = parse_block();
+        if (match(TokenKind::KwElse)) {
+            il.else_branch = at(TokenKind::KwIf) ? parse_if_expr() : parse_block();
+        }
+        return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, std::move(il)});
+    }
     ExprId cond = parse_expr(0, false);       // NoStructExpr
     ExprId then_b = parse_block();
     ExprId else_b{};
@@ -1260,6 +1300,8 @@ void dump_expr(const AstContext& ctx, ExprId id, std::ostream& out, int depth) {
                 if (v.tail.valid()) dump_expr(ctx, v.tail, out, depth + 1);
                 indent(out, depth);
                 out << ")\n";
+            } else if constexpr (std::is_same_v<T, IfLetExpr>) {
+                out << "(if_let " << v.variant << "(" << v.binding << "))\n";
             } else if constexpr (std::is_same_v<T, IfExpr>) {
                 out << "(if\n";
                 dump_expr(ctx, v.cond, out, depth + 1);

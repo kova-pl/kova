@@ -14,6 +14,7 @@ void Checker::register_builtins() {
     res_.symbols.define_type("f64", res_.types.f64_type());
     res_.symbols.define_type("f32", res_.types.f64_type());
     res_.symbols.define_type("String", res_.types.string_type());
+    res_.symbols.define_type("ArenaMgr", res_.types.arena_mgr_type());
 
     res_.symbols.define_fn(FnSymbol{"println", {"msg"}, {res_.types.string_type()}, res_.types.void_type(), true, {}});
     res_.symbols.define_fn(FnSymbol{"print_str", {"msg"}, {res_.types.string_type()}, res_.types.void_type(), true, {}});
@@ -21,6 +22,12 @@ void Checker::register_builtins() {
     res_.symbols.define_fn(FnSymbol{"print_f64", {"v"}, {res_.types.f64_type()}, res_.types.void_type(), true, {}});
     res_.symbols.define_fn(FnSymbol{"print_bool", {"b"}, {res_.types.bool_type()}, res_.types.void_type(), true, {}});
     res_.symbols.define_fn(FnSymbol{"assert_eq", {"a", "b"}, {res_.types.i64_type(), res_.types.i64_type()}, res_.types.void_type(), true, {}});
+
+    // MemManager Arena runtime built-ins
+    res_.symbols.define_fn(FnSymbol{"arena_create", {"budget"}, {res_.types.i64_type()}, res_.types.arena_mgr_type(), true, {}});
+    res_.symbols.define_fn(FnSymbol{"arena_destroy", {"mgr"}, {res_.types.arena_mgr_type()}, res_.types.void_type(), true, {}});
+    res_.symbols.define_fn(FnSymbol{"arena_used", {"mgr"}, {res_.types.arena_mgr_type()}, res_.types.i64_type(), true, {}});
+    res_.symbols.define_fn(FnSymbol{"arena_live", {"mgr"}, {res_.types.arena_mgr_type()}, res_.types.i64_type(), true, {}});
 }
 
 void Checker::record_expr_type(ExprId id, SemTypeId ty) {
@@ -48,7 +55,10 @@ SemTypeId Checker::instantiate_struct(const StructDecl* decl, const std::vector<
         return res_.types.error_type();
     }
     std::string mangled = decl->name;
-    for (auto t : targs) mangled += "__" + res_.types.mangle(t);
+    for (auto t : targs) {
+        mangled += "__";
+        mangled += res_.types.mangle(t);
+    }
     if (auto it = mono_struct_cache_.find(mangled); it != mono_struct_cache_.end()) {
         return it->second;
     }
@@ -61,6 +71,7 @@ SemTypeId Checker::instantiate_struct(const StructDecl* decl, const std::vector<
 
     SemTypeId tid = res_.types.add(SemType{StructTypeSem{mangled, is_val, is_ctx, ctx_id, {}}});
     mono_struct_cache_[mangled] = tid;
+    mono_struct_origin_[mangled] = {decl->name, targs};
     res_.symbols.define_type(mangled, tid);
     res_.mono_structs.push_back(tid);
 
@@ -85,8 +96,29 @@ std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTyp
                         std::to_string(targs.size()));
         return decl->name;
     }
+    // Check trait bounds on generic type parameters (e.g. `fn show[T: Printable](x: T)`)
+    for (size_t i = 0; i < decl->type_params.size(); ++i) {
+        const auto& tp = decl->type_params[i];
+        std::string concrete_name = res_.types.mangle(targs[i]);
+        for (auto bound_tid : tp.bounds) {
+            if (auto* nt = std::get_if<NamedType>(&ast_.types.get(bound_tid.index).kind)) {
+                if (!nt->path.empty()) {
+                    const std::string& trait_name = nt->path.back();
+                    if (!trait_impls_[trait_name].contains(concrete_name)) {
+                        diag_.error("E0210", span,
+                                    "type `" + res_.types.to_string(targs[i]) +
+                                        "` does not implement required trait `" + trait_name + "`");
+                    }
+                }
+            }
+        }
+    }
+
     std::string mangled = decl->name;
-    for (auto t : targs) mangled += "__" + res_.types.mangle(t);
+    for (auto t : targs) {
+        mangled += "__";
+        mangled += res_.types.mangle(t);
+    }
     if (mono_fn_cache_.contains(mangled)) {
         return mangled;
     }
@@ -94,6 +126,8 @@ std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTyp
     auto saved_subst = active_type_subst_;
     auto saved_ret = current_fn_ret_;
     auto saved_mono = current_mono_fn_;
+    auto saved_pure = in_pure_fn_;
+    auto saved_moved = moved_vars_;
 
     std::unordered_map<std::string, SemTypeId> subst;
     for (size_t i = 0; i < decl->type_params.size(); ++i) {
@@ -129,7 +163,76 @@ std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTyp
     active_type_subst_ = std::move(saved_subst);
     current_fn_ret_ = saved_ret;
     current_mono_fn_ = std::move(saved_mono);
+    in_pure_fn_ = saved_pure;
+    moved_vars_ = std::move(saved_moved);
     return mangled;
+}
+
+std::string Checker::instantiate_generic_impl_method(SemTypeId self_type, const std::string& method_name) {
+    std::string mangled_self = res_.types.mangle(self_type);
+    auto orig = mono_struct_origin_.find(mangled_self);
+    if (orig == mono_struct_origin_.end()) return {};
+
+    const std::string& tmpl_name = orig->second.first;
+    const auto& targs = orig->second.second;
+    auto gi = generic_impls_.find(tmpl_name);
+    if (gi == generic_impls_.end()) return {};
+
+    for (const ImplDecl* imp : gi->second) {
+        for (auto mid : imp->methods) {
+            const auto& md = ast_.decls.get(mid.index);
+            if (auto* mfn = std::get_if<FnDecl>(&md.kind)) {
+                if (mfn->name != method_name) continue;
+                std::string mangled = mangled_self + "__" + method_name;
+                if (mono_fn_cache_.contains(mangled)) return mangled;
+
+                auto saved_subst = active_type_subst_;
+                auto saved_ret = current_fn_ret_;
+                auto saved_mono = current_mono_fn_;
+                auto saved_pure = in_pure_fn_;
+                auto saved_moved = moved_vars_;
+
+                std::unordered_map<std::string, SemTypeId> subst;
+                for (size_t i = 0; i < imp->type_params.size() && i < targs.size(); ++i) {
+                    subst[imp->type_params[i].name] = targs[i];
+                }
+                active_type_subst_ = subst;
+
+                MonoFnInstance inst;
+                inst.mangled_name = mangled;
+                inst.ast_fn = mfn;
+                inst.type_subst = subst;
+                inst.self_type = self_type;
+
+                FnSymbol sym;
+                sym.name = mangled;
+                for (const auto& p : mfn->params) {
+                    SemTypeId pt = (p.name == "self" && !p.type.valid()) ? self_type : resolve_type(p.type);
+                    sym.param_names.push_back(p.name);
+                    sym.param_types.push_back(pt);
+                    inst.param_types.push_back(pt);
+                }
+                sym.ret_type = mfn->ret_type.valid() ? resolve_type(mfn->ret_type) : res_.types.void_type();
+                inst.ret_type = sym.ret_type;
+
+                res_.symbols.define_fn(std::move(sym));
+                mono_fn_cache_[mangled] = res_.mono_fns.size();
+                res_.mono_fns.push_back(std::move(inst));
+
+                if (mfn->body.valid()) {
+                    check_fn_body(*mfn, self_type, mangled);
+                }
+
+                active_type_subst_ = std::move(saved_subst);
+                current_fn_ret_ = saved_ret;
+                current_mono_fn_ = std::move(saved_mono);
+                in_pure_fn_ = saved_pure;
+                moved_vars_ = std::move(saved_moved);
+                return mangled;
+            }
+        }
+    }
+    return {};
 }
 
 SemTypeId Checker::resolve_type(TypeId id) {
@@ -249,8 +352,24 @@ void Checker::collect_decls(const FileAst& file) {
             sym.ret_type = fn->ret_type.valid() ? resolve_type(fn->ret_type) : res_.types.void_type();
             res_.symbols.define_fn(std::move(sym));
         } else if (auto* imp = std::get_if<ImplDecl>(&d.kind)) {
+            // Generic impl block: `impl[T] Box[T] { ... }`
+            if (!imp->type_params.empty()) {
+                if (auto* nt = std::get_if<NamedType>(&ast_.types.get(imp->target_type.index).kind)) {
+                    if (!nt->path.empty()) {
+                        generic_impls_[nt->path.back()].push_back(imp);
+                    }
+                }
+                continue;
+            }
             SemTypeId target = resolve_type(imp->target_type);
             std::string type_name = res_.types.mangle(target);
+            if (imp->trait_type.valid()) {
+                if (auto* tn = std::get_if<NamedType>(&ast_.types.get(imp->trait_type.index).kind)) {
+                    if (!tn->path.empty()) {
+                        trait_impls_[tn->path.back()].insert(type_name);
+                    }
+                }
+            }
             for (auto mid : imp->methods) {
                 const auto& md = ast_.decls.get(mid.index);
                 if (auto* mfn = std::get_if<FnDecl>(&md.kind)) {
@@ -287,7 +406,6 @@ SemaResult Checker::check(const FileAst& file) {
     register_builtins();
     collect_decls(file);
 
-    // Check impl methods first
     const size_t initial_mono = res_.mono_fns.size();
     for (size_t i = 0; i < initial_mono; ++i) {
         const auto inst = res_.mono_fns[i];
@@ -296,7 +414,6 @@ SemaResult Checker::check(const FileAst& file) {
         }
     }
 
-    // Check top-level non-generic functions
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
         if (auto* fn = std::get_if<FnDecl>(&d.kind)) {
@@ -313,6 +430,9 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     const auto* sym = res_.symbols.lookup_fn(lookup_name);
     current_fn_ret_ = sym ? sym->ret_type : res_.types.void_type();
     current_mono_fn_ = mangled_name;
+    in_pure_fn_ = std::any_of(fn.annotations.begin(), fn.annotations.end(),
+                              [](const Annotation& a) { return a.name == "pure"; });
+    moved_vars_.clear();
 
     res_.symbols.push_scope();
     for (size_t i = 0; i < fn.params.size(); ++i) {
@@ -336,6 +456,8 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     }
     res_.symbols.pop_scope();
     current_mono_fn_.clear();
+    in_pure_fn_ = false;
+    moved_vars_.clear();
 }
 
 bool Checker::is_lvalue_mutable(ExprId id, Span span) {
@@ -355,6 +477,17 @@ bool Checker::is_lvalue_mutable(ExprId id, Span span) {
         }
     } else if (auto* f = std::get_if<FieldExpr>(&e.kind)) {
         SemTypeId base_t = res_.type_of(f->base, current_mono_fn_);
+        if (res_.types.is_heap_ref(base_t)) {
+            SemTypeId inner = std::get<HeapRefSem>(res_.types.get(base_t).kind).inner;
+            if (auto* st = std::get_if<StructTypeSem>(&res_.types.get(inner).kind)) {
+                if (st->is_value) {
+                    diag_.error("E0203", span,
+                                "cannot mutate field `" + f->field + "` of `@value` struct `" + st->name + "`");
+                    return false;
+                }
+            }
+            return true;  // Heap-managed non-@value struct fields are mutable via managed ref
+        }
         if (base_t < res_.types.size()) {
             if (auto* st = std::get_if<StructTypeSem>(&res_.types.get(base_t).kind)) {
                 if (st->is_value) {
@@ -387,9 +520,16 @@ void Checker::check_stmt(StmtId id) {
                                     res_.types.to_string(init_t) + "`");
                 }
                 if (s.name != "_") {
+                    moved_vars_.erase(s.name);
                     res_.symbols.define_var(VarSymbol{s.name, final_t, s.is_mut, node.span});
                 }
             } else if constexpr (std::is_same_v<T, AssignStmt>) {
+                // Reassigning a moved `let mut` variable restores it!
+                if (auto* id_e = std::get_if<IdentExpr>(&ast_.exprs.get(s.target.index).kind)) {
+                    if (id_e->path.size() == 1 && s.op == TokenKind::Eq) {
+                        moved_vars_.erase(id_e->path[0]);
+                    }
+                }
                 SemTypeId lhs_t = check_expr(s.target);
                 (void)is_lvalue_mutable(s.target, node.span);
                 SemTypeId rhs_t = check_expr(s.value, lhs_t);
@@ -465,6 +605,12 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         if (expected != kInvalidType && res_.types.is_option(expected)) return expected;
                         return res_.types.make_option(res_.types.unknown_type());
                     }
+                    if (moved_vars_.contains(name)) {
+                        diag_.error("E0208", node.span,
+                                    "use of moved value `" + name + "`",
+                                    "reassign `" + name + "` (if `mut`) or avoid moving it earlier");
+                        return res_.types.error_type();
+                    }
                     if (const auto* var = res_.symbols.lookup_var(name)) return var->type;
                     if (const auto* fn = res_.symbols.lookup_fn(name)) {
                         return res_.types.add(SemType{FnTypeSem{fn->param_types, fn->ret_type}});
@@ -476,6 +622,25 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 }
                 return res_.types.unknown_type();
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+                if (e.op == TokenKind::KwNew) {
+                    SemTypeId inner = check_expr(e.operand);
+                    return res_.types.make_heap_ref(inner);
+                }
+                if (e.op == TokenKind::KwMove) {
+                    SemTypeId op_t = check_expr(e.operand, expected);
+                    if (auto* id_e = std::get_if<IdentExpr>(&ast_.exprs.get(e.operand.index).kind)) {
+                        if (id_e->path.size() == 1) {
+                            bool is_val = false;
+                            if (op_t < res_.types.size()) {
+                                if (auto* st = std::get_if<StructTypeSem>(&res_.types.get(op_t).kind)) {
+                                    is_val = st->is_value;
+                                }
+                            }
+                            if (!is_val) moved_vars_.insert(id_e->path[0]);
+                        }
+                    }
+                    return op_t;
+                }
                 if (e.op == TokenKind::KwTry) {
                     SemTypeId inner = check_expr(e.operand);
                     if (!res_.types.is_result(inner)) {
@@ -516,7 +681,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     }
                     SemTypeId inner = std::get<OptionTypeSem>(res_.types.get(lt).kind).inner;
                     SemTypeId rt = check_expr(e.rhs, inner);
-                    if (!res_.types.compatible(inner, rt)) {
+                    if (rt != res_.types.void_type() && !res_.types.compatible(inner, rt)) {
                         diag_.error("E0202", node.span,
                                     "`orelse` fallback type `" + res_.types.to_string(rt) +
                                         "` does not match `" + res_.types.to_string(inner) + "`");
@@ -530,9 +695,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 }
                 SemTypeId lt = check_expr(e.lhs);
                 SemTypeId rt = check_expr(e.rhs, lt);
-                if (e.op == TokenKind::PlusPlus) {
-                    return res_.types.string_type();
-                }
+                if (e.op == TokenKind::PlusPlus) return res_.types.string_type();
                 switch (e.op) {
                     case TokenKind::EqEq:
                     case TokenKind::BangEq:
@@ -557,16 +720,36 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 return resolve_type(e.target);
             } else if constexpr (std::is_same_v<T, CallExpr>) {
                 const auto& callee_node = ast_.exprs.get(e.callee.index);
-                // 1. context.get[T]() -> Option[T]
                 if (auto* fe = std::get_if<FieldExpr>(&callee_node.kind)) {
+                    // 1. context.get[T]() -> Option[T]
                     if (std::holds_alternative<ContextExpr>(ast_.exprs.get(fe->base.index).kind) &&
                         fe->field == "get" && fe->type_args.size() == 1) {
+                        if (in_pure_fn_) {
+                            diag_.error("E0209", node.span,
+                                        "`@pure` function cannot read `context.get[T]()`");
+                        }
                         SemTypeId target = resolve_type(fe->type_args[0]);
                         res_.context_get_types[id.index] = target;
                         return res_.types.make_option(target);
                     }
-                    // 2. Enum payload constructor: OrderErr.NotFound(42)
                     SemTypeId base_t = check_expr(fe->base);
+                    // 2. Built-in i64 overflow/wrapping/checked/saturating methods
+                    if (base_t == res_.types.i64_type() && e.args.size() == 1) {
+                        if (fe->field == "wrapping_add" || fe->field == "wrapping_sub" ||
+                            fe->field == "wrapping_mul" || fe->field == "saturating_add" ||
+                            fe->field == "saturating_sub") {
+                            (void)check_expr(e.args[0], res_.types.i64_type());
+                            record_call_target(id, "__i64_" + fe->field);
+                            return res_.types.i64_type();
+                        }
+                        if (fe->field == "checked_add" || fe->field == "checked_sub" ||
+                            fe->field == "checked_mul") {
+                            (void)check_expr(e.args[0], res_.types.i64_type());
+                            record_call_target(id, "__i64_" + fe->field);
+                            return res_.types.make_option(res_.types.i64_type());
+                        }
+                    }
+                    // 3. Enum payload constructor
                     if (base_t < res_.types.size()) {
                         if (auto* en = std::get_if<EnumTypeSem>(&res_.types.get(base_t).kind)) {
                             for (const auto& v : en->variants) {
@@ -580,26 +763,38 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                 }
                             }
                         }
-                        // 3. Method call: obj.method(args) -> Type__method(obj, args)
-                        std::string tname = res_.types.mangle(base_t);
+                        // 4. Concrete or generic impl method
+                        SemTypeId method_self = res_.types.is_heap_ref(base_t)
+                                                    ? std::get<HeapRefSem>(res_.types.get(base_t).kind).inner
+                                                    : base_t;
+                        std::string tname = res_.types.mangle(method_self);
+                        std::string mangled;
                         if (auto im = impl_methods_.find(tname); im != impl_methods_.end()) {
-                            if (auto mf = im->second.find(fe->field); mf != im->second.end()) {
-                                std::string mangled = tname + "__" + fe->field;
-                                record_call_target(id, mangled);
-                                const auto* sym = res_.symbols.lookup_fn(mangled);
-                                for (size_t i = 0; i < e.args.size(); ++i) {
-                                    SemTypeId pexp = (sym && i + 1 < sym->param_types.size()) ? sym->param_types[i + 1] : kInvalidType;
-                                    (void)check_expr(e.args[i], pexp);
-                                }
-                                return sym ? sym->ret_type : res_.types.void_type();
+                            if (im->second.contains(fe->field)) mangled = tname + "__" + fe->field;
+                        }
+                        if (mangled.empty()) {
+                            mangled = instantiate_generic_impl_method(method_self, fe->field);
+                        }
+                        if (!mangled.empty()) {
+                            record_call_target(id, mangled);
+                            const auto* sym = res_.symbols.lookup_fn(mangled);
+                            for (size_t i = 0; i < e.args.size(); ++i) {
+                                SemTypeId pexp = (sym && i + 1 < sym->param_types.size()) ? sym->param_types[i + 1] : kInvalidType;
+                                (void)check_expr(e.args[i], pexp);
                             }
+                            return sym ? sym->ret_type : res_.types.void_type();
                         }
                     }
                 }
-                // 4. Direct function / algebraic constructor / generic function call
                 if (auto* id_e = std::get_if<IdentExpr>(&callee_node.kind)) {
                     if (id_e->path.size() == 1) {
                         const auto& name = id_e->path[0];
+                        if (in_pure_fn_ && (name == "println" || name == "print_str" || name == "print_i64" ||
+                                            name == "print_f64" || name == "print_bool" ||
+                                            name == "arena_create" || name == "arena_destroy")) {
+                            diag_.error("E0209", node.span,
+                                        "`@pure` function cannot call impure built-in `" + name + "`");
+                        }
                         if (name == "Ok" && e.args.size() == 1) {
                             SemTypeId ok_exp = (expected != kInvalidType && res_.types.is_result(expected))
                                                    ? std::get<ResultTypeSem>(res_.types.get(expected).kind).ok
@@ -631,7 +826,6 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             SemTypeId vt = check_expr(e.args[0], in_exp);
                             return res_.types.make_option(vt);
                         }
-                        // Generic function call (explicit or inferred type args!)
                         if (auto gf = generic_fns_.find(name); gf != generic_fns_.end()) {
                             const FnDecl* gdecl = gf->second;
                             std::vector<SemTypeId> arg_types;
@@ -641,7 +835,6 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             if (!id_e->type_args.empty()) {
                                 for (auto ta : id_e->type_args) targs.push_back(resolve_type(ta));
                             } else {
-                                // Simple type parameter inference from parameter types
                                 std::unordered_map<std::string, SemTypeId> inferred;
                                 for (size_t i = 0; i < gdecl->params.size() && i < arg_types.size(); ++i) {
                                     if (gdecl->params[i].type.valid()) {
@@ -690,8 +883,11 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 return res_.types.unknown_type();
             } else if constexpr (std::is_same_v<T, FieldExpr>) {
                 SemTypeId base_t = check_expr(e.base);
-                if (base_t < res_.types.size()) {
-                    if (auto* st = std::get_if<StructTypeSem>(&res_.types.get(base_t).kind)) {
+                SemTypeId deref_t = res_.types.is_heap_ref(base_t)
+                                        ? std::get<HeapRefSem>(res_.types.get(base_t).kind).inner
+                                        : base_t;
+                if (deref_t < res_.types.size()) {
+                    if (auto* st = std::get_if<StructTypeSem>(&res_.types.get(deref_t).kind)) {
                         for (const auto& f : st->fields) {
                             if (f.name == e.field) return f.type;
                         }
@@ -699,9 +895,9 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                     "struct `" + st->name + "` has no field `" + e.field + "`");
                         return res_.types.error_type();
                     }
-                    if (auto* en = std::get_if<EnumTypeSem>(&res_.types.get(base_t).kind)) {
+                    if (auto* en = std::get_if<EnumTypeSem>(&res_.types.get(deref_t).kind)) {
                         for (const auto& v : en->variants) {
-                            if (v.name == e.field) return base_t;
+                            if (v.name == e.field) return deref_t;
                         }
                         diag_.error("E0201", node.span,
                                     "enum `" + en->name + "` has no variant `" + e.field + "`");
@@ -725,6 +921,14 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 if (tid == kInvalidType) {
                     diag_.error("E0201", node.span, "unknown struct `" + name + "`");
                     return res_.types.error_type();
+                }
+                if (e.spread_base.valid()) {
+                    SemTypeId bt = check_expr(e.spread_base, tid);
+                    if (!res_.types.compatible(tid, bt)) {
+                        diag_.error("E0202", node.span,
+                                    "struct spread `..base` expects `" + res_.types.to_string(tid) +
+                                        "`, found `" + res_.types.to_string(bt) + "`");
+                    }
                 }
                 const auto* st = std::get_if<StructTypeSem>(&res_.types.get(tid).kind);
                 for (const auto& f : e.fields) {
@@ -773,15 +977,29 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                 "`if` condition must be `bool`, found `" + res_.types.to_string(ct) + "`");
                 }
                 SemTypeId tt = check_expr(e.then_branch, expected);
-                if (e.else_branch.valid()) {
-                    (void)check_expr(e.else_branch, tt);
+                if (e.else_branch.valid()) (void)check_expr(e.else_branch, tt);
+                return tt;
+            } else if constexpr (std::is_same_v<T, IfLetExpr>) {
+                SemTypeId scr_t = check_expr(e.scrutinee);
+                SemTypeId bind_t = res_.types.unknown_type();
+                if (e.variant == "Some" && res_.types.is_option(scr_t)) {
+                    bind_t = std::get<OptionTypeSem>(res_.types.get(scr_t).kind).inner;
+                } else if (e.variant == "Ok" && res_.types.is_result(scr_t)) {
+                    bind_t = std::get<ResultTypeSem>(res_.types.get(scr_t).kind).ok;
+                } else if (e.variant == "Err" && res_.types.is_result(scr_t)) {
+                    bind_t = std::get<ResultTypeSem>(res_.types.get(scr_t).kind).err;
                 }
+                res_.symbols.push_scope();
+                if (!e.binding.empty() && e.binding != "_") {
+                    res_.symbols.define_var(VarSymbol{e.binding, bind_t, false, node.span});
+                }
+                SemTypeId tt = check_expr(e.then_branch, expected);
+                res_.symbols.pop_scope();
+                if (e.else_branch.valid()) (void)check_expr(e.else_branch, tt);
                 return tt;
             } else if constexpr (std::is_same_v<T, WithExpr>) {
                 res_.symbols.push_scope();
-                for (const auto& b : e.bindings) {
-                    (void)check_expr(b.value);
-                }
+                for (const auto& b : e.bindings) (void)check_expr(b.value);
                 SemTypeId bt = check_expr(e.body, expected);
                 res_.symbols.pop_scope();
                 return bt;
@@ -794,19 +1012,13 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     if (auto* vp = std::get_if<VariantPat>(&arm.pat.kind)) {
                         if (vp->variant == "Some" && res_.types.is_option(scr_t) && !vp->bindings.empty()) {
                             SemTypeId in = std::get<OptionTypeSem>(res_.types.get(scr_t).kind).inner;
-                            if (vp->bindings[0] != "_") {
-                                res_.symbols.define_var(VarSymbol{vp->bindings[0], in, false, arm.span});
-                            }
+                            if (vp->bindings[0] != "_") res_.symbols.define_var(VarSymbol{vp->bindings[0], in, false, arm.span});
                         } else if (vp->variant == "Ok" && res_.types.is_result(scr_t) && !vp->bindings.empty()) {
                             SemTypeId ok = std::get<ResultTypeSem>(res_.types.get(scr_t).kind).ok;
-                            if (vp->bindings[0] != "_") {
-                                res_.symbols.define_var(VarSymbol{vp->bindings[0], ok, false, arm.span});
-                            }
+                            if (vp->bindings[0] != "_") res_.symbols.define_var(VarSymbol{vp->bindings[0], ok, false, arm.span});
                         } else if (vp->variant == "Err" && res_.types.is_result(scr_t) && !vp->bindings.empty()) {
                             SemTypeId err = std::get<ResultTypeSem>(res_.types.get(scr_t).kind).err;
-                            if (vp->bindings[0] != "_") {
-                                res_.symbols.define_var(VarSymbol{vp->bindings[0], err, false, arm.span});
-                            }
+                            if (vp->bindings[0] != "_") res_.symbols.define_var(VarSymbol{vp->bindings[0], err, false, arm.span});
                         } else if (!vp->enum_name.empty() && scr_t < res_.types.size()) {
                             SemTypeId enum_tid = scr_t;
                             if (res_.types.is_error_union(scr_t)) {
@@ -826,10 +1038,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         }
                     }
                     SemTypeId bt = check_expr(arm.body, first_arm ? expected : arm_t);
-                    if (first_arm) {
-                        arm_t = bt;
-                        first_arm = false;
-                    }
+                    if (first_arm) { arm_t = bt; first_arm = false; }
                     res_.symbols.pop_scope();
                 }
                 return arm_t;
