@@ -8,15 +8,17 @@ import move_flow
 import lexer
 import bmeta
 import annotations
+import pattern_coverage
 
 struct PatternPlan {
     condition: String,
     key: String,
     bindings: i64,
+    node: i64,
 }
 
 fn pattern_plan(condition: String, key: String) -> PatternPlan {
-    return PatternPlan { condition: condition, key: key, bindings: ivec_new() }
+    return PatternPlan { condition: condition, key: key, bindings: ivec_new(), node: 0 }
 }
 
 fn pattern_and(left: String, right: String) -> String {
@@ -74,12 +76,12 @@ fn pattern_literal(st: CompilerState, pos: i64, ty: i64, subject: String) -> Pat
         if ty != 2 { report_error_at(st, pos, "E0844", "boolean pattern requires a bool subject") }
         let mut value: String = "(bool 0)"
         if str_eq(word, "true") { value = "(bool 1)" }
-        return pattern_plan("(bin == " ++ subject ++ " " ++ value ++ ")", word)
+        return literal_plan("(bin == " ++ subject ++ " " ++ value ++ ")", word)
     }
     if kind == 5 {
         advance(st)
         if ty != 16 { report_error_at(st, pos, "E0844", "character pattern requires a char subject") }
-        return pattern_plan("(bin == " ++ subject ++ " (scalar char " ++ word ++ "))", word)
+        return literal_plan("(bin == " ++ subject ++ " (scalar char " ++ word ++ "))", word)
     }
     let negative: bool = consume_kind(st, 45)
     let mut number_ty: i64 = ty
@@ -90,7 +92,11 @@ fn pattern_literal(st: CompilerState, pos: i64, ty: i64, subject: String) -> Pat
     let value: String = integer_literal_text(st, cur_pos(st), number_ty, negative)
     advance(st)
     let literal: String = "(scalar " ++ ty_to_kir(st, number_ty) ++ " " ++ value ++ ")"
-    return pattern_plan("(bin == " ++ subject ++ " " ++ literal ++ ")", value)
+    return literal_plan("(bin == " ++ subject ++ " " ++ literal ++ ")", value)
+}
+
+fn literal_plan(condition: String, key: String) -> PatternPlan {
+    return PatternPlan { condition: condition, key: key, bindings: ivec_new(), node: coverage_node(1, key, 0, 0, -1, 0) }
 }
 
 fn pattern_field(subject: String, field: String, index: i64) -> String {
@@ -111,6 +117,12 @@ fn parse_struct_pattern(st: CompilerState, ty: i64, subject: String) -> PatternP
     let mut condition: String = "(bool 1)"
     let mut rest: bool = false
     let fields: i64 = svec_new()
+    let nodes: i64 = ivec_new()
+    let mut field_count: i64 = svec_len(member_names(st, ty))
+    while field_count > 0 {
+        let _child: i64 = ivec_push(nodes, 0)
+        field_count -= 1
+    }
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         if consume_kind(st, 20) {
             if rest || (peek_kind(st) != 125 && (peek_kind(st) != 44 || peek_kind_at(st, 1) != 125)) {
@@ -137,6 +149,7 @@ fn parse_struct_pattern(st: CompilerState, ty: i64, subject: String) -> PatternP
             if !str_eq(part.key, "_") {
                 let _field: i64 = svec_push(fields, field ++ ":" ++ part.key)
             }
+            if index >= 0 { ivec_set(nodes, index, part.node) }
             condition = pattern_and(condition, part.condition)
             append_pattern_bindings(st, merged, part.bindings)
         }
@@ -150,7 +163,8 @@ fn parse_struct_pattern(st: CompilerState, ty: i64, subject: String) -> PatternP
     if !str_eq(condition, "(bool 1)") {
         key = name ++ "{" ++ bmeta_join(fields, ",") ++ "}"
     }
-    return PatternPlan { condition: condition, key: key, bindings: merged }
+    let node: i64 = coverage_node(3, aggregate_name(st, ty), nodes, 0, -1, 0)
+    return PatternPlan { condition: condition, key: key, bindings: merged, node: node }
 }
 
 fn slice_expression(st: CompilerState, ty: i64, op: String, args: String) -> String {
@@ -242,6 +256,8 @@ fn parse_slice_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPl
     let mut condition: String = "(bin " ++ comparison ++ " " ++ length ++ " (int " ++ i64_text(width) ++ "))"
     let bindings: i64 = ivec_new()
     let keys: i64 = svec_new()
+    let nodes: i64 = ivec_new()
+    let widths: i64 = ivec_new()
     let mut offset: i64 = 0
     let mut i: i64 = 0
     while i < ivec_len(parts) {
@@ -272,6 +288,8 @@ fn parse_slice_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPl
             }
         }
         let _key: i64 = svec_push(keys, plan.key)
+        let _child: i64 = ivec_push(nodes, plan.node)
+        let _width: i64 = ivec_push(widths, size)
         condition = pattern_and(condition, plan.condition)
         append_pattern_bindings(st, bindings, plan.bindings)
         offset += size
@@ -289,7 +307,8 @@ fn parse_slice_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPl
         j += 1
     }
     if str_eq(key, "slice:0+") { key = "_" }
-    return PatternPlan { condition: condition, key: key, bindings: bindings }
+    let node: i64 = coverage_node(4, "", nodes, width, rest, widths)
+    return PatternPlan { condition: condition, key: key, bindings: bindings, node: node }
 }
 
 // KIR's existing variant operations extract payloads only on a matching tag.
@@ -363,6 +382,8 @@ fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String) -> Pattern
             report_error_at(st, pos, "E0844", "enum pattern cannot match " ++ type_name(st, ty))
         }
     }
+    let label: String = key
+    let nodes: i64 = ivec_new()
     let condition_record: String = variant_pattern_record(st, record, payload, -1, "")
     let mut condition: String = "(match_expr bool " ++ subject ++ " (arm " ++ condition_record ++ " (bool 1)) (default (bool 0)))"
     let bindings: i64 = ivec_new()
@@ -378,6 +399,7 @@ fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String) -> Pattern
                 value = "(match_expr " ++ ty_to_kir(st, part_ty) ++ " " ++ subject ++ " (arm " ++ extract ++ " (var " ++ name ++ ")) (default " ++ fallback ++ "))"
             }
             let plan: PatternPlan = parse_pattern(st, part_ty, value)
+            let _child: i64 = ivec_push(nodes, plan.node)
             if !str_eq(plan.key, "_") {
                 key = key ++ ":" ++ i64_text(count) ++ "=" ++ plan.key
             }
@@ -391,7 +413,8 @@ fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String) -> Pattern
     if count != arity && !(wrapped && count == 0 && ivec_get(payload, 0) == 3) {
         report_error_at(st, pos, "E0844", "variant pattern expects " ++ i64_text(arity) ++ " payload pattern(s)")
     }
-    return PatternPlan { condition: condition, key: key, bindings: bindings }
+    let node: i64 = coverage_node(2, label, nodes, 0, -1, 0)
+    return PatternPlan { condition: condition, key: key, bindings: bindings, node: node }
 }
 
 fn variant_pattern_record(st: CompilerState, record: String, payload: i64, selected: i64, name: String) -> String {
@@ -527,74 +550,6 @@ fn pattern_width(key: String) -> i64 {
         i += 1
     }
     return width
-}
-
-fn pattern_witness(st: CompilerState, ty: i64, keys: i64) -> String {
-    if pattern_keys_have(keys, "_") { return "" }
-    let kind: i64 = aggregate_kind(st, ty)
-    if ty == 2 {
-        if !pattern_covered(keys, "false") { return "false" }
-        if !pattern_covered(keys, "true") { return "true" }
-        return ""
-    }
-    if kind == 4 {
-        if !pattern_covered(keys, "None") { return "None" }
-        if !pattern_covered(keys, "Some") { return "Some(_)" }
-        return ""
-    }
-    if kind == 5 {
-        if !pattern_covered(keys, "Ok") { return "Ok(_)" }
-        if !pattern_covered(keys, "Err") { return "Err(_)" }
-        return ""
-    }
-    if kind == 3 {
-        return enum_pattern_witness(st, ty, keys)
-    }
-    if kind == 6 {
-        let members: i64 = member_types(st, ty)
-        let mut i: i64 = 0
-        while i < ivec_len(members) {
-            let witness: String = enum_pattern_witness(st, ivec_get(members, i), keys)
-            if !str_eq(witness, "") { return witness }
-            i += 1
-        }
-        return ""
-    }
-    if ty == 1 || kind == 18 {
-        let mut width: i64 = 0
-        while pattern_covered(keys, "slice:" ++ i64_text(width)) {
-            if pattern_covered(keys, "slice:" ++ i64_text(width) ++ "+") { return "" }
-            width += 1
-        }
-        let out: i64 = buf_new()
-        buf_push_str(out, "[")
-        let mut i: i64 = 0
-        while i < width {
-            if i > 0 { buf_push_str(out, ", ") }
-            buf_push_str(out, "_")
-            i += 1
-        }
-        buf_push_str(out, "]")
-        return buf_as_str(out)
-    }
-    if is_integer_type(ty) || ty == 16 {
-        let mut value: i64 = 0
-        while pattern_keys_have(keys, i64_text(value)) { value += 1 }
-        return i64_text(value)
-    }
-    if is_struct_type(st, ty) { return aggregate_name(st, ty) ++ " { .. }" }
-    return "_"
-}
-
-fn enum_pattern_witness(st: CompilerState, ty: i64, keys: i64) -> String {
-    let names: i64 = member_names(st, ty)
-    let mut i: i64 = 0
-    while i < svec_len(names) {
-        let variant: String = aggregate_name(st, ty) ++ "." ++ svec_get(names, i)
-        if !pattern_covered(keys, variant) { return variant }
-        i += 1
-    }
-    return ""
 }
 
 fn pattern_unreachable_value(st: CompilerState, ty: i64) -> String {
