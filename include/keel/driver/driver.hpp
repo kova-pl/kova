@@ -27,6 +27,7 @@ struct Options {
     bool build_help = false;
     uint64_t test_seed = 42;
     std::vector<std::pair<std::string, std::string>> define_opts;
+    std::vector<std::string> extra_libs;
 };
 
 int run_cli(int argc, char** argv);

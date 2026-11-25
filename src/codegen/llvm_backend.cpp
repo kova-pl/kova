@@ -175,7 +175,18 @@ private:
                     return st;
                 } else if constexpr (std::is_same_v<T, sema::EnumTypeSem>) {
                     auto* st = llvm::StructType::create(ctx_, "enum." + v.name);
-                    st->setBody({i32_ty(), llvm::ArrayType::get(i8_ty(), 32)});
+                    type_cache_[id] = st;
+                    uint64_t max_payload = 32;
+                    const auto& dl = llvm_mod_->getDataLayout();
+                    for (const auto& var : v.variants) {
+                        uint64_t v_sz = 0;
+                        for (auto pt : var.payload_types) {
+                            llvm::Type* lt = llvm_type(pt);
+                            if (lt && lt->isSized()) v_sz += dl.getTypeAllocSize(lt).getFixedValue();
+                        }
+                        if (v_sz > max_payload) max_payload = ((v_sz + 7) & ~7ULL);
+                    }
+                    st->setBody({i32_ty(), llvm::ArrayType::get(i8_ty(), max_payload)});
                     return st;
                 } else if constexpr (std::is_same_v<T, sema::ErrorUnionTypeSem>) {
                     auto* st = llvm::StructType::create(ctx_, "errunion." + tp_.mangle(id));
@@ -215,6 +226,7 @@ private:
             auto* fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, name, llvm_mod_.get());
             fn_map_[name] = fn;
         };
+        decl("keel_rt_set_args", void_ty(), {i32_ty(), ptr_ty()});
         decl("keel_rt_domain_boot", void_ty(), {});
         decl("keel_rt_domain_shutdown", void_ty(), {});
         decl("keel_trap", void_ty(), {ptr_ty()});
@@ -329,10 +341,11 @@ private:
     }
 
     void emit_c_main_wrapper(sema::SemTypeId main_ret) {
-        auto* ft = llvm::FunctionType::get(i32_ty(), {}, false);
+        auto* ft = llvm::FunctionType::get(i32_ty(), {i32_ty(), ptr_ty()}, false);
         auto* main_fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, "main", llvm_mod_.get());
         auto* entry = llvm::BasicBlock::Create(ctx_, "entry", main_fn);
         builder_.SetInsertPoint(entry);
+        builder_.CreateCall(fn_map_["keel_rt_set_args"], {main_fn->getArg(0), main_fn->getArg(1)});
         builder_.CreateCall(fn_map_["keel_rt_domain_boot"], {});
         auto* keel_main = fn_map_["main"];
         if (main_ret == tp_.i64_type()) {
@@ -1324,7 +1337,8 @@ bool LlvmBackend::compile_object(const ir::IrModule& mod,
 
 bool LlvmBackend::link_executable(const std::string& obj_path,
                                   const std::string& exe_path,
-                                  std::string& error_out) {
+                                  std::string& error_out,
+                                  const std::vector<std::string>& extra_libs) {
     const std::string scrt1 = find_first_existing({
         "/usr/lib/x86_64-linux-gnu/Scrt1.o",
         "/usr/lib/aarch64-linux-gnu/Scrt1.o",
@@ -1368,6 +1382,7 @@ bool LlvmBackend::link_executable(const std::string& obj_path,
     if (!scrt1.empty()) arg_storage.push_back(scrt1);
     if (!crti.empty()) arg_storage.push_back(crti);
     arg_storage.push_back(obj_path);
+    for (const auto& lib : extra_libs) arg_storage.push_back(lib);
     arg_storage.push_back(std::string(KEEL_RT_LIB_PATH));
     if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
     arg_storage.push_back("-lc");

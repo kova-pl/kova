@@ -162,3 +162,64 @@ const void* keel_ctx_get(uint64_t type_id) {
     }
     return NULL;
 }
+
+/* ============================================================
+ * Phase A3: CLI args, stderr, exit, and minimal OS File I/O
+ * ============================================================ */
+static int g_keel_argc = 0;
+static char** g_keel_argv = NULL;
+
+void keel_rt_set_args(int argc, char** argv) {
+    g_keel_argc = argc;
+    g_keel_argv = argv;
+}
+
+int64_t keel_argc(void) { return (int64_t)g_keel_argc; }
+
+const char* keel_argv(int64_t idx) {
+    if (idx < 0 || idx >= (int64_t)g_keel_argc || !g_keel_argv) return "";
+    return g_keel_argv[idx] ? g_keel_argv[idx] : "";
+}
+
+void keel_eprintln(const char* s) {
+    fprintf(stderr, "%s\n", s ? s : "");
+}
+
+void keel_exit(int64_t code) {
+    keel_rt_domain_shutdown();
+    exit((int)code);
+}
+
+int64_t keel_file_exists(const char* path) {
+    if (!path) return 0;
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
+const char* keel_read_file(const char* path) {
+    if (!path) return "";
+    FILE* f = fopen(path, "rb");
+    if (!f) return "";
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) { fclose(f); return ""; }
+    char* buf = (char*)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return ""; }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    buf[n] = '\0';
+    fclose(f);
+    return buf;
+}
+
+int64_t keel_write_file(const char* path, const char* content) {
+    if (!path || !content) return -1;
+    FILE* f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t len = strlen(content);
+    size_t w = fwrite(content, 1, len, f);
+    fclose(f);
+    return w == len ? 0 : -1;
+}

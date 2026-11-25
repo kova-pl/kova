@@ -3,6 +3,7 @@
 #include "keel/ir/ir.hpp"
 
 #include <string>
+#include <vector>
 
 namespace keel::codegen {
 
@@ -24,7 +25,8 @@ public:
 
     [[nodiscard]] static bool link_executable(const std::string& obj_path,
                                               const std::string& exe_path,
-                                              std::string& error_out);
+                                              std::string& error_out,
+                                              const std::vector<std::string>& extra_libs = {});
 };
 
 }  // namespace keel::codegen

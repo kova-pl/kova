@@ -90,6 +90,8 @@ int run_cli(int argc, char** argv) {
             opts.test_seed = std::stoull(std::string(arg.substr(7)));
         } else if (arg.starts_with("--target=")) {
             opts.target_triple = std::string(arg.substr(9));
+        } else if (arg.starts_with("--link-lib=")) {
+            opts.extra_libs.push_back(std::string(arg.substr(11)));
         } else if (arg.starts_with("-D") && arg.size() > 2) {
             std::string_view kv = arg.substr(2);
             size_t eq = kv.find('=');
@@ -348,7 +350,7 @@ int execute(const Options& opts) {
         temp_bin = true;
     }
 
-    const bool linked = codegen::LlvmBackend::link_executable(obj_path.string(), bin_path, err);
+    const bool linked = codegen::LlvmBackend::link_executable(obj_path.string(), bin_path, err, eff.extra_libs);
     std::error_code ec;
     fs::remove(obj_path, ec);
     if (!linked) {
