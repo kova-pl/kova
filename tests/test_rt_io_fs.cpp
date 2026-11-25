@@ -1,14 +1,26 @@
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_io.h"
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <semaphore>
+#include <string>
+#include <string_view>
 #include <thread>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <winioctl.h>
+#else
+#include <csignal>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -348,9 +360,310 @@ void test_legacy_offload() {
     keel_local_sched_destroy(sched);
 }
 
+namespace fs = std::filesystem;
+
+keel_path_view_t path_view(std::string_view value) {
+    return {value.data(), value.size()};
+}
+
+std::string path_utf8(const fs::path& path) {
+    auto bytes = path.u8string();
+    return {bytes.begin(), bytes.end()};
+}
+
+struct FsFixture {
+    fs::path scratch;
+    fs::path root;
+    fs::path outside;
+    keel_osfs_t os{};
+
+    FsFixture() {
+        auto base = fs::current_path() / (".keel-iofs-" + std::to_string(keel_monotonic_now_ns()));
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            scratch = base;
+            scratch += "-" + std::to_string(attempt);
+            if (fs::create_directory(scratch)) break;
+            scratch.clear();
+        }
+        require(!scratch.empty(), "could not create filesystem fixture");
+        root = scratch / "root";
+        outside = scratch / "outside";
+        require(fs::create_directory(root) && fs::create_directory(outside), "fixture setup failed");
+        require(keel_osfs_init(&os, path_utf8(root).c_str()) == KEEL_IO_OK, "OsFs init failed");
+    }
+
+    ~FsFixture() {
+        keel_osfs_destroy(&os);
+        fs::remove_all(scratch);
+    }
+};
+
+keel_io_err_t atomic_write(keel_fs_t fs, std::string_view path, std::string_view payload) {
+    return fs.write_atomic(fs.ctx, fs.read_only, path_view(path),
+                           reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+}
+
+std::string bounded_read(keel_fs_t fs, std::string_view path) {
+    std::array<uint8_t, 128> buffer{};
+    size_t n = 0;
+    require(fs.read_bounded(fs.ctx, path_view(path), buffer.data(), buffer.size(), &n) == KEEL_IO_OK,
+            "bounded VFS read failed");
+    return {reinterpret_cast<const char*>(buffer.data()), n};
+}
+
+void test_osfs_and_mounts() {
+    FsFixture fixture;
+    auto* os = &fixture.os;
+    auto disk = keel_osfs_as_fs(os);
+    const auto file = path_view("nested/child/state");
+    require(keel_osfs_mkdir_all(os, path_view("nested/./child//")) == KEEL_IO_OK &&
+                keel_osfs_mkdir_all(os, path_view("nested/child")) == KEEL_IO_OK,
+            "recursive mkdir failed");
+    require(atomic_write(disk, "nested/child/state", "abcdef") == KEEL_IO_OK,
+            "initial atomic write failed");
+    size_t n;
+    uint8_t buf[8]{};
+    require(keel_osfs_read_at(os, file, 3, buf, sizeof(buf), &n) == KEEL_IO_OK &&
+                n == 3 && std::memcmp(buf, "def", n) == 0,
+            "positional read/EOF failed");
+    const uint8_t patch[] = {'X', 'Y'};
+    require(keel_osfs_write_at(os, file, 2, patch, sizeof(patch), &n) == KEEL_IO_OK && n == 2,
+            "positional write failed");
+    require(bounded_read(disk, "nested/child/state") == "abXYef", "positional write corrupted data");
+    require(keel_osfs_write_at(os, file, UINT64_MAX, patch, sizeof(patch), &n) ==
+                KEEL_IO_LIMIT_EXCEEDED && n == 0,
+            "positional write allowed an overflowing offset");
+    require(disk.read_bounded(disk.ctx, file, buf, 1, &n) == KEEL_IO_LIMIT_EXCEEDED && n == 0,
+            "read_bounded exceeded its limit");
+    require(atomic_write(disk, "nested/child/state", "new") == KEEL_IO_OK &&
+                bounded_read(disk, "nested/child/state") == "new",
+            "atomic replace retained old bytes");
+
+    auto readonly_disk = keel_fs_read_only(keel_fs_read_only(disk));
+    require(atomic_write(readonly_disk, "nested/child/state", "unexpected") == KEEL_IO_READ_ONLY &&
+                readonly_disk.remove_file(readonly_disk.ctx, readonly_disk.read_only, file) ==
+                    KEEL_IO_READ_ONLY &&
+                bounded_read(readonly_disk, "nested/child/state") == "new",
+            "read-only narrowing failed");
+
+    keel_memfs_t memory;
+    keel_memfs_init(&memory);
+    const uint8_t asset_data[] = {'o', 'k'};
+    const keel_embed_entry_t asset{"logo", asset_data, sizeof(asset_data)};
+    const keel_embedfs_t assets{&asset, 1};
+    keel_mountfs_t router;
+    keel_mountfs_init(&router);
+    require(keel_mountfs_mount(&router, "disk", disk) &&
+                keel_mountfs_mount(&router, "locked", readonly_disk) &&
+                keel_mountfs_mount(&router, "assets", keel_embedfs_as_fs(&assets)) &&
+                keel_mountfs_mount(&router, "memory", keel_memfs_as_fs(&memory)),
+            "could not mount backends");
+    auto vfs = keel_mountfs_as_fs(&router);
+    require(atomic_write(vfs, "disk/nested/child/state", "mounted") == KEEL_IO_OK &&
+                atomic_write(vfs, "memory/state", "volatile") == KEEL_IO_OK &&
+                bounded_read(vfs, "disk/nested/child/state") == "mounted" &&
+                bounded_read(vfs, "locked/nested/child/state") == "mounted" &&
+                bounded_read(vfs, "assets/logo") == "ok" &&
+                bounded_read(vfs, "memory/state") == "volatile",
+            "mount composition failed");
+    require(atomic_write(vfs, "locked/nested/child/state", "bad") == KEEL_IO_READ_ONLY &&
+                atomic_write(vfs, "assets/logo", "bad") == KEEL_IO_READ_ONLY &&
+                atomic_write(keel_fs_read_only(vfs), "memory/state", "bad") == KEEL_IO_READ_ONLY,
+            "mount did not preserve read-only capabilities");
+    keel_memfs_destroy(&memory);
+
+    char first[64], second[64];
+    require(keel_osfs_temp_dir(os, first, 1) == KEEL_IO_LIMIT_EXCEEDED &&
+                keel_osfs_temp_dir(os, first, sizeof(first)) == KEEL_IO_OK &&
+                keel_osfs_temp_dir(os, second, sizeof(second)) == KEEL_IO_OK &&
+                std::strcmp(first, second) != 0 && fs::is_directory(fixture.root / first) &&
+                fs::is_directory(fixture.root / second),
+            "temp directory creation or uniqueness failed");
+    require(keel_osfs_remove(os, path_view(first)) == KEEL_IO_OK &&
+                keel_osfs_remove(os, path_view(second)) == KEEL_IO_OK &&
+                vfs.remove_file(vfs.ctx, vfs.read_only, path_view("disk/nested/child/state")) ==
+                    KEEL_IO_OK &&
+                keel_osfs_remove(os, path_view("nested/child")) == KEEL_IO_OK,
+            "confined removal failed");
+}
+
+#if defined(_WIN32)
+void make_directory_link(const fs::path& link, const fs::path& target) {
+    require(fs::create_directory(link), "junction directory setup failed");
+    std::wstring nt = L"\\??\\" + target.native();
+    struct MountPoint {
+        DWORD tag;
+        WORD length, reserved;
+        WORD substitute_offset, substitute_length, print_offset, print_length;
+        wchar_t names[2048];
+    } point{};
+    require(nt.size() + target.native().size() + 2 < std::size(point.names),
+            "junction name too long");
+    point.tag = IO_REPARSE_TAG_MOUNT_POINT;
+    point.substitute_length = static_cast<WORD>(nt.size() * sizeof(wchar_t));
+    point.print_offset = static_cast<WORD>(point.substitute_length + sizeof(wchar_t));
+    point.print_length = static_cast<WORD>(target.native().size() * sizeof(wchar_t));
+    point.length = static_cast<WORD>(8 + point.print_offset + point.print_length + sizeof(wchar_t));
+    std::memcpy(point.names, nt.c_str(), point.print_offset);
+    std::memcpy(reinterpret_cast<char*>(point.names) + point.print_offset, target.c_str(),
+                point.print_length + sizeof(wchar_t));
+    HANDLE handle = CreateFileW(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    require(handle != INVALID_HANDLE_VALUE, "could not open junction");
+    DWORD bytes;
+    BOOL created = DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, &point, 8 + point.length,
+                                   nullptr, 0, &bytes, nullptr);
+    CloseHandle(handle);
+    require(created, "could not create NTFS junction");
+}
+
+bool make_file_link(const fs::path& link, const fs::path& target) {
+    constexpr DWORD allow_unprivileged = 0x2;
+    if (CreateSymbolicLinkW(link.c_str(), target.c_str(), allow_unprivileged)) return true;
+    if (GetLastError() == ERROR_INVALID_PARAMETER &&
+        CreateSymbolicLinkW(link.c_str(), target.c_str(), 0)) return true;
+    require(GetLastError() == ERROR_PRIVILEGE_NOT_HELD, "file symlink creation failed");
+    std::fputs("file symlink case skipped on Windows without symlink privilege\n", stderr);
+    return false;
+}
+#else
+void make_directory_link(const fs::path& link, const fs::path& target) {
+    fs::create_directory_symlink(target, link);
+}
+
+bool make_file_link(const fs::path& link, const fs::path& target) {
+    fs::create_symlink(target, link);
+    return true;
+}
+#endif
+
+void assert_blocked(keel_osfs_t* os, std::string_view path) {
+    auto disk = keel_osfs_as_fs(os);
+    uint8_t byte = 'X';
+    size_t n;
+    require(disk.read_bounded(disk.ctx, path_view(path), &byte, 1, &n) != KEEL_IO_OK &&
+                atomic_write(disk, path, "changed") != KEEL_IO_OK &&
+                keel_osfs_write_at(os, path_view(path), 0, &byte, 1, &n) != KEEL_IO_OK &&
+                keel_osfs_remove(os, path_view(path)) != KEEL_IO_OK,
+            "OsFs accepted an escaping path");
+}
+
+void test_osfs_confinement() {
+    FsFixture fixture;
+    const fs::path sentinel = fixture.outside / "sentinel";
+    std::ofstream(sentinel, std::ios::binary) << "outside";
+    make_directory_link(fixture.root / "hop", fixture.outside);
+    bool file_link = make_file_link(fixture.root / "escape", sentinel);
+    auto* os = &fixture.os;
+    assert_blocked(os, "../outside/sentinel");
+    assert_blocked(os, path_utf8(sentinel));
+    assert_blocked(os, "hop/sentinel");
+    const char embedded_nul[] = "sentinel\0/hidden";
+    assert_blocked(os, std::string_view(embedded_nul, sizeof(embedded_nul) - 1));
+    assert_blocked(os, "C:\\outside\\sentinel");
+    if (file_link) {
+        assert_blocked(os, "escape");
+        require(fs::is_symlink(fixture.root / "escape"), "final symlink was removed or replaced");
+    }
+    require(keel_osfs_mkdir_all(os, path_view("hop/created")) != KEEL_IO_OK &&
+                !fs::exists(fixture.outside / "created"),
+            "mkdir crossed a directory link");
+
+#if !defined(_WIN32)
+    const auto stable = fixture.root / "stable";
+    const auto staged = fixture.root / "staged";
+    const auto link = fixture.root / "alternate";
+    require(fs::create_directory(stable), "substitution fixture setup failed");
+    make_directory_link(link, fixture.outside);
+    std::binary_semaphore started{0};
+    std::thread attacker([&] {
+        fs::rename(stable, staged);
+        fs::rename(link, stable);
+        started.release();
+        for (int i = 0; i < 200; ++i) {
+            fs::rename(stable, link);
+            fs::rename(staged, stable);
+            fs::rename(stable, staged);
+            fs::rename(link, stable);
+        }
+    });
+    require(started.try_acquire_for(2s), "substitution thread did not start");
+    for (int i = 0; i < 200; ++i) {
+        uint8_t payload = 'X';
+        size_t n;
+        keel_osfs_write_at(os, path_view("stable/sentinel"), 0, &payload, 1, &n);
+    }
+    attacker.join();
+#endif
+
+    std::ifstream check(sentinel, std::ios::binary);
+    const std::string actual{std::istreambuf_iterator<char>(check), {}};
+    require(actual == "outside", "outside sentinel was modified");
+}
+
+void test_osfs_atomic_visibility() {
+    FsFixture fixture;
+    auto disk = keel_osfs_as_fs(&fixture.os);
+    const std::string old(8192, 'a');
+    const std::string fresh(16384, 'b');
+    require(atomic_write(disk, "record", old) == KEEL_IO_OK, "visibility setup failed");
+    std::binary_semaphore started{0};
+    std::atomic<bool> done{false};
+    std::thread reader([&] {
+        std::array<uint8_t, 16384> bytes{};
+        bool first_read = true;
+        do {
+            size_t n;
+            require(disk.read_bounded(disk.ctx, path_view("record"), bytes.data(), bytes.size(), &n) ==
+                        KEEL_IO_OK, "concurrent atomic reader failed");
+            std::string_view observed(reinterpret_cast<const char*>(bytes.data()), n);
+            require(observed == old || observed == fresh, "reader saw a partial replacement");
+            if (first_read) {
+                started.release();
+                first_read = false;
+            }
+        } while (!done.load(std::memory_order_acquire));
+    });
+    require(started.try_acquire_for(2s), "atomic reader did not start");
+    for (int i = 0; i < 24; ++i)
+        require(atomic_write(disk, "record", i % 2 ? old : fresh) == KEEL_IO_OK,
+                "concurrent atomic replacement failed");
+    done.store(true, std::memory_order_release);
+    reader.join();
+}
+
+#if !defined(_WIN32)
+void test_osfs_failed_write_cleans_up() {
+    FsFixture fixture;
+    auto disk = keel_osfs_as_fs(&fixture.os);
+    require(atomic_write(disk, "record", "stable") == KEEL_IO_OK, "failed-write setup failed");
+    struct rlimit initial{};
+    require(getrlimit(RLIMIT_FSIZE, &initial) == 0, "could not read file size limit");
+    auto previous = std::signal(SIGXFSZ, SIG_IGN);
+    require(previous != SIG_ERR, "could not ignore file size signal");
+    auto limit = initial;
+    limit.rlim_cur = 1;
+    require(setrlimit(RLIMIT_FSIZE, &limit) == 0, "could not inject partial write");
+    auto failure = atomic_write(disk, "record", "replacement");
+    require(setrlimit(RLIMIT_FSIZE, &initial) == 0 && std::signal(SIGXFSZ, previous) != SIG_ERR,
+            "could not restore file size limit");
+    require(failure != KEEL_IO_OK && bounded_read(disk, "record") == "stable",
+            "failed write changed the visible file");
+    size_t entries = 0;
+    for (const auto& entry : fs::directory_iterator(fixture.root)) {
+        require(entry.path().filename() == "record", "failed write leaked a temp file");
+        ++entries;
+    }
+    require(entries == 1, "old file disappeared after failed write");
+}
+#endif
+
 }  // namespace
 
 int main() {
+#if !defined(_WIN32)
+    test_osfs_failed_write_cleans_up();
+#endif
     test_read_interleaving(false);
     test_read_interleaving(true);
     test_reactor_deadlines_and_cancel();
@@ -360,5 +673,8 @@ int main() {
     test_offload_saturation();
     test_offload_shutdown();
     test_legacy_offload();
+    test_osfs_and_mounts();
+    test_osfs_confinement();
+    test_osfs_atomic_visibility();
     return 0;
 }

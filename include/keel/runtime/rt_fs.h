@@ -32,6 +32,31 @@ typedef struct keel_fs {
 // Monotonic narrowing: returns a read-only view over any Fs backend
 keel_fs_t keel_fs_read_only(keel_fs_t fs);
 
+/* A directory capability. Keep it alive while borrowed Fs views or operations
+ * are in use. PathView names use '/' separators and cannot cross symlinks or
+ * reparse points. The caller chooses the trusted root at initialization. */
+typedef struct keel_osfs_root keel_osfs_root_t;
+typedef struct {
+    keel_osfs_root_t* root;
+} keel_osfs_t;
+
+keel_io_err_t keel_osfs_init(keel_osfs_t* fs, const char* root_path);
+void keel_osfs_destroy(keel_osfs_t* fs);
+/* Atomic replacement flushes the new file before publishing its directory
+ * entry. Crash persistence of the directory entry is filesystem-dependent. */
+keel_fs_t keel_osfs_as_fs(keel_osfs_t* fs);
+/* Positional operations report progress via out_n. Reads can end at EOF;
+ * writes create a missing file and can extend it. */
+keel_io_err_t keel_osfs_read_at(keel_osfs_t* fs, keel_path_view_t path, uint64_t offset,
+                               uint8_t* data, size_t len, size_t* out_n);
+keel_io_err_t keel_osfs_write_at(keel_osfs_t* fs, keel_path_view_t path, uint64_t offset,
+                                const uint8_t* data, size_t len, size_t* out_n);
+keel_io_err_t keel_osfs_mkdir_all(keel_osfs_t* fs, keel_path_view_t path);
+/* Remove a regular file or empty directory within the capability. */
+keel_io_err_t keel_osfs_remove(keel_osfs_t* fs, keel_path_view_t path);
+/* Creates a unique direct child of the root and returns its relative name. */
+keel_io_err_t keel_osfs_temp_dir(keel_osfs_t* fs, char* out_path, size_t capacity);
+
 // 1. MemFs (in-memory backend for TestDomain)
 #define KEEL_MEMFS_MAX_FILES 32
 typedef struct {
