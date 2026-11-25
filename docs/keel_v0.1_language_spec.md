@@ -181,6 +181,7 @@ fn on_checkout(mut sess: UserSession, stack_prof: Profile) void {
    * 显式 `move` **仅**强制用于 **`@unique` 独占资源/守卫**（如 `MemManager` 栈守卫、`TcpStream`、`File`、`LockGuard`）或显式消费参数（`fn consume(move x: T)`）；普通数据 `struct` 不再强制随处书写 `let b = move a`（编译器通过最后使用点分析自动将末次使用降级为零拷贝移动）。
    * 函数参数统一保留三档干净模式：`x: T`（默认只读借用）、`mut x: T`（独占可变借用）、`move x: T`（所有权转移）。
    * `@view` 与 `@borrow` 严格收窄至底层 `@no_alloc` 零拷贝解析场景；日常字符串与字节切片统一使用 `O(1)` 引用计数的 `String` / `Bytes`。
+   * **废除临时全局 `arena_*` 内建函数**：从用户可见全局命名空间中移除 Stage-0 临时 C 风格内建函数（`arena_create`、`arena_destroy`、`arena_used`、`arena_live`）；业务代码统一使用 `std.mem.ArenaMgr`（`let req_mgr = ArenaMgr.create(...)`、`@unique` 栈守卫出块自动销毁、`with (mem: req_mgr) { ... }` 或 `new(req_mgr) T { ... }` 以及 `req_mgr.stats()`），底层 `keel_arena_*` 符号仅作为 `std/mem/` 内部私有 `extern "c"` 运行时原语保留。
 
 ## 4. 并发与运行时底盘：无染色结构化并发
 
