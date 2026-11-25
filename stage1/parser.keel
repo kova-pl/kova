@@ -3,6 +3,7 @@ package keelc_stage1
 import runtime_abi
 import state
 import annotations
+import annotation_effects
 import aggregates
 import generics
 import scalar_literals
@@ -14,6 +15,9 @@ import patterns
 
 fn parse_primary(st: CompilerState) -> String {
     let k: i64 = peek_kind(st)
+    if branch_hint_start(st) {
+        return parse_branch_hint(st)
+    }
     if k == 2 || k == 4 {
         let pos: i64 = cur_pos(st)
         advance(st)
@@ -619,6 +623,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
         let flags: i64 = ivec_get(st.fn_flags, id)
         check_decl_access(st, pos, ivec_get(st.fn_positions, id), flags, "function", "call")
         check_call_effects(st, pos, name, effect_mask(flags))
+        warn_deprecated_call(st, pos, id, name)
         params = fn_param_types(st, id)
         ret_ty = fn_ret(st, id)
     }
@@ -1096,6 +1101,7 @@ fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, inst
             check_decl_access(st, pos, ivec_get(st.fn_positions, id), flags, "method", "call")
         }
         check_call_effects(st, pos, name, effect_mask(flags))
+        warn_deprecated_call(st, pos, id, name)
         params = fn_param_types(st, id)
         ret_ty = fn_ret(st, id)
     }
@@ -1869,6 +1875,28 @@ fn parse_defer_stmt(st: CompilerState) {
 
 // A nonempty return value is the last expression of a value block.
 fn parse_stmt(st: CompilerState, allow_tail: bool) -> String {
+    if peek_kind(st) != 64 || branch_hint_start(st) {
+        return parse_annotated_stmt(st, allow_tail)
+    }
+    let mut target: String = "stmt"
+    let previous: i64 = cur_pos(st)
+    while consume_kind(st, 64) {
+        let _entry: i64 = read_annotation(st)
+    }
+    if at_kw(st, "return") { target = "return" }
+    set_pos(st, previous)
+    if parse_annotation_prefix(st, target) < 0 {
+        advance(st)
+        return ""
+    }
+    let saved: i64 = read_state_cell(st.policy_scope)
+    write_state_cell(st.policy_scope, annotation_scope(st, cur_pos(st), saved))
+    let value: String = parse_annotated_stmt(st, allow_tail)
+    write_state_cell(st.policy_scope, saved)
+    return value
+}
+
+fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
     set_block_exit(st, false)
     if consume_kind(st, 59) {
         return ""
@@ -1937,12 +1965,16 @@ fn parse_stmt(st: CompilerState, allow_tail: bool) -> String {
         let pos: i64 = cur_pos(st)
         advance(st)
         let ret_ty: i64 = read_state_cell(st.return_ty)
+        let must_tail: i64 = annotation_named(st, pos, "must_tail")
         if ret_ty == -2 {
             report_error_at(st, pos, "E0202", "`return` cannot exit a defer block")
         }
         let value_pos: i64 = cur_pos(st)
         let kind: i64 = peek_kind(st)
         if kind == 125 || kind == 59 || kind == 0 || token_line(st, value_pos) != token_line(st, pos) {
+            if must_tail != 0 {
+                report_error_at(st, pos, "E0819", "`@must_tail` requires a direct return call")
+            }
             let _ok: bool = require_type(st, pos, ret_ty, 3, "return")
             emit_stmt(st, "RET", "ret", "")
         } else {
@@ -1950,7 +1982,13 @@ fn parse_stmt(st: CompilerState, allow_tail: bool) -> String {
             check_placement_escape(st, value_pos, placement_depth(st, get_last_ty(st), value), 0)
             flow_transfer_return(st, value_pos, value, get_last_ty(st))
             let coerced: String = coerce_value(st, value_pos, ret_ty, value, "return")
-            emit_stmt(st, "RET", "ret", " " ++ coerced)
+            if must_tail == 0 {
+                emit_stmt(st, "RET", "ret", " " ++ coerced)
+            } else if ret_ty == -2 || !must_tail_valid(st, value, coerced) {
+                report_error_at(st, pos, "E0819", "`@must_tail` requires a direct call with matching ABI and zero pending defers")
+            } else {
+                emit_stmt(st, "MUST_TAIL_CALL", "must_tail_call", " " ++ coerced)
+            }
         }
         if ret_ty != -2 {
             flow_run_defers(st, 0)
@@ -2000,6 +2038,7 @@ fn parse_stmt(st: CompilerState, allow_tail: bool) -> String {
 }
 
 fn check_discard(st: CompilerState, pos: i64, value: String, ty: i64) {
+    check_must_use(st, pos, value, ty)
     if aggregate_kind(st, ty) == 5 {
         let binding: i64 = operand_binding(st, value, false)
         if binding >= 0 && !explicit_move(st, pos) {
@@ -3179,6 +3218,7 @@ fn register_signature(st: CompilerState, name_pos: i64, name: String, signature:
     let _depth: i64 = ivec_push(declaration, depth)
     let implementation: i64 = read_state_cell(st.active_impl)
     let _impl: i64 = ivec_push(declaration, implementation)
+    let _policy: i64 = ivec_push(declaration, read_state_cell(st.policy_scope))
     let _decl: i64 = ivec_push(st.declarations, declaration)
     if implementation != 0 {
         let _member: i64 = ivec_push(ivec_get(implementation, 3), declaration)
@@ -4037,8 +4077,13 @@ fn collect_declaration(st: CompilerState, tests: i64) -> bool {
     if consume_kw(st, "type") {
         return collect_type_alias(st)
     }
-    if consume_kw(st, "impl") {
-        return collect_impl(st)
+    if at_kw(st, "impl") {
+        let saved: i64 = read_state_cell(st.policy_scope)
+        write_state_cell(st.policy_scope, annotation_scope(st, cur_pos(st), saved))
+        advance(st)
+        let valid: bool = collect_impl(st)
+        write_state_cell(st.policy_scope, saved)
+        return valid
     }
     if consume_kw(st, "test") {
         return collect_test_declaration(st, tests)
@@ -4130,6 +4175,7 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         buf_push_str(signature, ty_to_kir(st, param_ty))
         i += 1
     }
+    emit_function_attributes(st, id, start < 0)
     emit_line(st, buf_as_str(signature))
     if start >= 0 {
         set_pos(st, start)
@@ -4148,7 +4194,11 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         write_state_cell(st.return_ty, ret_ty)
         write_state_cell(st.expected_expr_ty, ret_ty)
         write_state_cell(st.fn_specialization_depth, ivec_get(declaration, 4))
+        let saved_policy: i64 = read_state_cell(st.policy_scope)
+        let subject: i64 = function_subject(st, ivec_get(st.fn_positions, id))
+        write_state_cell(st.policy_scope, annotation_scope(st, subject, ivec_get(declaration, 6)))
         let tail: String = parse_block(st, ret_ty != 3)
+        write_state_cell(st.policy_scope, saved_policy)
         flow_exit_bindings(st, 0, cur_pos(st) - 1)
         move_flow_finish(st)
         write_state_cell(st.expected_expr_ty, -1)
@@ -4246,4 +4296,21 @@ fn emit_test_main(st: CompilerState, tests: i64) {
     }
     emit_line(st, "RET (int 0)")
     emit_line(st, "ENDFN")
+}
+
+fn branch_hint_start(st: CompilerState) -> bool {
+    return peek_kind(st) == 64 && peek_kind_at(st, 2) == 40 &&
+        (str_eq(token_text(st, cur_pos(st) + 1), "likely") || str_eq(token_text(st, cur_pos(st) + 1), "unlikely"))
+}
+
+fn parse_branch_hint(st: CompilerState) -> String {
+    let pos: i64 = cur_pos(st)
+    advance(st)
+    let name: String = peek_text(st)
+    advance(st)
+    advance(st)
+    let condition: String = parse_expected(st, 2)
+    let _bool: bool = require_type(st, pos, 2, get_last_ty(st), "branch hint")
+    let _close: bool = expect_kind(st, 41, "`)` after branch hint")
+    return "(call __keel_" ++ name ++ " " ++ condition ++ ")"
 }
