@@ -3,42 +3,27 @@ package keelc_stage1
 import runtime_abi
 import state
 
-fn move_flow_start(st: CompilerState, body: i64) {
-    // Only explicit moves can make a binding unavailable. Skip building
-    // graphs for functions that have no move expressions.
-    let mut pos: i64 = body
-    let mut depth: i64 = 0
-    while ivec_get(st.tok_kinds, pos) != 0 {
-        let kind: i64 = ivec_get(st.tok_kinds, pos)
-        if kind == 123 {
-            depth += 1
-        } else if kind == 125 {
-            depth -= 1
-            if depth == 0 {
-                return
-            }
-        } else if kind == 1 && str_eq(token_text(st, pos), "move") {
-            let graph: i64 = ivec_new()
-            let _nodes: i64 = ivec_push(graph, ivec_new())
-            let _edges: i64 = ivec_push(graph, ivec_new())
-            let _moved: i64 = ivec_push(graph, ivec_new())
-            let _current: i64 = ivec_push(graph, -1)
-            let _loop: i64 = ivec_push(graph, 0)
-            let _defers: i64 = ivec_push(graph, ivec_new())
-            let _defer_count: i64 = ivec_push(graph, 0)
-            let _capture: i64 = ivec_push(graph, 0)
-            write_state_cell(st.move_flow, graph)
-            let entry: i64 = flow_label(st)
-            flow_select(st, entry)
-            return
-        }
-        pos += 1
-    }
+fn move_flow_start(st: CompilerState) {
+    let graph: i64 = ivec_new()
+    let _nodes: i64 = ivec_push(graph, ivec_new())
+    let _edges: i64 = ivec_push(graph, ivec_new())
+    let _tracked: i64 = ivec_push(graph, ivec_new())
+    let _current: i64 = ivec_push(graph, -1)
+    let _loop: i64 = ivec_push(graph, 0)
+    let _defers: i64 = ivec_push(graph, ivec_new())
+    let _defer_count: i64 = ivec_push(graph, 0)
+    let _capture: i64 = ivec_push(graph, 0)
+    let _obligations: i64 = ivec_push(graph, ivec_new())
+    write_state_cell(st.move_flow, graph)
+    write_state_cell(st.placed_refs, svec_new())
+    write_state_cell(st.placement_depths, ivec_new())
+    write_state_cell(st.parameter_count, 0)
+    flow_select(st, flow_label(st))
 }
 
-// Nodes carry one transfer operation and a linked list of outgoing edges.
-// Operations are 0 = none, 1 = read, 2 = move, 3 = initialize,
-// 4 = move while borrowed by defer, 5 = run a deferred region.
+// Operations are read (1), move (2), initialize (3), move during a
+// live defer borrow (4), run defer (5), exit (6), overwrite (7),
+// copy (8), and observe a Result (9).
 fn flow_node(graph: i64, op: i64, binding: i64, pos: i64) -> i64 {
     let node: i64 = ivec_new()
     let _op: i64 = ivec_push(node, op)
@@ -208,11 +193,17 @@ fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
     let mut operation: i64 = op
     if op == 1 {
         flow_capture_read(graph, id, binding)
-    } else if op == 2 {
-        if !contains_number(ivec_get(graph, 2), binding) {
-            let _moved: i64 = ivec_push(ivec_get(graph, 2), binding)
+    } else if op == 2 || op == 3 {
+        let tracked: i64 = ivec_get(graph, 2)
+        let mut obligation: i64 = 0
+        if op == 3 {
+            obligation = linear_obligation(st, var_type(st, id))
         }
-        if flow_defer_reads(graph, binding) {
+        if (obligation != 0 || op == 2) && !contains_number(tracked, binding) {
+            let _binding: i64 = ivec_push(tracked, binding)
+            let _obligation: i64 = ivec_push(ivec_get(graph, 8), obligation)
+        }
+        if op == 2 && flow_defer_reads(graph, binding) {
             operation = 4
         }
     }
@@ -225,17 +216,73 @@ fn flow_reg_var(st: CompilerState, pos: i64, ty: i64, is_mut: i64) -> String {
     return name
 }
 
+fn linear_obligation(st: CompilerState, ty: i64) -> i64 {
+    if type_is_unique(st, ty) {
+        return 1
+    }
+    if aggregate_kind(st, ty) == 5 {
+        return 2
+    }
+    return 0
+}
+
+fn operand_binding(st: CompilerState, operand: String, allow_field: bool) -> i64 {
+    if !str_starts_with(operand, "(var ") && !(allow_field && str_starts_with(operand, "(field ")) {
+        return -1
+    }
+    let mut start: i64 = 0
+    while str_eq(str_slice(operand, start, start + 7), "(field ") {
+        start += 7
+    }
+    if !str_eq(str_slice(operand, start, start + 5), "(var ") {
+        return -1
+    }
+    let mut end: i64 = start + 5
+    while end < str_len(operand) && str_at(operand, end) != 41 {
+        end += 1
+    }
+    let name: String = str_slice(operand, start + 5, end)
+    let mut id: i64 = var_count(st)
+    while id > 0 {
+        id -= 1
+        if str_eq(var_kir_name(st, id), name) {
+            return id
+        }
+    }
+    return -1
+}
+
 fn flow_move_operand(st: CompilerState, pos: i64, operand: String) {
-    if read_state_cell(st.move_flow) == 0 || !str_starts_with(operand, "(var ") {
+    flow_binding_event(st, operand_binding(st, operand, true), 2, pos)
+}
+
+fn explicit_move(st: CompilerState, pos: i64) -> bool {
+    if pos < 0 {
+        return false
+    }
+    let mut start: i64 = pos
+    while ivec_get(st.tok_kinds, start) == 40 {
+        start += 1
+    }
+    return str_eq(token_text(st, start), "move")
+}
+
+fn flow_value_use(st: CompilerState, pos: i64, value: String, ty: i64, use: i64) {
+    if explicit_move(st, pos) {
         return
     }
-    let mut name_pos: i64 = pos + 1
-    while ivec_get(st.tok_kinds, name_pos) == 40 {
-        name_pos += 1
+    if use == 2 || linear_obligation(st, ty) != 0 {
+        flow_binding_event(st, operand_binding(st, value, true), use, pos)
     }
-    let id: i64 = lookup_var(st, token_text(st, name_pos))
-    if id >= 0 && str_eq(operand, "(var " ++ var_kir_name(st, id) ++ ")") {
-        flow_binding_event(st, id, 2, pos)
+}
+
+fn flow_exit_bindings(st: CompilerState, base: i64, pos: i64) {
+    let mut id: i64 = var_count(st)
+    while id > base {
+        id -= 1
+        if linear_obligation(st, var_type(st, id)) != 0 {
+            flow_binding_event(st, id, 6, pos)
+        }
     }
 }
 
@@ -249,6 +296,7 @@ fn flow_enter_loop(st: CompilerState, head: i64, exit: i64) -> i64 {
     let _head: i64 = ivec_push(loop, head)
     let _exit: i64 = ivec_push(loop, exit)
     let _defers: i64 = ivec_push(loop, flow_defer_count(st))
+    let _vars: i64 = ivec_push(loop, var_count(st))
     ivec_set(graph, 4, loop)
     return previous
 }
@@ -274,6 +322,7 @@ fn flow_loop_jump(st: CompilerState, breaking: bool) {
         target = ivec_get(loop, 1)
     }
     flow_run_defers(st, ivec_get(loop, 2))
+    flow_exit_bindings(st, ivec_get(loop, 3), cur_pos(st) - 1)
     flow_link(st, flow_current(st), target)
     flow_select(st, -1)
 }
@@ -372,18 +421,19 @@ struct MoveAnalysis {
     binding: i64,
     reported: i64,
     summaries: i64,
+    obligation: i64,
 }
 
-fn report_move_failure(st: CompilerState, analysis: MoveAnalysis, pos: i64, message: String) {
+fn report_move_failure(st: CompilerState, analysis: MoveAnalysis, pos: i64, code: String, message: String) {
     if !contains_number(analysis.reported, pos) {
         let _reported: i64 = ivec_push(analysis.reported, pos)
-        report_error_at(st, pos, "E0208", message ++ " `" ++ token_text(st, analysis.binding) ++ "`")
+        report_error_at(st, pos, code, message ++ " `" ++ token_text(st, analysis.binding) ++ "`")
     }
 }
 
 fn defer_move_states(st: CompilerState, analysis: MoveAnalysis, cleanup: i64, moved: i64) -> i64 {
     let entry: i64 = ivec_get(cleanup, 0)
-    let key: i64 = entry * 2 + moved
+    let key: i64 = entry * 3 + moved
     let cached: i64 = ivec_get(analysis.summaries, key)
     if cached >= 0 {
         return cached
@@ -394,8 +444,8 @@ fn defer_move_states(st: CompilerState, analysis: MoveAnalysis, cleanup: i64, mo
 }
 
 fn enqueue_move_state(visited: i64, queue: i64, first: i64, node: i64, moved: i64) {
-    let index: i64 = node * 2 + moved
-    let slot: i64 = index - first * 2
+    let index: i64 = node * 3 + moved
+    let slot: i64 = index - first * 3
     if ivec_get(visited, slot) == 0 {
         ivec_set(visited, slot, 1)
         let _next: i64 = ivec_push(queue, index)
@@ -403,14 +453,14 @@ fn enqueue_move_state(visited: i64, queue: i64, first: i64, node: i64, moved: i6
 }
 
 // Explore both incoming states independently. Each node is processed at most
-// twice per moved binding, so back edges reach a fixed point without reparsing.
+// three times per tracked binding, so back edges reach a fixed point without reparsing.
 // The result is a bit set of reachable states at the region exit.
 fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limit: i64, exit: i64, initial: i64) -> i64 {
     let nodes: i64 = ivec_get(analysis.graph, 0)
     let edges: i64 = ivec_get(analysis.graph, 1)
     let visited: i64 = ivec_new()
     let mut i: i64 = 0
-    while i < (limit - first) * 2 {
+    while i < (limit - first) * 3 {
         let _slot: i64 = ivec_push(visited, 0)
         i += 1
     }
@@ -420,28 +470,49 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
     i = 0
     while i < ivec_len(queue) {
         let input: i64 = ivec_get(queue, i)
-        let node: i64 = ivec_get(nodes, input / 2)
-        let moved: i64 = input % 2
+        let node: i64 = ivec_get(nodes, input / 3)
+        let moved: i64 = input % 3
         let op: i64 = ivec_get(node, 0)
         let pos: i64 = ivec_get(node, 2)
-        let mut states: i64 = moved + 1
+        let mut states: i64 = 1
+        if moved == 1 {
+            states = 2
+        } else if moved == 2 {
+            states = 4
+        }
         if op == 5 {
             states = defer_move_states(st, analysis, ivec_get(node, 1), moved)
         } else if ivec_get(node, 1) == analysis.binding {
             if op == 1 && moved == 1 {
-                report_move_failure(st, analysis, pos, "use of moved value")
+                report_move_failure(st, analysis, pos, "E0208", "use of moved value")
             } else if op == 2 || op == 4 {
                 if op == 4 {
-                    report_move_failure(st, analysis, pos, "active `defer` reads the moved value")
+                    report_move_failure(st, analysis, pos, "E0208", "active `defer` reads the moved value")
                 }
                 states = 2
             } else if op == 3 {
                 states = 1
+            } else if (op == 6 || op == 7) && moved == 0 {
+                if analysis.obligation == 1 {
+                    report_move_failure(st, analysis, pos, "E0709", "live `@unique` resource would be lost")
+                } else if analysis.obligation == 2 {
+                    report_move_failure(st, analysis, pos, "E0711", "unobserved Result would be lost")
+                }
+            } else if op == 8 && moved == 0 {
+                if analysis.obligation == 1 {
+                    report_move_failure(st, analysis, pos, "E0713", "implicit copy of `@unique` value")
+                } else if analysis.obligation == 2 {
+                    report_move_failure(st, analysis, pos, "E0710", "implicit copy of unobserved Result")
+                }
+            } else if op == 9 && moved == 0 && analysis.obligation == 2 {
+                states = 4
             }
         }
-        if input / 2 == exit {
+        if input / 3 == exit {
             // Each exit state is visited once.
-            exits += states
+            if states % 2 == 1 && exits % 2 == 0 { exits += 1 }
+            if (states / 2) % 2 == 1 && (exits / 2) % 2 == 0 { exits += 2 }
+            if states >= 4 && exits < 4 { exits += 4 }
         }
         let mut edge: i64 = ivec_get(node, 3)
         while edge != 0 {
@@ -449,8 +520,11 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
             if states % 2 == 1 {
                 enqueue_move_state(visited, queue, first, target, 0)
             }
-            if states >= 2 {
+            if (states / 2) % 2 == 1 {
                 enqueue_move_state(visited, queue, first, target, 1)
+            }
+            if states >= 4 {
+                enqueue_move_state(visited, queue, first, target, 2)
             }
             edge = ivec_get(edges, edge)
         }
@@ -459,18 +533,22 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
     return exits
 }
 
-fn check_move_binding(st: CompilerState, graph: i64, binding: i64) {
+fn check_move_binding(st: CompilerState, graph: i64, binding: i64, obligation: i64) {
     let count: i64 = ivec_len(ivec_get(graph, 0))
     let summaries: i64 = ivec_new()
     if ivec_len(ivec_get(graph, 5)) != 0 {
         let mut i: i64 = 0
-        while i < count * 2 {
+        while i < count * 3 {
             let _slot: i64 = ivec_push(summaries, -1)
             i += 1
         }
     }
-    let analysis: MoveAnalysis = MoveAnalysis { graph: graph, binding: binding, reported: ivec_new(), summaries: summaries }
-    let _exit: i64 = solve_move_region(st, analysis, 0, count, -1, 0)
+    let analysis: MoveAnalysis = MoveAnalysis { graph: graph, binding: binding, reported: ivec_new(), summaries: summaries, obligation: obligation }
+    let mut initial: i64 = 0
+    if obligation != 0 {
+        initial = 1
+    }
+    let _exit: i64 = solve_move_region(st, analysis, 0, count, -1, initial)
 }
 
 fn move_flow_finish(st: CompilerState) {
@@ -478,7 +556,7 @@ fn move_flow_finish(st: CompilerState) {
     let moved: i64 = ivec_get(graph, 2)
     let mut i: i64 = 0
     while i < ivec_len(moved) {
-        check_move_binding(st, graph, ivec_get(moved, i))
+        check_move_binding(st, graph, ivec_get(moved, i), ivec_get(ivec_get(graph, 8), i))
         i += 1
     }
     write_state_cell(st.move_flow, 0)

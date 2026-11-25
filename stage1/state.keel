@@ -23,12 +23,15 @@ struct CompilerState {
     fn_receivers: i64,
     fn_positions: i64,
     fn_flags: i64,
+    fn_moves: i64,
     var_names: i64,
     var_types: i64,
     var_is_mut: i64,
     var_kir_names: i64,
     var_type_parameters: i64,
     var_positions: i64,
+    var_depths: i64,
+    var_managers: i64,
 
     aggregates: i64,
     aggregate_templates: i64,
@@ -50,6 +53,10 @@ struct CompilerState {
     loop_depth: StateCell,
     block_exits: StateCell,
     move_flow: StateCell,
+    scope_depth: StateCell,
+    parameter_count: StateCell,
+    placed_refs: StateCell,
+    placement_depths: StateCell,
 
     kir_buf: StateCell,
     next_temporary: StateCell,
@@ -91,12 +98,15 @@ fn st_new(running_tests: bool) -> CompilerState {
         fn_receivers: ivec_new(),
         fn_positions: ivec_new(),
         fn_flags: ivec_new(),
+        fn_moves: ivec_new(),
         var_names: svec_new(),
         var_types: ivec_new(),
         var_is_mut: ivec_new(),
         var_kir_names: svec_new(),
         var_type_parameters: ivec_new(),
         var_positions: ivec_new(),
+        var_depths: ivec_new(),
+        var_managers: ivec_new(),
         aggregates: ivec_new(),
         aggregate_templates: ivec_new(),
         type_aliases: ivec_new(),
@@ -116,6 +126,10 @@ fn st_new(running_tests: bool) -> CompilerState {
         loop_depth: new_state_cell(0),
         block_exits: new_state_cell(0),
         move_flow: new_state_cell(0),
+        scope_depth: new_state_cell(0),
+        parameter_count: new_state_cell(0),
+        placed_refs: new_state_cell(0),
+        placement_depths: new_state_cell(0),
         kir_buf: new_state_cell(buf_new()),
         next_temporary: new_state_cell(0),
         inline_mode: new_state_cell(0),
@@ -443,6 +457,7 @@ fn reg_fn(st: CompilerState, name: String, ret_ty: i64, param_types: i64, pos: i
     let _receiver: i64 = ivec_push(st.fn_receivers, 0)
     let _pos: i64 = ivec_push(st.fn_positions, pos)
     let _flags: i64 = ivec_push(st.fn_flags, flags)
+    let _moves: i64 = ivec_push(st.fn_moves, 0)
     return id
 }
 
@@ -537,6 +552,8 @@ fn reg_var(st: CompilerState, pos: i64, ty: i64, is_mut: i64) -> String {
         let _kir_name: i64 = svec_push(kir_names, kir_name)
         let _parameter: i64 = ivec_push(st.var_type_parameters, -1)
         let _position: i64 = ivec_push(st.var_positions, pos)
+        let _depth: i64 = ivec_push(st.var_depths, read_state_cell(st.scope_depth))
+        let _manager: i64 = ivec_push(st.var_managers, 0)
     } else {
         svec_set(names, id, name)
         ivec_set(types, id, ty)
@@ -544,6 +561,8 @@ fn reg_var(st: CompilerState, pos: i64, ty: i64, is_mut: i64) -> String {
         svec_set(kir_names, id, kir_name)
         ivec_set(st.var_type_parameters, id, -1)
         ivec_set(st.var_positions, id, pos)
+        ivec_set(st.var_depths, id, read_state_cell(st.scope_depth))
+        ivec_set(st.var_managers, id, 0)
     }
     write_state_cell(st.var_count, id + 1)
     return kir_name
@@ -673,10 +692,6 @@ fn is_arena_ffi(name: String) -> bool {
         str_eq(name, "keel_arena_used") || str_eq(name, "keel_arena_live")
 }
 
-fn arena_manager_type(st: CompilerState) -> i64 {
-    return intern_type(st, 0, 10, 0)
-}
-
 fn context_type_id(st: CompilerState, ty: i64) -> i64 {
     let kind: i64 = aggregate_kind(st, ty)
     if kind == 1 || kind == 2 {
@@ -708,13 +723,14 @@ fn type_contains_view(st: CompilerState, ty: i64) -> bool {
 }
 
 fn type_is_unique(st: CompilerState, ty: i64) -> bool {
-    return type_reaches(st, ty, 2, ivec_new())
+    return ty >= first_aggregate_type() && type_reaches(st, ty, 2, ivec_new())
 }
 
 // Visit by-value components once. A reference does not carry the
 // ownership or equality restrictions of its pointee.
 fn type_reaches(st: CompilerState, ty: i64, property: i64, visited: i64) -> bool {
-    if (property == 0 && is_float_type(ty)) || (property == 1 && is_view_struct(st, ty)) {
+    if (property == 0 && is_float_type(ty)) || (property == 1 && is_view_struct(st, ty)) ||
+        (property == 3 && aggregate_kind(st, ty) == 9) {
         return true
     }
     let tag: i64 = aggregate_kind(st, ty)
