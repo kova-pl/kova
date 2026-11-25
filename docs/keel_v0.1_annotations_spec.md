@@ -7,7 +7,7 @@
 
 **定位概述**：本文档专项剖析 Keel 语言大一统小写蛇形编译期注解（`@annotation`）的内部架构，重点回答两个核心编译器工程问题：（1）**系统语义内建注解、编译器优化/布局提示（Compiler Hints）与标准库/用户态 `comptime` 注解如何分层隔离又共享同一套前端语法**；（2）**每一类注解在"解析 → 条件裁剪 → 布局求解 → `comptime` 派生 → TIR 验证 → `.bmeta` 增量缓存 → 极速 Debug 原生轨道与 Release AOT 双轨后端发射"八个阶段究竟如何生效、如何验证、如何映射为底层机器指令与元数据**。
 
-**版本说明**：2026-11-25 修订草案（同步取消独立运行期 Program VM、统一 Result[T, E] 错误语法，并补齐 @may_suspend、@derive 与 @additive 注解契约）。涵盖 Tier 0–Tier 3 完整注解分类、编译器流水线状态转换、MVS 别名到 LLVM IR 属性的防未定义行为（UB）发射准则，以及有栈协程与 C FFI 交互提示机制。
+**版本说明**：2026-11-25 修订草案（同步取消独立运行期 Program VM、统一 `Result[T, E]` 错误语法、标准 `-> T` 返回语法、无染色默认可挂起 + `@no_suspend` 门禁，以及 `Key[T]` 替代 `@context_value`）。涵盖 Tier 0–Tier 3 完整注解分类、编译器流水线状态转换、MVS 别名到 LLVM IR 属性的防未定义行为（UB）发射准则，以及有栈协程与 C FFI 交互提示机制。
 
 ## 1. 设计总纲：语法大一统与底层四层特权隔离
 
@@ -47,7 +47,7 @@ AnnotArg       := ( Ident ':' )? ComptimeConstExpr
 
 | 特权层级 | 类别名称 | 代表注解 | 核心职责与权限边界 | 是否改变 .bmeta 公共契约指纹 |
 | :---- | :---- | :---- | :---- | :---- |
-| **Tier 0** | **语言语义与安全契约内建注解**（Semantic Intrinsics） | `@value`, `@view`, `@borrow`, `@pure`, `@no_alloc`, `@may_suspend`, `@derive`, `@mgr_accepts`, `@mgr_policy`, `@context_value`, `@cfg`, `@preview`, `@test`, `@doctest` | 直接决定类型身份、允许的操作集合、MVS 借用规则、副作用边界与编译图裁剪；名字受编译器保留保护，禁止用户重定义或由 `comptime` 派生伪造 | **是**（除仅作用于私有测试块的 `@test` 外，导出符号的 Tier 0 契约全部进入 `.bmeta`） |
+| **Tier 0** | **语言语义与安全契约内建注解**（Semantic Intrinsics） | `@unique`, `@view`, `@borrow`, `@pure`, `@no_alloc`, `@no_suspend`, `@derive`, `@mgr_accepts`, `@mgr_policy`, `@cfg`, `@preview`, `@test`, `@doctest` | 直接决定类型身份、允许的操作集合、MVS 借用规则、副作用边界与编译图裁剪；名字受编译器保留保护，禁止用户重定义或由 `comptime` 派生伪造 | **是**（除仅作用于私有测试块的 `@test` 外，导出符号的 Tier 0 契约全部进入 `.bmeta`；`may_suspend: bool` 由编译器沿调用图自动推导写入 `.bmeta`） |
 | **Tier 1A** | **物理布局、ABI 与原生链接注解**（Layout & ABI Directives） | `@repr`, `@align`, `@export`, `@extern`, `@link_section`, `@used` | 改变内存字段排列、对齐字节数、符号修饰名、调用约定（ABI）与有栈协程切栈跳板；极速 Debug 原生轨道与 Release AOT 必须严格遵循同一物理表示 | **是**（布局尺寸、对齐、空位编码与外部 ABI 契约全部写入 `.bmeta`） |
 | **Tier 1B** | **后端优化与启发式提示注解**（Compiler Optimization Hints） | `@inline`, `@cold`, `@hot`, `@unlikely`, `@likely`, `@unroll`, `@simd`, `@prefetch`, `@multiversion`, `@must_tail` | 引导 AOT 后端执行内联决策、基本块冷热重排、分支权重标注、循环向量化与尾调用栈帧复用；遵守**可观察语义不变铁律**（`@must_tail` 除外，属编译期可验证栈空间契约） | **否**（纯机器码提示不改变公共类型契约；但 `@inline(.always)` 会触发函数体 TIR 随包导出并纳入下游"内联实现指纹"） |
 | **Tier 2** | **静态诊断、审计与重构治理注解**（Diagnostics & Governance） | `@must_use`, `@deprecated`, `@allow`, `@warn`, `@deny`, `@forbid` | 控制 `keel check`（如未消费值检查）、`keel lint` 策略等级与 `keel doc` 弃用提示；**绝对无权降级语言硬错误**（如未处理 `Result[T, E]`、借用冲突或类型不匹配） | **部分**（导出声明的 `@must_use` 与 `@deprecated` 进入 `.bmeta`/`.bdoc`；函数体内部局部 `@allow` 仅影响本包） |
@@ -114,9 +114,9 @@ AnnotArg       := ( Ident ':' )? ComptimeConstExpr
 * **`@mgr_accepts(Order, OrderLine)`**：附着于自定义 `MemManager` 结构体上，阶段五自动为该管理器生成 `comptime fn accepts[T]() bool` 特化判定表。当业务代码在 `with (mem: order_pool)` 作用域或通过目标归属推断向 `order_pool` 执行 `new OtherType { ... }` 时，阶段六静态调用 `OrderPool.accepts[OtherType]()`，返回 `false` 则直接拒绝编译，实现零运行期开销的专池专用隔离。
 * **`@mgr_policy(...)`**：附着于 `package` 或 `keel.mod` 架构策略中（例如 `@mgr_policy(lifetime: GlobalCache > ConnSession > ReqArena, isolate_tenant: true)`）。编译器阶段六在 TIR 上为每个受管引用打上静态角色标签集 `RoleSet`，沿字段赋值 `a.f = b`、容器写入与函数返回值求传递闭包。一旦检测到高存活等级角色持有低存活等级角色的 `may-hold` 边（如 `GlobalCache` 持有 `ReqArena` 引用），立即阻断编译，输出完整赋值路径并提示使用 `cache_mgr.copy_from(req_obj)`。
 
-### 3.2 副作用、挂起极性与实时路径组：`@pure`、`@no_alloc` 与 `@may_suspend`
+### 3.2 副作用、挂起极性与实时路径组：`@pure`、`@no_alloc` 与 `@no_suspend`
 
-两者正交组合，分别约束"可观察状态纯度"与"堆分配器零触碰"，其精确判定矩阵如下：
+三者正交组合，分别约束"可观察状态纯度"、"堆分配器零触碰"与"禁止挂起当前执行载体"（其中 `@pure` 隐含 `@no_suspend`），其精确判定矩阵如下：
 
 | 函数内部行为 | 普通 fn | @pure fn | @no_alloc fn | @pure @no_alloc fn |
 | :---- | :---- | :---- | :---- | :---- |
@@ -124,10 +124,10 @@ AnnotArg       := ( Ident ':' )? ComptimeConstExpr
 | 构造长 `String` / `Bytes` 或拼接字符串（触碰 `context.mem`） | 允许 | **允许**（结果深层不可变，但配额 `trap` 记入 `.bmeta`） | **编译报错** | **编译报错** |
 | 调用 `new T`、`Vec.push` 或触发 `dyn` 堆装箱 | 允许 | 仅限函数内部不逃逸临时容器（若无外部可观察状态泄漏） | **编译报错** | **编译报错** |
 | 修改 `mut` 传入参数 | 允许 | 仅允许修改局部值副本或遵循无外部副作用的确定性值变换 | **允许（原位修改栈或已有切片不分配新堆内存）** | 仅允许纯计算值输出 |
-| 读取 `context.clock` / `rng` / `io` / `deadline` / `trace` / `@context_value` | 允许 | **编译报错**（破坏确定性纯度） | **允许（如读取单调钟或向预分配缓冲写套接字）** | **编译报错** |
+| 读取 `context.clock` / `rng` / `io` / `deadline` / `trace` / `Key[T]` | 允许 | **编译报错**（破坏确定性纯度） | **允许（如读取单调钟或向预分配缓冲写套接字）** | **编译报错** |
 | 调用未标注对应契约的 `dyn Trait` 方法或外部 C `@extern` 函数 | 允许 | **编译报错**（除非 Trait 方法自身声明 `@pure`） | **编译报错（除非声明 @no_alloc）** | **编译报错** |
 
-**`@may_suspend`**（可挂起/可阻塞载体效果契约，关联 \[Issue \#6\](https\://github.com/jihuayu/keel/issues/6) 与 \[Issue \#15\](https\://github.com/jihuayu/keel/issues/15)）：Keel 明确解耦无阻塞观测/分配与挂起极性——未修饰的普通 Trait 方法、dyn Trait 与函数类型 `fn(A) B` 默认不挂起（non-suspending）；凡可能通过 CurrentCarrier（park / sleep\_until / IoEngine / 同步原语慢路径）挂起协程或阻塞 OS 线程的抽象接口方法与回调类型，必须显式标注 `@may_suspend`。效果信息写入 `.bmeta` 公共摘要，供 `keel check` 与 `lint.tail_latency` 静态拦截在持短临界区 MutexGuard 期间调用 `@may_suspend` 的死锁与尾延迟毛刺隐患。
+**`@no_suspend`**（禁止挂起效果门禁，关联 [Issue #6](https://github.com/jihuayu/keel/issues/6) 与 [Issue #15](https://github.com/jihuayu/keel/issues/15)）：Keel 采用**真正无染色的默认可挂起并发**——普通函数、Trait 方法与闭包默认允许挂起，无需满屏标注 `@may_suspend`；而对于持锁临界区、C FFI 回调、`@pure` 函数（`@pure` 自动蕴含 `@no_suspend`）及实时路径，必须显式标注 **`@no_suspend`**，由编译器静态验证其调用闭包内绝不触碰任何挂起操作。同时，编译器与 `.bmeta` 仍沿调用图**自动推导并记录 `may_suspend: bool`**（`dyn Trait` 方法保守视为 `may_suspend` 除非显式标注 `@no_suspend`），供栈检查消除、`@no_suspend`/`@view` 校验与未来无栈载体优化使用。
 **关键边界说明**：正常协程栈帧在函数入口压栈（或有栈协程初始栈空间内的常规调用）不属于 `@no_alloc` 禁止的堆分配；但为了保证硬实时与信号/清理热路径的可预测性，开启严格模式 `lint.restriction.strict_no_stack_grow` 时，编译器会进一步校验 `@no_alloc` 调用图无非受控递归，确保不会在热路径触发分段栈/虚拟栈动态扩容。
 
 ### 3.3 条件编译与门禁组：`@cfg`（对比 `build_cfg`）、`@preview`、`@test`、`@doctest`
@@ -284,13 +284,13 @@ import std.meta.AnnotTarget
 | **`@unique`** | T0 | `struct, enum` | 标记独占资源/守卫；静态强制显式 `move` 转移，禁止隐式复制 | 栈/寄存器传递，跟踪初始化与移动状态 | 遵循目标 PCS 值传递，零额外标签 | 写入独占资源契约 |
 | **`@view`** | T0 | `struct` | 允许含 `[]T`；静态封死 `new` 堆化、嵌堆字段与跨脱离协程逃逸 | 栈帧分配，追踪借用源 | 纯栈寄存器/切片对表示，零堆分配 | 写入栈专用借用契约 |
 | **`@borrow`** | T0 | `函数返回类型` | 声明返回 `@view` 或 `[]T`/`[]mut T` 精确绑定的输入参数子集（或 `static`），校验无未声明参数借用混入 | 调用点冻结对应实参写权限与销毁 | 零运行期开销，编译期静态擦除 | 写入函数返回借用源契约摘要 |
-| **`@pure`** | T0 | `fn, 函数类型` | 禁读外部 `context` 槽位与可变全局状态；校验被调纯度闭包 | 记录纯度摘要 | 满足零分配时发射 `memory(argmem: read)` | 写入公共效果摘要 |
+| **`@pure`** | T0 | `fn, 函数类型` | 禁读外部 `context` 槽位与可变全局状态；蕴含 `@no_suspend` 并校验被调纯度闭包 | 记录纯度摘要 | 满足零分配时发射 `memory(argmem: read)` | 写入公共效果摘要 |
 | **`@no_alloc`** | T0 | `fn, 函数类型` | 沿调用图静态拦截 `new`、动态扩容、长串分配与装箱 | 运行期零分配核验 | 消除分配器慢路径分支 | 写入公共效果摘要 |
-| **`@may_suspend`** | T0 | `trait 方法, fn, 函数类型` | 标记可挂起/阻塞当前执行载体；拦截未标注接口内调用挂起原语及持 `MutexGuard` 挂起 | 保持一致调用与挂起检查 | 生成载体挂起安全点元数据 | 写入公共效果极性摘要 |
+| **`@no_suspend`** | T0 | `trait 方法, fn, 函数类型` | 静态禁止挂起/阻塞当前执行载体；拦截临界区/C 回调/`@pure` 内调用可挂起路径 | 与 Release 保持一致的非挂起检查 | 可消除冗余栈检查元数据 | 写入 `@no_suspend` 约束（`.bmeta` 另自动推导记录 `may_suspend: bool`） |
 | **`@derive`** | T0 | `struct, enum` | 触发编译器内建安全契约合成（如 `@derive(copy_from)` 递归跨池深拷贝 + 运行期引用环检测 `trap`） | 编译期展开并执行完整 TIR 校验 | 内联或共享生成方法 | 派生的公开 Trait 实现进入 `.bmeta` |
 | **`@mgr_accepts`** | T0 | `MemManager struct` | 生成编译期 `accepts[T]()` 类型白名单校验 | 无额外运行期开销 | 编译期静态消除 | 写入管理器准入契约 |
 | **`@mgr_policy`** | T0 | `package, keel.mod` | 在 TIR 对象持有图上拦截违规跨 `MemManager` 引用边 | 无运行期开销 | 编译期静态消除 | 纳入包检查缓存键 |
-| **`@context_value`** | T0 | `struct` | 校验字段合法性；分配全局唯一上下文类型槽位 ID | 挂入 TaskScope 只读表 | 支持封闭域去虚化与快速槽位索引 | 写入上下文槽位身份 |
+| **`@context_value`**（已移除） | — | — | 类别 B 已移除 `@context_value`，自定义上下文扩展统一使用强类型 `Key[T]`（见 [主语言规范 §5.1](keel_v0.1_language_spec.md)） | — | — | — |
 | **`@cfg`** | T0 | 模块, 顶层声明 | 按目标 `os`/`arch`/`abi` 静态裁剪平台专属底层绑定 | 仅装载已激活目标分支 | 仅编译目标平台激活声明 | 按目标配置隔离缓存 |
 | **`@preview`** | T0 | 任意声明, 模块 | 核查调用方 `keel.mod` 是否显式启用对应实验特性标识 | 无运行期差异 | 无运行期差异 | 写入预览依赖集合 |
 | **`@test` / `@doctest`** | T0 | `test 块, 文档示例` | 校验隔离模式（`.domain` / `.process`）、超时与预期错误码 | 注入独立 TestDomain | 按需合编测试二进制 | 生产构建完全剥离 |

@@ -8,7 +8,7 @@
 
 2. **上下文无关解析（零符号表依赖）**：采用方括号泛型 `[T]`（含受限常量泛型 `[T, const N: usize]`）与预导入 `Result[T, E]` / `Option[T]`（可失败结果类型仅写作 `Result[T, E]`，**`E!T` 与 `T ! E` 均非受支持表层语法**；亦摒弃 C++ 尖括号泛型），Parse 阶段完全不依赖类型或符号表，所有 `.keel` 源文件可 100% 并行词法与语法分析。
 
-3. **统一 `@annotation` 前置位**：所有编译期修饰（`@unique`、`@view`、`@borrow`、`@pure`、`@no_alloc`、`@may_suspend`、`@derive`、`@mgr_policy`、`@mgr_accepts`、`@context_value`、`@cfg`、`@preview`、`@must_use`、`@allow`、`@test`、`@doctest`、`@additive`、`@json`、`@orm`；方案 A 下已移除 `@value`，见 [语言规范 §3.7](keel_v0.1_language_spec.md#37-%E6%96%B9%E6%A1%88-a-%E5%86%85%E5%AD%98%E4%B8%8E%E6%89%80%E6%9C%89%E6%9D%83%E6%94%B6%E6%95%9B%E4%BF%AE%E8%AE%A2v011-%E6%89%B9%E5%87%86%E5%9F%BA%E7%BA%BF)）均采用小写蛇形 `@name(...)` 语法且只附着在声明、字段、语句或类型头部，不污染关键字表。
+3. **统一 `@annotation` 前置位**：所有编译期修饰（`@unique`、`@view`、`@borrow`、`@pure`、`@no_alloc`、`@no_suspend`、`@derive`、`@mgr_policy`、`@mgr_accepts`、`@cfg`、`@preview`、`@must_use`、`@allow`、`@test`、`@doctest`、`@additive`、`@json`、`@orm`；方案 A 下已移除 `@value`，类别 B 已将 `@may_suspend` 翻转为 `@no_suspend` 并以 `Key[T]` 替代 `@context_value`）均采用小写蛇形 `@name(...)` 语法且只附着在声明、字段、语句或类型头部，不污染关键字表。
 
 4. **声明与表达式严格分层**：顶层声明、语句与类型使用递归下降（LL(1)），表达式使用 Pratt Parsing（单遍绑定力表）。
 
@@ -26,7 +26,7 @@ true      false     void      dyn       own       as
 test      fuzz      bench
 ```
 
-说明：`unique`、`view`、`borrow`、`pure`、`no_alloc`、`may_suspend`、`derive`、`cfg`、`preview`、`allow`、`must_use`、`deprecated`、`mgr_policy`、`mgr_accepts`、`context_value`、`additive` 等均为 `@annotation` 名称，**不占用保留关键字**（方案 A 已移除 `@value`）。
+说明：`unique`、`view`、`borrow`、`pure`、`no_alloc`、`no_suspend`、`derive`、`cfg`、`preview`、`allow`、`must_use`、`deprecated`、`mgr_policy`、`mgr_accepts`、`additive` 等均为 `@annotation` 名称，**不占用保留关键字**（方案 A 已移除 `@value`，类别 B 已将 `@may_suspend` 翻转为 `@no_suspend` 并以 `Key[T]` 替代 `@context_value`）。
 
 ### 2.2 词法单元与自动换行终止（ASI）
 
@@ -123,13 +123,13 @@ ImplMember   ::= Annotation* Visibility?
                  ( AssocTypeBind | FnDecl ) ;
 AssocTypeBind::= 'type' Ident '=' Type ;
 
-(* 函数与栈绑定生成器声明：返回类型强制显式标注，支持 @borrow(...) 借用源声明 *)
-(* 注：本规范采用无箭头返回类型 `fn f() T`；仓库既有源码亦存在 `-> T` 写法，且 Stage-1 声明解析含同行省略返回类型启发式，均属待收敛的引导期兼容语法。 *)
+(* 函数与栈绑定生成器声明：统一强制显式 `-> T` / `-> void` 返回类型，支持 @borrow(...) 借用源声明 *)
+(* 注：自举迁移期间遗留无箭头声明语法仅作临时过渡，规范表层语法统一为 `fn f(...) -> T`。 *)
 FnDecl       ::= FnSig Block ;
 ExternFnDecl ::= 'extern' StringLit? FnSig ;
 FnSig        ::= 'comptime'? 'gen'? 'fn' Ident GenericParams?
                  '(' ParamList? ')' ReturnType ;
-ReturnType   ::= Annotation* ( 'yield' Type | Type ) ;
+ReturnType   ::= Annotation* '->' ( 'yield' Type | Type ) ;
 ParamList    ::= Param ( ',' Param )* ','? ;
 Param        ::= ParamMode? Ident ( ':' Type )? ;     (* `self` / `mut self` / `move self` 可省略 `: Type` *)
 ParamMode    ::= 'mut' | 'move' ;
@@ -172,7 +172,7 @@ PtrType          ::= '*' ( 'const' | 'mut' )? PrimaryType ;
 ImplTraitType    ::= 'impl' TraitBoundList ;
 DynTraitType     ::= 'own'? 'dyn' TraitBoundList ;
 
-(* 高阶函数与闭包类型：fn(A) B <: fn mut(A) B <: fn move(A) B *)
+(* 高阶函数与闭包类型：fn(A) -> B <: fn mut(A) -> B <: fn move(A) -> B *)
 FnType           ::= Annotation* 'fn' ( 'mut' | 'move' )? '(' TypeOrConstList? ')' ReturnType ;
 TupleType        ::= '(' ( Type ( ',' Type )* ','? )? ')' ;
 NamedType        ::= ModulePath ( '[' TypeOrConstList ']' )? ;
@@ -327,7 +327,7 @@ PatternList      ::= Pattern ( ',' Pattern )* ','? ;
    * 在 `Expr` 后缀位置，`a[b]` 统一先解析为**中性方括号后缀节点**（保留逗号分隔与实参边界），**不查符号表**，也不因为后续出现 `(` 就强制判定为泛型调用（因为被索引的可调用表 `table[i](x)` 同样合法）；待 Sema 取得名称与类型信息后再分阶段消歧为泛型实参或下标索引，若两种解释均合法则报歧义诊断（涵盖 `F[N](x)`、`table[i](x)`、混合类型/常量实参、嵌套后缀与紧邻 `]` 的 ASI 测试）。
 
 2. **函数类型三档调用权限 `fn` / `fn mut` / `fn move` 零回溯**：
-   * 类型位置的 `fn` 后紧接可选的 `mut` 或 `move` 关键字即唯一确定闭包调用契约（`fn(A) B <: fn mut(A) B <: fn move(A) B`），与表达式位置的闭包字面量 `|a| ...` / `move |a| ...` 零语法冲突。
+   * 类型位置的 `fn` 后紧接可选的 `mut` 或 `move` 关键字即唯一确定闭包调用契约（`fn(A) -> B <: fn mut(A) -> B <: fn move(A) -> B`），与表达式位置的闭包字面量 `|a| ...` / `move |a| ...` 零语法冲突。
 
 3. **竖线 `|` 三重用途零冲突**：
    * 类型位置（`Result[T, ErrA | ErrB]`）仅解析为错误联合；
@@ -347,5 +347,5 @@ PatternList      ::= Pattern ( ',' Pattern )* ','? ;
 ### 5.2 C++ Stage-0 / Keel Stage-1 前端数据布局建议
 
 * **词法器**：单遍扫描输出扁平 `Token` 数组（每 Token 8 字节：`TokenKind` + `uint32_t offset/len`），源文本零拷贝切片。
-* **AST 与 Arena**：使用连续内存池按文件分配 AST 节点（或在不可变树场景使用 8 字节 ARC `Frozen[T]`），减少缓存未命中并支持解析完单文件后按文件并行执行名称解析与局部类型检查。
+* **AST 与 Arena**：使用连续内存池按文件分配 AST 节点（或在不可变树场景使用内部 RC 不可变存储），减少缓存未命中并支持解析完单文件后按文件并行执行名称解析与局部类型检查。
 * **容错恢复**：在 `Stmt` 边界（关键字或换行终止符）和 `}` 处做同步恢复，保证 IDE / `keel check --format=json` 在未完成代码下仍能产出精准局部诊断。

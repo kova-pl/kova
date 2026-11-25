@@ -116,7 +116,7 @@ Keel 继承 [Go 标准库](https://pkg.go.dev/std) 的覆盖广度与简洁直�
 预导入（Prelude）严格控制在高频代数类型与基础能力契约内，避免污染业务命名空间：
 
 * **无锁原子类型**：标准库底层提供 `Atomic[T]`，支持 `Relaxed` / `Acquire` / `Release` / `AcqRel` / `SeqCst` 内存序。
-* **值与容器基础**：基础标量（支持 [Rust 风格显式溢出控制方法族](https://doc.rust-lang.org/book/ch03-02-data-types.html)`.checked_*`、`.wrapping_*`、`.saturating_*`、`.overflowing_*` 与浮点 `.total_cmp`）、递归不可变盒装类型 `Frozen[T: @value]`（8 字节非空 ARC 指针，`Option[Frozen[T]]` 零额外字宽，用于构建不可变 AST、表达式树等递归值类型，计入创建点 `context.budget` 且生命周期独立于局部 `ArenaMgr`）、`String`、`Bytes`、`Option[T]`（`Some` / `None`）、`Result[T, E]`（支持 E1 \| E2 无序幂等错误联合，取消 E\!T 语法糖）、`Vec[T]`、`Map[K, V]`。
+* **值与容器基础**：基础标量（支持 [Rust 风格显式溢出控制方法族](https://doc.rust-lang.org/book/ch03-02-data-types.html)`.checked_*`、`.wrapping_*`、`.saturating_*`、`.overflowing_*` 与浮点 `.total_cmp`）、`String`、`Bytes`、`Option[T]`（`Some` / `None`）、`Result[T, E]`（支持 `E1 | E2` 无序幂等错误联合，取消 `E!T` 语法糖）、`Vec[T]`、`Map[K, V]`。长 `String` / `Bytes` 与边界 `AnyError` 共享内部不可变引用计数（RC）缓冲；**公开 `Frozen[T]` / `Arc[T]` 延后至后 v0.1**。
 * **核心契约 Trait**：`Eq`、`Ord`（返回 `Ordering`）、`Hash`（向抽象 `Hasher` 喂入字节，解耦具体哈希算法与随机种子）、`Display`（人类可读文本）、`Debug`（诊断结构化输出）、`CopyFrom`（跨 `MemManager` 独立深拷贝门控，见主规范附录 A.9）、三层显式转换契约 `@pure trait From[T]`（自动提供 `.into[U]()`）与可失败窄化/解析契约 `trait TryFrom[T]`（`type Err; fn try_from(v: T) Result[Self, Self.Err]`），以及 `std.ops` 封闭标准运算符 Trait 家族（`Add`/`Sub`/`Mul`/`Div`/`Rem`/`Neg`、`BitAnd`/`BitOr`/`BitXor`/`Not`/`Shl`/`Shr`、`Index[Idx]`/`IndexMut[Idx]`，明确不提供隐式 `Deref` 强制解引用链），及 `MemManager` / `TaskManager` / `ErrorManager`。
 * **通用基础错误**：`AllocErr`、`CancelErr`、`TimeoutErr` 与边界收敛容器 `AnyError`（保留错误码链、源位置与结构化上下文字段，有效期受所属 `MemManager` 约束）。
 * **`std.meta` 结构化反射**：提供仅在 `comptime` 求值期可用的类型内省接口（`meta.type_name[T]()`、`meta.fields[T]()`、`meta.variants[T]()`、`meta.Builder[T]`）。`Builder[T]` 在运行时逐字段解码构造复合对象时维护已完成字段位图，一旦中途遭遇 `try` 错误早退、任务取消或受控 `trap`，自动逆序清理已初始化的句柄或受管成员，绝不暴露未初始化内存。
@@ -210,20 +210,20 @@ pub enum IoErr {
 
 pub trait Reader {
     // 借用调用方切片写入；返回 Ok(0) 明确代表正常流结束（EOF），仅当 buf.len == 0 时例外。
-    @may_suspend fn read(mut self, buf: []mut u8) Result[usize, IoErr | CancelErr]
+    fn read(mut self, buf: []mut u8) -> Result[usize, IoErr | CancelErr]
 
-    @may_suspend fn read_exact(mut self, buf: []mut u8) Result[void, TransferErr] { ... }
+    fn read_exact(mut self, buf: []mut u8) -> Result[void, TransferErr] { ... }
 }
 
 pub trait Writer {
-    @may_suspend fn write(mut self, buf: []u8) Result[usize, IoErr | CancelErr]
-    @may_suspend fn write_all(mut self, buf: []u8) Result[void, TransferErr] { ... }
-    @may_suspend fn flush(mut self) Result[void, IoErr | CancelErr] { return Ok(()) }
+    fn write(mut self, buf: []u8) -> Result[usize, IoErr | CancelErr]
+    fn write_all(mut self, buf: []u8) -> Result[void, TransferErr] { ... }
+    fn flush(mut self) -> Result[void, IoErr | CancelErr] { return Ok(()) }
 }
 
 pub trait Closer {
     // 借用式且必须幂等：重复调用 close 返回 Ok(())，完美适配块级 defer 与 Option 置 None
-    @may_suspend fn close(mut self) Result[void, IoErr]
+    fn close(mut self) -> Result[void, IoErr]
 }
 ```
 
@@ -242,19 +242,19 @@ pub trait Closer {
 
 ```
 pub trait Fs {
-    @may_suspend fn open(self, path: PathView, opts: OpenOptions) Result[File, IoErr]
-    @may_suspend fn open_dir(self, path: PathView) Result[Dir, IoErr]
-    @may_suspend fn metadata(self, path: PathView) Result[Metadata, IoErr]
-    @may_suspend fn symlink_metadata(self, path: PathView) Result[Metadata, IoErr]
-    @may_suspend fn read_dir(self, path: PathView) Result[ReadDir, IoErr]
-    @may_suspend fn create_dir(self, path: PathView) Result[void, IoErr]
-    @may_suspend fn create_dir_all(self, path: PathView) Result[void, IoErr]
-    @may_suspend fn remove_file(self, path: PathView) Result[void, IoErr]
-    @may_suspend fn remove_dir(self, path: PathView) Result[void, IoErr]
-    @may_suspend fn remove_dir_all(self, path: PathView) Result[void, IoErr]
-    @may_suspend fn rename(self, from: PathView, to: PathView) Result[void, IoErr]
-    @may_suspend fn sync_dir(self, path: PathView) Result[void, IoErr]
-    fn read_only(self) Result[Dir, IoErr]
+    fn open(self, path: PathView, opts: OpenOptions) -> Result[File, IoErr]
+    fn open_dir(self, path: PathView) -> Result[Dir, IoErr]
+    fn metadata(self, path: PathView) -> Result[Metadata, IoErr]
+    fn symlink_metadata(self, path: PathView) -> Result[Metadata, IoErr]
+    fn read_dir(self, path: PathView) -> Result[ReadDir, IoErr]
+    fn create_dir(self, path: PathView) -> Result[void, IoErr]
+    fn create_dir_all(self, path: PathView) -> Result[void, IoErr]
+    fn remove_file(self, path: PathView) -> Result[void, IoErr]
+    fn remove_dir(self, path: PathView) -> Result[void, IoErr]
+    fn remove_dir_all(self, path: PathView) -> Result[void, IoErr]
+    fn rename(self, from: PathView, to: PathView) -> Result[void, IoErr]
+    fn sync_dir(self, path: PathView) -> Result[void, IoErr]
+    @no_suspend fn read_only(self) -> Result[Dir, IoErr]
 }
 ```
 
@@ -361,8 +361,8 @@ pub trait Fs {
 ### 7.1 `std.net`、`std.net.dns` 与 `std.net.tls`
 
 * **纯值网络原语**：`enum IpAddr`（`IpAddr.V4([4]u8)` / `IpAddr.V6([16]u8, zone_id: u32)`）、`AddrPort`、`IpPrefix`（CIDR 子网匹配 `@pure @no_alloc`），对标 [Go `net/netip`](https://pkg.go.dev/net/netip)。
-* **独立 context.net 能力槽位（关联 GitHub Issue [\#31](https://github.com/jihuayu/keel/issues/31)）**：对称于 `context.fs`，将对象安全的 `Net` Trait（包含 `@may_suspend` 的 `tcp_connect` / `tcp_listen` / `udp_bind` / `resolve`）作为独立槽位挂入 `DomainScope`，精确对应 `keel.mod` 的 `net` 权限（生产注入委托 `context.io` 的 `OsNet`，`SimDomain` 注入 `SimNet`，`TestDomain` 默认注入拒绝外连的 `DeniedNet`），并享受编译器通用 Context 去虚化与内联优化 Pass。
-* **套接字与平台异步引擎解耦及全双工 TcpStream 拆分**：`TcpListener` / `TcpStream`（遵循 [RFC 9293](https://www.rfc-editor.org/rfc/rfc9293.html)）、`UdpSocket`（遵循 [RFC 768](https://www.rfc-editor.org/rfc/rfc768.html)）与 `UnixStream` 统一调用 `context.io` 槽位。为了在 MVS 独占借用规则下支持全双工并发读写，`TcpStream` 提供栈借用拆分 `stream.split(mut self) (TcpReadHalf, TcpWriteHalf)`（返回两个 `@view` 结构体，仅在结构化作用域内有效且跨挂起保活规则见主规范 §5.1）与所有权拆分 `into_split(move self) (OwnedReadHalf, OwnedWriteHalf)`（通过内部原子引用计数管理 fd 的释放），并显式提供半关闭方法 `shutdown_write(mut self)`。Linux 生产环境默认自适应 `io_uring` 或 `epoll`，macOS 采用 `kqueue`，Windows 采用 `IOCP`；业务代码保持直观同步写法。
+* **独立 context.net 能力槽位（关联 GitHub Issue [\#31](https://github.com/jihuayu/keel/issues/31)）**：对称于 `context.fs`，将对象安全的 `Net` Trait（`tcp_connect` / `tcp_listen` / `udp_bind` / `resolve` 默认允许挂起，`.bmeta` 自动推导 `may_suspend: true`）作为独立槽位挂入 `DomainScope`，精确对应 `keel.mod` 的 `net` 权限（生产注入委托 `context.io` 的 `OsNet`，`SimDomain` 注入 `SimNet`，`TestDomain` 默认注入拒绝外连的 `DeniedNet`），并享受编译器通用 Context 去虚化与内联优化 Pass。
+* **套接字与平台异步引擎解耦及全双工 TcpStream 拆分**：`TcpListener` / `TcpStream`（遵循 [RFC 9293](https://www.rfc-editor.org/rfc/rfc9293.html)）、`UdpSocket`（遵循 [RFC 768](https://www.rfc-editor.org/rfc/rfc768.html)）与 `UnixStream` 统一调用 `context.io` 槽位。为了在 MVS 独占借用规则下支持全双工并发读写，`TcpStream` 提供栈借用拆分 `stream.split(mut self) -> (TcpReadHalf, TcpWriteHalf)`（返回两个 `@view` 结构体，仅在结构化作用域内有效且跨挂起保活规则见主规范 §5.1）与所有权拆分 `into_split(move self) -> (OwnedReadHalf, OwnedWriteHalf)`（通过内部原子引用计数管理 fd 的释放），并显式提供半关闭方法 `shutdown_write(mut self)`。Linux 生产环境默认自适应 `io_uring` 或 `epoll`，macOS 采用 `kqueue`，Windows 采用 `IOCP`；业务代码保持直观同步写法。
 * **纯 Keel 异步 DNS 与 TLS 1.3**：
   * `std.net.dns` 默认提供纯 Keel UDP/TCP DNS 解析器（解析 `/etc/resolv.conf` 与 `/etc/hosts`，支持 Happy Eyeballs 双栈并发拨号与 `context.deadline` 即时取消），彻底避免调用 C 库 `getaddrinfo` 占满系统线程或逃逸出 `SimRuntime`。
   * `std.net.tls` 原生实现 [TLS 1.3（RFC 8446）](https://www.rfc-editor.org/info/rfc8446/) 及安全子集 TLS 1.2，支持 ALPN 协议协商、mTLS 客户端证书验证、Session Ticket 轮换与无锁原子证书热更新。
