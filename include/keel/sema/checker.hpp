@@ -22,6 +22,12 @@ struct MonoFnInstance {
 
 enum class NewPlacement : uint8_t { ContextMem, DirectTarget };
 
+struct ExternalFnEffect {
+    bool is_pure = false;
+    bool is_no_alloc = false;
+    bool is_may_suspend = false;
+};
+
 struct SemaResult {
     TypePool types;
     SymbolTable symbols;
@@ -29,6 +35,7 @@ struct SemaResult {
     std::unordered_map<uint32_t, std::string> resolved_calls;
     std::unordered_map<uint32_t, SemTypeId> context_get_types;
     std::unordered_map<uint32_t, NewPlacement> new_placements;
+    std::unordered_map<uint32_t, std::vector<std::string>> with_expanded_slots;
     std::vector<SemTypeId> mono_structs;
     std::vector<MonoFnInstance> mono_fns;
     std::unordered_map<std::string, std::unordered_map<uint32_t, SemTypeId>> mono_expr_types;
@@ -64,6 +71,10 @@ class Checker {
 public:
     Checker(const AstContext& ast, DiagEngine& diag) : ast_(ast), diag_(diag) {}
 
+    void register_external_effect(const std::string& fn_name, ExternalFnEffect eff) {
+        external_effects_[fn_name] = eff;
+    }
+
     [[nodiscard]] SemaResult check(const FileAst& file);
 
 private:
@@ -89,6 +100,7 @@ private:
     std::unordered_map<std::string, std::unordered_map<std::string, const FnDecl*>> impl_methods_;
     std::unordered_map<std::string, std::unordered_set<std::string>> trait_impls_;
     std::unordered_map<std::string, std::string> trait_defining_pkg_;
+    std::unordered_map<std::string, ExternalFnEffect> external_effects_;
     std::unordered_map<std::string, SemTypeId> mono_struct_cache_;
     std::unordered_map<std::string, size_t> mono_fn_cache_;
     // Map mangled struct name -> (template name, concrete type args) for generic impl method instantiation

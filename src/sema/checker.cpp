@@ -1012,6 +1012,16 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                                 "` from non-suspending function `" + current_fn_name_ + "`",
                                             "annotate `" + current_fn_name_ + "` with `@may_suspend`");
                             }
+                            if (auto ext = external_effects_.find(name); ext != external_effects_.end()) {
+                                if (ext->second.is_may_suspend && !in_may_suspend_fn_) {
+                                    diag_.error("E0220", node.span,
+                                                "cannot call cross-package `@may_suspend` function `" + name + "` from non-suspending function");
+                                }
+                                if (!ext->second.is_no_alloc && in_no_alloc_fn_) {
+                                    diag_.error("E0219", node.span,
+                                                "`@no_alloc` function cannot call allocating cross-package function `" + name + "`");
+                                }
+                            }
                             if (!fn->is_builtin && !fn->is_pub && !fn->defining_pkg.empty() &&
                                 !current_pkg_.empty() && fn->defining_pkg != current_pkg_) {
                                 diag_.error("E0211", node.span,
@@ -1177,7 +1187,18 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         diag_.error("E0221", node.span,
                                     "DomainScope slot `" + b.name + "` can only be bound at domain root (`main` / `test`)");
                     }
-                    (void)check_expr(b.value);
+                    SemTypeId bty = check_expr(b.value);
+                    if (b.name.empty() && bty < res_.types.size()) {
+                        SemTypeId inner = res_.types.is_heap_ref(bty)
+                                              ? std::get<HeapRefSem>(res_.types.get(bty).kind).inner
+                                              : bty;
+                        if (auto* st = std::get_if<StructTypeSem>(&res_.types.get(inner).kind)) {
+                            auto& slots = res_.with_expanded_slots[id.index];
+                            if (trait_impls_["MemManager"].contains(st->name)) slots.push_back("mem");
+                            if (trait_impls_["TaskManager"].contains(st->name)) slots.push_back("task");
+                            if (trait_impls_["ErrorManager"].contains(st->name)) slots.push_back("err");
+                        }
+                    }
                 }
                 SemTypeId bt = check_expr(e.body, expected);
                 res_.symbols.pop_scope();
