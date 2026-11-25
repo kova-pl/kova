@@ -1,3 +1,4 @@
+#include "keel/build/resolver.hpp"
 #include "keel/driver/driver.hpp"
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/common/diag.hpp"
@@ -747,6 +748,37 @@ void test_keelc_test_runner() {
     check(keel::driver::execute(opts) == 0, "keelc test discovers, compiles, and runs test blocks");
 }
 
+
+void test_minver_resolver_and_v1_v2_coexistence() {
+    keel::build::MinVerResolver r;
+    keel::build::SemVer v120, v142, v201;
+    check(keel::build::SemVer::parse("1.2.0", v120) &&
+          keel::build::SemVer::parse("1.4.2", v142) &&
+          keel::build::SemVer::parse("2.0.1", v201), "SemVer parse");
+
+    // Two dependents require pg_wire 1.2.0 and 1.4.2 -> MinVer picks 1.4.2
+    // Another dependent requires pg_wire 2.0.1 -> coexists side-by-side as pg_wire_v2!
+    r.add_requirement({"app", "pg_v1", "pg_wire", 0x1111, v120, {{"tls", "false", true}, {"pool", "8", false}}});
+    r.add_requirement({"auth", "pg_wire", "pg_wire", 0x1111, v142, {{"tls", "true", true}, {"pool", "8", false}}});
+    r.add_requirement({"app", "pg_v2", "pg_wire", 0x1111, v201, {{"pool", "32", false}}});
+
+    keel::build::ResolutionGraph g;
+    std::string err;
+    check(r.resolve(g, err), "MinVer resolves v1 + v2 coexistence cleanly");
+    check(g.packages.size() == 2, "v1 and v2 coexist as 2 distinct nodes");
+    check(g.packages[0].selected_version == v142, "MinVer selects max lower bound 1.4.2 in v1 family");
+    check(g.packages[0].resolved_options["tls"] == "true", "@additive bool option merges to true");
+    check(g.alias_map["app::pg_v1"] == "pg_wire_v1" && g.alias_map["app::pg_v2"] == "pg_wire_v2",
+          "cross-major aliases map cleanly without source import rewrites");
+
+    // Non-additive option conflict must fail with diagnostic
+    keel::build::MinVerResolver bad;
+    bad.add_requirement({"a", "pg", "pg_wire", 0x1111, v120, {{"backend", "epoll", false}}});
+    bad.add_requirement({"b", "pg", "pg_wire", 0x1111, v142, {{"backend", "io_uring", false}}});
+    check(!bad.resolve(g, err) && err.find("non-additive option conflict") != std::string::npos,
+          "non-additive diamond option conflict rejected");
+}
+
 int main() {
     test_issue3_scalars_and_canonical_error_unions();
     test_issue4_visibility_and_bmeta();
@@ -769,6 +801,7 @@ int main() {
     test_dyn_trait_vtable_dispatch();
     test_ffi_extern_c_and_unsafe();
     test_keelc_test_runner();
+    test_minver_resolver_and_v1_v2_coexistence();
     if (g_failed == 0) {
         std::cout << "All keelc static LLVM 23 + embedded LLD pipeline tests passed!\n";
         return 0;

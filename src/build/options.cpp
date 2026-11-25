@@ -1,3 +1,4 @@
+#include "keel/build/resolver.hpp"
 #include "keel/build/options.hpp"
 
 #include <cstdlib>
@@ -101,6 +102,85 @@ bool validate_links_native_unique(const std::vector<Manifest>& closure, std::str
             return false;
         }
         owner[m.links_native] = m.name;
+    }
+    return true;
+}
+
+
+bool SemVer::parse(const std::string& raw, SemVer& out) {
+    size_t p1 = raw.find('.');
+    if (p1 == std::string::npos) return false;
+    size_t p2 = raw.find('.', p1 + 1);
+    if (p2 == std::string::npos) return false;
+    try {
+        out.major = static_cast<uint32_t>(std::stoul(raw.substr(0, p1)));
+        out.minor = static_cast<uint32_t>(std::stoul(raw.substr(p1 + 1, p2 - p1 - 1)));
+        out.patch = static_cast<uint32_t>(std::stoul(raw.substr(p2 + 1)));
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+std::string SemVer::str() const {
+    return std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch);
+}
+
+bool MinVerResolver::resolve(ResolutionGraph& out, std::string& err) const {
+    out = ResolutionGraph{};
+    std::unordered_map<std::string, size_t> node_idx;
+    std::unordered_map<std::string, std::string> opt_source;
+
+    for (const auto& req : reqs_) {
+        std::string fam = req.min_version.compat_family();
+        std::ostringstream key_ss;
+        key_ss << req.name << "@" << fam << "#" << std::hex << req.fingerprint;
+        std::string node_key = key_ss.str();
+
+        size_t idx = 0;
+        if (auto it = node_idx.find(node_key); it == node_idx.end()) {
+            idx = out.packages.size();
+            node_idx[node_key] = idx;
+            ResolvedPackage rp;
+            rp.name = req.name;
+            rp.fingerprint = req.fingerprint;
+            rp.compat_family = fam;
+            rp.selected_version = req.min_version;
+            rp.mangled_id = req.name + "_v" + fam;
+            if (auto ov = overrides_.find(req.name); ov != overrides_.end()) {
+                rp.local_override_path = ov->second;
+            }
+            out.packages.push_back(std::move(rp));
+        } else {
+            idx = it->second;
+            // MinVer: select maximum of declared lower bounds within same compat family
+            if (out.packages[idx].selected_version < req.min_version) {
+                out.packages[idx].selected_version = req.min_version;
+            }
+        }
+
+        // Typed package options arbitration (@additive union vs non-additive conflict error)
+        auto& pkg = out.packages[idx];
+        for (const auto& opt : req.options) {
+            std::string opt_key = node_key + "::" + opt.key;
+            auto cur = pkg.resolved_options.find(opt.key);
+            if (cur == pkg.resolved_options.end()) {
+                pkg.resolved_options[opt.key] = opt.value;
+                opt_source[opt_key] = req.requester;
+            } else if (cur->second != opt.value) {
+                if (opt.is_additive && (opt.value == "true" || cur->second == "true")) {
+                    cur->second = "true";  // Idempotent union for @additive bool options
+                } else {
+                    err = "non-additive option conflict on `" + req.name + "@" + fam + "." + opt.key +
+                          "`: `" + opt_source[opt_key] + "` requested `" + cur->second +
+                          "` vs `" + req.requester + "` requested `" + opt.value + "`";
+                    return false;
+                }
+            }
+        }
+
+        std::string alias = req.local_alias.empty() ? req.name : req.local_alias;
+        out.alias_map[req.requester + "::" + alias] = pkg.mangled_id;
     }
     return true;
 }
