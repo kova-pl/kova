@@ -123,27 +123,27 @@ std::vector<Annotation> Parser::parse_annotations() {
             break;
         }
         if (match(TokenKind::LParen)) {
-            int depth = 1;
-            std::string arg;
-            while (!at_end() && depth > 0) {
-                if (at(TokenKind::LParen)) {
-                    ++depth;
-                    arg += text_of(advance());
-                } else if (at(TokenKind::RParen)) {
-                    --depth;
-                    if (depth == 0) {
-                        advance();
-                        if (!arg.empty()) a.args.push_back(std::move(arg));
-                        break;
-                    }
-                    arg += text_of(advance());
-                } else if (depth == 1 && match(TokenKind::Comma)) {
-                    a.args.push_back(std::move(arg));
-                    arg.clear();
-                } else {
-                    if (!arg.empty()) arg += ' ';
-                    arg += text_of(advance());
+            skip_semis();
+            while (!at_end() && !at(TokenKind::RParen)) {
+                const auto arg_start = cur().offset;
+                std::string name;
+                if (at(TokenKind::Ident) && (peek(1).kind == TokenKind::Colon || peek(1).kind == TokenKind::Eq)) {
+                    name = text_of(advance());
+                    advance();
                 }
+                const auto errors = diag_.error_count();
+                const auto value = parse_expr(0, true);
+                if (diag_.error_count() != errors) {
+                    diag_.error("E0803", {arg_start, cur().offset - arg_start}, "invalid annotation argument");
+                }
+                a.arguments.push_back({std::move(name), value});
+                a.args.emplace_back(src_.slice({arg_start, cur().offset - arg_start}));
+                skip_semis();
+                if (!match(TokenKind::Comma)) break;
+                skip_semis();
+            }
+            if (!match(TokenKind::RParen)) {
+                diag_.error("E0803", cur().span(), "expected `)` after annotation arguments");
             }
         }
         a.span = Span{start, cur().offset - start};
@@ -200,6 +200,26 @@ FileAst Parser::parse_file() {
         }
     }
 
+    if (at(TokenKind::At)) {
+        const auto start = pos_;
+        // Look ahead across complete annotations before deciding who owns them.
+        do {
+            advance();  // @
+            if (!at_end()) advance();  // name
+            if (match(TokenKind::LParen)) {
+                unsigned depth = 1;
+                while (depth && !at_end()) {
+                    if (match(TokenKind::LParen)) ++depth;
+                    else if (match(TokenKind::RParen)) --depth;
+                    else advance();
+                }
+            }
+            skip_semis();
+        } while (at(TokenKind::At));
+        const bool annotates_package = at(TokenKind::KwPackage);
+        pos_ = start;
+        if (annotates_package) file.package_annotations = parse_annotations();
+    }
     if (match(TokenKind::KwPackage)) {
         file.package_path = parse_path();
         skip_semis();
@@ -355,6 +375,7 @@ DeclId Parser::parse_struct(bool is_pub, std::vector<Annotation> annos, uint32_t
             }
             expect(TokenKind::Colon, "`:`");
             f.type = parse_type();
+            if (match(TokenKind::Eq)) f.default_value = parse_expr(0, true);
             f.span = Span{fstart, cur().offset - fstart};
             s.fields.push_back(std::move(f));
             match(TokenKind::Comma);
@@ -382,6 +403,7 @@ DeclId Parser::parse_enum(bool is_pub, std::vector<Annotation> annos, uint32_t s
         while (!at_end() && !at(TokenKind::RBrace)) {
             const uint32_t vstart = cur().offset;
             EnumVariant v;
+            v.annotations = parse_annotations();
             if (at(TokenKind::Ident)) {
                 v.name = std::string(text_of(advance()));
             } else {
@@ -401,6 +423,7 @@ DeclId Parser::parse_enum(bool is_pub, std::vector<Annotation> annos, uint32_t s
                 while (!at_end() && !at(TokenKind::RBrace)) {
                     const uint32_t fstart = cur().offset;
                     FieldDecl f;
+                    f.annotations = parse_annotations();
                     if (at(TokenKind::Ident)) f.name = std::string(text_of(advance()));
                     expect(TokenKind::Colon, "`:`");
                     f.type = parse_type();
@@ -716,7 +739,8 @@ ExprId Parser::parse_block() {
             skip_semis();
             // If last item before '}' is an expression without explicit/ASI semi, treat as tail expr.
             if (!has_semi && at(TokenKind::RBrace)) {
-                if (auto* es = std::get_if<ExprStmt>(&ctx_.stmts.get(st.index).kind)) {
+                if (auto* es = std::get_if<ExprStmt>(&ctx_.stmts.get(st.index).kind);
+                    es && ctx_.stmts.get(st.index).annotations.empty()) {
                     blk.tail = es->expr;
                     break;
                 }
@@ -733,6 +757,12 @@ ExprId Parser::parse_block() {
 }
 
 StmtId Parser::parse_stmt() {
+    if (at(TokenKind::At)) {
+        auto annotations = parse_annotations();
+        auto stmt = parse_stmt();
+        if (stmt.valid()) ctx_.stmts.get(stmt.index).annotations = std::move(annotations);
+        return stmt;
+    }
     switch (cur().kind) {
         case TokenKind::KwLet: return parse_let_stmt();
         case TokenKind::KwReturn: return parse_return_stmt();
@@ -1019,7 +1049,12 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
         case TokenKind::Dot: {
             advance();
             const auto name = std::string(text_of(cur()));
-            expect(TokenKind::Ident, "a variant name after `.`");
+            switch (cur().kind) {
+                case TokenKind::KwStruct: case TokenKind::KwEnum: case TokenKind::KwFn:
+                case TokenKind::KwImpl: case TokenKind::KwTrait: case TokenKind::KwReturn:
+                case TokenKind::KwPackage: advance(); break;
+                default: expect(TokenKind::Ident, "a variant name after `.`"); break;
+            }
             return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, InferredVariantExpr{name}});
         }
         case TokenKind::Minus:

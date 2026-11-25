@@ -21,10 +21,16 @@ using ExprId = Handle<ExprTag>;
 using StmtId = Handle<StmtTag>;
 using DeclId = Handle<DeclTag>;
 
+struct AnnotationArgument {
+    std::string name;
+    ExprId value{};
+};
+
 struct Annotation {
     Span span{};
     std::string name;
     std::vector<std::string> args;
+    std::vector<AnnotationArgument> arguments{};
 };
 
 struct TypeParam {
@@ -257,6 +263,7 @@ struct StmtNode {
         LetStmt, AssignStmt, ReturnStmt, DeferStmt,
         WhileStmt, ForStmt, BreakStmt, ContinueStmt, ExprStmt>
         kind;
+    std::vector<Annotation> annotations{};
 };
 
 // ---------------- Declarations ----------------
@@ -266,6 +273,7 @@ struct FieldDecl {
     std::vector<Annotation> annotations;
     std::string name;
     TypeId type{};
+    ExprId default_value{};
 };
 
 struct StructDecl {
@@ -281,6 +289,7 @@ struct EnumVariant {
     std::string name;
     std::vector<TypeId> tuple_fields;
     std::vector<FieldDecl> struct_fields;
+    std::vector<Annotation> annotations;
 };
 
 struct EnumDecl {
@@ -383,6 +392,7 @@ struct FileAst {
     std::vector<std::string> package_path;
     std::vector<ImportDecl> imports;
     std::vector<DeclId> decls;
+    std::vector<Annotation> package_annotations;
 };
 
 void dump_ast(const AstContext& ctx, const FileAst& file, std::ostream& out);

@@ -413,11 +413,37 @@ void test_issue7_comptime_and_annotations() {
 
     bool e230 = false, e231 = false;
     for (const auto& d : diag.diagnostics()) {
-        if (d.code == "E0230") e230 = true;
-        if (d.code == "E0231") e231 = true;
+        if (d.code == "E0809") e230 = true;
+        if (d.code == "E0800") e231 = true;
     }
-    check(e230, "expected E0230 for unenabled @preview feature");
-    check(e231, "expected E0231 for unknown annotation");
+    check(e230, "expected E0809 for unenabled @preview feature");
+    check(e231, "expected E0800 for unknown annotation");
+
+    check(file.decls.size() == 6, "@cfg prunes inactive declarations before registration");
+
+    for (const auto& [source, expected] : std::vector<std::pair<std::string, std::string>>{
+             {"@inline struct S {}", "E0801"},
+             {"@cold @hot fn f() {}", "E0802"},
+             {"@annotation(targets: [.fn]) struct Tag { count: i64 } @Tag(count: false) fn f() {}", "E0803"},
+             {"@annotation(targets: [.fn]) @unique struct Tag {}", "E0804"},
+             {"@allow(must_use, reason: \" \") fn f() {}", "E0805"},
+             {"@forbid(must_use) fn f() { @allow(must_use, reason: \"why\") return }", "E0806"},
+             {"@deny(E0711) fn f() {}", "E0807"},
+             {"@forbid(unknown) fn f() {}", "E0808"},
+             {"@repr(.u8) struct S {}", "E0815"},
+             {"@align(3) struct S {}", "E0816"},
+             {"@export(abi: .cpp) fn f() {}", "E0817"},
+             {"@derive(Unregistered) struct S {}", "E0827"},
+         }) {
+        keel::SourceFile fixture("annotation.keel", source);
+        keel::DiagEngine issues;
+        keel::AstContext context;
+        auto tokens = keel::Lexer(fixture, issues).tokenize();
+        auto module = keel::Parser(fixture, tokens, context, issues).parse_file();
+        keel::comptime::ComptimeEngine(context, issues, cfg).run_annotation_pipeline(module);
+        check(std::ranges::any_of(issues.diagnostics(), [&](const auto& d) { return d.code == expected; }),
+              ("expected " + expected + " for " + source).c_str());
+    }
 
     auto fields = ct.meta_fields(file, "UserRow");
     check(fields.size() == 2 && fields[0] == "id" && fields[1] == "name", "meta.fields reflection should return field names");

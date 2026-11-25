@@ -1,79 +1,12 @@
 #include "keel/comptime/eval.hpp"
+#include "annotation_pipeline.hpp"
 
 #include <cstdlib>
 #include <limits>
 
 namespace keel::comptime {
-namespace {
-
-bool is_builtin_annotation(const std::string& name) {
-    static const std::unordered_set<std::string> kBuiltins = {
-        "value", "view", "pure", "no_alloc", "may_suspend", "mgr_policy", "mgr_accepts",
-        "context_value", "cfg", "preview", "must_use", "deprecated", "allow",
-        "test", "doctest", "derive", "repr", "no_mangle", "json", "orm"
-    };
-    return kBuiltins.contains(name);
-}
-
-const std::vector<Annotation>* get_annotations(const DeclNode& d) {
-    return std::visit([](const auto& v) -> const std::vector<Annotation>* { return &v.annotations; }, d.kind);
-}
-
-}  // namespace
-
 void ComptimeEngine::run_annotation_pipeline(FileAst& file) {
-    std::vector<DeclId> kept;
-    kept.reserve(file.decls.size());
-
-    for (auto did : file.decls) {
-        const auto& d = ast_.decls.get(did.index);
-        const auto* annos = get_annotations(d);
-        if (!annos) {
-            kept.push_back(did);
-            continue;
-        }
-
-        // Stage 1: @cfg(...) pruning
-        bool cfg_match = true;
-        for (const auto& a : *annos) {
-            if (a.name == "cfg" && !a.args.empty()) {
-                const std::string& arg = a.args[0];
-                if (arg.find("target_os") != std::string::npos &&
-                    arg.find("\"" + cfg_.target_os + "\"") == std::string::npos) {
-                    cfg_match = false;
-                }
-                if (arg.find("target_arch") != std::string::npos &&
-                    arg.find("\"" + cfg_.target_arch + "\"") == std::string::npos) {
-                    cfg_match = false;
-                }
-            }
-        }
-        if (!cfg_match) continue;
-
-        // Stage 2: @preview(...) gate check
-        for (const auto& a : *annos) {
-            if (a.name == "preview" && !a.args.empty()) {
-                std::string feat = a.args[0];
-                if (feat.size() >= 2 && feat.front() == '"' && feat.back() == '"') {
-                    feat = feat.substr(1, feat.size() - 2);
-                }
-                if (!cfg_.enabled_previews.contains(feat)) {
-                    diag_.error("E0230", a.span,
-                                "preview feature `" + feat + "` is not enabled in keel.mod");
-                }
-            }
-        }
-
-        // Stage 3: Built-in annotation registry validation
-        for (const auto& a : *annos) {
-            if (!is_builtin_annotation(a.name)) {
-                diag_.error("E0231", a.span, "unknown compile-time annotation `@" + a.name + "`");
-            }
-        }
-
-        kept.push_back(did);
-    }
-    file.decls = std::move(kept);
+    AnnotationPipeline(ast_, diag_, cfg_).run(file);
 }
 
 std::vector<std::string> ComptimeEngine::meta_fields(const FileAst& file, const std::string& struct_name) const {

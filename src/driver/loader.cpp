@@ -101,6 +101,7 @@ bool ModuleLoader::load_file(const std::string& path, LoadedProgram& out) {
 
     if (visiting_.size() == 1) {
         out.merged_file.package_path = parsed.package_path;
+        out.merged_file.package_annotations = std::move(parsed.package_annotations);
     }
 
     // Recursively load imported modules before appending current file's decls (topological order)

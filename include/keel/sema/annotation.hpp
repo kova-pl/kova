@@ -1,0 +1,102 @@
+#pragma once
+
+#include "keel/frontend/ast.hpp"
+
+#include <algorithm>
+#include <optional>
+#include <string_view>
+
+namespace keel::sema {
+
+enum class AnnotationTier { Gate, Layout, Hint, Policy, Recipe };
+enum AnnotationTarget : unsigned {
+    StructTarget = 1 << 0, EnumTarget = 1 << 1, FieldTarget = 1 << 2,
+    VariantTarget = 1 << 3, FunctionTarget = 1 << 4, ImplTarget = 1 << 5,
+    TraitTarget = 1 << 6, StatementTarget = 1 << 7, ReturnTarget = 1 << 8,
+    PackageTarget = 1 << 9, OtherDeclTarget = 1 << 10,
+};
+
+struct AnnotationSpec {
+    std::string_view name;
+    AnnotationTier tier;
+    unsigned targets;
+    bool repeatable = false;
+    std::string_view conflict_group{};
+};
+
+inline constexpr unsigned DeclarationTargets = StructTarget | EnumTarget | FunctionTarget |
+    ImplTarget | TraitTarget | OtherDeclTarget;
+inline constexpr unsigned PolicyTargets = DeclarationTargets | PackageTarget | StatementTarget | ReturnTarget;
+
+inline constexpr AnnotationSpec annotation_registry[] = {
+    {"cfg", AnnotationTier::Gate, DeclarationTargets | FieldTarget | VariantTarget | PackageTarget, true},
+    {"preview", AnnotationTier::Gate, DeclarationTargets | FieldTarget | VariantTarget | PackageTarget, true},
+    {"unique", AnnotationTier::Layout, StructTarget | EnumTarget},
+    {"view", AnnotationTier::Layout, StructTarget},
+    {"repr", AnnotationTier::Layout, StructTarget | EnumTarget},
+    {"align", AnnotationTier::Layout, StructTarget | EnumTarget | FieldTarget},
+    {"export", AnnotationTier::Layout, FunctionTarget},
+    {"inline", AnnotationTier::Hint, FunctionTarget},
+    {"cold", AnnotationTier::Hint, FunctionTarget, false, "temperature"},
+    {"hot", AnnotationTier::Hint, FunctionTarget, false, "temperature"},
+    {"likely", AnnotationTier::Hint, 0},
+    {"unlikely", AnnotationTier::Hint, 0},
+    {"must_tail", AnnotationTier::Hint, ReturnTarget},
+    {"no_suspend", AnnotationTier::Hint, FunctionTarget},
+    {"no_alloc", AnnotationTier::Hint, FunctionTarget},
+    {"pure", AnnotationTier::Hint, FunctionTarget},
+    {"domain_entry", AnnotationTier::Hint, FunctionTarget},
+    {"must_use", AnnotationTier::Policy, FunctionTarget | StructTarget | EnumTarget},
+    {"deprecated", AnnotationTier::Policy, DeclarationTargets | FieldTarget | VariantTarget},
+    {"allow", AnnotationTier::Policy, PolicyTargets, true},
+    {"deny", AnnotationTier::Policy, PolicyTargets, true},
+    {"forbid", AnnotationTier::Policy, PolicyTargets, true},
+    {"annotation", AnnotationTier::Recipe, StructTarget},
+    {"validate", AnnotationTier::Recipe, FieldTarget},
+    {"invariant", AnnotationTier::Recipe, StructTarget, true},
+    {"error", AnnotationTier::Recipe, VariantTarget},
+    {"config", AnnotationTier::Recipe, StructTarget},
+    {"cli", AnnotationTier::Recipe, StructTarget},
+    {"arg", AnnotationTier::Recipe, FieldTarget},
+    {"derive", AnnotationTier::Recipe, StructTarget | EnumTarget, true},
+};
+
+inline const Annotation* find_annotation(const std::vector<Annotation>& annotations, std::string_view name) {
+    const auto found = std::ranges::find(annotations, name, &Annotation::name);
+    return found == annotations.end() ? nullptr : &*found;
+}
+
+inline const ExprNode* annotation_argument(const AstContext& ast, const Annotation& annotation,
+                                          std::string_view label = {}, size_t position = 0) {
+    for (const auto& argument : annotation.arguments) {
+        if (argument.name != label) continue;
+        if (!label.empty() || position == 0) return &ast.exprs.get(argument.value.index);
+        --position;
+    }
+    return nullptr;
+}
+
+inline std::string_view annotation_word(const ExprNode* argument) {
+    if (!argument) return {};
+    if (const auto* variant = std::get_if<InferredVariantExpr>(&argument->kind)) return variant->name;
+    if (const auto* ident = std::get_if<IdentExpr>(&argument->kind); ident && ident->path.size() == 1 &&
+        ident->type_args.empty()) return ident->path.front();
+    return {};
+}
+
+inline std::optional<std::string_view> annotation_string(const ExprNode* argument) {
+    if (!argument) return std::nullopt;
+    if (const auto* string = std::get_if<StringExpr>(&argument->kind); string && string->text.size() >= 2) {
+        return std::string_view(string->text).substr(1, string->text.size() - 2);
+    }
+    return std::nullopt;
+}
+
+inline std::string_view representation(const AstContext& ast, const std::vector<Annotation>& annotations) {
+    const auto* repr = find_annotation(annotations, "repr");
+    if (!repr) return {};
+    if (repr->arguments.empty() && repr->args.size() == 1) return repr->args.front();
+    return annotation_word(annotation_argument(ast, *repr));
+}
+
+}  // namespace keel::sema

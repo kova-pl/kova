@@ -240,24 +240,9 @@ int execute(const Options& opts) {
         return diag.has_errors() ? 1 : 0;
     }
 
-    // 1.5 Comptime 4-stage annotation pipeline (@cfg -> @preview -> builtin validation)
     {
-        std::vector<std::pair<DeclId, std::vector<Annotation>>> semantic_annotations;
-        const auto sema_annotation = [](const Annotation& a) {
-            return a.name == "unique" || a.name == "no_suspend" || a.name == "domain_entry";
-        };
-        for (const auto decl : prog.merged_file.decls) {
-            std::visit([&](auto& node) {
-                if (std::ranges::none_of(node.annotations, sema_annotation)) return;
-                semantic_annotations.emplace_back(decl, node.annotations);
-                std::erase_if(node.annotations, sema_annotation);
-            }, prog.ast.decls.get(decl.index).kind);
-        }
         comptime::ComptimeEngine ct(prog.ast, diag);
         ct.run_annotation_pipeline(prog.merged_file);
-        for (auto& [decl, annotations] : semantic_annotations) {
-            std::visit([&](auto& node) { node.annotations = std::move(annotations); }, prog.ast.decls.get(decl.index).kind);
-        }
         if (diag.has_errors()) {
             if (opts.json_diag) diag.emit_json(primary_src, std::cout);
             else diag.emit_human(primary_src, std::cerr);

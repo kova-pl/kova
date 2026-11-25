@@ -13,26 +13,36 @@
 namespace keel::comptime {
 
 struct ComptimeConfig {
+#if defined(__APPLE__)
+    std::string target_os = "macos";
+#elif defined(_WIN32)
+    std::string target_os = "windows";
+#else
     std::string target_os = "linux";
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    std::string target_arch = "aarch64";
+#else
     std::string target_arch = "x86_64";
+#endif
+    uint32_t pointer_width = sizeof(void*) * 8;
     std::unordered_set<std::string> enabled_previews;
-    uint64_t max_steps = 10000;
+    uint64_t max_steps = 1'000'000;
     uint32_t max_depth = 64;
 };
 
 using ComptimeValue = std::variant<std::monostate, int64_t, bool, std::string, std::vector<std::string>>;
 
-// Runs the 4-stage annotation pipeline (@cfg -> @preview -> builtin validation -> derive)
-// and evaluates bounded `comptime fn` declarations.
+// Prepares active annotations and evaluates bounded `comptime fn` declarations.
 class ComptimeEngine {
 public:
-    ComptimeEngine(const AstContext& ast, DiagEngine& diag, ComptimeConfig cfg = {})
+    ComptimeEngine(AstContext& ast, DiagEngine& diag, ComptimeConfig cfg = {})
         : ast_(ast), diag_(diag), cfg_(std::move(cfg)) {}
 
-    // Filters @cfg, checks @preview (E0230) and unknown annotations (E0231).
+    // Prunes inactive declarations, registers user schemas, and validates active annotations.
     void run_annotation_pipeline(FileAst& file);
 
-    // Evaluates a `comptime fn` with step budget (E0234), div-by-zero (E0232), and overflow (E0233) checks.
+    // Evaluates a `comptime fn` with resource and arithmetic checks.
     [[nodiscard]] ComptimeValue eval_fn(const FileAst& file, const std::string& fn_name,
                                         const std::vector<ComptimeValue>& args = {});
 
@@ -60,7 +70,7 @@ public:
                                                       std::string_view table_name, std::string& err) const;
 
 private:
-    const AstContext& ast_;
+    AstContext& ast_;
     DiagEngine& diag_;
     ComptimeConfig cfg_;
     uint64_t steps_ = 0;
