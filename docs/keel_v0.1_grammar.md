@@ -1,47 +1,47 @@
 # Keel v0.1 冻结文法规范（EBNF 与 C++ 前端解析契约）
 
-本文档定义 **Keel（龙骨）v0.1** 的完整词法、EBNF 语法、Pratt 运算符优先级表及消歧规则。文法专为 **现代 C++ Stage-0 宿主编译器（`keelc`）** 的单遍、零回溯、多文件并行解析设计。
+本文档定义 **Keel（龙骨）v0.1** 的完整词法、EBNF 语法、Pratt 运算符优先级表及消歧规则。文法专为 **现代 C++ Stage-0 宿主编译器（`keelc`）** 与 **Stage-1 纯 Keel 自举前端** 的单遍、零回溯、多文件并行解析设计。
 
 ## 1. 编译器友好设计硬约束
 
 1. **全前缀关键字引导（LL(1) 零回溯）**：所有顶层声明与语句均由唯一关键字或 `@` 注解起始，解析器仅需 1 个 Token 前瞻即可确定语法分支。
 
-2. **上下文无关解析（零符号表依赖）**：采用方括号泛型 `[T]` 与预导入 `Result[T, E]` / `Option[T]`（摒弃 `E!T` 前缀语法与 C++ 尖括号泛型），Parse 阶段完全不依赖类型或符号表，所有 `.keel` 源文件可 100% 并行词法与语法分析。
+2. **上下文无关解析（零符号表依赖）**：采用方括号泛型 `[T]`（含受限常量泛型 `[T, const N: usize]`）与预导入 `Result[T, E]` / `Option[T]`（摒弃 `E!T` 前缀语法与 C++ 尖括号泛型），Parse 阶段完全不依赖类型或符号表，所有 `.keel` 源文件可 100% 并行词法与语法分析。
 
-3. **统一 `@annotation` 前置位**：所有编译期修饰（`@value`、`@view`、`@pure`、`@no_alloc`、`@mgr_policy`、`@mgr_accepts`、`@context_value`、`@cfg`、`@preview`、`@must_use`、`@allow`、`@test`、`@doctest`、`@json`、`@orm`）均采用小写蛇形 `@name(...)` 语法且只附着在声明或字段头部，不污染关键字表。
+3. **统一 `@annotation` 前置位**：所有编译期修饰（`@value`、`@view`、`@borrow`、`@pure`、`@no_alloc`、`@may_suspend`、`@derive`、`@mgr_policy`、`@mgr_accepts`、`@context_value`、`@cfg`、`@preview`、`@must_use`、`@allow`、`@test`、`@doctest`、`@additive`、`@json`、`@orm`）均采用小写蛇形 `@name(...)` 语法且只附着在声明、字段、语句或类型头部，不污染关键字表。
 
 4. **声明与表达式严格分层**：顶层声明、语句与类型使用递归下降（LL(1)），表达式使用 Pratt Parsing（单遍绑定力表）。
 
 ## 2. 词法与关键字表
 
-### 2.1 保留关键字（37 个）
+### 2.1 保留关键字（43 个）
 
 ```
 package   import    pub       struct    enum      trait     impl
-fn        type      comptime  let       mut       move      new
-return    if        else      match     for       in        while
-break     continue  defer     with      try       catch     orelse
-context   true      false     void      dyn       own       as
+fn        gen       yield     type      const     comptime  let
+mut       move      new       return    if        else      match
+for       in        while     break     continue  defer     with
+select    try       catch     orelse    context   extern    unsafe
+true      false     void      dyn       own       as
 test      fuzz      bench
-
 ```
 
-说明：`value`、`view`、`pure`、`no_alloc`、`cfg`、`preview`、`allow`、`must_use`、`deprecated`、`mgr_policy`、`mgr_accepts`、`context_value` 等均为 `@annotation` 名称，**不占用保留关键字**。
+说明：`value`、`view`、`borrow`、`pure`、`no_alloc`、`may_suspend`、`derive`、`cfg`、`preview`、`allow`、`must_use`、`deprecated`、`mgr_policy`、`mgr_accepts`、`context_value`、`additive` 等均为 `@annotation` 名称，**不占用保留关键字**。
 
 ### 2.2 词法单元与自动换行终止（ASI）
 
 ```
-Ident        ::= ( 'a'..'z' | 'A'..'Z' | '_' ) ( 'a'..'z' | 'A'..'Z' | '0'..'9' | '_' )* ;
-IntLit       ::= ( '0x' HexDigits | '0b' BinDigits | '0o' OctDigits | DecDigits ) ( '_' Ident )? ;
-FloatLit     ::= DecDigits '.' DecDigits ( ('e'|'E') ('+'|'-')? DecDigits )? ;
-StringLit    ::= '"' ( [^"\\] | EscapeSeq )* '"' ;
-CharLit      ::= '\'' ( [^'\\] | EscapeSeq ) '\'' ;
+Ident         ::= ( 'a'..'z' | 'A'..'Z' | '_' ) ( 'a'..'z' | 'A'..'Z' | '0'..'9' | '_' )* ;
+IntLit        ::= ( '0x' HexDigits | '0b' BinDigits | '0o' OctDigits | DecDigits ) ( '_' Ident )? ;
+FloatLit      ::= DecDigits '.' DecDigits ( ('e'|'E') ('+'|'-')? DecDigits )? ;
+StringLit     ::= '"' ( [^"\\] | EscapeSeq )* '"' ;
+TaggedStrLit  ::= Ident '"' ( [^"\\{] | EscapeSeq | '{' Expr '}' )* '"' ; (* f"..." / sql"..." / log"..." *)
+CharLit       ::= '\'' ( [^'\\] | EscapeSeq ) '\'' ;
 
-LineComment  ::= '//' [^\n]* ;
-DocComment   ::= '///' [^\n]* ;
-ModComment   ::= '//!' [^\n]* ;
-BlockComment ::= '/*' ( BlockComment | . )* '*/' ;   (* 支持嵌套注释 *)
-
+LineComment   ::= '//' [^\n]* ;
+DocComment    ::= '///' [^\n]* ;
+ModComment    ::= '//!' [^\n]* ;
+BlockComment  ::= '/*' ( BlockComment | . )* '*/' ;   (* 支持嵌套注释 *)
 ```
 
 **确定性换行语句终止规则（借鉴 Go / Swift，在 Lexer 阶段 O(1) 完成）**：
@@ -55,7 +55,7 @@ BlockComment ::= '/*' ( BlockComment | . )* '*/' ;   (* 支持嵌套注释 *)
 ### 3.1 编译单元与导入
 
 ```
-SourceFile   ::= ModComment* PackageDecl ImportDecl* TopLevelItem* EOF ;
+SourceFile   ::= Annotation* ModComment* PackageDecl ImportDecl* TopLevelItem* EOF ;
 
 PackageDecl  ::= 'package' ModulePath ;
 ImportDecl   ::= 'import' ModulePath ( '.' '{' ImportItem ( ',' ImportItem )* ','? '}' )? ;
@@ -68,11 +68,13 @@ TopLevelItem ::= Annotation* Visibility?
                  | TraitDecl
                  | ImplDecl
                  | FnDecl
+                 | ExternFnDecl
+                 | ConstDecl
                  | TypeAliasDecl )
                | Annotation* TestDecl ;
 
 Visibility   ::= 'pub' ;
-
+ConstDecl    ::= 'const' Ident ( ':' Type )? '=' Expr ;
 ```
 
 ### 3.2 大一统编译期注解（`@annotation`）
@@ -81,7 +83,6 @@ Visibility   ::= 'pub' ;
 Annotation   ::= '@' ModulePath ( '(' AnnotArgList? ')' )? ;
 AnnotArgList ::= AnnotArg ( ',' AnnotArg )* ','? ;
 AnnotArg     ::= ( Ident ':' )? Expr ;
-
 ```
 
 ### 3.3 顶层类型、Trait、实现与函数声明
@@ -109,26 +110,29 @@ TraitMember  ::= Annotation*
                  | FnSig ( Block | ';' )? ) ;
 AssocTypeDecl::= 'type' Ident ( ':' TraitBoundList )? ( '=' Type )? ;
 
-(* Trait 实现或固有方法块 *)
-ImplDecl     ::= 'impl' GenericParams? ( Type 'for' )? Type
+(* Trait 实现或固有方法块；支持 `unsafe impl Send for T` *)
+ImplDecl     ::= 'unsafe'? 'impl' GenericParams? ( Type 'for' )? Type
                  '{' ImplMember* '}' ;
 ImplMember   ::= Annotation* Visibility?
                  ( AssocTypeBind | FnDecl ) ;
 AssocTypeBind::= 'type' Ident '=' Type ;
 
-(* 函数声明与签名：返回类型强制显式标注，支持 comptime 修饰 *)
+(* 函数与栈绑定生成器声明：返回类型强制显式标注，支持 @borrow(...) 借用源声明 *)
 FnDecl       ::= FnSig Block ;
-FnSig        ::= 'comptime'? 'fn' Ident GenericParams?
-                 '(' ParamList? ')' Type ;
+ExternFnDecl ::= 'extern' StringLit? FnSig ;
+FnSig        ::= 'comptime'? 'gen'? 'fn' Ident GenericParams?
+                 '(' ParamList? ')' ReturnType ;
+ReturnType   ::= Annotation* ( 'yield' Type | Type ) ;
 ParamList    ::= Param ( ',' Param )* ','? ;
-Param        ::= ParamMode? Ident ( ':' Type )? ;     (* `self` / `mut self` 可省略 `: Type` *)
+Param        ::= ParamMode? Ident ( ':' Type )? ;     (* `self` / `mut self` / `move self` 可省略 `: Type` *)
 ParamMode    ::= 'mut' | 'move' ;
 
 TypeAliasDecl::= 'type' Ident GenericParams? '=' Type ;
 
-(* 泛型参数与约束 *)
+(* 泛型参数与受限常量泛型约束，如 `[T: CopyFrom, const N: usize]` *)
 GenericParams::= '[' GenericParam ( ',' GenericParam )* ','? ']' ;
-GenericParam ::= Ident ( ':' TraitBoundList )? ;
+GenericParam ::= 'const' Ident ':' Type
+               | Ident ( ':' TraitBoundList )? ;
 TraitBoundList::= Type ( '+' Type )* ;
 
 (* 测试、模糊测试、基准与确定性仿真声明 *)
@@ -136,7 +140,6 @@ TestDecl     ::= ( 'test' ( '.' 'sim' )? | 'fuzz' | 'bench' )
                  StringLit ( '(' ParamList? ')' )?
                  ( 'with' '(' WithBindingList ')' )?
                  Block ;
-
 ```
 
 ### 3.4 类型文法（LL(1) 零歧义）
@@ -146,21 +149,26 @@ TestDecl     ::= ( 'test' ( '.' 'sim' )? | 'fuzz' | 'bench' )
 Type         ::= PrimaryType ( '|' PrimaryType )* ;
 
 PrimaryType  ::= 'void'
-               | SliceType
+               | SliceOrArrayType
+               | PtrType
                | ImplTraitType
                | DynTraitType
                | FnType
                | TupleType
                | NamedType ;
 
-SliceType    ::= '[' ']' 'mut'? PrimaryType ;
-ImplTraitType::= 'impl' TraitBoundList ;
-DynTraitType ::= 'own'? 'dyn' TraitBoundList ;
-FnType       ::= Annotation* 'fn' '(' TypeList? ')' Type ;
-TupleType    ::= '(' ( Type ( ',' Type )* ','? )? ')' ;
-NamedType    ::= ModulePath ( '[' TypeList ']' )? ;
-TypeList     ::= Type ( ',' Type )* ','? ;
+(* 切片 `[]T` / `[]mut T` 与定长值数组 `[N]T`（仅限整数字面量或常量标识符，禁类型级算术表达式） *)
+SliceOrArrayType ::= '[' ( IntLit | ModulePath )? ']' 'mut'? PrimaryType ;
+PtrType          ::= '*' ( 'const' | 'mut' )? PrimaryType ;
+ImplTraitType    ::= 'impl' TraitBoundList ;
+DynTraitType     ::= 'own'? 'dyn' TraitBoundList ;
 
+(* 高阶函数与闭包类型：fn(A) B <: fn mut(A) B <: fn move(A) B *)
+FnType           ::= Annotation* 'fn' ( 'mut' | 'move' )? '(' TypeOrConstList? ')' ReturnType ;
+TupleType        ::= '(' ( Type ( ',' Type )* ','? )? ')' ;
+NamedType        ::= ModulePath ( '[' TypeOrConstList ']' )? ;
+TypeOrConstList  ::= TypeOrConstArg ( ',' TypeOrConstArg )* ','? ;
+TypeOrConstArg   ::= IntLit | CharLit | 'true' | 'false' | Type ;
 ```
 
 ### 3.5 语句与代码块
@@ -172,6 +180,7 @@ Stmt         ::= LetStmt
                | DeferStmt
                | WithStmt
                | ReturnStmt
+               | YieldStmt
                | BreakStmt
                | ContinueStmt
                | IfStmt
@@ -187,12 +196,12 @@ WithBindingList ::= WithBinding ( ',' WithBinding )* ','? ;
 WithBinding  ::= ( Ident ':' )? Expr ;
 
 ReturnStmt   ::= 'return' Expr? ;
+YieldStmt    ::= 'yield' Expr ;
 BreakStmt    ::= 'break' Expr? ;
 ContinueStmt ::= 'continue' ;
 
 ExprOrAssignStmt ::= Expr ( AssignOp Expr )? ;
 AssignOp     ::= '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' | '<<=' | '>>=' ;
-
 ```
 
 ### 3.6 控制流、模式匹配与表达式（Pratt 解析）
@@ -204,7 +213,11 @@ IfStmt       ::= 'if' ( 'let' Pattern '=' Expr | NoStructExpr ) Block
 MatchStmt    ::= 'match' NoStructExpr '{' MatchArm* '}' ;
 MatchArm     ::= Pattern ( 'if' Expr )? '=>' ( Block | Expr ','? ) ;
 
-ForStmt      ::= 'comptime'? 'for' Pattern 'in' NoStructExpr Block ;
+SelectExpr   ::= 'select' '{' SelectArm* '}' ;
+SelectArm    ::= SelectPat '=>' ( '|' Ident '|' )? ( Block | Expr ','? ) ;
+SelectPat    ::= 'canceled' | Ident '(' CallArgList? ')' ;
+
+ForStmt      ::= 'comptime'? 'for' 'try'? Pattern 'in' NoStructExpr Block ;
 WhileStmt    ::= 'while' NoStructExpr Block ;
 
 (* 表达式主体由第 4 节 Pratt 绑定力表驱动 *)
@@ -213,6 +226,7 @@ Expr         ::= PrefixExpr ( InfixOp Expr | PostfixOp )* ;
 PrefixExpr   ::= 'try' Expr
                | 'move' Expr
                | 'new' StructLit
+               | 'unsafe' Block
                | ( '-' | '!' | '~' ) Expr
                | ClosureExpr
                | PrimaryExpr ;
@@ -221,10 +235,12 @@ ClosureExpr  ::= 'move'? ( '||' | '|' ClosureParams? '|' ) ( Block | Expr ) ;
 ClosureParams::= Param ( ',' Param )* ','? ;
 
 PrimaryExpr  ::= Literal
+               | TaggedStrLit
                | 'context'
                | Block
                | IfStmt
                | MatchStmt
+               | SelectExpr
                | TupleOrGroupExpr
                | ArrayLit
                | EnumShorthandExpr                    (* 如 .Pending, .Local *)
@@ -234,13 +250,13 @@ EnumShorthandExpr ::= '.' Ident ( '(' CallArgList? ')' )? ;
 TupleOrGroupExpr  ::= '(' ( Expr ( ',' Expr )* ','? )? ')' ;
 ArrayLit          ::= '[' ( Expr ( ',' Expr )* ','? )? ']' ;
 
-PathOrStructLit   ::= ModulePath ( '[' TypeList ']' )? ( '{' StructFieldInitList? '}' )? ;
-StructLit         ::= ModulePath ( '[' TypeList ']' )? '{' StructFieldInitList? '}' ;
+PathOrStructLit   ::= ModulePath ( '[' TypeOrConstList ']' )? ( '{' StructFieldInitList? '}' )? ;
+StructLit         ::= ModulePath ( '[' TypeOrConstList ']' )? '{' StructFieldInitList? '}' ;
 StructFieldInitList ::= StructFieldInit ( ',' StructFieldInit )* ( ',' '..' Expr )? ','?
                       | '..' Expr ;
 StructFieldInit   ::= Ident ':' Expr ;
 
-PostfixOp    ::= '.' Ident ( '[' TypeList ']' )?
+PostfixOp    ::= '.' Ident ( '[' TypeOrConstList ']' )?
                | '(' CallArgList? ')'
                | '[' Expr ']'
                | 'as' PrimaryType
@@ -250,7 +266,7 @@ PostfixOp    ::= '.' Ident ( '[' TypeList ']' )?
 CallArgList  ::= CallArg ( ',' CallArg )* ','? ;
 CallArg      ::= ( Ident ':' )? ( 'mut' | 'move' )? Expr ;
 
-(* 模式匹配 *)
+(* 模式匹配：支持字面量、元组、枚举变体及错误联合类型分支匹配 `DbErr(e)` *)
 Pattern      ::= '_'
                | Literal
                | 'mut'? Ident
@@ -258,64 +274,56 @@ Pattern      ::= '_'
                | ModulePath ( '(' PatternList? ')' )?
                | '(' PatternList? ')' ;
 PatternList  ::= Pattern ( ',' Pattern )* ','? ;
-
 ```
 
 ## 4. Pratt 运算符优先级与结合性表
 
-数值越大优先级越高；`lbp` / `rbp` 可直接映射为 C++ Pratt 解析器的静态查找表。
+数值越大优先级越高；`lbp` / `rbp` 可直接映射为 C++ / Keel Pratt 解析器的静态查找表。自定义类型仅允许通过实现 `std.ops` 封闭标准 Trait 重载表中既有运算符（禁止发明自定义运算符符号，禁止隐式 `Deref` 转换链）。
 
-| 优先级 | 运算符 / 语法形式 | 结合性 | `lbp` | `rbp` | 说明 | 
-| ----- | ----- | ----- | ----- | ----- | ----- | 
-| 14 | `.field`、`f(...)`、`a[i]`、`as T` | 左结合 | 140 | 141 | 成员访问、调用、索引、显式类型转换 | 
-| 13 | 前缀 `-`、`!`、`~`、`try`、`move`、`new` | 右结合 | — | 130 | 一元前缀运算、错误短路、显式移动与堆分配 | 
-| 12 | `*`、`/`、`%` | 左结合 | 120 | 121 | 乘除取余（全模式溢出/除零 `trap`） | 
-| 11 | `+`、`-`、`++` | 左结合 | 110 | 111 | 加减与字符串/切片拼接 | 
-| 10 | `<<`、`>>` | 左结合 | 100 | 101 | 位移（移位越界全模式 `trap`） | 
-| 9 | `&` | 左结合 | 90 | 91 | 按位与 | 
-| 8 | `^` | 左结合 | 80 | 81 | 按位异或 | 
-| 7 | \` | \` | 左结合 | 70 | 71 | 
-| 6 | `..`、`..=` | 非结合 | 60 | 61 | 半开区间与闭区间 | 
-| 5 | `==`、`!=`、`<`、`<=`、`>`、`>=` | 非结合 | 50 | 51 | 比较运算（禁止链式 `a < b < c`） | 
-| 4 | `&&` | 左结合 | 40 | 41 | 逻辑与（短路） | 
-| 3 | \` |  | \` | 左结合 | 30 | 
-| 2 | `orelse`、`catch` | 左结合 | 20 | 21 | `Option[T]` 惰性解包与 `Result[T, E]` 错误捕获 | 
-| 1 | `=`、`+=`、`-=` 等复合赋值 | 语句级 | — | — | 仅作为 `ExprOrAssignStmt`，禁止在表达式内链式赋值 | 
+| 优先级 | 运算符 / 语法形式 | 结合性 | `lbp` | `rbp` | 说明与关联协议 |
+| ----- | ----- | ----- | ----- | ----- | ----- |
+| 14 | `.field`、`f(...)`、`a[i]`、`as T` | 左结合 | 140 | 141 | 成员访问、调用、`Index`/`IndexMut`（越界全模式 `trap`）、标量/裸指针 `as` 强转 |
+| 13 | 前缀 `-`、`!`、`~`、`try`、`move`、`new` | 右结合 | — | 130 | `Neg`/`Not`、错误短路、显式移动与堆分配 |
+| 12 | `*`、`/`、`%` | 左结合 | 120 | 121 | `Mul`/`Div`/`Rem`（整数全模式溢出/除零 `trap`） |
+| 11 | `+`、`-`、`++` | 左结合 | 110 | 111 | `Add`/`Sub` 与专用不可变字符串/切片拼接 `++` |
+| 10 | `<<`、`>>` | 左结合 | 100 | 101 | `Shl`/`Shr`（移位越界全模式 `trap`） |
+| 9 | `&` | 左结合 | 90 | 91 | `BitAnd` 按位与 |
+| 8 | `^` | 左结合 | 80 | 81 | `BitXor` 按位异或 |
+| 7 | `\|` | 左结合 | 70 | 71 | `BitOr` 按位或 |
+| 6 | `..`、`..=` | 非结合 | 60 | 61 | 半开区间与闭区间 |
+| 5 | `==`、`!=`、`<`、`<=`、`>`、`>=` | 非结合 | 50 | 51 | `@pure` `Eq` / `Ord` 比较运算（禁止链式 `a < b < c`） |
+| 4 | `&&` | 左结合 | 40 | 41 | 逻辑与（短路） |
+| 3 | `\|\|` | 左结合 | 30 | 31 | 逻辑或（短路） |
+| 2 | `orelse`、`catch` | 左结合 | 20 | 21 | `Option[T]` 惰性解包与 `Result[T, E]` 错误捕获 |
+| 1 | `=`、`+=`、`-=` 等复合赋值 | 语句级 | — | — | 仅作为 `ExprOrAssignStmt`，禁止在表达式内链式赋值 |
 
-## 5. 关键消歧规则与 C++ 前端实现建议
+## 5. 关键消歧规则与前端实现建议
 
-### 5.1 五大零歧义护栏
+### 5.1 六大零歧义护栏
 
-1. **方括号 `[T]` 泛型 vs 数组索引 `a[i]`**：
+1. **方括号 `[T, N]` 泛型 / `[N]T` 定长数组 vs 容器索引 `a[i]`**：
+   * 在 `Type` 位置（`:` 后、返回类型、`struct`/`fn`/`impl` 头部），`[` 100% 为泛型参数、切片 `[]T` 或定长数组 `[N]T`（且 `[N]T` 禁止算术表达式 `N + 1`，单 Token 即可闭合 `]`）；
+   * 在 `Expr` 位置，紧跟 `(`、`{` 或 `.` 的 `Path[...]` 解析为显式泛型/常量泛型实参（如 `context.get[AuthContext]()`、`FixedVec[u16, 8] { ... }`），否则解析为数组/切片/容器索引 `arr[i]`，完全不查符号表。
 
-   * 在 `Type` 位置（`:` 后、返回类型、`struct`/`fn`/`impl` 头部），`[` 100% 为泛型参数或切片 `[]T`；
+2. **函数类型三档调用权限 `fn` / `fn mut` / `fn move` 零回溯**：
+   * 类型位置的 `fn` 后紧接可选的 `mut` 或 `move` 关键字即唯一确定闭包调用契约（`fn(A) B <: fn mut(A) B <: fn move(A) B`），与表达式位置的闭包字面量 `|a| ...` / `move |a| ...` 零语法冲突。
 
-   * 在 `Expr` 位置，紧跟 `(`、`{` 或 `.` 的 `Path[...]` 解析为显式泛型实参（如 `context.get[AuthContext]()`、`Vec[u64] { ... }`），否则解析为数组/切片索引 `arr[i]`，完全不查符号表。
-
-2. **竖线 `|` 三重用途零冲突**：
-
+3. **竖线 `|` 三重用途零冲突**：
    * 类型位置（`Result[T, ErrA | ErrB]`）仅解析为错误联合；
-
    * 表达式起始位置（`|| ...` / `|x| ...`）仅解析为闭包参数；
-
    * 表达式中缀位置（`a | b`）仅解析为按位或。
 
-3. **结构体字面量 vs 控制流块（`NoStructExpr`）**：
-
+4. **结构体字面量 vs 控制流块（`NoStructExpr`）**：
    * 在 `if`、`while`、`match`、`for` 的条件/目标表达式中禁止顶层无括号结构体字面量（与 Rust/Go 相同），`if cond { ... }` 的 `{` 永远确定性地解析为代码块起始。
 
-4. **`Result[T, E]` 彻底消除 `E!T` 前瞻**：
+5. **`Result[T, E]` 彻底消除 `E!T` 前瞻**：
+   * `!` 仅保留作为一元逻辑非前缀运算符，返回类型解析纯 LL(1) 无回溯；返回借用视图注解 `@borrow(p)` 直接挂载在 `ReturnType` 前置注解位。
 
-   * `!` 仅保留作为一元逻辑非前缀运算符，返回类型解析纯 LL(1) 无回溯。
-
-5. **赋值不为表达式**：
-
+6. **赋值不为表达式**：
    * `=` 仅允许出现在语句层，消除 `if a = b` 误写，同时简化控制流图（CFG）构造。
 
-### 5.2 C++ Stage-0 宿主编译器前端数据布局建议
+### 5.2 C++ Stage-0 / Keel Stage-1 前端数据布局建议
 
-* **词法器**：单遍扫描输出扁平 `std::vector<Token>`（每 Token 8 字节：`TokenKind` + `uint32_t offset/len`），源文本零拷贝切片（`std::string_view`）。
-
-* **AST 与 Arena**：使用连续内存池（Bump/Arena Allocator）按文件分配 AST 节点，节点间使用 `uint32_t NodeId` 索引而非 `std::unique_ptr`，减少缓存未命中并支持解析完单文件后按文件并行执行名称解析与局部类型检查。
-
+* **词法器**：单遍扫描输出扁平 `Token` 数组（每 Token 8 字节：`TokenKind` + `uint32_t offset/len`），源文本零拷贝切片。
+* **AST 与 Arena**：使用连续内存池按文件分配 AST 节点（或在不可变树场景使用 8 字节 ARC `Frozen[T]`），减少缓存未命中并支持解析完单文件后按文件并行执行名称解析与局部类型检查。
 * **容错恢复**：在 `Stmt` 边界（关键字或换行终止符）和 `}` 处做同步恢复，保证 IDE / `keel check --format=json` 在未完成代码下仍能产出精准局部诊断。

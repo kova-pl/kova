@@ -2,6 +2,14 @@
 
 `keelc` 是 **Keel（龙骨）v0.1** 的 Stage-0 宿主编译器（C++23），**静态链接 LLVM 23 并内嵌 `lld` ELF 链接器**：编译出的 `keelc` 二进制本身不依赖系统 `libLLVM.so` / `liblld.so`，也不调用外部 `cc` 或 `ld` 进程。
 
+## 设计规范文档 (`docs/`)
+
+- [`docs/keel_v0.1_language_spec.md`](docs/keel_v0.1_language_spec.md) — Keel 语言架构与工程设计规范（v0.1 草案）
+- [`docs/keel_v0.1_stdlib_spec.md`](docs/keel_v0.1_stdlib_spec.md) — Keel 标准库架构与模块全景设计规范（v0.1 草案）
+- [`docs/keel_v0.1_build_spec.md`](docs/keel_v0.1_build_spec.md) — Keel 构建系统与包管理器架构设计规范（v0.1 草案）
+- [`docs/keel_v0.1_annotations_spec.md`](docs/keel_v0.1_annotations_spec.md) — Keel 编译期注解体系与编译器提示生效机制深度规范（v0.1 草案）
+- [`docs/keel_v0.1_grammar.md`](docs/keel_v0.1_grammar.md) — Keel v0.1 冻结文法规范（EBNF 与前端解析契约）
+
 ## 模块架构
 
 ```text
