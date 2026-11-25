@@ -38,6 +38,9 @@ fn parse_primary(st: i64) -> String {
     if at_kw(st, "match") {
         return parse_match(st, 1)
     }
+    if at_kw(st, "if") {
+        return parse_if_expr(st)
+    }
     if k == 123 {
         return parse_block_expr(st)
     }
@@ -484,7 +487,7 @@ fn parse_binary_tail(st: i64, min_prec: i64, initial: String) -> String {
         if kind == 22 {
             let _left: bool = require_type(st, pos, 5, left_ty, "left operand of `orelse`")
             let _right: bool = require_type(st, pos, 0, right_ty, "`orelse` fallback")
-            lhs = lower_integer_fallback(st, lhs, rhs, prelude)
+            lhs = "(orelse " ++ lhs ++ " " ++ rhs ++ ")"
             left_ty = 0
         } else {
             if !str_eq(prelude, "") {
@@ -497,23 +500,6 @@ fn parse_binary_tail(st: i64, min_prec: i64, initial: String) -> String {
     }
     set_last_ty(st, left_ty)
     return lhs
-}
-
-fn lower_integer_fallback(st: i64, lhs: String, fallback: String, prelude: String) -> String {
-    if str_eq(prelude, "") {
-        return "(orelse " ++ lhs ++ " " ++ fallback ++ ")"
-    }
-    let result: String = new_temporary(st)
-    let payload: String = new_temporary(st)
-    emit_line(st, "LET " ++ result ++ " i64 (int 0)")
-    emit_line(st, "MATCH " ++ lhs)
-    emit_line(st, "ARM some:" ++ payload ++ ":i64")
-    emit_line(st, "SET " ++ result ++ " (var " ++ payload ++ ")")
-    emit_line(st, "DEFAULT")
-    emit_statements(st, prelude)
-    emit_line(st, "SET " ++ result ++ " " ++ fallback)
-    emit_line(st, "ENDMATCH")
-    return "(var " ++ result ++ ")"
 }
 
 fn parse_expr(st: i64) -> String {
@@ -538,17 +524,17 @@ fn parse_if_stmt(st: i64) {
     let cond_pos: i64 = cur_pos(st)
     let cond: String = parse_expr(st)
     let _bool: bool = require_type(st, cond_pos, 2, get_last_ty(st), "if condition")
-    emit_line(st, "IF " ++ cond)
+    emit_control(st, "IF " ++ cond, " (if " ++ cond ++ " (block")
     let _then: String = parse_block(st, false)
     if consume_kw(st, "else") {
-        emit_line(st, "ELSE")
+        emit_control(st, "ELSE", ") (block")
         if at_kw(st, "if") {
             parse_if_stmt(st)
         } else {
             let _else: String = parse_block(st, false)
         }
     }
-    emit_line(st, "ENDIF")
+    emit_control(st, "ENDIF", "))")
 }
 
 fn parse_if_let(st: i64) {
@@ -572,22 +558,26 @@ fn parse_if_let(st: i64) {
         report_error_at(st, cur_pos(st), "E0101", "expected an if let pattern")
     }
     set_pos(st, body_pos)
-    emit_line(st, "MATCH " ++ subject)
-    emit_line(st, pattern)
+    emit_control(st, "MATCH " ++ subject, " (match void " ++ subject)
+    if str_eq(pattern, "DEFAULT") {
+        emit_control(st, pattern, " (default (block")
+    } else if !str_eq(pattern, "") {
+        emit_control(st, pattern, " (arm " ++ str_slice(pattern, 4, str_len(pattern)) ++ " (block")
+    }
     let _yes: String = parse_block(st, false)
     restore_vars(st, base)
     if consume_kw(st, "else") {
         if str_eq(pattern, "DEFAULT") {
             report_error_at(st, pattern_pos, "E0202", "a wildcard if let pattern always matches")
         }
-        emit_line(st, "DEFAULT")
+        emit_control(st, "DEFAULT", ")) (default (block")
         if at_kw(st, "if") {
             parse_if_stmt(st)
         } else {
             let _no: String = parse_block(st, false)
         }
     }
-    emit_line(st, "ENDMATCH")
+    emit_control(st, "ENDMATCH", ")))")
 }
 
 fn parse_for_stmt(st: i64) {
@@ -617,13 +607,14 @@ fn parse_for_stmt(st: i64) {
     let exprs: i64 = ivec_get(bounds, 0)
     let base: i64 = var_count(st)
     let binding: String = reg_var(st, binding_pos, 0, 0)
-    emit_line(st, "FOR " ++ binding ++ " " ++ svec_get(exprs, 0) ++ " " ++ svec_get(exprs, 1) ++ " " ++ inclusive)
+    let header: String = binding ++ " " ++ svec_get(exprs, 0) ++ " " ++ svec_get(exprs, 1) ++ " " ++ inclusive
+    emit_control(st, "FOR " ++ header, " (for " ++ header ++ " (block")
     let depth: i64 = ivec_get(st, 19)
     ivec_set(st, 19, depth + 1)
     let _body: String = parse_block(st, false)
     ivec_set(st, 19, depth)
     restore_vars(st, base)
-    emit_line(st, "ENDFOR")
+    emit_control(st, "ENDFOR", "))")
 }
 
 fn parse_let(st: i64) {
@@ -652,7 +643,7 @@ fn parse_let(st: i64) {
         let _ok: bool = require_type(st, init_pos, ty, get_last_ty(st), "initializer of `" ++ token_text(st, name_pos) ++ "`")
     }
     let name: String = reg_var(st, name_pos, ty, is_mut)
-    emit_line(st, "LET " ++ name ++ " " ++ ty_to_kir(st, ty) ++ " " ++ init)
+    emit_stmt(st, "LET", "let", " " ++ name ++ " " ++ ty_to_kir(st, ty) ++ " " ++ init)
 }
 
 fn assignment_kind(st: i64) -> i64 {
@@ -699,7 +690,7 @@ fn parse_assignment(st: i64, op: i64) {
     if op == 61 {
         emit_statements(st, prelude)
         let _ok: bool = require_type(st, rhs_pos, ty, get_last_ty(st), "assignment through `" ++ name ++ "`")
-        emit_line(st, "SET " ++ place ++ " " ++ rhs)
+        emit_stmt(st, "SET", "set", " " ++ place ++ " " ++ rhs)
     } else {
         let _result: i64 = binary_result_type(st, op_pos, op, ty, get_last_ty(st))
         let mut arithmetic: String = "+"
@@ -711,7 +702,7 @@ fn parse_assignment(st: i64, op: i64) {
             lhs = temporary_value(st, ty, place)
             emit_statements(st, prelude)
         }
-        emit_line(st, "SET " ++ place ++ " (bin " ++ arithmetic ++ " " ++ lhs ++ " " ++ rhs ++ ")")
+        emit_stmt(st, "SET", "set", " " ++ place ++ " (bin " ++ arithmetic ++ " " ++ lhs ++ " " ++ rhs ++ ")")
     }
 }
 
@@ -720,14 +711,14 @@ fn parse_defer_stmt(st: i64) {
     let return_ty: i64 = ivec_get(st, 18)
     ivec_set(st, 19, 0)
     ivec_set(st, 18, -2)
-    emit_line(st, "DEFER")
+    emit_control(st, "DEFER", " (defer (block")
     if peek_kind(st) == 123 {
         let _body: String = parse_block(st, false)
     } else {
         let value: String = parse_expr(st)
-        emit_line(st, "EXPR " ++ value)
+        emit_stmt(st, "EXPR", "expr", " " ++ value)
     }
-    emit_line(st, "ENDDEFER")
+    emit_control(st, "ENDDEFER", "))")
     ivec_set(st, 18, return_ty)
     ivec_set(st, 19, depth)
 }
@@ -741,7 +732,7 @@ fn parse_stmt(st: i64, allow_tail: bool) -> String {
         parse_let(st)
         return ""
     }
-    if at_kw(st, "if") {
+    if at_kw(st, "if") && (!allow_tail || !if_is_value(st)) {
         parse_if_stmt(st)
         return ""
     }
@@ -750,9 +741,9 @@ fn parse_stmt(st: i64, allow_tail: bool) -> String {
         return ""
     }
     if !allow_tail && peek_kind(st) == 123 {
-        emit_line(st, "IF (bool 1)")
+        emit_control(st, "IF (bool 1)", " (block")
         let _body: String = parse_block(st, false)
-        emit_line(st, "ENDIF")
+        emit_control(st, "ENDIF", ")")
         return ""
     }
     if consume_kw(st, "while") {
@@ -762,19 +753,19 @@ fn parse_stmt(st: i64, allow_tail: bool) -> String {
         let prelude: String = end_capture(st, previous)
         let _bool: bool = require_type(st, cond_pos, 2, get_last_ty(st), "while condition")
         if str_eq(prelude, "") {
-            emit_line(st, "WHILE " ++ cond)
+            emit_control(st, "WHILE " ++ cond, " (while " ++ cond ++ " (block")
         } else {
-            emit_line(st, "WHILE (bool 1)")
+            emit_control(st, "WHILE (bool 1)", " (while (bool 1) (block")
             emit_statements(st, prelude)
-            emit_line(st, "IF (un ! " ++ cond ++ ")")
-            emit_line(st, "BREAK")
-            emit_line(st, "ENDIF")
+            emit_control(st, "IF (un ! " ++ cond ++ ")", " (if (un ! " ++ cond ++ ") (block")
+            emit_stmt(st, "BREAK", "break", "")
+            emit_control(st, "ENDIF", "))")
         }
         let depth: i64 = ivec_get(st, 19)
         ivec_set(st, 19, depth + 1)
         let _body: String = parse_block(st, false)
         ivec_set(st, 19, depth)
-        emit_line(st, "ENDWHILE")
+        emit_control(st, "ENDWHILE", "))")
         return ""
     }
     if consume_kw(st, "for") {
@@ -789,9 +780,9 @@ fn parse_stmt(st: i64, allow_tail: bool) -> String {
             report_error_at(st, pos, "E0206", "`" ++ keyword ++ "` requires an enclosing loop")
         }
         if str_eq(keyword, "break") {
-            emit_line(st, "BREAK")
+            emit_stmt(st, "BREAK", "break", "")
         } else {
-            emit_line(st, "CONTINUE")
+            emit_stmt(st, "CONTINUE", "continue", "")
         }
         return ""
     }
@@ -806,11 +797,11 @@ fn parse_stmt(st: i64, allow_tail: bool) -> String {
         let kind: i64 = peek_kind(st)
         if kind == 125 || kind == 59 || kind == 0 || token_line(st, value_pos) != token_line(st, pos) {
             let _ok: bool = require_type(st, pos, ret_ty, 3, "return")
-            emit_line(st, "RET")
+            emit_stmt(st, "RET", "ret", "")
         } else {
             let value: String = parse_expr(st)
             let _ok: bool = require_type(st, value_pos, ret_ty, get_last_ty(st), "return")
-            emit_line(st, "RET " ++ value)
+            emit_stmt(st, "RET", "ret", " " ++ value)
         }
         return ""
     }
@@ -834,7 +825,7 @@ fn parse_stmt(st: i64, allow_tail: bool) -> String {
         return expr
     }
     if !str_eq(expr, "(void)") {
-        emit_line(st, "EXPR " ++ expr)
+        emit_stmt(st, "EXPR", "expr", " " ++ expr)
     }
     return ""
 }
@@ -857,32 +848,108 @@ fn parse_block(st: i64, allow_tail: bool) -> String {
     return tail
 }
 
-fn parse_block_expr(st: i64) -> String {
-    let previous: i64 = begin_capture(st)
-    let tail: String = parse_block(st, true)
-    let ty: i64 = get_last_ty(st)
-    let body: String = end_capture(st, previous)
+fn kir_branch(body: String, tail: String) -> String {
     if str_eq(body, "") && !str_eq(tail, "") {
         return tail
     }
-    let mut result: String = "(void)"
-    let mut name: String = ""
-    if ty >= 0 && ty != 3 {
-        name = new_temporary(st)
-        emit_line(st, "LET " ++ name ++ " " ++ ty_to_kir(st, ty) ++ " " ++ default_kir_value(st, ty))
-        result = "(var " ++ name ++ ")"
+    if str_eq(tail, "") {
+        return "(block" ++ body ++ ")"
     }
-    emit_line(st, "IF (bool 1)")
-    emit_statements(st, body)
-    if !str_eq(tail, "") {
-        if str_eq(name, "") {
-            emit_line(st, "EXPR " ++ tail)
-        } else {
-            emit_line(st, "SET " ++ name ++ " " ++ tail)
+    return "(block" ++ body ++ " (tail " ++ tail ++ "))"
+}
+
+fn parse_branch(st: i64, parts: i64) {
+    let mode: i64 = ivec_get(st, 22)
+    ivec_set(st, 22, 1)
+    let previous: i64 = begin_capture(st)
+    let mut tail: String = ""
+    if peek_kind(st) == 123 {
+        tail = parse_block(st, true)
+    } else {
+        tail = parse_expr(st)
+    }
+    let body: String = end_capture(st, previous)
+    ivec_set(st, 22, mode)
+    add_operand(parts, tail, body, get_last_ty(st))
+}
+
+fn branch_at(parts: i64, index: i64) -> String {
+    return kir_branch(svec_get(ivec_get(parts, 1), index), svec_get(ivec_get(parts, 0), index))
+}
+
+fn parse_block_expr(st: i64) -> String {
+    let parts: i64 = operand_list()
+    parse_branch(st, parts)
+    let body: String = svec_get(ivec_get(parts, 1), 0)
+    let tail: String = svec_get(ivec_get(parts, 0), 0)
+    if str_eq(body, "") && !str_eq(tail, "") {
+        return tail
+    }
+    return "(with_expr " ++ ty_to_kir(st, get_last_ty(st)) ++ " (mem none) " ++ kir_branch(body ++ " ", tail) ++ ")"
+}
+
+// In statement position an if with an else is a value only at the end
+// of a value block, or when its result is used by another operator.
+fn if_is_value(st: i64) -> bool {
+    if str_eq(token_text(st, cur_pos(st) + 1), "let") {
+        return false
+    }
+    let saved: i64 = cur_pos(st)
+    let mut seen_else: bool = false
+    let mut depth: i64 = 0
+    let mut k: i64 = peek_kind(st)
+    while k != 0 {
+        if depth == 0 && k == 125 {
+            break
         }
+        if k == 123 {
+            depth += 1
+        } else if k == 125 {
+            depth -= 1
+            if depth == 0 {
+                advance(st)
+                if !consume_kw(st, "else") {
+                    break
+                }
+                seen_else = true
+            }
+        }
+        k = peek_kind(st)
+        if depth != 0 || k != 123 {
+            advance(st)
+        }
+        k = peek_kind(st)
     }
-    emit_line(st, "ENDIF")
+    let result: bool = seen_else && (peek_kind(st) == 125 || peek_kind(st) == 46 || binary_precedence(peek_kind(st)) > 0)
+    set_pos(st, saved)
     return result
+}
+
+fn parse_if_expr(st: i64) -> String {
+    let pos: i64 = cur_pos(st)
+    advance(st)
+    let condition: String = parse_expr(st)
+    let _bool: bool = require_type(st, pos, 2, get_last_ty(st), "if condition")
+    let arms: i64 = operand_list()
+    parse_branch(st, arms)
+    if !consume_kw(st, "else") {
+        report_error_at(st, cur_pos(st), "E0101", "expected `else` after the if expression branch")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let else_pos: i64 = cur_pos(st)
+    parse_branch(st, arms)
+    let types: i64 = ivec_get(arms, 2)
+    let mut ty: i64 = ivec_get(types, 0)
+    let other: i64 = ivec_get(types, 1)
+    let tails: i64 = ivec_get(arms, 0)
+    if str_eq(svec_get(tails, 0), "") {
+        ty = other
+    } else if !str_eq(svec_get(tails, 1), "") {
+        let _ok: bool = require_type(st, else_pos, ty, other, "if expression branch")
+    }
+    set_last_ty(st, ty)
+    return "(ifexpr " ++ ty_to_kir(st, ty) ++ " " ++ condition ++ " " ++ branch_at(arms, 0) ++ " " ++ branch_at(arms, 1) ++ ")"
 }
 
 fn match_variant_pattern(st: i64, scrutinee_ty: i64) -> String {
@@ -1051,17 +1118,9 @@ fn parse_match(st: i64, mode: i64) -> String {
             }
             j += 1
         }
-        let previous: i64 = begin_capture(st)
-        let mut tail: String = ""
-        if peek_kind(st) == 123 {
-            tail = parse_block(st, true)
-        } else {
-            tail = parse_expr(st)
-        }
-        let body: String = end_capture(st, previous)
+        parse_branch(st, arms)
         let _pattern: i64 = svec_push(patterns, pattern)
         let _position: i64 = ivec_push(arm_positions, arm_pos)
-        add_operand(arms, tail, body, get_last_ty(st))
         restore_vars(st, base)
         if !has_default {
             emitted_arms = count
@@ -1085,42 +1144,50 @@ fn parse_match(st: i64, mode: i64) -> String {
     }
 
     let operand_types: i64 = ivec_get(arms, 2)
+    let tails: i64 = ivec_get(arms, 0)
     let value_mode: bool = mode == 1 || (mode == 2 && peek_kind(st) == 125) || peek_kind(st) == 46 || binary_precedence(peek_kind(st)) > 0
     let mut result_ty: i64 = 3
-    let mut result: String = ""
-    if value_mode && arm_count > 0 {
-        result_ty = ivec_get(operand_types, 0)
-        let mut i: i64 = 1
-        while i < arm_count {
-            let _ok: bool = require_type(st, ivec_get(arm_positions, i), result_ty, ivec_get(operand_types, i), "match arm result")
-            i += 1
-        }
-        if result_ty >= 0 && result_ty != 3 {
-            result = new_temporary(st)
-            emit_line(st, "LET " ++ result ++ " " ++ ty_to_kir(st, result_ty) ++ " " ++ default_kir_value(st, result_ty))
-        }
-    }
-    emit_line(st, "MATCH " ++ scrutinee)
+    let mut inferred: bool = false
     let mut i: i64 = 0
-    while i < emitted_arms {
-        emit_line(st, svec_get(patterns, i))
-        emit_statements(st, svec_get(ivec_get(arms, 1), i))
-        let tail: String = svec_get(ivec_get(arms, 0), i)
-        if !str_eq(tail, "") {
-            if str_eq(result, "") {
-                emit_line(st, "EXPR " ++ tail)
+    while value_mode && i < arm_count {
+        if !str_eq(svec_get(tails, i), "") {
+            let arm_ty: i64 = ivec_get(operand_types, i)
+            if inferred {
+                let _ok: bool = require_type(st, ivec_get(arm_positions, i), result_ty, arm_ty, "match arm result")
             } else {
-                emit_line(st, "SET " ++ result ++ " " ++ tail)
+                result_ty = arm_ty
+                inferred = true
             }
         }
         i += 1
     }
-    emit_line(st, "ENDMATCH")
-    set_last_ty(st, result_ty)
-    if str_eq(result, "") {
-        return "(void)"
+    let result: i64 = buf_new()
+    buf_push_str(result, "(match_expr " ++ ty_to_kir(st, result_ty) ++ " " ++ scrutinee)
+    i = 0
+    while i < emitted_arms {
+        let pattern: String = svec_get(patterns, i)
+        if str_eq(pattern, "DEFAULT") {
+            buf_push_str(result, " (default ")
+        } else {
+            buf_push_str(result, " (arm " ++ str_slice(pattern, 4, str_len(pattern)) ++ " ")
+        }
+        if value_mode {
+            buf_push_str(result, branch_at(arms, i))
+        } else {
+            let body: String = svec_get(ivec_get(arms, 1), i)
+            let tail: String = svec_get(tails, i)
+            buf_push_str(result, "(block" ++ body)
+            if !str_eq(tail, "") {
+                buf_push_str(result, " (expr " ++ tail ++ ")")
+            }
+            buf_push_str(result, ")")
+        }
+        buf_push_str(result, ")")
+        i += 1
     }
-    return "(var " ++ result ++ ")"
+    buf_push_str(result, ")")
+    set_last_ty(st, result_ty)
+    return buf_as_str(result)
 }
 
 fn skip_fn_body(st: i64) -> bool {
@@ -1303,7 +1370,7 @@ fn emit_declaration(st: i64, declaration: i64) {
         let tail: String = parse_block(st, ret_ty != 3)
         if !str_eq(tail, "") {
             let _ok: bool = require_type(st, cur_pos(st) - 1, ret_ty, get_last_ty(st), "function body")
-            emit_line(st, "RET " ++ tail)
+            emit_stmt(st, "RET", "ret", " " ++ tail)
         }
         emit_line(st, "ENDFN")
     }
