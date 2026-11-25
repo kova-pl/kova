@@ -1,8 +1,12 @@
 #include "keel/build/manifest.hpp"
+#include "keel/build/options.hpp"
+#include "keel/frontend/lexer.hpp"
+#include "keel/frontend/parser.hpp"
 
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string_view>
@@ -115,11 +119,56 @@ void test_manifests() {
     check(eject_build_keel(mod, layout).find("b.add_lib") != std::string::npos, "default graph ejection");
 }
 
+void test_options() {
+    BuildOptions first;
+    std::string err;
+    first.declare_bool("tls", "Enable TLS", false);
+    first.declare_string("label", "Build label", "prod");
+    first.declare_i64("workers", "Worker count", 4);
+    check(first.declare_enum("backend", "Storage backend", {"local", "remote"}, "local", err), err);
+    const auto defaults = first.option_hash();
+    check(first.apply_flag("tls", "1", err), err);
+    check(first.apply_flag("workers", "-9223372036854775808", err), err);
+    check(first.apply_flag("label", "\"quoted\"\\directory\nline\r\t", err), err);
+    check(first.apply_flag("backend", ".remote", err), err);
+    check(first.option_hash() != defaults, "effective config changes the option hash");
+    const auto configured = first.option_hash();
+    for (const auto* invalid : {"", "9223372036854775808", "-9223372036854775809", "1ab", " 4"}) {
+        check(!first.apply_flag("workers", invalid, err), "reject invalid i64");
+    }
+    check(!first.apply_flag("tls", "yes", err) && !first.apply_flag("backend", "bogus", err) &&
+          !first.apply_flag("unknown", "1", err) && !first.apply_value("tls", int64_t{1}, err),
+          "strict flag and typed value validation");
+    check(first.option_hash() == configured, "invalid flags preserve the configured hash");
+    check(!first.declare_enum("workers", "", {"ready"}, "ready", err) &&
+          !first.declare_enum("other", "", {"ready", "ready"}, "ready", err), "duplicate schema rejected");
+
+    BuildOptions reordered;
+    check(reordered.declare_enum("backend", "", {"local", "remote"}, "remote", err), err);
+    reordered.declare_i64("workers", "", std::numeric_limits<int64_t>::min());
+    reordered.declare_string("label", "", "\"quoted\"\\directory\nline\r\t");
+    reordered.declare_bool("tls", "", true);
+    check(first.option_hash() == reordered.option_hash(), "declaration order and help do not affect config");
+    check(first.render_help().find("local|remote") != std::string::npos, "enum choices in help");
+
+    const auto module = first.emit_build_cfg_keel();
+    check(module.find("Option_backend.remote") != std::string::npos &&
+          module.find(R"("\"quoted\"\\directory\nline\r\t")") != std::string::npos,
+          "build_cfg preserves typed enum and escaped string values");
+    keel::SourceFile file("build_cfg.keel", module);
+    keel::DiagEngine diag;
+    auto tokens = keel::Lexer(file, diag).tokenize();
+    keel::AstContext ast;
+    (void)keel::Parser(file, tokens, ast, diag).parse_file();
+    check(!diag.has_errors(), "generated build_cfg parses as Keel");
+}
+
 }  // namespace
 
 int main() {
     try {
         test_manifests();
+        test_options();
         std::cout << "Build system tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
