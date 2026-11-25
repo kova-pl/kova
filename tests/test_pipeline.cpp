@@ -215,31 +215,9 @@ void test_order_demo_llvm() {
     check(p1 != std::string::npos && p2 != std::string::npos && p1 < p2, "defer must execute LIFO");
 }
 
-std::string full_features_fixture(const TestSources& fixtures) {
-    std::ifstream source(std::string(KEELC_EXAMPLE_DIR) + "/full_features_demo.keel");
-    std::ostringstream input;
-    input << source.rdbuf();
-    auto text = input.str();
-    const std::string dead_arm = "            _ => -9,\n";
-    const auto offset = text.find(dead_arm);
-    check(offset != std::string::npos, "legacy full-features fixture has the redundant error-union arm");
-    if (offset != std::string::npos) text.erase(offset, dead_arm.size());
-    return fixtures.put("full_features_demo.keel", text);
-}
-
 void test_full_features_demo_llvm() {
     int rc = -1;
-    {
-        keel::DiagEngine diag;
-        keel::driver::LoadedProgram program;
-        const auto example = std::string(KEELC_EXAMPLE_DIR) + "/full_features_demo.keel";
-        check(keel::driver::ModuleLoader(diag).load(example, program), "original example still parses");
-        (void)keel::sema::Checker(program.ast, diag).check(program.merged_file);
-        check(std::ranges::any_of(diag.diagnostics(), [](const auto& d) { return d.code == "E0847"; }),
-              "the legacy fallback after complete enum coverage is unreachable");
-    }
-    const TestSources fixture("full_features");
-    const auto path = full_features_fixture(fixture);
+    const auto path = std::string(KEELC_EXAMPLE_DIR) + "/full_features_demo.keel";
     const std::string out = compile_and_run_keel(path, "full_features", rc);
     check(rc == 0, "full_features_demo.keel should exit 0");
     check(out.find("order total with context: 112") != std::string::npos, "expected context total 112");
@@ -335,8 +313,7 @@ void test_issue21_step_dag_and_lazypath() {
 }
 
 void test_issue9_dual_track_and_type_metadata() {
-    const TestSources fixture("full_features_dual_track");
-    const auto path = full_features_fixture(fixture);
+    const auto path = std::string(KEELC_EXAMPLE_DIR) + "/full_features_demo.keel";
     keel::DiagEngine diag;
     keel::driver::LoadedProgram prog;
     keel::driver::ModuleLoader loader(diag);
@@ -751,6 +728,8 @@ fn main() -> i64 {
              {"fn f(x: String) { match x { [_, ..] => {} } }", "E0846"},
              {"fn f(x: bool) { match x { _ => {}, true if true => {} } }", "E0847"},
              {"fn f(x: bool) { match x { false | true => {}, _ => {} } }", "E0847"},
+             {"enum A { First } enum B { Second } "
+              "fn f(x: A | B) { match x { A.First => {}, B.Second => {}, _ => {} } }", "E0847"},
          }) {
         const keel::SourceFile fixture("invalid_pattern.keel", program);
         keel::DiagEngine errors;
