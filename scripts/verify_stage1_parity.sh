@@ -469,7 +469,8 @@ for source in "$fixtures"/neg_*.keel; do
         neg_sema_immut.keel) verify check "$source" 1 E0203 ;;
         neg_sema_undef.keel) verify check "$source" 1 E0201 ;;
         neg_sema_type.keel) verify check "$source" 1 E0202 ;;
-        neg_match_arity.keel|neg_match_nonexhaustive.keel) verify check "$source" 1 E0202 ;;
+        neg_match_arity.keel) verify check "$source" 1 E0844 ;;
+        neg_match_nonexhaustive.keel) verify check "$source" 1 E0846 ;;
         neg_struct_bad_field.keel) verify check "$source" 1 E0201 ;;
         neg_struct_immut_field.keel) verify check "$source" 1 E0203 ;;
         *) verify check "$source" 1 ;;
