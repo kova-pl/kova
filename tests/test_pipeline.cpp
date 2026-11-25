@@ -1598,6 +1598,7 @@ fn main() {
 void test_restricted_const_generics() {
     expect_compile_error("E0870", "struct A[const N: f64] { n: i64 }");
     expect_compile_error("E0871", "fn f(x: [2 + 1]i64) {}");
+    expect_compile_error("E0871", "struct Bad[const N: usize] { data: [N + 1]i64 }");
     expect_compile_error("E0871", "fn f[const N: usize]() {}; fn g() { f[1 + 2]() }");
     expect_compile_error("E0872", "fn f[const N: usize]() {}; fn g(n: usize) { f[n]() }");
     expect_compile_error("E0872", "const N: bool = true; fn f(x: [N]i64) {}");
@@ -1624,6 +1625,9 @@ fn head[T, const N: usize](values: [N]T) -> T {
 fn size[const N: usize](x: i64) -> i64 {
     return (N as i64) + x
 }
+fn array_size[const N: usize]() -> i64 {
+    return sizeof[[N]i64]()
+}
 fn increment(x: i64) -> i64 {
     return x + 1
 }
@@ -1638,6 +1642,8 @@ fn main() {
     assert_eq(table[i](41), 42)
     assert_eq(size[FOUR](38), size[4](38))
     assert_eq(size[5](37), 42)
+    assert_eq(array_size[4](), 32)
+    assert_eq(array_size[5](), 40)
     assert_eq(sizeof[FixedBuf[i64, FOUR]](), 32)
     assert_eq(a.len, 4)
 }

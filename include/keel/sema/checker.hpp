@@ -92,7 +92,7 @@ struct SemaResult {
         return found == ordinary->second.end() ? nullptr : &found->second;
     }
     SemTypeId select_recv_type = kInvalidType;
-    std::unordered_map<uint32_t, SemTypeId> sizeof_types;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, SemTypeId>> sizeof_types;
     std::unordered_map<std::string, std::vector<TraitMethodSig>> traits;
     std::vector<VtableInfo> vtables;
     std::unordered_set<std::string> trait_mut_receivers;
@@ -170,6 +170,7 @@ private:
     std::unordered_map<std::string, ScalarSource> scalar_sources_;
     std::unordered_set<std::string> active_scalars_;
     SemTypeId const_parameter_type(const TypeParam& param);
+    void validate_generic_array_types(const DeclNode& declaration);
     SemTypeId resolve_const_argument(TypeId argument, SemTypeId expected);
     SemTypeId resolve_scalar(ExprId expression, SemTypeId expected, bool array_length = false);
     SemTypeId scalar_name(std::string_view name, SemTypeId expected, Span span, bool array_length = false);

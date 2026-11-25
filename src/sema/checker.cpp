@@ -1185,13 +1185,7 @@ void Checker::collect_decls(const FileAst& file) {
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
         current_pkg_ = d.package_name;
-        std::visit([&](const auto& decl) {
-            if constexpr (requires { decl.type_params; }) {
-                for (const auto& param : decl.type_params) {
-                    if (param.const_type.valid()) (void)const_parameter_type(param);
-                }
-            }
-        }, d.kind);
+        validate_generic_array_types(d);
         if (auto* s = std::get_if<StructDecl>(&d.kind)) {
             if (!s->type_params.empty()) continue;
             if (auto tid = lookup_type(s->name)) {
@@ -2170,11 +2164,13 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             return res_.types.error_type();
                         }
                         if (name == "sizeof" && e.args.size() == 1) {
-                            res_.sizeof_types[id.index] = check_expr(e.args.front());
+                            const auto subject = check_expr(e.args.front());
+                            res_.sizeof_types[current_mono_fn_][id.index] = subject;
                             return res_.types.i64_type();
                         }
                         if (name == "sizeof" && e.args.empty() && id_e->type_args.size() == 1) {
-                            res_.sizeof_types[id.index] = resolve_type(id_e->type_args.front());
+                            const auto subject = resolve_type(id_e->type_args.front());
+                            res_.sizeof_types[current_mono_fn_][id.index] = subject;
                             return res_.types.i64_type();
                         }
                         if (const auto* local = res_.symbols.lookup_var(name)) {

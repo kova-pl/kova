@@ -506,8 +506,9 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 if (sema_.types.is_dyn_trait(ty)) return maybe_coerce_dyn(std::move(operand), ty);
                 return std::make_unique<IrExpr>(IrExpr{ty, IrCast{std::move(operand), ty}});
             } else if constexpr (std::is_same_v<T, CallExpr>) {
-                if (auto it = sema_.sizeof_types.find(id.index); it != sema_.sizeof_types.end()) {
-                    return std::make_unique<IrExpr>(IrExpr{ty, IrSizeOf{it->second}});
+                if (auto size = sema_.sizeof_types.find(current_mono_fn_); size != sema_.sizeof_types.end()) {
+                    if (auto subject = size->second.find(id.index); subject != size->second.end())
+                        return std::make_unique<IrExpr>(IrExpr{ty, IrSizeOf{subject->second}});
                 }
                 if (auto it = sema_.context_get_types.find(id.index); it != sema_.context_get_types.end()) {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrContextGet{0, it->second, lower_expr(e.args.front())}});

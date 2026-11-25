@@ -6,6 +6,55 @@ SemTypeId Checker::const_parameter_type(const TypeParam& param) {
     return res_.types.error_type();
 }
 
+void Checker::validate_generic_array_types(const DeclNode& declaration) {
+    std::visit([&](const auto& decl) {
+        if constexpr (requires { decl.type_params; }) {
+            if (decl.type_params.empty()) return;
+            std::unordered_map<std::string, SemTypeId> scalars;
+            for (const auto& param : decl.type_params) {
+                if (param.const_type.valid()) scalars.emplace(param.name, const_parameter_type(param));
+            }
+            const auto inspect = [&](auto&& inspect, TypeId id) -> void {
+                if (!id.valid()) return;
+                const auto& node = ast_.types.get(id.index);
+                const auto nested = [&](TypeId type) { inspect(inspect, type); };
+                std::visit([&](const auto& type) {
+                    using T = std::decay_t<decltype(type)>;
+                    if constexpr (std::is_same_v<T, FixedArrayType>) {
+                        const auto& length = ast_.exprs.get(type.length.index);
+                        const auto* name = std::get_if<IdentExpr>(&length.kind);
+                        const auto param = name ? scalars.find(join_path(name->path)) : scalars.end();
+                        if (param == scalars.end()) {
+                            (void)resolve_scalar(type.length, res_.types.usize_type(), true);
+                        } else if (!res_.types.is_error(param->second) && !res_.types.is_int(param->second)) {
+                            diag_.error("E0872", length.span, "array length requires an integer const parameter");
+                        }
+                    }
+                    if constexpr (requires { type.element; }) nested(type.element);
+                    if constexpr (requires { type.elem; }) nested(type.elem);
+                    if constexpr (requires { type.inner; }) nested(type.inner);
+                    if constexpr (requires { type.trait_type; }) nested(type.trait_type);
+                    if constexpr (requires { type.ret; }) nested(type.ret);
+                    if constexpr (requires { type.params; }) for (auto param : type.params) nested(param);
+                    if constexpr (requires { type.members; }) for (auto member : type.members) nested(member);
+                    if constexpr (requires { type.type_args; }) for (auto arg : type.type_args) nested(arg);
+                }, node.kind);
+            };
+            const auto inspect_type = [&](TypeId id) { inspect(inspect, id); };
+            if constexpr (requires { decl.fields; }) for (const auto& field : decl.fields) inspect_type(field.type);
+            if constexpr (requires { decl.params; }) for (const auto& param : decl.params) inspect_type(param.type);
+            if constexpr (requires { decl.ret_type; }) inspect_type(decl.ret_type);
+            if constexpr (requires { decl.target; }) inspect_type(decl.target);
+            if constexpr (requires { decl.variants; }) {
+                for (const auto& variant : decl.variants) {
+                    for (auto field : variant.tuple_fields) inspect_type(field);
+                    for (const auto& field : variant.struct_fields) inspect_type(field.type);
+                }
+            }
+        }
+    }, declaration.kind);
+}
+
 SemTypeId Checker::canonical_scalar(SemTypeId type, uint64_t magnitude, bool negative, Span span) {
     const auto width = res_.types.int_bit_width(type);
     const bool signed_type = res_.types.is_signed_int(type);
@@ -170,7 +219,7 @@ std::vector<SemTypeId> Checker::deduce_generic_arguments(const FnDecl& fn, const
     for (size_t i = 0; i < result.size(); ++i) {
         if (result[i] != kInvalidType) continue;
         if (fn.type_params[i].const_type.valid()) {
-            diag_.error("E0872", span, "cannot deduct const argument " + fn.type_params[i].name);
+            diag_.error("E0872", span, "cannot deduce const argument " + fn.type_params[i].name);
             result[i] = res_.types.error_type();
         } else {
             result[i] = res_.types.i64_type();
