@@ -4,15 +4,92 @@ package std.cache
 
 import std.json
 
-extern "c" fn calloc(count: i64, size: i64) -> i64
-extern "c" fn free(address: i64) -> void
-extern "c" fn keel_atomic_i64_load(address: i64, order: i32) -> i64
-extern "c" fn keel_atomic_i64_store(address: i64, value: i64, order: i32) -> void
+struct NativeCacheBlock {
+    address: i64,
+    generation: u64,
+}
+
+extern "c" fn keel_chunk_mgr_create(bytes: i64) -> i64
+extern "c" fn keel_chunk_mgr_alloc(handle: i64, bytes: i64) -> NativeCacheBlock
+extern "c" fn keel_chunk_mgr_dispose(handle: i64) -> void
+extern "c" fn keel_atomic_i64_fetch_add(address: i64, delta: i64, order: i32) -> i64
+extern "c" fn memset(address: i64, byte: i32, bytes: i64) -> i64
+
+fn cache_page_words() -> i64 { return 4096 }
+
+fn read_cache_word(address: i64) -> i64 {
+    return unsafe { keel_atomic_i64_fetch_add(address, 0, 0) }
+}
+
+fn write_cache_word(address: i64, value: i64) -> void {
+    // Each block has one owner. Widen the difference before reducing to
+    // the modulo-64-bit delta used by the runtime atomic operation.
+    let change = (value as i128) - (read_cache_word(address) as i128)
+    let _previous = unsafe { keel_atomic_i64_fetch_add(address, change as i64, 0) }
+}
+
+// Internal standard-library backing for the bootstrap value-handle ABI.
+// Cache and resilience share one set of native declarations. The owner
+// accesses the block serially and destroys it once.
+pub struct CacheWordStorage {
+    head: i64,
+    size: i64,
+}
+
+impl CacheWordStorage {
+    pub fn create(count: i64) -> CacheWordStorage {
+        assert_eq(if count > 0 { 1 } else { 0 }, 1)
+        let width = cache_page_words()
+        let mut remaining = (count - 1) / width + 1
+        let mut head = 0
+        while remaining > 0 {
+            remaining -= 1
+            let words = count - remaining * width
+            let used = if words < width { words } else { width }
+            let bytes = (used + 2) * 8
+            let chunk = unsafe { keel_chunk_mgr_create(65536) }
+            assert_eq(if chunk != 0 { 1 } else { 0 }, 1)
+            let raw = unsafe { keel_chunk_mgr_alloc(chunk, bytes) }
+            assert_eq(if raw.address != 0 { 1 } else { 0 }, 1)
+            let _cleared = unsafe { memset(raw.address, 0, bytes) }
+            write_cache_word(raw.address, chunk)
+            write_cache_word(raw.address + 8, head)
+            head = raw.address
+        }
+        return CacheWordStorage { head: head, size: count }
+    }
+
+    fn address_at(self, mut word: i64) -> i64 {
+        assert_eq(if word >= 0 && word < self.size { 1 } else { 0 }, 1)
+        let mut page = self.head
+        while word >= cache_page_words() {
+            page = read_cache_word(page + 8)
+            word -= cache_page_words()
+        }
+        return page + (word + 2) * 8
+    }
+
+    pub fn load(self, word: i64) -> i64 { return read_cache_word(self.address_at(word)) }
+
+    pub fn store(self, word: i64, value: i64) -> void {
+        write_cache_word(self.address_at(word), value)
+    }
+
+    pub fn destroy(self) -> void {
+        let mut page = self.head
+        while page != 0 {
+            let next = read_cache_word(page + 8)
+            let chunk = read_cache_word(page)
+            unsafe { keel_chunk_mgr_dispose(chunk) }
+            page = next
+        }
+    }
+}
 
 // The cache has one owner. Use on one worker or serialize access externally.
 // Destroy it once after use. The cache owns copies of stored keys and values.
 pub struct Cache {
-    words: i64,
+    words: CacheWordStorage,
     capacity: i64,
 }
 
@@ -27,8 +104,7 @@ impl Cache {
     pub fn create(capacity: i64) -> Cache {
         let slots = if capacity > 0 { capacity } else { 0 }
         assert_eq(if slots <= (9223372036854775807 / 8 - 6) / 6 { 1 } else { 0 }, 1)
-        let words = unsafe { calloc(6 + slots * 6, 8) }
-        assert_eq(if words != 0 { 1 } else { 0 }, 1)
+        let words = CacheWordStorage.create(6 + slots * 6)
         return Cache { words: words, capacity: slots }
     }
 
@@ -36,11 +112,11 @@ impl Cache {
     // slot holds key/value buffers, insertion time, TTL, and list links.
     // Slots are one-based, with 0 denoting a missing link.
     fn load(self, word: i64) -> i64 {
-        return unsafe { keel_atomic_i64_load(self.words + word * 8, 0) }
+        return self.words.load(word)
     }
 
     fn store(self, word: i64, value: i64) -> void {
-        unsafe { keel_atomic_i64_store(self.words + word * 8, value, 0) }
+        self.words.store(word, value)
     }
 
     fn read_slot(self, slot: i64, field: i64) -> i64 {
@@ -151,6 +227,6 @@ impl Cache {
 
     pub fn destroy(self) -> void {
         while self.len() > 0 { self.remove(self.load(4)) }
-        unsafe { free(self.words) }
+        self.words.destroy()
     }
 }

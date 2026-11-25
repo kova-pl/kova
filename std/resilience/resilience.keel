@@ -2,49 +2,21 @@
 
 package std.resilience
 
-extern "c" fn calloc(count: i64, size: i64) -> i64
-extern "c" fn free(address: i64) -> void
-extern "c" fn keel_atomic_i64_load(address: i64, order: i32) -> i64
-extern "c" fn keel_atomic_i64_store(address: i64, value: i64, order: i32) -> void
-
-// Fixed-size state behind a value handle, matching the bootstrap ABI.
-struct ResilienceWords {
-    address: i64,
-}
-
-impl ResilienceWords {
-    fn create(count: i64) -> ResilienceWords {
-        let address = unsafe { calloc(count, 8) }
-        assert_eq(if address != 0 { 1 } else { 0 }, 1)
-        return ResilienceWords { address: address }
-    }
-
-    fn load(self, index: i64) -> i64 {
-        return unsafe { keel_atomic_i64_load(self.address + index * 8, 0) }
-    }
-
-    fn store(self, index: i64, value: i64) -> void {
-        unsafe { keel_atomic_i64_store(self.address + index * 8, value, 0) }
-    }
-
-    fn destroy(self) -> void {
-        unsafe { free(self.address) }
-    }
-}
+import std.cache
 
 // Starts full. One owner uses the bucket serially and calls destroy once.
 pub struct TokenBucket {
     capacity: i64,
     refill_per_sec: i64,
     // Whole tokens, fractional nanotokens, last clock, clock initialized.
-    words: ResilienceWords,
+    words: CacheWordStorage,
 }
 
 impl TokenBucket {
     pub fn create(cap: i64, refill_per_sec: i64) -> TokenBucket {
         let capacity = if cap > 0 { cap } else { 0 }
         let rate = if refill_per_sec > 0 { refill_per_sec } else { 0 }
-        let words = ResilienceWords.create(4)
+        let words = CacheWordStorage.create(4)
         words.store(0, capacity)
         return TokenBucket { capacity: capacity, refill_per_sec: rate, words: words }
     }
@@ -87,7 +59,7 @@ pub struct CircuitBreaker {
     failure_threshold: i64,
     open_duration_ns: i64,
     // State tag, consecutive failures, last opening time.
-    words: ResilienceWords,
+    words: CacheWordStorage,
 }
 
 impl CircuitBreaker {
@@ -95,7 +67,7 @@ impl CircuitBreaker {
         return CircuitBreaker {
             failure_threshold: if failure_threshold > 0 { failure_threshold } else { 1 },
             open_duration_ns: if open_duration_ns > 0 { open_duration_ns } else { 0 },
-            words: ResilienceWords.create(3),
+            words: CacheWordStorage.create(3),
         }
     }
 
