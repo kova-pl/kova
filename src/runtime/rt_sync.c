@@ -1216,8 +1216,13 @@ void keel_task_scope_group_init(keel_task_scope_group_t* grp, keel_cancel_state_
     keel_cancel_init(&grp->root_cancel, parent, deadline_ns);
 }
 
+static bool scope_deadline_expired(int64_t deadline_ns) {
+    return deadline_ns > 0 && keel_monotonic_now_ns() >= (uint64_t)deadline_ns;
+}
+
 int keel_task_scope_spawn(keel_task_scope_group_t* grp, keel_scoped_task_fn fn, void* arg) {
-    if (!grp || grp->task_count >= KEEL_SCOPE_MAX_TASKS) return -1;
+    if (!grp || grp->task_count >= KEEL_SCOPE_MAX_TASKS ||
+        scope_deadline_expired(grp->root_cancel.deadline_ns)) return -1;
     int idx = (int)grp->task_count++;
     keel_scoped_task_t* t = &grp->tasks[idx];
     memset(t, 0, sizeof(*t));
@@ -1353,7 +1358,8 @@ static void group_child_run(void* arg) {
 
 static keel_spawn_err_t task_group_spawn(task_group_t* group, keel_scoped_task_fn fn, void* arg) {
     keel_os_mutex_lock(&group->drain.gate);
-    if (group->closing || keel_cancel_is_canceled(&group->cancel)) {
+    if (group->closing || scope_deadline_expired(group->cancel.deadline_ns) ||
+        keel_cancel_is_canceled(&group->cancel)) {
         keel_os_mutex_unlock(&group->drain.gate);
         return KEEL_SPAWN_SHUTTING_DOWN;
     }
@@ -1427,7 +1433,15 @@ void keel_vscope_cancel(keel_vscope_t* scope) {
 int keel_vscope_join(keel_vscope_t* scope) {
     task_group_t* group = &scope->group;
     task_group_close(group);
-    task_group_wait(group);
+    int64_t deadline = group->cancel.deadline_ns;
+    keel_wait_status_t status = sync_wait(&group->drain, group, task_group_drained, NULL,
+                                          false, NULL, deadline);
+    if (status == KEEL_SYNC_WAIT_TIMED_OUT) {
+        keel_cancel_trigger(&group->cancel);
+        task_group_wait(group);
+    } else if (status != KEEL_WAIT_OK) {
+        abort();
+    }
     if (group->first_error) return group->first_error;
     if (group->canceled_child || keel_cancel_is_canceled(&group->cancel)) return -1;
     return 0;

@@ -733,6 +733,57 @@ static int increment_scope_child(keel_cancel_state_t*, void* arg, int64_t*) {
     return 0;
 }
 
+static void test_scope_deadlines() {
+    auto* local = keel_local_sched_create(0);
+    check(local, "create deadline test LocalTaskMgr");
+    keel_cancel_state_t parent;
+    keel_cancel_init(&parent, nullptr, 1);
+    std::atomic<int> calls{0};
+    keel_task_scope_group_t legacy;
+    keel_task_scope_group_init(&legacy, &parent, 0);
+    check(keel_task_scope_spawn(&legacy, increment_scope_child, &calls) == -1 &&
+              legacy.task_count == 0, "legacy scope rejects an expired inherited deadline");
+    auto* expired = keel_vscope_create_local(local, &parent, 0);
+    check(expired && keel_vscope_spawn(expired, increment_scope_child, &calls) ==
+              KEEL_SPAWN_SHUTTING_DOWN && keel_vscope_join(expired) == -1 && calls == 0,
+          "expired virtual scope rejects admission and joins canceled");
+    keel_vscope_destroy(expired);
+
+    struct {
+        keel_local_sched_t* local;
+        keel_completion_t canceled;
+        bool cleaned = false;
+        bool joined = false;
+    } test{.local = local, .canceled = {}};
+    keel_completion_init(&test.canceled);
+    auto joiner = [](void* arg) {
+        auto& state = *static_cast<decltype(test)*>(arg);
+        auto* scope = keel_vscope_create_local(state.local, nullptr, after(second / 5));
+        auto child = [](keel_cancel_state_t* cancel, void* ctx, int64_t*) {
+            auto& child_state = *static_cast<decltype(test)*>(ctx);
+            auto notify = [](void* completion) {
+                keel_completion_signal(static_cast<keel_completion_t*>(completion));
+            };
+            auto* sub = keel_cancel_subscribe(cancel, notify, &child_state.canceled);
+            check(sub && keel_completion_wait(&child_state.canceled, nullptr, 0) == KEEL_WAIT_OK &&
+                      keel_cancel_is_canceled(cancel), "join deadline cancels the parked child");
+            keel_cancel_unsubscribe(sub);
+            keel_coro_yield();
+            check(!child_state.joined, "join stays parked while canceled child cleans up");
+            child_state.cleaned = true;
+            return 0;
+        };
+        check(scope && keel_vscope_spawn(scope, child, arg) == KEEL_SPAWN_OK, "spawn deadline child");
+        check(keel_vscope_join(scope) == -1 && state.cleaned, "timed join drains child cleanup");
+        state.joined = true;
+        keel_vscope_destroy(scope);
+    };
+    check(keel_local_sched_spawn(local, joiner, &test) == KEEL_SPAWN_OK &&
+              keel_local_sched_wait_idle(local, after(5 * second)) && test.joined,
+          "scope deadline test drains on a single carrier");
+    keel_local_sched_destroy(local);
+}
+
 static void test_scope_exit_races() {
     auto* ws = keel_ws_sched_create(4, 0);
     check(ws, "create scope exit race scheduler");
@@ -856,6 +907,7 @@ int main() {
     test_once_retry();
     test_singleflight_and_once_map();
     test_structured_scopes();
+    test_scope_deadlines();
     test_scope_exit_races();
     test_supervisor_drain();
     return 0;
