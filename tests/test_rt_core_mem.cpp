@@ -263,6 +263,17 @@ static void test_chunk_watermark_and_freeze() {
     check(stats.cached_chunks == 0 && stats.checked_out == 0 && stats.frozen_chunks == 0,
           "destruction releases all returned chunks");
 
+    keel_chunk_pool_init(&pool);
+    auto* outstanding = static_cast<uint8_t*>(keel_chunk_pool_acquire_64k(&pool));
+    check(outstanding, "lease outstanding at pool close");
+    keel_chunk_pool_destroy(&pool);
+    outstanding[0] = 0xa1;
+    keel_chunk_pool_freeze_64k(&pool, outstanding);
+    check(!keel_chunk_pool_acquire_64k(&pool) && !keel_chunk_pool_is_frozen(&pool, outstanding) &&
+              keel_chunk_pool_stats(&pool).checked_out == 1, "closing keeps live leases valid until return");
+    keel_chunk_pool_release_64k(&pool, outstanding, true);
+    check(keel_chunk_pool_stats(&pool).checked_out == 0, "late return frees the closed pool's lease");
+
     const auto baseline = keel_global_chunk_pool_stats().checked_out;
     auto* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
     auto ref = keel_chunk_mgr_alloc(arena, 64);
@@ -273,6 +284,17 @@ static void test_chunk_watermark_and_freeze() {
           "destroy invalidates the arena and defers recycling while a borrow exists");
     keel_borrow_read_end(ref.ptr);
     check(keel_global_chunk_pool_stats().checked_out == baseline, "last borrow returns retired arena");
+
+    std::array<keel_chunk_mgr_t*, KEEL_CHUNK_POOL_CAP + 4> arenas{};
+    std::array<keel_managed_ref_t, arenas.size()> retired{};
+    for (size_t i = 0; i < arenas.size(); ++i) {
+        arenas[i] = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+        retired[i] = keel_chunk_mgr_alloc(arenas[i], 64);
+        check(keel_chunk_validate(retired[i]), "allocate enough arenas to overflow the chunk cache");
+    }
+    for (auto* mgr : arenas) keel_chunk_mgr_dispose(mgr);
+    for (auto old_ref : retired) check(!keel_chunk_validate(old_ref), "evicted arenas invalidate without reading their pages");
+    check(keel_global_chunk_pool_stats().checked_out == baseline, "eviction leaves no checked-out arenas");
 }
 
 static void test_slab_generations_and_borrows() {

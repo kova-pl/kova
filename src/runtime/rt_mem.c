@@ -181,7 +181,7 @@ void keel_chunk_pool_freeze_64k(keel_chunk_pool_t* pool, void* chunk) {
     if (!pool || !chunk) return;
     lock_chunks();
     chunk_record_t* entry = find_chunk(chunk);
-    if (entry && entry->pool == pool && entry->state == CHUNK_LEASED) {
+    if (!pool->closed && entry && entry->pool == pool && entry->state == CHUNK_LEASED) {
         entry->state = CHUNK_FROZEN;
         if (pool->frozen_count < KEEL_CHUNK_POOL_CAP) {
             pool->frozen_chunks[pool->frozen_count++] = chunk;

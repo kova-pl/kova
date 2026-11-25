@@ -96,8 +96,8 @@ void keel_chunk_pool_freeze_64k(keel_chunk_pool_t* pool, void* chunk);
 bool keel_chunk_pool_is_frozen(const keel_chunk_pool_t* pool, const void* chunk);
 keel_chunk_pool_stats_t keel_chunk_pool_stats(const keel_chunk_pool_t* pool);
 keel_chunk_pool_stats_t keel_global_chunk_pool_stats(void);
-/* Return normal leases and stop external operations before destruction.
- * Outstanding frozen leases may still be in use and remain mapped. */
+/* Close the pool and release its cache. Keep the pool storage alive through
+ * outstanding normal returns. Outstanding frozen leases remain mapped. */
 void keel_chunk_pool_destroy(keel_chunk_pool_t* pool);
 
 #ifdef __cplusplus
