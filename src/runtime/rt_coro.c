@@ -279,3 +279,174 @@ void keel_rwlock_mark_poisoned(keel_rwlock_t* rw) {
     rw->poisoned = true;
     atomic_store_explicit((_Atomic int32_t*)&rw->state, 0, memory_order_release);
 }
+
+#include "keel/runtime/rt_sync.h"
+
+void keel_wait_queue_init(keel_wait_queue_t* q) { memset(q, 0, sizeof(*q)); }
+
+void keel_wait_queue_push(keel_wait_queue_t* q, keel_wait_node_t* node) {
+    node->next = NULL;
+    node->woken = false;
+    if (!q->tail) {
+        q->head = q->tail = node;
+    } else {
+        q->tail->next = node;
+        q->tail = node;
+    }
+    q->count++;
+}
+
+bool keel_wait_queue_remove(keel_wait_queue_t* q, keel_wait_node_t* node) {
+    keel_wait_node_t* prev = NULL;
+    keel_wait_node_t* cur = q->head;
+    while (cur) {
+        if (cur == node) {
+            if (prev) prev->next = cur->next;
+            else q->head = cur->next;
+            if (q->tail == cur) q->tail = prev;
+            cur->next = NULL;
+            q->count--;
+            return true;
+        }
+        prev = cur;
+        cur = cur->next;
+    }
+    return false;
+}
+
+bool keel_wait_queue_wake_one(keel_wait_queue_t* q) {
+    if (!q->head) return false;
+    keel_wait_node_t* n = q->head;
+    q->head = n->next;
+    if (!q->head) q->tail = NULL;
+    n->next = NULL;
+    q->count--;
+    n->woken = true;
+    if (n->waker.wake_fn) n->waker.wake_fn(n->waker.carrier_ctx);
+    return true;
+}
+
+size_t keel_wait_queue_wake_all(keel_wait_queue_t* q) {
+    size_t woken = 0;
+    while (keel_wait_queue_wake_one(q)) woken++;
+    return woken;
+}
+
+void keel_oneshot_i64_init(keel_oneshot_i64_t* ch) { memset(ch, 0, sizeof(*ch)); }
+
+bool keel_oneshot_i64_send(keel_oneshot_i64_t* ch, int64_t val) {
+    if (ch->sent || ch->closed) return false;
+    ch->value = val;
+    ch->sent = true;
+    keel_wait_queue_wake_all(&ch->waiters);
+    return true;
+}
+
+bool keel_oneshot_i64_try_recv(keel_oneshot_i64_t* ch, int64_t* out) {
+    if (!ch->sent) return false;
+    if (out) *out = ch->value;
+    ch->closed = true;
+    return true;
+}
+
+void keel_watch_i64_init(keel_watch_i64_t* ch, int64_t initial) {
+    memset(ch, 0, sizeof(*ch));
+    ch->value = initial;
+    ch->version = 1;
+}
+
+void keel_watch_i64_send(keel_watch_i64_t* ch, int64_t val) {
+    ch->value = val;
+    ch->version++;
+    keel_wait_queue_wake_all(&ch->waiters);
+}
+
+bool keel_watch_i64_changed(const keel_watch_i64_t* ch, uint64_t* last_seen_ver, int64_t* out) {
+    if (!last_seen_ver || ch->version == *last_seen_ver) return false;
+    *last_seen_ver = ch->version;
+    if (out) *out = ch->value;
+    return true;
+}
+
+void keel_broadcast_i64_init(keel_broadcast_i64_t* ch) { memset(ch, 0, sizeof(*ch)); }
+
+void keel_broadcast_i64_send(keel_broadcast_i64_t* ch, int64_t val) {
+    ch->ring[ch->head_seq % KEEL_BROADCAST_CAP] = val;
+    ch->head_seq++;
+    keel_wait_queue_wake_all(&ch->waiters);
+}
+
+keel_bcast_status_t keel_broadcast_i64_try_recv(const keel_broadcast_i64_t* ch, uint64_t* cursor, int64_t* out, uint64_t* skipped) {
+    if (!cursor || *cursor >= ch->head_seq) return KEEL_BCAST_EMPTY;
+    uint64_t oldest = ch->head_seq > KEEL_BROADCAST_CAP ? (ch->head_seq - KEEL_BROADCAST_CAP) : 0;
+    if (*cursor < oldest) {
+        if (skipped) *skipped = oldest - *cursor;
+        *cursor = oldest;
+        return KEEL_BCAST_LAGGED;
+    }
+    if (out) *out = ch->ring[*cursor % KEEL_BROADCAST_CAP];
+    (*cursor)++;
+    return KEEL_BCAST_OK;
+}
+
+void keel_completion_init(keel_completion_t* c) { memset(c, 0, sizeof(*c)); }
+void keel_completion_complete(keel_completion_t* c) {
+    c->completed = true;
+    keel_wait_queue_wake_all(&c->waiters);
+}
+bool keel_completion_is_done(const keel_completion_t* c) { return c && c->completed; }
+
+void keel_semaphore_init(keel_semaphore_t* s, int64_t permits) {
+    memset(s, 0, sizeof(*s));
+    s->permits = permits;
+}
+bool keel_semaphore_try_acquire(keel_semaphore_t* s) {
+    if (s->permits <= 0) return false;
+    s->permits--;
+    return true;
+}
+void keel_semaphore_release(keel_semaphore_t* s) {
+    s->permits++;
+    keel_wait_queue_wake_one(&s->waiters);
+}
+
+void keel_upgradable_rwlock_init(keel_upgradable_rwlock_t* rw) { memset(rw, 0, sizeof(*rw)); }
+bool keel_upgradable_rwlock_try_read(keel_upgradable_rwlock_t* rw) {
+    if (rw->poisoned || rw->writing) return false;
+    rw->readers++;
+    return true;
+}
+void keel_upgradable_rwlock_read_unlock(keel_upgradable_rwlock_t* rw) {
+    if (rw->readers > 0) rw->readers--;
+}
+bool keel_upgradable_rwlock_try_upgradable(keel_upgradable_rwlock_t* rw) {
+    if (rw->poisoned || rw->writing || rw->has_upgrader) return false;
+    rw->has_upgrader = true;
+    return true;
+}
+bool keel_upgradable_rwlock_upgrade_to_write(keel_upgradable_rwlock_t* rw) {
+    if (rw->poisoned || !rw->has_upgrader || rw->readers > 0) return false;
+    rw->has_upgrader = false;
+    rw->writing = true;
+    return true;
+}
+void keel_upgradable_rwlock_write_unlock(keel_upgradable_rwlock_t* rw) {
+    rw->writing = false;
+}
+
+void keel_singleflight_init(keel_singleflight_t* sf) { memset(sf, 0, sizeof(*sf)); }
+int64_t keel_singleflight_do(keel_singleflight_t* sf, int64_t key, keel_sf_loader_fn loader, void* ctx, bool* shared) {
+    for (size_t i = 0; i < sf->count; ++i) {
+        if (sf->entries[i].key == key && sf->entries[i].ready) {
+            sf->entries[i].calls++;
+            if (shared) *shared = true;
+            return sf->entries[i].value;
+        }
+    }
+    int64_t val = loader ? loader(key, ctx) : 0;
+    if (sf->count < 32) {
+        sf->entries[sf->count++] = (keel_singleflight_entry_t){key, val, true, 1};
+    }
+    if (shared) *shared = false;
+    return val;
+}

@@ -1,3 +1,4 @@
+#include "keel/runtime/rt_sync.h"
 #include "keel/runtime/rt_alloc.h"
 #include <cstring>
 #include "keel/runtime/rt_sim.h"
@@ -332,6 +333,63 @@ static void test_rt_std_alloc_and_chunk_pool() {
     keel_chunk_pool_destroy(&pool);
 }
 
+
+static int g_waker_hits = 0;
+static void on_sync_wake(void* ctx) { (void)ctx; g_waker_hits++; }
+static int g_sf_loader_runs = 0;
+static int64_t sf_load(int64_t key, void* ctx) { (void)ctx; g_sf_loader_runs++; return key * 100; }
+
+static void test_rt_std_sync_primitives() {
+    // 1. WaitQueue + Waker
+    g_waker_hits = 0;
+    keel_wait_queue_t q;
+    keel_wait_queue_init(&q);
+    keel_wait_node_t n1 = {{nullptr, on_sync_wake}, 1, 0, false, nullptr};
+    keel_wait_node_t n2 = {{nullptr, on_sync_wake}, 2, 0, false, nullptr};
+    keel_wait_queue_push(&q, &n1);
+    keel_wait_queue_push(&q, &n2);
+    check(keel_wait_queue_remove(&q, &n1) && q.count == 1, "WaitQueue removes canceled node cleanly");
+    check(keel_wait_queue_wake_all(&q) == 1 && g_waker_hits == 1 && n2.woken, "WaitQueue wakes remaining waiter");
+
+    // 2. oneshot / watch / broadcast (with Lagged)
+    keel_oneshot_i64_t os;
+    keel_oneshot_i64_init(&os);
+    int64_t v = 0;
+    check(keel_oneshot_i64_send(&os, 77) && !keel_oneshot_i64_send(&os, 88), "oneshot single-send");
+    check(keel_oneshot_i64_try_recv(&os, &v) && v == 77, "oneshot recv");
+
+    keel_watch_i64_t wt;
+    keel_watch_i64_init(&wt, 10);
+    uint64_t ver = 0;
+    check(keel_watch_i64_changed(&wt, &ver, &v) && v == 10, "watch initial");
+    check(!keel_watch_i64_changed(&wt, &ver, &v), "watch unchanged");
+    keel_watch_i64_send(&wt, 20);
+    check(keel_watch_i64_changed(&wt, &ver, &v) && v == 20, "watch updated");
+
+    keel_broadcast_i64_t bc;
+    keel_broadcast_i64_init(&bc);
+    for (int64_t i = 0; i < 20; ++i) keel_broadcast_i64_send(&bc, i);
+    uint64_t cur = 0, skipped = 0;
+    check(keel_broadcast_i64_try_recv(&bc, &cur, &v, &skipped) == KEEL_BCAST_LAGGED && skipped == 4, "broadcast detects Lagged");
+    check(keel_broadcast_i64_try_recv(&bc, &cur, &v, &skipped) == KEEL_BCAST_OK && v == 4, "broadcast resumes at oldest");
+
+    // 3. UpgradableRwLock & SingleFlight
+    keel_upgradable_rwlock_t urw;
+    keel_upgradable_rwlock_init(&urw);
+    check(keel_upgradable_rwlock_try_read(&urw) && keel_upgradable_rwlock_try_upgradable(&urw), "reader + upgrader coexist");
+    check(!keel_upgradable_rwlock_upgrade_to_write(&urw), "cannot upgrade while reader active");
+    keel_upgradable_rwlock_read_unlock(&urw);
+    check(keel_upgradable_rwlock_upgrade_to_write(&urw), "upgrade succeeds when readers == 0");
+    keel_upgradable_rwlock_write_unlock(&urw);
+
+    keel_singleflight_t sf;
+    keel_singleflight_init(&sf);
+    g_sf_loader_runs = 0;
+    bool sh1 = true, sh2 = false;
+    check(keel_singleflight_do(&sf, 7, sf_load, nullptr, &sh1) == 700 && !sh1, "singleflight leader runs loader");
+    check(keel_singleflight_do(&sf, 7, sf_load, nullptr, &sh2) == 700 && sh2 && g_sf_loader_runs == 1, "singleflight coalesces");
+}
+
 int main() {
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();
@@ -343,6 +401,7 @@ int main() {
     test_rt_manual_clock_test_domain_fuzz_bench();
     test_rt_sim_universe_net_and_storage();
     test_rt_std_alloc_and_chunk_pool();
+    test_rt_std_sync_primitives();
     if (g_failed == 0) {
         std::cout << "All keel runtime tests passed!\n";
         return 0;
