@@ -590,6 +590,8 @@ private:
     llvm::Value* emit_lvalue_ptr(const ir::IrExpr& e) {
         if (auto* v = std::get_if<ir::IrVar>(&e.kind)) {
             if (auto* found = lookup_var(v->name)) return found->first;
+        } else if (const auto* index = std::get_if<ir::IrSliceByte>(&e.kind)) {
+            return slice_element_address(*index);
         } else if (auto* f = std::get_if<ir::IrField>(&e.kind)) {
             if (tp_.is_heap_ref(f->base->type)) {
                 sema::SemTypeId inner = std::get<sema::HeapRefSem>(tp_.get(f->base->type).kind).inner;
@@ -1173,12 +1175,8 @@ private:
                 } else if constexpr (std::is_same_v<T, ir::IrSliceLen>) {
                     return slice_value(emit_expr(*e.base), e.base->type).length;
                 } else if constexpr (std::is_same_v<T, ir::IrSliceByte>) {
-                    const auto slice = slice_value(emit_expr(*e.base), e.base->type);
-                    auto* index = emit_expr(*e.index);
-                    emit_trap_branch(builder_.CreateICmpUGE(index, slice.length), "slice index out of bounds");
-                    auto* element = slice_element(e.base->type);
-                    return builder_.CreateAlignedLoad(element,
-                        builder_.CreateInBoundsGEP(element, slice.data, index), llvm::Align(1));
+                    auto* address = slice_element_address(e);
+                    return address ? builder_.CreateAlignedLoad(llvm_type(expr.type), address, llvm::Align(1)) : nullptr;
                 } else if constexpr (std::is_same_v<T, ir::IrSliceSub>) {
                     const auto slice = slice_value(emit_expr(*e.base), e.base->type);
                     auto* start = emit_expr(*e.start);
@@ -1255,8 +1253,12 @@ private:
                     auto* call = builder_.CreateCall(signature, callee, args);
                     return signature->getReturnType()->isVoidTy() ? nullptr : call;
                 } else if constexpr (std::is_same_v<T, ir::IrCall>) {
-                    if (e.callee == "__keel_likely" || e.callee == "__keel_unlikely")
-                        return emit_expr(*e.args.front());
+                    if (e.callee == "__keel_likely" || e.callee == "__keel_unlikely") {
+                        auto* condition = emit_expr(*e.args.front());
+                        if (!condition || builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                        return builder_.CreateIntrinsic(llvm::Intrinsic::expect, {i1_ty()},
+                            {condition, builder_.getInt1(e.callee == "__keel_likely")});
+                    }
                     const auto target = runtime_symbol(e.callee);
                     llvm::Function* callee = fn_map_[target];
                     if (!callee) return nullptr;
@@ -3259,6 +3261,10 @@ private:
 
     bool is_place(const ir::IrExpr& place) const {
         if (std::holds_alternative<ir::IrVar>(place.kind)) return true;
+        if (const auto* index = std::get_if<ir::IrSliceByte>(&place.kind)) {
+            const auto* slice = tp_.slice(index->base->type);
+            return slice && slice->is_mut;
+        }
         if (const auto* field = std::get_if<ir::IrField>(&place.kind)) {
             return tp_.is_heap_ref(field->base->type) || is_place(*field->base);
         }

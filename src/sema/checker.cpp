@@ -1358,6 +1358,13 @@ bool Checker::is_lvalue_mutable(ExprId id, Span span) {
             }
             return true;
         }
+    } else if (const auto* index = std::get_if<IndexExpr>(&e.kind)) {
+        const auto* slice = res_.types.slice(res_.type_of(index->base, current_mono_fn_));
+        if (!slice || !slice->is_mut) {
+            diag_.error("E0203", span, "cannot assign through an immutable slice or String");
+            return false;
+        }
+        return true;
     } else if (auto* f = std::get_if<FieldExpr>(&e.kind)) {
         SemTypeId base_t = res_.type_of(f->base, current_mono_fn_);
         if (res_.types.is_heap_ref(base_t)) {

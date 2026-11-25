@@ -439,7 +439,14 @@ private:
             } else if constexpr (std::is_same_v<T, BranchHintExpr>) {
                 expr(e.condition, Use::Read);
             } else if constexpr (std::is_same_v<T, TemplateExpr>) {
+                const auto start = cursor_;
                 for (const auto& hole : e.holes) expr(hole.expr, Use::Read);
+                if (start && e.tag == TemplateTag::Log) {
+                    const auto join = this->node();
+                    edge(start, join);
+                    edge(cursor_, join);
+                    cursor_ = join;
+                }
             } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
                 for (auto item : e.elems) expr(item, Use::Escape);
             } else if constexpr (std::is_same_v<T, CallExpr>) {

@@ -618,7 +618,7 @@ void Lexer::lex_template(std::vector<Token>& out, Token tag) {
             advance();
             return;
         }
-        if (next == '\\' && pos_ + 1 < src_.text().size()) {
+        if (next == '\\' && peek(1) != '{' && peek(1) != '}' && pos_ + 1 < src_.text().size()) {
             advance();
             advance();
         } else if ((next == '{' || next == '}') && peek(1) == next) {

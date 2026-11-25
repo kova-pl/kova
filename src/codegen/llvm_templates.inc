@@ -179,6 +179,16 @@
         return slice ? llvm_type(slice->element) : i8_ty();
     }
 
+    llvm::Value* slice_element_address(const ir::IrSliceByte& expr) {
+        auto* base = emit_expr(*expr.base);
+        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        const auto slice = slice_value(base, expr.base->type);
+        auto* index = emit_expr(*expr.index);
+        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        emit_trap_branch(builder_.CreateICmpUGE(index, slice.length), "slice index out of bounds");
+        return builder_.CreateInBoundsGEP(slice_element(expr.base->type), slice.data, index);
+    }
+
     llvm::Value* slice_pair(llvm::Type* type, llvm::Value* data, llvm::Value* length) {
         auto* pair = builder_.CreateInsertValue(llvm::UndefValue::get(type), data, 0);
         return builder_.CreateInsertValue(pair, length, 1);

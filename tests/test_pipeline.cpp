@@ -74,7 +74,8 @@ private:
     std::filesystem::path directory_;
 };
 
-std::string compile_and_run_keel(const std::string& path, const std::string& name, int& rc_out) {
+std::string compile_and_run_keel(const std::string& path, const std::string& name, int& rc_out,
+                                 std::optional<bool> logging = {}) {
     keel::DiagEngine diag;
     keel::driver::LoadedProgram prog;
     keel::driver::ModuleLoader loader(diag);
@@ -120,7 +121,15 @@ std::string compile_and_run_keel(const std::string& path, const std::string& nam
 
     std::string stdout_text;
     if (ok_link) {
-        stdout_text = run_and_capture("\"" + bin + "\"", rc_out);
+        std::string command = "\"" + bin + "\"";
+        if (logging) {
+#if defined(_WIN32)
+            command = std::string(*logging ? "set \"KEEL_LOG=1\" && " : "set \"KEEL_LOG=0\" && ") + command;
+#else
+            command = std::string(*logging ? "KEEL_LOG=1 " : "KEEL_LOG=0 ") + command;
+#endif
+        }
+        stdout_text = run_and_capture(command, rc_out);
         fs::remove(bin, ec);
     } else {
         rc_out = -1;
@@ -597,13 +606,17 @@ fn main() -> i64 {
 void test_stage0_template_execution() {
     const TestSources sources("stage0_templates");
     const auto path = sources.put("templates.keel", R"keel(
-fn once(x: i64) -> i64 {
+fn once(x: i64, counter: []mut i64) -> i64 {
+    counter[0] += 1
     print_i64(x)
     return x
 }
 fn main() -> i64 {
-    let values = f"{{{once(1)}{once(2):X}}} {1.25:.1f} {-0.0} {"a\"b":?} {'界'}"
+    let counter: []mut i64 = [0]
+    let values = f"{{{once(1, counter)}{once(2, counter):X}}} {1.25:.1f} {-0.0} {"a\"b":?} {'界'}"
     println(values)
+    println(f"{0.0 / 0.0} {1.0 / 0.0}")
+    assert_eq(counter[0], 2)
     let input = "a'; b"
     let query = sql"SELECT x FROM t WHERE name = {input} AND id = {42}"
     println(query.sql)
@@ -616,19 +629,24 @@ fn main() -> i64 {
     println(cmdline.program)
     assert_eq(cmdline.argv.len, 3)
     println(cmdline.argv[1])
-    log"disabled={once(9)} {once(8)}"
+    log"event={once(9, counter)} {once(8, counter)}"
+    println(f"calls={counter[0]}")
     return 0
 }
 )keel");
     int rc = -1;
-    const auto output = compile_and_run_keel(path, "stage0_templates", rc);
+    const auto output = compile_and_run_keel(path, "stage0_templates", rc, false);
     check(rc == 0, "tagged template program exits successfully");
     check(output.find("{12} 1.2 -0.0 \"a\\\"b\" 界") != std::string::npos,
           "format specifiers, debug quotes, and escaped braces");
     check(output.find("SELECT x FROM t WHERE name = $1 AND id = $2") != std::string::npos, "SQL uses placeholders");
     check(output.find("a'; b\ngit\na'; b") != std::string::npos, "SQL parameter and command argv keep literal data");
-    check(output.find("disabled=") == std::string::npos && output.find('9') == std::string::npos &&
-        output.find('8') == std::string::npos, "disabled log evaluates zero holes");
+    check(output.find("nan inf") != std::string::npos, "floating-point templates preserve NaN and infinity");
+    check(output.ends_with("calls=2\n") && output.find("event=") == std::string::npos,
+        "disabled log evaluates zero holes");
+    const auto enabled = compile_and_run_keel(path, "stage0_templates_enabled", rc, true);
+    check(rc == 0 && enabled.ends_with("9\n8\nevent=9 8\ncalls=4\n"),
+        "enabled log evaluates every hole once and in order");
 
     for (const auto& [program, expected] : std::vector<std::pair<std::string, std::string>>{
              {R"(struct Value {} fn f(v: Value) { let s = f"{v}" })", "E0833"},
