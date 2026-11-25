@@ -118,23 +118,36 @@ public:
     [[nodiscard]] SemTypeId f32_type() const noexcept { return f32_id_; }
     [[nodiscard]] SemTypeId char_type() const noexcept { return char_id_; }
     [[nodiscard]] SemTypeId bytes_type() const noexcept { return bytes_id_; }
-    [[nodiscard]] bool is_int(SemTypeId id) const noexcept {
-        if (id >= types_.size()) return false;
-        if (auto* p = std::get_if<PrimType>(&types_[id].kind)) {
-            switch (p->kind) {
-                case PrimType::Kind::I8: case PrimType::Kind::I16: case PrimType::Kind::I32:
-                case PrimType::Kind::I64: case PrimType::Kind::I128: case PrimType::Kind::ISize:
-                case PrimType::Kind::U8: case PrimType::Kind::U16: case PrimType::Kind::U32:
-                case PrimType::Kind::U64: case PrimType::Kind::U128: case PrimType::Kind::USize:
-                    return true;
-                default: return false;
-            }
+    [[nodiscard]] bool is_int_type(SemTypeId id) const noexcept { return int_bit_width(id) != 0; }
+    [[nodiscard]] bool is_signed_int(SemTypeId id) const noexcept {
+        switch (prim_kind(id)) {
+            case PrimType::Kind::I8: case PrimType::Kind::I16: case PrimType::Kind::I32:
+            case PrimType::Kind::I64: case PrimType::Kind::I128: case PrimType::Kind::ISize:
+                return true;
+            default: return false;
         }
-        return false;
     }
-    [[nodiscard]] bool is_float(SemTypeId id) const noexcept {
-        return id == f32_id_ || id == f64_id_;
+    [[nodiscard]] bool is_unsigned_int(SemTypeId id) const noexcept {
+        return is_int_type(id) && !is_signed_int(id);
     }
+    [[nodiscard]] bool is_float_type(SemTypeId id) const noexcept {
+        const auto kind = prim_kind(id);
+        return kind == PrimType::Kind::F32 || kind == PrimType::Kind::F64;
+    }
+    [[nodiscard]] bool is_char_type(SemTypeId id) const noexcept { return prim_kind(id) == PrimType::Kind::Char; }
+    [[nodiscard]] unsigned int_bit_width(SemTypeId id, unsigned pointer_bits = sizeof(void*) * 8) const noexcept {
+        switch (prim_kind(id)) {
+            case PrimType::Kind::I8: case PrimType::Kind::U8: return 8;
+            case PrimType::Kind::I16: case PrimType::Kind::U16: return 16;
+            case PrimType::Kind::I32: case PrimType::Kind::U32: return 32;
+            case PrimType::Kind::I64: case PrimType::Kind::U64: return 64;
+            case PrimType::Kind::I128: case PrimType::Kind::U128: return 128;
+            case PrimType::Kind::ISize: case PrimType::Kind::USize: return pointer_bits;
+            default: return 0;
+        }
+    }
+    [[nodiscard]] bool is_int(SemTypeId id) const noexcept { return is_int_type(id); }
+    [[nodiscard]] bool is_float(SemTypeId id) const noexcept { return id == f32_id_ || id == f64_id_; }
     [[nodiscard]] SemTypeId f64_type() const noexcept { return f64_id_; }
     [[nodiscard]] SemTypeId string_type() const noexcept { return string_id_; }
     [[nodiscard]] SemTypeId arena_mgr_type() const noexcept { return arena_mgr_id_; }
@@ -414,6 +427,13 @@ public:
     }
 
 private:
+    [[nodiscard]] PrimType::Kind prim_kind(SemTypeId id) const noexcept {
+        if (id < types_.size()) {
+            if (const auto* prim = std::get_if<PrimType>(&types_[id].kind)) return prim->kind;
+        }
+        return PrimType::Kind::Unknown;
+    }
+
     std::vector<SemType> types_;
     SemTypeId void_id_ = 0;
     SemTypeId bool_id_ = 0;
