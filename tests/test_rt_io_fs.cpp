@@ -28,6 +28,7 @@ namespace {
 
 using namespace std::chrono_literals;
 constexpr uint64_t second_ns = 1'000'000'000;
+constexpr std::string_view reactor_payload = "reactor payload";
 
 void require(bool check, const char* message) {
     if (check) return;
@@ -66,22 +67,32 @@ IoPair make_io_pair() {
 #endif
 }
 
-void write_payload(intptr_t fd, char byte) {
+void write_payload(intptr_t fd, std::string_view payload) {
+    while (!payload.empty()) {
 #if defined(_WIN32)
-    require(send(static_cast<SOCKET>(fd), &byte, 1, 0) == 1, "socket write failed");
+        auto n = send(static_cast<SOCKET>(fd), payload.data(), static_cast<int>(payload.size()), 0);
 #else
-    require(write(static_cast<int>(fd), &byte, 1) == 1, "pipe write failed");
+        auto n = write(static_cast<int>(fd), payload.data(), payload.size());
 #endif
+        require(n > 0, "endpoint write failed");
+        payload.remove_prefix(static_cast<size_t>(n));
+    }
 }
 
-void read_payload(intptr_t fd, char expected) {
-    char byte = 0;
+void read_payload(intptr_t fd) {
+    std::array<char, reactor_payload.size()> bytes{};
+    size_t read = 0;
+    while (read < bytes.size()) {
 #if defined(_WIN32)
-    require(recv(static_cast<SOCKET>(fd), &byte, 1, 0) == 1, "socket read failed");
+        auto n = recv(static_cast<SOCKET>(fd), bytes.data() + read,
+                      static_cast<int>(bytes.size() - read), 0);
 #else
-    require(read(static_cast<int>(fd), &byte, 1) == 1, "pipe read failed");
+        auto n = ::read(static_cast<int>(fd), bytes.data() + read, bytes.size() - read);
 #endif
-    require(byte == expected, "incorrect payload");
+        require(n > 0, "endpoint read failed");
+        read += static_cast<size_t>(n);
+    }
+    require(std::string_view(bytes.data(), bytes.size()) == reactor_payload, "incorrect payload");
 }
 
 void before_park(void* arg, keel_switch_stage_t stage) {
@@ -93,6 +104,7 @@ struct ReadWait {
     intptr_t fd;
     keel_cancel_state_t* cancel = nullptr;
     std::binary_semaphore parking{0};
+    std::binary_semaphore readable{0};
     std::binary_semaphore done{0};
     keel_io_err_t result = KEEL_IO_OTHER;
 };
@@ -103,7 +115,10 @@ void wait_for_read(void* arg) {
     wait.result = keel_reactor_wait_fd(wait.reactor, wait.fd, KEEL_REACTOR_READ,
                                       wait.cancel, keel_monotonic_now_ns() + 4 * second_ns);
     keel_carrier_set_switch_observer(nullptr, nullptr);
-    if (wait.result == KEEL_IO_OK) read_payload(wait.fd, 'R');
+    if (wait.result == KEEL_IO_OK) {
+        wait.readable.release();
+        read_payload(wait.fd);
+    }
     wait.done.release();
 }
 
@@ -128,8 +143,8 @@ void test_read_interleaving(bool work_stealing) {
         require(reader.parking.try_acquire_for(2s), "reader did not reach park");
         require(spawn(heartbeat, &beat) == KEEL_SPAWN_OK, "could not spawn heartbeat");
         require(beat.try_acquire_for(2s), "parked reader held up heartbeat");
-        require(!reader.done.try_acquire(), "reader woke without input");
-        write_payload(pair.writer, 'R');
+        require(!reader.readable.try_acquire(), "reader woke without input");
+        write_payload(pair.writer, reactor_payload);
     });
     const auto deadline = keel_monotonic_now_ns() + 5 * second_ns;
     require(ws ? keel_ws_sched_wait_idle(ws, deadline) : keel_local_sched_wait_idle(local, deadline),
@@ -219,9 +234,9 @@ void test_reactor_descriptor_reuse() {
     ReadWait current{reactor, reused_fd};
     std::thread renewed(wait_for_read, &current);
     require(current.parking.try_acquire_for(2s), "replacement reader did not park");
-    write_payload(old_pair.writer, 'x');
-    require(!current.done.try_acquire_for(20ms), "old pipe woke the replacement descriptor");
-    write_payload(replacement.writer, 'R');
+    write_payload(old_pair.writer, "stale payload");
+    require(!current.readable.try_acquire_for(20ms), "old pipe woke the replacement descriptor");
+    write_payload(replacement.writer, reactor_payload);
     require(current.done.try_acquire_for(2s), "replacement readiness was lost");
     renewed.join();
     require(current.result == KEEL_IO_OK, "replacement reader failed");
@@ -540,12 +555,16 @@ bool make_file_link(const fs::path& link, const fs::path& target) {
 
 void assert_blocked(keel_osfs_t* os, std::string_view path) {
     auto disk = keel_osfs_as_fs(os);
+    auto denied = [](keel_io_err_t status) {
+        return status == KEEL_IO_PERMISSION_DENIED || status == KEEL_IO_INVALID_PATH;
+    };
+    uint8_t buffer[32];
     uint8_t byte = 'X';
     size_t n;
-    require(disk.read_bounded(disk.ctx, path_view(path), &byte, 1, &n) != KEEL_IO_OK &&
-                atomic_write(disk, path, "changed") != KEEL_IO_OK &&
-                keel_osfs_write_at(os, path_view(path), 0, &byte, 1, &n) != KEEL_IO_OK &&
-                keel_osfs_remove(os, path_view(path)) != KEEL_IO_OK,
+    require(denied(disk.read_bounded(disk.ctx, path_view(path), buffer, sizeof(buffer), &n)) &&
+                denied(atomic_write(disk, path, "changed")) &&
+                denied(keel_osfs_write_at(os, path_view(path), 0, &byte, 1, &n)) &&
+                denied(keel_osfs_remove(os, path_view(path))),
             "OsFs accepted an escaping path");
 }
 
