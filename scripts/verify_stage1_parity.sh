@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|generators|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|generators|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=generators|--gate=stdlib-batteries)
+        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=generators|--gate=fmt|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -53,6 +53,7 @@ require_compiler() {
 }
 
 case "$gate" in
+    fmt) require_compiler "$stage0" ;;
     step12|all)
         require_compiler "$stage0"
         if ! $stage0_only; then
@@ -410,6 +411,36 @@ verify_generators() {
     verify check "$fixtures/core_m2_neg_generator_recursive.keel" 1 E0866
 }
 
+verify_format_roundtrip() {
+    local source=$1 formatted="formatter/${1##*/}"
+    cp -- "$source" "$formatted" &&
+        "$stage0" fmt "$formatted" &&
+        cp -- "$formatted" "$formatted.once" &&
+        "$stage0" fmt "$formatted" &&
+        diff -u "$formatted.once" "$formatted" &&
+        "$stage0" fmt --check "$formatted"
+}
+
+verify_fmt() {
+    local source label
+    mkdir -- formatter
+    for source in "$fixtures"/core_{m2,i39,i40}_*.keel \
+        "$fixtures/core_i7_pos_annotations_comptime.keel" \
+        "$fixtures/core_i38_pos_templates.keel" \
+        "$fixtures/core_i41_pos_patterns_guards.keel" \
+        "$examples/backend_service/main.keel"; do
+        label="${source#"$root_dir"/}"
+        ((total += 1))
+        # Each fmt invocation parses both its input and the formatted output.
+        if verify_format_roundtrip "$source"; then
+            printf 'PASS fmt %s\n' "$label"
+        else
+            printf 'FAIL fmt %s\n' "$label" >&2
+            ((failures += 1))
+        fi
+    done
+}
+
 verify_runtime() {
     local module runtime="$root_dir/tests/fixtures/runtime_vthread"
     for module in task sync io fs mem; do
@@ -444,6 +475,7 @@ verify_core() {
     verify_issue41
     verify_select
     verify_generators
+    verify_fmt
     verify_runtime
     verify_stdlib_batteries
 }
@@ -466,6 +498,7 @@ case "$gate" in
     issue41) verify_issue41 ;;
     select) verify_select ;;
     generators) verify_generators ;;
+    fmt) verify_fmt ;;
     stdlib-batteries) verify_stdlib_batteries ;;
     stage1-core) verify_core ;;
 esac
@@ -505,6 +538,7 @@ done
 if [[ $gate == all ]]; then
     if $stage0_only; then
         verify_runtime
+        verify_fmt
     else
         verify_core
     fi
