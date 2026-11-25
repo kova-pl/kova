@@ -22,7 +22,7 @@ private:
     std::string current_pkg_;
     sema::SemTypeId current_fn_ret_ = sema::kInvalidType;
 
-    struct DeferCleanup { ExprId expr; };
+    struct DeferCleanup { ExprId expr; std::string capture{}; };
     struct ContextPopCleanup { uint64_t type_id = 0; };
     struct MemPopCleanup {};
     struct GeneratorDropCleanup { std::string frame; };

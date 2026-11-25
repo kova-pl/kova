@@ -169,7 +169,9 @@ private:
     ir::ContextDevirtSummary devirt_;
     std::unordered_map<std::string, std::vector<llvm::Function*>> vtable_thunks_;
 
-    std::vector<std::unordered_map<std::string, std::pair<llvm::Value*, sema::SemTypeId>>> scopes_;
+    using LocalScope = std::unordered_map<std::string, std::pair<llvm::Value*, sema::SemTypeId>>;
+    std::vector<LocalScope> scopes_;
+    std::unordered_map<std::string, std::vector<LocalScope>> defer_captures_;
     std::vector<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>> loop_stack_;
 
     struct GeneratorFunctions {
@@ -980,10 +982,18 @@ private:
                     }
                 } else if constexpr (std::is_same_v<T, ir::IrExprStmt>) {
                     (void)emit_expr(*s.expr);
+                } else if constexpr (std::is_same_v<T, ir::IrDeferCapture>) {
+                    defer_captures_.insert_or_assign(s.name, scopes_);
                 } else if constexpr (std::is_same_v<T, ir::IrBlock>) {
+                    std::vector<LocalScope> enclosing;
+                    if (!s.defer_capture.empty()) {
+                        enclosing = std::move(scopes_);
+                        scopes_ = defer_captures_.at(s.defer_capture);
+                    }
                     push_scope();
                     emit_stmts(s.stmts);
                     pop_scope();
+                    if (!s.defer_capture.empty()) scopes_ = std::move(enclosing);
                 } else if constexpr (std::is_same_v<T, ir::IrIf>) {
                     llvm::Value* cond = emit_expr(*s.cond);
                     auto* then_bb = llvm::BasicBlock::Create(ctx_, "if.then", cur_llvm_fn_);

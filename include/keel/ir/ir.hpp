@@ -172,8 +172,10 @@ struct IrReturn {
 struct IrExprStmt {
     IrExprPtr expr;
 };
+struct IrDeferCapture { std::string name; };
 struct IrBlock {
     std::vector<IrStmtPtr> stmts;
+    std::string defer_capture{};
 };
 struct IrIf {
     IrExprPtr cond;
@@ -214,7 +216,7 @@ struct IrContextPop {
 struct IrMemPop {};
 
 struct IrStmt {
-    std::variant<IrLet, IrLetPattern, IrAssign, IrReturn, IrExprStmt, IrBlock, IrIf, IrWhile, IrForRange, IrForGenerator, IrYield, IrGeneratorDrop, IrBreak, IrContinue, IrContextPop, IrMemPop> kind;
+    std::variant<IrLet, IrLetPattern, IrAssign, IrReturn, IrExprStmt, IrDeferCapture, IrBlock, IrIf, IrWhile, IrForRange, IrForGenerator, IrYield, IrGeneratorDrop, IrBreak, IrContinue, IrContextPop, IrMemPop> kind;
 };
 
 struct IrParam {

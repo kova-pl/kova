@@ -34,7 +34,9 @@ void Lowerer::emit_cleanups(size_t from_scope_idx, std::vector<IrStmtPtr>& out) 
             const auto item = cleanup_scopes_[s - 1][i - 1];
             if (auto* d = std::get_if<DeferCleanup>(&item)) {
                 if (d->expr.valid()) {
-                    out.push_back(std::make_unique<IrStmt>(IrStmt{IrExprStmt{lower_expr(d->expr)}}));
+                    IrBlock cleanup{{}, d->capture};
+                    cleanup.stmts.push_back(std::make_unique<IrStmt>(IrStmt{IrExprStmt{lower_expr(d->expr)}}));
+                    out.push_back(std::make_unique<IrStmt>(IrStmt{std::move(cleanup)}));
                 }
             } else if (auto* c = std::get_if<ContextPopCleanup>(&item)) {
                 out.push_back(std::make_unique<IrStmt>(IrStmt{IrContextPop{c->type_id}}));
@@ -248,7 +250,11 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
                     IrStmt{IrAssign{s.op, lower_expr(s.target),
                         maybe_coerce_dyn(lower_expr(s.value), sema_.type_of(s.target, current_mono_fn_))}}));
             } else if constexpr (std::is_same_v<T, DeferStmt>) {
-                if (!cleanup_scopes_.empty()) cleanup_scopes_.back().push_back(DeferCleanup{s.expr});
+                if (!cleanup_scopes_.empty()) {
+                    auto capture = fresh_tmp("defer");
+                    out.push_back(std::make_unique<IrStmt>(IrStmt{IrDeferCapture{capture}}));
+                    cleanup_scopes_.back().push_back(DeferCleanup{s.expr, std::move(capture)});
+                }
             } else if constexpr (std::is_same_v<T, YieldStmt>) {
                 auto value = lower_expr(s.value);
                 out.push_back(std::make_unique<IrStmt>(IrStmt{IrYield{std::move(value), snapshot_cleanups(0)}}));

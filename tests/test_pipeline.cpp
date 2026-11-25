@@ -1560,6 +1560,18 @@ fn leave() -> i64 {
     return 0
 }
 
+fn starting_value() -> i64 { 40 }
+
+gen fn shadowed() -> yield i64 {
+    let value = 11
+    defer { print_i64(value) }
+    let total = starting_value() + { yield 12; 2 }
+    {
+        let value = 99
+        yield total
+    }
+}
+
 fn main() {
     with (ID: 4) {
         for item in nested() {
@@ -1571,11 +1583,15 @@ fn main() {
     }
     assert_eq(leave(), 5)
     consume() catch |e| { println(e) }
+    for item in shadowed() {
+        print_i64(item)
+        if item == 42 { break }
+    }
 }
 )");
     int status = -1;
     const auto output = compile_and_run_keel(path, "generators", status);
-    check(status == 0 && output == "5\n6\n5\n9\n5\n9\n1\n8\n7\nstop\n",
+    check(status == 0 && output == "5\n6\n5\n9\n5\n9\n1\n8\n7\nstop\n12\n42\n11\n",
           "generators restore context and run defers LIFO on break, return and propagated failure");
 }
 
