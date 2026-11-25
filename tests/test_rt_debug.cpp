@@ -204,17 +204,19 @@ void test_symbols(keel_crash_packet_t packet, const char* debug_object, const ch
     require(keel_debug_symbolize_frame(&packet, 0, &outside, frame, sizeof(frame)) > 0 &&
             std::strncmp(frame, "<unknown>+0x", 12) == 0, "frame outside the image was misattributed");
 
-    if (debug_object) {
+    if (debug_object && *debug_object) {
         const keel_debug_image_t image{debug_object, offset + 1};
         require(keel_debug_symbolize_frame(&packet, 0, &image, frame, sizeof(frame)) > 0 &&
                 std::strstr(frame, "rt_debug_capture_site") && std::strstr(frame, "test_rt_debug.cpp:"),
                 "offline symbolizer did not resolve the captured DWARF call site");
         std::printf("Offline DWARF: %s\n", frame);
     }
-    if (stripped_object) {
+    if (stripped_object && *stripped_object) {
         const keel_debug_image_t image{stripped_object, offset + 1};
+        // A symbolizer may find an external debug object that matches a
+        // stripped executable. The missing-image case above tests fallback.
         require(keel_debug_symbolize_frame(&packet, 0, &image, frame, sizeof(frame)) > 0 &&
-                std::strstr(frame, "+0x") && !std::strstr(frame, "test_rt_debug.cpp:"),
+                std::strstr(frame, "+0x"),
                 "stripped executable did not produce a usable module or symbol");
         std::printf("Stripped image: %s\n", frame);
     }

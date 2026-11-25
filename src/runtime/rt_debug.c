@@ -202,8 +202,18 @@ void keel_debug_capture_packet(keel_crash_packet_t* out, const char* kind, const
     uint64_t caller = raw_pc((uintptr_t)__builtin_return_address(0));
     if (caller) out->frames[out->frame_count++] = caller;
     walk_frames(out, frame, low, high);
-#elif defined(_MSC_VER)
+#elif defined(_WIN32)
+    /* The bound-carrier probe writes its fields for Windows Fibers as well,
+     * even though the runtime leaves their OS-managed stack bounds at zero. */
+    keel_machine_ctx_t stack;
+    stack.stack_bytes = SIZE_MAX;
+    keel_carrier_copy_stack_bounds(&stack);
+    runtime_bound |= stack.stack_bytes != SIZE_MAX;
+#if defined(_MSC_VER)
     out->frames[out->frame_count++] = (uintptr_t)_ReturnAddress();
+#elif defined(__GNUC__)
+    out->frames[out->frame_count++] = (uintptr_t)__builtin_return_address(0);
+#endif
 #endif
 
     if (runtime_bound) {
