@@ -1,0 +1,238 @@
+//! Carrier-aware synchronization primitives for virtual and OS threads.
+
+package std.sync
+
+extern "c" fn keel_vthread_chan_create(capacity: i64) -> i64
+extern "c" fn keel_vthread_chan_close(channel: i64) -> void
+extern "c" fn keel_vthread_chan_try_recv(channel: i64, slot: i64) -> i64
+extern "c" fn keel_vthread_slot_create() -> i64
+extern "c" fn keel_vthread_slot_value(slot: i64) -> i64
+extern "c" fn keel_vthread_slot_destroy(slot: i64) -> void
+extern "c" fn keel_sync_chan_send(channel: i64, value: i64) -> i64
+extern "c" fn keel_sync_chan_recv(channel: i64, slot: i64) -> i64
+extern "c" fn keel_sync_chan_destroy(channel: i64) -> void
+
+extern "c" fn keel_sync_mutex_create() -> i64
+extern "c" fn keel_sync_mutex_lock(mutex: i64) -> i64
+extern "c" fn keel_sync_mutex_unlock(mutex: i64) -> void
+extern "c" fn keel_sync_mutex_destroy(mutex: i64) -> void
+
+extern "c" fn keel_sync_sem_create(permits: i64) -> i64
+extern "c" fn keel_sync_sem_acquire(semaphore: i64) -> i64
+extern "c" fn keel_sync_sem_release(semaphore: i64) -> void
+extern "c" fn keel_sync_sem_destroy(semaphore: i64) -> void
+
+extern "c" fn keel_sync_completion_create() -> i64
+extern "c" fn keel_sync_completion_complete(completion: i64) -> void
+extern "c" fn keel_sync_completion_wait(completion: i64) -> i64
+extern "c" fn keel_sync_completion_destroy(completion: i64) -> void
+
+// Kind arguments match KEEL_SYNC_SHARE_* in rt_keel_abi.h.
+extern "c" fn keel_sync_export_handle(handle: i64, kind: i64) -> i64
+extern "c" fn keel_sync_import_handle(token: i64, kind: i64) -> i64
+
+pub enum SyncErr {
+    Closed,
+    TimedOut,
+    Canceled,
+    Empty,
+    Other,
+}
+
+fn wait_error(status: i64) -> SyncErr {
+    // KEEL_SYNC_WAIT_* in rt_sync.h.
+    return match status {
+        2 => SyncErr.Canceled,
+        3 => SyncErr.TimedOut,
+        4 => SyncErr.Closed,
+        _ => SyncErr.Other,
+    }
+}
+
+fn wait_result(status: i64) -> Result[void, SyncErr] {
+    if status == 1 {
+        return Ok(void)
+    }
+    return Err(wait_error(status))
+}
+
+fn share_for_task(handle: i64, kind: i64) -> i64 {
+    let token = unsafe { keel_sync_export_handle(handle, kind) }
+    assert_eq(if token != 0 { 1 } else { 0 }, 1)
+    return token
+}
+
+// All task arguments below are borrowed tokens. The creator must destroy
+// each resource once, after the tasks that borrow it have exited.
+pub struct Channel {
+    handle: i64,
+    owned: bool,
+}
+
+impl Channel {
+    pub fn create(capacity: i64) -> Channel {
+        let handle = unsafe { keel_vthread_chan_create(capacity) }
+        assert_eq(if handle != 0 { 1 } else { 0 }, 1)
+        return Channel { handle: handle, owned: true }
+    }
+
+    pub fn task_arg(self) -> i64 {
+        return share_for_task(self.handle, 1)
+    }
+
+    pub fn from_task_arg(token: i64) -> Option[Channel] {
+        let handle = unsafe { keel_sync_import_handle(token, 1) }
+        if handle == 0 {
+            return None
+        }
+        return Some(Channel { handle: handle, owned: false })
+    }
+
+    pub fn send(self, value: i64) -> Result[void, SyncErr] {
+        return wait_result(unsafe { keel_sync_chan_send(self.handle, value) })
+    }
+
+    pub fn recv(self) -> Result[i64, SyncErr] {
+        let slot = unsafe { keel_vthread_slot_create() }
+        defer { unsafe { keel_vthread_slot_destroy(slot) } }
+        let status = unsafe { keel_sync_chan_recv(self.handle, slot) }
+        if status == 1 {
+            return Ok(unsafe { keel_vthread_slot_value(slot) })
+        }
+        return Err(wait_error(status))
+    }
+
+    pub fn try_recv(self) -> Option[i64] {
+        let slot = unsafe { keel_vthread_slot_create() }
+        defer { unsafe { keel_vthread_slot_destroy(slot) } }
+        if unsafe { keel_vthread_chan_try_recv(self.handle, slot) } == 1 {
+            return Some(unsafe { keel_vthread_slot_value(slot) })
+        }
+        return None
+    }
+
+    pub fn close(self) -> void {
+        unsafe { keel_vthread_chan_close(self.handle) }
+    }
+
+    pub fn destroy(self) -> void {
+        assert_eq(if self.owned { 1 } else { 0 }, 1)
+        unsafe { keel_sync_chan_destroy(self.handle) }
+    }
+}
+
+pub struct CoMutex {
+    handle: i64,
+    owned: bool,
+}
+
+impl CoMutex {
+    pub fn create() -> CoMutex {
+        let handle = unsafe { keel_sync_mutex_create() }
+        assert_eq(if handle != 0 { 1 } else { 0 }, 1)
+        return CoMutex { handle: handle, owned: true }
+    }
+
+    pub fn task_arg(self) -> i64 {
+        return share_for_task(self.handle, 2)
+    }
+
+    pub fn from_task_arg(token: i64) -> Option[CoMutex] {
+        let handle = unsafe { keel_sync_import_handle(token, 2) }
+        if handle == 0 {
+            return None
+        }
+        return Some(CoMutex { handle: handle, owned: false })
+    }
+
+    // Lock acquisition is uncancellable. Pair it with unlock.
+    pub fn lock(self) -> void {
+        assert_eq(unsafe { keel_sync_mutex_lock(self.handle) }, 1)
+    }
+
+    pub fn unlock(self) -> void {
+        unsafe { keel_sync_mutex_unlock(self.handle) }
+    }
+
+    pub fn destroy(self) -> void {
+        assert_eq(if self.owned { 1 } else { 0 }, 1)
+        unsafe { keel_sync_mutex_destroy(self.handle) }
+    }
+}
+
+pub struct Semaphore {
+    handle: i64,
+    owned: bool,
+}
+
+impl Semaphore {
+    pub fn create(permits: i64) -> Semaphore {
+        let handle = unsafe { keel_sync_sem_create(permits) }
+        assert_eq(if handle != 0 { 1 } else { 0 }, 1)
+        return Semaphore { handle: handle, owned: true }
+    }
+
+    pub fn task_arg(self) -> i64 {
+        return share_for_task(self.handle, 3)
+    }
+
+    pub fn from_task_arg(token: i64) -> Option[Semaphore] {
+        let handle = unsafe { keel_sync_import_handle(token, 3) }
+        if handle == 0 {
+            return None
+        }
+        return Some(Semaphore { handle: handle, owned: false })
+    }
+
+    // Acquire waits until a permit is available, even during cancellation.
+    pub fn acquire(self) -> void {
+        assert_eq(unsafe { keel_sync_sem_acquire(self.handle) }, 1)
+    }
+
+    pub fn release(self) -> void {
+        unsafe { keel_sync_sem_release(self.handle) }
+    }
+
+    pub fn destroy(self) -> void {
+        assert_eq(if self.owned { 1 } else { 0 }, 1)
+        unsafe { keel_sync_sem_destroy(self.handle) }
+    }
+}
+
+pub struct Completion {
+    handle: i64,
+    owned: bool,
+}
+
+impl Completion {
+    pub fn create() -> Completion {
+        let handle = unsafe { keel_sync_completion_create() }
+        assert_eq(if handle != 0 { 1 } else { 0 }, 1)
+        return Completion { handle: handle, owned: true }
+    }
+
+    pub fn task_arg(self) -> i64 {
+        return share_for_task(self.handle, 4)
+    }
+
+    pub fn from_task_arg(token: i64) -> Option[Completion] {
+        let handle = unsafe { keel_sync_import_handle(token, 4) }
+        if handle == 0 {
+            return None
+        }
+        return Some(Completion { handle: handle, owned: false })
+    }
+
+    pub fn complete(self) -> void {
+        unsafe { keel_sync_completion_complete(self.handle) }
+    }
+
+    pub fn wait(self) -> Result[void, SyncErr] {
+        return wait_result(unsafe { keel_sync_completion_wait(self.handle) })
+    }
+
+    pub fn destroy(self) -> void {
+        assert_eq(if self.owned { 1 } else { 0 }, 1)
+        unsafe { keel_sync_completion_destroy(self.handle) }
+    }
+}

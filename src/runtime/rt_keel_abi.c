@@ -386,6 +386,19 @@ int64_t keel_fs_os_mkdir_all(int64_t fs, const char* path) {
     return keel_osfs_mkdir_all((keel_osfs_t*)(intptr_t)fs, cstr_path(path));
 }
 
+const char* keel_fs_os_temp_dir(int64_t fs) {
+    const size_t capacity = 64;
+    char* name = malloc(capacity);
+    if (!name) {
+        fs_os_error = KEEL_IO_OTHER;
+        return "";
+    }
+    fs_os_error = keel_osfs_temp_dir((keel_osfs_t*)(intptr_t)fs, name, capacity);
+    if (fs_os_error == KEEL_IO_OK) return name;
+    free(name);
+    return "";
+}
+
 int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* content) {
     if (!fs) return KEEL_IO_CLOSED;
     if (!content) return KEEL_IO_OTHER;

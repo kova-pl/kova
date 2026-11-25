@@ -100,12 +100,13 @@ void keel_io_offload_destroy(int64_t pool);
 
 int64_t keel_fs_os_open(const char* root);
 int64_t keel_fs_os_mkdir_all(int64_t fs, const char* path);
+const char* keel_fs_os_temp_dir(int64_t fs);
 int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* content);
 const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_bytes);
 int64_t keel_fs_os_remove(int64_t fs, const char* path);
 void keel_fs_os_destroy(int64_t fs);
-/* Read immediately after open/read without an intervening suspension. Empty
- * files return "" with KEEL_IO_OK. Successful strings outlive the Fs handle. */
+/* Read immediately after open/read/temp_dir without an intervening suspension.
+ * Empty files return "" with KEEL_IO_OK. Strings outlive the Fs handle. */
 int64_t keel_fs_os_last_err(void);
 
 #ifdef __cplusplus

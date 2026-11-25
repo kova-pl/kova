@@ -1,0 +1,89 @@
+//! A confined filesystem capability rooted at an existing directory.
+
+package std.fs
+
+extern "c" fn keel_fs_os_open(root: String) -> i64
+extern "c" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
+extern "c" fn keel_fs_os_temp_dir(fs: i64) -> String
+extern "c" fn keel_fs_os_write_atomic(fs: i64, path: String, content: String) -> i64
+extern "c" fn keel_fs_os_read_string(fs: i64, path: String, max_bytes: i64) -> String
+extern "c" fn keel_fs_os_remove(fs: i64, path: String) -> i64
+extern "c" fn keel_fs_os_destroy(fs: i64) -> void
+extern "c" fn keel_fs_os_last_err() -> i64
+
+pub enum FsErr {
+    NotFound,
+    PermissionDenied,
+    InvalidPath,
+    LimitExceeded,
+    ReadOnly,
+    Other,
+}
+
+fn fs_error(status: i64) -> FsErr {
+    // KEEL_IO_* in rt_io.h.
+    return match status {
+        3 => FsErr.LimitExceeded,
+        5 => FsErr.PermissionDenied,
+        6 => FsErr.NotFound,
+        7 => FsErr.ReadOnly,
+        8 => FsErr.InvalidPath,
+        _ => FsErr.Other,
+    }
+}
+
+fn fs_result(status: i64) -> Result[void, FsErr] {
+    if status == 0 {
+        return Ok(void)
+    }
+    return Err(fs_error(status))
+}
+
+pub struct OsFs {
+    handle: i64,
+}
+
+impl OsFs {
+    pub fn open(root: String) -> Result[OsFs, FsErr] {
+        let handle = unsafe { keel_fs_os_open(root) }
+        if handle == 0 {
+            return Err(fs_error(unsafe { keel_fs_os_last_err() }))
+        }
+        return Ok(OsFs { handle: handle })
+    }
+
+    pub fn mkdir_all(self, path: String) -> Result[void, FsErr] {
+        return fs_result(unsafe { keel_fs_os_mkdir_all(self.handle, path) })
+    }
+
+    // Creates a unique direct child of the root and returns its relative name.
+    pub fn temp_dir(self) -> Result[String, FsErr] {
+        let name = unsafe { keel_fs_os_temp_dir(self.handle) }
+        let status = unsafe { keel_fs_os_last_err() }
+        if status != 0 {
+            return Err(fs_error(status))
+        }
+        return Ok(name)
+    }
+
+    pub fn write_atomic(self, path: String, content: String) -> Result[void, FsErr] {
+        return fs_result(unsafe { keel_fs_os_write_atomic(self.handle, path, content) })
+    }
+
+    pub fn read_to_string(self, path: String, max_bytes: i64) -> Result[String, FsErr] {
+        let content = unsafe { keel_fs_os_read_string(self.handle, path, max_bytes) }
+        let status = unsafe { keel_fs_os_last_err() }
+        if status != 0 {
+            return Err(fs_error(status))
+        }
+        return Ok(content)
+    }
+
+    pub fn remove(self, path: String) -> Result[void, FsErr] {
+        return fs_result(unsafe { keel_fs_os_remove(self.handle, path) })
+    }
+
+    pub fn destroy(self) -> void {
+        unsafe { keel_fs_os_destroy(self.handle) }
+    }
+}

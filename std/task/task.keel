@@ -1,0 +1,124 @@
+//! Virtual-thread managers and structured task scopes.
+
+package std.task
+
+extern "c" fn keel_vthread_isolated_create(workers: i64, max_tasks: i64) -> i64
+extern "c" fn keel_vthread_local_create(max_tasks: i64) -> i64
+extern "c" fn keel_vthread_spawn_dispatch(manager: i64, entry: i64, arg: i64) -> i64
+extern "c" fn keel_vthread_join(manager: i64, deadline_ns: i64) -> i64
+extern "c" fn keel_vthread_spawned(manager: i64) -> i64
+extern "c" fn keel_vthread_completed(manager: i64) -> i64
+extern "c" fn keel_vthread_active(manager: i64) -> i64
+extern "c" fn keel_vthread_destroy(manager: i64) -> void
+extern "c" fn keel_vthread_worker_index() -> i64
+extern "c" fn keel_monotonic_now_ns() -> u64
+
+extern "c" fn keel_vthread_scope_create(manager: i64, deadline_ns: i64) -> i64
+extern "c" fn keel_vthread_scope_spawn_dispatch(scope: i64, entry: i64, arg: i64) -> i64
+extern "c" fn keel_vthread_scope_cancel(scope: i64) -> void
+extern "c" fn keel_vthread_scope_join(scope: i64) -> i64
+extern "c" fn keel_vthread_scope_destroy(scope: i64) -> void
+
+pub enum SpawnErr {
+    Overloaded,
+    ShuttingDown,
+    Other,
+}
+
+fn spawn_result(status: i64) -> Result[void, SpawnErr] {
+    // KEEL_SPAWN_* in rt_coro.h.
+    return match status {
+        0 => Ok(void),
+        1 => Err(SpawnErr.Overloaded),
+        2 => Err(SpawnErr.ShuttingDown),
+        _ => Err(SpawnErr.Other),
+    }
+}
+
+// The owner destroys the manager once, after all of its scopes are destroyed.
+pub struct TaskMgr {
+    handle: i64,
+}
+
+impl TaskMgr {
+    // Zero workers selects the host default. Zero max_tasks is unlimited.
+    pub fn isolated(workers: i64, max_tasks: i64) -> TaskMgr {
+        let handle = unsafe { keel_vthread_isolated_create(workers, max_tasks) }
+        assert_eq(if handle != 0 { 1 } else { 0 }, 1)
+        return TaskMgr { handle: handle }
+    }
+
+    pub fn local(max_tasks: i64) -> TaskMgr {
+        let handle = unsafe { keel_vthread_local_create(max_tasks) }
+        assert_eq(if handle != 0 { 1 } else { 0 }, 1)
+        return TaskMgr { handle: handle }
+    }
+
+    // Calls the application's top-level keel_vthread_entry(entry, arg).
+    pub fn spawn(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
+        return spawn_result(unsafe { keel_vthread_spawn_dispatch(self.handle, entry, arg) })
+    }
+
+    // Join from outside the manager's tasks. For a local manager, the creating
+    // thread runs its tasks here. The absolute monotonic deadline may be zero.
+    pub fn join(self, deadline_ns: i64) -> bool {
+        return unsafe { keel_vthread_join(self.handle, deadline_ns) } == 1
+    }
+
+    pub fn spawned(self) -> i64 {
+        return unsafe { keel_vthread_spawned(self.handle) }
+    }
+
+    pub fn completed(self) -> i64 {
+        return unsafe { keel_vthread_completed(self.handle) }
+    }
+
+    pub fn active(self) -> i64 {
+        return unsafe { keel_vthread_active(self.handle) }
+    }
+
+    pub fn destroy(self) -> void {
+        unsafe { keel_vthread_destroy(self.handle) }
+    }
+}
+
+pub struct TaskScope {
+    handle: i64,
+}
+
+impl TaskScope {
+    // The manager must outlive this scope. Zero leaves the deadline unset
+    // unless the creating task has an inherited deadline.
+    pub fn create(mgr: TaskMgr, deadline_ns: i64) -> TaskScope {
+        let handle = unsafe { keel_vthread_scope_create(mgr.handle, deadline_ns) }
+        assert_eq(if handle != 0 { 1 } else { 0 }, 1)
+        return TaskScope { handle: handle }
+    }
+
+    pub fn spawn(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
+        return spawn_result(unsafe { keel_vthread_scope_spawn_dispatch(self.handle, entry, arg) })
+    }
+
+    pub fn cancel(self) -> void {
+        unsafe { keel_vthread_scope_cancel(self.handle) }
+    }
+
+    // Closes admission and waits for the children. Returns 0 on success
+    // and -1 on cancellation. A local manager must be running while joining
+    // pending children. Its owner can drain it first with TaskMgr.join.
+    pub fn join(self) -> i64 {
+        return unsafe { keel_vthread_scope_join(self.handle) }
+    }
+
+    pub fn destroy(self) -> void {
+        unsafe { keel_vthread_scope_destroy(self.handle) }
+    }
+}
+
+pub fn worker_index() -> i64 {
+    return unsafe { keel_vthread_worker_index() }
+}
+
+pub fn monotonic_now_ns() -> i64 {
+    return unsafe { keel_monotonic_now_ns() as i64 }
+}

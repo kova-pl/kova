@@ -1,0 +1,63 @@
+//! Timers backed by the native reactor and a bounded blocking-work pool.
+
+package std.io
+
+extern "c" fn keel_io_reactor_create() -> i64
+extern "c" fn keel_io_reactor_sleep_ns(reactor: i64, ns: i64) -> i64
+extern "c" fn keel_io_reactor_destroy(reactor: i64) -> void
+extern "c" fn keel_io_offload_create(workers: i64, capacity: i64) -> i64
+extern "c" fn keel_io_offload_destroy(pool: i64) -> void
+
+pub enum IoErr {
+    Closed,
+    Canceled,
+    TimedOut,
+    Other,
+}
+
+pub struct Reactor {
+    handle: i64,
+}
+
+impl Reactor {
+    pub fn create() -> Reactor {
+        let handle = unsafe { keel_io_reactor_create() }
+        assert_eq(if handle != 0 { 1 } else { 0 }, 1)
+        return Reactor { handle: handle }
+    }
+
+    // An earlier task deadline cuts the sleep short.
+    pub fn sleep_ns(self, ns: i64) -> Result[void, IoErr] {
+        let status = unsafe { keel_io_reactor_sleep_ns(self.handle, ns) }
+        // KEEL_IO_* in rt_io.h.
+        return match status {
+            0 => Ok(void),
+            2 => Err(IoErr.Closed),
+            4 => Err(IoErr.Canceled),
+            9 => Err(IoErr.TimedOut),
+            _ => Err(IoErr.Other),
+        }
+    }
+
+    // Exclude new calls while destroying the reactor.
+    pub fn destroy(self) -> void {
+        unsafe { keel_io_reactor_destroy(self.handle) }
+    }
+}
+
+pub struct OffloadPool {
+    handle: i64,
+}
+
+impl OffloadPool {
+    // Both dimensions must be positive. Capacity counts queued jobs.
+    pub fn create(workers: i64, capacity: i64) -> OffloadPool {
+        let handle = unsafe { keel_io_offload_create(workers, capacity) }
+        assert_eq(if handle != 0 { 1 } else { 0 }, 1)
+        return OffloadPool { handle: handle }
+    }
+
+    pub fn destroy(self) -> void {
+        unsafe { keel_io_offload_destroy(self.handle) }
+    }
+}
