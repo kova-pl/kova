@@ -5,8 +5,9 @@ import runtime_abi
 // ── Compiler state accessors ──────────────────────────────────────────────────
 // st[0]=tok_kinds, st[1]=tok_texts, st[2]=pos, st[3]=kir_buf,
 // st[4]=fn_names, st[5]=fn_rets, st[6]=var_names, st[7]=var_types,
-// st[8]=err_count, st[9]=last_expr_ty (0=i64,1=str,2=bool,3=void),
-// st[10]=tok_files, st[11]=tok_lines, st[12]=tok_cols
+// st[8]=err_count, st[9]=last_expr_ty (-1=error,0=i64,1=String,2=bool,3=void),
+// st[10]=tok_files, st[11]=tok_lines, st[12]=tok_cols, st[13]=fn_param_types,
+// st[14]=var_is_mut, st[15]=var_kir_names, st[16]=var_count
 
 fn st_new() -> i64 {
     let st: i64 = ivec_new()
@@ -23,6 +24,10 @@ fn st_new() -> i64 {
     let _10: i64 = ivec_push(st, svec_new())
     let _11: i64 = ivec_push(st, ivec_new())
     let _12: i64 = ivec_push(st, ivec_new())
+    let _13: i64 = ivec_push(st, ivec_new())
+    let _14: i64 = ivec_push(st, ivec_new())
+    let _15: i64 = ivec_push(st, svec_new())
+    let _16: i64 = ivec_push(st, 0)
     return st
 }
 
@@ -48,7 +53,15 @@ fn peek_kind_at(st: i64, offset: i64) -> i64 {
 }
 
 fn peek_text(st: i64) -> String {
-    return svec_get(ivec_get(st, 1), cur_pos(st))
+    return token_text(st, cur_pos(st))
+}
+
+fn token_text(st: i64, pos: i64) -> String {
+    return svec_get(ivec_get(st, 1), pos)
+}
+
+fn token_line(st: i64, pos: i64) -> i64 {
+    return ivec_get(ivec_get(st, 11), pos)
 }
 
 fn advance(st: i64) {
@@ -93,7 +106,7 @@ fn report_error(st: i64, code: String, file: String, line: i64, col: i64, msg: S
 }
 
 fn report_error_at(st: i64, pos: i64, code: String, msg: String) {
-    report_error(st, code, svec_get(ivec_get(st, 10), pos), ivec_get(ivec_get(st, 11), pos), ivec_get(ivec_get(st, 12), pos), msg)
+    report_error(st, code, svec_get(ivec_get(st, 10), pos), token_line(st, pos), ivec_get(ivec_get(st, 12), pos), msg)
 }
 
 fn expect_kind(st: i64, kind: i64, what: String) -> bool {
@@ -122,7 +135,10 @@ fn ty_from_name(name: String) -> i64 {
     if str_eq(name, "void") {
         return 3
     }
-    return 0
+    if str_eq(name, "i64") {
+        return 0
+    }
+    return -1
 }
 
 fn ty_to_kir(ty: i64) -> String {
@@ -138,45 +154,107 @@ fn ty_to_kir(ty: i64) -> String {
     return "i64"
 }
 
-fn reg_fn(st: i64, name: String, ret_ty: i64) {
-    let _a: i64 = svec_push(ivec_get(st, 4), name)
-    let _b: i64 = ivec_push(ivec_get(st, 5), ret_ty)
+fn type_name(ty: i64) -> String {
+    if ty == 1 {
+        return "String"
+    }
+    return ty_to_kir(ty)
 }
 
-fn lookup_fn_ret(st: i64, name: String) -> i64 {
+fn require_type(st: i64, pos: i64, expected: i64, actual: i64, site: String) -> bool {
+    if expected < 0 || actual < 0 {
+        return false
+    }
+    if expected == actual {
+        return true
+    }
+    report_error_at(st, pos, "E0202", "type mismatch in " ++ site ++ ": expected " ++ type_name(expected) ++ ", found " ++ type_name(actual))
+    return false
+}
+
+fn reg_fn(st: i64, name: String, ret_ty: i64, param_types: i64) -> i64 {
+    let id: i64 = svec_push(ivec_get(st, 4), name)
+    let _ret: i64 = ivec_push(ivec_get(st, 5), ret_ty)
+    let _params: i64 = ivec_push(ivec_get(st, 13), param_types)
+    return id
+}
+
+fn fn_ret(st: i64, id: i64) -> i64 {
+    return ivec_get(ivec_get(st, 5), id)
+}
+
+fn fn_param_types(st: i64, id: i64) -> i64 {
+    return ivec_get(ivec_get(st, 13), id)
+}
+
+fn lookup_fn(st: i64, name: String) -> i64 {
     let names: i64 = ivec_get(st, 4)
-    let rets: i64 = ivec_get(st, 5)
     let n: i64 = svec_len(names)
     let mut i: i64 = 0
     while i < n {
         if str_eq(svec_get(names, i), name) {
-            return ivec_get(rets, i)
+            return i
         }
         i += 1
     }
-    return 0
+    return -1
 }
 
-fn reset_vars(st: i64) {
-    ivec_set(st, 6, svec_new())
-    ivec_set(st, 7, ivec_new())
+fn var_count(st: i64) -> i64 {
+    return ivec_get(st, 16)
 }
 
-fn reg_var(st: i64, name: String, ty: i64) {
-    let _a: i64 = svec_push(ivec_get(st, 6), name)
-    let _b: i64 = ivec_push(ivec_get(st, 7), ty)
+fn restore_vars(st: i64, count: i64) {
+    ivec_set(st, 16, count)
 }
 
-fn lookup_var_ty(st: i64, name: String) -> i64 {
+fn lookup_var(st: i64, name: String) -> i64 {
     let names: i64 = ivec_get(st, 6)
-    let tys: i64 = ivec_get(st, 7)
-    let n: i64 = svec_len(names)
-    let mut i: i64 = n - 1
+    let mut i: i64 = var_count(st) - 1
     while i >= 0 {
         if str_eq(svec_get(names, i), name) {
-            return ivec_get(tys, i)
+            return i
         }
         i -= 1
     }
-    return 0
+    return -1
+}
+
+fn var_type(st: i64, id: i64) -> i64 {
+    return ivec_get(ivec_get(st, 7), id)
+}
+
+fn var_mutable(st: i64, id: i64) -> bool {
+    return ivec_get(ivec_get(st, 14), id) != 0
+}
+
+fn var_kir_name(st: i64, id: i64) -> String {
+    return svec_get(ivec_get(st, 15), id)
+}
+
+fn reg_var(st: i64, pos: i64, ty: i64, is_mut: i64) -> String {
+    let name: String = token_text(st, pos)
+    let names: i64 = ivec_get(st, 6)
+    let types: i64 = ivec_get(st, 7)
+    let mutability: i64 = ivec_get(st, 14)
+    let kir_names: i64 = ivec_get(st, 15)
+    let id: i64 = var_count(st)
+    let mut kir_name: String = name
+    if lookup_var(st, name) >= 0 {
+        // The KIR 1 reader tracks types by name across all blocks in a function.
+        kir_name = name ++ "$" ++ i64_text(pos)
+    }
+    if id == svec_len(names) {
+        let _name: i64 = svec_push(names, name)
+        let _ty: i64 = ivec_push(types, ty)
+        let _mut: i64 = ivec_push(mutability, is_mut)
+        let _kir_name: i64 = svec_push(kir_names, kir_name)
+    } else {
+        svec_set(names, id, name)
+        ivec_set(types, id, ty)
+        ivec_set(mutability, id, is_mut)
+        svec_set(kir_names, id, kir_name)
+    }
+    ivec_set(st, 16, id + 1)
+    return kir_name
 }
