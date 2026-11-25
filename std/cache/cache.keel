@@ -1,0 +1,156 @@
+//! Fixed-capacity string cache with TTL and least-recently-used eviction.
+
+package std.cache
+
+import std.json
+
+extern "c" fn calloc(count: i64, size: i64) -> i64
+extern "c" fn free(address: i64) -> void
+extern "c" fn keel_atomic_i64_load(address: i64, order: i32) -> i64
+extern "c" fn keel_atomic_i64_store(address: i64, value: i64, order: i32) -> void
+
+// The cache has one owner. Use on one worker or serialize access externally.
+// Destroy it once after use. The cache owns copies of stored keys and values.
+pub struct Cache {
+    words: i64,
+    capacity: i64,
+}
+
+fn cache_copy(text: String) -> i64 {
+    let buffer = unsafe { keel_buf_new() }
+    assert_eq(if buffer != 0 { 1 } else { 0 }, 1)
+    unsafe { keel_buf_push_str(buffer, text) }
+    return buffer
+}
+
+impl Cache {
+    pub fn create(capacity: i64) -> Cache {
+        let slots = if capacity > 0 { capacity } else { 0 }
+        assert_eq(if slots <= (9223372036854775807 / 8 - 6) / 6 { 1 } else { 0 }, 1)
+        let words = unsafe { calloc(6 + slots * 6, 8) }
+        assert_eq(if words != 0 { 1 } else { 0 }, 1)
+        return Cache { words: words, capacity: slots }
+    }
+
+    // Header words are length, hits, misses, evictions, MRU, LRU. Each
+    // slot holds key/value buffers, insertion time, TTL, and list links.
+    // Slots are one-based, with 0 denoting a missing link.
+    fn load(self, word: i64) -> i64 {
+        return unsafe { keel_atomic_i64_load(self.words + word * 8, 0) }
+    }
+
+    fn store(self, word: i64, value: i64) -> void {
+        unsafe { keel_atomic_i64_store(self.words + word * 8, value, 0) }
+    }
+
+    fn read_slot(self, slot: i64, field: i64) -> i64 {
+        return self.load(6 + (slot - 1) * 6 + field)
+    }
+
+    fn write_slot(self, slot: i64, field: i64, value: i64) -> void {
+        self.store(6 + (slot - 1) * 6 + field, value)
+    }
+
+    pub fn len(self) -> i64 { return self.load(0) }
+    pub fn hits(self) -> i64 { return self.load(1) }
+    pub fn misses(self) -> i64 { return self.load(2) }
+    pub fn evictions(self) -> i64 { return self.load(3) }
+
+    fn unlink(self, slot: i64) -> void {
+        let newer = self.read_slot(slot, 4)
+        let older = self.read_slot(slot, 5)
+        if newer == 0 { self.store(4, older) } else { self.write_slot(newer, 5, older) }
+        if older == 0 { self.store(5, newer) } else { self.write_slot(older, 4, newer) }
+    }
+
+    fn link_most_recent(self, slot: i64) -> void {
+        let head = self.load(4)
+        self.write_slot(slot, 4, 0)
+        self.write_slot(slot, 5, head)
+        if head == 0 { self.store(5, slot) } else { self.write_slot(head, 4, slot) }
+        self.store(4, slot)
+    }
+
+    fn remove(self, slot: i64) -> void {
+        self.unlink(slot)
+        let key = self.read_slot(slot, 0)
+        let value = self.read_slot(slot, 1)
+        unsafe {
+            keel_buf_free(key)
+            keel_buf_free(value)
+        }
+        self.write_slot(slot, 0, 0)
+        self.store(0, self.len() - 1)
+    }
+
+    // Sweep expired entries before lookup or admission. Expiration does
+    // not count as capacity eviction. len() reflects the latest sweep.
+    fn find_live(self, key: String, now_ns: i64) -> i64 {
+        let mut found = 0
+        let mut slot = self.load(4)
+        while slot != 0 {
+            let older = self.read_slot(slot, 5)
+            let inserted = self.read_slot(slot, 2)
+            let age = (now_ns as i128) - (inserted as i128)
+            if age >= self.read_slot(slot, 3) as i128 {
+                self.remove(slot)
+            } else if found == 0 {
+                let buffer = self.read_slot(slot, 0)
+                if unsafe { keel_buf_as_str(buffer) } == key { found = slot }
+            }
+            slot = older
+        }
+        return found
+    }
+
+    // A nonpositive TTL removes the key. A zero-capacity cache stores nothing.
+    pub fn put(self, key: String, val: String, now_ns: i64, ttl_ns: i64) -> void {
+        let mut slot = self.find_live(key, now_ns)
+        if ttl_ns <= 0 {
+            if slot != 0 { self.remove(slot) }
+            return
+        }
+        if self.capacity == 0 { return }
+        if slot != 0 {
+            let old_value = self.read_slot(slot, 1)
+            self.write_slot(slot, 1, cache_copy(val))
+            unsafe { keel_buf_free(old_value) }
+            self.unlink(slot)
+        } else {
+            if self.len() == self.capacity {
+                slot = self.load(5)
+                self.remove(slot)
+                self.store(3, self.evictions().saturating_add(1))
+            } else {
+                slot = 1
+                while self.read_slot(slot, 0) != 0 { slot += 1 }
+            }
+            self.write_slot(slot, 0, cache_copy(key))
+            self.write_slot(slot, 1, cache_copy(val))
+            self.store(0, self.len() + 1)
+        }
+        self.write_slot(slot, 2, now_ns)
+        self.write_slot(slot, 3, ttl_ns)
+        self.link_most_recent(slot)
+    }
+
+    // Snapshot the value in the caller's memory scope so later eviction
+    // cannot invalidate the returned String.
+    pub fn get(self, key: String, now_ns: i64) -> Option[String] {
+        let slot = self.find_live(key, now_ns)
+        if slot == 0 {
+            self.store(2, self.misses().saturating_add(1))
+            return None
+        }
+        self.store(1, self.hits().saturating_add(1))
+        self.unlink(slot)
+        self.link_most_recent(slot)
+        let buffer = self.read_slot(slot, 1)
+        return Some(unsafe { keel_buf_as_str(buffer) } ++ "")
+    }
+
+    pub fn destroy(self) -> void {
+        while self.len() > 0 { self.remove(self.load(4)) }
+        unsafe { free(self.words) }
+    }
+}
