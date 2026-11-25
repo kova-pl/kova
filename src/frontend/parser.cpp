@@ -1063,7 +1063,7 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
         case TokenKind::TemplateStart: return parse_template();
         case TokenKind::KwComptime: {
             advance();
-            const auto operand = at(TokenKind::LBrace) ? parse_block() : parse_expr(130, allow_struct_lit);
+            const auto operand = at(TokenKind::LBrace) ? parse_block() : parse_expr(0, allow_struct_lit);
             return ctx_.add_expr({{start, cur().offset - start}, ComptimeExpr{operand}});
         }
         case TokenKind::FloatLit: {

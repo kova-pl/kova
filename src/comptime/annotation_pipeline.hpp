@@ -47,6 +47,7 @@ struct UserSchema {
     unsigned targets;
     bool repeatable;
     std::string package;
+    std::string qualified_name;
 };
 
 class AnnotationPipeline {
@@ -55,8 +56,10 @@ public:
         : ast_(ast), diag_(diag), config_(config) {}
 
     void run(FileAst& file, const std::function<void(FileAst&)>& prepare,
-             const std::function<bool(ExprId, const std::string&)>& fold) {
+             const std::function<bool(ExprId, const std::string&)>& fold,
+             const std::function<std::optional<ConstantValue>(ExprId, const std::string&)>& evaluate) {
         fold_ = fold;
+        evaluate_ = evaluate;
         std::string root_package;
         for (const auto& part : file.package_path) {
             if (!root_package.empty()) root_package += '.';
@@ -72,7 +75,10 @@ public:
         });
         for (auto id : file.decls) {
             const auto& decl = ast_.decls.get(id.index);
-            if (const auto* st = std::get_if<StructDecl>(&decl.kind)) register_schema(*st, decl.package_name);
+            if (const auto* st = std::get_if<StructDecl>(&decl.kind)) {
+                structures_.emplace(qualified(decl.package_name, st->name), st);
+                register_schema(*st, decl.package_name);
+            }
         }
         std::unordered_map<std::string, Bans> package_bans;
         for (const auto& [package, annotations] : file.module_annotations) {
@@ -92,6 +98,12 @@ private:
     const ComptimeConfig& config_;
     std::unordered_map<std::string, UserSchema> schemas_;
     std::function<bool(ExprId, const std::string&)> fold_;
+    std::function<std::optional<ConstantValue>(ExprId, const std::string&)> evaluate_;
+    std::unordered_map<std::string, const StructDecl*> structures_;
+
+    static std::string qualified(std::string_view package, std::string_view name) {
+        return package.empty() ? std::string(name) : std::string(package) + "." + std::string(name);
+    }
 
     bool active(const std::vector<Annotation>& annotations) {
         for (const auto& a : annotations) {
@@ -172,48 +184,83 @@ private:
             diag_.error("E0804", a->span, "annotation schema requires a pure struct and valid targets");
             return;
         }
-        const std::string name = package.empty() ? st.name : package + "." + st.name;
-        if (!schemas_.emplace(name, UserSchema{&st, mask, repeat && repeat->value, package}).second) {
+        const auto name = qualified(package, st.name);
+        if (!schemas_.emplace(name, UserSchema{&st, mask, repeat && repeat->value, package, name}).second) {
             diag_.error("E0804", a->span, "duplicate annotation schema `" + st.name + "`");
         }
     }
 
-    bool constant_matches(const TypeNode& type, ExprId id) const {
+    bool constant_matches(const TypeNode& type, ExprId id, const std::string& package, unsigned depth = 0) const {
+        if (depth > 64 || !id.valid()) return false;
         const auto& expr = ast_.exprs.get(id.index);
-        if (const auto* named = std::get_if<NamedType>(&type.kind); named && named->path.size() == 1) {
-            const auto& name = named->path[0];
-            if (name == "String") return std::holds_alternative<StringExpr>(expr.kind);
-            if (name == "bool") return std::holds_alternative<BoolExpr>(expr.kind);
-            if (name == "char") return std::holds_alternative<CharExpr>(expr.kind);
-            if (name == "f32" || name == "f64") {
-                if (const auto* unary = std::get_if<UnaryExpr>(&expr.kind); unary && unary->op == TokenKind::Minus) {
-                    return constant_matches(type, unary->operand);
-                }
-                return std::holds_alternative<FloatExpr>(expr.kind) || unsigned_argument(&expr).has_value();
-            }
-            if (name == "i8" || name == "i16" || name == "i32" || name == "i64" ||
-                name == "u8" || name == "u16" || name == "u32" || name == "u64") {
-                const bool signed_type = name.front() == 'i';
-                const auto width = static_cast<unsigned>(std::stoi(name.substr(1)));
+        if (const auto* named = std::get_if<NamedType>(&type.kind); named && !named->path.empty()) {
+            const auto& name = named->path.back();
+            const auto numeric = [](std::string_view type_name) {
+                return type_name == "usize" || type_name == "isize" || type_name == "i8" || type_name == "i16" ||
+                    type_name == "i32" || type_name == "i64" || type_name == "i128" || type_name == "u8" ||
+                    type_name == "u16" || type_name == "u32" || type_name == "u64" || type_name == "u128";
+            };
+            if (name == "char" && std::holds_alternative<CharExpr>(expr.kind)) return true;
+            if (name == "String" && annotation_text(&expr)) return true;
+            if (name == "bool" && std::holds_alternative<BoolExpr>(expr.kind)) return true;
+            if ((name == "f32" || name == "f64") && std::holds_alternative<FloatExpr>(expr.kind)) return true;
+            if (numeric(name)) {
                 const auto* unary = std::get_if<UnaryExpr>(&expr.kind);
-                const bool negative = unary && unary->op == TokenKind::Minus;
-                const auto number = unsigned_argument(negative ? &ast_.exprs.get(unary->operand.index) : &expr);
-                if (!number || (negative && !signed_type)) return false;
-                if (!signed_type) return width == 64 || *number < (uint64_t{1} << width);
+                bool negative = unary && unary->op == TokenKind::Minus;
+                auto magnitude = unsigned_argument(negative ? &ast_.exprs.get(unary->operand.index) : &expr);
+                if (!magnitude) {
+                    const auto evaluated = evaluate_(id, package);
+                    if (evaluated) if (const auto* integer = std::get_if<int64_t>(&*evaluated)) {
+                        negative = *integer < 0;
+                        const auto bits = static_cast<uint64_t>(*integer);
+                        magnitude = negative ? uint64_t{0} - bits : bits;
+                    }
+                }
+                const bool signed_type = name.front() == 'i';
+                const unsigned width = name.ends_with("size") ? config_.pointer_width :
+                    static_cast<unsigned>(std::stoi(name.substr(1)));
+                if (!magnitude || (negative && !signed_type)) return false;
+                if (width > 64) return true;
+                if (!signed_type) return width == 64 || *magnitude < (uint64_t{1} << width);
                 const uint64_t boundary = uint64_t{1} << (width - 1);
-                return negative ? *number <= boundary : *number < boundary;
+                return negative ? *magnitude <= boundary : *magnitude < boundary;
             }
-        } else if (const auto* slice = std::get_if<SliceType>(&type.kind)) {
+            if (name == "f32" || name == "f64" || name == "String" || name == "bool") {
+                const auto value = evaluate_(id, package);
+                if (!value) return false;
+                if (name == "String") return std::holds_alternative<std::string>(*value);
+                if (name == "bool") return std::holds_alternative<bool>(*value);
+                return std::holds_alternative<double>(*value) || std::holds_alternative<int64_t>(*value);
+            }
+            if (const auto* literal = std::get_if<StructLitExpr>(&expr.kind);
+                literal && !literal->path.empty() && literal->path.back() == name && !literal->spread_base.valid()) {
+                const auto actual = structures_.find(qualified(package, name));
+                if (actual == structures_.end() || !actual->second->type_params.empty() ||
+                    find_annotation(actual->second->annotations, "unique") ||
+                    find_annotation(actual->second->annotations, "view")) return false;
+                std::unordered_set<std::string> assigned;
+                for (const auto& field : literal->fields) {
+                    const auto& fields = actual->second->fields;
+                    const auto member = std::ranges::find(fields, field.name, &FieldDecl::name);
+                    if (member == fields.end() || !assigned.insert(field.name).second ||
+                        !constant_matches(ast_.types.get(member->type.index), field.value, package, depth + 1)) return false;
+                }
+                return std::ranges::all_of(actual->second->fields, [&](const auto& field) {
+                    return assigned.contains(field.name) ||
+                        constant_matches(ast_.types.get(field.type.index), field.default_value, package, depth + 1);
+                });
+            }
+        } else if (const auto* slice = std::get_if<SliceType>(&type.kind); slice && !slice->is_mut) {
             if (const auto* array = std::get_if<ArrayLitExpr>(&expr.kind)) {
                 return std::ranges::all_of(array->elems, [&](ExprId elem) {
-                    return constant_matches(ast_.types.get(slice->elem.index), elem);
+                    return constant_matches(ast_.types.get(slice->elem.index), elem, package, depth + 1);
                 });
             }
         }
         return false;
     }
 
-    void validate_construction(const Annotation& a, const UserSchema& schema) {
+    void validate_construction(const Annotation& a, const UserSchema& schema, const std::string& package) {
         const auto& fields = schema.decl->fields;
         std::vector<bool> initialized(fields.size());
         size_t position = 0;
@@ -226,7 +273,7 @@ private:
                 position = index + 1;
             }
             if (index >= fields.size() || initialized[index] ||
-                !constant_matches(ast_.types.get(fields[index].type.index), arg.value)) {
+                !constant_matches(ast_.types.get(fields[index].type.index), arg.value, package)) {
                 diag_.error("E0803", a.span, "invalid field construction for annotation @" + a.name);
                 return;
             }
@@ -234,7 +281,7 @@ private:
         }
         for (size_t i = 0; i < fields.size(); ++i) {
             if (!initialized[i] && (!fields[i].default_value.valid() ||
-                    !constant_matches(ast_.types.get(fields[i].type.index), fields[i].default_value))) {
+                    !constant_matches(ast_.types.get(fields[i].type.index), fields[i].default_value, schema.package))) {
                 diag_.error("E0803", a.span, "missing annotation argument `" + fields[i].name + "`");
             }
         }
@@ -370,7 +417,7 @@ private:
             }
             const bool repeatable = intrinsic ? builtin->repeatable : schema->repeatable;
             const std::string_view key = intrinsic && !builtin->conflict_group.empty() ?
-                builtin->conflict_group : std::string_view(a.name);
+                builtin->conflict_group : intrinsic ? std::string_view(a.name) : std::string_view(schema->qualified_name);
             if (!repeatable && !seen.insert(key).second) {
                 diag_.error("E0802", a.span, "duplicate or conflicting annotation @" + a.name);
                 continue;
@@ -384,7 +431,7 @@ private:
                 }
                 validate_builtin(a, target, scope_bans);
             } else {
-                validate_construction(a, *schema);
+                validate_construction(a, *schema, package);
             }
         }
     }

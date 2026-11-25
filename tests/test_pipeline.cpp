@@ -474,6 +474,7 @@ void test_issue7_comptime_and_annotations() {
              {"fn f() { let value = comptime println(1) }", "E0811"},
              {"comptime fn parse(s: String) -> Result[i64, String] { return Err(s) } "
               "const BAD = comptime parse(\"invalid input\");", "E0814"},
+             {"fn f() { let bad = comptime 1 / 0 }", "E0813"},
              {"const OVERFLOW = comptime (-9223372036854775808 / -1);", "E0813"},
          }) {
         keel::SourceFile fixture("comptime.keel", source);
@@ -736,7 +737,7 @@ void test_annotation_recipes() {
 @annotation(targets: [.fn], repeatable: true)
 struct Audited { count: i64 = 1, description: String }
 @Audited(description: "recipe fixture")
-@Audited(2, "second")
+@Audited(1 + 1, "second")
 fn audited() {}
 @derive(Eq, Debug, copy_from)
 @invariant(self.minimum < 0)

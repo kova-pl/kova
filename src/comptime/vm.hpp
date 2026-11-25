@@ -67,6 +67,21 @@ public:
         return true;
     }
 
+    std::optional<ConstantValue> annotation_value(ExprId id, const std::string& package) {
+        steps_ = depth_ = 0;
+        const auto previous = std::exchange(evaluating_annotation_, true);
+        std::optional<ConstantValue> output;
+        try {
+            Frame frame{package};
+            const auto result = evaluate(id, frame);
+            const auto& value = frame.flow == Flow::Return ? frame.result : result;
+            if (!value.failed) output = value.value;
+        } catch (const Failure&) {
+        }
+        evaluating_annotation_ = previous;
+        return output;
+    }
+
     ConstantValue run_function(std::string_view name, const std::vector<ComptimeValue>& arguments) {
         steps_ = depth_ = 0;
         try {
@@ -100,11 +115,12 @@ private:
     struct Frame {
         explicit Frame(std::string package) : package(std::move(package)) {}
         std::string package;
-        std::vector<std::unordered_map<std::string, Value>> locals{{}};
+        struct Local { Value value; bool mutable_binding = false; };
+        std::vector<std::unordered_map<std::string, Local>> locals{{}};
         Flow flow = Flow::Next;
         Value result{};
 
-        Value* find(const std::string& name) {
+        Local* find(const std::string& name) {
             for (auto it = locals.rbegin(); it != locals.rend(); ++it) {
                 if (auto found = it->find(name); found != it->end()) return &found->second;
             }
@@ -121,19 +137,21 @@ private:
     DiagEngine& diag_;
     const ComptimeConfig& config_;
     uint64_t steps_ = 0;
+    bool evaluating_annotation_ = false;
     unsigned depth_ = 0;
     std::map<std::string, Function> functions_;
     std::map<std::string, Constant> constants_;
 
     [[noreturn]] void fail(std::string code, Span span, std::string message) {
-        diag_.error(std::move(code), span, std::move(message));
+        // Invalid annotation constructions report the schema diagnostic at the application.
+        if (!evaluating_annotation_ || code != "E0811") diag_.error(std::move(code), span, std::move(message));
         throw Failure{};
     }
 
     void tick(Span span) {
         const auto limit = std::min<uint64_t>(config_.max_steps, 1'000'000);
         if (++steps_ > limit) fail("E0812", span, "comptime exceeded " + std::to_string(limit) + " steps");
-        if (depth_ >= config_.max_depth) fail("E0813", span, "comptime stack limit exceeded");
+        if (depth_ >= std::min(256u, config_.max_depth)) fail("E0813", span, "comptime stack limit exceeded");
     }
 
     static std::string qualified(std::string_view package, std::string_view name) {
@@ -197,14 +215,14 @@ private:
         if (args.size() != fn.params.size()) fail("E0811", span, "invalid comptime call arguments");
         Frame frame{found->second.package};
         for (size_t index = 0; index < args.size(); ++index)
-            frame.locals.back().emplace(fn.params[index].name, args[index]);
+            frame.locals.back().emplace(fn.params[index].name, Frame::Local{args[index], fn.params[index].is_mut});
         const auto result = evaluate(fn.body, frame);
         return frame.flow == Flow::Return ? frame.result : result;
     }
 
     Value name(const IdentExpr& id, Frame& frame, Span span) {
         if (id.path.size() != 1) fail("E0811", span, "comptime requires a local or constant binding");
-        if (auto* found = frame.find(id.path.front())) return *found;
+        if (auto* found = frame.find(id.path.front())) return found->value;
         auto found = constants_.find(qualified(frame.package, id.path.front()));
         if (found == constants_.end()) found = constants_.find(id.path.front());
         if (found != constants_.end()) return constant(found->second, span);
@@ -393,7 +411,7 @@ private:
         std::visit([&](const auto& s) {
             using T = std::decay_t<decltype(s)>;
             if constexpr (std::is_same_v<T, LetStmt>) {
-                frame.locals.back()[s.name] = evaluate(s.init, frame);
+                frame.locals.back()[s.name] = {evaluate(s.init, frame), s.is_mut};
             } else if constexpr (std::is_same_v<T, ReturnStmt>) {
                 frame.result = evaluate(s.value, frame);
                 frame.flow = Flow::Return;
@@ -403,14 +421,14 @@ private:
             } else if constexpr (std::is_same_v<T, AssignStmt>) {
                 const auto* target = std::get_if<IdentExpr>(&ast_.exprs.get(s.target.index).kind);
                 auto* slot = target && target->path.size() == 1 ? frame.find(target->path.front()) : nullptr;
-                if (!slot) fail("E0811", stmt.span, "comptime can only assign to a local");
+                if (!slot || !slot->mutable_binding) fail("E0811", stmt.span, "comptime assignment requires a mutable local");
                 const auto value = evaluate(s.value, frame);
                 switch (s.op) {
-                    case TokenKind::Eq: *slot = value; return;
-                    case TokenKind::PlusEq: *slot = binary(TokenKind::Plus, *slot, value, stmt.span); return;
-                    case TokenKind::MinusEq: *slot = binary(TokenKind::Minus, *slot, value, stmt.span); return;
-                    case TokenKind::StarEq: *slot = binary(TokenKind::Star, *slot, value, stmt.span); return;
-                    case TokenKind::SlashEq: *slot = binary(TokenKind::Slash, *slot, value, stmt.span); return;
+                    case TokenKind::Eq: slot->value = value; return;
+                    case TokenKind::PlusEq: slot->value = binary(TokenKind::Plus, slot->value, value, stmt.span); return;
+                    case TokenKind::MinusEq: slot->value = binary(TokenKind::Minus, slot->value, value, stmt.span); return;
+                    case TokenKind::StarEq: slot->value = binary(TokenKind::Star, slot->value, value, stmt.span); return;
+                    case TokenKind::SlashEq: slot->value = binary(TokenKind::Slash, slot->value, value, stmt.span); return;
                     default: fail("E0811", stmt.span, "unsupported comptime assignment");
                 }
             } else if constexpr (std::is_same_v<T, WhileStmt>) {
