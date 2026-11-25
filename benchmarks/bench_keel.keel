@@ -1,0 +1,270 @@
+//! End-to-end benchmarks using the public Keel standard library.
+//! Each output row is workload, operation count, elapsed ns, and ops/sec.
+
+import std.crypto
+import std.fmt
+import std.http
+import std.json
+import std.mem
+import std.sync
+import std.task
+import std.text
+import std.validate
+
+fn require(label: String, condition: bool) -> void {
+    if !condition {
+        print_str("Benchmark failed: ")
+        println(label)
+    }
+    assert_eq(if condition { 1 } else { 0 }, 1)
+}
+
+fn report(label: String, ops: i64, elapsed: i64) -> void {
+    require("positive elapsed time", elapsed > 0)
+    println(label ++ "\t" ++ fmt_i64(ops) ++ "\t" ++ fmt_i64(elapsed) ++ "\t" ++
+    fmt_i64(ops * 1000000000 / elapsed))
+}
+
+fn bench_hashes() -> void {
+    // The hex API uses a manually closed writer. Its result strings stay
+    // in a bounded arena, reset once per batch.
+    let mut elapsed = 0
+    let mut batch = 0
+    while batch < 4 {
+        let arena = ArenaMgr.create(65536)
+        with (mem: arena) {
+            let start = monotonic_now_ns()
+            let mut sha = "POST /v1/orders HTTP/1.1 request body fingerprint"
+            let mut blake = sha
+            let mut i = 0
+            while i < 250 {
+                // Each digest feeds the next round, keeping both chains live.
+                sha = sha256_hex(sha)
+                blake = blake3_hex(blake)
+                i += 1
+            }
+            elapsed += monotonic_now_ns() - start
+            require("SHA-256 and BLAKE3 digests", byte_len(sha) == 64 && byte_len(blake) == 64 && sha != blake)
+        }
+        arena.destroy()
+        batch += 1
+    }
+    report("SHA-256 + BLAKE3 (pairs)", 1000, elapsed)
+}
+
+fn bench_regex() -> Result[void, TextErr] {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    with (mem: arena) {
+        let route = try Regex.compile("^/v[12]/orders/[0-9]+$")
+        let nested = try Regex.compile("^(a+)+b$")
+        let prefix = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let good = prefix ++ "b"
+        let bad = prefix ++ "c"
+        let mut mismatches = 0
+        let mut i = 0
+        let start = monotonic_now_ns()
+        while i < 2500 {
+            let accept = i % 2 == 0
+            let path = if accept { "/v1/orders/18753" } else { "/v3/orders/18753" }
+            let route_match = route.is_match(path)
+            let nested_match = nested.is_match(if accept { good } else { bad })
+            if route_match != accept || nested_match != accept { mismatches += 1 }
+            i += 1
+        }
+        let elapsed = monotonic_now_ns() - start
+        require("route and nested-quantifier regex results", mismatches == 0)
+        report("Thompson NFA regex", 5000, elapsed)
+    }
+    return Ok(void)
+}
+
+fn messages_per_worker() -> i64 { return 5000 }
+fn request_count() -> i64 { return 2000 }
+fn deadline() -> i64 { return monotonic_now_ns() + 30000000000 }
+
+fn prefill_worker(control: Channel, left: i64, right: i64) -> Result[void, SyncErr] {
+    try control.send(left)
+    try control.send(right)
+    return Ok(void)
+}
+
+fn transfer(entry: i64, arg: i64) -> Result[void, SyncErr] {
+    let control = Channel.from_task_arg(arg) orelse { return Err(SyncErr.Other) }
+    let left_arg = try control.recv()
+    let right_arg = try control.recv()
+    let left = Channel.from_task_arg(left_arg) orelse { return Err(SyncErr.Other) }
+    let right = Channel.from_task_arg(right_arg) orelse { return Err(SyncErr.Other) }
+    let count = messages_per_worker()
+    if entry < 3 {
+        let mut i = 0
+        while i < count {
+            let value = (entry - 1) * count + i + 1
+            if i % 2 == 0 {
+                try left.send(value)
+            } else {
+                try right.send(value)
+            }
+            i += 1
+        }
+    } else {
+        let mut sum = 0
+        let mut squares = 0
+        let mut i = 0
+        while i < count {
+            let value = select {
+                recv(left) => |result| { result catch |_| { 0 } },
+                recv(right) => |result| { result catch |_| { 0 } },
+                tick(30000) => 0,
+            }
+            if value < 1 || value > count * 2 { return Err(SyncErr.Other) }
+            sum += value
+            squares += value * value
+            i += 1
+        }
+        try control.send(sum)
+        try control.send(squares)
+    }
+    return Ok(void)
+}
+
+fn bench_channels() -> void {
+    let left = Channel.create(64)
+    defer left.destroy()
+    let right = Channel.create(64)
+    defer right.destroy()
+    let producer_a = Channel.create(2)
+    defer producer_a.destroy()
+    let producer_b = Channel.create(2)
+    defer producer_b.destroy()
+    let consumer_a = Channel.create(2)
+    defer consumer_a.destroy()
+    let consumer_b = Channel.create(2)
+    defer consumer_b.destroy()
+    let left_arg = left.task_arg()
+    let right_arg = right.task_arg()
+    prefill_worker(producer_a, left_arg, right_arg) catch |_| { require("producer A setup", false) }
+    prefill_worker(producer_b, left_arg, right_arg) catch |_| { require("producer B setup", false) }
+    prefill_worker(consumer_a, left_arg, right_arg) catch |_| { require("consumer A setup", false) }
+    prefill_worker(consumer_b, left_arg, right_arg) catch |_| { require("consumer B setup", false) }
+
+    let mgr = TaskMgr.isolated(4, 8)
+    defer mgr.destroy()
+    let start = monotonic_now_ns()
+    mgr.spawn(1, producer_a.task_arg()) catch |_| { require("spawn producer A", false) }
+    mgr.spawn(2, producer_b.task_arg()) catch |_| { require("spawn producer B", false) }
+    mgr.spawn(3, consumer_a.task_arg()) catch |_| { require("spawn consumer A", false) }
+    mgr.spawn(4, consumer_b.task_arg()) catch |_| { require("spawn consumer B", false) }
+    require("four transfer workers completed", mgr.join(deadline()) && mgr.completed() == 4)
+    let elapsed = monotonic_now_ns() - start
+    let sum_a = consumer_a.try_recv() orelse - 1
+    let sum_b = consumer_b.try_recv() orelse - 1
+    let squares_a = consumer_a.try_recv() orelse - 1
+    let squares_b = consumer_b.try_recv() orelse - 1
+    let count = 2 * messages_per_worker()
+    require("all transfers accounted for", left.try_recv() == None && right.try_recv() == None &&
+    sum_a + sum_b == count * (count + 1) / 2 &&
+    squares_a + squares_b == count * (count + 1) * (2 * count + 1) / 6)
+    report("Virtual-thread MPMC + select", count, elapsed)
+}
+
+fn order_response(request: HttpRequest) -> HttpResponse {
+    if request.method != "POST" || request.path != "/orders" {
+        return HttpResponse.not_found("unknown route")
+    }
+    let field = json_get_path(request.body, "$.quantity")
+    catch |_| { return HttpResponse.bad_request("invalid JSON order") }
+    let quantity = field.as_i64() catch |_| { return HttpResponse.bad_request("expected an integer quantity") }
+    let validation = Validator.create().check_range_i64("quantity", quantity, 1, 25)
+    let accepted = validation.violation_count() == 0
+    let mut json = json_builder_new()
+    defer json.close()
+    json.field_i64("quantity", quantity)
+    json.field_str("status", if accepted { "accepted" } else { "rejected" })
+    return HttpResponse {
+        status: if accepted { 201 } else { 400 },
+        content_type: "application/json",
+        body: json.finish() ++ "",
+    }
+}
+
+fn serve_request(server: HttpServer) -> Result[void, HttpErr] {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    // Destroy consumes the Keel handle. Check for a clean arena on entry and
+    // confirm the handler allocates through the request arena before teardown.
+    require("server request arena starts empty", arena.live() == 0)
+    with (mem: arena) {
+        let conn = try server.accept_request()
+        try conn.respond(order_response(conn.request))
+        require("server request used arena", arena.live() > 0)
+    }
+    return Ok(void)
+}
+
+fn serve_orders(arg: i64) -> Result[void, HttpErr] {
+    let ready = Channel.from_task_arg(arg) orelse { return Err(HttpErr.InvalidPort) }
+    defer ready.close()
+    let server = try HttpServer.bind_loopback()
+    defer server.close()
+    ready.send(server.port()) catch |_| { return Err(HttpErr.InvalidPort) }
+    let mut i = 0
+    while i < request_count() {
+        try serve_request(server)
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn client_request(port: i64, quantity: i64) -> Result[void, HttpErr] {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    require("client request arena starts empty", arena.live() == 0)
+    with (mem: arena) {
+        let qty = fmt_i64(quantity)
+        let body = "{\"quantity\":" ++ qty ++ "}"
+        let response = try HttpClient.post_loopback(port, "/orders", "application/json", body)
+        let expected_status = if quantity == 0 { 400 } else { 201 }
+        let expected_text = if quantity == 0 { "rejected" } else { "accepted" }
+        require("validated JSON order response", response.status == expected_status &&
+        response.content_type == "application/json" &&
+        response.body == "{\"quantity\":" ++ qty ++ ",\"status\":\"" ++ expected_text ++ "\"}")
+    }
+    return Ok(void)
+}
+
+fn bench_requests() -> void {
+    let ready = Channel.create(1)
+    defer ready.destroy()
+    let mgr = TaskMgr.isolated(1, 1)
+    defer mgr.destroy()
+    mgr.spawn(5, ready.task_arg()) catch |_| { require("spawn loopback HTTP server", false) }
+    let port = ready.recv() catch |_| { 0 }
+    require("receive loopback listener port", port > 0)
+    let start = monotonic_now_ns()
+    let mut i = 0
+    while i < request_count() {
+        // One request in twenty exercises the validation failure path.
+        let quantity = if i % 20 == 0 { 0 } else { 1 + i % 25 }
+        client_request(port, quantity) catch |_| { require("send loopback HTTP request", false) }
+        i += 1
+    }
+    require("loopback HTTP server drained", mgr.join(deadline()) && mgr.completed() == 1)
+    report("Loopback HTTP + arena + JSON validation", i, monotonic_now_ns() - start)
+}
+
+fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+    if entry == 5 {
+        serve_orders(arg) catch |_| { require("serve loopback HTTP request", false) }
+    } else {
+        transfer(entry, arg) catch |_| { require("channel transfer worker", false) }
+    }
+}
+
+fn main() -> i64 {
+    bench_hashes()
+    bench_regex() catch |_| { require("compile benchmark regex", false) }
+    bench_channels()
+    bench_requests()
+    return 0
+}
