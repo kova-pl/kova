@@ -1,0 +1,168 @@
+//! Keel v0.1 Comprehensive Integration Test:
+//! 1. Core syntax (fn, struct, enum, generics, match+guard, Option/Result/try/catch, defer, loops)
+//! 2. std.fs runtime (PathView traversal guard, MemFs write/read, read_only monotonic narrowing)
+//! 3. Context system (nested @context_value shadow & restore, with(mem: arena) + new)
+//! 4. Virtual dispatch (dyn Trait multi-slot vtable with stack & heap receivers)
+
+package examples.comprehensive_feature_test
+
+// --- 1. std.fs C-runtime bindings ---
+extern "c" fn keel_fs_check_path(path: String) i64
+extern "c" fn keel_fs_mem_new() i64
+extern "c" fn keel_fs_mem_write_str(handle: i64, path: String, content: String, read_only: i64) i64
+extern "c" fn keel_fs_mem_read_len(handle: i64, path: String) i64
+extern "c" fn keel_fs_mem_free(handle: i64) void
+
+// --- 2. Context value & Arena heap struct ---
+@context_value
+struct RequestCtx {
+    req_id: i64,
+}
+
+struct OrderItem {
+    qty: i64,
+    price: i64,
+}
+
+// --- 3. Generics + Enum + Result + try/catch ---
+enum CalcErr {
+    NegativeInput,
+    TooLarge,
+}
+
+fn identity[T](x: T) T {
+    return x
+}
+
+fn validate_qty(q: i64) Result[i64, CalcErr] {
+    if q < 0 {
+        return Err(CalcErr.NegativeInput)
+    }
+    if q > 1000 {
+        return Err(CalcErr.TooLarge)
+    }
+    return Ok(q)
+}
+
+fn compute_total(q: i64, price: i64) Result[i64, CalcErr] {
+    let valid_q = try validate_qty(q)
+    return Ok(valid_q * price)
+}
+
+// --- 4. Virtual dispatch (dyn Trait with 2 vtable slots) ---
+trait Shape {
+    fn area(self) i64
+    fn scaled_area(self, factor: i64) i64
+}
+
+struct Rect {
+    w: i64,
+    h: i64,
+}
+
+impl Shape for Rect {
+    fn area(self) i64 {
+        return self.w * self.h
+    }
+    fn scaled_area(self, factor: i64) i64 {
+        return self.w * self.h * factor
+    }
+}
+
+struct Square {
+    side: i64,
+}
+
+impl Shape for Square {
+    fn area(self) i64 {
+        return self.side * self.side
+    }
+    fn scaled_area(self, factor: i64) i64 {
+        return self.side * self.side * factor
+    }
+}
+
+fn measure(s: dyn Shape, k: i64) i64 {
+    return s.area() + s.scaled_area(k)
+}
+
+fn read_req_id() i64 {
+    return match context.get[RequestCtx]() {
+        Some(c) => c.req_id,
+        None => -1,
+    }
+}
+
+fn main() i64 {
+    // [A] Core syntax: generics, match guard, loops, Result try/catch, wrapping math
+    assert_eq(identity(77), 77)
+    let mut sum = 0
+    for i in 1..=5 {
+        sum += i
+    }
+    assert_eq(sum, 15)
+
+    let ok_total = compute_total(4, 25) catch |_| { -1 }
+    assert_eq(ok_total, 100)
+    let err_total = compute_total(-3, 25) catch |_| { -99 }
+    assert_eq(err_total, -99)
+
+    let guard_res = match sum {
+        _ if sum > 10 => 1,
+        _ => 0,
+    }
+    assert_eq(guard_res, 1)
+    assert_eq(100.wrapping_add(23), 123)
+
+    // [B] std.fs: PathView traversal guard + MemFs write/read + read_only narrowing
+    unsafe {
+        // KEEL_IO_OK = 0, KEEL_IO_PERMISSION_DENIED = 5, KEEL_IO_READ_ONLY = 7
+        assert_eq(keel_fs_check_path("data/config.toml"), 0)
+        assert_eq(keel_fs_check_path("../etc/passwd"), 5)
+        assert_eq(keel_fs_check_path("/etc/shadow"), 5)
+
+        let mfs = keel_fs_mem_new()
+        assert_eq(keel_fs_mem_write_str(mfs, "hello.txt", "keel-vfs-ok", 0), 0)
+        assert_eq(keel_fs_mem_read_len(mfs, "hello.txt"), 11)
+        // Monotonic read_only narrowing rejects writes with KEEL_IO_READ_ONLY (7)
+        assert_eq(keel_fs_mem_write_str(mfs, "denied.txt", "nope", 1), 7)
+        keel_fs_mem_free(mfs)
+    }
+
+    // [C] Context: nested @context_value shadow & restore + with(mem: arena) + new
+    assert_eq(read_req_id(), -1)
+    with (RequestCtx { req_id: 101 }) {
+        assert_eq(read_req_id(), 101)
+        with (RequestCtx { req_id: 202 }) {
+            assert_eq(read_req_id(), 202)
+        }
+        assert_eq(read_req_id(), 101)
+    }
+    assert_eq(read_req_id(), -1)
+
+    let arena = arena_create(4096)
+    defer arena_destroy(arena)
+    with (mem: arena) {
+        let item = new OrderItem { qty: 3, price: 40 }
+        assert_eq(item.qty * item.price, 120)
+        assert_eq(arena_live(arena), 1)
+    }
+
+    // [D] Virtual functions: dyn Shape vtable dispatch (slot 0 + slot 1, stack & heap)
+    let rect = Rect { w: 4, h: 5 }
+    let sq = Square { side: 6 }
+    // Rect: area=20, scaled(3)=60 -> 80
+    assert_eq(measure(rect, 3), 80)
+    // Square: area=36, scaled(2)=72 -> 108
+    assert_eq(measure(sq, 2), 108)
+    // Local `let d: dyn Shape = ...`
+    let d: dyn Shape = rect
+    assert_eq(d.area(), 20)
+    assert_eq(d.scaled_area(5), 100)
+    // Heap-allocated `new Square` coerced to `dyn Shape` (zero extra alloc)
+    let heap_sq = new Square { side: 5 }
+    assert_eq(measure(heap_sq, 4), 125)
+
+    println("ALL PASS: syntax + std.fs + context + dyn Trait virtual dispatch!")
+    return 0
+}
