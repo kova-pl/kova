@@ -74,8 +74,11 @@ typedef struct {
 void keel_oneshot_i64_init(keel_oneshot_i64_t* ch);
 bool keel_oneshot_i64_send(keel_oneshot_i64_t* ch, int64_t val);
 bool keel_oneshot_i64_try_recv(keel_oneshot_i64_t* ch, int64_t* out);
+void keel_oneshot_i64_close(keel_oneshot_i64_t* ch);
+keel_wait_status_t keel_oneshot_i64_recv_wait(keel_oneshot_i64_t* ch, int64_t* out,
+                                            keel_cancel_state_t* cancel, int64_t deadline_ns);
 
-// 2. watch.Channel[i64] (single-writer, multi-reader latest state + version)
+// 2. watch.Channel[i64] (latest state and an independent version per receiver)
 typedef struct {
     int64_t value;
     uint64_t version;
@@ -85,6 +88,9 @@ typedef struct {
 void keel_watch_i64_init(keel_watch_i64_t* ch, int64_t initial);
 void keel_watch_i64_send(keel_watch_i64_t* ch, int64_t val);
 bool keel_watch_i64_changed(const keel_watch_i64_t* ch, uint64_t* last_seen_ver, int64_t* out);
+keel_wait_status_t keel_watch_i64_changed_wait(const keel_watch_i64_t* ch, uint64_t* last_seen_ver,
+                                              int64_t* out, keel_cancel_state_t* cancel,
+                                              int64_t deadline_ns);
 
 // 3. broadcast.Channel[i64] (bounded ring buffer with Lagged detection)
 #define KEEL_BROADCAST_CAP 16
@@ -103,6 +109,13 @@ typedef struct {
 void keel_broadcast_i64_init(keel_broadcast_i64_t* ch);
 void keel_broadcast_i64_send(keel_broadcast_i64_t* ch, int64_t val);
 keel_bcast_status_t keel_broadcast_i64_try_recv(const keel_broadcast_i64_t* ch, uint64_t* cursor, int64_t* out, uint64_t* skipped);
+/* Subscribe to future messages. Use a zero cursor to start at the beginning
+ * of the stream. Each receiver owns its cursor. A lagged receive advances it
+ * to the oldest retained message and reports how many messages were skipped. */
+uint64_t keel_broadcast_i64_subscribe(const keel_broadcast_i64_t* ch);
+keel_wait_status_t keel_broadcast_i64_recv_wait(const keel_broadcast_i64_t* ch, uint64_t* cursor,
+                                               int64_t* out, uint64_t* skipped,
+                                               keel_cancel_state_t* cancel, int64_t deadline_ns);
 
 // 4. Completion latch & Shutdown signal
 typedef struct {

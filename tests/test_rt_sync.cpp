@@ -232,10 +232,98 @@ static void test_select_races() {
     keel_mpmc_chan_destroy(right);
 }
 
+struct ChannelFamilies {
+    keel_oneshot_i64_t oneshot;
+    keel_watch_i64_t watch;
+    keel_broadcast_i64_t broadcast;
+    keel_completion_t ready;
+    keel_completion_t sent;
+};
+
+static void receive_channel_families(void* arg) {
+    auto& channels = *static_cast<ChannelFamilies*>(arg);
+    uint64_t cursor = keel_broadcast_i64_subscribe(&channels.broadcast);
+    uint64_t version = 0;
+    int64_t value = -1;
+    check(keel_watch_i64_changed_wait(&channels.watch, &version, &value, nullptr, after(second)) ==
+          KEEL_WAIT_OK && version == 1 && value == 10, "watch initial value");
+    keel_completion_signal(&channels.ready);
+    check(keel_oneshot_i64_recv_wait(&channels.oneshot, &value, nullptr, after(second)) ==
+          KEEL_WAIT_OK && value == 30, "oneshot value crosses carriers");
+    check(keel_oneshot_i64_recv_wait(&channels.oneshot, &value, nullptr, 0) ==
+          KEEL_SYNC_WAIT_CLOSED && value == 30, "oneshot consumption is terminal");
+    check(keel_watch_i64_changed_wait(&channels.watch, &version, &value, nullptr, after(second)) ==
+          KEEL_WAIT_OK && version == 2 && value == 20, "watch observes new version");
+    check(keel_completion_wait(&channels.sent, nullptr, after(second)) == KEEL_WAIT_OK,
+          "broadcast producer finished");
+    value = -1;
+    uint64_t skipped = 0;
+    check(keel_broadcast_i64_recv_wait(&channels.broadcast, &cursor, &value, &skipped, nullptr, after(second)) ==
+          KEEL_SYNC_WAIT_LAGGED && cursor == 4 && skipped == 4 && value == -1, "broadcast lag advances cursor only");
+    check(keel_broadcast_i64_recv_wait(&channels.broadcast, &cursor, &value, &skipped, nullptr, after(second)) ==
+          KEEL_WAIT_OK && cursor == 5 && value == 4, "broadcast resumes at retained value");
+    uint64_t independent = 4;
+    check(keel_broadcast_i64_try_recv(&channels.broadcast, &independent, &value, nullptr) == KEEL_BCAST_OK &&
+          value == 4, "second broadcast subscriber reads independently");
+}
+
+static void send_channel_families(void* arg) {
+    auto& channels = *static_cast<ChannelFamilies*>(arg);
+    check(keel_completion_wait(&channels.ready, nullptr, after(second)) == KEEL_WAIT_OK, "receiver starts");
+    check(keel_oneshot_i64_send(&channels.oneshot, 30), "single accepted oneshot send");
+    check(!keel_oneshot_i64_send(&channels.oneshot, 31), "second oneshot send rejected");
+    keel_watch_i64_send(&channels.watch, 20);
+    for (int i = 0; i < 20; ++i) keel_broadcast_i64_send(&channels.broadcast, i);
+    keel_completion_signal(&channels.sent);
+}
+
+static void test_channel_families() {
+    auto* ws = keel_ws_sched_create(4, 0);
+    check(ws, "create channel family scheduler");
+    for (bool raw_receiver : {false, true}) {
+        ChannelFamilies channels;
+        keel_oneshot_i64_init(&channels.oneshot);
+        keel_watch_i64_init(&channels.watch, 10);
+        keel_broadcast_i64_init(&channels.broadcast);
+        keel_completion_init(&channels.ready);
+        keel_completion_init(&channels.sent);
+        auto os_task = raw_receiver ? receive_channel_families : send_channel_families;
+        auto ws_task = raw_receiver ? send_channel_families : receive_channel_families;
+        std::thread thread(os_task, &channels);
+        check(keel_ws_sched_spawn(ws, ws_task, &channels) == KEEL_SPAWN_OK, "spawn channel family task");
+        check(keel_ws_sched_wait_idle(ws, after(5 * second)), "channel family task drains");
+        thread.join();
+    }
+    keel_ws_sched_destroy(ws);
+
+    keel_oneshot_i64_t oneshot;
+    keel_oneshot_i64_init(&oneshot);
+    keel_oneshot_i64_close(&oneshot);
+    check(!keel_oneshot_i64_send(&oneshot, 15) &&
+          keel_oneshot_i64_recv_wait(&oneshot, nullptr, nullptr, 0) == KEEL_SYNC_WAIT_CLOSED,
+          "closing an unsent oneshot rejects send and receive");
+
+    keel_watch_i64_t watch;
+    keel_watch_i64_init(&watch, 1);
+    keel_cancel_state_t token;
+    keel_cancel_init(&token, nullptr, 0);
+    keel_cancel_trigger(&token);
+    uint64_t version = 0;
+    int64_t value = -1;
+    check(keel_watch_i64_changed_wait(&watch, &version, &value, &token, 0) ==
+          KEEL_SYNC_WAIT_CANCELED && version == 0 && value == -1, "canceled watch leaves cursor untouched");
+    keel_broadcast_i64_t broadcast;
+    keel_broadcast_i64_init(&broadcast);
+    uint64_t cursor = 0;
+    check(keel_broadcast_i64_recv_wait(&broadcast, &cursor, &value, nullptr, nullptr, after(1'000'000)) ==
+          KEEL_SYNC_WAIT_TIMED_OUT && cursor == 0 && value == -1, "empty broadcast times out");
+}
+
 int main() {
     test_cancel_subscriptions();
     test_mpmc_cross_carrier();
     test_select_arms();
     test_select_races();
+    test_channel_families();
     return 0;
 }
