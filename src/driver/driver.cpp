@@ -346,7 +346,11 @@ int execute(const Options& opts) {
     std::string bin_path = eff.output_path;
     bool temp_bin = false;
     if (opts.command == Options::Command::Run || opts.command == Options::Command::Test) {
+#if defined(_WIN32)
+        bin_path = (fs::current_path() / ".keelc_run_bin.exe").string();
+#else
         bin_path = (fs::current_path() / ".keelc_run_bin").string();
+#endif
         temp_bin = true;
     }
 

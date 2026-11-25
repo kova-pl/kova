@@ -5,27 +5,110 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Locate LLVM 23 & LLD 23 (static libraries so `keelc` has zero runtime LLVM/LLD .so dependency)
-find_package(LLVM REQUIRED CONFIG HINTS "/usr/lib/llvm-23/lib/cmake/llvm" NO_DEFAULT_PATH)
+# Cross-platform LLVM 23 & LLD 23 discovery (Linux x86_64 / macOS arm64 / Windows x86_64)
+set(_keel_llvm_hints "")
+set(_keel_lld_hints "")
+if(DEFINED ENV{LLVM_ROOT} AND NOT "$ENV{LLVM_ROOT}" STREQUAL "")
+    list(APPEND _keel_llvm_hints "$ENV{LLVM_ROOT}/lib/cmake/llvm")
+    list(APPEND _keel_lld_hints  "$ENV{LLVM_ROOT}/lib/cmake/lld")
+endif()
+if(DEFINED ENV{LLD_ROOT} AND NOT "$ENV{LLD_ROOT}" STREQUAL "")
+    list(APPEND _keel_lld_hints "$ENV{LLD_ROOT}/lib/cmake/lld")
+endif()
+
+if(APPLE)
+    list(APPEND _keel_llvm_hints
+        "/opt/homebrew/opt/llvm/lib/cmake/llvm"
+        "/usr/local/opt/llvm/lib/cmake/llvm"
+    )
+    list(APPEND _keel_lld_hints
+        "/opt/homebrew/opt/lld/lib/cmake/lld"
+        "/opt/homebrew/opt/llvm/lib/cmake/lld"
+        "/usr/local/opt/lld/lib/cmake/lld"
+        "/usr/local/opt/llvm/lib/cmake/lld"
+    )
+elseif(WIN32)
+    list(APPEND _keel_llvm_hints
+        "C:/Program Files/LLVM/lib/cmake/llvm"
+        "C:/llvm/lib/cmake/llvm"
+        "C:/msys64/clang64/lib/cmake/llvm"
+        "C:/msys64/ucrt64/lib/cmake/llvm"
+    )
+    list(APPEND _keel_lld_hints
+        "C:/Program Files/LLVM/lib/cmake/lld"
+        "C:/llvm/lib/cmake/lld"
+        "C:/msys64/clang64/lib/cmake/lld"
+        "C:/msys64/ucrt64/lib/cmake/lld"
+    )
+else()
+    list(APPEND _keel_llvm_hints
+        "/usr/lib/llvm-23/lib/cmake/llvm"
+        "/usr/local/lib/cmake/llvm"
+    )
+    list(APPEND _keel_lld_hints
+        "/usr/lib/llvm-23/lib/cmake/lld"
+        "/usr/local/lib/cmake/lld"
+    )
+endif()
+
+find_package(LLVM REQUIRED CONFIG HINTS ${_keel_llvm_hints})
 if(LLVM_VERSION_MAJOR LESS 23)
     message(FATAL_ERROR "LLVM 23+ is required, found ${LLVM_PACKAGE_VERSION}")
 endif()
-find_package(LLD REQUIRED CONFIG HINTS "/usr/lib/llvm-23/lib/cmake/lld" NO_DEFAULT_PATH)
-message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION} (static) + LLD (${LLD_DIR})")
+find_package(LLD REQUIRED CONFIG HINTS ${_keel_lld_hints})
+
+# Decide static vs shared LLVM/LLD linkage automatically based on installed LLD targets
+# (static on Ubuntu llvm-23-dev / static Windows builds; shared on Homebrew macOS)
+set(_keel_lld_is_shared FALSE)
+if(TARGET lldCommon)
+    get_target_property(_lld_common_type lldCommon TYPE)
+    if(_lld_common_type STREQUAL "SHARED_LIBRARY")
+        set(_keel_lld_is_shared TRUE)
+    endif()
+endif()
+
+if(_keel_lld_is_shared)
+    message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION} (shared) + LLD (${LLD_DIR})")
+else()
+    message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION} (static) + LLD (${LLD_DIR})")
+endif()
 
 function(keel_enable_warnings target)
-    target_compile_options(${target} PRIVATE
-        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic>
-        $<$<CXX_COMPILER_ID:MSVC>:/W4>
-    )
+    if(MSVC)
+        target_compile_options(${target} PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:/W4 /utf-8>
+            $<$<COMPILE_LANGUAGE:C>:/W3 /utf-8 /experimental:c11atomics>
+        )
+        target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+        if(WIN32)
+            target_compile_definitions(${target} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+        endif()
+    endif()
 endfunction()
 
 # 0. runtime: Static native runtime linked into compiled Keel executables
-add_library(keel_rt STATIC src/runtime/keel_rt.c src/runtime/rt_core.c src/runtime/rt_mem.c src/runtime/rt_types.c src/runtime/rt_coro.c)
+add_library(keel_rt STATIC
+    src/runtime/keel_rt.c
+    src/runtime/rt_core.c
+    src/runtime/rt_mem.c
+    src/runtime/rt_types.c
+    src/runtime/rt_coro.c
+)
 target_include_directories(keel_rt PUBLIC include)
 set_target_properties(keel_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(WIN32)
+    target_link_libraries(keel_rt PUBLIC ws2_32)
+    target_compile_definitions(keel_rt PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    if(MSVC)
+        target_compile_options(keel_rt PRIVATE /utf-8 /experimental:c11atomics)
+        target_compile_definitions(keel_rt PRIVATE _CRT_SECURE_NO_WARNINGS)
+    endif()
+endif()
 
 # 1. common: Source, Span, DiagEngine, Arena
 add_library(keel_common STATIC src/common/diag.cpp)
@@ -56,7 +139,7 @@ add_library(keel_ir STATIC src/ir/lower.cpp src/ir/analysis.cpp)
 target_link_libraries(keel_ir PUBLIC keel_sema)
 keel_enable_warnings(keel_ir)
 
-# 5. codegen: Static LLVM 23 + Embedded LLD 23 Native Backend
+# 5. codegen: LLVM 23 + Embedded LLD 23 Native Backend (ELF / Mach-O / COFF)
 add_library(keel_codegen STATIC src/codegen/llvm_backend.cpp)
 target_link_libraries(keel_codegen PUBLIC keel_ir)
 target_include_directories(keel_codegen SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
@@ -65,18 +148,99 @@ target_compile_definitions(keel_codegen PRIVATE
     ${LLVM_DEFINITIONS_LIST}
     KEEL_RT_LIB_PATH="$<TARGET_FILE:keel_rt>"
 )
-llvm_map_components_to_libnames(keel_llvm_libs
-    core ${LLVM_TARGETS_TO_BUILD} support target targetparser mc object bitwriter
-    lto dtlto demangle option debuginfodwarf binaryformat remarks
-)
-find_library(KEEL_LLD_ELF_STATIC NAMES liblldELF.a PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
-find_library(KEEL_LLD_COMMON_STATIC NAMES liblldCommon.a PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
-target_link_libraries(keel_codegen PRIVATE
-    ${KEEL_LLD_ELF_STATIC}
-    ${KEEL_LLD_COMMON_STATIC}
-    ${keel_llvm_libs}
-)
-target_link_options(keel_codegen INTERFACE -Wl,--as-needed)
+
+if(APPLE)
+    set(_keel_macos_sdk "${CMAKE_OSX_SYSROOT}")
+    if(NOT _keel_macos_sdk)
+        execute_process(
+            COMMAND xcrun --show-sdk-path
+            OUTPUT_VARIABLE _keel_macos_sdk
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+    endif()
+    if(_keel_macos_sdk)
+        target_compile_definitions(keel_codegen PRIVATE KEEL_MACOS_SDK_PATH="${_keel_macos_sdk}")
+    endif()
+endif()
+
+# Select host platform LLD driver library
+if(APPLE)
+    set(_keel_lld_driver_target lldMachO)
+    set(_keel_lld_driver_static liblldMachO.a)
+elseif(WIN32)
+    set(_keel_lld_driver_target lldCOFF)
+    set(_keel_lld_driver_static lldCOFF)
+else()
+    set(_keel_lld_driver_target lldELF)
+    set(_keel_lld_driver_static liblldELF.a)
+endif()
+
+set(_keel_rpaths "")
+if(_keel_lld_is_shared)
+    # Match shared LLD with shared libLLVM to avoid duplicate cl::opt registration
+    if(TARGET LLVM)
+        set(_keel_llvm_link_libs LLVM)
+    else()
+        find_library(_keel_llvm_dylib NAMES LLVM LLVM-23 PATHS ${LLVM_LIBRARY_DIRS} REQUIRED)
+        set(_keel_llvm_link_libs ${_keel_llvm_dylib})
+    endif()
+    target_link_libraries(keel_codegen PRIVATE
+        ${_keel_lld_driver_target}
+        lldCommon
+        ${_keel_llvm_link_libs}
+    )
+    get_target_property(_lld_loc lldCommon IMPORTED_LOCATION_RELEASE)
+    if(NOT _lld_loc)
+        get_target_property(_lld_loc lldCommon IMPORTED_LOCATION)
+    endif()
+    if(_lld_loc)
+        get_filename_component(_lld_lib_dir "${_lld_loc}" DIRECTORY)
+        list(APPEND _keel_rpaths "${_lld_lib_dir}")
+    endif()
+    list(APPEND _keel_rpaths ${LLVM_LIBRARY_DIRS})
+else()
+    set(_keel_llvm_components
+        core ${LLVM_TARGETS_TO_BUILD} support target targetparser mc object bitwriter
+        lto demangle option debuginfodwarf binaryformat remarks passes
+    )
+    if("LLVMDTLTO" IN_LIST LLVM_AVAILABLE_LIBS OR "dtlto" IN_LIST LLVM_AVAILABLE_LIBS)
+        list(APPEND _keel_llvm_components dtlto)
+    endif()
+    llvm_map_components_to_libnames(keel_llvm_libs ${_keel_llvm_components})
+
+    find_library(KEEL_LLD_DRIVER_STATIC NAMES ${_keel_lld_driver_static} PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH)
+    find_library(KEEL_LLD_COMMON_STATIC NAMES liblldCommon.a lldCommon.lib PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH)
+    if(KEEL_LLD_DRIVER_STATIC AND KEEL_LLD_COMMON_STATIC)
+        target_link_libraries(keel_codegen PRIVATE
+            ${KEEL_LLD_DRIVER_STATIC}
+            ${KEEL_LLD_COMMON_STATIC}
+            ${keel_llvm_libs}
+        )
+    elseif(TARGET ${_keel_lld_driver_target} AND TARGET lldCommon)
+        target_link_libraries(keel_codegen PRIVATE
+            ${_keel_lld_driver_target}
+            lldCommon
+            ${keel_llvm_libs}
+        )
+    else()
+        find_library(KEEL_LLD_DRIVER_FALLBACK NAMES ${_keel_lld_driver_static} ${_keel_lld_driver_target} PATHS ${LLVM_LIBRARY_DIRS} REQUIRED)
+        find_library(KEEL_LLD_COMMON_FALLBACK NAMES liblldCommon.a lldCommon PATHS ${LLVM_LIBRARY_DIRS} REQUIRED)
+        target_link_libraries(keel_codegen PRIVATE
+            ${KEEL_LLD_DRIVER_FALLBACK}
+            ${KEEL_LLD_COMMON_FALLBACK}
+            ${keel_llvm_libs}
+        )
+    endif()
+endif()
+
+if(MSVC)
+    target_compile_definitions(keel_codegen PRIVATE KEEL_WIN_CRT_DEBUG=$<CONFIG:Debug>)
+endif()
+
+if(UNIX AND NOT APPLE)
+    target_link_options(keel_codegen INTERFACE -Wl,--as-needed)
+endif()
 add_dependencies(keel_codegen keel_rt)
 keel_enable_warnings(keel_codegen)
 
@@ -90,10 +254,20 @@ add_library(keel_driver STATIC src/driver/driver.cpp src/driver/loader.cpp)
 target_link_libraries(keel_driver PUBLIC keel_codegen keel_build keel_comptime)
 keel_enable_warnings(keel_driver)
 
+function(keel_apply_rpath target)
+    if(_keel_rpaths AND UNIX)
+        set_target_properties(${target} PROPERTIES
+            BUILD_RPATH "${_keel_rpaths}"
+            INSTALL_RPATH "${_keel_rpaths}"
+        )
+    endif()
+endfunction()
+
 # CLI binary
 add_executable(keelc src/main.cpp)
 target_link_libraries(keelc PRIVATE keel_driver)
 keel_enable_warnings(keelc)
+keel_apply_rpath(keelc)
 
 # Tests
 enable_testing()
@@ -113,6 +287,7 @@ target_compile_definitions(keelc_pipeline_tests PRIVATE
     KEELC_EXAMPLE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/examples"
 )
 keel_enable_warnings(keelc_pipeline_tests)
+keel_apply_rpath(keelc_pipeline_tests)
 add_test(NAME keelc_pipeline_tests COMMAND keelc_pipeline_tests)
 
 add_executable(keelc_runtime_tests tests/test_runtime.cpp)

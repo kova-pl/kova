@@ -26,6 +26,31 @@ typedef enum {
 typedef void (*keel_coro_fn_t)(void* arg);
 
 typedef struct keel_coro_ctx {
+#if defined(_WIN32)
+    void* fiber;
+#elif defined(__aarch64__) || defined(__arm64__)
+    void* x19;
+    void* x20;
+    void* x21;
+    void* x22;
+    void* x23;
+    void* x24;
+    void* x25;
+    void* x26;
+    void* x27;
+    void* x28;
+    void* fp;
+    void* lr;
+    void* sp;
+    uint64_t d8;
+    uint64_t d9;
+    uint64_t d10;
+    uint64_t d11;
+    uint64_t d12;
+    uint64_t d13;
+    uint64_t d14;
+    uint64_t d15;
+#else
     void* rsp;
     void* rbx;
     void* rbp;
@@ -33,6 +58,7 @@ typedef struct keel_coro_ctx {
     void* r13;
     void* r14;
     void* r15;
+#endif
 } keel_coro_ctx_t;
 
 typedef struct keel_coro {

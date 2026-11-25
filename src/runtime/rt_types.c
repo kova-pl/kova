@@ -146,9 +146,15 @@ bool keel_vec_i64_push(keel_vec_i64_t* v, int64_t val) {
 void keel_vec_i64_iter_begin(keel_vec_i64_t* v) { ++v->iter_borrows; }
 void keel_vec_i64_iter_end(keel_vec_i64_t* v) { if (v->iter_borrows > 0) --v->iter_borrows; }
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define KEEL_THREAD_LOCAL __declspec(thread)
+#else
+#define KEEL_THREAD_LOCAL _Thread_local
+#endif
+
 #define KEEL_COPY_MAX_VISITED 256
-static _Thread_local const void* g_copy_visited[KEEL_COPY_MAX_VISITED];
-static _Thread_local size_t g_copy_depth = 0;
+static KEEL_THREAD_LOCAL const void* g_copy_visited[KEEL_COPY_MAX_VISITED];
+static KEEL_THREAD_LOCAL size_t g_copy_depth = 0;
 
 bool keel_copy_visit_enter(const void* ptr) {
     for (size_t i = 0; i < g_copy_depth; ++i) {

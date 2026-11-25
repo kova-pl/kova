@@ -4,13 +4,33 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <io.h>
+#endif
 
-static _Thread_local int g_shared_write_lock_depth = 0;
+#if defined(_MSC_VER) && !defined(__clang__)
+#define KEEL_THREAD_LOCAL __declspec(thread)
+#else
+#define KEEL_THREAD_LOCAL _Thread_local
+#endif
+
+static KEEL_THREAD_LOCAL int g_shared_write_lock_depth = 0;
 
 static int64_t monotonic_now_ns(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER frequency;
+    LARGE_INTEGER now;
+    if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&now)) return 0;
+    const int64_t freq = frequency.QuadPart;
+    return (now.QuadPart / freq) * 1000000000LL + ((now.QuadPart % freq) * 1000000000LL) / freq;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+#endif
 }
 
 void keel_domain_boot(keel_domain_t* dom, uint64_t domain_id, int64_t budget_bytes, uint64_t rng_seed) {
@@ -363,34 +383,83 @@ size_t keel_sim_run_until_idle(keel_sim_universe_t* u) {
 }
 
 #include "keel/runtime/rt_io.h"
+#if defined(__linux__)
 #include <sys/epoll.h>
 #include <unistd.h>
+#elif defined(__APPLE__) || defined(__FreeBSD__)
+#include <fcntl.h>
+#include <sys/event.h>
+#include <unistd.h>
+#elif defined(_WIN32)
+/* Windows headers included at top of file */
+#else
+#include <unistd.h>
+#endif
 
 bool keel_io_engine_init(keel_io_engine_t* eng) {
     memset(eng, 0, sizeof(*eng));
+#if defined(__linux__)
     eng->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
     return eng->epoll_fd >= 0;
+#elif defined(__APPLE__) || defined(__FreeBSD__)
+    eng->epoll_fd = kqueue();
+    if (eng->epoll_fd >= 0) {
+        (void)fcntl(eng->epoll_fd, F_SETFD, FD_CLOEXEC);
+    }
+    return eng->epoll_fd >= 0;
+#elif defined(_WIN32)
+    eng->epoll_fd = 1;
+    eng->watch_count = 0;
+    return true;
+#else
+    eng->epoll_fd = -1;
+    return false;
+#endif
 }
 
 void keel_io_engine_destroy(keel_io_engine_t* eng) {
-    if (eng && eng->epoll_fd >= 0) {
+    if (!eng) return;
+#if defined(_WIN32)
+    eng->epoll_fd = -1;
+    eng->watch_count = 0;
+#else
+    if (eng->epoll_fd >= 0) {
         close(eng->epoll_fd);
         eng->epoll_fd = -1;
     }
+#endif
 }
 
 bool keel_io_engine_watch_read(keel_io_engine_t* eng, int fd, void* tag) {
     if (!eng || eng->epoll_fd < 0 || fd < 0) return false;
+#if defined(__linux__)
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.events = EPOLLIN;
     ev.data.ptr = tag;
     eng->submitted_ops++;
     return epoll_ctl(eng->epoll_fd, EPOLL_CTL_ADD, fd, &ev) == 0;
+#elif defined(__APPLE__) || defined(__FreeBSD__)
+    struct kevent ev;
+    EV_SET(&ev, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, tag);
+    eng->submitted_ops++;
+    return kevent(eng->epoll_fd, &ev, 1, NULL, 0, NULL) == 0;
+#elif defined(_WIN32)
+    if (eng->watch_count >= 32) return false;
+    eng->watches[eng->watch_count].fd = fd;
+    eng->watches[eng->watch_count].tag = tag;
+    eng->watch_count++;
+    eng->submitted_ops++;
+    return true;
+#else
+    (void)tag;
+    return false;
+#endif
 }
 
 int keel_io_engine_poll(keel_io_engine_t* eng, void** ready_tags, int max_events, int timeout_ms) {
     if (!eng || eng->epoll_fd < 0 || max_events <= 0) return -1;
+#if defined(__linux__)
     struct epoll_event evs[32];
     int cap = max_events < 32 ? max_events : 32;
     int n = epoll_wait(eng->epoll_fd, evs, cap, timeout_ms);
@@ -398,11 +467,69 @@ int keel_io_engine_poll(keel_io_engine_t* eng, void** ready_tags, int max_events
         if (ready_tags) ready_tags[i] = evs[i].data.ptr;
     }
     return n;
+#elif defined(__APPLE__) || defined(__FreeBSD__)
+    struct kevent evs[32];
+    int cap = max_events < 32 ? max_events : 32;
+    struct timespec ts;
+    struct timespec* tsp = NULL;
+    if (timeout_ms >= 0) {
+        ts.tv_sec = timeout_ms / 1000;
+        ts.tv_nsec = (timeout_ms % 1000) * 1000000L;
+        tsp = &ts;
+    }
+    int n = kevent(eng->epoll_fd, NULL, 0, evs, cap, tsp);
+    for (int i = 0; i < n; ++i) {
+        if (ready_tags) ready_tags[i] = evs[i].udata;
+    }
+    return n;
+#elif defined(_WIN32)
+    int cap = max_events < 32 ? max_events : 32;
+    int elapsed = 0;
+    for (;;) {
+        int found = 0;
+        for (int i = 0; i < eng->watch_count && found < cap; ++i) {
+            int fd = eng->watches[i].fd;
+            HANDLE h = (HANDLE)_get_osfhandle(fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                DWORD avail = 0;
+                if (PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
+                    if (avail > 0) {
+                        if (ready_tags) ready_tags[found] = eng->watches[i].tag;
+                        found++;
+                    }
+                } else {
+                    if (ready_tags) ready_tags[found] = eng->watches[i].tag;
+                    found++;
+                }
+            }
+        }
+        if (found > 0 || timeout_ms == 0 || (timeout_ms > 0 && elapsed >= timeout_ms)) {
+            return found;
+        }
+        Sleep(1);
+        elapsed += 1;
+    }
+#else
+    (void)ready_tags;
+    (void)timeout_ms;
+    return -1;
+#endif
 }
 
 keel_io_err_t keel_io_engine_close_shielded(keel_io_engine_t* eng, int* fd_slot) {
     if (!fd_slot || *fd_slot < 0) return KEEL_IO_OK;  // Idempotent close!
+#if defined(_WIN32)
+    if (eng) {
+        int remaining = 0;
+        for (int i = 0; i < eng->watch_count; ++i) {
+            if (eng->watches[i].fd != *fd_slot) eng->watches[remaining++] = eng->watches[i];
+        }
+        eng->watch_count = remaining;
+    }
+    _close(*fd_slot);
+#else
     close(*fd_slot);
+#endif
     *fd_slot = -1;
     if (eng) eng->shielded_closes++;
     return KEEL_IO_OK;
@@ -504,24 +631,46 @@ int64_t keel_ffi_offload_blocking(keel_blocking_fn_t fn, void* arg) {
     return fn ? fn(arg) : 0;
 }
 
+#if !defined(_WIN32)
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#else
+static void keel_wsa_ensure_init(void) {
+    static bool wsa_inited = false;
+    if (!wsa_inited) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) wsa_inited = true;
+    }
+}
+#endif
 
-/* Thin OS POSIX TCP socket primitives for pure-Keel std.net */
+/* Thin OS TCP socket primitives for pure-Keel std.net */
 int64_t keel_tcp_listen_loopback(int64_t port_out_hint) {
     (void)port_out_hint;
+#if defined(_WIN32)
+    keel_wsa_ensure_init();
+    SOCKET fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == INVALID_SOCKET) return -1;
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+#else
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#endif
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(0);  // ephemeral free port
     if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 8) != 0) {
+#if defined(_WIN32)
+        closesocket(fd);
+#else
         close(fd);
+#endif
         return -1;
     }
     return (int64_t)fd;
@@ -530,35 +679,59 @@ int64_t keel_tcp_listen_loopback(int64_t port_out_hint) {
 int64_t keel_tcp_local_port(int64_t fd) {
     struct sockaddr_in addr;
     socklen_t len = sizeof(addr);
+#if defined(_WIN32)
+    if (getsockname((SOCKET)fd, (struct sockaddr*)&addr, &len) != 0) return -1;
+#else
     if (getsockname((int)fd, (struct sockaddr*)&addr, &len) != 0) return -1;
+#endif
     return (int64_t)ntohs(addr.sin_port);
 }
 
 int64_t keel_tcp_connect_loopback(int64_t port) {
+#if defined(_WIN32)
+    keel_wsa_ensure_init();
+    SOCKET fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == INVALID_SOCKET) return -1;
+#else
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
+#endif
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons((uint16_t)port);
     if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+#if defined(_WIN32)
+        closesocket(fd);
+#else
         close(fd);
+#endif
         return -1;
     }
     return (int64_t)fd;
 }
 
 int64_t keel_tcp_accept(int64_t listen_fd) {
+#if defined(_WIN32)
+    SOCKET cfd = accept((SOCKET)listen_fd, NULL, NULL);
+    return cfd == INVALID_SOCKET ? -1 : (int64_t)cfd;
+#else
     int cfd = accept((int)listen_fd, NULL, NULL);
     return (int64_t)cfd;
+#endif
 }
 
 int64_t keel_tcp_send_str(int64_t fd, const char* s) {
     if (fd < 0 || !s) return -1;
     size_t len = strlen(s);
+#if defined(_WIN32)
+    int n = send((SOCKET)fd, s, (int)len, 0);
+    return (int64_t)n;
+#else
     ssize_t n = send((int)fd, s, len, 0);
     return (int64_t)n;
+#endif
 }
 
 const char* keel_tcp_recv_str(int64_t fd, int64_t max_bytes) {
@@ -566,12 +739,21 @@ const char* keel_tcp_recv_str(int64_t fd, int64_t max_bytes) {
     if (max_bytes > 4096) max_bytes = 4096;
     char* buf = (char*)malloc((size_t)max_bytes + 1);
     if (!buf) return "";
+#if defined(_WIN32)
+    int n = recv((SOCKET)fd, buf, (int)max_bytes, 0);
+#else
     ssize_t n = recv((int)fd, buf, (size_t)max_bytes, 0);
+#endif
     if (n <= 0) { buf[0] = '\0'; return buf; }
     buf[n] = '\0';
     return buf;
 }
 
 void keel_tcp_close(int64_t fd) {
-    if (fd >= 0) close((int)fd);
+    if (fd < 0) return;
+#if defined(_WIN32)
+    closesocket((SOCKET)fd);
+#else
+    close((int)fd);
+#endif
 }

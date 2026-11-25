@@ -7,8 +7,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <direct.h>
+#include <windows.h>
+#else
 #include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 static keel_domain_t g_default_domain;
@@ -66,10 +70,16 @@ void keel_assert_eq(int64_t a, int64_t b) {
 /* ============================================================
  * MemManager 64KB Chunk/Slab Bridge (`new T` & `with (mem: ...)`)
  * ============================================================ */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define KEEL_THREAD_LOCAL __declspec(thread)
+#else
+#define KEEL_THREAD_LOCAL _Thread_local
+#endif
+
 #define KEEL_MEM_MAX_DEPTH 128
-static _Thread_local keel_chunk_mgr_t* g_mem_stack[KEEL_MEM_MAX_DEPTH];
-static _Thread_local size_t g_mem_depth = 0;
-static _Thread_local keel_chunk_mgr_t* g_root_arena = NULL;
+static KEEL_THREAD_LOCAL keel_chunk_mgr_t* g_mem_stack[KEEL_MEM_MAX_DEPTH];
+static KEEL_THREAD_LOCAL size_t g_mem_depth = 0;
+static KEEL_THREAD_LOCAL keel_chunk_mgr_t* g_root_arena = NULL;
 
 void* keel_arena_create(int64_t capacity) {
     if (capacity <= 0) capacity = (int64_t)KEEL_CHUNK_SIZE;
@@ -142,8 +152,8 @@ typedef struct {
 } keel_ctx_entry_t;
 
 #define KEEL_CTX_MAX_DEPTH 256
-static _Thread_local keel_ctx_entry_t g_ctx_stack[KEEL_CTX_MAX_DEPTH];
-static _Thread_local size_t g_ctx_depth = 0;
+static KEEL_THREAD_LOCAL keel_ctx_entry_t g_ctx_stack[KEEL_CTX_MAX_DEPTH];
+static KEEL_THREAD_LOCAL size_t g_ctx_depth = 0;
 
 void keel_ctx_push(uint64_t type_id, const void* ptr) {
     if (g_ctx_depth >= KEEL_CTX_MAX_DEPTH) keel_trap("context stack overflow");
@@ -229,7 +239,7 @@ int64_t keel_write_file(const char* path, const char* content) {
     return w == len ? 0 : -1;
 }
 
-/* Stage-1 CLI helpers. Path results are owned by the caller. */
+/* Stage-1 CLI helpers. Successful path results are owned by the caller. */
 int64_t keel_run_cmd(const char* cmd) {
     if (!cmd) return -1;
     const int rc = system(cmd);
@@ -245,6 +255,15 @@ int64_t keel_run_cmd(const char* cmd) {
 
 int64_t keel_remove_file(const char* path) {
     return path && remove(path) == 0 ? 0 : -1;
+}
+
+int64_t keel_remove_dir(const char* path) {
+    if (!path) return -1;
+#if defined(_WIN32)
+    return _rmdir(path);
+#else
+    return rmdir(path);
+#endif
 }
 
 static bool keel_path_is_separator(char c) {
@@ -292,6 +311,59 @@ const char* keel_path_join(const char* a, const char* b) {
     path[left] = '/';
     memcpy(path + left + 1, b, right + 1);
     return path;
+}
+
+const char* keel_path_realpath(const char* path) {
+    if (!path || !*path) return "";
+#if defined(_WIN32)
+    char resolved[_MAX_PATH];
+    if (!_fullpath(resolved, path, _MAX_PATH)) return "";
+    char* result = keel_path_copy(resolved, strlen(resolved));
+#else
+    char* result = realpath(path, NULL);
+#endif
+    return result ? result : "";
+}
+
+const char* keel_make_temp_dir(const char* prefix) {
+    if (!prefix) prefix = "";
+    if (strpbrk(prefix, "/\\")) return "";
+#if defined(_WIN32)
+    char root[MAX_PATH + 1];
+    DWORD len = GetTempPathA((DWORD)sizeof(root), root);
+    if (!len || len >= sizeof(root)) return "";
+
+    static volatile LONG counter = 0;
+    const unsigned long pid = GetCurrentProcessId();
+    char path[MAX_PATH + 1];
+    for (;;) {
+        const unsigned long id = (unsigned long)InterlockedIncrement(&counter);
+        const int n = snprintf(path, sizeof(path), "%s%s%lu-%lu", root, prefix, pid, id);
+        if (n < 0 || (size_t)n >= sizeof(path)) return "";
+        if (CreateDirectoryA(path, NULL)) {
+            char* result = keel_path_copy(path, (size_t)n);
+            if (result) return result;
+            keel_remove_dir(path);
+            return "";
+        }
+        if (GetLastError() != ERROR_ALREADY_EXISTS) return "";
+    }
+#else
+    const char* root = getenv("TMPDIR");
+    if (!root || !*root) root = "/tmp";
+    const size_t root_len = strlen(root);
+    const char* sep = root[root_len - 1] == '/' ? "" : "/";
+    const size_t prefix_len = strlen(prefix);
+    const size_t suffix_space = sizeof("/XXXXXX");
+    if (root_len > SIZE_MAX - suffix_space || prefix_len > SIZE_MAX - suffix_space - root_len) return "";
+    const size_t path_size = root_len + prefix_len + suffix_space;
+    char* path = (char*)malloc(path_size);
+    if (!path) return "";
+    snprintf(path, path_size, "%s%s%sXXXXXX", root, sep, prefix);
+    if (mkdtemp(path)) return path;
+    free(path);
+    return "";
+#endif
 }
 
 const char* keel_env_get(const char* name) {

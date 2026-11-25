@@ -36,14 +36,22 @@ void check(bool cond, const char* msg) {
 
 std::string run_and_capture(const std::string& cmd, int& exit_code) {
     std::string out;
+#if defined(_WIN32)
+    FILE* pipe = _popen(cmd.c_str(), "r");
+#else
     FILE* pipe = popen(cmd.c_str(), "r");
+#endif
     if (!pipe) {
         exit_code = -1;
         return out;
     }
     char buf[256];
     while (fgets(buf, sizeof(buf), pipe) != nullptr) out += buf;
+#if defined(_WIN32)
+    exit_code = _pclose(pipe);
+#else
     exit_code = pclose(pipe);
+#endif
     return out;
 }
 
@@ -70,7 +78,11 @@ std::string compile_and_run_keel(const std::string& path, const std::string& nam
 
     namespace fs = std::filesystem;
     const std::string obj = (fs::current_path() / (".keelc_test_" + name + ".o")).string();
+#if defined(_WIN32)
+    const std::string bin = (fs::current_path() / (".keelc_test_" + name + ".exe")).string();
+#else
     const std::string bin = (fs::current_path() / (".keelc_test_" + name)).string();
+#endif
 
     const bool ok_obj = backend.compile_object(ir_mod, obj, err);
     if (!ok_obj) std::cerr << "LLVM compile_object error: " << err << "\n";
@@ -131,6 +143,26 @@ void test_sema_rejects_move_pure_and_trait_bounds() {
     check(has_e0208, "expected E0208 (use of moved value)");
     check(has_e0209, "expected E0209 (@pure violation)");
     check(has_e0210, "expected E0210 (missing trait bound)");
+}
+
+void test_sema_enum_alias_match_exhaustiveness() {
+    keel::SourceFile src("enum_alias_match.keel", R"(
+enum Choice { A, B }
+type Alias = Choice
+fn choose(c: Choice) i64 {
+    return match c { Alias.A => 1, Alias.B => 2 }
+}
+)");
+    keel::DiagEngine diag;
+    keel::Lexer lex(src, diag);
+    auto tokens = lex.tokenize();
+    keel::AstContext ast;
+    keel::Parser parser(src, tokens, ast, diag);
+    auto file = parser.parse_file();
+    keel::sema::Checker checker(ast, diag);
+    (void)checker.check(file);
+    if (diag.has_errors()) diag.emit_human(src, std::cerr);
+    check(!diag.has_errors(), "qualified enum alias patterns cover the underlying enum");
 }
 
 void test_hello_world_llvm() {
@@ -1186,6 +1218,7 @@ ENDFN
 void test_kir_v2_match_expression_blocks() {
     const char* kir = R"(KIR 2
 ENUM Failure Bad(i64) Unavailable
+ENUM Choice Payload(i64) Other Last
 FN recover i64
 LET r res:i64:Failure (wrap err res:i64:Failure (enum Failure Bad 0 (int 13)))
 RET (catch (var r) e Failure (block (expr (call println (str "recover"))) (match void (var e) (arm variant:Failure:0:n:i64 (block (ret (var n)))) (arm variant:Failure:1 (block (ret (int -1)))))))
@@ -1197,12 +1230,19 @@ ENDFN
 FN guarded str n:i64
 RET (match_expr str (var n) (default (block (tail (ifexpr str (bin > (var n) (int 10)) (str "guard true") (str "guard fallback"))))))
 ENDFN
+FN guarded_enum i64 c:Choice
+RET (match_expr i64 (var c) (arm variant:Choice:1 (int 3)) (default (ifexpr i64 (match_expr bool (var c) (arm variant:Choice:0:n:i64 (bin > (var n) (int 0))) (default (bool 0))) (match_expr i64 (var c) (arm variant:Choice:0:n:i64 (var n))) (match_expr i64 (var c) (arm variant:Choice:0 (int 0)) (default (match_expr i64 (var c) (arm variant:Choice:2 (int -1))))))))
+ENDFN
 FN main i64
 EXPR (call assert_eq (call recover) (int 13))
 EXPR (call assert_eq (call choose (wrap some opt:i64 (int 36))) (int 42))
 EXPR (call assert_eq (call choose (wrap none opt:i64)) (int 0))
 EXPR (call println (call guarded (int 15)))
 EXPR (call println (call guarded (int 3)))
+EXPR (call assert_eq (call guarded_enum (enum Choice Payload 0 (int 7))) (int 7))
+EXPR (call assert_eq (call guarded_enum (enum Choice Payload 0 (int -7))) (int 0))
+EXPR (call assert_eq (call guarded_enum (enum Choice Other 1)) (int 3))
+EXPR (call assert_eq (call guarded_enum (enum Choice Last 2)) (int -1))
 RET (int 0)
 ENDFN
 )";
@@ -1317,6 +1357,19 @@ void test_kir_deserialization_errors() {
         {"inline return escapes defer", "KIR 2\nFN main void\nEXPR (ifexpr void (bool 1) (block (defer (block (ret)))) (block))\nENDFN\n"},
         {"inline default precedes arm", "KIR 2\nFN main i64\nRET (match_expr i64 (int 1) (default (int 0)) (arm int:1 (int 1)))\nENDFN\n"},
         {"inline match arm type mismatch", "KIR 2\nFN main i64\nRET (match_expr i64 (int 1) (default (block (tail (bool 0)))))\nENDFN\n"},
+        {"incomplete integer value match", "KIR 2\nFN main i64\nRET (match_expr i64 (int 2) (arm int:1 (int 1)))\nENDFN\n"},
+        {"incomplete bool value match", "KIR 2\nFN main i64\nRET (match_expr i64 (bool 0) (arm bool:1 (int 1)))\nENDFN\n"},
+        {"incomplete enum value match", "KIR 2\nENUM E A B\nFN main i64\nRET (match_expr i64 (enum E B 1) (arm variant:E:0 (int 1)))\nENDFN\n"},
+        {"match fallback switches scrutinees", R"(KIR 2
+FN choose i64 first:bool second:bool
+RET (match_expr i64 (var first) (arm bool:1 (int 1)) (default (match_expr i64 (var second) (arm bool:0 (int 0)))))
+ENDFN
+)"},
+        {"match guard mutates its scrutinee", R"(KIR 2
+FN choose i64 b:bool
+RET (ifexpr i64 (match_expr bool (var b) (arm bool:1 (block (set b (bool 0)) (tail (bool 1)))) (default (bool 0))) (match_expr i64 (var b) (arm bool:1 (int 1))) (int 0))
+ENDFN
+)"},
         {"invalid with memory binding", "KIR 2\nFN main void\nEXPR (with_expr void (mem (int 0)) (block))\nENDFN\n"},
         {"recursive by-value layout", "KIR 2\nSTRUCT A b:opt:B\nSTRUCT B a:A\n"},
         {"KIR 1 malformed nesting", "KIR 1\nFN main void\nWHILE (bool true)\nENDIF\nENDFN\n"},
@@ -1347,6 +1400,7 @@ int main() {
     test_issue22_build_options_and_links_native();
     test_sema_rejects_unhandled_result_and_immutable_assign();
     test_sema_rejects_move_pure_and_trait_bounds();
+    test_sema_enum_alias_match_exhaustiveness();
     test_hello_world_llvm();
     test_order_demo_llvm();
     test_full_features_demo_llvm();

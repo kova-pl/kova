@@ -35,8 +35,13 @@ echo "[4/5] Stage-2 -> Stage-3 (fixed point)"
     --self-link
 
 echo "[5/5] Fixed-Point SHA-256 Verification"
-sha256sum "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir"
-sha256sum "$BUILD_DIR/stage2.o" "$BUILD_DIR/stage3.o"
+if command -v sha256sum >/dev/null 2>&1; then
+    SHA256_CMD=(sha256sum)
+else
+    SHA256_CMD=(shasum -a 256)
+fi
+"${SHA256_CMD[@]}" "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir"
+"${SHA256_CMD[@]}" "$BUILD_DIR/stage2.o" "$BUILD_DIR/stage3.o"
 cmp "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir"
 cmp "$BUILD_DIR/stage2.o" "$BUILD_DIR/stage3.o"
 

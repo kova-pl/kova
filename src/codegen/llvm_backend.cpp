@@ -33,7 +33,13 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__APPLE__)
+LLD_HAS_DRIVER(macho)
+#elif defined(_WIN32)
+LLD_HAS_DRIVER(coff)
+#else
 LLD_HAS_DRIVER(elf)
+#endif
 
 namespace keel::codegen {
 namespace {
@@ -1395,6 +1401,108 @@ bool LlvmBackend::link_executable(const std::string& obj_path,
                                   const std::string& exe_path,
                                   std::string& error_out,
                                   const std::vector<std::string>& extra_libs) {
+#if defined(__APPLE__)
+    const std::string sdk_path = find_first_existing({
+#ifdef KEEL_MACOS_SDK_PATH
+        std::string(KEEL_MACOS_SDK_PATH),
+#endif
+        "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+    });
+
+    std::vector<std::string> arg_storage;
+    arg_storage.push_back("ld64.lld");
+    arg_storage.push_back("-arch");
+#if defined(__aarch64__) || defined(__arm64__)
+    arg_storage.push_back("arm64");
+#else
+    arg_storage.push_back("x86_64");
+#endif
+    arg_storage.push_back("-platform_version");
+    arg_storage.push_back("macos");
+    arg_storage.push_back("14.0.0");
+    arg_storage.push_back("14.0.0");
+    if (!sdk_path.empty()) {
+        arg_storage.push_back("-syslibroot");
+        arg_storage.push_back(sdk_path);
+    }
+    arg_storage.push_back("-o");
+    arg_storage.push_back(exe_path);
+    arg_storage.push_back(obj_path);
+    for (const auto& lib : extra_libs) {
+        if (lib.rfind("-Wl,-rpath,", 0) == 0) {
+            arg_storage.push_back("-rpath");
+            arg_storage.push_back(lib.substr(11));
+        } else {
+            arg_storage.push_back(lib);
+        }
+    }
+    arg_storage.push_back(std::string(KEEL_RT_LIB_PATH));
+    arg_storage.push_back("-lSystem");
+
+    std::vector<const char*> args;
+    args.reserve(arg_storage.size());
+    for (const auto& a : arg_storage) args.push_back(a.c_str());
+
+    std::string out_buf, err_buf;
+    llvm::raw_string_ostream out_os(out_buf);
+    llvm::raw_string_ostream err_os(err_buf);
+
+    lld::Result res = lld::lldMain(args, out_os, err_os, {{lld::Darwin, &lld::macho::link}});
+    if (res.retCode != 0) {
+        error_out = "embedded lld (Mach-O) failed (exit " + std::to_string(res.retCode) + "): " + err_buf;
+        return false;
+    }
+    return true;
+#elif defined(_WIN32)
+    std::vector<std::string> arg_storage;
+    arg_storage.push_back("lld-link");
+    arg_storage.push_back("/nologo");
+    arg_storage.push_back("/machine:x64");
+    arg_storage.push_back("/subsystem:console");
+    arg_storage.push_back("/out:" + exe_path);
+    if (const char* lib_env = std::getenv("LIB")) {
+        std::string libs(lib_env);
+        size_t start = 0;
+        while (start < libs.size()) {
+            size_t sep = libs.find(';', start);
+            std::string dir = (sep == std::string::npos) ? libs.substr(start) : libs.substr(start, sep - start);
+            if (!dir.empty()) arg_storage.push_back("/libpath:" + dir);
+            if (sep == std::string::npos) break;
+            start = sep + 1;
+        }
+    }
+    arg_storage.push_back(obj_path);
+    for (const auto& lib : extra_libs) arg_storage.push_back(lib);
+    arg_storage.push_back(std::string(KEEL_RT_LIB_PATH));
+#if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
+    arg_storage.push_back("msvcrtd.lib");
+    arg_storage.push_back("vcruntimed.lib");
+    arg_storage.push_back("ucrtd.lib");
+#else
+    arg_storage.push_back("msvcrt.lib");
+    arg_storage.push_back("vcruntime.lib");
+    arg_storage.push_back("ucrt.lib");
+#endif
+    arg_storage.push_back("legacy_stdio_definitions.lib");
+    arg_storage.push_back("kernel32.lib");
+    arg_storage.push_back("ws2_32.lib");
+
+    std::vector<const char*> args;
+    args.reserve(arg_storage.size());
+    for (const auto& a : arg_storage) args.push_back(a.c_str());
+
+    std::string out_buf, err_buf;
+    llvm::raw_string_ostream out_os(out_buf);
+    llvm::raw_string_ostream err_os(err_buf);
+
+    lld::Result res = lld::lldMain(args, out_os, err_os, {{lld::WinLink, &lld::coff::link}});
+    if (res.retCode != 0) {
+        error_out = "embedded lld (COFF) failed (exit " + std::to_string(res.retCode) + "): " + err_buf;
+        return false;
+    }
+    return true;
+#else
     const std::string scrt1 = find_first_existing({
         "/usr/lib/x86_64-linux-gnu/Scrt1.o",
         "/usr/lib/aarch64-linux-gnu/Scrt1.o",
@@ -1458,6 +1566,7 @@ bool LlvmBackend::link_executable(const std::string& obj_path,
         return false;
     }
     return true;
+#endif
 }
 
 
@@ -1533,6 +1642,20 @@ private:
 class KirDeserializer {
     using Type = sema::SemTypeId;
     using Body = std::vector<ir::IrStmtPtr>;
+    using PatKind = ir::IrMatchArm::PatKind;
+
+    struct MatchPattern {
+        PatKind kind;
+        int64_t tag = 0;
+        int32_t member = -1;
+
+        bool operator==(const MatchPattern&) const = default;
+    };
+    struct MatchFacts {
+        const ir::IrVar* variable;
+        std::optional<MatchPattern> required;
+        std::vector<MatchPattern> excluded;
+    };
 
     struct Branch {
         Body stmts;
@@ -1632,6 +1755,7 @@ public:
         for (const auto& body : bodies) {
             auto& fn = mod_.functions[body.function];
             return_type_ = fn.ret_type;
+            assignments_.clear();
             Scope scope;
             for (auto& param : fn.params) {
                 param.name = bind(scope, param.name, param.type);
@@ -1654,6 +1778,7 @@ private:
     bool legacy_ = false;
     Type return_type_ = sema::kInvalidType;
     size_t next_binding_ = 0;
+    std::vector<std::string> assignments_;
 
     KirLine line_at(size_t i) const {
         if (i == lines_.size()) return KirLine({}, lines_.empty() ? 1 : lines_.back().number + 1);
@@ -2075,10 +2200,10 @@ private:
         line.fail("invalid float " + token);
     }
 
-    ir::IrExprPtr parse_expr(KirLine& line, const Scope& scope) {
+    ir::IrExprPtr parse_expr(KirLine& line, const Scope& scope, const MatchFacts* facts = nullptr) {
         line.expect('(');
         const auto head = line.word();
-        auto result = expression(head, line, scope);
+        auto result = expression(head, line, scope, facts);
         if (!line.take(')')) line.fail("expected ')' after " + head + " operands");
         return result;
     }
@@ -2272,7 +2397,7 @@ private:
         check_type(it->second, type, line);
     }
 
-    ir::IrExprPtr expression(const std::string& head, KirLine& line, const Scope& scope) {
+    ir::IrExprPtr expression(const std::string& head, KirLine& line, const Scope& scope, const MatchFacts* facts) {
         if (head == "int") return expr(tp_.i64_type(), ir::IrIntLit{signed_int(line, line.word(), legacy_)});
         if (head == "str") return expr(tp_.string_type(), ir::IrStringLit{line.quoted()});
         if (head == "bool") {
@@ -2372,15 +2497,8 @@ private:
             return expr(result.ok, ir::IrCatch{
                 std::move(lhs), std::move(binding), std::move(handler.stmts), std::move(handler.tail)});
         }
-        if (head == "ifexpr") {
-            const auto type = parse_ty(line);
-            auto cond = condition(line, scope);
-            auto yes = expression_branch(line, scope, type);
-            auto no = expression_branch(line, scope, type);
-            return expr(type, ir::IrIfExpr{
-                std::move(cond), std::move(yes.stmts), std::move(yes.tail), std::move(no.stmts), std::move(no.tail)});
-        }
-        if (head == "match_expr") return inline_match(line, scope);
+        if (head == "ifexpr") return if_expression(line, scope, facts);
+        if (head == "match_expr") return inline_match(line, scope, facts);
         if (head == "with_expr") return with_expression(line, scope);
         if (head == "ctx_get") {
             const auto id = unsigned_int(line, line.word());
@@ -2533,21 +2651,29 @@ private:
         return expr(tp_.void_type(), std::move(match));
     }
 
-    bool exhaustive(const ir::IrMatch& match) const {
-        using Kind = ir::IrMatchArm::PatKind;
-        const auto covers = [&](Kind kind, int64_t tag = 0, int32_t member = -1) {
+    static MatchPattern match_pattern(const ir::IrMatchArm& arm) {
+        return {arm.pat_kind, arm.int_val, arm.union_member_idx};
+    }
+
+    bool exhaustive(const ir::IrMatch& match, const MatchFacts* facts = nullptr) const {
+        const auto has_arm = [&](MatchPattern pattern) {
             return std::ranges::any_of(match.arms, [&](const auto& arm) {
-                return arm.pat_kind == kind && arm.int_val == tag && arm.union_member_idx == member;
+                return match_pattern(arm) == pattern;
             });
         };
-        if (covers(Kind::Wildcard)) return true;
+        if (has_arm({PatKind::Wildcard})) return true;
+        if (facts && facts->required) return has_arm(*facts->required);
+        const auto covers = [&](PatKind kind, int64_t tag = 0, int32_t member = -1) {
+            const MatchPattern pattern{kind, tag, member};
+            return has_arm(pattern) || (facts && std::ranges::find(facts->excluded, pattern) != facts->excluded.end());
+        };
         const auto type = match.scrutinee->type;
-        if (type == tp_.bool_type()) return covers(Kind::Bool, 0) && covers(Kind::Bool, 1);
-        if (as<sema::OptionTypeSem>(type)) return covers(Kind::Some) && covers(Kind::None);
-        if (as<sema::ResultTypeSem>(type)) return covers(Kind::Ok) && covers(Kind::Err);
+        if (type == tp_.bool_type()) return covers(PatKind::Bool, 0) && covers(PatKind::Bool, 1);
+        if (as<sema::OptionTypeSem>(type)) return covers(PatKind::Some) && covers(PatKind::None);
+        if (as<sema::ResultTypeSem>(type)) return covers(PatKind::Ok) && covers(PatKind::Err);
         if (const auto* en = as<sema::EnumTypeSem>(type)) {
             for (size_t tag = 0; tag < en->variants.size(); ++tag) {
-                if (!covers(Kind::EnumVariant, tag)) return false;
+                if (!covers(PatKind::EnumVariant, tag)) return false;
             }
             return true;
         }
@@ -2555,7 +2681,7 @@ private:
             for (size_t member = 0; member < eu->members.size(); ++member) {
                 const auto* en = as<sema::EnumTypeSem>(eu->members[member]);
                 for (size_t tag = 0; tag < en->variants.size(); ++tag) {
-                    if (!covers(Kind::ErrorUnionVariant, tag, member)) return false;
+                    if (!covers(PatKind::ErrorUnionVariant, tag, member)) return false;
                 }
             }
             return true;
@@ -2563,10 +2689,39 @@ private:
         return false;
     }
 
-    ir::IrExprPtr inline_match(KirLine& line, const Scope& scope) {
+    ir::IrExprPtr if_expression(KirLine& line, const Scope& scope, const MatchFacts* facts) {
+        const auto type = parse_ty(line);
+        const auto first_assignment = assignments_.size();
+        auto cond = condition(line, scope);
+        const auto assigned = [&](const ir::IrVar& variable) {
+            return std::find(assignments_.begin() + first_assignment, assignments_.end(), variable.name) != assignments_.end();
+        };
+        if (facts && assigned(*facts->variable)) facts = nullptr;
+
+        // Stage-1 tests the pattern before evaluating its guard. A true result
+        // proves that the same pattern matches again while binding the arm body.
+        std::optional<MatchFacts> guard_facts;
+        if (const auto* match = std::get_if<ir::IrMatch>(&cond->kind); match && match->arms.size() == 2) {
+            const auto* variable = std::get_if<ir::IrVar>(&match->scrutinee->kind);
+            const auto& fallback = match->arms[1];
+            if (variable && !assigned(*variable) && fallback.pat_kind == PatKind::Wildcard &&
+                fallback.body_stmts.empty() && fallback.body_tail) {
+                const auto* value = std::get_if<ir::IrBoolLit>(&fallback.body_tail->kind);
+                if (value && !value->value) guard_facts = MatchFacts{variable, match_pattern(match->arms[0]), {}};
+            }
+        }
+        auto yes = expression_branch(line, scope, type, guard_facts ? &*guard_facts : facts);
+        auto no = expression_branch(line, scope, type, facts);
+        return expr(type, ir::IrIfExpr{
+            std::move(cond), std::move(yes.stmts), std::move(yes.tail), std::move(no.stmts), std::move(no.tail)});
+    }
+
+    ir::IrExprPtr inline_match(KirLine& line, const Scope& scope, const MatchFacts* facts = nullptr) {
         const auto type = parse_ty(line);
         ir::IrMatch match{parse_expr(line, scope), {}};
         require_value(match.scrutinee->type, line);
+        const auto* variable = std::get_if<ir::IrVar>(&match.scrutinee->kind);
+        if (facts && (!variable || facts->variable->name != variable->name)) facts = nullptr;
         bool has_default = false;
         while (line.peek() != ')') {
             if (has_default) line.fail("default must be the last match arm");
@@ -2577,13 +2732,21 @@ private:
             if (key == "default") has_default = true;
             else if (key == "arm") pattern(arm, line, arm_scope, match.scrutinee->type);
             else line.fail("expected an arm or default");
-            auto branch = expression_branch(line, arm_scope, type);
+
+            std::optional<MatchFacts> fallback_facts;
+            if (has_default && variable) {
+                // No earlier arm body ran on the way to this default.
+                fallback_facts = facts ? *facts : MatchFacts{variable, {}, {}};
+                for (const auto& previous : match.arms) fallback_facts->excluded.push_back(match_pattern(previous));
+            }
+            auto branch = expression_branch(line, arm_scope, type, fallback_facts ? &*fallback_facts : nullptr);
             line.expect(')');
             arm.body_stmts = std::move(branch.stmts);
             arm.body_tail = std::move(branch.tail);
             match.arms.push_back(std::move(arm));
         }
         if (match.arms.empty()) line.fail("match requires at least one arm");
+        if (type != tp_.void_type() && !exhaustive(match, facts)) line.fail("non-exhaustive value match");
         return expr(type, std::move(match));
     }
 
@@ -2707,13 +2870,14 @@ private:
         return true;
     }
 
-    Branch expression_branch(KirLine& line, const Scope& scope, Type type) {
+    Branch expression_branch(KirLine& line, const Scope& scope, Type type, const MatchFacts* facts = nullptr) {
         if (take_form(line, "block")) {
             auto block = inline_block_body(line, scope, type);
             line.expect(')');
             return block;
         }
-        auto value = parse_expr(line, scope);
+        // Branch facts apply to a direct expression, before any block statements can run.
+        auto value = parse_expr(line, scope, facts);
         check_assignment(type, value->type, line);
         return {{}, std::move(value)};
     }
@@ -2836,6 +3000,7 @@ private:
             if (!is_place(*place)) line.fail("SET requires an assignable place");
             auto value = parse_expr(line, scope);
             check_assignment(place->type, value->type, line);
+            if (const auto* variable = std::get_if<ir::IrVar>(&place->kind)) assignments_.push_back(variable->name);
             append(body, ir::IrAssign{TokenKind::Eq, std::move(place), std::move(value)});
         } else if (key == "EXPR" || key == "expr") {
             append(body, ir::IrExprStmt{parse_expr(line, scope)});
@@ -2964,8 +3129,11 @@ extern "C" int64_t keel_backend_compile_kir(const char* kir_text,
         // Read exact linker flags from build/keel_backend_libs.rsp when self-linking Stage-2/3
         std::filesystem::path rsp = std::filesystem::path(KEEL_RT_LIB_PATH).parent_path() / "keel_backend_libs.rsp";
         std::ifstream ifs(rsp);
-        std::string tok;
-        while (ifs >> tok) extra_libs.push_back(tok);
+        std::string line;
+        while (std::getline(ifs, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty()) extra_libs.push_back(line);
+        }
     }
 
     bool ok = LlvmBackend::link_executable(obj_path, out_exe_path, err, extra_libs);

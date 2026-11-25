@@ -3,6 +3,25 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
+
+static void* keel_aligned_alloc(size_t alignment, size_t size) {
+#if defined(_WIN32)
+    return _aligned_malloc(size, alignment);
+#else
+    return aligned_alloc(alignment, size);
+#endif
+}
+
+static void keel_aligned_free(void* ptr) {
+#if defined(_WIN32)
+    _aligned_free(ptr);
+#else
+    free(ptr);
+#endif
+}
 
 static _Atomic uint64_t g_next_mgr_id = 1;
 
@@ -18,7 +37,7 @@ static keel_chunk_hdr_t* acquire_aligned_chunk(void) {
         c->generation = next_gen;
         return c;
     }
-    void* raw = aligned_alloc(KEEL_CHUNK_SIZE, KEEL_CHUNK_SIZE);
+    void* raw = keel_aligned_alloc(KEEL_CHUNK_SIZE, KEEL_CHUNK_SIZE);
     if (!raw) return NULL;
     memset(raw, 0, sizeof(keel_chunk_hdr_t));
     keel_chunk_hdr_t* hdr = (keel_chunk_hdr_t*)raw;
@@ -132,7 +151,9 @@ void keel_borrow_write_end(const void* ptr) {
 }
 
 #include "keel/runtime/rt_alloc.h"
+#if !defined(_WIN32)
 #include <sys/mman.h>
+#endif
 
 static bool is_pow2(size_t x) { return x > 0 && (x & (x - 1)) == 0; }
 
@@ -144,7 +165,7 @@ static void* sys_alloc_fn(void* ctx, keel_layout_t layout, keel_alloc_err_t* err
     }
     size_t align = layout.align < sizeof(void*) ? sizeof(void*) : layout.align;
     size_t sz = (layout.size + align - 1) & ~(align - 1);
-    void* p = aligned_alloc(align, sz);
+    void* p = keel_aligned_alloc(align, sz);
     if (!p) {
         if (err) *err = KEEL_ALLOC_OOM;
         return NULL;
@@ -161,7 +182,7 @@ static bool sys_try_resize_fn(void* ctx, void* ptr, size_t old_size, size_t alig
 
 static void* sys_realloc_fn(void* ctx, void* ptr, size_t old_size, size_t align, size_t new_size, keel_alloc_err_t* err) {
     if (new_size == 0) {
-        free(ptr);
+        keel_aligned_free(ptr);
         if (err) *err = KEEL_ALLOC_OK;
         return NULL;
     }
@@ -170,14 +191,14 @@ static void* sys_realloc_fn(void* ctx, void* ptr, size_t old_size, size_t align,
     if (ptr && old_size > 0) {
         size_t copy_n = old_size < new_size ? old_size : new_size;
         memcpy(np, ptr, copy_n);
-        free(ptr);
+        keel_aligned_free(ptr);
     }
     return np;
 }
 
 static void sys_free_fn(void* ctx, void* ptr, size_t size, size_t align) {
     (void)ctx; (void)size; (void)align;
-    free(ptr);
+    keel_aligned_free(ptr);
 }
 
 keel_allocator_t keel_system_allocator(void) {
@@ -297,7 +318,7 @@ void* keel_chunk_pool_acquire_64k(keel_chunk_pool_t* pool) {
         pool->total_reused++;
         return p;
     }
-    void* p = aligned_alloc(KEEL_CHUNK_SIZE, KEEL_CHUNK_SIZE);
+    void* p = keel_aligned_alloc(KEEL_CHUNK_SIZE, KEEL_CHUNK_SIZE);
     if (p) pool->total_allocated++;
     return p;
 }
@@ -306,16 +327,18 @@ void keel_chunk_pool_release_64k(keel_chunk_pool_t* pool, void* chunk, bool madv
     if (!chunk) return;
     if (keel_chunk_pool_is_frozen(pool, chunk)) return;  // Never reuse frozen I/O chunk!
     if (madv_free) {
+#if !defined(_WIN32)
 #ifdef MADV_FREE
         madvise(chunk, KEEL_CHUNK_SIZE, MADV_FREE);
 #else
         madvise(chunk, KEEL_CHUNK_SIZE, MADV_DONTNEED);
 #endif
+#endif
     }
     if (pool->free_count < KEEL_CHUNK_POOL_CAP) {
         pool->free_chunks[pool->free_count++] = chunk;
     } else {
-        free(chunk);
+        keel_aligned_free(chunk);
     }
 }
 
@@ -335,7 +358,7 @@ bool keel_chunk_pool_is_frozen(const keel_chunk_pool_t* pool, const void* chunk)
 }
 
 void keel_chunk_pool_destroy(keel_chunk_pool_t* pool) {
-    for (size_t i = 0; i < pool->free_count; ++i) free(pool->free_chunks[i]);
+    for (size_t i = 0; i < pool->free_count; ++i) keel_aligned_free(pool->free_chunks[i]);
     pool->free_count = 0;
     // Frozen chunks are intentionally kept isolated until process exit
 }

@@ -2,7 +2,12 @@
 #include <vector>
 #include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_io.h"
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 #include "keel/runtime/rt_conc.h"
 #include "keel/runtime/rt_sync.h"
 #include "keel/runtime/rt_alloc.h"
@@ -26,8 +31,11 @@
 extern "C" {
 int64_t keel_run_cmd(const char* cmd);
 int64_t keel_remove_file(const char* path);
+int64_t keel_remove_dir(const char* path);
 const char* keel_path_dirname(const char* path);
 const char* keel_path_join(const char* a, const char* b);
+const char* keel_path_realpath(const char* path);
+const char* keel_make_temp_dir(const char* prefix);
 const char* keel_env_get(const char* name);
 }
 
@@ -503,14 +511,29 @@ static void test_rt_io_epoll_transfer_and_connpool() {
     keel_io_engine_t eng;
     check(keel_io_engine_init(&eng), "epoll IoEngine init");
     int fds[2] = {-1, -1};
+#if defined(_WIN32)
+    check(_pipe(fds, 256, _O_BINARY) == 0, "create OS pipe");
+#else
     check(pipe(fds) == 0, "create OS pipe");
+#endif
     int tag_val = 42;
     check(keel_io_engine_watch_read(&eng, fds[0], &tag_val), "epoll watch read fd");
     const char msg[] = "ping";
+#if defined(_WIN32)
+    check(_write(fds[1], msg, 4) == 4, "write to pipe");
+#else
     check(write(fds[1], msg, 4) == 4, "write to pipe");
+#endif
     void* ready[4] = {};
     check(keel_io_engine_poll(&eng, ready, 4, 100) == 1 && ready[0] == &tag_val, "epoll wakes on readable pipe");
+#if defined(_WIN32)
+    check(keel_io_engine_watch_read(&eng, fds[0], &tag_val), "watch the same fd twice");
+    check(keel_io_engine_watch_read(&eng, fds[1], nullptr), "watch another fd");
+#endif
     check(keel_io_engine_close_shielded(&eng, &fds[0]) == KEEL_IO_OK && fds[0] == -1, "shielded close fd0");
+#if defined(_WIN32)
+    check(eng.watch_count == 1 && eng.watches[0].fd == fds[1], "close removes all watches for the fd");
+#endif
     check(keel_io_engine_close_shielded(&eng, &fds[0]) == KEEL_IO_OK, "shielded close is idempotent");
     keel_io_engine_close_shielded(&eng, &fds[1]);
     keel_io_engine_destroy(&eng);
@@ -666,6 +689,34 @@ static void test_stage1_cli_helpers() {
     check(std::strcmp(keel_env_get(nullptr), "") == 0, "null environment name is empty");
 }
 
+static void test_stage1_path_realpath_and_temp_dir() {
+    namespace fs = std::filesystem;
+    const char* cwd = keel_path_realpath(".");
+    check(*cwd && fs::path(cwd).is_absolute() && fs::equivalent(cwd, fs::current_path()),
+          "realpath resolves the current directory to an absolute path");
+    if (*cwd) std::free(const_cast<char*>(cwd));
+    check(!*keel_path_realpath(nullptr) && !*keel_path_realpath(""), "realpath rejects missing input");
+
+    const char* prefix = "keel runtime test-";
+    const char* first = keel_make_temp_dir(prefix);
+    const char* second = keel_make_temp_dir(prefix);
+    check(*first && *second && std::strcmp(first, second) != 0, "temporary directories have unique names");
+    for (const char* path : {first, second}) {
+        if (!*path) continue;
+        check(fs::is_directory(path) && fs::path(path).filename().string().starts_with(prefix),
+              "temporary directory exists and starts with the requested prefix");
+        const auto parent = fs::path(path).parent_path();
+#if defined(_WIN32)
+        check(fs::equivalent(parent, fs::temp_directory_path()), "temporary directory uses the Windows temp path");
+#else
+        const char* tmpdir = std::getenv("TMPDIR");
+        check(fs::equivalent(parent, tmpdir && *tmpdir ? tmpdir : "/tmp"), "temporary directory uses TMPDIR or /tmp");
+#endif
+        check(keel_remove_dir(path) == 0 && !fs::exists(path), "remove an empty temporary directory");
+        std::free(const_cast<char*>(path));
+    }
+}
+
 int main() {
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();
@@ -683,6 +734,7 @@ int main() {
     test_rt_std_fs_path_mem_embed_sim_mount();
     test_rt_multithreaded_atomic_and_mutex();
     test_stage1_cli_helpers();
+    test_stage1_path_realpath_and_temp_dir();
     if (g_failed == 0) {
         std::cout << "All keel runtime tests passed!\n";
         return 0;

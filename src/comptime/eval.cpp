@@ -195,23 +195,59 @@ ComptimeValue ComptimeEngine::eval_expr(ExprId id, std::unordered_map<std::strin
                 if (std::holds_alternative<int64_t>(lv) && std::holds_alternative<int64_t>(rv)) {
                     int64_t a = std::get<int64_t>(lv), b = std::get<int64_t>(rv);
                     int64_t res = 0;
+                    auto add_ovf = [](int64_t x, int64_t y, int64_t* out) -> bool {
+#if defined(_MSC_VER) && !defined(__clang__)
+                        if ((y > 0 && x > INT64_MAX - y) || (y < 0 && x < INT64_MIN - y)) return true;
+                        *out = x + y;
+                        return false;
+#else
+                        return __builtin_add_overflow(x, y, out);
+#endif
+                    };
+                    auto sub_ovf = [](int64_t x, int64_t y, int64_t* out) -> bool {
+#if defined(_MSC_VER) && !defined(__clang__)
+                        if ((y < 0 && x > INT64_MAX + y) || (y > 0 && x < INT64_MIN + y)) return true;
+                        *out = x - y;
+                        return false;
+#else
+                        return __builtin_sub_overflow(x, y, out);
+#endif
+                    };
+                    auto mul_ovf = [](int64_t x, int64_t y, int64_t* out) -> bool {
+#if defined(_MSC_VER) && !defined(__clang__)
+                        if (x == 0 || y == 0) { *out = 0; return false; }
+                        if (x == -1 && y == INT64_MIN) return true;
+                        if (y == -1 && x == INT64_MIN) return true;
+                        if (x > 0) {
+                            if (y > 0 && x > INT64_MAX / y) return true;
+                            if (y < 0 && y < INT64_MIN / x) return true;
+                        } else {
+                            if (y > 0 && x < INT64_MIN / y) return true;
+                            if (y < 0 && x < INT64_MAX / y) return true;
+                        }
+                        *out = x * y;
+                        return false;
+#else
+                        return __builtin_mul_overflow(x, y, out);
+#endif
+                    };
                     switch (e.op) {
                         case TokenKind::Plus:
-                            if (__builtin_add_overflow(a, b, &res)) {
+                            if (add_ovf(a, b, &res)) {
                                 diag_.error("E0233", node.span, "comptime integer addition overflow");
                                 returned = true;
                                 return {};
                             }
                             return res;
                         case TokenKind::Minus:
-                            if (__builtin_sub_overflow(a, b, &res)) {
+                            if (sub_ovf(a, b, &res)) {
                                 diag_.error("E0233", node.span, "comptime integer subtraction overflow");
                                 returned = true;
                                 return {};
                             }
                             return res;
                         case TokenKind::Star:
-                            if (__builtin_mul_overflow(a, b, &res)) {
+                            if (mul_ovf(a, b, &res)) {
                                 diag_.error("E0233", node.span, "comptime integer multiplication overflow");
                                 returned = true;
                                 return {};

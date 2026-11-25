@@ -30,11 +30,22 @@ typedef struct {
     keel_io_err_t cause;
 } keel_transfer_err_t;
 
-// Async IoEngine backed by Linux epoll with shielded cleanup submission
+// Async IoEngine backed by Linux epoll / macOS kqueue / Windows watcher with shielded cleanup
+#if defined(_WIN32)
+typedef struct {
+    int fd;
+    void* tag;
+} keel_io_watch_entry_t;
+#endif
+
 typedef struct {
     int epoll_fd;
     uint64_t submitted_ops;
     uint64_t shielded_closes;
+#if defined(_WIN32)
+    keel_io_watch_entry_t watches[32];
+    int watch_count;
+#endif
 } keel_io_engine_t;
 
 bool keel_io_engine_init(keel_io_engine_t* eng);
