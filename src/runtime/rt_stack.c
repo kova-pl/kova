@@ -1,0 +1,339 @@
+#define _GNU_SOURCE
+#include "keel/runtime/rt_internal.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) && !defined(_WIN32)
+#define KEEL_ASAN_FIBERS 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(_WIN32)
+#define KEEL_ASAN_FIBERS 1
+#endif
+#if defined(KEEL_ASAN_FIBERS)
+#include <sanitizer/common_interface_defs.h>
+#endif
+
+_Static_assert(sizeof(void*) == 8, "the coroutine stack ABI requires a 64-bit target");
+
+struct keel_stack {
+    keel_stack_t* next;
+    void* base;
+    size_t bytes;
+    size_t guard;
+};
+
+#if defined(_WIN32)
+static void CALLBACK fiber_entry(void* arg) {
+    (void)arg;
+    for (;;) keel_exec_entry();
+}
+#else
+static void stack_entry(void) {
+    keel_exec_entry();
+    abort();
+}
+#endif
+
+#if !defined(_WIN32)
+#if defined(__x86_64__)
+_Static_assert(offsetof(keel_coro_ctx_t, r15) == 48, "SysV context layout");
+
+__attribute__((noinline, naked))
+static void keel_ctx_switch(keel_coro_ctx_t* from __attribute__((unused)),
+                            keel_coro_ctx_t* to __attribute__((unused))) {
+    __asm__ volatile(
+        "movq %rsp, 0(%rdi)\n\t"
+        "movq %rbx, 8(%rdi)\n\t"
+        "movq %rbp, 16(%rdi)\n\t"
+        "movq %r12, 24(%rdi)\n\t"
+        "movq %r13, 32(%rdi)\n\t"
+        "movq %r14, 40(%rdi)\n\t"
+        "movq %r15, 48(%rdi)\n\t"
+        "movq 0(%rsi), %rsp\n\t"
+        "movq 8(%rsi), %rbx\n\t"
+        "movq 16(%rsi), %rbp\n\t"
+        "movq 24(%rsi), %r12\n\t"
+        "movq 32(%rsi), %r13\n\t"
+        "movq 40(%rsi), %r14\n\t"
+        "movq 48(%rsi), %r15\n\t"
+        "ret\n\t");
+}
+
+#elif defined(__aarch64__) || defined(__arm64__)
+_Static_assert(offsetof(keel_coro_ctx_t, sp) == 96, "AAPCS64 stack pointer offset");
+_Static_assert(offsetof(keel_coro_ctx_t, d15) == 160, "AAPCS64 context layout");
+
+__attribute__((noinline, naked))
+static void keel_ctx_switch(keel_coro_ctx_t* from __attribute__((unused)),
+                            keel_coro_ctx_t* to __attribute__((unused))) {
+    __asm__ volatile(
+        "stp x19, x20, [x0, #0]\n\t"
+        "stp x21, x22, [x0, #16]\n\t"
+        "stp x23, x24, [x0, #32]\n\t"
+        "stp x25, x26, [x0, #48]\n\t"
+        "stp x27, x28, [x0, #64]\n\t"
+        "stp x29, x30, [x0, #80]\n\t"
+        "mov x9, sp\n\t"
+        "str x9, [x0, #96]\n\t"
+        "stp d8, d9, [x0, #104]\n\t"
+        "stp d10, d11, [x0, #120]\n\t"
+        "stp d12, d13, [x0, #136]\n\t"
+        "stp d14, d15, [x0, #152]\n\t"
+        "ldp x19, x20, [x1, #0]\n\t"
+        "ldp x21, x22, [x1, #16]\n\t"
+        "ldp x23, x24, [x1, #32]\n\t"
+        "ldp x25, x26, [x1, #48]\n\t"
+        "ldp x27, x28, [x1, #64]\n\t"
+        "ldp x29, x30, [x1, #80]\n\t"
+        "ldr x9, [x1, #96]\n\t"
+        "mov sp, x9\n\t"
+        "ldp d8, d9, [x1, #104]\n\t"
+        "ldp d10, d11, [x1, #120]\n\t"
+        "ldp d12, d13, [x1, #136]\n\t"
+        "ldp d14, d15, [x1, #152]\n\t"
+        "ret\n\t");
+}
+
+#else
+#error Unsupported coroutine context architecture
+#endif
+#endif
+
+static keel_stack_t* stack_create(void) {
+    keel_stack_t* stack = calloc(1, sizeof(*stack));
+    if (!stack) return NULL;
+#if defined(_WIN32)
+    stack->bytes = KEEL_CORO_STACK_SIZE;
+    /* The OS owns the guard and grows the committed portion on demand. */
+    stack->base = CreateFiberEx(0, stack->bytes, FIBER_FLAG_FLOAT_SWITCH, fiber_entry, NULL);
+    if (!stack->base) {
+        free(stack);
+        return NULL;
+    }
+#else
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0 || (uint64_t)page_size > (SIZE_MAX - KEEL_CORO_STACK_SIZE) / 2) {
+        free(stack);
+        return NULL;
+    }
+    stack->guard = (size_t)page_size;
+    size_t usable = ((KEEL_CORO_STACK_SIZE + stack->guard - 1) / stack->guard) * stack->guard;
+    stack->bytes = usable + stack->guard;
+    stack->base = mmap(NULL, stack->bytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stack->base == MAP_FAILED) {
+        free(stack);
+        return NULL;
+    }
+    if (mprotect(stack->base, stack->guard, PROT_NONE)) {
+        munmap(stack->base, stack->bytes);
+        free(stack);
+        return NULL;
+    }
+#endif
+    return stack;
+}
+
+static void stack_destroy(keel_stack_t* stack) {
+#if defined(_WIN32)
+    DeleteFiber(stack->base);
+#else
+    if (munmap(stack->base, stack->bytes)) abort();
+#endif
+    free(stack);
+}
+
+static void stack_reclaim(keel_stack_t* stack) {
+#if !defined(_WIN32)
+    void* usable = (char*)stack->base + stack->guard;
+    size_t bytes = stack->bytes - stack->guard;
+#ifdef MADV_FREE
+    if (madvise(usable, bytes, MADV_FREE) == 0) return;
+#endif
+    (void)madvise(usable, bytes, MADV_DONTNEED);
+#else
+    (void)stack; /* Fibers own their stack memory. Eviction uses DeleteFiber. */
+#endif
+}
+
+bool keel_stack_pool_init(keel_stack_pool_t* pool, size_t capacity, size_t reclaim_watermark) {
+    memset(pool, 0, sizeof(*pool));
+    pool->capacity = capacity;
+    pool->reclaim_watermark = reclaim_watermark;
+    return keel_os_mutex_init(&pool->gate);
+}
+
+void keel_stack_pool_destroy(keel_stack_pool_t* pool) {
+    if (pool->stats.live_stacks != 0) abort();
+    while (pool->head) {
+        keel_stack_t* stack = pool->head;
+        pool->head = stack->next;
+        stack_destroy(stack);
+    }
+    pool->cached = 0;
+    pool->stats.cached_stacks = 0;
+    keel_os_mutex_destroy(&pool->gate);
+}
+
+keel_stack_stats_t keel_stack_pool_stats(keel_stack_pool_t* pool) {
+    keel_os_mutex_lock(&pool->gate);
+    keel_stack_stats_t stats = pool->stats;
+    keel_os_mutex_unlock(&pool->gate);
+    return stats;
+}
+
+keel_stack_t* keel_stack_acquire(keel_stack_pool_t* pool) {
+    if (!pool) return stack_create();
+    keel_os_mutex_lock(&pool->gate);
+    keel_stack_t* stack = pool->head;
+    if (stack) {
+        pool->head = stack->next;
+        --pool->cached;
+        pool->stats.cached_stacks = pool->cached;
+        ++pool->stats.pool_reused;
+        ++pool->stats.live_stacks;
+        keel_os_mutex_unlock(&pool->gate);
+        return stack;
+    }
+    keel_os_mutex_unlock(&pool->gate);
+
+    stack = stack_create();
+    if (stack) {
+        keel_os_mutex_lock(&pool->gate);
+        ++pool->stats.total_allocated;
+        ++pool->stats.live_stacks;
+        keel_os_mutex_unlock(&pool->gate);
+    }
+    return stack;
+}
+
+void keel_stack_release(keel_stack_pool_t* pool, keel_stack_t* stack) {
+    if (pool) {
+        keel_os_mutex_lock(&pool->gate);
+        --pool->stats.live_stacks;
+        if (pool->cached < pool->capacity) {
+            if (pool->cached >= pool->reclaim_watermark) stack_reclaim(stack);
+            stack->next = pool->head;
+            pool->head = stack;
+            ++pool->cached;
+            pool->stats.cached_stacks = pool->cached;
+            keel_os_mutex_unlock(&pool->gate);
+            return;
+        }
+        keel_os_mutex_unlock(&pool->gate);
+    }
+    stack_destroy(stack);
+}
+
+#if !defined(_WIN32)
+static void save_fp_env(keel_machine_ctx_t* ctx) {
+#if defined(__x86_64__)
+    uint16_t control;
+    __asm__ volatile("fnstcw %0" : "=m"(control));
+    ctx->fp_control = control;
+    __asm__ volatile("stmxcsr %0" : "=m"(ctx->fp_status));
+#else
+    uint64_t status;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(ctx->fp_control));
+    __asm__ volatile("mrs %0, fpsr" : "=r"(status));
+    ctx->fp_status = (uint32_t)status;
+#endif
+}
+
+static void load_fp_env(const keel_machine_ctx_t* ctx) {
+#if defined(__x86_64__)
+    uint16_t control = (uint16_t)ctx->fp_control;
+    __asm__ volatile("fldcw %0" : : "m"(control));
+    __asm__ volatile("ldmxcsr %0" : : "m"(ctx->fp_status));
+#else
+    __asm__ volatile("msr fpcr, %0" : : "r"(ctx->fp_control));
+    __asm__ volatile("msr fpsr, %0" : : "r"((uint64_t)ctx->fp_status));
+#endif
+}
+#endif
+
+void keel_stack_prepare(keel_stack_t* stack, keel_machine_ctx_t* ctx) {
+    ctx->coro.stack_size = stack->bytes;
+#if defined(_WIN32)
+    ctx->coro.ctx.fiber = stack->base;
+#else
+    ctx->coro.stack_base = stack->base;
+    ctx->stack_bottom = (char*)stack->base + stack->guard;
+    ctx->stack_bytes = stack->bytes - stack->guard;
+    uintptr_t top = ((uintptr_t)stack->base + stack->bytes) & ~(uintptr_t)15;
+#if defined(__x86_64__)
+    /* ret pops the entry address, leaving rsp % 16 == 8 at C entry. */
+    top -= 2 * sizeof(uintptr_t);
+    ((void (**)(void))top)[0] = stack_entry;
+    ((uintptr_t*)top)[1] = 0;
+    ctx->coro.ctx.rsp = (void*)top;
+#else
+    ctx->coro.ctx.sp = (void*)top;
+#if defined(__arm64e__)
+    ctx->coro.ctx.lr = __builtin_ptrauth_strip((void*)stack_entry, 0);
+#else
+    ctx->coro.ctx.lr = (void*)stack_entry;
+#endif
+#endif
+    save_fp_env(ctx);
+#endif
+}
+
+bool keel_stack_enter_thread(keel_machine_ctx_t* ctx, bool* converted) {
+    *converted = false;
+#if defined(_WIN32)
+    if (IsThreadAFiber()) {
+        ctx->coro.ctx.fiber = GetCurrentFiber();
+    } else {
+        ctx->coro.ctx.fiber = ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
+        if (!ctx->coro.ctx.fiber) return false;
+        *converted = true;
+    }
+#else
+    keel_carrier_copy_stack_bounds(ctx);
+#endif
+    return true;
+}
+
+void keel_stack_leave_thread(bool converted) {
+#if defined(_WIN32)
+    if (converted && !ConvertFiberToThread()) abort();
+#else
+    (void)converted;
+#endif
+}
+
+void keel_stack_first_entry(keel_machine_ctx_t* ctx) {
+#if defined(KEEL_ASAN_FIBERS)
+    __sanitizer_finish_switch_fiber(ctx->sanitizer_fake_stack, NULL, NULL);
+#else
+    (void)ctx;
+#endif
+}
+
+void keel_stack_switch(keel_machine_ctx_t* from, keel_machine_ctx_t* to, bool exiting) {
+#if defined(_WIN32)
+    (void)from;
+    (void)exiting;
+    SwitchToFiber(to->coro.ctx.fiber);
+#else
+#if defined(KEEL_ASAN_FIBERS)
+    __sanitizer_start_switch_fiber(exiting ? NULL : &from->sanitizer_fake_stack,
+                                   to->stack_bottom, to->stack_bytes);
+#else
+    (void)exiting;
+#endif
+    save_fp_env(from);
+    load_fp_env(to);
+    keel_ctx_switch(&from->coro.ctx, &to->coro.ctx);
+    keel_stack_first_entry(from);
+#endif
+}

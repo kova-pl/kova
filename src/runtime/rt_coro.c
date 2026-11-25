@@ -1,195 +1,69 @@
-#define _GNU_SOURCE
-#include "keel/runtime/rt_coro.h"
+#include "keel/runtime/rt_internal.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(_WIN32)
-#include <windows.h>
-#else
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
 
-#if defined(_MSC_VER) && !defined(__clang__)
-#define KEEL_THREAD_LOCAL __declspec(thread)
-#else
-#define KEEL_THREAD_LOCAL _Thread_local
-#endif
+/* The caller-owned legacy ring retains its manual, FIFO drain semantics.
+ * A drain owns its synchronization only while it can have parked tasks. */
+typedef struct legacy_drain {
+    keel_task_mgr_t* mgr;
+    struct legacy_drain* parent;
+    keel_os_mutex_t gate;
+    keel_os_cond_t changed;
+    keel_deadline_queue_t deadlines;
+} legacy_drain_t;
 
-static KEEL_THREAD_LOCAL keel_coro_ctx_t g_sched_ctx;
-static KEEL_THREAD_LOCAL keel_coro_t* g_current_coro = NULL;
+static KEEL_THREAD_LOCAL legacy_drain_t* current_drain;
 
-#if defined(_WIN32)
-static void CALLBACK keel_coro_fiber_trampoline(void* param) {
-    keel_coro_t* c = (keel_coro_t*)param;
-    if (c && c->fn) {
-        c->fn(c->arg);
+static legacy_drain_t* find_drain(const keel_task_mgr_t* mgr) {
+    for (legacy_drain_t* drain = current_drain; drain; drain = drain->parent) {
+        if (drain->mgr == mgr) return drain;
     }
-    if (c) {
-        c->finished = true;
-    }
-    SwitchToFiber(g_sched_ctx.fiber);
-}
-#elif defined(__x86_64__)
-__attribute__((noinline, naked))
-static void keel_ctx_switch(keel_coro_ctx_t* from, keel_coro_ctx_t* to) {
-    __asm__ volatile(
-        "movq %rsp, 0(%rdi)\n\t"
-        "movq %rbx, 8(%rdi)\n\t"
-        "movq %rbp, 16(%rdi)\n\t"
-        "movq %r12, 24(%rdi)\n\t"
-        "movq %r13, 32(%rdi)\n\t"
-        "movq %r14, 40(%rdi)\n\t"
-        "movq %r15, 48(%rdi)\n\t"
-        "movq 0(%rsi), %rsp\n\t"
-        "movq 8(%rsi), %rbx\n\t"
-        "movq 16(%rsi), %rbp\n\t"
-        "movq 24(%rsi), %r12\n\t"
-        "movq 32(%rsi), %r13\n\t"
-        "movq 40(%rsi), %r14\n\t"
-        "movq 48(%rsi), %r15\n\t"
-        "ret\n\t");
+    return NULL;
 }
 
-static void keel_coro_trampoline(void) {
-    keel_coro_t* c = g_current_coro;
-    if (c && c->fn) {
-        c->fn(c->arg);
-    }
-    if (c) {
-        c->finished = true;
-        keel_ctx_switch(&c->ctx, &g_sched_ctx);
-    }
-    __builtin_unreachable();
-}
-#elif defined(__aarch64__) || defined(__arm64__)
-__attribute__((noinline, naked))
-static void keel_ctx_switch(keel_coro_ctx_t* from, keel_coro_ctx_t* to) {
-    __asm__ volatile(
-        "stp x19, x20, [x0, #0]\n\t"
-        "stp x21, x22, [x0, #16]\n\t"
-        "stp x23, x24, [x0, #32]\n\t"
-        "stp x25, x26, [x0, #48]\n\t"
-        "stp x27, x28, [x0, #64]\n\t"
-        "stp x29, x30, [x0, #80]\n\t"
-        "mov x9, sp\n\t"
-        "str x9, [x0, #96]\n\t"
-        "stp d8, d9, [x0, #104]\n\t"
-        "stp d10, d11, [x0, #120]\n\t"
-        "stp d12, d13, [x0, #136]\n\t"
-        "stp d14, d15, [x0, #152]\n\t"
-        "ldp x19, x20, [x1, #0]\n\t"
-        "ldp x21, x22, [x1, #16]\n\t"
-        "ldp x23, x24, [x1, #32]\n\t"
-        "ldp x25, x26, [x1, #48]\n\t"
-        "ldp x27, x28, [x1, #64]\n\t"
-        "ldp x29, x30, [x1, #80]\n\t"
-        "ldr x9, [x1, #96]\n\t"
-        "mov sp, x9\n\t"
-        "ldp d8, d9, [x1, #104]\n\t"
-        "ldp d10, d11, [x1, #120]\n\t"
-        "ldp d12, d13, [x1, #136]\n\t"
-        "ldp d14, d15, [x1, #152]\n\t"
-        "ret\n\t");
+static void ring_push(keel_task_mgr_t* mgr, keel_coro_t* coro) {
+    mgr->queue[mgr->q_tail] = coro;
+    mgr->q_tail = (mgr->q_tail + 1) % 256;
+    ++mgr->q_count;
 }
 
-static void keel_coro_trampoline(void) {
-    keel_coro_t* c = g_current_coro;
-    if (c && c->fn) {
-        c->fn(c->arg);
-    }
-    if (c) {
-        c->finished = true;
-        keel_ctx_switch(&c->ctx, &g_sched_ctx);
-    }
-    __builtin_unreachable();
-}
-#endif
-
-static size_t coro_guard_size(void) {
-#if defined(_WIN32)
-    return KEEL_CORO_GUARD_SIZE;
-#else
-    long ps = sysconf(_SC_PAGESIZE);
-    return (ps > 0 && (size_t)ps > KEEL_CORO_GUARD_SIZE) ? (size_t)ps : KEEL_CORO_GUARD_SIZE;
-#endif
+static keel_coro_t* ring_pop(keel_task_mgr_t* mgr) {
+    keel_coro_t* coro = mgr->queue[mgr->q_head];
+    mgr->queue[mgr->q_head] = NULL;
+    mgr->q_head = (mgr->q_head + 1) % 256;
+    --mgr->q_count;
+    return coro;
 }
 
-static keel_coro_t* coro_create(keel_coro_fn_t fn, void* arg) {
-    keel_coro_t* c = (keel_coro_t*)calloc(1, sizeof(keel_coro_t));
-    if (!c) return NULL;
-    c->fn = fn;
-    c->arg = arg;
-    c->finished = false;
-#if defined(_WIN32)
-    c->ctx.fiber = CreateFiber(KEEL_CORO_STACK_SIZE, keel_coro_fiber_trampoline, c);
-    if (!c->ctx.fiber) {
-        free(c);
-        return NULL;
-    }
-    c->stack_base = NULL;
-    c->stack_size = KEEL_CORO_STACK_SIZE;
-#else
-    void* mem = mmap(NULL, KEEL_CORO_STACK_SIZE, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) {
-        free(c);
-        return NULL;
-    }
-    // Protect bottom page as PROT_NONE stack overflow guard page
-    mprotect(mem, coro_guard_size(), PROT_NONE);
-
-    c->stack_base = mem;
-    c->stack_size = KEEL_CORO_STACK_SIZE;
-
-#if defined(__x86_64__)
-    // Align top of stack to 16 bytes, push return address = keel_coro_trampoline
-    uintptr_t top = ((uintptr_t)mem + KEEL_CORO_STACK_SIZE) & ~15ULL;
-    top -= 8;  // SysV ABI: rsp % 16 == 8 on entry to function (`ret` pops 8 bytes -> 16-byte aligned)
-    *(void**)top = (void*)&keel_coro_trampoline;
-    c->ctx.rsp = (void*)top;
-#elif defined(__aarch64__) || defined(__arm64__)
-    uintptr_t top = ((uintptr_t)mem + KEEL_CORO_STACK_SIZE) & ~15ULL;
-    c->ctx.sp = (void*)top;
-    c->ctx.lr = (void*)&keel_coro_trampoline;
-    c->ctx.fp = NULL;
-#endif
-#endif
-    return c;
+static void legacy_ready(void* owner, keel_exec_rec_t* rec) {
+    legacy_drain_t* drain = owner;
+    keel_os_mutex_lock(&drain->gate);
+    ring_push(drain->mgr, keel_exec_legacy_coro(rec));
+    keel_os_cond_signal(&drain->changed);
+    keel_os_mutex_unlock(&drain->gate);
 }
 
-static void coro_destroy(keel_coro_t* c) {
-    if (!c) return;
-#if defined(_WIN32)
-    if (c->ctx.fiber) {
-        DeleteFiber(c->ctx.fiber);
-        c->ctx.fiber = NULL;
-    }
-#else
-    if (c->stack_base) {
-        // Lazily release physical pages before unmapping
-#ifdef MADV_FREE
-        size_t guard = coro_guard_size();
-        madvise((uint8_t*)c->stack_base + guard,
-                c->stack_size - guard, MADV_FREE);
-#endif
-        munmap(c->stack_base, c->stack_size);
-    }
-#endif
-    free(c);
+static void legacy_deadline_add(void* owner, keel_wake_target_t* target, uint64_t deadline_ns) {
+    legacy_drain_t* drain = owner;
+    keel_os_mutex_lock(&drain->gate);
+    keel_deadline_insert(&drain->deadlines, target, deadline_ns);
+    keel_os_mutex_unlock(&drain->gate);
 }
 
-void keel_coro_yield(void) {
-#if defined(_WIN32)
-    if (g_current_coro && g_sched_ctx.fiber) {
-        SwitchToFiber(g_sched_ctx.fiber);
-    }
-#elif defined(__x86_64__) || defined(__aarch64__) || defined(__arm64__)
-    if (g_current_coro) {
-        keel_ctx_switch(&g_current_coro->ctx, &g_sched_ctx);
-    }
-#endif
+static void legacy_deadline_remove(void* owner, keel_wake_target_t* target) {
+    legacy_drain_t* drain = owner;
+    keel_os_mutex_lock(&drain->gate);
+    keel_deadline_remove(&drain->deadlines, target);
+    keel_os_mutex_unlock(&drain->gate);
 }
+
+static const keel_exec_scheduler_ops_t legacy_ops = {
+    legacy_ready, legacy_deadline_add, legacy_deadline_remove,
+};
+
+void keel_coro_yield(void) { keel_carrier_yield(); }
 
 void keel_task_mgr_init(keel_task_mgr_t* mgr, keel_conc_mode_t mode, size_t max_tasks) {
     memset(mgr, 0, sizeof(*mgr));
@@ -199,63 +73,59 @@ void keel_task_mgr_init(keel_task_mgr_t* mgr, keel_conc_mode_t mode, size_t max_
 
 keel_spawn_err_t keel_task_mgr_spawn(keel_task_mgr_t* mgr, keel_coro_fn_t fn, void* arg) {
     if (!mgr || mgr->shutting_down) return KEEL_SPAWN_SHUTTING_DOWN;
-    if (mgr->active_tasks >= mgr->max_tasks || mgr->q_count >= 256) return KEEL_SPAWN_OVERLOADED;
-    keel_coro_t* c = coro_create(fn, arg);
-    if (!c) return KEEL_SPAWN_OVERLOADED;
-    mgr->queue[mgr->q_tail] = c;
-    mgr->q_tail = (mgr->q_tail + 1) % 256;
-    ++mgr->q_count;
+    if (mgr->active_tasks >= mgr->max_tasks) return KEEL_SPAWN_OVERLOADED;
+    keel_exec_rec_t* rec = keel_exec_create(fn, arg, NULL);
+    if (!rec) return KEEL_SPAWN_OVERLOADED;
+
+    legacy_drain_t* drain = find_drain(mgr);
+    if (drain) {
+        keel_exec_attach(rec, drain, &legacy_ops);
+        keel_os_mutex_lock(&drain->gate);
+    }
+    ring_push(mgr, keel_exec_legacy_coro(rec));
     ++mgr->active_tasks;
+    if (drain) keel_os_mutex_unlock(&drain->gate);
     return KEEL_SPAWN_OK;
 }
 
 void keel_task_mgr_run_all(keel_task_mgr_t* mgr) {
-    if (!mgr) return;
-#if defined(_WIN32)
-    bool converted = false;
-    if (!IsThreadAFiber()) {
-        g_sched_ctx.fiber = ConvertThreadToFiber(NULL);
-        converted = (g_sched_ctx.fiber != NULL);
-    } else {
-        g_sched_ctx.fiber = GetCurrentFiber();
+    if (!mgr || mgr->active_tasks == 0 || find_drain(mgr)) return;
+    legacy_drain_t drain = {.mgr = mgr, .parent = current_drain};
+    if (!keel_os_mutex_init(&drain.gate)) abort();
+    if (!keel_os_cond_init(&drain.changed)) abort();
+    keel_machine_ctx_t scheduler = {0};
+    bool converted;
+    if (!keel_stack_enter_thread(&scheduler, &converted)) abort();
+
+    current_drain = &drain;
+    for (size_t i = 0; i < mgr->q_count; ++i) {
+        keel_coro_t* coro = mgr->queue[(mgr->q_head + i) % 256];
+        keel_exec_attach(keel_exec_from_legacy_coro(coro), &drain, &legacy_ops);
     }
-#endif
-    while (mgr->q_count > 0) {
-        keel_coro_t* c = mgr->queue[mgr->q_head];
-        mgr->q_head = (mgr->q_head + 1) % 256;
-        --mgr->q_count;
 
-        g_current_coro = c;
-#if defined(_WIN32)
-        if (c->ctx.fiber && g_sched_ctx.fiber) {
-            SwitchToFiber(c->ctx.fiber);
+    keel_os_mutex_lock(&drain.gate);
+    while (mgr->active_tasks) {
+        keel_wake_target_t* target = keel_deadline_pop(&drain.deadlines, keel_monotonic_now_ns());
+        if (target) {
+            keel_os_mutex_unlock(&drain.gate);
+            keel_deadline_deliver(target);
+            keel_os_mutex_lock(&drain.gate);
+        } else if (mgr->q_count) {
+            keel_exec_rec_t* rec = keel_exec_from_legacy_coro(ring_pop(mgr));
+            keel_os_mutex_unlock(&drain.gate);
+            bool done = keel_exec_dispatch(rec, &scheduler);
+            if (done) keel_exec_dispose(rec);
+            keel_os_mutex_lock(&drain.gate);
+            if (done) --mgr->active_tasks;
         } else {
-            c->fn(c->arg);
-            c->finished = true;
-        }
-#elif defined(__x86_64__) || defined(__aarch64__) || defined(__arm64__)
-        keel_ctx_switch(&g_sched_ctx, &c->ctx);
-#else
-        c->fn(c->arg);
-        c->finished = true;
-#endif
-        g_current_coro = NULL;
-
-        if (c->finished) {
-            coro_destroy(c);
-            if (mgr->active_tasks > 0) --mgr->active_tasks;
-        } else {
-            mgr->queue[mgr->q_tail] = c;
-            mgr->q_tail = (mgr->q_tail + 1) % 256;
-            ++mgr->q_count;
+            keel_os_cond_wait(&drain.changed, &drain.gate, keel_deadline_next(&drain.deadlines));
         }
     }
-#if defined(_WIN32)
-    if (converted) {
-        ConvertFiberToThread();
-        g_sched_ctx.fiber = NULL;
-    }
-#endif
+    keel_os_mutex_unlock(&drain.gate);
+    current_drain = drain.parent;
+    keel_stack_leave_thread(converted);
+    keel_os_cond_destroy(&drain.changed);
+    keel_os_mutex_destroy(&drain.gate);
 }
 
 void keel_task_mgr_shutdown(keel_task_mgr_t* mgr) {
@@ -291,8 +161,6 @@ bool keel_chan_i64_try_recv(keel_chan_i64_t* ch, int64_t* out) {
     return true;
 }
 
-#include <stdatomic.h>
-
 static memory_order keel_to_c11_order(keel_mem_order_t o) {
     switch (o) {
         case KEEL_MEM_RELAXED: return memory_order_relaxed;
@@ -306,8 +174,11 @@ static memory_order keel_to_c11_order(keel_mem_order_t o) {
 keel_task_stats_t keel_task_mgr_stats(const keel_task_mgr_t* mgr) {
     keel_task_stats_t st = {0, 0, 0, 0};
     if (mgr) {
+        legacy_drain_t* drain = find_drain(mgr);
+        if (drain) keel_os_mutex_lock(&drain->gate);
         st.active_tasks = mgr->active_tasks;
         st.spawned_total = mgr->q_count + mgr->active_tasks;
+        if (drain) keel_os_mutex_unlock(&drain->gate);
     }
     return st;
 }

@@ -1,34 +1,9 @@
 #include "keel/runtime/rt_core.h"
+#include "keel/runtime/rt_internal.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
-#if defined(_WIN32)
-#include <windows.h>
-#endif
-
-#if defined(_MSC_VER) && !defined(__clang__)
-#define KEEL_THREAD_LOCAL __declspec(thread)
-#else
-#define KEEL_THREAD_LOCAL _Thread_local
-#endif
-
-static KEEL_THREAD_LOCAL int g_shared_write_lock_depth = 0;
-
-static int64_t monotonic_now_ns(void) {
-#if defined(_WIN32)
-    LARGE_INTEGER frequency;
-    LARGE_INTEGER now;
-    if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&now)) return 0;
-    const int64_t freq = frequency.QuadPart;
-    return (now.QuadPart / freq) * 1000000000LL + ((now.QuadPart % freq) * 1000000000LL) / freq;
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
-#endif
-}
 
 void keel_domain_boot(keel_domain_t* dom, uint64_t domain_id, int64_t budget_bytes, uint64_t rng_seed) {
     memset(dom, 0, sizeof(*dom));
@@ -61,7 +36,9 @@ void keel_task_scope_init(keel_task_scope_t* scope, keel_domain_t* dom,
     scope->domain = dom;
     scope->budget_limit = budget_limit;
     if (timeout_ns > 0) {
-        int64_t cand = monotonic_now_ns() + timeout_ns;
+        uint64_t now = keel_monotonic_now_ns();
+        int64_t cand = now > (uint64_t)(INT64_MAX - timeout_ns)
+            ? INT64_MAX : (int64_t)now + timeout_ns;
         scope->deadline_ns = (parent_deadline_ns > 0 && parent_deadline_ns < cand) ? parent_deadline_ns : cand;
     } else {
         scope->deadline_ns = parent_deadline_ns;
@@ -83,17 +60,18 @@ bool keel_task_budget_charge(keel_task_scope_t* scope, int64_t bytes) {
 }
 
 void keel_rt_enter_shared_write_lock(void) {
-    ++g_shared_write_lock_depth;
+    ++keel_current_frame()->shared_write_lock_depth;
 }
 
 void keel_rt_exit_shared_write_lock(void) {
-    if (g_shared_write_lock_depth > 0) --g_shared_write_lock_depth;
+    keel_context_frame_t* frame = keel_current_frame();
+    if (frame->shared_write_lock_depth > 0) --frame->shared_write_lock_depth;
 }
 
 keel_trap_action_t keel_rt_evaluate_trap(const char* kind, const char* msg) {
     (void)kind;
     (void)msg;
-    if (g_shared_write_lock_depth > 0) {
+    if (keel_current_frame()->shared_write_lock_depth > 0) {
         return KEEL_TRAP_POISON_AND_ABORT;
     }
     return KEEL_TRAP_ISOLATE_TASK;

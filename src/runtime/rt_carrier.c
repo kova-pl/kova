@@ -1,0 +1,692 @@
+#define _GNU_SOURCE
+#include "keel/runtime/rt_internal.h"
+
+#include <errno.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <time.h>
+
+#define NS_PER_SEC UINT64_C(1000000000)
+#define NS_PER_MS UINT64_C(1000000)
+
+typedef struct {
+    keel_os_thread_fn_t fn;
+    void* arg;
+} thread_start_t;
+
+#if defined(_WIN32)
+bool keel_os_mutex_init(keel_os_mutex_t* mutex) {
+    return InitializeCriticalSectionEx(mutex, 0, 0) != 0;
+}
+void keel_os_mutex_destroy(keel_os_mutex_t* mutex) { DeleteCriticalSection(mutex); }
+void keel_os_mutex_lock(keel_os_mutex_t* mutex) { EnterCriticalSection(mutex); }
+void keel_os_mutex_unlock(keel_os_mutex_t* mutex) { LeaveCriticalSection(mutex); }
+
+bool keel_os_cond_init(keel_os_cond_t* cond) {
+    InitializeConditionVariable(cond);
+    return true;
+}
+void keel_os_cond_destroy(keel_os_cond_t* cond) { (void)cond; }
+void keel_os_cond_signal(keel_os_cond_t* cond) { WakeConditionVariable(cond); }
+void keel_os_cond_broadcast(keel_os_cond_t* cond) { WakeAllConditionVariable(cond); }
+
+uint64_t keel_monotonic_now_ns(void) {
+    LARGE_INTEGER now, frequency;
+    if (!QueryPerformanceCounter(&now) || !QueryPerformanceFrequency(&frequency)) abort();
+    uint64_t ticks = (uint64_t)now.QuadPart;
+    uint64_t hz = (uint64_t)frequency.QuadPart;
+    uint64_t seconds = ticks / hz;
+    /* Scale the bounded remainder without overflowing a tick multiplication. */
+    uint64_t ns = (uint64_t)((long double)(ticks % hz) * NS_PER_SEC / hz);
+    if (seconds > (UINT64_MAX - ns) / NS_PER_SEC) return UINT64_MAX;
+    return seconds * NS_PER_SEC + ns;
+}
+
+bool keel_os_cond_wait(keel_os_cond_t* cond, keel_os_mutex_t* mutex, uint64_t deadline_ns) {
+    DWORD ms = INFINITE;
+    if (deadline_ns) {
+        uint64_t now = keel_monotonic_now_ns();
+        if (now >= deadline_ns) return false;
+        uint64_t remaining = deadline_ns - now;
+        uint64_t rounded = remaining / NS_PER_MS + (remaining % NS_PER_MS != 0);
+        ms = rounded < INFINITE ? (DWORD)rounded : INFINITE - 1;
+    }
+    if (SleepConditionVariableCS(cond, mutex, ms)) return true;
+    if (GetLastError() != ERROR_TIMEOUT) abort();
+    return keel_monotonic_now_ns() < deadline_ns;
+}
+
+static DWORD WINAPI thread_entry(void* arg) {
+    thread_start_t start = *(thread_start_t*)arg;
+    free(arg);
+    start.fn(start.arg);
+    return 0;
+}
+
+bool keel_os_thread_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg) {
+    thread_start_t* start = malloc(sizeof(*start));
+    if (!start) return false;
+    *start = (thread_start_t){fn, arg};
+    *thread = CreateThread(NULL, 0, thread_entry, start, 0, NULL);
+    if (*thread) return true;
+    free(start);
+    return false;
+}
+
+void keel_os_thread_detach(keel_os_thread_t thread) {
+    if (!CloseHandle(thread)) abort();
+}
+void keel_os_thread_join(keel_os_thread_t thread) {
+    if (WaitForSingleObject(thread, INFINITE) != WAIT_OBJECT_0) abort();
+    keel_os_thread_detach(thread);
+}
+keel_os_thread_id_t keel_os_thread_id(void) { return GetCurrentThreadId(); }
+bool keel_os_thread_is_current(keel_os_thread_id_t thread) { return thread == GetCurrentThreadId(); }
+#else
+bool keel_os_mutex_init(keel_os_mutex_t* mutex) { return pthread_mutex_init(mutex, NULL) == 0; }
+void keel_os_mutex_destroy(keel_os_mutex_t* mutex) {
+    if (pthread_mutex_destroy(mutex)) abort();
+}
+void keel_os_mutex_lock(keel_os_mutex_t* mutex) {
+    if (pthread_mutex_lock(mutex)) abort();
+}
+void keel_os_mutex_unlock(keel_os_mutex_t* mutex) {
+    if (pthread_mutex_unlock(mutex)) abort();
+}
+
+bool keel_os_cond_init(keel_os_cond_t* cond) {
+#if defined(__APPLE__)
+    return pthread_cond_init(cond, NULL) == 0;
+#else
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr)) return false;
+    int err = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (!err) err = pthread_cond_init(cond, &attr);
+    pthread_condattr_destroy(&attr);
+    return err == 0;
+#endif
+}
+void keel_os_cond_destroy(keel_os_cond_t* cond) {
+    if (pthread_cond_destroy(cond)) abort();
+}
+void keel_os_cond_signal(keel_os_cond_t* cond) {
+    if (pthread_cond_signal(cond)) abort();
+}
+void keel_os_cond_broadcast(keel_os_cond_t* cond) {
+    if (pthread_cond_broadcast(cond)) abort();
+}
+
+uint64_t keel_monotonic_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) abort();
+    return (uint64_t)ts.tv_sec * NS_PER_SEC + (uint64_t)ts.tv_nsec;
+}
+
+bool keel_os_cond_wait(keel_os_cond_t* cond, keel_os_mutex_t* mutex, uint64_t deadline_ns) {
+    int err;
+    if (!deadline_ns) {
+        err = pthread_cond_wait(cond, mutex);
+    } else {
+        uint64_t ns = deadline_ns;
+#if defined(__APPLE__)
+        uint64_t now = keel_monotonic_now_ns();
+        if (now >= deadline_ns) return false;
+        ns -= now;
+#endif
+        struct timespec ts = {(time_t)(ns / NS_PER_SEC), (long)(ns % NS_PER_SEC)};
+#if defined(__APPLE__)
+        err = pthread_cond_timedwait_relative_np(cond, mutex, &ts);
+#else
+        err = pthread_cond_timedwait(cond, mutex, &ts);
+#endif
+    }
+    if (err && err != ETIMEDOUT) abort();
+    return err != ETIMEDOUT;
+}
+
+static void* thread_entry(void* arg) {
+    thread_start_t start = *(thread_start_t*)arg;
+    free(arg);
+    start.fn(start.arg);
+    return NULL;
+}
+
+bool keel_os_thread_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg) {
+    thread_start_t* start = malloc(sizeof(*start));
+    if (!start) return false;
+    *start = (thread_start_t){fn, arg};
+    if (pthread_create(thread, NULL, thread_entry, start) == 0) return true;
+    free(start);
+    return false;
+}
+void keel_os_thread_join(keel_os_thread_t thread) {
+    if (pthread_join(thread, NULL)) abort();
+}
+void keel_os_thread_detach(keel_os_thread_t thread) {
+    if (pthread_detach(thread)) abort();
+}
+keel_os_thread_id_t keel_os_thread_id(void) { return pthread_self(); }
+bool keel_os_thread_is_current(keel_os_thread_id_t thread) { return pthread_equal(thread, pthread_self()); }
+#endif
+
+struct keel_exec_rec {
+    keel_machine_ctx_t machine;
+    _Atomic size_t refs;
+    keel_os_mutex_t gate;
+    keel_os_cond_t thread_cond; /* Initialized only for thread-backed records. */
+    keel_carrier_phase_t phase;
+    bool coroutine;
+    bool pending_wake;
+    uint64_t episode_id;
+    uint64_t deadline_ns;
+    keel_wake_target_t* episode;
+    keel_context_frame_t root_frame;
+    keel_context_frame_t* frame;
+    keel_stack_pool_t* pool;
+    keel_stack_t* stack;
+    keel_machine_ctx_t* scheduler;
+    void* owner;
+    const keel_exec_scheduler_ops_t* scheduler_ops;
+    keel_switch_observer_t observer;
+    void* observer_arg;
+};
+
+struct keel_wake_target {
+    _Atomic size_t refs;
+    keel_exec_rec_t* carrier;
+    uint64_t episode_id;
+    /* Protected by the owning scheduler's timer lock while queued. */
+    keel_deadline_queue_t* timer_queue;
+    keel_wake_target_t* timer_prev;
+    keel_wake_target_t* timer_next;
+    uint64_t deadline_ns;
+};
+
+_Static_assert(sizeof(keel_carrier_waker_t) == 2 * sizeof(void*), "two-word waker");
+_Static_assert(offsetof(keel_exec_rec_t, machine) == 0, "legacy coroutine view");
+_Static_assert(offsetof(keel_machine_ctx_t, coro) == 0, "legacy coroutine view");
+
+static KEEL_THREAD_LOCAL keel_exec_rec_t* bound_rec;
+
+static keel_exec_rec_t* exec_alloc(bool coroutine) {
+    keel_exec_rec_t* rec = calloc(1, sizeof(*rec));
+    if (!rec) return NULL;
+    if (!keel_os_mutex_init(&rec->gate)) {
+        free(rec);
+        return NULL;
+    }
+    if (!coroutine && !keel_os_cond_init(&rec->thread_cond)) {
+        keel_os_mutex_destroy(&rec->gate);
+        free(rec);
+        return NULL;
+    }
+    atomic_init(&rec->refs, 1);
+    rec->coroutine = coroutine;
+    rec->phase = coroutine ? KEEL_CARRIER_READY : KEEL_CARRIER_RUNNING;
+    rec->frame = &rec->root_frame;
+    return rec;
+}
+
+static void exec_release(keel_exec_rec_t* rec) {
+    if (atomic_fetch_sub_explicit(&rec->refs, 1, memory_order_acq_rel) != 1) return;
+    if (!rec->coroutine) keel_os_cond_destroy(&rec->thread_cond);
+    keel_os_mutex_destroy(&rec->gate);
+    free(rec);
+}
+
+static void target_retain(keel_wake_target_t* target) {
+    atomic_fetch_add_explicit(&target->refs, 1, memory_order_relaxed);
+}
+
+static void target_release(keel_wake_target_t* target) {
+    if (atomic_fetch_sub_explicit(&target->refs, 1, memory_order_acq_rel) != 1) return;
+    exec_release(target->carrier);
+    free(target);
+}
+
+static bool episode_matches(const keel_exec_rec_t* rec, const keel_wake_target_t* target) {
+    return rec->episode == target && rec->episode_id == target->episode_id;
+}
+
+static void notify_target(keel_wake_target_t* target, bool timeout) {
+    keel_exec_rec_t* rec = target->carrier;
+    bool enqueue = false;
+    keel_os_mutex_lock(&rec->gate);
+    if (episode_matches(rec, target)) {
+        if (!timeout && rec->phase == KEEL_CARRIER_PARKING) {
+            rec->pending_wake = true;
+        } else if (rec->phase == KEEL_CARRIER_PARKED) {
+            rec->phase = KEEL_CARRIER_READY;
+            rec->pending_wake = !timeout;
+            if (rec->coroutine) {
+                if (rec->deadline_ns) rec->scheduler_ops->deadline_remove(rec->owner, target);
+                enqueue = true;
+            } else {
+                keel_os_cond_signal(&rec->thread_cond);
+            }
+        }
+    }
+    keel_os_mutex_unlock(&rec->gate);
+    if (enqueue) rec->scheduler_ops->ready(rec->owner, rec);
+}
+
+static void target_wake(keel_wake_target_t* target) { notify_target(target, false); }
+
+static const keel_wake_ops_t episode_ops = {target_retain, target_release, target_wake};
+
+void keel_waker_retain(keel_carrier_waker_t waker) {
+    if (waker.target) waker.ops->retain(waker.target);
+}
+void keel_waker_release(keel_carrier_waker_t waker) {
+    if (waker.target) waker.ops->release(waker.target);
+}
+void keel_waker_wake(keel_carrier_waker_t waker) {
+    if (waker.target) waker.ops->wake(waker.target);
+}
+
+void keel_deadline_insert(keel_deadline_queue_t* queue, keel_wake_target_t* target, uint64_t deadline_ns) {
+    keel_wake_target_t** link = &queue->head;
+    keel_wake_target_t* prev = NULL;
+    while (*link && (*link)->deadline_ns <= deadline_ns) {
+        prev = *link;
+        link = &prev->timer_next;
+    }
+    target_retain(target);
+    target->deadline_ns = deadline_ns;
+    target->timer_queue = queue;
+    target->timer_prev = prev;
+    target->timer_next = *link;
+    if (*link) (*link)->timer_prev = target;
+    *link = target;
+}
+
+static void deadline_unlink(keel_deadline_queue_t* queue, keel_wake_target_t* target) {
+    if (target->timer_prev) target->timer_prev->timer_next = target->timer_next;
+    else queue->head = target->timer_next;
+    if (target->timer_next) target->timer_next->timer_prev = target->timer_prev;
+    target->timer_prev = target->timer_next = NULL;
+    target->timer_queue = NULL;
+}
+
+void keel_deadline_remove(keel_deadline_queue_t* queue, keel_wake_target_t* target) {
+    if (target->timer_queue != queue) return;
+    deadline_unlink(queue, target);
+    target_release(target);
+}
+
+uint64_t keel_deadline_next(const keel_deadline_queue_t* queue) {
+    return queue->head ? queue->head->deadline_ns : 0;
+}
+
+keel_wake_target_t* keel_deadline_pop(keel_deadline_queue_t* queue, uint64_t now_ns) {
+    keel_wake_target_t* target = queue->head;
+    if (!target || target->deadline_ns > now_ns) return NULL;
+    deadline_unlink(queue, target);
+    return target;
+}
+
+void keel_deadline_deliver(keel_wake_target_t* target) {
+    notify_target(target, true);
+    target_release(target);
+}
+
+static keel_carrier_waker_t carrier_arm(keel_exec_rec_t* rec) {
+    keel_wake_target_t* target = calloc(1, sizeof(*target));
+    if (!target) return (keel_carrier_waker_t){0};
+    keel_os_mutex_lock(&rec->gate);
+    if (rec->phase != KEEL_CARRIER_RUNNING || rec->episode) {
+        keel_os_mutex_unlock(&rec->gate);
+        free(target);
+        return (keel_carrier_waker_t){0};
+    }
+    atomic_init(&target->refs, 2); /* Waiter and armed carrier. */
+    atomic_fetch_add_explicit(&rec->refs, 1, memory_order_relaxed);
+    target->carrier = rec;
+    target->episode_id = ++rec->episode_id;
+    rec->episode = target;
+    rec->phase = KEEL_CARRIER_PARKING;
+    rec->pending_wake = false;
+    rec->deadline_ns = 0;
+    keel_os_mutex_unlock(&rec->gate);
+    return (keel_carrier_waker_t){target, &episode_ops};
+}
+
+static bool carrier_park(keel_exec_rec_t* rec, keel_carrier_waker_t waker, uint64_t deadline_ns) {
+    if (waker.ops != &episode_ops || waker.target->carrier != rec) return false;
+    keel_os_mutex_lock(&rec->gate);
+    if (!episode_matches(rec, waker.target) || rec->phase != KEEL_CARRIER_PARKING) {
+        keel_os_mutex_unlock(&rec->gate);
+        return false;
+    }
+    if (!rec->pending_wake && (!deadline_ns || keel_monotonic_now_ns() < deadline_ns)) {
+        rec->deadline_ns = deadline_ns;
+        if (rec->observer || rec->coroutine) {
+            keel_os_mutex_unlock(&rec->gate);
+            if (rec->observer) rec->observer(rec->observer_arg, KEEL_SWITCH_BEFORE_PARK);
+            if (rec->coroutine) keel_stack_switch(&rec->machine, rec->scheduler, false);
+            keel_os_mutex_lock(&rec->gate);
+        }
+        if (!rec->coroutine && !rec->pending_wake) {
+            rec->phase = KEEL_CARRIER_PARKED;
+            while (rec->phase == KEEL_CARRIER_PARKED &&
+                   keel_os_cond_wait(&rec->thread_cond, &rec->gate, deadline_ns)) {
+                /* Spurious wakes only recheck the phase. */
+            }
+        }
+    }
+    bool notified = rec->pending_wake;
+    rec->phase = KEEL_CARRIER_RUNNING;
+    keel_os_mutex_unlock(&rec->gate);
+    return notified;
+}
+
+static void carrier_disarm(keel_exec_rec_t* rec, keel_carrier_waker_t waker) {
+    if (waker.ops != &episode_ops || waker.target->carrier != rec) return;
+    keel_os_mutex_lock(&rec->gate);
+    bool armed = episode_matches(rec, waker.target);
+    if (armed) {
+        rec->episode = NULL;
+        rec->phase = KEEL_CARRIER_RUNNING;
+    }
+    keel_os_mutex_unlock(&rec->gate);
+    if (armed) target_release(waker.target);
+}
+
+static keel_context_frame_t** carrier_frame_slot(keel_exec_rec_t* rec) { return &rec->frame; }
+
+static const keel_carrier_hooks_t thread_hooks = {
+    carrier_arm, carrier_park, carrier_disarm, carrier_frame_slot, false,
+};
+static const keel_carrier_hooks_t coro_hooks = {
+    carrier_arm, carrier_park, carrier_disarm, carrier_frame_slot, true,
+};
+
+static void mark_done(keel_exec_rec_t* rec) {
+    keel_os_mutex_lock(&rec->gate);
+    keel_wake_target_t* armed = rec->episode;
+    rec->episode = NULL;
+    rec->phase = KEEL_CARRIER_DONE;
+    keel_os_mutex_unlock(&rec->gate);
+    if (armed) target_release(armed);
+}
+
+static void root_dispose(void* arg) {
+    keel_exec_rec_t* rec = arg;
+    mark_done(rec);
+    exec_release(rec);
+}
+
+#if defined(_WIN32)
+static INIT_ONCE root_once = INIT_ONCE_STATIC_INIT;
+static DWORD root_key;
+
+static void CALLBACK root_destructor(void* arg) { root_dispose(arg); }
+static BOOL CALLBACK root_init(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    root_key = FlsAlloc(root_destructor);
+    return root_key != FLS_OUT_OF_INDEXES;
+}
+
+static keel_exec_rec_t* thread_root(void) {
+    if (!InitOnceExecuteOnce(&root_once, root_init, NULL, NULL)) abort();
+    keel_exec_rec_t* rec = FlsGetValue(root_key);
+    if (!rec) {
+        rec = exec_alloc(false);
+        if (!rec || !FlsSetValue(root_key, rec)) abort();
+    }
+    return rec;
+}
+#else
+static pthread_once_t root_once = PTHREAD_ONCE_INIT;
+static pthread_key_t root_key;
+
+static void root_init(void) {
+    if (pthread_key_create(&root_key, root_dispose)) abort();
+}
+
+static keel_exec_rec_t* thread_root(void) {
+    if (pthread_once(&root_once, root_init)) abort();
+    keel_exec_rec_t* rec = pthread_getspecific(root_key);
+    if (!rec) {
+        rec = exec_alloc(false);
+        if (!rec || pthread_setspecific(root_key, rec)) abort();
+    }
+    return rec;
+}
+#endif
+
+keel_current_carrier_t keel_current_carrier(void) {
+    keel_exec_rec_t* rec = bound_rec;
+    if (!rec) rec = thread_root();
+    return (keel_current_carrier_t){rec, rec->coroutine ? &coro_hooks : &thread_hooks};
+}
+
+keel_context_frame_t** keel_current_frame_slot(void) {
+    keel_current_carrier_t current = keel_current_carrier();
+    return current.hooks->current_frame_slot(current.carrier);
+}
+
+keel_context_frame_t* keel_current_frame(void) { return *keel_current_frame_slot(); }
+
+keel_carrier_waker_t keel_coro_arm_waker(void) {
+    keel_current_carrier_t current = keel_current_carrier();
+    return current.hooks->arm(current.carrier);
+}
+
+bool keel_coro_park_with_waker(keel_carrier_waker_t waker, uint64_t deadline_ns) {
+    if (!waker.target) return false;
+    keel_current_carrier_t current = keel_current_carrier();
+    return current.hooks->park(current.carrier, waker, deadline_ns);
+}
+
+void keel_coro_disarm_waker(keel_carrier_waker_t waker) {
+    if (!waker.target) return;
+    keel_current_carrier_t current = keel_current_carrier();
+    current.hooks->disarm(current.carrier, waker);
+}
+
+bool keel_wait_op_init(keel_wait_op_t* op) {
+    if (!keel_os_mutex_init(&op->gate)) return false;
+    op->outcome = KEEL_WAIT_PENDING;
+    op->winning_arm = KEEL_WAIT_NO_ARM;
+    op->result = 0;
+    op->waker = keel_coro_arm_waker();
+    if (op->waker.target) return true;
+    keel_os_mutex_destroy(&op->gate);
+    return false;
+}
+
+void keel_wait_op_destroy(keel_wait_op_t* op) {
+    keel_coro_disarm_waker(op->waker);
+    keel_waker_release(op->waker);
+    keel_os_mutex_destroy(&op->gate);
+}
+
+keel_wait_outcome_t keel_wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns) {
+    keel_os_mutex_lock(&op->gate);
+    bool pending = op->outcome == KEEL_WAIT_PENDING;
+    keel_os_mutex_unlock(&op->gate);
+    bool timed_out = pending && !keel_coro_park_with_waker(op->waker, deadline_ns);
+    keel_os_mutex_lock(&op->gate);
+    if (timed_out && op->outcome == KEEL_WAIT_PENDING) op->outcome = KEEL_WAIT_TIMED_OUT;
+    keel_wait_outcome_t outcome = op->outcome;
+    keel_os_mutex_unlock(&op->gate);
+    return outcome;
+}
+
+keel_carrier_waker_t keel_wait_op_claim_locked(keel_wait_op_t* op, keel_wait_outcome_t outcome,
+                                               size_t arm_index, uintptr_t result) {
+    if (op->outcome != KEEL_WAIT_PENDING || outcome == KEEL_WAIT_PENDING) {
+        return (keel_carrier_waker_t){0};
+    }
+    op->winning_arm = arm_index;
+    op->result = result;
+    op->outcome = outcome;
+    keel_waker_retain(op->waker);
+    return op->waker;
+}
+
+bool keel_wait_op_try_complete(keel_wait_op_t* op, keel_wait_outcome_t outcome,
+                               size_t arm_index, uintptr_t result) {
+    keel_os_mutex_lock(&op->gate);
+    keel_carrier_waker_t notification = keel_wait_op_claim_locked(op, outcome, arm_index, result);
+    keel_os_mutex_unlock(&op->gate);
+    bool won = notification.target != NULL;
+    keel_waker_wake(notification);
+    keel_waker_release(notification);
+    return won;
+}
+
+void keel_carrier_wait_queue_init(keel_carrier_wait_queue_t* queue) {
+    *queue = (keel_carrier_wait_queue_t){0};
+}
+
+void keel_carrier_wait_queue_push(keel_carrier_wait_queue_t* queue, keel_carrier_wait_node_t* node) {
+    if (node->queue) abort();
+    node->queue = queue;
+    node->prev = queue->tail;
+    node->next = NULL;
+    if (queue->tail) queue->tail->next = node;
+    else queue->head = node;
+    queue->tail = node;
+    ++queue->count;
+}
+
+bool keel_carrier_wait_queue_remove(keel_carrier_wait_queue_t* queue, keel_carrier_wait_node_t* node) {
+    if (node->queue != queue) return false;
+    if (node->prev) node->prev->next = node->next;
+    else queue->head = node->next;
+    if (node->next) node->next->prev = node->prev;
+    else queue->tail = node->prev;
+    node->prev = node->next = NULL;
+    node->queue = NULL;
+    --queue->count;
+    return true;
+}
+
+static keel_exec_rec_t* exec_create(bool coroutine, keel_coro_fn_t fn, void* arg) {
+    keel_exec_rec_t* rec = exec_alloc(coroutine);
+    if (!rec) return NULL;
+    rec->machine.coro.fn = fn;
+    rec->machine.coro.arg = arg;
+    const keel_context_frame_t* parent = keel_current_frame();
+    rec->root_frame = *parent;
+    rec->root_frame.shared_write_lock_depth = 0;
+    return rec;
+}
+
+keel_exec_rec_t* keel_exec_create(keel_coro_fn_t fn, void* arg, keel_stack_pool_t* pool) {
+    keel_stack_t* stack = keel_stack_acquire(pool);
+    if (!stack) return NULL;
+    keel_exec_rec_t* rec = exec_create(true, fn, arg);
+    if (!rec) {
+        keel_stack_release(pool, stack);
+        return NULL;
+    }
+    rec->pool = pool;
+    rec->stack = stack;
+    keel_stack_prepare(stack, &rec->machine);
+    return rec;
+}
+
+void keel_exec_attach(keel_exec_rec_t* rec, void* owner, const keel_exec_scheduler_ops_t* ops) {
+    rec->owner = owner;
+    rec->scheduler_ops = ops;
+}
+
+keel_coro_t* keel_exec_legacy_coro(keel_exec_rec_t* rec) { return &rec->machine.coro; }
+keel_exec_rec_t* keel_exec_from_legacy_coro(keel_coro_t* coro) { return (keel_exec_rec_t*)coro; }
+
+keel_exec_rec_t* keel_exec_create_thread(keel_coro_fn_t fn, void* arg) {
+    return exec_create(false, fn, arg);
+}
+
+void keel_exec_run_thread(keel_exec_rec_t* rec) {
+    keel_exec_rec_t* root = bound_rec;
+    bound_rec = rec;
+    if (rec->machine.coro.fn) rec->machine.coro.fn(rec->machine.coro.arg);
+    bound_rec = root;
+    mark_done(rec);
+}
+
+void keel_exec_dispose(keel_exec_rec_t* rec) {
+    if (rec->coroutine) keel_stack_release(rec->pool, rec->stack);
+    exec_release(rec);
+}
+
+void keel_exec_entry(void) {
+    keel_exec_rec_t* rec = bound_rec;
+    keel_stack_first_entry(&rec->machine);
+    if (rec->machine.coro.fn) rec->machine.coro.fn(rec->machine.coro.arg);
+    rec->machine.coro.finished = true;
+    keel_stack_switch(&rec->machine, rec->scheduler, true);
+    /* Only a pooled Win32 Fiber returns here, on its next lease. */
+}
+
+void keel_carrier_copy_stack_bounds(keel_machine_ctx_t* ctx) {
+    if (bound_rec && bound_rec->coroutine) {
+        ctx->stack_bottom = bound_rec->machine.stack_bottom;
+        ctx->stack_bytes = bound_rec->machine.stack_bytes;
+    }
+}
+
+bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
+    keel_os_mutex_lock(&rec->gate);
+    if (rec->phase != KEEL_CARRIER_READY) abort();
+    rec->phase = KEEL_CARRIER_RUNNING;
+    rec->scheduler = scheduler;
+    keel_os_mutex_unlock(&rec->gate);
+
+    keel_exec_rec_t* root = bound_rec;
+    bound_rec = rec;
+    keel_stack_switch(scheduler, &rec->machine, false);
+    bound_rec = root;
+    if (rec->observer) rec->observer(rec->observer_arg, KEEL_SWITCH_AFTER_RETURN);
+
+    if (rec->machine.coro.finished) {
+        mark_done(rec);
+        return true;
+    }
+
+    keel_os_mutex_lock(&rec->gate);
+    bool ready = true;
+    if (rec->phase == KEEL_CARRIER_PARKING && !rec->pending_wake) {
+        if (!rec->deadline_ns || keel_monotonic_now_ns() < rec->deadline_ns) {
+            rec->phase = KEEL_CARRIER_PARKED;
+            ready = false;
+            if (rec->deadline_ns) {
+                rec->scheduler_ops->deadline_add(rec->owner, rec->episode, rec->deadline_ns);
+            }
+        }
+    }
+    if (ready) rec->phase = KEEL_CARRIER_READY;
+    keel_os_mutex_unlock(&rec->gate);
+    if (ready) rec->scheduler_ops->ready(rec->owner, rec);
+    return false;
+}
+
+void keel_carrier_yield(void) {
+    keel_exec_rec_t* rec = bound_rec;
+    if (!rec || !rec->coroutine) return;
+    keel_os_mutex_lock(&rec->gate);
+    bool running = rec->phase == KEEL_CARRIER_RUNNING;
+    keel_os_mutex_unlock(&rec->gate);
+    if (running) keel_stack_switch(&rec->machine, rec->scheduler, false);
+}
+
+void keel_carrier_set_switch_observer(keel_switch_observer_t observer, void* arg) {
+    keel_exec_rec_t* rec = keel_current_carrier().carrier;
+    rec->observer = observer;
+    rec->observer_arg = arg;
+}
+
+keel_carrier_phase_t keel_carrier_waker_phase(keel_carrier_waker_t waker) {
+    if (waker.ops != &episode_ops) return KEEL_CARRIER_DONE;
+    keel_exec_rec_t* rec = waker.target->carrier;
+    keel_os_mutex_lock(&rec->gate);
+    keel_carrier_phase_t phase = episode_matches(rec, waker.target) ? rec->phase : KEEL_CARRIER_DONE;
+    keel_os_mutex_unlock(&rec->gate);
+    return phase;
+}

@@ -98,6 +98,8 @@ add_library(keel_rt STATIC
     src/runtime/rt_mem.c
     src/runtime/rt_types.c
     src/runtime/rt_coro.c
+    src/runtime/rt_carrier.c
+    src/runtime/rt_stack.c
     src/runtime/rt_sync.c
     src/runtime/rt_io.c
     src/runtime/rt_fs.c
@@ -309,6 +311,8 @@ function(keel_add_runtime_test module)
     add_test(NAME ${target} COMMAND ${target})
 endfunction()
 
+keel_add_runtime_test(carrier_sched)
+set_tests_properties(keelc_rt_carrier_sched_tests PROPERTIES TIMEOUT 90)
 keel_add_runtime_test(sync)
 keel_add_runtime_test(io_fs)
 keel_add_runtime_test(core_mem)

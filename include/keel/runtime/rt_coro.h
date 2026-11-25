@@ -112,6 +112,32 @@ typedef struct {
 
 keel_task_stats_t keel_task_mgr_stats(const keel_task_mgr_t* mgr);
 
+/* The legacy rt_sync.h waker has a separate callback-based representation.
+ * A carrier waker owns a reference to one wait episode. Retain before copying
+ * it to another owner. Disarm on the waiting execution, then release the
+ * caller's reference. Foreign owners may wake and release it even after exit. */
+typedef struct keel_wake_target keel_wake_target_t;
+typedef struct keel_carrier_wake_ops keel_wake_ops_t;
+typedef struct {
+    keel_wake_target_t* target;
+    const keel_wake_ops_t* ops;
+} keel_carrier_waker_t;
+
+keel_carrier_waker_t keel_coro_arm_waker(void);
+bool keel_coro_park_with_waker(keel_carrier_waker_t waker, uint64_t deadline_ns);
+void keel_coro_disarm_waker(keel_carrier_waker_t waker);
+void keel_waker_retain(keel_carrier_waker_t waker);
+void keel_waker_release(keel_carrier_waker_t waker);
+void keel_waker_wake(keel_carrier_waker_t waker);
+
+typedef struct {
+    uint64_t total_allocated;   /* Cumulative mappings or Fiber handles created. */
+    uint64_t pool_reused;
+    size_t live_stacks;        /* Checked out by active tasks, including parked tasks. */
+    size_t cached_stacks;
+} keel_stack_stats_t;
+
+
 // Atomic[i64] with explicit memory ordering
 typedef enum {
     KEEL_MEM_RELAXED = 0,

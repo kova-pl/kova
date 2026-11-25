@@ -1,0 +1,238 @@
+#pragma once
+
+/* Private C11 contract shared by the runtime modules. Keep platform and
+ * scheduler representations out of the compiler-facing ABI. */
+#include "keel/runtime/rt_coro.h"
+#include "keel/runtime/rt_core.h"
+#include "keel/runtime/rt_mem.h"
+
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(_WIN32)
+typedef CRITICAL_SECTION keel_os_mutex_t;
+typedef CONDITION_VARIABLE keel_os_cond_t;
+typedef HANDLE keel_os_thread_t;
+typedef DWORD keel_os_thread_id_t;
+#define KEEL_THREAD_LOCAL __declspec(thread)
+#else
+typedef pthread_mutex_t keel_os_mutex_t;
+typedef pthread_cond_t keel_os_cond_t;
+typedef pthread_t keel_os_thread_t;
+typedef pthread_t keel_os_thread_id_t;
+#if defined(__cplusplus)
+#define KEEL_THREAD_LOCAL thread_local
+#else
+#define KEEL_THREAD_LOCAL _Thread_local
+#endif
+#endif
+
+typedef void (*keel_os_thread_fn_t)(void* arg);
+bool keel_os_mutex_init(keel_os_mutex_t* mutex);
+void keel_os_mutex_destroy(keel_os_mutex_t* mutex);
+void keel_os_mutex_lock(keel_os_mutex_t* mutex);
+void keel_os_mutex_unlock(keel_os_mutex_t* mutex);
+bool keel_os_cond_init(keel_os_cond_t* cond);
+void keel_os_cond_destroy(keel_os_cond_t* cond);
+void keel_os_cond_signal(keel_os_cond_t* cond);
+void keel_os_cond_broadcast(keel_os_cond_t* cond);
+/* Absolute monotonic deadline, with zero meaning indefinite. As with any
+ * condition variable, callers must recheck their predicate under mutex.
+ * Returns false on timeout, with the mutex held in either case. */
+bool keel_os_cond_wait(keel_os_cond_t* cond, keel_os_mutex_t* mutex, uint64_t deadline_ns);
+bool keel_os_thread_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg);
+void keel_os_thread_join(keel_os_thread_t thread);
+void keel_os_thread_detach(keel_os_thread_t thread);
+keel_os_thread_id_t keel_os_thread_id(void);
+bool keel_os_thread_is_current(keel_os_thread_id_t thread);
+uint64_t keel_monotonic_now_ns(void);
+
+typedef struct keel_exec_rec keel_exec_rec_t;
+struct keel_cancel_state;
+
+typedef struct keel_context_frame {
+    int shared_write_lock_depth;
+    keel_domain_t* domain;
+    keel_chunk_mgr_t* mem_mgr;
+    struct keel_cancel_state* cancel_state;
+    uint64_t deadline_ns;
+} keel_context_frame_t;
+
+typedef enum {
+    KEEL_CARRIER_READY,
+    KEEL_CARRIER_RUNNING,
+    KEEL_CARRIER_PARKING,
+    KEEL_CARRIER_PARKED,
+    KEEL_CARRIER_DONE,
+} keel_carrier_phase_t;
+
+typedef struct keel_carrier_hooks {
+    keel_carrier_waker_t (*arm)(keel_exec_rec_t* carrier);
+    bool (*park)(keel_exec_rec_t* carrier, keel_carrier_waker_t waker, uint64_t deadline_ns);
+    void (*disarm)(keel_exec_rec_t* carrier, keel_carrier_waker_t waker);
+    keel_context_frame_t** (*current_frame_slot)(keel_exec_rec_t* carrier);
+    bool is_coro;
+} keel_carrier_hooks_t;
+
+typedef struct {
+    keel_exec_rec_t* carrier;
+    const keel_carrier_hooks_t* hooks;
+} keel_current_carrier_t;
+
+struct keel_carrier_wake_ops {
+    void (*retain)(keel_wake_target_t* target);
+    void (*release)(keel_wake_target_t* target);
+    void (*wake)(keel_wake_target_t* target);
+};
+
+/* Borrowed for the current execution only. The frame slot travels with the
+ * execution record. A frame and its referenced objects must outlive its use. */
+keel_current_carrier_t keel_current_carrier(void);
+keel_context_frame_t** keel_current_frame_slot(void);
+keel_context_frame_t* keel_current_frame(void);
+
+/* Legacy rt_sync.h owns the unprefixed node/queue names and layouts.
+ * Resource predicates and membership share the resource lock. Acquire it
+ * before an op gate, order two distinct op gates by address, and reject a
+ * two-arm rendezvous on the same op. Publish results before unlocking. Retain
+ * a notification under the op gate and fire it after releasing both locks.
+ * Before destroying a stack op, unlink every arm and drain any callbacks
+ * that can still access the op or its nodes. */
+typedef enum {
+    KEEL_WAIT_PENDING = 0,
+    KEEL_WAIT_COMPLETED,
+    KEEL_WAIT_CANCELED,
+    KEEL_WAIT_TIMED_OUT,
+    KEEL_WAIT_CLOSED,
+} keel_wait_outcome_t;
+
+#define KEEL_WAIT_NO_ARM SIZE_MAX
+
+typedef struct {
+    keel_os_mutex_t gate;
+    keel_wait_outcome_t outcome;
+    size_t winning_arm;
+    uintptr_t result;
+    keel_carrier_waker_t waker;
+} keel_wait_op_t;
+
+typedef struct keel_carrier_wait_queue keel_carrier_wait_queue_t;
+typedef struct keel_carrier_wait_node {
+    struct keel_carrier_wait_node* prev;
+    struct keel_carrier_wait_node* next;
+    keel_carrier_wait_queue_t* queue;
+    keel_wait_op_t* op;
+    size_t arm_index;
+} keel_carrier_wait_node_t;
+
+struct keel_carrier_wait_queue {
+    keel_carrier_wait_node_t* head;
+    keel_carrier_wait_node_t* tail;
+    size_t count;
+};
+
+bool keel_wait_op_init(keel_wait_op_t* op);
+void keel_wait_op_destroy(keel_wait_op_t* op);
+keel_wait_outcome_t keel_wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns);
+/* Called with op->gate held. On success the caller owns the returned
+ * notification and must wake and release it after dropping its locks. */
+keel_carrier_waker_t keel_wait_op_claim_locked(keel_wait_op_t* op, keel_wait_outcome_t outcome,
+                                               size_t arm_index, uintptr_t result);
+bool keel_wait_op_try_complete(keel_wait_op_t* op, keel_wait_outcome_t outcome,
+                               size_t arm_index, uintptr_t result);
+void keel_carrier_wait_queue_init(keel_carrier_wait_queue_t* queue);
+void keel_carrier_wait_queue_push(keel_carrier_wait_queue_t* queue, keel_carrier_wait_node_t* node);
+bool keel_carrier_wait_queue_remove(keel_carrier_wait_queue_t* queue, keel_carrier_wait_node_t* node);
+
+/* Engine-private stack leases. The pool can be destroyed after all live
+ * leases have returned. A null pool requests an uncached lease. */
+typedef struct keel_stack keel_stack_t;
+typedef struct {
+    keel_os_mutex_t gate;
+    keel_stack_t* head;
+    size_t cached;
+    size_t capacity;
+    size_t reclaim_watermark;
+    keel_stack_stats_t stats;
+} keel_stack_pool_t;
+
+typedef struct {
+    keel_coro_t coro;
+    void* sanitizer_fake_stack;
+    void* stack_bottom;
+    size_t stack_bytes;
+    uint64_t fp_control;
+    uint32_t fp_status;
+} keel_machine_ctx_t;
+
+bool keel_stack_pool_init(keel_stack_pool_t* pool, size_t capacity, size_t reclaim_watermark);
+void keel_stack_pool_destroy(keel_stack_pool_t* pool);
+keel_stack_stats_t keel_stack_pool_stats(keel_stack_pool_t* pool);
+keel_stack_t* keel_stack_acquire(keel_stack_pool_t* pool);
+void keel_stack_release(keel_stack_pool_t* pool, keel_stack_t* stack);
+void keel_stack_prepare(keel_stack_t* stack, keel_machine_ctx_t* ctx);
+bool keel_stack_enter_thread(keel_machine_ctx_t* ctx, bool* converted);
+void keel_stack_leave_thread(bool converted);
+void keel_stack_switch(keel_machine_ctx_t* from, keel_machine_ctx_t* to, bool exiting);
+void keel_stack_first_entry(keel_machine_ctx_t* ctx);
+void keel_carrier_copy_stack_bounds(keel_machine_ctx_t* ctx);
+void keel_exec_entry(void);
+void keel_carrier_yield(void);
+
+/* Engine-private timer queue. The caller serializes queue access. A popped
+ * target carries the queue's reference until keel_deadline_deliver(). The
+ * scheduler never holds its gate while delivering the expired notification. */
+typedef struct {
+    keel_wake_target_t* head;
+} keel_deadline_queue_t;
+
+void keel_deadline_insert(keel_deadline_queue_t* queue, keel_wake_target_t* target, uint64_t deadline_ns);
+void keel_deadline_remove(keel_deadline_queue_t* queue, keel_wake_target_t* target);
+uint64_t keel_deadline_next(const keel_deadline_queue_t* queue);
+keel_wake_target_t* keel_deadline_pop(keel_deadline_queue_t* queue, uint64_t now_ns);
+void keel_deadline_deliver(keel_wake_target_t* target);
+
+typedef struct {
+    /* Only called once per READY transition, after releasing the carrier
+     * gate. Publish before notifying workers. May run on a foreign thread. */
+    void (*ready)(void* owner, keel_exec_rec_t* rec);
+    /* Called with the carrier gate held. Scheduler gate must never nest
+     * outside the carrier gate. */
+    void (*deadline_add)(void* owner, keel_wake_target_t* target, uint64_t deadline_ns);
+    void (*deadline_remove)(void* owner, keel_wake_target_t* target);
+} keel_exec_scheduler_ops_t;
+
+keel_exec_rec_t* keel_exec_create(keel_coro_fn_t fn, void* arg, keel_stack_pool_t* pool);
+void keel_exec_attach(keel_exec_rec_t* rec, void* owner, const keel_exec_scheduler_ops_t* ops);
+keel_coro_t* keel_exec_legacy_coro(keel_exec_rec_t* rec);
+keel_exec_rec_t* keel_exec_from_legacy_coro(keel_coro_t* coro);
+/* Returns true when the task has terminated, granting permission to dispose.
+ * On a nonterminal return another worker may already have acquired the stack. */
+bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler);
+keel_exec_rec_t* keel_exec_create_thread(keel_coro_fn_t fn, void* arg);
+void keel_exec_run_thread(keel_exec_rec_t* rec);
+void keel_exec_dispose(keel_exec_rec_t* rec);
+
+/* Dispatch observations for deterministic race tests. Callbacks run with no
+ * carrier locks held. AFTER_RETURN runs on the scheduler with its frame bound.
+ * Only a running task may install or clear its own observer. */
+typedef enum {
+    KEEL_SWITCH_BEFORE_PARK,
+    KEEL_SWITCH_AFTER_RETURN,
+} keel_switch_stage_t;
+
+typedef void (*keel_switch_observer_t)(void* arg, keel_switch_stage_t stage);
+void keel_carrier_set_switch_observer(keel_switch_observer_t observer, void* arg);
+keel_carrier_phase_t keel_carrier_waker_phase(keel_carrier_waker_t waker);
+
+#ifdef __cplusplus
+}
+#endif
