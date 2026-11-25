@@ -1,0 +1,738 @@
+//! Binary codecs and bounded parsers for line-oriented formats.
+
+package std.encoding
+
+import std.json
+
+pub enum EncodingErr {
+    InvalidLength,
+    InvalidCharacter,
+    InvalidPadding,
+    Overflow,
+    InvalidCsv,
+    LimitExceeded,
+}
+
+// The bootstrap String ABI is NUL-terminated. ByteString stores arbitrary
+// bytes in immutable, managed blocks, including embedded NULs.
+struct ByteBlock {
+    word: u64,
+    next: Option[ref ByteBlock],
+}
+
+pub struct ByteString {
+    head: Option[ref ByteBlock],
+    size: i64,
+}
+
+pub struct ByteReader {
+    block: Option[ref ByteBlock],
+    left: i64,
+    slot: i64,
+}
+
+impl ByteReader {
+    pub fn remaining(self) -> i64 {
+        return self.left
+    }
+
+    pub fn byte(self) -> Option[u8] {
+        return match self.block {
+            Some(block) => Some((block.word >> ((self.slot * 8) as u64)) as u8),
+            None => None,
+        }
+    }
+
+    pub fn advance(self) -> ByteReader {
+        if self.left <= 1 {
+            return ByteReader { block: None, left: 0, slot: 0 }
+        }
+        if self.slot == 7 {
+            let next = match self.block { Some(block) => block.next, None => None, }
+            return ByteReader { block: next, left: self.left - 1, slot: 0 }
+        }
+        return ByteReader { block: self.block, left: self.left - 1, slot: self.slot + 1 }
+    }
+}
+
+struct ByteBuilder {
+    reversed: Option[ref ByteBlock],
+    pending: u64,
+    size: i64,
+}
+
+impl ByteBuilder {
+    fn create() -> ByteBuilder {
+        return ByteBuilder { reversed: None, pending: 0, size: 0 }
+    }
+
+    fn push(self, byte: u8) -> ByteBuilder {
+        let slot = self.size % 8
+        let word = self.pending | ((byte as u64) << ((slot * 8) as u64))
+        if slot == 7 {
+            return ByteBuilder {
+                reversed: Some(new ByteBlock { word: word, next: self.reversed }),
+                pending: 0, size: self.size + 1,
+            }
+        }
+        return ByteBuilder { reversed: self.reversed, pending: word, size: self.size + 1 }
+    }
+
+    fn finish(self) -> ByteString {
+        let mut head: Option[ref ByteBlock] = None
+        if self.size % 8 != 0 {
+            head = Some(new ByteBlock { word: self.pending, next: None })
+        }
+        let mut cursor = self.reversed
+        while true {
+            match cursor {
+                Some(block) => {
+                    head = Some(new ByteBlock { word: block.word, next: head })
+                    cursor = block.next
+                },
+                None => { return ByteString { head: head, size: self.size } },
+            }
+        }
+        return ByteString { head: head, size: self.size }
+    }
+}
+
+fn encoding_byte(s: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(s, index) }
+}
+
+fn encoding_snapshot(buffer: i64) -> String {
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+impl ByteString {
+    pub fn from_str(s: String) -> ByteString {
+        let len = unsafe { keel_str_byte_len(s) }
+        let mut builder = ByteBuilder.create()
+        let mut i = 0
+        while i < len {
+            builder = builder.push(encoding_byte(s, i) as u8)
+            i += 1
+        }
+        return builder.finish()
+    }
+
+    pub fn len(self) -> i64 {
+        return self.size
+    }
+
+    pub fn reader(self) -> ByteReader {
+        return ByteReader { block: self.head, left: self.size, slot: 0 }
+    }
+
+    pub fn at(self, index: i64) -> Option[u8] {
+        if index < 0 || index >= self.size {
+            return None
+        }
+        let mut block = self.head
+        let mut offset = index
+        while offset >= 8 {
+            block = match block { Some(node) => node.next, None => None, }
+            offset -= 8
+        }
+        return match block {
+            Some(node) => Some((node.word >> ((offset * 8) as u64)) as u8),
+            None => None,
+        }
+    }
+
+    // Convert NUL-free UTF-8 to String. Binary payloads remain in ByteString.
+    pub fn as_text(self) -> Option[String] {
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        let mut cursor = self.reader()
+        let mut continuation = 0
+        let mut low = 128
+        let mut high = 191
+        while cursor.remaining() > 0 {
+            let ch = (cursor.byte() orelse 0) as i64
+            cursor = cursor.advance()
+            if continuation > 0 {
+                if ch < low || ch > high {
+                    return None
+                }
+                continuation -= 1
+                low = 128
+                high = 191
+            } else if ch == 0 {
+                return None
+            } else if ch >= 194 && ch <= 223 {
+                continuation = 1
+            } else if ch >= 224 && ch <= 239 {
+                continuation = 2
+                low = if ch == 224 { 160 } else { 128 }
+                high = if ch == 237 { 159 } else { 191 }
+            } else if ch >= 240 && ch <= 244 {
+                continuation = 3
+                low = if ch == 240 { 144 } else { 128 }
+                high = if ch == 244 { 143 } else { 191 }
+            } else if ch >= 128 {
+                return None
+            }
+            unsafe { keel_buf_push_byte(buffer, ch) }
+        }
+        if continuation != 0 {
+            return None
+        }
+        return Some(encoding_snapshot(buffer))
+    }
+}
+
+fn endian_encode(value: u64, width: i64, little: bool) -> ByteString {
+    let mut builder = ByteBuilder.create()
+    let mut i = 0
+    while i < width {
+        let slot = if little { i } else { width - i - 1 }
+        builder = builder.push((value >> ((slot * 8) as u64)) as u8)
+        i += 1
+    }
+    return builder.finish()
+}
+
+fn endian_decode(input: ByteString, width: i64, little: bool) -> Result[u64, EncodingErr] {
+    if input.len() != width {
+        return Err(EncodingErr.InvalidLength)
+    }
+    let mut cursor = input.reader()
+    let mut output: u64 = 0
+    let mut i = 0
+    while i < width {
+        let slot = if little { i } else { width - i - 1 }
+        output |= ((cursor.byte() orelse 0) as u64) << ((slot * 8) as u64)
+        cursor = cursor.advance()
+        i += 1
+    }
+    return Ok(output)
+}
+
+pub fn u16_encode_be(value: u16) -> ByteString { return endian_encode(value as u64, 2, false) }
+pub fn u16_encode_le(value: u16) -> ByteString { return endian_encode(value as u64, 2, true) }
+pub fn u32_encode_be(value: u32) -> ByteString { return endian_encode(value as u64, 4, false) }
+pub fn u32_encode_le(value: u32) -> ByteString { return endian_encode(value as u64, 4, true) }
+pub fn u64_encode_be(value: u64) -> ByteString { return endian_encode(value, 8, false) }
+pub fn u64_encode_le(value: u64) -> ByteString { return endian_encode(value, 8, true) }
+
+pub fn u16_decode_be(input: ByteString) -> Result[u16, EncodingErr] {
+    return Ok((try endian_decode(input, 2, false)) as u16)
+}
+pub fn u16_decode_le(input: ByteString) -> Result[u16, EncodingErr] {
+    return Ok((try endian_decode(input, 2, true)) as u16)
+}
+pub fn u32_decode_be(input: ByteString) -> Result[u32, EncodingErr] {
+    return Ok((try endian_decode(input, 4, false)) as u32)
+}
+pub fn u32_decode_le(input: ByteString) -> Result[u32, EncodingErr] {
+    return Ok((try endian_decode(input, 4, true)) as u32)
+}
+pub fn u64_decode_be(input: ByteString) -> Result[u64, EncodingErr] {
+    return endian_decode(input, 8, false)
+}
+pub fn u64_decode_le(input: ByteString) -> Result[u64, EncodingErr] {
+    return endian_decode(input, 8, true)
+}
+
+pub fn zigzag_encode(value: i64) -> u64 {
+    return ((value as u64) << 1) ^ ((value >> 63) as u64)
+}
+
+pub fn zigzag_decode(value: u64) -> i64 {
+    let half = (value >> 1) as i64
+    return if (value & 1) == 0 { half } else { ~half }
+}
+
+pub fn varint_encode_u64(mut value: u64) -> ByteString {
+    let mut builder = ByteBuilder.create()
+    while value >= 128 {
+        builder = builder.push(((value & 127) | 128) as u8)
+        value >>= 7
+    }
+    return builder.push(value as u8).finish()
+}
+
+// Decode exactly one canonical unsigned LEB128 value. Reject an unfinished
+// value, trailing bytes, redundant high groups, and overflow.
+pub fn varint_decode_u64(input: ByteString) -> Result[u64, EncodingErr] {
+    let mut cursor = input.reader()
+    let mut value: u64 = 0
+    let mut group = 0
+    while cursor.remaining() > 0 {
+        let ch = (cursor.byte() orelse 0) as u64
+        cursor = cursor.advance()
+        if group == 9 && ch > 1 {
+            return Err(EncodingErr.Overflow)
+        }
+        value |= (ch & 127) << ((group * 7) as u64)
+        if ch < 128 {
+            if cursor.remaining() != 0 || (group != 0 && ch == 0) {
+                return Err(EncodingErr.InvalidLength)
+            }
+            return Ok(value)
+        }
+        group += 1
+    }
+    return Err(EncodingErr.InvalidLength)
+}
+
+pub fn varint_encode_i64(value: i64) -> ByteString {
+    return varint_encode_u64(zigzag_encode(value))
+}
+
+pub fn varint_decode_i64(input: ByteString) -> Result[i64, EncodingErr] {
+    return Ok(zigzag_decode(try varint_decode_u64(input)))
+}
+
+pub fn crc32_str(s: String) -> u64 {
+    let len = unsafe { keel_str_byte_len(s) }
+    let mut crc: u32 = 0xffffffff
+    let mut i = 0
+    while i < len {
+        crc ^= encoding_byte(s, i) as u32
+        let mut bit = 0
+        while bit < 8 {
+            let low = crc & 1
+            crc >>= 1
+            if low == 1 {
+                crc ^= 0xedb88320
+            }
+            bit += 1
+        }
+        i += 1
+    }
+    return (~crc) as u64
+}
+
+fn hex_digit(value: i64) -> i64 {
+    return if value < 10 { 48 + value } else { 87 + value }
+}
+
+fn hex_value(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 {
+        return ch - 48
+    }
+    let lower = ch | 32
+    return if lower >= 97 && lower <= 102 { lower - 87 } else { -1 }
+}
+
+pub fn hex_encode(s: String) -> String {
+    return hex_encode_bytes(ByteString.from_str(s))
+}
+
+pub fn hex_encode_bytes(input: ByteString) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut cursor = input.reader()
+    while cursor.remaining() > 0 {
+        let ch = (cursor.byte() orelse 0) as i64
+        unsafe {
+            keel_buf_push_byte(buffer, hex_digit(ch >> 4))
+            keel_buf_push_byte(buffer, hex_digit(ch & 15))
+        }
+        cursor = cursor.advance()
+    }
+    return encoding_snapshot(buffer)
+}
+
+pub fn hex_decode(s: String) -> Result[ByteString, EncodingErr] {
+    let len = unsafe { keel_str_byte_len(s) }
+    if len % 2 != 0 {
+        return Err(EncodingErr.InvalidLength)
+    }
+    let mut builder = ByteBuilder.create()
+    let mut i = 0
+    while i < len {
+        let high = hex_value(encoding_byte(s, i))
+        let low = hex_value(encoding_byte(s, i + 1))
+        if high < 0 || low < 0 {
+            return Err(EncodingErr.InvalidCharacter)
+        }
+        builder = builder.push(((high << 4) | low) as u8)
+        i += 2
+    }
+    return Ok(builder.finish())
+}
+
+fn base64_digit(value: i64) -> i64 {
+    return encoding_byte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", value)
+}
+
+fn base64_value(ch: i64) -> i64 {
+    if ch >= 65 && ch <= 90 {
+        return ch - 65
+    }
+    if ch >= 97 && ch <= 122 {
+        return ch - 71
+    }
+    if ch >= 48 && ch <= 57 {
+        return ch + 4
+    }
+    return match ch { 43 => 62, 47 => 63, _ => -1, }
+}
+
+pub fn base64_encode(s: String) -> String {
+    return base64_encode_bytes(ByteString.from_str(s))
+}
+
+pub fn base64_encode_bytes(input: ByteString) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut cursor = input.reader()
+    while cursor.remaining() > 0 {
+        let len = cursor.remaining()
+        let a = (cursor.byte() orelse 0) as i64
+        cursor = cursor.advance()
+        let b = (cursor.byte() orelse 0) as i64
+        cursor = cursor.advance()
+        let c = (cursor.byte() orelse 0) as i64
+        cursor = cursor.advance()
+        unsafe {
+            keel_buf_push_byte(buffer, base64_digit(a >> 2))
+            keel_buf_push_byte(buffer, base64_digit(((a & 3) << 4) | (b >> 4)))
+            keel_buf_push_byte(buffer, if len >= 2 { base64_digit(((b & 15) << 2) | (c >> 6)) } else { 61 })
+            keel_buf_push_byte(buffer, if len >= 3 { base64_digit(c & 63) } else { 61 })
+        }
+    }
+    return encoding_snapshot(buffer)
+}
+
+// RFC 4648 standard alphabet with required padding and zero pad bits.
+pub fn base64_decode(s: String) -> Result[ByteString, EncodingErr] {
+    let len = unsafe { keel_str_byte_len(s) }
+    if len % 4 != 0 {
+        return Err(EncodingErr.InvalidLength)
+    }
+    let mut builder = ByteBuilder.create()
+    let mut i = 0
+    while i < len {
+        let a = base64_value(encoding_byte(s, i))
+        let b = base64_value(encoding_byte(s, i + 1))
+        let third = encoding_byte(s, i + 2)
+        let fourth = encoding_byte(s, i + 3)
+        if a < 0 || b < 0 {
+            return Err(EncodingErr.InvalidCharacter)
+        }
+        builder = builder.push(((a << 2) | (b >> 4)) as u8)
+        if third == 61 {
+            if fourth != 61 || i + 4 != len || (b & 15) != 0 {
+                return Err(EncodingErr.InvalidPadding)
+            }
+            break
+        }
+        let c = base64_value(third)
+        if c < 0 {
+            return Err(EncodingErr.InvalidCharacter)
+        }
+        builder = builder.push(((b << 4) | (c >> 2)) as u8)
+        if fourth == 61 {
+            if i + 4 != len || (c & 3) != 0 {
+                return Err(EncodingErr.InvalidPadding)
+            }
+            break
+        }
+        let d = base64_value(fourth)
+        if d < 0 {
+            return Err(EncodingErr.InvalidCharacter)
+        }
+        builder = builder.push(((c << 6) | d) as u8)
+        i += 4
+    }
+    return Ok(builder.finish())
+}
+
+struct CsvField {
+    value: String,
+    previous: Option[ref CsvField],
+}
+
+pub struct CsvRow {
+    last: Option[ref CsvField],
+    count: i64,
+}
+
+impl CsvRow {
+    pub fn len(self) -> i64 { return self.count }
+
+    pub fn field(self, index: i64) -> Option[String] {
+        if index < 0 || index >= self.count {
+            return None
+        }
+        let mut distance = self.count - 1 - index
+        let mut cursor = self.last
+        while true {
+            match cursor {
+                Some(field) => {
+                    if distance == 0 {
+                        return Some(field.value)
+                    }
+                    distance -= 1
+                    cursor = field.previous
+                },
+                None => { return None },
+            }
+        }
+        return None
+    }
+}
+
+struct CsvToken {
+    value: String,
+    end: i64,
+}
+
+fn csv_quoted(line: String, mut i: i64, end: i64) -> Result[CsvToken, EncodingErr] {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    while i < end {
+        let ch = encoding_byte(line, i)
+        i += 1
+        if ch == 34 {
+            if i == end || encoding_byte(line, i) != 34 {
+                return Ok(CsvToken { value: encoding_snapshot(buffer), end: i })
+            }
+            i += 1
+        }
+        unsafe { keel_buf_push_byte(buffer, ch) }
+    }
+    return Err(EncodingErr.InvalidCsv)
+}
+
+fn csv_unquoted(line: String, start: i64, end: i64) -> Result[CsvToken, EncodingErr] {
+    let mut i = start
+    while i < end {
+        let ch = encoding_byte(line, i)
+        if ch == 44 {
+            break
+        }
+        if ch == 34 || ch == 13 || ch == 10 {
+            return Err(EncodingErr.InvalidCsv)
+        }
+        i += 1
+    }
+    return Ok(CsvToken { value: unsafe { keel_str_slice_cstr(line, start, i) }, end: i })
+}
+
+// Parse one record, optionally terminated by LF or CRLF. Limit the input
+// to 64 KiB and 1024 fields.
+pub fn csv_parse_line(line: String) -> Result[CsvRow, EncodingErr] {
+    let mut end = unsafe { keel_str_byte_len(line) }
+    if end > 65536 {
+        return Err(EncodingErr.LimitExceeded)
+    }
+    if encoding_byte(line, end - 1) == 10 {
+        end -= 1
+        if encoding_byte(line, end - 1) == 13 {
+            end -= 1
+        }
+    }
+    let mut i = 0
+    let mut row = CsvRow { last: None, count: 0 }
+    while true {
+        if row.count == 1024 {
+            return Err(EncodingErr.LimitExceeded)
+        }
+        let field = if i < end && encoding_byte(line, i) == 34 {
+            try csv_quoted(line, i + 1, end)
+        } else {
+            try csv_unquoted(line, i, end)
+        }
+        row = CsvRow {
+            last: Some(new CsvField { value: field.value, previous: row.last }),
+            count: row.count + 1,
+        }
+        if field.end == end {
+            return Ok(row)
+        }
+        if encoding_byte(line, field.end) != 44 {
+            return Err(EncodingErr.InvalidCsv)
+        }
+        i = field.end + 1
+    }
+    return Ok(row)
+}
+
+fn toml_space(ch: i64) -> bool { return ch == 32 || ch == 9 }
+
+fn toml_left(doc: String, mut start: i64, end: i64) -> i64 {
+    while start < end && toml_space(encoding_byte(doc, start)) {
+        start += 1
+    }
+    return start
+}
+
+fn toml_right(doc: String, start: i64, mut end: i64) -> i64 {
+    while end > start && toml_space(encoding_byte(doc, end - 1)) {
+        end -= 1
+    }
+    return end
+}
+
+fn toml_bare_key(ch: i64) -> bool {
+    return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) ||
+        (ch >= 97 && ch <= 122) || ch == 45 || ch == 95
+}
+
+fn toml_name(doc: String, start: i64, end: i64, dotted: bool) -> Option[String] {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut i = start
+    while i < end {
+        let segment_start = i
+        while i < end {
+            let ch = encoding_byte(doc, i)
+            if !toml_bare_key(ch) {
+                break
+            }
+            unsafe { keel_buf_push_byte(buffer, ch) }
+            i += 1
+        }
+        if i == segment_start {
+            return None
+        }
+        i = toml_left(doc, i, end)
+        if i == end {
+            return Some(encoding_snapshot(buffer))
+        }
+        if !dotted || encoding_byte(doc, i) != 46 {
+            return None
+        }
+        unsafe { keel_buf_push_byte(buffer, 46) }
+        i = toml_left(doc, i + 1, end)
+    }
+    return None
+}
+
+fn toml_comment_or_end(doc: String, start: i64, end: i64) -> bool {
+    let next = toml_left(doc, start, end)
+    return next == end || encoding_byte(doc, next) == 35
+}
+
+fn toml_escape(ch: i64) -> i64 {
+    return match ch {
+        34 => 34,
+        92 => 92,
+        98 => 8,
+        116 => 9,
+        110 => 10,
+        102 => 12,
+        114 => 13,
+        _ => -1,
+    }
+}
+
+fn toml_quoted_value(doc: String, mut i: i64, end: i64, quote: i64) -> Option[String] {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    while i < end {
+        let ch = encoding_byte(doc, i)
+        i += 1
+        if ch == quote {
+            if !toml_comment_or_end(doc, i, end) {
+                return None
+            }
+            return Some(encoding_snapshot(buffer))
+        }
+        if quote == 34 && ch == 92 {
+            let decoded = toml_escape(encoding_byte(doc, i))
+            if i == end || decoded < 0 {
+                return None
+            }
+            unsafe { keel_buf_push_byte(buffer, decoded) }
+            i += 1
+        } else {
+            if (ch < 32 && ch != 9) || ch == 127 {
+                return None
+            }
+            unsafe { keel_buf_push_byte(buffer, ch) }
+        }
+    }
+    return None
+}
+
+fn toml_scalar(doc: String, start: i64, end: i64) -> Option[String] {
+    let quote = encoding_byte(doc, start)
+    if quote == 34 || quote == 39 {
+        return toml_quoted_value(doc, start + 1, end, quote)
+    }
+    let mut i = start
+    while i < end {
+        let ch = encoding_byte(doc, i)
+        if ch == 35 {
+            break
+        }
+        if ch == 34 || ch == 39 || ch == 91 || ch == 93 || ch == 123 || ch == 125 ||
+            ch == 44 || ch == 61 || (ch < 32 && ch != 9) || ch == 127 {
+            return None
+        }
+        i += 1
+    }
+    let value_end = toml_right(doc, start, i)
+    if value_end == start {
+        return None
+    }
+    return Some(unsafe { keel_str_slice_cstr(doc, start, value_end) })
+}
+
+// Look up a scalar in a 64 KiB document with bare keys and bare dotted
+// table names. Use an empty section for root keys. Single-line quoted
+// strings are unquoted, and bare scalars are returned as text. A malformed
+// or unsupported line, or a duplicate match, returns None.
+pub fn toml_get(doc: String, section: String, key: String) -> Option[String] {
+    let len = unsafe { keel_str_byte_len(doc) }
+    if len > 65536 {
+        return None
+    }
+    let mut result: Option[String] = None
+    let mut table = ""
+    let mut line = 0
+    while line < len {
+        let mut end = line
+        while end < len && encoding_byte(doc, end) != 10 {
+            end += 1
+        }
+        let start = toml_left(doc, line, end)
+        line = end + 1
+        if end > start && encoding_byte(doc, end - 1) == 13 && end < len {
+            end -= 1
+        }
+        let first = encoding_byte(doc, start)
+        if start >= end || first == 35 {
+            continue
+        }
+        if first == 91 {
+            let mut close = start + 1
+            while close < end && encoding_byte(doc, close) != 93 {
+                close += 1
+            }
+            if close == end || !toml_comment_or_end(doc, close + 1, end) {
+                return None
+            }
+            let name_start = toml_left(doc, start + 1, close)
+            table = toml_name(doc, name_start, close, true) orelse { return None }
+        } else {
+            let mut equals = start
+            while equals < end && encoding_byte(doc, equals) != 61 {
+                equals += 1
+            }
+            if equals == end {
+                return None
+            }
+            let name = toml_name(doc, start, equals, false) orelse { return None }
+            let value_start = toml_left(doc, equals + 1, end)
+            if value_start == end {
+                return None
+            }
+            let value = toml_scalar(doc, value_start, end) orelse { return None }
+            if table == section && name == key {
+                match result {
+                    Some(_) => { return None },
+                    None => { result = Some(value) },
+                }
+            }
+        }
+    }
+    return result
+}
