@@ -74,6 +74,36 @@ uint64_t builtin_context_id(std::string_view name) {
 
 }  // namespace
 
+void Checker::apply_policy(LintPolicy& policy, const std::vector<Annotation>& annotations) {
+    for (const auto& annotation : annotations) {
+        if (annotation.name != "allow" && annotation.name != "deny" && annotation.name != "forbid") continue;
+        const auto rule = policy_rule(ast_, annotation);
+        if (rule != "must_use" && rule != "deprecated") continue;
+        auto& level = policy[rule == "must_use" ? static_cast<size_t>(LintRule::MustUse) :
+                                                static_cast<size_t>(LintRule::Deprecated)];
+        if (level == LintLevel::Forbid) continue;
+        if (annotation.name == "forbid") level = LintLevel::Forbid;
+        if (annotation.name == "deny") level = LintLevel::Deny;
+        if (annotation.name == "allow") level = LintLevel::Allow;
+    }
+}
+
+void Checker::lint(LintRule rule, Span span, std::string message) {
+    const auto level = policy_[static_cast<size_t>(rule)];
+    if (level == LintLevel::Warn)
+        diag_.warning(rule == LintRule::MustUse ? "must_use" : "deprecated", span, std::move(message));
+    else if (level != LintLevel::Allow)
+        diag_.error("E0809", span, std::move(message));
+}
+
+void Checker::check_discard(ExprId expr, SemTypeId type, Span span) {
+    const auto* fn = res_.symbols.lookup_fn(res_.call_target(expr, current_mono_fn_));
+    const auto nominal = type_lifecycle_.find(type);
+    const auto reason = fn && fn->lifecycle.must_use ? fn->lifecycle.must_use :
+        nominal != type_lifecycle_.end() ? nominal->second.must_use : std::nullopt;
+    if (reason && type != res_.types.void_type()) lint(LintRule::MustUse, span, "unused value: " + *reason);
+}
+
 void Checker::check_call_effects(uint8_t callee, std::string_view name, Span span) {
     const auto missing = current_effects_ & ~callee;
     if (in_match_guard_ && !(callee & NoSuspend))
@@ -209,6 +239,7 @@ SemTypeId Checker::instantiate_struct(const StructDecl* decl, const std::vector<
     SemTypeId tid = res_.types.add(SemType{StructTypeSem{
         mangled, is_unique, is_view, {}, struct_owners_.at(decl->name), annotated("repr"), decl->name, targs}});
     set_layout(ast_, decl->annotations, std::get<StructTypeSem>(res_.types.get(tid).kind));
+    type_lifecycle_[tid] = lifecycle_annotations(ast_, decl->annotations);
     mono_struct_cache_[mangled] = tid;
     mono_struct_origin_[mangled] = {decl->name, targs};
     res_.symbols.define_type(mangled, tid);
@@ -264,6 +295,7 @@ SemTypeId Checker::instantiate_enum(const EnumDecl& decl, const std::vector<SemT
     en.is_unique = std::ranges::any_of(decl.annotations, [](const auto& a) { return a.name == "unique"; });
     for (const auto& variant : decl.variants) en.variants.push_back({variant.name, {}});
     const auto type = res_.types.add(SemType{std::move(en)});
+    type_lifecycle_[type] = lifecycle_annotations(ast_, decl.annotations);
     mono_enum_cache_[cache_key] = type;
     if (!res_.types.is_symbolic(type)) res_.mono_enums.push_back(type);
 
@@ -347,6 +379,7 @@ std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTyp
     sym.name = mangled;
     sym.defining_pkg = fn_owners_.at(decl);
     sym.effects = effect_mask(decl->annotations);
+    sym.lifecycle = lifecycle_annotations(ast_, decl->annotations);
     for (const auto& p : decl->params) {
         SemTypeId pt = resolve_type(p.type);
         sym.param_names.push_back(p.name);
@@ -407,6 +440,7 @@ std::string Checker::instantiate_generic_impl_method(SemTypeId self_type, const 
                 sym.name = mangled;
                 sym.defining_pkg = fn_owners_.at(mfn);
                 sym.effects = effect_mask(mfn->annotations);
+                sym.lifecycle = lifecycle_annotations(ast_, mfn->annotations);
                 for (const auto& p : mfn->params) {
                     SemTypeId pt = (p.name == "self" && !p.type.valid()) ? self_type : resolve_type(p.type);
                     sym.param_names.push_back(p.name);
@@ -702,7 +736,10 @@ void Checker::specialize_trait_impls(SemTypeId receiver) {
 void Checker::collect_impl(const ImplDecl& declaration, Span span, SemTypeId specialization) {
     const auto saved_subst = active_type_subst_;
     for (auto id : declaration.methods) {
-        if (const auto* method = std::get_if<FnDecl>(&ast_.decls.get(id.index).kind)) fn_owners_[method] = current_pkg_;
+        if (const auto* method = std::get_if<FnDecl>(&ast_.decls.get(id.index).kind)) {
+            fn_owners_[method] = current_pkg_;
+            impl_policies_[method] = &declaration.annotations;
+        }
     }
     if (!declaration.type_params.empty() && !declaration.trait_type.valid()) {
         if (const auto* target = std::get_if<NamedType>(&ast_.types.get(declaration.target_type.index).kind);
@@ -811,6 +848,7 @@ void Checker::collect_impl(const ImplDecl& declaration, Span span, SemTypeId spe
         symbol.is_extern = method->is_extern;
         symbol.from_metadata = method->from_metadata;
         symbol.effects = effect_mask(method->annotations);
+        symbol.lifecycle = lifecycle_annotations(ast_, method->annotations);
         symbol.defining_pkg = current_pkg_;
         symbol.span = node.span;
         for (const auto& param : method->params) {
@@ -997,6 +1035,7 @@ void Checker::collect_decls(const FileAst& file) {
             SemTypeId tid = res_.types.add(SemType{StructTypeSem{
                 s->name, annotated("unique"), annotated("view"), {}, d.package_name, annotated("repr"), {}, {}}});
             set_layout(ast_, s->annotations, std::get<StructTypeSem>(res_.types.get(tid).kind));
+            type_lifecycle_[tid] = lifecycle_annotations(ast_, s->annotations);
             res_.symbols.define_type(canonical_name(s->name), tid);
             if (!res_.symbols.lookup_type(s->name) || (d.package_name == "std.mem" && s->name == "ArenaMgr")) {
                 res_.symbols.define_type(s->name, tid);
@@ -1020,6 +1059,7 @@ void Checker::collect_decls(const FileAst& file) {
                 es.variants.push_back(EnumVariantSem{v.name, {}});
             }
             SemTypeId tid = res_.types.add(SemType{std::move(es)});
+            type_lifecycle_[tid] = lifecycle_annotations(ast_, e->annotations);
             res_.symbols.define_type(canonical_name(e->name), tid);
             if (!res_.symbols.lookup_type(e->name)) res_.symbols.define_type(e->name, tid);
         } else if (auto* tr = std::get_if<TraitDecl>(&d.kind)) {
@@ -1078,6 +1118,7 @@ void Checker::collect_decls(const FileAst& file) {
             sym.defining_pkg = d.package_name;
             sym.span = d.span;
             sym.effects = effect_mask(fn->annotations);
+            sym.lifecycle = lifecycle_annotations(ast_, fn->annotations);
             for (const auto& p : fn->params) {
                 sym.param_names.push_back(p.name);
                 sym.param_moves.push_back(p.is_move || p.is_own);
@@ -1160,6 +1201,10 @@ void Checker::collect_decls(const FileAst& file) {
 
 SemaResult Checker::check(const FileAst& file) {
     register_builtins();
+    for (const auto& [package, annotations] : file.module_annotations)
+        apply_policy(package_policies_[package], annotations);
+    if (file.module_annotations.empty() && !file.package_annotations.empty())
+        apply_policy(package_policies_[join_path(file.package_path)], file.package_annotations);
     for (size_t i = 0; i < external_impls_.size(); ++i) {
         const auto& head = external_impls_[i];
         for (size_t j = 0; j < i; ++j) {
@@ -1233,6 +1278,12 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
         std::move(current_mono_fn_), std::move(current_pkg_)};
     const auto saved_cleanups = std::exchange(pending_cleanups_, 0);
     const auto saved_guard = std::exchange(in_match_guard_, false);
+    const auto saved_template = std::exchange(in_template_, false);
+    const auto saved_policy = policy_;
+    policy_ = package_policies_[sym ? sym->defining_pkg : current_pkg_];
+    if (const auto outer = impl_policies_.find(&fn); outer != impl_policies_.end())
+        apply_policy(policy_, *outer->second);
+    apply_policy(policy_, fn.annotations);
     current_fn_ret_ = sym ? sym->ret_type : res_.types.void_type();
     current_effects_ = effect_mask(fn.annotations);
     current_pkg_ = sym ? sym->defining_pkg : "";
@@ -1253,6 +1304,10 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     }
 
     SemTypeId body_t = check_expr(fn.body, current_fn_ret_);
+    if (current_fn_ret_ == res_.types.void_type()) {
+        if (const auto* body = std::get_if<BlockExpr>(&ast_.exprs.get(fn.body.index).kind); body && body->tail.valid())
+            check_discard(body->tail, body_t, ast_.exprs.get(body->tail.index).span);
+    }
     check_ref_return(fn.body, ast_.exprs.get(fn.body.index).span);
     if (res_.types.contains_view(current_fn_ret_)) {
         diag_.error("E0712", ast_.exprs.get(fn.body.index).span, "a function cannot return an `@view` value");
@@ -1267,6 +1322,8 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     res_.symbols.pop_scope();
     pending_cleanups_ = saved_cleanups;
     in_match_guard_ = saved_guard;
+    in_template_ = saved_template;
+    policy_ = saved_policy;
     std::tie(current_fn_ret_, current_effects_, in_defer_, in_unsafe_, domain_entry_, ambient_manager_scope_,
         local_ref_scopes_, current_fn_name_, current_mono_fn_, current_pkg_) = std::move(saved);
 }
@@ -1304,6 +1361,8 @@ void Checker::check_stmt(StmtId id) {
         std::holds_alternative<ReturnStmt>(node.kind) || std::holds_alternative<DeferStmt>(node.kind))) {
         diag_.error("E0845", node.span, "match guard cannot mutate bindings or leave its read-only scope");
     }
+    const auto previous_policy = policy_;
+    apply_policy(policy_, node.annotations);
     std::visit(
         [&](const auto& s) {
             using T = std::decay_t<decltype(s)>;
@@ -1408,10 +1467,12 @@ void Checker::check_stmt(StmtId id) {
             } else if constexpr (std::is_same_v<T, BreakStmt> || std::is_same_v<T, ContinueStmt>) {
                 // ok
             } else if constexpr (std::is_same_v<T, ExprStmt>) {
-                (void)check_expr(s.expr);
+                const auto type = check_expr(s.expr);
+                check_discard(s.expr, type, node.span);
             }
         },
         node.kind);
+    policy_ = previous_policy;
 }
 
 SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
@@ -2242,11 +2303,20 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
         },
         node.kind);
 
-    if (in_match_guard_ && std::holds_alternative<CallExpr>(node.kind)) {
-        if (const auto* signature = res_.symbols.lookup_fn(res_.call_target(id, current_mono_fn_)); signature &&
-            (std::ranges::any_of(signature->param_moves, [](bool value) { return value; }) ||
-             std::ranges::any_of(signature->param_mut, [](bool value) { return value; }))) {
-            diag_.error("E0845", node.span, "match guard cannot pass a binding to a consuming or mutating parameter");
+    if (std::holds_alternative<CallExpr>(node.kind)) {
+        const auto target = res_.call_target(id, current_mono_fn_);
+        if (const auto* signature = res_.symbols.lookup_fn(target)) {
+            if (in_match_guard_ && (std::ranges::any_of(signature->param_moves, [](bool value) { return value; }) ||
+                std::ranges::any_of(signature->param_mut, [](bool value) { return value; }))) {
+                diag_.error("E0845", node.span, "match guard cannot pass a binding to a consuming or mutating parameter");
+            }
+            if (const auto& deprecated = signature->lifecycle.deprecated) {
+                auto message = "call to deprecated function `" + target + "`";
+                if (deprecated->since) message += " (since " + *deprecated->since + ")";
+                if (deprecated->note) message += ": " + *deprecated->note;
+                if (deprecated->replacement) message += ". Use " + *deprecated->replacement;
+                lint(LintRule::Deprecated, node.span, std::move(message));
+            }
         }
     }
     if (res_.types.contains_ref(out)) {

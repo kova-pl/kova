@@ -8,6 +8,7 @@
 #include "keel/sema/templates.hpp"
 #include "keel/sema/pattern.hpp"
 
+#include <array>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -135,6 +136,17 @@ public:
     [[nodiscard]] SemaResult check(const FileAst& file);
 
 private:
+    enum class LintRule { MustUse, Deprecated };
+    enum class LintLevel { Warn, Allow, Deny, Forbid };
+    using LintPolicy = std::array<LintLevel, 2>;
+    LintPolicy policy_{};
+    std::unordered_map<std::string, LintPolicy> package_policies_;
+    std::unordered_map<const FnDecl*, const std::vector<Annotation>*> impl_policies_;
+    std::unordered_map<SemTypeId, LifecycleAnnotations> type_lifecycle_;
+
+    void apply_policy(LintPolicy& policy, const std::vector<Annotation>& annotations);
+    void lint(LintRule rule, Span span, std::string message);
+    void check_discard(ExprId expr, SemTypeId type, Span span);
     struct GlobalConstant { SemTypeId type; ConstantValue value; bool is_public; };
     std::unordered_map<std::string, GlobalConstant> constants_;
     const AstContext& ast_;

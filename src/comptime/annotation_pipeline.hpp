@@ -56,19 +56,32 @@ public:
     void run(FileAst& file, const std::function<void(FileAst&)>& prepare,
              const std::function<bool(ExprId, const std::string&)>& fold) {
         fold_ = fold;
-        if (!active(file.package_annotations)) {
-            file.decls.clear();
-            return;
+        std::string root_package;
+        for (const auto& part : file.package_path) {
+            if (!root_package.empty()) root_package += '.';
+            root_package += part;
         }
-        std::erase_if(file.decls, [&](DeclId id) { return !active_decl(id); });
+        if (!file.package_annotations.empty())
+            file.module_annotations.try_emplace(root_package, file.package_annotations);
+        std::unordered_set<std::string> inactive;
+        for (const auto& [package, annotations] : file.module_annotations)
+            if (!active(annotations)) inactive.insert(package);
+        std::erase_if(file.decls, [&](DeclId id) {
+            return inactive.contains(ast_.decls.get(id.index).package_name) || !active_decl(id);
+        });
         for (auto id : file.decls) {
             const auto& decl = ast_.decls.get(id.index);
             if (const auto* st = std::get_if<StructDecl>(&decl.kind)) register_schema(*st, decl.package_name);
         }
-        validate(file.package_annotations, PackageTarget, {});
+        std::unordered_map<std::string, Bans> package_bans;
+        for (const auto& [package, annotations] : file.module_annotations) {
+            if (inactive.contains(package)) continue;
+            validate(annotations, PackageTarget, {}, package);
+            package_bans.emplace(package, forbidden(annotations, {}));
+        }
         prepare(file);
-        auto bans = forbidden(file.package_annotations, {});
-        for (auto id : file.decls) validate_decl(id, bans);
+        for (auto id : file.decls) validate_decl(id, package_bans[ast_.decls.get(id.index).package_name]);
+
     }
 
 private:
@@ -227,9 +240,7 @@ private:
     }
 
     std::string_view rule(const Annotation& a) const {
-        const auto* arg = annotation_argument(ast_, a);
-        if (const auto string = annotation_string(arg)) return *string;
-        return annotation_word(arg);
+        return policy_rule(ast_, a);
     }
 
     Bans forbidden(const std::vector<Annotation>& annotations, Bans bans) const {
@@ -284,12 +295,19 @@ private:
             } else if (name != "must_use" && name != "deprecated") {
                 diag_.error("E0808", a.span, "unknown policy rule `" + std::string(name) + "`");
             } else if (a.name == "allow") {
-                const auto reason = annotation_string(annotation_argument(ast_, a, "reason"));
+                const auto reason = annotation_text(annotation_argument(ast_, a, "reason"));
                 if (!reason || reason->find_first_not_of(" \t\r\n") == std::string_view::npos) {
                     diag_.error("E0805", a.span, "@allow requires a nonblank reason");
                 }
                 if (bans.contains(std::string(name))) {
                     diag_.error("E0806", a.span, "cannot allow forbidden rule `" + std::string(name) + "`");
+                }
+            }
+            for (const auto& argument : a.arguments) {
+                if ((!argument.name.empty() && (a.name != "allow" || argument.name != "reason")) ||
+                    (argument.name.empty() && &argument != &a.arguments.front())) {
+                    diag_.error("E0803", a.span, "invalid policy annotation arguments");
+                    break;
                 }
             }
         } else if (a.name == "must_use") {

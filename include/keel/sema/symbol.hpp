@@ -1,5 +1,6 @@
 #pragma once
 
+#include "keel/sema/annotation.hpp"
 #include "keel/common/source.hpp"
 #include "keel/sema/type.hpp"
 
@@ -35,6 +36,7 @@ struct FnSymbol {
     std::vector<bool> param_moves;
     bool from_metadata = false;
     std::vector<bool> param_mut{};
+    LifecycleAnnotations lifecycle{};
 };
 
 class SymbolTable {

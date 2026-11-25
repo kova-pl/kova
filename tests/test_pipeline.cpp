@@ -778,6 +778,42 @@ fn main() -> i64 {
     }
 }
 
+void test_annotation_governance() {
+    const keel::SourceFile source("policy.keel", R"(
+@deny(must_use) package policy
+@deprecated(since: "1.0", note: "use the new API", replace_with: "next")
+fn old() {}
+@must_use("read the computed value")
+fn required() -> i64 { return 2 }
+@must_use("handle this aggregate")
+struct Important { n: i64 }
+fn result() -> Important { return Important { n: 4 } }
+fn warnings() { old(); }
+@allow(deprecated, reason: "migration")
+fn exempt() { old(); }
+fn statement_exempt() { @allow(deprecated, reason: "migration") old(); }
+fn ignored() { required(); }
+fn ignored_type() { result(); }
+@allow(must_use, reason: "legacy caller")
+fn suppressed() { required(); }
+@forbid(deprecated)
+fn forbidden() { old(); }
+)");
+    keel::AstContext ast;
+    keel::DiagEngine diag;
+    auto tokens = keel::Lexer(source, diag).tokenize();
+    auto file = keel::Parser(source, tokens, ast, diag).parse_file();
+    keel::comptime::ComptimeEngine(ast, diag).run_annotation_pipeline(file);
+    (void)keel::sema::Checker(ast, diag).check(file);
+    const auto& diagnostics = diag.diagnostics();
+    check(std::ranges::count(diagnostics, std::string("E0809"), &keel::Diagnostic::code) == 3,
+          "package deny and function forbid escalate governed diagnostics");
+    const auto warning = std::ranges::find(diagnostics, std::string("deprecated"), &keel::Diagnostic::code);
+    check(std::ranges::count(diagnostics, std::string("deprecated"), &keel::Diagnostic::code) == 1 &&
+          warning->severity == keel::Severity::Warning && warning->message.find("since 1.0") != std::string::npos,
+          "deprecated calls warn by default and can be allowed in scoped contexts");
+}
+
 void test_wave1_trait_orphan_rule() {
     keel::AstContext ast;
     keel::DiagEngine diag;
@@ -2487,6 +2523,7 @@ int main() {
     test_stage0_template_execution();
     test_structural_patterns();
     test_annotation_recipes();
+    test_annotation_governance();
     test_issue8_tir_mgr_graph_and_policy();
     test_issue9_dual_track_and_type_metadata();
     test_issue21_step_dag_and_lazypath();

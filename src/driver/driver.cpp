@@ -241,7 +241,18 @@ int execute(const Options& opts) {
     }
 
     {
-        comptime::ComptimeEngine ct(prog.ast, diag);
+        comptime::ComptimeConfig config;
+        if (const auto* previews = std::getenv("KEEL_PREVIEWS")) {
+            std::string_view enabled(previews);
+            while (!enabled.empty()) {
+                const auto comma = enabled.find(',');
+                if (const auto item = enabled.substr(0, comma); !item.empty())
+                    config.enabled_previews.emplace(item);
+                if (comma == std::string_view::npos) break;
+                enabled.remove_prefix(comma + 1);
+            }
+        }
+        comptime::ComptimeEngine ct(prog.ast, diag, std::move(config));
         ct.run_annotation_pipeline(prog.merged_file);
         if (diag.has_errors()) {
             if (opts.json_diag) diag.emit_json(primary_src, std::cout);
@@ -302,6 +313,8 @@ int execute(const Options& opts) {
         else diag.emit_human(primary_src, std::cerr);
         return 1;
     }
+
+    if (!diag.diagnostics().empty() && !opts.json_diag) diag.emit_human(primary_src, std::cerr);
 
     if (opts.emit_bmeta) {
         auto bm = sema::BmetaEmitter::emit(prog.merged_file, prog.ast, sema_res);

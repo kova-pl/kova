@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <variant>
+#include <map>
 #include <vector>
 
 namespace keel {
@@ -429,6 +430,7 @@ struct FileAst {
     std::vector<ImportDecl> imports;
     std::vector<DeclId> decls;
     std::vector<Annotation> package_annotations;
+    std::map<std::string, std::vector<Annotation>> module_annotations{};
 };
 
 void dump_ast(const AstContext& ctx, const FileAst& file, std::ostream& out);

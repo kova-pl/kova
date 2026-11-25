@@ -93,6 +93,46 @@ inline std::optional<std::string_view> annotation_string(const ExprNode* argumen
     return std::nullopt;
 }
 
+inline std::optional<std::string> annotation_text(const ExprNode* argument) {
+    if (!argument) return std::nullopt;
+    if (const auto* string = std::get_if<StringExpr>(&argument->kind)) return decode_string_literal(string->text);
+    if (const auto* folded = std::get_if<ConstantExpr>(&argument->kind)) {
+        if (const auto* string = std::get_if<std::string>(&folded->value)) return *string;
+    }
+    return std::nullopt;
+}
+
+inline std::string_view policy_rule(const AstContext& ast, const Annotation& annotation) {
+    const auto* arg = annotation_argument(ast, annotation);
+    if (const auto string = annotation_string(arg)) return *string;
+    return annotation_word(arg);
+}
+
+struct Deprecation {
+    std::optional<std::string> note;
+    std::optional<std::string> replacement;
+    std::optional<std::string> since;
+};
+
+struct LifecycleAnnotations {
+    std::optional<std::string> must_use;
+    std::optional<Deprecation> deprecated;
+};
+
+inline LifecycleAnnotations lifecycle_annotations(const AstContext& ast, const std::vector<Annotation>& annotations) {
+    LifecycleAnnotations lifecycle;
+    if (const auto* unused = find_annotation(annotations, "must_use"))
+        lifecycle.must_use = annotation_text(annotation_argument(ast, *unused));
+    if (const auto* deprecated = find_annotation(annotations, "deprecated")) {
+        lifecycle.deprecated = Deprecation{
+            annotation_text(annotation_argument(ast, *deprecated, "note")),
+            annotation_text(annotation_argument(ast, *deprecated, "replace_with")),
+            annotation_text(annotation_argument(ast, *deprecated, "since")),
+        };
+    }
+    return lifecycle;
+}
+
 inline std::string_view representation(const AstContext& ast, const std::vector<Annotation>& annotations) {
     const auto* repr = find_annotation(annotations, "repr");
     if (!repr) return {};

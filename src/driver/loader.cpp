@@ -101,7 +101,17 @@ bool ModuleLoader::load_file(const std::string& path, LoadedProgram& out) {
 
     if (visiting_.size() == 1) {
         out.merged_file.package_path = parsed.package_path;
-        out.merged_file.package_annotations = std::move(parsed.package_annotations);
+        out.merged_file.package_annotations = parsed.package_annotations;
+    }
+
+    if (!parsed.package_annotations.empty()) {
+        std::string package;
+        for (const auto& part : parsed.package_path) {
+            if (!package.empty()) package += '.';
+            package += part;
+        }
+        auto& target = out.merged_file.module_annotations[package];
+        target.insert(target.end(), parsed.package_annotations.begin(), parsed.package_annotations.end());
     }
 
     // Recursively load imported modules before appending current file's decls (topological order)
