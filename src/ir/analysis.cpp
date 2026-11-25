@@ -285,6 +285,12 @@ void scan_devirt_expr(const IrExpr& expr, ContextDevirtSummary& out) {
             } else if constexpr (std::is_same_v<T, IrBinary>) {
                 if (e.lhs) scan_devirt_expr(*e.lhs, out);
                 if (e.rhs) scan_devirt_expr(*e.rhs, out);
+            } else if constexpr (std::is_same_v<T, IrSelect>) {
+                for (const auto& arm : e.arms) {
+                    if (arm.operand) scan_devirt_expr(*arm.operand, out);
+                    if (arm.payload) scan_devirt_expr(*arm.payload, out);
+                    scan_devirt_expr(*arm.body, out);
+                }
             } else if constexpr (std::is_same_v<T, IrWithExpr>) {
                 if (e.mem_push) {
                     out.has_local_mem_override = true;

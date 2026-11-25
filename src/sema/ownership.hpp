@@ -485,6 +485,26 @@ private:
             } else if constexpr (std::is_same_v<T, CatchExpr>) {
                 expr(e.lhs, Use::Observe);
                 branch(e.handler, {}, use, e.err_binding, payload_type(type(e.lhs), "Err", 0));
+            } else if constexpr (std::is_same_v<T, SelectExpr>) {
+                for (const auto& arm : e.arms) {
+                    expr(arm.operand, Use::Read);
+                    expr(arm.payload, Use::Read);
+                }
+                const auto start = cursor_;
+                const auto join = this->node();
+                for (const auto& arm : e.arms) {
+                    const auto entry = this->node();
+                    edge(start, entry);
+                    cursor_ = entry;
+                    enter_scope();
+                    if (!arm.binder.empty() && arm.binder != "_")
+                        bind(arm.binder, sema_.select_recv_type, arm.span, true);
+                    expr(arm.body, use);
+                    if (carries_view_closure(arm.body)) view_closures_.insert(id.index);
+                    leave_scope(arm.span);
+                    edge(cursor_, join);
+                }
+                cursor_ = start && !e.arms.empty() ? std::optional<NodeId>{join} : std::nullopt;
             } else if constexpr (std::is_same_v<T, MatchExpr>) {
                 const auto subject_use = sema_.types.is_result(type(e.scrutinee)) ? Use::Observe : Use::Read;
                 expr(e.scrutinee, subject_use);

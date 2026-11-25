@@ -593,6 +593,33 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 IrIfExpr ie{lower_expr(e.cond), {}, lower_expr(e.then_branch), {},
                     e.else_branch.valid() ? lower_expr(e.else_branch) : nullptr};
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(ie)});
+            } else if constexpr (std::is_same_v<T, SelectExpr>) {
+                IrSelect select;
+                select.recv_type = sema_.select_recv_type;
+                for (const auto& arm : e.arms) {
+                    auto operand = arm.operand.valid() ? lower_expr(arm.operand) : nullptr;
+                    auto payload = arm.payload.valid() ? lower_expr(arm.payload) : nullptr;
+                    using Kind = IrSelectArm::Kind;
+                    auto kind = Kind::Canceled;
+                    switch (arm.kind) {
+                        case SelectArmKind::Recv: kind = Kind::Recv; break;
+                        case SelectArmKind::Send: kind = Kind::Send; break;
+                        case SelectArmKind::Tick: kind = Kind::Tick; break;
+                        case SelectArmKind::Canceled: break;
+                    }
+                    if (kind == Kind::Recv || kind == Kind::Send) {
+                        const auto& types = sema_.types;
+                        const auto channel = types.is_heap_ref(operand->type)
+                            ? std::get<sema::HeapRefSem>(types.get(operand->type).kind).inner : operand->type;
+                        const auto& fields = std::get<sema::StructTypeSem>(types.get(channel).kind).fields;
+                        const auto handle = std::ranges::find(fields, "handle", &sema::StructFieldSem::name);
+                        operand = std::make_unique<IrExpr>(IrExpr{types.i64_type(), IrField{
+                            std::move(operand), "handle", static_cast<uint32_t>(handle - fields.begin())}});
+                    }
+                    select.arms.push_back({kind, std::move(operand), std::move(payload), arm.binder,
+                        maybe_coerce_dyn(maybe_widen_result(lower_expr(arm.body), ty), ty)});
+                }
+                return std::make_unique<IrExpr>(IrExpr{ty, std::move(select)});
             } else if constexpr (std::is_same_v<T, MatchExpr>) {
                 IrMatch match;
                 match.scrutinee = lower_expr(e.scrutinee);

@@ -73,6 +73,7 @@ private:
     ExprId parse_template();
     ExprId parse_if_expr();
     ExprId parse_match_expr();
+    ExprId parse_select_expr();
     PatternId parse_pattern();
     PatternId parse_pattern_atom();
     ExprId parse_with_expr();

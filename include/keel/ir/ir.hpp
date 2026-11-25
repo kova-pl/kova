@@ -105,6 +105,18 @@ struct IrMatch {
     IrExprPtr scrutinee;
     std::vector<IrMatchArm> arms;
 };
+struct IrSelectArm {
+    enum class Kind { Recv, Send, Tick, Canceled };
+    Kind kind;
+    IrExprPtr operand;
+    IrExprPtr payload;
+    std::string binder;
+    IrExprPtr body;
+};
+struct IrSelect {
+    std::vector<IrSelectArm> arms;
+    sema::SemTypeId recv_type = sema::kInvalidType;
+};
 struct IrContextGet {
     uint64_t context_type_id = 0;
     sema::SemTypeId value_type = sema::kInvalidType;
@@ -138,7 +150,7 @@ struct IrExpr {
     std::variant<
         IrIntLit, IrFloatLit, IrStringLit, IrBoolLit, IrVoidLit, IrSizeOf,
         IrVar, IrEnumLit, IrWidenError, IrUnary, IrBinary, IrIntOp, IrCast, IrCall, IrFnAddr, IrIndirectCall, IrField,
-        IrStructLit, IrSliceLit, IrSliceLen, IrSliceByte, IrSliceSub, IrTemplate, IrNew, IrWrap, IrTry, IrOrelse, IrCatch, IrIfExpr, IrMatch, IrContextGet, IrWithExpr, IrMakeDyn, IrDynCall>
+        IrStructLit, IrSliceLit, IrSliceLen, IrSliceByte, IrSliceSub, IrTemplate, IrNew, IrWrap, IrTry, IrOrelse, IrCatch, IrIfExpr, IrMatch, IrSelect, IrContextGet, IrWithExpr, IrMakeDyn, IrDynCall>
         kind;
 };
 

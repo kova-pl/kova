@@ -1440,6 +1440,59 @@ void expect_compile_error(const char* code, std::string source) {
     check(found, (std::string("expected diagnostic ") + code).c_str());
 }
 
+void test_native_select() {
+    expect_compile_error("E0850", "fn f() { select {} }");
+    expect_compile_error("E0851", "fn f() { select { recv(true) => void } }");
+    expect_compile_error("E0852", "fn f() { select { send(false, true) => void } }");
+    expect_compile_error("E0853", "fn f() { select { tick(false) => void } }");
+    expect_compile_error("E0854", "fn f() { select { tick(0) => 0, canceled => false } }");
+
+    TestSources sources("native_select");
+    const auto path = sources.put("select.keel", R"(
+import std.sync
+
+fn pick(ch: Channel) -> i64 {
+    return select {
+        recv(ch) => |value| { value catch |error| {
+            match error { SyncErr.Closed => 17, _ => 23 }
+        } },
+        tick(0) => 31,
+        canceled => 37,
+    }
+}
+
+fn main() {
+    let ch = Channel.create(1)
+    assert_eq(select { send(ch, 42) => 1, tick(0) => 2 }, 1)
+    assert_eq(pick(ch), 42)
+    ch.close()
+    assert_eq(pick(ch), 17)
+    ch.destroy()
+    assert_eq(select { tick(0) => 1, tick(0) => 2 }, 1)
+}
+)");
+    keel::DiagEngine diag;
+    keel::driver::LoadedProgram program;
+    keel::driver::ModuleLoader loader(diag);
+    (void)loader.load(path, program);
+    auto checked = keel::sema::Checker(program.ast, diag).check(program.merged_file);
+    if (diag.has_errors() && !program.sources.empty()) diag.emit_human(*program.sources.front(), std::cerr);
+    check(!diag.has_errors(), "native select parses and checks with std.sync.Channel");
+    if (diag.has_errors()) return;
+
+    const auto ir = keel::ir::Lowerer(program.ast, checked).lower(program.merged_file);
+    keel::codegen::LlvmBackend backend;
+    std::string llvm, error;
+    const auto emitted = backend.emit_llvm_ir(ir, llvm, error);
+    if (!emitted) std::cerr << error << "\n";
+    check(emitted, "native select emits verified LLVM IR");
+    for (const auto* name : {"create", "set_recv", "set_send", "set_tick", "set_canceled",
+                             "wait", "status", "value", "destroy"}) {
+        check(llvm.find(std::string("@keel_abi_select_") + name + "(") != std::string::npos,
+              "native select uses the locked scalar ABI");
+    }
+}
+
 void test_wave1_metadata() {
     const auto extract = [](const std::string& source) {
         const keel::SourceFile file("api.keel", source);
@@ -2612,6 +2665,7 @@ ENDFN
 }
 
 int main() {
+    test_native_select();
     test_wave1_metadata();
     test_wave1_trait_completeness();
     test_wave1_generic_trait_heads();

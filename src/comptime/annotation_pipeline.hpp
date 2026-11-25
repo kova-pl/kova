@@ -447,6 +447,8 @@ private:
             } else if constexpr (std::is_same_v<T, MatchExpr>) {
                 visit(e.scrutinee);
                 for (const auto& arm : e.arms) { visit(arm.guard); visit(arm.body); }
+            } else if constexpr (std::is_same_v<T, SelectExpr>) {
+                for (const auto& arm : e.arms) { visit(arm.operand); visit(arm.payload); visit(arm.body); }
             } else if constexpr (std::is_same_v<T, WithExpr>) {
                 for (const auto& binding : e.bindings) visit(binding.value);
                 visit(e.body);

@@ -42,6 +42,7 @@ enum class TokenKind : uint16_t {
     KwIf,
     KwElse,
     KwMatch,
+    KwSelect,
     KwFor,
     KwIn,
     KwWhile,

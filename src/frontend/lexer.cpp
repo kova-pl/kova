@@ -128,6 +128,7 @@ std::string_view token_kind_name(TokenKind kind) noexcept {
         case TokenKind::KwIf: return "if";
         case TokenKind::KwElse: return "else";
         case TokenKind::KwMatch: return "match";
+        case TokenKind::KwSelect: return "select";
         case TokenKind::KwFor: return "for";
         case TokenKind::KwIn: return "in";
         case TokenKind::KwWhile: return "while";
@@ -223,6 +224,7 @@ TokenKind lookup_keyword(std::string_view ident) noexcept {
         {"if", TokenKind::KwIf},
         {"else", TokenKind::KwElse},
         {"match", TokenKind::KwMatch},
+        {"select", TokenKind::KwSelect},
         {"for", TokenKind::KwFor},
         {"in", TokenKind::KwIn},
         {"while", TokenKind::KwWhile},

@@ -2271,6 +2271,56 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 inherit_ref_scope(id, e.body);
                 ambient_manager_scope_ = ambient_before;
                 return body;
+            } else if constexpr (std::is_same_v<T, SelectExpr>) {
+                if (e.arms.empty()) {
+                    diag_.error("E0850", node.span, "select needs at least one arm");
+                    return res_.types.error_type();
+                }
+                check_call_effects(0, "select", node.span);
+                const auto i64 = res_.types.i64_type();
+                for (const auto& arm : e.arms) {
+                    if (arm.kind == SelectArmKind::Canceled) continue;
+                    if (arm.kind == SelectArmKind::Tick) {
+                        auto delay = check_expr(arm.operand, i64);
+                        if (!res_.types.is_int(delay))
+                            diag_.error("E0853", arm.span, "select tick duration must be an integer");
+                        continue;
+                    }
+                    auto channel = check_expr(arm.operand);
+                    if (res_.types.is_heap_ref(channel))
+                        channel = std::get<HeapRefSem>(res_.types.get(channel).kind).inner;
+                    const auto* type = channel < res_.types.size()
+                        ? std::get_if<StructTypeSem>(&res_.types.get(channel).kind) : nullptr;
+                    if (!type || type->name != "Channel" || type->defining_pkg != "std.sync" ||
+                        !std::ranges::any_of(type->fields, [i64](const auto& field) {
+                            return field.name == "handle" && field.type == i64;
+                        })) {
+                        diag_.error("E0851", arm.span, "select recv and send require a std.sync.Channel");
+                    }
+                    if (arm.kind == SelectArmKind::Send &&
+                        !res_.types.compatible(i64, check_expr(arm.payload, i64))) {
+                        diag_.error("E0852", arm.span, "select send payload must have type i64");
+                    }
+                    if (!arm.binder.empty() && arm.binder != "_" && res_.select_recv_type == kInvalidType) {
+                        const auto error = res_.symbols.lookup_type("std.sync.SyncErr");
+                        if (error) res_.select_recv_type = res_.types.make_result(i64, *error);
+                    }
+                }
+                auto result = kInvalidType;
+                for (const auto& arm : e.arms) {
+                    res_.symbols.push_scope();
+                    if (!arm.binder.empty() && arm.binder != "_") {
+                        res_.symbols.define_var({arm.binder, res_.select_recv_type, false, arm.span, 0, 0});
+                    }
+                    const auto value = check_expr(arm.body, result == kInvalidType ? expected : result);
+                    if (result == kInvalidType) result = value;
+                    else if (!value_compatible(result, value, arm.span)) {
+                        diag_.error("E0854", arm.span, "incompatible select arm result types");
+                    }
+                    inherit_ref_scope(id, arm.body);
+                    res_.symbols.pop_scope();
+                }
+                return result;
             } else if constexpr (std::is_same_v<T, MatchExpr>) {
                 const auto subject = check_expr(e.scrutinee);
                 const auto ref_scope = local_ref_scopes_[e.scrutinee.index];

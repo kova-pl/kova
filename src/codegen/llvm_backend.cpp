@@ -93,6 +93,19 @@ std::string find_first_existing(std::initializer_list<std::string> candidates) {
     return {};
 }
 
+template<class Type, class Declare>
+void declare_select_abi(Type i64, Type void_type, Declare declare) {
+    declare("keel_abi_select_create", i64, {i64});
+    declare("keel_abi_select_set_recv", void_type, {i64, i64, i64});
+    declare("keel_abi_select_set_send", void_type, {i64, i64, i64, i64});
+    declare("keel_abi_select_set_tick", void_type, {i64, i64, i64});
+    declare("keel_abi_select_set_canceled", void_type, {i64, i64});
+    declare("keel_abi_select_wait", i64, {i64});
+    declare("keel_abi_select_status", i64, {i64});
+    declare("keel_abi_select_value", i64, {i64});
+    declare("keel_abi_select_destroy", void_type, {i64});
+}
+
 class LlvmLowerer {
 public:
     LlvmLowerer(const ir::IrModule& mod, llvm::LLVMContext& ctx, const llvm::TargetMachine& tm, bool release_opt)
@@ -401,6 +414,7 @@ private:
         decl("keel_mem_pop", void_ty(), {});
         decl("keel_ctx_push", void_ty(), {i64_ty(), ptr_ty()});
         decl("keel_ctx_pop", void_ty(), {i64_ty()});
+        declare_select_abi<llvm::Type*>(i64_ty(), void_ty(), decl);
         decl("keel_ctx_get", ptr_ty(), {i64_ty()});
     }
 
@@ -467,6 +481,8 @@ private:
             std::vector<llvm::Type*> params;
             for (const auto& p : fn.params) params.push_back(llvm_type(p.type));
             if (fn.is_extern && (arena_ffi_name(fn.name) || fn.name == "keel_str_eq_cstr")) continue;
+            if (fn.is_extern && !fn.from_metadata && fn.name.starts_with("keel_abi_select_") &&
+                fn_map_.contains(fn.name)) continue;
             auto* ft = llvm::FunctionType::get(llvm_type(fn.ret_type), params, false);
             std::string sym_name = fn.is_extern && !fn.from_metadata ? fn.name : "keel_fn_" + fn.name;
             auto* lfn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage,
@@ -1141,6 +1157,122 @@ private:
 #include "llvm_templates.inc"
 #include "llvm_patterns.inc"
 
+    llvm::Value* select_delay_ns(llvm::Value* delay, sema::SemTypeId type) {
+        constexpr int64_t ns_per_ms = 1'000'000;
+        auto* wide = llvm::Type::getInt128Ty(ctx_);
+        const bool signed_delay = tp_.is_signed_int(type);
+        delay = builder_.CreateIntCast(delay, wide, signed_delay);
+        auto* zero = llvm::ConstantInt::get(wide, 0);
+        auto* limit = llvm::ConstantInt::get(wide, std::numeric_limits<int64_t>::max() / ns_per_ms);
+        auto* over = signed_delay ? builder_.CreateICmpSGT(delay, limit) : builder_.CreateICmpUGT(delay, limit);
+        if (signed_delay)
+            delay = builder_.CreateSelect(builder_.CreateICmpSLT(delay, zero), zero, delay);
+        delay = builder_.CreateSelect(over, limit, delay);
+        return builder_.CreateMul(builder_.CreateTrunc(delay, i64_ty()), builder_.getInt64(ns_per_ms));
+    }
+
+    void emit_select_recv(llvm::Value* selection, const std::string& name, sema::SemTypeId type) {
+        const auto error_type = std::get<sema::ResultTypeSem>(tp_.get(type).kind).err;
+        auto* result_layout = llvm_type(type);
+        auto* error_layout = llvm::cast<llvm::StructType>(llvm_type(error_type));
+        auto* slot = create_entry_alloca(result_layout, name);
+        scopes_.back()[name] = {slot, type};
+
+        auto* status = builder_.CreateCall(fn_map_.at("keel_abi_select_status"), {selection});
+        auto* ok = builder_.CreateICmpEQ(status, builder_.getInt64(1));
+        builder_.CreateStore(llvm::Constant::getNullValue(result_layout), slot);
+        builder_.CreateStore(ok, builder_.CreateStructGEP(result_layout, slot, 0));
+        auto* success = llvm::BasicBlock::Create(ctx_, "select.recv.ok", cur_llvm_fn_);
+        auto* failure = llvm::BasicBlock::Create(ctx_, "select.recv.err", cur_llvm_fn_);
+        auto* done = llvm::BasicBlock::Create(ctx_, "select.recv.done", cur_llvm_fn_);
+        builder_.CreateCondBr(ok, success, failure);
+
+        builder_.SetInsertPoint(success);
+        auto* value = builder_.CreateCall(fn_map_.at("keel_abi_select_value"), {selection});
+        builder_.CreateStore(value, builder_.CreateStructGEP(result_layout, slot, 1));
+        builder_.CreateBr(done);
+
+        builder_.SetInsertPoint(failure);
+        const auto& variants = std::get<sema::EnumTypeSem>(tp_.get(error_type).kind).variants;
+        const auto tag = [&](std::string_view name) {
+            const auto found = std::ranges::find(variants, name, &sema::EnumVariantSem::name);
+            return llvm::ConstantInt::get(error_layout->getElementType(0), found - variants.begin());
+        };
+        llvm::Value* error = tag("Other");
+        for (const auto& [code, variant] : {std::pair{2, "Canceled"}, {3, "TimedOut"}, {4, "Closed"}}) {
+            error = builder_.CreateSelect(builder_.CreateICmpEQ(status, builder_.getInt64(code)), tag(variant), error);
+        }
+        auto* error_slot = builder_.CreateStructGEP(result_layout, slot, 2);
+        builder_.CreateStore(error, builder_.CreateStructGEP(error_layout, error_slot, 0));
+        builder_.CreateBr(done);
+        builder_.SetInsertPoint(done);
+    }
+
+    llvm::Value* emit_select(const ir::IrSelect& select, sema::SemTypeId type) {
+        using Kind = ir::IrSelectArm::Kind;
+        const auto call = [&](const char* name, llvm::ArrayRef<llvm::Value*> args) {
+            return builder_.CreateCall(fn_map_.at(name), args);
+        };
+
+        // Evaluate all operands before acquiring scratch storage. An operand
+        // can return from the enclosing function through try or return.
+        std::vector<std::vector<llvm::Value*>> operands;
+        for (const auto& arm : select.arms) {
+            auto& values = operands.emplace_back();
+            if (arm.operand) {
+                auto* value = emit_expr(*arm.operand);
+                if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                values.push_back(arm.kind == Kind::Tick ? select_delay_ns(value, arm.operand->type) : value);
+            }
+            if (arm.payload) {
+                auto* payload = emit_expr(*arm.payload);
+                if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                values.push_back(payload);
+            }
+        }
+
+        auto* selection = call("keel_abi_select_create", {builder_.getInt64(select.arms.size())});
+        emit_trap_branch(builder_.CreateICmpEQ(selection, builder_.getInt64(0)), "cannot allocate select");
+        for (size_t i = 0; i < select.arms.size(); ++i) {
+            std::vector<llvm::Value*> args{selection, builder_.getInt64(i)};
+            args.insert(args.end(), operands[i].begin(), operands[i].end());
+            switch (select.arms[i].kind) {
+                case Kind::Recv: call("keel_abi_select_set_recv", args); break;
+                case Kind::Send: call("keel_abi_select_set_send", args); break;
+                case Kind::Tick: call("keel_abi_select_set_tick", args); break;
+                case Kind::Canceled: call("keel_abi_select_set_canceled", args); break;
+            }
+        }
+        auto* winner = call("keel_abi_select_wait", {selection});
+        auto* layout = llvm_type(type);
+        auto* slot = layout->isVoidTy() ? nullptr : create_entry_alloca(layout, "select.result");
+        auto* failure = llvm::BasicBlock::Create(ctx_, "select.failed", cur_llvm_fn_);
+        auto* done = llvm::BasicBlock::Create(ctx_, "select.done", cur_llvm_fn_);
+        auto* dispatch = builder_.CreateSwitch(winner, failure, select.arms.size());
+        builder_.SetInsertPoint(failure);
+        call("keel_abi_select_destroy", {selection});
+        call("keel_trap", {builder_.CreateGlobalString("select completed without a matching arm")});
+        builder_.CreateUnreachable();
+        for (size_t i = 0; i < select.arms.size(); ++i) {
+            const auto& arm = select.arms[i];
+            auto* entry = llvm::BasicBlock::Create(ctx_, "select.arm", cur_llvm_fn_);
+            dispatch->addCase(builder_.getInt64(i), entry);
+            builder_.SetInsertPoint(entry);
+            push_scope();
+            if (!arm.binder.empty() && arm.binder != "_")
+                emit_select_recv(selection, arm.binder, select.recv_type);
+            call("keel_abi_select_destroy", {selection});
+            auto* value = emit_expr(*arm.body);
+            if (!builder_.GetInsertBlock()->hasTerminator()) {
+                if (slot && value) builder_.CreateStore(coerce_value(value, arm.body->type, type), slot);
+                builder_.CreateBr(done);
+            }
+            pop_scope();
+        }
+        builder_.SetInsertPoint(done);
+        return slot ? builder_.CreateLoad(layout, slot) : nullptr;
+    }
+
     llvm::Value* emit_expr(const ir::IrExpr& expr) {
         return std::visit(
             [&](const auto& e) -> llvm::Value* {
@@ -1483,6 +1615,8 @@ private:
 
                     builder_.SetInsertPoint(end_bb);
                     return res_slot ? builder_.CreateLoad(rt, res_slot) : nullptr;
+                } else if constexpr (std::is_same_v<T, ir::IrSelect>) {
+                    return emit_select(e, expr.type);
                 } else if constexpr (std::is_same_v<T, ir::IrMatch>) {
                     llvm::Value* scr_val = emit_expr(*e.scrutinee);
                     if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
@@ -2651,6 +2785,9 @@ private:
         add("arena_used", n, {m});
         add("arena_live", n, {m});
         functions_.emplace("keel_str_concat", Signature{s, {s, s}, true});
+        declare_select_abi(n, v, [&](const char* name, Type ret, std::vector<Type> arguments) {
+            functions_.emplace(name, Signature{ret, std::move(arguments), true});
+        });
         functions_.emplace("keel_trap", Signature{v, {s}, true});
     }
 

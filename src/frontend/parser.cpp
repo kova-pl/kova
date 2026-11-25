@@ -1156,6 +1156,8 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
             return parse_if_expr();
         case TokenKind::KwMatch:
             return parse_match_expr();
+        case TokenKind::KwSelect:
+            return parse_select_expr();
         case TokenKind::KwWith:
             return parse_with_expr();
         case TokenKind::Pipe:
@@ -1302,6 +1304,48 @@ ExprId Parser::parse_match_expr() {
         expect(TokenKind::RBrace, "`}`");
     }
     return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, std::move(m)});
+}
+
+ExprId Parser::parse_select_expr() {
+    const auto start = advance().offset;
+    SelectExpr select;
+    if (expect(TokenKind::LBrace, "`{`")) {
+        skip_semis();
+        while (!at_end() && !at(TokenKind::RBrace)) {
+            const auto arm_start = cur().offset;
+            SelectArm arm;
+            const auto head = text_of(cur());
+            if (head == "recv") arm.kind = SelectArmKind::Recv;
+            else if (head == "send") arm.kind = SelectArmKind::Send;
+            else if (head == "tick") arm.kind = SelectArmKind::Tick;
+            else if (head != "canceled") {
+                diag_.error("E0101", cur().span(), "expected recv, send, tick or canceled select arm");
+                while (!at_end() && !at(TokenKind::RBrace)) advance();
+                break;
+            }
+            advance();
+            if (arm.kind != SelectArmKind::Canceled && expect(TokenKind::LParen, "`(`")) {
+                arm.operand = parse_expr(0, true);
+                if (arm.kind == SelectArmKind::Send && expect(TokenKind::Comma, "`,`"))
+                    arm.payload = parse_expr(0, true);
+                expect(TokenKind::RParen, "`)`");
+            }
+            if (expect(TokenKind::FatArrow, "`=>`")) {
+                if (arm.kind == SelectArmKind::Recv && match(TokenKind::Pipe)) {
+                    if (at(TokenKind::Ident) || at(TokenKind::Underscore)) arm.binder = text_of(advance());
+                    else expect(TokenKind::Ident, "select recv binding name");
+                    expect(TokenKind::Pipe, "`|`");
+                }
+                arm.body = at(TokenKind::LBrace) ? parse_block() : parse_expr(0, true);
+            }
+            arm.span = {arm_start, cur().offset - arm_start};
+            select.arms.push_back(std::move(arm));
+            match(TokenKind::Comma);
+            skip_semis();
+        }
+        expect(TokenKind::RBrace, "`}`");
+    }
+    return ctx_.add_expr({{start, cur().offset - start}, std::move(select)});
 }
 
 PatternId Parser::parse_pattern() {
@@ -1702,6 +1746,8 @@ void dump_expr(const AstContext& ctx, ExprId id, std::ostream& out, int depth) {
                 out << ")\n";
             } else if constexpr (std::is_same_v<T, MatchExpr>) {
                 out << "(match arms=" << v.arms.size() << ")\n";
+            } else if constexpr (std::is_same_v<T, SelectExpr>) {
+                out << "(select arms=" << v.arms.size() << ")\n";
             } else if constexpr (std::is_same_v<T, WithExpr>) {
                 out << "(with bindings=" << v.bindings.size() << "\n";
                 dump_expr(ctx, v.body, out, depth + 1);

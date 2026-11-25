@@ -81,6 +81,7 @@ struct SemaResult {
         const auto found = ordinary->second.find(id.index);
         return found == ordinary->second.end() ? nullptr : &found->second;
     }
+    SemTypeId select_recv_type = kInvalidType;
     std::unordered_map<uint32_t, SemTypeId> sizeof_types;
     std::unordered_map<std::string, std::vector<TraitMethodSig>> traits;
     std::vector<VtableInfo> vtables;

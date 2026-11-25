@@ -235,6 +235,16 @@ struct MatchExpr {
     std::vector<MatchArm> arms;
     bool from_if_let = false;
 };
+enum class SelectArmKind { Recv, Send, Tick, Canceled };
+struct SelectArm {
+    Span span{};
+    SelectArmKind kind = SelectArmKind::Canceled;
+    ExprId operand{};
+    ExprId payload{};
+    std::string binder;
+    ExprId body{};
+};
+struct SelectExpr { std::vector<SelectArm> arms; };
 struct WithBinding {
     std::string name;  // built-in slot or named key, empty for memory-manager shorthand
     ExprId value{};
@@ -251,7 +261,7 @@ struct ExprNode {
         IntExpr, FloatExpr, StringExpr, CharExpr, BoolExpr, VoidExpr, ContextExpr, InferredVariantExpr,
         IdentExpr, UnaryExpr, NewExpr, BinaryExpr, CastExpr, CallExpr, IndexExpr, FieldExpr,
         StructLitExpr, ArrayLitExpr, ClosureExpr, CatchExpr, BlockExpr, IfExpr,
-        MatchExpr, WithExpr, ComptimeExpr, ConstantExpr, BranchHintExpr, TemplateExpr, InvariantExpr, ErrorExpr>
+        MatchExpr, SelectExpr, WithExpr, ComptimeExpr, ConstantExpr, BranchHintExpr, TemplateExpr, InvariantExpr, ErrorExpr>
         kind;
 };
 
