@@ -7,7 +7,7 @@ import runtime_abi
 // st[4]=fn_names, st[5]=fn_rets, st[6]=var_names, st[7]=var_types,
 // st[8]=err_count, st[9]=last_expr_ty (-1=error,0=i64,1=String,2=bool,3=void,4=f64),
 // st[10]=tok_files, st[11]=tok_lines, st[12]=tok_cols, st[13]=fn_param_types,
-// st[14]=var_is_mut, st[15]=var_kir_names, st[16]=var_count
+// st[14]=var_is_mut, st[15]=var_kir_names, st[16]=var_count, st[17]=aggregate declarations
 
 fn st_new() -> i64 {
     let st: i64 = ivec_new()
@@ -28,6 +28,7 @@ fn st_new() -> i64 {
     let _14: i64 = ivec_push(st, ivec_new())
     let _15: i64 = ivec_push(st, svec_new())
     let _16: i64 = ivec_push(st, 0)
+    let _17: i64 = ivec_push(st, ivec_new())
     return st
 }
 
@@ -125,7 +126,7 @@ fn get_last_ty(st: i64) -> i64 {
     return ivec_get(st, 9)
 }
 
-fn ty_from_name(name: String) -> i64 {
+fn scalar_type(name: String) -> i64 {
     if str_eq(name, "String") || str_eq(name, "string") || str_eq(name, "str") {
         return 1
     }
@@ -144,7 +145,7 @@ fn ty_from_name(name: String) -> i64 {
     return -1
 }
 
-fn ty_to_kir(ty: i64) -> String {
+fn ty_to_kir(st: i64, ty: i64) -> String {
     if ty == 1 {
         return "str"
     }
@@ -157,14 +158,20 @@ fn ty_to_kir(ty: i64) -> String {
     if ty == 4 {
         return "f64"
     }
+    if ty >= 5 {
+        return "struct:" ++ aggregate_name(st, ty)
+    }
     return "i64"
 }
 
-fn type_name(ty: i64) -> String {
+fn type_name(st: i64, ty: i64) -> String {
     if ty == 1 {
         return "String"
     }
-    return ty_to_kir(ty)
+    if ty >= 5 {
+        return aggregate_name(st, ty)
+    }
+    return ty_to_kir(st, ty)
 }
 
 fn require_type(st: i64, pos: i64, expected: i64, actual: i64, site: String) -> bool {
@@ -174,7 +181,7 @@ fn require_type(st: i64, pos: i64, expected: i64, actual: i64, site: String) -> 
     if expected == actual {
         return true
     }
-    report_error_at(st, pos, "E0202", "type mismatch in " ++ site ++ ": expected " ++ type_name(expected) ++ ", found " ++ type_name(actual))
+    report_error_at(st, pos, "E0202", "type mismatch in " ++ site ++ ": expected " ++ type_name(st, expected) ++ ", found " ++ type_name(st, actual))
     return false
 }
 
@@ -247,7 +254,7 @@ fn reg_var(st: i64, pos: i64, ty: i64, is_mut: i64) -> String {
     let id: i64 = var_count(st)
     let mut kir_name: String = name
     if lookup_var(st, name) >= 0 {
-        // The KIR 1 reader tracks types by name across all blocks in a function.
+        // Give each shadowing binding a distinct KIR name.
         kir_name = name ++ "$" ++ i64_text(pos)
     }
     if id == svec_len(names) {
@@ -263,4 +270,44 @@ fn reg_var(st: i64, pos: i64, ty: i64, is_mut: i64) -> String {
     }
     ivec_set(st, 16, id + 1)
     return kir_name
+}
+
+// Aggregate type IDs start at 5. Each entry holds its name token, kind
+// (1=struct, 2=C struct), member names, and member types in source order.
+fn aggregate_table(st: i64) -> i64 {
+    return ivec_get(st, 17)
+}
+
+fn aggregate_entry(st: i64, ty: i64) -> i64 {
+    return ivec_get(aggregate_table(st), ty - 5)
+}
+
+fn aggregate_name(st: i64, ty: i64) -> String {
+    return token_text(st, ivec_get(aggregate_entry(st, ty), 0))
+}
+
+fn aggregate_kind(st: i64, ty: i64) -> i64 {
+    if ty < 5 {
+        return 0
+    }
+    return ivec_get(aggregate_entry(st, ty), 1)
+}
+
+fn member_names(st: i64, ty: i64) -> i64 {
+    return ivec_get(aggregate_entry(st, ty), 2)
+}
+
+fn member_types(st: i64, ty: i64) -> i64 {
+    return ivec_get(aggregate_entry(st, ty), 3)
+}
+
+fn contains_number(values: i64, value: i64) -> bool {
+    let mut i: i64 = 0
+    while i < ivec_len(values) {
+        if ivec_get(values, i) == value {
+            return true
+        }
+        i += 1
+    }
+    return false
 }

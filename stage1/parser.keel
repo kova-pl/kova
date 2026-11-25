@@ -2,6 +2,7 @@ package keelc_stage1
 
 import runtime_abi
 import state
+import aggregates
 
 // ── Expression Parser (Pratt / Precedence Climbing -> KIR S-expr) ─────────────
 
@@ -56,6 +57,10 @@ fn parse_primary(st: i64) -> String {
             return parse_call(st, pos, name)
         }
         let var_id: i64 = lookup_var(st, name)
+        let ty: i64 = lookup_aggregate(st, name)
+        if ty >= 5 && peek_kind(st) == 123 && (var_id < 0 || peek_kind_at(st, 1) == 20 || peek_kind_at(st, 2) == 58) {
+            return parse_struct_literal(st, pos, ty)
+        }
         if var_id < 0 {
             report_error_at(st, pos, "E0201", "undefined variable `" ++ name ++ "`")
             set_last_ty(st, -1)
@@ -68,6 +73,87 @@ fn parse_primary(st: i64) -> String {
     advance(st)
     set_last_ty(st, -1)
     return "(int 0)"
+}
+
+fn parse_struct_literal(st: i64, pos: i64, ty: i64) -> String {
+    advance(st)
+    let name: String = aggregate_name(st, ty)
+    let fields: i64 = buf_new()
+    let seen: i64 = ivec_new()
+    let mut head: String = "(struct " ++ name
+    let mut spread: bool = false
+    while peek_kind(st) != 125 && peek_kind(st) != 0 {
+        let field_pos: i64 = cur_pos(st)
+        if consume_kind(st, 20) {
+            let base: String = parse_expr(st)
+            let _ok: bool = require_type(st, field_pos, ty, get_last_ty(st), "struct spread")
+            head = "(struct_spread " ++ name ++ " " ++ base
+            spread = true
+            let _comma: bool = consume_kind(st, 44)
+            break
+        }
+        let field: String = peek_text(st)
+        if !expect_kind(st, 1, "a field name") || !expect_kind(st, 58, "`:` after the field name") {
+            break
+        }
+        let value_pos: i64 = cur_pos(st)
+        let value: String = parse_expr(st)
+        let index: i64 = lookup_member(st, ty, field)
+        if index < 0 {
+            report_error_at(st, field_pos, "E0201", "unknown field `" ++ field ++ "` on `" ++ name ++ "`")
+        } else if contains_number(seen, index) {
+            report_error_at(st, field_pos, "E0200", "duplicate field `" ++ field ++ "`")
+        } else {
+            let _seen: i64 = ivec_push(seen, index)
+            let _ok: bool = require_type(st, value_pos, ivec_get(member_types(st, ty), index), get_last_ty(st), "field `" ++ field ++ "`")
+        }
+        buf_push_str(fields, " " ++ field ++ "=" ++ value)
+        if !consume_kind(st, 44) {
+            break
+        }
+    }
+    let _close: bool = expect_kind(st, 125, "`}` after struct initializer")
+    if !spread {
+        let names: i64 = member_names(st, ty)
+        let mut i: i64 = 0
+        while i < svec_len(names) {
+            if !contains_number(seen, i) {
+                report_error_at(st, pos, "E0202", "missing required field `" ++ svec_get(names, i) ++ "` on `" ++ name ++ "`")
+            }
+            i += 1
+        }
+    }
+    set_last_ty(st, ty)
+    return head ++ buf_as_str(fields) ++ ")"
+}
+
+fn parse_field(st: i64, base: String) -> String {
+    let ty: i64 = get_last_ty(st)
+    let pos: i64 = cur_pos(st)
+    let field: String = peek_text(st)
+    set_last_ty(st, -1)
+    if !expect_kind(st, 1, "a field name after `.`") || ty < 0 {
+        return base
+    }
+    if aggregate_kind(st, ty) == 0 {
+        report_error_at(st, pos, "E0202", "field access requires a struct, found " ++ type_name(st, ty))
+        return base
+    }
+    let index: i64 = lookup_member(st, ty, field)
+    if index < 0 {
+        report_error_at(st, pos, "E0201", "unknown field `" ++ field ++ "` on `" ++ aggregate_name(st, ty) ++ "`")
+        return base
+    }
+    set_last_ty(st, ivec_get(member_types(st, ty), index))
+    return "(field " ++ base ++ " " ++ field ++ " " ++ i64_text(index) ++ ")"
+}
+
+fn parse_postfix(st: i64) -> String {
+    let mut value: String = parse_primary(st)
+    while consume_kind(st, 46) {
+        value = parse_field(st, value)
+    }
+    return value
 }
 
 fn parse_call(st: i64, pos: i64, name: String) -> String {
@@ -125,7 +211,7 @@ fn parse_unary(st: i64) -> String {
         }
         return "(un " ++ op ++ " " ++ inner ++ ")"
     }
-    return parse_primary(st)
+    return parse_postfix(st)
 }
 
 fn binary_precedence(kind: i64) -> i64 {
@@ -169,7 +255,7 @@ fn binary_result_type(st: i64, pos: i64, kind: i64, left: i64, right: i64) -> i6
         result = 2
     }
     if left != expected || right != expected {
-        report_error_at(st, pos, "E0202", "operator `" ++ op ++ "` requires " ++ type_name(expected) ++ " operands, found " ++ type_name(left) ++ " and " ++ type_name(right))
+        report_error_at(st, pos, "E0202", "operator `" ++ op ++ "` requires " ++ type_name(st, expected) ++ " operands, found " ++ type_name(st, left) ++ " and " ++ type_name(st, right))
         return -1
     }
     return result
@@ -197,19 +283,6 @@ fn parse_binary(st: i64, min_prec: i64) -> String {
 
 fn parse_expr(st: i64) -> String {
     return parse_binary(st, 1)
-}
-
-fn parse_type(st: i64) -> i64 {
-    let pos: i64 = cur_pos(st)
-    let name: String = peek_text(st)
-    if !expect_kind(st, 1, "a type name") {
-        return -1
-    }
-    let ty: i64 = ty_from_name(name)
-    if ty < 0 {
-        report_error_at(st, pos, "E0202", "unknown type `" ++ name ++ "`")
-    }
-    return ty
 }
 
 fn parse_mutability(st: i64) -> i64 {
@@ -265,36 +338,58 @@ fn parse_let(st: i64) {
         let _ok: bool = require_type(st, init_pos, ty, get_last_ty(st), "initializer of `" ++ token_text(st, name_pos) ++ "`")
     }
     let name: String = reg_var(st, name_pos, ty, is_mut)
-    emit_line(st, "LET " ++ name ++ " " ++ ty_to_kir(ty) ++ " " ++ init)
+    emit_line(st, "LET " ++ name ++ " " ++ ty_to_kir(st, ty) ++ " " ++ init)
+}
+
+fn assignment_kind(st: i64) -> i64 {
+    if peek_kind(st) != 1 {
+        return 0
+    }
+    let mut offset: i64 = 1
+    while peek_kind_at(st, offset) == 46 && peek_kind_at(st, offset + 1) == 1 {
+        offset += 2
+    }
+    let op: i64 = peek_kind_at(st, offset)
+    if op == 61 || op == 18 || op == 19 {
+        return op
+    }
+    return 0
 }
 
 fn parse_assignment(st: i64, op: i64) {
     let pos: i64 = cur_pos(st)
     let name: String = peek_text(st)
     advance(st)
+    let id: i64 = lookup_var(st, name)
+    let mut place: String = "(int 0)"
+    set_last_ty(st, -1)
+    if id < 0 {
+        report_error_at(st, pos, "E0201", "undefined variable `" ++ name ++ "`")
+    } else {
+        if !var_mutable(st, id) {
+            report_error_at(st, pos, "E0203", "cannot assign through immutable variable `" ++ name ++ "`")
+        }
+        place = "(var " ++ var_kir_name(st, id) ++ ")"
+        set_last_ty(st, var_type(st, id))
+    }
+    while consume_kind(st, 46) {
+        place = parse_field(st, place)
+    }
+    let ty: i64 = get_last_ty(st)
+    let op_pos: i64 = cur_pos(st)
     advance(st)
     let rhs_pos: i64 = cur_pos(st)
     let rhs: String = parse_expr(st)
-    let id: i64 = lookup_var(st, name)
-    if id < 0 {
-        report_error_at(st, pos, "E0201", "undefined variable `" ++ name ++ "`")
-        return
-    }
-    if !var_mutable(st, id) {
-        report_error_at(st, pos, "E0203", "cannot assign to immutable variable `" ++ name ++ "`")
-    }
-    let kir_name: String = var_kir_name(st, id)
-    let ty: i64 = var_type(st, id)
     if op == 61 {
-        let _ok: bool = require_type(st, rhs_pos, ty, get_last_ty(st), "assignment to `" ++ name ++ "`")
-        emit_line(st, "SET " ++ kir_name ++ " " ++ rhs)
+        let _ok: bool = require_type(st, rhs_pos, ty, get_last_ty(st), "assignment through `" ++ name ++ "`")
+        emit_line(st, "SET " ++ place ++ " " ++ rhs)
     } else {
-        let _result: i64 = binary_result_type(st, pos + 1, op, ty, get_last_ty(st))
+        let _result: i64 = binary_result_type(st, op_pos, op, ty, get_last_ty(st))
         let mut arithmetic: String = "+"
         if op == 19 {
             arithmetic = "-"
         }
-        emit_line(st, "SET " ++ kir_name ++ " (bin " ++ arithmetic ++ " (var " ++ kir_name ++ ") " ++ rhs ++ ")")
+        emit_line(st, "SET " ++ place ++ " (bin " ++ arithmetic ++ " " ++ place ++ " " ++ rhs ++ ")")
     }
 }
 
@@ -350,8 +445,8 @@ fn parse_stmt(st: i64, ret_ty: i64, loop_depth: i64) {
         emit_line(st, "ENDIF")
         return
     }
-    let op: i64 = peek_kind_at(st, 1)
-    if peek_kind(st) == 1 && (op == 61 || op == 18 || op == 19) {
+    let op: i64 = assignment_kind(st)
+    if op != 0 {
         parse_assignment(st, op)
         return
     }
@@ -428,11 +523,14 @@ fn collect_signature(st: i64, declarations: i64, external: bool) -> bool {
             break
         }
     }
+    let close: i64 = cur_pos(st)
     if !expect_kind(st, 41, "`)` after parameters") {
         return false
     }
     let mut ret_ty: i64 = 3
     if consume_kind(st, 10) {
+        ret_ty = parse_type(st)
+    } else if peek_kind(st) == 1 && token_line(st, cur_pos(st)) == token_line(st, close) {
         ret_ty = parse_type(st)
     }
     let mut start: i64 = -1
@@ -459,25 +557,43 @@ fn collect_signature(st: i64, declarations: i64, external: bool) -> bool {
 fn collect_signatures(st: i64, start: i64, declarations: i64) {
     set_pos(st, start)
     while peek_kind(st) != 0 {
-        if !consume_kind(st, 59) {
-            let _pub: bool = consume_kw(st, "pub")
-            let external: bool = consume_kw(st, "extern")
-            if external {
-                if peek_kind(st) != 3 || !str_eq(peek_text(st), "c") {
-                    report_error_at(st, cur_pos(st), "E0101", "expected the quoted C ABI after `extern`")
-                    return
-                }
-                advance(st)
-            }
-            if !consume_kw(st, "fn") {
-                report_error_at(st, cur_pos(st), "E0101", "expected a top-level function declaration")
-                return
-            }
-            if !collect_signature(st, declarations, external) {
-                return
-            }
+        if !consume_kind(st, 59) && !collect_declaration(st, declarations) {
+            return
         }
     }
+}
+
+fn collect_declaration(st: i64, declarations: i64) -> bool {
+    let is_pub: bool = consume_kw(st, "pub")
+    let repr_c: bool = consume_kind(st, 64)
+    if repr_c {
+        if !parse_repr_c(st) {
+            return false
+        }
+        if !is_pub {
+            let _pub: bool = consume_kw(st, "pub")
+        }
+    }
+    if consume_kw(st, "struct") {
+        return parse_struct_decl(st, repr_c)
+    }
+    if repr_c {
+        report_error_at(st, cur_pos(st), "E0101", "`@repr(c)` requires a struct")
+        return false
+    }
+    let external: bool = consume_kw(st, "extern")
+    if external {
+        if peek_kind(st) != 3 || !str_eq(peek_text(st), "c") {
+            report_error_at(st, cur_pos(st), "E0101", "expected the quoted C ABI after `extern`")
+            return false
+        }
+        advance(st)
+    }
+    if !consume_kw(st, "fn") {
+        report_error_at(st, cur_pos(st), "E0101", "expected a top-level declaration")
+        return false
+    }
+    return collect_signature(st, declarations, external)
 }
 
 fn emit_declaration(st: i64, declaration: i64) {
@@ -493,7 +609,7 @@ fn emit_declaration(st: i64, declaration: i64) {
     } else {
         buf_push_str(signature, "FN ")
     }
-    buf_push_str(signature, svec_get(ivec_get(st, 4), id) ++ " " ++ ty_to_kir(ret_ty))
+    buf_push_str(signature, svec_get(ivec_get(st, 4), id) ++ " " ++ ty_to_kir(st, ret_ty))
     restore_vars(st, 0)
     let mut i: i64 = 0
     while i < ivec_len(param_types) {
@@ -503,7 +619,7 @@ fn emit_declaration(st: i64, declaration: i64) {
             let name: String = reg_var(st, ivec_get(param_positions, i), param_ty, ivec_get(param_mut, i))
             buf_push_str(signature, name ++ ":")
         }
-        buf_push_str(signature, ty_to_kir(param_ty))
+        buf_push_str(signature, ty_to_kir(st, param_ty))
         i += 1
     }
     emit_line(st, buf_as_str(signature))
