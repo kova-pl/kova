@@ -1355,13 +1355,12 @@ fn parse_context_get(st: i64) -> String {
     return "(ctx_get " ++ i64_text(id) ++ " " ++ ty_to_kir(st, ty) ++ ")"
 }
 
-fn parse_with_binding(st: i64) -> String {
-    // A binding is evaluated inside the scopes already pushed by this with.
-    // Keep any operand temporaries local to that evaluation.
+fn parse_scoped_expr(st: i64, expected: i64) -> String {
+    // Keep any operand temporaries at the point where the expression runs.
     let mode: i64 = ivec_get(st, 22)
     ivec_set(st, 22, 1)
     let previous: i64 = begin_capture(st)
-    let value: String = parse_expected(st, -1)
+    let value: String = parse_expected(st, expected)
     let prelude: String = end_capture(st, previous)
     ivec_set(st, 22, mode)
     if str_eq(prelude, "") {
@@ -1389,7 +1388,7 @@ fn parse_with(st: i64) -> String {
             advance(st)
             advance(st)
         }
-        let value: String = parse_with_binding(st)
+        let value: String = parse_scoped_expr(st, -1)
         let ty: i64 = get_last_ty(st)
         let id: i64 = context_type_id(st, ty)
         if named_mem || ty == arena {
@@ -1698,6 +1697,53 @@ fn match_required_arms(st: i64, ty: i64) -> i64 {
     return -1
 }
 
+fn kir_match_arm(pattern: String, branch: String) -> String {
+    if str_eq(pattern, "DEFAULT") {
+        return " (default " ++ branch ++ ")"
+    }
+    return " (arm " ++ str_slice(pattern, 4, str_len(pattern)) ++ " " ++ branch ++ ")"
+}
+
+fn match_arm_branch(arms: i64, index: i64, value_mode: bool) -> String {
+    if value_mode {
+        return branch_at(arms, index)
+    }
+    return effect_branch(arms, index)
+}
+
+fn guarded_match(patterns: i64, guards: i64, arms: i64, count: i64, scrutinee: String, result_type: String, value_mode: bool) -> String {
+    let match_result: String = "(match_expr " ++ result_type ++ " " ++ scrutinee
+    let mut fallback: String = ""
+    let mut i: i64 = count - 1
+    while i >= 0 {
+        let pattern: String = svec_get(patterns, i)
+        let mut branch: String = match_arm_branch(arms, i, value_mode)
+        let mut condition: String = svec_get(guards, i)
+        let wildcard: bool = str_eq(pattern, "DEFAULT")
+        if str_eq(condition, "") {
+            if wildcard {
+                fallback = branch
+            } else {
+                let mut otherwise: String = ""
+                if !str_eq(fallback, "") {
+                    otherwise = kir_match_arm("DEFAULT", fallback)
+                }
+                fallback = match_result ++ kir_match_arm(pattern, branch) ++ otherwise ++ ")"
+            }
+        } else {
+            if !wildcard {
+                // Bind the payload for the guard only when the pattern matches.
+                // Rebind it for the selected body without evaluating the guard again.
+                condition = "(match_expr bool " ++ scrutinee ++ kir_match_arm(pattern, condition) ++ " (default (bool 0)))"
+                branch = match_result ++ kir_match_arm(pattern, branch) ++ ")"
+            }
+            fallback = "(ifexpr " ++ result_type ++ " " ++ condition ++ " " ++ branch ++ " " ++ fallback ++ ")"
+        }
+        i -= 1
+    }
+    return fallback
+}
+
 fn parse_match(st: i64, mode: i64) -> String {
     let pos: i64 = cur_pos(st)
     advance(st)
@@ -1711,16 +1757,26 @@ fn parse_match(st: i64, mode: i64) -> String {
         report_error_at(st, pos, "E0202", "cannot match a void value")
     }
     let patterns: i64 = svec_new()
+    let guards: i64 = svec_new()
     let keys: i64 = svec_new()
     let arm_positions: i64 = ivec_new()
     let arms: i64 = operand_list()
-    let mut has_default: bool = false
+    let required: i64 = match_required_arms(st, ty)
+    let mut covered: i64 = 0
+    let mut exhaustive: bool = false
+    let mut has_guard: bool = false
     let mut emitted_arms: i64 = 0
     let mut arms_exit: bool = true
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         let arm_pos: i64 = cur_pos(st)
         let base: i64 = var_count(st)
         let pattern: String = parse_match_pattern(st, ty, keys)
+        let mut guard: String = ""
+        if !str_eq(pattern, "") && consume_kw(st, "if") {
+            let guard_pos: i64 = cur_pos(st)
+            guard = parse_scoped_expr(st, 2)
+            let _bool: bool = require_type(st, guard_pos, 2, get_last_ty(st), "match guard")
+        }
         if str_eq(pattern, "") || !expect_kind(st, 21, "`=>` after the pattern") {
             restore_vars(st, base)
             set_last_ty(st, -1)
@@ -1728,24 +1784,30 @@ fn parse_match(st: i64, mode: i64) -> String {
         }
         let count: i64 = svec_len(keys)
         let key: String = svec_get(keys, count - 1)
-        let mut j: i64 = 0
-        while j + 1 < count {
-            if str_eq(svec_get(keys, j), key) {
-                report_error_at(st, arm_pos, "E0200", "duplicate match arm `" ++ key ++ "`")
-                break
+        let guarded: bool = !str_eq(guard, "")
+        if !guarded {
+            let mut j: i64 = 0
+            while j + 1 < count {
+                if str_eq(svec_get(guards, j), "") && str_eq(svec_get(keys, j), key) {
+                    report_error_at(st, arm_pos, "E0200", "duplicate match arm `" ++ key ++ "`")
+                    break
+                }
+                j += 1
             }
-            j += 1
+            if j + 1 == count {
+                covered += 1
+            }
         }
         parse_branch(st, arms)
         let _pattern: i64 = svec_push(patterns, pattern)
+        let _guard: i64 = svec_push(guards, guard)
         let _position: i64 = ivec_push(arm_positions, arm_pos)
         restore_vars(st, base)
-        if !has_default {
+        if !exhaustive {
             emitted_arms = count
             arms_exit = arms_exit && block_exits(st)
-        }
-        if str_eq(key, "_") {
-            has_default = true
+            has_guard = has_guard || guarded
+            exhaustive = !guarded && (str_eq(key, "_") || covered == required)
         }
         let _comma: bool = consume_kind(st, 44)
         while consume_kind(st, 59) {}
@@ -1757,8 +1819,6 @@ fn parse_match(st: i64, mode: i64) -> String {
     }
     let _close: bool = expect_kind(st, 125, "`}` after match arms")
     let arm_count: i64 = svec_len(patterns)
-    let required: i64 = match_required_arms(st, ty)
-    let exhaustive: bool = has_default || (required >= 0 && arm_count == required)
     if arm_count == 0 || !exhaustive {
         report_error_at(st, pos, "E0205", "non-exhaustive match")
     }
@@ -1781,28 +1841,24 @@ fn parse_match(st: i64, mode: i64) -> String {
         }
         i += 1
     }
-    let result: i64 = buf_new()
-    buf_push_str(result, "(match_expr " ++ ty_to_kir(st, result_ty) ++ " " ++ scrutinee)
-    i = 0
-    while i < emitted_arms {
-        let pattern: String = svec_get(patterns, i)
-        if str_eq(pattern, "DEFAULT") {
-            buf_push_str(result, " (default ")
-        } else {
-            buf_push_str(result, " (arm " ++ str_slice(pattern, 4, str_len(pattern)) ++ " ")
-        }
-        if value_mode {
-            buf_push_str(result, branch_at(arms, i))
-        } else {
-            buf_push_str(result, effect_branch(arms, i))
+    let result_type: String = ty_to_kir(st, result_ty)
+    let mut value: String = ""
+    if has_guard && exhaustive {
+        let saved: String = temporary_value(st, ty, scrutinee)
+        value = guarded_match(patterns, guards, arms, emitted_arms, saved, result_type, value_mode)
+    } else {
+        let result: i64 = buf_new()
+        buf_push_str(result, "(match_expr " ++ result_type ++ " " ++ scrutinee)
+        i = 0
+        while i < emitted_arms {
+            buf_push_str(result, kir_match_arm(svec_get(patterns, i), match_arm_branch(arms, i, value_mode)))
+            i += 1
         }
         buf_push_str(result, ")")
-        i += 1
+        value = buf_as_str(result)
     }
-    buf_push_str(result, ")")
     set_last_ty(st, result_ty)
     set_block_exit(st, exhaustive && arms_exit)
-    let value: String = buf_as_str(result)
     if mode == 2 && block_exits(st) && !inferred {
         emit_stmt(st, "EXPR", "expr", " " ++ value)
         return ""
