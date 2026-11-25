@@ -1,0 +1,246 @@
+//! End-to-end checks for the Wave 1C standard library modules.
+
+package fixtures.std_ergonomics_demo
+
+import std.fmt
+import std.validate
+import std.err
+import std.cli
+import std.config
+import std.json
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_eq(if passed { 1 } else { 0 }, 1)
+}
+
+fn test_fmt() -> void {
+    require("decimal zero", fmt_i64(0) == "0")
+    require("decimal minimum", fmt_i64(-9223372036854775808) == "-9223372036854775808")
+    require("decimal maximum", fmt_i64(9223372036854775807) == "9223372036854775807")
+    require("lowercase hex", fmt_hex_lower(48879) == "beef")
+    require("uppercase hex", fmt_hex_upper(48879) == "BEEF")
+    require("negative hex", fmt_hex_lower(-1) == "ffffffffffffffff")
+    require("bool", fmt_bool(true) == "true" && fmt_bool(false) == "false")
+    require("debug string", fmt_debug_str("猫\n\t\"\\") == "\"猫\\n\\t\\\"\\\\\"")
+
+    let mut text = StringWriter.create()
+    require("growing writer", match text.write_str("keel") { Ok(_) => true, Err(_) => false, })
+    require("growing writer append", match text.write_str("fmt") { Ok(_) => true, Err(_) => false, })
+    let owned = text.finish()
+    text.close()
+    require("snapshot survives close", owned == "keelfmt")
+
+    let mut bounded = BoundedWriter.create(4)
+    defer bounded.close()
+    require("bounded write", match format_to(bounded, "猫") { Ok(_) => true, Err(_) => false, })
+    require("bounded overflow", match format_to(bounded, "ab") {
+        Ok(_) => false,
+        Err(e) => e == FmtErr.BufferFull,
+    })
+    require("bounded prefix", bounded.finish() == "猫")
+    require("bounded exact fit", match bounded.write_str("!") { Ok(_) => true, Err(_) => false, })
+    require("bounded final text", bounded.finish() == "猫!")
+    println("std.fmt PASS")
+}
+
+fn test_validate() -> void {
+    let violations = Validator.create()
+        .check_range_i64("port", 0, 1, 65535)
+        .check_min_len("name", "a", 2)
+        .check_max_len("name", "猫", 2)
+        .check_non_empty("token", "")
+        .check_invariant("tls", false, "requires a token")
+
+    require("violation count", violations.violation_count() == 5)
+    require("typed violations", match violations.violation_at(1) {
+        Some(v) => v.field == "name" && v.rule == "min_len" && v.message == "must be at least 2 bytes",
+        None => false,
+    })
+    let summary = "port [range_i64]: must be between 1 and 65535\n" ++
+        "name [min_len]: must be at least 2 bytes\n" ++
+        "name [max_len]: must be at most 2 bytes\n" ++
+        "token [non_empty]: must be non-empty\n" ++
+        "tls [invariant]: requires a token"
+    require("ordered summary", violations.summary() == summary)
+    require("all violations returned", match violations.finish() {
+        Ok(_) => false,
+        Err(report) => report == summary,
+    })
+
+    let valid = Validator.create()
+        .check_range_i64("port", 8080, 1, 65535)
+        .check_min_len("name", "猫", 3)
+        .check_max_len("name", "猫", 3)
+        .check_non_empty("token", "present")
+        .check_invariant("tls", true, "requires a token")
+    require("empty summary", valid.violation_count() == 0 && valid.summary() == "")
+    require("valid input", match valid.finish() { Ok(_) => true, Err(_) => false, })
+    println("std.validate PASS")
+}
+
+fn test_err() -> void {
+    let ok: Result[i64, ErrReport] = Ok(42)
+    require("map_ctx forwards Ok", (map_ctx[i64](ok, "phase", "unused") catch |_| { 0 }) == 42)
+    let empty: Result[void, ErrReport] = Ok(void)
+    require("map_ctx supports void", match map_ctx[void](empty, "phase", "unused") {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    let failure = err_new("CONFIG", "cannot load")
+    require("bare error", failure.render() == "[CONFIG] cannot load")
+    let failed: Result[i64, ErrReport] = Err(failure.with_ctx("file", "app.json"))
+    let mapped = map_ctx[i64](failed, "phase", "startup")
+    require("layered error context", match mapped {
+        Ok(_) => false,
+        Err(report) => report.context_text == "file=app.json, phase=startup" &&
+            report.render() == "[CONFIG] cannot load (file=app.json, phase=startup)",
+    })
+    println("std.err PASS")
+}
+
+fn test_cli() -> i64 {
+    let mut schema = CliSchema.create("demo", "A typed CLI.")
+    schema = schema.add(CliOption {
+        long: "flag", short: "f", kind: CliKind.Flag, repeated: false, help: "Enable",
+    }) catch |_| { schema }
+    schema = schema.add(CliOption {
+        long: "opt", short: "o", kind: CliKind.Text, repeated: true, help: "Set a value",
+    }) catch |_| { schema }
+    schema = schema.add(CliOption {
+        long: "port", short: "p", kind: CliKind.Int, repeated: false, help: "Listen port",
+    }) catch |_| { schema }
+
+    let args = CliArgs.create().push("--flag").push("--opt=one=two").push("-p").push("8080")
+        .push("--opt").push("two").push("-o").push("").push("file").push("--").push("--help").push("-p")
+    let outcome = parse(args, schema) catch |_| { CliOutcome.Help }
+    let port = match outcome {
+        CliOutcome.Parsed(parsed) => {
+            require("long flag", match parsed.option("flag") {
+                Some(value) => value == CliValue.Flag,
+                None => false,
+            })
+            require("attached and detached options", match parsed.option_at("opt", 0) {
+                Some(value) => value == CliValue.Text("one=two"),
+                None => false,
+            } && match parsed.option_at("opt", 1) {
+                Some(value) => value == CliValue.Text("two"),
+                None => false,
+            } && match parsed.option_at("opt", 2) {
+                Some(value) => value == CliValue.Text(""),
+                None => false,
+            })
+            require("sentinel and positional order", parsed.positional_count() == 3 &&
+                (parsed.positional_at(0) orelse "") == "file" &&
+                (parsed.positional_at(1) orelse "") == "--help" &&
+                (parsed.positional_at(2) orelse "") == "-p")
+            match parsed.option("port") {
+                Some(value) => match value {
+                    CliValue.Int(number) => number,
+                    _ => 0,
+                },
+                None => 0,
+            }
+        },
+        CliOutcome.Help => 0,
+    }
+    require("short integer option", port == 8080)
+    require("short flag", match parse(CliArgs.create().push("-f"), schema) {
+        Ok(o) => match o {
+            CliOutcome.Parsed(parsed) => match parsed.option("flag") {
+                Some(value) => value == CliValue.Flag,
+                None => false,
+            },
+            CliOutcome.Help => false,
+        },
+        Err(_) => false,
+    })
+    require("help request", match parse(CliArgs.create().push("--help"), schema) {
+        Ok(o) => o == CliOutcome.Help,
+        Err(_) => false,
+    })
+    require("deterministic help", render_help(schema) == "Usage: demo [options] [--] [args...]\n" ++
+        "\nA typed CLI.\n\nOptions:\n  -f, --flag\tEnable\n  -o, --opt <text> (repeatable)\tSet a value\n" ++
+        "  -p, --port <int>\tListen port\n  -h, --help\tShow this help\n")
+    require("unknown flag", match parse(CliArgs.create().push("file").push("--unknown"), schema) {
+        Err(e) => e.kind == CliErr.UnknownFlag && e.index == 1 && e.arg == "--unknown",
+        Ok(_) => false,
+    })
+    require("missing value before sentinel", match parse(CliArgs.create().push("-p").push("--"), schema) {
+        Err(e) => e.kind == CliErr.MissingValue && e.index == 0 &&
+            (e.expected orelse CliKind.Text) == CliKind.Int,
+        Ok(_) => false,
+    })
+    require("invalid integer", match parse(CliArgs.create().push("--port=8z"), schema) {
+        Err(e) => e.kind == CliErr.InvalidInt && e.index == 0 && e.arg == "--port=8z",
+        Ok(_) => false,
+    })
+    require("integer overflow", match parse(CliArgs.create().push("-p").push("9223372036854775808"), schema) {
+        Err(e) => e.kind == CliErr.InvalidInt && e.index == 1 &&
+            (e.expected orelse CliKind.Text) == CliKind.Int,
+        Ok(_) => false,
+    })
+    require("signed integer minimum", match parse(CliArgs.create().push("-p").push("-9223372036854775808"), schema) {
+        Ok(o) => match o {
+            CliOutcome.Parsed(parsed) => (parsed.option("port") orelse CliValue.Flag) == CliValue.Int(-9223372036854775808),
+            CliOutcome.Help => false,
+        },
+        Err(_) => false,
+    })
+    require("duplicate scalar option", match parse(CliArgs.create().push("-f").push("--flag"), schema) {
+        Err(e) => e.kind == CliErr.DuplicateOption && e.index == 1,
+        Ok(_) => false,
+    })
+    require("duplicate short name", match schema.add(CliOption {
+        long: "other", short: "f", kind: CliKind.Flag, repeated: false, help: "Other",
+    }) {
+        Err(e) => e == CliSchemaErr.DuplicateShort("f"),
+        Ok(_) => false,
+    })
+    println("std.cli PASS")
+    return port
+}
+
+fn require_config(cfg: Config, key: String, value: ConfigValue, source: ConfigSource) -> void {
+    require("config " ++ key, match cfg.get(key) {
+        Some(entry) => entry.value == value && entry.source == source,
+        None => false,
+    })
+}
+
+fn test_config(port: i64) -> void {
+    let empty = ConfigLayer.create()
+    let defaults = empty.set("port", ConfigValue.Int(80)).set("host", ConfigValue.Text("localhost"))
+    let number = json_parse_value("443") catch |_| { JsonVal.Null }
+    let file = empty.set_json("port", number).set_json("nullable", JsonVal.Null)
+    let env = empty.set("port", ConfigValue.Int(8443)).set("token", ConfigValue.Secret(SecretString.create("test-token")))
+    let cli = empty.set("port", ConfigValue.Int(9000)).set("port", ConfigValue.Int(port))
+
+    require_config(resolve(defaults, empty, empty, empty), "port", ConfigValue.Int(80), ConfigSource.Default)
+    require_config(resolve(defaults, file, empty, empty), "port", ConfigValue.Int(443), ConfigSource.File)
+    require_config(resolve(defaults, file, env, empty), "port", ConfigValue.Int(8443), ConfigSource.Env)
+    let cfg = resolve(defaults, file, env, cli)
+    require_config(cfg, "port", ConfigValue.Int(8080), ConfigSource.Cli)
+    require_config(cfg, "host", ConfigValue.Text("localhost"), ConfigSource.Default)
+    require_config(cfg, "nullable", ConfigValue.Null, ConfigSource.File)
+    require("absent config key", match cfg.get("missing") { Some(_) => false, None => true, })
+    require("secret is redacted", match cfg.get("token") {
+        Some(entry) => match entry.value {
+            ConfigValue.Secret(secret) => entry.source == ConfigSource.Env &&
+                secret.display_redacted() == "[REDACTED]" && secret.expose() == "test-token",
+            _ => false,
+        },
+        None => false,
+    })
+    println("std.config PASS")
+}
+
+fn main() -> i64 {
+    test_fmt()
+    test_validate()
+    test_err()
+    test_config(test_cli())
+    return 0
+}
