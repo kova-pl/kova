@@ -3,7 +3,7 @@ package keelc_stage1
 import runtime_abi
 import state
 
-fn lookup_aggregate(st: i64, name: String) -> i64 {
+fn lookup_aggregate(st: CompilerState, name: String) -> i64 {
     let mut i: i64 = 0
     while i < ivec_len(aggregate_table(st)) {
         let kind: i64 = aggregate_kind(st, i + 6)
@@ -15,7 +15,7 @@ fn lookup_aggregate(st: i64, name: String) -> i64 {
     return -1
 }
 
-fn lookup_member(st: i64, ty: i64, name: String) -> i64 {
+fn lookup_member(st: CompilerState, ty: i64, name: String) -> i64 {
     let names: i64 = member_names(st, ty)
     let mut i: i64 = 0
     while i < svec_len(names) {
@@ -27,7 +27,7 @@ fn lookup_member(st: i64, ty: i64, name: String) -> i64 {
     return -1
 }
 
-fn append_error_members(st: i64, pos: i64, members: i64, ty: i64) -> bool {
+fn append_error_members(st: CompilerState, pos: i64, members: i64, ty: i64) -> bool {
     if aggregate_kind(st, ty) == 6 {
         let types: i64 = member_types(st, ty)
         let mut i: i64 = 0
@@ -56,7 +56,7 @@ fn append_error_members(st: i64, pos: i64, members: i64, ty: i64) -> bool {
     return true
 }
 
-fn parse_type_union(st: i64) -> i64 {
+fn parse_type_union(st: CompilerState) -> i64 {
     let pos: i64 = cur_pos(st)
     let first: i64 = parse_primary_type(st)
     if !consume_kind(st, 124) {
@@ -80,7 +80,7 @@ fn parse_type_union(st: i64) -> i64 {
     return intern_type(st, pos, 6, members)
 }
 
-fn parse_type(st: i64) -> i64 {
+fn parse_type(st: CompilerState) -> i64 {
     let pos: i64 = cur_pos(st)
     let first: i64 = parse_type_union(st)
     if consume_kind(st, 33) {
@@ -89,7 +89,7 @@ fn parse_type(st: i64) -> i64 {
     return first
 }
 
-fn parse_primary_type(st: i64) -> i64 {
+fn parse_primary_type(st: CompilerState) -> i64 {
     let pos: i64 = cur_pos(st)
     if consume_kind(st, 40) {
         let inner: i64 = parse_type(st)
@@ -111,9 +111,9 @@ fn parse_primary_type(st: i64) -> i64 {
     if !expect_kind(st, 1, "a type name") {
         return -1
     }
-    let parameter: i64 = type_parameter_index(st, ivec_get(st, 26), name)
+    let parameter: i64 = type_parameter_index(st, read_state_cell(st.active_type_params), name)
     if parameter >= 0 {
-        return ivec_get(ivec_get(st, 27), parameter)
+        return ivec_get(read_state_cell(st.active_type_args), parameter)
     }
     if str_eq(name, "Option") || str_eq(name, "Result") {
         if !expect_kind(st, 91, "`[` before type arguments") {
@@ -153,7 +153,7 @@ fn parse_primary_type(st: i64) -> i64 {
     return ty
 }
 
-fn type_parameter_index(st: i64, parameters: i64, name: String) -> i64 {
+fn type_parameter_index(st: CompilerState, parameters: i64, name: String) -> i64 {
     let mut i: i64 = 0
     while i < ivec_len(parameters) {
         if str_eq(token_text(st, ivec_get(parameters, i)), name) {
@@ -164,7 +164,7 @@ fn type_parameter_index(st: i64, parameters: i64, name: String) -> i64 {
     return -1
 }
 
-fn parse_type_parameters(st: i64) -> i64 {
+fn parse_type_parameters(st: CompilerState) -> i64 {
     let parameters: i64 = ivec_new()
     if !consume_kind(st, 91) {
         return parameters
@@ -204,7 +204,7 @@ fn parse_type_parameters(st: i64) -> i64 {
     return parameters
 }
 
-fn record_trait_bounds(st: i64, pos: i64, parameters: i64, args: i64) {
+fn record_trait_bounds(st: CompilerState, pos: i64, parameters: i64, args: i64) {
     let mut i: i64 = 0
     while i < ivec_len(parameters) {
         let parameter: i64 = ivec_get(parameters, i)
@@ -213,14 +213,14 @@ fn record_trait_bounds(st: i64, pos: i64, parameters: i64, args: i64) {
             let _site: i64 = ivec_push(check, pos)
             let _bound: i64 = ivec_push(check, parameter + 2)
             let _argument: i64 = ivec_push(check, ivec_get(args, i))
-            let _check: i64 = ivec_push(ivec_get(st, 35), check)
+            let _check: i64 = ivec_push(st.pending_trait_bounds, check)
         }
         i += 1
     }
 }
 
-fn validate_trait_bounds(st: i64) {
-    let pending: i64 = ivec_get(st, 35)
+fn validate_trait_bounds(st: CompilerState) {
+    let pending: i64 = st.pending_trait_bounds
     let mut i: i64 = 0
     while i < ivec_len(pending) {
         let check: i64 = ivec_get(pending, i)
@@ -247,7 +247,7 @@ fn validate_trait_bounds(st: i64) {
     }
 }
 
-fn skip_type_arguments(st: i64) {
+fn skip_type_arguments(st: CompilerState) {
     advance(st)
     let mut depth: i64 = 1
     while depth > 0 && peek_kind(st) != 0 {
@@ -263,7 +263,7 @@ fn skip_type_arguments(st: i64) {
     }
 }
 
-fn parse_type_arguments(st: i64) -> i64 {
+fn parse_type_arguments(st: CompilerState) -> i64 {
     advance(st)
     let args: i64 = ivec_new()
     while peek_kind(st) != 93 && peek_kind(st) != 0 {
@@ -289,7 +289,7 @@ fn name_before(left: String, right: String) -> bool {
     return str_len(left) < str_len(right)
 }
 
-fn mangle_type(st: i64, out: i64, ty: i64) {
+fn mangle_type(st: CompilerState, out: i64, ty: i64) {
     let kind: i64 = aggregate_kind(st, ty)
     if kind == 0 || kind == 10 {
         buf_push_str(out, ty_to_kir(st, ty))
@@ -341,7 +341,7 @@ fn mangle_type(st: i64, out: i64, ty: i64) {
 }
 
 // Type keys are self-delimiting and "$" is reserved to the compiler.
-fn specialized_name(st: i64, name: String, args: i64) -> String {
+fn specialized_name(st: CompilerState, name: String, args: i64) -> String {
     let out: i64 = buf_new()
     buf_push_str(out, name ++ "$")
     let mut i: i64 = 0
@@ -352,8 +352,8 @@ fn specialized_name(st: i64, name: String, args: i64) -> String {
     return buf_as_str(out)
 }
 
-fn lookup_aggregate_template(st: i64, name: String) -> i64 {
-    let templates: i64 = ivec_get(st, 25)
+fn lookup_aggregate_template(st: CompilerState, name: String) -> i64 {
+    let templates: i64 = st.aggregate_templates
     let mut i: i64 = 0
     while i < ivec_len(templates) {
         let entry: i64 = ivec_get(templates, i)
@@ -365,7 +365,7 @@ fn lookup_aggregate_template(st: i64, name: String) -> i64 {
     return 0
 }
 
-fn new_aggregate(st: i64, pos: i64, name: String, kind: i64, args: i64, annotations: i64) -> i64 {
+fn new_aggregate(st: CompilerState, pos: i64, name: String, kind: i64, args: i64, annotations: i64) -> i64 {
     let entry: i64 = ivec_new()
     let kir: i64 = svec_new()
     let _name: i64 = svec_push(kir, name)
@@ -385,7 +385,7 @@ fn new_aggregate(st: i64, pos: i64, name: String, kind: i64, args: i64, annotati
     return ivec_push(aggregate_table(st), entry) + 6
 }
 
-fn hash_context_type(st: i64, pos: i64, name: String) -> i64 {
+fn hash_context_type(st: CompilerState, pos: i64, name: String) -> i64 {
     // The modulus and multiplier keep every intermediate in signed i64.
     let mut hash: i64 = 1
     let mut i: i64 = 0
@@ -405,7 +405,7 @@ fn hash_context_type(st: i64, pos: i64, name: String) -> i64 {
     return id
 }
 
-fn aggregate_arguments(st: i64, ty: i64) -> i64 {
+fn aggregate_arguments(st: CompilerState, ty: i64) -> i64 {
     let kind: i64 = aggregate_kind(st, ty)
     if kind < 1 || kind > 3 {
         return 0
@@ -413,7 +413,7 @@ fn aggregate_arguments(st: i64, ty: i64) -> i64 {
     return ivec_get(aggregate_entry(st, ty), 5)
 }
 
-fn instantiate_aggregate(st: i64, pos: i64, name: String, args: i64) -> i64 {
+fn instantiate_aggregate(st: CompilerState, pos: i64, name: String, args: i64) -> i64 {
     let template: i64 = lookup_aggregate_template(st, name)
     let parameters: i64 = ivec_get(template, 2)
     if template == 0 || ivec_len(parameters) != ivec_len(args) {
@@ -428,7 +428,7 @@ fn instantiate_aggregate(st: i64, pos: i64, name: String, args: i64) -> i64 {
     if existing >= 0 {
         return existing
     }
-    let depth: i64 = ivec_get(st, 28)
+    let depth: i64 = read_state_cell(st.aggregate_specialization_depth)
     if depth == 128 {
         report_error_at(st, pos, "E0202", "aggregate specialization is recursively expanding")
         return -1
@@ -437,21 +437,21 @@ fn instantiate_aggregate(st: i64, pos: i64, name: String, args: i64) -> i64 {
     let ty: i64 = new_aggregate(st, ivec_get(template, 0), mangled, kind, args, ivec_get(template, 4))
     record_trait_bounds(st, pos, parameters, args)
     let saved: i64 = cur_pos(st)
-    let old_parameters: i64 = ivec_get(st, 26)
-    let old_args: i64 = ivec_get(st, 27)
-    ivec_set(st, 26, parameters)
-    ivec_set(st, 27, args)
-    ivec_set(st, 28, depth + 1)
+    let old_parameters: i64 = read_state_cell(st.active_type_params)
+    let old_args: i64 = read_state_cell(st.active_type_args)
+    write_state_cell(st.active_type_params, parameters)
+    write_state_cell(st.active_type_args, args)
+    write_state_cell(st.aggregate_specialization_depth, depth + 1)
     set_pos(st, ivec_get(template, 3))
     let _ok: bool = parse_aggregate_body(st, ty)
     set_pos(st, saved)
-    ivec_set(st, 26, old_parameters)
-    ivec_set(st, 27, old_args)
-    ivec_set(st, 28, depth)
+    write_state_cell(st.active_type_params, old_parameters)
+    write_state_cell(st.active_type_args, old_args)
+    write_state_cell(st.aggregate_specialization_depth, depth)
     return ty
 }
 
-fn declare_aggregate(st: i64, pos: i64, kind: i64, annotations: i64) {
+fn declare_aggregate(st: CompilerState, pos: i64, kind: i64, annotations: i64) {
     let name: String = token_text(st, pos)
     if scalar_type(name) >= 0 || str_eq(name, "Option") || str_eq(name, "Result") || str_eq(name, "ArenaMgr") || lookup_aggregate(st, name) >= 0 || lookup_aggregate_template(st, name) != 0 || lookup_trait(st, name) >= 0 {
         report_error_at(st, pos, "E0200", "duplicate type definition `" ++ name ++ "`")
@@ -467,7 +467,7 @@ fn declare_aggregate(st: i64, pos: i64, kind: i64, annotations: i64) {
         let _params: i64 = ivec_push(template, parameters)
         let _body: i64 = ivec_push(template, cur_pos(st))
         let _annotations: i64 = ivec_push(template, annotations)
-        let _entry: i64 = ivec_push(ivec_get(st, 25), template)
+        let _entry: i64 = ivec_push(st.aggregate_templates, template)
     } else {
         let _type: i64 = new_aggregate(st, pos, name, kind, 0, annotations)
     }
@@ -476,7 +476,7 @@ fn declare_aggregate(st: i64, pos: i64, kind: i64, annotations: i64) {
 
 // Discover names before resolving any field or function types, including
 // references to later declarations and types in other loaded modules.
-fn collect_aggregate_names(st: i64, start: i64) {
+fn collect_aggregate_names(st: CompilerState, start: i64) {
     set_pos(st, start)
     let mut depth: i64 = 0
     while peek_kind(st) != 0 {
@@ -509,7 +509,7 @@ fn collect_aggregate_names(st: i64, start: i64) {
 
 // Recognize layout and context attributes in the name pass. Other
 // annotations may carry parenthesized arguments without affecting layout.
-fn parse_decl_prefix(st: i64) -> i64 {
+fn parse_decl_prefix(st: CompilerState) -> i64 {
     let mut flags: i64 = 0
     let _pub: bool = consume_kw(st, "pub")
     while consume_kind(st, 64) {
@@ -553,7 +553,7 @@ fn parse_decl_prefix(st: i64) -> i64 {
     return flags
 }
 
-fn parse_aggregate_decl(st: i64) -> bool {
+fn parse_aggregate_decl(st: CompilerState) -> bool {
     let name: String = peek_text(st)
     if !expect_kind(st, 1, "an aggregate name") {
         return false
@@ -569,7 +569,7 @@ fn parse_aggregate_decl(st: i64) -> bool {
     return parse_aggregate_body(st, ty)
 }
 
-fn parse_aggregate_body(st: i64, ty: i64) -> bool {
+fn parse_aggregate_body(st: CompilerState, ty: i64) -> bool {
     if !expect_kind(st, 123, "`{` before aggregate members") {
         return false
     }
@@ -579,7 +579,7 @@ fn parse_aggregate_body(st: i64, ty: i64) -> bool {
     return parse_struct_body(st, ty)
 }
 
-fn parse_struct_body(st: i64, ty: i64) -> bool {
+fn parse_struct_body(st: CompilerState, ty: i64) -> bool {
     let name: String = aggregate_name(st, ty)
     let decl: i64 = buf_new()
     if aggregate_kind(st, ty) == 2 {
@@ -619,7 +619,7 @@ fn parse_struct_body(st: i64, ty: i64) -> bool {
     return true
 }
 
-fn parse_enum_body(st: i64, ty: i64) -> bool {
+fn parse_enum_body(st: CompilerState, ty: i64) -> bool {
     let pos: i64 = ivec_get(aggregate_entry(st, ty), 0)
     let name: String = aggregate_name(st, ty)
     let decl: i64 = buf_new()
@@ -676,11 +676,11 @@ fn parse_enum_body(st: i64, ty: i64) -> bool {
     return true
 }
 
-fn save_aggregate_declaration(st: i64, ty: i64, line: String) {
+fn save_aggregate_declaration(st: CompilerState, ty: i64, line: String) {
     svec_set(ivec_get(aggregate_entry(st, ty), 4), 1, line)
 }
 
-fn emit_aggregate_declarations(st: i64) {
+fn emit_aggregate_declarations(st: CompilerState) {
     let mut ty: i64 = 6
     while ty < ivec_len(aggregate_table(st)) + 6 {
         if aggregate_kind(st, ty) <= 3 || aggregate_kind(st, ty) == 7 {
@@ -690,7 +690,7 @@ fn emit_aggregate_declarations(st: i64) {
     }
 }
 
-fn validate_layout(st: i64, ty: i64, marks: i64) {
+fn validate_layout(st: CompilerState, ty: i64, marks: i64) {
     if ty < 6 || aggregate_kind(st, ty) >= 7 || ivec_get(marks, ty - 6) == 2 {
         return
     }
@@ -721,7 +721,7 @@ fn validate_layout(st: i64, ty: i64, marks: i64) {
     ivec_set(marks, ty - 6, 2)
 }
 
-fn validate_aggregate_layouts(st: i64) {
+fn validate_aggregate_layouts(st: CompilerState) {
     let count: i64 = ivec_len(aggregate_table(st))
     let marks: i64 = ivec_new()
     let mut i: i64 = 0
