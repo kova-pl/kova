@@ -249,7 +249,12 @@ private:
                     }
                     st->setBody({i32_ty(), llvm::ArrayType::get(i8_ty(), max_payload)});
                     return st;
+                } else if constexpr (std::is_same_v<T, sema::KeyTypeSem> ||
+                                     std::is_same_v<T, sema::FnTypeSem>) {
+                    if constexpr (std::is_same_v<T, sema::KeyTypeSem>) return i64_ty();
+                    else return ptr_ty();
                 } else if constexpr (std::is_same_v<T, sema::OptionTypeSem>) {
+                    if (tp_.is_heap_ref(v.inner)) return ptr_ty();
                     llvm::Type* inner = (tp_.is_unknown(v.inner) || tp_.is_error(v.inner) || v.inner == tp_.void_type())
                                             ? static_cast<llvm::Type*>(i8_ty())
                                             : llvm_type(v.inner);
@@ -329,10 +334,34 @@ private:
         }
     }
 
+    static bool arena_ffi_name(std::string_view name) {
+        return name == "keel_arena_create" || name == "keel_arena_destroy" ||
+            name == "keel_arena_used" || name == "keel_arena_live";
+    }
+
+    llvm::Value* manager_handle(const ir::IrExpr& expr) {
+        auto* value = emit_expr(expr);
+        if (expr.type == tp_.arena_mgr_type()) return value;
+        const auto& fields = std::get<sema::StructTypeSem>(tp_.get(expr.type).kind).fields;
+        const auto handle = std::ranges::find(fields, "handle", &sema::StructFieldSem::name);
+        return builder_.CreateIntToPtr(
+            builder_.CreateExtractValue(value, static_cast<unsigned>(handle - fields.begin())), ptr_ty());
+    }
+
+    llvm::Value* option_present(llvm::Value* value) {
+        return value->getType()->isPointerTy() ? builder_.CreateIsNotNull(value)
+                                               : builder_.CreateExtractValue(value, 0);
+    }
+
+    llvm::Value* option_payload(llvm::Value* value) {
+        return value->getType()->isPointerTy() ? value : builder_.CreateExtractValue(value, 1);
+    }
+
     void declare_functions() {
         for (const auto& fn : mod_.functions) {
             std::vector<llvm::Type*> params;
             for (const auto& p : fn.params) params.push_back(llvm_type(p.type));
+            if (fn.is_extern && arena_ffi_name(fn.name)) continue;
             auto* ft = llvm::FunctionType::get(llvm_type(fn.ret_type), params, false);
             std::string sym_name = fn.is_extern ? fn.name : ("keel_fn_" + fn.name);
             auto* lfn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage,
@@ -641,11 +670,14 @@ private:
             }
         }
         if (tp_.is_option(to_ty) && tp_.is_option(from_ty)) {
-            auto* slot = create_entry_alloca(dst_t, "opt_coerce");
-            builder_.CreateStore(llvm::Constant::getNullValue(dst_t), slot);
-            llvm::Value* is_some = builder_.CreateExtractValue(v, 0);
-            builder_.CreateStore(is_some, builder_.CreateStructGEP(dst_t, slot, 0));
-            return builder_.CreateLoad(dst_t, slot);
+            const auto source = std::get<sema::OptionTypeSem>(tp_.get(from_ty).kind).inner;
+            const auto destination = std::get<sema::OptionTypeSem>(tp_.get(to_ty).kind).inner;
+            auto* zero = llvm::Constant::getNullValue(dst_t);
+            if (tp_.is_unknown(source)) return zero;
+            auto* payload = coerce_value(option_payload(v), source, destination);
+            if (tp_.is_ref_option(to_ty)) return builder_.CreateSelect(option_present(v), payload, zero);
+            auto* wrapped = builder_.CreateInsertValue(zero, option_present(v), 0);
+            return builder_.CreateInsertValue(wrapped, payload, 1);
         }
         if (tp_.is_result(to_ty) && tp_.is_result(from_ty)) {
             const auto& r_from = std::get<sema::ResultTypeSem>(tp_.get(from_ty).kind);
@@ -893,19 +925,24 @@ private:
                     return llvm::ConstantInt::get(i1_ty(), e.value ? 1 : 0);
                 } else if constexpr (std::is_same_v<T, ir::IrVoidLit>) {
                     return nullptr;
+                } else if constexpr (std::is_same_v<T, ir::IrSizeOf>) {
+                    auto* subject = llvm_type(e.subject);
+                    const auto size = subject->isSized() ? llvm_mod_->getDataLayout().getTypeAllocSize(subject).getFixedValue() : 0;
+                    return llvm::ConstantInt::get(i64_ty(), size);
                 } else if constexpr (std::is_same_v<T, ir::IrVar>) {
                     if (auto* found = lookup_var(e.name)) {
                         return builder_.CreateLoad(llvm_type(found->second), found->first, e.name);
                     }
                     return llvm::Constant::getNullValue(llvm_type(expr.type));
                 } else if constexpr (std::is_same_v<T, ir::IrNew>) {
+                    llvm::Value* manager = e.manager ? manager_handle(*e.manager)
+                        : llvm::ConstantPointerNull::get(ptr_ty());
                     llvm::Value* init_val = emit_expr(*e.init);
                     llvm::Type* inner_ty = llvm_type(e.init->type);
                     const uint64_t sz = llvm_mod_->getDataLayout().getTypeAllocSize(inner_ty);
                     llvm::Value* heap_ptr = builder_.CreateCall(
                         fn_map_["keel_arena_alloc"],
-                        {llvm::ConstantPointerNull::get(ptr_ty()),
-                         llvm::ConstantInt::get(i64_ty(), sz > 0 ? sz : 8)});
+                        {manager, llvm::ConstantInt::get(i64_ty(), sz > 0 ? sz : 8)});
                     builder_.CreateStore(init_val, heap_ptr);
                     return heap_ptr;
                 } else if constexpr (std::is_same_v<T, ir::IrIntOp>) {
@@ -969,9 +1006,14 @@ private:
                             sema::SemTypeId inner = std::get<sema::HeapRefSem>(tp_.get(e.args[i]->type).kind).inner;
                             av = builder_.CreateLoad(llvm_type(inner), av);
                         }
+                        if (arena_ffi_name(target) && callee->getArg(i)->getType()->isPointerTy() &&
+                            av->getType()->isIntegerTy()) av = builder_.CreateIntToPtr(av, ptr_ty());
                         args.push_back(av);
                     }
                     llvm::CallInst* ci = builder_.CreateCall(callee, args);
+                    if (target == "keel_arena_create" && expr.type == tp_.i64_type()) {
+                        return builder_.CreatePtrToInt(ci, i64_ty());
+                    }
                     return callee->getReturnType()->isVoidTy() ? nullptr : static_cast<llvm::Value*>(ci);
                 } else if constexpr (std::is_same_v<T, ir::IrField>) {
                     if (tp_.is_heap_ref(e.base->type)) {
@@ -1008,6 +1050,10 @@ private:
                     return builder_.CreateLoad(st, slot);
                 } else if constexpr (std::is_same_v<T, ir::IrWrap>) {
                     llvm::Type* wt = llvm_type(expr.type);
+                    if (tp_.is_ref_option(expr.type)) {
+                        return e.kind == ir::IrWrap::Kind::Some ? emit_expr(*e.value)
+                                                               : llvm::ConstantPointerNull::get(ptr_ty());
+                    }
                     auto* slot = create_entry_alloca(wt, "wrap");
                     builder_.CreateStore(llvm::Constant::getNullValue(wt), slot);
                     if (e.kind == ir::IrWrap::Kind::Ok) {
@@ -1069,7 +1115,7 @@ private:
                     return builder_.CreateExtractValue(rv, 1, "try.ok_val");
                 } else if constexpr (std::is_same_v<T, ir::IrOrelse>) {
                     llvm::Value* ov = emit_expr(*e.lhs);
-                    llvm::Value* is_some = builder_.CreateExtractValue(ov, 0, "orelse.is_some");
+                    llvm::Value* is_some = option_present(ov);
                     llvm::Type* res_t = llvm_type(expr.type);
                     auto* res_slot = create_entry_alloca(res_t, "orelse.res");
 
@@ -1079,7 +1125,7 @@ private:
                     builder_.CreateCondBr(is_some, some_bb, none_bb);
 
                     builder_.SetInsertPoint(some_bb);
-                    builder_.CreateStore(builder_.CreateExtractValue(ov, 1), res_slot);
+                    builder_.CreateStore(option_payload(ov), res_slot);
                     builder_.CreateBr(end_bb);
 
                     builder_.SetInsertPoint(none_bb);
@@ -1203,11 +1249,11 @@ private:
                                 break;
                             case ir::IrMatchArm::PatKind::Some:
                             case ir::IrMatchArm::PatKind::Ok:
-                                matched = builder_.CreateExtractValue(scr_val, 0);
+                                matched = option_present(scr_val);
                                 break;
                             case ir::IrMatchArm::PatKind::None:
                             case ir::IrMatchArm::PatKind::Err:
-                                matched = builder_.CreateNot(builder_.CreateExtractValue(scr_val, 0));
+                                matched = builder_.CreateNot(option_present(scr_val));
                                 break;
                             case ir::IrMatchArm::PatKind::EnumVariant: {
                                 llvm::Value* tag = builder_.CreateExtractValue(scr_val, 0);
@@ -1239,7 +1285,7 @@ private:
                                 if (arm.bindings[0] != "_" && !arm.binding_types.empty()) {
                                     llvm::Type* bt = llvm_type(arm.binding_types[0]);
                                     auto* bslot = create_entry_alloca(bt, arm.bindings[0]);
-                                    builder_.CreateStore(builder_.CreateExtractValue(scr_val, 1), bslot);
+                                    builder_.CreateStore(option_payload(scr_val), bslot);
                                     scopes_.back()[arm.bindings[0]] = {bslot, arm.binding_types[0]};
                                 }
                             } else if (arm.pat_kind == ir::IrMatchArm::PatKind::Err) {
@@ -1290,8 +1336,8 @@ private:
                     builder_.SetInsertPoint(end_bb);
                     return res_slot ? builder_.CreateLoad(res_t, res_slot) : nullptr;
                 } else if constexpr (std::is_same_v<T, ir::IrContextGet>) {
-                    llvm::Value* raw_ptr = builder_.CreateCall(
-                        fn_map_["keel_ctx_get"], {llvm::ConstantInt::get(i64_ty(), e.context_type_id)});
+                    auto* key = e.key ? emit_expr(*e.key) : llvm::ConstantInt::get(i64_ty(), e.context_type_id);
+                    llvm::Value* raw_ptr = builder_.CreateCall(fn_map_["keel_ctx_get"], {key});
                     llvm::Value* is_non_null = builder_.CreateICmpNE(
                         raw_ptr, llvm::ConstantPointerNull::get(ptr_ty()));
 
@@ -1304,10 +1350,14 @@ private:
                     builder_.CreateCondBr(is_non_null, found_bb, end_bb);
 
                     builder_.SetInsertPoint(found_bb);
-                    builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 1),
-                                         builder_.CreateStructGEP(opt_t, opt_slot, 0));
                     llvm::Value* loaded = builder_.CreateLoad(llvm_type(e.value_type), raw_ptr);
-                    builder_.CreateStore(loaded, builder_.CreateStructGEP(opt_t, opt_slot, 1));
+                    if (tp_.is_ref_option(expr.type)) {
+                        builder_.CreateStore(loaded, opt_slot);
+                    } else {
+                        builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 1),
+                                             builder_.CreateStructGEP(opt_t, opt_slot, 0));
+                        builder_.CreateStore(loaded, builder_.CreateStructGEP(opt_t, opt_slot, 1));
+                    }
                     builder_.CreateBr(end_bb);
 
                     builder_.SetInsertPoint(end_bb);
@@ -1370,7 +1420,7 @@ private:
                 return builder_.CreateCall(ft, fn_ptr, call_args);
             } else if constexpr (std::is_same_v<T, ir::IrWithExpr>) {
                     if (e.mem_push) {
-                        llvm::Value* mgr = emit_expr(*e.mem_push);
+                        llvm::Value* mgr = manager_handle(*e.mem_push);
                         builder_.CreateCall(fn_map_["keel_mem_push"], {mgr});
                     }
                     for (const auto& p : e.pushes) {
@@ -1489,6 +1539,18 @@ bool LlvmBackend::compile_object(const ir::IrModule& mod,
     pass.run(*llvm_mod);
     dest.flush();
     return true;
+}
+
+std::vector<std::string> LlvmBackend::bootstrap_link_libraries() {
+    auto rsp = std::filesystem::path(KEEL_RT_LIB_PATH).parent_path() / "keel_backend_libs.rsp";
+    std::ifstream input(rsp);
+    std::vector<std::string> libraries;
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) libraries.push_back(std::move(line));
+    }
+    return libraries;
 }
 
 bool LlvmBackend::link_executable(const std::string& obj_path,
@@ -1836,6 +1898,10 @@ public:
                 define_type(key, line);
             } else if (!legacy_ && key == "VTABLE") {
                 vtables.push_back(i);
+            } else if (!legacy_ && key == "CTX_KEY") {
+                const auto id = unsigned_int(line, line.word());
+                check_context_type(id, parse_ty(line), line);
+                line.end();
             } else {
                 line.fail("unexpected KIR directive " + key);
             }
@@ -1950,10 +2016,16 @@ private:
             lookup(traits_, target, line, "trait");
             return tp_.make_dyn_trait(target);
         }
-        if (name == "heap" || name == "ref" || name == "opt" || name == "res" || name == "errunion") {
-            line.expect(':');
+        if (name == "heap" || name == "ref" || name == "REF" || name == "opt" ||
+            name == "opt_ref" || name == "OPT_REF" || name == "res" || name == "errunion") {
+            if (name == "ref" || name == "REF" || name == "opt_ref" || name == "OPT_REF") line.take(':');
+            else line.expect(':');
             const auto inner = parse_ty(line);
-            if (name == "heap" || name == "ref") {
+            if (name == "opt_ref" || name == "OPT_REF") {
+                require_value(inner, line);
+                return tp_.make_option(tp_.is_heap_ref(inner) ? inner : tp_.make_heap_ref(inner));
+            }
+            if (name == "heap" || name == "ref" || name == "REF") {
                 require_value(inner, line);
                 return tp_.make_heap_ref(inner);
             }
@@ -2200,6 +2272,15 @@ private:
         if (const auto it = functions_.find(fn.name); it != functions_.end() && !legacy_) {
             if (external && it->second.runtime && it->second.ret == sig.ret && it->second.params == sig.params) {
                 return;  // LlvmLowerer already declares this runtime function.
+            }
+            const bool arena_create = fn.name == "keel_arena_create";
+            const bool arena_query = fn.name == "keel_arena_used" || fn.name == "keel_arena_live";
+            const bool arena_destroy = fn.name == "keel_arena_destroy";
+            if (external && (arena_create || arena_query || arena_destroy) &&
+                sig.params == std::vector<Type>{tp_.i64_type()} &&
+                sig.ret == (arena_destroy ? tp_.void_type() : tp_.i64_type())) {
+                functions_.insert_or_assign(fn.name, std::move(sig));
+                return;
             }
             line.fail("duplicate function or incompatible runtime declaration " + fn.name);
         }
@@ -2614,11 +2695,20 @@ private:
             check_arguments(variant_name, types, payload, line);
             return expr(type, ir::IrEnumLit{std::move(name), std::move(variant_name), static_cast<int32_t>(tag), std::move(payload)});
         }
-        if (head == "new") {
+        if (head == "new" || head == "NEW" || head == "new_in" || head == "NEW_IN") {
+            ir::IrExprPtr manager;
+            if (head == "new_in" || head == "NEW_IN") {
+                manager = parse_expr(line, scope);
+                if (!tp_.is_mem_manager(manager->type)) line.fail("NEW_IN requires a memory manager");
+            }
             auto value = parse_expr(line, scope);
             require_value(value->type, line);
             const auto type = tp_.make_heap_ref(value->type);
-            return expr(type, ir::IrNew{std::move(value)});
+            return expr(type, ir::IrNew{std::move(value), std::move(manager)});
+        }
+        if (head == "sizeof") {
+            const auto subject = parse_ty(line);
+            return expr(tp_.i64_type(), ir::IrSizeOf{subject});
         }
         if (head == "wrap") return wrap(line, scope);
         if (head == "widen") {
@@ -2664,7 +2754,7 @@ private:
             const auto id = unsigned_int(line, line.word());
             const auto value = parse_ty(line);
             check_context_type(id, value, line);
-            return expr(tp_.make_option(value), ir::IrContextGet{id, value});
+            return expr(tp_.make_option(value), ir::IrContextGet{id, value, nullptr});
         }
         if (head == "make_dyn") {
             auto trait = line.word();
@@ -2912,7 +3002,7 @@ private:
 
     void with_mem(KirLine& line, Scope& inner, ir::IrWithExpr& with) {
         with.mem_push = parse_expr(line, inner);
-        check_type(tp_.arena_mgr_type(), with.mem_push->type, line);
+        if (!tp_.is_mem_manager(with.mem_push->type)) line.fail("WITH_MEM requires a memory manager");
         inner.cleanups.emplace_back(ir::IrMemPop{});
     }
 
@@ -3284,18 +3374,8 @@ extern "C" int64_t keel_backend_compile_kir(const char* kir_text,
         return 3;
     }
 
-    std::vector<std::string> extra_libs;
-    if (link_self_backend != 0) {
-        // Read exact linker flags from build/keel_backend_libs.rsp when self-linking Stage-2/3
-        std::filesystem::path rsp = std::filesystem::path(KEEL_RT_LIB_PATH).parent_path() / "keel_backend_libs.rsp";
-        std::ifstream ifs(rsp);
-        std::string line;
-        while (std::getline(ifs, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (!line.empty()) extra_libs.push_back(line);
-        }
-    }
-
+    const auto extra_libs = link_self_backend ? LlvmBackend::bootstrap_link_libraries()
+                                              : std::vector<std::string>{};
     bool ok = LlvmBackend::link_executable(obj_path, out_exe_path, err, extra_libs);
     if (!keep_obj_path || keep_obj_path[0] == '\0') {
         std::error_code ec;

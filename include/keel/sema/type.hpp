@@ -55,6 +55,11 @@ struct OptionTypeSem {
     SemTypeId inner = kInvalidType;
 };
 
+struct KeyTypeSem {
+    SemTypeId payload = kInvalidType;
+    uint64_t nominal_id = 0;
+};
+
 struct ResultTypeSem {
     SemTypeId ok = kInvalidType;
     SemTypeId err = kInvalidType;
@@ -71,7 +76,7 @@ struct FnTypeSem {
 };
 
 struct SemType {
-    std::variant<PrimType, StructTypeSem, HeapRefSem, EnumTypeSem, ErrorUnionTypeSem, OptionTypeSem, ResultTypeSem, DynTraitSem, FnTypeSem> kind;
+    std::variant<PrimType, StructTypeSem, HeapRefSem, EnumTypeSem, ErrorUnionTypeSem, OptionTypeSem, KeyTypeSem, ResultTypeSem, DynTraitSem, FnTypeSem> kind;
 };
 
 class TypePool {
@@ -167,6 +172,32 @@ public:
             }
         }
         return add(SemType{HeapRefSem{inner}});
+    }
+
+    SemTypeId make_key(SemTypeId payload, uint64_t nominal_id = 0) {
+        for (SemTypeId i = 0; i < types_.size(); ++i) {
+            if (const auto* key = std::get_if<KeyTypeSem>(&types_[i].kind);
+                key && key->payload == payload && key->nominal_id == nominal_id) return i;
+        }
+        return add(SemType{KeyTypeSem{payload, nominal_id}});
+    }
+
+    [[nodiscard]] const KeyTypeSem* key(SemTypeId id) const noexcept {
+        return id < types_.size() ? std::get_if<KeyTypeSem>(&types_[id].kind) : nullptr;
+    }
+
+    [[nodiscard]] bool is_mem_manager(SemTypeId id) const noexcept {
+        if (id == arena_mgr_id_) return true;
+        if (id >= types_.size()) return false;
+        const auto* st = std::get_if<StructTypeSem>(&types_[id].kind);
+        return st && st->defining_pkg == "std.mem" && st->name == "ArenaMgr" &&
+            std::any_of(st->fields.begin(), st->fields.end(), [&](const auto& field) {
+                return field.name == "handle" && field.type == i64_id_;
+            });
+    }
+
+    [[nodiscard]] bool is_ref_option(SemTypeId id) const noexcept {
+        return is_option(id) && is_heap_ref(std::get<OptionTypeSem>(types_[id].kind).inner);
     }
 
     SemTypeId make_option(SemTypeId inner) {
@@ -293,6 +324,11 @@ public:
                 return true;
             }
         }
+        if (const auto* destination = key(expected)) {
+            const auto* source = key(actual);
+            return source && destination->payload == source->payload &&
+                (destination->nominal_id == 0 || destination->nominal_id == source->nominal_id);
+        }
         if (auto* ra = std::get_if<ResultTypeSem>(&types_[expected].kind)) {
             if (auto* rb = std::get_if<ResultTypeSem>(&types_[actual].kind)) {
                 return compatible(ra->ok, rb->ok) && compatible(ra->err, rb->err);
@@ -349,6 +385,8 @@ public:
                     std::string s = "Opt_";
                     s += mangle(v.inner);
                     return s;
+                } else if constexpr (std::is_same_v<T, KeyTypeSem>) {
+                    return "Key_" + mangle(v.payload);
                 } else if constexpr (std::is_same_v<T, ResultTypeSem>) {
                     std::string s = "Res_";
                     s += mangle(v.ok);
@@ -398,7 +436,7 @@ public:
                 } else if constexpr (std::is_same_v<T, StructTypeSem>) {
                     return v.name;
                 } else if constexpr (std::is_same_v<T, HeapRefSem>) {
-                    return "new " + to_string(v.inner);
+                    return "ref " + to_string(v.inner);
                 } else if constexpr (std::is_same_v<T, EnumTypeSem>) {
                     return v.name;
                 } else if constexpr (std::is_same_v<T, ErrorUnionTypeSem>) {
@@ -410,6 +448,8 @@ public:
                     return s;
                 } else if constexpr (std::is_same_v<T, OptionTypeSem>) {
                     return "Option[" + to_string(v.inner) + "]";
+                } else if constexpr (std::is_same_v<T, KeyTypeSem>) {
+                    return "Key[" + to_string(v.payload) + "]";
                 } else if constexpr (std::is_same_v<T, ResultTypeSem>) {
                     return "Result[" + to_string(v.ok) + ", " + to_string(v.err) + "]";
                 } else if constexpr (std::is_same_v<T, DynTraitSem>) {

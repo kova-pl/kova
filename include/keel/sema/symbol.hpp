@@ -16,6 +16,8 @@ struct VarSymbol {
     SemTypeId type = kInvalidType;
     bool is_mut = false;
     Span span{};
+    size_t scope_depth = 0;
+    size_t ref_scope = 0;
 };
 
 struct FnSymbol {
@@ -43,7 +45,10 @@ public:
         if (var_scopes_.size() > 1) var_scopes_.pop_back();
     }
 
+    [[nodiscard]] size_t scope_depth() const noexcept { return var_scopes_.size() - 1; }
+
     void define_var(VarSymbol sym) {
+        sym.scope_depth = scope_depth();
         var_scopes_.back()[sym.name] = std::move(sym);
     }
 
@@ -54,6 +59,15 @@ public:
             }
         }
         return nullptr;
+    }
+
+    void set_ref_scope(std::string_view name, size_t depth) {
+        for (auto it = var_scopes_.rbegin(); it != var_scopes_.rend(); ++it) {
+            if (auto found = it->find(std::string(name)); found != it->end()) {
+                found->second.ref_scope = depth;
+                return;
+            }
+        }
     }
 
     void define_fn(FnSymbol sym) {

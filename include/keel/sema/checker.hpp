@@ -20,7 +20,11 @@ struct MonoFnInstance {
     SemTypeId self_type = kInvalidType;
 };
 
-enum class NewPlacement : uint8_t { ContextMem, DirectTarget };
+struct WithSlot {
+    enum class Kind : uint8_t { Builtin, Mem, Key };
+    Kind kind = Kind::Builtin;
+    uint64_t key_id = 0;
+};
 
 struct TraitMethodSig {
     std::string name;
@@ -53,8 +57,9 @@ struct SemaResult {
     std::unordered_map<uint32_t, SemTypeId> expr_types;
     std::unordered_map<uint32_t, std::string> resolved_calls;
     std::unordered_map<uint32_t, SemTypeId> context_get_types;
-    std::unordered_map<uint32_t, NewPlacement> new_placements;
-    std::unordered_map<uint32_t, std::vector<std::string>> with_expanded_slots;
+    std::unordered_map<uint32_t, std::vector<WithSlot>> with_slots;
+    std::unordered_map<std::string, SemTypeId> global_keys;
+    std::unordered_map<uint32_t, SemTypeId> sizeof_types;
     std::unordered_map<std::string, std::vector<TraitMethodSig>> traits;
     std::vector<VtableInfo> vtables;
     std::unordered_map<uint32_t, DynCallInfo> dyn_calls;
@@ -112,6 +117,9 @@ private:
     bool in_no_alloc_fn_ = false;
     bool in_may_suspend_fn_ = false;
     bool in_unsafe_ = false;
+    bool domain_entry_ = false;
+    std::unordered_map<uint32_t, size_t> local_ref_scopes_;
+    bool local_ambient_manager_ = false;
     std::string current_fn_name_;
     std::string current_mono_fn_;
     std::string current_pkg_;
@@ -133,6 +141,11 @@ private:
     std::unordered_map<std::string, std::pair<std::string, std::vector<SemTypeId>>> mono_struct_origin_;
 
     void register_builtins();
+    void collect_key(const GlobalDecl& global, Span span);
+    SemTypeId name_key(SemTypeId type, ExprId init, std::string_view canonical_name);
+    void inherit_ref_scope(ExprId target, ExprId source);
+    void check_ref_return(ExprId value, Span span);
+    std::string canonical_name(std::string_view name) const;
     void collect_decls(const FileAst& file);
     void check_fn_body(const FnDecl& fn, SemTypeId self_type = kInvalidType,
                        const std::string& mangled_name = {});

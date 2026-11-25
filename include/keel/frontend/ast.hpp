@@ -322,6 +322,7 @@ struct ImplDecl {
 struct GlobalDecl {
     bool is_pub = false;
     LetStmt binding;
+    std::vector<Annotation> annotations;
 };
 
 struct TypeAliasDecl {

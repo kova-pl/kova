@@ -239,12 +239,18 @@ FileAst Parser::parse_file() {
         skip_semis();
     }
 
+    std::string package;
+    for (const auto& part : file.package_path) {
+        if (!package.empty()) package += '.';
+        package += part;
+    }
     while (!at_end()) {
         skip_semis();
         if (at_end()) break;
         const size_t before = pos_;
         DeclId d = parse_decl();
         if (d.valid()) {
+            ctx_.decls.get(d.index).package_name = package;
             file.decls.push_back(d);
         }
         if (pos_ == before) {
@@ -297,7 +303,7 @@ DeclId Parser::parse_decl() {
         case TokenKind::KwConst: {
             auto binding = parse_let_stmt();
             res = ctx_.add_decl(DeclNode{Span{start, cur().offset - start},
-                GlobalDecl{is_pub, std::move(std::get<LetStmt>(ctx_.stmts.get(binding.index).kind))}});
+                GlobalDecl{is_pub, std::move(std::get<LetStmt>(ctx_.stmts.get(binding.index).kind)), std::move(annos)}});
             break;
         }
         case TokenKind::KwStruct: res = parse_struct(is_pub, std::move(annos), start); break;
@@ -883,9 +889,24 @@ ExprId Parser::parse_expr(uint8_t min_bp, bool allow_struct_lit) {
             }
             if (at(TokenKind::LParen) && !cur().after_newline()) {
                 const uint32_t start = ctx_.exprs.get(lhs.index).span.offset;
-                auto args = parse_call_args();
-                lhs = ctx_.add_expr(ExprNode{Span{start, cur().offset - start},
-                                             CallExpr{lhs, std::move(args)}});
+                const auto* callee = std::get_if<IdentExpr>(&ctx_.exprs.get(lhs.index).kind);
+                const auto continuation = peek().kind;
+                if (callee && callee->path == std::vector<std::string>{"sizeof"} &&
+                    (continuation == TokenKind::KwRef || continuation == TokenKind::KwFn ||
+                     continuation == TokenKind::At ||
+                     (continuation == TokenKind::Ident && peek(2).kind == TokenKind::LBracket &&
+                      (text_of(peek()) == "Option" || text_of(peek()) == "Result" || text_of(peek()) == "Key")))) {
+                    advance();
+                    auto subject = parse_type();
+                    expect(TokenKind::RParen, "`)`");
+                    lhs = ctx_.add_expr(ExprNode{Span{start, cur().offset - start},
+                        IdentExpr{{"sizeof"}, {subject}}});
+                    lhs = ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, CallExpr{lhs, {}}});
+                } else {
+                    auto args = parse_call_args();
+                    lhs = ctx_.add_expr(ExprNode{Span{start, cur().offset - start},
+                                                 CallExpr{lhs, std::move(args)}});
+                }
                 continue;
             }
             if (at(TokenKind::LBracket) && !cur().after_newline()) {

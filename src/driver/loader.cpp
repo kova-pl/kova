@@ -22,7 +22,17 @@ bool ModuleLoader::load(const std::string& entry_path, LoadedProgram& out) {
 std::string ModuleLoader::resolve_import_path(const std::string& current_file,
                                               const std::vector<std::string>& import_path) const {
     if (import_path.empty()) return {};
-    // Built-in virtual std.* imports do not require a local file
+    if (import_path == std::vector<std::string>{"std", "mem"}) {
+        for (auto dir = fs::path(current_file).parent_path(); !dir.empty();) {
+            const auto standard_mem = dir / "std/mem/mem.keel";
+            if (fs::exists(standard_mem)) return fs::weakly_canonical(standard_mem).string();
+            if (dir == dir.parent_path()) break;
+            dir = dir.parent_path();
+        }
+        const auto standard_mem = fs::path(__FILE__).parent_path().parent_path().parent_path() / "std/mem/mem.keel";
+        if (fs::exists(standard_mem)) return fs::weakly_canonical(standard_mem).string();
+        return {};
+    }
     if (import_path[0] == "std") return {};
 
     fs::path rel;
@@ -75,9 +85,13 @@ bool ModuleLoader::load_file(const std::string& path, LoadedProgram& out) {
     Parser parser(*src_ptr, tokens, out.ast, diag_);
     FileAst parsed = parser.parse_file();
 
+    if (visiting_.size() == 1) {
+        out.merged_file.package_path = parsed.package_path;
+    }
+
     // Recursively load imported modules before appending current file's decls (topological order)
     for (const auto& imp : parsed.imports) {
-        if (imp.path.empty() || imp.path[0] == "std") continue;
+        if (imp.path.empty() || (imp.path[0] == "std" && imp.path != std::vector<std::string>{"std", "mem"})) continue;
         std::string resolved = resolve_import_path(path, imp.path);
         if (resolved.empty()) {
             std::string joined;
@@ -95,18 +109,7 @@ bool ModuleLoader::load_file(const std::string& path, LoadedProgram& out) {
     visited_.insert(path);
     out.loaded_paths.push_back(path);
 
-    if (out.merged_file.package_path.empty() && !parsed.package_path.empty()) {
-        out.merged_file.package_path = parsed.package_path;
-    }
-    std::string pkg_str;
-    for (size_t i = 0; i < parsed.package_path.size(); ++i) {
-        if (i > 0) pkg_str += '.';
-        pkg_str += parsed.package_path[i];
-    }
-    for (auto d : parsed.decls) {
-        out.ast.decls.get(d.index).package_name = pkg_str;
-        out.merged_file.decls.push_back(d);
-    }
+    out.merged_file.decls.insert(out.merged_file.decls.end(), parsed.decls.begin(), parsed.decls.end());
     return !diag_.has_errors();
 }
 

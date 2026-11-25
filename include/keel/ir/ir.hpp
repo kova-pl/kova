@@ -21,6 +21,7 @@ struct IrFloatLit { double value = 0.0; };
 struct IrStringLit { std::string value; };
 struct IrBoolLit { bool value = false; };
 struct IrVoidLit {};
+struct IrSizeOf { sema::SemTypeId subject = sema::kInvalidType; };
 struct IrVar { std::string name; };
 struct IrEnumLit {
     std::string enum_name;
@@ -48,7 +49,8 @@ struct IrStructLit {
     IrExprPtr spread_base;  // optional `..base`
 };
 struct IrNew {
-    IrExprPtr init;  // value to store in arena-allocated heap slot
+    IrExprPtr init;
+    IrExprPtr manager;  // absent for the current context manager
 };
 struct IrWrap {
     enum class Kind : uint8_t { Ok, Err, Some, None };
@@ -91,6 +93,7 @@ struct IrMatch {
 struct IrContextGet {
     uint64_t context_type_id = 0;
     sema::SemTypeId value_type = sema::kInvalidType;
+    IrExprPtr key;  // absent for an immediate KIR2 key ID
 };
 struct IrMakeDyn {
     std::string trait_name;
@@ -117,7 +120,7 @@ struct IrWithExpr {
 struct IrExpr {
     sema::SemTypeId type = sema::kInvalidType;
     std::variant<
-        IrIntLit, IrFloatLit, IrStringLit, IrBoolLit, IrVoidLit,
+        IrIntLit, IrFloatLit, IrStringLit, IrBoolLit, IrVoidLit, IrSizeOf,
         IrVar, IrEnumLit, IrWidenError, IrUnary, IrBinary, IrIntOp, IrCast, IrCall, IrField,
         IrStructLit, IrNew, IrWrap, IrTry, IrOrelse, IrCatch, IrIfExpr, IrMatch, IrContextGet, IrWithExpr, IrMakeDyn, IrDynCall>
         kind;

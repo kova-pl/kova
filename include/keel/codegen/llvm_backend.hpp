@@ -23,6 +23,8 @@ public:
                                       std::string& error_out,
                                       const CodegenOptions& opts = {});
 
+    [[nodiscard]] static std::vector<std::string> bootstrap_link_libraries();
+
     [[nodiscard]] static bool link_executable(const std::string& obj_path,
                                               const std::string& exe_path,
                                               std::string& error_out,

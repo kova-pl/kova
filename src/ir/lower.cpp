@@ -323,13 +323,16 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
             } else if constexpr (std::is_same_v<T, VoidExpr>) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrVoidLit{}});
             } else if constexpr (std::is_same_v<T, IdentExpr>) {
+                if (const auto* key = sema_.types.key(ty); key && key->nominal_id) {
+                    return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{static_cast<int64_t>(key->nominal_id)}});
+                }
                 const std::string name = e.path.empty() ? "_" : e.path.back();
                 if (name == "None") {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrWrap{IrWrap::Kind::None, nullptr}});
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, IrVar{name}});
             } else if constexpr (std::is_same_v<T, NewExpr>) {
-                return std::make_unique<IrExpr>(IrExpr{ty, IrNew{lower_expr(e.operand)}});
+                return std::make_unique<IrExpr>(IrExpr{ty, IrNew{lower_expr(e.operand), e.manager.valid() ? lower_expr(e.manager) : nullptr}});
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
                 if (e.op == TokenKind::KwMove) {
                     return lower_expr(e.operand);
@@ -355,12 +358,11 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
             } else if constexpr (std::is_same_v<T, CastExpr>) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrCast{lower_expr(e.expr), ty}});
             } else if constexpr (std::is_same_v<T, CallExpr>) {
+                if (auto it = sema_.sizeof_types.find(id.index); it != sema_.sizeof_types.end()) {
+                    return std::make_unique<IrExpr>(IrExpr{ty, IrSizeOf{it->second}});
+                }
                 if (auto it = sema_.context_get_types.find(id.index); it != sema_.context_get_types.end()) {
-                    uint64_t ctx_id = 0;
-                    if (auto* st = std::get_if<sema::StructTypeSem>(&sema_.types.get(it->second).kind)) {
-                        ctx_id = st->context_type_id;
-                    }
-                    return std::make_unique<IrExpr>(IrExpr{ty, IrContextGet{ctx_id, it->second}});
+                    return std::make_unique<IrExpr>(IrExpr{ty, IrContextGet{0, it->second, lower_expr(e.args.front())}});
                 }
                 const auto& callee_node = ast_.exprs.get(e.callee.index);
                 if (auto dit = sema_.dyn_calls.find(id.index); dit != sema_.dyn_calls.end()) {
@@ -399,7 +401,10 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                         }
                         if (!target.empty()) {
                             std::vector<IrExprPtr> args;
-                            args.push_back(lower_expr(fe->base));
+                            const auto* sym = sema_.symbols.lookup_fn(target);
+                            if (sym && !sym->param_names.empty() && sym->param_names.front() == "self") {
+                                args.push_back(lower_expr(fe->base));
+                            }
                             for (auto a : e.args) args.push_back(lower_expr(a));
                             return std::make_unique<IrExpr>(IrExpr{ty, IrCall{std::move(target), std::move(args)}});
                         }
@@ -433,6 +438,9 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, IrVoidLit{}});
             } else if constexpr (std::is_same_v<T, FieldExpr>) {
+                if (const auto* key = sema_.types.key(ty); key && key->nominal_id) {
+                    return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{static_cast<int64_t>(key->nominal_id)}});
+                }
                 const auto base_ty = sema_.type_of(e.base, current_mono_fn_);
                 const auto deref_ty = sema_.types.is_heap_ref(base_ty)
                                           ? std::get<sema::HeapRefSem>(sema_.types.get(base_ty).kind).inner
@@ -455,6 +463,9 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, IrField{lower_expr(e.base), e.field, 0}});
             } else if constexpr (std::is_same_v<T, StructLitExpr>) {
+                if (const auto* key = sema_.types.key(ty)) {
+                    return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{static_cast<int64_t>(key->nominal_id)}});
+                }
                 IrStructLit sl;
                 sl.struct_name = sema_.types.mangle(ty);
                 for (const auto& f : e.fields) {
@@ -621,24 +632,38 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
             } else if constexpr (std::is_same_v<T, WithExpr>) {
                 IrWithExpr w;
                 cleanup_scopes_.emplace_back();
-                for (const auto& b : e.bindings) {
-                    auto val = lower_expr(b.value);
-                    if (b.name == "mem" || val->type == sema_.types.arena_mgr_type()) {
-                        w.mem_push = std::move(val);
-                        cleanup_scopes_.back().push_back(MemPopCleanup{});
-                    } else if (val->type < sema_.types.size()) {
-                        if (auto* st = std::get_if<sema::StructTypeSem>(&sema_.types.get(val->type).kind)) {
-                            if (st->is_context_value && st->context_type_id != 0) {
-                                w.pushes.push_back(IrWithExpr::PushItem{st->context_type_id, std::move(val)});
-                                cleanup_scopes_.back().push_back(ContextPopCleanup{st->context_type_id});
-                            }
-                        }
+                const auto& slots = sema_.with_slots.at(id.index);
+                if (auto mem = std::find_if(slots.begin(), slots.end(), [](const auto& slot) {
+                        return slot.kind == sema::WithSlot::Kind::Mem;
+                    }); mem != slots.end()) {
+                    w.mem_push = lower_expr(e.bindings[static_cast<size_t>(mem - slots.begin())].value);
+                    cleanup_scopes_.back().push_back(MemPopCleanup{});
+                }
+                for (size_t i = 0; i < slots.size(); ++i) {
+                    if (slots[i].kind == sema::WithSlot::Kind::Key) {
+                        w.pushes.push_back({slots[i].key_id, lower_expr(e.bindings[i].value)});
+                        cleanup_scopes_.back().push_back(ContextPopCleanup{slots[i].key_id});
                     }
                 }
+                const size_t defer_scope = cleanup_scopes_.size();
+                cleanup_scopes_.emplace_back();
                 if (auto* blk = std::get_if<BlockExpr>(&ast_.exprs.get(e.body.index).kind)) {
                     for (auto s : blk->stmts) lower_stmt(s, w.body_stmts);
                     if (blk->tail.valid()) w.body_tail = lower_expr(blk->tail);
                 }
+                if (!cleanup_scopes_.back().empty() && w.body_tail) {
+                    auto tail_type = w.body_tail->type;
+                    if (tail_type == sema_.types.void_type()) {
+                        w.body_stmts.push_back(std::make_unique<IrStmt>(IrStmt{IrExprStmt{std::move(w.body_tail)}}));
+                    } else {
+                        auto name = fresh_tmp("_with");
+                        w.body_stmts.push_back(std::make_unique<IrStmt>(
+                            IrStmt{IrLet{name, tail_type, false, std::move(w.body_tail)}}));
+                        w.body_tail = std::make_unique<IrExpr>(IrExpr{tail_type, IrVar{std::move(name)}});
+                    }
+                }
+                emit_cleanups(defer_scope, w.body_stmts);
+                cleanup_scopes_.pop_back();
                 cleanup_scopes_.pop_back();
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(w)});
             } else {

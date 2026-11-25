@@ -62,11 +62,13 @@ std::string compile_and_run_keel(const std::string& path, const std::string& nam
     (void)loader.load(path, prog);
     if (diag.has_errors() && !prog.sources.empty()) diag.emit_human(*prog.sources.front(), std::cerr);
     check(!diag.has_errors(), ("load+parse should succeed: " + name).c_str());
+    if (diag.has_errors()) return {};
 
     keel::sema::Checker checker(prog.ast, diag);
     auto sema_res = checker.check(prog.merged_file);
     if (diag.has_errors() && !prog.sources.empty()) diag.emit_human(*prog.sources.front(), std::cerr);
     check(!diag.has_errors(), ("sema should succeed: " + name).c_str());
+    if (diag.has_errors()) return {};
 
     keel::ir::Lowerer lowerer(prog.ast, sema_res);
     auto ir_mod = lowerer.lower(prog.merged_file);
@@ -517,31 +519,7 @@ void test_issue5_value_view_move_defer_placement() {
     check(e215, "expected E0215 (implicit copy of stack mutable struct without move)");
     check(e216, "expected E0216 (try inside defer)");
 
-    // Verify new_placements: standalone `let x = new Node{}` -> ContextMem, `sess.n = new Node{}` -> DirectTarget
-    const std::string good =
-        "struct Node { v: i64 }\n"
-        "struct Sess { n: Node }\n"
-        "fn test_place() void {\n"
-        "    let x = new Node { v: 1 }\n"
-        "    let s = new Sess { n: Node { v: 0 } }\n"
-        "    s.n = new Node { v: 2 }\n"
-        "}\n";
-    keel::SourceFile src2("issue5_place.keel", good);
-    keel::DiagEngine d2;
-    keel::Lexer l2(src2, d2);
-    auto t2 = l2.tokenize();
-    keel::AstContext a2;
-    keel::Parser p2(src2, t2, a2, d2);
-    auto f2 = p2.parse_file();
-    keel::sema::Checker c2(a2, d2);
-    auto res2 = c2.check(f2);
 
-    int ctx_cnt = 0, direct_cnt = 0;
-    for (const auto& [eid, pl] : res2.new_placements) {
-        if (pl == keel::sema::NewPlacement::ContextMem) ++ctx_cnt;
-        if (pl == keel::sema::NewPlacement::DirectTarget) ++direct_cnt;
-    }
-    check(ctx_cnt == 2 && direct_cnt == 1, "expected 2 ContextMem and 1 DirectTarget new placements");
 }
 
 void test_issue4_visibility_and_bmeta() {
@@ -968,6 +946,121 @@ void run_kir_v2(const char* name, const char* kir, const std::string& expected, 
     }
     fs::remove(exe);
     fs::remove(obj);
+}
+
+void expect_compile_error(const char* code, std::string source) {
+    keel::SourceFile file("wave1_error.keel", std::move(source));
+    keel::DiagEngine diag;
+    auto tokens = keel::Lexer(file, diag).tokenize();
+    keel::AstContext ast;
+    auto program = keel::Parser(file, tokens, ast, diag).parse_file();
+    if (!diag.has_errors()) (void)keel::sema::Checker(ast, diag).check(program);
+    const auto found = std::ranges::any_of(diag.diagnostics(), [&](const auto& d) { return d.code == code; });
+    if (!found) diag.emit_human(file, std::cerr);
+    check(found, (std::string("expected diagnostic ") + code).c_str());
+}
+
+void test_wave1_placement_and_context_errors() {
+    for (const auto* call : {"arena_create(1)", "arena_destroy(1)", "arena_used(1)", "arena_live(1)"}) {
+        expect_compile_error("E0703", std::string("fn f() { ") + call + " }");
+    }
+    expect_compile_error("E0705", "struct N { x: i64 }; fn f() { let r = new(42) N { x: 1 } }");
+    expect_compile_error("E0706", "struct N { x: i64 }; fn f(r: ref N) { r.x = 4 }");
+    expect_compile_error("E0707", R"(
+package std.mem
+struct ArenaMgr { handle: i64 }
+struct N { x: i64 }
+fn escaped() -> Option[ref N] {
+    let mgr = ArenaMgr { handle: 0 }
+    let r = new(mgr) N { x: 1 }
+    return Some(r)
+}
+)");
+    expect_compile_error("E0730", "fn f() { with (io: 1) {} }");
+    expect_compile_error("E0731", "const ID: Key[i64] = Key[i64] {}; fn f() { with (ID: true) {} }");
+    expect_compile_error("E0732", "const ID: Key[i64] = Key[i64] {}; fn f() { with (ID: 0, ID: 1) {} }");
+    expect_compile_error("E0733", "fn f() { let id = 1; let x = context.get(id) }");
+    expect_compile_error("E0733", "fn f() { let id = 1; with (id: 1) {} }");
+}
+
+void test_wave1_placement_and_context() {
+    namespace fs = std::filesystem;
+    const auto path = fs::current_path() / ".keelc_test_wave1.keel";
+    {
+        std::ofstream source(path);
+        source << R"(
+package wave.fixture
+import std.mem
+const FIRST: Key[i64] = Key[i64] {}
+pub const SECOND: Key[i64] = Key[i64] {}
+struct Box { n: i64 }
+fn allocate(mgr: ArenaMgr) -> ref Box { return new(mgr) Box { n: 17 } }
+fn lookup(key: Key[i64]) -> i64 {
+    return match context.get(key) { Some(n) => n, None => -1 }
+}
+fn early() -> i64 {
+    with (FIRST: 99) { return lookup(FIRST) }
+    return -1
+}
+@domain_entry fn root_wiring() { with (clock: 1) {} }
+fn main() -> i64 {
+    let ambient = ArenaMgr.create(4096)
+    let explicit = ArenaMgr.create(4096)
+    defer ambient.destroy()
+    defer explicit.destroy()
+    with (mem: ambient, FIRST: 21, SECOND: 42) {
+        let a: ref Box = new Box { n: 13 }
+        let b: ref Box = new(explicit) Box { n: 17 }
+        let some: Option[ref Box] = Some(b)
+        let none: Option[ref Box] = None
+        assert_eq(sizeof(Option[ref Box]), 8)
+        assert_eq(sizeof(a), 8)
+        assert_eq(a.n, 13)
+        assert_eq((some orelse a).n, 17)
+        assert_eq((none orelse a).n, 13)
+        assert_eq(match some { Some(n) => n.n, None => 0 }, 17)
+        assert_eq(ambient.live(), 1)
+        assert_eq(explicit.live(), 1)
+        assert_eq(lookup(FIRST), 21)
+        assert_eq(lookup(SECOND), 42)
+        assert_eq(early(), 99)
+        assert_eq(context.get(FIRST) orelse 0, 21)
+    }
+    assert_eq(lookup(FIRST), -1)
+    assert_eq(lookup(SECOND), -1)
+    root_wiring()
+    println("placement and keys")
+    return 0
+}
+)";
+    }
+    int status = -1;
+    const auto output = compile_and_run_keel(path.string(), "wave1_placement", status);
+    fs::remove(path);
+    check(status == 0 && output == "placement and keys\n", "explicit placement preserves ambient mem and nominal context");
+}
+
+void test_kir_v2_wave1_reference_extensions() {
+    run_kir_v2("wave1_refs", R"(KIR 2
+STRUCT Node n:i64
+CTX_KEY 1234 i64
+FN main i64
+LET m mem (call arena_create (int 4096))
+LET n REF Node (NEW_IN (var m) (struct Node n=(int 17)))
+LET maybe OPT_REF Node (wrap some OPT_REF Node (var n))
+LET none OPT_REF Node (wrap none OPT_REF Node)
+EXPR (call assert_eq (sizeof OPT_REF Node) (int 8))
+EXPR (call assert_eq (field (orelse (var maybe) (var n)) n 0) (int 17))
+EXPR (call assert_eq (field (orelse (var none) (var n)) n 0) (int 17))
+WITH_CTX 1234 (int 55)
+EXPR (call assert_eq (orelse (ctx_get 1234 i64) (int 0)) (int 55))
+ENDWITH_CTX
+EXPR (call assert_eq (orelse (ctx_get 1234 i64) (int 0)) (int 0))
+EXPR (call assert_eq (call arena_live (var m)) (int 1))
+EXPR (call arena_destroy (var m))
+RET (int 0)
+ENDFN
+)", "");
 }
 
 void test_kir_v2_structs_and_scalars() {
@@ -1601,6 +1694,10 @@ ENDFN
 }
 
 int main() {
+    test_wave1_placement_and_context_errors();
+    test_wave1_placement_and_context();
+    test_kir_v2_wave1_reference_extensions();
+
     test_issue3_scalars_and_canonical_error_unions();
     test_issue4_visibility_and_bmeta();
     test_issue5_value_view_move_defer_placement();

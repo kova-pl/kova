@@ -69,6 +69,7 @@ void collect_var_reads(const IrExpr& e, std::unordered_map<std::string, int>& co
                 if (v.spread_base) collect_var_reads(*v.spread_base, counts);
                 for (const auto& f : v.fields) if (f.second) collect_var_reads(*f.second, counts);
             } else if constexpr (std::is_same_v<T, IrNew>) {
+                if (v.manager) collect_var_reads(*v.manager, counts);
                 if (v.init) collect_var_reads(*v.init, counts);
             }
         },

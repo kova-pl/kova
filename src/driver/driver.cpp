@@ -228,8 +228,22 @@ int execute(const Options& opts) {
 
     // 1.5 Comptime 4-stage annotation pipeline (@cfg -> @preview -> builtin validation)
     {
+        std::vector<std::pair<DeclId, std::vector<Annotation>>> semantic_annotations;
+        const auto sema_annotation = [](const Annotation& a) {
+            return a.name == "unique" || a.name == "no_suspend" || a.name == "domain_entry";
+        };
+        for (const auto decl : prog.merged_file.decls) {
+            std::visit([&](auto& node) {
+                if (std::ranges::none_of(node.annotations, sema_annotation)) return;
+                semantic_annotations.emplace_back(decl, node.annotations);
+                std::erase_if(node.annotations, sema_annotation);
+            }, prog.ast.decls.get(decl.index).kind);
+        }
         comptime::ComptimeEngine ct(prog.ast, diag);
         ct.run_annotation_pipeline(prog.merged_file);
+        for (auto& [decl, annotations] : semantic_annotations) {
+            std::visit([&](auto& node) { node.annotations = std::move(annotations); }, prog.ast.decls.get(decl.index).kind);
+        }
         if (diag.has_errors()) {
             if (opts.json_diag) diag.emit_json(primary_src, std::cout);
             else diag.emit_human(primary_src, std::cerr);
@@ -336,7 +350,8 @@ int execute(const Options& opts) {
     }
 
     namespace fs = std::filesystem;
-    const fs::path obj_path = fs::current_path() / ".keelc_stage0.o";
+    const fs::path obj_path = eff.command == Options::Command::Build
+        ? fs::path(eff.output_path + ".stage0.o") : fs::current_path() / ".keelc_stage0.o";
     std::string err;
     if (!backend.compile_object(ir_mod, obj_path.string(), err, codegen::CodegenOptions{opts.release_opt})) {
         std::cerr << "error[E0301]: " << err << "\n";
@@ -354,6 +369,13 @@ int execute(const Options& opts) {
         temp_bin = true;
     }
 
+    if (std::ranges::any_of(ir_mod.functions, [](const auto& fn) {
+            return fn.is_extern && fn.name == "keel_backend_compile_kir";
+        })) {
+        for (auto& lib : codegen::LlvmBackend::bootstrap_link_libraries()) {
+            if (std::ranges::find(eff.extra_libs, lib) == eff.extra_libs.end()) eff.extra_libs.push_back(std::move(lib));
+        }
+    }
     const bool linked = codegen::LlvmBackend::link_executable(obj_path.string(), bin_path, err, eff.extra_libs);
     std::error_code ec;
     fs::remove(obj_path, ec);
