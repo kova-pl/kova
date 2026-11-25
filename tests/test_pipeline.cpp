@@ -83,6 +83,7 @@ std::string compile_and_run_keel(const std::string& path, const std::string& nam
     check(!diag.has_errors(), ("load+parse should succeed: " + name).c_str());
     if (diag.has_errors()) return {};
 
+    keel::comptime::ComptimeEngine(prog.ast, diag).run_annotation_pipeline(prog.merged_file);
     keel::sema::Checker checker(prog.ast, diag);
     for (const auto& head : prog.imported_impls) checker.register_external_impl(head);
     auto sema_res = checker.check(prog.merged_file);
@@ -696,6 +697,84 @@ fn main() -> i64 {
             check(diagnostic->message.find(std::string("missing witness: ") + witness) != std::string::npos,
                 "pattern exhaustiveness emits a concrete witness");
         }
+    }
+}
+
+void test_annotation_recipes() {
+    const TestSources sources("annotation_recipes");
+    const auto path = sources.put("generated.keel", R"(
+@annotation(targets: [.fn], repeatable: true)
+struct Audited { count: i64 = 1, description: String }
+@Audited(description: "recipe fixture")
+@Audited(2, "second")
+fn audited() {}
+@derive(Eq, Debug, copy_from)
+@invariant(self.minimum < 0)
+struct Config {
+    @validate(min: 2, max: 10)
+    minimum: i64,
+    @validate(non_empty, min_len: 3)
+    label: String,
+}
+@cli @config(env_prefix: "APP_")
+struct Cli {
+    @arg(short: 'p', long: "port")
+    port: i64,
+    verbose: bool,
+}
+enum Fault {
+    @error("invalid value {0:X}")
+    Invalid(i64),
+    @error("path {path:?}")
+    Missing { path: String },
+    Other,
+}
+fn main() -> i64 {
+    let invalid = Config { minimum: 1, label: "" }
+    match invalid.validate() {
+        Ok => { return 1 },
+        Err(message) => { print_str(message) },
+    };
+    let clone = invalid.copy_from()
+    if !clone.eq(invalid) { return 2 }
+    println(clone.debug())
+    println(Fault.Invalid(42).error_message())
+    println(Fault.Other.error_message())
+    assert_eq(Cli.cli_spec_count(), 2)
+    assert_eq(Cli.config_spec_count(), 2)
+    return 0
+}
+)");
+    int rc = -1;
+    const auto output = compile_and_run_keel(path, "annotation_recipes", rc);
+    check(rc == 0, "generated annotation methods execute");
+    check(output.starts_with("minimum violates min\nlabel violates non_empty\nlabel violates min_len\nstruct invariant failed\n"),
+          "validation aggregates every failure in declaration order");
+    check(output.find("invalid value 2A\nFault.Other\n") != std::string::npos, "generated enum messages dispatch exhaustively");
+
+    for (const auto& [program, expected] : std::vector<std::pair<std::string, std::string>>{
+             {"struct S { @validate(non_empty) x: i64 }", "E0820"},
+             {"struct S { @validate(min_len: 8, max_len: 2) x: String }", "E0820"},
+             {"@invariant(self.x) struct S { x: i64 }", "E0821"},
+             {R"(enum E { @error("bad {0:X}") A(String) })", "E0822"},
+             {R"(enum E { @error("missing {name}") A(i64) })", "E0822"},
+             {R"(@cli struct C { @arg(short: 'p') first: i64, @arg(short: "p") second: i64 })", "E0823"},
+             {R"(@cli struct C { @arg(long: "same") first: i64, @arg(long: "same") second: i64 })", "E0823"},
+             {R"(@cli struct C { @arg(short: "bad") first: i64 })", "E0824"},
+             {R"(@config(env_prefix: "BAD-") struct C { first: i64 })", "E0824"},
+             {"@derive(copy_from) struct S {} impl S { fn copy_from(self) -> S { return self } }", "E0825"},
+             {"@derive(Debug) struct S { next: ref S }", "E0826"},
+             {"@derive(Unsupported) struct S {}", "E0827"},
+         }) {
+        const keel::SourceFile fixture("invalid_recipe.keel", program);
+        keel::DiagEngine errors;
+        keel::AstContext context;
+        auto tokens = keel::Lexer(fixture, errors).tokenize();
+        auto file = keel::Parser(fixture, tokens, context, errors).parse_file();
+        keel::comptime::ComptimeEngine(context, errors).run_annotation_pipeline(file);
+        if (!errors.has_errors()) (void)keel::sema::Checker(context, errors).check(file);
+        check(std::ranges::any_of(errors.diagnostics(), [&](const auto& d) { return d.code == expected; }),
+              (expected + " " + program).c_str());
     }
 }
 
@@ -2407,6 +2486,7 @@ int main() {
     test_annotation_codegen();
     test_stage0_template_execution();
     test_structural_patterns();
+    test_annotation_recipes();
     test_issue8_tir_mgr_graph_and_policy();
     test_issue9_dual_track_and_type_metadata();
     test_issue21_step_dag_and_lazypath();

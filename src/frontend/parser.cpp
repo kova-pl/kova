@@ -187,6 +187,13 @@ std::vector<TypeParam> Parser::parse_type_params() {
     return params;
 }
 
+ExprId Parser::parse_expression_fragment() {
+    const auto value = parse_expr();
+    skip_semis();
+    if (!at_end()) diag_.error("E0142", cur().span(), "unexpected trailing tokens after expression");
+    return value;
+}
+
 FileAst Parser::parse_file() {
     FileAst file;
     skip_semis();

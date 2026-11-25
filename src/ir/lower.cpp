@@ -397,6 +397,8 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(slice)});
             } else if constexpr (std::is_same_v<T, IndexExpr>) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrSliceByte{lower_expr(e.base), lower_expr(e.index)}});
+            } else if constexpr (std::is_same_v<T, InvariantExpr>) {
+                return lower_expr(e.condition);
             } else if constexpr (std::is_same_v<T, BranchHintExpr>) {
                 IrCall hint{e.likely ? "__keel_likely" : "__keel_unlikely", {}};
                 hint.args.push_back(lower_expr(e.condition));
@@ -490,7 +492,8 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     }
                     const auto base_ty = sema_.type_of(fe->base, current_mono_fn_);
                     if (base_ty < sema_.types.size()) {
-                        if (std::holds_alternative<sema::EnumTypeSem>(sema_.types.get(base_ty).kind)) {
+                        if (const auto* en = std::get_if<sema::EnumTypeSem>(&sema_.types.get(base_ty).kind);
+                            en && target == en->name + "." + fe->field) {
                             return lower_variant(base_ty, fe->field, e.args);
                         }
                         if (!target.empty()) {

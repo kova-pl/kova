@@ -1470,7 +1470,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     const auto type = check_expr(hole.expr);
                     if ((!hole.spec.empty() && e.tag == TemplateTag::Sql) ||
                         (!res_.types.is_error(type) && !template_accepts(res_.types, type, hole.spec))) {
-                        diag_.error("E0833", hole.span, "invalid template parameter or format for " + res_.types.to_string(type));
+                        diag_.error(e.error_recipe ? "E0822" : "E0833", hole.span,
+                                    "invalid template parameter or format for " + res_.types.to_string(type));
                     }
                 }
                 in_template_ = previous;
@@ -2088,6 +2089,13 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 inherit_ref_scope(id, e.handler);
                 res_.symbols.pop_scope();
                 return rt.ok;
+            } else if constexpr (std::is_same_v<T, InvariantExpr>) {
+                const auto errors = diag_.error_count();
+                const auto type = check_expr(e.condition, res_.types.bool_type());
+                if (type != res_.types.bool_type() || diag_.error_count() != errors) {
+                    diag_.error("E0821", node.span, "@invariant must evaluate to bool in the context of self");
+                }
+                return res_.types.bool_type();
             } else if constexpr (std::is_same_v<T, BranchHintExpr>) {
                 if (check_expr(e.condition, res_.types.bool_type()) != res_.types.bool_type())
                     diag_.error("E0803", node.span, "branch hint requires a boolean condition");

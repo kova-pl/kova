@@ -1,6 +1,7 @@
 #include "keel/comptime/eval.hpp"
 #include "annotation_pipeline.hpp"
 #include "vm.hpp"
+#include "recipes.hpp"
 
 #include <cstdlib>
 #include <limits>
@@ -12,6 +13,7 @@ void ComptimeEngine::run_annotation_pipeline(FileAst& file) {
         vm.index(active);
         vm.fold_constants();
     }, [&](ExprId id, const std::string& package) { return vm.fold(id, package); });
+    if (!diag_.has_errors()) RecipeExpansion(ast_, diag_).run(file);
 }
 
 std::vector<std::string> ComptimeEngine::meta_fields(const FileAst& file, const std::string& struct_name) const {

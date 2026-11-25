@@ -5,6 +5,7 @@
 #include "keel/frontend/token.hpp"
 
 #include <ostream>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -145,10 +146,12 @@ struct TemplateExpr {
     TemplateTag tag;
     std::vector<std::string> parts;
     std::vector<TemplateHole> holes;
+    bool error_recipe = false;
 };
 struct BoolExpr { bool value = false; };
 struct VoidExpr {};
 struct ContextExpr {};
+struct InvariantExpr { ExprId condition; };
 struct BranchHintExpr { ExprId condition; bool likely; };
 struct ComptimeExpr { ExprId operand; };
 using ConstantValue = std::variant<std::monostate, int64_t, bool, double, std::string>;
@@ -247,7 +250,7 @@ struct ExprNode {
         IntExpr, FloatExpr, StringExpr, CharExpr, BoolExpr, VoidExpr, ContextExpr, InferredVariantExpr,
         IdentExpr, UnaryExpr, NewExpr, BinaryExpr, CastExpr, CallExpr, IndexExpr, FieldExpr,
         StructLitExpr, ArrayLitExpr, ClosureExpr, CatchExpr, BlockExpr, IfExpr,
-        MatchExpr, WithExpr, ComptimeExpr, ConstantExpr, BranchHintExpr, TemplateExpr, ErrorExpr>
+        MatchExpr, WithExpr, ComptimeExpr, ConstantExpr, BranchHintExpr, TemplateExpr, InvariantExpr, ErrorExpr>
         kind;
 };
 
@@ -396,6 +399,7 @@ struct DeclNode {
     std::variant<StructDecl, EnumDecl, FnDecl, TraitDecl, ImplDecl, TypeAliasDecl, TestDecl, GlobalDecl> kind;
     std::string doc_comment;
     std::string package_name;
+    std::optional<Span> generated_from{};
 };
 
 struct ImportDecl {

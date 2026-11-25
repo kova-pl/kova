@@ -17,6 +17,7 @@ public:
 
     [[nodiscard]] FileAst parse_file();
     [[nodiscard]] TypeId parse_type_fragment();
+    [[nodiscard]] ExprId parse_expression_fragment();
 
 private:
     const SourceFile& src_;
