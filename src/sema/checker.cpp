@@ -449,13 +449,19 @@ void Checker::collect_decls(const FileAst& file) {
             if (auto tid = res_.symbols.lookup_type(s->name)) {
                 const auto& st = std::get<StructTypeSem>(res_.types.get(*tid).kind);
                 if (st.is_value) {
+                    bool has_float = false;
                     for (const auto& f : st.fields) {
+                        if (res_.types.is_float(f.type)) has_float = true;
                         if (!res_.types.is_deep_value(f.type)) {
                             diag_.error("E0213", d.span,
                                         "`@value` struct `" + st.name + "` cannot contain non-value field `" +
                                             f.name + ": " + res_.types.to_string(f.type) + "`",
                                         "mark the field type `@value` or remove `@value` from `" + st.name + "`");
                         }
+                    }
+                    if (!has_float) {
+                        trait_impls_["Eq"].insert(st.name);
+                        trait_impls_["Hash"].insert(st.name);
                     }
                 }
             }
@@ -730,9 +736,15 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     }
                     SemTypeId inner = check_expr(e.operand);
                     if (inner < res_.types.size()) {
-                        if (auto* st = std::get_if<StructTypeSem>(&res_.types.get(inner).kind); st && st->is_view) {
-                            diag_.error("E0214", node.span,
-                                        "`@view` struct `" + st->name + "` is stack-only and cannot be allocated with `new`");
+                        if (auto* st = std::get_if<StructTypeSem>(&res_.types.get(inner).kind)) {
+                            if (st->is_view) {
+                                diag_.error("E0214", node.span,
+                                            "`@view` struct `" + st->name + "` is stack-only and cannot be allocated with `new`");
+                            }
+                            if (st->name == "OwnerGuard" || st->name == "LockGuard") {
+                                diag_.error("E0222", node.span,
+                                            "built-in stack guard `" + st->name + "` cannot be heap-allocated with `new`");
+                            }
                         }
                     }
                     res_.new_placements[id.index] = NewPlacement::ContextMem;
