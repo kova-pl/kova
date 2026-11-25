@@ -74,6 +74,7 @@ struct DynTraitSem {
 struct FnTypeSem {
     std::vector<SemTypeId> params;
     SemTypeId ret = kInvalidType;
+    uint8_t effects = 0;
 };
 
 struct SemType {
@@ -173,6 +174,34 @@ public:
             }
         }
         return add(SemType{HeapRefSem{inner}});
+    }
+
+    SemTypeId make_function(std::vector<SemTypeId> params, SemTypeId ret, uint8_t effects) {
+        for (SemTypeId i = 0; i < types_.size(); ++i) {
+            if (const auto* f = function(i); f && f->params == params && f->ret == ret && f->effects == effects) return i;
+        }
+        return add(SemType{FnTypeSem{std::move(params), ret, effects}});
+    }
+
+    [[nodiscard]] const FnTypeSem* function(SemTypeId id) const noexcept {
+        return id < types_.size() ? std::get_if<FnTypeSem>(&types_[id].kind) : nullptr;
+    }
+
+    [[nodiscard]] bool weak_function_effects(SemTypeId expected, SemTypeId actual) const noexcept {
+        const auto* dest = function(expected);
+        const auto* src = function(actual);
+        if (dest && src) return dest->params == src->params && dest->ret == src->ret &&
+            (src->effects & dest->effects) != dest->effects;
+        if (is_option(expected) && is_option(actual)) {
+            return weak_function_effects(std::get<OptionTypeSem>(get(expected).kind).inner,
+                                         std::get<OptionTypeSem>(get(actual).kind).inner);
+        }
+        if (is_result(expected) && is_result(actual)) {
+            const auto& a = std::get<ResultTypeSem>(get(expected).kind);
+            const auto& b = std::get<ResultTypeSem>(get(actual).kind);
+            return weak_function_effects(a.ok, b.ok) || weak_function_effects(a.err, b.err);
+        }
+        return false;
     }
 
     SemTypeId make_key(SemTypeId payload, uint64_t nominal_id = 0) {
@@ -295,6 +324,11 @@ public:
     [[nodiscard]] bool compatible(SemTypeId expected, SemTypeId actual) const noexcept {
         if (expected == actual) return true;
         if (is_error(expected) || is_error(actual) || is_unknown(expected) || is_unknown(actual)) return true;
+        if (const auto* dest = function(expected)) {
+            const auto* src = function(actual);
+            return src && dest->params == src->params && dest->ret == src->ret &&
+                (src->effects & dest->effects) == dest->effects;
+        }
         if (is_error_union(expected)) {
             if (error_union_member_index(expected, actual) >= 0) return true;
             if (is_error_union(actual)) {
@@ -395,7 +429,9 @@ public:
                 } else if constexpr (std::is_same_v<T, DynTraitSem>) {
                     return "Dyn_" + v.trait_name;
                 } else {
-                    return "fn";
+                    std::string name = "Fn" + std::to_string(v.effects);
+                    for (auto param : v.params) name += "_" + mangle(param);
+                    return name + "_R_" + mangle(v.ret);
                 }
             },
             types_[id].kind);
@@ -454,7 +490,11 @@ public:
                 } else if constexpr (std::is_same_v<T, DynTraitSem>) {
                     return (v.is_own ? "own dyn " : "dyn ") + v.trait_name;
                 } else if constexpr (std::is_same_v<T, FnTypeSem>) {
-                    std::string s = "fn(";
+                    std::string s;
+                    if (v.effects & 0x04) s += "@pure ";
+                    if (v.effects & 0x02) s += "@no_alloc ";
+                    if (v.effects & 0x01) s += "@no_suspend ";
+                    s += "fn(";
                     for (size_t i = 0; i < v.params.size(); ++i) {
                         if (i > 0) s += ", ";
                         s += to_string(v.params[i]);

@@ -61,7 +61,8 @@ void collect_var_reads(const IrExpr& e, std::unordered_map<std::string, int>& co
                 if (v.rhs) collect_var_reads(*v.rhs, counts);
             } else if constexpr (std::is_same_v<T, IrUnary>) {
                 if (v.operand) collect_var_reads(*v.operand, counts);
-            } else if constexpr (std::is_same_v<T, IrCall>) {
+            } else if constexpr (std::is_same_v<T, IrCall> || std::is_same_v<T, IrIndirectCall>) {
+                if constexpr (std::is_same_v<T, IrIndirectCall>) collect_var_reads(*v.callee, counts);
                 for (const auto& a : v.args) if (a) collect_var_reads(*a, counts);
             } else if constexpr (std::is_same_v<T, IrField>) {
                 if (v.base) collect_var_reads(*v.base, counts);

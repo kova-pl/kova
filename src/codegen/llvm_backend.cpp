@@ -343,10 +343,19 @@ private:
     llvm::Value* manager_handle(const ir::IrExpr& expr) {
         auto* value = emit_expr(expr);
         if (expr.type == tp_.arena_mgr_type()) return value;
+        if (expr.type == tp_.i64_type()) return builder_.CreateIntToPtr(value, ptr_ty());
         const auto& fields = std::get<sema::StructTypeSem>(tp_.get(expr.type).kind).fields;
         const auto handle = std::ranges::find(fields, "handle", &sema::StructFieldSem::name);
         return builder_.CreateIntToPtr(
             builder_.CreateExtractValue(value, static_cast<unsigned>(handle - fields.begin())), ptr_ty());
+    }
+
+    static std::string runtime_symbol(const std::string& target) {
+        if (target == "println" || target == "print_str" || target == "print_i64" ||
+            target == "print_f64" || target == "print_bool" || target == "assert_eq" ||
+            target == "arena_create" || target == "arena_destroy" ||
+            target == "arena_used" || target == "arena_live") return "keel_" + target;
+        return target;
     }
 
     llvm::Value* option_present(llvm::Value* value) {
@@ -1100,14 +1109,22 @@ private:
                     return emit_binary_op(e.op, l, r, e.lhs->type);
                 } else if constexpr (std::is_same_v<T, ir::IrCast>) {
                     return emit_cast(e);
-                } else if constexpr (std::is_same_v<T, ir::IrCall>) {
-                    std::string target = e.callee;
-                    if (target == "println" || target == "print_str" || target == "print_i64" ||
-                        target == "print_f64" || target == "print_bool" || target == "assert_eq" ||
-                        target == "arena_create" || target == "arena_destroy" ||
-                        target == "arena_used" || target == "arena_live") {
-                        target = "keel_" + target;
+                } else if constexpr (std::is_same_v<T, ir::IrFnAddr>) {
+                    return fn_map_.at(runtime_symbol(e.target));
+                } else if constexpr (std::is_same_v<T, ir::IrIndirectCall>) {
+                    auto* callee = emit_expr(*e.callee);
+                    const auto& fn = *tp_.function(e.callee->type);
+                    std::vector<llvm::Type*> params;
+                    std::vector<llvm::Value*> args;
+                    for (size_t i = 0; i < e.args.size(); ++i) {
+                        params.push_back(llvm_type(fn.params[i]));
+                        args.push_back(coerce_value(emit_expr(*e.args[i]), e.args[i]->type, fn.params[i]));
                     }
+                    auto* signature = llvm::FunctionType::get(llvm_type(fn.ret), params, false);
+                    auto* call = builder_.CreateCall(signature, callee, args);
+                    return signature->getReturnType()->isVoidTy() ? nullptr : call;
+                } else if constexpr (std::is_same_v<T, ir::IrCall>) {
+                    const auto target = runtime_symbol(e.callee);
                     llvm::Function* callee = fn_map_[target];
                     if (!callee) return nullptr;
                     std::vector<llvm::Value*> args;
@@ -2812,7 +2829,9 @@ private:
             ir::IrExprPtr manager;
             if (head == "new_in" || head == "NEW_IN") {
                 manager = parse_expr(line, scope);
-                if (!tp_.is_mem_manager(manager->type)) line.fail("NEW_IN requires a memory manager");
+                if (!tp_.is_mem_manager(manager->type) && manager->type != tp_.i64_type()) {
+                    line.fail("NEW_IN requires a memory manager");
+                }
             }
             auto value = parse_expr(line, scope);
             require_value(value->type, line);
@@ -3115,7 +3134,9 @@ private:
 
     void with_mem(KirLine& line, Scope& inner, ir::IrWithExpr& with) {
         with.mem_push = parse_expr(line, inner);
-        if (!tp_.is_mem_manager(with.mem_push->type)) line.fail("WITH_MEM requires a memory manager");
+        if (!tp_.is_mem_manager(with.mem_push->type) && with.mem_push->type != tp_.i64_type()) {
+            line.fail("WITH_MEM requires a memory manager");
+        }
         inner.cleanups.emplace_back(ir::IrMemPop{});
     }
 

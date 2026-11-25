@@ -326,6 +326,10 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 if (const auto* key = sema_.types.key(ty); key && key->nominal_id) {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{static_cast<int64_t>(key->nominal_id)}});
                 }
+                if (sema_.types.function(ty)) {
+                    auto target = sema_.call_target(id, current_mono_fn_);
+                    if (!target.empty()) return std::make_unique<IrExpr>(IrExpr{ty, IrFnAddr{std::move(target)}});
+                }
                 const std::string name = e.path.empty() ? "_" : e.path.back();
                 if (name == "None") {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrWrap{IrWrap::Kind::None, nullptr}});
@@ -363,6 +367,11 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 }
                 if (auto it = sema_.context_get_types.find(id.index); it != sema_.context_get_types.end()) {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrContextGet{0, it->second, lower_expr(e.args.front())}});
+                }
+                if (sema_.call_target(id, current_mono_fn_) == "__indirect") {
+                    std::vector<IrExprPtr> args;
+                    for (auto arg : e.args) args.push_back(lower_expr(arg));
+                    return std::make_unique<IrExpr>(IrExpr{ty, IrIndirectCall{lower_expr(e.callee), std::move(args)}});
                 }
                 const auto& callee_node = ast_.exprs.get(e.callee.index);
                 if (auto dit = sema_.dyn_calls.find(id.index); dit != sema_.dyn_calls.end()) {
@@ -438,6 +447,10 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, IrVoidLit{}});
             } else if constexpr (std::is_same_v<T, FieldExpr>) {
+                if (auto slot = sema_.builtin_context_get.find(id.index); slot != sema_.builtin_context_get.end()) {
+                    return std::make_unique<IrExpr>(
+                        IrExpr{ty, IrContextGet{slot->second, sema_.types.i64_type(), nullptr}});
+                }
                 if (const auto* key = sema_.types.key(ty); key && key->nominal_id) {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{static_cast<int64_t>(key->nominal_id)}});
                 }

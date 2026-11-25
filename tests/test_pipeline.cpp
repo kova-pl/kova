@@ -934,6 +934,53 @@ void expect_compile_error(const char* code, std::string source) {
     check(found, (std::string("expected diagnostic ") + code).c_str());
 }
 
+void test_wave1_effect_contracts() {
+    expect_compile_error("E0209", "fn work() {}; @pure fn wrapper() { work() }");
+    expect_compile_error("E0209", R"(@pure fn wrapper() { println("effect") })");
+    for (const auto* slot : {"io", "clock", "rng", "fs", "net"}) {
+        expect_compile_error("E0209", std::string("@pure fn wrapper() { let read = context.") + slot + " }");
+    }
+    expect_compile_error("E0209", "const ID: Key[i64] = Key[i64] {}; @pure fn f() { let n = context.get(ID) }");
+    expect_compile_error("E0219", "fn work() {}; @no_alloc fn f() { work() }");
+    expect_compile_error("E0219", "struct S { n: i64 }; @no_alloc fn f() { let r = new S { n: 0 } }");
+    expect_compile_error("E0219", R"(@no_alloc fn f() { let x = "a" ++ "b" })");
+    expect_compile_error("E0220", "fn work() {}; @no_suspend fn f() { work() }");
+    expect_compile_error("E0220", R"(extern "c" fn work(); @no_suspend fn f() { unsafe { work() } })");
+    expect_compile_error("E0220", "trait Work { fn work(self) }; @no_suspend fn f(x: dyn Work) { x.work() }");
+    expect_compile_error("E0220", "@no_suspend fn f(work: fn()) { work() }");
+    expect_compile_error("E0729", "fn work() {}; fn f() { let cb: @no_suspend fn() = work }");
+    expect_compile_error("E0729", "fn work() {}; fn f(cb: @pure fn()) {}; fn outer() { f(work) }");
+    expect_compile_error("E0729", "fn work() {}; fn f() -> @no_alloc fn() { return work }");
+    expect_compile_error("E0729", R"(
+@no_alloc fn fast() {}
+fn slow() {}
+fn f() { let mut cb: @no_alloc fn() = fast; cb = slow }
+)");
+
+    namespace fs = std::filesystem;
+    const auto path = fs::current_path() / ".keelc_test_effects.keel";
+    {
+        std::ofstream source(path);
+        source << R"(
+@pure @no_alloc @no_suspend fn plus(n: i64) -> i64 { return n + 1 }
+@no_suspend fn run(callback: @no_suspend fn(i64) -> i64) -> i64 { return callback(41) }
+fn main() -> i64 {
+    let callback: @no_suspend fn(i64) -> i64 = plus
+    let weaker: fn(i64) -> i64 = callback
+    assert_eq(run(plus), 42)
+    assert_eq(callback(2), 3)
+    assert_eq(weaker(10), 11)
+    println("effect contracts")
+    return 0
+}
+)";
+    }
+    int status = -1;
+    const auto output = compile_and_run_keel(path.string(), "wave1_effects", status);
+    fs::remove(path);
+    check(status == 0 && output == "effect contracts\n", "function values preserve callable effect guarantees");
+}
+
 void test_wave1_ownership_errors() {
     const std::string resource = R"(
 @unique struct Ticket { n: i64 }
@@ -1780,6 +1827,7 @@ ENDFN
 }
 
 int main() {
+    test_wave1_effect_contracts();
     test_wave1_ownership_errors();
     test_wave1_value_and_ownership_runtime();
     test_wave1_placement_and_context_errors();

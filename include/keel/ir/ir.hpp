@@ -42,6 +42,8 @@ struct IrIntOp {
 };
 struct IrCast { IrExprPtr expr; sema::SemTypeId target = sema::kInvalidType; };
 struct IrCall { std::string callee; std::vector<IrExprPtr> args; };
+struct IrFnAddr { std::string target; };
+struct IrIndirectCall { IrExprPtr callee; std::vector<IrExprPtr> args; };
 struct IrField { IrExprPtr base; std::string field; uint32_t field_index = 0; };
 struct IrStructLit {
     std::string struct_name;
@@ -121,7 +123,7 @@ struct IrExpr {
     sema::SemTypeId type = sema::kInvalidType;
     std::variant<
         IrIntLit, IrFloatLit, IrStringLit, IrBoolLit, IrVoidLit, IrSizeOf,
-        IrVar, IrEnumLit, IrWidenError, IrUnary, IrBinary, IrIntOp, IrCast, IrCall, IrField,
+        IrVar, IrEnumLit, IrWidenError, IrUnary, IrBinary, IrIntOp, IrCast, IrCall, IrFnAddr, IrIndirectCall, IrField,
         IrStructLit, IrNew, IrWrap, IrTry, IrOrelse, IrCatch, IrIfExpr, IrMatch, IrContextGet, IrWithExpr, IrMakeDyn, IrDynCall>
         kind;
 };

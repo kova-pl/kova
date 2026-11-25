@@ -30,6 +30,7 @@ struct TraitMethodSig {
     std::string name;
     std::vector<SemTypeId> param_types;  // excluding self
     SemTypeId ret_type = kInvalidType;
+    uint8_t effects = 0;
 };
 
 struct VtableInfo {
@@ -45,18 +46,13 @@ struct DynCallInfo {
     SemTypeId ret_type = kInvalidType;
 };
 
-struct ExternalFnEffect {
-    bool is_pure = false;
-    bool is_no_alloc = false;
-    bool is_may_suspend = false;
-};
-
 struct SemaResult {
     TypePool types;
     SymbolTable symbols;
     std::unordered_map<uint32_t, SemTypeId> expr_types;
     std::unordered_map<uint32_t, std::string> resolved_calls;
     std::unordered_map<uint32_t, SemTypeId> context_get_types;
+    std::unordered_map<uint32_t, uint64_t> builtin_context_get;
     std::unordered_map<uint32_t, std::vector<WithSlot>> with_slots;
     std::unordered_map<std::string, SemTypeId> global_keys;
     std::unordered_map<uint32_t, SemTypeId> sizeof_types;
@@ -101,7 +97,7 @@ class Checker {
 public:
     Checker(const AstContext& ast, DiagEngine& diag) : ast_(ast), diag_(diag) {}
 
-    void register_external_effect(const std::string& fn_name, ExternalFnEffect eff) {
+    void register_external_effect(const std::string& fn_name, uint8_t eff) {
         external_effects_[fn_name] = eff;
     }
 
@@ -112,10 +108,8 @@ private:
     DiagEngine& diag_;
     SemaResult res_;
     SemTypeId current_fn_ret_ = kInvalidType;
-    bool in_pure_fn_ = false;
+    uint8_t current_effects_ = 0;
     bool in_defer_ = false;
-    bool in_no_alloc_fn_ = false;
-    bool in_may_suspend_fn_ = false;
     bool in_unsafe_ = false;
     bool domain_entry_ = false;
     std::unordered_map<uint32_t, size_t> local_ref_scopes_;
@@ -133,13 +127,19 @@ private:
     std::unordered_map<std::string, std::unordered_map<std::string, const FnDecl*>> impl_methods_;
     std::unordered_map<std::string, std::unordered_set<std::string>> trait_impls_;
     std::unordered_map<std::string, std::string> trait_defining_pkg_;
-    std::unordered_map<std::string, ExternalFnEffect> external_effects_;
+    std::unordered_map<std::string, uint8_t> external_effects_;
+    std::unordered_map<const FnDecl*, std::string> fn_owners_;
     std::unordered_map<std::string, SemTypeId> mono_struct_cache_;
     std::unordered_map<std::string, size_t> mono_fn_cache_;
     // Map mangled struct name -> (template name, concrete type args) for generic impl method instantiation
     std::unordered_map<std::string, std::pair<std::string, std::vector<SemTypeId>>> mono_struct_origin_;
 
     void register_builtins();
+    void check_call_effects(uint8_t callee, std::string_view name, Span span);
+    [[nodiscard]] bool value_compatible(SemTypeId expected, SemTypeId actual, Span span);
+    SemTypeId check_indirect_call(ExprId id, const CallExpr& call, FnTypeSem signature, Span span);
+    void check_call_args(const CallExpr& call, const std::vector<SemTypeId>& params,
+                         size_t receiver, std::string_view name, Span span);
     void collect_key(const GlobalDecl& global, Span span);
     SemTypeId name_key(SemTypeId type, ExprId init, std::string_view canonical_name);
     void inherit_ref_scope(ExprId target, ExprId source);

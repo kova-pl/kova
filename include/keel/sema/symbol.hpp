@@ -29,9 +29,7 @@ struct FnSymbol {
     bool is_pub = true;
     std::string defining_pkg;
     Span span{};
-    bool is_pure = false;
-    bool is_no_alloc = false;
-    bool may_suspend = false;
+    uint8_t effects = 0;
     bool is_extern = false;
     std::string extern_abi;
     std::vector<bool> param_moves;
