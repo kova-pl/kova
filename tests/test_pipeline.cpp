@@ -602,6 +602,84 @@ void test_issue3_scalars_and_canonical_error_unions() {
     check(has_e0204, "expected E0204 on `let _ = fallible()`");
 }
 
+
+void test_m1_m2_closure_e2e() {
+    // 1. BmetaReader round-trip + 256-bit SHA-256 digest (#4)
+    {
+        const std::string code =
+            "package demo.api\n"
+            "@pure\n"
+            "pub fn add(a: i64, b: i64) i64 { return a + b }\n";
+        keel::SourceFile src("bmeta_e2e.keel", code);
+        keel::DiagEngine diag;
+        keel::Lexer lex(src, diag);
+        auto toks = lex.tokenize();
+        keel::AstContext ast;
+        keel::Parser parser(src, toks, ast, diag);
+        auto file = parser.parse_file();
+        keel::sema::Checker chk(ast, diag);
+        auto sr = chk.check(file);
+        auto bm = keel::sema::BmetaEmitter::emit(file, ast, sr);
+        check(bm.semantic_hash_hex.size() == 64, "bmeta 256-bit hex hash length == 64");
+        keel::sema::BmetaSummary parsed;
+        std::string err;
+        check(keel::sema::BmetaReader::parse(bm.canonical_json, parsed, err), "BmetaReader parses emitted JSON");
+        check(parsed.semantic_fingerprint == bm.semantic_fingerprint && parsed.pub_fns.size() == 1 && parsed.pub_fns[0].is_pure,
+              "BmetaReader preserves fingerprint and pure contract");
+    }
+
+    // 2. Comptime meta.builder, @derive(copy_from), and static SQL validator (#7)
+    {
+        const std::string code =
+            "struct User {\n"
+            "    id: i64,\n"
+            "    name: String,\n"
+            "}\n";
+        keel::SourceFile src("ct_e2e.keel", code);
+        keel::DiagEngine diag;
+        keel::Lexer lex(src, diag);
+        auto toks = lex.tokenize();
+        keel::AstContext ast;
+        keel::Parser parser(src, toks, ast, diag);
+        auto file = parser.parse_file();
+        keel::comptime::ComptimeEngine ct(ast, diag);
+        auto mb = ct.make_builder(file, "User");
+        std::string err;
+        check(mb.set_field("id", err), "meta.builder set id");
+        check(!mb.set_field("id", err), "meta.builder rejects duplicate field");
+        check(!mb.finish(err), "meta.builder rejects missing field");
+        check(mb.set_field("name", err) && mb.finish(err), "meta.builder finishes when all fields set");
+        std::string derived = ct.expand_derive_copy_from(file, "User");
+        check(derived.find("pub fn copy_from(self) User") != std::string::npos, "derive copy_from expands impl");
+        std::string sql = ct.build_static_sql_select(file, "User", "users", err);
+        check(sql == "SELECT id, name FROM users", "static SQL select generated");
+        check(ct.build_static_sql_select(file, "User", "users; DROP TABLE x", err).empty(),
+              "static SQL rejects injection identifier");
+    }
+
+    // 3. BuildEvalDomain sealed build.keel evaluation + GraphKey (#21, #22)
+    {
+        keel::build::Manifest mod;
+        mod.name = "svc";
+        mod.version = "0.1.0";
+        keel::build::StepDag dag;
+        keel::build::BuildOptions opts;
+        keel::build::BuildEvalResult res;
+        std::string err;
+        const std::string good_build = "pub fn build(mut b: i64) void { let enable_tls = false }\n";
+        check(keel::build::evaluate_build_keel(good_build, mod, "x86_64-linux-gnu", dag, opts, res, err),
+              "BuildEvalDomain accepts valid build.keel");
+        check(res.graph_key.to_hex().size() == 16, "GraphKey hex generated");
+        check(opts.render_help().find("-Denable_tls") != std::string::npos, "build.keel option exposed in --help");
+
+        keel::build::StepDag bad_dag;
+        keel::build::BuildOptions bad_opts;
+        keel::build::BuildEvalResult bad_res;
+        check(!keel::build::evaluate_build_keel("import std.net\n", mod, "x86_64-linux-gnu", bad_dag, bad_opts, bad_res, err),
+              "BuildEvalDomain blocks std.net host escape");
+    }
+}
+
 int main() {
     test_issue3_scalars_and_canonical_error_unions();
     test_issue4_visibility_and_bmeta();
@@ -620,6 +698,7 @@ int main() {
     test_full_features_demo_llvm();
     test_multifile_arena_app_llvm();
 
+    test_m1_m2_closure_e2e();
     if (g_failed == 0) {
         std::cout << "All keelc static LLVM 23 + embedded LLD pipeline tests passed!\n";
         return 0;
