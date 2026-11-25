@@ -75,7 +75,7 @@ fn checked_const_argument(st: CompilerState, pos: i64, value: i64, scalar: i64, 
         report_error_at(st, pos, "E0872", "const operand has an incompatible scalar type")
         return -1
     }
-    if (bits < 0 && !is_unsigned_type(actual)) || (array && (bits < 0 || bits > 2147483647)) {
+    if (bits < 0 && !is_unsigned_type(actual)) || (array && bits < 0) {
         report_error_at(st, pos, "E0873", "const operand or array length is negative or out of range")
         return -1
     }
@@ -192,29 +192,39 @@ fn named_generic_parameters(st: CompilerState, name: String) -> i64 {
     return ivec_get(lookup_aggregate_template(st, name), 2)
 }
 
+fn bracket_specializable(st: CompilerState, scalar: i64, arg: String, kind: i64, operand: i64) -> bool {
+    if scalar < 0 {
+        return kind == 1 && (scalar_type(arg) >= 0 || lookup_aggregate(st, arg) >= 0 ||
+            lookup_type_alias(st, arg) != 0 || type_parameter_index(st, read_state_cell(st.active_type_params), arg) >= 0)
+    }
+    if kind == 2 { return is_integer_type(scalar) }
+    if kind == 5 { return scalar == 16 }
+    if kind != 1 || operand >= 0 { return false }
+    let constant: i64 = comptime_constant_named(st, arg)
+    let active: i64 = active_const_argument(st, arg)
+    return (constant != 0 && ivec_get(constant, 3) == scalar) ||
+        (active >= 0 && type_component(st, active, 0) == scalar) ||
+        (scalar == 2 && (str_eq(arg, "true") || str_eq(arg, "false")))
+}
+
 fn bracket_binding(st: CompilerState, pos: i64, name: String, binding: i64) -> i64 {
     if binding < 0 || peek_kind(st) != 91 { return binding }
     let template: i64 = lookup_function_template(st, name)
-    if template == 0 || ivec_len(ivec_get(template, 1)) != 1 || peek_kind_at(st, 2) != 93 ||
-        peek_kind_at(st, 3) != 40 { return binding }
+    if template == 0 || ivec_len(ivec_get(template, 1)) != 1 || peek_kind_at(st, 2) != 93 { return binding }
     let parameter: i64 = ivec_get(ivec_get(template, 1), 0)
     let scalar: i64 = const_parameter_type(st, parameter)
     let arg: String = token_text(st, cur_pos(st) + 1)
     let kind: i64 = peek_kind_at(st, 1)
-    let constant: i64 = comptime_constant_named(st, arg)
     let operand: i64 = lookup_var(st, arg)
-    let specialized: bool = (kind == 2 && is_integer_type(scalar)) ||
-        (kind == 5 && scalar == 16) || (kind == 1 && operand < 0 &&
-        ((constant != 0 && ivec_get(constant, 3) == scalar) || active_const_argument(st, arg) >= 0 ||
-        (scalar == 2 && (str_eq(arg, "true") || str_eq(arg, "false")))))
-    if !specialized { return binding }
+    if !bracket_specializable(st, scalar, arg, kind, operand) { return binding }
     let ty: i64 = var_type(st, binding)
     let collection: i64 = aggregate_kind(st, ty)
-    let indexed: bool = (collection == 18 || collection == 20) &&
-        callable_type(st, type_component(st, ty, 0)) &&
-        (kind == 2 || (constant != 0 && ivec_get(constant, 3) == 0))
-    if indexed {
-        report_error_at(st, pos, "E0875", "bracket suffix can specialize a generic function or index a callable value")
+    let constant: i64 = comptime_constant_named(st, arg)
+    let active: i64 = active_const_argument(st, arg)
+    let index: bool = kind == 2 || (kind == 1 && ((operand >= 0 && var_type(st, operand) == 0) ||
+        (constant != 0 && ivec_get(constant, 3) == 0) || (active >= 0 && type_component(st, active, 0) == 0)))
+    if (collection == 18 || collection == 20 || ty == 1) && index {
+        report_error_at(st, pos, "E0875", "bracket suffix can specialize a generic function or index a value")
         return binding
     }
     return -1
@@ -264,12 +274,32 @@ fn fixed_array_name(st: CompilerState, ty: i64) -> String {
     return buf_as_str(name)
 }
 
+fn fixed_array_stride(st: CompilerState, ty: i64) -> i64 {
+    let kind: i64 = aggregate_kind(st, ty)
+    if kind == 20 {
+        let count: i64 = type_component(st, ty, 1)
+        if count > 0 { return count * fixed_array_stride(st, type_component(st, ty, 0)) }
+    }
+    if kind == 8 || kind == 18 { return 16 }
+    if ty == 4 { return 8 }
+    if ty == 15 || ty == 16 { return 4 }
+    if kind == 9 || kind == 12 || ty == 1 { return integer_bit_width(14) / 8 }
+    let bytes: i64 = integer_bit_width(ty) / 8
+    if bytes > 0 { return bytes }
+    return 1
+}
+
 // Use a balanced aggregate tree so even large array types have a compact KIR
 // declaration. All leaves have the same alignment and retain array stride.
 fn fixed_array_type(st: CompilerState, pos: i64, count: i64, element: i64) -> i64 {
     if element < 0 { return -1 }
     if element == 3 {
-        report_error_at(st, pos, "E0202", "an array cannot contain void")
+        report_error_at(st, pos, "E0872", "an array cannot contain void")
+        return -1
+    }
+    let stride: i64 = fixed_array_stride(st, element)
+    if count < 0 || count > 9223372036854775807 / stride {
+        report_error_at(st, pos, "E0873", "array length overflows the target layout")
         return -1
     }
     let mut ty: i64 = first_aggregate_type()
