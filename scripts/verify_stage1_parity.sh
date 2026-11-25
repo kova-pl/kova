@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue41|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue41|select|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue41|--gate=stdlib-batteries)
+        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue41|--gate=select|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -370,6 +370,15 @@ verify_issue41() {
     verify check "$fixtures/core_i41_neg_unreachable_arm.keel" 1 E0847
 }
 
+verify_select() {
+    verify run "$fixtures/core_m2_pos_select.keel" 0
+    verify check "$fixtures/core_m2_neg_select_empty.keel" 1 E0850
+    verify check "$fixtures/core_m2_neg_select_channel.keel" 1 E0851
+    verify check "$fixtures/core_m2_neg_select_payload.keel" 1 E0852
+    verify check "$fixtures/core_m2_neg_select_tick.keel" 1 E0853
+    verify check "$fixtures/core_m2_neg_select_arm_types.keel" 1 E0854
+}
+
 verify_runtime() {
     local module runtime="$root_dir/tests/fixtures/runtime_vthread"
     for module in task sync io fs mem; do
@@ -400,6 +409,7 @@ verify_core() {
     verify_issue37
     verify_issue38
     verify_issue41
+    verify_select
     verify_runtime
     verify_stdlib_batteries
 }
@@ -418,6 +428,7 @@ case "$gate" in
     issue37) verify_issue37 ;;
     issue38) verify_issue38 ;;
     issue41) verify_issue41 ;;
+    select) verify_select ;;
     stdlib-batteries) verify_stdlib_batteries ;;
     stage1-core) verify_core ;;
 esac
