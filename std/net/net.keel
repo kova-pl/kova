@@ -3,8 +3,8 @@
 package std.net
 
 import std.encoding.{ByteString, hex_decode, hex_encode, hex_encode_bytes, u16_encode_be}
-import std.fmt.{fmt_i64}
-import std.text.{byte_len, byte_slice}
+import std.fmt.{fmt_i64, StringWriter, FormatWriter}
+import std.text.{byte_len, byte_slice, find_byte_offset}
 
 pub extern "c" fn keel_tcp_listen_loopback(hint: i64) -> i64
 pub extern "c" fn keel_tcp_local_port(fd: i64) -> i64
@@ -21,6 +21,8 @@ pub enum NetErr {
     IoFailed,
     BadHttp,
     BadDns,
+    BadFrame,
+    FrameTooLarge,
 }
 
 pub struct TcpStream {
@@ -356,4 +358,227 @@ pub fn dns_decode_response_bytes(packet: ByteString) -> Result[DnsResponse, NetE
         question_count: qd, answer_count: an, authority_count: ns, additional_count: ar,
         ipv4_count: ipv4_count, questions: questions, answers: answers,
     })
+}
+
+// Byte-counted socket I/O keeps framing independent of the legacy
+// NUL-terminated recv_bounded API.
+extern "c" fn strrchr(text: String, byte: i32) -> i64
+extern "c" fn memchr(address: i64, byte: i32, count: i64) -> i64
+extern "c" fn memmove(destination: i64, source: i64, count: i64) -> i64
+extern "c" fn send(fd: i64, address: i64, count: i64, flags: i32) -> i64
+extern "c" fn recv(fd: i64, address: i64, count: i64, flags: i32) -> i64
+extern "c" fn getsockopt(fd: i64, level: i32, option: i32, address: i64, size: i64) -> i32
+extern "c" fn setsockopt(fd: i64, level: i32, option: i32, address: i64, size: i32) -> i32
+
+fn net_frame_limit() -> i64 { return 16777216 }
+fn net_chunk_size() -> i64 { return 4096 }
+
+fn net_text_address(text: String, size: i64) -> i64 {
+    return unsafe { strrchr(text, 0) } - size
+}
+
+fn net_send_flags(fd: i64) -> i32 {
+    // Darwin exposes SO_NOSIGPIPE. Linux exposes MSG_NOSIGNAL and its
+    // SOL_SOCKET/SO_TYPE numbers let us distinguish it from Winsock.
+    let buffer = unsafe { keel_buf_new() }
+    if buffer == 0 { return -1 }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let location = net_text_address(unsafe { keel_buf_as_str(buffer) }, 0)
+    let mut i = 0
+    while i < 16 {
+        // int option value and socklen_t, on the supported little-endian ABIs.
+        let byte = if i == 0 { 1 } else if i == 8 { 4 } else { 0 }
+        unsafe { keel_buf_push_byte(buffer, byte) }
+        i += 1
+    }
+    if unsafe { setsockopt(fd, 65535, 4130, location, 4) } == 0 { return 0 }
+    if unsafe { getsockopt(fd, 1, 3, location, location + 8) } == 0 { return 16384 }
+    return 0
+}
+
+fn net_send_all(fd: i64, address: i64, size: i64, flags: i32) -> Result[void, NetErr] {
+    let mut sent = 0
+    while sent < size {
+        let count = unsafe { send(fd, address + sent, size - sent, flags) }
+        if count <= 0 || count > size - sent { return Err(NetErr.IoFailed) }
+        sent += count
+    }
+    return Ok(void)
+}
+
+fn net_recv_into(fd: i64, address: i64, size: i64, flags: i32) -> Result[i64, NetErr] {
+    let count = unsafe { recv(fd, address, size, flags) }
+    if count <= 0 || count > size { return Err(NetErr.IoFailed) }
+    return Ok(count)
+}
+
+fn net_recv_exact(fd: i64, address: i64, size: i64) -> Result[void, NetErr] {
+    let mut received = 0
+    while received < size {
+        let count = try net_recv_into(fd, address + received, size - received, 0)
+        received += count
+    }
+    return Ok(void)
+}
+
+struct NetScratch {
+    handle: i64,
+    address: i64,
+    text: String,
+}
+
+impl NetScratch {
+    fn create() -> Result[NetScratch, NetErr] {
+        let handle = unsafe { keel_buf_new() }
+        if handle == 0 { return Err(NetErr.IoFailed) }
+        let padding = "                                                                "
+        let mut filled = 0
+        while filled < net_chunk_size() {
+            unsafe { keel_buf_push_str(handle, padding) }
+            filled += 64
+        }
+        let text = unsafe { keel_buf_as_str(handle) }
+        // The buffer owns one extra byte for the terminator. Its address
+        // remains fixed until close because no builder operation grows it.
+        return Ok(NetScratch { handle: handle, address: net_text_address(text, filled), text: text })
+    }
+
+    fn close(self) -> void {
+        unsafe { keel_buf_free(self.handle) }
+    }
+
+    fn terminate(self, count: i64) -> void {
+        let _copy = unsafe { memmove(self.address + count, net_text_address("", 0), 1) }
+    }
+
+    fn append_to(self, mut output: StringWriter, size: i64) -> Result[void, NetErr] {
+        if unsafe { memchr(self.address, 0, size) } != 0 { return Err(NetErr.BadFrame) }
+        self.terminate(size)
+        output.write_str(self.text) catch |_| { return Err(NetErr.IoFailed) }
+        return Ok(void)
+    }
+
+    fn length_word(self) -> i64 {
+        // Remember embedded zero bytes before exposing the four octets to
+        // the bootstrap's NUL-terminated byte accessor.
+        let mut zero_mask = 0
+        let marker = net_text_address("?", 1)
+        let mut i = 0
+        while i < 4 {
+            if unsafe { memchr(self.address + i, 0, 1) } != 0 {
+                let _copy = unsafe { memmove(self.address + i, marker, 1) }
+                zero_mask |= 1 << i
+            }
+            i += 1
+        }
+        self.terminate(4)
+        let mut value = 0
+        i = 0
+        while i < 4 {
+            let digit = if (zero_mask & (1 << i)) != 0 { 0 } else { unsafe { keel_str_byte_at(self.text, i) } }
+            value = value * 256 + digit
+            i += 1
+        }
+        return value
+    }
+}
+
+// A frame is a four-byte unsigned big-endian length followed by String
+// bytes. Each stream must have at most one reader and one writer. A framing
+// or I/O failure may leave a partial message; discard that connection.
+pub fn tcp_send_frame(stream: TcpStream, payload: String, max_frame_bytes: i64) -> Result[void, NetErr] {
+    let size = byte_len(payload)
+    if max_frame_bytes < 0 || size > max_frame_bytes || size > net_frame_limit() {
+        return Err(NetErr.FrameTooLarge)
+    }
+    if stream.fd < 0 { return Err(NetErr.IoFailed) }
+    let flags = net_send_flags(stream.fd)
+    if flags < 0 { return Err(NetErr.IoFailed) }
+    let prefix = unsafe { keel_buf_new() }
+    if prefix == 0 { return Err(NetErr.IoFailed) }
+    defer { unsafe { keel_buf_free(prefix) } }
+    let address = net_text_address(unsafe { keel_buf_as_str(prefix) }, 0)
+    unsafe {
+        keel_buf_push_byte(prefix, (size >> 24) & 255)
+        keel_buf_push_byte(prefix, (size >> 16) & 255)
+        keel_buf_push_byte(prefix, (size >> 8) & 255)
+        keel_buf_push_byte(prefix, size & 255)
+    }
+    try net_send_all(stream.fd, address, 4, flags)
+    if size > 0 {
+        try net_send_all(stream.fd, net_text_address(payload, size), size, flags)
+    }
+    return Ok(void)
+}
+
+pub fn tcp_recv_frame(stream: TcpStream, max_frame_bytes: i64) -> Result[String, NetErr] {
+    if max_frame_bytes < 0 { return Err(NetErr.FrameTooLarge) }
+    if stream.fd < 0 { return Err(NetErr.IoFailed) }
+    let scratch = try NetScratch.create()
+    defer scratch.close()
+    try net_recv_exact(stream.fd, scratch.address, 4)
+    let length = scratch.length_word()
+    if length > max_frame_bytes || length > net_frame_limit() { return Err(NetErr.FrameTooLarge) }
+    if length == 0 { return Ok("") }
+    let mut output = StringWriter.create()
+    defer output.close()
+    let mut remaining = length
+    while remaining > 0 {
+        let chunk = if remaining < net_chunk_size() { remaining } else { net_chunk_size() }
+        let received = try net_recv_into(stream.fd, scratch.address, chunk, 0)
+        try scratch.append_to(output, received)
+        remaining -= received
+    }
+    return Ok(output.finish())
+}
+
+pub fn tcp_send_line(stream: TcpStream, line: String, max_line_bytes: i64) -> Result[void, NetErr] {
+    let size = byte_len(line)
+    if max_line_bytes < 0 || size > max_line_bytes || size > net_frame_limit() {
+        return Err(NetErr.FrameTooLarge)
+    }
+    if find_byte_offset(line, "\n", 0) != None || find_byte_offset(line, "\r", 0) != None {
+        return Err(NetErr.BadFrame)
+    }
+    if stream.fd < 0 { return Err(NetErr.IoFailed) }
+    let flags = net_send_flags(stream.fd)
+    if flags < 0 { return Err(NetErr.IoFailed) }
+    if size > 0 {
+        try net_send_all(stream.fd, net_text_address(line, size), size, flags)
+    }
+    return net_send_all(stream.fd, net_text_address("\n", 1), 1, flags)
+}
+
+// Read a single LF or CRLF line, leaving bytes from the next line queued.
+pub fn tcp_recv_line(stream: TcpStream, max_line_bytes: i64) -> Result[String, NetErr] {
+    if max_line_bytes < 0 { return Err(NetErr.FrameTooLarge) }
+    if stream.fd < 0 { return Err(NetErr.IoFailed) }
+    let bound = if max_line_bytes < net_frame_limit() { max_line_bytes } else { net_frame_limit() }
+    let scratch = try NetScratch.create()
+    defer scratch.close()
+    let mut text = StringWriter.create()
+    defer text.close()
+    let mut size = 0
+    while true {
+        let remaining = bound + 2 - size
+        let peek_size = if remaining < net_chunk_size() { remaining } else { net_chunk_size() }
+        // MSG_PEEK has value 2 on the supported socket ABIs.
+        let peeked = try net_recv_into(stream.fd, scratch.address, peek_size, 2)
+        let delimiter = unsafe { memchr(scratch.address, 10, peeked) }
+        let payload = if delimiter != 0 { delimiter - scratch.address } else { peeked }
+        if size + payload > bound + 1 { return Err(NetErr.FrameTooLarge) }
+        let take = if delimiter != 0 { payload + 1 } else { payload }
+        try net_recv_exact(stream.fd, scratch.address, take)
+        if payload > 0 {
+            try scratch.append_to(text, payload)
+            size += payload
+        }
+        if delimiter != 0 {
+            let line = text.finish()
+            let end = if size > 0 && byte_slice(line, size - 1, size) == "\r" { size - 1 } else { size }
+            if end > bound { return Err(NetErr.FrameTooLarge) }
+            return Ok(if end == size { line } else { byte_slice(line, 0, end) })
+        }
+    }
+    return Err(NetErr.IoFailed)
 }

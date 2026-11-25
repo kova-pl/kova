@@ -61,8 +61,69 @@ fn dns_checks() -> Result[void, NetErr] {
     return Ok(void)
 }
 
+fn frame_checks() -> Result[void, NetErr] {
+    let listener = try tcp_listen_loopback()
+    defer listener.close()
+    let client = try tcp_connect_loopback(listener.port)
+    defer client.close()
+    let server = try listener.accept()
+    defer server.close()
+
+    let mut large = "Keel🐱"
+    let mut i = 0
+    while i < 12 {
+        large = large ++ large
+        i += 1
+    }
+    try tcp_send_frame(client, "", 0)
+    try tcp_send_frame(client, large, byte_len(large))
+    let empty = try tcp_recv_frame(server, 0)
+    let received = try tcp_recv_frame(server, byte_len(large))
+    require("frame boundaries, empty frame and multi-read Unicode text", empty == "" && received == large)
+    require("sender cap", match tcp_send_frame(server, "123", 2) {
+        Err(error) => error == NetErr.FrameTooLarge, Ok(_) => false,
+    })
+
+    let _prefix = try client.send("abc")
+    let _suffix = try client.send("def\r\nsecond\n")
+    let first = try tcp_recv_line(server, 6)
+    let second = try tcp_recv_line(server, 6)
+    require("split CRLF and coalesced LF lines", first == "abcdef" && second == "second")
+    try tcp_send_line(server, "", 0)
+    let blank = try tcp_recv_line(client, 0)
+    require("blank line", blank == "")
+    require("embedded delimiter rejected", match tcp_send_line(server, "a\nb", 4) {
+        Err(error) => error == NetErr.BadFrame, Ok(_) => false,
+    })
+    try tcp_send_line(server, "four", 4)
+    require("line receive cap", match tcp_recv_line(client, 3) {
+        Err(error) => error == NetErr.FrameTooLarge, Ok(_) => false,
+    })
+
+    // This hostile length word arrives without a payload. Bound checking
+    // must fail immediately, before any body allocation or read.
+    let _forged = try client.send("AAAA")
+    require("receiver frame cap", match tcp_recv_frame(server, 16) {
+        Err(error) => error == NetErr.FrameTooLarge, Ok(_) => false,
+    })
+    let short_client = try tcp_connect_loopback(listener.port)
+    let short_server = try listener.accept()
+    let _partial = try short_client.send("X")
+    short_client.close()
+    require("EOF mid-prefix is an error", match tcp_recv_frame(short_server, 4) {
+        Err(error) => error == NetErr.IoFailed, Ok(_) => false,
+    })
+    short_server.close()
+    require("invalid stream reports an I/O error", match tcp_send_frame(TcpStream { fd: -1 }, "retry", 5) {
+        Err(error) => error == NetErr.IoFailed, Ok(_) => false,
+    })
+    return Ok(void)
+}
+
 fn main() -> i64 {
     dns_checks() catch |_| { println("DNS wire codec failed"); return 1 }
     println("DNS wire codec PASS")
+    frame_checks() catch |_| { println("TCP frames failed"); return 1 }
+    println("TCP frames PASS")
     return 0
 }
