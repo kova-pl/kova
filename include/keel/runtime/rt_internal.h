@@ -58,6 +58,11 @@ keel_os_thread_id_t keel_os_thread_id(void);
 bool keel_os_thread_is_current(keel_os_thread_id_t thread);
 uint64_t keel_monotonic_now_ns(void);
 
+#if !defined(_WIN32)
+/* Compare an open file with the current directory entry without following links. */
+bool keel_osfs_same_file_entry(int file, int parent, const char* name);
+#endif
+
 typedef struct keel_exec_rec keel_exec_rec_t;
 struct keel_cancel_state;
 

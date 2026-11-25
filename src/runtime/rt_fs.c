@@ -1,4 +1,5 @@
 #include "keel/runtime/rt_fs.h"
+#include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
 
 #include <limits.h>
@@ -566,11 +567,17 @@ static keel_io_err_t osfs_flush(osfs_handle_t file) {
     return FlushFileBuffers(file) ? KEEL_IO_OK : osfs_error(GetLastError());
 }
 
-static void osfs_discard_temp(osfs_handle_t file, osfs_handle_t parent, const char* name) {
+static keel_io_err_t osfs_discard_temp(keel_osfs_root_t* root, osfs_handle_t file,
+                                       osfs_handle_t parent, const char* temp_name,
+                                       char* relative, const char* name) {
+    (void)root;
     (void)parent;
+    (void)temp_name;
+    (void)relative;
     (void)name;
     FILE_DISPOSITION_INFO info = {TRUE};
     SetFileInformationByHandle(file, FileDispositionInfo, &info, sizeof(info));
+    return KEEL_IO_OK;
 }
 
 static keel_io_err_t osfs_replace(keel_osfs_root_t* root, osfs_handle_t file, osfs_handle_t parent,
@@ -742,6 +749,13 @@ static keel_io_err_t osfs_create_dir(keel_osfs_root_t* root, osfs_handle_t paren
     return mkdirat(parent, name, 0700) == 0 ? KEEL_IO_OK : osfs_error(errno);
 }
 
+bool keel_osfs_same_file_entry(int file, int parent, const char* name) {
+    struct stat st_open, st_entry;
+    return fstat(file, &st_open) == 0 &&
+           fstatat(parent, name, &st_entry, AT_SYMLINK_NOFOLLOW) == 0 &&
+           st_open.st_dev == st_entry.st_dev && st_open.st_ino == st_entry.st_ino;
+}
+
 static keel_io_err_t osfs_open_file(keel_osfs_root_t* root, osfs_handle_t parent, const char* name,
                                   const char* relative, bool write, bool exclusive, osfs_handle_t* out) {
     int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
@@ -773,7 +787,6 @@ static keel_io_err_t osfs_open_file(keel_osfs_root_t* root, osfs_handle_t parent
     if (result == KEEL_IO_OK) {
         *out = file;
     } else {
-        if (exclusive) unlinkat(parent, name, 0);
         osfs_close(file);
     }
     return result;
@@ -835,15 +848,26 @@ static keel_io_err_t osfs_flush(osfs_handle_t file) {
     return result == 0 ? KEEL_IO_OK : osfs_error(errno);
 }
 
-static void osfs_discard_temp(osfs_handle_t file, osfs_handle_t parent, const char* name) {
-    (void)file;
-    unlinkat(parent, name, 0);
+static keel_io_err_t osfs_check_temp(keel_osfs_root_t* root, osfs_handle_t file,
+                                     osfs_handle_t parent, const char* temp_name,
+                                     char* relative, const char* name) {
+    keel_io_err_t result = osfs_check_parent(root, parent, relative, name);
+    if (result != KEEL_IO_OK) return result;
+    return keel_osfs_same_file_entry(file, parent, temp_name)
+        ? KEEL_IO_OK : KEEL_IO_PERMISSION_DENIED;
+}
+
+static keel_io_err_t osfs_discard_temp(keel_osfs_root_t* root, osfs_handle_t file,
+                                       osfs_handle_t parent, const char* temp_name,
+                                       char* relative, const char* name) {
+    keel_io_err_t result = osfs_check_temp(root, file, parent, temp_name, relative, name);
+    if (result != KEEL_IO_OK) return result;
+    return unlinkat(parent, temp_name, 0) == 0 ? KEEL_IO_OK : osfs_error(errno);
 }
 
 static keel_io_err_t osfs_replace(keel_osfs_root_t* root, osfs_handle_t file, osfs_handle_t parent,
                                   const char* temp_name, char* relative, const char* name) {
-    (void)file;
-    keel_io_err_t result = osfs_check_parent(root, parent, relative, name);
+    keel_io_err_t result = osfs_check_temp(root, file, parent, temp_name, relative, name);
     if (result != KEEL_IO_OK) return result;
     return renameat(parent, temp_name, parent, name) == 0 ? KEEL_IO_OK : osfs_error(errno);
 }
@@ -1085,21 +1109,32 @@ keel_io_err_t keel_osfs_remove(keel_osfs_t* fs, keel_path_view_t path) {
     return osfs_remove_entry(fs, path, true);
 }
 
-enum { OSFS_TEMP_CAPACITY = sizeof(".keel-") + 16, OSFS_TEMP_ATTEMPTS = 16 };
+enum {
+    OSFS_TEMP_DIR_CAPACITY = sizeof(".keel-") + 16,
+    OSFS_TEMP_FILE_CAPACITY = sizeof(".keel-") + 32,
+    OSFS_TEMP_ATTEMPTS = 16
+};
 
-static bool osfs_temp_name(char name[OSFS_TEMP_CAPACITY]) {
-    uint64_t value;
-    if (!osfs_entropy(&value)) return false;
-    snprintf(name, OSFS_TEMP_CAPACITY, ".keel-%016llx", (unsigned long long)value);
+static bool osfs_temp_name(char* name, size_t capacity) {
+    uint64_t first;
+    if (!osfs_entropy(&first)) return false;
+    if (capacity == OSFS_TEMP_FILE_CAPACITY) {
+        uint64_t second;
+        if (!osfs_entropy(&second)) return false;
+        snprintf(name, capacity, ".keel-%016llx%016llx",
+                 (unsigned long long)first, (unsigned long long)second);
+    } else {
+        snprintf(name, capacity, ".keel-%016llx", (unsigned long long)first);
+    }
     return true;
 }
 
 keel_io_err_t keel_osfs_temp_dir(keel_osfs_t* fs, char* out_path, size_t capacity) {
     if (!fs || !fs->root) return KEEL_IO_CLOSED;
-    if (!out_path || capacity < OSFS_TEMP_CAPACITY) return KEEL_IO_LIMIT_EXCEEDED;
-    char name[OSFS_TEMP_CAPACITY];
+    if (!out_path || capacity < OSFS_TEMP_DIR_CAPACITY) return KEEL_IO_LIMIT_EXCEEDED;
+    char name[OSFS_TEMP_DIR_CAPACITY];
     for (int attempt = 0; attempt < OSFS_TEMP_ATTEMPTS; ++attempt) {
-        if (!osfs_temp_name(name)) return KEEL_IO_OTHER;
+        if (!osfs_temp_name(name, sizeof(name))) return KEEL_IO_OTHER;
         keel_io_err_t result = osfs_create_dir(fs->root, fs->root->handle, name);
         if (result == KEEL_IO_WOULD_BLOCK) continue;
         if (result == KEEL_IO_OK) memcpy(out_path, name, sizeof(name));
@@ -1153,9 +1188,9 @@ static keel_io_err_t osfs_write_atomic(void* ctx, bool read_only, keel_path_view
         return result;
     }
     osfs_handle_t file;
-    char name[OSFS_TEMP_CAPACITY];
+    char name[OSFS_TEMP_FILE_CAPACITY];
     for (int attempt = 0; attempt < OSFS_TEMP_ATTEMPTS; ++attempt) {
-        if (!osfs_temp_name(name)) {
+        if (!osfs_temp_name(name, sizeof(name))) {
             result = KEEL_IO_OTHER;
             break;
         }
@@ -1177,12 +1212,9 @@ static keel_io_err_t osfs_write_atomic(void* ctx, bool read_only, keel_path_view
         if (result == KEEL_IO_OK)
             result = osfs_replace(walk.root, file, walk.parent, name, walk.storage, walk.leaf);
         if (result != KEEL_IO_OK) {
-#if !defined(_WIN32)
-            keel_io_err_t confinement = osfs_check_parent(walk.root, walk.parent, walk.storage, walk.leaf);
-            if (confinement != KEEL_IO_OK) result = confinement;
-            else
-#endif
-                osfs_discard_temp(file, walk.parent, name);
+            keel_io_err_t discard = osfs_discard_temp(walk.root, file, walk.parent, name,
+                                                       walk.storage, walk.leaf);
+            if (discard == KEEL_IO_PERMISSION_DENIED) result = discard;
         }
         osfs_close(file);
     }

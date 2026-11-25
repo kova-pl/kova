@@ -20,6 +20,7 @@
 #include <winioctl.h>
 #else
 #include <csignal>
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
@@ -805,6 +806,23 @@ void test_osfs_atomic_visibility() {
 }
 
 #if !defined(_WIN32)
+void test_osfs_temp_entry_identity() {
+    FsFixture fixture;
+    std::ofstream(fixture.root / "owned") << "open file";
+    std::ofstream(fixture.root / "other") << "different file";
+    fs::create_symlink("owned", fixture.root / "link");
+    int parent = open(fixture.root.c_str(), O_RDONLY | O_DIRECTORY);
+    require(parent >= 0, "open identity fixture directory");
+    int file = openat(parent, "owned", O_RDONLY);
+    require(file >= 0, "open owned fixture file");
+    require(keel_osfs_same_file_entry(file, parent, "owned") &&
+                !keel_osfs_same_file_entry(file, parent, "other") &&
+                !keel_osfs_same_file_entry(file, parent, "link") &&
+                !keel_osfs_same_file_entry(file, parent, "missing"),
+            "publish and discard guard requires the open inode and never follows links");
+    require(close(file) == 0 && close(parent) == 0, "close identity fixture");
+}
+
 void test_osfs_failed_write_cleans_up() {
     FsFixture fixture;
     auto disk = keel_osfs_as_fs(&fixture.os);
@@ -834,6 +852,7 @@ void test_osfs_failed_write_cleans_up() {
 
 int main() {
 #if !defined(_WIN32)
+    test_osfs_temp_entry_identity();
     test_osfs_failed_write_cleans_up();
 #endif
     test_read_interleaving(false);
