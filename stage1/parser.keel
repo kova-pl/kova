@@ -79,9 +79,12 @@ fn parse_primary(st: i64) -> String {
         let var_id: i64 = lookup_var(st, name)
         let ty: i64 = lookup_aggregate(st, name)
         let kind: i64 = aggregate_kind(st, ty)
-        if kind == 3 && var_id < 0 && peek_kind(st) == 46 {
+        if var_id < 0 && kind >= 1 && kind <= 3 && peek_kind(st) == 46 {
             advance(st)
-            return parse_enum_literal(st, ty)
+            if kind == 3 && (lookup_member(st, ty, peek_text(st)) >= 0 || peek_kind_at(st, 1) != 40) {
+                return parse_enum_literal(st, ty)
+            }
+            return parse_method_call(st, ty, "", false)
         }
         if (kind == 1 || kind == 2) && peek_kind(st) == 123 && (var_id < 0 || peek_kind_at(st, 1) == 20 || peek_kind_at(st, 2) == 58) {
             return parse_struct_literal(st, pos, ty)
@@ -322,16 +325,17 @@ fn parse_postfix(st: i64) -> String {
 fn parse_postfix_tail(st: i64, initial: String) -> String {
     let mut value: String = initial
     while consume_kind(st, 46) {
-        if peek_kind_at(st, 1) == 40 && is_integer_operation(peek_text(st)) {
+        if get_last_ty(st) == 0 && peek_kind_at(st, 1) == 40 && is_integer_operation(peek_text(st)) {
             let pos: i64 = cur_pos(st)
             let op: String = peek_text(st)
             let receiver_ty: i64 = get_last_ty(st)
             advance(st)
             advance(st)
-            let _ok: bool = require_type(st, pos, 0, receiver_ty, "receiver of `" ++ op ++ "`")
             let operands: i64 = operand_list()
             add_operand(operands, value, "", receiver_ty)
-            value = parse_integer_operation(st, pos, op, operands, 1)
+            value = parse_integer_operation(st, pos, op, operands, 2)
+        } else if peek_kind_at(st, 1) == 40 {
+            value = parse_method_call(st, get_last_ty(st), value, true)
         } else {
             value = parse_field(st, value)
         }
@@ -379,9 +383,42 @@ fn parse_call(st: i64, pos: i64, name: String) -> String {
     return "(call " ++ kir_function_name(st, name) ++ args ++ ")"
 }
 
+fn parse_method_call(st: i64, owner: i64, receiver: String, instance: bool) -> String {
+    let pos: i64 = cur_pos(st)
+    let name: String = peek_text(st)
+    if !expect_kind(st, 1, "a method name") || !expect_kind(st, 40, "`(` before method arguments") {
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let kind: i64 = aggregate_kind(st, owner)
+    let mut target: String = name
+    let mut id: i64 = -1
+    if kind >= 1 && kind <= 3 {
+        target = method_name(st, owner, name)
+        id = lookup_fn(st, target)
+    }
+    let operands: i64 = operand_list()
+    if instance {
+        add_operand(operands, receiver, "", owner)
+    }
+    let mut params: i64 = 0
+    let mut ret_ty: i64 = -1
+    if id < 0 {
+        report_error_at(st, pos, "E0201", "unknown method `" ++ name ++ "` on " ++ type_name(st, owner))
+    } else if has_receiver(st, id) != instance {
+        report_error_at(st, pos, "E0202", "incorrect receiver for method `" ++ name ++ "`")
+    } else {
+        params = fn_param_types(st, id)
+        ret_ty = fn_ret(st, id)
+    }
+    let args: String = parse_arguments(st, pos, name, params, operands)
+    set_last_ty(st, ret_ty)
+    return "(call " ++ target ++ args ++ ")"
+}
+
 fn parse_arguments(st: i64, pos: i64, name: String, params: i64, operands: i64) -> String {
     let arity: i64 = ivec_len(params)
-    let mut argc: i64 = 0
+    let mut argc: i64 = svec_len(ivec_get(operands, 0))
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
         let arg_pos: i64 = cur_pos(st)
         let mut expected: i64 = -1
@@ -444,6 +481,9 @@ fn parse_integer(st: i64, negative: bool) -> String {
 
 fn parse_unary(st: i64) -> String {
     let pos: i64 = cur_pos(st)
+    if consume_kw(st, "move") {
+        return parse_unary(st)
+    }
     if consume_kw(st, "try") {
         let expected: i64 = ivec_get(st, 23)
         ivec_set(st, 23, -1)
@@ -1396,16 +1436,20 @@ fn skip_fn_body(st: i64) -> bool {
 // across files. Each declaration holds the function ID, body start (-1 for
 // externs), parameter name tokens, and parameter mutability flags.
 
-fn collect_signature(st: i64, declarations: i64, external: bool) -> bool {
+fn collect_signature(st: i64, declarations: i64, external: bool, owner: i64) -> bool {
     let name_pos: i64 = cur_pos(st)
-    let name: String = peek_text(st)
+    let mut name: String = peek_text(st)
     if !expect_kind(st, 1, "a function name") {
         return false
     }
     if !expect_kind(st, 40, "`(` before parameters") {
         return false
     }
+    if owner >= 0 {
+        name = method_name(st, owner, name)
+    }
     let param_types: i64 = ivec_new()
+    let mut receiver: i64 = 0
     let param_positions: i64 = ivec_new()
     let param_mut: i64 = ivec_new()
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
@@ -1414,10 +1458,19 @@ fn collect_signature(st: i64, declarations: i64, external: bool) -> bool {
         if !expect_kind(st, 1, "a parameter name") {
             return false
         }
-        if !expect_kind(st, 58, "`:` after the parameter name") {
-            return false
+        let mut ty: i64 = owner
+        if str_eq(token_text(st, pos), "self") && owner >= 0 && ivec_len(param_types) == 0 {
+            receiver = 1
+            if consume_kind(st, 58) {
+                ty = parse_type(st)
+                let _same: bool = require_type(st, pos, owner, ty, "method receiver")
+            }
+        } else {
+            if !expect_kind(st, 58, "`:` after the parameter name") {
+                return false
+            }
+            ty = parse_type(st)
         }
-        let ty: i64 = parse_type(st)
         if ty == 3 {
             report_error_at(st, pos, "E0202", "parameter `" ++ token_text(st, pos) ++ "` cannot have type void")
         }
@@ -1453,6 +1506,7 @@ fn collect_signature(st: i64, declarations: i64, external: bool) -> bool {
         return true
     }
     let id: i64 = reg_fn(st, name, ret_ty, param_types)
+    ivec_set(ivec_get(st, 24), id, receiver)
     let declaration: i64 = ivec_new()
     let _id: i64 = ivec_push(declaration, id)
     let _start: i64 = ivec_push(declaration, start)
@@ -1460,6 +1514,32 @@ fn collect_signature(st: i64, declarations: i64, external: bool) -> bool {
     let _mut: i64 = ivec_push(declaration, param_mut)
     let _decl: i64 = ivec_push(declarations, declaration)
     return true
+}
+
+fn collect_impl(st: i64, declarations: i64) -> bool {
+    let pos: i64 = cur_pos(st)
+    let owner: i64 = parse_type(st)
+    let kind: i64 = aggregate_kind(st, owner)
+    if kind < 1 || kind > 3 {
+        report_error_at(st, pos, "E0202", "impl requires an aggregate type")
+        return false
+    }
+    if !expect_kind(st, 123, "`{` before impl methods") {
+        return false
+    }
+    while peek_kind(st) != 125 && peek_kind(st) != 0 {
+        if !consume_kind(st, 59) {
+            let _pub: bool = consume_kw(st, "pub")
+            if !consume_kw(st, "fn") {
+                report_error_at(st, cur_pos(st), "E0101", "expected a method declaration")
+                return false
+            }
+            if !collect_signature(st, declarations, false, owner) {
+                return false
+            }
+        }
+    }
+    return expect_kind(st, 125, "`}` after impl methods")
 }
 
 fn collect_signatures(st: i64, start: i64, declarations: i64, tests: i64) {
@@ -1497,6 +1577,9 @@ fn collect_declaration(st: i64, declarations: i64, tests: i64) -> bool {
     if consume_kw(st, "enum") {
         return parse_enum_decl(st)
     }
+    if consume_kw(st, "impl") {
+        return collect_impl(st, declarations)
+    }
     if consume_kw(st, "test") {
         return collect_test_declaration(st, tests)
     }
@@ -1512,7 +1595,7 @@ fn collect_declaration(st: i64, declarations: i64, tests: i64) -> bool {
         report_error_at(st, cur_pos(st), "E0101", "expected a top-level declaration")
         return false
     }
-    return collect_signature(st, declarations, external)
+    return collect_signature(st, declarations, external, -1)
 }
 
 fn emit_declaration(st: i64, declaration: i64) {
