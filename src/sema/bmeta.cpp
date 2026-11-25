@@ -271,6 +271,7 @@ std::string render(const LifecycleAnnotations& annotations) {
 std::string render_layout_field(const BmetaField& field) {
     std::string text = "{\"name\":" + quote(field.name) + ",\"type\":" + quote(field.type) +
         ",\"public\":" + boolean(field.is_public);
+    if (field.align) text += ",\"align\":" + std::to_string(field.align);
     if (!field.default_source.empty()) text += ",\"default\":" + quote(field.default_source);
     return text + "}";
 }
@@ -581,7 +582,7 @@ BmetaField parse_layout_field(const Json& item) {
     const auto name = item.at("name").text();
     const auto& visibility = item.at("public");
     return {name, item.at("type").text(), visibility.source.empty() ? !name.empty() : visibility.flag(),
-        item.at("default").text()};
+        item.at("default").text(), item.at("align").number<unsigned>().value_or(0)};
 }
 
 BmetaFnContract parse_signature(const Json& item) {
@@ -645,15 +646,19 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
                 ? std::get_if<StructTypeSem>(&sema.types.get(*tid).kind) : nullptr;
             if (resolved) type.is_unique = sema.types.is_unique(*tid);
             std::vector<std::string> layout;
+            const bool emit_layout = type.align || !type.repr.empty() || std::ranges::any_of(decl->fields, [](const auto& field) {
+                return find_annotation(field.annotations, "align") != nullptr;
+            });
             for (size_t i = 0; i < decl->fields.size(); ++i) {
                 const auto& field = decl->fields[i];
                 auto field_type = resolved ? semantic_type(sema.types, resolved->fields[i].type)
                                            : source_type(ast, field.type);
                 layout.push_back(field_type);
+                const auto alignment = explicit_alignment(ast, field.annotations);
                 if (type.annotation_schema) {
-                    type.annotation_schema->fields.push_back({field.name, field_type, field.is_pub, field.default_source});
-                } else if (type.align || !type.repr.empty()) {
-                    type.layout.push_back({field.is_pub ? field.name : "", field_type, field.is_pub});
+                    type.annotation_schema->fields.push_back({field.name, field_type, field.is_pub, field.default_source, alignment});
+                } else if (emit_layout) {
+                    type.layout.push_back({field.is_pub ? field.name : "", field_type, field.is_pub, {}, alignment});
                 }
                 if (field.is_pub) type.fields.push_back({field.name, std::move(field_type)});
                 else type.has_private_fields = true;
@@ -762,7 +767,9 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
     }
     std::string target_extension;
     if (std::ranges::any_of(out.nominals, [](const auto& nominal) {
-        return nominal.align != 0 || !nominal.repr.empty();
+        const auto aligned = [](const auto& field) { return field.align != 0; };
+        return nominal.align != 0 || !nominal.repr.empty() || std::ranges::any_of(nominal.layout, aligned) ||
+            (nominal.annotation_schema && std::ranges::any_of(nominal.annotation_schema->fields, aligned));
     })) {
         out.required_features.push_back("target_layout");
         out.target_layout = BmetaTargetLayout{std::string(native_target_os), std::string(native_target_arch),
@@ -1050,6 +1057,10 @@ bool BmetaReader::import(const BmetaSummary& summary, AstContext& ast, FileAst& 
                 item.is_pub = field.is_public && !field.name.empty();
                 item.name = !field.name.empty() ? field.name : "__bmeta_private_" + std::to_string(i);
                 item.type = parse_type(field.type);
+                if (field.align) {
+                    const auto text = std::to_string(field.align);
+                    item.annotations.push_back({{}, "align", {text}, {{{}, ast.add_expr({{}, IntExpr{text}})}}});
+                }
                 if (!field.default_source.empty()) {
                     item.default_source = field.default_source;
                     item.default_value = parse_expression(field.default_source);

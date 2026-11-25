@@ -189,8 +189,7 @@
         auto* element = slice_element(type);
         llvm::Value* data = llvm::ConstantPointerNull::get(ptr_ty());
         if (!expr.elements.empty()) {
-            const auto bytes = llvm_mod_->getDataLayout().getTypeAllocSize(element).getFixedValue() * expr.elements.size();
-            data = builder_.CreateCall(fn_map_.at("keel_arena_alloc"), {data, builder_.getInt64(bytes)});
+            data = allocate_storage(element, data, expr.elements.size());
             for (size_t i = 0; i < expr.elements.size(); ++i) {
                 auto* value = emit_expr(*expr.elements[i]);
                 if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;

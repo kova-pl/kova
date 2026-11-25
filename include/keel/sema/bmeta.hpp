@@ -34,6 +34,7 @@ struct BmetaField {
     std::string type;
     bool is_public = true;
     std::string default_source{};
+    unsigned align = 0;
 };
 
 struct BmetaVariant {

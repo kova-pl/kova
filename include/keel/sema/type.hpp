@@ -23,6 +23,7 @@ struct StructFieldSem {
     std::string name;
     SemTypeId type = kInvalidType;
     bool is_pub = true;
+    uint32_t alignment = 0;
 };
 
 struct StructTypeSem {

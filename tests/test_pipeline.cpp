@@ -563,6 +563,31 @@ fn main() -> i64 {
     }
 }
 
+void test_explicit_aggregate_layout() {
+    const TestSources files("explicit_layout");
+    const auto path = files.put("layout.keel", R"(
+@align(32) @repr(.packed) struct Packed { left: u8, right: i64 }
+struct Envelope { flag: u8, body: Packed }
+struct Fields { first: u8, @align(16) second: u8, third: u8 }
+@repr(.transparent) struct Wrap { marker: void, value: i64 }
+fn main() -> i64 {
+    assert_eq(sizeof[Packed](), 32)
+    assert_eq(sizeof[Envelope](), 64)
+    assert_eq(sizeof[Fields](), 32)
+    assert_eq(sizeof[Wrap](), 8)
+    let x = Packed { left: 4, right: 123 }
+    let y = new Packed { ..x }
+    assert_eq(y.right, 123)
+    let Fields { first, second, third } = Fields { first: 1, second: 2, third: 3 }
+    assert_eq((first as i64) + (second as i64) + (third as i64), 6)
+    return 0
+}
+)");
+    int rc = -1;
+    (void)compile_and_run_keel(path, "explicit_layout", rc);
+    check(rc == 0, "packed alignment, field offsets and transparent layout affect native storage");
+}
+
 void test_stage0_template_execution() {
     const TestSources sources("stage0_templates");
     const auto path = sources.put("templates.keel", R"keel(
@@ -2582,6 +2607,7 @@ int main() {
     test_wave1_trait_orphan_rule();
     test_issue7_comptime_and_annotations();
     test_annotation_codegen();
+    test_explicit_aggregate_layout();
     test_stage0_template_execution();
     test_structural_patterns();
     test_annotation_recipes();

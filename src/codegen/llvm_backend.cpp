@@ -142,6 +142,7 @@ private:
 
     std::unordered_map<sema::SemTypeId, llvm::Type*> type_cache_;
     std::unordered_map<llvm::Type*, unsigned> explicit_alignment_;
+    std::unordered_map<llvm::Type*, std::vector<std::vector<unsigned>>> field_paths_;
     std::unordered_map<std::string, llvm::Function*> fn_map_;
     std::unordered_map<std::string, llvm::GlobalVariable*> vtable_map_;
     llvm::StructType* dyn_trait_ty_ = nullptr;
@@ -188,6 +189,76 @@ private:
 
     void append_alignment(std::vector<llvm::Type*>& fields, unsigned alignment) {
         if (alignment > 1) fields.push_back(llvm::ArrayType::get(llvm::FixedVectorType::get(i8_ty(), alignment), 0));
+    }
+
+    void define_struct_layout(llvm::StructType* type, const sema::StructTypeSem& st) {
+        const auto& layout = llvm_mod_->getDataLayout();
+        const bool field_alignment = std::ranges::any_of(st.fields, [](const auto& field) { return field.alignment > 1; });
+        std::vector<llvm::Type*> physical;
+        if (!field_alignment && !(st.packed && st.alignment > 1)) {
+            for (const auto& field : st.fields) {
+                auto* underlying = llvm_type(field.type);
+                physical.push_back(underlying->isVoidTy() ? llvm::ArrayType::get(i8_ty(), 0) : underlying);
+            }
+            if (!st.packed) append_alignment(physical, st.alignment);
+            if (st.alignment) explicit_alignment_[type] = st.alignment;
+            type->setBody(physical, st.packed);
+            return;
+        }
+
+        std::vector<std::vector<unsigned>> fields;
+        llvm::Align aggregate(std::max(1u, st.alignment));
+        uint64_t offset = 0;
+        for (const auto& field : st.fields) {
+            auto* underlying = llvm_type(field.type);
+            if (underlying->isVoidTy()) underlying = llvm::ArrayType::get(i8_ty(), 0);
+            const auto natural = st.packed ? llvm::Align(1) : layout.getABITypeAlign(underlying);
+            const auto required = std::max(natural, llvm::Align(std::max(1u, field.alignment)));
+            aggregate = std::max(aggregate, required);
+            const auto position = llvm::alignTo(offset, required);
+            if (position != offset) physical.push_back(llvm::ArrayType::get(i8_ty(), position - offset));
+            fields.push_back({static_cast<unsigned>(physical.size())});
+            physical.push_back(underlying);
+            offset = position + layout.getTypeAllocSize(underlying).getFixedValue();
+        }
+        if (aggregate > llvm::Align(1)) {
+            std::vector<llvm::Type*> body{llvm::StructType::get(ctx_, physical, true)};
+            append_alignment(body, aggregate.value());
+            type->setBody(body);
+            for (auto& path : fields) path.insert(path.begin(), 0);
+            explicit_alignment_[type] = aggregate.value();
+        } else {
+            type->setBody(physical, true);
+        }
+        field_paths_.emplace(type, std::move(fields));
+    }
+
+    llvm::Value* extract_field(llvm::Value* aggregate, unsigned index, llvm::StringRef name = {}) {
+        const auto custom = field_paths_.find(aggregate->getType());
+        if (custom == field_paths_.end()) return builder_.CreateExtractValue(aggregate, index, name);
+        return builder_.CreateExtractValue(aggregate, custom->second.at(index), name);
+    }
+
+    llvm::Value* field_address(llvm::Type* type, llvm::Value* aggregate, unsigned index, llvm::StringRef name = {}) {
+        const auto custom = field_paths_.find(type);
+        if (custom == field_paths_.end()) return builder_.CreateStructGEP(type, aggregate, index, name);
+        std::vector<llvm::Value*> indices{builder_.getInt32(0)};
+        for (auto field : custom->second.at(index)) indices.push_back(builder_.getInt32(field));
+        return builder_.CreateInBoundsGEP(type, aggregate, indices, name);
+    }
+
+    llvm::Value* allocate_storage(llvm::Type* type, llvm::Value* manager, uint64_t count = 1) {
+        const auto& layout = llvm_mod_->getDataLayout();
+        const auto alignment = layout.getABITypeAlign(type);
+        const uint64_t mask = alignment.value() > 16 ? alignment.value() - 1 : 0;
+        const uint64_t size = std::max<uint64_t>(1, layout.getTypeAllocSize(type).getFixedValue() * count);
+        auto* allocation = builder_.CreateCall(fn_map_.at("keel_arena_alloc"), {manager, builder_.getInt64(size + mask)});
+        if (!mask) return allocation;
+        auto* word = layout.getIntPtrType(ctx_);
+        auto* raw = builder_.CreatePtrToInt(allocation, word);
+        auto* address = builder_.CreateAnd(builder_.CreateAdd(raw, llvm::ConstantInt::get(word, mask)),
+            llvm::ConstantInt::get(word, ~mask));
+        return builder_.CreateIntToPtr(address, ptr_ty());
     }
 
     void branch(const ir::IrExpr& expression, llvm::Value* condition,
@@ -239,14 +310,7 @@ private:
                 } else if constexpr (std::is_same_v<T, sema::StructTypeSem>) {
                     auto* st = llvm::StructType::create(ctx_, "struct." + v.name);
                     type_cache_[id] = st;
-                    std::vector<llvm::Type*> fields;
-                    for (const auto& f : v.fields) {
-                        llvm::Type* ft = llvm_type(f.type);
-                        fields.push_back(ft->isVoidTy() ? llvm::ArrayType::get(i8_ty(), 0) : ft);
-                    }
-                    if (v.alignment) explicit_alignment_[st] = v.alignment;
-                    if (!v.packed) append_alignment(fields, v.alignment);
-                    st->setBody(fields, v.packed);
+                    define_struct_layout(st, v);
                     return st;
                 } else if constexpr (std::is_same_v<T, sema::EnumTypeSem>) {
                     auto* st = llvm::StructType::create(ctx_, "enum." + v.name);
@@ -376,7 +440,7 @@ private:
         const auto& fields = std::get<sema::StructTypeSem>(tp_.get(expr.type).kind).fields;
         const auto handle = std::ranges::find(fields, "handle", &sema::StructFieldSem::name);
         return builder_.CreateIntToPtr(
-            builder_.CreateExtractValue(value, static_cast<unsigned>(handle - fields.begin())), ptr_ty());
+            extract_field(value, static_cast<unsigned>(handle - fields.begin())), ptr_ty());
     }
 
     static std::string runtime_symbol(const std::string& target) {
@@ -533,11 +597,11 @@ private:
             if (tp_.is_heap_ref(f->base->type)) {
                 sema::SemTypeId inner = std::get<sema::HeapRefSem>(tp_.get(f->base->type).kind).inner;
                 llvm::Value* heap_ptr = emit_expr(*f->base);
-                return builder_.CreateStructGEP(llvm_type(inner), heap_ptr, f->field_index, f->field + "_hptr");
+                return field_address(llvm_type(inner), heap_ptr, f->field_index, f->field + "_hptr");
             }
             llvm::Value* base_ptr = emit_lvalue_ptr(*f->base);
             if (base_ptr) {
-                return builder_.CreateStructGEP(llvm_type(f->base->type), base_ptr, f->field_index, f->field + "_ptr");
+                return field_address(llvm_type(f->base->type), base_ptr, f->field_index, f->field + "_ptr");
             }
         }
         return nullptr;
@@ -873,7 +937,7 @@ private:
                 if (field_type == tp_.void_type()) continue;
                 const auto field = static_cast<unsigned>(i);
                 equal = builder_.CreateAnd(equal, emit_equal(
-                    builder_.CreateExtractValue(lhs, field), builder_.CreateExtractValue(rhs, field), field_type));
+                    extract_field(lhs, field), extract_field(rhs, field), field_type));
             }
             return equal;
         }
@@ -1133,10 +1197,7 @@ private:
                         : llvm::ConstantPointerNull::get(ptr_ty());
                     llvm::Value* init_val = emit_expr(*e.init);
                     llvm::Type* inner_ty = llvm_type(e.init->type);
-                    const uint64_t sz = llvm_mod_->getDataLayout().getTypeAllocSize(inner_ty);
-                    llvm::Value* heap_ptr = builder_.CreateCall(
-                        fn_map_["keel_arena_alloc"],
-                        {manager, llvm::ConstantInt::get(i64_ty(), sz > 0 ? sz : 8)});
+                    llvm::Value* heap_ptr = allocate_storage(inner_ty, manager);
                     builder_.CreateStore(init_val, heap_ptr);
                     return heap_ptr;
                 } else if constexpr (std::is_same_v<T, ir::IrIntOp>) {
@@ -1225,11 +1286,11 @@ private:
                     if (tp_.is_heap_ref(e.base->type)) {
                         sema::SemTypeId inner = std::get<sema::HeapRefSem>(tp_.get(e.base->type).kind).inner;
                         llvm::Value* heap_ptr = emit_expr(*e.base);
-                        llvm::Value* gep = builder_.CreateStructGEP(llvm_type(inner), heap_ptr, e.field_index, e.field);
+                        llvm::Value* gep = field_address(llvm_type(inner), heap_ptr, e.field_index, e.field);
                         return builder_.CreateAlignedLoad(llvm_type(expr.type), gep, llvm::Align(1));
                     }
                     llvm::Value* bv = emit_expr(*e.base);
-                    return builder_.CreateExtractValue(bv, {e.field_index}, e.field);
+                    return extract_field(bv, e.field_index, e.field);
                 } else if constexpr (std::is_same_v<T, ir::IrStructLit>) {
                     llvm::Type* st = llvm_type(expr.type);
                     auto* slot = create_entry_alloca(st, e.struct_name);
@@ -1251,7 +1312,7 @@ private:
                         }
                         llvm::Value* fv = emit_expr(*f.second);
                         if (fv) builder_.CreateAlignedStore(coerce_value(fv, f.second->type, fty),
-                            builder_.CreateStructGEP(st, slot, fidx), llvm::Align(1));
+                            field_address(st, slot, fidx), llvm::Align(1));
                     }
                     return builder_.CreateLoad(st, slot);
                 } else if constexpr (std::is_same_v<T, ir::IrWrap>) {
@@ -1600,12 +1661,7 @@ private:
                     data_ptr = raw_val;
                 } else {
                     llvm::Type* val_ty = raw_val->getType();
-                    uint64_t sz = llvm_mod_->getDataLayout().getTypeAllocSize(val_ty).getFixedValue();
-                    if (sz == 0) sz = 8;
-                    data_ptr = builder_.CreateCall(
-                        fn_map_["keel_arena_alloc"],
-                        {llvm::ConstantPointerNull::get(ptr_ty()), llvm::ConstantInt::get(i64_ty(), sz)},
-                        "dyn_box");
+                    data_ptr = allocate_storage(val_ty, llvm::ConstantPointerNull::get(ptr_ty()));
                     builder_.CreateStore(raw_val, data_ptr);
                 }
                 llvm::Value* vtbl_ptr = llvm::ConstantPointerNull::get(ptr_ty());
@@ -2503,6 +2559,14 @@ private:
                     })) line.fail("invalid or duplicate export symbol");
                 fn.export_symbol = std::move(symbol);
             } else line.fail("unknown function attribute " + attribute);
+        } else if (subject == "field") {
+            auto& aggregate = std::get<sema::StructTypeSem>(tp_.get(lookup(structs_, name, line, "struct")).kind);
+            const auto field = std::ranges::find(aggregate.fields, attribute, &sema::StructFieldSem::name);
+            if (field == aggregate.fields.end() || line.word() != "align") line.fail("invalid field attribute");
+            const auto alignment = unsigned_int(line, line.word());
+            if (!std::has_single_bit(alignment) || alignment > 4096 || field->alignment)
+                line.fail("invalid or duplicate field alignment");
+            field->alignment = static_cast<uint32_t>(alignment);
         } else if (subject == "struct" || subject == "enum") {
             const auto type = subject == "struct" ? lookup(structs_, name, line, "struct") :
                 lookup(enums_, name, line, "enum");

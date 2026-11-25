@@ -31,7 +31,7 @@
             case Kind::Struct:
                 for (size_t i = 0; i < pattern.children.size(); ++i) {
                     if (pattern.children[i].kind != Kind::Any && pattern.children[i].type != tp_.void_type())
-                        match_pattern(pattern.children[i], builder_.CreateExtractValue(value, i), failure);
+                        match_pattern(pattern.children[i], extract_field(value, static_cast<unsigned>(i)), failure);
                 }
                 return;
             case Kind::Or: {

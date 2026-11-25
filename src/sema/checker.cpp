@@ -251,7 +251,7 @@ SemTypeId Checker::instantiate_struct(const StructDecl* decl, const std::vector<
     }
     std::vector<StructFieldSem> fields;
     for (const auto& f : decl->fields) {
-        fields.push_back(StructFieldSem{f.name, resolve_type(f.type), f.is_pub});
+        fields.push_back(StructFieldSem{f.name, resolve_type(f.type), f.is_pub, explicit_alignment(ast_, f.annotations)});
     }
     auto& layout = std::get<StructTypeSem>(res_.types.get(tid).kind);
     layout.fields = std::move(fields);
@@ -1093,7 +1093,7 @@ void Checker::collect_decls(const FileAst& file) {
             if (auto tid = lookup_type(s->name)) {
                 for (const auto& f : s->fields) {
                     const auto type = resolve_type(f.type);
-                    std::get<StructTypeSem>(res_.types.get(*tid).kind).fields.push_back({f.name, type, f.is_pub});
+                    std::get<StructTypeSem>(res_.types.get(*tid).kind).fields.push_back({f.name, type, f.is_pub, explicit_alignment(ast_, f.annotations)});
                 }
             }
         } else if (auto* e = std::get_if<EnumDecl>(&d.kind)) {
