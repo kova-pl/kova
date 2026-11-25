@@ -190,6 +190,11 @@ std::string source_type(const AstContext& ast, TypeId id) {
     return std::visit([&](const auto& type) -> std::string {
         using T = std::decay_t<decltype(type)>;
         if constexpr (std::is_same_v<T, NamedType>) {
+            if (type.path.size() == 1 && type.type_args.size() == 1 &&
+                (type.path.front() == raw_pointer_name || type.path.front() == mut_raw_pointer_name)) {
+                return std::string(type.path.front() == mut_raw_pointer_name ? "*mut " : "*") +
+                    source_type(ast, type.type_args.front());
+            }
             std::vector<std::string> args;
             for (const auto arg : type.type_args) args.push_back(source_type(ast, arg));
             return join(type.path, ".") + (args.empty() ? "" : "[" + join(args) + "]");
@@ -238,6 +243,8 @@ std::string semantic_type(const TypePool& types, SemTypeId id) {
             return "[" + std::to_string(type.length) + "]" + inner(type.element);
         } else if constexpr (std::is_same_v<T, HeapRefSem>) {
             return "ref " + inner(type.inner);
+        } else if constexpr (std::is_same_v<T, RawPointerSem>) {
+            return std::string(type.is_mut ? "*mut " : "*") + inner(type.pointee);
         } else if constexpr (std::is_same_v<T, DynTraitSem>) {
             std::vector<std::string> args;
             for (auto arg : type.arguments) args.push_back(inner(arg));
@@ -698,6 +705,10 @@ BmetaFnContract parse_signature(const Json& item) {
 }
 
 }  // namespace
+
+std::string spell_type(const AstContext& ast, TypeId type) { return source_type(ast, type); }
+
+std::string spell_type(const TypePool& types, SemTypeId type) { return semantic_type(types, type); }
 
 BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, const SemaResult& sema) {
     BmetaSummary out;

@@ -104,8 +104,15 @@ inline std::optional<std::string> annotation_text(const ExprNode* argument) {
 
 inline std::string_view policy_rule(const AstContext& ast, const Annotation& annotation) {
     const auto* arg = annotation_argument(ast, annotation);
-    if (const auto string = annotation_string(arg)) return *string;
-    return annotation_word(arg);
+    const auto name = annotation_string(arg).value_or(annotation_word(arg));
+    if (name == "unused_variable" || name == "unused_local" || name == "unused_locals")
+        return "unused_variables";
+    if (name == "unnecessary_mut") return "unused_mut";
+    return name;
+}
+
+inline bool is_local_lint(std::string_view name) {
+    return name == "unused_variables" || name == "unused_mut";
 }
 
 struct Deprecation {

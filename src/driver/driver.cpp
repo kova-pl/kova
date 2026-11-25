@@ -1,5 +1,6 @@
 #include "keel/driver/driver.hpp"
 #include "c_interop.hpp"
+#include "semantic_tooling.hpp"
 
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/common/diag.hpp"
@@ -51,6 +52,9 @@ void print_usage(std::ostream& out) {
         << "  keelc build --emit-c-header <out.h> <file.keel>\n"
         << "  keelc emit-header <file.keel> -o <out.h>\n"
         << "  keelc bindgen <file.h> [-o <out.keel>]\n"
+        << "  keelc doc     <file.keel> [--json] [-o <output>]\n"
+        << "  keelc lint    <file.keel> [--format=json]\n"
+        << "  keelc inspect <file.keel>\n"
         << "  keelc run   <file.keel> [--emit-llvm] [--dump-ir]\n"
         << "  keelc fmt   <file.keel> [--check]\n";
 }
@@ -73,6 +77,9 @@ int run_cli(int argc, char** argv) {
     else if (sub == "init") opts.command = Options::Command::Init;
     else if (sub == "emit-header") opts.command = Options::Command::EmitHeader;
     else if (sub == "bindgen") opts.command = Options::Command::Bindgen;
+    else if (sub == "doc") opts.command = Options::Command::Doc;
+    else if (sub == "lint") opts.command = Options::Command::Lint;
+    else if (sub == "inspect") opts.command = Options::Command::Inspect;
     else {
         std::cerr << "unknown command: " << sub << "\n";
         print_usage(std::cerr);
@@ -88,7 +95,7 @@ int run_cli(int argc, char** argv) {
         const std::string_view arg = argv[i];
         if (arg == "--syntax-only") {
             opts.syntax_only = true;
-        } else if (arg == "--format=json") {
+        } else if (arg == "--format=json" || arg == "--json") {
             opts.json_diag = true;
         } else if (arg == "--dump-ast") {
             opts.dump_ast = true;
@@ -300,14 +307,20 @@ int execute(const Options& opts) {
 
     const SourceFile fallback_src(eff.input_path, "");
     const SourceFile& primary_src = prog.sources.empty() ? fallback_src : *prog.sources.front();
+    const auto report_diagnostics = [&] {
+        emit_diagnostics(prog, primary_src, diag, opts.json_diag, opts.json_diag ? std::cout : std::cerr);
+    };
+    const auto report_inspect = [&](const sema::SemaResult* sema) {
+        SemanticTooling(prog, sema, primary_src).inspect(std::cout, diag);
+    };
 
     if (opts.dump_ast) {
         dump_ast(prog.ast, prog.merged_file, std::cout);
     }
 
     if (diag.has_errors() || opts.syntax_only) {
-        if (opts.json_diag) diag.emit_json(primary_src, std::cout);
-        else if (diag.has_errors()) diag.emit_human(primary_src, std::cerr);
+        if (eff.command == Options::Command::Inspect) report_inspect(nullptr);
+        else if (opts.json_diag || diag.has_errors()) report_diagnostics();
         return diag.has_errors() ? 1 : 0;
     }
 
@@ -323,11 +336,13 @@ int execute(const Options& opts) {
                 enabled.remove_prefix(comma + 1);
             }
         }
-        comptime::ComptimeEngine ct(prog.ast, diag, std::move(config));
+        DiagEngine annotations;
+        comptime::ComptimeEngine ct(prog.ast, annotations, std::move(config));
         ct.run_annotation_pipeline(prog.merged_file);
+        append_annotation_diagnostics(diag, annotations);
         if (diag.has_errors()) {
-            if (opts.json_diag) diag.emit_json(primary_src, std::cout);
-            else diag.emit_human(primary_src, std::cerr);
+            if (eff.command == Options::Command::Inspect) report_inspect(nullptr);
+            else report_diagnostics();
             return 1;
         }
     }
@@ -375,17 +390,38 @@ int execute(const Options& opts) {
         mfn.body = mblk;
         prog.merged_file.decls.push_back(prog.ast.add_decl(DeclNode{Span{}, std::move(mfn), "", "", std::nullopt}));
     }
-    sema::Checker checker(prog.ast, diag);
+    sema::Checker checker(prog.ast, diag, eff.command == Options::Command::Lint ||
+                                       eff.command == Options::Command::Inspect);
     for (const auto& head : prog.imported_impls) checker.register_external_impl(head);
     auto sema_res = checker.check(prog.merged_file);
 
+    if (eff.command == Options::Command::Inspect) {
+        report_inspect(&sema_res);
+        return diag.has_errors() ? 1 : 0;
+    }
     if (diag.has_errors()) {
-        if (opts.json_diag) diag.emit_json(primary_src, std::cout);
-        else diag.emit_human(primary_src, std::cerr);
+        report_diagnostics();
         return 1;
     }
 
-    if (!diag.diagnostics().empty() && !opts.json_diag) diag.emit_human(primary_src, std::cerr);
+    if (!diag.diagnostics().empty() && !opts.json_diag) report_diagnostics();
+
+    if (eff.command == Options::Command::Doc) {
+        const SemanticTooling tooling(prog, &sema_res, primary_src);
+        try {
+            if (has_output) {
+                std::ostringstream docs;
+                tooling.doc(docs, opts.json_diag);
+                write_interop_output(opts.output_path, docs.str());
+            } else {
+                tooling.doc(std::cout, opts.json_diag);
+            }
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "error: " << error.what() << '\n';
+            return 1;
+        }
+    }
 
     if (eff.command == Options::Command::EmitHeader || !eff.c_header_path.empty()) {
         try {
@@ -426,8 +462,7 @@ int execute(const Options& opts) {
             else std::cout << tir_res.mgr_graph.to_mermaid();
         }
         if (diag.has_errors()) {
-            if (opts.json_diag) diag.emit_json(primary_src, std::cout);
-            else diag.emit_human(primary_src, std::cerr);
+            report_diagnostics();
             return 1;
         }
     }
@@ -444,8 +479,8 @@ int execute(const Options& opts) {
         std::cout << llvm_ir;
     }
 
-    if (opts.command == Options::Command::Check) {
-        if (opts.json_diag) diag.emit_json(primary_src, std::cout);
+    if (opts.command == Options::Command::Check || opts.command == Options::Command::Lint) {
+        if (opts.json_diag) report_diagnostics();
         return 0;
     }
 

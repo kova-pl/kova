@@ -43,15 +43,6 @@ inline constexpr CTypeSpelling c_scalars[] = {
     {"bool", "bool"}, {"void", "void"},
 };
 
-inline std::string package_name(const FileAst& file) {
-    std::string result;
-    for (const auto& part : file.package_path) {
-        if (!result.empty()) result += '.';
-        result += part;
-    }
-    return result;
-}
-
 class CHeader {
 public:
     explicit CHeader(const sema::SemaResult& sema) : sema_(sema) {}

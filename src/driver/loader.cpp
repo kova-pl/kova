@@ -7,11 +7,93 @@
 
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 namespace keel::driver {
 
 namespace fs = std::filesystem;
+
+namespace {
+
+template <typename Pool, typename Transform>
+void relocate_new(Pool& pool, size_t first, Transform transform) {
+    for (auto i = first; i < pool.size(); ++i) transform(pool.get(static_cast<uint32_t>(i)));
+}
+
+struct ProgramSpans {
+    size_t types, exprs, stmts, decls, patterns;
+
+    explicit ProgramSpans(const AstContext& ast)
+        : types(ast.types.size()), exprs(ast.exprs.size()), stmts(ast.stmts.size()),
+          decls(ast.decls.size()), patterns(ast.patterns.size()) {}
+
+    void relocate(AstContext& ast, uint32_t base) const {
+        if (base == 0) return;
+        const auto span = [base](Span& value) { value.offset += base; };
+        const auto members = [&](auto& items) {
+            for (auto& item : items) {
+                span(item.span);
+                if constexpr (requires { item.annotations; }) {
+                    for (auto& annotation : item.annotations) span(annotation.span);
+                }
+                if constexpr (requires { item.struct_fields; }) {
+                    for (auto& field : item.struct_fields) {
+                        span(field.span);
+                        for (auto& annotation : field.annotations) span(annotation.span);
+                    }
+                }
+            }
+        };
+        relocate_new(ast.types, types, [&](auto& node) { span(node.span); });
+        relocate_new(ast.patterns, patterns, [&](auto& node) { span(node.span); });
+        relocate_new(ast.exprs, exprs, [&](auto& node) {
+            span(node.span);
+            std::visit([&](auto& expr) {
+                if constexpr (requires { expr.arms; }) members(expr.arms);
+                if constexpr (requires { expr.holes; }) members(expr.holes);
+            }, node.kind);
+        });
+        relocate_new(ast.stmts, stmts, [&](auto& node) {
+            span(node.span);
+            members(node.annotations);
+        });
+        relocate_new(ast.decls, decls, [&](auto& node) {
+            span(node.span);
+            if (node.generated_from) span(*node.generated_from);
+            std::visit([&](auto& decl) {
+                members(decl.annotations);
+                if constexpr (requires { decl.type_params; }) members(decl.type_params);
+                if constexpr (requires { decl.params; }) members(decl.params);
+                if constexpr (requires { decl.fields; }) members(decl.fields);
+                if constexpr (requires { decl.variants; }) members(decl.variants);
+                if constexpr (requires { decl.associated_types; }) members(decl.associated_types);
+            }, node.kind);
+        });
+    }
+};
+
+void append_file_diagnostics(DiagEngine& destination, const DiagEngine& local, uint32_t base) {
+    for (const auto& diagnostic : local.diagnostics()) {
+        const auto span = Span{diagnostic.span.offset + base, diagnostic.span.length};
+        if (diagnostic.severity == Severity::Error)
+            destination.error(diagnostic.code, span, diagnostic.message, diagnostic.hint);
+        else if (diagnostic.severity == Severity::Warning)
+            destination.warning(diagnostic.code, span, diagnostic.message, diagnostic.hint);
+    }
+}
+
+}  // namespace
+
+LoadedProgram::Location LoadedProgram::locate(Span span) const {
+    if (sources.empty()) return {nullptr, span};
+    const auto next = std::ranges::upper_bound(source_offsets, span.offset);
+    const auto i = static_cast<size_t>(next - source_offsets.begin() - 1);
+    const auto size = static_cast<uint32_t>(sources[i]->text().size());
+    span.offset = std::min(span.offset - source_offsets[i], size);
+    span.length = std::min(span.length, size - span.offset);
+    return {sources[i].get(), span};
+}
 
 bool ModuleLoader::load(const std::string& entry_path, LoadedProgram& out) {
     std::error_code ec;
@@ -57,50 +139,70 @@ std::string ModuleLoader::resolve_import_path(const std::string& current_file,
     return {};
 }
 
-bool ModuleLoader::load_file(const std::string& path, LoadedProgram& out) {
+bool ModuleLoader::load_file(const std::string& path, LoadedProgram& out, Span imported_at) {
     if (visited_.contains(path)) return true;
     if (visiting_.contains(path)) {
-        diag_.error("E0150", Span{0, 0}, "cyclic import detected involving `" + path + "`");
+        diag_.error("E0150", imported_at, "cyclic import detected involving `" + path + "`");
         return false;
     }
 
-    std::ifstream ifs(path);
+    std::ifstream ifs(path, std::ios::binary);
     if (!ifs) {
-        diag_.error("E0151", Span{0, 0}, "cannot open source file `" + path + "`");
+        diag_.error("E0151", imported_at, "cannot open source file `" + path + "`");
         return false;
     }
     std::ostringstream buf;
     buf << ifs.rdbuf();
+    if (ifs.bad()) {
+        diag_.error("E0151", imported_at, "cannot read source file `" + path + "`");
+        return false;
+    }
+    auto contents = std::move(buf).str();
+    const uint64_t next_offset = out.sources.empty() ? 0 :
+        uint64_t{out.source_offsets.back()} + out.sources.back()->text().size() + 1;
+    if (next_offset + contents.size() > std::numeric_limits<uint32_t>::max()) {
+        diag_.error("E0151", imported_at, "program exceeds the source span limit");
+        return false;
+    }
+    const auto base = static_cast<uint32_t>(next_offset);
+    out.source_offsets.push_back(base);
+    out.sources.push_back(std::make_unique<SourceFile>(path, std::move(contents)));
+    const auto& source = *out.sources.back();
+    const ProgramSpans spans(out.ast);
+    DiagEngine local;
 
     visiting_.insert(path);
 
     if (fs::path(path).extension() == ".bmeta") {
         sema::BmetaSummary summary;
         std::string error;
-        const bool parsed = sema::BmetaReader::parse(buf.str(), summary, error);
+        const bool parsed = sema::BmetaReader::parse(source.text(), summary, error);
         if (!parsed) {
-            diag_.error("E0151", {}, path + ": " + error);
+            local.error("E0151", {}, std::move(error));
         } else {
-            (void)sema::BmetaReader::import(summary, out.ast, out.merged_file, diag_);
+            (void)sema::BmetaReader::import(summary, out.ast, out.merged_file, local);
             out.imported_impls.insert(out.imported_impls.end(), summary.impls.begin(), summary.impls.end());
         }
+        spans.relocate(out.ast, base);
+        append_file_diagnostics(diag_, local, base);
         visiting_.erase(path);
         visited_.insert(path);
         out.loaded_paths.push_back(path);
         return parsed && !diag_.has_errors();
     }
 
-    auto src = std::make_unique<SourceFile>(path, buf.str());
-    const SourceFile* src_ptr = src.get();
-    out.sources.push_back(std::move(src));
-
-    Lexer lexer(*src_ptr, diag_);
+    Lexer lexer(source, local);
     auto tokens = lexer.tokenize();
-    FileAst parsed = sema::parse_ffi_file(*src_ptr, std::move(tokens), out.ast, diag_);
+    FileAst parsed = sema::parse_ffi_file(source, std::move(tokens), out.ast, local);
+    spans.relocate(out.ast, base);
+    append_file_diagnostics(diag_, local, base);
+    for (auto& annotation : parsed.package_annotations) annotation.span.offset += base;
+    for (auto& import : parsed.imports) import.span.offset += base;
 
     if (visiting_.size() == 1) {
         out.merged_file.package_path = parsed.package_path;
         out.merged_file.package_annotations = parsed.package_annotations;
+        out.merged_file.module_docs = std::move(parsed.module_docs);
     }
 
     if (!parsed.package_annotations.empty()) {
@@ -129,7 +231,7 @@ bool ModuleLoader::load_file(const std::string& path, LoadedProgram& out) {
             diag_.error("E0151", imp.span, "cannot resolve imported module `" + joined + "`");
             continue;
         }
-        (void)load_file(resolved, out);
+        (void)load_file(resolved, out, imp.span);
     }
 
     visiting_.erase(path);

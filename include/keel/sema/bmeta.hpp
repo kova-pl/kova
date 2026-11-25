@@ -10,6 +10,9 @@
 
 namespace keel::sema {
 
+[[nodiscard]] std::string spell_type(const AstContext& ast, TypeId type);
+[[nodiscard]] std::string spell_type(const TypePool& types, SemTypeId type);
+
 struct BmetaFnContract {
     std::string name;
     uint8_t effect_mask = 0;

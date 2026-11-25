@@ -191,6 +191,99 @@ float next(const Foo *foo);
             "invalid C input should report a span and preserve the previous binding");
 }
 
+size_t occurrences(std::string_view text, std::string_view marker) {
+    size_t count = 0;
+    for (auto at = text.find(marker); at != std::string_view::npos; at = text.find(marker, at + marker.size()))
+        ++count;
+    return count;
+}
+
+void test_semantic_tooling(const FixtureDirectory& fixtures) {
+    const auto source = fixtures.write("tooling.keel", R"keel(//! Public API for "tooling".
+//! Second paragraph.
+package tooling
+/// Request identifier.
+pub const REQUEST: Key[i64] = Key[i64] {}
+/// Payload.
+pub struct Item { pub count: i64; hidden: bool }
+/// Task state.
+pub enum Status { Ready, Running(i64) }
+/// An interface.
+pub trait Read { @no_suspend fn read(self) -> i64 }
+/// Legacy entry point.
+@pure @no_alloc @no_suspend
+@must_use("keep the count")
+@deprecated(since: "1.2", note: "Use \"new\" API", replace_with: "fresh")
+pub fn legacy(value: i64) -> i64 { value }
+fn private_check() -> i64 {
+    let unused = 1
+    let mut unchanged = 2
+    let mut changed = 3
+    changed = 4
+    @allow(unused_variables, reason: "demo only") let ignored = 9
+    @allow(deprecated, reason: "compatibility") @allow(must_use, reason: "demo only") legacy(0);
+    legacy(7);
+    unchanged + changed
+}
+)keel");
+    const auto docs = cli({"doc", source.string()});
+    require(docs.status == 0 && docs.out.starts_with("# tooling\n\nPublic API for \"tooling\"."),
+            "Markdown documentation missing package comments: " + docs.err + docs.out);
+    for (const auto* marker : {"## Item", "## Status", "## Read", "## legacy", "Legacy entry point.",
+                               "@pure", "@no_alloc", "@no_suspend", "Deprecated since 1.2"}) {
+        require(docs.out.find(marker) != std::string::npos, "missing Markdown documentation for " + std::string(marker));
+    }
+    require(docs.out.find("private_check") == std::string::npos && docs.out.find("hidden") == std::string::npos,
+            "public docs include private items");
+    const auto json = cli({"doc", source.string(), "--json"});
+    require(json.status == 0 && json.out.find("\"kind\":\"bdoc\"") != std::string::npos &&
+            json.out.find("\"effect_mask\":7") != std::string::npos &&
+            json.out.find("\"note\":\"Use \\\"new\\\" API\"") != std::string::npos,
+            "invalid JSON docs metadata: " + json.out);
+    const auto bdoc = fixtures.path / "tooling.bdoc";
+    require(cli({"doc", source.string(), "--json", "-o", bdoc.string()}).status == 0 && read(bdoc) == json.out,
+            "file and stdout .bdoc should match");
+
+    const auto lint = cli({"lint", source.string(), "--format=json"});
+    require(lint.status == 0, "default lint severity should be a warning: " + lint.out + lint.err);
+    for (const auto* rule : {"unused_variables", "unused_mut", "deprecated", "must_use"}) {
+        require(occurrences(lint.out, "\"code\": \"" + std::string(rule) + "\"") == 1,
+                "expected one unsuppressed " + std::string(rule) + " diagnostic: " + lint.out);
+    }
+    const auto strict = fixtures.write("strict.keel", R"(
+@forbid(unused_mut)
+@deny(unused_variables)
+package strict
+fn check() -> i64 {
+    @allow(unnecessary_mut, reason: "attempted override")
+    let mut unchanged = 1
+    let unused = 2
+    @allow(unused_variables) let another = 3
+    unchanged
+}
+)");
+    const auto denied = cli({"lint", strict.string(), "--format=json"});
+    require(denied.status == 1 && occurrences(denied.out, "\"code\": \"E0809\"") == 2 &&
+            denied.out.find("E0806") != std::string::npos && denied.out.find("E0805") != std::string::npos,
+            "lint policy did not preserve deny, forbid, and nonblank reasons: " + denied.out);
+
+    const auto inspect = cli({"inspect", source.string()});
+    require(inspect.status == 0 && inspect.out.find("\"kind\":\"inspect\"") != std::string::npos &&
+            inspect.out.find("\"package\":\"tooling\"") != std::string::npos &&
+            inspect.out.find("\"name\":\"private_check\"") != std::string::npos &&
+            inspect.out.find("\"type\":\"fn(i64) -> i64\"") != std::string::npos &&
+            inspect.out.find("\"context_keys\":[{\"name\":\"tooling.REQUEST\"") != std::string::npos,
+            "inspect did not expose compiler symbols, signatures, and context: " + inspect.out);
+    require(cli({"inspect", source.string()}).out == inspect.out, "inspect output should repeat byte for byte");
+
+    const auto dependency = fixtures.write("dependency.keel", "package dependency\n\nfn failed() -> i64 { missing }\n");
+    const auto consumer = fixtures.write("dependent.keel", "package dependent\nimport dependency\nfn entry() {}\n");
+    const auto errors = cli({"inspect", consumer.string()});
+    require(errors.status == 1 && errors.out.find("\"code\": \"E0201\"") != std::string::npos &&
+            errors.out.find("\"file\": \"" + dependency.string() + "\", \"line\": 3, \"col\": 22") != std::string::npos,
+            "inspect must locate diagnostics in the imported file: " + errors.out);
+}
+
 }  // namespace
 
 int main() {
@@ -198,6 +291,7 @@ int main() {
         const FixtureDirectory fixtures;
         test_ffi_safety(fixtures);
         test_c_interop(fixtures);
+        test_semantic_tooling(fixtures);
         std::cout << "tooling and FFI tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

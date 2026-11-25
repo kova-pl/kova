@@ -7,6 +7,7 @@
 #include "impl_pattern.hpp"
 
 #include <algorithm>
+#include <set>
 #include <tuple>
 #include <ranges>
 
@@ -75,13 +76,44 @@ uint64_t builtin_context_id(std::string_view name) {
 
 }  // namespace
 
+std::string_view Checker::lint_name(LintRule rule) {
+    constexpr std::string_view names[] = {"must_use", "deprecated", "unused_variables", "unused_mut"};
+    return names[static_cast<size_t>(rule)];
+}
+
+std::optional<Checker::LintRule> Checker::lint_rule(std::string_view name) {
+    for (size_t i = 0; i < static_cast<size_t>(LintRule::Count); ++i) {
+        auto rule = static_cast<LintRule>(i);
+        if (lint_name(rule) == name) return rule;
+    }
+    return std::nullopt;
+}
+
 void Checker::apply_policy(LintPolicy& policy, const std::vector<Annotation>& annotations) {
+    auto forbids = policy;
+    for (const auto& annotation : annotations) {
+        if (annotation.name != "forbid") continue;
+        if (const auto rule = lint_rule(policy_rule(ast_, annotation)); rule)
+            forbids[static_cast<size_t>(*rule)] = LintLevel::Forbid;
+    }
     for (const auto& annotation : annotations) {
         if (annotation.name != "allow" && annotation.name != "deny" && annotation.name != "forbid") continue;
-        const auto rule = policy_rule(ast_, annotation);
-        if (rule != "must_use" && rule != "deprecated") continue;
-        auto& level = policy[rule == "must_use" ? static_cast<size_t>(LintRule::MustUse) :
-                                                static_cast<size_t>(LintRule::Deprecated)];
+        const auto name = policy_rule(ast_, annotation);
+        const auto rule = lint_rule(name);
+        if (!rule) continue;
+        const auto index = static_cast<size_t>(*rule);
+        if (is_local_lint(name) && annotation.name == "allow") {
+            const auto reason = annotation_text(annotation_argument(ast_, annotation, "reason"));
+            const auto key = uint64_t{annotation.span.offset} << 1;
+            if ((!reason || reason->find_first_not_of(" \t\r\n") == std::string::npos) &&
+                reported_policy_errors_.insert(key).second) {
+                diag_.error("E0805", annotation.span, "@allow requires a nonblank reason");
+            }
+            if (forbids[index] == LintLevel::Forbid && reported_policy_errors_.insert(key | 1).second) {
+                diag_.error("E0806", annotation.span, "cannot allow forbidden rule `" + std::string(name) + "`");
+            }
+        }
+        auto& level = policy[index];
         if (level == LintLevel::Forbid) continue;
         if (annotation.name == "forbid") level = LintLevel::Forbid;
         if (annotation.name == "deny") level = LintLevel::Deny;
@@ -90,11 +122,56 @@ void Checker::apply_policy(LintPolicy& policy, const std::vector<Annotation>& an
 }
 
 void Checker::lint(LintRule rule, Span span, std::string message) {
-    const auto level = policy_[static_cast<size_t>(rule)];
+    lint(rule, policy_[static_cast<size_t>(rule)], span, std::move(message));
+}
+
+void Checker::lint(LintRule rule, LintLevel level, Span span, std::string message) {
     if (level == LintLevel::Warn)
-        diag_.warning(rule == LintRule::MustUse ? "must_use" : "deprecated", span, std::move(message));
+        diag_.warning(std::string(lint_name(rule)), span, std::move(message));
     else if (level != LintLevel::Allow)
         diag_.error("E0809", span, std::move(message));
+}
+
+size_t Checker::track_local(const VarSymbol& variable) {
+    if (variable.name.starts_with('_')) return 0;
+    if (!local_warnings_ && policy_[static_cast<size_t>(LintRule::UnusedVariables)] == LintLevel::Warn &&
+        policy_[static_cast<size_t>(LintRule::UnusedMut)] == LintLevel::Warn) return 0;
+    local_lints_.push_back({variable.name, variable.span, policy_, variable.is_mut});
+    return local_lints_.size();
+}
+
+void Checker::define_local(VarSymbol variable) {
+    variable.lint_binding = track_local(variable);
+    res_.symbols.define_var(std::move(variable));
+}
+
+void Checker::note_mutation(ExprId target) {
+    if (!target.valid()) return;
+    const auto& kind = ast_.exprs.get(target.index).kind;
+    if (const auto* ident = std::get_if<IdentExpr>(&kind); ident && ident->path.size() == 1) {
+        if (const auto* var = res_.symbols.lookup_var(ident->path.front()); var && var->lint_binding)
+            local_lints_[var->lint_binding - 1].mutated = true;
+    } else if (const auto* field = std::get_if<FieldExpr>(&kind)) {
+        note_mutation(field->base);
+    } else if (const auto* index = std::get_if<IndexExpr>(&kind);
+               index && res_.types.fixed_array(res_.type_of(index->base, current_mono_fn_))) {
+        note_mutation(index->base);
+    }
+}
+
+void Checker::finish_local_lints() {
+    std::set<std::tuple<uint32_t, std::string, LintRule>> emitted;
+    for (const auto& binding : local_lints_) {
+        const auto report = [&](LintRule rule, const std::string& message) {
+            const auto level = binding.policy[static_cast<size_t>(rule)];
+            if (level == LintLevel::Allow || (level == LintLevel::Warn && !local_warnings_)) return;
+            if (emitted.emplace(binding.span.offset, binding.name, rule).second)
+                lint(rule, level, binding.span, message);
+        };
+        if (!binding.used) report(LintRule::UnusedVariables, "unused local variable `" + binding.name + "`");
+        if (binding.is_mut && !binding.mutated)
+            report(LintRule::UnusedMut, "unnecessary `mut` on local variable `" + binding.name + "`");
+    }
 }
 
 void Checker::check_discard(ExprId expr, SemTypeId type, Span span) {
@@ -1435,6 +1512,7 @@ SemaResult Checker::check(const FileAst& file) {
         }
     }
     check_generator_frames();
+    finish_local_lints();
     return std::move(res_);
 }
 
@@ -1451,6 +1529,7 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     const auto saved_cleanups = std::exchange(pending_cleanups_, 0);
     const auto saved_guard = std::exchange(in_match_guard_, false);
     const auto saved_template = std::exchange(in_template_, false);
+    const auto saved_write_only = std::exchange(write_only_, {});
     const auto saved_policy = policy_;
     policy_ = package_policies_[sym ? sym->defining_pkg : current_pkg_];
     if (const auto outer = impl_policies_.find(&fn); outer != impl_policies_.end())
@@ -1497,6 +1576,7 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     pending_cleanups_ = saved_cleanups;
     in_match_guard_ = saved_guard;
     in_template_ = saved_template;
+    write_only_ = saved_write_only;
     policy_ = saved_policy;
     std::tie(current_fn_ret_, current_effects_, in_defer_, in_unsafe_, domain_entry_, ambient_manager_scope_,
         local_ref_scopes_, current_fn_name_, current_mono_fn_, current_pkg_) = std::move(saved);
@@ -1578,8 +1658,8 @@ void Checker::check_stmt(StmtId id) {
                         diag_.error("E0844", node.span, "let pattern must be irrefutable; missing witness: " + *witness);
                     }
                     for (const auto& [name, binding] : plan.bindings) {
-                        res_.symbols.define_var({name, binding.type, binding.mode == BindingMode::Mut, node.span, 0,
-                            local_ref_scopes_[s.init.index]});
+                        define_local({name, binding.type, binding.mode == BindingMode::Mut, node.span, 0,
+                                      local_ref_scopes_[s.init.index]});
                     }
                     res_.patterns[current_mono_fn_][s.pattern.index] = std::move(plan);
                     return;
@@ -1589,11 +1669,14 @@ void Checker::check_stmt(StmtId id) {
                     if (ref_scope > res_.symbols.scope_depth()) {
                         diag_.error("E0707", node.span, "managed reference outlives its local memory manager");
                     }
-                    res_.symbols.define_var(VarSymbol{s.name, final_t, s.is_mut, node.span, 0, ref_scope});
+                    define_local({s.name, final_t, s.is_mut, node.span, 0, ref_scope});
                 }
             } else if constexpr (std::is_same_v<T, AssignStmt>) {
+                const auto old_write_only = std::exchange(write_only_, s.op == TokenKind::Eq ? s.target : ExprId{});
                 SemTypeId lhs_t = check_expr(s.target);
+                write_only_ = old_write_only;
                 (void)is_lvalue_mutable(s.target, node.span);
+                note_mutation(s.target);
                 SemTypeId rhs_t = check_expr(s.value, lhs_t);
                 ExprId base = s.target;
                 while (const auto* field = std::get_if<FieldExpr>(&ast_.exprs.get(base.index).kind)) base = field->base;
@@ -1690,7 +1773,7 @@ void Checker::check_stmt(StmtId id) {
                 }
                 res_.symbols.push_scope();
                 if (s.binding != "_") {
-                    res_.symbols.define_var(VarSymbol{s.binding, element, false, node.span});
+                    define_local({s.binding, element, false, node.span});
                 }
                 (void)check_expr(s.body);
                 res_.symbols.pop_scope();
@@ -1859,6 +1942,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         return res_.types.make_option(res_.types.unknown_type());
                     }
                     if (const auto* var = res_.symbols.lookup_var(name)) {
+                        if (var->lint_binding && id != write_only_) local_lints_[var->lint_binding - 1].used = true;
                         if (var->ref_scope) local_ref_scopes_[id.index] = var->ref_scope;
                         return var->type;
                     }
@@ -2138,6 +2222,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                         (signature.mut_receiver && !dynamic_receiver_mutable(fe->base))) {
                                         diag_.error("E0886", node.span, "dynamic call has incompatible effects or receiver mutability");
                                     }
+                                    if (signature.mut_receiver) note_mutation(fe->base);
                                     if (in_match_guard_ && !(signature.effects & NoSuspend))
                                         diag_.error("E0845", node.span, "match guard cannot call a suspendable dynamic method");
                                     check_call_args(e, signature.param_types, 0, signature.name, node.span);
@@ -2446,7 +2531,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 const auto rt = std::get<ResultTypeSem>(res_.types.get(lt).kind);
                 res_.symbols.push_scope();
                 if (!e.err_binding.empty() && e.err_binding != "_") {
-                    res_.symbols.define_var(VarSymbol{e.err_binding, rt.err, false, node.span});
+                    define_local({e.err_binding, rt.err, false, node.span});
                 }
                 (void)check_expr(e.handler, rt.ok);
                 inherit_ref_scope(id, e.lhs);
@@ -2597,7 +2682,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 for (const auto& arm : e.arms) {
                     res_.symbols.push_scope();
                     if (!arm.binder.empty() && arm.binder != "_") {
-                        res_.symbols.define_var({arm.binder, res_.select_recv_type, false, arm.span, 0, 0});
+                        define_local({arm.binder, res_.select_recv_type, false, arm.span});
                     }
                     const auto value = check_expr(arm.body, result == kInvalidType ? expected : result);
                     if (result == kInvalidType) {
@@ -2628,8 +2713,12 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     }
                     if (!arm.guard.valid()) coverage.push_back(plan.pattern);
                     res_.symbols.push_scope();
-                    for (const auto& [name, binding] : plan.bindings)
-                        res_.symbols.define_var({name, binding.type, false, arm.span, 0, ref_scope});
+                    for (const auto& [name, binding] : plan.bindings) {
+                        auto variable = VarSymbol{name, binding.type, binding.mode == BindingMode::Mut, arm.span, 0, ref_scope};
+                        variable.lint_binding = track_local(variable);
+                        variable.is_mut = false;
+                        res_.symbols.define_var(std::move(variable));
+                    }
                     if (arm.guard.valid()) {
                         const auto guard_before = std::exchange(in_match_guard_, true);
                         const auto type = check_expr(arm.guard, res_.types.bool_type());
@@ -2638,8 +2727,11 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             diag_.error("E0202", arm.span, "match guard must be bool");
                     }
                     for (const auto& [name, binding] : plan.bindings) {
-                        if (binding.mode == BindingMode::Mut)
-                            res_.symbols.define_var({name, binding.type, true, arm.span, 0, ref_scope});
+                        if (binding.mode == BindingMode::Mut) {
+                            auto variable = *res_.symbols.lookup_var(name);
+                            variable.is_mut = true;
+                            res_.symbols.define_var(std::move(variable));
+                        }
                     }
                     const auto value = check_expr(arm.body, inferred ? result : expected);
                     inherit_ref_scope(id, arm.body);
@@ -2666,9 +2758,18 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
         },
         node.kind);
 
-    if (std::holds_alternative<CallExpr>(node.kind)) {
+    if (const auto* call = std::get_if<CallExpr>(&node.kind)) {
         const auto target = res_.call_target(id, current_mono_fn_);
         if (const auto* signature = res_.symbols.lookup_fn(target)) {
+            size_t receiver = 0;
+            if (const auto* field = std::get_if<FieldExpr>(&ast_.exprs.get(call->callee.index).kind);
+                field && !signature->param_names.empty() && signature->param_names.front() == "self") {
+                receiver = 1;
+                if (!signature->param_mut.empty() && signature->param_mut.front()) note_mutation(field->base);
+            }
+            for (size_t i = 0; i < call->args.size() && i + receiver < signature->param_mut.size(); ++i) {
+                if (signature->param_mut[i + receiver]) note_mutation(call->args[i]);
+            }
             if (in_match_guard_ && (std::ranges::any_of(signature->param_moves, [](bool value) { return value; }) ||
                 std::ranges::any_of(signature->param_mut, [](bool value) { return value; }))) {
                 diag_.error("E0845", node.span, "match guard cannot pass a binding to a consuming or mutating parameter");

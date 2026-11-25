@@ -136,7 +136,8 @@ struct SemaResult {
 
 class Checker {
 public:
-    Checker(const AstContext& ast, DiagEngine& diag) : ast_(ast), diag_(diag) {}
+    Checker(const AstContext& ast, DiagEngine& diag, bool local_warnings = false)
+        : local_warnings_(local_warnings), ast_(ast), diag_(diag) {}
 
     void register_external_effect(const std::string& fn_name, uint8_t eff) {
         external_effects_[fn_name] = eff;
@@ -149,9 +150,9 @@ public:
     [[nodiscard]] SemaResult check(const FileAst& file);
 
 private:
-    enum class LintRule { MustUse, Deprecated };
+    enum class LintRule { MustUse, Deprecated, UnusedVariables, UnusedMut, Count };
     enum class LintLevel { Warn, Allow, Deny, Forbid };
-    using LintPolicy = std::array<LintLevel, 2>;
+    using LintPolicy = std::array<LintLevel, static_cast<size_t>(LintRule::Count)>;
     LintPolicy policy_{};
     std::unordered_map<std::string, LintPolicy> package_policies_;
     std::unordered_map<const FnDecl*, const std::vector<Annotation>*> impl_policies_;
@@ -159,6 +160,25 @@ private:
 
     void apply_policy(LintPolicy& policy, const std::vector<Annotation>& annotations);
     void lint(LintRule rule, Span span, std::string message);
+    void lint(LintRule rule, LintLevel level, Span span, std::string message);
+    static std::optional<LintRule> lint_rule(std::string_view name);
+    static std::string_view lint_name(LintRule rule);
+    struct LocalLint {
+        std::string name;
+        Span span;
+        LintPolicy policy;
+        bool is_mut;
+        bool used = false;
+        bool mutated = false;
+    };
+    bool local_warnings_;
+    std::vector<LocalLint> local_lints_;
+    std::unordered_set<uint64_t> reported_policy_errors_;
+    ExprId write_only_{};
+    size_t track_local(const VarSymbol& variable);
+    void define_local(VarSymbol variable);
+    void note_mutation(ExprId target);
+    void finish_local_lints();
     void check_discard(ExprId expr, SemTypeId type, Span span);
     struct GlobalConstant { SemTypeId type; ConstantValue value; bool is_public; };
     std::unordered_map<std::string, GlobalConstant> constants_;
