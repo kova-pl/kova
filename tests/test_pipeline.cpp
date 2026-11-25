@@ -1214,7 +1214,7 @@ void test_dyn_trait_vtable_dispatch() {
     opts.release_opt = false;
     check(keel::driver::execute(opts) == 0, "dyn_trait_demo.keel runs cleanly in Debug mode");
     opts.release_opt = true;
-    check(keel::driver::execute(opts) == 0, "dyn_trait_demo.keel runs cleanly in Release O2 mode");
+    check(keel::driver::execute(opts) == 0, "dyn_trait_demo.keel runs cleanly in Release mode");
 }
 
 
@@ -1413,6 +1413,36 @@ void test_context_slot_monomorphic_devirt_release_aot() {
     check(rel_ir.find("vfn_ptr") == std::string::npos, "Release AOT devirtualizes & eliminates indirect vtable call");
 }
 
+
+void test_llvm_optimization_levels() {
+    const keel::SourceFile source("optimization.keel", R"(
+fn square(n: i64) -> i64 { return n * n }
+fn main() -> i64 { return square(6) + 6 }
+)");
+    keel::DiagEngine diag;
+    keel::AstContext ast;
+    const auto tokens = keel::Lexer(source, diag).tokenize();
+    const auto file = keel::Parser(source, tokens, ast, diag).parse_file();
+    const auto sema = keel::sema::Checker(ast, diag).check(file);
+    check(!diag.has_errors(), "optimization fixture type checks");
+    if (diag.has_errors()) return;
+    const auto module = keel::ir::Lowerer(ast, sema).lower(file);
+
+    keel::codegen::LlvmBackend backend;
+    for (const int level : {0, 2, 3}) {
+        std::string llvm_ir, error;
+        check(backend.emit_llvm_ir(module, llvm_ir, error, {.opt_level = level}), error.c_str());
+        if (level == 0) {
+            check(llvm_ir.find("call i64 @square") != std::string::npos &&
+                  llvm_ir.find("llvm.smul.with.overflow") != std::string::npos,
+                  "O0 preserves the call and checked multiplication");
+        } else {
+            check(llvm_ir.find("call i64 @square") == std::string::npos &&
+                  llvm_ir.find("ret i64 42") != std::string::npos,
+                  "optimized LLVM IR inlines and folds the expression");
+        }
+    }
+}
 
 void test_kir_backend_c_abi() {
     const char* kir = R"(KIR 1
@@ -2599,6 +2629,8 @@ void test_kir_v2_scalar_traps() {
         {"signed_division_overflow", "i8", "-128", "(bin / (var x) (scalar i8 -1))", "signed division overflow"},
         {"signed_negation_overflow", "i8", "-128", "(un - (var x))", "integer negation overflow"},
         {"signed_add_overflow", "i8", "127", "(bin + (var x) (scalar i8 1))", "integer overflow"},
+        {"signed_sub_overflow", "i8", "-128", "(bin - (var x) (scalar i8 1))", "integer overflow"},
+        {"signed_mul_overflow", "i8", "64", "(bin * (var x) (scalar i8 2))", "integer overflow"},
         {"unsigned_sub_overflow", "u8", "0", "(bin - (var x) (scalar u8 1))", "integer overflow"},
         {"unsigned_mul_overflow", "u64", "18446744073709551615", "(bin * (var x) (scalar u64 2))", "integer overflow"},
         {"shift_width", "u8", "8", "(bin >> (scalar u8 255) (var x))", "shift count out of bounds"},
@@ -2608,6 +2640,7 @@ void test_kir_v2_scalar_traps() {
         kir << "KIR 2\nFN exercise void x:" << test.type << "\nEXPR " << test.expr << "\nENDFN\n"
             << "FN main void\nEXPR (call exercise (scalar " << test.type << ' ' << test.literal << "))\nENDFN\n";
         const auto program = kir.str();
+        run_kir_v2(test.name, program.c_str(), "", false, test.message);
         run_kir_v2(test.name, program.c_str(), "", true, test.message);
     }
 }
@@ -3093,6 +3126,7 @@ int main() {
     test_minver_resolver_and_v1_v2_coexistence();
     test_sparse_registry_lockfile_and_cap_audit();
     test_context_slot_monomorphic_devirt_release_aot();
+    test_llvm_optimization_levels();
     test_kir_backend_c_abi();
     test_kir_v2_structs_and_scalars();
     test_kir_v2_fixed_width_scalars();

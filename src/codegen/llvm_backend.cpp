@@ -68,7 +68,7 @@ void ensure_native_target_initialized() {
     (void)init;
 }
 
-std::unique_ptr<llvm::TargetMachine> create_native_target_machine(bool release_opt, std::string& error_out) {
+std::unique_ptr<llvm::TargetMachine> create_native_target_machine(llvm::OptimizationLevel level, std::string& error_out) {
     ensure_native_target_initialized();
     llvm::Triple triple(llvm::sys::getDefaultTargetTriple());
 #if defined(__APPLE__)
@@ -80,7 +80,9 @@ std::unique_ptr<llvm::TargetMachine> create_native_target_machine(bool release_o
         error_out = "LLVM lookupTarget failed: " + target_err;
         return nullptr;
     }
-    const auto opt_level = release_opt ? llvm::CodeGenOptLevel::Aggressive : llvm::CodeGenOptLevel::None;
+    const auto opt_level = level == llvm::OptimizationLevel::O3 ? llvm::CodeGenOptLevel::Aggressive
+                           : level == llvm::OptimizationLevel::O2 ? llvm::CodeGenOptLevel::Default
+                                                                  : llvm::CodeGenOptLevel::None;
     std::unique_ptr<llvm::TargetMachine> tm(
         target->createTargetMachine(triple, "generic", "", llvm::TargetOptions{}, llvm::Reloc::PIC_,
                                     std::nullopt, opt_level));
@@ -446,6 +448,8 @@ private:
         decl("keel_rt_domain_boot", void_ty(), {});
         decl("keel_rt_domain_shutdown", void_ty(), {});
         decl("keel_trap", void_ty(), {ptr_ty()});
+        fn_map_.at("keel_trap")->addFnAttr(llvm::Attribute::Cold);
+        fn_map_.at("keel_trap")->addFnAttr(llvm::Attribute::NoReturn);
         decl("keel_println", void_ty(), {ptr_ty()});
         decl("keel_print_str", void_ty(), {ptr_ty()});
         decl("keel_print_i64", void_ty(), {i64_ty()});
@@ -916,7 +920,8 @@ private:
     void emit_trap_branch(llvm::Value* trap_cond, const char* msg) {
         auto* trap_bb = llvm::BasicBlock::Create(ctx_, "trap", cur_llvm_fn_);
         auto* ok_bb = llvm::BasicBlock::Create(ctx_, "trap.ok", cur_llvm_fn_);
-        builder_.CreateCondBr(trap_cond, trap_bb, ok_bb);
+        builder_.CreateCondBr(trap_cond, trap_bb, ok_bb,
+                              llvm::MDBuilder(ctx_).createBranchWeights(1, 1024));
 
         builder_.SetInsertPoint(trap_bb);
         builder_.CreateCall(fn_map_["keel_trap"], {builder_.CreateGlobalString(msg)});
@@ -2217,19 +2222,53 @@ private:
 }  // namespace
 
 namespace {
-void run_release_o2(llvm::Module& m) {
+std::optional<llvm::OptimizationLevel> optimization_level(const CodegenOptions& opts, std::string& error_out) {
+    switch (opts.opt_level) {
+        case -1: return opts.release_opt ? llvm::OptimizationLevel::O3 : llvm::OptimizationLevel::O0;
+        case 0: return llvm::OptimizationLevel::O0;
+        case 2: return llvm::OptimizationLevel::O2;
+        case 3: return llvm::OptimizationLevel::O3;
+        default:
+            error_out = "unsupported optimization level: " + std::to_string(opts.opt_level);
+            return std::nullopt;
+    }
+}
+
+std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::LLVMContext& ctx,
+                                               llvm::TargetMachine& tm, llvm::OptimizationLevel level,
+                                               std::string& error_out) {
+    const bool optimized = level != llvm::OptimizationLevel::O0;
+    auto module = LlvmLowerer(mod, ctx, tm, optimized).build(error_out);
+    if (!module) return nullptr;
+    if (!optimized) {
+        module->addModuleFlag(llvm::Module::Warning, "Dwarf Version", 5);
+        module->addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);
+        llvm::DIBuilder dib(*module);
+        const auto& source = module->getSourceFileName();
+        auto* file = dib.createFile(source.empty() ? "module.keel" : source, ".");
+        (void)dib.createCompileUnit(llvm::dwarf::DW_LANG_C11, file, "keelc 0.1 (LLVM 23)", false, "", 0);
+        dib.finalize();
+    }
+
     llvm::LoopAnalysisManager lam;
     llvm::FunctionAnalysisManager fam;
     llvm::CGSCCAnalysisManager cgam;
     llvm::ModuleAnalysisManager mam;
-    llvm::PassBuilder pb;
+    llvm::PassBuilder pb(&tm);
     pb.registerModuleAnalyses(mam);
     pb.registerCGSCCAnalyses(cgam);
     pb.registerFunctionAnalyses(fam);
     pb.registerLoopAnalyses(lam);
     pb.crossRegisterProxies(lam, fam, cgam, mam);
-    auto mpm = pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
-    mpm.run(m, mam);
+    auto pipeline = optimized ? pb.buildPerModuleDefaultPipeline(level) : pb.buildO0DefaultPipeline(level);
+    pipeline.run(*module, mam);
+    std::string verify_error;
+    llvm::raw_string_ostream diagnostics(verify_error);
+    if (llvm::verifyModule(*module, &diagnostics)) {
+        error_out = "LLVM IR verification failed after optimization:\n" + verify_error;
+        return nullptr;
+    }
+    return module;
 }
 }  // namespace
 
@@ -2237,23 +2276,14 @@ bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
                                std::string& ir_out,
                                std::string& error_out,
                                const CodegenOptions& opts) {
-    const auto tm = create_native_target_machine(opts.release_opt, error_out);
+    const auto level = optimization_level(opts, error_out);
+    if (!level) return false;
+    const auto tm = create_native_target_machine(*level, error_out);
     if (!tm) return false;
 
     llvm::LLVMContext ctx;
-    LlvmLowerer lowerer(mod, ctx, *tm, opts.release_opt);
-    auto llvm_mod = lowerer.build(error_out);
+    auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out);
     if (!llvm_mod) return false;
-    if (!opts.release_opt) {
-        llvm_mod->addModuleFlag(llvm::Module::Warning, "Dwarf Version", 5);
-        llvm_mod->addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);
-        llvm::DIBuilder dib(*llvm_mod);
-        auto* df = dib.createFile(llvm_mod->getSourceFileName().empty() ? "module.keel" : llvm_mod->getSourceFileName(), ".");
-        (void)dib.createCompileUnit(llvm::dwarf::DW_LANG_C11, df, "keelc 0.1 (LLVM 23)", false, "", 0);
-        dib.finalize();
-    }
-    if (opts.release_opt) run_release_o2(*llvm_mod);
-
     llvm::raw_string_ostream os(ir_out);
     llvm_mod->print(os, nullptr);
     return true;
@@ -2263,23 +2293,14 @@ bool LlvmBackend::compile_object(const ir::IrModule& mod,
                                  const std::string& obj_path,
                                  std::string& error_out,
                                  const CodegenOptions& opts) {
-    const auto tm = create_native_target_machine(opts.release_opt, error_out);
+    const auto level = optimization_level(opts, error_out);
+    if (!level) return false;
+    const auto tm = create_native_target_machine(*level, error_out);
     if (!tm) return false;
 
     llvm::LLVMContext ctx;
-    LlvmLowerer lowerer(mod, ctx, *tm, opts.release_opt);
-    auto llvm_mod = lowerer.build(error_out);
+    auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out);
     if (!llvm_mod) return false;
-
-    if (!opts.release_opt) {
-        llvm_mod->addModuleFlag(llvm::Module::Warning, "Dwarf Version", 5);
-        llvm_mod->addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);
-        llvm::DIBuilder dib(*llvm_mod);
-        auto* df = dib.createFile(llvm_mod->getSourceFileName().empty() ? "module.keel" : llvm_mod->getSourceFileName(), ".");
-        (void)dib.createCompileUnit(llvm::dwarf::DW_LANG_C11, df, "keelc 0.1 (LLVM 23)", false, "", 0);
-        dib.finalize();
-    }
-    if (opts.release_opt) run_release_o2(*llvm_mod);
 
     std::error_code ec;
     llvm::raw_fd_ostream dest(obj_path, ec, llvm::sys::fs::OF_None);

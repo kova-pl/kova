@@ -8,7 +8,8 @@
 namespace keel::codegen {
 
 struct CodegenOptions {
-    bool release_opt = false;  // false = Fast Debug (-O0), true = Release AOT (-O2 PassBuilder)
+    bool release_opt = false;  // Default track: fast debug O0 or release AOT O3.
+    int opt_level = -1;        // Explicit O0, O2 or O3, or -1 to select the track above.
 };
 
 class LlvmBackend {
