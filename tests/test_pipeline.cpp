@@ -510,6 +510,10 @@ void test_annotation_codegen() {
 @repr(.packed) struct Packed { byte: u8, number: i64 }
 @align(32) struct Aligned { number: i64 }
 @repr(.u8) enum Tiny { First, Second }
+@repr(.c) struct CPoint { x: i64, y: i64 }
+@repr(.c) struct CFloat { x: f64, y: f64 }
+@export(symbol: "point_roundtrip") fn point(p: CPoint) -> CPoint { return p }
+@export(symbol: "float_roundtrip") fn float_point(p: CFloat) -> CFloat { return p }
 @inline fn hint() {}
 @inline(.never) @cold fn slow(flag: bool) -> i64 {
     if @unlikely(flag) { return 1 }
@@ -540,13 +544,14 @@ fn main() -> i64 {
     check(keel::codegen::LlvmBackend().emit_llvm_ir(module, llvm_ir, error), error.c_str());
     for (auto directive : {"inlinehint", "alwaysinline", "noinline", "cold", "hot", "@fast_flag",
                            "musttail call", "branch_weights", "align 32", "type <{ i8, i64 }>",
+                           "@point_roundtrip", "@float_roundtrip",
                            "%enum.Tiny = type { i8, [0 x i8] }"}) {
         check(llvm_ir.find(directive) != std::string::npos, directive);
     }
 
     for (const auto& [program, expected] : std::vector<std::pair<std::string, std::string>>{
              {"@repr(.transparent) struct Pair { a: i64, b: i64 }", "E0815"},
-             {"@export fn f(x: String) {}", "E0817"},
+             {"@export fn f(x: Option[i64]) {}", "E0817"},
              {R"(@export(symbol: "same") fn f() {} @export(symbol: "same") fn g() {})", "E0818"},
              {"fn f() -> i64 { @must_tail return 1 }", "E0819"},
              {"fn f() -> i64 { return 1 } fn g() -> i64 { defer f(); @must_tail return f() }", "E0819"},

@@ -206,10 +206,6 @@ bool transparent_layout(const TypePool& types, const StructTypeSem& type) {
     }) == 1;
 }
 
-bool c_scalar(const TypePool& types, SemTypeId id) {
-    return types.is_int_type(id) || types.is_float_type(id) || id == types.char_type() ||
-        id == types.bool_type() || id == types.void_type();
-}
 
 }  // namespace
 
@@ -1078,12 +1074,6 @@ void Checker::collect_decls(const FileAst& file) {
         }
     }
 
-    std::unordered_set<std::string> external_symbols;
-    for (auto id : file.decls) {
-        if (const auto* fn = std::get_if<FnDecl>(&ast_.decls.get(id.index).kind); fn && fn->is_extern)
-            external_symbols.insert(fn->name);
-    }
-
     // 2. Populate struct fields, enum payloads, type aliases, fn signatures, impl methods
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
@@ -1103,10 +1093,6 @@ void Checker::collect_decls(const FileAst& file) {
         } else if (auto* ta = std::get_if<TypeAliasDecl>(&d.kind)) {
             (void)resolve_alias(ta->name, d.span);
         } else if (auto* fn = std::get_if<FnDecl>(&d.kind)) {
-            const auto exported = export_name(ast_, *fn);
-            if (!exported.empty() && (!fn->type_params.empty() || fn->is_extern || fn->is_comptime || fn->name == "main")) {
-                diag_.error("E0817", d.span, "export requires a concrete C ABI function definition");
-            }
             if (!fn->type_params.empty()) continue;
             FnSymbol sym;
             sym.name = fn->name;
@@ -1126,17 +1112,6 @@ void Checker::collect_decls(const FileAst& file) {
                 sym.param_types.push_back(resolve_type(p.type));
             }
             sym.ret_type = fn->ret_type.valid() ? resolve_type(fn->ret_type) : res_.types.void_type();
-            if (!exported.empty()) {
-                if (exported == "main" || exported.starts_with("keel_fn_") ||
-                    !external_symbols.insert(exported).second) {
-                    diag_.error("E0818", d.span, "duplicate exported symbol `" + exported + "`");
-                }
-                if (!c_scalar(res_.types, sym.ret_type) || std::ranges::any_of(sym.param_types, [&](auto type) {
-                        return type == res_.types.void_type() || !c_scalar(res_.types, type);
-                    })) {
-                    diag_.error("E0817", d.span, "export signature is incompatible with the C ABI");
-                }
-            }
             res_.symbols.define_fn(std::move(sym));
         }
     }
@@ -1199,6 +1174,45 @@ void Checker::collect_decls(const FileAst& file) {
     current_pkg_.clear();
 }
 
+void Checker::validate_exports(const FileAst& file) {
+    std::unordered_set<std::string> symbols = {
+        "keel_rt_set_args", "keel_rt_domain_boot", "keel_rt_domain_shutdown", "keel_trap",
+        "keel_println", "keel_print_str", "keel_print_i64", "keel_print_f64", "keel_print_bool",
+        "keel_assert_eq", "keel_str_concat", "keel_str_eq_cstr", "keel_arena_create", "keel_arena_destroy",
+        "keel_arena_used", "keel_arena_live", "keel_arena_alloc", "keel_mem_push", "keel_mem_pop",
+        "keel_ctx_push", "keel_ctx_pop", "keel_ctx_get",
+    };
+    for (const auto& [name, fn] : res_.symbols.all_fns())
+        if (fn.is_extern && !fn.from_metadata) symbols.insert(name);
+    const auto check = [&](const FnDecl& fn, const FnSymbol* signature) {
+        const auto* annotation = find_annotation(fn.annotations, "export");
+        if (!annotation) return;
+        const auto name = export_name(ast_, fn);
+        if (!signature || !fn.type_params.empty() || fn.is_extern || fn.is_comptime || !fn.body.valid() ||
+            fn.name == "main" || name == "main" || name.starts_with("keel_fn_") ||
+            (!fn.params.empty() && fn.params.front().name == "self") ||
+            !c_abi_type(res_.types, signature->ret_type, true) ||
+            !std::ranges::all_of(signature->param_types, [&](auto type) { return c_abi_type(res_.types, type); })) {
+            diag_.error("E0817", annotation->span, "export requires a concrete function with a C-compatible signature");
+        } else if (!symbols.insert(name).second) {
+            diag_.error("E0818", annotation->span, "duplicate exported symbol `" + name + "`");
+        }
+    };
+    for (auto id : file.decls) {
+        const auto& decl = ast_.decls.get(id.index);
+        if (const auto* fn = std::get_if<FnDecl>(&decl.kind)) {
+            check(*fn, res_.symbols.lookup_fn(fn->name));
+        } else if (const auto* impl = std::get_if<ImplDecl>(&decl.kind)) {
+            for (const auto method : impl->methods) {
+                const auto& fn = std::get<FnDecl>(ast_.decls.get(method.index).kind);
+                const auto binding = std::ranges::find(res_.mono_fns, &fn, &MonoFnInstance::ast_fn);
+                check(fn, impl->type_params.empty() && binding != res_.mono_fns.end() ?
+                    res_.symbols.lookup_fn(binding->mangled_name) : nullptr);
+            }
+        }
+    }
+}
+
 SemaResult Checker::check(const FileAst& file) {
     register_builtins();
     for (const auto& [package, annotations] : file.module_annotations)
@@ -1215,6 +1229,7 @@ SemaResult Checker::check(const FileAst& file) {
         }
     }
     collect_decls(file);
+    validate_exports(file);
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
         if (const auto* global = std::get_if<GlobalDecl>(&d.kind)) {

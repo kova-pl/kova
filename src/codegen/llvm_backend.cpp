@@ -460,26 +460,23 @@ private:
         return value->getType()->isPointerTy() ? value : builder_.CreateExtractValue(value, 1);
     }
 
+#include "llvm_exports.inc"
+
     void declare_functions() {
         for (const auto& fn : mod_.functions) {
             std::vector<llvm::Type*> params;
             for (const auto& p : fn.params) params.push_back(llvm_type(p.type));
             if (fn.is_extern && (arena_ffi_name(fn.name) || fn.name == "keel_str_eq_cstr")) continue;
             auto* ft = llvm::FunctionType::get(llvm_type(fn.ret_type), params, false);
-            std::string sym_name = !fn.export_symbol.empty() ? fn.export_symbol :
-                (fn.is_extern && !fn.from_metadata ? fn.name : "keel_fn_" + fn.name);
+            std::string sym_name = fn.is_extern && !fn.from_metadata ? fn.name : "keel_fn_" + fn.name;
             auto* lfn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage,
                                                sym_name, llvm_mod_.get());
             if (fn.is_extern) {
                 lfn->addFnAttr(llvm::Attribute::NoUnwind);
             }
-            using Inline = ir::IrFunction::Inline;
-            if (fn.inline_mode == Inline::Hint) lfn->addFnAttr(llvm::Attribute::InlineHint);
-            if (fn.inline_mode == Inline::Always) lfn->addFnAttr(llvm::Attribute::AlwaysInline);
-            if (fn.inline_mode == Inline::Never) lfn->addFnAttr(llvm::Attribute::NoInline);
-            if (fn.cold) lfn->addFnAttr(llvm::Attribute::Cold);
-            if (fn.hot) lfn->addFnAttr(llvm::Attribute::Hot);
+            function_annotations(*lfn, fn);
             fn_map_[fn.name] = lfn;
+            if (!fn.export_symbol.empty()) emit_c_export(fn, lfn);
         }
     }
 
@@ -2557,6 +2554,9 @@ private:
                     !fn.export_symbol.empty() || std::ranges::any_of(mod_.functions, [&](const auto& other) {
                         return other.export_symbol == symbol || (other.is_extern && other.name == symbol);
                     })) line.fail("invalid or duplicate export symbol");
+                if (!sema::c_abi_type(tp_, fn.ret_type, true) || !std::ranges::all_of(fn.params, [&](const auto& param) {
+                        return sema::c_abi_type(tp_, param.type);
+                    })) line.fail("export signature does not use C ABI types");
                 fn.export_symbol = std::move(symbol);
             } else line.fail("unknown function attribute " + attribute);
         } else if (subject == "field") {

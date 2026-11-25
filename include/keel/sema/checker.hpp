@@ -226,6 +226,7 @@ private:
     void check_ref_return(ExprId value, Span span);
     std::string canonical_name(std::string_view name) const;
     void collect_decls(const FileAst& file);
+    void validate_exports(const FileAst& file);
     void collect_impl(const ImplDecl& declaration, Span span, SemTypeId specialization = kInvalidType);
     void specialize_trait_impls(SemTypeId receiver);
     bool match_impl_receiver(SemTypeId pattern, SemTypeId receiver, std::unordered_map<SemTypeId, SemTypeId>& bindings) const;

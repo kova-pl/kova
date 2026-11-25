@@ -693,4 +693,18 @@ private:
     SemTypeId unknown_id_ = 0;
 };
 
+inline bool c_abi_type(const TypePool& types, SemTypeId type, bool allow_void = false, unsigned depth = 0) {
+    if (depth > 64 || type >= types.size()) return false;
+    if (type == types.void_type()) return allow_void;
+    if (types.is_int_type(type) || types.is_float_type(type) || type == types.bool_type() ||
+        type == types.char_type() || type == types.string_type()) return true;
+    if (const auto* record = std::get_if<StructTypeSem>(&types.get(type).kind);
+        record && (record->is_repr_c || record->transparent)) {
+        return std::ranges::all_of(record->fields, [&](const auto& field) {
+            return c_abi_type(types, field.type, record->transparent, depth + 1);
+        });
+    }
+    return false;
+}
+
 }  // namespace keel::sema
