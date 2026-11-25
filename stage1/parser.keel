@@ -426,7 +426,8 @@ fn parse_cast(st: CompilerState, value: String) -> String {
     if source < 0 || target < 0 {
         return value
     }
-    if source != target && !(target == 0 && (source == 4 || source == 2)) && !(target == 4 && source == 0) {
+    let integral: bool = is_integer_type(source) || source == 16 || source == 2
+    if source != target && !(is_numeric_type(target) && (integral || is_float_type(source))) && !(target == 16 && integral) {
         report_error_at(st, pos, "E0202", "unsupported cast from " ++ type_name(st, source) ++ " to " ++ type_name(st, target))
         set_last_ty(st, -1)
         return value
@@ -790,15 +791,12 @@ fn parse_unary(st: CompilerState) -> String {
         let op: String = peek_text(st)
         advance(st)
         let inner: String = parse_unary(st)
-        let mut expected: i64 = 0
+        let ty: i64 = get_last_ty(st)
         if kind == 33 {
-            expected = 2
-        } else if get_last_ty(st) == 4 {
-            expected = 4
-        }
-        if require_type(st, pos, expected, get_last_ty(st), "unary `" ++ op ++ "`") {
-            set_last_ty(st, expected)
-        } else {
+            let _bool: bool = require_type(st, pos, 2, ty, "unary `!`")
+            set_last_ty(st, 2)
+        } else if ty >= 0 && !is_numeric_type(ty) {
+            report_error_at(st, pos, "E0202", "unary `-` requires a numeric operand")
             set_last_ty(st, -1)
         }
         return "(un " ++ op ++ " " ++ inner ++ ")"
@@ -826,36 +824,26 @@ fn binary_result_type(st: CompilerState, pos: i64, kind: i64, left: i64, right: 
         return -1
     }
     let op: String = token_text(st, pos)
+    if !require_type(st, pos, left, right, "operator `" ++ op ++ "`") {
+        return -1
+    }
     if kind == 11 || kind == 12 {
-        if left == 3 || right == 3 || left > 4 || right > 4 {
-            report_error_at(st, pos, "E0202", "operator `" ++ op ++ "` requires scalar operands")
-            return -1
-        }
-        if require_type(st, pos, left, right, "operator `" ++ op ++ "`") {
+        if is_numeric_type(left) || left == 16 || left == 2 || left == 1 {
             return 2
         }
-        return -1
-    }
-    let mut expected: i64 = 0
-    let mut result: i64 = 0
-    if left == 4 && (kind == 43 || kind == 45 || kind == 42 || kind == 47 || kind == 18 || kind == 19 || is_ordering(kind)) {
-        expected = 4
-        result = 4
-    }
-    if kind == 17 {
-        expected = 1
-        result = 1
-    } else if kind == 15 || kind == 16 {
-        expected = 2
-        result = 2
     } else if is_ordering(kind) {
-        result = 2
+        if is_numeric_type(left) || left == 16 {
+            return 2
+        }
+    } else if kind == 17 {
+        if left == 1 { return 1 }
+    } else if kind == 15 || kind == 16 {
+        if left == 2 { return 2 }
+    } else if is_integer_type(left) || (is_float_type(left) && kind != 37) {
+        return left
     }
-    if left != expected || right != expected {
-        report_error_at(st, pos, "E0202", "operator `" ++ op ++ "` requires " ++ type_name(st, expected) ++ " operands, found " ++ type_name(st, left) ++ " and " ++ type_name(st, right))
-        return -1
-    }
-    return result
+    report_error_at(st, pos, "E0202", "operator `" ++ op ++ "` does not support " ++ type_name(st, left) ++ " operands")
+    return -1
 }
 
 fn parse_binary(st: CompilerState, min_prec: i64) -> String {
