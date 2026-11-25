@@ -1,0 +1,110 @@
+//! std.net — Pure Keel TCP listener/stream & HTTP/1.1 framing over thin POSIX socket bindings
+
+package std.net
+
+pub extern "c" fn keel_tcp_listen_loopback(hint: i64) i64
+pub extern "c" fn keel_tcp_local_port(fd: i64) i64
+pub extern "c" fn keel_tcp_connect_loopback(port: i64) i64
+pub extern "c" fn keel_tcp_accept(listen_fd: i64) i64
+pub extern "c" fn keel_tcp_send_str(fd: i64, s: String) i64
+pub extern "c" fn keel_tcp_recv_str(fd: i64, max_bytes: i64) String
+pub extern "c" fn keel_tcp_close(fd: i64) void
+
+pub enum NetErr {
+    BindFailed,
+    ConnectFailed,
+    AcceptFailed,
+    IoFailed,
+    BadHttp,
+}
+
+pub struct TcpStream {
+    pub fd: i64,
+}
+
+impl TcpStream {
+    pub fn send(self, data: String) Result[i64, NetErr] {
+        let n = unsafe { keel_tcp_send_str(self.fd, data) }
+        if n < 0 {
+            return Err(NetErr.IoFailed)
+        }
+        return Ok(n)
+    }
+
+    pub fn recv_bounded(self, max_bytes: i64) String {
+        return unsafe { keel_tcp_recv_str(self.fd, max_bytes) }
+    }
+
+    pub fn close(mut self) void {
+        if self.fd >= 0 {
+            unsafe { keel_tcp_close(self.fd) }
+            self.fd = -1
+        }
+    }
+}
+
+pub struct TcpListener {
+    pub fd: i64,
+    pub port: i64,
+}
+
+impl TcpListener {
+    pub fn accept(self) Result[TcpStream, NetErr] {
+        let cfd = unsafe { keel_tcp_accept(self.fd) }
+        if cfd < 0 {
+            return Err(NetErr.AcceptFailed)
+        }
+        return Ok(TcpStream { fd: cfd })
+    }
+
+    pub fn close(mut self) void {
+        if self.fd >= 0 {
+            unsafe { keel_tcp_close(self.fd) }
+            self.fd = -1
+        }
+    }
+}
+
+pub fn tcp_listen_loopback() Result[TcpListener, NetErr] {
+    let fd = unsafe { keel_tcp_listen_loopback(0) }
+    if fd < 0 {
+        return Err(NetErr.BindFailed)
+    }
+    let port = unsafe { keel_tcp_local_port(fd) }
+    return Ok(TcpListener { fd: fd, port: port })
+}
+
+pub fn tcp_connect_loopback(port: i64) Result[TcpStream, NetErr] {
+    let fd = unsafe { keel_tcp_connect_loopback(port) }
+    if fd < 0 {
+        return Err(NetErr.ConnectFailed)
+    }
+    return Ok(TcpStream { fd: fd })
+}
+
+pub fn http_format_get(path: String, host: String) String {
+    let h = unsafe { keel_buf_new() }
+    unsafe {
+        keel_buf_push_str(h, "GET ")
+        keel_buf_push_str(h, path)
+        keel_buf_push_str(h, " HTTP/1.1\r\nHost: ")
+        keel_buf_push_str(h, host)
+        keel_buf_push_str(h, "\r\nConnection: close\r\n\r\n")
+    }
+    return unsafe { keel_buf_as_str(h) }
+}
+
+// Parses status code from `"HTTP/1.1 200 OK..."` in pure Keel
+pub fn http_parse_status(resp: String) Result[i64, NetErr] {
+    let n = unsafe { keel_str_byte_len(resp) }
+    if n < 12 {
+        return Err(NetErr.BadHttp)
+    }
+    let d0 = unsafe { keel_str_byte_at(resp, 9) } - 48
+    let d1 = unsafe { keel_str_byte_at(resp, 10) } - 48
+    let d2 = unsafe { keel_str_byte_at(resp, 11) } - 48
+    if d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9 {
+        return Err(NetErr.BadHttp)
+    }
+    return Ok(d0 * 100 + d1 * 10 + d2)
+}

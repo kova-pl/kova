@@ -503,3 +503,75 @@ void keel_conn_pool_release(keel_conn_pool_t* pool, int slot_idx, void (*destroy
 int64_t keel_ffi_offload_blocking(keel_blocking_fn_t fn, void* arg) {
     return fn ? fn(arg) : 0;
 }
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+/* Thin OS POSIX TCP socket primitives for pure-Keel std.net */
+int64_t keel_tcp_listen_loopback(int64_t port_out_hint) {
+    (void)port_out_hint;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(0);  // ephemeral free port
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 8) != 0) {
+        close(fd);
+        return -1;
+    }
+    return (int64_t)fd;
+}
+
+int64_t keel_tcp_local_port(int64_t fd) {
+    struct sockaddr_in addr;
+    socklen_t len = sizeof(addr);
+    if (getsockname((int)fd, (struct sockaddr*)&addr, &len) != 0) return -1;
+    return (int64_t)ntohs(addr.sin_port);
+}
+
+int64_t keel_tcp_connect_loopback(int64_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return (int64_t)fd;
+}
+
+int64_t keel_tcp_accept(int64_t listen_fd) {
+    int cfd = accept((int)listen_fd, NULL, NULL);
+    return (int64_t)cfd;
+}
+
+int64_t keel_tcp_send_str(int64_t fd, const char* s) {
+    if (fd < 0 || !s) return -1;
+    size_t len = strlen(s);
+    ssize_t n = send((int)fd, s, len, 0);
+    return (int64_t)n;
+}
+
+const char* keel_tcp_recv_str(int64_t fd, int64_t max_bytes) {
+    if (fd < 0 || max_bytes <= 0) return "";
+    if (max_bytes > 4096) max_bytes = 4096;
+    char* buf = (char*)malloc((size_t)max_bytes + 1);
+    if (!buf) return "";
+    ssize_t n = recv((int)fd, buf, (size_t)max_bytes, 0);
+    if (n <= 0) { buf[0] = '\0'; return buf; }
+    buf[n] = '\0';
+    return buf;
+}
+
+void keel_tcp_close(int64_t fd) {
+    if (fd >= 0) close((int)fd);
+}

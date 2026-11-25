@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include "keel/runtime/rt_types.h"
 
 #include <stdatomic.h>
@@ -565,4 +566,94 @@ void keel_fs_mem_free(int64_t handle) {
     if (!mfs) return;
     keel_memfs_destroy(mfs);
     free(mfs);
+}
+
+/* Minimal byte/string/buffer primitives for pure-Keel std.json / std.net / std.sql */
+int64_t keel_str_byte_len(const char* s) {
+    return s ? (int64_t)strlen(s) : 0;
+}
+
+int64_t keel_str_byte_at(const char* s, int64_t idx) {
+    if (!s || idx < 0) return -1;
+    size_t n = strlen(s);
+    if ((size_t)idx >= n) return -1;
+    return (int64_t)(uint8_t)s[idx];
+}
+
+const char* keel_str_slice_cstr(const char* s, int64_t start, int64_t end) {
+    if (!s || start < 0 || end < start) return "";
+    size_t n = strlen(s);
+    if ((size_t)start > n) start = (int64_t)n;
+    if ((size_t)end > n) end = (int64_t)n;
+    size_t len = (size_t)(end - start);
+    char* out = (char*)malloc(len + 1);
+    if (!out) return "";
+    if (len > 0) memcpy(out, s + start, len);
+    out[len] = '\0';
+    return out;
+}
+
+int64_t keel_str_eq_cstr(const char* a, const char* b) {
+    if (!a || !b) return (a == b) ? 1 : 0;
+    return strcmp(a, b) == 0 ? 1 : 0;
+}
+
+typedef struct {
+    char* data;
+    size_t len;
+    size_t cap;
+} keel_c_strbuf_t;
+
+int64_t keel_buf_new(void) {
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)calloc(1, sizeof(keel_c_strbuf_t));
+    if (b) {
+        b->cap = 64;
+        b->data = (char*)malloc(b->cap);
+        if (b->data) b->data[0] = '\0';
+    }
+    return (int64_t)(intptr_t)b;
+}
+
+static void keel_buf_ensure(keel_c_strbuf_t* b, size_t extra) {
+    if (b->len + extra + 1 <= b->cap) return;
+    size_t nc = b->cap * 2;
+    while (nc < b->len + extra + 1) nc *= 2;
+    char* nd = (char*)realloc(b->data, nc);
+    if (nd) { b->data = nd; b->cap = nc; }
+}
+
+void keel_buf_push_byte(int64_t h, int64_t ch) {
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    if (!b) return;
+    keel_buf_ensure(b, 1);
+    b->data[b->len++] = (char)(ch & 0xFF);
+    b->data[b->len] = '\0';
+}
+
+void keel_buf_push_str(int64_t h, const char* s) {
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    if (!b || !s) return;
+    size_t n = strlen(s);
+    keel_buf_ensure(b, n);
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+}
+
+void keel_buf_push_i64(int64_t h, int64_t v) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
+    if (n > 0) keel_buf_push_str(h, tmp);
+}
+
+const char* keel_buf_as_str(int64_t h) {
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    return (b && b->data) ? b->data : "";
+}
+
+void keel_buf_free(int64_t h) {
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    if (!b) return;
+    free(b->data);
+    free(b);
 }

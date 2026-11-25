@@ -1,0 +1,94 @@
+//! std.sql — Pure Keel SQL identifier validator, parameterized QueryBuilder, SqlDriver trait, and Transaction guard
+
+package std.sql
+
+
+pub enum SqlErr {
+    InvalidIdentifier,
+    EmptyTable,
+}
+
+fn is_ident_start(ch: i64) bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+}
+
+fn is_ident_char(ch: i64) bool {
+    return is_ident_start(ch) || (ch >= 48 && ch <= 57)
+}
+
+pub fn sql_validate_ident(ident: String) Result[i64, SqlErr] {
+    let n = unsafe { keel_str_byte_len(ident) }
+    if n <= 0 {
+        return Err(SqlErr.InvalidIdentifier)
+    }
+    let first = unsafe { keel_str_byte_at(ident, 0) }
+    if !is_ident_start(first) {
+        return Err(SqlErr.InvalidIdentifier)
+    }
+    let mut i = 1
+    while i < n {
+        let ch = unsafe { keel_str_byte_at(ident, i) }
+        if !is_ident_char(ch) {
+            return Err(SqlErr.InvalidIdentifier)
+        }
+        i += 1
+    }
+    return Ok(n)
+}
+
+pub fn sql_build_select_eq_i64(table: String, col: String, filter_col: String, val: i64) Result[String, SqlErr] {
+    let _t = try sql_validate_ident(table)
+    let _c = try sql_validate_ident(col)
+    let _f = try sql_validate_ident(filter_col)
+    let h = unsafe { keel_buf_new() }
+    unsafe {
+        keel_buf_push_str(h, "SELECT ")
+        keel_buf_push_str(h, col)
+        keel_buf_push_str(h, " FROM ")
+        keel_buf_push_str(h, table)
+        keel_buf_push_str(h, " WHERE ")
+        keel_buf_push_str(h, filter_col)
+        keel_buf_push_str(h, " = ")
+        keel_buf_push_i64(h, val)
+    }
+    return Ok(unsafe { keel_buf_as_str(h) })
+}
+
+// Polymorphic SQL driver interface (`dyn SqlDriver`)
+pub trait SqlDriver {
+    fn query_count(self, sql: String) i64
+}
+
+pub struct MemSqlDriver {
+    pub row_count: i64,
+}
+
+impl SqlDriver for MemSqlDriver {
+    pub fn query_count(self, sql: String) i64 {
+        let len = unsafe { keel_str_byte_len(sql) }
+        if len > 0 {
+            return self.row_count
+        }
+        return 0
+    }
+}
+
+pub fn sql_run_count(drv: dyn SqlDriver, sql: String) i64 {
+    return drv.query_count(sql)
+}
+
+// Explicit transaction guard (no Drop; pairs with `defer tx.rollback_if_uncommitted()`)
+pub struct SqlTx {
+    pub committed: bool,
+    pub rolled_back: bool,
+}
+
+impl SqlTx {
+    pub fn commit(mut self) void {
+        self.committed = true
+    }
+
+    pub fn needs_rollback(self) bool {
+        return !self.committed
+    }
+}

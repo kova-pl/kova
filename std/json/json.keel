@@ -1,0 +1,208 @@
+//! std.json — Pure Keel JSON lexer, recursive-descent parser, and builder
+
+package std.json
+
+pub extern "c" fn keel_str_byte_len(s: String) i64
+pub extern "c" fn keel_str_byte_at(s: String, idx: i64) i64
+pub extern "c" fn keel_str_slice_cstr(s: String, start: i64, end: i64) String
+pub extern "c" fn keel_str_eq_cstr(a: String, b: String) i64
+pub extern "c" fn keel_buf_new() i64
+pub extern "c" fn keel_buf_push_byte(h: i64, ch: i64) void
+pub extern "c" fn keel_buf_push_str(h: i64, s: String) void
+pub extern "c" fn keel_buf_push_i64(h: i64, v: i64) void
+pub extern "c" fn keel_buf_as_str(h: i64) String
+pub extern "c" fn keel_buf_free(h: i64) void
+
+pub enum JsonErr {
+    UnexpectedEof,
+    UnexpectedChar,
+    InvalidNumber,
+    UnterminatedString,
+}
+
+pub enum JsonVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Str(String),
+}
+
+fn is_ws(ch: i64) bool {
+    return ch == 32 || ch == 9 || ch == 10 || ch == 13
+}
+
+fn is_digit(ch: i64) bool {
+    return ch >= 48 && ch <= 57
+}
+
+pub fn json_skip_ws(input: String, mut pos: i64) i64 {
+    let n = unsafe { keel_str_byte_len(input) }
+    while pos < n {
+        let ch = unsafe { keel_str_byte_at(input, pos) }
+        if !is_ws(ch) {
+            return pos
+        }
+        pos += 1
+    }
+    return pos
+}
+
+pub fn json_parse_int(input: String, start: i64) Result[i64, JsonErr] {
+    let n = unsafe { keel_str_byte_len(input) }
+    let mut pos = json_skip_ws(input, start)
+    if pos >= n {
+        return Err(JsonErr.UnexpectedEof)
+    }
+    let mut sign = 1
+    let first = unsafe { keel_str_byte_at(input, pos) }
+    if first == 45 {
+        sign = -1
+        pos += 1
+    }
+    if pos >= n {
+        return Err(JsonErr.InvalidNumber)
+    }
+    let d0 = unsafe { keel_str_byte_at(input, pos) }
+    if !is_digit(d0) {
+        return Err(JsonErr.InvalidNumber)
+    }
+    let mut acc = 0
+    while pos < n {
+        let ch = unsafe { keel_str_byte_at(input, pos) }
+        if !is_digit(ch) {
+            break
+        }
+        acc = acc * 10 + (ch - 48)
+        pos += 1
+    }
+    return Ok(acc * sign)
+}
+
+pub fn json_parse_string(input: String, start: i64) Result[String, JsonErr] {
+    let n = unsafe { keel_str_byte_len(input) }
+    let mut pos = json_skip_ws(input, start)
+    if pos >= n {
+        return Err(JsonErr.UnexpectedEof)
+    }
+    let q = unsafe { keel_str_byte_at(input, pos) }
+    if q != 34 {
+        return Err(JsonErr.UnexpectedChar)
+    }
+    pos += 1
+    let content_start = pos
+    while pos < n {
+        let ch = unsafe { keel_str_byte_at(input, pos) }
+        if ch == 34 {
+            let s = unsafe { keel_str_slice_cstr(input, content_start, pos) }
+            return Ok(s)
+        }
+        pos += 1
+    }
+    return Err(JsonErr.UnterminatedString)
+}
+
+pub fn json_parse_value(input: String) Result[JsonVal, JsonErr] {
+    let n = unsafe { keel_str_byte_len(input) }
+    let pos = json_skip_ws(input, 0)
+    if pos >= n {
+        return Err(JsonErr.UnexpectedEof)
+    }
+    let ch = unsafe { keel_str_byte_at(input, pos) }
+    if ch == 34 {
+        let s = try json_parse_string(input, pos)
+        return Ok(JsonVal.Str(s))
+    }
+    if ch == 45 || is_digit(ch) {
+        let v = try json_parse_int(input, pos)
+        return Ok(JsonVal.Int(v))
+    }
+    if ch == 116 {
+        let tok = unsafe { keel_str_slice_cstr(input, pos, pos + 4) }
+        if unsafe { keel_str_eq_cstr(tok, "true") } == 1 {
+            return Ok(JsonVal.Bool(true))
+        }
+        return Err(JsonErr.UnexpectedChar)
+    }
+    if ch == 102 {
+        let tok = unsafe { keel_str_slice_cstr(input, pos, pos + 5) }
+        if unsafe { keel_str_eq_cstr(tok, "false") } == 1 {
+            return Ok(JsonVal.Bool(false))
+        }
+        return Err(JsonErr.UnexpectedChar)
+    }
+    if ch == 110 {
+        let tok = unsafe { keel_str_slice_cstr(input, pos, pos + 4) }
+        if unsafe { keel_str_eq_cstr(tok, "null") } == 1 {
+            return Ok(JsonVal.Null)
+        }
+        return Err(JsonErr.UnexpectedChar)
+    }
+    return Err(JsonErr.UnexpectedChar)
+}
+
+pub struct JsonBuilder {
+    buf: i64,
+    field_count: i64,
+}
+
+impl JsonBuilder {
+    pub fn begin(mut self) void {
+        let _noop = 0
+    }
+
+    pub fn field_str(mut self, key: String, val: String) void {
+        if unsafe { keel_str_byte_len(keel_buf_as_str(self.buf)) } > 1 {
+            unsafe {
+                keel_buf_push_str(self.buf, ",")
+                let _d = 0
+            }
+        }
+        unsafe {
+            keel_buf_push_byte(self.buf, 34)
+            keel_buf_push_str(self.buf, key)
+            keel_buf_push_str(self.buf, "\":\"")
+            keel_buf_push_str(self.buf, val)
+            keel_buf_push_byte(self.buf, 34)
+        }
+        self.field_count += 1
+    }
+
+    pub fn field_i64(mut self, key: String, val: i64) void {
+        if unsafe { keel_str_byte_len(keel_buf_as_str(self.buf)) } > 1 {
+            unsafe {
+                keel_buf_push_str(self.buf, ",")
+                let _d = 0
+            }
+        }
+        unsafe {
+            keel_buf_push_byte(self.buf, 34)
+            keel_buf_push_str(self.buf, key)
+            keel_buf_push_str(self.buf, "\":")
+            keel_buf_push_i64(self.buf, val)
+        }
+        self.field_count += 1
+    }
+
+    pub fn finish(mut self) String {
+        unsafe {
+            keel_buf_push_byte(self.buf, 125)
+            return keel_buf_as_str(self.buf)
+        }
+    }
+
+    pub fn close(mut self) void {
+        if self.buf != 0 {
+            unsafe { keel_buf_free(self.buf) }
+            self.buf = 0
+        }
+    }
+}
+
+pub fn json_builder_new() JsonBuilder {
+    let h = unsafe { keel_buf_new() }
+    let _init = unsafe {
+        keel_buf_push_str(h, "{")
+        1
+    }
+    return JsonBuilder { buf: h, field_count: 0 }
+}
