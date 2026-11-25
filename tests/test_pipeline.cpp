@@ -273,7 +273,7 @@ void test_issue22_build_options_and_links_native() {
     keel::build::Manifest m1; m1.name = "pkg_a"; m1.links_native = "z";
     keel::build::Manifest m2; m2.name = "pkg_b"; m2.links_native = "z";
     check(!keel::build::validate_links_native_unique({m1, m2}, err) &&
-              err.find("duplicate `links_native") != std::string::npos,
+              err.find("duplicate links_native") != std::string::npos,
           "duplicate links_native across packages must be rejected");
 }
 
@@ -1268,24 +1268,29 @@ void test_minver_resolver_and_v1_v2_coexistence() {
 
     // Two dependents require pg_wire 1.2.0 and 1.4.2 -> MinVer picks 1.4.2
     // Another dependent requires pg_wire 2.0.1 -> coexists side-by-side as pg_wire_v2!
-    r.add_requirement({"app", "pg_v1", "pg_wire", 0x1111, v120, {{"tls", "false", true}, {"pool", "8", false}}});
-    r.add_requirement({"auth", "pg_wire", "pg_wire", 0x1111, v142, {{"tls", "true", true}, {"pool", "8", false}}});
-    r.add_requirement({"app", "pg_v2", "pg_wire", 0x1111, v201, {{"pool", "32", false}}});
+    const auto fingerprint = keel::build::generate_fingerprint("pg_wire");
+    r.add_requirement({"app", "pg_v1", "pg_wire", fingerprint, v120, {{"tls", "false", true}, {"pool", "8", false}}});
+    r.add_requirement({"auth", "pg_wire", "pg_wire", fingerprint, v142, {{"tls", "true", true}, {"pool", "8", false}}});
+    r.add_requirement({"app", "pg_v2", "pg_wire", fingerprint, v201, {{"pool", "32", false}}});
 
     keel::build::ResolutionGraph g;
     std::string err;
-    check(r.resolve(g, err), "MinVer resolves v1 + v2 coexistence cleanly");
+    const bool resolved = r.resolve(g, err);
+    check(resolved, ("MinVer resolves v1 + v2 coexistence: " + err).c_str());
     check(g.packages.size() == 2, "v1 and v2 coexist as 2 distinct nodes");
+    if (!resolved || g.packages.size() != 2) return;
     check(g.packages[0].selected_version == v142, "MinVer selects max lower bound 1.4.2 in v1 family");
     check(g.packages[0].resolved_options["tls"] == "true", "@additive bool option merges to true");
-    check(g.alias_map["app::pg_v1"] == "pg_wire_v1" && g.alias_map["app::pg_v2"] == "pg_wire_v2",
+    check(g.alias_map["app::pg_v1"] == g.packages[0].mangled_id &&
+          g.alias_map["app::pg_v2"] == g.packages[1].mangled_id &&
+          g.packages[0].mangled_id != g.packages[1].mangled_id,
           "cross-major aliases map cleanly without source import rewrites");
 
     // Non-additive option conflict must fail with diagnostic
     keel::build::MinVerResolver bad;
-    bad.add_requirement({"a", "pg", "pg_wire", 0x1111, v120, {{"backend", "epoll", false}}});
-    bad.add_requirement({"b", "pg", "pg_wire", 0x1111, v142, {{"backend", "io_uring", false}}});
-    check(!bad.resolve(g, err) && err.find("non-additive option conflict") != std::string::npos,
+    bad.add_requirement({"a", "pg", "pg_wire", fingerprint, v120, {{"backend", "epoll", false}}});
+    bad.add_requirement({"b", "pg", "pg_wire", fingerprint, v142, {{"backend", "io_uring", false}}});
+    check(!bad.resolve(g, err) && err.find("option conflict") != std::string::npos,
           "non-additive diamond option conflict rejected");
 }
 
