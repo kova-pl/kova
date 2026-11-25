@@ -180,16 +180,6 @@ pub struct DnsARecord {
     pub address: String,
 }
 
-struct DnsQuestionNode {
-    value: DnsQuestion,
-    next: []mut DnsQuestionNode,
-}
-
-struct DnsAnswerNode {
-    value: DnsARecord,
-    next: []mut DnsAnswerNode,
-}
-
 pub struct DnsResponse {
     pub id: i64,
     pub flags: i64,
@@ -199,31 +189,52 @@ pub struct DnsResponse {
     pub authority_count: i64,
     pub additional_count: i64,
     pub ipv4_count: i64,
-    questions: []mut DnsQuestionNode,
-    answers: []mut DnsAnswerNode,
+    packet: ByteString,
+    answers_start: i64,
 }
 
 impl DnsResponse {
+    // Access records in wire order. Retaining the validated packet avoids
+    // allocating a managed node for every record in an untrusted response.
     pub fn question(self, index: i64) -> Option[DnsQuestion] {
         if index < 0 || index >= self.question_count { return None }
-        let mut node = self.questions
+        let mut pos = 12
         let mut i = 0
-        while i < index {
-            node = node[0].next
+        while i <= index {
+            let name = dns_read_name(self.packet, pos, self.packet.len(), i == index) catch |_| { return None }
+            pos = name.next
+            if i == index {
+                return Some(DnsQuestion { name: name.text, qtype: dns_u16(self.packet, pos),
+                    qclass: dns_u16(self.packet, pos + 2) })
+            }
+            pos += 4
             i += 1
         }
-        return Some(node[0].value)
+        return None
     }
 
     pub fn answer(self, index: i64) -> Option[DnsARecord] {
         if index < 0 || index >= self.ipv4_count { return None }
-        let mut node = self.answers
+        let mut pos = self.answers_start
         let mut i = 0
-        while i < index {
-            node = node[0].next
+        let mut ipv4 = 0
+        while i < self.answer_count {
+            let name_start = pos
+            let name = dns_read_name(self.packet, pos, self.packet.len(), false) catch |_| { return None }
+            pos = name.next
+            let length = dns_u16(self.packet, pos + 8)
+            if dns_u16(self.packet, pos) == 1 && dns_u16(self.packet, pos + 2) == 1 {
+                if ipv4 == index {
+                    let owner = dns_read_name(self.packet, name_start, self.packet.len(), true) catch |_| { return None }
+                    let ttl = dns_u16(self.packet, pos + 4) * 65536 + dns_u16(self.packet, pos + 6)
+                    return Some(DnsARecord { name: owner.text, ttl: ttl, address: dns_ipv4_text(self.packet, pos + 10) })
+                }
+                ipv4 += 1
+            }
+            pos += 10 + length
             i += 1
         }
-        return Some(node[0].value)
+        return None
     }
 }
 
@@ -249,7 +260,12 @@ fn dns_display_byte(ch: i64) -> String {
     return "\\" ++ fmt_i64(ch / 100) ++ fmt_i64((ch / 10) % 10) ++ fmt_i64(ch % 10)
 }
 
-fn dns_read_name(packet: ByteString, start: i64, size: i64) -> Result[DnsName, NetErr] {
+fn dns_ipv4_text(packet: ByteString, start: i64) -> String {
+    return fmt_i64(dns_octet(packet, start)) ++ "." ++ fmt_i64(dns_octet(packet, start + 1)) ++
+        "." ++ fmt_i64(dns_octet(packet, start + 2)) ++ "." ++ fmt_i64(dns_octet(packet, start + 3))
+}
+
+fn dns_read_name(packet: ByteString, start: i64, size: i64, render: bool) -> Result[DnsName, NetErr] {
     let mut pos = start
     let mut limit = size
     let mut segment_start = start
@@ -278,14 +294,17 @@ fn dns_read_name(packet: ByteString, start: i64, size: i64) -> Result[DnsName, N
             if count > 63 || pos + count >= limit || wire_size + count + 1 > 255 {
                 return Err(NetErr.BadDns)
             }
-            if wire_size > 1 { text = text ++ "." }
-            wire_size += count + 1
-            pos += 1
-            let end = pos + count
-            while pos < end {
-                text = text ++ dns_display_byte(dns_octet(packet, pos))
+            let end = pos + 1 + count
+            if render {
+                if wire_size > 1 { text = text ++ "." }
                 pos += 1
+                while pos < end {
+                    text = text ++ dns_display_byte(dns_octet(packet, pos))
+                    pos += 1
+                }
             }
+            pos = end
+            wire_size += count + 1
         }
     }
     return Err(NetErr.BadDns)
@@ -308,47 +327,31 @@ pub fn dns_decode_response_bytes(packet: ByteString) -> Result[DnsResponse, NetE
     let ar = dns_u16(packet, 10)
     if qd * 5 + (an + ns + ar) * 11 > size - 12 { return Err(NetErr.BadDns) }
 
-    let mut questions: []mut DnsQuestionNode = []
-    let mut last_question: []mut DnsQuestionNode = []
     let mut pos = 12
     let mut i = 0
     while i < qd {
-        let name = try dns_read_name(packet, pos, size)
+        let name = try dns_read_name(packet, pos, size, false)
         pos = name.next
         if size - pos < 4 { return Err(NetErr.BadDns) }
-        let value = DnsQuestion { name: name.text, qtype: dns_u16(packet, pos), qclass: dns_u16(packet, pos + 2) }
-        let entry: []mut DnsQuestionNode = [DnsQuestionNode { value: value, next: [] }]
-        if last_question.len == 0 { questions = entry } else { last_question[0].next = entry }
-        last_question = entry
         pos += 4
         i += 1
     }
 
-    let mut answers: []mut DnsAnswerNode = []
-    let mut last_answer: []mut DnsAnswerNode = []
+    let answers_start = pos
     let mut ipv4_count = 0
     i = 0
     while i < an + ns + ar {
-        let name = try dns_read_name(packet, pos, size)
+        let name = try dns_read_name(packet, pos, size, false)
         pos = name.next
         if size - pos < 10 { return Err(NetErr.BadDns) }
         let kind = dns_u16(packet, pos)
-        let class = dns_u16(packet, pos + 2)
-        let ttl = dns_u16(packet, pos + 4) * 65536 + dns_u16(packet, pos + 6)
+        let rrclass = dns_u16(packet, pos + 2)
         let length = dns_u16(packet, pos + 8)
         pos += 10
         if length > size - pos { return Err(NetErr.BadDns) }
-        if kind == 1 && class == 1 {
+        if kind == 1 && rrclass == 1 {
             if length != 4 { return Err(NetErr.BadDns) }
-            if i < an {
-                let address = fmt_i64(dns_octet(packet, pos)) ++ "." ++ fmt_i64(dns_octet(packet, pos + 1)) ++
-                    "." ++ fmt_i64(dns_octet(packet, pos + 2)) ++ "." ++ fmt_i64(dns_octet(packet, pos + 3))
-                let value = DnsARecord { name: name.text, ttl: ttl, address: address }
-                let entry: []mut DnsAnswerNode = [DnsAnswerNode { value: value, next: [] }]
-                if last_answer.len == 0 { answers = entry } else { last_answer[0].next = entry }
-                last_answer = entry
-                ipv4_count += 1
-            }
+            if i < an { ipv4_count += 1 }
         }
         pos += length
         i += 1
@@ -357,7 +360,7 @@ pub fn dns_decode_response_bytes(packet: ByteString) -> Result[DnsResponse, NetE
     return Ok(DnsResponse {
         id: dns_u16(packet, 0), flags: flags, rcode: flags & 15,
         question_count: qd, answer_count: an, authority_count: ns, additional_count: ar,
-        ipv4_count: ipv4_count, questions: questions, answers: answers,
+        ipv4_count: ipv4_count, packet: packet, answers_start: answers_start,
     })
 }
 
