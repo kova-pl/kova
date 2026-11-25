@@ -1,0 +1,367 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+import scalar_literals
+import comptime_vm
+
+fn allowed_const_scalar(ty: i64) -> bool {
+    return ty == 2 || ty == 16 || (is_integer_type(ty) && ty <= 14)
+}
+
+fn const_parameter_type(st: CompilerState, pos: i64) -> i64 {
+    if pos <= 0 || !str_eq(token_text(st, pos - 1), "const") { return -1 }
+    return scalar_type(token_text(st, pos + 2))
+}
+
+fn canonical_const_argument(st: CompilerState, pos: i64, scalar: i64, bits: i64) -> i64 {
+    let values: i64 = ivec_new()
+    let _scalar: i64 = ivec_push(values, scalar)
+    let _bits: i64 = ivec_push(values, bits)
+    return intern_type(st, pos, 19, values)
+}
+
+fn active_const_argument(st: CompilerState, name: String) -> i64 {
+    let params: i64 = read_state_cell(st.active_type_params)
+    let param: i64 = type_parameter_index(st, params, name)
+    if param < 0 || const_parameter_type(st, ivec_get(params, param)) < 0 { return -1 }
+    return ivec_get(read_state_cell(st.active_type_args), param)
+}
+
+fn const_decimal_bits(text: String) -> i64 {
+    let mut value: u64 = 0
+    let mut i: i64 = 0
+    while i < str_len(text) {
+        value = value * 10 + ((str_at(text, i) - 48) as u64)
+        i += 1
+    }
+    return value as i64
+}
+
+fn const_raw_literal(st: CompilerState, pos: i64, scalar: i64) -> i64 {
+    let kind: i64 = ivec_get(st.tok_kinds, pos)
+    let text: String = token_text(st, pos)
+    if kind == 2 && is_integer_type(scalar) {
+        let errors: i64 = error_count(st)
+        let digits: String = checked_integer_literal_text(st, pos, scalar, false, "E0873")
+        if error_count(st) == errors {
+            return canonical_const_argument(st, pos, scalar, const_decimal_bits(digits))
+        }
+        return -1
+    }
+    if kind == 5 && scalar == 16 {
+        return canonical_const_argument(st, pos, scalar, const_decimal_bits(text))
+    }
+    if scalar == 2 && (str_eq(text, "true") || str_eq(text, "false")) {
+        let mut bits: i64 = 0
+        if str_eq(text, "true") { bits = 1 }
+        return canonical_const_argument(st, pos, scalar, bits)
+    }
+    return -1
+}
+
+fn const_operand_matches(declared: i64, actual: i64, array: bool) -> bool {
+    if array { return is_integer_type(actual) && allowed_const_scalar(actual) }
+    return declared == actual
+}
+
+// A fixed-array length can name an integer const of any supported width.
+// Generic arguments must retain the exact declared scalar identity.
+fn checked_const_argument(st: CompilerState, pos: i64, value: i64, scalar: i64, array: bool) -> i64 {
+    if value < 0 { return value }
+    let actual: i64 = type_component(st, value, 0)
+    let bits: i64 = type_component(st, value, 1)
+    if !const_operand_matches(scalar, actual, array) {
+        report_error_at(st, pos, "E0872", "const operand has an incompatible scalar type")
+        return -1
+    }
+    if (bits < 0 && !is_unsigned_type(actual)) || (array && (bits < 0 || bits > 2147483647)) {
+        report_error_at(st, pos, "E0873", "const operand or array length is negative or out of range")
+        return -1
+    }
+    return value
+}
+
+fn forward_const_literal(st: CompilerState, name: String, scalar: i64, array: bool) -> i64 {
+    let mut module: i64 = 0
+    while module < ivec_len(st.module_starts) {
+        let mut i: i64 = ivec_get(st.module_starts, module)
+        let mut depth: i64 = 0
+        while ivec_get(st.tok_kinds, i) != 0 {
+            let kind: i64 = ivec_get(st.tok_kinds, i)
+            if depth == 0 && str_eq(token_text(st, i), "const") && str_eq(token_text(st, i + 1), name) &&
+                ivec_get(st.tok_kinds, i + 2) == 58 && ivec_get(st.tok_kinds, i + 4) == 61 {
+                let actual: i64 = scalar_type(token_text(st, i + 3))
+                let end_kind: i64 = ivec_get(st.tok_kinds, i + 6)
+                if const_operand_matches(scalar, actual, array) &&
+                    (end_kind == 59 || end_kind == 0 || token_line(st, i + 6) > token_line(st, i + 5)) {
+                    return const_raw_literal(st, i + 5, actual)
+                }
+            }
+            if kind == 91 || kind == 40 || kind == 123 { depth += 1 }
+            if kind == 93 || kind == 41 || kind == 125 { depth -= 1 }
+            i += 1
+        }
+        module += 1
+    }
+    return -1
+}
+
+fn const_operand_named(st: CompilerState, pos: i64, name: String, scalar: i64, array: bool) -> i64 {
+    let parameters: i64 = read_state_cell(st.active_type_params)
+    let parameter: i64 = type_parameter_index(st, parameters, name)
+    if parameter >= 0 {
+        let declared: i64 = const_parameter_type(st, ivec_get(parameters, parameter))
+        if !const_operand_matches(scalar, declared, array) {
+            report_error_at(st, pos, "E0872", "const operand has an incompatible scalar type")
+            return -1
+        }
+        return ivec_get(read_state_cell(st.active_type_args), parameter)
+    }
+    if lookup_var(st, name) >= 0 {
+        report_error_at(st, pos, "E0872", "const operand cannot use a local value")
+        return -1
+    }
+    let entry: i64 = comptime_constant_named(st, name)
+    if entry == 0 {
+        let before: i64 = error_count(st)
+        let forward: i64 = forward_const_literal(st, name, scalar, array)
+        if forward < 0 && before == error_count(st) {
+            report_error_at(st, pos, "E0872", "const operand must name a compile-time scalar constant")
+        }
+        return forward
+    }
+    check_decl_access(st, pos, ivec_get(entry, 0), ivec_get(entry, 6), "constant", "read")
+    let declared: i64 = ivec_get(entry, 3)
+    if declared >= 0 && !const_operand_matches(scalar, declared, array) {
+        report_error_at(st, pos, "E0872", "const operand has an incompatible scalar type")
+        return -1
+    }
+    let value: ComptimeValue = comptime_constant(comptime_vm(st), entry, pos, 0)
+    return canonical_const_argument(st, pos, value.ty, value.bits)
+}
+
+fn skip_const_operand(st: CompilerState) {
+    let mut depth: i64 = 0
+    while peek_kind(st) != 0 {
+        let kind: i64 = peek_kind(st)
+        if depth == 0 && (kind == 44 || kind == 93) { return }
+        if kind == 40 || kind == 123 || kind == 91 { depth += 1 }
+        if kind == 41 || kind == 125 || kind == 93 { depth -= 1 }
+        advance(st)
+    }
+}
+
+fn parse_const_argument(st: CompilerState, scalar: i64, array: bool) -> i64 {
+    let pos: i64 = cur_pos(st)
+    let kind: i64 = peek_kind(st)
+    let name: String = peek_text(st)
+    let negative: bool = kind == 45 && peek_kind_at(st, 1) == 2
+    if negative {
+        advance(st)
+        advance(st)
+    } else if kind == 1 || kind == 2 || kind == 4 || kind == 3 || kind == 5 {
+        advance(st)
+    }
+    if peek_kind(st) != 44 && peek_kind(st) != 93 {
+        report_error_at(st, pos, "E0871", "const operand requires a scalar literal or const name")
+        skip_const_operand(st)
+        return -1
+    }
+    if negative {
+        report_error_at(st, pos, "E0873", "const operands cannot be negative")
+        return -1
+    }
+    let before: i64 = error_count(st)
+    let mut value: i64 = const_raw_literal(st, pos, scalar)
+    if value < 0 && before == error_count(st) {
+        if kind == 1 && !str_eq(name, "true") && !str_eq(name, "false") {
+            value = const_operand_named(st, pos, name, scalar, array)
+        } else {
+            report_error_at(st, pos, "E0872", "const operand has an incompatible scalar type")
+        }
+    }
+    return checked_const_argument(st, pos, value, scalar, array)
+}
+
+fn named_generic_parameters(st: CompilerState, name: String) -> i64 {
+    let function: i64 = lookup_function_template(st, name)
+    if function != 0 { return ivec_get(function, 1) }
+    let alias: i64 = lookup_type_alias(st, name)
+    if alias != 0 { return ivec_get(alias, 1) }
+    return ivec_get(lookup_aggregate_template(st, name), 2)
+}
+
+fn bracket_binding(st: CompilerState, pos: i64, name: String, binding: i64) -> i64 {
+    if binding < 0 || peek_kind(st) != 91 { return binding }
+    let template: i64 = lookup_function_template(st, name)
+    if template == 0 || ivec_len(ivec_get(template, 1)) != 1 || peek_kind_at(st, 2) != 93 ||
+        peek_kind_at(st, 3) != 40 { return binding }
+    let parameter: i64 = ivec_get(ivec_get(template, 1), 0)
+    let scalar: i64 = const_parameter_type(st, parameter)
+    let arg: String = token_text(st, cur_pos(st) + 1)
+    let kind: i64 = peek_kind_at(st, 1)
+    let constant: i64 = comptime_constant_named(st, arg)
+    let operand: i64 = lookup_var(st, arg)
+    let specialized: bool = (kind == 2 && is_integer_type(scalar)) ||
+        (kind == 5 && scalar == 16) || (kind == 1 && operand < 0 &&
+        ((constant != 0 && ivec_get(constant, 3) == scalar) || active_const_argument(st, arg) >= 0 ||
+        (scalar == 2 && (str_eq(arg, "true") || str_eq(arg, "false")))))
+    if !specialized { return binding }
+    let ty: i64 = var_type(st, binding)
+    let collection: i64 = aggregate_kind(st, ty)
+    let indexed: bool = (collection == 18 || collection == 20) &&
+        callable_type(st, type_component(st, ty, 0)) &&
+        (kind == 2 || (constant != 0 && ivec_get(constant, 3) == 0))
+    if indexed {
+        report_error_at(st, pos, "E0875", "bracket suffix can specialize a generic function or index a callable value")
+        return binding
+    }
+    return -1
+}
+
+fn default_generic_arguments(st: CompilerState, pos: i64, params: i64, args: i64) {
+    let mut i: i64 = 0
+    while i < ivec_len(args) {
+        if ivec_get(args, i) < 0 && const_parameter_type(st, ivec_get(params, i)) >= 0 {
+            report_error_at(st, pos, "E0872", "cannot infer const parameter `" ++ token_text(st, ivec_get(params, i)) ++ "`")
+        }
+        i += 1
+    }
+    default_type_arguments(args)
+}
+
+fn infer_const_argument(st: CompilerState, parameters: i64, args: i64, arg: i64, length: bool) {
+    let mut pos: i64 = read_state_cell(st.const_deduction_pos)
+    if pos < 0 { pos = cur_pos(st) }
+    let parameter: i64 = type_parameter_index(st, parameters, peek_text(st))
+    if parameter >= 0 && arg >= 0 {
+        let scalar: i64 = const_parameter_type(st, ivec_get(parameters, parameter))
+        if scalar >= 0 {
+            let mut value: i64 = arg
+            if length {
+                let bits: i64 = arg
+                if !is_integer_type(scalar) || (bits as u64) > integer_magnitude_limit(scalar, false) {
+                    report_error_at(st, pos, "E0873", "deduced array length exceeds const parameter range")
+                    return
+                }
+                value = canonical_const_argument(st, pos, scalar, bits)
+            }
+            let old: i64 = ivec_get(args, parameter)
+            if old < 0 {
+                ivec_set(args, parameter, value)
+            } else if old != value {
+                report_error_at(st, pos, "E0874", "conflicting deductions for const parameter `" ++ peek_text(st) ++ "`")
+            }
+        }
+    }
+}
+
+fn fixed_array_name(st: CompilerState, ty: i64) -> String {
+    let name: i64 = buf_new()
+    buf_push_str(name, "$array.")
+    mangle_type(st, name, ty)
+    return buf_as_str(name)
+}
+
+// Use a balanced aggregate tree so even large array types have a compact KIR
+// declaration. All leaves have the same alignment and retain array stride.
+fn fixed_array_type(st: CompilerState, pos: i64, count: i64, element: i64) -> i64 {
+    if element < 0 { return -1 }
+    if element == 3 {
+        report_error_at(st, pos, "E0202", "an array cannot contain void")
+        return -1
+    }
+    let mut ty: i64 = first_aggregate_type()
+    while ty < first_aggregate_type() + ivec_len(aggregate_table(st)) {
+        if aggregate_kind(st, ty) == 20 && type_component(st, ty, 0) == element && type_component(st, ty, 1) == count {
+            return ty
+        }
+        ty += 1
+    }
+    let types: i64 = ivec_new()
+    let _element: i64 = ivec_push(types, element)
+    let _count: i64 = ivec_push(types, count)
+    let mut fields: String = ""
+    if count > 1 {
+        let left: i64 = fixed_array_type(st, pos, count / 2, element)
+        let right: i64 = fixed_array_type(st, pos, count - count / 2, element)
+        let _left: i64 = ivec_push(types, left)
+        let _right: i64 = ivec_push(types, right)
+        fields = " left:" ++ ty_to_kir(st, left) ++ " right:" ++ ty_to_kir(st, right)
+    } else if count == 1 {
+        fields = " value:" ++ ty_to_kir(st, element)
+    }
+    ty = intern_type(st, pos, 20, types)
+    let _decl: i64 = svec_push(st.closure_structs, "STRUCT " ++ fixed_array_name(st, ty) ++ fields)
+    return ty
+}
+
+fn fixed_array_literal(st: CompilerState, ty: i64, values: i64, start: i64) -> String {
+    let count: i64 = type_component(st, ty, 1)
+    let base: String = "(struct " ++ fixed_array_name(st, ty)
+    if count == 1 { return base ++ " value=" ++ svec_get(values, start) ++ ")" }
+    if count == 0 { return base ++ ")" }
+    return base ++ " left=" ++ fixed_array_literal(st, type_component(st, ty, 2), values, start) ++
+        " right=" ++ fixed_array_literal(st, type_component(st, ty, 3), values, start + count / 2) ++ ")"
+}
+
+fn fixed_array_place(st: CompilerState, ty: i64, base: String, index: i64) -> String {
+    let count: i64 = type_component(st, ty, 1)
+    if count == 1 { return "(field " ++ base ++ " value 0)" }
+    if index < count / 2 {
+        return fixed_array_place(st, type_component(st, ty, 2), "(field " ++ base ++ " left 0)", index)
+    }
+    return fixed_array_place(st, type_component(st, ty, 3), "(field " ++ base ++ " right 1)", index - count / 2)
+}
+
+fn fixed_array_get(st: CompilerState, ty: i64, value: String, index: String) -> String {
+    if !contains_number(st.array_accessors, ty) {
+        let _require: i64 = ivec_push(st.array_accessors, ty)
+    }
+    return "(call " ++ fixed_array_name(st, ty) ++ ".get " ++ value ++ " " ++ index ++ ")"
+}
+
+fn fixed_array_index(st: CompilerState, pos: i64, ty: i64, base: String, index: String) -> String {
+    if str_starts_with(index, "(scalar i64 ") || str_starts_with(index, "(int ") {
+        let mut first: i64 = 12
+        if str_starts_with(index, "(int ") { first = 5 }
+        let digits: String = str_slice(index, first, str_len(index) - 1)
+        if !str_starts_with(digits, "-") {
+            let offset: i64 = const_decimal_bits(digits)
+            if offset < type_component(st, ty, 1) {
+                return fixed_array_place(st, ty, base, offset)
+            }
+        }
+        report_error_at(st, pos, "E0202", "fixed array index is out of bounds")
+        return "(void)"
+    }
+    return fixed_array_get(st, ty, base, index)
+}
+
+fn emit_fixed_array_accessors(st: CompilerState) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.array_accessors) {
+        let ty: i64 = ivec_get(st.array_accessors, i)
+        let result: String = ty_to_kir(st, type_component(st, ty, 0))
+        let count: i64 = type_component(st, ty, 1)
+        let name: String = fixed_array_name(st, ty)
+        emit_line(st, "FN " ++ name ++ ".get " ++ result ++ " array:" ++ ty_to_kir(st, ty) ++ " index:i64")
+        let index: String = "(var index)"
+        if count > 1 {
+            let middle: String = "(int " ++ i64_text(count / 2) ++ ")"
+            emit_line(st, "IF (bin < " ++ index ++ " " ++ middle ++ ")")
+            emit_line(st, "RET " ++ fixed_array_get(st, type_component(st, ty, 2), "(field (var array) left 0)", index))
+            emit_line(st, "ENDIF")
+            emit_line(st, "RET " ++ fixed_array_get(st, type_component(st, ty, 3), "(field (var array) right 1)",
+                "(bin - " ++ index ++ " " ++ middle ++ ")"))
+        } else if count == 1 {
+            emit_line(st, "IF (bin == " ++ index ++ " (int 0))")
+            emit_line(st, "RET (field (var array) value 0)")
+            emit_line(st, "ENDIF")
+        }
+        if count <= 1 { emit_line(st, "EXPR (call keel_trap (str \"fixed array index is out of bounds\"))") }
+        emit_line(st, "ENDFN")
+        i += 1
+    }
+}

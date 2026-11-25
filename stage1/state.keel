@@ -32,8 +32,10 @@ struct CompilerState {
     pattern_runtime: i64,
     select_runtime: StateCell,
     generators: i64,
+    array_accessors: i64,
     generator_edges: i64,
     current_generator: StateCell,
+    const_deduction_pos: StateCell,
     slice_subject_lengths: i64,
     pattern_unreachable_types: i64,
     guard_depth: StateCell,
@@ -148,8 +150,10 @@ fn st_new(running_tests: bool) -> CompilerState {
         pattern_runtime: svec_new(),
         select_runtime: new_state_cell(0),
         generators: ivec_new(),
+        array_accessors: ivec_new(),
         generator_edges: ivec_new(),
         current_generator: new_state_cell(0),
+        const_deduction_pos: new_state_cell(-1),
         slice_subject_lengths: svec_new(),
         pattern_unreachable_types: ivec_new(),
         guard_depth: new_state_cell(0),
@@ -576,6 +580,9 @@ fn ty_to_kir(st: CompilerState, ty: i64) -> String {
     if kind == 10 {
         return "mem"
     }
+    if kind == 20 {
+        return "struct:" ++ fixed_array_name(st, ty)
+    }
     if kind == 18 {
         let mut prefix: String = "slice:"
         if slice_is_mutable(st, ty) { prefix = "slice_mut:" }
@@ -751,7 +758,8 @@ fn reg_var(st: CompilerState, pos: i64, ty: i64, is_mut: i64) -> String {
 // store the payload and nominal ID. Function types (12) store the return,
 // effect mask and parameters. Trait projections (13), generic variables
 // (14) and metadata patterns (15–16) have no layout. Closures (17) store
-// the callable signature and their captured field types.
+// the callable signature and their captured field types. Slices (18),
+// canonical const arguments (19), and fixed arrays (20) use structural keys.
 fn aggregate_table(st: CompilerState) -> i64 {
     return st.aggregates
 }
@@ -1020,10 +1028,11 @@ fn type_reaches(st: CompilerState, ty: i64, property: i64, visited: i64) -> bool
         }
         return false
     }
-    if ty < first_aggregate_type() || (kind >= 7 && !(kind == 9 && property == 1)) || contains_number(visited, ty) {
+    if ty < first_aggregate_type() || (kind >= 7 && kind != 20 && !(kind == 9 && property == 1)) || contains_number(visited, ty) {
         return false
     }
     let _visit: i64 = ivec_push(visited, ty)
+    if kind == 20 { return type_reaches(st, type_component(st, ty, 0), property, visited) }
     let types: i64 = member_types(st, ty)
     let mut i: i64 = 0
     while i < ivec_len(types) {

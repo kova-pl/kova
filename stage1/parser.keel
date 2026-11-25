@@ -15,6 +15,7 @@ import comptime_vm
 import annotation_recipes
 import native_select
 import generators
+import const_generics
 
 // ── Expression Parser (Pratt / Precedence Climbing -> KIR S-expr) ─────────────
 
@@ -126,10 +127,15 @@ fn parse_primary(st: CompilerState) -> String {
             set_last_ty(st, ty)
             return "(int 0)"
         }
-        let var_id: i64 = lookup_var(st, name)
+        let const_parameter: i64 = active_const_argument(st, name)
+        if const_parameter >= 0 && lookup_var(st, name) < 0 {
+            let scalar: i64 = type_component(st, const_parameter, 0)
+            return comptime_kir(st, pos, comptime_value(scalar, type_component(st, const_parameter, 1), ""), -1)
+        }
+        let var_id: i64 = bracket_binding(st, pos, name, lookup_var(st, name))
         let mut type_args: i64 = 0
         if peek_kind(st) == 91 && var_id < 0 {
-            type_args = parse_type_arguments(st)
+            type_args = parse_parameter_arguments(st, named_generic_parameters(st, name), 0)
         }
         if consume_kind(st, 40) {
             if type_args == 0 && (str_eq(name, "Some") || str_eq(name, "Ok") || str_eq(name, "Err")) {
@@ -340,10 +346,11 @@ fn emit_operand_preludes(st: CompilerState, list: i64, first: i64) {
 fn parse_slice_literal(st: CompilerState) -> String {
     let pos: i64 = cur_pos(st)
     advance(st)
-    check_no_alloc(st, pos, "construct an owned slice")
     let expected: i64 = read_state_cell(st.expected_expr_ty)
+    let fixed: bool = aggregate_kind(st, expected) == 20
+    if !fixed { check_no_alloc(st, pos, "construct an owned slice") }
     let mut element: i64 = -1
-    if aggregate_kind(st, expected) == 18 { element = type_component(st, expected, 0) }
+    if fixed || aggregate_kind(st, expected) == 18 { element = type_component(st, expected, 0) }
     let items: i64 = operand_list()
     while peek_kind(st) != 93 && peek_kind(st) != 0 {
         let item_pos: i64 = cur_pos(st)
@@ -362,6 +369,17 @@ fn parse_slice_literal(st: CompilerState) -> String {
     if element < 0 { element = 9 }
     if element == 3 {
         report_error_at(st, pos, "E0202", "slice cannot contain void")
+    }
+    if fixed {
+        let values: i64 = ivec_get(items, 0)
+        if svec_len(values) != type_component(st, expected, 1) {
+            report_error_at(st, pos, "E0202", "fixed array literal has the wrong number of elements")
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        emit_operand_preludes(st, items, -1)
+        set_last_ty(st, expected)
+        return fixed_array_literal(st, expected, values, 0)
     }
     let ty: i64 = slice_type(st, pos, element, slice_is_mutable(st, expected))
     let args: String = emit_arguments(st, items)
@@ -554,6 +572,11 @@ fn parse_field(st: CompilerState, base: String) -> String {
     if !expect_kind(st, 1, "a field name after `.`") || ty < 0 {
         return base
     }
+    if aggregate_kind(st, ty) == 20 && str_eq(field, "len") {
+        emit_stmt(st, "EXPR", "expr", " " ++ base)
+        set_last_ty(st, 0)
+        return "(int " ++ i64_text(type_component(st, ty, 1)) ++ ")"
+    }
     if (ty == 1 || aggregate_kind(st, ty) == 18) && str_eq(field, "len") {
         set_last_ty(st, 0)
         return slice_expression(st, ty, "SLICE_LEN", " " ++ base)
@@ -585,6 +608,12 @@ fn parse_index(st: CompilerState, base: String) -> String {
     parse_typed_operand(st, pair, 0)
     let _close: bool = expect_kind(st, 93, "`]` after slice index")
     let _index: bool = require_type(st, pos, 0, get_last_ty(st), "slice index")
+    if aggregate_kind(st, base_ty) == 20 {
+        emit_operand_preludes(st, pair, -1)
+        let values: i64 = ivec_get(pair, 0)
+        set_last_ty(st, type_component(st, base_ty, 0))
+        return fixed_array_index(st, pos, base_ty, svec_get(values, 0), svec_get(values, 1))
+    }
     let args: String = emit_arguments(st, pair)
     if aggregate_kind(st, base_ty) != 18 && base_ty != 1 {
         report_error_at(st, pos, "E0202", "indexing requires a slice or String")
@@ -726,7 +755,7 @@ fn retired_arena_builtin(st: CompilerState, pos: i64, name: String) -> bool {
 
 fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> String {
     let binding: i64 = lookup_var(st, name)
-    if binding >= 0 {
+    if binding >= 0 && type_args == 0 {
         record_closure_capture(st, binding)
         flow_binding_event(st, binding, 1, pos)
         return parse_indirect_call(st, pos, var_type(st, binding), "(var " ++ var_kir_name(st, binding) ++ ")")
@@ -1079,8 +1108,15 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
         }
     }
     if explicit == 0 {
+        let errors: i64 = error_count(st)
         infer_call_arguments(st, template, type_args, operands, positions)
-        default_type_arguments(type_args)
+        if error_count(st) == errors {
+            default_generic_arguments(st, pos, parameters, type_args)
+        }
+        if error_count(st) != errors {
+            set_last_ty(st, -1)
+            return "(void)"
+        }
     } else {
         let count: i64 = ivec_len(parameters) - impl_count
         if count == 0 || count != ivec_len(explicit) {
@@ -1143,7 +1179,10 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
         let expected: i64 = resolve_signature_type(st, source, parameters, args)
         capture_operand(st, operands, expected, true)
         flow_value_use(st, arg_pos, svec_get(ivec_get(operands, 0), i), get_last_ty(st), parameter_use(ivec_get(signature, 11), i))
+        let saved_deduction: i64 = read_state_cell(st.const_deduction_pos)
+        write_state_cell(st.const_deduction_pos, arg_pos)
         infer_signature_type(st, source, parameters, args, get_last_ty(st))
+        write_state_cell(st.const_deduction_pos, saved_deduction)
         i += 1
         if !consume_kind(st, 44) {
             break
@@ -1175,7 +1214,12 @@ fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, inst
     }
     let mut explicit: i64 = 0
     if peek_kind(st) == 91 {
-        explicit = parse_type_arguments(st)
+        let owner: i64 = pointee_type(st, receiver_ty)
+        let mut template: i64 = lookup_function_template(st, method_name(st, owner, name))
+        if template == 0 && aggregate_arguments(st, owner) != 0 {
+            template = lookup_function_template(st, impl_template_name(aggregate_base_name(st, owner), name))
+        }
+        explicit = parse_parameter_arguments(st, ivec_get(template, 1), ivec_get(template, 5))
     }
     if !expect_kind(st, 40, "`(` before method arguments") {
         set_last_ty(st, -1)
@@ -2078,8 +2122,11 @@ fn parse_assignment(st: CompilerState, op: i64) {
         } else if peek_kind(st) == 91 {
             indexed = true
             through_heap = false
-            writable = slice_is_mutable(st, base_ty)
+            if aggregate_kind(st, base_ty) != 20 { writable = slice_is_mutable(st, base_ty) }
             place = parse_index(st, place)
+            if aggregate_kind(st, base_ty) == 20 && str_starts_with(place, "(call ") {
+                report_error_at(st, pos, "E0202", "fixed array assignment requires a constant index")
+            }
         } else { break }
     }
     if through_heap {

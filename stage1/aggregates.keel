@@ -4,6 +4,7 @@ import runtime_abi
 import state
 import annotations
 import annotation_effects
+import const_generics
 
 fn lookup_aggregate(st: CompilerState, name: String) -> i64 {
     let mut i: i64 = 0
@@ -157,9 +158,15 @@ fn parse_primary_type(st: CompilerState) -> i64 {
         return -1
     }
     if consume_kind(st, 91) {
-        let _close: bool = expect_kind(st, 93, "`]` in slice type")
-        let writable: bool = consume_kw(st, "mut")
-        return slice_type(st, pos, parse_primary_type(st), writable)
+        if consume_kind(st, 93) {
+            let writable: bool = consume_kw(st, "mut")
+            return slice_type(st, pos, parse_primary_type(st), writable)
+        }
+        let length: i64 = parse_const_argument(st, 14, true)
+        let _close: bool = expect_kind(st, 93, "`]` after array length")
+        let element: i64 = parse_primary_type(st)
+        if length < 0 { return -1 }
+        return fixed_array_type(st, pos, type_component(st, length, 1), element)
     }
     if consume_kind(st, 40) {
         let inner: i64 = parse_type(st)
@@ -228,6 +235,10 @@ fn parse_primary_type(st: CompilerState) -> i64 {
     }
     let parameter: i64 = type_parameter_index(st, read_state_cell(st.active_type_params), name)
     if parameter >= 0 {
+        if const_parameter_type(st, ivec_get(read_state_cell(st.active_type_params), parameter)) >= 0 {
+            report_error_at(st, pos, "E0872", "a const parameter is a value, not a type")
+            return -1
+        }
         return ivec_get(read_state_cell(st.active_type_args), parameter)
     }
     if str_eq(name, "Option") || str_eq(name, "Result") || str_eq(name, "Key") {
@@ -255,12 +266,12 @@ fn parse_primary_type(st: CompilerState) -> i64 {
     if alias != 0 {
         let mut args: i64 = 0
         if peek_kind(st) == 91 {
-            args = parse_type_arguments(st)
+            args = parse_parameter_arguments(st, ivec_get(alias, 1), 0)
         }
         return resolve_type_alias(st, pos, alias, args)
     }
     if peek_kind(st) == 91 {
-        return instantiate_aggregate(st, pos, name, parse_type_arguments(st))
+        return instantiate_aggregate(st, pos, name, parse_parameter_arguments(st, ivec_get(lookup_aggregate_template(st, name), 2), 0))
     }
     let scalar: i64 = scalar_type(name)
     if scalar >= 0 {
@@ -325,6 +336,7 @@ fn parse_type_parameters(st: CompilerState, validate_bounds: bool) -> i64 {
         return parameters
     }
     while peek_kind(st) != 93 && peek_kind(st) != 0 {
+        let constant: bool = consume_kw(st, "const")
         let pos: i64 = cur_pos(st)
         if !expect_kind(st, 1, "a type parameter") {
             return parameters
@@ -333,7 +345,14 @@ fn parse_type_parameters(st: CompilerState, validate_bounds: bool) -> i64 {
             report_error_at(st, pos, "E0200", "duplicate type parameter `" ++ token_text(st, pos) ++ "`")
         }
         let _param: i64 = ivec_push(parameters, pos)
-        if consume_kind(st, 58) {
+        if constant {
+            let _colon: bool = expect_kind(st, 58, "`:` before the const parameter type")
+            let scalar_pos: i64 = cur_pos(st)
+            let _scalar: bool = expect_kind(st, 1, "a scalar const parameter type")
+            if !allowed_const_scalar(scalar_type(token_text(st, scalar_pos))) {
+                report_error_at(st, scalar_pos, "E0870", "unsupported const parameter scalar type")
+            }
+        } else if consume_kind(st, 58) {
             let mut more: bool = true
             while more {
                 let mut bound_pos: i64 = cur_pos(st)
@@ -368,7 +387,7 @@ fn record_trait_bounds(st: CompilerState, pos: i64, parameters: i64, args: i64) 
     let mut i: i64 = 0
     while i < ivec_len(parameters) {
         let parameter: i64 = ivec_get(parameters, i)
-        if str_eq(token_text(st, parameter + 1), ":") {
+        if const_parameter_type(st, parameter) < 0 && str_eq(token_text(st, parameter + 1), ":") {
             let check: i64 = ivec_new()
             let _site: i64 = ivec_push(check, pos)
             let _bound: i64 = ivec_push(check, parameter + 2)
@@ -424,10 +443,21 @@ fn skip_type_arguments(st: CompilerState) {
 }
 
 fn parse_type_arguments(st: CompilerState) -> i64 {
+    return parse_parameter_arguments(st, 0, 0)
+}
+
+fn parse_parameter_arguments(st: CompilerState, parameters: i64, offset: i64) -> i64 {
     advance(st)
     let args: i64 = ivec_new()
     while peek_kind(st) != 93 && peek_kind(st) != 0 {
-        let _arg: i64 = ivec_push(args, parse_type(st))
+        let scalar: i64 = const_parameter_type(st, ivec_get(parameters, offset + ivec_len(args)))
+        let mut arg: i64 = -1
+        if scalar >= 0 {
+            arg = parse_const_argument(st, scalar, false)
+        } else {
+            arg = parse_type(st)
+        }
+        let _arg: i64 = ivec_push(args, arg)
         if !consume_kind(st, 44) {
             break
         }
@@ -489,6 +519,12 @@ fn mangle_type(st: CompilerState, out: i64, ty: i64) {
             mangle_type(st, out, ivec_get(types, i))
             i += 1
         }
+    } else if kind == 19 {
+        buf_push_str(out, "C" ++ ty_to_kir(st, type_component(st, ty, 0)) ++ "$" ++
+            unsigned_text(type_component(st, ty, 1) as u64) ++ "$")
+    } else if kind == 20 {
+        buf_push_str(out, "Y" ++ i64_text(type_component(st, ty, 1)) ++ "$")
+        mangle_type(st, out, type_component(st, ty, 0))
     } else if kind == 11 {
         buf_push_str(out, "K" ++ i64_text(context_key_id(st, ty)) ++ "$")
         mangle_type(st, out, type_component(st, ty, 0))
@@ -992,7 +1028,8 @@ fn validate_view_members(st: CompilerState, entry: i64) {
 
 fn validate_layout(st: CompilerState, ty: i64, marks: i64) {
     let index: i64 = ty - first_aggregate_type()
-    if index < 0 || aggregate_kind(st, ty) >= 7 || ivec_get(marks, index) == 2 {
+    let kind: i64 = aggregate_kind(st, ty)
+    if index < 0 || (kind >= 7 && kind != 20) || ivec_get(marks, index) == 2 {
         return
     }
     let pos: i64 = ivec_get(aggregate_entry(st, ty), 0)
@@ -1001,6 +1038,11 @@ fn validate_layout(st: CompilerState, ty: i64, marks: i64) {
         return
     }
     ivec_set(marks, index, 1)
+    if kind == 20 {
+        validate_layout(st, type_component(st, ty, 0), marks)
+        ivec_set(marks, index, 2)
+        return
+    }
     let types: i64 = member_types(st, ty)
     let mut i: i64 = 0
     while i < ivec_len(types) {
