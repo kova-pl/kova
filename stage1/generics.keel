@@ -81,6 +81,62 @@ fn resolve_signature_type(st: CompilerState, pos: i64, parameters: i64, args: i6
     return ty
 }
 
+fn bare_type_parameter(st: CompilerState, start: i64, end: i64) -> i64 {
+    if start < 0 || end != start + 1 {
+        return -1
+    }
+    let parameters: i64 = read_state_cell(st.active_type_params)
+    let index: i64 = type_parameter_index(st, parameters, token_text(st, start))
+    if index < 0 {
+        return -1
+    }
+    return ivec_get(parameters, index)
+}
+
+fn receiver_type_parameter(st: CompilerState, receiver: String) -> i64 {
+    if !str_starts_with(receiver, "(var ") {
+        return -1
+    }
+    let name: String = str_slice(receiver, 5, str_len(receiver) - 1)
+    let mut id: i64 = var_count(st) - 1
+    while id >= 0 {
+        if str_eq(var_kir_name(st, id), name) {
+            return ivec_get(st.var_type_parameters, id)
+        }
+        id -= 1
+    }
+    return -1
+}
+
+// A call through T's trait bound uses the trait's API, even when the
+// implementation has no public inherent method on the concrete type.
+fn is_trait_bound_call(st: CompilerState, receiver: String, owner: i64, method: String) -> bool {
+    let parameter: i64 = receiver_type_parameter(st, receiver)
+    if parameter < 0 || !str_eq(token_text(st, parameter + 1), ":") {
+        return false
+    }
+    let saved: i64 = cur_pos(st)
+    set_pos(st, parameter + 2)
+    let mut found: bool = false
+    let mut more: bool = true
+    while more && !found {
+        let mut name: String = peek_text(st)
+        advance(st)
+        while consume_kind(st, 46) {
+            name = peek_text(st)
+            advance(st)
+        }
+        if peek_kind(st) == 91 {
+            skip_type_arguments(st)
+        }
+        let trait_ty: i64 = lookup_trait(st, name)
+        found = trait_ty >= 0 && lookup_member(st, trait_ty, method) >= 0 && lookup_trait_impl(st, trait_ty, owner) != 0
+        more = consume_kind(st, 43)
+    }
+    set_pos(st, saved)
+    return found
+}
+
 // Unify type parameters with the concrete shape of an argument. The
 // signature was syntax-checked when declared, so this walk only needs
 // the portions of the type that can fix an unbound parameter.

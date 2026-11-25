@@ -21,13 +21,17 @@ struct CompilerState {
     fn_rets: i64,
     fn_param_types: i64,
     fn_receivers: i64,
+    fn_positions: i64,
+    fn_flags: i64,
     var_names: i64,
     var_types: i64,
     var_is_mut: i64,
     var_kir_names: i64,
+    var_type_parameters: i64,
 
     aggregates: i64,
     aggregate_templates: i64,
+    type_aliases: i64,
     fn_template_names: i64,
     fn_templates: i64,
     declarations: i64,
@@ -50,6 +54,7 @@ struct CompilerState {
     active_type_args: StateCell,
     aggregate_specialization_depth: StateCell,
     fn_specialization_depth: StateCell,
+    alias_request: StateCell,
     running_tests: bool,
 }
 
@@ -80,12 +85,16 @@ fn st_new(running_tests: bool) -> CompilerState {
         fn_rets: ivec_new(),
         fn_param_types: ivec_new(),
         fn_receivers: ivec_new(),
+        fn_positions: ivec_new(),
+        fn_flags: ivec_new(),
         var_names: svec_new(),
         var_types: ivec_new(),
         var_is_mut: ivec_new(),
         var_kir_names: svec_new(),
+        var_type_parameters: ivec_new(),
         aggregates: ivec_new(),
         aggregate_templates: ivec_new(),
+        type_aliases: ivec_new(),
         fn_template_names: svec_new(),
         fn_templates: ivec_new(),
         declarations: ivec_new(),
@@ -106,6 +115,7 @@ fn st_new(running_tests: bool) -> CompilerState {
         active_type_args: new_state_cell(0),
         aggregate_specialization_depth: new_state_cell(0),
         fn_specialization_depth: new_state_cell(0),
+        alias_request: new_state_cell(-1),
         running_tests: running_tests,
     }
 }
@@ -191,6 +201,38 @@ fn token_package(st: CompilerState, pos: i64) -> i64 {
 
 fn same_package(st: CompilerState, left: i64, right: i64) -> bool {
     return left == right || str_eq(svec_get(st.module_packages, left), svec_get(st.module_packages, right))
+}
+
+// Declaration flags share one representation across the parser and metadata.
+// 1=repr(c), 2=context_value, 4=value, 8=view, 16=pub,
+// 32=pure, 64=no_alloc, 128=may_suspend.
+fn has_decl_flag(flags: i64, flag: i64) -> bool {
+    return (flags / flag) % 2 == 1
+}
+
+fn add_decl_flag(flags: i64, flag: i64) -> i64 {
+    if has_decl_flag(flags, flag) {
+        return flags
+    }
+    return flags + flag
+}
+
+fn check_decl_access(st: CompilerState, use_pos: i64, decl_pos: i64, flags: i64, kind: String, action: String) {
+    if decl_pos < 0 || has_decl_flag(flags, 16) {
+        return
+    }
+    let owner: i64 = token_package(st, decl_pos)
+    if !same_package(st, token_package(st, use_pos), owner) {
+        report_error_at(st, use_pos, "E0211", "cannot " ++ action ++ " private " ++ kind ++ " `" ++ token_text(st, decl_pos) ++ "` from package `" ++ svec_get(st.module_packages, owner) ++ "`")
+    }
+}
+
+fn check_type_decl_access(st: CompilerState, pos: i64, decl_pos: i64, flags: i64, kind: String) {
+    let request: i64 = read_state_cell(st.alias_request)
+    check_decl_access(st, pos, decl_pos, flags, kind, "use")
+    if request >= 0 && !same_package(st, token_package(st, pos), token_package(st, request)) {
+        check_decl_access(st, request, decl_pos, flags, kind, "use")
+    }
 }
 
 fn advance(st: CompilerState) {
@@ -367,11 +409,13 @@ fn require_type(st: CompilerState, pos: i64, expected: i64, actual: i64, site: S
     return false
 }
 
-fn reg_fn(st: CompilerState, name: String, ret_ty: i64, param_types: i64) -> i64 {
+fn reg_fn(st: CompilerState, name: String, ret_ty: i64, param_types: i64, pos: i64, flags: i64) -> i64 {
     let id: i64 = svec_push(st.fn_names, name)
     let _ret: i64 = ivec_push(st.fn_rets, ret_ty)
     let _params: i64 = ivec_push(st.fn_param_types, param_types)
     let _receiver: i64 = ivec_push(st.fn_receivers, 0)
+    let _pos: i64 = ivec_push(st.fn_positions, pos)
+    let _flags: i64 = ivec_push(st.fn_flags, flags)
     return id
 }
 
@@ -464,11 +508,13 @@ fn reg_var(st: CompilerState, pos: i64, ty: i64, is_mut: i64) -> String {
         let _ty: i64 = ivec_push(types, ty)
         let _mut: i64 = ivec_push(mutability, is_mut)
         let _kir_name: i64 = svec_push(kir_names, kir_name)
+        let _parameter: i64 = ivec_push(st.var_type_parameters, -1)
     } else {
         svec_set(names, id, name)
         ivec_set(types, id, ty)
         ivec_set(mutability, id, is_mut)
         svec_set(kir_names, id, kir_name)
+        ivec_set(st.var_type_parameters, id, -1)
     }
     write_state_cell(st.var_count, id + 1)
     return kir_name
@@ -599,7 +645,7 @@ fn context_type_id(st: CompilerState, ty: i64) -> i64 {
 
 fn is_value_struct(st: CompilerState, ty: i64) -> bool {
     let kind: i64 = aggregate_kind(st, ty)
-    return (kind == 1 || kind == 2) && ivec_get(aggregate_entry(st, ty), 7) >= 4
+    return (kind == 1 || kind == 2) && has_decl_flag(ivec_get(aggregate_entry(st, ty), 7), 4)
 }
 
 fn lookup_trait(st: CompilerState, name: String) -> i64 {
