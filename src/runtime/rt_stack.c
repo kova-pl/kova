@@ -264,6 +264,7 @@ void keel_stack_prepare(keel_stack_t* stack, keel_machine_ctx_t* ctx) {
     ctx->coro.stack_size = stack->bytes;
 #if defined(_WIN32)
     ctx->coro.ctx.fiber = stack->base;
+    if (fegetenv(&ctx->fp_env)) abort();
 #else
     ctx->coro.stack_base = stack->base;
     ctx->stack_bottom = (char*)stack->base + stack->guard;
@@ -312,7 +313,10 @@ void keel_stack_leave_thread(bool converted) {
 }
 
 void keel_stack_first_entry(keel_machine_ctx_t* ctx) {
-#if defined(KEEL_ASAN_FIBERS)
+#if defined(_WIN32)
+    /* A recycled Fiber starts with the new task's floating-point state. */
+    if (fesetenv(&ctx->fp_env)) abort();
+#elif defined(KEEL_ASAN_FIBERS)
     __sanitizer_finish_switch_fiber(ctx->sanitizer_fake_stack, NULL, NULL);
 #else
     (void)ctx;

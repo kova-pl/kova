@@ -182,6 +182,25 @@ void test_scheduler_deadlines() {
     keel_os_sched_destroy(os);
 }
 
+void test_recycled_stack_fp_state() {
+    const int original = std::fegetround();
+    auto* local = keel_local_sched_create(1);
+    require(local && std::fesetround(FE_UPWARD) == 0, "could not initialize FP state test");
+    auto task = [](void*) {
+        require(std::fegetround() == FE_UPWARD, "recycled stack inherited the previous task's FP state");
+        require(std::fesetround(FE_DOWNWARD) == 0, "could not change task FP state");
+    };
+    for (unsigned i = 0; i < 2; ++i) {
+        require(keel_local_sched_spawn(local, task, nullptr) == KEEL_SPAWN_OK &&
+                keel_local_sched_wait_idle(local, keel_monotonic_now_ns() + 2 * second_ns),
+                "FP state task did not drain");
+        require(std::fegetround() == FE_UPWARD, "task FP state leaked into the scheduler");
+    }
+    require(keel_local_sched_stack_stats(local).pool_reused == 1, "FP state test did not reuse a stack");
+    keel_local_sched_destroy(local);
+    require(std::fesetround(original) == 0, "could not restore test FP state");
+}
+
 void acquire(std::binary_semaphore& semaphore, const char* message) {
     require(semaphore.try_acquire_for(10s), message);
 }
@@ -605,6 +624,7 @@ int main() {
     test_raw_carrier_smoke();
     test_wait_arbitration();
     test_scheduler_deadlines();
+    test_recycled_stack_fp_state();
     test_park_stress();
     test_work_stealing_and_stack_churn();
     test_local_affinity();

@@ -9,6 +9,7 @@
 #if defined(_WIN32)
 #include <winsock2.h>
 #include <windows.h>
+#include <fenv.h>
 #else
 #include <pthread.h>
 #endif
@@ -22,17 +23,19 @@ typedef CRITICAL_SECTION keel_os_mutex_t;
 typedef CONDITION_VARIABLE keel_os_cond_t;
 typedef HANDLE keel_os_thread_t;
 typedef DWORD keel_os_thread_id_t;
-#define KEEL_THREAD_LOCAL __declspec(thread)
 #else
 typedef pthread_mutex_t keel_os_mutex_t;
 typedef pthread_cond_t keel_os_cond_t;
 typedef pthread_t keel_os_thread_t;
 typedef pthread_t keel_os_thread_id_t;
-#if defined(__cplusplus)
+#endif
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define KEEL_THREAD_LOCAL __declspec(thread)
+#elif defined(__cplusplus)
 #define KEEL_THREAD_LOCAL thread_local
 #else
 #define KEEL_THREAD_LOCAL _Thread_local
-#endif
 #endif
 
 typedef void (*keel_os_thread_fn_t)(void* arg);
@@ -169,8 +172,12 @@ typedef struct {
     void* sanitizer_fake_stack;
     void* stack_bottom;
     size_t stack_bytes;
+#if defined(_WIN32)
+    fenv_t fp_env;
+#else
     uint64_t fp_control;
     uint32_t fp_status;
+#endif
 } keel_machine_ctx_t;
 
 bool keel_stack_pool_init(keel_stack_pool_t* pool, size_t capacity, size_t reclaim_watermark);

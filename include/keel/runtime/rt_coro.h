@@ -178,7 +178,6 @@ bool keel_os_sched_wait_idle(keel_os_sched_t* sched, uint64_t deadline_ns);
 void keel_os_sched_destroy(keel_os_sched_t* sched);
 keel_task_stats_t keel_os_sched_stats(keel_os_sched_t* sched);
 
-
 // Atomic[i64] with explicit memory ordering
 typedef enum {
     KEEL_MEM_RELAXED = 0,
