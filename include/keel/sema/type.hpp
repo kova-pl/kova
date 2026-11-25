@@ -81,8 +81,10 @@ struct FnTypeSem {
     uint8_t effects = 0;
 };
 
+struct TypeVariableSem { size_t ordinal = 0; };
+
 struct SemType {
-    std::variant<PrimType, StructTypeSem, HeapRefSem, EnumTypeSem, ErrorUnionTypeSem, OptionTypeSem, KeyTypeSem, ResultTypeSem, DynTraitSem, FnTypeSem> kind;
+    std::variant<PrimType, StructTypeSem, HeapRefSem, EnumTypeSem, ErrorUnionTypeSem, OptionTypeSem, KeyTypeSem, ResultTypeSem, DynTraitSem, FnTypeSem, TypeVariableSem> kind;
 };
 
 class TypePool {
@@ -229,17 +231,48 @@ public:
 
     [[nodiscard]] std::string nominal_name(SemTypeId id) const {
         const auto owner = nominal_owner(id);
-        if (!owner) return to_string(id);
-        std::string name = owner->empty() ? "" : std::string(*owner) + ".";
-        if (const auto* st = std::get_if<StructTypeSem>(&types_[id].kind); st && !st->generic_name.empty()) {
-            name += st->generic_name + "[";
-            for (size_t i = 0; i < st->type_arguments.size(); ++i) {
-                if (i) name += ',';
-                name += to_string(st->type_arguments[i]);
+        const auto type = generic_spelling(id);
+        return owner && !owner->empty() ? std::string(*owner) + "." + type : type;
+    }
+
+    [[nodiscard]] std::string generic_spelling(SemTypeId id) const {
+        if (id >= types_.size()) return to_string(id);
+        return std::visit([&](const auto& type) -> std::string {
+            using T = std::decay_t<decltype(type)>;
+            if constexpr (std::is_same_v<T, StructTypeSem>) {
+                if (!type.generic_name.empty()) {
+                    auto name = type.generic_name + "[";
+                    for (size_t i = 0; i < type.type_arguments.size(); ++i) {
+                        if (i) name += ',';
+                        name += generic_spelling(type.type_arguments[i]);
+                    }
+                    return name + "]";
+                }
+            } else if constexpr (std::is_same_v<T, HeapRefSem>) {
+                return "ref " + generic_spelling(type.inner);
+            } else if constexpr (std::is_same_v<T, OptionTypeSem>) {
+                return "Option[" + generic_spelling(type.inner) + "]";
+            } else if constexpr (std::is_same_v<T, KeyTypeSem>) {
+                return "Key[" + generic_spelling(type.payload) + "]";
+            } else if constexpr (std::is_same_v<T, ResultTypeSem>) {
+                return "Result[" + generic_spelling(type.ok) + "," + generic_spelling(type.err) + "]";
             }
-            return name + "]";
-        }
-        return name + to_string(id);
+            return to_string(id);
+        }, types_[id].kind);
+    }
+
+    [[nodiscard]] bool is_symbolic(SemTypeId id) const {
+        if (id >= types_.size()) return false;
+        return std::visit([&](const auto& type) {
+            using T = std::decay_t<decltype(type)>;
+            if constexpr (std::is_same_v<T, TypeVariableSem>) return true;
+            else if constexpr (std::is_same_v<T, StructTypeSem>) {
+                return std::ranges::any_of(type.type_arguments, [&](auto argument) { return is_symbolic(argument); });
+            } else if constexpr (std::is_same_v<T, HeapRefSem> || std::is_same_v<T, OptionTypeSem>) return is_symbolic(type.inner);
+            else if constexpr (std::is_same_v<T, KeyTypeSem>) return is_symbolic(type.payload);
+            else if constexpr (std::is_same_v<T, ResultTypeSem>) return is_symbolic(type.ok) || is_symbolic(type.err);
+            return false;
+        }, types_[id].kind);
     }
 
     [[nodiscard]] bool is_mem_manager(SemTypeId id) const noexcept {
@@ -454,6 +487,8 @@ public:
                     return s;
                 } else if constexpr (std::is_same_v<T, DynTraitSem>) {
                     return "Dyn_" + v.trait_name;
+                } else if constexpr (std::is_same_v<T, TypeVariableSem>) {
+                    return "TypeVar" + std::to_string(id);
                 } else {
                     std::string name = "Fn" + std::to_string(v.effects);
                     for (auto param : v.params) name += "_" + mangle(param);
@@ -515,6 +550,8 @@ public:
                     return "Result[" + to_string(v.ok) + ", " + to_string(v.err) + "]";
                 } else if constexpr (std::is_same_v<T, DynTraitSem>) {
                     return (v.is_own ? "own dyn " : "dyn ") + v.trait_name;
+                } else if constexpr (std::is_same_v<T, TypeVariableSem>) {
+                    return "$" + std::to_string(v.ordinal);
                 } else if constexpr (std::is_same_v<T, FnTypeSem>) {
                     std::string s;
                     if (v.effects & 0x04) s += "@pure ";

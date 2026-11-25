@@ -1,5 +1,6 @@
 #include "keel/sema/checker.hpp"
 #include "ownership.hpp"
+#include "impl_pattern.hpp"
 
 #include <algorithm>
 #include <tuple>
@@ -154,7 +155,7 @@ SemTypeId Checker::instantiate_struct(const StructDecl* decl, const std::vector<
     mono_struct_cache_[mangled] = tid;
     mono_struct_origin_[mangled] = {decl->name, targs};
     res_.symbols.define_type(mangled, tid);
-    res_.mono_structs.push_back(tid);
+    if (!res_.types.is_symbolic(tid)) res_.mono_structs.push_back(tid);
 
     auto saved_subst = active_type_subst_;
     for (size_t i = 0; i < decl->type_params.size(); ++i) {
@@ -171,6 +172,7 @@ SemTypeId Checker::instantiate_struct(const StructDecl* decl, const std::vector<
     if (res_.types.supports_equality(tid)) trait_impls_["Eq"].insert(mangled);
 
     active_type_subst_ = std::move(saved_subst);
+    if (coherence_ready_ && !res_.types.is_symbolic(tid)) specialize_trait_impls(tid);
     return tid;
 }
 
@@ -192,7 +194,7 @@ std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTyp
                     const auto trait_name = resolve_trait(bound_tid);
                     const auto canonical = res_.types.nominal_name(targs[i]);
                     const auto is_imported = std::ranges::any_of(external_impls_, [&](const auto& head) {
-                        return head.trait == trait_name && head.receiver == canonical;
+                        return head.trait == trait_name && impl_heads_overlap(head.receiver, canonical);
                     });
                     if (!trait_impls_[trait_name.empty() ? nt->path.back() : trait_name].contains(concrete_name) && !is_imported) {
                         diag_.error("E0210", span,
@@ -466,28 +468,115 @@ std::string Checker::resolve_trait(TypeId type) const {
     return {};
 }
 
-void Checker::collect_impl(const ImplDecl& declaration, Span span) {
+bool Checker::match_impl_receiver(SemTypeId pattern, SemTypeId receiver,
+                                 std::unordered_map<SemTypeId, SemTypeId>& bindings) const {
+    if (pattern == receiver) return true;
+    if (pattern >= res_.types.size() || receiver >= res_.types.size()) return false;
+    const auto& actual = res_.types.get(receiver).kind;
+    return std::visit([&](const auto& expected) -> bool {
+        using T = std::decay_t<decltype(expected)>;
+        if constexpr (std::is_same_v<T, TypeVariableSem>) {
+            return bindings.try_emplace(pattern, receiver).first->second == receiver;
+        } else {
+            const auto* type = std::get_if<T>(&actual);
+            if (!type) return false;
+            const auto match = [&](SemTypeId a, SemTypeId b) { return match_impl_receiver(a, b, bindings); };
+            if constexpr (std::is_same_v<T, StructTypeSem>) {
+                if (expected.generic_name.empty() || expected.generic_name != type->generic_name ||
+                    expected.defining_pkg != type->defining_pkg || expected.type_arguments.size() != type->type_arguments.size()) return false;
+                for (size_t i = 0; i < expected.type_arguments.size(); ++i) {
+                    if (!match(expected.type_arguments[i], type->type_arguments[i])) return false;
+                }
+                return true;
+            } else if constexpr (std::is_same_v<T, OptionTypeSem> || std::is_same_v<T, HeapRefSem>) {
+                return match(expected.inner, type->inner);
+            } else if constexpr (std::is_same_v<T, KeyTypeSem>) {
+                return match(expected.payload, type->payload);
+            } else if constexpr (std::is_same_v<T, ResultTypeSem>) {
+                return match(expected.ok, type->ok) && match(expected.err, type->err);
+            }
+            return false;
+        }
+    }, res_.types.get(pattern).kind);
+}
+
+void Checker::specialize_trait_impls(SemTypeId receiver) {
+    for (const auto& impl : generic_trait_impls_) {
+        std::unordered_map<SemTypeId, SemTypeId> bindings;
+        if (!match_impl_receiver(impl.receiver, receiver, bindings)) continue;
+        const auto key = impl.trait + " for " + res_.types.nominal_name(receiver);
+        if (!trait_specializations_.insert(key).second) continue;
+        const auto saved_subst = active_type_subst_;
+        const auto saved_pkg = std::exchange(current_pkg_, impl.owner);
+        active_type_subst_.clear();
+        bool complete = true;
+        for (const auto& param : impl.declaration->type_params) {
+            const auto found = bindings.find(impl.type_subst.at(param.name));
+            if (found == bindings.end()) {
+                diag_.error("E0724", param.span, "generic impl parameter is not fixed by its receiver");
+                complete = false;
+                continue;
+            }
+            active_type_subst_[param.name] = found->second;
+            for (auto bound : param.bounds) {
+                const auto trait = resolve_trait(bound);
+                const auto name = res_.types.nominal_name(found->second);
+                if (!std::ranges::any_of(res_.impl_heads, [&](const auto& head) {
+                        return head.trait == trait && impl_heads_overlap(head.receiver, name);
+                    }) && !std::ranges::any_of(external_impls_, [&](const auto& head) {
+                        return head.trait == trait && impl_heads_overlap(head.receiver, name);
+                    })) {
+                    complete = false;
+                }
+            }
+        }
+        if (complete) {
+            const auto first = res_.mono_fns.size();
+            collect_impl(*impl.declaration, impl.span, receiver);
+            const auto last = res_.mono_fns.size();
+            if (checking_bodies_) {
+                for (size_t i = first; i < last; ++i) {
+                    const auto instance = res_.mono_fns[i];
+                    if (!instance.ast_fn->body.valid()) continue;
+                    active_type_subst_ = instance.type_subst;
+                    check_fn_body(*instance.ast_fn, instance.self_type, instance.mangled_name);
+                }
+            }
+        }
+        current_pkg_ = saved_pkg;
+        active_type_subst_ = saved_subst;
+    }
+}
+
+void Checker::collect_impl(const ImplDecl& declaration, Span span, SemTypeId specialization) {
+    const auto saved_subst = active_type_subst_;
     for (auto id : declaration.methods) {
         if (const auto* method = std::get_if<FnDecl>(&ast_.decls.get(id.index).kind)) fn_owners_[method] = current_pkg_;
     }
-    if (!declaration.type_params.empty()) {
+    if (!declaration.type_params.empty() && !declaration.trait_type.valid()) {
         if (const auto* target = std::get_if<NamedType>(&ast_.types.get(declaration.target_type.index).kind);
-            target && !target->path.empty()) {
-            if (declaration.trait_type.valid()) {
-                diag_.error("E0724", span, "a trait implementation requires a concrete receiver type");
-            } else {
-                generic_impls_[target->path.back()].push_back(&declaration);
-            }
-        }
+            target && !target->path.empty()) generic_impls_[target->path.back()].push_back(&declaration);
         return;
     }
-    const auto receiver = resolve_type(declaration.target_type);
-    if (res_.types.is_error(receiver)) return;
+    const bool specialized = specialization != kInvalidType;
+    const bool symbolic = !declaration.type_params.empty() && !specialized;
+    if (symbolic) {
+        for (size_t i = 0; i < declaration.type_params.size(); ++i) {
+            active_type_subst_[declaration.type_params[i].name] = res_.types.add(SemType{TypeVariableSem{i}});
+        }
+    }
+    const auto receiver = specialized ? specialization : resolve_type(declaration.target_type);
+    if (res_.types.is_error(receiver)) {
+        active_type_subst_ = saved_subst;
+        return;
+    }
     const auto type_name = res_.types.mangle(receiver);
     const auto nominal = res_.types.nominal_name(receiver);
-    const auto saved_subst = active_type_subst_;
-    active_type_subst_["Self"] = receiver;
     ConcreteImpl implementation;
+    implementation.type_subst = active_type_subst_;
+    implementation.owner = current_pkg_;
+    implementation.symbolic = symbolic;
+    active_type_subst_["Self"] = receiver;
     implementation.receiver = receiver;
     implementation.declaration = &declaration;
     implementation.span = span;
@@ -506,15 +595,18 @@ void Checker::collect_impl(const ImplDecl& declaration, Span span) {
             return;
         }
         const auto conflicts = [&](const TraitImplHead& existing) {
-            return existing.trait == implementation.trait && existing.receiver == nominal;
+            return existing.trait == implementation.trait && impl_heads_overlap(existing.receiver, nominal);
         };
-        if (std::ranges::any_of(res_.impl_heads, conflicts) || std::ranges::any_of(external_impls_, conflicts)) {
+        if (!specialized && (std::ranges::any_of(res_.impl_heads, conflicts) || std::ranges::any_of(external_impls_, conflicts))) {
             diag_.error("E0721", span, "overlapping implementation of `" + implementation.trait + "` for `" + nominal + "`");
             active_type_subst_ = saved_subst;
             return;
         }
-        res_.impl_heads.push_back({implementation.trait, nominal, current_pkg_});
-        trait_impls_[implementation.trait].insert(type_name);
+        if (!specialized) res_.impl_heads.push_back({implementation.trait, nominal, current_pkg_});
+        if (!symbolic) trait_impls_[implementation.trait].insert(type_name);
+        if (symbolic && !res_.types.is_symbolic(receiver)) {
+            diag_.error("E0724", span, "generic impl parameters must be determined by the receiver");
+        }
         const auto* contract = trait->second.declaration;
         for (const auto& assoc : declaration.associated_types) {
             const auto binding = resolve_type(assoc.value);
@@ -536,6 +628,15 @@ void Checker::collect_impl(const ImplDecl& declaration, Span span) {
         const auto& node = ast_.decls.get(id.index);
         const auto* method = std::get_if<FnDecl>(&node.kind);
         if (!method) continue;
+        if (!implementation.trait.empty()) {
+            const auto* contract = trait_sources_.at(implementation.trait).declaration;
+            if (contract && std::ranges::none_of(contract->methods, [&](auto required) {
+                    return std::get<FnDecl>(ast_.decls.get(required.index).kind).name == method->name;
+                })) {
+                diag_.error("E0724", node.span, "unexpected trait implementation method `" + method->name + "`");
+                continue;
+            }
+        }
         const auto mangled = type_name + "__" +
             (implementation.trait.empty() ? "" : implementation.trait + "__") + method->name;
         if (!implementation.method_targets.try_emplace(method->name, mangled).second) {
@@ -543,7 +644,7 @@ void Checker::collect_impl(const ImplDecl& declaration, Span span) {
             continue;
         }
         if (implementation.trait.empty()) impl_methods_[type_name][method->name] = method;
-        else trait_method_targets_[nominal + "." + method->name].push_back(mangled);
+        else if (!symbolic) trait_method_targets_[nominal + "." + method->name].push_back(mangled);
 
         const auto method_base = active_type_subst_;
         for (const auto& param : method->type_params) active_type_subst_[param.name] = res_.types.unknown_type();
@@ -571,11 +672,15 @@ void Checker::collect_impl(const ImplDecl& declaration, Span span) {
         symbol.ret_type = resolve_type(method->ret_type);
         inst.ret_type = symbol.ret_type;
         res_.symbols.define_fn(std::move(symbol));
-        mono_fn_cache_[mangled] = res_.mono_fns.size();
-        res_.mono_fns.push_back(std::move(inst));
+        if (!symbolic) {
+            mono_fn_cache_[mangled] = res_.mono_fns.size();
+            res_.mono_fns.push_back(std::move(inst));
+        }
         active_type_subst_ = method_base;
     }
-    if (!implementation.trait.empty()) concrete_impls_.push_back(std::move(implementation));
+    if (symbolic) generic_trait_impls_.push_back(std::move(implementation));
+    else if (specialized) validate_impl(implementation);
+    else if (!implementation.trait.empty()) concrete_impls_.push_back(std::move(implementation));
     active_type_subst_ = saved_subst;
 }
 
@@ -644,6 +749,7 @@ void Checker::validate_impl(const ConcreteImpl& impl) {
     const auto saved_pkg = std::exchange(current_pkg_, source.owner);
     const auto saved_subst = active_type_subst_;
     const auto heading = "implementation of `" + impl.trait + "`";
+    active_type_subst_ = impl.type_subst;
     active_type_subst_["Self"] = impl.receiver;
     bool complete = true;
     for (const auto& assoc : trait->associated_types) {
@@ -653,9 +759,15 @@ void Checker::validate_impl(const ConcreteImpl& impl) {
             if (assoc.bound.valid()) {
                 const auto bound = resolve_trait(assoc.bound);
                 const auto qualified = res_.types.nominal_name(binding->second);
-                if (!trait_impls_[bound].contains(res_.types.mangle(binding->second)) &&
-                    !std::ranges::any_of(external_impls_, [&](const auto& head) {
-                        return head.trait == bound && head.receiver == qualified;
+                const bool generic_bound = impl.symbolic && std::ranges::any_of(impl.declaration->type_params, [&](const auto& param) {
+                    return impl.type_subst.at(param.name) == binding->second &&
+                        std::ranges::any_of(param.bounds, [&](auto item) { return resolve_trait(item) == bound; });
+                });
+                if (!generic_bound && !trait_impls_[bound].contains(res_.types.mangle(binding->second)) &&
+                    !std::ranges::any_of(res_.impl_heads, [&](const auto& head) {
+                        return head.trait == bound && impl_heads_overlap(head.receiver, qualified);
+                    }) && !std::ranges::any_of(external_impls_, [&](const auto& head) {
+                        return head.trait == bound && impl_heads_overlap(head.receiver, qualified);
                     })) {
                     diag_.error("E0724", impl.span, "associated type `" + assoc.name + "` does not satisfy its trait bound");
                 }
@@ -698,7 +810,7 @@ void Checker::validate_impl(const ConcreteImpl& impl) {
         active_type_subst_ = associated_subst;
     }
 
-    if (std::holds_alternative<StructTypeSem>(res_.types.get(impl.receiver).kind)) {
+    if (!impl.symbolic && std::holds_alternative<StructTypeSem>(res_.types.get(impl.receiver).kind)) {
         VtableInfo vtable{impl.trait, res_.types.mangle(impl.receiver), {}};
         for (const auto& method : res_.traits[impl.trait]) {
             if (auto target = impl.method_targets.find(method.name); target != impl.method_targets.end()) {
@@ -822,6 +934,10 @@ void Checker::collect_decls(const FileAst& file) {
     }
     collect_dynamic_traits();
     for (const auto& impl : concrete_impls_) validate_impl(impl);
+    for (const auto& impl : generic_trait_impls_) validate_impl(impl);
+    coherence_ready_ = true;
+    const auto instantiated = res_.mono_structs;
+    for (auto type : instantiated) specialize_trait_impls(type);
 
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
@@ -864,10 +980,13 @@ void Checker::collect_decls(const FileAst& file) {
 
 SemaResult Checker::check(const FileAst& file) {
     register_builtins();
-    std::set<std::pair<std::string, std::string>> imported_heads;
-    for (const auto& head : external_impls_) {
-        if (!imported_heads.emplace(head.trait, head.receiver).second) {
-            diag_.error("E0721", {}, "overlapping imported implementation of `" + head.trait + "` for `" + head.receiver + "`");
+    for (size_t i = 0; i < external_impls_.size(); ++i) {
+        const auto& head = external_impls_[i];
+        for (size_t j = 0; j < i; ++j) {
+            if (head.trait == external_impls_[j].trait && impl_heads_overlap(head.receiver, external_impls_[j].receiver)) {
+                diag_.error("E0721", {}, "overlapping imported implementation of `" + head.trait + "` for `" + head.receiver + "`");
+                break;
+            }
         }
     }
     collect_decls(file);
@@ -880,6 +999,7 @@ SemaResult Checker::check(const FileAst& file) {
     }
     current_pkg_.clear();
 
+    checking_bodies_ = true;
     const size_t initial_mono = res_.mono_fns.size();
     for (size_t i = 0; i < initial_mono; ++i) {
         const auto inst = res_.mono_fns[i];

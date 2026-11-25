@@ -1155,6 +1155,55 @@ fn main() -> i64 {
     check(status == 0 && output == "coherent traits\n", "trait associated types and strengthened effects run natively");
 }
 
+void test_wave1_generic_trait_heads() {
+    expect_compile_error("E0721", R"(
+package coherence
+struct Pair[A, B] {}
+trait Check {}
+impl[T] Check for Pair[T, T] {}
+impl Check for Pair[i64, i64] {}
+)");
+    expect_compile_error("E0721", R"(
+package coherence
+struct Box[T] {}
+trait Check {}
+impl[T] Check for Box[Option[T]] {}
+impl Check for Box[Option[i64]] {}
+)");
+    expect_compile_error("E0723", R"(
+struct Box[T] {}
+trait Check { fn check(self) }
+impl[T] Check for Box[T] {}
+)");
+
+    const TestSources sources("generic_traits");
+    const auto path = sources.put("generic_traits.keel", R"(
+package coherence
+pub struct Box[T] { pub item: T }
+pub struct Pair[A, B] {}
+pub trait Read { type Value; @no_suspend fn read(self) -> Self.Value }
+pub trait Mark {}
+impl[T] Read for Box[T] {
+    type Value = T
+    @no_suspend @pure fn read(self) -> T { return self.item }
+}
+impl[T] Mark for Pair[T, T] {}
+impl Mark for Pair[i64, bool] {}
+fn read_box[T: Read](box: T) -> i64 { return box.read() }
+fn main() -> i64 {
+    let a = Box[i64] { item: 42 }
+    let b = Box[bool] { item: true }
+    assert_eq(read_box(a), 42)
+    if !b.read() { return 1 }
+    println("generic trait heads")
+    return 0
+}
+)");
+    int status = -1;
+    const auto text = compile_and_run_keel(path, "generic_traits", status);
+    check(status == 0 && text == "generic trait heads\n", "independent generic implementations specialize and run");
+}
+
 void test_wave1_effect_contracts() {
     expect_compile_error("E0209", "fn work() {}; @pure fn wrapper() { work() }");
     expect_compile_error("E0209", R"(@pure fn wrapper() { println("effect") })");
@@ -2050,6 +2099,7 @@ ENDFN
 int main() {
     test_wave1_metadata();
     test_wave1_trait_completeness();
+    test_wave1_generic_trait_heads();
     test_wave1_effect_contracts();
     test_wave1_ownership_errors();
     test_wave1_value_and_ownership_runtime();
