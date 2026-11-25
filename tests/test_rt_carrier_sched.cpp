@@ -1,9 +1,14 @@
 #include "keel/runtime/rt_sync.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_conc.h"
 
+#include <array>
+#include <atomic>
+#include <cfenv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <semaphore>
 #include <thread>
 
@@ -62,6 +67,36 @@ void test_raw_carrier_smoke() {
     require(keel_wait_op_park(&wait, keel_monotonic_now_ns() + 1'000'000) == KEEL_WAIT_TIMED_OUT,
             "raw wait did not expire");
     keel_wait_op_destroy(&wait);
+}
+
+void test_wait_arbitration() {
+    keel_wait_op_t op;
+    require(keel_wait_op_init(&op), "wait operation failed to arm");
+    keel_carrier_wait_queue_t queue;
+    keel_carrier_wait_queue_init(&queue);
+    keel_carrier_wait_node_t first{nullptr, nullptr, nullptr, &op, 0};
+    keel_carrier_wait_node_t second{nullptr, nullptr, nullptr, &op, 1};
+    keel_carrier_wait_queue_push(&queue, &first);
+    keel_carrier_wait_queue_push(&queue, &second);
+    require(queue.head == &first && queue.tail == &second && queue.count == 2,
+            "wait registrations were not linked in FIFO order");
+
+    std::atomic<unsigned> winners{0};
+    auto contend = [&](size_t index) {
+        if (keel_wait_op_try_complete(&op, KEEL_WAIT_COMPLETED, index, index + 100)) ++winners;
+    };
+    std::thread a(contend, 0), b(contend, 1);
+    require(keel_wait_op_park(&op, keel_monotonic_now_ns() + 2 * second_ns) == KEEL_WAIT_COMPLETED,
+            "winning wait arm did not notify the carrier");
+    a.join();
+    b.join();
+    require(winners == 1 && op.winning_arm < 2 && op.result == op.winning_arm + 100,
+            "wait operation did not publish exactly one winning arm and result");
+    require(keel_carrier_wait_queue_remove(&queue, &second) &&
+            keel_carrier_wait_queue_remove(&queue, &first) && !queue.head && !queue.tail &&
+            queue.count == 0 && !keel_carrier_wait_queue_remove(&queue, &first),
+            "wait registration cleanup did not empty the queue");
+    keel_wait_op_destroy(&op);
 }
 
 void test_stack_pool() {
@@ -147,10 +182,432 @@ void test_scheduler_deadlines() {
     keel_os_sched_destroy(os);
 }
 
+void acquire(std::binary_semaphore& semaphore, const char* message) {
+    require(semaphore.try_acquire_for(10s), message);
+}
+
+template <class Predicate>
+void eventually(Predicate predicate, const char* message) {
+    auto limit = std::chrono::steady_clock::now() + 10s;
+    while (!predicate()) {
+        require(std::chrono::steady_clock::now() < limit, message);
+        std::this_thread::yield();
+    }
+}
+
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+[[gnu::noinline]]
+#endif
+std::thread::id os_thread_id() {
+    // Fetch the OS identity in a new call after a potentially migrating yield.
+    return std::this_thread::get_id();
+}
+
+enum class WakePoint { before_park, before_block, after_switch, stale_while_parked };
+
+struct ParkStress {
+    static constexpr unsigned rounds = 10'000;
+    static constexpr unsigned cases = 4;
+    static constexpr unsigned episodes = rounds * cases;
+    explicit ParkStress(bool coroutine) : coroutine(coroutine) {}
+
+    bool coroutine;
+    std::binary_semaphore published{0};
+    std::binary_semaphore acknowledged{0};
+    keel_carrier_waker_t sent{};
+    WakePoint point{};
+    std::atomic<unsigned> resumed{0};
+    unsigned observed_switches{0};
+    bool observing{false};
+};
+
+void stress_publish(ParkStress& stress, bool wait_for_ack) {
+    keel_waker_retain(stress.sent);
+    stress.published.release();
+    if (wait_for_ack) acquire(stress.acknowledged, "waker did not acknowledge the park race");
+}
+
+void stress_observer(void* arg, keel_switch_stage_t stage) {
+    auto& stress = *static_cast<ParkStress*>(arg);
+    if (!stress.observing) return;
+    if (stage == KEEL_SWITCH_AFTER_RETURN) ++stress.observed_switches;
+    if ((stage == KEEL_SWITCH_BEFORE_PARK && stress.point == WakePoint::before_block) ||
+        (stage == KEEL_SWITCH_AFTER_RETURN && stress.point == WakePoint::after_switch)) {
+        require(keel_carrier_waker_phase(stress.sent) == KEEL_CARRIER_PARKING,
+                "switch observer ran after the park handoff");
+        stress_publish(stress, true);
+    }
+}
+
+void stress_waiter(void* arg) {
+    auto& stress = *static_cast<ParkStress*>(arg);
+    require(keel_current_carrier().hooks->is_coro == stress.coroutine, "unexpected stress carrier");
+    keel_carrier_set_switch_observer(stress_observer, arg);
+    for (unsigned i = 0; i < ParkStress::episodes; ++i) {
+        stress.point = static_cast<WakePoint>(i % ParkStress::cases);
+        auto waker = keel_coro_arm_waker();
+        require(waker.target, "stress waiter failed to arm");
+        stress.sent = waker;
+        stress.observing = true;
+        // A raw carrier's PARKED phase becomes observable only after the
+        // condition wait releases its gate. That is its stack handoff.
+        bool queued = stress.point == WakePoint::stale_while_parked ||
+                      (!stress.coroutine && stress.point == WakePoint::after_switch);
+        if (queued || stress.point == WakePoint::before_park) stress_publish(stress, !queued);
+
+        require(keel_coro_park_with_waker(waker, keel_monotonic_now_ns() + 10 * second_ns),
+                "park/unpark stress lost a wake");
+        if (queued) acquire(stress.acknowledged, "duplicate wake did not complete");
+        require(stress.resumed.fetch_add(1, std::memory_order_relaxed) == i,
+                "a park episode resumed twice");
+        stress.observing = false;
+        keel_coro_disarm_waker(waker);
+        keel_waker_release(waker);
+    }
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+}
+
+void stress_notifier(ParkStress& stress) {
+    keel_carrier_waker_t previous{};
+    for (unsigned i = 0; i < ParkStress::episodes; ++i) {
+        acquire(stress.published, "stress waiter did not publish an episode");
+        auto waker = stress.sent;
+        auto point = stress.point;
+        bool parked = point == WakePoint::stale_while_parked ||
+                      (!stress.coroutine && point == WakePoint::after_switch);
+        if (parked) {
+            eventually([&] { return keel_carrier_waker_phase(waker) == KEEL_CARRIER_PARKED; },
+                       "carrier never committed to park");
+        }
+        keel_waker_wake(previous);
+        if (parked) {
+            require(keel_carrier_waker_phase(waker) == KEEL_CARRIER_PARKED,
+                    "a stale waker resumed a later episode");
+        }
+        keel_waker_wake(waker);
+        keel_waker_wake(waker);
+        keel_waker_release(previous);
+        previous = waker;
+        stress.acknowledged.release();
+    }
+    keel_waker_release(previous);
+}
+
+void test_park_stress() {
+    ParkStress coro{true};
+    auto* ws = keel_ws_sched_create(4, 1);
+    require(ws != nullptr, "could not start park stress workers");
+    std::thread coro_notifier(stress_notifier, std::ref(coro));
+    require(keel_ws_sched_spawn(ws, stress_waiter, &coro) == KEEL_SPAWN_OK, "could not start park stress task");
+    require(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 30 * second_ns),
+            "virtual park stress did not finish");
+    coro_notifier.join();
+    check_drained(keel_ws_sched_stats(ws), 1);
+    require(coro.resumed == ParkStress::episodes && coro.observed_switches == 3 * ParkStress::rounds,
+            "virtual park stress missed an interleaving");
+    keel_ws_sched_destroy(ws);
+
+    ParkStress raw{false};
+    std::thread raw_waiter(stress_waiter, &raw);
+    stress_notifier(raw);
+    raw_waiter.join();
+    require(raw.resumed == ParkStress::episodes && raw.observed_switches == 0,
+            "raw thread did not finish every park episode");
+}
+
+struct BlockWorker {
+    std::binary_semaphore entered{0};
+    std::binary_semaphore leave{0};
+    std::thread::id id;
+};
+
+void hold_worker(void* arg) {
+    auto& worker = *static_cast<BlockWorker*>(arg);
+    worker.id = os_thread_id();
+    worker.entered.release();
+    acquire(worker.leave, "test did not release a blocked worker");
+}
+
+struct Migration {
+    keel_ws_sched_t* scheduler;
+    BlockWorker owner_blocker;
+    std::thread::id original;
+    std::thread::id resumed;
+    keel_context_frame_t* task_frame{};
+    std::atomic<unsigned> restored_roots{0};
+    keel_domain_t domain{};
+    keel_chunk_mgr_t mem_mgr{};
+    keel_cancel_state_t cancel{};
+};
+
+void check_worker_root(void* arg, keel_switch_stage_t stage) {
+    if (stage != KEEL_SWITCH_AFTER_RETURN) return;
+    auto& migration = *static_cast<Migration*>(arg);
+    auto* root = keel_current_frame();
+    static thread_local keel_context_frame_t* worker_root = root;
+    require(root == worker_root && root != migration.task_frame && root->domain == nullptr,
+            "scheduler did not restore its own worker frame");
+    require(!keel_current_carrier().hooks->is_coro &&
+            keel_rt_evaluate_trap("test", "scheduler root trap") == KEEL_TRAP_ISOLATE_TASK,
+            "task context leaked into scheduler execution");
+    migration.restored_roots.fetch_add(1, std::memory_order_relaxed);
+}
+
+void migrating_task(void* arg) {
+    auto& migration = *static_cast<Migration*>(arg);
+    auto initial_frame = keel_current_frame();
+    keel_context_frame_t frame{};
+    frame.domain = &migration.domain;
+    frame.mem_mgr = &migration.mem_mgr;
+    frame.cancel_state = &migration.cancel;
+    frame.deadline_ns = UINT64_C(0x123456789);
+    *keel_current_frame_slot() = &frame;
+    migration.task_frame = &frame;
+    migration.original = os_thread_id();
+    keel_rt_enter_shared_write_lock();
+    keel_carrier_set_switch_observer(check_worker_root, arg);
+    require(std::fesetround(FE_DOWNWARD) == 0, "could not set task rounding mode");
+    require(keel_ws_sched_spawn(migration.scheduler, hold_worker, &migration.owner_blocker) == KEEL_SPAWN_OK,
+            "could not seed the original worker's deque");
+
+    keel_coro_yield();
+
+    migration.resumed = os_thread_id();
+    require(migration.original != migration.resumed, "yielded task did not migrate");
+    require(keel_current_frame() == &frame && frame.domain == &migration.domain &&
+            frame.mem_mgr == &migration.mem_mgr && frame.cancel_state == &migration.cancel &&
+            frame.deadline_ns == UINT64_C(0x123456789), "task frame did not migrate intact");
+    require(frame.shared_write_lock_depth == 1 && std::fegetround() == FE_DOWNWARD &&
+            keel_rt_evaluate_trap("test", "migrated task trap") == KEEL_TRAP_POISON_AND_ABORT,
+            "migration lost task-local lock depth or floating-point control");
+    keel_rt_exit_shared_write_lock();
+    *keel_current_frame_slot() = initial_frame;
+}
+
+void test_forced_migration(keel_ws_sched_t* ws) {
+    std::array<BlockWorker, 3> other_workers;
+    for (auto& worker : other_workers) {
+        require(keel_ws_sched_spawn(ws, hold_worker, &worker) == KEEL_SPAWN_OK, "could not reserve other worker");
+    }
+    for (auto& worker : other_workers) acquire(worker.entered, "four workers were not running concurrently");
+
+    Migration migration{};
+    migration.scheduler = ws;
+    require(keel_ws_sched_spawn(ws, migrating_task, &migration) == KEEL_SPAWN_OK, "could not spawn migration task");
+    acquire(migration.owner_blocker.entered, "original owner did not take its next local task");
+    require(migration.owner_blocker.id == migration.original, "local deque was not seeded by the yielding worker");
+    // A is blocked. The first released worker must steal the yielded task.
+    other_workers[0].leave.release();
+    eventually([&] { return migration.restored_roots.load(std::memory_order_relaxed) == 2; },
+               "thief did not dispatch the yielded task with its own root");
+    migration.owner_blocker.leave.release();
+    for (size_t i = 1; i < other_workers.size(); ++i) other_workers[i].leave.release();
+
+    require(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 10 * second_ns),
+            "work stealing did not drain");
+    require(migration.resumed == other_workers[0].id && keel_ws_sched_stats(ws).steal_count > 0,
+            "no task moved from the original deque to the thief");
+    check_drained(keel_ws_sched_stats(ws), 5);
+}
+
+constexpr unsigned work_slices = 32;
+constexpr unsigned ops_per_slice = 1024;
+
+struct ChurnTask {
+    uint64_t result;
+    unsigned slices = 0;
+};
+
+uint64_t work_slice(uint64_t val) {
+    for (unsigned i = 0; i < ops_per_slice; ++i) val = (val ^ (val >> 17)) * UINT64_C(0x9e3779b97f4a7c15);
+    return val;
+}
+
+void churn_task(void* arg) {
+    auto& task = *static_cast<ChurnTask*>(arg);
+    auto* frame = keel_current_frame();
+    for (unsigned i = 0; i < work_slices; ++i) {
+        require(keel_current_frame() == frame && task.slices == i, "churn task frame or execution count changed");
+        task.result = work_slice(task.result);
+        ++task.slices;
+        keel_coro_yield();
+    }
+}
+
+void test_work_stealing_and_stack_churn() {
+    auto* ws = keel_ws_sched_create(4, 0);
+    require(ws && keel_ws_sched_num_workers(ws) == 4, "incorrect worker limit");
+    test_forced_migration(ws);
+    constexpr uint64_t batches = 3, batch_size = 96;
+    for (uint64_t batch = 0; batch < batches; ++batch) {
+        std::array<ChurnTask, batch_size> tasks{};
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            tasks[i].result = batch * batch_size + i + 1;
+            require(keel_ws_sched_spawn(ws, churn_task, &tasks[i]) == KEEL_SPAWN_OK, "stack churn admission failed");
+        }
+        require(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 10 * second_ns), "stack churn did not drain");
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            uint64_t expect = batch * batch_size + i + 1;
+            for (unsigned slice = 0; slice < work_slices; ++slice) expect = work_slice(expect);
+            require(tasks[i].slices == work_slices && tasks[i].result == expect, "stack churn lost or duplicated work");
+        }
+    }
+
+    auto stack_stats = keel_ws_sched_stack_stats(ws);
+    require(stack_stats.pool_reused > 0 && stack_stats.live_stacks == 0 && stack_stats.cached_stacks <= 64,
+            "stack pool reuse or live count was incorrect after task drain");
+    check_drained(keel_ws_sched_stats(ws), 5 + batches * batch_size);
+
+    uint64_t dispatches = 0;
+    for (size_t i = 0; i < keel_ws_sched_num_workers(ws); ++i) {
+        keel_ws_worker_stats_t worker{};
+        require(keel_ws_sched_worker_stats(ws, i, &worker) && worker.dispatch_count > 0,
+                "a worker did not execute tasks");
+        dispatches += worker.dispatch_count;
+    }
+    require(dispatches == 6 + batches * batch_size * (1 + work_slices),
+            "per-worker dispatch counts lost or duplicated work");
+    keel_ws_sched_destroy(ws);
+}
+
+struct RemoteWait {
+    explicit RemoteWait(bool coroutine) : coroutine(coroutine) {}
+    bool coroutine;
+    std::thread::id entered_on;
+    std::thread::id resumed_on;
+    std::binary_semaphore armed{0};
+    keel_carrier_waker_t waker{};
+};
+
+void remote_wait(void* arg) {
+    auto& wait = *static_cast<RemoteWait*>(arg);
+    wait.entered_on = os_thread_id();
+    require(keel_current_carrier().hooks->is_coro == wait.coroutine, "blocking task used the wrong carrier");
+    auto* frame = keel_current_frame();
+    auto waker = keel_coro_arm_waker();
+    require(waker.target, "remote wait arm failed");
+    keel_waker_retain(waker);
+    wait.waker = waker;
+    wait.armed.release();
+    require(keel_coro_park_with_waker(waker, keel_monotonic_now_ns() + 10 * second_ns),
+            "remote wake timed out");
+    keel_coro_disarm_waker(waker);
+    keel_waker_release(waker);
+    wait.resumed_on = os_thread_id();
+    require(wait.entered_on == wait.resumed_on && keel_current_frame() == frame,
+            "a pinned execution moved to another OS thread");
+}
+
+void test_local_affinity() {
+    auto* local = keel_local_sched_create(1);
+    require(local != nullptr, "could not create a local scheduler");
+    RemoteWait wait{true};
+    std::binary_semaphore admitted{0}, may_wake{0};
+    std::thread notifier([&] {
+        require(keel_local_sched_spawn(local, remote_wait, &wait) == KEEL_SPAWN_OK, "local inbound spawn failed");
+        require(!keel_local_sched_wait_idle(local, 0), "foreign thread drove a local scheduler");
+        admitted.release();
+        acquire(wait.armed, "local task did not arm");
+        acquire(may_wake, "local drain did not return");
+        require(keel_carrier_waker_phase(wait.waker) == KEEL_CARRIER_PARKED, "local waiter was never parked");
+        keel_waker_wake(wait.waker);
+    });
+    acquire(admitted, "local scheduler did not accept foreign spawn");
+    require(!keel_local_sched_wait_idle(local, keel_monotonic_now_ns() + 50'000'000),
+            "local wait_idle ignored an active parked task");
+    auto stats = keel_local_sched_stats(local);
+    require(stats.active_tasks == 1 && stats.spawned_total == 1 && stats.completed_total == 0,
+            "local wait timeout changed task accounting");
+    require(keel_local_sched_spawn(local, remote_wait, &wait) == KEEL_SPAWN_OVERLOADED,
+            "parked local task did not consume capacity");
+    may_wake.release();
+    require(keel_local_sched_wait_idle(local, keel_monotonic_now_ns() + 10 * second_ns),
+            "remote wake failed to drain local task");
+    notifier.join();
+    require(wait.resumed_on == os_thread_id(), "local task did not resume on the creating thread");
+    check_drained(keel_local_sched_stats(local), 1);
+    require(keel_local_sched_stack_stats(local).live_stacks == 0, "local stack remained checked out");
+    keel_local_sched_destroy(local);
+    keel_waker_wake(wait.waker); // A retained waker is safe after its manager has been destroyed.
+    keel_waker_release(wait.waker);
+}
+
+void test_os_manager() {
+    auto* os = keel_os_sched_create(2);
+    require(os != nullptr, "could not create OS scheduler");
+    RemoteWait first{false}, second{false};
+    require(keel_os_sched_spawn(os, remote_wait, &first) == KEEL_SPAWN_OK &&
+            keel_os_sched_spawn(os, remote_wait, &second) == KEEL_SPAWN_OK,
+            "OS manager failed to spawn two threads");
+    acquire(first.armed, "first OS task did not arm");
+    acquire(second.armed, "second OS task did not arm");
+    require(first.entered_on != second.entered_on && first.entered_on != os_thread_id() &&
+            second.entered_on != os_thread_id(), "OS manager did not use one OS thread per task");
+    eventually([&] {
+        return keel_carrier_waker_phase(first.waker) == KEEL_CARRIER_PARKED &&
+               keel_carrier_waker_phase(second.waker) == KEEL_CARRIER_PARKED;
+    }, "OS tasks did not enter the condition wait");
+    require(keel_os_sched_spawn(os, remote_wait, &first) == KEEL_SPAWN_OVERLOADED,
+            "parked OS tasks did not consume capacity");
+    require(!keel_os_sched_wait_idle(os, keel_monotonic_now_ns() + 1'000'000),
+            "OS scheduler returned while its tasks were parked");
+    keel_waker_wake(first.waker);
+    keel_waker_wake(second.waker);
+    require(keel_os_sched_wait_idle(os, keel_monotonic_now_ns() + 10 * second_ns), "OS scheduler did not drain");
+    check_drained(keel_os_sched_stats(os), 2);
+    keel_os_sched_destroy(os);
+    keel_waker_wake(first.waker);
+    keel_waker_release(first.waker);
+    keel_waker_release(second.waker);
+}
+
+void test_worker_idle_sleep() {
+    auto* ws = keel_ws_sched_create(4, 0);
+    require(ws != nullptr, "could not create workers for idle sleep test");
+    auto all_sleeping = [ws] {
+        for (size_t i = 0; i < keel_ws_sched_num_workers(ws); ++i) {
+            keel_ws_worker_stats_t worker{};
+            if (!keel_ws_sched_worker_stats(ws, i, &worker) || !worker.sleeping || worker.idle_wait_count == 0)
+                return false;
+        }
+        return true;
+    };
+    eventually(all_sleeping, "idle workers did not enter the condition wait");
+    std::this_thread::sleep_for(20ms);
+    require(all_sleeping(), "idle workers did not stay asleep");
+
+    std::atomic<uint64_t> visits{0};
+    auto visit = [](void* arg) { ++*static_cast<std::atomic<uint64_t>*>(arg); };
+    std::thread producer([&] {
+        for (uint64_t i = 1; i <= 128; ++i) {
+            eventually(all_sleeping, "worker did not sleep again after drain");
+            require(keel_ws_sched_spawn(ws, visit, &visits) == KEEL_SPAWN_OK,
+                    "foreign thread could not inject ready work");
+            require(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 10 * second_ns) && visits == i,
+                    "idle workers missed a foreign enqueue");
+        }
+    });
+    producer.join();
+    check_drained(keel_ws_sched_stats(ws), 128);
+    keel_ws_sched_destroy(ws);
+
+    auto* defaults = keel_ws_sched_create(0, 0);
+    require(defaults && keel_ws_sched_num_workers(defaults) >= 2, "default manager uses fewer than two workers");
+    keel_ws_sched_destroy(defaults);
+}
+
 } // namespace
 
 int main() {
     test_stack_pool();
     test_raw_carrier_smoke();
+    test_wait_arbitration();
     test_scheduler_deadlines();
+    test_park_stress();
+    test_work_stealing_and_stack_churn();
+    test_local_affinity();
+    test_os_manager();
+    test_worker_idle_sleep();
 }
