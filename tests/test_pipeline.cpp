@@ -601,6 +601,12 @@ void test_issue4_visibility_and_bmeta() {
 
 void test_issue3_scalars_and_canonical_error_unions() {
     keel::sema::TypePool tp;
+    check(tp.is_signed_int(tp.i8_type()) && tp.int_bit_width(tp.i8_type()) == 8, "i8 is a signed 8-bit integer");
+    check(tp.is_unsigned_int(tp.u64_type()) && tp.int_bit_width(tp.u64_type()) == 64, "u64 is an unsigned 64-bit integer");
+    check(tp.is_int_type(tp.isize_type()) && tp.int_bit_width(tp.isize_type(), 32) == 32 &&
+          tp.int_bit_width(tp.usize_type()) == sizeof(void*) * 8, "pointer-sized integers can use the target width");
+    check(tp.is_float_type(tp.f32_type()) && tp.is_char_type(tp.char_type()) && !tp.is_int_type(tp.char_type()) &&
+          !tp.is_int_type(keel::sema::kInvalidType), "scalar classifiers distinguish integers, floats, and char");
     auto ea = tp.add(keel::sema::SemType{keel::sema::EnumTypeSem{"ErrA", {}}});
     auto eb = tp.add(keel::sema::SemType{keel::sema::EnumTypeSem{"ErrB", {}}});
     auto u_ab = tp.make_error_union({ea, eb});
@@ -928,7 +934,8 @@ ENDFN
     std::filesystem::remove(obj, ec);
 }
 
-void run_kir_v2(const char* name, const char* kir, const std::string& expected, bool release = false) {
+void run_kir_v2(const char* name, const char* kir, const std::string& expected, bool release = false,
+               const char* expected_trap = nullptr) {
     namespace fs = std::filesystem;
     const auto stem = fs::current_path() / (std::string(".kir_v2_") + name);
     const auto exe = stem.string() + ".exe";
@@ -938,9 +945,16 @@ void run_kir_v2(const char* name, const char* kir, const std::string& expected, 
     check(rc == 0, (label + " compiles and links").c_str());
     if (rc == 0) {
         int exit_code = -1;
-        const auto output = run_and_capture("\"" + exe + "\"", exit_code);
-        check(exit_code == 0, (label + " exits successfully").c_str());
-        check(output == expected, (label + " produces the expected output").c_str());
+        const auto command = "\"" + exe + "\"";
+        if (expected_trap) {
+            const auto output = run_and_capture(command + " 2>&1", exit_code);
+            check(exit_code != 0 && output.find("keel runtime trap") != std::string::npos &&
+                  output.find(expected_trap) != std::string::npos, (label + " traps: " + expected_trap).c_str());
+        } else {
+            const auto output = run_and_capture(command, exit_code);
+            check(exit_code == 0, (label + " exits successfully").c_str());
+            check(output == expected, (label + " produces the expected output").c_str());
+        }
     }
     fs::remove(exe);
     fs::remove(obj);
@@ -968,6 +982,176 @@ ENDFN
 STRUCT Outer p:struct:Point
 STRUCT_C Point [x:i64 y:i64]
 )", "KIR=\"v2\"\\\n");
+}
+
+void test_kir_v2_fixed_width_scalars() {
+    const char* kir = R"(KIR 2
+EXT unused_scalar_ext f32 [i8 u16 isize usize char]
+STRUCT Sample signed:i16 letter:char
+ENUM Failure Code(u16)
+ENUM Other Missing
+FN expect void condition:bool
+EXPR (call assert_eq (cast i64 (var condition)) (int 1))
+ENDFN
+FN precision32 f32 x:f32
+RET (un - (bin / (bin * (bin - (bin + (var x) (scalar f32 1)) (var x)) (scalar f32 4)) (scalar f32 2)))
+ENDFN
+FN precision64 f64 x:f64
+RET (un - (bin / (bin * (bin - (bin + (var x) (scalar f64 1)) (var x)) (scalar f64 4)) (scalar f64 2)))
+ENDFN
+FN narrow_result res:f32:Failure x:f64
+RET (wrap ok res:f32:Failure (cast f32 (var x)))
+ENDFN
+FN size_result errunion:usize:Failure,Other x:isize
+RET (wrap ok errunion:usize:Failure,Other (cast usize (var x)))
+ENDFN
+FN main i64
+LET byte u8 (scalar u8 255)
+EXPR (call expect (bin > (var byte) (scalar u8 127)))
+EXPR (call expect (bin == (bin / (var byte) (scalar u8 2)) (scalar u8 127)))
+EXPR (call expect (bin == (bin % (var byte) (scalar u8 2)) (scalar u8 1)))
+EXPR (call expect (bin == (bin >> (var byte) (scalar u8 1)) (scalar u8 127)))
+EXPR (call expect (bin == (bin & (var byte) (scalar u8 0xF0)) (scalar u8 240)))
+LET signed_byte i8 (scalar i8 -128)
+EXPR (call expect (bin < (var signed_byte) (scalar i8 0)))
+EXPR (call expect (bin == (bin / (var signed_byte) (scalar i8 3)) (scalar i8 -42)))
+EXPR (call expect (bin == (bin % (var signed_byte) (scalar i8 3)) (scalar i8 -2)))
+EXPR (call expect (bin == (bin % (var signed_byte) (scalar i8 -1)) (scalar i8 0)))
+EXPR (call expect (bin == (bin >> (var signed_byte) (scalar i8 1)) (scalar i8 -64)))
+EXPR (call assert_eq (cast i64 (var signed_byte)) (int -128))
+LET word u32 (scalar u32 4294967295)
+EXPR (call expect (bin >= (var word) (scalar u32 2147483648)))
+EXPR (call expect (bin == (bin / (var word) (scalar u32 2)) (scalar u32 2147483647)))
+EXPR (call expect (bin == (bin % (var word) (scalar u32 2)) (scalar u32 1)))
+LET signed_word i32 (scalar i32 -2147483648)
+EXPR (call expect (bin <= (var signed_word) (scalar i32 -1)))
+EXPR (call expect (bin == (bin / (var signed_word) (scalar i32 3)) (scalar i32 -715827882)))
+EXPR (call expect (bin == (bin % (var signed_word) (scalar i32 3)) (scalar i32 -2)))
+LET max u64 (scalar u64 18446744073709551615)
+EXPR (call expect (bin > (var max) (scalar u64 9223372036854775808)))
+EXPR (call expect (bin == (bin / (var max) (scalar u64 2)) (scalar u64 9223372036854775807)))
+EXPR (call expect (bin == (bin % (var max) (scalar u64 2)) (scalar u64 1)))
+EXPR (call assert_eq (cast i64 (var max)) (int -1))
+EXPR (call expect (bin == (cast u8 (var max)) (var byte)))
+EXPR (call assert_eq (scalar i64 -9223372036854775808) (int -9223372036854775808))
+
+LET codepoint u32 (scalar u32 0x10FFFF)
+LET value Sample (struct Sample signed=(scalar i16 -32768) letter=(cast char (var codepoint)))
+EXPR (call assert_eq (cast i64 (field (var value) signed 0)) (int -32768))
+EXPR (call expect (bin == (field (var value) letter 1) (scalar char 0x10FFFF)))
+EXPR (call expect (bin > (field (var value) letter 1) (scalar char 0)))
+EXPR (call assert_eq (cast i64 (field (var value) letter 1)) (int 1114111))
+EXPR (call expect (bin == (cast u8 (field (var value) letter 1)) (var byte)))
+MATCH (enum Failure Code 0 (scalar u16 65535))
+ARM variant:Failure:0:code:u16
+EXPR (call assert_eq (cast i64 (var code)) (int 65535))
+ENDMATCH
+LET size usize (catch (call size_result (scalar isize -1)) err errunion:Failure,Other (scalar usize 0))
+EXPR (call expect (bin > (var size) (scalar usize 0)))
+EXPR (call expect (scalar bool 1))
+
+LET f f32 (catch (call narrow_result (scalar f64 16777217)) err Failure (scalar f32 0))
+EXPR (call expect (bin == (var f) (scalar f32 16777216)))
+EXPR (call expect (bin == (cast f64 (call precision32 (var f))) (scalar f64 0)))
+EXPR (call expect (bin == (call precision64 (scalar f64 16777216)) (scalar f64 -2)))
+EXPR (call expect (bin > (cast f64 (var max)) (scalar f64 0)))
+EXPR (call expect (bin < (cast f32 (var signed_byte)) (scalar f32 0)))
+LET signed_fraction f32 (scalar f32 -128.75)
+LET unsigned_fraction f64 (scalar f64 18446744073709549568)
+EXPR (call expect (bin == (cast i8 (var signed_fraction)) (var signed_byte)))
+EXPR (call expect (bin == (cast u64 (var unsigned_fraction)) (scalar u64 18446744073709549568)))
+EXPR (call expect (bin == (cast u16 (scalar f64 -0.75)) (scalar u16 0)))
+EXPR (call println (str "fixed-width scalars"))
+RET (int 0)
+ENDFN
+)";
+    run_kir_v2("fixed_width_scalars", kir, "fixed-width scalars\n");
+    run_kir_v2("fixed_width_scalars_release", kir, "fixed-width scalars\n", true);
+}
+
+void test_kir_v2_fixed_width_intops() {
+    struct IntOpCase {
+        const char* type;
+        const char* op;
+        const char* lhs;
+        const char* rhs;
+        const char* wrapped;
+        const char* saturated;
+        const char* result_for_6_and_2;
+    };
+    const IntOpCase cases[] = {
+        {"i8", "add", "127", "1", "-128", "127", "8"},
+        {"i8", "sub", "-128", "1", "127", "-128", "4"},
+        {"i8", "mul", "-64", "3", "64", "-128", "12"},
+        {"i32", "add", "2147483647", "1", "-2147483648", "2147483647", "8"},
+        {"i32", "sub", "-2147483648", "1", "2147483647", "-2147483648", "4"},
+        {"i32", "mul", "-2147483648", "-1", "-2147483648", "2147483647", "12"},
+        {"u8", "add", "255", "1", "0", "255", "8"},
+        {"u8", "sub", "0", "1", "255", "0", "4"},
+        {"u8", "mul", "128", "3", "128", "255", "12"},
+        {"u64", "add", "18446744073709551615", "1", "0", "18446744073709551615", "8"},
+        {"u64", "sub", "0", "1", "18446744073709551615", "0", "4"},
+        {"u64", "mul", "9223372036854775808", "3", "9223372036854775808", "18446744073709551615", "12"},
+    };
+    std::ostringstream kir;
+    kir << "KIR 2\nFN main void\n";
+    for (const auto& test : cases) {
+        const auto scalar = [&](const char* value) { return std::string("(scalar ") + test.type + " " + value + ")"; };
+        const auto intop = [&](const char* mode, const std::string& lhs, const std::string& rhs) {
+            return std::string("(intop ") + mode + "_" + test.op + " " + lhs + " " + rhs + ")";
+        };
+        const auto expect = [&](const std::string& value, const char* expected) {
+            kir << "EXPR (call assert_eq (cast i64 (bin == " << value << ' ' << scalar(expected) << ")) (int 1))\n";
+        };
+        kir << "LET lhs " << test.type << ' ' << scalar(test.lhs) << '\n';
+        kir << "LET rhs " << test.type << ' ' << scalar(test.rhs) << '\n';
+        expect(intop("wrapping", "(var lhs)", "(var rhs)"), test.wrapped);
+        expect(intop("saturating", "(var lhs)", "(var rhs)"), test.saturated);
+        expect("(orelse " + intop("checked", "(var lhs)", "(var rhs)") + " " + scalar("42") + ")", "42");
+        expect("(orelse " + intop("checked", scalar("6"), scalar("2")) + " " + scalar("42") + ")",
+               test.result_for_6_and_2);
+    }
+    kir << "ENDFN\n";
+    const auto program = kir.str();
+    run_kir_v2("fixed_width_intops", program.c_str(), "");
+    run_kir_v2("fixed_width_intops_release", program.c_str(), "", true);
+}
+
+void test_kir_v2_scalar_traps() {
+    struct TrapCase {
+        const char* name;
+        const char* type;
+        const char* literal;
+        const char* expr;
+        const char* message;
+    };
+    constexpr auto char_trap = "invalid unicode scalar value in char cast";
+    constexpr auto float_trap = "float to integer cast out of range or NaN";
+    const TrapCase cases[] = {
+        {"cast_surrogate", "u32", "0xD800", "(cast char (var x))", char_trap},
+        {"cast_above_unicode", "u32", "0x110000", "(cast char (var x))", char_trap},
+        {"cast_char_before_truncation", "u64", "4294967361", "(cast char (var x))", char_trap},
+        {"cast_negative_char", "i8", "-1", "(cast char (var x))", char_trap},
+        {"cast_nan", "f32", "nan", "(cast i8 (var x))", float_trap},
+        {"cast_signed_too_high", "f32", "128", "(cast i8 (var x))", float_trap},
+        {"cast_signed_too_low", "f64", "-129", "(cast i8 (var x))", float_trap},
+        {"cast_unsigned_too_high", "f64", "18446744073709551616", "(cast u64 (var x))", float_trap},
+        {"cast_unsigned_too_low", "f64", "-1", "(cast u64 (var x))", float_trap},
+        {"unsigned_division_by_zero", "u8", "0", "(bin / (scalar u8 127) (var x))", "division by zero"},
+        {"unsigned_remainder_by_zero", "u32", "0", "(bin % (scalar u32 42) (var x))", "modulo by zero"},
+        {"signed_division_overflow", "i8", "-128", "(bin / (var x) (scalar i8 -1))", "signed division overflow"},
+        {"signed_add_overflow", "i8", "127", "(bin + (var x) (scalar i8 1))", "integer overflow"},
+        {"unsigned_sub_overflow", "u8", "0", "(bin - (var x) (scalar u8 1))", "integer overflow"},
+        {"unsigned_mul_overflow", "u64", "18446744073709551615", "(bin * (var x) (scalar u64 2))", "integer overflow"},
+        {"shift_width", "u8", "8", "(bin >> (scalar u8 255) (var x))", "shift count out of bounds"},
+    };
+    for (const auto& test : cases) {
+        std::ostringstream kir;
+        kir << "KIR 2\nFN exercise void x:" << test.type << "\nEXPR " << test.expr << "\nENDFN\n"
+            << "FN main void\nEXPR (call exercise (scalar " << test.type << ' ' << test.literal << "))\nENDFN\n";
+        const auto program = kir.str();
+        run_kir_v2(test.name, program.c_str(), "", true, test.message);
+    }
 }
 
 void test_kir_v2_match() {
@@ -1342,6 +1526,19 @@ void test_kir_deserialization_errors() {
         {"invalid dyn call index", "KIR 2\nTRAIT T get()->i64\nFN f i64 x:dyn:T\nRET (dyn_call T 2 i64 (var x))\nENDFN\n"},
         {"bad call arity", "KIR 2\nFN main void\nEXPR (call print_i64)\nENDFN\n"},
         {"extra expression operand", "KIR 2\nFN main void\nEXPR (int 1 2)\nENDFN\n"},
+        {"u8 scalar overflow", "KIR 2\nFN main void\nEXPR (scalar u8 256)\nENDFN\n"},
+        {"i8 scalar underflow", "KIR 2\nFN main void\nEXPR (scalar i8 -129)\nENDFN\n"},
+        {"negative unsigned literal", "KIR 2\nFN main void\nEXPR (scalar u16 -1)\nENDFN\n"},
+        {"u64 scalar overflow", "KIR 2\nFN main void\nEXPR (scalar u64 18446744073709551616)\nENDFN\n"},
+        {"f32 scalar overflow", "KIR 2\nFN main void\nEXPR (scalar f32 1e40)\nENDFN\n"},
+        {"malformed float scalar", "KIR 2\nFN main void\nEXPR (scalar f64 1.5abc)\nENDFN\n"},
+        {"surrogate char literal", "KIR 2\nFN main void\nEXPR (scalar char 0xD800)\nENDFN\n"},
+        {"char literal above Unicode range", "KIR 2\nFN main void\nEXPR (scalar char 0x110000)\nENDFN\n"},
+        {"intop on f32", "KIR 2\nFN main void\nEXPR (intop wrapping_add (scalar f32 1) (scalar f32 2))\nENDFN\n"},
+        {"intop on f64", "KIR 2\nFN main void\nEXPR (intop saturating_sub (float 1) (float 2))\nENDFN\n"},
+        {"intop on bool", "KIR 2\nFN main void\nEXPR (intop checked_mul (bool 1) (bool 0))\nENDFN\n"},
+        {"intop on strings", "KIR 2\nFN main void\nEXPR (intop checked_add (str \"1\") (str \"2\"))\nENDFN\n"},
+        {"intop with mixed signedness", "KIR 2\nFN main void\nEXPR (intop checked_add (scalar u8 1) (scalar i8 2))\nENDFN\n"},
         {"non-place assignment", "KIR 2\nFN main void\nSET (int 1) (int 2)\nENDFN\n"},
         {"wrong block closer", "KIR 2\nFN main void\nIF (bool 1)\nENDWHILE\nENDFN\n"},
         {"missing defer closer", "KIR 2\nFN main void\nDEFER\nENDFN\n"},
@@ -1415,6 +1612,9 @@ int main() {
     test_context_slot_monomorphic_devirt_release_aot();
     test_kir_backend_c_abi();
     test_kir_v2_structs_and_scalars();
+    test_kir_v2_fixed_width_scalars();
+    test_kir_v2_fixed_width_intops();
+    test_kir_v2_scalar_traps();
     test_kir_v2_match();
     test_kir_v2_defers_and_loops();
     test_kir_v2_try_catch_and_context();
