@@ -222,6 +222,132 @@ void test_reactor_descriptor_reuse() {
 }
 #endif
 
+struct OffloadCall {
+    keel_offload_pool_t* pool;
+    keel_cancel_state_t* cancel = nullptr;
+    bool block = false;
+    std::binary_semaphore entered{0};
+    std::binary_semaphore release{0};
+    std::binary_semaphore parking{0};
+    std::binary_semaphore done{0};
+    keel_io_err_t result = KEEL_IO_OTHER;
+    int64_t value = -1;
+};
+
+int64_t blocking_call(void* arg) {
+    auto& call = *static_cast<OffloadCall*>(arg);
+    require(!keel_current_carrier().hooks->is_coro, "blocking call ran on a virtual thread");
+    call.entered.release();
+    if (call.block) {
+        require(call.release.try_acquire_for(4s), "blocking call was never released");
+        std::this_thread::sleep_for(2ms);
+    }
+    return 42;
+}
+
+void submit_offload(void* arg) {
+    auto& call = *static_cast<OffloadCall*>(arg);
+    keel_carrier_set_switch_observer(before_park, &call.parking);
+    if (call.pool) {
+        call.result = keel_offload_pool_run(call.pool, blocking_call, &call, call.cancel, &call.value);
+    } else {
+        call.value = keel_ffi_offload_blocking(blocking_call, &call);
+        call.result = KEEL_IO_OK;
+    }
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+    call.done.release();
+}
+
+void test_offload_saturation() {
+    auto* pool = keel_offload_pool_create(2, 1);
+    auto* sched = keel_local_sched_create(8);
+    require(pool && sched, "offload test setup failed");
+    keel_cancel_source_t running_cancel, queued_cancel;
+    keel_cancel_source_init(&running_cancel);
+    keel_cancel_source_init(&queued_cancel);
+    OffloadCall first{pool, keel_cancel_source_token(&running_cancel), true};
+    OffloadCall second{pool, nullptr, true};
+    OffloadCall queued{pool, keel_cancel_source_token(&queued_cancel)};
+    OffloadCall excess{pool};
+    auto spawn = [&](OffloadCall& call) {
+        require(keel_local_sched_spawn(sched, submit_offload, &call) == KEEL_SPAWN_OK,
+                "could not spawn offload caller");
+    };
+    spawn(first);
+    std::thread controller([&] {
+        require(first.entered.try_acquire_for(2s), "first offload worker did not start");
+        spawn(second);
+        require(second.entered.try_acquire_for(2s), "second offload worker did not start");
+        spawn(queued);
+        require(queued.parking.try_acquire_for(2s), "offload did not enter the bounded queue");
+        spawn(excess);
+        require(excess.done.try_acquire_for(2s) && excess.result == KEEL_IO_WOULD_BLOCK,
+                "full offload queue admitted excess work");
+        std::binary_semaphore beat{0};
+        require(keel_local_sched_spawn(sched, heartbeat, &beat) == KEEL_SPAWN_OK &&
+                    beat.try_acquire_for(2s),
+                "saturated pool stalled the virtual-thread worker");
+
+        keel_cancel_source_cancel(&queued_cancel);
+        require(queued.done.try_acquire_for(2s) && queued.result == KEEL_IO_CANCELED,
+                "queued cancellation waited for a running job");
+        keel_cancel_source_cancel(&running_cancel);
+        require(!first.done.try_acquire(), "running cancellation released its argument early");
+        first.release.release();
+        second.release.release();
+    });
+    require(keel_local_sched_wait_idle(sched, keel_monotonic_now_ns() + 6 * second_ns),
+            "offload scheduler did not drain");
+    controller.join();
+    require(first.result == KEEL_IO_CANCELED && first.value == -1,
+            "running cancellation did not win after execution returned");
+    require(second.result == KEEL_IO_OK && second.value == 42, "offload result was lost");
+    require(!queued.entered.try_acquire() && !excess.entered.try_acquire(),
+            "canceled or rejected work executed");
+    keel_local_sched_destroy(sched);
+    keel_offload_pool_destroy(pool);
+}
+
+void test_offload_shutdown() {
+    auto* pool = keel_offload_pool_create(1, 1);
+    require(pool, "shutdown pool creation failed");
+    OffloadCall running{pool, nullptr, true};
+    OffloadCall queued{pool};
+    std::thread first(submit_offload, &running);
+    require(running.entered.try_acquire_for(2s), "shutdown job did not start");
+    std::thread second(submit_offload, &queued);
+    require(queued.parking.try_acquire_for(2s), "shutdown job did not queue");
+    std::binary_semaphore destroying{0};
+    std::thread shutdown([&] {
+        destroying.release();
+        keel_offload_pool_destroy(pool);
+    });
+    require(destroying.try_acquire_for(2s), "shutdown did not start");
+    running.release.release();
+    shutdown.join();
+    first.join();
+    second.join();
+    require(running.result == KEEL_IO_OK && queued.result == KEEL_IO_OK && queued.value == 42,
+            "shutdown did not drain accepted jobs");
+}
+
+void test_legacy_offload() {
+    OffloadCall raw{nullptr};
+    auto thread = keel_os_thread_id();
+    auto check_thread = [](void* arg) -> int64_t {
+        return keel_os_thread_is_current(*static_cast<keel_os_thread_id_t*>(arg)) ? 42 : -1;
+    };
+    require(keel_ffi_offload_blocking(check_thread, &thread) == 42, "raw fallback switched threads");
+    require(keel_ffi_offload_blocking(nullptr, nullptr) == 0, "null FFI legacy result changed");
+    auto* sched = keel_local_sched_create(1);
+    require(sched && keel_local_sched_spawn(sched, submit_offload, &raw) == KEEL_SPAWN_OK,
+            "default pool test setup failed");
+    require(keel_local_sched_wait_idle(sched, keel_monotonic_now_ns() + 2 * second_ns) &&
+                raw.result == KEEL_IO_OK && raw.value == 42,
+            "default pool did not execute FFI on a dedicated worker");
+    keel_local_sched_destroy(sched);
+}
+
 }  // namespace
 
 int main() {
@@ -231,5 +357,8 @@ int main() {
 #if !defined(_WIN32)
     test_reactor_descriptor_reuse();
 #endif
+    test_offload_saturation();
+    test_offload_shutdown();
+    test_legacy_offload();
     return 0;
 }

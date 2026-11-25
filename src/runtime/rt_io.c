@@ -254,10 +254,6 @@ void keel_conn_pool_release(keel_conn_pool_t* pool, int slot_idx, void (*destroy
     }
 }
 
-int64_t keel_ffi_offload_blocking(keel_blocking_fn_t fn, void* arg) {
-    return fn ? fn(arg) : 0;
-}
-
 #if !defined(_WIN32)
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -947,4 +943,265 @@ keel_io_err_t keel_reactor_close_fd(keel_reactor_t* reactor, intptr_t fd) {
     keel_os_mutex_unlock(&reactor->gate);
     reactor_wake_waiters(wakes);
     return rc == 0 ? KEEL_IO_OK : KEEL_IO_OTHER;
+}
+
+typedef struct offload_job offload_job_t;
+typedef struct {
+    offload_job_t* head;
+    offload_job_t* tail;
+    size_t count;
+} offload_queue_t;
+
+typedef enum {
+    OFFLOAD_NEW,
+    OFFLOAD_QUEUED,
+    OFFLOAD_RUNNING,
+    OFFLOAD_DONE,
+} offload_phase_t;
+
+struct offload_job {
+    keel_offload_pool_t* pool;
+    offload_job_t* prev;
+    offload_job_t* next;
+    offload_queue_t* queue;
+    keel_blocking_fn_t fn;
+    void* arg;
+    keel_carrier_waker_t waker;
+    offload_phase_t phase;
+    bool canceled;
+    keel_io_err_t status;
+    int64_t result;
+};
+
+struct keel_offload_pool {
+    keel_os_mutex_t gate;
+    keel_os_cond_t available;
+    keel_os_cond_t drained;
+    keel_os_thread_t* workers;
+    size_t worker_count;
+    size_t capacity;
+    size_t users;
+    bool stopping;
+    offload_queue_t queue;
+    offload_queue_t admission;
+};
+
+static KEEL_THREAD_LOCAL keel_offload_pool_t* active_offload_pool;
+
+static void offload_push(offload_queue_t* queue, offload_job_t* job) {
+    job->queue = queue;
+    job->prev = queue->tail;
+    job->next = NULL;
+    if (queue->tail) queue->tail->next = job;
+    else queue->head = job;
+    queue->tail = job;
+    ++queue->count;
+}
+
+static void offload_remove(offload_job_t* job) {
+    offload_queue_t* queue = job->queue;
+    if (job->prev) job->prev->next = job->next;
+    else queue->head = job->next;
+    if (job->next) job->next->prev = job->prev;
+    else queue->tail = job->prev;
+    --queue->count;
+    job->queue = NULL;
+}
+
+static void offload_promote(keel_offload_pool_t* pool) {
+    if (pool->admission.head && pool->queue.count < pool->capacity) {
+        offload_job_t* job = pool->admission.head;
+        offload_remove(job);
+        offload_push(&pool->queue, job);
+        keel_os_cond_signal(&pool->available);
+    }
+}
+
+static keel_carrier_waker_t offload_complete(offload_job_t* job, keel_io_err_t status,
+                                            int64_t result) {
+    job->phase = OFFLOAD_DONE;
+    job->status = status;
+    job->result = result;
+    keel_waker_retain(job->waker);
+    return job->waker;
+}
+
+static void offload_notify(keel_carrier_waker_t waker) {
+    keel_waker_wake(waker);
+    keel_waker_release(waker);
+}
+
+static void offload_cancel(void* arg) {
+    offload_job_t* job = arg;
+    keel_offload_pool_t* pool = job->pool;
+    keel_carrier_waker_t waker = {0};
+    keel_os_mutex_lock(&pool->gate);
+    job->canceled = true;
+    if (job->phase == OFFLOAD_QUEUED) {
+        offload_remove(job);
+        offload_promote(pool);
+        waker = offload_complete(job, KEEL_IO_CANCELED, 0);
+    }
+    keel_os_mutex_unlock(&pool->gate);
+    offload_notify(waker);
+}
+
+static void offload_worker(void* arg) {
+    keel_offload_pool_t* pool = arg;
+    active_offload_pool = pool;
+    keel_os_mutex_lock(&pool->gate);
+    for (;;) {
+        while (!pool->queue.head && !pool->stopping)
+            keel_os_cond_wait(&pool->available, &pool->gate, 0);
+        offload_job_t* job = pool->queue.head;
+        if (!job) break;
+        offload_remove(job);
+        offload_promote(pool);
+        job->phase = OFFLOAD_RUNNING;
+        keel_os_mutex_unlock(&pool->gate);
+
+        int64_t result = job->fn(job->arg);
+
+        keel_os_mutex_lock(&pool->gate);
+        keel_carrier_waker_t waker =
+            offload_complete(job, job->canceled ? KEEL_IO_CANCELED : KEEL_IO_OK, result);
+        keel_os_mutex_unlock(&pool->gate);
+        offload_notify(waker);
+        keel_os_mutex_lock(&pool->gate);
+    }
+    keel_os_mutex_unlock(&pool->gate);
+    active_offload_pool = NULL;
+}
+
+keel_offload_pool_t* keel_offload_pool_create(size_t workers, size_t capacity) {
+    if (!workers || !capacity || workers > SIZE_MAX / sizeof(keel_os_thread_t)) return NULL;
+    keel_offload_pool_t* pool = calloc(1, sizeof(*pool));
+    if (!pool) return NULL;
+    pool->capacity = capacity;
+    pool->workers = calloc(workers, sizeof(*pool->workers));
+    if (!pool->workers) goto free_pool;
+    if (!keel_os_mutex_init(&pool->gate)) goto free_workers;
+    if (!keel_os_cond_init(&pool->available)) goto destroy_gate;
+    if (!keel_os_cond_init(&pool->drained)) goto destroy_available;
+    for (; pool->worker_count < workers; ++pool->worker_count) {
+        if (!keel_os_thread_start(&pool->workers[pool->worker_count], offload_worker, pool)) {
+            keel_offload_pool_destroy(pool);
+            return NULL;
+        }
+    }
+    return pool;
+
+destroy_available:
+    keel_os_cond_destroy(&pool->available);
+destroy_gate:
+    keel_os_mutex_destroy(&pool->gate);
+free_workers:
+    free(pool->workers);
+free_pool:
+    free(pool);
+    return NULL;
+}
+
+void keel_offload_pool_destroy(keel_offload_pool_t* pool) {
+    if (!pool) return;
+    keel_os_mutex_lock(&pool->gate);
+    pool->stopping = true;
+    keel_os_cond_broadcast(&pool->available);
+    keel_os_mutex_unlock(&pool->gate);
+    for (size_t i = 0; i < pool->worker_count; ++i) keel_os_thread_join(pool->workers[i]);
+    keel_os_mutex_lock(&pool->gate);
+    while (pool->users) keel_os_cond_wait(&pool->drained, &pool->gate, 0);
+    keel_os_mutex_unlock(&pool->gate);
+    keel_os_cond_destroy(&pool->drained);
+    keel_os_cond_destroy(&pool->available);
+    keel_os_mutex_destroy(&pool->gate);
+    free(pool->workers);
+    free(pool);
+}
+
+static keel_io_err_t offload_run(keel_offload_pool_t* pool, keel_blocking_fn_t fn, void* arg,
+                                 keel_cancel_state_t* cancel, int64_t* out_res, bool wait_admission) {
+    if (!pool || !fn) return KEEL_IO_OTHER;
+    if (active_offload_pool == pool) return KEEL_IO_WOULD_BLOCK;
+
+    offload_job_t job = {.pool = pool, .fn = fn, .arg = arg, .status = KEEL_IO_OTHER};
+    job.waker = keel_coro_arm_waker();
+    if (!job.waker.target) return KEEL_IO_OTHER;
+
+    keel_os_mutex_lock(&pool->gate);
+    ++pool->users;
+    keel_os_mutex_unlock(&pool->gate);
+    keel_cancel_subscription_t* subscription = keel_cancel_subscribe(cancel, offload_cancel, &job);
+
+    keel_os_mutex_lock(&pool->gate);
+    bool queued = false;
+    if (job.canceled) {
+        job.status = KEEL_IO_CANCELED;
+    } else if (pool->stopping) {
+        job.status = KEEL_IO_CLOSED;
+    } else if (pool->queue.count < pool->capacity) {
+        job.phase = OFFLOAD_QUEUED;
+        offload_push(&pool->queue, &job);
+        keel_os_cond_signal(&pool->available);
+        queued = true;
+    } else if (wait_admission) {
+        job.phase = OFFLOAD_QUEUED;
+        offload_push(&pool->admission, &job);
+        queued = true;
+    } else {
+        job.status = KEEL_IO_WOULD_BLOCK;
+    }
+    keel_os_mutex_unlock(&pool->gate);
+
+    if (queued) keel_coro_park_with_waker(job.waker, 0);
+    keel_coro_disarm_waker(job.waker);
+    keel_waker_release(job.waker);
+    keel_cancel_unsubscribe(subscription);
+    keel_os_mutex_lock(&pool->gate);
+    if (--pool->users == 0) keel_os_cond_signal(&pool->drained);
+    keel_os_mutex_unlock(&pool->gate);
+
+    if (job.status == KEEL_IO_OK && out_res) *out_res = job.result;
+    return job.status;
+}
+
+keel_io_err_t keel_offload_pool_run(keel_offload_pool_t* pool, keel_blocking_fn_t fn, void* arg,
+                                   keel_cancel_state_t* cancel, int64_t* out_res) {
+    return offload_run(pool, fn, arg, cancel, out_res, false);
+}
+
+/* The default pool is process-owned. Explicit pools have a scoped drain API. */
+static keel_offload_pool_t* default_offload_pool;
+#if defined(_WIN32)
+static INIT_ONCE default_pool_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK offload_init_default(PINIT_ONCE once, PVOID arg, PVOID* result) {
+    (void)once;
+    (void)arg;
+    (void)result;
+    default_offload_pool = keel_offload_pool_create(2, 64);
+    return TRUE;
+}
+#else
+static pthread_once_t default_pool_once = PTHREAD_ONCE_INIT;
+
+static void offload_init_default(void) {
+    default_offload_pool = keel_offload_pool_create(2, 64);
+}
+#endif
+
+int64_t keel_ffi_offload_blocking(keel_blocking_fn_t fn, void* arg) {
+    if (!fn) return 0;
+    if (keel_current_carrier().hooks->is_coro) {
+#if defined(_WIN32)
+        InitOnceExecuteOnce(&default_pool_once, offload_init_default, NULL, NULL);
+#else
+        pthread_once(&default_pool_once, offload_init_default);
+#endif
+        int64_t result;
+        if (default_offload_pool &&
+            offload_run(default_offload_pool, fn, arg, NULL, &result, true) == KEEL_IO_OK)
+            return result;
+    }
+    return fn(arg);
 }

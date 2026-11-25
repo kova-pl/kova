@@ -113,6 +113,22 @@ void keel_conn_pool_release(keel_conn_pool_t* pool, int slot_idx, void (*destroy
 
 // Blocking C FFI offload wrapper
 typedef int64_t (*keel_blocking_fn_t)(void* arg);
+typedef struct keel_offload_pool keel_offload_pool_t;
+
+/* Capacity counts queued jobs, in addition to the running jobs. Both
+ * dimensions must be nonzero. */
+keel_offload_pool_t* keel_offload_pool_create(size_t workers, size_t capacity);
+/* Close admission and drain accepted work. Exclude new API calls during
+ * destruction and call from outside the pool and its waiting tasks. */
+void keel_offload_pool_destroy(keel_offload_pool_t* pool);
+/* Parks the current carrier after admission. Returns WOULD_BLOCK if the
+ * queue is full. Cancellation removes queued work promptly, but waits for
+ * running work to finish before returning so fn can safely borrow arg.
+ * Writes out_res only on success. */
+keel_io_err_t keel_offload_pool_run(keel_offload_pool_t* pool, keel_blocking_fn_t fn, void* arg,
+                                   keel_cancel_state_t* cancel, int64_t* out_res);
+/* Virtual threads park for admission and completion on the process-wide
+ * pool. Raw threads and callers without an available pool run inline. */
 int64_t keel_ffi_offload_blocking(keel_blocking_fn_t fn, void* arg);
 
 #ifdef __cplusplus
