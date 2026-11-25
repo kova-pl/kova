@@ -3,6 +3,7 @@
 #include "keel/runtime/rt_types.h"
 
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,28 +17,57 @@
 #endif
 
 static keel_domain_t g_default_domain;
-static bool g_default_domain_booted = false;
+static _Atomic bool g_default_domain_booted;
+static atomic_flag g_default_domain_gate = ATOMIC_FLAG_INIT;
+
+static void keel_lock_default_domain(void) {
+    while (atomic_flag_test_and_set_explicit(&g_default_domain_gate, memory_order_acquire)) {}
+}
 
 void keel_rt_domain_boot(void) {
-    if (!g_default_domain_booted) {
+    keel_lock_default_domain();
+    if (!atomic_load_explicit(&g_default_domain_booted, memory_order_relaxed)) {
         keel_domain_boot(&g_default_domain, 1, 64LL * 1024LL * 1024LL, 0x9e3779b97f4a7c15ULL);
-        g_default_domain_booted = true;
+        atomic_store_explicit(&g_default_domain_booted, true, memory_order_release);
     }
+    atomic_flag_clear_explicit(&g_default_domain_gate, memory_order_release);
 }
 
 void keel_rt_domain_shutdown(void) {
-    if (g_default_domain_booted) {
+    keel_lock_default_domain();
+    if (atomic_load_explicit(&g_default_domain_booted, memory_order_relaxed)) {
         keel_domain_shutdown(&g_default_domain);
-        g_default_domain_booted = false;
+        atomic_store_explicit(&g_default_domain_booted, false, memory_order_release);
     }
+    atomic_flag_clear_explicit(&g_default_domain_gate, memory_order_release);
+}
+
+static void keel_trap_write(const char* text, size_t len) {
+#if defined(_WIN32)
+    DWORD written;
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), text, (DWORD)len, &written, NULL);
+#else
+    while (len != 0) {
+        ssize_t written = write(STDERR_FILENO, text, len);
+        if (written <= 0) return;
+        text += written;
+        len -= (size_t)written;
+    }
+#endif
 }
 
 void keel_trap(const char* msg) {
-    keel_trap_action_t act = keel_rt_evaluate_trap("RuntimeTrap", msg ? msg : "unknown trap");
-    fprintf(stderr, "keel runtime trap (%s): %s\n",
-            act == KEEL_TRAP_POISON_AND_ABORT ? "PoisonAndAbort" : "IsolateTask",
-            msg ? msg : "unknown trap");
-    exit(101);
+    /* The legacy ABI has no frame argument, and resolving a frame can allocate
+     * on a previously unseen OS thread. Capture the identity already available. */
+    uint64_t domain_id = atomic_load_explicit(&g_default_domain_booted, memory_order_acquire) ? 1 : 0;
+    if (keel_rt_record_fatal_packet("RuntimeTrap", msg ? msg : "unknown trap", domain_id, 0)) {
+        static const char prefix[] = "keel runtime trap: ";
+        const keel_fatal_packet_t* packet = keel_rt_get_fatal_packet();
+        keel_trap_write(prefix, sizeof(prefix) - 1);
+        keel_trap_write(packet->message, strlen(packet->message));
+        keel_trap_write("\n", 1);
+    }
+    _Exit(101);
 }
 
 void keel_println(const char* s) {

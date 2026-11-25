@@ -5,6 +5,19 @@
 #include <stdio.h>
 #include <string.h>
 
+#define ATOMIC_FIELD(type, ptr) ((_Atomic type*)(ptr))
+#define ATOMIC_CONST_FIELD(type, ptr) ((const _Atomic type*)(ptr))
+#define BUDGET_CLOSED (UINT32_C(1) << 31)
+
+static void lock_shutdown(keel_domain_t* dom) {
+    while (atomic_exchange_explicit(ATOMIC_FIELD(bool, &dom->shutdown_gate), true,
+                                    memory_order_acquire)) {}
+}
+
+static void unlock_shutdown(keel_domain_t* dom) {
+    atomic_store_explicit(ATOMIC_FIELD(bool, &dom->shutdown_gate), false, memory_order_release);
+}
+
 void keel_domain_boot(keel_domain_t* dom, uint64_t domain_id, int64_t budget_bytes, uint64_t rng_seed) {
     memset(dom, 0, sizeof(*dom));
     dom->domain_id = domain_id;
@@ -13,21 +26,57 @@ void keel_domain_boot(keel_domain_t* dom, uint64_t domain_id, int64_t budget_byt
     dom->accepting_tasks = true;
 }
 
+bool keel_domain_accepts_tasks(const keel_domain_t* dom) {
+    return dom && atomic_load_explicit(ATOMIC_CONST_FIELD(bool, &dom->accepting_tasks),
+                                       memory_order_acquire);
+}
+
+int64_t keel_domain_budget_used(const keel_domain_t* dom) {
+    return dom ? atomic_load_explicit(ATOMIC_CONST_FIELD(int64_t, &dom->used_budget_bytes),
+                                      memory_order_acquire) : 0;
+}
+
+bool keel_domain_on_shutdown(keel_domain_t* dom, keel_shutdown_phase_t phase,
+                             keel_shutdown_fn fn, void* ctx) {
+    if (!dom || !fn || phase < KEEL_SHUTDOWN_CLOSE_ADMISSION ||
+        phase > KEEL_SHUTDOWN_DESTROY_ROOT_MEM) return false;
+    lock_shutdown(dom);
+    bool added = keel_domain_accepts_tasks(dom) &&
+                 dom->shutdown_hook_count < KEEL_DOMAIN_MAX_SHUTDOWN_HOOKS;
+    if (added) {
+        size_t i = dom->shutdown_hook_count++;
+        dom->shutdown_hooks[i].phase = phase;
+        dom->shutdown_hooks[i].fn = fn;
+        dom->shutdown_hooks[i].ctx = ctx;
+    }
+    unlock_shutdown(dom);
+    return added;
+}
+
 void keel_domain_shutdown(keel_domain_t* dom) {
     if (!dom) return;
-    dom->shutdown_count = 0;
-    /* Phase 1: Stop accepting new tasks */
-    dom->accepting_tasks = false;
-    dom->shutdown_phases[dom->shutdown_count++] = 1;
-    /* Phase 2: Cancel and drain TaskManager coroutines & in-flight I/O */
-    dom->shutdown_phases[dom->shutdown_count++] = 2;
-    /* Phase 3: Flush trace telemetry */
-    dom->shutdown_phases[dom->shutdown_count++] = 3;
-    /* Phase 4: Destroy io / clock / rng */
-    dom->shutdown_phases[dom->shutdown_count++] = 4;
-    /* Phase 5: Destroy root MemManager */
-    dom->used_budget_bytes = 0;
-    dom->shutdown_phases[dom->shutdown_count++] = 5;
+    lock_shutdown(dom);
+    bool first = atomic_exchange_explicit(ATOMIC_FIELD(bool, &dom->accepting_tasks), false,
+                                          memory_order_acq_rel);
+    unlock_shutdown(dom);
+    if (!first) return;
+
+    for (keel_shutdown_phase_t phase = KEEL_SHUTDOWN_CLOSE_ADMISSION;
+         phase <= KEEL_SHUTDOWN_DESTROY_ROOT_MEM; ++phase) {
+        for (size_t i = 0; i < dom->shutdown_hook_count; ++i) {
+            if (dom->shutdown_hooks[i].phase == phase) {
+                dom->shutdown_hooks[i].fn(dom, phase, dom->shutdown_hooks[i].ctx);
+            }
+        }
+        if (phase == KEEL_SHUTDOWN_DESTROY_ROOT_MEM) {
+            _Atomic uint32_t* users = ATOMIC_FIELD(uint32_t, &dom->budget_users);
+            atomic_fetch_or_explicit(users, BUDGET_CLOSED, memory_order_acq_rel);
+            while (atomic_load_explicit(users, memory_order_acquire) != BUDGET_CLOSED) {}
+            atomic_store_explicit(ATOMIC_FIELD(int64_t, &dom->used_budget_bytes), 0,
+                                  memory_order_release);
+        }
+        dom->shutdown_phases[dom->shutdown_count++] = phase;
+    }
 }
 
 void keel_task_scope_init(keel_task_scope_t* scope, keel_domain_t* dom,
@@ -45,18 +94,101 @@ void keel_task_scope_init(keel_task_scope_t* scope, keel_domain_t* dom,
     }
 }
 
+static bool budget_enter(keel_domain_t* dom) {
+    if (!dom) return true;
+    _Atomic uint32_t* users = ATOMIC_FIELD(uint32_t, &dom->budget_users);
+    uint32_t count = atomic_load_explicit(users, memory_order_relaxed);
+    do {
+        if (count >= BUDGET_CLOSED - 1) return false;
+    } while (!atomic_compare_exchange_weak_explicit(users, &count, count + 1,
+                                                     memory_order_acquire, memory_order_relaxed));
+    return true;
+}
+
+static void budget_leave(keel_domain_t* dom) {
+    if (dom) atomic_fetch_sub_explicit(ATOMIC_FIELD(uint32_t, &dom->budget_users), 1,
+                                       memory_order_release);
+}
+
+static bool budget_adjust(_Atomic int64_t* used, int64_t limit, int64_t delta) {
+    if (limit <= 0) limit = INT64_MAX;
+    int64_t current = atomic_load_explicit(used, memory_order_relaxed);
+    do {
+        if (delta > limit - current || delta < -current) return false;
+    } while (!atomic_compare_exchange_weak_explicit(used, &current, current + delta,
+                                                     memory_order_acq_rel, memory_order_relaxed));
+    return true;
+}
+
 bool keel_task_budget_charge(keel_task_scope_t* scope, int64_t bytes) {
     if (!scope || bytes <= 0) return true;
-    if (scope->budget_limit > 0 && scope->budget_used + bytes > scope->budget_limit) {
-        return false;
+    keel_domain_t* dom = scope->domain;
+    if (!budget_enter(dom)) return false;
+    _Atomic int64_t* root = dom ? ATOMIC_FIELD(int64_t, &dom->used_budget_bytes) : NULL;
+    bool reserved = !root || budget_adjust(root, dom->root_budget_bytes, bytes);
+    bool charged = reserved && budget_adjust(ATOMIC_FIELD(int64_t, &scope->budget_used),
+                                             scope->budget_limit, bytes);
+    if (reserved && !charged && root) {
+        atomic_fetch_sub_explicit(root, bytes, memory_order_acq_rel);
     }
-    if (scope->domain && scope->domain->root_budget_bytes > 0 &&
-        scope->domain->used_budget_bytes + bytes > scope->domain->root_budget_bytes) {
-        return false;
+    budget_leave(dom);
+    return charged;
+}
+
+bool keel_task_budget_release(keel_task_scope_t* scope, int64_t bytes) {
+    if (!scope || bytes <= 0) return true;
+    keel_domain_t* dom = scope->domain;
+    if (!budget_enter(dom)) return false;
+    bool released = budget_adjust(ATOMIC_FIELD(int64_t, &scope->budget_used), 0, -bytes);
+    if (released && dom) {
+        atomic_fetch_sub_explicit(ATOMIC_FIELD(int64_t, &dom->used_budget_bytes), bytes,
+                                  memory_order_acq_rel);
     }
-    scope->budget_used += bytes;
-    if (scope->domain) scope->domain->used_budget_bytes += bytes;
+    budget_leave(dom);
+    return released;
+}
+
+enum { FATAL_EMPTY, FATAL_WRITING, FATAL_READY };
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "fatal packet requires lock-free publication");
+static _Atomic unsigned int fatal_state;
+static keel_fatal_packet_t fatal_packet;
+
+static void fatal_copy(char* dst, size_t capacity, const char* src) {
+    size_t i = 0;
+    if (src) {
+        while (i + 1 < capacity && src[i]) {
+            dst[i] = src[i];
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
+
+bool keel_rt_record_fatal_packet(const char* kind, const char* message,
+                                 uint64_t domain_id, uint64_t task_id) {
+    unsigned int expected = FATAL_EMPTY;
+    if (!atomic_compare_exchange_strong_explicit(&fatal_state, &expected, FATAL_WRITING,
+                                                  memory_order_relaxed, memory_order_relaxed)) return false;
+    fatal_copy(fatal_packet.kind, sizeof(fatal_packet.kind), kind);
+    fatal_copy(fatal_packet.message, sizeof(fatal_packet.message), message);
+    fatal_packet.domain_id = domain_id;
+    keel_os_thread_id_t tid = keel_os_thread_id();
+    _Static_assert(sizeof(tid) <= sizeof(fatal_packet.thread_id), "unsupported OS thread ID width");
+    memcpy(&fatal_packet.thread_id, &tid, sizeof(tid));
+    fatal_packet.task_id = task_id;
+    fatal_packet.timestamp_ns = keel_monotonic_now_ns();
+    atomic_store_explicit(&fatal_state, FATAL_READY, memory_order_release);
     return true;
+}
+
+const keel_fatal_packet_t* keel_rt_get_fatal_packet(void) {
+    return atomic_load_explicit(&fatal_state, memory_order_acquire) == FATAL_READY
+        ? &fatal_packet : NULL;
+}
+
+void keel_rt_reset_fatal_packet_for_test(void) {
+    memset(&fatal_packet, 0, sizeof(fatal_packet));
+    atomic_store_explicit(&fatal_state, FATAL_EMPTY, memory_order_relaxed);
 }
 
 void keel_rt_enter_shared_write_lock(void) {
