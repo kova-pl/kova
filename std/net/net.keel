@@ -1,6 +1,10 @@
-//! std.net — Pure Keel TCP listener/stream & HTTP/1.1 framing over thin POSIX socket bindings
+//! TCP streams, HTTP/1.1 helpers, and DNS wire codecs.
 
 package std.net
+
+import std.encoding.{ByteString, hex_decode, hex_encode, hex_encode_bytes, u16_encode_be}
+import std.fmt.{fmt_i64}
+import std.text.{byte_len, byte_slice}
 
 pub extern "c" fn keel_tcp_listen_loopback(hint: i64) -> i64
 pub extern "c" fn keel_tcp_local_port(fd: i64) -> i64
@@ -16,6 +20,7 @@ pub enum NetErr {
     AcceptFailed,
     IoFailed,
     BadHttp,
+    BadDns,
 }
 
 pub struct TcpStream {
@@ -107,4 +112,248 @@ pub fn http_parse_status(resp: String) -> Result[i64, NetErr] {
         return Err(NetErr.BadHttp)
     }
     return Ok(d0 * 100 + d1 * 10 + d2)
+}
+
+// DNS messages contain zero bytes. ByteString is the wire representation;
+// the String APIs below carry the same bytes in lowercase hexadecimal.
+pub fn dns_encode_query(id: i64, domain: String, qtype: i64) -> Result[String, NetErr] {
+    if id < 0 || id > 65535 || qtype < 1 || qtype > 65535 {
+        return Err(NetErr.BadDns)
+    }
+    let input = ByteString.from_str(domain)
+    let size = input.len()
+    if size == 0 || size > 254 { return Err(NetErr.BadDns) }
+    let end = if input.at(size - 1) == Some(46 as u8) { size - 1 } else { size }
+    if end > 253 { return Err(NetErr.BadDns) }
+
+    let mut packet = dns_hex_u16(id) ++ "01000001000000000000"
+    let mut start = 0
+    let mut i = 0
+    while i < end {
+        let ch = (input.at(i) orelse 0) as i64
+        if ch == 46 {
+            let count = i - start
+            if count == 0 || count > 63 { return Err(NetErr.BadDns) }
+            packet = packet ++ net_hex_octet(count) ++ hex_encode(byte_slice(domain, start, i))
+            start = i + 1
+        } else if ch <= 32 || ch == 92 || ch >= 127 {
+            return Err(NetErr.BadDns)
+        }
+        i += 1
+    }
+    if end > 0 {
+        let count = end - start
+        if count == 0 || count > 63 { return Err(NetErr.BadDns) }
+        packet = packet ++ net_hex_octet(count) ++ hex_encode(byte_slice(domain, start, end))
+    }
+    return Ok(packet ++ "00" ++ dns_hex_u16(qtype) ++ "0001")
+}
+
+pub fn dns_encode_query_bytes(id: i64, domain: String, qtype: i64) -> Result[ByteString, NetErr] {
+    let packet = try dns_encode_query(id, domain, qtype)
+    return Ok(hex_decode(packet) catch |_| { return Err(NetErr.BadDns) })
+}
+
+fn dns_hex_u16(value: i64) -> String {
+    return hex_encode_bytes(u16_encode_be(value as u16))
+}
+
+fn net_hex_octet(value: i64) -> String {
+    let digits = "0123456789abcdef"
+    let high = value / 16
+    let low = value % 16
+    return byte_slice(digits, high, high + 1) ++ byte_slice(digits, low, low + 1)
+}
+
+pub struct DnsQuestion {
+    pub name: String,
+    pub qtype: i64,
+    pub qclass: i64,
+}
+
+pub struct DnsARecord {
+    pub name: String,
+    pub ttl: i64,
+    pub address: String,
+}
+
+struct DnsQuestionNode {
+    value: DnsQuestion,
+    next: []mut DnsQuestionNode,
+}
+
+struct DnsAnswerNode {
+    value: DnsARecord,
+    next: []mut DnsAnswerNode,
+}
+
+pub struct DnsResponse {
+    pub id: i64,
+    pub flags: i64,
+    pub rcode: i64,
+    pub question_count: i64,
+    pub answer_count: i64,
+    pub authority_count: i64,
+    pub additional_count: i64,
+    pub ipv4_count: i64,
+    questions: []mut DnsQuestionNode,
+    answers: []mut DnsAnswerNode,
+}
+
+impl DnsResponse {
+    pub fn question(self, index: i64) -> Option[DnsQuestion] {
+        if index < 0 || index >= self.question_count { return None }
+        let mut node = self.questions
+        let mut i = 0
+        while i < index {
+            node = node[0].next
+            i += 1
+        }
+        return Some(node[0].value)
+    }
+
+    pub fn answer(self, index: i64) -> Option[DnsARecord] {
+        if index < 0 || index >= self.ipv4_count { return None }
+        let mut node = self.answers
+        let mut i = 0
+        while i < index {
+            node = node[0].next
+            i += 1
+        }
+        return Some(node[0].value)
+    }
+}
+
+struct DnsName {
+    text: String,
+    next: i64,
+}
+
+fn dns_octet(packet: ByteString, index: i64) -> i64 {
+    // Callers verify that all accessed fields fit before reading.
+    return (packet.at(index) orelse 0) as i64
+}
+
+fn dns_u16(packet: ByteString, index: i64) -> i64 {
+    return dns_octet(packet, index) * 256 + dns_octet(packet, index + 1)
+}
+
+fn dns_display_byte(ch: i64) -> String {
+    if ch > 32 && ch < 127 && ch != 46 && ch != 92 {
+        let printable = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+        return byte_slice(printable, ch - 32, ch - 31)
+    }
+    return "\\" ++ fmt_i64(ch / 100) ++ fmt_i64((ch / 10) % 10) ++ fmt_i64(ch % 10)
+}
+
+fn dns_read_name(packet: ByteString, start: i64, size: i64) -> Result[DnsName, NetErr] {
+    let mut pos = start
+    let mut limit = size
+    let mut segment_start = start
+    let mut next = -1
+    let mut hops = 0
+    let mut wire_size = 1
+    let mut text = ""
+    while pos < limit {
+        let count = dns_octet(packet, pos)
+        if count == 0 {
+            if next < 0 { next = pos + 1 }
+            return Ok(DnsName { text: if text == "" { "." } else { text }, next: next })
+        }
+        if count >= 192 {
+            if pos + 1 >= limit || hops == 128 { return Err(NetErr.BadDns) }
+            let target = (count - 192) * 256 + dns_octet(packet, pos + 1)
+            // Compression refers to a prior name. Each segment must end
+            // before the pointer that led to it, and targets strictly descend.
+            if target < 12 || target >= segment_start { return Err(NetErr.BadDns) }
+            if next < 0 { next = pos + 2 }
+            limit = pos
+            segment_start = target
+            pos = target
+            hops += 1
+        } else {
+            if count > 63 || pos + count >= limit || wire_size + count + 1 > 255 {
+                return Err(NetErr.BadDns)
+            }
+            if wire_size > 1 { text = text ++ "." }
+            wire_size += count + 1
+            pos += 1
+            let end = pos + count
+            while pos < end {
+                text = text ++ dns_display_byte(dns_octet(packet, pos))
+                pos += 1
+            }
+        }
+    }
+    return Err(NetErr.BadDns)
+}
+
+pub fn dns_decode_response(packet: String) -> Result[DnsResponse, NetErr] {
+    if byte_len(packet) > 131070 { return Err(NetErr.BadDns) }
+    let bytes = hex_decode(packet) catch |_| { return Err(NetErr.BadDns) }
+    return dns_decode_response_bytes(bytes)
+}
+
+pub fn dns_decode_response_bytes(packet: ByteString) -> Result[DnsResponse, NetErr] {
+    let size = packet.len()
+    if size < 12 || size > 65535 { return Err(NetErr.BadDns) }
+    let flags = dns_u16(packet, 2)
+    if (flags & 32768) == 0 || (flags & 64) != 0 { return Err(NetErr.BadDns) }
+    let qd = dns_u16(packet, 4)
+    let an = dns_u16(packet, 6)
+    let ns = dns_u16(packet, 8)
+    let ar = dns_u16(packet, 10)
+    if qd * 5 + (an + ns + ar) * 11 > size - 12 { return Err(NetErr.BadDns) }
+
+    let mut questions: []mut DnsQuestionNode = []
+    let mut last_question: []mut DnsQuestionNode = []
+    let mut pos = 12
+    let mut i = 0
+    while i < qd {
+        let name = try dns_read_name(packet, pos, size)
+        pos = name.next
+        if size - pos < 4 { return Err(NetErr.BadDns) }
+        let value = DnsQuestion { name: name.text, qtype: dns_u16(packet, pos), qclass: dns_u16(packet, pos + 2) }
+        let entry: []mut DnsQuestionNode = [DnsQuestionNode { value: value, next: [] }]
+        if last_question.len == 0 { questions = entry } else { last_question[0].next = entry }
+        last_question = entry
+        pos += 4
+        i += 1
+    }
+
+    let mut answers: []mut DnsAnswerNode = []
+    let mut last_answer: []mut DnsAnswerNode = []
+    let mut ipv4_count = 0
+    i = 0
+    while i < an + ns + ar {
+        let name = try dns_read_name(packet, pos, size)
+        pos = name.next
+        if size - pos < 10 { return Err(NetErr.BadDns) }
+        let kind = dns_u16(packet, pos)
+        let class = dns_u16(packet, pos + 2)
+        let ttl = dns_u16(packet, pos + 4) * 65536 + dns_u16(packet, pos + 6)
+        let length = dns_u16(packet, pos + 8)
+        pos += 10
+        if length > size - pos { return Err(NetErr.BadDns) }
+        if kind == 1 && class == 1 {
+            if length != 4 { return Err(NetErr.BadDns) }
+            if i < an {
+                let address = fmt_i64(dns_octet(packet, pos)) ++ "." ++ fmt_i64(dns_octet(packet, pos + 1)) ++
+                    "." ++ fmt_i64(dns_octet(packet, pos + 2)) ++ "." ++ fmt_i64(dns_octet(packet, pos + 3))
+                let value = DnsARecord { name: name.text, ttl: ttl, address: address }
+                let entry: []mut DnsAnswerNode = [DnsAnswerNode { value: value, next: [] }]
+                if last_answer.len == 0 { answers = entry } else { last_answer[0].next = entry }
+                last_answer = entry
+                ipv4_count += 1
+            }
+        }
+        pos += length
+        i += 1
+    }
+    if pos != size { return Err(NetErr.BadDns) }
+    return Ok(DnsResponse {
+        id: dns_u16(packet, 0), flags: flags, rcode: flags & 15,
+        question_count: qd, answer_count: an, authority_count: ns, additional_count: ar,
+        ipv4_count: ipv4_count, questions: questions, answers: answers,
+    })
 }

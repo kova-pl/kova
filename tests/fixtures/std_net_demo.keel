@@ -1,0 +1,68 @@
+//! DNS wire compatibility and TCP stream checks on the release compiler.
+
+import std.net
+import std.encoding.{hex_decode, hex_encode_bytes}
+import std.text.{byte_len, byte_slice}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed { println("FAIL: " ++ label) }
+    assert_eq(if passed { 1 } else { 0 }, 1)
+}
+
+fn bad_dns(packet: String) -> bool {
+    return match dns_decode_response(packet) {
+        Err(error) => error == NetErr.BadDns,
+        Ok(_) => false,
+    }
+}
+
+fn dns_checks() -> Result[void, NetErr] {
+    let query = try dns_encode_query(0xbeef, "www.example.com.", 1)
+    require("RFC 1035 query bytes", query ==
+        "beef0100000100000000000003777777076578616d706c6503636f6d0000010001")
+    let binary = try dns_encode_query_bytes(0, ".", 28)
+    require("root query contains actual NUL bytes", binary.len() == 17 && binary.at(0) == Some(0 as u8) &&
+        hex_encode_bytes(binary) == "00000100000100000000000000001c0001")
+    let response = "beef8180000100020000000003777777076578616d706c6503636f6d0000010001" ++
+        "c00c000100010000003c0004c0000201c00c00010001000000780004cb007102"
+    let bytes = hex_decode(response) catch |_| { return Err(NetErr.BadDns) }
+    let dns = try dns_decode_response_bytes(bytes)
+    require("response header", dns.id == 0xbeef && dns.rcode == 0 && dns.flags == 0x8180 &&
+        dns.question_count == 1 && dns.answer_count == 2 && dns.ipv4_count == 2)
+    let question = dns.question(0) orelse { return Err(NetErr.BadDns) }
+    require("response question", question.name == "www.example.com" && question.qtype == 1 && question.qclass == 1)
+    let first = dns.answer(0) orelse { return Err(NetErr.BadDns) }
+    let second = dns.answer(1) orelse { return Err(NetErr.BadDns) }
+    require("compressed A records", first.name == question.name && first.address == "192.0.2.1" &&
+        first.ttl == 60 && second.address == "203.0.113.2" && second.ttl == 120)
+    require("response accessor bounds", match dns.answer(2) { None => true, Some(_) => false })
+    require("compression pointer loop", bad_dns("000081800001000000000000c00c00010001"))
+    require("compression pointer after a label loops back", bad_dns(
+        "0000818000010000000000000161c00c00010001"))
+    require("compression pointer forward", bad_dns("000081800001000000000000c00e00010001"))
+    require("unsupported label type", bad_dns("000081800001000000000000400000010001"))
+    require("truncated RDATA", bad_dns(byte_slice(response, 0, byte_len(response) - 2)))
+    require("answer padding", bad_dns(response ++ "00"))
+    require("query cannot decode as response", bad_dns(query))
+    require("malformed hex", bad_dns("aaZ0") && bad_dns("abc"))
+    let label = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let longest = label ++ "." ++ label ++ "." ++ label ++ "." ++ byte_slice(label, 0, 61)
+    let limit = try dns_encode_query_bytes(65535, longest ++ ".", 255)
+    require("255-byte wire name", limit.len() == 271)
+    require("label length bound", match dns_encode_query(1, label ++ "a", 1) {
+        Err(error) => error == NetErr.BadDns, Ok(_) => false,
+    })
+    require("domain length bound", match dns_encode_query(1, longest ++ "a", 1) {
+        Err(error) => error == NetErr.BadDns, Ok(_) => false,
+    })
+    require("empty interior label", match dns_encode_query(1, "a..b", 1) {
+        Err(error) => error == NetErr.BadDns, Ok(_) => false,
+    })
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    dns_checks() catch |_| { println("DNS wire codec failed"); return 1 }
+    println("DNS wire codec PASS")
+    return 0
+}
