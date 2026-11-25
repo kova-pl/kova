@@ -99,10 +99,32 @@ fn bmeta_type(st: CompilerState, ty: i64) -> String {
         return "dyn " ++ aggregate_name(st, type_component(st, ty, 0))
     }
     if kind == 9 {
-        return "heap[" ++ bmeta_type(st, type_component(st, ty, 0)) ++ "]"
+        return "ref " ++ bmeta_type(st, type_component(st, ty, 0))
     }
-    if kind == 10 {
-        return "ArenaMgr"
+    if kind == 11 {
+        return "Key[" ++ bmeta_type(st, type_component(st, ty, 0)) ++ "]"
+    }
+    if kind == 12 {
+        let mask: i64 = function_effects(st, ty)
+        let out: i64 = buf_new()
+        if has_decl_flag(mask, 4) { buf_push_str(out, "@pure ") }
+        if has_decl_flag(mask, 2) { buf_push_str(out, "@no_alloc ") }
+        if has_decl_flag(mask, 1) { buf_push_str(out, "@no_suspend ") }
+        buf_push_str(out, "fn(")
+        let types: i64 = member_types(st, ty)
+        let mut i: i64 = 2
+        while i < ivec_len(types) {
+            if i > 2 { buf_push_byte(out, 44) }
+            buf_push_str(out, bmeta_type(st, ivec_get(types, i)))
+            i += 1
+        }
+        buf_push_str(out, ")->" ++ bmeta_type(st, ivec_get(types, 0)))
+        return buf_as_str(out)
+    }
+    if kind == 13 {
+        let slot: i64 = type_component(st, ty, 1)
+        if slot < 0 { return "Self" }
+        return "Self." ++ svec_get(trait_assoc_names(st, type_component(st, ty, 0)), slot)
     }
     return type_name(st, ty)
 }
@@ -162,6 +184,16 @@ fn bmeta_type_parameters(st: CompilerState, parameters: i64) -> String {
     return "[" ++ bmeta_join(items, ",") ++ "]"
 }
 
+fn bmeta_nominal_fields(st: CompilerState, entry: i64, parameters: i64) -> String {
+    let pos: i64 = ivec_get(entry, 0)
+    let flags: i64 = ivec_get(entry, 7)
+    let name: String = token_text(st, pos)
+    let unique: bool = has_decl_flag(flags, 4) || (parameters == 0 && type_is_unique(st, lookup_aggregate(st, name)))
+    return ",\"owner\":" ++ bmeta_quote(package_name(st, pos)) ++
+        ",\"unique\":" ++ bmeta_bool(unique) ++
+        ",\"view\":" ++ bmeta_bool(has_decl_flag(flags, 8))
+}
+
 fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
     let flags: i64 = ivec_get(entry, 7)
     let names: i64 = ivec_get(entry, 2)
@@ -184,8 +216,7 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
     }
     return "{\"name\":" ++ bmeta_quote(token_text(st, ivec_get(entry, 0))) ++
         ",\"repr_c\":" ++ bmeta_bool(has_decl_flag(flags, 1)) ++
-        ",\"value\":" ++ bmeta_bool(has_decl_flag(flags, 4)) ++
-        ",\"view\":" ++ bmeta_bool(has_decl_flag(flags, 8)) ++
+        bmeta_nominal_fields(st, entry, parameters) ++
         ",\"type_params\":" ++ bmeta_type_parameters(st, parameters) ++
         ",\"has_private_fields\":" ++ bmeta_bool(has_private) ++
         ",\"layout_fingerprint\":" ++ bmeta_quote(bmeta_fingerprint("[" ++ bmeta_join(field_types, ",") ++ "]")) ++
@@ -213,6 +244,7 @@ fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {
         i += 1
     }
     return "{\"name\":" ++ bmeta_quote(token_text(st, ivec_get(entry, 0))) ++
+        bmeta_nominal_fields(st, entry, parameters) ++
         ",\"type_params\":" ++ bmeta_type_parameters(st, parameters) ++
         ",\"variants\":[" ++ bmeta_join(variants, ",") ++
         "],\"variant_payloads\":{" ++ bmeta_join(payloads, ",") ++ "}}"
@@ -222,37 +254,61 @@ fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, 
     let types: i64 = ivec_get(signature, 0)
     let params: i64 = svec_new()
     let mutability: i64 = svec_new()
+    let moves: i64 = svec_new()
     let mut i: i64 = 0
     while i < ivec_len(types) {
         let start: i64 = ivec_get(ivec_get(signature, 4), i)
         let end: i64 = ivec_get(ivec_get(signature, 8), i)
         let _type: i64 = svec_push(params, bmeta_type_or_tokens(st, ivec_get(types, i), start, end))
         let _mut: i64 = svec_push(mutability, bmeta_bool(ivec_get(ivec_get(signature, 2), i) != 0))
+        let _move: i64 = svec_push(moves, bmeta_bool(ivec_get(ivec_get(signature, 11), i) != 0))
         i += 1
     }
     let ret: String = bmeta_type_or_tokens(st, ivec_get(signature, 6), ivec_get(signature, 5), ivec_get(signature, 9))
     return "{\"name\":" ++ bmeta_quote(name) ++
         ",\"pure\":" ++ bmeta_bool(has_decl_flag(flags, 32)) ++
         ",\"no_alloc\":" ++ bmeta_bool(has_decl_flag(flags, 64)) ++
-        ",\"may_suspend\":" ++ bmeta_bool(has_decl_flag(flags, 128)) ++
+        ",\"no_suspend\":" ++ bmeta_bool(has_decl_flag(flags, 128)) ++
+        ",\"may_suspend\":" ++ bmeta_bool(!has_decl_flag(flags, 128)) ++
+        ",\"effect_mask\":" ++ i64_text(effect_mask(flags)) ++
+        ",\"receiver\":" ++ bmeta_bool(ivec_get(signature, 3) != 0) ++
         ",\"type_params\":" ++ bmeta_type_parameters(st, parameters) ++
         ",\"params\":[" ++ bmeta_join(params, ",") ++
         "],\"param_mut\":[" ++ bmeta_join(mutability, ",") ++
+        "],\"param_move\":[" ++ bmeta_join(moves, ",") ++
         "],\"ret\":" ++ ret ++ "}"
 }
 
 fn bmeta_trait(st: CompilerState, entry: i64) -> String {
+    let pos: i64 = ivec_get(entry, 0)
+    let name: String = token_text(st, pos)
+    let trait_ty: i64 = lookup_trait(st, name)
     let names: i64 = ivec_get(entry, 2)
     let signatures: i64 = ivec_get(entry, 3)
     let methods: i64 = svec_new()
+    let associated: i64 = svec_new()
+    let assoc_names: i64 = trait_assoc_names(st, trait_ty)
+    let bounds: i64 = trait_assoc_bounds(st, trait_ty)
     let mut i: i64 = 0
-    while i < svec_len(names) {
-        let flags: i64 = ivec_get(ivec_get(entry, 8), i)
-        let _method: i64 = svec_push(methods, bmeta_signature(st, svec_get(names, i), ivec_get(signatures, i), flags, 0))
+    while i < svec_len(assoc_names) {
+        let bound: i64 = ivec_get(bounds, i)
+        let mut record: String = "{\"name\":" ++ bmeta_quote(svec_get(assoc_names, i))
+        if bound >= 0 {
+            record = record ++ ",\"bound\":" ++ bmeta_quote(aggregate_name(st, bound))
+        }
+        bmeta_insert(associated, record ++ "}")
         i += 1
     }
-    return "{\"name\":" ++ bmeta_quote(token_text(st, ivec_get(entry, 0))) ++
-        ",\"methods\":[" ++ bmeta_join(methods, ",") ++ "]}"
+    i = 0
+    while i < svec_len(names) {
+        let flags: i64 = trait_method_flags(st, trait_ty, i)
+        let method: String = bmeta_signature(st, svec_get(names, i), ivec_get(signatures, i), flags, 0)
+        bmeta_insert(methods, str_slice(method, 0, str_len(method) - 1) ++ ",\"slot\":" ++ i64_text(trait_vtable_slot(st, trait_ty, i)) ++ "}")
+        i += 1
+    }
+    return "{\"name\":" ++ bmeta_quote(name) ++ ",\"owner\":" ++ bmeta_quote(package_name(st, pos)) ++
+        ",\"associated_types\":[" ++ bmeta_join(associated, ",") ++
+        "],\"methods\":[" ++ bmeta_join(methods, ",") ++ "]}"
 }
 
 fn bmeta_is_export(st: CompilerState, pos: i64, flags: i64) -> bool {
@@ -375,6 +431,46 @@ fn bmeta_fingerprint(body: String) -> String {
     return buf_as_str(out)
 }
 
+fn bmeta_qualified_type(st: CompilerState, ty: i64) -> String {
+    let kind: i64 = aggregate_kind(st, ty)
+    if (kind >= 1 && kind <= 3) || kind == 7 {
+        let owner: String = package_name(st, ivec_get(aggregate_entry(st, ty), 0))
+        return qualified_name(owner, bmeta_type(st, ty))
+    }
+    return bmeta_type(st, ty)
+}
+
+fn bmeta_collect_impls(st: CompilerState, impls: i64) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.trait_implementations) {
+        let entry: i64 = ivec_get(st.trait_implementations, i)
+        if same_package(st, 0, token_package(st, ivec_get(entry, 0))) {
+            let trait_name: String = bmeta_qualified_type(st, ivec_get(entry, 1))
+            let receiver: String = bmeta_qualified_type(st, ivec_get(entry, 2))
+            let head: String = "impl " ++ trait_name ++ " for " ++ receiver
+            bmeta_insert(impls, "{\"name\":" ++ bmeta_quote(head) ++ ",\"trait\":" ++ bmeta_quote(trait_name) ++
+                ",\"type\":" ++ bmeta_quote(receiver) ++ "}")
+        }
+        i += 1
+    }
+}
+
+fn bmeta_collect_keys(st: CompilerState, keys: i64) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.context_keys) {
+        let entry: i64 = ivec_get(st.context_keys, i)
+        let pos: i64 = ivec_get(entry, 0)
+        if bmeta_is_export(st, pos, ivec_get(entry, 1)) {
+            let ty: i64 = ivec_get(entry, 2)
+            bmeta_insert(keys, "{\"name\":" ++ bmeta_quote(token_text(st, pos)) ++
+                ",\"owner\":" ++ bmeta_quote(package_name(st, pos)) ++
+                ",\"id\":" ++ i64_text(context_key_id(st, ty)) ++
+                ",\"payload\":" ++ bmeta_quote(bmeta_type(st, type_component(st, ty, 0))) ++ "}")
+        }
+        i += 1
+    }
+}
+
 fn canonical_bmeta(st: CompilerState) -> String {
     let aliases: i64 = svec_new()
     let structs: i64 = svec_new()
@@ -382,6 +478,8 @@ fn canonical_bmeta(st: CompilerState) -> String {
     let traits: i64 = svec_new()
     let functions: i64 = svec_new()
     let methods: i64 = svec_new()
+    let keys: i64 = svec_new()
+    let impls: i64 = svec_new()
     let mut ty: i64 = first_aggregate_type()
     while ty < ivec_len(aggregate_table(st)) + first_aggregate_type() {
         let kind: i64 = aggregate_kind(st, ty)
@@ -398,13 +496,17 @@ fn canonical_bmeta(st: CompilerState) -> String {
     }
     bmeta_collect_aliases(st, aliases)
     bmeta_collect_functions(st, functions, methods)
+    bmeta_collect_impls(st, impls)
+    bmeta_collect_keys(st, keys)
     let body: String = "{\"package\":" ++ bmeta_quote(svec_get(st.module_packages, 0)) ++
         ",\"aliases\":[" ++ bmeta_join(aliases, ",") ++
         "],\"structs\":[" ++ bmeta_join(structs, ",") ++
         "],\"enums\":[" ++ bmeta_join(enums, ",") ++
         "],\"traits\":[" ++ bmeta_join(traits, ",") ++
         "],\"methods\":[" ++ bmeta_join(methods, ",") ++
-        "],\"fns\":[" ++ bmeta_join(functions, ",") ++ "]}"
+        "],\"fns\":[" ++ bmeta_join(functions, ",") ++
+        "],\"impls\":[" ++ bmeta_join(impls, ",") ++
+        "],\"keys\":[" ++ bmeta_join(keys, ",") ++ "]}"
     let fingerprint: String = bmeta_quote(bmeta_fingerprint(body))
     return "{\"version\":1,\"fingerprint\":" ++ fingerprint ++ ",\"semantic_fingerprint\":" ++ fingerprint ++ ",\"summary\":" ++ body ++ "}"
 }
