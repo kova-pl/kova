@@ -1249,12 +1249,18 @@ typedef struct {
     keel_local_sched_t* local;
     keel_cancel_state_t cancel;
     size_t active;
+    size_t limit;
+    bool detached;
     bool closing;
     bool canceled_child;
     int first_error;
 } task_group_t;
 
 struct keel_vscope {
+    task_group_t group;
+};
+
+struct keel_vsupervisor {
     task_group_t group;
 };
 
@@ -1299,10 +1305,15 @@ static void group_child_run(void* arg) {
     keel_context_frame_t* frame = keel_current_frame();
     frame->cancel_state = &group->cancel;
     frame->deadline_ns = group->cancel.deadline_ns > 0 ? (uint64_t)group->cancel.deadline_ns : 0;
+    if (group->detached) {
+        /* The adopter's scoped allocator and domain may end before this task. */
+        frame->mem_mgr = NULL;
+        frame->domain = NULL;
+    }
 
     int64_t result = 0;
     int status = child->fn(&group->cancel, child->arg, &result);
-    if (status) {
+    if (status && !group->detached) {
         keel_os_mutex_lock(&group->drain.gate);
         bool fail_fast = status > 0 && !group->first_error;
         if (fail_fast) {
@@ -1326,6 +1337,10 @@ static keel_spawn_err_t task_group_spawn(task_group_t* group, keel_scoped_task_f
     if (group->closing || keel_cancel_is_canceled(&group->cancel)) {
         keel_os_mutex_unlock(&group->drain.gate);
         return KEEL_SPAWN_SHUTTING_DOWN;
+    }
+    if (group->limit && group->active >= group->limit) {
+        keel_os_mutex_unlock(&group->drain.gate);
+        return KEEL_SPAWN_OVERLOADED;
     }
     ++group->active;
     keel_os_mutex_unlock(&group->drain.gate);
@@ -1407,6 +1422,51 @@ void keel_vscope_destroy(keel_vscope_t* scope) {
     task_group_wait(group);
     keel_os_mutex_destroy(&group->drain.gate);
     free(scope);
+}
+
+static keel_vsupervisor_t* vsupervisor_create(keel_ws_sched_t* ws, keel_local_sched_t* local,
+                                             size_t max_detached) {
+    keel_vsupervisor_t* supervisor = calloc(1, sizeof(*supervisor));
+    if (!supervisor) return NULL;
+    if (!task_group_init(&supervisor->group, ws, local, NULL, 0)) {
+        free(supervisor);
+        return NULL;
+    }
+    supervisor->group.detached = true;
+    supervisor->group.limit = max_detached;
+    return supervisor;
+}
+
+keel_vsupervisor_t* keel_vsupervisor_create_ws(keel_ws_sched_t* sched, size_t max_detached) {
+    return vsupervisor_create(sched, NULL, max_detached);
+}
+
+keel_vsupervisor_t* keel_vsupervisor_create_local(keel_local_sched_t* sched, size_t max_detached) {
+    return vsupervisor_create(NULL, sched, max_detached);
+}
+
+keel_spawn_err_t keel_vsupervisor_adopt(keel_vsupervisor_t* supervisor,
+                                       keel_scoped_task_fn fn, void* arg) {
+    if (!supervisor) return KEEL_SPAWN_SHUTTING_DOWN;
+    return task_group_spawn(&supervisor->group, fn, arg);
+}
+
+void keel_vsupervisor_stop(keel_vsupervisor_t* supervisor) {
+    task_group_t* group = &supervisor->group;
+    task_group_close(group);
+    keel_cancel_trigger(&group->cancel);
+}
+
+void keel_vsupervisor_drain(keel_vsupervisor_t* supervisor) {
+    keel_vsupervisor_stop(supervisor);
+    task_group_wait(&supervisor->group);
+}
+
+void keel_vsupervisor_destroy(keel_vsupervisor_t* supervisor) {
+    if (!supervisor) return;
+    keel_vsupervisor_drain(supervisor);
+    keel_os_mutex_destroy(&supervisor->group.drain.gate);
+    free(supervisor);
 }
 
 void keel_supervisor_init(keel_supervisor_t* sup, size_t max_detached) {

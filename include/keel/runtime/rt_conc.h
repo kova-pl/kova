@@ -112,6 +112,21 @@ void keel_supervisor_init(keel_supervisor_t* sup, size_t max_detached);
 keel_spawn_err_t keel_supervisor_spawn_detached(keel_supervisor_t* sup, keel_coro_fn_t fn, void* arg);
 void keel_supervisor_shutdown_and_drain(keel_supervisor_t* sup, keel_chunk_pool_t* pool, void* stuck_chunk);
 
+typedef struct keel_vsupervisor keel_vsupervisor_t;
+/* Adopted work is admitted immediately and gets an independent shutdown
+ * token. The scheduler outlives the supervisor. A zero limit is unlimited. */
+keel_vsupervisor_t* keel_vsupervisor_create_ws(keel_ws_sched_t* sched, size_t max_detached);
+keel_vsupervisor_t* keel_vsupervisor_create_local(keel_local_sched_t* sched, size_t max_detached);
+keel_spawn_err_t keel_vsupervisor_adopt(keel_vsupervisor_t* supervisor,
+                                       keel_scoped_task_fn fn, void* arg);
+/* Stop closes admission and requests cooperative cancellation. Drain also
+ * waits for every adopted task to exit. The owner calls drain and destroy
+ * outside adopted work, while the scheduler is running. */
+void keel_vsupervisor_stop(keel_vsupervisor_t* supervisor);
+void keel_vsupervisor_drain(keel_vsupervisor_t* supervisor);
+/* Drains any remaining work. Serialize with other callers. */
+void keel_vsupervisor_destroy(keel_vsupervisor_t* supervisor);
+
 #ifdef __cplusplus
 }
 #endif

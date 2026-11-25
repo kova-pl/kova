@@ -690,6 +690,102 @@ static void test_scope_exit_races() {
     keel_ws_sched_destroy(ws);
 }
 
+struct SupervisorTest {
+    keel_ws_sched_t* ws = nullptr;
+    keel_local_sched_t* local = nullptr;
+    keel_vsupervisor_t* supervisor = nullptr;
+    keel_completion_t background_parked;
+    keel_completion_t background_canceled;
+    keel_completion_t drain_parked;
+    keel_completion_t release_background;
+    keel_shutdown_t never_triggered;
+    std::atomic<bool> background_exited{false};
+    std::atomic<bool> drained{false};
+};
+
+static int supervised_background(keel_cancel_state_t* cancel, void* arg, int64_t*) {
+    auto& test = *static_cast<SupervisorTest*>(arg);
+    check(keel_cancel_current() == cancel && !cancel->parent && !keel_cancel_is_canceled(cancel),
+          "adopted work has its own supervisor token");
+    keel_carrier_set_switch_observer(announce_park, &test.background_parked);
+    check(keel_shutdown_wait(&test.never_triggered, cancel, after(30 * second)) == KEEL_SYNC_WAIT_CANCELED,
+          "supervisor shutdown wakes adopted work");
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+    keel_completion_signal(&test.background_canceled);
+    check(keel_completion_wait(&test.release_background, nullptr, after(5 * second)) == KEEL_WAIT_OK,
+          "adopted work can run shutdown cleanup");
+    test.background_exited = true;
+    return -1;
+}
+
+static int adopt_from_scope(keel_cancel_state_t*, void* arg, int64_t*) {
+    auto& test = *static_cast<SupervisorTest*>(arg);
+    check(keel_vsupervisor_adopt(test.supervisor, supervised_background, &test) == KEEL_SPAWN_OK,
+          "adopt background work from a scope");
+    return 0;
+}
+
+static void supervise_background(void* arg) {
+    auto& test = *static_cast<SupervisorTest*>(arg);
+    test.supervisor = test.local ? keel_vsupervisor_create_local(test.local, 1)
+                                 : keel_vsupervisor_create_ws(test.ws, 1);
+    check(test.supervisor, "create bounded supervisor");
+    auto* scope = test.local ? keel_vscope_create_local(test.local, nullptr, 0)
+                             : keel_vscope_create_ws(test.ws, nullptr, 0);
+    check(scope && keel_vscope_spawn(scope, adopt_from_scope, &test) == KEEL_SPAWN_OK,
+          "spawn task that adopts background work");
+    check(keel_vscope_join(scope) == 0, "scope joins while detached work remains live");
+    keel_vscope_destroy(scope);
+    check(keel_completion_wait(&test.background_parked, nullptr, after(5 * second)) == KEEL_WAIT_OK &&
+          !keel_completion_is_done(&test.background_canceled), "adopted task outlives its submitting scope");
+    check(keel_vsupervisor_adopt(test.supervisor, supervised_background, &test) == KEEL_SPAWN_OVERLOADED,
+          "supervisor counts parked work against backpressure");
+
+    keel_carrier_set_switch_observer(announce_park, &test.drain_parked);
+    keel_vsupervisor_drain(test.supervisor);
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+    check(test.background_exited, "supervisor drain waits for adopted work to finish cleanup");
+    check(keel_vsupervisor_adopt(test.supervisor, supervised_background, &test) == KEEL_SPAWN_SHUTTING_DOWN,
+          "supervisor rejects adoption after shutdown");
+    keel_vsupervisor_destroy(test.supervisor);
+    test.drained = true;
+}
+
+static void test_supervisor_drain() {
+    for (bool pinned : {true, false}) {
+        SupervisorTest test;
+        if (pinned) test.local = keel_local_sched_create(0);
+        else test.ws = keel_ws_sched_create(4, 0);
+        check(test.local || test.ws, "create supervisor scheduler");
+        keel_completion_init(&test.background_parked);
+        keel_completion_init(&test.background_canceled);
+        keel_completion_init(&test.drain_parked);
+        keel_completion_init(&test.release_background);
+        keel_shutdown_init(&test.never_triggered);
+        auto spawned = pinned ? keel_local_sched_spawn(test.local, supervise_background, &test)
+                              : keel_ws_sched_spawn(test.ws, supervise_background, &test);
+        check(spawned == KEEL_SPAWN_OK, "spawn supervisor owner");
+
+        std::thread release([&] {
+            check(keel_completion_wait(&test.background_canceled, nullptr, after(5 * second)) == KEEL_WAIT_OK,
+                  "remote observer sees detached cancellation");
+            check(keel_completion_wait(&test.drain_parked, nullptr, after(5 * second)) == KEEL_WAIT_OK,
+                  "supervisor drain parks until cleanup");
+            check(!test.drained, "supervisor remains parked during cleanup");
+            keel_completion_signal(&test.release_background);
+        });
+        bool idle = pinned ? keel_local_sched_wait_idle(test.local, after(10 * second))
+                           : keel_ws_sched_wait_idle(test.ws, after(10 * second));
+        check(idle && test.drained, "detached work drains on either scheduler");
+        release.join();
+        auto stats = pinned ? keel_local_sched_stats(test.local) : keel_ws_sched_stats(test.ws);
+        check(stats.spawned_total == 3 && stats.completed_total == 3 && stats.active_tasks == 0,
+              "supervisor completes all owned and parent tasks");
+        keel_local_sched_destroy(test.local);
+        keel_ws_sched_destroy(test.ws);
+    }
+}
+
 int main() {
     test_cancel_subscriptions();
     test_mpmc_cross_carrier();
@@ -702,5 +798,6 @@ int main() {
     test_singleflight_and_once_map();
     test_structured_scopes();
     test_scope_exit_races();
+    test_supervisor_drain();
     return 0;
 }
