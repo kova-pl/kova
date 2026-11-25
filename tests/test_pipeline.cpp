@@ -70,34 +70,9 @@ public:
         return path.string();
     }
 
-    std::string migrated(const std::string& from,
-                         std::initializer_list<std::pair<std::string_view, std::string_view>> edits = {}) const {
-        std::ifstream input(from);
-        std::ostringstream buffer;
-        buffer << input.rdbuf();
-        auto source = buffer.str();
-        check(input.good() || input.eof(), ("read fixture " + from).c_str());
-        for (const auto& [old, replacement] : edits) {
-            for (size_t pos = source.find(old); pos != std::string::npos; pos = source.find(old, pos + replacement.size())) {
-                source.replace(pos, old.size(), replacement);
-            }
-        }
-        const auto name = std::filesystem::path(from).filename().string();
-        return put(name, keel::Formatter::insert_return_arrows(keel::SourceFile(name, std::move(source))));
-    }
-
 private:
     std::filesystem::path directory_;
 };
-
-std::string full_features_source(const TestSources& sources) {
-    return sources.migrated(std::string(KEELC_EXAMPLE_DIR) + "/full_features_demo.keel", {
-        {"@value\n", ""}, {"@context_value\n", ""},
-        {"pub struct Pair", "const TRACE: Key[RequestTrace] = Key[RequestTrace] {}\n\npub struct Pair"},
-        {"context.get[RequestTrace]()", "context.get(TRACE)"},
-        {"with (RequestTrace {", "with (TRACE: RequestTrace {"},
-    });
-}
 
 std::string compile_and_run_keel(const std::string& path, const std::string& name, int& rc_out) {
     keel::DiagEngine diag;
@@ -221,8 +196,7 @@ void test_hello_world_llvm() {
 
 void test_order_demo_llvm() {
     int rc = -1;
-    const TestSources sources("order");
-    const auto path = sources.migrated(std::string(KEELC_EXAMPLE_DIR) + "/order_demo.keel", {{"@value\n", ""}});
+    const std::string path = std::string(KEELC_EXAMPLE_DIR) + "/order_demo.keel";
     const std::string out = compile_and_run_keel(path, "order_demo", rc);
     check(rc == 0, "order_demo.keel should exit 0");
     check(out.find("VIP total: 130") != std::string::npos, "expected VIP total: 130");
@@ -233,8 +207,8 @@ void test_order_demo_llvm() {
 
 void test_full_features_demo_llvm() {
     int rc = -1;
-    const TestSources sources("full_features");
-    const std::string out = compile_and_run_keel(full_features_source(sources), "full_features", rc);
+    const std::string path = std::string(KEELC_EXAMPLE_DIR) + "/full_features_demo.keel";
+    const std::string out = compile_and_run_keel(path, "full_features", rc);
     check(rc == 0, "full_features_demo.keel should exit 0");
     check(out.find("order total with context: 112") != std::string::npos, "expected context total 112");
     check(out.find("matched OrderErr.NotFound payload: 404") != std::string::npos, "expected match payload 404");
@@ -242,22 +216,7 @@ void test_full_features_demo_llvm() {
 
 void test_multifile_arena_app_llvm() {
     int rc = -1;
-    const TestSources sources("multifile");
-    const std::string directory = std::string(KEELC_EXAMPLE_DIR) + "/multifile_app/";
-    sources.migrated(directory + "model.keel", {
-        {"@value\n", ""}, {"@context_value\n", ""},
-        {"pub struct OrderNode", "pub const TENANT: Key[TenantCtx] = Key[TenantCtx] {}\n\npub struct OrderNode"},
-    });
-    sources.migrated(directory + "pricing.keel");
-    const auto path = sources.migrated(directory + "main.keel", {
-        {"import pricing", "import pricing\nimport std.mem"},
-        {"arena_create(4096)", "ArenaMgr.create(4096)"},
-        {"arena_destroy(req_arena)", "req_arena.destroy()"},
-        {"arena_live(req_arena)", "req_arena.live()"},
-        {"TenantCtx { tenant_id: 77", "TENANT: TenantCtx { tenant_id: 77"},
-        {"context.get[TenantCtx]()", "context.get(TENANT)"},
-        {"new OrderNode { id: 1, amount: 100 }\n        ord.amount = 150", "new OrderNode { id: 1, amount: 150 }"},
-    });
+    const std::string path = std::string(KEELC_EXAMPLE_DIR) + "/multifile_app/main.keel";
     const std::string out = compile_and_run_keel(path, "multifile_app", rc);
     check(rc == 0, "multifile_app should exit 0");
     check(out.find("tenant: acme") != std::string::npos, "expected tenant: acme from if let context.get");
@@ -344,8 +303,7 @@ void test_issue21_step_dag_and_lazypath() {
 }
 
 void test_issue9_dual_track_and_type_metadata() {
-    const TestSources sources("dual_track");
-    const auto path = full_features_source(sources);
+    const std::string path = std::string(KEELC_EXAMPLE_DIR) + "/full_features_demo.keel";
     keel::DiagEngine diag;
     keel::driver::LoadedProgram prog;
     keel::driver::ModuleLoader loader(diag);
@@ -739,8 +697,7 @@ void test_m1_m2_closure_e2e() {
 void test_dyn_trait_vtable_dispatch() {
     keel::driver::Options opts;
     opts.command = keel::driver::Options::Command::Run;
-    const TestSources sources("dynamic_traits");
-    opts.input_path = sources.migrated(std::string(KEELC_EXAMPLE_DIR) + "/dyn_trait_demo.keel");
+    opts.input_path = std::string(KEELC_EXAMPLE_DIR) + "/dyn_trait_demo.keel";
     opts.release_opt = false;
     check(keel::driver::execute(opts) == 0, "dyn_trait_demo.keel runs cleanly in Debug mode");
     opts.release_opt = true;
@@ -751,8 +708,7 @@ void test_dyn_trait_vtable_dispatch() {
 void test_ffi_extern_c_and_unsafe() {
     keel::driver::Options opts;
     opts.command = keel::driver::Options::Command::Run;
-    const TestSources sources("ffi");
-    opts.input_path = sources.migrated(std::string(KEELC_EXAMPLE_DIR) + "/ffi_demo.keel");
+    opts.input_path = std::string(KEELC_EXAMPLE_DIR) + "/ffi_demo.keel";
     check(keel::driver::execute(opts) == 0, "ffi_demo.keel compiles, links libc, and runs cleanly");
 
     // Verify calling extern "c" outside unsafe triggers E0224
@@ -799,14 +755,12 @@ void test_ffi_extern_c_and_unsafe() {
 void test_keelc_test_runner() {
     keel::driver::Options opts;
     opts.command = keel::driver::Options::Command::Test;
-    const TestSources sources("test_suite");
-    opts.input_path = sources.migrated(std::string(KEELC_EXAMPLE_DIR) + "/test_suite_demo.keel");
+    opts.input_path = std::string(KEELC_EXAMPLE_DIR) + "/test_suite_demo.keel";
     check(keel::driver::execute(opts) == 0, "keelc test discovers, compiles, and runs test blocks");
 }
 
 void test_virtual_thread_ffi() {
-    const TestSources sources("vthread");
-    const auto path = sources.migrated(std::string(KEELC_FIXTURE_DIR) + "/fixtures/runtime_vthread/vthread_demo.keel");
+    const std::string path = std::string(KEELC_FIXTURE_DIR) + "/fixtures/runtime_vthread/vthread_demo.keel";
     int status = -1;
     const auto output = compile_and_run_keel(path, "vthread_demo", status);
     check(status == 0, "pure Keel virtual-thread demo exits successfully");

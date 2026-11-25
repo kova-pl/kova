@@ -1,23 +1,26 @@
 //! Keel v0.1 Comprehensive Integration Test:
 //! 1. Core syntax (fn, struct, enum, generics, match+guard, Option/Result/try/catch, defer, loops)
 //! 2. std.fs runtime (PathView traversal guard, MemFs write/read, read_only monotonic narrowing)
-//! 3. Context system (nested @context_value shadow & restore, with(mem: arena) + new)
+//! 3. Context system (nested Key[T] shadow & restore, with(mem: arena) + new)
 //! 4. Virtual dispatch (dyn Trait multi-slot vtable with stack & heap receivers)
 
 package examples.comprehensive_feature_test
 
+import std.mem
+
 // --- 1. std.fs C-runtime bindings ---
-extern "c" fn keel_fs_check_path(path: String) i64
-extern "c" fn keel_fs_mem_new() i64
-extern "c" fn keel_fs_mem_write_str(handle: i64, path: String, content: String, read_only: i64) i64
-extern "c" fn keel_fs_mem_read_len(handle: i64, path: String) i64
-extern "c" fn keel_fs_mem_free(handle: i64) void
+extern "c" fn keel_fs_check_path(path: String) -> i64
+extern "c" fn keel_fs_mem_new() -> i64
+extern "c" fn keel_fs_mem_write_str(handle: i64, path: String, content: String, read_only: i64) -> i64
+extern "c" fn keel_fs_mem_read_len(handle: i64, path: String) -> i64
+extern "c" fn keel_fs_mem_free(handle: i64) -> void
 
 // --- 2. Context value & Arena heap struct ---
-@context_value
 struct RequestCtx {
     req_id: i64,
 }
+
+const REQUEST: Key[RequestCtx] = Key[RequestCtx] {}
 
 struct OrderItem {
     qty: i64,
@@ -30,11 +33,11 @@ enum CalcErr {
     TooLarge,
 }
 
-fn identity[T](x: T) T {
+fn identity[T](x: T) -> T {
     return x
 }
 
-fn validate_qty(q: i64) Result[i64, CalcErr] {
+fn validate_qty(q: i64) -> Result[i64, CalcErr] {
     if q < 0 {
         return Err(CalcErr.NegativeInput)
     }
@@ -44,15 +47,15 @@ fn validate_qty(q: i64) Result[i64, CalcErr] {
     return Ok(q)
 }
 
-fn compute_total(q: i64, price: i64) Result[i64, CalcErr] {
+fn compute_total(q: i64, price: i64) -> Result[i64, CalcErr] {
     let valid_q = try validate_qty(q)
     return Ok(valid_q * price)
 }
 
 // --- 4. Virtual dispatch (dyn Trait with 2 vtable slots) ---
 trait Shape {
-    fn area(self) i64
-    fn scaled_area(self, factor: i64) i64
+    fn area(self) -> i64
+    fn scaled_area(self, factor: i64) -> i64
 }
 
 struct Rect {
@@ -61,10 +64,10 @@ struct Rect {
 }
 
 impl Shape for Rect {
-    fn area(self) i64 {
+    fn area(self) -> i64 {
         return self.w * self.h
     }
-    fn scaled_area(self, factor: i64) i64 {
+    fn scaled_area(self, factor: i64) -> i64 {
         return self.w * self.h * factor
     }
 }
@@ -74,26 +77,26 @@ struct Square {
 }
 
 impl Shape for Square {
-    fn area(self) i64 {
+    fn area(self) -> i64 {
         return self.side * self.side
     }
-    fn scaled_area(self, factor: i64) i64 {
+    fn scaled_area(self, factor: i64) -> i64 {
         return self.side * self.side * factor
     }
 }
 
-fn measure(s: dyn Shape, k: i64) i64 {
+fn measure(s: dyn Shape, k: i64) -> i64 {
     return s.area() + s.scaled_area(k)
 }
 
-fn read_req_id() i64 {
-    return match context.get[RequestCtx]() {
+fn read_req_id() -> i64 {
+    return match context.get(REQUEST) {
         Some(c) => c.req_id,
         None => -1,
     }
 }
 
-fn main() i64 {
+fn main() -> i64 {
     // [A] Core syntax: generics, match guard, loops, Result try/catch, wrapping math
     assert_eq(identity(77), 77)
     let mut sum = 0
@@ -129,23 +132,23 @@ fn main() i64 {
         keel_fs_mem_free(mfs)
     }
 
-    // [C] Context: nested @context_value shadow & restore + with(mem: arena) + new
+    // [C] Context: nested Key[T] shadow & restore + with(mem: arena) + new
     assert_eq(read_req_id(), -1)
-    with (RequestCtx { req_id: 101 }) {
+    with (REQUEST: RequestCtx { req_id: 101 }) {
         assert_eq(read_req_id(), 101)
-        with (RequestCtx { req_id: 202 }) {
+        with (REQUEST: RequestCtx { req_id: 202 }) {
             assert_eq(read_req_id(), 202)
         }
         assert_eq(read_req_id(), 101)
     }
     assert_eq(read_req_id(), -1)
 
-    let arena = arena_create(4096)
-    defer arena_destroy(arena)
+    let arena = ArenaMgr.create(4096)
+    defer arena.destroy()
     with (mem: arena) {
         let item = new OrderItem { qty: 3, price: 40 }
         assert_eq(item.qty * item.price, 120)
-        assert_eq(arena_live(arena), 1)
+        assert_eq(arena.live(), 1)
     }
 
     // [D] Virtual functions: dyn Shape vtable dispatch (slot 0 + slot 1, stack & heap)

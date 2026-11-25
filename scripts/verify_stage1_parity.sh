@@ -248,11 +248,11 @@ verify_issue4() {
 
 verify_issue5() {
     verify_stage1 run core_i5_pos_value_eq.keel
-    verify_stage1 check core_i5_neg_value_mut_field.keel
-    verify_stage1 check core_i5_neg_value_float_eq.keel
+    verify_stage1 check core_i5_neg_value_mut_field.keel E0203
+    verify_stage1 check core_i5_neg_value_float_eq.keel E0715
     verify_stage1 run core_i5_pos_view_local.keel
-    verify_stage1 check core_i5_neg_view_new.keel
-    verify_stage1 check core_i5_neg_view_escape.keel
+    verify_stage1 check core_i5_neg_view_new.keel E0712
+    verify_stage1 check core_i5_neg_view_escape.keel E0712
     verify_stage1 run core_i5_pos_move_reinit.keel
     verify_stage1 check core_i5_neg_move_straight.keel E0208
     verify_stage1 check core_i5_neg_move_branch.keel E0208
