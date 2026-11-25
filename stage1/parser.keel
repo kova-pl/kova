@@ -1522,17 +1522,52 @@ fn uses_branch_value(st: i64) -> bool {
     return binary_precedence(kind) > 0 && token_line(st, pos) == token_line(st, pos - 1)
 }
 
+fn infer_pattern_enum(st: i64, pos: i64, scrutinee_ty: i64, variant: String) -> i64 {
+    let kind: i64 = aggregate_kind(st, scrutinee_ty)
+    if kind == 3 {
+        return scrutinee_ty
+    }
+    if kind == 6 {
+        let members: i64 = member_types(st, scrutinee_ty)
+        let mut found: i64 = -1
+        let mut i: i64 = 0
+        while i < ivec_len(members) {
+            let member: i64 = ivec_get(members, i)
+            if aggregate_kind(st, member) == 3 && lookup_member(st, member, variant) >= 0 {
+                if found >= 0 {
+                    report_error_at(st, pos, "E0205", "ambiguous error variant `." ++ variant ++ "` in error union; qualify explicitly (e.g. `" ++ aggregate_name(st, found) ++ "." ++ variant ++ "`)")
+                    return -1
+                }
+                found = member
+            }
+            i += 1
+        }
+        if found < 0 {
+            report_error_at(st, pos, "E0201", "unknown error variant `." ++ variant ++ "` in error union")
+        }
+        return found
+    }
+    if scrutinee_ty >= 0 {
+        report_error_at(st, pos, "E0202", "cannot match `." ++ variant ++ "` against " ++ type_name(st, scrutinee_ty))
+    }
+    return -1
+}
+
 fn match_variant_pattern(st: i64, scrutinee_ty: i64, keys: i64) -> String {
     let pos: i64 = cur_pos(st)
+    let inferred: bool = peek_kind(st) == 46
     let source_name: String = peek_text(st)
-    if !expect_kind(st, 1, "an enum name in the pattern") {
-        return ""
-    }
-    let mut ty: i64 = lookup_aggregate(st, source_name)
-    if peek_kind(st) == 91 {
-        ty = instantiate_aggregate(st, pos, source_name, parse_type_arguments(st))
-    } else if aggregate_kind(st, scrutinee_ty) == 3 && str_eq(aggregate_base_name(st, scrutinee_ty), source_name) {
-        ty = scrutinee_ty
+    let mut ty: i64 = -1
+    if !inferred {
+        if !expect_kind(st, 1, "an enum name in the pattern") {
+            return ""
+        }
+        ty = lookup_aggregate(st, source_name)
+        if peek_kind(st) == 91 {
+            ty = instantiate_aggregate(st, pos, source_name, parse_type_arguments(st))
+        } else if aggregate_kind(st, scrutinee_ty) == 3 && str_eq(aggregate_base_name(st, scrutinee_ty), source_name) {
+            ty = scrutinee_ty
+        }
     }
     if !expect_kind(st, 46, "`.` before the variant name") {
         return ""
@@ -1542,7 +1577,12 @@ fn match_variant_pattern(st: i64, scrutinee_ty: i64, keys: i64) -> String {
     if !expect_kind(st, 1, "a variant name") {
         return ""
     }
-    if aggregate_kind(st, ty) != 3 {
+    if inferred {
+        ty = infer_pattern_enum(st, variant_pos, scrutinee_ty, variant)
+        if ty < 0 {
+            return ""
+        }
+    } else if aggregate_kind(st, ty) != 3 {
         report_error_at(st, pos, "E0202", "unknown enum `" ++ source_name ++ "` in match pattern")
         return ""
     }
