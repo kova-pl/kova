@@ -1,0 +1,178 @@
+//! Direct argument vectors and immutable, caller-supplied environment snapshots.
+
+package std.os
+
+import std.encoding
+import std.fmt
+import std.text
+
+pub enum OsErr {
+    EmptyProgram,
+    NulByte,
+    InvalidUtf8,
+    InvalidEnvKey,
+}
+
+// Bootstrap String values cannot carry embedded NUL. Check binary callers'
+// bytes before materializing a String, so truncation cannot change a slot.
+fn os_text(bytes: ByteString) -> Result[String, OsErr] {
+    let mut reader = bytes.reader()
+    while reader.remaining() > 0 {
+        if reader.byte() == Some(0 as u8) {
+            return Err(OsErr.NulByte)
+        }
+        reader = reader.advance()
+    }
+    let value = bytes.as_text() orelse { return Err(OsErr.InvalidUtf8) }
+    return Ok(value)
+}
+
+struct CommandArg {
+    value: String,
+    previous: Option[ref CommandArg],
+}
+
+pub struct Command {
+    program: String,
+    last: Option[ref CommandArg],
+    count: i64,
+}
+
+fn quote_arg(value: String) -> String {
+    return "'" ++ replace_all(value, "'", "'\\''") ++ "'"
+}
+
+impl Command {
+    pub fn create(program: String) -> Result[Command, OsErr] {
+        if program == "" {
+            return Err(OsErr.EmptyProgram)
+        }
+        return Ok(Command { program: program, last: None, count: 1 })
+    }
+
+    pub fn create_bytes(program: ByteString) -> Result[Command, OsErr] {
+        return Command.create(try os_text(program))
+    }
+
+    // Store one slot verbatim, including an empty value. Shell syntax has no
+    // effect on the stored vector.
+    pub fn arg(self, value: String) -> Command {
+        let slot = new CommandArg { value: value, previous: self.last }
+        return Command { program: self.program, last: Some(slot), count: self.count + 1 }
+    }
+
+    pub fn arg_bytes(self, value: ByteString) -> Result[Command, OsErr] {
+        return Ok(self.arg(try os_text(value)))
+    }
+
+    pub fn argv_count(self) -> i64 {
+        return self.count
+    }
+
+    // Slot zero is the executable, followed by arguments in insertion order.
+    pub fn argv_at(self, index: i64) -> Option[String] {
+        if index < 0 || index >= self.count {
+            return None
+        }
+        if index == 0 {
+            return Some(self.program)
+        }
+        let mut slot = self.count - 1
+        let mut cursor = self.last
+        while true {
+            let node = cursor orelse { return None }
+            if slot == index {
+                return Some(node.value)
+            }
+            slot -= 1
+            cursor = node.previous
+        }
+        return None
+    }
+
+    // Display form with POSIX single quoting. Use argv_at to read the actual
+    // slots. The builder never starts a process.
+    pub fn preview_safe(self) -> String {
+        let mut in_order: Option[ref CommandArg] = None
+        let mut cursor = self.last
+        while true {
+            let node = cursor orelse { break }
+            let front = new CommandArg { value: node.value, previous: in_order }
+            in_order = Some(front)
+            cursor = node.previous
+        }
+
+        let mut writer = StringWriter.create()
+        defer writer.close()
+        writer.write_str(quote_arg(self.program)) catch |_| { return "" }
+        while true {
+            let node = in_order orelse { break }
+            writer.write_str(" " ++ quote_arg(node.value)) catch |_| { return "" }
+            in_order = node.previous
+        }
+        return writer.finish()
+    }
+}
+
+struct EnvPair {
+    key: String,
+    value: String,
+    previous: Option[ref EnvPair],
+}
+
+pub struct EnvPairs {
+    last: Option[ref EnvPair],
+}
+
+impl EnvPairs {
+    pub fn empty() -> EnvPairs {
+        return EnvPairs { last: None }
+    }
+
+    pub fn pair(self, key: String, value: String) -> EnvPairs {
+        let entry = new EnvPair { key: key, value: value, previous: self.last }
+        return EnvPairs { last: Some(entry) }
+    }
+
+    pub fn pair_bytes(self, key: ByteString, value: ByteString) -> Result[EnvPairs, OsErr] {
+        return Ok(self.pair(try os_text(key), try os_text(value)))
+    }
+}
+
+pub struct EnvSnapshot {
+    last: Option[ref EnvPair],
+}
+
+impl EnvSnapshot {
+    // The source list is immutable. Repeated keys use the last supplied value.
+    pub fn from_pairs(pairs: EnvPairs) -> Result[EnvSnapshot, OsErr] {
+        let mut cursor = pairs.last
+        while true {
+            let entry = cursor orelse { break }
+            if entry.key == "" || contains(entry.key, "=") {
+                return Err(OsErr.InvalidEnvKey)
+            }
+            cursor = entry.previous
+        }
+        return Ok(EnvSnapshot { last: pairs.last })
+    }
+
+    pub fn get(self, key: String) -> Option[String] {
+        let mut cursor = self.last
+        while true {
+            let entry = cursor orelse { return None }
+            if entry.key == key {
+                return Some(entry.value)
+            }
+            cursor = entry.previous
+        }
+        return None
+    }
+
+    pub fn has(self, key: String) -> bool {
+        return match self.get(key) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+}
