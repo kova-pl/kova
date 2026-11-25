@@ -176,6 +176,7 @@ emit_bmeta() {
     local source=$1 output=$2
     "$stage0" check "$source" --emit-bmeta > stage0.bmeta || return 1
     "$stage1" check "$source" --emit-bmeta > "$output" || return 1
+    [[ -s $output ]] || return 1
     diff -u -L Stage-0 -L Stage-1 stage0.bmeta "$output"
 }
 
@@ -267,6 +268,27 @@ verify_issue6() {
     verify check "$fixtures/core_i6_neg_key_duplicate.keel" 1 E0732
     verify check "$fixtures/core_i6_neg_key_lookup.keel" 1 E0733
     verify check "$fixtures/core_i6_neg_key_binding.keel" 1 E0733
+    verify_issue6_bmeta
+}
+
+verify_issue6_bmeta() {
+    local fixture_dir="$fixtures/core_i6_bmeta"
+    local package_dir=issue6-bmeta
+    local label="${fixture_dir#"$root_dir"/}/api.keel"
+    mkdir -- "$package_dir"
+
+    ((total += 1))
+    if emit_bmeta "$fixture_dir/api.keel" "$package_dir/api.bmeta"; then
+        printf 'PASS check --emit-bmeta %s\n' "$label"
+    else
+        printf 'FAIL check --emit-bmeta %s\n' "$label" >&2
+        ((failures += 1))
+        return
+    fi
+
+    cp -- "$fixture_dir/consumer.keel" "$fixture_dir/overlap.keel" "$package_dir/"
+    verify check "$package_dir/consumer.keel" 0
+    verify check "$package_dir/overlap.keel" 1 E0721
 }
 
 verify_issue37() {
