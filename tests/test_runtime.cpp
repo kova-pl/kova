@@ -1,3 +1,5 @@
+#include <cstring>
+#include "keel/runtime/rt_sim.h"
 #include "keel/runtime/rt_test.h"
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_mem.h"
@@ -235,6 +237,63 @@ static void test_rt_manual_clock_test_domain_fuzz_bench() {
     check(keel_fuzz_run(99, 32, dummy_fuzz_target, &fail_iter), "fuzz runner passes 32 clean iterations");
 }
 
+
+struct SimLog {
+    int64_t payloads[16];
+    size_t count = 0;
+};
+static void on_sim_msg(uint32_t dst, uint32_t src, int64_t payload, void* ctx) {
+    (void)dst; (void)src;
+    auto* log = (SimLog*)ctx;
+    if (log->count < 16) log->payloads[log->count++] = payload;
+}
+
+static void test_rt_sim_universe_net_and_storage() {
+    // 1. Deterministic replay: two universes with same seed produce identical delivery & timestamps
+    auto run_sim = [](uint64_t seed, SimLog& log, int64_t& final_time) {
+        keel_sim_universe_t u;
+        keel_sim_universe_init(&u, seed, 50);
+        auto n0 = keel_sim_spawn_node(&u, nullptr);
+        auto n1 = keel_sim_spawn_node(&u, nullptr);
+        // Asymmetric partition: n0 -> n1 blocked, n1 -> n0 allowed
+        keel_sim_net_partition(&u, n0.node_id, n1.node_id, true);
+        keel_sim_net_send(&u, n0.node_id, n1.node_id, 10, 5, 111, on_sim_msg, &log);  // dropped
+        keel_sim_net_send(&u, n1.node_id, n0.node_id, 20, 15, 222, on_sim_msg, &log); // delivered
+        keel_sim_net_send(&u, n1.node_id, n0.node_id, 5, 10, 333, on_sim_msg, &log);  // delivered earlier
+        keel_sim_run_until_idle(&u);
+        final_time = u.now_ns;
+        check(u.dropped_count == 1 && u.delivered_count == 2, "asymmetric partition drops 1, delivers 2");
+    };
+    SimLog log1, log2;
+    int64_t t1 = 0, t2 = 0;
+    run_sim(20261125ULL, log1, t1);
+    run_sim(20261125ULL, log2, t2);
+    check(t1 == t2 && log1.count == 2 && log2.count == 2 &&
+          log1.payloads[0] == log2.payloads[0] && log1.payloads[1] == log2.payloads[1],
+          "SimUniverse deterministic replay matches bit-for-bit");
+
+    // 2. POSIX 4KB SimStorage separated file-data fsync vs dir fsync power-loss crash model
+    keel_sim_storage_t st;
+    keel_sim_storage_init(&st);
+    int fd1 = keel_sim_storage_create(&st, "wal.log");
+    int fd2 = keel_sim_storage_create(&st, "unsynced.tmp");
+    uint8_t page_a[KEEL_SIM_PAGE_SIZE], page_b[KEEL_SIM_PAGE_SIZE], rd[KEEL_SIM_PAGE_SIZE];
+    memset(page_a, 0xAA, sizeof(page_a));
+    memset(page_b, 0xBB, sizeof(page_b));
+    check(keel_sim_storage_write_page(&st, fd1, 0, page_a), "write page 0");
+    keel_sim_storage_fsync_file(&st, fd1);
+    keel_sim_storage_fsync_dir(&st);  // makes wal.log & unsynced.tmp durable
+    int fd3 = keel_sim_storage_create(&st, "lost_after_crash.log");  // NOT dir-fsync'd!
+    (void)fd3;
+    check(keel_sim_storage_write_page(&st, fd1, 0, page_b), "overwrite page 0 without fsync");
+    keel_sim_storage_crash_and_reboot(&st);
+    check(keel_sim_storage_file_exists(&st, "wal.log"), "dir-fsync'd file survives crash");
+    check(!keel_sim_storage_file_exists(&st, "lost_after_crash.log"), "non-dir-fsync'd file lost on crash");
+    check(keel_sim_storage_read_page(&st, fd1, 0, rd) && rd[0] == 0xAA && rd[4095] == 0xAA,
+          "unflushed page write reverted to last fsync'd 4KB page");
+    (void)fd2;
+}
+
 int main() {
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();
@@ -244,6 +303,7 @@ int main() {
     test_rt_map_set_fixed_vec();
     test_rt_atomic_mutex_rwlock();
     test_rt_manual_clock_test_domain_fuzz_bench();
+    test_rt_sim_universe_net_and_storage();
     if (g_failed == 0) {
         std::cout << "All keel runtime tests passed!\n";
         return 0;

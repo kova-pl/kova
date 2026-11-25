@@ -1,0 +1,94 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define KEEL_SIM_MAX_NODES 16
+#define KEEL_SIM_MAX_EVENTS 256
+#define KEEL_SIM_PAGE_SIZE 4096
+#define KEEL_SIM_MAX_PAGES 16
+#define KEEL_SIM_MAX_FILES 16
+
+typedef struct {
+    uint32_t node_id;
+    uint64_t domain_id;
+} keel_node_proxy_t;
+
+// Simplified POSIX 4KB atomic page storage with separated file-data fsync & parent-dir fsync
+typedef struct {
+    char name[32];
+    bool exists_durable;
+    bool exists_pending;
+    uint8_t durable_pages[KEEL_SIM_MAX_PAGES][KEEL_SIM_PAGE_SIZE];
+    uint8_t dirty_pages[KEEL_SIM_MAX_PAGES][KEEL_SIM_PAGE_SIZE];
+    bool page_dirty[KEEL_SIM_MAX_PAGES];
+} keel_sim_file_t;
+
+typedef struct {
+    keel_sim_file_t files[KEEL_SIM_MAX_FILES];
+    size_t file_count;
+} keel_sim_storage_t;
+
+void keel_sim_storage_init(keel_sim_storage_t* st);
+int keel_sim_storage_create(keel_sim_storage_t* st, const char* name);
+bool keel_sim_storage_write_page(keel_sim_storage_t* st, int fd, size_t page_idx, const uint8_t* data_4k);
+bool keel_sim_storage_read_page(const keel_sim_storage_t* st, int fd, size_t page_idx, uint8_t* out_4k);
+void keel_sim_storage_fsync_file(keel_sim_storage_t* st, int fd);
+void keel_sim_storage_fsync_dir(keel_sim_storage_t* st);
+void keel_sim_storage_crash_and_reboot(keel_sim_storage_t* st);
+bool keel_sim_storage_file_exists(const keel_sim_storage_t* st, const char* name);
+
+// Deterministic SimRuntime & SimNetwork
+typedef void (*keel_sim_deliver_fn)(uint32_t dst_node, uint32_t src_node, int64_t payload, void* ctx);
+
+typedef struct {
+    int64_t deliver_at_ns;
+    uint32_t src_node;
+    uint32_t dst_node;
+    int64_t payload;
+    keel_sim_deliver_fn cb;
+    void* ctx;
+    bool active;
+} keel_sim_event_t;
+
+typedef struct {
+    uint32_t node_id;
+    uint64_t domain_id;
+    int64_t clock_drift_ns;
+    bool crashed;
+    keel_sim_storage_t* storage;
+} keel_sim_node_t;
+
+typedef struct {
+    uint64_t seed;
+    uint64_t rng_state;
+    int64_t now_ns;
+    int64_t max_drift_ns;
+    keel_sim_node_t nodes[KEEL_SIM_MAX_NODES];
+    size_t node_count;
+    bool partitioned[KEEL_SIM_MAX_NODES][KEEL_SIM_MAX_NODES];  // asymmetric [src][dst]
+    keel_sim_event_t events[KEEL_SIM_MAX_EVENTS];
+    size_t event_count;
+    uint64_t delivered_count;
+    uint64_t dropped_count;
+} keel_sim_universe_t;
+
+void keel_sim_universe_init(keel_sim_universe_t* u, uint64_t seed, int64_t max_drift_ns);
+uint64_t keel_sim_rng_next(keel_sim_universe_t* u);
+keel_node_proxy_t keel_sim_spawn_node(keel_sim_universe_t* u, keel_sim_storage_t* storage);
+int64_t keel_sim_node_clock_ns(const keel_sim_universe_t* u, uint32_t node_id);
+void keel_sim_net_partition(keel_sim_universe_t* u, uint32_t src, uint32_t dst, bool blocked);
+bool keel_sim_net_send(keel_sim_universe_t* u, uint32_t src, uint32_t dst,
+                       int64_t base_latency_ns, int64_t jitter_ns,
+                       int64_t payload, keel_sim_deliver_fn cb, void* ctx);
+void keel_sim_crash_node(keel_sim_universe_t* u, uint32_t node_id);
+size_t keel_sim_run_until_idle(keel_sim_universe_t* u);
+
+#ifdef __cplusplus
+}
+#endif
