@@ -95,6 +95,20 @@ Keel 继承 [Go 标准库](https://pkg.go.dev/std) 的覆盖广度与简洁直�
 | **L5** | `std.rpc` / `resilience` / `sql` | 通用 `Service[Req]`；新增 `std.resilience`（限流、熔断、舱壁隔离、抖动重试与 Hedging，对标 [Resilience4j](https://github.com/resilience4j/resilience4j) 与 [Tower](https://github.com/tower-rs/tower)）；SQL 连接池与显式 `DbTx` | `net/rpc`, [`database/sql`](https://pkg.go.dev/database) | 连接池与 RPC 调用受 `deadline` 与 `trace` 约束 |
 | **L5** | `std.testing` / `sim` / `build` / `debug` | 结构化断言、Fuzz、P999 `Bench`、多节点 `sim.Universe`、`Build`/`LazyPath`、在线 `pprof`/Manager 诊断页 | [`testing`](https://pkg.go.dev/testing), [`testing/synctest`](https://pkg.go.dev/testing/synctest), `net/http/pprof` | 测试运行器注入独立 `TestDomain` / `SimDomain` |
 
+#### 2.2.1 `std.str`、`std.unicode` 与 `std.regex`（文本边界、Unicode 16.0.0 与线性时间正则）
+
+* **Unicode 数据版本**：v0.1 固定采用 **Unicode 16.0.0** 数据及其校验摘要。`std.str` 字节偏移严格按 UTF-8 寻址，切片操作校验码点边界；码点与扩展字素簇（Extended Grapheme Cluster）迭代返回绑定输入生命期的范围/视图，**不承诺 `O(1)` 字符下标索引**。
+* **`std.unicode`**：提供码点属性、扩展字素簇边界切分与 **NFC** 规范化（切分耗时与输入长度呈线性关系）；提供带显式挂起段上限与输出上限的有界规范化写入器（超长组合序列返回类型化错误）。基础文本层仅保留紧凑通用表，切分与规范化表按需链接并记录各目标平台的链接体积增量；区域排序（Collation）、裁剪与其余规范化形式延后。
+* **`std.regex`**：提供 `compile`、`isMatch` 与首次匹配 `find`（返回 UTF-8 码点边界的字节偏移捕获区间）。支持字面量、字符类、分组、分支选择、锚点、贪婪/惰性重复及受限 Unicode 属性子集；采用源码顺序分支优先的 leftmost-first 语义（未参与匹配的分组缺失，空参与分组返回零长度区间）。编译期拒绝反向引用、环视（lookaround）及需要无界回溯的构造，并限制模式字节数、展开状态数、重复展开与捕获/暂存空间：对长度 `n` 的输入、已准入程序规模 `s` 与捕获数 `c`，识别复杂度保证 `O(n·s)`、捕获提取至多 `O(n·s·(c+1))`，绝不在每个输入位置重启整趟搜索。替换模板与全匹配迭代延后。
+
+#### 2.2.2 `std.math`、`Decimal` 与 `std.rand`（便携 IEEE 原语、定点十进制与确定性随机）
+
+* **`std.math`**：提供按位宽区分的 IEEE 754 分类、`abs`、`minNum`/`maxNum`、向下/向上/向零取整、四舍五入至偶数（ties-to-even）及正确舍入平方根。明确每项操作的符号零、无穷大与 NaN 行为（`minNum`/`maxNum` 在单 NaN 时返回数值操作数、双 NaN 返回规范安静 NaN；零值平局时 `minNum` 取 `-0.0`、`maxNum` 取 `+0.0`；`sqrt(-0.0) == -0.0`，负有限输入返回规范安静 NaN；保留次正规数）。支持平台须产出比特级一致结果，禁止会改变上述结果的 `fast-math` 重结合或隐式乘加融合；超越函数可移植保证延后。
+* **定点十进制 `Decimal[S]`**：上表矩阵中 `std.math` 远期目标为 128 位 `Decimal`；作为 v0.1 候选首版切分（待最终审批确认），`Decimal[S]` 采用**带溢出检查的 64 位有符号尾数 + 常量小数位标度 `S ∈ 0..18`**，支持精确解析/格式化、同标度比较/加减与显式检查重标度（精确解析拒绝多余非零小数位；降标度须显式指定 `ties-to-even` 或 `toward-zero`；中间计算或最终结果溢出返回类型化错误）。通用乘除、混标度推导与隐式浮点转换延后。
+* **`std.rand`**：严格隔离**显式播种的确定性仿真引擎**与**生产熵源能力**。仿真引擎固定为版本化 **`ChaCha8`**（256 位种子、64 位具名流 ID、从 0 起始的 64 位块计数器、小端字/字节消费，公开状态字布局、种子映射及混宽读取的单一连续字节流规则，计数器耗尽前报错而不回绕）；任务流 ID 由调度器/仿真器稳定分配（脱离载体与调度顺序），有界整数采用拒绝采样，`[0, 1)` `f64` 取高 53 个随机比特，重放元数据同时锁定引擎与采样算法版本。生产熵源显式可失败、具副作用且受运行域授权；仿真模式须注入脚本化熵提供方，否则返回 `EntropyUnavailable`，绝不穿透读取宿主熵源（TLS/密码学消费见 §6.2 与 §7.1）。
+
+> 注：`std.cli` 的类型化命令解析契约见 [§4.2.3 类型化 CLI 解析](#423-类型化-cli-解析stdcli)。
+
 ## 3. 核心底座、内存管理器家族与容器体系（Layer 0 & Layer 1）
 
 ### 3.1 `std.core` 最小预导入集与 `std.meta` 编译期反射
@@ -106,6 +120,10 @@ Keel 继承 [Go 标准库](https://pkg.go.dev/std) 的覆盖广度与简洁直�
 * **核心契约 Trait**：`Eq`、`Ord`（返回 `Ordering`）、`Hash`（向抽象 `Hasher` 喂入字节，解耦具体哈希算法与随机种子）、`Display`（人类可读文本）、`Debug`（诊断结构化输出）、`CopyFrom`（跨 `MemManager` 独立深拷贝门控，见主规范附录 A.9）、三层显式转换契约 `@pure trait From[T]`（自动提供 `.into[U]()`）与可失败窄化/解析契约 `trait TryFrom[T]`（`type Err; fn try_from(v: T) Result[Self, Self.Err]`），以及 `std.ops` 封闭标准运算符 Trait 家族（`Add`/`Sub`/`Mul`/`Div`/`Rem`/`Neg`、`BitAnd`/`BitOr`/`BitXor`/`Not`/`Shl`/`Shr`、`Index[Idx]`/`IndexMut[Idx]`，明确不提供隐式 `Deref` 强制解引用链），及 `MemManager` / `TaskManager` / `ErrorManager`。
 * **通用基础错误**：`AllocErr`、`CancelErr`、`TimeoutErr` 与边界收敛容器 `AnyError`（保留错误码链、源位置与结构化上下文字段，有效期受所属 `MemManager` 约束）。
 * **`std.meta` 结构化反射**：提供仅在 `comptime` 求值期可用的类型内省接口（`meta.type_name[T]()`、`meta.fields[T]()`、`meta.variants[T]()`、`meta.Builder[T]`）。`Builder[T]` 在运行时逐字段解码构造复合对象时维护已完成字段位图，一旦中途遭遇 `try` 错误早退、任务取消或受控 `trap`，自动逆序清理已初始化的句柄或受管成员，绝不暴露未初始化内存。
+* **`std.fmt` 格式说明与写入器契约**：
+  * **格式说明子集**：`f"..."`（及底层 `formatTo(writer, ...)`）在 v0.1 支持 `{expr}`（`Display`）、`{expr:?}`（`Debug`）、`{expr:x}` / `{expr:X}`（整数十六进制）与 `{expr:.Nf}`（定点小数输出，字面量 `N ∈ 0..18`）；宽度、对齐、Locale、动态精度与隐式格式转换延后。格式化器在插值空洞处静态分派。
+  * **数值格式确定性**：内置数值输出与宿主 Locale 无关，舍入采用四舍五入至偶数（ties-to-even），保留 `-0.0`；常规浮点 `Display` 输出对应位宽的最短往返（shortest round-tripping）表示；非有限值拼写固定为 `nan`、`inf` 与 `-inf`。
+  * **写入器与效果边界**：`formatTo(writer, ...)` 增量写入并在失败时返回写入器的类型化错误（失败前已写入的前缀可见；写入有界缓冲超限返回空间不足错误）；`f"..."` 按当前 `context.mem` 分配规则构造 `String`。标记 `@no_alloc` 的格式化调用要求写入器、格式化器与**所有空洞表达式**均不分配；`@pure` 调用额外要求上述全部环节满足纯度契约（文件写入器或空洞读取 `context.clock` 均阻断纯度）。
 
 ### 3.2 `std.mem`：开箱即用的标准内存管理器实现
 
@@ -137,7 +155,11 @@ Keel 容器设计同时兼顾日常业务人体工学、防 HashDoS 安全与 `@
 * **`@no_alloc` 纯栈定长容器（`struct FixedVec[T, const N: usize]`、`FixedMap[K, V, const N: usize]`、`RingBuf[T, const N: usize]`）**：
   * 底层存储完全内联于结构体自身，零堆分配，满容写入显式返回 `Result[void, CapErr]`，专供协议帧头组装、热路径指标聚合与 `@no_alloc` 函数使用。
 * **代际句柄图容器（`SlotMap[V]` 与 `Handle[T]`）**：
-  * 针对主规范第 1.2 节与第 12.1 节指出的双向链表、定时器时间轮、连接拓扑图等带环可变结构，提供基于 8 字节 `@value struct Handle[T] { index: u32, non_zero_gen: NonZeroU32 }` 的稳定代际索引句柄（`Option[Handle[T]]` 享受非零代际号空位压缩，区别于语言级直接写 `T` 的 8 字节受管堆指针），无需裸指针或跨结构体生命周期标注即可安全表达任意图结构，节点移除后旧 `Handle[T]` 访问确定性返回 `None`。
+  * 针对主规范第 1.2 节与第 12.1 节指出的双向链表、定时器时间轮、连接拓扑图等带环可变结构，提供基于 8 字节 `@value struct Handle[T] { index: u32, non_zero_gen: NonZeroU32 }` 的稳定代际索引句柄（`Option[Handle[T]]` 享受非零代际号空位压缩，区别于语言级直接写 `ref T` 的 8 字节受管堆指针），无需裸指针或跨结构体生命周期标注即可安全表达任意图结构，节点移除后旧 `Handle[T]` 访问确定性返回 `None`。
+* **双端队列与优先队列（`VecDeque[T]` 与 `BinaryHeap[T]`）**：
+  * v0.1 首批扩展容器交付 `VecDeque[T]`（两端可失败入队、可选出队/窥视、头至尾顺序迭代）与最大堆 `BinaryHeap[T]`（显式且确定性的全序比较、可失败入队、窥视与出队；v0.1 不公开底层数组迭代器）。
+  * 相同全序比较器与操作历史在所有支持平台上必须产生完全一致的出队序列（同优先级元素不保证 FIFO，需 FIFO 的调用方应在排序键中附带单调序号；静态/运行期拒绝含未处理无序 `NaN` 的比较）。两类容器在扩容与环形回绕时均保留创建时的 `MemManager`，扩容失败保证原有元素、顺序与清理义务完好无损；存在存活迭代器或元素借用期间静态/运行期禁止结构性修改。
+  * `BTreeMap`、`FixedMap`、`RingBuf`、`SlotMap` 与 `SmallVec` 延后至后续迭代（未来 `SlotMap` 须校验所有者身份与代际号，并在代际回绕可能复活旧句柄前退休对应槽位；当前不暴露公开句柄内部表示）。
 
 ```
 package demo.collections
@@ -258,14 +280,30 @@ pub trait Fs {
 * `std.cli` 利用 `@value struct` 与受控 `comptime` 反射自动生成命令行参数解析、`--help` 帮助文本与 Shell 补全脚本，无需手写字符串解析。
   * `std.os.signal` 将 `SIGTERM` / `SIGINT` 抽象为可订阅通道并直接提供 `Supervisor.GracefulShutdown` 挂钩，自动串联主规范第 3.1 节规定的逆序停机协议。
 
+**（六）进程与环境变量（`std.os.env` 与 `std.os.process`）**
+
+* **`std.os.env`**：读取经运行域授权的不可变环境变量快照（支持平台上键名大小写敏感）；支持构造显式覆盖层（增删键值）而不执行进程全局修改。边界保留 OS 原始字节并提供受检 UTF-8 转换，静态/运行期拒绝键中含 `NUL`/`=` 或值中含 `NUL`。构建期环境变量读取沿用 [构建规范 §4.5](keel_v0.1_build_spec.md#45-%E4%BE%9B%E5%BA%94%E9%93%BE%E5%AE%89%E5%85%A8%E4%B8%80%E7%AD%89%E5%85%AC%E6%B0%91%E5%8C%85%E7%BA%A7%E8%83%BD%E5%8A%9B%E6%B8%85%E5%8D%95capability-manifest%E4%B8%8E%E5%8D%87%E7%BA%A7%E5%AE%A1%E8%AE%A1) 的 `.env`/`.proc` 声明与输入追踪规则。
+* **`std.os.process` 与 `cmd"..."` 降级**：接收受权可执行文件路径、`argv`、环境策略、受限工作目录与显式 `stdio` 继承/管道选项（仅继承本次启动明确授予的句柄，除非显式请求受权搜索策略否则绝不隐式检索环境 `PATH`）。`cmd"..."` 在本模块将带标签字面量 IR 降级为 `argv`：未加引号的空白分隔字面词，引号内字面文本可含空白或为空，整词空洞精确贡献一个参数（含空字符串）；拒绝嵌入词内或引号内的空洞、含 `NUL` 参数及隐式向量展开，Shell 元字符一律作为纯数据传递（启动 Shell 须显式指定可执行文件）。
+* **子进程生命周期与回收**：`spawn` 返回绑定运行域的 `@unique` 子进程句柄，`wait` 返回 `Exited(code)` 或 `Signaled(signal)`；取消 `wait` 返回类型化取消错误且子进程仍可继续等待。提供显式 `terminate`、`kill` 与幂等 `close`；关闭仍存活的子进程句柄时释放公开资源并将回收（reap）责任移交至域级有界回收器（`spawn` 时预先保留回收槽位容量，防止高负载下 `close` 丢失子进程回收）。并发等待者观测到同一份已记录终态；能力不足在启动前即拒绝；`test.sim` 仿真重放使用脚本化进程提供方，零宿主进程启动。
+
+**（七）信号订阅（`std.os.signal`）**
+
+* 提供有界、域级授权的中断与终止信号订阅（在运行时侧而非原生信号处理函数内投递）；合并重复挂起信号并暴露合并计数与溢出状态，最后一个订阅句柄关闭时释放订阅。不支持的信号显式失败；同步硬件故障信号仍由 `ErrorManager` 接管。
+
+#### 4.2.3 类型化 CLI 解析（`std.cli`）
+
+* `std.cli.parse` 仅接收 `argv` 切片与经校验的类型化模式（Schema），在不读取环境变量、不启动进程、不打印输出且不退出进程的前提下返回解析值、帮助请求或结构化错误。
+* v0.1 支持长选项、布尔开关、类型化标量值、重复字段、位置参数与 `--` 分隔符；拒绝重复标量选项与未知选项名，并在错误中精确报告 `argv` 下标与期望类型。派生宏语法、短选项簇（`-abc`）与 Shell 补全脚本生成延后；自举最小 `argv`/`env`/`stdio`/退出接口不依赖本解析器。
+
 ## 5. 时间、并发同步与结构化任务编排（Layer 2）
 
 ### 5.1 `std.time`：双轨时钟体系
 
 主规范第 5.1 节与第 11.4 节要求严格区分耗时测量与日历时间：
 
-* **`Instant` 与 `Duration`**：基于 `context.clock.monotonic_now()`，仅支持差值与加减 `Duration`，类型层面不存在从墙上时间转换的入口，保证 `context.deadline` 与超时控制在 NTP 时钟回拨时绝不倒退或意外长挂起。
-* **`Timestamp` 与 `DateTime`**：基于 `context.clock.wall_now()`，内置纳秒精度 UTC 时间戳、IANA 时区数据库子集及 RFC 3339 零分配格式化。
+* **`Instant` 与 `Duration`（时钟域与 UTC）**：非负单调 `Instant` 携带所属时钟域身份，配合带溢出检查的有符号 `Duration`；仅允许同域 `Instant` 相减，跨域比较或相减返回 `ClockDomainMismatch`，算术溢出返回类型化错误。墙上时间跳变绝不影响单调截止时刻；`now` 读取对应 `context.clock` 提供方，算术、格里高利历校验与解析均脱离上下文独立工作，手动时钟与仿真重放通过 `ManualClock` / `SimClock` 完全隔离宿主时钟。
+* **严格 RFC 3339 档案**：`Timestamp` 采用纳秒精度 UTC/POSIX 时间，支持 4 位年份 `0001–9999`、必填时区偏移、秒及可选 `1–9` 位小数；解析接受 `Z` 与已知数字偏移并归一化至 UTC，输出统一采用大写 `T`/`Z` 并裁剪多余尾部零。对 `-00:00`（未知偏移）、闰秒 `:60`、非法日期、超精度及越界 UTC 转换分别返回明确诊断。
+* **民用时间与版本化时区（`ZoneId`）**：提供 `ZoneId`、不可变版本化 IANA 时区数据提供方（发行与重放元数据须锁定 `tzdb` 版本与数据摘要）、`atInstant` 与 `resolveLocal`（未知时区或版本返回类型化失败）。本地时间折叠（Fold）须指定 `Earlier` / `Later` 或返回包含双候选时刻的 `Ambiguous`；缺失间隙（Gap）返回 `Nonexistent` 及跃迁边界，绝不静默偏移（例如 `America/New_York` 中 `2024-03-10 02:30` 为 `Nonexistent`，`2024-11-03 01:30` 对应 `05:30Z` 或 `06:30Z`）。日历跨度 `Span` 算术、周期重复与宿主时区自动发现延后。
 
 ### 5.2 `std.sync`：载体无关同步底座、锁家族、4 种收敛通道与协调套件
 
@@ -305,9 +343,10 @@ pub trait Fs {
   * **安全默认选项**：默认开启最大嵌套深度限制（`max_depth: 64`）、拒绝非有限浮点数（`NaN`/`Inf` 返回 `JsonErr.Semantic`），并提供 `strict_unknown_fields: bool` 选项（对外网关入参校验可设为 `true` 返回精确字段路径错误，下游兼容读取可设为 `false`）。
   * **三层 API 形态**：（1）面向 `@value` 或普通 `struct` 的一步编解码 `json.marshal(val)` / `json.unmarshal[T](bytes)`；（2）直接对接 `io.Reader` / `io.Writer` 的流式 `json.write_to(mut w, val)` / `json.read_from[T](mut r, max_bytes: 1.mb)`；（3）零堆分配拉模式词法游标 `@view struct JsonPullParser` 与半结构化 `JsonValue`。
 * **完备配套编码包**：
-  * `std.encoding.binary`：定长小端/大端结构零拷贝编解码、LEB128/Protobuf 风格 Varint、CRC32C/CRC64 硬件加速校验和（存储与 RPC 帧头刚需）。
-  * `std.encoding.toml` / `csv` / `base64` / `hex` / `url`：覆盖配置文件、报表批处理与标准 URL 百分号编解码。
-  * `std.uuid`：原生内置遵循 [RFC 9562](https://www.rfc-editor.org/info/rfc9562/) 的 16 字节 `@value struct Uuid`，一等支持单调毫秒时间有序的 **`Uuid.new_v7()`**（绑定 `context.clock` 与 `context.rng`，完美适配分布式数据库聚簇索引主键，且在 DST 仿真中完全确定可控）与随机 `Uuid.new_v4()`。
+  * **二进制与字节编解码（`std.encoding.binary` / `hex` / `base64` / `url`）**：提供显式大小端定长整数读写器、规范无符号 varint 与具名 zigzag 有符号变体（拒绝截断、超长非最小编码及溢出；标量读取失败保持游标位置不变）；校验和同时支持硬件加速 **`CRC32C` / `CRC64`** 与通用线协议 **`CRC-32/ISO-HDLC`**（用于 `gzip`/`ZIP` 校验）的显式档案。`hex` 仅接受成对 ASCII 十六进制字符并输出小写；分别命名标准填充 `base64` 与无填充 `base64url` 档案，拒绝混用字母表、空白、非法填充与非零未使用比特。URI **组件**编码（`url`）保留非保留字符、输出大写百分号十六进制、拒绝畸形转义并将 `+` 视为字面量（除非调用方要求受检 UTF-8 否则返回字节；完整 URL 与表单解析延后）。
+  * **有界 UTF-8 CSV 流式编解码（`std.encoding.csv`）**：支持逗号分隔、双引号转义、带引号换行、CRLF 输出与 CRLF/LF 输入，保留空字段，拒绝畸形引号，并暴露有限的字段数、记录数、列数与总字节配额。
+  * **受限 TOML 子集（`std.encoding.toml`）**：仅面向合法 UTF-8 的简单键/表、字符串、布尔值、受检整数及同构标量数组，强制字节、键数、嵌套深度与数组长度上限；拒绝重复或冲突键，对日期、浮点、内联表及表数组等已识别省略特性返回 `UnsupportedFeature`（不自动替换包清单解析器）。
+  * `std.uuid`：原生内置遵循 [RFC 9562](https://www.rfc-editor.org/info/rfc9562/) 的 16 字节 `@value struct Uuid`（UUID v4/v7 的熵源、时间戳与单调性细则随后续专项推进）。
 
 ### 6.2 `std.crypto.*`：静态内嵌 AWS-LC 抗侧信道底座、BLAKE3 与 SecretBytes 护栏
 
@@ -318,7 +357,8 @@ pub trait Fs {
 
 ### 6.3 `std.compress.*` 与 `std.archive.*`
 
-提供全部实现 `std.io.Reader` / `std.io.Writer` 的流式编解码器：`gzip`、`deflate`/`zlib` 以及现代后端性价比最高的 zstd（HTTP 响应压缩、RPC 载荷压缩与日志归档共享同一套池化窗口缓冲，窗口内存统一向 `context.mem` 记账），并配齐支持配额防护的 `tar` 与 `zip` 归档包。
+* **有界流式编解码（`std.compress.*`）**：首版核心交付配合 `std.io` 背压的流式 **`gzip`** 编解码器（其中 **`zstd` 编解码与提供方须与 [Issue #36](https://github.com/jihuayu/keel/issues/36) HTTP `Compress` 中间件对齐收敛后统一落地**）。强制实施有限的输入、输出、工作内存与成员数配额（在缓冲区增长或释放超额字节前校验，按实际字节数而非声明长度计数）。默认单成员模式校验尾部校验和并拒绝尾随垃圾字节；显式串联成员模式在总配额内逐一校验各成员。流式解码器可能在尾部校验失败前已交付明确标记为未校验的前缀，而“已校验文件”操作须暂存成员并在校验成功后方予发布。其余编解码族与比特级可复现压缩档案延后。
+* **归档读取与受限目录解压（`std.archive.*`）**：提供面向常规文件与目录的顺序 `tar` 读取器，以及面向 `stored`/`deflated` 条目的可寻址 `zip` 读取器（不可寻址输入直接返回 `SeekRequired` 而不隐式落盘缓冲）。强制限制条目数、文件名长度、元数据/索引字节、压缩字节与单条目/总展开字节；拒绝不支持的 tar 扩展、ZIP64、加密、分卷 ZIP 及不一致的局部/中央目录记录，校验头校验和、长度与 ZIP 条目 CRC。解压仅接受 `std.fs` 受限目录句柄与已校验相对路径组件，拒绝绝对路径、`..`、链接、设备节点、归一化重名及文件/目录冲突，全程采用防符号链接穿越的安全创建与默认不覆盖策略；中途失败时清理当前暂存文件并报告已提交的先前条目（整包原子性、归档写入器及包注册表规范化留待后续阶段）。
 
 ## 7. 全栈网络、HTTP、RPC 与数据库访问（Layer 4 & Layer 5）
 
@@ -546,10 +586,10 @@ pub fn main() Result[void, ExitErr] {
 
 标准库建设严格对齐[主规范第 12.2 节](https://docs.google.com/document/d/1rfz3STur27hhL6app6clck6Ar0FFs2_U8Obciaxg0y4/edit)的四阶段验收门槛，拒绝脱离编译器能力空转堆砌 API：
 
-* **阶段一（核心语义与最小自洽底座）**：交付 `std.core`（`Option`、`Result[T, E]`、溢出检查标量、`String`/`Bytes` 原型）、`std.err`（`@error` 基础派生）、`std.meta` 基础字段反射、`std.collections`（`Vec`、`Map`、`FixedVec`）、`std.fmt`、`f"..."` 字符串插值、切片模式匹配与最小 `std.testing`（`expect_eq`），跑通极速 Debug 原生编译轨道上的单测闭环与 `.bdoc` 符号检索。
-* **阶段二（Manager 家族、流式 I/O、并发与确定性仿真原型）**：交付 `std.mem`（`GlobalSlabMgr`、`ArenaMgr`、`LimitMgr`）、`std.io` 全套流协议、`std.io.pipe`（`BytesBuf`）、`std.iter`（含局部 `gen fn`）、`std.time`、`std.rand`、`std.sync`（`Mutex[T]`、有界 `Channel[T]`）、`select` 多路并发语句、`std.task`（`task.scope`、`Supervisor`）、`std.semver`、纯 Keel `std.encoding.json` / `binary` 及首版 `std.testing.sim`（虚拟网络、虚拟时钟与 `SimFs` 原型），验证单请求 Arena 回收、取消清理与多节点故障仿真重放。
-* **阶段三（全栈网络、安全传输、构建系统与可观测闭环）**：交付生产级 `std.fs`（含 `EmbedFs`、`AtomicFile` 与 `TempDir`）、`std.os.*`、`std.cli`（`@cli`/`@arg`）、`std.config`、`std.validate` / `std.schema`、`tag"..."` 安全模板（`sql"..."` / `cmd"..."` / `log"..."`）、`std.math.decimal`、`std.time.tz`、`std.crypto.*`（含 `blake3`、AEAD、X.509 与 `SecretBytes`）、`std.net` / `std.net.dns` / `std.net.tls`（TLS 1.3）、`std.net.http`（HTTP/1.1 + HTTP/2 + `HttpMgr` + `Router`）、`std.obs`（结构化日志 + W3C Trace + OpenMetrics）与 `std.build`（`Build` / `LazyPath`），支撑真实微服务单二进制 AOT 编译部署。
-* **阶段四（数据生态完备、性能特化与 AI Coding 基准验收）**：交付 `std.sql` 连接池与驱动 SPI、`std.rpc` 治理中间件、`std.resilience`（限流/熔断/对冲请求）、`std.actor`、`std.cache`（W-TinyLFU）、`std.compress.zstd` / `std.archive.*`、`std.debug` 在线 `pprof`/Manager 诊断页、`std.obs.jfr` 常驻飞行记录仪、`SingleFlight` / `SlotMap` / `LruCache`；对热点路径执行 SIMD 与 AOT 特化优化，并用独立后端任务集（主规范第 13.9 节）实测仅靠 `std.*` 时的 AI Coding 首次编译与测试通过率、P999 尾延迟及多租户配额隔离表现。
+* **阶段一（核心语义与最小自洽底座）**：交付 `std.core`（`Option`、`Result[T, E]`、溢出检查标量、`String`/`Bytes` 原型）、`std.err`（`@error` 基础派生）、`std.meta` 基础字段反射、`std.collections`（`Vec`、`Map`、`FixedVec`、`VecDeque`、`BinaryHeap` 见 §3.3）、`std.fmt`（§3.1）、`f"..."` 字符串插值、切片模式匹配与最小 `std.testing`（`expect_eq`），跑通极速 Debug 原生编译轨道上的单测闭环与 `.bdoc` 符号检索。
+* **阶段二（Manager 家族、流式 I/O、并发与确定性仿真原型）**：交付 `std.mem`（`GlobalSlabMgr`、`ArenaMgr`、`LimitMgr`）、`std.io` 全套流协议、`std.io.pipe`（`BytesBuf`）、`std.iter`（含局部 `gen fn`）、`std.time`（§5.1）、`std.rand`（§2.2.2 `ChaCha8` 仿真引擎）、`std.sync`（`Mutex[T]`、有界 `Channel[T]`）、`select` 多路并发语句、`std.task`（`task.scope`、`Supervisor`）、`std.semver`、纯 Keel `std.encoding.json` / `binary` / `csv` / `toml`（§6.1）及首版 `std.testing.sim`（虚拟网络、虚拟时钟与 `SimFs` 原型），验证单请求 Arena 回收、取消清理与多节点故障仿真重放。
+* **阶段三（全栈网络、安全传输、构建系统与可观测闭环）**：交付生产级 `std.fs`（含 `EmbedFs`、`AtomicFile` 与 `TempDir`）、`std.os.*`（§4.2）、`std.cli`（§4.2.3）、`std.config`、`std.validate` / `std.schema`、`tag"..."` 安全模板（`sql"..."` / `cmd"..."` / `log"..."`）、`std.math.decimal`（§2.2.2）、`std.time.tz`（§5.1）、`std.unicode` / `std.regex`（§2.2.1）、`std.crypto.*`（含 `blake3`、AEAD、X.509 与 `SecretBytes`）、`std.net` / `std.net.dns` / `std.net.tls`（TLS 1.3）、`std.net.http`（HTTP/1.1 + HTTP/2 + `HttpMgr` + `Router`）、`std.obs`（结构化日志 + W3C Trace + OpenMetrics）与 `std.build`（`Build` / `LazyPath`），支撑真实微服务单二进制 AOT 编译部署。
+* **阶段四（数据生态完备、性能特化与 AI Coding 基准验收）**：交付 `std.sql` 连接池与驱动 SPI、`std.rpc` 治理中间件、`std.resilience`（限流/熔断/对冲请求）、`std.actor`、`std.cache`（W-TinyLFU）、`std.compress.*`（与 `#36` 对齐 `gzip`/`zstd`） / `std.archive.*`（§6.3）、`std.debug` 在线 `pprof`/Manager 诊断页、`std.obs.jfr` 常驻飞行记录仪、`SingleFlight` / `SlotMap` / `LruCache`；对热点路径执行 SIMD 与 AOT 特化优化，并用独立后端任务集（主规范第 13.9 节）实测仅靠 `std.*` 时的 AI Coding 首次编译与测试通过率、P999 尾延迟及多租户配额隔离表现。
 * **v0.1 目标平台分级**：Tier-1 生产一等目标 Linux `x86_64`/`aarch64`、Tier-2 开发机一等目标 macOS `aarch64`、Tier-3 Windows `x86_64` 延后至 v0.2（v0.1 仅保持标准库接口跨平台中立）。
 
 ### 12.3 待决设计事项（Open Questions）
@@ -557,7 +597,8 @@ pub fn main() Result[void, ExitErr] {
 1. **零拷贝网络缓冲与 `Bytes` 池化交接协议（已收敛，2026-11-25）**：连接读缓冲采用分配自 `std.alloc.ChunkPool` 的 64KB 原子引用计数页块（`BytesChunk`），`BytesBuf.split_to(n)` `O(1)` 零拷贝切出不可变 `Bytes`；跨请求晋升至长命缓存时同步扣减 `context.budget` 晋升配额，且当引用切片长度低于页块 1/8 时由 `bytes.compact()` 紧凑拷贝释放 64KB 原页以防大页滞留。
 2. **`std.sql` 编译期查询校验深度**：首版 `std.sql` 仅在编译期强制 SQL 模板为不可拼接常量并由运行期/单测校验列类型，还是在 `std.meta` 中预留可选离线 Schema 快照校验钩子（供 `build.keel` 生成强类型查询行绑定）。
 3. **HTTP/3（QUIC）纳入时机**：鉴于 QUIC 传输状态机与拥塞控制复杂度较高，建议首版 `std.net.http` 聚焦高成熟度的 HTTP/1.1、HTTP/2 与 SSE，在 `HttpClient` / `HttpServer` 配置层预留传输抽象接口，待阶段四后以 `@preview("std_http3")` 引入。
-4. **正则引擎与 Unicode 表体积裁剪**：`std.unicode` 与 `std.regex` 完整的 Unicode 属性表可能带来数百 KB 静态数据体积，需验证 AOT 链接期按实际使用的字符类裁剪表数据的确定性策略。
+4. **正则引擎与 Unicode 表体积裁剪**：`std.unicode` 与 `std.regex` 完整的 Unicode 16.0.0 属性表可能带来数百 KB 静态数据体积，需在各支持目标上实测并记录按需链接（切分/规范化表与正则字符类）的静态体积增量门禁。
+5. **待审批的局部裁切与对齐项**：（a）`Decimal[S]` 的 64 位有符号尾数（`S ∈ 0..18`）首版实现与 §2.2 远期 128 位 `Decimal` 的衔接审批；（b）`std.compress` 的 `zstd` 提供方与 `#36` HTTP `Compress` 中间件的统一落地。
 
 ## 13. 参考规范与借鉴依据
 

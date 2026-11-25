@@ -50,6 +50,12 @@ BlockComment  ::= '/*' ( BlockComment | . )* '*/' ;   (* 支持嵌套注释 *)
 
 * 显式分号 `;` 仍受支持，用于单行书写多条语句。
 
+**插值字面量词法模式与定界符（Interpolating Literal Modes & Delimiters）**：
+
+* 字面量文本部分沿用标准字符串转义，插值标签内以 `{{` / `}}` 表示字面花括号；单个 `{` 立即切换至常规表达式词法器与 Pratt 解析器。
+* 在插值空洞嵌套深度为 0 时，`}` 闭合当前空洞，`:` 进入标签专属格式说明符词法模式（若该标签允许格式说明）；表达式内部的字符串与成对括号各自拥有独立定界符。
+* 表达式内部保留常规 ASI 规则，但在字面量片段与空洞边界处抑制合成语句终止符；未闭合括号、空空洞或不支持的格式说明符必须在精确源码跨度处报错（语义求值见 [语言规范 §5.1](keel_v0.1_language_spec.md#51-%E9%9A%90%E5%BC%8F%E4%B8%8A%E4%B8%8B%E6%96%87implicit-context%E7%BB%93%E6%9E%84%E5%8C%96%E4%BE%9D%E8%B5%96%E6%B3%A8%E5%85%A5%E4%B8%8E%E5%88%86%E7%BA%A7%E4%BD%9C%E7%94%A8%E5%9F%9F)）。
+
 ## 3. 完整 EBNF 文法（v0.1 冻结版）
 
 ### 3.1 编译单元与导入
@@ -150,6 +156,7 @@ Type         ::= PrimaryType ( '|' PrimaryType )* ;
 
 PrimaryType  ::= 'void'
                | SliceOrArrayType
+               | RefType
                | PtrType
                | ImplTraitType
                | DynTraitType
@@ -157,8 +164,9 @@ PrimaryType  ::= 'void'
                | TupleType
                | NamedType ;
 
-(* 切片 `[]T` / `[]mut T` 与定长值数组 `[N]T`（仅限整数字面量或常量标识符，禁类型级算术表达式） *)
+(* 切片 `[]T` / `[]mut T`、定长值数组 `[N]T` 与方案 A 显式受管堆引用 `ref T`（见语言规范 §3.7） *)
 SliceOrArrayType ::= '[' ( IntLit | ModulePath )? ']' 'mut'? PrimaryType ;
+RefType          ::= 'ref' PrimaryType ;
 PtrType          ::= '*' ( 'const' | 'mut' )? PrimaryType ;
 ImplTraitType    ::= 'impl' TraitBoundList ;
 DynTraitType     ::= 'own'? 'dyn' TraitBoundList ;
@@ -225,7 +233,7 @@ Expr         ::= PrefixExpr ( InfixOp Expr | PostfixOp )* ;
 
 PrefixExpr   ::= 'try' Expr
                | 'move' Expr
-               | 'new' StructLit
+               | 'new' ( '(' Expr ')' )? StructLit
                | 'unsafe' Block
                | ( '-' | '!' | '~' ) Expr
                | ClosureExpr
@@ -266,15 +274,24 @@ PostfixOp    ::= '.' Ident ( '[' TypeOrConstList ']' )?
 CallArgList  ::= CallArg ( ',' CallArg )* ','? ;
 CallArg      ::= ( Ident ':' )? ( 'mut' | 'move' )? Expr ;
 
-(* 模式匹配：支持字面量、元组、枚举变体及错误联合类型分支匹配 `DbErr(e)` *)
-Pattern      ::= '_'
-               | Literal
-               | 'mut'? Ident
-               | '.' Ident ( '(' PatternList? ')' )?
-               | ModulePath ( '(' PatternList? ')' )?
-               | '(' PatternList? ')' ;
-PatternList  ::= Pattern ( ',' Pattern )* ','? ;
+(* 模式匹配唯一规范产生式（§3.5 LetStmt 与 §3.6 IfStmt/MatchArm/ForStmt 共享；语义见语言规范 §5.2） *)
+Pattern          ::= PatternAtom ( '|' PatternAtom )* ;
+PatternAtom      ::= '_'
+                   | Literal
+                   | 'mut'? Ident
+                   | '.' Ident ( '(' PatternList? ')' )?
+                   | ModulePath ( '{' FieldPatternList? '}' | '(' PatternList? ')' )?
+                   | '[' SlicePatternList? ']'
+                   | '(' PatternList? ')' ;
+FieldPatternList ::= FieldPattern ( ',' FieldPattern )* ( ',' '..' )? ','?
+                   | '..' ;
+FieldPattern     ::= Ident ( ':' Pattern )? ;
+SlicePatternList ::= SlicePatElem ( ',' SlicePatElem )* ','? ;
+SlicePatElem     ::= '..' | Pattern ;
+PatternList      ::= Pattern ( ',' Pattern )* ','? ;
 ```
+
+模式边界说明：在 `match` 分支起始或带模式语句中启用专用模式入口（`[` 起始切片模式，`ModulePath` 后 `{` 起始具名字段模式）；`|` 仅在最低模式优先级连接备选分支，守卫 `if` 或 `=>` 立即结束当前模式；结构体字段与切片元素内部以 `,` 或闭合定界符分隔（切片模式中至多允许一个 `..` 剩余段）。
 
 ## 4. Pratt 运算符优先级与结合性表
 
@@ -301,9 +318,9 @@ PatternList  ::= Pattern ( ',' Pattern )* ','? ;
 
 ### 5.1 六大零歧义护栏
 
-1. **方括号 `[T, N]` 泛型 / `[N]T` 定长数组 vs 容器索引 `a[i]`**：
+1. **方括号 `[T, N]` 泛型 / `[N]T` 定长数组 vs 中性后缀 `a[b]`（Neutral Bracket Suffix Resolution Boundary）**：
    * 在 `Type` 位置（`:` 后、返回类型、`struct`/`fn`/`impl` 头部），`[` 100% 为泛型参数、切片 `[]T` 或定长数组 `[N]T`（且 `[N]T` 禁止算术表达式 `N + 1`，单 Token 即可闭合 `]`）；
-   * 在 `Expr` 位置，紧跟 `(`、`{` 或 `.` 的 `Path[...]` 解析为显式泛型/常量泛型实参（如 `context.get[AuthContext]()`、`FixedVec[u16, 8] { ... }`），否则解析为数组/切片/容器索引 `arr[i]`，完全不查符号表。
+   * 在 `Expr` 后缀位置，`a[b]` 统一先解析为**中性方括号后缀节点**（保留逗号分隔与实参边界），**不查符号表**，也不因为后续出现 `(` 就强制判定为泛型调用（因为被索引的可调用表 `table[i](x)` 同样合法）；待 Sema 取得名称与类型信息后再分阶段消歧为泛型实参或下标索引，若两种解释均合法则报歧义诊断（涵盖 `F[N](x)`、`table[i](x)`、混合类型/常量实参、嵌套后缀与紧邻 `]` 的 ASI 测试）。
 
 2. **函数类型三档调用权限 `fn` / `fn mut` / `fn move` 零回溯**：
    * 类型位置的 `fn` 后紧接可选的 `mut` 或 `move` 关键字即唯一确定闭包调用契约（`fn(A) B <: fn mut(A) B <: fn move(A) B`），与表达式位置的闭包字面量 `|a| ...` / `move |a| ...` 零语法冲突。

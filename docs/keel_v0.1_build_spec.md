@@ -156,7 +156,7 @@ let max_conns = b.option[u32]("max_conns", "Max connections per worker") orelse 
 
 服务端开发经常需要在 macOS ARM64 开发机上一键交叉构建运行于 Linux x86\_64/ARM64 容器（`gnu` 或 `musl` 静态链接）的生产二进制（参考 [Clang Cross-Compilation 工具链要素](https://clang.llvm.org/docs/CrossCompilation.html) 与 [Zig 多目标发布构建](https://ziglang.org/learn/build-system/)）：
 
-* **显式区分 `b.host` 与 `target`**：每个编译节点必须绑定明确的 `Target`（主产物默认使用 `b.standard_target()` 接收 `-Dtarget=x86_64-linux-musl` 等参数，构建期辅助工具显式传 `b.host`）。若某个代码生成器的输出与目标平台字宽或字节序相关，必须通过命令行参数或 `build_cfg` 显式向生成器传入 `target` 属性，严禁把生成器自身的 `usize` 当作目标平台字宽。
+* **显式区分 `b.host` 与 `target`**：每个编译节点必须绑定明确的 `Target`（主产物默认使用 `b.standard_target()` 接收 `-Dtarget=x86_64-linux-musl` 等参数，构建期辅助工具显式传 `b.host`）。v0.1 支持的目标档案为 **Linux `x86_64`（SysV）**、**Linux `aarch64`（AAPCS64）** 与 **macOS `arm64`（Darwin PCS）**；**Windows `x86_64` 延后至 v0.2**（详见 [ABI 规范 §2.1](keel_v0.1_compiler_abi_spec.md#21-v01-%E6%94%AF%E6%8C%81%E7%9A%84%E7%9B%AE%E6%A0%87%E8%B0%83%E7%94%A8%E6%A1%A3%E6%A1%88)）。若某个代码生成器的输出与目标平台字宽或字节序相关，必须通过命令行参数或 `build_cfg` 显式向生成器传入 `target` 属性，严禁把生成器自身的 `usize` 当作目标平台字宽。
 * **内置 C 编译与 `links` 唯一性防冲突**：针对需封装少量 C 代码或静态链接高性能 C 库（如 `zstd`、`uring`）的包，`CompileStep` 原生提供 `add_c_source_files(files: []LazyPath, flags: []String)` 与 `add_include_path(LazyPath)`，直接复用宿主编译器绑定的 Clang/LLVM C 前端与目标 sysroot 完成交叉编译，无需外部安装 CMake / autotools。
 * **原生库符号唯一性守卫（借鉴 [Cargo `links` 机制](https://doc.rust-lang.org/cargo/reference/build-scripts.html) 并升级为强类型）**：凡编译或链接底层原生 C 库（如 `libz`、`libssl`）的封装包，必须在 `keel.mod` 声明 `links_native: Some("z")`；同一可执行产物的依赖闭包中若出现两个不同身份的包声明同一 `links_native` 名称，构建图检查器在编译前立即报错阻断，从根源杜绝 C 全局符号静默覆盖或链接期多重定义崩溃。
 * **上游源码构建 vs. 系统发行版库双模式切换**：借鉴 [Zig 系统库集成策略](https://ziglang.org/learn/build-system/)，默认推荐通过 Keel 包依赖从锁定哈希的源码构建 C 库以保证跨平台 100% 可复现；同时支持运维或 Linux 发行版（Debian / Nix / Alpine）打包者传入 `keel build --system-libs`（或 `-fsys=zstd`），由构建脚本自动切换为 `link_system_library("zstd")` 走系统动态库。
@@ -300,8 +300,20 @@ Keel 融合 [Cargo Sparse Registry](https://doc.rust-lang.org/cargo/reference/re
 
 构建系统与主规范第 7.2–7.4 节编译器管线深度咬合，最大化缩短"改一行代码 → 跑通单测/重启服务"的反馈回路（参考 [Rust 增量编译查询验证模型](https://rustc-dev-guide.rust-lang.org/queries/incremental-compilation-in-detail.html)）：
 
-1. **包级两阶段产物拆分（`.bmeta` 先行发射 + 机器码并行后端）**：编译包 `A` 时，前端完成类型、借用与效果检查后立即在数毫秒内产出紧凑的 **`A.bmeta` 公共契约摘要**，无须等待 `A` 的机器码生成完毕，下游依赖包 `B` 和 `C` 即可立即并发启动前端检查与机器码生成，将多包构建图的并行度拉满！
+1. **包级两阶段产物拆分（`.bmeta` 先行发射 + 机器码并行后端）**：编译包 `A` 时，前端完成类型、借用与效果检查后立即在数毫秒内产出紧凑的 **`A.bmeta` 公共契约摘要**，无须等待 `A` 的机器码生成完毕，下游依赖包 `B` 和 `C` 即可立即并发启动前端检查与机器码生成，将多包构建图的并行度拉满！（包内细粒度增量查询、依赖追踪与每订阅者取消契约见 [编译器查询引擎规范](keel_v0.1_compiler_query_spec.md)。）
 2. **精准 Early Cutoff（契约未变截断重编）**：当开发者修改包 `A` 内部某个函数的私有实现逻辑（未改变公开函数签名、错误联合集合、触碰的 `context` 槽位、`may_suspend` 极性及被下游消费的 `comptime` 函数体）时，新产出的 `A.bmeta` 语义指纹保持不变——下游数十个依赖包的 Action Key 分毫不差，**零重新检查、零重新编译**，仅在最终极速增量链接阶段重新拼装 `A.o` 即可！
+3. **定向 C 绑定输入与 C 头文件输出（`keel bindgen` & `--emit-c-header`）**：
+   * **导入绑定生成（`keel bindgen`）**：显式接收头文件列表、include 闭包、宏定义、C 语言模式、目标三元组（§3.4）及固定版本的 Clang/sysroot 身份作为确定性输入，输出按声明依赖拓扑排序且可跨工作树复现的 Keel `@extern(abi: .c)` 绑定文件。首版支持固定参数 C 函数、`void`、目标解析后的标量整数/浮点、指针（含不透明句柄）、简单 `typedef` 与可由 Clang 及类型系统验证字段布局的完整 C 结构体（按目标解析 `char`/`long`/`size_t` 与指针限定）；静态拒绝可变参数函数、将宏当作 API、位域、柔性数组、联合体（`union`）、不支持的调用约定、C++ 声明以及跨越公开 C 边界的 Keel 受管/`@view`/`dyn` 类型，必须在精确位置报错，**严禁静默替换为裸指针或发射残缺的绑定文件**。
+   * **导出头文件发射（`keel build --emit-c-header`）**：直接消费经 [注解规范 §4.5](keel_v0.1_annotations_spec.md#45-%E5%8E%9F%E7%94%9F-c-ffi-%E4%B8%8E%E6%9C%89%E6%A0%88%E5%8D%8F%E7%A8%8B%E5%AE%89%E5%85%A8%E4%BA%A4%E4%BA%92%E6%B3%A8%E8%A7%A3extern-%E4%B8%8E-export) 校验的 `@export` 符号表，生成带目标平台宏守卫且可直接被 C 翻译单元 `#include` 编译链接的完整头文件，仅在全量校验通过后原子写出。
+
+### 5.4 后 v0.1 后端演进与资格门禁（Post-v0.1 Backend Qualification Roadmap）
+
+> [!NOTE]
+> 本节属于**后 v0.1 演进路线图**，实验性后端选择不纳入 v0.1 发布基线。
+
+1. **前置门禁**：必须先使用既有 C++ 后端与 C 运行时完成自举 Stage-2 == Stage-3 双重固定点比对，并将该自举路径保留为语义基准（Oracle）。
+2. **LLVM-C 适配器试验**：仅在通过上述固定点门禁后，才可针对完全相同的序列化 Keel IR（`.kir`）与薄宿主边界开启 LLVM-C 适配器实验（仅在明确记录 LLVM-C 无法满足的需求后，才评估自研原生后端）。
+3. **等价性与预算淘汰红线**：新后端必须在支持的目标档案（[ABI 规范 §§1–3](keel_v0.1_compiler_abi_spec.md)）上保证与基准完全一致的可观测运行结果、公共元数据、故障行为、清理语义、调用约定及跨后端混编链接，并在各自后端内满足构建可复现性（不同代码生成器产出的目标字节允许不同）。一旦出现修改自举阶段模型或 IR 语义、扩张宿主 API、未通过任意目标/等价性门禁，或超出**试验前预先锁定**的编译耗时、内存占用与产物体积预算，必须立即淘汰该方案。
 
 ## 6. 命令行工具链（CLI）与面向 AI Coding / IDE 的语义自省
 
@@ -333,6 +345,8 @@ keel inspect deps --capabilities --format=json
 # 3. 精准解释某个步骤为何缓存未命中（对比上一次构建的 Action Key 分量差异）
 keel inspect cache-diff --step compile:order-gateway --format=json
 ```
+
+所有构建自省命令复用 [注解规范 §6.3](keel_v0.1_annotations_spec.md#63-%E9%9D%A2%E5%90%91-ai-agent-%E7%9A%84%E8%AF%AD%E4%B9%89%E5%86%85%E7%9C%81%E5%8D%8F%E8%AE%AEkeel-inspect) 的版本化信封与 [查询规范 §§1–3](keel_v0.1_compiler_query_spec.md) 的快照语义，在载荷中完整记录输入指纹、`Early Cutoff` 命中状态，并明确区分请求的 `snapshot_id` 与实际读取的 `artifact_id`。
 
 AI Agent 在修改代码前只需执行一次 `keel inspect build-graph --format=json`，即可完整掌握项目有哪些可构建目标、有哪些强类型 `build_cfg` 开关、哪些模块由哪段 `proto_gen.keel` 生成，彻底消除 Agent 盲猜构建配置与反复试错命令的成本。
 

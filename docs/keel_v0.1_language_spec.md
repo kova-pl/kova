@@ -167,6 +167,21 @@ fn on_checkout(mut sess: UserSession, stack_prof: Profile) void {
 * **常规 new 与隐式复制路径（Infallible Surface）**：new T { ... }、栈→堆自动复制及普通容器 push 不返回 Result[T, AllocErr]，免除 99% 业务逻辑的 try 样板负担。若运行时遭遇宿主机底层不可恢复的分配失败，通过预留零分配缓冲区输出诊断并执行进程级安全中止（Abort）；若仅触发单个请求/租户子 Manager 的软配额上限（BudgetExceeded），则在修改目标容器或共享结构前触发当前任务级受控 trap（保持失败前结构一致性），并按第 5.2 节 ErrorManager.on\_trap 与共享写锁中毒规则隔离回收该超限任务，保护同进程其他租户正常服务。持有跨任务共享可变写锁期间建议锁前预分配或使用 \`try\_\*\` 可失败接口（可由 lint 门禁约束），锁内触发 \`trap\` 即标记锁中毒以阻断脏数据扩散。
 * **显式可失败分配接口（Fallible API）**：在解析不可信外部网络报文长度、大批量预分配缓存等需优雅降级的入口，标准库提供 Manager.try\_new(...)、Bytes.try\_with\_capacity(n) 等返回 Result[T, AllocErr] 的显式接口，供业务返回 413 Payload Too Large 或执行背压限流。可失败分配或预留（如 MemManager.try\_new、Vec.try\_reserve、Bytes.try\_with\_capacity）返回 AllocErr 时保证原容器状态不变且不遗留半构造资源。
 
+### 3.7 方案 A 内存与所有权收敛修订（v0.1.1 批准基线）
+
+为消除隐式受管引用、`=` 四向分流矩阵以及 `new` 目标自动领养带来的重构歧义，Keel v0.1 进一步收敛并批准以下三条核心内存与所有权不变量（修订并简化第 3.2–3.3 节早期草案；语法与注解映射见 [文法规范 §3.4 / §3.6](keel_v0.1_grammar.md) 与 [注解规范 §3.1](keel_v0.1_annotations_spec.md#31-%E5%86%85%E5%AD%98%E5%B8%83%E5%B1%80%E4%B8%8E%E7%94%9F%E5%91%BD%E5%91%A8%E6%9C%9F%E5%AE%89%E5%85%A8%E7%BB%84valueviewmgr_acceptsmgr_policy)）：
+
+1. **值类型与受管堆引用显式分离**：
+   * 所有 `struct` / `enum` **默认均为纯值（Pure MVS）**：无隐藏指针、无隐式共享可变别名、无运行期 `RefCell` 读写冲突 `trap`。
+   * 由 `new T { ... }` 分配的堆对象具有显式受管引用类型 **`ref T`**（8 字节受管句柄，附带 `MemManager` 代际守卫；`Option[ref T]` 享全零空位压缩；显式引用身份比较使用 `ref_eq(a, b)`）。此规则彻底消除四向隐式 `=` 赋值分流矩阵与栈/堆类型二义性。
+2. **显式 `new` 放置（取消隐式自动领养）**：
+   * `new T { ... }` **始终**在当前 `context.mem` 中分配，保证 100% 重构安全（将嵌套的 `new T { ... }` 提取为独立 `let x = new T { ... }` 绑定绝不会静默改变对象生命周期）。
+   * 若需在特定目标管理器中分配，必须显式使用 `with (mem: target_mgr) { ... }` 或 `new(target_mgr) T { ... }`。
+3. **最小化 `move` 与借用表面**：
+   * 显式 `move` **仅**强制用于 **`@unique` 独占资源/守卫**（如 `MemManager` 栈守卫、`TcpStream`、`File`、`LockGuard`）或显式消费参数（`fn consume(move x: T)`）；普通数据 `struct` 不再强制随处书写 `let b = move a`（编译器通过最后使用点分析自动将末次使用降级为零拷贝移动）。
+   * 函数参数统一保留三档干净模式：`x: T`（默认只读借用）、`mut x: T`（独占可变借用）、`move x: T`（所有权转移）。
+   * `@view` 与 `@borrow` 严格收窄至底层 `@no_alloc` 零拷贝解析场景；日常字符串与字节切片统一使用 `O(1)` 引用计数的 `String` / `Bytes`。
+
 ## 4. 并发与运行时底盘：无染色结构化并发
 
 ### 4.1 选择有栈协程的目标与代价
@@ -255,6 +270,15 @@ fn fetch_dashboard(uid: u64) Result[Dashboard, RpcErr | CancelErr] {
   * **明确不纳入 context 的边界**：\*\*严禁将具体锁守卫（\`MutexGuard\`）或业务同步对象（\`Channel\`、\`DbTx\`）隐式塞入 \`context\`\*\*，确保锁的加解锁顺序与数据一致性边界在函数参数与词法作用域中保持 100% 显式可见。
 * **已定案的 defer 清理契约**：Keel 仅保留**块级作用域 defer**（离开当前 { ... } 时按声明逆序 LIFO 执行），不引入 errdefer 关键字（事务回滚等仅失败场景优先使用幂等 defer tx.abort\_if\_uncommitted() 或作用域闭包）。defer 在声明行不提前锁死 mut 借用，仅静态禁止在退出前将捕获变量 move 走，实际借用在作用域退出点建立；defer 块内禁止未处理的 Result[T, E] 与 try 提前跳出（清理失败须在块内显式 catch \|\_\| {} 处理，不得静默覆盖主错误或跳过后续 defer；若回滚失败导致事务或连接协议状态不明，须将底层连接标记作废而不归还连接池）；清理期若再次触发 trap，须记录二次故障诊断，尽量继续执行不依赖该故障对象的剩余 defer 或升级隔离边界，绝不吞掉原始故障。取消触发的 defer 默认仍处于已取消态；关闭/回滚帧使用显式受控收尾预算，不能自动恢复全部业务权限。trap 清理期只允许故障诊断、资源归还或作废，不发起新业务分配，也不挂起等待外部网络 I/O。File.close()、Dir.close()、TcpStream.close() 及 AtomicFile.abort\_if\_uncommitted() 等资源关闭与清理原语在取消态 defer 中向 IoEngine 提交时，默认走受控收尾预算（等价 .shielded），确保父任务超时或取消后仍能可靠释放系统句柄与临时文件。
 * **显式关闭与受控栈守卫边界（不开放用户隐式 Drop）**：Keel 不向普通业务类型开放自定义隐式 RAII Drop Trait——仅编译器与标准库内建栈守卫（如 MemManager 的 OwnerGuard、锁的 LockGuard）具备出栈自动释放语义且静态禁止 new 分配至堆 MemManager；所有业务与外部系统资源统一采用 @must_use + 显式幂等 close(mut self) + 块级 defer，从而保证 ArenaMgr.destroy() 纯批量 O(1) 复位无需遍历调用用户析构函数。with (trace: context.trace.span(...)) 产生的 Span 归为与 OwnerGuard/LockGuard 同级的编译器内建作用域守卫，离开 with 词法块（含正常返回、try 早退或 trap）时由编译器自动插桩调用 span.end(err\_opt) 记录耗时与错误状态，无需向用户开放自定义 Drop。
+* **闭包捕获、调用模式与来源约束（Capture, Invocation & Provenance）**：
+  * **整绑定捕获粒度（v0.1 保守基线）**：v0.1 按词法绑定整体追踪闭包捕获（读取 `p.left` 即视为对 `p` 建立只读捕获，与另一活跃绑定修改 `p.right` 冲突；数组下标与解引用同理）。诊断信息须保留具体投影路径（如“shared capture of `p` through `p.left` conflicts with mutation of `p.right`”），以便后续演进与开发者排障。
+  * **最小权限推导与调用模式正交**：编译器从闭包体推导每个捕获绑定的访问需求（多次读合并为只读、`mut` 写入要求独占、转移所有权要求显式 `move`）。“将值 `move` 进闭包环境”与“调用时消耗该值”正交：若闭包仅在内部读取所捕获的已 `move` 值，仍可具备共享调用模式 `fn(A) B`；仅当闭包体向外移出或消费捕获值时，才要求单次消费模式 `fn move(A) B`。嵌套闭包只能从外层环境继承权限，创建内层闭包不得延长输入借用、提升 `@view` 或静默转移所有权。
+  * **跨挂起点栈视图禁令与逃逸检查**：在每个 `@may_suspend` 挂起点，若源自栈帧的 `@view`（如 [标准库规范 §7.1](keel_v0.1_stdlib_spec.md#71-stdnetstdnetdns-%E4%B8%8E-stdnettls) 中 `TcpStream.split` 拆分出的 `@view` 读写半部）或借用该 `@view` 的闭包在恢复后仍处于存活状态，编译器必须静态拒绝（“view from parameter `buf` is used after this wait”）；挂起前最后一次使用则合法。同时独立禁止闭包返回、存入长命容器或交给跨作用域任务时超出其捕获借用的生命期（`task.scope` 内受控并行仍须遵守上述跨挂起规则，`Supervisor` 脱离任务还须满足第 4.2 节与第 3.5 节跨任务/管理器边界）。
+  * **表示与诊断要求**：普通调用按调用点传递 `ContextFrame`；零捕获直接调用可降级为瘦入口，具象化一等 Keel 可调用值统一采用 16 字节胖指针并保留空位压缩（详见 [ABI 规范 §2](keel_v0.1_compiler_abi_spec.md#2-keel-%E5%86%85%E9%83%A8%E8%B0%83%E7%94%A8%E7%BA%A6%E5%AE%9A%E9%9A%90%E8%97%8F%E6%93%8D%E4%BD%9C%E6%95%B0%E4%B8%8E%E6%89%80%E6%9C%89%E6%9D%83%E8%BE%B9%E7%95%8C)），C 回调须使用瘦入口或受控跳板。诊断须明确指出绑定名、捕获位置、来源/效果要求（如“calling this closure may suspend in a non-suspending caller”）及冲突点（参见第 5.2–5.3 节与 [文法规范 §3.4 / §3.6](keel_v0.1_grammar.md)）。
+* **带标签字面量求值协议（Tagged Expression Evaluation）**：
+  * 编译器前端将带标签插值字面量统一扫描为由有序字面量片段、插值空洞（hole）表达式、可选格式说明及源码跨度组成的类型化插值 IR；**词法扫描与类型检查阶段绝不求值任何空洞表达式**。
+  * v0.1 封闭内置标签注册表，由各标签归属模块定义求值策略：`f"..."` 按源码从左到右对每个空洞**严格求值一次**并在首个格式化或写入失败处立即中止（见 [标准库规范 §3.1](keel_v0.1_stdlib_spec.md#31-stdcore-%E6%9C%80%E5%B0%8F%E9%A2%84%E5%AF%BC%E5%85%A5%E9%9B%86%E4%B8%8E-stdmeta-%E7%BC%96%E8%AF%91%E6%9C%9F%E5%8F%8D%E5%B0%84)）；`sql"..."` 将类型化参数表达式交由 `std.sql` 绑定（参数值绝不拼入查询文本）；`log"..."` 将未求值空洞交由 `std.obs`，仅在日志级别启用时求值并执行 `SecretBytes` 脱敏检查；`cmd"..."` 将词边界与整词空洞交由 `std.os.process` 降级为 `argv`（词法规范见 [文法规范 §2.2](keel_v0.1_grammar.md#22-%E8%AF%8D%E6%B3%95%E5%8D%95%E5%85%83%E4%B8%8E%E8%87%AA%E5%8A%A8%E6%8D%A2%E8%A1%8C%E7%BB%88%E6%AD%A2asi)）。
+  * 效果传染规则：`@no_alloc` 格式化调用要求写入器、格式化器与**所有空洞表达式**均满足 `@no_alloc`；`@pure` 调用额外要求上述全部环节满足第 5.3 节纯度证明。
 
 ### 5.2 故障模型：结构化错误与受限 trap 恢复
 
@@ -267,6 +291,10 @@ fn fetch_dashboard(uid: u64) Result[Dashboard, RpcErr | CancelErr] {
 2. 2\. **非预期缺陷（受控 trap 与升级边界）**：
    * 越界、除零与显式 panic 等受控缺陷可触发统一 trap。该机制不等于对任意内存破坏或不可信原生代码提供沙箱隔离，FFI 与运行时边界须明确。
    * 运行时可用显式清理记录处理 trap，而不依赖通用异常展开。故障任务中的清理代码遵守第 5.1 节的模式限制，可登记取消、逻辑作废与责任交接，不挂起等待外部网络 I/O；在途操作的终止确认及迟到回调仍由受控运行时收尾机制负责，并受独立资源上限和升级协议约束。交给 Supervisor 的仅是既有退出义务，不恢复失败的业务流程。部分修改的共享状态、事务或协议状态不明的连接不能仅靠丢弃内存恢复；需规定清理顺序、再次失败及升级到 Worker/进程隔离的条件。恢复延迟按限定负载测量，不承诺任意故障都在数微秒内恢复。从整体异常流视角，Keel 采用“业务内部显式 ADT（Result[T, E] + try）+ 协程/管理器边界由 ErrorManager（on\_err / on\_trap）统一接管”的分层模型，兼顾局部可读性与顶层受控兜底。普通受控 trap（如越界、除零、单请求子 Arena 超配额）默认仅熔断并回收当前单协程，交由 ErrorManager.on\_trap 兜底而不影响同进程其他协程；仅当 trap 发生在持有跨协程共享写锁期间（可能破坏共享状态，触发锁中毒 Lock Poisoning）或清理期发生不可恢复二次故障时，才按策略升级为标记锁中毒或优雅重启当前 Worker。
+3. **模式匹配语义、守卫借用提交与覆盖度检查（Pattern Testing, Binding Commitment & Coverage）**：
+   * **结构、切片与或模式契约**：配合 [文法规范 §3.6](keel_v0.1_grammar.md#36-%E6%8E%A7%E5%88%B6%E6%B5%81%E6%A8%A1%E5%BC%8F%E5%8C%B9%E9%85%8D%E4%B8%8E%E8%A1%A8%E8%BE%BE%E5%BC%8Fpratt-%E8%A7%A3%E6%9E%90) 的具名字段模式（`Point { x: a, y: b }`，要求全字段或显式 `..`）、切片模式（`[]`、`[head, ..]`、`[first, .., last]`，v0.1 至多一个未命名 `..` 剩余段且不分配新切片）与或模式（`p | q`）：或模式各分支必须绑定完全相同的变量名集合、归一化类型与访问模式（如 `[] | [x, ..]` 静态报错）；静态禁止重叠 `move`、穿透借用存储的 `move` 及破坏所有者状态机规则的解构提取。
+   * **守卫（Guard）临时只读借用与延后提交**：匹配分支先测试模式形状并建立**临时只读借用**，再对首个命中的分支求值一次 `if` 守卫表达式；守卫内禁止挂起、修改被匹配存储或消费临时绑定。若守卫失败，立即释放临时借用并继续尝试下一分支（绝不留下部分移动的被匹配值）；仅当守卫成功时，才正式提交分支体所需的 `move` 与独占 `mut` 绑定。
+   * **可用性与穷尽性（Usefulness & Exhaustiveness）**：基于构造器、字段乘积、受支持标量域及切片长度分区计算穷尽性与不可达分支。**带守卫分支不对后续分支贡献穷尽覆盖度**（例如 `Some(x) if positive(x), None` 仍要求补充无守卫 `Some` 分支），而先行的无守卫全覆盖分支会使后续带守卫分支被判定为不可达（如 `Some(_), Some(x) if positive(x), None` 第二分支不可达）。普通 `let` 要求不可反驳（irrefutable）模式，`if let` 允许可反驳模式；穷尽性检查失败须输出缺失反例见证（witness）。（Stage-1 自举初始子集参见第 12.2 节与 [标准库规范 §12.2](keel_v0.1_stdlib_spec.md#122-%E5%AF%B9%E9%BD%90%E8%AF%AD%E8%A8%80-mvp-%E7%9A%84%E5%9B%9B%E9%98%B6%E6%AE%B5%E6%A0%87%E5%87%86%E5%BA%93%E4%BA%A4%E4%BB%98%E8%B7%AF%E7%BA%BF)。）
 
 ### 5.3 副作用管控：观测纯度与确定性仿真测试
 
@@ -306,11 +334,19 @@ fn settle_order(mut tx: DbTx, order_id: u64) Result[Receipt, OrderErr | DbErr] {
 以 Trait 表达能力契约，以类型元数据及 Witness Table 支持共享泛型。Debug 原生轨道与 Release AOT 采用相同语义，优化模式只改变实现策略，不能改变所有权、错误、效果与清理行为。
 泛型参数与关联类型：多种输入关系可用 trait From[T]，由输入决定的输出可用关联类型，例如 Service[Req] 中的 Resp 与 Err。需要定义实现一致性、重叠实现、约束解析及公共契约变化规则，避免 Agent 依赖模糊的候选选择。v0.1 Trait 实现一致性（孤儿规则）：仅 trait 定义所在包或目标类型定义所在包有权声明对应的 impl Trait for T；静态禁止存在歧义的重叠实现与隐式特化择优，实现归属及关联类型约束统一写入 .bmeta 摘要，并在第 7.4 节运行时动态模块装载阶段执行同一冲突拒绝检查，确保任意导入顺序、链接顺序与 Debug 原生轨道与 Release AOT 分派结果唯一确定。
 常量泛型（Const Generics）与定长值数组（\[N\]T）：支持在类型、Trait 与函数中声明编译期常量泛型参数（语法如 struct FixedVec[T, const N: usize] 或 fn zeros[const N: usize]() \[N\]u8），常量参数类型严格限定为基础整数（usize、u8–u64、i8–i64）、bool 与 char（禁止浮点与堆分配类型）。为保持 LL(1) 无回溯解析、可判定类型合一及共享泛型兼容，v0.1 类型实参位置仅允许字面量、具名 const 常量或外层单个 const 泛型标识符，不在类型签名中引入任意算术表达式（如 \[N + 1\]T 依赖类型求解，复杂静态容量计算统一在 comptime 函数内完成）。在 ABI 上，const N 直接作为标量值写入共享泛型 TypeMetadata 描述符（普通动态索引代码可共享同一份机器码，仅在需要精确栈帧内联尺寸的 \[N\]T / FixedVec[T, N] 布局处按 N 实例化尺寸）；当 T 为 @value 时，定长数组 \[N\]T 自动具备 @value、Eq/Hash（无浮点时）与 CopyFrom 性质。
+* **受限常量实参身份、替换与推导（Const Value Identity, Substitution & Inference）**：
+  * 每个通过形参类型校验的常量实参获得规范身份 **`(declared_scalar_type, canonical_scalar_value)`**：同一声明标量类型下不同合法拼写（如 `0x10`、`16` 或值为 `16` 的具名 `const`）特化为同一身份；不同标量类型保持区分。非常量标识符、越界值、负数数组长度及 `N + 1` 类表达式一律在代码生成前静态拒绝，非法数组尺寸/布局亦在分配或代码生成前报错。
+  * 常量实参沿嵌套声明与 `[N]T` 替换；仅当存在精确结构证据（如实参 `[4]T` 匹配形参 `[N]T` 且所有出现位置一致）时才推导省略的常量参数，缺失证据须显式传参，v0.1 不执行代数方程求解。
+  * **跨包特化键**：由定义声明的稳定身份与接口修订号、有序规范类型/常量实参及目标 ABI 档案共同构成（参见 [ABI 规范 §1](keel_v0.1_compiler_abi_spec.md#1-%E7%9B%AE%E6%A0%87%E6%8F%8F%E8%BF%B0%E7%AC%A6%E8%A7%84%E8%8C%83%E7%BC%96%E7%A0%81%E4%B8%8E%E5%85%BC%E5%AE%B9%E6%80%A7%E6%8C%87%E7%BA%B9)）；局部符号序号、源码拼写与并发工作线程顺序均不得进入特化键。公开签名所需的常量参数类型、值及其依赖项须写入 `.bmeta`。表达式后缀位置的括号消歧边界见 [文法规范 §5.1](keel_v0.1_grammar.md#51-%E5%85%AD%E5%A4%A7%E9%9B%B6%E6%AD%A7%E4%B9%89%E6%8A%A4%E6%A0%8F)。
 受控运算符 Trait 与三层显式类型转换协议：（1）封闭运算符重载：Keel 仅允许通过实现 std.ops 预定义标准 Trait 重载固定算术、位运算与下标操作符——包括值运算 Add / Sub / Mul / Div / Rem / Neg、BitAnd / BitOr / BitXor / Not / Shl / Shr（面向 Decimal、Money、向量/矩阵等数值领域类型，强制保持与基础算术一致的绑定优先级，静态禁止用户发明自定义操作符符号；字符串与字节切片拼接专用 ++ 运算符以杜绝 + 的数值/文本歧义，相等与全序比较统一复用第 6.1 节 @pure 的 Eq 与 Ord Trait），以及容器下标访问 Index[Idx]（fn index(self, idx: Idx) Self.Output）与 IndexMut[Idx]（fn index\_mut(mut self, idx: Idx) mut Self.Output，越界在全模式统一触发受控 trap，并在借用返回元素期间冻结容器自身的结构性扩容/删除；明确不引入 Rust 式隐式 Deref 自动解引用强制转换链，确保方法解析对人类与 AI Agent 100% 局部透明）；（2）三层显式转换契约：禁止任何隐式数值宽窄或符号转换；关键字 as 严格收窄为底层标量截断/位扩展/浮点-整数强转（如 x as u32）及 unsafe 块内的裸指针转换；跨业务类型或小位宽向大位宽的编译期保证无损转换统一实现 @pure trait From[T]（自动获得对称 .into[U]() 辅助方法，如 i64.from(qty)）；可能越界或解析失败的窄化/跨格式转换统一实现 trait TryFrom[T]（type Err; fn try\_from(v: T) Result[Self, Self.Err]）。
 **共享 ABI 基线与默认效果极性**：除方法入口外，共享泛型还传递类型身份、大小、对齐、参数/结果约定及编译器内建移动/引用计数释放操作（TypeMetadata 与 ValueOps，参考\[5\]）。在效果极性上，无阻塞观测/分配能力（如 context.trace）与挂起能力（may\_suspend）解耦：未加修饰的普通 Trait 方法、dyn Trait 与函数类型 fn(A) B 默认不挂起（non-suspending），可能挂起等待 I/O 或调度的抽象接口方法须显式标注 @may_suspend；标准库基础值契约 Eq、Hash、Ord 与 Display 的核心方法统一强制 @pure 契约。
 impl Trait：普通泛型默认采用共享函数体与字典传参。已知具体类型且性能收益合理时可特化；运行时可链接模块应保留支持未知类型的共享入口。封闭世界 AOT 只有在证明入口不可达时才可删除，Release 不保证消除所有间接调用，Debug 也并非绝不生成类型专用代码。
 dyn Trait：借用态动态多态可采用数据指针与见证表引用表示，但借用有效期、关联类型绑定及动态可调用方法集合必须先有语义规则；具体宽度与表示属于 ABI。dyn Trait 与 own dyn Trait 统一采用 16 字节胖指针 ABI { data\_ptr, vtable\_ptr }，因 vtable\_ptr 恒非零，Option[dyn Trait] 与 Option[own dyn Trait] 均享空位压缩（None 编码为 vtable\_ptr \== 0，保持 16 字节）。
 own dyn Trait：表示持有态动态多态及相应清理责任，可用于异构容器。持有不等于“分配在当前请求 Arena”；存储选择、移动、析构和长期保留必须符合第 3 章协议。own dyn Trait 内存终生归属创建它的 MemManager（vtable 携带 TypeMetadata 与 Layout），在 GlobalSlabMgr/PoolMgr 中移除时走 free\_raw，在 ArenaMgr 中保持 O(1) 批量复位；凡携带 @must_use 外部资源清理义务的类型，静态禁止隐式装箱进未继承 Closer 的 own dyn Trait，须由 Trait 继承 Closer 并由容器显式循环关闭。
+* **dyn 转换与动态可调用方法集（Dyn Conversion & Callable Method Set）**：
+  * **转换准入**：构造 `dyn Trait` / `own dyn Trait` 时，必须存在无歧义的合规实现、满足全部 Trait 约束、完成关联默认解析并绑定所有在擦除接口中存活的关联类型；方法签名比较前先归一化投影类型。v0.1 要求动态可调用方法集至少包含 1 个方法。
+  * **准入与排除方法集**：准入具备固定擦除调用签名的只读（`self`）与独占可变（`mut self`）接收者方法（含通过相同检查的默认方法），完整保留 `@may_suspend`、接收者权限与来源契约；返回关联于输入的 `@view` 仅在擦除后仍可表达并校验其来源与生命期时方予准入。静态排除静态方法、v0.1 消费接收者（`move self`）、方法级泛型（如 `fn map[T](...)`）、参数或返回值中的裸具体 `Self`（如 `fn clone(self) Self`）以及未绑定关联投影（如未绑定 `Item` 时返回 `Self.Item`）；被排除方法在具体类型上仍可正常调用，虚表仅按版本化元数据顺序发射准入方法槽位（物理表示与调用见 [ABI 规范 §2](keel_v0.1_compiler_abi_spec.md#2-keel-%E5%86%85%E9%83%A8%E8%B0%83%E7%94%A8%E7%BA%A6%E5%AE%9A%E9%9A%90%E8%97%8F%E6%93%8D%E4%BD%9C%E6%95%B0%E4%B8%8E%E6%89%80%E6%9C%89%E6%9D%83%E8%BE%B9%E7%95%8C)）。
+  * **诊断区分**：编译器诊断必须明确区分实现不合规、缺失关联类型绑定、被排除方法不可动态调用、接收者权限冲突（如经由只读借用调用 `mut self` 方法）及 `@may_suspend` 效果违例。
 泛型辅助方法：仅当辅助方法不可被单独重写且只依赖可擦除的核心接口时，才可静态编译为调用 dyn 核心的扩展函数。涉及 Self、泛型要求、关联类型或特殊返回布局的方法需单独规定动态调用方式；不支持的形式应明确报错，不能概括为自动消除所有对象安全限制。
 
 ### 6.2 类型化注解与受控 comptime 反射
@@ -755,7 +791,7 @@ comptime 与派生代码保留来源映射：原始类型、字段、注解、�
 
 ### 14.1 下一轮需收敛的语义决策与已确定基线
 
-* **容器内部布局与闭包捕获细则**：在已冻结 @value 深层不可变值语义、普通可变 struct 跨函数统一引用身份 + 运行期借用计数守卫、@view struct 栈专用视图、String / Bytes UTF-8 与原子引用计数切片及 CopyFrom 契约的基础上，在 Stage-0 编译器中细化标准容器迭代器借用守卫开销消除与闭包精确捕获集诊断。
+* **容器内部布局与闭包捕获细则**：在已冻结 @value 深层不可变值语义、方案 A 显式 `ref T` 受管引用与纯值 `struct`、@view struct 栈专用视图、String / Bytes UTF-8 与原子引用计数切片及 CopyFrom 契约的基础上，闭包整绑定捕获与跨挂起视图检查已定案于第 5.1 节；Stage-0 编译器继续细化标准容器迭代器借用守卫开销消除。
 * **阻塞 C FFI 隔离与内核异步 I/O 回收水线**：在已冻结 extern "c" 边界、取消传播与收尾超时页冻结规则的基础上，结合 Linux io\_uring / epoll 与平台异步后端实测阻塞 FFI 专用卸载线程池水位及 Chunk 冻结告警阈值。
 * **共享泛型见证表与动态装载 ABI 细节**：在已冻结孤儿规则、默认非挂起 Trait 极性与 .bmeta 摘要指纹的基础上，敲定 TypeMetadata、ValueOps 与 meta.builder 的二进制编码细节及跨平台符号重定位格式。
 * **性能基准与验收度量**：以明确硬件平台、工作负载、并发规模和冷/热缓存状态测量 Debug 原生编译延迟、协程栈物理页水位、Chunk 页池复用率及 P99/P99.9 尾延迟，以实测数据驱动特化与优化策略。

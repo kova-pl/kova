@@ -105,8 +105,9 @@ AnnotArg       := ( Ident ':' )? ComptimeConstExpr
   3. **借用源集合绑定（Origin Tie）**：编译器在过程内数据流中追踪构造 `@view` 实例时喂入的借用源（如入参 `buf: []u8`），在 `@view` 存活期间冻结源缓冲区的可变写入与销毁，并禁止 `@view` 作为返回值逃逸出局部栈缓冲区作用域。跨函数返回 `@view` 或 `[]T` / `[]mut T` 时，未加标注默认绑定全部可携带借用源的输入参数（标量与 `@value` 参数自动排除）；多源函数仅返回部分参数借用时通过返回类型前置 `@borrow(param1, ...)`（或静态切片 `@borrow(static)`）显式声明精确借用源，由阶段六验证返回路径并写入 `.bmeta` 公共摘要。
   4. **禁止跨脱离协程捕获**：静态禁止被 `Supervisor.spawn_detached` 闭包捕获。
 
-## 3. `@mgr_accepts(...)` 与 `@mgr_policy(...)`（托管准入与跨池拓扑防线）
+## 3. `@mgr_accepts(...)`、`@mgr_policy(...)` 与 `@unique`（托管准入、拓扑防线与独占资源）
 
+* **`@unique`（方案 A 独占资源/守卫标记）**：配合 [主语言规范 §3.7](keel_v0.1_language_spec.md#37-%E6%96%B9%E6%A1%88-a-%E5%86%85%E5%AD%98%E4%B8%8E%E6%89%80%E6%9C%89%E6%9D%83%E6%94%B6%E6%95%9B%E4%BF%AE%E8%AE%A2v011-%E6%89%B9%E5%87%86%E5%9F%BA%E7%BA%BF)，`@unique` 标记需要显式 `move` 转移所有权的独占资源与作用域守卫（如 `MemManager` 栈守卫、`File`、`TcpStream`、`LockGuard`）；未标 `@unique` 的普通 `struct` 默认按纯值语义流转（末次使用自动降级为零拷贝移动），`@view` / `@borrow` 则收窄至 `@no_alloc` 零拷贝解析路径。
 * **`@mgr_accepts(Order, OrderLine)`**：附着于自定义 `MemManager` 结构体上，阶段五自动为该管理器生成 `comptime fn accepts[T]() bool` 特化判定表。当业务代码在 `with (mem: order_pool)` 作用域或通过目标归属推断向 `order_pool` 执行 `new OtherType { ... }` 时，阶段六静态调用 `OrderPool.accepts[OtherType]()`，返回 `false` 则直接拒绝编译，实现零运行期开销的专池专用隔离。
 * **`@mgr_policy(...)`**：附着于 `package` 或 `keel.mod` 架构策略中（例如 `@mgr_policy(lifetime: GlobalCache > ConnSession > ReqArena, isolate_tenant: true)`）。编译器阶段六在 TIR 上为每个受管引用打上静态角色标签集 `RoleSet`，沿字段赋值 `a.f = b`、容器写入与函数返回值求传递闭包。一旦检测到高存活等级角色持有低存活等级角色的 `may-hold` 边（如 `GlobalCache` 持有 `ReqArena` 引用），立即阻断编译，输出完整赋值路径并提示使用 `cache_mgr.copy_from(req_obj)`。
 
@@ -223,6 +224,11 @@ fn c_kerberos_auth(token: *u8, len: usize) i32
 ```
 
 **编译期传递管控**：任何包含 `@extern` 声明的包必须在 `keel.mod` 显式声明 `ffi` 能力白名单；`keel test` 检测到测试依赖闭包触碰真实 `@extern` 符号时，自动提示或切换至 `@test(isolation: .process)` 子进程沙箱，而在 `test.sim` 确定性仿真模式下若未通过虚拟桩替换则确定性拒绝运行。
+
+**C 导出准入与规范拼写（C-Export Eligibility & Canonical Spelling）**：
+
+* 向 C 生态导出符号时，**唯一规范拼写为在 [文法规范 §3.3](keel_v0.1_grammar.md#33-%E9%A1%B6%E5%B1%82%E7%B1%BB%E5%9E%8Btrait%E5%AE%9E%E7%8E%B0%E4%B8%8E%E5%87%BD%E6%95%B0%E5%A3%B0%E6%98%8E) C-ABI 函数定义上前置 `@export(abi: .c, symbol: "...")`（或简写 `@export`）**；单纯使用 `pub` 可见性不会导出 C 符号，也不得再引入第二套隐式导出语法。
+* 导出头文件生成器（[构建规范 §5.3](keel_v0.1_build_spec.md#53-%E4%B8%8E-bmeta-%E5%85%AC%E5%85%B1%E6%91%98%E8%A6%81%E5%8F%8A%E6%9E%81%E9%80%9F-debug-%E5%8E%9F%E7%94%9F%E8%BD%A8%E9%81%93%E7%9A%84%E5%A2%9E%E9%87%8F%E5%8D%8F%E5%90%8C)）与 C 跳板生成器消费同一份经校验的导出符号表，确保文法解析、注解检查与 `keel build --emit-c-header` 遵循完全一致的导出判定。
 
 ## 5. 诊断治理注解（Tier 2）与用户态 `comptime` 元注解协议（Tier 3）
 
@@ -387,6 +393,7 @@ fn dispatch_step(mut conn: ConnState, step: StepKind) Result[void, IoErr] {
 
 * **已验证硬契约字段（`verified_contracts`）**：明确列出 `is_value_type`、`is_stack_view`、`purity: "pure"`、`alloc: "no_alloc"`、`must_use_reason`、`required_capabilities: ["ffi"]`、`abi_layout: { size: 10, align: 1, repr: "packed" }`。
 * **优化与调用提示字段（`compiler_hints`）**：列出 `inline: "always"`、`hotness: "cold"`、`tail_call_guaranteed: true`，供 Agent 在重构性能敏感代码时维持原有的尾调用不变量与零分配红线。
+* **协议信封与版本化（Inspect Envelope & Versioning）**：所有 `keel inspect --format=json` 输出统一封装在带版本信封中，包含 `schema_major`、`schema_minor`、`kind`（命令或载荷类型）、`snapshot_id`（关联 [查询规范 §1](keel_v0.1_compiler_query_spec.md#1-%E5%BF%AB%E7%85%A7%E4%B8%8E%E6%9F%A5%E8%AF%A2%E8%BA%AB%E4%BB%BDsnapshot--query-identity)）及 `payload`；当命令读取先前的已构建产物而非当前实时源码快照时，信封同时携带 `artifact_id` 以明确区分请求的快照与实际被检产物。向后兼容的字段扩充递增 `schema_minor`，语义变更或必填字段破坏性调整必须升级 `schema_major`。
 
 ## 7. 参考规范与编译器工程文献
 
