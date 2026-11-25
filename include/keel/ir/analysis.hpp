@@ -16,6 +16,7 @@ struct MgrHoldEdge {
     std::string fn_name;
     std::string field_name;
     bool is_unknown = false;
+    std::string assignment_chain{};
 };
 
 struct MgrGraph {

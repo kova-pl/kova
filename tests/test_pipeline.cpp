@@ -425,15 +425,29 @@ fn main() -> i64 {
 void test_issue8_tir_mgr_graph_and_policy() {
     const TestSources sources("manager_graph");
     const auto path = sources.put("policy.keel", R"(
+@mgr_policy(lifetime: Global > ConnPool > Request) package policy
 import std.mem
 struct Item { x: i64 }
 struct Cache { slot: Option[ref Item] }
+fn identity(item: ref Item) -> ref Item { return item }
+fn copy_from(target: ArenaMgr, item: ref Item) -> ref Item {
+    return new(target) Item { x: item.x }
+}
 fn cross_mgr() {
     let mut global_cache = Cache { slot: None }
     let req = ArenaMgr.create(1024)
     defer req.destroy()
+    let mgr_alias = req
+    let tmp = new(mgr_alias) Item { x: 7 }
+    let alias = identity(tmp)
+    global_cache.slot = Some(alias)
+}
+fn allowed_copy(global: ArenaMgr) {
+    let mut cache = Cache { slot: None }
+    let req = ArenaMgr.create(1024)
+    defer req.destroy()
     let tmp = new(req) Item { x: 7 }
-    global_cache.slot = Some(tmp)
+    cache.slot = Some(copy_from(global, tmp))
 }
 )");
     keel::DiagEngine diag;
@@ -443,23 +457,32 @@ fn cross_mgr() {
     keel::sema::Checker checker(program.ast, diag);
     auto sema = checker.check(program.merged_file);
     check(!diag.has_errors(), "manager graph fixture passes semantic checks");
-    if (diag.has_errors()) return;
+    if (diag.has_errors()) {
+        for (const auto& issue : diag.diagnostics()) std::cerr << issue.code << ' ' << issue.message << '\n';
+        return;
+    }
     keel::ir::Lowerer lowerer(program.ast, sema);
     auto ir_mod = lowerer.lower(program.merged_file);
 
     keel::ir::TirAnalyzer analyzer(diag);
-    keel::ir::MgrPolicy policy{{"Global", "ConnPool", "Request"}};
-    auto res = analyzer.analyze(ir_mod, policy);
+    auto res = analyzer.analyze(ir_mod);
 
     check(!res.mgr_graph.edges.empty(), "mgr-graph should record Global -> Request hold edge");
-    check(res.mgr_graph.to_mermaid().find("Global -->|cross_mgr.slot| Request") != std::string::npos,
+    check(res.mgr_graph.to_mermaid().find("cross_mgr.slot| Request") != std::string::npos,
           "mgr-graph Mermaid export should include cross-manager edge");
     check(res.mgr_graph.to_json().find("\"may-hold\"") != std::string::npos,
           "mgr-graph JSON export should include may-hold edge");
 
-    bool e241 = false;
-    for (const auto& d : diag.diagnostics()) if (d.code == "E0241") e241 = true;
-    check(e241, "expected E0241 @mgr_policy violation when Global holds Request");
+    size_t violations = 0;
+    for (const auto& d : diag.diagnostics()) {
+        if (d.code != "E0241") continue;
+        ++violations;
+        check(d.message.find("new(req) -> tmp -> item -> ") != std::string::npos &&
+              d.message.find("identity() -> alias -> global_cache.slot") != std::string::npos &&
+              d.hint.find("copy_from") != std::string::npos,
+              "policy diagnostic includes the allocation, alias chain, destination and copy guidance");
+    }
+    check(violations == 1, "Global holding Request through a call is rejected and a fresh copy is accepted");
 }
 
 void test_issue7_comptime_and_annotations() {

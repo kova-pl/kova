@@ -7,6 +7,7 @@
 #include <memory>
 #include <ostream>
 #include <string>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -165,6 +166,7 @@ struct IrAssign {
     TokenKind op = TokenKind::Eq;
     IrExprPtr target;
     IrExprPtr value;
+    Span span{};
 };
 struct IrReturn {
     IrExprPtr value;
@@ -243,6 +245,7 @@ struct IrFunction {
     bool hot = false;
     std::optional<IrGenerator> generator{};
     bool borrow_mut_self = false;
+    std::string package_name{};
 };
 
 struct IrVtable {
@@ -259,6 +262,7 @@ struct IrModule {
     std::vector<sema::SemTypeId> enum_types;
     std::vector<IrVtable> vtables;
     std::vector<IrFunction> functions;
+    std::unordered_map<std::string, std::vector<std::string>> manager_policies{};
 };
 
 void dump_ir(const IrModule& mod, std::ostream& out);

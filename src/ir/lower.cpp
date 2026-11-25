@@ -8,6 +8,21 @@
 
 namespace keel::ir {
 
+namespace {
+
+bool lower_lifetime_order(const AstContext& ast, const ExprNode* node, std::vector<std::string>& roles) {
+    if (const auto role = sema::annotation_word(node); !role.empty()) {
+        roles.emplace_back(role);
+        return true;
+    }
+    const auto* binary = node ? std::get_if<BinaryExpr>(&node->kind) : nullptr;
+    return binary && binary->op == TokenKind::Gt &&
+           lower_lifetime_order(ast, &ast.exprs.get(binary->lhs.index), roles) &&
+           lower_lifetime_order(ast, &ast.exprs.get(binary->rhs.index), roles);
+}
+
+}  // namespace
+
 std::string Lowerer::fresh_tmp(std::string_view prefix) {
     return std::string(prefix) + "_" + std::to_string(++tmp_counter_);
 }
@@ -62,6 +77,15 @@ IrModule Lowerer::lower(const FileAst& file) {
         if (i > 0) mod.package_name += '.';
         mod.package_name += file.package_path[i];
     }
+    const auto lower_policy = [&](const std::string& package, const std::vector<Annotation>& annotations) {
+        if (const auto* annotation = sema::find_annotation(annotations, "mgr_policy")) {
+            std::vector<std::string> roles;
+            if (lower_lifetime_order(ast_, sema::annotation_argument(ast_, *annotation, "lifetime"), roles))
+                mod.manager_policies[package] = std::move(roles);
+        }
+    };
+    lower_policy(mod.package_name, file.package_annotations);
+    for (const auto& [package, annotations] : file.module_annotations) lower_policy(package, annotations);
 
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
@@ -148,6 +172,7 @@ IrFunction Lowerer::lower_fn(const FnDecl& fn, const std::string& mangled_name,
     current_fn_ret_ = ret_type;
     const auto* signature = sema_.symbols.lookup_fn(mangled_name);
     current_pkg_ = signature ? signature->defining_pkg : "";
+    out.package_name = current_pkg_;
     for (size_t i = 0; i < fn.params.size(); ++i) {
         sema::SemTypeId pt = i < param_types.size() ? param_types[i] : sema_.types.i64_type();
         out.params.push_back(IrParam{fn.params[i].name, pt});
@@ -248,7 +273,7 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
             } else if constexpr (std::is_same_v<T, AssignStmt>) {
                 out.push_back(std::make_unique<IrStmt>(
                     IrStmt{IrAssign{s.op, lower_expr(s.target),
-                        maybe_coerce_dyn(lower_expr(s.value), sema_.type_of(s.target, current_mono_fn_))}}));
+                        maybe_coerce_dyn(lower_expr(s.value), sema_.type_of(s.target, current_mono_fn_)), node.span}}));
             } else if constexpr (std::is_same_v<T, DeferStmt>) {
                 if (!cleanup_scopes_.empty()) {
                     auto capture = fresh_tmp("defer");
