@@ -7,10 +7,12 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <initializer_list>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -75,6 +77,29 @@ std::string read(const fs::path& path) {
     std::ostringstream text;
     text << input.rdbuf();
     return text.str();
+}
+
+void test_cli_optimization(const FixtureDirectory& fixtures) {
+    const auto source = fixtures.write("optimization.keel", R"(
+fn square(n: i64) -> i64 { return n * n }
+fn main() -> i64 { return square(6) + 6 }
+)");
+    const auto binary = fixtures.path / "optimization.exe";
+    const auto build = [&](std::initializer_list<std::string> flags) {
+        std::vector<std::string> args{"build", source.string(), "--emit-llvm", "-o", binary.string()};
+        args.insert(args.end(), flags.begin(), flags.end());
+        const auto result = cli(std::move(args));
+        require(result.status == 0 && fs::is_regular_file(binary), "optimized build failed: " + result.err);
+        return result.out;
+    };
+    const auto debug = build({"-O0"});
+    require(debug.find("call i64 @keel_fn_square") != std::string::npos &&
+            build({"-O0", "--release"}) == debug, "explicit O0 must override the release track");
+    require(build({"-O2"}).find("ret i64 42") != std::string::npos, "O2 must optimize the program");
+    const auto release = build({"-O3"});
+    require(release.find("ret i64 42") != std::string::npos &&
+            build({"--opt=3"}) == release && build({"--release"}) == release,
+            "O3, --opt=3 and --release must select the same optimization track");
 }
 
 void test_ffi_safety(const FixtureDirectory& fixtures) {
@@ -434,6 +459,7 @@ void test_semantic_query_session(const FixtureDirectory& fixtures) {
 int main() {
     try {
         const FixtureDirectory fixtures;
+        test_cli_optimization(fixtures);
         test_ffi_safety(fixtures);
         test_c_interop(fixtures);
         test_semantic_tooling(fixtures);

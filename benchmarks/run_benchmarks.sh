@@ -14,22 +14,13 @@ if [[ ! -x "$compiler" ]]; then
     exit 1
 fi
 
-scratch="$root/build/wave-m5-bench"
-mkdir -p -- "$scratch"
-run_dir=$(mktemp -d "$scratch/bench.XXXXXXXX")
+run_dir=$(mktemp -d "${TMPDIR:-/tmp}/keel-bench.XXXXXXXX")
 trap 'rm -rf -- "$run_dir"' EXIT
 cd -- "$run_dir"
 export TMPDIR="$run_dir"
 
 source="$root/benchmarks/bench_keel.keel"
-if "$compiler" build "$source" --opt=3 -o "$run_dir/bench_keel" >build.log 2>&1; then
-    :
-elif grep -Eq 'unknown option: --opt=3|unrecognized option.*--opt=3' build.log; then
-    "$compiler" build "$source" --release -o "$run_dir/bench_keel"
-else
-    cat build.log >&2
-    exit 1
-fi
+"$compiler" build "$source" -O3 -o "$run_dir/bench_keel"
 
 if ! results=$("$run_dir/bench_keel"); then
     printf '%s\n' "$results" >&2
@@ -39,14 +30,14 @@ fi
 LC_ALL=C awk -F '\t' '
     NF != 4 || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ ||
         $2 <= 0 || $3 <= 0 || $4 <= 0 { invalid = 1; next }
-    { rows[NR] = sprintf("| %s | %s | %.3f | %s |", $1, $2, $3 / 1000000, $4) }
+    { rows[NR] = sprintf("| %s | %s | %.6f | %s | %.3f |", $1, $2, $3 / 1000000, $4, $3 / $2) }
     END {
         if (invalid || NR != 4) {
             print "Invalid benchmark output" > "/dev/stderr"
             exit 1
         }
-        print "| Workload | Operations | Wall time (ms) | Ops/sec |"
-        print "| --- | ---: | ---: | ---: |"
+        print "| Workload | Operations | Wall time (ms) | Ops/sec | Mean ns/op |"
+        print "| --- | ---: | ---: | ---: | ---: |"
         for (i = 1; i <= NR; ++i) print rows[i]
     }
 ' <<< "$results"

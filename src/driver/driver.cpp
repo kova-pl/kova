@@ -163,15 +163,17 @@ sema::InputHashes semantic_inputs(const SemanticAnalysis& analysis, const Semant
 void print_usage(std::ostream& out) {
     out << "Usage:\n"
         << "  keelc check <file.keel> [--syntax-only] [--format=json] [--dump-ast] [--dump-ir] [--emit-llvm]\n"
-        << "  keelc build <file.keel> [-o <output>] [--emit-llvm] [--dump-ir]\n"
+        << "  keelc build <file.keel> [-o <output>] [--emit-llvm] [--dump-ir] [optimization]\n"
         << "  keelc build --emit-c-header <out.h> <file.keel>\n"
         << "  keelc emit-header <file.keel> -o <out.h>\n"
         << "  keelc bindgen <file.h> [-o <out.keel>]\n"
         << "  keelc doc     <file.keel> [--json] [-o <output>]\n"
         << "  keelc lint    <file.keel> [--format=json]\n"
         << "  keelc inspect <file.keel>\n"
-        << "  keelc run   <file.keel> [--emit-llvm] [--dump-ir]\n"
-        << "  keelc fmt   <file.keel> [--check]\n";
+        << "  keelc run   <file.keel> [--emit-llvm] [--dump-ir] [optimization]\n"
+        << "  keelc fmt   <file.keel> [--check]\n"
+        << "Optimization: -O0 (default), -O2, -O3, or --opt=0/2/3.\n"
+        << "  --release selects -O3 unless an explicit level is supplied.\n";
 }
 
 }  // namespace
@@ -289,6 +291,9 @@ int run_cli(int argc, char** argv) {
             opts.eject_build = true;
         } else if (arg == "--release") {
             opts.release_opt = true;
+        } else if (arg == "-O0" || arg == "-O2" || arg == "-O3" ||
+                   arg == "--opt=0" || arg == "--opt=2" || arg == "--opt=3") {
+            opts.opt_level = arg.back() - '0';
         } else if (arg == "--help" || arg == "-h") {
             opts.build_help = true;
         } else if (arg == "--system-libs") {
@@ -571,10 +576,11 @@ int execute(const Options& opts) {
 
     // 4. Static LLVM 23 + Embedded LLD 23 Backend
     codegen::LlvmBackend backend;
+    const codegen::CodegenOptions codegen_opts{.release_opt = opts.release_opt, .opt_level = opts.opt_level};
     if (opts.emit_llvm) {
         std::string llvm_ir;
         std::string err;
-        if (!backend.emit_llvm_ir(ir_mod, llvm_ir, err, codegen::CodegenOptions{opts.release_opt})) {
+        if (!backend.emit_llvm_ir(ir_mod, llvm_ir, err, codegen_opts)) {
             std::cerr << "error[E0300]: " << err << "\n";
             return 1;
         }
@@ -590,7 +596,7 @@ int execute(const Options& opts) {
     const fs::path obj_path = eff.command == Options::Command::Build
         ? fs::path(eff.output_path + ".stage0.o") : fs::current_path() / ".keelc_stage0.o";
     std::string err;
-    if (!backend.compile_object(ir_mod, obj_path.string(), err, codegen::CodegenOptions{opts.release_opt})) {
+    if (!backend.compile_object(ir_mod, obj_path.string(), err, codegen_opts)) {
         std::cerr << "error[E0301]: " << err << "\n";
         return 1;
     }

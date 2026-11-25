@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,11 +24,12 @@ struct Options {
     std::string emit_mgr_graph;  // "", "json", "mermaid", "dot"
     bool eject_build = false;
     bool release_opt = false;
+    int opt_level = -1;
     std::string init_mode = "bin";
     std::string target_triple = "x86_64-linux-gnu";
     bool system_libs = false;
     bool build_help = false;
-    uint64_t test_seed = 42;
+    std::uint64_t test_seed = 42;
     std::vector<std::pair<std::string, std::string>> define_opts;
     std::vector<std::string> extra_libs;
 };
