@@ -205,6 +205,14 @@ keel_wait_status_t keel_upgradable_rwlock_upgrade_wait(keel_upgradable_rwlock_t*
 void keel_upgradable_rwlock_upgradable_unlock(keel_upgradable_rwlock_t* rw);
 void keel_upgradable_rwlock_write_unlock(keel_upgradable_rwlock_t* rw);
 
+typedef bool (*keel_once_init_fn)(void* arg);
+typedef struct { uint8_t state; } keel_once_t;
+void keel_once_init(keel_once_t* once);
+/* A failed initializer returns INIT_FAILED to its caller and lets a waiter
+ * or a later caller retry. Cancellation can stop callers waiting to run. */
+keel_wait_status_t keel_once_call(keel_once_t* once, keel_once_init_fn init, void* arg,
+                                keel_cancel_state_t* cancel, int64_t deadline_ns);
+
 // SingleFlight[i64, i64]: coalesces concurrent duplicate lookups by key; leader cancel does not kill waiters
 typedef int64_t (*keel_sf_loader_fn)(int64_t key, void* ctx);
 typedef struct {
@@ -220,7 +228,20 @@ typedef struct {
 } keel_singleflight_t;
 
 void keel_singleflight_init(keel_singleflight_t* sf);
+/* Legacy cached lookup. Up to 32 completed keys are retained. */
 int64_t keel_singleflight_do(keel_singleflight_t* sf, int64_t key, keel_sf_loader_fn loader, void* ctx, bool* shared);
+/* Coalesce only concurrent executions. The leader's loader runs to completion
+ * and each caller can independently cancel or time out while waiting to join. */
+keel_wait_status_t keel_singleflight_do_wait(keel_singleflight_t* sf, int64_t key,
+                                           keel_sf_loader_fn loader, void* ctx, int64_t* out,
+                                           bool* shared, keel_cancel_state_t* cancel, int64_t deadline_ns);
+
+typedef struct keel_once_map keel_once_map_t;
+keel_once_map_t* keel_once_map_create(void);
+void keel_once_map_destroy(keel_once_map_t* map);
+keel_wait_status_t keel_once_map_get_wait(keel_once_map_t* map, int64_t key, keel_sf_loader_fn loader,
+                                        void* ctx, int64_t* out, keel_cancel_state_t* cancel,
+                                        int64_t deadline_ns);
 
 #ifdef __cplusplus
 }

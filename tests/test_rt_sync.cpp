@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <thread>
 #include <vector>
 
@@ -456,6 +457,112 @@ static void test_comutex_contention() {
     keel_ws_sched_destroy(ws);
 }
 
+struct OnceRetry {
+    keel_once_t once;
+    keel_completion_t started;
+    keel_completion_t parked;
+    std::atomic<int> calls{0};
+    int published = 0;
+};
+
+static bool initialize_once(void* arg) {
+    auto& retry = *static_cast<OnceRetry*>(arg);
+    if (++retry.calls == 1) {
+        keel_completion_signal(&retry.started);
+        check(keel_completion_wait(&retry.parked, nullptr, after(second)) == KEEL_WAIT_OK,
+              "Once caller parks during first initialization");
+        return false;
+    }
+    retry.published = 42;
+    return true;
+}
+
+static void retry_once(void* arg) {
+    auto& retry = *static_cast<OnceRetry*>(arg);
+    check(keel_completion_wait(&retry.started, nullptr, after(second)) == KEEL_WAIT_OK, "Once leader starts");
+    keel_carrier_set_switch_observer(announce_park, &retry.parked);
+    check(keel_once_call(&retry.once, initialize_once, &retry, nullptr, after(second)) == KEEL_WAIT_OK &&
+          retry.published == 42, "parked Once caller retries failed initializer");
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+}
+
+static void test_once_retry() {
+    OnceRetry retry;
+    keel_once_init(&retry.once);
+    keel_completion_init(&retry.started);
+    keel_completion_init(&retry.parked);
+    auto* local = keel_local_sched_create(0);
+    check(local, "create Once scheduler");
+    std::thread leader([&] {
+        check(keel_once_call(&retry.once, initialize_once, &retry, nullptr, after(second)) ==
+              KEEL_SYNC_WAIT_INIT_FAILED, "Once reports initializer failure");
+    });
+    check(keel_local_sched_spawn(local, retry_once, &retry) == KEEL_SPAWN_OK, "spawn Once retry");
+    check(keel_local_sched_wait_idle(local, after(5 * second)), "Once retry drains");
+    leader.join();
+    check(keel_once_call(&retry.once, initialize_once, &retry, nullptr, 0) == KEEL_WAIT_OK &&
+          retry.calls == 2 && retry.published == 42, "Once retains one successful result");
+    keel_local_sched_destroy(local);
+}
+
+struct FlightTest {
+    keel_singleflight_t flight;
+    keel_once_map_t* map;
+    keel_completion_t started;
+    keel_completion_t parked;
+    std::atomic<int> calls{0};
+};
+
+static int64_t load_flight(int64_t key, void* arg) {
+    auto& test = *static_cast<FlightTest*>(arg);
+    if (++test.calls == 1) {
+        keel_completion_signal(&test.started);
+        check(keel_completion_wait(&test.parked, nullptr, after(second)) == KEEL_WAIT_OK,
+              "overlapping follower parks before the leader publishes");
+    }
+    return key * 100;
+}
+
+static void run_flight(FlightTest& test, bool follower) {
+    int64_t value = -1;
+    bool shared = false;
+    auto status = test.map
+        ? keel_once_map_get_wait(test.map, 7, load_flight, &test, &value, nullptr, after(second))
+        : keel_singleflight_do_wait(&test.flight, 7, load_flight, &test, &value, &shared, nullptr, after(second));
+    check(status == KEEL_WAIT_OK && value == 700, "coalesced key returns the leader's value");
+    if (!test.map) check(shared == follower, "SingleFlight distinguishes leader and follower");
+}
+
+static void join_flight(void* arg) {
+    auto& test = *static_cast<FlightTest*>(arg);
+    check(keel_completion_wait(&test.started, nullptr, after(second)) == KEEL_WAIT_OK, "flight leader starts");
+    keel_carrier_set_switch_observer(announce_park, &test.parked);
+    run_flight(test, true);
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+}
+
+static void test_singleflight_and_once_map() {
+    auto* ws = keel_ws_sched_create(4, 0);
+    check(ws, "create keyed-coalescing scheduler");
+    for (bool cached : {false, true}) {
+        FlightTest test;
+        test.map = cached ? keel_once_map_create() : nullptr;
+        check(!cached || test.map, "create OnceMap");
+        keel_singleflight_init(&test.flight);
+        keel_completion_init(&test.started);
+        keel_completion_init(&test.parked);
+        std::thread leader(run_flight, std::ref(test), false);
+        check(keel_ws_sched_spawn(ws, join_flight, &test) == KEEL_SPAWN_OK, "spawn flight follower");
+        leader.join();
+        check(keel_ws_sched_wait_idle(ws, after(5 * second)), "flight follower drains");
+        check(test.calls == 1, "same key executes once while callers overlap");
+        run_flight(test, false);
+        check(test.calls == (cached ? 1 : 2), "OnceMap retains results and SingleFlight reexecutes");
+        keel_once_map_destroy(test.map);
+    }
+    keel_ws_sched_destroy(ws);
+}
+
 int main() {
     test_cancel_subscriptions();
     test_mpmc_cross_carrier();
@@ -464,5 +571,7 @@ int main() {
     test_channel_families();
     test_lock_handoffs();
     test_comutex_contention();
+    test_once_retry();
+    test_singleflight_and_once_map();
     return 0;
 }

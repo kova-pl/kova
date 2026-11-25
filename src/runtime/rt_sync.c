@@ -74,6 +74,7 @@ static keel_cancel_subscription_t* subscriptions;
 typedef struct {
     keel_os_mutex_t gate;
     keel_carrier_wait_queue_t queue;
+    struct flight_entry* flights;
 } sync_source_t;
 
 /* Legacy stack-allocated primitives retain their ABI and need no destructor.
@@ -83,6 +84,7 @@ static sync_source_t shards[SYNC_SHARDS];
 
 static bool source_init(sync_source_t* source) {
     keel_carrier_wait_queue_init(&source->queue);
+    source->flights = NULL;
     return keel_os_mutex_init(&source->gate);
 }
 
@@ -996,21 +998,188 @@ void keel_upgradable_rwlock_write_unlock(keel_upgradable_rwlock_t* rw) {
     sync_pump_unlock(source, rw, false);
 }
 
-void keel_singleflight_init(keel_singleflight_t* sf) { memset(sf, 0, sizeof(*sf)); }
-int64_t keel_singleflight_do(keel_singleflight_t* sf, int64_t key, keel_sf_loader_fn loader, void* ctx, bool* shared) {
-    for (size_t i = 0; i < sf->count; ++i) {
-        if (sf->entries[i].key == key && sf->entries[i].ready) {
-            sf->entries[i].calls++;
-            if (shared) *shared = true;
-            return sf->entries[i].value;
+enum { ONCE_IDLE, ONCE_RUNNING, ONCE_DONE };
+
+void keel_once_init(keel_once_t* once) { once->state = ONCE_IDLE; }
+
+static bool once_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
+    (void)outcome;
+    keel_once_t* once = (keel_once_t*)waiter->owner;
+    if (once->state == ONCE_RUNNING) return false;
+    if (once->state == ONCE_IDLE) {
+        once->state = ONCE_RUNNING;
+        *(bool*)waiter->data = true;
+    }
+    return true;
+}
+
+keel_wait_status_t keel_once_call(keel_once_t* once, keel_once_init_fn init, void* arg,
+                                keel_cancel_state_t* cancel, int64_t deadline_ns) {
+    sync_source_t* source = source_for(once);
+    bool leader = false;
+    keel_wait_status_t status = sync_wait(source, once, once_apply, &leader, false, cancel, deadline_ns);
+    if (status != KEEL_WAIT_OK || !leader) return status;
+    bool initialized = init && init(arg);
+    keel_os_mutex_lock(&source->gate);
+    once->state = initialized ? ONCE_DONE : ONCE_IDLE;
+    sync_pump_unlock(source, once, false);
+    return initialized ? KEEL_WAIT_OK : KEEL_SYNC_WAIT_INIT_FAILED;
+}
+
+typedef struct flight_entry {
+    struct flight_entry* next;
+    keel_singleflight_t* flight;
+    int64_t key;
+    int64_t value;
+    bool cache;
+    bool ready;
+} flight_entry_t;
+
+typedef struct {
+    flight_entry_t entry;
+    bool shared;
+} flight_call_t;
+
+static bool flight_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
+    (void)outcome;
+    flight_call_t* call = waiter->data;
+    flight_entry_t* own = &call->entry;
+    keel_singleflight_t* flight = own->flight;
+    if (own->cache) {
+        for (size_t i = 0; i < flight->count; ++i) {
+            keel_singleflight_entry_t* entry = &flight->entries[i];
+            if (entry->key == own->key && entry->ready) {
+                ++entry->calls;
+                own->value = entry->value;
+                call->shared = true;
+                return true;
+            }
         }
     }
-    int64_t val = loader ? loader(key, ctx) : 0;
-    if (sf->count < 32) {
-        sf->entries[sf->count++] = (keel_singleflight_entry_t){key, val, true, 1};
+    for (const flight_entry_t* entry = waiter->source->flights; entry; entry = entry->next) {
+        if (entry->flight != flight || entry->key != own->key || entry->cache != own->cache) continue;
+        if (!entry->ready) return false;
+        own->value = entry->value;
+        call->shared = true;
+        return true;
     }
-    if (shared) *shared = false;
-    return val;
+    own->next = waiter->source->flights;
+    waiter->source->flights = own;
+    return true;
+}
+
+static keel_wait_status_t flight_execute(keel_singleflight_t* sf, int64_t key, keel_sf_loader_fn loader,
+                                        void* ctx, bool cache, int64_t* out, bool* shared,
+                                        keel_cancel_state_t* cancel, int64_t deadline_ns) {
+    sync_source_t* source = source_for(sf);
+    flight_call_t call = {.entry = {.flight = sf, .key = key, .cache = cache}};
+    keel_wait_status_t status = sync_wait(source, sf, flight_apply, &call, false, cancel, deadline_ns);
+    if (status != KEEL_WAIT_OK) return status;
+    if (!call.shared) {
+        int64_t value = loader ? loader(key, ctx) : 0;
+        keel_os_mutex_lock(&source->gate);
+        call.entry.value = value;
+        call.entry.ready = true;
+        if (cache && sf->count < sizeof(sf->entries) / sizeof(sf->entries[0])) {
+            sf->entries[sf->count++] = (keel_singleflight_entry_t){key, value, true, 1};
+        }
+        sync_pump_unlock(source, sf, false);
+
+        keel_os_mutex_lock(&source->gate);
+        flight_entry_t** link = &source->flights;
+        while (*link != &call.entry) link = &(*link)->next;
+        *link = call.entry.next;
+        keel_os_mutex_unlock(&source->gate);
+    }
+    if (out) *out = call.entry.value;
+    if (shared) *shared = call.shared;
+    return status;
+}
+
+void keel_singleflight_init(keel_singleflight_t* sf) { memset(sf, 0, sizeof(*sf)); }
+
+int64_t keel_singleflight_do(keel_singleflight_t* sf, int64_t key, keel_sf_loader_fn loader,
+                             void* ctx, bool* shared) {
+    int64_t value = 0;
+    if (flight_execute(sf, key, loader, ctx, true, &value, shared, NULL, 0) != KEEL_WAIT_OK) abort();
+    return value;
+}
+
+keel_wait_status_t keel_singleflight_do_wait(keel_singleflight_t* sf, int64_t key,
+                                           keel_sf_loader_fn loader, void* ctx, int64_t* out,
+                                           bool* shared, keel_cancel_state_t* cancel, int64_t deadline_ns) {
+    return flight_execute(sf, key, loader, ctx, false, out, shared, cancel, deadline_ns);
+}
+
+typedef struct once_map_entry {
+    struct once_map_entry* next;
+    keel_once_t once;
+    int64_t key;
+    int64_t value;
+} once_map_entry_t;
+
+#define ONCE_MAP_BUCKETS 64
+struct keel_once_map {
+    keel_os_mutex_t gate;
+    once_map_entry_t* buckets[ONCE_MAP_BUCKETS];
+};
+
+keel_once_map_t* keel_once_map_create(void) {
+    keel_once_map_t* map = calloc(1, sizeof(*map));
+    if (!map) return NULL;
+    if (keel_os_mutex_init(&map->gate)) return map;
+    free(map);
+    return NULL;
+}
+
+void keel_once_map_destroy(keel_once_map_t* map) {
+    if (!map) return;
+    for (size_t i = 0; i < ONCE_MAP_BUCKETS; ++i) {
+        once_map_entry_t* entry = map->buckets[i];
+        while (entry) {
+            once_map_entry_t* next = entry->next;
+            free(entry);
+            entry = next;
+        }
+    }
+    keel_os_mutex_destroy(&map->gate);
+    free(map);
+}
+
+typedef struct {
+    once_map_entry_t* entry;
+    keel_sf_loader_fn load;
+    void* ctx;
+} once_map_load_t;
+
+static bool once_map_load(void* arg) {
+    once_map_load_t* load = arg;
+    load->entry->value = load->load ? load->load(load->entry->key, load->ctx) : 0;
+    return true;
+}
+
+keel_wait_status_t keel_once_map_get_wait(keel_once_map_t* map, int64_t key, keel_sf_loader_fn loader,
+                                        void* ctx, int64_t* out, keel_cancel_state_t* cancel,
+                                        int64_t deadline_ns) {
+    uint64_t hash = (uint64_t)key;
+    size_t bucket = (hash ^ (hash >> 32)) % ONCE_MAP_BUCKETS;
+    keel_os_mutex_lock(&map->gate);
+    once_map_entry_t* entry = map->buckets[bucket];
+    while (entry && entry->key != key) entry = entry->next;
+    if (!entry) {
+        entry = malloc(sizeof(*entry));
+        if (entry) {
+            *entry = (once_map_entry_t){.next = map->buckets[bucket], .key = key};
+            keel_once_init(&entry->once);
+            map->buckets[bucket] = entry;
+        }
+    }
+    keel_os_mutex_unlock(&map->gate);
+    if (!entry) return KEEL_SYNC_WAIT_CLOSED;
+    once_map_load_t load = {.entry = entry, .load = loader, .ctx = ctx};
+    keel_wait_status_t status = keel_once_call(&entry->once, once_map_load, &load, cancel, deadline_ns);
+    if (status == KEEL_WAIT_OK && out) *out = entry->value;
+    return status;
 }
 
 void keel_cancel_source_init(keel_cancel_source_t* src) {
