@@ -31,7 +31,7 @@ struct ComptimeConfig {
     uint32_t max_depth = 64;
 };
 
-using ComptimeValue = std::variant<std::monostate, int64_t, bool, std::string, std::vector<std::string>>;
+using ComptimeValue = ConstantValue;
 
 // Prepares active annotations and evaluates bounded `comptime fn` declarations.
 class ComptimeEngine {
@@ -73,13 +73,7 @@ private:
     AstContext& ast_;
     DiagEngine& diag_;
     ComptimeConfig cfg_;
-    uint64_t steps_ = 0;
 
-    bool check_step(Span span);
-    ComptimeValue eval_expr(ExprId id, std::unordered_map<std::string, ComptimeValue>& env,
-                            bool& returned, ComptimeValue& ret_val, uint32_t depth);
-    void eval_stmt(StmtId id, std::unordered_map<std::string, ComptimeValue>& env,
-                   bool& returned, ComptimeValue& ret_val, uint32_t depth);
 };
 
 }  // namespace keel::comptime

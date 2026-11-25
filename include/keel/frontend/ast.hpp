@@ -119,6 +119,9 @@ struct CharExpr { std::string text; };
 struct BoolExpr { bool value = false; };
 struct VoidExpr {};
 struct ContextExpr {};
+struct ComptimeExpr { ExprId operand; };
+using ConstantValue = std::variant<std::monostate, int64_t, bool, double, std::string>;
+struct ConstantExpr { ConstantValue value; };
 struct InferredVariantExpr { std::string name; };
 struct IdentExpr {
     std::vector<std::string> path;
@@ -219,7 +222,7 @@ struct ExprNode {
         IntExpr, FloatExpr, StringExpr, CharExpr, BoolExpr, VoidExpr, ContextExpr, InferredVariantExpr,
         IdentExpr, UnaryExpr, NewExpr, BinaryExpr, CastExpr, CallExpr, IndexExpr, FieldExpr,
         StructLitExpr, ArrayLitExpr, ClosureExpr, CatchExpr, BlockExpr, IfExpr, IfLetExpr,
-        MatchExpr, WithExpr, ErrorExpr>
+        MatchExpr, WithExpr, ComptimeExpr, ConstantExpr, ErrorExpr>
         kind;
 };
 
@@ -344,6 +347,7 @@ struct GlobalDecl {
     LetStmt binding;
     std::vector<Annotation> annotations;
     uint64_t context_id = 0;
+    bool is_const = false;
 };
 
 struct TypeAliasDecl {

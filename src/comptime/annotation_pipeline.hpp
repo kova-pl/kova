@@ -5,6 +5,7 @@
 
 #include <bit>
 #include <cctype>
+#include <functional>
 
 namespace keel::comptime {
 namespace {
@@ -52,7 +53,9 @@ public:
     AnnotationPipeline(AstContext& ast, DiagEngine& diag, const ComptimeConfig& config)
         : ast_(ast), diag_(diag), config_(config) {}
 
-    void run(FileAst& file) {
+    void run(FileAst& file, const std::function<void(FileAst&)>& prepare,
+             const std::function<bool(ExprId, const std::string&)>& fold) {
+        fold_ = fold;
         if (!active(file.package_annotations)) {
             file.decls.clear();
             return;
@@ -63,6 +66,7 @@ public:
             if (const auto* st = std::get_if<StructDecl>(&decl.kind)) register_schema(*st, decl.package_name);
         }
         validate(file.package_annotations, PackageTarget, {});
+        prepare(file);
         auto bans = forbidden(file.package_annotations, {});
         for (auto id : file.decls) validate_decl(id, bans);
     }
@@ -73,6 +77,7 @@ private:
     DiagEngine& diag_;
     const ComptimeConfig& config_;
     std::unordered_map<std::string, UserSchema> schemas_;
+    std::function<bool(ExprId, const std::string&)> fold_;
 
     bool active(const std::vector<Annotation>& annotations) {
         for (const auto& a : annotations) {
@@ -352,7 +357,7 @@ private:
     }
 
     void validate_expr(ExprId id, const Bans& bans, const std::string& package) {
-        if (!id.valid()) return;
+        if (!id.valid() || fold_(id, package)) return;
         const auto visit = [&](ExprId child) { validate_expr(child, bans, package); };
         std::visit([&](const auto& e) {
             using T = std::decay_t<decltype(e)>;

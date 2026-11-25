@@ -1080,7 +1080,18 @@ SemaResult Checker::check(const FileAst& file) {
         const auto& d = ast_.decls.get(did.index);
         if (const auto* global = std::get_if<GlobalDecl>(&d.kind)) {
             current_pkg_ = d.package_name;
-            collect_key(*global, d.span);
+            const auto& binding = global->binding;
+            if (binding.init.valid() && std::holds_alternative<ConstantExpr>(ast_.exprs.get(binding.init.index).kind)) {
+                const auto declared = binding.type.valid() ? resolve_type(binding.type) : kInvalidType;
+                const auto type = check_expr(binding.init, declared);
+                if (declared != kInvalidType && !value_compatible(declared, type, d.span))
+                    diag_.error("E0202", d.span, "constant initializer does not match its declared type");
+                const auto& literal = std::get<ConstantExpr>(ast_.exprs.get(binding.init.index).kind);
+                if (!constants_.emplace(canonical_name(binding.name), GlobalConstant{type, literal.value, global->is_pub}).second)
+                    diag_.error("E0202", d.span, "duplicate constant `" + binding.name + "`");
+            } else {
+                collect_key(*global, d.span);
+            }
         }
     }
     current_pkg_.clear();
@@ -1322,6 +1333,16 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 return res_.types.char_type();
             } else if constexpr (std::is_same_v<T, BoolExpr>) {
                 return res_.types.bool_type();
+            } else if constexpr (std::is_same_v<T, ConstantExpr>) {
+                if (const auto* integer = std::get_if<int64_t>(&e.value)) {
+                    const auto text = std::to_string(*integer);
+                    return check_integer(IntExpr{*integer < 0 ? text.substr(1) : text}, node.span, *integer < 0);
+                }
+                if (std::holds_alternative<double>(e.value))
+                    return res_.types.is_float(expected) ? expected : res_.types.f64_type();
+                if (std::holds_alternative<bool>(e.value)) return res_.types.bool_type();
+                if (std::holds_alternative<std::string>(e.value)) return res_.types.string_type();
+                return res_.types.void_type();
             } else if constexpr (std::is_same_v<T, VoidExpr>) {
                 return res_.types.void_type();
             } else if constexpr (std::is_same_v<T, ContextExpr>) {
@@ -1344,6 +1365,10 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     if (const auto* var = res_.symbols.lookup_var(name)) {
                         if (var->ref_scope) local_ref_scopes_[id.index] = var->ref_scope;
                         return var->type;
+                    }
+                    if (auto constant = constants_.find(canonical_name(name)); constant != constants_.end()) {
+                        res_.constant_uses[id.index] = constant->second.value;
+                        return constant->second.type;
                     }
                     if (auto key = lookup_key(name, node.span)) return *key;
                     if (const auto* fn = res_.symbols.lookup_fn(name)) {

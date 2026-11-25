@@ -61,6 +61,7 @@ struct SemaResult {
     std::unordered_map<uint32_t, uint64_t> builtin_context_get;
     std::unordered_map<uint32_t, std::vector<WithSlot>> with_slots;
     std::unordered_map<std::string, SemTypeId> global_keys;
+    std::unordered_map<uint32_t, ConstantValue> constant_uses;
     std::unordered_map<uint32_t, SemTypeId> sizeof_types;
     std::unordered_map<std::string, std::vector<TraitMethodSig>> traits;
     std::vector<VtableInfo> vtables;
@@ -116,6 +117,8 @@ public:
     [[nodiscard]] SemaResult check(const FileAst& file);
 
 private:
+    struct GlobalConstant { SemTypeId type; ConstantValue value; bool is_public; };
+    std::unordered_map<std::string, GlobalConstant> constants_;
     const AstContext& ast_;
     DiagEngine& diag_;
     SemaResult res_;

@@ -8,6 +8,25 @@
 
 namespace keel {
 
+std::string decode_string_literal(std::string_view text) {
+    if (text.size() < 2 || text.front() != '"' || text.back() != '"') return std::string(text);
+    std::string decoded;
+    for (size_t index = 1; index + 1 < text.size(); ++index) {
+        if (text[index] != '\\' || index + 2 >= text.size()) {
+            decoded += text[index];
+            continue;
+        }
+        switch (text[++index]) {
+            case 'n': decoded += '\n'; break;
+            case 't': decoded += '\t'; break;
+            case 'r': decoded += '\r'; break;
+            default: decoded += text[index]; break;
+        }
+    }
+    return decoded;
+}
+
+
 ParsedInteger parse_integer_magnitude(std::string_view text) {
     std::string digits;
     for (char byte : text) {

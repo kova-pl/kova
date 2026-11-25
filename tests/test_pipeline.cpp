@@ -445,6 +445,25 @@ void test_issue7_comptime_and_annotations() {
               ("expected " + expected + " for " + source).c_str());
     }
 
+    for (const auto& [source, expected] : std::vector<std::pair<std::string, std::string>>{
+             {"const A = comptime B; const B = comptime A;", "E0810"},
+             {"fn f() { let value = comptime println(1) }", "E0811"},
+             {"comptime fn parse(s: String) -> Result[i64, String] { return Err(s) } "
+              "const BAD = comptime parse(\"invalid input\");", "E0814"},
+             {"const OVERFLOW = comptime (-9223372036854775808 / -1);", "E0813"},
+         }) {
+        keel::SourceFile fixture("comptime.keel", source);
+        keel::DiagEngine issues;
+        keel::AstContext context;
+        auto tokens = keel::Lexer(fixture, issues).tokenize();
+        auto module = keel::Parser(fixture, tokens, context, issues).parse_file();
+        keel::comptime::ComptimeEngine(context, issues).run_annotation_pipeline(module);
+        const auto diagnostic = std::ranges::find(issues.diagnostics(), expected, &keel::Diagnostic::code);
+        check(diagnostic != issues.diagnostics().end(), ("expected " + expected + " for " + source).c_str());
+        if (expected == "E0814" && diagnostic != issues.diagnostics().end())
+            check(diagnostic->message.find("invalid input") != std::string::npos, "Err detail is in diagnostic");
+    }
+
     auto fields = ct.meta_fields(file, "UserRow");
     check(fields.size() == 2 && fields[0] == "id" && fields[1] == "name", "meta.fields reflection should return field names");
 
@@ -455,11 +474,11 @@ void test_issue7_comptime_and_annotations() {
     (void)ct.eval_fn(file, "inf_loop");
     bool e232 = false, e234 = false;
     for (const auto& d : diag.diagnostics()) {
-        if (d.code == "E0232") e232 = true;
-        if (d.code == "E0234") e234 = true;
+        if (d.code == "E0813") e232 = true;
+        if (d.code == "E0812") e234 = true;
     }
-    check(e232, "expected E0232 on comptime div by zero");
-    check(e234, "expected E0234 on comptime infinite loop step budget");
+    check(e232, "expected E0813 on comptime div by zero");
+    check(e234, "expected E0812 on comptime infinite loop step budget");
 }
 
 void test_wave1_trait_orphan_rule() {

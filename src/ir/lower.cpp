@@ -298,6 +298,17 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
         node.kind);
 }
 
+static IrExprPtr lower_constant(const ConstantValue& value, sema::SemTypeId type) {
+    return std::visit([&](const auto& literal) {
+        using T = std::decay_t<decltype(literal)>;
+        if constexpr (std::is_same_v<T, int64_t>) return std::make_unique<IrExpr>(IrExpr{type, IrIntLit{literal}});
+        else if constexpr (std::is_same_v<T, double>) return std::make_unique<IrExpr>(IrExpr{type, IrFloatLit{literal}});
+        else if constexpr (std::is_same_v<T, bool>) return std::make_unique<IrExpr>(IrExpr{type, IrBoolLit{literal}});
+        else if constexpr (std::is_same_v<T, std::string>) return std::make_unique<IrExpr>(IrExpr{type, IrStringLit{literal}});
+        else return std::make_unique<IrExpr>(IrExpr{type, IrVoidLit{}});
+    }, value);
+}
+
 IrExprPtr Lowerer::lower_expr(ExprId id) {
     const auto& node = ast_.exprs.get(id.index);
     const auto ty = sema_.type_of(id, current_mono_fn_);
@@ -319,27 +330,7 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
             } else if constexpr (std::is_same_v<T, FloatExpr>) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrFloatLit{std::strtod(e.text.c_str(), nullptr)}});
             } else if constexpr (std::is_same_v<T, StringExpr>) {
-                std::string unquoted;
-                if (e.text.size() >= 2 && e.text.front() == '"' && e.text.back() == '"') {
-                    for (size_t i = 1; i + 1 < e.text.size(); ++i) {
-                        if (e.text[i] == '\\' && i + 2 < e.text.size()) {
-                            ++i;
-                            switch (e.text[i]) {
-                                case 'n': unquoted += '\n'; break;
-                                case 't': unquoted += '\t'; break;
-                                case 'r': unquoted += '\r'; break;
-                                case '"': unquoted += '"'; break;
-                                case '\\': unquoted += '\\'; break;
-                                default: unquoted += e.text[i]; break;
-                            }
-                        } else {
-                            unquoted += e.text[i];
-                        }
-                    }
-                } else {
-                    unquoted = e.text;
-                }
-                return std::make_unique<IrExpr>(IrExpr{ty, IrStringLit{std::move(unquoted)}});
+                return std::make_unique<IrExpr>(IrExpr{ty, IrStringLit{decode_string_literal(e.text)}});
             } else if constexpr (std::is_same_v<T, CharExpr>) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{decode_character_literal(e.text).value()}});
             } else if constexpr (std::is_same_v<T, BoolExpr>) {
@@ -348,7 +339,11 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrVoidLit{}});
             } else if constexpr (std::is_same_v<T, InferredVariantExpr>) {
                 return lower_variant(ty, e.name, {});
+            } else if constexpr (std::is_same_v<T, ConstantExpr>) {
+                return lower_constant(e.value, ty);
             } else if constexpr (std::is_same_v<T, IdentExpr>) {
+                if (const auto found = sema_.constant_uses.find(id.index); found != sema_.constant_uses.end())
+                    return lower_constant(found->second, ty);
                 if (const auto* key = sema_.types.key(ty); key && key->nominal_id) {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{static_cast<int64_t>(key->nominal_id)}});
                 }

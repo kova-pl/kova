@@ -321,9 +321,10 @@ DeclId Parser::parse_decl() {
     switch (cur().kind) {
         case TokenKind::KwLet:
         case TokenKind::KwConst: {
+            const bool is_const = at(TokenKind::KwConst);
             auto binding = parse_let_stmt();
             res = ctx_.add_decl(DeclNode{Span{start, cur().offset - start},
-                GlobalDecl{is_pub, std::move(std::get<LetStmt>(ctx_.stmts.get(binding.index).kind)), std::move(annos)}});
+                GlobalDecl{is_pub, std::move(std::get<LetStmt>(ctx_.stmts.get(binding.index).kind)), std::move(annos), 0, is_const}});
             break;
         }
         case TokenKind::KwStruct: res = parse_struct(is_pub, std::move(annos), start); break;
@@ -764,7 +765,7 @@ StmtId Parser::parse_stmt() {
         return stmt;
     }
     switch (cur().kind) {
-        case TokenKind::KwLet: return parse_let_stmt();
+        case TokenKind::KwLet: case TokenKind::KwConst: return parse_let_stmt();
         case TokenKind::KwReturn: return parse_return_stmt();
         case TokenKind::KwDefer: return parse_defer_stmt();
         case TokenKind::KwWhile: return parse_while_stmt();
@@ -1020,6 +1021,11 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
         case TokenKind::IntLit: {
             auto t = advance();
             return ctx_.add_expr(ExprNode{t.span(), IntExpr{std::string(text_of(t))}});
+        }
+        case TokenKind::KwComptime: {
+            advance();
+            const auto operand = at(TokenKind::LBrace) ? parse_block() : parse_expr(130, allow_struct_lit);
+            return ctx_.add_expr({{start, cur().offset - start}, ComptimeExpr{operand}});
         }
         case TokenKind::FloatLit: {
             auto t = advance();
