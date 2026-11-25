@@ -387,33 +387,67 @@ std::string Checker::canonical_name(std::string_view name) const {
     return current_pkg_.empty() ? std::string(name) : current_pkg_ + "." + std::string(name);
 }
 
-SemTypeId Checker::name_key(SemTypeId type, ExprId init, std::string_view name) {
+SemTypeId Checker::name_key(SemTypeId type, ExprId init, std::string_view name, bool local, uint64_t imported) {
     const auto* key = res_.types.key(type);
     if (!key || key->nominal_id || !init.valid()) return type;
     if (!std::holds_alternative<StructLitExpr>(ast_.exprs.get(init.index).kind)) return type;
-    uint64_t hash = 1;
-    for (unsigned char ch : name) hash = (hash * 131 + ch) % 10000000000000007ULL;
-    const auto nominal_type = res_.types.make_key(key->payload, hash + 1);
+    const auto hash = [](std::string_view text) {
+        uint64_t value = 1;
+        for (unsigned char ch : text) value = (value * 131 + ch) % 10000000000000007ULL;
+        return value + 1;
+    };
+    uint64_t id = imported ? imported : hash(name);
+    if (local) {
+        for (size_t ordinal = 1; used_key_ids_.contains(id); ++ordinal) {
+            id = hash(std::string(name) + "." + std::to_string(ordinal));
+        }
+    }
+    if (!used_key_ids_.insert(id).second) {
+        diag_.error("E0200", ast_.exprs.get(init.index).span, "nominal context key ID collision for `" + std::string(name) + "`");
+    }
+    const auto nominal_type = res_.types.make_key(key->payload, id);
     record_expr_type(init, nominal_type);
     return nominal_type;
+}
+
+std::optional<SemTypeId> Checker::lookup_key(std::string_view name, Span span) {
+    const auto visible = [&](const auto& item) -> SemTypeId {
+        const auto dot = item.first.find_last_of('.');
+        const auto owner = dot == std::string::npos ? std::string_view{} : std::string_view(item.first).substr(0, dot);
+        if (owner != current_pkg_ && private_keys_.contains(item.first)) {
+            diag_.error("E0211", span, "cannot read private context key `" + item.first + "`");
+        }
+        return item.second;
+    };
+    if (auto local = res_.global_keys.find(canonical_name(name)); local != res_.global_keys.end()) return local->second;
+    if (auto full = res_.global_keys.find(std::string(name)); full != res_.global_keys.end()) return visible(*full);
+    if (name.find('.') != std::string_view::npos) return {};
+    const auto suffix = "." + std::string(name);
+    auto candidate = res_.global_keys.end();
+    for (auto it = res_.global_keys.begin(); it != res_.global_keys.end(); ++it) {
+        if (!it->first.ends_with(suffix)) continue;
+        if (candidate != res_.global_keys.end()) {
+            diag_.error("E0201", span, "ambiguous context key `" + std::string(name) + "`; qualify it with its package");
+            return res_.types.error_type();
+        }
+        candidate = it;
+    }
+    return candidate == res_.global_keys.end() ? std::nullopt : std::optional{visible(*candidate)};
 }
 
 void Checker::collect_key(const GlobalDecl& global, Span span) {
     const auto& binding = global.binding;
     const auto type = resolve_type(binding.type);
     const auto init = check_expr(binding.init, type);
-    if (binding.is_mut || !res_.types.key(type) || !res_.types.key(init) || !res_.types.compatible(type, init)) {
-        diag_.error("E0202", span, "global declaration requires an immutable `Key[T]` binding and a matching initializer");
+    if (binding.is_mut || !res_.types.key(type) || !res_.types.key(init) || !res_.types.compatible(type, init) ||
+        !binding.init.valid() || !std::holds_alternative<StructLitExpr>(ast_.exprs.get(binding.init.index).kind)) {
+        diag_.error("E0202", span, "global declaration requires an immutable `Key[T]` initialized with `Key[T] {}`");
         return;
     }
-    const auto nominal_type = global.context_id ? res_.types.make_key(res_.types.key(init)->payload, global.context_id)
-                                                : name_key(init, binding.init, canonical_name(binding.name));
-    if (res_.types.key(nominal_type)->nominal_id == 0) {
-        diag_.error("E0733", span, "global `Key[T]` requires a nominal key initializer");
-        return;
-    }
-    res_.global_keys[canonical_name(binding.name)] = nominal_type;
-    res_.symbols.define_var(VarSymbol{binding.name, nominal_type, false, span});
+    const auto name = canonical_name(binding.name);
+    const auto nominal_type = name_key(init, binding.init, name, false, global.context_id);
+    res_.global_keys[name] = nominal_type;
+    if (!global.is_pub) private_keys_.insert(name);
 }
 
 void Checker::inherit_ref_scope(ExprId target, ExprId source) {
@@ -1038,7 +1072,7 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     const std::string& lookup_name = mangled_name.empty() ? fn.name : mangled_name;
     const auto* sym = res_.symbols.lookup_fn(lookup_name);
     auto saved = std::tuple{current_fn_ret_, current_effects_, in_defer_, in_unsafe_, domain_entry_,
-        local_ambient_manager_, std::move(local_ref_scopes_), std::move(current_fn_name_),
+        ambient_manager_scope_, std::move(local_ref_scopes_), std::move(current_fn_name_),
         std::move(current_mono_fn_), std::move(current_pkg_)};
     current_fn_ret_ = sym ? sym->ret_type : res_.types.void_type();
     current_effects_ = effect_mask(fn.annotations);
@@ -1048,7 +1082,7 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     domain_entry_ = (mangled_name.empty() && fn.name == "main") ||
         std::ranges::any_of(fn.annotations, [](const auto& a) { return a.name == "domain_entry"; });
     local_ref_scopes_.clear();
-    local_ambient_manager_ = false;
+    ambient_manager_scope_ = 0;
     in_defer_ = false;
     in_unsafe_ = false;
 
@@ -1072,7 +1106,7 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
                         res_.types.to_string(body_t) + "`");
     }
     res_.symbols.pop_scope();
-    std::tie(current_fn_ret_, current_effects_, in_defer_, in_unsafe_, domain_entry_, local_ambient_manager_,
+    std::tie(current_fn_ret_, current_effects_, in_defer_, in_unsafe_, domain_entry_, ambient_manager_scope_,
         local_ref_scopes_, current_fn_name_, current_mono_fn_, current_pkg_) = std::move(saved);
 }
 
@@ -1114,7 +1148,8 @@ void Checker::check_stmt(StmtId id) {
                 SemTypeId init_t = check_expr(s.init, declared);
                 SemTypeId final_t = (declared != kInvalidType) ? declared : init_t;
                 if (res_.types.key(init_t) && s.name != "_") {
-                    final_t = name_key(init_t, s.init, canonical_name(current_fn_name_ + "." + s.name));
+                    const auto& scope = current_mono_fn_.empty() ? current_fn_name_ : current_mono_fn_;
+                    final_t = name_key(init_t, s.init, canonical_name(scope + "." + s.name), true);
                     if (s.is_mut) diag_.error("E0202", node.span, "a nominal context key binding must be immutable");
                 }
                 if (declared != kInvalidType && !value_compatible(declared, init_t, node.span)) {
@@ -1134,14 +1169,16 @@ void Checker::check_stmt(StmtId id) {
                 SemTypeId lhs_t = check_expr(s.target);
                 (void)is_lvalue_mutable(s.target, node.span);
                 SemTypeId rhs_t = check_expr(s.value, lhs_t);
-                if (const auto* target = std::get_if<IdentExpr>(&ast_.exprs.get(s.target.index).kind)) {
+                ExprId base = s.target;
+                while (const auto* field = std::get_if<FieldExpr>(&ast_.exprs.get(base.index).kind)) base = field->base;
+                if (const auto* target = std::get_if<IdentExpr>(&ast_.exprs.get(base.index).kind)) {
                     const auto& name = target->path.back();
                     const auto* var = res_.symbols.lookup_var(name);
                     const size_t depth = local_ref_scopes_[s.value.index];
                     if (var && depth > var->scope_depth) {
                         diag_.error("E0707", node.span, "managed reference outlives its local memory manager");
                     }
-                    res_.symbols.set_ref_scope(name, depth);
+                    if (var) res_.symbols.set_ref_scope(name, base == s.target ? depth : std::max(depth, var->ref_scope));
                 }
                 if (!value_compatible(lhs_t, rhs_t, node.span)) {
                     diag_.error("E0202", node.span,
@@ -1217,11 +1254,10 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         return res_.types.make_option(res_.types.unknown_type());
                     }
                     if (const auto* var = res_.symbols.lookup_var(name)) {
-                        if (auto key = res_.global_keys.find(canonical_name(name));
-                            var->scope_depth == 0 && key != res_.global_keys.end()) return key->second;
                         if (var->ref_scope) local_ref_scopes_[id.index] = var->ref_scope;
                         return var->type;
                     }
+                    if (auto key = lookup_key(name, node.span)) return *key;
                     if (const auto* fn = res_.symbols.lookup_fn(name)) {
                         if (!fn->is_pub && !fn->defining_pkg.empty() && fn->defining_pkg != current_pkg_) {
                             diag_.error("E0211", node.span, "cannot reference private function `" + name + "`");
@@ -1251,13 +1287,14 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     } else {
                         local_ref_scopes_[id.index] = res_.symbols.scope_depth();
                     }
-                } else if (local_ambient_manager_) {
-                    local_ref_scopes_[id.index] = res_.symbols.scope_depth();
+                } else if (ambient_manager_scope_) {
+                    local_ref_scopes_[id.index] = ambient_manager_scope_;
                 }
                 if (current_effects_ & NoAlloc) {
                     diag_.error("E0219", node.span, "`@no_alloc` function cannot allocate with `new`");
                 }
                 const auto inner = check_expr(e.operand);
+                inherit_ref_scope(id, e.operand);
                 if (res_.types.contains_view(inner)) {
                     diag_.error("E0712", node.span, "an `@view` value cannot be allocated with `new`");
                 }
@@ -1324,6 +1361,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                     "`orelse` fallback type `" + res_.types.to_string(rt) +
                                         "` does not match `" + res_.types.to_string(inner) + "`");
                     }
+                    inherit_ref_scope(id, e.lhs);
+                    inherit_ref_scope(id, e.rhs);
                     return inner != res_.types.unknown_type() ? inner : rt;
                 }
                 if (e.op == TokenKind::DotDot || e.op == TokenKind::DotDotEq) {
@@ -1611,12 +1650,22 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         return res_.types.make_option(res_.types.i64_type());
                     }
                 }
-                if (auto prefix = std::get_if<IdentExpr>(&ast_.exprs.get(e.base.index).kind);
-                    prefix && !res_.symbols.lookup_var(prefix->path.back()) &&
-                    !lookup_type(prefix->path.back())) {
-                    if (auto key = res_.global_keys.find(prefix->path.back() + "." + e.field); key != res_.global_keys.end()) {
-                        return key->second;
+                const auto qualified_base = [&](auto&& self, ExprId expr) -> std::string {
+                    const auto& kind = ast_.exprs.get(expr.index).kind;
+                    if (const auto* ident = std::get_if<IdentExpr>(&kind)) {
+                        const auto& root = ident->path.front();
+                        return res_.symbols.lookup_var(root) || lookup_type(root) ? "" : join_path(ident->path);
                     }
+                    if (const auto* field = std::get_if<FieldExpr>(&kind)) {
+                        auto parent = self(self, field->base);
+                        if (!parent.empty()) return parent + "." + field->field;
+                    }
+                    return {};
+                };
+                if (auto prefix = qualified_base(qualified_base, e.base); !prefix.empty()) {
+                    const auto qualified = prefix + "." + e.field;
+                    if (auto key = lookup_key(qualified, node.span)) return *key;
+                    if (auto type = lookup_type(qualified)) return *type;
                 }
                 SemTypeId base_t = check_expr(e.base);
                 SemTypeId deref_t = res_.types.is_heap_ref(base_t)
@@ -1625,7 +1674,13 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 if (deref_t < res_.types.size()) {
                     if (auto* st = std::get_if<StructTypeSem>(&res_.types.get(deref_t).kind)) {
                         for (const auto& f : st->fields) {
-                            if (f.name == e.field) return f.type;
+                            if (f.name == e.field) {
+                                if (!f.is_pub && !st->defining_pkg.empty() && !current_pkg_.empty() && st->defining_pkg != current_pkg_) {
+                                    diag_.error("E0212", node.span, "cannot access private field `" + e.field + "` outside its package");
+                                }
+                                inherit_ref_scope(id, e.base);
+                                return f.type;
+                            }
                         }
                         diag_.error("E0201", node.span,
                                     "struct `" + st->name + "` has no field `" + e.field + "`");
@@ -1666,6 +1721,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 }
                 if (e.spread_base.valid()) {
                     SemTypeId bt = check_expr(e.spread_base, tid);
+                    inherit_ref_scope(id, e.spread_base);
                     if (!res_.types.compatible(tid, bt)) {
                         diag_.error("E0202", node.span,
                                     "struct spread `..base` expects `" + res_.types.to_string(tid) +
@@ -1691,6 +1747,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         if (sf.name == f.name) fexp = sf.type;
                     }
                     SemTypeId vt = check_expr(f.value, fexp);
+                    inherit_ref_scope(id, f.value);
                     if (fexp != kInvalidType && !value_compatible(fexp, vt, ast_.exprs.get(f.value.index).span)) {
                         diag_.error("E0202", node.span,
                                     "field `" + f.name + "` expects `" + res_.types.to_string(fexp) +
@@ -1714,6 +1771,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     res_.symbols.define_var(VarSymbol{e.err_binding, rt.err, false, node.span});
                 }
                 (void)check_expr(e.handler, rt.ok);
+                inherit_ref_scope(id, e.lhs);
+                inherit_ref_scope(id, e.handler);
                 res_.symbols.pop_scope();
                 return rt.ok;
             } else if constexpr (std::is_same_v<T, BlockExpr>) {
@@ -1752,14 +1811,17 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 }
                 res_.symbols.push_scope();
                 if (!e.binding.empty() && e.binding != "_") {
-                    res_.symbols.define_var(VarSymbol{e.binding, bind_t, false, node.span});
+                    res_.symbols.define_var(VarSymbol{e.binding, bind_t, false, node.span, 0,
+                        local_ref_scopes_[e.scrutinee.index]});
                 }
                 SemTypeId tt = check_expr(e.then_branch, expected);
                 res_.symbols.pop_scope();
                 if (e.else_branch.valid()) (void)check_expr(e.else_branch, tt);
+                inherit_ref_scope(id, e.then_branch);
+                inherit_ref_scope(id, e.else_branch);
                 return tt;
             } else if constexpr (std::is_same_v<T, WithExpr>) {
-                const bool ambient_before = local_ambient_manager_;
+                const auto ambient_before = ambient_manager_scope_;
                 std::vector<WithSlot> slots;
                 std::unordered_set<uint64_t> seen_keys;
                 bool seen_mem = false;
@@ -1777,7 +1839,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             slot.kind = WithSlot::Kind::Mem;
                             const auto* ident = std::get_if<IdentExpr>(&ast_.exprs.get(b.value.index).kind);
                             const auto* var = ident ? res_.symbols.lookup_var(ident->path.back()) : nullptr;
-                            local_ambient_manager_ = !var || var->scope_depth > 1;
+                            ambient_manager_scope_ = var ? (var->scope_depth > 1 ? var->scope_depth : 0)
+                                                         : res_.symbols.scope_depth();
                         }
                     } else if (const auto builtin = builtin_context_id(b.name)) {
                         if (builtin <= 3 && !domain_entry_) {
@@ -1791,7 +1854,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         (void)check_expr(b.value, res_.types.i64_type());
                     } else {
                         const auto* symbol = res_.symbols.lookup_var(b.name);
-                        const auto* key = symbol ? res_.types.key(symbol->type) : nullptr;
+                        const auto type = symbol ? symbol->type : lookup_key(b.name, node.span).value_or(kInvalidType);
+                        const auto* key = res_.types.key(type);
                         if (!key || !key->nominal_id) {
                             diag_.error("E0733", node.span, "`with` operand `" + b.name + "` must name a nominal `Key[T]`");
                             (void)check_expr(b.value);
@@ -1813,10 +1877,11 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 res_.with_slots[id.index] = std::move(slots);
                 const auto body = check_expr(e.body, expected);
                 inherit_ref_scope(id, e.body);
-                local_ambient_manager_ = ambient_before;
+                ambient_manager_scope_ = ambient_before;
                 return body;
             } else if constexpr (std::is_same_v<T, MatchExpr>) {
                 SemTypeId scr_t = check_expr(e.scrutinee);
+                const size_t scrutinee_scope = local_ref_scopes_[e.scrutinee.index];
                 SemTypeId arm_t = expected != kInvalidType ? expected : res_.types.void_type();
                 bool first_arm = true;
                 bool covers_wildcard = false;
@@ -1831,13 +1896,13 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     if (auto* vp = std::get_if<VariantPat>(&arm.pat.kind)) {
                         if (vp->variant == "Some" && res_.types.is_option(scr_t) && !vp->bindings.empty()) {
                             SemTypeId in = std::get<OptionTypeSem>(res_.types.get(scr_t).kind).inner;
-                            if (vp->bindings[0] != "_") res_.symbols.define_var(VarSymbol{vp->bindings[0], in, false, arm.span});
+                            if (vp->bindings[0] != "_") res_.symbols.define_var(VarSymbol{vp->bindings[0], in, false, arm.span, 0, scrutinee_scope});
                         } else if (vp->variant == "Ok" && res_.types.is_result(scr_t) && !vp->bindings.empty()) {
                             SemTypeId ok = std::get<ResultTypeSem>(res_.types.get(scr_t).kind).ok;
-                            if (vp->bindings[0] != "_") res_.symbols.define_var(VarSymbol{vp->bindings[0], ok, false, arm.span});
+                            if (vp->bindings[0] != "_") res_.symbols.define_var(VarSymbol{vp->bindings[0], ok, false, arm.span, 0, scrutinee_scope});
                         } else if (vp->variant == "Err" && res_.types.is_result(scr_t) && !vp->bindings.empty()) {
                             SemTypeId err = std::get<ResultTypeSem>(res_.types.get(scr_t).kind).err;
-                            if (vp->bindings[0] != "_") res_.symbols.define_var(VarSymbol{vp->bindings[0], err, false, arm.span});
+                            if (vp->bindings[0] != "_") res_.symbols.define_var(VarSymbol{vp->bindings[0], err, false, arm.span, 0, scrutinee_scope});
                         } else if (vp->enum_name.empty() && res_.types.is_error_union(scr_t)) {
                             const auto& eu = std::get<ErrorUnionTypeSem>(res_.types.get(scr_t).kind);
                             std::vector<std::string> matched_enums;
@@ -1880,7 +1945,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                         }
                                         for (size_t i = 0; i < vp->bindings.size() && i < v.payload_types.size(); ++i) {
                                             if (vp->bindings[i] != "_") {
-                                                res_.symbols.define_var(VarSymbol{vp->bindings[i], v.payload_types[i], false, arm.span});
+                                                res_.symbols.define_var(VarSymbol{vp->bindings[i], v.payload_types[i], false, arm.span, 0, scrutinee_scope});
                                             }
                                         }
                                         break;
@@ -1896,6 +1961,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         }
                     }
                     SemTypeId bt = check_expr(arm.body, first_arm ? expected : arm_t);
+                    inherit_ref_scope(id, arm.body);
                     if (first_arm) { arm_t = bt; first_arm = false; }
                     res_.symbols.pop_scope();
                 }
@@ -1921,7 +1987,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
         },
         node.kind);
 
-    if (res_.types.is_heap_ref(out) || res_.types.is_option(out) || res_.types.is_result(out)) {
+    if (res_.types.contains_ref(out)) {
         if (const auto* call = std::get_if<CallExpr>(&node.kind)) {
             const auto* callee = std::get_if<IdentExpr>(&ast_.exprs.get(call->callee.index).kind);
             if (callee && call->args.size() == 1 && (callee->path.back() == "Some" ||

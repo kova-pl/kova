@@ -1379,6 +1379,16 @@ fn escaped() -> Option[ref N] {
     return Some(r)
 }
 )");
+    expect_compile_error("E0707", R"(
+package std.mem
+struct ArenaMgr { handle: i64 }
+struct N { x: i64 }
+struct Container { item: Option[ref N] }
+fn escaped() -> Container {
+    let mgr = ArenaMgr { handle: 0 }
+    return Container { item: Some(new(mgr) N { x: 1 }) }
+}
+)");
     expect_compile_error("E0730", "fn f() { with (io: 1) {} }");
     expect_compile_error("E0731", "const ID: Key[i64] = Key[i64] {}; fn f() { with (ID: true) {} }");
     expect_compile_error("E0732", "const ID: Key[i64] = Key[i64] {}; fn f() { with (ID: 0, ID: 1) {} }");
@@ -1397,6 +1407,7 @@ import std.mem
 const FIRST: Key[i64] = Key[i64] {}
 pub const SECOND: Key[i64] = Key[i64] {}
 struct Box { n: i64 }
+const BOX: Key[ref Box] = Key[ref Box] {}
 fn allocate(mgr: ArenaMgr) -> ref Box { return new(mgr) Box { n: 17 } }
 fn lookup(key: Key[i64]) -> i64 {
     return match context.get(key) { Some(n) => n, None => -1 }
@@ -1407,11 +1418,11 @@ fn early() -> i64 {
 }
 @domain_entry fn root_wiring() { with (clock: 1) {} }
 fn main() -> i64 {
-    let ambient = ArenaMgr.create(4096)
+    let ambient = std.mem.ArenaMgr.create(4096)
     let explicit = ArenaMgr.create(4096)
     defer ambient.destroy()
     defer explicit.destroy()
-    with (mem: ambient, FIRST: 21, SECOND: 42) {
+    with (mem: ambient, wave.fixture.FIRST: 21, SECOND: 42) {
         let a: ref Box = new Box { n: 13 }
         let b: ref Box = new(explicit) Box { n: 17 }
         let some: Option[ref Box] = Some(b)
@@ -1424,13 +1435,27 @@ fn main() -> i64 {
         assert_eq(match some { Some(n) => n.n, None => 0 }, 17)
         assert_eq(ambient.live(), 1)
         assert_eq(explicit.live(), 1)
-        assert_eq(lookup(FIRST), 21)
+        with (BOX: new Box { n: 23 }, mem: explicit) {
+            assert_eq(ambient.live(), 2)
+            assert_eq(explicit.live(), 1)
+            assert_eq((context.get(BOX) orelse a).n, 23)
+        }
+        assert_eq(lookup(wave.fixture.FIRST), 21)
         assert_eq(lookup(SECOND), 42)
         assert_eq(early(), 99)
         assert_eq(context.get(FIRST) orelse 0, 21)
     }
     assert_eq(lookup(FIRST), -1)
     assert_eq(lookup(SECOND), -1)
+    let local_id: Key[i64] = Key[i64] {}
+    with (local_id: 80) {
+        let outer_id = local_id
+        let local_id: Key[i64] = Key[i64] {}
+        with (local_id: 90) {
+            assert_eq(lookup(outer_id), 80)
+            assert_eq(lookup(local_id), 90)
+        }
+    }
     root_wiring()
     println("placement and keys")
     return 0

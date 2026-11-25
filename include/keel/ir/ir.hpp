@@ -114,6 +114,7 @@ struct IrWithExpr {
         IrExprPtr value;
     };
     IrExprPtr mem_push;  // optional `with (mem: arena)`
+    size_t mem_position = 0;
     std::vector<PushItem> pushes;
     std::vector<IrStmtPtr> body_stmts;
     IrExprPtr body_tail;

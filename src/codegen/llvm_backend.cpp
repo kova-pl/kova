@@ -337,11 +337,12 @@ private:
 
     static bool arena_ffi_name(std::string_view name) {
         return name == "keel_arena_create" || name == "keel_arena_destroy" ||
-            name == "keel_arena_used" || name == "keel_arena_live";
+            name == "keel_arena_used" || name == "keel_arena_live" || name == "keel_arena_alloc";
     }
 
     llvm::Value* manager_handle(const ir::IrExpr& expr) {
         auto* value = emit_expr(expr);
+        if (!value || builder_.GetInsertBlock()->hasTerminator()) return nullptr;
         if (expr.type == tp_.arena_mgr_type()) return value;
         if (expr.type == tp_.i64_type()) return builder_.CreateIntToPtr(value, ptr_ty());
         const auto& fields = std::get<sema::StructTypeSem>(tp_.get(expr.type).kind).fields;
@@ -1141,7 +1142,7 @@ private:
                         args.push_back(av);
                     }
                     llvm::CallInst* ci = builder_.CreateCall(callee, args);
-                    if (target == "keel_arena_create" && expr.type == tp_.i64_type()) {
+                    if (arena_ffi_name(target) && ci->getType()->isPointerTy() && expr.type == tp_.i64_type()) {
                         return builder_.CreatePtrToInt(ci, i64_ty());
                     }
                     return callee->getReturnType()->isVoidTy() ? nullptr : static_cast<llvm::Value*>(ci);
@@ -1480,13 +1481,14 @@ private:
                     builder_.CreateCondBr(is_non_null, found_bb, end_bb);
 
                     builder_.SetInsertPoint(found_bb);
-                    llvm::Value* loaded = builder_.CreateLoad(llvm_type(e.value_type), raw_ptr);
                     if (tp_.is_ref_option(expr.type)) {
-                        builder_.CreateStore(loaded, opt_slot);
+                        builder_.CreateStore(builder_.CreateLoad(llvm_type(e.value_type), raw_ptr), opt_slot);
                     } else {
-                        builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 1),
-                                             builder_.CreateStructGEP(opt_t, opt_slot, 0));
-                        builder_.CreateStore(loaded, builder_.CreateStructGEP(opt_t, opt_slot, 1));
+                        builder_.CreateStore(builder_.getTrue(), builder_.CreateStructGEP(opt_t, opt_slot, 0));
+                        if (e.value_type != tp_.void_type()) {
+                            auto* loaded = builder_.CreateLoad(llvm_type(e.value_type), raw_ptr);
+                            builder_.CreateStore(loaded, builder_.CreateStructGEP(opt_t, opt_slot, 1));
+                        }
                     }
                     builder_.CreateBr(end_bb);
 
@@ -1549,17 +1551,20 @@ private:
                 auto* ft = llvm::FunctionType::get(ret_ty, arg_tys, false);
                 return builder_.CreateCall(ft, fn_ptr, call_args);
             } else if constexpr (std::is_same_v<T, ir::IrWithExpr>) {
-                    if (e.mem_push) {
-                        llvm::Value* mgr = manager_handle(*e.mem_push);
-                        builder_.CreateCall(fn_map_["keel_mem_push"], {mgr});
-                    }
-                    for (const auto& p : e.pushes) {
-                        llvm::Value* val = emit_expr(*p.value);
-                        llvm::Type* vt = llvm_type(p.value->type);
-                        auto* slot = create_entry_alloca(vt, "with.ctx");
-                        builder_.CreateStore(val, slot);
+                    for (size_t i = 0; i <= e.pushes.size(); ++i) {
+                        if (e.mem_push && i == e.mem_position) {
+                            auto* manager = manager_handle(*e.mem_push);
+                            if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                            builder_.CreateCall(fn_map_["keel_mem_push"], {manager});
+                        }
+                        if (i == e.pushes.size()) break;
+                        const auto& item = e.pushes[i];
+                        auto* value = emit_expr(*item.value);
+                        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                        auto* slot = create_entry_alloca(value ? value->getType() : i8_ty(), "with.ctx");
+                        if (value) builder_.CreateStore(value, slot);
                         builder_.CreateCall(fn_map_["keel_ctx_push"],
-                                            {llvm::ConstantInt::get(i64_ty(), p.context_type_id), slot});
+                                            {llvm::ConstantInt::get(i64_ty(), item.context_type_id), slot});
                     }
 
                     push_scope();
@@ -1571,12 +1576,11 @@ private:
                     pop_scope();
 
                     if (!builder_.GetInsertBlock()->hasTerminator()) {
-                        for (auto it = e.pushes.rbegin(); it != e.pushes.rend(); ++it) {
+                        for (size_t i = e.pushes.size();; --i) {
+                            if (e.mem_push && i == e.mem_position) builder_.CreateCall(fn_map_["keel_mem_pop"], {});
+                            if (i == 0) break;
                             builder_.CreateCall(fn_map_["keel_ctx_pop"],
-                                                {llvm::ConstantInt::get(i64_ty(), it->context_type_id)});
-                        }
-                        if (e.mem_push) {
-                            builder_.CreateCall(fn_map_["keel_mem_pop"], {});
+                                {llvm::ConstantInt::get(i64_ty(), e.pushes[i - 1].context_type_id)});
                         }
                     }
                     return tail_val;

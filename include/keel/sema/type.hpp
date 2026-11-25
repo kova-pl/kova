@@ -363,6 +363,11 @@ public:
         return has_property(id, Property::View, active);
     }
 
+    [[nodiscard]] bool contains_ref(SemTypeId id) const {
+        std::unordered_set<SemTypeId> active;
+        return has_property(id, Property::Reference, active);
+    }
+
     [[nodiscard]] bool supports_equality(SemTypeId id) const {
         std::unordered_set<SemTypeId> active;
         return !has_property(id, Property::NoEquality, active);
@@ -569,7 +574,7 @@ public:
     }
 
 private:
-    enum class Property { Unique, View, NoEquality };
+    enum class Property { Unique, View, NoEquality, Reference };
 
     bool has_property(SemTypeId id, Property property, std::unordered_set<SemTypeId>& active) const {
         if (is_unknown(id) || is_error(id)) return false;
@@ -579,11 +584,11 @@ private:
         const bool result = std::visit([&](const auto& type) {
             using T = std::decay_t<decltype(type)>;
             if constexpr (std::is_same_v<T, StructTypeSem>) {
-                if ((type.is_unique && property != Property::View) ||
-                    (type.is_view && property != Property::Unique)) return true;
+                if ((type.is_unique && (property == Property::Unique || property == Property::NoEquality)) ||
+                    (type.is_view && (property == Property::View || property == Property::NoEquality))) return true;
                 return std::ranges::any_of(type.fields, [&](const auto& f) { return has(f.type); });
             } else if constexpr (std::is_same_v<T, EnumTypeSem>) {
-                if (type.is_unique && property != Property::View) return true;
+                if (type.is_unique && (property == Property::Unique || property == Property::NoEquality)) return true;
                 return std::ranges::any_of(type.variants, [&](const auto& v) {
                     return std::ranges::any_of(v.payload_types, has);
                 });
@@ -597,7 +602,7 @@ private:
                 return property == Property::NoEquality && !is_int(id) &&
                     id != bool_id_ && id != char_id_ && id != string_id_ && id != void_id_;
             } else if constexpr (std::is_same_v<T, HeapRefSem>) {
-                return false;
+                return property == Property::Reference;
             } else {
                 return property == Property::NoEquality;
             }

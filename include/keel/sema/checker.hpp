@@ -124,7 +124,9 @@ private:
     bool in_unsafe_ = false;
     bool domain_entry_ = false;
     std::unordered_map<uint32_t, size_t> local_ref_scopes_;
-    bool local_ambient_manager_ = false;
+    size_t ambient_manager_scope_ = 0;
+    std::unordered_set<uint64_t> used_key_ids_;
+    std::unordered_set<std::string> private_keys_;
     std::string current_fn_name_;
     std::string current_mono_fn_;
     std::string current_pkg_;
@@ -178,7 +180,8 @@ private:
     void check_call_args(const CallExpr& call, const std::vector<SemTypeId>& params,
                          size_t receiver, std::string_view name, Span span);
     void collect_key(const GlobalDecl& global, Span span);
-    SemTypeId name_key(SemTypeId type, ExprId init, std::string_view canonical_name);
+    SemTypeId name_key(SemTypeId type, ExprId init, std::string_view canonical_name, bool local, uint64_t imported = 0);
+    std::optional<SemTypeId> lookup_key(std::string_view name, Span span);
     void inherit_ref_scope(ExprId target, ExprId source);
     void check_ref_return(ExprId value, Span span);
     std::string canonical_name(std::string_view name) const;

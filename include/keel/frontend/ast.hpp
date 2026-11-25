@@ -197,7 +197,7 @@ struct MatchExpr {
     std::vector<MatchArm> arms;
 };
 struct WithBinding {
-    std::string name;  // e.g. "mem", "task", "err", or "" for @context_value expr
+    std::string name;  // built-in slot or named key, empty for memory-manager shorthand
     ExprId value{};
 };
 struct WithExpr {

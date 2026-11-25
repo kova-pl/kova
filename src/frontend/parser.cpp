@@ -1072,6 +1072,13 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
         case TokenKind::Ident: {
             std::vector<std::string> path;
             path.emplace_back(text_of(advance()));
+            if (allow_struct_lit && at(TokenKind::Dot)) {
+                size_t after_path = 0;
+                while (peek(after_path).kind == TokenKind::Dot && peek(after_path + 1).kind == TokenKind::Ident) after_path += 2;
+                if (after_path && peek(after_path).kind == TokenKind::LBrace) {
+                    while (match(TokenKind::Dot)) path.emplace_back(text_of(advance()));
+                }
+            }
             std::vector<TypeId> targs;
             if (looks_like_generic_args()) {
                 targs = parse_type_arg_list();
@@ -1228,8 +1235,13 @@ ExprId Parser::parse_with_expr() {
     if (expect(TokenKind::LParen, "`(`")) {
         while (!at_end() && !at(TokenKind::RParen)) {
             WithBinding b;
-            if (at(TokenKind::Ident) && peek().kind == TokenKind::Colon) {
-                b.name = std::string(text_of(advance()));
+            size_t offset = 1;
+            while (peek(offset).kind == TokenKind::Dot && peek(offset + 1).kind == TokenKind::Ident) offset += 2;
+            if (at(TokenKind::Ident) && peek(offset).kind == TokenKind::Colon) {
+                for (const auto& part : parse_path()) {
+                    if (!b.name.empty()) b.name += '.';
+                    b.name += part;
+                }
                 advance();  // :
                 b.value = parse_expr(0, true);
             } else {

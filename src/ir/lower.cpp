@@ -654,14 +654,12 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 IrWithExpr w;
                 cleanup_scopes_.emplace_back();
                 const auto& slots = sema_.with_slots.at(id.index);
-                if (auto mem = std::find_if(slots.begin(), slots.end(), [](const auto& slot) {
-                        return slot.kind == sema::WithSlot::Kind::Mem;
-                    }); mem != slots.end()) {
-                    w.mem_push = lower_expr(e.bindings[static_cast<size_t>(mem - slots.begin())].value);
-                    cleanup_scopes_.back().push_back(MemPopCleanup{});
-                }
                 for (size_t i = 0; i < slots.size(); ++i) {
-                    if (slots[i].kind == sema::WithSlot::Kind::Key) {
+                    if (slots[i].kind == sema::WithSlot::Kind::Mem) {
+                        w.mem_position = w.pushes.size();
+                        w.mem_push = lower_expr(e.bindings[i].value);
+                        cleanup_scopes_.back().push_back(MemPopCleanup{});
+                    } else if (slots[i].kind == sema::WithSlot::Kind::Key) {
                         w.pushes.push_back({slots[i].key_id, lower_expr(e.bindings[i].value)});
                         cleanup_scopes_.back().push_back(ContextPopCleanup{slots[i].key_id});
                     }
