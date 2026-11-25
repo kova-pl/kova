@@ -481,6 +481,64 @@ void test_issue7_comptime_and_annotations() {
     check(e234, "expected E0812 on comptime infinite loop step budget");
 }
 
+void test_annotation_codegen() {
+    const keel::SourceFile source("attributes.keel", R"(
+@repr(.packed) struct Packed { byte: u8, number: i64 }
+@align(32) struct Aligned { number: i64 }
+@repr(.u8) enum Tiny { First, Second }
+@inline fn hint() {}
+@inline(.never) @cold fn slow(flag: bool) -> i64 {
+    if @unlikely(flag) { return 1 }
+    return 2
+}
+@inline(.always) @hot @export(abi: .c, symbol: "fast_flag")
+fn fast(flag: bool) -> i64 { @must_tail return slow(flag) }
+fn main() -> i64 {
+    let t = Tiny.First
+    if t == Tiny.Second { return 1 }
+    let p = Packed { byte: 0, number: 7 }
+    let a = Aligned { number: p.number }
+    assert_eq(a.number, 7)
+    return 0
+}
+)");
+    keel::DiagEngine diag;
+    keel::AstContext ast;
+    auto tokens = keel::Lexer(source, diag).tokenize();
+    auto file = keel::Parser(source, tokens, ast, diag).parse_file();
+    keel::comptime::ComptimeEngine(ast, diag).run_annotation_pipeline(file);
+    auto sema = keel::sema::Checker(ast, diag).check(file);
+    if (diag.has_errors()) diag.emit_human(source, std::cerr);
+    check(!diag.has_errors(), "annotation codegen fixture checks");
+    if (diag.has_errors()) return;
+    auto module = keel::ir::Lowerer(ast, sema).lower(file);
+    std::string llvm_ir, error;
+    check(keel::codegen::LlvmBackend().emit_llvm_ir(module, llvm_ir, error), error.c_str());
+    for (auto directive : {"inlinehint", "alwaysinline", "noinline", "cold", "hot", "@fast_flag",
+                           "musttail call", "branch_weights", "align 32", "type <{ i8, i64 }>",
+                           "%enum.Tiny = type { i8, [0 x i8] }"}) {
+        check(llvm_ir.find(directive) != std::string::npos, directive);
+    }
+
+    for (const auto& [program, expected] : std::vector<std::pair<std::string, std::string>>{
+             {"@repr(.transparent) struct Pair { a: i64, b: i64 }", "E0815"},
+             {"@export fn f(x: String) {}", "E0817"},
+             {R"(@export(symbol: "same") fn f() {} @export(symbol: "same") fn g() {})", "E0818"},
+             {"fn f() -> i64 { @must_tail return 1 }", "E0819"},
+             {"fn f() -> i64 { return 1 } fn g() -> i64 { defer f(); @must_tail return f() }", "E0819"},
+         }) {
+        const keel::SourceFile fixture("invalid_attributes.keel", program);
+        keel::DiagEngine errors;
+        keel::AstContext context;
+        auto lexed = keel::Lexer(fixture, errors).tokenize();
+        auto parsed = keel::Parser(fixture, lexed, context, errors).parse_file();
+        keel::comptime::ComptimeEngine(context, errors).run_annotation_pipeline(parsed);
+        (void)keel::sema::Checker(context, errors).check(parsed);
+        check(std::ranges::any_of(errors.diagnostics(), [&](const auto& d) { return d.code == expected; }),
+              expected.c_str());
+    }
+}
+
 void test_wave1_trait_orphan_rule() {
     keel::AstContext ast;
     keel::DiagEngine diag;
@@ -2186,6 +2244,7 @@ int main() {
     test_issue20_manifest_and_default_dag();
     test_wave1_trait_orphan_rule();
     test_issue7_comptime_and_annotations();
+    test_annotation_codegen();
     test_issue8_tir_mgr_graph_and_policy();
     test_issue9_dual_track_and_type_metadata();
     test_issue21_step_dag_and_lazypath();

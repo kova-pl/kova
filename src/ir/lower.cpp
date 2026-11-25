@@ -1,5 +1,6 @@
 #include "keel/ir/lower.hpp"
 #include "keel/frontend/literals.hpp"
+#include "keel/sema/annotation.hpp"
 
 #include <bit>
 #include <cstdlib>
@@ -124,6 +125,14 @@ IrFunction Lowerer::lower_fn(const FnDecl& fn, const std::string& mangled_name,
                              const std::vector<sema::SemTypeId>& param_types, sema::SemTypeId ret_type) {
     IrFunction out;
     out.name = mangled_name;
+    out.export_symbol = sema::export_name(ast_, fn);
+    out.cold = sema::find_annotation(fn.annotations, "cold");
+    out.hot = sema::find_annotation(fn.annotations, "hot");
+    if (const auto* hint = sema::find_annotation(fn.annotations, "inline")) {
+        const auto mode = sema::annotation_word(sema::annotation_argument(ast_, *hint));
+        out.inline_mode = mode == "always" ? IrFunction::Inline::Always :
+            mode == "never" ? IrFunction::Inline::Never : IrFunction::Inline::Hint;
+    }
     out.ret_type = ret_type;
     current_fn_ret_ = ret_type;
     const auto* signature = sema_.symbols.lookup_fn(mangled_name);
@@ -241,8 +250,11 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
                         IrStmt{IrReturn{std::make_unique<IrExpr>(IrExpr{rt, IrVar{tmp}})}}));
                 } else {
                     emit_cleanups(0, out);
-                    out.push_back(std::make_unique<IrStmt>(
-                        IrStmt{IrReturn{s.value.valid() ? maybe_widen_result(lower_expr(s.value), current_fn_ret_) : nullptr}}));
+                    auto value = s.value.valid() ? maybe_widen_result(lower_expr(s.value), current_fn_ret_) : nullptr;
+                    if (value && sema::find_annotation(node.annotations, "must_tail")) {
+                        if (auto* call = std::get_if<IrCall>(&value->kind)) call->must_tail = true;
+                    }
+                    out.push_back(std::make_unique<IrStmt>(IrStmt{IrReturn{std::move(value)}}));
                 }
             } else if constexpr (std::is_same_v<T, WhileStmt>) {
                 auto body = lower_loop_body(s.body);
@@ -339,6 +351,10 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrVoidLit{}});
             } else if constexpr (std::is_same_v<T, InferredVariantExpr>) {
                 return lower_variant(ty, e.name, {});
+            } else if constexpr (std::is_same_v<T, BranchHintExpr>) {
+                IrCall hint{e.likely ? "__keel_likely" : "__keel_unlikely", {}};
+                hint.args.push_back(lower_expr(e.condition));
+                return std::make_unique<IrExpr>(IrExpr{ty, std::move(hint)});
             } else if constexpr (std::is_same_v<T, ConstantExpr>) {
                 return lower_constant(e.value, ty);
             } else if constexpr (std::is_same_v<T, IdentExpr>) {

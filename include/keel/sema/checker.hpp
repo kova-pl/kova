@@ -125,6 +125,7 @@ private:
     SemTypeId current_fn_ret_ = kInvalidType;
     uint8_t current_effects_ = 0;
     bool in_defer_ = false;
+    size_t pending_cleanups_ = 0;
     bool in_unsafe_ = false;
     bool domain_entry_ = false;
     std::unordered_map<uint32_t, size_t> local_ref_scopes_;

@@ -41,7 +41,7 @@ struct IrIntOp {
     IrExprPtr rhs;
 };
 struct IrCast { IrExprPtr expr; sema::SemTypeId target = sema::kInvalidType; };
-struct IrCall { std::string callee; std::vector<IrExprPtr> args; };
+struct IrCall { std::string callee; std::vector<IrExprPtr> args; bool must_tail = false; };
 struct IrFnAddr { std::string target; };
 struct IrIndirectCall { IrExprPtr callee; std::vector<IrExprPtr> args; };
 struct IrField { IrExprPtr base; std::string field; uint32_t field_index = 0; };
@@ -188,6 +188,10 @@ struct IrFunction {
     bool is_extern = false;
     std::vector<IrStmtPtr> body;
     bool from_metadata = false;
+    std::string export_symbol{};
+    enum class Inline { Default, Hint, Always, Never } inline_mode = Inline::Default;
+    bool cold = false;
+    bool hot = false;
 };
 
 struct IrVtable {

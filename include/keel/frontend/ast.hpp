@@ -119,6 +119,7 @@ struct CharExpr { std::string text; };
 struct BoolExpr { bool value = false; };
 struct VoidExpr {};
 struct ContextExpr {};
+struct BranchHintExpr { ExprId condition; bool likely; };
 struct ComptimeExpr { ExprId operand; };
 using ConstantValue = std::variant<std::monostate, int64_t, bool, double, std::string>;
 struct ConstantExpr { ConstantValue value; };
@@ -222,7 +223,7 @@ struct ExprNode {
         IntExpr, FloatExpr, StringExpr, CharExpr, BoolExpr, VoidExpr, ContextExpr, InferredVariantExpr,
         IdentExpr, UnaryExpr, NewExpr, BinaryExpr, CastExpr, CallExpr, IndexExpr, FieldExpr,
         StructLitExpr, ArrayLitExpr, ClosureExpr, CatchExpr, BlockExpr, IfExpr, IfLetExpr,
-        MatchExpr, WithExpr, ComptimeExpr, ConstantExpr, ErrorExpr>
+        MatchExpr, WithExpr, ComptimeExpr, ConstantExpr, BranchHintExpr, ErrorExpr>
         kind;
 };
 

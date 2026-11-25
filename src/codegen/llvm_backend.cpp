@@ -10,6 +10,7 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
@@ -138,6 +139,7 @@ private:
     std::unique_ptr<llvm::Module> llvm_mod_;
 
     std::unordered_map<sema::SemTypeId, llvm::Type*> type_cache_;
+    std::unordered_map<llvm::Type*, unsigned> explicit_alignment_;
     std::unordered_map<std::string, llvm::Function*> fn_map_;
     std::unordered_map<std::string, llvm::GlobalVariable*> vtable_map_;
     llvm::StructType* dyn_trait_ty_ = nullptr;
@@ -164,7 +166,10 @@ private:
 
     llvm::AllocaInst* create_entry_alloca(llvm::Type* ty, const std::string& name) {
         llvm::IRBuilder<> tmp(&cur_llvm_fn_->getEntryBlock(), cur_llvm_fn_->getEntryBlock().begin());
-        return tmp.CreateAlloca(ty, nullptr, name);
+        auto* slot = tmp.CreateAlloca(ty, nullptr, name);
+        if (auto found = explicit_alignment_.find(ty); found != explicit_alignment_.end())
+            slot->setAlignment(std::max(slot->getAlign(), llvm::Align(found->second)));
+        return slot;
     }
 
     std::pair<llvm::AllocaInst*, sema::SemTypeId>* lookup_var(const std::string& name) {
@@ -177,6 +182,20 @@ private:
     uint64_t enum_payload_slot_size(llvm::Type* type) {
         const auto size = llvm_mod_->getDataLayout().getTypeAllocSize(type).getFixedValue();
         return (std::max<uint64_t>(8, size) + 7) & ~7ULL;
+    }
+
+    void append_alignment(std::vector<llvm::Type*>& fields, unsigned alignment) {
+        if (alignment > 1) fields.push_back(llvm::ArrayType::get(llvm::FixedVectorType::get(i8_ty(), alignment), 0));
+    }
+
+    void branch(const ir::IrExpr& expression, llvm::Value* condition,
+                llvm::BasicBlock* yes, llvm::BasicBlock* no) {
+        llvm::MDNode* weights = nullptr;
+        if (const auto* call = std::get_if<ir::IrCall>(&expression.kind)) {
+            if (call->callee == "__keel_likely") weights = llvm::MDBuilder(ctx_).createBranchWeights(2000, 1);
+            if (call->callee == "__keel_unlikely") weights = llvm::MDBuilder(ctx_).createBranchWeights(1, 2000);
+        }
+        builder_.CreateCondBr(condition, yes, no, weights);
     }
 
     llvm::Type* llvm_type(sema::SemTypeId id) {
@@ -219,15 +238,16 @@ private:
                     std::vector<llvm::Type*> fields;
                     for (const auto& f : v.fields) {
                         llvm::Type* ft = llvm_type(f.type);
-                        fields.push_back(ft->isVoidTy() ? static_cast<llvm::Type*>(i8_ty()) : ft);
+                        fields.push_back(ft->isVoidTy() ? llvm::ArrayType::get(i8_ty(), 0) : ft);
                     }
-                    if (fields.empty()) fields.push_back(i8_ty());
-                    st->setBody(fields);
+                    if (v.alignment) explicit_alignment_[st] = v.alignment;
+                    if (!v.packed) append_alignment(fields, v.alignment);
+                    st->setBody(fields, v.packed);
                     return st;
                 } else if constexpr (std::is_same_v<T, sema::EnumTypeSem>) {
                     auto* st = llvm::StructType::create(ctx_, "enum." + v.name);
                     type_cache_[id] = st;
-                    uint64_t max_payload = 32;
+                    uint64_t max_payload = v.explicit_repr ? 0 : 32;
                     for (const auto& var : v.variants) {
                         uint64_t v_sz = 0;
                         for (auto pt : var.payload_types) {
@@ -236,7 +256,11 @@ private:
                         }
                         max_payload = std::max(max_payload, v_sz);
                     }
-                    st->setBody({i32_ty(), llvm::ArrayType::get(i8_ty(), max_payload)});
+                    std::vector<llvm::Type*> fields = {
+                        llvm::IntegerType::get(ctx_, v.tag_width), llvm::ArrayType::get(i8_ty(), max_payload)};
+                    append_alignment(fields, v.alignment);
+                    if (v.alignment) explicit_alignment_[st] = v.alignment;
+                    st->setBody(fields);
                     return st;
                 } else if constexpr (std::is_same_v<T, sema::ErrorUnionTypeSem>) {
                     auto* st = llvm::StructType::create(ctx_, "errunion." + tp_.mangle(id));
@@ -324,7 +348,7 @@ private:
             llvm::Type* st = llvm_type(tid);
             const auto& sem = std::get<sema::StructTypeSem>(tp_.get(tid).kind);
             uint64_t sz = st->isSized() ? dl.getTypeAllocSize(st).getFixedValue() : 8;
-            uint64_t al = st->isSized() ? dl.getABITypeAlign(st).value() : 8;
+            uint64_t al = std::max<uint64_t>(sem.alignment, st->isSized() ? dl.getABITypeAlign(st).value() : 8);
             auto* init = llvm::ConstantStruct::get(
                 meta_ty, {llvm::ConstantInt::get(i64_ty(), sz),
                           llvm::ConstantInt::get(i64_ty(), al),
@@ -374,12 +398,19 @@ private:
             for (const auto& p : fn.params) params.push_back(llvm_type(p.type));
             if (fn.is_extern && (arena_ffi_name(fn.name) || fn.name == "keel_str_eq_cstr")) continue;
             auto* ft = llvm::FunctionType::get(llvm_type(fn.ret_type), params, false);
-            std::string sym_name = fn.is_extern && !fn.from_metadata ? fn.name : ("keel_fn_" + fn.name);
+            std::string sym_name = !fn.export_symbol.empty() ? fn.export_symbol :
+                (fn.is_extern && !fn.from_metadata ? fn.name : "keel_fn_" + fn.name);
             auto* lfn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage,
                                                sym_name, llvm_mod_.get());
             if (fn.is_extern) {
                 lfn->addFnAttr(llvm::Attribute::NoUnwind);
             }
+            using Inline = ir::IrFunction::Inline;
+            if (fn.inline_mode == Inline::Hint) lfn->addFnAttr(llvm::Attribute::InlineHint);
+            if (fn.inline_mode == Inline::Always) lfn->addFnAttr(llvm::Attribute::AlwaysInline);
+            if (fn.inline_mode == Inline::Never) lfn->addFnAttr(llvm::Attribute::NoInline);
+            if (fn.cold) lfn->addFnAttr(llvm::Attribute::Cold);
+            if (fn.hot) lfn->addFnAttr(llvm::Attribute::Hot);
             fn_map_[fn.name] = lfn;
         }
     }
@@ -538,11 +569,11 @@ private:
                     if (!ptr || !rhs) return;
                     llvm::Type* ty = llvm_type(s.target->type);
                     if (s.op == TokenKind::Eq) {
-                        builder_.CreateStore(coerce_value(rhs, s.value->type, s.target->type), ptr);
+                        builder_.CreateAlignedStore(coerce_value(rhs, s.value->type, s.target->type), ptr, llvm::Align(1));
                     } else {
-                        llvm::Value* cur = builder_.CreateLoad(ty, ptr);
+                        llvm::Value* cur = builder_.CreateAlignedLoad(ty, ptr, llvm::Align(1));
                         llvm::Value* res = emit_binary_op(s.op, cur, rhs, s.target->type);
-                        builder_.CreateStore(res, ptr);
+                        builder_.CreateAlignedStore(res, ptr, llvm::Align(1));
                     }
                 } else if constexpr (std::is_same_v<T, ir::IrReturn>) {
                     if (s.value && cur_fn_ret_ != tp_.void_type()) {
@@ -567,7 +598,7 @@ private:
                     auto* then_bb = llvm::BasicBlock::Create(ctx_, "if.then", cur_llvm_fn_);
                     auto* else_bb = llvm::BasicBlock::Create(ctx_, "if.else", cur_llvm_fn_);
                     auto* merge_bb = llvm::BasicBlock::Create(ctx_, "if.end", cur_llvm_fn_);
-                    builder_.CreateCondBr(cond, then_bb, s.else_stmts.empty() ? merge_bb : else_bb);
+                    branch(*s.cond, cond, then_bb, s.else_stmts.empty() ? merge_bb : else_bb);
 
                     builder_.SetInsertPoint(then_bb);
                     push_scope();
@@ -593,7 +624,7 @@ private:
 
                     builder_.SetInsertPoint(cond_bb);
                     llvm::Value* cond = emit_expr(*s.cond);
-                    builder_.CreateCondBr(cond, body_bb, end_bb);
+                    branch(*s.cond, cond, body_bb, end_bb);
 
                     builder_.SetInsertPoint(body_bb);
                     loop_stack_.push_back({cond_bb, end_bb});
@@ -760,7 +791,7 @@ private:
 
         for (size_t i = 0; i < variants.size(); ++i) {
             auto* arm = llvm::BasicBlock::Create(ctx_, "eq.variant", cur_llvm_fn_);
-            dispatch->addCase(llvm::ConstantInt::get(i32_ty(), i), arm);
+            dispatch->addCase(llvm::ConstantInt::get(llvm::cast<llvm::IntegerType>(tag->getType()), i), arm);
             builder_.SetInsertPoint(arm);
             auto* left_payload = builder_.CreateStructGEP(type, left, 1);
             auto* right_payload = builder_.CreateStructGEP(type, right, 1);
@@ -1074,7 +1105,8 @@ private:
                     llvm::Type* et = llvm_type(expr.type);
                     auto* slot = create_entry_alloca(et, "enum_val");
                     builder_.CreateStore(llvm::Constant::getNullValue(et), slot);
-                    builder_.CreateStore(llvm::ConstantInt::get(i32_ty(), e.tag),
+                    auto* tag_type = llvm::cast<llvm::IntegerType>(llvm::cast<llvm::StructType>(et)->getElementType(0));
+                    builder_.CreateStore(llvm::ConstantInt::get(tag_type, e.tag),
                                          builder_.CreateStructGEP(et, slot, 0));
                     if (!e.payload.empty()) {
                         llvm::Value* payload_ptr = builder_.CreateStructGEP(et, slot, 1);
@@ -1125,6 +1157,8 @@ private:
                     auto* call = builder_.CreateCall(signature, callee, args);
                     return signature->getReturnType()->isVoidTy() ? nullptr : call;
                 } else if constexpr (std::is_same_v<T, ir::IrCall>) {
+                    if (e.callee == "__keel_likely" || e.callee == "__keel_unlikely")
+                        return emit_expr(*e.args.front());
                     const auto target = runtime_symbol(e.callee);
                     llvm::Function* callee = fn_map_[target];
                     if (!callee) return nullptr;
@@ -1142,6 +1176,7 @@ private:
                         args.push_back(av);
                     }
                     llvm::CallInst* ci = builder_.CreateCall(callee, args);
+                    if (e.must_tail) ci->setTailCallKind(llvm::CallInst::TCK_MustTail);
                     if (arena_ffi_name(target) && ci->getType()->isPointerTy() && expr.type == tp_.i64_type()) {
                         return builder_.CreatePtrToInt(ci, i64_ty());
                     }
@@ -1151,7 +1186,7 @@ private:
                         sema::SemTypeId inner = std::get<sema::HeapRefSem>(tp_.get(e.base->type).kind).inner;
                         llvm::Value* heap_ptr = emit_expr(*e.base);
                         llvm::Value* gep = builder_.CreateStructGEP(llvm_type(inner), heap_ptr, e.field_index, e.field);
-                        return builder_.CreateLoad(llvm_type(expr.type), gep);
+                        return builder_.CreateAlignedLoad(llvm_type(expr.type), gep, llvm::Align(1));
                     }
                     llvm::Value* bv = emit_expr(*e.base);
                     return builder_.CreateExtractValue(bv, {e.field_index}, e.field);
@@ -1175,8 +1210,8 @@ private:
                             }
                         }
                         llvm::Value* fv = emit_expr(*f.second);
-                        builder_.CreateStore(coerce_value(fv, f.second->type, fty),
-                                             builder_.CreateStructGEP(st, slot, fidx));
+                        if (fv) builder_.CreateAlignedStore(coerce_value(fv, f.second->type, fty),
+                            builder_.CreateStructGEP(st, slot, fidx), llvm::Align(1));
                     }
                     return builder_.CreateLoad(st, slot);
                 } else if constexpr (std::is_same_v<T, ir::IrWrap>) {
@@ -1320,7 +1355,7 @@ private:
                     auto* then_bb = llvm::BasicBlock::Create(ctx_, "ifx.then", cur_llvm_fn_);
                     auto* else_bb = llvm::BasicBlock::Create(ctx_, "ifx.else", cur_llvm_fn_);
                     auto* end_bb = llvm::BasicBlock::Create(ctx_, "ifx.end", cur_llvm_fn_);
-                    builder_.CreateCondBr(cond, then_bb, else_bb);
+                    branch(*e.cond, cond, then_bb, else_bb);
 
                     builder_.SetInsertPoint(then_bb);
                     push_scope();
@@ -1389,7 +1424,7 @@ private:
                             case ir::IrMatchArm::PatKind::EnumVariant: {
                                 llvm::Value* tag = builder_.CreateExtractValue(scr_val, 0);
                                 matched = builder_.CreateICmpEQ(
-                                    tag, llvm::ConstantInt::get(i32_ty(), static_cast<uint32_t>(arm.int_val)));
+                                    tag, llvm::ConstantInt::get(tag->getType(), static_cast<uint64_t>(arm.int_val)));
                                 break;
                             }
                             case ir::IrMatchArm::PatKind::ErrorUnionVariant: {
@@ -1401,7 +1436,7 @@ private:
                                     llvm_type(arm.enum_type), payload_ptr, llvm::Align(1));
                                 llvm::Value* etag = builder_.CreateExtractValue(inner_enum, 0);
                                 llvm::Value* t_ok = builder_.CreateICmpEQ(
-                                    etag, llvm::ConstantInt::get(i32_ty(), static_cast<uint32_t>(arm.int_val)));
+                                    etag, llvm::ConstantInt::get(etag->getType(), static_cast<uint64_t>(arm.int_val)));
                                 matched = builder_.CreateAnd(m_ok, t_ok);
                                 break;
                             }
@@ -2017,6 +2052,7 @@ public:
 
         std::vector<FunctionBody> bodies;
         std::vector<size_t> vtables;
+        std::vector<size_t> attributes;
         for (size_t i = 1; i < lines_.size(); ++i) {
             auto line = line_at(i);
             const auto key = line.word();
@@ -2030,6 +2066,8 @@ public:
                 }
             } else if (!legacy_ && (key == "STRUCT" || key == "STRUCT_C" || key == "ENUM" || key == "TRAIT")) {
                 define_type(key, line);
+            } else if (!legacy_ && key == "ATTR") {
+                attributes.push_back(i);
             } else if (!legacy_ && key == "VTABLE") {
                 vtables.push_back(i);
             } else if (!legacy_ && key == "CTX_KEY") {
@@ -2040,6 +2078,11 @@ public:
                 line.fail("unexpected KIR directive " + key);
             }
         }
+        for (auto index : attributes) {
+            auto line = line_at(index);
+            line.word();
+            apply_attribute(line);
+        }
         validate_aggregate_layouts();
         for (const auto i : vtables) {
             auto line = line_at(i);
@@ -2049,6 +2092,8 @@ public:
         for (const auto& body : bodies) {
             auto& fn = mod_.functions[body.function];
             return_type_ = fn.ret_type;
+            parameter_types_.clear();
+            for (const auto& param : fn.params) parameter_types_.push_back(param.type);
             assignments_.clear();
             Scope scope;
             for (auto& param : fn.params) {
@@ -2071,6 +2116,7 @@ private:
     std::unordered_map<uint64_t, Type> context_types_;
     bool legacy_ = false;
     Type return_type_ = sema::kInvalidType;
+    std::vector<Type> parameter_types_;
     size_t next_binding_ = 0;
     std::vector<std::string> assignments_;
 
@@ -2319,6 +2365,61 @@ private:
             });
             std::get<sema::StructTypeSem>(tp_.get(structs_.at(name)).kind).fields = std::move(fields);
         }
+    }
+
+    void apply_attribute(KirLine& line) {
+        const auto subject = line.word();
+        const auto name = line.word();
+        const auto attribute = line.word();
+        if (subject == "fn") {
+            const auto found = std::ranges::find(mod_.functions, name, &ir::IrFunction::name);
+            if (found == mod_.functions.end()) line.fail("unknown function " + name);
+            auto& fn = *found;
+            using Inline = ir::IrFunction::Inline;
+            if (attribute == "inlinehint" || attribute == "alwaysinline" || attribute == "noinline") {
+                if (fn.inline_mode != Inline::Default) line.fail("conflicting inline attributes");
+                fn.inline_mode = attribute == "inlinehint" ? Inline::Hint :
+                    attribute == "alwaysinline" ? Inline::Always : Inline::Never;
+            } else if (attribute == "hot" || attribute == "cold") {
+                if (fn.hot || fn.cold) line.fail("conflicting temperature attributes");
+                fn.hot = attribute == "hot";
+                fn.cold = !fn.hot;
+            } else if (attribute == "export") {
+                auto symbol = line.quoted();
+                if (symbol.empty() || symbol == "main" || symbol.starts_with("keel_fn_") || fn.is_extern ||
+                    !fn.export_symbol.empty() || std::ranges::any_of(mod_.functions, [&](const auto& other) {
+                        return other.export_symbol == symbol || (other.is_extern && other.name == symbol);
+                    })) line.fail("invalid or duplicate export symbol");
+                fn.export_symbol = std::move(symbol);
+            } else line.fail("unknown function attribute " + attribute);
+        } else if (subject == "struct" || subject == "enum") {
+            const auto type = subject == "struct" ? lookup(structs_, name, line, "struct") :
+                lookup(enums_, name, line, "enum");
+            if (attribute == "align") {
+                auto alignment = unsigned_int(line, line.word());
+                if (!std::has_single_bit(alignment) || alignment > 4096) line.fail("invalid alignment");
+                if (auto* st = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind)) st->alignment = alignment;
+                else std::get<sema::EnumTypeSem>(tp_.get(type).kind).alignment = alignment;
+            } else if (attribute == "repr") {
+                const auto mode = line.word();
+                if (auto* st = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind)) {
+                    if (mode != "c" && mode != "packed" && mode != "transparent") line.fail("invalid representation");
+                    st->is_repr_c = mode == "c";
+                    st->packed = mode == "packed";
+                    st->transparent = mode == "transparent";
+                } else {
+                    auto& en = std::get<sema::EnumTypeSem>(tp_.get(type).kind);
+                    en.explicit_repr = true;
+                    if (mode == "u8") en.tag_width = 8;
+                    else if (mode == "u16") en.tag_width = 16;
+                    else if (mode == "u64") en.tag_width = 64;
+                    else if (mode != "u32" && mode != "i32" && mode != "c") line.fail("invalid enum representation");
+                    if (en.tag_width < 64 && en.variants.size() > (uint64_t{1} << en.tag_width))
+                        line.fail("enum discriminant does not fit");
+                }
+            } else line.fail("unknown type attribute " + attribute);
+        } else line.fail("unknown attribute target " + subject);
+        line.end();
     }
 
     void validate_layout(Type id, std::vector<bool>& active, std::vector<bool>& done) const {
@@ -2779,6 +2880,11 @@ private:
         if (head == "var") return variable(line, scope);
         if (head == "un") return unary(line, scope);
         if (head == "bin") return binary(line, scope);
+        if (!legacy_ && (head == "likely" || head == "unlikely")) {
+            std::vector<ir::IrExprPtr> args;
+            args.push_back(condition(line, scope));
+            return expr(tp_.bool_type(), ir::IrCall{"__keel_" + head, std::move(args)});
+        }
         if (head == "call") {
             auto name = line.word();
             auto args = arguments(line, scope);
@@ -3401,6 +3507,16 @@ private:
             append(body, ir::IrAssign{TokenKind::Eq, std::move(place), std::move(value)});
         } else if (key == "EXPR" || key == "expr") {
             append(body, ir::IrExprStmt{parse_expr(line, scope)});
+        } else if (!legacy_ && (key == "MUST_TAIL_CALL" || key == "must_tail_call")) {
+            if (scope.in_defer || !scope.cleanups.empty()) line.fail("musttail cannot bypass pending cleanup");
+            auto value = parse_expr(line, scope);
+            auto* call = std::get_if<ir::IrCall>(&value->kind);
+            if (!call) line.fail("expected a direct musttail call");
+            const auto& signature = lookup(functions_, call->callee, line, "function");
+            if (signature.ret != return_type_ || signature.params != parameter_types_)
+                line.fail("incompatible musttail ABI");
+            call->must_tail = true;
+            append(body, ir::IrReturn{std::move(value)});
         } else if (key == "RET" || key == "ret") {
             if (scope.in_defer) line.fail("RET cannot exit a DEFER block");
             ir::IrExprPtr value;

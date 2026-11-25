@@ -1,6 +1,7 @@
 #pragma once
 
 #include "keel/frontend/ast.hpp"
+#include "keel/frontend/literals.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -97,6 +98,23 @@ inline std::string_view representation(const AstContext& ast, const std::vector<
     if (!repr) return {};
     if (repr->arguments.empty() && repr->args.size() == 1) return repr->args.front();
     return annotation_word(annotation_argument(ast, *repr));
+}
+
+inline uint32_t explicit_alignment(const AstContext& ast, const std::vector<Annotation>& annotations) {
+    if (const auto* align = find_annotation(annotations, "align")) {
+        if (const auto* value = annotation_argument(ast, *align)) {
+            if (const auto* n = std::get_if<IntExpr>(&value->kind))
+                return static_cast<uint32_t>(parse_integer_magnitude(n->text).magnitude);
+        }
+    }
+    return 0;
+}
+
+inline std::string export_name(const AstContext& ast, const FnDecl& fn) {
+    if (const auto* annotation = find_annotation(fn.annotations, "export")) {
+        return std::string(annotation_string(annotation_argument(ast, *annotation, "symbol")).value_or(fn.name));
+    }
+    return {};
 }
 
 }  // namespace keel::sema

@@ -34,6 +34,9 @@ struct StructTypeSem {
     bool is_repr_c = false;
     std::string generic_name;
     std::vector<SemTypeId> type_arguments;
+    uint32_t alignment = 0;
+    bool packed = false;
+    bool transparent = false;
 };
 
 struct HeapRefSem {
@@ -52,6 +55,9 @@ struct EnumTypeSem {
     bool is_unique = false;
     std::string generic_name;
     std::vector<SemTypeId> type_arguments;
+    uint32_t alignment = 0;
+    unsigned tag_width = 32;
+    bool explicit_repr = false;
 };
 
 struct ErrorUnionTypeSem {

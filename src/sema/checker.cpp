@@ -1,4 +1,5 @@
 #include "keel/sema/checker.hpp"
+#include "keel/sema/annotation.hpp"
 #include "keel/frontend/literals.hpp"
 #include "ownership.hpp"
 #include "impl_pattern.hpp"
@@ -128,6 +129,50 @@ void Checker::record_call_target(ExprId id, std::string target) {
     }
 }
 
+namespace {
+
+void set_layout(const AstContext& ast, const std::vector<Annotation>& annotations, StructTypeSem& type) {
+    const auto repr = representation(ast, annotations);
+    type.is_repr_c = repr == "c";
+    type.packed = repr == "packed";
+    type.transparent = repr == "transparent";
+    type.alignment = explicit_alignment(ast, annotations);
+}
+
+void set_layout(const AstContext& ast, const std::vector<Annotation>& annotations, EnumTypeSem& type) {
+    const auto repr = representation(ast, annotations);
+    type.explicit_repr = !repr.empty();
+    if (repr == "u8") type.tag_width = 8;
+    if (repr == "u16") type.tag_width = 16;
+    if (repr == "u64") type.tag_width = 64;
+    type.alignment = explicit_alignment(ast, annotations);
+}
+
+bool zero_sized(const TypePool& types, SemTypeId id, std::unordered_set<SemTypeId>& visiting) {
+    if (id == types.void_type()) return true;
+    if (id >= types.size() || !visiting.insert(id).second) return false;
+    const auto* st = std::get_if<StructTypeSem>(&types.get(id).kind);
+    const bool result = st && std::ranges::all_of(st->fields, [&](const auto& field) {
+        return zero_sized(types, field.type, visiting);
+    });
+    visiting.erase(id);
+    return result;
+}
+
+bool transparent_layout(const TypePool& types, const StructTypeSem& type) {
+    std::unordered_set<SemTypeId> visiting;
+    return std::ranges::count_if(type.fields, [&](const auto& field) {
+        return !zero_sized(types, field.type, visiting);
+    }) == 1;
+}
+
+bool c_scalar(const TypePool& types, SemTypeId id) {
+    return types.is_int_type(id) || types.is_float_type(id) || id == types.char_type() ||
+        id == types.bool_type() || id == types.void_type();
+}
+
+}  // namespace
+
 SemTypeId Checker::instantiate_struct(const StructDecl* decl, const std::vector<SemTypeId>& targs, Span span) {
     if (targs.size() != decl->type_params.size()) {
         diag_.error("E0202", span,
@@ -153,6 +198,7 @@ SemTypeId Checker::instantiate_struct(const StructDecl* decl, const std::vector<
     if (is_unique && is_view) diag_.error("E0213", span, "a struct cannot be both `@unique` and `@view`");
     SemTypeId tid = res_.types.add(SemType{StructTypeSem{
         mangled, is_unique, is_view, {}, struct_owners_.at(decl->name), annotated("repr"), decl->name, targs}});
+    set_layout(ast_, decl->annotations, std::get<StructTypeSem>(res_.types.get(tid).kind));
     mono_struct_cache_[mangled] = tid;
     mono_struct_origin_[mangled] = {decl->name, targs};
     res_.symbols.define_type(mangled, tid);
@@ -166,7 +212,10 @@ SemTypeId Checker::instantiate_struct(const StructDecl* decl, const std::vector<
     for (const auto& f : decl->fields) {
         fields.push_back(StructFieldSem{f.name, resolve_type(f.type), f.is_pub});
     }
-    std::get<StructTypeSem>(res_.types.get(tid).kind).fields = std::move(fields);
+    auto& layout = std::get<StructTypeSem>(res_.types.get(tid).kind);
+    layout.fields = std::move(fields);
+    if (layout.transparent && !res_.types.is_symbolic(tid) && !transparent_layout(res_.types, layout))
+        diag_.error("E0815", span, "transparent struct must have exactly one non-zero-sized field");
     if (!is_view && res_.types.contains_view(tid)) {
         diag_.error("E0712", span, "a non-`@view` struct cannot store an `@view` field");
     }
@@ -201,6 +250,7 @@ SemTypeId Checker::instantiate_enum(const EnumDecl& decl, const std::vector<SemT
     en.generic_name = decl.name;
     en.defining_pkg = enum_owners_.at(&decl);
     en.type_arguments = args;
+    set_layout(ast_, decl.annotations, en);
     en.is_unique = std::ranges::any_of(decl.annotations, [](const auto& a) { return a.name == "unique"; });
     for (const auto& variant : decl.variants) en.variants.push_back({variant.name, {}});
     const auto type = res_.types.add(SemType{std::move(en)});
@@ -931,6 +981,7 @@ void Checker::collect_decls(const FileAst& file) {
             }
             SemTypeId tid = res_.types.add(SemType{StructTypeSem{
                 s->name, annotated("unique"), annotated("view"), {}, d.package_name, annotated("repr"), {}, {}}});
+            set_layout(ast_, s->annotations, std::get<StructTypeSem>(res_.types.get(tid).kind));
             res_.symbols.define_type(canonical_name(s->name), tid);
             if (!res_.symbols.lookup_type(s->name) || (d.package_name == "std.mem" && s->name == "ArenaMgr")) {
                 res_.symbols.define_type(s->name, tid);
@@ -948,6 +999,7 @@ void Checker::collect_decls(const FileAst& file) {
             EnumTypeSem es;
             es.name = e->name;
             es.defining_pkg = d.package_name;
+            set_layout(ast_, e->annotations, es);
             es.is_unique = std::ranges::any_of(e->annotations, [](const auto& a) { return a.name == "unique"; });
             for (const auto& v : e->variants) {
                 es.variants.push_back(EnumVariantSem{v.name, {}});
@@ -971,6 +1023,12 @@ void Checker::collect_decls(const FileAst& file) {
         }
     }
 
+    std::unordered_set<std::string> external_symbols;
+    for (auto id : file.decls) {
+        if (const auto* fn = std::get_if<FnDecl>(&ast_.decls.get(id.index).kind); fn && fn->is_extern)
+            external_symbols.insert(fn->name);
+    }
+
     // 2. Populate struct fields, enum payloads, type aliases, fn signatures, impl methods
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
@@ -990,6 +1048,10 @@ void Checker::collect_decls(const FileAst& file) {
         } else if (auto* ta = std::get_if<TypeAliasDecl>(&d.kind)) {
             (void)resolve_alias(ta->name, d.span);
         } else if (auto* fn = std::get_if<FnDecl>(&d.kind)) {
+            const auto exported = export_name(ast_, *fn);
+            if (!exported.empty() && (!fn->type_params.empty() || fn->is_extern || fn->is_comptime || fn->name == "main")) {
+                diag_.error("E0817", d.span, "export requires a concrete C ABI function definition");
+            }
             if (!fn->type_params.empty()) continue;
             FnSymbol sym;
             sym.name = fn->name;
@@ -1007,6 +1069,17 @@ void Checker::collect_decls(const FileAst& file) {
                 sym.param_types.push_back(resolve_type(p.type));
             }
             sym.ret_type = fn->ret_type.valid() ? resolve_type(fn->ret_type) : res_.types.void_type();
+            if (!exported.empty()) {
+                if (exported == "main" || exported.starts_with("keel_fn_") ||
+                    !external_symbols.insert(exported).second) {
+                    diag_.error("E0818", d.span, "duplicate exported symbol `" + exported + "`");
+                }
+                if (!c_scalar(res_.types, sym.ret_type) || std::ranges::any_of(sym.param_types, [&](auto type) {
+                        return type == res_.types.void_type() || !c_scalar(res_.types, type);
+                    })) {
+                    diag_.error("E0817", d.span, "export signature is incompatible with the C ABI");
+                }
+            }
             res_.symbols.define_fn(std::move(sym));
         }
     }
@@ -1030,6 +1103,9 @@ void Checker::collect_decls(const FileAst& file) {
         if (auto* e = std::get_if<EnumDecl>(&d.kind)) {
             if (!e->type_params.empty()) continue;
             const auto type = lookup_type(e->name).value();
+            const auto& layout = std::get<EnumTypeSem>(res_.types.get(type).kind);
+            if (layout.tag_width < 64 && layout.variants.size() > (uint64_t{1} << layout.tag_width))
+                diag_.error("E0815", d.span, "enum discriminant does not fit the declared width");
             if (res_.types.contains_view(type)) {
                 diag_.error("E0712", d.span, "an enum cannot store an `@view` payload");
             }
@@ -1038,6 +1114,8 @@ void Checker::collect_decls(const FileAst& file) {
             if (!s->type_params.empty()) continue;
             if (auto tid = lookup_type(s->name)) {
                 const auto& st = std::get<StructTypeSem>(res_.types.get(*tid).kind);
+                if (st.transparent && !transparent_layout(res_.types, st))
+                    diag_.error("E0815", d.span, "transparent struct must have exactly one non-zero-sized field");
                 if (!st.is_view && res_.types.contains_view(*tid)) {
                     diag_.error("E0712", d.span, "a non-`@view` struct cannot store an `@view` field");
                 }
@@ -1137,6 +1215,7 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     auto saved = std::tuple{current_fn_ret_, current_effects_, in_defer_, in_unsafe_, domain_entry_,
         ambient_manager_scope_, std::move(local_ref_scopes_), std::move(current_fn_name_),
         std::move(current_mono_fn_), std::move(current_pkg_)};
+    const auto saved_cleanups = std::exchange(pending_cleanups_, 0);
     current_fn_ret_ = sym ? sym->ret_type : res_.types.void_type();
     current_effects_ = effect_mask(fn.annotations);
     current_pkg_ = sym ? sym->defining_pkg : "";
@@ -1169,6 +1248,7 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
                         res_.types.to_string(body_t) + "`");
     }
     res_.symbols.pop_scope();
+    pending_cleanups_ = saved_cleanups;
     std::tie(current_fn_ret_, current_effects_, in_defer_, in_unsafe_, domain_entry_, ambient_manager_scope_,
         local_ref_scopes_, current_fn_name_, current_mono_fn_, current_pkg_) = std::move(saved);
 }
@@ -1251,6 +1331,18 @@ void Checker::check_stmt(StmtId id) {
             } else if constexpr (std::is_same_v<T, ReturnStmt>) {
                 SemTypeId val_t = s.value.valid() ? check_expr(s.value, current_fn_ret_)
                                                   : res_.types.void_type();
+                if (const auto* annotation = find_annotation(node.annotations, "must_tail")) {
+                    const auto target = res_.call_target(s.value, current_mono_fn_);
+                    const auto* callee = target.empty() ? nullptr : res_.symbols.lookup_fn(target);
+                    const auto* caller = res_.symbols.lookup_fn(current_mono_fn_.empty() ? current_fn_name_ : current_mono_fn_);
+                    const bool direct_call = s.value.valid() &&
+                        std::holds_alternative<CallExpr>(ast_.exprs.get(s.value.index).kind);
+                    if (!direct_call || !callee || !caller || callee->is_builtin || pending_cleanups_ || in_defer_ ||
+                        val_t != current_fn_ret_ || callee->param_types != caller->param_types) {
+                        diag_.error("E0819", annotation->span,
+                            "must_tail requires a direct return call with a matching ABI and no pending cleanups");
+                    }
+                }
                 check_ref_return(s.value, node.span);
                 if (!value_compatible(current_fn_ret_, val_t, node.span)) {
                     diag_.error("E0202", node.span,
@@ -1262,6 +1354,7 @@ void Checker::check_stmt(StmtId id) {
                 in_defer_ = true;
                 (void)check_expr(s.expr);
                 in_defer_ = prev_defer;
+                ++pending_cleanups_;
             } else if constexpr (std::is_same_v<T, WhileStmt>) {
                 SemTypeId cond_t = check_expr(s.cond, res_.types.bool_type());
                 if (!res_.types.compatible(cond_t, res_.types.bool_type())) {
@@ -1905,7 +1998,12 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 inherit_ref_scope(id, e.handler);
                 res_.symbols.pop_scope();
                 return rt.ok;
+            } else if constexpr (std::is_same_v<T, BranchHintExpr>) {
+                if (check_expr(e.condition, res_.types.bool_type()) != res_.types.bool_type())
+                    diag_.error("E0803", node.span, "branch hint requires a boolean condition");
+                return res_.types.bool_type();
             } else if constexpr (std::is_same_v<T, BlockExpr>) {
+                const auto cleanups = pending_cleanups_;
                 bool prev_unsafe = in_unsafe_;
                 if (e.is_unsafe) {
                     in_unsafe_ = true;
@@ -1917,6 +2015,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 inherit_ref_scope(id, e.tail);
                 res_.symbols.pop_scope();
                 in_unsafe_ = prev_unsafe;
+                pending_cleanups_ = cleanups;
                 return tail_t;
             } else if constexpr (std::is_same_v<T, IfExpr>) {
                 SemTypeId ct = check_expr(e.cond, res_.types.bool_type());
@@ -2005,7 +2104,9 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     slots.push_back(slot);
                 }
                 res_.with_slots[id.index] = std::move(slots);
+                ++pending_cleanups_;
                 const auto body = check_expr(e.body, expected);
+                --pending_cleanups_;
                 inherit_ref_scope(id, e.body);
                 ambient_manager_scope_ = ambient_before;
                 return body;

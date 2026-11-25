@@ -758,7 +758,7 @@ ExprId Parser::parse_block() {
 }
 
 StmtId Parser::parse_stmt() {
-    if (at(TokenKind::At)) {
+    if (at(TokenKind::At) && text_of(peek(1)) != "likely" && text_of(peek(1)) != "unlikely") {
         auto annotations = parse_annotations();
         auto stmt = parse_stmt();
         if (stmt.valid()) ctx_.stmts.get(stmt.index).annotations = std::move(annotations);
@@ -1021,6 +1021,18 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
         case TokenKind::IntLit: {
             auto t = advance();
             return ctx_.add_expr(ExprNode{t.span(), IntExpr{std::string(text_of(t))}});
+        }
+        case TokenKind::At: {
+            advance();
+            const auto name = text_of(cur());
+            expect(TokenKind::Ident, "branch hint name");
+            if (name != "likely" && name != "unlikely") {
+                diag_.error("E0801", {start, cur().offset - start}, "invalid annotation on expression");
+            }
+            expect(TokenKind::LParen, "`(`");
+            const auto condition = parse_expr(0, true);
+            expect(TokenKind::RParen, "`)`");
+            return ctx_.add_expr({{start, cur().offset - start}, BranchHintExpr{condition, name == "likely"}});
         }
         case TokenKind::KwComptime: {
             advance();
