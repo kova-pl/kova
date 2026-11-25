@@ -16,6 +16,7 @@ struct Options {
     bool emit_llvm = false;
     bool fmt_check = false;
     bool emit_bmeta = false;
+    std::string emit_mgr_graph;  // "", "json", "mermaid", "dot"
     bool eject_build = false;
     bool release_opt = false;
     std::string init_mode = "bin";

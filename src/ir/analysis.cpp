@@ -20,6 +20,18 @@ std::string MgrGraph::to_json() const {
     return ss.str();
 }
 
+
+std::string MgrGraph::to_dot() const {
+    std::ostringstream ss;
+    ss << "digraph mgr_graph {\n";
+    for (const auto& e : edges) {
+        ss << "  \"" << e.holder_role << "\" -> \"" << e.target_role
+           << "\" [label=\"" << e.fn_name << "." << e.field_name << "\"];\n";
+    }
+    ss << "}\n";
+    return ss.str();
+}
+
 std::string MgrGraph::to_mermaid() const {
     std::ostringstream ss;
     ss << "graph TD\n";
@@ -69,6 +81,16 @@ TirAnalysisResult TirAnalyzer::analyze(const IrModule& mod, const MgrPolicy& pol
     TirAnalysisResult res;
 
     for (const auto& fn : mod.functions) {
+        TirCfgFunc cfg;
+        cfg.fn_name = fn.name;
+        TirCfgBlock entry{0, "entry", {}, {}};
+        TirValueId next_val = 0;
+        for (const auto& st : fn.body) {
+            (void)st;
+            entry.ops.push_back(next_val++);
+        }
+        cfg.blocks.push_back(std::move(entry));
+        res.cfgs.push_back(std::move(cfg));
         // 1. Last-Use Analysis (variables read exactly once in function body)
         std::unordered_map<std::string, int> read_counts;
         // 2. Provenance tracking: var_name -> manager role ("Global", "Request", or local arena var name)

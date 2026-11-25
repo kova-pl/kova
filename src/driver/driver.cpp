@@ -8,6 +8,7 @@
 #include "keel/frontend/formatter.hpp"
 #include <fstream>
 #include <sstream>
+#include "keel/ir/analysis.hpp"
 #include "keel/ir/lower.hpp"
 #include "keel/sema/bmeta.hpp"
 #include "keel/sema/checker.hpp"
@@ -70,6 +71,10 @@ int run_cli(int argc, char** argv) {
             opts.fmt_check = true;
         } else if (arg == "--emit-bmeta") {
             opts.emit_bmeta = true;
+        } else if (arg == "--emit-mgr-graph") {
+            opts.emit_mgr_graph = "mermaid";
+        } else if (arg.starts_with("--emit-mgr-graph=")) {
+            opts.emit_mgr_graph = std::string(arg.substr(17));
         } else if (arg == "--eject-build") {
             opts.eject_build = true;
         } else if (arg == "--release") {
@@ -189,6 +194,22 @@ int execute(const Options& opts) {
 
     if (opts.dump_ir) {
         ir::dump_ir(ir_mod, std::cout);
+    }
+
+    // 3.5 TIR Static Analysis Gate (Last-Use, CFG, local sub_mgr escape E0240, mgr-graph)
+    {
+        ir::TirAnalyzer tir_analyzer(diag);
+        auto tir_res = tir_analyzer.analyze(ir_mod);
+        if (!opts.emit_mgr_graph.empty()) {
+            if (opts.emit_mgr_graph == "json") std::cout << tir_res.mgr_graph.to_json();
+            else if (opts.emit_mgr_graph == "dot") std::cout << tir_res.mgr_graph.to_dot();
+            else std::cout << tir_res.mgr_graph.to_mermaid();
+        }
+        if (diag.has_errors()) {
+            if (opts.json_diag) diag.emit_json(primary_src, std::cout);
+            else diag.emit_human(primary_src, std::cerr);
+            return 1;
+        }
     }
 
     // 4. Static LLVM 23 + Embedded LLD 23 Backend

@@ -23,6 +23,7 @@ struct MgrGraph {
 
     [[nodiscard]] std::string to_json() const;
     [[nodiscard]] std::string to_mermaid() const;
+    [[nodiscard]] std::string to_dot() const;
 };
 
 struct MgrPolicy {
@@ -30,7 +31,23 @@ struct MgrPolicy {
     std::vector<std::string> lifetime_order;
 };
 
+using TirBlockId = uint32_t;
+using TirValueId = uint32_t;
+
+struct TirCfgBlock {
+    TirBlockId id = 0;
+    std::string label;
+    std::vector<TirValueId> ops;
+    std::vector<TirBlockId> succs;
+};
+
+struct TirCfgFunc {
+    std::string fn_name;
+    std::vector<TirCfgBlock> blocks;
+};
+
 struct TirAnalysisResult {
+    std::vector<TirCfgFunc> cfgs;
     std::unordered_set<std::string> last_use_vars;
     MgrGraph mgr_graph;
 };
