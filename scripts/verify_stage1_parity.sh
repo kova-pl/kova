@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue6|issue7|issue37|issue38] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue41] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38)
+        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue41)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -357,6 +357,19 @@ verify_issue38() {
     verify check "$fixtures/core_i38_neg_cmd_program.keel" 1 E0836
 }
 
+verify_issue41() {
+    verify run "$fixtures/core_i41_pos_patterns_guards.keel" 0
+    verify check "$fixtures/core_i41_neg_or_bindings.keel" 1 E0840
+    verify check "$fixtures/core_i41_neg_struct_field.keel" 1 E0841
+    verify check "$fixtures/core_i41_neg_slice_rest.keel" 1 E0842
+    verify check "$fixtures/core_i41_neg_byte_width.keel" 1 E0843
+    verify check "$fixtures/core_i41_neg_byte_subject.keel" 1 E0843
+    verify check "$fixtures/core_i41_neg_guard_move.keel" 1 E0845
+    verify check "$fixtures/core_i41_neg_guard_mutation.keel" 1 E0845
+    verify check "$fixtures/core_i41_neg_guard_exhaustiveness.keel" 1 E0846
+    verify check "$fixtures/core_i41_neg_unreachable_arm.keel" 1 E0847
+}
+
 verify_runtime() {
     local module runtime="$root_dir/tests/fixtures/runtime_vthread"
     for module in task sync io fs mem; do
@@ -377,6 +390,7 @@ verify_core() {
     verify_issue7
     verify_issue37
     verify_issue38
+    verify_issue41
     verify_runtime
 }
 
@@ -393,6 +407,7 @@ case "$gate" in
     issue7) verify_issue7 ;;
     issue37) verify_issue37 ;;
     issue38) verify_issue38 ;;
+    issue41) verify_issue41 ;;
     stage1-core) verify_core ;;
 esac
 if [[ $gate != step12 && $gate != all ]]; then
