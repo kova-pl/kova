@@ -15,7 +15,21 @@
 #include "keel/runtime/rt_coro.h"
 #include <vector>
 
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#if !defined(_WIN32)
+#include <csignal>
+#endif
+
+extern "C" {
+int64_t keel_run_cmd(const char* cmd);
+int64_t keel_remove_file(const char* path);
+const char* keel_path_dirname(const char* path);
+const char* keel_path_join(const char* a, const char* b);
+const char* keel_env_get(const char* name);
+}
 
 namespace {
 
@@ -593,6 +607,65 @@ static void test_rt_multithreaded_atomic_and_mutex() {
     check(guarded_sum == 4000, "4-thread Mutex guarded_sum == 4000");
 }
 
+static void test_stage1_cli_helpers() {
+    const auto check_allocated_path = [](const char* path, const char* expected, const char* message) {
+        check(path && std::strcmp(path, expected) == 0, message);
+        std::free(const_cast<char*>(path));
+    };
+    check_allocated_path(keel_path_dirname("file.kir"), ".", "dirname of a basename");
+    check_allocated_path(keel_path_dirname(""), ".", "dirname of an empty path");
+    check_allocated_path(keel_path_dirname("a/b/file.kir"), "a/b", "dirname with forward slashes");
+    check_allocated_path(keel_path_dirname("a\\b\\file.kir"), "a\\b", "dirname with backslashes");
+    check_allocated_path(keel_path_dirname("a/b///"), "a", "dirname ignores trailing separators");
+    check_allocated_path(keel_path_dirname("/file.kir"), "/", "dirname preserves POSIX root");
+    check_allocated_path(keel_path_dirname("C:\\file.kir"), "C:\\", "dirname preserves drive root");
+
+    check_allocated_path(keel_path_join("a", "b"), "a/b", "join relative paths");
+    check_allocated_path(keel_path_join("a///", "b"), "a/b", "join removes duplicate separators");
+    check_allocated_path(keel_path_join("a\\", "b"), "a/b", "join uses forward slash after a backslash");
+    check_allocated_path(keel_path_join("", "b"), "b", "join with empty base");
+    check_allocated_path(keel_path_join("a", ""), "a", "join with empty suffix");
+    check_allocated_path(keel_path_join("/", "b"), "/b", "join preserves POSIX root");
+    check_allocated_path(keel_path_join("C:\\", "b"), "C:/b", "join preserves drive root");
+    check_allocated_path(keel_path_join("a", "/b"), "/b", "absolute suffix replaces base");
+    check_allocated_path(keel_path_join("a", "C:\\b"), "C:\\b", "absolute drive suffix replaces base");
+    check_allocated_path(keel_path_join("a", "\\\\server\\share"), "\\\\server\\share",
+                         "absolute UNC suffix replaces base");
+
+#if defined(_WIN32)
+    check(keel_run_cmd("exit /b 0") == 0, "run command reports success");
+    check(keel_run_cmd("exit /b 7") == 7, "run command reports nonzero exit");
+#else
+    check(keel_run_cmd("exit 0") == 0, "run command reports success");
+    check(keel_run_cmd("exit 7") == 7, "run command decodes nonzero exit");
+    check(keel_run_cmd("kill -TERM $$") == 128 + SIGTERM, "run command decodes signal termination");
+#endif
+
+    const std::string file = ".keel_runtime_remove_file_test";
+    {
+        std::ofstream stream(file);
+        stream << "keel";
+        check(stream.good(), "create a file for remove_file");
+    }
+    check(keel_remove_file(file.c_str()) == 0 && !std::filesystem::exists(file), "remove an existing file");
+    check(keel_remove_file(file.c_str()) == -1, "removing a missing file reports failure");
+
+    const char* name = "KEEL_WAVE1_TEST_ENV";
+#if defined(_WIN32)
+    check(_putenv_s(name, "stage1-value") == 0, "set runtime test environment value");
+#else
+    check(setenv(name, "stage1-value", 1) == 0, "set runtime test environment value");
+#endif
+    check(std::strcmp(keel_env_get(name), "stage1-value") == 0, "read environment value");
+#if defined(_WIN32)
+    check(_putenv_s(name, "") == 0, "unset runtime test environment value");
+#else
+    check(unsetenv(name) == 0, "unset runtime test environment value");
+#endif
+    check(std::strcmp(keel_env_get(name), "") == 0, "missing environment value is empty");
+    check(std::strcmp(keel_env_get(nullptr), "") == 0, "null environment name is empty");
+}
+
 int main() {
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();
@@ -609,6 +682,7 @@ int main() {
     test_rt_io_epoll_transfer_and_connpool();
     test_rt_std_fs_path_mem_embed_sim_mount();
     test_rt_multithreaded_atomic_and_mutex();
+    test_stage1_cli_helpers();
     if (g_failed == 0) {
         std::cout << "All keel runtime tests passed!\n";
         return 0;

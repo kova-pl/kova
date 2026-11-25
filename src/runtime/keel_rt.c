@@ -7,6 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#endif
 
 static keel_domain_t g_default_domain;
 static bool g_default_domain_booted = false;
@@ -224,4 +227,74 @@ int64_t keel_write_file(const char* path, const char* content) {
     size_t w = fwrite(content, 1, len, f);
     fclose(f);
     return w == len ? 0 : -1;
+}
+
+/* Stage-1 CLI helpers. Path results are owned by the caller. */
+int64_t keel_run_cmd(const char* cmd) {
+    if (!cmd) return -1;
+    const int rc = system(cmd);
+#if defined(_WIN32)
+    return rc;
+#else
+    if (rc == -1) return -1;
+    if (WIFEXITED(rc)) return WEXITSTATUS(rc);
+    if (WIFSIGNALED(rc)) return 128 + WTERMSIG(rc);
+    return -1;
+#endif
+}
+
+int64_t keel_remove_file(const char* path) {
+    return path && remove(path) == 0 ? 0 : -1;
+}
+
+static bool keel_path_is_separator(char c) {
+    return c == '/' || c == '\\';
+}
+
+static size_t keel_path_root_length(const char* path, size_t length) {
+    if (length == 0) return 0;
+    if (keel_path_is_separator(path[0])) return 1;
+    const bool drive = (path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z');
+    return length >= 3 && drive && path[1] == ':' && keel_path_is_separator(path[2]) ? 3 : 0;
+}
+
+static char* keel_path_copy(const char* path, size_t length) {
+    char* copy = (char*)malloc(length + 1);
+    if (!copy) return NULL;
+    memcpy(copy, path, length);
+    copy[length] = '\0';
+    return copy;
+}
+
+const char* keel_path_dirname(const char* path) {
+    if (!path) return keel_path_copy(".", 1);
+    size_t end = strlen(path);
+    const size_t root = keel_path_root_length(path, end);
+    while (end > root && keel_path_is_separator(path[end - 1])) --end;
+    while (end > root && !keel_path_is_separator(path[end - 1])) --end;
+    while (end > root && keel_path_is_separator(path[end - 1])) --end;
+    return end == 0 ? keel_path_copy(".", 1) : keel_path_copy(path, end);
+}
+
+const char* keel_path_join(const char* a, const char* b) {
+    if (!a) a = "";
+    if (!b) b = "";
+    size_t left = strlen(a);
+    const size_t right = strlen(b);
+    if (left == 0 || keel_path_root_length(b, right) != 0) return keel_path_copy(b, right);
+    if (right == 0) return keel_path_copy(a, left);
+    while (left > 0 && keel_path_is_separator(a[left - 1])) --left;
+    if (left > SIZE_MAX - right || left + right > SIZE_MAX - 2) return NULL;
+
+    char* path = (char*)malloc(left + right + 2);
+    if (!path) return NULL;
+    memcpy(path, a, left);
+    path[left] = '/';
+    memcpy(path + left + 1, b, right + 1);
+    return path;
+}
+
+const char* keel_env_get(const char* name) {
+    const char* value = name ? getenv(name) : NULL;
+    return value ? value : "";
 }
