@@ -28,6 +28,8 @@ std::string_view token_kind_name(TokenKind kind) noexcept {
         case TokenKind::KwType: return "type";
         case TokenKind::KwComptime: return "comptime";
         case TokenKind::KwLet: return "let";
+        case TokenKind::KwConst: return "const";
+        case TokenKind::KwRef: return "ref";
         case TokenKind::KwMut: return "mut";
         case TokenKind::KwMove: return "move";
         case TokenKind::KwNew: return "new";
@@ -121,6 +123,8 @@ TokenKind lookup_keyword(std::string_view ident) noexcept {
         {"type", TokenKind::KwType},
         {"comptime", TokenKind::KwComptime},
         {"let", TokenKind::KwLet},
+        {"const", TokenKind::KwConst},
+        {"ref", TokenKind::KwRef},
         {"mut", TokenKind::KwMut},
         {"move", TokenKind::KwMove},
         {"new", TokenKind::KwNew},

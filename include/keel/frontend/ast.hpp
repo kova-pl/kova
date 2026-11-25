@@ -54,7 +54,28 @@ struct SliceType {
 struct DynType {
     TypeId trait_type{};
 };
+struct RefType {
+    TypeId inner{};
+};
+
+enum Effect : uint8_t {
+    NoSuspend = 0x01,
+    NoAlloc = 0x02,
+    Pure = 0x04,
+};
+
+inline uint8_t effect_mask(const std::vector<Annotation>& annotations) {
+    uint8_t mask = 0;
+    for (const auto& annotation : annotations) {
+        if (annotation.name == "no_suspend") mask |= NoSuspend;
+        if (annotation.name == "no_alloc") mask |= NoAlloc;
+        if (annotation.name == "pure") mask |= Pure;
+    }
+    return mask;
+}
+
 struct FnType {
+    uint8_t effects = 0;
     std::vector<TypeId> params;
     TypeId ret{};
 };
@@ -66,7 +87,7 @@ struct ErrorType {};
 
 struct TypeNode {
     Span span{};
-    std::variant<NamedType, SliceType, DynType, FnType, UnionType, VoidType, ErrorType> kind;
+    std::variant<NamedType, SliceType, DynType, RefType, FnType, UnionType, VoidType, ErrorType> kind;
 };
 
 // ---------------- Match Patterns ----------------
@@ -99,6 +120,10 @@ struct IdentExpr {
 struct UnaryExpr {
     TokenKind op = TokenKind::Invalid;
     ExprId operand{};
+};
+struct NewExpr {
+    ExprId operand{};
+    ExprId manager{};
 };
 struct BinaryExpr {
     TokenKind op = TokenKind::Invalid;
@@ -185,7 +210,7 @@ struct ExprNode {
     Span span{};
     std::variant<
         IntExpr, FloatExpr, StringExpr, CharExpr, BoolExpr, VoidExpr, ContextExpr,
-        IdentExpr, UnaryExpr, BinaryExpr, CastExpr, CallExpr, IndexExpr, FieldExpr,
+        IdentExpr, UnaryExpr, NewExpr, BinaryExpr, CastExpr, CallExpr, IndexExpr, FieldExpr,
         StructLitExpr, ArrayLitExpr, ClosureExpr, CatchExpr, BlockExpr, IfExpr, IfLetExpr,
         MatchExpr, WithExpr, ErrorExpr>
         kind;
@@ -294,6 +319,11 @@ struct ImplDecl {
     std::vector<DeclId> methods;
 };
 
+struct GlobalDecl {
+    bool is_pub = false;
+    LetStmt binding;
+};
+
 struct TypeAliasDecl {
     bool is_pub = false;
     std::vector<Annotation> annotations;
@@ -311,7 +341,7 @@ struct TestDecl {
 
 struct DeclNode {
     Span span{};
-    std::variant<StructDecl, EnumDecl, FnDecl, TraitDecl, ImplDecl, TypeAliasDecl, TestDecl> kind;
+    std::variant<StructDecl, EnumDecl, FnDecl, TraitDecl, ImplDecl, TypeAliasDecl, TestDecl, GlobalDecl> kind;
     std::string doc_comment;
     std::string package_name;
 };

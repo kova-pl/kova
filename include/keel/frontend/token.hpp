@@ -32,6 +32,8 @@ enum class TokenKind : uint16_t {
     KwType,
     KwComptime,
     KwLet,
+    KwConst,
+    KwRef,
     KwMut,
     KwMove,
     KwNew,

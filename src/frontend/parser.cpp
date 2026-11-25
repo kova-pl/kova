@@ -72,6 +72,8 @@ void Parser::sync_to_decl_boundary() noexcept {
         switch (cur().kind) {
             case TokenKind::At:
             case TokenKind::KwPub:
+            case TokenKind::KwLet:
+            case TokenKind::KwConst:
             case TokenKind::KwStruct:
             case TokenKind::KwEnum:
             case TokenKind::KwTrait:
@@ -145,6 +147,13 @@ std::vector<Annotation> Parser::parse_annotations() {
             }
         }
         a.span = Span{start, cur().offset - start};
+        if (a.name == "value") {
+            diag_.error("E0700", a.span, "`@value` is retired; structs and enums are pure values by default");
+        } else if (a.name == "context_value") {
+            diag_.error("E0702", a.span, "`@context_value` is retired; declare a `Key[T]` instead");
+        } else if (a.name == "may_suspend") {
+            diag_.error("E0725", a.span, "`@may_suspend` is retired; ordinary functions are suspendable by default. Use `@no_suspend` to forbid suspension");
+        }
         out.push_back(std::move(a));
         skip_semis();
     }
@@ -256,6 +265,10 @@ DeclId Parser::parse_decl() {
     const uint32_t start = cur().offset;
     auto annos = parse_annotations();
     const bool is_pub = match(TokenKind::KwPub);
+    if (is_pub && at(TokenKind::At)) {
+        auto trailing_annos = parse_annotations();
+        for (auto& annotation : trailing_annos) annos.push_back(std::move(annotation));
+    }
     const bool is_comptime = match(TokenKind::KwComptime);
     if (match(TokenKind::KwExtern)) {
         std::string abi = "c";
@@ -280,6 +293,13 @@ DeclId Parser::parse_decl() {
 
     DeclId res{};
     switch (cur().kind) {
+        case TokenKind::KwLet:
+        case TokenKind::KwConst: {
+            auto binding = parse_let_stmt();
+            res = ctx_.add_decl(DeclNode{Span{start, cur().offset - start},
+                GlobalDecl{is_pub, std::move(std::get<LetStmt>(ctx_.stmts.get(binding.index).kind))}});
+            break;
+        }
         case TokenKind::KwStruct: res = parse_struct(is_pub, std::move(annos), start); break;
         case TokenKind::KwEnum: res = parse_enum(is_pub, std::move(annos), start); break;
         case TokenKind::KwTrait: res = parse_trait(is_pub, std::move(annos), start); break;
@@ -500,12 +520,7 @@ DeclId Parser::parse_fn(bool is_pub, bool is_comptime, std::vector<Annotation> a
         expect(TokenKind::RParen, "`)`");
     }
 
-    if (match(TokenKind::Arrow)) {
-        f.ret_type = parse_type();
-    } else if (at(TokenKind::Ident) || at(TokenKind::KwVoid) || at(TokenKind::LBracket) ||
-               at(TokenKind::KwDyn) || at(TokenKind::KwFn)) {
-        f.ret_type = parse_type();
-    }
+    f.ret_type = parse_return_type();
     if (allow_body && at(TokenKind::LBrace)) {
         f.body = parse_block();
     } else {
@@ -566,6 +581,23 @@ TypeId Parser::parse_type() {
     return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, std::move(u)});
 }
 
+TypeId Parser::parse_return_type() {
+    if (match(TokenKind::Arrow)) return parse_type();
+    switch (cur().kind) {
+        case TokenKind::Ident:
+        case TokenKind::KwVoid:
+        case TokenKind::LBracket:
+        case TokenKind::KwDyn:
+        case TokenKind::KwRef:
+        case TokenKind::KwFn:
+        case TokenKind::At:
+            diag_.error("E0701", cur().span(), "insert `->` before the explicit return type");
+            return parse_type();
+        default:
+            return {};
+    }
+}
+
 TypeId Parser::parse_primary_type() {
     const uint32_t start = cur().offset;
     if (match(TokenKind::KwVoid)) {
@@ -577,12 +609,18 @@ TypeId Parser::parse_primary_type() {
         TypeId elem = parse_primary_type();
         return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, SliceType{is_mut, elem}});
     }
+    if (match(TokenKind::KwRef)) {
+        TypeId inner = parse_primary_type();
+        return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, RefType{inner}});
+    }
     if (match(TokenKind::KwDyn)) {
         TypeId inner = parse_primary_type();
         return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, DynType{inner}});
     }
+    auto annotations = parse_annotations();
     if (match(TokenKind::KwFn)) {
         FnType fn;
+        fn.effects = effect_mask(annotations);
         if (expect(TokenKind::LParen, "`(`")) {
             while (!at_end() && !at(TokenKind::RParen)) {
                 match(TokenKind::KwMut);
@@ -593,10 +631,11 @@ TypeId Parser::parse_primary_type() {
             }
             expect(TokenKind::RParen, "`)`");
         }
-        if (match(TokenKind::Arrow)) {
-            fn.ret = parse_type();
-        }
+        fn.ret = parse_return_type();
         return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, std::move(fn)});
+    }
+    if (!annotations.empty()) {
+        diag_.error("E0120", cur().span(), "expected `fn` after function type annotations");
     }
     if (at(TokenKind::Ident)) {
         NamedType nt;
@@ -927,11 +966,23 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
         case TokenKind::Bang:
         case TokenKind::Tilde:
         case TokenKind::KwTry:
-        case TokenKind::KwMove:
-        case TokenKind::KwNew: {
+        case TokenKind::KwMove: {
             const TokenKind op = advance().kind;
             ExprId operand = parse_expr(130, allow_struct_lit);
             return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, UnaryExpr{op, operand}});
+        }
+        case TokenKind::KwNew: {
+            advance();
+            ExprId manager;
+            if (match(TokenKind::LParen)) {
+                manager = parse_expr(0, true);
+                expect(TokenKind::RParen, "`)`");
+            }
+            ExprId operand = parse_prefix(true);
+            if (!std::holds_alternative<StructLitExpr>(ctx_.exprs.get(operand.index).kind)) {
+                diag_.error("E0142", ctx_.exprs.get(operand.index).span, "expected a struct literal after `new`");
+            }
+            return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, NewExpr{operand, manager}});
         }
         case TokenKind::LParen: {
             advance();
@@ -1225,10 +1276,16 @@ std::string fmt_type(const AstContext& ctx, TypeId id) {
                 return s;
             } else if constexpr (std::is_same_v<T, SliceType>) {
                 return (v.is_mut ? "[]mut " : "[]") + fmt_type(ctx, v.elem);
+            } else if constexpr (std::is_same_v<T, RefType>) {
+                return "ref " + fmt_type(ctx, v.inner);
             } else if constexpr (std::is_same_v<T, DynType>) {
                 return "dyn " + fmt_type(ctx, v.trait_type);
             } else if constexpr (std::is_same_v<T, FnType>) {
-                std::string s = "fn(";
+                std::string s;
+                if (v.effects & Pure) s += "@pure ";
+                if (v.effects & NoAlloc) s += "@no_alloc ";
+                if (v.effects & NoSuspend) s += "@no_suspend ";
+                s += "fn(";
                 for (size_t i = 0; i < v.params.size(); ++i) {
                     if (i > 0) s += ", ";
                     s += fmt_type(ctx, v.params[i]);
@@ -1332,6 +1389,12 @@ void dump_expr(const AstContext& ctx, ExprId id, std::ostream& out, int depth) {
                 out << "(context)\n";
             } else if constexpr (std::is_same_v<T, IdentExpr>) {
                 out << "(ident " << join_path(v.path) << ")\n";
+            } else if constexpr (std::is_same_v<T, NewExpr>) {
+                out << "(new\n";
+                dump_expr(ctx, v.manager, out, depth + 1);
+                dump_expr(ctx, v.operand, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
                 out << "(unary " << token_kind_name(v.op) << "\n";
                 dump_expr(ctx, v.operand, out, depth + 1);
@@ -1428,6 +1491,11 @@ void dump_decl(const AstContext& ctx, DeclId id, std::ostream& out, int depth) {
             } else if constexpr (std::is_same_v<T, FnDecl>) {
                 out << "(fn " << v.name << " -> " << fmt_type(ctx, v.ret_type) << "\n";
                 if (v.body.valid()) dump_expr(ctx, v.body, out, depth + 1);
+                indent(out, depth);
+                out << ")\n";
+            } else if constexpr (std::is_same_v<T, GlobalDecl>) {
+                out << "(global " << v.binding.name << " : " << fmt_type(ctx, v.binding.type) << "\n";
+                dump_expr(ctx, v.binding.init, out, depth + 1);
                 indent(out, depth);
                 out << ")\n";
             } else if constexpr (std::is_same_v<T, TypeAliasDecl>) {

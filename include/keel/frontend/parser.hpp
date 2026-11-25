@@ -51,6 +51,7 @@ private:
 
     // Types
     TypeId parse_type();
+    TypeId parse_return_type();
     TypeId parse_primary_type();
     std::vector<TypeId> parse_type_arg_list();
 

@@ -701,10 +701,10 @@ void Checker::check_stmt(StmtId id) {
                 SemTypeId rhs_t = check_expr(s.value, lhs_t);
                 if (std::holds_alternative<FieldExpr>(ast_.exprs.get(s.target.index).kind)) {
                     const auto& rv = ast_.exprs.get(s.value.index);
-                    if (auto* u = std::get_if<UnaryExpr>(&rv.kind); u && u->op == TokenKind::KwNew) {
+                    if (auto* u = std::get_if<NewExpr>(&rv.kind); u && !u->manager.valid()) {
                         res_.new_placements[s.value.index] = NewPlacement::DirectTarget;
                     } else if (auto* c = std::get_if<CallExpr>(&rv.kind); c && c->args.size() == 1) {
-                        if (auto* u2 = std::get_if<UnaryExpr>(&ast_.exprs.get(c->args[0].index).kind); u2 && u2->op == TokenKind::KwNew) {
+                        if (auto* u2 = std::get_if<NewExpr>(&ast_.exprs.get(c->args[0].index).kind); u2 && !u2->manager.valid()) {
                             res_.new_placements[c->args[0].index] = NewPlacement::DirectTarget;
                         }
                     }
@@ -802,8 +802,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     return res_.types.error_type();
                 }
                 return res_.types.unknown_type();
-            } else if constexpr (std::is_same_v<T, UnaryExpr>) {
-                if (e.op == TokenKind::KwNew) {
+            } else if constexpr (std::is_same_v<T, NewExpr>) {
                     if (in_no_alloc_fn_) {
                         diag_.error("E0219", node.span, "`@no_alloc` function cannot allocate with `new`");
                     }
@@ -822,7 +821,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     }
                     res_.new_placements[id.index] = NewPlacement::ContextMem;
                     return res_.types.make_heap_ref(inner);
-                }
+            } else if constexpr (std::is_same_v<T, UnaryExpr>) {
                 if (e.op == TokenKind::KwMove) {
                     SemTypeId op_t = check_expr(e.operand, expected);
                     if (auto* id_e = std::get_if<IdentExpr>(&ast_.exprs.get(e.operand.index).kind)) {

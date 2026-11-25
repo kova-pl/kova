@@ -91,10 +91,10 @@ std::string normalize_code_segment(std::string_view seg) {
             continue;
         }
 
-        // Normalize `=>` fat arrow spacing
-        if (c == '=' && i + 1 < seg.size() && seg[i + 1] == '>') {
+        if ((c == '=' || c == '-') && i + 1 < seg.size() && seg[i + 1] == '>') {
             push_space();
-            out += "=>";
+            out.push_back(c);
+            out.push_back('>');
             ++i;
             if (i + 1 < seg.size() && seg[i + 1] != ' ') {
                 out.push_back(' ');

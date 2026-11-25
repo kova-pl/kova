@@ -328,10 +328,9 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrWrap{IrWrap::Kind::None, nullptr}});
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, IrVar{name}});
+            } else if constexpr (std::is_same_v<T, NewExpr>) {
+                return std::make_unique<IrExpr>(IrExpr{ty, IrNew{lower_expr(e.operand)}});
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
-                if (e.op == TokenKind::KwNew) {
-                    return std::make_unique<IrExpr>(IrExpr{ty, IrNew{lower_expr(e.operand)}});
-                }
                 if (e.op == TokenKind::KwMove) {
                     return lower_expr(e.operand);
                 }

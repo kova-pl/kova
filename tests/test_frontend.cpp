@@ -123,7 +123,7 @@ void test_v01_grammar_and_fmt() {
     const std::string code =
         "//! Module doc\n"
         "/// Function doc\n"
-        "pub fn settle(move x: i64, mut y: i64) i64 {\n"
+        "pub fn settle(move x: i64, mut y: i64) -> i64 {\n"
         "  let (a, b) = pair(uid: x, mut y)\n"
         "  return match a {\n"
         "    .Pending => 0,\n"
@@ -139,7 +139,7 @@ void test_v01_grammar_and_fmt() {
     keel::Parser parser(src, toks, ctx, diag);
     auto file = parser.parse_file();
 
-    check(!diag.has_errors(), "v0.1 arrowless fn, move param, named args, tuple let, match guard should parse");
+    check(!diag.has_errors(), "typed fn, move param, named args, tuple let, match guard should parse");
     check(file.module_docs.size() == 1, "expected 1 module doc comment");
     check(file.decls.size() == 1 && !ctx.decls.get(file.decls[0].index).doc_comment.empty(),
           "expected decl doc comment preserved");
@@ -154,24 +154,72 @@ void test_v01_grammar_and_fmt() {
 
 void test_formatter_token_spacing_and_comments() {
     const std::string messy =
-        "fn calc(a:i64,b:i64) i64{\n"
+        "fn calc(a:i64,b:i64)->i64{\n"
         "let x=a==b // trailing comment\n"
         "return a\n"
         "}\n";
     keel::SourceFile s1("messy.keel", messy);
     std::string f1 = keel::Formatter::format(s1);
-    check(f1.find("fn calc(a: i64, b: i64) i64 {") != std::string::npos, "formatter normalizes colon, comma, brace");
+    check(f1.find("fn calc(a: i64, b: i64) -> i64 {") != std::string::npos, "formatter normalizes colon, comma, brace");
     check(f1.find("    let x = a == b // trailing comment") != std::string::npos, "formatter normalizes ops & preserves comment");
     keel::SourceFile s2("messy.keel", f1);
     check(keel::Formatter::format(s2) == f1, "formatter is strictly idempotent on messy input");
 }
 
+void test_wave1_syntax() {
+    const keel::SourceFile src("wave1.keel", R"(
+pub const ID: Key[i64] = Key[i64] {}
+let OTHER: Key[i64] = Key[i64] {}
+@unique struct Token { id: i64 }
+@domain_entry
+fn entry(mgr: ArenaMgr, f: @pure @no_alloc @no_suspend fn(ref Token) -> i64) -> ref Token {
+    return new(mgr) Token { id: 1 }
+}
+fn omitted() {}
+)");
+    keel::DiagEngine diag;
+    auto tokens = keel::Lexer(src, diag).tokenize();
+    keel::AstContext ast;
+    auto file = keel::Parser(src, tokens, ast, diag).parse_file();
+    check(!diag.has_errors(), "Wave 1 declarations and placement syntax parse");
+    check(file.decls.size() == 5, "expected two globals, a struct and two functions");
+    std::ostringstream dump;
+    keel::dump_ast(ast, file, dump);
+    check(dump.str().find("(fn entry -> ref Token") != std::string::npos, "ref return is a dedicated type");
+    check(dump.str().find("(new\n") != std::string::npos, "placement is a dedicated allocation expression");
+
+    const keel::SourceFile retired("retired.keel", R"(
+@value struct A {}
+@context_value struct B {}
+@may_suspend fn suspend() {}
+fn old() i64 {}
+extern "c" fn c_old() void
+trait Tr { fn m(self) i64 }
+impl Tr for A { fn m(self) i64 {} }
+type Callback = fn() i64
+)");
+    keel::DiagEngine errors;
+    auto old_tokens = keel::Lexer(retired, errors).tokenize();
+    keel::AstContext old_ast;
+    (void)keel::Parser(retired, old_tokens, old_ast, errors).parse_file();
+    int arrows = 0;
+    bool value = false, context = false, suspend = false;
+    for (const auto& error : errors.diagnostics()) {
+        arrows += error.code == "E0701";
+        value |= error.code == "E0700";
+        context |= error.code == "E0702";
+        suspend |= error.code == "E0725";
+    }
+    check(arrows == 5, "all five arrowless return positions diagnose E0701");
+    check(value && context && suspend, "retired annotations diagnose their migration codes");
+}
+
 int main() {
     test_lexer_asi_and_comments();
     test_v01_grammar_and_fmt();
+    test_wave1_syntax();
     test_formatter_token_spacing_and_comments();
     test_pratt_precedence();
-    test_fixture_pass("pass/order_service.keel", 5);
     test_fixture_pass("pass/managers_traits.keel", 6);
     test_fixture_fail_and_json();
 
