@@ -618,6 +618,10 @@ fn parse_field(st: CompilerState, base: String) -> String {
 }
 
 fn parse_index(st: CompilerState, base: String) -> String {
+    return parse_index_place(st, base, 0)
+}
+
+fn parse_index_place(st: CompilerState, base: String, places: i64) -> String {
     let pos: i64 = cur_pos(st)
     let base_ty: i64 = get_last_ty(st)
     advance(st)
@@ -627,10 +631,20 @@ fn parse_index(st: CompilerState, base: String) -> String {
     let _close: bool = expect_kind(st, 93, "`]` after slice index")
     let _index: bool = require_type(st, pos, 0, get_last_ty(st), "slice index")
     if aggregate_kind(st, base_ty) == 20 {
-        emit_operand_preludes(st, pair, -1)
         let values: i64 = ivec_get(pair, 0)
         set_last_ty(st, type_component(st, base_ty, 0))
+        if places != 0 {
+            emit_statements(st, svec_get(ivec_get(pair, 1), 1))
+            return save_fixed_array_place(st, pos, places, base_ty, base, svec_get(values, 1))
+        }
+        emit_operand_preludes(st, pair, -1)
         return fixed_array_index(st, pos, base_ty, svec_get(values, 0), svec_get(values, 1))
+    }
+    if places != 0 && aggregate_kind(st, base_ty) == 18 {
+        emit_statements(st, svec_get(ivec_get(pair, 1), 1))
+        let index: String = temporary_value(st, 0, svec_get(ivec_get(pair, 0), 1))
+        set_last_ty(st, type_component(st, base_ty, 0))
+        return slice_expression(st, base_ty, "SLICE_BYTE", " " ++ base ++ " " ++ index)
     }
     let args: String = emit_arguments(st, pair)
     if aggregate_kind(st, base_ty) != 18 && base_ty != 1 {
@@ -2146,6 +2160,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let mut writable: bool = id >= 0 && var_mutable(st, id)
     let mut through_heap: bool = false
     let mut indexed: bool = false
+    let mut array_places: i64 = 0
     while true {
         let base_ty: i64 = get_last_ty(st)
         if consume_kind(st, 46) {
@@ -2153,12 +2168,12 @@ fn parse_assignment(st: CompilerState, op: i64) {
             place = parse_field(st, place)
         } else if peek_kind(st) == 91 {
             indexed = true
-            through_heap = false
-            if aggregate_kind(st, base_ty) != 20 { writable = slice_is_mutable(st, base_ty) }
-            place = parse_index(st, place)
-            if aggregate_kind(st, base_ty) == 20 && str_starts_with(place, "(call ") {
-                report_error_at(st, pos, "E0202", "fixed array assignment requires a constant index")
+            if aggregate_kind(st, base_ty) != 20 {
+                through_heap = false
+                writable = slice_is_mutable(st, base_ty)
             }
+            if array_places == 0 { array_places = svec_new() }
+            place = parse_index_place(st, place, array_places)
         } else { break }
     }
     if through_heap {
@@ -2192,9 +2207,11 @@ fn parse_assignment(st: CompilerState, op: i64) {
     }
     if op != 61 {
         emit_stmt(st, "UPDATE", "update", " " ++ token_text(st, op_pos) ++ " " ++ place ++ " " ++ value)
+        write_fixed_array_places(st, array_places)
         return
     }
     emit_stmt(st, "SET", "set", " " ++ place ++ " " ++ value)
+    write_fixed_array_places(st, array_places)
     if !indexed && id >= 0 && writable && !through_heap {
         let depth: i64 = placement_depth(st, get_last_ty(st), rhs)
         if depth > ivec_get(st.var_managers, id) {
