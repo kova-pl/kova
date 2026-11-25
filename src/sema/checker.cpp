@@ -1312,7 +1312,14 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 SemTypeId scr_t = check_expr(e.scrutinee);
                 SemTypeId arm_t = expected != kInvalidType ? expected : res_.types.void_type();
                 bool first_arm = true;
+                bool covers_wildcard = false;
+                bool covers_bool[2] = {};
+                std::unordered_set<std::string> covered_variants;
                 for (const auto& arm : e.arms) {
+                    if (!arm.guard.valid()) {
+                        if (std::holds_alternative<WildcardPat>(arm.pat.kind)) covers_wildcard = true;
+                        if (auto* bp = std::get_if<BoolPat>(&arm.pat.kind)) covers_bool[bp->value] = true;
+                    }
                     res_.symbols.push_scope();
                     if (auto* vp = std::get_if<VariantPat>(&arm.pat.kind)) {
                         if (vp->variant == "Some" && res_.types.is_option(scr_t) && !vp->bindings.empty()) {
@@ -1352,6 +1359,10 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             if (auto* en = std::get_if<EnumTypeSem>(&res_.types.get(enum_tid).kind)) {
                                 for (const auto& v : en->variants) {
                                     if (v.name == vp->variant) {
+                                        if (enum_tid == scr_t && !arm.guard.valid() &&
+                                            (vp->enum_name.empty() || vp->enum_name == en->name)) {
+                                            covered_variants.insert(v.name);
+                                        }
                                         if (vp->bindings.size() != v.payload_types.size()) {
                                             diag_.error("E0202", arm.pat.span,
                                                         "enum variant `" + en->name + "." + v.name +
@@ -1372,6 +1383,21 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     SemTypeId bt = check_expr(arm.body, first_arm ? expected : arm_t);
                     if (first_arm) { arm_t = bt; first_arm = false; }
                     res_.symbols.pop_scope();
+                }
+                if (!covers_wildcard && scr_t < res_.types.size()) {
+                    if (auto* en = std::get_if<EnumTypeSem>(&res_.types.get(scr_t).kind)) {
+                        for (const auto& v : en->variants) {
+                            if (!covered_variants.contains(v.name)) {
+                                diag_.error("E0202", node.span,
+                                            "non-exhaustive match: missing `" + en->name + "." + v.name + "`");
+                                break;
+                            }
+                        }
+                    } else if (scr_t == res_.types.bool_type() && (!covers_bool[false] || !covers_bool[true])) {
+                        diag_.error("E0202", node.span, "non-exhaustive match: cover both `true` and `false` or add `_`");
+                    } else if (res_.types.is_int(scr_t)) {
+                        diag_.error("E0202", node.span, "non-exhaustive integer match: add a `_` arm");
+                    }
                 }
                 return arm_t;
             } else {
