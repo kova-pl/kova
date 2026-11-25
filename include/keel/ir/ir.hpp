@@ -50,6 +50,16 @@ struct IrStructLit {
     std::vector<std::pair<std::string, IrExprPtr>> fields;
     IrExprPtr spread_base;  // optional `..base`
 };
+struct IrSliceLit { std::vector<IrExprPtr> elements; };
+struct IrSliceLen { IrExprPtr base; };
+struct IrSliceByte { IrExprPtr base; IrExprPtr index; };
+struct IrSliceSub { IrExprPtr base; IrExprPtr start; IrExprPtr end; };
+struct IrTemplate {
+    std::vector<std::string> parts;
+    std::vector<IrExprPtr> values;
+    std::vector<std::string> specs;
+    bool log = false;
+};
 struct IrNew {
     IrExprPtr init;
     IrExprPtr manager;  // absent for the current context manager
@@ -125,7 +135,7 @@ struct IrExpr {
     std::variant<
         IrIntLit, IrFloatLit, IrStringLit, IrBoolLit, IrVoidLit, IrSizeOf,
         IrVar, IrEnumLit, IrWidenError, IrUnary, IrBinary, IrIntOp, IrCast, IrCall, IrFnAddr, IrIndirectCall, IrField,
-        IrStructLit, IrNew, IrWrap, IrTry, IrOrelse, IrCatch, IrIfExpr, IrMatch, IrContextGet, IrWithExpr, IrMakeDyn, IrDynCall>
+        IrStructLit, IrSliceLit, IrSliceLen, IrSliceByte, IrSliceSub, IrTemplate, IrNew, IrWrap, IrTry, IrOrelse, IrCatch, IrIfExpr, IrMatch, IrContextGet, IrWithExpr, IrMakeDyn, IrDynCall>
         kind;
 };
 

@@ -39,6 +39,8 @@ struct StructTypeSem {
     bool transparent = false;
 };
 
+struct SliceTypeSem { SemTypeId element; bool is_mut = false; };
+
 struct HeapRefSem {
     SemTypeId inner = kInvalidType;
 };
@@ -98,7 +100,7 @@ struct FnTypeSem {
 struct TypeVariableSem { size_t ordinal = 0; };
 
 struct SemType {
-    std::variant<PrimType, StructTypeSem, HeapRefSem, EnumTypeSem, ErrorUnionTypeSem, OptionTypeSem, KeyTypeSem, ResultTypeSem, DynTraitSem, FnTypeSem, TypeVariableSem> kind;
+    std::variant<PrimType, StructTypeSem, SliceTypeSem, HeapRefSem, EnumTypeSem, ErrorUnionTypeSem, OptionTypeSem, KeyTypeSem, ResultTypeSem, DynTraitSem, FnTypeSem, TypeVariableSem> kind;
 };
 
 class TypePool {
@@ -283,6 +285,7 @@ public:
             else if constexpr (std::is_same_v<T, StructTypeSem> || std::is_same_v<T, EnumTypeSem>) {
                 return std::ranges::any_of(type.type_arguments, [&](auto argument) { return is_symbolic(argument); });
             } else if constexpr (std::is_same_v<T, HeapRefSem> || std::is_same_v<T, OptionTypeSem>) return is_symbolic(type.inner);
+            else if constexpr (std::is_same_v<T, SliceTypeSem>) return is_symbolic(type.element);
             else if constexpr (std::is_same_v<T, KeyTypeSem>) return is_symbolic(type.payload);
             else if constexpr (std::is_same_v<T, ResultTypeSem>) return is_symbolic(type.ok) || is_symbolic(type.err);
             return false;
@@ -423,9 +426,24 @@ public:
         return -1;
     }
 
+    [[nodiscard]] const SliceTypeSem* slice(SemTypeId id) const noexcept {
+        return id < types_.size() ? std::get_if<SliceTypeSem>(&types_[id].kind) : nullptr;
+    }
+
+    SemTypeId make_slice(SemTypeId element, bool is_mut = false) {
+        for (SemTypeId id = 0; id < types_.size(); ++id) {
+            if (const auto* existing = slice(id); existing && existing->element == element && existing->is_mut == is_mut) return id;
+        }
+        return add(SemType{SliceTypeSem{element, is_mut}});
+    }
+
     [[nodiscard]] bool compatible(SemTypeId expected, SemTypeId actual) const noexcept {
         if (expected == actual) return true;
         if (is_error(expected) || is_error(actual) || is_unknown(expected) || is_unknown(actual)) return true;
+        if (const auto* dest = slice(expected)) {
+            const auto* src = slice(actual);
+            return src && dest->element == src->element && (!dest->is_mut || src->is_mut);
+        }
         if (const auto* dest = function(expected)) {
             const auto* src = function(actual);
             return src && dest->params == src->params && dest->ret == src->ret &&
@@ -503,6 +521,8 @@ public:
                     }
                 } else if constexpr (std::is_same_v<T, StructTypeSem>) {
                     return v.name;
+                } else if constexpr (std::is_same_v<T, SliceTypeSem>) {
+                    return std::string(v.is_mut ? "MutSlice_" : "Slice_") + mangle(v.element);
                 } else if constexpr (std::is_same_v<T, HeapRefSem>) {
                     std::string s = "Ref_";
                     s += mangle(v.inner);
@@ -576,6 +596,8 @@ public:
                     return v.name;
                 } else if constexpr (std::is_same_v<T, HeapRefSem>) {
                     return "ref " + to_string(v.inner);
+                } else if constexpr (std::is_same_v<T, SliceTypeSem>) {
+                    return std::string(v.is_mut ? "[]mut " : "[]") + to_string(v.element);
                 } else if constexpr (std::is_same_v<T, EnumTypeSem>) {
                     return v.name;
                 } else if constexpr (std::is_same_v<T, ErrorUnionTypeSem>) {

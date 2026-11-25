@@ -1,4 +1,5 @@
 #include "keel/frontend/parser.hpp"
+#include "keel/frontend/literals.hpp"
 
 #include <sstream>
 
@@ -904,7 +905,7 @@ std::pair<uint8_t, uint8_t> Parser::infix_bp(TokenKind k) noexcept {
     }
 }
 
-bool Parser::looks_like_generic_args() const noexcept {
+bool Parser::looks_like_generic_args(bool allow_struct_lit) const noexcept {
     if (!at(TokenKind::LBracket)) return false;
     int depth = 0;
     size_t i = pos_;
@@ -916,10 +917,10 @@ bool Parser::looks_like_generic_args() const noexcept {
             --depth;
             if (depth == 0) {
                 const auto next_k = (i + 1 < tokens_.size()) ? tokens_[i + 1].kind : TokenKind::Eof;
-                return next_k == TokenKind::LParen || next_k == TokenKind::LBrace ||
+                return next_k == TokenKind::LParen || (allow_struct_lit && next_k == TokenKind::LBrace) ||
                        next_k == TokenKind::Dot;
             }
-        } else if (k == TokenKind::Semi || k == TokenKind::LBrace || k == TokenKind::RBrace ||
+        } else if (k == TokenKind::IntLit || k == TokenKind::Semi || k == TokenKind::LBrace || k == TokenKind::RBrace ||
                    k == TokenKind::Eof) {
             return false;
         }
@@ -944,7 +945,7 @@ ExprId Parser::parse_expr(uint8_t min_bp, bool allow_struct_lit) {
                     diag_.error("E0140", cur().span(), "expected field or method name after `.`");
                 }
                 std::vector<TypeId> targs;
-                if (looks_like_generic_args()) {
+                if (looks_like_generic_args(allow_struct_lit)) {
                     targs = parse_type_arg_list();
                 }
                 lhs = ctx_.add_expr(ExprNode{Span{start, cur().offset - start},
@@ -1034,6 +1035,7 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
             expect(TokenKind::RParen, "`)`");
             return ctx_.add_expr({{start, cur().offset - start}, BranchHintExpr{condition, name == "likely"}});
         }
+        case TokenKind::TemplateStart: return parse_template();
         case TokenKind::KwComptime: {
             advance();
             const auto operand = at(TokenKind::LBrace) ? parse_block() : parse_expr(130, allow_struct_lit);
@@ -1145,7 +1147,7 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
                 }
             }
             std::vector<TypeId> targs;
-            if (looks_like_generic_args()) {
+            if (looks_like_generic_args(allow_struct_lit)) {
                 targs = parse_type_arg_list();
             }
             if (allow_struct_lit && at(TokenKind::LBrace)) {
@@ -1189,6 +1191,42 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
                         "expected expression, found `" + std::string(token_kind_name(cur().kind)) + "`");
             return ctx_.add_expr(ExprNode{cur().span(), ErrorExpr{}});
     }
+}
+
+ExprId Parser::parse_template() {
+    const auto start = advance();
+    const auto tag = text_of(start);
+    TemplateExpr result{tag == "sql" ? TemplateTag::Sql : tag == "cmd" ? TemplateTag::Command :
+        tag == "log" ? TemplateTag::Log : TemplateTag::Format, {}, {}};
+    while (at(TokenKind::TemplatePart)) {
+        const auto raw = text_of(advance());
+        std::string decoded = decode_string_literal("\"" + std::string(raw) + "\"");
+        std::string literal;
+        for (size_t i = 0; i < decoded.size(); ++i) {
+            literal += decoded[i];
+            if ((decoded[i] == '{' || decoded[i] == '}') && i + 1 < decoded.size() &&
+                decoded[i + 1] == decoded[i]) ++i;
+        }
+        result.parts.push_back(std::move(literal));
+        if (!at(TokenKind::TemplateHole)) break;
+        const auto open = advance();
+        TemplateHole hole{{}, {}, open.span()};
+        const auto errors = diag_.error_count();
+        if (!at(TokenKind::TemplateClose) && !at(TokenKind::TemplateSpec) && !at_end())
+            hole.expr = parse_expr(0, true);
+        if (at(TokenKind::TemplateSpec)) hole.spec = text_of(advance());
+        if (!at(TokenKind::TemplateClose) || diag_.error_count() > errors) {
+            diag_.error("E0831", open.span(), "malformed template interpolation expression");
+            while (!at_end() && !at(TokenKind::TemplateClose) && !at(TokenKind::TemplateEnd)) advance();
+        }
+        if (at(TokenKind::TemplateClose)) {
+            hole.span.length = advance().span().end() - open.offset;
+        }
+        result.holes.push_back(std::move(hole));
+    }
+    const auto end = cur().span().end();
+    if (!match(TokenKind::TemplateEnd)) diag_.error("E0830", start.span(), "missing template delimiter");
+    return ctx_.add_expr({{start.offset, end - start.offset}, std::move(result)});
 }
 
 ExprId Parser::parse_if_expr() {

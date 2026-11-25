@@ -539,6 +539,60 @@ fn main() -> i64 {
     }
 }
 
+void test_stage0_template_execution() {
+    const TestSources sources("stage0_templates");
+    const auto path = sources.put("templates.keel", R"keel(
+fn once(x: i64) -> i64 {
+    print_i64(x)
+    return x
+}
+fn main() -> i64 {
+    let values = f"{{{once(1)}{once(2):X}}} {1.25:.1f} {-0.0} {"a\"b":?} {'界'}"
+    println(values)
+    let input = "a'; b"
+    let query = sql"SELECT x FROM t WHERE name = {input} AND id = {42}"
+    println(query.sql)
+    assert_eq(query.params.len, 2)
+    match query.params[0] {
+        SqlParam.Text(value) => { println(value) },
+        _ => { return 1 },
+    };
+    let cmdline = cmd"git -C {input} status"
+    println(cmdline.program)
+    assert_eq(cmdline.argv.len, 3)
+    println(cmdline.argv[1])
+    log"disabled={once(9)} {once(8)}"
+    return 0
+}
+)keel");
+    int rc = -1;
+    const auto output = compile_and_run_keel(path, "stage0_templates", rc);
+    check(rc == 0, "tagged template program exits successfully");
+    check(output.find("{12} 1.2 -0.0 \"a\\\"b\" 界") != std::string::npos,
+          "format specifiers, debug quotes, and escaped braces");
+    check(output.find("SELECT x FROM t WHERE name = $1 AND id = $2") != std::string::npos, "SQL uses placeholders");
+    check(output.find("a'; b\ngit\na'; b") != std::string::npos, "SQL parameter and command argv keep literal data");
+    check(output.find("disabled=") == std::string::npos && output.find('9') == std::string::npos &&
+        output.find('8') == std::string::npos, "disabled log evaluates zero holes");
+
+    for (const auto& [program, expected] : std::vector<std::pair<std::string, std::string>>{
+             {R"(struct Value {} fn f(v: Value) { let s = f"{v}" })", "E0833"},
+             {R"(@no_alloc fn f() { let s = f"text" })", "E0834"},
+             {R"(fn f() { let x = sql"SELECT 1 -- {42}" })", "E0835"},
+             {R"(fn f() { let x = sql" " })", "E0835"},
+             {R"(fn f() { let x = cmd"{42}" })", "E0836"},
+         }) {
+        const keel::SourceFile fixture("invalid_template.keel", program);
+        keel::DiagEngine errors;
+        keel::AstContext context;
+        auto lexed = keel::Lexer(fixture, errors).tokenize();
+        auto parsed = keel::Parser(fixture, lexed, context, errors).parse_file();
+        (void)keel::sema::Checker(context, errors).check(parsed);
+        check(std::ranges::any_of(errors.diagnostics(), [&](const auto& d) { return d.code == expected; }),
+              expected.c_str());
+    }
+}
+
 void test_wave1_trait_orphan_rule() {
     keel::AstContext ast;
     keel::DiagEngine diag;
@@ -2245,6 +2299,7 @@ int main() {
     test_wave1_trait_orphan_rule();
     test_issue7_comptime_and_annotations();
     test_annotation_codegen();
+    test_stage0_template_execution();
     test_issue8_tir_mgr_graph_and_policy();
     test_issue9_dual_track_and_type_metadata();
     test_issue21_step_dag_and_lazypath();

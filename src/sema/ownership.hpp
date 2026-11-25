@@ -369,6 +369,10 @@ private:
                 const auto field_use = sema_.types.contains_view(ty) ? Use::Copy : Use::Escape;
                 for (const auto& field : e.fields) expr(field.value, field_use);
                 if (use == Use::Discard) discarded(ty, node.span);
+            } else if constexpr (std::is_same_v<T, BranchHintExpr>) {
+                expr(e.condition, Use::Read);
+            } else if constexpr (std::is_same_v<T, TemplateExpr>) {
+                for (const auto& hole : e.holes) expr(hole.expr, Use::Read);
             } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
                 for (auto item : e.elems) expr(item, Use::Escape);
             } else if constexpr (std::is_same_v<T, CallExpr>) {

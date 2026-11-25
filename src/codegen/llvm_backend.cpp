@@ -4,6 +4,8 @@
 #include <fstream>
 #include <sstream>
 #include "keel/ir/analysis.hpp"
+#include "keel/ir/templates.hpp"
+#include "keel/frontend/literals.hpp"
 
 #include <llvm/ADT/APFloat.h>
 #include <llvm/IR/DIBuilder.h>
@@ -230,6 +232,8 @@ private:
                         case sema::PrimType::Kind::ArenaMgr: return ptr_ty();
                         default: return i64_ty();
                     }
+                } else if constexpr (std::is_same_v<T, sema::SliceTypeSem>) {
+                    return llvm::StructType::get(ctx_, {ptr_ty(), i64_ty()});
                 } else if constexpr (std::is_same_v<T, sema::HeapRefSem>) {
                     return ptr_ty();  // 8-byte managed heap reference
                 } else if constexpr (std::is_same_v<T, sema::StructTypeSem>) {
@@ -1061,6 +1065,8 @@ private:
         return v;
     }
 
+#include "llvm_templates.inc"
+
     llvm::Value* emit_expr(const ir::IrExpr& expr) {
         return std::visit(
             [&](const auto& e) -> llvm::Value* {
@@ -1088,6 +1094,29 @@ private:
                         return builder_.CreateLoad(llvm_type(found->second), found->first, e.name);
                     }
                     return llvm::Constant::getNullValue(llvm_type(expr.type));
+                } else if constexpr (std::is_same_v<T, ir::IrTemplate>) {
+                    return emit_template(e);
+                } else if constexpr (std::is_same_v<T, ir::IrSliceLit>) {
+                    return emit_slice(e, expr.type);
+                } else if constexpr (std::is_same_v<T, ir::IrSliceLen>) {
+                    return slice_value(emit_expr(*e.base), e.base->type).length;
+                } else if constexpr (std::is_same_v<T, ir::IrSliceByte>) {
+                    const auto slice = slice_value(emit_expr(*e.base), e.base->type);
+                    auto* index = emit_expr(*e.index);
+                    emit_trap_branch(builder_.CreateICmpUGE(index, slice.length), "slice index out of bounds");
+                    auto* element = slice_element(e.base->type);
+                    return builder_.CreateAlignedLoad(element,
+                        builder_.CreateInBoundsGEP(element, slice.data, index), llvm::Align(1));
+                } else if constexpr (std::is_same_v<T, ir::IrSliceSub>) {
+                    const auto slice = slice_value(emit_expr(*e.base), e.base->type);
+                    auto* start = emit_expr(*e.start);
+                    auto* end = emit_expr(*e.end);
+                    auto* outside = builder_.CreateICmpUGT(end, slice.length);
+                    auto* reversed = builder_.CreateICmpUGT(start, end);
+                    emit_trap_branch(builder_.CreateOr(outside, reversed), "slice range out of bounds");
+                    auto* length = builder_.CreateSub(end, start);
+                    return slice_pair(llvm_type(expr.type),
+                        builder_.CreateGEP(slice_element(e.base->type), slice.data, start), length);
                 } else if constexpr (std::is_same_v<T, ir::IrNew>) {
                     llvm::Value* manager = e.manager ? manager_handle(*e.manager)
                         : llvm::ConstantPointerNull::get(ptr_ty());
@@ -2038,6 +2067,12 @@ public:
         mod_.package_name = "stage1_kir";
         mod_.types = &tp_;
         register_runtime();
+        if (!legacy_) {
+            template_types_ = sema::register_template_types(tp_);
+            structs_.emplace("SqlQuery", template_types_.sql_query);
+            structs_.emplace("CmdSpec", template_types_.command);
+            enums_.emplace("SqlParam", template_types_.sql_param);
+        }
 
         // Register aggregate names before resolving any field or signature types.
         for (size_t i = 1; i < lines_.size(); ++i) {
@@ -2116,6 +2151,7 @@ private:
     std::unordered_map<uint64_t, Type> context_types_;
     bool legacy_ = false;
     Type return_type_ = sema::kInvalidType;
+    sema::TemplateTypes template_types_{};
     std::vector<Type> parameter_types_;
     size_t next_binding_ = 0;
     std::vector<std::string> assignments_;
@@ -2188,6 +2224,12 @@ private:
         if (name == "bool") return tp_.bool_type();
         if (name == "void") return tp_.void_type();
         if (name == "mem") return tp_.arena_mgr_type();
+        if (!legacy_ && (name == "slice" || name == "slice_mut")) {
+            line.expect(':');
+            const auto element = parse_ty(line);
+            require_value(element, line);
+            return tp_.make_slice(element, name == "slice_mut");
+        }
         if (name == "struct" || name == "enum" || name == "dyn") {
             line.expect(':');
             const auto target = line.word(":,");
@@ -2465,6 +2507,8 @@ private:
         add("print_f64", v, {tp_.f64_type()});
         add("print_bool", v, {tp_.bool_type()});
         add("assert_eq", v, {n, n});
+        functions_.emplace("__keel_likely", Signature{tp_.bool_type(), {tp_.bool_type()}, true});
+        functions_.emplace("__keel_unlikely", Signature{tp_.bool_type(), {tp_.bool_type()}, true});
         add("arena_create", m, {n});
         add("arena_destroy", v, {m});
         add("arena_used", n, {m});
@@ -2880,6 +2924,49 @@ private:
         if (head == "var") return variable(line, scope);
         if (head == "un") return unary(line, scope);
         if (head == "bin") return binary(line, scope);
+        if (!legacy_ && (head == "FMT_SPEC" || head == "fmt_spec" || head == "LOG_TEMPLATE" || head == "log_template")) {
+            const bool log = head == "LOG_TEMPLATE" || head == "log_template";
+            ir::IrTemplate format{{line.quoted()}, {}, {}, log};
+            while (line.peek() != ')') {
+                const auto spec = line.quoted();
+                auto value = parse_expr(line, scope);
+                if ((!spec.empty() && !valid_format_spec(spec)) || !sema::template_accepts(tp_, value->type, spec))
+                    line.fail("invalid format specification or value type");
+                format.specs.push_back(spec);
+                format.values.push_back(std::move(value));
+                format.parts.push_back(line.quoted());
+            }
+            return expr(log ? tp_.void_type() : tp_.string_type(), std::move(format));
+        }
+        if (!legacy_ && (head == "SQL_QUERY" || head == "sql_query" || head == "CMD_SPEC" || head == "cmd_spec")) {
+            const bool sql = head == "SQL_QUERY" || head == "sql_query";
+            auto text = line.quoted();
+            auto values = arguments(line, scope);
+            if (text.empty()) line.fail("expected a SQL template or command program");
+            for (const auto& value : values) {
+                if (sql ? !sema::template_accepts(tp_, value->type, "") : value->type != tp_.string_type())
+                    line.fail("invalid SQL parameter or command argument type");
+            }
+            if (sql) return ir::sql_query(tp_, template_types_, std::move(text), std::move(values));
+            return ir::command_spec(tp_, template_types_, std::move(text), std::move(values));
+        }
+        if (!legacy_ && (head == "SLICE_LEN" || head == "slice_len" || head == "SLICE_BYTE" ||
+                         head == "slice_byte" || head == "SLICE_SUB" || head == "slice_sub")) {
+            auto base = parse_expr(line, scope);
+            const auto* slice = tp_.slice(base->type);
+            if (!slice && base->type != tp_.string_type()) line.fail("expected a slice or String");
+            const auto element = slice ? slice->element : tp_.u8_type();
+            if (head == "SLICE_LEN" || head == "slice_len")
+                return expr(tp_.i64_type(), ir::IrSliceLen{std::move(base)});
+            auto index = parse_expr(line, scope);
+            check_type(tp_.i64_type(), index->type, line);
+            if (head == "SLICE_BYTE" || head == "slice_byte")
+                return expr(element, ir::IrSliceByte{std::move(base), std::move(index)});
+            auto limit = parse_expr(line, scope);
+            check_type(tp_.i64_type(), limit->type, line);
+            const auto result = tp_.make_slice(element);
+            return expr(result, ir::IrSliceSub{std::move(base), std::move(index), std::move(limit)});
+        }
         if (!legacy_ && (head == "likely" || head == "unlikely")) {
             std::vector<ir::IrExprPtr> args;
             args.push_back(condition(line, scope));

@@ -116,6 +116,17 @@ struct IntExpr { std::string text; };
 struct FloatExpr { std::string text; };
 struct StringExpr { std::string text; };
 struct CharExpr { std::string text; };
+enum class TemplateTag { Format, Sql, Command, Log };
+struct TemplateHole {
+    ExprId expr;
+    std::string spec;
+    Span span;
+};
+struct TemplateExpr {
+    TemplateTag tag;
+    std::vector<std::string> parts;
+    std::vector<TemplateHole> holes;
+};
 struct BoolExpr { bool value = false; };
 struct VoidExpr {};
 struct ContextExpr {};
@@ -223,7 +234,7 @@ struct ExprNode {
         IntExpr, FloatExpr, StringExpr, CharExpr, BoolExpr, VoidExpr, ContextExpr, InferredVariantExpr,
         IdentExpr, UnaryExpr, NewExpr, BinaryExpr, CastExpr, CallExpr, IndexExpr, FieldExpr,
         StructLitExpr, ArrayLitExpr, ClosureExpr, CatchExpr, BlockExpr, IfExpr, IfLetExpr,
-        MatchExpr, WithExpr, ComptimeExpr, ConstantExpr, BranchHintExpr, ErrorExpr>
+        MatchExpr, WithExpr, ComptimeExpr, ConstantExpr, BranchHintExpr, TemplateExpr, ErrorExpr>
         kind;
 };
 

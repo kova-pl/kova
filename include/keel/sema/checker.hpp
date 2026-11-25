@@ -4,6 +4,8 @@
 #include "keel/frontend/ast.hpp"
 #include "keel/sema/symbol.hpp"
 #include "keel/sema/type.hpp"
+#include "keel/sema/template_plan.hpp"
+#include "keel/sema/templates.hpp"
 
 #include <unordered_map>
 #include <unordered_set>
@@ -62,6 +64,8 @@ struct SemaResult {
     std::unordered_map<uint32_t, std::vector<WithSlot>> with_slots;
     std::unordered_map<std::string, SemTypeId> global_keys;
     std::unordered_map<uint32_t, ConstantValue> constant_uses;
+    std::unordered_map<uint32_t, TemplatePlan> template_plans;
+    TemplateTypes template_types{};
     std::unordered_map<uint32_t, SemTypeId> sizeof_types;
     std::unordered_map<std::string, std::vector<TraitMethodSig>> traits;
     std::vector<VtableInfo> vtables;
@@ -126,6 +130,7 @@ private:
     uint8_t current_effects_ = 0;
     bool in_defer_ = false;
     size_t pending_cleanups_ = 0;
+    bool in_template_ = false;
     bool in_unsafe_ = false;
     bool domain_entry_ = false;
     std::unordered_map<uint32_t, size_t> local_ref_scopes_;

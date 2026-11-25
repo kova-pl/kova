@@ -5,6 +5,7 @@
 #include "keel/frontend/formatter.hpp"
 #include "keel/common/source.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -220,8 +221,40 @@ type Callback = fn() i64
     check(value && context && suspend, "retired annotations diagnose their migration codes");
 }
 
+void test_template_scanner() {
+    const keel::SourceFile valid("templates.keel", R"keel(fn demo() {
+        let x = f"{{{f"{1:X}"}:?}}"
+        let y = sql"select {1}"
+        let z = cmd"git -C {"dir"} status"
+        log"count={1}"
+    })keel");
+    keel::DiagEngine diag;
+    keel::AstContext ast;
+    auto tokens = keel::Lexer(valid, diag).tokenize();
+    (void)keel::Parser(valid, tokens, ast, diag).parse_file();
+    check(!diag.has_errors(), "nested templates share the same hole scanner");
+    check(std::ranges::count(tokens, keel::TokenKind::TemplateHole, &keel::Token::kind) == 5,
+        "lexer emits interpolation holes for every template tag");
+
+    for (const auto& [literal, code] : std::vector<std::pair<std::string, std::string>>{
+             {R"(f"stray }")", "E0830"}, {R"(f"{1)", "E0830"},
+             {R"(sql"{}")", "E0831"}, {R"(cmd"git {x+.}")", "E0831"},
+             {R"(log"{1:.19f}")", "E0832"},
+         }) {
+        const keel::SourceFile bad("broken_template.keel", "fn f() { let x = " + literal + " }");
+        keel::AstContext context;
+        keel::DiagEngine errors;
+        auto lexed = keel::Lexer(bad, errors).tokenize();
+        (void)keel::Parser(bad, lexed, context, errors).parse_file();
+        check(std::ranges::any_of(errors.diagnostics(), [&](const auto& diagnostic) {
+            return diagnostic.code == code;
+        }), code.c_str());
+    }
+}
+
 int main() {
     test_lexer_asi_and_comments();
+    test_template_scanner();
     test_v01_grammar_and_fmt();
     test_wave1_syntax();
     test_formatter_token_spacing_and_comments();

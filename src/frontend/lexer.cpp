@@ -102,6 +102,12 @@ std::string_view token_kind_name(TokenKind kind) noexcept {
         case TokenKind::FloatLit: return "FLOAT";
         case TokenKind::StringLit: return "STRING";
         case TokenKind::CharLit: return "CHAR";
+        case TokenKind::TemplateStart: return "template";
+        case TokenKind::TemplatePart: return "template text";
+        case TokenKind::TemplateHole: return "template hole";
+        case TokenKind::TemplateSpec: return "format specification";
+        case TokenKind::TemplateClose: return "end of template hole";
+        case TokenKind::TemplateEnd: return "end of template";
         case TokenKind::KwPackage: return "package";
         case TokenKind::KwImport: return "import";
         case TokenKind::KwPub: return "pub";
@@ -460,6 +466,7 @@ bool Lexer::can_end_stmt(TokenKind kind) noexcept {
         case TokenKind::FloatLit:
         case TokenKind::StringLit:
         case TokenKind::CharLit:
+        case TokenKind::TemplateEnd:
         case TokenKind::KwReturn:
         case TokenKind::KwBreak:
         case TokenKind::KwContinue:
@@ -488,57 +495,159 @@ bool Lexer::suppresses_asi_next(TokenKind kind) noexcept {
     }
 }
 
+void Lexer::lex_token(std::vector<Token>& out) {
+    const char c = peek();
+    if (c == ' ' || c == '\t' || c == '\r') {
+        advance();
+        return;
+    }
+    if (c == '\n') {
+        const uint32_t start = pos_;
+        advance();
+        out.push_back(Token{TokenKind::Newline, 0, start, 1});
+        return;
+    }
+    if (c == '/' && peek(1) == '/') {
+        if (peek(2) == '/' || peek(2) == '!') {
+            const uint32_t start = pos_;
+            skip_line_comment();
+            out.push_back(Token{TokenKind::DocComment, 0, start, pos_ - start});
+            return;
+        }
+        skip_line_comment();
+        return;
+    }
+    if (c == '/' && peek(1) == '*') {
+        const uint32_t start = pos_;
+        advance();
+        advance();
+        skip_block_comment(start);
+        return;
+    }
+    if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
+        auto token = lex_ident_or_keyword();
+        const auto name = src_.slice(token.span());
+        if (peek() == '"' && (name == "f" || name == "sql" || name == "cmd" || name == "log")) {
+            lex_template(out, token);
+        } else {
+            out.push_back(token);
+        }
+        return;
+    }
+    if (std::isdigit(static_cast<unsigned char>(c))) {
+        out.push_back(lex_number());
+        return;
+    }
+    if (c == '"') {
+        out.push_back(lex_string());
+        return;
+    }
+    if (c == '\'') {
+        out.push_back(lex_char());
+        return;
+    }
+    out.push_back(lex_punct());
+}
+
+bool valid_format_spec(std::string_view spec) {
+    if (spec == "?" || spec == "x" || spec == "X") return true;
+    if (spec.size() < 3 || spec.front() != '.' || spec.back() != 'f') return false;
+    spec.remove_prefix(1);
+    spec.remove_suffix(1);
+    unsigned precision = 0;
+    for (char digit : spec) {
+        if (digit < '0' || digit > '9') return false;
+        precision = precision * 10 + static_cast<unsigned>(digit - '0');
+        if (precision > 18) return false;
+    }
+    return true;
+}
+
+bool Lexer::lex_template_hole(std::vector<Token>& out, uint32_t start) {
+    std::vector<char> closes;
+    bool expression = false;
+    while (!at_end()) {
+        const char next = peek();
+        if (closes.empty() && (next == '}' || next == ':')) {
+            if (!expression) diag_.error("E0831", {start, pos_ - start}, "empty template hole");
+            if (next == ':') {
+                advance();
+                const auto spec_start = pos_;
+                while (!at_end() && peek() != '}' && peek() != '"' && peek() != '\n') advance();
+                const Span span{spec_start, pos_ - spec_start};
+                if (!valid_format_spec(src_.slice(span))) diag_.error("E0832", span, "unsupported format specifier");
+                out.push_back({TokenKind::TemplateSpec, 0, span.offset, span.length});
+            }
+            if (peek() == '}') {
+                out.push_back({TokenKind::TemplateClose, 0, pos_, 1});
+                advance();
+                return true;
+            }
+            break;
+        }
+        if (next == '(') closes.push_back(')');
+        else if (next == '[') closes.push_back(']');
+        else if (next == '{') closes.push_back('}');
+        else if (next == ')' || next == ']' || next == '}') {
+            if (closes.empty() || closes.back() != next) {
+                diag_.error("E0831", {pos_, 1}, "unmatched delimiter in template hole");
+            } else {
+                closes.pop_back();
+            }
+        }
+        const auto before = out.size();
+        lex_token(out);
+        if (out.size() > before && out.back().kind != TokenKind::Newline) expression = true;
+    }
+    diag_.error("E0830", {start, pos_ - start}, "unclosed template hole");
+    return false;
+}
+
+void Lexer::lex_template(std::vector<Token>& out, Token tag) {
+    const auto quote = pos_;
+    advance();
+    tag.kind = TokenKind::TemplateStart;
+    out.push_back(tag);
+    auto start = pos_;
+    const auto part = [&] { out.push_back({TokenKind::TemplatePart, 0, start, pos_ - start}); };
+    while (!at_end()) {
+        const char next = peek();
+        if (next == '"') {
+            part();
+            out.push_back({TokenKind::TemplateEnd, 0, pos_, 1});
+            advance();
+            return;
+        }
+        if (next == '\\' && pos_ + 1 < src_.text().size()) {
+            advance();
+            advance();
+        } else if ((next == '{' || next == '}') && peek(1) == next) {
+            advance();
+            advance();
+        } else if (next == '{') {
+            part();
+            const auto open = pos_;
+            out.push_back({TokenKind::TemplateHole, 0, pos_, 1});
+            advance();
+            if (!lex_template_hole(out, open)) return;
+            start = pos_;
+        } else if (next == '}') {
+            diag_.error("E0830", {pos_, 1}, "stray closing brace in template");
+            advance();
+        } else if (next == '\n' || next == '\r') {
+            break;
+        } else {
+            advance();
+        }
+    }
+    diag_.error("E0830", {quote, pos_ - quote}, "unterminated template");
+}
+
 std::vector<Token> Lexer::tokenize() {
     std::vector<Token> raw;
     raw.reserve(src_.text().size() / 4 + 16);
 
-    while (!at_end()) {
-        const char c = peek();
-        if (c == ' ' || c == '\t' || c == '\r') {
-            advance();
-            continue;
-        }
-        if (c == '\n') {
-            const uint32_t start = pos_;
-            advance();
-            raw.push_back(Token{TokenKind::Newline, 0, start, 1});
-            continue;
-        }
-        if (c == '/' && peek(1) == '/') {
-            if (peek(2) == '/' || peek(2) == '!') {
-                const uint32_t start = pos_;
-                skip_line_comment();
-                raw.push_back(Token{TokenKind::DocComment, 0, start, pos_ - start});
-                continue;
-            }
-            skip_line_comment();
-            continue;
-        }
-        if (c == '/' && peek(1) == '*') {
-            const uint32_t start = pos_;
-            advance();
-            advance();
-            skip_block_comment(start);
-            continue;
-        }
-        if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
-            raw.push_back(lex_ident_or_keyword());
-            continue;
-        }
-        if (std::isdigit(static_cast<unsigned char>(c))) {
-            raw.push_back(lex_number());
-            continue;
-        }
-        if (c == '"') {
-            raw.push_back(lex_string());
-            continue;
-        }
-        if (c == '\'') {
-            raw.push_back(lex_char());
-            continue;
-        }
-        raw.push_back(lex_punct());
-    }
+    while (!at_end()) lex_token(raw);
 
     // Apply Go/Swift-style ASI pass.
     std::vector<Token> out;
@@ -560,7 +669,8 @@ std::vector<Token> Lexer::tokenize() {
             if (can_end_stmt(prev) && !suppresses_asi_next(tok.kind) &&
                 tok.kind != TokenKind::Semi && tok.kind != TokenKind::RBrace &&
                 tok.kind != TokenKind::RParen && tok.kind != TokenKind::RBracket &&
-                tok.kind != TokenKind::Comma) {
+                tok.kind != TokenKind::Comma && tok.kind != TokenKind::TemplateClose &&
+                tok.kind != TokenKind::TemplateSpec) {
                 out.push_back(Token{TokenKind::Semi, Token::kFlagSyntheticSemi, pending_nl_offset, 0});
             }
         }

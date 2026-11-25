@@ -31,6 +31,9 @@ private:
     Token lex_string();
     Token lex_char();
     Token lex_punct();
+    void lex_token(std::vector<Token>& out);
+    void lex_template(std::vector<Token>& out, Token tag);
+    bool lex_template_hole(std::vector<Token>& out, uint32_t start);
 
     [[nodiscard]] static bool can_end_stmt(TokenKind kind) noexcept;
     [[nodiscard]] static bool suppresses_asi_next(TokenKind kind) noexcept;

@@ -66,6 +66,18 @@ void collect_var_reads(const IrExpr& e, std::unordered_map<std::string, int>& co
                 for (const auto& a : v.args) if (a) collect_var_reads(*a, counts);
             } else if constexpr (std::is_same_v<T, IrField>) {
                 if (v.base) collect_var_reads(*v.base, counts);
+            } else if constexpr (std::is_same_v<T, IrSliceLit>) {
+                for (const auto& item : v.elements) collect_var_reads(*item, counts);
+            } else if constexpr (std::is_same_v<T, IrSliceLen> || std::is_same_v<T, IrSliceByte> ||
+                                 std::is_same_v<T, IrSliceSub>) {
+                collect_var_reads(*v.base, counts);
+                if constexpr (std::is_same_v<T, IrSliceByte>) collect_var_reads(*v.index, counts);
+                if constexpr (std::is_same_v<T, IrSliceSub>) {
+                    collect_var_reads(*v.start, counts);
+                    collect_var_reads(*v.end, counts);
+                }
+            } else if constexpr (std::is_same_v<T, IrTemplate>) {
+                for (const auto& value : v.values) collect_var_reads(*value, counts);
             } else if constexpr (std::is_same_v<T, IrStructLit>) {
                 if (v.spread_base) collect_var_reads(*v.spread_base, counts);
                 for (const auto& f : v.fields) if (f.second) collect_var_reads(*f.second, counts);

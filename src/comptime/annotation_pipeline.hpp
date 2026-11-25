@@ -386,6 +386,7 @@ private:
                 if constexpr (requires { e.base; }) visit(e.base);
                 if constexpr (requires { e.index; }) visit(e.index);
                 if constexpr (requires { e.elems; }) for (auto child : e.elems) visit(child);
+                if constexpr (requires { e.holes; }) for (const auto& hole : e.holes) visit(hole.expr);
                 if constexpr (requires { e.body; }) visit(e.body);
                 if constexpr (requires { e.handler; }) visit(e.handler);
                 if constexpr (requires { e.scrutinee; }) visit(e.scrutinee);

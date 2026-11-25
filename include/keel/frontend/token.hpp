@@ -19,6 +19,7 @@ enum class TokenKind : uint16_t {
     FloatLit,
     StringLit,
     CharLit,
+    TemplateStart, TemplatePart, TemplateHole, TemplateSpec, TemplateClose, TemplateEnd,
 
     // 37 Reserved Keywords (keel_v0.1_grammar.md)
     KwPackage,

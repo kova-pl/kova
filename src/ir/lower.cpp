@@ -1,4 +1,5 @@
 #include "keel/ir/lower.hpp"
+#include "keel/ir/templates.hpp"
 #include "keel/frontend/literals.hpp"
 #include "keel/sema/annotation.hpp"
 
@@ -351,6 +352,47 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrVoidLit{}});
             } else if constexpr (std::is_same_v<T, InferredVariantExpr>) {
                 return lower_variant(ty, e.name, {});
+            } else if constexpr (std::is_same_v<T, TemplateExpr>) {
+                const auto& plan = sema_.template_plans.at(id.index);
+                if (e.tag == TemplateTag::Sql) {
+                    std::vector<IrExprPtr> values;
+                    for (const auto& hole : e.holes) values.push_back(lower_expr(hole.expr));
+                    return sql_query(sema_.types, sema_.template_types, plan.sql, std::move(values));
+                }
+                if (e.tag == TemplateTag::Command) {
+                    std::string program;
+                    for (const auto& piece : plan.command.front().pieces) program += std::get<std::string>(piece);
+                    std::vector<IrExprPtr> args;
+                    for (size_t i = 1; i < plan.command.size(); ++i) {
+                        IrTemplate word{{""}, {}, {}, false};
+                        for (const auto& piece : plan.command[i].pieces) {
+                            if (const auto* text = std::get_if<std::string>(&piece)) {
+                                word.parts.back() += *text;
+                            } else {
+                                const auto& hole = e.holes[std::get<size_t>(piece)];
+                                word.values.push_back(lower_expr(hole.expr));
+                                word.specs.push_back(hole.spec);
+                                word.parts.emplace_back();
+                            }
+                        }
+                        const auto string_type = sema_.types.string_type();
+                        if (word.values.empty()) args.push_back(text_literal(string_type, std::move(word.parts.front())));
+                        else args.push_back(std::make_unique<IrExpr>(IrExpr{string_type, std::move(word)}));
+                    }
+                    return command_spec(sema_.types, sema_.template_types, std::move(program), std::move(args));
+                }
+                IrTemplate text{e.parts, {}, {}, e.tag == TemplateTag::Log};
+                for (const auto& hole : e.holes) {
+                    text.values.push_back(lower_expr(hole.expr));
+                    text.specs.push_back(hole.spec);
+                }
+                return std::make_unique<IrExpr>(IrExpr{ty, std::move(text)});
+            } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
+                IrSliceLit slice;
+                for (auto item : e.elems) slice.elements.push_back(lower_expr(item));
+                return std::make_unique<IrExpr>(IrExpr{ty, std::move(slice)});
+            } else if constexpr (std::is_same_v<T, IndexExpr>) {
+                return std::make_unique<IrExpr>(IrExpr{ty, IrSliceByte{lower_expr(e.base), lower_expr(e.index)}});
             } else if constexpr (std::is_same_v<T, BranchHintExpr>) {
                 IrCall hint{e.likely ? "__keel_likely" : "__keel_unlikely", {}};
                 hint.args.push_back(lower_expr(e.condition));
@@ -494,6 +536,8 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{static_cast<int64_t>(key->nominal_id)}});
                 }
                 const auto base_ty = sema_.type_of(e.base, current_mono_fn_);
+                if (e.field == "len" && (base_ty == sema_.types.string_type() || sema_.types.slice(base_ty)))
+                    return std::make_unique<IrExpr>(IrExpr{ty, IrSliceLen{lower_expr(e.base)}});
                 const auto deref_ty = sema_.types.is_heap_ref(base_ty)
                                           ? std::get<sema::HeapRefSem>(sema_.types.get(base_ty).kind).inner
                                           : base_ty;

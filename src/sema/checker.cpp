@@ -33,6 +33,11 @@ void Checker::register_builtins() {
     res_.symbols.define_type("ArenaMgr", res_.types.arena_mgr_type());
     res_.symbols.define_type("MemManager", res_.types.arena_mgr_type());
 
+    res_.template_types = register_template_types(res_.types);
+    res_.symbols.define_type("SqlParam", res_.template_types.sql_param);
+    res_.symbols.define_type("SqlQuery", res_.template_types.sql_query);
+    res_.symbols.define_type("CmdSpec", res_.template_types.command);
+
     const auto builtin = [&](std::string name, std::vector<SemTypeId> types) {
         FnSymbol symbol;
         symbol.name = std::move(name);
@@ -70,6 +75,8 @@ uint64_t builtin_context_id(std::string_view name) {
 
 void Checker::check_call_effects(uint8_t callee, std::string_view name, Span span) {
     const auto missing = current_effects_ & ~callee;
+    if (in_template_ && (missing & (Pure | NoAlloc)))
+        diag_.error("E0834", span, "template hole violates the enclosing function effects");
     const auto requirement = [&](uint8_t bit, const char* code, std::string_view annotation) {
         if (missing & bit) {
             diag_.error(code, span, "`@" + std::string(annotation) + "` function cannot call `" +
@@ -464,6 +471,8 @@ SemTypeId Checker::resolve_type(TypeId id) {
                 for (auto param : v.params) params.push_back(resolve_type(param));
                 const auto ret = resolve_type(v.ret);
                 return res_.types.make_function(std::move(params), ret, v.effects);
+            } else if constexpr (std::is_same_v<T, SliceType>) {
+                return res_.types.make_slice(resolve_type(v.elem), v.is_mut);
             } else if constexpr (std::is_same_v<T, RefType>) {
                 return res_.types.make_heap_ref(resolve_type(v.inner));
             } else if constexpr (std::is_same_v<T, DynType>) {
@@ -1426,6 +1435,56 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 return res_.types.char_type();
             } else if constexpr (std::is_same_v<T, BoolExpr>) {
                 return res_.types.bool_type();
+            } else if constexpr (std::is_same_v<T, TemplateExpr>) {
+                if ((current_effects_ & NoAlloc) || ((current_effects_ & Pure) && e.tag == TemplateTag::Log)) {
+                    diag_.error("E0834", node.span, "template violates the enclosing function effects");
+                }
+                const auto previous = std::exchange(in_template_, true);
+                for (const auto& hole : e.holes) {
+                    const auto type = check_expr(hole.expr);
+                    if ((!hole.spec.empty() && e.tag == TemplateTag::Sql) ||
+                        (!res_.types.is_error(type) && !template_accepts(res_.types, type, hole.spec))) {
+                        diag_.error("E0833", hole.span, "invalid template parameter or format for " + res_.types.to_string(type));
+                    }
+                }
+                in_template_ = previous;
+                auto& plan = res_.template_plans[id.index];
+                if (e.tag == TemplateTag::Sql) {
+                    if (auto sql = plan_sql(e)) plan.sql = std::move(*sql);
+                    else diag_.error("E0835", node.span, "invalid SQL template or parameter placement");
+                    return res_.template_types.sql_query;
+                }
+                if (e.tag == TemplateTag::Command) {
+                    if (auto command = plan_command(e)) plan.command = std::move(*command);
+                    else diag_.error("E0836", node.span, "command template requires a literal executable and valid arguments");
+                    return res_.template_types.command;
+                }
+                return e.tag == TemplateTag::Log ? res_.types.void_type() : res_.types.string_type();
+            } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
+                const auto* slice = res_.types.slice(expected);
+                const bool is_mut = slice && slice->is_mut;
+                SemTypeId element = slice ? slice->element : kInvalidType;
+                for (auto item : e.elems) {
+                    const auto type = check_expr(item, element);
+                    if (element == kInvalidType) element = type;
+                    else if (!value_compatible(element, type, node.span))
+                        diag_.error("E0202", node.span, "slice elements must have the same type");
+                }
+                if (element == kInvalidType) element = res_.types.u8_type();
+                if (element == res_.types.void_type()) {
+                    diag_.error("E0202", node.span, "slice cannot contain void");
+                    return res_.types.error_type();
+                }
+                if (current_effects_ & NoAlloc) diag_.error("E0219", node.span, "@no_alloc function cannot construct an owned slice");
+                return res_.types.make_slice(element, is_mut);
+            } else if constexpr (std::is_same_v<T, IndexExpr>) {
+                const auto base = check_expr(e.base);
+                const auto index = check_expr(e.index, res_.types.i64_type());
+                if (index != res_.types.i64_type()) diag_.error("E0202", node.span, "slice index requires i64");
+                if (base == res_.types.string_type()) return res_.types.u8_type();
+                if (const auto* slice = res_.types.slice(base)) return slice->element;
+                diag_.error("E0202", node.span, "indexing requires a slice or String");
+                return res_.types.error_type();
             } else if constexpr (std::is_same_v<T, ConstantExpr>) {
                 if (const auto* integer = std::get_if<int64_t>(&e.value)) {
                     const auto text = std::to_string(*integer);
@@ -1891,6 +1950,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     if (auto type = lookup_type(qualified)) return *type;
                 }
                 SemTypeId base_t = check_expr(e.base);
+                if (e.field == "len" && (base_t == res_.types.string_type() || res_.types.slice(base_t)))
+                    return res_.types.i64_type();
                 SemTypeId deref_t = res_.types.is_heap_ref(base_t)
                                         ? std::get<HeapRefSem>(res_.types.get(base_t).kind).inner
                                         : base_t;

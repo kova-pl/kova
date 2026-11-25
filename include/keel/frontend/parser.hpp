@@ -69,12 +69,13 @@ private:
     // Expressions (Pratt)
     ExprId parse_expr(uint8_t min_bp = 0, bool allow_struct_lit = true);
     ExprId parse_prefix(bool allow_struct_lit);
+    ExprId parse_template();
     ExprId parse_if_expr();
     ExprId parse_match_expr();
     ExprId parse_with_expr();
     ExprId parse_closure_expr();
     std::vector<ExprId> parse_call_args();
-    bool looks_like_generic_args() const noexcept;
+    bool looks_like_generic_args(bool allow_struct_lit) const noexcept;
 
     [[nodiscard]] static bool is_assign_op(TokenKind k) noexcept;
     [[nodiscard]] static std::pair<uint8_t, uint8_t> infix_bp(TokenKind k) noexcept;
