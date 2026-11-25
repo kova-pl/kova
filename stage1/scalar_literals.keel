@@ -4,6 +4,8 @@ import runtime_abi
 import state
 import lexer
 
+extern "c" fn strtof(text: String, end: usize) -> f32
+
 fn integer_magnitude_limit(ty: i64, negative: bool) -> u64 {
     if ty == 9 { return 255 }
     if ty == 10 { return 65535 }
@@ -87,6 +89,29 @@ fn integer_literal_text(st: CompilerState, pos: i64, ty: i64, negative: bool) ->
     return digits
 }
 
+fn f32_literal_in_range(text: String) -> bool {
+    // Pass a null end pointer. The lexer has already validated the syntax.
+    let rounded: f32 = unsafe { strtof(text, 0) }
+    let max: f32 = 3.4028234663852886e38
+    if rounded > max {
+        return false
+    }
+    if rounded != 0.0 {
+        return true
+    }
+    // A zero significand is valid at any exponent. A nonzero one must
+    // round to at least the smallest subnormal.
+    let mut i: i64 = 0
+    while i < str_len(text) && str_at(text, i) != 101 {
+        let byte: i64 = str_at(text, i)
+        if byte >= 49 && byte <= 57 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
 // Numeric-only subexpressions carry a deferred node ID in last_expr_ty.
 // A concrete sibling or the enclosing value site supplies the type before
 // these expressions become KIR. The node stores its default type, operator
@@ -121,7 +146,11 @@ fn render_numeric(st: CompilerState, id: i64, ty: i64) -> String {
     let left: i64 = ivec_get(node, 3)
     if op == 0 {
         let mut value: String = token_text(st, pos)
-        if is_integer_type(ty) { value = integer_literal_text(st, pos, ty, left != 0) }
+        if is_integer_type(ty) {
+            value = integer_literal_text(st, pos, ty, left != 0)
+        } else if ty == 15 && !f32_literal_in_range(value) {
+            report_error_at(st, pos, "E0202", "float literal is out of range for f32")
+        }
         return "(scalar " ++ ty_to_kir(st, ty) ++ " " ++ value ++ ")"
     }
     let lhs: String = render_numeric(st, left, ty)
