@@ -61,7 +61,7 @@ void keel_chunk_mgr_destroy(keel_chunk_mgr_t* mgr) {
         g_chunk_pool[g_chunk_pool_len++] = c;
     }
     mgr->chunk = NULL;
-    free(mgr);
+    // Keep handle tombstone intact so post-destroy alloc deterministically traps
 }
 
 keel_managed_ref_t keel_chunk_mgr_alloc(keel_chunk_mgr_t* mgr, size_t size) {
