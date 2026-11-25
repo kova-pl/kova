@@ -130,6 +130,12 @@ void keel_completion_signal(keel_completion_t* c);
 keel_wait_status_t keel_completion_wait(keel_completion_t* c, keel_cancel_state_t* cancel,
                                        int64_t deadline_ns);
 
+typedef struct { keel_completion_t completion; } keel_shutdown_t;
+void keel_shutdown_init(keel_shutdown_t* shutdown);
+void keel_shutdown_trigger(keel_shutdown_t* shutdown);
+keel_wait_status_t keel_shutdown_wait(keel_shutdown_t* shutdown, keel_cancel_state_t* cancel,
+                                     int64_t deadline_ns);
+
 typedef enum {
     KEEL_SELECT_RECV,
     KEEL_SELECT_SEND,
@@ -157,7 +163,13 @@ keel_wait_status_t keel_select_wait(const keel_select_arm_t* arms, size_t count,
                                    keel_cancel_state_t* cancel, int64_t deadline_ns,
                                    size_t* winner);
 
-// 5. Semaphore & UpgradableRwLock & SingleFlight
+typedef struct { bool locked; } keel_comutex_t;
+void keel_comutex_init(keel_comutex_t* mutex);
+bool keel_comutex_try_lock(keel_comutex_t* mutex);
+keel_wait_status_t keel_comutex_lock(keel_comutex_t* mutex, keel_cancel_state_t* cancel,
+                                   int64_t deadline_ns);
+void keel_comutex_unlock(keel_comutex_t* mutex);
+
 typedef struct {
     int64_t permits;
     keel_wait_queue_t waiters;
@@ -165,6 +177,8 @@ typedef struct {
 
 void keel_semaphore_init(keel_semaphore_t* s, int64_t permits);
 bool keel_semaphore_try_acquire(keel_semaphore_t* s);
+keel_wait_status_t keel_semaphore_acquire_wait(keel_semaphore_t* s, keel_cancel_state_t* cancel,
+                                              int64_t deadline_ns);
 void keel_semaphore_release(keel_semaphore_t* s);
 
 typedef struct {
@@ -179,6 +193,16 @@ bool keel_upgradable_rwlock_try_read(keel_upgradable_rwlock_t* rw);
 void keel_upgradable_rwlock_read_unlock(keel_upgradable_rwlock_t* rw);
 bool keel_upgradable_rwlock_try_upgradable(keel_upgradable_rwlock_t* rw);
 bool keel_upgradable_rwlock_upgrade_to_write(keel_upgradable_rwlock_t* rw);
+keel_wait_status_t keel_upgradable_rwlock_read_wait(keel_upgradable_rwlock_t* rw,
+                                                  keel_cancel_state_t* cancel, int64_t deadline_ns);
+keel_wait_status_t keel_upgradable_rwlock_write_wait(keel_upgradable_rwlock_t* rw,
+                                                   keel_cancel_state_t* cancel, int64_t deadline_ns);
+keel_wait_status_t keel_upgradable_rwlock_upgradable_wait(keel_upgradable_rwlock_t* rw,
+                                                        keel_cancel_state_t* cancel, int64_t deadline_ns);
+/* On cancellation or timeout the caller still holds the upgradable lock. */
+keel_wait_status_t keel_upgradable_rwlock_upgrade_wait(keel_upgradable_rwlock_t* rw,
+                                                     keel_cancel_state_t* cancel, int64_t deadline_ns);
+void keel_upgradable_rwlock_upgradable_unlock(keel_upgradable_rwlock_t* rw);
 void keel_upgradable_rwlock_write_unlock(keel_upgradable_rwlock_t* rw);
 
 // SingleFlight[i64, i64]: coalesces concurrent duplicate lookups by key; leader cancel does not kill waiters

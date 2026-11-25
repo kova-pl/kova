@@ -698,6 +698,19 @@ keel_wait_status_t keel_completion_wait(keel_completion_t* c, keel_cancel_state_
     return sync_wait(source_for(c), c, completion_apply, NULL, false, cancel, deadline_ns);
 }
 
+void keel_shutdown_init(keel_shutdown_t* shutdown) {
+    keel_completion_init(&shutdown->completion);
+}
+
+void keel_shutdown_trigger(keel_shutdown_t* shutdown) {
+    keel_completion_signal(&shutdown->completion);
+}
+
+keel_wait_status_t keel_shutdown_wait(keel_shutdown_t* shutdown, keel_cancel_state_t* cancel,
+                                     int64_t deadline_ns) {
+    return keel_completion_wait(&shutdown->completion, cancel, deadline_ns);
+}
+
 typedef struct {
     sync_waiter_t waiter;
     channel_transfer_t transfer;
@@ -782,42 +795,205 @@ keel_wait_status_t keel_select_wait(const keel_select_arm_t* arms, size_t count,
     return (keel_wait_status_t)outcome;
 }
 
+void keel_comutex_init(keel_comutex_t* mutex) { mutex->locked = false; }
+
+static bool comutex_take(keel_comutex_t* mutex) {
+    if (mutex->locked) return false;
+    mutex->locked = true;
+    return true;
+}
+
+bool keel_comutex_try_lock(keel_comutex_t* mutex) {
+    sync_source_t* source = source_for(mutex);
+    keel_os_mutex_lock(&source->gate);
+    bool locked = comutex_take(mutex);
+    keel_os_mutex_unlock(&source->gate);
+    return locked;
+}
+
+static bool comutex_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
+    (void)outcome;
+    return comutex_take((keel_comutex_t*)waiter->owner);
+}
+
+keel_wait_status_t keel_comutex_lock(keel_comutex_t* mutex, keel_cancel_state_t* cancel,
+                                   int64_t deadline_ns) {
+    return sync_wait(source_for(mutex), mutex, comutex_apply, NULL, false, cancel, deadline_ns);
+}
+
+void keel_comutex_unlock(keel_comutex_t* mutex) {
+    sync_source_t* source = source_for(mutex);
+    keel_os_mutex_lock(&source->gate);
+    mutex->locked = false;
+    sync_pump_unlock(source, mutex, false);
+}
+
 void keel_semaphore_init(keel_semaphore_t* s, int64_t permits) {
     memset(s, 0, sizeof(*s));
     s->permits = permits;
 }
-bool keel_semaphore_try_acquire(keel_semaphore_t* s) {
-    if (s->permits <= 0) return false;
-    s->permits--;
+
+static bool semaphore_take(keel_semaphore_t* semaphore) {
+    if (semaphore->permits <= 0) return false;
+    --semaphore->permits;
     return true;
-}
-void keel_semaphore_release(keel_semaphore_t* s) {
-    s->permits++;
-    keel_wait_queue_wake_one(&s->waiters);
 }
 
+bool keel_semaphore_try_acquire(keel_semaphore_t* s) {
+    sync_source_t* source = source_for(s);
+    keel_os_mutex_lock(&source->gate);
+    bool acquired = semaphore_take(s);
+    keel_os_mutex_unlock(&source->gate);
+    return acquired;
+}
+
+static bool semaphore_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
+    (void)outcome;
+    return semaphore_take((keel_semaphore_t*)waiter->owner);
+}
+
+keel_wait_status_t keel_semaphore_acquire_wait(keel_semaphore_t* s, keel_cancel_state_t* cancel,
+                                              int64_t deadline_ns) {
+    return sync_wait(source_for(s), s, semaphore_apply, NULL, false, cancel, deadline_ns);
+}
+
+void keel_semaphore_release(keel_semaphore_t* s) {
+    sync_source_t* source = source_for(s);
+    keel_os_mutex_lock(&source->gate);
+    if (s->permits == INT64_MAX) abort();
+    ++s->permits;
+    keel_wait_queue_t legacy = {0};
+    if (s->waiters.head) {
+        keel_wait_node_t* first = s->waiters.head;
+        keel_wait_queue_remove(&s->waiters, first);
+        keel_wait_queue_push(&legacy, first);
+    }
+    sync_pump_unlock(source, s, false);
+    keel_wait_queue_wake_one(&legacy);
+}
+
+typedef enum {
+    RW_READ,
+    RW_WRITE,
+    RW_UPGRADABLE,
+    RW_UPGRADE,
+} rw_acquire_t;
+
 void keel_upgradable_rwlock_init(keel_upgradable_rwlock_t* rw) { memset(rw, 0, sizeof(*rw)); }
-bool keel_upgradable_rwlock_try_read(keel_upgradable_rwlock_t* rw) {
+
+static bool rw_earlier_exclusive(const sync_source_t* source, const keel_upgradable_rwlock_t* rw,
+                                 const keel_carrier_wait_node_t* stop) {
+    for (const keel_carrier_wait_node_t* node = source->queue.head; node != stop; node = node->next) {
+        const sync_waiter_t* waiter = (const sync_waiter_t*)node;
+        if (waiter->owner != rw) continue;
+        rw_acquire_t mode = *(const rw_acquire_t*)waiter->data;
+        if (mode == RW_WRITE || mode == RW_UPGRADE) return true;
+    }
+    return false;
+}
+
+static bool rw_take(keel_upgradable_rwlock_t* rw, rw_acquire_t mode, const sync_source_t* source,
+                    const keel_carrier_wait_node_t* node) {
     if (rw->poisoned || rw->writing) return false;
-    rw->readers++;
-    return true;
+    switch (mode) {
+    case RW_READ:
+        if (rw->readers == INT32_MAX || rw_earlier_exclusive(source, rw, node)) return false;
+        ++rw->readers;
+        return true;
+    case RW_UPGRADABLE:
+        if (rw->has_upgrader || rw_earlier_exclusive(source, rw, node)) return false;
+        rw->has_upgrader = true;
+        return true;
+    case RW_WRITE:
+        if (rw->has_upgrader || rw->readers) return false;
+        rw->writing = true;
+        return true;
+    case RW_UPGRADE:
+        if (!rw->has_upgrader || rw->readers) return false;
+        rw->has_upgrader = false;
+        rw->writing = true;
+        return true;
+    }
+    return false;
 }
-void keel_upgradable_rwlock_read_unlock(keel_upgradable_rwlock_t* rw) {
-    if (rw->readers > 0) rw->readers--;
+
+static bool rw_try(keel_upgradable_rwlock_t* rw, rw_acquire_t mode) {
+    sync_source_t* source = source_for(rw);
+    keel_os_mutex_lock(&source->gate);
+    bool acquired = rw_take(rw, mode, source, NULL);
+    keel_os_mutex_unlock(&source->gate);
+    return acquired;
 }
+
+bool keel_upgradable_rwlock_try_read(keel_upgradable_rwlock_t* rw) { return rw_try(rw, RW_READ); }
 bool keel_upgradable_rwlock_try_upgradable(keel_upgradable_rwlock_t* rw) {
-    if (rw->poisoned || rw->writing || rw->has_upgrader) return false;
-    rw->has_upgrader = true;
-    return true;
+    return rw_try(rw, RW_UPGRADABLE);
 }
 bool keel_upgradable_rwlock_upgrade_to_write(keel_upgradable_rwlock_t* rw) {
-    if (rw->poisoned || !rw->has_upgrader || rw->readers > 0) return false;
-    rw->has_upgrader = false;
-    rw->writing = true;
-    return true;
+    return rw_try(rw, RW_UPGRADE);
 }
+
+static bool rw_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
+    keel_upgradable_rwlock_t* rw = (keel_upgradable_rwlock_t*)waiter->owner;
+    rw_acquire_t mode = *(const rw_acquire_t*)waiter->data;
+    if (rw->poisoned || (mode == RW_UPGRADE && !rw->has_upgrader)) {
+        *outcome = KEEL_WAIT_CLOSED;
+        return true;
+    }
+    return rw_take(rw, mode, waiter->source, &waiter->node);
+}
+
+static keel_wait_status_t rw_wait(keel_upgradable_rwlock_t* rw, rw_acquire_t mode,
+                                  keel_cancel_state_t* cancel, int64_t deadline_ns) {
+    sync_source_t* source = source_for(rw);
+    keel_wait_status_t status = sync_wait(source, rw, rw_apply, &mode, false, cancel, deadline_ns);
+    if (status != KEEL_WAIT_OK && (mode == RW_WRITE || mode == RW_UPGRADE)) {
+        /* A canceled exclusive waiter may have been holding back readers. */
+        keel_os_mutex_lock(&source->gate);
+        sync_pump_unlock(source, rw, false);
+    }
+    return status;
+}
+
+keel_wait_status_t keel_upgradable_rwlock_read_wait(keel_upgradable_rwlock_t* rw,
+                                                  keel_cancel_state_t* cancel, int64_t deadline_ns) {
+    return rw_wait(rw, RW_READ, cancel, deadline_ns);
+}
+
+keel_wait_status_t keel_upgradable_rwlock_write_wait(keel_upgradable_rwlock_t* rw,
+                                                   keel_cancel_state_t* cancel, int64_t deadline_ns) {
+    return rw_wait(rw, RW_WRITE, cancel, deadline_ns);
+}
+
+keel_wait_status_t keel_upgradable_rwlock_upgradable_wait(keel_upgradable_rwlock_t* rw,
+                                                        keel_cancel_state_t* cancel, int64_t deadline_ns) {
+    return rw_wait(rw, RW_UPGRADABLE, cancel, deadline_ns);
+}
+
+keel_wait_status_t keel_upgradable_rwlock_upgrade_wait(keel_upgradable_rwlock_t* rw,
+                                                     keel_cancel_state_t* cancel, int64_t deadline_ns) {
+    return rw_wait(rw, RW_UPGRADE, cancel, deadline_ns);
+}
+
+void keel_upgradable_rwlock_read_unlock(keel_upgradable_rwlock_t* rw) {
+    sync_source_t* source = source_for(rw);
+    keel_os_mutex_lock(&source->gate);
+    if (rw->readers > 0) --rw->readers;
+    sync_pump_unlock(source, rw, false);
+}
+
+void keel_upgradable_rwlock_upgradable_unlock(keel_upgradable_rwlock_t* rw) {
+    sync_source_t* source = source_for(rw);
+    keel_os_mutex_lock(&source->gate);
+    rw->has_upgrader = false;
+    sync_pump_unlock(source, rw, false);
+}
+
 void keel_upgradable_rwlock_write_unlock(keel_upgradable_rwlock_t* rw) {
+    sync_source_t* source = source_for(rw);
+    keel_os_mutex_lock(&source->gate);
     rw->writing = false;
+    sync_pump_unlock(source, rw, false);
 }
 
 void keel_singleflight_init(keel_singleflight_t* sf) { memset(sf, 0, sizeof(*sf)); }

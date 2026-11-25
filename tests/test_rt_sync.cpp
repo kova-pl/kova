@@ -319,11 +319,150 @@ static void test_channel_families() {
           KEEL_SYNC_WAIT_TIMED_OUT && cursor == 0 && value == -1, "empty broadcast times out");
 }
 
+static void announce_park(void* arg, keel_switch_stage_t stage) {
+    if (stage == KEEL_SWITCH_BEFORE_PARK) keel_completion_signal(static_cast<keel_completion_t*>(arg));
+}
+
+struct LockHandoff {
+    keel_comutex_t mutex;
+    keel_semaphore_t semaphore;
+    keel_upgradable_rwlock_t rwlock;
+    keel_shutdown_t shutdown;
+    std::array<keel_completion_t, 5> parked;
+    keel_completion_t writing;
+    keel_completion_t release_writer;
+};
+
+static void wait_for_lock_handoffs(void* arg) {
+    auto& handoff = *static_cast<LockHandoff*>(arg);
+    const auto observe = [&](size_t phase) {
+        keel_carrier_set_switch_observer(announce_park, &handoff.parked[phase]);
+    };
+    observe(0);
+    check(keel_comutex_lock(&handoff.mutex, nullptr, after(second)) == KEEL_WAIT_OK, "contended CoMutex");
+    keel_comutex_unlock(&handoff.mutex);
+    observe(1);
+    check(keel_semaphore_acquire_wait(&handoff.semaphore, nullptr, after(second)) == KEEL_WAIT_OK,
+          "contended semaphore");
+    observe(2);
+    check(keel_shutdown_wait(&handoff.shutdown, nullptr, after(second)) == KEEL_WAIT_OK, "parked shutdown waiter");
+    check(keel_upgradable_rwlock_upgradable_wait(&handoff.rwlock, nullptr, after(second)) == KEEL_WAIT_OK,
+          "take upgradable lock beside a reader");
+    observe(3);
+    check(keel_upgradable_rwlock_upgrade_wait(&handoff.rwlock, nullptr, after(second)) == KEEL_WAIT_OK,
+          "upgrade waits for last foreign reader");
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+    keel_completion_signal(&handoff.writing);
+    check(keel_completion_wait(&handoff.release_writer, nullptr, after(second)) == KEEL_WAIT_OK,
+          "keep exclusive lock for timeout test");
+    keel_upgradable_rwlock_write_unlock(&handoff.rwlock);
+    observe(4);
+    check(keel_upgradable_rwlock_write_wait(&handoff.rwlock, nullptr, after(second)) == KEEL_WAIT_OK,
+          "writer can acquire after a reader unlocks");
+    keel_upgradable_rwlock_write_unlock(&handoff.rwlock);
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+}
+
+static void test_lock_handoffs() {
+    LockHandoff handoff;
+    keel_comutex_init(&handoff.mutex);
+    keel_semaphore_init(&handoff.semaphore, 0);
+    keel_upgradable_rwlock_init(&handoff.rwlock);
+    keel_shutdown_init(&handoff.shutdown);
+    for (auto& parked : handoff.parked) keel_completion_init(&parked);
+    keel_completion_init(&handoff.writing);
+    keel_completion_init(&handoff.release_writer);
+    auto* local = keel_local_sched_create(0);
+    check(local, "create lock handoff scheduler");
+    check(keel_comutex_try_lock(&handoff.mutex), "hold CoMutex on raw thread");
+    check(keel_upgradable_rwlock_try_read(&handoff.rwlock), "hold read lock on raw thread");
+    check(keel_local_sched_spawn(local, wait_for_lock_handoffs, &handoff) == KEEL_SPAWN_OK, "spawn lock waiter");
+
+    std::thread remote([&] {
+        const auto parked = [&](size_t phase) {
+            check(keel_completion_wait(&handoff.parked[phase], nullptr, after(second)) == KEEL_WAIT_OK,
+                  "waiter reached carrier park");
+        };
+        parked(0);
+        keel_comutex_unlock(&handoff.mutex);
+        parked(1);
+        keel_semaphore_release(&handoff.semaphore);
+        parked(2);
+        keel_shutdown_trigger(&handoff.shutdown);
+        parked(3);
+        check(!keel_upgradable_rwlock_try_read(&handoff.rwlock), "queued upgrade blocks new readers");
+        keel_upgradable_rwlock_read_unlock(&handoff.rwlock);
+        check(keel_completion_wait(&handoff.writing, nullptr, after(second)) == KEEL_WAIT_OK, "upgrade completed");
+        check(keel_upgradable_rwlock_read_wait(&handoff.rwlock, nullptr, after(2'000'000)) ==
+              KEEL_SYNC_WAIT_TIMED_OUT, "raw reader times out behind virtual writer");
+        keel_cancel_state_t canceled;
+        keel_cancel_init(&canceled, nullptr, 0);
+        keel_cancel_trigger(&canceled);
+        check(keel_upgradable_rwlock_write_wait(&handoff.rwlock, &canceled, 0) ==
+              KEEL_SYNC_WAIT_CANCELED, "canceled writer does not acquire");
+        keel_completion_signal(&handoff.release_writer);
+        // The local writer may reacquire immediately. Either order must drain.
+        check(keel_upgradable_rwlock_read_wait(&handoff.rwlock, nullptr, after(second)) == KEEL_WAIT_OK,
+              "reader eventually acquires after writer");
+        keel_upgradable_rwlock_read_unlock(&handoff.rwlock);
+    });
+    check(keel_local_sched_wait_idle(local, after(5 * second)), "local lock handoffs drain");
+    remote.join();
+    check(!keel_semaphore_try_acquire(&handoff.semaphore), "exactly one permit was transferred");
+    keel_cancel_state_t canceled;
+    keel_cancel_init(&canceled, nullptr, 0);
+    keel_cancel_trigger(&canceled);
+    keel_semaphore_release(&handoff.semaphore);
+    check(keel_semaphore_acquire_wait(&handoff.semaphore, &canceled, 0) == KEEL_SYNC_WAIT_CANCELED &&
+          keel_semaphore_try_acquire(&handoff.semaphore), "canceled acquire preserves permit");
+    check(keel_upgradable_rwlock_try_read(&handoff.rwlock) &&
+          keel_upgradable_rwlock_try_upgradable(&handoff.rwlock), "hold reader and upgrader");
+    check(keel_upgradable_rwlock_upgrade_wait(&handoff.rwlock, nullptr, after(1'000'000)) ==
+          KEEL_SYNC_WAIT_TIMED_OUT, "upgrade can time out");
+    check(!keel_upgradable_rwlock_try_upgradable(&handoff.rwlock), "timed out upgrade retains its lock");
+    keel_upgradable_rwlock_upgradable_unlock(&handoff.rwlock);
+    keel_upgradable_rwlock_read_unlock(&handoff.rwlock);
+    keel_local_sched_destroy(local);
+}
+
+struct MutexCounter {
+    keel_comutex_t mutex;
+    int count = 0;
+};
+
+static void increment_under_mutex(void* arg) {
+    auto& counter = *static_cast<MutexCounter*>(arg);
+    for (int i = 0; i < 500; ++i) {
+        check(keel_comutex_lock(&counter.mutex, nullptr, after(5 * second)) == KEEL_WAIT_OK, "lock counter");
+        ++counter.count;
+        keel_comutex_unlock(&counter.mutex);
+    }
+}
+
+static void test_comutex_contention() {
+    auto* ws = keel_ws_sched_create(4, 0);
+    check(ws, "create mutex scheduler");
+    MutexCounter counter;
+    keel_comutex_init(&counter.mutex);
+    std::thread first(increment_under_mutex, &counter);
+    std::thread second_thread(increment_under_mutex, &counter);
+    for (int i = 0; i < 4; ++i) {
+        check(keel_ws_sched_spawn(ws, increment_under_mutex, &counter) == KEEL_SPAWN_OK, "spawn counter");
+    }
+    first.join();
+    second_thread.join();
+    check(keel_ws_sched_wait_idle(ws, after(5 * second)) && counter.count == 3000,
+          "CoMutex protects raw and virtual participants");
+    keel_ws_sched_destroy(ws);
+}
+
 int main() {
     test_cancel_subscriptions();
     test_mpmc_cross_carrier();
     test_select_arms();
     test_select_races();
     test_channel_families();
+    test_lock_handoffs();
+    test_comutex_contention();
     return 0;
 }
