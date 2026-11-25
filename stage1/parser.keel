@@ -3,6 +3,7 @@ package keelc_stage1
 import runtime_abi
 import state
 import aggregates
+import generics
 
 // ── Expression Parser (Pratt / Precedence Climbing -> KIR S-expr) ─────────────
 
@@ -70,16 +71,20 @@ fn parse_primary(st: i64) -> String {
             set_last_ty(st, 3)
             return "(void)"
         }
+        let mut type_args: i64 = 0
+        if peek_kind(st) == 91 {
+            type_args = parse_type_arguments(st)
+        }
         if consume_kind(st, 40) {
-            if str_eq(name, "Some") || str_eq(name, "Ok") || str_eq(name, "Err") {
+            if type_args == 0 && (str_eq(name, "Some") || str_eq(name, "Ok") || str_eq(name, "Err")) {
                 return parse_constructor(st, pos, name)
             }
-            return parse_call(st, pos, name)
+            return parse_call(st, pos, name, type_args)
         }
         let var_id: i64 = lookup_var(st, name)
         let mut ty: i64 = lookup_aggregate(st, name)
-        if peek_kind(st) == 91 {
-            ty = instantiate_aggregate(st, pos, name, parse_type_arguments(st))
+        if type_args != 0 {
+            ty = instantiate_aggregate(st, pos, name, type_args)
         } else if ty < 0 && lookup_aggregate_template(st, name) != 0 {
             let expected: i64 = ivec_get(st, 23)
             if aggregate_arguments(st, expected) != 0 && str_eq(aggregate_base_name(st, expected), name) {
@@ -374,9 +379,16 @@ fn parse_integer_operation(st: i64, pos: i64, name: String, operands: i64, arity
     return "(intop " ++ name ++ args ++ ")"
 }
 
-fn parse_call(st: i64, pos: i64, name: String) -> String {
-    let id: i64 = lookup_fn(st, name)
+fn parse_call(st: i64, pos: i64, name: String, type_args: i64) -> String {
+    let template: i64 = lookup_function_template(st, name)
     let operands: i64 = operand_list()
+    if template != 0 {
+        return parse_specialized_call(st, pos, name, template, type_args, -1, operands)
+    }
+    let id: i64 = lookup_fn(st, name)
+    if type_args != 0 {
+        report_error_at(st, pos, "E0202", "incorrect number of type arguments for `" ++ name ++ "`")
+    }
     if id < 0 && is_integer_operation(name) {
         return parse_integer_operation(st, pos, name, operands, 2)
     }
@@ -391,6 +403,68 @@ fn parse_call(st: i64, pos: i64, name: String) -> String {
     let args: String = parse_arguments(st, pos, name, params, operands)
     set_last_ty(st, ret_ty)
     return "(call " ++ kir_function_name(st, name) ++ args ++ ")"
+}
+
+fn parse_specialized_call(st: i64, pos: i64, name: String, template: i64, explicit: i64, owner: i64, operands: i64) -> String {
+    let parameters: i64 = ivec_get(template, 1)
+    let mut type_args: i64 = explicit
+    let positions: i64 = ivec_new()
+    if explicit == 0 {
+        type_args = empty_type_arguments(parameters)
+        infer_call_arguments(st, template, type_args, operands, positions)
+        default_type_arguments(type_args)
+    }
+    let id: i64 = specialize_function(st, pos, name, template, type_args, owner)
+    if id < 0 {
+        if explicit != 0 {
+            let _args: String = parse_arguments(st, pos, name, 0, operands)
+        }
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let params: i64 = fn_param_types(st, id)
+    let mut args: String = ""
+    if explicit != 0 {
+        args = parse_arguments(st, pos, name, params, operands)
+    } else {
+        let types: i64 = ivec_get(operands, 2)
+        let arity: i64 = ivec_len(params)
+        let argc: i64 = ivec_len(types)
+        check_call_arity(st, pos, name, arity, argc)
+        let mut i: i64 = argc - ivec_len(positions)
+        while i < arity && i < argc {
+            let arg_pos: i64 = ivec_get(positions, i - (argc - ivec_len(positions)))
+            let _ok: bool = require_type(st, arg_pos, ivec_get(params, i), ivec_get(types, i), "argument " ++ i64_text(i + 1) ++ " of `" ++ name ++ "`")
+            i += 1
+        }
+        args = emit_arguments(st, operands)
+    }
+    set_last_ty(st, fn_ret(st, id))
+    return "(call " ++ svec_get(ivec_get(st, 4), id) ++ args ++ ")"
+}
+
+fn infer_call_arguments(st: i64, template: i64, args: i64, operands: i64, positions: i64) {
+    let parameters: i64 = ivec_get(template, 1)
+    let signature: i64 = ivec_get(template, 3)
+    let sources: i64 = ivec_get(signature, 4)
+    let expected_result: i64 = ivec_get(st, 23)
+    let mut i: i64 = svec_len(ivec_get(operands, 0))
+    while peek_kind(st) != 41 && peek_kind(st) != 0 {
+        let _position: i64 = ivec_push(positions, cur_pos(st))
+        let mut source: i64 = -1
+        if i < ivec_len(sources) {
+            source = ivec_get(sources, i)
+        }
+        let expected: i64 = resolve_signature_type(st, source, parameters, args)
+        parse_typed_operand(st, operands, expected)
+        infer_signature_type(st, source, parameters, args, get_last_ty(st))
+        i += 1
+        if !consume_kind(st, 44) {
+            break
+        }
+    }
+    let _close: bool = expect_kind(st, 41, "`)` after arguments")
+    infer_signature_type(st, ivec_get(signature, 5), parameters, args, expected_result)
 }
 
 fn parse_method_call(st: i64, owner: i64, receiver: String, instance: bool) -> String {
@@ -445,9 +519,19 @@ fn parse_arguments(st: i64, pos: i64, name: String, params: i64, operands: i64) 
         }
     }
     let closed: bool = expect_kind(st, 41, "`)` after arguments")
-    if closed && params != 0 && argc != arity {
+    if closed && params != 0 {
+        check_call_arity(st, pos, name, arity, argc)
+    }
+    return emit_arguments(st, operands)
+}
+
+fn check_call_arity(st: i64, pos: i64, name: String, arity: i64, argc: i64) {
+    if argc != arity {
         report_error_at(st, pos, "E0202", "`" ++ name ++ "` expects " ++ i64_text(arity) ++ " argument(s), got " ++ i64_text(argc))
     }
+}
+
+fn emit_arguments(st: i64, operands: i64) -> String {
     emit_operand_preludes(st, operands, -1)
     let exprs: i64 = ivec_get(operands, 0)
     let b: i64 = buf_new()
@@ -1433,42 +1517,61 @@ fn parse_match(st: i64, mode: i64) -> String {
 }
 
 // Register every signature before checking bodies so forward calls work
-// across files. Each declaration holds the function ID, body start (-1 for
-// externs), parameter name tokens, and parameter mutability flags.
-
-fn collect_signature(st: i64, declarations: i64, external: bool, owner: i64) -> bool {
+// across files. Generic declarations record source offsets for later substitution.
+fn collect_signature(st: i64, external: bool, owner: i64) -> bool {
     let name_pos: i64 = cur_pos(st)
     let mut name: String = peek_text(st)
     if !expect_kind(st, 1, "a function name") {
         return false
     }
-    if !expect_kind(st, 40, "`(` before parameters") {
-        return false
-    }
     if owner >= 0 {
         name = method_name(st, owner, name)
+    }
+    if peek_kind(st) == 91 {
+        let parameters: i64 = parse_type_parameters(st)
+        if external || str_eq(name, "main") {
+            report_error_at(st, name_pos, "E0202", "this function cannot have type parameters")
+            return false
+        }
+        return collect_function_template(st, name_pos, name, parameters, owner)
+    }
+    let signature: i64 = read_signature(st, external, owner)
+    if signature == 0 {
+        return false
+    }
+    let _id: i64 = register_signature(st, name_pos, name, signature, 0, 0, 0)
+    return true
+}
+
+fn read_signature(st: i64, external: bool, owner: i64) -> i64 {
+    if !expect_kind(st, 40, "`(` before parameters") {
+        return 0
     }
     let param_types: i64 = ivec_new()
     let mut receiver: i64 = 0
     let param_positions: i64 = ivec_new()
     let param_mut: i64 = ivec_new()
+    let type_positions: i64 = ivec_new()
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
         let is_mut: i64 = parse_mutability(st)
         let pos: i64 = cur_pos(st)
         if !expect_kind(st, 1, "a parameter name") {
-            return false
+            return 0
         }
         let mut ty: i64 = owner
+        let mut type_pos: i64 = -1
         if str_eq(token_text(st, pos), "self") && owner >= 0 && ivec_len(param_types) == 0 {
             receiver = 1
             if consume_kind(st, 58) {
+                type_pos = cur_pos(st)
                 ty = parse_type(st)
                 let _same: bool = require_type(st, pos, owner, ty, "method receiver")
             }
         } else {
             if !expect_kind(st, 58, "`:` after the parameter name") {
-                return false
+                return 0
             }
+            type_pos = cur_pos(st)
             ty = parse_type(st)
         }
         if ty == 3 {
@@ -1477,46 +1580,123 @@ fn collect_signature(st: i64, declarations: i64, external: bool, owner: i64) -> 
         let _ty: i64 = ivec_push(param_types, ty)
         let _pos: i64 = ivec_push(param_positions, pos)
         let _mut: i64 = ivec_push(param_mut, is_mut)
+        let _type_pos: i64 = ivec_push(type_positions, type_pos)
         if !consume_kind(st, 44) {
             break
         }
     }
     let close: i64 = cur_pos(st)
     if !expect_kind(st, 41, "`)` after parameters") {
-        return false
+        return 0
     }
     let mut ret_ty: i64 = 3
-    if consume_kind(st, 10) {
-        ret_ty = parse_type(st)
-    } else if peek_kind(st) == 1 && token_line(st, cur_pos(st)) == token_line(st, close) {
+    let mut return_pos: i64 = -1
+    let arrow: bool = consume_kind(st, 10)
+    if arrow || (peek_kind(st) == 1 && token_line(st, cur_pos(st)) == token_line(st, close)) {
+        return_pos = cur_pos(st)
         ret_ty = parse_type(st)
     }
     let mut start: i64 = -1
     if !external {
         start = cur_pos(st)
         if !skip_braced_body(st) {
-            return false
+            return 0
         }
     }
-    if str_eq(name, "main") && (external || ivec_len(param_types) != 0) {
-        report_error_at(st, name_pos, "E0202", "`main` must be defined with no parameters")
+    let signature: i64 = ivec_new()
+    let _types: i64 = ivec_push(signature, param_types)
+    let _positions: i64 = ivec_push(signature, param_positions)
+    let _mut: i64 = ivec_push(signature, param_mut)
+    let _receiver: i64 = ivec_push(signature, receiver)
+    let _type_pos: i64 = ivec_push(signature, type_positions)
+    let _return_pos: i64 = ivec_push(signature, return_pos)
+    let _ret: i64 = ivec_push(signature, ret_ty)
+    let _start: i64 = ivec_push(signature, start)
+    return signature
+}
+
+fn collect_function_template(st: i64, name_pos: i64, name: String, parameters: i64, owner: i64) -> bool {
+    let start: i64 = cur_pos(st)
+    ivec_set(st, 26, parameters)
+    ivec_set(st, 27, empty_type_arguments(parameters))
+    let signature: i64 = read_signature(st, false, owner)
+    ivec_set(st, 26, 0)
+    ivec_set(st, 27, 0)
+    if signature == 0 {
+        return false
     }
-    if lookup_fn(st, name) >= 0 {
+    if lookup_fn(st, name) >= 0 || lookup_function_template(st, name) != 0 {
         report_error_at(st, name_pos, "E0200", "duplicate function definition `" ++ name ++ "`")
-        return true
+        return false
     }
-    let id: i64 = reg_fn(st, name, ret_ty, param_types)
-    ivec_set(ivec_get(st, 24), id, receiver)
-    let declaration: i64 = ivec_new()
-    let _id: i64 = ivec_push(declaration, id)
-    let _start: i64 = ivec_push(declaration, start)
-    let _positions: i64 = ivec_push(declaration, param_positions)
-    let _mut: i64 = ivec_push(declaration, param_mut)
-    let _decl: i64 = ivec_push(declarations, declaration)
+    let template: i64 = ivec_new()
+    let _name: i64 = ivec_push(template, name_pos)
+    let _params: i64 = ivec_push(template, parameters)
+    let _start: i64 = ivec_push(template, start)
+    let _signature: i64 = ivec_push(template, signature)
+    let _register_name: i64 = svec_push(ivec_get(st, 29), name)
+    let _entry: i64 = ivec_push(ivec_get(st, 30), template)
     return true
 }
 
-fn collect_impl(st: i64, declarations: i64) -> bool {
+fn register_signature(st: i64, name_pos: i64, name: String, signature: i64, parameters: i64, args: i64, depth: i64) -> i64 {
+    let param_types: i64 = ivec_get(signature, 0)
+    let start: i64 = ivec_get(signature, 7)
+    if str_eq(name, "main") && (start < 0 || ivec_len(param_types) != 0) {
+        report_error_at(st, name_pos, "E0202", "`main` must be defined with no parameters")
+    }
+    if lookup_fn(st, name) >= 0 || lookup_function_template(st, name) != 0 {
+        report_error_at(st, name_pos, "E0200", "duplicate function definition `" ++ name ++ "`")
+        return -1
+    }
+    let id: i64 = reg_fn(st, name, ivec_get(signature, 6), param_types)
+    ivec_set(ivec_get(st, 24), id, ivec_get(signature, 3))
+    let declaration: i64 = ivec_new()
+    let _id: i64 = ivec_push(declaration, id)
+    let _signature: i64 = ivec_push(declaration, signature)
+    let _parameters: i64 = ivec_push(declaration, parameters)
+    let _args: i64 = ivec_push(declaration, args)
+    let _depth: i64 = ivec_push(declaration, depth)
+    let _decl: i64 = ivec_push(ivec_get(st, 31), declaration)
+    return id
+}
+
+fn specialize_function(st: i64, pos: i64, name: String, template: i64, args: i64, owner: i64) -> i64 {
+    let parameters: i64 = ivec_get(template, 1)
+    if ivec_len(parameters) != ivec_len(args) {
+        report_error_at(st, pos, "E0202", "incorrect number of type arguments for `" ++ name ++ "`")
+        return -1
+    }
+    if contains_number(args, -1) {
+        return -1
+    }
+    let mangled: String = specialized_name(st, name, args)
+    let existing: i64 = lookup_fn(st, mangled)
+    if existing >= 0 {
+        return existing
+    }
+    let depth: i64 = ivec_get(st, 32)
+    if depth == 128 {
+        report_error_at(st, pos, "E0202", "function specialization is recursively expanding")
+        return -1
+    }
+    let saved: i64 = cur_pos(st)
+    let old_parameters: i64 = ivec_get(st, 26)
+    let old_args: i64 = ivec_get(st, 27)
+    set_pos(st, ivec_get(template, 2))
+    ivec_set(st, 26, parameters)
+    ivec_set(st, 27, args)
+    let signature: i64 = read_signature(st, false, owner)
+    ivec_set(st, 26, old_parameters)
+    ivec_set(st, 27, old_args)
+    set_pos(st, saved)
+    if signature == 0 {
+        return -1
+    }
+    return register_signature(st, ivec_get(template, 0), mangled, signature, parameters, args, depth + 1)
+}
+
+fn collect_impl(st: i64) -> bool {
     let pos: i64 = cur_pos(st)
     let owner: i64 = parse_type(st)
     let kind: i64 = aggregate_kind(st, owner)
@@ -1534,7 +1714,7 @@ fn collect_impl(st: i64, declarations: i64) -> bool {
                 report_error_at(st, cur_pos(st), "E0101", "expected a method declaration")
                 return false
             }
-            if !collect_signature(st, declarations, false, owner) {
+            if !collect_signature(st, false, owner) {
                 return false
             }
         }
@@ -1542,18 +1722,18 @@ fn collect_impl(st: i64, declarations: i64) -> bool {
     return expect_kind(st, 125, "`}` after impl methods")
 }
 
-fn collect_signatures(st: i64, start: i64, declarations: i64, tests: i64) {
+fn collect_signatures(st: i64, start: i64, tests: i64) {
     set_pos(st, start)
     while peek_kind(st) != 0 {
         if !consume_kind(st, 59) {
-            if !collect_declaration(st, declarations, tests) {
+            if !collect_declaration(st, tests) {
                 return
             }
         }
     }
 }
 
-fn collect_declaration(st: i64, declarations: i64, tests: i64) -> bool {
+fn collect_declaration(st: i64, tests: i64) -> bool {
     let is_pub: bool = consume_kw(st, "pub")
     let mut repr_c: bool = false
     if consume_kind(st, 64) {
@@ -1578,7 +1758,7 @@ fn collect_declaration(st: i64, declarations: i64, tests: i64) -> bool {
         return parse_aggregate_decl(st)
     }
     if consume_kw(st, "impl") {
-        return collect_impl(st, declarations)
+        return collect_impl(st)
     }
     if consume_kw(st, "test") {
         return collect_test_declaration(st, tests)
@@ -1595,16 +1775,17 @@ fn collect_declaration(st: i64, declarations: i64, tests: i64) -> bool {
         report_error_at(st, cur_pos(st), "E0101", "expected a top-level declaration")
         return false
     }
-    return collect_signature(st, declarations, external, -1)
+    return collect_signature(st, external, -1)
 }
 
 fn emit_declaration(st: i64, declaration: i64) {
     let id: i64 = ivec_get(declaration, 0)
-    let start: i64 = ivec_get(declaration, 1)
+    let declaration_signature: i64 = ivec_get(declaration, 1)
+    let start: i64 = ivec_get(declaration_signature, 7)
     let ret_ty: i64 = fn_ret(st, id)
     let param_types: i64 = fn_param_types(st, id)
-    let param_positions: i64 = ivec_get(declaration, 2)
-    let param_mut: i64 = ivec_get(declaration, 3)
+    let param_positions: i64 = ivec_get(declaration_signature, 1)
+    let param_mut: i64 = ivec_get(declaration_signature, 2)
     let signature: i64 = buf_new()
     if start < 0 {
         buf_push_str(signature, "EXT ")
@@ -1635,8 +1816,14 @@ fn emit_declaration(st: i64, declaration: i64) {
         set_pos(st, start)
         ivec_set(st, 18, ret_ty)
         ivec_set(st, 23, ret_ty)
+        ivec_set(st, 26, ivec_get(declaration, 2))
+        ivec_set(st, 27, ivec_get(declaration, 3))
+        ivec_set(st, 32, ivec_get(declaration, 4))
         let tail: String = parse_block(st, ret_ty != 3)
         ivec_set(st, 23, -1)
+        ivec_set(st, 26, 0)
+        ivec_set(st, 27, 0)
+        ivec_set(st, 32, 0)
         if !str_eq(tail, "") {
             let value: String = coerce_value(st, cur_pos(st) - 1, ret_ty, tail, "function body")
             emit_stmt(st, "RET", "ret", " " ++ value)
