@@ -325,9 +325,12 @@ void keel_stack_first_entry(keel_machine_ctx_t* ctx) {
 
 void keel_stack_switch(keel_machine_ctx_t* from, keel_machine_ctx_t* to, bool exiting) {
 #if defined(_WIN32)
-    (void)from;
-    (void)exiting;
+    if (fegetenv(&from->fp_env)) abort();
     SwitchToFiber(to->coro.ctx.fiber);
+    /* Preserve the C floating-point environment across every dispatch.
+     * A recycled Fiber can resume a terminal switch after its old record
+     * has been freed, so only a live context may restore from its record. */
+    if (!exiting && fesetenv(&from->fp_env)) abort();
 #else
 #if defined(KEEL_ASAN_FIBERS)
     __sanitizer_start_switch_fiber(exiting ? NULL : &from->sanitizer_fake_stack,
