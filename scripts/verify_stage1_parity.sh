@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue6|issue37] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue6|issue7|issue37] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue37)
+        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -291,6 +291,34 @@ verify_issue6_bmeta() {
     verify check "$package_dir/overlap.keel" 1 E0721
 }
 
+verify_issue7() {
+    verify run "$fixtures/core_i7_pos_annotations_comptime.keel" 0
+    verify check "$fixtures/core_i7_neg_unknown_annotation.keel" 1 E0800
+    verify check "$fixtures/core_i7_neg_annotation_target.keel" 1 E0801
+    verify check "$fixtures/core_i7_neg_annotation_conflict.keel" 1 E0802
+    verify check "$fixtures/core_i7_neg_annotation_argument.keel" 1 E0803
+    verify check "$fixtures/core_i7_neg_annotation_schema.keel" 1 E0804
+    verify check "$fixtures/core_i7_neg_allow_reason.keel" 1 E0805
+    verify check "$fixtures/core_i7_neg_allow_forbidden.keel" 1 E0806
+    verify check "$fixtures/core_i7_neg_policy_hard_error.keel" 1 E0807
+    verify check "$fixtures/core_i7_neg_policy_unknown_rule.keel" 1 E0808
+    KEEL_PREVIEWS= verify check "$fixtures/core_i7_neg_preview_disabled.keel" 1 E0809
+    verify check "$fixtures/core_i7_neg_must_use_denied.keel" 1 E0809
+    verify check "$fixtures/core_i7_neg_comptime_effect.keel" 1 E0811
+    verify check "$fixtures/core_i7_neg_comptime_budget.keel" 1 E0812
+    verify check "$fixtures/core_i7_neg_comptime_arithmetic.keel" 1 E0813
+    verify check "$fixtures/core_i7_neg_comptime_parse.keel" 1 E0814
+    verify check "$fixtures/core_i7_neg_repr_transparent.keel" 1 E0815
+    verify check "$fixtures/core_i7_neg_alignment.keel" 1 E0816
+    verify check "$fixtures/core_i7_neg_export_duplicate.keel" 1 E0818
+    verify check "$fixtures/core_i7_neg_tail_pending_defer.keel" 1 E0819
+    verify check "$fixtures/core_i7_neg_validate_constraint.keel" 1 E0820
+    verify check "$fixtures/core_i7_neg_invariant_type.keel" 1 E0821
+    verify check "$fixtures/core_i7_neg_error_payload.keel" 1 E0822
+    verify check "$fixtures/core_i7_neg_cli_duplicate.keel" 1 E0823
+    verify check "$fixtures/core_i7_neg_unknown_derive.keel" 1 E0827
+}
+
 verify_issue37() {
     verify run "$fixtures/core_i37_pos_ownership.keel" 0
     verify check "$fixtures/core_i37_neg_retired_value.keel" 1 E0700
@@ -331,6 +359,7 @@ verify_core() {
     verify_issue4
     verify_issue5
     verify_issue6
+    verify_issue7
     verify_issue37
     verify_runtime
 }
@@ -345,6 +374,7 @@ case "$gate" in
     issue4) verify_issue4 ;;
     issue5) verify_issue5 ;;
     issue6) verify_issue6 ;;
+    issue7) verify_issue7 ;;
     issue37) verify_issue37 ;;
     stage1-core) verify_core ;;
 esac
