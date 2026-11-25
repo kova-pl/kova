@@ -72,6 +72,9 @@ int run_cli(int argc, char** argv) {
             opts.emit_llvm = true;
         } else if (arg == "--check") {
             opts.fmt_check = true;
+        } else if (opts.command == Options::Command::Fmt && opts.input_path.empty() &&
+                   !arg.empty() && !arg.starts_with('-')) {
+            opts.input_path = arg;
         } else if (arg == "--emit-bmeta") {
             opts.emit_bmeta = true;
         } else if (arg == "--emit-mgr-graph") {
@@ -142,7 +145,7 @@ int execute(const Options& opts) {
         return 0;
     }
     Options eff = opts;
-    if (eff.input_path.empty() && std::filesystem::exists("keel.mod")) {
+    if (eff.command != Options::Command::Fmt && eff.input_path.empty() && std::filesystem::exists("keel.mod")) {
         std::ifstream mf("keel.mod");
         std::ostringstream mb;
         mb << mf.rdbuf();
@@ -208,6 +211,11 @@ int execute(const Options& opts) {
         }
     }
     if (eff.command == Options::Command::Fmt) {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(eff.input_path, error)) {
+            std::cerr << "error: cannot read source file `" << eff.input_path << "`\n";
+            return 2;
+        }
         std::ifstream ifs(eff.input_path, std::ios::binary);
         if (!ifs) { std::cerr << "error: cannot open `" << eff.input_path << "`\n"; return 2; }
         std::string orig;
