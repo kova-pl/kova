@@ -137,6 +137,47 @@ typedef struct {
     size_t cached_stacks;
 } keel_stack_stats_t;
 
+typedef struct keel_ws_sched keel_ws_sched_t;
+typedef struct keel_local_sched keel_local_sched_t;
+typedef struct keel_os_sched keel_os_sched_t;
+
+typedef struct {
+    uint64_t dispatch_count;
+    uint64_t idle_wait_count;
+    bool sleeping;
+} keel_ws_worker_stats_t;
+
+/* Zero max_tasks means unlimited. Zero num_workers selects the host default
+ * (at least two). Waits use an absolute monotonic deadline, or zero to wait
+ * indefinitely. Active tasks include parked tasks. A worker cannot wait for
+ * its own manager to drain. Destruction closes admission and drains; owners
+ * must serialize destruction with external API calls, including other waits.
+ * Retained wakers can still deliver wakes while destruction drains tasks. */
+keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks);
+keel_spawn_err_t keel_ws_sched_spawn(keel_ws_sched_t* sched, keel_coro_fn_t fn, void* arg);
+bool keel_ws_sched_wait_idle(keel_ws_sched_t* sched, uint64_t deadline_ns);
+void keel_ws_sched_destroy(keel_ws_sched_t* sched);
+keel_task_stats_t keel_ws_sched_stats(keel_ws_sched_t* sched);
+keel_stack_stats_t keel_ws_sched_stack_stats(keel_ws_sched_t* sched);
+size_t keel_ws_sched_num_workers(const keel_ws_sched_t* sched);
+bool keel_ws_sched_worker_stats(keel_ws_sched_t* sched, size_t index, keel_ws_worker_stats_t* out);
+
+/* Local tasks run only when the creating OS thread calls wait_idle or
+ * destroy. Foreign threads may spawn and wake tasks. Only the owner can
+ * call wait_idle or destroy, and neither may be called from one of its tasks. */
+keel_local_sched_t* keel_local_sched_create(size_t max_tasks);
+keel_spawn_err_t keel_local_sched_spawn(keel_local_sched_t* sched, keel_coro_fn_t fn, void* arg);
+bool keel_local_sched_wait_idle(keel_local_sched_t* sched, uint64_t deadline_ns);
+void keel_local_sched_destroy(keel_local_sched_t* sched);
+keel_task_stats_t keel_local_sched_stats(keel_local_sched_t* sched);
+keel_stack_stats_t keel_local_sched_stack_stats(keel_local_sched_t* sched);
+
+keel_os_sched_t* keel_os_sched_create(size_t max_tasks);
+keel_spawn_err_t keel_os_sched_spawn(keel_os_sched_t* sched, keel_coro_fn_t fn, void* arg);
+bool keel_os_sched_wait_idle(keel_os_sched_t* sched, uint64_t deadline_ns);
+void keel_os_sched_destroy(keel_os_sched_t* sched);
+keel_task_stats_t keel_os_sched_stats(keel_os_sched_t* sched);
+
 
 // Atomic[i64] with explicit memory ordering
 typedef enum {

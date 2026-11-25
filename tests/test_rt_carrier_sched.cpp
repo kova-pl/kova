@@ -103,9 +103,54 @@ void test_stack_pool() {
             "stack pool did not release its mappings");
 }
 
+void check_drained(keel_task_stats_t stats, uint64_t expected) {
+    require(stats.spawned_total == expected && stats.completed_total == expected &&
+            stats.active_tasks == 0, "incorrect scheduler task accounting");
+}
+
+void deadline_task(void* arg) {
+    auto expected_coro = *static_cast<bool*>(arg);
+    require(keel_current_carrier().hooks->is_coro == expected_coro, "wrong carrier kind");
+    keel_coro_yield();
+    auto waker = keel_coro_arm_waker();
+    require(waker.target, "deadline task failed to arm");
+    require(!keel_coro_park_with_waker(waker, keel_monotonic_now_ns() + 5'000'000),
+            "deadline task woke without a notification");
+    keel_coro_disarm_waker(waker);
+    keel_waker_release(waker);
+}
+
+void test_scheduler_deadlines() {
+    bool virtual_task = true, thread_task = false;
+    auto* ws = keel_ws_sched_create(1, 1);
+    require(ws && keel_ws_sched_spawn(ws, deadline_task, &virtual_task) == KEEL_SPAWN_OK,
+            "could not start a virtual task");
+    require(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 2 * second_ns),
+            "virtual task deadline stalled");
+    check_drained(keel_ws_sched_stats(ws), 1);
+    keel_ws_sched_destroy(ws);
+
+    auto* local = keel_local_sched_create(1);
+    require(local && keel_local_sched_spawn(local, deadline_task, &virtual_task) == KEEL_SPAWN_OK,
+            "could not start a local task");
+    require(keel_local_sched_wait_idle(local, keel_monotonic_now_ns() + 2 * second_ns),
+            "local task deadline stalled");
+    check_drained(keel_local_sched_stats(local), 1);
+    keel_local_sched_destroy(local);
+
+    auto* os = keel_os_sched_create(1);
+    require(os && keel_os_sched_spawn(os, deadline_task, &thread_task) == KEEL_SPAWN_OK,
+            "could not start an OS task");
+    require(keel_os_sched_wait_idle(os, keel_monotonic_now_ns() + 2 * second_ns),
+            "OS task deadline stalled");
+    check_drained(keel_os_sched_stats(os), 1);
+    keel_os_sched_destroy(os);
+}
+
 } // namespace
 
 int main() {
     test_stack_pool();
     test_raw_carrier_smoke();
+    test_scheduler_deadlines();
 }

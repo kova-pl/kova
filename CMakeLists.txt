@@ -100,6 +100,7 @@ add_library(keel_rt STATIC
     src/runtime/rt_coro.c
     src/runtime/rt_carrier.c
     src/runtime/rt_stack.c
+    src/runtime/rt_sched.c
     src/runtime/rt_sync.c
     src/runtime/rt_io.c
     src/runtime/rt_fs.c

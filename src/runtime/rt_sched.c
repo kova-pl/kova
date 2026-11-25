@@ -1,0 +1,558 @@
+#include "keel/runtime/rt_internal.h"
+
+#include <stdlib.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
+/* Ready work is intrusive and needs no allocation on wake or yield. A task
+ * owns exactly one queue entry from publication until the next dispatch. */
+typedef struct ready_sched ready_sched_t;
+typedef struct ready_task {
+    struct ready_task* prev;
+    struct ready_task* next;
+    ready_sched_t* sched;
+    keel_exec_rec_t* rec;
+} ready_task_t;
+
+typedef struct {
+    keel_os_mutex_t gate;
+    ready_task_t* head;
+    ready_task_t* tail;
+} ready_queue_t;
+
+typedef struct {
+    keel_os_mutex_t gate;
+    keel_os_cond_t drained;
+    keel_task_stats_t stats;
+    size_t max_tasks;
+    bool closing;
+} admission_t;
+
+typedef struct {
+    ready_sched_t* sched;
+    size_t index;
+    keel_os_thread_t thread;
+    ready_queue_t deque;
+    keel_ws_worker_stats_t stats;
+} ws_worker_t;
+
+struct ready_sched {
+    admission_t admission;
+    keel_os_cond_t work_changed;
+    uint64_t work_epoch;
+    ready_queue_t injection;
+    keel_deadline_queue_t deadlines;
+    keel_stack_pool_t stacks;
+    ws_worker_t* workers;
+    size_t num_workers;
+    size_t started;
+    bool startup_failed;
+    bool stopped;
+};
+
+struct keel_ws_sched { ready_sched_t ready; };
+struct keel_local_sched {
+    ready_sched_t ready;
+    keel_os_thread_id_t owner;
+    bool draining;
+};
+struct keel_os_sched { admission_t admission; };
+
+static KEEL_THREAD_LOCAL ws_worker_t* current_worker;
+static KEEL_THREAD_LOCAL keel_os_sched_t* current_os_mgr;
+
+static bool admission_init(admission_t* admission, size_t max_tasks) {
+    admission->max_tasks = max_tasks;
+    if (!keel_os_mutex_init(&admission->gate)) return false;
+    if (keel_os_cond_init(&admission->drained)) return true;
+    keel_os_mutex_destroy(&admission->gate);
+    return false;
+}
+
+static void admission_destroy(admission_t* admission) {
+    keel_os_cond_destroy(&admission->drained);
+    keel_os_mutex_destroy(&admission->gate);
+}
+
+static keel_spawn_err_t admission_status(const admission_t* admission) {
+    if (admission->closing) return KEEL_SPAWN_SHUTTING_DOWN;
+    if (admission->max_tasks && admission->stats.active_tasks >= admission->max_tasks) {
+        return KEEL_SPAWN_OVERLOADED;
+    }
+    return KEEL_SPAWN_OK;
+}
+
+static void admission_accept(admission_t* admission) {
+    ++admission->stats.spawned_total;
+    ++admission->stats.active_tasks;
+}
+
+static void admission_complete(admission_t* admission) {
+    keel_os_mutex_lock(&admission->gate);
+    ++admission->stats.completed_total;
+    if (--admission->stats.active_tasks == 0) keel_os_cond_broadcast(&admission->drained);
+    keel_os_mutex_unlock(&admission->gate);
+}
+
+static bool admission_wait(admission_t* admission, uint64_t deadline_ns) {
+    keel_os_mutex_lock(&admission->gate);
+    while (admission->stats.active_tasks &&
+           keel_os_cond_wait(&admission->drained, &admission->gate, deadline_ns)) {
+        /* Completion and timeouts both recheck the drain predicate. */
+    }
+    bool idle = admission->stats.active_tasks == 0;
+    keel_os_mutex_unlock(&admission->gate);
+    return idle;
+}
+
+static void admission_close(admission_t* admission) {
+    keel_os_mutex_lock(&admission->gate);
+    admission->closing = true;
+    keel_os_mutex_unlock(&admission->gate);
+}
+
+static keel_task_stats_t admission_stats(admission_t* admission) {
+    keel_os_mutex_lock(&admission->gate);
+    keel_task_stats_t result = admission->stats;
+    keel_os_mutex_unlock(&admission->gate);
+    return result;
+}
+
+static void ready_push(ready_queue_t* queue, ready_task_t* task, bool at_head) {
+    keel_os_mutex_lock(&queue->gate);
+    if (at_head) {
+        task->prev = NULL;
+        task->next = queue->head;
+        if (queue->head) queue->head->prev = task;
+        else queue->tail = task;
+        queue->head = task;
+    } else {
+        task->prev = queue->tail;
+        task->next = NULL;
+        if (queue->tail) queue->tail->next = task;
+        else queue->head = task;
+        queue->tail = task;
+    }
+    keel_os_mutex_unlock(&queue->gate);
+}
+
+static ready_task_t* ready_pop(ready_queue_t* queue, bool at_head) {
+    keel_os_mutex_lock(&queue->gate);
+    ready_task_t* task = at_head ? queue->head : queue->tail;
+    if (task) {
+        if (task->prev) task->prev->next = task->next;
+        else queue->head = task->next;
+        if (task->next) task->next->prev = task->prev;
+        else queue->tail = task->prev;
+        task->prev = task->next = NULL;
+    }
+    keel_os_mutex_unlock(&queue->gate);
+    return task;
+}
+
+static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
+    if (!admission_init(&sched->admission, max_tasks)) return false;
+    if (!keel_os_cond_init(&sched->work_changed)) goto fail_admission;
+    if (!keel_os_mutex_init(&sched->injection.gate)) goto fail_work;
+    if (!keel_stack_pool_init(&sched->stacks, 64, 8)) goto fail_queue;
+    return true;
+
+fail_queue:
+    keel_os_mutex_destroy(&sched->injection.gate);
+fail_work:
+    keel_os_cond_destroy(&sched->work_changed);
+fail_admission:
+    admission_destroy(&sched->admission);
+    return false;
+}
+
+static void ready_sched_destroy(ready_sched_t* sched) {
+    keel_stack_pool_destroy(&sched->stacks);
+    keel_os_mutex_destroy(&sched->injection.gate);
+    keel_os_cond_destroy(&sched->work_changed);
+    admission_destroy(&sched->admission);
+}
+
+/* Queue publication and its epoch update share the idle gate. Workers never
+ * hold a deque lock while acquiring the idle gate. Timer delivery and
+ * context switching also happen outside that gate. */
+static void publish_work(ready_sched_t* sched) {
+    ++sched->work_epoch;
+    keel_os_cond_signal(&sched->work_changed);
+}
+
+static void publish_task(ready_sched_t* sched, ready_task_t* task, bool resumed) {
+    ws_worker_t* worker = current_worker;
+    if (worker && worker->sched == sched) {
+        /* New local work is LIFO. Resumed work goes on the steal side so
+         * yielding gives other local tasks a chance, even with one worker. */
+        ready_push(&worker->deque, task, resumed);
+    } else {
+        ready_push(&sched->injection, task, false);
+    }
+    publish_work(sched);
+}
+
+static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
+    ready_task_t* task = owner;
+    ready_sched_t* sched = task->sched;
+    (void)rec;
+    keel_os_mutex_lock(&sched->admission.gate);
+    publish_task(sched, task, true);
+    keel_os_mutex_unlock(&sched->admission.gate);
+}
+
+static void ready_deadline_add(void* owner, keel_wake_target_t* target, uint64_t deadline_ns) {
+    ready_sched_t* sched = ((ready_task_t*)owner)->sched;
+    keel_os_mutex_lock(&sched->admission.gate);
+    uint64_t previous = keel_deadline_next(&sched->deadlines);
+    keel_deadline_insert(&sched->deadlines, target, deadline_ns);
+    if (!previous || deadline_ns < previous) publish_work(sched);
+    keel_os_mutex_unlock(&sched->admission.gate);
+}
+
+static void ready_deadline_remove(void* owner, keel_wake_target_t* target) {
+    ready_sched_t* sched = ((ready_task_t*)owner)->sched;
+    keel_os_mutex_lock(&sched->admission.gate);
+    keel_deadline_remove(&sched->deadlines, target);
+    keel_os_mutex_unlock(&sched->admission.gate);
+}
+
+static const keel_exec_scheduler_ops_t ready_ops = {
+    ready_task_woken, ready_deadline_add, ready_deadline_remove,
+};
+
+static keel_spawn_err_t ready_sched_spawn(ready_sched_t* sched, keel_coro_fn_t fn, void* arg) {
+    admission_t* admission = &sched->admission;
+    keel_os_mutex_lock(&admission->gate);
+    keel_spawn_err_t status = admission_status(admission);
+    if (status == KEEL_SPAWN_OK) {
+        ready_task_t* task = calloc(1, sizeof(*task));
+        if (task) task->rec = keel_exec_create(fn, arg, &sched->stacks);
+        if (task && task->rec) {
+            task->sched = sched;
+            keel_exec_attach(task->rec, task, &ready_ops);
+            admission_accept(admission);
+            publish_task(sched, task, false);
+        } else {
+            free(task);
+            status = KEEL_SPAWN_OVERLOADED;
+        }
+    }
+    keel_os_mutex_unlock(&admission->gate);
+    return status;
+}
+
+static void dispatch_task(ready_sched_t* sched, ready_task_t* task, keel_machine_ctx_t* machine) {
+    keel_exec_rec_t* rec = task->rec;
+    if (keel_exec_dispatch(rec, machine)) {
+        keel_exec_dispose(rec);
+        free(task);
+        admission_complete(&sched->admission);
+    }
+}
+
+static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen) {
+    ready_sched_t* sched = worker->sched;
+    ready_task_t* task = ready_pop(&sched->injection, true);
+    if (!task) task = ready_pop(&worker->deque, false);
+    if (task) return task;
+
+    size_t victim = worker->index;
+    for (size_t i = 1; i < sched->num_workers; ++i) {
+        if (++victim == sched->num_workers) victim = 0;
+        task = ready_pop(&sched->workers[victim].deque, true);
+        if (task) {
+            *stolen = true;
+            return task;
+        }
+    }
+    return NULL;
+}
+
+static ready_task_t* worker_wait_for_work(ws_worker_t* worker, keel_wake_target_t** expired) {
+    ready_sched_t* sched = worker->sched;
+    bool stolen = false;
+    ready_task_t* task = worker_take(worker, &stolen);
+    keel_os_mutex_lock(&sched->admission.gate);
+    for (;;) {
+        *expired = keel_deadline_pop(&sched->deadlines, keel_monotonic_now_ns());
+        if (*expired || task || sched->stopped) break;
+        /* Close the gap between the optimistic poll and the sleep commit. */
+        task = worker_take(worker, &stolen);
+        if (task) break;
+        uint64_t epoch = sched->work_epoch;
+        uint64_t deadline = keel_deadline_next(&sched->deadlines);
+        worker->stats.sleeping = true;
+        do {
+            ++worker->stats.idle_wait_count;
+        } while (keel_os_cond_wait(&sched->work_changed, &sched->admission.gate, deadline) &&
+                 epoch == sched->work_epoch);
+        worker->stats.sleeping = false;
+    }
+    if (task) {
+        ++worker->stats.dispatch_count;
+        if (stolen) ++sched->admission.stats.steal_count;
+    }
+    keel_os_mutex_unlock(&sched->admission.gate);
+    return task;
+}
+
+static void worker_main(void* arg) {
+    ws_worker_t* worker = arg;
+    ready_sched_t* sched = worker->sched;
+    keel_machine_ctx_t machine = {0};
+    bool converted;
+    bool prepared = keel_stack_enter_thread(&machine, &converted);
+    keel_os_mutex_lock(&sched->admission.gate);
+    ++sched->started;
+    if (!prepared) sched->startup_failed = true;
+    keel_os_cond_broadcast(&sched->work_changed);
+    keel_os_mutex_unlock(&sched->admission.gate);
+    if (!prepared) return;
+
+    current_worker = worker;
+    for (;;) {
+        keel_wake_target_t* expired;
+        ready_task_t* task = worker_wait_for_work(worker, &expired);
+        if (!task && !expired) break;
+        if (expired) keel_deadline_deliver(expired);
+        if (task) dispatch_task(sched, task, &machine);
+    }
+    current_worker = NULL;
+    keel_stack_leave_thread(converted);
+}
+
+static void workers_stop(ready_sched_t* sched, size_t started) {
+    keel_os_mutex_lock(&sched->admission.gate);
+    sched->stopped = true;
+    ++sched->work_epoch;
+    keel_os_cond_broadcast(&sched->work_changed);
+    keel_os_mutex_unlock(&sched->admission.gate);
+    for (size_t i = 0; i < started; ++i) keel_os_thread_join(sched->workers[i].thread);
+}
+
+static size_t default_workers(void) {
+#if defined(_WIN32)
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    long count = (long)info.dwNumberOfProcessors;
+#else
+    long count = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    if (count < 2) return 2;
+    return count <= 32 ? (size_t)count : 32;
+}
+
+keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks) {
+    keel_ws_sched_t* manager = calloc(1, sizeof(*manager));
+    if (!manager) return NULL;
+    ready_sched_t* sched = &manager->ready;
+    if (!ready_sched_init(sched, max_tasks)) {
+        free(manager);
+        return NULL;
+    }
+    sched->num_workers = num_workers ? num_workers : default_workers();
+    sched->workers = calloc(sched->num_workers, sizeof(*sched->workers));
+    size_t initialized = 0, started = 0;
+    if (!sched->workers) goto fail;
+    for (; initialized < sched->num_workers; ++initialized) {
+        ws_worker_t* worker = &sched->workers[initialized];
+        worker->sched = sched;
+        worker->index = initialized;
+        if (!keel_os_mutex_init(&worker->deque.gate)) goto fail;
+    }
+    for (; started < sched->num_workers; ++started) {
+        ws_worker_t* worker = &sched->workers[started];
+        if (!keel_os_thread_start(&worker->thread, worker_main, worker)) goto fail;
+    }
+    keel_os_mutex_lock(&sched->admission.gate);
+    while (sched->started != started) {
+        keel_os_cond_wait(&sched->work_changed, &sched->admission.gate, 0);
+    }
+    bool failed = sched->startup_failed;
+    keel_os_mutex_unlock(&sched->admission.gate);
+    if (!failed) return manager;
+
+fail:
+    if (started) workers_stop(sched, started);
+    for (size_t i = 0; i < initialized; ++i) keel_os_mutex_destroy(&sched->workers[i].deque.gate);
+    free(sched->workers);
+    ready_sched_destroy(sched);
+    free(manager);
+    return NULL;
+}
+
+keel_spawn_err_t keel_ws_sched_spawn(keel_ws_sched_t* sched, keel_coro_fn_t fn, void* arg) {
+    return sched ? ready_sched_spawn(&sched->ready, fn, arg) : KEEL_SPAWN_SHUTTING_DOWN;
+}
+
+bool keel_ws_sched_wait_idle(keel_ws_sched_t* sched, uint64_t deadline_ns) {
+    if (!sched || (current_worker && current_worker->sched == &sched->ready)) return false;
+    return admission_wait(&sched->ready.admission, deadline_ns);
+}
+
+void keel_ws_sched_destroy(keel_ws_sched_t* sched) {
+    if (!sched) return;
+    admission_close(&sched->ready.admission);
+    if (!keel_ws_sched_wait_idle(sched, 0)) abort();
+    workers_stop(&sched->ready, sched->ready.num_workers);
+    for (size_t i = 0; i < sched->ready.num_workers; ++i) {
+        keel_os_mutex_destroy(&sched->ready.workers[i].deque.gate);
+    }
+    free(sched->ready.workers);
+    ready_sched_destroy(&sched->ready);
+    free(sched);
+}
+
+keel_task_stats_t keel_ws_sched_stats(keel_ws_sched_t* sched) {
+    return sched ? admission_stats(&sched->ready.admission) : (keel_task_stats_t){0};
+}
+
+keel_stack_stats_t keel_ws_sched_stack_stats(keel_ws_sched_t* sched) {
+    return sched ? keel_stack_pool_stats(&sched->ready.stacks) : (keel_stack_stats_t){0};
+}
+
+size_t keel_ws_sched_num_workers(const keel_ws_sched_t* sched) {
+    return sched ? sched->ready.num_workers : 0;
+}
+
+bool keel_ws_sched_worker_stats(keel_ws_sched_t* sched, size_t index, keel_ws_worker_stats_t* out) {
+    if (!sched || !out || index >= sched->ready.num_workers) return false;
+    keel_os_mutex_lock(&sched->ready.admission.gate);
+    *out = sched->ready.workers[index].stats;
+    keel_os_mutex_unlock(&sched->ready.admission.gate);
+    return true;
+}
+
+keel_local_sched_t* keel_local_sched_create(size_t max_tasks) {
+    keel_local_sched_t* sched = calloc(1, sizeof(*sched));
+    if (!sched) return NULL;
+    if (!ready_sched_init(&sched->ready, max_tasks)) {
+        free(sched);
+        return NULL;
+    }
+    sched->owner = keel_os_thread_id();
+    return sched;
+}
+
+keel_spawn_err_t keel_local_sched_spawn(keel_local_sched_t* sched, keel_coro_fn_t fn, void* arg) {
+    return sched ? ready_sched_spawn(&sched->ready, fn, arg) : KEEL_SPAWN_SHUTTING_DOWN;
+}
+
+bool keel_local_sched_wait_idle(keel_local_sched_t* manager, uint64_t deadline_ns) {
+    if (!manager || !keel_os_thread_is_current(manager->owner) || manager->draining) return false;
+    ready_sched_t* sched = &manager->ready;
+    keel_machine_ctx_t machine = {0};
+    bool converted;
+    if (!keel_stack_enter_thread(&machine, &converted)) return false;
+    manager->draining = true;
+    keel_os_mutex_lock(&sched->admission.gate);
+    while (sched->admission.stats.active_tasks) {
+        uint64_t now = keel_monotonic_now_ns();
+        if (deadline_ns && now >= deadline_ns) break;
+        keel_wake_target_t* expired = keel_deadline_pop(&sched->deadlines, now);
+        if (expired) {
+            keel_os_mutex_unlock(&sched->admission.gate);
+            keel_deadline_deliver(expired);
+            keel_os_mutex_lock(&sched->admission.gate);
+            continue;
+        }
+        ready_task_t* task = ready_pop(&sched->injection, true);
+        if (task) {
+            keel_os_mutex_unlock(&sched->admission.gate);
+            dispatch_task(sched, task, &machine);
+            keel_os_mutex_lock(&sched->admission.gate);
+        } else {
+            uint64_t next = keel_deadline_next(&sched->deadlines);
+            if (deadline_ns && (!next || deadline_ns < next)) next = deadline_ns;
+            keel_os_cond_wait(&sched->work_changed, &sched->admission.gate, next);
+        }
+    }
+    bool idle = sched->admission.stats.active_tasks == 0;
+    keel_os_mutex_unlock(&sched->admission.gate);
+    manager->draining = false;
+    keel_stack_leave_thread(converted);
+    return idle;
+}
+
+void keel_local_sched_destroy(keel_local_sched_t* sched) {
+    if (!sched) return;
+    admission_close(&sched->ready.admission);
+    if (!keel_local_sched_wait_idle(sched, 0)) abort();
+    ready_sched_destroy(&sched->ready);
+    free(sched);
+}
+
+keel_task_stats_t keel_local_sched_stats(keel_local_sched_t* sched) {
+    return sched ? admission_stats(&sched->ready.admission) : (keel_task_stats_t){0};
+}
+
+keel_stack_stats_t keel_local_sched_stack_stats(keel_local_sched_t* sched) {
+    return sched ? keel_stack_pool_stats(&sched->ready.stacks) : (keel_stack_stats_t){0};
+}
+
+typedef struct {
+    keel_os_sched_t* sched;
+    keel_exec_rec_t* rec;
+} os_task_t;
+
+static void os_task_main(void* arg) {
+    os_task_t task = *(os_task_t*)arg;
+    free(arg);
+    current_os_mgr = task.sched;
+    keel_exec_run_thread(task.rec);
+    keel_exec_dispose(task.rec);
+    current_os_mgr = NULL;
+    admission_complete(&task.sched->admission);
+}
+
+keel_os_sched_t* keel_os_sched_create(size_t max_tasks) {
+    keel_os_sched_t* sched = calloc(1, sizeof(*sched));
+    if (!sched) return NULL;
+    if (admission_init(&sched->admission, max_tasks)) return sched;
+    free(sched);
+    return NULL;
+}
+
+keel_spawn_err_t keel_os_sched_spawn(keel_os_sched_t* sched, keel_coro_fn_t fn, void* arg) {
+    if (!sched) return KEEL_SPAWN_SHUTTING_DOWN;
+    admission_t* admission = &sched->admission;
+    keel_os_mutex_lock(&admission->gate);
+    keel_spawn_err_t status = admission_status(admission);
+    if (status == KEEL_SPAWN_OK) {
+        os_task_t* task = calloc(1, sizeof(*task));
+        if (task) {
+            task->sched = sched;
+            task->rec = keel_exec_create_thread(fn, arg);
+        }
+        keel_os_thread_t thread;
+        if (task && task->rec && keel_os_thread_start(&thread, os_task_main, task)) {
+            admission_accept(admission);
+            keel_os_thread_detach(thread);
+        } else {
+            if (task && task->rec) keel_exec_dispose(task->rec);
+            free(task);
+            status = KEEL_SPAWN_OVERLOADED;
+        }
+    }
+    keel_os_mutex_unlock(&admission->gate);
+    return status;
+}
+
+bool keel_os_sched_wait_idle(keel_os_sched_t* sched, uint64_t deadline_ns) {
+    return sched && current_os_mgr != sched && admission_wait(&sched->admission, deadline_ns);
+}
+
+void keel_os_sched_destroy(keel_os_sched_t* sched) {
+    if (!sched) return;
+    admission_close(&sched->admission);
+    if (!keel_os_sched_wait_idle(sched, 0)) abort();
+    admission_destroy(&sched->admission);
+    free(sched);
+}
+
+keel_task_stats_t keel_os_sched_stats(keel_os_sched_t* sched) {
+    return sched ? admission_stats(&sched->admission) : (keel_task_stats_t){0};
+}
