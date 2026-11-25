@@ -269,6 +269,28 @@ fn kir_fragment_parts(fragment: String) -> i64 {
     return parts
 }
 
+fn generator_has_control(fragment: String) -> bool {
+    if !str_starts_with(fragment, "(") { return false }
+    let parts: i64 = kir_fragment_parts(fragment)
+    let head: String = svec_get(parts, 0)
+    if str_eq(head, "gen_yield") || str_eq(head, "gen_defer") || str_eq(head, "ret") ||
+        str_eq(head, "break") || str_eq(head, "continue") { return true }
+    let mut i: i64 = 1
+    while i < svec_len(parts) {
+        if generator_has_control(svec_get(parts, i)) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn materialize_generator_value(st: CompilerState, value: String) -> String {
+    if read_state_cell(st.current_generator) == 0 { return value }
+    let ty: i64 = get_last_ty(st)
+    if read_state_cell(st.return_ty) == -2 || ty < 0 || ty == 3 { return value }
+    if !generator_has_control(value) { return value }
+    return temporary_value(st, ty, value)
+}
+
 struct GeneratorLowering {
     error: String,
     names: i64,
@@ -433,14 +455,22 @@ fn generator_scope(scope: i64, clauses: String) -> i64 {
 }
 
 fn compile_generator_expr(lower: GeneratorLowering, scope: i64, active: i64, loop: i64, next: i64, expr: String) -> i64 {
+    return compile_generator_value(lower, scope, active, loop, next, "", expr)
+}
+
+fn compile_generator_value(lower: GeneratorLowering, scope: i64, active: i64, loop: i64, next: i64, place: String, expr: String) -> i64 {
     let parts: i64 = kir_fragment_parts(expr)
     let head: String = svec_get(parts, 0)
-    if str_eq(head, "ifexpr") && str_eq(svec_get(parts, 1), "void") {
-        let yes: i64 = compile_generator_expr(lower, scope, active, loop, next, svec_get(parts, 3))
-        let no: i64 = compile_generator_expr(lower, scope, active, loop, next, svec_get(parts, 4))
+    if str_eq(head, "block") {
+        return compile_generator_block_to(lower, scope, active, loop, next, place, expr)
+    }
+    let control: bool = str_eq(svec_get(parts, 1), "void") || generator_has_control(expr)
+    if str_eq(head, "ifexpr") && control {
+        let yes: i64 = compile_generator_value(lower, scope, active, loop, next, place, svec_get(parts, 3))
+        let no: i64 = compile_generator_value(lower, scope, active, loop, next, place, svec_get(parts, 4))
         return generator_node(lower, scope, generator_conditional(svec_get(parts, 2), yes, no))
     }
-    if str_eq(head, "with_expr") && str_eq(svec_get(parts, 1), "void") {
+    if str_eq(head, "with_expr") && control {
         let last: i64 = svec_len(parts) - 1
         let mut i: i64 = 2
         let mut clauses: String = ""
@@ -454,9 +484,11 @@ fn compile_generator_expr(lower: GeneratorLowering, scope: i64, active: i64, loo
             if str_starts_with(clauses, " (ctx ") { clauses = " none" ++ clauses }
             inner = generator_scope(scope, clauses)
         }
-        return compile_generator_block(lower, inner, active, loop, next, svec_get(parts, last))
+        return compile_generator_block_to(lower, inner, active, loop, next, place, svec_get(parts, last))
     }
-    return generator_node(lower, scope, " (expr " ++ expr ++ ")" ++ generator_transition(next))
+    let mut stmt: String = " (expr " ++ expr ++ ")"
+    if !str_eq(place, "") { stmt = " (set " ++ place ++ " " ++ expr ++ ")" }
+    return generator_node(lower, scope, stmt ++ generator_transition(next))
 }
 
 fn compile_generator_for(lower: GeneratorLowering, scope: i64, active: i64, next: i64, parts: i64) -> i64 {
@@ -531,14 +563,35 @@ fn compile_generator_statement(lower: GeneratorLowering, scope: i64, active: i64
         let name: String = svec_get(parts, 1)
         let ty: String = svec_get(parts, 2)
         let value: String = svec_get(parts, 3)
-        if str_eq(name, "_") { return generator_node(lower, scope, " (expr " ++ value ++ ")" ++ generator_transition(next)) }
+        if str_eq(name, "_") || str_eq(ty, "void") {
+            return compile_generator_expr(lower, scope, active, loop, next, value)
+        }
         let slot: String = generator_slot(lower, name, ty)
-        return generator_node(lower, scope, " (set " ++ slot ++ " " ++ value ++ ")" ++ generator_transition(next))
+        return compile_generator_value(lower, scope, active, loop, next, slot, value)
+    }
+    if (str_eq(head, "set") || str_eq(head, "update")) && generator_has_control(stmt) {
+        let rhs_pos: i64 = svec_len(parts) - 1
+        let rhs: String = svec_get(parts, rhs_pos)
+        let rhs_form: i64 = kir_fragment_parts(rhs)
+        let ty: String = svec_get(rhs_form, 1)
+        let slot: String = generator_slot(lower, "$gen.assign." ++ i64_text(svec_len(lower.bodies)), ty)
+        let mut set: String = " (" ++ head
+        let mut i: i64 = 1
+        while i < rhs_pos {
+            set = set ++ " " ++ svec_get(parts, i)
+            i += 1
+        }
+        let assign: i64 = generator_node(lower, scope, set ++ " " ++ slot ++ ")" ++ generator_transition(next))
+        return compile_generator_value(lower, scope, active, loop, assign, slot, rhs)
     }
     return generator_node(lower, scope, " " ++ stmt ++ generator_transition(next))
 }
 
 fn compile_generator_block(lower: GeneratorLowering, scope: i64, parent: i64, loop: i64, next: i64, block: String) -> i64 {
+    return compile_generator_block_to(lower, scope, parent, loop, next, "", block)
+}
+
+fn compile_generator_block_to(lower: GeneratorLowering, scope: i64, parent: i64, loop: i64, next: i64, place: String, block: String) -> i64 {
     let statements: i64 = kir_fragment_parts(block)
     let active: i64 = ivec_new()
     generator_append_numbers(active, parent)
@@ -553,7 +606,13 @@ fn compile_generator_block(lower: GeneratorLowering, scope: i64, parent: i64, lo
     let mut target: i64 = generator_cleanup_nodes(lower, active, ivec_len(parent), next)
     while i > 1 {
         i -= 1
-        target = compile_generator_statement(lower, scope, active, loop, target, svec_get(statements, i))
+        let stmt: String = svec_get(statements, i)
+        if !str_eq(place, "") && str_starts_with(stmt, "(tail ") {
+            let tail: i64 = kir_fragment_parts(stmt)
+            target = compile_generator_value(lower, scope, active, loop, target, place, svec_get(tail, 1))
+        } else {
+            target = compile_generator_statement(lower, scope, active, loop, target, stmt)
+        }
     }
     return target
 }
