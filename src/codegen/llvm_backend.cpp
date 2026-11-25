@@ -1,4 +1,8 @@
 #include "keel/codegen/llvm_backend.hpp"
+#include "keel/codegen/kir_backend.h"
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include "keel/ir/analysis.hpp"
 
 #include <llvm/IR/DIBuilder.h>
@@ -1402,6 +1406,343 @@ bool LlvmBackend::link_executable(const std::string& obj_path,
         return false;
     }
     return true;
+}
+
+
+namespace {
+
+struct KirParser {
+    std::string_view src;
+    size_t pos = 0;
+    sema::TypePool& tp;
+
+    void skip_ws() {
+        while (pos < src.size() && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r')) ++pos;
+    }
+
+    std::string read_atom() {
+        skip_ws();
+        size_t start = pos;
+        while (pos < src.size() && src[pos] != ' ' && src[pos] != '\t' &&
+               src[pos] != '\n' && src[pos] != '\r' && src[pos] != '(' && src[pos] != ')') {
+            ++pos;
+        }
+        return std::string(src.substr(start, pos - start));
+    }
+
+    std::string read_quoted() {
+        skip_ws();
+        if (pos >= src.size() || src[pos] != '"') return {};
+        ++pos;
+        std::string out;
+        while (pos < src.size() && src[pos] != '"') {
+            if (src[pos] == '\\' && pos + 1 < src.size()) {
+                ++pos;
+                switch (src[pos]) {
+                    case 'n': out.push_back('\n'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    default: out.push_back(src[pos]); break;
+                }
+            } else {
+                out.push_back(src[pos]);
+            }
+            ++pos;
+        }
+        if (pos < src.size() && src[pos] == '"') ++pos;
+        return out;
+    }
+
+    sema::SemTypeId parse_ty(const std::string& t) {
+        if (t == "i64") return tp.i64_type();
+        if (t == "str" || t == "String") return tp.string_type();
+        if (t == "bool") return tp.bool_type();
+        return tp.void_type();
+    }
+
+    TokenKind parse_binop(const std::string& op) {
+        if (op == "+") return TokenKind::Plus;
+        if (op == "-") return TokenKind::Minus;
+        if (op == "*") return TokenKind::Star;
+        if (op == "/") return TokenKind::Slash;
+        if (op == "%") return TokenKind::Percent;
+        if (op == "==") return TokenKind::EqEq;
+        if (op == "!=") return TokenKind::BangEq;
+        if (op == "<") return TokenKind::Lt;
+        if (op == "<=") return TokenKind::Le;
+        if (op == ">") return TokenKind::Gt;
+        if (op == ">=") return TokenKind::Ge;
+        if (op == "&&") return TokenKind::AmpAmp;
+        if (op == "||") return TokenKind::PipePipe;
+        if (op == "++") return TokenKind::PlusPlus;
+        return TokenKind::Plus;
+    }
+
+    ir::IrExprPtr parse_expr(const std::unordered_map<std::string, sema::SemTypeId>& vars,
+                             const std::unordered_map<std::string, sema::SemTypeId>& fn_rets) {
+        skip_ws();
+        if (pos >= src.size() || src[pos] != '(') {
+            return std::make_unique<ir::IrExpr>(ir::IrExpr{tp.i64_type(), ir::IrIntLit{0}});
+        }
+        ++pos;  // '('
+        std::string head = read_atom();
+        ir::IrExprPtr res;
+        if (head == "int") {
+            std::string num = read_atom();
+            int64_t v = 0;
+            try { v = std::stoll(num); } catch (...) {}
+            res = std::make_unique<ir::IrExpr>(ir::IrExpr{tp.i64_type(), ir::IrIntLit{v}});
+        } else if (head == "str") {
+            std::string sv = read_quoted();
+            res = std::make_unique<ir::IrExpr>(ir::IrExpr{tp.string_type(), ir::IrStringLit{std::move(sv)}});
+        } else if (head == "bool") {
+            std::string bv = read_atom();
+            res = std::make_unique<ir::IrExpr>(ir::IrExpr{tp.bool_type(), ir::IrBoolLit{bv == "1" || bv == "true"}});
+        } else if (head == "var") {
+            std::string vn = read_atom();
+            sema::SemTypeId vt = vars.contains(vn) ? vars.at(vn) : tp.i64_type();
+            res = std::make_unique<ir::IrExpr>(ir::IrExpr{vt, ir::IrVar{std::move(vn)}});
+        } else if (head == "un") {
+            std::string op = read_atom();
+            auto e = parse_expr(vars, fn_rets);
+            TokenKind tk = (op == "!") ? TokenKind::Bang : TokenKind::Minus;
+            sema::SemTypeId rt = (tk == TokenKind::Bang) ? tp.bool_type() : tp.i64_type();
+            res = std::make_unique<ir::IrExpr>(ir::IrExpr{rt, ir::IrUnary{tk, std::move(e)}});
+        } else if (head == "bin") {
+            std::string op = read_atom();
+            auto l = parse_expr(vars, fn_rets);
+            auto r = parse_expr(vars, fn_rets);
+            TokenKind tk = parse_binop(op);
+            sema::SemTypeId rt = tp.i64_type();
+            if (tk == TokenKind::EqEq || tk == TokenKind::BangEq || tk == TokenKind::Lt ||
+                tk == TokenKind::Le || tk == TokenKind::Gt || tk == TokenKind::Ge ||
+                tk == TokenKind::AmpAmp || tk == TokenKind::PipePipe) {
+                rt = tp.bool_type();
+            } else if (tk == TokenKind::PlusPlus) {
+                rt = tp.string_type();
+            }
+            res = std::make_unique<ir::IrExpr>(ir::IrExpr{rt, ir::IrBinary{tk, std::move(l), std::move(r)}});
+        } else if (head == "call") {
+            std::string callee = read_atom();
+            std::vector<ir::IrExprPtr> args;
+            skip_ws();
+            while (pos < src.size() && src[pos] != ')') {
+                args.push_back(parse_expr(vars, fn_rets));
+                skip_ws();
+            }
+            sema::SemTypeId rt = fn_rets.contains(callee) ? fn_rets.at(callee) : tp.i64_type();
+            res = std::make_unique<ir::IrExpr>(ir::IrExpr{rt, ir::IrCall{std::move(callee), std::move(args)}});
+        } else {
+            res = std::make_unique<ir::IrExpr>(ir::IrExpr{tp.void_type(), ir::IrVoidLit{}});
+        }
+        skip_ws();
+        if (pos < src.size() && src[pos] == ')') ++pos;
+        return res;
+    }
+};
+
+bool deserialize_kir_module(std::string_view kir_text, sema::TypePool& tp, ir::IrModule& mod, std::string& err) {
+    mod = ir::IrModule{};
+    mod.package_name = "stage1_kir";
+    mod.types = &tp;
+
+    std::unordered_map<std::string, sema::SemTypeId> fn_rets;
+    fn_rets["println"] = tp.void_type();
+    fn_rets["print_str"] = tp.void_type();
+    fn_rets["print_i64"] = tp.void_type();
+    fn_rets["print_bool"] = tp.void_type();
+    fn_rets["assert_eq"] = tp.void_type();
+
+    std::vector<std::string> lines;
+    std::istringstream iss{std::string(kir_text)};
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t first = line.find_first_not_of(" \t");
+        if (first == std::string::npos) continue;
+        lines.push_back(line.substr(first));
+    }
+
+    // Pass 1: register all EXT and FN return types
+    for (const auto& l : lines) {
+        KirParser kp{l, 0, tp};
+        std::string kw = kp.read_atom();
+        if (kw == "EXT" || kw == "FN") {
+            std::string name = kp.read_atom();
+            std::string rty = kp.read_atom();
+            fn_rets[name] = kp.parse_ty(rty);
+        }
+    }
+
+    // Pass 2: build IrFunctions and statement trees
+    size_t i = 0;
+    while (i < lines.size()) {
+        KirParser kp{lines[i], 0, tp};
+        std::string kw = kp.read_atom();
+        if (kw == "KIR") {
+            ++i;
+            continue;
+        }
+        if (kw == "EXT") {
+            ir::IrFunction ext;
+            ext.name = kp.read_atom();
+            ext.ret_type = kp.parse_ty(kp.read_atom());
+            ext.is_extern = true;
+            int pi = 0;
+            while (true) {
+                std::string pt = kp.read_atom();
+                if (pt.empty()) break;
+                ext.params.push_back(ir::IrParam{"p" + std::to_string(pi++), kp.parse_ty(pt)});
+            }
+            mod.functions.push_back(std::move(ext));
+            ++i;
+            continue;
+        }
+        if (kw == "FN") {
+            ir::IrFunction fn;
+            fn.name = kp.read_atom();
+            fn.ret_type = kp.parse_ty(kp.read_atom());
+            std::unordered_map<std::string, sema::SemTypeId> vars;
+            while (true) {
+                std::string pspec = kp.read_atom();
+                if (pspec.empty()) break;
+                size_t col = pspec.find(':');
+                std::string pn = col == std::string::npos ? pspec : pspec.substr(0, col);
+                sema::SemTypeId pt = col == std::string::npos ? tp.i64_type() : kp.parse_ty(pspec.substr(col + 1));
+                vars[pn] = pt;
+                fn.params.push_back(ir::IrParam{pn, pt});
+            }
+            ++i;
+
+            // Stack of active statement blocks for IF/ELSE/WHILE nesting
+            struct Frame {
+                enum class Kind { Root, IfThen, IfElse, While };
+                Kind kind;
+                std::vector<ir::IrStmtPtr> stmts;
+                ir::IrExprPtr cond;
+                std::vector<ir::IrStmtPtr> then_stmts;
+            };
+            std::vector<Frame> stack;
+            stack.push_back(Frame{Frame::Kind::Root, {}, {}, {}});
+
+            while (i < lines.size()) {
+                KirParser sp{lines[i], 0, tp};
+                std::string skw = sp.read_atom();
+                if (skw == "ENDFN") { ++i; break; }
+                if (skw == "LET") {
+                    std::string vn = sp.read_atom();
+                    sema::SemTypeId vt = sp.parse_ty(sp.read_atom());
+                    auto init = sp.parse_expr(vars, fn_rets);
+                    vars[vn] = vt;
+                    stack.back().stmts.push_back(std::make_unique<ir::IrStmt>(
+                        ir::IrStmt{ir::IrLet{vn, vt, true, std::move(init)}}));
+                } else if (skw == "SET") {
+                    std::string vn = sp.read_atom();
+                    auto val = sp.parse_expr(vars, fn_rets);
+                    sema::SemTypeId vt = vars.contains(vn) ? vars.at(vn) : tp.i64_type();
+                    auto tgt = std::make_unique<ir::IrExpr>(ir::IrExpr{vt, ir::IrVar{vn}});
+                    stack.back().stmts.push_back(std::make_unique<ir::IrStmt>(
+                        ir::IrStmt{ir::IrAssign{TokenKind::Eq, std::move(tgt), std::move(val)}}));
+                } else if (skw == "EXPR") {
+                    auto e = sp.parse_expr(vars, fn_rets);
+                    stack.back().stmts.push_back(std::make_unique<ir::IrStmt>(
+                        ir::IrStmt{ir::IrExprStmt{std::move(e)}}));
+                } else if (skw == "RET") {
+                    sp.skip_ws();
+                    ir::IrExprPtr rv;
+                    if (sp.pos < sp.src.size()) rv = sp.parse_expr(vars, fn_rets);
+                    stack.back().stmts.push_back(std::make_unique<ir::IrStmt>(
+                        ir::IrStmt{ir::IrReturn{std::move(rv)}}));
+                } else if (skw == "BREAK") {
+                    stack.back().stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{ir::IrBreak{}}));
+                } else if (skw == "IF") {
+                    auto cond = sp.parse_expr(vars, fn_rets);
+                    stack.push_back(Frame{Frame::Kind::IfThen, {}, std::move(cond), {}});
+                } else if (skw == "ELSE") {
+                    if (stack.size() >= 2 && stack.back().kind == Frame::Kind::IfThen) {
+                        stack.back().then_stmts = std::move(stack.back().stmts);
+                        stack.back().stmts.clear();
+                        stack.back().kind = Frame::Kind::IfElse;
+                    }
+                } else if (skw == "ENDIF") {
+                    if (stack.size() >= 2) {
+                        Frame f = std::move(stack.back());
+                        stack.pop_back();
+                        std::vector<ir::IrStmtPtr> th, el;
+                        if (f.kind == Frame::Kind::IfThen) th = std::move(f.stmts);
+                        else { th = std::move(f.then_stmts); el = std::move(f.stmts); }
+                        stack.back().stmts.push_back(std::make_unique<ir::IrStmt>(
+                            ir::IrStmt{ir::IrIf{std::move(f.cond), std::move(th), std::move(el)}}));
+                    }
+                } else if (skw == "WHILE") {
+                    auto cond = sp.parse_expr(vars, fn_rets);
+                    stack.push_back(Frame{Frame::Kind::While, {}, std::move(cond), {}});
+                } else if (skw == "ENDWHILE") {
+                    if (stack.size() >= 2 && stack.back().kind == Frame::Kind::While) {
+                        Frame f = std::move(stack.back());
+                        stack.pop_back();
+                        stack.back().stmts.push_back(std::make_unique<ir::IrStmt>(
+                            ir::IrStmt{ir::IrWhile{std::move(f.cond), std::move(f.stmts)}}));
+                    }
+                }
+                ++i;
+            }
+            fn.body = std::move(stack.front().stmts);
+            mod.functions.push_back(std::move(fn));
+            continue;
+        }
+        err = "unexpected KIR directive: " + kw;
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+extern "C" int64_t keel_backend_compile_kir(const char* kir_text,
+                                            const char* out_exe_path,
+                                            const char* keep_obj_path,
+                                            int64_t release_opt,
+                                            int64_t link_self_backend) {
+    if (!kir_text || !out_exe_path) return 1;
+    sema::TypePool tp;
+    ir::IrModule mod;
+    std::string err;
+    if (!deserialize_kir_module(kir_text, tp, mod, err)) {
+        fprintf(stderr, "kir deserialize error: %s\n", err.c_str());
+        return 2;
+    }
+
+    std::string obj_path = (keep_obj_path && keep_obj_path[0] != '\0')
+                               ? std::string(keep_obj_path)
+                               : (std::filesystem::current_path() / ".keel_kir_tmp.o").string();
+    LlvmBackend backend;
+    if (!backend.compile_object(mod, obj_path, err, CodegenOptions{release_opt != 0})) {
+        fprintf(stderr, "kir compile_object error: %s\n", err.c_str());
+        return 3;
+    }
+
+    std::vector<std::string> extra_libs;
+    if (link_self_backend != 0) {
+        // Read exact linker flags from build/keel_backend_libs.rsp when self-linking Stage-2/3
+        std::filesystem::path rsp = std::filesystem::path(KEEL_RT_LIB_PATH).parent_path() / "keel_backend_libs.rsp";
+        std::ifstream ifs(rsp);
+        std::string tok;
+        while (ifs >> tok) extra_libs.push_back(tok);
+    }
+
+    bool ok = LlvmBackend::link_executable(obj_path, out_exe_path, err, extra_libs);
+    if (!keep_obj_path || keep_obj_path[0] == '\0') {
+        std::error_code ec;
+        std::filesystem::remove(obj_path, ec);
+    }
+    if (!ok) {
+        fprintf(stderr, "kir link_executable error: %s\n", err.c_str());
+        return 4;
+    }
+    return 0;
 }
 
 }  // namespace keel::codegen

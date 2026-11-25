@@ -657,3 +657,125 @@ void keel_buf_free(int64_t h) {
     free(b->data);
     free(b);
 }
+
+// ── Bootstrap-friendly handle-based Vec<i64> / Vec<str> & i64-returning buf ops ──
+
+typedef struct {
+    int64_t* data;
+    size_t len;
+    size_t cap;
+} keel_c_ivec_t;
+
+typedef struct {
+    char** data;
+    size_t len;
+    size_t cap;
+} keel_c_svec_t;
+
+int64_t keel_ivec_new(void) {
+    keel_c_ivec_t* v = (keel_c_ivec_t*)calloc(1, sizeof(keel_c_ivec_t));
+    return (int64_t)(uintptr_t)v;
+}
+
+int64_t keel_ivec_push(int64_t h, int64_t val) {
+    keel_c_ivec_t* v = (keel_c_ivec_t*)(uintptr_t)h;
+    if (!v) return -1;
+    if (v->len == v->cap) {
+        size_t nc = v->cap ? v->cap * 2 : 64;
+        int64_t* nd = (int64_t*)realloc(v->data, nc * sizeof(int64_t));
+        if (!nd) return -1;
+        v->data = nd;
+        v->cap = nc;
+    }
+    v->data[v->len] = val;
+    return (int64_t)(v->len++);
+}
+
+int64_t keel_ivec_get(int64_t h, int64_t idx) {
+    keel_c_ivec_t* v = (keel_c_ivec_t*)(uintptr_t)h;
+    if (!v || idx < 0 || (size_t)idx >= v->len) return 0;
+    return v->data[idx];
+}
+
+int64_t keel_ivec_set(int64_t h, int64_t idx, int64_t val) {
+    keel_c_ivec_t* v = (keel_c_ivec_t*)(uintptr_t)h;
+    if (!v || idx < 0 || (size_t)idx >= v->len) return -1;
+    v->data[idx] = val;
+    return 0;
+}
+
+int64_t keel_ivec_len(int64_t h) {
+    keel_c_ivec_t* v = (keel_c_ivec_t*)(uintptr_t)h;
+    return v ? (int64_t)v->len : 0;
+}
+
+int64_t keel_svec_new(void) {
+    keel_c_svec_t* v = (keel_c_svec_t*)calloc(1, sizeof(keel_c_svec_t));
+    return (int64_t)(uintptr_t)v;
+}
+
+int64_t keel_svec_push(int64_t h, const char* s) {
+    keel_c_svec_t* v = (keel_c_svec_t*)(uintptr_t)h;
+    if (!v) return -1;
+    if (v->len == v->cap) {
+        size_t nc = v->cap ? v->cap * 2 : 64;
+        char** nd = (char**)realloc(v->data, nc * sizeof(char*));
+        if (!nd) return -1;
+        v->data = nd;
+        v->cap = nc;
+    }
+    size_t n = s ? strlen(s) : 0;
+    char* copy = (char*)malloc(n + 1);
+    if (!copy) return -1;
+    if (n) memcpy(copy, s, n);
+    copy[n] = '\0';
+    v->data[v->len] = copy;
+    return (int64_t)(v->len++);
+}
+
+const char* keel_svec_get(int64_t h, int64_t idx) {
+    keel_c_svec_t* v = (keel_c_svec_t*)(uintptr_t)h;
+    if (!v || idx < 0 || (size_t)idx >= v->len) return "";
+    return v->data[idx];
+}
+
+int64_t keel_svec_set(int64_t h, int64_t idx, const char* s) {
+    keel_c_svec_t* v = (keel_c_svec_t*)(uintptr_t)h;
+    if (!v || idx < 0 || (size_t)idx >= v->len) return -1;
+    free(v->data[idx]);
+    size_t n = s ? strlen(s) : 0;
+    char* copy = (char*)malloc(n + 1);
+    if (!copy) return -1;
+    if (n) memcpy(copy, s, n);
+    copy[n] = '\0';
+    v->data[idx] = copy;
+    return 0;
+}
+
+int64_t keel_svec_len(int64_t h) {
+    keel_c_svec_t* v = (keel_c_svec_t*)(uintptr_t)h;
+    return v ? (int64_t)v->len : 0;
+}
+
+int64_t keel_buf_push_byte_r(int64_t h, int64_t ch) {
+    keel_buf_push_byte(h, ch);
+    return 0;
+}
+
+int64_t keel_buf_push_str_r(int64_t h, const char* s) {
+    keel_buf_push_str(h, s);
+    return 0;
+}
+
+int64_t keel_buf_push_i64_r(int64_t h, int64_t v) {
+    keel_buf_push_i64(h, v);
+    return 0;
+}
+
+int64_t keel_buf_clear(int64_t h) {
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(uintptr_t)h;
+    if (!b) return -1;
+    b->len = 0;
+    if (b->data) b->data[0] = '\0';
+    return 0;
+}

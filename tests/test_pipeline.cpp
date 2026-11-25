@@ -2,6 +2,7 @@
 #include "keel/build/resolver.hpp"
 #include "keel/driver/driver.hpp"
 #include "keel/codegen/llvm_backend.hpp"
+#include "keel/codegen/kir_backend.h"
 #include "keel/common/diag.hpp"
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
@@ -869,6 +870,32 @@ void test_context_slot_monomorphic_devirt_release_aot() {
     check(rel_ir.find("vfn_ptr") == std::string::npos, "Release AOT devirtualizes & eliminates indirect vtable call");
 }
 
+
+void test_kir_backend_c_abi() {
+    const char* kir = R"(KIR 1
+FN add i64 a:i64 b:i64
+LET s i64 (bin + (var a) (var b))
+RET (var s)
+ENDFN
+FN main i64
+LET r i64 (call add (int 19) (int 23))
+EXPR (call print_str (str "KIR="))
+EXPR (call print_i64 (var r))
+RET (int 0)
+ENDFN
+)";
+    std::string exe = (std::filesystem::current_path() / ".kir_c_abi_test").string();
+    std::string obj = (std::filesystem::current_path() / ".kir_c_abi_test.o").string();
+    int64_t rc = keel_backend_compile_kir(kir, exe.c_str(), obj.c_str(), 0, 0);
+    check(rc == 0, "keel_backend_compile_kir compiles .kir v1 to native ELF");
+    check(std::filesystem::exists(obj), "keel_backend_compile_kir preserves requested object file");
+    int ec_run = 0; std::string out = run_and_capture(exe, ec_run);
+    check(out == "KIR=42\n", "compiled .kir binary executes and outputs KIR=42");
+    std::error_code ec;
+    std::filesystem::remove(exe, ec);
+    std::filesystem::remove(obj, ec);
+}
+
 int main() {
     test_issue3_scalars_and_canonical_error_unions();
     test_issue4_visibility_and_bmeta();
@@ -894,6 +921,7 @@ int main() {
     test_minver_resolver_and_v1_v2_coexistence();
     test_sparse_registry_lockfile_and_cap_audit();
     test_context_slot_monomorphic_devirt_release_aot();
+    test_kir_backend_c_abi();
     if (g_failed == 0) {
         std::cout << "All keelc static LLVM 23 + embedded LLD pipeline tests passed!\n";
         return 0;
