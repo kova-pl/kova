@@ -326,7 +326,9 @@ void test_registry_and_lockfile() {
           serialize_keel_lock(parsed) == canonical, "lock data round trip");
     const auto keel_lock = ".{lock_version: 1, packages: [.{name: \"pkg\", version: \"1.2.0\", "
         "source: \"https://pkg.example/a\", hash: \"" + hash + "\", capabilities: [.ffi, .unsafe],},],}";
-    check(parse_keel_lock(keel_lock, parsed, err) && parsed.entries.size() == 1, err);
+    check(parse_keel_lock("// Keel lockfile\n" + keel_lock, parsed, err) &&
+          parsed.entries.size() == 1, err);
+    check(parse_keel_lock(keel_lock.substr(1), parsed, err) && parsed.entries[0].name == "pkg", err);
     for (const auto& corrupt : {
              std::string("{}"), std::string("{\"lock_version\":1,\"packages\":[],}"),
              std::string("{\"lock_version\":2,\"packages\":[]}"),

@@ -111,15 +111,25 @@ bool json_string(std::string_view raw, std::string& value) {
     return true;
 }
 
+enum class DataSyntax { Keel, Json, Lock };
+
 // Keep this parser confined to data literals. No AST lowering or evaluation is involved.
 class DataReader {
 public:
-    DataReader(std::string filename, const std::string& content, std::string& error, bool json = false)
-        : src_(std::move(filename), content), err_(error), json_(json) {
+    DataReader(std::string filename, const std::string& content, std::string& error,
+               DataSyntax syntax = DataSyntax::Keel)
+        : src_(std::move(filename), content), err_(error), json_(syntax == DataSyntax::Json) {
         err_.clear();
         DiagEngine diag;
         toks_ = Lexer(src_, diag).tokenize();
         if (diag.has_errors()) fail("invalid token");
+        if (syntax == DataSyntax::Lock) {
+            // Writers historically used JSON. Accept Keel literals with or
+            // without a leading dot, including their normal comment syntax.
+            skip_trivia();
+            if (take(TokenKind::LBrace)) json_ = kind() == TokenKind::StringLit || kind() == TokenKind::RBrace;
+            pos_ = 0;
+        }
         if (json_) {
             size_t end = 0;
             for (const auto& token : toks_) {
@@ -936,7 +946,7 @@ bool parse_sparse_index_ndjson(const std::string& ndjson, std::vector<SparseInde
     err.clear();
     for (size_t number = 1; std::getline(input, line); ++number) {
         if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
-        DataReader reader("sparse index (line " + std::to_string(number) + ")", line, err, true);
+        DataReader reader("sparse index (line " + std::to_string(number) + ")", line, err, DataSyntax::Json);
         LockEntry entry;
         if (!reader.document([&] { return read_lock_entry(reader, entry, true); })) return false;
         if (!versions.emplace(entry.name, entry.version).second) return reader.fail("duplicate published version");
@@ -1056,9 +1066,7 @@ std::string serialize_keel_lock(const Lockfile& lock) {
 }
 
 bool parse_keel_lock(const std::string& content, Lockfile& out, std::string& err) {
-    const size_t start = content.find_first_not_of(" \t\r\n");
-    const bool json = start == std::string::npos || content[start] != '.';
-    DataReader reader("keel.lock", content, err, json);
+    DataReader reader("keel.lock", content, err, DataSyntax::Lock);
     Lockfile lock;
     uint64_t version = 0;
     bool has_packages = false;
