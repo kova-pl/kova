@@ -120,10 +120,64 @@ fn frame_checks() -> Result[void, NetErr] {
     return Ok(void)
 }
 
+fn pool_checks() -> Result[void, NetErr] {
+    let listener = try tcp_listen_loopback()
+    defer listener.close()
+    let pool = ConnPool.create(1)
+    defer pool.close()
+    require("new pool is empty", match pool.acquire() { None => true, Some(_) => false })
+
+    let client = try tcp_connect_loopback(listener.port)
+    defer client.close()
+    let accepted = try listener.accept()
+    let accepted_fd = accepted.fd
+    pool.release(accepted)
+    require("healthy connection returned", pool.idle_count() == 1 && pool.evicted_count() == 0)
+    let reused = pool.acquire() orelse { return Err(NetErr.AcceptFailed) }
+    require("healthy connection reused", reused.fd == accepted_fd && pool.idle_count() == 0)
+    try tcp_send_frame(client, "ok", 8)
+    let payload = try tcp_recv_frame(reused, 8)
+    require("reused connection is live", payload == "ok")
+
+    let _bad_header = try client.send("AAAA")
+    require("framing error poisons connection", match tcp_recv_frame(reused, 8) {
+        Err(error) => error == NetErr.FrameTooLarge, Ok(_) => false,
+    })
+    pool.release_poisoned(reused)
+    require("poisoned connection removed from pool", pool.idle_count() == 0 && pool.evicted_count() == 1 &&
+        (match pool.acquire() { None => true, Some(_) => false }))
+    require("poisoned connection is closed", client.recv_bounded(1) == "")
+
+    let second_client = try tcp_connect_loopback(listener.port)
+    defer second_client.close()
+    let second = try listener.accept()
+    pool.release(second)
+    let third_client = try tcp_connect_loopback(listener.port)
+    defer third_client.close()
+    let third = try listener.accept()
+    pool.release(third)
+    require("idle capacity and eviction metric", pool.idle_count() == 1 && pool.evicted_count() == 2)
+    require("overflow connection is closed", third_client.recv_bounded(1) == "")
+    pool.close()
+    require("pool close drains idle connections", pool.idle_count() == 0 && pool.evicted_count() == 2 &&
+        second_client.recv_bounded(1) == "")
+
+    let zero = ConnPool.create(0)
+    defer zero.close()
+    let last_client = try tcp_connect_loopback(listener.port)
+    defer last_client.close()
+    zero.release(try listener.accept())
+    require("zero idle capacity", zero.idle_count() == 0 && zero.evicted_count() == 1 &&
+        last_client.recv_bounded(1) == "")
+    return Ok(void)
+}
+
 fn main() -> i64 {
     dns_checks() catch |_| { println("DNS wire codec failed"); return 1 }
     println("DNS wire codec PASS")
     frame_checks() catch |_| { println("TCP frames failed"); return 1 }
     println("TCP frames PASS")
+    pool_checks() catch |_| { println("TCP connection pool failed"); return 1 }
+    println("TCP connection pool PASS")
     return 0
 }

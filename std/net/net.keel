@@ -4,6 +4,7 @@ package std.net
 
 import std.encoding.{ByteString, hex_decode, hex_encode, hex_encode_bytes, u16_encode_be}
 import std.fmt.{fmt_i64, StringWriter, FormatWriter}
+import std.sync.{CoMutex}
 import std.text.{byte_len, byte_slice, find_byte_offset}
 
 pub extern "c" fn keel_tcp_listen_loopback(hint: i64) -> i64
@@ -581,4 +582,152 @@ pub fn tcp_recv_line(stream: TcpStream, max_line_bytes: i64) -> Result[String, N
         }
     }
     return Err(NetErr.IoFailed)
+}
+
+struct ConnPoolSlot {
+    fd: i64,
+    next: []mut ConnPoolSlot,
+}
+
+struct ConnPoolState {
+    idle: []mut ConnPoolSlot,
+    unused: []mut ConnPoolSlot,
+    idle_count: i64,
+    evicted_count: i64,
+    closed: bool,
+}
+
+// Dedicate each pool to one peer and protocol. Acquiring transfers the
+// stream to the caller. Releasing transfers it back; copied handles must
+// be discarded. Pool operations are serialized. Close after users quiesce.
+pub struct ConnPool {
+    max_idle: i64,
+    gate: CoMutex,
+    state: []mut ConnPoolState,
+}
+
+impl ConnPool {
+    pub fn create(max_idle: i64) -> ConnPool {
+        let state: []mut ConnPoolState = [ConnPoolState {
+            idle: [], unused: [], idle_count: 0, evicted_count: 0, closed: false,
+        }]
+        return ConnPool {
+            max_idle: if max_idle < 0 { 0 } else { max_idle },
+            gate: CoMutex.create(),
+            state: state,
+        }
+    }
+
+    pub fn acquire(self) -> Option[TcpStream] {
+        if self.state[0].closed { return None }
+        self.gate.lock()
+        defer self.gate.unlock()
+        let first = self.state[0].idle
+        if first.len == 0 { return None }
+        let fd = first[0].fd
+        self.state[0].idle = first[0].next
+        self.recycle(first)
+        return Some(TcpStream { fd: fd })
+    }
+
+    pub fn release(self, stream: TcpStream) -> void {
+        if stream.fd < 0 { return }
+        if self.state[0].closed {
+            stream.close()
+            return
+        }
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut cursor = self.state[0].idle
+        while cursor.len > 0 {
+            if cursor[0].fd == stream.fd { return }
+            cursor = cursor[0].next
+        }
+        if self.state[0].idle_count >= self.max_idle {
+            self.evict(stream)
+            return
+        }
+        let mut slot = self.state[0].unused
+        if slot.len == 0 {
+            slot = [ConnPoolSlot { fd: stream.fd, next: [] }]
+        } else {
+            self.state[0].unused = slot[0].next
+            slot[0].fd = stream.fd
+        }
+        slot[0].next = self.state[0].idle
+        self.state[0].idle = slot
+        self.state[0].idle_count += 1
+    }
+
+    pub fn release_poisoned(self, stream: TcpStream) -> void {
+        if stream.fd < 0 { return }
+        if self.state[0].closed {
+            stream.close()
+            return
+        }
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut previous: []mut ConnPoolSlot = []
+        let mut cursor = self.state[0].idle
+        while cursor.len > 0 {
+            if cursor[0].fd == stream.fd {
+                if previous.len == 0 {
+                    self.state[0].idle = cursor[0].next
+                } else {
+                    previous[0].next = cursor[0].next
+                }
+                self.recycle(cursor)
+                break
+            }
+            previous = cursor
+            cursor = cursor[0].next
+        }
+        self.evict(stream)
+    }
+
+    fn recycle(self, slot: []mut ConnPoolSlot) -> void {
+        slot[0].fd = -1
+        slot[0].next = self.state[0].unused
+        self.state[0].unused = slot
+        self.state[0].idle_count -= 1
+    }
+
+    fn evict(self, stream: TcpStream) -> void {
+        stream.close()
+        if self.state[0].evicted_count < 9223372036854775807 {
+            self.state[0].evicted_count += 1
+        }
+    }
+
+    pub fn idle_count(self) -> i64 {
+        if self.state[0].closed { return 0 }
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.state[0].idle_count
+    }
+
+    // Counts poisoned streams and streams dropped because the idle pool was full.
+    pub fn evicted_count(self) -> i64 {
+        if self.state[0].closed { return self.state[0].evicted_count }
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.state[0].evicted_count
+    }
+
+    pub fn close(self) -> void {
+        if self.state[0].closed { return }
+        self.gate.lock()
+        let mut cursor = self.state[0].idle
+        while cursor.len > 0 {
+            let stream = TcpStream { fd: cursor[0].fd }
+            stream.close()
+            cursor = cursor[0].next
+        }
+        self.state[0].closed = true
+        self.state[0].idle = []
+        self.state[0].unused = []
+        self.state[0].idle_count = 0
+        self.gate.unlock()
+        self.gate.destroy()
+    }
 }
