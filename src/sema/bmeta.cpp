@@ -150,6 +150,40 @@ std::string effect_annotations(uint8_t mask) {
     return text;
 }
 
+std::string source_scalar(const AstContext& ast, ExprId id) {
+    const auto& value = ast.exprs.get(id.index).kind;
+    if (const auto* literal = std::get_if<IntExpr>(&value)) return literal->text;
+    if (const auto* literal = std::get_if<CharExpr>(&value)) return literal->text;
+    if (const auto* literal = std::get_if<BoolExpr>(&value)) return literal->value ? "true" : "false";
+    if (const auto* name = std::get_if<IdentExpr>(&value)) return join(name->path, ".");
+    if (const auto* unary = std::get_if<UnaryExpr>(&value); unary && unary->op == TokenKind::Minus)
+        return "-" + source_scalar(ast, unary->operand);
+    return "_";
+}
+
+std::string char_scalar(uint64_t value) {
+    switch (value) {
+        case 0: return "'\\0'";
+        case '\n': return "'\\n'";
+        case '\r': return "'\\r'";
+        case '\t': return "'\\t'";
+        case '\'': return "'\\''";
+        case '\\': return "'\\\\'";
+        default: break;
+    }
+    std::string encoded = "'";
+    if (value < 0x80) {
+        encoded += static_cast<char>(value);
+    } else {
+        const unsigned width = value < 0x800 ? 2 : value < 0x10000 ? 3 : 4;
+        const auto head = ((0xffu << (8 - width)) & 0xffu) | (value >> (6 * (width - 1)));
+        encoded += static_cast<char>(head);
+        for (unsigned i = width - 1; i > 0; --i)
+            encoded += static_cast<char>(0x80 | ((value >> (6 * (i - 1))) & 0x3f));
+    }
+    return encoded + "'";
+}
+
 std::string source_type(const AstContext& ast, TypeId id) {
     if (!id.valid()) return "void";
     return std::visit([&](const auto& type) -> std::string {
@@ -164,6 +198,12 @@ std::string source_type(const AstContext& ast, TypeId id) {
             return "dyn " + source_type(ast, type.trait_type);
         } else if constexpr (std::is_same_v<T, SliceType>) {
             return std::string(type.is_mut ? "[]mut " : "[]") + source_type(ast, type.elem);
+        } else if constexpr (std::is_same_v<T, FixedArrayType>) {
+            return "[" + source_scalar(ast, type.length) + "]" + source_type(ast, type.element);
+        } else if constexpr (std::is_same_v<T, ConstArgumentType>) {
+            return source_scalar(ast, type.value);
+        } else if constexpr (std::is_same_v<T, YieldType>) {
+            return "yield " + source_type(ast, type.element);
         } else if constexpr (std::is_same_v<T, UnionType>) {
             std::vector<std::string> members;
             for (const auto member : type.members) members.push_back(source_type(ast, member));
@@ -191,6 +231,11 @@ std::string semantic_type(const TypePool& types, SemTypeId id) {
             std::vector<std::string> args;
             for (auto param : type.type_arguments) args.push_back(inner(param));
             return type.generic_name + "[" + join(args) + "]";
+        } else if constexpr (std::is_same_v<T, ConstScalarSem>) {
+            if (type.declared_type == types.char_type()) return char_scalar(type.value);
+            return types.to_string(id);
+        } else if constexpr (std::is_same_v<T, FixedArraySem>) {
+            return "[" + std::to_string(type.length) + "]" + inner(type.element);
         } else if constexpr (std::is_same_v<T, HeapRefSem>) {
             return "ref " + inner(type.inner);
         } else if constexpr (std::is_same_v<T, DynTraitSem>) {
@@ -218,6 +263,10 @@ std::string semantic_type(const TypePool& types, SemTypeId id) {
 std::vector<std::string> type_params(const AstContext& ast, const std::vector<TypeParam>& params) {
     std::vector<std::string> items;
     for (const auto& param : params) {
+        if (param.const_type.valid()) {
+            items.push_back("const " + param.name + ":" + source_type(ast, param.const_type));
+            continue;
+        }
         std::vector<std::string> bounds;
         for (auto bound : param.bounds) bounds.push_back(source_type(ast, bound));
         items.push_back(param.name + (bounds.empty() ? "" : ":" + join(bounds, "+")));
@@ -955,7 +1004,10 @@ bool BmetaReader::import(const BmetaSummary& summary, AstContext& ast, FileAst& 
         for (const auto& param : list) {
             const auto split = param.find(':');
             TypeParam item{{}, param.substr(0, split), {}};
-            if (split != std::string::npos) {
+            if (split != std::string::npos && param.starts_with("const ")) {
+                item.name.erase(0, 6);
+                item.const_type = parse_type(param.substr(split + 1));
+            } else if (split != std::string::npos) {
                 auto start = split + 1;
                 while (start < param.size()) {
                     const auto end = param.find('+', start);

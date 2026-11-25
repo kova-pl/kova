@@ -6,6 +6,7 @@
 #include <optional>
 #include <variant>
 #include <algorithm>
+#include <bit>
 #include <vector>
 #include <unordered_set>
 
@@ -40,6 +41,11 @@ struct StructTypeSem {
     bool transparent = false;
 };
 
+struct ConstScalarSem {
+    SemTypeId declared_type;
+    uint64_t value;
+};
+struct FixedArraySem { SemTypeId element; uint64_t length; };
 struct SliceTypeSem { SemTypeId element; bool is_mut = false; };
 
 struct HeapRefSem {
@@ -101,7 +107,7 @@ struct FnTypeSem {
 struct TypeVariableSem { size_t ordinal = 0; };
 
 struct SemType {
-    std::variant<PrimType, StructTypeSem, SliceTypeSem, HeapRefSem, EnumTypeSem, ErrorUnionTypeSem, OptionTypeSem, KeyTypeSem, ResultTypeSem, DynTraitSem, FnTypeSem, TypeVariableSem> kind;
+    std::variant<PrimType, StructTypeSem, SliceTypeSem, ConstScalarSem, FixedArraySem, HeapRefSem, EnumTypeSem, ErrorUnionTypeSem, OptionTypeSem, KeyTypeSem, ResultTypeSem, DynTraitSem, FnTypeSem, TypeVariableSem> kind;
 };
 
 class TypePool {
@@ -286,7 +292,7 @@ public:
             else if constexpr (std::is_same_v<T, StructTypeSem> || std::is_same_v<T, EnumTypeSem>) {
                 return std::ranges::any_of(type.type_arguments, [&](auto argument) { return is_symbolic(argument); });
             } else if constexpr (std::is_same_v<T, HeapRefSem> || std::is_same_v<T, OptionTypeSem>) return is_symbolic(type.inner);
-            else if constexpr (std::is_same_v<T, SliceTypeSem>) return is_symbolic(type.element);
+            else if constexpr (std::is_same_v<T, SliceTypeSem> || std::is_same_v<T, FixedArraySem>) return is_symbolic(type.element);
             else if constexpr (std::is_same_v<T, KeyTypeSem>) return is_symbolic(type.payload);
             else if constexpr (std::is_same_v<T, ResultTypeSem>) return is_symbolic(type.ok) || is_symbolic(type.err);
             return false;
@@ -431,6 +437,26 @@ public:
         return id < types_.size() ? std::get_if<SliceTypeSem>(&types_[id].kind) : nullptr;
     }
 
+    const ConstScalarSem* constant(SemTypeId id) const {
+        return id < types_.size() ? std::get_if<ConstScalarSem>(&types_[id].kind) : nullptr;
+    }
+    const FixedArraySem* fixed_array(SemTypeId id) const {
+        return id < types_.size() ? std::get_if<FixedArraySem>(&types_[id].kind) : nullptr;
+    }
+    SemTypeId make_constant(SemTypeId declared_type, uint64_t value) {
+        for (SemTypeId id = 0; id < types_.size(); ++id) {
+            if (const auto* scalar = constant(id); scalar && scalar->declared_type == declared_type &&
+                scalar->value == value) return id;
+        }
+        return add(SemType{ConstScalarSem{declared_type, value}});
+    }
+    SemTypeId make_fixed_array(SemTypeId element, uint64_t length) {
+        for (SemTypeId id = 0; id < types_.size(); ++id) {
+            if (const auto* type = fixed_array(id); type && type->element == element && type->length == length) return id;
+        }
+        return add(SemType{FixedArraySem{element, length}});
+    }
+
     SemTypeId make_slice(SemTypeId element, bool is_mut = false) {
         for (SemTypeId id = 0; id < types_.size(); ++id) {
             if (const auto* existing = slice(id); existing && existing->element == element && existing->is_mut == is_mut) return id;
@@ -524,6 +550,10 @@ public:
                     return v.name;
                 } else if constexpr (std::is_same_v<T, SliceTypeSem>) {
                     return std::string(v.is_mut ? "MutSlice_" : "Slice_") + mangle(v.element);
+                } else if constexpr (std::is_same_v<T, ConstScalarSem>) {
+                    return "Const_" + mangle(v.declared_type) + "_" + std::to_string(v.value);
+                } else if constexpr (std::is_same_v<T, FixedArraySem>) {
+                    return "Array_" + std::to_string(v.length) + "_" + mangle(v.element);
                 } else if constexpr (std::is_same_v<T, HeapRefSem>) {
                     std::string s = "Ref_";
                     s += mangle(v.inner);
@@ -599,6 +629,12 @@ public:
                     return "ref " + to_string(v.inner);
                 } else if constexpr (std::is_same_v<T, SliceTypeSem>) {
                     return std::string(v.is_mut ? "[]mut " : "[]") + to_string(v.element);
+                } else if constexpr (std::is_same_v<T, ConstScalarSem>) {
+                    if (v.declared_type == bool_type()) return v.value ? "true" : "false";
+                    if (is_signed_int(v.declared_type)) return std::to_string(std::bit_cast<int64_t>(v.value));
+                    return std::to_string(v.value);
+                } else if constexpr (std::is_same_v<T, FixedArraySem>) {
+                    return "[" + std::to_string(v.length) + "]" + to_string(v.element);
                 } else if constexpr (std::is_same_v<T, EnumTypeSem>) {
                     return v.name;
                 } else if constexpr (std::is_same_v<T, ErrorUnionTypeSem>) {
@@ -663,6 +699,8 @@ private:
                 return property == Property::NoEquality && !is_int(id) &&
                     id != bool_id_ && id != char_id_ && id != string_id_ && id != void_id_;
             } else if constexpr (std::is_same_v<T, SliceTypeSem>) {
+                return property == Property::NoEquality || has(type.element);
+            } else if constexpr (std::is_same_v<T, FixedArraySem>) {
                 return property == Property::NoEquality || has(type.element);
             } else if constexpr (std::is_same_v<T, HeapRefSem>) {
                 return property == Property::Reference;

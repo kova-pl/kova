@@ -74,6 +74,7 @@ struct SemaResult {
     std::unordered_map<uint32_t, std::vector<WithSlot>> with_slots;
     std::unordered_map<std::string, SemTypeId> global_keys;
     std::unordered_map<uint32_t, ConstantValue> constant_uses;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, uint64_t>> mono_const_uses;
     std::unordered_map<uint32_t, TemplatePlan> template_plans;
     TemplateTypes template_types{};
     std::unordered_map<std::string, std::unordered_map<uint32_t, PatternPlan>> patterns;
@@ -158,6 +159,23 @@ private:
     void check_discard(ExprId expr, SemTypeId type, Span span);
     struct GlobalConstant { SemTypeId type; ConstantValue value; bool is_public; };
     std::unordered_map<std::string, GlobalConstant> constants_;
+    struct ScalarSource {
+        TypeId type;
+        ExprId expression;
+        std::string package;
+    };
+    std::unordered_map<std::string, ScalarSource> scalar_sources_;
+    std::unordered_set<std::string> active_scalars_;
+    SemTypeId const_parameter_type(const TypeParam& param);
+    SemTypeId resolve_const_argument(TypeId argument, SemTypeId expected);
+    SemTypeId resolve_scalar(ExprId expression, SemTypeId expected, bool array_length = false);
+    SemTypeId scalar_name(std::string_view name, SemTypeId expected, Span span, bool array_length = false);
+    SemTypeId canonical_scalar(SemTypeId type, uint64_t magnitude, bool negative, Span span);
+    std::vector<SemTypeId> resolve_generic_arguments(const std::vector<TypeParam>& params,
+        const std::vector<TypeId>& args);
+    std::vector<SemTypeId> deduce_generic_arguments(const FnDecl& fn, const std::vector<SemTypeId>& types, Span span);
+    const IdentExpr* generic_bracket_base(const IndexExpr& suffix, Span span);
+
     const AstContext& ast_;
     DiagEngine& diag_;
     SemaResult res_;

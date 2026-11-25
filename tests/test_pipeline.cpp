@@ -1572,6 +1572,87 @@ fn main() {
           "generators restore context and run defers LIFO on break, return and propagated failure");
 }
 
+void test_restricted_const_generics() {
+    expect_compile_error("E0870", "struct A[const N: f64] { n: i64 }");
+    expect_compile_error("E0871", "fn f(x: [2 + 1]i64) {}");
+    expect_compile_error("E0871", "fn f[const N: usize]() {}; fn g() { f[1 + 2]() }");
+    expect_compile_error("E0872", "fn f[const N: usize]() {}; fn g(n: usize) { f[n]() }");
+    expect_compile_error("E0872", "const N: bool = true; fn f(x: [N]i64) {}");
+    expect_compile_error("E0873", "fn f(x: [-1]i64) {}");
+    expect_compile_error("E0873", "fn f(x: [18446744073709551616]i64) {}");
+    expect_compile_error("E0874", R"(
+fn same[const N: usize](a: [N]i64, b: [N]i64) {}
+fn f(a: [4]i64, b: [5]i64) { same(a, b) }
+)");
+    expect_compile_error("E0875", R"(
+fn pick[const N: usize](x: i64) -> i64 { x }
+fn id(x: i64) -> i64 { x }
+fn f() { let pick: [1]fn(i64) -> i64 = [id]; let x = pick[0](1) }
+)");
+    TestSources sources("const_generics");
+    const auto path = sources.put("const.keel", R"(
+const FOUR: usize = 4
+struct FixedBuf[T, const N: usize] {
+    data: [N]T,
+}
+fn head[T, const N: usize](values: [N]T) -> T {
+    return values[0]
+}
+fn size[const N: usize](x: i64) -> i64 {
+    return (N as i64) + x
+}
+fn increment(x: i64) -> i64 {
+    return x + 1
+}
+fn main() {
+    let mut a: [4]i64 = [7, 8, 9, 10]
+    a[0] = 42
+    let fixed: FixedBuf[i64, FOUR] = FixedBuf[i64, 4] { data: a }
+    assert_eq(head(fixed.data), 42)
+    assert_eq(head[i64, FOUR]([1, 2, 3, 4]), 1)
+    let table: [1]fn(i64) -> i64 = [increment]
+    let i = 0
+    assert_eq(table[i](41), 42)
+    assert_eq(size[FOUR](38), size[4](38))
+    assert_eq(size[5](37), 42)
+    assert_eq(sizeof[FixedBuf[i64, FOUR]](), 32)
+    assert_eq(a.len, 4)
+}
+)");
+    int status = -1;
+    (void)compile_and_run_keel(path, "const_generics", status);
+    check(status == 0, "fixed arrays and deduced and explicit const specializations run");
+
+    const auto metadata = [](const std::string& arg) {
+        keel::SourceFile source("const-api.keel", R"(
+package const_api
+const FOUR: usize = 4
+pub struct FixedBuf[T, const N: usize] { pub data: [N]T }
+pub type Four = FixedBuf[i64, )" + arg + "]\n");
+        keel::DiagEngine diagnostics;
+        const auto tokens = keel::Lexer(source, diagnostics).tokenize();
+        keel::AstContext ast;
+        auto program = keel::Parser(source, tokens, ast, diagnostics).parse_file();
+        auto checked = keel::sema::Checker(ast, diagnostics).check(program);
+        if (diagnostics.has_errors()) diagnostics.emit_human(source, std::cerr);
+        check(!diagnostics.has_errors(), "const generic metadata producer compiles");
+        return keel::sema::BmetaEmitter::emit(program, ast, checked).canonical_json;
+    };
+    const auto named = metadata("FOUR");
+    check(named == metadata("4"), "equivalent const scalars produce identical .bmeta");
+    keel::sema::BmetaSummary summary;
+    std::string error;
+    check(keel::sema::BmetaReader::parse(named, summary, error), "const metadata parses");
+    keel::AstContext imported;
+    keel::FileAst file;
+    keel::DiagEngine diagnostics;
+    check(keel::sema::BmetaReader::import(summary, imported, file, diagnostics), "const metadata imports");
+    auto checked = keel::sema::Checker(imported, diagnostics).check(file);
+    const auto alias = checked.symbols.lookup_type("const_api.Four");
+    check(!diagnostics.has_errors() && alias && checked.types.mangle(*alias) == "FixedBuf__i64__Const_usize_4",
+          "import recovers the canonical scalar-keyed specialization");
+}
+
 void test_wave1_metadata() {
     const auto extract = [](const std::string& source) {
         const keel::SourceFile file("api.keel", source);
@@ -2746,6 +2827,7 @@ ENDFN
 int main() {
     test_native_select();
     test_stack_generators();
+    test_restricted_const_generics();
     test_wave1_metadata();
     test_wave1_trait_completeness();
     test_wave1_generic_trait_heads();

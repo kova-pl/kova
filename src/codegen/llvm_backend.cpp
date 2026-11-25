@@ -361,6 +361,8 @@ private:
                     }
                 } else if constexpr (std::is_same_v<T, sema::SliceTypeSem>) {
                     return llvm::StructType::get(ctx_, {ptr_ty(), i64_ty()});
+                } else if constexpr (std::is_same_v<T, sema::FixedArraySem>) {
+                    return llvm::ArrayType::get(llvm_type(v.element), v.length);
                 } else if constexpr (std::is_same_v<T, sema::HeapRefSem>) {
                     return ptr_ty();  // 8-byte managed heap reference
                 } else if constexpr (std::is_same_v<T, sema::StructTypeSem>) {
@@ -1596,7 +1598,9 @@ private:
                 } else if constexpr (std::is_same_v<T, ir::IrSliceLit>) {
                     return emit_slice(e, expr.type);
                 } else if constexpr (std::is_same_v<T, ir::IrSliceLen>) {
-                    return slice_value(emit_expr(*e.base), e.base->type).length;
+                    auto* value = emit_expr(*e.base);
+                    if (const auto* array = tp_.fixed_array(e.base->type)) return builder_.getInt64(array->length);
+                    return slice_value(value, e.base->type).length;
                 } else if constexpr (std::is_same_v<T, ir::IrSliceByte>) {
                     auto* address = slice_element_address(e);
                     return address ? builder_.CreateAlignedLoad(llvm_type(expr.type), address, llvm::Align(1)) : nullptr;

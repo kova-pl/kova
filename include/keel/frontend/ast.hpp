@@ -41,6 +41,7 @@ struct TypeParam {
     Span span{};
     std::string name;
     std::vector<TypeId> bounds;
+    TypeId const_type{};
 };
 
 struct Param {
@@ -61,6 +62,8 @@ struct SliceType {
     bool is_mut = false;
     TypeId elem{};
 };
+struct FixedArrayType { ExprId length{}; TypeId element{}; };
+struct ConstArgumentType { ExprId value{}; };
 struct DynType {
     TypeId trait_type{};
 };
@@ -98,7 +101,7 @@ struct ErrorType {};
 
 struct TypeNode {
     Span span{};
-    std::variant<NamedType, SliceType, DynType, RefType, YieldType, FnType, UnionType, VoidType, ErrorType> kind;
+    std::variant<NamedType, SliceType, FixedArrayType, ConstArgumentType, DynType, RefType, YieldType, FnType, UnionType, VoidType, ErrorType> kind;
 };
 
 // ---------------- Match Patterns ----------------
@@ -187,6 +190,7 @@ struct CallExpr {
 struct IndexExpr {
     ExprId base{};
     ExprId index{};
+    std::vector<TypeId> type_args{};
 };
 struct FieldExpr {
     ExprId base{};

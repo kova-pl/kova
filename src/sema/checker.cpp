@@ -313,9 +313,15 @@ std::optional<SemTypeId> Checker::instantiate_named_type(std::string_view name, 
     auto enumeration = generic_enums_.find(canonical_name(name));
     if (enumeration == generic_enums_.end()) enumeration = generic_enums_.find(std::string(name));
     if (structure == generic_structs_.end() && enumeration == generic_enums_.end()) return {};
-    std::vector<SemTypeId> types;
-    for (auto arg : args) types.push_back(resolve_type(arg));
-    if (structure != generic_structs_.end()) return instantiate_struct(structure->second, types, span);
+    if (structure != generic_structs_.end()) {
+        auto types = resolve_generic_arguments(structure->second->type_params, args);
+        if (std::ranges::any_of(types, [&](auto type) { return res_.types.is_error(type); }))
+            return res_.types.error_type();
+        return instantiate_struct(structure->second, types, span);
+    }
+    auto types = resolve_generic_arguments(enumeration->second->type_params, args);
+    if (std::ranges::any_of(types, [&](auto type) { return res_.types.is_error(type); }))
+        return res_.types.error_type();
     return instantiate_enum(*enumeration->second, types, span);
 }
 
@@ -524,6 +530,8 @@ void Checker::check_generator_frames() {
     for (const auto& [name, signature] : res_.generators) visit(visit, name);
 }
 
+#include "const_generics.inc"
+
 SemTypeId Checker::resolve_type(TypeId id) {
     if (!id.valid()) return res_.types.void_type();
     const auto& node = ast_.types.get(id.index);
@@ -532,6 +540,24 @@ SemTypeId Checker::resolve_type(TypeId id) {
             using T = std::decay_t<decltype(v)>;
             if constexpr (std::is_same_v<T, VoidType>) {
                 return res_.types.void_type();
+            } else if constexpr (std::is_same_v<T, ConstArgumentType>) {
+                diag_.error("E0872", node.span, "expected a type argument, found a const operand");
+                return res_.types.error_type();
+            } else if constexpr (std::is_same_v<T, FixedArrayType>) {
+                const auto scalar_id = resolve_scalar(v.length, res_.types.usize_type(), true);
+                const auto element = resolve_type(v.element);
+                const auto* scalar = res_.types.constant(scalar_id);
+                if (!scalar || res_.types.is_error(element)) return res_.types.error_type();
+                const auto width = std::max(1u, res_.types.int_bit_width(element) / 8);
+                if (scalar->value > static_cast<uint64_t>(INT64_MAX) / width) {
+                    diag_.error("E0873", node.span, "array length is negative or overflows the target layout");
+                    return res_.types.error_type();
+                }
+                if (element == res_.types.void_type()) {
+                    diag_.error("E0872", node.span, "fixed array cannot contain void");
+                    return res_.types.error_type();
+                }
+                return res_.types.make_fixed_array(element, scalar->value);
             } else if constexpr (std::is_same_v<T, YieldType>) {
                 diag_.error("E0861", node.span, "yield type is only permitted in a generator return signature");
                 return res_.types.error_type();
@@ -542,6 +568,10 @@ SemTypeId Checker::resolve_type(TypeId id) {
                 const std::string& name = v.path.back();
                 const auto path = join_path(v.path);
                 if (auto sub = active_type_subst_.find(path); sub != active_type_subst_.end()) {
+                    if (res_.types.constant(sub->second)) {
+                        diag_.error("E0872", node.span, "const scalar cannot be used as a type");
+                        return res_.types.error_type();
+                    }
                     return sub->second;
                 }
                 if (name == "Key" && v.type_args.size() == 1) {
@@ -1141,6 +1171,13 @@ void Checker::collect_decls(const FileAst& file) {
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
         current_pkg_ = d.package_name;
+        std::visit([&](const auto& decl) {
+            if constexpr (requires { decl.type_params; }) {
+                for (const auto& param : decl.type_params) {
+                    if (param.const_type.valid()) (void)const_parameter_type(param);
+                }
+            }
+        }, d.kind);
         if (auto* s = std::get_if<StructDecl>(&d.kind)) {
             if (!s->type_params.empty()) continue;
             if (auto tid = lookup_type(s->name)) {
@@ -1291,6 +1328,14 @@ SemaResult Checker::check(const FileAst& file) {
             }
         }
     }
+    for (const auto id : file.decls) {
+        const auto& decl = ast_.decls.get(id.index);
+        if (const auto* global = std::get_if<GlobalDecl>(&decl.kind); global && global->is_const) {
+            const auto& name = global->binding.name;
+            const auto qualified = decl.package_name.empty() ? name : decl.package_name + "." + name;
+            scalar_sources_.try_emplace(qualified, ScalarSource{global->binding.type, global->binding.init, decl.package_name});
+        }
+    }
     collect_decls(file);
     validate_exports(file);
     for (auto did : file.decls) {
@@ -1307,6 +1352,20 @@ SemaResult Checker::check(const FileAst& file) {
                 if (!constants_.emplace(canonical_name(binding.name), GlobalConstant{type, literal.value, global->is_pub}).second)
                     diag_.error("E0202", d.span, "duplicate constant `" + binding.name + "`");
             } else {
+                const auto scalar_type = global->is_const && binding.type.valid() && binding.init.valid()
+                    ? resolve_type(binding.type) : kInvalidType;
+                if (res_.types.is_int(scalar_type) || scalar_type == res_.types.bool_type() ||
+                    scalar_type == res_.types.char_type()) {
+                    const auto scalar_id = resolve_scalar(binding.init, scalar_type);
+                    if (const auto* scalar = res_.types.constant(scalar_id)) {
+                        ConstantValue value = scalar_type == res_.types.bool_type()
+                            ? ConstantValue{scalar->value != 0} : ConstantValue{std::bit_cast<int64_t>(scalar->value)};
+                        if (!constants_.emplace(canonical_name(binding.name),
+                                GlobalConstant{scalar_type, std::move(value), global->is_pub}).second)
+                            diag_.error("E0202", d.span, "duplicate constant `" + binding.name + "`");
+                    }
+                    continue;
+                }
                 collect_key(*global, d.span);
             }
         }
@@ -1429,7 +1488,9 @@ bool Checker::is_lvalue_mutable(ExprId id, Span span) {
             return true;
         }
     } else if (const auto* index = std::get_if<IndexExpr>(&e.kind)) {
-        const auto* slice = res_.types.slice(res_.type_of(index->base, current_mono_fn_));
+        const auto type = res_.type_of(index->base, current_mono_fn_);
+        if (res_.types.fixed_array(type)) return is_lvalue_mutable(index->base, span);
+        const auto* slice = res_.types.slice(type);
         if (!slice || !slice->is_mut) {
             diag_.error("E0203", span, "cannot assign through an immutable slice or String");
             return false;
@@ -1684,7 +1745,9 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
             } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
                 const auto* slice = res_.types.slice(expected);
                 const bool is_mut = slice && slice->is_mut;
-                SemTypeId element = slice ? slice->element : kInvalidType;
+                const auto* fixed = res_.types.fixed_array(expected);
+                const auto length = fixed ? std::optional<uint64_t>{fixed->length} : std::nullopt;
+                SemTypeId element = fixed ? fixed->element : slice ? slice->element : kInvalidType;
                 for (auto item : e.elems) {
                     const auto type = check_expr(item, element);
                     if (element == kInvalidType) element = type;
@@ -1696,15 +1759,39 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     diag_.error("E0202", node.span, "slice cannot contain void");
                     return res_.types.error_type();
                 }
+                if (length) {
+                    if (e.elems.size() != *length) diag_.error("E0202", node.span, "fixed array literal length mismatch");
+                    return expected;
+                }
                 if (current_effects_ & NoAlloc) diag_.error("E0219", node.span, "@no_alloc function cannot construct an owned slice");
                 return res_.types.make_slice(element, is_mut);
             } else if constexpr (std::is_same_v<T, IndexExpr>) {
+                if (const auto* name = generic_bracket_base(e, node.span)) {
+                    if (auto type = instantiate_named_type(name->path.front(), e.type_args, node.span)) return *type;
+                    if (const auto found = generic_fns_.find(name->path.front()); found != generic_fns_.end()) {
+                        const auto* generic = found->second;
+                        auto args = resolve_generic_arguments(generic->type_params, e.type_args);
+                        if (std::ranges::any_of(args, [&](auto arg) { return res_.types.is_error(arg); }))
+                            return res_.types.error_type();
+                        const auto target = instantiate_fn(generic, args, node.span);
+                        if (res_.generators.contains(target)) {
+                            diag_.error("E0863", node.span, "a stack-bound generator is not a function value");
+                            return res_.types.error_type();
+                        }
+                        if (const auto* signature = res_.symbols.lookup_fn(target)) {
+                            record_call_target(id, target);
+                            return res_.types.make_function(signature->param_types, signature->ret_type, signature->effects);
+                        }
+                        return res_.types.error_type();
+                    }
+                }
                 const auto base = check_expr(e.base);
                 const auto index = check_expr(e.index, res_.types.i64_type());
                 if (index != res_.types.i64_type()) diag_.error("E0202", node.span, "slice index requires i64");
                 if (base == res_.types.string_type()) return res_.types.u8_type();
                 if (const auto* slice = res_.types.slice(base)) return slice->element;
-                diag_.error("E0202", node.span, "indexing requires a slice or String");
+                if (const auto* array = res_.types.fixed_array(base)) return array->element;
+                diag_.error("E0202", node.span, "indexing requires an array, slice or String");
                 return res_.types.error_type();
             } else if constexpr (std::is_same_v<T, ConstantExpr>) {
                 if (const auto* integer = std::get_if<int64_t>(&e.value)) {
@@ -1738,6 +1825,13 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     if (const auto* var = res_.symbols.lookup_var(name)) {
                         if (var->ref_scope) local_ref_scopes_[id.index] = var->ref_scope;
                         return var->type;
+                    }
+                    if (const auto found = active_type_subst_.find(name); found != active_type_subst_.end()) {
+                        if (const auto* scalar = res_.types.constant(found->second)) {
+                            auto& uses = res_.mono_const_uses[current_mono_fn_];
+                            uses[id.index] = scalar->value;
+                            return scalar->declared_type;
+                        }
                     }
                     if (auto constant = constants_.find(canonical_name(name)); constant != constants_.end()) {
                         res_.constant_uses[id.index] = constant->second.value;
@@ -2037,7 +2131,16 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         }
                     }
                 }
-                if (auto* id_e = std::get_if<IdentExpr>(&callee_node.kind)) {
+                auto* id_e = std::get_if<IdentExpr>(&callee_node.kind);
+                std::optional<IdentExpr> specialized;
+                if (const auto* suffix = std::get_if<IndexExpr>(&callee_node.kind)) {
+                    const auto* base = generic_bracket_base(*suffix, callee_node.span);
+                    if (base && generic_fns_.contains(base->path.front())) {
+                        specialized = IdentExpr{base->path, suffix->type_args};
+                        id_e = &*specialized;
+                    }
+                }
+                if (id_e) {
                     if (id_e->path.size() == 1) {
                         const auto& name = id_e->path[0];
                         if (name == "arena_create" || name == "arena_destroy" || name == "arena_used" || name == "arena_live") {
@@ -2092,27 +2195,16 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         }
                         if (auto gf = generic_fns_.find(name); gf != generic_fns_.end()) {
                             const FnDecl* gdecl = gf->second;
-                            std::vector<SemTypeId> arg_types;
-                            for (auto a : e.args) arg_types.push_back(check_expr(a));
-
                             std::vector<SemTypeId> targs;
                             if (!id_e->type_args.empty()) {
-                                for (auto ta : id_e->type_args) targs.push_back(resolve_type(ta));
+                                targs = resolve_generic_arguments(gdecl->type_params, id_e->type_args);
                             } else {
-                                std::unordered_map<std::string, SemTypeId> inferred;
-                                for (size_t i = 0; i < gdecl->params.size() && i < arg_types.size(); ++i) {
-                                    if (gdecl->params[i].type.valid()) {
-                                        if (auto* nt = std::get_if<NamedType>(&ast_.types.get(gdecl->params[i].type.index).kind)) {
-                                            if (nt->path.size() == 1 && !inferred.contains(nt->path[0])) {
-                                                inferred[nt->path[0]] = arg_types[i];
-                                            }
-                                        }
-                                    }
-                                }
-                                for (const auto& tp : gdecl->type_params) {
-                                    targs.push_back(inferred.contains(tp.name) ? inferred[tp.name] : res_.types.i64_type());
-                                }
+                                std::vector<SemTypeId> arg_types;
+                                for (auto a : e.args) arg_types.push_back(check_expr(a));
+                                targs = deduce_generic_arguments(*gdecl, arg_types, node.span);
                             }
+                            if (std::ranges::any_of(targs, [&](auto arg) { return res_.types.is_error(arg); }))
+                                return res_.types.error_type();
                             std::string mangled = instantiate_fn(gdecl, targs, node.span);
                             record_call_target(id, mangled);
                             const auto* sym = res_.symbols.lookup_fn(mangled);
@@ -2180,7 +2272,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     if (auto type = lookup_type(qualified)) return *type;
                 }
                 SemTypeId base_t = check_expr(e.base);
-                if (e.field == "len" && (base_t == res_.types.string_type() || res_.types.slice(base_t)))
+                if (e.field == "len" && (base_t == res_.types.string_type() || res_.types.slice(base_t) || res_.types.fixed_array(base_t)))
                     return res_.types.i64_type();
                 SemTypeId deref_t = res_.types.is_heap_ref(base_t)
                                         ? std::get<HeapRefSem>(res_.types.get(base_t).kind).inner
@@ -2222,8 +2314,9 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 SemTypeId tid = kInvalidType;
                 if (!e.type_args.empty()) {
                     if (auto gs = generic_structs_.find(name); gs != generic_structs_.end()) {
-                        std::vector<SemTypeId> targs;
-                        for (auto ta : e.type_args) targs.push_back(resolve_type(ta));
+                        auto targs = resolve_generic_arguments(gs->second->type_params, e.type_args);
+                        if (std::ranges::any_of(targs, [&](auto type) { return res_.types.is_error(type); }))
+                            return res_.types.error_type();
                         tid = instantiate_struct(gs->second, targs, node.span);
                     }
                 } else if (auto found = lookup_type(join_path(e.path))) {

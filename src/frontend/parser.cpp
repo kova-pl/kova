@@ -174,13 +174,17 @@ std::vector<TypeParam> Parser::parse_type_params() {
     while (!at_end() && !at(TokenKind::RBracket)) {
         const uint32_t start = cur().offset;
         TypeParam tp;
+        const bool scalar = match(TokenKind::KwConst);
         if (at(TokenKind::Ident)) {
             tp.name = std::string(text_of(advance()));
         } else {
             diag_.error("E0104", cur().span(), "expected type parameter name");
             break;
         }
-        if (match(TokenKind::Colon)) {
+        if (scalar) {
+            expect(TokenKind::Colon, "`:`");
+            tp.const_type = parse_type();
+        } else if (match(TokenKind::Colon)) {
             tp.bounds.push_back(parse_type());
             while (match(TokenKind::Plus)) {
                 tp.bounds.push_back(parse_type());
@@ -702,7 +706,12 @@ TypeId Parser::parse_primary_type() {
         return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, VoidType{}});
     }
     if (match(TokenKind::LBracket)) {
-        expect(TokenKind::RBracket, "`]`");
+        if (!match(TokenKind::RBracket)) {
+            auto length = parse_expr(0, true);
+            expect(TokenKind::RBracket, "`]`");
+            auto element = parse_primary_type();
+            return ctx_.add_type({{start, cur().offset - start}, FixedArrayType{length, element}});
+        }
         const bool is_mut = match(TokenKind::KwMut);
         TypeId elem = parse_primary_type();
         return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, SliceType{is_mut, elem}});
@@ -756,7 +765,18 @@ std::vector<TypeId> Parser::parse_type_arg_list() {
     std::vector<TypeId> args;
     if (!match(TokenKind::LBracket)) return args;
     while (!at_end() && !at(TokenKind::RBracket)) {
-        args.push_back(parse_type());
+        DiagEngine diagnostics;
+        Parser trial(src_, tokens_, ctx_, diagnostics);
+        trial.pos_ = pos_;
+        const auto type = trial.parse_type();
+        if (!diagnostics.has_errors() && (trial.at(TokenKind::Comma) || trial.at(TokenKind::RBracket))) {
+            args.push_back(type);
+            pos_ = trial.pos_;
+        } else {
+            const auto start = cur().offset;
+            auto value = parse_expr(0, true);
+            args.push_back(ctx_.add_type({{start, cur().offset - start}, ConstArgumentType{value}}));
+        }
         if (!match(TokenKind::Comma)) break;
     }
     expect(TokenKind::RBracket, "`]`");
@@ -967,7 +987,7 @@ bool Parser::looks_like_generic_args(bool allow_struct_lit) const noexcept {
                 return next_k == TokenKind::LParen || (allow_struct_lit && next_k == TokenKind::LBrace) ||
                        next_k == TokenKind::Dot;
             }
-        } else if (k == TokenKind::IntLit || k == TokenKind::Semi || k == TokenKind::LBrace || k == TokenKind::RBrace ||
+        } else if (k == TokenKind::Semi || k == TokenKind::LBrace || k == TokenKind::RBrace ||
                    k == TokenKind::Eof) {
             return false;
         }
@@ -1196,8 +1216,22 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
                 }
             }
             std::vector<TypeId> targs;
-            if (looks_like_generic_args(allow_struct_lit)) {
-                targs = parse_type_arg_list();
+            ExprId index;
+            const auto base_end = cur().offset;
+            if (at(TokenKind::LBracket) && !cur().after_newline()) {
+                const auto bracket_start = pos_;
+                DiagEngine diagnostics;
+                Parser trial(src_, tokens_, ctx_, diagnostics);
+                trial.pos_ = pos_ + 1;
+                auto value = trial.parse_expr(0, true);
+                if (!diagnostics.has_errors() && trial.at(TokenKind::RBracket)) index = value;
+                if (index.valid() || looks_like_generic_args(allow_struct_lit)) {
+                    targs = parse_type_arg_list();
+                    // Indexing is a candidate only when both parses consume the same bracket.
+                    if (pos_ != trial.pos_ + 1 || targs.size() != 1) index = {};
+                } else {
+                    pos_ = bracket_start;
+                }
             }
             if (allow_struct_lit && at(TokenKind::LBrace)) {
                 advance();  // {
@@ -1231,6 +1265,10 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
                 }
                 expect(TokenKind::RBrace, "`}`");
                 return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, std::move(lit)});
+            }
+            if (index.valid() && path != std::vector<std::string>{"sizeof"}) {
+                auto base = ctx_.add_expr({{start, base_end - start}, IdentExpr{std::move(path), {}}});
+                return ctx_.add_expr({{start, cur().offset - start}, IndexExpr{base, index, std::move(targs)}});
             }
             return ctx_.add_expr(ExprNode{Span{start, cur().offset - start},
                                           IdentExpr{std::move(path), std::move(targs)}});
@@ -1584,6 +1622,10 @@ std::string fmt_type(const AstContext& ctx, TypeId id) {
                 return s;
             } else if constexpr (std::is_same_v<T, SliceType>) {
                 return (v.is_mut ? "[]mut " : "[]") + fmt_type(ctx, v.elem);
+            } else if constexpr (std::is_same_v<T, FixedArrayType>) {
+                return "[length]" + fmt_type(ctx, v.element);
+            } else if constexpr (std::is_same_v<T, ConstArgumentType>) {
+                return "<const>";
             } else if constexpr (std::is_same_v<T, RefType>) {
                 return "ref " + fmt_type(ctx, v.inner);
             } else if constexpr (std::is_same_v<T, YieldType>) {

@@ -180,6 +180,20 @@
     }
 
     llvm::Value* slice_element_address(const ir::IrSliceByte& expr) {
+        if (const auto* array = tp_.fixed_array(expr.base->type)) {
+            auto* type = llvm_type(expr.base->type);
+            auto* base = emit_lvalue_ptr(*expr.base);
+            if (!base) {
+                auto* value = emit_expr(*expr.base);
+                if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                base = create_entry_alloca(type, "array.index");
+                builder_.CreateStore(value, base);
+            }
+            auto* index = emit_expr(*expr.index);
+            if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+            emit_trap_branch(builder_.CreateICmpUGE(index, builder_.getInt64(array->length)), "array index out of bounds");
+            return builder_.CreateInBoundsGEP(type, base, {builder_.getInt64(0), index});
+        }
         auto* base = emit_expr(*expr.base);
         if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
         const auto slice = slice_value(base, expr.base->type);
@@ -195,6 +209,16 @@
     }
 
     llvm::Value* emit_slice(const ir::IrSliceLit& expr, sema::SemTypeId type) {
+        if (tp_.fixed_array(type)) {
+            llvm::Value* array = llvm::PoisonValue::get(llvm_type(type));
+            for (unsigned i = 0; i < expr.elements.size(); ++i) {
+                auto* value = emit_expr(*expr.elements[i]);
+                if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                const auto element = tp_.fixed_array(type)->element;
+                array = builder_.CreateInsertValue(array, coerce_value(value, expr.elements[i]->type, element), i);
+            }
+            return array;
+        }
         auto* count = builder_.getInt64(expr.elements.size());
         auto* element = slice_element(type);
         llvm::Value* data = llvm::ConstantPointerNull::get(ptr_ty());

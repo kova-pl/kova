@@ -432,6 +432,8 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 for (auto item : e.elems) slice.elements.push_back(lower_expr(item));
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(slice)});
             } else if constexpr (std::is_same_v<T, IndexExpr>) {
+                if (auto target = sema_.call_target(id, current_mono_fn_); !target.empty())
+                    return std::make_unique<IrExpr>(IrExpr{ty, IrFnAddr{std::move(target)}});
                 return std::make_unique<IrExpr>(IrExpr{ty, IrSliceByte{lower_expr(e.base), lower_expr(e.index)}});
             } else if constexpr (std::is_same_v<T, InvariantExpr>) {
                 return lower_expr(e.condition);
@@ -442,6 +444,13 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
             } else if constexpr (std::is_same_v<T, ConstantExpr>) {
                 return lower_constant(e.value, ty);
             } else if constexpr (std::is_same_v<T, IdentExpr>) {
+                if (auto instance = sema_.mono_const_uses.find(current_mono_fn_); instance != sema_.mono_const_uses.end()) {
+                    if (auto found = instance->second.find(id.index); found != instance->second.end()) {
+                        if (ty == sema_.types.bool_type())
+                            return std::make_unique<IrExpr>(IrExpr{ty, IrBoolLit{found->second != 0}});
+                        return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{std::bit_cast<int64_t>(found->second)}});
+                    }
+                }
                 if (const auto found = sema_.constant_uses.find(id.index); found != sema_.constant_uses.end())
                     return lower_constant(found->second, ty);
                 if (const auto* key = sema_.types.key(ty); key && key->nominal_id) {
@@ -549,8 +558,13 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     if (name == "Some" && e.args.size() == 1) {
                         return std::make_unique<IrExpr>(IrExpr{ty, IrWrap{IrWrap::Kind::Some, lower_expr(e.args[0])}});
                     }
-                    std::string target = sema_.call_target(id, current_mono_fn_);
-                    if (target.empty()) target = name;
+                }
+                auto target = sema_.call_target(id, current_mono_fn_);
+                if (target.empty()) {
+                    if (const auto* name = std::get_if<IdentExpr>(&callee_node.kind); name && !name->path.empty())
+                        target = name->path.back();
+                }
+                if (!target.empty()) {
                     const auto* sym = sema_.symbols.lookup_fn(target);
                     std::vector<IrExprPtr> args;
                     for (size_t i = 0; i < e.args.size(); ++i) {
@@ -572,7 +586,8 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{static_cast<int64_t>(key->nominal_id)}});
                 }
                 const auto base_ty = sema_.type_of(e.base, current_mono_fn_);
-                if (e.field == "len" && (base_ty == sema_.types.string_type() || sema_.types.slice(base_ty)))
+                if (e.field == "len" && (base_ty == sema_.types.string_type() || sema_.types.slice(base_ty) ||
+                                         sema_.types.fixed_array(base_ty)))
                     return std::make_unique<IrExpr>(IrExpr{ty, IrSliceLen{lower_expr(e.base)}});
                 const auto deref_ty = sema_.types.is_heap_ref(base_ty)
                                           ? std::get<sema::HeapRefSem>(sema_.types.get(base_ty).kind).inner
