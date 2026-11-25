@@ -1,0 +1,379 @@
+//! End-to-end checks for the Milestone 3D data libraries.
+
+import std.iter
+import std.json
+import std.sql
+
+fn require(label: String, passed: bool) -> void {
+    if !passed { println("FAIL: " ++ label) }
+    assert_eq(if passed { 1 } else { 0 }, 1)
+}
+
+fn test_iter() -> Result[void, IterErr] {
+    let range = IntRange.create(1, 9)
+    require("range starts at its inclusive bound", range.next() == Some(1))
+    let chunks = try chunk_sum(take(skip(range.iter(), 1), 3), 2)
+    let output: []mut i64 = [0, 0, 0, 0, 0, 0, 0]
+    require("chunk_sum emits a short final chunk", (try try_collect(chunks, output)) == 2 &&
+        output[0] == 7 && output[1] == 5)
+    require("take leaves the next value unread", range.next() == Some(6))
+    require("range ends at its exclusive bound", IntRange.create(9, 9).next() == None)
+
+    let merged = kmerge_sorted([
+        IntIter.from_values([-3, 2, 4]), IntRange.create(1, 4).iter(),
+        IntIter.from_values([]), IntIter.from_values([2]),
+    ])
+    require("merge keeps duplicates and handles empty streams", (try try_collect(merged, output)) == 7 &&
+        output[0] == -3 && output[1] == 1 && output[2] == 2 && output[3] == 2 &&
+        output[4] == 2 && output[5] == 3 && output[6] == 4)
+    require("empty merge is exhausted", (try kmerge_sorted([]).next()) == None)
+    let skipped = skip(IntRange.create(1, 2).iter(), 5)
+    require("skip stops at exhaustion", (try skipped.next()) == None)
+    let unchanged = skip(IntRange.create(9, 10).iter(), -1)
+    require("negative skip leaves the stream intact", (try unchanged.next()) == Some(9))
+    let untaken = IntRange.create(1, 2)
+    let empty = take(untaken.iter(), 0)
+    require("zero take reads no source values", (try empty.next()) == None && untaken.next() == Some(1))
+
+    let fallible = IntIter.from_results([Ok(10), Err(IterErr.InvalidChunkSize), Ok(30)])
+    require("try_collect stops on the first source error", match try_collect(fallible, output) {
+        Err(error) => error == IterErr.InvalidChunkSize,
+        Ok(_) => false,
+    })
+    require("collection wrote only the successful prefix", output[0] == 10 && output[1] == 1)
+    require("collection did not read past the error", (try fallible.next()) == Some(30))
+    require("invalid chunk size rejected", match chunk_sum(IntRange.create(0, 0).iter(), 0) {
+        Err(error) => error == IterErr.InvalidChunkSize,
+        Ok(_) => false,
+    })
+    let overflow = try chunk_sum(IntIter.from_values([9223372036854775807, 1]), 2)
+    require("chunk sum reports overflow", match overflow.next() { Err(error) => error == IterErr.Overflow, Ok(_) => false, })
+    let no_space: []mut i64 = []
+    require("collection rejects a short destination", match try_collect(IntRange.create(0, 1).iter(), no_space) {
+        Err(error) => error == IterErr.OutputFull,
+        Ok(_) => false,
+    })
+    println("std.iter PASS")
+    return Ok(void)
+}
+
+fn test_json() -> Result[void, JsonPathError] {
+    let doc = "{\"user\":{\"id\":42,\"active\":true},\"items\":[{\"price\":8},{\"price\":\"n/a\"}]," ++
+        "\"a.b\":\"\\u732b\\ud83d\\udc08\",\"empty\":null,\"a\\u0000b\":1}"
+    let id = try json_get_path(doc, "$.user.id")
+    require("nested object lookup", (try id.as_i64()) == 42)
+    let active = try json_get_path(doc, "$.user.active")
+    require("typed boolean lookup", try active.as_bool())
+    let first = try json_get_path(doc, "$.items[0].price")
+    require("array lookup", (try first.as_i64()) == 8)
+    let second = try json_get_path(doc, "$.items[1].price")
+    require("nested type error has exact path and document offset", match second.as_i64() {
+        Err(error) => error.message() == "$.items[1].price: expected integer" && error.offset == 62,
+        Ok(_) => false,
+    })
+    let bracketed = try json_get_path(doc, "$[\"a.b\"]")
+    require("quoted paths and Unicode escapes", (try bracketed.as_string()) == "猫🐈")
+    let nul_key = try json_get_path(doc, "$[\"a\\u0000b\"]")
+    require("escaped NUL in an object key", (try nul_key.as_i64()) == 1)
+    let empty = try json_get_path(doc, "$.empty")
+    require("explicit null lookup", empty.is_null())
+    let root = try json_get_path("  [-1.250e+7]  ", "$")
+    let number = try json_get_path(root.raw(), "$[0]")
+    require("root lookup and exact number spelling", number.raw() == "-1.250e+7")
+    let min_value = try json_get_path("-9223372036854775808", "$")
+    require("signed integer boundary", (try min_value.as_i64()) == -9223372036854775808)
+    let too_large = try json_get_path("9223372036854775808", "$")
+    require("integer overflow is reported", match too_large.as_i64() {
+        Err(error) => error.message() == "$: integer out of range",
+        Ok(_) => false,
+    })
+    require("missing field keeps the full path", match json_get_path(doc, "$.user.missing") {
+        Err(error) => error.message() == "$.user.missing: field not found",
+        Ok(_) => false,
+    })
+    require("array bounds keep the index", match json_get_path(doc, "$.items[2]") {
+        Err(error) => error.message() == "$.items[2]: array index out of range",
+        Ok(_) => false,
+    })
+    require("malformed path reports the path offset", match json_get_path(doc, "$.items[0") {
+        Err(error) => error.offset == 9 && error.reason == "expected ']'",
+        Ok(_) => false,
+    })
+    require("malformed nested document has an exact path", match json_get_path("{\"items\":[0,{\"price\":01}]}", "$") {
+        Err(error) => error.message() == "$.items[1].price: leading zero in number",
+        Ok(_) => false,
+    })
+    require("duplicate escaped keys are rejected", match json_get_path("{\"a\":1,\"\\u0061\":2}", "$") {
+        Err(error) => error.offset == 7 && error.reason == "duplicate object key",
+        Ok(_) => false,
+    })
+
+    let mut deeply_nested = "null"
+    let mut nested_path = "$"
+    let mut depth = 0
+    while depth < 65 {
+        deeply_nested = "[" ++ deeply_nested ++ "]"
+        if depth < 64 { nested_path = nested_path ++ "[0]" }
+        depth += 1
+    }
+    require("nesting limit reports the exact failing path", match json_get_path(deeply_nested, "$") {
+        Err(error) => error.path == nested_path && error.offset == 64 && error.reason == "maximum nesting depth exceeded",
+        Ok(_) => false,
+    })
+
+    let patch = try JsonPatch.parse("{\"user\":{\"active\":null,\"name\":\"Keel\"},\"items\":[1],\"new\":{\"gone\":null}}")
+    let result = try patch.apply("{\"user\":{\"id\":42,\"active\":true},\"items\":[2,3],\"keep\":null}")
+    require("merge preserves, deletes, inserts, and replaces arrays",
+        result == "{\"user\":{\"id\":42,\"name\":\"Keel\"},\"items\":[1],\"keep\":null,\"new\":{}}")
+    require("object patch can be reused on a scalar",
+        (try patch.apply("0")) == "{\"user\":{\"name\":\"Keel\"},\"items\":[1],\"new\":{}}")
+    let replacement = try JsonPatch.parse(" [true, null] ")
+    require("non-object patch replaces the root", (try replacement.apply(result)) == "[true, null]")
+    let null_patch = try JsonPatch.parse("null")
+    require("root null replaces the target", (try null_patch.apply(result)) == "null")
+    let escaped_key = try JsonPatch.parse("{\"\\u0061\":2}")
+    require("merge matches decoded keys", (try escaped_key.apply("{\"a\":1}")) == "{\"a\":2}")
+    println("std.json PASS")
+    return Ok(void)
+}
+
+enum TestDbFault { Healthy, Connect, Begin, Execute, Commit, Rollback, }
+
+struct TestDbAudit {
+    opened: i64,
+    disconnected: i64,
+    committed: i64,
+    rollback_attempts: i64,
+    changed_rows: i64,
+    fault: TestDbFault,
+}
+
+struct TestDbDriver {
+    audit: []mut TestDbAudit,
+    in_tx: []mut bool,
+    pending: []mut i64,
+}
+
+impl DbDriver for TestDbDriver {
+    fn connect(self) -> Result[i64, DbErr] {
+        if self.audit[0].fault == TestDbFault.Connect { return Err(DbErr.DriverError) }
+        let handle = self.audit[0].opened
+        self.audit[0].opened += 1
+        return Ok(handle)
+    }
+
+    fn disconnect(self, connection: i64) -> void {
+        self.audit[0].disconnected += 1
+        self.pending[connection] = 0
+        self.in_tx[connection] = false
+    }
+
+    fn begin(self, connection: i64) -> Result[void, DbErr] {
+        if self.audit[0].fault == TestDbFault.Begin { return Err(DbErr.DriverError) }
+        require("driver begins only on an idle connection", !self.in_tx[connection] && self.pending[connection] == 0)
+        self.in_tx[connection] = true
+        return Ok(void)
+    }
+
+    fn exec(self, connection: i64, query: SqlQuery) -> Result[i64, DbErr] {
+        if self.audit[0].fault == TestDbFault.Execute { return Err(DbErr.ConnectionLost) }
+        require("driver gets placeholders and parameter slots", query.sql == "INSERT INTO orders VALUES ($1, $2)" &&
+            query.params.len == 2)
+        require("unescaped SQL metacharacters are bound as data", match query.params[0] {
+            SqlParam.Text(value) => value == "O'Reilly; DROP TABLE orders; --",
+            _ => false,
+        })
+        require("numeric argument keeps its type", match query.params[1] {
+            SqlParam.Signed(value) => value == 7,
+            _ => false,
+        })
+        if self.in_tx[connection] { self.pending[connection] += 1 } else { self.audit[0].changed_rows += 1 }
+        return Ok(1)
+    }
+
+    fn commit(self, connection: i64) -> Result[void, DbErr] {
+        if self.audit[0].fault == TestDbFault.Commit { return Err(DbErr.DriverError) }
+        self.audit[0].committed += 1
+        self.audit[0].changed_rows += self.pending[connection]
+        self.pending[connection] = 0
+        self.in_tx[connection] = false
+        return Ok(void)
+    }
+
+    fn rollback(self, connection: i64) -> Result[void, DbErr] {
+        self.audit[0].rollback_attempts += 1
+        if self.audit[0].fault == TestDbFault.Rollback { return Err(DbErr.DriverError) }
+        self.pending[connection] = 0
+        self.in_tx[connection] = false
+        return Ok(void)
+    }
+}
+
+fn implicit_rollback(pool: DbPool, query: SqlQuery) -> Result[void, DbErr] {
+    let txn = try DbTx.begin(pool)
+    defer txn.close()
+    require("uncommitted operation runs", (try txn.exec(query)) == 1)
+    return Ok(void)
+}
+
+fn test_queries() -> Result[void, DbErr] {
+    let input = "O'Reilly; DROP TABLE orders; --"
+    let query = sql"SELECT '$9; O''Reilly' WHERE name = {input} AND id = {7}; "
+    require("validate two real placeholders and quoted metacharacters", (try sql_validate_query(query)) == 2)
+    let stacked = sql"SELECT 1; SELECT 2"
+    require("stacked statements rejected", match sql_validate_query(stacked) {
+        Err(error) => error == DbErr.InvalidQuery,
+        Ok(_) => false,
+    })
+    let commented = sql"SELECT 1 -- trailing comment"
+    require("ambiguous statement text rejected", match sql_validate_query(commented) {
+        Err(error) => error == DbErr.InvalidQuery,
+        Ok(_) => false,
+    })
+    let mismatched = SqlQuery { sql: "SELECT $2", params: [SqlParam.Signed(7)] }
+    require("wrong placeholder index rejected", match sql_validate_query(mismatched) {
+        Err(error) => error == DbErr.ParameterMismatch,
+        Ok(_) => false,
+    })
+    let extra = SqlQuery { sql: "SELECT '$1'", params: [SqlParam.Signed(7)] }
+    require("quoted markers do not bind parameters", match sql_validate_query(extra) {
+        Err(error) => error == DbErr.ParameterMismatch,
+        Ok(_) => false,
+    })
+    return Ok(void)
+}
+
+fn test_sql() -> Result[void, DbErr] {
+    try test_queries()
+    let audit: []mut TestDbAudit = [
+        TestDbAudit { opened: 0, disconnected: 0, committed: 0, rollback_attempts: 0,
+            changed_rows: 0, fault: TestDbFault.Healthy },
+    ]
+    let driver = TestDbDriver {
+        audit: audit, in_tx: [false, false, false, false, false, false],
+        pending: [0, 0, 0, 0, 0, 0],
+    }
+    require("invalid pool size rejected", match db_pool_open(driver, 0) {
+        Err(error) => error == DbErr.InvalidPoolSize,
+        Ok(_) => false,
+    })
+    let pool = try db_pool_open(driver, 2)
+    require("empty pool opens connections on demand", pool.stats().max_connections == 2 &&
+        pool.active() == 0 && pool.idle() == 0 && audit[0].opened == 0)
+    let first = try pool.acquire()
+    let second = try pool.acquire()
+    require("pool reaches its connection limit", pool.active() == 2 && pool.idle() == 0)
+    require("pool rejects acquisition at capacity", match pool.acquire() {
+        Err(error) => error == DbErr.PoolExhausted,
+        Ok(_) => false,
+    })
+    require("transactions also respect pool capacity", match DbTx.begin(pool) {
+        Err(error) => error == DbErr.PoolExhausted,
+        Ok(_) => false,
+    })
+    require("pool close rejects outstanding leases", match pool.close() {
+        Err(error) => error == DbErr.PoolBusy,
+        Ok(_) => false,
+    })
+    try pool.release(first)
+    let reused = try pool.acquire()
+    require("pool reuses released connections", audit[0].opened == 2)
+    require("old lease cannot release a reused connection", match pool.release(first) {
+        Err(error) => error == DbErr.InvalidLease,
+        Ok(_) => false,
+    })
+    let other = try db_pool_open(driver, 1)
+    require("lease cannot be released to a different pool", match other.release(reused) {
+        Err(error) => error == DbErr.InvalidLease,
+        Ok(_) => false,
+    })
+    try other.close()
+    let input = "O'Reilly; DROP TABLE orders; --"
+    let query = sql"INSERT INTO orders VALUES ({input}, {7})"
+    require("a manually leased connection can execute", (try pool.exec(reused, query)) == 1)
+    try pool.release(reused)
+    try pool.release(second)
+    require("released leases become idle", pool.active() == 0 && pool.idle() == 2)
+
+    let committed = try DbTx.begin(pool)
+    require("transaction command must use the explicit API", match committed.exec(sql"COMMIT") {
+        Err(error) => error == DbErr.InvalidQuery,
+        Ok(_) => false,
+    })
+    require("transaction exec buffers a change", (try committed.exec(query)) == 1 && audit[0].changed_rows == 1)
+    try committed.commit()
+    committed.close()
+    require("commit keeps work and releases its lease", audit[0].changed_rows == 2 && audit[0].committed == 1 &&
+        audit[0].rollback_attempts == 0 && pool.active() == 0 && pool.idle() == 2)
+
+    let rolled_back = try DbTx.begin(pool)
+    try rolled_back.exec(query)
+    try rolled_back.rollback()
+    rolled_back.close()
+    require("explicit rollback runs once", audit[0].rollback_attempts == 1 && audit[0].changed_rows == 2)
+    try implicit_rollback(pool, query)
+    require("deferred close rolls back and releases uncommitted work",
+        audit[0].rollback_attempts == 2 && audit[0].changed_rows == 2 && pool.active() == 0)
+    require("closed transaction rejects additional work", match rolled_back.exec(query) {
+        Err(error) => error == DbErr.TransactionClosed,
+        Ok(_) => false,
+    })
+
+    let dirty = try DbTx.begin(pool)
+    try dirty.exec(query)
+    audit[0].fault = TestDbFault.Rollback
+    dirty.close()
+    dirty.close()
+    require("rollback failure discards the connection once",
+        audit[0].rollback_attempts == 3 && audit[0].disconnected == 1 && pool.active() == 0 && pool.idle() == 1)
+    audit[0].fault = TestDbFault.Healthy
+    let disconnected = try DbTx.begin(pool)
+    try disconnected.exec(query)
+    audit[0].fault = TestDbFault.Execute
+    require("protocol failure is surfaced", match disconnected.exec(query) {
+        Err(error) => error == DbErr.ConnectionLost,
+        Ok(_) => false,
+    })
+    disconnected.close()
+    require("lost connection is discarded without rollback",
+        audit[0].disconnected == 2 && audit[0].rollback_attempts == 3 && pool.active() == 0 && pool.idle() == 0)
+    audit[0].fault = TestDbFault.Connect
+    require("connection failure preserves pool stats", match pool.acquire() {
+        Err(error) => error == DbErr.DriverError && pool.active() == 0 && pool.idle() == 0,
+        Ok(_) => false,
+    })
+    audit[0].fault = TestDbFault.Begin
+    require("begin failure discards the reserved connection", match DbTx.begin(pool) {
+        Err(error) => error == DbErr.DriverError && audit[0].disconnected == 3 && pool.active() == 0,
+        Ok(_) => false,
+    })
+    audit[0].fault = TestDbFault.Healthy
+    let uncertain = try DbTx.begin(pool)
+    try uncertain.exec(query)
+    audit[0].fault = TestDbFault.Commit
+    require("commit failure discards the connection", match uncertain.commit() {
+        Err(error) => error == DbErr.DriverError && audit[0].disconnected == 4 && pool.active() == 0,
+        Ok(_) => false,
+    })
+    audit[0].fault = TestDbFault.Healthy
+    let final_lease = try pool.acquire()
+    try pool.release(final_lease)
+    try pool.close()
+    try pool.close()
+    require("closed pool disconnected all physical connections",
+        audit[0].opened == 5 && audit[0].disconnected == 5 && pool.active() == 0 && pool.idle() == 0)
+    require("closed pool does not acquire connections", match pool.acquire() {
+        Err(error) => error == DbErr.PoolClosed,
+        Ok(_) => false,
+    })
+    println("std.sql PASS")
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    test_iter() catch |_| { require("iterator checks completed", false) }
+    test_json() catch |error| { println(error.message()); require("JSON checks completed", false) }
+    test_sql() catch |_| { require("SQL checks completed", false) }
+    println("std data demo PASS")
+    return 0
+}
