@@ -295,6 +295,7 @@ int execute(const Options& opts) {
         prog.merged_file.decls.push_back(prog.ast.add_decl(DeclNode{Span{}, std::move(mfn)}));
     }
     sema::Checker checker(prog.ast, diag);
+    for (const auto& head : prog.imported_impls) checker.register_external_impl(head);
     auto sema_res = checker.check(prog.merged_file);
 
     if (diag.has_errors()) {

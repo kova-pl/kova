@@ -301,6 +301,7 @@ struct FnDecl {
     std::vector<Param> params;
     TypeId ret_type{};
     ExprId body{};
+    bool from_metadata = false;
 };
 
 struct AssociatedType {
@@ -332,6 +333,7 @@ struct GlobalDecl {
     bool is_pub = false;
     LetStmt binding;
     std::vector<Annotation> annotations;
+    uint64_t context_id = 0;
 };
 
 struct TypeAliasDecl {

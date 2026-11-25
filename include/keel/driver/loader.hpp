@@ -3,6 +3,7 @@
 #include "keel/common/diag.hpp"
 #include "keel/common/source.hpp"
 #include "keel/frontend/ast.hpp"
+#include "keel/sema/checker.hpp"
 
 #include <memory>
 #include <string>
@@ -16,6 +17,7 @@ struct LoadedProgram {
     AstContext ast;
     FileAst merged_file;
     std::vector<std::string> loaded_paths;
+    std::vector<sema::TraitImplHead> imported_impls;
 };
 
 // Recursively loads an entry `.keel` file and all local `import`ed modules in topological order.

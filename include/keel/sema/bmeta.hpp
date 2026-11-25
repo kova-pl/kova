@@ -12,23 +12,78 @@ namespace keel::sema {
 
 struct BmetaFnContract {
     std::string name;
+    uint8_t effect_mask = 0;
     bool is_pure = false;
     bool is_no_alloc = false;
     bool is_may_suspend = false;
+    bool receiver = false;
+    int64_t slot = -1;
+    std::vector<std::string> type_params;
     std::vector<std::string> param_types;
+    std::vector<bool> param_mut;
+    std::vector<bool> param_move;
     std::string ret_type = "void";
+};
+
+struct BmetaField {
+    std::string name;
+    std::string type;
+};
+
+struct BmetaVariant {
+    std::string name;
+    std::vector<std::string> payload;
+};
+
+struct BmetaNominal {
+    std::string name;
+    std::string owner;
+    bool is_unique = false;
+    bool is_view = false;
+    bool is_enum = false;
+    bool is_repr_c = false;
+    bool has_private_fields = false;
+    std::string layout_fingerprint;
+    std::vector<std::string> type_params;
+    std::vector<BmetaField> fields;
+    std::vector<BmetaField> layout;
+    std::vector<BmetaVariant> variants;
+};
+
+struct BmetaAlias {
+    std::string name;
+    std::string target;
+    std::vector<std::string> type_params;
+};
+
+struct BmetaTrait {
+    std::string name;
+    std::string owner;
+    std::vector<BmetaField> associated;
+    std::vector<BmetaFnContract> methods;
+};
+
+struct BmetaKey {
+    std::string name;
+    std::string owner;
+    uint64_t nominal_id = 0;
+    std::string payload;
 };
 
 struct BmetaSummary {
     std::string package_name;
     uint64_t semantic_fingerprint = 0;
-    std::string semantic_hash_hex;  // 256-bit deterministic hex digest
+    std::string semantic_hash_hex;
+    std::vector<BmetaAlias> aliases;
+    std::vector<BmetaNominal> nominals;
+    std::vector<BmetaTrait> traits;
     std::vector<BmetaFnContract> pub_fns;
+    std::vector<BmetaFnContract> methods;
+    std::vector<TraitImplHead> impls;
+    std::vector<BmetaKey> keys;
     std::string canonical_json;
 };
 
-// Emits a deterministic public semantic summary (.bmeta) excluding comments,
-// source locations, and private function bodies for Early Cutoff caching.
 class BmetaEmitter {
 public:
     [[nodiscard]] static BmetaSummary emit(const FileAst& file,
@@ -36,12 +91,10 @@ public:
                                            const SemaResult& sema);
 };
 
-// Parses a previously emitted .bmeta summary for cross-package contract loading.
 class BmetaReader {
 public:
-    [[nodiscard]] static bool parse(std::string_view json,
-                                    BmetaSummary& out,
-                                    std::string& err);
+    [[nodiscard]] static bool parse(std::string_view json, BmetaSummary& out, std::string& err);
+    [[nodiscard]] static bool import(const BmetaSummary& summary, AstContext& ast, FileAst& file, DiagEngine& diag);
 };
 
 }  // namespace keel::sema

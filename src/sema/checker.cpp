@@ -400,11 +400,12 @@ void Checker::collect_key(const GlobalDecl& global, Span span) {
     const auto& binding = global.binding;
     const auto type = resolve_type(binding.type);
     const auto init = check_expr(binding.init, type);
-    if (binding.is_mut || !res_.types.key(type) || !res_.types.compatible(type, init)) {
+    if (binding.is_mut || !res_.types.key(type) || !res_.types.key(init) || !res_.types.compatible(type, init)) {
         diag_.error("E0202", span, "global declaration requires an immutable `Key[T]` binding and a matching initializer");
         return;
     }
-    const auto nominal_type = name_key(init, binding.init, canonical_name(binding.name));
+    const auto nominal_type = global.context_id ? res_.types.make_key(res_.types.key(init)->payload, global.context_id)
+                                                : name_key(init, binding.init, canonical_name(binding.name));
     if (res_.types.key(nominal_type)->nominal_id == 0) {
         diag_.error("E0733", span, "global `Key[T]` requires a nominal key initializer");
         return;
@@ -555,6 +556,8 @@ void Checker::collect_impl(const ImplDecl& declaration, Span span) {
         FnSymbol symbol;
         symbol.name = mangled;
         symbol.is_pub = method->is_pub;
+        symbol.is_extern = method->is_extern;
+        symbol.from_metadata = method->from_metadata;
         symbol.effects = effect_mask(method->annotations);
         symbol.defining_pkg = current_pkg_;
         symbol.span = node.span;
@@ -796,8 +799,9 @@ void Checker::collect_decls(const FileAst& file) {
             sym.name = fn->name;
             sym.is_pub = fn->is_pub;
             sym.is_extern = fn->is_extern;
+            sym.from_metadata = fn->from_metadata;
             sym.extern_abi = fn->extern_abi;
-            if (fn->is_extern) res_.requires_ffi_cap = true;
+            if (fn->is_extern && !fn->from_metadata) res_.requires_ffi_cap = true;
             sym.defining_pkg = d.package_name;
             sym.span = d.span;
             sym.effects = effect_mask(fn->annotations);
@@ -860,6 +864,12 @@ void Checker::collect_decls(const FileAst& file) {
 
 SemaResult Checker::check(const FileAst& file) {
     register_builtins();
+    std::set<std::pair<std::string, std::string>> imported_heads;
+    for (const auto& head : external_impls_) {
+        if (!imported_heads.emplace(head.trait, head.receiver).second) {
+            diag_.error("E0721", {}, "overlapping imported implementation of `" + head.trait + "` for `" + head.receiver + "`");
+        }
+    }
     collect_decls(file);
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
@@ -1444,7 +1454,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             return sym ? sym->ret_type : res_.types.void_type();
                         }
                         if (const auto* fn = res_.symbols.lookup_fn(name)) {
-                            if (fn->is_extern && !in_unsafe_) {
+                            if (fn->is_extern && !fn->from_metadata && !in_unsafe_) {
                                 diag_.error("E0224", node.span,
                                             "calling `extern \"" + fn->extern_abi + "\"` function `" + name +
                                                 "` requires an `unsafe { ... }` block");

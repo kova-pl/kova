@@ -33,6 +33,7 @@ struct FnSymbol {
     bool is_extern = false;
     std::string extern_abi;
     std::vector<bool> param_moves;
+    bool from_metadata = false;
 };
 
 class SymbolTable {

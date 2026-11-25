@@ -186,6 +186,7 @@ struct IrFunction {
     sema::SemTypeId ret_type = sema::kInvalidType;
     bool is_extern = false;
     std::vector<IrStmtPtr> body;
+    bool from_metadata = false;
 };
 
 struct IrVtable {

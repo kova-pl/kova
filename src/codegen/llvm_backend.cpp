@@ -373,7 +373,7 @@ private:
             for (const auto& p : fn.params) params.push_back(llvm_type(p.type));
             if (fn.is_extern && (arena_ffi_name(fn.name) || fn.name == "keel_str_eq_cstr")) continue;
             auto* ft = llvm::FunctionType::get(llvm_type(fn.ret_type), params, false);
-            std::string sym_name = fn.is_extern ? fn.name : ("keel_fn_" + fn.name);
+            std::string sym_name = fn.is_extern && !fn.from_metadata ? fn.name : ("keel_fn_" + fn.name);
             auto* lfn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage,
                                                sym_name, llvm_mod_.get());
             if (fn.is_extern) {

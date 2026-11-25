@@ -915,6 +915,100 @@ void expect_compile_error(const char* code, std::string source) {
     check(found, (std::string("expected diagnostic ") + code).c_str());
 }
 
+void test_wave1_metadata() {
+    const auto extract = [](const std::string& source) {
+        const keel::SourceFile file("api.keel", source);
+        keel::DiagEngine diag;
+        auto tokens = keel::Lexer(file, diag).tokenize();
+        keel::AstContext ast;
+        auto program = keel::Parser(file, tokens, ast, diag).parse_file();
+        const auto checked = keel::sema::Checker(ast, diag).check(program);
+        if (diag.has_errors()) diag.emit_human(file, std::cerr);
+        check(!diag.has_errors(), "metadata API compiles");
+        return keel::sema::BmetaEmitter::emit(program, ast, checked);
+    };
+    const std::string source = R"(
+package api
+@unique pub struct Ticket { pub id: i64 }
+pub struct Box { pub ticket: Ticket }
+@view pub struct Window { pub id: i64 }
+pub trait Source { type Item; @no_suspend fn read(self) -> Self.Item }
+impl Source for Box { type Item = i64; @no_suspend fn read(self) -> i64 { return self.ticket.id } }
+pub const Z: Key[i64] = Key[i64] {}
+pub const A: Key[i64] = Key[i64] {}
+@pure @no_suspend pub fn strong(callback: @no_alloc fn(i64) -> i64) -> i64 { return 1 }
+pub fn weak() -> i64 { return 2 }
+)";
+    const auto original = extract(source);
+    check(original.canonical_json == extract("// comment\n" + source).canonical_json,
+          "comments and source locations do not affect canonical package metadata");
+    keel::sema::BmetaSummary read;
+    std::string error;
+    check(keel::sema::BmetaReader::parse(original.canonical_json, read, error), "extended .bmeta round-trips");
+    check(read.pub_fns.size() == 2 && read.pub_fns[0].effect_mask == (keel::NoSuspend | keel::Pure) &&
+          read.pub_fns[0].param_types == std::vector<std::string>{"@no_alloc fn(i64)->i64"},
+          "metadata preserves effect masks and nested function parameters");
+    check(read.traits.size() == 1 && read.traits[0].methods[0].effect_mask == keel::NoSuspend &&
+          read.impls.size() == 1 && read.impls[0].trait == "api.Source" && read.impls[0].receiver == "api.Box",
+          "metadata preserves trait method effects and qualified implementation heads");
+    check(read.nominals.size() == 3 && read.nominals[0].owner == "api" && read.nominals[0].is_unique &&
+          read.nominals[2].is_view, "metadata preserves nominal owners and derived properties");
+    check(read.keys.size() == 2 && read.keys[0].name == "A" && read.keys[0].payload == "i64" &&
+          read.keys[0].nominal_id != read.keys[1].nominal_id, "metadata keys sort by name and retain distinct IDs");
+
+    keel::sema::BmetaSummary legacy;
+    check(keel::sema::BmetaReader::parse(R"({
+        "fingerprint": "abcdef", "summary": {"package": "old", "fns": [
+            {"name": "sum", "pure": true, "params": ["i64", "i64"], "ret": "i64"}
+        ]}}
+    )", legacy, error), "legacy .bmeta accepts whitespace and original function contracts");
+    check(legacy.pub_fns.size() == 1 && legacy.pub_fns[0].effect_mask == keel::Pure &&
+          legacy.pub_fns[0].param_types.size() == 2, "legacy effects and parameter arrays are decoded");
+    check(!keel::sema::BmetaReader::parse("{", legacy, error), "truncated metadata is rejected");
+
+    namespace fs = std::filesystem;
+    const auto folder = fs::current_path() / ".keelc_test_packages";
+    fs::create_directories(folder);
+    std::ofstream(folder / "api.bmeta") << original.canonical_json;
+    std::ofstream(folder / "duplicate.bmeta") << R"({
+        "fingerprint":"1","summary":{"package":"duplicate","impls":[
+            {"trait":"api.Source","type":"api.Box"}
+        ]}}
+    )";
+    const auto diagnose = [&](std::string source, const std::string& expected) {
+        const auto path = folder / "consumer.keel";
+        std::ofstream(path) << source;
+        keel::DiagEngine diag;
+        keel::driver::LoadedProgram loaded;
+        keel::driver::ModuleLoader loader(diag);
+        (void)loader.load(path.string(), loaded);
+        keel::sema::Checker checker(loaded.ast, diag);
+        for (const auto& head : loaded.imported_impls) checker.register_external_impl(head);
+        const auto checked = checker.check(loaded.merged_file);
+        if (expected.empty()) {
+            check(!diag.has_errors(), ".bmeta-only imports provide effects, types and key bindings");
+            check(checked.global_keys.contains("api.A") &&
+                  checked.types.key(checked.global_keys.at("api.A"))->nominal_id == read.keys[0].nominal_id,
+                  "import uses the serialized key ID");
+        } else {
+            const auto found = std::ranges::any_of(diag.diagnostics(), [&](const auto& d) { return d.code == expected; });
+            check(found, ("metadata import must diagnose " + expected).c_str());
+        }
+    };
+    diagnose(R"(
+package client
+import api
+@no_alloc fn pass(i: i64) -> i64 { return i }
+@no_suspend fn call() -> i64 { return strong(pass) }
+fn inject() -> i64 { return with (A: 1) { context.get(A) orelse 0 } }
+)", "");
+    diagnose("package client; import api; @no_suspend fn call() -> i64 { return weak() }", "E0220");
+    diagnose("package client; import api; type Alias = Box; impl Source for Alias {}", "E0720");
+    diagnose("package api; import api; impl Source for Box {}", "E0721");
+    diagnose("package client; import api; import duplicate; fn main() {}", "E0721");
+    fs::remove_all(folder);
+}
+
 void test_wave1_trait_completeness() {
     expect_compile_error("E0721", R"(
 package p
@@ -1870,6 +1964,7 @@ ENDFN
 }
 
 int main() {
+    test_wave1_metadata();
     test_wave1_trait_completeness();
     test_wave1_effect_contracts();
     test_wave1_ownership_errors();

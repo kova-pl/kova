@@ -594,6 +594,13 @@ DeclId Parser::parse_test_decl(std::vector<Annotation> annos, uint32_t start) {
 
 // ---------------- Types ----------------
 
+TypeId Parser::parse_type_fragment() {
+    const auto type = parse_type();
+    skip_semis();
+    if (!at_end()) diag_.error("E0120", cur().span(), "unexpected token after type");
+    return type;
+}
+
 TypeId Parser::parse_type() {
     const uint32_t start = cur().offset;
     TypeId first = parse_primary_type();

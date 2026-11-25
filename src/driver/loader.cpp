@@ -2,6 +2,7 @@
 
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
+#include "keel/sema/bmeta.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -36,25 +37,18 @@ std::string ModuleLoader::resolve_import_path(const std::string& current_file,
     if (import_path[0] == "std") return {};
 
     fs::path rel;
-    for (size_t i = 0; i < import_path.size(); ++i) {
-        if (i + 1 == import_path.size()) {
-            rel /= import_path[i] + ".keel";
-        } else {
-            rel /= import_path[i];
+    for (const auto& part : import_path) rel /= part;
+    const std::vector<fs::path> candidates{
+        fs::path(current_file).parent_path() / rel,
+        fs::path(root_dir_) / rel,
+        fs::path(root_dir_) / import_path.back(),
+    };
+    for (const auto* extension : {".keel", ".bmeta"}) {
+        for (auto candidate : candidates) {
+            candidate += extension;
+            if (fs::is_regular_file(candidate)) return fs::weakly_canonical(candidate).string();
         }
     }
-
-    // 1. Relative to current file's directory
-    fs::path cand1 = fs::path(current_file).parent_path() / rel;
-    if (fs::exists(cand1)) return fs::weakly_canonical(cand1).string();
-
-    // 2. Relative to entry root directory
-    fs::path cand2 = fs::path(root_dir_) / rel;
-    if (fs::exists(cand2)) return fs::weakly_canonical(cand2).string();
-
-    // 3. Try last segment directly in root_dir (e.g. `import app.math` -> `<root>/math.keel`)
-    fs::path cand3 = fs::path(root_dir_) / (import_path.back() + ".keel");
-    if (fs::exists(cand3)) return fs::weakly_canonical(cand3).string();
 
     return {};
 }
@@ -75,6 +69,22 @@ bool ModuleLoader::load_file(const std::string& path, LoadedProgram& out) {
     buf << ifs.rdbuf();
 
     visiting_.insert(path);
+
+    if (fs::path(path).extension() == ".bmeta") {
+        sema::BmetaSummary summary;
+        std::string error;
+        const bool parsed = sema::BmetaReader::parse(buf.str(), summary, error);
+        if (!parsed) {
+            diag_.error("E0151", {}, path + ": " + error);
+        } else {
+            (void)sema::BmetaReader::import(summary, out.ast, out.merged_file, diag_);
+            out.imported_impls.insert(out.imported_impls.end(), summary.impls.begin(), summary.impls.end());
+        }
+        visiting_.erase(path);
+        visited_.insert(path);
+        out.loaded_paths.push_back(path);
+        return parsed && !diag_.has_errors();
+    }
 
     auto src = std::make_unique<SourceFile>(path, buf.str());
     const SourceFile* src_ptr = src.get();

@@ -72,8 +72,20 @@ IrModule Lowerer::lower(const FileAst& file) {
     }
     for (auto tid : sema_.mono_structs) mod.struct_types.push_back(tid);
 
+    const auto lower_external = [](const FnDecl& fn, const std::string& name,
+                                   const std::vector<sema::SemTypeId>& params, sema::SemTypeId result) {
+        IrFunction external;
+        external.name = name;
+        external.ret_type = result;
+        external.is_extern = true;
+        external.from_metadata = fn.from_metadata;
+        for (size_t i = 0; i < fn.params.size(); ++i) external.params.push_back({fn.params[i].name, params.at(i)});
+        return external;
+    };
     for (const auto& inst : sema_.mono_fns) {
-        if (inst.ast_fn && inst.ast_fn->body.valid()) {
+        if (inst.ast_fn && inst.ast_fn->is_extern) {
+            mod.functions.push_back(lower_external(*inst.ast_fn, inst.mangled_name, inst.param_types, inst.ret_type));
+        } else if (inst.ast_fn && inst.ast_fn->body.valid()) {
             current_mono_fn_ = inst.mangled_name;
             mod.functions.push_back(lower_fn(*inst.ast_fn, inst.mangled_name, inst.param_types, inst.ret_type));
             current_mono_fn_.clear();
@@ -88,14 +100,7 @@ IrModule Lowerer::lower(const FileAst& file) {
                 std::vector<sema::SemTypeId> pts = sym ? sym->param_types : std::vector<sema::SemTypeId>{};
                 sema::SemTypeId rt = sym ? sym->ret_type : sema_.types.void_type();
                 if (fn->is_extern) {
-                    IrFunction ext;
-                    ext.name = fn->name;
-                    ext.ret_type = rt;
-                    ext.is_extern = true;
-                    for (size_t i = 0; i < fn->params.size(); ++i) {
-                        ext.params.push_back(IrParam{fn->params[i].name, i < pts.size() ? pts[i] : sema_.types.i64_type()});
-                    }
-                    mod.functions.push_back(std::move(ext));
+                    mod.functions.push_back(lower_external(*fn, fn->name, pts, rt));
                 } else {
                     mod.functions.push_back(lower_fn(*fn, fn->name, pts, rt));
                 }
