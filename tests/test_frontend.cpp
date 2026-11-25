@@ -226,7 +226,7 @@ int main() {
     test_wave1_syntax();
     test_formatter_token_spacing_and_comments();
     test_pratt_precedence();
-    test_fixture_pass("pass/managers_traits.keel", 6);
+    test_fixture_pass("pass/managers_traits.keel", 8);
     test_fixture_fail_and_json();
 
     if (g_failed == 0) {

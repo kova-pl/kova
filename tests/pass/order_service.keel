@@ -1,14 +1,13 @@
 package app.order
 
-import std.io as io
 import std.mem
 
-@value
-@context_value
 pub struct RequestTrace {
     pub trace_id: String,
     pub tenant_id: u64,
 }
+
+const REQUEST: Key[RequestTrace] = Key[RequestTrace] {}
 
 pub enum OrderErr {
     NotFound(u64),
@@ -25,12 +24,30 @@ pub fn calc_total(price: i64, qty: i64) -> i64 {
     return price.checked_mul(qty) orelse 0
 }
 
+fn fetch_order(id: u64) -> Result[i64, OrderErr | DbErr] {
+    if id == 404 {
+        return Err(OrderErr.NotFound(id))
+    }
+    if id == 504 {
+        return Err(DbErr.Timeout)
+    }
+    return Ok(id as i64)
+}
+
+fn validate_order(price: i64) -> Result[i64, OrderErr] {
+    if price < 0 {
+        return Err(OrderErr.InvalidAmount)
+    }
+    return Ok(price)
+}
+
 pub fn handle_order(id: u64) -> Result[i64, OrderErr | DbErr] {
-    let arena = std.mem.ArenaManager.create(64 * 1024)
+    let arena = ArenaMgr.create(64 * 1024)
     defer arena.destroy()
 
-    return with (mem: arena, RequestTrace { trace_id: "req-1", tenant_id: 7 }) {
-        let trace = context.get[RequestTrace]() orelse RequestTrace { trace_id: "anon", tenant_id: 0 }
+    return with (mem: arena, REQUEST: RequestTrace { trace_id: "req-1", tenant_id: 7 }) {
+        let trace = context.get(REQUEST) orelse RequestTrace { trace_id: "anon", tenant_id: 0 }
+        assert_eq(trace.tenant_id as i64, 7)
         let raw = fetch_order(id) catch |e| {
             return Err(e)
         }
@@ -40,4 +57,26 @@ pub fn handle_order(id: u64) -> Result[i64, OrderErr | DbErr] {
             _ => Ok(calc_total(price, 2)),
         }
     }
+}
+
+fn main() -> i64 {
+    assert_eq(handle_order(21) catch |_| { -1 }, 42)
+    let missing = handle_order(404) catch |error| {
+        match error {
+            OrderErr.NotFound(id) => id as i64,
+            _ => -1,
+        }
+    }
+    assert_eq(missing, 404)
+    let timeout = handle_order(504) catch |error| {
+        match error {
+            DbErr.Timeout => 504,
+            _ => -1,
+        }
+    }
+    assert_eq(timeout, 504)
+    let outside = context.get(REQUEST) orelse RequestTrace { trace_id: "none", tenant_id: 0 }
+    assert_eq(outside.tenant_id as i64, 0)
+    println("order service PASS")
+    return 0
 }

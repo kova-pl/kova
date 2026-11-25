@@ -1,44 +1,52 @@
-package std.runtime
+package conformance.managers_traits
 
-pub trait MemManager {
-    fn alloc_raw(mut self, size: usize, align: usize) -> Result[RawPtr, AllocErr]
-    fn free_raw(mut self, ptr: RawPtr, size: usize, align: usize) -> void
-    fn destroy(own self) -> void
+import std.mem
+import std.task
+
+trait MemoryManager {
+    fn live_allocations(self) -> i64
 }
 
-pub trait TaskManager {
-    fn spawn[T](mut self, f: fn() -> T) -> TaskHandle[T]
-    fn scope[T](mut self, f: fn(mut TaskScope) -> T) -> Result[T, TaskErr]
-}
-
-pub trait ErrorManager {
-    fn report(mut self, err: ErrorInfo) -> void
-}
-
-pub trait CopyFrom[T] {
-    fn copy_from(src: T) -> Result[Self, AllocErr]
-}
-
-pub struct RequestArena {
-    capacity: usize,
-    used: usize,
-}
-
-impl MemManager for RequestArena {
-    fn alloc_raw(mut self, size: usize, align: usize) -> Result[RawPtr, AllocErr] {
-        let next = self.used + size
-        if next > self.capacity {
-            return Err(AllocErr.OutOfMemory)
-        }
-        self.used = next
-        return Ok(RawPtr.null())
+impl MemoryManager for ArenaMgr {
+    fn live_allocations(self) -> i64 {
+        return self.live()
     }
+}
 
-    fn free_raw(mut self, ptr: RawPtr, size: usize, align: usize) -> void {
-        return
-    }
+trait TaskManager {
+    fn submit(self, entry: i64, arg: i64) -> Result[void, SpawnErr]
+}
 
-    fn destroy(own self) -> void {
-        self.used = 0
+impl TaskManager for TaskMgr {
+    fn submit(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
+        return self.spawn(entry, arg)
     }
+}
+
+struct Entry {
+    value: i64,
+}
+
+fn live[M: MemoryManager](mgr: M) -> i64 {
+    return mgr.live_allocations()
+}
+
+fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+    assert_eq(entry, 1)
+    assert_eq(arg, 42)
+}
+
+fn main() -> i64 {
+    let mem = ArenaMgr.create(4096)
+    defer mem.destroy()
+    let item = new(mem) Entry { value: 42 }
+    assert_eq(live(mem), 1)
+
+    let tasks = TaskMgr.local(1)
+    defer tasks.destroy()
+    tasks.submit(1, item.value) catch |_| { return 1 }
+    if !tasks.join(0) { return 2 }
+    assert_eq(tasks.completed(), 1)
+    println("manager traits PASS")
+    return 0
 }

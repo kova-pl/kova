@@ -298,6 +298,7 @@ if $stage0_only || [[ $gate == all ]]; then
         "$examples"/*.keel
         "$examples/multifile_app/main.keel"
         "$root_dir/std/std_test.keel"
+        "$root_dir"/tests/pass/*.keel
     )
 else
     positives=(
