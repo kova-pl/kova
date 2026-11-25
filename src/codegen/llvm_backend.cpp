@@ -25,7 +25,11 @@
 #include <lld/Common/Driver.h>
 
 #include <cstdlib>
+#include <initializer_list>
 #include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -133,6 +137,11 @@ private:
         return nullptr;
     }
 
+    uint64_t enum_payload_slot_size(llvm::Type* type) {
+        const auto size = llvm_mod_->getDataLayout().getTypeAllocSize(type).getFixedValue();
+        return (std::max<uint64_t>(8, size) + 7) & ~7ULL;
+    }
+
     llvm::Type* llvm_type(sema::SemTypeId id) {
         if (id >= tp_.size()) return i64_ty();
         if (auto it = type_cache_.find(id); it != type_cache_.end()) return it->second;
@@ -181,20 +190,26 @@ private:
                     auto* st = llvm::StructType::create(ctx_, "enum." + v.name);
                     type_cache_[id] = st;
                     uint64_t max_payload = 32;
-                    const auto& dl = llvm_mod_->getDataLayout();
                     for (const auto& var : v.variants) {
                         uint64_t v_sz = 0;
                         for (auto pt : var.payload_types) {
                             llvm::Type* lt = llvm_type(pt);
-                            if (lt && lt->isSized()) v_sz += dl.getTypeAllocSize(lt).getFixedValue();
+                            if (lt->isSized()) v_sz += enum_payload_slot_size(lt);
                         }
-                        if (v_sz > max_payload) max_payload = ((v_sz + 7) & ~7ULL);
+                        max_payload = std::max(max_payload, v_sz);
                     }
                     st->setBody({i32_ty(), llvm::ArrayType::get(i8_ty(), max_payload)});
                     return st;
                 } else if constexpr (std::is_same_v<T, sema::ErrorUnionTypeSem>) {
                     auto* st = llvm::StructType::create(ctx_, "errunion." + tp_.mangle(id));
-                    st->setBody({i32_ty(), llvm::ArrayType::get(i8_ty(), 40)});
+                    type_cache_[id] = st;
+                    uint64_t max_payload = 40;
+                    const auto& dl = llvm_mod_->getDataLayout();
+                    for (const auto member : v.members) {
+                        auto* mt = llvm_type(member);
+                        if (mt->isSized()) max_payload = std::max(max_payload, dl.getTypeAllocSize(mt).getFixedValue());
+                    }
+                    st->setBody({i32_ty(), llvm::ArrayType::get(i8_ty(), max_payload)});
                     return st;
                 } else if constexpr (std::is_same_v<T, sema::OptionTypeSem>) {
                     llvm::Type* inner = (tp_.is_unknown(v.inner) || tp_.is_error(v.inner) || v.inner == tp_.void_type())
@@ -540,6 +555,11 @@ private:
 
                     builder_.SetInsertPoint(step_bb);
                     llvm::Value* cur2 = builder_.CreateLoad(i64_ty(), idx_slot);
+                    if (s.inclusive) {
+                        auto* increment_bb = llvm::BasicBlock::Create(ctx_, "for.increment", cur_llvm_fn_);
+                        builder_.CreateCondBr(builder_.CreateICmpSGE(cur2, end_v), end_bb, increment_bb);
+                        builder_.SetInsertPoint(increment_bb);
+                    }
                     builder_.CreateStore(builder_.CreateAdd(cur2, llvm::ConstantInt::get(i64_ty(), 1)), idx_slot);
                     builder_.CreateBr(cond_bb);
 
@@ -565,6 +585,22 @@ private:
         if (tp_.is_error_union(to_ty)) {
             int idx = tp_.error_union_member_index(to_ty, from_ty);
             if (idx >= 0) return pack_error_union(to_ty, idx, v);
+            if (tp_.is_error_union(from_ty) && tp_.compatible(to_ty, from_ty)) {
+                const auto& members = std::get<sema::ErrorUnionTypeSem>(tp_.get(from_ty).kind).members;
+                auto* slot = create_entry_alloca(dst_t, "err_union.widen");
+                builder_.CreateStore(llvm::Constant::getNullValue(dst_t), slot);
+                auto* source_tag = builder_.CreateExtractValue(v, 0);
+                llvm::Value* target_tag = llvm::ConstantInt::get(i32_ty(), 0);
+                for (size_t i = 0; i < members.size(); ++i) {
+                    const auto target_index = tp_.error_union_member_index(to_ty, members[i]);
+                    auto* match = builder_.CreateICmpEQ(source_tag, llvm::ConstantInt::get(i32_ty(), i));
+                    target_tag = builder_.CreateSelect(match, llvm::ConstantInt::get(i32_ty(), target_index), target_tag);
+                }
+                builder_.CreateStore(target_tag, builder_.CreateStructGEP(dst_t, slot, 0));
+                builder_.CreateAlignedStore(builder_.CreateExtractValue(v, 1),
+                                            builder_.CreateStructGEP(dst_t, slot, 1), llvm::Align(1));
+                return builder_.CreateLoad(dst_t, slot);
+            }
         }
         if (tp_.is_option(to_ty) && tp_.is_option(from_ty)) {
             auto* slot = create_entry_alloca(dst_t, "opt_coerce");
@@ -614,7 +650,7 @@ private:
         builder_.CreateStore(llvm::Constant::getNullValue(ut), slot);
         builder_.CreateStore(llvm::ConstantInt::get(i32_ty(), member_idx),
                              builder_.CreateStructGEP(ut, slot, 0));
-        builder_.CreateStore(inner_val, builder_.CreateStructGEP(ut, slot, 1));
+        builder_.CreateAlignedStore(inner_val, builder_.CreateStructGEP(ut, slot, 1), llvm::Align(1));
         return builder_.CreateLoad(ut, slot);
     }
 
@@ -723,9 +759,9 @@ private:
                 } else if constexpr (std::is_same_v<T, ir::IrIntOp>) {
                     llvm::Value* l = emit_expr(*e.lhs);
                     llvm::Value* r = emit_expr(*e.rhs);
-                    if (e.op_name == "wrapping_add") return builder_.CreateAdd(l, r);
-                    if (e.op_name == "wrapping_sub") return builder_.CreateSub(l, r);
-                    if (e.op_name == "wrapping_mul") return builder_.CreateMul(l, r);
+                    if (e.op_name == "wrapping_add" || e.op_name == "overflowing_add") return builder_.CreateAdd(l, r);
+                    if (e.op_name == "wrapping_sub" || e.op_name == "overflowing_sub") return builder_.CreateSub(l, r);
+                    if (e.op_name == "wrapping_mul" || e.op_name == "overflowing_mul") return builder_.CreateMul(l, r);
                     if (e.op_name == "saturating_add") {
                         auto* fn = llvm::Intrinsic::getOrInsertDeclaration(
                             llvm_mod_.get(), llvm::Intrinsic::sadd_sat, {i64_ty()});
@@ -735,6 +771,18 @@ private:
                         auto* fn = llvm::Intrinsic::getOrInsertDeclaration(
                             llvm_mod_.get(), llvm::Intrinsic::ssub_sat, {i64_ty()});
                         return builder_.CreateCall(fn, {l, r});
+                    }
+                    if (e.op_name == "saturating_mul") {
+                        auto* fn = llvm::Intrinsic::getOrInsertDeclaration(
+                            llvm_mod_.get(), llvm::Intrinsic::smul_with_overflow, {i64_ty()});
+                        auto* pair = builder_.CreateCall(fn, {l, r});
+                        auto* zero = llvm::ConstantInt::get(i64_ty(), 0);
+                        auto* negative = builder_.CreateICmpSLT(builder_.CreateXor(l, r), zero);
+                        auto* limit = builder_.CreateSelect(negative,
+                            llvm::ConstantInt::getSigned(i64_ty(), INT64_MIN),
+                            llvm::ConstantInt::getSigned(i64_ty(), INT64_MAX));
+                        return builder_.CreateSelect(builder_.CreateExtractValue(pair, 1), limit,
+                                                     builder_.CreateExtractValue(pair, 0));
                     }
                     llvm::Intrinsic::ID id = (e.op_name == "checked_add") ? llvm::Intrinsic::sadd_with_overflow
                                            : (e.op_name == "checked_sub") ? llvm::Intrinsic::ssub_with_overflow
@@ -761,8 +809,8 @@ private:
                             llvm::Value* pv = emit_expr(*pe);
                             llvm::Value* gep = builder_.CreateInBoundsGEP(
                                 i8_ty(), payload_ptr, llvm::ConstantInt::get(i64_ty(), off));
-                            builder_.CreateStore(pv, gep);
-                            off += 8;
+                            builder_.CreateAlignedStore(pv, gep, llvm::Align(1));
+                            off += enum_payload_slot_size(pv->getType());
                         }
                     }
                     return builder_.CreateLoad(et, slot);
@@ -959,9 +1007,9 @@ private:
                     }
                     emit_stmts(e.handler_stmts);
                     if (!builder_.GetInsertBlock()->hasTerminator()) {
-                        if (e.handler_tail && res_slot) {
+                        if (e.handler_tail) {
                             llvm::Value* hv = emit_expr(*e.handler_tail);
-                            if (hv && !builder_.GetInsertBlock()->hasTerminator()) {
+                            if (res_slot && hv && !builder_.GetInsertBlock()->hasTerminator()) {
                                 builder_.CreateStore(coerce_value(hv, e.handler_tail->type, expr.type), res_slot);
                             }
                         }
@@ -1056,7 +1104,8 @@ private:
                                 llvm::Value* m_ok = builder_.CreateICmpEQ(
                                     midx, llvm::ConstantInt::get(i32_ty(), static_cast<uint32_t>(arm.union_member_idx)));
                                 llvm::Value* payload_ptr = builder_.CreateStructGEP(scr_t, scr_slot, 1);
-                                llvm::Value* inner_enum = builder_.CreateLoad(llvm_type(arm.enum_type), payload_ptr);
+                                llvm::Value* inner_enum = builder_.CreateAlignedLoad(
+                                    llvm_type(arm.enum_type), payload_ptr, llvm::Align(1));
                                 llvm::Value* etag = builder_.CreateExtractValue(inner_enum, 0);
                                 llvm::Value* t_ok = builder_.CreateICmpEQ(
                                     etag, llvm::ConstantInt::get(i32_ty(), static_cast<uint32_t>(arm.int_val)));
@@ -1095,16 +1144,16 @@ private:
                                 llvm::Value* payload_ptr = builder_.CreateStructGEP(enum_t, enum_ptr, 1);
                                 uint64_t off = 0;
                                 for (size_t bi = 0; bi < arm.bindings.size() && bi < arm.binding_types.size(); ++bi) {
+                                    llvm::Type* bt = llvm_type(arm.binding_types[bi]);
                                     if (arm.bindings[bi] != "_") {
-                                        llvm::Type* bt = llvm_type(arm.binding_types[bi]);
                                         llvm::Value* gep = builder_.CreateInBoundsGEP(
                                             i8_ty(), payload_ptr, llvm::ConstantInt::get(i64_ty(), off));
-                                        llvm::Value* bv = builder_.CreateLoad(bt, gep);
+                                        llvm::Value* bv = builder_.CreateAlignedLoad(bt, gep, llvm::Align(1));
                                         auto* bslot = create_entry_alloca(bt, arm.bindings[bi]);
                                         builder_.CreateStore(bv, bslot);
                                         scopes_.back()[arm.bindings[bi]] = {bslot, arm.binding_types[bi]};
                                     }
-                                    off += 8;
+                                    off += enum_payload_slot_size(bt);
                                 }
                             }
                         }
@@ -1414,292 +1463,1221 @@ bool LlvmBackend::link_executable(const std::string& obj_path,
 
 namespace {
 
-struct KirParser {
-    std::string_view src;
-    size_t pos = 0;
-    sema::TypePool& tp;
+struct KirError {
+    std::string message;
+};
 
-    void skip_ws() {
-        while (pos < src.size() && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r')) ++pos;
+class KirLine {
+public:
+    KirLine(std::string_view text, size_t number) : rest_(text), number_(number) {}
+
+    char peek() {
+        const auto first = rest_.find_first_not_of(" \t\r");
+        rest_.remove_prefix(first == std::string_view::npos ? rest_.size() : first);
+        return rest_.empty() ? '\0' : rest_.front();
     }
 
-    std::string read_atom() {
-        skip_ws();
-        size_t start = pos;
-        while (pos < src.size() && src[pos] != ' ' && src[pos] != '\t' &&
-               src[pos] != '\n' && src[pos] != '\r' && src[pos] != '(' && src[pos] != ')') {
-            ++pos;
+    bool take(char c) {
+        if (peek() != c) return false;
+        rest_.remove_prefix(1);
+        return true;
+    }
+
+    void expect(char c) {
+        if (!take(c)) fail(std::string("expected '") + c + "'");
+    }
+
+    std::string word(std::string_view extra_delimiters = {}) {
+        peek();
+        const auto end = rest_.find_first_of(" \t\r()[]\"");
+        const auto extra = rest_.find_first_of(extra_delimiters);
+        const auto count = std::min({end, extra, rest_.size()});
+        if (count == 0) fail("expected an operand");
+        std::string value(rest_.substr(0, count));
+        rest_.remove_prefix(count);
+        return value;
+    }
+
+    std::string quoted() {
+        expect('"');
+        std::string value;
+        while (!rest_.empty()) {
+            char c = rest_.front();
+            rest_.remove_prefix(1);
+            if (c == '"') return value;
+            if (c == '\\' && !rest_.empty()) {
+                c = rest_.front();
+                rest_.remove_prefix(1);
+                if (c == 'n') c = '\n';
+                else if (c == 't') c = '\t';
+                else if (c == 'r') c = '\r';
+            }
+            value.push_back(c);
         }
-        return std::string(src.substr(start, pos - start));
+        fail("unterminated string literal");
     }
 
-    std::string read_quoted() {
-        skip_ws();
-        if (pos >= src.size() || src[pos] != '"') return {};
-        ++pos;
-        std::string out;
-        while (pos < src.size() && src[pos] != '"') {
-            if (src[pos] == '\\' && pos + 1 < src.size()) {
-                ++pos;
-                switch (src[pos]) {
-                    case 'n': out.push_back('\n'); break;
-                    case 't': out.push_back('\t'); break;
-                    case 'r': out.push_back('\r'); break;
-                    case '"': out.push_back('"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    default: out.push_back(src[pos]); break;
+    void end() {
+        if (peek()) fail("unexpected trailing operands");
+    }
+
+    [[noreturn]] void fail(const std::string& message) const {
+        throw KirError{"line " + std::to_string(number_) + ": " + message};
+    }
+
+private:
+    std::string_view rest_;
+    size_t number_;
+};
+
+class KirDeserializer {
+    using Type = sema::SemTypeId;
+    using Body = std::vector<ir::IrStmtPtr>;
+
+    struct Signature {
+        Type ret;
+        std::vector<Type> params;
+        bool runtime = false;
+    };
+    struct Binding {
+        std::string name;
+        Type type;
+    };
+    using Variables = std::unordered_map<std::string, Binding>;
+    struct DeferredBlock {
+        size_t start;
+        Variables vars;
+    };
+    using Cleanup = std::variant<DeferredBlock, ir::IrMemPop, ir::IrContextPop>;
+    struct Scope {
+        Variables vars;
+        std::vector<Cleanup> cleanups;
+        std::optional<size_t> loop_base;
+        bool in_defer = false;
+    };
+    struct Line {
+        std::string text;
+        size_t number;
+    };
+    struct FunctionBody {
+        size_t function;
+        size_t start;
+    };
+
+public:
+    KirDeserializer(std::string_view text, sema::TypePool& types, ir::IrModule& module)
+        : tp_(types), mod_(module) {
+        std::istringstream input{std::string(text)};
+        std::string line;
+        for (size_t number = 1; std::getline(input, line); ++number) {
+            if (line.find_first_not_of(" \t\r") != std::string::npos) {
+                lines_.push_back({std::move(line), number});
+            }
+        }
+    }
+
+    void parse() {
+        auto header = line_at(0);
+        if (!header.peek() || header.word() != "KIR") header.fail("expected a KIR header");
+        const auto version = header.word();
+        if (version != "1" && version != "2") header.fail("unsupported KIR version " + version);
+        header.end();
+        legacy_ = version == "1";
+        mod_.package_name = "stage1_kir";
+        mod_.types = &tp_;
+        register_runtime();
+
+        // Register aggregate names before resolving any field or signature types.
+        for (size_t i = 1; i < lines_.size(); ++i) {
+            auto line = line_at(i);
+            const auto key = line.word();
+            if (key == "FN") {
+                i = skip_function(i + 1);
+            } else if (!legacy_ && (key == "STRUCT" || key == "STRUCT_C" || key == "ENUM" || key == "TRAIT")) {
+                declare_type(key, line);
+            }
+        }
+
+        std::vector<FunctionBody> bodies;
+        std::vector<size_t> vtables;
+        for (size_t i = 1; i < lines_.size(); ++i) {
+            auto line = line_at(i);
+            const auto key = line.word();
+            if (key == "EXT" || key == "FN") {
+                if (key == "EXT") {
+                    declare_function(line, true);
+                } else {
+                    bodies.push_back({mod_.functions.size(), i + 1});
+                    declare_function(line, false);
+                    i = skip_function(i + 1);
                 }
+            } else if (!legacy_ && (key == "STRUCT" || key == "STRUCT_C" || key == "ENUM" || key == "TRAIT")) {
+                define_type(key, line);
+            } else if (!legacy_ && key == "VTABLE") {
+                vtables.push_back(i);
             } else {
-                out.push_back(src[pos]);
+                line.fail("unexpected KIR directive " + key);
             }
-            ++pos;
         }
-        if (pos < src.size() && src[pos] == '"') ++pos;
-        return out;
-    }
-
-    sema::SemTypeId parse_ty(const std::string& t) {
-        if (t == "i64") return tp.i64_type();
-        if (t == "str" || t == "String") return tp.string_type();
-        if (t == "bool") return tp.bool_type();
-        return tp.void_type();
-    }
-
-    TokenKind parse_binop(const std::string& op) {
-        if (op == "+") return TokenKind::Plus;
-        if (op == "-") return TokenKind::Minus;
-        if (op == "*") return TokenKind::Star;
-        if (op == "/") return TokenKind::Slash;
-        if (op == "%") return TokenKind::Percent;
-        if (op == "==") return TokenKind::EqEq;
-        if (op == "!=") return TokenKind::BangEq;
-        if (op == "<") return TokenKind::Lt;
-        if (op == "<=") return TokenKind::Le;
-        if (op == ">") return TokenKind::Gt;
-        if (op == ">=") return TokenKind::Ge;
-        if (op == "&&") return TokenKind::AmpAmp;
-        if (op == "||") return TokenKind::PipePipe;
-        if (op == "++") return TokenKind::PlusPlus;
-        return TokenKind::Plus;
-    }
-
-    ir::IrExprPtr parse_expr(const std::unordered_map<std::string, sema::SemTypeId>& vars,
-                             const std::unordered_map<std::string, sema::SemTypeId>& fn_rets) {
-        skip_ws();
-        if (pos >= src.size() || src[pos] != '(') {
-            return std::make_unique<ir::IrExpr>(ir::IrExpr{tp.i64_type(), ir::IrIntLit{0}});
+        validate_aggregate_layouts();
+        for (const auto i : vtables) {
+            auto line = line_at(i);
+            line.word();
+            parse_vtable(line);
         }
-        ++pos;  // '('
-        std::string head = read_atom();
-        ir::IrExprPtr res;
-        if (head == "int") {
-            std::string num = read_atom();
-            int64_t v = 0;
-            try { v = std::stoll(num); } catch (...) {}
-            res = std::make_unique<ir::IrExpr>(ir::IrExpr{tp.i64_type(), ir::IrIntLit{v}});
-        } else if (head == "str") {
-            std::string sv = read_quoted();
-            res = std::make_unique<ir::IrExpr>(ir::IrExpr{tp.string_type(), ir::IrStringLit{std::move(sv)}});
-        } else if (head == "bool") {
-            std::string bv = read_atom();
-            res = std::make_unique<ir::IrExpr>(ir::IrExpr{tp.bool_type(), ir::IrBoolLit{bv == "1" || bv == "true"}});
-        } else if (head == "var") {
-            std::string vn = read_atom();
-            sema::SemTypeId vt = vars.contains(vn) ? vars.at(vn) : tp.i64_type();
-            res = std::make_unique<ir::IrExpr>(ir::IrExpr{vt, ir::IrVar{std::move(vn)}});
-        } else if (head == "un") {
-            std::string op = read_atom();
-            auto e = parse_expr(vars, fn_rets);
-            TokenKind tk = (op == "!") ? TokenKind::Bang : TokenKind::Minus;
-            sema::SemTypeId rt = (tk == TokenKind::Bang) ? tp.bool_type() : tp.i64_type();
-            res = std::make_unique<ir::IrExpr>(ir::IrExpr{rt, ir::IrUnary{tk, std::move(e)}});
-        } else if (head == "bin") {
-            std::string op = read_atom();
-            auto l = parse_expr(vars, fn_rets);
-            auto r = parse_expr(vars, fn_rets);
-            TokenKind tk = parse_binop(op);
-            sema::SemTypeId rt = tp.i64_type();
-            if (tk == TokenKind::EqEq || tk == TokenKind::BangEq || tk == TokenKind::Lt ||
-                tk == TokenKind::Le || tk == TokenKind::Gt || tk == TokenKind::Ge ||
-                tk == TokenKind::AmpAmp || tk == TokenKind::PipePipe) {
-                rt = tp.bool_type();
-            } else if (tk == TokenKind::PlusPlus) {
-                rt = tp.string_type();
+        for (const auto& body : bodies) {
+            auto& fn = mod_.functions[body.function];
+            return_type_ = fn.ret_type;
+            Scope scope;
+            for (auto& param : fn.params) {
+                param.name = bind(scope, param.name, param.type);
             }
-            res = std::make_unique<ir::IrExpr>(ir::IrExpr{rt, ir::IrBinary{tk, std::move(l), std::move(r)}});
-        } else if (head == "call") {
-            std::string callee = read_atom();
-            std::vector<ir::IrExprPtr> args;
-            skip_ws();
-            while (pos < src.size() && src[pos] != ')') {
-                args.push_back(parse_expr(vars, fn_rets));
-                skip_ws();
+            size_t i = body.start;
+            fn.body = parse_block(i, std::move(scope), {"ENDFN"});
+            expect_directive(i, "ENDFN");
+        }
+    }
+
+private:
+    sema::TypePool& tp_;
+    ir::IrModule& mod_;
+    std::vector<Line> lines_;
+    std::unordered_map<std::string, Type> structs_;
+    std::unordered_map<std::string, Type> enums_;
+    std::unordered_map<std::string, std::vector<std::pair<std::string, Signature>>> traits_;
+    std::unordered_map<std::string, Signature> functions_;
+    std::unordered_map<uint64_t, Type> context_types_;
+    bool legacy_ = false;
+    Type return_type_ = sema::kInvalidType;
+    size_t next_binding_ = 0;
+
+    KirLine line_at(size_t i) const {
+        if (i == lines_.size()) return KirLine({}, lines_.empty() ? 1 : lines_.back().number + 1);
+        return KirLine(lines_[i].text, lines_[i].number);
+    }
+
+    size_t skip_function(size_t i) const {
+        for (; i < lines_.size(); ++i) {
+            auto line = line_at(i);
+            const auto key = line.word();
+            if (key == "ENDFN") {
+                line.end();
+                return i;
             }
-            sema::SemTypeId rt = fn_rets.contains(callee) ? fn_rets.at(callee) : tp.i64_type();
-            res = std::make_unique<ir::IrExpr>(ir::IrExpr{rt, ir::IrCall{std::move(callee), std::move(args)}});
+            if (key == "FN") line.fail("expected ENDFN before starting a function");
+        }
+        line_at(i).fail("missing ENDFN");
+    }
+
+    void expect_directive(size_t& i, const char* expected) const {
+        auto line = line_at(i);
+        if (!line.peek() || line.word() != expected) line.fail(std::string("expected ") + expected);
+        line.end();
+        ++i;
+    }
+
+    template <typename T>
+    const T* as(Type type) const {
+        return std::get_if<T>(&tp_.get(type).kind);
+    }
+
+    template <typename Map>
+    const auto& lookup(const Map& map, const std::string& name, KirLine& line, const char* kind) const {
+        const auto it = map.find(name);
+        if (it == map.end()) line.fail(std::string("unknown ") + kind + " " + name);
+        return it->second;
+    }
+
+    Type parse_ty(KirLine& line) {
+        if (legacy_) {
+            const auto name = line.word();
+            if (name == "i64") return tp_.i64_type();
+            if (name == "str" || name == "String") return tp_.string_type();
+            if (name == "bool") return tp_.bool_type();
+            return tp_.void_type();
+        }
+        if (line.take('(')) {
+            const auto type = parse_ty(line);
+            line.expect(')');
+            return type;
+        }
+        const auto name = line.word(":,");
+        if (name == "i64") return tp_.i64_type();
+        if (name == "f64") return tp_.f64_type();
+        if (name == "str" || name == "String") return tp_.string_type();
+        if (name == "bool") return tp_.bool_type();
+        if (name == "void") return tp_.void_type();
+        if (name == "mem") return tp_.arena_mgr_type();
+        if (name == "struct" || name == "enum" || name == "dyn") {
+            line.expect(':');
+            const auto target = line.word(":,");
+            if (name == "struct") return lookup(structs_, target, line, "struct");
+            if (name == "enum") return lookup(enums_, target, line, "enum");
+            lookup(traits_, target, line, "trait");
+            return tp_.make_dyn_trait(target);
+        }
+        if (name == "heap" || name == "ref" || name == "opt" || name == "res" || name == "errunion") {
+            line.expect(':');
+            const auto inner = parse_ty(line);
+            if (name == "heap" || name == "ref") {
+                require_value(inner, line);
+                return tp_.make_heap_ref(inner);
+            }
+            if (name == "opt") {
+                require_value(inner, line);
+                return tp_.make_option(inner);
+            }
+            if (name == "res") {
+                line.expect(':');
+                return tp_.make_result(inner, parse_ty(line));
+            }
+            if (line.take(':')) return tp_.make_result(inner, parse_error_union(line, parse_error_member(line)));
+            if (!as<sema::EnumTypeSem>(inner)) line.fail("expected error enum members");
+            return parse_error_union(line, inner);
+        }
+        if (const auto it = structs_.find(name); it != structs_.end()) return it->second;
+        if (const auto it = enums_.find(name); it != enums_.end()) return it->second;
+        line.fail("unknown type " + name);
+    }
+
+    Type parse_error_member(KirLine& line) {
+        const auto name = line.word(":,");
+        if (name != "enum") return lookup(enums_, name, line, "error enum");
+        line.expect(':');
+        return lookup(enums_, line.word(":,"), line, "error enum");
+    }
+
+    Type parse_error_union(KirLine& line, Type first) {
+        // A comma followed by an enum type continues the error member list.
+        // Parentheses delimit an error union used in a comma-separated type list.
+        std::vector<Type> members{first};
+        auto next = line;
+        while (next.take(',') && next.peek() != '(' && next.peek() != ')') {
+            auto name_cursor = next;
+            const auto member = name_cursor.word(":,");
+            if (member != "enum" && (!enums_.contains(member) || name_cursor.peek() == ':')) break;
+            members.push_back(parse_error_member(next));
+            line = next;
+        }
+        return tp_.make_error_union(std::move(members));
+    }
+
+    void require_value(Type ty, KirLine& line) const {
+        if (ty == tp_.void_type()) line.fail("expected a non-void type");
+    }
+
+    bool assignable(Type expected, Type actual) const {
+        if (expected == actual || tp_.error_union_member_index(expected, actual) >= 0) return true;
+        if (tp_.is_error_union(expected) && tp_.is_error_union(actual)) return tp_.compatible(expected, actual);
+        if (const auto* dst = as<sema::ResultTypeSem>(expected)) {
+            if (const auto* src = as<sema::ResultTypeSem>(actual)) {
+                return assignable(dst->ok, src->ok) && assignable(dst->err, src->err);
+            }
+        }
+        return false;
+    }
+
+    void check_type(Type expected, Type actual, KirLine& line) const {
+        if (!legacy_ && expected != actual) {
+            line.fail("expected " + tp_.to_string(expected) + ", got " + tp_.to_string(actual));
+        }
+    }
+
+    void check_assignment(Type expected, Type actual, KirLine& line) const {
+        if (!legacy_ && !assignable(expected, actual)) check_type(expected, actual, line);
+    }
+
+    Type binding_type(Type expected, KirLine& line) {
+        auto type = parse_ty(line);
+        if (tp_.is_error_union(expected)) {
+            // An error binding can use the error component of a Result descriptor.
+            if (const auto* result = as<sema::ResultTypeSem>(type)) type = result->err;
+        }
+        check_type(expected, type, line);
+        return type;
+    }
+
+    template <typename ParseItem>
+    void declaration_list(KirLine& line, ParseItem parse_item) {
+        const bool bracketed = !legacy_ && line.take('[');
+        while (line.peek() && (!bracketed || line.peek() != ']')) parse_item();
+        if (bracketed) line.expect(']');
+        line.end();
+    }
+
+    std::vector<Type> parameter_types(KirLine& line) {
+        line.expect('(');
+        std::vector<Type> params;
+        if (line.take(')')) return params;
+        do {
+            const auto type = parse_ty(line);
+            require_value(type, line);
+            params.push_back(type);
+        } while (line.take(','));
+        line.expect(')');
+        return params;
+    }
+
+    void declare_type(const std::string& key, KirLine& line) {
+        const auto name = line.word(":,");
+        if (key == "TRAIT") {
+            if (!traits_.try_emplace(name).second) line.fail("duplicate trait " + name);
+            return;
+        }
+        if (structs_.contains(name) || enums_.contains(name)) line.fail("duplicate aggregate " + name);
+        if (key == "ENUM") {
+            const auto type = tp_.add(sema::SemType{sema::EnumTypeSem{name, {}}});
+            enums_.emplace(name, type);
+            mod_.enum_types.push_back(type);
         } else {
-            res = std::make_unique<ir::IrExpr>(ir::IrExpr{tp.void_type(), ir::IrVoidLit{}});
+            sema::StructTypeSem type;
+            type.name = name;
+            type.is_repr_c = key == "STRUCT_C";
+            const auto id = tp_.add(sema::SemType{std::move(type)});
+            structs_.emplace(name, id);
+            mod_.struct_types.push_back(id);
         }
-        skip_ws();
-        if (pos < src.size() && src[pos] == ')') ++pos;
-        return res;
+    }
+
+    void define_type(const std::string& key, KirLine& line) {
+        const auto name = line.word(":,");
+        if (key == "ENUM") {
+            std::vector<sema::EnumVariantSem> variants;
+            declaration_list(line, [&] {
+                auto variant = line.word();
+                if (std::ranges::any_of(variants, [&](const auto& v) { return v.name == variant; })) {
+                    line.fail("duplicate variant " + variant);
+                }
+                auto payload = line.peek() == '(' ? parameter_types(line) : std::vector<Type>{};
+                variants.push_back({std::move(variant), std::move(payload)});
+            });
+            std::get<sema::EnumTypeSem>(tp_.get(enums_.at(name)).kind).variants = std::move(variants);
+        } else if (key == "TRAIT") {
+            auto& methods = traits_.at(name);
+            declaration_list(line, [&] {
+                auto method = line.word();
+                if (std::ranges::any_of(methods, [&](const auto& m) { return m.first == method; })) {
+                    line.fail("duplicate trait method " + method);
+                }
+                // Like Stage-0 TraitMethodSig, the signature excludes the implicit receiver.
+                auto params = parameter_types(line);
+                line.expect('-');
+                line.expect('>');
+                methods.emplace_back(std::move(method), Signature{parse_ty(line), std::move(params)});
+            });
+        } else {
+            std::vector<sema::StructFieldSem> fields;
+            declaration_list(line, [&] {
+                auto field = line.word(":");
+                line.expect(':');
+                if (std::ranges::any_of(fields, [&](const auto& f) { return f.name == field; })) {
+                    line.fail("duplicate field " + field);
+                }
+                const auto type = parse_ty(line);
+                require_value(type, line);
+                fields.push_back({std::move(field), type});
+            });
+            std::get<sema::StructTypeSem>(tp_.get(structs_.at(name)).kind).fields = std::move(fields);
+        }
+    }
+
+    void validate_layout(Type id, std::vector<bool>& active, std::vector<bool>& done) const {
+        if (done[id]) return;
+        if (active[id]) throw KirError{"recursive by-value type " + tp_.to_string(id)};
+        active[id] = true;
+        if (const auto* st = as<sema::StructTypeSem>(id)) {
+            for (const auto& field : st->fields) validate_layout(field.type, active, done);
+        } else if (const auto* en = as<sema::EnumTypeSem>(id)) {
+            for (const auto& variant : en->variants) {
+                for (const auto type : variant.payload_types) validate_layout(type, active, done);
+            }
+        } else if (const auto* opt = as<sema::OptionTypeSem>(id)) {
+            validate_layout(opt->inner, active, done);
+        } else if (const auto* res = as<sema::ResultTypeSem>(id)) {
+            validate_layout(res->ok, active, done);
+            validate_layout(res->err, active, done);
+        } else if (const auto* error_union = as<sema::ErrorUnionTypeSem>(id)) {
+            for (const auto member : error_union->members) validate_layout(member, active, done);
+        }
+        active[id] = false;
+        done[id] = true;
+    }
+
+    void validate_aggregate_layouts() const {
+        std::vector<bool> active(tp_.size()), done(tp_.size());
+        for (auto type : mod_.struct_types) validate_layout(type, active, done);
+        for (auto type : mod_.enum_types) validate_layout(type, active, done);
+    }
+
+    void register_runtime() {
+        const auto v = tp_.void_type();
+        const auto n = tp_.i64_type();
+        const auto s = tp_.string_type();
+        const auto m = tp_.arena_mgr_type();
+        auto add = [&](const std::string& name, Type ret, std::vector<Type> args) {
+            functions_.emplace(name, Signature{ret, args, true});
+            functions_.emplace("keel_" + name, Signature{ret, std::move(args), true});
+        };
+        add("println", v, {s});
+        add("print_str", v, {s});
+        add("print_i64", v, {n});
+        add("print_f64", v, {tp_.f64_type()});
+        add("print_bool", v, {tp_.bool_type()});
+        add("assert_eq", v, {n, n});
+        add("arena_create", m, {n});
+        add("arena_destroy", v, {m});
+        add("arena_used", n, {m});
+        add("arena_live", n, {m});
+        functions_.emplace("keel_str_concat", Signature{s, {s, s}, true});
+        functions_.emplace("keel_trap", Signature{v, {s}, true});
+    }
+
+    void declare_function(KirLine& line, bool external) {
+        ir::IrFunction fn;
+        fn.is_extern = external;
+        fn.name = line.word();
+        fn.ret_type = parse_ty(line);
+        Signature sig{fn.ret_type, {}};
+        declaration_list(line, [&] {
+            std::string param;
+            Type type;
+            if (external) {
+                param = "p" + std::to_string(fn.params.size());
+                type = parse_ty(line);
+            } else {
+                param = line.word(":");
+                if (line.take(':')) type = parse_ty(line);
+                else if (legacy_) type = tp_.i64_type();
+                else line.fail("expected a type for parameter " + param);
+            }
+            if (!legacy_) {
+                require_value(type, line);
+                if (param != "_" && std::ranges::any_of(fn.params, [&](const auto& p) { return p.name == param; })) {
+                    line.fail("duplicate parameter " + param);
+                }
+            }
+            sig.params.push_back(type);
+            fn.params.push_back({std::move(param), type});
+        });
+
+        if (!legacy_ && fn.name == "main" && (external || !fn.params.empty())) {
+            line.fail("main must be defined with no parameters");
+        }
+        if (const auto it = functions_.find(fn.name); it != functions_.end() && !legacy_) {
+            if (external && it->second.runtime && it->second.ret == sig.ret && it->second.params == sig.params) {
+                return;  // LlvmLowerer already declares this runtime function.
+            }
+            line.fail("duplicate function or incompatible runtime declaration " + fn.name);
+        }
+        functions_.insert_or_assign(fn.name, std::move(sig));
+        mod_.functions.push_back(std::move(fn));
+    }
+
+    void parse_vtable(KirLine& line) {
+        ir::IrVtable table;
+        table.global_name = line.word();
+        table.trait_name = line.word();
+        table.concrete_struct = line.word();
+        const auto& methods = lookup(traits_, table.trait_name, line, "trait");
+        const auto concrete = lookup(structs_, table.concrete_struct, line, "struct");
+        for (const auto& existing : mod_.vtables) {
+            if (existing.global_name == table.global_name ||
+                (existing.trait_name == table.trait_name && existing.concrete_struct == table.concrete_struct)) {
+                line.fail("duplicate vtable " + table.global_name);
+            }
+        }
+        declaration_list(line, [&] { table.method_fns.push_back(line.word()); });
+        if (table.method_fns.size() != methods.size()) line.fail("wrong number of vtable methods");
+        for (size_t i = 0; i < methods.size(); ++i) {
+            const auto& method = methods[i].second;
+            const auto& name = table.method_fns[i];
+            const auto& fn = lookup(functions_, name, line, "function");
+            if (fn.runtime || fn.ret != method.ret || fn.params.size() != method.params.size() + 1 ||
+                (fn.params[0] != concrete && unwrap_ref(fn.params[0]) != concrete) ||
+                !std::equal(method.params.begin(), method.params.end(), fn.params.begin() + 1)) {
+                line.fail("incompatible vtable method " + name);
+            }
+        }
+        mod_.vtables.push_back(std::move(table));
+    }
+
+    Type unwrap_ref(Type type) const {
+        if (const auto* ref = as<sema::HeapRefSem>(type)) return ref->inner;
+        return type;
+    }
+
+    std::string bind(Scope& scope, const std::string& name, Type type) {
+        if (name == "_") return name;
+        // A deferred block must still see its original bindings at a shadowing exit site.
+        auto lowered = legacy_ ? name : name + "." + std::to_string(next_binding_++);
+        scope.vars.insert_or_assign(name, Binding{lowered, type});
+        return lowered;
+    }
+
+    template <typename T>
+    static ir::IrExprPtr expr(Type type, T node) {
+        return std::make_unique<ir::IrExpr>(ir::IrExpr{type, std::move(node)});
+    }
+
+    template <typename T>
+    static void append(Body& body, T node) {
+        body.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{std::move(node)}));
+    }
+
+    ir::IrExprPtr variable(KirLine& line, const Scope& scope) {
+        auto name = line.word();
+        if (const auto it = scope.vars.find(name); it != scope.vars.end()) {
+            return expr(it->second.type, ir::IrVar{it->second.name});
+        }
+        if (!legacy_) line.fail("unknown variable " + name);
+        return expr(tp_.i64_type(), ir::IrVar{std::move(name)});
+    }
+
+    static int64_t signed_int(KirLine& line, const std::string& token, bool legacy = false) {
+        try {
+            size_t end = 0;
+            const auto value = std::stoll(token, &end);
+            if (end == token.size() || legacy) return value;
+        } catch (const std::logic_error&) {
+            if (legacy) return 0;
+        }
+        line.fail("invalid integer " + token);
+    }
+
+    static uint64_t unsigned_int(KirLine& line, const std::string& token) {
+        try {
+            size_t end = 0;
+            const auto value = std::stoull(token, &end);
+            if (token.front() != '-' && end == token.size()) return value;
+        } catch (const std::logic_error&) {
+        }
+        line.fail("invalid unsigned integer " + token);
+    }
+
+    static bool flag(KirLine& line, const std::string& token) {
+        if (token == "0") return false;
+        if (token == "1") return true;
+        line.fail("expected 0 or 1, got " + token);
+    }
+
+    static double floating(KirLine& line) {
+        const auto token = line.word();
+        try {
+            size_t end = 0;
+            const auto value = std::stod(token, &end);
+            if (end == token.size()) return value;
+        } catch (const std::logic_error&) {
+        }
+        line.fail("invalid float " + token);
+    }
+
+    ir::IrExprPtr parse_expr(KirLine& line, const Scope& scope) {
+        line.expect('(');
+        const auto head = line.word();
+        auto result = expression(head, line, scope);
+        if (!line.take(')')) line.fail("expected ')' after " + head + " operands");
+        return result;
+    }
+
+    std::vector<ir::IrExprPtr> arguments(KirLine& line, const Scope& scope) {
+        std::vector<ir::IrExprPtr> args;
+        while (line.peek() != ')') args.push_back(parse_expr(line, scope));
+        return args;
+    }
+
+    void check_arguments(const std::string& target, const std::vector<Type>& params,
+                         const std::vector<ir::IrExprPtr>& args, KirLine& line, bool auto_deref = false) const {
+        if (args.size() != params.size()) line.fail("wrong number of operands for " + target);
+        for (size_t i = 0; i < args.size(); ++i) {
+            const auto type = args[i]->type;
+            if (auto_deref && i == 0 && unwrap_ref(type) == params[i] &&
+                params[i] != tp_.string_type() && params[i] != tp_.arena_mgr_type() &&
+                !tp_.is_heap_ref(params[i])) {
+                continue;
+            }
+            check_type(params[i], type, line);
+        }
+    }
+
+    ir::IrExprPtr unary(KirLine& line, const Scope& scope) {
+        const auto op = line.word();
+        auto value = parse_expr(line, scope);
+        auto type = value->type;
+        TokenKind token;
+        if (op == "!") {
+            token = TokenKind::Bang;
+            check_type(tp_.bool_type(), type, line);
+            type = tp_.bool_type();
+        } else if (op == "~" && !legacy_) {
+            token = TokenKind::Tilde;
+            check_type(tp_.i64_type(), type, line);
+        } else if (op == "-" || legacy_) {
+            token = TokenKind::Minus;
+            if (legacy_) type = tp_.i64_type();
+            if (type != tp_.f64_type()) check_type(tp_.i64_type(), type, line);
+        } else {
+            line.fail("unknown unary operator " + op);
+        }
+        return expr(type, ir::IrUnary{token, std::move(value)});
+    }
+
+    ir::IrExprPtr binary(KirLine& line, const Scope& scope) {
+        static const std::unordered_map<std::string, TokenKind> ops = {
+            {"+", TokenKind::Plus}, {"-", TokenKind::Minus}, {"*", TokenKind::Star},
+            {"/", TokenKind::Slash}, {"%", TokenKind::Percent}, {"++", TokenKind::PlusPlus},
+            {"==", TokenKind::EqEq}, {"!=", TokenKind::BangEq}, {"<", TokenKind::Lt},
+            {"<=", TokenKind::Le}, {">", TokenKind::Gt}, {">=", TokenKind::Ge},
+            {"&&", TokenKind::AmpAmp}, {"||", TokenKind::PipePipe}, {"&", TokenKind::Amp},
+            {"|", TokenKind::Pipe}, {"^", TokenKind::Caret}, {"<<", TokenKind::Shl}, {">>", TokenKind::Shr},
+        };
+        const auto op = line.word();
+        const auto it = ops.find(op);
+        if (it == ops.end() && !legacy_) line.fail("unknown binary operator " + op);
+        auto lhs = parse_expr(line, scope);
+        auto rhs = parse_expr(line, scope);
+        check_type(lhs->type, rhs->type, line);
+        auto type = legacy_ ? tp_.i64_type() : lhs->type;
+        auto token = it == ops.end() ? TokenKind::Plus : it->second;
+        switch (token) {
+            case TokenKind::PlusPlus:
+                check_type(tp_.string_type(), lhs->type, line);
+                type = tp_.string_type();
+                break;
+            case TokenKind::AmpAmp: case TokenKind::PipePipe:
+                check_type(tp_.bool_type(), lhs->type, line);
+                type = tp_.bool_type();
+                break;
+            case TokenKind::EqEq: case TokenKind::BangEq:
+                if (type != tp_.bool_type() && type != tp_.f64_type() && type != tp_.string_type()) {
+                    check_type(tp_.i64_type(), type, line);
+                }
+                type = tp_.bool_type();
+                break;
+            case TokenKind::Lt: case TokenKind::Le: case TokenKind::Gt: case TokenKind::Ge:
+                if (type != tp_.f64_type()) check_type(tp_.i64_type(), type, line);
+                type = tp_.bool_type();
+                break;
+            case TokenKind::Plus: case TokenKind::Minus: case TokenKind::Star: case TokenKind::Slash:
+                if (type != tp_.f64_type()) check_type(tp_.i64_type(), type, line);
+                break;
+            default:
+                if (legacy_) token = TokenKind::Plus;  // KIR 1's fallback for unknown operators.
+                check_type(tp_.i64_type(), type, line);
+                break;
+        }
+        return expr(type, ir::IrBinary{token, std::move(lhs), std::move(rhs)});
+    }
+
+    ir::IrExprPtr intop(KirLine& line, const Scope& scope) {
+        auto op = line.word();
+        const bool checked = op == "checked_add" || op == "checked_sub" || op == "checked_mul";
+        if (!checked && op != "wrapping_add" && op != "wrapping_sub" && op != "wrapping_mul" &&
+            op != "saturating_add" && op != "saturating_sub" && op != "saturating_mul" &&
+            op != "overflowing_add" && op != "overflowing_sub" && op != "overflowing_mul") {
+            line.fail("unknown integer operation " + op);
+        }
+        auto lhs = parse_expr(line, scope);
+        auto rhs = parse_expr(line, scope);
+        check_type(tp_.i64_type(), lhs->type, line);
+        check_type(tp_.i64_type(), rhs->type, line);
+        const auto type = checked ? tp_.make_option(tp_.i64_type()) : tp_.i64_type();
+        return expr(type, ir::IrIntOp{std::move(op), std::move(lhs), std::move(rhs)});
+    }
+
+    ir::IrExprPtr struct_literal(KirLine& line, const Scope& scope, bool spread) {
+        auto name = line.word();
+        const auto type = lookup(structs_, name, line, "struct");
+        ir::IrStructLit literal{std::move(name), {}, {}};
+        if (spread) {
+            literal.spread_base = parse_expr(line, scope);
+            check_type(type, literal.spread_base->type, line);
+        }
+        while (line.peek() != ')') {
+            auto field = line.word("=");
+            line.expect('=');
+            auto value = parse_expr(line, scope);
+            const auto& fields = as<sema::StructTypeSem>(type)->fields;
+            const auto it = std::ranges::find(fields, field, &sema::StructFieldSem::name);
+            if (it == fields.end()) line.fail("unknown field " + field + " on " + literal.struct_name);
+            if (std::ranges::any_of(literal.fields, [&](const auto& f) { return f.first == field; })) {
+                line.fail("duplicate initializer for field " + field);
+            }
+            check_assignment(it->type, value->type, line);
+            literal.fields.emplace_back(std::move(field), std::move(value));
+        }
+        return expr(type, std::move(literal));
+    }
+
+    const sema::EnumVariantSem& variant(Type type, uint64_t tag, KirLine& line) const {
+        const auto& en = *as<sema::EnumTypeSem>(type);
+        if (tag >= en.variants.size() || tag > INT32_MAX) {
+            line.fail("invalid variant index " + std::to_string(tag) + " on " + en.name);
+        }
+        return en.variants[tag];
+    }
+
+    const sema::ResultTypeSem& result_type(Type type, KirLine& line) const {
+        if (const auto* result = as<sema::ResultTypeSem>(type)) return *result;
+        line.fail("expected a Result, got " + tp_.to_string(type));
+    }
+
+    const sema::OptionTypeSem& option_type(Type type, KirLine& line) const {
+        if (const auto* opt = as<sema::OptionTypeSem>(type)) return *opt;
+        line.fail("expected an Option, got " + tp_.to_string(type));
+    }
+
+    Type error_member(Type type, uint64_t index, KirLine& line) const {
+        const auto* error_union = as<sema::ErrorUnionTypeSem>(type);
+        if (!error_union || index >= error_union->members.size() || index > INT32_MAX) {
+            line.fail("invalid error union member index " + std::to_string(index));
+        }
+        return error_union->members[index];
+    }
+
+    ir::IrExprPtr wrap(KirLine& line, const Scope& scope) {
+        const auto kind = line.word();
+        const auto type = parse_ty(line);
+        using Kind = ir::IrWrap::Kind;
+        if (kind == "none") {
+            option_type(type, line);
+            return expr(type, ir::IrWrap{Kind::None, {}});
+        }
+        Kind tag;
+        Type payload;
+        if (kind == "ok" || kind == "err") {
+            const auto& result = result_type(type, line);
+            tag = kind == "ok" ? Kind::Ok : Kind::Err;
+            payload = tag == Kind::Ok ? result.ok : result.err;
+        } else if (kind == "some") {
+            tag = Kind::Some;
+            payload = option_type(type, line).inner;
+        } else {
+            line.fail("unknown wrapper " + kind);
+        }
+        ir::IrExprPtr value;
+        if (line.peek() != ')' || payload != tp_.void_type()) {
+            value = parse_expr(line, scope);
+            check_assignment(payload, value->type, line);
+        }
+        return expr(type, ir::IrWrap{tag, std::move(value)});
+    }
+
+    void check_context_type(uint64_t id, Type type, KirLine& line) {
+        require_value(type, line);
+        const auto it = context_types_.try_emplace(id, type).first;
+        check_type(it->second, type, line);
+    }
+
+    ir::IrExprPtr expression(const std::string& head, KirLine& line, const Scope& scope) {
+        if (head == "int") return expr(tp_.i64_type(), ir::IrIntLit{signed_int(line, line.word(), legacy_)});
+        if (head == "str") return expr(tp_.string_type(), ir::IrStringLit{line.quoted()});
+        if (head == "bool") {
+            const auto value = line.word();
+            return expr(tp_.bool_type(), ir::IrBoolLit{legacy_ ? value == "1" || value == "true" : flag(line, value)});
+        }
+        if (head == "var") return variable(line, scope);
+        if (head == "un") return unary(line, scope);
+        if (head == "bin") return binary(line, scope);
+        if (head == "call") {
+            auto name = line.word();
+            auto args = arguments(line, scope);
+            if (legacy_ && !functions_.contains(name)) {
+                return expr(tp_.i64_type(), ir::IrCall{std::move(name), std::move(args)});
+            }
+            const auto& fn = lookup(functions_, name, line, "function");
+            check_arguments(name, fn.params, args, line, true);
+            return expr(fn.ret, ir::IrCall{std::move(name), std::move(args)});
+        }
+        if (head == "void" || legacy_) return expr(tp_.void_type(), ir::IrVoidLit{});
+        if (head == "float") return expr(tp_.f64_type(), ir::IrFloatLit{floating(line)});
+        if (head == "intop") return intop(line, scope);
+        if (head == "cast") {
+            const auto type = parse_ty(line);
+            auto val = parse_expr(line, scope);
+            if (type != val->type &&
+                !(type == tp_.i64_type() && (val->type == tp_.f64_type() || val->type == tp_.bool_type())) &&
+                !(type == tp_.f64_type() && val->type == tp_.i64_type())) {
+                line.fail("unsupported cast from " + tp_.to_string(val->type) + " to " + tp_.to_string(type));
+            }
+            return expr(type, ir::IrCast{std::move(val), type});
+        }
+        if (head == "struct" || head == "struct_spread") return struct_literal(line, scope, head == "struct_spread");
+        if (head == "field") {
+            auto base = parse_expr(line, scope);
+            auto name = line.word();
+            const auto index = unsigned_int(line, line.word());
+            const auto* st = as<sema::StructTypeSem>(unwrap_ref(base->type));
+            if (!st) line.fail("field base must be a struct or struct reference");
+            if (index >= st->fields.size() || index > UINT32_MAX || st->fields[index].name != name) {
+                line.fail("invalid field index " + std::to_string(index) + " for " + st->name + "." + name);
+            }
+            return expr(st->fields[index].type, ir::IrField{std::move(base), std::move(name), static_cast<uint32_t>(index)});
+        }
+        if (head == "enum") {
+            auto name = line.word();
+            const auto type = lookup(enums_, name, line, "enum");
+            auto variant_name = line.word();
+            const auto tag = unsigned_int(line, line.word());
+            const auto& decl = variant(type, tag, line);
+            if (decl.name != variant_name) line.fail("variant name does not match its index on " + name);
+            const auto types = decl.payload_types;
+            auto payload = arguments(line, scope);
+            check_arguments(variant_name, types, payload, line);
+            return expr(type, ir::IrEnumLit{std::move(name), std::move(variant_name), static_cast<int32_t>(tag), std::move(payload)});
+        }
+        if (head == "new") {
+            auto value = parse_expr(line, scope);
+            require_value(value->type, line);
+            const auto type = tp_.make_heap_ref(value->type);
+            return expr(type, ir::IrNew{std::move(value)});
+        }
+        if (head == "wrap") return wrap(line, scope);
+        if (head == "widen") {
+            auto type = parse_ty(line);
+            if (const auto* result = as<sema::ResultTypeSem>(type)) type = result->err;
+            const auto member = unsigned_int(line, line.word());
+            const auto expected = error_member(type, member, line);
+            auto inner = parse_expr(line, scope);
+            check_type(expected, inner->type, line);
+            return expr(type, ir::IrWidenError{static_cast<int32_t>(member), std::move(inner)});
+        }
+        if (head == "try") {
+            if (scope.in_defer) line.fail("try cannot propagate out of a DEFER block");
+            auto value = parse_expr(line, scope);
+            const auto result = result_type(value->type, line);
+            check_assignment(result_type(return_type_, line).err, result.err, line);
+            Body cleanups;
+            emit_cleanups(scope, 0, cleanups);
+            return expr(result.ok, ir::IrTry{std::move(value), std::move(cleanups)});
+        }
+        if (head == "orelse") {
+            auto lhs = parse_expr(line, scope);
+            const auto type = option_type(lhs->type, line).inner;
+            auto fallback = parse_expr(line, scope);
+            check_assignment(type, fallback->type, line);
+            return expr(type, ir::IrOrelse{std::move(lhs), {}, std::move(fallback)});
+        }
+        if (head == "catch") {
+            auto lhs = parse_expr(line, scope);
+            const auto result = result_type(lhs->type, line);
+            const auto name = line.word();
+            const auto type = binding_type(result.err, line);
+            if (name != "_") require_value(type, line);
+            auto handler_scope = scope;
+            auto binding = bind(handler_scope, name, type);
+            auto handler = parse_expr(line, handler_scope);
+            check_assignment(result.ok, handler->type, line);
+            return expr(result.ok, ir::IrCatch{std::move(lhs), std::move(binding), {}, std::move(handler)});
+        }
+        if (head == "ifexpr") {
+            const auto type = parse_ty(line);
+            auto cond = condition(line, scope);
+            auto yes = parse_expr(line, scope);
+            auto no = parse_expr(line, scope);
+            check_assignment(type, yes->type, line);
+            check_assignment(type, no->type, line);
+            return expr(type, ir::IrIfExpr{std::move(cond), {}, std::move(yes), {}, std::move(no)});
+        }
+        if (head == "ctx_get") {
+            const auto id = unsigned_int(line, line.word());
+            const auto value = parse_ty(line);
+            check_context_type(id, value, line);
+            return expr(tp_.make_option(value), ir::IrContextGet{id, value});
+        }
+        if (head == "make_dyn") {
+            auto trait = line.word();
+            auto name = line.word();
+            lookup(traits_, trait, line, "trait");
+            const auto type = lookup(structs_, name, line, "struct");
+            auto value = parse_expr(line, scope);
+            check_type(type, unwrap_ref(value->type), line);
+            if (!std::ranges::any_of(mod_.vtables, [&](const auto& table) {
+                    return table.trait_name == trait && table.concrete_struct == name;
+                })) {
+                line.fail("missing vtable for " + trait + " on " + name);
+            }
+            const auto dyn = tp_.make_dyn_trait(trait);
+            return expr(dyn, ir::IrMakeDyn{std::move(trait), std::move(name), std::move(value)});
+        }
+        if (head == "dyn_call") {
+            auto trait = line.word();
+            const auto& methods = lookup(traits_, trait, line, "trait");
+            const auto index = unsigned_int(line, line.word());
+            if (index >= methods.size() || index > UINT32_MAX) line.fail("invalid trait method index");
+            const auto type = parse_ty(line);
+            const auto& method = methods[index];
+            check_type(method.second.ret, type, line);
+            auto recv = parse_expr(line, scope);
+            check_type(tp_.make_dyn_trait(trait), recv->type, line);
+            auto args = arguments(line, scope);
+            check_arguments(method.first, method.second.params, args, line);
+            return expr(type, ir::IrDynCall{std::move(trait), static_cast<uint32_t>(index), std::move(recv), std::move(args)});
+        }
+        line.fail("unknown expression " + head);
+    }
+
+    ir::IrExprPtr condition(KirLine& line, const Scope& scope) {
+        auto cond = parse_expr(line, scope);
+        check_type(tp_.bool_type(), cond->type, line);
+        return cond;
+    }
+
+    bool is_place(const ir::IrExpr& place) const {
+        if (std::holds_alternative<ir::IrVar>(place.kind)) return true;
+        if (const auto* field = std::get_if<ir::IrField>(&place.kind)) {
+            return tp_.is_heap_ref(field->base->type) || is_place(*field->base);
+        }
+        return false;
+    }
+
+    static void check_bindings(const std::vector<std::string>& names, const std::string& name, KirLine& line) {
+        if (name != "_" && std::ranges::find(names, name) != names.end()) {
+            line.fail("duplicate pattern binding " + name);
+        }
+    }
+
+    void pattern_binding(ir::IrMatchArm& arm, KirLine& line, Scope& scope, Type expected) {
+        const auto name = line.word(":,");
+        line.expect(':');
+        const auto type = binding_type(expected, line);
+        if (name != "_") require_value(type, line);
+        if (scope.vars.contains(name)) check_bindings(arm.bindings, scope.vars.at(name).name, line);
+        arm.bindings.push_back(bind(scope, name, type));
+        arm.binding_types.push_back(type);
+    }
+
+    void pattern(ir::IrMatchArm& arm, KirLine& line, Scope& scope, Type scrutinee) {
+        using Kind = ir::IrMatchArm::PatKind;
+        const auto kind = line.word(":");
+        if (kind == "none") {
+            option_type(scrutinee, line);
+            arm.pat_kind = Kind::None;
+            return;
+        }
+        line.expect(':');
+        if (kind == "int") {
+            check_type(tp_.i64_type(), scrutinee, line);
+            arm.pat_kind = Kind::Int;
+            arm.int_val = signed_int(line, line.word());
+        } else if (kind == "bool") {
+            check_type(tp_.bool_type(), scrutinee, line);
+            arm.pat_kind = Kind::Bool;
+            arm.int_val = flag(line, line.word());
+        } else if (kind == "some" || kind == "ok" || kind == "err") {
+            Type type;
+            if (kind == "some") {
+                arm.pat_kind = Kind::Some;
+                type = option_type(scrutinee, line).inner;
+            } else {
+                const auto& result = result_type(scrutinee, line);
+                arm.pat_kind = kind == "ok" ? Kind::Ok : Kind::Err;
+                type = kind == "ok" ? result.ok : result.err;
+            }
+            pattern_binding(arm, line, scope, type);
+        } else if (kind == "variant" || kind == "errunion") {
+            arm.pat_kind = Kind::EnumVariant;
+            if (kind == "errunion") {
+                const auto index = unsigned_int(line, line.word(":"));
+                line.expect(':');
+                scrutinee = error_member(scrutinee, index, line);
+                arm.pat_kind = Kind::ErrorUnionVariant;
+                arm.union_member_idx = static_cast<int32_t>(index);
+            }
+            const auto name = line.word(":");
+            arm.enum_type = lookup(enums_, name, line, "enum");
+            check_type(arm.enum_type, scrutinee, line);
+            line.expect(':');
+            const auto tag = unsigned_int(line, line.word(":"));
+            // Parsing binding types can intern new types and move the TypePool storage.
+            const auto payload = variant(arm.enum_type, tag, line).payload_types;
+            arm.int_val = static_cast<int64_t>(tag);
+            if (line.take(':')) {
+                do {
+                    const auto i = arm.bindings.size();
+                    if (i >= payload.size()) line.fail("too many variant payload bindings");
+                    pattern_binding(arm, line, scope, payload[i]);
+                } while (line.take(','));
+                if (arm.bindings.size() != payload.size()) line.fail("wrong number of variant payload bindings");
+            }
+        } else {
+            line.fail("unknown match pattern " + kind);
+        }
+    }
+
+    ir::IrExprPtr match_statement(size_t& i, KirLine& line, const Scope& scope) {
+        ir::IrMatch match{parse_expr(line, scope), {}};
+        require_value(match.scrutinee->type, line);
+        line.end();
+        bool has_default = false;
+        while (i < lines_.size()) {
+            auto arm_line = line_at(i);
+            const auto key = arm_line.word();
+            if (key == "ENDMATCH") break;
+            ++i;
+            auto arm_scope = scope;
+            ir::IrMatchArm arm;
+            if (has_default) arm_line.fail("DEFAULT must be the last match arm");
+            if (key == "DEFAULT") has_default = true;
+            else if (key == "ARM") pattern(arm, arm_line, arm_scope, match.scrutinee->type);
+            else arm_line.fail("expected ARM, DEFAULT, or ENDMATCH");
+            arm_line.end();
+            arm.body_stmts = parse_block(i, std::move(arm_scope), {"ARM", "DEFAULT", "ENDMATCH"});
+            match.arms.push_back(std::move(arm));
+        }
+        if (match.arms.empty()) line.fail("MATCH requires at least one arm");
+        expect_directive(i, "ENDMATCH");
+        return expr(tp_.void_type(), std::move(match));
+    }
+
+    void emit_cleanups(const Scope& scope, size_t base, Body& out) {
+        for (size_t i = scope.cleanups.size(); i > base; --i) {
+            const auto& cleanup = scope.cleanups[i - 1];
+            if (const auto* deferred = std::get_if<DeferredBlock>(&cleanup)) {
+                Scope saved{deferred->vars, {}, std::nullopt, true};
+                auto start = deferred->start;
+                append(out, ir::IrBlock{parse_block(start, std::move(saved), {"ENDDEFER"})});
+            } else if (const auto* pop = std::get_if<ir::IrContextPop>(&cleanup)) {
+                append(out, *pop);
+            } else {
+                append(out, ir::IrMemPop{});
+            }
+        }
+    }
+
+    Body parse_block(size_t& i, Scope scope, std::initializer_list<std::string_view> endings) {
+        const auto base = scope.cleanups.size();
+        Body body;
+        while (i < lines_.size()) {
+            auto line = line_at(i);
+            const auto key = line.word();
+            if (std::ranges::find(endings, key) != endings.end()) break;
+            ++i;
+            statement(key, i, line, scope, body);
+            line.end();
+        }
+        emit_cleanups(scope, base, body);
+        return body;
+    }
+
+    void statement(const std::string& key, size_t& i, KirLine& line, Scope& scope, Body& body) {
+        if (key == "LET") {
+            const auto name = line.word();
+            const auto type = parse_ty(line);
+            auto value = parse_expr(line, scope);
+            check_assignment(type, value->type, line);
+            if (!legacy_ && name != "_") require_value(type, line);
+            append(body, ir::IrLet{bind(scope, name, type), type, true, std::move(value)});
+        } else if (key == "SET") {
+            auto place = !legacy_ && line.peek() == '(' ? parse_expr(line, scope) : variable(line, scope);
+            if (!is_place(*place)) line.fail("SET requires an assignable place");
+            auto value = parse_expr(line, scope);
+            check_assignment(place->type, value->type, line);
+            append(body, ir::IrAssign{TokenKind::Eq, std::move(place), std::move(value)});
+        } else if (key == "EXPR") {
+            append(body, ir::IrExprStmt{parse_expr(line, scope)});
+        } else if (key == "RET") {
+            if (scope.in_defer) line.fail("RET cannot exit a DEFER block");
+            ir::IrExprPtr value;
+            if (line.peek()) value = parse_expr(line, scope);
+            check_assignment(return_type_, value ? value->type : tp_.void_type(), line);
+            if (value && !scope.cleanups.empty()) {
+                const auto type = value->type;
+                if (type == tp_.void_type()) {
+                    append(body, ir::IrExprStmt{std::move(value)});
+                } else {
+                    auto temp = "$kir.ret." + std::to_string(next_binding_++);
+                    append(body, ir::IrLet{temp, type, false, std::move(value)});
+                    value = expr(type, ir::IrVar{std::move(temp)});
+                }
+            }
+            emit_cleanups(scope, 0, body);
+            append(body, ir::IrReturn{std::move(value)});
+        } else if (key == "BREAK" || key == "CONTINUE") {
+            if (!scope.loop_base) line.fail(key + " requires an enclosing loop");
+            emit_cleanups(scope, *scope.loop_base, body);
+            if (key == "BREAK") append(body, ir::IrBreak{});
+            else append(body, ir::IrContinue{});
+        } else if (key == "IF") {
+            auto cond = condition(line, scope);
+            line.end();
+            auto yes = parse_block(i, scope, {"ELSE", "ENDIF"});
+            Body no;
+            auto next = line_at(i);
+            if (next.peek() && next.word() == "ELSE") {
+                expect_directive(i, "ELSE");
+                no = parse_block(i, scope, {"ENDIF"});
+            }
+            expect_directive(i, "ENDIF");
+            append(body, ir::IrIf{std::move(cond), std::move(yes), std::move(no)});
+        } else if (key == "WHILE") {
+            auto cond = condition(line, scope);
+            line.end();
+            auto loop = scope;
+            loop.loop_base = loop.cleanups.size();
+            auto statements = parse_block(i, std::move(loop), {"ENDWHILE"});
+            expect_directive(i, "ENDWHILE");
+            append(body, ir::IrWhile{std::move(cond), std::move(statements)});
+        } else if (legacy_) {
+            line.fail("unexpected KIR 1 statement " + key);
+        } else if (key == "FOR") {
+            const auto name = line.word();
+            auto start = parse_expr(line, scope);
+            auto end = parse_expr(line, scope);
+            check_type(tp_.i64_type(), start->type, line);
+            check_type(tp_.i64_type(), end->type, line);
+            const auto inclusive = flag(line, line.word());
+            line.end();
+            auto loop = scope;
+            loop.loop_base = loop.cleanups.size();
+            auto binding = bind(loop, name, tp_.i64_type());
+            auto statements = parse_block(i, std::move(loop), {"ENDFOR"});
+            expect_directive(i, "ENDFOR");
+            append(body, ir::IrForRange{std::move(binding), std::move(start), std::move(end), inclusive, std::move(statements)});
+        } else if (key == "DEFER") {
+            line.end();
+            const auto start = i;
+            Scope deferred{scope.vars, {}, std::nullopt, true};
+            // Validate the entire deferred body even if declaration is unreachable.
+            (void)parse_block(i, std::move(deferred), {"ENDDEFER"});
+            expect_directive(i, "ENDDEFER");
+            scope.cleanups.push_back(DeferredBlock{start, scope.vars});
+        } else if (key == "WITH_MEM" || key == "WITH_CTX") {
+            auto inner = scope;
+            ir::IrWithExpr with;
+            const bool mem = key == "WITH_MEM";
+            if (mem) {
+                with.mem_push = parse_expr(line, scope);
+                check_type(tp_.arena_mgr_type(), with.mem_push->type, line);
+                inner.cleanups.emplace_back(ir::IrMemPop{});
+            } else {
+                const auto id = unsigned_int(line, line.word());
+                auto value = parse_expr(line, scope);
+                check_context_type(id, value->type, line);
+                with.pushes.push_back({id, std::move(value)});
+                inner.cleanups.emplace_back(ir::IrContextPop{id});
+            }
+            line.end();
+            // IrWithExpr emits the pop on fallthrough. The cleanup stack handles early exits.
+            const auto* ending = mem ? "ENDWITH_MEM" : "ENDWITH_CTX";
+            with.body_stmts = parse_block(i, std::move(inner), {ending});
+            expect_directive(i, ending);
+            append(body, ir::IrExprStmt{expr(tp_.void_type(), std::move(with))});
+        } else if (key == "MATCH") {
+            append(body, ir::IrExprStmt{match_statement(i, line, scope)});
+        } else {
+            line.fail("unexpected statement " + key + " in this block");
+        }
     }
 };
 
-bool deserialize_kir_module(std::string_view kir_text, sema::TypePool& tp, ir::IrModule& mod, std::string& err) {
-    mod = ir::IrModule{};
-    mod.package_name = "stage1_kir";
-    mod.types = &tp;
-
-    std::unordered_map<std::string, sema::SemTypeId> fn_rets;
-    fn_rets["println"] = tp.void_type();
-    fn_rets["print_str"] = tp.void_type();
-    fn_rets["print_i64"] = tp.void_type();
-    fn_rets["print_bool"] = tp.void_type();
-    fn_rets["assert_eq"] = tp.void_type();
-
-    std::vector<std::string> lines;
-    std::istringstream iss{std::string(kir_text)};
-    std::string line;
-    while (std::getline(iss, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        size_t first = line.find_first_not_of(" \t");
-        if (first == std::string::npos) continue;
-        lines.push_back(line.substr(first));
-    }
-
-    // Pass 1: register all EXT and FN return types
-    for (const auto& l : lines) {
-        KirParser kp{l, 0, tp};
-        std::string kw = kp.read_atom();
-        if (kw == "EXT" || kw == "FN") {
-            std::string name = kp.read_atom();
-            std::string rty = kp.read_atom();
-            fn_rets[name] = kp.parse_ty(rty);
-        }
-    }
-
-    // Pass 2: build IrFunctions and statement trees
-    size_t i = 0;
-    while (i < lines.size()) {
-        KirParser kp{lines[i], 0, tp};
-        std::string kw = kp.read_atom();
-        if (kw == "KIR") {
-            ++i;
-            continue;
-        }
-        if (kw == "EXT") {
-            ir::IrFunction ext;
-            ext.name = kp.read_atom();
-            ext.ret_type = kp.parse_ty(kp.read_atom());
-            ext.is_extern = true;
-            int pi = 0;
-            while (true) {
-                std::string pt = kp.read_atom();
-                if (pt.empty()) break;
-                ext.params.push_back(ir::IrParam{"p" + std::to_string(pi++), kp.parse_ty(pt)});
-            }
-            mod.functions.push_back(std::move(ext));
-            ++i;
-            continue;
-        }
-        if (kw == "FN") {
-            ir::IrFunction fn;
-            fn.name = kp.read_atom();
-            fn.ret_type = kp.parse_ty(kp.read_atom());
-            std::unordered_map<std::string, sema::SemTypeId> vars;
-            while (true) {
-                std::string pspec = kp.read_atom();
-                if (pspec.empty()) break;
-                size_t col = pspec.find(':');
-                std::string pn = col == std::string::npos ? pspec : pspec.substr(0, col);
-                sema::SemTypeId pt = col == std::string::npos ? tp.i64_type() : kp.parse_ty(pspec.substr(col + 1));
-                vars[pn] = pt;
-                fn.params.push_back(ir::IrParam{pn, pt});
-            }
-            ++i;
-
-            // Stack of active statement blocks for IF/ELSE/WHILE nesting
-            struct Frame {
-                enum class Kind { Root, IfThen, IfElse, While };
-                Kind kind;
-                std::vector<ir::IrStmtPtr> stmts;
-                ir::IrExprPtr cond;
-                std::vector<ir::IrStmtPtr> then_stmts;
-            };
-            std::vector<Frame> stack;
-            stack.push_back(Frame{Frame::Kind::Root, {}, {}, {}});
-
-            while (i < lines.size()) {
-                KirParser sp{lines[i], 0, tp};
-                std::string skw = sp.read_atom();
-                if (skw == "ENDFN") { ++i; break; }
-                if (skw == "LET") {
-                    std::string vn = sp.read_atom();
-                    sema::SemTypeId vt = sp.parse_ty(sp.read_atom());
-                    auto init = sp.parse_expr(vars, fn_rets);
-                    vars[vn] = vt;
-                    stack.back().stmts.push_back(std::make_unique<ir::IrStmt>(
-                        ir::IrStmt{ir::IrLet{vn, vt, true, std::move(init)}}));
-                } else if (skw == "SET") {
-                    std::string vn = sp.read_atom();
-                    auto val = sp.parse_expr(vars, fn_rets);
-                    sema::SemTypeId vt = vars.contains(vn) ? vars.at(vn) : tp.i64_type();
-                    auto tgt = std::make_unique<ir::IrExpr>(ir::IrExpr{vt, ir::IrVar{vn}});
-                    stack.back().stmts.push_back(std::make_unique<ir::IrStmt>(
-                        ir::IrStmt{ir::IrAssign{TokenKind::Eq, std::move(tgt), std::move(val)}}));
-                } else if (skw == "EXPR") {
-                    auto e = sp.parse_expr(vars, fn_rets);
-                    stack.back().stmts.push_back(std::make_unique<ir::IrStmt>(
-                        ir::IrStmt{ir::IrExprStmt{std::move(e)}}));
-                } else if (skw == "RET") {
-                    sp.skip_ws();
-                    ir::IrExprPtr rv;
-                    if (sp.pos < sp.src.size()) rv = sp.parse_expr(vars, fn_rets);
-                    stack.back().stmts.push_back(std::make_unique<ir::IrStmt>(
-                        ir::IrStmt{ir::IrReturn{std::move(rv)}}));
-                } else if (skw == "BREAK") {
-                    stack.back().stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{ir::IrBreak{}}));
-                } else if (skw == "IF") {
-                    auto cond = sp.parse_expr(vars, fn_rets);
-                    stack.push_back(Frame{Frame::Kind::IfThen, {}, std::move(cond), {}});
-                } else if (skw == "ELSE") {
-                    if (stack.size() >= 2 && stack.back().kind == Frame::Kind::IfThen) {
-                        stack.back().then_stmts = std::move(stack.back().stmts);
-                        stack.back().stmts.clear();
-                        stack.back().kind = Frame::Kind::IfElse;
-                    }
-                } else if (skw == "ENDIF") {
-                    if (stack.size() >= 2) {
-                        Frame f = std::move(stack.back());
-                        stack.pop_back();
-                        std::vector<ir::IrStmtPtr> th, el;
-                        if (f.kind == Frame::Kind::IfThen) th = std::move(f.stmts);
-                        else { th = std::move(f.then_stmts); el = std::move(f.stmts); }
-                        stack.back().stmts.push_back(std::make_unique<ir::IrStmt>(
-                            ir::IrStmt{ir::IrIf{std::move(f.cond), std::move(th), std::move(el)}}));
-                    }
-                } else if (skw == "WHILE") {
-                    auto cond = sp.parse_expr(vars, fn_rets);
-                    stack.push_back(Frame{Frame::Kind::While, {}, std::move(cond), {}});
-                } else if (skw == "ENDWHILE") {
-                    if (stack.size() >= 2 && stack.back().kind == Frame::Kind::While) {
-                        Frame f = std::move(stack.back());
-                        stack.pop_back();
-                        stack.back().stmts.push_back(std::make_unique<ir::IrStmt>(
-                            ir::IrStmt{ir::IrWhile{std::move(f.cond), std::move(f.stmts)}}));
-                    }
-                }
-                ++i;
-            }
-            fn.body = std::move(stack.front().stmts);
-            mod.functions.push_back(std::move(fn));
-            continue;
-        }
-        err = "unexpected KIR directive: " + kw;
+bool deserialize_kir_module(std::string_view text, sema::TypePool& tp, ir::IrModule& mod, std::string& err) {
+    try {
+        KirDeserializer(text, tp, mod).parse();
+        return true;
+    } catch (const KirError& error) {
+        err = error.message;
         return false;
     }
-    return true;
 }
 
 }  // namespace

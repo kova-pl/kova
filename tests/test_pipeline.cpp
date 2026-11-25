@@ -896,6 +896,333 @@ ENDFN
     std::filesystem::remove(obj, ec);
 }
 
+void run_kir_v2(const char* name, const char* kir, const std::string& expected, bool release = false) {
+    namespace fs = std::filesystem;
+    const auto stem = fs::current_path() / (std::string(".kir_v2_") + name);
+    const auto exe = stem.string() + ".exe";
+    const auto obj = stem.string() + ".o";
+    const auto label = std::string("KIR 2 ") + name;
+    const auto rc = keel_backend_compile_kir(kir, exe.c_str(), obj.c_str(), release, 0);
+    check(rc == 0, (label + " compiles and links").c_str());
+    if (rc == 0) {
+        int exit_code = -1;
+        const auto output = run_and_capture("\"" + exe + "\"", exit_code);
+        check(exit_code == 0, (label + " exits successfully").c_str());
+        check(output == expected, (label + " produces the expected output").c_str());
+    }
+    fs::remove(exe);
+    fs::remove(obj);
+}
+
+void test_kir_v2_structs_and_scalars() {
+    run_kir_v2("structs", R"(KIR 2
+FN main i64
+LET o Outer (struct Outer p=(struct Point x=(int 4) y=(int 6)))
+SET (field (field (var o) p 0) x 0) (int 7)
+LET p struct:Point (struct_spread Point (field (var o) p 0) y=(int 2))
+EXPR (call assert_eq (field (var p) x 0) (int 7))
+EXPR (call assert_eq (field (var p) y 1) (int 2))
+LET f f64 (un - (bin + (cast f64 (int 2)) (float 0.5)))
+EXPR (call assert_eq (cast i64 (var f)) (int -2))
+EXPR (call assert_eq (ifexpr i64 (un ! (bool 0)) (bin << (int 3) (int 2)) (int 0)) (int 12))
+EXPR (call assert_eq (intop wrapping_add (int 9223372036854775807) (int 1)) (int -9223372036854775808))
+EXPR (call assert_eq (intop overflowing_sub (int -9223372036854775808) (int 1)) (int 9223372036854775807))
+EXPR (call assert_eq (intop saturating_mul (int 9223372036854775807) (int -2)) (int -9223372036854775808))
+EXPR (call assert_eq (orelse (intop checked_mul (int 3) (int 4)) (int 0)) (int 12))
+EXPR (call assert_eq (orelse (intop checked_add (int 9223372036854775807) (int 1)) (int 8)) (int 8))
+EXPR (call println (str "KIR=\"v2\"\\"))
+RET (int 0)
+ENDFN
+STRUCT Outer p:struct:Point
+STRUCT_C Point [x:i64 y:i64]
+)", "KIR=\"v2\"\\\n");
+}
+
+void test_kir_v2_match() {
+    const char* kir = R"(KIR 2
+STRUCT Wide a:i64 b:i64 c:i64 d:i64 e:i64
+ENUM Choice Empty Pair(i64,bool) Record(Wide,i64)
+ENUM Other Failure
+FN main i64
+LET v enum:Choice (enum Choice Pair 1 (int 42) (bool 1))
+MATCH (var v)
+ARM variant:Choice:0
+EXPR (call print_i64 (int -1))
+ARM variant:Choice:1:n:i64,b:bool
+MATCH (var b)
+ARM bool:1
+EXPR (call print_i64 (var n))
+DEFAULT
+EXPR (call print_i64 (int -2))
+ENDMATCH
+ENDMATCH
+MATCH (wrap some opt:i64 (int 9))
+ARM some:x:i64
+EXPR (call assert_eq (var x) (int 9))
+ARM none
+EXPR (call assert_eq (int 0) (int 1))
+ENDMATCH
+MATCH (wrap none opt:i64)
+ARM none
+EXPR (call println (str "none"))
+ENDMATCH
+MATCH (wrap ok res:i64:Choice (int 11))
+ARM ok:y:i64
+MATCH (var y)
+ARM int:11
+EXPR (call println (str "ok"))
+ENDMATCH
+ARM err:z:Choice
+EXPR (call assert_eq (int 0) (int 1))
+ENDMATCH
+LET wide Wide (struct Wide a=(int 1) b=(int 2) c=(int 3) d=(int 4) e=(int 5))
+LET v2 Choice (enum Choice Record 2 (var wide) (int 6))
+MATCH (widen errunion:Choice,Other 0 (var v2))
+ARM errunion:0:Choice:2:record:Wide,last:i64
+EXPR (call assert_eq (field (var record) a 0) (int 1))
+EXPR (call assert_eq (field (var record) b 1) (int 2))
+EXPR (call assert_eq (field (var record) e 4) (int 5))
+EXPR (call assert_eq (var last) (int 6))
+DEFAULT
+EXPR (call assert_eq (int 0) (int 1))
+ENDMATCH
+RET (int 0)
+ENDFN
+)";
+    run_kir_v2("match", kir, "42\nnone\nok\n");
+    run_kir_v2("match_release", kir, "42\nnone\nok\n", true);
+}
+
+void test_kir_v2_defers_and_loops() {
+    run_kir_v2("defers", R"(KIR 2
+FN run i64
+LET x i64 (int 10)
+DEFER
+EXPR (call print_i64 (var x))
+ENDDEFER
+WHILE (bool 1)
+DEFER
+EXPR (call println (str "break outer"))
+ENDDEFER
+IF (bool 1)
+DEFER
+EXPR (call println (str "break inner"))
+ENDDEFER
+BREAK
+ENDIF
+ENDWHILE
+FOR i (int 1) (int 3) 1
+DEFER
+EXPR (call print_i64 (var i))
+ENDDEFER
+IF (bin == (var i) (int 2))
+CONTINUE
+ELSE
+SET x (bin + (var x) (var i))
+ENDIF
+ENDFOR
+FOR i (int 0) (int 0) 0
+EXPR (call assert_eq (int 0) (int 1))
+ENDFOR
+FOR i (int 9223372036854775807) (int 9223372036854775807) 1
+EXPR (call assert_eq (var i) (int 9223372036854775807))
+ENDFOR
+DEFER
+EXPR (call println (str "return"))
+ENDDEFER
+IF (bool 1)
+LET x i64 (int 99)
+DEFER
+EXPR (call print_i64 (var x))
+SET x (int 0)
+ENDDEFER
+RET (var x)
+ENDIF
+RET (int -1)
+ENDFN
+FN main i64
+EXPR (call assert_eq (call run) (int 99))
+RET (int 0)
+ENDFN
+)", "break inner\nbreak outer\n1\n2\n3\n99\nreturn\n14\n");
+}
+
+void test_kir_v2_try_catch_and_context() {
+    run_kir_v2("try_context", R"(KIR 2
+ENUM First Bad(i64)
+ENUM Second Other
+ENUM Third Last(i64)
+STRUCT Node n:i64
+FN fail res:i64:Second
+RET (wrap err res:i64:Second (enum Second Other 0))
+ENDFN
+FN guarded errunion:i64:First,Second a:mem
+DEFER
+EXPR (call println (str "outer"))
+ENDDEFER
+WITH_MEM (var a)
+WITH_CTX 18446744073709551615 (int 13)
+DEFER
+EXPR (call assert_eq (orelse (ctx_get 18446744073709551615 i64) (int -1)) (int 13))
+EXPR (call println (str "inner"))
+ENDDEFER
+LET node heap:Node (new (struct Node n=(int 1)))
+SET (field (var node) n 0) (int 2)
+EXPR (call assert_eq (field (var node) n 0) (int 2))
+LET x i64 (try (call fail))
+RET (wrap ok errunion:i64:First,Second (var x))
+ENDWITH_CTX
+ENDWITH_MEM
+RET (wrap err errunion:i64:First,Second (widen errunion:i64:First,Second 0 (enum First Bad 0 (int -1))))
+ENDFN
+FN early i64 a:mem
+WITH_MEM (var a)
+WITH_CTX 18446744073709551615 (int 1)
+RET (orelse (ctx_get 18446744073709551615 i64) (int -1))
+ENDWITH_CTX
+ENDWITH_MEM
+RET (int -1)
+ENDFN
+FN fail_union errunion:void:Second,Third
+RET (wrap err errunion:void:Second,Third (enum Third Last 0 (int 17)))
+ENDFN
+FN relay_union errunion:void:First,Second,Third
+EXPR (try (call fail_union))
+RET (wrap ok errunion:void:First,Second,Third)
+ENDFN
+FN main i64
+LET a mem (call arena_create (int 65536))
+LET code errunion:i64:Second,First (call guarded (var a))
+EXPR (call assert_eq (catch (var code) err errunion:i64:First,Second (int 55)) (int 55))
+MATCH (var code)
+ARM err:error:errunion:Second,First
+MATCH (var error)
+ARM errunion:0:First:0:n:i64
+EXPR (call assert_eq (int 0) (int 1))
+ARM errunion:1:Second:0
+EXPR (call println (str "second"))
+DEFAULT
+EXPR (call assert_eq (int 0) (int 1))
+ENDMATCH
+DEFAULT
+EXPR (call assert_eq (int 0) (int 1))
+ENDMATCH
+LET explicit errunion:First,Second (widen errunion:First,Second 0 (enum First Bad 0 (int 27)))
+MATCH (var explicit)
+ARM errunion:0:First:0:n:i64
+EXPR (call assert_eq (var n) (int 27))
+DEFAULT
+EXPR (call assert_eq (int 0) (int 1))
+ENDMATCH
+EXPR (call assert_eq (call arena_live (var a)) (int 1))
+EXPR (call assert_eq (orelse (ctx_get 18446744073709551615 i64) (int 21)) (int 21))
+EXPR (call assert_eq (call early (var a)) (int 1))
+WITH_CTX 18446744073709551615 (int 7)
+WHILE (bool 1)
+WITH_CTX 18446744073709551615 (int 8)
+BREAK
+ENDWITH_CTX
+ENDWHILE
+EXPR (call assert_eq (orelse (ctx_get 18446744073709551615 i64) (int -1)) (int 7))
+ENDWITH_CTX
+EXPR (call assert_eq (orelse (ctx_get 18446744073709551615 i64) (int 22)) (int 22))
+EXPR (call arena_destroy (var a))
+LET root ref:Node (new (struct Node n=(int 5)))
+EXPR (call assert_eq (field (var root) n 0) (int 5))
+LET relay errunion:void:First,Second,Third (call relay_union)
+MATCH (var relay)
+ARM err:e:errunion:First,Second,Third
+MATCH (var e)
+ARM errunion:2:Third:0:p:i64
+EXPR (call assert_eq (var p) (int 17))
+DEFAULT
+EXPR (call assert_eq (int 0) (int 1))
+ENDMATCH
+DEFAULT
+EXPR (call assert_eq (int 0) (int 1))
+ENDMATCH
+EXPR (catch (var relay) _ errunion:First,Second,Third (call println (str "caught void")))
+RET (int 0)
+ENDFN
+)", "inner\nouter\nsecond\ncaught void\n");
+}
+
+void test_kir_v2_traits() {
+    const char* kir = R"(KIR 2
+FN main i64
+EXPR (call print_str (call keel_argv (int 1)))
+LET source Counter (struct Counter n=(int 39))
+LET value dyn:Read (make_dyn Read Counter (var source))
+EXPR (call assert_eq (call read (var value)) (int 42))
+LET p heap:Counter (new (var source))
+LET dynamic dyn:Read (make_dyn Read Counter (var p))
+EXPR (dyn_call Read 1 void (var dynamic))
+RET (int 0)
+ENDFN
+VTABLE read_counter Read Counter get announce
+TRAIT Read [get(i64)->i64 announce()->void]
+STRUCT Counter n:i64
+EXT keel_println void String
+EXT keel_argv str i64
+FN get i64 self:Counter offset:i64
+RET (bin + (field (var self) n 0) (var offset))
+ENDFN
+FN announce void self:ref:Counter
+EXPR (call keel_println (str "dynamic"))
+RET (void)
+ENDFN
+FN read i64 value:dyn:Read
+RET (dyn_call Read 0 i64 (var value) (int 3))
+ENDFN
+)";
+    run_kir_v2("dyn", kir, "dynamic\n");
+    run_kir_v2("dyn_release", kir, "dynamic\n", true);
+}
+
+void test_kir_deserialization_errors() {
+    struct Test {
+        const char* name;
+        const char* kir;
+    };
+    const Test tests[] = {
+        {"unknown version", "KIR 99\nFN main i64\nRET (int 0)\nENDFN\n"},
+        {"missing header", "FN main void\nENDFN\n"},
+        {"field index out of range", "KIR 2\nSTRUCT P x:i64\nFN main void\nEXPR (field (struct P) x 1)\nENDFN\n"},
+        {"field name and index disagree", "KIR 2\nSTRUCT P x:i64 y:i64\nFN main void\nEXPR (field (struct P) x 1)\nENDFN\n"},
+        {"variant index out of range", "KIR 2\nENUM E X\nFN main void\nEXPR (enum E X 1)\nENDFN\n"},
+        {"variant payload arity", "KIR 2\nENUM E X(i64)\nFN main void\nEXPR (enum E X 0)\nENDFN\n"},
+        {"unknown struct", "KIR 2\nSTRUCT P p:struct:Missing\n"},
+        {"unknown enum", "KIR 2\nFN main void\nEXPR (enum Missing X 0)\nENDFN\n"},
+        {"unknown trait", "KIR 2\nFN f void x:dyn:Missing\nENDFN\n"},
+        {"unknown vtable method", "KIR 2\nTRAIT T get()->i64\nSTRUCT S\nVTABLE v T S missing\n"},
+        {"invalid dyn call index", "KIR 2\nTRAIT T get()->i64\nFN f i64 x:dyn:T\nRET (dyn_call T 2 i64 (var x))\nENDFN\n"},
+        {"bad call arity", "KIR 2\nFN main void\nEXPR (call print_i64)\nENDFN\n"},
+        {"extra expression operand", "KIR 2\nFN main void\nEXPR (int 1 2)\nENDFN\n"},
+        {"non-place assignment", "KIR 2\nFN main void\nSET (int 1) (int 2)\nENDFN\n"},
+        {"wrong block closer", "KIR 2\nFN main void\nIF (bool 1)\nENDWHILE\nENDFN\n"},
+        {"missing defer closer", "KIR 2\nFN main void\nDEFER\nENDFN\n"},
+        {"missing function closer", "KIR 2\nFN main void\nRET\n"},
+        {"duplicate ELSE", "KIR 2\nFN main void\nIF (bool 1)\nELSE\nELSE\nENDIF\nENDFN\n"},
+        {"unbalanced expression", "KIR 2\nFN main void\nEXPR (call print_i64 (int 1)\nENDFN\n"},
+        {"unterminated string", "KIR 2\nFN main void\nEXPR (str \"hello)\nENDFN\n"},
+        {"unexpected match arm", "KIR 2\nFN main void\nMATCH (int 1)\nDEFAULT\nARM int:1\nENDMATCH\nENDFN\n"},
+        {"break outside loop", "KIR 2\nFN main void\nBREAK\nENDFN\n"},
+        {"recursive by-value layout", "KIR 2\nSTRUCT A b:opt:B\nSTRUCT B a:A\n"},
+        {"KIR 1 malformed nesting", "KIR 1\nFN main void\nWHILE (bool true)\nENDIF\nENDFN\n"},
+        {"KIR 1 bad arity", "KIR 1\nFN main void\nEXPR (call assert_eq (int 1))\nENDFN\n"},
+    };
+    namespace fs = std::filesystem;
+    const auto exe = (fs::current_path() / ".kir_rejected.exe").string();
+    const auto obj = (fs::current_path() / ".kir_rejected.o").string();
+    for (const auto& test : tests) {
+        const auto label = std::string(test.name) + " is rejected before LLVM";
+        check(keel_backend_compile_kir(test.kir, exe.c_str(), obj.c_str(), 0, 0) == 2, label.c_str());
+        check(!fs::exists(obj) && !fs::exists(exe), "malformed KIR leaves no build outputs");
+        fs::remove(obj);
+        fs::remove(exe);
+    }
+}
+
 int main() {
     test_issue3_scalars_and_canonical_error_unions();
     test_issue4_visibility_and_bmeta();
@@ -922,6 +1249,12 @@ int main() {
     test_sparse_registry_lockfile_and_cap_audit();
     test_context_slot_monomorphic_devirt_release_aot();
     test_kir_backend_c_abi();
+    test_kir_v2_structs_and_scalars();
+    test_kir_v2_match();
+    test_kir_v2_defers_and_loops();
+    test_kir_v2_try_catch_and_context();
+    test_kir_v2_traits();
+    test_kir_deserialization_errors();
     if (g_failed == 0) {
         std::cout << "All keelc static LLVM 23 + embedded LLD pipeline tests passed!\n";
         return 0;
