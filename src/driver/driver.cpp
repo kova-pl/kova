@@ -23,6 +23,26 @@
 namespace keel::driver {
 namespace {
 
+// The existing IR can address and load a field through a pointer. A one-field
+// record at offset zero lets native lowering reuse that operation for *p.
+void prepare_pointer_lowering(AstContext& ast, sema::TypePool& types) {
+    const auto original_size = types.size();
+    for (sema::SemTypeId id = 0; id < original_size; ++id) {
+        const auto* pointer = types.raw_pointer(id);
+        if (!pointer) continue;
+        sema::StructTypeSem storage;
+        storage.name = "__keel_deref_" + std::to_string(id);
+        storage.fields.push_back({"value", pointer->pointee, true});
+        const auto record = types.add({std::move(storage)});
+        types.get(id).kind = sema::HeapRefSem{record, true};
+    }
+    for (uint32_t i = 0; i < ast.exprs.size(); ++i) {
+        auto& expr = ast.exprs.get(i);
+        if (const auto* unary = std::get_if<UnaryExpr>(&expr.kind); unary && unary->op == TokenKind::Star)
+            expr.kind = FieldExpr{unary->operand, "value", {}};
+    }
+}
+
 void print_usage(std::ostream& out) {
     out << "Usage:\n"
         << "  keelc check <file.keel> [--syntax-only] [--format=json] [--dump-ast] [--dump-ir] [--emit-llvm]\n"
@@ -303,7 +323,7 @@ int execute(const Options& opts) {
             tf.is_pub = false;
             tf.name = fn_name;
             tf.body = ct.body;
-            DeclId tfd = prog.ast.add_decl(DeclNode{ct.span, std::move(tf), "", ""});
+            DeclId tfd = prog.ast.add_decl(DeclNode{ct.span, std::move(tf), "", "", std::nullopt});
             extra_decls.push_back(tfd);
             ExprId callee = prog.ast.add_expr(ExprNode{ct.span, IdentExpr{{fn_name}, {}}});
             ExprId call = prog.ast.add_expr(ExprNode{ct.span, CallExpr{callee, {}}});
@@ -323,7 +343,7 @@ int execute(const Options& opts) {
         mfn.name = "main";
         mfn.ret_type = i64_ty;
         mfn.body = mblk;
-        prog.merged_file.decls.push_back(prog.ast.add_decl(DeclNode{Span{}, std::move(mfn)}));
+        prog.merged_file.decls.push_back(prog.ast.add_decl(DeclNode{Span{}, std::move(mfn), "", "", std::nullopt}));
     }
     sema::Checker checker(prog.ast, diag);
     for (const auto& head : prog.imported_impls) checker.register_external_impl(head);
@@ -343,8 +363,13 @@ int execute(const Options& opts) {
     }
 
     // 3. IR Lowering (LIFO defer + context/mem pop cleanups, error union widening)
+    prepare_pointer_lowering(prog.ast, sema_res.types);
     ir::Lowerer lowerer(prog.ast, sema_res);
     auto ir_mod = lowerer.lower(prog.merged_file);
+    for (auto& fn : ir_mod.functions) {
+        const auto* symbol = sema_res.symbols.lookup_fn(fn.name);
+        if (fn.from_metadata && symbol && symbol->extern_abi == "c") fn.from_metadata = false;
+    }
 
     if (opts.dump_ir) {
         ir::dump_ir(ir_mod, std::cout);

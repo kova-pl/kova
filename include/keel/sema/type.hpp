@@ -50,7 +50,9 @@ struct SliceTypeSem { SemTypeId element; bool is_mut = false; };
 
 struct HeapRefSem {
     SemTypeId inner = kInvalidType;
+    bool is_ffi_pointer = false;
 };
+struct RawPointerSem { SemTypeId pointee; bool is_mut; };
 
 struct EnumVariantSem {
     std::string name;
@@ -104,12 +106,13 @@ struct FnTypeSem {
     std::vector<SemTypeId> params;
     SemTypeId ret = kInvalidType;
     uint8_t effects = 0;
+    bool requires_unsafe = false;
 };
 
 struct TypeVariableSem { size_t ordinal = 0; };
 
 struct SemType {
-    std::variant<PrimType, StructTypeSem, SliceTypeSem, ConstScalarSem, FixedArraySem, HeapRefSem, EnumTypeSem, ErrorUnionTypeSem, OptionTypeSem, KeyTypeSem, ResultTypeSem, DynTraitSem, FnTypeSem, TypeVariableSem> kind;
+    std::variant<PrimType, StructTypeSem, SliceTypeSem, ConstScalarSem, FixedArraySem, HeapRefSem, RawPointerSem, EnumTypeSem, ErrorUnionTypeSem, OptionTypeSem, KeyTypeSem, ResultTypeSem, DynTraitSem, FnTypeSem, TypeVariableSem> kind;
 };
 
 class TypePool {
@@ -201,17 +204,30 @@ public:
     SemTypeId make_heap_ref(SemTypeId inner) {
         for (SemTypeId i = 0; i < types_.size(); ++i) {
             if (auto* h = std::get_if<HeapRefSem>(&types_[i].kind)) {
-                if (h->inner == inner) return i;
+                if (h->inner == inner && !h->is_ffi_pointer) return i;
             }
         }
         return add(SemType{HeapRefSem{inner}});
     }
 
-    SemTypeId make_function(std::vector<SemTypeId> params, SemTypeId ret, uint8_t effects) {
-        for (SemTypeId i = 0; i < types_.size(); ++i) {
-            if (const auto* f = function(i); f && f->params == params && f->ret == ret && f->effects == effects) return i;
+    [[nodiscard]] const RawPointerSem* raw_pointer(SemTypeId id) const noexcept {
+        return id < types_.size() ? std::get_if<RawPointerSem>(&types_[id].kind) : nullptr;
+    }
+
+    SemTypeId make_raw_pointer(SemTypeId pointee, bool is_mut) {
+        for (SemTypeId id = 0; id < types_.size(); ++id) {
+            if (const auto* p = raw_pointer(id); p && p->pointee == pointee && p->is_mut == is_mut) return id;
         }
-        return add(SemType{FnTypeSem{std::move(params), ret, effects}});
+        return add(SemType{RawPointerSem{pointee, is_mut}});
+    }
+
+    SemTypeId make_function(std::vector<SemTypeId> params, SemTypeId ret, uint8_t effects,
+                            bool requires_unsafe = false) {
+        for (SemTypeId i = 0; i < types_.size(); ++i) {
+            if (const auto* f = function(i); f && f->params == params && f->ret == ret &&
+                f->effects == effects && f->requires_unsafe == requires_unsafe) return i;
+        }
+        return add(SemType{FnTypeSem{std::move(params), ret, effects, requires_unsafe}});
     }
 
     [[nodiscard]] const FnTypeSem* function(SemTypeId id) const noexcept {
@@ -222,6 +238,7 @@ public:
         const auto* dest = function(expected);
         const auto* src = function(actual);
         if (dest && src) return dest->params == src->params && dest->ret == src->ret &&
+            dest->requires_unsafe == src->requires_unsafe &&
             (src->effects & dest->effects) != dest->effects;
         if (is_option(expected) && is_option(actual)) {
             return weak_function_effects(std::get<OptionTypeSem>(get(expected).kind).inner,
@@ -483,7 +500,12 @@ public:
         if (const auto* dest = function(expected)) {
             const auto* src = function(actual);
             return src && dest->params == src->params && dest->ret == src->ret &&
+                dest->requires_unsafe == src->requires_unsafe &&
                 (src->effects & dest->effects) == dest->effects;
+        }
+        if (const auto* dest = raw_pointer(expected)) {
+            const auto* src = raw_pointer(actual);
+            return src && dest->pointee == src->pointee && (!dest->is_mut || src->is_mut);
         }
         if (is_error_union(expected)) {
             if (error_union_member_index(expected, actual) >= 0) return true;
@@ -572,6 +594,8 @@ public:
                     std::string s = "Ref_";
                     s += mangle(v.inner);
                     return s;
+                } else if constexpr (std::is_same_v<T, RawPointerSem>) {
+                    return std::string(v.is_mut ? "MutPtr_" : "Ptr_") + mangle(v.pointee);
                 } else if constexpr (std::is_same_v<T, EnumTypeSem>) {
                     return v.name;
                 } else if constexpr (std::is_same_v<T, ErrorUnionTypeSem>) {
@@ -598,7 +622,7 @@ public:
                 } else if constexpr (std::is_same_v<T, TypeVariableSem>) {
                     return "TypeVar" + std::to_string(id);
                 } else {
-                    std::string name = "Fn" + std::to_string(v.effects);
+                    std::string name = (v.requires_unsafe ? "UnsafeFn" : "Fn") + std::to_string(v.effects);
                     for (auto param : v.params) name += "_" + mangle(param);
                     return name + "_R_" + mangle(v.ret);
                 }
@@ -641,6 +665,8 @@ public:
                     return v.name;
                 } else if constexpr (std::is_same_v<T, HeapRefSem>) {
                     return "ref " + to_string(v.inner);
+                } else if constexpr (std::is_same_v<T, RawPointerSem>) {
+                    return std::string(v.is_mut ? "*mut " : "*") + to_string(v.pointee);
                 } else if constexpr (std::is_same_v<T, SliceTypeSem>) {
                     return std::string(v.is_mut ? "[]mut " : "[]") + to_string(v.element);
                 } else if constexpr (std::is_same_v<T, ConstScalarSem>) {
@@ -728,7 +754,7 @@ private:
             } else if constexpr (std::is_same_v<T, FixedArraySem>) {
                 return property == Property::NoEquality || has(type.element);
             } else if constexpr (std::is_same_v<T, HeapRefSem>) {
-                return property == Property::Reference;
+                return property == Property::Reference && !type.is_ffi_pointer;
             } else {
                 return property == Property::NoEquality;
             }
@@ -756,18 +782,28 @@ private:
     SemTypeId unknown_id_ = 0;
 };
 
-inline bool c_abi_type(const TypePool& types, SemTypeId type, bool allow_void = false, unsigned depth = 0) {
+inline bool c_layout_type(const TypePool& types, SemTypeId type, bool allow_void = false,
+                          bool allow_transparent = false, unsigned depth = 0) {
     if (depth > 64 || type >= types.size()) return false;
     if (type == types.void_type()) return allow_void;
-    if (types.is_int_type(type) || types.is_float_type(type) || type == types.bool_type() ||
-        type == types.char_type() || type == types.string_type()) return true;
+    if ((types.is_int_type(type) && types.int_bit_width(type) <= 64) || types.is_float_type(type) ||
+        type == types.bool_type() || type == types.char_type() || type == types.string_type() ||
+        types.raw_pointer(type)) return true;
+    if (const auto* array = types.fixed_array(type)) {
+        return array->length > 0 && c_layout_type(types, array->element, false, false, depth + 1);
+    }
     if (const auto* record = std::get_if<StructTypeSem>(&types.get(type).kind);
-        record && (record->is_repr_c || record->transparent)) {
+        record && !record->is_view && !record->fields.empty() &&
+        (record->is_repr_c || (allow_transparent && record->transparent))) {
         return std::ranges::all_of(record->fields, [&](const auto& field) {
-            return c_abi_type(types, field.type, record->transparent, depth + 1);
+            return c_layout_type(types, field.type, record->transparent, record->transparent, depth + 1);
         });
     }
     return false;
+}
+
+inline bool c_abi_type(const TypePool& types, SemTypeId type, bool allow_void = false) {
+    return !types.fixed_array(type) && c_layout_type(types, type, allow_void, true);
 }
 
 }  // namespace keel::sema

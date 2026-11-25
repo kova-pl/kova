@@ -27,6 +27,7 @@ struct BmetaFnContract {
     bool is_comptime = false;
     std::string comptime_body{};
     std::vector<std::string> param_names{};
+    std::string extern_abi{};
 };
 
 struct BmetaField {

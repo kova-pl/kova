@@ -1,4 +1,5 @@
 #include "keel/sema/checker.hpp"
+#include "keel/sema/ffi_syntax.hpp"
 #include "keel/sema/annotation.hpp"
 #include "patterns.hpp"
 #include "keel/frontend/literals.hpp"
@@ -151,6 +152,9 @@ void Checker::check_call_args(const CallExpr& call, const std::vector<SemTypeId>
 }
 
 SemTypeId Checker::check_indirect_call(ExprId id, const CallExpr& call, FnTypeSem signature, Span span) {
+    if (signature.requires_unsafe && !in_unsafe_) {
+        diag_.error("E0224", span, "calling an extern C function value requires an `unsafe { ... }` block");
+    }
     check_call_effects(signature.effects, "function value", span);
     check_call_args(call, signature.params, 0, "function value", span);
     record_call_target(id, "__indirect");
@@ -584,6 +588,10 @@ SemTypeId Checker::resolve_type(TypeId id) {
                 }
                 if (name == "Key" && v.type_args.size() == 1) {
                     return res_.types.make_key(resolve_type(v.type_args.front()));
+                }
+                if (v.path.size() == 1 && (name == raw_pointer_name || name == mut_raw_pointer_name) &&
+                    v.type_args.size() == 1) {
+                    return res_.types.make_raw_pointer(resolve_type(v.type_args.front()), name == mut_raw_pointer_name);
                 }
                 if (name == "Option") {
                     SemTypeId inner = v.type_args.empty() ? res_.types.unknown_type()
@@ -1126,6 +1134,8 @@ void Checker::collect_decls(const FileAst& file) {
         if (auto* s = std::get_if<StructDecl>(&d.kind)) {
             struct_owners_[s->name] = d.package_name;
             if (!s->type_params.empty()) {
+                if (representation(ast_, s->annotations) == "c")
+                    diag_.error("E0225", d.span, "`@repr(.c)` requires a concrete struct");
                 generic_structs_[s->name] = s;
                 continue;
             }
@@ -1208,7 +1218,7 @@ void Checker::collect_decls(const FileAst& file) {
             sym.is_extern = fn->is_extern;
             sym.from_metadata = fn->from_metadata;
             sym.extern_abi = fn->extern_abi;
-            if (fn->is_extern && !fn->from_metadata) res_.requires_ffi_cap = true;
+            if (fn->is_extern && (!fn->from_metadata || fn->extern_abi == "c")) res_.requires_ffi_cap = true;
             sym.defining_pkg = d.package_name;
             sym.span = d.span;
             sym.effects = effect_mask(fn->annotations);
@@ -1261,21 +1271,32 @@ void Checker::collect_decls(const FileAst& file) {
                 }
                 if (res_.types.supports_equality(*tid)) trait_impls_["Eq"].insert(st.name);
                 if (st.is_repr_c) {
-                    for (const auto& f : st.fields) {
-                        bool c_ok = res_.types.is_int(f.type) || res_.types.is_float(f.type) ||
-                                    f.type == res_.types.bool_type() || f.type == res_.types.string_type();
-                        if (!c_ok && f.type < res_.types.size()) {
-                            if (auto* sub = std::get_if<StructTypeSem>(&res_.types.get(f.type).kind)) {
-                                c_ok = sub->is_repr_c;
-                            }
-                        }
-                        if (!c_ok) {
-                            diag_.error("E0225", d.span,
-                                        "`@repr(c)` struct `" + st.name + "` field `" + f.name +
+                    if (st.is_view || st.fields.empty())
+                        diag_.error("E0225", d.span, "`@repr(.c)` requires a nonempty, non-view struct");
+                    for (size_t i = 0; i < st.fields.size(); ++i) {
+                        const auto& f = st.fields[i];
+                        if (!res_.types.is_error(f.type) && !c_layout_type(res_.types, f.type)) {
+                            diag_.error("E0225", s->fields[i].span,
+                                        "`@repr(.c)` struct `" + st.name + "` field `" + f.name +
                                             ": " + res_.types.to_string(f.type) + "` is not C-ABI compatible");
                         }
                     }
                 }
+            }
+        } else if (const auto* fn = std::get_if<FnDecl>(&d.kind);
+                   fn && fn->is_extern && (!fn->from_metadata || fn->extern_abi == "c")) {
+            if (fn->extern_abi != "c" || !fn->type_params.empty() || fn->is_comptime) {
+                diag_.error("E0226", d.span, "extern requires a concrete, non-comptime C function");
+                continue;
+            }
+            const auto* sig = res_.symbols.lookup_fn(fn->name);
+            if (!c_abi_type(res_.types, sig->ret_type, true))
+                diag_.error("E0226", fn->ret_type.valid() ? ast_.types.get(fn->ret_type.index).span : d.span,
+                            "extern C return type must be C-ABI compatible");
+            for (size_t i = 0; i < sig->param_types.size(); ++i) {
+                const auto& p = fn->params[i];
+                if (p.is_mut || p.is_own || p.is_move || !c_abi_type(res_.types, sig->param_types[i]))
+                    diag_.error("E0226", p.span, "extern C parameter `" + p.name + "` must use a C-ABI type");
             }
         }
     }
@@ -1291,7 +1312,7 @@ void Checker::validate_exports(const FileAst& file) {
         "keel_ctx_push", "keel_ctx_pop", "keel_ctx_get",
     };
     for (const auto& [name, fn] : res_.symbols.all_fns())
-        if (fn.is_extern && !fn.from_metadata) symbols.insert(name);
+        if (fn.is_extern && (!fn.from_metadata || fn.extern_abi == "c")) symbols.insert(name);
     const auto check = [&](const FnDecl& fn, const FnSymbol* signature) {
         const auto* annotation = find_annotation(fn.annotations, "export");
         if (!annotation) return;
@@ -1512,6 +1533,12 @@ bool Checker::is_lvalue_mutable(ExprId id, Span span) {
             return false;
         }
         return is_lvalue_mutable(f->base, span);
+    } else if (const auto* unary = std::get_if<UnaryExpr>(&e.kind); unary && unary->op == TokenKind::Star) {
+        const auto* pointer = res_.types.raw_pointer(res_.type_of(unary->operand, current_mono_fn_));
+        if (pointer && !pointer->is_mut) {
+            diag_.error("E0203", e.span, "cannot write through a read-only raw pointer");
+            return false;
+        }
     }
     return true;
 }
@@ -1859,7 +1886,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         const auto qualified = fn->defining_pkg.empty() ? name : fn->defining_pkg + "." + name;
                         const auto imported = external_effects_.find(qualified);
                         return res_.types.make_function(fn->param_types, fn->ret_type,
-                            imported != external_effects_.end() ? imported->second : fn->effects);
+                            imported != external_effects_.end() ? imported->second : fn->effects,
+                            fn->is_extern && fn->extern_abi == "c");
                     }
                     if (auto type = instantiate_named_type(name, e.type_args, node.span)) return *type;
                     if (auto tid = lookup_type(name)) return *tid;
@@ -1904,6 +1932,18 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 }
                 return res_.types.make_heap_ref(inner);
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+                if (e.op == TokenKind::Star) {
+                    const auto type = check_expr(e.operand);
+                    const auto* pointer = res_.types.raw_pointer(type);
+                    if (!pointer || pointer->pointee == res_.types.void_type()) {
+                        diag_.error("E0202", node.span, "dereference requires a raw pointer to a sized value");
+                        return res_.types.error_type();
+                    }
+                    if (!in_unsafe_)
+                        diag_.error("E0223", node.span, "raw pointer dereference requires an `unsafe { ... }` block",
+                                    "the caller must ensure the pointer is valid for this access");
+                    return pointer->pointee;
+                }
                 if (e.op == TokenKind::KwMove) {
                     if (in_match_guard_) diag_.error("E0845", node.span, "match guard cannot move a binding");
                     return check_expr(e.operand, expected);
@@ -2008,6 +2048,16 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
             } else if constexpr (std::is_same_v<T, CastExpr>) {
                 const auto actual = check_expr(e.expr);
                 const auto target = resolve_type(e.target);
+                if (const auto* fn = res_.types.function(actual); fn && fn->requires_unsafe && target != actual) {
+                    diag_.error("E0224", node.span, "cannot remove the unsafe requirement from an extern C function value");
+                    return res_.types.error_type();
+                }
+                if (res_.types.raw_pointer(actual) || res_.types.raw_pointer(target)) {
+                    if (!res_.types.raw_pointer(actual) || !res_.types.raw_pointer(target))
+                        diag_.error("E0202", node.span, "raw pointer casts require two raw pointer types");
+                    else if (!in_unsafe_)
+                        diag_.error("E0223", node.span, "raw pointer cast requires an `unsafe { ... }` block");
+                }
                 if (res_.types.is_dyn_trait(target)) (void)value_compatible(target, actual, node.span);
                 return target;
             } else if constexpr (std::is_same_v<T, CallExpr>) {
@@ -2237,7 +2287,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             return sym ? sym->ret_type : res_.types.void_type();
                         }
                         if (const auto* fn = res_.symbols.lookup_fn(name)) {
-                            if (fn->is_extern && !fn->from_metadata && !in_unsafe_) {
+                            if (fn->is_extern && fn->extern_abi == "c" && !in_unsafe_) {
                                 diag_.error("E0224", node.span,
                                             "calling `extern \"" + fn->extern_abi + "\"` function `" + name +
                                                 "` requires an `unsafe { ... }` block");

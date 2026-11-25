@@ -1,4 +1,5 @@
 #include "keel/sema/bmeta.hpp"
+#include "keel/sema/ffi_syntax.hpp"
 #include "keel/common/target.hpp"
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
@@ -289,6 +290,7 @@ BmetaFnContract signature(const AstContext& ast, const TypePool& types, const Fn
     BmetaFnContract result;
     result.name = std::move(name);
     result.lifecycle = lifecycle_annotations(ast, fn.annotations);
+    if (fn.is_extern) result.extern_abi = fn.extern_abi;
     result.is_comptime = fn.is_comptime;
     result.comptime_body = fn.comptime_source;
     if (result.is_comptime) for (const auto& param : fn.params) result.param_names.push_back(param.name);
@@ -360,7 +362,8 @@ std::string render(const BmetaFnContract& fn, bool trait_member = false) {
         ",\"type_params\":" + strings(fn.type_params) + ",\"params\":" + strings(fn.param_types) +
         ",\"param_mut\":" + flags(fn.param_mut) + ",\"param_move\":" + flags(fn.param_move) +
         ",\"ret\":" + quote(fn.ret_type) + (trait_member ? ",\"slot\":" + std::to_string(fn.slot) : "") +
-        render(fn.lifecycle) + comptime + "}";
+        render(fn.lifecycle) + comptime +
+        (fn.extern_abi.empty() ? "" : ",\"extern_abi\":" + quote(fn.extern_abi)) + "}";
 }
 
 std::string render(const BmetaNominal& type) {
@@ -643,11 +646,13 @@ bool valid_signature_record(const Json& item) {
     const auto& params = item.at("params");
     const auto& result = item.at("ret");
     const auto& effects = item.at("effect_mask");
+    const auto& abi = item.at("extern_abi");
     if (!optional_text(item.at("name")) || item.at("name").text().empty() ||
         (!params.source.empty() && (!std::holds_alternative<Json::Array>(params.value) ||
             std::ranges::any_of(params.items(), [](const Json& type) { return !optional_text(type) || type.text().empty(); }))) ||
         (!result.source.empty() && (!optional_text(result) || result.text().empty())) ||
-        (!effects.source.empty() && effects.number<unsigned>().value_or(8) > 7)) return false;
+        (!effects.source.empty() && effects.number<unsigned>().value_or(8) > 7) ||
+        (!abi.source.empty() && abi.text() != "c")) return false;
     const auto valid_flags = [&](const Json& field) {
         return field.source.empty() || (std::holds_alternative<Json::Array>(field.value) &&
             (field.items().empty() || field.items().size() == params.items().size()) &&
@@ -688,6 +693,7 @@ BmetaFnContract parse_signature(const Json& item) {
     result.is_comptime = item.at("comptime").flag();
     result.comptime_body = item.at("comptime_body").text();
     result.param_names = string_array(item.at("param_names"));
+    result.extern_abi = item.at("extern_abi").text();
     return result;
 }
 
@@ -1168,7 +1174,7 @@ bool BmetaReader::import(const BmetaSummary& summary, AstContext& ast, FileAst& 
         SourceFile source(".bmeta type", std::move(spelling));
         DiagEngine parsed;
         auto tokens = Lexer(source, parsed).tokenize();
-        const auto type = Parser(source, tokens, ast, parsed).parse_type_fragment();
+        const auto type = parse_ffi_type(source, std::move(tokens), ast, parsed);
         if (parsed.has_errors()) diag.error("E0891", {}, "incompatible imported type: " + std::string(source.text()));
         return type;
     };
@@ -1199,6 +1205,7 @@ bool BmetaReader::import(const BmetaSummary& summary, AstContext& ast, FileAst& 
         fn.is_pub = true;
         fn.is_extern = !trait_member;
         fn.from_metadata = true;
+        fn.extern_abi = contract.extern_abi;
         fn.is_comptime = contract.is_comptime;
         fn.comptime_source = contract.comptime_body;
         if (fn.is_comptime && !fn.comptime_source.empty()) {

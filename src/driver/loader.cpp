@@ -2,7 +2,7 @@
 
 #include "keel/codegen/kir_backend.h"
 #include "keel/frontend/lexer.hpp"
-#include "keel/frontend/parser.hpp"
+#include "keel/sema/ffi_syntax.hpp"
 #include "keel/sema/bmeta.hpp"
 
 #include <filesystem>
@@ -96,8 +96,7 @@ bool ModuleLoader::load_file(const std::string& path, LoadedProgram& out) {
 
     Lexer lexer(*src_ptr, diag_);
     auto tokens = lexer.tokenize();
-    Parser parser(*src_ptr, tokens, out.ast, diag_);
-    FileAst parsed = parser.parse_file();
+    FileAst parsed = sema::parse_ffi_file(*src_ptr, std::move(tokens), out.ast, diag_);
 
     if (visiting_.size() == 1) {
         out.merged_file.package_path = parsed.package_path;
