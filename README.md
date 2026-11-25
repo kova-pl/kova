@@ -1,8 +1,24 @@
 # keelc (Stage-0 C++23 + Static LLVM 23 + Embedded LLD)
 
-`keelc` 是 **Keel（龙骨）v0.1** 的 Stage-0 宿主编译器（C++23），**静态链接 LLVM 23 并内嵌 `lld` ELF 链接器**：编译出的 `keelc` 二进制本身不依赖系统 `libLLVM.so` / `liblld.so`，也不调用外部 `cc` 或 `ld` 进程。
+`keelc` 是 **Keel（龙骨）v0.1** 的 Stage-0 宿主编译器（C++23），**静态链接 LLVM 23 并内嵌 `lld` ELF 链接器**：编译出的 `keelc` 二进制本身不依赖系统 `libLLVM.so` / `liblld.so`，也不调用外部 `cc` 或 `ld` 进程；同时仓库 `stage1/` 已包含通过三阶段固定点验证的纯 Keel 自举编译器（`keelc-stage1`）。
 
-## 设计规范文档 (`docs/`)
+## 语言教程与官方文档 (`docs/`)
+
+- **[Keel 中文官方文档中心 (`docs/README.md`)](docs/README.md)** — 学习路径导航（对标 Go / Rust 官方文档体系，涵盖 10 章《Keel 编程语言指南》、实例学 Keel 与 Effective Keel 最佳实践）
+- **在线网页版文档（`gh-pages` 分支 / GitHub Pages）** — 独立发布于 `gh-pages` 分支根目录（`index.html`），包含章节目录树、全文即时检索、明/暗/护眼主题切换、Keel 语法高亮与交互式“实例学 Keel”视图
+- **分章阅读指南 (`docs/guide/`)**：
+  1. [快速上手与工具链导览](docs/guide/01-getting-started.md)
+  2. [基础语法、标量类型与控制流](docs/guide/02-basics-and-control-flow.md)
+  3. [三轨复合类型、代数枚举与模式匹配](docs/guide/03-compound-types-and-patterns.md)
+  4. [可变值语义（MVS）与统一 Manager 内存模型](docs/guide/04-memory-mvs-and-managers.md)
+  5. [对称错误处理与分层故障隔离](docs/guide/05-error-handling-and-faults.md)
+  6. [Trait 多态、泛型、闭包与受控 comptime](docs/guide/06-traits-generics-and-comptime.md)
+  7. [隐式 Context 依赖注入与无染色结构化并发](docs/guide/07-concurrency-and-context.md)
+  8. [开箱即用标准库与生产级微服务实战](docs/guide/08-stdlib-and-backend-walkthrough.md)
+  9. [确定性测试、DST 仿真、同语言构建与 C FFI](docs/guide/09-testing-dst-build-and-ffi.md)
+  10. [Effective Keel —— 地道编码惯用法与速查手册](docs/guide/10-effective-keel.md)
+
+## 底层架构设计规范 (`docs/`)
 
 - [`docs/keel_v0.1_language_spec.md`](docs/keel_v0.1_language_spec.md) — Keel 语言架构与工程设计规范（v0.1 草案）
 - [`docs/keel_v0.1_stdlib_spec.md`](docs/keel_v0.1_stdlib_spec.md) — Keel 标准库架构与模块全景设计规范（v0.1 草案）
@@ -25,7 +41,8 @@ keel_codegen  (include/keel/codegen,  src/codegen)  ── Static LLVM 23 (IR �
       ▲
 keel_driver   (include/keel/driver,   src/driver)   ── 多文件 ModuleLoader (拓扑排序/循环依赖检测) + CLI (check / build / run)
 
-keel_rt       (src/runtime/keel_rt.c)               ── 静态运行时 (Arena MemManager、context.mem/ctx 栈、keel_trap、I/O)
+keel_rt       (src/runtime/*.c)                     ── 静态运行时 (Arena MemManager、context.mem/ctx 栈、有栈协程、keel_trap、I/O)
+stage1        (stage1/*.keel)                       ── 纯 Keel 自举前端与 KIR v2 发射器（通过三阶段固定点校验）
 ```
 
 ## 构建与测试
