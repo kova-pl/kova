@@ -1,0 +1,677 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+import lexer
+import scalar_literals
+
+// The interpreter uses only scalar values and explicit local frames. It
+// cannot invoke the runtime or emit KIR while executing a comptime function.
+struct ComptimeValue {
+    ty: i64,
+    bits: i64,
+    text: String,
+    result: i64,
+}
+
+struct ComptimeVM {
+    st: CompilerState,
+    remaining: StateCell,
+    failed: StateCell,
+}
+
+struct ComptimeFrame {
+    names: i64,
+    values: i64,
+    count: StateCell,
+    transfer: StateCell,
+}
+
+fn comptime_frame() -> ComptimeFrame {
+    return ComptimeFrame { names: svec_new(), values: ivec_new(), count: new_state_cell(0), transfer: new_state_cell(0) }
+}
+
+fn comptime_value(ty: i64, bits: i64, text: String) -> ComptimeValue {
+    return ComptimeValue { ty: ty, bits: bits, text: text, result: 0 }
+}
+
+fn comptime_void() -> ComptimeValue { return comptime_value(3, 0, "") }
+
+fn comptime_bool(value: bool) -> ComptimeValue {
+    let mut bits: i64 = 0
+    if value { bits = 1 }
+    return comptime_value(2, bits, "")
+}
+
+fn comptime_vm(st: CompilerState) -> ComptimeVM {
+    return ComptimeVM { st: st, remaining: new_state_cell(1000000), failed: new_state_cell(0) }
+}
+
+fn comptime_fail(vm: ComptimeVM, pos: i64, code: String, message: String) {
+    if read_state_cell(vm.failed) == 0 {
+        report_error_at(vm.st, pos, code, message)
+        write_state_cell(vm.failed, 1)
+    }
+}
+
+fn comptime_step(vm: ComptimeVM, pos: i64, depth: i64) -> bool {
+    if read_state_cell(vm.failed) != 0 { return false }
+    let left: i64 = read_state_cell(vm.remaining)
+    if left <= 0 {
+        comptime_fail(vm, pos, "E0812", "comptime exceeded 1000000 steps")
+        return false
+    }
+    if depth >= 128 {
+        comptime_fail(vm, pos, "E0813", "comptime stack limit exceeded")
+        return false
+    }
+    write_state_cell(vm.remaining, left - 1)
+    return true
+}
+
+fn comptime_not_allowed(vm: ComptimeVM, pos: i64, what: String) -> ComptimeValue {
+    comptime_fail(vm, pos, "E0811", "comptime cannot " ++ what)
+    return comptime_void()
+}
+
+fn comptime_truth(vm: ComptimeVM, pos: i64, value: ComptimeValue) -> bool {
+    if value.ty != 2 || value.result != 0 {
+        comptime_fail(vm, pos, "E0811", "comptime condition requires a bool")
+    }
+    return value.bits != 0
+}
+
+fn comptime_local(frame: ComptimeFrame, name: String) -> i64 {
+    let mut i: i64 = read_state_cell(frame.count)
+    while i > 0 {
+        i -= 1
+        if str_eq(svec_get(frame.names, i), name) { return i }
+    }
+    return -1
+}
+
+fn comptime_store(slot: i64, value: ComptimeValue) {
+    ivec_set(slot, 0, value.ty)
+    ivec_set(slot, 1, value.bits)
+    ivec_set(slot, 2, value.result)
+    svec_set(ivec_get(slot, 3), 0, value.text)
+}
+
+fn comptime_load(slot: i64) -> ComptimeValue {
+    return ComptimeValue { ty: ivec_get(slot, 0), bits: ivec_get(slot, 1), result: ivec_get(slot, 2),
+        text: svec_get(ivec_get(slot, 3), 0) }
+}
+
+fn comptime_slot() -> i64 {
+    let slot: i64 = ivec_new()
+    let text: i64 = svec_new()
+    let _type: i64 = ivec_push(slot, 3)
+    let _bits: i64 = ivec_push(slot, 0)
+    let _result: i64 = ivec_push(slot, 0)
+    let _string: i64 = svec_push(text, "")
+    let _text: i64 = ivec_push(slot, text)
+    return slot
+}
+
+fn comptime_bind(frame: ComptimeFrame, name: String, value: ComptimeValue, mutable: bool) {
+    let i: i64 = read_state_cell(frame.count)
+    let mut slot: i64 = ivec_get(frame.values, i)
+    if i == ivec_len(frame.values) {
+        slot = comptime_slot()
+        let _mut: i64 = ivec_push(slot, 0)
+        let _slot: i64 = ivec_push(frame.values, slot)
+        let _name: i64 = svec_push(frame.names, name)
+    } else {
+        svec_set(frame.names, i, name)
+    }
+    let mut mode: i64 = 0
+    if mutable { mode = 1 }
+    ivec_set(slot, 4, mode)
+    comptime_store(slot, value)
+    write_state_cell(frame.count, i + 1)
+}
+
+fn comptime_number(vm: ComptimeVM, pos: i64, negative: bool) -> ComptimeValue {
+    let word: String = token_text(vm.st, pos)
+    let mut base: u64 = 10
+    let mut i: i64 = 0
+    if str_at(word, 0) == 48 {
+        base = integer_base(str_at(word, 1)) as u64
+        if base != 10 { i = 2 }
+    }
+    let mut limit: u64 = 9223372036854775807
+    if negative { limit += 1 }
+    let mut amount: u64 = 0
+    while i < str_len(word) {
+        let digit: i64 = digit_value(str_at(word, i))
+        if digit < 0 || (digit as u64) >= base {
+            comptime_fail(vm, pos, "E0813", "invalid comptime integer literal")
+            return comptime_void()
+        }
+        if amount > (limit - (digit as u64)) / base {
+            comptime_fail(vm, pos, "E0813", "comptime integer literal overflow")
+            return comptime_void()
+        }
+        amount = amount * base + (digit as u64)
+        i += 1
+    }
+    if negative && amount == 9223372036854775808 {
+        return comptime_value(0, -9223372036854775808, "")
+    }
+    let mut value: i64 = amount as i64
+    if negative { value = -value }
+    return comptime_value(0, value, "")
+}
+
+fn comptime_integer(vm: ComptimeVM, pos: i64, op: i64, a: i64, b: i64) -> ComptimeValue {
+    let minimum: i64 = -9223372036854775808
+    let maximum: i64 = 9223372036854775807
+    if op == 60 { return comptime_bool(a < b) }
+    if op == 62 { return comptime_bool(a > b) }
+    if op == 13 { return comptime_bool(a <= b) }
+    if op == 14 { return comptime_bool(a >= b) }
+    if op == 43 {
+        let mut safe: bool = true
+        if b > 0 { safe = a <= maximum - b }
+        if b < 0 { safe = a >= minimum - b }
+        if safe { return comptime_value(0, a + b, "") }
+    } else if op == 45 {
+        let mut safe: bool = true
+        if b > 0 { safe = a >= minimum + b }
+        if b < 0 { safe = a <= maximum + b }
+        if safe { return comptime_value(0, a - b, "") }
+    } else if op == 42 {
+        if a == 0 || b == 0 { return comptime_value(0, 0, "") }
+        let mut safe: bool = false
+        if a > 0 && b > 0 { safe = a <= maximum / b }
+        if a > 0 && b < 0 { safe = b >= minimum / a }
+        if a < 0 && b > 0 { safe = a >= minimum / b }
+        if a < 0 && b < 0 { safe = a >= maximum / b }
+        if safe { return comptime_value(0, a * b, "") }
+    } else if op == 47 || op == 37 {
+        if b == 0 {
+            comptime_fail(vm, pos, "E0813", "comptime division by zero")
+            return comptime_void()
+        }
+        if a != minimum || b != -1 {
+            if op == 47 { return comptime_value(0, a / b, "") }
+            return comptime_value(0, a % b, "")
+        }
+    } else {
+        return comptime_not_allowed(vm, pos, "apply this integer operator")
+    }
+    comptime_fail(vm, pos, "E0813", "comptime signed arithmetic overflow")
+    return comptime_void()
+}
+
+fn comptime_binary(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right: ComptimeValue) -> ComptimeValue {
+    if left.result == 2 { return left }
+    if right.result == 2 { return right }
+    if op == 11 || op == 12 {
+        let equal: bool = left.ty == right.ty && left.bits == right.bits && str_eq(left.text, right.text)
+        return comptime_bool(equal == (op == 11))
+    }
+    if op == 15 || op == 16 {
+        return comptime_bool(comptime_truth(vm, pos, right))
+    }
+    if op == 17 && left.ty == 1 && right.ty == 1 {
+        if str_len(left.text) + str_len(right.text) > 16777216 {
+            comptime_fail(vm, pos, "E0813", "comptime string size exceeded")
+            return comptime_void()
+        }
+        return comptime_value(1, 0, left.text ++ right.text)
+    }
+    if is_integer_type(left.ty) && is_integer_type(right.ty) {
+        return comptime_integer(vm, pos, op, left.bits, right.bits)
+    }
+    return comptime_not_allowed(vm, pos, "apply this operator to the operands")
+}
+
+fn comptime_constant_named(st: CompilerState, name: String) -> i64 {
+    let mut i: i64 = 0
+    while i < ivec_len(st.comptime_constants) {
+        let constant: i64 = ivec_get(st.comptime_constants, i)
+        if str_eq(token_text(st, ivec_get(constant, 0)), name) { return constant }
+        i += 1
+    }
+    return 0
+}
+
+fn comptime_expression_end(st: CompilerState, comma: bool) -> i64 {
+    let start: i64 = cur_pos(st)
+    let mut depth: i64 = 0
+    while peek_kind(st) != 0 {
+        let kind: i64 = peek_kind(st)
+        if depth == 0 {
+            if kind == 125 || kind == 59 || (comma && kind == 44) { break }
+            if cur_pos(st) > start && token_line(st, cur_pos(st)) != token_line(st, cur_pos(st) - 1) && !at_kw(st, "else") {
+                break
+            }
+        }
+        if kind == 40 || kind == 91 || kind == 123 || kind == 24 { depth += 1 }
+        if kind == 41 || kind == 93 || kind == 125 || kind == 28 { depth -= 1 }
+        advance(st)
+    }
+    return cur_pos(st)
+}
+
+fn collect_comptime_constant(st: CompilerState, flags: i64) -> bool {
+    let pos: i64 = cur_pos(st)
+    if !expect_kind(st, 1, "a constant name") { return false }
+    let mut ty: i64 = -1
+    if consume_kind(st, 58) { ty = parse_type(st) }
+    if aggregate_kind(st, ty) == 11 {
+        set_pos(st, pos)
+        return collect_context_key(st, flags)
+    }
+    if !expect_kind(st, 61, "`=` before the constant initializer") { return false }
+    let first: i64 = cur_pos(st)
+    let end: i64 = comptime_expression_end(st, false)
+    let name: String = token_text(st, pos)
+    if first == end {
+        report_error_at(st, pos, "E0101", "empty constant initializer")
+        return false
+    }
+    if comptime_constant_named(st, name) != 0 {
+        report_error_at(st, pos, "E0200", "duplicate constant `" ++ name ++ "`")
+        return false
+    }
+    let entry: i64 = ivec_new()
+    let _pos: i64 = ivec_push(entry, pos)
+    let _init: i64 = ivec_push(entry, first)
+    let _end: i64 = ivec_push(entry, end)
+    let _type: i64 = ivec_push(entry, ty)
+    let _state: i64 = ivec_push(entry, 0)
+    let _value: i64 = ivec_push(entry, comptime_slot())
+    let _flags: i64 = ivec_push(entry, flags)
+    let _entry: i64 = ivec_push(st.comptime_constants, entry)
+    return true
+}
+
+fn comptime_constant(vm: ComptimeVM, entry: i64, pos: i64, depth: i64) -> ComptimeValue {
+    if !comptime_step(vm, pos, depth) { return comptime_void() }
+    let state: i64 = ivec_get(entry, 4)
+    if state == 2 { return comptime_load(ivec_get(entry, 5)) }
+    if state == 1 {
+        comptime_fail(vm, pos, "E0810", "comptime constant dependency cycle")
+        return comptime_void()
+    }
+    if state == 3 {
+        write_state_cell(vm.failed, 1)
+        return comptime_void()
+    }
+    let st: CompilerState = vm.st
+    let saved: i64 = cur_pos(st)
+    let start: i64 = ivec_get(entry, 1)
+    set_pos(st, start)
+    ivec_set(entry, 4, 1)
+    let mut value: ComptimeValue = comptime_expression(vm, comptime_frame(), 1, true, depth + 1)
+    let ty: i64 = ivec_get(entry, 3)
+    value = comptime_coerce(vm, pos, ty, comptime_result(vm, pos, value))
+    if cur_pos(st) != ivec_get(entry, 2) {
+        let _bad: ComptimeValue = comptime_not_allowed(vm, cur_pos(st), "evaluate the rest of this initializer")
+    }
+    set_pos(st, saved)
+    if read_state_cell(vm.failed) == 0 {
+        comptime_store(ivec_get(entry, 5), value)
+        ivec_set(entry, 4, 2)
+    } else {
+        ivec_set(entry, 4, 3)
+    }
+    return value
+}
+
+fn comptime_coerce(vm: ComptimeVM, pos: i64, ty: i64, value: ComptimeValue) -> ComptimeValue {
+    if ty < 0 || ty == value.ty { return value }
+    if is_integer_type(ty) && is_integer_type(value.ty) && value.result == 0 {
+        let number: i64 = value.bits
+        let negative: bool = number < 0
+        let mut magnitude: u64 = number as u64
+        if negative { magnitude = (-(number + 1)) as u64 + 1 }
+        if (negative && is_unsigned_type(ty)) || magnitude > integer_magnitude_limit(ty, negative) {
+            comptime_fail(vm, pos, "E0813", "comptime value exceeds " ++ type_name(vm.st, ty))
+            return comptime_void()
+        }
+        return comptime_value(ty, number, "")
+    }
+    return comptime_not_allowed(vm, pos, "convert value to " ++ type_name(vm.st, ty))
+}
+
+fn comptime_result(vm: ComptimeVM, pos: i64, value: ComptimeValue) -> ComptimeValue {
+    if value.result == 2 {
+        let mut detail: String = i64_text(value.bits)
+        if value.ty == 1 || !str_eq(value.text, "") { detail = value.text }
+        if value.ty == 2 && value.bits == 0 { detail = "false" }
+        if value.ty == 2 && value.bits != 0 { detail = "true" }
+        if value.ty == 3 { detail = "void" }
+        comptime_fail(vm, pos, "E0814", "comptime returned Err: " ++ detail)
+        return comptime_void()
+    }
+    return comptime_value(value.ty, value.bits, value.text)
+}
+
+fn comptime_call(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, name: String, enabled: bool, depth: i64) -> ComptimeValue {
+    let st: CompilerState = vm.st
+    let wrap: bool = str_eq(name, "Ok") || str_eq(name, "Err")
+    let arguments: ComptimeFrame = comptime_frame()
+    let mut count: i64 = 0
+    while peek_kind(st) != 41 && peek_kind(st) != 0 {
+        let first: i64 = cur_pos(st)
+        let arg: ComptimeValue = comptime_expression(vm, frame, 1, enabled, depth + 1)
+        if cur_pos(st) == first { break }
+        if enabled { comptime_bind(arguments, "", arg, false) }
+        count += 1
+        if !consume_kind(st, 44) { break }
+    }
+    let _close: bool = expect_kind(st, 41, "`)` after comptime arguments")
+    if !enabled || read_state_cell(vm.failed) != 0 { return comptime_void() }
+    if wrap {
+        let mut value: ComptimeValue = comptime_void()
+        if count == 1 { value = comptime_load(ivec_get(arguments.values, 0)) }
+        if count > 1 { return comptime_not_allowed(vm, pos, "construct a result with multiple payloads") }
+        let mut tag: i64 = 1
+        if str_eq(name, "Err") { tag = 2 }
+        return ComptimeValue { ty: value.ty, bits: value.bits, text: value.text, result: tag }
+    }
+    let id: i64 = lookup_fn(st, name)
+    if id < 0 || !has_decl_flag(ivec_get(st.fn_flags, id), 1024) {
+        return comptime_not_allowed(vm, pos, "call `" ++ name ++ "`")
+    }
+    let signature: i64 = ivec_get(st.comptime_signatures, id)
+    let first: i64 = ivec_get(signature, 7)
+    let types: i64 = fn_param_types(st, id)
+    if signature == 0 || first < 0 || count != ivec_len(types) {
+        return comptime_not_allowed(vm, pos, "call `" ++ name ++ "` with these arguments")
+    }
+    let decl: i64 = ivec_get(st.fn_positions, id)
+    check_decl_access(st, pos, decl, ivec_get(st.fn_flags, id), "function", "call")
+    let callee: ComptimeFrame = comptime_frame()
+    let mut i: i64 = 0
+    while i < count {
+        let token: i64 = ivec_get(ivec_get(signature, 1), i)
+        let argument: ComptimeValue = comptime_load(ivec_get(arguments.values, i))
+        let coerced: ComptimeValue = comptime_coerce(vm, pos, ivec_get(types, i), argument)
+        comptime_bind(callee, token_text(st, token), coerced, ivec_get(ivec_get(signature, 2), i) != 0)
+        i += 1
+    }
+    let saved: i64 = cur_pos(st)
+    set_pos(st, first)
+    let result: ComptimeValue = comptime_block(vm, callee, true, depth + 1)
+    set_pos(st, saved)
+    return result
+}
+
+fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: i64) -> ComptimeValue {
+    let st: CompilerState = vm.st
+    let pos: i64 = cur_pos(st)
+    if enabled && !comptime_step(vm, pos, depth) { return comptime_void() }
+    if consume_kw(st, "comptime") {
+        // An inner explicit evaluation shares the budget of its outer VM.
+        return comptime_expression(vm, frame, 1, enabled, depth + 1)
+    }
+    if at_kw(st, "if") {
+        advance(st)
+        let predicate: ComptimeValue = comptime_expression(vm, frame, 1, enabled, depth + 1)
+        let mut choose: bool = false
+        if enabled { choose = comptime_truth(vm, pos, predicate) }
+        let yes: ComptimeValue = comptime_block(vm, frame, choose, depth + 1)
+        let mut no: ComptimeValue = comptime_void()
+        if consume_kw(st, "else") {
+            if at_kw(st, "if") {
+                no = comptime_primary(vm, frame, enabled && !choose, depth + 1)
+            } else {
+                no = comptime_block(vm, frame, enabled && !choose, depth + 1)
+            }
+        }
+        if choose { return yes }
+        return no
+    }
+    if peek_kind(st) == 123 { return comptime_block(vm, frame, enabled, depth + 1) }
+    if consume_kind(st, 40) {
+        let value: ComptimeValue = comptime_expression(vm, frame, 1, enabled, depth + 1)
+        let _close: bool = expect_kind(st, 41, "`)` in comptime expression")
+        return value
+    }
+    let kind: i64 = peek_kind(st)
+    if kind == 45 || kind == 33 {
+        advance(st)
+        if kind == 45 && peek_kind(st) == 2 {
+            let number: i64 = cur_pos(st)
+            advance(st)
+            if enabled { return comptime_number(vm, number, true) }
+            return comptime_void()
+        }
+        let value: ComptimeValue = comptime_primary(vm, frame, enabled, depth + 1)
+        if !enabled { return comptime_void() }
+        if kind == 33 { return comptime_bool(!comptime_truth(vm, pos, value)) }
+        return comptime_integer(vm, pos, 45, 0, value.bits)
+    }
+    if kind == 2 || kind == 3 || kind == 5 || kind == 4 {
+        let text: String = peek_text(st)
+        advance(st)
+        if !enabled { return comptime_void() }
+        if kind == 2 { return comptime_number(vm, pos, false) }
+        if kind == 3 { return comptime_value(1, 0, template_text(text)) }
+        if kind == 5 { return comptime_value(16, annotation_small_integer(st, pos), "") }
+        return comptime_value(4, 0, text)
+    }
+    if consume_kind(st, 46) {
+        let variant: String = peek_text(st)
+        let _identity: bool = expect_kind(st, 1, "a comptime enum variant")
+        return comptime_value(-1, 0, "." ++ variant)
+    }
+    if consume_kw(st, "try") {
+        let value: ComptimeValue = comptime_primary(vm, frame, enabled, depth + 1)
+        if enabled && value.result == 2 { write_state_cell(frame.transfer, 1) }
+        if value.result == 1 { return comptime_value(value.ty, value.bits, value.text) }
+        return value
+    }
+    if kind == 1 {
+        let first: String = peek_text(st)
+        advance(st)
+        if str_eq(first, "true") || str_eq(first, "false") {
+            return comptime_bool(str_eq(first, "true"))
+        }
+        if str_eq(first, "void") { return comptime_void() }
+        let mut name: String = first
+        if consume_kind(st, 46) {
+            let member: String = peek_text(st)
+            let _member: bool = expect_kind(st, 1, "a static comptime member")
+            let owner: i64 = lookup_aggregate(st, first)
+            if peek_kind(st) != 40 && aggregate_kind(st, owner) == 3 && lookup_member(st, owner, member) >= 0 {
+                return comptime_value(owner, lookup_member(st, owner, member), first ++ "." ++ member)
+            }
+            name = method_name(st, owner, member)
+        }
+        if consume_kind(st, 40) { return comptime_call(vm, frame, pos, name, enabled, depth) }
+        if !enabled { return comptime_void() }
+        let local: i64 = comptime_local(frame, name)
+        if local >= 0 { return comptime_load(ivec_get(frame.values, local)) }
+        let constant: i64 = comptime_constant_named(st, name)
+        if constant != 0 {
+            check_decl_access(st, pos, ivec_get(constant, 0), ivec_get(constant, 6), "constant", "read")
+            return comptime_constant(vm, constant, pos, depth+1)
+        }
+        return comptime_not_allowed(vm, pos, "read `" ++ first ++ "`")
+    }
+    if enabled { return comptime_not_allowed(vm, pos, "evaluate this expression") }
+    return comptime_void()
+}
+
+fn comptime_expression(vm: ComptimeVM, frame: ComptimeFrame, precedence: i64, enabled: bool, depth: i64) -> ComptimeValue {
+    let st: CompilerState = vm.st
+    let mut left: ComptimeValue = comptime_primary(vm, frame, enabled, depth)
+    while read_state_cell(vm.failed) == 0 {
+        let pos: i64 = cur_pos(st)
+        if consume_kind(st, 91) {
+            let index: ComptimeValue = comptime_expression(vm, frame, 1, enabled, depth + 1)
+            let _close: bool = expect_kind(st, 93, "`]` after comptime index")
+            if enabled {
+                if left.ty != 1 || !is_integer_type(index.ty) {
+                    return comptime_not_allowed(vm, pos, "index this value")
+                }
+                if index.bits < 0 || index.bits >= str_len(left.text) {
+                    comptime_fail(vm, pos, "E0813", "comptime string index out of bounds")
+                    return comptime_void()
+                }
+                left = comptime_value(9, str_at(left.text, index.bits), "")
+            }
+            continue
+        }
+        if consume_kw(st, "as") {
+            let ty: i64 = scalar_type(peek_text(st))
+            let _type: bool = expect_kind(st, 1, "a scalar comptime cast type")
+            if enabled { left = comptime_coerce(vm, pos, ty, left) }
+            continue
+        }
+        let op: i64 = peek_kind(st)
+        let next: i64 = binary_precedence(op)
+        if next < precedence || token_line(st, pos) != token_line(st, pos - 1) { break }
+        advance(st)
+        let mut evaluate_right: bool = enabled
+        if enabled && (op == 15 || op == 16) {
+            let condition: bool = comptime_truth(vm, pos, left)
+            evaluate_right = condition == (op == 15)
+        }
+        let right: ComptimeValue = comptime_expression(vm, frame, next + 1, evaluate_right, depth + 1)
+        if evaluate_right { left = comptime_binary(vm, pos, op, left, right) }
+    }
+    return left
+}
+
+fn comptime_loop(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, depth: i64) -> ComptimeValue {
+    let st: CompilerState = vm.st
+    let condition: i64 = cur_pos(st)
+    while comptime_step(vm, pos, depth) {
+        set_pos(st, condition)
+        let predicate: ComptimeValue = comptime_expression(vm, frame, 1, true, depth + 1)
+        let run: bool = comptime_truth(vm, pos, predicate)
+        let value: ComptimeValue = comptime_block(vm, frame, run, depth + 1)
+        let transfer: i64 = read_state_cell(frame.transfer)
+        if transfer == 1 { return value }
+        write_state_cell(frame.transfer, 0)
+        if !run || transfer == 2 { break }
+    }
+    return comptime_void()
+}
+
+fn comptime_statement(vm: ComptimeVM, frame: ComptimeFrame, depth: i64) -> ComptimeValue {
+    let st: CompilerState = vm.st
+    let pos: i64 = cur_pos(st)
+    if !comptime_step(vm, pos, depth) { return comptime_void() }
+    if consume_kw(st, "return") {
+        let mut result: ComptimeValue = comptime_void()
+        if token_line(st, cur_pos(st)) == token_line(st, pos) && peek_kind(st) != 125 && peek_kind(st) != 59 {
+            result = comptime_expression(vm, frame, 1, true, depth + 1)
+        }
+        write_state_cell(frame.transfer, 1)
+        return result
+    }
+    if consume_kw(st, "break") || consume_kw(st, "continue") {
+        let mut transfer: i64 = 2
+        if str_eq(token_text(st, pos), "continue") { transfer = 3 }
+        write_state_cell(frame.transfer, transfer)
+        return comptime_void()
+    }
+    if consume_kw(st, "while") { return comptime_loop(vm, frame, pos, depth) }
+    if consume_kw(st, "let") {
+        let writable: bool = consume_kw(st, "mut")
+        let name: String = peek_text(st)
+        let _name: bool = expect_kind(st, 1, "a comptime variable name")
+        let mut ty: i64 = -1
+        if consume_kind(st, 58) {
+            ty = scalar_type(peek_text(st))
+            let _type: bool = expect_kind(st, 1, "a comptime variable type")
+        }
+        let _eq: bool = expect_kind(st, 61, "`=` in comptime variable declaration")
+        let value: ComptimeValue = comptime_expression(vm, frame, 1, true, depth + 1)
+        comptime_bind(frame, name, comptime_coerce(vm, pos, ty, value), writable)
+        return comptime_void()
+    }
+    let op: i64 = peek_kind_at(st, 1)
+    if peek_kind(st) == 1 && (op == 61 || op == 18 || op == 19) {
+        let index: i64 = comptime_local(frame, peek_text(st))
+        let slot: i64 = ivec_get(frame.values, index)
+        if index < 0 || ivec_get(slot, 4) == 0 {
+            return comptime_not_allowed(vm, pos, "assign to a non-mutable local")
+        }
+        advance(st)
+        advance(st)
+        let mut value: ComptimeValue = comptime_expression(vm, frame, 1, true, depth + 1)
+        let previous: ComptimeValue = comptime_load(slot)
+        if op != 61 {
+            let mut operation: i64 = 43
+            if op == 19 { operation = 45 }
+            value = comptime_binary(vm, pos, operation, previous, value)
+        }
+        comptime_store(slot, comptime_coerce(vm, pos, previous.ty, value))
+        return comptime_void()
+    }
+    return comptime_expression(vm, frame, 1, true, depth + 1)
+}
+
+fn comptime_block(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: i64) -> ComptimeValue {
+    let st: CompilerState = vm.st
+    let first: i64 = cur_pos(st)
+    if !enabled || read_state_cell(vm.failed) != 0 {
+        let _skip: bool = skip_braced_body(st)
+        return comptime_void()
+    }
+    if !expect_kind(st, 123, "`{` in comptime block") { return comptime_void() }
+    let base: i64 = read_state_cell(frame.count)
+    let mut result: ComptimeValue = comptime_void()
+    while peek_kind(st) != 125 && peek_kind(st) != 0 {
+        if consume_kind(st, 59) { continue }
+        let begin: i64 = cur_pos(st)
+        result = comptime_statement(vm, frame, depth)
+        if cur_pos(st) == begin || read_state_cell(frame.transfer) != 0 || read_state_cell(vm.failed) != 0 {
+            set_pos(st, first)
+            let _skip: bool = skip_braced_body(st)
+            write_state_cell(frame.count, base)
+            return result
+        }
+    }
+    let _close: bool = expect_kind(st, 125, "`}` after comptime block")
+    write_state_cell(frame.count, base)
+    return result
+}
+
+fn comptime_kir(st: CompilerState, pos: i64, value: ComptimeValue, expected: i64) -> String {
+    let vm: ComptimeVM = comptime_vm(st)
+    let typed: ComptimeValue = comptime_coerce(vm, pos, expected, value)
+    set_last_ty(st, typed.ty)
+    if typed.ty == 1 { return kir_string(typed.text) }
+    if typed.ty == 2 { return "(bool " ++ i64_text(typed.bits) ++ ")" }
+    if is_integer_type(typed.ty) || typed.ty == 16 {
+        let mut digits: String = i64_text(typed.bits)
+        if is_unsigned_type(typed.ty) { digits = unsigned_text(typed.bits as u64) }
+        return "(scalar " ++ ty_to_kir(st, typed.ty) ++ " " ++ digits ++ ")"
+    }
+    if is_float_type(typed.ty) {
+        return "(scalar " ++ ty_to_kir(st, typed.ty) ++ " " ++ typed.text ++ ")"
+    }
+    if aggregate_kind(st, typed.ty) == 3 {
+        return "(enum " ++ aggregate_name(st, typed.ty) ++ " " ++ svec_get(member_names(st, typed.ty), typed.bits) ++ " " ++ i64_text(typed.bits) ++ ")"
+    }
+    return "(void)"
+}
+
+fn parse_comptime(st: CompilerState, pos: i64) -> String {
+    let vm: ComptimeVM = comptime_vm(st)
+    let raw: ComptimeValue = comptime_expression(vm, comptime_frame(), 1, true, 0)
+    let value: ComptimeValue = comptime_result(vm, pos, raw)
+    if read_state_cell(vm.failed) != 0 {
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    return comptime_kir(st, pos, value, read_state_cell(st.expected_expr_ty))
+}
+
+fn fold_comptime_constants(st: CompilerState) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.comptime_constants) {
+        let entry: i64 = ivec_get(st.comptime_constants, i)
+        let _value: ComptimeValue = comptime_constant(comptime_vm(st), entry, ivec_get(entry, 0), 0)
+        i += 1
+    }
+}
