@@ -1,0 +1,437 @@
+//! Typed command-line parsing over caller-supplied arguments.
+
+package std.cli
+
+import std.json
+
+pub enum CliKind {
+    Flag,
+    Text,
+    Int,
+}
+
+pub struct CliOption {
+    pub long: String,
+    pub short: String,
+    pub kind: CliKind,
+    pub repeated: bool,
+    pub help: String,
+}
+
+pub enum CliSchemaErr {
+    InvalidLong(String),
+    InvalidShort(String),
+    DuplicateLong(String),
+    DuplicateShort(String),
+}
+
+pub enum CliErr {
+    UnknownFlag,
+    MissingValue,
+    InvalidInt,
+    UnexpectedValue,
+    DuplicateOption,
+}
+
+pub struct CliError {
+    pub kind: CliErr,
+    pub index: i64,
+    pub arg: String,
+    pub expected: Option[CliKind],
+}
+
+pub enum CliValue {
+    Flag,
+    Text(String),
+    Int(i64),
+}
+
+pub enum CliOutcome {
+    Parsed(CliMatches),
+    Help,
+}
+
+// Store additions in reverse order so constructing inputs is constant time.
+struct CliNode[T] {
+    item: T,
+    next: Option[ref CliNode[T]],
+}
+
+@pure
+fn cli_prepend[T](item: T, next: Option[ref CliNode[T]]) -> Option[ref CliNode[T]] {
+    return Some(new CliNode[T] { item: item, next: next })
+}
+
+@pure
+fn cli_reverse[T](mut cursor: Option[ref CliNode[T]]) -> Option[ref CliNode[T]] {
+    let mut head: Option[ref CliNode[T]] = None
+    while true {
+        match cursor {
+            Some(node) => {
+                head = cli_prepend[T](node.item, head)
+                cursor = node.next
+            },
+            None => { return head },
+        }
+    }
+    return head
+}
+
+pub struct CliArgs {
+    args: Option[ref CliNode[String]],
+}
+
+impl CliArgs {
+    @pure @no_alloc
+    pub fn create() -> CliArgs {
+        return CliArgs { args: None }
+    }
+
+    @pure
+    pub fn push(self, arg: String) -> CliArgs {
+        return CliArgs { args: cli_prepend[String](arg, self.args) }
+    }
+}
+
+pub struct CliSchema {
+    program: String,
+    description: String,
+    options: Option[ref CliNode[CliOption]],
+}
+
+impl CliSchema {
+    @pure @no_alloc
+    pub fn create(program: String, description: String) -> CliSchema {
+        return CliSchema { program: program, description: description, options: None }
+    }
+
+    // Names are given without their dashes. An empty short name omits the alias.
+    // The parser reserves --help and -h.
+    pub fn add(self, spec: CliOption) -> Result[CliSchema, CliSchemaErr] {
+        if spec.long == "help" || !valid_long_name(spec.long) {
+            return Err(CliSchemaErr.InvalidLong(spec.long))
+        }
+        if spec.short == "h" || !valid_short_name(spec.short) {
+            return Err(CliSchemaErr.InvalidShort(spec.short))
+        }
+        if self.has_name(spec.long, true) {
+            return Err(CliSchemaErr.DuplicateLong(spec.long))
+        }
+        if spec.short != "" && self.has_name(spec.short, false) {
+            return Err(CliSchemaErr.DuplicateShort(spec.short))
+        }
+        return Ok(CliSchema {
+            program: self.program,
+            description: self.description,
+            options: cli_prepend[CliOption](spec, self.options),
+        })
+    }
+
+    @pure @no_alloc
+    fn has_name(self, name: String, long: bool) -> bool {
+        return match self.find(name, long) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    @pure @no_alloc
+    fn find(self, name: String, long: bool) -> Option[CliOption] {
+        let mut cursor = self.options
+        while true {
+            match cursor {
+                Some(node) => {
+                    let spec = node.item
+                    if (long && spec.long == name) || (!long && spec.short != "" && spec.short == name) {
+                        return Some(spec)
+                    }
+                    cursor = node.next
+                },
+                None => { return None },
+            }
+        }
+        return None
+    }
+}
+
+@pure @no_alloc
+fn cli_digit(ch: i64) -> bool {
+    return ch >= 48 && ch <= 57
+}
+
+@pure @no_alloc
+fn cli_letter(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+}
+
+fn valid_long_name(name: String) -> bool {
+    let len = unsafe { keel_str_byte_len(name) }
+    if len == 0 || !cli_letter(unsafe { keel_str_byte_at(name, 0) }) {
+        return false
+    }
+    let mut i = 1
+    while i < len {
+        let ch = unsafe { keel_str_byte_at(name, i) }
+        if !cli_letter(ch) && !cli_digit(ch) && ch != 45 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn valid_short_name(name: String) -> bool {
+    let len = unsafe { keel_str_byte_len(name) }
+    if len == 0 {
+        return true
+    }
+    let ch = unsafe { keel_str_byte_at(name, 0) }
+    return len == 1 && (cli_letter(ch) || cli_digit(ch))
+}
+
+struct CliEntry {
+    // An empty name identifies a positional argument.
+    name: String,
+    value: CliValue,
+}
+
+pub struct CliMatches {
+    entries: Option[ref CliNode[CliEntry]],
+    positionals: i64,
+}
+
+impl CliMatches {
+    @pure @no_alloc
+    pub fn option(self, long: String) -> Option[CliValue] {
+        return self.option_at(long, 0)
+    }
+
+    @pure @no_alloc
+    pub fn option_at(self, long: String, index: i64) -> Option[CliValue] {
+        if long == "" {
+            return None
+        }
+        return cli_value_at(self.entries, long, index)
+    }
+
+    @pure @no_alloc
+    pub fn positional_count(self) -> i64 {
+        return self.positionals
+    }
+
+    @pure @no_alloc
+    pub fn positional_at(self, index: i64) -> Option[String] {
+        return match cli_value_at(self.entries, "", index) {
+            Some(value) => match value {
+                CliValue.Text(text) => Some(text),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+}
+
+@pure @no_alloc
+fn cli_value_at(mut cursor: Option[ref CliNode[CliEntry]], name: String, mut index: i64) -> Option[CliValue] {
+    if index < 0 {
+        return None
+    }
+    while true {
+        match cursor {
+            Some(node) => {
+                if node.item.name == name {
+                    if index == 0 {
+                        return Some(node.item.value)
+                    }
+                    index -= 1
+                }
+                cursor = node.next
+            },
+            None => { return None },
+        }
+    }
+    return None
+}
+
+struct CliToken {
+    name: String,
+    long: bool,
+    attached: Option[String],
+}
+
+fn split_option(arg: String) -> CliToken {
+    let len = unsafe { keel_str_byte_len(arg) }
+    if unsafe { keel_str_byte_at(arg, 1) } != 45 {
+        return CliToken { name: unsafe { keel_str_slice_cstr(arg, 1, len) }, long: false, attached: None }
+    }
+    let mut i = 2
+    while i < len {
+        if unsafe { keel_str_byte_at(arg, i) } == 61 {
+            let name = unsafe { keel_str_slice_cstr(arg, 2, i) }
+            let value = unsafe { keel_str_slice_cstr(arg, i + 1, len) }
+            return CliToken { name: name, long: true, attached: Some(value) }
+        }
+        i += 1
+    }
+    return CliToken { name: unsafe { keel_str_slice_cstr(arg, 2, len) }, long: true, attached: None }
+}
+
+fn looks_like_option(arg: String) -> bool {
+    return arg != "-" && unsafe { keel_str_byte_at(arg, 0) } == 45
+}
+
+// Accept an option-shaped value only for signed integer literals. A text value
+// that starts with a dash can use the --name=value spelling.
+fn can_take_value(arg: String, kind: CliKind) -> bool {
+    if !looks_like_option(arg) {
+        return true
+    }
+    return kind == CliKind.Int && cli_digit(unsafe { keel_str_byte_at(arg, 1) })
+}
+
+fn parse_int(text: String) -> Option[i64] {
+    let len = unsafe { keel_str_byte_len(text) }
+    let first = unsafe { keel_str_byte_at(text, 0) }
+    let negative = first == 45
+    let mut i = if negative || first == 43 { 1 } else { 0 }
+    if i >= len {
+        return None
+    }
+    // Accumulate negatively to represent the complete signed range.
+    let floor = if negative { -9223372036854775808 } else { -9223372036854775807 }
+    let limit = floor / 10
+    let last_digit = -(floor % 10)
+    let mut value = 0
+    while i < len {
+        let ch = unsafe { keel_str_byte_at(text, i) }
+        if !cli_digit(ch) {
+            return None
+        }
+        let digit = ch - 48
+        if value < limit || (value == limit && digit > last_digit) {
+            return None
+        }
+        value = value * 10 - digit
+        i += 1
+    }
+    return Some(if negative { value } else { -value })
+}
+
+@pure @no_alloc
+fn cli_error(kind: CliErr, index: i64, arg: String, expected: Option[CliKind]) -> CliError {
+    return CliError { kind: kind, index: index, arg: arg, expected: expected }
+}
+
+// args excludes the executable name. Error indices are zero-based in args.
+pub fn parse(args: CliArgs, schema: CliSchema) -> Result[CliOutcome, CliError] {
+    let mut cursor = cli_reverse[String](args.args)
+    let mut entries: Option[ref CliNode[CliEntry]] = None
+    let mut positional_count = 0
+    let mut options_enabled = true
+    let mut index = 0
+
+    while true {
+        let current = match cursor {
+            Some(node) => node,
+            None => { break },
+        }
+        let arg = current.item
+        let arg_index = index
+        cursor = current.next
+        index += 1
+
+        if options_enabled && arg == "--" {
+            options_enabled = false
+            continue
+        }
+        if !options_enabled || !looks_like_option(arg) {
+            let entry = CliEntry { name: "", value: CliValue.Text(arg) }
+            entries = cli_prepend[CliEntry](entry, entries)
+            positional_count += 1
+            continue
+        }
+        if arg == "--help" || arg == "-h" {
+            return Ok(CliOutcome.Help)
+        }
+
+        let token = split_option(arg)
+        let spec = match schema.find(token.name, token.long) {
+            Some(option) => option,
+            None => { return Err(cli_error(CliErr.UnknownFlag, arg_index, arg, None)) },
+        }
+        let expected = Some(spec.kind)
+        if !spec.repeated {
+            match cli_value_at(entries, spec.long, 0) {
+                Some(_) => { return Err(cli_error(CliErr.DuplicateOption, arg_index, arg, expected)) },
+                None => {},
+            }
+        }
+        if spec.kind == CliKind.Flag {
+            match token.attached {
+                Some(_) => { return Err(cli_error(CliErr.UnexpectedValue, arg_index, arg, expected)) },
+                None => {},
+            }
+            let entry = CliEntry { name: spec.long, value: CliValue.Flag }
+            entries = cli_prepend[CliEntry](entry, entries)
+            continue
+        }
+
+        let mut value_index = arg_index
+        let mut value_arg = arg
+        let text = match token.attached {
+            Some(value) => value,
+            None => match cursor {
+                Some(next) => {
+                    if !can_take_value(next.item, spec.kind) {
+                        return Err(cli_error(CliErr.MissingValue, arg_index, arg, expected))
+                    }
+                    value_index = index
+                    value_arg = next.item
+                    cursor = next.next
+                    index += 1
+                    next.item
+                },
+                None => { return Err(cli_error(CliErr.MissingValue, arg_index, arg, expected)) },
+            },
+        }
+        let value = if spec.kind == CliKind.Int {
+            match parse_int(text) {
+                Some(number) => CliValue.Int(number),
+                None => { return Err(cli_error(CliErr.InvalidInt, value_index, value_arg, expected)) },
+            }
+        } else {
+            CliValue.Text(text)
+        }
+        let entry = CliEntry { name: spec.long, value: value }
+        entries = cli_prepend[CliEntry](entry, entries)
+    }
+
+    let matches = CliMatches { entries: cli_reverse[CliEntry](entries), positionals: positional_count }
+    return Ok(CliOutcome.Parsed(matches))
+}
+
+@pure
+pub fn render_help(schema: CliSchema) -> String {
+    let mut lines = "  -h, --help\tShow this help\n"
+    let mut cursor = schema.options
+    while true {
+        match cursor {
+            Some(node) => {
+                let spec = node.item
+                let short = if spec.short == "" { "" } else { "-" ++ spec.short ++ ", " }
+                let value = match spec.kind {
+                    CliKind.Flag => "",
+                    CliKind.Text => " <text>",
+                    CliKind.Int => " <int>",
+                }
+                let repeated = if spec.repeated { " (repeatable)" } else { "" }
+                lines = "  " ++ short ++ "--" ++ spec.long ++ value ++ repeated ++ "\t" ++ spec.help ++ "\n" ++ lines
+                cursor = node.next
+            },
+            None => { break },
+        }
+    }
+    let usage = "Usage: " ++ schema.program ++ " [options] [--] [args...]\n"
+    let description = if schema.description == "" { "" } else { "\n" ++ schema.description ++ "\n" }
+    return usage ++ description ++ "\nOptions:\n" ++ lines
+}
