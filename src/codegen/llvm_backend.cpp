@@ -2295,10 +2295,12 @@ private:
         if (name == "i16") return tp_.i16_type();
         if (name == "i32") return tp_.i32_type();
         if (name == "i64") return tp_.i64_type();
+        if (name == "i128") return tp_.i128_type();
         if (name == "u8") return tp_.u8_type();
         if (name == "u16") return tp_.u16_type();
         if (name == "u32") return tp_.u32_type();
         if (name == "u64") return tp_.u64_type();
+        if (name == "u128") return tp_.u128_type();
         if (name == "isize") return tp_.isize_type();
         if (name == "usize") return tp_.usize_type();
         if (name == "f32") return tp_.f32_type();
@@ -2819,9 +2821,10 @@ private:
             return expr(type, ir::IrFloatLit{literal});
         }
 
-        const auto width = tp_.int_bit_width(type);
+        // KIR integer literals carry the same 64-bit magnitude as source literals.
+        const auto width = std::min(64u, tp_.int_bit_width(type));
         const bool is_char = tp_.is_char_type(type);
-        if (!is_char && (width == 0 || width > 64)) line.fail("expected a scalar type");
+        if (!is_char && width == 0) line.fail("expected a scalar type");
 
         std::string_view digits = token;
         const bool negative = digits.front() == '-';
