@@ -106,6 +106,7 @@ add_library(keel_rt STATIC
     src/runtime/rt_keel_dispatch.c
     src/runtime/rt_io.c
     src/runtime/rt_fs.c
+    src/runtime/rt_debug.c
 )
 target_include_directories(keel_rt PUBLIC include)
 set_target_properties(keel_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -128,7 +129,7 @@ if(WIN32)
     endif()
 else()
     find_package(Threads REQUIRED)
-    target_link_libraries(keel_rt PUBLIC Threads::Threads)
+    target_link_libraries(keel_rt PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 endif()
 
 # 1. common: Source, Span, DiagEngine, Arena
@@ -264,6 +265,9 @@ endif()
 
 if(UNIX AND NOT APPLE)
     target_link_options(keel_codegen INTERFACE -Wl,--as-needed)
+    if("dl" IN_LIST CMAKE_DL_LIBS)
+        target_compile_definitions(keel_codegen PRIVATE KEEL_LINK_LIBDL)
+    endif()
 endif()
 add_dependencies(keel_codegen keel_rt)
 keel_enable_warnings(keel_codegen)
@@ -337,3 +341,13 @@ set_tests_properties(keelc_rt_carrier_sched_tests PROPERTIES TIMEOUT 90)
 keel_add_runtime_test(sync)
 keel_add_runtime_test(io_fs)
 keel_add_runtime_test(core_mem)
+keel_add_runtime_test(debug)
+
+add_executable(keelc_tooling_ffi_tests tests/test_tooling_ffi.cpp)
+target_link_libraries(keelc_tooling_ffi_tests PRIVATE keel_driver)
+keel_enable_warnings(keelc_tooling_ffi_tests)
+keel_apply_rpath(keelc_tooling_ffi_tests)
+# The driver uses fixed names for temporary run artifacts.
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tooling-ffi-tests")
+add_test(NAME keelc_tooling_ffi_tests COMMAND keelc_tooling_ffi_tests
+         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tooling-ffi-tests")

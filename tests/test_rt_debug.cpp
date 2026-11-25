@@ -101,12 +101,13 @@ void check_packet(const keel_crash_packet_t& packet, keel_crash_carrier_kind_t c
 
 // Keep the capture's immediate caller recognizable in both symbols and DWARF.
 // The volatile check also prevents a tail call from removing this frame.
+extern "C"
 #if defined(_MSC_VER)
 __declspec(noinline)
 #else
 __attribute__((noinline))
 #endif
-extern "C" void rt_debug_capture_site(keel_crash_packet_t* packet, const char* kind, const char* message) {
+void rt_debug_capture_site(keel_crash_packet_t* packet, const char* kind, const char* message) {
 #if defined(__APPLE__) || defined(__GLIBC__)
     AllocationWatch watch;
 #endif

@@ -2558,6 +2558,9 @@ bool LlvmBackend::link_executable(const std::string& obj_path,
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
     arg_storage.push_back(std::string(KEEL_RT_LIB_PATH));
     if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
+#if defined(KEEL_LINK_LIBDL)
+    arg_storage.push_back("-ldl");
+#endif
     arg_storage.push_back("-lc");
     if (!crtn.empty()) arg_storage.push_back(crtn);
 
