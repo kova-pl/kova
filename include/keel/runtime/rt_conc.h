@@ -15,7 +15,7 @@ extern "C" {
 // Hierarchical CancelState node embedded in TaskScope
 #define KEEL_CANCEL_MAX_CHILDREN 16
 
-typedef struct keel_cancel_state {
+struct keel_cancel_state {
     bool canceled;
     bool shielded;
     int64_t deadline_ns;
@@ -23,7 +23,7 @@ typedef struct keel_cancel_state {
     struct keel_cancel_state* children[KEEL_CANCEL_MAX_CHILDREN];
     size_t child_count;
     keel_wait_queue_t waiters;
-} keel_cancel_state_t;
+};
 
 void keel_cancel_init(keel_cancel_state_t* cs, keel_cancel_state_t* parent, int64_t deadline_ns);
 void keel_cancel_init_shielded(keel_cancel_state_t* cs, int64_t own_deadline_ns);

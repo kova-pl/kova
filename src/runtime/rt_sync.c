@@ -54,125 +54,6 @@ size_t keel_wait_queue_wake_all(keel_wait_queue_t* q) {
     return woken;
 }
 
-void keel_oneshot_i64_init(keel_oneshot_i64_t* ch) { memset(ch, 0, sizeof(*ch)); }
-
-bool keel_oneshot_i64_send(keel_oneshot_i64_t* ch, int64_t val) {
-    if (ch->sent || ch->closed) return false;
-    ch->value = val;
-    ch->sent = true;
-    keel_wait_queue_wake_all(&ch->waiters);
-    return true;
-}
-
-bool keel_oneshot_i64_try_recv(keel_oneshot_i64_t* ch, int64_t* out) {
-    if (!ch->sent) return false;
-    if (out) *out = ch->value;
-    ch->closed = true;
-    return true;
-}
-
-void keel_watch_i64_init(keel_watch_i64_t* ch, int64_t initial) {
-    memset(ch, 0, sizeof(*ch));
-    ch->value = initial;
-    ch->version = 1;
-}
-
-void keel_watch_i64_send(keel_watch_i64_t* ch, int64_t val) {
-    ch->value = val;
-    ch->version++;
-    keel_wait_queue_wake_all(&ch->waiters);
-}
-
-bool keel_watch_i64_changed(const keel_watch_i64_t* ch, uint64_t* last_seen_ver, int64_t* out) {
-    if (!last_seen_ver || ch->version == *last_seen_ver) return false;
-    *last_seen_ver = ch->version;
-    if (out) *out = ch->value;
-    return true;
-}
-
-void keel_broadcast_i64_init(keel_broadcast_i64_t* ch) { memset(ch, 0, sizeof(*ch)); }
-
-void keel_broadcast_i64_send(keel_broadcast_i64_t* ch, int64_t val) {
-    ch->ring[ch->head_seq % KEEL_BROADCAST_CAP] = val;
-    ch->head_seq++;
-    keel_wait_queue_wake_all(&ch->waiters);
-}
-
-keel_bcast_status_t keel_broadcast_i64_try_recv(const keel_broadcast_i64_t* ch, uint64_t* cursor, int64_t* out, uint64_t* skipped) {
-    if (!cursor || *cursor >= ch->head_seq) return KEEL_BCAST_EMPTY;
-    uint64_t oldest = ch->head_seq > KEEL_BROADCAST_CAP ? (ch->head_seq - KEEL_BROADCAST_CAP) : 0;
-    if (*cursor < oldest) {
-        if (skipped) *skipped = oldest - *cursor;
-        *cursor = oldest;
-        return KEEL_BCAST_LAGGED;
-    }
-    if (out) *out = ch->ring[*cursor % KEEL_BROADCAST_CAP];
-    (*cursor)++;
-    return KEEL_BCAST_OK;
-}
-
-void keel_completion_init(keel_completion_t* c) { memset(c, 0, sizeof(*c)); }
-void keel_completion_complete(keel_completion_t* c) {
-    c->completed = true;
-    keel_wait_queue_wake_all(&c->waiters);
-}
-bool keel_completion_is_done(const keel_completion_t* c) { return c && c->completed; }
-
-void keel_semaphore_init(keel_semaphore_t* s, int64_t permits) {
-    memset(s, 0, sizeof(*s));
-    s->permits = permits;
-}
-bool keel_semaphore_try_acquire(keel_semaphore_t* s) {
-    if (s->permits <= 0) return false;
-    s->permits--;
-    return true;
-}
-void keel_semaphore_release(keel_semaphore_t* s) {
-    s->permits++;
-    keel_wait_queue_wake_one(&s->waiters);
-}
-
-void keel_upgradable_rwlock_init(keel_upgradable_rwlock_t* rw) { memset(rw, 0, sizeof(*rw)); }
-bool keel_upgradable_rwlock_try_read(keel_upgradable_rwlock_t* rw) {
-    if (rw->poisoned || rw->writing) return false;
-    rw->readers++;
-    return true;
-}
-void keel_upgradable_rwlock_read_unlock(keel_upgradable_rwlock_t* rw) {
-    if (rw->readers > 0) rw->readers--;
-}
-bool keel_upgradable_rwlock_try_upgradable(keel_upgradable_rwlock_t* rw) {
-    if (rw->poisoned || rw->writing || rw->has_upgrader) return false;
-    rw->has_upgrader = true;
-    return true;
-}
-bool keel_upgradable_rwlock_upgrade_to_write(keel_upgradable_rwlock_t* rw) {
-    if (rw->poisoned || !rw->has_upgrader || rw->readers > 0) return false;
-    rw->has_upgrader = false;
-    rw->writing = true;
-    return true;
-}
-void keel_upgradable_rwlock_write_unlock(keel_upgradable_rwlock_t* rw) {
-    rw->writing = false;
-}
-
-void keel_singleflight_init(keel_singleflight_t* sf) { memset(sf, 0, sizeof(*sf)); }
-int64_t keel_singleflight_do(keel_singleflight_t* sf, int64_t key, keel_sf_loader_fn loader, void* ctx, bool* shared) {
-    for (size_t i = 0; i < sf->count; ++i) {
-        if (sf->entries[i].key == key && sf->entries[i].ready) {
-            sf->entries[i].calls++;
-            if (shared) *shared = true;
-            return sf->entries[i].value;
-        }
-    }
-    int64_t val = loader ? loader(key, ctx) : 0;
-    if (sf->count < 32) {
-        sf->entries[sf->count++] = (keel_singleflight_entry_t){key, val, true, 1};
-    }
-    if (shared) *shared = false;
-    return val;
-}
-
 /* Only live subscriptions enter the registry. A child with no waiters
  * needs no registration or destructor, and a parent never retains a child
  * stack address after its last subscription is removed. */
@@ -190,8 +71,26 @@ static keel_os_mutex_t cancel_gate;
 static keel_os_cond_t cancel_drained;
 static keel_cancel_subscription_t* subscriptions;
 
+typedef struct {
+    keel_os_mutex_t gate;
+    keel_carrier_wait_queue_t queue;
+} sync_source_t;
+
+/* Legacy stack-allocated primitives retain their ABI and need no destructor.
+ * Their predicates and intrusive waiters share a lock selected by address. */
+#define SYNC_SHARDS 64
+static sync_source_t shards[SYNC_SHARDS];
+
+static bool source_init(sync_source_t* source) {
+    keel_carrier_wait_queue_init(&source->queue);
+    return keel_os_mutex_init(&source->gate);
+}
+
 static void sync_init(void) {
     if (!keel_os_mutex_init(&cancel_gate) || !keel_os_cond_init(&cancel_drained)) abort();
+    for (size_t i = 0; i < SYNC_SHARDS; ++i) {
+        if (!source_init(&shards[i])) abort();
+    }
 }
 
 #if defined(_WIN32)
@@ -328,6 +227,493 @@ void keel_cancel_unsubscribe(keel_cancel_subscription_t* sub) {
     if (!sub) return;
     cancel_detach(sub);
     free(sub);
+}
+
+_Static_assert((int)KEEL_WAIT_OK == (int)KEEL_WAIT_COMPLETED, "wait status mismatch");
+_Static_assert((int)KEEL_SYNC_WAIT_CANCELED == (int)KEEL_WAIT_CANCELED, "wait status mismatch");
+_Static_assert((int)KEEL_SYNC_WAIT_TIMED_OUT == (int)KEEL_WAIT_TIMED_OUT, "wait status mismatch");
+_Static_assert((int)KEEL_SYNC_WAIT_CLOSED == (int)KEEL_WAIT_CLOSED, "wait status mismatch");
+
+static sync_source_t* source_for(const void* resource) {
+    sync_ensure_init();
+    uintptr_t addr = (uintptr_t)resource;
+    return &shards[((addr >> 3) ^ (addr >> 10)) % SYNC_SHARDS];
+}
+
+typedef struct {
+    keel_wait_op_t op;
+    uint64_t deadline;
+    size_t deadline_arm;
+} sync_request_t;
+
+typedef struct {
+    sync_request_t* request;
+    size_t arm;
+    keel_cancel_subscription_t subscription;
+} sync_cancellation_t;
+
+typedef struct sync_waiter sync_waiter_t;
+/* Test readiness and commit under the resource lock and the operation gate.
+ * A false return must leave the predicate and caller outputs untouched. */
+typedef bool (*sync_apply_fn)(sync_waiter_t*, keel_wait_outcome_t*);
+struct sync_waiter {
+    keel_carrier_wait_node_t node;
+    sync_source_t* source;
+    const void* owner;
+    sync_apply_fn apply;
+    void* data;
+};
+
+static void sync_cancel(void* arg) {
+    sync_cancellation_t* cancel = arg;
+    keel_wait_op_try_complete(&cancel->request->op, KEEL_WAIT_CANCELED, cancel->arm, 0);
+}
+
+static void sync_subscribe(sync_cancellation_t* reg, sync_request_t* request,
+                           size_t arm, keel_cancel_state_t* cancel) {
+    reg->request = request;
+    reg->arm = arm;
+    cancel_attach(&reg->subscription, cancel, sync_cancel, reg);
+}
+
+static void sync_unsubscribe(sync_cancellation_t* reg) {
+    if (reg->subscription.state) cancel_detach(&reg->subscription);
+}
+
+static void sync_add_deadline(sync_request_t* request, int64_t deadline, size_t arm) {
+    if (deadline > 0 && (!request->deadline || (uint64_t)deadline < request->deadline)) {
+        request->deadline = (uint64_t)deadline;
+        request->deadline_arm = arm;
+    }
+}
+
+static void sync_expire(sync_request_t* request) {
+    if (request->deadline && keel_monotonic_now_ns() >= request->deadline) {
+        keel_wait_op_try_complete(&request->op, KEEL_WAIT_TIMED_OUT, request->deadline_arm, 0);
+    }
+}
+
+static void sync_notify(keel_carrier_waker_t notification) {
+    keel_waker_wake(notification);
+    keel_waker_release(notification);
+}
+
+static void sync_waiter_init(sync_waiter_t* w, sync_request_t* request, size_t arm,
+                             sync_source_t* source, const void* owner,
+                             sync_apply_fn apply, void* data) {
+    *w = (sync_waiter_t){
+        .node = {.op = &request->op, .arm_index = arm},
+        .source = source, .owner = owner, .apply = apply, .data = data,
+    };
+}
+
+static keel_carrier_waker_t sync_claim_ready(sync_waiter_t* waiter, bool* retired) {
+    keel_wait_op_t* op = waiter->node.op;
+    keel_carrier_waker_t notification = {0};
+    keel_os_mutex_lock(&op->gate);
+    if (op->outcome == KEEL_WAIT_PENDING) {
+        sync_request_t* request = (sync_request_t*)op; /* op is the first member */
+        keel_wait_outcome_t outcome = KEEL_WAIT_COMPLETED;
+        if (request->deadline && keel_monotonic_now_ns() >= request->deadline) {
+            notification = keel_wait_op_claim_locked(op, KEEL_WAIT_TIMED_OUT,
+                                                      request->deadline_arm, 0);
+        } else if (waiter->apply(waiter, &outcome)) {
+            notification = keel_wait_op_claim_locked(op, outcome, waiter->node.arm_index, 0);
+        }
+    }
+    *retired = op->outcome != KEEL_WAIT_PENDING;
+    keel_os_mutex_unlock(&op->gate);
+    return notification;
+}
+
+/* Drop the source lock before delivering retained notifications. If a bounded
+ * channel transfer changes the opposite predicate, scan again to a fixed
+ * point. Each repeat retires at least one intrusive node. */
+static void sync_pump_unlock(sync_source_t* source, const void* owner, bool repeat) {
+    for (;;) {
+        keel_carrier_waker_t notifications[16];
+        size_t count = 0;
+        bool again;
+        do {
+            again = false;
+            for (keel_carrier_wait_node_t* node = source->queue.head;
+                 node && count < sizeof(notifications) / sizeof(notifications[0]);) {
+                keel_carrier_wait_node_t* next = node->next;
+                sync_waiter_t* waiter = (sync_waiter_t*)node;
+                if (waiter->owner == owner) {
+                    bool retired;
+                    keel_carrier_waker_t notification = sync_claim_ready(waiter, &retired);
+                    if (retired) keel_carrier_wait_queue_remove(&source->queue, node);
+                    if (notification.target) {
+                        notifications[count++] = notification;
+                        again = repeat;
+                    }
+                }
+                node = next;
+            }
+        } while (again && count < sizeof(notifications) / sizeof(notifications[0]));
+        keel_os_mutex_unlock(&source->gate);
+        for (size_t i = 0; i < count; ++i) sync_notify(notifications[i]);
+        if (count < sizeof(notifications) / sizeof(notifications[0])) return;
+        keel_os_mutex_lock(&source->gate);
+    }
+}
+
+static void sync_register(sync_waiter_t* waiter, bool repeat) {
+    sync_source_t* source = waiter->source;
+    keel_os_mutex_lock(&source->gate);
+    keel_carrier_wait_queue_push(&source->queue, &waiter->node);
+    sync_pump_unlock(source, waiter->owner, repeat);
+}
+
+static void sync_unregister(sync_waiter_t* waiter) {
+    sync_source_t* source = waiter->source;
+    keel_os_mutex_lock(&source->gate);
+    keel_carrier_wait_queue_remove(&source->queue, &waiter->node);
+    keel_os_mutex_unlock(&source->gate);
+}
+
+static keel_wait_status_t sync_wait(sync_source_t* source, const void* owner,
+                                    sync_apply_fn apply, void* data, bool repeat,
+                                    keel_cancel_state_t* cancel, int64_t deadline) {
+    sync_request_t request = {.deadline_arm = KEEL_WAIT_NO_ARM};
+    if (!keel_wait_op_init(&request.op)) return KEEL_SYNC_WAIT_CLOSED;
+    sync_add_deadline(&request, deadline, KEEL_WAIT_NO_ARM);
+    if (cancel) sync_add_deadline(&request, cancel->deadline_ns, KEEL_WAIT_NO_ARM);
+    sync_cancellation_t registration;
+    sync_subscribe(&registration, &request, KEEL_WAIT_NO_ARM, cancel);
+    sync_expire(&request);
+    sync_waiter_t waiter;
+    sync_waiter_init(&waiter, &request, KEEL_WAIT_NO_ARM, source, owner, apply, data);
+    sync_register(&waiter, repeat);
+    keel_wait_outcome_t outcome = keel_wait_op_park(&request.op, request.deadline);
+    sync_unregister(&waiter);
+    sync_unsubscribe(&registration);
+    keel_wait_op_destroy(&request.op);
+    return (keel_wait_status_t)outcome;
+}
+
+struct keel_mpmc_chan {
+    sync_source_t source;
+    size_t capacity;
+    size_t head;
+    size_t tail;
+    size_t count;
+    bool closed;
+    int64_t buffer[];
+};
+
+typedef struct {
+    bool send;
+    int64_t value;
+    int64_t* out;
+} channel_transfer_t;
+
+static bool channel_try_transfer(keel_mpmc_chan_t* ch, channel_transfer_t* transfer) {
+    if (transfer->send) {
+        if (ch->closed || ch->count == ch->capacity) return false;
+        ch->buffer[ch->tail] = transfer->value;
+        ch->tail = (ch->tail + 1) % ch->capacity;
+        ++ch->count;
+    } else {
+        if (!ch->count) return false;
+        if (transfer->out) *transfer->out = ch->buffer[ch->head];
+        ch->head = (ch->head + 1) % ch->capacity;
+        --ch->count;
+    }
+    return true;
+}
+
+static bool channel_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
+    keel_mpmc_chan_t* ch = (keel_mpmc_chan_t*)waiter->owner;
+    if (channel_try_transfer(ch, waiter->data)) return true;
+    if (!ch->closed) return false;
+    *outcome = KEEL_WAIT_CLOSED;
+    return true;
+}
+
+keel_mpmc_chan_t* keel_mpmc_chan_create(size_t capacity) {
+    if (!capacity || capacity > (SIZE_MAX - sizeof(keel_mpmc_chan_t)) / sizeof(int64_t)) {
+        return NULL;
+    }
+    keel_mpmc_chan_t* ch = calloc(1, sizeof(*ch) + capacity * sizeof(int64_t));
+    if (!ch) return NULL;
+    if (!source_init(&ch->source)) {
+        free(ch);
+        return NULL;
+    }
+    ch->capacity = capacity;
+    return ch;
+}
+
+void keel_mpmc_chan_close(keel_mpmc_chan_t* ch) {
+    keel_os_mutex_lock(&ch->source.gate);
+    ch->closed = true;
+    sync_pump_unlock(&ch->source, ch, true);
+}
+
+void keel_mpmc_chan_destroy(keel_mpmc_chan_t* ch) {
+    if (!ch) return;
+    keel_os_mutex_destroy(&ch->source.gate);
+    free(ch);
+}
+
+static bool channel_try(keel_mpmc_chan_t* ch, channel_transfer_t* transfer) {
+    keel_os_mutex_lock(&ch->source.gate);
+    bool transferred = channel_try_transfer(ch, transfer);
+    if (transferred) sync_pump_unlock(&ch->source, ch, true);
+    else keel_os_mutex_unlock(&ch->source.gate);
+    return transferred;
+}
+
+bool keel_mpmc_chan_try_send(keel_mpmc_chan_t* ch, int64_t value) {
+    return channel_try(ch, &(channel_transfer_t){.send = true, .value = value});
+}
+
+bool keel_mpmc_chan_try_recv(keel_mpmc_chan_t* ch, int64_t* out) {
+    return channel_try(ch, &(channel_transfer_t){.out = out});
+}
+
+keel_wait_status_t keel_mpmc_chan_send_wait(keel_mpmc_chan_t* ch, int64_t value,
+                                          keel_cancel_state_t* cancel, int64_t deadline_ns) {
+    channel_transfer_t transfer = {.send = true, .value = value};
+    return sync_wait(&ch->source, ch, channel_apply, &transfer, true, cancel, deadline_ns);
+}
+
+keel_wait_status_t keel_mpmc_chan_recv_wait(keel_mpmc_chan_t* ch, int64_t* out,
+                                          keel_cancel_state_t* cancel, int64_t deadline_ns) {
+    channel_transfer_t transfer = {.out = out};
+    return sync_wait(&ch->source, ch, channel_apply, &transfer, true, cancel, deadline_ns);
+}
+
+void keel_oneshot_i64_init(keel_oneshot_i64_t* ch) { memset(ch, 0, sizeof(*ch)); }
+
+bool keel_oneshot_i64_send(keel_oneshot_i64_t* ch, int64_t val) {
+    if (ch->sent || ch->closed) return false;
+    ch->value = val;
+    ch->sent = true;
+    keel_wait_queue_wake_all(&ch->waiters);
+    return true;
+}
+
+bool keel_oneshot_i64_try_recv(keel_oneshot_i64_t* ch, int64_t* out) {
+    if (!ch->sent) return false;
+    if (out) *out = ch->value;
+    ch->closed = true;
+    return true;
+}
+
+void keel_watch_i64_init(keel_watch_i64_t* ch, int64_t initial) {
+    memset(ch, 0, sizeof(*ch));
+    ch->value = initial;
+    ch->version = 1;
+}
+
+void keel_watch_i64_send(keel_watch_i64_t* ch, int64_t val) {
+    ch->value = val;
+    ch->version++;
+    keel_wait_queue_wake_all(&ch->waiters);
+}
+
+bool keel_watch_i64_changed(const keel_watch_i64_t* ch, uint64_t* last_seen_ver, int64_t* out) {
+    if (!last_seen_ver || ch->version == *last_seen_ver) return false;
+    *last_seen_ver = ch->version;
+    if (out) *out = ch->value;
+    return true;
+}
+
+void keel_broadcast_i64_init(keel_broadcast_i64_t* ch) { memset(ch, 0, sizeof(*ch)); }
+
+void keel_broadcast_i64_send(keel_broadcast_i64_t* ch, int64_t val) {
+    ch->ring[ch->head_seq % KEEL_BROADCAST_CAP] = val;
+    ch->head_seq++;
+    keel_wait_queue_wake_all(&ch->waiters);
+}
+
+keel_bcast_status_t keel_broadcast_i64_try_recv(const keel_broadcast_i64_t* ch, uint64_t* cursor, int64_t* out, uint64_t* skipped) {
+    if (!cursor || *cursor >= ch->head_seq) return KEEL_BCAST_EMPTY;
+    uint64_t oldest = ch->head_seq > KEEL_BROADCAST_CAP ? (ch->head_seq - KEEL_BROADCAST_CAP) : 0;
+    if (*cursor < oldest) {
+        if (skipped) *skipped = oldest - *cursor;
+        *cursor = oldest;
+        return KEEL_BCAST_LAGGED;
+    }
+    if (out) *out = ch->ring[*cursor % KEEL_BROADCAST_CAP];
+    (*cursor)++;
+    return KEEL_BCAST_OK;
+}
+
+void keel_completion_init(keel_completion_t* c) { memset(c, 0, sizeof(*c)); }
+
+static bool completion_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
+    (void)outcome;
+    const keel_completion_t* completion = waiter->owner;
+    return completion->completed;
+}
+
+void keel_completion_signal(keel_completion_t* c) {
+    sync_source_t* source = source_for(c);
+    keel_os_mutex_lock(&source->gate);
+    c->completed = true;
+    keel_wait_queue_t legacy = c->waiters;
+    keel_wait_queue_init(&c->waiters);
+    sync_pump_unlock(source, c, false);
+    keel_wait_queue_wake_all(&legacy);
+}
+
+void keel_completion_complete(keel_completion_t* c) { keel_completion_signal(c); }
+
+bool keel_completion_is_done(const keel_completion_t* c) {
+    if (!c) return false;
+    sync_source_t* source = source_for(c);
+    keel_os_mutex_lock(&source->gate);
+    bool done = c->completed;
+    keel_os_mutex_unlock(&source->gate);
+    return done;
+}
+
+keel_wait_status_t keel_completion_wait(keel_completion_t* c, keel_cancel_state_t* cancel,
+                                       int64_t deadline_ns) {
+    return sync_wait(source_for(c), c, completion_apply, NULL, false, cancel, deadline_ns);
+}
+
+typedef struct {
+    sync_waiter_t waiter;
+    channel_transfer_t transfer;
+    sync_cancellation_t cancellation;
+} select_registration_t;
+
+keel_wait_status_t keel_select_wait(const keel_select_arm_t* arms, size_t count,
+                                   keel_cancel_state_t* cancel, int64_t deadline_ns,
+                                   size_t* winner) {
+    if (winner) *winner = KEEL_SELECT_NO_ARM;
+    select_registration_t local[8];
+    select_registration_t* registrations = local;
+    if (count > sizeof(local) / sizeof(local[0])) {
+        if (count > SIZE_MAX / sizeof(*registrations)) return KEEL_SYNC_WAIT_CLOSED;
+        registrations = malloc(count * sizeof(*registrations));
+        if (!registrations) return KEEL_SYNC_WAIT_CLOSED;
+    }
+    memset(registrations, 0, count * sizeof(*registrations));
+
+    sync_request_t request = {.deadline_arm = KEEL_WAIT_NO_ARM};
+    if (!keel_wait_op_init(&request.op)) {
+        if (registrations != local) free(registrations);
+        return KEEL_SYNC_WAIT_CLOSED;
+    }
+    sync_add_deadline(&request, deadline_ns, KEEL_WAIT_NO_ARM);
+    if (cancel) sync_add_deadline(&request, cancel->deadline_ns, KEEL_WAIT_NO_ARM);
+    sync_cancellation_t whole_select;
+    sync_subscribe(&whole_select, &request, KEEL_WAIT_NO_ARM, cancel);
+    for (size_t i = 0; i < count; ++i) {
+        if (arms[i].kind == KEEL_SELECT_DEADLINE) {
+            sync_add_deadline(&request, arms[i].as.deadline_ns, i);
+        } else if (arms[i].kind == KEEL_SELECT_CANCEL && arms[i].as.cancel) {
+            sync_add_deadline(&request, arms[i].as.cancel->deadline_ns, i);
+            sync_subscribe(&registrations[i].cancellation, &request, i, arms[i].as.cancel);
+        }
+    }
+    sync_expire(&request);
+
+    for (size_t i = 0; i < count; ++i) {
+        const keel_select_arm_t* arm = &arms[i];
+        select_registration_t* reg = &registrations[i];
+        keel_mpmc_chan_t* ch;
+        switch (arm->kind) {
+        case KEEL_SELECT_SEND:
+            ch = arm->as.send.channel;
+            reg->transfer = (channel_transfer_t){.send = true, .value = arm->as.send.value};
+            break;
+        case KEEL_SELECT_RECV:
+            ch = arm->as.recv.channel;
+            reg->transfer = (channel_transfer_t){.out = arm->as.recv.out};
+            break;
+        case KEEL_SELECT_COMPLETION:
+            sync_waiter_init(&reg->waiter, &request, i, source_for(arm->as.completion),
+                             arm->as.completion, completion_apply, NULL);
+            sync_register(&reg->waiter, false);
+            continue;
+        case KEEL_SELECT_CANCEL:
+        case KEEL_SELECT_DEADLINE:
+            continue;
+        default:
+            keel_wait_op_try_complete(&request.op, KEEL_WAIT_CLOSED, i, 0);
+            continue;
+        }
+        sync_waiter_init(&reg->waiter, &request, i, &ch->source, ch, channel_apply, &reg->transfer);
+        sync_register(&reg->waiter, true);
+    }
+
+    keel_wait_outcome_t outcome = keel_wait_op_park(&request.op, request.deadline);
+    for (size_t i = 0; i < count; ++i) {
+        if (registrations[i].waiter.source) sync_unregister(&registrations[i].waiter);
+        sync_unsubscribe(&registrations[i].cancellation);
+    }
+    sync_unsubscribe(&whole_select);
+    if (winner) {
+        *winner = request.op.winning_arm;
+        if (outcome == KEEL_WAIT_TIMED_OUT && *winner == KEEL_WAIT_NO_ARM) {
+            *winner = request.deadline_arm;
+        }
+    }
+    keel_wait_op_destroy(&request.op);
+    if (registrations != local) free(registrations);
+    return (keel_wait_status_t)outcome;
+}
+
+void keel_semaphore_init(keel_semaphore_t* s, int64_t permits) {
+    memset(s, 0, sizeof(*s));
+    s->permits = permits;
+}
+bool keel_semaphore_try_acquire(keel_semaphore_t* s) {
+    if (s->permits <= 0) return false;
+    s->permits--;
+    return true;
+}
+void keel_semaphore_release(keel_semaphore_t* s) {
+    s->permits++;
+    keel_wait_queue_wake_one(&s->waiters);
+}
+
+void keel_upgradable_rwlock_init(keel_upgradable_rwlock_t* rw) { memset(rw, 0, sizeof(*rw)); }
+bool keel_upgradable_rwlock_try_read(keel_upgradable_rwlock_t* rw) {
+    if (rw->poisoned || rw->writing) return false;
+    rw->readers++;
+    return true;
+}
+void keel_upgradable_rwlock_read_unlock(keel_upgradable_rwlock_t* rw) {
+    if (rw->readers > 0) rw->readers--;
+}
+bool keel_upgradable_rwlock_try_upgradable(keel_upgradable_rwlock_t* rw) {
+    if (rw->poisoned || rw->writing || rw->has_upgrader) return false;
+    rw->has_upgrader = true;
+    return true;
+}
+bool keel_upgradable_rwlock_upgrade_to_write(keel_upgradable_rwlock_t* rw) {
+    if (rw->poisoned || !rw->has_upgrader || rw->readers > 0) return false;
+    rw->has_upgrader = false;
+    rw->writing = true;
+    return true;
+}
+void keel_upgradable_rwlock_write_unlock(keel_upgradable_rwlock_t* rw) {
+    rw->writing = false;
+}
+
+void keel_singleflight_init(keel_singleflight_t* sf) { memset(sf, 0, sizeof(*sf)); }
+int64_t keel_singleflight_do(keel_singleflight_t* sf, int64_t key, keel_sf_loader_fn loader, void* ctx, bool* shared) {
+    for (size_t i = 0; i < sf->count; ++i) {
+        if (sf->entries[i].key == key && sf->entries[i].ready) {
+            sf->entries[i].calls++;
+            if (shared) *shared = true;
+            return sf->entries[i].value;
+        }
+    }
+    int64_t val = loader ? loader(key, ctx) : 0;
+    if (sf->count < 32) {
+        sf->entries[sf->count++] = (keel_singleflight_entry_t){key, val, true, 1};
+    }
+    if (shared) *shared = false;
+    return val;
 }
 
 void keel_cancel_source_init(keel_cancel_source_t* src) {

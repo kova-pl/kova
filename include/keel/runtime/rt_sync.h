@@ -36,6 +36,33 @@ bool keel_wait_queue_remove(keel_wait_queue_t* q, keel_wait_node_t* node);
 bool keel_wait_queue_wake_one(keel_wait_queue_t* q);
 size_t keel_wait_queue_wake_all(keel_wait_queue_t* q);
 
+typedef struct keel_cancel_state keel_cancel_state_t;
+typedef int32_t keel_wait_status_t;
+enum {
+    KEEL_WAIT_OK = 1,
+    KEEL_SYNC_WAIT_CANCELED = 2,
+    KEEL_SYNC_WAIT_TIMED_OUT = 3,
+    KEEL_SYNC_WAIT_CLOSED = 4,
+    KEEL_SYNC_WAIT_LAGGED = 5,
+    KEEL_SYNC_WAIT_INIT_FAILED = 6,
+};
+
+/* Blocking operations accept a NULL cancel token and an absolute monotonic
+ * deadline in nanoseconds. A deadline <= 0 is indefinite. The token can
+ * supply an earlier deadline. Output parameters change only on success,
+ * except for explicit lag reporting and the winning select index. */
+typedef struct keel_mpmc_chan keel_mpmc_chan_t;
+keel_mpmc_chan_t* keel_mpmc_chan_create(size_t capacity);
+/* Close wakes waiters. Destroy requires all callers to have returned. */
+void keel_mpmc_chan_close(keel_mpmc_chan_t* ch);
+void keel_mpmc_chan_destroy(keel_mpmc_chan_t* ch);
+bool keel_mpmc_chan_try_send(keel_mpmc_chan_t* ch, int64_t value);
+bool keel_mpmc_chan_try_recv(keel_mpmc_chan_t* ch, int64_t* out);
+keel_wait_status_t keel_mpmc_chan_send_wait(keel_mpmc_chan_t* ch, int64_t value,
+                                          keel_cancel_state_t* cancel, int64_t deadline_ns);
+keel_wait_status_t keel_mpmc_chan_recv_wait(keel_mpmc_chan_t* ch, int64_t* out,
+                                          keel_cancel_state_t* cancel, int64_t deadline_ns);
+
 // 1. oneshot.Channel[i64]
 typedef struct {
     int64_t value;
@@ -86,6 +113,36 @@ typedef struct {
 void keel_completion_init(keel_completion_t* c);
 void keel_completion_complete(keel_completion_t* c);
 bool keel_completion_is_done(const keel_completion_t* c);
+void keel_completion_signal(keel_completion_t* c);
+keel_wait_status_t keel_completion_wait(keel_completion_t* c, keel_cancel_state_t* cancel,
+                                       int64_t deadline_ns);
+
+typedef enum {
+    KEEL_SELECT_RECV,
+    KEEL_SELECT_SEND,
+    KEEL_SELECT_COMPLETION,
+    KEEL_SELECT_CANCEL,
+    KEEL_SELECT_DEADLINE,
+} keel_select_kind_t;
+
+typedef struct {
+    keel_select_kind_t kind;
+    union {
+        struct { keel_mpmc_chan_t* channel; int64_t* out; } recv;
+        struct { keel_mpmc_chan_t* channel; int64_t value; } send;
+        keel_completion_t* completion;
+        keel_cancel_state_t* cancel;
+        int64_t deadline_ns;
+    } as;
+} keel_select_arm_t;
+
+#define KEEL_SELECT_NO_ARM SIZE_MAX
+/* Explicit cancel/deadline arms report their index. The optional cancellation
+ * and deadline arguments apply to the whole selection and report NO_ARM.
+ * The first ready resource in array order wins during initial registration. */
+keel_wait_status_t keel_select_wait(const keel_select_arm_t* arms, size_t count,
+                                   keel_cancel_state_t* cancel, int64_t deadline_ns,
+                                   size_t* winner);
 
 // 5. Semaphore & UpgradableRwLock & SingleFlight
 typedef struct {
