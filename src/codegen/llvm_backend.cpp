@@ -753,7 +753,7 @@ private:
                 return signed_int ? builder_.CreateAShr(l, r) : builder_.CreateLShr(l, r);
             }
             case TokenKind::EqEq:      return is_fp ? builder_.CreateFCmpOEQ(l, r) : builder_.CreateICmpEQ(l, r);
-            case TokenKind::BangEq:    return is_fp ? builder_.CreateFCmpONE(l, r) : builder_.CreateICmpNE(l, r);
+            case TokenKind::BangEq:    return is_fp ? builder_.CreateFCmpUNE(l, r) : builder_.CreateICmpNE(l, r);
             case TokenKind::Lt:
                 return is_fp ? builder_.CreateFCmpOLT(l, r)
                              : builder_.CreateICmp(signed_int ? llvm::CmpInst::ICMP_SLT : llvm::CmpInst::ICMP_ULT, l, r);
