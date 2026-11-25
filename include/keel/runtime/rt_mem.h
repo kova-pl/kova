@@ -34,8 +34,18 @@ typedef struct {
     uint64_t generation;
 } keel_managed_ref_t;
 
+typedef struct {
+    int64_t used_bytes;
+    int64_t live_objects;
+    int32_t active_borrows;
+} keel_chunk_mgr_stats_t;
+
 keel_chunk_mgr_t* keel_chunk_mgr_create(int64_t budget_bytes);
 void keel_chunk_mgr_destroy(keel_chunk_mgr_t* mgr);
+/* Dispose the legacy handle once callers stop using it. Destroy alone keeps
+ * the handle available for post-destroy checks. */
+void keel_chunk_mgr_dispose(keel_chunk_mgr_t* mgr);
+keel_chunk_mgr_stats_t keel_chunk_mgr_stats(const keel_chunk_mgr_t* mgr);
 keel_managed_ref_t keel_chunk_mgr_alloc(keel_chunk_mgr_t* mgr, size_t size);
 
 // O(1) bitmask chunk header lookup from any managed object virtual address
@@ -47,6 +57,26 @@ bool keel_borrow_read_begin(const void* ptr);
 void keel_borrow_read_end(const void* ptr);
 bool keel_borrow_write_begin(const void* ptr);
 void keel_borrow_write_end(const void* ptr);
+
+typedef struct keel_pool_mgr keel_pool_mgr_t;
+typedef struct {
+    size_t slab_count;
+    size_t capacity;
+    size_t live_objects;
+    size_t active_borrows;
+    uint64_t total_reused;
+} keel_pool_mgr_stats_t;
+
+/* Fixed-size object slots are 64-byte aligned. Keep the generation with every
+ * raw pointer so a stale reference cannot free or validate a recycled slot. */
+keel_pool_mgr_t* keel_pool_mgr_create(size_t object_size);
+keel_managed_ref_t keel_pool_mgr_alloc_raw(keel_pool_mgr_t* mgr);
+bool keel_pool_mgr_free_raw(keel_pool_mgr_t* mgr, keel_managed_ref_t ref);
+bool keel_pool_mgr_validate(const keel_pool_mgr_t* mgr, keel_managed_ref_t ref);
+keel_pool_mgr_stats_t keel_pool_mgr_stats(const keel_pool_mgr_t* mgr);
+/* Serialize destruction with callers of the handle. Returns false while a
+ * slot is borrowed, leaving the pool intact for a subsequent attempt. */
+bool keel_pool_mgr_destroy(keel_pool_mgr_t* mgr);
 
 #ifdef __cplusplus
 }

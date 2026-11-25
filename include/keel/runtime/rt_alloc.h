@@ -58,6 +58,9 @@ keel_allocator_t keel_fault_allocator(keel_fault_alloc_t* fa);
 
 // 64KB aligned PageAllocator / ChunkPool with MADV_FREE release & freeze_chunk isolation
 #define KEEL_CHUNK_POOL_CAP 64
+#define KEEL_CHUNK_POOL_RECLAIM_WATERMARK 16
+
+struct keel_chunk_record;
 
 typedef struct {
     void* free_chunks[KEEL_CHUNK_POOL_CAP];
@@ -67,13 +70,34 @@ typedef struct {
     uint64_t total_allocated;
     uint64_t total_reused;
     uint64_t total_frozen;
+    /* Runtime-private ownership and accounting. Use the snapshot for reads
+     * concurrent with pool operations. */
+    struct keel_chunk_record* owned_chunks;
+    size_t checked_out;
+    uint64_t lazy_reclaims;
+    bool closed;
 } keel_chunk_pool_t;
+
+typedef struct {
+    size_t checked_out;
+    size_t cached_chunks;
+    size_t frozen_chunks;
+    uint64_t total_allocated;
+    uint64_t total_reused;
+    uint64_t lazy_reclaims;
+} keel_chunk_pool_stats_t;
 
 void keel_chunk_pool_init(keel_chunk_pool_t* pool);
 void* keel_chunk_pool_acquire_64k(keel_chunk_pool_t* pool);
 void keel_chunk_pool_release_64k(keel_chunk_pool_t* pool, void* chunk, bool madv_free);
+/* Freeze while holding the lease. Returning a frozen lease keeps it isolated
+ * until pool destruction, even when the cache and legacy frozen array fill. */
 void keel_chunk_pool_freeze_64k(keel_chunk_pool_t* pool, void* chunk);
 bool keel_chunk_pool_is_frozen(const keel_chunk_pool_t* pool, const void* chunk);
+keel_chunk_pool_stats_t keel_chunk_pool_stats(const keel_chunk_pool_t* pool);
+keel_chunk_pool_stats_t keel_global_chunk_pool_stats(void);
+/* Return normal leases and stop external operations before destruction.
+ * Outstanding frozen leases may still be in use and remain mapped. */
 void keel_chunk_pool_destroy(keel_chunk_pool_t* pool);
 
 #ifdef __cplusplus

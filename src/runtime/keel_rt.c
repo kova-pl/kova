@@ -124,15 +124,11 @@ void keel_arena_destroy(void* mgr) {
 }
 
 int64_t keel_arena_used(void* mgr) {
-    keel_chunk_mgr_t* m = (keel_chunk_mgr_t*)mgr;
-    if (!m || !m->chunk || m->chunk->destroyed) return 0;
-    return m->chunk->used_bytes;
+    return keel_chunk_mgr_stats(mgr).used_bytes;
 }
 
 int64_t keel_arena_live(void* mgr) {
-    keel_chunk_mgr_t* m = (keel_chunk_mgr_t*)mgr;
-    if (!m || !m->chunk || m->chunk->destroyed) return 0;
-    return m->chunk->live_objects;
+    return keel_chunk_mgr_stats(mgr).live_objects;
 }
 
 void* keel_mem_current(void) {
@@ -154,10 +150,12 @@ void keel_mem_pop(void) {
 
 void* keel_arena_alloc(void* mgr, int64_t size) {
     keel_chunk_mgr_t* m = mgr ? (keel_chunk_mgr_t*)mgr : (keel_chunk_mgr_t*)keel_mem_current();
-    if (!m || !m->chunk || m->chunk->destroyed) keel_trap("allocation from destroyed MemManager");
     if (size <= 0) size = 8;
     keel_managed_ref_t ref = keel_chunk_mgr_alloc(m, (size_t)size);
-    if (!ref.ptr) keel_trap("MemManager budget exceeded");
+    if (!ref.ptr) {
+        keel_trap(keel_chunk_mgr_stats(m).used_bytes ? "MemManager budget exceeded"
+                                                    : "allocation from destroyed MemManager");
+    }
     return ref.ptr;
 }
 

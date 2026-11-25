@@ -1,10 +1,13 @@
-#include "keel/runtime/rt_mem.h"
+#include "keel/runtime/rt_alloc.h"
+#include "keel/runtime/rt_internal.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #if defined(_WIN32)
 #include <malloc.h>
+#else
+#include <sys/mman.h>
 #endif
 
 static void* keel_aligned_alloc(size_t alignment, size_t size) {
@@ -23,137 +26,515 @@ static void keel_aligned_free(void* ptr) {
 #endif
 }
 
-static _Atomic uint64_t g_next_mgr_id = 1;
+enum chunk_state { CHUNK_LEASED, CHUNK_CACHED, CHUNK_FROZEN, CHUNK_FROZEN_RETURNED };
+enum chunk_kind { CHUNK_RAW, CHUNK_ARENA, CHUNK_SLAB };
 
-#define KEEL_POOL_CAP 64
-static keel_chunk_hdr_t* g_chunk_pool[KEEL_POOL_CAP];
-static size_t g_chunk_pool_len = 0;
+typedef struct keel_pool_slab keel_pool_slab_t;
+typedef struct keel_chunk_record {
+    void* base;
+    keel_chunk_pool_t* pool;
+    enum chunk_state state;
+    enum chunk_kind kind;
+    keel_pool_slab_t* slab;
+    struct keel_chunk_record* hash_next;
+    struct keel_chunk_record* pool_next;
+    struct keel_chunk_record** pool_link;
+} chunk_record_t;
 
-static keel_chunk_hdr_t* acquire_aligned_chunk(void) {
-    if (g_chunk_pool_len > 0) {
-        keel_chunk_hdr_t* c = g_chunk_pool[--g_chunk_pool_len];
-        uint64_t next_gen = c->generation + 1;
-        memset(c, 0, sizeof(keel_chunk_hdr_t));
-        c->generation = next_gen;
-        return c;
+#define CHUNK_BUCKETS 1024
+static chunk_record_t* chunk_index[CHUNK_BUCKETS];
+static keel_chunk_pool_t global_chunks;
+static uint64_t next_mgr_id = 1;
+static uint64_t next_generation = 1;
+
+/* The gate protects lease state, the address index, and managed metadata.
+ * Borrow guards hold no gate while client code uses the object. */
+#if defined(_WIN32)
+static keel_os_mutex_t chunk_gate;
+static INIT_ONCE chunk_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK chunk_gate_init(PINIT_ONCE once, PVOID arg, PVOID* context) {
+    (void)once; (void)arg; (void)context;
+    return keel_os_mutex_init(&chunk_gate);
+}
+
+static void lock_chunks(void) {
+    if (!InitOnceExecuteOnce(&chunk_once, chunk_gate_init, NULL, NULL)) abort();
+    keel_os_mutex_lock(&chunk_gate);
+}
+#else
+static keel_os_mutex_t chunk_gate = PTHREAD_MUTEX_INITIALIZER;
+
+static void lock_chunks(void) { keel_os_mutex_lock(&chunk_gate); }
+#endif
+
+static void unlock_chunks(void) { keel_os_mutex_unlock(&chunk_gate); }
+
+keel_chunk_hdr_t* keel_chunk_from_ptr(const void* ptr) {
+    return (keel_chunk_hdr_t*)((uintptr_t)ptr & KEEL_CHUNK_MASK);
+}
+
+static size_t chunk_bucket(const void* base) {
+    return ((uintptr_t)base / KEEL_CHUNK_SIZE) % CHUNK_BUCKETS;
+}
+
+static chunk_record_t* find_chunk(const void* base) {
+    for (chunk_record_t* entry = chunk_index[chunk_bucket(base)]; entry; entry = entry->hash_next) {
+        if (entry->base == base) return entry;
     }
-    void* raw = keel_aligned_alloc(KEEL_CHUNK_SIZE, KEEL_CHUNK_SIZE);
-    if (!raw) return NULL;
-    memset(raw, 0, sizeof(keel_chunk_hdr_t));
-    keel_chunk_hdr_t* hdr = (keel_chunk_hdr_t*)raw;
-    hdr->generation = 1;
-    return hdr;
+    return NULL;
 }
 
-static size_t hdr_aligned_offset(void) {
-    return (sizeof(keel_chunk_hdr_t) + 15ULL) & ~15ULL;
+static void detach_chunk(chunk_record_t* entry) {
+    chunk_record_t** link = &chunk_index[chunk_bucket(entry->base)];
+    while (*link != entry) link = &(*link)->hash_next;
+    *link = entry->hash_next;
+    *entry->pool_link = entry->pool_next;
+    if (entry->pool_next) entry->pool_next->pool_link = entry->pool_link;
+    free(entry);
 }
 
-static size_t slot_index_of(const keel_chunk_hdr_t* hdr, const void* ptr) {
-    uintptr_t off = (uintptr_t)ptr - (uintptr_t)hdr;
-    return (off / 64ULL) % KEEL_CHUNK_MAX_SLOTS;
+static void delete_chunk(chunk_record_t* entry) {
+    void* base = entry->base;
+    detach_chunk(entry);
+    keel_aligned_free(base);
+}
+
+static chunk_record_t* acquire_chunk(keel_chunk_pool_t* pool) {
+    if (pool->closed) return NULL;
+    chunk_record_t* entry;
+    if (pool->free_count) {
+        entry = find_chunk(pool->free_chunks[--pool->free_count]);
+        pool->free_chunks[pool->free_count] = NULL;
+        ++pool->total_reused;
+    } else {
+        entry = calloc(1, sizeof(*entry));
+        if (!entry) return NULL;
+        entry->base = keel_aligned_alloc(KEEL_CHUNK_SIZE, KEEL_CHUNK_SIZE);
+        if (!entry->base) {
+            free(entry);
+            return NULL;
+        }
+        entry->pool = pool;
+        entry->pool_link = &pool->owned_chunks;
+        entry->pool_next = pool->owned_chunks;
+        if (entry->pool_next) entry->pool_next->pool_link = &entry->pool_next;
+        pool->owned_chunks = entry;
+        size_t bucket = chunk_bucket(entry->base);
+        entry->hash_next = chunk_index[bucket];
+        chunk_index[bucket] = entry;
+        ++pool->total_allocated;
+    }
+    entry->state = CHUNK_LEASED;
+    ++pool->checked_out;
+    return entry;
+}
+
+static void release_chunk(chunk_record_t* entry, bool advise_reclaim) {
+    keel_chunk_pool_t* pool = entry->pool;
+    --pool->checked_out;
+    if (entry->state == CHUNK_FROZEN) {
+        entry->state = CHUNK_FROZEN_RETURNED;
+        return;
+    }
+    if (pool->closed || pool->free_count == KEEL_CHUNK_POOL_CAP) {
+        delete_chunk(entry);
+        return;
+    }
+#if defined(MADV_FREE)
+    if ((advise_reclaim || pool->free_count >= KEEL_CHUNK_POOL_RECLAIM_WATERMARK) &&
+        madvise(entry->base, KEEL_CHUNK_SIZE, MADV_FREE) == 0) {
+        ++pool->lazy_reclaims;
+    }
+#else
+    (void)advise_reclaim;
+#endif
+    entry->kind = CHUNK_RAW;
+    entry->slab = NULL;
+    entry->state = CHUNK_CACHED;
+    pool->free_chunks[pool->free_count++] = entry->base;
+}
+
+void keel_chunk_pool_init(keel_chunk_pool_t* pool) { memset(pool, 0, sizeof(*pool)); }
+
+void* keel_chunk_pool_acquire_64k(keel_chunk_pool_t* pool) {
+    if (!pool) return NULL;
+    lock_chunks();
+    chunk_record_t* entry = acquire_chunk(pool);
+    void* base = entry ? entry->base : NULL;
+    unlock_chunks();
+    return base;
+}
+
+void keel_chunk_pool_release_64k(keel_chunk_pool_t* pool, void* chunk, bool madv_free) {
+    if (!pool || !chunk) return;
+    lock_chunks();
+    chunk_record_t* entry = find_chunk(chunk);
+    if (entry && entry->pool == pool &&
+        (entry->state == CHUNK_LEASED || entry->state == CHUNK_FROZEN)) {
+        release_chunk(entry, madv_free);
+    }
+    unlock_chunks();
+}
+
+void keel_chunk_pool_freeze_64k(keel_chunk_pool_t* pool, void* chunk) {
+    if (!pool || !chunk) return;
+    lock_chunks();
+    chunk_record_t* entry = find_chunk(chunk);
+    if (entry && entry->pool == pool && entry->state == CHUNK_LEASED) {
+        entry->state = CHUNK_FROZEN;
+        if (pool->frozen_count < KEEL_CHUNK_POOL_CAP) {
+            pool->frozen_chunks[pool->frozen_count++] = chunk;
+        }
+        ++pool->total_frozen;
+    }
+    unlock_chunks();
+}
+
+bool keel_chunk_pool_is_frozen(const keel_chunk_pool_t* pool, const void* chunk) {
+    if (!pool || !chunk) return false;
+    lock_chunks();
+    chunk_record_t* entry = find_chunk(chunk);
+    bool frozen = entry && entry->pool == pool &&
+                  (entry->state == CHUNK_FROZEN || entry->state == CHUNK_FROZEN_RETURNED);
+    unlock_chunks();
+    return frozen;
+}
+
+keel_chunk_pool_stats_t keel_chunk_pool_stats(const keel_chunk_pool_t* pool) {
+    keel_chunk_pool_stats_t stats = {0};
+    if (!pool) return stats;
+    lock_chunks();
+    stats = (keel_chunk_pool_stats_t){
+        pool->checked_out, pool->free_count, pool->closed ? 0 : pool->total_frozen,
+        pool->total_allocated, pool->total_reused, pool->lazy_reclaims,
+    };
+    unlock_chunks();
+    return stats;
+}
+
+keel_chunk_pool_stats_t keel_global_chunk_pool_stats(void) {
+    return keel_chunk_pool_stats(&global_chunks);
+}
+
+void keel_chunk_pool_destroy(keel_chunk_pool_t* pool) {
+    if (!pool) return;
+    lock_chunks();
+    pool->closed = true;
+    chunk_record_t* entry = pool->owned_chunks;
+    while (entry) {
+        chunk_record_t* next = entry->pool_next;
+        if (entry->state == CHUNK_CACHED || entry->state == CHUNK_FROZEN_RETURNED) {
+            delete_chunk(entry);
+        } else if (entry->state == CHUNK_FROZEN) {
+            /* A native I/O owner may still access this address indefinitely. */
+            --pool->checked_out;
+            detach_chunk(entry);
+        }
+        entry = next;
+    }
+    memset(pool->free_chunks, 0, sizeof(pool->free_chunks));
+    memset(pool->frozen_chunks, 0, sizeof(pool->frozen_chunks));
+    pool->free_count = pool->frozen_count = 0;
+    unlock_chunks();
+}
+
+#define ARENA_ALIGNMENT 64
+#define ALIGN_TO(value, alignment) (((value) + (alignment) - 1) & ~((alignment) - 1))
+#define ARENA_START ALIGN_TO(sizeof(keel_chunk_hdr_t), 16)
+#define SLAB_START ALIGN_TO(sizeof(keel_chunk_hdr_t), ARENA_ALIGNMENT)
+
+static void init_managed_chunk(chunk_record_t* entry, enum chunk_kind kind, uint64_t mgr_id) {
+    keel_chunk_hdr_t* hdr = entry->base;
+    memset(hdr, 0, sizeof(*hdr));
+    hdr->generation = next_generation++;
+    hdr->mgr_id = mgr_id;
+    hdr->used_bytes = kind == CHUNK_ARENA ? ARENA_START : SLAB_START;
+    entry->kind = kind;
+}
+
+static _Atomic int32_t* active_borrows(keel_chunk_hdr_t* hdr) {
+    return (_Atomic int32_t*)&hdr->active_borrows;
+}
+
+static _Atomic int8_t* slot_borrows(keel_chunk_hdr_t* hdr, size_t slot) {
+    return (_Atomic int8_t*)&hdr->slot_borrows[slot];
 }
 
 keel_chunk_mgr_t* keel_chunk_mgr_create(int64_t budget_bytes) {
-    keel_chunk_mgr_t* mgr = (keel_chunk_mgr_t*)calloc(1, sizeof(keel_chunk_mgr_t));
+    keel_chunk_mgr_t* mgr = calloc(1, sizeof(*mgr));
     if (!mgr) return NULL;
-    keel_chunk_hdr_t* c = acquire_aligned_chunk();
-    if (!c) { free(mgr); return NULL; }
-    uint64_t id = atomic_fetch_add(&g_next_mgr_id, 1);
-    c->mgr_id = id;
-    c->destroyed = false;
-    c->used_bytes = (int64_t)hdr_aligned_offset();
-    mgr->chunk = c;
-    mgr->mgr_id = id;
-    mgr->generation = c->generation;
-    mgr->budget_bytes = budget_bytes > 0 ? budget_bytes : (int64_t)KEEL_CHUNK_SIZE;
+    lock_chunks();
+    chunk_record_t* entry = acquire_chunk(&global_chunks);
+    if (entry) {
+        init_managed_chunk(entry, CHUNK_ARENA, next_mgr_id++);
+        mgr->chunk = entry->base;
+        mgr->mgr_id = mgr->chunk->mgr_id;
+        mgr->generation = mgr->chunk->generation;
+        mgr->budget_bytes = budget_bytes > 0 ? budget_bytes : (int64_t)KEEL_CHUNK_SIZE;
+    }
+    unlock_chunks();
+    if (!entry) { free(mgr); return NULL; }
     return mgr;
 }
 
 void keel_chunk_mgr_destroy(keel_chunk_mgr_t* mgr) {
-    if (!mgr || !mgr->chunk) return;
-    keel_chunk_hdr_t* c = mgr->chunk;
-    c->destroyed = true;
-    c->generation += 1;  // Invalidate all existing pointers to this chunk without munmap!
-    c->live_objects = 0;
-    if (g_chunk_pool_len < KEEL_POOL_CAP) {
-        g_chunk_pool[g_chunk_pool_len++] = c;
+    if (!mgr) return;
+    lock_chunks();
+    keel_chunk_hdr_t* hdr = mgr->chunk;
+    if (hdr) {
+        mgr->chunk = NULL;
+        hdr->destroyed = true;
+        hdr->live_objects = 0;
+        if (atomic_load_explicit(active_borrows(hdr), memory_order_relaxed) == 0) {
+            release_chunk(find_chunk(hdr), false);
+        }
     }
-    mgr->chunk = NULL;
-    // Keep handle tombstone intact so post-destroy alloc deterministically traps
+    unlock_chunks();
+}
+
+void keel_chunk_mgr_dispose(keel_chunk_mgr_t* mgr) {
+    keel_chunk_mgr_destroy(mgr);
+    free(mgr);
+}
+
+keel_chunk_mgr_stats_t keel_chunk_mgr_stats(const keel_chunk_mgr_t* mgr) {
+    keel_chunk_mgr_stats_t stats = {0};
+    if (!mgr) return stats;
+    lock_chunks();
+    keel_chunk_hdr_t* hdr = mgr->chunk;
+    if (hdr) {
+        stats = (keel_chunk_mgr_stats_t){hdr->used_bytes, hdr->live_objects,
+            atomic_load_explicit(active_borrows(hdr), memory_order_relaxed)};
+    }
+    unlock_chunks();
+    return stats;
 }
 
 keel_managed_ref_t keel_chunk_mgr_alloc(keel_chunk_mgr_t* mgr, size_t size) {
-    keel_managed_ref_t empty = {NULL, 0};
-    if (!mgr || !mgr->chunk || mgr->chunk->destroyed) return empty;
-    size_t aligned = (size + 63ULL) & ~63ULL;
-    if (aligned == 0) aligned = 64;
-    if (mgr->chunk->used_bytes + (int64_t)aligned > mgr->budget_bytes ||
-        mgr->chunk->used_bytes + (int64_t)aligned > (int64_t)KEEL_CHUNK_SIZE) {
-        return empty;
+    keel_managed_ref_t ref = {NULL, 0};
+    if (!mgr || size > KEEL_CHUNK_SIZE - ARENA_START) return ref;
+    size_t aligned = ALIGN_TO(size ? size : 1, ARENA_ALIGNMENT);
+    lock_chunks();
+    keel_chunk_hdr_t* hdr = mgr->chunk;
+    if (hdr && hdr->used_bytes + (int64_t)aligned <= mgr->budget_bytes &&
+        hdr->used_bytes + (int64_t)aligned <= (int64_t)KEEL_CHUNK_SIZE) {
+        ref = (keel_managed_ref_t){(uint8_t*)hdr + hdr->used_bytes, mgr->generation};
+        hdr->used_bytes += (int64_t)aligned;
+        ++hdr->live_objects;
     }
-    void* ptr = (uint8_t*)mgr->chunk + mgr->chunk->used_bytes;
-    mgr->chunk->used_bytes += (int64_t)aligned;
-    mgr->chunk->live_objects += 1;
-    keel_managed_ref_t ref = {ptr, mgr->generation};
+    unlock_chunks();
     return ref;
 }
 
-keel_chunk_hdr_t* keel_chunk_from_ptr(const void* ptr) {
-    if (!ptr) return NULL;
-    return (keel_chunk_hdr_t*)((uintptr_t)ptr & KEEL_CHUNK_MASK);
+static bool arena_contains(const keel_chunk_hdr_t* hdr, const void* ptr) {
+    uintptr_t offset = (uintptr_t)ptr - (uintptr_t)hdr;
+    return offset >= ARENA_START && offset < (uintptr_t)hdr->used_bytes;
 }
 
 bool keel_chunk_validate(keel_managed_ref_t ref) {
     if (!ref.ptr) return false;
+    lock_chunks();
     keel_chunk_hdr_t* hdr = keel_chunk_from_ptr(ref.ptr);
-    return !hdr->destroyed && hdr->generation == ref.generation;
+    chunk_record_t* entry = find_chunk(hdr);
+    bool valid = entry && entry->kind == CHUNK_ARENA && !hdr->destroyed &&
+                 hdr->generation == ref.generation && arena_contains(hdr, ref.ptr);
+    unlock_chunks();
+    return valid;
 }
 
-bool keel_borrow_read_begin(const void* ptr) {
-    keel_chunk_hdr_t* hdr = keel_chunk_from_ptr(ptr);
-    if (!hdr || hdr->destroyed) return false;
-    size_t idx = slot_index_of(hdr, ptr);
-    if (hdr->slot_borrows[idx] < 0) return false;  // Exclusive write active -> conflict!
-    hdr->slot_borrows[idx] += 1;
-    hdr->active_borrows += 1;
+typedef struct keel_pool_slot {
+    struct keel_pool_slot* next_free;
+    keel_pool_slab_t* slab;
+    uint64_t generation;
+    bool live;
+} pool_slot_t;
+
+struct keel_pool_mgr {
+    size_t stride;
+    size_t slots_per_slab;
+    keel_pool_slab_t* slabs;
+    pool_slot_t* free_slots;
+    keel_pool_mgr_stats_t stats;
+};
+
+struct keel_pool_slab {
+    keel_pool_slab_t* next;
+    keel_pool_mgr_t* mgr;
+    chunk_record_t* entry;
+    pool_slot_t slots[];
+};
+
+keel_pool_mgr_t* keel_pool_mgr_create(size_t object_size) {
+    if (!object_size || object_size > KEEL_CHUNK_SIZE - SLAB_START) return NULL;
+    keel_pool_mgr_t* mgr = calloc(1, sizeof(*mgr));
+    if (mgr) {
+        mgr->stride = ALIGN_TO(object_size, ARENA_ALIGNMENT);
+        mgr->slots_per_slab = (KEEL_CHUNK_SIZE - SLAB_START) / mgr->stride;
+    }
+    return mgr;
+}
+
+static bool add_slab(keel_pool_mgr_t* mgr) {
+    size_t count = mgr->slots_per_slab;
+    keel_pool_slab_t* slab = calloc(1, sizeof(*slab) + count * sizeof(pool_slot_t));
+    if (!slab) return false;
+    chunk_record_t* entry = acquire_chunk(&global_chunks);
+    if (!entry) { free(slab); return false; }
+    init_managed_chunk(entry, CHUNK_SLAB, 0);
+    entry->slab = slab;
+    slab->entry = entry;
+    slab->mgr = mgr;
+    slab->next = mgr->slabs;
+    mgr->slabs = slab;
+    for (size_t i = count; i > 0; --i) {
+        pool_slot_t* slot = &slab->slots[i - 1];
+        slot->slab = slab;
+        slot->next_free = mgr->free_slots;
+        mgr->free_slots = slot;
+    }
+    ++mgr->stats.slab_count;
+    mgr->stats.capacity += count;
     return true;
 }
 
-void keel_borrow_read_end(const void* ptr) {
-    keel_chunk_hdr_t* hdr = keel_chunk_from_ptr(ptr);
-    if (!hdr) return;
-    size_t idx = slot_index_of(hdr, ptr);
-    if (hdr->slot_borrows[idx] > 0) {
-        hdr->slot_borrows[idx] -= 1;
-        hdr->active_borrows -= 1;
+keel_managed_ref_t keel_pool_mgr_alloc_raw(keel_pool_mgr_t* mgr) {
+    keel_managed_ref_t ref = {NULL, 0};
+    if (!mgr) return ref;
+    lock_chunks();
+    if (mgr->free_slots || add_slab(mgr)) {
+        pool_slot_t* slot = mgr->free_slots;
+        mgr->free_slots = slot->next_free;
+        if (slot->generation) ++mgr->stats.total_reused;
+        slot->generation = next_generation++;
+        slot->live = true;
+        ++mgr->stats.live_objects;
+        size_t offset = SLAB_START + (size_t)(slot - slot->slab->slots) * mgr->stride;
+        ref = (keel_managed_ref_t){(uint8_t*)slot->slab->entry->base + offset, slot->generation};
     }
+    unlock_chunks();
+    return ref;
 }
 
-bool keel_borrow_write_begin(const void* ptr) {
-    keel_chunk_hdr_t* hdr = keel_chunk_from_ptr(ptr);
-    if (!hdr || hdr->destroyed) return false;
-    size_t idx = slot_index_of(hdr, ptr);
-    if (hdr->slot_borrows[idx] != 0) return false;  // Any active read or write -> conflict!
-    hdr->slot_borrows[idx] = -1;
-    hdr->active_borrows += 1;
+static pool_slot_t* slab_slot(keel_pool_slab_t* slab, const void* ptr) {
+    uintptr_t offset = (uintptr_t)ptr - (uintptr_t)slab->entry->base;
+    if (offset < SLAB_START) return NULL;
+    offset -= SLAB_START;
+    size_t index = offset / slab->mgr->stride;
+    if (index >= slab->mgr->slots_per_slab || offset % slab->mgr->stride) return NULL;
+    return &slab->slots[index];
+}
+
+static pool_slot_t* live_pool_slot(const keel_pool_mgr_t* mgr, keel_managed_ref_t ref) {
+    chunk_record_t* entry = find_chunk(keel_chunk_from_ptr(ref.ptr));
+    if (!entry || entry->kind != CHUNK_SLAB || entry->slab->mgr != mgr) return NULL;
+    pool_slot_t* slot = slab_slot(entry->slab, ref.ptr);
+    return slot && slot->live && slot->generation == ref.generation ? slot : NULL;
+}
+
+bool keel_pool_mgr_free_raw(keel_pool_mgr_t* mgr, keel_managed_ref_t ref) {
+    if (!mgr || !ref.ptr) return false;
+    lock_chunks();
+    pool_slot_t* slot = live_pool_slot(mgr, ref);
+    bool freed = false;
+    if (slot) {
+        size_t index = (size_t)(slot - slot->slab->slots);
+        if (!atomic_load_explicit(slot_borrows(slot->slab->entry->base, index), memory_order_relaxed)) {
+            slot->live = false;
+            slot->next_free = mgr->free_slots;
+            mgr->free_slots = slot;
+            --mgr->stats.live_objects;
+            freed = true;
+        }
+    }
+    unlock_chunks();
+    return freed;
+}
+
+bool keel_pool_mgr_validate(const keel_pool_mgr_t* mgr, keel_managed_ref_t ref) {
+    if (!mgr || !ref.ptr) return false;
+    lock_chunks();
+    bool valid = live_pool_slot(mgr, ref) != NULL;
+    unlock_chunks();
+    return valid;
+}
+
+keel_pool_mgr_stats_t keel_pool_mgr_stats(const keel_pool_mgr_t* mgr) {
+    keel_pool_mgr_stats_t stats = {0};
+    if (!mgr) return stats;
+    lock_chunks();
+    stats = mgr->stats;
+    unlock_chunks();
+    return stats;
+}
+
+bool keel_pool_mgr_destroy(keel_pool_mgr_t* mgr) {
+    if (!mgr) return true;
+    lock_chunks();
+    if (mgr->stats.active_borrows) {
+        unlock_chunks();
+        return false;
+    }
+    while (mgr->slabs) {
+        keel_pool_slab_t* slab = mgr->slabs;
+        mgr->slabs = slab->next;
+        release_chunk(slab->entry, false);
+        free(slab);
+    }
+    unlock_chunks();
+    free(mgr);
     return true;
 }
 
-void keel_borrow_write_end(const void* ptr) {
-    keel_chunk_hdr_t* hdr = keel_chunk_from_ptr(ptr);
-    if (!hdr) return;
-    size_t idx = slot_index_of(hdr, ptr);
-    if (hdr->slot_borrows[idx] == -1) {
-        hdr->slot_borrows[idx] = 0;
-        hdr->active_borrows -= 1;
+static bool borrow_slot(chunk_record_t* entry, const void* ptr, bool ending, size_t* index) {
+    keel_chunk_hdr_t* hdr = entry->base;
+    if (entry->kind == CHUNK_ARENA && (ending || !hdr->destroyed) && arena_contains(hdr, ptr)) {
+        *index = ((uintptr_t)ptr - (uintptr_t)hdr) / ARENA_ALIGNMENT;
+        return true;
     }
+    if (entry->kind == CHUNK_SLAB) {
+        pool_slot_t* slot = slab_slot(entry->slab, ptr);
+        if (slot && slot->live) {
+            *index = (size_t)(slot - entry->slab->slots);
+            return true;
+        }
+    }
+    return false;
 }
 
-#include "keel/runtime/rt_alloc.h"
-#if !defined(_WIN32)
-#include <sys/mman.h>
-#endif
+static bool adjust_borrow(const void* ptr, bool write, bool ending) {
+    if (!ptr) return false;
+    lock_chunks();
+    chunk_record_t* entry = find_chunk(keel_chunk_from_ptr(ptr));
+    size_t index;
+    bool changed = false;
+    if (entry && borrow_slot(entry, ptr, ending, &index)) {
+        keel_chunk_hdr_t* hdr = entry->base;
+        _Atomic int8_t* counter = slot_borrows(hdr, index);
+        int8_t count = atomic_load_explicit(counter, memory_order_relaxed);
+        changed = write ? count == (ending ? -1 : 0)
+                        : (ending ? count > 0 : count >= 0 && count < INT8_MAX);
+        if (changed) {
+            int delta = ending ? -1 : 1;
+            atomic_store_explicit(counter, write ? (ending ? 0 : -1) : count + delta,
+                                  memory_order_relaxed);
+            int32_t prior = atomic_fetch_add_explicit(active_borrows(hdr), delta, memory_order_relaxed);
+            if (entry->kind == CHUNK_SLAB) {
+                if (ending) --entry->slab->mgr->stats.active_borrows;
+                else ++entry->slab->mgr->stats.active_borrows;
+            } else if (ending && prior == 1 && hdr->destroyed) {
+                release_chunk(entry, false);
+            }
+        }
+    }
+    unlock_chunks();
+    return changed;
+}
+
+bool keel_borrow_read_begin(const void* ptr) { return adjust_borrow(ptr, false, false); }
+void keel_borrow_read_end(const void* ptr) { adjust_borrow(ptr, false, true); }
+bool keel_borrow_write_begin(const void* ptr) { return adjust_borrow(ptr, true, false); }
+void keel_borrow_write_end(const void* ptr) { adjust_borrow(ptr, true, true); }
 
 static bool is_pow2(size_t x) { return x > 0 && (x & (x - 1)) == 0; }
 
@@ -308,57 +689,4 @@ static void fault_free_fn(void* ctx, void* ptr, size_t size, size_t align) {
 keel_allocator_t keel_fault_allocator(keel_fault_alloc_t* fa) {
     keel_allocator_t a = {fa, fault_alloc_fn, fault_try_resize_fn, fault_realloc_fn, fault_free_fn};
     return a;
-}
-
-void keel_chunk_pool_init(keel_chunk_pool_t* pool) { memset(pool, 0, sizeof(*pool)); }
-
-void* keel_chunk_pool_acquire_64k(keel_chunk_pool_t* pool) {
-    if (pool->free_count > 0) {
-        void* p = pool->free_chunks[--pool->free_count];
-        pool->total_reused++;
-        return p;
-    }
-    void* p = keel_aligned_alloc(KEEL_CHUNK_SIZE, KEEL_CHUNK_SIZE);
-    if (p) pool->total_allocated++;
-    return p;
-}
-
-void keel_chunk_pool_release_64k(keel_chunk_pool_t* pool, void* chunk, bool madv_free) {
-    if (!chunk) return;
-    if (keel_chunk_pool_is_frozen(pool, chunk)) return;  // Never reuse frozen I/O chunk!
-    if (madv_free) {
-#if !defined(_WIN32)
-#ifdef MADV_FREE
-        madvise(chunk, KEEL_CHUNK_SIZE, MADV_FREE);
-#else
-        madvise(chunk, KEEL_CHUNK_SIZE, MADV_DONTNEED);
-#endif
-#endif
-    }
-    if (pool->free_count < KEEL_CHUNK_POOL_CAP) {
-        pool->free_chunks[pool->free_count++] = chunk;
-    } else {
-        keel_aligned_free(chunk);
-    }
-}
-
-void keel_chunk_pool_freeze_64k(keel_chunk_pool_t* pool, void* chunk) {
-    if (!chunk || keel_chunk_pool_is_frozen(pool, chunk)) return;
-    if (pool->frozen_count < KEEL_CHUNK_POOL_CAP) {
-        pool->frozen_chunks[pool->frozen_count++] = chunk;
-        pool->total_frozen++;
-    }
-}
-
-bool keel_chunk_pool_is_frozen(const keel_chunk_pool_t* pool, const void* chunk) {
-    for (size_t i = 0; i < pool->frozen_count; ++i) {
-        if (pool->frozen_chunks[i] == chunk) return true;
-    }
-    return false;
-}
-
-void keel_chunk_pool_destroy(keel_chunk_pool_t* pool) {
-    for (size_t i = 0; i < pool->free_count; ++i) keel_aligned_free(pool->free_chunks[i]);
-    pool->free_count = 0;
-    // Frozen chunks are intentionally kept isolated until process exit
 }
