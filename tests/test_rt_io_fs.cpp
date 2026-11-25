@@ -780,9 +780,16 @@ void test_osfs_atomic_visibility() {
     const std::string old(8192, 'a');
     const std::string fresh(16384, 'b');
     require(atomic_write(disk, "record", old) == KEEL_IO_OK, "visibility setup failed");
-    std::binary_semaphore started{0};
+#if defined(_WIN32)
+    constexpr size_t reader_count = 4;
+    constexpr int replacements = 128;
+#else
+    constexpr size_t reader_count = 1;
+    constexpr int replacements = 24;
+#endif
+    std::counting_semaphore<reader_count> started{0};
     std::atomic<bool> done{false};
-    std::thread reader([&] {
+    auto read_while_replacing = [&] {
         std::array<uint8_t, 16384> bytes{};
         bool first_read = true;
         do {
@@ -796,13 +803,16 @@ void test_osfs_atomic_visibility() {
                 first_read = false;
             }
         } while (!done.load(std::memory_order_acquire));
-    });
-    require(started.try_acquire_for(2s), "atomic reader did not start");
-    for (int i = 0; i < 24; ++i)
+    };
+    std::array<std::thread, reader_count> readers;
+    for (auto& reader : readers) reader = std::thread(read_while_replacing);
+    for (size_t i = 0; i < reader_count; ++i)
+        require(started.try_acquire_for(2s), "atomic reader did not start");
+    for (int i = 0; i < replacements; ++i)
         require(atomic_write(disk, "record", i % 2 ? old : fresh) == KEEL_IO_OK,
                 "concurrent atomic replacement failed");
     done.store(true, std::memory_order_release);
-    reader.join();
+    for (auto& reader : readers) reader.join();
 }
 
 #if !defined(_WIN32)

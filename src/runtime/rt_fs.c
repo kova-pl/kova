@@ -500,7 +500,7 @@ static keel_io_err_t osfs_open_file(keel_osfs_root_t* root, osfs_handle_t parent
     bool is_dir;
     ACCESS_MASK access = write ? FILE_WRITE_DATA | FILE_APPEND_DATA : FILE_READ_DATA;
     if (exclusive) access |= DELETE;
-    ULONG sharing = exclusive ? 0 : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    ULONG sharing = exclusive ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     ULONG disposition = exclusive ? OSFS_NT_CREATE : (write ? OSFS_NT_OPEN_IF : OSFS_NT_OPEN);
     keel_io_err_t result = osfs_nt_child(root, parent, name, access, sharing, disposition,
                                        OSFS_NT_OPEN_REPARSE, out, &is_dir);
