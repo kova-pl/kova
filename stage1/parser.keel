@@ -411,20 +411,22 @@ fn parse_postfix_tail(st: CompilerState, initial: String) -> String {
         if !consume_kind(st, 46) {
             break
         }
-        value = resolve_numeric(st, value, -1)
-        if get_last_ty(st) == 0 && peek_kind_at(st, 1) == 40 && is_integer_operation(peek_text(st)) {
+        let receiver_ty: i64 = get_last_ty(st)
+        if aggregate_kind(st, receiver_ty) == 0 && peek_kind_at(st, 1) == 40 && is_integer_operation(peek_text(st)) {
             let pos: i64 = cur_pos(st)
             let op: String = peek_text(st)
-            let receiver_ty: i64 = get_last_ty(st)
             advance(st)
             advance(st)
             let operands: i64 = operand_list()
             add_operand(operands, value, "", receiver_ty)
-            value = parse_integer_operation(st, pos, op, operands, 2)
-        } else if peek_kind_at(st, 1) == 40 || peek_kind_at(st, 1) == 91 {
-            value = parse_method_call(st, get_last_ty(st), value, true)
+            value = parse_integer_operation(st, pos, op, operands)
         } else {
-            value = parse_field(st, value)
+            value = resolve_numeric(st, value, -1)
+            if peek_kind_at(st, 1) == 40 || peek_kind_at(st, 1) == 91 {
+                value = parse_method_call(st, get_last_ty(st), value, true)
+            } else {
+                value = parse_field(st, value)
+            }
         }
     }
     return value
@@ -453,19 +455,52 @@ fn is_integer_operation(name: String) -> bool {
         str_eq(name, "saturating_add") || str_eq(name, "saturating_sub") || str_eq(name, "saturating_mul")
 }
 
-fn parse_integer_operation(st: CompilerState, pos: i64, name: String, operands: i64, arity: i64) -> String {
-    let params: i64 = ivec_new()
-    let _first: i64 = ivec_push(params, 0)
-    if arity == 2 {
-        let _second: i64 = ivec_push(params, 0)
+fn parse_integer_operation(st: CompilerState, pos: i64, name: String, operands: i64) -> String {
+    let argc: i64 = collect_arguments(st, name, 0, operands, true)
+    check_call_arity(st, pos, name, 2, argc)
+    if argc != 2 {
+        set_last_ty(st, -1)
+        return "(int 0)"
     }
-    let args: String = parse_arguments(st, pos, name, params, operands)
-    let mut ty: i64 = 0
-    if str_starts_with(name, "checked_") {
-        ty = 5
+    let types: i64 = ivec_get(operands, 2)
+    let lhs: i64 = ivec_get(types, 0)
+    let rhs: i64 = ivec_get(types, 1)
+    let checked: bool = str_starts_with(name, "checked_")
+    let mut ty: i64 = lhs
+    if deferred_numeric(lhs) {
+        ty = rhs
+        if deferred_numeric(rhs) {
+            ty = integer_operation_hint(st, checked)
+        }
+    }
+    if !is_integer_type(ty) {
+        if ty >= 0 {
+            report_error_at(st, pos, "E0202", "`" ++ name ++ "` requires integer operands")
+        }
+        set_last_ty(st, -1)
+        return "(int 0)"
+    }
+    coerce_operand(st, operands, 0, pos, ty, name)
+    coerce_operand(st, operands, 1, pos, ty, name)
+    let args: String = emit_arguments(st, operands)
+    if checked {
+        ty = option_type(st, pos, ty)
     }
     set_last_ty(st, ty)
     return "(intop " ++ name ++ args ++ ")"
+}
+
+fn integer_operation_hint(st: CompilerState, checked: bool) -> i64 {
+    let mut expected: i64 = read_state_cell(st.expected_expr_ty)
+    if checked && aggregate_kind(st, expected) == 4 {
+        expected = type_component(st, expected, 0)
+    } else if checked && peek_kind(st) != 22 {
+        expected = -1
+    }
+    if is_integer_type(expected) && !at_kw(st, "as") && peek_kind(st) != 46 {
+        return expected
+    }
+    return 0
 }
 
 fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> String {
@@ -479,7 +514,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
         report_error_at(st, pos, "E0202", "incorrect number of type arguments for `" ++ name ++ "`")
     }
     if id < 0 && is_integer_operation(name) {
-        return parse_integer_operation(st, pos, name, operands, 2)
+        return parse_integer_operation(st, pos, name, operands)
     }
     let mut params: i64 = 0
     let mut ret_ty: i64 = -1
@@ -692,6 +727,14 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
 }
 
 fn parse_arguments(st: CompilerState, pos: i64, name: String, params: i64, operands: i64) -> String {
+    let argc: i64 = collect_arguments(st, name, params, operands, false)
+    if params != 0 {
+        check_call_arity(st, pos, name, ivec_len(params), argc)
+    }
+    return emit_arguments(st, operands)
+}
+
+fn collect_arguments(st: CompilerState, name: String, params: i64, operands: i64, defer_numbers: bool) -> i64 {
     let arity: i64 = ivec_len(params)
     let mut argc: i64 = svec_len(ivec_get(operands, 0))
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
@@ -700,7 +743,7 @@ fn parse_arguments(st: CompilerState, pos: i64, name: String, params: i64, opera
         if argc < arity {
             expected = ivec_get(params, argc)
         }
-        parse_typed_operand(st, operands, expected)
+        capture_operand(st, operands, expected, defer_numbers)
         if expected >= 0 {
             coerce_operand(st, operands, argc, arg_pos, expected, name)
         }
@@ -709,11 +752,8 @@ fn parse_arguments(st: CompilerState, pos: i64, name: String, params: i64, opera
             break
         }
     }
-    let closed: bool = expect_kind(st, 41, "`)` after arguments")
-    if closed && params != 0 {
-        check_call_arity(st, pos, name, arity, argc)
-    }
-    return emit_arguments(st, operands)
+    let _close: bool = expect_kind(st, 41, "`)` after arguments")
+    return argc
 }
 
 fn check_call_arity(st: CompilerState, pos: i64, name: String, arity: i64, argc: i64) {
