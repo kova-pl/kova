@@ -419,10 +419,16 @@ static keel_io_err_t osfs_nt_child(keel_osfs_root_t* root, osfs_handle_t parent,
     int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide, 256);
     if (!length) return KEEL_IO_INVALID_PATH;
     UNICODE_STRING relative = {
-        (USHORT)((length - 1) * sizeof(*wide)), (USHORT)(length * sizeof(*wide)), wide
+        .Length = (USHORT)((length - 1) * sizeof(*wide)),
+        .MaximumLength = (USHORT)(length * sizeof(*wide)),
+        .Buffer = wide,
     };
-    OBJECT_ATTRIBUTES obj = {sizeof(obj), parent, &relative, OSFS_NT_OBJ_IGNORE_CASE |
-                              OSFS_NT_OBJ_DONT_REPARSE, NULL, NULL};
+    OBJECT_ATTRIBUTES obj = {
+        .Length = sizeof(obj),
+        .RootDirectory = parent,
+        .ObjectName = &relative,
+        .Attributes = OSFS_NT_OBJ_IGNORE_CASE | OSFS_NT_OBJ_DONT_REPARSE,
+    };
     IO_STATUS_BLOCK io;
     osfs_handle_t handle;
     NTSTATUS status = root->create(&handle, access | SYNCHRONIZE | FILE_READ_ATTRIBUTES, &obj,
@@ -435,7 +441,10 @@ static keel_io_err_t osfs_nt_child(keel_osfs_root_t* root, osfs_handle_t parent,
     }
 
     keel_io_err_t result = osfs_checked_type(handle, is_dir);
-    if (result == KEEL_IO_OK) {
+    /* Validate paths on pinned directory handles. A regular file's name can
+     * disappear after open because a writer may atomically replace it. Its
+     * handle is still usable and was obtained relative to a checked parent. */
+    if (result == KEEL_IO_OK && *is_dir) {
         wchar_t* canonical = osfs_canonical_path(handle);
         size_t prefix = root->canonical_len;
         if (!canonical || wcsncmp(canonical, root->canonical, prefix) != 0 ||
