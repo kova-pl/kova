@@ -299,6 +299,10 @@ else
     )
 fi
 
+if [[ $gate == all ]]; then
+    positives+=("$root_dir/tests/fixtures/runtime_vthread/vthread_demo.keel")
+fi
+
 for source in "${positives[@]}"; do
     case "$source" in
         "$examples/test_suite_demo.keel") verify test "$source" 0 ;;
