@@ -24,7 +24,7 @@ fn find_annotation(st: CompilerState, records: i64, name: String) -> i64 {
     let mut i: i64 = 0
     while i < ivec_len(records) {
         let entry: i64 = ivec_get(records, i)
-        if str_eq(token_text(st, ivec_get(entry, 0)), name) { return entry }
+        if str_eq(annotation_name(entry), name) { return entry }
         i += 1
     }
     return 0
@@ -204,6 +204,12 @@ fn cfg_inactive(flags: i64) -> bool {
 fn read_annotation(st: CompilerState) -> i64 {
     let pos: i64 = cur_pos(st)
     if !expect_kind(st, 1, "an annotation name") { return 0 }
+    let mut name: String = token_text(st, pos)
+    while consume_kind(st, 46) {
+        let part: String = peek_text(st)
+        if !expect_kind(st, 1, "a qualified annotation name") { return 0 }
+        name = name ++ "." ++ part
+    }
     let entry: i64 = ivec_new()
     let _pos: i64 = ivec_push(entry, pos)
     let has_args: bool = consume_kind(st, 40)
@@ -221,14 +227,27 @@ fn read_annotation(st: CompilerState) -> i64 {
         }
     }
     let _end: i64 = ivec_push(entry, cur_pos(st))
+    let names: i64 = svec_new()
+    let _name: i64 = svec_push(names, name)
+    let _names: i64 = ivec_push(entry, names)
     if has_args { advance(st) }
     return entry
+}
+
+fn annotation_name(entry: i64) -> String {
+    return svec_get(ivec_get(entry, 3), 0)
+}
+
+fn annotation_qualifier_end(name: String) -> i64 {
+    let mut last: i64 = str_len(name) - 1
+    while last >= 0 && str_at(name, last) != 46 { last -= 1 }
+    return last
 }
 
 fn annotation_conflict(st: CompilerState, records: i64, index: i64, name: String) -> bool {
     let mut i: i64 = 0
     while i < index {
-        let other: String = token_text(st, ivec_get(ivec_get(records, i), 0))
+        let other: String = annotation_name(ivec_get(records, i))
         if (!annotation_repeatable(name) && str_eq(name, other)) ||
             (str_eq(name, "cold") && str_eq(other, "hot")) ||
             (str_eq(name, "hot") && str_eq(other, "cold")) ||
@@ -322,7 +341,7 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
     while i < ivec_len(records) {
         let entry: i64 = ivec_get(records, i)
         let pos: i64 = ivec_get(entry, 0)
-        let name: String = token_text(st, pos)
+        let name: String = annotation_name(entry)
         let targets: String = annotation_targets(name)
         if !str_eq(targets, "") && !annotation_has_target(targets, target) {
             report_error_at(st, pos, "E0801", "`@" ++ name ++ "` cannot target " ++ target)
@@ -335,7 +354,7 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
     let mut active: bool = true
     while i < ivec_len(records) {
         let entry: i64 = ivec_get(records, i)
-        if str_eq(token_text(st, ivec_get(entry, 0)), "cfg") {
+        if str_eq(annotation_name(entry), "cfg") {
             active = cfg_matches(st, entry) && active
         }
         i += 1
@@ -347,7 +366,7 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
     while i < ivec_len(records) {
         let entry: i64 = ivec_get(records, i)
         let pos: i64 = ivec_get(entry, 0)
-        let name: String = token_text(st, pos)
+        let name: String = annotation_name(entry)
         let targets: String = annotation_targets(name)
         let intrinsic: i64 = annotation_flag(name)
         if intrinsic != 0 { flags = add_decl_flag(flags, intrinsic) }
@@ -417,14 +436,17 @@ fn skip_inactive_declaration(st: CompilerState) {
 fn validate_schema_application(st: CompilerState, records: i64, index: i64, subject: i64, target: String) {
     let entry: i64 = ivec_get(records, index)
     let pos: i64 = ivec_get(entry, 0)
-    let name: String = token_text(st, pos)
-    let ty: i64 = lookup_aggregate(st, name)
+    let name: String = annotation_name(entry)
+    let qualifier: i64 = annotation_qualifier_end(name)
+    let bare: String = str_slice(name, qualifier + 1, str_len(name))
+    let ty: i64 = lookup_aggregate(st, bare)
     let declaration: i64 = ivec_get(aggregate_entry(st, ty), 0)
     let schema: i64 = annotation_named(st, declaration - 1, "annotation")
     let flags: i64 = ivec_get(aggregate_entry(st, ty), 7)
     let visible: bool = has_decl_flag(flags, 16) ||
         same_package(st, token_package(st, subject), token_package(st, declaration))
-    if ty < 0 || schema == 0 || !visible {
+    let qualified: bool = qualifier < 0 || str_eq(str_slice(name, 0, qualifier), package_name(st, declaration))
+    if ty < 0 || schema == 0 || !visible || !qualified {
         report_error_at(st, pos, "E0800", "unknown annotation `@" ++ name ++ "`")
         return
     }
@@ -433,10 +455,17 @@ fn validate_schema_application(st: CompilerState, records: i64, index: i64, subj
         return
     }
     let repeat: i64 = annotation_arg(st, schema, "repeatable")
-    if (repeat < 0 || !str_eq(token_text(st, repeat), "true")) &&
-        annotation_conflict(st, records, index, name) {
-        report_error_at(st, pos, "E0802", "duplicate annotation `@" ++ name ++ "`")
-        return
+    if repeat < 0 || !str_eq(token_text(st, repeat), "true") {
+        let mut i: i64 = 0
+        let full_name: String = package_name(st, declaration) ++ "." ++ bare
+        while i < index {
+            let other: String = annotation_name(ivec_get(records, i))
+            if str_eq(other, bare) || str_eq(other, full_name) {
+                report_error_at(st, pos, "E0802", "duplicate annotation `@" ++ name ++ "`")
+                return
+            }
+            i += 1
+        }
     }
     queue_schema_application(st, entry, ty)
 }
