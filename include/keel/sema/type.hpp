@@ -381,7 +381,8 @@ public:
     [[nodiscard]] bool is_error(SemTypeId id) const noexcept { return id == error_id_ || id == kInvalidType; }
     [[nodiscard]] bool is_unknown(SemTypeId id) const noexcept { return id == unknown_id_; }
     [[nodiscard]] bool is_heap_ref(SemTypeId id) const noexcept {
-        return id < types_.size() && std::holds_alternative<HeapRefSem>(types_[id].kind);
+        const auto* ref = id < types_.size() ? std::get_if<HeapRefSem>(&types_[id].kind) : nullptr;
+        return ref && !ref->is_ffi_pointer;
     }
     [[nodiscard]] bool is_result(SemTypeId id) const noexcept {
         return id < types_.size() && std::holds_alternative<ResultTypeSem>(types_[id].kind);

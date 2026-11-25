@@ -92,7 +92,9 @@ fn main() -> i64 {
         *memory = 6 * 7
         let value = *memory
         free(memory as *mut void)
-        if *p == expected && value == 42 { 0 } else { 1 }
+        let nullable = Some(strchr("foo", 122))
+        let wrapped = match nullable { .Some(_) => true, .None => false }
+        if *p == expected && value == 42 && wrapped { 0 } else { 1 }
     }
 }
 )");

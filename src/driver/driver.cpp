@@ -25,23 +25,40 @@
 namespace keel::driver {
 namespace {
 
-// The existing IR can address and load a field through a pointer. A one-field
-// record at offset zero lets native lowering reuse that operation for *p.
-void prepare_pointer_lowering(AstContext& ast, sema::TypePool& types) {
+// A dereference is an access to a one-field record at offset zero. Apply that
+// view only at the access itself so nullable pointers keep their own layout
+// in aggregates such as Option[*T].
+void prepare_pointer_lowering(AstContext& ast, sema::SemaResult& semantics) {
+    auto& types = semantics.types;
     const auto original_size = types.size();
+    std::vector<sema::SemTypeId> deref_view(original_size, sema::kInvalidType);
     for (sema::SemTypeId id = 0; id < original_size; ++id) {
         const auto* pointer = types.raw_pointer(id);
         if (!pointer) continue;
+        const auto pointee = pointer->pointee;
+        types.get(id).kind = sema::HeapRefSem{pointee, true};
+        if (pointee == types.void_type()) continue;
         sema::StructTypeSem storage;
         storage.name = "__keel_deref_" + std::to_string(id);
-        storage.fields.push_back({"value", pointer->pointee, true});
-        const auto record = types.add({std::move(storage)});
-        types.get(id).kind = sema::HeapRefSem{record, true};
+        storage.fields.push_back({"value", pointee, true});
+        deref_view[id] = types.make_heap_ref(types.add({std::move(storage)}));
     }
-    for (uint32_t i = 0; i < ast.exprs.size(); ++i) {
-        auto& expr = ast.exprs.get(i);
-        if (const auto* unary = std::get_if<UnaryExpr>(&expr.kind); unary && unary->op == TokenKind::Star)
-            expr.kind = FieldExpr{unary->operand, "value", {}};
+    const auto original_exprs = ast.exprs.size();
+    for (uint32_t i = 0; i < original_exprs; ++i) {
+        const auto& expr = ast.exprs.get(i);
+        const auto* unary = std::get_if<UnaryExpr>(&expr.kind);
+        if (!unary || unary->op != TokenKind::Star) continue;
+        const auto operand = unary->operand;
+        const auto view = ast.add_expr({expr.span, CastExpr{operand, {}}});
+        const auto record_view = [&](auto& expression_types) {
+            const auto source = expression_types.find(operand.index);
+            if (source != expression_types.end() && source->second < deref_view.size() &&
+                deref_view[source->second] != sema::kInvalidType)
+                expression_types[view.index] = deref_view[source->second];
+        };
+        record_view(semantics.expr_types);
+        for (auto& [name, expression_types] : semantics.mono_expr_types) record_view(expression_types);
+        ast.exprs.get(i).kind = FieldExpr{view, "value", {}};
     }
 }
 
@@ -523,7 +540,7 @@ int execute(const Options& opts) {
         if (!sema_res.types.raw_pointer(type)) continue;
         native_ast.emplace(prog.ast);
         native_sema.emplace(sema_res);
-        prepare_pointer_lowering(*native_ast, native_sema->types);
+        prepare_pointer_lowering(*native_ast, *native_sema);
         break;
     }
     ir::Lowerer lowerer(native_ast ? *native_ast : prog.ast, native_sema ? *native_sema : sema_res);
