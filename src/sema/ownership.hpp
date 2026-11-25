@@ -27,7 +27,7 @@ public:
 
 private:
     enum class Use { Read, Copy, Move, Observe, Discard, Return, Escape };
-    enum class Op { Nop, Init, Read, Copy, Move, Observe, Drop };
+    enum class Op { Nop, Init, Read, ReadParent, Copy, Move, Observe, Drop };
     enum class State : uint8_t { Uninitialized, Live, Moved, Handled };
     enum class Obligation { None, Unique, Result };
     using BindingId = size_t;
@@ -35,7 +35,7 @@ private:
 
     struct Binding {
         std::string name;
-        Obligation kind;
+        SemTypeId type;
         bool owned;
         bool captures_view;
         bool is_view;
@@ -45,6 +45,7 @@ private:
         BindingId binding = 0;
         Span span{};
         std::vector<NodeId> next;
+        std::string projection;
     };
     struct Deferred {
         ExprId expr;
@@ -85,12 +86,13 @@ private:
         if (from) graph_[*from].next.push_back(to);
     }
 
-    void event(Op op, BindingId binding, Span span) {
+    void event(Op op, BindingId binding, Span span, std::string projection = {}) {
         if (!cursor_) return;
         const auto next = node();
         graph_[next].op = op;
         graph_[next].binding = binding;
         graph_[next].span = span;
+        graph_[next].projection = std::move(projection);
         edge(cursor_, next);
         cursor_ = next;
     }
@@ -110,6 +112,13 @@ private:
         return {};
     }
 
+    std::string projection(ExprId id) const {
+        if (const auto* field = std::get_if<FieldExpr>(&ast_.exprs.get(id.index).kind)) {
+            return projection(field->base) + "." + field->field;
+        }
+        return {};
+    }
+
     SemTypeId type(ExprId id) const { return sema_.type_of(id, fn_); }
 
     Obligation obligation(SemTypeId type) const {
@@ -124,7 +133,7 @@ private:
             return;
         }
         const auto binding = bindings_.size();
-        bindings_.push_back({name, obligation(id), owned, captures_view, sema_.types.contains_view(id)});
+        bindings_.push_back({name, id, owned, captures_view, sema_.types.contains_view(id)});
         auto& scope = scopes_.back();
         scope.names[name] = binding;
         scope.locals.push_back(binding);
@@ -176,19 +185,19 @@ private:
         return binding && bindings_[*binding].captures_view;
     }
 
-    void use_place(BindingId binding, Use use, SemTypeId type, Span span) {
+    void use_place(BindingId binding, Use use, SemTypeId type, Span span, std::string projection = {}) {
         const auto kind = obligation(type);
         if (use == Use::Return && sema_.types.is_result(type)) use = Use::Move;
         if (use == Use::Observe && kind == Obligation::Unique) use = Use::Move;
         if (use == Use::Discard && kind != Obligation::None) {
-            event(Op::Drop, binding, span);
+            event(Op::Drop, binding, span, std::move(projection));
             return;
         }
         Op op = Op::Read;
         if (use == Use::Move) op = Op::Move;
         else if (use == Use::Observe && kind == Obligation::Result) op = Op::Observe;
-        else if (kind != Obligation::None && (use == Use::Copy || use == Use::Return || use == Use::Escape)) op = Op::Copy;
-        event(op, binding, span);
+        else if (use == Use::Copy || use == Use::Return || use == Use::Escape) op = Op::Copy;
+        event(op, binding, span, std::move(projection));
     }
 
     void exit_function(Span span) {
@@ -260,13 +269,18 @@ private:
                 expr(s.init, s.name == "_" ? Use::Discard : Use::Copy);
                 if (s.name != "_") bind(s.name, type(s.init), node.span, true, carries_view_closure(s.init));
             } else if constexpr (std::is_same_v<T, AssignStmt>) {
-                const auto& target = ast_.exprs.get(s.target.index).kind;
-                const bool whole = std::holds_alternative<IdentExpr>(target) && s.op == TokenKind::Eq;
-                if (!whole) expr(s.target, Use::Read);
-                expr(s.value, whole ? Use::Copy : Use::Escape);
-                if (const auto binding = place(s.target); binding && whole) {
-                    event(Op::Drop, *binding, node.span);
-                    event(Op::Init, *binding, node.span);
+                const auto binding = place(s.target);
+                const auto path = projection(s.target);
+                const bool replaces_place = binding && s.op == TokenKind::Eq;
+                if (replaces_place) {
+                    if (!path.empty()) event(Op::ReadParent, *binding, node.span, path);
+                } else {
+                    expr(s.target, Use::Read);
+                }
+                expr(s.value, path.empty() ? Use::Copy : Use::Escape);
+                if (replaces_place) {
+                    event(Op::Drop, *binding, node.span, path);
+                    event(Op::Init, *binding, node.span, path);
                     bindings_[*binding].captures_view |= carries_view_closure(s.value);
                 }
             } else if constexpr (std::is_same_v<T, ReturnStmt>) {
@@ -312,7 +326,7 @@ private:
             } else if constexpr (std::is_same_v<T, FieldExpr>) {
                 if (const auto binding = place(id)) {
                     if (capture_base_ && *binding < *capture_base_) captures_view_ |= bindings_[*binding].is_view;
-                    use_place(*binding, use, ty, node.span);
+                    use_place(*binding, use, ty, node.span, projection(id));
                 } else {
                     expr(e.base, Use::Read);
                     if (use == Use::Discard) discarded(ty, node.span);
@@ -448,63 +462,106 @@ private:
         }
     }
 
-    State transition(const Node& node, State state, const Binding& binding) {
-        if (node.op == Op::Init) return State::Live;
+    struct TrackedPlace {
+        std::string projection;
+        Obligation kind;
+    };
+
+    static bool covers(std::string_view outer, std::string_view inner) {
+        return outer.empty() || inner == outer ||
+            (inner.starts_with(outer) && inner.size() > outer.size() && inner[outer.size()] == '.');
+    }
+
+    static Op relevant_operation(const Node& node, const TrackedPlace& location) {
+        const bool same_or_outer = covers(node.projection, location.projection);
+        const bool parent = node.projection != location.projection && covers(location.projection, node.projection);
+        if (node.op == Op::ReadParent) return parent ? Op::Read : Op::Nop;
+        if (same_or_outer) return node.op;
+        if (parent && (node.op == Op::Read || node.op == Op::Copy || node.op == Op::Move || node.op == Op::Observe)) {
+            return Op::Read;
+        }
+        return Op::Nop;
+    }
+
+    void collect_places(SemTypeId type, const std::string& path, std::vector<TrackedPlace>& locations,
+                        std::unordered_set<SemTypeId>& active) const {
+        if (type >= sema_.types.size() || !active.insert(type).second) return;
+        const auto* structure = std::get_if<StructTypeSem>(&sema_.types.get(type).kind);
+        const auto kind = structure && !structure->is_unique ? Obligation::None : obligation(type);
+        if (kind != Obligation::None) locations.push_back({path, kind});
+        if (structure) {
+            for (const auto& field : structure->fields) collect_places(field.type, path + "." + field.name, locations, active);
+        }
+        active.erase(type);
+    }
+
+    State transition(Op operation, Span span, State state, const Binding& binding, const TrackedPlace& location) {
+        if (operation == Op::Init) return State::Live;
         if (state == State::Uninitialized) return state;
-        if (node.op == Op::Drop) {
+        const auto name = binding.name + location.projection;
+        if (operation == Op::Drop) {
             if (state == State::Live && binding.owned) {
-                if (binding.kind == Obligation::Unique) {
-                    error("E0709", node.span, "live `@unique` resource `" + binding.name + "` would be lost");
-                } else if (binding.kind == Obligation::Result) {
-                    error("E0711", node.span, "unobserved Result `" + binding.name + "` would be lost");
+                if (location.kind == Obligation::Unique) {
+                    error("E0709", span, "live `@unique` resource `" + name + "` would be lost");
+                } else if (location.kind == Obligation::Result) {
+                    error("E0711", span, "unobserved Result `" + name + "` would be lost");
                 }
             }
             return state;
         }
         if (state == State::Moved) {
-            error("E0208", node.span, "use of moved value `" + binding.name + "`");
+            error("E0208", span, "use of moved value `" + name + "`");
             return state;
         }
-        if (node.op == Op::Move) {
-            if (binding.kind == Obligation::Unique && !binding.owned) {
-                error("E0713", node.span, "cannot move borrowed `@unique` value `" + binding.name + "`");
+        if (operation == Op::Move) {
+            if (location.kind == Obligation::Unique && !binding.owned) {
+                error("E0713", span, "cannot move borrowed `@unique` value `" + name + "`");
             }
             return State::Moved;
         }
-        if (node.op == Op::Observe && binding.kind == Obligation::Result) return State::Handled;
-        if (node.op == Op::Copy && state == State::Live) {
-            if (binding.kind == Obligation::Unique) {
-                error("E0713", node.span, "implicit copy of `@unique` value `" + binding.name + "`; use `move`");
-            } else if (binding.kind == Obligation::Result) {
-                error("E0710", node.span, "implicit copy of unobserved Result `" + binding.name + "`");
+        if (operation == Op::Observe && location.kind == Obligation::Result) return State::Handled;
+        if (operation == Op::Copy && state == State::Live) {
+            if (location.kind == Obligation::Unique) {
+                error("E0713", span, "implicit copy of `@unique` value `" + name + "`; use `move`");
+            } else if (location.kind == Obligation::Result) {
+                error("E0710", span, "implicit copy of unobserved Result `" + name + "`");
             }
         }
         return state;
     }
 
     void solve() {
-        std::unordered_set<BindingId> tracked;
+        std::vector<std::vector<TrackedPlace>> locations(bindings_.size());
+        for (BindingId id = 0; id < bindings_.size(); ++id) {
+            std::unordered_set<SemTypeId> active;
+            collect_places(bindings_[id].type, {}, locations[id], active);
+        }
         for (const auto& node : graph_) {
-            if (node.op == Op::Move ||
-                (node.op == Op::Init && bindings_[node.binding].kind != Obligation::None)) tracked.insert(node.binding);
+            if (node.op != Op::Move) continue;
+            auto& paths = locations[node.binding];
+            if (std::ranges::none_of(paths, [&](const auto& slot) { return slot.projection == node.projection; })) {
+                paths.push_back({node.projection, Obligation::None});
+            }
         }
         for (BindingId id = 0; id < bindings_.size(); ++id) {
-            if (!tracked.contains(id)) continue;
-            std::vector<uint8_t> visited(graph_.size());
-            std::vector<std::pair<NodeId, State>> pending{{0, State::Uninitialized}};
-            while (!pending.empty()) {
-                const auto [index, input] = pending.back();
-                pending.pop_back();
-                const auto bit = static_cast<uint8_t>(1u << static_cast<unsigned>(input));
-                if (visited[index] & bit) continue;
-                visited[index] |= bit;
-                const auto& node = graph_[index];
-                const auto output = node.op != Op::Nop && node.binding == id
-                    ? transition(node, input, bindings_[id]) : input;
-                for (auto next : node.next) pending.emplace_back(next, output);
+            for (const auto& location : locations[id]) {
+                std::vector<uint8_t> visited(graph_.size());
+                std::vector<std::pair<NodeId, State>> pending{{0, State::Uninitialized}};
+                while (!pending.empty()) {
+                    const auto [index, input] = pending.back();
+                    pending.pop_back();
+                    const auto bit = static_cast<uint8_t>(1u << static_cast<unsigned>(input));
+                    if (visited[index] & bit) continue;
+                    visited[index] |= bit;
+                    const auto& node = graph_[index];
+                    const auto op = node.binding == id ? relevant_operation(node, location) : Op::Nop;
+                    const auto output = op == Op::Nop ? input : transition(op, node.span, input, bindings_[id], location);
+                    for (auto next : node.next) pending.emplace_back(next, output);
+                }
             }
         }
     }
+
 };
 
 void check_ownership(const AstContext& ast, DiagEngine& diag, const SemaResult& sema,

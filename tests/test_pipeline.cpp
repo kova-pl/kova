@@ -1291,6 +1291,22 @@ fn f() {
 }
 )");
 
+    expect_compile_error("E0709", resource + R"(
+fn f() {
+    let mut pair = Pair { ticket: Ticket { n: 1 } }
+    pair.ticket = Ticket { n: 2 }
+    pair.ticket.destroy()
+}
+)");
+    expect_compile_error("E0208", resource + R"(
+fn f() {
+    let pair = Pair { ticket: Ticket { n: 1 } }
+    let ticket = move pair.ticket
+    let n = pair.ticket.n
+    ticket.destroy()
+}
+)");
+
     const std::string fallible = "enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; ";
     expect_compile_error("E0710", fallible + "fn f() { let pending = fail(); let duplicate = pending }");
     expect_compile_error("E0710", fallible +
@@ -1327,6 +1343,8 @@ enum Value { Stored(Record), Empty }
 @unique struct Ticket { n: i64 }
 impl Ticket { fn destroy(self) { assert_eq(self.n, 1) } }
 
+struct Tickets { first: Ticket, second: Ticket }
+
 enum E { Fail }
 fn fallible() -> Result[i64, E] { return Err(E.Fail) }
 fn transfer() -> Result[i64, E] { let r = fallible(); return r }
@@ -1348,6 +1366,13 @@ fn main() -> i64 {
     let ticket = Ticket { n: 1 }
     let owned = move ticket
     defer owned.destroy()
+    let mut pair = Tickets { first: Ticket { n: 1 }, second: Ticket { n: 1 } }
+    let first = move pair.first
+    first.destroy()
+    assert_eq(pair.second.n, 1)
+    pair.first = Ticket { n: 1 }
+    pair.second.destroy()
+    pair.first.destroy()
     let pending = transfer()
     assert_eq(observe(pending), 21)
     let other = propagate()
