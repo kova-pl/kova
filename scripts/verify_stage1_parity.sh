@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue41|select|generators|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue41|select|generators|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue41|--gate=select|--gate=generators|--gate=stdlib-batteries)
+        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue41|--gate=select|--gate=generators|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -357,6 +357,16 @@ verify_issue38() {
     verify check "$fixtures/core_i38_neg_cmd_program.keel" 1 E0836
 }
 
+verify_issue39() {
+    verify run "$fixtures/core_i39_pos_const_generics.keel" 0
+    verify check "$fixtures/core_i39_neg_const_param_type.keel" 1 E0870
+    verify check "$fixtures/core_i39_neg_const_arithmetic.keel" 1 E0871
+    verify check "$fixtures/core_i39_neg_const_nonconstant.keel" 1 E0872
+    verify check "$fixtures/core_i39_neg_const_negative.keel" 1 E0873
+    verify check "$fixtures/core_i39_neg_const_overflow.keel" 1 E0873
+    verify check "$fixtures/core_i39_neg_const_conflict.keel" 1 E0874
+}
+
 verify_issue41() {
     verify run "$fixtures/core_i41_pos_patterns_guards.keel" 0
     verify check "$fixtures/core_i41_neg_or_bindings.keel" 1 E0840
@@ -417,6 +427,7 @@ verify_core() {
     verify_issue7
     verify_issue37
     verify_issue38
+    verify_issue39
     verify_issue41
     verify_select
     verify_generators
@@ -437,6 +448,7 @@ case "$gate" in
     issue7) verify_issue7 ;;
     issue37) verify_issue37 ;;
     issue38) verify_issue38 ;;
+    issue39) verify_issue39 ;;
     issue41) verify_issue41 ;;
     select) verify_select ;;
     generators) verify_generators ;;
