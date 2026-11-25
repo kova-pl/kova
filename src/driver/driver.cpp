@@ -3,6 +3,8 @@
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/build/manifest.hpp"
+#include "keel/build/options.hpp"
+#include "keel/build/step_dag.hpp"
 #include "keel/comptime/eval.hpp"
 #include "keel/driver/loader.hpp"
 #include "keel/frontend/formatter.hpp"
@@ -79,6 +81,20 @@ int run_cli(int argc, char** argv) {
             opts.eject_build = true;
         } else if (arg == "--release") {
             opts.release_opt = true;
+        } else if (arg == "--help" || arg == "-h") {
+            opts.build_help = true;
+        } else if (arg == "--system-libs") {
+            opts.system_libs = true;
+        } else if (arg.starts_with("--target=")) {
+            opts.target_triple = std::string(arg.substr(9));
+        } else if (arg.starts_with("-D") && arg.size() > 2) {
+            std::string_view kv = arg.substr(2);
+            size_t eq = kv.find('=');
+            if (eq != std::string_view::npos) {
+                opts.define_opts.emplace_back(std::string(kv.substr(0, eq)), std::string(kv.substr(eq + 1)));
+            } else {
+                opts.define_opts.emplace_back(std::string(kv), "true");
+            }
         } else if (arg == "--lib") {
             opts.init_mode = "lib";
         } else if (arg == "--bin") {
@@ -117,13 +133,56 @@ int execute(const Options& opts) {
             std::cerr << "error: " << err << "\n";
             return 1;
         }
-        auto dag = build::synthesize_default_dag(".", mod);
-        if (eff.eject_build) {
-            std::ofstream bf("build.keel");
-            bf << build::eject_build_keel(mod, dag);
-            return 0;
+        build::TargetTriple triple;
+        if (!build::TargetTriple::parse(eff.target_triple, triple)) {
+            std::cerr << "error: invalid target triple `" << eff.target_triple << "`\n";
+            return 1;
         }
-        eff.input_path = !dag.entry_bin.empty() ? dag.entry_bin : dag.entry_lib;
+        triple.system_libs = eff.system_libs;
+        if (!build::validate_links_native_unique({mod}, err)) {
+            std::cerr << "error: " << err << "\n";
+            return 1;
+        }
+        if (std::filesystem::exists("build.keel") && !eff.eject_build) {
+            std::ifstream bf("build.keel");
+            std::ostringstream bbuf;
+            bbuf << bf.rdbuf();
+            build::StepDag step_dag;
+            build::BuildOptions bopts;
+            build::BuildEvalResult eval_res;
+            if (!build::evaluate_build_keel(bbuf.str(), mod, triple.str(), step_dag, bopts, eval_res, err)) {
+                std::cerr << "error: " << err << "\n";
+                return 1;
+            }
+            if (eff.build_help) {
+                std::cout << bopts.render_help();
+                return 0;
+            }
+            for (const auto& [k, v] : eff.define_opts) {
+                if (!bopts.apply_flag(k, v, err)) {
+                    std::cerr << "error: " << err << "\n";
+                    return 1;
+                }
+            }
+            std::filesystem::create_directories(".keel-cache");
+            {
+                std::ofstream cfg_out(".keel-cache/build_cfg.keel");
+                cfg_out << bopts.emit_build_cfg_keel();
+            }
+            {
+                std::ofstream key_out(".keel-cache/graph.key");
+                key_out << eval_res.graph_key.to_hex() << "\n";
+            }
+            eff.input_path = eval_res.entry_source;
+        } else {
+            auto dag = build::synthesize_default_dag(".", mod);
+            if (eff.eject_build) {
+                std::ofstream bf("build.keel");
+                bf << build::eject_build_keel(mod, dag);
+                return 0;
+            }
+            eff.input_path = !dag.entry_bin.empty() ? dag.entry_bin : dag.entry_lib;
+        }
         if (eff.output_path == "a.out" && !mod.name.empty()) {
             std::filesystem::create_directories("keel-out/bin");
             eff.output_path = "keel-out/bin/" + mod.name;

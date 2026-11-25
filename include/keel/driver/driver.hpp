@@ -1,6 +1,8 @@
 #pragma once
 
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace keel::driver {
 
@@ -20,6 +22,10 @@ struct Options {
     bool eject_build = false;
     bool release_opt = false;
     std::string init_mode = "bin";
+    std::string target_triple = "x86_64-linux-gnu";
+    bool system_libs = false;
+    bool build_help = false;
+    std::vector<std::pair<std::string, std::string>> define_opts;
 };
 
 int run_cli(int argc, char** argv);
