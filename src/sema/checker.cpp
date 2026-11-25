@@ -291,6 +291,27 @@ bool transparent_layout(const TypePool& types, const StructTypeSem& type) {
     }) == 1;
 }
 
+bool bootstrap_foreign_signature(const TypePool& types, const FnSymbol& fn) {
+    const auto record = [&](SemTypeId type, std::string_view name, std::initializer_list<SemTypeId> fields) {
+        if (type >= types.size()) return false;
+        const auto* layout = std::get_if<StructTypeSem>(&types.get(type).kind);
+        return layout && layout->name == name && layout->defining_pkg == fn.defining_pkg &&
+            !layout->packed && !layout->alignment &&
+            std::ranges::equal(layout->fields, fields, {}, &StructFieldSem::type);
+    };
+    if (fn.defining_pkg == "std.cache" && fn.name == "keel_chunk_mgr_alloc") {
+        return fn.param_types == std::vector{types.i64_type(), types.i64_type()} &&
+            record(fn.ret_type, "NativeCacheBlock", {types.i64_type(), types.u64_type()});
+    }
+    if (fn.defining_pkg == "std.math" && fn.name == "memcpy" && fn.param_types.size() == 3 &&
+        fn.param_types[0] == fn.ret_type && fn.param_types[2] == types.i64_type() &&
+        types.is_heap_ref(fn.param_types[0]) && types.is_heap_ref(fn.param_types[1])) {
+        const auto target = std::get<HeapRefSem>(types.get(fn.param_types[0]).kind).inner;
+        const auto source = std::get<HeapRefSem>(types.get(fn.param_types[1]).kind).inner;
+        return record(target, "FloatBits", {types.u64_type()}) && record(source, "FloatValue", {types.f64_type()});
+    }
+    return false;
+}
 
 }  // namespace
 
@@ -1204,6 +1225,7 @@ void Checker::validate_impl(ConcreteImpl& impl) {
 }
 
 void Checker::collect_decls(const FileAst& file) {
+    std::unordered_map<const FnDecl*, FnSymbol> foreign_signatures;
     // 1. Register struct/enum names and generic templates
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
@@ -1307,6 +1329,8 @@ void Checker::collect_decls(const FileAst& file) {
                 sym.param_types.push_back(resolve_type(p.type));
             }
             sym.ret_type = resolve_fn_return(*fn, fn->name, d.span);
+            if (fn->is_extern && (!fn->from_metadata || fn->extern_abi == "c"))
+                foreign_signatures.emplace(fn, sym);
             res_.symbols.define_fn(std::move(sym));
         }
     }
@@ -1366,13 +1390,16 @@ void Checker::collect_decls(const FileAst& file) {
                 diag_.error("E0226", d.span, "extern requires a concrete, non-comptime C function");
                 continue;
             }
-            const auto* sig = res_.symbols.lookup_fn(fn->name);
-            if (!c_abi_type(res_.types, sig->ret_type, true))
+            const auto& sig = foreign_signatures.at(fn);
+            // These two bundled declarations model the existing bootstrap
+            // runtime ABI. Their calls still require the local unsafe scope.
+            if (!fn->from_metadata && !fn->is_pub && bootstrap_foreign_signature(res_.types, sig)) continue;
+            if (!c_abi_type(res_.types, sig.ret_type, true))
                 diag_.error("E0226", fn->ret_type.valid() ? ast_.types.get(fn->ret_type.index).span : d.span,
                             "extern C return type must be C-ABI compatible");
-            for (size_t i = 0; i < sig->param_types.size(); ++i) {
+            for (size_t i = 0; i < sig.param_types.size(); ++i) {
                 const auto& p = fn->params[i];
-                if (p.is_mut || p.is_own || p.is_move || !c_abi_type(res_.types, sig->param_types[i]))
+                if (p.is_mut || p.is_own || p.is_move || !c_abi_type(res_.types, sig.param_types[i]))
                     diag_.error("E0226", p.span, "extern C parameter `" + p.name + "` must use a C-ABI type");
             }
         }
