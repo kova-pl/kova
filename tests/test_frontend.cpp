@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -21,6 +22,14 @@ void check(bool cond, const char* msg) {
         std::cerr << "[FAIL] " << msg << "\n";
         ++g_failed;
     }
+}
+
+std::string format_source(const keel::SourceFile& source) {
+    keel::DiagEngine diagnostics;
+    auto output = keel::Formatter::format(source, diagnostics);
+    if (!output) diagnostics.emit_human(source, std::cerr);
+    check(output.has_value(), "formatter should produce valid output");
+    return output.value_or("");
 }
 
 std::string read_file(const std::string& path) {
@@ -145,9 +154,9 @@ void test_v01_grammar_and_fmt() {
     check(file.decls.size() == 1 && !ctx.decls.get(file.decls[0].index).doc_comment.empty(),
           "expected decl doc comment preserved");
 
-    std::string fmt1 = keel::Formatter::format(src);
+    std::string fmt1 = format_source(src);
     keel::SourceFile src2("v01.keel", fmt1);
-    std::string fmt2 = keel::Formatter::format(src2);
+    std::string fmt2 = format_source(src2);
     check(fmt1 == fmt2, "keel fmt must be idempotent");
     check(fmt1.find("    let (a, b)") != std::string::npos, "keel fmt should normalize to 4-space indentation");
 }
@@ -160,11 +169,39 @@ void test_formatter_token_spacing_and_comments() {
         "return a\n"
         "}\n";
     keel::SourceFile s1("messy.keel", messy);
-    std::string f1 = keel::Formatter::format(s1);
+    std::string f1 = format_source(s1);
     check(f1.find("fn calc(a: i64, b: i64) -> i64 {") != std::string::npos, "formatter normalizes colon, comma, brace");
     check(f1.find("    let x = a == b // trailing comment") != std::string::npos, "formatter normalizes ops & preserves comment");
     keel::SourceFile s2("messy.keel", f1);
-    check(keel::Formatter::format(s2) == f1, "formatter is strictly idempotent on messy input");
+    check(format_source(s2) == f1, "formatter is strictly idempotent on messy input");
+}
+
+void test_formatter_corpus_and_asi() {
+    const keel::SourceFile source("formatter.keel", R"KEEL(//! module documentation
+/// declaration documentation
+fn render(x:i64)->String{
+let quoted="\\\"//" /* comment with { */
+let ch='"' // comment with }
+let value=f"{{ \" }} { f"{x}" }"
+return
+value
+}
+)KEEL");
+    const auto formatted = format_source(source);
+    check(formatted.find("return\n    value") != std::string::npos, "formatter preserves a return ASI boundary");
+    check(formatted.find(R"KEEL(f"{{ \" }} { f"{x}" }")KEEL") != std::string::npos,
+          "formatter preserves nested template spelling and escapes");
+    check(format_source({source.path(), formatted}) == formatted, "formatter preserves comments and ASI idempotently");
+
+    const auto root = std::filesystem::path(KEELC_FIXTURE_DIR).parent_path();
+    for (const auto* dir : {"examples", "std", "stage1"}) {
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(root / dir)) {
+            if (!entry.is_regular_file() || entry.path().extension() != ".keel") continue;
+            const auto path = entry.path().string();
+            const auto once = format_source({path, read_file(path)});
+            check(format_source({path, once}) == once, ("idempotent formatting for " + path).c_str());
+        }
+    }
 }
 
 void test_wave1_syntax() {
@@ -191,7 +228,7 @@ fn omitted() {}
 
     const keel::SourceFile unformatted("fmt_wave.keel",
         "@no_suspend fn allocate(mgr: ArenaMgr)->ref Token { return new (mgr) Token{id:1} }");
-    const auto formatted = keel::Formatter::format(unformatted);
+    const auto formatted = format_source(unformatted);
     check(formatted.find("-> ref Token { return new(mgr) Token {") != std::string::npos,
           "formatter preserves annotation and canonical reference placement");
 
@@ -258,6 +295,7 @@ int main() {
     test_v01_grammar_and_fmt();
     test_wave1_syntax();
     test_formatter_token_spacing_and_comments();
+    test_formatter_corpus_and_asi();
     test_pratt_precedence();
     test_fixture_pass("pass/managers_traits.keel", 8);
     test_fixture_fail_and_json();

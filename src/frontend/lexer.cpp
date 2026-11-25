@@ -508,13 +508,15 @@ void Lexer::lex_token(std::vector<Token>& out) {
         return;
     }
     if (c == '/' && peek(1) == '/') {
+        const uint32_t start = pos_;
         if (peek(2) == '/' || peek(2) == '!') {
-            const uint32_t start = pos_;
             skip_line_comment();
             out.push_back(Token{TokenKind::DocComment, 0, start, pos_ - start});
+            if (comments_) comments_->push_back({start, pos_ - start});
             return;
         }
         skip_line_comment();
+        if (comments_) comments_->push_back({start, pos_ - start});
         return;
     }
     if (c == '/' && peek(1) == '*') {
@@ -522,6 +524,7 @@ void Lexer::lex_token(std::vector<Token>& out) {
         advance();
         advance();
         skip_block_comment(start);
+        if (comments_) comments_->push_back({start, pos_ - start});
         return;
     }
     if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
@@ -643,11 +646,13 @@ void Lexer::lex_template(std::vector<Token>& out, Token tag) {
     diag_.error("E0830", {quote, pos_ - quote}, "unterminated template");
 }
 
-std::vector<Token> Lexer::tokenize() {
+std::vector<Token> Lexer::tokenize(std::vector<Span>* comments) {
     std::vector<Token> raw;
     raw.reserve(src_.text().size() / 4 + 16);
 
+    comments_ = comments;
     while (!at_end()) lex_token(raw);
+    comments_ = nullptr;
 
     // Apply Go/Swift-style ASI pass.
     std::vector<Token> out;

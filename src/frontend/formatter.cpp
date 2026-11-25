@@ -3,264 +3,138 @@
 #include "keel/frontend/parser.hpp"
 
 #include <algorithm>
-#include <cctype>
-#include <sstream>
-#include <string>
 #include <string_view>
 #include <vector>
 
 namespace keel {
 namespace {
 
-std::string normalize_code_segment(std::string_view seg) {
-    std::string out;
-    out.reserve(seg.size() + 8);
-    bool in_str = false;
-    bool in_char = false;
-    bool prev_space = false;
+using Kind = TokenKind;
 
-    auto push_space = [&]() {
-        if (!out.empty() && out.back() != ' ' && out.back() != '(' && out.back() != '[' &&
-            out.back() != '.' && out.back() != '@') {
-            out.push_back(' ');
-            prev_space = true;
-        }
-    };
-
-    for (size_t i = 0; i < seg.size(); ++i) {
-        char c = seg[i];
-        if (in_str) {
-            out.push_back(c);
-            if (c == '\\' && i + 1 < seg.size()) {
-                out.push_back(seg[++i]);
-            } else if (c == '"') {
-                in_str = false;
-            }
-            prev_space = false;
-            continue;
-        }
-        if (in_char) {
-            out.push_back(c);
-            if (c == '\\' && i + 1 < seg.size()) {
-                out.push_back(seg[++i]);
-            } else if (c == '\'') {
-                in_char = false;
-            }
-            prev_space = false;
-            continue;
-        }
-        if (c == '"') {
-            in_str = true;
-            out.push_back(c);
-            prev_space = false;
-            continue;
-        }
-        if (c == '\'') {
-            in_char = true;
-            out.push_back(c);
-            prev_space = false;
-            continue;
-        }
-        if (c == ' ' || c == '\t') {
-            if (!prev_space && !out.empty()) {
-                out.push_back(' ');
-                prev_space = true;
-            }
-            continue;
-        }
-
-        // Remove redundant space before `,`, `)`, `]`, `;`, `:`
-        if (c == ',' || c == ')' || c == ']' || c == ';') {
-            while (!out.empty() && out.back() == ' ') out.pop_back();
-            out.push_back(c);
-            prev_space = false;
-            if (c == ',' && i + 1 < seg.size() && seg[i + 1] != ' ' && seg[i + 1] != ')' &&
-                seg[i + 1] != ']' && seg[i + 1] != '}') {
-                out.push_back(' ');
-                prev_space = true;
-            }
-            continue;
-        }
-
-        if (c == '(' && out.ends_with("new ")) {
-            const auto start = out.size() - 4;
-            if (start == 0 || (!std::isalnum(static_cast<unsigned char>(out[start - 1])) && out[start - 1] != '_')) {
-                out.pop_back();
-            }
-        }
-
-        // Ensure single space before `{` when preceded by identifier/paren/bracket
-        if (c == '{') {
-            if (!out.empty() && out.back() != ' ' && out.back() != '(' && out.back() != '[' &&
-                out.back() != '{') {
-                out.push_back(' ');
-            }
-            out.push_back('{');
-            prev_space = false;
-            continue;
-        }
-
-        if ((c == '=' || c == '-') && i + 1 < seg.size() && seg[i + 1] == '>') {
-            push_space();
-            out.push_back(c);
-            out.push_back('>');
-            ++i;
-            if (i + 1 < seg.size() && seg[i + 1] != ' ') {
-                out.push_back(' ');
-                prev_space = true;
-            } else {
-                prev_space = false;
-            }
-            continue;
-        }
-
-        // Normalize `==`, `!=`, `<=`, `>=`, `+=`, `-=`, `*=`, `/=`, `++`
-        if (i + 1 < seg.size()) {
-            char n = seg[i + 1];
-            if ((c == '=' && n == '=') || (c == '!' && n == '=') || (c == '<' && n == '=') ||
-                (c == '>' && n == '=') || (c == '+' && n == '=') || (c == '-' && n == '=') ||
-                (c == '*' && n == '=') || (c == '/' && n == '=') || (c == '+' && n == '+')) {
-                push_space();
-                out.push_back(c);
-                out.push_back(n);
-                ++i;
-                if (i + 1 < seg.size() && seg[i + 1] != ' ') {
-                    out.push_back(' ');
-                    prev_space = true;
-                } else {
-                    prev_space = false;
-                }
-                continue;
-            }
-        }
-
-        // Normalize standalone `=`
-        if (c == '=' && (i == 0 || (seg[i - 1] != '=' && seg[i - 1] != '!' && seg[i - 1] != '<' &&
-                                    seg[i - 1] != '>' && seg[i - 1] != '+' && seg[i - 1] != '-' &&
-                                    seg[i - 1] != '*' && seg[i - 1] != '/'))) {
-            push_space();
-            out.push_back('=');
-            if (i + 1 < seg.size() && seg[i + 1] != ' ') {
-                out.push_back(' ');
-                prev_space = true;
-            } else {
-                prev_space = false;
-            }
-            continue;
-        }
-
-        // Normalize `:` -> `: ` (except `::`)
-        if (c == ':' && (i + 1 >= seg.size() || seg[i + 1] != ':') &&
-            (i == 0 || seg[i - 1] != ':')) {
-            while (!out.empty() && out.back() == ' ') out.pop_back();
-            out.push_back(':');
-            if (i + 1 < seg.size() && seg[i + 1] != ' ' && seg[i + 1] != ')') {
-                out.push_back(' ');
-                prev_space = true;
-            } else {
-                prev_space = false;
-            }
-            continue;
-        }
-
-        out.push_back(c);
-        prev_space = false;
-    }
-
-    while (!out.empty() && out.back() == ' ') out.pop_back();
-    return out;
+bool is_operator(Kind kind) {
+    return kind == Kind::Arrow || kind == Kind::FatArrow ||
+           (kind >= Kind::Plus && kind <= Kind::ShrEq);
 }
 
-std::string normalize_line(std::string_view line) {
-    if (line.empty()) return {};
-    if (line.size() >= 2 && line[0] == '/' && line[1] == '/') {
-        return std::string(line);
+bool is_prefix(Kind kind, Kind before) {
+    if (kind == Kind::Bang || kind == Kind::Tilde) return true;
+    return (kind == Kind::Minus || kind == Kind::Plus || kind == Kind::Star || kind == Kind::Amp) &&
+           (is_operator(before) || before == Kind::LParen || before == Kind::LBracket ||
+            before == Kind::Comma || before == Kind::KwReturn);
+}
+
+bool wants_space(Kind left, Kind right, bool prefix, bool touched) {
+    if (right == Kind::Comma || right == Kind::Semi || right == Kind::Colon ||
+        right == Kind::RParen || right == Kind::RBracket || right == Kind::DotDot ||
+        right == Kind::DotDotEq) return false;
+    if (left == Kind::LParen || left == Kind::LBracket || left == Kind::Dot ||
+        left == Kind::At || left == Kind::DotDot || left == Kind::DotDotEq) return false;
+    if (right == Kind::Dot) return left == Kind::Comma || left == Kind::Colon ||
+                                    left == Kind::LBrace || is_operator(left);
+    if (right == Kind::RBrace) return left != Kind::LBrace;
+    if (right == Kind::LParen) {
+        return left != Kind::Ident && left != Kind::KwNew && left != Kind::KwFn &&
+               left != Kind::RParen && left != Kind::RBracket;
     }
-    // Split trailing line comment outside strings
-    bool in_str = false;
-    size_t comment_pos = std::string_view::npos;
-    for (size_t i = 0; i < line.size(); ++i) {
-        if (line[i] == '"' && (i == 0 || line[i - 1] != '\\')) {
-            in_str = !in_str;
-        } else if (!in_str && line[i] == '/' && i + 1 < line.size() && line[i + 1] == '/') {
-            comment_pos = i;
-            break;
+    if (right == Kind::LBracket &&
+        (left == Kind::Ident || left == Kind::RBracket || left == Kind::RParen)) return false;
+    if (prefix && !is_operator(right)) return false;
+    // A closing bracket can be the end of a slice/array type prefix.
+    if (left == Kind::RBracket && (right == Kind::Ident || right == Kind::KwDyn ||
+                                  right == Kind::KwRef || right == Kind::KwOwn)) return !touched;
+    return true;
+}
+
+std::vector<Token> formatting_tokens(const std::vector<Token>& tokens, const std::vector<Span>& comments) {
+    std::vector<Token> pieces;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        auto token = tokens[i];
+        if (token.is_synthetic_semi() || token.kind == Kind::Eof || token.kind == Kind::DocComment) continue;
+        if (token.kind == Kind::TemplateStart) {
+            int depth = 1;
+            while (depth && ++i < tokens.size()) {
+                depth += tokens[i].kind == Kind::TemplateStart;
+                depth -= tokens[i].kind == Kind::TemplateEnd;
+            }
+            token.length = tokens[i].offset + tokens[i].length - token.offset;
         }
+        pieces.push_back(token);
     }
-    if (comment_pos == std::string_view::npos) {
-        return normalize_code_segment(line);
+    size_t piece = 0;
+    std::vector<Token> merged;
+    for (auto comment : comments) {
+        while (piece < pieces.size() && pieces[piece].offset < comment.offset) {
+            merged.push_back(pieces[piece++]);
+        }
+        if (!merged.empty() && comment.offset < merged.back().offset + merged.back().length) continue;
+        merged.push_back({Kind::DocComment, 0, comment.offset, comment.length});
     }
-    std::string code = normalize_code_segment(line.substr(0, comment_pos));
-    std::string_view comment = line.substr(comment_pos);
-    if (code.empty()) return std::string(comment);
-    return code + " " + std::string(comment);
+    merged.insert(merged.end(), pieces.begin() + piece, pieces.end());
+    return merged;
+}
+
+std::string render(const SourceFile& src, const std::vector<Token>& pieces) {
+    std::string output;
+    Token previous;
+    size_t end = 0;
+    int indent = 0;
+    bool prefix = false;
+    for (auto token : pieces) {
+        const auto gap = src.text().substr(end, token.offset - end);
+        const auto newlines = std::ranges::count(gap, '\n');
+        if (token.kind == Kind::RBrace) indent = std::max(0, indent - 1);
+        if (newlines || output.empty()) {
+            if (!output.empty()) output.append(newlines > 1 ? 2 : 1, '\n');
+            output.append(4 * indent, ' ');
+        } else if (token.kind == Kind::DocComment || previous.kind == Kind::DocComment ||
+                   wants_space(previous.kind, token.kind, prefix, gap.empty())) {
+            output += ' ';
+        }
+        output += src.slice(token.span());
+        if (token.kind == Kind::LBrace) ++indent;
+        prefix = is_prefix(token.kind, previous.kind);
+        previous = token;
+        end = token.offset + token.length;
+    }
+    if (!output.empty()) output += '\n';
+    return output;
+}
+
+bool same_tokens(const SourceFile& a, std::vector<Token> left, const SourceFile& b, std::vector<Token> right) {
+    // A final newline may supply the optional terminator before EOF.
+    auto trim_eof = [](std::vector<Token>& tokens) {
+        tokens.pop_back();
+        if (!tokens.empty() && tokens.back().is_synthetic_semi()) tokens.pop_back();
+    };
+    trim_eof(left);
+    trim_eof(right);
+    if (!left.empty()) left.front().flags &= ~Token::kFlagAfterNewline;
+    if (!right.empty()) right.front().flags &= ~Token::kFlagAfterNewline;
+    return std::ranges::equal(left, right, [&](Token x, Token y) {
+        return x.kind == y.kind && x.flags == y.flags && a.slice(x.span()) == b.slice(y.span());
+    });
 }
 
 }  // namespace
 
-// Canonical token-aware + brace-indentation formatter that preserves doc/line
-// comments, normalizes spacing and 4-space indentation idempotently.
-std::string Formatter::format(const SourceFile& src) {
-    std::string_view text = src.text();
-    std::vector<std::string> lines;
-    size_t pos = 0;
-    while (pos <= text.size()) {
-        size_t nl = text.find('\n', pos);
-        std::string_view raw = (nl == std::string_view::npos)
-                                   ? text.substr(pos)
-                                   : text.substr(pos, nl - pos);
-        while (!raw.empty() && (raw.back() == '\r' || raw.back() == ' ' || raw.back() == '\t')) {
-            raw.remove_suffix(1);
-        }
-        while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) {
-            raw.remove_prefix(1);
-        }
-        lines.push_back(normalize_line(raw));
-        if (nl == std::string_view::npos) break;
-        pos = nl + 1;
+std::optional<std::string> Formatter::format(const SourceFile& src, DiagEngine& diagnostics) {
+    std::vector<Span> comments;
+    const auto tokens = Lexer(src, diagnostics).tokenize(&comments);
+    AstContext ast;
+    (void)Parser(src, tokens, ast, diagnostics).parse_file();
+    if (diagnostics.has_errors()) return std::nullopt;
+
+    auto output = render(src, formatting_tokens(tokens, comments));
+    SourceFile formatted(src.path(), output);
+    DiagEngine reparse;
+    const auto formatted_tokens = Lexer(formatted, reparse).tokenize();
+    AstContext formatted_ast;
+    (void)Parser(formatted, formatted_tokens, formatted_ast, reparse).parse_file();
+    if (reparse.has_errors() || !same_tokens(src, tokens, formatted, formatted_tokens)) {
+        diagnostics.error("E0892", {}, "formatted output changes tokens or ASI boundaries");
+        return std::nullopt;
     }
-
-    while (!lines.empty() && lines.back().empty()) {
-        lines.pop_back();
-    }
-
-    std::ostringstream out;
-    int indent = 0;
-    bool prev_blank = false;
-
-    for (const auto& line : lines) {
-        if (line.empty()) {
-            if (!prev_blank && out.tellp() > 0) {
-                out << "\n";
-                prev_blank = true;
-            }
-            continue;
-        }
-        prev_blank = false;
-
-        int line_indent = indent;
-        if (!line.empty() && line.front() == '}') {
-            line_indent = std::max(0, indent - 1);
-        }
-
-        for (int i = 0; i < line_indent; ++i) out << "    ";
-        out << line << "\n";
-
-        bool in_str = false;
-        for (size_t i = 0; i < line.size(); ++i) {
-            char c = line[i];
-            if (!in_str && c == '/' && i + 1 < line.size() && line[i + 1] == '/') break;
-            if (c == '"' && (i == 0 || line[i - 1] != '\\')) {
-                in_str = !in_str;
-                continue;
-            }
-            if (in_str) continue;
-            if (c == '{') ++indent;
-            else if (c == '}') indent = std::max(0, indent - 1);
-        }
-    }
-
-    return out.str();
+    return output;
 }
 
 std::string Formatter::insert_return_arrows(const SourceFile& src) {

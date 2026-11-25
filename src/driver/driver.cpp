@@ -208,18 +208,31 @@ int execute(const Options& opts) {
         }
     }
     if (eff.command == Options::Command::Fmt) {
-        std::ifstream ifs(eff.input_path);
+        std::ifstream ifs(eff.input_path, std::ios::binary);
         if (!ifs) { std::cerr << "error: cannot open `" << eff.input_path << "`\n"; return 2; }
-        std::ostringstream buf;
-        buf << ifs.rdbuf();
-        std::string orig = buf.str();
-        SourceFile sf(eff.input_path, orig);
-        std::string formatted = Formatter::format(sf);
-        if (opts.fmt_check) {
-            return (formatted == orig) ? 0 : 1;
+        std::string orig;
+        char bytes[8192];
+        while (ifs.read(bytes, sizeof(bytes)) || ifs.gcount()) orig.append(bytes, ifs.gcount());
+        if (!ifs.eof() || ifs.bad()) {
+            std::cerr << "error: cannot read `" << eff.input_path << "`\n";
+            return 2;
         }
-        std::ofstream ofs(eff.input_path);
-        ofs << formatted;
+        SourceFile sf(eff.input_path, orig);
+        DiagEngine diagnostics;
+        auto formatted = Formatter::format(sf, diagnostics);
+        if (!formatted) {
+            diagnostics.emit_human(sf, std::cerr);
+            return 2;
+        }
+        if (*formatted == orig) return 0;
+        if (opts.fmt_check) return 1;
+        std::ofstream ofs(eff.input_path, std::ios::binary);
+        ofs << *formatted;
+        ofs.close();
+        if (!ofs) {
+            std::cerr << "error: cannot write `" << eff.input_path << "`\n";
+            return 2;
+        }
         return 0;
     }
     DiagEngine diag;

@@ -13,12 +13,13 @@ public:
     Lexer(const SourceFile& src, DiagEngine& diag) : src_(src), diag_(diag) {}
 
     // Returns a flat token stream with Go/Swift-style ASI already applied.
-    [[nodiscard]] std::vector<Token> tokenize();
+    [[nodiscard]] std::vector<Token> tokenize(std::vector<Span>* comments = nullptr);
 
 private:
     const SourceFile& src_;
     DiagEngine& diag_;
     uint32_t pos_ = 0;
+    std::vector<Span>* comments_ = nullptr;
 
     [[nodiscard]] bool at_end() const noexcept { return pos_ >= src_.text().size(); }
     [[nodiscard]] char peek(uint32_t ahead = 0) const noexcept;
