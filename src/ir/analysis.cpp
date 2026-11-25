@@ -204,4 +204,89 @@ TirAnalysisResult TirAnalyzer::analyze(const IrModule& mod, const MgrPolicy& pol
     return res;
 }
 
+
+namespace {
+void scan_devirt_expr(const IrExpr& expr, ContextDevirtSummary& out);
+void scan_devirt_stmt(const IrStmt& stmt, ContextDevirtSummary& out) {
+    std::visit(
+        [&](const auto& s) {
+            using T = std::decay_t<decltype(s)>;
+            if constexpr (std::is_same_v<T, IrLet>) {
+                if (s.init) scan_devirt_expr(*s.init, out);
+            } else if constexpr (std::is_same_v<T, IrAssign>) {
+                if (s.target) scan_devirt_expr(*s.target, out);
+                if (s.value) scan_devirt_expr(*s.value, out);
+            } else if constexpr (std::is_same_v<T, IrReturn>) {
+                if (s.value) scan_devirt_expr(*s.value, out);
+            } else if constexpr (std::is_same_v<T, IrExprStmt>) {
+                if (s.expr) scan_devirt_expr(*s.expr, out);
+            } else if constexpr (std::is_same_v<T, IrBlock>) {
+                for (const auto& st : s.stmts) scan_devirt_stmt(*st, out);
+            } else if constexpr (std::is_same_v<T, IrIf>) {
+                if (s.cond) scan_devirt_expr(*s.cond, out);
+                for (const auto& st : s.then_stmts) scan_devirt_stmt(*st, out);
+                for (const auto& st : s.else_stmts) scan_devirt_stmt(*st, out);
+            } else if constexpr (std::is_same_v<T, IrWhile>) {
+                if (s.cond) scan_devirt_expr(*s.cond, out);
+                for (const auto& st : s.body) scan_devirt_stmt(*st, out);
+            } else if constexpr (std::is_same_v<T, IrForRange>) {
+                if (s.start) scan_devirt_expr(*s.start, out);
+                if (s.end) scan_devirt_expr(*s.end, out);
+                for (const auto& st : s.body) scan_devirt_stmt(*st, out);
+            }
+        },
+        stmt.kind);
+}
+
+void scan_devirt_expr(const IrExpr& expr, ContextDevirtSummary& out) {
+    std::visit(
+        [&](const auto& e) {
+            using T = std::decay_t<decltype(e)>;
+            if constexpr (std::is_same_v<T, IrMakeDyn>) {
+                out.trait_bound_types[e.trait_name].insert(e.concrete_struct);
+                if (e.value) scan_devirt_expr(*e.value, out);
+            } else if constexpr (std::is_same_v<T, IrDynCall>) {
+                out.dyn_call_sites++;
+                if (e.receiver) scan_devirt_expr(*e.receiver, out);
+                for (const auto& a : e.args) if (a) scan_devirt_expr(*a, out);
+            } else if constexpr (std::is_same_v<T, IrCall>) {
+                for (const auto& a : e.args) if (a) scan_devirt_expr(*a, out);
+            } else if constexpr (std::is_same_v<T, IrUnary>) {
+                if (e.operand) scan_devirt_expr(*e.operand, out);
+            } else if constexpr (std::is_same_v<T, IrBinary>) {
+                if (e.lhs) scan_devirt_expr(*e.lhs, out);
+                if (e.rhs) scan_devirt_expr(*e.rhs, out);
+            } else if constexpr (std::is_same_v<T, IrWithExpr>) {
+                if (e.mem_push) {
+                    out.has_local_mem_override = true;
+                    scan_devirt_expr(*e.mem_push, out);
+                }
+                for (const auto& p : e.pushes) if (p.value) scan_devirt_expr(*p.value, out);
+                for (const auto& st : e.body_stmts) scan_devirt_stmt(*st, out);
+                if (e.body_tail) scan_devirt_expr(*e.body_tail, out);
+            } else if constexpr (std::is_same_v<T, IrIfExpr>) {
+                if (e.cond) scan_devirt_expr(*e.cond, out);
+                for (const auto& st : e.then_stmts) scan_devirt_stmt(*st, out);
+                if (e.then_tail) scan_devirt_expr(*e.then_tail, out);
+                for (const auto& st : e.else_stmts) scan_devirt_stmt(*st, out);
+                if (e.else_tail) scan_devirt_expr(*e.else_tail, out);
+            }
+        },
+        expr.kind);
+}
+}  // namespace
+
+ContextDevirtSummary analyze_context_devirt(const IrModule& mod) {
+    ContextDevirtSummary out;
+    for (const auto& fn : mod.functions) {
+        for (const auto& st : fn.body) scan_devirt_stmt(*st, out);
+    }
+    for (const auto& [tr, types] : out.trait_bound_types) {
+        if (types.size() == 1) {
+            out.monomorphic_targets[tr] = *types.begin();
+        }
+    }
+    return out;
+}
+
 }  // namespace keel::ir

@@ -1,4 +1,5 @@
 #include "keel/codegen/llvm_backend.hpp"
+#include "keel/ir/analysis.hpp"
 
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/IR/IRBuilder.h>
@@ -48,8 +49,9 @@ std::string find_first_existing(std::initializer_list<std::string> candidates) {
 
 class LlvmLowerer {
 public:
-    LlvmLowerer(const ir::IrModule& mod, llvm::LLVMContext& ctx)
-        : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx) {
+    LlvmLowerer(const ir::IrModule& mod, llvm::LLVMContext& ctx, bool release_opt = false)
+        : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx), release_opt_(release_opt) {
+        if (release_opt_) devirt_ = ir::analyze_context_devirt(mod_);
         llvm_mod_ = std::make_unique<llvm::Module>(
             mod.package_name.empty() ? "keel_module" : mod.package_name, ctx_);
     }
@@ -94,6 +96,9 @@ private:
     std::unordered_map<std::string, llvm::Function*> fn_map_;
     std::unordered_map<std::string, llvm::GlobalVariable*> vtable_map_;
     llvm::StructType* dyn_trait_ty_ = nullptr;
+    bool release_opt_ = false;
+    ir::ContextDevirtSummary devirt_;
+    std::unordered_map<std::string, std::vector<llvm::Function*>> vtable_thunks_;
 
     std::vector<std::unordered_map<std::string, std::pair<llvm::AllocaInst*, sema::SemTypeId>>> scopes_;
     std::vector<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>> loop_stack_;
@@ -317,6 +322,9 @@ private:
             auto* gv = new llvm::GlobalVariable(
                 *llvm_mod_, arr_ty, true, llvm::GlobalValue::InternalLinkage, init, vt.global_name);
             vtable_map_[vt.trait_name + "::" + vt.concrete_struct] = gv;
+            std::vector<llvm::Function*> thunks;
+            for (auto* c : entries) thunks.push_back(llvm::dyn_cast<llvm::Function>(c));
+            vtable_thunks_[vt.trait_name + "::" + vt.concrete_struct] = std::move(thunks);
         }
     }
 
@@ -1147,10 +1155,6 @@ private:
             } else if constexpr (std::is_same_v<T, ir::IrDynCall>) {
                 llvm::Value* fat = emit_expr(*e.receiver);
                 llvm::Value* data_ptr = builder_.CreateExtractValue(fat, {0}, "dyn_data");
-                llvm::Value* vtbl_ptr = builder_.CreateExtractValue(fat, {1}, "dyn_vtable");
-                llvm::Value* slot_ptr = builder_.CreateInBoundsGEP(
-                    ptr_ty(), vtbl_ptr, llvm::ConstantInt::get(i64_ty(), e.method_index), "vslot_ptr");
-                llvm::Value* fn_ptr = builder_.CreateLoad(ptr_ty(), slot_ptr, "vfn_ptr");
                 std::vector<llvm::Type*> arg_tys;
                 std::vector<llvm::Value*> call_args;
                 arg_tys.push_back(ptr_ty());
@@ -1160,6 +1164,22 @@ private:
                     arg_tys.push_back(av->getType());
                     call_args.push_back(av);
                 }
+                // Closed-world Release AOT Monomorphic Devirtualization (|Types(trait)| == 1):
+                // replace indirect vtable load + call ptr with a direct static call so LLVM O2 inlines it!
+                if (release_opt_) {
+                    if (auto mit = devirt_.monomorphic_targets.find(e.trait_name);
+                        mit != devirt_.monomorphic_targets.end()) {
+                        auto tit = vtable_thunks_.find(e.trait_name + "::" + mit->second);
+                        if (tit != vtable_thunks_.end() && e.method_index < tit->second.size() &&
+                            tit->second[e.method_index] != nullptr) {
+                            return builder_.CreateCall(tit->second[e.method_index], call_args);
+                        }
+                    }
+                }
+                llvm::Value* vtbl_ptr = builder_.CreateExtractValue(fat, {1}, "dyn_vtable");
+                llvm::Value* slot_ptr = builder_.CreateInBoundsGEP(
+                    ptr_ty(), vtbl_ptr, llvm::ConstantInt::get(i64_ty(), e.method_index), "vslot_ptr");
+                llvm::Value* fn_ptr = builder_.CreateLoad(ptr_ty(), slot_ptr, "vfn_ptr");
                 llvm::Type* ret_ty = llvm_type(expr.type);
                 auto* ft = llvm::FunctionType::get(ret_ty, arg_tys, false);
                 return builder_.CreateCall(ft, fn_ptr, call_args);
@@ -1226,7 +1246,7 @@ bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
                                std::string& error_out,
                                const CodegenOptions& opts) {
     llvm::LLVMContext ctx;
-    LlvmLowerer lowerer(mod, ctx);
+    LlvmLowerer lowerer(mod, ctx, opts.release_opt);
     auto llvm_mod = lowerer.build(error_out);
     if (!llvm_mod) return false;
     if (!opts.release_opt) {
@@ -1251,7 +1271,7 @@ bool LlvmBackend::compile_object(const ir::IrModule& mod,
     ensure_native_target_initialized();
 
     llvm::LLVMContext ctx;
-    LlvmLowerer lowerer(mod, ctx);
+    LlvmLowerer lowerer(mod, ctx, opts.release_opt);
     auto llvm_mod = lowerer.build(error_out);
     if (!llvm_mod) return false;
 

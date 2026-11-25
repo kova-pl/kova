@@ -829,6 +829,46 @@ void test_sparse_registry_lockfile_and_cap_audit() {
           "Capability Escalation Gate catches added .ffi/.unsafe capabilities");
 }
 
+
+void test_context_slot_monomorphic_devirt_release_aot() {
+    // Closed-world program with only 1 concrete implementation (OsClock) of `dyn Clock`
+    const std::string code =
+        "trait Clock { fn now(self, offset: i64) i64 }\n"
+        "struct OsClock { base: i64 }\n"
+        "impl Clock for OsClock {\n"
+        "    fn now(self, offset: i64) i64 { return self.base + offset }\n"
+        "}\n"
+        "fn read_time(c: dyn Clock) i64 { return c.now(42) }\n"
+        "fn main() i64 {\n"
+        "    let clk = OsClock { base: 100 }\n"
+        "    assert_eq(read_time(clk), 142)\n"
+        "    return 0\n"
+        "}\n";
+    keel::SourceFile src("devirt.keel", code);
+    keel::DiagEngine diag;
+    keel::Lexer lex(src, diag);
+    auto toks = lex.tokenize();
+    keel::AstContext ast;
+    keel::Parser parser(src, toks, ast, diag);
+    auto file = parser.parse_file();
+    keel::sema::Checker chk(ast, diag);
+    auto sr = chk.check(file);
+    keel::ir::Lowerer low(ast, sr);
+    auto ir_mod = low.lower(file);
+
+    auto summary = keel::ir::analyze_context_devirt(ir_mod);
+    check(summary.monomorphic_targets.contains("Clock") && summary.monomorphic_targets["Clock"] == "OsClock",
+          "ContextSlotDevirtPass identifies monomorphic Clock -> OsClock");
+    check(!summary.has_local_mem_override, "Zero-override folding detects no local mem override");
+
+    keel::codegen::LlvmBackend backend;
+    std::string dbg_ir, rel_ir, err;
+    check(backend.emit_llvm_ir(ir_mod, dbg_ir, err, {false}), "emit Debug LLVM IR");
+    check(backend.emit_llvm_ir(ir_mod, rel_ir, err, {true}), "emit Release AOT LLVM IR");
+    check(dbg_ir.find("vfn_ptr") != std::string::npos, "Debug mode preserves generic vtable dispatch");
+    check(rel_ir.find("vfn_ptr") == std::string::npos, "Release AOT devirtualizes & eliminates indirect vtable call");
+}
+
 int main() {
     test_issue3_scalars_and_canonical_error_unions();
     test_issue4_visibility_and_bmeta();
@@ -853,6 +893,7 @@ int main() {
     test_keelc_test_runner();
     test_minver_resolver_and_v1_v2_coexistence();
     test_sparse_registry_lockfile_and_cap_audit();
+    test_context_slot_monomorphic_devirt_release_aot();
     if (g_failed == 0) {
         std::cout << "All keelc static LLVM 23 + embedded LLD pipeline tests passed!\n";
         return 0;

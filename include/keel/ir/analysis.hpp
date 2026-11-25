@@ -63,4 +63,17 @@ private:
     DiagEngine& diag_;
 };
 
+
+struct ContextDevirtSummary {
+    // Whole-program Types(trait): maps trait_name -> set of concrete struct names coerced to `dyn Trait`
+    std::unordered_map<std::string, std::unordered_set<std::string>> trait_bound_types;
+    // Closed-world monomorphic traits (|Types(trait)| == 1): trait_name -> unique concrete struct name
+    std::unordered_map<std::string, std::string> monomorphic_targets;
+    bool has_local_mem_override = false;
+    uint32_t dyn_call_sites = 0;
+};
+
+// Universal Context / Trait Slot Devirtualization Analysis Pass (closed-world Release AOT).
+[[nodiscard]] ContextDevirtSummary analyze_context_devirt(const IrModule& mod);
+
 }  // namespace keel::ir
