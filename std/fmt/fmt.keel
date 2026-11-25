@@ -1,0 +1,197 @@
+//! Locale-independent formatting and string writers.
+
+package std.fmt
+
+import std.json
+
+pub enum FmtErr {
+    BufferFull,
+    InvalidSpec,
+}
+
+pub trait FormatWriter {
+    fn write_str(mut self, s: String) -> Result[void, FmtErr]
+}
+
+// Writers own runtime buffers on the baseline compiler. Close the buffer once,
+// after all writes and reads. finish returns an independent string snapshot.
+pub struct StringWriter {
+    buffer: i64,
+}
+
+impl StringWriter {
+    pub fn create() -> StringWriter {
+        return StringWriter { buffer: unsafe { keel_buf_new() } }
+    }
+
+    pub fn finish(self) -> String {
+        return writer_snapshot(self.buffer)
+    }
+
+    pub fn close(self) -> void {
+        unsafe { keel_buf_free(self.buffer) }
+    }
+}
+
+impl FormatWriter for StringWriter {
+    pub fn write_str(mut self, s: String) -> Result[void, FmtErr] {
+        unsafe { keel_buf_push_str(self.buffer, s) }
+        return Ok(void)
+    }
+}
+
+pub struct BoundedWriter {
+    buffer: i64,
+    max_bytes: i64,
+}
+
+impl BoundedWriter {
+    pub fn create(max_bytes: i64) -> BoundedWriter {
+        return BoundedWriter {
+            buffer: unsafe { keel_buf_new() },
+            max_bytes: if max_bytes < 0 { 0 } else { max_bytes },
+        }
+    }
+
+    pub fn finish(self) -> String {
+        return writer_snapshot(self.buffer)
+    }
+
+    pub fn close(self) -> void {
+        unsafe { keel_buf_free(self.buffer) }
+    }
+}
+
+impl FormatWriter for BoundedWriter {
+    // Each write is atomic with respect to the byte cap. Earlier writes survive
+    // overflow, and a write never splits a UTF-8 sequence.
+    pub fn write_str(mut self, s: String) -> Result[void, FmtErr] {
+        let used = unsafe { keel_str_byte_len(keel_buf_as_str(self.buffer)) }
+        let len = unsafe { keel_str_byte_len(s) }
+        if len > self.max_bytes - used {
+            return Err(FmtErr.BufferFull)
+        }
+        unsafe { keel_buf_push_str(self.buffer, s) }
+        return Ok(void)
+    }
+}
+
+fn writer_snapshot(buffer: i64) -> String {
+    let s = unsafe { keel_buf_as_str(buffer) }
+    // Concatenation copies the borrowed runtime buffer into a Keel string.
+    return s ++ ""
+}
+
+pub fn format_to(mut w: BoundedWriter, s: String) -> Result[void, FmtErr] {
+    return w.write_str(s)
+}
+
+@pure @no_alloc
+fn digit(v: i64, upper: bool) -> String {
+    if upper {
+        return match v {
+            10 => "A",
+            11 => "B",
+            12 => "C",
+            13 => "D",
+            14 => "E",
+            15 => "F",
+            _ => digit(v, false),
+        }
+    }
+    return match v {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "a",
+        11 => "b",
+        12 => "c",
+        13 => "d",
+        14 => "e",
+        _ => "f",
+    }
+}
+
+@pure
+fn fmt_unsigned(mut n: u64, radix: u64, upper: bool) -> String {
+    let mut text = digit((n % radix) as i64, upper)
+    n = n / radix
+    while n != 0 {
+        text = digit((n % radix) as i64, upper) ++ text
+        n = n / radix
+    }
+    return text
+}
+
+@pure
+pub fn fmt_i64(v: i64) -> String {
+    if v < 0 {
+        // Compute the magnitude without negating i64's minimum value.
+        let magnitude = (-(v + 1)) as u64
+        return "-" ++ fmt_unsigned(magnitude + 1, 10, false)
+    }
+    return fmt_unsigned(v as u64, 10, false)
+}
+
+// Hex formats the full two's-complement bit pattern for negative integers.
+@pure
+pub fn fmt_hex_lower(v: i64) -> String {
+    return fmt_unsigned(v as u64, 16, false)
+}
+
+@pure
+pub fn fmt_hex_upper(v: i64) -> String {
+    return fmt_unsigned(v as u64, 16, true)
+}
+
+@pure @no_alloc
+pub fn fmt_bool(v: bool) -> String {
+    return if v { "true" } else { "false" }
+}
+
+@pure @no_alloc
+fn debug_escape(ch: i64) -> String {
+    return match ch {
+        9 => "\\t",
+        10 => "\\n",
+        13 => "\\r",
+        34 => "\\\"",
+        92 => "\\\\",
+        _ => "",
+    }
+}
+
+pub fn fmt_debug_str(s: String) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    unsafe { keel_buf_push_byte(buffer, 34) }
+    let len = unsafe { keel_str_byte_len(s) }
+    let mut i = 0
+    while i < len {
+        let ch = unsafe { keel_str_byte_at(s, i) }
+        let escape = debug_escape(ch)
+        if escape != "" {
+            unsafe { keel_buf_push_str(buffer, escape) }
+        } else if ch < 32 || ch == 127 {
+            let high = digit(ch / 16, false)
+            let low = digit(ch % 16, false)
+            unsafe {
+                keel_buf_push_str(buffer, "\\x")
+                keel_buf_push_str(buffer, high)
+                keel_buf_push_str(buffer, low)
+            }
+        } else {
+            unsafe { keel_buf_push_byte(buffer, ch) }
+        }
+        i += 1
+    }
+    unsafe { keel_buf_push_byte(buffer, 34) }
+    return writer_snapshot(buffer)
+}
