@@ -51,6 +51,38 @@ static void test_atomic_budget() {
     check(!keel_task_budget_charge(&shared_scope, 1), "closed budget rejects charges");
 }
 
+static void test_exhausted_scopes_leave_domain_capacity() {
+    keel_domain_t domain;
+    keel_domain_boot(&domain, 1, 5, 42);
+    std::array<keel_task_scope_t, 4> full;
+    std::array<std::thread, 4> workers;
+    std::atomic<bool> start{false};
+    std::atomic<unsigned> ready{0};
+    for (size_t i = 0; i < full.size(); ++i) {
+        keel_task_scope_init(&full[i], &domain, 0, 0, 1);
+        check(keel_task_budget_charge(&full[i], 1), "prime a full scope");
+        workers[i] = std::thread([&, i] {
+            ready.fetch_add(1);
+            while (!start.load()) std::this_thread::yield();
+            for (unsigned trial = 0; trial < 20'000; ++trial) {
+                check(!keel_task_budget_charge(&full[i], 1), "full scope always rejects an extra byte");
+            }
+        });
+    }
+    keel_task_scope_t eligible;
+    keel_task_scope_init(&eligible, &domain, 0, 0, 1);
+    while (ready.load() < workers.size()) std::this_thread::yield();
+    start.store(true);
+    for (unsigned trial = 0; trial < 20'000; ++trial) {
+        check(keel_task_budget_charge(&eligible, 1) && keel_task_budget_release(&eligible, 1),
+              "full scopes cannot claim the eligible scope's final domain byte");
+    }
+    for (auto& worker : workers) worker.join();
+    for (auto& scope : full) check(keel_task_budget_release(&scope, 1), "return primed scope budget");
+    check(keel_domain_budget_used(&domain) == 0, "independent ledgers finish balanced");
+    keel_domain_shutdown(&domain);
+}
+
 static void test_domain_shutdown() {
     keel_domain_t domain;
     keel_domain_boot(&domain, 9, 20, 42);
@@ -636,6 +668,7 @@ static void test_deterministic_sim_replay() {
 
 int main() {
     test_atomic_budget();
+    test_exhausted_scopes_leave_domain_capacity();
     test_domain_shutdown();
     test_fatal_packet();
     test_chunk_and_budget_race();

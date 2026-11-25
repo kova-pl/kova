@@ -51,6 +51,7 @@ typedef struct {
     int64_t budget_limit;
     int64_t budget_used;
     uint64_t trace_span_id;
+    bool budget_gate;       // Runtime-private serialization of scope updates.
 } keel_task_scope_t;
 
 void keel_domain_boot(keel_domain_t* dom, uint64_t domain_id, int64_t budget_bytes, uint64_t rng_seed);

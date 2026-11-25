@@ -12,13 +12,12 @@
 #define ATOMIC_CONST_FIELD(type, ptr) ((const _Atomic type*)(ptr))
 #define BUDGET_CLOSED (UINT32_C(1) << 31)
 
-static void lock_shutdown(keel_domain_t* dom) {
-    while (atomic_exchange_explicit(ATOMIC_FIELD(bool, &dom->shutdown_gate), true,
-                                    memory_order_acquire)) {}
+static void lock_gate(bool* gate) {
+    while (atomic_exchange_explicit(ATOMIC_FIELD(bool, gate), true, memory_order_acquire)) {}
 }
 
-static void unlock_shutdown(keel_domain_t* dom) {
-    atomic_store_explicit(ATOMIC_FIELD(bool, &dom->shutdown_gate), false, memory_order_release);
+static void unlock_gate(bool* gate) {
+    atomic_store_explicit(ATOMIC_FIELD(bool, gate), false, memory_order_release);
 }
 
 void keel_domain_boot(keel_domain_t* dom, uint64_t domain_id, int64_t budget_bytes, uint64_t rng_seed) {
@@ -43,7 +42,7 @@ bool keel_domain_on_shutdown(keel_domain_t* dom, keel_shutdown_phase_t phase,
                              keel_shutdown_fn fn, void* ctx) {
     if (!dom || !fn || phase < KEEL_SHUTDOWN_CLOSE_ADMISSION ||
         phase > KEEL_SHUTDOWN_DESTROY_ROOT_MEM) return false;
-    lock_shutdown(dom);
+    lock_gate(&dom->shutdown_gate);
     bool added = keel_domain_accepts_tasks(dom) &&
                  dom->shutdown_hook_count < KEEL_DOMAIN_MAX_SHUTDOWN_HOOKS;
     if (added) {
@@ -52,16 +51,16 @@ bool keel_domain_on_shutdown(keel_domain_t* dom, keel_shutdown_phase_t phase,
         dom->shutdown_hooks[i].fn = fn;
         dom->shutdown_hooks[i].ctx = ctx;
     }
-    unlock_shutdown(dom);
+    unlock_gate(&dom->shutdown_gate);
     return added;
 }
 
 void keel_domain_shutdown(keel_domain_t* dom) {
     if (!dom) return;
-    lock_shutdown(dom);
+    lock_gate(&dom->shutdown_gate);
     bool first = atomic_exchange_explicit(ATOMIC_FIELD(bool, &dom->accepting_tasks), false,
                                           memory_order_acq_rel);
-    unlock_shutdown(dom);
+    unlock_gate(&dom->shutdown_gate);
     if (!first) return;
 
     for (keel_shutdown_phase_t phase = KEEL_SHUTDOWN_CLOSE_ADMISSION;
@@ -113,42 +112,43 @@ static void budget_leave(keel_domain_t* dom) {
                                        memory_order_release);
 }
 
-static bool budget_adjust(_Atomic int64_t* used, int64_t limit, int64_t delta) {
+static bool budget_fits(int64_t current, int64_t limit, int64_t delta) {
     if (limit <= 0) limit = INT64_MAX;
+    return delta >= -current && delta <= limit - current;
+}
+
+static bool budget_adjust(_Atomic int64_t* used, int64_t limit, int64_t delta) {
     int64_t current = atomic_load_explicit(used, memory_order_relaxed);
     do {
-        if (delta > limit - current || delta < -current) return false;
+        if (!budget_fits(current, limit, delta)) return false;
     } while (!atomic_compare_exchange_weak_explicit(used, &current, current + delta,
                                                      memory_order_acq_rel, memory_order_relaxed));
     return true;
 }
 
-bool keel_task_budget_charge(keel_task_scope_t* scope, int64_t bytes) {
-    if (!scope || bytes <= 0) return true;
+static bool task_budget_adjust(keel_task_scope_t* scope, int64_t delta) {
     keel_domain_t* dom = scope->domain;
     if (!budget_enter(dom)) return false;
-    _Atomic int64_t* root = dom ? ATOMIC_FIELD(int64_t, &dom->used_budget_bytes) : NULL;
-    bool reserved = !root || budget_adjust(root, dom->root_budget_bytes, bytes);
-    bool charged = reserved && budget_adjust(ATOMIC_FIELD(int64_t, &scope->budget_used),
-                                             scope->budget_limit, bytes);
-    if (reserved && !charged && root) {
-        atomic_fetch_sub_explicit(root, bytes, memory_order_acq_rel);
-    }
+    /* Check the local limit before competing for the shared ledger. An
+     * exhausted scope must never temporarily reserve another scope's bytes. */
+    lock_gate(&scope->budget_gate);
+    _Atomic int64_t* used = ATOMIC_FIELD(int64_t, &scope->budget_used);
+    int64_t current = atomic_load_explicit(used, memory_order_relaxed);
+    bool adjusted = budget_fits(current, scope->budget_limit, delta) &&
+        (!dom || budget_adjust(ATOMIC_FIELD(int64_t, &dom->used_budget_bytes),
+                               dom->root_budget_bytes, delta));
+    if (adjusted) atomic_store_explicit(used, current + delta, memory_order_release);
+    unlock_gate(&scope->budget_gate);
     budget_leave(dom);
-    return charged;
+    return adjusted;
+}
+
+bool keel_task_budget_charge(keel_task_scope_t* scope, int64_t bytes) {
+    return !scope || bytes <= 0 || task_budget_adjust(scope, bytes);
 }
 
 bool keel_task_budget_release(keel_task_scope_t* scope, int64_t bytes) {
-    if (!scope || bytes <= 0) return true;
-    keel_domain_t* dom = scope->domain;
-    if (!budget_enter(dom)) return false;
-    bool released = budget_adjust(ATOMIC_FIELD(int64_t, &scope->budget_used), 0, -bytes);
-    if (released && dom) {
-        atomic_fetch_sub_explicit(ATOMIC_FIELD(int64_t, &dom->used_budget_bytes), bytes,
-                                  memory_order_acq_rel);
-    }
-    budget_leave(dom);
-    return released;
+    return !scope || bytes <= 0 || task_budget_adjust(scope, -bytes);
 }
 
 enum { FATAL_EMPTY, FATAL_WRITING, FATAL_READY };
