@@ -375,6 +375,55 @@ void test_legacy_offload() {
     keel_local_sched_destroy(sched);
 }
 
+void test_single_carrier_destroy() {
+    auto* sched = keel_local_sched_create(3);
+    require(sched, "create single-carrier LocalTaskMgr");
+    for (bool offload : {false, true}) {
+        auto* reactor = offload ? nullptr : keel_reactor_create();
+        auto* pool = offload ? keel_offload_pool_create(1, 1) : nullptr;
+        require(reactor || pool, "create I/O service for single-carrier shutdown");
+        ReadWait sleeper{reactor, -1};
+        OffloadCall call{pool, nullptr, true};
+        std::binary_semaphore destroyed{0};
+        auto sleep_task = [](void* arg) {
+            auto& wait = *static_cast<ReadWait*>(arg);
+            keel_carrier_set_switch_observer(before_park, &wait.parking);
+            wait.result = keel_reactor_sleep_ns(wait.reactor, 10 * second_ns, nullptr);
+            keel_carrier_set_switch_observer(nullptr, nullptr);
+        };
+        auto destroy_task = [](void* arg) {
+            auto& task = *static_cast<OffloadCall*>(arg);
+            require(task.parking.try_acquire(), "offload caller parked before destroy");
+            keel_offload_pool_destroy(task.pool);
+            require(task.done.try_acquire() && task.result == KEEL_IO_OK && task.value == 42,
+                    "pool destroy drains the caller on the same carrier");
+        };
+        auto reactor_destroy_task = [](void* arg) {
+            auto& wait = *static_cast<ReadWait*>(arg);
+            require(wait.parking.try_acquire(), "reactor caller parked before destroy");
+            keel_reactor_destroy(wait.reactor);
+            require(wait.result == KEEL_IO_CLOSED, "reactor destroy drains the caller on the same carrier");
+        };
+        require(keel_local_sched_spawn(sched, offload ? submit_offload : +sleep_task,
+                                      offload ? static_cast<void*>(&call) : &sleeper) == KEEL_SPAWN_OK &&
+                    keel_local_sched_spawn(sched, offload ? +destroy_task : +reactor_destroy_task,
+                                          offload ? static_cast<void*>(&call) : &sleeper) == KEEL_SPAWN_OK,
+                "queue the I/O waiter and its destroyer on one carrier");
+        if (offload) {
+            require(keel_local_sched_spawn(sched, heartbeat, &call.release) == KEEL_SPAWN_OK,
+                    "queue the task that releases the offload worker");
+        }
+        std::thread watchdog([&] {
+            require(destroyed.try_acquire_for(5s), "service destruction blocked the only carrier");
+        });
+        require(keel_local_sched_wait_idle(sched, keel_monotonic_now_ns() + 4 * second_ns),
+                "I/O shutdown tasks drain on one carrier");
+        destroyed.release();
+        watchdog.join();
+    }
+    keel_local_sched_destroy(sched);
+}
+
 namespace fs = std::filesystem;
 
 keel_path_view_t path_view(std::string_view value) {
@@ -692,6 +741,7 @@ int main() {
 #endif
     test_offload_saturation();
     test_offload_shutdown();
+    test_single_carrier_destroy();
     test_legacy_offload();
     test_osfs_and_mounts();
     test_osfs_confinement();

@@ -381,6 +381,23 @@ void keel_tcp_close(int64_t fd) {
 #endif
 }
 
+/* The service gate protects the user count and the single destroyer's waker.
+ * The owning caller must serialize destruction with other destroy calls. */
+static void io_wait_for_users(keel_os_mutex_t* gate, const size_t* users,
+                              keel_carrier_waker_t* drain_waker) {
+    while (*users) {
+        keel_carrier_waker_t waker = keel_coro_arm_waker();
+        if (!waker.target) abort();
+        *drain_waker = waker;
+        keel_os_mutex_unlock(gate);
+        keel_coro_park_with_waker(waker, 0);
+        keel_coro_disarm_waker(waker);
+        keel_os_mutex_lock(gate);
+        *drain_waker = (keel_carrier_waker_t){0};
+        keel_waker_release(waker);
+    }
+}
+
 /* Driver state and all registrations are serialized by gate. Kernel events
  * carry numeric identities, so queued events never hold pointers to waiters. */
 typedef struct reactor_watch reactor_watch_t;
@@ -411,7 +428,7 @@ struct reactor_watch {
 
 struct keel_reactor {
     keel_os_mutex_t gate;
-    keel_os_cond_t drained;
+    keel_carrier_waker_t drain_waker;
     keel_os_thread_t thread;
     bool stopping;
     size_t users;
@@ -783,12 +800,9 @@ keel_reactor_t* keel_reactor_create(void) {
     keel_reactor_t* reactor = calloc(1, sizeof(*reactor));
     if (!reactor) return NULL;
     if (!keel_os_mutex_init(&reactor->gate)) goto free_reactor;
-    if (!keel_os_cond_init(&reactor->drained)) goto destroy_gate;
-    if (!reactor_backend_init(reactor)) goto destroy_cond;
+    if (!reactor_backend_init(reactor)) goto destroy_gate;
     if (keel_os_thread_start(&reactor->thread, reactor_driver, reactor)) return reactor;
     reactor_backend_destroy(reactor);
-destroy_cond:
-    keel_os_cond_destroy(&reactor->drained);
 destroy_gate:
     keel_os_mutex_destroy(&reactor->gate);
 free_reactor:
@@ -801,13 +815,10 @@ void keel_reactor_destroy(keel_reactor_t* reactor) {
     keel_os_mutex_lock(&reactor->gate);
     reactor->stopping = true;
     reactor_signal(reactor);
+    io_wait_for_users(&reactor->gate, &reactor->users, &reactor->drain_waker);
     keel_os_mutex_unlock(&reactor->gate);
     keel_os_thread_join(reactor->thread);
-    keel_os_mutex_lock(&reactor->gate);
-    while (reactor->users) keel_os_cond_wait(&reactor->drained, &reactor->gate, 0);
-    keel_os_mutex_unlock(&reactor->gate);
     reactor_backend_destroy(reactor);
-    keel_os_cond_destroy(&reactor->drained);
     keel_os_mutex_destroy(&reactor->gate);
     free(reactor);
 }
@@ -903,7 +914,7 @@ static keel_io_err_t reactor_wait(keel_reactor_t* reactor, intptr_t fd, unsigned
     keel_waker_release(wait.waker);
     keel_cancel_unsubscribe(subscription);
     keel_os_mutex_lock(&reactor->gate);
-    if (--reactor->users == 0) keel_os_cond_signal(&reactor->drained);
+    if (--reactor->users == 0) keel_waker_wake(reactor->drain_waker);
     keel_os_mutex_unlock(&reactor->gate);
     return wait.result;
 }
@@ -976,7 +987,7 @@ struct offload_job {
 struct keel_offload_pool {
     keel_os_mutex_t gate;
     keel_os_cond_t available;
-    keel_os_cond_t drained;
+    keel_carrier_waker_t drain_waker;
     keel_os_thread_t* workers;
     size_t worker_count;
     size_t capacity;
@@ -1082,7 +1093,6 @@ keel_offload_pool_t* keel_offload_pool_create(size_t workers, size_t capacity) {
     if (!pool->workers) goto free_pool;
     if (!keel_os_mutex_init(&pool->gate)) goto free_workers;
     if (!keel_os_cond_init(&pool->available)) goto destroy_gate;
-    if (!keel_os_cond_init(&pool->drained)) goto destroy_available;
     for (; pool->worker_count < workers; ++pool->worker_count) {
         if (!keel_os_thread_start(&pool->workers[pool->worker_count], offload_worker, pool)) {
             keel_offload_pool_destroy(pool);
@@ -1091,8 +1101,6 @@ keel_offload_pool_t* keel_offload_pool_create(size_t workers, size_t capacity) {
     }
     return pool;
 
-destroy_available:
-    keel_os_cond_destroy(&pool->available);
 destroy_gate:
     keel_os_mutex_destroy(&pool->gate);
 free_workers:
@@ -1107,12 +1115,9 @@ void keel_offload_pool_destroy(keel_offload_pool_t* pool) {
     keel_os_mutex_lock(&pool->gate);
     pool->stopping = true;
     keel_os_cond_broadcast(&pool->available);
+    io_wait_for_users(&pool->gate, &pool->users, &pool->drain_waker);
     keel_os_mutex_unlock(&pool->gate);
     for (size_t i = 0; i < pool->worker_count; ++i) keel_os_thread_join(pool->workers[i]);
-    keel_os_mutex_lock(&pool->gate);
-    while (pool->users) keel_os_cond_wait(&pool->drained, &pool->gate, 0);
-    keel_os_mutex_unlock(&pool->gate);
-    keel_os_cond_destroy(&pool->drained);
     keel_os_cond_destroy(&pool->available);
     keel_os_mutex_destroy(&pool->gate);
     free(pool->workers);
@@ -1158,7 +1163,7 @@ static keel_io_err_t offload_run(keel_offload_pool_t* pool, keel_blocking_fn_t f
     keel_waker_release(job.waker);
     keel_cancel_unsubscribe(subscription);
     keel_os_mutex_lock(&pool->gate);
-    if (--pool->users == 0) keel_os_cond_signal(&pool->drained);
+    if (--pool->users == 0) keel_waker_wake(pool->drain_waker);
     keel_os_mutex_unlock(&pool->gate);
 
     if (job.status == KEEL_IO_OK && out_res) *out_res = job.result;
