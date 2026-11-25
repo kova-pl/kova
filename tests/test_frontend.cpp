@@ -151,9 +151,25 @@ void test_v01_grammar_and_fmt() {
     check(fmt1.find("    let (a, b)") != std::string::npos, "keel fmt should normalize to 4-space indentation");
 }
 
+
+void test_formatter_token_spacing_and_comments() {
+    const std::string messy =
+        "fn calc(a:i64,b:i64) i64{\n"
+        "let x=a==b // trailing comment\n"
+        "return a\n"
+        "}\n";
+    keel::SourceFile s1("messy.keel", messy);
+    std::string f1 = keel::Formatter::format(s1);
+    check(f1.find("fn calc(a: i64, b: i64) i64 {") != std::string::npos, "formatter normalizes colon, comma, brace");
+    check(f1.find("    let x = a == b // trailing comment") != std::string::npos, "formatter normalizes ops & preserves comment");
+    keel::SourceFile s2("messy.keel", f1);
+    check(keel::Formatter::format(s2) == f1, "formatter is strictly idempotent on messy input");
+}
+
 int main() {
     test_lexer_asi_and_comments();
     test_v01_grammar_and_fmt();
+    test_formatter_token_spacing_and_comments();
     test_pratt_precedence();
     test_fixture_pass("pass/order_service.keel", 5);
     test_fixture_pass("pass/managers_traits.keel", 6);

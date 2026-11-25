@@ -1,3 +1,5 @@
+#include <thread>
+#include <vector>
 #include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_io.h"
 #include <unistd.h>
@@ -568,6 +570,29 @@ static void test_rt_std_fs_path_mem_embed_sim_mount() {
     keel_memfs_destroy(&mfs);
 }
 
+
+static void test_rt_multithreaded_atomic_and_mutex() {
+    keel_atomic_i64_t counter = {0};
+    keel_mutex_t mtx;
+    keel_mutex_init(&mtx);
+    int64_t guarded_sum = 0;
+
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&]() {
+            for (int i = 0; i < 1000; ++i) {
+                keel_atomic_i64_fetch_add(&counter, 1, KEEL_MEM_RELAXED);
+                check(keel_mutex_lock(&mtx), "mt mutex lock");
+                guarded_sum += 1;
+                keel_mutex_unlock(&mtx);
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    check(keel_atomic_i64_load(&counter, KEEL_MEM_SEQ_CST) == 4000, "4-thread Atomic fetch_add == 4000");
+    check(guarded_sum == 4000, "4-thread Mutex guarded_sum == 4000");
+}
+
 int main() {
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();
@@ -583,6 +608,7 @@ int main() {
     test_rt_task_scope_cancel_and_supervisor();
     test_rt_io_epoll_transfer_and_connpool();
     test_rt_std_fs_path_mem_embed_sim_mount();
+    test_rt_multithreaded_atomic_and_mutex();
     if (g_failed == 0) {
         std::cout << "All keel runtime tests passed!\n";
         return 0;

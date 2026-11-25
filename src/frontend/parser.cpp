@@ -535,7 +535,11 @@ DeclId Parser::parse_test_decl(std::vector<Annotation> annos, uint32_t start) {
     t.kind = advance().kind;
     t.annotations = std::move(annos);
     if (at(TokenKind::StringLit)) {
-        t.name = std::string(text_of(advance()));
+        std::string raw(text_of(advance()));
+        if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
+            raw = raw.substr(1, raw.size() - 2);
+        }
+        t.name = std::move(raw);
     } else {
         diag_.error("E0117", cur().span(), "expected test name string literal");
     }

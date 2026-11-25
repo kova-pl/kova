@@ -241,26 +241,30 @@ int execute(const Options& opts) {
     if (eff.command == Options::Command::Test) {
         std::vector<DeclId> extra_decls;
         std::vector<StmtId> main_stmts;
+        struct CollectedTest { std::string name; ExprId body; Span span; };
+        std::vector<CollectedTest> collected;
         for (auto did : prog.merged_file.decls) {
             const auto& d = prog.ast.decls.get(did.index);
             if (auto* td = std::get_if<TestDecl>(&d.kind)) {
-                std::string fn_name = "__keel_test_" + std::to_string(discovered_tests.size());
-                discovered_tests.push_back(td->name);
-                FnDecl tf;
-                tf.is_pub = false;
-                tf.name = fn_name;
-                tf.body = td->body;
-                DeclId tfd = prog.ast.add_decl(DeclNode{d.span, std::move(tf)});
-                extra_decls.push_back(tfd);
-                // main calls `__keel_test_i()` and prints `[PASS] <name>`
-                ExprId callee = prog.ast.add_expr(ExprNode{d.span, IdentExpr{{fn_name}, {}}});
-                ExprId call = prog.ast.add_expr(ExprNode{d.span, CallExpr{callee, {}}});
-                main_stmts.push_back(prog.ast.add_stmt(StmtNode{d.span, ExprStmt{call}}));
-                ExprId pcallee = prog.ast.add_expr(ExprNode{d.span, IdentExpr{{"println"}, {}}});
-                ExprId msg = prog.ast.add_expr(ExprNode{d.span, StringExpr{"[PASS] " + td->name}});
-                ExprId pcall = prog.ast.add_expr(ExprNode{d.span, CallExpr{pcallee, {msg}}});
-                main_stmts.push_back(prog.ast.add_stmt(StmtNode{d.span, ExprStmt{pcall}}));
+                collected.push_back(CollectedTest{td->name, td->body, d.span});
             }
+        }
+        for (const auto& ct : collected) {
+            std::string fn_name = "__keel_test_" + std::to_string(discovered_tests.size());
+            discovered_tests.push_back(ct.name);
+            FnDecl tf;
+            tf.is_pub = false;
+            tf.name = fn_name;
+            tf.body = ct.body;
+            DeclId tfd = prog.ast.add_decl(DeclNode{ct.span, std::move(tf), "", ""});
+            extra_decls.push_back(tfd);
+            ExprId callee = prog.ast.add_expr(ExprNode{ct.span, IdentExpr{{fn_name}, {}}});
+            ExprId call = prog.ast.add_expr(ExprNode{ct.span, CallExpr{callee, {}}});
+            main_stmts.push_back(prog.ast.add_stmt(StmtNode{ct.span, ExprStmt{call}}));
+            ExprId pcallee = prog.ast.add_expr(ExprNode{ct.span, IdentExpr{{"println"}, {}}});
+            ExprId msg = prog.ast.add_expr(ExprNode{ct.span, StringExpr{"\"[PASS] " + ct.name + "\""}});
+            ExprId pcall = prog.ast.add_expr(ExprNode{ct.span, CallExpr{pcallee, {msg}}});
+            main_stmts.push_back(prog.ast.add_stmt(StmtNode{ct.span, ExprStmt{pcall}}));
         }
         for (auto ed : extra_decls) prog.merged_file.decls.push_back(ed);
         // Add synthetic `fn main() i64` if not already present
