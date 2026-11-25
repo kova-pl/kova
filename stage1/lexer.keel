@@ -23,7 +23,8 @@ fn is_newline(c: i64) -> bool {
 
 // Token kinds: 0=EOF, 1=IDENT, 2=INT, 3=STR, 4=FLOAT, 5=CHAR,
 // 10=->, 11===, 12=!=, 13=<=, 14=>=, 15=&&, 16=||, 17=++, 18=+=, 19=-=, 20=.., 21==>, 22=orelse, 23=catch,
-// single-char tokens use ASCII byte code.
+// 24=template start, 25=literal part, 26=hole start, 27=hole end, 28=template end.
+// Single-character tokens use their ASCII byte code.
 
 fn push_tok(st: CompilerState, kind: i64, text: String, file: String, line: i64, col: i64) {
     let _kind: i64 = ivec_push(st.tok_kinds, kind)
@@ -179,6 +180,198 @@ fn lex_char(st: CompilerState, src: String, start: i64, file: String, line: i64,
     return end
 }
 
+// Template boundaries are distinct tokens so braces in literal text and
+// interpolation delimiters cannot affect declaration or block scanning.
+fn template_tag(word: String) -> bool {
+    return str_eq(word, "f") || str_eq(word, "sql") || str_eq(word, "cmd") || str_eq(word, "log")
+}
+
+fn template_format_spec(spec: String) -> bool {
+    if str_eq(spec, "?") || str_eq(spec, "x") || str_eq(spec, "X") {
+        return true
+    }
+    let size: i64 = str_len(spec)
+    if size < 3 || str_at(spec, 0) != 46 || str_at(spec, size - 1) != 102 {
+        return false
+    }
+    let mut precision: i64 = 0
+    let mut i: i64 = 1
+    while i < size - 1 {
+        let digit: i64 = str_at(spec, i)
+        if !is_digit(digit) { return false }
+        precision = precision * 10 + digit - 48
+        if precision > 18 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn lex_template_hole(st: CompilerState, src: String, start: i64, file: String, line: i64, col: i64) -> i64 {
+    let delimiters: i64 = ivec_new()
+    let mut depth: i64 = 0
+    let first: i64 = ivec_len(st.tok_kinds)
+    let mut i: i64 = start
+    while str_at(src, i) >= 0 && !is_newline(str_at(src, i)) {
+        let byte: i64 = str_at(src, i)
+        if depth == 0 && (byte == 125 || byte == 58) {
+            if first == ivec_len(st.tok_kinds) {
+                report_error(st, "E0831", file, line, col, "empty interpolation hole")
+            }
+            let mut spec: String = ""
+            if byte == 58 {
+                let spec_start: i64 = i + 1
+                i = spec_start
+                while str_at(src, i) >= 0 && !is_newline(str_at(src, i)) &&
+                    str_at(src, i) != 125 && str_at(src, i) != 34 {
+                    i += 1
+                }
+                spec = str_slice(src, spec_start, i)
+                if str_at(src, i) == 125 && !template_format_spec(spec) {
+                    report_error(st, "E0832", file, line, col + spec_start - start, "invalid template format specifier")
+                }
+            }
+            if str_at(src, i) == 125 {
+                push_tok(st, 27, spec, file, line, col + i - start)
+                return i + 1
+            }
+            break
+        }
+        if byte == 40 || byte == 91 || byte == 123 {
+            let mut close: i64 = byte + 2
+            if byte == 40 { close = 41 }
+            if depth == ivec_len(delimiters) {
+                let _delimiter: i64 = ivec_push(delimiters, close)
+            } else {
+                ivec_set(delimiters, depth, close)
+            }
+            depth += 1
+        } else if byte == 41 || byte == 93 || byte == 125 {
+            if depth == 0 || ivec_get(delimiters, depth - 1) != byte {
+                report_error(st, "E0831", file, line, col + i - start, "unbalanced delimiter in interpolation hole")
+                return i + 1
+            }
+            depth -= 1
+        } else if byte == 34 && quoted_end(src, i) < 0 {
+            break
+        }
+        i = lex_token(st, src, i, file, line, col + i - start)
+    }
+    report_error(st, "E0830", file, line, col - 1, "unclosed interpolation hole")
+    return i
+}
+
+fn lex_template(st: CompilerState, src: String, quote: i64, tag: String, file: String, line: i64, col: i64) -> i64 {
+    push_tok(st, 24, tag, file, line, col)
+    let mut i: i64 = quote + 1
+    let mut part: i64 = buf_new()
+    let mut part_start: i64 = i
+    let errors: i64 = error_count(st)
+    while str_at(src, i) >= 0 && !is_newline(str_at(src, i)) {
+        let byte: i64 = str_at(src, i)
+        let next: i64 = str_at(src, i + 1)
+        if byte == 34 {
+            push_tok(st, 25, buf_as_str(part), file, line, col + part_start - quote)
+            push_tok(st, 28, "", file, line, col + i - quote)
+            return i + 1
+        } else if byte == 92 && next >= 0 && !is_newline(next) {
+            buf_push_byte(part, byte)
+            buf_push_byte(part, next)
+            i += 2
+        } else if (byte == 123 || byte == 125) && byte == next {
+            buf_push_byte(part, byte)
+            i += 2
+        } else if byte == 123 {
+            push_tok(st, 25, buf_as_str(part), file, line, col + part_start - quote)
+            push_tok(st, 26, "", file, line, col + i - quote)
+            i = lex_template_hole(st, src, i + 1, file, line, col + i - quote + 1)
+            if error_count(st) != errors {
+                while str_at(src, i) >= 0 && !is_newline(str_at(src, i)) {
+                    i += 1
+                }
+                return i
+            }
+            part = buf_new()
+            part_start = i
+        } else if byte == 125 {
+            report_error(st, "E0830", file, line, col + i - quote, "stray `}` in template")
+            i += 1
+        } else {
+            buf_push_byte(part, byte)
+            i += 1
+        }
+    }
+    report_error(st, "E0830", file, line, col, "unterminated template string")
+    return i
+}
+
+fn quoted_end(src: String, start: i64) -> i64 {
+    let mut i: i64 = start + 1
+    while str_at(src, i) >= 0 && !is_newline(str_at(src, i)) {
+        if str_at(src, i) == 34 { return i }
+        if str_at(src, i) == 92 && str_at(src, i + 1) >= 0 && !is_newline(str_at(src, i + 1)) {
+            i += 1
+        }
+        i += 1
+    }
+    return -i
+}
+
+fn lex_token(st: CompilerState, src: String, start: i64, file: String, line: i64, col: i64) -> i64 {
+    let c: i64 = str_at(src, start)
+    let next: i64 = str_at(src, start + 1)
+    let mut i: i64 = start + 1
+    if c == 32 || c == 9 {
+        return i
+    }
+    if c == 47 && next == 47 {
+        i += 1
+        while str_at(src, i) >= 0 && !is_newline(str_at(src, i)) {
+            i += 1
+        }
+        return i
+    }
+    if is_alpha(c) {
+        while is_alnum(str_at(src, i)) {
+            i += 1
+        }
+        let word: String = str_slice(src, start, i)
+        if str_at(src, i) == 34 && template_tag(word) {
+            return lex_template(st, src, i, word, file, line, col + i - start)
+        }
+        let mut kind: i64 = 1
+        if str_eq(word, "orelse") {
+            kind = 22
+        } else if str_eq(word, "catch") {
+            kind = 23
+        }
+        push_tok(st, kind, word, file, line, col)
+    } else if is_digit(c) {
+        i = lex_number(st, src, start, file, line, col)
+    } else if c == 39 {
+        i = lex_char(st, src, start, file, line, col)
+    } else if c == 34 {
+        let end: i64 = quoted_end(src, start)
+        if end < 0 {
+            report_error(st, "E0002", file, line, col, "unterminated string literal")
+            return -end
+        }
+        // Preserve escapes in the quoted text for KIR.
+        push_tok(st, 3, str_slice(src, start + 1, end), file, line, col)
+        return end + 1
+    } else if c < 32 {
+        report_error(st, "E0001", file, line, col, "invalid source character")
+    } else {
+        let compound: i64 = compound_kind(c, next)
+        if compound != 0 {
+            i += 1
+            push_tok(st, compound, str_slice(src, start, i), file, line, col)
+        } else {
+            push_tok(st, c, str_slice(src, start, i), file, line, col)
+        }
+    }
+    return i
+}
+
 fn lex_source(st: CompilerState, src: String, file: String) {
     let n: i64 = str_len(src)
     let mut i: i64 = 0
@@ -195,59 +388,7 @@ fn lex_source(st: CompilerState, src: String, file: String) {
             line += 1
             col = 1
         } else {
-            if c == 32 || c == 9 {
-                i += 1
-            } else if c == 47 && str_at(src, i + 1) == 47 {
-                i += 2
-                while i < n && !is_newline(str_at(src, i)) {
-                    i += 1
-                }
-            } else if is_alpha(c) {
-                i += 1
-                while i < n && is_alnum(str_at(src, i)) {
-                    i += 1
-                }
-                let word: String = str_slice(src, start, i)
-                let mut kind: i64 = 1
-                if str_eq(word, "orelse") {
-                    kind = 22
-                } else if str_eq(word, "catch") {
-                    kind = 23
-                }
-                push_tok(st, kind, word, file, line, col)
-            } else if is_digit(c) {
-                i = lex_number(st, src, start, file, line, col)
-            } else if c == 39 {
-                i = lex_char(st, src, start, file, line, col)
-            } else if c == 34 {
-                // Preserve escapes in the quoted text for KIR.
-                i += 1
-                while i < n && str_at(src, i) != 34 && !is_newline(str_at(src, i)) {
-                    if str_at(src, i) == 92 && i + 1 < n && !is_newline(str_at(src, i + 1)) {
-                        i += 2
-                    } else {
-                        i += 1
-                    }
-                }
-                if str_at(src, i) == 34 {
-                    push_tok(st, 3, str_slice(src, start + 1, i), file, line, col)
-                    i += 1
-                } else {
-                    report_error(st, "E0002", file, line, col, "unterminated string literal")
-                }
-            } else if c < 32 {
-                report_error(st, "E0001", file, line, col, "invalid source character")
-                i += 1
-            } else {
-                let compound: i64 = compound_kind(c, str_at(src, i + 1))
-                if compound != 0 {
-                    i += 2
-                    push_tok(st, compound, str_slice(src, start, i), file, line, col)
-                } else {
-                    i += 1
-                    push_tok(st, c, str_slice(src, start, i), file, line, col)
-                }
-            }
+            i = lex_token(st, src, i, file, line, col)
             col += i - start
         }
     }
