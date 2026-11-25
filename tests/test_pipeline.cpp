@@ -1,3 +1,4 @@
+#include "keel/build/registry.hpp"
 #include "keel/build/resolver.hpp"
 #include "keel/driver/driver.hpp"
 #include "keel/codegen/llvm_backend.hpp"
@@ -779,6 +780,55 @@ void test_minver_resolver_and_v1_v2_coexistence() {
           "non-additive diamond option conflict rejected");
 }
 
+
+void test_sparse_registry_lockfile_and_cap_audit() {
+    check(keel::build::sparse_index_rel_path("pg_wire") == "pg/_w/pg_wire", "sparse index path for 4+ chars");
+    check(keel::build::sparse_index_rel_path("io") == "2/io", "sparse index path for 2 chars");
+
+    std::vector<keel::build::SparseIndexRecord> recs;
+    std::string err;
+    const std::string ndjson =
+        "{\"name\":\"pg_wire\",\"vers\":\"1.4.2\",\"hash\":\"sha256:abc\",\"url\":\"https://pkg.keel.dev/pg.tar.zst\",\"capabilities\":[\".net\"]}\n";
+    check(keel::build::parse_sparse_index_ndjson(ndjson, recs, err) && recs.size() == 1 &&
+          recs[0].capabilities.size() == 1 && recs[0].capabilities[0] == ".net",
+          "parse sparse HTTP index NDJSON");
+
+    // Canonical directory tree hash & --locked tamper detection
+    namespace fs = std::filesystem;
+    fs::path tmp = fs::current_path() / ".keel_reg_test_pkg";
+    fs::remove_all(tmp);
+    fs::create_directories(tmp / "src");
+    { std::ofstream f(tmp / "src/lib.keel"); f << "pub fn hi() i64 { return 1 }\n"; }
+    { std::ofstream f(tmp / "README.md"); f << "ignored by whitelist\n"; }
+    std::string h1 = keel::build::compute_package_tree_hash(tmp.string(), {"src"});
+    check(h1.starts_with("sha256:") && h1.size() == 71, "canonical tree hash is 256-bit");
+
+    keel::build::Lockfile old_lock;
+    old_lock.entries.push_back({"pg_wire", "1.4.2", h1, "https://example/pg.tar.zst", false, {".net"}});
+    old_lock.entries.push_back({"win_only", "0.1.0", "sha256:deadbeef", "https://example/win.tar.zst", true, {}});
+    std::string serialized = keel::build::serialize_keel_lock(old_lock);
+    keel::build::Lockfile parsed;
+    check(keel::build::parse_keel_lock(serialized, parsed, err) && parsed.entries.size() == 2, "keel.lock round-trip");
+    check(keel::build::verify_locked_entry(parsed.entries[0], true, tmp.string(), {"src"}, err),
+          "--locked passes on intact package");
+    check(keel::build::verify_locked_entry(parsed.entries[1], false, "/nonexistent", {"src"}, err),
+          "inactive lazy: true dependency skips disk/network I/O");
+
+    // Tamper with a byte -> --locked must reject
+    { std::ofstream f(tmp / "src/lib.keel"); f << "pub fn hi() i64 { return 2 }\n"; }
+    check(!keel::build::verify_locked_entry(parsed.entries[0], true, tmp.string(), {"src"}, err),
+          "--locked detects tampered byte");
+    fs::remove_all(tmp);
+
+    // Capability Escalation Gate: new version silently adds .ffi + .unsafe -> blocked!
+    keel::build::Lockfile new_lock = old_lock;
+    new_lock.entries[0].version = "1.4.3";
+    new_lock.entries[0].capabilities = {".net", ".ffi", ".unsafe"};
+    auto esc = keel::build::audit_capability_escalation(old_lock, new_lock);
+    check(esc.size() == 1 && esc[0].package_name == "pg_wire" && esc[0].added_capabilities.size() == 2,
+          "Capability Escalation Gate catches added .ffi/.unsafe capabilities");
+}
+
 int main() {
     test_issue3_scalars_and_canonical_error_unions();
     test_issue4_visibility_and_bmeta();
@@ -802,6 +852,7 @@ int main() {
     test_ffi_extern_c_and_unsafe();
     test_keelc_test_runner();
     test_minver_resolver_and_v1_v2_coexistence();
+    test_sparse_registry_lockfile_and_cap_audit();
     if (g_failed == 0) {
         std::cout << "All keelc static LLVM 23 + embedded LLD pipeline tests passed!\n";
         return 0;
