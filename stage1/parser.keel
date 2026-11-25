@@ -152,7 +152,7 @@ fn parse_primary(st: CompilerState) -> String {
                 set_last_ty(st, -1)
                 return "(void)"
             }
-            let key: i64 = lookup_context_key(st, pos, name)
+            let key: i64 = parse_global_context_key(st, pos, name)
             if key != 0 {
                 let key_ty: i64 = ivec_get(key, 2)
                 set_last_ty(st, key_ty)
@@ -1733,7 +1733,7 @@ fn parse_let(st: CompilerState) {
             let name: String = token_text(st, name_pos)
             let scope: String = svec_get(st.fn_names, read_state_cell(st.current_fn_id))
             let canonical: String = qualified_name(owner, scope ++ "." ++ name)
-            let id: i64 = hash_context_key(canonical)
+            let id: i64 = local_context_key_id(st, canonical)
             ty = key_type(st, name_pos, type_component(st, ty, 0), id)
             init = "(int " ++ i64_text(id) ++ ")"
         }
@@ -2136,6 +2136,53 @@ fn lookup_context_key(st: CompilerState, pos: i64, name: String) -> i64 {
     return found
 }
 
+fn qualified_context_key(st: CompilerState, pos: i64, name: String) -> i64 {
+    let mut i: i64 = 0
+    while i < ivec_len(st.context_keys) {
+        let entry: i64 = ivec_get(st.context_keys, i)
+        let decl: i64 = ivec_get(entry, 0)
+        if str_eq(qualified_name(package_name(st, decl), token_text(st, decl)), name) {
+            check_decl_access(st, pos, decl, ivec_get(entry, 1), "context key", "read")
+            return entry
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn parse_global_context_key(st: CompilerState, pos: i64, name: String) -> i64 {
+    let start: i64 = cur_pos(st)
+    let mut qualified: String = name
+    while peek_kind(st) == 46 && peek_kind_at(st, 1) == 1 {
+        advance(st)
+        qualified = qualified ++ "." ++ peek_text(st)
+        advance(st)
+        let entry: i64 = qualified_context_key(st, pos, qualified)
+        if entry != 0 { return entry }
+    }
+    set_pos(st, start)
+    return lookup_context_key(st, pos, name)
+}
+
+fn known_context_key_id(st: CompilerState, id: i64) -> bool {
+    let mut i: i64 = 0
+    while i < ivec_len(st.context_key_types) {
+        if context_key_id(st, ivec_get(st.context_key_types, i)) == id { return true }
+        i += 1
+    }
+    return false
+}
+
+fn local_context_key_id(st: CompilerState, canonical: String) -> i64 {
+    let mut id: i64 = hash_context_key(canonical)
+    let mut ordinal: i64 = 1
+    while known_context_key_id(st, id) {
+        id = hash_context_key(canonical ++ "." ++ i64_text(ordinal))
+        ordinal += 1
+    }
+    return id
+}
+
 fn collect_context_key(st: CompilerState, flags: i64) -> bool {
     let pos: i64 = cur_pos(st)
     let name: String = peek_text(st)
@@ -2160,6 +2207,10 @@ fn collect_context_key(st: CompilerState, flags: i64) -> bool {
         return false
     }
     let id: i64 = imported_context_id(st, qualified_name(owner, name))
+    if known_context_key_id(st, id) {
+        report_error_at(st, pos, "E0200", "nominal context key ID collision for `" ++ name ++ "`")
+        return false
+    }
     let ty: i64 = key_type(st, pos, type_component(st, annotated, 0), id)
     let key: i64 = ivec_new()
     let _pos: i64 = ivec_push(key, pos)
@@ -2283,6 +2334,16 @@ fn manager_scope(st: CompilerState, manager: String) -> i64 {
     return 0
 }
 
+fn with_binding_length(st: CompilerState) -> i64 {
+    if peek_kind(st) != 1 { return 0 }
+    let mut offset: i64 = 1
+    while peek_kind_at(st, offset) == 46 && peek_kind_at(st, offset + 1) == 1 {
+        offset += 2
+    }
+    if peek_kind_at(st, offset) == 58 { return offset }
+    return 0
+}
+
 fn parse_with(st: CompilerState) -> String {
     if !expect_kind(st, 40, "`(` before with bindings") {
         set_last_ty(st, -1)
@@ -2297,18 +2358,29 @@ fn parse_with(st: CompilerState) -> String {
         let mut key: i64 = 0
         let mut expected: i64 = -1
         let mut name: String = ""
-        if peek_kind(st) == 1 && peek_kind_at(st, 1) == 58 {
-            name = peek_text(st)
+        let named: i64 = with_binding_length(st)
+        if named != 0 {
+            let end: i64 = pos + named
+            while cur_pos(st) < end {
+                name = name ++ peek_text(st)
+                advance(st)
+            }
             advance(st)
-            advance(st)
-            slot = builtin_scope_slot(name)
+            if named == 1 {
+                slot = builtin_scope_slot(name)
+            }
             if slot == 0 {
                 let binding: i64 = lookup_var(st, name)
                 let mut key_ty: i64 = -1
                 if binding >= 0 {
                     key_ty = var_type(st, binding)
                 } else {
-                    let declaration: i64 = lookup_context_key(st, pos, name)
+                    let mut declaration: i64 = 0
+                    if named == 1 {
+                        declaration = lookup_context_key(st, pos, name)
+                    } else {
+                        declaration = qualified_context_key(st, pos, name)
+                    }
                     if declaration != 0 {
                         key_ty = ivec_get(declaration, 2)
                     }
