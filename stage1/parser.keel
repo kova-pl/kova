@@ -22,6 +22,7 @@ fn parse_primary(st: CompilerState) -> String {
         return parse_branch_hint(st)
     }
     if k == 24 { return parse_template(st) }
+    if k == 91 { return parse_slice_literal(st) }
     if at_kw(st, "comptime") {
         let pos: i64 = cur_pos(st)
         advance(st)
@@ -326,6 +327,38 @@ fn emit_operand_preludes(st: CompilerState, list: i64, first: i64) {
     }
 }
 
+fn parse_slice_literal(st: CompilerState) -> String {
+    let pos: i64 = cur_pos(st)
+    advance(st)
+    check_no_alloc(st, pos, "construct an owned slice")
+    let expected: i64 = read_state_cell(st.expected_expr_ty)
+    let mut element: i64 = -1
+    if aggregate_kind(st, expected) == 18 { element = type_component(st, expected, 0) }
+    let items: i64 = operand_list()
+    while peek_kind(st) != 93 && peek_kind(st) != 0 {
+        let item_pos: i64 = cur_pos(st)
+        parse_typed_operand(st, items, element)
+        let actual: i64 = get_last_ty(st)
+        let index: i64 = ivec_len(ivec_get(items, 2)) - 1
+        flow_value_use(st, item_pos, svec_get(ivec_get(items, 0), index), actual, 8)
+        if element < 0 {
+            element = actual
+        } else {
+            coerce_operand(st, items, index, item_pos, element, "slice literal")
+        }
+        if !consume_kind(st, 44) { break }
+    }
+    let _close: bool = expect_kind(st, 93, "`]` after slice elements")
+    if element < 0 { element = 9 }
+    if element == 3 {
+        report_error_at(st, pos, "E0202", "slice cannot contain void")
+    }
+    let ty: i64 = slice_type(st, pos, element, slice_is_mutable(st, expected))
+    let args: String = emit_arguments(st, items)
+    set_last_ty(st, ty)
+    return "(SLICE_LITERAL " ++ ty_to_kir(st, ty) ++ args ++ ")"
+}
+
 fn parse_enum_literal(st: CompilerState, ty: i64) -> String {
     let pos: i64 = cur_pos(st)
     let variant: String = peek_text(st)
@@ -533,6 +566,27 @@ fn parse_field(st: CompilerState, base: String) -> String {
     return "(field " ++ base ++ " " ++ field ++ " " ++ i64_text(index) ++ ")"
 }
 
+fn parse_index(st: CompilerState, base: String) -> String {
+    let pos: i64 = cur_pos(st)
+    let base_ty: i64 = get_last_ty(st)
+    advance(st)
+    let pair: i64 = operand_list()
+    add_operand(pair, base, "", base_ty)
+    parse_typed_operand(st, pair, 0)
+    let _close: bool = expect_kind(st, 93, "`]` after slice index")
+    let _index: bool = require_type(st, pos, 0, get_last_ty(st), "slice index")
+    let args: String = emit_arguments(st, pair)
+    if aggregate_kind(st, base_ty) != 18 && base_ty != 1 {
+        report_error_at(st, pos, "E0202", "indexing requires a slice or String")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let mut element: i64 = 9
+    if base_ty != 1 { element = type_component(st, base_ty, 0) }
+    set_last_ty(st, element)
+    return slice_expression(st, base_ty, "SLICE_BYTE", args)
+}
+
 fn parse_postfix(st: CompilerState) -> String {
     return parse_postfix_tail(st, parse_primary(st))
 }
@@ -547,26 +601,7 @@ fn parse_postfix_tail(st: CompilerState, initial: String) -> String {
             continue
         }
         if peek_kind(st) == 91 {
-            let pos: i64 = cur_pos(st)
-            let base_ty: i64 = get_last_ty(st)
-            advance(st)
-            let pair: i64 = operand_list()
-            add_operand(pair, value, "", base_ty)
-            parse_typed_operand(st, pair, 0)
-            let _close: bool = expect_kind(st, 93, "`]` after slice index")
-            let types: i64 = ivec_get(pair, 2)
-            let _index: bool = require_type(st, pos, 0, ivec_get(types, 1), "slice index")
-            let args: String = emit_arguments(st, pair)
-            if aggregate_kind(st, base_ty) != 18 && base_ty != 1 {
-                report_error_at(st, pos, "E0202", "indexing requires a slice or String")
-                set_last_ty(st, -1)
-                value = "(void)"
-            } else {
-                let mut element: i64 = 9
-                if base_ty != 1 { element = type_component(st, base_ty, 0) }
-                set_last_ty(st, element)
-                value = slice_expression(st, base_ty, "SLICE_BYTE", args)
-            }
+            value = parse_index(st, value)
             continue
         }
         if consume_kw(st, "as") {
@@ -1929,8 +1964,20 @@ fn assignment_kind(st: CompilerState) -> i64 {
         return 0
     }
     let mut offset: i64 = 1
-    while peek_kind_at(st, offset) == 46 && peek_kind_at(st, offset + 1) == 1 {
-        offset += 2
+    while true {
+        if peek_kind_at(st, offset) == 46 && peek_kind_at(st, offset + 1) == 1 {
+            offset += 2
+        } else if peek_kind_at(st, offset) == 91 {
+            let mut depth: i64 = 1
+            offset += 1
+            while depth > 0 {
+                let kind: i64 = peek_kind_at(st, offset)
+                if kind == 0 { return 0 }
+                if kind == 91 { depth += 1 }
+                if kind == 93 { depth -= 1 }
+                offset += 1
+            }
+        } else { break }
     }
     let op: i64 = peek_kind_at(st, offset)
     if op == 61 || op == 18 || op == 19 {
@@ -1948,7 +1995,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     advance(st)
     let id: i64 = lookup_var(st, name)
     record_closure_capture(st, id)
-    let whole_binding: bool = peek_kind(st) != 46
+    let whole_binding: bool = peek_kind(st) != 46 && peek_kind(st) != 91
     if !whole_binding || op != 61 {
         flow_binding_event(st, id, 1, pos)
     }
@@ -1962,10 +2009,18 @@ fn parse_assignment(st: CompilerState, op: i64) {
     }
     let mut writable: bool = id >= 0 && var_mutable(st, id)
     let mut through_heap: bool = false
-    while consume_kind(st, 46) {
+    let mut indexed: bool = false
+    while true {
         let base_ty: i64 = get_last_ty(st)
-        through_heap = through_heap || aggregate_kind(st, base_ty) == 9
-        place = parse_field(st, place)
+        if consume_kind(st, 46) {
+            through_heap = through_heap || aggregate_kind(st, base_ty) == 9
+            place = parse_field(st, place)
+        } else if peek_kind(st) == 91 {
+            indexed = true
+            through_heap = false
+            writable = slice_is_mutable(st, base_ty)
+            place = parse_index(st, place)
+        } else { break }
     }
     if through_heap {
         report_error_at(st, pos, "E0706", "cannot mutate through a shared-read `ref`")
@@ -1976,12 +2031,32 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let op_pos: i64 = cur_pos(st)
     advance(st)
     let rhs_pos: i64 = cur_pos(st)
+    let mode: i64 = read_state_cell(st.inline_mode)
+    if indexed { write_state_cell(st.inline_mode, 1) }
     let previous: i64 = begin_capture(st)
     let rhs: String = parse_expected(st, ty)
     flow_value_use(st, rhs_pos, rhs, get_last_ty(st), 8)
     let prelude: String = end_capture(st, previous)
+    write_state_cell(st.inline_mode, mode)
     if through_heap && (type_contains_view(st, ty) || type_contains_view(st, get_last_ty(st))) {
         report_error_at(st, rhs_pos, "E0712", "cannot store a value containing an `@view` in a heap field")
+    }
+    if indexed {
+        let mut value: String = rhs
+        let mut directive: String = "SET"
+        let mut form: String = "set"
+        if op == 61 {
+            value = coerce_value(st, rhs_pos, ty, rhs, "slice assignment")
+        } else {
+            let _result: i64 = binary_result_type(st, op_pos, op, ty, get_last_ty(st))
+            if op == 18 { directive = "SET_ADD"; form = "set_add" }
+            if op == 19 { directive = "SET_SUB"; form = "set_sub" }
+        }
+        if !str_eq(prelude, "") {
+            value = "(with_expr " ++ ty_to_kir(st, ty) ++ " (mem none) " ++ kir_block(prelude, value) ++ ")"
+        }
+        emit_stmt(st, directive, form, " " ++ place ++ " " ++ value)
+        return
     }
     if op == 61 {
         emit_statements(st, prelude)

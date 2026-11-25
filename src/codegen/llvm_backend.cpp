@@ -3086,6 +3086,16 @@ private:
             if (sql) return ir::sql_query(tp_, template_types_, std::move(text), std::move(values));
             return ir::command_spec(tp_, template_types_, std::move(text), std::move(values));
         }
+        if (!legacy_ && head == "SLICE_LITERAL") {
+            const auto type = parse_ty(line);
+            const auto* slice = tp_.slice(type);
+            if (!slice) line.fail("expected a slice type");
+            const auto element = slice->element;
+            require_value(element, line);
+            auto items = arguments(line, scope);
+            for (const auto& item : items) check_type(element, item->type, line);
+            return expr(type, ir::IrSliceLit{std::move(items)});
+        }
         if (!legacy_ && (head == "SLICE_LEN" || head == "slice_len" || head == "SLICE_BYTE" ||
                          head == "slice_byte" || head == "SLICE_SUB" || head == "slice_sub")) {
             auto base = parse_expr(line, scope);
@@ -3725,13 +3735,19 @@ private:
             check_assignment(type, value->type, line);
             if (!legacy_ && name != "_") require_value(type, line);
             append(body, ir::IrLet{bind(scope, name, type), type, true, std::move(value)});
-        } else if (key == "SET" || key == "set") {
+        } else if (key == "SET" || key == "set" ||
+                   (!legacy_ && (key == "SET_ADD" || key == "set_add" || key == "SET_SUB" || key == "set_sub"))) {
             auto place = !legacy_ && line.peek() == '(' ? parse_expr(line, scope) : variable(line, scope);
             if (!is_place(*place)) line.fail("SET requires an assignable place");
             auto value = parse_expr(line, scope);
             check_assignment(place->type, value->type, line);
+            auto op = TokenKind::Eq;
+            if (key == "SET_ADD" || key == "set_add") op = TokenKind::PlusEq;
+            if (key == "SET_SUB" || key == "set_sub") op = TokenKind::MinusEq;
+            if (op != TokenKind::Eq && !tp_.is_int_type(place->type) && !tp_.is_float_type(place->type))
+                line.fail("compound assignment requires numeric operands");
             if (const auto* variable = std::get_if<ir::IrVar>(&place->kind)) assignments_.push_back(variable->name);
-            append(body, ir::IrAssign{TokenKind::Eq, std::move(place), std::move(value)});
+            append(body, ir::IrAssign{op, std::move(place), std::move(value)});
         } else if (key == "EXPR" || key == "expr") {
             append(body, ir::IrExprStmt{parse_expr(line, scope)});
         } else if (!legacy_ && (key == "MUST_TAIL_CALL" || key == "must_tail_call")) {
