@@ -421,6 +421,20 @@ DeclId Parser::parse_enum(bool is_pub, std::vector<Annotation> annos, uint32_t s
     return ctx_.add_decl(DeclNode{Span{start, cur().offset - start}, std::move(e)});
 }
 
+AssociatedType Parser::parse_associated_type(bool binding) {
+    const auto start = advance().offset;
+    AssociatedType type;
+    if (at(TokenKind::Ident)) type.name = std::string(text_of(advance()));
+    else diag_.error("E0102", cur().span(), "expected associated type name");
+    if (binding) {
+        if (expect(TokenKind::Eq, "`=`")) type.value = parse_type();
+    } else if (match(TokenKind::Colon)) {
+        type.bound = parse_type();
+    }
+    type.span = Span{start, cur().offset - start};
+    return type;
+}
+
 DeclId Parser::parse_trait(bool is_pub, std::vector<Annotation> annos, uint32_t start) {
     advance();  // trait
     TraitDecl t;
@@ -440,10 +454,13 @@ DeclId Parser::parse_trait(bool is_pub, std::vector<Annotation> annos, uint32_t 
             auto mannos = parse_annotations();
             const bool mpub = match(TokenKind::KwPub);
             const bool mct = match(TokenKind::KwComptime);
-            if (at(TokenKind::KwFn)) {
+            if (at(TokenKind::KwType)) {
+                t.associated_types.push_back(parse_associated_type(false));
+            } else if (at(TokenKind::KwFn)) {
                 t.methods.push_back(parse_fn(mpub, mct, std::move(mannos), mstart, true));
             } else {
                 diag_.error("E0112", cur().span(), "expected `fn` inside trait");
+                advance();
                 sync_to_stmt_boundary();
             }
             skip_semis();
@@ -474,10 +491,13 @@ DeclId Parser::parse_impl(std::vector<Annotation> annos, uint32_t start) {
             auto mannos = parse_annotations();
             const bool mpub = match(TokenKind::KwPub);
             const bool mct = match(TokenKind::KwComptime);
-            if (at(TokenKind::KwFn)) {
+            if (at(TokenKind::KwType)) {
+                imp.associated_types.push_back(parse_associated_type(true));
+            } else if (at(TokenKind::KwFn)) {
                 imp.methods.push_back(parse_fn(mpub, mct, std::move(mannos), mstart, true));
             } else {
                 diag_.error("E0113", cur().span(), "expected `fn` inside impl");
+                advance();
                 sync_to_stmt_boundary();
             }
             skip_semis();

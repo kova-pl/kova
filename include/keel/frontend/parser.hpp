@@ -44,6 +44,7 @@ private:
     DeclId parse_struct(bool is_pub, std::vector<Annotation> annos, uint32_t start);
     DeclId parse_enum(bool is_pub, std::vector<Annotation> annos, uint32_t start);
     DeclId parse_trait(bool is_pub, std::vector<Annotation> annos, uint32_t start);
+    AssociatedType parse_associated_type(bool binding);
     DeclId parse_impl(std::vector<Annotation> annos, uint32_t start);
     DeclId parse_fn(bool is_pub, bool is_comptime, std::vector<Annotation> annos, uint32_t start, bool allow_body);
     DeclId parse_type_alias(bool is_pub, std::vector<Annotation> annos, uint32_t start);

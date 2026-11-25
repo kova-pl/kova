@@ -59,12 +59,15 @@ IrModule Lowerer::lower(const FileAst& file) {
 
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
+        const auto qualified = [&](const std::string& name) {
+            return d.package_name.empty() ? name : d.package_name + "." + name;
+        };
         if (auto* s = std::get_if<StructDecl>(&d.kind)) {
             if (s->type_params.empty()) {
-                if (auto tid = sema_.symbols.lookup_type(s->name)) mod.struct_types.push_back(*tid);
+                if (auto tid = sema_.symbols.lookup_type(qualified(s->name))) mod.struct_types.push_back(*tid);
             }
         } else if (auto* e = std::get_if<EnumDecl>(&d.kind)) {
-            if (auto tid = sema_.symbols.lookup_type(e->name)) mod.enum_types.push_back(*tid);
+            if (auto tid = sema_.symbols.lookup_type(qualified(e->name))) mod.enum_types.push_back(*tid);
         }
     }
     for (auto tid : sema_.mono_structs) mod.struct_types.push_back(tid);

@@ -33,6 +33,12 @@ struct TraitMethodSig {
     uint8_t effects = 0;
 };
 
+struct TraitImplHead {
+    std::string trait;
+    std::string receiver;
+    std::string owner;
+};
+
 struct VtableInfo {
     std::string trait_name;
     std::string concrete_struct;
@@ -58,6 +64,7 @@ struct SemaResult {
     std::unordered_map<uint32_t, SemTypeId> sizeof_types;
     std::unordered_map<std::string, std::vector<TraitMethodSig>> traits;
     std::vector<VtableInfo> vtables;
+    std::vector<TraitImplHead> impl_heads;
     std::unordered_map<uint32_t, DynCallInfo> dyn_calls;
     std::unordered_map<uint32_t, SemTypeId> let_declared_types;
     bool requires_ffi_cap = false;
@@ -101,6 +108,10 @@ public:
         external_effects_[fn_name] = eff;
     }
 
+    void register_external_impl(TraitImplHead head) {
+        external_impls_.push_back(std::move(head));
+    }
+
     [[nodiscard]] SemaResult check(const FileAst& file);
 
 private:
@@ -126,7 +137,26 @@ private:
     std::unordered_map<std::string, std::vector<const ImplDecl*>> generic_impls_;
     std::unordered_map<std::string, std::unordered_map<std::string, const FnDecl*>> impl_methods_;
     std::unordered_map<std::string, std::unordered_set<std::string>> trait_impls_;
-    std::unordered_map<std::string, std::string> trait_defining_pkg_;
+    struct TraitSource {
+        std::string name;
+        std::string owner;
+        const TraitDecl* declaration = nullptr;
+    };
+    struct ConcreteImpl {
+        std::string trait;
+        SemTypeId receiver = kInvalidType;
+        const ImplDecl* declaration = nullptr;
+        Span span;
+        std::unordered_map<std::string, SemTypeId> associated_types;
+        std::unordered_map<std::string, std::string> method_targets;
+    };
+    std::unordered_map<std::string, TraitSource> trait_sources_;
+    std::unordered_map<std::string, std::string> trait_short_names_;
+    std::unordered_map<std::string, std::vector<std::string>> trait_method_targets_;
+    std::vector<ConcreteImpl> concrete_impls_;
+    std::vector<TraitImplHead> external_impls_;
+    std::unordered_map<std::string, std::pair<const TypeAliasDecl*, std::string>> type_aliases_;
+    std::unordered_set<std::string> resolving_aliases_;
     std::unordered_map<std::string, uint8_t> external_effects_;
     std::unordered_map<const FnDecl*, std::string> fn_owners_;
     std::unordered_map<std::string, SemTypeId> mono_struct_cache_;
@@ -146,6 +176,12 @@ private:
     void check_ref_return(ExprId value, Span span);
     std::string canonical_name(std::string_view name) const;
     void collect_decls(const FileAst& file);
+    void collect_impl(const ImplDecl& declaration, Span span);
+    void validate_impl(const ConcreteImpl& impl);
+    void collect_dynamic_traits();
+    std::string resolve_trait(TypeId type) const;
+    std::optional<SemTypeId> resolve_alias(std::string_view name, Span span);
+    std::optional<SemTypeId> lookup_type(std::string_view name) const;
     void check_fn_body(const FnDecl& fn, SemTypeId self_type = kInvalidType,
                        const std::string& mangled_name = {});
 

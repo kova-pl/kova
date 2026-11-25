@@ -303,12 +303,20 @@ struct FnDecl {
     ExprId body{};
 };
 
+struct AssociatedType {
+    std::string name;
+    TypeId value{};
+    TypeId bound{};
+    Span span{};
+};
+
 struct TraitDecl {
     bool is_pub = false;
     std::vector<Annotation> annotations;
     std::string name;
     std::vector<TypeParam> type_params;
     std::vector<DeclId> methods;
+    std::vector<AssociatedType> associated_types;
 };
 
 struct ImplDecl {
@@ -317,6 +325,7 @@ struct ImplDecl {
     TypeId trait_type{};
     TypeId target_type{};
     std::vector<DeclId> methods;
+    std::vector<AssociatedType> associated_types;
 };
 
 struct GlobalDecl {

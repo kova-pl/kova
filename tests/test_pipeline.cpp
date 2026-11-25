@@ -407,46 +407,27 @@ void test_issue7_comptime_and_annotations() {
     check(e234, "expected E0234 on comptime infinite loop step budget");
 }
 
-void test_issue6_traits_effects_and_domain_scope() {
+void test_wave1_trait_orphan_rule() {
     keel::AstContext ast;
     keel::DiagEngine diag;
     keel::FileAst merged;
-    auto parse_into = [&](const std::string& pkg, const std::string& code) {
-        keel::SourceFile src(pkg + ".keel", code);
-        keel::Lexer lex(src, diag);
-        auto toks = lex.tokenize();
-        keel::Parser parser(src, toks, ast, diag);
-        auto f = parser.parse_file();
-        for (auto d : f.decls) {
-            ast.decls.get(d.index).package_name = pkg;
-            merged.decls.push_back(d);
-        }
+    const auto parse_into = [&](std::string text) {
+        keel::SourceFile src("package.keel", std::move(text));
+        auto tokens = keel::Lexer(src, diag).tokenize();
+        auto file = keel::Parser(src, tokens, ast, diag).parse_file();
+        merged.decls.insert(merged.decls.end(), file.decls.begin(), file.decls.end());
     };
-    parse_into("pkg.tr", "pub trait Show { fn show(self) -> void }\n");
-    parse_into("pkg.ty", "pub struct Boxed { x: i64 }\n");
-    parse_into("pkg.third",
-        "impl Show for Boxed { fn show(self) -> void {} }\n"
-        "impl Show for Boxed { fn show(self) -> void {} }\n"
-        "@may_suspend fn net_call() -> void {}\n"
-        "@no_alloc fn fast_path() -> void { let _b = new Boxed { x: 1 } }\n"
-        "fn biz() -> void { net_call(); with (io: 1) {} }\n");
-
-    keel::sema::Checker checker(ast, diag);
-    (void)checker.check(merged);
-
-    bool e217 = false, e218 = false, e219 = false, e220 = false, e221 = false;
-    for (const auto& d : diag.diagnostics()) {
-        if (d.code == "E0217") e217 = true;
-        if (d.code == "E0218") e218 = true;
-        if (d.code == "E0219") e219 = true;
-        if (d.code == "E0220") e220 = true;
-        if (d.code == "E0221") e221 = true;
-    }
-    check(e217, "expected E0217 (orphan rule)");
-    check(e218, "expected E0218 (overlapping impl)");
-    check(e219, "expected E0219 (@no_alloc violation)");
-    check(e220, "expected E0220 (@may_suspend violation)");
-    check(e221, "expected E0221 (DomainScope root-only slot in non-main)");
+    parse_into("package pkg.tr; pub trait Show { fn show(self) }");
+    parse_into("package pkg.ty; pub enum Boxed { Present }");
+    parse_into(R"(
+package pkg.third
+type Alias = Boxed
+type Another = Alias
+impl Show for Another { fn show(self) {} }
+)");
+    (void)keel::sema::Checker(ast, diag).check(merged);
+    check(std::ranges::any_of(diag.diagnostics(), [](const auto& error) { return error.code == "E0720"; }),
+          "a local alias does not own the imported nominal receiver");
 }
 
 void test_issue20_manifest_and_default_dag() {
@@ -932,6 +913,68 @@ void expect_compile_error(const char* code, std::string source) {
     const auto found = std::ranges::any_of(diag.diagnostics(), [&](const auto& d) { return d.code == code; });
     if (!found) diag.emit_human(file, std::cerr);
     check(found, (std::string("expected diagnostic ") + code).c_str());
+}
+
+void test_wave1_trait_completeness() {
+    expect_compile_error("E0721", R"(
+package p
+struct T {}
+type Alias = T
+trait Show { fn show(self) }
+impl Show for T { fn show(self) {} }
+impl Show for Alias { fn show(self) {} }
+)");
+    expect_compile_error("E0722", "struct T {}; trait Iter { type Item }; impl Iter for T {}");
+    expect_compile_error("E0723", "struct T {}; trait Show { fn show(self) }; impl Show for T {}");
+    expect_compile_error("E0724", "struct T {}; trait Iter { type Item }; impl Iter for T { type Item = void }");
+    expect_compile_error("E0724", R"(
+struct T {}
+trait Mark {}
+trait Iter { type Item: Mark }
+impl Iter for T { type Item = i64 }
+)");
+    expect_compile_error("E0724", R"(
+struct T {}
+trait Show { @no_suspend @pure fn show(self, value: i64) -> i64 }
+impl Show for T { @pure fn show(self, value: i64) -> i64 { return value } }
+)");
+    expect_compile_error("E0724", R"(
+struct T {}
+trait Show { fn show(self, value: bool) -> i64 }
+impl Show for T { fn show(self, value: i64) -> i64 { return value } }
+)");
+
+    namespace fs = std::filesystem;
+    const auto path = fs::current_path() / ".keelc_test_traits.keel";
+    {
+        std::ofstream source(path);
+        source << R"(
+package wave.traits
+struct Entry { n: i64 }
+trait Iterate {
+    type Item
+    @no_suspend fn next(self) -> Self.Item
+    @pure fn offset(self, by: i64) -> i64
+}
+impl Iterate for Entry {
+    type Item = i64
+    @no_suspend @no_alloc fn next(self) -> Self.Item { return self.n }
+    @pure @no_suspend fn offset(self, by: i64) -> i64 { return self.n + by }
+}
+@pure fn abstract(entry: dyn Iterate) -> i64 { return entry.offset(2) }
+fn main() -> i64 {
+    let entry = Entry { n: 40 }
+    assert_eq(entry.next(), 40)
+    assert_eq(abstract(entry), 42)
+    println("coherent traits")
+    return 0
+}
+)";
+    }
+    int status = -1;
+    const auto output = compile_and_run_keel(path.string(), "wave1_traits", status);
+    fs::remove(path);
+    check(status == 0 && output == "coherent traits\n", "trait associated types and strengthened effects run natively");
 }
 
 void test_wave1_effect_contracts() {
@@ -1827,6 +1870,7 @@ ENDFN
 }
 
 int main() {
+    test_wave1_trait_completeness();
     test_wave1_effect_contracts();
     test_wave1_ownership_errors();
     test_wave1_value_and_ownership_runtime();
@@ -1838,7 +1882,7 @@ int main() {
     test_issue4_visibility_and_bmeta();
     test_try_in_defer();
     test_issue20_manifest_and_default_dag();
-    test_issue6_traits_effects_and_domain_scope();
+    test_wave1_trait_orphan_rule();
     test_issue7_comptime_and_annotations();
     test_issue8_tir_mgr_graph_and_policy();
     test_issue9_dual_track_and_type_metadata();

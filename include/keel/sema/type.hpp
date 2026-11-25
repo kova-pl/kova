@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
+#include <optional>
 #include <variant>
 #include <algorithm>
 #include <vector>
@@ -30,6 +32,8 @@ struct StructTypeSem {
     std::vector<StructFieldSem> fields;
     std::string defining_pkg;
     bool is_repr_c = false;
+    std::string generic_name;
+    std::vector<SemTypeId> type_arguments;
 };
 
 struct HeapRefSem {
@@ -214,6 +218,28 @@ public:
 
     [[nodiscard]] const KeyTypeSem* key(SemTypeId id) const noexcept {
         return id < types_.size() ? std::get_if<KeyTypeSem>(&types_[id].kind) : nullptr;
+    }
+
+    [[nodiscard]] std::optional<std::string_view> nominal_owner(SemTypeId id) const noexcept {
+        if (id >= types_.size()) return {};
+        if (const auto* st = std::get_if<StructTypeSem>(&types_[id].kind)) return st->defining_pkg;
+        if (const auto* en = std::get_if<EnumTypeSem>(&types_[id].kind)) return en->defining_pkg;
+        return {};
+    }
+
+    [[nodiscard]] std::string nominal_name(SemTypeId id) const {
+        const auto owner = nominal_owner(id);
+        if (!owner) return to_string(id);
+        std::string name = owner->empty() ? "" : std::string(*owner) + ".";
+        if (const auto* st = std::get_if<StructTypeSem>(&types_[id].kind); st && !st->generic_name.empty()) {
+            name += st->generic_name + "[";
+            for (size_t i = 0; i < st->type_arguments.size(); ++i) {
+                if (i) name += ',';
+                name += to_string(st->type_arguments[i]);
+            }
+            return name + "]";
+        }
+        return name + to_string(id);
     }
 
     [[nodiscard]] bool is_mem_manager(SemTypeId id) const noexcept {

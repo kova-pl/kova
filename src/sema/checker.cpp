@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <tuple>
+#include <ranges>
 
 namespace keel::sema {
 
@@ -27,6 +28,7 @@ void Checker::register_builtins() {
     res_.symbols.define_type("String", res_.types.string_type());
     res_.symbols.define_type("Bytes", res_.types.bytes_type());
     res_.symbols.define_type("ArenaMgr", res_.types.arena_mgr_type());
+    res_.symbols.define_type("MemManager", res_.types.arena_mgr_type());
 
     const auto builtin = [&](std::string name, std::vector<SemTypeId> types) {
         FnSymbol symbol;
@@ -45,6 +47,15 @@ void Checker::register_builtins() {
 }
 
 namespace {
+
+std::string join_path(const std::vector<std::string>& path) {
+    std::string name;
+    for (const auto& part : path) {
+        if (!name.empty()) name += '.';
+        name += part;
+    }
+    return name;
+}
 
 uint64_t builtin_context_id(std::string_view name) {
     constexpr std::string_view slots[] = {"io", "clock", "rng", "fs", "net", "deadline", "budget", "trace"};
@@ -139,7 +150,7 @@ SemTypeId Checker::instantiate_struct(const StructDecl* decl, const std::vector<
     const bool is_view = annotated("view");
     if (is_unique && is_view) diag_.error("E0213", span, "a struct cannot be both `@unique` and `@view`");
     SemTypeId tid = res_.types.add(SemType{StructTypeSem{
-        mangled, is_unique, is_view, {}, struct_owners_.at(decl->name), annotated("repr")}});
+        mangled, is_unique, is_view, {}, struct_owners_.at(decl->name), annotated("repr"), decl->name, targs}});
     mono_struct_cache_[mangled] = tid;
     mono_struct_origin_[mangled] = {decl->name, targs};
     res_.symbols.define_type(mangled, tid);
@@ -178,8 +189,12 @@ std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTyp
         for (auto bound_tid : tp.bounds) {
             if (auto* nt = std::get_if<NamedType>(&ast_.types.get(bound_tid.index).kind)) {
                 if (!nt->path.empty()) {
-                    const std::string& trait_name = nt->path.back();
-                    if (!trait_impls_[trait_name].contains(concrete_name)) {
+                    const auto trait_name = resolve_trait(bound_tid);
+                    const auto canonical = res_.types.nominal_name(targs[i]);
+                    const auto is_imported = std::ranges::any_of(external_impls_, [&](const auto& head) {
+                        return head.trait == trait_name && head.receiver == canonical;
+                    });
+                    if (!trait_impls_[trait_name.empty() ? nt->path.back() : trait_name].contains(concrete_name) && !is_imported) {
                         diag_.error("E0210", span,
                                     "type `" + res_.types.to_string(targs[i]) +
                                         "` does not implement required trait `" + trait_name + "`");
@@ -313,7 +328,8 @@ SemTypeId Checker::resolve_type(TypeId id) {
             } else if constexpr (std::is_same_v<T, NamedType>) {
                 if (v.path.empty()) return res_.types.error_type();
                 const std::string& name = v.path.back();
-                if (auto sub = active_type_subst_.find(name); sub != active_type_subst_.end()) {
+                const auto path = join_path(v.path);
+                if (auto sub = active_type_subst_.find(path); sub != active_type_subst_.end()) {
                     return sub->second;
                 }
                 if (name == "Key" && v.type_args.size() == 1) {
@@ -338,9 +354,8 @@ SemTypeId Checker::resolve_type(TypeId id) {
                         return instantiate_struct(gs->second, targs, node.span);
                     }
                 }
-                if (auto found = res_.symbols.lookup_type(name)) {
-                    return *found;
-                }
+                if (auto alias = resolve_alias(path, node.span)) return *alias;
+                if (auto found = lookup_type(path)) return *found;
                 diag_.error("E0201", node.span, "unknown type `" + name + "`");
                 return res_.types.error_type();
             } else if constexpr (std::is_same_v<T, FnType>) {
@@ -351,13 +366,9 @@ SemTypeId Checker::resolve_type(TypeId id) {
             } else if constexpr (std::is_same_v<T, RefType>) {
                 return res_.types.make_heap_ref(resolve_type(v.inner));
             } else if constexpr (std::is_same_v<T, DynType>) {
-                if (v.trait_type.valid()) {
-                    if (auto* nt = std::get_if<NamedType>(&ast_.types.get(v.trait_type.index).kind)) {
-                        if (!nt->path.empty()) {
-                            return res_.types.make_dyn_trait(nt->path.back(), false);
-                        }
-                    }
-                }
+                const auto trait = resolve_trait(v.trait_type);
+                if (!trait.empty()) return res_.types.make_dyn_trait(trait, false);
+                diag_.error("E0201", node.span, "unknown trait in `dyn` type");
                 return res_.types.error_type();
             } else if constexpr (std::is_same_v<T, UnionType>) {
                 std::vector<SemTypeId> members;
@@ -417,10 +428,293 @@ void Checker::check_ref_return(ExprId value, Span span) {
     }
 }
 
+std::optional<SemTypeId> Checker::lookup_type(std::string_view name) const {
+    if (auto type = res_.symbols.lookup_type(canonical_name(name))) return type;
+    return res_.symbols.lookup_type(name);
+}
+
+std::optional<SemTypeId> Checker::resolve_alias(std::string_view name, Span span) {
+    auto found = type_aliases_.find(canonical_name(name));
+    if (found == type_aliases_.end()) found = type_aliases_.find(std::string(name));
+    if (found == type_aliases_.end()) return {};
+    const auto& [declaration, owner] = found->second;
+    if (!declaration->type_params.empty()) return {};
+    const auto qualified = owner.empty() ? declaration->name : owner + "." + declaration->name;
+    if (auto cached = res_.symbols.lookup_type(qualified)) return cached;
+    if (!resolving_aliases_.insert(qualified).second) {
+        diag_.error("E0202", span, "cyclic type alias `" + qualified + "`");
+        return res_.types.error_type();
+    }
+    const auto saved_pkg = std::exchange(current_pkg_, owner);
+    const auto result = resolve_type(declaration->target);
+    current_pkg_ = saved_pkg;
+    resolving_aliases_.erase(qualified);
+    res_.symbols.define_type(qualified, result);
+    if (!res_.symbols.lookup_type(declaration->name)) res_.symbols.define_type(declaration->name, result);
+    return result;
+}
+
+std::string Checker::resolve_trait(TypeId type) const {
+    if (!type.valid()) return {};
+    const auto* named = std::get_if<NamedType>(&ast_.types.get(type.index).kind);
+    if (!named) return {};
+    const auto name = join_path(named->path);
+    if (auto local = canonical_name(name); trait_sources_.contains(local)) return local;
+    if (trait_sources_.contains(name)) return name;
+    if (auto short_name = trait_short_names_.find(name); short_name != trait_short_names_.end()) return short_name->second;
+    return {};
+}
+
+void Checker::collect_impl(const ImplDecl& declaration, Span span) {
+    for (auto id : declaration.methods) {
+        if (const auto* method = std::get_if<FnDecl>(&ast_.decls.get(id.index).kind)) fn_owners_[method] = current_pkg_;
+    }
+    if (!declaration.type_params.empty()) {
+        if (const auto* target = std::get_if<NamedType>(&ast_.types.get(declaration.target_type.index).kind);
+            target && !target->path.empty()) {
+            if (declaration.trait_type.valid()) {
+                diag_.error("E0724", span, "a trait implementation requires a concrete receiver type");
+            } else {
+                generic_impls_[target->path.back()].push_back(&declaration);
+            }
+        }
+        return;
+    }
+    const auto receiver = resolve_type(declaration.target_type);
+    if (res_.types.is_error(receiver)) return;
+    const auto type_name = res_.types.mangle(receiver);
+    const auto nominal = res_.types.nominal_name(receiver);
+    const auto saved_subst = active_type_subst_;
+    active_type_subst_["Self"] = receiver;
+    ConcreteImpl implementation;
+    implementation.receiver = receiver;
+    implementation.declaration = &declaration;
+    implementation.span = span;
+    if (declaration.trait_type.valid()) {
+        implementation.trait = resolve_trait(declaration.trait_type);
+        const auto trait = trait_sources_.find(implementation.trait);
+        if (trait == trait_sources_.end()) {
+            diag_.error("E0201", span, "unknown trait in implementation");
+            active_type_subst_ = saved_subst;
+            return;
+        }
+        const auto receiver_owner = res_.types.nominal_owner(receiver);
+        if (trait->second.owner != current_pkg_ && (!receiver_owner || *receiver_owner != current_pkg_)) {
+            diag_.error("E0720", span, "trait or nominal receiver must be defined in the current package");
+            active_type_subst_ = saved_subst;
+            return;
+        }
+        const auto conflicts = [&](const TraitImplHead& existing) {
+            return existing.trait == implementation.trait && existing.receiver == nominal;
+        };
+        if (std::ranges::any_of(res_.impl_heads, conflicts) || std::ranges::any_of(external_impls_, conflicts)) {
+            diag_.error("E0721", span, "overlapping implementation of `" + implementation.trait + "` for `" + nominal + "`");
+            active_type_subst_ = saved_subst;
+            return;
+        }
+        res_.impl_heads.push_back({implementation.trait, nominal, current_pkg_});
+        trait_impls_[implementation.trait].insert(type_name);
+        const auto* contract = trait->second.declaration;
+        for (const auto& assoc : declaration.associated_types) {
+            const auto binding = resolve_type(assoc.value);
+            if (!contract || std::ranges::none_of(contract->associated_types, [&](const auto& required) {
+                    return required.name == assoc.name;
+                }) || binding == res_.types.void_type() || res_.types.is_error(binding) ||
+                !implementation.associated_types.try_emplace(assoc.name, binding).second) {
+                diag_.error("E0724", assoc.span, "invalid or duplicate binding for associated type `" + assoc.name + "`");
+                continue;
+            }
+            active_type_subst_["Self." + assoc.name] = binding;
+            active_type_subst_[assoc.name] = binding;
+        }
+    } else if (!declaration.associated_types.empty()) {
+        diag_.error("E0724", span, "associated types require a trait implementation");
+    }
+
+    for (auto id : declaration.methods) {
+        const auto& node = ast_.decls.get(id.index);
+        const auto* method = std::get_if<FnDecl>(&node.kind);
+        if (!method) continue;
+        const auto mangled = type_name + "__" +
+            (implementation.trait.empty() ? "" : implementation.trait + "__") + method->name;
+        if (!implementation.method_targets.try_emplace(method->name, mangled).second) {
+            diag_.error("E0724", node.span, "duplicate method `" + method->name + "`");
+            continue;
+        }
+        if (implementation.trait.empty()) impl_methods_[type_name][method->name] = method;
+        else trait_method_targets_[nominal + "." + method->name].push_back(mangled);
+
+        const auto method_base = active_type_subst_;
+        for (const auto& param : method->type_params) active_type_subst_[param.name] = res_.types.unknown_type();
+        MonoFnInstance inst;
+        inst.mangled_name = mangled;
+        inst.ast_fn = method;
+        inst.self_type = receiver;
+        inst.type_subst = active_type_subst_;
+
+        FnSymbol symbol;
+        symbol.name = mangled;
+        symbol.is_pub = method->is_pub;
+        symbol.effects = effect_mask(method->annotations);
+        symbol.defining_pkg = current_pkg_;
+        symbol.span = node.span;
+        for (const auto& param : method->params) {
+            const auto type = param.name == "self" && !param.type.valid() ? receiver : resolve_type(param.type);
+            symbol.param_names.push_back(param.name);
+            symbol.param_moves.push_back(param.is_own || param.is_move);
+            symbol.param_types.push_back(type);
+            inst.param_types.push_back(type);
+        }
+        symbol.ret_type = resolve_type(method->ret_type);
+        inst.ret_type = symbol.ret_type;
+        res_.symbols.define_fn(std::move(symbol));
+        mono_fn_cache_[mangled] = res_.mono_fns.size();
+        res_.mono_fns.push_back(std::move(inst));
+        active_type_subst_ = method_base;
+    }
+    if (!implementation.trait.empty()) concrete_impls_.push_back(std::move(implementation));
+    active_type_subst_ = saved_subst;
+}
+
+void Checker::collect_dynamic_traits() {
+    const auto saved_pkg = current_pkg_;
+    const auto saved_subst = active_type_subst_;
+    for (const auto& [name, source] : trait_sources_) {
+        const auto* trait = source.declaration;
+        if (!trait) continue;
+        current_pkg_ = source.owner;
+        active_type_subst_["Self"] = res_.types.unknown_type();
+        std::unordered_set<std::string> associated;
+        for (const auto& assoc : trait->associated_types) {
+            if (!associated.insert(assoc.name).second) {
+                diag_.error("E0724", assoc.span, "duplicate associated type `" + assoc.name + "`");
+            }
+            if (assoc.bound.valid() && resolve_trait(assoc.bound).empty()) {
+                diag_.error("E0724", assoc.span, "unknown bound for associated type `" + assoc.name + "`");
+            }
+            active_type_subst_[assoc.name] = res_.types.unknown_type();
+            active_type_subst_["Self." + assoc.name] = res_.types.unknown_type();
+        }
+        for (const auto& param : trait->type_params) active_type_subst_[param.name] = res_.types.unknown_type();
+        std::unordered_set<std::string> methods;
+        for (auto id : trait->methods) {
+            const auto& node = ast_.decls.get(id.index);
+            const auto& method = std::get<FnDecl>(node.kind);
+            if (!methods.insert(method.name).second) {
+                diag_.error("E0724", node.span, "duplicate trait method `" + method.name + "`");
+                continue;
+            }
+            if (!method.type_params.empty() || method.params.empty() || method.params.front().name != "self") continue;
+            const auto mentions_abstract = [&](auto&& self, TypeId type) -> bool {
+                if (!type.valid()) return false;
+                return std::visit([&](const auto& t) -> bool {
+                    using T = std::decay_t<decltype(t)>;
+                    if constexpr (std::is_same_v<T, NamedType>) {
+                        return active_type_subst_.contains(join_path(t.path)) ||
+                            std::ranges::any_of(t.type_args, [&](auto nested) { return self(self, nested); });
+                    } else if constexpr (std::is_same_v<T, RefType>) return self(self, t.inner);
+                    else if constexpr (std::is_same_v<T, UnionType>) {
+                        return std::ranges::any_of(t.members, [&](auto nested) { return self(self, nested); });
+                    } else if constexpr (std::is_same_v<T, FnType>) {
+                        return self(self, t.ret) || std::ranges::any_of(t.params, [&](auto nested) { return self(self, nested); });
+                    }
+                    return false;
+                }, ast_.types.get(type.index).kind);
+            };
+            if (mentions_abstract(mentions_abstract, method.ret_type) ||
+                std::ranges::any_of(method.params | std::views::drop(1), [&](const auto& param) {
+                    return mentions_abstract(mentions_abstract, param.type);
+                })) continue;
+            TraitMethodSig signature{method.name, {}, resolve_type(method.ret_type), effect_mask(method.annotations)};
+            for (const auto& param : method.params | std::views::drop(1)) signature.param_types.push_back(resolve_type(param.type));
+            res_.traits[name].push_back(std::move(signature));
+        }
+        active_type_subst_ = saved_subst;
+    }
+    current_pkg_ = saved_pkg;
+}
+
+void Checker::validate_impl(const ConcreteImpl& impl) {
+    const auto& source = trait_sources_.at(impl.trait);
+    const auto* trait = source.declaration;
+    if (!trait) return;
+    const auto saved_pkg = std::exchange(current_pkg_, source.owner);
+    const auto saved_subst = active_type_subst_;
+    const auto heading = "implementation of `" + impl.trait + "`";
+    active_type_subst_["Self"] = impl.receiver;
+    bool complete = true;
+    for (const auto& assoc : trait->associated_types) {
+        if (auto binding = impl.associated_types.find(assoc.name); binding != impl.associated_types.end()) {
+            active_type_subst_["Self." + assoc.name] = binding->second;
+            active_type_subst_[assoc.name] = binding->second;
+            if (assoc.bound.valid()) {
+                const auto bound = resolve_trait(assoc.bound);
+                const auto qualified = res_.types.nominal_name(binding->second);
+                if (!trait_impls_[bound].contains(res_.types.mangle(binding->second)) &&
+                    !std::ranges::any_of(external_impls_, [&](const auto& head) {
+                        return head.trait == bound && head.receiver == qualified;
+                    })) {
+                    diag_.error("E0724", impl.span, "associated type `" + assoc.name + "` does not satisfy its trait bound");
+                }
+            }
+        } else {
+            diag_.error("E0722", impl.span, heading + " is missing associated type `" + assoc.name + "`");
+            complete = false;
+        }
+    }
+
+    const auto associated_subst = active_type_subst_;
+    for (auto id : trait->methods) {
+        const auto& required = std::get<FnDecl>(ast_.decls.get(id.index).kind);
+        const auto target = impl.method_targets.find(required.name);
+        if (target == impl.method_targets.end()) {
+            diag_.error("E0723", impl.span, heading + " is missing method `" + required.name + "`");
+            continue;
+        }
+        if (!complete) continue;
+        const auto& actual = std::get<FnDecl>(ast_.decls.get((*std::ranges::find_if(impl.declaration->methods, [&](auto method_id) {
+            return std::get<FnDecl>(ast_.decls.get(method_id.index).kind).name == required.name;
+        })).index).kind);
+        const auto* signature = res_.symbols.lookup_fn(target->second);
+        const auto guarantees = effect_mask(required.annotations);
+        for (const auto& param : required.type_params) active_type_subst_[param.name] = res_.types.unknown_type();
+        bool matches = actual.params.size() == required.params.size() &&
+            actual.type_params.size() == required.type_params.size() &&
+            (signature->effects & guarantees) == guarantees && signature->ret_type == resolve_type(required.ret_type);
+        for (size_t i = 0; matches && i < required.params.size(); ++i) {
+            const auto& expected = required.params[i];
+            const auto& provided = actual.params[i];
+            const auto type = expected.name == "self" && !expected.type.valid() ? impl.receiver : resolve_type(expected.type);
+            matches = (expected.name == "self") == (provided.name == "self") && expected.is_mut == provided.is_mut &&
+                (expected.is_move || expected.is_own) == (provided.is_move || provided.is_own) &&
+                type == signature->param_types[i];
+        }
+        if (!matches) {
+            diag_.error("E0724", signature->span, "signature or effects of method `" + required.name + "` do not match `" + impl.trait + "`");
+        }
+        active_type_subst_ = associated_subst;
+    }
+
+    if (std::holds_alternative<StructTypeSem>(res_.types.get(impl.receiver).kind)) {
+        VtableInfo vtable{impl.trait, res_.types.mangle(impl.receiver), {}};
+        for (const auto& method : res_.traits[impl.trait]) {
+            if (auto target = impl.method_targets.find(method.name); target != impl.method_targets.end()) {
+                vtable.method_fns.push_back(target->second);
+            }
+        }
+        if (!vtable.method_fns.empty() && vtable.method_fns.size() == res_.traits[impl.trait].size()) {
+            res_.vtables.push_back(std::move(vtable));
+        }
+    }
+    active_type_subst_ = saved_subst;
+    current_pkg_ = saved_pkg;
+}
+
 void Checker::collect_decls(const FileAst& file) {
     // 1. Register struct/enum names and generic templates
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
+        current_pkg_ = d.package_name;
         if (auto* s = std::get_if<StructDecl>(&d.kind)) {
             struct_owners_[s->name] = d.package_name;
             if (!s->type_params.empty()) {
@@ -434,8 +728,11 @@ void Checker::collect_decls(const FileAst& file) {
                 diag_.error("E0213", d.span, "a struct cannot be both `@unique` and `@view`");
             }
             SemTypeId tid = res_.types.add(SemType{StructTypeSem{
-                s->name, annotated("unique"), annotated("view"), {}, d.package_name, annotated("repr")}});
-            res_.symbols.define_type(s->name, tid);
+                s->name, annotated("unique"), annotated("view"), {}, d.package_name, annotated("repr"), {}, {}}});
+            res_.symbols.define_type(canonical_name(s->name), tid);
+            if (!res_.symbols.lookup_type(s->name) || (d.package_name == "std.mem" && s->name == "ArenaMgr")) {
+                res_.symbols.define_type(s->name, tid);
+            }
         } else if (auto* e = std::get_if<EnumDecl>(&d.kind)) {
             EnumTypeSem es;
             es.name = e->name;
@@ -448,10 +745,16 @@ void Checker::collect_decls(const FileAst& file) {
                 es.variants.push_back(EnumVariantSem{v.name, {}});
             }
             SemTypeId tid = res_.types.add(SemType{std::move(es)});
-            res_.symbols.define_type(e->name, tid);
+            res_.symbols.define_type(canonical_name(e->name), tid);
+            if (!res_.symbols.lookup_type(e->name)) res_.symbols.define_type(e->name, tid);
         } else if (auto* tr = std::get_if<TraitDecl>(&d.kind)) {
-            trait_defining_pkg_[tr->name] = d.package_name;
-            res_.traits[tr->name];
+            const auto name = canonical_name(tr->name);
+            trait_sources_[name] = {tr->name, d.package_name, tr};
+            trait_short_names_.try_emplace(tr->name, name);
+            res_.traits[name];
+        } else if (auto* alias = std::get_if<TypeAliasDecl>(&d.kind)) {
+            type_aliases_[canonical_name(alias->name)] = {alias, d.package_name};
+            type_aliases_.try_emplace(alias->name, alias, d.package_name);
         } else if (auto* fn = std::get_if<FnDecl>(&d.kind)) {
             fn_owners_[fn] = d.package_name;
             if (!fn->type_params.empty()) {
@@ -463,16 +766,17 @@ void Checker::collect_decls(const FileAst& file) {
     // 2. Populate struct fields, enum payloads, type aliases, fn signatures, impl methods
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
+        current_pkg_ = d.package_name;
         if (auto* s = std::get_if<StructDecl>(&d.kind)) {
             if (!s->type_params.empty()) continue;
-            if (auto tid = res_.symbols.lookup_type(s->name)) {
+            if (auto tid = lookup_type(s->name)) {
                 for (const auto& f : s->fields) {
                     const auto type = resolve_type(f.type);
                     std::get<StructTypeSem>(res_.types.get(*tid).kind).fields.push_back({f.name, type, f.is_pub});
                 }
             }
         } else if (auto* e = std::get_if<EnumDecl>(&d.kind)) {
-            if (auto tid = res_.symbols.lookup_type(e->name)) {
+            if (auto tid = lookup_type(e->name)) {
                 for (size_t i = 0; i < e->variants.size(); ++i) {
                     for (auto pt : e->variants[i].tuple_fields) {
                         const auto type = resolve_type(pt);
@@ -485,7 +789,7 @@ void Checker::collect_decls(const FileAst& file) {
                 }
             }
         } else if (auto* ta = std::get_if<TypeAliasDecl>(&d.kind)) {
-            res_.symbols.define_type(ta->name, resolve_type(ta->target));
+            (void)resolve_alias(ta->name, d.span);
         } else if (auto* fn = std::get_if<FnDecl>(&d.kind)) {
             if (!fn->type_params.empty()) continue;
             FnSymbol sym;
@@ -504,134 +808,29 @@ void Checker::collect_decls(const FileAst& file) {
             }
             sym.ret_type = fn->ret_type.valid() ? resolve_type(fn->ret_type) : res_.types.void_type();
             res_.symbols.define_fn(std::move(sym));
-        } else if (auto* imp = std::get_if<ImplDecl>(&d.kind)) {
-            for (auto mid : imp->methods) {
-                if (auto* method = std::get_if<FnDecl>(&ast_.decls.get(mid.index).kind)) fn_owners_[method] = d.package_name;
-            }
-            // Generic impl block: `impl[T] Box[T] { ... }`
-            if (!imp->type_params.empty()) {
-                if (auto* nt = std::get_if<NamedType>(&ast_.types.get(imp->target_type.index).kind)) {
-                    if (!nt->path.empty()) {
-                        generic_impls_[nt->path.back()].push_back(imp);
-                    }
-                }
-                continue;
-            }
-            SemTypeId target = resolve_type(imp->target_type);
-            std::string type_name = res_.types.mangle(target);
-            if (imp->trait_type.valid()) {
-                if (auto* tn = std::get_if<NamedType>(&ast_.types.get(imp->trait_type.index).kind)) {
-                    if (!tn->path.empty()) {
-                        const std::string& tr_name = tn->path.back();
-                        if (trait_impls_[tr_name].contains(type_name)) {
-                            diag_.error("E0218", d.span,
-                                        "overlapping `impl " + tr_name + " for " + type_name + "`");
-                        }
-                        if (!d.package_name.empty()) {
-                            std::string tr_pkg = trait_defining_pkg_.contains(tr_name) ? trait_defining_pkg_[tr_name] : "";
-                            std::string ty_pkg;
-                            if (target < res_.types.size()) {
-                                if (auto* st = std::get_if<StructTypeSem>(&res_.types.get(target).kind)) ty_pkg = st->defining_pkg;
-                            }
-                            if (!tr_pkg.empty() && !ty_pkg.empty() &&
-                                d.package_name != tr_pkg && d.package_name != ty_pkg) {
-                                diag_.error("E0217", d.span,
-                                            "orphan rule violation: cannot `impl " + tr_name + " for " + type_name +
-                                                "` in package `" + d.package_name + "`");
-                            }
-                        }
-                        trait_impls_[tr_name].insert(type_name);
-                    }
-                }
-            }
-            for (auto mid : imp->methods) {
-                const auto& md = ast_.decls.get(mid.index);
-                if (auto* mfn = std::get_if<FnDecl>(&md.kind)) {
-                    std::string mangled = type_name + "__" + mfn->name;
-                    impl_methods_[type_name][mfn->name] = mfn;
-
-                    MonoFnInstance inst;
-                    inst.mangled_name = mangled;
-                    inst.ast_fn = mfn;
-                    inst.self_type = target;
-
-                    FnSymbol sym;
-                    sym.name = mangled;
-                    sym.is_pub = mfn->is_pub;
-                    sym.effects = effect_mask(mfn->annotations);
-                    sym.defining_pkg = d.package_name;
-                    sym.span = md.span;
-                    for (const auto& p : mfn->params) {
-                        SemTypeId pt = (p.name == "self" && !p.type.valid()) ? target : resolve_type(p.type);
-                        sym.param_names.push_back(p.name);
-                        sym.param_moves.push_back(p.is_move || p.is_own);
-                        sym.param_types.push_back(pt);
-                        inst.param_types.push_back(pt);
-                    }
-                    sym.ret_type = mfn->ret_type.valid() ? resolve_type(mfn->ret_type) : res_.types.void_type();
-                    inst.ret_type = sym.ret_type;
-
-                    res_.symbols.define_fn(std::move(sym));
-                    mono_fn_cache_[mangled] = res_.mono_fns.size();
-                    res_.mono_fns.push_back(std::move(inst));
-                }
-            }
-        }
-    }
-
-    // 2.5 Populate Trait method signatures & concrete VtableInfo entries
-    for (auto did : file.decls) {
-        const auto& d = ast_.decls.get(did.index);
-        if (auto* tr = std::get_if<TraitDecl>(&d.kind)) {
-            auto& methods = res_.traits[tr->name];
-            methods.clear();
-            for (auto mid : tr->methods) {
-                const auto* m = std::get_if<FnDecl>(&ast_.decls.get(mid.index).kind);
-                if (!m) continue;
-                TraitMethodSig sig;
-                sig.name = m->name;
-                sig.effects = effect_mask(m->annotations);
-                for (const auto& p : m->params) {
-                    if (p.name == "self") continue;
-                    sig.param_types.push_back(resolve_type(p.type));
-                }
-                sig.ret_type = m->ret_type.valid() ? resolve_type(m->ret_type) : res_.types.void_type();
-                methods.push_back(std::move(sig));
-            }
-        }
-    }
-    for (const auto& [tr_name, impl_set] : trait_impls_) {
-        auto tit = res_.traits.find(tr_name);
-        if (tit == res_.traits.end() || tit->second.empty()) continue;
-        for (const auto& struct_name : impl_set) {
-            VtableInfo vt;
-            vt.trait_name = tr_name;
-            vt.concrete_struct = struct_name;
-            bool complete = true;
-            for (const auto& m : tit->second) {
-                std::string mangled = struct_name + "__" + m.name;
-                if (res_.symbols.lookup_fn(mangled)) {
-                    vt.method_fns.push_back(mangled);
-                } else {
-                    complete = false;
-                    break;
-                }
-            }
-            if (complete) res_.vtables.push_back(std::move(vt));
         }
     }
 
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
+        current_pkg_ = d.package_name;
+        if (const auto* impl = std::get_if<ImplDecl>(&d.kind)) collect_impl(*impl, d.span);
+    }
+    collect_dynamic_traits();
+    for (const auto& impl : concrete_impls_) validate_impl(impl);
+
+    for (auto did : file.decls) {
+        const auto& d = ast_.decls.get(did.index);
+        current_pkg_ = d.package_name;
         if (auto* e = std::get_if<EnumDecl>(&d.kind)) {
-            const auto type = res_.symbols.lookup_type(e->name).value();
+            const auto type = lookup_type(e->name).value();
             if (res_.types.contains_view(type)) {
                 diag_.error("E0712", d.span, "an enum cannot store an `@view` payload");
             }
             if (res_.types.supports_equality(type)) trait_impls_["Eq"].insert(e->name);
         } else if (auto* s = std::get_if<StructDecl>(&d.kind)) {
             if (!s->type_params.empty()) continue;
-            if (auto tid = res_.symbols.lookup_type(s->name)) {
+            if (auto tid = lookup_type(s->name)) {
                 const auto& st = std::get<StructTypeSem>(res_.types.get(*tid).kind);
                 if (!st.is_view && res_.types.contains_view(*tid)) {
                     diag_.error("E0712", d.span, "a non-`@view` struct cannot store an `@view` field");
@@ -656,6 +855,7 @@ void Checker::collect_decls(const FileAst& file) {
             }
         }
     }
+    current_pkg_.clear();
 }
 
 SemaResult Checker::check(const FileAst& file) {
@@ -674,9 +874,9 @@ SemaResult Checker::check(const FileAst& file) {
     for (size_t i = 0; i < initial_mono; ++i) {
         const auto inst = res_.mono_fns[i];
         if (inst.ast_fn && inst.ast_fn->body.valid()) {
-            current_pkg_ = res_.symbols.lookup_fn(inst.mangled_name)->defining_pkg;
+            active_type_subst_ = inst.type_subst;
             check_fn_body(*inst.ast_fn, inst.self_type, inst.mangled_name);
-            current_pkg_.clear();
+            active_type_subst_.clear();
         }
     }
 
@@ -902,7 +1102,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         return res_.types.make_function(fn->param_types, fn->ret_type,
                             imported != external_effects_.end() ? imported->second : fn->effects);
                     }
-                    if (auto tid = res_.symbols.lookup_type(name)) return *tid;
+                    if (auto tid = lookup_type(name)) return *tid;
                     if (generic_fns_.contains(name)) return res_.types.unknown_type();
                     diag_.error("E0201", node.span, "undefined identifier `" + name + "`");
                     return res_.types.error_type();
@@ -1135,8 +1335,16 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         if (auto im = impl_methods_.find(tname); im != impl_methods_.end()) {
                             if (im->second.contains(fe->field)) mangled = tname + "__" + fe->field;
                         }
+                        if (mangled.empty()) mangled = instantiate_generic_impl_method(method_self, fe->field);
                         if (mangled.empty()) {
-                            mangled = instantiate_generic_impl_method(method_self, fe->field);
+                            if (auto found = trait_method_targets_.find(res_.types.nominal_name(method_self) + "." + fe->field);
+                                found != trait_method_targets_.end()) {
+                                if (found->second.size() > 1) {
+                                    diag_.error("E0724", node.span, "more than one implemented trait defines `" + fe->field + "`");
+                                    return res_.types.error_type();
+                                }
+                                mangled = found->second.front();
+                            }
                         }
                         if (!mangled.empty()) {
                             record_call_target(id, mangled);
@@ -1275,7 +1483,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 }
                 if (auto prefix = std::get_if<IdentExpr>(&ast_.exprs.get(e.base.index).kind);
                     prefix && !res_.symbols.lookup_var(prefix->path.back()) &&
-                    !res_.symbols.lookup_type(prefix->path.back())) {
+                    !lookup_type(prefix->path.back())) {
                     if (auto key = res_.global_keys.find(prefix->path.back() + "." + e.field); key != res_.global_keys.end()) {
                         return key->second;
                     }
@@ -1319,7 +1527,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         for (auto ta : e.type_args) targs.push_back(resolve_type(ta));
                         tid = instantiate_struct(gs->second, targs, node.span);
                     }
-                } else if (auto found = res_.symbols.lookup_type(name)) {
+                } else if (auto found = lookup_type(join_path(e.path))) {
                     tid = *found;
                 }
                 if (tid == kInvalidType) {
@@ -1523,7 +1731,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         } else if (scr_t < res_.types.size()) {
                             const SemTypeId qualified_tid = vp->enum_name.empty()
                                                                 ? scr_t
-                                                                : res_.symbols.lookup_type(vp->enum_name).value_or(kInvalidType);
+                                                                : lookup_type(vp->enum_name).value_or(kInvalidType);
                             SemTypeId enum_tid = scr_t;
                             if (res_.types.is_error_union(scr_t) && qualified_tid != kInvalidType) {
                                 enum_tid = qualified_tid;
