@@ -209,7 +209,6 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
     let spans: i64 = ivec_get(entry, 9)
     let fields: i64 = svec_new()
     let field_types: i64 = svec_new()
-    let layout: i64 = svec_new()
     let mut has_private: bool = false
     let mut i: i64 = 0
     while i < svec_len(names) {
@@ -219,10 +218,8 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
         if public {
             let record: String = "{\"name\":" ++ bmeta_quote(svec_get(names, i)) ++ ",\"type\":" ++ field_type ++ "}"
             let _field: i64 = svec_push(fields, record)
-            let _layout: i64 = svec_push(layout, record)
         } else {
             has_private = true
-            let _layout: i64 = svec_push(layout, "{\"type\":" ++ field_type ++ "}")
         }
         i += 1
     }
@@ -232,8 +229,7 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
         ",\"type_params\":" ++ bmeta_type_parameters(st, parameters) ++
         ",\"has_private_fields\":" ++ bmeta_bool(has_private) ++
         ",\"layout_fingerprint\":" ++ bmeta_quote(bmeta_fingerprint("[" ++ bmeta_join(field_types, ",") ++ "]")) ++
-        ",\"layout\":[" ++ bmeta_join(layout, ",") ++
-        "],\"pub_fields\":[" ++ bmeta_join(fields, ",") ++ "]}"
+        ",\"pub_fields\":[" ++ bmeta_join(fields, ",") ++ "]}"
 }
 
 fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {
@@ -272,7 +268,11 @@ fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, 
     while i < ivec_len(types) {
         let start: i64 = ivec_get(ivec_get(signature, 4), i)
         let end: i64 = ivec_get(ivec_get(signature, 8), i)
-        let _type: i64 = svec_push(params, bmeta_type_or_tokens(st, ivec_get(types, i), start, end))
+        let mut spelling: String = bmeta_type_or_tokens(st, ivec_get(types, i), start, end)
+        if i == 0 && ivec_get(signature, 3) != 0 && aggregate_kind(st, ivec_get(signature, 10)) == 8 && start < 0 {
+            spelling = bmeta_quote("Self")
+        }
+        let _type: i64 = svec_push(params, spelling)
         let _mut: i64 = svec_push(mutability, bmeta_bool(ivec_get(ivec_get(signature, 2), i) != 0))
         let _move: i64 = svec_push(moves, bmeta_bool(ivec_get(ivec_get(signature, 11), i) != 0))
         i += 1
@@ -635,6 +635,9 @@ fn bmeta_identifier(text: String, qualified: bool) -> bool {
 }
 
 fn bmeta_source_type(text: String) -> String {
+    if str_starts_with(text, "new ") {
+        return "ref " ++ bmeta_source_type(str_slice(text, 4, str_len(text)))
+    }
     if str_starts_with(text, "heap[") && str_at(text, str_len(text) - 1) == 93 {
         return "ref " ++ bmeta_source_type(str_slice(text, 5, str_len(text) - 1))
     }
@@ -670,16 +673,22 @@ fn bmeta_write_annotations(out: i64, effects: i64) {
 fn bmeta_read_type_parameters(meta: CompilerState, out: i64, node: i64) {
     let parameters: i64 = bmeta_array(bmeta_field(meta, node, "type_params"))
     let mut i: i64 = 0
+    let mut written: i64 = 0
     while i < ivec_len(parameters) {
         let parameter: i64 = ivec_get(parameters, i)
-        let name: String = bmeta_string(meta, bmeta_field(meta, parameter, "name"))
-        if bmeta_identifier(name, false) {
-            if i == 0 { buf_push_byte(out, 91) } else { buf_push_byte(out, 44) }
+        let mut name: String = bmeta_source_type(bmeta_string(meta, parameter))
+        if str_eq(name, "") {
+            name = bmeta_string(meta, bmeta_field(meta, parameter, "name"))
+            if !bmeta_identifier(name, false) { name = "" }
+        }
+        if !str_eq(name, "") {
+            if written == 0 { buf_push_byte(out, 91) } else { buf_push_byte(out, 44) }
             buf_push_str(out, name)
+            written += 1
         }
         i += 1
     }
-    if i > 0 { buf_push_byte(out, 93) }
+    if written > 0 { buf_push_byte(out, 93) }
 }
 
 fn bmeta_read_alias(meta: CompilerState, out: i64, node: i64) {
@@ -823,9 +832,25 @@ fn bmeta_read_trait(meta: CompilerState, out: i64, node: i64) {
         i += 1
     }
     let methods: i64 = bmeta_array(bmeta_field(meta, node, "methods"))
+    let ordered: i64 = ivec_new()
     i = 0
     while i < ivec_len(methods) {
         let method: i64 = ivec_get(methods, i)
+        let slot: i64 = bmeta_number(meta, bmeta_field(meta, method, "slot"))
+        let mut index: i64 = ivec_push(ordered, method)
+        while slot >= 0 && index > 0 {
+            let prior: i64 = ivec_get(ordered, index - 1)
+            let prior_slot: i64 = bmeta_number(meta, bmeta_field(meta, prior, "slot"))
+            if prior_slot >= 0 && prior_slot <= slot { break }
+            ivec_set(ordered, index, prior)
+            index -= 1
+        }
+        ivec_set(ordered, index, method)
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(ordered) {
+        let method: i64 = ivec_get(ordered, i)
         bmeta_read_signature(meta, out, method, bmeta_string(meta, bmeta_field(meta, method, "name")), true, true)
         i += 1
     }
