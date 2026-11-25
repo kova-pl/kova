@@ -211,6 +211,7 @@ private:
     llvm::StructType* dyn_trait_ty_ = nullptr;
     bool release_opt_ = false;
     ir::ContextDevirtSummary devirt_;
+    ir::TirLastUses last_uses_;
     std::unordered_map<std::string, std::vector<llvm::Function*>> vtable_thunks_;
 
     using LocalScope = std::unordered_map<std::string, std::pair<llvm::Value*, sema::SemTypeId>>;
@@ -902,6 +903,7 @@ private:
     }
 
     void emit_function(const ir::IrFunction& fn) {
+        last_uses_ = ir::analyze_last_uses(fn);
         cur_llvm_fn_ = fn_map_[fn.name];
         cur_fn_ret_ = fn.ret_type;
         auto* entry = llvm::BasicBlock::Create(ctx_, "entry", cur_llvm_fn_);
@@ -959,6 +961,13 @@ private:
         return nullptr;
     }
 
+    llvm::Value* reusable_struct_slot(const ir::IrExpr& source, sema::SemTypeId type) {
+        if (source.type != type || !last_uses_.contains(&source)) return nullptr;
+        const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind);
+        if (!structure || structure->is_unique || structure->is_view || tp_.is_mem_manager(type)) return nullptr;
+        return emit_lvalue_ptr(source);
+    }
+
     void emit_trap_branch(llvm::Value* trap_cond, const char* msg) {
         auto* trap_bb = llvm::BasicBlock::Create(ctx_, "trap", cur_llvm_fn_);
         auto* ok_bb = llvm::BasicBlock::Create(ctx_, "trap.ok", cur_llvm_fn_);
@@ -977,6 +986,12 @@ private:
             [&](const auto& s) {
                 using T = std::decay_t<decltype(s)>;
                 if constexpr (std::is_same_v<T, ir::IrLet>) {
+                    if (s.name != "_") {
+                        if (auto* slot = reusable_struct_slot(*s.init, s.type)) {
+                            scopes_.back()[s.name] = {slot, s.type};
+                            return;
+                        }
+                    }
                     llvm::Value* val = emit_expr(*s.init);
                     llvm::Type* ty = llvm_type(s.type);
                     if (!ty->isVoidTy() && s.name != "_") {
@@ -1800,11 +1815,11 @@ private:
                     return extract_field(bv, e.field_index, e.field);
                 } else if constexpr (std::is_same_v<T, ir::IrStructLit>) {
                     llvm::Type* st = llvm_type(expr.type);
-                    auto* slot = create_entry_alloca(st, e.struct_name);
-                    if (e.spread_base) {
-                        builder_.CreateStore(emit_expr(*e.spread_base), slot);
-                    } else {
-                        builder_.CreateStore(llvm::Constant::getNullValue(st), slot);
+                    auto* slot = e.spread_base ? reusable_struct_slot(*e.spread_base, expr.type) : nullptr;
+                    if (!slot) {
+                        slot = create_entry_alloca(st, e.struct_name);
+                        builder_.CreateStore(e.spread_base ? emit_expr(*e.spread_base)
+                                                           : llvm::Constant::getNullValue(st), slot);
                     }
                     const auto& st_sem = std::get<sema::StructTypeSem>(tp_.get(expr.type).kind);
                     for (const auto& f : e.fields) {

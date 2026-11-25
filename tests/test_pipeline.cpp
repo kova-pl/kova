@@ -375,6 +375,53 @@ void test_issue9_dual_track_and_type_metadata() {
           "Release O2 native binary must match Debug behavior");
 }
 
+void test_tir_last_use_storage_reuse() {
+    constexpr auto code = R"(
+struct Data { n: i64, keep: i64 }
+fn take(d: Data) -> i64 { return d.n + d.keep }
+fn main() -> i64 {
+    let source = Data { n: 10, keep: 2 }
+    assert_eq(source.n, 10)
+    let transfer = source
+    assert_eq(take(Data { n: 40, ..transfer }), 42)
+    let retained = Data { n: 10, keep: 2 }
+    let copy = retained
+    assert_eq(take(Data { n: 40, ..copy }), 42)
+    assert_eq(retained.n, 10)
+    for i in 0..2 { assert_eq(take(Data { n: i, ..retained }), i + 2) }
+    assert_eq(retained.n, 10)
+    let captured = Data { n: 1, keep: 2 }
+    defer { assert_eq(captured.n, 1) }
+    assert_eq(take(Data { n: 40, ..captured }), 42)
+    return 0
+}
+)";
+    const keel::SourceFile source("last_use.keel", code);
+    keel::DiagEngine diag;
+    keel::AstContext ast;
+    const auto tokens = keel::Lexer(source, diag).tokenize();
+    const auto file = keel::Parser(source, tokens, ast, diag).parse_file();
+    const auto sema = keel::sema::Checker(ast, diag).check(file);
+    check(!diag.has_errors(), "last-use fixture type checks");
+    if (diag.has_errors()) return;
+    const auto module = keel::ir::Lowerer(ast, sema).lower(file);
+    const auto analysis = keel::ir::TirAnalyzer(diag).analyze(module);
+    check(analysis.last_use_vars.contains("main::source") && analysis.last_use_vars.contains("main::transfer"),
+          "TIR identifies final uses after earlier reads");
+    check(!analysis.last_use_vars.contains("main::captured"), "a pending defer keeps its captured storage live");
+    keel::codegen::LlvmBackend backend;
+    std::string llvm_ir, error;
+    check(backend.emit_llvm_ir(module, llvm_ir, error), error.c_str());
+    check(llvm_ir.find("%transfer = alloca") == std::string::npos &&
+          llvm_ir.find("%copy = alloca") != std::string::npos &&
+          llvm_ir.find("ptr %source, i32 0, i32 0") != std::string::npos,
+          "O0 reuses storage for a final-use transfer and spread while retaining a necessary copy");
+    const TestSources sources("last_use");
+    int rc = -1;
+    (void)compile_and_run_keel(sources.put("last_use.keel", code), "last_use", rc);
+    check(rc == 0, "last-use storage reuse preserves values observed by copies, loops, and defers");
+}
+
 void test_issue8_tir_mgr_graph_and_policy() {
     const TestSources sources("manager_graph");
     const auto path = sources.put("policy.keel", R"(
@@ -3150,6 +3197,7 @@ int main() {
     test_annotation_governance();
     test_annotation_bmeta();
     test_issue8_tir_mgr_graph_and_policy();
+    test_tir_last_use_storage_reuse();
     test_issue9_dual_track_and_type_metadata();
     test_issue21_step_dag_and_lazypath();
     test_issue22_build_options_and_links_native();

@@ -50,46 +50,188 @@ int role_rank(const MgrPolicy& policy, const std::string& role) {
     return -1;
 }
 
-void collect_var_reads(const IrExpr& e, std::unordered_map<std::string, int>& counts) {
-    std::visit(
-        [&](const auto& v) {
-            using T = std::decay_t<decltype(v)>;
-            if constexpr (std::is_same_v<T, IrVar>) {
-                counts[v.name]++;
-            } else if constexpr (std::is_same_v<T, IrBinary>) {
-                if (v.lhs) collect_var_reads(*v.lhs, counts);
-                if (v.rhs) collect_var_reads(*v.rhs, counts);
-            } else if constexpr (std::is_same_v<T, IrUnary>) {
-                if (v.operand) collect_var_reads(*v.operand, counts);
-            } else if constexpr (std::is_same_v<T, IrCall> || std::is_same_v<T, IrIndirectCall>) {
-                if constexpr (std::is_same_v<T, IrIndirectCall>) collect_var_reads(*v.callee, counts);
-                for (const auto& a : v.args) if (a) collect_var_reads(*a, counts);
-            } else if constexpr (std::is_same_v<T, IrField>) {
-                if (v.base) collect_var_reads(*v.base, counts);
-            } else if constexpr (std::is_same_v<T, IrSliceLit>) {
-                for (const auto& item : v.elements) collect_var_reads(*item, counts);
-            } else if constexpr (std::is_same_v<T, IrSliceLen> || std::is_same_v<T, IrSliceByte> ||
-                                 std::is_same_v<T, IrSliceSub>) {
-                collect_var_reads(*v.base, counts);
-                if constexpr (std::is_same_v<T, IrSliceByte>) collect_var_reads(*v.index, counts);
-                if constexpr (std::is_same_v<T, IrSliceSub>) {
-                    collect_var_reads(*v.start, counts);
-                    collect_var_reads(*v.end, counts);
-                }
-            } else if constexpr (std::is_same_v<T, IrTemplate>) {
-                for (const auto& value : v.values) collect_var_reads(*value, counts);
-            } else if constexpr (std::is_same_v<T, IrStructLit>) {
-                if (v.spread_base) collect_var_reads(*v.spread_base, counts);
-                for (const auto& f : v.fields) if (f.second) collect_var_reads(*f.second, counts);
-            } else if constexpr (std::is_same_v<T, IrNew>) {
-                if (v.manager) collect_var_reads(*v.manager, counts);
-                if (v.init) collect_var_reads(*v.init, counts);
+// Visit operands in evaluation order, including the lowered cleanup paths.
+struct TirVisitor {
+    virtual ~TirVisitor() = default;
+
+    void expr(const IrExprPtr& node) { if (node) expression(*node); }
+    void stmts(const std::vector<IrStmtPtr>& nodes) {
+        for (const auto& node : nodes) statement(*node);
+    }
+    void exprs(const std::vector<IrExprPtr>& nodes) {
+        for (const auto& node : nodes) expr(node);
+    }
+
+    virtual void statement(const IrStmt& node) {
+        std::visit([&](const auto& s) {
+            using T = std::decay_t<decltype(s)>;
+            if constexpr (std::is_same_v<T, IrLet> || std::is_same_v<T, IrLetPattern>) {
+                expr(s.init);
+            } else if constexpr (std::is_same_v<T, IrAssign>) {
+                expr(s.target); expr(s.value);
+            } else if constexpr (std::is_same_v<T, IrReturn> || std::is_same_v<T, IrYield>) {
+                expr(s.value);
+                if constexpr (std::is_same_v<T, IrYield>) stmts(s.cleanup_on_drop);
+            } else if constexpr (std::is_same_v<T, IrExprStmt>) {
+                expr(s.expr);
+            } else if constexpr (std::is_same_v<T, IrBlock>) {
+                stmts(s.stmts);
+            } else if constexpr (std::is_same_v<T, IrIf>) {
+                expr(s.cond); stmts(s.then_stmts); stmts(s.else_stmts);
+            } else if constexpr (std::is_same_v<T, IrWhile>) {
+                expr(s.cond); stmts(s.body);
+            } else if constexpr (std::is_same_v<T, IrForRange>) {
+                expr(s.start); expr(s.end); stmts(s.body);
+            } else if constexpr (std::is_same_v<T, IrForGenerator>) {
+                exprs(s.arguments); stmts(s.body); stmts(s.cleanup_on_error);
             }
-        },
-        e.kind);
-}
+        }, node.kind);
+    }
+
+    virtual void expression(const IrExpr& node) {
+        std::visit([&](const auto& e) {
+            using T = std::decay_t<decltype(e)>;
+            if constexpr (std::is_same_v<T, IrBinary> || std::is_same_v<T, IrIntOp>) {
+                expr(e.lhs); expr(e.rhs);
+            } else if constexpr (std::is_same_v<T, IrUnary>) {
+                expr(e.operand);
+            } else if constexpr (std::is_same_v<T, IrCast>) {
+                expr(e.expr);
+            } else if constexpr (std::is_same_v<T, IrCall> || std::is_same_v<T, IrIndirectCall> ||
+                                 std::is_same_v<T, IrDynCall>) {
+                if constexpr (std::is_same_v<T, IrIndirectCall>) expr(e.callee);
+                if constexpr (std::is_same_v<T, IrDynCall>) expr(e.receiver);
+                exprs(e.args);
+            } else if constexpr (std::is_same_v<T, IrField> || std::is_same_v<T, IrSliceLen>) {
+                expr(e.base);
+            } else if constexpr (std::is_same_v<T, IrSliceByte>) {
+                expr(e.base); expr(e.index);
+            } else if constexpr (std::is_same_v<T, IrSliceSub>) {
+                expr(e.base); expr(e.start); expr(e.end);
+            } else if constexpr (std::is_same_v<T, IrSliceLit>) {
+                exprs(e.elements);
+            } else if constexpr (std::is_same_v<T, IrTemplate>) {
+                exprs(e.values);
+            } else if constexpr (std::is_same_v<T, IrEnumLit>) {
+                exprs(e.payload);
+            } else if constexpr (std::is_same_v<T, IrWidenError>) {
+                expr(e.inner);
+            } else if constexpr (std::is_same_v<T, IrWrap> || std::is_same_v<T, IrMakeDyn>) {
+                expr(e.value);
+            } else if constexpr (std::is_same_v<T, IrNew>) {
+                expr(e.manager); expr(e.init);
+            } else if constexpr (std::is_same_v<T, IrStructLit>) {
+                expr(e.spread_base);
+                for (const auto& field : e.fields) expr(field.second);
+            } else if constexpr (std::is_same_v<T, IrTry>) {
+                expr(e.expr); stmts(e.cleanup_on_err);
+            } else if constexpr (std::is_same_v<T, IrOrelse>) {
+                expr(e.lhs); stmts(e.fallback_stmts); expr(e.fallback);
+            } else if constexpr (std::is_same_v<T, IrCatch>) {
+                expr(e.lhs); stmts(e.handler_stmts); expr(e.handler_tail);
+            } else if constexpr (std::is_same_v<T, IrIfExpr>) {
+                expr(e.cond);
+                stmts(e.then_stmts); expr(e.then_tail);
+                stmts(e.else_stmts); expr(e.else_tail);
+            } else if constexpr (std::is_same_v<T, IrMatch>) {
+                expr(e.scrutinee);
+                for (const auto& arm : e.arms) {
+                    expr(arm.guard); stmts(arm.body_stmts); expr(arm.body_tail);
+                }
+            } else if constexpr (std::is_same_v<T, IrSelect>) {
+                for (const auto& arm : e.arms) { expr(arm.operand); expr(arm.payload); }
+                for (const auto& arm : e.arms) expr(arm.body);
+            } else if constexpr (std::is_same_v<T, IrContextGet>) {
+                expr(e.key);
+            } else if constexpr (std::is_same_v<T, IrWithExpr>) {
+                for (size_t i = 0; i <= e.pushes.size(); ++i) {
+                    if (e.mem_position == i) expr(e.mem_push);
+                    if (i < e.pushes.size()) expr(e.pushes[i].value);
+                }
+                stmts(e.body_stmts); expr(e.body_tail);
+            }
+        }, node.kind);
+    }
+};
+
+class LastUseVisitor : public TirVisitor {
+public:
+    TirLastUses analyze(const IrFunction& fn) {
+        // A generator's locals may be observed independently by its drop path.
+        if (fn.generator) return {};
+        for (const auto& param : fn.params) bind(param.name);
+        if (fn.borrow_mut_self && !fn.params.empty()) deferred_.insert(fn.params.front().name);
+        for (const auto& stmt : fn.body) {
+            reads_.clear();
+            statement(*stmt);
+            for (const auto& [name, read] : reads_)
+                final_[name] = read.count == 1 ? read.site : nullptr;
+        }
+        TirLastUses uses;
+        for (const auto& [name, site] : final_) {
+            if (site && bindings_[name] == 1 && !deferred_.contains(name)) uses.insert(site);
+        }
+        return uses;
+    }
+
+private:
+    struct Read { const IrExpr* site = nullptr; unsigned count = 0; };
+    std::unordered_map<std::string, Read> reads_;
+    std::unordered_map<std::string, const IrExpr*> final_;
+    std::unordered_map<std::string, unsigned> bindings_;
+    std::unordered_set<std::string> deferred_;
+    unsigned loop_depth_ = 0;
+    unsigned defer_depth_ = 0;
+
+    void bind(const std::string& name) { ++bindings_[name]; }
+
+    void statement(const IrStmt& node) override {
+        std::visit([&](const auto& s) {
+            using T = std::decay_t<decltype(s)>;
+            if constexpr (std::is_same_v<T, IrLet>) bind(s.name);
+            if constexpr (std::is_same_v<T, IrLetPattern>) {
+                for (const auto& entry : s.plan.bindings) bind(entry.first);
+            }
+            if constexpr (std::is_same_v<T, IrForRange> || std::is_same_v<T, IrForGenerator>)
+                bind(s.binding);
+        }, node.kind);
+        const auto* block = std::get_if<IrBlock>(&node.kind);
+        const bool defer = block && !block->defer_capture.empty();
+        const bool loop = std::holds_alternative<IrWhile>(node.kind) ||
+                          std::holds_alternative<IrForRange>(node.kind) ||
+                          std::holds_alternative<IrForGenerator>(node.kind);
+        defer_depth_ += defer;
+        loop_depth_ += loop;
+        TirVisitor::statement(node);
+        loop_depth_ -= loop;
+        defer_depth_ -= defer;
+    }
+
+    void expression(const IrExpr& node) override {
+        if (const auto* var = std::get_if<IrVar>(&node.kind)) {
+            if (defer_depth_ != 0) deferred_.insert(var->name);
+            auto& read = reads_[var->name];
+            ++read.count;
+            read.site = loop_depth_ == 0 && defer_depth_ == 0 ? &node : nullptr;
+        } else if (const auto* caught = std::get_if<IrCatch>(&node.kind)) {
+            bind(caught->err_binding);
+        } else if (const auto* match = std::get_if<IrMatch>(&node.kind)) {
+            for (const auto& arm : match->arms) {
+                for (const auto& name : arm.bindings) bind(name);
+                if (arm.plan) for (const auto& entry : arm.plan->bindings) bind(entry.first);
+            }
+        } else if (const auto* select = std::get_if<IrSelect>(&node.kind)) {
+            for (const auto& arm : select->arms) bind(arm.binder);
+        }
+        TirVisitor::expression(node);
+    }
+};
 
 }  // namespace
+
+TirLastUses analyze_last_uses(const IrFunction& fn) {
+    return LastUseVisitor().analyze(fn);
+}
 
 TirAnalysisResult TirAnalyzer::analyze(const IrModule& mod, const MgrPolicy& policy) {
     TirAnalysisResult res;
@@ -105,8 +247,6 @@ TirAnalysisResult TirAnalyzer::analyze(const IrModule& mod, const MgrPolicy& pol
         }
         cfg.blocks.push_back(std::move(entry));
         res.cfgs.push_back(std::move(cfg));
-        // 1. Last-Use Analysis (variables read exactly once in function body)
-        std::unordered_map<std::string, int> read_counts;
         // 2. Provenance tracking: var_name -> manager role ("Global", "Request", or local arena var name)
         std::unordered_map<std::string, std::string> var_role;
         std::unordered_set<std::string> local_arenas;
@@ -136,7 +276,6 @@ TirAnalysisResult TirAnalyzer::analyze(const IrModule& mod, const MgrPolicy& pol
                         using T = std::decay_t<decltype(st)>;
                         if constexpr (std::is_same_v<T, IrLet>) {
                             if (st.init) {
-                                collect_var_reads(*st.init, read_counts);
                                 if (auto* c = std::get_if<IrCall>(&st.init->kind)) {
                                     if (c->callee == "arena_create" || c->callee == "ArenaMgr__create") {
                                         local_arenas.insert(st.name);
@@ -156,7 +295,6 @@ TirAnalysisResult TirAnalyzer::analyze(const IrModule& mod, const MgrPolicy& pol
                                 }
                             }
                         } else if constexpr (std::is_same_v<T, IrAssign>) {
-                            if (st.value) collect_var_reads(*st.value, read_counts);
                             // Track cross-mgr field assignment `holder.field = rhs`
                             if (auto* fe = std::get_if<IrField>(&st.target->kind)) {
                                 if (auto* hv = std::get_if<IrVar>(&fe->base->kind)) {
@@ -169,7 +307,6 @@ TirAnalysisResult TirAnalyzer::analyze(const IrModule& mod, const MgrPolicy& pol
                             }
                         } else if constexpr (std::is_same_v<T, IrReturn>) {
                             if (st.value) {
-                                collect_var_reads(*st.value, read_counts);
                                 if (auto* rv = std::get_if<IrVar>(&st.value->kind)) {
                                     if (var_role.contains(rv->name) && var_role[rv->name] == "Request" &&
                                         !local_arenas.empty() && mod.types && mod.types->is_heap_ref(st.value->type)) {
@@ -182,7 +319,6 @@ TirAnalysisResult TirAnalyzer::analyze(const IrModule& mod, const MgrPolicy& pol
                             }
                         } else if constexpr (std::is_same_v<T, IrExprStmt>) {
                             if (st.expr) {
-                                collect_var_reads(*st.expr, read_counts);
                                 if (auto* w = std::get_if<IrWithExpr>(&st.expr->kind)) {
                                     std::string inner_role = active_role;
                                     if (w->mem_push) {
@@ -210,8 +346,8 @@ TirAnalysisResult TirAnalyzer::analyze(const IrModule& mod, const MgrPolicy& pol
 
         analyze_stmts(analyze_stmts, fn.body, "Global");
 
-        for (const auto& [vname, cnt] : read_counts) {
-            if (cnt == 1) res.last_use_vars.insert(fn.name + "::" + vname);
+        for (const auto* site : analyze_last_uses(fn)) {
+            res.last_use_vars.insert(fn.name + "::" + std::get<IrVar>(site->kind).name);
         }
     }
 

@@ -52,6 +52,10 @@ struct TirAnalysisResult {
     MgrGraph mgr_graph;
 };
 
+// Final reads eligible for storage reuse. The expressions belong to the input module.
+using TirLastUses = std::unordered_set<const IrExpr*>;
+[[nodiscard]] TirLastUses analyze_last_uses(const IrFunction& fn);
+
 class TirAnalyzer {
 public:
     explicit TirAnalyzer(DiagEngine& diag) : diag_(diag) {}
