@@ -55,7 +55,18 @@ fn parse_primary(st: i64) -> String {
         let pos: i64 = cur_pos(st)
         let name: String = peek_text(st)
         advance(st)
+        if str_eq(name, "None") {
+            set_last_ty(st, 5)
+            return "(wrap none opt:i64)"
+        }
         if consume_kind(st, 40) {
+            if str_eq(name, "Some") {
+                let payload: String = parse_expr(st)
+                let _ty: bool = require_type(st, pos, 0, get_last_ty(st), "Some payload")
+                let _close: bool = expect_kind(st, 41, "`)` after the Some payload")
+                set_last_ty(st, 5)
+                return "(wrap some opt:i64 " ++ payload ++ ")"
+            }
             return parse_call(st, pos, name)
         }
         let var_id: i64 = lookup_var(st, name)
@@ -520,6 +531,10 @@ fn parse_mutability(st: i64) -> i64 {
 
 fn parse_if_stmt(st: i64) {
     advance(st)
+    if consume_kw(st, "let") {
+        parse_if_let(st)
+        return
+    }
     let cond_pos: i64 = cur_pos(st)
     let cond: String = parse_expr(st)
     let _bool: bool = require_type(st, cond_pos, 2, get_last_ty(st), "if condition")
@@ -534,6 +549,81 @@ fn parse_if_stmt(st: i64) {
         }
     }
     emit_line(st, "ENDIF")
+}
+
+fn parse_if_let(st: i64) {
+    let pattern_pos: i64 = cur_pos(st)
+    // The subject determines the binding types. Parse it before registering
+    // the pattern bindings, then return to the start of the arm body.
+    while peek_kind(st) != 61 && peek_kind(st) != 0 && peek_kind(st) != 123 {
+        advance(st)
+    }
+    let equals: i64 = cur_pos(st)
+    if !expect_kind(st, 61, "`=` after the if let pattern") {
+        return
+    }
+    let subject: String = parse_expr(st)
+    let ty: i64 = get_last_ty(st)
+    let body_pos: i64 = cur_pos(st)
+    let base: i64 = var_count(st)
+    set_pos(st, pattern_pos)
+    let pattern: String = parse_match_pattern(st, ty, svec_new())
+    if cur_pos(st) != equals {
+        report_error_at(st, cur_pos(st), "E0101", "expected an if let pattern")
+    }
+    set_pos(st, body_pos)
+    emit_line(st, "MATCH " ++ subject)
+    emit_line(st, pattern)
+    let _yes: String = parse_block(st, false)
+    restore_vars(st, base)
+    if consume_kw(st, "else") {
+        if str_eq(pattern, "DEFAULT") {
+            report_error_at(st, pattern_pos, "E0202", "a wildcard if let pattern always matches")
+        }
+        emit_line(st, "DEFAULT")
+        if at_kw(st, "if") {
+            parse_if_stmt(st)
+        } else {
+            let _no: String = parse_block(st, false)
+        }
+    }
+    emit_line(st, "ENDMATCH")
+}
+
+fn parse_for_stmt(st: i64) {
+    let binding_pos: i64 = cur_pos(st)
+    if !expect_kind(st, 1, "a range binding") {
+        return
+    }
+    if !consume_kw(st, "in") {
+        report_error_at(st, cur_pos(st), "E0101", "expected `in` after the range binding")
+        return
+    }
+    let bounds: i64 = operand_list()
+    let start_pos: i64 = cur_pos(st)
+    parse_operand(st, bounds)
+    let _start: bool = require_type(st, start_pos, 0, get_last_ty(st), "range start")
+    if !expect_kind(st, 20, "`..` or `..=` in a for range") {
+        return
+    }
+    let mut inclusive: String = "0"
+    if consume_kind(st, 61) {
+        inclusive = "1"
+    }
+    let end_pos: i64 = cur_pos(st)
+    parse_operand(st, bounds)
+    let _end: bool = require_type(st, end_pos, 0, get_last_ty(st), "range end")
+    emit_operand_preludes(st, bounds, -1)
+    let exprs: i64 = ivec_get(bounds, 0)
+    let base: i64 = var_count(st)
+    let binding: String = reg_var(st, binding_pos, 0, 0)
+    emit_line(st, "FOR " ++ binding ++ " " ++ svec_get(exprs, 0) ++ " " ++ svec_get(exprs, 1) ++ " " ++ inclusive)
+    let depth: i64 = ivec_get(st, 19)
+    ivec_set(st, 19, depth + 1)
+    let _body: String = parse_block(st, false)
+    ivec_set(st, 19, depth)
+    restore_vars(st, base)
+    emit_line(st, "ENDFOR")
 }
 
 fn parse_let(st: i64) {
@@ -660,13 +750,22 @@ fn parse_stmt(st: i64, allow_tail: bool) -> String {
         emit_line(st, "ENDWHILE")
         return ""
     }
-    if at_kw(st, "break") {
+    if consume_kw(st, "for") {
+        parse_for_stmt(st)
+        return ""
+    }
+    if at_kw(st, "break") || at_kw(st, "continue") {
         let pos: i64 = cur_pos(st)
+        let keyword: String = peek_text(st)
         advance(st)
         if ivec_get(st, 19) == 0 {
-            report_error_at(st, pos, "E0206", "`break` requires an enclosing loop")
+            report_error_at(st, pos, "E0206", "`" ++ keyword ++ "` requires an enclosing loop")
         }
-        emit_line(st, "BREAK")
+        if str_eq(keyword, "break") {
+            emit_line(st, "BREAK")
+        } else {
+            emit_line(st, "CONTINUE")
+        }
         return ""
     }
     if at_kw(st, "return") {
@@ -843,6 +942,23 @@ fn parse_match_pattern(st: i64, scrutinee_ty: i64, keys: i64) -> String {
         let negative: bool = consume_kind(st, 45)
         key = parse_integer(st, negative)
         pattern = "int:" ++ key
+    } else if consume_kw(st, "Some") {
+        key = "Some"
+        let _ok: bool = require_type(st, pos, 5, scrutinee_ty, "Some pattern")
+        if expect_kind(st, 40, "`(` after Some") {
+            let binding_pos: i64 = cur_pos(st)
+            let mut binding: String = peek_text(st)
+            if expect_kind(st, 1, "a payload binding") && expect_kind(st, 41, "`)` after the payload binding") {
+                if !str_eq(binding, "_") {
+                    binding = reg_var(st, binding_pos, 0, 0)
+                }
+                pattern = "some:" ++ binding ++ ":i64"
+            }
+        }
+    } else if consume_kw(st, "None") {
+        key = "None"
+        let _ok: bool = require_type(st, pos, 5, scrutinee_ty, "None pattern")
+        pattern = "none"
     } else {
         key = peek_text(st) ++ "." ++ token_text(st, pos + 2)
         pattern = match_variant_pattern(st, scrutinee_ty)
@@ -855,7 +971,7 @@ fn parse_match_pattern(st: i64, scrutinee_ty: i64, keys: i64) -> String {
 }
 
 fn match_required_arms(st: i64, ty: i64) -> i64 {
-    if ty == 2 {
+    if ty == 2 || ty == 5 {
         return 2
     }
     if aggregate_kind(st, ty) == 3 {
