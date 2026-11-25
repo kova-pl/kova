@@ -1,0 +1,424 @@
+//! Quota-gated stored gzip, LZSS, and single-entry ustar for text payloads.
+//! Gzip and ustar use hex transport because bootstrap String cannot carry NUL.
+//! Decode the hex with std.encoding for the standard binary wire format.
+
+package std.compress
+
+import std.encoding
+import std.fmt
+import std.text
+
+pub enum CompressErr {
+    Malformed,
+    Unsupported,
+    ChecksumMismatch,
+    QuotaExceeded,
+    UnsafePath,
+    InvalidText,
+}
+
+fn compress_write(mut writer: StringWriter, text: String) -> void {
+    writer.write_str(text) catch |_| { assert_eq(0, 1) }
+}
+
+fn compress_min(left: i64, right: i64) -> i64 {
+    return if left < right { left } else { right }
+}
+
+fn compress_byte(input: ByteString, index: i64) -> i64 {
+    return match input.at(index) {
+        Some(value) => value as i64,
+        None => -1,
+    }
+}
+
+fn hex_nibble(byte: i64) -> i64 {
+    if byte >= 48 && byte <= 57 { return byte - 48 }
+    let lower = byte | 32
+    return if lower >= 97 && lower <= 102 { lower - 87 } else { -1 }
+}
+
+fn wire_octet(input: ByteString, offset: i64) -> i64 {
+    let high = hex_nibble(compress_byte(input, offset))
+    let low = hex_nibble(compress_byte(input, offset + 1))
+    return if high < 0 || low < 0 { -1 } else { high * 16 + low }
+}
+
+fn read_wire_le(input: ByteString, offset: i64, width: i64) -> Result[i64, CompressErr] {
+    let mut value = 0
+    let mut i = 0
+    while i < width {
+        let byte = wire_octet(input, offset + i * 2)
+        if byte < 0 { return Err(CompressErr.Malformed) }
+        value |= byte << (i * 8)
+        i += 1
+    }
+    return Ok(value)
+}
+
+fn decoded_text(hex: String) -> Result[String, CompressErr] {
+    let bytes = hex_decode(hex) catch |_| { return Err(CompressErr.Malformed) }
+    let content = bytes.as_text() orelse { return Err(CompressErr.InvalidText) }
+    return Ok(content)
+}
+
+// RFC 1952, one member, with RFC 1951 stored (BTYPE=00) blocks.
+pub fn gzip_wrap_stored(data: String) -> String {
+    let output = StringWriter.create()
+    defer output.close()
+    compress_write(output, "1f8b08000000000000ff")
+    let size = byte_len(data)
+    let mut offset = 0
+    while true {
+        let count = compress_min(size - offset, 65535)
+        let end = offset + count
+        compress_write(output, if end == size { "01" } else { "00" })
+        compress_write(output, hex_encode_bytes(u16_encode_le(count as u16)))
+        compress_write(output, hex_encode_bytes(u16_encode_le((65535 - count) as u16)))
+        compress_write(output, hex_encode(byte_slice(data, offset, end)))
+        if end == size { break }
+        offset = end
+    }
+    compress_write(output, hex_encode_bytes(u32_encode_le(crc32_str(data) as u32)))
+    compress_write(output, hex_encode_bytes(u32_encode_le(size as u32)))
+    return output.finish()
+}
+
+// Accepts a single member with no optional header fields and valid UTF-8 data.
+pub fn gzip_unwrap_bounded(blob: String, max_bytes: i64) -> Result[String, CompressErr] {
+    if max_bytes < 0 { return Err(CompressErr.QuotaExceeded) }
+    let input = ByteString.from_str(blob)
+    if input.len() < 46 || input.len() % 2 != 0 || try read_wire_le(input, 0, 2) != 0x8b1f {
+        return Err(CompressErr.Malformed)
+    }
+    let method = try read_wire_le(input, 4, 1)
+    let flags = try read_wire_le(input, 6, 1)
+    let _mtime = try read_wire_le(input, 8, 4)
+    let _platform = try read_wire_le(input, 16, 2)
+    if (flags & 224) != 0 { return Err(CompressErr.Malformed) }
+    if method != 8 || (flags & 30) != 0 { return Err(CompressErr.Unsupported) }
+
+    let trailer = input.len() - 16
+    let payload = StringWriter.create()
+    defer payload.close()
+    let mut offset = 20
+    let mut expanded = 0
+    while true {
+        if trailer - offset < 10 { return Err(CompressErr.Malformed) }
+        let header = try read_wire_le(input, offset, 1)
+        if (header & 6) == 6 { return Err(CompressErr.Malformed) }
+        if (header & 6) != 0 { return Err(CompressErr.Unsupported) }
+        let count = try read_wire_le(input, offset + 2, 2)
+        let complement = try read_wire_le(input, offset + 6, 2)
+        offset += 10
+        if count + complement != 65535 || count * 2 > trailer - offset {
+            return Err(CompressErr.Malformed)
+        }
+        if count > max_bytes - expanded { return Err(CompressErr.QuotaExceeded) }
+        compress_write(payload, byte_slice(blob, offset, offset + count * 2))
+        offset += count * 2
+        expanded += count
+        if (header & 1) != 0 { break }
+    }
+    if offset != trailer { return Err(CompressErr.Malformed) }
+    let crc = try read_wire_le(input, trailer, 4)
+    let isize = try read_wire_le(input, trailer + 8, 4)
+    if isize != (expanded as u32) as i64 { return Err(CompressErr.ChecksumMismatch) }
+    let data = try decoded_text(payload.finish())
+    if crc != crc32_str(data) as i64 { return Err(CompressErr.ChecksumMismatch) }
+    return Ok(data)
+}
+
+struct LzMatch {
+    length: i64,
+    distance: i64,
+}
+
+fn lz_match(input: ByteString, pos: i64) -> LzMatch {
+    let mut best = LzMatch { length: 0, distance: 0 }
+    let limit = compress_min(131, input.len() - pos)
+    let window = compress_min(255, pos)
+    let first = compress_byte(input, pos)
+    let mut distance = 1
+    while limit >= 4 && distance <= window && best.length < limit {
+        if compress_byte(input, pos - distance) == first {
+            let mut length = 1
+            while length < limit && compress_byte(input, pos + length) == compress_byte(input, pos + length - distance) {
+                length += 1
+            }
+            if length > best.length { best = LzMatch { length: length, distance: distance } }
+        }
+        distance += 1
+    }
+    return best
+}
+
+fn lz_octet(value: i64) -> String {
+    let digit = fmt_hex_lower(value)
+    return if value < 16 { "0" ++ digit } else { digit }
+}
+
+fn lz_literal(writer: StringWriter, data: String, start: i64, end: i64) -> void {
+    if end > start {
+        compress_write(writer, lz_octet(end - start))
+        compress_write(writer, byte_slice(data, start, end))
+    }
+}
+
+fn lz_encode_chunk(writer: StringWriter, data: String) -> void {
+    let input = ByteString.from_str(data)
+    let mut pos = 0
+    let mut pending = 0
+    while pos < input.len() {
+        let found = lz_match(input, pos)
+        if found.length >= 4 {
+            lz_literal(writer, data, pending, pos)
+            compress_write(writer, lz_octet(128 + found.length - 4))
+            compress_write(writer, lz_octet(found.distance))
+            pos += found.length
+            pending = pos
+        } else {
+            pos += 1
+            if pos - pending == 127 {
+                lz_literal(writer, data, pending, pos)
+                pending = pos
+            }
+        }
+    }
+    lz_literal(writer, data, pending, pos)
+}
+
+// LZ1 tokens are two hex digits followed by either 1..127 literal bytes
+// or a two-digit backward distance. Match lengths are 4..131. Overlapping
+// matches include runs (distance 1). Encoder search resets every 4 KiB.
+pub fn lz_compress(data: String) -> String {
+    let output = StringWriter.create()
+    defer output.close()
+    compress_write(output, "LZ1")
+    let size = byte_len(data)
+    let mut offset = 0
+    while offset < size {
+        let end = offset + compress_min(4096, size - offset)
+        lz_encode_chunk(output, byte_slice(data, offset, end))
+        offset = end
+    }
+    return output.finish()
+}
+
+fn lz_expand(history: String, distance: i64, count: i64) -> String {
+    let size = byte_len(history)
+    let mut pattern = byte_slice(history, size - distance, size - distance + compress_min(distance, count))
+    while byte_len(pattern) < count {
+        let needed = count - byte_len(pattern)
+        pattern = pattern ++ byte_slice(pattern, 0, compress_min(byte_len(pattern), needed))
+    }
+    return pattern
+}
+
+pub fn lz_decompress_bounded(blob: String, max_bytes: i64) -> Result[String, CompressErr] {
+    if max_bytes < 0 { return Err(CompressErr.QuotaExceeded) }
+    if !starts_with(blob, "LZ1") { return Err(CompressErr.Malformed) }
+    let input = ByteString.from_str(blob)
+    let output = StringWriter.create()
+    defer output.close()
+    let mut offset = 3
+    let mut expanded = 0
+    let mut history = ""
+    while offset < input.len() {
+        if input.len() - offset < 2 { return Err(CompressErr.Malformed) }
+        let tag = wire_octet(input, offset)
+        if tag <= 0 { return Err(CompressErr.Malformed) }
+        offset += 2
+        let count = if tag < 128 { tag } else { tag - 128 + 4 }
+        let wire_size = if tag < 128 { count } else { 2 }
+        if wire_size > input.len() - offset { return Err(CompressErr.Malformed) }
+        if count > max_bytes - expanded { return Err(CompressErr.QuotaExceeded) }
+        let mut chunk = ""
+        if tag < 128 {
+            chunk = byte_slice(blob, offset, offset + count)
+        } else {
+            let distance = wire_octet(input, offset)
+            if distance <= 0 || distance > byte_len(history) { return Err(CompressErr.Malformed) }
+            chunk = lz_expand(history, distance, count)
+        }
+        compress_write(output, chunk)
+        let keep = compress_min(byte_len(history), 255 - count)
+        history = byte_slice(history, byte_len(history) - keep, byte_len(history)) ++ chunk
+        offset += wire_size
+        expanded += count
+    }
+    return Ok(output.finish())
+}
+
+pub fn tar_validate_entry_path(path: String) -> Result[String, CompressErr] {
+    return tar_validate_entry_path_bytes(ByteString.from_str(path))
+}
+
+// Binary callers must validate before converting a name to String so a
+// NUL byte cannot hide a suffix from the bootstrap String ABI.
+pub fn tar_validate_entry_path_bytes(path: ByteString) -> Result[String, CompressErr] {
+    let mut start = 0
+    let mut i = 0
+    while i <= path.len() {
+        let ch = compress_byte(path, i)
+        if ch == 0 || ch == 92 || ch == 58 { return Err(CompressErr.UnsafePath) }
+        if ch == 47 || i == path.len() {
+            let width = i - start
+            if width == 0 || (compress_byte(path, start) == 46 &&
+                (width == 1 || (width == 2 && compress_byte(path, start + 1) == 46))) {
+                return Err(CompressErr.UnsafePath)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    let text = path.as_text() orelse { return Err(CompressErr.InvalidText) }
+    return Ok(text)
+}
+
+pub struct TarEntry {
+    pub path: String,
+    pub data: String,
+}
+
+fn tar_zeroes(mut count: i64) -> String {
+    let mut output = ""
+    let mut block = "00"
+    while count > 0 {
+        if count % 2 == 1 { output = output ++ block }
+        count /= 2
+        if count > 0 { block = block ++ block }
+    }
+    return output
+}
+
+fn tar_field(text: String, width: i64) -> String {
+    return hex_encode(text) ++ tar_zeroes(width - byte_len(text))
+}
+
+fn tar_octal(mut value: i64, digits: i64) -> String {
+    let codes = "3031323334353637"
+    let mut output = ""
+    let mut i = 0
+    while i < digits {
+        let digit = (value % 8) * 2
+        output = byte_slice(codes, digit, digit + 2) ++ output
+        value /= 8
+        i += 1
+    }
+    return output
+}
+
+fn tar_checksum(header: ByteString) -> i64 {
+    let mut sum = 0
+    let mut i = 0
+    while i < 512 {
+        sum += if i >= 148 && i < 156 { 32 } else { compress_byte(header, i) }
+        i += 1
+    }
+    return sum
+}
+
+fn tar_padding(size: i64) -> i64 {
+    return (512 - size % 512) % 512
+}
+
+// One POSIX ustar regular file, with fixed mode 0644 and zero timestamps.
+pub fn tar_pack_entry(path: String, data: String, max_bytes: i64) -> Result[String, CompressErr] {
+    let size = byte_len(data)
+    if max_bytes < 0 || size > max_bytes { return Err(CompressErr.QuotaExceeded) }
+    let name_len = byte_len(path)
+    if name_len > 256 || size > 8589934591 { return Err(CompressErr.Unsupported) }
+    let safe_path = try tar_validate_entry_path(path)
+    let mut name = safe_path
+    let mut prefix = ""
+    if name_len > 100 {
+        let chars = ByteString.from_str(safe_path)
+        let mut separator = compress_min(155, name_len - 1)
+        while separator >= name_len - 101 && compress_byte(chars, separator) != 47 {
+            separator -= 1
+        }
+        if separator < name_len - 101 { return Err(CompressErr.Unsupported) }
+        prefix = byte_slice(safe_path, 0, separator)
+        name = byte_slice(safe_path, separator + 1, name_len)
+    }
+    let head = tar_field(name, 100) ++ tar_octal(420, 7) ++ "00" ++
+        tar_octal(0, 7) ++ "00" ++ tar_octal(0, 7) ++ "00" ++
+        tar_octal(size, 11) ++ "00" ++ tar_octal(0, 11) ++ "00"
+    let tail = "30" ++ tar_zeroes(100) ++ "7573746172003030" ++
+        tar_zeroes(80) ++ tar_field(prefix, 155) ++ tar_zeroes(12)
+    let header = hex_decode(head ++ tar_zeroes(8) ++ tail) catch |_| { return Err(CompressErr.Malformed) }
+    let checksum = tar_octal(tar_checksum(header), 6) ++ "0020"
+    return Ok(head ++ checksum ++ tail ++ hex_encode(data) ++ tar_zeroes(tar_padding(size) + 1024))
+}
+
+fn tar_read_octal(header: ByteString, start: i64, end: i64) -> Result[i64, CompressErr] {
+    let mut i = start
+    while i < end && compress_byte(header, i) == 32 { i += 1 }
+    let first = i
+    let mut value = 0
+    while i < end {
+        let ch = compress_byte(header, i)
+        if ch < 48 || ch > 55 { break }
+        value = value * 8 + ch - 48
+        i += 1
+    }
+    if i == first || i == end { return Err(CompressErr.Malformed) }
+    while i < end {
+        let pad = compress_byte(header, i)
+        if pad != 0 && pad != 32 { return Err(CompressErr.Malformed) }
+        i += 1
+    }
+    return Ok(value)
+}
+
+fn tar_read_field(blob: String, header: ByteString, start: i64, end: i64) -> Result[String, CompressErr] {
+    let mut stop = start
+    while stop < end && compress_byte(header, stop) != 0 { stop += 1 }
+    let mut i = stop
+    while i < end {
+        if compress_byte(header, i) != 0 { return Err(CompressErr.UnsafePath) }
+        i += 1
+    }
+    return decoded_text(byte_slice(blob, start * 2, stop * 2))
+}
+
+// Rejects links, special entries, extensions, extra entries, and nonzero padding.
+pub fn tar_unpack_bounded(blob: String, max_bytes: i64) -> Result[TarEntry, CompressErr] {
+    if max_bytes < 0 { return Err(CompressErr.QuotaExceeded) }
+    let length = byte_len(blob)
+    if length < 3072 || length % 1024 != 0 { return Err(CompressErr.Malformed) }
+    let raw_header = byte_slice(blob, 0, 1024)
+    let header = hex_decode(raw_header) catch |_| { return Err(CompressErr.Malformed) }
+    let fields = ByteString.from_str(raw_header)
+    if try read_wire_le(fields, 514, 4) != 0x61747375 ||
+        try read_wire_le(fields, 522, 4) != 0x30300072 {
+        return Err(CompressErr.Unsupported)
+    }
+    if try tar_read_octal(header, 148, 156) != tar_checksum(header) { return Err(CompressErr.ChecksumMismatch) }
+    let kind = compress_byte(header, 156)
+    if kind != 0 && kind != 48 { return Err(CompressErr.Unsupported) }
+    let link = try tar_read_field(blob, header, 157, 257)
+    if link != "" { return Err(CompressErr.Unsupported) }
+    let size = try tar_read_octal(header, 124, 136)
+    if size > max_bytes { return Err(CompressErr.QuotaExceeded) }
+    let name = try tar_read_field(blob, header, 0, 100)
+    let prefix = try tar_read_field(blob, header, 345, 500)
+    if name == "" { return Err(CompressErr.UnsafePath) }
+    let path = try tar_validate_entry_path(if prefix == "" { name } else { prefix ++ "/" ++ name })
+    let data_start = 1024
+    let data_end = data_start + size * 2
+    let padding = tar_padding(size)
+    if length - data_end < (padding + 1024) * 2 ||
+        byte_slice(blob, data_end, data_end + padding * 2) != tar_zeroes(padding) {
+        return Err(CompressErr.Malformed)
+    }
+    let zero_block = tar_zeroes(512)
+    let mut pos = data_end + padding * 2
+    while pos < length {
+        if find_byte_offset(blob, zero_block, pos) != Some(pos) { return Err(CompressErr.Malformed) }
+        pos += 1024
+    }
+    let data = try decoded_text(byte_slice(blob, data_start, data_end))
+    return Ok(TarEntry { path: path, data: data })
+}
