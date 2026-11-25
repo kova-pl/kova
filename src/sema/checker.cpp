@@ -1351,6 +1351,7 @@ SemaResult Checker::check(const FileAst& file) {
         }
     }
     collect_decls(file);
+    validate_imported_dynamic_contracts(file);
     validate_exports(file);
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);

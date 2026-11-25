@@ -907,10 +907,12 @@ fn main() -> i64 {
     check(rc == 0, "imported annotation defaults and comptime function execute");
 
     for (const auto& [extension, code] : std::vector<std::pair<std::string, std::string>>{
-             {R"(,"required_features":["unknown_layout"])", "E0848"},
-             {R"(,"required_features":[128])", "E0848"},
-             {R"(,"target_layout":{"pointer_width":1})", "E0849"},
-             {R"(,"target_layout":{"target_arch":"unknown"})", "E0849"},
+             {R"(,"required_features":["unknown_layout"])", "E0890"},
+             {R"(,"required_features":[128])", "E0890"},
+             {R"(,"required_extensions":["missing"])", "E0890"},
+             {R"(,"fns":[{"name":"bad","params":[],"effect_mask":16}])", "E0891"},
+             {R"(,"target_layout":{"pointer_width":1})", "E0891"},
+             {R"(,"target_layout":{"target_arch":"unknown"})", "E0891"},
          }) {
         const std::string json = "{\"fingerprint\":\"0\",\"summary\":{\"package\":\"producer\"" + extension + "}}";
         keel::sema::BmetaSummary example;
@@ -1756,6 +1758,60 @@ fn main() {
     int status = -1;
     (void)compile_and_run_keel(path, "dynamic_traits", status);
     check(status == 0, "dyn traits dispatch through concrete erased signatures and Option uses the vtable niche");
+}
+
+void test_dynamic_trait_metadata() {
+    const keel::SourceFile source("dyn-api.keel", R"(
+package dyn_api
+pub trait Parent { fn parent(self) -> bool }
+pub trait Reader: Parent {
+    @no_alloc fn size(self) -> i64
+    type Item
+    @no_suspend @no_alloc fn read(mut self, n: i64) -> Option[Self.Item]
+}
+pub type View = dyn Reader[Item = i64]
+pub fn get(mut source: View) -> Option[i64] { source.read(1) }
+)");
+    keel::DiagEngine diagnostics;
+    auto tokens = keel::Lexer(source, diagnostics).tokenize();
+    keel::AstContext ast;
+    const auto file = keel::Parser(source, tokens, ast, diagnostics).parse_file();
+    const auto checked = keel::sema::Checker(ast, diagnostics).check(file);
+    if (diagnostics.has_errors()) diagnostics.emit_human(source, std::cerr);
+    check(!diagnostics.has_errors(), "dynamic API produces valid semantics");
+    const auto metadata = keel::sema::BmetaEmitter::emit(file, ast, checked);
+    check(metadata.canonical_json == keel::sema::BmetaEmitter::emit(file, ast, checked).canonical_json,
+          "dynamic metadata exports deterministically");
+    keel::sema::BmetaSummary parsed;
+    std::string error;
+    check(keel::sema::BmetaReader::parse(metadata.canonical_json, parsed, error), "dynamic metadata parses");
+    if (parsed.dynamic_contracts.size() != 1 || parsed.dynamic_contracts.front().slots.size() != 2) {
+        check(false, "metadata exports the two normalized dynamic slots");
+        return;
+    }
+    const auto& contract = parsed.dynamic_contracts.front();
+    const auto& slot = contract.slots[1];
+    check(contract.type == "dyn dyn_api.Reader[Item=i64]" && slot.name == "read" &&
+              slot.ret_type == "Option[i64]" && slot.param_mut.front() &&
+              slot.effect_mask == (keel::NoSuspend | keel::NoAlloc),
+          "metadata preserves binding, receiver, slot ordering, and effects");
+
+    const auto verify = [](const keel::sema::BmetaSummary& summary, bool compatible) {
+        keel::DiagEngine diagnostics;
+        keel::AstContext ast;
+        keel::FileAst file;
+        check(keel::sema::BmetaReader::import(summary, ast, file, diagnostics),
+              "well-formed dynamic slot records import");
+        (void)keel::sema::Checker(ast, diagnostics).check(file);
+        const auto mismatch = std::ranges::any_of(diagnostics.diagnostics(), [](const auto& diagnostic) {
+            return diagnostic.code == "E0891";
+        });
+        check(compatible ? !diagnostics.has_errors() : mismatch,
+              "import checks normalized slot signatures and effects against the trait");
+    };
+    verify(parsed, true);
+    parsed.dynamic_contracts.front().slots[1].effect_mask = 0;
+    verify(parsed, false);
 }
 
 void test_wave1_metadata() {
@@ -2934,6 +2990,7 @@ int main() {
     test_stack_generators();
     test_restricted_const_generics();
     test_dynamic_trait_contract();
+    test_dynamic_trait_metadata();
     test_wave1_metadata();
     test_wave1_trait_completeness();
     test_wave1_generic_trait_heads();

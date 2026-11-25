@@ -446,6 +446,12 @@ struct AstContext {
     DeclId add_decl(DeclNode node) { return DeclId{decls.emplace(std::move(node))}; }
 };
 
+struct ImportedDynContract {
+    std::string package;
+    TypeId type{};
+    std::vector<DeclId> slots;
+};
+
 struct FileAst {
     std::vector<std::string> module_docs;
     std::vector<std::string> package_path;
@@ -453,6 +459,7 @@ struct FileAst {
     std::vector<DeclId> decls;
     std::vector<Annotation> package_annotations;
     std::map<std::string, std::vector<Annotation>> module_annotations{};
+    std::vector<ImportedDynContract> imported_dyn_contracts{};
 };
 
 void dump_ast(const AstContext& ctx, const FileAst& file, std::ostream& out);

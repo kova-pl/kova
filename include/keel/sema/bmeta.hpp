@@ -78,6 +78,13 @@ struct BmetaTrait {
     std::string owner;
     std::vector<BmetaField> associated;
     std::vector<BmetaFnContract> methods;
+    std::vector<std::string> supertraits{};
+    std::vector<std::string> type_params{};
+};
+
+struct BmetaDynContract {
+    std::string type;
+    std::vector<BmetaFnContract> slots;
 };
 
 struct BmetaKey {
@@ -109,6 +116,9 @@ struct BmetaSummary {
     std::vector<std::string> required_features{};
     bool invalid_features = false;
     std::optional<BmetaTargetLayout> target_layout{};
+    std::vector<BmetaDynContract> dynamic_contracts{};
+    bool unsupported_version = false;
+    bool invalid_contract = false;
 };
 
 class BmetaEmitter {

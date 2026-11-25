@@ -234,6 +234,30 @@ bool Checker::check_dynamic_coercion(SemTypeId destination, SemTypeId operand, S
     return true;
 }
 
+void Checker::validate_imported_dynamic_contracts(const FileAst& file) {
+    for (const auto& contract : file.imported_dyn_contracts) {
+        const auto package = std::exchange(current_pkg_, contract.package);
+        const auto type = resolve_type(contract.type);
+        const auto actual = res_.dynamic_methods.find(type);
+        bool compatible = actual != res_.dynamic_methods.end() && actual->second.size() == contract.slots.size();
+        if (compatible) {
+            const auto methods = actual->second;
+            for (size_t i = 0; compatible && i < methods.size(); ++i) {
+                const auto& expected = std::get<FnDecl>(ast_.decls.get(contract.slots[i].index).kind);
+                const auto& method = methods[i];
+                compatible = !expected.params.empty() && expected.params.size() == method.param_types.size() + 1 &&
+                    expected.name == method.name && expected.params.front().is_mut == method.mut_receiver &&
+                    !expected.params.front().is_move && effect_mask(expected.annotations) == method.effects &&
+                    resolve_type(expected.ret_type) == method.ret_type;
+                for (size_t arg = 0; compatible && arg < method.param_types.size(); ++arg)
+                    compatible = resolve_type(expected.params[arg + 1].type) == method.param_types[arg];
+            }
+        }
+        if (!compatible) diag_.error("E0891", {}, "imported dynamic slot signature or effects differ from the trait declaration");
+        current_pkg_ = package;
+    }
+}
+
 bool Checker::dynamic_receiver_mutable(ExprId id) const {
     const auto& kind = ast_.exprs.get(id.index).kind;
     if (const auto* ident = std::get_if<IdentExpr>(&kind)) {

@@ -242,6 +242,7 @@ private:
     std::unordered_set<SemTypeId> resolving_dynamic_types_;
     std::unordered_set<SemTypeId> invalid_dynamic_types_;
     SemTypeId resolve_dynamic_type(const DynType& syntax, Span span);
+    void validate_imported_dynamic_contracts(const FileAst& file);
     bool check_dynamic_coercion(SemTypeId destination, SemTypeId operand, Span span);
     bool implements_bound(SemTypeId type, const std::string& trait) const;
     bool dynamic_receiver_mutable(ExprId id) const;
