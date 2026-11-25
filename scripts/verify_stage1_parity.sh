@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue37] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5)
+        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue37)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -292,6 +292,29 @@ verify_issue5() {
     verify check "$fixtures/core_i5_neg_move_defer.keel" 1 E0208
 }
 
+verify_issue37() {
+    verify run "$fixtures/core_i37_pos_ownership.keel" 0
+    verify check "$fixtures/core_i37_neg_retired_value.keel" 1 E0700
+    local signature
+    for signature in fn extern trait impl fn_type; do
+        verify check "$fixtures/core_i37_neg_arrowless_$signature.keel" 1 E0701
+    done
+    verify check "$fixtures/core_i37_neg_retired_context_value.keel" 1 E0702
+    verify check "$fixtures/core_i37_neg_retired_arena.keel" 1 E0703
+    verify check "$fixtures/core_i37_neg_bad_manager.keel" 1 E0705
+    verify check "$fixtures/core_i37_neg_ref_write.keel" 1 E0706
+    verify check "$fixtures/core_i37_neg_ref_escape.keel" 1 E0707
+    verify check "$fixtures/core_i37_neg_unique_leak.keel" 1 E0709
+    verify check "$fixtures/core_i37_neg_result_copy.keel" 1 E0710
+    verify check "$fixtures/core_i37_neg_result_discard.keel" 1 E0711
+    verify check "$fixtures/core_i37_neg_view_storage.keel" 1 E0712
+    verify check "$fixtures/core_i37_neg_unique_copy.keel" 1 E0713
+    verify check "$fixtures/core_i37_neg_unique_new.keel" 1 E0714
+    verify check "$fixtures/core_i37_neg_unique_equality.keel" 1 E0715
+    verify check "$fixtures/core_i37_neg_unique_use_after_move.keel" 1 E0208
+    verify check "$fixtures/core_i37_neg_retired_may_suspend.keel" 1 E0725
+}
+
 verify_runtime() {
     local module runtime="$root_dir/tests/fixtures/runtime_vthread"
     for module in task sync io fs mem; do
@@ -299,6 +322,14 @@ verify_runtime() {
     done
     verify run "$runtime/vthread_demo.keel" 0
     verify run "$runtime/std_runtime_demo.keel" 0
+}
+
+verify_core() {
+    verify_issue3
+    verify_issue4
+    verify_issue5
+    verify_issue37
+    verify_runtime
 }
 
 report_summary() {
@@ -310,12 +341,8 @@ case "$gate" in
     issue3) verify_issue3 ;;
     issue4) verify_issue4 ;;
     issue5) verify_issue5 ;;
-    stage1-core)
-        verify_issue3
-        verify_issue4
-        verify_issue5
-        verify_runtime
-        ;;
+    issue37) verify_issue37 ;;
+    stage1-core) verify_core ;;
 esac
 if [[ $gate != step12 && $gate != all ]]; then
     report_summary
@@ -350,11 +377,10 @@ for source in "${positives[@]}"; do
 done
 
 if [[ $gate == all ]]; then
-    verify_runtime
-    if ! $stage0_only; then
-        verify_issue3
-        verify_issue4
-        verify_issue5
+    if $stage0_only; then
+        verify_runtime
+    else
+        verify_core
     fi
     verify check "$root_dir/tests/fail/bad_syntax.keel" 1 E0120
     verify check "$root_dir/tests/fail/move_and_pure.keel" 1 E0209

@@ -1,0 +1,57 @@
+import std.mem
+
+struct Entry { value: i64 }
+struct Snapshot {
+    label: String,
+    entry: ref Entry,
+}
+enum Reading { Ready(Snapshot), Empty }
+const CURRENT: Key[ref Entry] = Key[ref Entry] {}
+
+@unique struct Ticket { number: i64 }
+impl Ticket {
+    fn destroy(self) {}
+}
+
+fn finish(move ticket: Ticket) -> i64 {
+    defer ticket.destroy()
+    return ticket.number
+}
+
+fn main() -> i64 {
+    let ambient = ArenaMgr.create(4096)
+    defer ambient.destroy()
+    let explicit = ArenaMgr.create(4096)
+    defer explicit.destroy()
+
+    with (mem: ambient) {
+        let first: ref Entry = new Entry { value: 21 }
+        let placed: ref Entry = new(explicit) Entry { value: 21 }
+        assert_eq(ambient.live(), 1)
+        assert_eq(explicit.live(), 1)
+        assert_eq(sizeof(first), 8)
+        assert_eq(sizeof(Option[ref Entry]), 8)
+
+        let some: Option[ref Entry] = Some(placed)
+        let none: Option[ref Entry] = None
+        assert_eq(match some { Some(entry) => entry.value, None => 0 }, 21)
+        if (none orelse first) != first { return 1 }
+
+        with (CURRENT: placed) {
+            if (context.get(CURRENT) orelse first) != placed { return 2 }
+        }
+        if (context.get(CURRENT) orelse first) != first { return 3 }
+
+        let a = Reading.Ready(Snapshot { label: "ready", entry: placed })
+        let b = Reading.Ready(Snapshot { label: "re" ++ "ady", entry: placed })
+        let c = Reading.Ready(Snapshot { label: "ready", entry: first })
+        if a != b || a == c || a == Reading.Empty { return 4 }
+
+        let ticket = Ticket { number: placed.value + first.value }
+        let owner = move ticket
+        assert_eq(finish(move owner), 42)
+    }
+
+    println("managed references and ownership PASS")
+    return 0
+}
