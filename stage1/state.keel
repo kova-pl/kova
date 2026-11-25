@@ -261,6 +261,12 @@ fn ty_to_kir(st: i64, ty: i64) -> String {
     if kind == 8 {
         return "dyn:" ++ aggregate_name(st, type_component(st, ty, 0))
     }
+    if kind == 9 {
+        return "heap:" ++ ty_to_kir(st, type_component(st, ty, 0))
+    }
+    if kind == 10 {
+        return "mem"
+    }
     if kind == 1 || kind == 2 {
         return "struct:" ++ aggregate_name(st, ty)
     }
@@ -404,7 +410,8 @@ fn reg_var(st: i64, pos: i64, ty: i64, is_mut: i64) -> String {
 // Enum member types are vectors of payload types. Structural types store
 // their component types in the same slot (4=Option, 5=Result, 6=error union).
 // Traits (7) store signatures in the member slot, and dyn types (8)
-// store the trait ID as their component.
+// store the trait ID as their component. Managed references (9) store their
+// pointee type, and the arena manager (10) has no components.
 fn aggregate_table(st: i64) -> i64 {
     return ivec_get(st, 17)
 }
@@ -501,6 +508,30 @@ fn unary_type(st: i64, pos: i64, kind: i64, inner: i64) -> i64 {
     return intern_type(st, pos, kind, types)
 }
 
+fn pointee_type(st: i64, ty: i64) -> i64 {
+    if aggregate_kind(st, ty) == 9 {
+        return type_component(st, ty, 0)
+    }
+    return ty
+}
+
+fn arena_manager_type(st: i64) -> i64 {
+    return intern_type(st, 0, 10, 0)
+}
+
+fn context_type_id(st: i64, ty: i64) -> i64 {
+    let kind: i64 = aggregate_kind(st, ty)
+    if kind == 1 || kind == 2 {
+        return ivec_get(aggregate_entry(st, ty), 6)
+    }
+    return 0
+}
+
+fn is_value_struct(st: i64, ty: i64) -> bool {
+    let kind: i64 = aggregate_kind(st, ty)
+    return (kind == 1 || kind == 2) && ivec_get(aggregate_entry(st, ty), 7) >= 4
+}
+
 fn lookup_trait(st: i64, name: String) -> i64 {
     let mut ty: i64 = 6
     while ty < ivec_len(aggregate_table(st)) + 6 {
@@ -594,9 +625,10 @@ fn coerce_value(st: i64, pos: i64, expected: i64, value: String, site: String) -
     let actual: i64 = get_last_ty(st)
     if aggregate_kind(st, expected) == 8 && expected != actual {
         let trait_ty: i64 = type_component(st, expected, 0)
-        if lookup_trait_impl(st, trait_ty, actual) != 0 {
+        let owner: i64 = pointee_type(st, actual)
+        if lookup_trait_impl(st, trait_ty, owner) != 0 {
             set_last_ty(st, expected)
-            return "(make_dyn " ++ aggregate_name(st, trait_ty) ++ " " ++ aggregate_name(st, actual) ++ " " ++ value ++ ")"
+            return "(make_dyn " ++ aggregate_name(st, trait_ty) ++ " " ++ aggregate_name(st, owner) ++ " " ++ value ++ ")"
         }
     }
     let member: i64 = error_member_index(st, expected, actual)

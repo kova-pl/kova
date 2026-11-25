@@ -42,6 +42,12 @@ fn parse_primary(st: i64) -> String {
     if at_kw(st, "if") {
         return parse_if(st, 1)
     }
+    if consume_kw(st, "with") {
+        return parse_with(st)
+    }
+    if consume_kw(st, "context") {
+        return parse_context_get(st)
+    }
     if k == 123 {
         return parse_block_expr(st)
     }
@@ -326,7 +332,7 @@ fn parse_struct_literal(st: i64, pos: i64, ty: i64) -> String {
 }
 
 fn parse_field(st: i64, base: String) -> String {
-    let ty: i64 = get_last_ty(st)
+    let ty: i64 = pointee_type(st, get_last_ty(st))
     let pos: i64 = cur_pos(st)
     let field: String = peek_text(st)
     set_last_ty(st, -1)
@@ -504,7 +510,7 @@ fn infer_call_arguments(st: i64, template: i64, args: i64, operands: i64, positi
     infer_signature_type(st, ivec_get(signature, 5), parameters, args, expected_result)
 }
 
-fn parse_method_call(st: i64, owner: i64, receiver: String, instance: bool) -> String {
+fn parse_method_call(st: i64, receiver_ty: i64, receiver: String, instance: bool) -> String {
     let pos: i64 = cur_pos(st)
     let name: String = peek_text(st)
     if !expect_kind(st, 1, "a method name") {
@@ -519,9 +525,10 @@ fn parse_method_call(st: i64, owner: i64, receiver: String, instance: bool) -> S
         set_last_ty(st, -1)
         return "(void)"
     }
-    if aggregate_kind(st, owner) == 8 {
-        return parse_dyn_call(st, pos, owner, receiver, name, explicit)
+    if aggregate_kind(st, receiver_ty) == 8 {
+        return parse_dyn_call(st, pos, receiver_ty, receiver, name, explicit)
     }
+    let owner: i64 = pointee_type(st, receiver_ty)
     let kind: i64 = aggregate_kind(st, owner)
     let mut target: String = name
     let mut id: i64 = -1
@@ -531,7 +538,7 @@ fn parse_method_call(st: i64, owner: i64, receiver: String, instance: bool) -> S
     }
     let operands: i64 = operand_list()
     if instance {
-        add_operand(operands, receiver, "", owner)
+        add_operand(operands, receiver, "", receiver_ty)
     }
     if id < 0 && kind >= 1 && kind <= 3 {
         let mut template: i64 = lookup_function_template(st, target)
@@ -662,6 +669,23 @@ fn parse_unary(st: i64) -> String {
     let pos: i64 = cur_pos(st)
     if consume_kw(st, "move") {
         return parse_unary(st)
+    }
+    if consume_kw(st, "new") {
+        let expected: i64 = ivec_get(st, 23)
+        ivec_set(st, 23, -1)
+        if aggregate_kind(st, expected) == 9 {
+            ivec_set(st, 23, pointee_type(st, expected))
+        }
+        let value: String = parse_unary(st)
+        ivec_set(st, 23, expected)
+        let inner: i64 = get_last_ty(st)
+        if inner == 3 {
+            report_error_at(st, pos, "E0202", "`new` requires a non-void value")
+            set_last_ty(st, -1)
+        } else {
+            set_last_ty(st, unary_type(st, pos, 9, inner))
+        }
+        return "(new " ++ value ++ ")"
     }
     if consume_kw(st, "try") {
         let expected: i64 = ivec_get(st, 23)
@@ -1039,14 +1063,21 @@ fn parse_assignment(st: i64, op: i64) {
     if id < 0 {
         report_error_at(st, pos, "E0201", "undefined variable `" ++ name ++ "`")
     } else {
-        if !var_mutable(st, id) {
-            report_error_at(st, pos, "E0203", "cannot assign through immutable variable `" ++ name ++ "`")
-        }
         place = "(var " ++ var_kir_name(st, id) ++ ")"
         set_last_ty(st, var_type(st, id))
     }
+    let mut writable: bool = id >= 0 && var_mutable(st, id)
     while consume_kind(st, 46) {
+        let base_ty: i64 = get_last_ty(st)
+        if is_value_struct(st, pointee_type(st, base_ty)) {
+            writable = false
+        } else if aggregate_kind(st, base_ty) == 9 {
+            writable = true
+        }
         place = parse_field(st, place)
+    }
+    if id >= 0 && !writable {
+        report_error_at(st, pos, "E0203", "cannot assign through immutable variable or field `" ++ name ++ "`")
     }
     let ty: i64 = get_last_ty(st)
     let op_pos: i64 = cur_pos(st)
@@ -1224,14 +1255,18 @@ fn parse_block(st: i64, allow_tail: bool) -> String {
     return tail
 }
 
-fn kir_branch(body: String, tail: String) -> String {
-    if str_eq(body, "") && !str_eq(tail, "") {
-        return tail
-    }
+fn kir_block(body: String, tail: String) -> String {
     if str_eq(tail, "") {
         return "(block" ++ body ++ ")"
     }
     return "(block" ++ body ++ " (tail " ++ tail ++ "))"
+}
+
+fn kir_branch(body: String, tail: String) -> String {
+    if str_eq(body, "") && !str_eq(tail, "") {
+        return tail
+    }
+    return kir_block(body, tail)
 }
 
 fn parse_branch(st: i64, parts: i64) {
@@ -1268,7 +1303,101 @@ fn parse_block_expr(st: i64) -> String {
     if str_eq(body, "") && !str_eq(tail, "") {
         return tail
     }
-    return "(with_expr " ++ ty_to_kir(st, get_last_ty(st)) ++ " (mem none) " ++ kir_branch(body ++ " ", tail) ++ ")"
+    return "(with_expr " ++ ty_to_kir(st, get_last_ty(st)) ++ " (mem none) " ++ kir_block(body, tail) ++ ")"
+}
+
+fn parse_context_get(st: i64) -> String {
+    let pos: i64 = cur_pos(st) - 1
+    set_last_ty(st, -1)
+    if !expect_kind(st, 46, "`.` after context") {
+        return "(void)"
+    }
+    if !consume_kw(st, "get") {
+        report_error_at(st, pos, "E0101", "expected `context.get[T]()`")
+        return "(void)"
+    }
+    if !expect_kind(st, 91, "`[` before the context type") {
+        return "(void)"
+    }
+    let ty: i64 = parse_type(st)
+    if !expect_kind(st, 93, "`]` after the context type") || !expect_kind(st, 40, "`(` after context.get type") || !expect_kind(st, 41, "`)` after context.get") {
+        return "(void)"
+    }
+    let id: i64 = context_type_id(st, ty)
+    if id == 0 {
+        report_error_at(st, pos, "E0202", "`context.get` requires an `@context_value` struct")
+        return "(void)"
+    }
+    set_last_ty(st, option_type(st, pos, ty))
+    return "(ctx_get " ++ i64_text(id) ++ " " ++ ty_to_kir(st, ty) ++ ")"
+}
+
+fn parse_with_binding(st: i64) -> String {
+    // A binding is evaluated inside the scopes already pushed by this with.
+    // Keep any operand temporaries local to that evaluation.
+    let mode: i64 = ivec_get(st, 22)
+    ivec_set(st, 22, 1)
+    let previous: i64 = begin_capture(st)
+    let value: String = parse_expected(st, -1)
+    let prelude: String = end_capture(st, previous)
+    ivec_set(st, 22, mode)
+    if str_eq(prelude, "") {
+        return value
+    }
+    return "(with_expr " ++ ty_to_kir(st, get_last_ty(st)) ++ " none " ++ kir_block(prelude, value) ++ ")"
+}
+
+fn parse_with(st: i64) -> String {
+    if !expect_kind(st, 40, "`(` before with bindings") {
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let mut mem: String = ""
+    let contexts: i64 = buf_new()
+    let arena: i64 = arena_manager_type(st)
+    while peek_kind(st) != 41 && peek_kind(st) != 0 {
+        let pos: i64 = cur_pos(st)
+        let mut named_mem: bool = false
+        if peek_kind(st) == 1 && peek_kind_at(st, 1) == 58 {
+            named_mem = at_kw(st, "mem")
+            if !named_mem {
+                report_error_at(st, pos, "E0202", "unsupported with binding `" ++ peek_text(st) ++ "`")
+            }
+            advance(st)
+            advance(st)
+        }
+        let value: String = parse_with_binding(st)
+        let ty: i64 = get_last_ty(st)
+        let id: i64 = context_type_id(st, ty)
+        if named_mem || ty == arena {
+            let _type: bool = require_type(st, pos, arena, ty, "with memory binding")
+            if !str_eq(mem, "") {
+                report_error_at(st, pos, "E0202", "duplicate with memory binding")
+            }
+            mem = value
+        } else if id != 0 {
+            buf_push_str(contexts, " (ctx " ++ i64_text(id) ++ " " ++ value ++ ")")
+        } else if ty >= 0 {
+            report_error_at(st, pos, "E0202", "with requires an arena or an `@context_value` struct")
+        }
+        if !consume_kind(st, 44) {
+            break
+        }
+    }
+    if !expect_kind(st, 41, "`)` after with bindings") || peek_kind(st) != 123 {
+        report_error_at(st, cur_pos(st), "E0101", "expected a block after with bindings")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let parts: i64 = operand_list()
+    parse_branch(st, parts)
+    let body: String = svec_get(ivec_get(parts, 1), 0)
+    let tail: String = svec_get(ivec_get(parts, 0), 0)
+    let mut memory: String = "none"
+    if !str_eq(mem, "") {
+        memory = "(mem " ++ mem ++ ")"
+    }
+    return "(with_expr " ++ ty_to_kir(st, get_last_ty(st)) ++ " " ++ memory ++ buf_as_str(contexts) ++ " " ++ kir_block(body, tail) ++ ")"
 }
 
 fn effect_branch(parts: i64, index: i64) -> String {
@@ -1853,7 +1982,9 @@ fn collect_trait(st: i64) -> bool {
     buf_push_str(line, "TRAIT " ++ name ++ " [")
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         if !consume_kind(st, 59) {
-            let _pub: bool = consume_kw(st, "pub")
+            if parse_decl_prefix(st) < 0 {
+                return false
+            }
             if !consume_kw(st, "fn") {
                 report_error_at(st, cur_pos(st), "E0101", "expected a trait method declaration")
                 return false
@@ -1986,7 +2117,9 @@ fn collect_impl(st: i64) -> bool {
     }
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         if !consume_kind(st, 59) {
-            let _pub: bool = consume_kw(st, "pub")
+            if parse_decl_prefix(st) < 0 {
+                return false
+            }
             if !consume_kw(st, "fn") {
                 report_error_at(st, cur_pos(st), "E0101", "expected a method declaration")
                 return false
@@ -2029,7 +2162,9 @@ fn collect_generic_impl(st: i64) -> bool {
     }
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         if !consume_kind(st, 59) {
-            let _pub: bool = consume_kw(st, "pub")
+            if parse_decl_prefix(st) < 0 {
+                return false
+            }
             if !consume_kw(st, "fn") {
                 report_error_at(st, cur_pos(st), "E0101", "expected a method declaration")
                 return false
@@ -2062,24 +2197,15 @@ fn collect_signatures(st: i64, start: i64, tests: i64) {
 }
 
 fn collect_declaration(st: i64, tests: i64) -> bool {
-    let is_pub: bool = consume_kw(st, "pub")
-    let mut repr_c: bool = false
-    if consume_kind(st, 64) {
-        if !consume_kw(st, "value") {
-            repr_c = true
-            if !parse_repr_c(st) {
-                return false
-            }
-        }
-        if !is_pub {
-            let _pub: bool = consume_kw(st, "pub")
-        }
+    let annotations: i64 = parse_decl_prefix(st)
+    if annotations < 0 {
+        return false
     }
     if consume_kw(st, "struct") {
         return parse_aggregate_decl(st)
     }
-    if repr_c {
-        report_error_at(st, cur_pos(st), "E0101", "`@repr(c)` requires a struct")
+    if annotations % 4 != 0 {
+        report_error_at(st, cur_pos(st), "E0101", "`@repr(c)` and `@context_value` require a struct")
         return false
     }
     if consume_kw(st, "enum") {
