@@ -1040,6 +1040,12 @@ typedef struct {
     bool shared;
 } flight_call_t;
 
+static void flight_cache(keel_singleflight_t* sf, int64_t key, int64_t value) {
+    if (sf->count < sizeof(sf->entries) / sizeof(sf->entries[0])) {
+        sf->entries[sf->count++] = (keel_singleflight_entry_t){key, value, true, 1};
+    }
+}
+
 static bool flight_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
     (void)outcome;
     flight_call_t* call = waiter->data;
@@ -1057,10 +1063,11 @@ static bool flight_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
         }
     }
     for (const flight_entry_t* entry = waiter->source->flights; entry; entry = entry->next) {
-        if (entry->flight != flight || entry->key != own->key || entry->cache != own->cache) continue;
+        if (entry->flight != flight || entry->key != own->key) continue;
         if (!entry->ready) return false;
         own->value = entry->value;
         call->shared = true;
+        if (own->cache) flight_cache(flight, own->key, own->value);
         return true;
     }
     own->next = waiter->source->flights;
@@ -1080,9 +1087,7 @@ static keel_wait_status_t flight_execute(keel_singleflight_t* sf, int64_t key, k
         keel_os_mutex_lock(&source->gate);
         call.entry.value = value;
         call.entry.ready = true;
-        if (cache && sf->count < sizeof(sf->entries) / sizeof(sf->entries[0])) {
-            sf->entries[sf->count++] = (keel_singleflight_entry_t){key, value, true, 1};
-        }
+        if (cache) flight_cache(sf, key, value);
         sync_pump_unlock(source, sf, false);
 
         keel_os_mutex_lock(&source->gate);
@@ -1116,6 +1121,8 @@ typedef struct once_map_entry {
     keel_once_t once;
     int64_t key;
     int64_t value;
+    size_t users;
+    bool cached;
 } once_map_entry_t;
 
 #define ONCE_MAP_BUCKETS 64
@@ -1174,11 +1181,23 @@ keel_wait_status_t keel_once_map_get_wait(keel_once_map_t* map, int64_t key, kee
             map->buckets[bucket] = entry;
         }
     }
+    if (entry) ++entry->users;
     keel_os_mutex_unlock(&map->gate);
     if (!entry) return KEEL_SYNC_WAIT_CLOSED;
     once_map_load_t load = {.entry = entry, .load = loader, .ctx = ctx};
     keel_wait_status_t status = keel_once_call(&entry->once, once_map_load, &load, cancel, deadline_ns);
-    if (status == KEEL_WAIT_OK && out) *out = entry->value;
+    keel_os_mutex_lock(&map->gate);
+    if (status == KEEL_WAIT_OK) {
+        if (out) *out = entry->value;
+        entry->cached = true;
+    }
+    if (--entry->users == 0 && !entry->cached) {
+        once_map_entry_t** link = &map->buckets[bucket];
+        while (*link != entry) link = &(*link)->next;
+        *link = entry->next;
+        free(entry);
+    }
+    keel_os_mutex_unlock(&map->gate);
     return status;
 }
 

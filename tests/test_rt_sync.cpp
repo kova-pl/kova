@@ -508,6 +508,7 @@ static void test_once_retry() {
 struct FlightTest {
     keel_singleflight_t flight;
     keel_once_map_t* map;
+    bool legacy_follower = false;
     keel_completion_t started;
     keel_completion_t parked;
     std::atomic<int> calls{0};
@@ -526,6 +527,11 @@ static int64_t load_flight(int64_t key, void* arg) {
 static void run_flight(FlightTest& test, bool follower) {
     int64_t value = -1;
     bool shared = false;
+    if (follower && test.legacy_follower) {
+        check(keel_singleflight_do(&test.flight, 7, load_flight, &test, &shared) == 700 && shared,
+              "legacy lookup joins a modern in-flight loader");
+        return;
+    }
     auto status = test.map
         ? keel_once_map_get_wait(test.map, 7, load_flight, &test, &value, nullptr, after(second))
         : keel_singleflight_do_wait(&test.flight, 7, load_flight, &test, &value, &shared, nullptr, after(second));
@@ -544,9 +550,11 @@ static void join_flight(void* arg) {
 static void test_singleflight_and_once_map() {
     auto* ws = keel_ws_sched_create(4, 0);
     check(ws, "create keyed-coalescing scheduler");
-    for (bool cached : {false, true}) {
+    for (int mode = 0; mode < 3; ++mode) {
         FlightTest test;
+        bool cached = mode == 1;
         test.map = cached ? keel_once_map_create() : nullptr;
+        test.legacy_follower = mode == 2;
         check(!cached || test.map, "create OnceMap");
         keel_singleflight_init(&test.flight);
         keel_completion_init(&test.started);
@@ -556,8 +564,24 @@ static void test_singleflight_and_once_map() {
         leader.join();
         check(keel_ws_sched_wait_idle(ws, after(5 * second)), "flight follower drains");
         check(test.calls == 1, "same key executes once while callers overlap");
+        if (test.legacy_follower) {
+            bool shared = false;
+            check(keel_singleflight_do(&test.flight, 7, load_flight, &test, &shared) == 700 &&
+                  shared && test.calls == 1, "legacy lookup retains shared result");
+        }
         run_flight(test, false);
         check(test.calls == (cached ? 1 : 2), "OnceMap retains results and SingleFlight reexecutes");
+        if (cached) {
+            keel_cancel_state_t token;
+            keel_cancel_init(&token, nullptr, 0);
+            keel_cancel_trigger(&token);
+            int64_t value = -1;
+            check(keel_once_map_get_wait(test.map, 8, load_flight, &test, &value, &token, 0) ==
+                  KEEL_SYNC_WAIT_CANCELED && value == -1 && test.calls == 1,
+                  "canceled OnceMap lookup leaves the key uninitialized");
+            check(keel_once_map_get_wait(test.map, 8, load_flight, &test, &value, nullptr, 0) ==
+                  KEEL_WAIT_OK && value == 800 && test.calls == 2, "lookup can initialize canceled key");
+        }
         keel_once_map_destroy(test.map);
     }
     keel_ws_sched_destroy(ws);

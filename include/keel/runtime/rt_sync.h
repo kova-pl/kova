@@ -238,6 +238,7 @@ keel_wait_status_t keel_singleflight_do_wait(keel_singleflight_t* sf, int64_t ke
 
 typedef struct keel_once_map keel_once_map_t;
 keel_once_map_t* keel_once_map_create(void);
+/* Requires all lookups to have returned. */
 void keel_once_map_destroy(keel_once_map_t* map);
 keel_wait_status_t keel_once_map_get_wait(keel_once_map_t* map, int64_t key, keel_sf_loader_fn loader,
                                         void* ctx, int64_t* out, keel_cancel_state_t* cancel,
