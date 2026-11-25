@@ -184,6 +184,19 @@ fn parse_typed_operand(st: i64, list: i64, expected: i64) {
     add_operand(list, value, prelude, get_last_ty(st))
 }
 
+fn coerce_operand(st: i64, list: i64, index: i64, pos: i64, expected: i64, name: String) {
+    let values: i64 = ivec_get(list, 0)
+    let types: i64 = ivec_get(list, 2)
+    set_last_ty(st, ivec_get(types, index))
+    let site: String = "argument " ++ i64_text(index + 1) ++ " of `" ++ name ++ "`"
+    let original: String = svec_get(values, index)
+    let value: String = coerce_value(st, pos, expected, original, site)
+    if !str_eq(value, original) {
+        svec_set(values, index, value)
+        ivec_set(types, index, get_last_ty(st))
+    }
+}
+
 fn operand_index(order: i64, first: i64) -> i64 {
     if first >= 0 {
         if order == 0 {
@@ -458,7 +471,7 @@ fn parse_specialized_call(st: i64, pos: i64, name: String, template: i64, explic
         let mut i: i64 = argc - ivec_len(positions)
         while i < arity && i < argc {
             let arg_pos: i64 = ivec_get(positions, i - (argc - ivec_len(positions)))
-            let _ok: bool = require_type(st, arg_pos, ivec_get(params, i), ivec_get(types, i), "argument " ++ i64_text(i + 1) ++ " of `" ++ name ++ "`")
+            coerce_operand(st, operands, i, arg_pos, ivec_get(params, i), name)
             i += 1
         }
         args = emit_arguments(st, operands)
@@ -506,6 +519,9 @@ fn parse_method_call(st: i64, owner: i64, receiver: String, instance: bool) -> S
         set_last_ty(st, -1)
         return "(void)"
     }
+    if aggregate_kind(st, owner) == 8 {
+        return parse_dyn_call(st, pos, owner, receiver, name, explicit)
+    }
     let kind: i64 = aggregate_kind(st, owner)
     let mut target: String = name
     let mut id: i64 = -1
@@ -550,6 +566,24 @@ fn parse_method_call(st: i64, owner: i64, receiver: String, instance: bool) -> S
     return "(call " ++ target ++ args ++ ")"
 }
 
+fn parse_dyn_call(st: i64, pos: i64, dyn_ty: i64, receiver: String, name: String, explicit: i64) -> String {
+    let trait_ty: i64 = type_component(st, dyn_ty, 0)
+    let index: i64 = lookup_member(st, trait_ty, name)
+    let operands: i64 = operand_list()
+    add_operand(operands, receiver, "", dyn_ty)
+    if index < 0 || explicit != 0 {
+        report_error_at(st, pos, "E0223", "no matching method `" ++ name ++ "` on " ++ type_name(st, dyn_ty))
+        let _args: String = parse_arguments(st, pos, name, 0, operands)
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let signature: i64 = ivec_get(member_types(st, trait_ty), index)
+    let args: String = parse_arguments(st, pos, name, ivec_get(signature, 0), operands)
+    let ret: i64 = ivec_get(signature, 6)
+    set_last_ty(st, ret)
+    return "(dyn_call " ++ aggregate_name(st, trait_ty) ++ " " ++ i64_text(index) ++ " " ++ ty_to_kir(st, ret) ++ args ++ ")"
+}
+
 fn parse_arguments(st: i64, pos: i64, name: String, params: i64, operands: i64) -> String {
     let arity: i64 = ivec_len(params)
     let mut argc: i64 = svec_len(ivec_get(operands, 0))
@@ -561,7 +595,7 @@ fn parse_arguments(st: i64, pos: i64, name: String, params: i64, operands: i64) 
         }
         parse_typed_operand(st, operands, expected)
         if expected >= 0 {
-            let _ok: bool = require_type(st, arg_pos, expected, get_last_ty(st), "argument " ++ i64_text(argc + 1) ++ " of `" ++ name ++ "`")
+            coerce_operand(st, operands, argc, arg_pos, expected, name)
         }
         argc += 1
         if !consume_kind(st, 44) {
@@ -1700,7 +1734,7 @@ fn read_signature(st: i64, external: bool, owner: i64) -> i64 {
     let mut ret_ty: i64 = 3
     let mut return_pos: i64 = -1
     let arrow: bool = consume_kind(st, 10)
-    if arrow || (peek_kind(st) == 1 && token_line(st, cur_pos(st)) == token_line(st, close)) {
+    if arrow || (peek_kind(st) == 1 && token_line(st, cur_pos(st)) == token_line(st, close) && !at_kw(st, "fn") && !at_kw(st, "pub")) {
         return_pos = cur_pos(st)
         ret_ty = parse_type(st)
     }
@@ -1785,6 +1819,7 @@ fn specialize_function(st: i64, pos: i64, name: String, template: i64, args: i64
     if existing >= 0 {
         return existing
     }
+    record_trait_bounds(st, pos, parameters, args)
     let depth: i64 = ivec_get(st, 32)
     if depth == 128 {
         report_error_at(st, pos, "E0202", "function specialization is recursively expanding")
@@ -1806,16 +1841,145 @@ fn specialize_function(st: i64, pos: i64, name: String, template: i64, args: i64
     return register_signature(st, ivec_get(template, 0), mangled, signature, parameters, args, depth + 1)
 }
 
+fn collect_trait(st: i64) -> bool {
+    let pos: i64 = cur_pos(st)
+    let name: String = peek_text(st)
+    if !expect_kind(st, 1, "a trait name") || !expect_kind(st, 123, "`{` before trait methods") {
+        return false
+    }
+    let trait_ty: i64 = lookup_trait(st, name)
+    let dyn_ty: i64 = unary_type(st, pos, 8, trait_ty)
+    let line: i64 = buf_new()
+    buf_push_str(line, "TRAIT " ++ name ++ " [")
+    while peek_kind(st) != 125 && peek_kind(st) != 0 {
+        if !consume_kind(st, 59) {
+            let _pub: bool = consume_kw(st, "pub")
+            if !consume_kw(st, "fn") {
+                report_error_at(st, cur_pos(st), "E0101", "expected a trait method declaration")
+                return false
+            }
+            let method_pos: i64 = cur_pos(st)
+            let method: String = peek_text(st)
+            if !expect_kind(st, 1, "a method name") {
+                return false
+            }
+            let signature: i64 = read_signature(st, true, dyn_ty)
+            if signature == 0 {
+                return false
+            }
+            if ivec_get(signature, 3) == 0 || lookup_member(st, trait_ty, method) >= 0 {
+                report_error_at(st, method_pos, "E0202", "trait method must have a unique name and a self receiver")
+                return false
+            }
+            let _name: i64 = svec_push(member_names(st, trait_ty), method)
+            let _signature: i64 = ivec_push(member_types(st, trait_ty), signature)
+            buf_push_str(line, " " ++ method ++ "(")
+            let params: i64 = ivec_get(signature, 0)
+            let mut i: i64 = 1
+            while i < ivec_len(params) {
+                if i > 1 {
+                    buf_push_byte(line, 44)
+                }
+                buf_push_str(line, ty_to_kir(st, ivec_get(params, i)))
+                i += 1
+            }
+            buf_push_str(line, ")->" ++ ty_to_kir(st, ivec_get(signature, 6)))
+        }
+    }
+    buf_push_str(line, " ]")
+    save_aggregate_declaration(st, trait_ty, buf_as_str(line))
+    return expect_kind(st, 125, "`}` after trait methods")
+}
+
+fn matches_trait_method(st: i64, id: i64, signature: i64, owner: i64) -> bool {
+    let required: i64 = ivec_get(signature, 0)
+    let actual: i64 = fn_param_types(st, id)
+    if !has_receiver(st, id) || ivec_len(actual) != ivec_len(required) || ivec_get(actual, 0) != owner || fn_ret(st, id) != ivec_get(signature, 6) {
+        return false
+    }
+    let mut i: i64 = 1
+    while i < ivec_len(actual) {
+        if ivec_get(actual, i) != ivec_get(required, i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn emit_vtable(st: i64, entry: i64) {
+    let pos: i64 = ivec_get(entry, 0)
+    let trait_ty: i64 = ivec_get(entry, 1)
+    let owner: i64 = ivec_get(entry, 2)
+    let implemented: i64 = ivec_get(entry, 3)
+    let trait_name: String = aggregate_name(st, trait_ty)
+    let owner_name: String = aggregate_name(st, owner)
+    let out: i64 = buf_new()
+    buf_push_str(out, "VTABLE $vtable." ++ trait_name ++ "." ++ owner_name ++ " " ++ trait_name ++ " " ++ owner_name ++ " [")
+    let methods: i64 = member_names(st, trait_ty)
+    let mut slot: i64 = 0
+    while slot < svec_len(methods) {
+        let method: String = svec_get(methods, slot)
+        let mut index: i64 = 0
+        while index < svec_len(implemented) && !str_eq(svec_get(implemented, index), method) {
+            index += 1
+        }
+        let target: String = method_name(st, owner, method)
+        let id: i64 = lookup_fn(st, target)
+        if index == svec_len(implemented) {
+            report_error_at(st, pos, "E0210", "implementation of `" ++ trait_name ++ "` is missing method `" ++ method ++ "`")
+        } else if id < 0 || !matches_trait_method(st, id, ivec_get(member_types(st, trait_ty), slot), owner) {
+            report_error_at(st, pos, "E0210", "signature of method `" ++ method ++ "` does not match trait `" ++ trait_name ++ "`")
+        }
+        buf_push_str(out, " " ++ target)
+        slot += 1
+    }
+    emit_line(st, buf_as_str(out) ++ " ]")
+}
+
+fn emit_trait_vtables(st: i64) {
+    let implementations: i64 = ivec_get(st, 34)
+    let mut i: i64 = 0
+    while i < ivec_len(implementations) {
+        emit_vtable(st, ivec_get(implementations, i))
+        i += 1
+    }
+}
+
 fn collect_impl(st: i64) -> bool {
     if peek_kind(st) == 91 {
         return collect_generic_impl(st)
     }
     let pos: i64 = cur_pos(st)
+    let mut trait_ty: i64 = -1
+    if peek_kind(st) == 1 && str_eq(token_text(st, pos + 1), "for") {
+        trait_ty = lookup_trait(st, peek_text(st))
+        if trait_ty < 0 {
+            report_error_at(st, pos, "E0202", "unknown trait `" ++ peek_text(st) ++ "`")
+            return false
+        }
+        advance(st)
+        advance(st)
+    }
     let owner: i64 = parse_type(st)
     let kind: i64 = aggregate_kind(st, owner)
-    if kind < 1 || kind > 3 {
+    if kind < 1 || kind > 3 || (trait_ty >= 0 && kind == 3) {
         report_error_at(st, pos, "E0202", "impl requires an aggregate type")
         return false
+    }
+    let mut methods: i64 = 0
+    if trait_ty >= 0 {
+        if lookup_trait_impl(st, trait_ty, owner) != 0 {
+            report_error_at(st, pos, "E0218", "duplicate trait implementation")
+            return false
+        }
+        methods = svec_new()
+        let entry: i64 = ivec_new()
+        let _pos: i64 = ivec_push(entry, pos)
+        let _trait: i64 = ivec_push(entry, trait_ty)
+        let _owner: i64 = ivec_push(entry, owner)
+        let _methods: i64 = ivec_push(entry, methods)
+        let _entry: i64 = ivec_push(ivec_get(st, 34), entry)
     }
     if !expect_kind(st, 123, "`{` before impl methods") {
         return false
@@ -1827,8 +1991,12 @@ fn collect_impl(st: i64) -> bool {
                 report_error_at(st, cur_pos(st), "E0101", "expected a method declaration")
                 return false
             }
+            let method: String = peek_text(st)
             if !collect_signature(st, false, owner) {
                 return false
+            }
+            if methods != 0 {
+                let _method: i64 = svec_push(methods, method)
             }
         }
     }
@@ -1916,6 +2084,9 @@ fn collect_declaration(st: i64, tests: i64) -> bool {
     }
     if consume_kw(st, "enum") {
         return parse_aggregate_decl(st)
+    }
+    if consume_kw(st, "trait") {
+        return collect_trait(st)
     }
     if consume_kw(st, "impl") {
         return collect_impl(st)

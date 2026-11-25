@@ -14,7 +14,8 @@ import runtime_abi
 // st[26]=active type parameter tokens, st[27]=active type arguments,
 // st[28]=aggregate specialization depth, st[29:31]=function template names and entries,
 // st[31]=function emission queue, st[32]=function specialization depth,
-// st[33]=whether the latest statement or block exits its enclosing block
+// st[33]=whether the latest statement or block exits its enclosing block,
+// st[34]=trait implementations, st[35]=pending generic trait bounds
 
 fn st_new() -> i64 {
     let st: i64 = ivec_new()
@@ -52,6 +53,8 @@ fn st_new() -> i64 {
     let _31: i64 = ivec_push(st, ivec_new())
     let _32: i64 = ivec_push(st, 0)
     let _33: i64 = ivec_push(st, 0)
+    let _34: i64 = ivec_push(st, ivec_new())
+    let _35: i64 = ivec_push(st, ivec_new())
     return st
 }
 
@@ -255,6 +258,9 @@ fn ty_to_kir(st: i64, ty: i64) -> String {
     if kind == 6 {
         return "(errunion:" ++ kir_error_members(st, ty) ++ ")"
     }
+    if kind == 8 {
+        return "dyn:" ++ aggregate_name(st, type_component(st, ty, 0))
+    }
     if kind == 1 || kind == 2 {
         return "struct:" ++ aggregate_name(st, ty)
     }
@@ -397,6 +403,8 @@ fn reg_var(st: i64, pos: i64, ty: i64, is_mut: i64) -> String {
 // KIR name and declaration, and concrete type arguments.
 // Enum member types are vectors of payload types. Structural types store
 // their component types in the same slot (4=Option, 5=Result, 6=error union).
+// Traits (7) store signatures in the member slot, and dyn types (8)
+// store the trait ID as their component.
 fn aggregate_table(st: i64) -> i64 {
     return ivec_get(st, 17)
 }
@@ -484,6 +492,39 @@ fn intern_type(st: i64, pos: i64, kind: i64, types: i64) -> i64 {
     return ty
 }
 
+fn unary_type(st: i64, pos: i64, kind: i64, inner: i64) -> i64 {
+    if inner < 0 {
+        return -1
+    }
+    let types: i64 = ivec_new()
+    let _inner: i64 = ivec_push(types, inner)
+    return intern_type(st, pos, kind, types)
+}
+
+fn lookup_trait(st: i64, name: String) -> i64 {
+    let mut ty: i64 = 6
+    while ty < ivec_len(aggregate_table(st)) + 6 {
+        if aggregate_kind(st, ty) == 7 && str_eq(aggregate_name(st, ty), name) {
+            return ty
+        }
+        ty += 1
+    }
+    return -1
+}
+
+fn lookup_trait_impl(st: i64, trait_ty: i64, owner: i64) -> i64 {
+    let implementations: i64 = ivec_get(st, 34)
+    let mut i: i64 = 0
+    while i < ivec_len(implementations) {
+        let entry: i64 = ivec_get(implementations, i)
+        if ivec_get(entry, 1) == trait_ty && ivec_get(entry, 2) == owner {
+            return entry
+        }
+        i += 1
+    }
+    return 0
+}
+
 fn option_type(st: i64, pos: i64, payload: i64) -> i64 {
     if payload == 0 {
         return 5
@@ -551,6 +592,13 @@ fn assignable(st: i64, expected: i64, actual: i64) -> bool {
 
 fn coerce_value(st: i64, pos: i64, expected: i64, value: String, site: String) -> String {
     let actual: i64 = get_last_ty(st)
+    if aggregate_kind(st, expected) == 8 && expected != actual {
+        let trait_ty: i64 = type_component(st, expected, 0)
+        if lookup_trait_impl(st, trait_ty, actual) != 0 {
+            set_last_ty(st, expected)
+            return "(make_dyn " ++ aggregate_name(st, trait_ty) ++ " " ++ aggregate_name(st, actual) ++ " " ++ value ++ ")"
+        }
+    }
     let member: i64 = error_member_index(st, expected, actual)
     if member >= 0 {
         set_last_ty(st, expected)
