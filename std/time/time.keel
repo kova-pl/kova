@@ -1,0 +1,278 @@
+//! Monotonic instants, exact durations, and Gregorian UTC timestamps.
+
+package std.time
+
+import std.fmt
+import std.json
+
+extern "c" fn keel_monotonic_now_ns() -> u64
+
+// An instant can only be obtained from the monotonic clock or arithmetic on
+// another instant. Its origin is unrelated to the Unix epoch.
+pub struct Instant {
+    ticks: u64,
+}
+
+impl Instant {
+    pub fn now() -> Instant {
+        return Instant { ticks: unsafe { keel_monotonic_now_ns() } }
+    }
+
+    // A future instant has zero elapsed nanoseconds.
+    pub fn elapsed_ns(self) -> u64 {
+        let now = Instant.now()
+        return if now.ticks >= self.ticks { now.ticks - self.ticks } else { 0 }
+    }
+
+    pub fn checked_add_ns(self, nanos: u64) -> Option[Instant] {
+        if nanos > ~self.ticks {
+            return None
+        }
+        return Some(Instant { ticks: self.ticks + nanos })
+    }
+
+    pub fn checked_sub_ns(self, nanos: u64) -> Option[Instant] {
+        if nanos > self.ticks {
+            return None
+        }
+        return Some(Instant { ticks: self.ticks - nanos })
+    }
+}
+
+// Durations store signed nanoseconds. Unit constructors trap on overflow.
+// Conversion to coarser units truncates toward zero.
+pub struct Duration {
+    nanos: i64,
+}
+
+impl Duration {
+    pub fn from_ns(nanos: i64) -> Duration {
+        return Duration { nanos: nanos }
+    }
+
+    pub fn from_ms(millis: i64) -> Duration {
+        return Duration.from_ns(millis * 1000000)
+    }
+
+    pub fn from_secs(seconds: i64) -> Duration {
+        return Duration.from_ns(seconds * 1000000000)
+    }
+
+    pub fn as_ns(self) -> i64 {
+        return self.nanos
+    }
+
+    pub fn as_ms(self) -> i64 {
+        return self.nanos / 1000000
+    }
+
+    pub fn as_secs(self) -> i64 {
+        return self.nanos / 1000000000
+    }
+}
+
+pub enum TimeErr {
+    InvalidSyntax,
+    InvalidDate,
+    InvalidTime,
+    InvalidOffset,
+}
+
+// Fields are the civil time at the recorded UTC offset.
+pub struct UtcDateTime {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub offset_minutes: i64,
+    fraction: String,
+    unknown_offset: bool,
+}
+
+fn time_byte(s: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(s, index) }
+}
+
+fn read_digits(s: String, start: i64, count: i64) -> i64 {
+    let mut value = 0
+    let mut i = start
+    while i < start + count {
+        let ch = time_byte(s, i)
+        if ch < 48 || ch > 57 {
+            return -1
+        }
+        value = value * 10 + ch - 48
+        i += 1
+    }
+    return value
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    return match month {
+        2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 },
+        4 => 30,
+        6 => 30,
+        9 => 30,
+        11 => 30,
+        _ => 31,
+    }
+}
+
+// Parse the RFC 3339 civil timestamp with seconds in 00..59. Fractional
+// digits and the unknown local offset (-00:00) survive formatting.
+pub fn parse_rfc3339(s: String) -> Result[UtcDateTime, TimeErr] {
+    let len = unsafe { keel_str_byte_len(s) }
+    let separator = time_byte(s, 10)
+    if len < 20 || time_byte(s, 4) != 45 || time_byte(s, 7) != 45 ||
+        (separator != 84 && separator != 116) || time_byte(s, 13) != 58 || time_byte(s, 16) != 58 {
+        return Err(TimeErr.InvalidSyntax)
+    }
+
+    let year = read_digits(s, 0, 4)
+    let month = read_digits(s, 5, 2)
+    let day = read_digits(s, 8, 2)
+    if year < 0 || month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) {
+        return Err(TimeErr.InvalidDate)
+    }
+
+    let hour = read_digits(s, 11, 2)
+    let minute = read_digits(s, 14, 2)
+    let second = read_digits(s, 17, 2)
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 {
+        return Err(TimeErr.InvalidTime)
+    }
+
+    let mut zone = 19
+    let mut fraction = ""
+    if time_byte(s, zone) == 46 {
+        zone += 1
+        while zone < len {
+            let ch = time_byte(s, zone)
+            if ch < 48 || ch > 57 {
+                break
+            }
+            zone += 1
+        }
+        if zone == 20 {
+            return Err(TimeErr.InvalidSyntax)
+        }
+        fraction = unsafe { keel_str_slice_cstr(s, 19, zone) }
+    }
+
+    let suffix = time_byte(s, zone)
+    let mut offset = 0
+    if suffix == 90 || suffix == 122 {
+        if zone + 1 != len {
+            return Err(TimeErr.InvalidOffset)
+        }
+    } else {
+        if (suffix != 43 && suffix != 45) || len - zone != 6 || time_byte(s, zone + 3) != 58 {
+            return Err(TimeErr.InvalidOffset)
+        }
+        let offset_hour = read_digits(s, zone + 1, 2)
+        let offset_minute = read_digits(s, zone + 4, 2)
+        if offset_hour < 0 || offset_hour > 23 || offset_minute < 0 || offset_minute > 59 {
+            return Err(TimeErr.InvalidOffset)
+        }
+        offset = offset_hour * 60 + offset_minute
+        if suffix == 45 {
+            offset = -offset
+        }
+    }
+
+    return Ok(UtcDateTime {
+        year: year, month: month, day: day,
+        hour: hour, minute: minute, second: second, offset_minutes: offset,
+        fraction: fraction, unknown_offset: suffix == 45 && offset == 0,
+    })
+}
+
+fn pad_time_number(value: i64, digits: i64) -> String {
+    let mut text = fmt_i64(value)
+    let mut len = unsafe { keel_str_byte_len(text) }
+    while len < digits {
+        text = "0" ++ text
+        len += 1
+    }
+    return text
+}
+
+fn floor_div(value: i64, divisor: i64) -> i64 {
+    let quotient = value / divisor
+    return if value % divisor < 0 { quotient - 1 } else { quotient }
+}
+
+// Howard Hinnant's days_from_civil and civil_from_days. Shift March
+// to the start of the computational year so leap day ends the year.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let adjusted_year = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(adjusted_year, 400)
+    let year_of_era = adjusted_year - era * 400
+    let march_month = if month > 2 { month - 3 } else { month + 9 }
+    let day_of_year = (153 * march_month + 2) / 5 + day - 1
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    return era * 146097 + day_of_era - 719468
+}
+
+impl UtcDateTime {
+    // Years outside 0000..9999, available through from_unix_secs, use an
+    // expanded signed year because RFC 3339 has no spelling for them.
+    pub fn format_rfc3339(self) -> String {
+        let year = if self.year < 0 {
+            "-" ++ pad_time_number(-self.year, 4)
+        } else if self.year > 9999 {
+            "+" ++ fmt_i64(self.year)
+        } else {
+            pad_time_number(self.year, 4)
+        }
+        let date = year ++ "-" ++ pad_time_number(self.month, 2) ++ "-" ++ pad_time_number(self.day, 2)
+        let time = pad_time_number(self.hour, 2) ++ ":" ++ pad_time_number(self.minute, 2) ++ ":" ++
+            pad_time_number(self.second, 2) ++ self.fraction
+        if self.offset_minutes == 0 {
+            return date ++ "T" ++ time ++ (if self.unknown_offset { "-00:00" } else { "Z" })
+        }
+        let sign = if self.offset_minutes < 0 { "-" } else { "+" }
+        let absolute = if self.offset_minutes < 0 { -self.offset_minutes } else { self.offset_minutes }
+        return date ++ "T" ++ time ++ sign ++ pad_time_number(absolute / 60, 2) ++ ":" ++
+            pad_time_number(absolute % 60, 2)
+    }
+
+    // Fractional timestamps round down to the containing Unix second.
+    pub fn to_unix_secs(self) -> i64 {
+        let local_seconds = self.hour * 3600 + self.minute * 60 + self.second - self.offset_minutes * 60
+        let day_carry = floor_div(local_seconds, 86400)
+        let days = days_from_civil(self.year, self.month, self.day) + day_carry
+        let secs = local_seconds - day_carry * 86400
+        if days < 0 {
+            // Preserve the partial day at the low end of the i64 range.
+            return (days + 1) * 86400 + (secs - 86400)
+        }
+        return days * 86400 + secs
+    }
+
+    pub fn from_unix_secs(secs: i64) -> UtcDateTime {
+        let days = floor_div(secs, 86400)
+        let remainder = secs % 86400
+        let day_secs = if remainder < 0 { remainder + 86400 } else { remainder }
+        let shifted = days + 719468
+        let era = floor_div(shifted, 146097)
+        let day_of_era = shifted - era * 146097
+        let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+        let march_month = (5 * day_of_year + 2) / 153
+        let month = if march_month < 10 { march_month + 3 } else { march_month - 9 }
+        let day = day_of_year - (153 * march_month + 2) / 5 + 1
+        let year = era * 400 + year_of_era + (if month <= 2 { 1 } else { 0 })
+        return UtcDateTime {
+            year: year, month: month, day: day,
+            hour: day_secs / 3600, minute: day_secs / 60 % 60, second: day_secs % 60,
+            offset_minutes: 0, fraction: "", unknown_offset: false,
+        }
+    }
+}
+
+pub fn from_unix_secs(secs: i64) -> UtcDateTime {
+    return UtcDateTime.from_unix_secs(secs)
+}
