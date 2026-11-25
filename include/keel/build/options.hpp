@@ -10,8 +10,6 @@
 
 namespace keel::build {
 
-using OptionValue = std::variant<bool, int64_t, std::string>;
-
 struct BuildOptionDef {
     std::string name;
     std::string description;

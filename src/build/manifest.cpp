@@ -7,8 +7,11 @@
 #include "keel/common/diag.hpp"
 #include "keel/common/source.hpp"
 #include "keel/frontend/lexer.hpp"
+#include "keel/frontend/literals.hpp"
 
-#include <cstdlib>
+#include <charconv>
+#include <limits>
+#include <locale>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -28,128 +31,356 @@ uint32_t fnv1a_32(std::string_view sv) noexcept {
     return h;
 }
 
-std::string unquote(std::string_view sv) {
-    if (sv.size() >= 2 && sv.front() == '"' && sv.back() == '"') {
-        return std::string(sv.substr(1, sv.size() - 2));
-    }
-    return std::string(sv);
+bool ascii_letter(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
 
-bool is_valid_capability(const std::string& cap) {
-    static const std::unordered_set<std::string> kValid = {
-        "net", "fs", "env", "proc", "ffi", "unsafe"
-    };
-    return kValid.contains(cap);
+bool ascii_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+bool valid_version(std::string_view text) {
+    for (int part = 0; part < 3; ++part) {
+        const size_t dot = text.find('.');
+        const auto component = text.substr(0, dot);
+        if (component.empty() || (component.size() > 1 && component.front() == '0')) return false;
+        uint32_t value = 0;
+        const auto [end, ec] = std::from_chars(component.data(), component.data() + component.size(), value);
+        if (ec != std::errc{} || end != component.data() + component.size()) return false;
+        if (part == 2) return dot == std::string_view::npos;
+        if (dot == std::string_view::npos) return false;
+        text.remove_prefix(dot + 1);
+    }
+    return false;
+}
+
+bool valid_relative_path(std::string_view text, bool allow_parent = false, bool allow_glob = false) {
+    if (text.empty() || text.front() == '/' || text.back() == '/' ||
+        text.find_first_of("\\:") != std::string_view::npos) return false;
+    if (std::ranges::any_of(text, [](unsigned char c) { return c < 32 || c == 127; })) return false;
+    for (const auto& part : std::filesystem::path(text)) {
+        const auto component = part.generic_string();
+        if ((!allow_parent && part == "..") ||
+            (component.find('*') != std::string::npos && (!allow_glob || component != "*"))) return false;
+    }
+    return true;
+}
+
+// Keep this parser confined to data literals. No AST lowering or evaluation is involved.
+class DataReader {
+public:
+    DataReader(std::string filename, const std::string& content, std::string& error)
+        : src_(std::move(filename), content), err_(error) {
+        err_.clear();
+        DiagEngine diag;
+        toks_ = Lexer(src_, diag).tokenize();
+        if (diag.has_errors()) fail("invalid token");
+    }
+
+    TokenKind kind() const { return toks_[pos_].kind; }
+    std::string_view text() const { return src_.slice(toks_[pos_].span()); }
+
+    bool take(TokenKind kind) {
+        if (this->kind() != kind) return false;
+        ++pos_;
+        skip_trivia();
+        return true;
+    }
+
+    bool word(std::string_view value) {
+        if (text() != value) return false;
+        ++pos_;
+        skip_trivia();
+        return true;
+    }
+
+    bool expect(TokenKind kind) {
+        return take(kind) || fail("expected " + std::string(token_kind_name(kind)));
+    }
+
+    bool fail(std::string message) {
+        if (err_.empty()) {
+            const auto lc = src_.line_col(toks_[pos_].offset);
+            err_ = src_.path() + ":" + std::to_string(lc.line) + ":" + std::to_string(lc.col) +
+                   ": " + message;
+        }
+        return false;
+    }
+
+    bool string(std::string& value) {
+        const auto raw = text();
+        if (!take(TokenKind::StringLit)) return fail("expected string literal");
+        value = decode_string_literal(raw);
+        return true;
+    }
+
+    bool boolean(bool& value) {
+        if (take(TokenKind::KwTrue)) { value = true; return true; }
+        if (take(TokenKind::KwFalse)) { value = false; return true; }
+        return fail("expected boolean literal");
+    }
+
+    bool integer(uint64_t& value) {
+        const auto raw = text();
+        if (!take(TokenKind::IntLit)) return fail("expected integer literal");
+        const auto parsed = parse_integer_magnitude(raw);
+        if (parsed.error != std::errc{}) return fail("invalid or overflowing integer literal");
+        value = parsed.magnitude;
+        return true;
+    }
+
+    bool tag(std::string& value) {
+        if (!expect(TokenKind::Dot)) return false;
+        if (kind() != TokenKind::Ident && kind() != TokenKind::KwUnsafe) return fail("expected enum tag");
+        value = text();
+        return word(value);
+    }
+
+    template <typename ReadField>
+    bool object(ReadField read) {
+        take(TokenKind::Dot);
+        std::unordered_set<std::string> fields;
+        return sequence(TokenKind::LBrace, TokenKind::RBrace, [&] {
+            if (text().empty() || (!ascii_letter(text().front()) && text().front() != '_')) {
+                return fail("expected a field name");
+            }
+            std::string field(text());
+            word(field);
+            if (!fields.insert(field).second) return fail("duplicate field `" + field + "`");
+            return expect(TokenKind::Colon) && read(field);
+        });
+    }
+
+    template <typename ReadElement>
+    bool array(ReadElement read) {
+        return sequence(TokenKind::LBracket, TokenKind::RBracket, read);
+    }
+
+    template <typename Read>
+    bool document(Read read) {
+        skip_trivia();
+        return err_.empty() && read() && (kind() == TokenKind::Eof || fail("unexpected trailing data"));
+    }
+
+private:
+    void skip_trivia() {
+        while (kind() == TokenKind::DocComment || kind() == TokenKind::Newline ||
+               (kind() == TokenKind::Semi && toks_[pos_].is_synthetic_semi())) ++pos_;
+    }
+
+    template <typename Read>
+    bool sequence(TokenKind open, TokenKind close, Read read) {
+        if (!expect(open)) return false;
+        while (!take(close)) {
+            if (!read()) return false;
+            if (take(close)) return true;
+            if (!expect(TokenKind::Comma)) return false;
+        }
+        return true;
+    }
+
+    SourceFile src_;
+    std::string& err_;
+    std::vector<Token> toks_;
+    size_t pos_ = 0;
+};
+
+bool read_string_list(DataReader& reader, std::vector<std::string>& output,
+                      bool paths = false, bool glob = false) {
+    std::unordered_set<std::string> seen;
+    return reader.array([&] {
+        std::string value;
+        if (!reader.string(value)) return false;
+        if (value.empty() || (paths && !valid_relative_path(value, false, glob))) {
+            return reader.fail("invalid list entry `" + value + "`");
+        }
+        const auto key = paths ? std::filesystem::path(value).lexically_normal().generic_string() : value;
+        if (!seen.insert(key).second) return reader.fail("duplicate list entry `" + value + "`");
+        output.push_back(std::move(value));
+        return true;
+    });
+}
+
+bool read_version(DataReader& reader, std::string& output) {
+    return reader.string(output) && (valid_version(output) || reader.fail("expected version MAJOR.MINOR.PATCH"));
+}
+
+bool read_option_value(DataReader& reader, OptionValue& value) {
+    switch (reader.kind()) {
+        case TokenKind::KwTrue:
+        case TokenKind::KwFalse:
+            return reader.boolean(value.emplace<bool>());
+        case TokenKind::StringLit:
+            return reader.string(value.emplace<std::string>());
+        case TokenKind::Dot:
+            return reader.tag(value.emplace<EnumOptionValue>().tag);
+        default: {
+            const bool negative = reader.take(TokenKind::Minus);
+            uint64_t magnitude = 0;
+            if (!reader.integer(magnitude)) return false;
+            constexpr auto limit = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+            if (magnitude > limit + negative) return reader.fail("option integer exceeds i64 range");
+            value = negative && magnitude != 0
+                ? -static_cast<int64_t>(magnitude - 1) - 1 : static_cast<int64_t>(magnitude);
+            return true;
+        }
+    }
+}
+
+bool read_dependencies(DataReader& reader, std::map<std::string, ManifestDependency>& deps) {
+    return reader.object([&](const std::string& alias) {
+        ManifestDependency dep;
+        dep.package = alias;
+        if (!reader.object([&](const std::string& key) {
+            if (key == "package") return reader.string(dep.package);
+            if (key == "version") return read_version(reader, dep.version);
+            if (key == "fingerprint") {
+                return reader.integer(dep.fingerprint) &&
+                       (dep.fingerprint != 0 || reader.fail("empty dependency fingerprint"));
+            }
+            if (key == "path") return reader.string(dep.path) &&
+                (valid_relative_path(dep.path, true) || reader.fail("invalid dependency path"));
+            if (key == "url") return reader.string(dep.url) && (!dep.url.empty() || reader.fail("empty URL"));
+            if (key == "git") return reader.string(dep.git) && (!dep.git.empty() || reader.fail("empty Git URL"));
+            if (key == "rev") return reader.string(dep.rev) && (!dep.rev.empty() || reader.fail("empty Git revision"));
+            if (key == "hash") return reader.string(dep.hash) && (!dep.hash.empty() || reader.fail("empty hash"));
+            if (key == "lazy") return reader.boolean(dep.lazy);
+            if (key == "options") return reader.object([&](const std::string& option) {
+                return read_option_value(reader, dep.options[option]);
+            });
+            return reader.fail("unknown dependency field `" + key + "`");
+        })) return false;
+        if (!valid_package_name(alias) || !valid_package_name(dep.package) ||
+            (dep.fingerprint && !verify_fingerprint(dep.package, dep.fingerprint))) {
+            return reader.fail("invalid dependency identity for `" + alias + "`");
+        }
+        const int sources = !dep.path.empty() + !dep.url.empty() + !dep.git.empty();
+        if (sources > 1 || dep.git.empty() != dep.rev.empty() ||
+            (sources == 0 && dep.version.empty()) ||
+            ((!dep.url.empty() || !dep.git.empty()) && dep.hash.empty())) {
+            return reader.fail("invalid source for dependency `" + alias + "`");
+        }
+        deps.emplace(alias, std::move(dep));
+        return true;
+    });
 }
 
 }  // namespace
 
+bool valid_package_name(std::string_view name) noexcept {
+    return !name.empty() && name.size() <= 128 &&
+           (ascii_letter(name.front()) || name.front() == '_') &&
+           std::ranges::all_of(name, [](char c) { return ascii_letter(c) || ascii_digit(c) || c == '_'; }) &&
+           name != "_" && lookup_keyword(name) == TokenKind::Ident;
+}
+
+bool valid_capability(std::string_view cap) noexcept {
+    return cap == "net" || cap == "fs" || cap == "env" || cap == "proc" ||
+           cap == "ffi" || cap == "unsafe";
+}
+
 uint64_t generate_fingerprint(const std::string& pkg_name) {
-    std::random_device rd;
-    uint32_t rand_hi = rd();
-    if (rand_hi == 0) rand_hi = 0x9E3779B9u;
-    uint32_t checksum_lo = fnv1a_32(pkg_name);
-    return (static_cast<uint64_t>(rand_hi) << 32) | static_cast<uint64_t>(checksum_lo);
+    return generate_fingerprint(pkg_name, fnv1a_32("keel.package:" + pkg_name));
+}
+
+uint64_t generate_fingerprint(const std::string& pkg_name, uint32_t identity) {
+    if (identity == 0) identity = 0x9E3779B9u;
+    return (static_cast<uint64_t>(identity) << 32) | fnv1a_32(pkg_name);
 }
 
 bool verify_fingerprint(const std::string& pkg_name, uint64_t fp) noexcept {
-    if (fp == 0) return false;
-    return static_cast<uint32_t>(fp & 0xFFFF'FFFFULL) == fnv1a_32(pkg_name);
+    return (fp >> 32) != 0 && static_cast<uint32_t>(fp) == fnv1a_32(pkg_name);
 }
 
 std::string format_fingerprint_hex(uint64_t fp) {
     std::ostringstream ss;
+    ss.imbue(std::locale::classic());
     ss << "0x" << std::hex << std::setw(16) << std::setfill('0') << fp;
     return ss.str();
 }
 
 bool parse_keel_mod(const std::string& content, Manifest& out, std::string& err) {
-    SourceFile src("keel.mod", content);
-    DiagEngine diag;
-    Lexer lex(src, diag);
-    auto toks = lex.tokenize();
-    if (diag.has_errors()) {
-        err = "lexical error in keel.mod";
-        return false;
-    }
-
-    auto text = [&](size_t i) -> std::string_view { return src.slice(toks[i].span()); };
-    size_t i = 0;
-    while (i < toks.size() && toks[i].kind != TokenKind::Eof) {
-        if (toks[i].kind == TokenKind::Ident && i + 2 < toks.size() && toks[i + 1].kind == TokenKind::Colon) {
-            std::string key(text(i));
-            i += 2;
-            if (key == "name" && toks[i].kind == TokenKind::StringLit) {
-                out.name = unquote(text(i++));
-            } else if (key == "version" && toks[i].kind == TokenKind::StringLit) {
-                out.version = unquote(text(i++));
-            } else if (key == "keel" && toks[i].kind == TokenKind::StringLit) {
-                out.min_keel_version = unquote(text(i++));
-            } else if (key == "links_native" && toks[i].kind == TokenKind::StringLit) {
-                out.links_native = unquote(text(i++));
-            } else if (key == "fingerprint" && toks[i].kind == TokenKind::IntLit) {
-                std::string raw(text(i++));
-                out.fingerprint = std::strtoull(raw.c_str(), nullptr, 0);
-            } else if ((key == "paths" || key == "capabilities" || key == "dependencies") &&
-                       toks[i].kind == TokenKind::LBracket) {
-                ++i;
-                while (i < toks.size() && toks[i].kind != TokenKind::RBracket && toks[i].kind != TokenKind::Eof) {
-                    if (toks[i].kind == TokenKind::StringLit) {
-                        std::string v = unquote(text(i));
-                        if (key == "paths") out.paths.push_back(v);
-                        else if (key == "dependencies") out.dependencies.push_back(v);
-                    } else if (key == "capabilities" && toks[i].kind == TokenKind::Dot &&
-                               i + 1 < toks.size() && toks[i + 1].kind == TokenKind::Ident) {
-                        std::string cap(text(i + 1));
-                        if (!is_valid_capability(cap)) {
-                            err = "invalid capability `." + cap + "` in keel.mod";
-                            return false;
-                        }
-                        out.capabilities.push_back(cap);
-                        ++i;
-                    }
-                    ++i;
-                }
-                if (i < toks.size() && toks[i].kind == TokenKind::RBracket) ++i;
+    DataReader reader("keel.mod", content, err);
+    Manifest mod;
+    if (!reader.document([&] {
+        return reader.object([&](const std::string& key) {
+            if (key == "name") return reader.string(mod.name);
+            if (key == "version") return read_version(reader, mod.version);
+            if (key == "keel") return read_version(reader, mod.min_keel_version);
+            if (key == "links_native") {
+                if (reader.word("None")) return true;
+                if (reader.word("Some")) return reader.expect(TokenKind::LParen) &&
+                    reader.string(mod.links_native) && reader.expect(TokenKind::RParen);
+                return reader.string(mod.links_native);
             }
-            continue;
-        }
-        ++i;
+            if (key == "fingerprint") {
+                return reader.integer(mod.fingerprint) &&
+                       (mod.fingerprint != 0 || reader.fail("empty package fingerprint"));
+            }
+            if (key == "paths") return read_string_list(reader, mod.paths, true);
+            if (key == "dependencies") return read_string_list(reader, mod.dependencies);
+            if (key == "deps") return read_dependencies(reader, mod.deps);
+            if (key == "build_deps") return read_dependencies(reader, mod.build_deps);
+            if (key == "dev_deps") return read_dependencies(reader, mod.dev_deps);
+            if (key == "capabilities") {
+                std::unordered_set<std::string> seen;
+                return reader.array([&] {
+                    std::string cap;
+                    if (!reader.tag(cap)) return false;
+                    if (!valid_capability(cap) || !seen.insert(cap).second) {
+                        return reader.fail("invalid or duplicate capability `." + cap + "`");
+                    }
+                    mod.capabilities.push_back(std::move(cap));
+                    return true;
+                });
+            }
+            return reader.fail("unknown field `" + key + "`");
+        });
+    })) return false;
+    if (!valid_package_name(mod.name)) return reader.fail("missing or invalid package name");
+    if (mod.fingerprint && !verify_fingerprint(mod.name, mod.fingerprint)) {
+        return reader.fail("fingerprint checksum mismatch for package `" + mod.name + "`");
     }
-
-    if (out.name.empty()) {
-        err = "keel.mod missing required `name` field";
-        return false;
-    }
-    if (out.fingerprint != 0 && !verify_fingerprint(out.name, out.fingerprint)) {
-        err = "keel.mod fingerprint checksum mismatch for package `" + out.name + "`";
-        return false;
-    }
+    out = std::move(mod);
     return true;
 }
 
 bool parse_keel_work(const std::string& content, WorkspaceManifest& out, std::string& err) {
-    SourceFile src("keel.work", content);
-    DiagEngine diag;
-    Lexer lex(src, diag);
-    auto toks = lex.tokenize();
-    if (diag.has_errors()) {
-        err = "lexical error in keel.work";
-        return false;
-    }
-
-    auto text = [&](size_t i) -> std::string_view { return src.slice(toks[i].span()); };
-    for (size_t i = 0; i < toks.size(); ++i) {
-        if (toks[i].kind == TokenKind::Ident && text(i) == "members" &&
-            i + 2 < toks.size() && toks[i + 1].kind == TokenKind::Colon &&
-            toks[i + 2].kind == TokenKind::LBracket) {
-            i += 3;
-            while (i < toks.size() && toks[i].kind != TokenKind::RBracket && toks[i].kind != TokenKind::Eof) {
-                if (toks[i].kind == TokenKind::StringLit) out.members.push_back(unquote(text(i)));
-                ++i;
+    DataReader reader("keel.work", content, err);
+    WorkspaceManifest work;
+    bool has_members = false;
+    if (!reader.document([&] {
+        return reader.object([&](const std::string& key) {
+            if (key == "keel") return read_version(reader, work.min_keel_version);
+            if (key == "members") {
+                has_members = true;
+                return read_string_list(reader, work.members, true, true);
             }
-        }
-    }
+            if (key == "overrides" || key == "registries") {
+                auto& target = key == "overrides" ? work.overrides : work.registries;
+                return reader.object([&](const std::string& alias) {
+                    auto& value = target[alias];
+                    return reader.string(value) &&
+                        ((key == "overrides" ? valid_relative_path(value, true) :
+                          value.starts_with("sparse+https://") && value.ends_with('/')) ||
+                         reader.fail("invalid workspace " + key + " entry `" + alias + "`"));
+                });
+            }
+            if (key == "remote_cache") {
+                if (!reader.object([&](const std::string& property) {
+                    if (property == "url") return reader.string(work.remote_cache_url);
+                    if (property == "mode") return reader.tag(work.remote_cache_mode);
+                    return reader.fail("unknown remote cache field `" + property + "`");
+                })) return false;
+                return (work.remote_cache_url.starts_with("grpcs://") &&
+                        work.remote_cache_url.size() > 8 && !work.remote_cache_mode.empty()) ||
+                       reader.fail("remote cache requires a grpcs:// URL and a mode");
+            }
+            return reader.fail("unknown field `" + key + "`");
+        });
+    })) return false;
+    if (!has_members) return reader.fail("missing members array");
+    out = std::move(work);
     return true;
 }
 
@@ -157,16 +388,33 @@ bool init_package(const std::string& dir, const std::string& name,
                   const std::string& mode, std::string& err) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::create_directories(fs::path(dir) / "src", ec);
+    if (mode != "work" && (!valid_package_name(name) ||
+        (!mode.empty() && mode != "bin" && mode != "lib"))) {
+        err = "invalid package name or initialization mode";
+        return false;
+    }
+    const fs::path root(dir);
+    const auto occupied = [&](const fs::path& relative) {
+        const auto status = fs::symlink_status(root / relative, ec);
+        return fs::exists(status) || (ec && ec != std::errc::no_such_file_or_directory);
+    };
+    if (mode == "work" ? occupied("keel.work") :
+        occupied("keel.mod") || occupied(mode == "lib" ? "src/lib.keel" : "src/main.keel")) {
+        err = "package initialization would overwrite an existing file";
+        return false;
+    }
+    ec.clear();
+    fs::create_directories(root / (mode == "work" ? "" : "src"), ec);
     if (ec) { err = ec.message(); return false; }
 
     if (mode == "work") {
         std::ofstream wf(fs::path(dir) / "keel.work");
         wf << "{\n    members: [\n        \"packages/app\",\n    ],\n}\n";
+        if (!wf) { err = "cannot write keel.work"; return false; }
         return true;
     }
 
-    const uint64_t fp = generate_fingerprint(name);
+    const uint64_t fp = generate_fingerprint(name, std::random_device{}());
     {
         std::ofstream mf(fs::path(dir) / "keel.mod");
         mf << "{\n"
@@ -177,13 +425,16 @@ bool init_package(const std::string& dir, const std::string& name,
            << "    paths: [\"src\", \"keel.mod\"],\n"
            << "    capabilities: [],\n"
            << "}\n";
+        if (!mf) { err = "cannot write keel.mod"; return false; }
     }
     if (mode == "lib") {
         std::ofstream lf(fs::path(dir) / "src" / "lib.keel");
         lf << "package " << name << "\n\npub fn add(a: i64, b: i64) i64 {\n    return a + b\n}\n";
+        if (!lf) { err = "cannot write src/lib.keel"; return false; }
     } else {
         std::ofstream bf(fs::path(dir) / "src" / "main.keel");
         bf << "package " << name << "\n\npub fn main() i64 {\n    println(\"Hello from " << name << "!\")\n    return 0\n}\n";
+        if (!bf) { err = "cannot write src/main.keel"; return false; }
     }
     return true;
 }
@@ -192,20 +443,21 @@ DefaultStepDag synthesize_default_dag(const std::string& pkg_dir, const Manifest
     namespace fs = std::filesystem;
     DefaultStepDag dag;
     dag.package_name = mod.name;
-    if (fs::exists(fs::path(pkg_dir) / "src" / "main.keel")) {
+    if (fs::is_regular_file(fs::path(pkg_dir) / "src" / "main.keel")) {
         dag.entry_bin = (fs::path(pkg_dir) / "src" / "main.keel").string();
     }
-    if (fs::exists(fs::path(pkg_dir) / "src" / "lib.keel")) {
+    if (fs::is_regular_file(fs::path(pkg_dir) / "src" / "lib.keel")) {
         dag.entry_lib = (fs::path(pkg_dir) / "src" / "lib.keel").string();
     }
     fs::path tests_dir = fs::path(pkg_dir) / "tests";
-    if (fs::exists(tests_dir)) {
+    if (fs::is_directory(tests_dir)) {
         for (const auto& entry : fs::directory_iterator(tests_dir)) {
-            if (entry.path().filename().string().ends_with("_test.keel")) {
+            if (entry.is_regular_file() && entry.path().filename().string().ends_with("_test.keel")) {
                 dag.test_files.push_back(entry.path().string());
             }
         }
     }
+    std::ranges::sort(dag.test_files);
     return dag;
 }
 
