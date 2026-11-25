@@ -850,20 +850,42 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         return res_.types.make_option(target);
                     }
                     SemTypeId base_t = check_expr(fe->base);
-                    // 2. Built-in i64 overflow/wrapping/checked/saturating methods
-                    if (base_t == res_.types.i64_type() && e.args.size() == 1) {
-                        if (fe->field == "wrapping_add" || fe->field == "wrapping_sub" ||
-                            fe->field == "wrapping_mul" || fe->field == "saturating_add" ||
-                            fe->field == "saturating_sub") {
-                            (void)check_expr(e.args[0], res_.types.i64_type());
-                            record_call_target(id, "__i64_" + fe->field);
-                            return res_.types.i64_type();
+                    // 2. Built-in integer & float numeric methods (.wrapping_*, .saturating_*, .checked_*, .overflowing_*, .total_cmp, .to_str)
+                    if (res_.types.is_int(base_t)) {
+                        if (fe->field == "to_str" && e.args.empty()) {
+                            record_call_target(id, "__int_to_str");
+                            return res_.types.string_type();
                         }
-                        if (fe->field == "checked_add" || fe->field == "checked_sub" ||
-                            fe->field == "checked_mul") {
-                            (void)check_expr(e.args[0], res_.types.i64_type());
-                            record_call_target(id, "__i64_" + fe->field);
-                            return res_.types.make_option(res_.types.i64_type());
+                        if (e.args.size() == 1) {
+                            if (fe->field == "wrapping_add" || fe->field == "wrapping_sub" ||
+                                fe->field == "wrapping_mul" || fe->field == "saturating_add" ||
+                                fe->field == "saturating_sub" || fe->field == "saturating_mul") {
+                                (void)check_expr(e.args[0], base_t);
+                                record_call_target(id, "__i64_" + fe->field);
+                                return base_t;
+                            }
+                            if (fe->field == "checked_add" || fe->field == "checked_sub" ||
+                                fe->field == "checked_mul") {
+                                (void)check_expr(e.args[0], base_t);
+                                record_call_target(id, "__i64_" + fe->field);
+                                return res_.types.make_option(base_t);
+                            }
+                            if (fe->field == "overflowing_add" || fe->field == "overflowing_sub" ||
+                                fe->field == "overflowing_mul") {
+                                (void)check_expr(e.args[0], base_t);
+                                record_call_target(id, "__i64_" + fe->field);
+                                return base_t;
+                            }
+                        }
+                    } else if (res_.types.is_float(base_t)) {
+                        if (fe->field == "to_str" && e.args.empty()) {
+                            record_call_target(id, "__float_to_str");
+                            return res_.types.string_type();
+                        }
+                        if (fe->field == "total_cmp" && e.args.size() == 1) {
+                            (void)check_expr(e.args[0], base_t);
+                            record_call_target(id, "__f64_total_cmp");
+                            return res_.types.i64_type();
                         }
                     }
                     // 3. Enum payload constructor
@@ -1164,6 +1186,26 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         } else if (vp->variant == "Err" && res_.types.is_result(scr_t) && !vp->bindings.empty()) {
                             SemTypeId err = std::get<ResultTypeSem>(res_.types.get(scr_t).kind).err;
                             if (vp->bindings[0] != "_") res_.symbols.define_var(VarSymbol{vp->bindings[0], err, false, arm.span});
+                        } else if (vp->enum_name.empty() && res_.types.is_error_union(scr_t)) {
+                            const auto& eu = std::get<ErrorUnionTypeSem>(res_.types.get(scr_t).kind);
+                            std::vector<std::string> matched_enums;
+                            for (SemTypeId mid : eu.members) {
+                                if (mid < res_.types.size()) {
+                                    if (auto* en = std::get_if<EnumTypeSem>(&res_.types.get(mid).kind)) {
+                                        for (const auto& v : en->variants) {
+                                            if (v.name == vp->variant) {
+                                                matched_enums.push_back(en->name);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (matched_enums.size() > 1) {
+                                diag_.error("E0205", arm.span,
+                                            "ambiguous error variant `." + vp->variant + "` in error union; qualify explicitly (e.g. `" +
+                                                matched_enums[0] + "." + vp->variant + "`)");
+                            }
                         } else if (!vp->enum_name.empty() && scr_t < res_.types.size()) {
                             SemTypeId enum_tid = scr_t;
                             if (res_.types.is_error_union(scr_t)) {
