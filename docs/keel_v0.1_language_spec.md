@@ -171,9 +171,11 @@ fn on_checkout(mut sess: UserSession, stack_prof: Profile) void {
 
 为消除隐式受管引用、`=` 四向分流矩阵以及 `new` 目标自动领养带来的重构歧义，Keel v0.1 进一步收敛并批准以下三条核心内存与所有权不变量（修订并简化第 3.2–3.3 节早期草案；语法与注解映射见 [文法规范 §3.4 / §3.6](keel_v0.1_grammar.md) 与 [注解规范 §3.1](keel_v0.1_annotations_spec.md#31-%E5%86%85%E5%AD%98%E5%B8%83%E5%B1%80%E4%B8%8E%E7%94%9F%E5%91%BD%E5%91%A8%E6%9C%9F%E5%AE%89%E5%85%A8%E7%BB%84valueviewmgr_acceptsmgr_policy)）：
 
-1. **值类型与受管堆引用显式分离**：
-   * 所有 `struct` / `enum` **默认均为纯值（Pure MVS）**：无隐藏指针、无隐式共享可变别名、无运行期 `RefCell` 读写冲突 `trap`。
-   * 由 `new T { ... }` 分配的堆对象具有显式受管引用类型 **`ref T`**（8 字节受管句柄，附带 `MemManager` 代际守卫；`Option[ref T]` 享全零空位压缩；显式引用身份比较使用 `ref_eq(a, b)`）。此规则彻底消除四向隐式 `=` 赋值分流矩阵与栈/堆类型二义性。
+1. **值类型与受管堆引用显式分离（完全移除 `@value` 注解）**：
+   * 所有 `struct` / `enum` **默认均为纯值（Pure MVS）**：`let` 为深层不可变值，`let mut` 为无别名独占可变值；**方案 A 彻底移除 `@value` 注解**。
+   * 纯数据性质（`Copy`、`Send + Share`、无浮点时的结构 `Eq` / `Hash`）**完全从字段结构自动推导**，无需任何注解标记；包含任意 `@unique` 字段将自动传播不可复制（`@unique`）`move` 语义；包含 `ref T` 则显式标记为持有受管堆引用；`@view` 仅保留用于底层 `@no_alloc` 零拷贝栈视图。
+   * 由 `new T { ... }` 分配的堆对象具有显式受管引用类型 **`ref T`**（8 字节受管句柄，附带 `MemManager` 代际守卫；`Option[ref T]` 享全零空位压缩；显式引用身份比较使用 `ref_eq(a, b)`）。
+   * 至此，Keel 全部内存与所有权模型收敛为**四个正交概念**：`struct`/`enum`（纯值）、`ref T`（经 `new`/`new(mgr)` 创建的受管堆引用）、`@unique`（独占资源/守卫）与 `@view`（不可逃逸栈视图），彻底消除 `@value`、四向隐式 `=` 赋值分流矩阵与栈/堆类型二义性。
 2. **显式 `new` 放置（取消隐式自动领养）**：
    * `new T { ... }` **始终**在当前 `context.mem` 中分配，保证 100% 重构安全（将嵌套的 `new T { ... }` 提取为独立 `let x = new T { ... }` 绑定绝不会静默改变对象生命周期）。
    * 若需在特定目标管理器中分配，必须显式使用 `with (mem: target_mgr) { ... }` 或 `new(target_mgr) T { ... }`。

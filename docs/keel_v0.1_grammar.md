@@ -8,7 +8,7 @@
 
 2. **上下文无关解析（零符号表依赖）**：采用方括号泛型 `[T]`（含受限常量泛型 `[T, const N: usize]`）与预导入 `Result[T, E]` / `Option[T]`（摒弃 `E!T` 前缀语法与 C++ 尖括号泛型），Parse 阶段完全不依赖类型或符号表，所有 `.keel` 源文件可 100% 并行词法与语法分析。
 
-3. **统一 `@annotation` 前置位**：所有编译期修饰（`@value`、`@view`、`@borrow`、`@pure`、`@no_alloc`、`@may_suspend`、`@derive`、`@mgr_policy`、`@mgr_accepts`、`@context_value`、`@cfg`、`@preview`、`@must_use`、`@allow`、`@test`、`@doctest`、`@additive`、`@json`、`@orm`）均采用小写蛇形 `@name(...)` 语法且只附着在声明、字段、语句或类型头部，不污染关键字表。
+3. **统一 `@annotation` 前置位**：所有编译期修饰（`@unique`、`@view`、`@borrow`、`@pure`、`@no_alloc`、`@may_suspend`、`@derive`、`@mgr_policy`、`@mgr_accepts`、`@context_value`、`@cfg`、`@preview`、`@must_use`、`@allow`、`@test`、`@doctest`、`@additive`、`@json`、`@orm`；方案 A 下已移除 `@value`，见 [语言规范 §3.7](keel_v0.1_language_spec.md#37-%E6%96%B9%E6%A1%88-a-%E5%86%85%E5%AD%98%E4%B8%8E%E6%89%80%E6%9C%89%E6%9D%83%E6%94%B6%E6%95%9B%E4%BF%AE%E8%AE%A2v011-%E6%89%B9%E5%87%86%E5%9F%BA%E7%BA%BF)）均采用小写蛇形 `@name(...)` 语法且只附着在声明、字段、语句或类型头部，不污染关键字表。
 
 4. **声明与表达式严格分层**：顶层声明、语句与类型使用递归下降（LL(1)），表达式使用 Pratt Parsing（单遍绑定力表）。
 
@@ -26,7 +26,7 @@ true      false     void      dyn       own       as
 test      fuzz      bench
 ```
 
-说明：`value`、`view`、`borrow`、`pure`、`no_alloc`、`may_suspend`、`derive`、`cfg`、`preview`、`allow`、`must_use`、`deprecated`、`mgr_policy`、`mgr_accepts`、`context_value`、`additive` 等均为 `@annotation` 名称，**不占用保留关键字**。
+说明：`unique`、`view`、`borrow`、`pure`、`no_alloc`、`may_suspend`、`derive`、`cfg`、`preview`、`allow`、`must_use`、`deprecated`、`mgr_policy`、`mgr_accepts`、`context_value`、`additive` 等均为 `@annotation` 名称，**不占用保留关键字**（方案 A 已移除 `@value`）。
 
 ### 2.2 词法单元与自动换行终止（ASI）
 

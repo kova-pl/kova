@@ -85,9 +85,12 @@ AnnotArg       := ( Ident ':' )? ComptimeConstExpr
 
 ## 3. 系统语义与安全内建注解（Tier 0）工作机理深潜
 
-### 3.1 内存布局与生命周期安全组：`@value`、`@view`、`@mgr_accepts`、`@mgr_policy`
+### 3.1 内存布局与生命周期安全组：`@unique`、`@view`、`@mgr_accepts`、`@mgr_policy`（方案 A 已移除 `@value`）
 
-## 1. `@value`（传递性深层不可变值类型）
+## 1. `@value`（方案 A 已废除/移除）
+
+> [!NOTE]
+> **方案 A 修订（[主语言规范 §3.7](keel_v0.1_language_spec.md#37-%E6%96%B9%E6%A1%88-a-%E5%86%85%E5%AD%98%E4%B8%8E%E6%89%80%E6%9C%89%E6%9D%83%E6%94%B6%E6%95%9B%E4%BF%AE%E8%AE%A2v011-%E6%89%B9%E5%87%86%E5%9F%BA%E7%BA%BF)）**：Keel 已**彻底移除 `@value` 注解**。所有 `struct` / `enum` 默认即为纯值（`let` 为深层不可变值，`let mut` 为无别名独占可变值），`Copy`、`Send + Share` 与无浮点时的结构 `Eq`/`Hash` 均从字段结构自动推导；包含 `@unique` 字段自动传播独占 `move` 语义，包含 `ref T` 显式标记受管堆引用。以下早期 `@value` 规则仅作历史基线存档，不再用于新代码解析与检查：
 
 * **触发条件与静态检查算法**：附着于 `struct` 或 `enum`。阶段四检查器递归遍历其所有字段（含枚举变体载荷及已知泛型实参；若泛型参数 `T` 未受 `T: @value` 约束则报错），要求每个叶子类型必须属于 `{ 基础标量, String, Bytes, Frozen[V], 定长值数组 [N]V, 函数指针（无可变捕获）, 其他 @value 类型 }`。一旦发现普通可变受管引用、`[]mut T`、`[]T` 或内部可变原语（如 `Mutex`、原子量；注意标准库 8 字节纯值代际索引 `SlotMapHandle[T]` 属于普通 `@value` 结构，不直接持有受管内存指针），立即编译报错并打印违规字段引用链。
 * **编译器自动赋予的四大效应**：
