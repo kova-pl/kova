@@ -1,0 +1,146 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+import lexer
+
+fn integer_magnitude_limit(ty: i64, negative: bool) -> u64 {
+    if ty == 9 { return 255 }
+    if ty == 10 { return 65535 }
+    if ty == 11 { return 4294967295 }
+    if ty == 12 || ty == 14 {
+        // Stage-0 lowers source literals through a signed 64-bit parser.
+        return (-1) as u64
+    }
+    let mut max: u64 = 9223372036854775807
+    if ty == 6 { max = 127 }
+    if ty == 7 { max = 32767 }
+    if ty == 8 { max = 2147483647 }
+    if negative { max += 1 }
+    return max
+}
+
+fn is_unsigned_type(ty: i64) -> bool {
+    return (ty >= 9 && ty <= 12) || ty == 14
+}
+
+fn unsigned_text(value: u64) -> String {
+    let mut remaining: u64 = value
+    let bytes: i64 = ivec_new()
+    let mut more: bool = true
+    while more {
+        let _push: i64 = ivec_push(bytes, 48 + ((remaining % 10) as i64))
+        remaining = remaining / 10
+        more = remaining != 0
+    }
+    let out: i64 = buf_new()
+    let mut i: i64 = ivec_len(bytes)
+    while i > 0 {
+        i -= 1
+        buf_push_byte(out, ivec_get(bytes, i))
+    }
+    return buf_as_str(out)
+}
+
+fn integer_literal_text(st: CompilerState, pos: i64, ty: i64, negative: bool) -> String {
+    let text: String = token_text(st, pos)
+    let len: i64 = str_len(text)
+    let base: u64 = integer_base(str_at(text, 1)) as u64
+    let mut i: i64 = 0
+    if base != 10 { i = 2 }
+    let start: i64 = i
+    if i == len {
+        report_error_at(st, pos, "E0001", "expected digits after the integer base prefix")
+        return "0"
+    }
+    let limit: u64 = integer_magnitude_limit(ty, negative)
+    let quotient: u64 = limit / base
+    let remainder: u64 = limit % base
+    let mut value: u64 = 0
+    let mut too_large: bool = negative && is_unsigned_type(ty)
+    while i < len {
+        let digit: i64 = digit_value(str_at(text, i))
+        if digit < 0 || (digit as u64) >= base {
+            report_error_at(st, pos, "E0001", "invalid digit in integer literal")
+            return "0"
+        }
+        let part: u64 = digit as u64
+        if value > quotient || (value == quotient && part > remainder) {
+            too_large = true
+        }
+        if !too_large { value = value * base + part }
+        i += 1
+    }
+    if too_large {
+        report_error_at(st, pos, "E0202", "integer literal is out of range for " ++ type_name(st, ty))
+        return "0"
+    }
+    let mut digits: String = ""
+    if base == 10 {
+        let mut first: i64 = start
+        while first + 1 < len && str_at(text, first) == 48 { first += 1 }
+        digits = str_slice(text, first, len)
+    } else {
+        digits = unsigned_text(value)
+    }
+    if negative && value != 0 { return "-" ++ digits }
+    return digits
+}
+
+// Numeric-only subexpressions carry a deferred node ID in last_expr_ty.
+// A concrete sibling or the enclosing value site supplies the type before
+// these expressions become KIR. The node stores its default type, operator
+// (0 for a literal, -1 for negation), source token and children.
+fn defer_numeric(st: CompilerState, fallback: i64, op: i64, pos: i64, left: i64, right: i64) -> String {
+    let node: i64 = ivec_new()
+    let _type: i64 = ivec_push(node, fallback)
+    let _op: i64 = ivec_push(node, op)
+    let _pos: i64 = ivec_push(node, pos)
+    let _left: i64 = ivec_push(node, left)
+    let _right: i64 = ivec_push(node, right)
+    set_last_ty(st, -3 - ivec_push(st.numeric_nodes, node))
+    return ""
+}
+
+fn deferred_numeric(ty: i64) -> bool {
+    return ty <= -3
+}
+
+fn numeric_node(st: CompilerState, id: i64) -> i64 {
+    return ivec_get(st.numeric_nodes, -3 - id)
+}
+
+fn numeric_fallback(st: CompilerState, id: i64) -> i64 {
+    return ivec_get(numeric_node(st, id), 0)
+}
+
+fn render_numeric(st: CompilerState, id: i64, ty: i64) -> String {
+    let node: i64 = numeric_node(st, id)
+    let op: i64 = ivec_get(node, 1)
+    let pos: i64 = ivec_get(node, 2)
+    let left: i64 = ivec_get(node, 3)
+    if op == 0 {
+        let mut value: String = token_text(st, pos)
+        if is_integer_type(ty) { value = integer_literal_text(st, pos, ty, left != 0) }
+        return "(scalar " ++ ty_to_kir(st, ty) ++ " " ++ value ++ ")"
+    }
+    let lhs: String = render_numeric(st, left, ty)
+    if op == -1 {
+        return "(un - " ++ lhs ++ ")"
+    }
+    let rhs: String = render_numeric(st, ivec_get(node, 4), ty)
+    return "(bin " ++ token_text(st, pos) ++ " " ++ lhs ++ " " ++ rhs ++ ")"
+}
+
+fn resolve_numeric(st: CompilerState, value: String, expected: i64) -> String {
+    let node: i64 = get_last_ty(st)
+    if !deferred_numeric(node) {
+        return value
+    }
+    let mut ty: i64 = numeric_fallback(st, node)
+    if (ty == 0 && is_integer_type(expected)) || (ty == 4 && is_float_type(expected)) {
+        ty = expected
+    }
+    set_last_ty(st, ty)
+    return render_numeric(st, node, ty)
+}

@@ -4,21 +4,24 @@ import runtime_abi
 import state
 import aggregates
 import generics
+import scalar_literals
 
 // ── Expression Parser (Pratt / Precedence Climbing -> KIR S-expr) ─────────────
 
 fn parse_primary(st: CompilerState) -> String {
     let k: i64 = peek_kind(st)
-    if k == 2 {
-        let t: String = parse_integer(st, false)
-        set_last_ty(st, 0)
-        return "(int " ++ t ++ ")"
-    }
-    if k == 4 {
-        let t: String = peek_text(st)
+    if k == 2 || k == 4 {
+        let pos: i64 = cur_pos(st)
         advance(st)
-        set_last_ty(st, 4)
-        return "(float " ++ t ++ ")"
+        let mut fallback: i64 = 0
+        if k == 4 { fallback = 4 }
+        return defer_numeric(st, fallback, 0, pos, 0, 0)
+    }
+    if k == 5 {
+        let value: String = peek_text(st)
+        advance(st)
+        set_last_ty(st, 16)
+        return "(scalar char " ++ value ++ ")"
     }
     if k == 3 {
         let t: String = peek_text(st)
@@ -57,7 +60,7 @@ fn parse_primary(st: CompilerState) -> String {
     }
     if k == 40 {
         advance(st)
-        let inner: String = parse_expr(st)
+        let inner: String = parse_binary(st, 1)
         let _rp: bool = expect_kind(st, 41, "`)`")
         return inner
     }
@@ -193,8 +196,15 @@ fn parse_operand(st: CompilerState, list: i64) {
 }
 
 fn parse_typed_operand(st: CompilerState, list: i64, expected: i64) {
+    capture_operand(st, list, expected, false)
+}
+
+fn capture_operand(st: CompilerState, list: i64, expected: i64, defer_number: bool) {
     let previous: i64 = begin_capture(st)
-    let value: String = parse_expected(st, expected)
+    let mut value: String = parse_with_expected(st, expected)
+    if !defer_number {
+        value = resolve_numeric(st, value, expected)
+    }
     let prelude: String = end_capture(st, previous)
     add_operand(list, value, prelude, get_last_ty(st))
 }
@@ -205,7 +215,8 @@ fn coerce_operand(st: CompilerState, list: i64, index: i64, pos: i64, expected: 
     set_last_ty(st, ivec_get(types, index))
     let site: String = "argument " ++ i64_text(index + 1) ++ " of `" ++ name ++ "`"
     let original: String = svec_get(values, index)
-    let mut value: String = coerce_value(st, pos, expected, original, site)
+    let resolved: String = resolve_numeric(st, original, expected)
+    let mut value: String = coerce_value(st, pos, expected, resolved, site)
     let actual: i64 = get_last_ty(st)
     if actual != expected && assignable(st, expected, actual) {
         // KIR call operands require exact types. The typed block coerces its
@@ -394,12 +405,13 @@ fn parse_postfix_tail(st: CompilerState, initial: String) -> String {
     let mut value: String = initial
     while true {
         if consume_kw(st, "as") {
-            value = parse_cast(st, value)
+            value = parse_cast(st, resolve_numeric(st, value, -1))
             continue
         }
         if !consume_kind(st, 46) {
             break
         }
+        value = resolve_numeric(st, value, -1)
         if get_last_ty(st) == 0 && peek_kind_at(st, 1) == 40 && is_integer_operation(peek_text(st)) {
             let pos: i64 = cur_pos(st)
             let op: String = peek_text(st)
@@ -555,7 +567,10 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
     let signature: i64 = ivec_get(template, 3)
     let sources: i64 = ivec_get(signature, 4)
     let expected_result: i64 = read_state_cell(st.expected_expr_ty)
-    let mut i: i64 = svec_len(ivec_get(operands, 0))
+    let result_source: i64 = ivec_get(signature, 5)
+    let types: i64 = ivec_get(operands, 2)
+    let first: i64 = ivec_len(types)
+    let mut i: i64 = first
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
         let _position: i64 = ivec_push(positions, cur_pos(st))
         let mut source: i64 = -1
@@ -563,7 +578,7 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
             source = ivec_get(sources, i)
         }
         let expected: i64 = resolve_signature_type(st, source, parameters, args)
-        parse_typed_operand(st, operands, expected)
+        capture_operand(st, operands, expected, true)
         infer_signature_type(st, source, parameters, args, get_last_ty(st))
         i += 1
         if !consume_kind(st, 44) {
@@ -571,7 +586,20 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
         }
     }
     let _close: bool = expect_kind(st, 41, "`)` after arguments")
-    infer_signature_type(st, ivec_get(signature, 5), parameters, args, expected_result)
+    let next: i64 = peek_kind(st)
+    if is_numeric_type(expected_result) && !at_kw(st, "as") && next != 46 &&
+        next != 11 && next != 12 && !is_ordering(next) && next != 22 && next != 23 {
+        infer_signature_type(st, result_source, parameters, args, expected_result)
+    }
+    i = first
+    while i < ivec_len(types) && i < ivec_len(sources) {
+        let ty: i64 = ivec_get(types, i)
+        if deferred_numeric(ty) {
+            infer_signature_type(st, ivec_get(sources, i), parameters, args, numeric_fallback(st, ty))
+        }
+        i += 1
+    }
+    infer_signature_type(st, result_source, parameters, args, expected_result)
 }
 
 fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, instance: bool) -> String {
@@ -706,36 +734,6 @@ fn emit_arguments(st: CompilerState, operands: i64) -> String {
     return buf_as_str(b)
 }
 
-fn parse_integer(st: CompilerState, negative: bool) -> String {
-    let pos: i64 = cur_pos(st)
-    let text: String = peek_text(st)
-    advance(st)
-    let len: i64 = str_len(text)
-    let mut start: i64 = 0
-    while start + 1 < len && str_at(text, start) == 48 {
-        start += 1
-    }
-    let digits: String = str_slice(text, start, len)
-    let mut max: String = "9223372036854775807"
-    if negative {
-        max = "9223372036854775808"
-    }
-    let count: i64 = len - start
-    let mut i: i64 = 0
-    if count == 19 {
-        while i < count && str_at(digits, i) == str_at(max, i) {
-            i += 1
-        }
-    }
-    if count > 19 || (count == 19 && i < count && str_at(digits, i) > str_at(max, i)) {
-        report_error_at(st, pos, "E0202", "integer literal is out of range for i64")
-    }
-    if negative && !str_eq(digits, "0") {
-        return "-" ++ digits
-    }
-    return digits
-}
-
 fn parse_unary(st: CompilerState) -> String {
     set_block_exit(st, false)
     let pos: i64 = cur_pos(st)
@@ -744,11 +742,12 @@ fn parse_unary(st: CompilerState) -> String {
     }
     if consume_kw(st, "new") {
         let expected: i64 = read_state_cell(st.expected_expr_ty)
-        write_state_cell(st.expected_expr_ty, -1)
+        let mut inner_expected: i64 = -1
         if aggregate_kind(st, expected) == 9 {
-            write_state_cell(st.expected_expr_ty, pointee_type(st, expected))
+            inner_expected = pointee_type(st, expected)
         }
-        let value: String = parse_unary(st)
+        write_state_cell(st.expected_expr_ty, inner_expected)
+        let value: String = resolve_numeric(st, parse_unary(st), inner_expected)
         write_state_cell(st.expected_expr_ty, expected)
         let inner: i64 = get_last_ty(st)
         if inner == 3 {
@@ -762,7 +761,7 @@ fn parse_unary(st: CompilerState) -> String {
     if consume_kw(st, "try") {
         let expected: i64 = read_state_cell(st.expected_expr_ty)
         write_state_cell(st.expected_expr_ty, -1)
-        let operand: String = parse_unary(st)
+        let operand: String = resolve_numeric(st, parse_unary(st), -1)
         write_state_cell(st.expected_expr_ty, expected)
         let ty: i64 = get_last_ty(st)
         let ret: i64 = read_state_cell(st.return_ty)
@@ -782,19 +781,22 @@ fn parse_unary(st: CompilerState) -> String {
     let kind: i64 = peek_kind(st)
     if kind == 45 && peek_kind_at(st, 1) == 2 && peek_kind_at(st, 2) != 46 && !str_eq(token_text(st, pos + 2), "as") {
         advance(st)
-        let t: String = parse_integer(st, true)
-        set_last_ty(st, 0)
-        return "(int " ++ t ++ ")"
+        let digits: i64 = cur_pos(st)
+        advance(st)
+        return defer_numeric(st, 0, 0, digits, 1, 0)
     }
     if kind == 33 || kind == 45 {
         let pos: i64 = cur_pos(st)
         let op: String = peek_text(st)
         advance(st)
-        let inner: String = parse_unary(st)
+        let mut inner: String = parse_unary(st)
         let ty: i64 = get_last_ty(st)
         if kind == 33 {
-            let _bool: bool = require_type(st, pos, 2, ty, "unary `!`")
+            inner = resolve_numeric(st, inner, -1)
+            let _bool: bool = require_type(st, pos, 2, get_last_ty(st), "unary `!`")
             set_last_ty(st, 2)
+        } else if deferred_numeric(ty) {
+            return defer_numeric(st, numeric_fallback(st, ty), -1, pos, ty, 0)
         } else if ty >= 0 && !is_numeric_type(ty) {
             report_error_at(st, pos, "E0202", "unary `-` requires a numeric operand")
             set_last_ty(st, -1)
@@ -860,26 +862,43 @@ fn parse_binary_tail(st: CompilerState, min_prec: i64, initial: String) -> Strin
         if prec < min_prec || (kind != 22 && kind != 23 && token_line(st, pos) != token_line(st, pos - 1)) {
             break
         }
-        let op: String = peek_text(st)
         advance(st)
         if kind == 22 || kind == 23 {
-            lhs = parse_recovery(st, pos, kind, lhs, left_ty, prec + 1)
-            left_ty = get_last_ty(st)
+            set_last_ty(st, left_ty)
+            lhs = resolve_numeric(st, lhs, -1)
+            lhs = parse_recovery(st, pos, kind, lhs, get_last_ty(st), prec + 1)
         } else {
             let previous: i64 = begin_capture(st)
             let rhs: String = parse_binary(st, prec + 1)
             let prelude: String = end_capture(st, previous)
-            let right_ty: i64 = get_last_ty(st)
-            if !str_eq(prelude, "") {
-                lhs = temporary_value(st, left_ty, lhs)
-                emit_statements(st, prelude)
-            }
-            left_ty = binary_result_type(st, pos, kind, left_ty, right_ty)
-            lhs = "(bin " ++ op ++ " " ++ lhs ++ " " ++ rhs ++ ")"
+            lhs = combine_binary(st, pos, kind, lhs, left_ty, rhs, prelude)
         }
+        left_ty = get_last_ty(st)
     }
     set_last_ty(st, left_ty)
     return lhs
+}
+
+fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: i64, rhs: String, prelude: String) -> String {
+    let right_ty: i64 = get_last_ty(st)
+    if deferred_numeric(left_ty) && deferred_numeric(right_ty) {
+        let fallback: i64 = numeric_fallback(st, left_ty)
+        if fallback == numeric_fallback(st, right_ty) &&
+            (kind == 43 || kind == 45 || kind == 42 || kind == 47 || (kind == 37 && fallback == 0)) {
+            return defer_numeric(st, fallback, kind, pos, left_ty, right_ty)
+        }
+    }
+    let right: String = resolve_numeric(st, rhs, left_ty)
+    let right_type: i64 = get_last_ty(st)
+    set_last_ty(st, left_ty)
+    let mut left: String = resolve_numeric(st, lhs, right_type)
+    let left_type: i64 = get_last_ty(st)
+    if !str_eq(prelude, "") {
+        left = temporary_value(st, left_type, left)
+        emit_statements(st, prelude)
+    }
+    set_last_ty(st, binary_result_type(st, pos, kind, left_type, right_type))
+    return "(bin " ++ token_text(st, pos) ++ " " ++ left ++ " " ++ right ++ ")"
 }
 
 fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, min_prec: i64) -> String {
@@ -930,15 +949,15 @@ fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, mi
 }
 
 fn parse_expected(st: CompilerState, ty: i64) -> String {
-    let previous: i64 = read_state_cell(st.expected_expr_ty)
-    write_state_cell(st.expected_expr_ty, ty)
-    let value: String = parse_expr(st)
-    write_state_cell(st.expected_expr_ty, previous)
-    return value
+    return resolve_numeric(st, parse_with_expected(st, ty), ty)
 }
 
-fn parse_expr(st: CompilerState) -> String {
-    return parse_binary(st, 1)
+fn parse_with_expected(st: CompilerState, ty: i64) -> String {
+    let previous: i64 = read_state_cell(st.expected_expr_ty)
+    write_state_cell(st.expected_expr_ty, ty)
+    let value: String = parse_binary(st, 1)
+    write_state_cell(st.expected_expr_ty, previous)
+    return value
 }
 
 fn parse_mutability(st: CompilerState) -> i64 {
@@ -1287,11 +1306,12 @@ fn parse_stmt(st: CompilerState, allow_tail: bool) -> String {
         }
         expr = parse_binary_tail(st, 1, parse_postfix_tail(st, matched))
     } else {
-        expr = parse_expr(st)
+        expr = parse_binary(st, 1)
     }
     if allow_tail && peek_kind(st) == 125 && !block_exits(st) {
-        return expr
+        return resolve_numeric(st, expr, read_state_cell(st.expected_expr_ty))
     }
+    expr = resolve_numeric(st, expr, -1)
     if !str_eq(expr, "(void)") {
         emit_stmt(st, "EXPR", "expr", " " ++ expr)
     }
@@ -1347,7 +1367,7 @@ fn parse_typed_branch(st: CompilerState, parts: i64, expected: i64, min_prec: i6
     if peek_kind(st) == 123 {
         tail = parse_block(st, true)
     } else {
-        tail = parse_binary(st, min_prec)
+        tail = resolve_numeric(st, parse_binary(st, min_prec), expected)
     }
     let body: String = end_capture(st, previous)
     write_state_cell(st.inline_mode, mode)
@@ -1709,7 +1729,8 @@ fn parse_match_pattern(st: CompilerState, scrutinee_ty: i64, keys: i64) -> Strin
     } else if peek_kind(st) == 2 || (peek_kind(st) == 45 && peek_kind_at(st, 1) == 2) {
         let _ok: bool = require_type(st, pos, scrutinee_ty, 0, "integer pattern")
         let negative: bool = consume_kind(st, 45)
-        key = parse_integer(st, negative)
+        key = integer_literal_text(st, cur_pos(st), 0, negative)
+        advance(st)
         pattern = "int:" ++ key
     } else if at_kw(st, "Some") || at_kw(st, "Ok") || at_kw(st, "Err") || at_kw(st, "None") {
         key = peek_text(st)

@@ -21,7 +21,7 @@ fn is_newline(c: i64) -> bool {
     return c == 10 || c == 13
 }
 
-// Token kinds: 0=EOF, 1=IDENT, 2=INT, 3=STR, 4=FLOAT,
+// Token kinds: 0=EOF, 1=IDENT, 2=INT, 3=STR, 4=FLOAT, 5=CHAR,
 // 10=->, 11===, 12=!=, 13=<=, 14=>=, 15=&&, 16=||, 17=++, 18=+=, 19=-=, 20=.., 21==>, 22=orelse, 23=catch,
 // single-char tokens use ASCII byte code.
 
@@ -61,8 +61,35 @@ fn scan_digits(src: String, start: i64, out: i64) -> i64 {
     return i
 }
 
+fn digit_value(byte: i64) -> i64 {
+    if is_digit(byte) { return byte - 48 }
+    if byte >= 65 && byte <= 70 { return byte - 65 + 10 }
+    if byte >= 97 && byte <= 102 { return byte - 97 + 10 }
+    return -1
+}
+
+fn integer_base(prefix: i64) -> i64 {
+    if prefix == 120 || prefix == 88 { return 16 }
+    if prefix == 111 || prefix == 79 { return 8 }
+    if prefix == 98 || prefix == 66 { return 2 }
+    return 10
+}
+
 fn lex_number(st: CompilerState, src: String, start: i64, file: String, line: i64, col: i64) -> i64 {
     let number: i64 = buf_new()
+    if str_at(src, start) == 48 && integer_base(str_at(src, start + 1)) != 10 {
+        buf_push_str(number, str_slice(src, start, start + 2))
+        let mut i: i64 = start + 2
+        while is_alnum(str_at(src, i)) {
+            let byte: i64 = str_at(src, i)
+            if byte != 95 {
+                buf_push_byte(number, byte)
+            }
+            i += 1
+        }
+        push_tok(st, 2, buf_as_str(number), file, line, col)
+        return i
+    }
     let mut i: i64 = scan_digits(src, start, number)
     let mut kind: i64 = 2
     if str_at(src, i) == 46 && is_digit(str_at(src, i + 1)) {
@@ -86,6 +113,70 @@ fn lex_number(st: CompilerState, src: String, start: i64, file: String, line: i6
     }
     push_tok(st, kind, buf_as_str(number), file, line, col)
     return i
+}
+
+fn char_escape(byte: i64) -> i64 {
+    if byte == 110 { return 10 }
+    if byte == 114 { return 13 }
+    if byte == 116 { return 9 }
+    if byte == 48 { return 0 }
+    if byte == 39 || byte == 92 || byte == 34 { return byte }
+    return -1
+}
+
+fn utf8_char_width(byte: i64) -> i64 {
+    if byte >= 0 && byte < 128 { return 1 }
+    if byte >= 194 && byte <= 223 { return 2 }
+    if byte >= 224 && byte <= 239 { return 3 }
+    if byte >= 240 && byte <= 244 { return 4 }
+    return 0
+}
+
+fn utf8_char_value(src: String, start: i64, width: i64) -> i64 {
+    let byte: i64 = str_at(src, start)
+    if width == 1 { return byte }
+    let mut value: i64 = byte - 192
+    if width == 3 { value = byte - 224 }
+    if width == 4 { value = byte - 240 }
+    let mut i: i64 = 1
+    while i < width {
+        let next: i64 = str_at(src, start + i)
+        if next < 128 || next > 191 { return -1 }
+        value = value * 64 + next - 128
+        i += 1
+    }
+    if (width == 3 && value < 2048) || (width == 4 && value < 65536) ||
+        (value >= 55296 && value <= 57343) || value > 1114111 {
+        return -1
+    }
+    return value
+}
+
+fn lex_char(st: CompilerState, src: String, start: i64, file: String, line: i64, col: i64) -> i64 {
+    let first: i64 = str_at(src, start + 1)
+    let mut end: i64 = start + 1
+    let mut value: i64 = -1
+    if first == 92 && !is_newline(str_at(src, end + 1)) && str_at(src, end + 1) >= 0 {
+        value = char_escape(str_at(src, end + 1))
+        end += 2
+    } else if first != 39 && !is_newline(first) {
+        let width: i64 = utf8_char_width(first)
+        if width > 0 {
+            value = utf8_char_value(src, end, width)
+            end += width
+        }
+    }
+    if value >= 0 && str_at(src, end) == 39 {
+        push_tok(st, 5, i64_text(value), file, line, col)
+        return end + 1
+    }
+    report_error(st, "E0003", file, line, col, "expected a single character or a valid escape in character literal")
+    end = start + 1
+    while str_at(src, end) >= 0 && !is_newline(str_at(src, end)) {
+        if str_at(src, end) == 39 { return end + 1 }
+        end += 1
+    }
+    return end
 }
 
 fn lex_source(st: CompilerState, src: String, file: String) {
@@ -126,6 +217,8 @@ fn lex_source(st: CompilerState, src: String, file: String) {
                 push_tok(st, kind, word, file, line, col)
             } else if is_digit(c) {
                 i = lex_number(st, src, start, file, line, col)
+            } else if c == 39 {
+                i = lex_char(st, src, start, file, line, col)
             } else if c == 34 {
                 // Preserve escapes in the quoted text for KIR.
                 i += 1
