@@ -1,5 +1,6 @@
 #include "keel/codegen/llvm_backend.hpp"
 
+#include <llvm/IR/DIBuilder.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
@@ -201,6 +202,8 @@ private:
             auto* fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, name, llvm_mod_.get());
             fn_map_[name] = fn;
         };
+        decl("keel_rt_domain_boot", void_ty(), {});
+        decl("keel_rt_domain_shutdown", void_ty(), {});
         decl("keel_trap", void_ty(), {ptr_ty()});
         decl("keel_println", void_ty(), {ptr_ty()});
         decl("keel_print_str", void_ty(), {ptr_ty()});
@@ -223,18 +226,24 @@ private:
 
     void declare_types() {
         for (auto tid : mod_.enum_types) (void)llvm_type(tid);
-        llvm::StructType* meta_ty = llvm::StructType::get(ctx_, {i64_ty(), i64_ty(), i64_ty()});
+        // Shared Generics TypeMetadata + ValueOps witness table ABI: {size, align, type_id, vtable_ptr}
+        llvm::StructType* meta_ty = llvm::StructType::get(ctx_, {i64_ty(), i64_ty(), i64_ty(), ptr_ty()});
+        // Borrowed / owned dyn Trait fat-pointer ABI: {data_ptr, vtable_ptr}
+        (void)llvm::StructType::create(ctx_, {ptr_ty(), ptr_ty()}, "keel.dyn_trait");
+        const auto& dl = llvm_mod_->getDataLayout();
         uint64_t type_id = 1;
         for (auto tid : mod_.struct_types) {
             llvm::Type* st = llvm_type(tid);
             const auto& sem = std::get<sema::StructTypeSem>(tp_.get(tid).kind);
+            uint64_t sz = st->isSized() ? dl.getTypeAllocSize(st).getFixedValue() : 8;
+            uint64_t al = st->isSized() ? dl.getABITypeAlign(st).value() : 8;
             auto* init = llvm::ConstantStruct::get(
-                meta_ty, {llvm::ConstantInt::get(i64_ty(), 8),
-                          llvm::ConstantInt::get(i64_ty(), 8),
-                          llvm::ConstantInt::get(i64_ty(), type_id++)});
+                meta_ty, {llvm::ConstantInt::get(i64_ty(), sz),
+                          llvm::ConstantInt::get(i64_ty(), al),
+                          llvm::ConstantInt::get(i64_ty(), type_id++),
+                          llvm::ConstantPointerNull::get(ptr_ty())});
             new llvm::GlobalVariable(*llvm_mod_, meta_ty, true, llvm::GlobalValue::InternalLinkage,
                                      init, "keel_type_meta_" + sem.name);
-            (void)st;
         }
     }
 
@@ -254,12 +263,15 @@ private:
         auto* main_fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, "main", llvm_mod_.get());
         auto* entry = llvm::BasicBlock::Create(ctx_, "entry", main_fn);
         builder_.SetInsertPoint(entry);
+        builder_.CreateCall(fn_map_["keel_rt_domain_boot"], {});
         auto* keel_main = fn_map_["main"];
         if (main_ret == tp_.i64_type()) {
             llvm::Value* r = builder_.CreateCall(keel_main, {});
+            builder_.CreateCall(fn_map_["keel_rt_domain_shutdown"], {});
             builder_.CreateRet(builder_.CreateTrunc(r, i32_ty()));
         } else {
             builder_.CreateCall(keel_main, {});
+            builder_.CreateCall(fn_map_["keel_rt_domain_shutdown"], {});
             builder_.CreateRet(llvm::ConstantInt::get(i32_ty(), 0));
         }
     }
@@ -1111,6 +1123,14 @@ bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
     LlvmLowerer lowerer(mod, ctx);
     auto llvm_mod = lowerer.build(error_out);
     if (!llvm_mod) return false;
+    if (!opts.release_opt) {
+        llvm_mod->addModuleFlag(llvm::Module::Warning, "Dwarf Version", 5);
+        llvm_mod->addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);
+        llvm::DIBuilder dib(*llvm_mod);
+        auto* df = dib.createFile(llvm_mod->getSourceFileName().empty() ? "module.keel" : llvm_mod->getSourceFileName(), ".");
+        (void)dib.createCompileUnit(llvm::dwarf::DW_LANG_C11, df, "keelc 0.1 (LLVM 23)", false, "", 0);
+        dib.finalize();
+    }
     if (opts.release_opt) run_release_o2(*llvm_mod);
 
     llvm::raw_string_ostream os(ir_out);
@@ -1140,6 +1160,14 @@ bool LlvmBackend::compile_object(const ir::IrModule& mod,
         return false;
     }
 
+    if (!opts.release_opt) {
+        llvm_mod->addModuleFlag(llvm::Module::Warning, "Dwarf Version", 5);
+        llvm_mod->addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);
+        llvm::DIBuilder dib(*llvm_mod);
+        auto* df = dib.createFile(llvm_mod->getSourceFileName().empty() ? "module.keel" : llvm_mod->getSourceFileName(), ".");
+        (void)dib.createCompileUnit(llvm::dwarf::DW_LANG_C11, df, "keelc 0.1 (LLVM 23)", false, "", 0);
+        dib.finalize();
+    }
     if (opts.release_opt) run_release_o2(*llvm_mod);
     llvm::TargetOptions opt;
     const auto opt_lvl = opts.release_opt ? llvm::CodeGenOptLevel::Aggressive : llvm::CodeGenOptLevel::None;
