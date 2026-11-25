@@ -74,6 +74,30 @@ private:
     std::filesystem::path directory_;
 };
 
+void test_formatter_cli_exit_codes() {
+    TestSources files("fmt_cli");
+    const std::string original = "fn sample()->i64{1}";
+    const auto path = files.put("source.keel", original);
+    const auto fmt = [](std::vector<std::string> arguments) {
+        std::vector<char*> argv;
+        for (auto& arg : arguments) argv.push_back(arg.data());
+        return keel::driver::run_cli(static_cast<int>(argv.size()), argv.data());
+    };
+    const auto contents = [](const std::string& path) {
+        std::ifstream input(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+    check(fmt({"keelc", "fmt", "--check", path}) == 1 && contents(path) == original,
+          "fmt --check reports changes without writing");
+    check(fmt({"keelc", "fmt", path}) == 0 && fmt({"keelc", "fmt", "--check", path}) == 0,
+          "fmt writes canonical source and --check returns zero");
+    const auto broken = files.put("broken.keel", "fn broken(");
+    check(fmt({"keelc", "fmt", broken}) == 2 && contents(broken) == "fn broken(",
+          "fmt reports syntax errors without writing");
+    check(fmt({"keelc", "fmt", "--check", path + ".missing"}) == 2,
+          "fmt reports a source I/O error");
+}
+
 std::string compile_and_run_keel(const std::string& path, const std::string& name, int& rc_out,
                                  std::optional<bool> logging = {}) {
     keel::DiagEngine diag;
@@ -3019,6 +3043,7 @@ ENDFN
 }
 
 int main() {
+    test_formatter_cli_exit_codes();
     test_native_select();
     test_stack_generators();
     test_restricted_const_generics();

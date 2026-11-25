@@ -23,7 +23,7 @@ bool is_prefix(Kind kind, Kind before) {
             before == Kind::Comma || before == Kind::KwReturn);
 }
 
-bool wants_space(Kind left, Kind right, bool prefix, bool touched) {
+bool wants_space(Kind left, Kind right, bool prefix) {
     if (right == Kind::Comma || right == Kind::Semi || right == Kind::Colon ||
         right == Kind::RParen || right == Kind::RBracket || right == Kind::DotDot ||
         right == Kind::DotDotEq) return false;
@@ -41,7 +41,9 @@ bool wants_space(Kind left, Kind right, bool prefix, bool touched) {
     if (prefix && !is_operator(right)) return false;
     // A closing bracket can be the end of a slice/array type prefix.
     if (left == Kind::RBracket && (right == Kind::Ident || right == Kind::KwDyn ||
-                                  right == Kind::KwRef || right == Kind::KwOwn)) return !touched;
+                                  right == Kind::KwRef || right == Kind::KwOwn ||
+                                  right == Kind::KwFn || right == Kind::KwMut ||
+                                  right == Kind::KwVoid || right == Kind::LBracket)) return false;
     return true;
 }
 
@@ -79,15 +81,23 @@ std::string render(const SourceFile& src, const std::vector<Token>& pieces) {
     size_t end = 0;
     int indent = 0;
     bool prefix = false;
-    for (auto token : pieces) {
+    size_t binder_end = pieces.size();
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        const auto token = pieces[i];
+        if (token.kind == Kind::Pipe && (previous.kind == Kind::FatArrow || previous.kind == Kind::KwCatch) &&
+            i + 2 < pieces.size() && (pieces[i + 1].kind == Kind::Ident || pieces[i + 1].kind == Kind::Underscore) &&
+            pieces[i + 2].kind == Kind::Pipe) {
+            binder_end = i + 2;
+        }
         const auto gap = src.text().substr(end, token.offset - end);
         const auto newlines = std::ranges::count(gap, '\n');
+        const bool inside_binder = binder_end < pieces.size() && (i == binder_end || i + 1 == binder_end);
         if (token.kind == Kind::RBrace) indent = std::max(0, indent - 1);
         if (newlines || output.empty()) {
             if (!output.empty()) output.append(newlines > 1 ? 2 : 1, '\n');
             output.append(4 * indent, ' ');
         } else if (token.kind == Kind::DocComment || previous.kind == Kind::DocComment ||
-                   wants_space(previous.kind, token.kind, prefix, gap.empty())) {
+                   (!inside_binder && wants_space(previous.kind, token.kind, prefix))) {
             output += ' ';
         }
         output += src.slice(token.span());

@@ -186,6 +186,7 @@ let value=f"{{ \" }} { f"{x}" }"
 return
 value
 }
+
 )KEEL");
     const auto formatted = format_source(source);
     check(formatted.find("return\n    value") != std::string::npos, "formatter preserves a return ASI boundary");
@@ -202,6 +203,20 @@ value
             check(format_source({path, once}) == once, ("idempotent formatting for " + path).c_str());
         }
     }
+}
+
+void test_formatter_milestone_syntax() {
+    const keel::SourceFile source("milestone-format.keel", R"(
+struct Fixed[T,const N: usize]{items:[N] T}
+gen fn read(ch:Channel)->yield i64{
+yield select{recv(ch)=>| value |{value catch | _ |0},tick(0)=>1,}
+}
+)");
+    const auto formatted = format_source(source);
+    check(formatted.find("items: [N]T") != std::string::npos, "fmt normalizes fixed-width array type syntax");
+    check(formatted.find("recv(ch) => |value|") != std::string::npos, "fmt preserves a select receive binder");
+    check(formatted.find("catch |_| 0") != std::string::npos, "fmt preserves a catch binder");
+    check(format_source({source.path(), formatted}) == formatted, "milestone syntax formats idempotently");
 }
 
 void test_wave1_syntax() {
@@ -296,6 +311,7 @@ int main() {
     test_wave1_syntax();
     test_formatter_token_spacing_and_comments();
     test_formatter_corpus_and_asi();
+    test_formatter_milestone_syntax();
     test_pratt_precedence();
     test_fixture_pass("pass/managers_traits.keel", 8);
     test_fixture_fail_and_json();
