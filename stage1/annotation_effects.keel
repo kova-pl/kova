@@ -257,8 +257,23 @@ fn validate_export_arguments(st: CompilerState, entry: i64) {
     }
 }
 
-fn c_abi_type(ty: i64) -> bool {
-    return is_numeric_type(ty) || ty == 16 || ty == 2 || ty == 3
+fn c_abi_type(st: CompilerState, ty: i64, allow_void: bool, depth: i64) -> bool {
+    if ty < 0 || depth > 64 { return false }
+    if ty == 3 { return allow_void }
+    if is_numeric_type(ty) || ty == 16 || ty == 2 || ty == 1 { return true }
+    if !is_struct_type(st, ty) { return false }
+    let entry: i64 = aggregate_entry(st, ty)
+    let subject: i64 = ivec_get(entry, 0) - 1
+    let repr: i64 = annotation_named(st, subject, "repr")
+    let transparent: bool = repr != 0 && str_eq(annotation_mode(st, repr), "transparent")
+    if aggregate_kind(st, ty) != 2 && !transparent { return false }
+    let fields: i64 = member_types(st, ty)
+    let mut i: i64 = 0
+    while i < ivec_len(fields) {
+        if !c_abi_type(st, ivec_get(fields, i), transparent, depth + 1) { return false }
+        i += 1
+    }
+    return true
 }
 
 fn emit_function_attributes(st: CompilerState, id: i64, external: bool) {
@@ -279,11 +294,11 @@ fn emit_function_attributes(st: CompilerState, id: i64, external: bool) {
     if exporting == 0 { return }
     let pos: i64 = ivec_get(exporting, 0)
     let types: i64 = fn_param_types(st, id)
-    let mut compatible: bool = !external && !has_decl_flag(ivec_get(st.fn_flags, id), 1024) && !has_receiver(st, id) && c_abi_type(fn_ret(st, id))
+    let mut compatible: bool = !external && !has_decl_flag(ivec_get(st.fn_flags, id), 1024) && !has_receiver(st, id) && c_abi_type(st, fn_ret(st, id), true, 0)
     let mut i: i64 = 0
     while compatible && i < ivec_len(types) {
         let param: i64 = ivec_get(types, i)
-        compatible = param != 3 && c_abi_type(param)
+        compatible = c_abi_type(st, param, false, 0)
         i += 1
     }
     let symbol: String = export_symbol(st, exporting, name)
