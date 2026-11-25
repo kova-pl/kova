@@ -154,6 +154,17 @@ fn parse_primary_type(st: CompilerState) -> i64 {
         let _close: bool = expect_kind(st, 41, "`)` after type")
         return inner
     }
+    if peek_kind(st) == 64 || at_kw(st, "fn") {
+        let flags: i64 = parse_decl_prefix(st)
+        if flags < 0 {
+            return -1
+        }
+        if !consume_kw(st, "fn") {
+            report_error_at(st, pos, "E0101", "expected `fn` after function-type annotations")
+            return -1
+        }
+        return parse_function_type(st, pos, effect_mask(flags))
+    }
     if consume_kw(st, "ref") {
         return unary_type(st, pos, 9, parse_primary_type(st))
     }
@@ -224,6 +235,36 @@ fn parse_primary_type(st: CompilerState) -> i64 {
     }
     check_named_type_access(st, pos, ty)
     return ty
+}
+
+fn parse_function_type(st: CompilerState, pos: i64, effects: i64) -> i64 {
+    if !expect_kind(st, 40, "`(` before function-type parameters") {
+        return -1
+    }
+    let params: i64 = ivec_new()
+    while peek_kind(st) != 41 && peek_kind(st) != 0 {
+        let param_pos: i64 = cur_pos(st)
+        let ty: i64 = parse_type(st)
+        if ty == 3 {
+            report_error_at(st, param_pos, "E0202", "a function-type parameter cannot be void")
+        }
+        let _param: i64 = ivec_push(params, ty)
+        if !consume_kind(st, 44) {
+            break
+        }
+    }
+    let close: i64 = cur_pos(st)
+    if !expect_kind(st, 41, "`)` after function-type parameters") {
+        return -1
+    }
+    let mut ret: i64 = 3
+    if consume_kind(st, 10) {
+        ret = parse_type(st)
+    } else if starts_arrowless_return(st, close, true) {
+        report_error_at(st, cur_pos(st), "E0701", "insert `->` before the explicit return type")
+        ret = parse_type(st)
+    }
+    return function_type(st, pos, params, ret, effects)
 }
 
 fn type_parameter_index(st: CompilerState, parameters: i64, name: String) -> i64 {
@@ -394,6 +435,15 @@ fn mangle_type(st: CompilerState, out: i64, ty: i64) {
     } else if kind == 9 {
         buf_push_byte(out, 72)
         mangle_type(st, out, type_component(st, ty, 0))
+    } else if kind == 12 {
+        let types: i64 = member_types(st, ty)
+        buf_push_str(out, "F" ++ i64_text(function_effects(st, ty)) ++ "$" ++ i64_text(ivec_len(types) - 2) ++ "$")
+        mangle_type(st, out, ivec_get(types, 0))
+        let mut i: i64 = 2
+        while i < ivec_len(types) {
+            mangle_type(st, out, ivec_get(types, i))
+            i += 1
+        }
     } else if kind == 11 {
         buf_push_str(out, "K" ++ i64_text(context_key_id(st, ty)) ++ "$")
         mangle_type(st, out, type_component(st, ty, 0))

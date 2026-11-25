@@ -46,6 +46,8 @@ struct CompilerState {
     context_keys: i64,
     context_key_types: i64,
     context_dispatch_types: i64,
+    function_value_targets: i64,
+    function_dispatch_types: i64,
 
     pos: StateCell,
     err_count: StateCell,
@@ -126,6 +128,8 @@ fn st_new(running_tests: bool) -> CompilerState {
         context_keys: ivec_new(),
         context_key_types: ivec_new(),
         context_dispatch_types: ivec_new(),
+        function_value_targets: ivec_new(),
+        function_dispatch_types: ivec_new(),
         pos: new_state_cell(0),
         err_count: new_state_cell(0),
         var_count: new_state_cell(0),
@@ -249,6 +253,39 @@ fn add_decl_flag(flags: i64, flag: i64) -> i64 {
         return flags
     }
     return flags + flag
+}
+
+fn effect_mask(flags: i64) -> i64 {
+    let mut mask: i64 = 0
+    if has_decl_flag(flags, 128) { mask += 1 }
+    if has_decl_flag(flags, 64) { mask += 2 }
+    if has_decl_flag(flags, 32) { mask += 4 }
+    return mask
+}
+
+fn effect_superset(source: i64, destination: i64) -> bool {
+    return (!has_decl_flag(destination, 1) || has_decl_flag(source, 1)) &&
+        (!has_decl_flag(destination, 2) || has_decl_flag(source, 2)) &&
+        (!has_decl_flag(destination, 4) || has_decl_flag(source, 4))
+}
+
+fn check_call_effects(st: CompilerState, pos: i64, name: String, callee: i64) {
+    let caller: i64 = effect_mask(read_state_cell(st.current_fn_flags))
+    if has_decl_flag(caller, 1) && !has_decl_flag(callee, 1) {
+        report_error_at(st, pos, "E0220", "`@no_suspend` function cannot call `" ++ name ++ "` without `@no_suspend`")
+    }
+    if has_decl_flag(caller, 2) && !has_decl_flag(callee, 2) {
+        report_error_at(st, pos, "E0219", "`@no_alloc` function cannot call `" ++ name ++ "` without `@no_alloc`")
+    }
+    if has_decl_flag(caller, 4) && !has_decl_flag(callee, 4) {
+        report_error_at(st, pos, "E0209", "`@pure` function cannot call `" ++ name ++ "` without `@pure`")
+    }
+}
+
+fn check_no_alloc(st: CompilerState, pos: i64, operation: String) {
+    if has_decl_flag(read_state_cell(st.current_fn_flags), 64) {
+        report_error_at(st, pos, "E0219", "`@no_alloc` function cannot " ++ operation)
+    }
 }
 
 fn check_decl_access(st: CompilerState, use_pos: i64, decl_pos: i64, flags: i64, kind: String, action: String) {
@@ -455,8 +492,12 @@ fn require_type(st: CompilerState, pos: i64, expected: i64, actual: i64, site: S
     if expected < 0 || actual < 0 {
         return false
     }
-    if expected == actual || key_compatible(st, expected, actual) {
+    if expected == actual || key_compatible(st, expected, actual) || function_compatible(st, expected, actual) {
         return true
+    }
+    if same_function_shape(st, expected, actual) {
+        report_error_at(st, pos, "E0729", "function value in " ++ site ++ " lacks required effect guarantees")
+        return false
     }
     report_error_at(st, pos, "E0202", "type mismatch in " ++ site ++ ": expected " ++ type_name(st, expected) ++ ", found " ++ type_name(st, actual))
     return false
@@ -704,6 +745,54 @@ fn is_arena_ffi(name: String) -> bool {
         str_eq(name, "keel_arena_used") || str_eq(name, "keel_arena_live")
 }
 
+fn function_type(st: CompilerState, pos: i64, params: i64, ret: i64, effects: i64) -> i64 {
+    if ret < 0 || contains_number(params, -1) {
+        return -1
+    }
+    let types: i64 = ivec_new()
+    let _ret: i64 = ivec_push(types, ret)
+    let _effects: i64 = ivec_push(types, effects)
+    let mut i: i64 = 0
+    while i < ivec_len(params) {
+        let _param: i64 = ivec_push(types, ivec_get(params, i))
+        i += 1
+    }
+    return intern_type(st, pos, 12, types)
+}
+
+fn function_value_type(st: CompilerState, id: i64) -> i64 {
+    return function_type(st, ivec_get(st.fn_positions, id), fn_param_types(st, id),
+        fn_ret(st, id), effect_mask(ivec_get(st.fn_flags, id)))
+}
+
+fn same_function_shape(st: CompilerState, expected: i64, actual: i64) -> bool {
+    if aggregate_kind(st, expected) != 12 || aggregate_kind(st, actual) != 12 {
+        return false
+    }
+    let destination: i64 = member_types(st, expected)
+    let source: i64 = member_types(st, actual)
+    if ivec_len(destination) != ivec_len(source) || ivec_get(destination, 0) != ivec_get(source, 0) {
+        return false
+    }
+    let mut i: i64 = 2
+    while i < ivec_len(destination) {
+        if ivec_get(destination, i) != ivec_get(source, i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn function_effects(st: CompilerState, ty: i64) -> i64 {
+    return type_component(st, ty, 1)
+}
+
+fn function_compatible(st: CompilerState, expected: i64, actual: i64) -> bool {
+    return same_function_shape(st, expected, actual) &&
+        effect_superset(function_effects(st, actual), function_effects(st, expected))
+}
+
 fn key_type(st: CompilerState, pos: i64, payload: i64, id: i64) -> i64 {
     if payload < 0 {
         return -1
@@ -879,7 +968,7 @@ fn error_member_index(st: CompilerState, union_ty: i64, member: i64) -> i64 {
 
 fn assignable(st: CompilerState, expected: i64, actual: i64) -> bool {
     return expected == actual || key_compatible(st, expected, actual) ||
-        error_member_index(st, expected, actual) >= 0
+        function_compatible(st, expected, actual) || error_member_index(st, expected, actual) >= 0
 }
 
 fn can_widen_error(st: CompilerState, expected: i64, actual: i64) -> bool {
