@@ -25,7 +25,7 @@ for t in toks[idx:]:
         out.append(t)
 
 # When linking C++ static archives via lld directly, we also need libstdc++ and libgcc_s
-for extra in ["-lstdc++", "-lpthread"]:
+for extra in ["/usr/lib/gcc/x86_64-linux-gnu/12/libstdc++.so", "/usr/lib/gcc/x86_64-linux-gnu/12/../../../x86_64-linux-gnu/libgcc_s.so.1", "-lpthread"]:
     if extra not in seen:
         out.append(extra)
 

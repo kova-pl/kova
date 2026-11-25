@@ -457,8 +457,11 @@ private:
                         if (!builder_.GetInsertBlock()->hasTerminator()) {
                             builder_.CreateRet(coerce_value(v, s.value->type, cur_fn_ret_));
                         }
-                    } else if (!builder_.GetInsertBlock()->hasTerminator()) {
-                        builder_.CreateRetVoid();
+                    } else {
+                        if (s.value) (void)emit_expr(*s.value);
+                        if (!builder_.GetInsertBlock()->hasTerminator()) {
+                            builder_.CreateRetVoid();
+                        }
                     }
                 } else if constexpr (std::is_same_v<T, ir::IrExprStmt>) {
                     (void)emit_expr(*s.expr);

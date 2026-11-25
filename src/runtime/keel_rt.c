@@ -121,7 +121,9 @@ void* keel_arena_alloc(void* mgr, int64_t size) {
 const char* keel_str_concat(const char* a, const char* b) {
     const size_t la = a ? strlen(a) : 0;
     const size_t lb = b ? strlen(b) : 0;
-    char* out = (char*)keel_arena_alloc(NULL, (int64_t)(la + lb + 1));
+    char* out = (g_mem_depth > 0)
+                    ? (char*)keel_arena_alloc(NULL, (int64_t)(la + lb + 1))
+                    : (char*)malloc(la + lb + 1);
     if (la > 0) memcpy(out, a, la);
     if (lb > 0) memcpy(out + la, b, lb);
     out[la + lb] = '\0';
