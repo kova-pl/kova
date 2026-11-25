@@ -24,8 +24,10 @@
 #include <llvm/TargetParser/Triple.h>
 #include <lld/Common/Driver.h>
 
+#include <cmath>
 #include <cstdlib>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -44,6 +46,10 @@ LLD_HAS_DRIVER(elf)
 namespace keel::codegen {
 namespace {
 
+constexpr uint32_t kMaxUnicodeScalar = 0x10FFFF;
+constexpr uint32_t kFirstSurrogate = 0xD800;
+constexpr uint32_t kLastSurrogate = 0xDFFF;
+
 void ensure_native_target_initialized() {
     static const bool init = [] {
         llvm::InitializeNativeTarget();
@@ -52,6 +58,23 @@ void ensure_native_target_initialized() {
         return true;
     }();
     (void)init;
+}
+
+std::unique_ptr<llvm::TargetMachine> create_native_target_machine(bool release_opt, std::string& error_out) {
+    ensure_native_target_initialized();
+    const llvm::Triple triple(llvm::sys::getDefaultTargetTriple());
+    std::string target_err;
+    const auto* target = llvm::TargetRegistry::lookupTarget(triple, target_err);
+    if (!target) {
+        error_out = "LLVM lookupTarget failed: " + target_err;
+        return nullptr;
+    }
+    const auto opt_level = release_opt ? llvm::CodeGenOptLevel::Aggressive : llvm::CodeGenOptLevel::None;
+    std::unique_ptr<llvm::TargetMachine> tm(
+        target->createTargetMachine(triple, "generic", "", llvm::TargetOptions{}, llvm::Reloc::PIC_,
+                                    std::nullopt, opt_level));
+    if (!tm) error_out = "LLVM failed to create TargetMachine";
+    return tm;
 }
 
 std::string find_first_existing(std::initializer_list<std::string> candidates) {
@@ -63,11 +86,13 @@ std::string find_first_existing(std::initializer_list<std::string> candidates) {
 
 class LlvmLowerer {
 public:
-    LlvmLowerer(const ir::IrModule& mod, llvm::LLVMContext& ctx, bool release_opt = false)
+    LlvmLowerer(const ir::IrModule& mod, llvm::LLVMContext& ctx, const llvm::TargetMachine& tm, bool release_opt)
         : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx), release_opt_(release_opt) {
         if (release_opt_) devirt_ = ir::analyze_context_devirt(mod_);
         llvm_mod_ = std::make_unique<llvm::Module>(
             mod.package_name.empty() ? "keel_module" : mod.package_name, ctx_);
+        llvm_mod_->setTargetTriple(tm.getTargetTriple());
+        llvm_mod_->setDataLayout(tm.createDataLayout());
     }
 
     std::unique_ptr<llvm::Module> build(std::string& error_out) {
@@ -167,9 +192,10 @@ private:
                         case sema::PrimType::Kind::U32:
                         case sema::PrimType::Kind::Char: return i32_ty();
                         case sema::PrimType::Kind::I64:
-                        case sema::PrimType::Kind::U64:
+                        case sema::PrimType::Kind::U64: return i64_ty();
                         case sema::PrimType::Kind::ISize:
-                        case sema::PrimType::Kind::USize: return i64_ty();
+                        case sema::PrimType::Kind::USize:
+                            return llvm_mod_->getDataLayout().getIntPtrType(ctx_);
                         case sema::PrimType::Kind::I128:
                         case sema::PrimType::Kind::U128: return llvm::Type::getInt128Ty(ctx_);
                         case sema::PrimType::Kind::F32: return llvm::Type::getFloatTy(ctx_);
@@ -660,45 +686,52 @@ private:
         return builder_.CreateLoad(ut, slot);
     }
 
-    llvm::Value* emit_checked_i64_op(llvm::Intrinsic::ID intr_id, llvm::Value* l, llvm::Value* r) {
-        llvm::Function* fn = llvm::Intrinsic::getOrInsertDeclaration(llvm_mod_.get(), intr_id, {i64_ty()});
-        llvm::Value* pair = builder_.CreateCall(fn, {l, r});
-        llvm::Value* val = builder_.CreateExtractValue(pair, 0);
-        llvm::Value* ovf = builder_.CreateExtractValue(pair, 1);
-        emit_trap_branch(ovf, "integer overflow");
-        return val;
+    llvm::Value* emit_overflow_op(llvm::Intrinsic::ID id, llvm::Value* l, llvm::Value* r) {
+        auto* pair = builder_.CreateIntrinsic(id, {l->getType()}, {l, r});
+        emit_trap_branch(builder_.CreateExtractValue(pair, 1), "integer overflow");
+        return builder_.CreateExtractValue(pair, 0);
     }
 
     llvm::Value* emit_binary_op(TokenKind op, llvm::Value* l, llvm::Value* r, sema::SemTypeId ty) {
-        const bool is_fp = (ty == tp_.f64_type());
+        const bool is_fp = tp_.is_float_type(ty);
+        const bool signed_int = tp_.is_signed_int(ty);
+        auto* operand_ty = l->getType();
         switch (op) {
             case TokenKind::Plus:
             case TokenKind::PlusEq:
-                return is_fp ? builder_.CreateFAdd(l, r)
-                             : emit_checked_i64_op(llvm::Intrinsic::sadd_with_overflow, l, r);
+                if (is_fp) return builder_.CreateFAdd(l, r);
+                return emit_overflow_op(signed_int ? llvm::Intrinsic::sadd_with_overflow
+                                                   : llvm::Intrinsic::uadd_with_overflow, l, r);
             case TokenKind::Minus:
             case TokenKind::MinusEq:
-                return is_fp ? builder_.CreateFSub(l, r)
-                             : emit_checked_i64_op(llvm::Intrinsic::ssub_with_overflow, l, r);
+                if (is_fp) return builder_.CreateFSub(l, r);
+                return emit_overflow_op(signed_int ? llvm::Intrinsic::ssub_with_overflow
+                                                   : llvm::Intrinsic::usub_with_overflow, l, r);
             case TokenKind::Star:
             case TokenKind::StarEq:
-                return is_fp ? builder_.CreateFMul(l, r)
-                             : emit_checked_i64_op(llvm::Intrinsic::smul_with_overflow, l, r);
+                if (is_fp) return builder_.CreateFMul(l, r);
+                return emit_overflow_op(signed_int ? llvm::Intrinsic::smul_with_overflow
+                                                   : llvm::Intrinsic::umul_with_overflow, l, r);
             case TokenKind::Slash:
             case TokenKind::SlashEq: {
                 if (is_fp) return builder_.CreateFDiv(l, r);
-                emit_trap_branch(builder_.CreateICmpEQ(r, llvm::ConstantInt::get(i64_ty(), 0)), "division by zero");
+                emit_trap_branch(builder_.CreateICmpEQ(r, llvm::ConstantInt::get(operand_ty, 0)), "division by zero");
+                if (!signed_int) return builder_.CreateUDiv(l, r);
                 llvm::Value* is_min = builder_.CreateICmpEQ(
-                    l, llvm::ConstantInt::get(i64_ty(), static_cast<uint64_t>(INT64_MIN), true));
-                llvm::Value* is_neg1 = builder_.CreateICmpEQ(
-                    r, llvm::ConstantInt::get(i64_ty(), static_cast<uint64_t>(-1), true));
+                    l, llvm::ConstantInt::get(ctx_, llvm::APInt::getSignedMinValue(operand_ty->getIntegerBitWidth())));
+                llvm::Value* is_neg1 = builder_.CreateICmpEQ(r, llvm::ConstantInt::getAllOnesValue(operand_ty));
                 emit_trap_branch(builder_.CreateAnd(is_min, is_neg1), "signed division overflow (MIN / -1)");
                 return builder_.CreateSDiv(l, r);
             }
             case TokenKind::Percent:
-            case TokenKind::PercentEq:
-                emit_trap_branch(builder_.CreateICmpEQ(r, llvm::ConstantInt::get(i64_ty(), 0)), "modulo by zero");
-                return builder_.CreateSRem(l, r);
+            case TokenKind::PercentEq: {
+                emit_trap_branch(builder_.CreateICmpEQ(r, llvm::ConstantInt::get(operand_ty, 0)), "modulo by zero");
+                if (!signed_int) return builder_.CreateURem(l, r);
+                // Both 1 and -1 give remainder zero, and 1 also works with signed MIN.
+                auto* is_neg1 = builder_.CreateICmpEQ(r, llvm::ConstantInt::getAllOnesValue(operand_ty));
+                auto* divisor = builder_.CreateSelect(is_neg1, llvm::ConstantInt::get(operand_ty, 1), r);
+                return builder_.CreateSRem(l, divisor);
+            }
             case TokenKind::PlusPlus:  return builder_.CreateCall(fn_map_["keel_str_concat"], {l, r});
             case TokenKind::Amp:
             case TokenKind::AmpEq:     return builder_.CreateAnd(l, r);
@@ -707,27 +740,132 @@ private:
             case TokenKind::Caret:
             case TokenKind::CaretEq:   return builder_.CreateXor(l, r);
             case TokenKind::Shl:
-            case TokenKind::ShlEq: {
-                llvm::Value* oob = builder_.CreateICmpUGE(r, llvm::ConstantInt::get(i64_ty(), 64));
-                emit_trap_branch(oob, "shift count out of bounds");
-                return builder_.CreateShl(l, r);
-            }
+            case TokenKind::ShlEq:
             case TokenKind::Shr:
             case TokenKind::ShrEq: {
-                llvm::Value* oob = builder_.CreateICmpUGE(r, llvm::ConstantInt::get(i64_ty(), 64));
+                auto* width = llvm::ConstantInt::get(operand_ty, operand_ty->getIntegerBitWidth());
+                llvm::Value* oob = builder_.CreateICmpUGE(r, width);
                 emit_trap_branch(oob, "shift count out of bounds");
-                return builder_.CreateAShr(l, r);
+                if (op == TokenKind::Shl || op == TokenKind::ShlEq) return builder_.CreateShl(l, r);
+                return signed_int ? builder_.CreateAShr(l, r) : builder_.CreateLShr(l, r);
             }
             case TokenKind::EqEq:      return is_fp ? builder_.CreateFCmpOEQ(l, r) : builder_.CreateICmpEQ(l, r);
             case TokenKind::BangEq:    return is_fp ? builder_.CreateFCmpONE(l, r) : builder_.CreateICmpNE(l, r);
-            case TokenKind::Lt:        return is_fp ? builder_.CreateFCmpOLT(l, r) : builder_.CreateICmpSLT(l, r);
-            case TokenKind::Le:        return is_fp ? builder_.CreateFCmpOLE(l, r) : builder_.CreateICmpSLE(l, r);
-            case TokenKind::Gt:        return is_fp ? builder_.CreateFCmpOGT(l, r) : builder_.CreateICmpSGT(l, r);
-            case TokenKind::Ge:        return is_fp ? builder_.CreateFCmpOGE(l, r) : builder_.CreateICmpSGE(l, r);
+            case TokenKind::Lt:
+                return is_fp ? builder_.CreateFCmpOLT(l, r)
+                             : builder_.CreateICmp(signed_int ? llvm::CmpInst::ICMP_SLT : llvm::CmpInst::ICMP_ULT, l, r);
+            case TokenKind::Le:
+                return is_fp ? builder_.CreateFCmpOLE(l, r)
+                             : builder_.CreateICmp(signed_int ? llvm::CmpInst::ICMP_SLE : llvm::CmpInst::ICMP_ULE, l, r);
+            case TokenKind::Gt:
+                return is_fp ? builder_.CreateFCmpOGT(l, r)
+                             : builder_.CreateICmp(signed_int ? llvm::CmpInst::ICMP_SGT : llvm::CmpInst::ICMP_UGT, l, r);
+            case TokenKind::Ge:
+                return is_fp ? builder_.CreateFCmpOGE(l, r)
+                             : builder_.CreateICmp(signed_int ? llvm::CmpInst::ICMP_SGE : llvm::CmpInst::ICMP_UGE, l, r);
             case TokenKind::AmpAmp:    return builder_.CreateAnd(l, r);
             case TokenKind::PipePipe:  return builder_.CreateOr(l, r);
             default:                   return l;
         }
+    }
+
+    llvm::Value* emit_intop(const ir::IrIntOp& op, sema::SemTypeId result_type) {
+        auto* l = emit_expr(*op.lhs);
+        auto* r = emit_expr(*op.rhs);
+        auto* ty = l->getType();
+        const bool signed_int = tp_.is_signed_int(op.lhs->type);
+        const bool is_add = op.op_name.ends_with("_add");
+        const bool is_sub = op.op_name.ends_with("_sub");
+        if (op.op_name.starts_with("wrapping_") || op.op_name.starts_with("overflowing_")) {
+            if (is_add) return builder_.CreateAdd(l, r);
+            if (is_sub) return builder_.CreateSub(l, r);
+            return builder_.CreateMul(l, r);
+        }
+
+        const bool saturating = op.op_name.starts_with("saturating_");
+        if (saturating && is_add) {
+            return builder_.CreateIntrinsic(signed_int ? llvm::Intrinsic::sadd_sat : llvm::Intrinsic::uadd_sat,
+                                            {ty}, {l, r});
+        }
+        if (saturating && is_sub) {
+            return builder_.CreateIntrinsic(signed_int ? llvm::Intrinsic::ssub_sat : llvm::Intrinsic::usub_sat,
+                                            {ty}, {l, r});
+        }
+
+        auto id = signed_int ? llvm::Intrinsic::smul_with_overflow : llvm::Intrinsic::umul_with_overflow;
+        if (is_add) id = signed_int ? llvm::Intrinsic::sadd_with_overflow : llvm::Intrinsic::uadd_with_overflow;
+        if (is_sub) id = signed_int ? llvm::Intrinsic::ssub_with_overflow : llvm::Intrinsic::usub_with_overflow;
+        auto* pair = builder_.CreateIntrinsic(id, {ty}, {l, r});
+        auto* value = builder_.CreateExtractValue(pair, 0);
+        auto* overflow = builder_.CreateExtractValue(pair, 1);
+        auto* zero = llvm::ConstantInt::get(ty, 0);
+        if (saturating) {
+            llvm::Value* limit = llvm::ConstantInt::getAllOnesValue(ty);
+            if (signed_int) {
+                const auto width = ty->getIntegerBitWidth();
+                auto* negative = builder_.CreateICmpSLT(builder_.CreateXor(l, r), zero);
+                auto* min = llvm::ConstantInt::get(ctx_, llvm::APInt::getSignedMinValue(width));
+                auto* max = llvm::ConstantInt::get(ctx_, llvm::APInt::getSignedMaxValue(width));
+                limit = builder_.CreateSelect(negative, min, max);
+            }
+            return builder_.CreateSelect(overflow, limit, value);
+        }
+
+        auto* absent = llvm::Constant::getNullValue(llvm_type(result_type));
+        auto* option = builder_.CreateInsertValue(absent, builder_.CreateNot(overflow), 0);
+        return builder_.CreateInsertValue(option, builder_.CreateSelect(overflow, zero, value), 1);
+    }
+
+    llvm::Value* emit_float_to_int(llvm::Value* v, llvm::Type* target, bool signed_int) {
+        auto* source = v->getType();
+        const auto width = target->getIntegerBitWidth();
+        const auto upper = std::ldexp(1.0, signed_int ? width - 1 : width);
+        auto* below_upper = builder_.CreateFCmpOLT(v, llvm::ConstantFP::get(source, upper));
+
+        // Truncation toward zero permits fractions less than one past the lower limit.
+        const unsigned precision = source->isFloatTy() ? std::numeric_limits<float>::digits
+                                                       : std::numeric_limits<double>::digits;
+        llvm::Value* above_lower;
+        if (!signed_int || width <= precision) {
+            const auto lower = signed_int ? -upper - 1.0 : -1.0;
+            above_lower = builder_.CreateFCmpOGT(v, llvm::ConstantFP::get(source, lower));
+        } else {
+            // The next representable float below signed MIN already truncates out of range.
+            above_lower = builder_.CreateFCmpOGE(v, llvm::ConstantFP::get(source, -upper));
+        }
+        auto* in_range = builder_.CreateAnd(above_lower, below_upper);
+        emit_trap_branch(builder_.CreateNot(in_range), "float to integer cast out of range or NaN");
+        return signed_int ? builder_.CreateFPToSI(v, target) : builder_.CreateFPToUI(v, target);
+    }
+
+    llvm::Value* emit_cast(const ir::IrCast& cast) {
+        auto* v = emit_expr(*cast.expr);
+        const auto source = cast.expr->type;
+        if (!v || source == cast.target) return v;
+        auto* target = llvm_type(cast.target);
+        const bool signed_source = tp_.is_signed_int(source);
+        if (tp_.is_char_type(cast.target) && v->getType()->isIntegerTy()) {
+            const auto width = std::max(32u, v->getType()->getIntegerBitWidth());
+            auto* check_ty = llvm::IntegerType::get(ctx_, width);
+            auto* codepoint = builder_.CreateIntCast(v, check_ty, signed_source);
+            auto* too_high = builder_.CreateICmpUGT(codepoint, llvm::ConstantInt::get(check_ty, kMaxUnicodeScalar));
+            auto* surrogate_start = builder_.CreateICmpUGE(codepoint, llvm::ConstantInt::get(check_ty, kFirstSurrogate));
+            auto* surrogate_end = builder_.CreateICmpULE(codepoint, llvm::ConstantInt::get(check_ty, kLastSurrogate));
+            emit_trap_branch(builder_.CreateOr(too_high, builder_.CreateAnd(surrogate_start, surrogate_end)),
+                             "invalid unicode scalar value in char cast");
+            return builder_.CreateIntCast(codepoint, target, false);
+        }
+        if (tp_.is_int_type(cast.target)) {
+            if (tp_.is_float_type(source)) return emit_float_to_int(v, target, tp_.is_signed_int(cast.target));
+            if (v->getType()->isIntegerTy()) return builder_.CreateIntCast(v, target, signed_source);
+        }
+        if (tp_.is_float_type(cast.target)) {
+            if (tp_.is_float_type(source)) return builder_.CreateFPCast(v, target);
+            if (v->getType()->isIntegerTy()) {
+                return signed_source ? builder_.CreateSIToFP(v, target) : builder_.CreateUIToFP(v, target);
+            }
+        }
+        return v;
     }
 
     llvm::Value* emit_expr(const ir::IrExpr& expr) {
@@ -737,7 +875,8 @@ private:
                 if constexpr (std::is_same_v<T, ir::IrIntLit>) {
                     llvm::Type* it = llvm_type(expr.type);
                     return llvm::ConstantInt::get(it->isIntegerTy() ? it : static_cast<llvm::Type*>(i64_ty()),
-                                                  static_cast<uint64_t>(e.value), true);
+                                                  static_cast<uint64_t>(e.value), !tp_.is_unsigned_int(expr.type),
+                                                  /*ImplicitTrunc=*/true);
                 } else if constexpr (std::is_same_v<T, ir::IrFloatLit>) {
                     llvm::Type* ft = llvm_type(expr.type);
                     return llvm::ConstantFP::get(ft->isFloatingPointTy() ? ft : f64_ty(), e.value);
@@ -763,45 +902,7 @@ private:
                     builder_.CreateStore(init_val, heap_ptr);
                     return heap_ptr;
                 } else if constexpr (std::is_same_v<T, ir::IrIntOp>) {
-                    llvm::Value* l = emit_expr(*e.lhs);
-                    llvm::Value* r = emit_expr(*e.rhs);
-                    if (e.op_name == "wrapping_add" || e.op_name == "overflowing_add") return builder_.CreateAdd(l, r);
-                    if (e.op_name == "wrapping_sub" || e.op_name == "overflowing_sub") return builder_.CreateSub(l, r);
-                    if (e.op_name == "wrapping_mul" || e.op_name == "overflowing_mul") return builder_.CreateMul(l, r);
-                    if (e.op_name == "saturating_add") {
-                        auto* fn = llvm::Intrinsic::getOrInsertDeclaration(
-                            llvm_mod_.get(), llvm::Intrinsic::sadd_sat, {i64_ty()});
-                        return builder_.CreateCall(fn, {l, r});
-                    }
-                    if (e.op_name == "saturating_sub") {
-                        auto* fn = llvm::Intrinsic::getOrInsertDeclaration(
-                            llvm_mod_.get(), llvm::Intrinsic::ssub_sat, {i64_ty()});
-                        return builder_.CreateCall(fn, {l, r});
-                    }
-                    if (e.op_name == "saturating_mul") {
-                        auto* fn = llvm::Intrinsic::getOrInsertDeclaration(
-                            llvm_mod_.get(), llvm::Intrinsic::smul_with_overflow, {i64_ty()});
-                        auto* pair = builder_.CreateCall(fn, {l, r});
-                        auto* zero = llvm::ConstantInt::get(i64_ty(), 0);
-                        auto* negative = builder_.CreateICmpSLT(builder_.CreateXor(l, r), zero);
-                        auto* limit = builder_.CreateSelect(negative,
-                            llvm::ConstantInt::getSigned(i64_ty(), INT64_MIN),
-                            llvm::ConstantInt::getSigned(i64_ty(), INT64_MAX));
-                        return builder_.CreateSelect(builder_.CreateExtractValue(pair, 1), limit,
-                                                     builder_.CreateExtractValue(pair, 0));
-                    }
-                    llvm::Intrinsic::ID id = (e.op_name == "checked_add") ? llvm::Intrinsic::sadd_with_overflow
-                                           : (e.op_name == "checked_sub") ? llvm::Intrinsic::ssub_with_overflow
-                                                                          : llvm::Intrinsic::smul_with_overflow;
-                    auto* fn = llvm::Intrinsic::getOrInsertDeclaration(llvm_mod_.get(), id, {i64_ty()});
-                    llvm::Value* pair = builder_.CreateCall(fn, {l, r});
-                    llvm::Value* val = builder_.CreateExtractValue(pair, 0);
-                    llvm::Value* ovf = builder_.CreateExtractValue(pair, 1);
-                    llvm::Type* opt_t = llvm_type(expr.type);
-                    auto* slot = create_entry_alloca(opt_t, "chk.opt");
-                    builder_.CreateStore(builder_.CreateNot(ovf), builder_.CreateStructGEP(opt_t, slot, 0));
-                    builder_.CreateStore(val, builder_.CreateStructGEP(opt_t, slot, 1));
-                    return builder_.CreateLoad(opt_t, slot);
+                    return emit_intop(e, expr.type);
                 } else if constexpr (std::is_same_v<T, ir::IrEnumLit>) {
                     llvm::Type* et = llvm_type(expr.type);
                     auto* slot = create_entry_alloca(et, "enum_val");
@@ -826,7 +927,7 @@ private:
                 } else if constexpr (std::is_same_v<T, ir::IrUnary>) {
                     llvm::Value* v = emit_expr(*e.operand);
                     if (e.op == TokenKind::Minus) {
-                        return (expr.type == tp_.f64_type()) ? builder_.CreateFNeg(v) : builder_.CreateNeg(v);
+                        return tp_.is_float_type(expr.type) ? builder_.CreateFNeg(v) : builder_.CreateNeg(v);
                     }
                     if (e.op == TokenKind::Bang || e.op == TokenKind::Tilde) return builder_.CreateNot(v);
                     return v;
@@ -835,11 +936,7 @@ private:
                     llvm::Value* r = emit_expr(*e.rhs);
                     return emit_binary_op(e.op, l, r, e.lhs->type);
                 } else if constexpr (std::is_same_v<T, ir::IrCast>) {
-                    llvm::Value* v = emit_expr(*e.expr);
-                    if (e.expr->type == tp_.i64_type() && e.target == tp_.f64_type()) return builder_.CreateSIToFP(v, f64_ty());
-                    if (e.expr->type == tp_.f64_type() && e.target == tp_.i64_type()) return builder_.CreateFPToSI(v, i64_ty());
-                    if (e.expr->type == tp_.bool_type() && e.target == tp_.i64_type()) return builder_.CreateZExt(v, i64_ty());
-                    return v;
+                    return emit_cast(e);
                 } else if constexpr (std::is_same_v<T, ir::IrCall>) {
                     std::string target = e.callee;
                     if (target == "println" || target == "print_str" || target == "print_i64" ||
@@ -1320,8 +1417,11 @@ bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
                                std::string& ir_out,
                                std::string& error_out,
                                const CodegenOptions& opts) {
+    const auto tm = create_native_target_machine(opts.release_opt, error_out);
+    if (!tm) return false;
+
     llvm::LLVMContext ctx;
-    LlvmLowerer lowerer(mod, ctx, opts.release_opt);
+    LlvmLowerer lowerer(mod, ctx, *tm, opts.release_opt);
     auto llvm_mod = lowerer.build(error_out);
     if (!llvm_mod) return false;
     if (!opts.release_opt) {
@@ -1343,23 +1443,13 @@ bool LlvmBackend::compile_object(const ir::IrModule& mod,
                                  const std::string& obj_path,
                                  std::string& error_out,
                                  const CodegenOptions& opts) {
-    ensure_native_target_initialized();
+    const auto tm = create_native_target_machine(opts.release_opt, error_out);
+    if (!tm) return false;
 
     llvm::LLVMContext ctx;
-    LlvmLowerer lowerer(mod, ctx, opts.release_opt);
+    LlvmLowerer lowerer(mod, ctx, *tm, opts.release_opt);
     auto llvm_mod = lowerer.build(error_out);
     if (!llvm_mod) return false;
-
-    const std::string triple_str = llvm::sys::getDefaultTargetTriple();
-    const llvm::Triple triple(triple_str);
-    llvm_mod->setTargetTriple(triple);
-
-    std::string target_err;
-    const llvm::Target* target = llvm::TargetRegistry::lookupTarget(triple, target_err);
-    if (!target) {
-        error_out = "LLVM lookupTarget failed: " + target_err;
-        return false;
-    }
 
     if (!opts.release_opt) {
         llvm_mod->addModuleFlag(llvm::Module::Warning, "Dwarf Version", 5);
@@ -1370,15 +1460,6 @@ bool LlvmBackend::compile_object(const ir::IrModule& mod,
         dib.finalize();
     }
     if (opts.release_opt) run_release_o2(*llvm_mod);
-    llvm::TargetOptions opt;
-    const auto opt_lvl = opts.release_opt ? llvm::CodeGenOptLevel::Aggressive : llvm::CodeGenOptLevel::None;
-    std::unique_ptr<llvm::TargetMachine> tm(
-        target->createTargetMachine(triple, "generic", "", opt, llvm::Reloc::PIC_, std::nullopt, opt_lvl));
-    if (!tm) {
-        error_out = "LLVM failed to create TargetMachine";
-        return false;
-    }
-    llvm_mod->setDataLayout(tm->createDataLayout());
 
     std::error_code ec;
     llvm::raw_fd_ostream dest(obj_path, ec, llvm::sys::fs::OF_None);
