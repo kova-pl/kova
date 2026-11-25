@@ -1292,6 +1292,21 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
         }
         return type;
     };
+    const auto infer_variant = [&](const std::string& name) {
+        auto found = res_.types.find_enum_variant(expected, name);
+        if (found.ambiguous) {
+            diag_.error("E0205", node.span, "ambiguous error variant `." + name + "` in error union; qualify explicitly");
+            found.owner = kInvalidType;
+        } else if (found.owner == kInvalidType) {
+            if (res_.types.is_error_union(expected) ||
+                (expected < res_.types.size() && std::holds_alternative<EnumTypeSem>(res_.types.get(expected).kind))) {
+                diag_.error("E0201", node.span, "unknown variant `." + name + "`");
+            } else {
+                diag_.error("E0202", node.span, "variant `." + name + "` requires an expected enum or error union type");
+            }
+        }
+        return found;
+    };
 
     SemTypeId out = std::visit(
         [&](const auto& e) -> SemTypeId {
@@ -1311,6 +1326,14 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 return res_.types.void_type();
             } else if constexpr (std::is_same_v<T, ContextExpr>) {
                 return res_.types.unknown_type();
+            } else if constexpr (std::is_same_v<T, InferredVariantExpr>) {
+                const auto found = infer_variant(e.name);
+                if (found.owner == kInvalidType) return res_.types.error_type();
+                const auto& variant = std::get<EnumTypeSem>(res_.types.get(found.owner).kind).variants[found.index];
+                if (!variant.payload_types.empty()) {
+                    diag_.error("E0202", node.span, "variant `." + e.name + "` requires payload arguments");
+                }
+                return found.owner;
             } else if constexpr (std::is_same_v<T, IdentExpr>) {
                 if (e.path.size() == 1) {
                     const auto& name = e.path[0];
@@ -1479,6 +1502,14 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 return resolve_type(e.target);
             } else if constexpr (std::is_same_v<T, CallExpr>) {
                 const auto& callee_node = ast_.exprs.get(e.callee.index);
+                if (const auto* inferred = std::get_if<InferredVariantExpr>(&callee_node.kind)) {
+                    const auto found = infer_variant(inferred->name);
+                    if (found.owner == kInvalidType) return res_.types.error_type();
+                    const auto variant = std::get<EnumTypeSem>(res_.types.get(found.owner).kind).variants[found.index];
+                    check_call_args(e, variant.payload_types, 0, variant.name, node.span);
+                    for (auto arg : e.args) inherit_ref_scope(id, arg);
+                    return found.owner;
+                }
                 if (auto* fe = std::get_if<FieldExpr>(&callee_node.kind)) {
                     if (std::holds_alternative<ContextExpr>(ast_.exprs.get(fe->base.index).kind) &&
                         fe->field == "get") {
@@ -1960,7 +1991,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 bool first_arm = true;
                 bool covers_wildcard = false;
                 bool covers_bool[2] = {};
-                std::unordered_set<std::string> covered_variants;
+                std::unordered_map<SemTypeId, std::unordered_set<std::string>> covered_variants;
                 for (const auto& arm : e.arms) {
                     if (!arm.guard.valid()) {
                         if (std::holds_alternative<WildcardPat>(arm.pat.kind)) covers_wildcard = true;
@@ -1968,7 +1999,9 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     }
                     res_.symbols.push_scope();
                     if (auto* vp = std::get_if<VariantPat>(&arm.pat.kind)) {
-                        if (vp->variant == "Some" && res_.types.is_option(scr_t) && !vp->bindings.empty()) {
+                        if (vp->variant == "None" && res_.types.is_option(scr_t)) {
+                            // None has no payload to bind.
+                        } else if (vp->variant == "Some" && res_.types.is_option(scr_t) && !vp->bindings.empty()) {
                             SemTypeId in = std::get<OptionTypeSem>(res_.types.get(scr_t).kind).inner;
                             if (vp->bindings[0] != "_") res_.symbols.define_var(VarSymbol{vp->bindings[0], in, false, arm.span, 0, scrutinee_scope});
                         } else if (vp->variant == "Ok" && res_.types.is_result(scr_t) && !vp->bindings.empty()) {
@@ -1977,55 +2010,39 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         } else if (vp->variant == "Err" && res_.types.is_result(scr_t) && !vp->bindings.empty()) {
                             SemTypeId err = std::get<ResultTypeSem>(res_.types.get(scr_t).kind).err;
                             if (vp->bindings[0] != "_") res_.symbols.define_var(VarSymbol{vp->bindings[0], err, false, arm.span, 0, scrutinee_scope});
-                        } else if (vp->enum_name.empty() && res_.types.is_error_union(scr_t)) {
-                            const auto& eu = std::get<ErrorUnionTypeSem>(res_.types.get(scr_t).kind);
-                            std::vector<std::string> matched_enums;
-                            for (SemTypeId mid : eu.members) {
-                                if (mid < res_.types.size()) {
-                                    if (auto* en = std::get_if<EnumTypeSem>(&res_.types.get(mid).kind)) {
-                                        for (const auto& v : en->variants) {
-                                            if (v.name == vp->variant) {
-                                                matched_enums.push_back(en->name);
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
+                        } else if (scr_t < res_.types.size() &&
+                                   (res_.types.is_error_union(scr_t) ||
+                                    std::holds_alternative<EnumTypeSem>(res_.types.get(scr_t).kind))) {
+                            std::optional<SemTypeId> qualifier;
+                            if (!vp->enum_name.empty()) {
+                                const auto* en = std::get_if<EnumTypeSem>(&res_.types.get(scr_t).kind);
+                                qualifier = en && en->generic_name == vp->enum_name ? scr_t
+                                    : lookup_type(vp->enum_name).value_or(kInvalidType);
                             }
-                            if (matched_enums.size() > 1) {
+                            const auto found = res_.types.find_enum_variant(scr_t, vp->variant, qualifier);
+                            if (found.ambiguous) {
                                 diag_.error("E0205", arm.span,
-                                            "ambiguous error variant `." + vp->variant + "` in error union; qualify explicitly (e.g. `" +
-                                                matched_enums[0] + "." + vp->variant + "`)");
-                            }
-                        } else if (scr_t < res_.types.size()) {
-                            const SemTypeId qualified_tid = vp->enum_name.empty()
-                                                                ? scr_t
-                                                                : lookup_type(vp->enum_name).value_or(kInvalidType);
-                            SemTypeId enum_tid = scr_t;
-                            if (res_.types.is_error_union(scr_t) && qualified_tid != kInvalidType) {
-                                enum_tid = qualified_tid;
-                            }
-                            if (auto* en = std::get_if<EnumTypeSem>(&res_.types.get(enum_tid).kind)) {
-                                for (const auto& v : en->variants) {
-                                    if (v.name == vp->variant) {
-                                        if (qualified_tid == scr_t && !arm.guard.valid()) {
-                                            covered_variants.insert(v.name);
-                                        }
-                                        if (vp->bindings.size() != v.payload_types.size()) {
-                                            diag_.error("E0202", arm.pat.span,
-                                                        "enum variant `" + en->name + "." + v.name +
-                                                            "` pattern expects " + std::to_string(v.payload_types.size()) +
-                                                            " payload binding(s), got " + std::to_string(vp->bindings.size()));
-                                        }
-                                        for (size_t i = 0; i < vp->bindings.size() && i < v.payload_types.size(); ++i) {
-                                            if (vp->bindings[i] != "_") {
-                                                res_.symbols.define_var(VarSymbol{vp->bindings[i], v.payload_types[i], false, arm.span, 0, scrutinee_scope});
-                                            }
-                                        }
-                                        break;
+                                            "ambiguous error variant `." + vp->variant + "` in error union; qualify explicitly");
+                            } else if (found.owner == kInvalidType) {
+                                diag_.error("E0201", arm.pat.span, "unknown variant `" + vp->variant + "` in match");
+                            } else {
+                                const auto& en = std::get<EnumTypeSem>(res_.types.get(found.owner).kind);
+                                const auto& variant = en.variants[found.index];
+                                if (!arm.guard.valid()) covered_variants[found.owner].insert(variant.name);
+                                if (vp->bindings.size() != variant.payload_types.size()) {
+                                    diag_.error("E0202", arm.pat.span,
+                                                "enum variant `" + en.name + "." + variant.name +
+                                                    "` pattern expects " + std::to_string(variant.payload_types.size()) +
+                                                    " payload binding(s), got " + std::to_string(vp->bindings.size()));
+                                }
+                                for (size_t i = 0; i < vp->bindings.size() && i < variant.payload_types.size(); ++i) {
+                                    if (vp->bindings[i] != "_") {
+                                        res_.symbols.define_var(VarSymbol{vp->bindings[i], variant.payload_types[i], false, arm.span, 0, scrutinee_scope});
                                     }
                                 }
                             }
+                        } else if (!res_.types.is_error(scr_t) && !res_.types.is_unknown(scr_t)) {
+                            diag_.error("E0202", arm.pat.span, "variant pattern requires a matching enum, Option, or Result");
                         }
                     }
                     if (arm.guard.valid()) {
@@ -2040,14 +2057,24 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     res_.symbols.pop_scope();
                 }
                 if (!covers_wildcard && scr_t < res_.types.size()) {
-                    if (auto* en = std::get_if<EnumTypeSem>(&res_.types.get(scr_t).kind)) {
+                    const auto covers_enum = [&](SemTypeId member) {
+                        const auto* en = std::get_if<EnumTypeSem>(&res_.types.get(member).kind);
+                        if (!en) return false;
                         for (const auto& v : en->variants) {
-                            if (!covered_variants.contains(v.name)) {
+                            if (!covered_variants[member].contains(v.name)) {
                                 diag_.error("E0202", node.span,
                                             "non-exhaustive match: missing `" + en->name + "." + v.name + "`");
-                                break;
+                                return false;
                             }
                         }
+                        return true;
+                    };
+                    if (const auto* error_union = std::get_if<ErrorUnionTypeSem>(&res_.types.get(scr_t).kind)) {
+                        for (auto member : error_union->members) {
+                            if (!covers_enum(member)) break;
+                        }
+                    } else if (std::holds_alternative<EnumTypeSem>(res_.types.get(scr_t).kind)) {
+                        (void)covers_enum(scr_t);
                     } else if (scr_t == res_.types.bool_type() && (!covers_bool[false] || !covers_bool[true])) {
                         diag_.error("E0202", node.span, "non-exhaustive match: cover both `true` and `false` or add `_`");
                     } else if (res_.types.is_int(scr_t)) {

@@ -159,55 +159,13 @@ verify() {
     fi
 }
 
-verify_stage1() {
-    local command=$1 source="$fixtures/$2" code=${3:-} message=${4:-}
-    local label="${source#"$root_dir"/}" expected_stdout="${source%.keel}.stdout"
-    local status=0 failed=0
-    ((total += 1))
-
-    if [[ ! -f $source ]]; then
-        printf 'FAIL %s %s (source missing)\n' "$command" "$label" >&2
-        ((failures += 1))
-        return
-    fi
-
-    "$stage1" "$command" "$source" >stage1.stdout 2>stage1.stderr || status=$?
-    if [[ $command == run ]]; then
-        if ((status != 0)); then
-            printf '  Stage-1 exit %d, expected 0\n' "$status" >&2
-            failed=1
-        elif [[ ! -f $expected_stdout ]]; then
-            printf '  Expected stdout file missing: %s\n' "$expected_stdout" >&2
-            failed=1
-        elif ! cmp -s "$expected_stdout" stage1.stdout; then
-            printf '  Stage-1 stdout mismatch\n' >&2
-            diff -u -L Expected -L Stage-1 "$expected_stdout" stage1.stdout >&2 || true
-            failed=1
-        fi
-    elif ((status == 0 || status >= 126)); then
-        printf '  Stage-1 exit %d, expected a failed check\n' "$status" >&2
-        failed=1
-    elif ! grep -Eq "\.keel:[1-9][0-9]*:[1-9][0-9]*: error\[${code:-E[0-9]+}\]:.*${message:+($message)}" stage1.stderr; then
-        printf '  Stage-1 missing a source diagnostic%s%s\n' "${code:+ $code}" "${message:+ matching /$message/}" >&2
-        failed=1
-    fi
-
-    if ((failed)); then
-        printf 'FAIL %s %s\n' "$command" "$label" >&2
-        cat -- stage1.stderr >&2
-        ((failures += 1))
-    else
-        printf 'PASS %s %s\n' "$command" "$label"
-    fi
-}
-
 verify_issue3() {
     verify run "$fixtures/core_i3_pos_scalars.keel" 0
     verify check "$fixtures/core_i3_neg_implicit_conv.keel" 1 E0202
     verify check "$fixtures/core_i3_neg_lit_overflow.keel" 1 E0202
-    verify_stage1 run core_i3_pos_error_unions.keel
-    verify_stage1 check core_i3_neg_ambiguous_dot.keel E0205
-    verify_stage1 check core_i3_neg_distinct_unions.keel E0202
+    verify run "$fixtures/core_i3_pos_error_unions.keel" 0
+    verify check "$fixtures/core_i3_neg_ambiguous_dot.keel" 1 E0205
+    verify check "$fixtures/core_i3_neg_distinct_unions.keel" 1 E0202
 }
 
 bmeta_fingerprint() {

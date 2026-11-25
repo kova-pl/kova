@@ -19,6 +19,7 @@ private:
     const AstContext& ast_;
     const sema::SemaResult& sema_;
     std::string current_mono_fn_;
+    std::string current_pkg_;
     sema::SemTypeId current_fn_ret_ = sema::kInvalidType;
 
     struct DeferCleanup { ExprId expr; };

@@ -58,6 +58,12 @@ struct ErrorUnionTypeSem {
     std::vector<SemTypeId> members;
 };
 
+struct EnumVariantLookup {
+    SemTypeId owner = kInvalidType;
+    size_t index = 0;
+    bool ambiguous = false;
+};
+
 struct OptionTypeSem {
     SemTypeId inner = kInvalidType;
 };
@@ -377,6 +383,30 @@ public:
 
     [[nodiscard]] bool is_error_union(SemTypeId id) const noexcept {
         return id < types_.size() && std::holds_alternative<ErrorUnionTypeSem>(types_[id].kind);
+    }
+    [[nodiscard]] EnumVariantLookup find_enum_variant(SemTypeId id, std::string_view name,
+                                                     std::optional<SemTypeId> qualifier = {}) const {
+        EnumVariantLookup result;
+        const auto consider = [&](SemTypeId member) {
+            if (member >= types_.size() || (qualifier && member != *qualifier)) return;
+            const auto* type = std::get_if<EnumTypeSem>(&types_[member].kind);
+            if (!type) return;
+            for (size_t i = 0; i < type->variants.size(); ++i) {
+                if (type->variants[i].name != name) continue;
+                if (result.owner == kInvalidType) {
+                    result = {member, i, false};
+                } else {
+                    result.ambiguous = true;
+                }
+                break;
+            }
+        };
+        if (is_error_union(id)) {
+            for (auto member : std::get<ErrorUnionTypeSem>(types_[id].kind).members) consider(member);
+        } else {
+            consider(id);
+        }
+        return result;
     }
     [[nodiscard]] int error_union_member_index(SemTypeId union_id, SemTypeId member_id) const noexcept {
         if (!is_error_union(union_id)) return -1;

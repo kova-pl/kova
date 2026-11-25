@@ -126,6 +126,8 @@ IrFunction Lowerer::lower_fn(const FnDecl& fn, const std::string& mangled_name,
     out.name = mangled_name;
     out.ret_type = ret_type;
     current_fn_ret_ = ret_type;
+    const auto* signature = sema_.symbols.lookup_fn(mangled_name);
+    current_pkg_ = signature ? signature->defining_pkg : "";
     for (size_t i = 0; i < fn.params.size(); ++i) {
         sema::SemTypeId pt = i < param_types.size() ? param_types[i] : sema_.types.i64_type();
         out.params.push_back(IrParam{fn.params[i].name, pt});
@@ -299,6 +301,14 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
 IrExprPtr Lowerer::lower_expr(ExprId id) {
     const auto& node = ast_.exprs.get(id.index);
     const auto ty = sema_.type_of(id, current_mono_fn_);
+    const auto lower_variant = [&](sema::SemTypeId owner, const std::string& variant, const std::vector<ExprId>& args) {
+        const auto& en = std::get<sema::EnumTypeSem>(sema_.types.get(owner).kind);
+        const auto found = sema_.types.find_enum_variant(owner, variant);
+        std::vector<IrExprPtr> payload;
+        for (auto arg : args) payload.push_back(lower_expr(arg));
+        return std::make_unique<IrExpr>(IrExpr{ty,
+            IrEnumLit{en.name, variant, static_cast<int32_t>(found.index), std::move(payload)}});
+    };
 
     return std::visit(
         [&](const auto& e) -> IrExprPtr {
@@ -336,6 +346,8 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrBoolLit{e.value}});
             } else if constexpr (std::is_same_v<T, VoidExpr>) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrVoidLit{}});
+            } else if constexpr (std::is_same_v<T, InferredVariantExpr>) {
+                return lower_variant(ty, e.name, {});
             } else if constexpr (std::is_same_v<T, IdentExpr>) {
                 if (const auto* key = sema_.types.key(ty); key && key->nominal_id) {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{static_cast<int64_t>(key->nominal_id)}});
@@ -394,6 +406,9 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrIndirectCall{lower_expr(e.callee), std::move(args)}});
                 }
                 const auto& callee_node = ast_.exprs.get(e.callee.index);
+                if (const auto* inferred = std::get_if<InferredVariantExpr>(&callee_node.kind)) {
+                    return lower_variant(ty, inferred->name, e.args);
+                }
                 if (auto dit = sema_.dyn_calls.find(id.index); dit != sema_.dyn_calls.end()) {
                     if (auto* fe = std::get_if<FieldExpr>(&callee_node.kind)) {
                         std::vector<IrExprPtr> args;
@@ -418,15 +433,8 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     }
                     const auto base_ty = sema_.type_of(fe->base, current_mono_fn_);
                     if (base_ty < sema_.types.size()) {
-                        if (auto* en = std::get_if<sema::EnumTypeSem>(&sema_.types.get(base_ty).kind)) {
-                            int32_t tag = 0;
-                            for (size_t i = 0; i < en->variants.size(); ++i) {
-                                if (en->variants[i].name == fe->field) { tag = static_cast<int32_t>(i); break; }
-                            }
-                            std::vector<IrExprPtr> payload;
-                            for (auto a : e.args) payload.push_back(lower_expr(a));
-                            return std::make_unique<IrExpr>(
-                                IrExpr{ty, IrEnumLit{en->name, fe->field, tag, std::move(payload)}});
+                        if (std::holds_alternative<sema::EnumTypeSem>(sema_.types.get(base_ty).kind)) {
+                            return lower_variant(base_ty, fe->field, e.args);
                         }
                         if (!target.empty()) {
                             std::vector<IrExprPtr> args;
@@ -479,12 +487,8 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                                           ? std::get<sema::HeapRefSem>(sema_.types.get(base_ty).kind).inner
                                           : base_ty;
                 if (deref_ty < sema_.types.size()) {
-                    if (auto* en = std::get_if<sema::EnumTypeSem>(&sema_.types.get(deref_ty).kind)) {
-                        int32_t tag = 0;
-                        for (size_t i = 0; i < en->variants.size(); ++i) {
-                            if (en->variants[i].name == e.field) { tag = static_cast<int32_t>(i); break; }
-                        }
-                        return std::make_unique<IrExpr>(IrExpr{ty, IrEnumLit{en->name, e.field, tag, {}}});
+                    if (std::holds_alternative<sema::EnumTypeSem>(sema_.types.get(deref_ty).kind)) {
+                        return lower_variant(deref_ty, e.field, {});
                     }
                     if (auto* st = std::get_if<sema::StructTypeSem>(&sema_.types.get(deref_ty).kind)) {
                         uint32_t fidx = 0;
@@ -606,49 +610,35 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                                 ia.int_val = p.value ? 1 : 0;
                             } else if constexpr (std::is_same_v<P, VariantPat>) {
                                 ia.bindings = p.bindings;
-                                if (p.variant == "Some") {
+                                if (sema_.types.is_option(scr_t) && p.variant == "Some") {
                                     ia.pat_kind = IrMatchArm::PatKind::Some;
-                                    if (sema_.types.is_option(scr_t)) {
-                                        ia.binding_types.push_back(
-                                            std::get<sema::OptionTypeSem>(sema_.types.get(scr_t).kind).inner);
-                                    }
-                                } else if (p.variant == "None") {
+                                    ia.binding_types.push_back(
+                                        std::get<sema::OptionTypeSem>(sema_.types.get(scr_t).kind).inner);
+                                } else if (sema_.types.is_option(scr_t) && p.variant == "None") {
                                     ia.pat_kind = IrMatchArm::PatKind::None;
-                                } else if (p.variant == "Ok") {
+                                } else if (sema_.types.is_result(scr_t) && p.variant == "Ok") {
                                     ia.pat_kind = IrMatchArm::PatKind::Ok;
-                                    if (sema_.types.is_result(scr_t)) {
-                                        ia.binding_types.push_back(
-                                            std::get<sema::ResultTypeSem>(sema_.types.get(scr_t).kind).ok);
-                                    }
-                                } else if (p.variant == "Err") {
+                                    ia.binding_types.push_back(
+                                        std::get<sema::ResultTypeSem>(sema_.types.get(scr_t).kind).ok);
+                                } else if (sema_.types.is_result(scr_t) && p.variant == "Err") {
                                     ia.pat_kind = IrMatchArm::PatKind::Err;
-                                    if (sema_.types.is_result(scr_t)) {
-                                        ia.binding_types.push_back(
-                                            std::get<sema::ResultTypeSem>(sema_.types.get(scr_t).kind).err);
-                                    }
+                                    ia.binding_types.push_back(
+                                        std::get<sema::ResultTypeSem>(sema_.types.get(scr_t).kind).err);
                                 } else {
-                                    sema::SemTypeId etid = scr_t;
-                                    if (sema_.types.is_error_union(scr_t)) {
-                                        if (auto found = sema_.symbols.lookup_type(p.enum_name)) {
-                                            etid = *found;
-                                            ia.union_member_idx = sema_.types.error_union_member_index(scr_t, etid);
-                                            ia.pat_kind = IrMatchArm::PatKind::ErrorUnionVariant;
-                                        }
-                                    } else {
-                                        ia.pat_kind = IrMatchArm::PatKind::EnumVariant;
+                                    const bool is_union = sema_.types.is_error_union(scr_t);
+                                    std::optional<sema::SemTypeId> qualifier;
+                                    if (is_union && !p.enum_name.empty()) {
+                                        if (!current_pkg_.empty()) qualifier = sema_.symbols.lookup_type(current_pkg_ + "." + p.enum_name);
+                                        if (!qualifier) qualifier = sema_.symbols.lookup_type(p.enum_name);
                                     }
-                                    ia.enum_type = etid;
-                                    if (etid < sema_.types.size()) {
-                                        if (auto* en = std::get_if<sema::EnumTypeSem>(&sema_.types.get(etid).kind)) {
-                                            for (size_t i = 0; i < en->variants.size(); ++i) {
-                                                if (en->variants[i].name == p.variant) {
-                                                    ia.int_val = static_cast<int64_t>(i);
-                                                    ia.binding_types = en->variants[i].payload_types;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
+                                    const auto found = sema_.types.find_enum_variant(scr_t, p.variant, qualifier);
+                                    if (found.owner == sema::kInvalidType) return;
+                                    ia.pat_kind = is_union ? IrMatchArm::PatKind::ErrorUnionVariant : IrMatchArm::PatKind::EnumVariant;
+                                    ia.enum_type = found.owner;
+                                    ia.union_member_idx = sema_.types.error_union_member_index(scr_t, found.owner);
+                                    ia.int_val = static_cast<int64_t>(found.index);
+                                    const auto& en = std::get<sema::EnumTypeSem>(sema_.types.get(found.owner).kind);
+                                    ia.binding_types = en.variants[found.index].payload_types;
                                 }
                             }
                         },

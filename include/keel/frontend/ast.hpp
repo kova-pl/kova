@@ -113,6 +113,7 @@ struct CharExpr { std::string text; };
 struct BoolExpr { bool value = false; };
 struct VoidExpr {};
 struct ContextExpr {};
+struct InferredVariantExpr { std::string name; };
 struct IdentExpr {
     std::vector<std::string> path;
     std::vector<TypeId> type_args;
@@ -209,7 +210,7 @@ struct ErrorExpr {};
 struct ExprNode {
     Span span{};
     std::variant<
-        IntExpr, FloatExpr, StringExpr, CharExpr, BoolExpr, VoidExpr, ContextExpr,
+        IntExpr, FloatExpr, StringExpr, CharExpr, BoolExpr, VoidExpr, ContextExpr, InferredVariantExpr,
         IdentExpr, UnaryExpr, NewExpr, BinaryExpr, CastExpr, CallExpr, IndexExpr, FieldExpr,
         StructLitExpr, ArrayLitExpr, ClosureExpr, CatchExpr, BlockExpr, IfExpr, IfLetExpr,
         MatchExpr, WithExpr, ErrorExpr>

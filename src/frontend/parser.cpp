@@ -620,6 +620,7 @@ TypeId Parser::parse_return_type() {
         case TokenKind::Ident:
         case TokenKind::KwVoid:
         case TokenKind::LBracket:
+        case TokenKind::LParen:
         case TokenKind::KwDyn:
         case TokenKind::KwRef:
         case TokenKind::KwFn:
@@ -633,6 +634,11 @@ TypeId Parser::parse_return_type() {
 
 TypeId Parser::parse_primary_type() {
     const uint32_t start = cur().offset;
+    if (match(TokenKind::LParen)) {
+        const auto inner = parse_type();
+        expect(TokenKind::RParen, "`)`");
+        return inner;
+    }
     if (match(TokenKind::KwVoid)) {
         return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, VoidType{}});
     }
@@ -1009,6 +1015,12 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
         case TokenKind::KwContext: {
             auto t = advance();
             return ctx_.add_expr(ExprNode{t.span(), ContextExpr{}});
+        }
+        case TokenKind::Dot: {
+            advance();
+            const auto name = std::string(text_of(cur()));
+            expect(TokenKind::Ident, "a variant name after `.`");
+            return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, InferredVariantExpr{name}});
         }
         case TokenKind::Minus:
         case TokenKind::Bang:
@@ -1447,6 +1459,8 @@ void dump_expr(const AstContext& ctx, ExprId id, std::ostream& out, int depth) {
                 out << "(void)\n";
             } else if constexpr (std::is_same_v<T, ContextExpr>) {
                 out << "(context)\n";
+            } else if constexpr (std::is_same_v<T, InferredVariantExpr>) {
+                out << "(variant ." << v.name << ")\n";
             } else if constexpr (std::is_same_v<T, IdentExpr>) {
                 out << "(ident " << join_path(v.path) << ")\n";
             } else if constexpr (std::is_same_v<T, NewExpr>) {
