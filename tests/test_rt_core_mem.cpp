@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -290,6 +291,117 @@ static void test_slab_generations_and_borrows() {
           "slab pool returns its chunks");
 }
 
+constexpr uint64_t context_key = 17;
+
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+[[gnu::noinline]]
+#endif
+static std::thread::id running_thread() {
+    return std::this_thread::get_id();
+}
+
+struct BlockedWorker {
+    std::binary_semaphore entered{0}, leave{0};
+    std::thread::id id;
+};
+
+static void block_worker(void* arg) {
+    auto& worker = *static_cast<BlockedWorker*>(arg);
+    check(!keel_ctx_get(context_key), "other tasks do not see a pushed typed context");
+    worker.id = running_thread();
+    worker.entered.release();
+    check(worker.leave.try_acquire_for(std::chrono::seconds(10)), "worker release timed out");
+}
+
+struct ContextMigration {
+    keel_ws_sched_t* scheduler;
+    BlockedWorker original_worker;
+    std::binary_semaphore migrated{0};
+    std::thread::id from, to;
+};
+
+static void migrate_context(void* arg) {
+    auto& test = *static_cast<ContextMigration*>(arg);
+    auto* original_frame = keel_current_frame();
+    auto* inherited_arena = original_frame->mem_mgr;
+    auto* outer = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    auto* inner = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    check(outer && inner && inherited_arena && !keel_ctx_get(context_key),
+          "typed context starts empty and memory inherits via the parent frame");
+    int first = 1, second = 2;
+    keel_mem_push(outer);
+    keel_ctx_push(context_key, &first);
+    keel_mem_push(inner);
+    keel_ctx_push(context_key, &second);
+    test.from = running_thread();
+    check(keel_ws_sched_spawn(test.scheduler, block_worker, &test.original_worker) == KEEL_SPAWN_OK,
+          "queue a blocker on the original worker");
+    keel_coro_yield();
+    test.to = running_thread();
+    check(test.from != test.to && keel_mem_current() == inner &&
+              keel_current_frame()->mem_mgr == inner && keel_ctx_get(context_key) == &second,
+          "nested memory and typed context survive a worker migration");
+    keel_ctx_pop(context_key);
+    keel_mem_pop();
+    check(keel_mem_current() == outer && keel_ctx_get(context_key) == &first, "pop restores outer scopes");
+    keel_mem_pop();
+    keel_ctx_pop(context_key);
+    check(keel_current_frame() == original_frame && keel_mem_current() == inherited_arena &&
+              !keel_ctx_get(context_key), "last pop restores the original carrier frame");
+    keel_chunk_mgr_dispose(inner);
+    keel_chunk_mgr_dispose(outer);
+    test.migrated.release();
+}
+
+static void test_migrating_context() {
+    auto baseline = keel_global_chunk_pool_stats().checked_out;
+    int value = 1;
+    keel_ctx_push(context_key, &value);
+    auto* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    keel_mem_push(arena);
+    auto* scheduler = keel_ws_sched_create(2, 4);
+    check(scheduler && arena && keel_mem_current() == arena && keel_ctx_get(context_key) == &value,
+          "ordinary OS thread retains TLS context behavior");
+    BlockedWorker other_worker;
+    check(keel_ws_sched_spawn(scheduler, block_worker, &other_worker) == KEEL_SPAWN_OK &&
+              other_worker.entered.try_acquire_for(std::chrono::seconds(10)), "reserve the stealing worker");
+    ContextMigration migration{};
+    migration.scheduler = scheduler;
+    check(keel_ws_sched_spawn(scheduler, migrate_context, &migration) == KEEL_SPAWN_OK &&
+              migration.original_worker.entered.try_acquire_for(std::chrono::seconds(10)),
+          "original worker takes its locally queued blocker");
+    other_worker.leave.release();
+    check(migration.migrated.try_acquire_for(std::chrono::seconds(10)) &&
+              migration.from == migration.original_worker.id && migration.to == other_worker.id,
+          "the other worker stole the task");
+    migration.original_worker.leave.release();
+    keel_ws_sched_destroy(scheduler);
+    check(keel_mem_current() == arena && keel_ctx_get(context_key) == &value, "worker contexts stay isolated");
+    keel_mem_pop();
+    keel_ctx_pop(context_key);
+    keel_chunk_mgr_dispose(arena);
+
+    std::thread raw([] { check(keel_mem_current(), "lazy OS thread root arena"); });
+    raw.join();
+    check(keel_global_chunk_pool_stats().checked_out == baseline, "TLS arena returned at OS thread exit");
+
+    auto root_task = [](void*) {
+        auto* root = keel_mem_current();
+        check(root, "lazy domain root arena for an unscoped virtual thread");
+        keel_coro_yield();
+        check(keel_mem_current() == root, "unscoped virtual thread sees stable root arena");
+    };
+    scheduler = keel_ws_sched_create(2, 4);
+    check(scheduler && keel_ws_sched_spawn(scheduler, root_task, nullptr) == KEEL_SPAWN_OK,
+          "spawn unscoped root task");
+    keel_ws_sched_destroy(scheduler);
+    check(keel_global_chunk_pool_stats().checked_out == baseline + 1, "virtual root lives until domain teardown");
+    keel_rt_domain_shutdown();
+    check(keel_global_chunk_pool_stats().checked_out == baseline, "phase five returns the domain root arena");
+}
+
 int main() {
     test_atomic_budget();
     test_domain_shutdown();
@@ -297,4 +409,5 @@ int main() {
     test_chunk_and_budget_race();
     test_chunk_watermark_and_freeze();
     test_slab_generations_and_borrows();
+    test_migrating_context();
 }

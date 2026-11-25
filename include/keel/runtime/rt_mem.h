@@ -78,6 +78,11 @@ keel_pool_mgr_stats_t keel_pool_mgr_stats(const keel_pool_mgr_t* mgr);
  * slot is borrowed, leaving the pool intact for a subsequent attempt. */
 bool keel_pool_mgr_destroy(keel_pool_mgr_t* mgr);
 
+/* Compiler ABI for scoped memory. Pair pushes and pops on the same execution. */
+void* keel_mem_current(void);
+void keel_mem_push(void* mgr);
+void keel_mem_pop(void);
+
 #ifdef __cplusplus
 }
 #endif

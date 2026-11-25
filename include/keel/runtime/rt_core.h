@@ -84,6 +84,12 @@ bool keel_rt_record_fatal_packet(const char* kind, const char* message,
 const keel_fatal_packet_t* keel_rt_get_fatal_packet(void);
 void keel_rt_reset_fatal_packet_for_test(void);
 
+void keel_rt_domain_boot(void);
+void keel_rt_domain_shutdown(void);
+void keel_ctx_push(uint64_t type_id, const void* ptr);
+void keel_ctx_pop(uint64_t type_id);
+const void* keel_ctx_get(uint64_t type_id);
+
 void keel_rt_enter_shared_write_lock(void);
 void keel_rt_exit_shared_write_lock(void);
 keel_trap_action_t keel_rt_evaluate_trap(const char* kind, const char* msg);

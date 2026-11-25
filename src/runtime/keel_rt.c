@@ -1,5 +1,5 @@
 #include "keel/runtime/rt_core.h"
-#include "keel/runtime/rt_mem.h"
+#include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
 
 #include <stdbool.h>
@@ -20,6 +20,8 @@ static keel_domain_t g_default_domain;
 static _Atomic bool g_default_domain_booted;
 static atomic_flag g_default_domain_gate = ATOMIC_FLAG_INIT;
 
+static void destroy_runtime_roots(keel_domain_t* domain, keel_shutdown_phase_t phase, void* ctx);
+
 static void keel_lock_default_domain(void) {
     while (atomic_flag_test_and_set_explicit(&g_default_domain_gate, memory_order_acquire)) {}
 }
@@ -28,6 +30,8 @@ void keel_rt_domain_boot(void) {
     keel_lock_default_domain();
     if (!atomic_load_explicit(&g_default_domain_booted, memory_order_relaxed)) {
         keel_domain_boot(&g_default_domain, 1, 64LL * 1024LL * 1024LL, 0x9e3779b97f4a7c15ULL);
+        if (!keel_domain_on_shutdown(&g_default_domain, KEEL_SHUTDOWN_DESTROY_ROOT_MEM,
+                                     destroy_runtime_roots, NULL)) abort();
         atomic_store_explicit(&g_default_domain_booted, true, memory_order_release);
     }
     atomic_flag_clear_explicit(&g_default_domain_gate, memory_order_release);
@@ -38,6 +42,8 @@ void keel_rt_domain_shutdown(void) {
     if (atomic_load_explicit(&g_default_domain_booted, memory_order_relaxed)) {
         keel_domain_shutdown(&g_default_domain);
         atomic_store_explicit(&g_default_domain_booted, false, memory_order_release);
+    } else {
+        destroy_runtime_roots(NULL, KEEL_SHUTDOWN_DESTROY_ROOT_MEM, NULL);
     }
     atomic_flag_clear_explicit(&g_default_domain_gate, memory_order_release);
 }
@@ -100,16 +106,131 @@ void keel_assert_eq(int64_t a, int64_t b) {
 /* ============================================================
  * MemManager 64KB Chunk/Slab Bridge (`new T` & `with (mem: ...)`)
  * ============================================================ */
-#if defined(_MSC_VER) && !defined(__clang__)
-#define KEEL_THREAD_LOCAL __declspec(thread)
+#define KEEL_MEM_MAX_DEPTH 128
+#define KEEL_CTX_MAX_DEPTH 256
+
+typedef struct {
+    uint64_t type_id;
+    const void* ptr;
+} keel_ctx_entry_t;
+
+typedef struct {
+    keel_chunk_mgr_t* mem_stack[KEEL_MEM_MAX_DEPTH];
+    keel_ctx_entry_t ctx_stack[KEEL_CTX_MAX_DEPTH];
+    size_t mem_depth;
+    size_t ctx_depth;
+} keel_scope_stacks_t;
+
+typedef struct keel_scoped_frame {
+    keel_context_frame_t frame;
+    keel_context_frame_t* previous;
+    keel_scope_stacks_t stacks;
+    struct keel_scoped_frame* next;
+} keel_scoped_frame_t;
+
+static KEEL_THREAD_LOCAL keel_scope_stacks_t g_tls_scopes;
+static atomic_flag g_scoped_frames_gate = ATOMIC_FLAG_INIT;
+static keel_scoped_frame_t* g_scoped_frames;
+static _Atomic(keel_chunk_mgr_t*) g_virtual_root_arena;
+
+static void lock_scoped_frames(void) {
+    while (atomic_flag_test_and_set_explicit(&g_scoped_frames_gate, memory_order_acquire)) {}
+}
+
+static void unlock_scoped_frames(void) {
+    atomic_flag_clear_explicit(&g_scoped_frames_gate, memory_order_release);
+}
+
+static keel_scoped_frame_t* scoped_frame(keel_context_frame_t** slot, bool create) {
+    lock_scoped_frames();
+    keel_scoped_frame_t* frame = g_scoped_frames;
+    while (frame && &frame->frame != *slot) frame = frame->next;
+    unlock_scoped_frames();
+    if (frame || !create) return frame;
+
+    /* Install the extension in the carrier's own slot. The registry only
+     * identifies our frames, and keys never refer to recyclable carrier roots. */
+    frame = calloc(1, sizeof(*frame));
+    if (!frame) keel_trap("out of memory extending scoped context");
+    frame->frame = **slot;
+    frame->previous = *slot;
+    lock_scoped_frames();
+    frame->next = g_scoped_frames;
+    g_scoped_frames = frame;
+    unlock_scoped_frames();
+    *slot = &frame->frame;
+    return frame;
+}
+
+static void pop_scoped_frame(keel_context_frame_t** slot, keel_scoped_frame_t* frame) {
+    if (frame->stacks.ctx_depth || frame->stacks.mem_depth) return;
+    *frame->previous = frame->frame;
+    *slot = frame->previous;
+    lock_scoped_frames();
+    keel_scoped_frame_t** link = &g_scoped_frames;
+    while (*link != frame) link = &(*link)->next;
+    *link = frame->next;
+    unlock_scoped_frames();
+    free(frame);
+}
+
+#if defined(_WIN32)
+static INIT_ONCE arena_key_once = INIT_ONCE_STATIC_INIT;
+static DWORD arena_key;
+static void CALLBACK dispose_thread_arena(void* arg) { keel_chunk_mgr_dispose(arg); }
+static BOOL CALLBACK create_arena_key(PINIT_ONCE once, PVOID arg, PVOID* context) {
+    (void)once; (void)arg; (void)context;
+    arena_key = FlsAlloc(dispose_thread_arena);
+    return arena_key != FLS_OUT_OF_INDEXES;
+}
+static bool init_arena_key(void) {
+    return InitOnceExecuteOnce(&arena_key_once, create_arena_key, NULL, NULL) != 0;
+}
+static keel_chunk_mgr_t* get_thread_arena(void) { return FlsGetValue(arena_key); }
+static bool set_thread_arena(keel_chunk_mgr_t* arena) { return FlsSetValue(arena_key, arena) != 0; }
 #else
-#define KEEL_THREAD_LOCAL _Thread_local
+static pthread_once_t arena_key_once = PTHREAD_ONCE_INIT;
+static pthread_key_t arena_key;
+static bool arena_key_ready;
+static void dispose_thread_arena(void* arg) { keel_chunk_mgr_dispose(arg); }
+static void create_arena_key(void) { arena_key_ready = pthread_key_create(&arena_key, dispose_thread_arena) == 0; }
+static bool init_arena_key(void) { return pthread_once(&arena_key_once, create_arena_key) == 0 && arena_key_ready; }
+static keel_chunk_mgr_t* get_thread_arena(void) { return pthread_getspecific(arena_key); }
+static bool set_thread_arena(keel_chunk_mgr_t* arena) { return pthread_setspecific(arena_key, arena) == 0; }
 #endif
 
-#define KEEL_MEM_MAX_DEPTH 128
-static KEEL_THREAD_LOCAL keel_chunk_mgr_t* g_mem_stack[KEEL_MEM_MAX_DEPTH];
-static KEEL_THREAD_LOCAL size_t g_mem_depth = 0;
-static KEEL_THREAD_LOCAL keel_chunk_mgr_t* g_root_arena = NULL;
+static keel_chunk_mgr_t* thread_root_arena(void) {
+    if (!init_arena_key()) return NULL;
+    keel_chunk_mgr_t* arena = get_thread_arena();
+    if (arena) return arena;
+    arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    if (arena && !set_thread_arena(arena)) {
+        keel_chunk_mgr_dispose(arena);
+        return NULL;
+    }
+    return arena;
+}
+
+static keel_chunk_mgr_t* virtual_root_arena(void) {
+    if (!atomic_load_explicit(&g_default_domain_booted, memory_order_acquire)) keel_rt_domain_boot();
+    keel_chunk_mgr_t* existing = atomic_load_explicit(&g_virtual_root_arena, memory_order_acquire);
+    if (existing) return existing;
+    keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    if (!arena) return NULL;
+    if (atomic_compare_exchange_strong_explicit(&g_virtual_root_arena, &existing, arena,
+                                                 memory_order_acq_rel, memory_order_acquire)) return arena;
+    keel_chunk_mgr_dispose(arena);
+    return existing;
+}
+
+static void destroy_runtime_roots(keel_domain_t* domain, keel_shutdown_phase_t phase, void* ctx) {
+    (void)domain; (void)phase; (void)ctx;
+    keel_chunk_mgr_dispose(atomic_exchange_explicit(&g_virtual_root_arena, NULL, memory_order_acq_rel));
+    if (init_arena_key()) {
+        keel_chunk_mgr_t* arena = get_thread_arena();
+        if (arena && set_thread_arena(NULL)) keel_chunk_mgr_dispose(arena);
+    }
+}
 
 void* keel_arena_create(int64_t capacity) {
     if (capacity <= 0) capacity = (int64_t)KEEL_CHUNK_SIZE;
@@ -132,20 +253,36 @@ int64_t keel_arena_live(void* mgr) {
 }
 
 void* keel_mem_current(void) {
-    if (g_mem_depth > 0) return g_mem_stack[g_mem_depth - 1];
-    if (!g_root_arena) {
-        g_root_arena = keel_chunk_mgr_create((int64_t)KEEL_CHUNK_SIZE);
+    keel_current_carrier_t carrier = keel_current_carrier();
+    if (!carrier.hooks->is_coro) {
+        return g_tls_scopes.mem_depth ? keel_current_frame()->mem_mgr : thread_root_arena();
     }
-    return g_root_arena;
+
+    keel_context_frame_t** slot = keel_current_frame_slot();
+    keel_scoped_frame_t* frame = scoped_frame(slot, false);
+    if ((*slot)->mem_mgr || (frame && frame->stacks.mem_depth)) return (*slot)->mem_mgr;
+    return virtual_root_arena();
 }
 
 void keel_mem_push(void* mgr) {
-    if (g_mem_depth >= KEEL_MEM_MAX_DEPTH) keel_trap("context.mem stack overflow");
-    g_mem_stack[g_mem_depth++] = (keel_chunk_mgr_t*)mgr;
+    keel_current_carrier_t carrier = keel_current_carrier();
+    keel_context_frame_t** slot = keel_current_frame_slot();
+    keel_scoped_frame_t* frame = carrier.hooks->is_coro ? scoped_frame(slot, true) : NULL;
+    keel_scope_stacks_t* stacks = frame ? &frame->stacks : &g_tls_scopes;
+    if (stacks->mem_depth >= KEEL_MEM_MAX_DEPTH) keel_trap("context.mem stack overflow");
+    stacks->mem_stack[stacks->mem_depth++] = (*slot)->mem_mgr;
+    (*slot)->mem_mgr = mgr;
 }
 
 void keel_mem_pop(void) {
-    if (g_mem_depth > 0) --g_mem_depth;
+    keel_current_carrier_t carrier = keel_current_carrier();
+    keel_context_frame_t** slot = keel_current_frame_slot();
+    keel_scoped_frame_t* frame = carrier.hooks->is_coro ? scoped_frame(slot, false) : NULL;
+    if (carrier.hooks->is_coro && !frame) return;
+    keel_scope_stacks_t* stacks = frame ? &frame->stacks : &g_tls_scopes;
+    if (stacks->mem_depth == 0) return;
+    (*slot)->mem_mgr = stacks->mem_stack[--stacks->mem_depth];
+    if (frame) pop_scoped_frame(slot, frame);
 }
 
 void* keel_arena_alloc(void* mgr, int64_t size) {
@@ -162,46 +299,49 @@ void* keel_arena_alloc(void* mgr, int64_t size) {
 const char* keel_str_concat(const char* a, const char* b) {
     const size_t la = a ? strlen(a) : 0;
     const size_t lb = b ? strlen(b) : 0;
-    char* out = (g_mem_depth > 0)
-                    ? (char*)keel_arena_alloc(NULL, (int64_t)(la + lb + 1))
-                    : (char*)malloc(la + lb + 1);
+    keel_current_carrier_t carrier = keel_current_carrier();
+    bool scoped = g_tls_scopes.mem_depth > 0;
+    if (carrier.hooks->is_coro) {
+        keel_context_frame_t** slot = keel_current_frame_slot();
+        keel_scoped_frame_t* frame = scoped_frame(slot, false);
+        scoped = (*slot)->mem_mgr || (frame && frame->stacks.mem_depth);
+    }
+    char* out = scoped ? (char*)keel_arena_alloc(NULL, (int64_t)(la + lb + 1))
+                       : (char*)malloc(la + lb + 1);
+    if (!out) keel_trap("out of memory concatenating string");
     if (la > 0) memcpy(out, a, la);
     if (lb > 0) memcpy(out + la, b, lb);
     out[la + lb] = '\0';
     return out;
 }
 
-/* ============================================================
- * Scoped @context_value Stack (`with (...)` & `context.get[T]()`)
- * ============================================================ */
-typedef struct {
-    uint64_t type_id;
-    const void* ptr;
-} keel_ctx_entry_t;
-
-#define KEEL_CTX_MAX_DEPTH 256
-static KEEL_THREAD_LOCAL keel_ctx_entry_t g_ctx_stack[KEEL_CTX_MAX_DEPTH];
-static KEEL_THREAD_LOCAL size_t g_ctx_depth = 0;
-
 void keel_ctx_push(uint64_t type_id, const void* ptr) {
-    if (g_ctx_depth >= KEEL_CTX_MAX_DEPTH) keel_trap("context stack overflow");
-    g_ctx_stack[g_ctx_depth].type_id = type_id;
-    g_ctx_stack[g_ctx_depth].ptr = ptr;
-    ++g_ctx_depth;
+    keel_current_carrier_t carrier = keel_current_carrier();
+    keel_scoped_frame_t* frame = carrier.hooks->is_coro ? scoped_frame(keel_current_frame_slot(), true) : NULL;
+    keel_scope_stacks_t* stacks = frame ? &frame->stacks : &g_tls_scopes;
+    if (stacks->ctx_depth >= KEEL_CTX_MAX_DEPTH) keel_trap("context stack overflow");
+    stacks->ctx_stack[stacks->ctx_depth++] = (keel_ctx_entry_t){type_id, ptr};
 }
 
 void keel_ctx_pop(uint64_t type_id) {
-    if (g_ctx_depth == 0) return;
-    if (g_ctx_stack[g_ctx_depth - 1].type_id == type_id) {
-        --g_ctx_depth;
+    keel_current_carrier_t carrier = keel_current_carrier();
+    keel_context_frame_t** slot = keel_current_frame_slot();
+    keel_scoped_frame_t* frame = carrier.hooks->is_coro ? scoped_frame(slot, false) : NULL;
+    if (carrier.hooks->is_coro && !frame) return;
+    keel_scope_stacks_t* stacks = frame ? &frame->stacks : &g_tls_scopes;
+    if (stacks->ctx_depth && stacks->ctx_stack[stacks->ctx_depth - 1].type_id == type_id) {
+        --stacks->ctx_depth;
+        if (frame) pop_scoped_frame(slot, frame);
     }
 }
 
 const void* keel_ctx_get(uint64_t type_id) {
-    for (size_t i = g_ctx_depth; i > 0; --i) {
-        if (g_ctx_stack[i - 1].type_id == type_id) {
-            return g_ctx_stack[i - 1].ptr;
-        }
+    keel_current_carrier_t carrier = keel_current_carrier();
+    keel_scoped_frame_t* frame = carrier.hooks->is_coro ? scoped_frame(keel_current_frame_slot(), false) : NULL;
+    if (carrier.hooks->is_coro && !frame) return NULL;
+    const keel_scope_stacks_t* stacks = frame ? &frame->stacks : &g_tls_scopes;
+    for (size_t i = stacks->ctx_depth; i > 0; --i) {
+        if (stacks->ctx_stack[i - 1].type_id == type_id) return stacks->ctx_stack[i - 1].ptr;
     }
     return NULL;
 }
