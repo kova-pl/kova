@@ -439,14 +439,7 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrUnary{e.op, lower_expr(e.operand)}});
             } else if constexpr (std::is_same_v<T, BinaryExpr>) {
                 if (e.op == TokenKind::KwOrelse) {
-                    IrOrelse o;
-                    o.lhs = lower_expr(e.lhs);
-                    if (auto* blk = std::get_if<BlockExpr>(&ast_.exprs.get(e.rhs.index).kind)) {
-                        for (auto st : blk->stmts) lower_stmt(st, o.fallback_stmts);
-                        if (blk->tail.valid()) o.fallback = lower_expr(blk->tail);
-                    } else {
-                        o.fallback = lower_expr(e.rhs);
-                    }
+                    IrOrelse o{lower_expr(e.lhs), {}, lower_expr(e.rhs)};
                     return std::make_unique<IrExpr>(IrExpr{ty, std::move(o)});
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, IrBinary{e.op, lower_expr(e.lhs), lower_expr(e.rhs)}});
@@ -575,15 +568,7 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(sl)});
             } else if constexpr (std::is_same_v<T, CatchExpr>) {
-                IrCatch c;
-                c.lhs = lower_expr(e.lhs);
-                c.err_binding = e.err_binding;
-                if (auto* blk = std::get_if<BlockExpr>(&ast_.exprs.get(e.handler.index).kind)) {
-                    for (auto s : blk->stmts) lower_stmt(s, c.handler_stmts);
-                    if (blk->tail.valid()) c.handler_tail = lower_expr(blk->tail);
-                } else {
-                    c.handler_tail = lower_expr(e.handler);
-                }
+                IrCatch c{lower_expr(e.lhs), e.err_binding, {}, lower_expr(e.handler)};
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(c)});
             } else if constexpr (std::is_same_v<T, BlockExpr>) {
                 IrWithExpr w;
@@ -605,22 +590,8 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 cleanup_scopes_.pop_back();
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(w)});
             } else if constexpr (std::is_same_v<T, IfExpr>) {
-                IrIfExpr ie;
-                ie.cond = lower_expr(e.cond);
-                if (auto* tb = std::get_if<BlockExpr>(&ast_.exprs.get(e.then_branch.index).kind)) {
-                    for (auto s : tb->stmts) lower_stmt(s, ie.then_stmts);
-                    if (tb->tail.valid()) ie.then_tail = lower_expr(tb->tail);
-                } else {
-                    ie.then_tail = lower_expr(e.then_branch);
-                }
-                if (e.else_branch.valid()) {
-                    if (auto* eb = std::get_if<BlockExpr>(&ast_.exprs.get(e.else_branch.index).kind)) {
-                        for (auto s : eb->stmts) lower_stmt(s, ie.else_stmts);
-                        if (eb->tail.valid()) ie.else_tail = lower_expr(eb->tail);
-                    } else {
-                        ie.else_tail = lower_expr(e.else_branch);
-                    }
-                }
+                IrIfExpr ie{lower_expr(e.cond), {}, lower_expr(e.then_branch), {},
+                    e.else_branch.valid() ? lower_expr(e.else_branch) : nullptr};
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(ie)});
             } else if constexpr (std::is_same_v<T, MatchExpr>) {
                 IrMatch match;

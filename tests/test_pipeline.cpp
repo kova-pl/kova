@@ -578,6 +578,25 @@ fn main() -> i64 {
     }
 }
 
+void test_tail_call_after_expression_cleanup() {
+    const TestSources files("tail_call_cleanup");
+    const auto path = files.put("tail.keel", R"(
+fn finish(n: i64) -> i64 { println("tail"); return n }
+fn relay(n: i64) -> i64 {
+    let value = if @likely(n == 0) { defer println("cleanup"); n + 1 } else { n }
+    @must_tail return finish(value)
+}
+fn main() -> i64 {
+    assert_eq(relay(0), 1)
+    assert_eq(relay(2), 2)
+    return 0
+}
+)");
+    int rc = -1;
+    const auto output = compile_and_run_keel(path, "tail_call_cleanup", rc);
+    check(rc == 0 && output == "cleanup\ntail\ntail\n", "musttail follows completed expression-local defers");
+}
+
 void test_explicit_aggregate_layout() {
     const TestSources files("explicit_layout");
     const auto path = files.put("layout.keel", R"(
@@ -2631,6 +2650,7 @@ int main() {
     test_wave1_trait_orphan_rule();
     test_issue7_comptime_and_annotations();
     test_annotation_codegen();
+    test_tail_call_after_expression_cleanup();
     test_explicit_aggregate_layout();
     test_stage0_template_execution();
     test_structural_patterns();
