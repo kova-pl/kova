@@ -1,0 +1,135 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+
+fn equality_function_name(ty: i64) -> String {
+    return "$value.eq." ++ i64_text(ty)
+}
+
+// Helpers evaluate each operand once and share code for repeated field types.
+fn value_equality_expr(st: CompilerState, ty: i64, left: String, right: String) -> String {
+    if ty != 1 && aggregate_kind(st, ty) == 0 {
+        return "(bin == " ++ left ++ " " ++ right ++ ")"
+    }
+    if !contains_number(st.equality_types, ty) {
+        let _type: i64 = ivec_push(st.equality_types, ty)
+    }
+    if ty == 1 {
+        return "(bin != (call keel_str_eq_cstr " ++ left ++ " " ++ right ++ ") (int 0))"
+    }
+    return "(call " ++ equality_function_name(ty) ++ " " ++ left ++ " " ++ right ++ ")"
+}
+
+fn equality_conjunction(left: String, right: String) -> String {
+    if str_eq(left, "(bool 1)") {
+        return right
+    }
+    return "(bin && " ++ left ++ " " ++ right ++ ")"
+}
+
+fn struct_equality_expr(st: CompilerState, ty: i64) -> String {
+    let types: i64 = member_types(st, ty)
+    let names: i64 = member_names(st, ty)
+    let mut equal: String = "(bool 1)"
+    let mut i: i64 = 0
+    while i < ivec_len(types) {
+        let field: String = " " ++ svec_get(names, i) ++ " " ++ i64_text(i) ++ ")"
+        let comparison: String = value_equality_expr(st, ivec_get(types, i), "(field (var lhs)" ++ field, "(field (var rhs)" ++ field)
+        equal = equality_conjunction(equal, comparison)
+        i += 1
+    }
+    return equal
+}
+
+fn equality_arm(pattern: String, branch: String) -> String {
+    return " (arm " ++ pattern ++ " " ++ branch ++ ")"
+}
+
+// Match both tags before comparing active payloads.
+fn matching_equality_arm(left_pattern: String, right_pattern: String, equal: String) -> String {
+    return equality_arm(left_pattern, "(match_expr bool (var rhs)" ++ equality_arm(right_pattern, equal) ++ " (default (bool 0)))")
+}
+
+fn wrapper_equality_arm(st: CompilerState, tag: String, payload: i64) -> String {
+    let ty: String = ty_to_kir(st, payload)
+    let equal: String = value_equality_expr(st, payload, "(var left)", "(var right)")
+    return matching_equality_arm(tag ++ ":left:" ++ ty, tag ++ ":right:" ++ ty, equal)
+}
+
+fn enum_equality_arms(st: CompilerState, ty: i64, prefix: String) -> String {
+    let arms: i64 = buf_new()
+    let variants: i64 = member_types(st, ty)
+    let mut tag: i64 = 0
+    while tag < ivec_len(variants) {
+        let payload: i64 = ivec_get(variants, tag)
+        let mut left: String = prefix ++ aggregate_name(st, ty) ++ ":" ++ i64_text(tag)
+        let mut right: String = left
+        let mut equal: String = "(bool 1)"
+        let mut i: i64 = 0
+        while i < ivec_len(payload) {
+            let mut separator: String = ","
+            if i == 0 {
+                separator = ":"
+            }
+            let field_ty: i64 = ivec_get(payload, i)
+            let suffix: String = i64_text(i) ++ ":" ++ ty_to_kir(st, field_ty)
+            left = left ++ separator ++ "left" ++ suffix
+            right = right ++ separator ++ "right" ++ suffix
+            let comparison: String = value_equality_expr(st, field_ty, "(var left" ++ i64_text(i) ++ ")", "(var right" ++ i64_text(i) ++ ")")
+            equal = equality_conjunction(equal, comparison)
+            i += 1
+        }
+        buf_push_str(arms, matching_equality_arm(left, right, equal))
+        tag += 1
+    }
+    return buf_as_str(arms)
+}
+
+fn tagged_equality_expr(st: CompilerState, ty: i64) -> String {
+    let start: String = "(match_expr bool (var lhs)"
+    let kind: i64 = aggregate_kind(st, ty)
+    if kind == 4 {
+        return start ++ matching_equality_arm("none", "none", "(bool 1)") ++ wrapper_equality_arm(st, "some", type_component(st, ty, 0)) ++ ")"
+    }
+    if kind == 5 {
+        return start ++ wrapper_equality_arm(st, "ok", type_component(st, ty, 0)) ++ wrapper_equality_arm(st, "err", type_component(st, ty, 1)) ++ ")"
+    }
+    if kind == 3 {
+        return start ++ enum_equality_arms(st, ty, "variant:") ++ ")"
+    }
+    let out: i64 = buf_new()
+    buf_push_str(out, start)
+    let members: i64 = member_types(st, ty)
+    let mut i: i64 = 0
+    while i < ivec_len(members) {
+        buf_push_str(out, enum_equality_arms(st, ivec_get(members, i), "errunion:" ++ i64_text(i) ++ ":"))
+        i += 1
+    }
+    buf_push_str(out, ")")
+    return buf_as_str(out)
+}
+
+fn emit_value_equality_functions(st: CompilerState) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.equality_types) {
+        let ty: i64 = ivec_get(st.equality_types, i)
+        if ty == 1 {
+            if lookup_fn(st, "keel_str_eq_cstr") < 0 {
+                emit_line(st, "EXT keel_str_eq_cstr i64 str str")
+            }
+        } else {
+            let kir_type: String = ty_to_kir(st, ty)
+            emit_line(st, "FN " ++ equality_function_name(ty) ++ " bool lhs:" ++ kir_type ++ " rhs:" ++ kir_type)
+            let mut equal: String = ""
+            if is_struct_type(st, ty) {
+                equal = struct_equality_expr(st, ty)
+            } else {
+                equal = tagged_equality_expr(st, ty)
+            }
+            emit_line(st, "RET " ++ equal)
+            emit_line(st, "ENDFN")
+        }
+        i += 1
+    }
+}
