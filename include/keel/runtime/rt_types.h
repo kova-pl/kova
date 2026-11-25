@@ -27,6 +27,9 @@ typedef struct {
 
 bool keel_utf8_validate(const uint8_t* data, size_t len);
 keel_str_t keel_str_from_utf8(const uint8_t* data, size_t len, bool* ok);
+/* Retain and slice require a live caller-owned or borrowed reference. Retained
+ * strings and slices own independent references to immutable bytes and may be
+ * passed to another execution through a synchronized handoff. */
 keel_str_t keel_str_retain(keel_str_t s);
 void keel_str_release(keel_str_t s);
 size_t keel_str_len(keel_str_t s);

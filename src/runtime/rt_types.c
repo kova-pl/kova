@@ -71,7 +71,7 @@ keel_str_t keel_str_from_utf8(const uint8_t* data, size_t len, bool* ok) {
 keel_str_t keel_str_retain(keel_str_t s) {
     if (s.u.sso.meta & 0x80) {
         keel_arc_buf_t* arc = (keel_arc_buf_t*)s.u.arc.arc_owner;
-        if (arc) atomic_fetch_add(&arc->refcount, 1);
+        if (arc) atomic_fetch_add_explicit(&arc->refcount, 1, memory_order_relaxed);
     }
     return s;
 }
@@ -79,7 +79,7 @@ keel_str_t keel_str_retain(keel_str_t s) {
 void keel_str_release(keel_str_t s) {
     if (s.u.sso.meta & 0x80) {
         keel_arc_buf_t* arc = (keel_arc_buf_t*)s.u.arc.arc_owner;
-        if (arc && atomic_fetch_sub(&arc->refcount, 1) == 1) {
+        if (arc && atomic_fetch_sub_explicit(&arc->refcount, 1, memory_order_acq_rel) == 1) {
             free(arc);
         }
     }

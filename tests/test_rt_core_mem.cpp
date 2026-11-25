@@ -1,6 +1,7 @@
 #include "keel/runtime/rt_alloc.h"
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_types.h"
 
 #include <array>
 #include <atomic>
@@ -402,6 +403,41 @@ static void test_migrating_context() {
     check(keel_global_chunk_pool_stats().checked_out == baseline, "phase five returns the domain root arena");
 }
 
+static void test_shared_string_arc() {
+    const char8_t utf8[] = u8"πshared🙂Keel memory across CPU cores漢字";
+    constexpr size_t len = sizeof(utf8) - 1;
+    bool ok = false;
+    keel_str_t shared = keel_str_from_utf8(reinterpret_cast<const uint8_t*>(utf8), len, &ok);
+    check(ok && keel_str_len(shared) == len, "construct a heap-backed UTF-8 string");
+    std::array<std::thread, 4> workers;
+    std::atomic<bool> start{false};
+    for (auto& worker : workers) {
+        worker = std::thread([owned = keel_str_retain(shared), &start, &utf8] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (unsigned i = 0; i < 20'000; ++i) {
+                auto clone = keel_str_retain(owned);
+                bool sliced = false;
+                auto large_slice = keel_str_slice(clone, 2, len - 6, &sliced);
+                check(sliced && keel_str_len(large_slice) == len - 8 &&
+                          keel_str_data(&large_slice) == keel_str_data(&owned) + 2,
+                      "large UTF-8 slice retains the original buffer");
+                keel_str_release(clone);
+                auto short_slice = keel_str_slice(owned, 0, 2, &sliced);
+                check(sliced && keel_str_len(short_slice) == 2 &&
+                          std::memcmp(keel_str_data(&short_slice), utf8, 2) == 0 &&
+                          std::memcmp(keel_str_data(&large_slice), utf8 + 2, len - 8) == 0,
+                      "shared bytes remain immutable after cloning and slicing");
+                keel_str_release(large_slice);
+                keel_str_release(short_slice);
+            }
+            keel_str_release(owned);
+        });
+    }
+    keel_str_release(shared);
+    start.store(true, std::memory_order_release);
+    for (auto& worker : workers) worker.join();
+}
+
 int main() {
     test_atomic_budget();
     test_domain_shutdown();
@@ -410,4 +446,5 @@ int main() {
     test_chunk_watermark_and_freeze();
     test_slab_generations_and_borrows();
     test_migrating_context();
+    test_shared_string_arc();
 }
