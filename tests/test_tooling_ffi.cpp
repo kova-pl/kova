@@ -1,4 +1,5 @@
 #include "keel/driver/driver.hpp"
+#include "keel/driver/query_session.hpp"
 #include "keel/sema/query_engine.hpp"
 
 #include <array>
@@ -81,11 +82,17 @@ void test_ffi_safety(const FixtureDirectory& fixtures) {
 @repr(.c) pub struct Outer { inner: Inner; items: [2][3]u8; ptr: *mut void; name: String }
 @repr(.c) pub struct Inner { count: u64 }
 pub extern "c" fn strchr(s: String, c: i32) -> *u8
+extern "c" fn malloc(size: usize) -> *mut i64
+extern "c" fn free(ptr: *mut void) -> void
 fn main() -> i64 {
     unsafe {
         let p = strchr("foo", 102)
         let expected: u8 = 102
-        if *p == expected { 0 } else { 1 }
+        let memory = malloc(8)
+        *memory = 6 * 7
+        let value = *memory
+        free(memory as *mut void)
+        if *p == expected && value == 42 { 0 } else { 1 }
     }
 }
 )");
@@ -276,6 +283,7 @@ fn check() -> i64 {
 
     const auto inspect = cli({"inspect", source.string()});
     require(inspect.status == 0 && inspect.out.find("\"kind\":\"inspect\"") != std::string::npos &&
+            inspect.out.find("\"snapshot_id\":\"") != std::string::npos &&
             inspect.out.find("\"package\":\"tooling\"") != std::string::npos &&
             inspect.out.find("\"name\":\"private_check\"") != std::string::npos &&
             inspect.out.find("\"type\":\"fn(i64) -> i64\"") != std::string::npos &&
@@ -355,6 +363,62 @@ void test_query_engine() {
             "overlapping subscribers must share one computation");
 }
 
+void test_semantic_query_session(const FixtureDirectory& fixtures) {
+    keel::driver::SemanticQuerySession session;
+    const auto producer = fixtures.write("meta_producer.keel", "package cache_dep\npub fn version() -> i64 { 1 }\n");
+    const auto compiled = session.analyze(producer.string());
+    require(compiled.value && compiled.value->bmeta(), "cannot emit dependency metadata");
+    fixtures.write("cache_dep.bmeta", compiled.value->bmeta()->canonical_json);
+
+    const auto user = fixtures.write("meta_user.keel", "import cache_dep\npub fn get() -> i64 { version() }\n");
+    const auto other = fixtures.write("independent.keel", "pub fn independent() -> bool { true }\n");
+    const auto first = session.analyze(user.string());
+    const auto independent = session.analyze(other.string());
+    require(first.value && first.value->bmeta() && independent.value && independent.value->bmeta(),
+            "expected checked artifacts with metadata");
+    const auto first_summary = first.value->bmeta();
+    const auto unchanged = session.analyze(user.string());
+    require(unchanged.snapshot->revision > first.snapshot->revision && unchanged.snapshot->id == first.snapshot->id &&
+            unchanged.value == first.value && unchanged.value->bmeta() == first_summary,
+            "unchanged sources must reuse the semantic artifact and its metadata");
+    const auto before = session.stats();
+
+    fixtures.write("meta_producer.keel", "package cache_dep\npub fn version() -> bool { true }\n");
+    const auto recompiled = session.analyze(producer.string());
+    require(recompiled.value && recompiled.value->bmeta(), "cannot emit revised dependency metadata");
+    fixtures.write("cache_dep.bmeta", recompiled.value->bmeta()->canonical_json);
+    const auto invalidated = session.analyze(user.string());
+    require(invalidated.snapshot->id != first.snapshot->id && invalidated.value != first.value &&
+            invalidated.value->diagnostics.has_errors() && !invalidated.value->bmeta() &&
+            first.value->bmeta() == first_summary && !first.value->diagnostics.has_errors(),
+            "changed .bmeta must invalidate only the new dependent view");
+    require(session.analyze(other.string()).value == independent.value &&
+            session.stats().cache_hits == before.cache_hits + 1 &&
+            session.stats().recomputes == before.recomputes + 2,
+            "unrelated entry should reuse its cached artifact");
+
+    const auto late_user = fixtures.write("late_user.keel", "import late_lib\nfn main() {}\n");
+    const auto missing = session.analyze(late_user.string());
+    require(missing.value->diagnostics.has_errors(), "missing import should produce a diagnostic");
+    fixtures.write("late_lib.keel", "package late_lib\npub fn found() -> bool { true }\n");
+    const auto resolved = session.analyze(late_user.string());
+    require(resolved.value != missing.value && !resolved.value->diagnostics.has_errors() &&
+            session.latest()->snapshot == resolved.snapshot && session.latest()->value == resolved.value,
+            "newly resolvable dependencies must replace a negative result atomically");
+
+    keel::driver::SemanticQueryOptions target;
+    target.target_triple = "aarch64-unknown-linux-gnu";
+    const auto reconfigured = session.analyze(other.string(), target);
+    require(reconfigured.snapshot->id != independent.snapshot->id && reconfigured.value != independent.value,
+            "semantic configuration must participate in the cache key");
+
+    std::stop_source stopped;
+    stopped.request_stop();
+    const auto cancelled = session.analyze(user.string(), {}, stopped.get_token());
+    require(!cancelled.snapshot && !cancelled.value && session.latest()->snapshot == reconfigured.snapshot,
+            "cancelled loads must not publish a snapshot");
+}
+
 }  // namespace
 
 int main() {
@@ -364,6 +428,7 @@ int main() {
         test_c_interop(fixtures);
         test_semantic_tooling(fixtures);
         test_query_engine();
+        test_semantic_query_session(fixtures);
         std::cout << "tooling and FFI tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

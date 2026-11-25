@@ -140,6 +140,7 @@ std::string ModuleLoader::resolve_import_path(const std::string& current_file,
 }
 
 bool ModuleLoader::load_file(const std::string& path, LoadedProgram& out, Span imported_at) {
+    if (subscriber_.stop_requested()) return false;
     if (visited_.contains(path)) return true;
     if (visiting_.contains(path)) {
         diag_.error("E0150", imported_at, "cyclic import detected involving `" + path + "`");
@@ -217,6 +218,7 @@ bool ModuleLoader::load_file(const std::string& path, LoadedProgram& out, Span i
 
     // Recursively load imported modules before appending current file's decls (topological order)
     for (const auto& imp : parsed.imports) {
+        if (subscriber_.stop_requested()) return false;
         if (imp.path.empty()) continue;
         std::string resolved = resolve_import_path(path, imp.path);
         if (resolved.empty()) {

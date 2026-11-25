@@ -179,10 +179,9 @@ public:
         }
     }
 
-    void inspect(std::ostream& out, const DiagEngine& diagnostics, std::string_view snapshot_id = {}) const {
-        out << "{\"schema_major\":1,\"schema_minor\":0,\"kind\":\"inspect\"";
-        if (!snapshot_id.empty()) out << ",\"snapshot_id\":" << json_string(snapshot_id);
-        out << ",\"payload\":{";
+    void inspect(std::ostream& out, const DiagEngine& diagnostics, std::string_view snapshot_id) const {
+        out << "{\"schema_major\":1,\"schema_minor\":0,\"kind\":\"inspect\",\"snapshot_id\":"
+            << json_string(snapshot_id) << ",\"payload\":{";
         write_symbols(out, false);
         out << ",\"context_keys\":[";
         bool first = true;

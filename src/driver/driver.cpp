@@ -8,10 +8,8 @@
 #include "keel/build/options.hpp"
 #include "keel/build/step_dag.hpp"
 #include "keel/comptime/eval.hpp"
-#include "keel/driver/loader.hpp"
+#include "keel/driver/query_session.hpp"
 #include "keel/frontend/formatter.hpp"
-#include <fstream>
-#include <sstream>
 #include "keel/ir/analysis.hpp"
 #include "keel/ir/lower.hpp"
 #include "keel/sema/bmeta.hpp"
@@ -19,7 +17,9 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string_view>
 
 namespace keel::driver {
@@ -45,6 +45,104 @@ void prepare_pointer_lowering(AstContext& ast, sema::TypePool& types) {
     }
 }
 
+void synthesize_test_runner(LoadedProgram& prog) {
+    std::vector<DeclId> extra_decls;
+    std::vector<StmtId> main_stmts;
+    struct CollectedTest { std::string name; ExprId body; Span span; };
+    std::vector<CollectedTest> collected;
+    for (auto did : prog.merged_file.decls) {
+        const auto& d = prog.ast.decls.get(did.index);
+        if (auto* td = std::get_if<TestDecl>(&d.kind)) {
+            collected.push_back(CollectedTest{td->name, td->body, d.span});
+        }
+    }
+    for (const auto& ct : collected) {
+        std::string fn_name = "__keel_test_" + std::to_string(extra_decls.size());
+        FnDecl tf;
+        tf.is_pub = false;
+        tf.name = fn_name;
+        tf.body = ct.body;
+        DeclId tfd = prog.ast.add_decl(DeclNode{ct.span, std::move(tf), "", "", std::nullopt});
+        extra_decls.push_back(tfd);
+        ExprId callee = prog.ast.add_expr(ExprNode{ct.span, IdentExpr{{fn_name}, {}}});
+        ExprId call = prog.ast.add_expr(ExprNode{ct.span, CallExpr{callee, {}}});
+        main_stmts.push_back(prog.ast.add_stmt(StmtNode{ct.span, ExprStmt{call}}));
+        ExprId pcallee = prog.ast.add_expr(ExprNode{ct.span, IdentExpr{{"println"}, {}}});
+        ExprId msg = prog.ast.add_expr(ExprNode{ct.span, StringExpr{"\"[PASS] " + ct.name + "\""}});
+        ExprId pcall = prog.ast.add_expr(ExprNode{ct.span, CallExpr{pcallee, {msg}}});
+        main_stmts.push_back(prog.ast.add_stmt(StmtNode{ct.span, ExprStmt{pcall}}));
+    }
+    for (auto ed : extra_decls) prog.merged_file.decls.push_back(ed);
+    // Add the synthetic runner entry point.
+    ExprId zero = prog.ast.add_expr(ExprNode{Span{}, IntExpr{"0"}});
+    main_stmts.push_back(prog.ast.add_stmt(StmtNode{Span{}, ReturnStmt{zero}}));
+    ExprId mblk = prog.ast.add_expr(ExprNode{Span{}, BlockExpr{false, std::move(main_stmts), ExprId{}}});
+    TypeId i64_ty = prog.ast.add_type(TypeNode{Span{}, NamedType{{"i64"}, {}}});
+    FnDecl mfn;
+    mfn.name = "main";
+    mfn.ret_type = i64_ty;
+    mfn.body = mblk;
+    prog.merged_file.decls.push_back(prog.ast.add_decl(DeclNode{Span{}, std::move(mfn), "", "", std::nullopt}));
+}
+
+comptime::ComptimeConfig semantic_config() {
+    comptime::ComptimeConfig config;
+    if (const auto* previews = std::getenv("KEEL_PREVIEWS")) {
+        std::string_view enabled(previews);
+        while (!enabled.empty()) {
+            const auto comma = enabled.find(',');
+            if (const auto item = enabled.substr(0, comma); !item.empty())
+                config.enabled_previews.emplace(item);
+            if (comma == std::string_view::npos) break;
+            enabled.remove_prefix(comma + 1);
+        }
+    }
+    return config;
+}
+
+void append_framed(std::string& bytes, std::string_view value) {
+    bytes += std::to_string(value.size()) + ":";
+    bytes += value;
+}
+
+sema::InputHashes semantic_inputs(const SemanticAnalysis& analysis, const SemanticQueryOptions& options) {
+    const auto& program = analysis.program;
+    sema::InputHashes inputs;
+    for (const auto& source : program.sources)
+        inputs.emplace("file:" + source->path(), sema::content_hash(source->text()));
+
+    // Import resolution is rechecked against the filesystem for each request.
+    // Record the merge order and any failed lookups as part of the dependency key.
+    std::string resolution;
+    append_framed(resolution, std::to_string(program.loaded_paths.size()));
+    for (const auto& path : program.loaded_paths) append_framed(resolution, path);
+    append_framed(resolution, std::to_string(analysis.diagnostics.diagnostics().size()));
+    for (const auto& diagnostic : analysis.diagnostics.diagnostics()) {
+        append_framed(resolution, diagnostic.code);
+        append_framed(resolution, diagnostic.message);
+        append_framed(resolution, diagnostic.hint);
+        append_framed(resolution, std::to_string(diagnostic.span.offset));
+        append_framed(resolution, std::to_string(diagnostic.span.length));
+        append_framed(resolution, std::to_string(static_cast<unsigned>(diagnostic.severity)));
+    }
+    inputs.emplace("imports", sema::content_hash(resolution));
+
+    std::string config;
+    for (const bool flag : {options.syntax_only, options.dump_ast, options.synthesize_tests, options.local_lints})
+        config += flag ? '1' : '0';
+    append_framed(config, options.target_triple);
+    append_framed(config, options.config.target_os);
+    append_framed(config, options.config.target_arch);
+    append_framed(config, std::to_string(options.config.pointer_width));
+    append_framed(config, std::to_string(options.config.max_steps));
+    append_framed(config, std::to_string(options.config.max_depth));
+    std::vector<std::string_view> previews(options.config.enabled_previews.begin(), options.config.enabled_previews.end());
+    std::ranges::sort(previews);
+    for (const auto preview : previews) append_framed(config, preview);
+    inputs.emplace("options", sema::content_hash(config));
+    return inputs;
+}
+
 void print_usage(std::ostream& out) {
     out << "Usage:\n"
         << "  keelc check <file.keel> [--syntax-only] [--format=json] [--dump-ast] [--dump-ir] [--emit-llvm]\n"
@@ -60,6 +158,61 @@ void print_usage(std::ostream& out) {
 }
 
 }  // namespace
+
+const sema::BmetaSummary* SemanticAnalysis::bmeta() const {
+    if (!semantics || diagnostics.has_errors()) return nullptr;
+    std::call_once(bmeta_once_, [&] {
+        bmeta_.emplace(sema::BmetaEmitter::emit(program.merged_file, program.ast, *semantics));
+    });
+    return &*bmeta_;
+}
+
+SemanticQuerySession::Engine::Publication SemanticQuerySession::analyze(
+    const std::string& entry, SemanticQueryOptions options, std::stop_token subscriber) {
+    if (subscriber.stop_requested()) return {};
+    const auto revision = engine_.reserve_revision();
+    auto pending = std::make_shared<SemanticAnalysis>();
+    ModuleLoader loader(pending->diagnostics, subscriber);
+    (void)loader.load(entry, pending->program);
+    if (subscriber.stop_requested()) return {};
+
+    const auto& sources = pending->program.sources;
+    const auto& primary = sources.empty() ? entry : sources.front()->path();
+    auto inputs = semantic_inputs(*pending, options);
+    inputs.emplace("entry", sema::content_hash(primary));
+    std::vector<std::string> dependencies;
+    for (const auto& input : inputs) dependencies.push_back(input.first);
+    auto snapshot = engine_.capture(revision, std::move(inputs));
+    const auto key = "sema:" + primary;
+
+    const auto analysis = engine_.query(snapshot, key, dependencies,
+        [pending = std::move(pending), options = std::move(options)](const sema::QuerySnapshot&) mutable {
+            auto& program = pending->program;
+            auto& diagnostics = pending->diagnostics;
+            if (options.dump_ast) {
+                std::ostringstream out;
+                dump_ast(program.ast, program.merged_file, out);
+                pending->parsed_ast = std::move(out).str();
+            }
+            if (!diagnostics.has_errors() && !options.syntax_only) {
+                DiagEngine annotations;
+                comptime::ComptimeEngine ct(program.ast, annotations, std::move(options.config));
+                ct.run_annotation_pipeline(program.merged_file);
+                append_annotation_diagnostics(diagnostics, annotations);
+                if (!diagnostics.has_errors()) {
+                    if (options.synthesize_tests) synthesize_test_runner(program);
+                    sema::Checker checker(program.ast, diagnostics, options.local_lints);
+                    for (const auto& head : program.imported_impls) checker.register_external_impl(head);
+                    pending->semantics.emplace(checker.check(program.merged_file));
+                }
+            }
+            return std::shared_ptr<const SemanticAnalysis>(std::move(pending));
+        }, subscriber);
+
+    if (!analysis || subscriber.stop_requested()) return {};
+    engine_.publish(snapshot, analysis);
+    return {std::move(snapshot), analysis};
+}
 
 int run_cli(int argc, char** argv) {
     if (argc < 2) {
@@ -300,109 +453,34 @@ int execute(const Options& opts) {
         }
         return 0;
     }
-    DiagEngine diag;
-    LoadedProgram prog;
-    ModuleLoader loader(diag);
-    (void)loader.load(eff.input_path, prog);
-
+    SemanticQueryOptions query;
+    query.config = semantic_config();
+    query.target_triple = eff.target_triple;
+    query.syntax_only = opts.syntax_only;
+    query.dump_ast = opts.dump_ast;
+    query.synthesize_tests = eff.command == Options::Command::Test;
+    query.local_lints = eff.command == Options::Command::Lint || eff.command == Options::Command::Inspect;
+    static SemanticQuerySession compiler;
+    const auto [snapshot, analysis] = compiler.analyze(eff.input_path, std::move(query));
+    const auto& prog = analysis->program;
+    DiagEngine diag = analysis->diagnostics;
     const SourceFile fallback_src(eff.input_path, "");
     const SourceFile& primary_src = prog.sources.empty() ? fallback_src : *prog.sources.front();
     const auto report_diagnostics = [&] {
         emit_diagnostics(prog, primary_src, diag, opts.json_diag, opts.json_diag ? std::cout : std::cerr);
     };
-    const auto report_inspect = [&](const sema::SemaResult* sema) {
-        SemanticTooling(prog, sema, primary_src).inspect(std::cout, diag);
-    };
 
-    if (opts.dump_ast) {
-        dump_ast(prog.ast, prog.merged_file, std::cout);
-    }
-
-    if (diag.has_errors() || opts.syntax_only) {
-        if (eff.command == Options::Command::Inspect) report_inspect(nullptr);
-        else if (opts.json_diag || diag.has_errors()) report_diagnostics();
-        return diag.has_errors() ? 1 : 0;
-    }
-
-    {
-        comptime::ComptimeConfig config;
-        if (const auto* previews = std::getenv("KEEL_PREVIEWS")) {
-            std::string_view enabled(previews);
-            while (!enabled.empty()) {
-                const auto comma = enabled.find(',');
-                if (const auto item = enabled.substr(0, comma); !item.empty())
-                    config.enabled_previews.emplace(item);
-                if (comma == std::string_view::npos) break;
-                enabled.remove_prefix(comma + 1);
-            }
-        }
-        DiagEngine annotations;
-        comptime::ComptimeEngine ct(prog.ast, annotations, std::move(config));
-        ct.run_annotation_pipeline(prog.merged_file);
-        append_annotation_diagnostics(diag, annotations);
-        if (diag.has_errors()) {
-            if (eff.command == Options::Command::Inspect) report_inspect(nullptr);
-            else report_diagnostics();
-            return 1;
-        }
-    }
-
-    // 2. Sema: Name Resolution, Generics Monomorphization & Type Checking
-    // For `keelc test`: synthesize runner functions & main() from all `test "..."` declarations
-    std::vector<std::string> discovered_tests;
-    if (eff.command == Options::Command::Test) {
-        std::vector<DeclId> extra_decls;
-        std::vector<StmtId> main_stmts;
-        struct CollectedTest { std::string name; ExprId body; Span span; };
-        std::vector<CollectedTest> collected;
-        for (auto did : prog.merged_file.decls) {
-            const auto& d = prog.ast.decls.get(did.index);
-            if (auto* td = std::get_if<TestDecl>(&d.kind)) {
-                collected.push_back(CollectedTest{td->name, td->body, d.span});
-            }
-        }
-        for (const auto& ct : collected) {
-            std::string fn_name = "__keel_test_" + std::to_string(discovered_tests.size());
-            discovered_tests.push_back(ct.name);
-            FnDecl tf;
-            tf.is_pub = false;
-            tf.name = fn_name;
-            tf.body = ct.body;
-            DeclId tfd = prog.ast.add_decl(DeclNode{ct.span, std::move(tf), "", "", std::nullopt});
-            extra_decls.push_back(tfd);
-            ExprId callee = prog.ast.add_expr(ExprNode{ct.span, IdentExpr{{fn_name}, {}}});
-            ExprId call = prog.ast.add_expr(ExprNode{ct.span, CallExpr{callee, {}}});
-            main_stmts.push_back(prog.ast.add_stmt(StmtNode{ct.span, ExprStmt{call}}));
-            ExprId pcallee = prog.ast.add_expr(ExprNode{ct.span, IdentExpr{{"println"}, {}}});
-            ExprId msg = prog.ast.add_expr(ExprNode{ct.span, StringExpr{"\"[PASS] " + ct.name + "\""}});
-            ExprId pcall = prog.ast.add_expr(ExprNode{ct.span, CallExpr{pcallee, {msg}}});
-            main_stmts.push_back(prog.ast.add_stmt(StmtNode{ct.span, ExprStmt{pcall}}));
-        }
-        for (auto ed : extra_decls) prog.merged_file.decls.push_back(ed);
-        // Add synthetic `fn main() i64` if not already present
-        ExprId zero = prog.ast.add_expr(ExprNode{Span{}, IntExpr{"0"}});
-        main_stmts.push_back(prog.ast.add_stmt(StmtNode{Span{}, ReturnStmt{zero}}));
-        ExprId mblk = prog.ast.add_expr(ExprNode{Span{}, BlockExpr{false, std::move(main_stmts), ExprId{}}});
-        TypeId i64_ty = prog.ast.add_type(TypeNode{Span{}, NamedType{{"i64"}, {}}});
-        FnDecl mfn;
-        mfn.name = "main";
-        mfn.ret_type = i64_ty;
-        mfn.body = mblk;
-        prog.merged_file.decls.push_back(prog.ast.add_decl(DeclNode{Span{}, std::move(mfn), "", "", std::nullopt}));
-    }
-    sema::Checker checker(prog.ast, diag, eff.command == Options::Command::Lint ||
-                                       eff.command == Options::Command::Inspect);
-    for (const auto& head : prog.imported_impls) checker.register_external_impl(head);
-    auto sema_res = checker.check(prog.merged_file);
-
+    if (opts.dump_ast) std::cout << analysis->parsed_ast;
     if (eff.command == Options::Command::Inspect) {
-        report_inspect(&sema_res);
+        const auto* sema = analysis->semantics ? &*analysis->semantics : nullptr;
+        SemanticTooling(prog, sema, primary_src).inspect(std::cout, diag, snapshot->id);
         return diag.has_errors() ? 1 : 0;
     }
-    if (diag.has_errors()) {
-        report_diagnostics();
-        return 1;
+    if (!analysis->semantics || diag.has_errors()) {
+        if (opts.json_diag || diag.has_errors()) report_diagnostics();
+        return diag.has_errors() ? 1 : 0;
     }
+    const auto& sema_res = *analysis->semantics;
 
     if (!diag.diagnostics().empty() && !opts.json_diag) report_diagnostics();
 
@@ -435,13 +513,20 @@ int execute(const Options& opts) {
     }
 
     if (opts.emit_bmeta) {
-        auto bm = sema::BmetaEmitter::emit(prog.merged_file, prog.ast, sema_res);
-        std::cout << bm.canonical_json;
+        if (const auto* summary = analysis->bmeta()) std::cout << summary->canonical_json;
     }
 
-    // 3. IR Lowering (LIFO defer + context/mem pop cleanups, error union widening)
-    prepare_pointer_lowering(prog.ast, sema_res.types);
-    ir::Lowerer lowerer(prog.ast, sema_res);
+    // Native pointer lowering uses a private copy of the checked snapshot.
+    std::optional<AstContext> native_ast;
+    std::optional<sema::SemaResult> native_sema;
+    for (sema::SemTypeId type = 0; type < sema_res.types.size(); ++type) {
+        if (!sema_res.types.raw_pointer(type)) continue;
+        native_ast.emplace(prog.ast);
+        native_sema.emplace(sema_res);
+        prepare_pointer_lowering(*native_ast, native_sema->types);
+        break;
+    }
+    ir::Lowerer lowerer(native_ast ? *native_ast : prog.ast, native_sema ? *native_sema : sema_res);
     auto ir_mod = lowerer.lower(prog.merged_file);
     for (auto& fn : ir_mod.functions) {
         const auto* symbol = sema_res.symbols.lookup_fn(fn.name);

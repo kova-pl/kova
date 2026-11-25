@@ -6,6 +6,7 @@
 #include "keel/sema/checker.hpp"
 
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -22,7 +23,7 @@ inline std::string package_name(const FileAst& file) {
 }
 
 struct LoadedProgram {
-    std::vector<std::unique_ptr<SourceFile>> sources;
+    std::vector<std::unique_ptr<const SourceFile>> sources;
     std::vector<uint32_t> source_offsets;
     AstContext ast;
     FileAst merged_file;
@@ -40,12 +41,14 @@ struct LoadedProgram {
 // Detects cyclic imports (E0150) and missing local modules (E0151).
 class ModuleLoader {
 public:
-    explicit ModuleLoader(DiagEngine& diag) : diag_(diag) {}
+    explicit ModuleLoader(DiagEngine& diag, std::stop_token subscriber = {})
+        : diag_(diag), subscriber_(subscriber) {}
 
     [[nodiscard]] bool load(const std::string& entry_path, LoadedProgram& out);
 
 private:
     DiagEngine& diag_;
+    std::stop_token subscriber_;
     std::string root_dir_;
     std::unordered_set<std::string> visiting_;
     std::unordered_set<std::string> visited_;
