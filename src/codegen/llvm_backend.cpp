@@ -1,5 +1,6 @@
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/codegen/kir_backend.h"
+#include "keel/codegen/target_abi.hpp"
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -52,11 +53,49 @@ LLD_HAS_DRIVER(elf)
 #endif
 
 namespace keel::codegen {
+
+uint64_t target_abi_fingerprint(const TargetDescriptor& target) noexcept {
+    uint64_t hash = 14695981039346656037ULL;
+    const auto byte = [&](uint8_t value) {
+        hash = (hash ^ value) * 1099511628211ULL;
+    };
+    const auto integer = [&](uint64_t value, unsigned width) {
+        for (unsigned i = 0; i < width; ++i) {
+            byte(static_cast<uint8_t>(value));
+            value >>= 8;
+        }
+    };
+    for (std::string_view field : {target.triple, target.os, target.arch, target.abi}) {
+        integer(field.size(), 8);
+        for (unsigned char value : field) byte(value);
+    }
+    integer(target.pointer_width, 2);
+    byte(static_cast<uint8_t>(target.endian));
+    integer(target.abi_version, 4);
+    integer(target.kir_version, 4);
+    return hash;
+}
+
+bool is_abi_compatible(const TargetDescriptor& a, const TargetDescriptor& b) noexcept {
+    return a == b;
+}
+
 namespace {
 
 constexpr uint32_t kMaxUnicodeScalar = 0x10FFFF;
 constexpr uint32_t kFirstSurrogate = 0xD800;
 constexpr uint32_t kLastSurrogate = 0xDFFF;
+
+TargetDescriptor describe_target(const llvm::Triple& triple, const llvm::DataLayout& layout) {
+    auto abi = triple.getEnvironmentName().str();
+    if (triple.isMacOSX()) abi = triple.isAArch64() ? "darwin-aapcs64" : "darwin";
+    if (triple.isOSLinux() && triple.isAArch64()) abi = "aapcs64-" + abi;
+    if (triple.isOSLinux() && triple.getArch() == llvm::Triple::x86_64) abi = "sysv-" + abi;
+    return {llvm::Triple::normalize(triple.str()), triple.isMacOSX() ? "macos" : triple.getOSName().str(),
+            llvm::Triple::getArchTypeName(triple.getArch()).str(), std::move(abi),
+            static_cast<uint16_t>(layout.getPointerSizeInBits()),
+            layout.isLittleEndian() ? Endian::Little : Endian::Big};
+}
 
 void ensure_native_target_initialized() {
     static const bool init = [] {
@@ -119,6 +158,9 @@ public:
             mod.package_name.empty() ? "keel_module" : mod.package_name, ctx_);
         llvm_mod_->setTargetTriple(tm.getTargetTriple());
         llvm_mod_->setDataLayout(tm.createDataLayout());
+        const auto target = describe_target(llvm_mod_->getTargetTriple(), llvm_mod_->getDataLayout());
+        llvm_mod_->addModuleFlag(llvm::Module::Error, "keel.abi.fingerprint",
+                                 llvm::ConstantInt::get(i64_ty(), target_abi_fingerprint(target)));
     }
 
     std::unique_ptr<llvm::Module> build(std::string& error_out) {

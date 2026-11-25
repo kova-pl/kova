@@ -3,6 +3,7 @@
 #include "keel/driver/driver.hpp"
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/codegen/kir_backend.h"
+#include "keel/codegen/target_abi.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
@@ -1432,6 +1433,7 @@ fn main() -> i64 { return square(6) + 6 }
     for (const int level : {0, 2, 3}) {
         std::string llvm_ir, error;
         check(backend.emit_llvm_ir(module, llvm_ir, error, {.opt_level = level}), error.c_str());
+        check(llvm_ir.find("keel.abi.fingerprint") != std::string::npos, "LLVM IR carries target ABI fingerprint");
         if (level == 0) {
             check(llvm_ir.find("call i64 @keel_fn_square") != std::string::npos &&
                   llvm_ir.find("llvm.smul.with.overflow") != std::string::npos,
@@ -1442,6 +1444,47 @@ fn main() -> i64 { return square(6) + 6 }
                   "optimized LLVM IR inlines and folds the expression");
         }
     }
+}
+
+void test_target_abi_descriptor() {
+    using namespace keel::codegen;
+    const TargetDescriptor mac{"arm64-apple-macosx14.0", "macos", "aarch64", "darwin-aapcs64", 64};
+    const TargetDescriptor linux_arm{"aarch64-unknown-linux-gnu", "linux", "aarch64", "aapcs64-gnu", 64};
+    const TargetDescriptor linux_x86{"x86_64-unknown-linux-gnu", "linux", "x86_64", "sysv-gnu", 64};
+    check(mac.abi_version == 1 && mac.kir_version == 2, "Keel ABI and KIR versions default to 1 and 2");
+    check(target_abi_fingerprint(mac) == 0xf56dad21ec447a3aULL, "target ABI fingerprint has stable byte encoding");
+    check(is_abi_compatible(mac, TargetDescriptor(mac)), "equivalent targets are ABI compatible");
+    const auto different = [&](const TargetDescriptor& other) {
+        check(!is_abi_compatible(mac, other) && !is_abi_compatible(other, mac) &&
+              target_abi_fingerprint(mac) != target_abi_fingerprint(other),
+              "target ABI comparison and fingerprint distinguish changed fields");
+    };
+    different(linux_arm);
+    different(linux_x86);
+    auto altered = mac;
+    altered.triple += "1";
+    different(altered);
+    altered = mac;
+    altered.os = "linux";
+    different(altered);
+    altered = mac;
+    altered.arch = "x86_64";
+    different(altered);
+    altered = mac;
+    altered.abi = "aapcs64";
+    different(altered);
+    altered = mac;
+    altered.pointer_width = 32;
+    different(altered);
+    altered = mac;
+    altered.endian = Endian::Big;
+    different(altered);
+    altered = mac;
+    ++altered.abi_version;
+    different(altered);
+    altered = mac;
+    ++altered.kir_version;
+    different(altered);
 }
 
 void test_kir_backend_c_abi() {
@@ -3127,6 +3170,7 @@ int main() {
     test_sparse_registry_lockfile_and_cap_audit();
     test_context_slot_monomorphic_devirt_release_aot();
     test_llvm_optimization_levels();
+    test_target_abi_descriptor();
     test_kir_backend_c_abi();
     test_kir_v2_structs_and_scalars();
     test_kir_v2_fixed_width_scalars();
