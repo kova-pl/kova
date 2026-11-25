@@ -1,0 +1,399 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+
+// ── Expression Parser (Pratt / Precedence Climbing -> KIR S-expr) ─────────────
+
+fn parse_primary(st: i64) -> String {
+    let k: i64 = peek_kind(st)
+    if k == 2 {
+        let t: String = peek_text(st)
+        advance(st)
+        set_last_ty(st, 0)
+        return "(int " ++ t ++ ")"
+    }
+    if k == 3 {
+        let t: String = peek_text(st)
+        advance(st)
+        set_last_ty(st, 1)
+        return "(str \"" ++ t ++ "\")"
+    }
+    if at_kw(st, "true") {
+        advance(st)
+        set_last_ty(st, 2)
+        return "(bool 1)"
+    }
+    if at_kw(st, "false") {
+        advance(st)
+        set_last_ty(st, 2)
+        return "(bool 0)"
+    }
+    if at_kw(st, "unsafe") {
+        advance(st)
+        let _lb: bool = consume_kind(st, 123)
+        let inner: String = parse_expr(st)
+        let _rb: bool = consume_kind(st, 125)
+        return inner
+    }
+    if k == 40 {
+        advance(st)
+        let inner: String = parse_expr(st)
+        let _rp: bool = consume_kind(st, 41)
+        return inner
+    }
+    if k == 1 {
+        let name: String = peek_text(st)
+        advance(st)
+        if peek_kind(st) == 40 {
+            advance(st)
+            let b: i64 = buf_new()
+            buf_push_str(b, "(call ")
+            buf_push_str(b, name)
+            while peek_kind(st) != 41 && peek_kind(st) != 0 {
+                buf_push_str(b, " ")
+                buf_push_str(b, parse_expr(st))
+                let _cm: bool = consume_kind(st, 44)
+            }
+            let _rp: bool = consume_kind(st, 41)
+            buf_push_str(b, ")")
+            set_last_ty(st, lookup_fn_ret(st, name))
+            return buf_as_str(b)
+        }
+        set_last_ty(st, lookup_var_ty(st, name))
+        return "(var " ++ name ++ ")"
+    }
+    advance(st)
+    set_last_ty(st, 0)
+    return "(int 0)"
+}
+
+fn parse_unary(st: i64) -> String {
+    if peek_kind(st) == 33 {
+        advance(st)
+        let inner: String = parse_unary(st)
+        set_last_ty(st, 2)
+        return "(un ! " ++ inner ++ ")"
+    }
+    if peek_kind(st) == 45 {
+        advance(st)
+        let inner: String = parse_unary(st)
+        set_last_ty(st, 0)
+        return "(un - " ++ inner ++ ")"
+    }
+    return parse_primary(st)
+}
+
+fn parse_mul(st: i64) -> String {
+    let mut lhs: String = parse_unary(st)
+    let mut lty: i64 = get_last_ty(st)
+    while peek_kind(st) == 42 || peek_kind(st) == 47 || peek_kind(st) == 37 {
+        let op: String = peek_text(st)
+        advance(st)
+        let rhs: String = parse_unary(st)
+        lhs = "(bin " ++ op ++ " " ++ lhs ++ " " ++ rhs ++ ")"
+        lty = 0
+    }
+    set_last_ty(st, lty)
+    return lhs
+}
+
+fn parse_add(st: i64) -> String {
+    let mut lhs: String = parse_mul(st)
+    let mut lty: i64 = get_last_ty(st)
+    while peek_kind(st) == 43 || peek_kind(st) == 45 || peek_kind(st) == 17 {
+        let k: i64 = peek_kind(st)
+        let op: String = peek_text(st)
+        advance(st)
+        let rhs: String = parse_mul(st)
+        lhs = "(bin " ++ op ++ " " ++ lhs ++ " " ++ rhs ++ ")"
+        if k == 17 {
+            lty = 1
+        } else {
+            lty = 0
+        }
+    }
+    set_last_ty(st, lty)
+    return lhs
+}
+
+fn parse_cmp(st: i64) -> String {
+    let mut lhs: String = parse_add(st)
+    let mut lty: i64 = get_last_ty(st)
+    while peek_kind(st) == 60 || peek_kind(st) == 62 || peek_kind(st) == 13 || peek_kind(st) == 14 {
+        let op: String = peek_text(st)
+        advance(st)
+        let rhs: String = parse_add(st)
+        lhs = "(bin " ++ op ++ " " ++ lhs ++ " " ++ rhs ++ ")"
+        lty = 2
+    }
+    set_last_ty(st, lty)
+    return lhs
+}
+
+fn parse_eq(st: i64) -> String {
+    let mut lhs: String = parse_cmp(st)
+    let mut lty: i64 = get_last_ty(st)
+    while peek_kind(st) == 11 || peek_kind(st) == 12 {
+        let op: String = peek_text(st)
+        advance(st)
+        let rhs: String = parse_cmp(st)
+        lhs = "(bin " ++ op ++ " " ++ lhs ++ " " ++ rhs ++ ")"
+        lty = 2
+    }
+    set_last_ty(st, lty)
+    return lhs
+}
+
+fn parse_and(st: i64) -> String {
+    let mut lhs: String = parse_eq(st)
+    let mut lty: i64 = get_last_ty(st)
+    while peek_kind(st) == 15 {
+        advance(st)
+        let rhs: String = parse_eq(st)
+        lhs = "(bin && " ++ lhs ++ " " ++ rhs ++ ")"
+        lty = 2
+    }
+    set_last_ty(st, lty)
+    return lhs
+}
+
+fn parse_expr(st: i64) -> String {
+    let mut lhs: String = parse_and(st)
+    let mut lty: i64 = get_last_ty(st)
+    while peek_kind(st) == 16 {
+        advance(st)
+        let rhs: String = parse_and(st)
+        lhs = "(bin || " ++ lhs ++ " " ++ rhs ++ ")"
+        lty = 2
+    }
+    set_last_ty(st, lty)
+    return lhs
+}
+
+// ── Statement & Block Parser ──────────────────────────────────────────────────
+
+fn parse_if_stmt(st: i64) {
+    let _if: bool = consume_kw(st, "if")
+    let cond: String = parse_expr(st)
+    emit_line(st, "IF " ++ cond)
+    parse_block(st)
+    if consume_kw(st, "else") {
+        emit_line(st, "ELSE")
+        if at_kw(st, "if") {
+            parse_if_stmt(st)
+        } else {
+            parse_block(st)
+        }
+    }
+    emit_line(st, "ENDIF")
+}
+
+fn parse_stmt(st: i64) {
+    if consume_kind(st, 59) {
+        return
+    }
+    if at_kw(st, "let") {
+        advance(st)
+        let _mut: bool = consume_kw(st, "mut")
+        let vname: String = peek_text(st)
+        advance(st)
+        let mut has_ann: bool = false
+        let mut vty: i64 = 0
+        if consume_kind(st, 58) {
+            has_ann = true
+            vty = ty_from_name(peek_text(st))
+            advance(st)
+        }
+        let _eq: bool = consume_kind(st, 61)
+        let init_e: String = parse_expr(st)
+        if !has_ann {
+            vty = get_last_ty(st)
+        }
+        reg_var(st, vname, vty)
+        emit_line(st, "LET " ++ vname ++ " " ++ ty_to_kir(vty) ++ " " ++ init_e)
+        return
+    }
+    if at_kw(st, "if") {
+        parse_if_stmt(st)
+        return
+    }
+    if at_kw(st, "while") {
+        advance(st)
+        let cond: String = parse_expr(st)
+        emit_line(st, "WHILE " ++ cond)
+        parse_block(st)
+        emit_line(st, "ENDWHILE")
+        return
+    }
+    if at_kw(st, "break") {
+        advance(st)
+        emit_line(st, "BREAK")
+        return
+    }
+    if at_kw(st, "return") {
+        advance(st)
+        let nk: i64 = peek_kind(st)
+        if nk == 125 || nk == 59 || nk == 0 {
+            emit_line(st, "RET")
+        } else {
+            let rv: String = parse_expr(st)
+            emit_line(st, "RET " ++ rv)
+        }
+        return
+    }
+    // Assignment: ident = / += / -= expr
+    if peek_kind(st) == 1 && (peek_kind_at(st, 1) == 61 || peek_kind_at(st, 1) == 18 || peek_kind_at(st, 1) == 19) {
+        let vname: String = peek_text(st)
+        let opk: i64 = peek_kind_at(st, 1)
+        advance(st)
+        advance(st)
+        let rhs: String = parse_expr(st)
+        if opk == 61 {
+            emit_line(st, "SET " ++ vname ++ " " ++ rhs)
+        } else if opk == 18 {
+            emit_line(st, "SET " ++ vname ++ " (bin + (var " ++ vname ++ ") " ++ rhs ++ ")")
+        } else {
+            emit_line(st, "SET " ++ vname ++ " (bin - (var " ++ vname ++ ") " ++ rhs ++ ")")
+        }
+        return
+    }
+    let e: String = parse_expr(st)
+    emit_line(st, "EXPR " ++ e)
+}
+
+fn parse_block(st: i64) {
+    let _lb: bool = consume_kind(st, 123)
+    while peek_kind(st) != 125 && peek_kind(st) != 0 {
+        parse_stmt(st)
+    }
+    let _rb: bool = consume_kind(st, 125)
+}
+
+fn skip_balanced_braces(st: i64) {
+    if !consume_kind(st, 123) {
+        return
+    }
+    let mut depth: i64 = 1
+    while depth > 0 && peek_kind(st) != 0 {
+        let k: i64 = peek_kind(st)
+        if k == 123 {
+            depth += 1
+        } else if k == 125 {
+            depth -= 1
+        }
+        advance(st)
+    }
+}
+
+// ── Top-level Two-Pass Compilation (Pass 1: Signatures + EXT; Pass 2: FNs) ────
+
+fn collect_signatures(st: i64, start: i64) {
+    set_pos(st, start)
+    while peek_kind(st) != 0 {
+        if at_kw(st, "pub") {
+            advance(st)
+        } else if at_kw(st, "extern") {
+            advance(st)
+            if peek_kind(st) == 3 {
+                advance(st)
+            }
+            let _fn: bool = consume_kw(st, "fn")
+            let name: String = peek_text(st)
+            advance(st)
+            let _lp: bool = consume_kind(st, 40)
+            let pbuf: i64 = buf_new()
+            while peek_kind(st) != 41 && peek_kind(st) != 0 {
+                // param: type
+                advance(st)
+                let _col: bool = consume_kind(st, 58)
+                let pty: i64 = ty_from_name(peek_text(st))
+                advance(st)
+                buf_push_str(pbuf, " ")
+                buf_push_str(pbuf, ty_to_kir(pty))
+                let _cm: bool = consume_kind(st, 44)
+            }
+            let _rp: bool = consume_kind(st, 41)
+            let mut rty: i64 = 3
+            if consume_kind(st, 10) {
+                rty = ty_from_name(peek_text(st))
+                advance(st)
+            }
+            reg_fn(st, name, rty)
+            emit_line(st, "EXT " ++ name ++ " " ++ ty_to_kir(rty) ++ buf_as_str(pbuf))
+        } else if at_kw(st, "fn") {
+            advance(st)
+            let name: String = peek_text(st)
+            advance(st)
+            let _lp: bool = consume_kind(st, 40)
+            while peek_kind(st) != 41 && peek_kind(st) != 0 {
+                advance(st)
+            }
+            let _rp: bool = consume_kind(st, 41)
+            let mut rty: i64 = 3
+            if consume_kind(st, 10) {
+                rty = ty_from_name(peek_text(st))
+                advance(st)
+            }
+            reg_fn(st, name, rty)
+            skip_balanced_braces(st)
+        } else {
+            advance(st)
+        }
+    }
+}
+
+fn emit_functions(st: i64, start: i64) {
+    set_pos(st, start)
+    while peek_kind(st) != 0 {
+        if at_kw(st, "pub") {
+            advance(st)
+        } else if at_kw(st, "extern") {
+            advance(st)
+            if peek_kind(st) == 3 {
+                advance(st)
+            }
+            let _fn: bool = consume_kw(st, "fn")
+            advance(st)
+            let _lp: bool = consume_kind(st, 40)
+            while peek_kind(st) != 41 && peek_kind(st) != 0 {
+                advance(st)
+            }
+            let _rp: bool = consume_kind(st, 41)
+            if consume_kind(st, 10) {
+                advance(st)
+            }
+        } else if at_kw(st, "fn") {
+            advance(st)
+            let name: String = peek_text(st)
+            advance(st)
+            reset_vars(st)
+            let _lp: bool = consume_kind(st, 40)
+            let pbuf: i64 = buf_new()
+            while peek_kind(st) != 41 && peek_kind(st) != 0 {
+                let pname: String = peek_text(st)
+                advance(st)
+                let _col: bool = consume_kind(st, 58)
+                let pty: i64 = ty_from_name(peek_text(st))
+                advance(st)
+                reg_var(st, pname, pty)
+                buf_push_str(pbuf, " ")
+                buf_push_str(pbuf, pname)
+                buf_push_str(pbuf, ":")
+                buf_push_str(pbuf, ty_to_kir(pty))
+                let _cm: bool = consume_kind(st, 44)
+            }
+            let _rp: bool = consume_kind(st, 41)
+            let mut rty: i64 = 3
+            if consume_kind(st, 10) {
+                rty = ty_from_name(peek_text(st))
+                advance(st)
+            }
+            emit_line(st, "FN " ++ name ++ " " ++ ty_to_kir(rty) ++ buf_as_str(pbuf))
+            parse_block(st)
+            emit_line(st, "ENDFN")
+        } else {
+            advance(st)
+        }
+    }
+}

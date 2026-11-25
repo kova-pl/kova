@@ -1,0 +1,164 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+import lexer
+
+// Token streams are appended as files are discovered. The loader returns
+// their declaration offsets in DFS post-order, with one EOF per module.
+
+fn find_loaded_path(paths: i64, path: String) -> i64 {
+    let mut i: i64 = 0
+    while i < svec_len(paths) {
+        if str_eq(svec_get(paths, i), path) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn resolve_std_import(dir: String, relative: String, leaf: String) -> String {
+    let suffix: String = relative ++ "/" ++ leaf ++ ".keel"
+    let mut ancestor: String = dir
+    while true {
+        let candidate: String = canonical_file(path_join(ancestor, suffix))
+        if !str_eq(candidate, "") {
+            return candidate
+        }
+        if str_eq(ancestor, "/") {
+            break
+        }
+        ancestor = path_dirname(ancestor)
+    }
+    return canonical_file(suffix)
+}
+
+fn resolve_relative_import(dir: String, root: String, relative: String, leaf: String) -> String {
+    let flat: String = relative ++ ".keel"
+    // Keep the Stage-0 lookup order before checking directory-style modules.
+    let mut candidate: String = canonical_file(path_join(dir, flat))
+    if str_eq(candidate, "") {
+        candidate = canonical_file(path_join(root, flat))
+    }
+    if str_eq(candidate, "") {
+        candidate = canonical_file(path_join(root, leaf ++ ".keel"))
+    }
+    let nested: String = relative ++ "/" ++ leaf ++ ".keel"
+    if str_eq(candidate, "") {
+        candidate = canonical_file(path_join(dir, nested))
+    }
+    if str_eq(candidate, "") {
+        candidate = canonical_file(path_join(root, nested))
+    }
+    return candidate
+}
+
+fn has_virtual_import(name: String) -> bool {
+    return str_eq(name, "std.io") || str_eq(name, "std.mem") || str_eq(name, "std.build")
+}
+
+fn skip_semis(st: i64) {
+    while consume_kind(st, 59) {}
+}
+
+// Paths and completion marks are indexed together. A path without a
+// completion mark is on the active DFS stack.
+fn load_module(st: i64, loader: i64, root: String, file: String) -> bool {
+    let paths: i64 = ivec_get(loader, 0)
+    let loaded: i64 = ivec_get(loader, 1)
+    let starts: i64 = ivec_get(loader, 2)
+    let id: i64 = svec_push(paths, file)
+    let _mark: i64 = ivec_push(loaded, 0)
+
+    let start: i64 = ivec_len(ivec_get(st, 0))
+    lex_source(st, unsafe { keel_read_file(file) })
+    set_pos(st, start)
+    skip_semis(st)
+    if consume_kw(st, "package") {
+        if peek_kind(st) == 1 {
+            advance(st)
+            while consume_kind(st, 46) && peek_kind(st) == 1 {
+                advance(st)
+            }
+        }
+        skip_semis(st)
+    }
+
+    let dir: String = path_dirname(file)
+    while consume_kw(st, "import") {
+        if peek_kind(st) != 1 {
+            unsafe { keel_eprintln(file ++ ": expected a module name after import") }
+            return false
+        }
+        let first: String = peek_text(st)
+        let mut name: String = first
+        let mut relative: String = first
+        let mut leaf: String = first
+        advance(st)
+        while consume_kind(st, 46) {
+            if consume_kind(st, 123) {
+                while peek_kind(st) != 125 && peek_kind(st) != 0 {
+                    advance(st)
+                }
+                let _items: bool = consume_kind(st, 125)
+                break
+            }
+            if peek_kind(st) != 1 {
+                unsafe { keel_eprintln(file ++ ": expected an identifier in import " ++ name) }
+                return false
+            }
+            leaf = peek_text(st)
+            name = name ++ "." ++ leaf
+            relative = relative ++ "/" ++ leaf
+            advance(st)
+        }
+        if consume_kw(st, "as") && peek_kind(st) == 1 {
+            advance(st)
+        }
+        skip_semis(st)
+        let next: i64 = cur_pos(st)
+
+        let mut resolved: String = ""
+        if str_eq(first, "std") {
+            resolved = resolve_std_import(dir, relative, leaf)
+        } else {
+            resolved = resolve_relative_import(dir, root, relative, leaf)
+        }
+        if str_eq(resolved, "") {
+            if !has_virtual_import(name) {
+                unsafe { keel_eprintln(file ++ ": cannot resolve imported module `" ++ name ++ "`") }
+                return false
+            }
+        } else {
+            let previous: i64 = find_loaded_path(paths, resolved)
+            if previous < 0 {
+                if !load_module(st, loader, root, resolved) {
+                    return false
+                }
+                set_pos(st, next)
+            } else if ivec_get(loaded, previous) == 0 {
+                unsafe { keel_eprintln(file ++ ": cyclic import detected for module `" ++ name ++ "` (" ++ resolved ++ ")") }
+                return false
+            }
+        }
+    }
+
+    let _start: i64 = ivec_push(starts, cur_pos(st))
+    ivec_set(loaded, id, 1)
+    return true
+}
+
+fn load_program(st: i64, entry: String, starts: i64) -> bool {
+    let file: String = canonical_file(entry)
+    if str_eq(file, "") {
+        unsafe { keel_eprintln("cannot open source file `" ++ entry ++ "`") }
+        return false
+    }
+
+    let loader: i64 = ivec_new()
+    let _paths: i64 = ivec_push(loader, svec_new())
+    let _loaded: i64 = ivec_push(loader, ivec_new())
+    let _starts: i64 = ivec_push(loader, starts)
+    return load_module(st, loader, path_dirname(file), file)
+}
