@@ -1147,6 +1147,41 @@ ENDFN
 )", "inner\nouter\nsecond\ncaught void\n");
 }
 
+void test_kir_v2_branch_blocks() {
+    run_kir_v2("branch_blocks", R"(KIR 2
+ENUM Failure Bad
+FN fail res:i64:Failure
+RET (wrap err res:i64:Failure (enum Failure Bad 0))
+ENDFN
+FN early i64
+DEFER
+EXPR (call println (str "outer defer"))
+ENDDEFER
+LET result i64 (catch (call fail) _ Failure (block (defer (block (expr (call println (str "catch defer"))))) (expr (call println (str "catch return"))) (ret (int 1))))
+RET (var result)
+ENDFN
+FN missing i64
+RET (orelse (wrap none opt:i64) (block (ret (int 9))))
+ENDFN
+FN main i64
+EXPR (call assert_eq (call early) (int 1))
+EXPR (call assert_eq (call missing) (int 9))
+LET recovered i64 (catch (call fail) _ Failure (block (expr (call println (str "catch tail"))) (tail (int 42))))
+EXPR (call assert_eq (var recovered) (int 42))
+LET x i64 (int 0)
+LET result i64 (orelse (wrap none opt:i64) (block (let x i64 (int 7)) (defer (block (set x (int -1)) (tail (call println (str "fallback defer"))))) (tail (var x))))
+EXPR (call assert_eq (var result) (int 7))
+EXPR (call assert_eq (var x) (int 0))
+EXPR (call assert_eq (orelse (wrap some opt:i64 (int 8)) (block (ret (int 2)))) (int 8))
+LET answer i64 (ifexpr i64 (bool 1) (block (let n i64 (int 0)) (while (bool 1) (block (set n (bin + (var n) (int 1))) (if (bin == (var n) (int 1)) (block (continue)) (block (break))))) (tail (var n))) (block (ret (int 3))))
+EXPR (call assert_eq (var answer) (int 2))
+EXPR (call assert_eq (ifexpr i64 (bool 0) (int 0) (block (expr (call println (str "else tail"))) (tail (int 12)))) (int 12))
+EXPR (catch (wrap err res:void:Failure (enum Failure Bad 0)) _ Failure (block (expr (call println (str "void handler")))))
+RET (int 0)
+ENDFN
+)", "catch return\ncatch defer\nouter defer\ncatch tail\nfallback defer\nelse tail\nvoid handler\n");
+}
+
 void test_kir_v2_traits() {
     const char* kir = R"(KIR 2
 FN main i64
@@ -1207,6 +1242,10 @@ void test_kir_deserialization_errors() {
         {"unterminated string", "KIR 2\nFN main void\nEXPR (str \"hello)\nENDFN\n"},
         {"unexpected match arm", "KIR 2\nFN main void\nMATCH (int 1)\nDEFAULT\nARM int:1\nENDMATCH\nENDFN\n"},
         {"break outside loop", "KIR 2\nFN main void\nBREAK\nENDFN\n"},
+        {"inline break outside loop", "KIR 2\nFN main void\nEXPR (ifexpr void (bool 1) (block (break)) (block))\nENDFN\n"},
+        {"missing value block tail", "KIR 2\nFN main i64\nRET (ifexpr i64 (bool 1) (block) (int 0))\nENDFN\n"},
+        {"inline statement after tail", "KIR 2\nFN main i64\nRET (ifexpr i64 (bool 1) (block (tail (int 0)) (ret (int 1))) (int 0))\nENDFN\n"},
+        {"inline return escapes defer", "KIR 2\nFN main void\nEXPR (ifexpr void (bool 1) (block (defer (block (ret)))) (block))\nENDFN\n"},
         {"recursive by-value layout", "KIR 2\nSTRUCT A b:opt:B\nSTRUCT B a:A\n"},
         {"KIR 1 malformed nesting", "KIR 1\nFN main void\nWHILE (bool true)\nENDIF\nENDFN\n"},
         {"KIR 1 bad arity", "KIR 1\nFN main void\nEXPR (call assert_eq (int 1))\nENDFN\n"},
@@ -1253,6 +1292,7 @@ int main() {
     test_kir_v2_match();
     test_kir_v2_defers_and_loops();
     test_kir_v2_try_catch_and_context();
+    test_kir_v2_branch_blocks();
     test_kir_v2_traits();
     test_kir_deserialization_errors();
     if (g_failed == 0) {

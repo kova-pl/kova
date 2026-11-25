@@ -1534,6 +1534,10 @@ class KirDeserializer {
     using Type = sema::SemTypeId;
     using Body = std::vector<ir::IrStmtPtr>;
 
+    struct Branch {
+        Body stmts;
+        ir::IrExprPtr tail;
+    };
     struct Signature {
         Type ret;
         std::vector<Type> params;
@@ -1545,7 +1549,7 @@ class KirDeserializer {
     };
     using Variables = std::unordered_map<std::string, Binding>;
     struct DeferredBlock {
-        size_t start;
+        std::variant<size_t, KirLine> start;
         Variables vars;
     };
     using Cleanup = std::variant<DeferredBlock, ir::IrMemPop, ir::IrContextPop>;
@@ -2353,9 +2357,8 @@ private:
         if (head == "orelse") {
             auto lhs = parse_expr(line, scope);
             const auto type = option_type(lhs->type, line).inner;
-            auto fallback = parse_expr(line, scope);
-            check_assignment(type, fallback->type, line);
-            return expr(type, ir::IrOrelse{std::move(lhs), {}, std::move(fallback)});
+            auto fallback = expression_branch(line, scope, type);
+            return expr(type, ir::IrOrelse{std::move(lhs), std::move(fallback.stmts), std::move(fallback.tail)});
         }
         if (head == "catch") {
             auto lhs = parse_expr(line, scope);
@@ -2365,18 +2368,17 @@ private:
             if (name != "_") require_value(type, line);
             auto handler_scope = scope;
             auto binding = bind(handler_scope, name, type);
-            auto handler = parse_expr(line, handler_scope);
-            check_assignment(result.ok, handler->type, line);
-            return expr(result.ok, ir::IrCatch{std::move(lhs), std::move(binding), {}, std::move(handler)});
+            auto handler = expression_branch(line, handler_scope, result.ok);
+            return expr(result.ok, ir::IrCatch{
+                std::move(lhs), std::move(binding), std::move(handler.stmts), std::move(handler.tail)});
         }
         if (head == "ifexpr") {
             const auto type = parse_ty(line);
             auto cond = condition(line, scope);
-            auto yes = parse_expr(line, scope);
-            auto no = parse_expr(line, scope);
-            check_assignment(type, yes->type, line);
-            check_assignment(type, no->type, line);
-            return expr(type, ir::IrIfExpr{std::move(cond), {}, std::move(yes), {}, std::move(no)});
+            auto yes = expression_branch(line, scope, type);
+            auto no = expression_branch(line, scope, type);
+            return expr(type, ir::IrIfExpr{
+                std::move(cond), std::move(yes.stmts), std::move(yes.tail), std::move(no.stmts), std::move(no.tail)});
         }
         if (head == "ctx_get") {
             const auto id = unsigned_int(line, line.word());
@@ -2534,13 +2536,121 @@ private:
             const auto& cleanup = scope.cleanups[i - 1];
             if (const auto* deferred = std::get_if<DeferredBlock>(&cleanup)) {
                 Scope saved{deferred->vars, {}, std::nullopt, true};
-                auto start = deferred->start;
-                append(out, ir::IrBlock{parse_block(start, std::move(saved), {"ENDDEFER"})});
+                if (const auto* index = std::get_if<size_t>(&deferred->start)) {
+                    auto start = *index;
+                    append(out, ir::IrBlock{parse_block(start, std::move(saved), {"ENDDEFER"})});
+                } else {
+                    auto start = std::get<KirLine>(deferred->start);
+                    append(out, ir::IrBlock{statement_block(start, saved)});
+                }
             } else if (const auto* pop = std::get_if<ir::IrContextPop>(&cleanup)) {
                 append(out, *pop);
             } else {
                 append(out, ir::IrMemPop{});
             }
+        }
+    }
+
+    static bool falls_through(const Body& body) {
+        for (const auto& stmt : body) {
+            if (std::holds_alternative<ir::IrReturn>(stmt->kind) ||
+                std::holds_alternative<ir::IrBreak>(stmt->kind) ||
+                std::holds_alternative<ir::IrContinue>(stmt->kind)) {
+                return false;
+            }
+            if (const auto* block = std::get_if<ir::IrBlock>(&stmt->kind)) {
+                if (!falls_through(block->stmts)) return false;
+            }
+            if (const auto* branch = std::get_if<ir::IrIf>(&stmt->kind)) {
+                if (!falls_through(branch->then_stmts) && !falls_through(branch->else_stmts)) return false;
+            }
+        }
+        return true;
+    }
+
+    static bool take_form(KirLine& line, std::string_view head) {
+        auto cursor = line;
+        if (!cursor.take('(') || cursor.word() != head) return false;
+        line = cursor;
+        return true;
+    }
+
+    Branch expression_branch(KirLine& line, const Scope& scope, Type type) {
+        if (take_form(line, "block")) return inline_block_body(line, scope, type);
+        auto value = parse_expr(line, scope);
+        check_assignment(type, value->type, line);
+        return {{}, std::move(value)};
+    }
+
+    Branch inline_block(KirLine& line, const Scope& scope, Type type) {
+        if (!take_form(line, "block")) line.fail("expected a (block ...) body");
+        return inline_block_body(line, scope, type);
+    }
+
+    Body statement_block(KirLine& line, const Scope& scope) {
+        auto block = inline_block(line, scope, tp_.void_type());
+        if (block.tail) append(block.stmts, ir::IrExprStmt{std::move(block.tail)});
+        return std::move(block.stmts);
+    }
+
+    ir::IrExprPtr save_value(Body& body, ir::IrExprPtr value, Type type) {
+        auto name = "$kir.value." + std::to_string(next_binding_++);
+        append(body, ir::IrLet{name, type, false, std::move(value)});
+        return expr(type, ir::IrVar{std::move(name)});
+    }
+
+    Branch inline_block_body(KirLine& line, Scope scope, Type type) {
+        const auto base = scope.cleanups.size();
+        Branch branch;
+        while (line.peek() != ')') {
+            line.expect('(');
+            const auto key = line.word();
+            if (key == "tail") {
+                branch.tail = parse_expr(line, scope);
+                check_assignment(type, branch.tail->type, line);
+                line.expect(')');
+                break;
+            }
+            inline_statement(key, line, scope, branch.stmts);
+            line.expect(')');
+        }
+        line.expect(')');
+        if (!branch.tail && type != tp_.void_type() && falls_through(branch.stmts)) {
+            line.fail("a value-producing block requires a tail or a control-flow exit");
+        }
+        if (branch.tail && scope.cleanups.size() > base) {
+            // Evaluate the tail with its scope still active and preserve its value across defers.
+            if (type == tp_.void_type()) {
+                append(branch.stmts, ir::IrExprStmt{std::move(branch.tail)});
+            } else {
+                const auto tail_type = branch.tail->type;
+                branch.tail = save_value(branch.stmts, std::move(branch.tail), tail_type);
+            }
+        }
+        emit_cleanups(scope, base, branch.stmts);
+        return branch;
+    }
+
+    void inline_statement(const std::string& key, KirLine& line, Scope& scope, Body& body) {
+        if (simple_statement(key, line, scope, body)) return;
+        if (key == "if") {
+            auto cond = condition(line, scope);
+            auto yes = statement_block(line, scope);
+            Body no;
+            if (line.peek() == '(') no = statement_block(line, scope);
+            append(body, ir::IrIf{std::move(cond), std::move(yes), std::move(no)});
+        } else if (key == "while") {
+            auto cond = condition(line, scope);
+            auto loop = scope;
+            loop.loop_base = loop.cleanups.size();
+            append(body, ir::IrWhile{std::move(cond), statement_block(line, loop)});
+        } else if (key == "defer") {
+            const auto start = line;
+            Scope deferred{scope.vars, {}, std::nullopt, true};
+            (void)statement_block(line, deferred);
+            scope.cleanups.push_back(DeferredBlock{start, scope.vars});
+        } else {
+            line.fail("unexpected inline statement " + key);
         }
     }
 
@@ -2559,45 +2669,51 @@ private:
         return body;
     }
 
-    void statement(const std::string& key, size_t& i, KirLine& line, Scope& scope, Body& body) {
-        if (key == "LET") {
+    bool simple_statement(const std::string& key, KirLine& line, Scope& scope, Body& body) {
+        if (key == "LET" || key == "let") {
             const auto name = line.word();
             const auto type = parse_ty(line);
             auto value = parse_expr(line, scope);
             check_assignment(type, value->type, line);
             if (!legacy_ && name != "_") require_value(type, line);
             append(body, ir::IrLet{bind(scope, name, type), type, true, std::move(value)});
-        } else if (key == "SET") {
+        } else if (key == "SET" || key == "set") {
             auto place = !legacy_ && line.peek() == '(' ? parse_expr(line, scope) : variable(line, scope);
             if (!is_place(*place)) line.fail("SET requires an assignable place");
             auto value = parse_expr(line, scope);
             check_assignment(place->type, value->type, line);
             append(body, ir::IrAssign{TokenKind::Eq, std::move(place), std::move(value)});
-        } else if (key == "EXPR") {
+        } else if (key == "EXPR" || key == "expr") {
             append(body, ir::IrExprStmt{parse_expr(line, scope)});
-        } else if (key == "RET") {
+        } else if (key == "RET" || key == "ret") {
             if (scope.in_defer) line.fail("RET cannot exit a DEFER block");
             ir::IrExprPtr value;
-            if (line.peek()) value = parse_expr(line, scope);
+            if (line.peek() && line.peek() != ')') value = parse_expr(line, scope);
             check_assignment(return_type_, value ? value->type : tp_.void_type(), line);
             if (value && !scope.cleanups.empty()) {
                 const auto type = value->type;
                 if (type == tp_.void_type()) {
                     append(body, ir::IrExprStmt{std::move(value)});
                 } else {
-                    auto temp = "$kir.ret." + std::to_string(next_binding_++);
-                    append(body, ir::IrLet{temp, type, false, std::move(value)});
-                    value = expr(type, ir::IrVar{std::move(temp)});
+                    value = save_value(body, std::move(value), type);
                 }
             }
             emit_cleanups(scope, 0, body);
             append(body, ir::IrReturn{std::move(value)});
-        } else if (key == "BREAK" || key == "CONTINUE") {
+        } else if (key == "BREAK" || key == "CONTINUE" || key == "break" || key == "continue") {
             if (!scope.loop_base) line.fail(key + " requires an enclosing loop");
             emit_cleanups(scope, *scope.loop_base, body);
-            if (key == "BREAK") append(body, ir::IrBreak{});
+            if (key == "BREAK" || key == "break") append(body, ir::IrBreak{});
             else append(body, ir::IrContinue{});
-        } else if (key == "IF") {
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    void statement(const std::string& key, size_t& i, KirLine& line, Scope& scope, Body& body) {
+        if (simple_statement(key, line, scope, body)) return;
+        if (key == "IF") {
             auto cond = condition(line, scope);
             line.end();
             auto yes = parse_block(i, scope, {"ELSE", "ENDIF"});
