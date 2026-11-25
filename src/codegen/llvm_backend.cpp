@@ -5,6 +5,7 @@
 #include <sstream>
 #include "keel/ir/analysis.hpp"
 
+#include <llvm/ADT/APFloat.h>
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
@@ -24,6 +25,8 @@
 #include <llvm/TargetParser/Triple.h>
 #include <lld/Common/Driver.h>
 
+#include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <initializer_list>
@@ -1912,8 +1915,19 @@ private:
             return type;
         }
         const auto name = line.word(":,");
+        if (name == "i8") return tp_.i8_type();
+        if (name == "i16") return tp_.i16_type();
+        if (name == "i32") return tp_.i32_type();
         if (name == "i64") return tp_.i64_type();
+        if (name == "u8") return tp_.u8_type();
+        if (name == "u16") return tp_.u16_type();
+        if (name == "u32") return tp_.u32_type();
+        if (name == "u64") return tp_.u64_type();
+        if (name == "isize") return tp_.isize_type();
+        if (name == "usize") return tp_.usize_type();
+        if (name == "f32") return tp_.f32_type();
         if (name == "f64") return tp_.f64_type();
+        if (name == "char") return tp_.char_type();
         if (name == "str" || name == "String") return tp_.string_type();
         if (name == "bool") return tp_.bool_type();
         if (name == "void") return tp_.void_type();
@@ -2281,6 +2295,56 @@ private:
         line.fail("invalid float " + token);
     }
 
+    ir::IrExprPtr scalar(KirLine& line) {
+        const auto type = parse_ty(line);
+        const auto token = line.word();
+        if (type == tp_.bool_type()) return expr(type, ir::IrBoolLit{flag(line, token)});
+        if (tp_.is_float_type(type)) {
+            const bool single = type == tp_.f32_type();
+            llvm::APFloat value(single ? llvm::APFloat::IEEEsingle() : llvm::APFloat::IEEEdouble());
+            auto status = value.convertFromString(token, llvm::APFloat::rmNearestTiesToEven);
+            if (!status) {
+                llvm::consumeError(status.takeError());
+                line.fail("invalid float " + token);
+            }
+            if ((*status & llvm::APFloat::opOverflow) || ((*status & llvm::APFloat::opUnderflow) && value.isZero())) {
+                line.fail("float literal out of range for " + tp_.to_string(type) + ": " + token);
+            }
+            const double literal = single ? static_cast<double>(value.convertToFloat()) : value.convertToDouble();
+            return expr(type, ir::IrFloatLit{literal});
+        }
+
+        const auto width = tp_.int_bit_width(type);
+        const bool is_char = tp_.is_char_type(type);
+        if (!is_char && (width == 0 || width > 64)) line.fail("expected a scalar type");
+
+        std::string_view digits = token;
+        const bool negative = digits.front() == '-';
+        if (negative || digits.front() == '+') digits.remove_prefix(1);
+        const bool hex = digits.starts_with("0x") || digits.starts_with("0X");
+        if (hex) digits.remove_prefix(2);
+        uint64_t magnitude = 0;
+        const auto* end = digits.data() + digits.size();
+        const auto [next, error] = std::from_chars(digits.data(), end, magnitude, hex ? 16 : 10);
+        if (next != end || error == std::errc::invalid_argument) line.fail("invalid integer " + token);
+
+        if (is_char) {
+            if (error != std::errc{} || negative || magnitude > kMaxUnicodeScalar ||
+                (magnitude >= kFirstSurrogate && magnitude <= kLastSurrogate)) {
+                line.fail("invalid unicode scalar literal " + token);
+            }
+        } else {
+            const bool signed_int = tp_.is_signed_int(type);
+            const auto limit = signed_int ? (uint64_t{1} << (width - 1)) - !negative
+                                          : UINT64_MAX >> (64 - width);
+            if (error != std::errc{} || (negative && !signed_int) || magnitude > limit) {
+                line.fail("integer literal out of range for " + tp_.to_string(type) + ": " + token);
+            }
+        }
+        const auto bits = negative ? uint64_t{0} - magnitude : magnitude;
+        return expr(type, ir::IrIntLit{std::bit_cast<int64_t>(bits)});
+    }
+
     ir::IrExprPtr parse_expr(KirLine& line, const Scope& scope, const MatchFacts* facts = nullptr) {
         line.expect('(');
         const auto head = line.word();
@@ -2320,11 +2384,11 @@ private:
             type = tp_.bool_type();
         } else if (op == "~" && !legacy_) {
             token = TokenKind::Tilde;
-            check_type(tp_.i64_type(), type, line);
+            if (!tp_.is_int_type(type)) line.fail("bitwise complement requires an integer operand");
         } else if (op == "-" || legacy_) {
             token = TokenKind::Minus;
             if (legacy_) type = tp_.i64_type();
-            if (type != tp_.f64_type()) check_type(tp_.i64_type(), type, line);
+            if (!tp_.is_int_type(type) && !tp_.is_float_type(type)) line.fail("negation requires a numeric operand");
         } else {
             line.fail("unknown unary operator " + op);
         }
@@ -2348,6 +2412,8 @@ private:
         check_type(lhs->type, rhs->type, line);
         auto type = legacy_ ? tp_.i64_type() : lhs->type;
         auto token = it == ops.end() ? TokenKind::Plus : it->second;
+        const bool numeric = tp_.is_int_type(type) || tp_.is_float_type(type);
+        const bool ordered = numeric || tp_.is_char_type(type);
         switch (token) {
             case TokenKind::PlusPlus:
                 check_type(tp_.string_type(), lhs->type, line);
@@ -2358,21 +2424,21 @@ private:
                 type = tp_.bool_type();
                 break;
             case TokenKind::EqEq: case TokenKind::BangEq:
-                if (type != tp_.bool_type() && type != tp_.f64_type() && type != tp_.string_type()) {
-                    check_type(tp_.i64_type(), type, line);
+                if (!ordered && type != tp_.bool_type() && type != tp_.string_type()) {
+                    line.fail("equality requires scalar or string operands");
                 }
                 type = tp_.bool_type();
                 break;
             case TokenKind::Lt: case TokenKind::Le: case TokenKind::Gt: case TokenKind::Ge:
-                if (type != tp_.f64_type()) check_type(tp_.i64_type(), type, line);
+                if (!ordered) line.fail("ordering requires numeric or char operands");
                 type = tp_.bool_type();
                 break;
             case TokenKind::Plus: case TokenKind::Minus: case TokenKind::Star: case TokenKind::Slash:
-                if (type != tp_.f64_type()) check_type(tp_.i64_type(), type, line);
+                if (!numeric) line.fail("arithmetic requires numeric operands");
                 break;
             default:
                 if (legacy_) token = TokenKind::Plus;  // KIR 1's fallback for unknown operators.
-                check_type(tp_.i64_type(), type, line);
+                if (!tp_.is_int_type(type)) line.fail("operator " + op + " requires integer operands");
                 break;
         }
         return expr(type, ir::IrBinary{token, std::move(lhs), std::move(rhs)});
@@ -2388,9 +2454,9 @@ private:
         }
         auto lhs = parse_expr(line, scope);
         auto rhs = parse_expr(line, scope);
-        check_type(tp_.i64_type(), lhs->type, line);
-        check_type(tp_.i64_type(), rhs->type, line);
-        const auto type = checked ? tp_.make_option(tp_.i64_type()) : tp_.i64_type();
+        if (!tp_.is_int_type(lhs->type)) line.fail("intop requires integer operands");
+        check_type(lhs->type, rhs->type, line);
+        const auto type = checked ? tp_.make_option(lhs->type) : lhs->type;
         return expr(type, ir::IrIntOp{std::move(op), std::move(lhs), std::move(rhs)});
     }
 
@@ -2500,14 +2566,17 @@ private:
         }
         if (head == "void" || legacy_) return expr(tp_.void_type(), ir::IrVoidLit{});
         if (head == "float") return expr(tp_.f64_type(), ir::IrFloatLit{floating(line)});
+        if (head == "scalar") return scalar(line);
         if (head == "intop") return intop(line, scope);
         if (head == "cast") {
             const auto type = parse_ty(line);
             auto val = parse_expr(line, scope);
-            if (type != val->type &&
-                !(type == tp_.i64_type() && (val->type == tp_.f64_type() || val->type == tp_.bool_type())) &&
-                !(type == tp_.f64_type() && val->type == tp_.i64_type())) {
-                line.fail("unsupported cast from " + tp_.to_string(val->type) + " to " + tp_.to_string(type));
+            const auto source = val->type;
+            const bool integral = tp_.is_int_type(source) || tp_.is_char_type(source) || source == tp_.bool_type();
+            const bool numeric_target = tp_.is_int_type(type) || tp_.is_float_type(type);
+            if (type != source && !(numeric_target && (integral || tp_.is_float_type(source))) &&
+                !(tp_.is_char_type(type) && integral)) {
+                line.fail("unsupported cast from " + tp_.to_string(source) + " to " + tp_.to_string(type));
             }
             return expr(type, ir::IrCast{std::move(val), type});
         }
