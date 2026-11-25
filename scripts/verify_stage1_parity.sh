@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue37] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue6|issue37] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue37)
+        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue37)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -292,6 +292,25 @@ verify_issue5() {
     verify check "$fixtures/core_i5_neg_move_defer.keel" 1 E0208
 }
 
+verify_issue6() {
+    verify run "$fixtures/core_i6_pos_effects_context.keel" 0
+    verify check "$fixtures/core_i6_neg_orphan/main.keel" 1 E0720
+    verify check "$fixtures/core_i6_neg_overlap.keel" 1 E0721
+    verify check "$fixtures/core_i6_neg_missing_assoc.keel" 1 E0722
+    verify check "$fixtures/core_i6_neg_missing_method.keel" 1 E0723
+    verify check "$fixtures/core_i6_neg_weakened_effects.keel" 1 E0724
+    verify check "$fixtures/core_i6_neg_impl_signature.keel" 1 E0724
+    verify check "$fixtures/core_i6_neg_no_suspend.keel" 1 E0220
+    verify check "$fixtures/core_i6_neg_no_alloc.keel" 1 E0219
+    verify check "$fixtures/core_i6_neg_pure.keel" 1 E0209
+    verify check "$fixtures/core_i6_neg_function_effect.keel" 1 E0729
+    verify check "$fixtures/core_i6_neg_domain_rebind.keel" 1 E0730
+    verify check "$fixtures/core_i6_neg_key_payload.keel" 1 E0731
+    verify check "$fixtures/core_i6_neg_key_duplicate.keel" 1 E0732
+    verify check "$fixtures/core_i6_neg_key_lookup.keel" 1 E0733
+    verify check "$fixtures/core_i6_neg_key_binding.keel" 1 E0733
+}
+
 verify_issue37() {
     verify run "$fixtures/core_i37_pos_ownership.keel" 0
     verify check "$fixtures/core_i37_neg_retired_value.keel" 1 E0700
@@ -328,6 +347,7 @@ verify_core() {
     verify_issue3
     verify_issue4
     verify_issue5
+    verify_issue6
     verify_issue37
     verify_runtime
 }
@@ -341,6 +361,7 @@ case "$gate" in
     issue3) verify_issue3 ;;
     issue4) verify_issue4 ;;
     issue5) verify_issue5 ;;
+    issue6) verify_issue6 ;;
     issue37) verify_issue37 ;;
     stage1-core) verify_core ;;
 esac
