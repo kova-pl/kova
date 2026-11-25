@@ -1,0 +1,132 @@
+//! Ordered validation reports. Each check returns the updated validator.
+
+package std.validate
+
+import std.fmt
+import std.json
+
+pub struct Violation {
+    pub field: String,
+    pub rule: String,
+    pub message: String,
+}
+
+struct ViolationNode {
+    violation: Violation,
+    previous: Option[ref ViolationNode],
+}
+
+pub struct Validator {
+    latest: Option[ref ViolationNode],
+    count: i64,
+}
+
+impl Validator {
+    @pure @no_alloc
+    pub fn create() -> Validator {
+        return Validator { latest: None, count: 0 }
+    }
+
+    @pure
+    fn add(self, field: String, rule: String, message: String) -> Validator {
+        let node = new ViolationNode {
+            violation: Violation { field: field, rule: rule, message: message },
+            previous: self.latest,
+        }
+        return Validator { latest: Some(node), count: self.count + 1 }
+    }
+
+    @pure
+    pub fn check_range_i64(self, field: String, value: i64, min: i64, max: i64) -> Validator {
+        if value < min || value > max {
+            return self.add(field, "range_i64", "must be between " ++ fmt_i64(min) ++ " and " ++ fmt_i64(max))
+        }
+        return self
+    }
+
+    // Length limits count UTF-8 bytes.
+    pub fn check_min_len(self, field: String, value: String, min: i64) -> Validator {
+        if unsafe { keel_str_byte_len(value) } < min {
+            return self.add(field, "min_len", "must be at least " ++ fmt_i64(min) ++ " bytes")
+        }
+        return self
+    }
+
+    pub fn check_max_len(self, field: String, value: String, max: i64) -> Validator {
+        if unsafe { keel_str_byte_len(value) } > max {
+            return self.add(field, "max_len", "must be at most " ++ fmt_i64(max) ++ " bytes")
+        }
+        return self
+    }
+
+    @pure
+    pub fn check_non_empty(self, field: String, value: String) -> Validator {
+        if value == "" {
+            return self.add(field, "non_empty", "must be non-empty")
+        }
+        return self
+    }
+
+    @pure
+    pub fn check_invariant(self, field: String, condition: bool, message: String) -> Validator {
+        if !condition {
+            return self.add(field, "invariant", message)
+        }
+        return self
+    }
+
+    @pure @no_alloc
+    pub fn violation_count(self) -> i64 {
+        return self.count
+    }
+
+    @pure @no_alloc
+    pub fn violation_at(self, index: i64) -> Option[Violation] {
+        if index < 0 || index >= self.count {
+            return None
+        }
+        let mut cursor = self.latest
+        let mut current = self.count - 1
+        while true {
+            match cursor {
+                Some(node) => {
+                    if current == index {
+                        return Some(node.violation)
+                    }
+                    current -= 1
+                    cursor = node.previous
+                },
+                None => { return None },
+            }
+        }
+        return None
+    }
+
+    @pure
+    pub fn summary(self) -> String {
+        let mut text = ""
+        let mut cursor = self.latest
+        let mut remaining = self.count
+        while remaining > 0 {
+            match cursor {
+                Some(node) => {
+                    let v = node.violation
+                    let line = v.field ++ " [" ++ v.rule ++ "]: " ++ v.message
+                    text = if remaining == self.count { line } else { line ++ "\n" ++ text }
+                    cursor = node.previous
+                },
+                None => { break },
+            }
+            remaining -= 1
+        }
+        return text
+    }
+
+    @pure
+    pub fn finish(self) -> Result[void, String] {
+        if self.count == 0 {
+            return Ok(void)
+        }
+        return Err(self.summary())
+    }
+}
