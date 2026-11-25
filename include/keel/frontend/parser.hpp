@@ -79,7 +79,7 @@ private:
     ExprId parse_with_expr();
     ExprId parse_closure_expr();
     std::vector<ExprId> parse_call_args();
-    bool looks_like_generic_args(bool allow_struct_lit) const noexcept;
+    TokenKind after_bracket_suffix() const noexcept;
 
     [[nodiscard]] static bool is_assign_op(TokenKind k) noexcept;
     [[nodiscard]] static std::pair<uint8_t, uint8_t> infix_bp(TokenKind k) noexcept;

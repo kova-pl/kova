@@ -987,8 +987,8 @@ std::pair<uint8_t, uint8_t> Parser::infix_bp(TokenKind k) noexcept {
     }
 }
 
-bool Parser::looks_like_generic_args(bool allow_struct_lit) const noexcept {
-    if (!at(TokenKind::LBracket)) return false;
+TokenKind Parser::after_bracket_suffix() const noexcept {
+    if (!at(TokenKind::LBracket)) return TokenKind::Eof;
     int depth = 0;
     size_t i = pos_;
     while (i < tokens_.size()) {
@@ -998,17 +998,15 @@ bool Parser::looks_like_generic_args(bool allow_struct_lit) const noexcept {
         } else if (k == TokenKind::RBracket) {
             --depth;
             if (depth == 0) {
-                const auto next_k = (i + 1 < tokens_.size()) ? tokens_[i + 1].kind : TokenKind::Eof;
-                return next_k == TokenKind::LParen || (allow_struct_lit && next_k == TokenKind::LBrace) ||
-                       next_k == TokenKind::Dot;
+                return (i + 1 < tokens_.size()) ? tokens_[i + 1].kind : TokenKind::Eof;
             }
         } else if (k == TokenKind::Semi || k == TokenKind::LBrace || k == TokenKind::RBrace ||
                    k == TokenKind::Eof) {
-            return false;
+            return TokenKind::Eof;
         }
         ++i;
     }
-    return false;
+    return TokenKind::Eof;
 }
 
 ExprId Parser::parse_expr(uint8_t min_bp, bool allow_struct_lit) {
@@ -1027,7 +1025,9 @@ ExprId Parser::parse_expr(uint8_t min_bp, bool allow_struct_lit) {
                     diag_.error("E0140", cur().span(), "expected field or method name after `.`");
                 }
                 std::vector<TypeId> targs;
-                if (looks_like_generic_args(allow_struct_lit)) {
+                // Only a direct method call can take type arguments on a member.
+                // In self.items[i].field, the bracket indexes items.
+                if (after_bracket_suffix() == TokenKind::LParen) {
                     targs = parse_type_arg_list();
                 }
                 lhs = ctx_.add_expr(ExprNode{Span{start, cur().offset - start},
@@ -1240,7 +1240,9 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
                 trial.pos_ = pos_ + 1;
                 auto value = trial.parse_expr(0, true);
                 if (!diagnostics.has_errors() && trial.at(TokenKind::RBracket)) index = value;
-                if (index.valid() || looks_like_generic_args(allow_struct_lit)) {
+                const auto following = after_bracket_suffix();
+                if (index.valid() || following == TokenKind::LParen || following == TokenKind::Dot ||
+                    (allow_struct_lit && following == TokenKind::LBrace)) {
                     targs = parse_type_arg_list();
                     // Indexing is a candidate only when both parses consume the same bracket.
                     if (pos_ != trial.pos_ + 1 || targs.size() != 1) index = {};

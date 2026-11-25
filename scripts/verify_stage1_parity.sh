@@ -455,7 +455,8 @@ verify_runtime() {
 
 verify_stdlib_batteries() {
     local demo fixture
-    for demo in std_ergonomics_demo std_core_backend_demo std_services_demo; do
+    for demo in std_ergonomics_demo std_core_backend_demo std_services_demo \
+        std_data_demo std_net_demo; do
         fixture="$root_dir/tests/fixtures/$demo"
         verify run "$fixture.keel" 0 '' "$fixture.stdout"
     done
