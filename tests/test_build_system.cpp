@@ -1,8 +1,10 @@
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
+#include "keel/build/resolver.hpp"
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -163,12 +165,87 @@ void test_options() {
     check(!diag.has_errors(), "generated build_cfg parses as Keel");
 }
 
+void test_resolution() {
+    std::string err;
+    SemVer version;
+    check(SemVer::parse("4294967295.0.12", version) && version.major == 4294967295u, "semver ceiling");
+    for (const auto* raw : {"1.2", "01.2.3", "1.2.3.x", "1.2.3oops", "4294967296.0.1", "-1.0.0", "1..0"}) {
+        check(!SemVer::parse(raw, version), raw);
+    }
+    const auto fp = generate_fingerprint("pg_wire", 10);
+    const auto v1 = package_instance_id("pg_wire", fp, {1, 0, 0});
+    const auto v2 = package_instance_id("pg_wire", fp, {2, 0, 0});
+    const auto codec_id = package_instance_id("codec", 0, {0, 2, 0});
+    BuildOptions schema;
+    check(schema.declare({"tls", "", false, false, {}, true}, err), err);
+    schema.declare_i64("rows", "", 16);
+    schema.declare_string("label", "", "default");
+    check(schema.declare_enum("backend", "", {"local", "remote"}, "local", err), err);
+
+    Manifest app;
+    check(parse_keel_mod(R"(.{name: "app", deps: .{
+        pg_v1: .{package: "pg_wire", version: "1.2.0",
+                 options: .{tls: false, rows: 32, backend: .remote, label: "true"}},
+        pg_v2: .{package: "pg_wire", version: "2.0.1"},
+    }})", app, err), err);
+
+    MinVerResolver resolver;
+    resolver.add_workspace_override("codec", "packages/codec");
+    resolver.set_option_schema("pg_wire", {1, 0, 0}, schema);
+    resolver.add_requirement({"other", "pg", "pg_wire", fp, {1, 4, 0}, {
+        {"tls", "true", false, std::nullopt}, {"rows", "32", false, std::nullopt}}, {}});
+    for (const auto& [alias, dep] : app.deps) check(resolver.add_requirement("app", alias, dep, err), err);
+    resolver.add_requirement({v1, "codec", "codec", 0, {0, 2, 0}, {}, {}});
+    resolver.add_requirement({v2, "codec", "codec", 0, {0, 3, 0}, {}, {}});
+    ResolutionGraph graph;
+    check(resolver.resolve(graph, err), err);
+    check(graph.packages.size() == 4 && graph.alias_map.at("app::pg_v1") == v1 &&
+          graph.alias_map.at("app::pg_v2") == v2 && graph.alias_map.at("other::pg") == v1,
+          "same-major merge and side-by-side aliases");
+    const auto first = std::ranges::find(graph.packages, v1, &ResolvedPackage::mangled_id);
+    check(first != graph.packages.end() && first->selected_version == SemVer{1, 4, 0} &&
+          first->dependencies.at("codec") == codec_id, "MinVer picks maximum lower bound and wires closure");
+    check(graph.packages.front().local_override_path == "packages/codec", "workspace override");
+    check(apply_package_options(*first, schema, err), err);
+    check(std::get<bool>(schema.find("tls")->current_value) &&
+          std::get<int64_t>(schema.find("rows")->current_value) == 32 &&
+          std::get<std::string>(schema.find("label")->current_value) == "true" &&
+          std::get<EnumOptionValue>(schema.find("backend")->current_value).tag == "remote",
+          "typed options propagate to the dependency configuration");
+
+    const auto success = graph.packages.size();
+    auto bad = resolver;
+    bad.add_requirement({"conflicting", "pg", "pg_wire", fp, {1, 3, 0}, {{"rows", "42", false, std::nullopt}}, {}});
+    check(!bad.resolve(graph, err) && err.find("conflicting") != std::string::npos &&
+          err.find("rows") != std::string::npos && graph.packages.size() == success,
+          "conflicting option names both requesters and preserves graph");
+    bad = resolver;
+    bad.add_requirement({"typed", "pg", "pg_wire", fp, {1, 3, 0},
+                         {{"rows", {}, false, OptionValue{std::string("32")}}}, {}});
+    check(!bad.resolve(graph, err) && err.find("expects i64") != std::string::npos, "reject type mismatch");
+    bad = resolver;
+    bad.add_requirement({"app", "pg_v1", "pg_wire", fp, {2, 1, 0}, {}, {}});
+    check(!bad.resolve(graph, err) && err.find("alias conflict") != std::string::npos, "reject alias rebinding");
+    bad = resolver;
+    bad.add_requirement({"impostor", "pg", "pg_wire", generate_fingerprint("pg_wire", 11), {1, 0, 0}, {}, {}});
+    check(!bad.resolve(graph, err) && err.find("fingerprints") != std::string::npos, "reject identity substitution");
+    bad = resolver;
+    bad.add_requirement({codec_id, "pg", "pg_wire", fp, {1, 0, 0}, {}, {}});
+    check(!bad.resolve(graph, err) && err.find("cycle") != std::string::npos, "reject dependency cycle");
+
+    Manifest another = app;
+    app.links_native = another.links_native = "pg";
+    another.version = "2.0.0";
+    check(!validate_links_native_unique({app, another}, err), "native linkage conflict across major versions");
+}
+
 }  // namespace
 
 int main() {
     try {
         test_manifests();
         test_options();
+        test_resolution();
         std::cout << "Build system tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

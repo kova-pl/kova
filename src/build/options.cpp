@@ -6,6 +6,7 @@
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_set>
 #include <unordered_map>
 
@@ -238,32 +239,37 @@ uint64_t BuildOptions::option_hash() const {
 }
 
 bool validate_links_native_unique(const std::vector<Manifest>& closure, std::string& err) {
-    std::unordered_map<std::string, std::string> owner;
+    err.clear();
+    std::unordered_map<std::string, const Manifest*> owner;
     for (const auto& m : closure) {
         if (m.links_native.empty()) continue;
-        if (auto it = owner.find(m.links_native); it != owner.end() && it->second != m.name) {
-            err = "duplicate `links_native: \"" + m.links_native + "\"` claimed by both `" +
-                  it->second + "` and `" + m.name + "`";
+        const auto [it, inserted] = owner.try_emplace(m.links_native, &m);
+        if (inserted) continue;
+        const auto& prev = *it->second;
+        if (std::tie(prev.name, prev.version, prev.fingerprint) != std::tie(m.name, m.version, m.fingerprint)) {
+            err = "duplicate links_native `" + m.links_native + "` claimed by both `" +
+                  prev.name + "@" + prev.version + "` and `" + m.name + "@" + m.version + "`";
             return false;
         }
-        owner[m.links_native] = m.name;
     }
     return true;
 }
 
 
 bool SemVer::parse(const std::string& raw, SemVer& out) {
-    size_t p1 = raw.find('.');
-    if (p1 == std::string::npos) return false;
-    size_t p2 = raw.find('.', p1 + 1);
-    if (p2 == std::string::npos) return false;
-    try {
-        out.major = static_cast<uint32_t>(std::stoul(raw.substr(0, p1)));
-        out.minor = static_cast<uint32_t>(std::stoul(raw.substr(p1 + 1, p2 - p1 - 1)));
-        out.patch = static_cast<uint32_t>(std::stoul(raw.substr(p2 + 1)));
-    } catch (...) {
-        return false;
+    SemVer version;
+    uint32_t* components[] = {&version.major, &version.minor, &version.patch};
+    std::string_view text(raw);
+    for (size_t i = 0; i < std::size(components); ++i) {
+        const auto dot = text.find('.');
+        const auto part = text.substr(0, dot);
+        if (part.empty() || (part.size() > 1 && part.front() == '0')) return false;
+        const auto [end, ec] = std::from_chars(part.data(), part.data() + part.size(), *components[i]);
+        if (ec != std::errc{} || end != part.data() + part.size() ||
+            (dot == std::string_view::npos) != (i == 2)) return false;
+        if (dot != std::string_view::npos) text.remove_prefix(dot + 1);
     }
+    out = version;
     return true;
 }
 
@@ -271,62 +277,213 @@ std::string SemVer::str() const {
     return std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch);
 }
 
+std::string package_instance_id(const std::string& name, uint64_t fingerprint, const SemVer& version) {
+    auto family = version.compat_family();
+    std::ranges::replace(family, '.', '_');
+    return name + "_v" + family + "_" + format_fingerprint_hex(fingerprint).substr(2);
+}
+
+bool apply_package_options(const ResolvedPackage& package, BuildOptions& options, std::string& err) {
+    auto configured = options;
+    for (const auto& [key, value] : package.typed_options) {
+        if (!configured.apply_value(key, value, err)) return false;
+    }
+    options = std::move(configured);
+    return true;
+}
+
+bool MinVerResolver::add_requirement(std::string requester, std::string alias,
+                                     const ManifestDependency& dep, std::string& err,
+                                     std::optional<SemVer> local_version) {
+    DepRequirement req{std::move(requester), std::move(alias), dep.package, dep.fingerprint, {}, {}, dep.path};
+    err.clear();
+    if (dep.version.empty() && !dep.path.empty() && local_version) {
+        req.min_version = *local_version;
+    } else if (!SemVer::parse(dep.version, req.min_version)) {
+        err = "missing or invalid version for dependency `" + req.local_alias + "`";
+        return false;
+    }
+    if (local_version && (local_version->compat_family() != req.min_version.compat_family() ||
+                          *local_version < req.min_version)) {
+        err = "local version " + local_version->str() + " does not satisfy `" + req.local_alias +
+              "` requirement " + req.min_version.str();
+        return false;
+    }
+    for (const auto& [key, value] : dep.options) {
+        req.options.push_back({key, {}, false, value});
+    }
+    add_requirement(std::move(req));
+    return true;
+}
+
+void MinVerResolver::set_option_schema(const std::string& name, const SemVer& version, BuildOptions schema) {
+    schemas_.insert_or_assign({name, version.compat_family()}, std::move(schema));
+}
+
+namespace {
+
+struct OptionRequest {
+    OptionValue value;
+    std::string requester;
+    bool additive = false;
+};
+
+bool check_acyclic(const ResolutionGraph& graph, std::string& err) {
+    std::unordered_map<std::string, std::vector<size_t>> consumers;
+    std::vector<size_t> remaining;
+    std::vector<size_t> ready;
+    for (size_t i = 0; i < graph.packages.size(); ++i) {
+        const auto& pkg = graph.packages[i];
+        remaining.push_back(pkg.dependencies.size());
+        if (pkg.dependencies.empty()) ready.push_back(i);
+        for (const auto& [alias, dependency] : pkg.dependencies) consumers[dependency].push_back(i);
+    }
+    for (size_t i = 0; i < ready.size(); ++i) {
+        auto found = consumers.find(graph.packages[ready[i]].mangled_id);
+        if (found == consumers.end()) continue;
+        for (const auto consumer : found->second) {
+            if (--remaining[consumer] == 0) ready.push_back(consumer);
+        }
+    }
+    if (ready.size() == graph.packages.size()) return true;
+    const auto blocked = std::ranges::find_if(remaining, [](auto count) { return count != 0; });
+    const auto& pkg = graph.packages[static_cast<size_t>(blocked - remaining.begin())];
+    err = "dependency cycle blocks `" + pkg.name + "@" + pkg.selected_version.str() + "`";
+    return false;
+}
+
+}  // namespace
+
 bool MinVerResolver::resolve(ResolutionGraph& out, std::string& err) const {
-    out = ResolutionGraph{};
-    std::unordered_map<std::string, size_t> node_idx;
-    std::unordered_map<std::string, std::string> opt_source;
-
+    err.clear();
+    ResolutionGraph graph;
+    std::vector<const DepRequirement*> ordered;
+    std::map<std::string, uint64_t> identities;
     for (const auto& req : reqs_) {
-        std::string fam = req.min_version.compat_family();
-        std::ostringstream key_ss;
-        key_ss << req.name << "@" << fam << "#" << std::hex << req.fingerprint;
-        std::string node_key = key_ss.str();
+        ordered.push_back(&req);
+        const auto& alias = req.local_alias.empty() ? req.name : req.local_alias;
+        if (!valid_package_name(req.name) || !valid_package_name(alias) || req.requester.empty()) {
+            err = "invalid dependency identity for `" + req.name + "` requested by `" + req.requester + "`";
+            return false;
+        }
+        if (!req.fingerprint) continue;
+        if (!verify_fingerprint(req.name, req.fingerprint)) {
+            err = "invalid fingerprint for `" + req.name + "` requested by `" + req.requester + "`";
+            return false;
+        }
+        const auto [it, inserted] = identities.try_emplace(req.name, req.fingerprint);
+        if (!inserted && it->second != req.fingerprint) {
+            err = "conflicting package fingerprints for `" + req.name + "`: " +
+                  format_fingerprint_hex(it->second) + " vs " + format_fingerprint_hex(req.fingerprint);
+            return false;
+        }
+    }
+    std::ranges::stable_sort(ordered, [](const auto* a, const auto* b) {
+        return std::tie(a->name, a->min_version, a->requester, a->local_alias) <
+               std::tie(b->name, b->min_version, b->requester, b->local_alias);
+    });
 
-        size_t idx = 0;
-        if (auto it = node_idx.find(node_key); it == node_idx.end()) {
-            idx = out.packages.size();
-            node_idx[node_key] = idx;
-            ResolvedPackage rp;
-            rp.name = req.name;
-            rp.fingerprint = req.fingerprint;
-            rp.compat_family = fam;
-            rp.selected_version = req.min_version;
-            rp.mangled_id = req.name + "_v" + fam;
-            if (auto ov = overrides_.find(req.name); ov != overrides_.end()) {
-                rp.local_override_path = ov->second;
+    std::unordered_map<std::string, size_t> indices;
+    std::map<std::pair<std::string, std::string>, OptionRequest> selections;
+    for (const auto* req : ordered) {
+        const auto family = req->min_version.compat_family();
+        const auto fp = identities.contains(req->name) ? identities.at(req->name) : 0;
+        const auto id = package_instance_id(req->name, fp, req->min_version);
+        const auto schema = schemas_.find({req->name, family});
+        const auto [node, inserted] = indices.try_emplace(id, graph.packages.size());
+        if (inserted) {
+            ResolvedPackage pkg;
+            pkg.name = req->name;
+            pkg.fingerprint = fp;
+            pkg.compat_family = family;
+            pkg.mangled_id = id;
+            if (schema != schemas_.end()) {
+                for (const auto& def : schema->second.definitions()) pkg.typed_options.emplace(def.name, def.default_value);
             }
-            out.packages.push_back(std::move(rp));
-        } else {
-            idx = it->second;
-            // MinVer: select maximum of declared lower bounds within same compat family
-            if (out.packages[idx].selected_version < req.min_version) {
-                out.packages[idx].selected_version = req.min_version;
+            graph.packages.push_back(std::move(pkg));
+        }
+        auto& pkg = graph.packages[node->second];
+        pkg.selected_version = std::max(pkg.selected_version, req->min_version);
+        if (const auto override = overrides_.find(req->name); override != overrides_.end()) {
+            pkg.local_override_path = override->second;
+        } else if (!req->local_path.empty()) {
+            if (!pkg.local_override_path.empty() && pkg.local_override_path != req->local_path) {
+                err = "conflicting local paths for `" + id + "`: `" + pkg.local_override_path +
+                      "` vs `" + req->local_path + "`";
+                return false;
             }
+            pkg.local_override_path = req->local_path;
         }
 
-        // Typed package options arbitration (@additive union vs non-additive conflict error)
-        auto& pkg = out.packages[idx];
-        for (const auto& opt : req.options) {
-            std::string opt_key = node_key + "::" + opt.key;
-            auto cur = pkg.resolved_options.find(opt.key);
-            if (cur == pkg.resolved_options.end()) {
-                pkg.resolved_options[opt.key] = opt.value;
-                opt_source[opt_key] = req.requester;
-            } else if (cur->second != opt.value) {
-                if (opt.is_additive && (opt.value == "true" || cur->second == "true")) {
-                    cur->second = "true";  // Idempotent union for @additive bool options
+        for (const auto& option : req->options) {
+            if (!valid_package_name(option.key)) {
+                err = "invalid dependency option name `" + option.key + "`";
+                return false;
+            }
+            OptionValue value;
+            bool additive = option.is_additive;
+            if (schema != schemas_.end()) {
+                auto options = schema->second;
+                const bool valid = option.typed_value ? options.apply_value(option.key, *option.typed_value, err)
+                                                     : options.apply_flag(option.key, option.value, err);
+                if (!valid) {
+                    err = req->requester + " -> " + req->name + "@" + family + ": " + err;
+                    return false;
+                }
+                const auto* definition = options.find(option.key);
+                value = definition->current_value;
+                additive = definition->additive;
+            } else if (option.typed_value) {
+                value = *option.typed_value;
+            } else if (additive && (option.value == "true" || option.value == "false")) {
+                value = option.value == "true";
+            } else {
+                value = option.value;
+            }
+            if (additive && !std::holds_alternative<bool>(value)) {
+                err = "additive dependency option `" + option.key + "` must be bool";
+                return false;
+            }
+
+            const auto [previous, is_new] = selections.try_emplace(
+                std::pair{id, option.key}, OptionRequest{value, req->requester, additive});
+            auto& selected = previous->second;
+            if (!is_new && (selected.additive != additive || selected.value != value)) {
+                if (selected.additive && additive) {
+                    selected.value = std::get<bool>(selected.value) || std::get<bool>(value);
                 } else {
-                    err = "non-additive option conflict on `" + req.name + "@" + fam + "." + opt.key +
-                          "`: `" + opt_source[opt_key] + "` requested `" + cur->second +
-                          "` vs `" + req.requester + "` requested `" + opt.value + "`";
+                    err = "option conflict on `" + req->name + "@" + family + "." + option.key +
+                          "`: `" + selected.requester + "` requested " + render_option(selected.value) +
+                          " vs `" + req->requester + "` requested " + render_option(value);
                     return false;
                 }
             }
+            pkg.typed_options.insert_or_assign(option.key, selected.value);
         }
 
-        std::string alias = req.local_alias.empty() ? req.name : req.local_alias;
-        out.alias_map[req.requester + "::" + alias] = pkg.mangled_id;
+        const auto& alias = req->local_alias.empty() ? req->name : req->local_alias;
+        const auto key = req->requester + "::" + alias;
+        const auto [binding, new_alias] = graph.alias_map.try_emplace(key, id);
+        if (!new_alias && binding->second != id) {
+            err = "dependency alias conflict on `" + key + "`: `" + binding->second + "` vs `" + id + "`";
+            return false;
+        }
     }
+
+    for (auto& pkg : graph.packages) {
+        for (const auto& [key, value] : pkg.typed_options) {
+            if (const auto* str = std::get_if<std::string>(&value)) pkg.resolved_options.emplace(key, *str);
+            else pkg.resolved_options.emplace(key, render_option(value));
+        }
+    }
+    for (const auto& [binding, dependency] : graph.alias_map) {
+        const auto split = binding.rfind("::");
+        if (const auto node = indices.find(binding.substr(0, split)); node != indices.end()) {
+            graph.packages[node->second].dependencies.emplace(binding.substr(split + 2), dependency);
+        }
+    }
+    if (!check_acyclic(graph, err)) return false;
+    out = std::move(graph);
     return true;
 }
 

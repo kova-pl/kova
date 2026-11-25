@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include "keel/build/manifest.hpp"
+#include "keel/build/resolver.hpp"
 
 #include "keel/common/diag.hpp"
 #include "keel/common/source.hpp"
@@ -37,21 +38,6 @@ bool ascii_letter(char c) {
 
 bool ascii_digit(char c) {
     return c >= '0' && c <= '9';
-}
-
-bool valid_version(std::string_view text) {
-    for (int part = 0; part < 3; ++part) {
-        const size_t dot = text.find('.');
-        const auto component = text.substr(0, dot);
-        if (component.empty() || (component.size() > 1 && component.front() == '0')) return false;
-        uint32_t value = 0;
-        const auto [end, ec] = std::from_chars(component.data(), component.data() + component.size(), value);
-        if (ec != std::errc{} || end != component.data() + component.size()) return false;
-        if (part == 2) return dot == std::string_view::npos;
-        if (dot == std::string_view::npos) return false;
-        text.remove_prefix(dot + 1);
-    }
-    return false;
 }
 
 bool valid_relative_path(std::string_view text, bool allow_parent = false, bool allow_glob = false) {
@@ -202,7 +188,8 @@ bool read_string_list(DataReader& reader, std::vector<std::string>& output,
 }
 
 bool read_version(DataReader& reader, std::string& output) {
-    return reader.string(output) && (valid_version(output) || reader.fail("expected version MAJOR.MINOR.PATCH"));
+    SemVer version;
+    return reader.string(output) && (SemVer::parse(output, version) || reader.fail("expected version MAJOR.MINOR.PATCH"));
 }
 
 bool read_option_value(DataReader& reader, OptionValue& value) {
