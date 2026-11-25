@@ -414,6 +414,30 @@ static void migrate_context(void* arg) {
     test.migrated.release();
 }
 
+static void test_os_task_inherited_arena() {
+    struct {
+        keel_chunk_mgr_t* arena;
+        int* allocation;
+    } test{keel_chunk_mgr_create(KEEL_CHUNK_SIZE), nullptr};
+    auto* scheduler = keel_os_sched_create(1);
+    check(test.arena && scheduler, "create OS task and parent arena");
+    keel_mem_push(test.arena);
+    auto child = [](void* arg) {
+        auto& state = *static_cast<decltype(test)*>(arg);
+        check(keel_mem_current() == state.arena, "OS task uses its inherited arena");
+        auto ref = keel_chunk_mgr_alloc(static_cast<keel_chunk_mgr_t*>(keel_mem_current()), sizeof(int));
+        check(ref.ptr, "allocate inside the OS task");
+        state.allocation = static_cast<int*>(ref.ptr);
+        *state.allocation = 42;
+    };
+    check(keel_os_sched_spawn(scheduler, child, &test) == KEEL_SPAWN_OK, "spawn OS task");
+    keel_mem_pop();
+    keel_os_sched_destroy(scheduler);
+    check(keel_chunk_mgr_stats(test.arena).live_objects == 1 && *test.allocation == 42,
+          "inherited allocation survives OS task exit");
+    keel_chunk_mgr_dispose(test.arena);
+}
+
 static void test_migrating_context() {
     auto baseline = keel_global_chunk_pool_stats().checked_out;
     int value = 1;
@@ -696,6 +720,7 @@ int main() {
     test_chunk_and_budget_race();
     test_chunk_watermark_and_freeze();
     test_slab_generations_and_borrows();
+    test_os_task_inherited_arena();
     test_migrating_context();
     test_shared_string_arc();
     test_manual_clock_and_audit();

@@ -255,7 +255,9 @@ int64_t keel_arena_live(void* mgr) {
 void* keel_mem_current(void) {
     keel_current_carrier_t carrier = keel_current_carrier();
     if (!carrier.hooks->is_coro) {
-        return g_tls_scopes.mem_depth ? keel_current_frame()->mem_mgr : thread_root_arena();
+        keel_context_frame_t* frame = keel_current_frame();
+        if (frame->mem_mgr || g_tls_scopes.mem_depth) return frame->mem_mgr;
+        return thread_root_arena();
     }
 
     keel_context_frame_t** slot = keel_current_frame_slot();
