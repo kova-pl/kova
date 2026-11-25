@@ -1,0 +1,133 @@
+//! Layered configuration over values supplied by the caller.
+
+package std.config
+
+import std.json
+
+pub struct SecretString {
+    value: String,
+}
+
+impl SecretString {
+    @pure @no_alloc
+    pub fn create(value: String) -> SecretString {
+        return SecretString { value: value }
+    }
+
+    @pure @no_alloc
+    pub fn display_redacted(self) -> String {
+        return "[REDACTED]"
+    }
+
+    @pure @no_alloc
+    pub fn expose(self) -> String {
+        return self.value
+    }
+}
+
+pub enum ConfigValue {
+    Text(String),
+    Int(i64),
+    Bool(bool),
+    Null,
+    Secret(SecretString),
+}
+
+pub enum ConfigSource {
+    Default,
+    File,
+    Env,
+    Cli,
+}
+
+pub struct ConfigEntry {
+    pub value: ConfigValue,
+    pub source: ConfigSource,
+}
+
+struct ConfigNode {
+    key: String,
+    value: ConfigValue,
+    next: Option[ref ConfigNode],
+}
+
+pub struct ConfigLayer {
+    entries: Option[ref ConfigNode],
+}
+
+impl ConfigLayer {
+    @pure @no_alloc
+    pub fn create() -> ConfigLayer {
+        return ConfigLayer { entries: None }
+    }
+
+    // The returned layer has the new entry. Repeated keys use the latest value.
+    @pure
+    pub fn set(self, key: String, value: ConfigValue) -> ConfigLayer {
+        let entry = new ConfigNode { key: key, value: value, next: self.entries }
+        return ConfigLayer { entries: Some(entry) }
+    }
+
+    // Adapt a decoded JSON field. Null and empty strings are explicit values.
+    @pure
+    pub fn set_json(self, key: String, value: JsonVal) -> ConfigLayer {
+        let typed = match value {
+            JsonVal.Str(text) => ConfigValue.Text(text),
+            JsonVal.Int(number) => ConfigValue.Int(number),
+            JsonVal.Bool(flag) => ConfigValue.Bool(flag),
+            JsonVal.Null => ConfigValue.Null,
+        }
+        return self.set(key, typed)
+    }
+
+    @pure @no_alloc
+    fn lookup(self, key: String) -> Option[ConfigValue] {
+        let mut cursor = self.entries
+        while true {
+            match cursor {
+                Some(node) => {
+                    if node.key == key {
+                        return Some(node.value)
+                    }
+                    cursor = node.next
+                },
+                None => { return None },
+            }
+        }
+        return None
+    }
+}
+
+pub struct Config {
+    defaults: ConfigLayer,
+    file: ConfigLayer,
+    env: ConfigLayer,
+    cli: ConfigLayer,
+}
+
+@pure @no_alloc
+pub fn resolve(defaults: ConfigLayer, file: ConfigLayer, env: ConfigLayer, cli: ConfigLayer) -> Config {
+    return Config { defaults: defaults, file: file, env: env, cli: cli }
+}
+
+impl Config {
+    @pure @no_alloc
+    pub fn get(self, key: String) -> Option[ConfigEntry] {
+        match self.cli.lookup(key) {
+            Some(value) => { return Some(ConfigEntry { value: value, source: ConfigSource.Cli }) },
+            None => {},
+        }
+        match self.env.lookup(key) {
+            Some(value) => { return Some(ConfigEntry { value: value, source: ConfigSource.Env }) },
+            None => {},
+        }
+        match self.file.lookup(key) {
+            Some(value) => { return Some(ConfigEntry { value: value, source: ConfigSource.File }) },
+            None => {},
+        }
+        return match self.defaults.lookup(key) {
+            Some(value) => Some(ConfigEntry { value: value, source: ConfigSource.Default }),
+            None => None,
+        }
+    }
+}
