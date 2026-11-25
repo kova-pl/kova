@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue6|issue7|issue37] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue6|issue7|issue37|issue38] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37)
+        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -101,7 +101,10 @@ failures=0
 verify() {
     local command=$1 source=$2 expected=$3 code=${4:-}
     local label="${source#"$root_dir"/}" status0=0 status1=0 failed=0 stderr primary0 primary1
-    local expected_stdout="${source%.keel}.stdout"
+    local expected_stdout=${5:-}
+    if [[ -z $expected_stdout && -f ${source%.keel}.stdout ]]; then
+        expected_stdout="${source%.keel}.stdout"
+    fi
     ((total += 1))
 
     if [[ ! -f $source ]]; then
@@ -120,7 +123,7 @@ verify() {
             printf '  Stage-0 primary diagnostic %s, expected %s with a source span\n' "${primary0:-missing}" "${code:-an error}" >&2
             failed=1
         fi
-    elif [[ $command == run && -f $expected_stdout ]] && ! cmp -s "$expected_stdout" stage0.stdout; then
+    elif [[ $command == run && -n $expected_stdout ]] && ! cmp -s "$expected_stdout" stage0.stdout; then
         printf '  Stage-0 stdout differs from the fixture\n' >&2
         diff -u -L Expected -L Stage-0 "$expected_stdout" stage0.stdout >&2 || true
         failed=1
@@ -342,6 +345,18 @@ verify_issue37() {
     verify check "$fixtures/core_i37_neg_retired_may_suspend.keel" 1 E0725
 }
 
+verify_issue38() {
+    local template="$fixtures/core_i38_pos_templates"
+    KEEL_LOG=0 verify run "$template.keel" 0 '' "$template.stdout"
+    KEEL_LOG=1 verify run "$template.keel" 0 '' "$template.enabled.stdout"
+    verify check "$fixtures/core_i38_neg_stray_brace.keel" 1 E0830
+    verify check "$fixtures/core_i38_neg_empty_hole.keel" 1 E0831
+    verify check "$fixtures/core_i38_neg_precision.keel" 1 E0832
+    verify check "$fixtures/core_i38_neg_alloc.keel" 1 E0834
+    verify check "$fixtures/core_i38_neg_sql_comment.keel" 1 E0835
+    verify check "$fixtures/core_i38_neg_cmd_program.keel" 1 E0836
+}
+
 verify_runtime() {
     local module runtime="$root_dir/tests/fixtures/runtime_vthread"
     for module in task sync io fs mem; do
@@ -361,6 +376,7 @@ verify_core() {
     verify_issue6
     verify_issue7
     verify_issue37
+    verify_issue38
     verify_runtime
 }
 
@@ -376,6 +392,7 @@ case "$gate" in
     issue6) verify_issue6 ;;
     issue7) verify_issue7 ;;
     issue37) verify_issue37 ;;
+    issue38) verify_issue38 ;;
     stage1-core) verify_core ;;
 esac
 if [[ $gate != step12 && $gate != all ]]; then
