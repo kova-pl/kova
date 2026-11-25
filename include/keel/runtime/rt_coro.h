@@ -75,6 +75,58 @@ void keel_chan_i64_free(keel_chan_i64_t* ch);
 bool keel_chan_i64_try_send(keel_chan_i64_t* ch, int64_t val);
 bool keel_chan_i64_try_recv(keel_chan_i64_t* ch, int64_t* out);
 
+
+// TaskStats observability snapshot
+typedef struct {
+    uint64_t spawned_total;
+    uint64_t completed_total;
+    size_t active_tasks;
+    uint64_t steal_count;
+} keel_task_stats_t;
+
+keel_task_stats_t keel_task_mgr_stats(const keel_task_mgr_t* mgr);
+
+// Atomic[i64] with explicit memory ordering
+typedef enum {
+    KEEL_MEM_RELAXED = 0,
+    KEEL_MEM_ACQUIRE = 1,
+    KEEL_MEM_RELEASE = 2,
+    KEEL_MEM_ACQ_REL = 3,
+    KEEL_MEM_SEQ_CST = 4,
+} keel_mem_order_t;
+
+typedef struct {
+    int64_t value;
+} keel_atomic_i64_t;
+
+int64_t keel_atomic_i64_load(const keel_atomic_i64_t* a, keel_mem_order_t order);
+void keel_atomic_i64_store(keel_atomic_i64_t* a, int64_t val, keel_mem_order_t order);
+int64_t keel_atomic_i64_fetch_add(keel_atomic_i64_t* a, int64_t delta, keel_mem_order_t order);
+bool keel_atomic_i64_cas(keel_atomic_i64_t* a, int64_t* expected, int64_t desired, keel_mem_order_t order);
+
+// Coroutine-aware Mutex & RwLock with lock-poisoning support
+typedef struct {
+    int32_t locked;
+    bool poisoned;
+} keel_mutex_t;
+
+void keel_mutex_init(keel_mutex_t* m);
+bool keel_mutex_lock(keel_mutex_t* m);
+void keel_mutex_unlock(keel_mutex_t* m);
+void keel_mutex_mark_poisoned(keel_mutex_t* m);
+
+typedef struct {
+    int32_t state;  // >0 readers, -1 writer, 0 unlocked
+    bool poisoned;
+} keel_rwlock_t;
+
+void keel_rwlock_init(keel_rwlock_t* rw);
+bool keel_rwlock_read_lock(keel_rwlock_t* rw);
+void keel_rwlock_read_unlock(keel_rwlock_t* rw);
+bool keel_rwlock_write_lock(keel_rwlock_t* rw);
+void keel_rwlock_write_unlock(keel_rwlock_t* rw);
+void keel_rwlock_mark_poisoned(keel_rwlock_t* rw);
+
 #ifdef __cplusplus
 }
 #endif

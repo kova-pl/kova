@@ -180,12 +180,39 @@ static void test_rt_map_set_fixed_vec() {
     check(keel_fixed_vec_i64_pop(&fv, &popped) && popped == 20, "fixed_vec pop");
 }
 
+
+static void test_rt_atomic_mutex_rwlock() {
+    keel_atomic_i64_t a = {0};
+    keel_atomic_i64_store(&a, 10, KEEL_MEM_RELEASE);
+    check(keel_atomic_i64_fetch_add(&a, 5, KEEL_MEM_ACQ_REL) == 10, "atomic fetch_add returns old");
+    check(keel_atomic_i64_load(&a, KEEL_MEM_ACQUIRE) == 15, "atomic load == 15");
+    int64_t exp = 15;
+    check(keel_atomic_i64_cas(&a, &exp, 42, KEEL_MEM_SEQ_CST) && keel_atomic_i64_load(&a, KEEL_MEM_SEQ_CST) == 42, "atomic cas");
+
+    keel_mutex_t mtx;
+    keel_mutex_init(&mtx);
+    check(keel_mutex_lock(&mtx), "mutex lock");
+    keel_mutex_unlock(&mtx);
+    keel_mutex_mark_poisoned(&mtx);
+    check(!keel_mutex_lock(&mtx), "poisoned mutex rejects lock");
+
+    keel_rwlock_t rw;
+    keel_rwlock_init(&rw);
+    check(keel_rwlock_read_lock(&rw) && keel_rwlock_read_lock(&rw), "rwlock multiple readers");
+    keel_rwlock_read_unlock(&rw);
+    keel_rwlock_read_unlock(&rw);
+    check(keel_rwlock_write_lock(&rw), "rwlock write lock");
+    keel_rwlock_write_unlock(&rw);
+}
+
 int main() {
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();
     test_issue14_sso_arc_utf8_vec_and_cycle();
     test_issue15_stackful_coro_and_task_mgr();
 
+    test_rt_map_set_fixed_vec();
+    test_rt_atomic_mutex_rwlock();
     if (g_failed == 0) {
         std::cout << "All keel runtime tests passed!\n";
         return 0;
