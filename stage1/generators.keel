@@ -1,0 +1,654 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+import aggregates
+import move_flow
+
+fn read_generator_return(st: CompilerState, pos: i64, arrow: bool) -> i64 {
+    let types: i64 = ivec_new()
+    let mut item: i64 = -1
+    let mut ret: i64 = 3
+    if arrow && at_kw(st, "yield") {
+        advance(st)
+        item = parse_type(st)
+    } else if arrow && at_kw(st, "Result") && peek_kind_at(st, 1) == 91 &&
+        str_eq(token_text(st, cur_pos(st) + 2), "yield") {
+        set_pos(st, cur_pos(st) + 3)
+        item = parse_type(st)
+        let _comma: bool = expect_kind(st, 44, "`,` before the generator error type")
+        ret = result_type(st, pos, 3, parse_type(st))
+        let _close: bool = expect_kind(st, 93, "`]` after the generator error type")
+    } else if arrow {
+        let _invalid: i64 = parse_type(st)
+    }
+    if item < 0 || item == 3 || ret < 0 {
+        report_error_at(st, pos, "E0861", "generator return type must be `-> yield T` or `-> Result[yield T, E]`")
+        item = -1
+    }
+    let _item: i64 = ivec_push(types, item)
+    let _ret: i64 = ivec_push(types, ret)
+    return types
+}
+
+fn register_generator(st: CompilerState, id: i64, signature: i64) {
+    let record: i64 = ivec_new()
+    let _function: i64 = ivec_push(record, id)
+    let _signature: i64 = ivec_push(record, signature)
+    let _entry: i64 = ivec_push(st.generators, record)
+}
+
+fn generator_for_function(st: CompilerState, id: i64) -> i64 {
+    let mut i: i64 = 0
+    while i < ivec_len(st.generators) {
+        let record: i64 = ivec_get(st.generators, i)
+        if ivec_get(record, 0) == id { return record }
+        i += 1
+    }
+    return 0
+}
+
+fn generator_name(st: CompilerState, record: i64) -> String {
+    return kir_function_name(st, svec_get(st.fn_names, ivec_get(record, 0)))
+}
+
+fn generator_frame(st: CompilerState, record: i64) -> String {
+    return generator_name(st, record) ++ "__frame"
+}
+
+fn generator_item(record: i64) -> i64 {
+    return ivec_get(ivec_get(record, 1), 12)
+}
+
+fn generator_error(st: CompilerState, record: i64) -> i64 {
+    let ret: i64 = fn_ret(st, ivec_get(record, 0))
+    if aggregate_kind(st, ret) == 5 { return type_component(st, ret, 1) }
+    return -1
+}
+
+fn parse_yield(st: CompilerState, pos: i64) {
+    let generator: i64 = read_state_cell(st.current_generator)
+    let mut expected: i64 = -1
+    if generator == 0 {
+        report_error_at(st, pos, "E0860", "`yield` requires an enclosing generator")
+    } else if read_state_cell(st.return_ty) == -2 {
+        report_error_at(st, pos, "E0864", "a defer block cannot suspend a generator")
+    } else {
+        expected = generator_item(generator)
+    }
+    let value_pos: i64 = cur_pos(st)
+    let value: String = parse_expected(st, expected)
+    let actual: i64 = get_last_ty(st)
+    if expected >= 0 && !assignable(st, expected, actual) {
+        report_error_at(st, value_pos, "E0862", "expected generator to yield " ++ type_name(st, expected) ++
+            ", found " ++ type_name(st, actual))
+    }
+    if expected >= 0 {
+        if type_contains_view(st, actual) || placement_depth(st, actual, value) > 0 {
+            report_error_at(st, value_pos, "E0863", "a generator cannot yield a borrow from its frame")
+        }
+        let mut i: i64 = 0
+        while i < var_count(st) {
+            if type_contains_view(st, var_type(st, i)) || ivec_get(st.var_managers, i) > 0 {
+                report_error_at(st, pos, "E0864", "binding `" ++ svec_get(st.var_names, i) ++ "` holds a borrow across yield")
+            }
+            i += 1
+        }
+        flow_value_use(st, value_pos, value, actual, 8)
+        emit_stmt(st, "", "gen_yield", " " ++ value)
+    }
+}
+
+fn generator_field(frame: String, field: String, index: i64) -> String {
+    return "(field " ++ frame ++ " " ++ field ++ " " ++ i64_text(index) ++ ")"
+}
+
+fn parse_generator_for(st: CompilerState, binding_pos: i64) -> bool {
+    let saved: i64 = cur_pos(st)
+    let trying: bool = consume_kw(st, "try")
+    let call_pos: i64 = cur_pos(st)
+    let name: String = peek_text(st)
+    let id: i64 = lookup_fn(st, name)
+    let generator: i64 = generator_for_function(st, id)
+    if generator == 0 || peek_kind_at(st, 1) != 40 || lookup_var(st, name) >= 0 {
+        set_pos(st, saved)
+        return false
+    }
+    advance(st)
+    advance(st)
+    let outer: i64 = read_state_cell(st.current_generator)
+    if outer != 0 {
+        let edge: i64 = ivec_new()
+        let _from: i64 = ivec_push(edge, outer)
+        let _to: i64 = ivec_push(edge, generator)
+        let _pos: i64 = ivec_push(edge, call_pos)
+        let _edge: i64 = ivec_push(st.generator_edges, edge)
+    }
+    let flags: i64 = ivec_get(st.fn_flags, id)
+    check_decl_access(st, call_pos, ivec_get(st.fn_positions, id), flags, "generator", "iterate")
+    check_call_effects(st, call_pos, name, effect_mask(flags))
+    let error_ty: i64 = generator_error(st, generator)
+    let yields: i64 = generator_item(generator)
+    let ret: i64 = read_state_cell(st.return_ty)
+    if error_ty >= 0 {
+        if !trying || aggregate_kind(st, ret) != 5 || !can_widen_error(st, type_component(st, ret, 1), error_ty) {
+            report_error_at(st, saved, "E0865", "a fallible generator requires `for ... in try` and a compatible Result return type")
+        }
+    }
+    let operands: i64 = operand_list()
+    let args: String = parse_arguments(st, call_pos, name, fn_param_types(st, id), ivec_get(st.fn_moves, id), operands)
+    let types: i64 = ivec_get(operands, 2)
+    let values: i64 = ivec_get(operands, 0)
+    let mut i: i64 = 0
+    while i < ivec_len(types) {
+        let ty: i64 = ivec_get(types, i)
+        if type_contains_view(st, ty) || placement_depth(st, ty, svec_get(values, i)) > 0 {
+            report_error_at(st, call_pos, "E0863", "a stack-bound generator cannot capture this borrow")
+        }
+        i += 1
+    }
+    let function: String = generator_name(st, generator)
+    let frame: String = new_temporary(st)
+    let value: String = "(var " ++ frame ++ ")"
+    let mode: i64 = read_state_cell(st.inline_mode)
+    write_state_cell(st.inline_mode, 1)
+    let previous: i64 = begin_capture(st)
+    emit_stmt(st, "", "let", " " ++ frame ++ " struct:" ++ generator_frame(st, generator) ++
+        " (call " ++ function ++ "__init" ++ args ++ ")")
+    let mut defer_form: String = " (defer (block"
+    if outer != 0 { defer_form = " (gen_defer " ++ i64_text(binding_pos) ++ " (block" }
+    emit_control(st, "", defer_form)
+    emit_stmt(st, "", "expr", " (call " ++ function ++ "__drop " ++ value ++ ")")
+    emit_control(st, "", "))")
+    emit_control(st, "", " (while (bool 1) (block")
+    emit_stmt(st, "", "set", " " ++ value ++ " (call " ++ function ++ "__resume " ++ value ++ ")")
+    let status: String = generator_field(value, "status", 1)
+    if error_ty >= 0 && trying {
+        let err: String = generator_field(value, "error", 3)
+        let result: String = "(wrap err res:void:" ++ ty_to_kir(st, error_ty) ++ " " ++ err ++ ")"
+        emit_control(st, "", " (if (bin == " ++ status ++ " (int 2)) (block")
+        if outer == 0 {
+            emit_stmt(st, "", "ret", " (wrap err " ++ ty_to_kir(st, ret) ++ " " ++ err ++ ")")
+        } else {
+            emit_stmt(st, "", "ret", " " ++ result)
+        }
+        emit_control(st, "", "))")
+    }
+    emit_control(st, "", " (if (bin != " ++ status ++ " (int 0)) (block (break)))")
+    let base: i64 = var_count(st)
+    let head: i64 = flow_label(st)
+    flow_step(st, head)
+    let exit: i64 = flow_split(st, "")
+    let loop: i64 = flow_enter_loop(st, head, exit)
+    let binding: String = flow_reg_var(st, binding_pos, yields, 0)
+    emit_stmt(st, "", "let", " " ++ binding ++ " " ++ ty_to_kir(st, yields) ++ " " ++ generator_field(value, "item", 2))
+    let depth: i64 = read_state_cell(st.loop_depth)
+    write_state_cell(st.loop_depth, depth + 1)
+    let _body: String = parse_block(st, false)
+    flow_exit_bindings(st, base, cur_pos(st) - 1)
+    flow_leave_loop(st, loop)
+    write_state_cell(st.loop_depth, depth)
+    restore_vars(st, base)
+    emit_control(st, "", "))")
+    let body: String = end_capture(st, previous)
+    write_state_cell(st.inline_mode, mode)
+    emit_stmt(st, "EXPR", "expr", " (with_expr void none " ++ kir_block(body, "") ++ ")")
+    return true
+}
+
+fn generator_reaches(st: CompilerState, record: i64, destination: i64, seen: i64) -> bool {
+    if record == destination { return true }
+    if contains_number(seen, record) { return false }
+    let _visit: i64 = ivec_push(seen, record)
+    let mut i: i64 = 0
+    while i < ivec_len(st.generator_edges) {
+        let edge: i64 = ivec_get(st.generator_edges, i)
+        if ivec_get(edge, 0) == record {
+            if generator_reaches(st, ivec_get(edge, 1), destination, seen) { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn validate_generator_frames(st: CompilerState) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.generator_edges) {
+        let edge: i64 = ivec_get(st.generator_edges, i)
+        if generator_reaches(st, ivec_get(edge, 1), ivec_get(edge, 0), ivec_new()) {
+            report_error_at(st, ivec_get(edge, 2), "E0866", "generator has a recursive by-value frame layout")
+        }
+        i += 1
+    }
+}
+
+// KIR line fragments are balanced forms. Split only at their outer level so
+// the state-machine pass can carry typed expressions and literals unchanged.
+fn kir_fragment_parts(fragment: String) -> i64 {
+    let parts: i64 = svec_new()
+    let mut end: i64 = str_len(fragment)
+    let mut pos: i64 = 0
+    if str_at(fragment, 0) == 40 {
+        pos = 1
+        end -= 1
+    }
+    while pos < end {
+        if str_at(fragment, pos) <= 32 {
+            pos += 1
+            continue
+        }
+        let start: i64 = pos
+        let mut depth: i64 = 0
+        let mut quote: i64 = 0
+        while pos < end {
+            let byte: i64 = str_at(fragment, pos)
+            if quote != 0 {
+                if byte == 92 {
+                    pos += 1
+                } else if byte == quote {
+                    quote = 0
+                }
+            } else if byte == 34 || byte == 39 {
+                quote = byte
+            } else if byte == 40 {
+                if depth == 0 && pos > start { break }
+                depth += 1
+            } else if byte == 41 {
+                depth -= 1
+                if depth == 0 {
+                    pos += 1
+                    break
+                }
+            } else if byte <= 32 && depth == 0 {
+                break
+            }
+            pos += 1
+        }
+        let _part: i64 = svec_push(parts, str_slice(fragment, start, pos))
+    }
+    return parts
+}
+
+struct GeneratorLowering {
+    error: String,
+    names: i64,
+    types: i64,
+    bodies: i64,
+    scopes: i64,
+    cleanups: i64,
+}
+
+fn generator_slot(lower: GeneratorLowering, name: String, ty: String) -> String {
+    let mut i: i64 = 0
+    while i < svec_len(lower.names) {
+        if str_eq(svec_get(lower.names, i), name) {
+            return generator_field("(var $gen.frame)", "slot" ++ i64_text(i), i + 4)
+        }
+        i += 1
+    }
+    if str_eq(ty, "") { return "" }
+    let _name: i64 = svec_push(lower.names, name)
+    let _type: i64 = svec_push(lower.types, ty)
+    return generator_field("(var $gen.frame)", "slot" ++ i64_text(i), i + 4)
+}
+
+fn generator_transition(next: i64) -> String {
+    return " (set (field (var $gen.frame) state 0) (int " ++ i64_text(next) ++ ")) (continue)"
+}
+
+fn generator_fail(value: String) -> String {
+    return " (set (field (var $gen.frame) error 3) " ++ value ++ ")" ++
+        " (set (field (var $gen.frame) status 1) (int 2))" ++ generator_transition(0)
+}
+
+fn rewrite_generator_fragment(lower: GeneratorLowering, fragment: String) -> String {
+    if !str_starts_with(fragment, "(") { return fragment }
+    let parts: i64 = kir_fragment_parts(fragment)
+    let head: String = svec_get(parts, 0)
+    if str_eq(head, "var") {
+        let slot: String = generator_slot(lower, svec_get(parts, 1), "")
+        if !str_eq(slot, "") { return slot }
+        return fragment
+    }
+    if str_eq(head, "gen_try") {
+        let err: String = svec_get(parts, 2)
+        return "(catch " ++ rewrite_generator_fragment(lower, svec_get(parts, 3)) ++ " $gen.err " ++ err ++
+            " " ++ kir_block(generator_fail("(var $gen.err)"), "") ++ ")"
+    }
+    let out: i64 = buf_new()
+    buf_push_str(out, "(" ++ head)
+    let mut i: i64 = 1
+    while i < svec_len(parts) {
+        buf_push_str(out, " " ++ rewrite_generator_fragment(lower, svec_get(parts, i)))
+        i += 1
+    }
+    buf_push_byte(out, 41)
+    return buf_as_str(out)
+}
+
+fn rewrite_generator_block(lower: GeneratorLowering, body: String) -> String {
+    let parts: i64 = kir_fragment_parts(kir_block(body, ""))
+    let out: i64 = buf_new()
+    let mut i: i64 = 1
+    while i < svec_len(parts) {
+        buf_push_str(out, " " ++ rewrite_generator_fragment(lower, svec_get(parts, i)))
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn generator_node(lower: GeneratorLowering, scope: i64, body: String) -> i64 {
+    let node: i64 = svec_push(lower.bodies, body)
+    let _scope: i64 = ivec_push(lower.scopes, scope)
+    return node
+}
+
+fn generator_scoped_body(lower: GeneratorLowering, scope: i64, body: String) -> String {
+    let mut result: String = body
+    let mut current: i64 = scope
+    while current != 0 {
+        let form: String = svec_get(ivec_get(current, 1), 0)
+        let clauses: String = rewrite_generator_block(lower, form)
+        result = " (expr (with_expr void" ++ clauses ++ " " ++ kir_block(result, "") ++ "))"
+        current = ivec_get(current, 0)
+    }
+    return result
+}
+
+fn generator_cleanup_body(lower: GeneratorLowering, cleanup: i64) -> String {
+    let details: i64 = ivec_get(cleanup, 2)
+    let flag: String = generator_slot(lower, svec_get(details, 0), "")
+    return " (if " ++ flag ++ " (block (set " ++ flag ++ " (bool 0)) " ++ svec_get(details, 1) ++ "))"
+}
+
+fn generator_cleanup_nodes(lower: GeneratorLowering, active: i64, base: i64, next: i64) -> i64 {
+    let mut target: i64 = next
+    let mut i: i64 = base
+    while i < ivec_len(active) {
+        let cleanup: i64 = ivec_get(active, i)
+        target = generator_node(lower, ivec_get(cleanup, 1), generator_cleanup_body(lower, cleanup) ++ generator_transition(target))
+        i += 1
+    }
+    return target
+}
+
+fn generator_append_numbers(target: i64, source: i64) {
+    let mut i: i64 = 0
+    while i < ivec_len(source) {
+        let _copy: i64 = ivec_push(target, ivec_get(source, i))
+        i += 1
+    }
+}
+
+fn register_generator_cleanup(lower: GeneratorLowering, scope: i64, parts: i64) -> i64 {
+    let mark: String = svec_get(parts, 1)
+    let name: String = "$gen.defer." ++ mark
+    let _flag: String = generator_slot(lower, name, "bool")
+    let details: i64 = svec_new()
+    let _name: i64 = svec_push(details, name)
+    let _body: i64 = svec_push(details, svec_get(parts, 2))
+    let cleanup: i64 = ivec_new()
+    let _pos: i64 = ivec_push(cleanup, generator_decimal(mark))
+    let _scope: i64 = ivec_push(cleanup, scope)
+    let _details: i64 = ivec_push(cleanup, details)
+    let mut index: i64 = ivec_push(lower.cleanups, cleanup)
+    while index > 0 && ivec_get(ivec_get(lower.cleanups, index - 1), 0) > ivec_get(cleanup, 0) {
+        ivec_set(lower.cleanups, index, ivec_get(lower.cleanups, index - 1))
+        index -= 1
+    }
+    ivec_set(lower.cleanups, index, cleanup)
+    return cleanup
+}
+
+fn generator_decimal(text: String) -> i64 {
+    let mut value: i64 = 0
+    let mut i: i64 = 0
+    while i < str_len(text) {
+        value = value * 10 + str_at(text, i) - 48
+        i += 1
+    }
+    return value
+}
+
+fn generator_conditional(cond: String, yes: i64, no: i64) -> String {
+    return " (if " ++ cond ++ " " ++ kir_block(generator_transition(yes), "") ++
+        " " ++ kir_block(generator_transition(no), "") ++ ")"
+}
+
+fn generator_loop(active: i64, head: i64, exit: i64) -> i64 {
+    let loop: i64 = ivec_new()
+    let _head: i64 = ivec_push(loop, head)
+    let _exit: i64 = ivec_push(loop, exit)
+    let _base: i64 = ivec_push(loop, ivec_len(active))
+    return loop
+}
+
+fn generator_scope(scope: i64, clauses: String) -> i64 {
+    let inner: i64 = ivec_new()
+    let text: i64 = svec_new()
+    let _form: i64 = svec_push(text, clauses)
+    let _parent: i64 = ivec_push(inner, scope)
+    let _text: i64 = ivec_push(inner, text)
+    return inner
+}
+
+fn compile_generator_expr(lower: GeneratorLowering, scope: i64, active: i64, loop: i64, next: i64, expr: String) -> i64 {
+    let parts: i64 = kir_fragment_parts(expr)
+    let head: String = svec_get(parts, 0)
+    if str_eq(head, "ifexpr") && str_eq(svec_get(parts, 1), "void") {
+        let yes: i64 = compile_generator_expr(lower, scope, active, loop, next, svec_get(parts, 3))
+        let no: i64 = compile_generator_expr(lower, scope, active, loop, next, svec_get(parts, 4))
+        return generator_node(lower, scope, generator_conditional(svec_get(parts, 2), yes, no))
+    }
+    if str_eq(head, "with_expr") && str_eq(svec_get(parts, 1), "void") {
+        let last: i64 = svec_len(parts) - 1
+        let mut i: i64 = 2
+        let mut clauses: String = ""
+        while i < last {
+            let clause: String = svec_get(parts, i)
+            if !str_eq(clause, "none") { clauses = clauses ++ " " ++ clause }
+            i += 1
+        }
+        let mut inner: i64 = scope
+        if !str_eq(clauses, "") {
+            if str_starts_with(clauses, " (ctx ") { clauses = " none" ++ clauses }
+            inner = generator_scope(scope, clauses)
+        }
+        return compile_generator_block(lower, inner, active, loop, next, svec_get(parts, last))
+    }
+    return generator_node(lower, scope, " (expr " ++ expr ++ ")" ++ generator_transition(next))
+}
+
+fn compile_generator_for(lower: GeneratorLowering, scope: i64, active: i64, next: i64, parts: i64) -> i64 {
+    let head: i64 = generator_node(lower, scope, "")
+    let name: String = svec_get(parts, 1)
+    let counter: String = generator_slot(lower, name, "i64")
+    let limit: String = generator_slot(lower, "$gen.limit." ++ i64_text(head), "i64")
+    let inclusive: bool = str_eq(svec_get(parts, 4), "1")
+    let mut op: String = "<"
+    let mut step: String = " (update += " ++ counter ++ " (int 1))" ++ generator_transition(head)
+    if inclusive {
+        op = "<="
+        step = " (if (bin == " ++ counter ++ " " ++ limit ++ ")" ++
+            " " ++ kir_block(generator_transition(next), "") ++ ")" ++ step
+    }
+    let advance_node: i64 = generator_node(lower, scope, step)
+    let loop: i64 = generator_loop(active, advance_node, next)
+    let body: i64 = compile_generator_block(lower, scope, active, loop, advance_node, svec_get(parts, 5))
+    svec_set(lower.bodies, head, generator_conditional("(bin " ++ op ++ " " ++ counter ++ " " ++ limit ++ ")", body, next))
+    return generator_node(lower, scope, " (set " ++ counter ++ " " ++ svec_get(parts, 2) ++ ")" ++
+        " (set " ++ limit ++ " " ++ svec_get(parts, 3) ++ ")" ++ generator_transition(head))
+}
+
+fn compile_generator_statement(lower: GeneratorLowering, scope: i64, active: i64, loop: i64, next: i64, stmt: String) -> i64 {
+    let parts: i64 = kir_fragment_parts(stmt)
+    let head: String = svec_get(parts, 0)
+    if str_eq(head, "gen_yield") {
+        return generator_node(lower, scope, " (set (field (var $gen.frame) item 2) " ++ svec_get(parts, 1) ++ ")" ++
+            " (set (field (var $gen.frame) status 1) (int 0)) (set (field (var $gen.frame) state 0) (int " ++
+            i64_text(next) ++ ")) (ret (var $gen.frame))")
+    }
+    if str_eq(head, "gen_defer") {
+        let flag: String = generator_slot(lower, "$gen.defer." ++ svec_get(parts, 1), "")
+        return generator_node(lower, scope, " (set " ++ flag ++ " (bool 1))" ++ generator_transition(next))
+    }
+    if str_eq(head, "break") || str_eq(head, "continue") {
+        let mut target: i64 = ivec_get(loop, 0)
+        if str_eq(head, "break") { target = ivec_get(loop, 1) }
+        target = generator_cleanup_nodes(lower, active, ivec_get(loop, 2), target)
+        return generator_node(lower, scope, generator_transition(target))
+    }
+    if str_eq(head, "ret") {
+        let mut body: String = " (set (field (var $gen.frame) status 1) (int 1))"
+        if svec_len(parts) > 1 && !str_eq(lower.error, "") {
+            body = body ++ " (expr (match_expr void " ++ svec_get(parts, 1) ++
+                " (arm err:$gen.ret_err:" ++ lower.error ++ " " ++ kir_block(generator_fail("(var $gen.ret_err)"), "") ++
+                ") (arm ok:_:void (void))))"
+        }
+        return generator_node(lower, scope, body ++ generator_transition(0))
+    }
+    if str_eq(head, "if") {
+        let yes: i64 = compile_generator_block(lower, scope, active, loop, next, svec_get(parts, 2))
+        let mut no: i64 = next
+        if svec_len(parts) > 3 {
+            no = compile_generator_block(lower, scope, active, loop, next, svec_get(parts, 3))
+        }
+        return generator_node(lower, scope, generator_conditional(svec_get(parts, 1), yes, no))
+    }
+    if str_eq(head, "while") {
+        let condition: i64 = generator_node(lower, scope, "")
+        let inner: i64 = generator_loop(active, condition, next)
+        let body: i64 = compile_generator_block(lower, scope, active, inner, condition, svec_get(parts, 2))
+        svec_set(lower.bodies, condition, generator_conditional(svec_get(parts, 1), body, next))
+        return condition
+    }
+    if str_eq(head, "for") { return compile_generator_for(lower, scope, active, next, parts) }
+    if str_eq(head, "expr") || str_eq(head, "tail") {
+        return compile_generator_expr(lower, scope, active, loop, next, svec_get(parts, 1))
+    }
+    if str_eq(head, "block") { return compile_generator_block(lower, scope, active, loop, next, stmt) }
+    if str_eq(head, "let") {
+        let name: String = svec_get(parts, 1)
+        let ty: String = svec_get(parts, 2)
+        let value: String = svec_get(parts, 3)
+        if str_eq(name, "_") { return generator_node(lower, scope, " (expr " ++ value ++ ")" ++ generator_transition(next)) }
+        let slot: String = generator_slot(lower, name, ty)
+        return generator_node(lower, scope, " (set " ++ slot ++ " " ++ value ++ ")" ++ generator_transition(next))
+    }
+    return generator_node(lower, scope, " " ++ stmt ++ generator_transition(next))
+}
+
+fn compile_generator_block(lower: GeneratorLowering, scope: i64, parent: i64, loop: i64, next: i64, block: String) -> i64 {
+    let statements: i64 = kir_fragment_parts(block)
+    let active: i64 = ivec_new()
+    generator_append_numbers(active, parent)
+    let mut i: i64 = 1
+    while i < svec_len(statements) {
+        let stmt: String = svec_get(statements, i)
+        if str_starts_with(stmt, "(gen_defer ") {
+            let _cleanup: i64 = ivec_push(active, register_generator_cleanup(lower, scope, kir_fragment_parts(stmt)))
+        }
+        i += 1
+    }
+    let mut target: i64 = generator_cleanup_nodes(lower, active, ivec_len(parent), next)
+    while i > 1 {
+        i -= 1
+        target = compile_generator_statement(lower, scope, active, loop, target, svec_get(statements, i))
+    }
+    return target
+}
+
+fn emit_generator(st: CompilerState, generator: i64) {
+    let id: i64 = ivec_get(generator, 0)
+    let signature: i64 = ivec_get(generator, 1)
+    let types: i64 = fn_param_types(st, id)
+    let ret: i64 = fn_ret(st, id)
+    let err_ty: i64 = generator_error(st, generator)
+    let mut err: String = ""
+    if err_ty >= 0 { err = ty_to_kir(st, err_ty) }
+    let mut err_field: String = err
+    if str_eq(err, "") { err_field = "i64" }
+    let function: String = generator_name(st, generator)
+    let frame: String = generator_frame(st, generator)
+    let lower: GeneratorLowering = GeneratorLowering {
+        error: err,
+        names: svec_new(), types: svec_new(), bodies: svec_new(), scopes: ivec_new(), cleanups: ivec_new(),
+    }
+    let pos: i64 = ivec_get(st.fn_positions, id)
+    restore_vars(st, 0)
+    move_flow_start(st)
+    write_state_cell(st.current_generator, generator)
+    write_state_cell(st.current_fn_id, id)
+    write_state_cell(st.current_fn_flags, ivec_get(st.fn_flags, id))
+    write_state_cell(st.parameter_count, ivec_len(types))
+    write_state_cell(st.return_ty, ret)
+    let saved_policy: i64 = read_state_cell(st.policy_scope)
+    write_state_cell(st.policy_scope, annotation_scope(st, function_subject(st, pos), saved_policy))
+    let mut params: String = ""
+    let mut initializers: String = ""
+    let mut i: i64 = 0
+    while i < ivec_len(types) {
+        let ty: i64 = ivec_get(types, i)
+        let param_pos: i64 = ivec_get(ivec_get(signature, 1), i)
+        let moves: bool = ivec_get(ivec_get(signature, 11), i) != 0
+        let name: String = flow_reg_parameter(st, param_pos, ty, ivec_get(ivec_get(signature, 2), i), moves)
+        let kir: String = ty_to_kir(st, ty)
+        let _slot: String = generator_slot(lower, name, kir)
+        params = params ++ " " ++ name ++ ":" ++ kir
+        initializers = initializers ++ " slot" ++ i64_text(i) ++ "=(var " ++ name ++ ")"
+        i += 1
+    }
+    let mode: i64 = read_state_cell(st.inline_mode)
+    write_state_cell(st.inline_mode, 1)
+    let previous: i64 = begin_capture(st)
+    set_pos(st, ivec_get(signature, 7))
+    let _tail: String = parse_block(st, false)
+    let body: String = end_capture(st, previous)
+    write_state_cell(st.inline_mode, mode)
+    flow_exit_bindings(st, 0, cur_pos(st) - 1)
+    move_flow_finish(st)
+    write_state_cell(st.current_generator, 0)
+    write_state_cell(st.policy_scope, saved_policy)
+    if error_count(st) != 0 { return }
+
+    let _done: i64 = generator_node(lower, 0,
+        " (set (field (var $gen.frame) state 0) (int -1)) (ret (var $gen.frame))")
+    let finish: i64 = generator_node(lower, 0, " (set (field (var $gen.frame) status 1) (int 1))" ++ generator_transition(0))
+    let entry: i64 = compile_generator_block(lower, 0, 0, 0, finish, kir_block(body, ""))
+    let kir_frame: String = "struct:" ++ frame
+    let mut declaration: String = "STRUCT " ++ frame ++ " state:i64 status:i64 item:" ++
+        ty_to_kir(st, generator_item(generator)) ++ " error:" ++ err_field
+    i = 0
+    while i < svec_len(lower.types) {
+        declaration = declaration ++ " slot" ++ i64_text(i) ++ ":" ++ svec_get(lower.types, i)
+        i += 1
+    }
+    let _frame: i64 = svec_push(st.closure_structs, declaration)
+    emit_line(st, "FN " ++ function ++ "__init " ++ kir_frame ++ params)
+    emit_line(st, "RET (struct " ++ frame ++ " state=(int " ++ i64_text(entry) ++ ")" ++ initializers ++ ")")
+    emit_line(st, "ENDFN")
+
+    emit_line(st, "FN " ++ function ++ "__resume " ++ kir_frame ++ " $gen.frame:" ++ kir_frame)
+    emit_line(st, "WHILE (bool 1)")
+    i = 0
+    while i < svec_len(lower.bodies) {
+        emit_line(st, "IF (bin == (field (var $gen.frame) state 0) (int " ++ i64_text(i) ++ "))")
+        let statements: String = rewrite_generator_block(lower, svec_get(lower.bodies, i))
+        emit_line(st, "EXPR (with_expr void none " ++ kir_block(generator_scoped_body(lower, ivec_get(lower.scopes, i), statements), "") ++ ")")
+        emit_line(st, "ENDIF")
+        i += 1
+    }
+    emit_line(st, "RET (var $gen.frame)")
+    emit_line(st, "ENDWHILE")
+    emit_line(st, "ENDFN")
+
+    emit_line(st, "FN " ++ function ++ "__drop void $gen.frame:" ++ kir_frame)
+    i = ivec_len(lower.cleanups)
+    while i > 0 {
+        i -= 1
+        let cleanup: i64 = ivec_get(lower.cleanups, i)
+        let statements: String = rewrite_generator_block(lower, generator_cleanup_body(lower, cleanup))
+        emit_line(st, "EXPR (with_expr void none " ++ kir_block(generator_scoped_body(lower, ivec_get(cleanup, 1), statements), "") ++ ")")
+    }
+    emit_line(st, "ENDFN")
+}
