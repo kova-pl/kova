@@ -92,7 +92,7 @@ IrModule Lowerer::lower(const FileAst& file) {
     for (const auto& inst : sema_.mono_fns) {
         if (inst.ast_fn && inst.ast_fn->is_extern) {
             mod.functions.push_back(lower_external(*inst.ast_fn, inst.mangled_name, inst.param_types, inst.ret_type));
-        } else if (inst.ast_fn && inst.ast_fn->body.valid()) {
+        } else if (inst.ast_fn && inst.ast_fn->body.valid() && !inst.ast_fn->from_metadata) {
             current_mono_fn_ = inst.mangled_name;
             mod.functions.push_back(lower_fn(*inst.ast_fn, inst.mangled_name, inst.param_types, inst.ret_type));
             current_mono_fn_.clear();
@@ -102,7 +102,7 @@ IrModule Lowerer::lower(const FileAst& file) {
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
         if (auto* fn = std::get_if<FnDecl>(&d.kind)) {
-            if (fn->type_params.empty() && (fn->body.valid() || fn->is_extern)) {
+            if (fn->type_params.empty() && ((fn->body.valid() && !fn->from_metadata) || fn->is_extern)) {
                 const auto* sym = sema_.symbols.lookup_fn(fn->name);
                 std::vector<sema::SemTypeId> pts = sym ? sym->param_types : std::vector<sema::SemTypeId>{};
                 sema::SemTypeId rt = sym ? sym->ret_type : sema_.types.void_type();

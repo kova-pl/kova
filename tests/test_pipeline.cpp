@@ -814,6 +814,68 @@ fn forbidden() { old(); }
           "deprecated calls warn by default and can be allowed in scoped contexts");
 }
 
+void test_annotation_bmeta() {
+    const keel::SourceFile source("producer.keel", R"(
+package producer
+@align(32) @repr(.packed)
+pub struct Aligned { hidden: u8, pub value: i64 }
+@annotation(targets: [.fn], repeatable: true)
+pub struct Marker { name: String, retries: i64 = 3 }
+@deprecated(note: "old API", since: "1.0")
+@must_use("preserve answer")
+pub comptime fn answer(n: i64) -> i64 { return n + 2 }
+)");
+    keel::AstContext ast;
+    keel::DiagEngine diag;
+    auto tokens = keel::Lexer(source, diag).tokenize();
+    auto file = keel::Parser(source, tokens, ast, diag).parse_file();
+    keel::comptime::ComptimeEngine(ast, diag).run_annotation_pipeline(file);
+    const auto sema = keel::sema::Checker(ast, diag).check(file);
+    check(!diag.has_errors(), "metadata producer compiles");
+    const auto metadata = keel::sema::BmetaEmitter::emit(file, ast, sema);
+    check(metadata.canonical_json == keel::sema::BmetaEmitter::emit(file, ast, sema).canonical_json,
+          "annotation metadata is deterministic");
+    check(metadata.required_features == std::vector<std::string>{"target_layout"}, "metadata declares target-layout feature");
+    keel::sema::BmetaSummary imported;
+    std::string error;
+    check(keel::sema::BmetaReader::parse(metadata.canonical_json, imported, error), error.c_str());
+    if (imported.pub_fns.empty()) return;
+    check(imported.pub_fns[0].is_comptime && imported.pub_fns[0].lifecycle.must_use == "preserve answer" &&
+          imported.pub_fns[0].lifecycle.deprecated && imported.pub_fns[0].lifecycle.deprecated->note == "old API", "function contracts survive metadata serialization");
+
+    const TestSources files("annotation_bmeta");
+    (void)files.put("producer.bmeta", metadata.canonical_json);
+    const auto path = files.put("consumer.keel", R"(
+package consumer
+import producer
+@Marker(name: "imported")
+@producer.Marker(name: "qualified", retries: 2)
+fn main() -> i64 {
+    assert_eq(comptime answer(40), 42)
+    return 0
+}
+)");
+    int rc = -1;
+    (void)compile_and_run_keel(path, "annotation_bmeta", rc);
+    check(rc == 0, "imported annotation defaults and comptime function execute");
+
+    for (const auto& [extension, code] : std::vector<std::pair<std::string, std::string>>{
+             {R"(,"required_features":["unknown_layout"])", "E0848"},
+             {R"(,"required_features":[128])", "E0848"},
+             {R"(,"target_layout":{"pointer_width":1})", "E0849"},
+             {R"(,"target_layout":{"target_arch":"unknown"})", "E0849"},
+         }) {
+        const std::string json = "{\"fingerprint\":\"0\",\"summary\":{\"package\":\"producer\"" + extension + "}}";
+        keel::sema::BmetaSummary example;
+        check(keel::sema::BmetaReader::parse(json, example, error), "metadata extension is parsed before validation");
+        keel::DiagEngine errors;
+        keel::AstContext imported_ast;
+        keel::FileAst imported_file;
+        check(!keel::sema::BmetaReader::import(example, imported_ast, imported_file, errors) && imported_file.decls.empty() &&
+            std::ranges::any_of(errors.diagnostics(), [&](const auto& d) { return d.code == code; }), code.c_str());
+    }
+}
+
 void test_wave1_trait_orphan_rule() {
     keel::AstContext ast;
     keel::DiagEngine diag;
@@ -2524,6 +2586,7 @@ int main() {
     test_structural_patterns();
     test_annotation_recipes();
     test_annotation_governance();
+    test_annotation_bmeta();
     test_issue8_tir_mgr_graph_and_policy();
     test_issue9_dual_track_and_type_metadata();
     test_issue21_step_dag_and_lazypath();

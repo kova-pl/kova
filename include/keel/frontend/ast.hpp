@@ -307,6 +307,7 @@ struct FieldDecl {
     std::string name;
     TypeId type{};
     ExprId default_value{};
+    std::string default_source{};
 };
 
 struct StructDecl {
@@ -345,6 +346,7 @@ struct FnDecl {
     TypeId ret_type{};
     ExprId body{};
     bool from_metadata = false;
+    std::string comptime_source{};
 };
 
 struct AssociatedType {

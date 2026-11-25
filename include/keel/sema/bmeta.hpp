@@ -23,16 +23,28 @@ struct BmetaFnContract {
     std::vector<bool> param_mut;
     std::vector<bool> param_move;
     std::string ret_type = "void";
+    LifecycleAnnotations lifecycle{};
+    bool is_comptime = false;
+    std::string comptime_body{};
+    std::vector<std::string> param_names{};
 };
 
 struct BmetaField {
     std::string name;
     std::string type;
+    bool is_public = true;
+    std::string default_source{};
 };
 
 struct BmetaVariant {
     std::string name;
     std::vector<std::string> payload;
+};
+
+struct BmetaAnnotationSchema {
+    std::vector<std::string> targets;
+    bool repeatable = false;
+    std::vector<BmetaField> fields;
 };
 
 struct BmetaNominal {
@@ -48,6 +60,10 @@ struct BmetaNominal {
     std::vector<BmetaField> fields;
     std::vector<BmetaField> layout;
     std::vector<BmetaVariant> variants;
+    std::string repr{};
+    unsigned align = 0;
+    LifecycleAnnotations lifecycle{};
+    std::optional<BmetaAnnotationSchema> annotation_schema{};
 };
 
 struct BmetaAlias {
@@ -70,6 +86,13 @@ struct BmetaKey {
     std::string payload;
 };
 
+struct BmetaTargetLayout {
+    std::optional<std::string> os;
+    std::optional<std::string> arch;
+    std::optional<unsigned> pointer_width;
+    bool malformed = false;
+};
+
 struct BmetaSummary {
     std::string package_name;
     uint64_t semantic_fingerprint = 0;
@@ -82,6 +105,9 @@ struct BmetaSummary {
     std::vector<TraitImplHead> impls;
     std::vector<BmetaKey> keys;
     std::string canonical_json;
+    std::vector<std::string> required_features{};
+    bool invalid_features = false;
+    std::optional<BmetaTargetLayout> target_layout{};
 };
 
 class BmetaEmitter {

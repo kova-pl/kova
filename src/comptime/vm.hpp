@@ -176,7 +176,19 @@ private:
 
     Value call(std::string_view package, std::string_view name, const std::vector<Value>& args, Span span) {
         auto found = functions_.find(qualified(package, name));
-        if (found == functions_.end()) found = functions_.find(std::string(name));
+        if (found == functions_.end()) {
+            const auto exact = functions_.find(std::string(name));
+            if (exact != functions_.end() && (exact->second.package == package || exact->second.decl->is_pub))
+                found = exact;
+        }
+        if (found == functions_.end()) {
+            const auto suffix = "." + std::string(name);
+            for (auto candidate = functions_.begin(); candidate != functions_.end(); ++candidate) {
+                if (!candidate->first.ends_with(suffix) || !candidate->second.decl->is_pub) continue;
+                if (found != functions_.end()) fail("E0811", span, "ambiguous comptime function");
+                found = candidate;
+            }
+        }
         if (found == functions_.end() || !found->second.decl->is_comptime || found->second.decl->is_extern ||
             !found->second.decl->body.valid()) {
             fail("E0811", span, "comptime cannot call `" + std::string(name) + "`");

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "keel/common/diag.hpp"
+#include "keel/common/target.hpp"
 #include "keel/frontend/ast.hpp"
 
 #include <cstdint>
@@ -13,19 +14,9 @@
 namespace keel::comptime {
 
 struct ComptimeConfig {
-#if defined(__APPLE__)
-    std::string target_os = "macos";
-#elif defined(_WIN32)
-    std::string target_os = "windows";
-#else
-    std::string target_os = "linux";
-#endif
-#if defined(__aarch64__) || defined(_M_ARM64)
-    std::string target_arch = "aarch64";
-#else
-    std::string target_arch = "x86_64";
-#endif
-    uint32_t pointer_width = sizeof(void*) * 8;
+    std::string target_os = std::string(native_target_os);
+    std::string target_arch = std::string(native_target_arch);
+    uint32_t pointer_width = native_pointer_width;
     std::unordered_set<std::string> enabled_previews;
     uint64_t max_steps = 1'000'000;
     uint32_t max_depth = 64;

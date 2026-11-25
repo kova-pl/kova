@@ -1,4 +1,5 @@
 #include "keel/sema/bmeta.hpp"
+#include "keel/common/target.hpp"
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
 
@@ -235,6 +236,10 @@ BmetaFnContract signature(const AstContext& ast, const TypePool& types, const Fn
                           std::string name, const FnSymbol* symbol) {
     BmetaFnContract result;
     result.name = std::move(name);
+    result.lifecycle = lifecycle_annotations(ast, fn.annotations);
+    result.is_comptime = fn.is_comptime;
+    result.comptime_body = fn.comptime_source;
+    if (result.is_comptime) for (const auto& param : fn.params) result.param_names.push_back(param.name);
     result.receiver = !fn.params.empty() && fn.params.front().name == "self";
     const auto effects = effect_mask(fn.annotations);
     set_effects(result, effects, !(effects & NoSuspend));
@@ -250,14 +255,59 @@ BmetaFnContract signature(const AstContext& ast, const TypePool& types, const Fn
     return result;
 }
 
+std::string render(const LifecycleAnnotations& annotations) {
+    std::string out;
+    if (annotations.must_use) out += ",\"must_use\":" + quote(*annotations.must_use);
+    if (const auto& deprecated = annotations.deprecated) {
+        std::vector<std::string> fields;
+        if (deprecated->note) fields.push_back("\"note\":" + quote(*deprecated->note));
+        if (deprecated->replacement) fields.push_back("\"replace_with\":" + quote(*deprecated->replacement));
+        if (deprecated->since) fields.push_back("\"since\":" + quote(*deprecated->since));
+        out += ",\"deprecated\":{" + join(fields) + "}";
+    }
+    return out;
+}
+
+std::string render_layout_field(const BmetaField& field) {
+    std::string text = "{\"name\":" + quote(field.name) + ",\"type\":" + quote(field.type) +
+        ",\"public\":" + boolean(field.is_public);
+    if (!field.default_source.empty()) text += ",\"default\":" + quote(field.default_source);
+    return text + "}";
+}
+
+std::string render_layout(const BmetaNominal& nominal) {
+    std::string result = render(nominal.lifecycle);
+    if (!nominal.repr.empty()) result += ",\"repr\":" + quote(nominal.repr);
+    if (nominal.align) result += ",\"align\":" + std::to_string(nominal.align);
+    const auto* fields = nominal.annotation_schema ? &nominal.annotation_schema->fields : &nominal.layout;
+    if (nominal.annotation_schema || !fields->empty()) {
+        std::vector<std::string> entries;
+        for (const auto& field : *fields) entries.push_back(render_layout_field(field));
+        if (const auto& schema = nominal.annotation_schema) {
+            result += ",\"annotation_schema\":{\"fields\":" + array(entries) +
+                ",\"repeatable\":" + boolean(schema->repeatable) + ",\"targets\":" + strings(schema->targets) + "}";
+        } else {
+            result += ",\"layout\":" + array(entries);
+        }
+    }
+    return result;
+}
+
 std::string render(const BmetaFnContract& fn, bool trait_member = false) {
+    std::string comptime;
+    if (fn.is_comptime) {
+        comptime = ",\"comptime\":true";
+        if (!fn.comptime_body.empty()) comptime += ",\"comptime_body\":" + quote(fn.comptime_body) +
+            ",\"param_names\":" + strings(fn.param_names);
+    }
     return "{\"name\":" + quote(fn.name) +
         ",\"pure\":" + boolean(fn.is_pure) + ",\"no_alloc\":" + boolean(fn.is_no_alloc) +
         ",\"no_suspend\":" + boolean(fn.effect_mask & NoSuspend) + ",\"may_suspend\":" + boolean(fn.is_may_suspend) +
         ",\"effect_mask\":" + std::to_string(fn.effect_mask) + ",\"receiver\":" + boolean(fn.receiver) +
         ",\"type_params\":" + strings(fn.type_params) + ",\"params\":" + strings(fn.param_types) +
         ",\"param_mut\":" + flags(fn.param_mut) + ",\"param_move\":" + flags(fn.param_move) +
-        ",\"ret\":" + quote(fn.ret_type) + (trait_member ? ",\"slot\":" + std::to_string(fn.slot) : "") + "}";
+        ",\"ret\":" + quote(fn.ret_type) + (trait_member ? ",\"slot\":" + std::to_string(fn.slot) : "") +
+        render(fn.lifecycle) + comptime + "}";
 }
 
 std::string render(const BmetaNominal& type) {
@@ -272,7 +322,7 @@ std::string render(const BmetaNominal& type) {
             names.push_back(variant.name);
             payloads.push_back(quote(variant.name) + ":" + strings(variant.payload));
         }
-        return prefix + ",\"variants\":" + strings(names) + ",\"variant_payloads\":{" + join(payloads) + "}}";
+        return prefix + ",\"variants\":" + strings(names) + ",\"variant_payloads\":{" + join(payloads) + "}" + render_layout(type) + "}";
     }
     const auto render_field = [](const BmetaField& field) {
         return "{" + (field.name.empty() ? "" : "\"name\":" + quote(field.name) + ",") +
@@ -281,7 +331,7 @@ std::string render(const BmetaNominal& type) {
     std::vector<std::string> fields;
     for (const auto& field : type.fields) fields.push_back(render_field(field));
     return prefix + ",\"has_private_fields\":" + boolean(type.has_private_fields) +
-        ",\"layout_fingerprint\":" + quote(type.layout_fingerprint) + ",\"pub_fields\":" + array(fields) + "}";
+        ",\"layout_fingerprint\":" + quote(type.layout_fingerprint) + ",\"pub_fields\":" + array(fields) + render_layout(type) + "}";
 }
 
 std::string render(const BmetaTrait& trait) {
@@ -512,6 +562,28 @@ std::vector<bool> flag_array(const Json& json) {
     return values;
 }
 
+std::optional<std::string> optional_text(const Json& value) {
+    if (const auto* string = std::get_if<std::string>(&value.value)) return *string;
+    return std::nullopt;
+}
+
+LifecycleAnnotations parse_lifecycle(const Json& item) {
+    LifecycleAnnotations result;
+    result.must_use = optional_text(item.at("must_use"));
+    if (const auto& deprecated = item.at("deprecated"); std::holds_alternative<Json::Object>(deprecated.value)) {
+        result.deprecated = Deprecation{optional_text(deprecated.at("note")), optional_text(deprecated.at("replace_with")),
+                                        optional_text(deprecated.at("since"))};
+    }
+    return result;
+}
+
+BmetaField parse_layout_field(const Json& item) {
+    const auto name = item.at("name").text();
+    const auto& visibility = item.at("public");
+    return {name, item.at("type").text(), visibility.source.empty() ? !name.empty() : visibility.flag(),
+        item.at("default").text()};
+}
+
 BmetaFnContract parse_signature(const Json& item) {
     BmetaFnContract result;
     result.name = item.at("name").text();
@@ -528,6 +600,10 @@ BmetaFnContract parse_signature(const Json& item) {
     result.param_types = string_array(item.at("params"));
     result.param_mut = flag_array(item.at("param_mut"));
     result.param_move = flag_array(item.at("param_move"));
+    result.lifecycle = parse_lifecycle(item);
+    result.is_comptime = item.at("comptime").flag();
+    result.comptime_body = item.at("comptime_body").text();
+    result.param_names = string_array(item.at("param_names"));
     return result;
 }
 
@@ -546,7 +622,24 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
             type.type_params = type_params(ast, decl->type_params);
             type.is_unique = std::ranges::any_of(decl->annotations, [](const auto& a) { return a.name == "unique"; });
             type.is_view = std::ranges::any_of(decl->annotations, [](const auto& a) { return a.name == "view"; });
-            type.is_repr_c = std::ranges::any_of(decl->annotations, [](const auto& a) { return a.name == "repr"; });
+            const auto repr = representation(ast, decl->annotations);
+            type.is_repr_c = repr == "c";
+            if (!type.is_repr_c) type.repr = repr;
+            type.align = explicit_alignment(ast, decl->annotations);
+            type.lifecycle = lifecycle_annotations(ast, decl->annotations);
+            if (const auto* schema = find_annotation(decl->annotations, "annotation")) {
+                type.annotation_schema.emplace();
+                auto& output = *type.annotation_schema;
+                if (const auto* arg = annotation_argument(ast, *schema, "repeatable")) {
+                    if (const auto* flag = std::get_if<BoolExpr>(&arg->kind)) output.repeatable = flag->value;
+                }
+                if (const auto* arg = annotation_argument(ast, *schema, "targets")) {
+                    if (const auto* list = std::get_if<ArrayLitExpr>(&arg->kind)) {
+                        for (auto item : list->elems) output.targets.emplace_back(annotation_word(&ast.exprs.get(item.index)));
+                    } else output.targets.emplace_back(annotation_word(arg));
+                }
+                std::ranges::sort(output.targets);
+            }
             const auto tid = sema.symbols.lookup_type(qualified(type.owner, type.name));
             const auto* resolved = tid && decl->type_params.empty()
                 ? std::get_if<StructTypeSem>(&sema.types.get(*tid).kind) : nullptr;
@@ -557,6 +650,11 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
                 auto field_type = resolved ? semantic_type(sema.types, resolved->fields[i].type)
                                            : source_type(ast, field.type);
                 layout.push_back(field_type);
+                if (type.annotation_schema) {
+                    type.annotation_schema->fields.push_back({field.name, field_type, field.is_pub, field.default_source});
+                } else if (type.align || !type.repr.empty()) {
+                    type.layout.push_back({field.is_pub ? field.name : "", field_type, field.is_pub});
+                }
                 if (field.is_pub) type.fields.push_back({field.name, std::move(field_type)});
                 else type.has_private_fields = true;
             }
@@ -567,6 +665,9 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
             type.name = decl->name;
             type.owner = node.package_name;
             type.is_enum = true;
+            type.repr = representation(ast, decl->annotations);
+            type.align = explicit_alignment(ast, decl->annotations);
+            type.lifecycle = lifecycle_annotations(ast, decl->annotations);
             type.type_params = type_params(ast, decl->type_params);
             const auto tid = sema.symbols.lookup_type(qualified(type.owner, type.name));
             const auto* resolved = tid ? std::get_if<EnumTypeSem>(&sema.types.get(*tid).kind) : nullptr;
@@ -659,10 +760,21 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
         keys.push_back("{\"name\":" + quote(key.name) + ",\"owner\":" + quote(key.owner) +
             ",\"id\":" + std::to_string(key.nominal_id) + ",\"payload\":" + quote(key.payload) + "}");
     }
+    std::string target_extension;
+    if (std::ranges::any_of(out.nominals, [](const auto& nominal) {
+        return nominal.align != 0 || !nominal.repr.empty();
+    })) {
+        out.required_features.push_back("target_layout");
+        out.target_layout = BmetaTargetLayout{std::string(native_target_os), std::string(native_target_arch),
+            native_pointer_width};
+        target_extension = ",\"required_features\":" + strings(out.required_features) +
+            ",\"target_layout\":{\"pointer_width\":" + std::to_string(native_pointer_width) +
+            ",\"target_arch\":" + quote(native_target_arch) + ",\"target_os\":" + quote(native_target_os) + "}";
+    }
     const std::string body = "{\"package\":" + quote(out.package_name) + ",\"aliases\":" + array(aliases) +
         ",\"structs\":" + array(structs) + ",\"enums\":" + array(enums) + ",\"traits\":" + array(traits) +
         ",\"methods\":" + array(methods) + ",\"fns\":" + array(functions) +
-        ",\"impls\":" + array(impls) + ",\"keys\":" + array(keys) + "}";
+        ",\"impls\":" + array(impls) + ",\"keys\":" + array(keys) + target_extension + "}";
     out.semantic_fingerprint = fingerprint(body);
     out.semantic_hash_hex = sha256_hex(body);
     const auto digest = quote(hex64(out.semantic_fingerprint));
@@ -686,6 +798,26 @@ bool BmetaReader::parse(std::string_view json, BmetaSummary& out, std::string& e
         if (result.semantic_hash_hex.empty()) result.semantic_hash_hex = sha256_hex(summary.source);
         result.package_name = summary.at("package").text();
         result.canonical_json = json;
+        const auto& required = summary.at("required_features").source.empty() ?
+            root.at("required_features") : summary.at("required_features");
+        if (!required.source.empty()) {
+            if (!std::holds_alternative<Json::Array>(required.value)) result.invalid_features = true;
+            else for (const auto& item : required.items()) {
+                if (const auto feature = optional_text(item)) result.required_features.push_back(*feature);
+                else result.invalid_features = true;
+            }
+        }
+        const auto& target = summary.at("target_layout").source.empty() ? root.at("target_layout") : summary.at("target_layout");
+        if (!target.source.empty()) {
+            const auto& os = target.at("target_os");
+            const auto& arch = target.at("target_arch");
+            const auto& width = target.at("pointer_width");
+            result.target_layout = BmetaTargetLayout{optional_text(os), optional_text(arch), width.number<unsigned>(),
+                !std::holds_alternative<Json::Object>(target.value)};
+            auto& layout = *result.target_layout;
+            layout.malformed |= (!os.source.empty() && !layout.os) || (!arch.source.empty() && !layout.arch) ||
+                (!width.source.empty() && !layout.pointer_width);
+        }
         for (const auto& item : summary.at("aliases").items()) {
             result.aliases.push_back({item.at("name").text(), item.at("target").text(), parameter_array(item.at("type_params"))});
         }
@@ -700,12 +832,23 @@ bool BmetaReader::parse(std::string_view json, BmetaSummary& out, std::string& e
                 type.is_repr_c = item.at("repr_c").flag();
                 type.has_private_fields = item.at("has_private_fields").flag();
                 type.layout_fingerprint = item.at("layout_fingerprint").text();
+                type.repr = item.at("repr").text();
+                type.align = item.at("align").number<unsigned>().value_or(0);
+                type.lifecycle = parse_lifecycle(item);
+                if (const auto& schema = item.at("annotation_schema"); !schema.source.empty()) {
+                    BmetaAnnotationSchema parsed_schema;
+                    parsed_schema.targets = string_array(schema.at("targets"));
+                    parsed_schema.repeatable = schema.at("repeatable").flag();
+                    for (const auto& field : schema.at("fields").items())
+                        parsed_schema.fields.push_back(parse_layout_field(field));
+                    type.annotation_schema = std::move(parsed_schema);
+                }
                 type.type_params = parameter_array(item.at("type_params"));
                 for (const auto& field : item.at("pub_fields").items()) {
                     type.fields.push_back({field.at("name").text(), field.at("type").text()});
                 }
                 for (const auto& field : item.at("layout").items()) {
-                    type.layout.push_back({field.at("name").text(), field.at("type").text()});
+                    type.layout.push_back(parse_layout_field(field));
                 }
                 for (const auto& variant : string_array(item.at("variants"))) {
                     type.variants.push_back({variant, string_array(item.at("variant_payloads").at(variant))});
@@ -752,6 +895,44 @@ bool BmetaReader::parse(std::string_view json, BmetaSummary& out, std::string& e
 }
 
 bool BmetaReader::import(const BmetaSummary& summary, AstContext& ast, FileAst& file, DiagEngine& diag) {
+    if (summary.invalid_features) {
+        diag.error("E0848", {}, "invalid required metadata features list");
+        return false;
+    }
+    for (const auto& feature : summary.required_features) {
+        if (feature != "target_layout" && feature != "annotations" && feature != "comptime") {
+            diag.error("E0848", {}, "unsupported required metadata feature `" + feature + "`");
+            return false;
+        }
+    }
+    if (const auto& layout = summary.target_layout; layout && (layout->malformed ||
+        (layout->os && *layout->os != native_target_os) || (layout->arch && *layout->arch != native_target_arch) ||
+        (layout->pointer_width && *layout->pointer_width != native_pointer_width))) {
+        diag.error("E0849", {}, "imported metadata uses an incompatible target layout");
+        return false;
+    }
+    const auto parse_expression = [&](const std::string& spelling) {
+        SourceFile source(".bmeta expression", spelling);
+        auto tokens = Lexer(source, diag).tokenize();
+        return Parser(source, tokens, ast, diag).parse_expression_fragment();
+    };
+    const auto add_string = [&](Annotation& annotation, std::string name, const std::string& value) {
+        annotation.arguments.push_back({std::move(name), ast.add_expr({{}, ConstantExpr{value}})});
+    };
+    const auto add_lifecycle = [&](std::vector<Annotation>& annotations, const LifecycleAnnotations& value) {
+        if (value.must_use) {
+            Annotation annotation{{}, "must_use", {}};
+            add_string(annotation, {}, *value.must_use);
+            annotations.push_back(std::move(annotation));
+        }
+        if (const auto& deprecated = value.deprecated) {
+            Annotation annotation{{}, "deprecated", {}};
+            if (deprecated->note) add_string(annotation, "note", *deprecated->note);
+            if (deprecated->replacement) add_string(annotation, "replace_with", *deprecated->replacement);
+            if (deprecated->since) add_string(annotation, "since", *deprecated->since);
+            annotations.push_back(std::move(annotation));
+        }
+    };
     const auto parse_type = [&](std::string spelling) {
         if (spelling.starts_with("heap[") && spelling.ends_with(']')) {
             spelling = "ref " + spelling.substr(5, spelling.size() - 6);
@@ -786,6 +967,15 @@ bool BmetaReader::import(const BmetaSummary& summary, AstContext& ast, FileAst& 
         fn.is_pub = true;
         fn.is_extern = !trait_member;
         fn.from_metadata = true;
+        fn.is_comptime = contract.is_comptime;
+        fn.comptime_source = contract.comptime_body;
+        if (fn.is_comptime && !fn.comptime_source.empty()) {
+            fn.body = parse_expression(fn.comptime_source);
+            if (!std::holds_alternative<BlockExpr>(ast.exprs.get(fn.body.index).kind))
+                diag.error("E0151", {}, "comptime metadata must contain a function body");
+            else fn.is_extern = false;
+        }
+        add_lifecycle(fn.annotations, contract.lifecycle);
         if (contract.effect_mask & Pure) fn.annotations.push_back({{}, "pure", {}});
         if (contract.effect_mask & NoAlloc) fn.annotations.push_back({{}, "no_alloc", {}});
         if (contract.effect_mask & NoSuspend) fn.annotations.push_back({{}, "no_suspend", {}});
@@ -794,7 +984,7 @@ bool BmetaReader::import(const BmetaSummary& summary, AstContext& ast, FileAst& 
         for (size_t i = 0; i < contract.param_types.size(); ++i) {
             const bool self = i == 0 && contract.receiver;
             Param param;
-            param.name = self ? "self" : "p" + std::to_string(i);
+            param.name = self ? "self" : i < contract.param_names.size() ? contract.param_names[i] : "p" + std::to_string(i);
             param.is_move = i < contract.param_move.size() && contract.param_move[i];
             param.is_mut = i < contract.param_mut.size() && contract.param_mut[i];
             if (!self) param.type = parse_type(contract.param_types[i]);
@@ -818,7 +1008,21 @@ bool BmetaReader::import(const BmetaSummary& summary, AstContext& ast, FileAst& 
         std::vector<Annotation> annotations;
         if (type.is_unique) annotations.push_back({{}, "unique", {}});
         if (type.is_view) annotations.push_back({{}, "view", {}});
-        if (type.is_repr_c) annotations.push_back({{}, "repr", {"c"}});
+        if (type.is_repr_c || !type.repr.empty()) annotations.push_back({{}, "repr", {type.is_repr_c ? "c" : type.repr}});
+        if (type.align) {
+            const auto text = std::to_string(type.align);
+            annotations.push_back({{}, "align", {text}, {{{}, ast.add_expr({{}, IntExpr{text}})}}});
+        }
+        add_lifecycle(annotations, type.lifecycle);
+        if (const auto& schema = type.annotation_schema) {
+            ArrayLitExpr targets;
+            for (const auto& target : schema->targets)
+                targets.elems.push_back(ast.add_expr({{}, InferredVariantExpr{target}}));
+            annotations.push_back({{}, "annotation", {}, {
+                {"targets", ast.add_expr({{}, std::move(targets)})},
+                {"repeatable", ast.add_expr({{}, BoolExpr{schema->repeatable}})},
+            }});
+        }
         if (type.is_enum) {
             EnumDecl decl;
             decl.name = type.name;
@@ -838,16 +1042,21 @@ bool BmetaReader::import(const BmetaSummary& summary, AstContext& ast, FileAst& 
             decl.is_pub = true;
             decl.annotations = std::move(annotations);
             decl.type_params = params(type.type_params);
-            const auto& fields = type.layout.empty() ? type.fields : type.layout;
+            const auto& fields = type.annotation_schema ? type.annotation_schema->fields :
+                type.layout.empty() ? type.fields : type.layout;
             for (size_t i = 0; i < fields.size(); ++i) {
                 const auto& field = fields[i];
                 FieldDecl item;
-                item.is_pub = !field.name.empty();
-                item.name = item.is_pub ? field.name : "__bmeta_private_" + std::to_string(i);
+                item.is_pub = field.is_public && !field.name.empty();
+                item.name = !field.name.empty() ? field.name : "__bmeta_private_" + std::to_string(i);
                 item.type = parse_type(field.type);
+                if (!field.default_source.empty()) {
+                    item.default_source = field.default_source;
+                    item.default_value = parse_expression(field.default_source);
+                }
                 decl.fields.push_back(std::move(item));
             }
-            if (type.layout.empty() && type.has_private_fields) {
+            if (!type.annotation_schema && type.layout.empty() && type.has_private_fields) {
                 FieldDecl placeholder;
                 placeholder.name = "__bmeta_private";
                 placeholder.type = parse_type("i64");

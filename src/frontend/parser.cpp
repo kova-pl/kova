@@ -119,6 +119,11 @@ std::vector<Annotation> Parser::parse_annotations() {
         Annotation a;
         if (at(TokenKind::Ident)) {
             a.name = std::string(text_of(advance()));
+            while (at(TokenKind::Dot) && peek(1).kind == TokenKind::Ident) {
+                advance();
+                a.name += '.';
+                a.name += text_of(advance());
+            }
         } else {
             diag_.error("E0103", cur().span(), "expected annotation name after `@`");
             break;
@@ -384,7 +389,11 @@ DeclId Parser::parse_struct(bool is_pub, std::vector<Annotation> annos, uint32_t
             }
             expect(TokenKind::Colon, "`:`");
             f.type = parse_type();
-            if (match(TokenKind::Eq)) f.default_value = parse_expr(0, true);
+            if (match(TokenKind::Eq)) {
+                const auto value_start = cur().offset;
+                f.default_value = parse_expr(0, true);
+                f.default_source = src_.slice({value_start, cur().offset - value_start});
+            }
             f.span = Span{fstart, cur().offset - fstart};
             s.fields.push_back(std::move(f));
             match(TokenKind::Comma);
@@ -580,7 +589,12 @@ DeclId Parser::parse_fn(bool is_pub, bool is_comptime, std::vector<Annotation> a
 
     f.ret_type = parse_return_type();
     if (allow_body && at(TokenKind::LBrace)) {
+        const auto body_start = cur().offset;
         f.body = parse_block();
+        if (is_comptime) {
+            // The last consumed token is the closing brace.
+            f.comptime_source = src_.slice({body_start, tokens_[pos_ - 1].span().end() - body_start});
+        }
     } else {
         match(TokenKind::Semi);
     }

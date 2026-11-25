@@ -46,6 +46,7 @@ struct UserSchema {
     const StructDecl* decl;
     unsigned targets;
     bool repeatable;
+    std::string package;
 };
 
 class AnnotationPipeline {
@@ -172,7 +173,7 @@ private:
             return;
         }
         const std::string name = package.empty() ? st.name : package + "." + st.name;
-        if (!schemas_.emplace(name, UserSchema{&st, mask, repeat && repeat->value}).second) {
+        if (!schemas_.emplace(name, UserSchema{&st, mask, repeat && repeat->value, package}).second) {
             diag_.error("E0804", a->span, "duplicate annotation schema `" + st.name + "`");
         }
     }
@@ -311,12 +312,12 @@ private:
                 }
             }
         } else if (a.name == "must_use") {
-            if (a.arguments.size() != 1 || !annotation_string(first))
+            if (a.arguments.size() != 1 || !annotation_text(first))
                 diag_.error("E0803", a.span, "@must_use requires a reason string");
         } else if (a.name == "deprecated") {
             for (const auto& arg : a.arguments) {
                 if ((arg.name != "since" && arg.name != "note" && arg.name != "replace_with") ||
-                    !annotation_string(&ast_.exprs.get(arg.value.index))) {
+                    !annotation_text(&ast_.exprs.get(arg.value.index))) {
                     diag_.error("E0803", a.span, "@deprecated accepts since, note, and replace_with strings");
                     break;
                 }
@@ -335,25 +336,39 @@ private:
         }
     }
 
+    const UserSchema* lookup_schema(const std::string& name, const std::string& package) const {
+        if (const auto local = schemas_.find(package.empty() ? name : package + "." + name);
+            local != schemas_.end()) return &local->second;
+        if (const auto qualified = schemas_.find(name); qualified != schemas_.end() &&
+            (qualified->second.package == package || qualified->second.decl->is_pub)) return &qualified->second;
+        const std::string suffix = "." + name;
+        const UserSchema* result = nullptr;
+        for (const auto& [path, schema] : schemas_) {
+            if (!schema.decl->is_pub || !path.ends_with(suffix)) continue;
+            if (result) return nullptr;
+            result = &schema;
+        }
+        return result;
+    }
+
     void validate(const std::vector<Annotation>& annotations, unsigned target,
                   const Bans& bans, const std::string& package = {}) {
         std::unordered_set<std::string_view> seen;
         const auto scope_bans = forbidden(annotations, bans);
         for (const auto& a : annotations) {
             const auto builtin = std::ranges::find(annotation_registry, a.name, &AnnotationSpec::name);
-            auto schema = schemas_.find(package.empty() ? a.name : package + "." + a.name);
-            if (schema == schemas_.end()) schema = schemas_.find(a.name);
-            if (builtin == std::end(annotation_registry) && schema == schemas_.end()) {
+            const auto* schema = lookup_schema(a.name, package);
+            if (builtin == std::end(annotation_registry) && !schema) {
                 diag_.error("E0800", a.span, "unknown annotation @" + a.name);
                 continue;
             }
             const bool intrinsic = builtin != std::end(annotation_registry);
-            const unsigned targets = intrinsic ? builtin->targets : schema->second.targets;
+            const unsigned targets = intrinsic ? builtin->targets : schema->targets;
             if (!(targets & target)) {
                 diag_.error("E0801", a.span, "annotation @" + a.name + " is invalid on this target");
                 continue;
             }
-            const bool repeatable = intrinsic ? builtin->repeatable : schema->second.repeatable;
+            const bool repeatable = intrinsic ? builtin->repeatable : schema->repeatable;
             const std::string_view key = intrinsic && !builtin->conflict_group.empty() ?
                 builtin->conflict_group : std::string_view(a.name);
             if (!repeatable && !seen.insert(key).second) {
@@ -369,7 +384,7 @@ private:
                 }
                 validate_builtin(a, target, scope_bans);
             } else {
-                validate_construction(a, schema->second);
+                validate_construction(a, *schema);
             }
         }
     }
