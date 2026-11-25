@@ -13,87 +13,61 @@ pub enum EncodingErr {
     LimitExceeded,
 }
 
-// The bootstrap String ABI is NUL-terminated. ByteString stores arbitrary
-// bytes in immutable, managed blocks, including embedded NULs.
-struct ByteBlock {
-    word: u64,
-    next: Option[ref ByteBlock],
+enum ByteSource {
+    Packed,
+    Text,
+    Hex,
+    Base64,
 }
 
+// The bootstrap String ABI is NUL-terminated. Keep small binary values
+// inline and refer to the original text for larger values. Encoded views
+// are validated before construction and can expose embedded NUL bytes.
 pub struct ByteString {
-    head: Option[ref ByteBlock],
+    source: ByteSource,
+    text: String,
     size: i64,
+    packed: u128,
 }
 
 pub struct ByteReader {
-    block: Option[ref ByteBlock],
-    left: i64,
-    slot: i64,
+    input: ByteString,
+    index: i64,
 }
 
 impl ByteReader {
     pub fn remaining(self) -> i64 {
-        return self.left
+        return self.input.len() - self.index
     }
 
     pub fn byte(self) -> Option[u8] {
-        return match self.block {
-            Some(block) => Some((block.word >> ((self.slot * 8) as u64)) as u8),
-            None => None,
-        }
+        return self.input.at(self.index)
     }
 
     pub fn advance(self) -> ByteReader {
-        if self.left <= 1 {
-            return ByteReader { block: None, left: 0, slot: 0 }
-        }
-        if self.slot == 7 {
-            let next = match self.block { Some(block) => block.next, None => None, }
-            return ByteReader { block: next, left: self.left - 1, slot: 0 }
-        }
-        return ByteReader { block: self.block, left: self.left - 1, slot: self.slot + 1 }
+        let next = if self.index < self.input.len() { self.index + 1 } else { self.index }
+        return ByteReader { input: self.input, index: next }
     }
 }
 
+// Endian and LEB128 encodings occupy at most ten inline bytes.
 struct ByteBuilder {
-    reversed: Option[ref ByteBlock],
-    pending: u64,
+    packed: u128,
     size: i64,
 }
 
 impl ByteBuilder {
     fn create() -> ByteBuilder {
-        return ByteBuilder { reversed: None, pending: 0, size: 0 }
+        return ByteBuilder { packed: 0, size: 0 }
     }
 
     fn push(self, byte: u8) -> ByteBuilder {
-        let slot = self.size % 8
-        let word = self.pending | ((byte as u64) << ((slot * 8) as u64))
-        if slot == 7 {
-            return ByteBuilder {
-                reversed: Some(new ByteBlock { word: word, next: self.reversed }),
-                pending: 0, size: self.size + 1,
-            }
-        }
-        return ByteBuilder { reversed: self.reversed, pending: word, size: self.size + 1 }
+        let shift = (self.size * 8) as u128
+        return ByteBuilder { packed: self.packed | ((byte as u128) << shift), size: self.size + 1 }
     }
 
     fn finish(self) -> ByteString {
-        let mut head: Option[ref ByteBlock] = None
-        if self.size % 8 != 0 {
-            head = Some(new ByteBlock { word: self.pending, next: None })
-        }
-        let mut cursor = self.reversed
-        while true {
-            match cursor {
-                Some(block) => {
-                    head = Some(new ByteBlock { word: block.word, next: head })
-                    cursor = block.next
-                },
-                None => { return ByteString { head: head, size: self.size } },
-            }
-        }
-        return ByteString { head: head, size: self.size }
+        return ByteString { source: ByteSource.Packed, text: "", size: self.size, packed: self.packed }
     }
 }
 
@@ -107,14 +81,7 @@ fn encoding_snapshot(buffer: i64) -> String {
 
 impl ByteString {
     pub fn from_str(s: String) -> ByteString {
-        let len = unsafe { keel_str_byte_len(s) }
-        let mut builder = ByteBuilder.create()
-        let mut i = 0
-        while i < len {
-            builder = builder.push(encoding_byte(s, i) as u8)
-            i += 1
-        }
-        return builder.finish()
+        return ByteString { source: ByteSource.Text, text: s, size: unsafe { keel_str_byte_len(s) }, packed: 0 }
     }
 
     pub fn len(self) -> i64 {
@@ -122,23 +89,20 @@ impl ByteString {
     }
 
     pub fn reader(self) -> ByteReader {
-        return ByteReader { block: self.head, left: self.size, slot: 0 }
+        return ByteReader { input: self, index: 0 }
     }
 
     pub fn at(self, index: i64) -> Option[u8] {
         if index < 0 || index >= self.size {
             return None
         }
-        let mut block = self.head
-        let mut offset = index
-        while offset >= 8 {
-            block = match block { Some(node) => node.next, None => None, }
-            offset -= 8
+        let byte = match self.source {
+            ByteSource.Packed => (self.packed >> ((index * 8) as u128)) as u8,
+            ByteSource.Text => encoding_byte(self.text, index) as u8,
+            ByteSource.Hex => hex_pair(self.text, index * 2) as u8,
+            ByteSource.Base64 => base64_byte(self.text, index) as u8,
         }
-        return match block {
-            Some(node) => Some((node.word >> ((offset * 8) as u64)) as u8),
-            None => None,
-        }
+        return Some(byte)
     }
 
     // Convert NUL-free UTF-8 to String. Binary payloads remain in ByteString.
@@ -337,23 +301,25 @@ pub fn hex_encode_bytes(input: ByteString) -> String {
     return encoding_snapshot(buffer)
 }
 
+fn hex_pair(s: String, index: i64) -> i64 {
+    let high = hex_value(encoding_byte(s, index))
+    let low = hex_value(encoding_byte(s, index + 1))
+    return (high << 4) | low
+}
+
 pub fn hex_decode(s: String) -> Result[ByteString, EncodingErr] {
     let len = unsafe { keel_str_byte_len(s) }
     if len % 2 != 0 {
         return Err(EncodingErr.InvalidLength)
     }
-    let mut builder = ByteBuilder.create()
     let mut i = 0
     while i < len {
-        let high = hex_value(encoding_byte(s, i))
-        let low = hex_value(encoding_byte(s, i + 1))
-        if high < 0 || low < 0 {
+        if hex_pair(s, i) < 0 {
             return Err(EncodingErr.InvalidCharacter)
         }
-        builder = builder.push(((high << 4) | low) as u8)
         i += 2
     }
-    return Ok(builder.finish())
+    return Ok(ByteString { source: ByteSource.Hex, text: s, size: len / 2, packed: 0 })
 }
 
 fn base64_digit(value: i64) -> i64 {
@@ -399,13 +365,21 @@ pub fn base64_encode_bytes(input: ByteString) -> String {
     return encoding_snapshot(buffer)
 }
 
+fn base64_byte(s: String, index: i64) -> i64 {
+    let slot = index % 3
+    let offset = index / 3 * 4 + slot
+    let high = base64_value(encoding_byte(s, offset))
+    let low = base64_value(encoding_byte(s, offset + 1))
+    return (high << (2 + slot * 2)) | (low >> (4 - slot * 2))
+}
+
 // RFC 4648 standard alphabet with required padding and zero pad bits.
 pub fn base64_decode(s: String) -> Result[ByteString, EncodingErr] {
     let len = unsafe { keel_str_byte_len(s) }
     if len % 4 != 0 {
         return Err(EncodingErr.InvalidLength)
     }
-    let mut builder = ByteBuilder.create()
+    let mut size = len / 4 * 3
     let mut i = 0
     while i < len {
         let a = base64_value(encoding_byte(s, i))
@@ -415,32 +389,30 @@ pub fn base64_decode(s: String) -> Result[ByteString, EncodingErr] {
         if a < 0 || b < 0 {
             return Err(EncodingErr.InvalidCharacter)
         }
-        builder = builder.push(((a << 2) | (b >> 4)) as u8)
         if third == 61 {
             if fourth != 61 || i + 4 != len || (b & 15) != 0 {
                 return Err(EncodingErr.InvalidPadding)
             }
+            size -= 2
             break
         }
         let c = base64_value(third)
         if c < 0 {
             return Err(EncodingErr.InvalidCharacter)
         }
-        builder = builder.push(((b << 4) | (c >> 2)) as u8)
         if fourth == 61 {
             if i + 4 != len || (c & 3) != 0 {
                 return Err(EncodingErr.InvalidPadding)
             }
+            size -= 1
             break
         }
-        let d = base64_value(fourth)
-        if d < 0 {
+        if base64_value(fourth) < 0 {
             return Err(EncodingErr.InvalidCharacter)
         }
-        builder = builder.push(((c << 6) | d) as u8)
         i += 4
     }
-    return Ok(builder.finish())
+    return Ok(ByteString { source: ByteSource.Base64, text: s, size: size, packed: 0 })
 }
 
 struct CsvField {
