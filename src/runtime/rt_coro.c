@@ -450,3 +450,134 @@ int64_t keel_singleflight_do(keel_singleflight_t* sf, int64_t key, keel_sf_loade
     if (shared) *shared = false;
     return val;
 }
+
+#include "keel/runtime/rt_conc.h"
+
+void keel_cancel_init(keel_cancel_state_t* cs, keel_cancel_state_t* parent, int64_t deadline_ns) {
+    memset(cs, 0, sizeof(*cs));
+    cs->parent = parent;
+    cs->deadline_ns = deadline_ns;
+    if (parent) {
+        if (parent->deadline_ns > 0 && (deadline_ns == 0 || parent->deadline_ns < deadline_ns)) {
+            cs->deadline_ns = parent->deadline_ns;
+        }
+        if (parent->canceled) cs->canceled = true;
+        if (parent->child_count < KEEL_CANCEL_MAX_CHILDREN) {
+            parent->children[parent->child_count++] = cs;
+        }
+    }
+    keel_wait_queue_init(&cs->waiters);
+}
+
+void keel_cancel_init_shielded(keel_cancel_state_t* cs, int64_t own_deadline_ns) {
+    memset(cs, 0, sizeof(*cs));
+    cs->shielded = true;
+    cs->parent = NULL;
+    cs->deadline_ns = own_deadline_ns;
+    keel_wait_queue_init(&cs->waiters);
+}
+
+void keel_cancel_trigger(keel_cancel_state_t* cs) {
+    if (!cs || cs->canceled) return;
+    cs->canceled = true;
+    keel_wait_queue_wake_all(&cs->waiters);
+    for (size_t i = 0; i < cs->child_count; ++i) {
+        if (cs->children[i] && !cs->children[i]->shielded) {
+            keel_cancel_trigger(cs->children[i]);
+        }
+    }
+}
+
+bool keel_cancel_is_canceled(const keel_cancel_state_t* cs) {
+    if (!cs) return false;
+    if (cs->canceled) return true;
+    if (!cs->shielded && cs->parent) return keel_cancel_is_canceled(cs->parent);
+    return false;
+}
+
+void keel_cancel_source_init(keel_cancel_source_t* src) {
+    keel_cancel_init(&src->state, NULL, 0);
+}
+void keel_cancel_source_cancel(keel_cancel_source_t* src) {
+    keel_cancel_trigger(&src->state);
+}
+keel_cancel_state_t* keel_cancel_source_token(keel_cancel_source_t* src) {
+    return &src->state;
+}
+
+void keel_task_scope_group_init(keel_task_scope_group_t* grp, keel_cancel_state_t* parent, int64_t deadline_ns) {
+    memset(grp, 0, sizeof(*grp));
+    keel_cancel_init(&grp->root_cancel, parent, deadline_ns);
+}
+
+int keel_task_scope_spawn(keel_task_scope_group_t* grp, keel_scoped_task_fn fn, void* arg) {
+    if (!grp || grp->task_count >= KEEL_SCOPE_MAX_TASKS) return -1;
+    int idx = (int)grp->task_count++;
+    keel_scoped_task_t* t = &grp->tasks[idx];
+    memset(t, 0, sizeof(*t));
+    t->fn = fn;
+    t->arg = arg;
+    keel_cancel_init(&t->cancel, &grp->root_cancel, grp->root_cancel.deadline_ns);
+    return idx;
+}
+
+int keel_task_scope_join_all(keel_task_scope_group_t* grp) {
+    for (size_t i = 0; i < grp->task_count; ++i) {
+        keel_scoped_task_t* t = &grp->tasks[i];
+        int rc = t->fn(&t->cancel, t->arg, &t->result);
+        t->status = rc;
+        t->finished = true;
+        if (rc > 0) {
+            grp->error_count++;
+            if (grp->first_error == 0) grp->first_error = rc;
+            if (!grp->fail_fast_triggered) {
+                grp->fail_fast_triggered = true;
+                keel_cancel_trigger(&grp->root_cancel);  // Immediate Fail-Fast broadcast to siblings!
+            }
+        }
+    }
+    return grp->first_error;
+}
+
+int keel_task_scope_race(keel_task_scope_group_t* grp, size_t* winner_idx, int64_t* winner_val) {
+    bool won = false;
+    for (size_t i = 0; i < grp->task_count; ++i) {
+        keel_scoped_task_t* t = &grp->tasks[i];
+        int rc = t->fn(&t->cancel, t->arg, &t->result);
+        t->status = rc;
+        t->finished = true;
+        if (!won && rc == 0) {
+            won = true;
+            if (winner_idx) *winner_idx = i;
+            if (winner_val) *winner_val = t->result;
+            keel_cancel_trigger(&grp->root_cancel);  // Cancel losing branches!
+        }
+    }
+    return won ? 0 : (grp->first_error ? grp->first_error : -1);
+}
+
+void keel_supervisor_init(keel_supervisor_t* sup, size_t max_detached) {
+    memset(sup, 0, sizeof(*sup));
+    sup->max_detached = max_detached;
+    keel_task_mgr_init(&sup->mgr, KEEL_CONC_ISOLATED, max_detached);
+    keel_cancel_init(&sup->shutdown_cancel, NULL, 0);
+}
+
+keel_spawn_err_t keel_supervisor_spawn_detached(keel_supervisor_t* sup, keel_coro_fn_t fn, void* arg) {
+    if (sup->stopping) return KEEL_SPAWN_SHUTTING_DOWN;
+    if (sup->spawned_detached >= sup->max_detached) return KEEL_SPAWN_OVERLOADED;
+    keel_spawn_err_t rc = keel_task_mgr_spawn(&sup->mgr, fn, arg);
+    if (rc == KEEL_SPAWN_OK) sup->spawned_detached++;
+    return rc;
+}
+
+void keel_supervisor_shutdown_and_drain(keel_supervisor_t* sup, keel_chunk_pool_t* pool, void* stuck_chunk) {
+    sup->stopping = true;
+    keel_cancel_trigger(&sup->shutdown_cancel);
+    keel_task_mgr_run_all(&sup->mgr);
+    keel_task_mgr_shutdown(&sup->mgr);
+    if (pool && stuck_chunk) {
+        keel_chunk_pool_freeze_64k(pool, stuck_chunk);
+        sup->frozen_chunk_alerts++;
+    }
+}

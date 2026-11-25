@@ -1,3 +1,4 @@
+#include "keel/runtime/rt_conc.h"
 #include "keel/runtime/rt_sync.h"
 #include "keel/runtime/rt_alloc.h"
 #include <cstring>
@@ -390,6 +391,68 @@ static void test_rt_std_sync_primitives() {
     check(keel_singleflight_do(&sf, 7, sf_load, nullptr, &sh2) == 700 && sh2 && g_sf_loader_runs == 1, "singleflight coalesces");
 }
 
+
+static int dash_fail_branch(keel_cancel_state_t* c, void* arg, int64_t* out) {
+    (void)c; (void)arg; (void)out;
+    return 503;  // Business error triggers Fail-Fast
+}
+static int dash_slow_branch(keel_cancel_state_t* c, void* arg, int64_t* out) {
+    auto* saw_cancel = (bool*)arg;
+    *saw_cancel = keel_cancel_is_canceled(c);
+    *out = *saw_cancel ? -1 : 99;
+    return *saw_cancel ? -1 : 0;
+}
+static int race_fast_branch(keel_cancel_state_t* c, void* arg, int64_t* out) {
+    (void)c; (void)arg;
+    *out = 777;
+    return 0;
+}
+
+static void test_rt_task_scope_cancel_and_supervisor() {
+    // 1. Fail-Fast task.scope (Appendix A.5 fetch_dashboard pattern)
+    keel_task_scope_group_t grp;
+    keel_task_scope_group_init(&grp, nullptr, 1000);
+    bool sibling_canceled = false;
+    keel_task_scope_spawn(&grp, dash_fail_branch, nullptr);
+    keel_task_scope_spawn(&grp, dash_slow_branch, &sibling_canceled);
+    int err = keel_task_scope_join_all(&grp);
+    check(err == 503 && grp.fail_fast_triggered && sibling_canceled, "task.scope Fail-Fast cancels sibling immediately");
+
+    // 2. CancelSource nested propagation + .shielded immunity
+    keel_cancel_source_t src;
+    keel_cancel_source_init(&src);
+    keel_cancel_state_t child, shielded;
+    keel_cancel_init(&child, keel_cancel_source_token(&src), 0);
+    keel_cancel_init_shielded(&shielded, 5000);
+    keel_cancel_source_cancel(&src);
+    check(keel_cancel_is_canceled(&child), "CancelSource cancels nested child");
+    check(!keel_cancel_is_canceled(&shielded), ".shielded scope ignores parent cancellation");
+
+    // 3. task.race cancels losing branch
+    keel_task_scope_group_t rgrp;
+    keel_task_scope_group_init(&rgrp, nullptr, 0);
+    bool loser_canceled = false;
+    keel_task_scope_spawn(&rgrp, race_fast_branch, nullptr);
+    keel_task_scope_spawn(&rgrp, dash_slow_branch, &loser_canceled);
+    size_t widx = 99;
+    int64_t wval = 0;
+    check(keel_task_scope_race(&rgrp, &widx, &wval) == 0 && widx == 0 && wval == 777 && loser_canceled,
+          "task.race picks winner and cancels loser");
+
+    // 4. Supervisor detached pool backpressure & frozen-chunk alert
+    keel_supervisor_t sup;
+    keel_supervisor_init(&sup, 1);
+    keel_chunk_pool_t pool;
+    keel_chunk_pool_init(&pool);
+    void* ch = keel_chunk_pool_acquire_64k(&pool);
+    keel_supervisor_shutdown_and_drain(&sup, &pool, ch);
+    check(sup.stopping && sup.frozen_chunk_alerts == 1 && keel_chunk_pool_is_frozen(&pool, ch),
+          "Supervisor shutdown freezes stuck I/O chunk");
+    check(keel_supervisor_spawn_detached(&sup, nullptr, nullptr) == KEEL_SPAWN_SHUTTING_DOWN,
+          "Stopped Supervisor rejects new detached tasks");
+    keel_chunk_pool_destroy(&pool);
+}
+
 int main() {
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();
@@ -402,6 +465,7 @@ int main() {
     test_rt_sim_universe_net_and_storage();
     test_rt_std_alloc_and_chunk_pool();
     test_rt_std_sync_primitives();
+    test_rt_task_scope_cancel_and_supervisor();
     if (g_failed == 0) {
         std::cout << "All keel runtime tests passed!\n";
         return 0;

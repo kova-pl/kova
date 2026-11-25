@@ -1,0 +1,87 @@
+#pragma once
+
+#include "keel/runtime/rt_alloc.h"
+#include "keel/runtime/rt_coro.h"
+#include "keel/runtime/rt_sync.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Hierarchical CancelState node embedded in TaskScope
+#define KEEL_CANCEL_MAX_CHILDREN 16
+
+typedef struct keel_cancel_state {
+    bool canceled;
+    bool shielded;
+    int64_t deadline_ns;
+    struct keel_cancel_state* parent;
+    struct keel_cancel_state* children[KEEL_CANCEL_MAX_CHILDREN];
+    size_t child_count;
+    keel_wait_queue_t waiters;
+} keel_cancel_state_t;
+
+void keel_cancel_init(keel_cancel_state_t* cs, keel_cancel_state_t* parent, int64_t deadline_ns);
+void keel_cancel_init_shielded(keel_cancel_state_t* cs, int64_t own_deadline_ns);
+void keel_cancel_trigger(keel_cancel_state_t* cs);
+bool keel_cancel_is_canceled(const keel_cancel_state_t* cs);
+
+// Explicit CancelSource (token attaches to lexical tree; children cannot cancel parent)
+typedef struct {
+    keel_cancel_state_t state;
+} keel_cancel_source_t;
+
+void keel_cancel_source_init(keel_cancel_source_t* src);
+void keel_cancel_source_cancel(keel_cancel_source_t* src);
+keel_cancel_state_t* keel_cancel_source_token(keel_cancel_source_t* src);
+
+// Structured concurrency `task.scope` with immediate Fail-Fast cancellation broadcast
+#define KEEL_SCOPE_MAX_TASKS 32
+
+typedef int (*keel_scoped_task_fn)(keel_cancel_state_t* cancel, void* arg, int64_t* result_out);
+
+typedef struct {
+    keel_scoped_task_fn fn;
+    void* arg;
+    keel_cancel_state_t cancel;
+    int status;  // 0 = ok, >0 = business error, -1 = canceled
+    int64_t result;
+    bool finished;
+} keel_scoped_task_t;
+
+typedef struct {
+    keel_cancel_state_t root_cancel;
+    keel_scoped_task_t tasks[KEEL_SCOPE_MAX_TASKS];
+    size_t task_count;
+    int first_error;
+    size_t error_count;
+    bool fail_fast_triggered;
+} keel_task_scope_group_t;
+
+void keel_task_scope_group_init(keel_task_scope_group_t* grp, keel_cancel_state_t* parent, int64_t deadline_ns);
+int keel_task_scope_spawn(keel_task_scope_group_t* grp, keel_scoped_task_fn fn, void* arg);
+int keel_task_scope_join_all(keel_task_scope_group_t* grp);
+// task.race: runs branches; first winner cancels all siblings and returns winner index
+int keel_task_scope_race(keel_task_scope_group_t* grp, size_t* winner_idx, int64_t* winner_val);
+
+// Supervisor: detached background task pool with backpressure & graceful shutdown
+typedef struct {
+    keel_task_mgr_t mgr;
+    keel_cancel_state_t shutdown_cancel;
+    size_t max_detached;
+    size_t spawned_detached;
+    bool stopping;
+    uint64_t frozen_chunk_alerts;
+} keel_supervisor_t;
+
+void keel_supervisor_init(keel_supervisor_t* sup, size_t max_detached);
+keel_spawn_err_t keel_supervisor_spawn_detached(keel_supervisor_t* sup, keel_coro_fn_t fn, void* arg);
+void keel_supervisor_shutdown_and_drain(keel_supervisor_t* sup, keel_chunk_pool_t* pool, void* stuck_chunk);
+
+#ifdef __cplusplus
+}
+#endif
