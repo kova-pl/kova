@@ -5,6 +5,7 @@
 #include <variant>
 #include <algorithm>
 #include <vector>
+#include <unordered_set>
 
 namespace keel::sema {
 
@@ -24,10 +25,8 @@ struct StructFieldSem {
 
 struct StructTypeSem {
     std::string name;
-    bool is_value = false;
+    bool is_unique = false;
     bool is_view = false;
-    bool is_context_value = false;
-    uint64_t context_type_id = 0;
     std::vector<StructFieldSem> fields;
     std::string defining_pkg;
     bool is_repr_c = false;
@@ -45,6 +44,8 @@ struct EnumVariantSem {
 struct EnumTypeSem {
     std::string name;
     std::vector<EnumVariantSem> variants;
+    std::string defining_pkg;
+    bool is_unique = false;
 };
 
 struct ErrorUnionTypeSem {
@@ -264,23 +265,21 @@ public:
     [[nodiscard]] bool is_option(SemTypeId id) const noexcept {
         return id < types_.size() && std::holds_alternative<OptionTypeSem>(types_[id].kind);
     }
-    [[nodiscard]] bool is_deep_value(SemTypeId id) const noexcept {
-        if (id >= types_.size()) return false;
-        return std::visit([&](const auto& v) -> bool {
-            using T = std::decay_t<decltype(v)>;
-            if constexpr (std::is_same_v<T, PrimType>) {
-                return v.kind != PrimType::Kind::ArenaMgr;
-            } else if constexpr (std::is_same_v<T, StructTypeSem>) {
-                return v.is_value && !v.is_view;
-            } else if constexpr (std::is_same_v<T, EnumTypeSem>) {
-                return true;
-            } else if constexpr (std::is_same_v<T, OptionTypeSem>) {
-                return is_deep_value(v.inner);
-            } else {
-                return false;
-            }
-        }, types_[id].kind);
+    [[nodiscard]] bool is_unique(SemTypeId id) const {
+        std::unordered_set<SemTypeId> active;
+        return has_property(id, Property::Unique, active);
     }
+
+    [[nodiscard]] bool contains_view(SemTypeId id) const {
+        std::unordered_set<SemTypeId> active;
+        return has_property(id, Property::View, active);
+    }
+
+    [[nodiscard]] bool supports_equality(SemTypeId id) const {
+        std::unordered_set<SemTypeId> active;
+        return !has_property(id, Property::NoEquality, active);
+    }
+
     [[nodiscard]] bool is_error_union(SemTypeId id) const noexcept {
         return id < types_.size() && std::holds_alternative<ErrorUnionTypeSem>(types_[id].kind);
     }
@@ -467,6 +466,43 @@ public:
     }
 
 private:
+    enum class Property { Unique, View, NoEquality };
+
+    bool has_property(SemTypeId id, Property property, std::unordered_set<SemTypeId>& active) const {
+        if (is_unknown(id) || is_error(id)) return false;
+        if (id >= types_.size()) return property == Property::NoEquality;
+        if (!active.insert(id).second) return property == Property::NoEquality;
+        const auto has = [&](SemTypeId nested) { return has_property(nested, property, active); };
+        const bool result = std::visit([&](const auto& type) {
+            using T = std::decay_t<decltype(type)>;
+            if constexpr (std::is_same_v<T, StructTypeSem>) {
+                if ((type.is_unique && property != Property::View) ||
+                    (type.is_view && property != Property::Unique)) return true;
+                return std::ranges::any_of(type.fields, [&](const auto& f) { return has(f.type); });
+            } else if constexpr (std::is_same_v<T, EnumTypeSem>) {
+                if (type.is_unique && property != Property::View) return true;
+                return std::ranges::any_of(type.variants, [&](const auto& v) {
+                    return std::ranges::any_of(v.payload_types, has);
+                });
+            } else if constexpr (std::is_same_v<T, ErrorUnionTypeSem>) {
+                return std::ranges::any_of(type.members, has);
+            } else if constexpr (std::is_same_v<T, OptionTypeSem>) {
+                return has(type.inner);
+            } else if constexpr (std::is_same_v<T, ResultTypeSem>) {
+                return has(type.ok) || has(type.err);
+            } else if constexpr (std::is_same_v<T, PrimType>) {
+                return property == Property::NoEquality && !is_int(id) &&
+                    id != bool_id_ && id != char_id_ && id != string_id_ && id != void_id_;
+            } else if constexpr (std::is_same_v<T, HeapRefSem>) {
+                return false;
+            } else {
+                return property == Property::NoEquality;
+            }
+        }, types_[id].kind);
+        active.erase(id);
+        return result;
+    }
+
     [[nodiscard]] PrimType::Kind prim_kind(SemTypeId id) const noexcept {
         if (id < types_.size()) {
             if (const auto* prim = std::get_if<PrimType>(&types_[id].kind)) return prim->kind;

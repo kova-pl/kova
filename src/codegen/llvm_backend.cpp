@@ -299,6 +299,7 @@ private:
         decl("keel_print_bool", void_ty(), {i1_ty()});
         decl("keel_assert_eq", void_ty(), {i64_ty(), i64_ty()});
         decl("keel_str_concat", ptr_ty(), {ptr_ty(), ptr_ty()});
+        decl("keel_str_eq_cstr", i64_ty(), {ptr_ty(), ptr_ty()});
         decl("keel_arena_create", ptr_ty(), {i64_ty()});
         decl("keel_arena_destroy", void_ty(), {ptr_ty()});
         decl("keel_arena_used", i64_ty(), {ptr_ty()});
@@ -361,7 +362,7 @@ private:
         for (const auto& fn : mod_.functions) {
             std::vector<llvm::Type*> params;
             for (const auto& p : fn.params) params.push_back(llvm_type(p.type));
-            if (fn.is_extern && arena_ffi_name(fn.name)) continue;
+            if (fn.is_extern && (arena_ffi_name(fn.name) || fn.name == "keel_str_eq_cstr")) continue;
             auto* ft = llvm::FunctionType::get(llvm_type(fn.ret_type), params, false);
             std::string sym_name = fn.is_extern ? fn.name : ("keel_fn_" + fn.name);
             auto* lfn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage,
@@ -731,6 +732,118 @@ private:
         return builder_.CreateExtractValue(pair, 0);
     }
 
+    llvm::Value* tagged_equal(llvm::Value* lhs, llvm::Value* rhs,
+                              const std::vector<std::vector<sema::SemTypeId>>& variants) {
+        auto* type = lhs->getType();
+        auto* left = create_entry_alloca(type, "eq.left");
+        auto* right = create_entry_alloca(type, "eq.right");
+        auto* result = create_entry_alloca(i1_ty(), "eq.result");
+        builder_.CreateStore(lhs, left);
+        builder_.CreateStore(rhs, right);
+        builder_.CreateStore(builder_.getFalse(), result);
+        auto* end = llvm::BasicBlock::Create(ctx_, "eq.end", cur_llvm_fn_);
+        auto* compare = llvm::BasicBlock::Create(ctx_, "eq.tag", cur_llvm_fn_);
+        auto* tag = builder_.CreateExtractValue(lhs, 0);
+        builder_.CreateCondBr(builder_.CreateICmpEQ(tag, builder_.CreateExtractValue(rhs, 0)), compare, end);
+        builder_.SetInsertPoint(compare);
+        auto* dispatch = builder_.CreateSwitch(tag, end, variants.size());
+
+        for (size_t i = 0; i < variants.size(); ++i) {
+            auto* arm = llvm::BasicBlock::Create(ctx_, "eq.variant", cur_llvm_fn_);
+            dispatch->addCase(llvm::ConstantInt::get(i32_ty(), i), arm);
+            builder_.SetInsertPoint(arm);
+            auto* left_payload = builder_.CreateStructGEP(type, left, 1);
+            auto* right_payload = builder_.CreateStructGEP(type, right, 1);
+            llvm::Value* equal = builder_.getTrue();
+            uint64_t offset = 0;
+            for (auto member : variants[i]) {
+                auto* member_type = llvm_type(member);
+                if (member_type->isVoidTy()) continue;
+                auto* index = llvm::ConstantInt::get(i64_ty(), offset);
+                auto* l = builder_.CreateAlignedLoad(member_type,
+                    builder_.CreateInBoundsGEP(i8_ty(), left_payload, index), llvm::Align(1));
+                auto* r = builder_.CreateAlignedLoad(member_type,
+                    builder_.CreateInBoundsGEP(i8_ty(), right_payload, index), llvm::Align(1));
+                equal = builder_.CreateAnd(equal, emit_equal(l, r, member));
+                offset += enum_payload_slot_size(member_type);
+            }
+            builder_.CreateStore(equal, result);
+            builder_.CreateBr(end);
+        }
+        builder_.SetInsertPoint(end);
+        return builder_.CreateLoad(i1_ty(), result);
+    }
+
+    llvm::Value* tagged_wrappers_equal(llvm::Value* lhs, llvm::Value* rhs,
+                                       sema::SemTypeId yes, sema::SemTypeId no, bool has_no_payload) {
+        auto* yes_block = llvm::BasicBlock::Create(ctx_, "eq.some", cur_llvm_fn_);
+        auto* no_block = llvm::BasicBlock::Create(ctx_, "eq.none", cur_llvm_fn_);
+        auto* end = llvm::BasicBlock::Create(ctx_, "eq.end", cur_llvm_fn_);
+        auto* mismatched = builder_.GetInsertBlock();
+        auto* same = llvm::BasicBlock::Create(ctx_, "eq.same", cur_llvm_fn_);
+        auto* tag = builder_.CreateExtractValue(lhs, 0);
+        builder_.CreateCondBr(builder_.CreateICmpEQ(tag, builder_.CreateExtractValue(rhs, 0)), same, end);
+        builder_.SetInsertPoint(same);
+        builder_.CreateCondBr(tag, yes_block, no_block);
+        const auto compare = [&](llvm::BasicBlock* block, sema::SemTypeId payload, unsigned field) {
+            builder_.SetInsertPoint(block);
+            llvm::Value* equal = builder_.getTrue();
+            if (payload != tp_.void_type() && !tp_.is_unknown(payload)) {
+                equal = emit_equal(builder_.CreateExtractValue(lhs, field),
+                                   builder_.CreateExtractValue(rhs, field), payload);
+            }
+            auto* incoming = builder_.GetInsertBlock();
+            builder_.CreateBr(end);
+            return std::pair{equal, incoming};
+        };
+        const auto [yes_value, yes_incoming] = compare(yes_block, yes, 1);
+        const auto [no_value, no_incoming] = compare(no_block, has_no_payload ? tp_.void_type() : no, 2);
+        builder_.SetInsertPoint(end);
+        auto* result = builder_.CreatePHI(i1_ty(), 3);
+        result->addIncoming(builder_.getFalse(), mismatched);
+        result->addIncoming(yes_value, yes_incoming);
+        result->addIncoming(no_value, no_incoming);
+        return result;
+    }
+
+    llvm::Value* emit_equal(llvm::Value* lhs, llvm::Value* rhs, sema::SemTypeId type) {
+        if (type == tp_.string_type()) {
+            auto* equivalent = builder_.CreateCall(fn_map_.at("keel_str_eq_cstr"), {lhs, rhs});
+            return builder_.CreateICmpNE(equivalent, llvm::ConstantInt::get(i64_ty(), 0));
+        }
+        if (const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind)) {
+            llvm::Value* equal = builder_.getTrue();
+            for (size_t i = 0; i < structure->fields.size(); ++i) {
+                const auto field_type = structure->fields[i].type;
+                if (field_type == tp_.void_type()) continue;
+                const auto field = static_cast<unsigned>(i);
+                equal = builder_.CreateAnd(equal, emit_equal(
+                    builder_.CreateExtractValue(lhs, field), builder_.CreateExtractValue(rhs, field), field_type));
+            }
+            return equal;
+        }
+        if (const auto* en = std::get_if<sema::EnumTypeSem>(&tp_.get(type).kind)) {
+            std::vector<std::vector<sema::SemTypeId>> variants;
+            for (const auto& variant : en->variants) variants.push_back(variant.payload_types);
+            return tagged_equal(lhs, rhs, variants);
+        }
+        if (const auto* error_union = std::get_if<sema::ErrorUnionTypeSem>(&tp_.get(type).kind)) {
+            std::vector<std::vector<sema::SemTypeId>> variants;
+            for (auto member : error_union->members) variants.push_back({member});
+            return tagged_equal(lhs, rhs, variants);
+        }
+        if (const auto* option = std::get_if<sema::OptionTypeSem>(&tp_.get(type).kind);
+            option && !tp_.is_ref_option(type)) {
+            return tagged_wrappers_equal(lhs, rhs, option->inner, tp_.void_type(), true);
+        }
+        if (const auto* result = std::get_if<sema::ResultTypeSem>(&tp_.get(type).kind)) {
+            return tagged_wrappers_equal(lhs, rhs, result->ok, result->err, false);
+        }
+        if (tp_.is_float_type(type)) return builder_.CreateFCmpOEQ(lhs, rhs);
+        if (type == tp_.void_type()) return builder_.getTrue();
+        return builder_.CreateICmpEQ(lhs, rhs);
+    }
+
     llvm::Value* emit_binary_op(TokenKind op, llvm::Value* l, llvm::Value* r, sema::SemTypeId ty) {
         const bool is_fp = tp_.is_float_type(ty);
         const bool signed_int = tp_.is_signed_int(ty);
@@ -788,8 +901,8 @@ private:
                 if (op == TokenKind::Shl || op == TokenKind::ShlEq) return builder_.CreateShl(l, r);
                 return signed_int ? builder_.CreateAShr(l, r) : builder_.CreateLShr(l, r);
             }
-            case TokenKind::EqEq:      return is_fp ? builder_.CreateFCmpOEQ(l, r) : builder_.CreateICmpEQ(l, r);
-            case TokenKind::BangEq:    return is_fp ? builder_.CreateFCmpUNE(l, r) : builder_.CreateICmpNE(l, r);
+            case TokenKind::EqEq:      return emit_equal(l, r, ty);
+            case TokenKind::BangEq:    return builder_.CreateNot(emit_equal(l, r, ty));
             case TokenKind::Lt:
                 return is_fp ? builder_.CreateFCmpOLT(l, r)
                              : builder_.CreateICmp(signed_int ? llvm::CmpInst::ICMP_SLT : llvm::CmpInst::ICMP_ULT, l, r);
@@ -2515,8 +2628,8 @@ private:
                 type = tp_.bool_type();
                 break;
             case TokenKind::EqEq: case TokenKind::BangEq:
-                if (!ordered && type != tp_.bool_type() && type != tp_.string_type()) {
-                    line.fail("equality requires scalar or string operands");
+                if (!ordered && !tp_.supports_equality(type)) {
+                    line.fail("equality is unavailable for " + tp_.to_string(type));
                 }
                 type = tp_.bool_type();
                 break;

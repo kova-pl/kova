@@ -117,13 +117,13 @@ void test_sema_rejects_unhandled_result_and_immutable_assign() {
     keel::sema::Checker checker(prog.ast, diag);
     (void)checker.check(prog.merged_file);
 
-    bool has_e0203 = false, has_e0204 = false;
+    bool has_e0203 = false, has_e0711 = false;
     for (const auto& d : diag.diagnostics()) {
         if (d.code == "E0203") has_e0203 = true;
-        if (d.code == "E0204") has_e0204 = true;
+        if (d.code == "E0711") has_e0711 = true;
     }
     check(has_e0203, "expected E0203 (immutable assignment)");
-    check(has_e0204, "expected E0204 (unhandled Result)");
+    check(has_e0711, "expected E0711 (unhandled Result)");
 }
 
 void test_sema_rejects_move_pure_and_trait_bounds() {
@@ -151,7 +151,7 @@ void test_sema_enum_alias_match_exhaustiveness() {
     keel::SourceFile src("enum_alias_match.keel", R"(
 enum Choice { A, B }
 type Alias = Choice
-fn choose(c: Choice) i64 {
+fn choose(c: Choice) -> i64 {
     return match c { Alias.A => 1, Alias.B => 2 }
 }
 )");
@@ -315,7 +315,7 @@ void test_issue8_tir_mgr_graph_and_policy() {
     const std::string code =
         "struct Item { x: i64 }\n"
         "struct Cache { slot: i64 }\n"
-        "fn cross_mgr() void {\n"
+        "fn cross_mgr() -> void {\n"
         "    let global_cache = new Cache { slot: 0 }\n"
         "    let req = arena_create(1024)\n"
         "    defer arena_destroy(req)\n"
@@ -354,20 +354,20 @@ void test_issue8_tir_mgr_graph_and_policy() {
 void test_issue7_comptime_and_annotations() {
     const std::string code =
         "@cfg(target_os: \"windows\")\n"
-        "fn win_only() void {}\n"
+        "fn win_only() -> void {}\n"
         "@preview(\"simd_v1\")\n"
-        "fn prev_fn() void {}\n"
+        "fn prev_fn() -> void {}\n"
         "@unknown_magic\n"
-        "fn bad_anno() void {}\n"
+        "fn bad_anno() -> void {}\n"
         "struct UserRow { id: i64, name: String }\n"
-        "comptime fn sum_to(n: i64) i64 {\n"
+        "comptime fn sum_to(n: i64) -> i64 {\n"
         "    let mut acc = 0\n"
         "    let mut i = 1\n"
         "    while i <= n { acc += i; i += 1 }\n"
         "    return acc\n"
         "}\n"
-        "comptime fn div_zero() i64 { return 10 / 0 }\n"
-        "comptime fn inf_loop() i64 { while true {} return 0 }\n";
+        "comptime fn div_zero() -> i64 { return 10 / 0 }\n"
+        "comptime fn inf_loop() -> i64 { while true {} return 0 }\n";
     keel::SourceFile src("issue7.keel", code);
     keel::DiagEngine diag;
     keel::Lexer lex(src, diag);
@@ -422,14 +422,14 @@ void test_issue6_traits_effects_and_domain_scope() {
             merged.decls.push_back(d);
         }
     };
-    parse_into("pkg.tr", "pub trait Show { fn show(self) void }\n");
+    parse_into("pkg.tr", "pub trait Show { fn show(self) -> void }\n");
     parse_into("pkg.ty", "pub struct Boxed { x: i64 }\n");
     parse_into("pkg.third",
-        "impl Show for Boxed { fn show(self) void {} }\n"
-        "impl Show for Boxed { fn show(self) void {} }\n"
-        "@may_suspend fn net_call() void {}\n"
-        "@no_alloc fn fast_path() void { let _b = new Boxed { x: 1 } }\n"
-        "fn biz() void { net_call(); with (io: 1) {} }\n");
+        "impl Show for Boxed { fn show(self) -> void {} }\n"
+        "impl Show for Boxed { fn show(self) -> void {} }\n"
+        "@may_suspend fn net_call() -> void {}\n"
+        "@no_alloc fn fast_path() -> void { let _b = new Boxed { x: 1 } }\n"
+        "fn biz() -> void { net_call(); with (io: 1) {} }\n");
 
     keel::sema::Checker checker(ast, diag);
     (void)checker.check(merged);
@@ -483,43 +483,17 @@ void test_issue20_manifest_and_default_dag() {
     fs::remove_all(tmp, ec);
 }
 
-void test_issue5_value_view_move_defer_placement() {
-    const std::string bad =
-        "struct MutBox { x: i64 }\n"
-        "@value struct BadVal { m: MutBox }\n"
-        "@view struct HeaderView { len: i64 }\n"
-        "enum E { Fail }\n"
-        "fn fallible() Result[i64, E] { return Ok(1) }\n"
-        "fn test_bad() Result[void, E] {\n"
-        "    let v = new HeaderView { len: 4 }\n"
-        "    let a = MutBox { x: 1 }\n"
-        "    let b = a\n"
-        "    defer { let _x = try fallible() }\n"
-        "    return Ok(void)\n"
-        "}\n";
-    keel::SourceFile src("issue5_bad.keel", bad);
-    keel::DiagEngine diag;
-    keel::Lexer lex(src, diag);
-    auto toks = lex.tokenize();
-    keel::AstContext ast;
-    keel::Parser parser(src, toks, ast, diag);
-    auto file = parser.parse_file();
-    keel::sema::Checker checker(ast, diag);
-    (void)checker.check(file);
+void expect_compile_error(const char* code, std::string source);
 
-    bool e213 = false, e214 = false, e215 = false, e216 = false;
-    for (const auto& d : diag.diagnostics()) {
-        if (d.code == "E0213") e213 = true;
-        if (d.code == "E0214") e214 = true;
-        if (d.code == "E0215") e215 = true;
-        if (d.code == "E0216") e216 = true;
-    }
-    check(e213, "expected E0213 (@value containing mutable struct)");
-    check(e214, "expected E0214 (new @view struct)");
-    check(e215, "expected E0215 (implicit copy of stack mutable struct without move)");
-    check(e216, "expected E0216 (try inside defer)");
-
-
+void test_try_in_defer() {
+    expect_compile_error("E0216", R"(
+enum E { Fail }
+fn fallible() -> Result[i64, E] { return Ok(1) }
+fn test_bad() -> Result[void, E] {
+    defer { let _x = try fallible() }
+    return Ok(void)
+}
+)");
 }
 
 void test_issue4_visibility_and_bmeta() {
@@ -540,9 +514,9 @@ void test_issue4_visibility_and_bmeta() {
     keel::FileAst merged;
     parse_into("pkg.a",
         "pub struct Secret { key: i64 }\n"
-        "fn hidden() i64 { return 1 }\n", merged);
+        "fn hidden() -> i64 { return 1 }\n", merged);
     parse_into("pkg.b",
-        "pub fn caller() i64 {\n"
+        "pub fn caller() -> i64 {\n"
         "    let s = Secret { key: 42 }\n"
         "    return hidden() + s.key\n"
         "}\n", merged);
@@ -570,9 +544,9 @@ void test_issue4_visibility_and_bmeta() {
         auto s2 = c2.check(f2);
         return keel::sema::BmetaEmitter::emit(f2, a2, s2).semantic_fingerprint;
     };
-    uint64_t fp1 = bmeta_fp("package p\npub fn api(x: i64) i64 { return helper(x) }\nfn helper(x: i64) i64 { return x + 1 }\n");
-    uint64_t fp2 = bmeta_fp("package p\n// comment changed\npub fn api(x: i64) i64 { return helper(x) }\nfn helper(x: i64) i64 { return x * 99 }\n");
-    uint64_t fp3 = bmeta_fp("package p\npub fn api(x: i32) i32 { return x }\n");
+    uint64_t fp1 = bmeta_fp("package p\npub fn api(x: i64) -> i64 { return helper(x) }\nfn helper(x: i64) i64 { return x + 1 }\n");
+    uint64_t fp2 = bmeta_fp("package p\n// comment changed\npub fn api(x: i64) -> i64 { return helper(x) }\nfn helper(x: i64) i64 { return x * 99 }\n");
+    uint64_t fp3 = bmeta_fp("package p\npub fn api(x: i32) -> i32 { return x }\n");
     check(fp1 == fp2, ".bmeta fingerprint must stay identical when only comments/private impl change");
     check(fp1 != fp3, ".bmeta fingerprint must change when public signature changes");
 }
@@ -594,11 +568,11 @@ void test_issue3_scalars_and_canonical_error_unions() {
     check(!tp.compatible(tp.i64_type(), tp.i32_type()), "i32 must not implicitly widen to i64");
     check(!tp.compatible(tp.u64_type(), tp.i64_type()), "i64 must not implicitly convert to u64");
 
-    // Verify `let _ = fallible()` is rejected with E0204 and i32->i64 mismatch with E0202
+    // Verify `let _ = fallible()` is rejected with E0711 and i32->i64 mismatch with E0202
     const std::string code =
         "enum E1 { A }\n"
-        "fn f() Result[i64, E1] { return Ok(1) }\n"
-        "fn g() void {\n"
+        "fn f() -> Result[i64, E1] { return Ok(1) }\n"
+        "fn g() -> void {\n"
         "    let x: i32 = 10\n"
         "    let y: i64 = x\n"
         "    let _ = f()\n"
@@ -613,13 +587,13 @@ void test_issue3_scalars_and_canonical_error_unions() {
     keel::sema::Checker checker(ast, diag);
     (void)checker.check(file);
 
-    bool has_e0202 = false, has_e0204 = false;
+    bool has_e0202 = false, has_e0711 = false;
     for (const auto& d : diag.diagnostics()) {
         if (d.code == "E0202") has_e0202 = true;
-        if (d.code == "E0204") has_e0204 = true;
+        if (d.code == "E0711") has_e0711 = true;
     }
     check(has_e0202, "expected E0202 on implicit i32 -> i64 conversion");
-    check(has_e0204, "expected E0204 on `let _ = fallible()`");
+    check(has_e0711, "expected E0711 on `let _ = fallible()`");
 }
 
 
@@ -629,7 +603,7 @@ void test_m1_m2_closure_e2e() {
         const std::string code =
             "package demo.api\n"
             "@pure\n"
-            "pub fn add(a: i64, b: i64) i64 { return a + b }\n";
+            "pub fn add(a: i64, b: i64) -> i64 { return a + b }\n";
         keel::SourceFile src("bmeta_e2e.keel", code);
         keel::DiagEngine diag;
         keel::Lexer lex(src, diag);
@@ -686,7 +660,7 @@ void test_m1_m2_closure_e2e() {
         keel::build::BuildOptions opts;
         keel::build::BuildEvalResult res;
         std::string err;
-        const std::string good_build = "pub fn build(mut b: i64) void { let enable_tls = false }\n";
+        const std::string good_build = "pub fn build(mut b: i64) -> void { let enable_tls = false }\n";
         check(keel::build::evaluate_build_keel(good_build, mod, "x86_64-linux-gnu", dag, opts, res, err),
               "BuildEvalDomain accepts valid build.keel");
         check(res.graph_key.to_hex().size() == 16, "GraphKey hex generated");
@@ -721,8 +695,8 @@ void test_ffi_extern_c_and_unsafe() {
     // Verify calling extern "c" outside unsafe triggers E0224
     {
         const std::string bad_code =
-            "extern \"c\" fn labs(x: i64) i64\n"
-            "fn main() i64 { return labs(-5) }\n";
+            "extern \"c\" fn labs(x: i64) -> i64\n"
+            "fn main() -> i64 { return labs(-5) }\n";
         keel::SourceFile src("ffi_bad.keel", bad_code);
         keel::DiagEngine diag;
         keel::Lexer lex(src, diag);
@@ -825,7 +799,7 @@ void test_sparse_registry_lockfile_and_cap_audit() {
     fs::path tmp = fs::current_path() / ".keel_reg_test_pkg";
     fs::remove_all(tmp);
     fs::create_directories(tmp / "src");
-    { std::ofstream f(tmp / "src/lib.keel"); f << "pub fn hi() i64 { return 1 }\n"; }
+    { std::ofstream f(tmp / "src/lib.keel"); f << "pub fn hi() -> i64 { return 1 }\n"; }
     { std::ofstream f(tmp / "README.md"); f << "ignored by whitelist\n"; }
     std::string h1 = keel::build::compute_package_tree_hash(tmp.string(), {"src"});
     check(h1.starts_with("sha256:") && h1.size() == 71, "canonical tree hash is 256-bit");
@@ -842,7 +816,7 @@ void test_sparse_registry_lockfile_and_cap_audit() {
           "inactive lazy: true dependency skips disk/network I/O");
 
     // Tamper with a byte -> --locked must reject
-    { std::ofstream f(tmp / "src/lib.keel"); f << "pub fn hi() i64 { return 2 }\n"; }
+    { std::ofstream f(tmp / "src/lib.keel"); f << "pub fn hi() -> i64 { return 2 }\n"; }
     check(!keel::build::verify_locked_entry(parsed.entries[0], true, tmp.string(), {"src"}, err),
           "--locked detects tampered byte");
     fs::remove_all(tmp);
@@ -860,13 +834,13 @@ void test_sparse_registry_lockfile_and_cap_audit() {
 void test_context_slot_monomorphic_devirt_release_aot() {
     // Closed-world program with only 1 concrete implementation (OsClock) of `dyn Clock`
     const std::string code =
-        "trait Clock { fn now(self, offset: i64) i64 }\n"
+        "trait Clock { fn now(self, offset: i64) -> i64 }\n"
         "struct OsClock { base: i64 }\n"
         "impl Clock for OsClock {\n"
-        "    fn now(self, offset: i64) i64 { return self.base + offset }\n"
+        "    fn now(self, offset: i64) -> i64 { return self.base + offset }\n"
         "}\n"
-        "fn read_time(c: dyn Clock) i64 { return c.now(42) }\n"
-        "fn main() i64 {\n"
+        "fn read_time(c: dyn Clock) -> i64 { return c.now(42) }\n"
+        "fn main() -> i64 {\n"
         "    let clk = OsClock { base: 100 }\n"
         "    assert_eq(read_time(clk), 142)\n"
         "    return 0\n"
@@ -958,6 +932,118 @@ void expect_compile_error(const char* code, std::string source) {
     const auto found = std::ranges::any_of(diag.diagnostics(), [&](const auto& d) { return d.code == code; });
     if (!found) diag.emit_human(file, std::cerr);
     check(found, (std::string("expected diagnostic ") + code).c_str());
+}
+
+void test_wave1_ownership_errors() {
+    const std::string resource = R"(
+@unique struct Ticket { n: i64 }
+impl Ticket { fn destroy(self) {} }
+struct Pair { ticket: Ticket }
+enum Payload { Has(Ticket), Empty }
+)";
+    expect_compile_error("E0709", resource + "fn f() { let h = Ticket { n: 1 } }");
+    expect_compile_error("E0709", resource + R"(
+fn f() {
+    let mut h = Pair { ticket: Ticket { n: 1 } }
+    h = Pair { ticket: Ticket { n: 2 } }
+}
+)");
+    expect_compile_error("E0713", resource + "fn f() { let h = Ticket { n: 1 }; let duplicate = h }");
+    expect_compile_error("E0713", resource + "fn f() { let h = Payload.Has(Ticket { n: 1 }); let duplicate = h }");
+    expect_compile_error("E0714", resource + "fn f() { let h = new Pair { ticket: Ticket { n: 1 } } }");
+    expect_compile_error("E0715", resource + "fn f(h: Ticket) { let same = h == h }");
+    expect_compile_error("E0715", "struct N { x: f64 }; enum V { N(N) }; fn f(a: V) { let same = a != a }");
+    expect_compile_error("E0208", resource + R"(
+fn f(flag: bool) {
+    let h = Ticket { n: 1 }
+    if flag { h.destroy() }
+    let code = h.n
+}
+)");
+    expect_compile_error("E0208", resource + R"(
+fn f(flag: bool) {
+    let h = Ticket { n: 1 }
+    while flag { h.destroy() }
+}
+)");
+    expect_compile_error("E0208", resource + R"(
+fn f() {
+    let h = Ticket { n: 1 }
+    defer h.destroy()
+    h.destroy()
+}
+)");
+
+    const std::string fallible = "enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; ";
+    expect_compile_error("E0710", fallible + "fn f() { let pending = fail(); let duplicate = pending }");
+    expect_compile_error("E0710", fallible +
+        "fn drain(r: Result[i64, E]) { let v = r catch |e| { 0 } }; fn f() { let pending = fail(); drain(pending) }");
+    expect_compile_error("E0711", fallible + "fn f() { fail(); }");
+    expect_compile_error("E0711", fallible + "fn f() { let _ = fail() }");
+    expect_compile_error("E0711", fallible + "fn f() { let pending = fail() }");
+    expect_compile_error("E0711", fallible + R"(
+fn f(flag: bool) {
+    let pending = fail()
+    if flag { return }
+    let value = pending catch |err| 0
+}
+)");
+
+    const std::string view = "@view struct View { n: i64 }; ";
+    expect_compile_error("E0712", view + "fn f() -> View { return View { n: 1 } }");
+    expect_compile_error("E0712", view + "fn f() { let v = new View { n: 1 } }");
+    expect_compile_error("E0712", view + "struct Stored { v: Option[View] }");
+    expect_compile_error("E0712", view + "enum Stored { Held(View) }");
+    expect_compile_error("E0712", view + "fn f() -> fn() -> i64 { let v = View { n: 1 }; let cb = || v.n; return cb }");
+}
+
+void test_wave1_value_and_ownership_runtime() {
+    namespace fs = std::filesystem;
+    const auto path = fs::current_path() / ".keelc_test_values.keel";
+    {
+        std::ofstream source(path);
+        source << R"(
+struct Leaf { name: String }
+struct Record { leaf: Leaf, ref_value: ref Leaf }
+enum Value { Stored(Record), Empty }
+
+@unique struct Ticket { n: i64 }
+impl Ticket { fn destroy(self) { assert_eq(self.n, 1) } }
+
+enum E { Fail }
+fn fallible() -> Result[i64, E] { return Err(E.Fail) }
+fn transfer() -> Result[i64, E] { let r = fallible(); return r }
+fn propagate() -> Result[i64, E] { return Ok(try fallible()) }
+fn observe(move r: Result[i64, E]) -> i64 {
+    return match r { Ok(n) => n, Err(e) => 21 }
+}
+
+fn main() -> i64 {
+    let a = new Leaf { name: "keel" }
+    let b = new Leaf { name: "keel" }
+    let mut initial = Leaf { name: "ke" ++ "el" }
+    let copied = initial
+    initial.name = "other"
+    let left = Value.Stored(Record { leaf: copied, ref_value: a })
+    let right = Value.Stored(Record { leaf: Leaf { name: "keel" }, ref_value: a })
+    let separate = Value.Stored(Record { leaf: copied, ref_value: b })
+    if left != right || left == separate || left == Value.Empty || initial == copied { return 1 }
+    let ticket = Ticket { n: 1 }
+    let owned = move ticket
+    defer owned.destroy()
+    let pending = transfer()
+    assert_eq(observe(pending), 21)
+    let other = propagate()
+    assert_eq(other catch |e| 42, 42)
+    println("values and ownership")
+    return 0
+}
+)";
+    }
+    int status = -1;
+    const auto output = compile_and_run_keel(path.string(), "wave1_values", status);
+    fs::remove(path);
+    check(status == 0 && output == "values and ownership\n", "structural equality and linear ownership run natively");
 }
 
 void test_wave1_placement_and_context_errors() {
@@ -1694,13 +1780,15 @@ ENDFN
 }
 
 int main() {
+    test_wave1_ownership_errors();
+    test_wave1_value_and_ownership_runtime();
     test_wave1_placement_and_context_errors();
     test_wave1_placement_and_context();
     test_kir_v2_wave1_reference_extensions();
 
     test_issue3_scalars_and_canonical_error_unions();
     test_issue4_visibility_and_bmeta();
-    test_issue5_value_view_move_defer_placement();
+    test_try_in_defer();
     test_issue20_manifest_and_default_dag();
     test_issue6_traits_effects_and_domain_scope();
     test_issue7_comptime_and_annotations();

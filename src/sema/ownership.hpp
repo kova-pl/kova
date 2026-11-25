@@ -1,0 +1,518 @@
+#pragma once
+
+#include "keel/sema/checker.hpp"
+
+#include <optional>
+#include <set>
+
+namespace keel::sema {
+namespace {
+
+class OwnershipFlow {
+public:
+    OwnershipFlow(const AstContext& ast, DiagEngine& diag, const SemaResult& sema, const std::string& fn)
+        : ast_(ast), diag_(diag), sema_(sema), fn_(fn) {}
+
+    void check(const FnDecl& fn, const FnSymbol& signature) {
+        enter_scope();
+        for (size_t i = 0; i < fn.params.size(); ++i) {
+            const auto& param = fn.params[i];
+            const bool owned = param.is_move || param.is_own || sema_.types.is_result(signature.param_types[i]);
+            bind(param.name, signature.param_types[i], param.span, owned);
+        }
+        expr(fn.body, signature.ret_type == sema_.types.void_type() ? Use::Discard : Use::Return);
+        leave_scope(ast_.exprs.get(fn.body.index).span);
+        solve();
+    }
+
+private:
+    enum class Use { Read, Copy, Move, Observe, Discard, Return, Escape };
+    enum class Op { Nop, Init, Read, Copy, Move, Observe, Drop };
+    enum class State : uint8_t { Uninitialized, Live, Moved, Handled };
+    enum class Obligation { None, Unique, Result };
+    using BindingId = size_t;
+    using NodeId = size_t;
+
+    struct Binding {
+        std::string name;
+        Obligation kind;
+        bool owned;
+        bool captures_view;
+        bool is_view;
+    };
+    struct Node {
+        Op op = Op::Nop;
+        BindingId binding = 0;
+        Span span{};
+        std::vector<NodeId> next;
+    };
+    struct Deferred {
+        ExprId expr;
+        std::unordered_map<std::string, BindingId> captures;
+    };
+    struct Scope {
+        std::unordered_map<std::string, BindingId> names;
+        std::vector<BindingId> locals;
+        std::vector<Deferred> defers;
+    };
+    struct Loop { NodeId head; NodeId exit; size_t scope_base; };
+
+    const AstContext& ast_;
+    DiagEngine& diag_;
+    const SemaResult& sema_;
+    const std::string& fn_;
+    std::vector<Scope> scopes_;
+    std::vector<Binding> bindings_;
+    std::vector<Node> graph_{{}};
+    std::optional<NodeId> cursor_ = 0;
+    std::vector<Loop> loops_;
+    std::set<std::pair<std::string, uint32_t>> diagnostics_;
+    std::unordered_set<uint32_t> view_closures_;
+    std::optional<size_t> capture_base_;
+    bool captures_view_ = false;
+    bool replaying_defer_ = false;
+
+    void error(const char* code, Span span, const std::string& message) {
+        if (diagnostics_.emplace(code, span.offset).second) diag_.error(code, span, message);
+    }
+
+    NodeId node() {
+        graph_.emplace_back();
+        return graph_.size() - 1;
+    }
+
+    void edge(std::optional<NodeId> from, NodeId to) {
+        if (from) graph_[*from].next.push_back(to);
+    }
+
+    void event(Op op, BindingId binding, Span span) {
+        if (!cursor_) return;
+        const auto next = node();
+        graph_[next].op = op;
+        graph_[next].binding = binding;
+        graph_[next].span = span;
+        edge(cursor_, next);
+        cursor_ = next;
+    }
+
+    std::optional<BindingId> lookup(std::string_view name) const {
+        for (auto scope = scopes_.rbegin(); scope != scopes_.rend(); ++scope) {
+            if (auto found = scope->names.find(std::string(name)); found != scope->names.end()) return found->second;
+        }
+        return {};
+    }
+
+    std::optional<BindingId> place(ExprId id) const {
+        if (!id.valid()) return {};
+        const auto& expr = ast_.exprs.get(id.index).kind;
+        if (const auto* name = std::get_if<IdentExpr>(&expr)) return lookup(name->path.back());
+        if (const auto* field = std::get_if<FieldExpr>(&expr)) return place(field->base);
+        return {};
+    }
+
+    SemTypeId type(ExprId id) const { return sema_.type_of(id, fn_); }
+
+    Obligation obligation(SemTypeId type) const {
+        if (sema_.types.is_unique(type)) return Obligation::Unique;
+        if (sema_.types.is_result(type)) return Obligation::Result;
+        return Obligation::None;
+    }
+
+    void bind(const std::string& name, SemTypeId id, Span span, bool owned = true, bool captures_view = false) {
+        if (name == "_" || name.empty()) {
+            if (owned && cursor_ && obligation(id) != Obligation::None) discarded(id, span);
+            return;
+        }
+        const auto binding = bindings_.size();
+        bindings_.push_back({name, obligation(id), owned, captures_view, sema_.types.contains_view(id)});
+        auto& scope = scopes_.back();
+        scope.names[name] = binding;
+        scope.locals.push_back(binding);
+        event(Op::Init, binding, span);
+    }
+
+    void enter_scope() { scopes_.emplace_back(); }
+
+    void exit_scopes(size_t base, Span span) {
+        if (!cursor_) return;
+        for (size_t i = scopes_.size(); i > base; --i) {
+            const auto defers = scopes_[i - 1].defers;
+            for (auto item = defers.rbegin(); item != defers.rend(); ++item) {
+                enter_scope();
+                scopes_.back().names = item->captures;
+                const bool saved = replaying_defer_;
+                replaying_defer_ = true;
+                expr(item->expr, Use::Discard);
+                replaying_defer_ = saved;
+                scopes_.pop_back();
+            }
+            for (auto binding : scopes_[i - 1].locals) event(Op::Drop, binding, span);
+        }
+    }
+
+    void leave_scope(Span span) {
+        exit_scopes(scopes_.size() - 1, span);
+        scopes_.pop_back();
+    }
+
+    void discarded(SemTypeId type, Span span) {
+        if (!cursor_) return;
+        switch (obligation(type)) {
+            case Obligation::Unique:
+                error("E0709", span, "discarded an `@unique` resource");
+                break;
+            case Obligation::Result:
+                error("E0711", span, "discarded an unobserved Result");
+                break;
+            case Obligation::None:
+                break;
+        }
+    }
+
+    bool carries_view_closure(ExprId id) const {
+        if (!id.valid()) return false;
+        if (view_closures_.contains(id.index)) return true;
+        const auto binding = place(id);
+        return binding && bindings_[*binding].captures_view;
+    }
+
+    void use_place(BindingId binding, Use use, SemTypeId type, Span span) {
+        const auto kind = obligation(type);
+        if (use == Use::Return && sema_.types.is_result(type)) use = Use::Move;
+        if (use == Use::Observe && kind == Obligation::Unique) use = Use::Move;
+        if (use == Use::Discard && kind != Obligation::None) {
+            event(Op::Drop, binding, span);
+            return;
+        }
+        Op op = Op::Read;
+        if (use == Use::Move) op = Op::Move;
+        else if (use == Use::Observe && kind == Obligation::Result) op = Op::Observe;
+        else if (kind != Obligation::None && (use == Use::Copy || use == Use::Return || use == Use::Escape)) op = Op::Copy;
+        event(op, binding, span);
+    }
+
+    void exit_function(Span span) {
+        if (!replaying_defer_) exit_scopes(0, span);
+        cursor_.reset();
+    }
+
+    void jump_loop(bool is_break, Span span) {
+        if (loops_.empty()) return;
+        const auto loop = loops_.back();
+        exit_scopes(loop.scope_base, span);
+        edge(cursor_, is_break ? loop.exit : loop.head);
+        cursor_.reset();
+    }
+
+    void branch(ExprId yes, ExprId no, Use use, const std::string& binding = {},
+                SemTypeId payload = kInvalidType) {
+        const auto start = cursor_;
+        const auto join = this->node();
+        enter_scope();
+        if (!binding.empty()) bind(binding, payload, ast_.exprs.get(yes.index).span);
+        expr(yes, use);
+        leave_scope(ast_.exprs.get(yes.index).span);
+        edge(cursor_, join);
+        cursor_ = start;
+        expr(no, use);
+        edge(cursor_, join);
+        cursor_ = start ? std::optional<NodeId>{join} : std::nullopt;
+    }
+
+    SemTypeId payload_type(SemTypeId ty, const std::string& tag, size_t i) const {
+        if (ty >= sema_.types.size()) return kInvalidType;
+        const auto& kind = sema_.types.get(ty).kind;
+        if (const auto* opt = std::get_if<OptionTypeSem>(&kind)) return tag == "Some" ? opt->inner : kInvalidType;
+        if (const auto* result = std::get_if<ResultTypeSem>(&kind)) return tag == "Ok" ? result->ok : result->err;
+        if (const auto* en = std::get_if<EnumTypeSem>(&kind)) {
+            auto variant = std::ranges::find(en->variants, tag, &EnumVariantSem::name);
+            if (variant != en->variants.end() && i < variant->payload_types.size()) return variant->payload_types[i];
+        }
+        return kInvalidType;
+    }
+
+    void loop(ExprId test, ExprId body, Span span, std::string binding = {}) {
+        const auto start = cursor_;
+        const auto head = node();
+        const auto exit = node();
+        edge(cursor_, head);
+        cursor_ = head;
+        if (test.valid()) expr(test, Use::Read);
+        const auto* literal = test.valid() ? std::get_if<BoolExpr>(&ast_.exprs.get(test.index).kind) : nullptr;
+        if (!literal || !literal->value) edge(cursor_, exit);
+        if (literal && !literal->value) cursor_.reset();
+
+        loops_.push_back({head, exit, scopes_.size()});
+        enter_scope();
+        if (!binding.empty()) bind(binding, sema_.types.i64_type(), span);
+        expr(body, Use::Discard);
+        leave_scope(span);
+        loops_.pop_back();
+        edge(cursor_, head);
+        cursor_ = start ? std::optional<NodeId>{exit} : std::nullopt;
+    }
+
+    void stmt(StmtId id) {
+        const auto& node = ast_.stmts.get(id.index);
+        std::visit([&](const auto& s) {
+            using T = std::decay_t<decltype(s)>;
+            if constexpr (std::is_same_v<T, LetStmt>) {
+                expr(s.init, s.name == "_" ? Use::Discard : Use::Copy);
+                if (s.name != "_") bind(s.name, type(s.init), node.span, true, carries_view_closure(s.init));
+            } else if constexpr (std::is_same_v<T, AssignStmt>) {
+                const auto& target = ast_.exprs.get(s.target.index).kind;
+                const bool whole = std::holds_alternative<IdentExpr>(target) && s.op == TokenKind::Eq;
+                if (!whole) expr(s.target, Use::Read);
+                expr(s.value, whole ? Use::Copy : Use::Escape);
+                if (const auto binding = place(s.target); binding && whole) {
+                    event(Op::Drop, *binding, node.span);
+                    event(Op::Init, *binding, node.span);
+                    bindings_[*binding].captures_view |= carries_view_closure(s.value);
+                }
+            } else if constexpr (std::is_same_v<T, ReturnStmt>) {
+                expr(s.value, Use::Return);
+                exit_function(node.span);
+            } else if constexpr (std::is_same_v<T, DeferStmt>) {
+                Deferred item{s.expr, {}};
+                for (const auto& scope : scopes_) {
+                    for (const auto& [name, binding] : scope.names) item.captures[name] = binding;
+                }
+                scopes_.back().defers.push_back(std::move(item));
+            } else if constexpr (std::is_same_v<T, WhileStmt>) {
+                loop(s.cond, s.body, node.span);
+            } else if constexpr (std::is_same_v<T, ForStmt>) {
+                expr(s.iter, Use::Read);
+                loop({}, s.body, node.span, s.binding);
+            } else if constexpr (std::is_same_v<T, BreakStmt> || std::is_same_v<T, ContinueStmt>) {
+                jump_loop(std::is_same_v<T, BreakStmt>, node.span);
+            } else if constexpr (std::is_same_v<T, ExprStmt>) {
+                expr(s.expr, Use::Discard);
+            }
+        }, node.kind);
+    }
+
+    void expr(ExprId id, Use use) {
+        if (!id.valid()) return;
+        const auto& node = ast_.exprs.get(id.index);
+        const auto ty = type(id);
+        if (use == Use::Return && sema_.types.contains_view(ty)) {
+            error("E0712", node.span, "cannot return an `@view` value");
+        }
+        std::visit([&](const auto& e) {
+            using T = std::decay_t<decltype(e)>;
+            if constexpr (std::is_same_v<T, IdentExpr>) {
+                if (const auto binding = lookup(e.path.back())) {
+                    if (capture_base_ && *binding < *capture_base_) {
+                        captures_view_ |= bindings_[*binding].is_view || bindings_[*binding].captures_view;
+                    }
+                    use_place(*binding, use, ty, node.span);
+                } else if (use == Use::Discard) {
+                    discarded(ty, node.span);
+                }
+            } else if constexpr (std::is_same_v<T, FieldExpr>) {
+                if (const auto binding = place(id)) {
+                    if (capture_base_ && *binding < *capture_base_) captures_view_ |= bindings_[*binding].is_view;
+                    use_place(*binding, use, ty, node.span);
+                } else {
+                    expr(e.base, Use::Read);
+                    if (use == Use::Discard) discarded(ty, node.span);
+                }
+            } else if constexpr (std::is_same_v<T, IndexExpr>) {
+                expr(e.base, Use::Read);
+                expr(e.index, Use::Read);
+            } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+                if (e.op == TokenKind::KwMove) {
+                    expr(e.operand, Use::Move);
+                    if (use == Use::Discard) discarded(ty, node.span);
+                } else if (e.op == TokenKind::KwTry) {
+                    expr(e.operand, Use::Observe);
+                    const auto ok = cursor_;
+                    exit_function(node.span);
+                    cursor_ = ok;
+                    if (use == Use::Discard) discarded(ty, node.span);
+                } else {
+                    expr(e.operand, Use::Read);
+                }
+            } else if constexpr (std::is_same_v<T, NewExpr>) {
+                expr(e.manager, Use::Read);
+                expr(e.operand, Use::Escape);
+            } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+                if (e.op == TokenKind::KwOrelse) {
+                    expr(e.lhs, Use::Read);
+                    branch(e.rhs, {}, use);
+                    if (use == Use::Discard) discarded(ty, node.span);
+                } else {
+                    expr(e.lhs, Use::Read);
+                    expr(e.rhs, Use::Read);
+                }
+            } else if constexpr (std::is_same_v<T, CastExpr>) {
+                if (sema_.types.is_dyn_trait(ty) && sema_.types.contains_view(type(e.expr))) {
+                    error("E0712", node.span, "cannot erase an `@view` value as `dyn`");
+                }
+                expr(e.expr, use);
+            } else if constexpr (std::is_same_v<T, StructLitExpr>) {
+                expr(e.spread_base, Use::Copy);
+                const auto field_use = sema_.types.contains_view(ty) ? Use::Copy : Use::Escape;
+                for (const auto& field : e.fields) expr(field.value, field_use);
+                if (use == Use::Discard) discarded(ty, node.span);
+            } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
+                for (auto item : e.elems) expr(item, Use::Escape);
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                const auto& callee = ast_.exprs.get(e.callee.index).kind;
+                const auto target = sema_.call_target(id, fn_);
+                const auto* signature = sema_.symbols.lookup_fn(target);
+                size_t receiver = 0;
+                if (const auto* field = std::get_if<FieldExpr>(&callee)) {
+                    if (signature && !signature->param_names.empty() && signature->param_names.front() == "self") {
+                        receiver = 1;
+                        const bool moves_self = field->field == "destroy" ||
+                            (!signature->param_moves.empty() && signature->param_moves.front());
+                        expr(field->base, moves_self ? Use::Move : Use::Read);
+                    } else {
+                        expr(field->base, Use::Read);
+                    }
+                } else {
+                    expr(e.callee, Use::Read);
+                }
+                for (size_t i = 0; i < e.args.size(); ++i) {
+                    const bool move = signature && i + receiver < signature->param_moves.size() &&
+                        signature->param_moves[i + receiver];
+                    expr(e.args[i], move ? Use::Move : Use::Escape);
+                }
+                if (use == Use::Discard) discarded(ty, node.span);
+            } else if constexpr (std::is_same_v<T, BlockExpr>) {
+                enter_scope();
+                for (auto statement : e.stmts) stmt(statement);
+                expr(e.tail, use);
+                if (carries_view_closure(e.tail)) view_closures_.insert(id.index);
+                leave_scope(node.span);
+            } else if constexpr (std::is_same_v<T, IfExpr>) {
+                expr(e.cond, Use::Read);
+                branch(e.then_branch, e.else_branch, use);
+                if (carries_view_closure(e.then_branch) || carries_view_closure(e.else_branch)) view_closures_.insert(id.index);
+            } else if constexpr (std::is_same_v<T, IfLetExpr>) {
+                expr(e.scrutinee, Use::Observe);
+                const auto payload = payload_type(type(e.scrutinee), e.variant, 0);
+                branch(e.then_branch, e.else_branch, use, e.binding, payload);
+                if (carries_view_closure(e.then_branch) || carries_view_closure(e.else_branch)) view_closures_.insert(id.index);
+            } else if constexpr (std::is_same_v<T, CatchExpr>) {
+                expr(e.lhs, Use::Observe);
+                branch(e.handler, {}, use, e.err_binding, payload_type(type(e.lhs), "Err", 0));
+            } else if constexpr (std::is_same_v<T, MatchExpr>) {
+                expr(e.scrutinee, Use::Observe);
+                const auto start = cursor_;
+                const auto join = this->node();
+                auto guard_failure = std::optional<NodeId>{};
+                for (const auto& arm : e.arms) {
+                    const auto arm_entry = this->node();
+                    edge(start, arm_entry);
+                    edge(guard_failure, arm_entry);
+                    cursor_ = arm_entry;
+                    enter_scope();
+                    if (const auto* variant = std::get_if<VariantPat>(&arm.pat.kind)) {
+                        for (size_t i = 0; i < variant->bindings.size(); ++i) {
+                            bind(variant->bindings[i], payload_type(type(e.scrutinee), variant->variant, i), arm.span);
+                        }
+                    }
+                    expr(arm.guard, Use::Read);
+                    guard_failure = arm.guard.valid() ? cursor_ : std::nullopt;
+                    expr(arm.body, use);
+                    if (carries_view_closure(arm.body)) view_closures_.insert(id.index);
+                    leave_scope(arm.span);
+                    edge(cursor_, join);
+                }
+                cursor_ = start ? std::optional<NodeId>{join} : std::nullopt;
+            } else if constexpr (std::is_same_v<T, WithExpr>) {
+                for (const auto& binding : e.bindings) expr(binding.value, Use::Escape);
+                expr(e.body, use);
+                if (carries_view_closure(e.body)) view_closures_.insert(id.index);
+            } else if constexpr (std::is_same_v<T, ClosureExpr>) {
+                const auto start = cursor_;
+                const auto outer_capture = capture_base_;
+                const bool outer_view = captures_view_;
+                capture_base_ = bindings_.size();
+                captures_view_ = false;
+                cursor_.reset();
+                enter_scope();
+                for (const auto& name : e.params) bind(name, kInvalidType, node.span, false);
+                expr(e.body, Use::Read);
+                scopes_.pop_back();
+                cursor_ = start;
+                if (captures_view_) view_closures_.insert(id.index);
+                captures_view_ = outer_view || captures_view_;
+                capture_base_ = outer_capture;
+            }
+        }, node.kind);
+        if ((use == Use::Return || use == Use::Escape) && carries_view_closure(id)) {
+            error("E0712", node.span, "an escaping closure cannot capture an `@view` value");
+        }
+    }
+
+    State transition(const Node& node, State state, const Binding& binding) {
+        if (node.op == Op::Init) return State::Live;
+        if (state == State::Uninitialized) return state;
+        if (node.op == Op::Drop) {
+            if (state == State::Live && binding.owned) {
+                if (binding.kind == Obligation::Unique) {
+                    error("E0709", node.span, "live `@unique` resource `" + binding.name + "` would be lost");
+                } else if (binding.kind == Obligation::Result) {
+                    error("E0711", node.span, "unobserved Result `" + binding.name + "` would be lost");
+                }
+            }
+            return state;
+        }
+        if (state == State::Moved) {
+            error("E0208", node.span, "use of moved value `" + binding.name + "`");
+            return state;
+        }
+        if (node.op == Op::Move) {
+            if (binding.kind == Obligation::Unique && !binding.owned) {
+                error("E0713", node.span, "cannot move borrowed `@unique` value `" + binding.name + "`");
+            }
+            return State::Moved;
+        }
+        if (node.op == Op::Observe && binding.kind == Obligation::Result) return State::Handled;
+        if (node.op == Op::Copy && state == State::Live) {
+            if (binding.kind == Obligation::Unique) {
+                error("E0713", node.span, "implicit copy of `@unique` value `" + binding.name + "`; use `move`");
+            } else if (binding.kind == Obligation::Result) {
+                error("E0710", node.span, "implicit copy of unobserved Result `" + binding.name + "`");
+            }
+        }
+        return state;
+    }
+
+    void solve() {
+        std::unordered_set<BindingId> tracked;
+        for (const auto& node : graph_) {
+            if (node.op == Op::Move ||
+                (node.op == Op::Init && bindings_[node.binding].kind != Obligation::None)) tracked.insert(node.binding);
+        }
+        for (BindingId id = 0; id < bindings_.size(); ++id) {
+            if (!tracked.contains(id)) continue;
+            std::vector<uint8_t> visited(graph_.size());
+            std::vector<std::pair<NodeId, State>> pending{{0, State::Uninitialized}};
+            while (!pending.empty()) {
+                const auto [index, input] = pending.back();
+                pending.pop_back();
+                const auto bit = static_cast<uint8_t>(1u << static_cast<unsigned>(input));
+                if (visited[index] & bit) continue;
+                visited[index] |= bit;
+                const auto& node = graph_[index];
+                const auto output = node.op != Op::Nop && node.binding == id
+                    ? transition(node, input, bindings_[id]) : input;
+                for (auto next : node.next) pending.emplace_back(next, output);
+            }
+        }
+    }
+};
+
+void check_ownership(const AstContext& ast, DiagEngine& diag, const SemaResult& sema,
+                     const FnDecl& fn, const std::string& name) {
+    if (const auto* signature = sema.symbols.lookup_fn(name)) {
+        OwnershipFlow(ast, diag, sema, name).check(fn, *signature);
+    }
+}
+
+}  // namespace
+}  // namespace keel::sema

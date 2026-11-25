@@ -34,6 +34,7 @@ struct FnSymbol {
     bool may_suspend = false;
     bool is_extern = false;
     std::string extern_abi;
+    std::vector<bool> param_moves;
 };
 
 class SymbolTable {

@@ -124,11 +124,10 @@ private:
     std::string current_mono_fn_;
     std::string current_pkg_;
     std::unordered_map<std::string, SemTypeId> active_type_subst_;
-    std::unordered_set<std::string> moved_vars_;
-    uint64_t next_context_id_ = 1;
 
     // Generic templates, generic impls, trait impls, and caches
     std::unordered_map<std::string, const StructDecl*> generic_structs_;
+    std::unordered_map<std::string, std::string> struct_owners_;
     std::unordered_map<std::string, const FnDecl*> generic_fns_;
     std::unordered_map<std::string, std::vector<const ImplDecl*>> generic_impls_;
     std::unordered_map<std::string, std::unordered_map<std::string, const FnDecl*>> impl_methods_;
