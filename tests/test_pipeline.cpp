@@ -739,6 +739,14 @@ void test_ffi_extern_c_and_unsafe() {
     }
 }
 
+
+void test_keelc_test_runner() {
+    keel::driver::Options opts;
+    opts.command = keel::driver::Options::Command::Test;
+    opts.input_path = std::string(KEELC_EXAMPLE_DIR) + "/test_suite_demo.keel";
+    check(keel::driver::execute(opts) == 0, "keelc test discovers, compiles, and runs test blocks");
+}
+
 int main() {
     test_issue3_scalars_and_canonical_error_unions();
     test_issue4_visibility_and_bmeta();
@@ -760,6 +768,7 @@ int main() {
     test_m1_m2_closure_e2e();
     test_dyn_trait_vtable_dispatch();
     test_ffi_extern_c_and_unsafe();
+    test_keelc_test_runner();
     if (g_failed == 0) {
         std::cout << "All keelc static LLVM 23 + embedded LLD pipeline tests passed!\n";
         return 0;

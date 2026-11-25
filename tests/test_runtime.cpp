@@ -1,3 +1,4 @@
+#include "keel/runtime/rt_test.h"
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_types.h"
@@ -205,6 +206,35 @@ static void test_rt_atomic_mutex_rwlock() {
     keel_rwlock_write_unlock(&rw);
 }
 
+
+static int g_timer_fired_count = 0;
+static void on_manual_timer(void* ctx) { (void)ctx; g_timer_fired_count++; }
+static bool dummy_fuzz_target(const uint8_t* data, size_t len, keel_test_domain_t* td) {
+    (void)data; (void)td;
+    return len > 0;
+}
+
+static void test_rt_manual_clock_test_domain_fuzz_bench() {
+    keel_test_domain_t td;
+    keel_test_domain_init(&td, 1337);
+    g_timer_fired_count = 0;
+    check(keel_manual_clock_schedule(&td.clock, 500, on_manual_timer, nullptr), "schedule timer");
+    check(keel_manual_clock_advance(&td.clock, 400) == 0 && g_timer_fired_count == 0, "timer not fired early");
+    check(keel_manual_clock_advance(&td.clock, 100) == 1 && g_timer_fired_count == 1, "timer fires at 500ns");
+
+    char err[128];
+    check(keel_test_domain_audit(&td, err, sizeof(err)), "clean TestDomain passes audit");
+    td.live_objects = 1;
+    check(!keel_test_domain_audit(&td, err, sizeof(err)), "leaked object fails TestDomain audit");
+
+    int64_t samples[10] = {50, 10, 90, 20, 80, 30, 70, 40, 60, 100};
+    auto bstats = keel_bench_compute_percentiles(samples, 10);
+    check(bstats.p50_ns == 60 && bstats.p99_ns == 100 && keel_black_box_i64(42) == 42, "bench percentiles + black_box");
+
+    uint64_t fail_iter = 0;
+    check(keel_fuzz_run(99, 32, dummy_fuzz_target, &fail_iter), "fuzz runner passes 32 clean iterations");
+}
+
 int main() {
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();
@@ -213,6 +243,7 @@ int main() {
 
     test_rt_map_set_fixed_vec();
     test_rt_atomic_mutex_rwlock();
+    test_rt_manual_clock_test_domain_fuzz_bench();
     if (g_failed == 0) {
         std::cout << "All keel runtime tests passed!\n";
         return 0;

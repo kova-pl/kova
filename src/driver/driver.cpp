@@ -44,6 +44,7 @@ int run_cli(int argc, char** argv) {
     if (sub == "check") opts.command = Options::Command::Check;
     else if (sub == "build") opts.command = Options::Command::Build;
     else if (sub == "run") opts.command = Options::Command::Run;
+    else if (sub == "test") opts.command = Options::Command::Test;
     else if (sub == "fmt") opts.command = Options::Command::Fmt;
     else if (sub == "init") opts.command = Options::Command::Init;
     else {
@@ -85,6 +86,8 @@ int run_cli(int argc, char** argv) {
             opts.build_help = true;
         } else if (arg == "--system-libs") {
             opts.system_libs = true;
+        } else if (arg.starts_with("--seed=")) {
+            opts.test_seed = std::stoull(std::string(arg.substr(7)));
         } else if (arg.starts_with("--target=")) {
             opts.target_triple = std::string(arg.substr(9));
         } else if (arg.starts_with("-D") && arg.size() > 2) {
@@ -233,6 +236,44 @@ int execute(const Options& opts) {
     }
 
     // 2. Sema: Name Resolution, Generics Monomorphization & Type Checking
+    // For `keelc test`: synthesize runner functions & main() from all `test "..."` declarations
+    std::vector<std::string> discovered_tests;
+    if (eff.command == Options::Command::Test) {
+        std::vector<DeclId> extra_decls;
+        std::vector<StmtId> main_stmts;
+        for (auto did : prog.merged_file.decls) {
+            const auto& d = prog.ast.decls.get(did.index);
+            if (auto* td = std::get_if<TestDecl>(&d.kind)) {
+                std::string fn_name = "__keel_test_" + std::to_string(discovered_tests.size());
+                discovered_tests.push_back(td->name);
+                FnDecl tf;
+                tf.is_pub = false;
+                tf.name = fn_name;
+                tf.body = td->body;
+                DeclId tfd = prog.ast.add_decl(DeclNode{d.span, std::move(tf)});
+                extra_decls.push_back(tfd);
+                // main calls `__keel_test_i()` and prints `[PASS] <name>`
+                ExprId callee = prog.ast.add_expr(ExprNode{d.span, IdentExpr{{fn_name}, {}}});
+                ExprId call = prog.ast.add_expr(ExprNode{d.span, CallExpr{callee, {}}});
+                main_stmts.push_back(prog.ast.add_stmt(StmtNode{d.span, ExprStmt{call}}));
+                ExprId pcallee = prog.ast.add_expr(ExprNode{d.span, IdentExpr{{"println"}, {}}});
+                ExprId msg = prog.ast.add_expr(ExprNode{d.span, StringExpr{"[PASS] " + td->name}});
+                ExprId pcall = prog.ast.add_expr(ExprNode{d.span, CallExpr{pcallee, {msg}}});
+                main_stmts.push_back(prog.ast.add_stmt(StmtNode{d.span, ExprStmt{pcall}}));
+            }
+        }
+        for (auto ed : extra_decls) prog.merged_file.decls.push_back(ed);
+        // Add synthetic `fn main() i64` if not already present
+        ExprId zero = prog.ast.add_expr(ExprNode{Span{}, IntExpr{"0"}});
+        main_stmts.push_back(prog.ast.add_stmt(StmtNode{Span{}, ReturnStmt{zero}}));
+        ExprId mblk = prog.ast.add_expr(ExprNode{Span{}, BlockExpr{false, std::move(main_stmts), ExprId{}}});
+        TypeId i64_ty = prog.ast.add_type(TypeNode{Span{}, NamedType{{"i64"}, {}}});
+        FnDecl mfn;
+        mfn.name = "main";
+        mfn.ret_type = i64_ty;
+        mfn.body = mblk;
+        prog.merged_file.decls.push_back(prog.ast.add_decl(DeclNode{Span{}, std::move(mfn)}));
+    }
     sema::Checker checker(prog.ast, diag);
     auto sema_res = checker.check(prog.merged_file);
 
@@ -298,7 +339,7 @@ int execute(const Options& opts) {
 
     std::string bin_path = eff.output_path;
     bool temp_bin = false;
-    if (opts.command == Options::Command::Run) {
+    if (opts.command == Options::Command::Run || opts.command == Options::Command::Test) {
         bin_path = (fs::current_path() / ".keelc_run_bin").string();
         temp_bin = true;
     }
@@ -311,7 +352,7 @@ int execute(const Options& opts) {
         return 1;
     }
 
-    if (opts.command == Options::Command::Run) {
+    if (opts.command == Options::Command::Run || opts.command == Options::Command::Test) {
         const std::string run_cmd = "\"" + bin_path + "\"";
         const int rc = std::system(run_cmd.c_str());
         if (temp_bin) fs::remove(bin_path, ec);

@@ -7,7 +7,7 @@
 namespace keel::driver {
 
 struct Options {
-    enum class Command { Check, Build, Run, Fmt, Init };
+    enum class Command { Check, Build, Run, Test, Fmt, Init };
     Command command = Command::Check;
     std::string input_path;
     std::string output_path = "a.out";
@@ -25,6 +25,7 @@ struct Options {
     std::string target_triple = "x86_64-linux-gnu";
     bool system_libs = false;
     bool build_help = false;
+    uint64_t test_seed = 42;
     std::vector<std::pair<std::string, std::string>> define_opts;
 };
 

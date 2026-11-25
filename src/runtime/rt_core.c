@@ -81,3 +81,113 @@ keel_trap_action_t keel_rt_evaluate_trap(const char* kind, const char* msg) {
     }
     return KEEL_TRAP_ISOLATE_TASK;
 }
+
+#include "keel/runtime/rt_test.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+void keel_manual_clock_init(keel_manual_clock_t* clk, int64_t start_ns) {
+    memset(clk, 0, sizeof(*clk));
+    clk->now_ns = start_ns;
+}
+
+int64_t keel_manual_clock_now(const keel_manual_clock_t* clk) {
+    return clk ? clk->now_ns : 0;
+}
+
+bool keel_manual_clock_schedule(keel_manual_clock_t* clk, int64_t delay_ns, void (*cb)(void*), void* ctx) {
+    if (!clk || clk->timer_count >= 64) return false;
+    clk->timers[clk->timer_count].fire_at_ns = clk->now_ns + delay_ns;
+    clk->timers[clk->timer_count].cb = cb;
+    clk->timers[clk->timer_count].ctx = ctx;
+    clk->timers[clk->timer_count].fired = false;
+    clk->timer_count++;
+    return true;
+}
+
+size_t keel_manual_clock_advance(keel_manual_clock_t* clk, int64_t delta_ns) {
+    if (!clk || delta_ns < 0) return 0;
+    clk->now_ns += delta_ns;
+    size_t fired = 0;
+    for (size_t i = 0; i < clk->timer_count; ++i) {
+        if (!clk->timers[i].fired && clk->timers[i].fire_at_ns <= clk->now_ns) {
+            clk->timers[i].fired = true;
+            if (clk->timers[i].cb) clk->timers[i].cb(clk->timers[i].ctx);
+            fired++;
+        }
+    }
+    return fired;
+}
+
+void keel_test_domain_init(keel_test_domain_t* td, uint64_t seed) {
+    memset(td, 0, sizeof(*td));
+    td->seed = seed;
+    td->rng_state = seed ? seed : 0x9e3779b97f4a7c15ULL;
+    keel_manual_clock_init(&td->clock, 0);
+}
+
+uint64_t keel_test_domain_rng_next(keel_test_domain_t* td) {
+    uint64_t x = td->rng_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    td->rng_state = x;
+    return x * 0x2545f4914f6cdd1dULL;
+}
+
+bool keel_test_domain_audit(const keel_test_domain_t* td, char* err_buf, size_t err_cap) {
+    if (!td) return true;
+    if (td->live_objects != 0 || td->open_handles != 0 || td->active_tasks != 0) {
+        if (err_buf && err_cap > 0) {
+            snprintf(err_buf, err_cap,
+                     "TestDomain resource leak: live_objects=%lld open_handles=%lld active_tasks=%lld",
+                     (long long)td->live_objects, (long long)td->open_handles, (long long)td->active_tasks);
+        }
+        return false;
+    }
+    return true;
+}
+
+int64_t keel_black_box_i64(int64_t v) {
+    volatile int64_t sink = v;
+    return sink;
+}
+
+static int cmp_i64_asc(const void* a, const void* b) {
+    int64_t va = *(const int64_t*)a;
+    int64_t vb = *(const int64_t*)b;
+    return (va > vb) - (va < vb);
+}
+
+keel_bench_stats_t keel_bench_compute_percentiles(int64_t* samples_ns, size_t count) {
+    keel_bench_stats_t st = {count, 0, 0, 0};
+    if (!samples_ns || count == 0) return st;
+    qsort(samples_ns, count, sizeof(int64_t), cmp_i64_asc);
+    st.p50_ns = samples_ns[(count * 50) / 100];
+    st.p99_ns = samples_ns[(count * 99) / 100];
+    st.p999_ns = samples_ns[(count * 999) / 1000];
+    return st;
+}
+
+bool keel_fuzz_run(uint64_t seed, size_t iterations, keel_fuzz_target_fn fn, uint64_t* failing_iter) {
+    uint64_t state = seed ? seed : 0xdeadbeefcafeULL;
+    for (size_t i = 0; i < iterations; ++i) {
+        keel_test_domain_t td;
+        keel_test_domain_init(&td, seed ^ (uint64_t)i);
+        uint8_t buf[32];
+        size_t len = (size_t)(keel_test_domain_rng_next(&td) % sizeof(buf)) + 1;
+        for (size_t j = 0; j < len; ++j) {
+            state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+            buf[j] = (uint8_t)(state & 0xFF);
+        }
+        if (!fn(buf, len, &td)) {
+            if (failing_iter) *failing_iter = (uint64_t)i;
+            return false;
+        }
+        if (!keel_test_domain_audit(&td, NULL, 0)) {
+            if (failing_iter) *failing_iter = (uint64_t)i;
+            return false;
+        }
+    }
+    return true;
+}
