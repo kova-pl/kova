@@ -64,6 +64,16 @@ fn parse_primary(st: CompilerState) -> String {
         let _rp: bool = expect_kind(st, 41, "`)`")
         return inner
     }
+    if k == 46 {
+        advance(st)
+        let pos: i64 = cur_pos(st)
+        let mut ty: i64 = -1
+        if peek_kind(st) == 1 {
+            ty = infer_dot_enum(st, pos, read_state_cell(st.expected_expr_ty), peek_text(st))
+            check_named_type_access(st, pos, ty)
+        }
+        return parse_enum_literal(st, ty)
+    }
     if k == 1 {
         let pos: i64 = cur_pos(st)
         let name: String = peek_text(st)
@@ -216,14 +226,7 @@ fn coerce_operand(st: CompilerState, list: i64, index: i64, pos: i64, expected: 
     let site: String = "argument " ++ i64_text(index + 1) ++ " of `" ++ name ++ "`"
     let original: String = svec_get(values, index)
     let resolved: String = resolve_numeric(st, original, expected)
-    let mut value: String = coerce_value(st, pos, expected, resolved, site)
-    let actual: i64 = get_last_ty(st)
-    if actual != expected && assignable(st, expected, actual) {
-        // KIR call operands require exact types. The typed block coerces its
-        // tail at the argument's evaluation point, including Result widening.
-        value = "(with_expr " ++ ty_to_kir(st, expected) ++ " none " ++ kir_block("", value) ++ ")"
-        set_last_ty(st, expected)
-    }
+    let value: String = coerce_value(st, pos, expected, resolved, site)
     if !str_eq(value, original) {
         svec_set(values, index, value)
         ivec_set(types, index, get_last_ty(st))
@@ -264,6 +267,13 @@ fn parse_enum_literal(st: CompilerState, ty: i64) -> String {
     let variant: String = peek_text(st)
     set_last_ty(st, -1)
     if !expect_kind(st, 1, "a variant name after `.`") {
+        return "(int 0)"
+    }
+    if ty < 0 {
+        if consume_kind(st, 40) {
+            let _args: String = parse_arguments(st, pos, variant, 0, operand_list())
+        }
+        set_last_ty(st, -1)
         return "(int 0)"
     }
     let name: String = aggregate_name(st, ty)
@@ -439,6 +449,9 @@ fn parse_cast(st: CompilerState, value: String) -> String {
     set_last_ty(st, target)
     if source < 0 || target < 0 {
         return value
+    }
+    if source != target && (can_widen_result(st, target, source) || (aggregate_kind(st, target) == 6 && can_widen_error(st, target, source))) {
+        return "(with_expr " ++ ty_to_kir(st, target) ++ " none " ++ kir_block("", value) ++ ")"
     }
     let integral: bool = is_integer_type(source) || source == 16 || source == 2
     if source != target && !(is_numeric_type(target) && (integral || is_float_type(source))) && !(target == 16 && integral) {
@@ -811,7 +824,7 @@ fn parse_unary(st: CompilerState) -> String {
         } else {
             let target: i64 = type_component(st, ret, 1)
             let err: i64 = type_component(st, ty, 1)
-            if !assignable(st, target, err) {
+            if !can_widen_error(st, target, err) {
                 let _ok: bool = require_type(st, pos, target, err, "`try` propagation")
             }
             set_last_ty(st, type_component(st, ty, 0))
@@ -1616,13 +1629,13 @@ fn uses_branch_value(st: CompilerState) -> bool {
     return binary_precedence(kind) > 0 && token_line(st, pos) == token_line(st, pos - 1)
 }
 
-fn infer_pattern_enum(st: CompilerState, pos: i64, scrutinee_ty: i64, variant: String) -> i64 {
-    let kind: i64 = aggregate_kind(st, scrutinee_ty)
+fn infer_dot_enum(st: CompilerState, pos: i64, expected: i64, variant: String) -> i64 {
+    let kind: i64 = aggregate_kind(st, expected)
     if kind == 3 {
-        return scrutinee_ty
+        return expected
     }
     if kind == 6 {
-        let members: i64 = member_types(st, scrutinee_ty)
+        let members: i64 = member_types(st, expected)
         let mut found: i64 = -1
         let mut i: i64 = 0
         while i < ivec_len(members) {
@@ -1641,9 +1654,7 @@ fn infer_pattern_enum(st: CompilerState, pos: i64, scrutinee_ty: i64, variant: S
         }
         return found
     }
-    if scrutinee_ty >= 0 {
-        report_error_at(st, pos, "E0202", "cannot match `." ++ variant ++ "` against " ++ type_name(st, scrutinee_ty))
-    }
+    report_error_at(st, pos, "E0202", "variant `." ++ variant ++ "` requires an expected enum or error union type")
     return -1
 }
 
@@ -1679,7 +1690,7 @@ fn match_variant_pattern(st: CompilerState, scrutinee_ty: i64, keys: i64) -> Str
         return ""
     }
     if inferred {
-        ty = infer_pattern_enum(st, variant_pos, scrutinee_ty, variant)
+        ty = infer_dot_enum(st, variant_pos, scrutinee_ty, variant)
         if ty < 0 {
             return ""
         }

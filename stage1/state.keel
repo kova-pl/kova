@@ -723,39 +723,51 @@ fn error_member_index(st: CompilerState, union_ty: i64, member: i64) -> i64 {
     if aggregate_kind(st, union_ty) != 6 {
         return -1
     }
+    // The reader assigns enum IDs in declaration order and uses those IDs
+    // for runtime tags, independently of the canonical order in KIR types.
     let types: i64 = member_types(st, union_ty)
+    let mut tag: i64 = 0
+    let mut present: bool = false
     let mut i: i64 = 0
     while i < ivec_len(types) {
-        if ivec_get(types, i) == member {
-            return i
+        let candidate: i64 = ivec_get(types, i)
+        if candidate == member {
+            present = true
+        } else if candidate < member {
+            tag += 1
         }
         i += 1
     }
+    if present { return tag }
     return -1
 }
 
 fn assignable(st: CompilerState, expected: i64, actual: i64) -> bool {
-    if expected == actual || error_member_index(st, expected, actual) >= 0 {
+    return expected == actual || error_member_index(st, expected, actual) >= 0
+}
+
+fn can_widen_error(st: CompilerState, expected: i64, actual: i64) -> bool {
+    if assignable(st, expected, actual) {
         return true
     }
-    let dst: i64 = aggregate_kind(st, expected)
-    let src: i64 = aggregate_kind(st, actual)
-    if dst == 5 && src == 5 {
-        return assignable(st, type_component(st, expected, 0), type_component(st, actual, 0)) &&
-            assignable(st, type_component(st, expected, 1), type_component(st, actual, 1))
+    if aggregate_kind(st, expected) != 6 || aggregate_kind(st, actual) != 6 {
+        return false
     }
-    if dst == 6 && src == 6 {
-        let members: i64 = member_types(st, actual)
-        let mut i: i64 = 0
-        while i < ivec_len(members) {
-            if error_member_index(st, expected, ivec_get(members, i)) < 0 {
-                return false
-            }
-            i += 1
+    let members: i64 = member_types(st, actual)
+    let mut i: i64 = 0
+    while i < ivec_len(members) {
+        if error_member_index(st, expected, ivec_get(members, i)) < 0 {
+            return false
         }
-        return true
+        i += 1
     }
-    return false
+    return true
+}
+
+fn can_widen_result(st: CompilerState, expected: i64, actual: i64) -> bool {
+    return aggregate_kind(st, expected) == 5 && aggregate_kind(st, actual) == 5 &&
+        type_component(st, expected, 0) == type_component(st, actual, 0) &&
+        can_widen_error(st, type_component(st, expected, 1), type_component(st, actual, 1))
 }
 
 fn coerce_value(st: CompilerState, pos: i64, expected: i64, value: String, site: String) -> String {
