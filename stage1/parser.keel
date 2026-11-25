@@ -10,6 +10,7 @@ import scalar_literals
 import value_equality
 import move_flow
 import patterns
+import templates
 
 // ── Expression Parser (Pratt / Precedence Climbing -> KIR S-expr) ─────────────
 
@@ -18,6 +19,7 @@ fn parse_primary(st: CompilerState) -> String {
     if branch_hint_start(st) {
         return parse_branch_hint(st)
     }
+    if k == 24 { return parse_template(st) }
     if k == 2 || k == 4 {
         let pos: i64 = cur_pos(st)
         advance(st)
@@ -111,8 +113,9 @@ fn parse_primary(st: CompilerState) -> String {
             set_last_ty(st, ty)
             return "(int 0)"
         }
+        let var_id: i64 = lookup_var(st, name)
         let mut type_args: i64 = 0
-        if peek_kind(st) == 91 {
+        if peek_kind(st) == 91 && var_id < 0 {
             type_args = parse_type_arguments(st)
         }
         if consume_kind(st, 40) {
@@ -121,7 +124,6 @@ fn parse_primary(st: CompilerState) -> String {
             }
             return parse_call(st, pos, name, type_args)
         }
-        let var_id: i64 = lookup_var(st, name)
         let mut ty: i64 = lookup_aggregate(st, name)
         let alias: i64 = lookup_type_alias(st, name)
         if alias != 0 && var_id < 0 && (peek_kind(st) == 46 || peek_kind(st) == 123) {
@@ -182,7 +184,11 @@ fn parse_primary(st: CompilerState) -> String {
         set_last_ty(st, var_type(st, var_id))
         return "(var " ++ var_kir_name(st, var_id) ++ ")"
     }
-    report_error_at(st, cur_pos(st), "E0101", "expected an expression")
+    if read_state_cell(st.template_depth) > 0 {
+        report_error_at(st, cur_pos(st), "E0831", "malformed interpolation hole")
+    } else {
+        report_error_at(st, cur_pos(st), "E0101", "expected an expression")
+    }
     advance(st)
     set_last_ty(st, -1)
     return "(int 0)"
@@ -478,6 +484,29 @@ fn parse_postfix_tail(st: CompilerState, initial: String) -> String {
             value = parse_indirect_call(st, pos, get_last_ty(st), value)
             continue
         }
+        if peek_kind(st) == 91 {
+            let pos: i64 = cur_pos(st)
+            let base_ty: i64 = get_last_ty(st)
+            advance(st)
+            let pair: i64 = operand_list()
+            add_operand(pair, value, "", base_ty)
+            parse_typed_operand(st, pair, 0)
+            let _close: bool = expect_kind(st, 93, "`]` after slice index")
+            let types: i64 = ivec_get(pair, 2)
+            let _index: bool = require_type(st, pos, 0, ivec_get(types, 1), "slice index")
+            let args: String = emit_arguments(st, pair)
+            if aggregate_kind(st, base_ty) != 18 && base_ty != 1 {
+                report_error_at(st, pos, "E0202", "indexing requires a slice or String")
+                set_last_ty(st, -1)
+                value = "(void)"
+            } else {
+                let mut element: i64 = 9
+                if base_ty != 1 { element = type_component(st, base_ty, 0) }
+                set_last_ty(st, element)
+                value = slice_expression(st, base_ty, "SLICE_BYTE", args)
+            }
+            continue
+        }
         if consume_kw(st, "as") {
             value = parse_cast(st, resolve_numeric(st, value, -1))
             continue
@@ -496,7 +525,7 @@ fn parse_postfix_tail(st: CompilerState, initial: String) -> String {
             value = parse_integer_operation(st, pos, op, operands)
         } else {
             value = resolve_numeric(st, value, -1)
-            if peek_kind_at(st, 1) == 40 || peek_kind_at(st, 1) == 91 {
+            if peek_kind_at(st, 1) == 40 || (peek_kind_at(st, 1) == 91 && lookup_member(st, pointee_type(st, get_last_ty(st)), peek_text(st)) < 0) {
                 value = parse_method_call(st, get_last_ty(st), value, true)
             } else {
                 value = parse_field(st, value)
@@ -4312,5 +4341,72 @@ fn parse_branch_hint(st: CompilerState) -> String {
     let condition: String = parse_expected(st, 2)
     let _bool: bool = require_type(st, pos, 2, get_last_ty(st), "branch hint")
     let _close: bool = expect_kind(st, 41, "`)` after branch hint")
-    return "(call __keel_" ++ name ++ " " ++ condition ++ ")"
+    return "(" ++ name ++ " " ++ condition ++ ")"
+}
+
+fn parse_template(st: CompilerState) -> String {
+    let pos: i64 = cur_pos(st)
+    let tag: String = peek_text(st)
+    let lazy: bool = str_eq(tag, "log")
+    advance(st)
+    let flags: i64 = read_state_cell(st.current_fn_flags)
+    if has_decl_flag(flags, 64) || (lazy && has_decl_flag(flags, 32)) {
+        report_error_at(st, pos, "E0834", "template violates the enclosing function effects")
+    }
+    let parts: i64 = svec_new()
+    let specs: i64 = svec_new()
+    let operands: i64 = operand_list()
+    while peek_kind(st) == 25 {
+        let _part: i64 = svec_push(parts, template_text(peek_text(st)))
+        advance(st)
+        if !consume_kind(st, 26) { break }
+        let hole: i64 = cur_pos(st)
+        let depth: i64 = read_state_cell(st.template_depth)
+        let previous_inline: i64 = read_state_cell(st.inline_mode)
+        write_state_cell(st.template_depth, depth + 1)
+        if lazy {
+            let skipped: i64 = flow_split(st, "")
+            write_state_cell(st.inline_mode, 1)
+            parse_operand(st, operands)
+            flow_join(st, skipped)
+            write_state_cell(st.inline_mode, previous_inline)
+        } else {
+            parse_operand(st, operands)
+        }
+        write_state_cell(st.template_depth, depth)
+        let ty: i64 = get_last_ty(st)
+        if peek_kind(st) != 27 {
+            report_error_at(st, hole, "E0831", "malformed interpolation hole")
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        let spec: String = peek_text(st)
+        if ty >= 0 && (!template_accepts(ty, spec) || (str_eq(tag, "sql") && !str_eq(spec, ""))) {
+            report_error_at(st, hole, "E0833", "invalid template parameter or format for " ++ type_name(st, ty))
+        }
+        let _spec: i64 = svec_push(specs, spec)
+        advance(st)
+    }
+    if !consume_kind(st, 28) {
+        report_error_at(st, pos, "E0830", "unterminated template")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    if lazy {
+        let values: i64 = ivec_get(operands, 0)
+        let preludes: i64 = ivec_get(operands, 1)
+        let types: i64 = ivec_get(operands, 2)
+        let mut i: i64 = 0
+        while i < svec_len(values) {
+            let statements: String = svec_get(preludes, i)
+            if !str_eq(statements, "") {
+                let block: String = kir_block(statements, svec_get(values, i))
+                svec_set(values, i, "(with_expr " ++ ty_to_kir(st, ivec_get(types, i)) ++ " none " ++ block ++ ")")
+            }
+            i += 1
+        }
+    } else {
+        emit_operand_preludes(st, operands, -1)
+    }
+    return lower_template(st, pos, tag, parts, specs, operands)
 }
