@@ -152,7 +152,7 @@ fn parse_enum_literal(st: i64, ty: i64) -> String {
     let target: String = name ++ "." ++ variant
     let mut arguments: String = ""
     if consume_kind(st, 40) {
-        arguments = parse_arguments(st, pos, target, params)
+        arguments = parse_arguments(st, pos, target, params, operand_list())
     } else if ivec_len(params) != 0 {
         report_error_at(st, pos, "E0202", "variant `" ++ target ++ "` requires " ++ i64_text(ivec_len(params)) ++ " payload argument(s)")
     }
@@ -253,13 +253,50 @@ fn parse_postfix(st: i64) -> String {
 fn parse_postfix_tail(st: i64, initial: String) -> String {
     let mut value: String = initial
     while consume_kind(st, 46) {
-        value = parse_field(st, value)
+        if peek_kind_at(st, 1) == 40 && is_integer_operation(peek_text(st)) {
+            let pos: i64 = cur_pos(st)
+            let op: String = peek_text(st)
+            let receiver_ty: i64 = get_last_ty(st)
+            advance(st)
+            advance(st)
+            let _ok: bool = require_type(st, pos, 0, receiver_ty, "receiver of `" ++ op ++ "`")
+            let operands: i64 = operand_list()
+            add_operand(operands, value, "", receiver_ty)
+            value = parse_integer_operation(st, pos, op, operands, 1)
+        } else {
+            value = parse_field(st, value)
+        }
     }
     return value
 }
 
+fn is_integer_operation(name: String) -> bool {
+    return str_eq(name, "wrapping_add") || str_eq(name, "wrapping_sub") || str_eq(name, "wrapping_mul") ||
+        str_eq(name, "checked_add") || str_eq(name, "checked_sub") || str_eq(name, "checked_mul") ||
+        str_eq(name, "saturating_add") || str_eq(name, "saturating_sub") || str_eq(name, "saturating_mul")
+}
+
+fn parse_integer_operation(st: i64, pos: i64, name: String, operands: i64, arity: i64) -> String {
+    let params: i64 = ivec_new()
+    let _first: i64 = ivec_push(params, 0)
+    if arity == 2 {
+        let _second: i64 = ivec_push(params, 0)
+    }
+    let args: String = parse_arguments(st, pos, name, params, operands)
+    let mut ty: i64 = 0
+    if str_starts_with(name, "checked_") {
+        ty = 5
+    }
+    set_last_ty(st, ty)
+    return "(intop " ++ name ++ args ++ ")"
+}
+
 fn parse_call(st: i64, pos: i64, name: String) -> String {
     let id: i64 = lookup_fn(st, name)
+    let operands: i64 = operand_list()
+    if id < 0 && is_integer_operation(name) {
+        return parse_integer_operation(st, pos, name, operands, 2)
+    }
     let mut params: i64 = 0
     let mut ret_ty: i64 = -1
     if id < 0 {
@@ -268,14 +305,13 @@ fn parse_call(st: i64, pos: i64, name: String) -> String {
         params = fn_param_types(st, id)
         ret_ty = fn_ret(st, id)
     }
-    let args: String = parse_arguments(st, pos, name, params)
+    let args: String = parse_arguments(st, pos, name, params, operands)
     set_last_ty(st, ret_ty)
     return "(call " ++ name ++ args ++ ")"
 }
 
-fn parse_arguments(st: i64, pos: i64, name: String, params: i64) -> String {
+fn parse_arguments(st: i64, pos: i64, name: String, params: i64, operands: i64) -> String {
     let arity: i64 = ivec_len(params)
-    let operands: i64 = operand_list()
     let mut argc: i64 = 0
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
         let arg_pos: i64 = cur_pos(st)
@@ -296,7 +332,7 @@ fn parse_arguments(st: i64, pos: i64, name: String, params: i64) -> String {
     let exprs: i64 = ivec_get(operands, 0)
     let b: i64 = buf_new()
     let mut i: i64 = 0
-    while i < argc {
+    while i < svec_len(exprs) {
         buf_push_str(b, " " ++ svec_get(exprs, i))
         i += 1
     }
@@ -362,13 +398,18 @@ fn parse_unary(st: i64) -> String {
     return parse_postfix(st)
 }
 
+fn is_ordering(kind: i64) -> bool {
+    return kind == 60 || kind == 62 || kind == 13 || kind == 14
+}
+
 fn binary_precedence(kind: i64) -> i64 {
-    if kind == 16 { return 1 }
-    if kind == 15 { return 2 }
-    if kind == 11 || kind == 12 { return 3 }
-    if kind == 60 || kind == 62 || kind == 13 || kind == 14 { return 4 }
-    if kind == 43 || kind == 45 || kind == 17 { return 5 }
-    if kind == 42 || kind == 47 || kind == 37 { return 6 }
+    if kind == 22 { return 1 }
+    if kind == 16 { return 2 }
+    if kind == 15 { return 3 }
+    if kind == 11 || kind == 12 { return 4 }
+    if is_ordering(kind) { return 5 }
+    if kind == 43 || kind == 45 || kind == 17 { return 6 }
+    if kind == 42 || kind == 47 || kind == 37 { return 7 }
     return 0
 }
 
@@ -389,7 +430,7 @@ fn binary_result_type(st: i64, pos: i64, kind: i64, left: i64, right: i64) -> i6
     }
     let mut expected: i64 = 0
     let mut result: i64 = 0
-    if left == 4 && (kind == 43 || kind == 45 || kind == 42 || kind == 47 || kind == 18 || kind == 19 || binary_precedence(kind) == 4) {
+    if left == 4 && (kind == 43 || kind == 45 || kind == 42 || kind == 47 || kind == 18 || kind == 19 || is_ordering(kind)) {
         expected = 4
         result = 4
     }
@@ -399,7 +440,7 @@ fn binary_result_type(st: i64, pos: i64, kind: i64, left: i64, right: i64) -> i6
     } else if kind == 15 || kind == 16 {
         expected = 2
         result = 2
-    } else if binary_precedence(kind) == 4 {
+    } else if is_ordering(kind) {
         result = 2
     }
     if left != expected || right != expected {
@@ -428,15 +469,40 @@ fn parse_binary_tail(st: i64, min_prec: i64, initial: String) -> String {
         let previous: i64 = begin_capture(st)
         let rhs: String = parse_binary(st, prec + 1)
         let prelude: String = end_capture(st, previous)
-        if !str_eq(prelude, "") {
-            lhs = temporary_value(st, left_ty, lhs)
-            emit_statements(st, prelude)
+        let right_ty: i64 = get_last_ty(st)
+        if kind == 22 {
+            let _left: bool = require_type(st, pos, 5, left_ty, "left operand of `orelse`")
+            let _right: bool = require_type(st, pos, 0, right_ty, "`orelse` fallback")
+            lhs = lower_integer_fallback(st, lhs, rhs, prelude)
+            left_ty = 0
+        } else {
+            if !str_eq(prelude, "") {
+                lhs = temporary_value(st, left_ty, lhs)
+                emit_statements(st, prelude)
+            }
+            left_ty = binary_result_type(st, pos, kind, left_ty, right_ty)
+            lhs = "(bin " ++ op ++ " " ++ lhs ++ " " ++ rhs ++ ")"
         }
-        left_ty = binary_result_type(st, pos, kind, left_ty, get_last_ty(st))
-        lhs = "(bin " ++ op ++ " " ++ lhs ++ " " ++ rhs ++ ")"
     }
     set_last_ty(st, left_ty)
     return lhs
+}
+
+fn lower_integer_fallback(st: i64, lhs: String, fallback: String, prelude: String) -> String {
+    if str_eq(prelude, "") {
+        return "(orelse " ++ lhs ++ " " ++ fallback ++ ")"
+    }
+    let result: String = new_temporary(st)
+    let payload: String = new_temporary(st)
+    emit_line(st, "LET " ++ result ++ " i64 (int 0)")
+    emit_line(st, "MATCH " ++ lhs)
+    emit_line(st, "ARM some:" ++ payload ++ ":i64")
+    emit_line(st, "SET " ++ result ++ " (var " ++ payload ++ ")")
+    emit_line(st, "DEFAULT")
+    emit_statements(st, prelude)
+    emit_line(st, "SET " ++ result ++ " " ++ fallback)
+    emit_line(st, "ENDMATCH")
+    return "(var " ++ result ++ ")"
 }
 
 fn parse_expr(st: i64) -> String {
