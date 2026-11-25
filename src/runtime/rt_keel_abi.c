@@ -125,23 +125,26 @@ void keel_vthread_slot_destroy(int64_t slot) {
     free((void*)(intptr_t)slot);
 }
 
-/* Keep the application dispatcher optional in this archive member. Native
- * clients may use the scalar ABI without defining a Keel entry point. */
+/* Importing std.task emits references to its spawn methods even if the
+ * application only uses its clock or manager helpers. Provide a link-time
+ * fallback that an application's own dispatcher overrides. */
+extern void keel_trap(const char* message);
 #if defined(_MSC_VER)
 extern void keel_fn_keel_vthread_entry(int64_t entry, int64_t arg);
-void keel_missing_vthread_entry(int64_t entry, int64_t arg) {
+#pragma comment(linker, "/alternatename:keel_fn_keel_vthread_entry=keel_missing_vthread_entry")
+#define KEEL_ENTRY_FALLBACK keel_missing_vthread_entry
+#else
+#define KEEL_ENTRY_FALLBACK keel_fn_keel_vthread_entry
+__attribute__((weak, noinline))
+#endif
+void KEEL_ENTRY_FALLBACK(int64_t entry, int64_t arg) {
     (void)entry;
     (void)arg;
+    keel_trap("virtual-thread spawn requires keel_vthread_entry");
 }
-#pragma comment(linker, "/alternatename:keel_fn_keel_vthread_entry=keel_missing_vthread_entry")
-#elif defined(__APPLE__)
-extern void keel_fn_keel_vthread_entry(int64_t entry, int64_t arg) __attribute__((weak_import));
-#else
-extern void keel_fn_keel_vthread_entry(int64_t entry, int64_t arg) __attribute__((weak));
-#endif
+#undef KEEL_ENTRY_FALLBACK
 
 typedef struct {
-    void (*dispatch)(int64_t entry, int64_t arg);
     int64_t entry;
     int64_t arg;
 } scope_dispatch_t;
@@ -154,7 +157,7 @@ static int run_scoped_entry(keel_cancel_state_t* cancel, void* context, int64_t*
         (cancel->deadline_ns > 0 && keel_monotonic_now_ns() >= (uint64_t)cancel->deadline_ns)) {
         return -1;
     }
-    call.dispatch(call.entry, call.arg);
+    keel_fn_keel_vthread_entry(call.entry, call.arg);
     return 0;
 }
 
@@ -169,15 +172,9 @@ int64_t keel_vthread_scope_create(int64_t handle, int64_t deadline_ns) {
 
 int64_t keel_vthread_scope_spawn_dispatch(int64_t scope, int64_t entry, int64_t arg) {
     if (!scope) return KEEL_SPAWN_SHUTTING_DOWN;
-    void (*dispatch)(int64_t, int64_t) = keel_fn_keel_vthread_entry;
-#if defined(_MSC_VER)
-    if (dispatch == keel_missing_vthread_entry) return KEEL_SPAWN_SHUTTING_DOWN;
-#else
-    if (!dispatch) return KEEL_SPAWN_SHUTTING_DOWN;
-#endif
     scope_dispatch_t* call = malloc(sizeof(*call));
     if (!call) return KEEL_SPAWN_OVERLOADED;
-    *call = (scope_dispatch_t){.dispatch = dispatch, .entry = entry, .arg = arg};
+    *call = (scope_dispatch_t){.entry = entry, .arg = arg};
     keel_spawn_err_t status = keel_vscope_spawn((keel_vscope_t*)(intptr_t)scope, run_scoped_entry, call);
     if (status != KEEL_SPAWN_OK) free(call);
     return status;
