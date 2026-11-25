@@ -109,6 +109,16 @@ add_library(keel_rt STATIC
 )
 target_include_directories(keel_rt PUBLIC include)
 set_target_properties(keel_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(APPLE)
+    # The runtime ships inside generated programs, whose deployment target can
+    # be older than the compiler host and its LLVM and LLD dependencies.
+    if(CMAKE_OSX_DEPLOYMENT_TARGET)
+        set(_keel_macos_program_min_version "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    else()
+        set(_keel_macos_program_min_version "14.0")
+        target_compile_options(keel_rt PRIVATE "-mmacosx-version-min=${_keel_macos_program_min_version}")
+    endif()
+endif()
 if(WIN32)
     target_link_libraries(keel_rt PUBLIC ws2_32)
     target_compile_definitions(keel_rt PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -161,6 +171,9 @@ target_compile_definitions(keel_codegen PRIVATE
 )
 
 if(APPLE)
+    target_compile_definitions(keel_codegen PRIVATE
+        KEEL_MACOS_PROGRAM_MIN_VERSION="${_keel_macos_program_min_version}"
+    )
     set(_keel_macos_sdk "${CMAKE_OSX_SYSROOT}")
     if(NOT _keel_macos_sdk)
         execute_process(

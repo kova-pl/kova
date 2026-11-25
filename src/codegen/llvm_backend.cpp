@@ -65,7 +65,10 @@ void ensure_native_target_initialized() {
 
 std::unique_ptr<llvm::TargetMachine> create_native_target_machine(bool release_opt, std::string& error_out) {
     ensure_native_target_initialized();
-    const llvm::Triple triple(llvm::sys::getDefaultTargetTriple());
+    llvm::Triple triple(llvm::sys::getDefaultTargetTriple());
+#if defined(__APPLE__)
+    triple.setOSName("macosx" KEEL_MACOS_PROGRAM_MIN_VERSION);
+#endif
     std::string target_err;
     const auto* target = llvm::TargetRegistry::lookupTarget(triple, target_err);
     if (!target) {
@@ -1511,8 +1514,8 @@ bool LlvmBackend::link_executable(const std::string& obj_path,
 #endif
     arg_storage.push_back("-platform_version");
     arg_storage.push_back("macos");
-    arg_storage.push_back("14.0.0");
-    arg_storage.push_back("14.0.0");
+    arg_storage.push_back(KEEL_MACOS_PROGRAM_MIN_VERSION);
+    arg_storage.push_back(KEEL_MACOS_PROGRAM_MIN_VERSION);
     if (!sdk_path.empty()) {
         arg_storage.push_back("-syslibroot");
         arg_storage.push_back(sdk_path);
