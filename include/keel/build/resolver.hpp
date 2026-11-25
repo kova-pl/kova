@@ -33,7 +33,7 @@ struct DepOptionReq {
     std::string key;
     std::string value;
     bool is_additive = false;  // @additive bool option (idempotent union)
-    std::optional<OptionValue> typed_value;
+    std::optional<OptionValue> typed_value{};
 };
 
 struct DepRequirement {
@@ -43,7 +43,7 @@ struct DepRequirement {
     uint64_t fingerprint = 0;
     SemVer min_version;
     std::vector<DepOptionReq> options;
-    std::string local_path;
+    std::string local_path{};
 };
 
 struct ResolvedPackage {

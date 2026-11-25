@@ -420,8 +420,8 @@ struct TestDecl {
 struct DeclNode {
     Span span{};
     std::variant<StructDecl, EnumDecl, FnDecl, TraitDecl, ImplDecl, TypeAliasDecl, TestDecl, GlobalDecl> kind;
-    std::string doc_comment;
-    std::string package_name;
+    std::string doc_comment{};
+    std::string package_name{};
     std::optional<Span> generated_from{};
 };
 

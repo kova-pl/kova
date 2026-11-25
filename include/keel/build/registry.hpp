@@ -25,10 +25,10 @@ struct LockEntry {
     bool lazy = false;
     std::vector<std::string> capabilities;
     uint64_t fingerprint = 0;
-    std::string git_revision;
-    std::string links_native;
-    std::map<std::string, OptionValue> options;
-    std::map<std::string, std::string> dependencies;
+    std::string git_revision{};
+    std::string links_native{};
+    std::map<std::string, OptionValue> options{};
+    std::map<std::string, std::string> dependencies{};
 };
 
 struct Lockfile {

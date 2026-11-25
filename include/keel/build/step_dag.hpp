@@ -45,13 +45,13 @@ struct BuildStep {
     std::string output_path;      // for conflict detection
     std::vector<StepId> deps;
     std::vector<LazyPath> inputs;
-    std::vector<std::string> outputs;
-    std::string target;
-    std::string optimize;
-    std::vector<std::string> args;
-    std::map<std::string, LazyPath> modules;
-    std::map<std::string, std::string> generated_files;
-    std::map<std::string, std::string> package_dependencies;
+    std::vector<std::string> outputs{};
+    std::string target{};
+    std::string optimize{};
+    std::vector<std::string> args{};
+    std::map<std::string, LazyPath> modules{};
+    std::map<std::string, std::string> generated_files{};
+    std::map<std::string, std::string> package_dependencies{};
 };
 
 // Sealed Step DAG engine (`std.build` / `BuildEvalDomain`) with cycle detection,

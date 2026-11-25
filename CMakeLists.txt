@@ -314,6 +314,11 @@ keel_enable_warnings(keelc_pipeline_tests)
 keel_apply_rpath(keelc_pipeline_tests)
 add_test(NAME keelc_pipeline_tests COMMAND keelc_pipeline_tests)
 
+add_executable(keelc_build_system_tests tests/test_build_system.cpp)
+target_link_libraries(keelc_build_system_tests PRIVATE keel_build)
+keel_enable_warnings(keelc_build_system_tests)
+add_test(NAME keelc_build_system_tests COMMAND keelc_build_system_tests)
+
 add_executable(keelc_runtime_tests tests/test_runtime.cpp)
 target_link_libraries(keelc_runtime_tests PRIVATE keel_rt)
 keel_enable_warnings(keelc_runtime_tests)
