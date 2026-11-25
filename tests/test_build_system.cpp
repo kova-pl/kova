@@ -7,7 +7,9 @@
 #include "keel/frontend/parser.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
+#include <future>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -484,6 +486,115 @@ void test_build_graph() {
           dag.prune_and_schedule(result.targets.at("doc")).size() == 3, "default install/run/test/bench/doc graph");
 }
 
+void test_action_cache() {
+    TempDir tmp;
+    ActionCache cache(tmp.path);
+    BuildStep library;
+    library.name = "compile:lib";
+    library.kind = StepKind::CompileLib;
+    library.output_path = "out/lib.o";
+    library.inputs.push_back({kInvalidStep, "src/lib.keel", false});
+    BuildStep consumer;
+    consumer.name = "compile:app";
+    consumer.output_path = "out/app.o";
+    BuildStep linker;
+    linker.name = "link";
+    linker.output_path = "out/app";
+    BuildStep side_effect;
+    side_effect.name = "run";
+    side_effect.kind = StepKind::Run;
+    side_effect.side_effect = true;
+
+    ActionSpec lib_spec{"keelc@123", "aarch64-macos-none", "debug", {{"src/lib.keel", blake3_hex("private-v1")}}};
+    ActionSpec app_spec{"keelc@123", "aarch64-macos-none", "debug", {}};
+    ActionSpec link_spec = app_spec;
+    std::string err;
+    CachedActionResult lib, app, linked, ignored;
+    int lib_compiles = 0, app_compiles = 0, links = 0, runs = 0;
+    const auto lib_compile = [&](ActionOutputs& out, std::string&) {
+        ++lib_compiles;
+        out.artifacts[library.output_path] = "lib-object-" + std::to_string(lib_compiles);
+        out.public_bmeta = lib_compiles < 3 ? "pub fn sum(i64) i64" : "pub fn sum(i64, i64) i64";
+        return true;
+    };
+    const auto app_compile = [&](ActionOutputs& out, std::string&) {
+        ++app_compiles;
+        out.artifacts[consumer.output_path] = "app-object-" + std::to_string(app_compiles);
+        return true;
+    };
+    const auto link = [&](ActionOutputs& out, std::string&) {
+        ++links;
+        out.artifacts[linker.output_path] = "linked-" + std::to_string(links);
+        return true;
+    };
+    const auto evaluate = [&] {
+        check(cache.run(library, lib_spec, lib_compile, lib, err), err);
+        app_spec.inputs["pkg::lib.bmeta"] = lib.compile_digest();
+        check(cache.run(consumer, app_spec, app_compile, app, err), err);
+        link_spec.inputs["lib"] = lib.artifact_digest();
+        link_spec.inputs["app"] = app.artifact_digest();
+        check(cache.run(linker, link_spec, link, linked, err), err);
+    };
+
+    evaluate();
+    const auto initial = lib;
+    evaluate();
+    check(lib_compiles == 1 && app_compiles == 1 && links == 1, "warm build restores all three actions");
+    lib_spec.inputs.at("src/lib.keel") = blake3_hex("private-v2");
+    evaluate();
+    check(lib_compiles == 2 && links == 2 && app_compiles == 1 &&
+          lib.artifact_digest() != initial.artifact_digest() && lib.compile_digest() == initial.compile_digest(),
+          "a private edit recompiles and relinks, with downstream compilation cut off");
+    lib_spec.inputs.at("src/lib.keel") = blake3_hex("public-v3");
+    evaluate();
+    check(lib_compiles == 3 && links == 3 && app_compiles == 2 &&
+          lib.compile_digest() != initial.compile_digest(), "public .bmeta changes recompile downstream");
+    check(cache.metrics().hits == 4 && cache.metrics().misses == 8, "deterministic cache accounting");
+
+    const auto run = [&](ActionOutputs&, std::string&) { ++runs; return true; };
+    check(cache.run(side_effect, {}, run, ignored, err) && cache.run(side_effect, {}, run, ignored, err) &&
+          runs == 2 && cache.metrics().bypasses == 2, "side effects always execute");
+    auto incomplete = lib_spec;
+    incomplete.inputs.clear();
+    check(!cache.run(library, incomplete, lib_compile, ignored, err), "cache rejects untracked inputs");
+    check(!cache.read_blob("../bad", err), "invalid CAS digest cannot reach filesystem");
+
+    ActionCache reopened(tmp.path);
+    check(reopened.run(library, lib_spec, lib_compile, ignored, err) && lib_compiles == 3,
+          "action cache survives reopening");
+    std::string bytes;
+    const auto blob = lib.artifacts.at(library.output_path);
+    check(reopened.read_blob(blob, bytes) && bytes == "lib-object-3", "CAS returns verified artifact bytes");
+    write_file(tmp.path / "cas" / blob, "corrupt blob");
+    check(!reopened.read_blob(blob, bytes) && reopened.run(library, lib_spec, lib_compile, ignored, err) &&
+          lib_compiles == 4 && reopened.metrics().misses == 1, "a corrupt blob triggers a rebuild");
+    check(reopened.trim(0, err) && reopened.metrics().action_evictions == 8 &&
+          reopened.metrics().blob_evictions == 11, err);
+    check(fs::is_empty(tmp.path / "actions") && fs::is_empty(tmp.path / "cas"), "trim reclaims unreferenced CAS");
+
+    ActionCache parallel(tmp.path);
+    ActionSpec spec{"keelc@123", "aarch64-macos-none", "debug", {}};
+    std::atomic<int> attempts = 0;
+    const auto invoke = [&] {
+        CachedActionResult result;
+        std::string error;
+        return parallel.run(consumer, spec, [&](ActionOutputs& out, std::string&) {
+            ++attempts;
+            out.artifacts[consumer.output_path] = "shared";
+            return true;
+        }, result, error);
+    };
+    auto first = std::async(std::launch::async, invoke);
+    auto second = std::async(std::launch::async, invoke);
+    check(first.get() && second.get() && attempts == 1 && parallel.metrics().hits == 1 &&
+          parallel.metrics().misses == 1, "concurrent identical actions coalesce");
+    spec.options_key = "release";
+    check(!parallel.run(consumer, spec, [](ActionOutputs&, std::string&) -> bool {
+        throw std::runtime_error("compiler failed");
+    }, ignored, err) && err.find("compiler failed") != std::string::npos, "failed action produces diagnostics");
+    check(parallel.run(consumer, spec, app_compile, ignored, err), "failed action can be retried");
+}
+
 }  // namespace
 
 int main() {
@@ -493,6 +604,7 @@ int main() {
         test_resolution();
         test_registry_and_lockfile();
         test_build_graph();
+        test_action_cache();
         std::cout << "Build system tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

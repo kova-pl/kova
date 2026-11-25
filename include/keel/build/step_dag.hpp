@@ -1,8 +1,15 @@
 #pragma once
 
 #include <cstdint>
+#include <condition_variable>
+#include <filesystem>
+#include <functional>
 #include <map>
+#include <mutex>
+#include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -117,5 +124,58 @@ struct BuildEvalDomain {
 [[nodiscard]] bool synthesize_default_step_dag(const DefaultStepDag& layout, const Manifest& mod,
                                                const std::string& target_triple, StepDag& dag,
                                                BuildEvalResult& out, std::string& err);
+
+struct ActionSpec {
+    std::string toolchain;
+    std::string target;
+    std::string options_key;
+    // The caller provides content digests for every declared input, keyed by logical path.
+    std::map<std::string, std::string> inputs;
+};
+
+struct ActionOutputs {
+    std::map<std::string, std::string> artifacts;  // logical output path -> bytes
+    std::optional<std::string> public_bmeta;
+};
+
+struct CachedActionResult {
+    std::map<std::string, std::string> artifacts;  // logical output path -> CAS digest
+    std::optional<std::string> public_bmeta;       // CAS digest of the public interface
+
+    [[nodiscard]] std::string artifact_digest() const;
+    [[nodiscard]] std::string compile_digest() const;
+};
+
+struct CacheMetrics {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t bypasses = 0;
+    uint64_t action_evictions = 0;
+    uint64_t blob_evictions = 0;
+};
+
+// Local persistent Action Cache and CAS. Parallel callers sharing this object
+// execute distinct actions concurrently and coalesce identical cacheable actions.
+class ActionCache {
+public:
+    using Executor = std::function<bool(ActionOutputs&, std::string&)>;
+
+    explicit ActionCache(std::filesystem::path root) : root_(std::move(root)) {}
+
+    [[nodiscard]] static std::string action_key(const BuildStep& step, const ActionSpec& spec);
+    [[nodiscard]] bool run(const BuildStep& step, const ActionSpec& spec, const Executor& execute,
+                           CachedActionResult& out, std::string& err);
+    [[nodiscard]] bool read_blob(std::string_view digest, std::string& out) const;
+    // Retain up to max_actions in descending key order and reclaim unreferenced blobs.
+    [[nodiscard]] bool trim(size_t max_actions, std::string& err);
+    [[nodiscard]] CacheMetrics metrics() const;
+
+private:
+    std::filesystem::path root_;
+    mutable std::mutex mutex_;
+    std::condition_variable completed_;
+    std::set<std::string> in_flight_;
+    CacheMetrics metrics_;
+};
 
 }  // namespace keel::build

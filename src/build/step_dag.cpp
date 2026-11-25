@@ -11,9 +11,11 @@
 #include <algorithm>
 #include <charconv>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <unordered_set>
 
@@ -1002,6 +1004,295 @@ bool synthesize_default_step_dag(const DefaultStepDag& layout, const Manifest& m
                                  StepDag& dag, BuildEvalResult& out, std::string& err) {
     BuildOptions options;
     return evaluate_build_keel(eject_build_keel(mod, layout), mod, target, dag, options, out, err);
+}
+
+namespace {
+
+constexpr size_t kActionRecordLimit = 1024 * 1024;
+constexpr size_t kCasBlobLimit = 256 * 1024 * 1024;
+constexpr std::string_view kRecordHeader = "keel.action.v1";
+
+bool valid_digest(std::string_view key) {
+    return key.size() == 64 && key.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
+
+bool load_cache_file(const fs::path& path, size_t limit, std::string& out) {
+    std::error_code error;
+    if (!fs::is_regular_file(fs::symlink_status(path, error)) || error) return false;
+    const auto size = fs::file_size(path, error);
+    if (error || size > limit) return false;
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return false;
+    std::string bytes(static_cast<size_t>(size), '\0');
+    if (!input.read(bytes.data(), static_cast<std::streamsize>(bytes.size())) ||
+        input.peek() != std::ifstream::traits_type::eof() || input.bad()) return false;
+    out = std::move(bytes);
+    return true;
+}
+
+bool read_cas(const fs::path& root, std::string_view digest, std::string& out) {
+    if (!valid_digest(digest)) return false;
+    std::string bytes;
+    if (!load_cache_file(root / "cas" / digest, kCasBlobLimit, bytes) || blake3_hex(bytes) != digest) return false;
+    out = std::move(bytes);
+    return true;
+}
+
+void publish_cache_file(const fs::path& path, std::string_view bytes) {
+    fs::create_directories(path.parent_path());
+    fs::path staging;
+    do {
+        staging = path.parent_path() / (".staging-" + std::to_string(std::random_device{}()));
+    } while (!fs::create_directory(staging));
+    std::error_code ignored;
+    try {
+        const auto temp = staging / "data";
+        std::ofstream output(temp, std::ios::binary);
+        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        output.close();
+        if (!output) throw std::runtime_error("cannot write " + path.string());
+        fs::rename(temp, path);
+    } catch (...) {
+        fs::remove_all(staging, ignored);
+        throw;
+    }
+    fs::remove(staging, ignored);
+}
+
+std::set<std::string> output_paths(const BuildStep& step) {
+    std::set<std::string> paths(step.outputs.begin(), step.outputs.end());
+    if (!step.output_path.empty()) paths.insert(step.output_path);
+    return paths;
+}
+
+bool declared_outputs(const BuildStep& step, const CachedActionResult& result) {
+    const auto paths = output_paths(step);
+    return paths.empty() || (paths.size() == result.artifacts.size() &&
+        std::ranges::all_of(paths, [&](const auto& path) { return result.artifacts.contains(path); }));
+}
+
+bool load_action(const fs::path& path, CachedActionResult& result) {
+    std::string record;
+    if (!load_cache_file(path, kActionRecordLimit, record) || record.empty() || record.back() != '\n') return false;
+    std::istringstream input(std::move(record));
+    std::string line;
+    if (!std::getline(input, line) || line != kRecordHeader || !std::getline(input, line)) return false;
+    if (line != "-") {
+        if (!valid_digest(line)) return false;
+        result.public_bmeta = line;
+    }
+    while (std::getline(input, line)) {
+        if (line.size() < 66 || line[64] != '\t') return false;
+        const auto digest = line.substr(0, 64);
+        const auto name = line.substr(65);
+        if (!valid_digest(digest) || build_path(name) != name || !result.artifacts.emplace(name, digest).second) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool verify_cas(const fs::path& root, const CachedActionResult& result) {
+    std::string ignored;
+    if (result.public_bmeta && !read_cas(root, *result.public_bmeta, ignored)) return false;
+    return std::ranges::all_of(result.artifacts, [&](const auto& item) { return read_cas(root, item.second, ignored); });
+}
+
+}  // namespace
+
+std::string CachedActionResult::artifact_digest() const {
+    std::string key = "keel.artifacts.v1";
+    for (const auto& [name, digest] : artifacts) {
+        pack(key, name);
+        pack(key, digest);
+    }
+    return blake3_hex(key);
+}
+
+std::string CachedActionResult::compile_digest() const {
+    return public_bmeta ? *public_bmeta : artifact_digest();
+}
+
+std::string ActionCache::action_key(const BuildStep& step, const ActionSpec& spec) {
+    std::string key = "keel.action.v1";
+    pack(key, std::to_string(static_cast<unsigned>(step.kind)));
+    pack(key, step.name);
+    pack(key, spec.toolchain);
+    pack(key, spec.target);
+    pack(key, spec.options_key);
+    pack(key, step.target);
+    pack(key, step.optimize);
+    const auto paths = output_paths(step);
+    pack(key, std::to_string(paths.size()));
+    for (const auto& path : paths) pack(key, path);
+    pack(key, std::to_string(step.args.size()));
+    for (const auto& arg : step.args) pack(key, arg);
+    pack(key, std::to_string(step.inputs.size()));
+    for (const auto& input : step.inputs) {
+        pack(key, input.rel_path);
+        pack(key, input.is_generated ? "generated" : "source");
+    }
+    pack(key, std::to_string(step.generated_files.size()));
+    for (const auto& [name, bytes] : step.generated_files) {
+        pack(key, name);
+        pack(key, blake3_hex(bytes));
+    }
+    pack(key, std::to_string(step.package_dependencies.size()));
+    for (const auto& [alias, package] : step.package_dependencies) {
+        pack(key, alias);
+        pack(key, package);
+    }
+    pack(key, std::to_string(step.modules.size()));
+    for (const auto& [name, mount] : step.modules) {
+        pack(key, name);
+        pack(key, mount.rel_path);
+    }
+    pack(key, std::to_string(spec.inputs.size()));
+    for (const auto& [name, digest] : spec.inputs) {
+        pack(key, name);
+        pack(key, digest);
+    }
+    return blake3_hex(key);
+}
+
+bool ActionCache::run(const BuildStep& step, const ActionSpec& spec, const Executor& execute,
+                       CachedActionResult& out, std::string& err) {
+    err.clear();
+    const bool cacheable = !step.side_effect && step.kind != StepKind::UpdateSourceFiles;
+    if (cacheable && (spec.toolchain.empty() || !std::ranges::all_of(spec.inputs, [](const auto& item) {
+            return valid_digest(item.second);
+        }) || !std::ranges::all_of(step.inputs, [&](const auto& input) {
+            return spec.inputs.contains(input.rel_path);
+        }))) {
+        err = "cacheable action requires a toolchain identity and a BLAKE3 digest for every input";
+        return false;
+    }
+
+    const auto key = action_key(step, spec);
+    const auto action = root_ / "actions" / key;
+    std::unique_lock lock(mutex_);
+    if (cacheable) {
+        completed_.wait(lock, [&] { return !in_flight_.contains(key); });
+        CachedActionResult cached;
+        if (load_action(action, cached) && declared_outputs(step, cached) && verify_cas(root_, cached)) {
+            ++metrics_.hits;
+            out = std::move(cached);
+            return true;
+        }
+        ++metrics_.misses;
+        in_flight_.insert(key);
+    } else {
+        ++metrics_.bypasses;
+    }
+    lock.unlock();
+
+    const auto publish = [&] {
+        ActionOutputs outputs;
+        if (!execute(outputs, err)) {
+            if (err.empty()) err = "action failed: " + step.name;
+            return false;
+        }
+        CachedActionResult result;
+        for (const auto& [name, bytes] : outputs.artifacts) {
+            if (build_path(name) != name || bytes.size() > kCasBlobLimit) {
+                err = "invalid or oversized action output `" + name + "`";
+                return false;
+            }
+            result.artifacts.emplace(name, blake3_hex(bytes));
+        }
+        if (outputs.public_bmeta) {
+            if (outputs.public_bmeta->size() > kCasBlobLimit) {
+                err = "public .bmeta exceeds cache blob limit";
+                return false;
+            }
+            result.public_bmeta = blake3_hex(*outputs.public_bmeta);
+        }
+        if (!declared_outputs(step, result)) {
+            err = "action output does not match declared paths for `" + step.name + "`";
+            return false;
+        }
+        std::string record(kRecordHeader);
+        record += "\n" + result.public_bmeta.value_or("-") + "\n";
+        for (const auto& [name, digest] : result.artifacts) record += digest + "\t" + name + "\n";
+        if (record.size() > kActionRecordLimit) {
+            err = "action output manifest exceeds cache limit";
+            return false;
+        }
+
+        lock.lock();
+        const auto save_blob = [&](const std::string& digest, std::string_view bytes) {
+            std::string previous;
+            if (!read_cas(root_, digest, previous)) publish_cache_file(root_ / "cas" / digest, bytes);
+        };
+        for (const auto& [name, digest] : result.artifacts) save_blob(digest, outputs.artifacts.at(name));
+        if (result.public_bmeta) save_blob(*result.public_bmeta, *outputs.public_bmeta);
+        if (cacheable) publish_cache_file(action, record);
+        out = std::move(result);
+        return true;
+    };
+
+    bool success = false;
+    try {
+        success = publish();
+    } catch (const std::exception& error) {
+        err = "action `" + step.name + "` failed: " + error.what();
+    } catch (...) {
+        err = "action `" + step.name + "` failed with an unknown error";
+    }
+    if (cacheable) {
+        if (!lock.owns_lock()) lock.lock();
+        in_flight_.erase(key);
+        lock.unlock();
+        completed_.notify_all();
+    }
+    return success;
+}
+
+bool ActionCache::read_blob(std::string_view digest, std::string& out) const {
+    std::lock_guard lock(mutex_);
+    return read_cas(root_, digest, out);
+}
+
+bool ActionCache::trim(size_t max_actions, std::string& err) {
+    std::lock_guard lock(mutex_);
+    err.clear();
+    try {
+        const auto scan = [&](std::string_view directory) {
+            std::vector<fs::path> paths;
+            const auto path = root_ / directory;
+            if (!fs::exists(path)) return paths;
+            for (const auto& entry : fs::directory_iterator(path)) {
+                if (valid_digest(entry.path().filename().string())) paths.push_back(entry.path());
+            }
+            std::ranges::sort(paths);
+            return paths;
+        };
+        auto actions = scan("actions");
+        std::set<std::string> referenced;
+        size_t retained = 0;
+        for (auto action = actions.rbegin(); action != actions.rend(); ++action) {
+            CachedActionResult result;
+            if (retained >= max_actions || !load_action(*action, result) || !verify_cas(root_, result)) {
+                if (fs::remove(*action)) ++metrics_.action_evictions;
+                continue;
+            }
+            ++retained;
+            if (result.public_bmeta) referenced.insert(*result.public_bmeta);
+            for (const auto& [name, digest] : result.artifacts) referenced.insert(digest);
+        }
+        for (const auto& blob : scan("cas")) {
+            if (!referenced.contains(blob.filename().string()) && fs::remove(blob)) ++metrics_.blob_evictions;
+        }
+        return true;
+    } catch (const fs::filesystem_error& error) {
+        err = "cache eviction failed: " + std::string(error.what());
+        return false;
+    }
+}
+
+CacheMetrics ActionCache::metrics() const {
+    std::lock_guard lock(mutex_);
+    return metrics_;
 }
 
 }  // namespace keel::build
