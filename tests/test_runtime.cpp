@@ -1,3 +1,4 @@
+#include "keel/runtime/rt_alloc.h"
 #include <cstring>
 #include "keel/runtime/rt_sim.h"
 #include "keel/runtime/rt_test.h"
@@ -294,6 +295,43 @@ static void test_rt_sim_universe_net_and_storage() {
     (void)fd2;
 }
 
+
+static void test_rt_std_alloc_and_chunk_pool() {
+    // 1. FixedBufferAllocator (@no_alloc stack buffer)
+    uint8_t stack_buf[64];
+    keel_fixed_buf_alloc_t fba;
+    keel_fixed_buf_alloc_init(&fba, stack_buf, sizeof(stack_buf));
+    keel_allocator_t fa = keel_fixed_buf_allocator(&fba);
+    keel_alloc_err_t err = KEEL_ALLOC_OK;
+    void* p1 = fa.alloc(fa.ctx, {32, 16}, &err);
+    check(p1 != nullptr && err == KEEL_ALLOC_OK && ((uintptr_t)p1 % 16) == 0, "FixedBufferAllocator 16B aligned alloc");
+    void* p2 = fa.alloc(fa.ctx, {48, 8}, &err);
+    check(p2 == nullptr && err == KEEL_ALLOC_OOM, "FixedBufferAllocator returns OOM when full");
+
+    // 2. FaultInjectAllocator deterministic OOM injection
+    keel_fault_alloc_t fault;
+    keel_fault_alloc_init(&fault, keel_system_allocator(), 1, 0);
+    keel_allocator_t fla = keel_fault_allocator(&fault);
+    void* okp = fla.alloc(fla.ctx, {64, 8}, &err);
+    check(okp != nullptr && err == KEEL_ALLOC_OK, "FaultInjectAllocator allows first alloc");
+    void* failp = fla.alloc(fla.ctx, {64, 8}, &err);
+    check(failp == nullptr && err == KEEL_ALLOC_OOM && fault.injected_failures == 1, "FaultInjectAllocator injects OOM on 2nd alloc");
+    fla.free(fla.ctx, okp, 64, 8);
+
+    // 3. 64KB ChunkPool reuse + freeze_chunk isolation
+    keel_chunk_pool_t pool;
+    keel_chunk_pool_init(&pool);
+    void* c1 = keel_chunk_pool_acquire_64k(&pool);
+    check(c1 != nullptr && (((uintptr_t)c1) & (KEEL_CHUNK_SIZE - 1)) == 0, "ChunkPool 64KB alignment");
+    keel_chunk_pool_release_64k(&pool, c1, true);
+    void* c2 = keel_chunk_pool_acquire_64k(&pool);
+    check(c2 == c1 && pool.total_reused == 1, "ChunkPool reuses released 64KB chunk");
+    keel_chunk_pool_freeze_64k(&pool, c2);
+    keel_chunk_pool_release_64k(&pool, c2, false);
+    check(pool.free_count == 0 && keel_chunk_pool_is_frozen(&pool, c2), "Frozen chunk is never recycled");
+    keel_chunk_pool_destroy(&pool);
+}
+
 int main() {
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();
@@ -304,6 +342,7 @@ int main() {
     test_rt_atomic_mutex_rwlock();
     test_rt_manual_clock_test_domain_fuzz_bench();
     test_rt_sim_universe_net_and_storage();
+    test_rt_std_alloc_and_chunk_pool();
     if (g_failed == 0) {
         std::cout << "All keel runtime tests passed!\n";
         return 0;

@@ -130,3 +130,212 @@ void keel_borrow_write_end(const void* ptr) {
         hdr->active_borrows -= 1;
     }
 }
+
+#include "keel/runtime/rt_alloc.h"
+#include <sys/mman.h>
+
+static bool is_pow2(size_t x) { return x > 0 && (x & (x - 1)) == 0; }
+
+static void* sys_alloc_fn(void* ctx, keel_layout_t layout, keel_alloc_err_t* err) {
+    (void)ctx;
+    if (layout.size == 0 || !is_pow2(layout.align)) {
+        if (err) *err = KEEL_ALLOC_INVALID_LAYOUT;
+        return NULL;
+    }
+    size_t align = layout.align < sizeof(void*) ? sizeof(void*) : layout.align;
+    size_t sz = (layout.size + align - 1) & ~(align - 1);
+    void* p = aligned_alloc(align, sz);
+    if (!p) {
+        if (err) *err = KEEL_ALLOC_OOM;
+        return NULL;
+    }
+    if (err) *err = KEEL_ALLOC_OK;
+    return p;
+}
+
+static bool sys_try_resize_fn(void* ctx, void* ptr, size_t old_size, size_t align, size_t new_size) {
+    (void)ctx; (void)align;
+    // In-place shrink always succeeds without moving
+    return ptr != NULL && new_size <= old_size;
+}
+
+static void* sys_realloc_fn(void* ctx, void* ptr, size_t old_size, size_t align, size_t new_size, keel_alloc_err_t* err) {
+    if (new_size == 0) {
+        free(ptr);
+        if (err) *err = KEEL_ALLOC_OK;
+        return NULL;
+    }
+    void* np = sys_alloc_fn(ctx, (keel_layout_t){new_size, align}, err);
+    if (!np) return NULL;
+    if (ptr && old_size > 0) {
+        size_t copy_n = old_size < new_size ? old_size : new_size;
+        memcpy(np, ptr, copy_n);
+        free(ptr);
+    }
+    return np;
+}
+
+static void sys_free_fn(void* ctx, void* ptr, size_t size, size_t align) {
+    (void)ctx; (void)size; (void)align;
+    free(ptr);
+}
+
+keel_allocator_t keel_system_allocator(void) {
+    keel_allocator_t a = {NULL, sys_alloc_fn, sys_try_resize_fn, sys_realloc_fn, sys_free_fn};
+    return a;
+}
+
+void keel_fixed_buf_alloc_init(keel_fixed_buf_alloc_t* fba, uint8_t* buf, size_t cap) {
+    fba->buf = buf;
+    fba->cap = cap;
+    fba->offset = 0;
+}
+
+void keel_fixed_buf_alloc_reset(keel_fixed_buf_alloc_t* fba) { fba->offset = 0; }
+
+static void* fba_alloc_fn(void* ctx, keel_layout_t layout, keel_alloc_err_t* err) {
+    keel_fixed_buf_alloc_t* fba = (keel_fixed_buf_alloc_t*)ctx;
+    if (!fba || layout.size == 0 || !is_pow2(layout.align)) {
+        if (err) *err = KEEL_ALLOC_INVALID_LAYOUT;
+        return NULL;
+    }
+    size_t aligned_off = (fba->offset + layout.align - 1) & ~(layout.align - 1);
+    if (aligned_off + layout.size > fba->cap) {
+        if (err) *err = KEEL_ALLOC_OOM;
+        return NULL;
+    }
+    void* p = fba->buf + aligned_off;
+    fba->offset = aligned_off + layout.size;
+    if (err) *err = KEEL_ALLOC_OK;
+    return p;
+}
+
+static bool fba_try_resize_fn(void* ctx, void* ptr, size_t old_size, size_t align, size_t new_size) {
+    (void)ctx; (void)align;
+    return ptr != NULL && new_size <= old_size;
+}
+
+static void* fba_realloc_fn(void* ctx, void* ptr, size_t old_size, size_t align, size_t new_size, keel_alloc_err_t* err) {
+    void* np = fba_alloc_fn(ctx, (keel_layout_t){new_size, align}, err);
+    if (!np) return NULL;
+    if (ptr && old_size > 0) memcpy(np, ptr, old_size < new_size ? old_size : new_size);
+    return np;
+}
+
+static void fba_free_fn(void* ctx, void* ptr, size_t size, size_t align) {
+    (void)ctx; (void)ptr; (void)size; (void)align;
+}
+
+keel_allocator_t keel_fixed_buf_allocator(keel_fixed_buf_alloc_t* fba) {
+    keel_allocator_t a = {fba, fba_alloc_fn, fba_try_resize_fn, fba_realloc_fn, fba_free_fn};
+    return a;
+}
+
+void keel_fault_alloc_init(keel_fault_alloc_t* fa, keel_allocator_t inner, size_t fail_after_allocs, size_t max_bytes) {
+    memset(fa, 0, sizeof(*fa));
+    fa->inner = inner;
+    fa->fail_after_allocs = fail_after_allocs;
+    fa->max_bytes = max_bytes;
+    fa->fail_enabled = true;
+}
+
+static void* fault_alloc_fn(void* ctx, keel_layout_t layout, keel_alloc_err_t* err) {
+    keel_fault_alloc_t* fa = (keel_fault_alloc_t*)ctx;
+    if (fa->fail_enabled &&
+        (fa->alloc_count >= fa->fail_after_allocs ||
+         (fa->max_bytes > 0 && fa->used_bytes + layout.size > fa->max_bytes))) {
+        fa->injected_failures++;
+        if (err) *err = KEEL_ALLOC_OOM;
+        return NULL;
+    }
+    void* p = fa->inner.alloc(fa->inner.ctx, layout, err);
+    if (p) {
+        fa->alloc_count++;
+        fa->used_bytes += layout.size;
+    }
+    return p;
+}
+
+static bool fault_try_resize_fn(void* ctx, void* ptr, size_t old_size, size_t align, size_t new_size) {
+    keel_fault_alloc_t* fa = (keel_fault_alloc_t*)ctx;
+    return fa->inner.try_resize(fa->inner.ctx, ptr, old_size, align, new_size);
+}
+
+static void* fault_realloc_fn(void* ctx, void* ptr, size_t old_size, size_t align, size_t new_size, keel_alloc_err_t* err) {
+    keel_fault_alloc_t* fa = (keel_fault_alloc_t*)ctx;
+    if (fa->fail_enabled &&
+        (fa->alloc_count >= fa->fail_after_allocs ||
+         (fa->max_bytes > 0 && fa->used_bytes + new_size > fa->max_bytes))) {
+        fa->injected_failures++;
+        if (err) *err = KEEL_ALLOC_OOM;
+        return NULL;
+    }
+    void* p = fa->inner.realloc(fa->inner.ctx, ptr, old_size, align, new_size, err);
+    if (p) {
+        fa->alloc_count++;
+        if (new_size > old_size) fa->used_bytes += (new_size - old_size);
+    }
+    return p;
+}
+
+static void fault_free_fn(void* ctx, void* ptr, size_t size, size_t align) {
+    keel_fault_alloc_t* fa = (keel_fault_alloc_t*)ctx;
+    if (ptr && fa->used_bytes >= size) fa->used_bytes -= size;
+    fa->inner.free(fa->inner.ctx, ptr, size, align);
+}
+
+keel_allocator_t keel_fault_allocator(keel_fault_alloc_t* fa) {
+    keel_allocator_t a = {fa, fault_alloc_fn, fault_try_resize_fn, fault_realloc_fn, fault_free_fn};
+    return a;
+}
+
+void keel_chunk_pool_init(keel_chunk_pool_t* pool) { memset(pool, 0, sizeof(*pool)); }
+
+void* keel_chunk_pool_acquire_64k(keel_chunk_pool_t* pool) {
+    if (pool->free_count > 0) {
+        void* p = pool->free_chunks[--pool->free_count];
+        pool->total_reused++;
+        return p;
+    }
+    void* p = aligned_alloc(KEEL_CHUNK_SIZE, KEEL_CHUNK_SIZE);
+    if (p) pool->total_allocated++;
+    return p;
+}
+
+void keel_chunk_pool_release_64k(keel_chunk_pool_t* pool, void* chunk, bool madv_free) {
+    if (!chunk) return;
+    if (keel_chunk_pool_is_frozen(pool, chunk)) return;  // Never reuse frozen I/O chunk!
+    if (madv_free) {
+#ifdef MADV_FREE
+        madvise(chunk, KEEL_CHUNK_SIZE, MADV_FREE);
+#else
+        madvise(chunk, KEEL_CHUNK_SIZE, MADV_DONTNEED);
+#endif
+    }
+    if (pool->free_count < KEEL_CHUNK_POOL_CAP) {
+        pool->free_chunks[pool->free_count++] = chunk;
+    } else {
+        free(chunk);
+    }
+}
+
+void keel_chunk_pool_freeze_64k(keel_chunk_pool_t* pool, void* chunk) {
+    if (!chunk || keel_chunk_pool_is_frozen(pool, chunk)) return;
+    if (pool->frozen_count < KEEL_CHUNK_POOL_CAP) {
+        pool->frozen_chunks[pool->frozen_count++] = chunk;
+        pool->total_frozen++;
+    }
+}
+
+bool keel_chunk_pool_is_frozen(const keel_chunk_pool_t* pool, const void* chunk) {
+    for (size_t i = 0; i < pool->frozen_count; ++i) {
+        if (pool->frozen_chunks[i] == chunk) return true;
+    }
+    return false;
+}
+
+void keel_chunk_pool_destroy(keel_chunk_pool_t* pool) {
+    for (size_t i = 0; i < pool->free_count; ++i) free(pool->free_chunks[i]);
+    pool->free_count = 0;
+    // Frozen chunks are intentionally kept isolated until process exit
+}
