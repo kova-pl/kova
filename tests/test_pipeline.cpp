@@ -1177,9 +1177,78 @@ LET answer i64 (ifexpr i64 (bool 1) (block (let n i64 (int 0)) (while (bool 1) (
 EXPR (call assert_eq (var answer) (int 2))
 EXPR (call assert_eq (ifexpr i64 (bool 0) (int 0) (block (expr (call println (str "else tail"))) (tail (int 12)))) (int 12))
 EXPR (catch (wrap err res:void:Failure (enum Failure Bad 0)) _ Failure (block (expr (call println (str "void handler")))))
+EXPR (catch (wrap err res:void:Failure (enum Failure Bad 0)) _ Failure (block (tail (call println (str "void tail")))))
 RET (int 0)
 ENDFN
-)", "catch return\ncatch defer\nouter defer\ncatch tail\nfallback defer\nelse tail\nvoid handler\n");
+)", "catch return\ncatch defer\nouter defer\ncatch tail\nfallback defer\nelse tail\nvoid handler\nvoid tail\n");
+}
+
+void test_kir_v2_match_expression_blocks() {
+    const char* kir = R"(KIR 2
+ENUM Failure Bad(i64) Unavailable
+FN recover i64
+LET r res:i64:Failure (wrap err res:i64:Failure (enum Failure Bad 0 (int 13)))
+RET (catch (var r) e Failure (block (expr (call println (str "recover"))) (match void (var e) (arm variant:Failure:0:n:i64 (block (ret (var n)))) (arm variant:Failure:1 (block (ret (int -1)))))))
+ENDFN
+FN choose i64 input:opt:i64
+LET answer i64 (match_expr i64 (var input) (arm some:n:i64 (block (let total i64 (var n)) (for i (int 1) (int 3) 1 (block (set total (bin + (var total) (var i))))) (expr (call println (str "some arm"))) (tail (var total)))) (arm none (block (let zero i64 (int 0)) (expr (call println (str "none arm"))) (tail (var zero)))))
+RET (var answer)
+ENDFN
+FN guarded str n:i64
+RET (match_expr str (var n) (default (block (tail (ifexpr str (bin > (var n) (int 10)) (str "guard true") (str "guard fallback"))))))
+ENDFN
+FN main i64
+EXPR (call assert_eq (call recover) (int 13))
+EXPR (call assert_eq (call choose (wrap some opt:i64 (int 36))) (int 42))
+EXPR (call assert_eq (call choose (wrap none opt:i64)) (int 0))
+EXPR (call println (call guarded (int 15)))
+EXPR (call println (call guarded (int 3)))
+RET (int 0)
+ENDFN
+)";
+    const char* output = "recover\nsome arm\nnone arm\nguard true\nguard fallback\n";
+    run_kir_v2("match_expr_blocks", kir, output);
+    run_kir_v2("match_expr_blocks_release", kir, output, true);
+}
+
+void test_kir_v2_with_expression_blocks() {
+    const char* kir = R"(KIR 2
+ENUM Failure Bad
+STRUCT Node n:i64
+FN fail res:i64:Failure
+RET (wrap err res:i64:Failure (enum Failure Bad 0))
+ENDFN
+FN guarded res:i64:Failure a:mem
+DEFER
+EXPR (call assert_eq (orelse (ctx_get 42 i64) (int -1)) (int -1))
+EXPR (call println (str "outer defer"))
+ENDDEFER
+RET (wrap ok res:i64:Failure (with_expr i64 (mem (var a)) (ctx 42 (int 11)) (ctx 43 (orelse (ctx_get 42 i64) (int -1))) (block (defer (block (expr (call assert_eq (orelse (ctx_get 43 i64) (int -1)) (int 11))) (expr (call println (str "inner defer"))))) (let node heap:Node (new (struct Node n=(int 9)))) (tail (ifexpr i64 (bool 1) (block (tail (try (call fail)))) (int 0))))))
+ENDFN
+FN early i64 a:mem
+RET (bin + (with_expr i64 (mem (var a)) (ctx 42 (int 23)) (block (ret (orelse (ctx_get 42 i64) (int -1))))) (int 100))
+ENDFN
+FN main i64
+LET a mem (call arena_create (int 4096))
+DEFER
+EXPR (call arena_destroy (var a))
+ENDDEFER
+LET total i64 (with_expr i64 (mem (var a)) (ctx 42 (int 12)) (block (let node heap:Node (new (struct Node n=(int 30)))) (defer (block (set (field (var node) n 0) (int 0)) (expr (call assert_eq (orelse (ctx_get 42 i64) (int -1)) (int 12))))) (tail (bin + (field (var node) n 0) (orelse (ctx_get 42 i64) (int -1))))))
+EXPR (call assert_eq (var total) (int 42))
+EXPR (call assert_eq (call early (var a)) (int 23))
+EXPR (call assert_eq (catch (call guarded (var a)) _ Failure (int 7)) (int 7))
+EXPR (call assert_eq (orelse (ctx_get 42 i64) (int -1)) (int -1))
+EXPR (call assert_eq (orelse (ctx_get 43 i64) (int -1)) (int -1))
+LET root heap:Node (new (struct Node n=(int 0)))
+EXPR (call assert_eq (call arena_live (var a)) (int 2))
+EXPR (with_expr void (mem none) (ctx 42 (int 11)) (block (block (expr (call assert_eq (orelse (ctx_get 42 i64) (int -1)) (int 11))))))
+EXPR (with_expr void none (block))
+RET (int 0)
+ENDFN
+)";
+    const char* output = "inner defer\nouter defer\n";
+    run_kir_v2("with_expr_blocks", kir, output);
+    run_kir_v2("with_expr_blocks_release", kir, output, true);
 }
 
 void test_kir_v2_traits() {
@@ -1246,6 +1315,9 @@ void test_kir_deserialization_errors() {
         {"missing value block tail", "KIR 2\nFN main i64\nRET (ifexpr i64 (bool 1) (block) (int 0))\nENDFN\n"},
         {"inline statement after tail", "KIR 2\nFN main i64\nRET (ifexpr i64 (bool 1) (block (tail (int 0)) (ret (int 1))) (int 0))\nENDFN\n"},
         {"inline return escapes defer", "KIR 2\nFN main void\nEXPR (ifexpr void (bool 1) (block (defer (block (ret)))) (block))\nENDFN\n"},
+        {"inline default precedes arm", "KIR 2\nFN main i64\nRET (match_expr i64 (int 1) (default (int 0)) (arm int:1 (int 1)))\nENDFN\n"},
+        {"inline match arm type mismatch", "KIR 2\nFN main i64\nRET (match_expr i64 (int 1) (default (block (tail (bool 0)))))\nENDFN\n"},
+        {"invalid with memory binding", "KIR 2\nFN main void\nEXPR (with_expr void (mem (int 0)) (block))\nENDFN\n"},
         {"recursive by-value layout", "KIR 2\nSTRUCT A b:opt:B\nSTRUCT B a:A\n"},
         {"KIR 1 malformed nesting", "KIR 1\nFN main void\nWHILE (bool true)\nENDIF\nENDFN\n"},
         {"KIR 1 bad arity", "KIR 1\nFN main void\nEXPR (call assert_eq (int 1))\nENDFN\n"},
@@ -1293,6 +1365,8 @@ int main() {
     test_kir_v2_defers_and_loops();
     test_kir_v2_try_catch_and_context();
     test_kir_v2_branch_blocks();
+    test_kir_v2_match_expression_blocks();
+    test_kir_v2_with_expression_blocks();
     test_kir_v2_traits();
     test_kir_deserialization_errors();
     if (g_failed == 0) {

@@ -2380,6 +2380,8 @@ private:
             return expr(type, ir::IrIfExpr{
                 std::move(cond), std::move(yes.stmts), std::move(yes.tail), std::move(no.stmts), std::move(no.tail)});
         }
+        if (head == "match_expr") return inline_match(line, scope);
+        if (head == "with_expr") return with_expression(line, scope);
         if (head == "ctx_get") {
             const auto id = unsigned_int(line, line.word());
             const auto value = parse_ty(line);
@@ -2531,6 +2533,108 @@ private:
         return expr(tp_.void_type(), std::move(match));
     }
 
+    bool exhaustive(const ir::IrMatch& match) const {
+        using Kind = ir::IrMatchArm::PatKind;
+        const auto covers = [&](Kind kind, int64_t tag = 0, int32_t member = -1) {
+            return std::ranges::any_of(match.arms, [&](const auto& arm) {
+                return arm.pat_kind == kind && arm.int_val == tag && arm.union_member_idx == member;
+            });
+        };
+        if (covers(Kind::Wildcard)) return true;
+        const auto type = match.scrutinee->type;
+        if (type == tp_.bool_type()) return covers(Kind::Bool, 0) && covers(Kind::Bool, 1);
+        if (as<sema::OptionTypeSem>(type)) return covers(Kind::Some) && covers(Kind::None);
+        if (as<sema::ResultTypeSem>(type)) return covers(Kind::Ok) && covers(Kind::Err);
+        if (const auto* en = as<sema::EnumTypeSem>(type)) {
+            for (size_t tag = 0; tag < en->variants.size(); ++tag) {
+                if (!covers(Kind::EnumVariant, tag)) return false;
+            }
+            return true;
+        }
+        if (const auto* eu = as<sema::ErrorUnionTypeSem>(type)) {
+            for (size_t member = 0; member < eu->members.size(); ++member) {
+                const auto* en = as<sema::EnumTypeSem>(eu->members[member]);
+                for (size_t tag = 0; tag < en->variants.size(); ++tag) {
+                    if (!covers(Kind::ErrorUnionVariant, tag, member)) return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    ir::IrExprPtr inline_match(KirLine& line, const Scope& scope) {
+        const auto type = parse_ty(line);
+        ir::IrMatch match{parse_expr(line, scope), {}};
+        require_value(match.scrutinee->type, line);
+        bool has_default = false;
+        while (line.peek() != ')') {
+            if (has_default) line.fail("default must be the last match arm");
+            line.expect('(');
+            const auto key = line.word();
+            auto arm_scope = scope;
+            ir::IrMatchArm arm;
+            if (key == "default") has_default = true;
+            else if (key == "arm") pattern(arm, line, arm_scope, match.scrutinee->type);
+            else line.fail("expected an arm or default");
+            auto branch = expression_branch(line, arm_scope, type);
+            line.expect(')');
+            arm.body_stmts = std::move(branch.stmts);
+            arm.body_tail = std::move(branch.tail);
+            match.arms.push_back(std::move(arm));
+        }
+        if (match.arms.empty()) line.fail("match requires at least one arm");
+        return expr(type, std::move(match));
+    }
+
+    void with_mem(KirLine& line, Scope& inner, ir::IrWithExpr& with) {
+        with.mem_push = parse_expr(line, inner);
+        check_type(tp_.arena_mgr_type(), with.mem_push->type, line);
+        inner.cleanups.emplace_back(ir::IrMemPop{});
+    }
+
+    void with_context(KirLine& line, Scope& inner, ir::IrWithExpr& with) {
+        const auto id = unsigned_int(line, line.word());
+        auto value = parse_expr(line, inner);
+        check_context_type(id, value->type, line);
+        with.pushes.push_back({id, std::move(value)});
+        inner.cleanups.emplace_back(ir::IrContextPop{id});
+    }
+
+    ir::IrExprPtr with_expression(KirLine& line, Scope inner) {
+        const auto type = parse_ty(line);
+        ir::IrWithExpr with;
+        if (take_form(line, "mem")) {
+            if (line.peek() == '(') with_mem(line, inner, with);
+            else if (line.word() != "none") line.fail("expected an arena expression or none");
+            line.expect(')');
+        } else if (line.word() != "none") {
+            line.fail("expected a (mem ...) clause or none");
+        }
+        while (take_form(line, "ctx")) {
+            with_context(line, inner, with);
+            line.expect(')');
+        }
+        // The body runs with every binding active. IrWithExpr pops them on normal
+        // completion, so the block only appends its own defers on fallthrough.
+        auto block = inline_block(line, inner, type);
+        const bool exits = !falls_through(block.stmts) || (block.tail && !falls_through(*block.tail));
+        if (block.tail && block.tail->type != type) {
+            // IrWithExpr forwards the tail as-is. Coerce while the context is active.
+            block.tail = save_value(block.stmts, std::move(block.tail), type);
+        }
+        with.body_stmts = std::move(block.stmts);
+        with.body_tail = std::move(block.tail);
+        auto result = expr(type, std::move(with));
+        if (type == tp_.void_type() || !exits) return result;
+
+        // A non-void with that always exits has no LLVM value. Give its enclosing
+        // expression a typed continuation, which has no reachable path.
+        Body taken;
+        append(taken, ir::IrExprStmt{std::move(result)});
+        return expr(type, ir::IrIfExpr{expr(tp_.bool_type(), ir::IrBoolLit{true}), std::move(taken), {}, {}, {}});
+    }
+
     void emit_cleanups(const Scope& scope, size_t base, Body& out) {
         for (size_t i = scope.cleanups.size(); i > base; --i) {
             const auto& cleanup = scope.cleanups[i - 1];
@@ -2551,7 +2655,25 @@ private:
         }
     }
 
-    static bool falls_through(const Body& body) {
+    bool falls_through(const ir::IrExpr& value) const {
+        if (const auto* with = std::get_if<ir::IrWithExpr>(&value.kind)) {
+            return falls_through(with->body_stmts) && (!with->body_tail || falls_through(*with->body_tail));
+        }
+        if (const auto* branch = std::get_if<ir::IrIfExpr>(&value.kind)) {
+            const bool yes = falls_through(branch->then_stmts) && (!branch->then_tail || falls_through(*branch->then_tail));
+            const bool no = falls_through(branch->else_stmts) && (!branch->else_tail || falls_through(*branch->else_tail));
+            if (const auto* cond = std::get_if<ir::IrBoolLit>(&branch->cond->kind)) return cond->value ? yes : no;
+            return yes || no;
+        }
+        if (const auto* match = std::get_if<ir::IrMatch>(&value.kind)) {
+            return !exhaustive(*match) || std::ranges::any_of(match->arms, [&](const auto& arm) {
+                return falls_through(arm.body_stmts) && (!arm.body_tail || falls_through(*arm.body_tail));
+            });
+        }
+        return true;
+    }
+
+    bool falls_through(const Body& body) const {
         for (const auto& stmt : body) {
             if (std::holds_alternative<ir::IrReturn>(stmt->kind) ||
                 std::holds_alternative<ir::IrBreak>(stmt->kind) ||
@@ -2562,7 +2684,17 @@ private:
                 if (!falls_through(block->stmts)) return false;
             }
             if (const auto* branch = std::get_if<ir::IrIf>(&stmt->kind)) {
-                if (!falls_through(branch->then_stmts) && !falls_through(branch->else_stmts)) return false;
+                if (const auto* cond = std::get_if<ir::IrBoolLit>(&branch->cond->kind)) {
+                    if (!falls_through(cond->value ? branch->then_stmts : branch->else_stmts)) return false;
+                } else if (!falls_through(branch->then_stmts) && !falls_through(branch->else_stmts)) {
+                    return false;
+                }
+            }
+            if (const auto* statement = std::get_if<ir::IrExprStmt>(&stmt->kind)) {
+                if (!falls_through(*statement->expr)) return false;
+            }
+            if (const auto* binding = std::get_if<ir::IrLet>(&stmt->kind)) {
+                if (!falls_through(*binding->init)) return false;
             }
         }
         return true;
@@ -2576,7 +2708,11 @@ private:
     }
 
     Branch expression_branch(KirLine& line, const Scope& scope, Type type) {
-        if (take_form(line, "block")) return inline_block_body(line, scope, type);
+        if (take_form(line, "block")) {
+            auto block = inline_block_body(line, scope, type);
+            line.expect(')');
+            return block;
+        }
         auto value = parse_expr(line, scope);
         check_assignment(type, value->type, line);
         return {{}, std::move(value)};
@@ -2584,13 +2720,13 @@ private:
 
     Branch inline_block(KirLine& line, const Scope& scope, Type type) {
         if (!take_form(line, "block")) line.fail("expected a (block ...) body");
-        return inline_block_body(line, scope, type);
+        auto block = inline_block_body(line, scope, type);
+        line.expect(')');
+        return block;
     }
 
     Body statement_block(KirLine& line, const Scope& scope) {
-        auto block = inline_block(line, scope, tp_.void_type());
-        if (block.tail) append(block.stmts, ir::IrExprStmt{std::move(block.tail)});
-        return std::move(block.stmts);
+        return inline_block(line, scope, tp_.void_type()).stmts;
     }
 
     ir::IrExprPtr save_value(Body& body, ir::IrExprPtr value, Type type) {
@@ -2614,18 +2750,15 @@ private:
             inline_statement(key, line, scope, branch.stmts);
             line.expect(')');
         }
-        line.expect(')');
         if (!branch.tail && type != tp_.void_type() && falls_through(branch.stmts)) {
             line.fail("a value-producing block requires a tail or a control-flow exit");
         }
-        if (branch.tail && scope.cleanups.size() > base) {
+        if (branch.tail && type == tp_.void_type()) {
+            append(branch.stmts, ir::IrExprStmt{std::move(branch.tail)});
+        } else if (branch.tail && scope.cleanups.size() > base) {
             // Evaluate the tail with its scope still active and preserve its value across defers.
-            if (type == tp_.void_type()) {
-                append(branch.stmts, ir::IrExprStmt{std::move(branch.tail)});
-            } else {
-                const auto tail_type = branch.tail->type;
-                branch.tail = save_value(branch.stmts, std::move(branch.tail), tail_type);
-            }
+            const auto tail_type = branch.tail->type;
+            branch.tail = save_value(branch.stmts, std::move(branch.tail), tail_type);
         }
         emit_cleanups(scope, base, branch.stmts);
         return branch;
@@ -2644,6 +2777,15 @@ private:
             auto loop = scope;
             loop.loop_base = loop.cleanups.size();
             append(body, ir::IrWhile{std::move(cond), statement_block(line, loop)});
+        } else if (key == "for") {
+            auto loop = scope;
+            auto range = for_header(line, loop);
+            range.body = statement_block(line, loop);
+            append(body, std::move(range));
+        } else if (key == "block") {
+            append(body, ir::IrBlock{inline_block_body(line, scope, tp_.void_type()).stmts});
+        } else if (key == "match") {
+            append(body, ir::IrExprStmt{inline_match(line, scope)});
         } else if (key == "defer") {
             const auto start = line;
             Scope deferred{scope.vars, {}, std::nullopt, true};
@@ -2652,6 +2794,18 @@ private:
         } else {
             line.fail("unexpected inline statement " + key);
         }
+    }
+
+    ir::IrForRange for_header(KirLine& line, Scope& loop) {
+        const auto name = line.word();
+        auto start = parse_expr(line, loop);
+        auto end = parse_expr(line, loop);
+        check_type(tp_.i64_type(), start->type, line);
+        check_type(tp_.i64_type(), end->type, line);
+        const auto inclusive = flag(line, line.word());
+        loop.loop_base = loop.cleanups.size();
+        auto binding = bind(loop, name, tp_.i64_type());
+        return {std::move(binding), std::move(start), std::move(end), inclusive, {}};
     }
 
     Body parse_block(size_t& i, Scope scope, std::initializer_list<std::string_view> endings) {
@@ -2736,19 +2890,12 @@ private:
         } else if (legacy_) {
             line.fail("unexpected KIR 1 statement " + key);
         } else if (key == "FOR") {
-            const auto name = line.word();
-            auto start = parse_expr(line, scope);
-            auto end = parse_expr(line, scope);
-            check_type(tp_.i64_type(), start->type, line);
-            check_type(tp_.i64_type(), end->type, line);
-            const auto inclusive = flag(line, line.word());
-            line.end();
             auto loop = scope;
-            loop.loop_base = loop.cleanups.size();
-            auto binding = bind(loop, name, tp_.i64_type());
-            auto statements = parse_block(i, std::move(loop), {"ENDFOR"});
+            auto range = for_header(line, loop);
+            line.end();
+            range.body = parse_block(i, std::move(loop), {"ENDFOR"});
             expect_directive(i, "ENDFOR");
-            append(body, ir::IrForRange{std::move(binding), std::move(start), std::move(end), inclusive, std::move(statements)});
+            append(body, std::move(range));
         } else if (key == "DEFER") {
             line.end();
             const auto start = i;
@@ -2761,17 +2908,8 @@ private:
             auto inner = scope;
             ir::IrWithExpr with;
             const bool mem = key == "WITH_MEM";
-            if (mem) {
-                with.mem_push = parse_expr(line, scope);
-                check_type(tp_.arena_mgr_type(), with.mem_push->type, line);
-                inner.cleanups.emplace_back(ir::IrMemPop{});
-            } else {
-                const auto id = unsigned_int(line, line.word());
-                auto value = parse_expr(line, scope);
-                check_context_type(id, value->type, line);
-                with.pushes.push_back({id, std::move(value)});
-                inner.cleanups.emplace_back(ir::IrContextPop{id});
-            }
+            if (mem) with_mem(line, inner, with);
+            else with_context(line, inner, with);
             line.end();
             // IrWithExpr emits the pop on fallthrough. The cleanup stack handles early exits.
             const auto* ending = mem ? "ENDWITH_MEM" : "ENDWITH_CTX";
