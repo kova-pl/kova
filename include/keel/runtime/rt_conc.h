@@ -30,6 +30,18 @@ void keel_cancel_init_shielded(keel_cancel_state_t* cs, int64_t own_deadline_ns)
 void keel_cancel_trigger(keel_cancel_state_t* cs);
 bool keel_cancel_is_canceled(const keel_cancel_state_t* cs);
 
+/* A parent must outlive its descendants. A subscription may be notified by
+ * any thread, including inline during subscribe if cancellation already won.
+ * Returns NULL after inline notification or for a NULL state. Otherwise the
+ * caller must unsubscribe before reclaiming the state or callback argument.
+ * Callbacks must return promptly and must not park or unsubscribe.
+ * Unsubscribe waits for an in-flight callback to finish. */
+typedef struct keel_cancel_subscription keel_cancel_subscription_t;
+typedef void (*keel_cancel_notify_fn)(void* arg);
+keel_cancel_subscription_t* keel_cancel_subscribe(keel_cancel_state_t* cs,
+                                                  keel_cancel_notify_fn notify, void* arg);
+void keel_cancel_unsubscribe(keel_cancel_subscription_t* subscription);
+
 // Explicit CancelSource (token attaches to lexical tree; children cannot cancel parent)
 typedef struct {
     keel_cancel_state_t state;

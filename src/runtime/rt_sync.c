@@ -1,5 +1,7 @@
-#include "keel/runtime/rt_sync.h"
+#include "keel/runtime/rt_conc.h"
+#include "keel/runtime/rt_internal.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 void keel_wait_queue_init(keel_wait_queue_t* q) { memset(q, 0, sizeof(*q)); }
@@ -171,48 +173,161 @@ int64_t keel_singleflight_do(keel_singleflight_t* sf, int64_t key, keel_sf_loade
     return val;
 }
 
-#include "keel/runtime/rt_conc.h"
+/* Only live subscriptions enter the registry. A child with no waiters
+ * needs no registration or destructor, and a parent never retains a child
+ * stack address after its last subscription is removed. */
+struct keel_cancel_subscription {
+    keel_cancel_subscription_t* prev;
+    keel_cancel_subscription_t* next;
+    keel_cancel_state_t* state;
+    keel_cancel_notify_fn notify;
+    void* arg;
+    bool linked;
+    bool firing;
+};
+
+static keel_os_mutex_t cancel_gate;
+static keel_os_cond_t cancel_drained;
+static keel_cancel_subscription_t* subscriptions;
+
+static void sync_init(void) {
+    if (!keel_os_mutex_init(&cancel_gate) || !keel_os_cond_init(&cancel_drained)) abort();
+}
+
+#if defined(_WIN32)
+static BOOL CALLBACK sync_init_win(PINIT_ONCE once, PVOID arg, PVOID* context) {
+    (void)once;
+    (void)arg;
+    (void)context;
+    sync_init();
+    return TRUE;
+}
+
+static void sync_ensure_init(void) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    if (!InitOnceExecuteOnce(&once, sync_init_win, NULL, NULL)) abort();
+}
+#else
+static void sync_ensure_init(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    if (pthread_once(&once, sync_init)) abort();
+}
+#endif
+
+static bool cancel_is_set_locked(const keel_cancel_state_t* cs) {
+    for (; cs; cs = cs->shielded ? NULL : cs->parent) {
+        if (cs->canceled) return true;
+    }
+    return false;
+}
+
+static void cancel_unlink_locked(keel_cancel_subscription_t* sub) {
+    if (sub->prev) sub->prev->next = sub->next;
+    else subscriptions = sub->next;
+    if (sub->next) sub->next->prev = sub->prev;
+    sub->linked = false;
+}
+
+static bool cancel_attach(keel_cancel_subscription_t* sub, keel_cancel_state_t* state,
+                          keel_cancel_notify_fn notify, void* arg) {
+    *sub = (keel_cancel_subscription_t){.state = state, .notify = notify, .arg = arg};
+    if (!state) return false;
+    sync_ensure_init();
+    keel_os_mutex_lock(&cancel_gate);
+    bool canceled = cancel_is_set_locked(state);
+    if (!canceled) {
+        sub->next = subscriptions;
+        if (subscriptions) subscriptions->prev = sub;
+        subscriptions = sub;
+        sub->linked = true;
+    }
+    keel_os_mutex_unlock(&cancel_gate);
+    if (canceled) notify(arg);
+    return !canceled;
+}
+
+static void cancel_detach(keel_cancel_subscription_t* sub) {
+    keel_os_mutex_lock(&cancel_gate);
+    if (sub->linked) cancel_unlink_locked(sub);
+    while (sub->firing) keel_os_cond_wait(&cancel_drained, &cancel_gate, 0);
+    keel_os_mutex_unlock(&cancel_gate);
+}
 
 void keel_cancel_init(keel_cancel_state_t* cs, keel_cancel_state_t* parent, int64_t deadline_ns) {
     memset(cs, 0, sizeof(*cs));
     cs->parent = parent;
     cs->deadline_ns = deadline_ns;
-    if (parent) {
-        if (parent->deadline_ns > 0 && (deadline_ns == 0 || parent->deadline_ns < deadline_ns)) {
-            cs->deadline_ns = parent->deadline_ns;
-        }
-        if (parent->canceled) cs->canceled = true;
-        if (parent->child_count < KEEL_CANCEL_MAX_CHILDREN) {
-            parent->children[parent->child_count++] = cs;
-        }
+    /* Parent links and deadlines are immutable once published. */
+    if (parent && parent->deadline_ns > 0 &&
+        (deadline_ns <= 0 || parent->deadline_ns < deadline_ns)) {
+        cs->deadline_ns = parent->deadline_ns;
     }
-    keel_wait_queue_init(&cs->waiters);
 }
 
 void keel_cancel_init_shielded(keel_cancel_state_t* cs, int64_t own_deadline_ns) {
-    memset(cs, 0, sizeof(*cs));
+    keel_cancel_init(cs, NULL, own_deadline_ns);
     cs->shielded = true;
-    cs->parent = NULL;
-    cs->deadline_ns = own_deadline_ns;
-    keel_wait_queue_init(&cs->waiters);
 }
 
 void keel_cancel_trigger(keel_cancel_state_t* cs) {
-    if (!cs || cs->canceled) return;
-    cs->canceled = true;
-    keel_wait_queue_wake_all(&cs->waiters);
-    for (size_t i = 0; i < cs->child_count; ++i) {
-        if (cs->children[i] && !cs->children[i]->shielded) {
-            keel_cancel_trigger(cs->children[i]);
-        }
+    if (!cs) return;
+    sync_ensure_init();
+    keel_os_mutex_lock(&cancel_gate);
+    if (cs->canceled) {
+        keel_os_mutex_unlock(&cancel_gate);
+        return;
     }
+    cs->canceled = true;
+    keel_wait_queue_t legacy_waiters = cs->waiters;
+    keel_wait_queue_init(&cs->waiters);
+    keel_cancel_subscription_t* pending = NULL;
+    for (keel_cancel_subscription_t* sub = subscriptions; sub;) {
+        keel_cancel_subscription_t* next = sub->next;
+        if (cancel_is_set_locked(sub->state)) {
+            cancel_unlink_locked(sub);
+            sub->firing = true;
+            sub->next = pending;
+            pending = sub;
+        }
+        sub = next;
+    }
+    keel_os_mutex_unlock(&cancel_gate);
+
+    while (pending) {
+        keel_cancel_subscription_t* sub = pending;
+        pending = sub->next;
+        sub->notify(sub->arg);
+        keel_os_mutex_lock(&cancel_gate);
+        sub->firing = false;
+        keel_os_cond_broadcast(&cancel_drained);
+        keel_os_mutex_unlock(&cancel_gate);
+    }
+    keel_wait_queue_wake_all(&legacy_waiters);
 }
 
 bool keel_cancel_is_canceled(const keel_cancel_state_t* cs) {
     if (!cs) return false;
-    if (cs->canceled) return true;
-    if (!cs->shielded && cs->parent) return keel_cancel_is_canceled(cs->parent);
-    return false;
+    sync_ensure_init();
+    keel_os_mutex_lock(&cancel_gate);
+    bool canceled = cancel_is_set_locked(cs);
+    keel_os_mutex_unlock(&cancel_gate);
+    return canceled;
+}
+
+keel_cancel_subscription_t* keel_cancel_subscribe(keel_cancel_state_t* cs,
+                                                  keel_cancel_notify_fn notify, void* arg) {
+    if (!cs || !notify) return NULL;
+    keel_cancel_subscription_t* sub = malloc(sizeof(*sub));
+    if (!sub) abort();
+    if (cancel_attach(sub, cs, notify, arg)) return sub;
+    free(sub);
+    return NULL;
+}
+
+void keel_cancel_unsubscribe(keel_cancel_subscription_t* sub) {
+    if (!sub) return;
+    cancel_detach(sub);
+    free(sub);
 }
 
 void keel_cancel_source_init(keel_cancel_source_t* src) {
