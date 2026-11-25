@@ -1,0 +1,204 @@
+//! Deterministic Milestone 3C standard-library checks.
+
+import std.cache
+import std.compress
+import std.encoding
+import std.mem
+import std.resilience
+import std.text
+
+fn require(label: String, passed: bool) -> void {
+    if !passed { println("FAIL: " ++ label) }
+    assert_eq(if passed { 1 } else { 0 }, 1)
+}
+
+fn repeated(text: String, doublings: i64) -> String {
+    let mut result = text
+    let mut i = 0
+    while i < doublings {
+        result = result ++ result
+        i += 1
+    }
+    return result
+}
+
+fn test_gzip() -> Result[void, CompressErr] {
+    let gzip = gzip_wrap_stored("123456789")
+    require("RFC stored framing and CRC-32 vector",
+        gzip == "1f8b08000000000000ff010900f6ff3132333435363738392639f4cb09000000")
+    require("exact gzip quota", try gzip_unwrap_bounded(gzip, 9) == "123456789")
+    require("empty gzip at zero quota", try gzip_unwrap_bounded(gzip_wrap_stored(""), 0) == "")
+    require("gzip rejects declared expansion", match gzip_unwrap_bounded(gzip, 8) {
+        Err(e) => e == CompressErr.QuotaExceeded,
+        Ok(_) => false,
+    })
+    require("gzip verifies CRC", match gzip_unwrap_bounded(
+        byte_slice(gzip, 0, byte_len(gzip) - 16) ++ "0039f4cb09000000", 9
+    ) {
+        Err(e) => e == CompressErr.ChecksumMismatch,
+        Ok(_) => false,
+    })
+    require("gzip verifies ISIZE", match gzip_unwrap_bounded(
+        byte_slice(gzip, 0, byte_len(gzip) - 8) ++ "08000000", 9
+    ) {
+        Err(e) => e == CompressErr.ChecksumMismatch,
+        Ok(_) => false,
+    })
+    require("gzip rejects bad magic", match gzip_unwrap_bounded("00" ++ byte_slice(gzip, 2, byte_len(gzip)), 9) {
+        Err(e) => e == CompressErr.Malformed,
+        Ok(_) => false,
+    })
+    require("gzip rejects concatenated members", match gzip_unwrap_bounded(gzip ++ gzip, 18) {
+        Err(e) => e == CompressErr.Malformed,
+        Ok(_) => false,
+    })
+    let multi = repeated("a", 16) ++ "猫"
+    require("gzip multiblock", try gzip_unwrap_bounded(gzip_wrap_stored(multi), byte_len(multi)) == multi)
+    let split_utf8 = byte_slice(multi, 0, 65534) ++ "猫"
+    require("gzip UTF-8 split across blocks",
+        try gzip_unwrap_bounded(gzip_wrap_stored(split_utf8), byte_len(split_utf8)) == split_utf8)
+    println("std.compress gzip PASS")
+    return Ok(void)
+}
+
+fn test_lz() -> Result[void, CompressErr] {
+    let data = repeated("{\"level\":\"info\",\"message\":\"注文 ready\"}\n", 8)
+    let encoded = lz_compress(data)
+    require("LZ compresses repetitive JSON logs", byte_len(encoded) < byte_len(data) / 5)
+    require("LZ round-trip", try lz_decompress_bounded(encoded, byte_len(data)) == data)
+    require("LZ overlapping backreference", try lz_decompress_bounded("LZ101a8001", 5) == "aaaaa")
+    require("LZ empty at zero quota", try lz_decompress_bounded(lz_compress(""), 0) == "")
+    require("LZ rejects the same payload below its decoded size", match lz_decompress_bounded(encoded, byte_len(data) - 1) {
+        Err(e) => e == CompressErr.QuotaExceeded,
+        Ok(_) => false,
+    })
+    require("LZ rejects forward copy", match lz_decompress_bounded("LZ18001", 200) {
+        Err(e) => e == CompressErr.Malformed,
+        Ok(_) => false,
+    })
+    require("LZ rejects truncated literal", match lz_decompress_bounded("LZ104abc", 200) {
+        Err(e) => e == CompressErr.Malformed,
+        Ok(_) => false,
+    })
+    println("std.compress LZSS PASS")
+    return Ok(void)
+}
+
+fn unsafe_tar_path(path: String) -> bool {
+    return match tar_validate_entry_path(path) {
+        Err(e) => e == CompressErr.UnsafePath,
+        Ok(_) => false,
+    }
+}
+
+fn test_tar() -> Result[void, CompressErr] {
+    require("tar confinement", unsafe_tar_path("../escape") && unsafe_tar_path("a/../escape") &&
+        unsafe_tar_path("/absolute") && unsafe_tar_path("C:/absolute") && unsafe_tar_path("a\\escape"))
+    let nul = hex_decode("61002f62") catch |_| { return Err(CompressErr.Malformed) }
+    require("tar path rejects embedded NUL", match tar_validate_entry_path_bytes(nul) {
+        Err(e) => e == CompressErr.UnsafePath,
+        Ok(_) => false,
+    })
+
+    let path = repeated("logs", 5) ++ "/today.json"
+    let tar = try tar_pack_entry(path, "猫", 3)
+    let entry = try tar_unpack_bounded(tar, 3)
+    require("ustar prefix and text round-trip", entry.path == path && entry.data == "猫")
+    require("ustar output quota", match tar_unpack_bounded(tar, 2) {
+        Err(e) => e == CompressErr.QuotaExceeded,
+        Ok(_) => false,
+    })
+    require("ustar input quota", match tar_pack_entry(path, "猫", 2) {
+        Err(e) => e == CompressErr.QuotaExceeded,
+        Ok(_) => false,
+    })
+    let safe = try tar_pack_entry("..a/x", "", 0)
+    // Permute the name bytes to "../ax" while preserving the tar checksum.
+    let traversal = "2e2e2f6178" ++ byte_slice(safe, 10, byte_len(safe))
+    require("ustar validates decoded paths", match tar_unpack_bounded(traversal, 0) {
+        Err(e) => e == CompressErr.UnsafePath,
+        Ok(_) => false,
+    })
+    require("ustar rejects corrupt checksum", match tar_unpack_bounded(
+        "61" ++ byte_slice(safe, 2, byte_len(safe)), 0
+    ) {
+        Err(e) => e == CompressErr.ChecksumMismatch,
+        Ok(_) => false,
+    })
+    require("ustar rejects a second entry", match tar_unpack_bounded(
+        byte_slice(safe, 0, 1024) ++ safe, 0
+    ) {
+        Err(e) => e == CompressErr.Malformed,
+        Ok(_) => false,
+    })
+    println("std.compress ustar PASS")
+    return Ok(void)
+}
+
+fn test_cache() -> void {
+    let cache = Cache.create(2)
+    defer cache.destroy()
+    let arena = ArenaMgr.create(4096)
+    with (mem: arena) {
+        cache.put("a", "al" ++ "pha", 0, 50)
+        cache.put("b", "beta", 0, 50)
+    }
+    arena.destroy()
+    require("cache hit and owned storage", (cache.get("a", 10) orelse "") == "alpha")
+    cache.put("c", "gamma", 10, 50)
+    require("cache evicts least recently used key", cache.get("b", 10) == None && cache.len() == 2)
+    let snapshot = cache.get("c", 15) orelse ""
+    cache.put("c", "updated", 16, 50)
+    require("cache snapshots survive updates", snapshot == "gamma" && (cache.get("c", 20) orelse "") == "updated")
+    require("TTL expiry at exact deadline", cache.get("a", 50) == None && cache.len() == 1)
+    require("cache stats", cache.hits() == 3 && cache.misses() == 2 && cache.evictions() == 1)
+    cache.put("c", "", 51, 0)
+    require("zero TTL removes existing key", cache.len() == 0 && cache.evictions() == 1)
+    let zero = Cache.create(0)
+    defer zero.destroy()
+    zero.put("key", "value", 0, 1)
+    require("zero capacity", zero.get("key", 0) == None && zero.len() == 0 && zero.misses() == 1)
+    println("std.cache PASS")
+}
+
+fn test_resilience() -> void {
+    let bucket = TokenBucket.create(2, 4)
+    defer bucket.destroy()
+    require("token bucket starts full", bucket.allow(0) && bucket.allow(0) && !bucket.allow(0))
+    require("token bucket preserves fractional credit", !bucket.allow(100000000) &&
+        !bucket.allow(249999999) && bucket.allow(250000000))
+    require("clock regression adds no refill", !bucket.allow(200000000) && !bucket.allow(250000001))
+    require("refill is capped", bucket.allow(4000000000) && bucket.allow(4000000000) && !bucket.allow(4000000000))
+
+    let breaker = CircuitBreaker.create(2, 100)
+    defer breaker.destroy()
+    require("breaker starts closed", breaker.state() == CircuitState.Closed && breaker.allow(0))
+    breaker.record_failure(0)
+    breaker.record_success()
+    require("success resets consecutive failures", breaker.allow(1))
+    breaker.record_failure(1)
+    require("closed below the threshold", breaker.state() == CircuitState.Closed && breaker.allow(2))
+    breaker.record_failure(2)
+    require("open through cooldown", breaker.state() == CircuitState.Open && !breaker.allow(101))
+    require("one half-open probe at deadline", breaker.allow(102) &&
+        breaker.state() == CircuitState.HalfOpen && !breaker.allow(102))
+    breaker.record_failure(103)
+    require("failed probe restarts cooldown", !breaker.allow(202) && breaker.allow(203))
+    breaker.record_success()
+    require("successful probe closes breaker", breaker.state() == CircuitState.Closed && breaker.allow(204))
+
+    require("exponential backoff saturates", backoff_delay_ms(0, 20, 1000) == 20 &&
+        backoff_delay_ms(5, 20, 1000) == 640 && backoff_delay_ms(6, 20, 1000) == 1000 &&
+        backoff_delay_ms(900, 1, 9223372036854775807) == 9223372036854775807)
+    println("std.resilience PASS")
+}
+
+fn main() -> i64 {
+    test_gzip() catch |_| { require("gzip checks", false) }
+    test_lz() catch |_| { require("LZ checks", false) }
+    test_tar() catch |_| { require("ustar checks", false) }
+    test_cache()
+    test_resilience()
+    println("std resilience demo PASS")
+    return 0
+}
