@@ -83,6 +83,10 @@ typedef struct {
 bool keel_rt_record_fatal_packet(const char* kind, const char* message,
                                  uint64_t domain_id, uint64_t task_id);
 const keel_fatal_packet_t* keel_rt_get_fatal_packet(void);
+/* The packet owner calls this after writing the diagnostic. */
+void keel_rt_mark_fatal_emitted(void);
+/* Returns false on reentry by the owner or after the bounded wait expires. */
+bool keel_rt_wait_fatal_emitted(void);
 void keel_rt_reset_fatal_packet_for_test(void);
 
 void keel_rt_domain_boot(void);

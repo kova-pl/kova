@@ -72,6 +72,9 @@ void keel_trap(const char* msg) {
         keel_trap_write(prefix, sizeof(prefix) - 1);
         keel_trap_write(packet->message, strlen(packet->message));
         keel_trap_write("\n", 1);
+        keel_rt_mark_fatal_emitted();
+    } else {
+        keel_rt_wait_fatal_emitted();
     }
     _Exit(101);
 }

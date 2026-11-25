@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define BUDGET_CLOSED (UINT32_C(1) << 31)
 
@@ -130,9 +131,10 @@ bool keel_task_budget_release(keel_task_scope_t* scope, int64_t bytes) {
     return !scope || bytes <= 0 || task_budget_adjust(scope, -bytes);
 }
 
-enum { FATAL_EMPTY, FATAL_WRITING, FATAL_READY };
+enum { FATAL_EMPTY, FATAL_READY, FATAL_EMITTED };
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "fatal packet requires lock-free publication");
 static _Atomic unsigned int fatal_state;
+static _Atomic(keel_os_thread_id_t) fatal_owner;
 static keel_fatal_packet_t fatal_packet;
 
 static void fatal_copy(char* dst, size_t capacity, const char* src) {
@@ -148,13 +150,13 @@ static void fatal_copy(char* dst, size_t capacity, const char* src) {
 
 bool keel_rt_record_fatal_packet(const char* kind, const char* message,
                                  uint64_t domain_id, uint64_t task_id) {
-    unsigned int expected = FATAL_EMPTY;
-    if (!atomic_compare_exchange_strong_explicit(&fatal_state, &expected, FATAL_WRITING,
+    keel_os_thread_id_t tid = keel_os_thread_id();
+    keel_os_thread_id_t expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&fatal_owner, &expected, tid,
                                                   memory_order_relaxed, memory_order_relaxed)) return false;
     fatal_copy(fatal_packet.kind, sizeof(fatal_packet.kind), kind);
     fatal_copy(fatal_packet.message, sizeof(fatal_packet.message), message);
     fatal_packet.domain_id = domain_id;
-    keel_os_thread_id_t tid = keel_os_thread_id();
     _Static_assert(sizeof(tid) <= sizeof(fatal_packet.thread_id), "unsupported OS thread ID width");
     memcpy(&fatal_packet.thread_id, &tid, sizeof(tid));
     fatal_packet.task_id = task_id;
@@ -164,13 +166,36 @@ bool keel_rt_record_fatal_packet(const char* kind, const char* message,
 }
 
 const keel_fatal_packet_t* keel_rt_get_fatal_packet(void) {
-    return atomic_load_explicit(&fatal_state, memory_order_acquire) == FATAL_READY
+    return atomic_load_explicit(&fatal_state, memory_order_acquire) >= FATAL_READY
         ? &fatal_packet : NULL;
+}
+
+void keel_rt_mark_fatal_emitted(void) {
+    if (atomic_load_explicit(&fatal_owner, memory_order_relaxed) == keel_os_thread_id() &&
+        atomic_load_explicit(&fatal_state, memory_order_relaxed) == FATAL_READY) {
+        atomic_store_explicit(&fatal_state, FATAL_EMITTED, memory_order_release);
+    }
+}
+
+bool keel_rt_wait_fatal_emitted(void) {
+    keel_os_thread_id_t owner = atomic_load_explicit(&fatal_owner, memory_order_relaxed);
+    if (!owner || owner == keel_os_thread_id()) return false;
+    uint64_t start = keel_monotonic_now_ns();
+    while (atomic_load_explicit(&fatal_state, memory_order_acquire) != FATAL_EMITTED) {
+        if (keel_monotonic_now_ns() - start >= UINT64_C(500000000)) return false;
+#if defined(_WIN32)
+        Sleep(1);
+#else
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+#endif
+    }
+    return true;
 }
 
 void keel_rt_reset_fatal_packet_for_test(void) {
     memset(&fatal_packet, 0, sizeof(fatal_packet));
     atomic_store_explicit(&fatal_state, FATAL_EMPTY, memory_order_relaxed);
+    atomic_store_explicit(&fatal_owner, 0, memory_order_relaxed);
 }
 
 void keel_rt_enter_shared_write_lock(void) {

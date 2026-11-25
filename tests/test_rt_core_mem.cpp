@@ -140,6 +140,29 @@ static void test_concurrent_allocator_audit() {
     check(keel_test_domain_audit(&domain, nullptr, 0), "concurrent allocations are balanced");
 }
 
+static void test_fatal_emission() {
+    using namespace std::chrono_literals;
+    keel_rt_reset_fatal_packet_for_test();
+    check(keel_rt_record_fatal_packet("RuntimeTrap", "first", 1, 0), "claim the fatal diagnostic");
+    check(!keel_rt_wait_fatal_emitted(), "owner never waits on a reentrant trap");
+    std::binary_semaphore waiting{0}, returned{0};
+    std::thread competing([&] {
+        check(!keel_rt_record_fatal_packet("RuntimeTrap", "second", 1, 0), "second trap loses");
+        keel_rt_mark_fatal_emitted();
+        waiting.release();
+        check(keel_rt_wait_fatal_emitted(), "second OS thread observes emission by the owner");
+        returned.release();
+    });
+    check(waiting.try_acquire_for(2s) && !returned.try_acquire_for(20ms),
+          "competing trap waits for diagnostic emission");
+    keel_rt_mark_fatal_emitted();
+    check(returned.try_acquire_for(2s), "emission releases the competing trap");
+    competing.join();
+    check(std::strcmp(keel_rt_get_fatal_packet()->message, "first") == 0,
+          "published packet stays readable after emission");
+    keel_rt_reset_fatal_packet_for_test();
+}
+
 static void test_fatal_packet() {
     keel_fault_alloc_t fault;
     keel_fault_alloc_init(&fault, keel_system_allocator(), 0, 0);
@@ -757,6 +780,7 @@ int main() {
     test_domain_shutdown();
     test_concurrent_allocator_audit();
     test_fatal_packet();
+    test_fatal_emission();
     test_chunk_and_budget_race();
     test_chunk_watermark_and_freeze();
     test_slab_generations_and_borrows();
