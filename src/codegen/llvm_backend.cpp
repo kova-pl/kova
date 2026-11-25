@@ -689,9 +689,10 @@ private:
         return builder_.CreateLoad(ut, slot);
     }
 
-    llvm::Value* emit_overflow_op(llvm::Intrinsic::ID id, llvm::Value* l, llvm::Value* r) {
+    llvm::Value* emit_overflow_op(llvm::Intrinsic::ID id, llvm::Value* l, llvm::Value* r,
+                                  const char* message = "integer overflow") {
         auto* pair = builder_.CreateIntrinsic(id, {l->getType()}, {l, r});
-        emit_trap_branch(builder_.CreateExtractValue(pair, 1), "integer overflow");
+        emit_trap_branch(builder_.CreateExtractValue(pair, 1), message);
         return builder_.CreateExtractValue(pair, 0);
     }
 
@@ -930,7 +931,13 @@ private:
                 } else if constexpr (std::is_same_v<T, ir::IrUnary>) {
                     llvm::Value* v = emit_expr(*e.operand);
                     if (e.op == TokenKind::Minus) {
-                        return tp_.is_float_type(expr.type) ? builder_.CreateFNeg(v) : builder_.CreateNeg(v);
+                        if (tp_.is_float_type(expr.type)) return builder_.CreateFNeg(v);
+                        if (tp_.is_signed_int(expr.type)) {
+                            return emit_overflow_op(llvm::Intrinsic::ssub_with_overflow,
+                                                    llvm::ConstantInt::get(v->getType(), 0), v,
+                                                    "integer negation overflow");
+                        }
+                        return builder_.CreateNeg(v);
                     }
                     if (e.op == TokenKind::Bang || e.op == TokenKind::Tilde) return builder_.CreateNot(v);
                     return v;

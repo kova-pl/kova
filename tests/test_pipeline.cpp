@@ -1019,6 +1019,7 @@ EXPR (call expect (bin == (bin % (var signed_byte) (scalar i8 3)) (scalar i8 -2)
 EXPR (call expect (bin == (bin % (var signed_byte) (scalar i8 -1)) (scalar i8 0)))
 EXPR (call expect (bin == (bin >> (var signed_byte) (scalar i8 1)) (scalar i8 -64)))
 EXPR (call assert_eq (cast i64 (var signed_byte)) (int -128))
+EXPR (call expect (bin == (un - (scalar i8 -127)) (scalar i8 127)))
 LET word u32 (scalar u32 4294967295)
 EXPR (call expect (bin >= (var word) (scalar u32 2147483648)))
 EXPR (call expect (bin == (bin / (var word) (scalar u32 2)) (scalar u32 2147483647)))
@@ -1144,6 +1145,7 @@ void test_kir_v2_scalar_traps() {
         {"unsigned_division_by_zero", "u8", "0", "(bin / (scalar u8 127) (var x))", "division by zero"},
         {"unsigned_remainder_by_zero", "u32", "0", "(bin % (scalar u32 42) (var x))", "modulo by zero"},
         {"signed_division_overflow", "i8", "-128", "(bin / (var x) (scalar i8 -1))", "signed division overflow"},
+        {"signed_negation_overflow", "i8", "-128", "(un - (var x))", "integer negation overflow"},
         {"signed_add_overflow", "i8", "127", "(bin + (var x) (scalar i8 1))", "integer overflow"},
         {"unsigned_sub_overflow", "u8", "0", "(bin - (var x) (scalar u8 1))", "integer overflow"},
         {"unsigned_mul_overflow", "u64", "18446744073709551615", "(bin * (var x) (scalar u64 2))", "integer overflow"},
