@@ -77,17 +77,31 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 cd -- "$work_dir"
 
-has_span_diagnostic() {
-    local code=$1 stderr=$2
-    grep -Fq "error[$code]" "$stderr" &&
-        grep -Eq '\.keel:[1-9][0-9]*:[1-9][0-9]*(:|$)' "$stderr"
+primary_diagnostic() {
+    awk '
+        /^error\[E[0-9]+\]:/ {
+            if (code != "") exit
+            code = substr($0, 7, index($0, "]") - 7)
+            next
+        }
+        code != "" && /^  --> .*\.keel:[1-9][0-9]*:[1-9][0-9]*$/ {
+            print code
+            exit
+        }
+        /\.keel:[1-9][0-9]*:[1-9][0-9]*: error\[E[0-9]+\]:/ {
+            match($0, /: error\[E[0-9]+\]:/)
+            print substr($0, RSTART + 8, RLENGTH - 10)
+            exit
+        }
+    ' "$1"
 }
 
 total=0
 failures=0
 verify() {
     local command=$1 source=$2 expected=$3 code=${4:-}
-    local label="${source#"$root_dir"/}" status0=0 status1=0 failed=0 stderr
+    local label="${source#"$root_dir"/}" status0=0 status1=0 failed=0 stderr primary0 primary1
+    local expected_stdout="${source%.keel}.stdout"
     ((total += 1))
 
     if [[ ! -f $source ]]; then
@@ -100,8 +114,15 @@ verify() {
     if ((status0 != expected)); then
         printf '  Stage-0 exit %d, expected %d\n' "$status0" "$expected" >&2
         failed=1
-    elif [[ -n $code ]] && ! has_span_diagnostic "$code" stage0.stderr; then
-        printf '  Stage-0 missing diagnostic %s with a source span\n' "$code" >&2
+    elif ((expected != 0)); then
+        primary0=$(primary_diagnostic stage0.stderr)
+        if [[ -z $primary0 || (-n $code && $primary0 != "$code") ]]; then
+            printf '  Stage-0 primary diagnostic %s, expected %s with a source span\n' "${primary0:-missing}" "${code:-an error}" >&2
+            failed=1
+        fi
+    elif [[ $command == run && -f $expected_stdout ]] && ! cmp -s "$expected_stdout" stage0.stdout; then
+        printf '  Stage-0 stdout differs from the fixture\n' >&2
+        diff -u -L Expected -L Stage-0 "$expected_stdout" stage0.stdout >&2 || true
         failed=1
     fi
 
@@ -110,9 +131,12 @@ verify() {
         if ((status1 != status0)); then
             printf '  Exit mismatch (Stage-0 %d, Stage-1 %d)\n' "$status0" "$status1" >&2
             failed=1
-        elif [[ -n $code ]] && ! has_span_diagnostic "$code" stage1.stderr; then
-            printf '  Stage-1 missing diagnostic %s with a source span\n' "$code" >&2
-            failed=1
+        elif ((status1 == expected && expected != 0)); then
+            primary1=$(primary_diagnostic stage1.stderr)
+            if [[ -z $primary1 || $primary1 != "$primary0" ]]; then
+                printf '  Primary diagnostic mismatch (Stage-0 %s, Stage-1 %s)\n' "${primary0:-missing}" "${primary1:-missing}" >&2
+                failed=1
+            fi
         fi
         if ! cmp -s stage0.stdout stage1.stdout; then
             printf '  Stdout mismatch\n' >&2
@@ -190,13 +214,20 @@ bmeta_fingerprint() {
     sed -En 's/.*"fingerprint"[[:space:]]*:[[:space:]]*"([[:xdigit:]]{16})".*/\1/p' "$1"
 }
 
+emit_bmeta() {
+    local source=$1 output=$2
+    "$stage0" check "$source" --emit-bmeta > stage0.bmeta || return 1
+    "$stage1" check "$source" --emit-bmeta > "$output" || return 1
+    diff -u -L Stage-0 -L Stage-1 stage0.bmeta "$output"
+}
+
 verify_bmeta() (
     local fixture=$1
     local source=${fixture##*/}
     local baseline private_edit public_edit
     mkdir -- bmeta && cd -- bmeta && cp -- "$fixture" "$source" || exit 1
 
-    "$stage1" check "$source" --emit-bmeta > baseline.bmeta || exit 1
+    emit_bmeta "$source" baseline.bmeta || exit 1
     sed -e 's/A public price quote\./A price quote with an internal adjustment./' \
         -e 's/return amount + 1/return amount + 2/' "$source" > edited.keel || exit 1
     if ! grep -Fxq '// A price quote with an internal adjustment.' edited.keel ||
@@ -205,19 +236,19 @@ verify_bmeta() (
         exit 1
     fi
     mv -- edited.keel "$source" || exit 1
-    "$stage1" check "$source" --emit-bmeta > private.bmeta || exit 1
+    emit_bmeta "$source" private.bmeta || exit 1
 
     sed 's/pub fn quote(amount: i64)/pub fn quote(amount: i64, quantity: i64)/' \
         "$source" > edited.keel || exit 1
     mv -- edited.keel "$source" || exit 1
-    "$stage1" check "$source" --emit-bmeta > public.bmeta || exit 1
+    emit_bmeta "$source" public.bmeta || exit 1
 
     baseline=$(bmeta_fingerprint baseline.bmeta) || exit 1
     private_edit=$(bmeta_fingerprint private.bmeta) || exit 1
     public_edit=$(bmeta_fingerprint public.bmeta) || exit 1
     if [[ ! $baseline =~ ^[[:xdigit:]]{16}$ || ! $private_edit =~ ^[[:xdigit:]]{16}$ ||
           ! $public_edit =~ ^[[:xdigit:]]{16}$ ]]; then
-        printf '  Stage-1 metadata is missing a 64-bit hexadecimal fingerprint\n' >&2
+        printf '  Metadata is missing a 64-bit hexadecimal fingerprint\n' >&2
         exit 1
     fi
     if [[ $baseline != "$private_edit" ]] || ! cmp -s baseline.bmeta private.bmeta; then
@@ -231,11 +262,11 @@ verify_bmeta() (
 )
 
 verify_issue4() {
-    verify_stage1 run core_i4_pos_pkg_vis/main.keel
-    verify_stage1 check core_i4_neg_priv_fn/main.keel E0211
-    verify_stage1 check core_i4_neg_priv_struct_lit/main.keel E0212
-    verify_stage1 check core_i4_neg_priv_struct_spread/main.keel E0212
-    verify_stage1 check core_i4_neg_mut_global.keel E0213
+    verify run "$fixtures/core_i4_pos_pkg_vis/main.keel" 0
+    verify check "$fixtures/core_i4_neg_priv_fn/main.keel" 1 E0211
+    verify check "$fixtures/core_i4_neg_priv_struct_lit/main.keel" 1 E0212
+    verify check "$fixtures/core_i4_neg_priv_struct_spread/main.keel" 1 E0212
+    verify check "$fixtures/core_i4_neg_mut_global.keel" 1 E0213
 
     local fixture="$fixtures/core_i4_pos_bmeta.keel"
     ((total += 1))
@@ -248,17 +279,17 @@ verify_issue4() {
 }
 
 verify_issue5() {
-    verify_stage1 run core_i5_pos_value_eq.keel
-    verify_stage1 check core_i5_neg_value_mut_field.keel E0203
-    verify_stage1 check core_i5_neg_value_float_eq.keel E0715
-    verify_stage1 run core_i5_pos_view_local.keel
-    verify_stage1 check core_i5_neg_view_new.keel E0712
-    verify_stage1 check core_i5_neg_view_escape.keel E0712
-    verify_stage1 run core_i5_pos_move_reinit.keel
-    verify_stage1 check core_i5_neg_move_straight.keel E0208
-    verify_stage1 check core_i5_neg_move_branch.keel E0208
-    verify_stage1 check core_i5_neg_move_loop.keel E0208
-    verify_stage1 check core_i5_neg_move_defer.keel
+    verify run "$fixtures/core_i5_pos_value_eq.keel" 0
+    verify check "$fixtures/core_i5_neg_value_mut_field.keel" 1 E0203
+    verify check "$fixtures/core_i5_neg_value_float_eq.keel" 1 E0715
+    verify run "$fixtures/core_i5_pos_view_local.keel" 0
+    verify check "$fixtures/core_i5_neg_view_new.keel" 1 E0712
+    verify check "$fixtures/core_i5_neg_view_escape.keel" 1 E0712
+    verify run "$fixtures/core_i5_pos_move_reinit.keel" 0
+    verify check "$fixtures/core_i5_neg_move_straight.keel" 1 E0208
+    verify check "$fixtures/core_i5_neg_move_branch.keel" 1 E0208
+    verify check "$fixtures/core_i5_neg_move_loop.keel" 1 E0208
+    verify check "$fixtures/core_i5_neg_move_defer.keel" 1 E0208
 }
 
 verify_runtime() {
@@ -320,6 +351,14 @@ done
 
 if [[ $gate == all ]]; then
     verify_runtime
+    if ! $stage0_only; then
+        verify_issue3
+        verify_issue4
+        verify_issue5
+    fi
+    verify check "$root_dir/tests/fail/bad_syntax.keel" 1 E0120
+    verify check "$root_dir/tests/fail/move_and_pure.keel" 1 E0209
+    verify check "$root_dir/tests/fail/unhandled_result.keel" 1 E0203
 fi
 
 verify check "$fixtures/neg_import_cycle/a.keel" 1 E0150
@@ -328,6 +367,9 @@ for source in "$fixtures"/neg_*.keel; do
         neg_sema_immut.keel) verify check "$source" 1 E0203 ;;
         neg_sema_undef.keel) verify check "$source" 1 E0201 ;;
         neg_sema_type.keel) verify check "$source" 1 E0202 ;;
+        neg_match_arity.keel|neg_match_nonexhaustive.keel) verify check "$source" 1 E0202 ;;
+        neg_struct_bad_field.keel) verify check "$source" 1 E0201 ;;
+        neg_struct_immut_field.keel) verify check "$source" 1 E0203 ;;
         *) verify check "$source" 1 ;;
     esac
 done

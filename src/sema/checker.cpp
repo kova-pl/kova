@@ -485,9 +485,13 @@ std::optional<SemTypeId> Checker::lookup_key(std::string_view name, Span span) {
 
 void Checker::collect_key(const GlobalDecl& global, Span span) {
     const auto& binding = global.binding;
+    if (binding.is_mut) {
+        diag_.error("E0213", span, "module-level mutable globals are forbidden");
+        return;
+    }
     const auto type = resolve_type(binding.type);
     const auto init = check_expr(binding.init, type);
-    if (binding.is_mut || !res_.types.key(type) || !res_.types.key(init) || !res_.types.compatible(type, init) ||
+    if (!res_.types.key(type) || !res_.types.key(init) || !res_.types.compatible(type, init) ||
         !binding.init.valid() || !std::holds_alternative<StructLitExpr>(ast_.exprs.get(binding.init.index).kind)) {
         diag_.error("E0202", span, "global declaration requires an immutable `Key[T]` initialized with `Key[T] {}`");
         return;
