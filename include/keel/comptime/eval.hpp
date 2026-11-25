@@ -39,6 +39,26 @@ public:
     // Reflection helper: returns field names of a declared struct (`meta.fields[T]`).
     [[nodiscard]] std::vector<std::string> meta_fields(const FileAst& file, const std::string& struct_name) const;
 
+    // Safe reflection builder (`meta.builder[T]`): tracks exactly-once field initialization.
+    struct MetaBuilder {
+        std::string struct_name;
+        std::vector<std::string> required_fields;
+        std::unordered_set<std::string> initialized_fields;
+
+        bool set_field(const std::string& name, std::string& err);
+        [[nodiscard]] bool finish(std::string& err) const;
+    };
+
+    [[nodiscard]] MetaBuilder make_builder(const FileAst& file, const std::string& struct_name) const;
+
+    // Expands `@derive(copy_from)` into canonical Keel source for `impl T { pub fn copy_from(self) T }`.
+    [[nodiscard]] std::string expand_derive_copy_from(const FileAst& file, const std::string& struct_name) const;
+
+    // Static SQL fragment helper: validates identifier safety and generates `SELECT ... FROM table`.
+    [[nodiscard]] static bool validate_sql_identifier(std::string_view ident) noexcept;
+    [[nodiscard]] std::string build_static_sql_select(const FileAst& file, const std::string& struct_name,
+                                                      std::string_view table_name, std::string& err) const;
+
 private:
     const AstContext& ast_;
     DiagEngine& diag_;
