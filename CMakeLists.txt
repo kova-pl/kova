@@ -98,6 +98,9 @@ add_library(keel_rt STATIC
     src/runtime/rt_mem.c
     src/runtime/rt_types.c
     src/runtime/rt_coro.c
+    src/runtime/rt_sync.c
+    src/runtime/rt_io.c
+    src/runtime/rt_fs.c
 )
 target_include_directories(keel_rt PUBLIC include)
 set_target_properties(keel_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -108,6 +111,9 @@ if(WIN32)
         target_compile_options(keel_rt PRIVATE /utf-8 /experimental:c11atomics)
         target_compile_definitions(keel_rt PRIVATE _CRT_SECURE_NO_WARNINGS)
     endif()
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(keel_rt PUBLIC Threads::Threads)
 endif()
 
 # 1. common: Source, Span, DiagEngine, Arena
@@ -294,3 +300,15 @@ add_executable(keelc_runtime_tests tests/test_runtime.cpp)
 target_link_libraries(keelc_runtime_tests PRIVATE keel_rt)
 keel_enable_warnings(keelc_runtime_tests)
 add_test(NAME keelc_runtime_tests COMMAND keelc_runtime_tests)
+
+function(keel_add_runtime_test module)
+    set(target keelc_rt_${module}_tests)
+    add_executable(${target} tests/test_rt_${module}.cpp)
+    target_link_libraries(${target} PRIVATE keel_rt)
+    keel_enable_warnings(${target})
+    add_test(NAME ${target} COMMAND ${target})
+endfunction()
+
+keel_add_runtime_test(sync)
+keel_add_runtime_test(io_fs)
+keel_add_runtime_test(core_mem)
