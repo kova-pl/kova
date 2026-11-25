@@ -1,0 +1,190 @@
+//! Lazy integer iterators backed by Keel slices.
+
+package std.iter
+
+pub enum IterErr {
+    InvalidChunkSize,
+    Overflow,
+    OutputFull,
+}
+
+// An ascending half-open range. Copies share the same cursor.
+pub struct IntRange {
+    cursor: []mut i64,
+    end: i64,
+}
+
+impl IntRange {
+    pub fn create(start: i64, end: i64) -> IntRange {
+        return IntRange { cursor: [start], end: end }
+    }
+
+    pub fn next(self) -> Option[i64] {
+        let value = self.cursor[0]
+        if value >= self.end { return None }
+        self.cursor[0] = value + 1
+        return Some(value)
+    }
+
+    pub fn iter(self) -> IntIter {
+        return IntIter { source: IntSource.Range(self) }
+    }
+}
+
+struct Adapter {
+    input: []IntIter,
+    count: []mut i64,
+}
+
+struct Merge {
+    inputs: []IntIter,
+    heads: []mut i64,
+    ready: []mut bool,
+    ended: []mut bool,
+}
+
+enum IntSource {
+    Range(IntRange),
+    Values([]i64, []mut i64),
+    Results([]Result[i64, IterErr], []mut i64),
+    Take(Adapter),
+    Skip(Adapter),
+    ChunkSum(Adapter),
+    Merge(Merge),
+}
+
+// A single-pass stream. Adapters consume the same cursors as their inputs.
+pub struct IntIter {
+    source: IntSource,
+}
+
+impl IntIter {
+    pub fn from_values(values: []i64) -> IntIter {
+        let cursor: []mut i64 = [0]
+        return IntIter { source: IntSource.Values(values, cursor) }
+    }
+
+    pub fn from_results(values: []Result[i64, IterErr]) -> IntIter {
+        let cursor: []mut i64 = [0]
+        return IntIter { source: IntSource.Results(values, cursor) }
+    }
+
+    pub fn next(self) -> Result[Option[i64], IterErr] {
+        return match self.source {
+            IntSource.Range(range) => Ok(range.next()),
+            IntSource.Values(values, cursor) => {
+                let position = cursor[0]
+                if position == values.len { return Ok(None) }
+                cursor[0] = position + 1
+                Ok(Some(values[position]))
+            },
+            IntSource.Results(values, cursor) => {
+                let position = cursor[0]
+                if position == values.len { return Ok(None) }
+                cursor[0] = position + 1
+                Ok(Some(try values[position]))
+            },
+            IntSource.Take(adapter) => {
+                if adapter.count[0] <= 0 { return Ok(None) }
+                let value = try adapter.input[0].next()
+                adapter.count[0] -= 1
+                Ok(value)
+            },
+            IntSource.Skip(adapter) => {
+                while adapter.count[0] > 0 {
+                    let _value = (try adapter.input[0].next()) orelse {
+                        adapter.count[0] = 0
+                        return Ok(None)
+                    }
+                    adapter.count[0] -= 1
+                }
+                adapter.input[0].next()
+            },
+            IntSource.ChunkSum(adapter) => next_chunk(adapter.input[0], adapter.count[0]),
+            IntSource.Merge(merge) => next_merge(merge),
+        }
+    }
+}
+
+pub fn take(source: IntIter, count: i64) -> IntIter {
+    return IntIter { source: IntSource.Take(Adapter { input: [source], count: [count] }) }
+}
+
+pub fn skip(source: IntIter, count: i64) -> IntIter {
+    return IntIter { source: IntSource.Skip(Adapter { input: [source], count: [count] }) }
+}
+
+// Emit the sum of each consecutive chunk, including a short final chunk.
+pub fn chunk_sum(source: IntIter, size: i64) -> Result[IntIter, IterErr] {
+    if size <= 0 { return Err(IterErr.InvalidChunkSize) }
+    return Ok(IntIter { source: IntSource.ChunkSum(Adapter { input: [source], count: [size] }) })
+}
+
+fn next_chunk(source: IntIter, size: i64) -> Result[Option[i64], IterErr] {
+    let mut count = 0
+    let mut sum = 0
+    while count < size {
+        let value = (try source.next()) orelse { break }
+        if value > 0 {
+            if sum > 9223372036854775807 - value { return Err(IterErr.Overflow) }
+        }
+        if value < 0 {
+            if sum < -9223372036854775808 - value { return Err(IterErr.Overflow) }
+        }
+        sum += value
+        count += 1
+    }
+    if count == 0 { return Ok(None) }
+    return Ok(Some(sum))
+}
+
+// A balanced merge tree advances only the winning branch after lookahead.
+// Inputs must be ascending. Equal values from earlier inputs are emitted first.
+pub fn kmerge_sorted(sources: []IntIter) -> IntIter {
+    return merge_between(sources, 0, sources.len)
+}
+
+fn merge_between(sources: []IntIter, start: i64, end: i64) -> IntIter {
+    if start == end { return IntRange.create(0, 0).iter() }
+    if end - start == 1 { return sources[start] }
+    let middle = start + (end - start) / 2
+    return IntIter { source: IntSource.Merge(Merge {
+        inputs: [merge_between(sources, start, middle), merge_between(sources, middle, end)],
+        heads: [0, 0], ready: [false, false], ended: [false, false],
+    }) }
+}
+
+fn next_merge(merge: Merge) -> Result[Option[i64], IterErr] {
+    let mut index = 0
+    while index < 2 {
+        if !merge.ready[index] && !merge.ended[index] {
+            let input = merge.inputs[index]
+            let value = try input.next()
+            match value {
+                Some(value) => {
+                    merge.heads[index] = value
+                    merge.ready[index] = true
+                },
+                None => { merge.ended[index] = true },
+            };
+        }
+        index += 1
+    }
+    if merge.ended[0] && merge.ended[1] { return Ok(None) }
+    let winner = if merge.ended[1] || (!merge.ended[0] && merge.heads[0] <= merge.heads[1]) { 0 } else { 1 }
+    merge.ready[winner] = false
+    return Ok(Some(merge.heads[winner]))
+}
+
+// Fill caller-owned storage and return the number written. Stop at the first
+// source error. OutputFull consumes the first item that did not fit.
+pub fn try_collect(source: IntIter, output: []mut i64) -> Result[i64, IterErr] {
+    let mut count = 0
+    while true {
+        let value = (try source.next()) orelse { return Ok(count) }
+        if count == output.len { return Err(IterErr.OutputFull) }
+        output[count] = value
+        count += 1
+    }
+    return Ok(count)
+}
