@@ -257,6 +257,26 @@ DeclId Parser::parse_decl() {
     auto annos = parse_annotations();
     const bool is_pub = match(TokenKind::KwPub);
     const bool is_comptime = match(TokenKind::KwComptime);
+    if (match(TokenKind::KwExtern)) {
+        std::string abi = "c";
+        if (at(TokenKind::StringLit)) {
+            std::string raw(text_of(advance()));
+            if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
+                abi = raw.substr(1, raw.size() - 2);
+            }
+        }
+        if (at(TokenKind::KwFn)) {
+            DeclId fd = parse_fn(is_pub, is_comptime, std::move(annos), start, false);
+            if (fd.valid()) {
+                if (auto* f = std::get_if<FnDecl>(&ctx_.decls.get(fd.index).kind)) {
+                    f->is_extern = true;
+                    f->extern_abi = abi;
+                }
+            }
+            if (fd.valid() && !doc.empty()) ctx_.decls.get(fd.index).doc_comment = std::move(doc);
+            return fd;
+        }
+    }
 
     DeclId res{};
     switch (cur().kind) {
@@ -924,6 +944,16 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
             }
             expect(TokenKind::RBracket, "`]`");
             return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, std::move(arr)});
+        }
+        case TokenKind::KwUnsafe: {
+            advance();
+            ExprId blk = parse_block();
+            if (blk.valid()) {
+                if (auto* b = std::get_if<BlockExpr>(&ctx_.exprs.get(blk.index).kind)) {
+                    b->is_unsafe = true;
+                }
+            }
+            return blk;
         }
         case TokenKind::LBrace:
             return parse_block();

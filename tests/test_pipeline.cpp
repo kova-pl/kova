@@ -692,6 +692,53 @@ void test_dyn_trait_vtable_dispatch() {
     check(keel::driver::execute(opts) == 0, "dyn_trait_demo.keel runs cleanly in Release O2 mode");
 }
 
+
+void test_ffi_extern_c_and_unsafe() {
+    keel::driver::Options opts;
+    opts.command = keel::driver::Options::Command::Run;
+    opts.input_path = std::string(KEELC_EXAMPLE_DIR) + "/ffi_demo.keel";
+    check(keel::driver::execute(opts) == 0, "ffi_demo.keel compiles, links libc, and runs cleanly");
+
+    // Verify calling extern "c" outside unsafe triggers E0224
+    {
+        const std::string bad_code =
+            "extern \"c\" fn labs(x: i64) i64\n"
+            "fn main() i64 { return labs(-5) }\n";
+        keel::SourceFile src("ffi_bad.keel", bad_code);
+        keel::DiagEngine diag;
+        keel::Lexer lex(src, diag);
+        auto toks = lex.tokenize();
+        keel::AstContext ast;
+        keel::Parser parser(src, toks, ast, diag);
+        auto file = parser.parse_file();
+        keel::sema::Checker chk(ast, diag);
+        auto sr = chk.check(file);
+        check(sr.requires_ffi_cap, "extern c sets requires_ffi_cap");
+        bool has_e0224 = false;
+        for (const auto& d : diag.diagnostics()) if (d.code == "E0224") has_e0224 = true;
+        check(has_e0224, "calling extern c outside unsafe triggers E0224");
+    }
+
+    // Verify @repr(c) rejects Option[i64] with E0225
+    {
+        const std::string bad_repr =
+            "@repr(c)\n"
+            "struct BadC { x: Option[i64] }\n";
+        keel::SourceFile src("repr_bad.keel", bad_repr);
+        keel::DiagEngine diag;
+        keel::Lexer lex(src, diag);
+        auto toks = lex.tokenize();
+        keel::AstContext ast;
+        keel::Parser parser(src, toks, ast, diag);
+        auto file = parser.parse_file();
+        keel::sema::Checker chk(ast, diag);
+        (void)chk.check(file);
+        bool has_e0225 = false;
+        for (const auto& d : diag.diagnostics()) if (d.code == "E0225") has_e0225 = true;
+        check(has_e0225, "@repr(c) rejects non-C-ABI field with E0225");
+    }
+}
+
 int main() {
     test_issue3_scalars_and_canonical_error_unions();
     test_issue4_visibility_and_bmeta();
@@ -712,6 +759,7 @@ int main() {
 
     test_m1_m2_closure_e2e();
     test_dyn_trait_vtable_dispatch();
+    test_ffi_extern_c_and_unsafe();
     if (g_failed == 0) {
         std::cout << "All keelc static LLVM 23 + embedded LLD pipeline tests passed!\n";
         return 0;

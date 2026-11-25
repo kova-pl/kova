@@ -30,6 +30,7 @@ struct StructTypeSem {
     uint64_t context_type_id = 0;
     std::vector<StructFieldSem> fields;
     std::string defining_pkg;
+    bool is_repr_c = false;
 };
 
 struct HeapRefSem {

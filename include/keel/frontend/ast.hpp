@@ -145,6 +145,7 @@ struct CatchExpr {
     ExprId handler{};
 };
 struct BlockExpr {
+    bool is_unsafe = false;
     std::vector<StmtId> stmts;
     ExprId tail{};
 };
@@ -267,6 +268,8 @@ struct EnumDecl {
 struct FnDecl {
     bool is_pub = false;
     bool is_comptime = false;
+    bool is_extern = false;
+    std::string extern_abi;
     std::vector<Annotation> annotations;
     std::string name;
     std::vector<TypeParam> type_params;

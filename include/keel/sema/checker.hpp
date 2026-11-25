@@ -59,6 +59,8 @@ struct SemaResult {
     std::vector<VtableInfo> vtables;
     std::unordered_map<uint32_t, DynCallInfo> dyn_calls;
     std::unordered_map<uint32_t, SemTypeId> let_declared_types;
+    bool requires_ffi_cap = false;
+    bool requires_unsafe_cap = false;
     std::vector<SemTypeId> mono_structs;
     std::vector<MonoFnInstance> mono_fns;
     std::unordered_map<std::string, std::unordered_map<uint32_t, SemTypeId>> mono_expr_types;
@@ -109,6 +111,7 @@ private:
     bool in_defer_ = false;
     bool in_no_alloc_fn_ = false;
     bool in_may_suspend_fn_ = false;
+    bool in_unsafe_ = false;
     std::string current_fn_name_;
     std::string current_mono_fn_;
     std::string current_pkg_;

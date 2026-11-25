@@ -67,7 +67,7 @@ public:
                 has_main = true;
                 main_ret = fn.ret_type;
             }
-            emit_function(fn);
+            if (!fn.is_extern) emit_function(fn);
         }
 
         if (has_main) {
@@ -260,8 +260,12 @@ private:
             std::vector<llvm::Type*> params;
             for (const auto& p : fn.params) params.push_back(llvm_type(p.type));
             auto* ft = llvm::FunctionType::get(llvm_type(fn.ret_type), params, false);
+            std::string sym_name = fn.is_extern ? fn.name : ("keel_fn_" + fn.name);
             auto* lfn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage,
-                                               "keel_fn_" + fn.name, llvm_mod_.get());
+                                               sym_name, llvm_mod_.get());
+            if (fn.is_extern) {
+                lfn->addFnAttr(llvm::Attribute::NoUnwind);
+            }
             fn_map_[fn.name] = lfn;
         }
     }

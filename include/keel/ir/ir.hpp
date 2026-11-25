@@ -179,6 +179,7 @@ struct IrFunction {
     std::string name;
     std::vector<IrParam> params;
     sema::SemTypeId ret_type = sema::kInvalidType;
+    bool is_extern = false;
     std::vector<IrStmtPtr> body;
 };
 

@@ -57,6 +57,8 @@ enum class TokenKind : uint16_t {
     KwOwn,
     KwAs,
     KwTest,
+    KwExtern,
+    KwUnsafe,
     KwFuzz,
     KwBench,
 

@@ -323,7 +323,9 @@ void Checker::collect_decls(const FileAst& file) {
             bool is_ctx = std::any_of(s->annotations.begin(), s->annotations.end(),
                                       [](const Annotation& a) { return a.name == "context_value"; });
             uint64_t ctx_id = is_ctx ? next_context_id_++ : 0;
-            SemTypeId tid = res_.types.add(SemType{StructTypeSem{s->name, is_val, is_view, is_ctx, ctx_id, {}, d.package_name}});
+            bool is_repr_c = std::any_of(s->annotations.begin(), s->annotations.end(),
+                                         [](const Annotation& a) { return a.name == "repr"; });
+            SemTypeId tid = res_.types.add(SemType{StructTypeSem{s->name, is_val, is_view, is_ctx, ctx_id, {}, d.package_name, is_repr_c}});
             res_.symbols.define_type(s->name, tid);
         } else if (auto* e = std::get_if<EnumDecl>(&d.kind)) {
             EnumTypeSem es;
@@ -370,6 +372,9 @@ void Checker::collect_decls(const FileAst& file) {
             FnSymbol sym;
             sym.name = fn->name;
             sym.is_pub = fn->is_pub;
+            sym.is_extern = fn->is_extern;
+            sym.extern_abi = fn->extern_abi;
+            if (fn->is_extern) res_.requires_ffi_cap = true;
             sym.defining_pkg = d.package_name;
             sym.span = d.span;
             for (const auto& a : fn->annotations) {
@@ -513,6 +518,22 @@ void Checker::collect_decls(const FileAst& file) {
                     if (!has_float) {
                         trait_impls_["Eq"].insert(st.name);
                         trait_impls_["Hash"].insert(st.name);
+                    }
+                }
+                if (st.is_repr_c) {
+                    for (const auto& f : st.fields) {
+                        bool c_ok = res_.types.is_int(f.type) || res_.types.is_float(f.type) ||
+                                    f.type == res_.types.bool_type() || f.type == res_.types.string_type();
+                        if (!c_ok && f.type < res_.types.size()) {
+                            if (auto* sub = std::get_if<StructTypeSem>(&res_.types.get(f.type).kind)) {
+                                c_ok = sub->is_repr_c;
+                            }
+                        }
+                        if (!c_ok) {
+                            diag_.error("E0225", d.span,
+                                        "`@repr(c)` struct `" + st.name + "` field `" + f.name +
+                                            ": " + res_.types.to_string(f.type) + "` is not C-ABI compatible");
+                        }
                     }
                 }
             }
@@ -1079,6 +1100,11 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             return sym ? sym->ret_type : res_.types.void_type();
                         }
                         if (const auto* fn = res_.symbols.lookup_fn(name)) {
+                            if (fn->is_extern && !in_unsafe_) {
+                                diag_.error("E0224", node.span,
+                                            "calling `extern \"" + fn->extern_abi + "\"` function `" + name +
+                                                "` requires an `unsafe { ... }` block");
+                            }
                             if (fn->may_suspend && !in_may_suspend_fn_) {
                                 diag_.error("E0220", node.span,
                                             "cannot call `@may_suspend` function `" + name +
@@ -1221,10 +1247,16 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 res_.symbols.pop_scope();
                 return rt.ok;
             } else if constexpr (std::is_same_v<T, BlockExpr>) {
+                bool prev_unsafe = in_unsafe_;
+                if (e.is_unsafe) {
+                    in_unsafe_ = true;
+                    res_.requires_unsafe_cap = true;
+                }
                 res_.symbols.push_scope();
                 for (auto s : e.stmts) check_stmt(s);
                 SemTypeId tail_t = e.tail.valid() ? check_expr(e.tail, expected) : res_.types.void_type();
                 res_.symbols.pop_scope();
+                in_unsafe_ = prev_unsafe;
                 return tail_t;
             } else if constexpr (std::is_same_v<T, IfExpr>) {
                 SemTypeId ct = check_expr(e.cond, res_.types.bool_type());

@@ -30,6 +30,8 @@ struct FnSymbol {
     bool is_pure = false;
     bool is_no_alloc = false;
     bool may_suspend = false;
+    bool is_extern = false;
+    std::string extern_abi;
 };
 
 class SymbolTable {

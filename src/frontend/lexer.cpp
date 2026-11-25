@@ -53,6 +53,8 @@ std::string_view token_kind_name(TokenKind kind) noexcept {
         case TokenKind::KwOwn: return "own";
         case TokenKind::KwAs: return "as";
         case TokenKind::KwTest: return "test";
+        case TokenKind::KwExtern: return "extern";
+        case TokenKind::KwUnsafe: return "unsafe";
         case TokenKind::KwFuzz: return "fuzz";
         case TokenKind::KwBench: return "bench";
         case TokenKind::LParen: return "(";
@@ -144,6 +146,8 @@ TokenKind lookup_keyword(std::string_view ident) noexcept {
         {"own", TokenKind::KwOwn},
         {"as", TokenKind::KwAs},
         {"test", TokenKind::KwTest},
+        {"extern", TokenKind::KwExtern},
+        {"unsafe", TokenKind::KwUnsafe},
         {"fuzz", TokenKind::KwFuzz},
         {"bench", TokenKind::KwBench},
     };

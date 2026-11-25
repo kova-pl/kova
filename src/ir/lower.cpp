@@ -77,11 +77,22 @@ IrModule Lowerer::lower(const FileAst& file) {
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
         if (auto* fn = std::get_if<FnDecl>(&d.kind)) {
-            if (fn->type_params.empty() && fn->body.valid()) {
+            if (fn->type_params.empty() && (fn->body.valid() || fn->is_extern)) {
                 const auto* sym = sema_.symbols.lookup_fn(fn->name);
                 std::vector<sema::SemTypeId> pts = sym ? sym->param_types : std::vector<sema::SemTypeId>{};
                 sema::SemTypeId rt = sym ? sym->ret_type : sema_.types.void_type();
-                mod.functions.push_back(lower_fn(*fn, fn->name, pts, rt));
+                if (fn->is_extern) {
+                    IrFunction ext;
+                    ext.name = fn->name;
+                    ext.ret_type = rt;
+                    ext.is_extern = true;
+                    for (size_t i = 0; i < fn->params.size(); ++i) {
+                        ext.params.push_back(IrParam{fn->params[i].name, i < pts.size() ? pts[i] : sema_.types.i64_type()});
+                    }
+                    mod.functions.push_back(std::move(ext));
+                } else {
+                    mod.functions.push_back(lower_fn(*fn, fn->name, pts, rt));
+                }
             }
         }
     }
@@ -448,6 +459,11 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     c.handler_tail = lower_expr(e.handler);
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(c)});
+            } else if constexpr (std::is_same_v<T, BlockExpr>) {
+                IrWithExpr w;
+                for (auto st : e.stmts) lower_stmt(st, w.body_stmts);
+                if (e.tail.valid()) w.body_tail = lower_expr(e.tail);
+                return std::make_unique<IrExpr>(IrExpr{ty, std::move(w)});
             } else if constexpr (std::is_same_v<T, IfExpr>) {
                 IrIfExpr ie;
                 ie.cond = lower_expr(e.cond);

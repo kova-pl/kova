@@ -10,7 +10,7 @@ bool is_builtin_annotation(const std::string& name) {
     static const std::unordered_set<std::string> kBuiltins = {
         "value", "view", "pure", "no_alloc", "may_suspend", "mgr_policy", "mgr_accepts",
         "context_value", "cfg", "preview", "must_use", "deprecated", "allow",
-        "test", "doctest", "derive", "repr", "json", "orm"
+        "test", "doctest", "derive", "repr", "no_mangle", "json", "orm"
     };
     return kBuiltins.contains(name);
 }
