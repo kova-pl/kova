@@ -155,6 +155,7 @@ package abi
     ptr: *mut void
 }
 @repr(.c) @align(16) pub struct Inner { value: f64; enabled: bool }
+@repr(.c) @align(2) pub struct Natural { value: f64 }
 @export(abi: .c, symbol: "read_item")
 fn read_item_impl(value: i64, weight: f32, name: String) -> i64 { value }
 @export
@@ -172,6 +173,7 @@ pub fn keel_only() -> void {}
         require(bytes.find(fragment) != std::string::npos, "missing C header text: " + std::string(fragment));
     }
     require(bytes.find("keel_only") == std::string::npos, "only C exports should appear");
+    require(bytes.find("_Alignas(2)") == std::string::npos, "C11 cannot reduce a field's natural alignment");
     require(bytes.find("struct Inner {") < bytes.find("struct Outer {"), "C structs must be complete before use");
 
     const auto duplicate = fixtures.path / "duplicate.h";
@@ -183,6 +185,12 @@ pub fn keel_only() -> void {}
     const auto checked = cli({"check", binding.string()});
     require(checked.status == 0, "round-trip binding must pass Keel checking: " + checked.err);
     require(cli({"bindgen", header.string()}).out == read(binding), "bindgen should be deterministic");
+
+    fixtures.write("c_dependency.keel", "@repr(.c) pub struct DependencyOnly { value: u64 }\n");
+    const auto unqualified = fixtures.write("unqualified.keel", "import c_dependency\n@repr(.c) pub struct Local { n: u64 }\n");
+    require(cli({"emit-header", unqualified.string(), "-o", duplicate.string()}).status == 0 &&
+            read(duplicate).find("DependencyOnly") == std::string::npos,
+            "an imported record should only appear if a local C declaration needs it");
 
     const auto external = fixtures.write("external.h", R"(
 #include <stdint.h>

@@ -52,6 +52,7 @@ public:
         for (const auto id : program.merged_file.decls) {
             const auto& decl = program.ast.decls.get(id.index);
             if (decl.package_name != package) continue;
+            if (!program.sources.empty() && program.locate(decl.span).source != program.sources.front().get()) continue;
             if (const auto* record = std::get_if<StructDecl>(&decl.kind);
                 record && record->is_pub && sema::representation(program.ast, record->annotations) == "c") {
                 const auto qualified = package.empty() ? record->name : package + "." + record->name;
@@ -96,6 +97,30 @@ private:
         return std::get_if<sema::StructTypeSem>(&sema_.types.get(type).kind);
     }
 
+    size_t natural_alignment(sema::SemTypeId type) const {
+        const auto& types = sema_.types;
+        if (const auto* array = types.fixed_array(type)) return natural_alignment(array->element);
+        if (const auto* layout = record(type)) {
+            size_t alignment = layout->alignment;
+            for (const auto& field : layout->fields) {
+                alignment = std::max({alignment, size_t{field.alignment}, natural_alignment(field.type)});
+            }
+            return alignment;
+        }
+        if (types.raw_pointer(type) || type == types.string_type()) return alignof(void*);
+        if (type == types.f64_type()) return alignof(double);
+        if (type == types.f32_type()) return alignof(float);
+        if (type == types.bool_type()) return alignof(bool);
+        if (type == types.usize_type() || type == types.isize_type()) return alignof(size_t);
+        if (type == types.char_type()) return alignof(uint32_t);
+        switch (types.int_bit_width(type)) {
+            case 64: return alignof(uint64_t);
+            case 32: return alignof(uint32_t);
+            case 16: return alignof(uint16_t);
+            default: return 1;
+        }
+    }
+
     void declare_record(sema::SemTypeId type) {
         const auto& name = record(type)->name;
         validate_name(name);
@@ -115,7 +140,7 @@ private:
             out << "    ";
             auto alignment = field.alignment;
             if (first) alignment = std::max(alignment, layout.alignment);
-            if (alignment > 1) out << "_Alignas(" << alignment << ") ";
+            if (alignment > 1 && alignment >= natural_alignment(field.type)) out << "_Alignas(" << alignment << ") ";
             out << declaration(field.type, field.name) << ";\n";
             first = false;
         }
@@ -155,11 +180,13 @@ private:
         const auto name = sema::export_name(ast, fn);
         if (name.empty() || !signature) return;
         validate_name(name);
+        for (const auto type : signature->param_types) (void)declaration(type, {});
         std::string params;
         for (size_t i = 0; i < signature->param_types.size(); ++i) {
             if (i) params += ", ";
-            validate_name(fn.params[i].name);
-            params += declaration(signature->param_types[i], fn.params[i].name);
+            const auto& argument = fn.params[i].name;
+            params += declaration(signature->param_types[i],
+                c_identifier(argument) && !records_.contains(argument) ? argument : "");
         }
         if (params.empty()) params = "void";
         exports_.emplace(name, declaration(signature->ret_type, name + "(" + params + ")") + ";");
