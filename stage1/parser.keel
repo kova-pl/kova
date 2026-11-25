@@ -1595,7 +1595,12 @@ fn parse_binary_tail(st: CompilerState, min_prec: i64, initial: String) -> Strin
             lhs = parse_recovery(st, pos, kind, lhs, get_last_ty(st), prec + 1)
         } else {
             let previous: i64 = begin_capture(st)
+            let expected: i64 = read_state_cell(st.expected_expr_ty)
+            if left_ty >= 0 && !str_eq(lhs, "(wrap none opt:i64)") {
+                write_state_cell(st.expected_expr_ty, left_ty)
+            }
             let rhs: String = parse_binary(st, prec + 1)
+            write_state_cell(st.expected_expr_ty, expected)
             let prelude: String = end_capture(st, previous)
             lhs = combine_binary(st, pos, kind, lhs, left_ty, rhs, prelude)
         }
@@ -1618,7 +1623,12 @@ fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: 
     let right_type: i64 = get_last_ty(st)
     set_last_ty(st, left_ty)
     let mut left: String = resolve_numeric(st, lhs, right_type)
-    let left_type: i64 = get_last_ty(st)
+    let mut left_type: i64 = get_last_ty(st)
+    if (kind == 11 || kind == 12) && left_type == 5 && aggregate_kind(st, right_type) == 4 &&
+        str_eq(left, "(wrap none opt:i64)") {
+        left = "(wrap none " ++ ty_to_kir(st, right_type) ++ ")"
+        left_type = right_type
+    }
     if !str_eq(prelude, "") {
         left = temporary_value(st, left_type, left)
         emit_statements(st, prelude)
@@ -2820,6 +2830,9 @@ fn parse_if_branches(st: CompilerState, cond: String, mode: i64) -> String {
             let expected: i64 = read_state_cell(st.expected_expr_ty)
             if expected >= 0 && assignable(st, expected, ty) && assignable(st, expected, other) {
                 ty = expected
+            } else if is_integer_type(ty) && ty != other && integer_bit_width(ty) == integer_bit_width(other) {
+                // Stage-0 keeps the then branch's type when the integer representations agree.
+                svec_set(tails, 1, "(cast " ++ ty_to_kir(st, ty) ++ " " ++ no_tail ++ ")")
             } else {
                 let _ok: bool = require_type(st, else_pos, ty, other, "if expression branch")
             }
