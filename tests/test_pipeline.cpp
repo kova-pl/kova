@@ -620,8 +620,8 @@ void test_issue3_scalars_and_canonical_error_unions() {
           tp.int_bit_width(tp.usize_type()) == sizeof(void*) * 8, "pointer-sized integers can use the target width");
     check(tp.is_float_type(tp.f32_type()) && tp.is_char_type(tp.char_type()) && !tp.is_int_type(tp.char_type()) &&
           !tp.is_int_type(keel::sema::kInvalidType), "scalar classifiers distinguish integers, floats, and char");
-    auto ea = tp.add(keel::sema::SemType{keel::sema::EnumTypeSem{"ErrA", {}}});
-    auto eb = tp.add(keel::sema::SemType{keel::sema::EnumTypeSem{"ErrB", {}}});
+    auto ea = tp.add(keel::sema::SemType{keel::sema::EnumTypeSem{.name = "ErrA"}});
+    auto eb = tp.add(keel::sema::SemType{keel::sema::EnumTypeSem{.name = "ErrB"}});
     auto u_ab = tp.make_error_union({ea, eb});
     auto u_ba = tp.make_error_union({eb, ea});
     auto u_aba = tp.make_error_union({ea, eb, ea});
@@ -1307,6 +1307,18 @@ fn f() {
 }
 )");
 
+    expect_compile_error("E0713", resource + R"(
+enum GenericPayload[T] { Held(T), Empty }
+fn f() {
+    let original = GenericPayload[Ticket].Held(Ticket { n: 1 })
+    let copy = original
+}
+)");
+    expect_compile_error("E0715", R"(
+enum Payload[T] { Held(T), Empty }
+fn f(x: Payload[f64]) { let same = x == x }
+)");
+
     const std::string fallible = "enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; ";
     expect_compile_error("E0710", fallible + "fn f() { let pending = fail(); let duplicate = pending }");
     expect_compile_error("E0710", fallible +
@@ -1338,7 +1350,7 @@ void test_wave1_value_and_ownership_runtime() {
         source << R"(
 struct Leaf { name: String }
 struct Record { leaf: Leaf, ref_value: ref Leaf }
-enum Value { Stored(Record), Empty }
+enum Value[T] { Stored(T), Empty }
 
 @unique struct Ticket { n: i64 }
 impl Ticket { fn destroy(self) { assert_eq(self.n, 1) } }
@@ -1359,10 +1371,10 @@ fn main() -> i64 {
     let mut initial = Leaf { name: "ke" ++ "el" }
     let copied = initial
     initial.name = "other"
-    let left = Value.Stored(Record { leaf: copied, ref_value: a })
-    let right = Value.Stored(Record { leaf: Leaf { name: "keel" }, ref_value: a })
-    let separate = Value.Stored(Record { leaf: copied, ref_value: b })
-    if left != right || left == separate || left == Value.Empty || initial == copied { return 1 }
+    let left = Value[Record].Stored(Record { leaf: copied, ref_value: a })
+    let right = Value[Record].Stored(Record { leaf: Leaf { name: "keel" }, ref_value: a })
+    let separate = Value[Record].Stored(Record { leaf: copied, ref_value: b })
+    if left != right || left == separate || left == Value[Record].Empty || initial == copied { return 1 }
     let ticket = Ticket { n: 1 }
     let owned = move ticket
     defer owned.destroy()

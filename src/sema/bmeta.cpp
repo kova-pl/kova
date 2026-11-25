@@ -185,7 +185,7 @@ std::string semantic_type(const TypePool& types, SemTypeId id) {
     };
     return std::visit([&](const auto& type) -> std::string {
         using T = std::decay_t<decltype(type)>;
-        if constexpr (std::is_same_v<T, StructTypeSem>) {
+        if constexpr (std::is_same_v<T, StructTypeSem> || std::is_same_v<T, EnumTypeSem>) {
             if (type.generic_name.empty()) return type.name;
             std::vector<std::string> args;
             for (auto param : type.type_arguments) args.push_back(inner(param));
@@ -562,7 +562,8 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
             type.type_params = type_params(ast, decl->type_params);
             const auto tid = sema.symbols.lookup_type(qualified(type.owner, type.name));
             const auto* resolved = tid ? std::get_if<EnumTypeSem>(&sema.types.get(*tid).kind) : nullptr;
-            type.is_unique = tid && sema.types.is_unique(*tid);
+            type.is_unique = tid ? sema.types.is_unique(*tid) :
+                std::ranges::any_of(decl->annotations, [](const auto& a) { return a.name == "unique"; });
             for (size_t i = 0; i < decl->variants.size(); ++i) {
                 const auto& variant = decl->variants[i];
                 BmetaVariant item{variant.name, {}};

@@ -67,10 +67,13 @@ IrModule Lowerer::lower(const FileAst& file) {
                 if (auto tid = sema_.symbols.lookup_type(qualified(s->name))) mod.struct_types.push_back(*tid);
             }
         } else if (auto* e = std::get_if<EnumDecl>(&d.kind)) {
-            if (auto tid = sema_.symbols.lookup_type(qualified(e->name))) mod.enum_types.push_back(*tid);
+            if (e->type_params.empty()) {
+                if (auto tid = sema_.symbols.lookup_type(qualified(e->name))) mod.enum_types.push_back(*tid);
+            }
         }
     }
     for (auto tid : sema_.mono_structs) mod.struct_types.push_back(tid);
+    for (auto tid : sema_.mono_enums) mod.enum_types.push_back(tid);
 
     const auto lower_external = [](const FnDecl& fn, const std::string& name,
                                    const std::vector<sema::SemTypeId>& params, sema::SemTypeId result) {

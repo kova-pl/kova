@@ -2266,7 +2266,7 @@ private:
         }
         if (structs_.contains(name) || enums_.contains(name)) line.fail("duplicate aggregate " + name);
         if (key == "ENUM") {
-            const auto type = tp_.add(sema::SemType{sema::EnumTypeSem{name, {}}});
+            const auto type = tp_.add(sema::SemType{sema::EnumTypeSem{.name = name}});
             enums_.emplace(name, type);
             mod_.enum_types.push_back(type);
         } else {

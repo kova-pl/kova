@@ -70,6 +70,7 @@ struct SemaResult {
     bool requires_ffi_cap = false;
     bool requires_unsafe_cap = false;
     std::vector<SemTypeId> mono_structs;
+    std::vector<SemTypeId> mono_enums;
     std::vector<MonoFnInstance> mono_fns;
     std::unordered_map<std::string, std::unordered_map<uint32_t, SemTypeId>> mono_expr_types;
     std::unordered_map<std::string, std::unordered_map<uint32_t, std::string>> mono_resolved_calls;
@@ -135,6 +136,9 @@ private:
     // Generic templates, generic impls, trait impls, and caches
     std::unordered_map<std::string, const StructDecl*> generic_structs_;
     std::unordered_map<std::string, std::string> struct_owners_;
+    std::unordered_map<std::string, const EnumDecl*> generic_enums_;
+    std::unordered_map<const EnumDecl*, std::string> enum_owners_;
+    std::unordered_map<std::string, SemTypeId> mono_enum_cache_;
     std::unordered_map<std::string, const FnDecl*> generic_fns_;
     std::unordered_map<std::string, std::vector<const ImplDecl*>> generic_impls_;
     std::unordered_map<std::string, std::unordered_map<std::string, const FnDecl*>> impl_methods_;
@@ -198,6 +202,9 @@ private:
                        const std::string& mangled_name = {});
 
     SemTypeId instantiate_struct(const StructDecl* decl, const std::vector<SemTypeId>& targs, Span span);
+    SemTypeId instantiate_enum(const EnumDecl& decl, const std::vector<SemTypeId>& args, Span span);
+    void populate_enum(const EnumDecl& decl, SemTypeId type);
+    std::optional<SemTypeId> instantiate_named_type(std::string_view name, const std::vector<TypeId>& args, Span span);
     std::string instantiate_fn(const FnDecl* decl, const std::vector<SemTypeId>& targs, Span span);
     std::string instantiate_generic_impl_method(SemTypeId self_type, const std::string& method_name);
 

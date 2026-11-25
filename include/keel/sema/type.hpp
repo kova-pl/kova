@@ -50,6 +50,8 @@ struct EnumTypeSem {
     std::vector<EnumVariantSem> variants;
     std::string defining_pkg;
     bool is_unique = false;
+    std::string generic_name;
+    std::vector<SemTypeId> type_arguments;
 };
 
 struct ErrorUnionTypeSem {
@@ -239,7 +241,7 @@ public:
         if (id >= types_.size()) return to_string(id);
         return std::visit([&](const auto& type) -> std::string {
             using T = std::decay_t<decltype(type)>;
-            if constexpr (std::is_same_v<T, StructTypeSem>) {
+            if constexpr (std::is_same_v<T, StructTypeSem> || std::is_same_v<T, EnumTypeSem>) {
                 if (!type.generic_name.empty()) {
                     auto name = type.generic_name + "[";
                     for (size_t i = 0; i < type.type_arguments.size(); ++i) {
@@ -266,7 +268,7 @@ public:
         return std::visit([&](const auto& type) {
             using T = std::decay_t<decltype(type)>;
             if constexpr (std::is_same_v<T, TypeVariableSem>) return true;
-            else if constexpr (std::is_same_v<T, StructTypeSem>) {
+            else if constexpr (std::is_same_v<T, StructTypeSem> || std::is_same_v<T, EnumTypeSem>) {
                 return std::ranges::any_of(type.type_arguments, [&](auto argument) { return is_symbolic(argument); });
             } else if constexpr (std::is_same_v<T, HeapRefSem> || std::is_same_v<T, OptionTypeSem>) return is_symbolic(type.inner);
             else if constexpr (std::is_same_v<T, KeyTypeSem>) return is_symbolic(type.payload);

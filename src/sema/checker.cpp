@@ -176,6 +176,60 @@ SemTypeId Checker::instantiate_struct(const StructDecl* decl, const std::vector<
     return tid;
 }
 
+void Checker::populate_enum(const EnumDecl& decl, SemTypeId type) {
+    for (size_t i = 0; i < decl.variants.size(); ++i) {
+        const auto& variant = decl.variants[i];
+        std::vector<SemTypeId> payload;
+        for (auto item : variant.tuple_fields) payload.push_back(resolve_type(item));
+        for (const auto& item : variant.struct_fields) payload.push_back(resolve_type(item.type));
+        std::get<EnumTypeSem>(res_.types.get(type).kind).variants[i].payload_types = std::move(payload);
+    }
+}
+
+SemTypeId Checker::instantiate_enum(const EnumDecl& decl, const std::vector<SemTypeId>& args, Span span) {
+    if (args.size() != decl.type_params.size()) {
+        diag_.error("E0202", span, "incorrect number of type arguments for enum `" + decl.name + "`");
+        return res_.types.error_type();
+    }
+    auto name = decl.name;
+    for (auto type : args) name += "__" + res_.types.mangle(type);
+    const auto cache_key = enum_owners_.at(&decl) + "." + name;
+    if (auto cached = mono_enum_cache_.find(cache_key); cached != mono_enum_cache_.end()) return cached->second;
+    EnumTypeSem en;
+    en.name = name;
+    en.generic_name = decl.name;
+    en.defining_pkg = enum_owners_.at(&decl);
+    en.type_arguments = args;
+    en.is_unique = std::ranges::any_of(decl.annotations, [](const auto& a) { return a.name == "unique"; });
+    for (const auto& variant : decl.variants) en.variants.push_back({variant.name, {}});
+    const auto type = res_.types.add(SemType{std::move(en)});
+    mono_enum_cache_[cache_key] = type;
+    if (!res_.types.is_symbolic(type)) res_.mono_enums.push_back(type);
+
+    const auto saved = active_type_subst_;
+    const auto saved_pkg = std::exchange(current_pkg_, enum_owners_.at(&decl));
+    for (size_t i = 0; i < args.size(); ++i) active_type_subst_[decl.type_params[i].name] = args[i];
+    populate_enum(decl, type);
+    current_pkg_ = saved_pkg;
+    active_type_subst_ = saved;
+    if (res_.types.contains_view(type)) diag_.error("E0712", span, "an enum cannot store an `@view` payload");
+    if (res_.types.supports_equality(type)) trait_impls_["Eq"].insert(name);
+    if (coherence_ready_ && !res_.types.is_symbolic(type)) specialize_trait_impls(type);
+    return type;
+}
+
+std::optional<SemTypeId> Checker::instantiate_named_type(std::string_view name, const std::vector<TypeId>& args, Span span) {
+    if (args.empty()) return {};
+    auto structure = generic_structs_.find(std::string(name));
+    auto enumeration = generic_enums_.find(canonical_name(name));
+    if (enumeration == generic_enums_.end()) enumeration = generic_enums_.find(std::string(name));
+    if (structure == generic_structs_.end() && enumeration == generic_enums_.end()) return {};
+    std::vector<SemTypeId> types;
+    for (auto arg : args) types.push_back(resolve_type(arg));
+    if (structure != generic_structs_.end()) return instantiate_struct(structure->second, types, span);
+    return instantiate_enum(*enumeration->second, types, span);
+}
+
 std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTypeId>& targs, Span span) {
     if (targs.size() != decl->type_params.size()) {
         diag_.error("E0202", span,
@@ -349,13 +403,7 @@ SemTypeId Checker::resolve_type(TypeId id) {
                                                             : res_.types.unknown_type();
                     return res_.types.make_result(ok, err);
                 }
-                if (!v.type_args.empty()) {
-                    if (auto gs = generic_structs_.find(name); gs != generic_structs_.end()) {
-                        std::vector<SemTypeId> targs;
-                        for (auto ta : v.type_args) targs.push_back(resolve_type(ta));
-                        return instantiate_struct(gs->second, targs, node.span);
-                    }
-                }
+                if (auto type = instantiate_named_type(path, v.type_args, node.span)) return *type;
                 if (auto alias = resolve_alias(path, node.span)) return *alias;
                 if (auto found = lookup_type(path)) return *found;
                 diag_.error("E0201", node.span, "unknown type `" + name + "`");
@@ -515,7 +563,7 @@ bool Checker::match_impl_receiver(SemTypeId pattern, SemTypeId receiver,
             const auto* type = std::get_if<T>(&actual);
             if (!type) return false;
             const auto match = [&](SemTypeId a, SemTypeId b) { return match_impl_receiver(a, b, bindings); };
-            if constexpr (std::is_same_v<T, StructTypeSem>) {
+            if constexpr (std::is_same_v<T, StructTypeSem> || std::is_same_v<T, EnumTypeSem>) {
                 if (expected.generic_name.empty() || expected.generic_name != type->generic_name ||
                     expected.defining_pkg != type->defining_pkg || expected.type_arguments.size() != type->type_arguments.size()) return false;
                 for (size_t i = 0; i < expected.type_arguments.size(); ++i) {
@@ -883,13 +931,19 @@ void Checker::collect_decls(const FileAst& file) {
                 res_.symbols.define_type(s->name, tid);
             }
         } else if (auto* e = std::get_if<EnumDecl>(&d.kind)) {
+            enum_owners_[e] = d.package_name;
+            if (std::ranges::any_of(e->annotations, [](const auto& a) { return a.name == "view"; })) {
+                diag_.error("E0202", d.span, "`@view` requires a struct");
+            }
+            if (!e->type_params.empty()) {
+                generic_enums_[canonical_name(e->name)] = e;
+                generic_enums_.try_emplace(e->name, e);
+                continue;
+            }
             EnumTypeSem es;
             es.name = e->name;
             es.defining_pkg = d.package_name;
             es.is_unique = std::ranges::any_of(e->annotations, [](const auto& a) { return a.name == "unique"; });
-            if (std::ranges::any_of(e->annotations, [](const auto& a) { return a.name == "view"; })) {
-                diag_.error("E0202", d.span, "`@view` requires a struct");
-            }
             for (const auto& v : e->variants) {
                 es.variants.push_back(EnumVariantSem{v.name, {}});
             }
@@ -925,17 +979,8 @@ void Checker::collect_decls(const FileAst& file) {
                 }
             }
         } else if (auto* e = std::get_if<EnumDecl>(&d.kind)) {
-            if (auto tid = lookup_type(e->name)) {
-                for (size_t i = 0; i < e->variants.size(); ++i) {
-                    for (auto pt : e->variants[i].tuple_fields) {
-                        const auto type = resolve_type(pt);
-                        std::get<EnumTypeSem>(res_.types.get(*tid).kind).variants[i].payload_types.push_back(type);
-                    }
-                    for (const auto& field : e->variants[i].struct_fields) {
-                        const auto type = resolve_type(field.type);
-                        std::get<EnumTypeSem>(res_.types.get(*tid).kind).variants[i].payload_types.push_back(type);
-                    }
-                }
+            if (e->type_params.empty()) {
+                if (auto type = lookup_type(e->name)) populate_enum(*e, *type);
             }
         } else if (auto* ta = std::get_if<TypeAliasDecl>(&d.kind)) {
             (void)resolve_alias(ta->name, d.span);
@@ -970,13 +1015,15 @@ void Checker::collect_decls(const FileAst& file) {
     for (const auto& impl : concrete_impls_) validate_impl(impl);
     for (const auto& impl : generic_trait_impls_) validate_impl(impl);
     coherence_ready_ = true;
-    const auto instantiated = res_.mono_structs;
+    auto instantiated = res_.mono_structs;
+    instantiated.insert(instantiated.end(), res_.mono_enums.begin(), res_.mono_enums.end());
     for (auto type : instantiated) specialize_trait_impls(type);
 
     for (auto did : file.decls) {
         const auto& d = ast_.decls.get(did.index);
         current_pkg_ = d.package_name;
         if (auto* e = std::get_if<EnumDecl>(&d.kind)) {
+            if (!e->type_params.empty()) continue;
             const auto type = lookup_type(e->name).value();
             if (res_.types.contains_view(type)) {
                 diag_.error("E0712", d.span, "an enum cannot store an `@view` payload");
@@ -1268,6 +1315,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         return res_.types.make_function(fn->param_types, fn->ret_type,
                             imported != external_effects_.end() ? imported->second : fn->effects);
                     }
+                    if (auto type = instantiate_named_type(name, e.type_args, node.span)) return *type;
                     if (auto tid = lookup_type(name)) return *tid;
                     if (generic_fns_.contains(name)) return res_.types.unknown_type();
                     diag_.error("E0201", node.span, "undefined identifier `" + name + "`");
