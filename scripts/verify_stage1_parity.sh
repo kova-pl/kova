@@ -263,7 +263,7 @@ verify_issue6() {
     verify check "$fixtures/core_i6_neg_missing_method.keel" 1 E0723
     verify check "$fixtures/core_i6_neg_weakened_effects.keel" 1 E0724
     verify check "$fixtures/core_i6_neg_impl_signature.keel" 1 E0724
-    verify check "$fixtures/core_i6_neg_no_suspend.keel" 1 E0220
+    verify check "$fixtures/core_i6_neg_no_suspend.keel" 1 E0886
     verify check "$fixtures/core_i6_neg_no_alloc.keel" 1 E0219
     verify check "$fixtures/core_i6_neg_pure.keel" 1 E0209
     verify check "$fixtures/core_i6_neg_function_effect.keel" 1 E0729
