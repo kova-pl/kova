@@ -6,7 +6,8 @@ import state
 fn lookup_aggregate(st: i64, name: String) -> i64 {
     let mut i: i64 = 0
     while i < ivec_len(aggregate_table(st)) {
-        if str_eq(aggregate_name(st, i + 6), name) {
+        let kind: i64 = aggregate_kind(st, i + 6)
+        if kind <= 3 && str_eq(aggregate_name(st, i + 6), name) {
             return i + 6
         }
         i += 1
@@ -26,27 +27,95 @@ fn lookup_member(st: i64, ty: i64, name: String) -> i64 {
     return -1
 }
 
+fn append_error_members(st: i64, pos: i64, members: i64, ty: i64) -> bool {
+    if aggregate_kind(st, ty) == 6 {
+        let types: i64 = member_types(st, ty)
+        let mut i: i64 = 0
+        while i < ivec_len(types) {
+            let _added: bool = append_error_members(st, pos, members, ivec_get(types, i))
+            i += 1
+        }
+        return true
+    }
+    if aggregate_kind(st, ty) != 3 {
+        if ty >= 0 {
+            report_error_at(st, pos, "E0202", "error union members must be enums")
+        }
+        return false
+    }
+    if contains_number(members, ty) {
+        return true
+    }
+    // The backend assigns type IDs in aggregate declaration order.
+    let mut i: i64 = ivec_push(members, ty)
+    while i > 0 && ivec_get(members, i - 1) > ty {
+        ivec_set(members, i, ivec_get(members, i - 1))
+        i -= 1
+    }
+    ivec_set(members, i, ty)
+    return true
+}
+
+fn parse_type_union(st: i64) -> i64 {
+    let pos: i64 = cur_pos(st)
+    let first: i64 = parse_primary_type(st)
+    if !consume_kind(st, 124) {
+        return first
+    }
+    let members: i64 = ivec_new()
+    let mut valid: bool = append_error_members(st, pos, members, first)
+    let mut more: bool = true
+    while more {
+        let member_pos: i64 = cur_pos(st)
+        let ty: i64 = parse_primary_type(st)
+        valid = append_error_members(st, member_pos, members, ty) && valid
+        more = consume_kind(st, 124)
+    }
+    if !valid {
+        return -1
+    }
+    if ivec_len(members) == 1 {
+        return ivec_get(members, 0)
+    }
+    return intern_type(st, pos, 6, members)
+}
+
 fn parse_type(st: i64) -> i64 {
     let pos: i64 = cur_pos(st)
+    let first: i64 = parse_type_union(st)
+    if consume_kind(st, 33) {
+        return result_type(st, pos, first, parse_type_union(st))
+    }
+    return first
+}
+
+fn parse_primary_type(st: i64) -> i64 {
+    let pos: i64 = cur_pos(st)
+    if consume_kind(st, 40) {
+        let inner: i64 = parse_type(st)
+        let _close: bool = expect_kind(st, 41, "`)` after type")
+        return inner
+    }
     let name: String = peek_text(st)
     if !expect_kind(st, 1, "a type name") {
         return -1
     }
-    if str_eq(name, "Option") {
-        if !expect_kind(st, 91, "`[` after Option") {
+    if str_eq(name, "Option") || str_eq(name, "Result") {
+        if !expect_kind(st, 91, "`[` before type arguments") {
             return -1
         }
-        if !expect_kind(st, 1, "`i64` in Option[i64]") {
-            return -1
+        let inner: i64 = parse_type(st)
+        let mut ty: i64 = -1
+        if str_eq(name, "Result") {
+            if !expect_kind(st, 44, "`,` before the Result error type") {
+                return -1
+            }
+            ty = result_type(st, pos, inner, parse_type(st))
+        } else {
+            ty = option_type(st, pos, inner)
         }
-        if !str_eq(token_text(st, cur_pos(st) - 1), "i64") {
-            report_error_at(st, pos, "E0202", "expected Option[i64]")
-            return -1
-        }
-        if !expect_kind(st, 93, "`]` after Option payload type") {
-            return -1
-        }
-        return 5
+        let _close: bool = expect_kind(st, 93, "`]` after type arguments")
+        return ty
     }
     let scalar: i64 = scalar_type(name)
     if scalar >= 0 {
@@ -61,7 +130,7 @@ fn parse_type(st: i64) -> i64 {
 
 fn declare_aggregate(st: i64, pos: i64, kind: i64) {
     let name: String = token_text(st, pos)
-    if scalar_type(name) >= 0 || str_eq(name, "Option") || lookup_aggregate(st, name) >= 0 {
+    if scalar_type(name) >= 0 || str_eq(name, "Option") || str_eq(name, "Result") || lookup_aggregate(st, name) >= 0 {
         report_error_at(st, pos, "E0200", "duplicate type definition `" ++ name ++ "`")
         return
     }
@@ -124,6 +193,7 @@ fn parse_struct_decl(st: i64, repr_c: bool) -> bool {
     let names: i64 = member_names(st, ty)
     let types: i64 = member_types(st, ty)
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
+        let _public: bool = consume_kw(st, "pub")
         let field_pos: i64 = cur_pos(st)
         let field: String = peek_text(st)
         if !expect_kind(st, 1, "a field name") || !expect_kind(st, 58, "`:` after the field name") {
@@ -186,7 +256,7 @@ fn parse_enum_decl(st: i64) -> bool {
                 if ivec_len(types) > 0 {
                     buf_push_str(decl, ",")
                 }
-                buf_push_str(decl, ty_to_kir(st, payload_ty))
+                buf_push_str(decl, "(" ++ ty_to_kir(st, payload_ty) ++ ")")
                 let _type: i64 = ivec_push(types, payload_ty)
                 if !consume_kind(st, 44) {
                     break
@@ -209,32 +279,6 @@ fn parse_enum_decl(st: i64) -> bool {
     }
     emit_line(st, buf_as_str(decl))
     return true
-}
-
-fn default_kir_value(st: i64, ty: i64) -> String {
-    if ty == 1 { return "(str \"\")" }
-    if ty == 2 { return "(bool 0)" }
-    if ty == 3 { return "(void)" }
-    if ty == 4 { return "(float 0)" }
-    if ty == 5 { return "(wrap none opt:i64)" }
-    let kind: i64 = aggregate_kind(st, ty)
-    if kind == 3 {
-        let variant: String = svec_get(member_names(st, ty), 0)
-        let payload: i64 = ivec_get(member_types(st, ty), 0)
-        let out: i64 = buf_new()
-        buf_push_str(out, "(enum " ++ aggregate_name(st, ty) ++ " " ++ variant ++ " 0")
-        let mut i: i64 = 0
-        while i < ivec_len(payload) {
-            buf_push_str(out, " " ++ default_kir_value(st, ivec_get(payload, i)))
-            i += 1
-        }
-        buf_push_str(out, ")")
-        return buf_as_str(out)
-    }
-    if kind != 0 {
-        return "(struct " ++ aggregate_name(st, ty) ++ ")"
-    }
-    return "(int 0)"
 }
 
 fn validate_layout(st: i64, ty: i64, marks: i64) {

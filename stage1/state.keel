@@ -9,7 +9,7 @@ import runtime_abi
 // st[10]=tok_files, st[11]=tok_lines, st[12]=tok_cols, st[13]=fn_param_types,
 // st[14]=var_is_mut, st[15]=var_kir_names, st[16]=var_count, st[17]=aggregate declarations,
 // st[18]=current function return type, st[19]=loop depth, st[20]=temporary counter,
-// st[21]=test mode, st[22]=inline KIR statement mode
+// st[21]=test mode, st[22]=inline KIR statement mode, st[23]=expected expression type
 
 fn st_new() -> i64 {
     let st: i64 = ivec_new()
@@ -36,6 +36,7 @@ fn st_new() -> i64 {
     let _20: i64 = ivec_push(st, 0)
     let _21: i64 = ivec_push(st, 0)
     let _22: i64 = ivec_push(st, 0)
+    let _23: i64 = ivec_push(st, -1)
     return st
 }
 
@@ -188,10 +189,25 @@ fn ty_to_kir(st: i64, ty: i64) -> String {
     if ty == 5 {
         return "opt:i64"
     }
-    if aggregate_kind(st, ty) == 3 {
+    let kind: i64 = aggregate_kind(st, ty)
+    if kind == 3 {
         return "enum:" ++ aggregate_name(st, ty)
     }
-    if ty >= 6 {
+    if kind == 4 {
+        return "opt:" ++ ty_to_kir(st, type_component(st, ty, 0))
+    }
+    if kind == 5 {
+        let ok: String = ty_to_kir(st, type_component(st, ty, 0))
+        let err: i64 = type_component(st, ty, 1)
+        if aggregate_kind(st, err) == 6 {
+            return "(errunion:" ++ ok ++ ":" ++ kir_error_members(st, err) ++ ")"
+        }
+        return "res:" ++ ok ++ ":" ++ ty_to_kir(st, err)
+    }
+    if kind == 6 {
+        return "(errunion:" ++ kir_error_members(st, ty) ++ ")"
+    }
+    if kind == 1 || kind == 2 {
         return "struct:" ++ aggregate_name(st, ty)
     }
     return "i64"
@@ -204,7 +220,7 @@ fn type_name(st: i64, ty: i64) -> String {
     if ty == 5 {
         return "Option[i64]"
     }
-    if ty >= 6 {
+    if aggregate_kind(st, ty) >= 1 && aggregate_kind(st, ty) <= 3 {
         return aggregate_name(st, ty)
     }
     return ty_to_kir(st, ty)
@@ -319,9 +335,10 @@ fn reg_var(st: i64, pos: i64, ty: i64, is_mut: i64) -> String {
     return kir_name
 }
 
-// Aggregate type IDs start at 6. Each entry holds its name token, kind
-// (1=struct, 2=C struct, 3=enum), member names, and member types in
-// source order. For enums, the member types are vectors of payload types.
+// Type entries start at 6 and share one ID space. Named aggregates store
+// their source token, kind (1=struct, 2=C struct, 3=enum), and members.
+// Enum member types are vectors of payload types. Structural types store
+// their component types in the same slot (4=Option, 5=Result, 6=error union).
 fn aggregate_table(st: i64) -> i64 {
     return ivec_get(st, 17)
 }
@@ -335,6 +352,9 @@ fn aggregate_name(st: i64, ty: i64) -> String {
 }
 
 fn aggregate_kind(st: i64, ty: i64) -> i64 {
+    if ty == 5 {
+        return 4
+    }
     if ty < 6 {
         return 0
     }
@@ -347,6 +367,137 @@ fn member_names(st: i64, ty: i64) -> i64 {
 
 fn member_types(st: i64, ty: i64) -> i64 {
     return ivec_get(aggregate_entry(st, ty), 3)
+}
+
+fn type_component(st: i64, ty: i64, index: i64) -> i64 {
+    if ty == 5 {
+        return 0
+    }
+    return ivec_get(member_types(st, ty), index)
+}
+
+fn kir_error_members(st: i64, ty: i64) -> String {
+    let members: i64 = member_types(st, ty)
+    let out: i64 = buf_new()
+    let mut i: i64 = 0
+    while i < ivec_len(members) {
+        if i > 0 {
+            buf_push_byte(out, 44)
+        }
+        buf_push_str(out, aggregate_name(st, ivec_get(members, i)))
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn same_numbers(left: i64, right: i64) -> bool {
+    if ivec_len(left) != ivec_len(right) {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < ivec_len(left) {
+        if ivec_get(left, i) != ivec_get(right, i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn intern_type(st: i64, pos: i64, kind: i64, types: i64) -> i64 {
+    let table: i64 = aggregate_table(st)
+    let mut ty: i64 = 6
+    while ty < ivec_len(table) + 6 {
+        if aggregate_kind(st, ty) == kind && same_numbers(member_types(st, ty), types) {
+            return ty
+        }
+        ty += 1
+    }
+    let entry: i64 = ivec_new()
+    let _pos: i64 = ivec_push(entry, pos)
+    let _kind: i64 = ivec_push(entry, kind)
+    let _names: i64 = ivec_push(entry, 0)
+    let _types: i64 = ivec_push(entry, types)
+    let _entry: i64 = ivec_push(table, entry)
+    return ty
+}
+
+fn option_type(st: i64, pos: i64, payload: i64) -> i64 {
+    if payload == 0 {
+        return 5
+    }
+    if payload == 3 {
+        report_error_at(st, pos, "E0202", "Option requires a non-void payload")
+        return -1
+    }
+    if payload < 0 {
+        return -1
+    }
+    let types: i64 = ivec_new()
+    let _payload: i64 = ivec_push(types, payload)
+    return intern_type(st, pos, 4, types)
+}
+
+fn result_type(st: i64, pos: i64, ok: i64, err: i64) -> i64 {
+    if ok < 0 || err < 0 {
+        return -1
+    }
+    let types: i64 = ivec_new()
+    let _ok: i64 = ivec_push(types, ok)
+    let _err: i64 = ivec_push(types, err)
+    return intern_type(st, pos, 5, types)
+}
+
+fn error_member_index(st: i64, union_ty: i64, member: i64) -> i64 {
+    if aggregate_kind(st, union_ty) != 6 {
+        return -1
+    }
+    let types: i64 = member_types(st, union_ty)
+    let mut i: i64 = 0
+    while i < ivec_len(types) {
+        if ivec_get(types, i) == member {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn assignable(st: i64, expected: i64, actual: i64) -> bool {
+    if expected == actual || error_member_index(st, expected, actual) >= 0 {
+        return true
+    }
+    let dst: i64 = aggregate_kind(st, expected)
+    let src: i64 = aggregate_kind(st, actual)
+    if dst == 5 && src == 5 {
+        return assignable(st, type_component(st, expected, 0), type_component(st, actual, 0)) &&
+            assignable(st, type_component(st, expected, 1), type_component(st, actual, 1))
+    }
+    if dst == 6 && src == 6 {
+        let members: i64 = member_types(st, actual)
+        let mut i: i64 = 0
+        while i < ivec_len(members) {
+            if error_member_index(st, expected, ivec_get(members, i)) < 0 {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    return false
+}
+
+fn coerce_value(st: i64, pos: i64, expected: i64, value: String, site: String) -> String {
+    let actual: i64 = get_last_ty(st)
+    let member: i64 = error_member_index(st, expected, actual)
+    if member >= 0 {
+        set_last_ty(st, expected)
+        return "(widen " ++ ty_to_kir(st, expected) ++ " " ++ i64_text(member) ++ " " ++ value ++ ")"
+    }
+    if !assignable(st, expected, actual) {
+        let _ok: bool = require_type(st, pos, expected, actual, site)
+    }
+    return value
 }
 
 fn contains_number(values: i64, value: i64) -> bool {
