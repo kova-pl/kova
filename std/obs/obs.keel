@@ -1,0 +1,374 @@
+//! Structured logging, monotonic spans, and local metric values.
+
+package std.obs
+
+import std.fmt
+import std.json
+import std.task
+import std.text
+
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+pub enum LogValue {
+    Text(String),
+    Int(i64),
+    Bool(bool),
+}
+
+struct LogFieldNode {
+    key: String,
+    value: LogValue,
+    sequence: i64,
+    next: Option[ref LogFieldNode],
+}
+
+pub struct LogFields {
+    head: Option[ref LogFieldNode],
+    size: i64,
+}
+
+impl LogFields {
+    pub fn empty() -> LogFields {
+        return LogFields { head: None, size: 0 }
+    }
+
+    // A repeated key replaces its earlier value.
+    pub fn field(self, key: String, value: LogValue) -> LogFields {
+        let field = new LogFieldNode { key: key, value: value, sequence: self.size, next: self.head }
+        return LogFields { head: Some(field), size: self.size + 1 }
+    }
+
+    fn is_latest(self, key: String, sequence: i64) -> bool {
+        let mut cursor = self.head
+        while true {
+            let node = cursor orelse { return false }
+            if node.key == key {
+                return node.sequence == sequence
+            }
+            cursor = node.next
+        }
+        return false
+    }
+}
+
+fn level_rank(level: LogLevel) -> i64 {
+    return match level {
+        LogLevel.Debug => 0,
+        LogLevel.Info => 1,
+        LogLevel.Warn => 2,
+        LogLevel.Error => 3,
+    }
+}
+
+fn level_name(level: LogLevel) -> String {
+    return match level {
+        LogLevel.Debug => "debug",
+        LogLevel.Info => "info",
+        LogLevel.Warn => "warn",
+        LogLevel.Error => "error",
+    }
+}
+
+fn write_json_string(buffer: i64, s: String) -> void {
+    let size = byte_len(s)
+    let valid_utf8 = is_valid_utf8(s)
+    unsafe { keel_buf_push_byte(buffer, 34) }
+    let mut index = 0
+    while index < size {
+        let byte = unsafe { keel_str_byte_at(s, index) }
+        if byte == 34 || byte == 92 {
+            unsafe {
+                keel_buf_push_byte(buffer, 92)
+                keel_buf_push_byte(buffer, byte)
+            }
+        } else if byte < 32 || (!valid_utf8 && byte >= 128) {
+            let hex = fmt_hex_lower(byte)
+            unsafe {
+                keel_buf_push_str(buffer, "\\u00")
+                if byte < 16 {
+                    keel_buf_push_byte(buffer, 48)
+                }
+                keel_buf_push_str(buffer, hex)
+            }
+        } else {
+            unsafe { keel_buf_push_byte(buffer, byte) }
+        }
+        index += 1
+    }
+    unsafe { keel_buf_push_byte(buffer, 34) }
+}
+
+fn write_json_value(buffer: i64, value: LogValue) -> void {
+    match value {
+        LogValue.Text(text) => { write_json_string(buffer, text) },
+        LogValue.Int(number) => { unsafe { keel_buf_push_i64(buffer, number) } },
+        LogValue.Bool(flag) => { unsafe { keel_buf_push_str(buffer, fmt_bool(flag)) } },
+    }
+}
+
+pub struct Logger {
+    minimum: LogLevel,
+}
+
+impl Logger {
+    pub fn create(minimum: LogLevel) -> Logger {
+        return Logger { minimum: minimum }
+    }
+
+    pub fn enabled(self, level: LogLevel) -> bool {
+        return level_rank(level) >= level_rank(self.minimum)
+    }
+
+    // Returns a single newline-terminated JSON record, or "" below the
+    // threshold. Call enabled first to avoid evaluating expensive fields.
+    pub fn log_line(self, level: LogLevel, msg: String, fields: LogFields) -> String {
+        if !self.enabled(level) {
+            return ""
+        }
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        unsafe { keel_buf_push_str(buffer, "{\"level\":") }
+        write_json_string(buffer, level_name(level))
+        unsafe { keel_buf_push_str(buffer, ",\"msg\":") }
+        write_json_string(buffer, msg)
+        unsafe { keel_buf_push_str(buffer, ",\"fields\":{") }
+        let mut cursor = fields.head
+        let mut first = true
+        while true {
+            let node = cursor orelse { break }
+            if fields.is_latest(node.key, node.sequence) {
+                if !first {
+                    unsafe { keel_buf_push_byte(buffer, 44) }
+                }
+                first = false
+                write_json_string(buffer, node.key)
+                unsafe { keel_buf_push_byte(buffer, 58) }
+                write_json_value(buffer, node.value)
+            }
+            cursor = node.next
+        }
+        unsafe { keel_buf_push_str(buffer, "}}\n") }
+        return unsafe { keel_buf_as_str(buffer) } ++ ""
+    }
+}
+
+pub struct Span {
+    pub name: String,
+    pub trace_id: String,
+    pub span_id: String,
+    started_ns: i64,
+}
+
+impl Span {
+    pub fn start(name: String, trace_id: String, span_id: String) -> Span {
+        return Span { name: name, trace_id: trace_id, span_id: span_id, started_ns: monotonic_now_ns() }
+    }
+
+    pub fn finish(self) -> i64 {
+        return monotonic_now_ns() - self.started_ns
+    }
+}
+
+pub enum ObsErr {
+    InvalidMetricName,
+    InvalidBuckets,
+    NegativeValue,
+    Overflow,
+}
+
+fn ascii_letter(byte: i64) -> bool {
+    return (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+fn valid_metric_name(name: String) -> bool {
+    let len = byte_len(name)
+    if len == 0 || !ascii_letter(unsafe { keel_str_byte_at(name, 0) }) {
+        return false
+    }
+    let mut index = 1
+    while index < len {
+        let ch = unsafe { keel_str_byte_at(name, index) }
+        if !ascii_letter(ch) && ch != 95 && (ch < 48 || ch > 57) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn checked_metric_add(value: i64, delta: i64) -> Result[i64, ObsErr] {
+    if delta < 0 {
+        return Err(ObsErr.NegativeValue)
+    }
+    if delta > 9223372036854775807 - value {
+        return Err(ObsErr.Overflow)
+    }
+    return Ok(value + delta)
+}
+
+fn metric_type(name: String, kind: String) -> String {
+    return "# TYPE " ++ name ++ " " ++ kind ++ "\n"
+}
+
+fn metric_sample(name: String, value: i64) -> String {
+    return name ++ " " ++ fmt_i64(value) ++ "\n"
+}
+
+// Updates return new, independently usable metric values.
+pub struct Counter {
+    name: String,
+    total: i64,
+}
+
+impl Counter {
+    pub fn create(name: String) -> Result[Counter, ObsErr] {
+        let base = if ends_with(name, "_total") { byte_slice(name, 0, byte_len(name) - 6) } else { name }
+        if !valid_metric_name(base) {
+            return Err(ObsErr.InvalidMetricName)
+        }
+        return Ok(Counter { name: base, total: 0 })
+    }
+
+    pub fn add(mut self, delta: i64) -> Result[Counter, ObsErr] {
+        self.total = try checked_metric_add(self.total, delta)
+        return Ok(self)
+    }
+
+    pub fn inc(self) -> Result[Counter, ObsErr] {
+        return self.add(1)
+    }
+
+    pub fn value(self) -> i64 {
+        return self.total
+    }
+
+    pub fn render_openmetrics(self) -> String {
+        return metric_type(self.name, "counter") ++ metric_sample(self.name ++ "_total", self.total) ++ "# EOF\n"
+    }
+
+    pub fn render_prometheus(self) -> String {
+        let name = self.name ++ "_total"
+        return metric_type(name, "counter") ++ metric_sample(name, self.total)
+    }
+}
+
+pub struct Gauge {
+    name: String,
+    current: i64,
+}
+
+impl Gauge {
+    pub fn create(name: String) -> Result[Gauge, ObsErr] {
+        if !valid_metric_name(name) {
+            return Err(ObsErr.InvalidMetricName)
+        }
+        return Ok(Gauge { name: name, current: 0 })
+    }
+
+    pub fn set(mut self, value: i64) -> Gauge {
+        self.current = value
+        return self
+    }
+
+    pub fn value(self) -> i64 {
+        return self.current
+    }
+
+    pub fn render_openmetrics(self) -> String {
+        return self.render_prometheus() ++ "# EOF\n"
+    }
+
+    pub fn render_prometheus(self) -> String {
+        return metric_type(self.name, "gauge") ++ metric_sample(self.name, self.current)
+    }
+}
+
+struct HistBucket {
+    upper: i64,
+    cumulative: i64,
+}
+
+impl HistBucket {
+    fn create(upper: i64) -> HistBucket {
+        return HistBucket { upper: upper, cumulative: 0 }
+    }
+
+    fn observe(mut self, value: i64) -> HistBucket {
+        if value <= self.upper {
+            self.cumulative += 1
+        }
+        return self
+    }
+
+    fn render(self, series: String) -> String {
+        return metric_sample(series ++ "{le=\"" ++ fmt_i64(self.upper) ++ "\"}", self.cumulative)
+    }
+}
+
+pub struct Histogram {
+    name: String,
+    first: HistBucket,
+    second: HistBucket,
+    third: HistBucket,
+    fourth: HistBucket,
+    total_sum: i64,
+    total_count: i64,
+}
+
+impl Histogram {
+    pub fn create(name: String) -> Result[Histogram, ObsErr] {
+        return Histogram.with_bounds(name, 1, 10, 100, 1000)
+    }
+
+    // Four inclusive finite buckets and the mandatory +Inf bucket. Values
+    // are nonnegative integers, so the cumulative sum is monotonic.
+    pub fn with_bounds(name: String, first: i64, second: i64, third: i64, fourth: i64) -> Result[Histogram, ObsErr] {
+        if !valid_metric_name(name) {
+            return Err(ObsErr.InvalidMetricName)
+        }
+        if first < 0 || second <= first || third <= second || fourth <= third {
+            return Err(ObsErr.InvalidBuckets)
+        }
+        return Ok(Histogram {
+            name: name, first: HistBucket.create(first), second: HistBucket.create(second),
+            third: HistBucket.create(third), fourth: HistBucket.create(fourth), total_sum: 0, total_count: 0,
+        })
+    }
+
+    pub fn observe(mut self, value: i64) -> Result[Histogram, ObsErr] {
+        self.total_sum = try checked_metric_add(self.total_sum, value)
+        self.total_count = try checked_metric_add(self.total_count, 1)
+        self.first = self.first.observe(value)
+        self.second = self.second.observe(value)
+        self.third = self.third.observe(value)
+        self.fourth = self.fourth.observe(value)
+        return Ok(self)
+    }
+
+    pub fn count(self) -> i64 {
+        return self.total_count
+    }
+
+    pub fn sum(self) -> i64 {
+        return self.total_sum
+    }
+
+    pub fn render_openmetrics(self) -> String {
+        return self.render_prometheus() ++ "# EOF\n"
+    }
+
+    pub fn render_prometheus(self) -> String {
+        let bucket = self.name ++ "_bucket"
+        return metric_type(self.name, "histogram") ++
+            self.first.render(bucket) ++ self.second.render(bucket) ++
+            self.third.render(bucket) ++ self.fourth.render(bucket) ++
+            metric_sample(bucket ++ "{le=\"+Inf\"}", self.total_count) ++
+            metric_sample(self.name ++ "_sum", self.total_sum) ++
+            metric_sample(self.name ++ "_count", self.total_count)
+    }
+}
