@@ -116,15 +116,20 @@ fn parse_type_union(st: CompilerState) -> i64 {
         return first
     }
     let members: i64 = ivec_new()
+    let mut non_value: bool = !is_value_component(st, first)
     let mut valid: bool = append_error_members(st, pos, members, first)
     let mut more: bool = true
     while more {
         let member_pos: i64 = cur_pos(st)
         let ty: i64 = parse_primary_type(st)
+        non_value = non_value || !is_value_component(st, ty)
         valid = append_error_members(st, member_pos, members, ty) && valid
         more = consume_kind(st, 124)
     }
     if !valid {
+        if non_value {
+            return unresolved_non_value_type()
+        }
         return -1
     }
     if ivec_len(members) == 1 {
@@ -137,7 +142,7 @@ fn parse_type(st: CompilerState) -> i64 {
     let pos: i64 = cur_pos(st)
     let first: i64 = parse_type_union(st)
     if consume_kind(st, 33) {
-        return result_type(st, pos, first, parse_type_union(st))
+        return parsed_result_type(st, pos, first, parse_type_union(st))
     }
     return first
 }
@@ -180,7 +185,9 @@ fn parse_primary_type(st: CompilerState) -> i64 {
             if !expect_kind(st, 44, "`,` before the Result error type") {
                 return -1
             }
-            ty = result_type(st, pos, inner, parse_type(st))
+            ty = parsed_result_type(st, pos, inner, parse_type(st))
+        } else if inner == unresolved_non_value_type() {
+            ty = inner
         } else {
             ty = option_type(st, pos, inner)
         }
@@ -476,6 +483,25 @@ fn aggregate_arguments(st: CompilerState, ty: i64) -> i64 {
     return ivec_get(aggregate_entry(st, ty), 5)
 }
 
+// An open generic type is usually unresolved (-1). Preserve a distinct
+// result when its known shape rules out deep immutability for every argument.
+// It can pass through aliases and wrappers without instantiating anything.
+fn unresolved_non_value_type() -> i64 {
+    return -2
+}
+
+fn has_unresolved_type_arguments(args: i64) -> bool {
+    return contains_number(args, -1) || contains_number(args, unresolved_non_value_type())
+}
+
+fn parsed_result_type(st: CompilerState, pos: i64, ok: i64, err: i64) -> i64 {
+    let ty: i64 = result_type(st, pos, ok, err)
+    if ty < 0 && (!is_value_component(st, ok) || !is_value_component(st, err)) {
+        return unresolved_non_value_type()
+    }
+    return ty
+}
+
 fn instantiate_aggregate(st: CompilerState, pos: i64, name: String, args: i64) -> i64 {
     let template: i64 = lookup_aggregate_template(st, name)
     let parameters: i64 = ivec_get(template, 2)
@@ -488,7 +514,10 @@ fn instantiate_aggregate(st: CompilerState, pos: i64, name: String, args: i64) -
         noun = "enum"
     }
     check_type_decl_access(st, pos, ivec_get(template, 0), ivec_get(template, 4), noun)
-    if contains_number(args, -1) {
+    if has_unresolved_type_arguments(args) {
+        if !has_decl_flag(ivec_get(template, 4), 4) {
+            return unresolved_non_value_type()
+        }
         return -1
     }
     let mangled: String = specialized_name(st, name, args)
@@ -728,6 +757,9 @@ fn parse_struct_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
         }
         let type_pos: i64 = cur_pos(st)
         let field_ty: i64 = parse_type(st)
+        if field_ty == unresolved_non_value_type() && has_decl_flag(ivec_get(entry, 7), 4) {
+            report_error_at(st, type_pos, "E0213", "`@value` struct `" ++ name ++ "` cannot contain non-value field `" ++ field ++ "`")
+        }
         if find_member_name(names, field) >= 0 {
             report_error_at(st, field_pos, "E0200", "duplicate field `" ++ field ++ "` in `" ++ name ++ "`")
         }
@@ -784,6 +816,9 @@ fn parse_enum_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
             while peek_kind(st) != 41 && peek_kind(st) != 0 {
                 let type_pos: i64 = cur_pos(st)
                 let payload_ty: i64 = parse_type(st)
+                if payload_ty == unresolved_non_value_type() && has_decl_flag(ivec_get(entry, 7), 4) {
+                    report_error_at(st, type_pos, "E0213", "`@value` enum `" ++ name ++ "` cannot contain a non-value payload in `" ++ variant ++ "`")
+                }
                 if payload_ty < 0 && concrete {
                     return false
                 }
@@ -848,7 +883,7 @@ fn emit_aggregate_declarations(st: CompilerState) {
 fn is_value_component(st: CompilerState, ty: i64) -> bool {
     if ty < 0 {
         // Unresolved generic template parameters are checked at specialization.
-        return true
+        return ty != unresolved_non_value_type()
     }
     let kind: i64 = aggregate_kind(st, ty)
     if kind == 0 {
