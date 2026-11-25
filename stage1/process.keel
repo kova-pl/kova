@@ -1,0 +1,105 @@
+package keelc_stage1
+
+import runtime_abi
+
+fn cli_error(message: String) {
+    unsafe { keel_eprintln("keelc-stage1 error: " ++ message) }
+}
+
+fn scratch_directory() -> String {
+    let mut root: String = unsafe { keel_env_get("TMPDIR") }
+    if str_eq(root, "") {
+        root = "/tmp"
+    } else if !str_starts_with(root, "/") {
+        root = "./" ++ root
+    }
+    let pattern: String = unsafe { keel_path_join(root, "keel-stage1.XXXXXX") }
+    let mut result: String = ""
+    if str_len(pattern) != 0 {
+        let dir: String = unsafe { mkdtemp(pattern) }
+        let len: i64 = str_len(dir)
+        if len != 0 {
+            result = str_slice(dir, 0, len)
+        }
+    }
+    unsafe { free(pattern) }
+    if str_eq(result, "") {
+        cli_error("unable to create a temporary directory in " ++ root)
+    }
+    return result
+}
+
+fn link_program(kir: String, output: String, object: String, release_opt: i64, self_link: i64) -> i64 {
+    let rc: i64 = unsafe { keel_backend_compile_kir(kir, output, object, release_opt, self_link) }
+    if rc != 0 {
+        cli_error("backend compile failed")
+    }
+    return rc
+}
+
+fn link_in_scratch(kir: String, output: String, dir: String, release_opt: i64, self_link: i64) -> i64 {
+    // The backend's implicit object path is shared by builds in the same cwd.
+    let object: String = dir ++ "/program.o"
+    let rc: i64 = link_program(kir, output, object, release_opt, self_link)
+    let _removed: i64 = unsafe { keel_remove_file(object) }
+    return rc
+}
+
+fn build_program(kir: String, output: String, keep_obj: String, release_opt: i64, self_link: i64) -> i64 {
+    if !str_eq(keep_obj, "") {
+        return link_program(kir, output, keep_obj, release_opt, self_link)
+    }
+    let dir: String = scratch_directory()
+    if str_eq(dir, "") {
+        return 1
+    }
+    let rc: i64 = link_in_scratch(kir, output, dir, release_opt, self_link)
+    let _removed: i64 = unsafe { keel_remove_file(dir) }
+    return rc
+}
+
+fn push_shell_word(command: i64, word: String) {
+    buf_push_byte(command, 39)
+    let mut i: i64 = 0
+    while i < str_len(word) {
+        let byte: i64 = str_at(word, i)
+        if byte == 39 {
+            // End quoting, escape the apostrophe, and resume quoting.
+            buf_push_byte(command, 39)
+            buf_push_byte(command, 92)
+            buf_push_byte(command, 39)
+        }
+        buf_push_byte(command, byte)
+        i += 1
+    }
+    buf_push_byte(command, 39)
+}
+
+fn run_program(kir: String, argc: i64, args_start: i64) -> i64 {
+    let dir: String = scratch_directory()
+    if str_eq(dir, "") {
+        return 1
+    }
+    let executable: String = dir ++ "/program"
+    let mut rc: i64 = link_in_scratch(kir, executable, dir, 0, 0)
+    if rc == 0 {
+        let command: i64 = buf_new()
+        buf_push_str(command, "exec ")
+        push_shell_word(command, executable)
+        let mut i: i64 = args_start
+        while i < argc {
+            buf_push_byte(command, 32)
+            push_shell_word(command, unsafe { keel_argv(i) })
+            i += 1
+        }
+        let shell: String = buf_as_str(command)
+        rc = unsafe { keel_run_cmd(shell) }
+        if rc < 0 {
+            cli_error("unable to launch " ++ executable)
+            rc = 1
+        }
+    }
+    let _binary: i64 = unsafe { keel_remove_file(executable) }
+    let _directory: i64 = unsafe { keel_remove_file(dir) }
+    return rc
+}

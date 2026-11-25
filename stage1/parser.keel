@@ -307,7 +307,7 @@ fn parse_call(st: i64, pos: i64, name: String) -> String {
     }
     let args: String = parse_arguments(st, pos, name, params, operands)
     set_last_ty(st, ret_ty)
-    return "(call " ++ name ++ args ++ ")"
+    return "(call " ++ kir_function_name(st, name) ++ args ++ ")"
 }
 
 fn parse_arguments(st: i64, pos: i64, name: String, params: i64, operands: i64) -> String {
@@ -371,7 +371,7 @@ fn parse_integer(st: i64, negative: bool) -> String {
 
 fn parse_unary(st: i64) -> String {
     let kind: i64 = peek_kind(st)
-    if kind == 45 && peek_kind_at(st, 1) == 2 {
+    if kind == 45 && peek_kind_at(st, 1) == 2 && peek_kind_at(st, 2) != 46 {
         advance(st)
         let t: String = parse_integer(st, true)
         set_last_ty(st, 0)
@@ -1049,6 +1049,9 @@ fn collect_signature(st: i64, declarations: i64, external: bool) -> bool {
             return false
         }
     }
+    if str_eq(name, "main") && (external || ivec_len(param_types) != 0) {
+        report_error_at(st, name_pos, "E0202", "`main` must be defined with no parameters")
+    }
     if lookup_fn(st, name) >= 0 {
         report_error_at(st, name_pos, "E0200", "duplicate function definition `" ++ name ++ "`")
         return true
@@ -1063,18 +1066,18 @@ fn collect_signature(st: i64, declarations: i64, external: bool) -> bool {
     return true
 }
 
-fn collect_signatures(st: i64, start: i64, declarations: i64) {
+fn collect_signatures(st: i64, start: i64, declarations: i64, tests: i64) {
     set_pos(st, start)
     while peek_kind(st) != 0 {
         if !consume_kind(st, 59) {
-            if !collect_declaration(st, declarations) {
+            if !collect_declaration(st, declarations, tests) {
                 return
             }
         }
     }
 }
 
-fn collect_declaration(st: i64, declarations: i64) -> bool {
+fn collect_declaration(st: i64, declarations: i64, tests: i64) -> bool {
     let is_pub: bool = consume_kw(st, "pub")
     let repr_c: bool = consume_kind(st, 64)
     if repr_c {
@@ -1094,6 +1097,9 @@ fn collect_declaration(st: i64, declarations: i64) -> bool {
     }
     if consume_kw(st, "enum") {
         return parse_enum_decl(st)
+    }
+    if consume_kw(st, "test") {
+        return collect_test_declaration(st, tests)
     }
     let external: bool = consume_kw(st, "extern")
     if external {
@@ -1123,15 +1129,21 @@ fn emit_declaration(st: i64, declaration: i64) {
     } else {
         buf_push_str(signature, "FN ")
     }
-    buf_push_str(signature, svec_get(ivec_get(st, 4), id) ++ " " ++ ty_to_kir(st, ret_ty))
+    let name: String = svec_get(ivec_get(st, 4), id)
+    buf_push_str(signature, kir_function_name(st, name) ++ " " ++ ty_to_kir(st, ret_ty))
     restore_vars(st, 0)
     let mut i: i64 = 0
     while i < ivec_len(param_types) {
         buf_push_str(signature, " ")
         let param_ty: i64 = ivec_get(param_types, i)
         if start >= 0 {
-            let name: String = reg_var(st, ivec_get(param_positions, i), param_ty, ivec_get(param_mut, i))
-            buf_push_str(signature, name ++ ":")
+            let pos: i64 = ivec_get(param_positions, i)
+            let param: String = token_text(st, pos)
+            if !str_eq(param, "_") && lookup_var(st, param) >= 0 {
+                report_error_at(st, pos, "E0200", "duplicate parameter `" ++ param ++ "`")
+            }
+            let binding: String = reg_var(st, pos, param_ty, ivec_get(param_mut, i))
+            buf_push_str(signature, binding ++ ":")
         }
         buf_push_str(signature, ty_to_kir(st, param_ty))
         i += 1
@@ -1147,4 +1159,83 @@ fn emit_declaration(st: i64, declaration: i64) {
         }
         emit_line(st, "ENDFN")
     }
+}
+
+fn collect_test_declaration(st: i64, tests: i64) -> bool {
+    let name_pos: i64 = cur_pos(st)
+    if !expect_kind(st, 3, "a quoted test name") {
+        return false
+    }
+    let start: i64 = cur_pos(st)
+    if !skip_fn_body(st) {
+        return false
+    }
+    let _name: i64 = ivec_push(tests, name_pos)
+    let _start: i64 = ivec_push(tests, start)
+    return true
+}
+
+fn test_function_name(st: i64, index: i64) -> String {
+    let name: String = "__keel_test_" ++ i64_text(index)
+    if lookup_fn(st, name) >= 0 {
+        return "$" ++ name
+    }
+    return name
+}
+
+fn emit_test_declarations(st: i64, tests: i64) {
+    let running: bool = test_mode(st)
+    let mut i: i64 = 0
+    while i < ivec_len(tests) {
+        let name: String = test_function_name(st, i / 2)
+        let mut previous: i64 = 0
+        if running {
+            emit_line(st, "FN " ++ name ++ " void")
+        } else {
+            previous = begin_capture(st)
+        }
+        restore_vars(st, 0)
+        ivec_set(st, 18, 3)
+        set_pos(st, ivec_get(tests, i + 1))
+        let _tail: String = parse_block(st, false)
+        if running {
+            emit_line(st, "ENDFN")
+        } else {
+            let _discarded: String = end_capture(st, previous)
+        }
+        i += 2
+    }
+    if running {
+        emit_test_main(st, tests)
+    }
+}
+
+// Test declaration names are kept as source text, including escapes.
+fn test_pass_literal(name: String) -> String {
+    let out: i64 = buf_new()
+    buf_push_str(out, "(str \"[PASS] ")
+    let mut i: i64 = 0
+    while i < str_len(name) {
+        let byte: i64 = str_at(name, i)
+        if byte == 34 || byte == 92 {
+            buf_push_byte(out, 92)
+        }
+        buf_push_byte(out, byte)
+        i += 1
+    }
+    buf_push_str(out, "\")")
+    return buf_as_str(out)
+}
+
+fn emit_test_main(st: i64, tests: i64) {
+    emit_line(st, "FN main i64")
+    let mut i: i64 = 0
+    while i < ivec_len(tests) {
+        let name: String = token_text(st, ivec_get(tests, i))
+        emit_line(st, "EXPR (call " ++ test_function_name(st, i / 2) ++ ")")
+        emit_line(st, "EXPR (call println " ++ test_pass_literal(name) ++ ")")
+        i += 2
+    }
+    emit_line(st, "RET (int 0)")
+    emit_line(st, "ENDFN")
 }
