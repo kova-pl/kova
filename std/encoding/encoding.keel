@@ -415,13 +415,9 @@ pub fn base64_decode(s: String) -> Result[ByteString, EncodingErr] {
     return Ok(ByteString { source: ByteSource.Base64, text: s, size: size, packed: 0 })
 }
 
-struct CsvField {
-    value: String,
-    previous: Option[ref CsvField],
-}
-
 pub struct CsvRow {
-    last: Option[ref CsvField],
+    line: String,
+    end: i64,
     count: i64,
 }
 
@@ -432,47 +428,52 @@ impl CsvRow {
         if index < 0 || index >= self.count {
             return None
         }
-        let mut distance = self.count - 1 - index
-        let mut cursor = self.last
-        while true {
-            match cursor {
-                Some(field) => {
-                    if distance == 0 {
-                        return Some(field.value)
-                    }
-                    distance -= 1
-                    cursor = field.previous
-                },
-                None => { return None },
+        let mut position = 0
+        let mut field = 0
+        while field <= index {
+            let token = csv_token(self.line, position, self.end) catch |_| { return None }
+            if field == index {
+                return Some(csv_field_text(self.line, token))
             }
+            position = token.next + 1
+            field += 1
         }
         return None
     }
 }
 
 struct CsvToken {
-    value: String,
+    start: i64,
     end: i64,
+    next: i64,
+    escaped: bool,
 }
 
-fn csv_quoted(line: String, mut i: i64, end: i64) -> Result[CsvToken, EncodingErr] {
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
+fn csv_quoted(line: String, start: i64, end: i64) -> Result[CsvToken, EncodingErr] {
+    let mut i = start
+    let mut escaped = false
     while i < end {
-        let ch = encoding_byte(line, i)
-        i += 1
-        if ch == 34 {
-            if i == end || encoding_byte(line, i) != 34 {
-                return Ok(CsvToken { value: encoding_snapshot(buffer), end: i })
+        if encoding_byte(line, i) == 34 {
+            let after = i + 1
+            let following = encoding_byte(line, after)
+            if after == end || following != 34 {
+                if after != end && following != 44 {
+                    return Err(EncodingErr.InvalidCsv)
+                }
+                return Ok(CsvToken { start: start, end: i, next: after, escaped: escaped })
             }
+            escaped = true
             i += 1
         }
-        unsafe { keel_buf_push_byte(buffer, ch) }
+        i += 1
     }
     return Err(EncodingErr.InvalidCsv)
 }
 
-fn csv_unquoted(line: String, start: i64, end: i64) -> Result[CsvToken, EncodingErr] {
+fn csv_token(line: String, start: i64, end: i64) -> Result[CsvToken, EncodingErr] {
+    if start < end && encoding_byte(line, start) == 34 {
+        return csv_quoted(line, start + 1, end)
+    }
     let mut i = start
     while i < end {
         let ch = encoding_byte(line, i)
@@ -484,11 +485,27 @@ fn csv_unquoted(line: String, start: i64, end: i64) -> Result[CsvToken, Encoding
         }
         i += 1
     }
-    return Ok(CsvToken { value: unsafe { keel_str_slice_cstr(line, start, i) }, end: i })
+    return Ok(CsvToken { start: start, end: i, next: i, escaped: false })
+}
+
+fn csv_field_text(line: String, token: CsvToken) -> String {
+    if !token.escaped {
+        return unsafe { keel_str_slice_cstr(line, token.start, token.end) }
+    }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut i = token.start
+    while i < token.end {
+        let ch = encoding_byte(line, i)
+        unsafe { keel_buf_push_byte(buffer, ch) }
+        i += if ch == 34 { 2 } else { 1 }
+    }
+    return encoding_snapshot(buffer)
 }
 
 // Parse one record, optionally terminated by LF or CRLF. Limit the input
-// to 64 KiB and 1024 fields.
+// to 64 KiB and 1024 fields. A row retains its validated input so callers
+// can read just the fields they need.
 pub fn csv_parse_line(line: String) -> Result[CsvRow, EncodingErr] {
     let mut end = unsafe { keel_str_byte_len(line) }
     if end > 65536 {
@@ -501,29 +518,16 @@ pub fn csv_parse_line(line: String) -> Result[CsvRow, EncodingErr] {
         }
     }
     let mut i = 0
-    let mut row = CsvRow { last: None, count: 0 }
-    while true {
-        if row.count == 1024 {
-            return Err(EncodingErr.LimitExceeded)
+    let mut count = 0
+    while count < 1024 {
+        let field = try csv_token(line, i, end)
+        count += 1
+        if field.next == end {
+            return Ok(CsvRow { line: line, end: end, count: count })
         }
-        let field = if i < end && encoding_byte(line, i) == 34 {
-            try csv_quoted(line, i + 1, end)
-        } else {
-            try csv_unquoted(line, i, end)
-        }
-        row = CsvRow {
-            last: Some(new CsvField { value: field.value, previous: row.last }),
-            count: row.count + 1,
-        }
-        if field.end == end {
-            return Ok(row)
-        }
-        if encoding_byte(line, field.end) != 44 {
-            return Err(EncodingErr.InvalidCsv)
-        }
-        i = field.end + 1
+        i = field.next + 1
     }
-    return Ok(row)
+    return Err(EncodingErr.LimitExceeded)
 }
 
 fn toml_space(ch: i64) -> bool { return ch == 32 || ch == 9 }
