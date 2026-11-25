@@ -349,14 +349,59 @@ fn parse_enum_literal(st: CompilerState, ty: i64) -> String {
         params = ivec_get(member_types(st, ty), tag)
     }
     let target: String = name ++ "." ++ variant
+    let variant_info: i64 = ivec_get(ivec_get(aggregate_entry(st, ty), 12), tag)
+    let names: i64 = ivec_get(variant_info, 3)
+    let named: bool = !str_eq(svec_get(names, 0), "")
     let mut arguments: String = ""
     if consume_kind(st, 40) {
         arguments = parse_arguments(st, pos, target, params, 0, operand_list())
+    } else if named && consume_kind(st, 123) {
+        arguments = parse_named_variant_arguments(st, pos, target, names, params)
     } else if ivec_len(params) != 0 {
         report_error_at(st, pos, "E0202", "variant `" ++ target ++ "` requires " ++ i64_text(ivec_len(params)) ++ " payload argument(s)")
     }
     set_last_ty(st, ty)
     return "(enum " ++ name ++ " " ++ variant ++ " " ++ i64_text(tag) ++ arguments ++ ")"
+}
+
+fn parse_named_variant_arguments(st: CompilerState, pos: i64, target: String, names: i64, types: i64) -> String {
+    let count: i64 = svec_len(names)
+    let values: i64 = svec_new()
+    let mut i: i64 = 0
+    while i < count {
+        let _value: i64 = svec_push(values, "")
+        i += 1
+    }
+    while peek_kind(st) != 125 && peek_kind(st) != 0 {
+        let field_pos: i64 = cur_pos(st)
+        let name: String = peek_text(st)
+        if !expect_kind(st, 1, "a variant field name") || !expect_kind(st, 58, "`:` after the field name") { break }
+        let index: i64 = find_member_name(names, name)
+        let mut expected: i64 = -1
+        if index >= 0 { expected = ivec_get(types, index) }
+        let expr_pos: i64 = cur_pos(st)
+        let value: String = parse_expected(st, expected)
+        if index < 0 || !str_eq(svec_get(values, index), "") {
+            report_error_at(st, field_pos, "E0202", "unknown or duplicate field `" ++ name ++ "` in " ++ target)
+        } else {
+            flow_value_use(st, expr_pos, value, get_last_ty(st), 8)
+            let coerced: String = coerce_value(st, field_pos, expected, value, target ++ "." ++ name)
+            svec_set(values, index, temporary_value(st, expected, coerced))
+        }
+        if !consume_kind(st, 44) { break }
+    }
+    let _end: bool = expect_kind(st, 125, "`}` after named payload fields")
+    let out: i64 = buf_new()
+    i = 0
+    while i < count {
+        let value: String = svec_get(values, i)
+        if str_eq(value, "") {
+            report_error_at(st, pos, "E0202", "missing field `" ++ svec_get(names, i) ++ "` in " ++ target)
+        }
+        buf_push_str(out, " " ++ value)
+        i += 1
+    }
+    return buf_as_str(out)
 }
 
 fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
@@ -464,6 +509,10 @@ fn parse_field(st: CompilerState, base: String) -> String {
     set_last_ty(st, -1)
     if !expect_kind(st, 1, "a field name after `.`") || ty < 0 {
         return base
+    }
+    if (ty == 1 || aggregate_kind(st, ty) == 18) && str_eq(field, "len") {
+        set_last_ty(st, 0)
+        return slice_expression(st, ty, "SLICE_LEN", " " ++ base)
     }
     if aggregate_kind(st, ty) != 1 && aggregate_kind(st, ty) != 2 {
         report_error_at(st, pos, "E0202", "field access requires a struct, found " ++ type_name(st, ty))
@@ -2951,6 +3000,10 @@ fn collect_signature(st: CompilerState, external: bool, owner: i64, flags: i64) 
     }
     if peek_kind(st) == 91 {
         let parameters: i64 = parse_type_parameters(st, true)
+        if annotation_named(st, function_subject(st, name_pos), "export") != 0 {
+            report_error_at(st, name_pos, "E0817", "export requires a concrete C ABI function")
+            return false
+        }
         if external || str_eq(name, "main") {
             report_error_at(st, name_pos, "E0202", "this function cannot have type parameters")
             return false

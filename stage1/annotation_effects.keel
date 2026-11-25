@@ -179,7 +179,12 @@ fn warn_policy(st: CompilerState, pos: i64, rule: String, message: String) {
 
 fn function_subject(st: CompilerState, name_pos: i64) -> i64 {
     if name_pos < 0 { return -1 }
-    if str_eq(token_text(st, name_pos - 2), "comptime") { return name_pos - 2 }
+    if str_eq(token_text(st, name_pos - 2), "comptime") {
+        if str_eq(token_text(st, name_pos - 4), "extern") && ivec_get(st.tok_kinds, name_pos - 3) == 3 {
+            return name_pos - 4
+        }
+        return name_pos - 2
+    }
     if str_eq(token_text(st, name_pos - 3), "extern") && ivec_get(st.tok_kinds, name_pos - 2) == 3 {
         return name_pos - 3
     }
@@ -196,7 +201,7 @@ fn warn_deprecated_call(st: CompilerState, pos: i64, id: i64, name: String) {
     if annotation == 0 { return }
     let note: i64 = annotation_arg(st, annotation, "note")
     let mut message: String = "call to deprecated function `" ++ name ++ "`"
-    if note >= 0 { message = message ++ ": " ++ token_text(st, note) }
+    if note >= 0 { message = message ++ ": " ++ template_text(token_text(st, note)) }
     warn_policy(st, pos, "deprecated", message)
 }
 
@@ -215,7 +220,7 @@ fn check_must_use(st: CompilerState, pos: i64, value: String, ty: i64) {
         annotation = annotation_named(st, ivec_get(aggregate_entry(st, ty), 0) - 1, "must_use")
     }
     if annotation != 0 {
-        warn_policy(st, pos, "must_use", "unused value: " ++ token_text(st, ivec_get(annotation, 1)))
+        warn_policy(st, pos, "must_use", "unused value: " ++ template_text(token_text(st, ivec_get(annotation, 1))))
     }
 }
 
@@ -250,17 +255,8 @@ fn validate_export_arguments(st: CompilerState, entry: i64) {
     }
 }
 
-fn c_abi_type(st: CompilerState, ty: i64, depth: i64) -> bool {
-    if ty < 0 || depth > 128 { return false }
-    if ty < first_aggregate_type() { return ty != 5 && ty != 16 }
-    if aggregate_kind(st, ty) != 2 { return false }
-    let types: i64 = member_types(st, ty)
-    let mut i: i64 = 0
-    while i < ivec_len(types) {
-        if !c_abi_type(st, ivec_get(types, i), depth + 1) { return false }
-        i += 1
-    }
-    return true
+fn c_abi_type(ty: i64) -> bool {
+    return is_numeric_type(ty) || ty == 16 || ty == 2 || ty == 3
 }
 
 fn emit_function_attributes(st: CompilerState, id: i64, external: bool) {
@@ -281,18 +277,19 @@ fn emit_function_attributes(st: CompilerState, id: i64, external: bool) {
     if exporting == 0 { return }
     let pos: i64 = ivec_get(exporting, 0)
     let types: i64 = fn_param_types(st, id)
-    let mut compatible: bool = !external && !has_decl_flag(ivec_get(st.fn_flags, id), 1024) && !has_receiver(st, id) && c_abi_type(st, fn_ret(st, id), 0)
+    let mut compatible: bool = !external && !has_decl_flag(ivec_get(st.fn_flags, id), 1024) && !has_receiver(st, id) && c_abi_type(fn_ret(st, id))
     let mut i: i64 = 0
     while compatible && i < ivec_len(types) {
-        compatible = c_abi_type(st, ivec_get(types, i), 0)
+        let param: i64 = ivec_get(types, i)
+        compatible = param != 3 && c_abi_type(param)
         i += 1
     }
     let symbol: String = export_symbol(st, exporting, name)
-    if !compatible || str_eq(symbol, "main") || str_starts_with(symbol, "keel_fn_") {
+    if !compatible || str_eq(name, "main") {
         report_error_at(st, pos, "E0817", "export signature or symbol is incompatible with the C ABI")
         return
     }
-    if pattern_keys_have(st.export_symbols, symbol) {
+    if str_eq(symbol, "main") || str_starts_with(symbol, "keel_fn_") || pattern_keys_have(st.export_symbols, symbol) {
         report_error_at(st, pos, "E0818", "duplicate exported symbol `" ++ symbol ++ "`")
         return
     }
