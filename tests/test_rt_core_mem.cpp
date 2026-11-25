@@ -1,6 +1,7 @@
 #include "keel/runtime/rt_alloc.h"
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_sim.h"
 #include "keel/runtime/rt_test.h"
 #include "keel/runtime/rt_types.h"
 
@@ -10,10 +11,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <semaphore>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 static void check(bool ok, const char* message) {
@@ -530,6 +533,107 @@ static void test_manual_clock_and_audit() {
     keel_domain_shutdown(&td.domain);
 }
 
+struct SimReplay {
+    uint64_t hash;
+    std::vector<std::pair<int64_t, int64_t>> deliveries;
+    uint64_t drops;
+};
+
+static SimReplay run_sim_replay(uint64_t seed, uint8_t committed_byte) {
+    auto storage = std::make_unique<keel_sim_storage_t>();
+    keel_sim_storage_init(storage.get());
+    keel_sim_universe_t universe;
+    keel_sim_universe_init(&universe, seed, 50);
+    auto sender = keel_sim_spawn_node(&universe, nullptr).node_id;
+    auto disk_node = keel_sim_spawn_node(&universe, storage.get()).node_id;
+    auto peer = keel_sim_spawn_node(&universe, nullptr).node_id;
+
+    SimReplay replay{};
+    struct DeliveryContext {
+        SimReplay& replay;
+        const keel_sim_universe_t& universe;
+    } context{replay, universe};
+    auto deliver = [](uint32_t, uint32_t, int64_t payload, void* arg) {
+        auto& ctx = *static_cast<DeliveryContext*>(arg);
+        ctx.replay.deliveries.emplace_back(payload, ctx.universe.now_ns);
+    };
+    auto send = [&](uint32_t src, uint32_t dst, int64_t delay, int64_t jitter, int64_t payload) {
+        check(keel_sim_net_send(&universe, src, dst, delay, jitter, payload, deliver, &context),
+              "queue simulated packet");
+    };
+    check(!keel_sim_net_send(&universe, UINT32_MAX, sender, 0, 0, 0, nullptr, nullptr),
+          "invalid endpoints are rejected");
+    keel_sim_net_partition(&universe, sender, disk_node, true);
+    check(keel_sim_net_set_drop_rate(&universe, sender, peer, 1'000'000),
+          "configure a deterministic drop link");
+    send(sender, disk_node, 1, 0, -100);
+    send(disk_node, sender, 3, 0, 12);
+    send(disk_node, sender, 3, 0, 13);
+    send(sender, peer, 4, 0, -200);
+    send(peer, sender, 10, 20, 20);
+    check(keel_sim_run_until_idle(&universe) == 3 && universe.dropped_count == 2 &&
+              replay.deliveries[0] == std::pair<int64_t, int64_t>{12, 3} &&
+              replay.deliveries[1] == std::pair<int64_t, int64_t>{13, 3} &&
+              replay.deliveries[2].first == 20 && replay.deliveries[2].second >= 10 &&
+              replay.deliveries[2].second < 30, "asymmetric partition, drop rate, jitter, and equal-deadline FIFO");
+    keel_sim_net_partition(&universe, sender, disk_node, false);
+
+    std::array<uint8_t, KEEL_SIM_PAGE_SIZE> committed{}, dirty{}, observed{}, zero{};
+    committed.fill(committed_byte);
+    dirty.fill(0xb7);
+    int log = keel_sim_storage_create(storage.get(), "wal");
+    check(log >= 0 && keel_sim_storage_write_page(storage.get(), log, 0, committed.data()),
+          "write a full committed page");
+    keel_sim_storage_fsync_file(storage.get(), log);
+    keel_sim_storage_fsync_dir(storage.get());
+    check(keel_sim_storage_write_page(storage.get(), log, 0, dirty.data()) &&
+              keel_sim_storage_write_page(storage.get(), log, 1, dirty.data()) &&
+              keel_sim_storage_read_page(storage.get(), log, 0, observed.data()) && observed == dirty,
+          "uncommitted writes are visible before power loss");
+    int temporary = keel_sim_storage_create(storage.get(), "temp");
+    check(temporary >= 0 && keel_sim_storage_write_page(storage.get(), temporary, 0, dirty.data()),
+          "write an uncommitted directory entry");
+    keel_sim_storage_fsync_file(storage.get(), temporary);
+
+    send(sender, disk_node, 4, 0, -300);
+    keel_sim_crash_node(&universe, disk_node);
+    send(disk_node, sender, 5, 0, -400);
+    check(keel_sim_reboot_node(&universe, disk_node), "reboot simulated storage node");
+    check(keel_sim_storage_file_exists(storage.get(), "wal") &&
+              !keel_sim_storage_file_exists(storage.get(), "temp") &&
+              keel_sim_storage_read_page(storage.get(), log, 0, observed.data()) && observed == committed &&
+              keel_sim_storage_read_page(storage.get(), log, 1, observed.data()) && observed == zero &&
+              !keel_sim_storage_read_page(storage.get(), temporary, 0, observed.data()),
+          "power loss discards dirty pages and uncommitted names, retaining all 4096 committed bytes");
+    send(sender, disk_node, 2, 0, 40);
+    check(keel_sim_run_until_idle(&universe) == 1 && replay.deliveries.back().first == 40 &&
+              universe.dropped_count == 4, "only post-reboot traffic survives the node's new incarnation");
+
+    check(keel_sim_net_set_drop_rate(&universe, peer, sender, 500'000), "configure seeded packet loss");
+    for (unsigned round = 0; round < 2; ++round) {
+        for (unsigned i = 0; i < KEEL_SIM_MAX_EVENTS; ++i) {
+            send(peer, sender, 1, 0, 1000 + i + round * KEEL_SIM_MAX_EVENTS);
+        }
+        check(!keel_sim_net_send(&universe, peer, sender, 1, 0, 0, nullptr, nullptr),
+              "network queue reports capacity");
+        auto delivered = keel_sim_run_until_idle(&universe);
+        check(delivered > 0 && delivered < KEEL_SIM_MAX_EVENTS && universe.event_count == 0,
+              "seeded link delivers and drops packets and reuses queue capacity");
+    }
+    replay.hash = keel_sim_trace_hash(&universe);
+    replay.drops = universe.dropped_count;
+    return replay;
+}
+
+static void test_deterministic_sim_replay() {
+    auto first = run_sim_replay(2026, 0x51);
+    auto second = run_sim_replay(2026, 0x51);
+    check(first.hash && first.hash == second.hash && first.drops == second.drops &&
+              first.deliveries == second.deliveries, "independent runs replay bit-identical trace hashes and deliveries");
+    check(first.hash != run_sim_replay(2027, 0x51).hash, "trace records the seed-driven scenario");
+    check(first.hash != run_sim_replay(2026, 0x52).hash, "trace records simulated storage contents");
+}
+
 int main() {
     test_atomic_budget();
     test_domain_shutdown();
@@ -540,4 +644,5 @@ int main() {
     test_migrating_context();
     test_shared_string_arc();
     test_manual_clock_and_audit();
+    test_deterministic_sim_replay();
 }

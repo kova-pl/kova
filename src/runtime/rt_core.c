@@ -1,5 +1,6 @@
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_sim.h"
 #include "keel/runtime/rt_test.h"
 
 #include <stdatomic.h>
@@ -420,10 +421,40 @@ bool keel_fuzz_run(uint64_t seed, size_t iterations, keel_fuzz_target_fn fn, uin
     return true;
 }
 
-#include "keel/runtime/rt_sim.h"
+enum sim_trace_kind {
+    SIM_TRACE_INIT = 1, SIM_TRACE_SPAWN, SIM_TRACE_PARTITION, SIM_TRACE_DROP_RATE,
+    SIM_TRACE_SEND, SIM_TRACE_DELIVER, SIM_TRACE_DROP, SIM_TRACE_CRASH, SIM_TRACE_REBOOT,
+    SIM_TRACE_STORAGE_CREATE, SIM_TRACE_STORAGE_WRITE, SIM_TRACE_STORAGE_FILE_SYNC,
+    SIM_TRACE_STORAGE_DIR_SYNC, SIM_TRACE_STORAGE_CRASH,
+};
+
+#define SIM_HASH_OFFSET UINT64_C(14695981039346656037)
+#define SIM_HASH_PRIME UINT64_C(1099511628211)
+
+static void sim_hash_bytes(uint64_t* hash, const uint8_t* bytes, size_t count) {
+    for (size_t i = 0; i < count; ++i) *hash = (*hash ^ bytes[i]) * SIM_HASH_PRIME;
+}
+
+static void sim_hash_u64(uint64_t* hash, uint64_t value) {
+    /* A canonical byte order keeps the trace independent of ABI and padding. */
+    for (unsigned i = 0; i < 8; ++i) {
+        *hash = (*hash ^ (value & UINT64_C(255))) * SIM_HASH_PRIME;
+        value >>= 8;
+    }
+}
+
+static void sim_trace(keel_sim_universe_t* u, enum sim_trace_kind kind,
+                      uint64_t first, uint64_t second, uint64_t third) {
+    sim_hash_u64(&u->trace_hash, kind);
+    sim_hash_u64(&u->trace_hash, (uint64_t)u->now_ns);
+    sim_hash_u64(&u->trace_hash, first);
+    sim_hash_u64(&u->trace_hash, second);
+    sim_hash_u64(&u->trace_hash, third);
+}
 
 void keel_sim_storage_init(keel_sim_storage_t* st) {
     memset(st, 0, sizeof(*st));
+    st->trace_hash = SIM_HASH_OFFSET;
 }
 
 int keel_sim_storage_create(keel_sim_storage_t* st, const char* name) {
@@ -434,6 +465,9 @@ int keel_sim_storage_create(keel_sim_storage_t* st, const char* name) {
     strncpy(f->name, name, sizeof(f->name) - 1);
     f->exists_pending = true;
     f->exists_durable = false;  // Not durable until fsync_dir!
+    sim_hash_u64(&st->trace_hash, SIM_TRACE_STORAGE_CREATE);
+    sim_hash_u64(&st->trace_hash, (uint64_t)fd);
+    sim_hash_bytes(&st->trace_hash, (const uint8_t*)f->name, sizeof(f->name));
     return fd;
 }
 
@@ -443,6 +477,10 @@ bool keel_sim_storage_write_page(keel_sim_storage_t* st, int fd, size_t page_idx
     if (!f->exists_pending && !f->exists_durable) return false;
     memcpy(f->dirty_pages[page_idx], data_4k, KEEL_SIM_PAGE_SIZE);
     f->page_dirty[page_idx] = true;
+    sim_hash_u64(&st->trace_hash, SIM_TRACE_STORAGE_WRITE);
+    sim_hash_u64(&st->trace_hash, (uint64_t)fd);
+    sim_hash_u64(&st->trace_hash, page_idx);
+    sim_hash_bytes(&st->trace_hash, data_4k, KEEL_SIM_PAGE_SIZE);
     return true;
 }
 
@@ -458,6 +496,9 @@ bool keel_sim_storage_read_page(const keel_sim_storage_t* st, int fd, size_t pag
 void keel_sim_storage_fsync_file(keel_sim_storage_t* st, int fd) {
     if (!st || fd < 0 || (size_t)fd >= st->file_count) return;
     keel_sim_file_t* f = &st->files[fd];
+    if (!f->exists_pending && !f->exists_durable) return;
+    sim_hash_u64(&st->trace_hash, SIM_TRACE_STORAGE_FILE_SYNC);
+    sim_hash_u64(&st->trace_hash, (uint64_t)fd);
     for (size_t p = 0; p < KEEL_SIM_MAX_PAGES; ++p) {
         if (f->page_dirty[p]) {
             memcpy(f->durable_pages[p], f->dirty_pages[p], KEEL_SIM_PAGE_SIZE);
@@ -468,6 +509,7 @@ void keel_sim_storage_fsync_file(keel_sim_storage_t* st, int fd) {
 
 void keel_sim_storage_fsync_dir(keel_sim_storage_t* st) {
     if (!st) return;
+    sim_hash_u64(&st->trace_hash, SIM_TRACE_STORAGE_DIR_SYNC);
     for (size_t i = 0; i < st->file_count; ++i) {
         if (st->files[i].exists_pending) st->files[i].exists_durable = true;
     }
@@ -475,6 +517,7 @@ void keel_sim_storage_fsync_dir(keel_sim_storage_t* st) {
 
 void keel_sim_storage_crash_and_reboot(keel_sim_storage_t* st) {
     if (!st) return;
+    sim_hash_u64(&st->trace_hash, SIM_TRACE_STORAGE_CRASH);
     for (size_t i = 0; i < st->file_count; ++i) {
         keel_sim_file_t* f = &st->files[i];
         // Drop unsynced directory entries and all dirty (un-fsync'd) pages
@@ -504,6 +547,8 @@ void keel_sim_universe_init(keel_sim_universe_t* u, uint64_t seed, int64_t max_d
     u->seed = seed;
     u->rng_state = seed ? seed : 0x517cc1b727220a95ULL;
     u->max_drift_ns = max_drift_ns;
+    u->trace_hash = SIM_HASH_OFFSET;
+    sim_trace(u, SIM_TRACE_INIT, seed, (uint64_t)max_drift_ns, 0);
 }
 
 uint64_t keel_sim_rng_next(keel_sim_universe_t* u) {
@@ -525,67 +570,122 @@ keel_node_proxy_t keel_sim_spawn_node(keel_sim_universe_t* u, keel_sim_storage_t
     n->clock_drift_ns = u->max_drift_ns > 0 ? (int64_t)(keel_sim_rng_next(u) % (uint64_t)u->max_drift_ns) : 0;
     n->crashed = false;
     n->storage = storage;
+    n->incarnation = 1;
     proxy.node_id = nid;
     proxy.domain_id = n->domain_id;
+    sim_trace(u, SIM_TRACE_SPAWN, nid, n->domain_id, (uint64_t)n->clock_drift_ns);
     return proxy;
 }
 
 int64_t keel_sim_node_clock_ns(const keel_sim_universe_t* u, uint32_t node_id) {
     if (!u || node_id >= u->node_count) return 0;
-    return u->now_ns + u->nodes[node_id].clock_drift_ns;
+    return time_add_delay(u->now_ns, u->nodes[node_id].clock_drift_ns);
 }
 
 void keel_sim_net_partition(keel_sim_universe_t* u, uint32_t src, uint32_t dst, bool blocked) {
     if (!u || src >= KEEL_SIM_MAX_NODES || dst >= KEEL_SIM_MAX_NODES) return;
     u->partitioned[src][dst] = blocked;
+    sim_trace(u, SIM_TRACE_PARTITION, src, dst, blocked);
+}
+
+#define SIM_DROP_SCALE UINT32_C(1000000)
+
+bool keel_sim_net_set_drop_rate(keel_sim_universe_t* u, uint32_t src, uint32_t dst, uint32_t drop_ppm) {
+    if (!u || src >= KEEL_SIM_MAX_NODES || dst >= KEEL_SIM_MAX_NODES || drop_ppm > SIM_DROP_SCALE) return false;
+    u->drop_ppm[src][dst] = drop_ppm;
+    sim_trace(u, SIM_TRACE_DROP_RATE, src, dst, drop_ppm);
+    return true;
 }
 
 bool keel_sim_net_send(keel_sim_universe_t* u, uint32_t src, uint32_t dst,
                        int64_t base_latency_ns, int64_t jitter_ns,
                        int64_t payload, keel_sim_deliver_fn cb, void* ctx) {
-    if (!u || u->event_count >= KEEL_SIM_MAX_EVENTS) return false;
+    if (!u || src >= u->node_count || dst >= u->node_count ||
+        u->event_count >= KEEL_SIM_MAX_EVENTS) return false;
     int64_t jitter = jitter_ns > 0 ? (int64_t)(keel_sim_rng_next(u) % (uint64_t)jitter_ns) : 0;
-    keel_sim_event_t* ev = &u->events[u->event_count++];
-    ev->deliver_at_ns = u->now_ns + base_latency_ns + jitter;
-    ev->src_node = src;
-    ev->dst_node = dst;
-    ev->payload = payload;
-    ev->cb = cb;
-    ev->ctx = ctx;
-    ev->active = true;
+    int64_t deliver_at = time_add_delay(time_add_delay(u->now_ns, base_latency_ns), jitter);
+    size_t pos = u->event_count++;
+    while (pos > 0 && u->events[pos - 1].deliver_at_ns > deliver_at) {
+        u->events[pos] = u->events[pos - 1];
+        --pos;
+    }
+    const keel_sim_node_t* from = &u->nodes[src];
+    const keel_sim_node_t* to = &u->nodes[dst];
+    u->events[pos] = (keel_sim_event_t){deliver_at, src, dst, payload, cb, ctx, true,
+                                       from->incarnation, to->incarnation, !from->crashed && !to->crashed};
+    sim_trace(u, SIM_TRACE_SEND, src, dst, (uint64_t)payload);
+    sim_hash_u64(&u->trace_hash, (uint64_t)deliver_at);
     return true;
 }
 
 void keel_sim_crash_node(keel_sim_universe_t* u, uint32_t node_id) {
-    if (!u || node_id >= u->node_count) return;
-    u->nodes[node_id].crashed = true;
-    if (u->nodes[node_id].storage) {
-        keel_sim_storage_crash_and_reboot(u->nodes[node_id].storage);
+    if (!u || node_id >= u->node_count || u->nodes[node_id].crashed) return;
+    keel_sim_node_t* node = &u->nodes[node_id];
+    node->crashed = true;
+    ++node->incarnation;
+    if (node->storage) {
+        keel_sim_storage_crash_and_reboot(node->storage);
     }
+    sim_trace(u, SIM_TRACE_CRASH, node_id, node->incarnation,
+              node->storage ? node->storage->trace_hash : 0);
+}
+
+bool keel_sim_reboot_node(keel_sim_universe_t* u, uint32_t node_id) {
+    if (!u || node_id >= u->node_count || !u->nodes[node_id].crashed) return false;
+    keel_sim_node_t* node = &u->nodes[node_id];
+    node->crashed = false;
+    sim_trace(u, SIM_TRACE_REBOOT, node_id, node->incarnation,
+              node->storage ? node->storage->trace_hash : 0);
+    return true;
+}
+
+typedef enum { SIM_DROP_NONE, SIM_DROP_NODE, SIM_DROP_PARTITION, SIM_DROP_SEEDED } sim_drop_reason_t;
+
+static sim_drop_reason_t sim_drop_reason(keel_sim_universe_t* u, const keel_sim_event_t* ev) {
+    const keel_sim_node_t* src = &u->nodes[ev->src_node];
+    const keel_sim_node_t* dst = &u->nodes[ev->dst_node];
+    if (!ev->endpoints_online || src->crashed || dst->crashed ||
+        src->incarnation != ev->src_incarnation || dst->incarnation != ev->dst_incarnation) {
+        return SIM_DROP_NODE;
+    }
+    if (u->partitioned[ev->src_node][ev->dst_node]) return SIM_DROP_PARTITION;
+    uint32_t rate = u->drop_ppm[ev->src_node][ev->dst_node];
+    if (rate && keel_sim_rng_next(u) % SIM_DROP_SCALE < rate) return SIM_DROP_SEEDED;
+    return SIM_DROP_NONE;
 }
 
 size_t keel_sim_run_until_idle(keel_sim_universe_t* u) {
+    if (!u || u->running) return 0;
+    u->running = true;
     size_t processed = 0;
-    for (;;) {
-        size_t best = (size_t)-1;
-        for (size_t i = 0; i < u->event_count; ++i) {
-            if (!u->events[i].active) continue;
-            if (best == (size_t)-1 || u->events[i].deliver_at_ns < u->events[best].deliver_at_ns) {
-                best = i;
-            }
-        }
-        if (best == (size_t)-1) break;
-        keel_sim_event_t ev = u->events[best];
-        u->events[best].active = false;
-        if (ev.deliver_at_ns > u->now_ns) u->now_ns = ev.deliver_at_ns;
-        if (u->partitioned[ev.src_node][ev.dst_node] ||
-            (ev.dst_node < u->node_count && u->nodes[ev.dst_node].crashed)) {
+    while (u->event_count) {
+        keel_sim_event_t ev = u->events[0];
+        --u->event_count;
+        memmove(u->events, u->events + 1, u->event_count * sizeof(u->events[0]));
+        u->now_ns = ev.deliver_at_ns;
+        sim_drop_reason_t reason = sim_drop_reason(u, &ev);
+        if (reason != SIM_DROP_NONE) {
+            sim_trace(u, SIM_TRACE_DROP, ev.src_node, ev.dst_node, (uint64_t)ev.payload);
+            sim_hash_u64(&u->trace_hash, reason);
             u->dropped_count++;
             continue;
         }
+        sim_trace(u, SIM_TRACE_DELIVER, ev.src_node, ev.dst_node, (uint64_t)ev.payload);
         u->delivered_count++;
         processed++;
         if (ev.cb) ev.cb(ev.dst_node, ev.src_node, ev.payload, ev.ctx);
     }
+    u->running = false;
     return processed;
+}
+
+uint64_t keel_sim_trace_hash(const keel_sim_universe_t* u) {
+    if (!u) return 0;
+    uint64_t hash = u->trace_hash;
+    for (size_t i = 0; i < u->node_count; ++i) {
+        const keel_sim_storage_t* storage = u->nodes[i].storage;
+        sim_hash_u64(&hash, i);
+        sim_hash_u64(&hash, storage ? storage->trace_hash : 0);
+    }
+    return hash;
 }

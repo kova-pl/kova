@@ -32,6 +32,7 @@ typedef struct {
 typedef struct {
     keel_sim_file_t files[KEEL_SIM_MAX_FILES];
     size_t file_count;
+    uint64_t trace_hash;
 } keel_sim_storage_t;
 
 void keel_sim_storage_init(keel_sim_storage_t* st);
@@ -54,6 +55,9 @@ typedef struct {
     keel_sim_deliver_fn cb;
     void* ctx;
     bool active;
+    uint64_t src_incarnation;
+    uint64_t dst_incarnation;
+    bool endpoints_online;
 } keel_sim_event_t;
 
 typedef struct {
@@ -62,6 +66,7 @@ typedef struct {
     int64_t clock_drift_ns;
     bool crashed;
     keel_sim_storage_t* storage;
+    uint64_t incarnation;
 } keel_sim_node_t;
 
 typedef struct {
@@ -76,6 +81,9 @@ typedef struct {
     size_t event_count;
     uint64_t delivered_count;
     uint64_t dropped_count;
+    uint32_t drop_ppm[KEEL_SIM_MAX_NODES][KEEL_SIM_MAX_NODES];
+    uint64_t trace_hash;
+    bool running;
 } keel_sim_universe_t;
 
 void keel_sim_universe_init(keel_sim_universe_t* u, uint64_t seed, int64_t max_drift_ns);
@@ -83,11 +91,18 @@ uint64_t keel_sim_rng_next(keel_sim_universe_t* u);
 keel_node_proxy_t keel_sim_spawn_node(keel_sim_universe_t* u, keel_sim_storage_t* storage);
 int64_t keel_sim_node_clock_ns(const keel_sim_universe_t* u, uint32_t node_id);
 void keel_sim_net_partition(keel_sim_universe_t* u, uint32_t src, uint32_t dst, bool blocked);
+/* Directional drop probability in parts per million, evaluated at delivery
+ * along with the current partition. Equal delivery deadlines are FIFO. */
+bool keel_sim_net_set_drop_rate(keel_sim_universe_t* u, uint32_t src, uint32_t dst, uint32_t drop_ppm);
 bool keel_sim_net_send(keel_sim_universe_t* u, uint32_t src, uint32_t dst,
                        int64_t base_latency_ns, int64_t jitter_ns,
                        int64_t payload, keel_sim_deliver_fn cb, void* ctx);
 void keel_sim_crash_node(keel_sim_universe_t* u, uint32_t node_id);
+bool keel_sim_reboot_node(keel_sim_universe_t* u, uint32_t node_id);
 size_t keel_sim_run_until_idle(keel_sim_universe_t* u);
+/* Hash the ordered network/node trace and each attached storage history. Node
+ * storage is borrowed for the lifetime of the universe. */
+uint64_t keel_sim_trace_hash(const keel_sim_universe_t* u);
 
 #ifdef __cplusplus
 }
