@@ -3,6 +3,7 @@ package keelc_stage1
 import runtime_abi
 import state
 import lexer
+import bmeta
 
 // Token streams are appended as files are discovered. The loader returns
 // their declaration offsets in DFS post-order, with one EOF per module.
@@ -18,8 +19,8 @@ fn find_loaded_path(paths: i64, path: String) -> i64 {
     return -1
 }
 
-fn resolve_std_import(dir: String, relative: String, leaf: String) -> String {
-    let suffix: String = relative ++ "/" ++ leaf ++ ".keel"
+fn resolve_std_import(dir: String, relative: String, leaf: String, extension: String) -> String {
+    let suffix: String = relative ++ "/" ++ leaf ++ extension
     let mut ancestor: String = dir
     while true {
         let candidate: String = canonical_file(path_join(ancestor, suffix))
@@ -35,17 +36,17 @@ fn resolve_std_import(dir: String, relative: String, leaf: String) -> String {
     return canonical_file(suffix)
 }
 
-fn resolve_relative_import(dir: String, root: String, relative: String, leaf: String) -> String {
-    let flat: String = relative ++ ".keel"
+fn resolve_relative_import(dir: String, root: String, relative: String, leaf: String, extension: String) -> String {
+    let flat: String = relative ++ extension
     // Keep the Stage-0 lookup order before checking directory-style modules.
     let mut candidate: String = canonical_file(path_join(dir, flat))
     if str_eq(candidate, "") {
         candidate = canonical_file(path_join(root, flat))
     }
     if str_eq(candidate, "") {
-        candidate = canonical_file(path_join(root, leaf ++ ".keel"))
+        candidate = canonical_file(path_join(root, leaf ++ extension))
     }
-    let nested: String = relative ++ "/" ++ leaf ++ ".keel"
+    let nested: String = relative ++ "/" ++ leaf ++ extension
     if str_eq(candidate, "") {
         candidate = canonical_file(path_join(dir, nested))
     }
@@ -73,7 +74,16 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
     let _mark: i64 = ivec_push(loaded, 0)
 
     let start: i64 = ivec_len(st.tok_kinds)
-    lex_source(st, unsafe { keel_read_file(file) }, path_relative(root, file))
+    let display: String = path_relative(root, file)
+    let mut source: String = unsafe { keel_read_file(file) }
+    if str_eq(str_slice(file, str_len(file) - 6, str_len(file)), ".bmeta") {
+        source = bmeta_module_source(st, source, display, logical_name)
+        if str_eq(source, "") {
+            report_error(st, "E0151", display, 1, 1, "invalid package metadata")
+            return false
+        }
+    }
+    lex_source(st, source, display)
     if error_count(st) != 0 {
         return false
     }
@@ -139,11 +149,17 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
 
         let mut resolved: String = ""
         if str_eq(first, "std") {
-            resolved = resolve_std_import(dir, relative, leaf)
+            resolved = resolve_std_import(dir, relative, leaf, ".keel")
+            if str_eq(resolved, "") {
+                resolved = resolve_std_import(dir, relative, leaf, ".bmeta")
+            }
         } else {
-            resolved = resolve_relative_import(dir, root, relative, leaf)
+            resolved = resolve_relative_import(dir, root, relative, leaf, ".keel")
             if str_eq(resolved, "") && str_eq(name, "mem.mem") {
-                resolved = resolve_std_import(dir, "std/mem", "mem")
+                resolved = resolve_std_import(dir, "std/mem", "mem", ".keel")
+            }
+            if str_eq(resolved, "") {
+                resolved = resolve_relative_import(dir, root, relative, leaf, ".bmeta")
             }
         }
         if str_eq(resolved, "") {
