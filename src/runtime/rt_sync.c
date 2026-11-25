@@ -1,5 +1,6 @@
 #include "keel/runtime/rt_conc.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_keel_abi.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -719,10 +720,66 @@ typedef struct {
     sync_cancellation_t cancellation;
 } select_registration_t;
 
+static void select_init_channel(select_registration_t* reg, sync_request_t* request,
+                                const keel_select_arm_t* arm, size_t index) {
+    keel_mpmc_chan_t* ch;
+    if (arm->kind == KEEL_SELECT_SEND) {
+        ch = arm->as.send.channel;
+        reg->transfer = (channel_transfer_t){.send = true, .value = arm->as.send.value};
+    } else {
+        ch = arm->as.recv.channel;
+        reg->transfer = (channel_transfer_t){.out = arm->as.recv.out};
+    }
+    sync_waiter_init(&reg->waiter, request, index, &ch->source, ch, channel_apply, &reg->transfer);
+}
+
+/* Native select tests entry readiness in source order before arming live
+ * notifications. Channel readiness and mutation share the one operation gate. */
+static bool select_claim_initial(sync_request_t* request, const keel_select_arm_t* arms,
+                                 size_t count, int64_t origin, keel_cancel_state_t* cancel,
+                                 size_t cancel_arm, int64_t cancel_deadline) {
+    bool canceled = keel_cancel_is_canceled(cancel);
+    bool cancel_expired = cancel_deadline > 0 && cancel_deadline <= origin;
+    keel_wait_outcome_t cancel_outcome = canceled ? KEEL_WAIT_CANCELED : KEEL_WAIT_TIMED_OUT;
+    if ((canceled || cancel_expired) && cancel_arm == KEEL_WAIT_NO_ARM) {
+        return keel_wait_op_try_complete(&request->op, cancel_outcome, cancel_arm, 0);
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const keel_select_arm_t* arm = &arms[i];
+        if (i == cancel_arm && (canceled || cancel_expired)) {
+            return keel_wait_op_try_complete(&request->op, cancel_outcome, i, 0);
+        }
+        if (arm->kind == KEEL_SELECT_DEADLINE && arm->as.deadline_ns <= origin) {
+            return keel_wait_op_try_complete(&request->op, KEEL_WAIT_TIMED_OUT, i, 0);
+        }
+        if (arm->kind == KEEL_SELECT_SEND || arm->kind == KEEL_SELECT_RECV) {
+            select_registration_t reg;
+            select_init_channel(&reg, request, arm, i);
+            sync_source_t* source = reg.waiter.source;
+            keel_os_mutex_lock(&source->gate);
+            bool won;
+            keel_carrier_waker_t notification = sync_claim_ready(&reg.waiter, &won);
+            if (won) {
+                sync_pump_unlock(source, reg.waiter.owner, true);
+                sync_notify(notification);
+                return true;
+            }
+            keel_os_mutex_unlock(&source->gate);
+        }
+    }
+    return false;
+}
+
 keel_wait_status_t keel_select_wait(const keel_select_arm_t* arms, size_t count,
                                    keel_cancel_state_t* cancel, int64_t deadline_ns,
                                    size_t* winner) {
     if (winner) *winner = KEEL_SELECT_NO_ARM;
+    bool ordered = count && arms[0].kind == KEEL_SELECT_ABI_ORDERED;
+    int64_t origin = ordered ? arms[0].as.deadline_ns : 0;
+    if (ordered) {
+        ++arms;
+        --count;
+    }
     select_registration_t local[8];
     select_registration_t* registrations = local;
     if (count > sizeof(local) / sizeof(local[0])) {
@@ -737,16 +794,41 @@ keel_wait_status_t keel_select_wait(const keel_select_arm_t* arms, size_t count,
         if (registrations != local) free(registrations);
         return KEEL_SYNC_WAIT_CLOSED;
     }
-    sync_add_deadline(&request, deadline_ns, KEEL_WAIT_NO_ARM);
-    if (cancel) sync_add_deadline(&request, cancel->deadline_ns, KEEL_WAIT_NO_ARM);
-    sync_cancellation_t whole_select;
-    sync_subscribe(&whole_select, &request, KEEL_WAIT_NO_ARM, cancel);
-    for (size_t i = 0; i < count; ++i) {
-        if (arms[i].kind == KEEL_SELECT_DEADLINE) {
-            sync_add_deadline(&request, arms[i].as.deadline_ns, i);
-        } else if (arms[i].kind == KEEL_SELECT_CANCEL && arms[i].as.cancel) {
-            sync_add_deadline(&request, arms[i].as.cancel->deadline_ns, i);
-            sync_subscribe(&registrations[i].cancellation, &request, i, arms[i].as.cancel);
+    sync_cancellation_t whole_select = {0};
+    keel_wait_outcome_t outcome;
+    if (ordered) {
+        size_t cancel_arm = KEEL_WAIT_NO_ARM;
+        for (size_t i = 0; i < count; ++i) {
+            if (arms[i].kind == KEEL_SELECT_CANCEL) {
+                cancel_arm = i;
+                break;
+            }
+        }
+        int64_t cancel_deadline = cancel ? cancel->deadline_ns : 0;
+        if (select_claim_initial(&request, arms, count, origin, cancel, cancel_arm, cancel_deadline)) {
+            goto finish;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (arms[i].kind == KEEL_SELECT_DEADLINE) {
+                sync_add_deadline(&request, arms[i].as.deadline_ns, i);
+            } else if (i == cancel_arm) {
+                sync_add_deadline(&request, cancel_deadline, i);
+            }
+        }
+        sync_add_deadline(&request, deadline_ns, KEEL_WAIT_NO_ARM);
+        if (cancel_arm == KEEL_WAIT_NO_ARM) sync_add_deadline(&request, cancel_deadline, cancel_arm);
+        sync_subscribe(&whole_select, &request, cancel_arm, cancel);
+    } else {
+        sync_add_deadline(&request, deadline_ns, KEEL_WAIT_NO_ARM);
+        if (cancel) sync_add_deadline(&request, cancel->deadline_ns, KEEL_WAIT_NO_ARM);
+        sync_subscribe(&whole_select, &request, KEEL_WAIT_NO_ARM, cancel);
+        for (size_t i = 0; i < count; ++i) {
+            if (arms[i].kind == KEEL_SELECT_DEADLINE) {
+                sync_add_deadline(&request, arms[i].as.deadline_ns, i);
+            } else if (arms[i].kind == KEEL_SELECT_CANCEL && arms[i].as.cancel) {
+                sync_add_deadline(&request, arms[i].as.cancel->deadline_ns, i);
+                sync_subscribe(&registrations[i].cancellation, &request, i, arms[i].as.cancel);
+            }
         }
     }
     sync_expire(&request);
@@ -754,33 +836,28 @@ keel_wait_status_t keel_select_wait(const keel_select_arm_t* arms, size_t count,
     for (size_t i = 0; i < count; ++i) {
         const keel_select_arm_t* arm = &arms[i];
         select_registration_t* reg = &registrations[i];
-        keel_mpmc_chan_t* ch;
         switch (arm->kind) {
         case KEEL_SELECT_SEND:
-            ch = arm->as.send.channel;
-            reg->transfer = (channel_transfer_t){.send = true, .value = arm->as.send.value};
-            break;
         case KEEL_SELECT_RECV:
-            ch = arm->as.recv.channel;
-            reg->transfer = (channel_transfer_t){.out = arm->as.recv.out};
+            select_init_channel(reg, &request, arm, i);
+            sync_register(&reg->waiter, true);
             break;
         case KEEL_SELECT_COMPLETION:
             sync_waiter_init(&reg->waiter, &request, i, source_for(arm->as.completion),
                              arm->as.completion, completion_apply, NULL);
             sync_register(&reg->waiter, false);
-            continue;
+            break;
         case KEEL_SELECT_CANCEL:
         case KEEL_SELECT_DEADLINE:
-            continue;
+            break;
         default:
             keel_wait_op_try_complete(&request.op, KEEL_WAIT_CLOSED, i, 0);
-            continue;
+            break;
         }
-        sync_waiter_init(&reg->waiter, &request, i, &ch->source, ch, channel_apply, &reg->transfer);
-        sync_register(&reg->waiter, true);
     }
 
-    keel_wait_outcome_t outcome = keel_wait_op_park(&request.op, request.deadline);
+finish:
+    outcome = keel_wait_op_park(&request.op, request.deadline);
     for (size_t i = 0; i < count; ++i) {
         if (registrations[i].waiter.source) sync_unregister(&registrations[i].waiter);
         sync_unsubscribe(&registrations[i].cancellation);

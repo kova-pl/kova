@@ -276,6 +276,117 @@ void keel_sync_chan_destroy(int64_t channel) {
     keel_vthread_chan_destroy(channel);
 }
 
+typedef struct {
+    size_t count;
+    keel_wait_status_t status;
+    int64_t value;
+    keel_select_arm_t arms[];
+} abi_select_t;
+
+int64_t keel_abi_select_create(int64_t arm_count) {
+    if (arm_count <= 0 ||
+        (uint64_t)arm_count > (SIZE_MAX - sizeof(abi_select_t)) / sizeof(keel_select_arm_t)) {
+        return 0;
+    }
+    size_t count = (size_t)arm_count;
+    abi_select_t* select = calloc(1, sizeof(*select) + count * sizeof(*select->arms));
+    if (!select) return 0;
+    select->count = count;
+    select->status = KEEL_SYNC_WAIT_INIT_FAILED;
+    return (int64_t)(intptr_t)select;
+}
+
+static keel_select_arm_t* abi_select_arm(int64_t sel, int64_t index) {
+    abi_select_t* select = (abi_select_t*)(intptr_t)sel;
+    if (!select || index < 0 || (uint64_t)index >= select->count) return NULL;
+    return &select->arms[index];
+}
+
+void keel_abi_select_set_recv(int64_t sel, int64_t index, int64_t channel_handle) {
+    keel_select_arm_t* arm = abi_select_arm(sel, index);
+    if (arm) *arm = (keel_select_arm_t){.kind = KEEL_SELECT_RECV,
+                                      .as.recv.channel = (keel_mpmc_chan_t*)(intptr_t)channel_handle};
+}
+
+void keel_abi_select_set_send(int64_t sel, int64_t index, int64_t channel_handle, int64_t value) {
+    keel_select_arm_t* arm = abi_select_arm(sel, index);
+    if (arm) *arm = (keel_select_arm_t){.kind = KEEL_SELECT_SEND,
+                                      .as.send = {(keel_mpmc_chan_t*)(intptr_t)channel_handle, value}};
+}
+
+void keel_abi_select_set_tick(int64_t sel, int64_t index, int64_t delay_ns) {
+    keel_select_arm_t* arm = abi_select_arm(sel, index);
+    if (arm) *arm = (keel_select_arm_t){.kind = KEEL_SELECT_DEADLINE, .as.deadline_ns = delay_ns};
+}
+
+void keel_abi_select_set_canceled(int64_t sel, int64_t index) {
+    keel_select_arm_t* arm = abi_select_arm(sel, index);
+    if (arm) *arm = (keel_select_arm_t){.kind = KEEL_SELECT_CANCEL};
+}
+
+int64_t keel_abi_select_wait(int64_t sel) {
+    uint64_t now = keel_monotonic_now_ns();
+    int64_t origin = now > INT64_MAX ? INT64_MAX : (int64_t)now;
+    if (origin == 0) origin = 1; /* Zero is the runtime's indefinite deadline. */
+    abi_select_t* select = (abi_select_t*)(intptr_t)sel;
+    if (!select) return -1;
+    select->status = KEEL_SYNC_WAIT_INIT_FAILED;
+    select->value = 0;
+    for (size_t i = 0; i < select->count; ++i) {
+        const keel_select_arm_t* arm = &select->arms[i];
+        if ((arm->kind == KEEL_SELECT_RECV && !arm->as.recv.channel) ||
+            (arm->kind == KEEL_SELECT_SEND && !arm->as.send.channel)) return -1;
+    }
+
+    keel_select_arm_t local[9];
+    size_t count = select->count + 1;
+    keel_select_arm_t* arms = count <= sizeof(local) / sizeof(local[0])
+        ? local : malloc(count * sizeof(*arms));
+    if (!arms) return -1;
+    arms[0] = (keel_select_arm_t){.kind = KEEL_SELECT_ABI_ORDERED, .as.deadline_ns = origin};
+    int64_t earliest = 0;
+    for (size_t i = 1; i < count; ++i) {
+        arms[i] = select->arms[i - 1];
+        if (arms[i].kind == KEEL_SELECT_RECV) {
+            arms[i].as.recv.out = &select->value;
+        } else if (arms[i].kind == KEEL_SELECT_DEADLINE) {
+            int64_t delay = arms[i].as.deadline_ns;
+            if (delay < 0) delay = 0;
+            if (delay > INT64_MAX - origin) delay = INT64_MAX - origin;
+            int64_t deadline = origin + delay;
+            arms[i].as.deadline_ns = deadline;
+            if (!earliest || deadline < earliest) earliest = deadline;
+        }
+    }
+
+    size_t winner;
+    select->status = keel_select_wait(arms, count, keel_cancel_current(), earliest, &winner);
+    if (arms != local) free(arms);
+    if (winner == KEEL_SELECT_NO_ARM) {
+        if (select->status == KEEL_SYNC_WAIT_CLOSED) select->status = KEEL_SYNC_WAIT_INIT_FAILED;
+        return -1;
+    }
+    if (select->status == KEEL_SYNC_WAIT_TIMED_OUT) {
+        if (select->arms[winner].kind == KEEL_SELECT_DEADLINE) select->status = KEEL_WAIT_OK;
+        if (select->arms[winner].kind == KEEL_SELECT_CANCEL) select->status = KEEL_SYNC_WAIT_CANCELED;
+    }
+    return (int64_t)winner;
+}
+
+int64_t keel_abi_select_status(int64_t sel) {
+    const abi_select_t* select = (const abi_select_t*)(intptr_t)sel;
+    return select ? select->status : KEEL_SYNC_WAIT_INIT_FAILED;
+}
+
+int64_t keel_abi_select_value(int64_t sel) {
+    const abi_select_t* select = (const abi_select_t*)(intptr_t)sel;
+    return select ? select->value : 0;
+}
+
+void keel_abi_select_destroy(int64_t sel) {
+    free((void*)(intptr_t)sel);
+}
+
 int64_t keel_sync_mutex_create(void) {
     keel_comutex_t* mutex = malloc(sizeof(*mutex));
     if (mutex) keel_comutex_init(mutex);

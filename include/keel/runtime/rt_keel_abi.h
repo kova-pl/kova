@@ -64,6 +64,24 @@ int64_t keel_sync_chan_send(int64_t channel, int64_t value);
 int64_t keel_sync_chan_recv(int64_t channel, int64_t slot);
 void keel_sync_chan_destroy(int64_t channel);
 
+/* Configure each arm on caller-owned scratch before waiting. Serialize use
+ * of a select handle and keep its borrowed channels alive through the wait.
+ * Tick delays are relative nanoseconds, with nonpositive delays ready at
+ * entry. Wait returns a zero-based winning arm, or -1 without a winner. */
+int64_t keel_abi_select_create(int64_t arm_count);
+void keel_abi_select_set_recv(int64_t sel, int64_t index, int64_t channel_handle);
+void keel_abi_select_set_send(int64_t sel, int64_t index, int64_t channel_handle, int64_t value);
+void keel_abi_select_set_tick(int64_t sel, int64_t index, int64_t delay_ns);
+void keel_abi_select_set_canceled(int64_t sel, int64_t index);
+int64_t keel_abi_select_wait(int64_t sel);
+int64_t keel_abi_select_status(int64_t sel); /* KEEL_SYNC_WAIT_* */
+int64_t keel_abi_select_value(int64_t sel);  /* valid for a successful recv */
+void keel_abi_select_destroy(int64_t sel);
+
+/* Runtime-internal marker. Its deadline field carries the entry clock sample
+ * and subsequent arms retain their zero-based source ordinals. */
+#define KEEL_SELECT_ABI_ORDERED ((keel_select_kind_t)(KEEL_SELECT_DEADLINE + 1))
+
 int64_t keel_sync_mutex_create(void);
 int64_t keel_sync_mutex_lock(int64_t mutex);
 void keel_sync_mutex_unlock(int64_t mutex);
