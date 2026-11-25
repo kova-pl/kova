@@ -1462,7 +1462,7 @@ private:
                                 builder_.SetInsertPoint(arm_bb);
                             } else {
 
-                                llvm::Value* matched = nullptr;
+                            llvm::Value* matched = nullptr;
                             switch (arm.pat_kind) {
                                 case ir::IrMatchArm::PatKind::Wildcard:
                                     matched = llvm::ConstantInt::get(i1_ty(), 1);
@@ -2101,13 +2101,6 @@ public:
         mod_.package_name = "stage1_kir";
         mod_.types = &tp_;
         register_runtime();
-        if (!legacy_) {
-            template_types_ = sema::register_template_types(tp_);
-            structs_.emplace("SqlQuery", template_types_.sql_query);
-            structs_.emplace("CmdSpec", template_types_.command);
-            enums_.emplace("SqlParam", template_types_.sql_param);
-        }
-
         // Register aggregate names before resolving any field or signature types.
         for (size_t i = 1; i < lines_.size(); ++i) {
             auto line = line_at(i);
@@ -2118,6 +2111,8 @@ public:
                 declare_type(key, line);
             }
         }
+
+        if (!legacy_) register_template_aggregates();
 
         std::vector<FunctionBody> bodies;
         std::vector<size_t> vtables;
@@ -2440,6 +2435,46 @@ private:
                 fields.push_back({std::move(field), type});
             });
             std::get<sema::StructTypeSem>(tp_.get(structs_.at(name)).kind).fields = std::move(fields);
+        }
+    }
+
+    void register_template_aggregates() {
+        const auto param = enums_.find("SqlParam");
+        const auto query = structs_.find("SqlQuery");
+        const auto command = structs_.find("CmdSpec");
+        if (param != enums_.end() && query != structs_.end() && command != structs_.end()) {
+            template_types_ = {param->second, query->second, command->second};
+            return;
+        }
+        template_types_ = sema::register_template_types(tp_);
+        // Legacy KIR can carry arbitrary user-defined aggregate names. Template opcodes
+        // check the intrinsic shapes before operating on an explicitly declared name.
+        template_types_.sql_param = enums_.try_emplace("SqlParam", template_types_.sql_param).first->second;
+        template_types_.sql_query = structs_.try_emplace("SqlQuery", template_types_.sql_query).first->second;
+        template_types_.command = structs_.try_emplace("CmdSpec", template_types_.command).first->second;
+    }
+
+    void require_template_shape(bool sql, KirLine& line) {
+        const auto* aggregate = as<sema::StructTypeSem>(sql ? template_types_.sql_query : template_types_.command);
+        const auto& fields = aggregate->fields;
+        if (fields.size() != 2 || fields[0].type != tp_.string_type() ||
+            fields[0].name != (sql ? "sql" : "program") || fields[1].name != (sql ? "params" : "argv")) {
+            line.fail("incompatible template aggregate");
+        }
+        const auto* slice = tp_.slice(fields[1].type);
+        if (!slice || slice->element != (sql ? template_types_.sql_param : tp_.string_type()))
+            line.fail("incompatible template parameter slice");
+        if (!sql) return;
+        const std::pair<std::string_view, Type> expected[] = {
+            {"Signed", tp_.i64_type()}, {"Unsigned", tp_.u64_type()}, {"Real", tp_.f64_type()},
+            {"Bool", tp_.bool_type()}, {"Text", tp_.string_type()}, {"Character", tp_.char_type()},
+        };
+        const auto* parameter = as<sema::EnumTypeSem>(template_types_.sql_param);
+        if (parameter->variants.size() != std::size(expected)) line.fail("incompatible SqlParam variants");
+        for (size_t i = 0; i < std::size(expected); ++i) {
+            const auto& variant = parameter->variants[i];
+            if (variant.name != expected[i].first || variant.payload_types != std::vector<Type>{expected[i].second})
+                line.fail("incompatible SqlParam payload");
         }
     }
 
@@ -2974,6 +3009,7 @@ private:
         }
         if (!legacy_ && (head == "SQL_QUERY" || head == "sql_query" || head == "CMD_SPEC" || head == "cmd_spec")) {
             const bool sql = head == "SQL_QUERY" || head == "sql_query";
+            require_template_shape(sql, line);
             auto text = line.quoted();
             auto values = arguments(line, scope);
             if (text.empty()) line.fail("expected a SQL template or command program");
