@@ -572,6 +572,9 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
         flow_binding_event(st, binding, 1, pos)
         return parse_indirect_call(st, pos, var_type(st, binding), "(var " ++ var_kir_name(st, binding) ++ ")")
     }
+    if str_eq(name, "sizeof") {
+        return parse_sizeof(st, pos, type_args)
+    }
     let template: i64 = lookup_function_template(st, name)
     let operands: i64 = operand_list()
     if template != 0 {
@@ -604,6 +607,33 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
     let args: String = parse_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands)
     set_last_ty(st, ret_ty)
     return "(call " ++ kir_function_name(st, name) ++ args ++ ")"
+}
+
+fn parse_sizeof(st: CompilerState, pos: i64, args: i64) -> String {
+    let mut ty: i64 = -1
+    if ivec_len(args) == 1 && peek_kind(st) == 41 {
+        ty = ivec_get(args, 0)
+    } else if args == 0 {
+        let name: String = peek_text(st)
+        if at_kw(st, "ref") || (peek_kind_at(st, 1) == 91 &&
+            (str_eq(name, "Option") || str_eq(name, "Result") || str_eq(name, "Key"))) {
+            ty = parse_type(st)
+        } else if peek_kind_at(st, 1) == 41 && lookup_var(st, name) < 0 &&
+            (scalar_type(name) >= 0 || lookup_aggregate(st, name) >= 0 || lookup_type_alias(st, name) != 0) {
+            ty = parse_type(st)
+        } else {
+            let previous: i64 = begin_capture(st)
+            let _value: String = parse_expected(st, -1)
+            let _prelude: String = end_capture(st, previous)
+            ty = get_last_ty(st)
+        }
+    }
+    let _close: bool = expect_kind(st, 41, "`)` after sizeof operand")
+    if ty < 0 {
+        report_error_at(st, pos, "E0202", "`sizeof` requires a type or a single value")
+    }
+    set_last_ty(st, 0)
+    return "(sizeof " ++ ty_to_kir(st, ty) ++ ")"
 }
 
 fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
@@ -1033,9 +1063,9 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
         let operand: String = parse_expected(st, -1)
         let ty: i64 = get_last_ty(st)
         let _close: bool = expect_kind(st, 41, "`)` after placement manager")
-        if is_arena_manager(st, ty) {
+        if is_memory_manager(st, ty) {
             manager_depth = manager_scope(st, operand)
-            manager = "(field " ++ temporary_value(st, ty, operand) ++ " handle 0)"
+            manager = memory_manager_handle(st, ty, temporary_value(st, ty, operand))
         } else {
             report_error_at(st, pos, "E0705", "`new` placement requires an ArenaMgr or MemManager")
         }
@@ -1059,11 +1089,11 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
     } else if inner == 3 {
         report_error_at(st, pos, "E0202", "`new` requires a non-void value")
     } else if !str_eq(manager, "") {
-        // Evaluate the initializer under the original context. The memory
-        // override applies only to the placement allocation.
+        // Both operands are evaluated under the ambient context. Only the
+        // resulting allocation uses the explicit placement manager.
         value = temporary_value(st, inner, value)
         set_last_ty(st, ref_ty)
-        let allocation: String = "(with_expr " ++ ty_to_kir(st, ref_ty) ++ " (mem " ++ manager ++ ") (block (tail (new " ++ value ++ "))))"
+        let allocation: String = "(NEW_IN " ++ manager ++ " " ++ value ++ ")"
         remember_placement(st, allocation, manager_depth)
         return allocation
     }
@@ -2086,15 +2116,15 @@ fn parse_with(st: CompilerState) -> String {
         let raw: String = parse_scoped_expr(st, expected)
         let ty: i64 = get_last_ty(st)
         if str_eq(name, "") {
-            if is_arena_manager(st, ty) {
+            if is_memory_manager(st, ty) {
                 slot = 9
             } else {
                 report_error_at(st, pos, "E0733", "`with` requires a key binding or a `std.mem.ArenaMgr` handle")
             }
         }
         if slot == 9 {
-            if is_arena_manager(st, ty) {
-                let _scope: i64 = svec_push(scopes, "(mem (field " ++ raw ++ " handle 0))")
+            if is_memory_manager(st, ty) {
+                let _scope: i64 = svec_push(scopes, "(mem " ++ memory_manager_handle(st, ty, raw) ++ ")")
                 write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
             } else {
                 report_error_at(st, pos, "E0202", "`with (mem: ...)` requires an ArenaMgr or MemManager")
@@ -3542,14 +3572,7 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         buf_push_str(signature, "FN ")
     }
     let name: String = svec_get(st.fn_names, id)
-    let pos: i64 = ivec_get(st.fn_positions, id)
-    let arena_ffi: bool = start < 0 && is_arena_ffi(name) &&
-        str_eq(svec_get(st.module_packages, token_package(st, pos)), "std.mem")
-    let mut kir_ret: String = ty_to_kir(st, ret_ty)
-    if arena_ffi && str_eq(name, "keel_arena_create") {
-        kir_ret = "mem"
-    }
-    buf_push_str(signature, kir_function_name(st, name) ++ " " ++ kir_ret)
+    buf_push_str(signature, kir_function_name(st, name) ++ " " ++ ty_to_kir(st, ret_ty))
     restore_vars(st, 0)
     if start >= 0 {
         move_flow_start(st)
@@ -3572,11 +3595,7 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
             ivec_set(st.var_type_parameters, var_count(st) - 1, bare_type_parameter(st, type_pos, type_end))
             buf_push_str(signature, binding ++ ":")
         }
-        if arena_ffi && !str_eq(name, "keel_arena_create") {
-            buf_push_str(signature, "mem")
-        } else {
-            buf_push_str(signature, ty_to_kir(st, param_ty))
-        }
+        buf_push_str(signature, ty_to_kir(st, param_ty))
         i += 1
     }
     emit_line(st, buf_as_str(signature))
