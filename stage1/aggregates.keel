@@ -539,6 +539,7 @@ fn new_aggregate_entry(pos: i64, name: String, kind: i64, args: i64, annotations
     let _type_spans: i64 = ivec_push(entry, ivec_new())
     let _assoc_names: i64 = ivec_push(entry, svec_new())
     let _assoc_bounds: i64 = ivec_push(entry, ivec_new())
+    let _field_tokens: i64 = ivec_push(entry, ivec_new())
     return entry
 }
 
@@ -794,6 +795,18 @@ fn parse_struct_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
         }
         let type_pos: i64 = cur_pos(st)
         let field_ty: i64 = parse_type(st)
+        let end_type: i64 = cur_pos(st)
+        let info: i64 = ivec_new()
+        let _position: i64 = ivec_push(info, field_pos)
+        let mut default_start: i64 = -1
+        let mut default_end: i64 = -1
+        if consume_kind(st, 61) {
+            default_start = cur_pos(st)
+            default_end = comptime_expression_end(st, true)
+        }
+        let _start: i64 = ivec_push(info, default_start)
+        let _end: i64 = ivec_push(info, default_end)
+        let _field: i64 = ivec_push(ivec_get(entry, 12), info)
         if find_member_name(names, field) >= 0 {
             report_error_at(st, field_pos, "E0200", "duplicate field `" ++ field ++ "` in `" ++ name ++ "`")
         }
@@ -806,7 +819,9 @@ fn parse_struct_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
         if concrete {
             buf_push_str(decl, " " ++ field ++ ":" ++ ty_to_kir(st, field_ty))
         } else {
-            save_type_span(st, ivec_get(entry, 9), type_pos)
+            let spans: i64 = ivec_get(entry, 9)
+            let _type_start: i64 = ivec_push(spans, type_pos)
+            let _type_end: i64 = ivec_push(spans, end_type)
         }
         let field_end: i64 = token_line(st, cur_pos(st) - 1)
         let comma: bool = consume_kind(st, 44)
@@ -846,6 +861,13 @@ fn parse_enum_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
             report_error_at(st, variant_pos, "E0200", "duplicate variant `" ++ variant ++ "`")
         }
         let _name: i64 = svec_push(names, variant)
+        let info: i64 = ivec_new()
+        let _position: i64 = ivec_push(info, variant_pos)
+        let _reserved_start: i64 = ivec_push(info, -1)
+        let _reserved_end: i64 = ivec_push(info, -1)
+        let payload_names: i64 = svec_new()
+        let _payload_names: i64 = ivec_push(info, payload_names)
+        let _variant: i64 = ivec_push(ivec_get(entry, 12), info)
         let types: i64 = ivec_new()
         let _types: i64 = ivec_push(ivec_get(entry, 3), types)
         let mut spans: i64 = 0
@@ -854,9 +876,21 @@ fn parse_enum_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
             let _spans: i64 = ivec_push(ivec_get(entry, 9), spans)
         }
         buf_push_str(decl, " " ++ variant)
-        if consume_kind(st, 40) {
+        let named_payload: bool = consume_kind(st, 123)
+        if named_payload || consume_kind(st, 40) {
+            let mut delimiter: i64 = 41
+            if named_payload { delimiter = 125 }
             buf_push_str(decl, "(")
-            while peek_kind(st) != 41 && peek_kind(st) != 0 {
+            while peek_kind(st) != delimiter && peek_kind(st) != 0 {
+                let mut field: String = ""
+                if named_payload {
+                    field = peek_text(st)
+                    if !expect_kind(st, 1, "a variant field name") || !expect_kind(st, 58, "`:` after variant field") { return false }
+                    if find_member_name(payload_names, field) >= 0 {
+                        report_error_at(st, variant_pos, "E0200", "duplicate variant field `" ++ field ++ "`")
+                    }
+                }
+                let _field: i64 = svec_push(payload_names, field)
                 let type_pos: i64 = cur_pos(st)
                 let payload_ty: i64 = parse_type(st)
                 if payload_ty < 0 && concrete {
@@ -878,7 +912,7 @@ fn parse_enum_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
                     break
                 }
             }
-            if !expect_kind(st, 41, "`)` after variant payload types") {
+            if !expect_kind(st, delimiter, "a closing delimiter after variant payload types") {
                 return false
             }
             buf_push_str(decl, ")")

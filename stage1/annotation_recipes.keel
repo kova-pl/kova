@@ -1,0 +1,614 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+import lexer
+
+// Keep annotation syntax available to synthesized methods without changing
+// the declaration or expression grammar used to check those methods.
+fn source_tokens(st: CompilerState, first: i64, end: i64) -> String {
+    let out: i64 = buf_new()
+    let mut i: i64 = first
+    while i < end {
+        let kind: i64 = ivec_get(st.tok_kinds, i)
+        let text: String = token_text(st, i)
+        let previous: i64 = ivec_get(st.tok_kinds, i - 1)
+        if i > first && kind != 25 && kind != 26 && kind != 27 && kind != 28 && previous != 26 {
+            if token_line(st, i) != token_line(st, i - 1) {
+                buf_push_byte(out, 10)
+            } else {
+                buf_push_byte(out, 32)
+            }
+        }
+        if kind == 3 {
+            buf_push_str(out, "\"" ++ text ++ "\"")
+        } else if kind == 5 {
+            buf_push_str(out, source_char(annotation_small_integer(st, i)))
+        } else if kind == 24 {
+            buf_push_str(out, text ++ "\"")
+        } else if kind == 25 {
+            let mut j: i64 = 0
+            while j < str_len(text) {
+                let byte: i64 = str_at(text, j)
+                buf_push_byte(out, byte)
+                if byte == 92 && j + 1 < str_len(text) {
+                    j += 1
+                    buf_push_byte(out, str_at(text, j))
+                } else if byte == 123 || byte == 125 {
+                    buf_push_byte(out, byte)
+                }
+                j += 1
+            }
+        } else if kind == 26 {
+            buf_push_byte(out, 123)
+        } else if kind == 27 {
+            if !str_eq(text, "") { buf_push_str(out, ":" ++ text) }
+            buf_push_byte(out, 125)
+        } else if kind == 28 {
+            buf_push_byte(out, 34)
+        } else {
+            buf_push_str(out, text)
+        }
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn source_char(value: i64) -> String {
+    if value == 0 { return "'\\0'" }
+    if value == 9 { return "'\\t'" }
+    if value == 10 { return "'\\n'" }
+    if value == 13 { return "'\\r'" }
+    if value == 39 { return "'\\''" }
+    if value == 92 { return "'\\\\'" }
+    let out: i64 = buf_new()
+    buf_push_byte(out, 39)
+    if value < 128 {
+        buf_push_byte(out, value)
+    } else {
+        let mut parts: i64 = 2
+        let mut factor: i64 = 64
+        let mut prefix: i64 = 192
+        if value >= 2048 {
+            parts = 3
+            factor = 4096
+            prefix = 224
+        }
+        if value >= 65536 {
+            parts = 4
+            factor = 262144
+            prefix = 240
+        }
+        buf_push_byte(out, prefix + value / factor)
+        let mut i: i64 = 1
+        while i < parts {
+            factor = factor / 64
+            buf_push_byte(out, 128 + (value / factor) % 64)
+            i += 1
+        }
+    }
+    buf_push_byte(out, 39)
+    return buf_as_str(out)
+}
+
+fn recipe_method(st: CompilerState, ty: i64, pos: i64, name: String, methods: i64) -> bool {
+    let target: String = method_name(st, ty, name)
+    if lookup_fn(st, target) >= 0 || lookup_function_template(st, target) != 0 || pattern_keys_have(methods, name) {
+        report_error_at(st, pos, "E0825", "derived method `" ++ name ++ "` collides with an existing method")
+        return false
+    }
+    let _method: i64 = svec_push(methods, name)
+    return true
+}
+
+fn validate_constraint(vm: ComptimeVM, arg: i64, ty: i64) -> ComptimeValue {
+    let st: CompilerState = vm.st
+    let start: i64 = ivec_get(arg, 1)
+    let end: i64 = ivec_get(arg, 2)
+    let saved: i64 = cur_pos(st)
+    set_pos(st, start)
+    let value: ComptimeValue = comptime_expression(vm, comptime_frame(), 1, true, 0)
+    if cur_pos(st) != end {
+        comptime_fail(vm, start, "E0820", "expected a compile-time constraint value")
+    }
+    set_pos(st, saved)
+    if is_float_type(ty) && is_integer_type(value.ty) { return value }
+    return comptime_coerce(vm, start, ty, value)
+}
+
+extern "c" fn strtod(value: String, end: usize) -> f64
+
+fn constraint_float(value: ComptimeValue) -> f64 {
+    if is_float_type(value.ty) {
+        return unsafe { strtod(value.text, 0) }
+    }
+    if is_unsigned_type(value.ty) { return (value.bits as u64) as f64 }
+    return value.bits as f64
+}
+
+fn constraint_order(ty: i64, lower: ComptimeValue, upper: ComptimeValue) -> bool {
+    if is_float_type(ty) { return constraint_float(lower) <= constraint_float(upper) }
+    if is_unsigned_type(ty) { return (lower.bits as u64) <= (upper.bits as u64) }
+    return lower.bits <= upper.bits
+}
+
+fn append_validation(out: i64, condition: String, message: String) {
+    buf_push_str(out, "if " ++ condition ++ " { failures = failures ++ " ++ kir_quote(message ++ "\n") ++ " }\n")
+}
+
+fn field_validation(st: CompilerState, body: i64, field: i64, ty: i64, name: String, entry: i64) {
+    let args: i64 = annotation_arguments(st, entry)
+    let position: i64 = ivec_get(entry, 0)
+    let mut min_bound: i64 = 0
+    let mut max_bound: i64 = 0
+    let mut min_len: i64 = 0
+    let mut max_len: i64 = 0
+    let mut lower: ComptimeValue = comptime_void()
+    let mut upper: ComptimeValue = comptime_void()
+    let mut min_size: i64 = 0
+    let mut max_size: i64 = 0
+    let seen: i64 = svec_new()
+    let subject: String = "self." ++ name
+    let mut i: i64 = 0
+    if ivec_len(args) == 0 {
+        report_error_at(st, position, "E0820", "`@validate` requires a field constraint")
+    }
+    while i < ivec_len(args) {
+        let arg: i64 = ivec_get(args, i)
+        let label: i64 = ivec_get(arg, 0)
+        let mut rule: String = token_text(st, label)
+        if label < 0 { rule = annotation_word_argument(st, arg) }
+        let first: i64 = ivec_get(arg, 1)
+        let last: i64 = ivec_get(arg, 2)
+        if pattern_keys_have(seen, rule) {
+            report_error_at(st, position, "E0820", "duplicate validation constraint `" ++ rule ++ "`")
+        } else if (str_eq(rule, "min") || str_eq(rule, "max")) && label >= 0 && is_numeric_type(ty) {
+            let saved: i64 = read_state_cell(st.diagnostic_context)
+            write_state_cell(st.diagnostic_context, 1)
+            let vm: ComptimeVM = comptime_vm(st)
+            let value: ComptimeValue = validate_constraint(vm, arg, ty)
+            write_state_cell(st.diagnostic_context, saved)
+            if read_state_cell(vm.failed) == 0 {
+                let literal: String = source_tokens(st, first, last)
+                if str_eq(rule, "min") {
+                    min_bound = arg
+                    lower = value
+                    append_validation(body, subject ++ " < (" ++ literal ++ ")", name ++ ": min")
+                } else {
+                    max_bound = arg
+                    upper = value
+                    append_validation(body, subject ++ " > (" ++ literal ++ ")", name ++ ": max")
+                }
+            }
+        } else if (str_eq(rule, "min_len") || str_eq(rule, "max_len")) && label >= 0 && ty == 1 {
+            let saved: i64 = read_state_cell(st.diagnostic_context)
+            write_state_cell(st.diagnostic_context, 1)
+            let vm: ComptimeVM = comptime_vm(st)
+            let value: ComptimeValue = validate_constraint(vm, arg, 0)
+            write_state_cell(st.diagnostic_context, saved)
+            if read_state_cell(vm.failed) == 0 {
+                if value.bits < 0 {
+                    report_error_at(st, first, "E0820", "length bound must be nonnegative")
+                } else {
+                    let length: String = "unsafe { keel_str_byte_len(" ++ subject ++ ") }"
+                    if str_eq(rule, "min_len") {
+                        min_len = arg
+                        min_size = value.bits
+                        append_validation(body, length ++ " < " ++ i64_text(value.bits), name ++ ": min_len")
+                    } else {
+                        max_len = arg
+                        max_size = value.bits
+                        append_validation(body, length ++ " > " ++ i64_text(value.bits), name ++ ": max_len")
+                    }
+                }
+            }
+        } else if str_eq(rule, "non_empty") && ty == 1 &&
+            (label < 0 || (first + 1 == last && (str_eq(token_text(st, first), "true") || str_eq(token_text(st, first), "false")))) {
+            if label < 0 || str_eq(token_text(st, first), "true") {
+                append_validation(body, subject ++ " == \"\"", name ++ ": non_empty")
+            }
+        } else {
+            report_error_at(st, position, "E0820", "invalid validation constraint `" ++ rule ++ "` for " ++ type_name(st, ty))
+        }
+        let _rule: i64 = svec_push(seen, rule)
+        i += 1
+    }
+    if min_bound != 0 && max_bound != 0 && !constraint_order(ty, lower, upper) {
+        report_error_at(st, field, "E0820", "minimum bound exceeds maximum bound")
+    }
+    if min_len != 0 && max_len != 0 && min_size > max_size {
+        report_error_at(st, field, "E0820", "minimum length exceeds maximum length")
+    }
+}
+
+fn recipes_for_struct(st: CompilerState, ty: i64, body: i64, methods: i64) {
+    let entry: i64 = aggregate_entry(st, ty)
+    let pos: i64 = ivec_get(entry, 0)
+    let records: i64 = annotations_at(st, pos - 1)
+    let config: i64 = find_annotation(st, records, "config")
+    let cli: i64 = find_annotation(st, records, "cli")
+    if config != 0 { validate_config_annotation(st, config) }
+    let options: i64 = ivec_new()
+    let longs: i64 = svec_new()
+    let shorts: i64 = svec_new()
+    let constraints: i64 = buf_new()
+    let fields: i64 = ivec_get(entry, 12)
+    let mut i: i64 = 0
+    let mut validation_pos: i64 = -1
+    while i < ivec_len(fields) {
+        let field: i64 = ivec_get(ivec_get(fields, i), 0)
+        let name: String = token_text(st, field)
+        let field_ty: i64 = ivec_get(member_types(st, ty), i)
+        let args: i64 = annotation_named(st, field, "arg")
+        let validation: i64 = annotation_named(st, field, "validate")
+        if validation != 0 {
+            field_validation(st, constraints, field, field_ty, name, validation)
+            validation_pos = ivec_get(validation, 0)
+        }
+        if args != 0 && cli == 0 {
+            report_error_at(st, ivec_get(args, 0), "E0824", "`@arg` requires a `@cli` command struct")
+        }
+        if config != 0 && !recipe_mapping_type(field_ty) {
+            report_error_at(st, field, "E0824", "unsupported configuration field type")
+        }
+        if cli != 0 {
+            cli_option(st, field, name, field_ty, args, longs, shorts)
+            let _option: i64 = ivec_push(options, field)
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(records) {
+        let record: i64 = ivec_get(records, i)
+        if str_eq(token_text(st, ivec_get(record, 0)), "invariant") {
+            validation_pos = ivec_get(record, 0)
+            let args: i64 = annotation_arguments(st, record)
+            let value: i64 = ivec_get(args, 0)
+            if ivec_len(args) != 1 || ivec_get(value, 0) >= 0 ||
+                ivec_get(value, 1) >= ivec_get(value, 2) {
+                report_error_at(st, validation_pos, "E0821", "invariant requires a boolean expression")
+            } else {
+                let condition: String = source_tokens(st, ivec_get(value, 1), ivec_get(value, 2))
+                let parameter: String = i64_text(validation_pos) ++ ", " ++ condition
+                append_validation(constraints, "!__keel_invariant_check(" ++ parameter ++ ")", "invariant")
+            }
+        }
+        i += 1
+    }
+    if validation_pos >= 0 && recipe_method(st, ty, validation_pos, "validate", methods) {
+        buf_push_str(body, "pub fn validate(self) -> Result[void, String] {\nlet mut failures = \"\"\n")
+        buf_push_str(body, buf_as_str(constraints))
+        buf_push_str(body, "if failures != \"\" { return Err(failures) }\nreturn Ok(void)\n}\n")
+    }
+    if cli != 0 && recipe_method(st, ty, ivec_get(cli, 0), "cli_spec_count", methods) {
+        buf_push_str(body, "pub fn cli_spec_count() -> i64 { return " ++ i64_text(ivec_len(options)) ++ " }\n")
+    }
+}
+
+fn recipe_mapping_type(ty: i64) -> bool {
+    return ty == 1 || ty == 2 || is_integer_type(ty) || is_float_type(ty)
+}
+
+fn validate_config_annotation(st: CompilerState, entry: i64) {
+    let args: i64 = annotation_arguments(st, entry)
+    let prefix: i64 = annotation_argument_named(st, args, "env_prefix")
+    if (ivec_len(args) > 1) || (ivec_len(args) == 1 && !annotation_string_argument(st, prefix)) {
+        report_error_at(st, ivec_get(entry, 0), "E0824", "`@config` accepts an env_prefix string")
+    }
+}
+
+fn option_short(st: CompilerState, arg: i64) -> String {
+    let first: i64 = ivec_get(arg, 1)
+    if first + 1 != ivec_get(arg, 2) { return "" }
+    let kind: i64 = ivec_get(st.tok_kinds, first)
+    if kind == 3 { return template_text(token_text(st, first)) }
+    if kind == 5 {
+        let out: i64 = buf_new()
+        let byte: i64 = annotation_small_integer(st, first)
+        if byte > 0 && byte < 128 { buf_push_byte(out, byte) }
+        return buf_as_str(out)
+    }
+    return ""
+}
+
+fn option_long_valid(name: String) -> bool {
+    if str_len(name) == 0 || !is_alpha(str_at(name, 0)) { return false }
+    let mut i: i64 = 1
+    while i < str_len(name) {
+        let byte: i64 = str_at(name, i)
+        if !is_alnum(byte) && byte != 45 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn cli_option(st: CompilerState, pos: i64, name: String, ty: i64, entry: i64, longs: i64, shorts: i64) {
+    let mut long: String = name
+    let mut short: String = ""
+    let mut valid: bool = recipe_mapping_type(ty)
+    if entry != 0 {
+        let args: i64 = annotation_arguments(st, entry)
+        let short_arg: i64 = annotation_argument_named(st, args, "short")
+        let long_arg: i64 = annotation_argument_named(st, args, "long")
+        let help: i64 = annotation_argument_named(st, args, "help")
+        let mut count: i64 = 0
+        if short_arg != 0 {
+            short = option_short(st, short_arg)
+            valid = valid && str_len(short) == 1 && is_alpha(str_at(short, 0))
+            count += 1
+        }
+        if long_arg != 0 {
+            valid = valid && annotation_string_argument(st, long_arg)
+            long = template_text(token_text(st, ivec_get(long_arg, 1)))
+            count += 1
+        }
+        if help != 0 {
+            valid = valid && annotation_string_argument(st, help)
+            count += 1
+        }
+        valid = valid && count == ivec_len(args)
+    }
+    if !valid || !option_long_valid(long) {
+        report_error_at(st, pos, "E0824", "invalid CLI option mapping or unsupported field type")
+        return
+    }
+    if pattern_keys_have(longs, long) || (!str_eq(short, "") && pattern_keys_have(shorts, short)) {
+        report_error_at(st, pos, "E0823", "duplicate CLI option on field `" ++ name ++ "`")
+    }
+    let _long: i64 = svec_push(longs, long)
+    if !str_eq(short, "") {
+        let _short: i64 = svec_push(shorts, short)
+    }
+}
+
+fn error_template_index(text: String) -> i64 {
+    let mut value: i64 = 0
+    let mut i: i64 = 0
+    if str_len(text) == 0 { return -1 }
+    while i < str_len(text) {
+        let byte: i64 = str_at(text, i)
+        if !is_digit(byte) || value > 65536 { return -1 }
+        value = value * 10 + byte - 48
+        i += 1
+    }
+    return value
+}
+
+fn error_template(st: CompilerState, entry: i64, types: i64, names: i64) -> String {
+    let position: i64 = ivec_get(entry, 0)
+    let arg: i64 = ivec_get(annotation_arguments(st, entry), 0)
+    if !annotation_string_argument(st, arg) || ivec_get(arg, 0) >= 0 ||
+        ivec_len(annotation_arguments(st, entry)) != 1 {
+        report_error_at(st, position, "E0822", "`@error` requires one string template")
+        return "\"\""
+    }
+    let text: String = token_text(st, ivec_get(arg, 1))
+    let out: i64 = buf_new()
+    buf_push_str(out, "f\"")
+    let mut i: i64 = 0
+    while i < str_len(text) {
+        let byte: i64 = str_at(text, i)
+        let next: i64 = str_at(text, i + 1)
+        if (byte == 92 && next >= 0) || ((byte == 123 || byte == 125) && next == byte) {
+            buf_push_byte(out, byte)
+            buf_push_byte(out, next)
+            i += 2
+        } else if byte == 123 {
+            let first: i64 = i + 1
+            let mut stop: i64 = first
+            while is_alnum(str_at(text, stop)) { stop += 1 }
+            let word: String = str_slice(text, first, stop)
+            let mut index: i64 = error_template_index(word)
+            if index < 0 { index = find_member_name(names, word) }
+            let mut spec: String = ""
+            if str_at(text, stop) == 58 {
+                let start_spec: i64 = stop + 1
+                stop = start_spec
+                while str_at(text, stop) >= 0 && str_at(text, stop) != 125 { stop += 1 }
+                spec = str_slice(text, start_spec, stop)
+                if !template_format_spec(spec) { index = -1 }
+            }
+            if index < 0 || index >= ivec_len(types) || str_at(text, stop) != 125 ||
+                !template_accepts(ivec_get(types, index), spec) {
+                report_error_at(st, position, "E0822", "invalid error template payload reference `" ++ word ++ "`")
+                return "\"\""
+            }
+            buf_push_str(out, "{payload" ++ i64_text(index))
+            if !str_eq(spec, "") { buf_push_str(out, ":" ++ spec) }
+            buf_push_byte(out, 125)
+            i = stop + 1
+        } else if byte == 125 {
+            report_error_at(st, position, "E0822", "stray brace in error template")
+            return "\"\""
+        } else {
+            buf_push_byte(out, byte)
+            i += 1
+        }
+    }
+    buf_push_byte(out, 34)
+    return buf_as_str(out)
+}
+
+fn recipes_for_enum(st: CompilerState, ty: i64, body: i64, methods: i64) {
+    let entry: i64 = aggregate_entry(st, ty)
+    let variants: i64 = ivec_get(entry, 12)
+    let names: i64 = member_names(st, ty)
+    let out: i64 = buf_new()
+    let mut position: i64 = -1
+    let mut i: i64 = 0
+    while i < ivec_len(variants) {
+        let info: i64 = ivec_get(variants, i)
+        let pos: i64 = ivec_get(info, 0)
+        let record: i64 = annotation_named(st, pos, "error")
+        let payload: i64 = ivec_get(member_types(st, ty), i)
+        let name: String = svec_get(names, i)
+        let mut rendered: String = kir_quote(name)
+        if record != 0 {
+            position = ivec_get(record, 0)
+            rendered = error_template(st, record, payload, ivec_get(info, 3))
+        }
+        buf_push_str(out, "." ++ name)
+        let mut j: i64 = 0
+        while j < ivec_len(payload) {
+            if j == 0 { buf_push_byte(out, 40) } else { buf_push_byte(out, 44) }
+            buf_push_str(out, "payload" ++ i64_text(j))
+            j += 1
+        }
+        if j > 0 { buf_push_byte(out, 41) }
+        buf_push_str(out, " => " ++ rendered ++ ",\n")
+        i += 1
+    }
+    if position >= 0 && recipe_method(st, ty, position, "error_message", methods) {
+        buf_push_str(body, "pub fn error_message(self) -> String { return match self {\n")
+        buf_push_str(body, buf_as_str(out))
+        buf_push_str(body, "} }\n")
+    }
+}
+
+fn derived_debug_reaches(st: CompilerState, ty: i64, visited: i64, depth: i64) -> bool {
+    let owner: i64 = pointee_type(st, ty)
+    if !is_struct_type(st, owner) { return false }
+    let pos: i64 = ivec_get(aggregate_entry(st, owner), 0)
+    if annotation_named(st, pos - 1, "derive") == 0 { return false }
+    if depth >= 128 || contains_number(visited, owner) { return true }
+    let next: i64 = ivec_new()
+    let mut i: i64 = 0
+    while i < ivec_len(visited) {
+        let _copy: i64 = ivec_push(next, ivec_get(visited, i))
+        i += 1
+    }
+    let _owner: i64 = ivec_push(next, owner)
+    let fields: i64 = member_types(st, owner)
+    i = 0
+    while i < ivec_len(fields) {
+        if derived_debug_reaches(st, ivec_get(fields, i), next, depth + 1) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn recipes_derive(st: CompilerState, ty: i64, body: i64, methods: i64) {
+    let pos: i64 = ivec_get(aggregate_entry(st, ty), 0)
+    let records: i64 = annotations_at(st, pos - 1)
+    let typename: String = aggregate_name(st, ty)
+    let mut i: i64 = 0
+    while i < ivec_len(records) {
+        let record: i64 = ivec_get(records, i)
+        let recipe_pos: i64 = ivec_get(record, 0)
+        if str_eq(token_text(st, recipe_pos), "derive") {
+            let args: i64 = annotation_arguments(st, record)
+            let mut j: i64 = 0
+            if ivec_len(args) == 0 {
+                report_error_at(st, recipe_pos, "E0827", "`@derive` requires a recipe name")
+            }
+            while j < ivec_len(args) {
+                let recipe: String = annotation_word_argument(st, ivec_get(args, j))
+                if str_eq(recipe, "Eq") {
+                    if recipe_method(st, ty, recipe_pos, "eq", methods) {
+                        buf_push_str(body, "pub fn eq(self, other: " ++ typename ++ ") -> bool { return self == other }\n")
+                    }
+                } else if str_eq(recipe, "copy_from") {
+                    if recipe_method(st, ty, recipe_pos, "copy_from", methods) {
+                        buf_push_str(body, "pub fn copy_from(self, other: " ++ typename ++ ") -> " ++ typename ++ " { return other }\n")
+                    }
+                } else if str_eq(recipe, "Debug") {
+                    if derived_debug_reaches(st, ty, ivec_new(), 0) {
+                        report_error_at(st, recipe_pos, "E0826", "recursive Debug derive")
+                    } else if recipe_method(st, ty, recipe_pos, "debug", methods) {
+                        buf_push_str(body, "pub fn debug(self) -> String { return " ++ debug_recipe(st, ty) ++ " }\n")
+                    }
+                } else {
+                    report_error_at(st, recipe_pos, "E0827", "unknown derive recipe `" ++ recipe ++ "`")
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+}
+
+fn debug_recipe(st: CompilerState, ty: i64) -> String {
+    let name: String = aggregate_name(st, ty)
+    let fields: i64 = member_names(st, ty)
+    let out: i64 = buf_new()
+    if aggregate_kind(st, ty) == 3 {
+        buf_push_str(out, "match self {\n")
+        let mut tag: i64 = 0
+        while tag < svec_len(fields) {
+            let variant: String = svec_get(fields, tag)
+            buf_push_str(out, "." ++ variant)
+            let arity: i64 = ivec_len(ivec_get(member_types(st, ty), tag))
+            let mut i: i64 = 0
+            while i < arity {
+                if i == 0 { buf_push_str(out, "(_") } else { buf_push_str(out, ",_") }
+                i += 1
+            }
+            if arity > 0 { buf_push_str(out, ")") }
+            buf_push_str(out, " => " ++ kir_quote(name ++ "." ++ variant) ++ ",\n")
+            tag += 1
+        }
+        buf_push_str(out, "}")
+        return buf_as_str(out)
+    }
+    buf_push_str(out, "f\"" ++ name ++ " {{")
+    let mut i: i64 = 0
+    while i < svec_len(fields) {
+        let field: String = svec_get(fields, i)
+        if i > 0 { buf_push_str(out, ", ") }
+        buf_push_str(out, field ++ ": ")
+        if template_accepts(ivec_get(member_types(st, ty), i), "?") {
+            buf_push_str(out, "{self." ++ field ++ ":?}")
+        } else {
+            buf_push_str(out, "<" ++ type_name(st, ivec_get(member_types(st, ty), i)) ++ ">")
+        }
+        i += 1
+    }
+    buf_push_str(out, "}}\"")
+    return buf_as_str(out)
+}
+
+fn generate_recipes(st: CompilerState) {
+    let end: i64 = ivec_len(aggregate_table(st)) + first_aggregate_type()
+    let mut ty: i64 = first_aggregate_type()
+    while ty < end {
+        let kind: i64 = aggregate_kind(st, ty)
+        let entry: i64 = aggregate_entry(st, ty)
+        let pos: i64 = ivec_get(entry, 0)
+        if (kind == 1 || kind == 2 || kind == 3) && pos >= 0 && aggregate_arguments(st, ty) == 0 {
+            let methods: i64 = svec_new()
+            let body: i64 = buf_new()
+            let before: i64 = error_count(st)
+            if kind == 3 {
+                recipes_for_enum(st, ty, body, methods)
+            } else {
+                recipes_for_struct(st, ty, body, methods)
+            }
+            recipes_derive(st, ty, body, methods)
+            if svec_len(methods) > 0 && error_count(st) == before {
+                let name: String = aggregate_name(st, ty)
+                let mut source: String = "impl " ++ name ++ " {\n" ++ buf_as_str(body) ++ "}\n"
+                if lookup_fn(st, "keel_str_byte_len") < 0 && source_mentions_length(source) {
+                    source = "extern \"c\" fn keel_str_byte_len(s: String) -> i64;\n" ++ source
+                }
+                let start: i64 = ivec_len(st.tok_kinds)
+                let file: String = svec_get(st.tok_files, pos)
+                lex_source(st, source, file ++ " (derived " ++ name ++ ")")
+                let _module: i64 = ivec_push(st.module_starts, start)
+                let _owner: i64 = svec_push(st.module_packages, package_name(st, pos))
+                let _attributes: i64 = ivec_push(st.module_package_attributes, -1)
+                collect_signatures(st, start, ivec_new())
+            }
+        }
+        ty += 1
+    }
+}
+
+fn source_mentions_length(source: String) -> bool {
+    let name: String = "keel_str_byte_len"
+    let mut i: i64 = 0
+    while i + str_len(name) <= str_len(source) {
+        if str_eq(str_slice(source, i, i + str_len(name)), name) { return true }
+        i += 1
+    }
+    return false
+}
