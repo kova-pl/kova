@@ -1344,7 +1344,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                             "ambiguous error variant `." + vp->variant + "` in error union; qualify explicitly (e.g. `" +
                                                 matched_enums[0] + "." + vp->variant + "`)");
                             }
-                        } else if (!vp->enum_name.empty() && scr_t < res_.types.size()) {
+                        } else if (scr_t < res_.types.size()) {
                             SemTypeId enum_tid = scr_t;
                             if (res_.types.is_error_union(scr_t)) {
                                 if (auto found = res_.symbols.lookup_type(vp->enum_name)) enum_tid = *found;
@@ -1352,11 +1352,18 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             if (auto* en = std::get_if<EnumTypeSem>(&res_.types.get(enum_tid).kind)) {
                                 for (const auto& v : en->variants) {
                                     if (v.name == vp->variant) {
+                                        if (vp->bindings.size() != v.payload_types.size()) {
+                                            diag_.error("E0202", arm.pat.span,
+                                                        "enum variant `" + en->name + "." + v.name +
+                                                            "` pattern expects " + std::to_string(v.payload_types.size()) +
+                                                            " payload binding(s), got " + std::to_string(vp->bindings.size()));
+                                        }
                                         for (size_t i = 0; i < vp->bindings.size() && i < v.payload_types.size(); ++i) {
                                             if (vp->bindings[i] != "_") {
                                                 res_.symbols.define_var(VarSymbol{vp->bindings[i], v.payload_types[i], false, arm.span});
                                             }
                                         }
+                                        break;
                                     }
                                 }
                             }
