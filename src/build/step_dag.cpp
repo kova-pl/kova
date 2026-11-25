@@ -1,177 +1,1007 @@
 #include "keel/build/step_dag.hpp"
+
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
+#include "keel/build/registry.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/frontend/lexer.hpp"
+#include "keel/frontend/literals.hpp"
 #include "keel/frontend/parser.hpp"
-#include <iomanip>
-#include <sstream>
 
 #include <algorithm>
-#include <functional>
+#include <charconv>
+#include <filesystem>
+#include <iomanip>
+#include <limits>
+#include <optional>
+#include <sstream>
 #include <unordered_set>
 
 namespace keel::build {
+namespace {
+
+namespace fs = std::filesystem;
+
+std::optional<std::string> build_path(std::string_view path) {
+    if (path.empty() || path.front() == '/' || path.find_first_of("\\:") != std::string_view::npos ||
+        std::ranges::any_of(path, [](unsigned char c) { return c < 32 || c == 127; })) return std::nullopt;
+    const fs::path relative(path);
+    for (const auto& part : relative) {
+        if (part == "..") return std::nullopt;
+    }
+    auto normalized = relative.lexically_normal().generic_string();
+    if (normalized.ends_with('/')) normalized.pop_back();
+    if (normalized == ".") return std::nullopt;
+    return normalized;
+}
+
+std::vector<StepId> dependencies(const BuildStep& step) {
+    auto deps = step.deps;
+    for (const auto& input : step.inputs) {
+        if (input.is_generated) deps.push_back(input.producer);
+    }
+    std::ranges::sort(deps);
+    deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
+    return deps;
+}
+
+bool schedule(const std::vector<BuildStep>& steps, const std::vector<bool>& active,
+              std::vector<std::vector<StepId>>& batches, std::string& err) {
+    std::vector<std::vector<StepId>> dependents(steps.size());
+    std::vector<size_t> degree(steps.size());
+    std::vector<StepId> ready;
+    size_t count = 0;
+    for (const auto& step : steps) {
+        if (!active[step.id]) continue;
+        ++count;
+        for (auto dep : dependencies(step)) {
+            if (dep >= steps.size()) {
+                err = "invalid dependency on step `" + step.name + "`";
+                return false;
+            }
+            ++degree[step.id];
+            dependents[dep].push_back(step.id);
+        }
+        if (degree[step.id] == 0) ready.push_back(step.id);
+    }
+
+    size_t visited = 0;
+    while (!ready.empty()) {
+        std::ranges::sort(ready);
+        visited += ready.size();
+        batches.push_back(std::exchange(ready, {}));
+        for (auto step : batches.back()) {
+            for (auto dependent : dependents[step]) {
+                if (--degree[dependent] == 0) ready.push_back(dependent);
+            }
+        }
+    }
+    if (visited == count) return true;
+    const auto blocked = std::ranges::find_if(degree, [](auto value) { return value != 0; });
+    err = "Step DAG cycle blocks `" + steps[static_cast<size_t>(blocked - degree.begin())].name + "`";
+    return false;
+}
+
+std::optional<std::string> enclosing_path(const std::map<std::string, StepId>& paths, const std::string& path) {
+    for (auto offset = path.find('/'); offset != std::string::npos; offset = path.find('/', offset + 1)) {
+        if (auto parent = path.substr(0, offset); paths.contains(parent)) return parent;
+    }
+    return std::nullopt;
+}
+
+}  // namespace
 
 StepId StepDag::add_step(BuildStep step) {
     step.id = static_cast<StepId>(steps_.size());
     steps_.push_back(std::move(step));
-    return step.id;
+    return steps_.back().id;
 }
 
 LazyPath StepDag::make_generated_output(StepId producer, const std::string& rel_path) {
-    return LazyPath{producer, rel_path, true};
+    if (producer < steps_.size()) {
+        auto& outputs = steps_[producer].outputs;
+        if (std::ranges::find(outputs, rel_path) == outputs.end()) outputs.push_back(rel_path);
+    } else {
+        wiring_error_ = "generated output has an invalid producer";
+    }
+    return {producer, rel_path, true};
 }
 
 void StepDag::depend_on(StepId consumer, StepId producer) {
-    if (consumer < steps_.size() && producer < steps_.size()) {
-        steps_[consumer].deps.push_back(producer);
+    if (consumer >= steps_.size()) {
+        wiring_error_ = "dependency has an invalid consumer";
+        return;
+    }
+    auto& deps = steps_[consumer].deps;
+    if (std::ranges::find(deps, producer) == deps.end()) deps.push_back(producer);
+}
+
+void StepDag::consume_lazy_path(StepId consumer, const LazyPath& path) {
+    if (consumer >= steps_.size()) {
+        wiring_error_ = "LazyPath has an invalid consumer";
+        return;
+    }
+    steps_[consumer].inputs.push_back(path);
+    if (path.is_generated) depend_on(consumer, path.producer);
+}
+
+bool StepDag::set_cacheable(StepId id) {
+    if (id >= steps_.size() || steps_[id].kind == StepKind::UpdateSourceFiles) return false;
+    steps_[id].side_effect = false;
+    return true;
+}
+
+void StepDag::add_arg(StepId id, std::string arg) {
+    if (id >= steps_.size()) wiring_error_ = "argument has an invalid step";
+    else steps_[id].args.push_back(std::move(arg));
+}
+
+void StepDag::add_module(StepId id, std::string alias, const LazyPath& path) {
+    if (id >= steps_.size() || !valid_package_name(alias) ||
+        !steps_[id].modules.emplace(std::move(alias), path).second) {
+        wiring_error_ = "invalid or duplicate generated module";
+        return;
+    }
+    consume_lazy_path(id, path);
+}
+
+void StepDag::add_file(StepId id, const LazyPath& path, std::string bytes) {
+    if (id >= steps_.size() || !path.is_generated || path.producer != id ||
+        !steps_[id].generated_files.emplace(path.rel_path, std::move(bytes)).second) {
+        wiring_error_ = "invalid or duplicate generated file";
     }
 }
 
-void StepDag::consume_lazy_path(StepId consumer, const LazyPath& lp) {
-    if (consumer >= steps_.size()) return;
-    steps_[consumer].inputs.push_back(lp);
-    if (lp.is_generated && lp.producer != kInvalidStep && lp.producer < steps_.size()) {
-        steps_[consumer].deps.push_back(lp.producer);
+void StepDag::add_package_dependency(StepId id, std::string alias, std::string package) {
+    if (id >= steps_.size() || !valid_package_name(alias) || !valid_package_name(package)) {
+        wiring_error_ = "invalid package dependency on build step";
+        return;
     }
+    const auto [found, inserted] = steps_[id].package_dependencies.try_emplace(std::move(alias), package);
+    if (!inserted && found->second != package) wiring_error_ = "conflicting package dependency on build step";
 }
 
 bool StepDag::validate(std::string& err) const {
-    const size_t n = steps_.size();
-    // 1. 3-color DFS cycle detection (0=unvisited, 1=visiting, 2=done)
-    std::vector<uint8_t> color(n, 0);
-    std::function<bool(StepId)> has_cycle = [&](StepId u) -> bool {
-        color[u] = 1;
-        for (StepId v : steps_[u].deps) {
-            if (v >= n) continue;
-            if (color[v] == 1) {
-                err = "cycle detected in Step DAG involving `" + steps_[u].name + "` -> `" + steps_[v].name + "`";
-                return true;
-            }
-            if (color[v] == 0 && has_cycle(v)) return true;
+    err = wiring_error_;
+    if (!err.empty()) return false;
+    std::map<std::string, StepId> outputs;
+    auto record_output = [&](const BuildStep& step, const std::string& raw) {
+        const auto path = build_path(raw);
+        if (!path) {
+            err = "invalid output path `" + raw + "` on `" + step.name + "`";
+            return false;
         }
-        color[u] = 2;
+        const auto [found, inserted] = outputs.emplace(*path, step.id);
+        if (inserted || found->second == step.id) return true;
+        err = "conflicting output path `" + *path + "` on `" + steps_[found->second].name +
+              "` and `" + step.name + "`";
         return false;
     };
-    for (StepId i = 0; i < n; ++i) {
-        if (color[i] == 0 && has_cycle(i)) return false;
+    for (const auto& step : steps_) {
+        if (!step.output_path.empty() && !record_output(step, step.output_path)) return false;
+        for (const auto& path : step.outputs) {
+            if (!record_output(step, path)) return false;
+        }
     }
-
-    // 2. Install output path conflict check
-    std::unordered_set<std::string> install_outputs;
-    for (const auto& s : steps_) {
-        if (s.kind == StepKind::Install && !s.output_path.empty()) {
-            if (!install_outputs.insert(s.output_path).second) {
-                err = "conflicting install output path `" + s.output_path + "`";
+    for (const auto& [path, owner] : outputs) {
+        if (const auto parent = enclosing_path(outputs, path); parent && outputs.at(*parent) != owner) {
+            err = "overlapping output paths `" + *parent + "` and `" + path + "`";
+            return false;
+        }
+    }
+    for (const auto& step : steps_) {
+        for (const auto& input : step.inputs) {
+            const auto path = build_path(input.rel_path);
+            if (!path) {
+                err = "invalid input path `" + input.rel_path + "` on `" + step.name + "`";
+                return false;
+            }
+            const auto owner = outputs.find(*path);
+            if (input.is_generated) {
+                if (owner == outputs.end() || owner->second != input.producer) {
+                    err = "undeclared LazyPath output `" + *path + "` on `" + step.name + "`";
+                    return false;
+                }
+            } else {
+                const auto nested = outputs.lower_bound(*path + "/");
+                if (input.producer != kInvalidStep ||
+                    (owner != outputs.end() && steps_[owner->second].kind != StepKind::UpdateSourceFiles) ||
+                    enclosing_path(outputs, *path) ||
+                    (nested != outputs.end() && nested->first.starts_with(*path + "/"))) {
+                    err = "static input `" + *path + "` overlaps a generated output on `" + step.name + "`";
+                    return false;
+                }
+            }
+        }
+        for (const auto& [path, bytes] : step.generated_files) {
+            const auto canonical = build_path(path);
+            if (!canonical || !outputs.contains(*canonical) || outputs.at(*canonical) != step.id) {
+                err = "generated file `" + path + "` has no declared output";
                 return false;
             }
         }
     }
 
-    // 3. Source-readonly guard: Install must not depend on UpdateSourceFiles
-    for (const auto& s : steps_) {
-        if (s.kind == StepKind::Install) {
-            auto closure = prune_and_schedule(s.id);
-            for (StepId dep_id : closure) {
-                if (steps_[dep_id].kind == StepKind::UpdateSourceFiles) {
-                    err = "Install step `" + s.name + "` cannot depend on UpdateSourceFiles step `" +
-                          steps_[dep_id].name + "`";
-                    return false;
-                }
+    std::vector<std::vector<StepId>> layers;
+    if (!schedule(steps_, std::vector<bool>(steps_.size(), true), layers, err)) return false;
+    std::vector<StepId> source_writer(steps_.size(), kInvalidStep);
+    for (const auto& layer : layers) {
+        for (const auto id : layer) {
+            const auto& step = steps_[id];
+            if (step.kind == StepKind::UpdateSourceFiles) source_writer[id] = id;
+            for (const auto dependency : dependencies(step)) {
+                if (source_writer[dependency] != kInvalidStep) source_writer[id] = source_writer[dependency];
+            }
+            if ((step.kind == StepKind::Install || step.kind == StepKind::CompileTest || step.name == "test" ||
+                 step.name == "install") && source_writer[id] != kInvalidStep) {
+                err = "step `" + step.name + "` cannot depend on source writer `" +
+                      steps_[source_writer[id]].name + "`";
+                return false;
             }
         }
     }
     return true;
 }
 
+bool StepDag::parallel_plan(StepId target, std::vector<std::vector<StepId>>& out, std::string& err) const {
+    if (target >= steps_.size()) {
+        err = "unknown build target";
+        return false;
+    }
+    if (!validate(err)) return false;
+    std::vector<bool> active(steps_.size());
+    std::vector<StepId> reachable{target};
+    active[target] = true;
+    for (size_t i = 0; i < reachable.size(); ++i) {
+        for (auto dep : dependencies(steps_[reachable[i]])) {
+            if (!active[dep]) {
+                active[dep] = true;
+                reachable.push_back(dep);
+            }
+        }
+    }
+    std::vector<std::vector<StepId>> layers;
+    if (!schedule(steps_, active, layers, err)) return false;
+    out = std::move(layers);
+    return true;
+}
+
 std::vector<StepId> StepDag::prune_and_schedule(StepId target) const {
     std::vector<StepId> order;
-    if (target >= steps_.size()) return order;
-    std::vector<bool> visited(steps_.size(), false);
-    std::function<void(StepId)> dfs = [&](StepId u) {
-        if (visited[u]) return;
-        visited[u] = true;
-        for (StepId v : steps_[u].deps) {
-            if (v < steps_.size()) dfs(v);
-        }
-        order.push_back(u);
-    };
-    dfs(target);
+    std::vector<std::vector<StepId>> layers;
+    std::string err;
+    if (parallel_plan(target, layers, err)) {
+        for (const auto& layer : layers) order.insert(order.end(), layer.begin(), layer.end());
+    }
     return order;
 }
 
-
 std::string GraphKey::to_hex() const {
-    std::ostringstream ss;
-    ss << std::hex << std::setw(16) << std::setfill('0') << hash;
-    return ss.str();
+    std::ostringstream text;
+    text.imbue(std::locale::classic());
+    text << std::hex << std::setfill('0') << std::setw(16) << hash;
+    return text.str();
 }
 
-static uint64_t fnv1a_graph_key(std::string_view data) noexcept {
-    uint64_t h = 14695981039346656037ULL;
-    for (unsigned char ch : data) {
-        h ^= ch;
-        h *= 1099511628211ULL;
+namespace {
+
+struct BuilderHandle {};
+struct OptionsHandle { size_t index; };
+struct PackageHandle { std::string name; };
+using Value = std::variant<std::monostate, bool, int64_t, std::string, EnumOptionValue, LazyPath,
+                           StepId, TargetTriple, BuilderHandle, OptionsHandle, PackageHandle>;
+
+constexpr size_t kMaxBuildSource = 256 * 1024;
+constexpr size_t kMaxDepth = 128;
+
+void pack(std::string& key, std::string_view value) {
+    key += std::to_string(value.size());
+    key += ':';
+    key += value;
+}
+
+bool is_compile(StepKind kind) {
+    return kind == StepKind::CompileExe || kind == StepKind::CompileLib ||
+           kind == StepKind::CompileTest || kind == StepKind::CompileBench;
+}
+
+Value option_to_eval(const OptionValue& value) {
+    return std::visit([](const auto& scalar) { return Value{scalar}; }, value);
+}
+
+std::optional<OptionValue> eval_to_option(const Value& value) {
+    switch (value.index()) {
+        case 1: return std::get<bool>(value);
+        case 2: return std::get<int64_t>(value);
+        case 3: return std::get<std::string>(value);
+        case 4: return std::get<EnumOptionValue>(value);
+        default: return std::nullopt;
     }
-    return h;
 }
 
-bool evaluate_build_keel(const std::string& build_keel_src,
-                         const Manifest& mod,
-                         const std::string& target_triple,
-                         StepDag& dag,
-                         BuildOptions& opts,
-                         BuildEvalResult& out,
-                         std::string& err) {
-    // Sealed BuildEvalDomain sandbox check: reject forbidden host escapes
-    const char* forbidden[] = {"std.net", "std.proc", "std.env", "exec(", "system("};
-    for (const char* f : forbidden) {
-        if (build_keel_src.find(f) != std::string::npos) {
-            err = std::string("BuildEvalDomain violation: forbidden host access `") + f + "` in build.keel";
+struct BuildCall {
+    ExprId base;
+    std::string_view method;
+    std::vector<TypeId> types;
+};
+
+std::optional<BuildCall> build_call(const AstContext& ast, const CallExpr& call) {
+    const auto& callee = ast.exprs.get(call.callee.index).kind;
+    if (const auto* field = std::get_if<FieldExpr>(&callee)) {
+        return BuildCall{field->base, field->field, field->type_args};
+    }
+    return std::nullopt;
+}
+
+bool build_method(std::string_view method) {
+    static const std::unordered_set<std::string_view> methods = {
+        "path", "standard_target", "standard_optimize", "option", "add_exe", "add_lib",
+        "add_test", "add_bench", "add_doc", "add_run_artifact", "add_write_files",
+        "add_update_source_files", "install_artifact", "add_install_file", "step",
+        "default_step", "depend_on", "emitted_bin", "add_file_arg", "add_arg", "add_output_file",
+        "add_generated_module", "add_options", "add", "dependency", "build_dependency", "dev_dependency",
+        "add_dep",
+    };
+    return methods.contains(method);
+}
+
+class GraphEvaluator {
+public:
+    GraphEvaluator(const BuildEvalDomain& domain, const SourceFile& source, const AstContext& ast,
+                   const Manifest& manifest, std::string& error)
+        : domain_(domain), source_(source), ast_(ast), manifest_(manifest), err_(error) {}
+
+    bool run(const FileAst& file) {
+        if (!file.package_annotations.empty()) return fail({}, "build package annotations are unsupported");
+        if (!file.package_path.empty() && file.package_path != std::vector<std::string>{"build"}) {
+            return fail({}, "expected package build");
+        }
+        for (const auto& import : file.imports) {
+            if (import.path != std::vector<std::string>{"std", "build"}) {
+                return fail(import.span, "only std.build may be imported");
+            }
+        }
+        const FnDecl* entry = nullptr;
+        for (auto id : file.decls) {
+            const auto& decl = ast_.decls.get(id.index);
+            if (const auto* definition = std::get_if<EnumDecl>(&decl.kind)) {
+                if (!definition->type_params.empty() || !definition->annotations.empty() ||
+                    !enums_.try_emplace(definition->name).second) {
+                    return fail(decl.span, "expected a unique, payload-free option enum");
+                }
+                for (const auto& tag : definition->variants) {
+                    if (!tag.tuple_fields.empty() || !tag.struct_fields.empty() || !tag.annotations.empty()) {
+                        return fail(tag.span, "option enum variants cannot carry payloads or annotations");
+                    }
+                    enums_.at(definition->name).push_back(tag.name);
+                }
+                continue;
+            }
+            const auto* fn = std::get_if<FnDecl>(&decl.kind);
+            if (entry || !fn || fn->name != "build" || fn->is_extern || fn->is_generator ||
+                !fn->type_params.empty() || !fn->annotations.empty() || fn->params.size() != 1 || !fn->body) {
+                return fail(decl.span, "expected one build function and optional enum declarations");
+            }
+            entry = fn;
+        }
+        if (!entry) return fail({}, "missing build function");
+        const auto& param = entry->params.front();
+        const auto* type = std::get_if<NamedType>(&ast_.types.get(param.type.index).kind);
+        if (!type || !type->type_args.empty()) return fail(param.span, "expected Build parameter");
+        legacy_ = type->path == std::vector<std::string>{"i64"};
+        if (!legacy_ && (type->path.empty() || type->path.back() != "Build")) {
+            return fail(param.span, "expected Build parameter");
+        }
+        if (entry->ret_type && !std::holds_alternative<VoidType>(ast_.types.get(entry->ret_type.index).kind)) {
+            return fail({}, "build function must return void");
+        }
+        if (!allowed_expressions()) return false;
+        scopes_.emplace_back();
+        scopes_.back().emplace(param.name, Binding{BuilderHandle{}, false});
+        if (!eval(entry->body, 0)) return false;
+        for (const auto& [flag, value] : domain_.flags) {
+            if (!options_.find(flag)) return fail({}, "unknown build option `-D" + flag + "`");
+        }
+        if (legacy_ && dag_.steps().empty()) {
+            const auto source = LazyPath{kInvalidStep, "src/main.keel", false};
+            const auto exe = compile(manifest_.name, source, StepKind::CompileExe, domain_.target_triple, {});
+            install(exe, "keel-out/bin/" + manifest_.name);
+        }
+        if (result_.default_target == kInvalidStep) {
+            if (const auto target = result_.targets.find("install"); target != result_.targets.end()) {
+                result_.default_target = target->second;
+            }
+        }
+        if (result_.default_target == kInvalidStep && first_compile_ != kInvalidStep) {
+            result_.default_target = first_compile_;
+        }
+        return dag_.validate(err_);
+    }
+
+    StepDag dag_;
+    BuildOptions options_;
+    BuildEvalResult result_;
+
+private:
+    struct Binding {
+        Value value;
+        bool mut;
+    };
+
+    bool fail(Span span, std::string message) {
+        if (err_.empty()) {
+            auto location = source_.line_col(span.offset);
+            err_ = "build.keel:" + std::to_string(location.line) + ":" + std::to_string(location.col) +
+                   ": BuildEvalDomain: " + message;
+        }
+        return false;
+    }
+
+    std::optional<Value> reject(Span span, std::string message) {
+        fail(span, std::move(message));
+        return std::nullopt;
+    }
+
+    bool allowed_expressions() {
+        for (const auto& expression : ast_.exprs.all()) {
+            const auto& node = expression.kind;
+            if (const auto* call = std::get_if<CallExpr>(&node)) {
+                const auto method = build_call(ast_, *call);
+                if (!method || !build_method(method->method)) {
+                    return fail(expression.span, "call is outside the std.build allowlist");
+                }
+            } else if (const auto* block = std::get_if<BlockExpr>(&node)) {
+                if (block->is_unsafe) return fail(expression.span, "unsafe block is forbidden");
+            } else if (!(std::holds_alternative<BoolExpr>(node) || std::holds_alternative<IntExpr>(node) ||
+                         std::holds_alternative<StringExpr>(node) || std::holds_alternative<VoidExpr>(node) ||
+                         std::holds_alternative<IdentExpr>(node) || std::holds_alternative<FieldExpr>(node) ||
+                         std::holds_alternative<IndexExpr>(node) || std::holds_alternative<IfExpr>(node) ||
+                         std::holds_alternative<UnaryExpr>(node) || std::holds_alternative<BinaryExpr>(node) ||
+                         std::holds_alternative<InferredVariantExpr>(node))) {
+                return fail(expression.span, "expression is outside the build domain");
+            }
+        }
+        for (const auto& statement : ast_.stmts.all()) {
+            const auto& kind = statement.kind;
+            if (!statement.annotations.empty() ||
+                !(std::holds_alternative<LetStmt>(kind) || std::holds_alternative<AssignStmt>(kind) ||
+                  std::holds_alternative<ExprStmt>(kind))) {
+                return fail(statement.span, "statement is outside the build domain");
+            }
+        }
+        return true;
+    }
+
+    Binding* lookup(const std::string& name) {
+        for (auto scope = scopes_.rbegin(); scope != scopes_.rend(); ++scope) {
+            if (auto it = scope->find(name); it != scope->end()) return &it->second;
+        }
+        return nullptr;
+    }
+
+    bool statement(StmtId id, size_t depth) {
+        const auto& stmt = ast_.stmts.get(id.index);
+        if (const auto* let = std::get_if<LetStmt>(&stmt.kind)) {
+            if (!let->init || !let->tuple_bindings.empty() || !valid_package_name(let->name)) {
+                return fail(stmt.span, "expected a named binding with an initializer");
+            }
+            auto value = eval(let->init, depth + 1);
+            if (!value) return false;
+            if (legacy_ && scopes_.size() == 2) {
+                if (auto scalar = eval_to_option(*value); scalar && !std::holds_alternative<EnumOptionValue>(*scalar)) {
+                    if (!options_.declare({let->name, {}, *scalar, *scalar, {}, false}, err_)) return false;
+                }
+            }
+            if (!scopes_.back().emplace(let->name, Binding{std::move(*value), let->is_mut}).second) {
+                return fail(stmt.span, "duplicate local `" + let->name + "`");
+            }
+            return true;
+        }
+        if (const auto* assign = std::get_if<AssignStmt>(&stmt.kind)) {
+            const auto* ident = std::get_if<IdentExpr>(&ast_.exprs.get(assign->target.index).kind);
+            auto* binding = ident && ident->path.size() == 1 ? lookup(ident->path.front()) : nullptr;
+            if (assign->op != TokenKind::Eq || !binding || !binding->mut) {
+                return fail(stmt.span, "only mutable build locals may be assigned");
+            }
+            auto value = eval(assign->value, depth + 1);
+            if (!value) return false;
+            if (value->index() != binding->value.index()) return fail(stmt.span, "assignment changes local type");
+            binding->value = std::move(*value);
+            return true;
+        }
+        return eval(std::get<ExprStmt>(stmt.kind).expr, depth + 1).has_value();
+    }
+
+    std::optional<Value> eval(ExprId id, size_t depth) {
+        if (!id) return Value{};
+        const auto& expression = ast_.exprs.get(id.index);
+        const auto& node = expression.kind;
+        const auto span = expression.span;
+        if (depth > kMaxDepth) return reject(span, "expression nesting limit exceeded");
+        if (const auto* string = std::get_if<StringExpr>(&node)) return decode_string_literal(string->text);
+        if (const auto* boolean = std::get_if<BoolExpr>(&node)) return boolean->value;
+        if (const auto* number = std::get_if<IntExpr>(&node)) return integer(number->text, false, span);
+        if (const auto* tag = std::get_if<InferredVariantExpr>(&node)) return EnumOptionValue{tag->name};
+        if (std::holds_alternative<VoidExpr>(node)) return Value{};
+        if (const auto* ident = std::get_if<IdentExpr>(&node)) {
+            if (ident->path.size() == 1 && ident->type_args.empty()) {
+                if (const auto* binding = lookup(ident->path.front())) return binding->value;
+            }
+            return reject(span, "unknown build identifier");
+        }
+        if (const auto* field = std::get_if<FieldExpr>(&node)) {
+            const auto& root = ast_.exprs.get(field->base.index).kind;
+            if (const auto* ident = std::get_if<IdentExpr>(&root); ident && ident->path.size() == 1) {
+                const auto type = enums_.find(ident->path.front());
+                if (type != enums_.end() && std::ranges::find(type->second, field->field) != type->second.end()) {
+                    return EnumOptionValue{field->field};
+                }
+            }
+            auto base = eval(field->base, depth + 1);
+            if (!base) return std::nullopt;
+            if (std::holds_alternative<BuilderHandle>(*base) && field->field == "host") return host_;
+            if (const auto* target = std::get_if<TargetTriple>(&*base)) {
+                if (field->field == "arch") return EnumOptionValue{target->arch};
+                if (field->field == "os") return EnumOptionValue{target->os};
+                if (field->field == "abi") return EnumOptionValue{target->abi};
+            }
+            return reject(span, "unknown build field `" + field->field + "`");
+        }
+        if (const auto* unary = std::get_if<UnaryExpr>(&node)) {
+            if (unary->op == TokenKind::Minus) {
+                const auto& operand = ast_.exprs.get(unary->operand.index).kind;
+                if (const auto* number = std::get_if<IntExpr>(&operand)) return integer(number->text, true, span);
+            }
+            if (unary->op == TokenKind::Bang) {
+                const auto operand = eval(unary->operand, depth + 1);
+                if (operand && std::holds_alternative<bool>(*operand)) return !std::get<bool>(*operand);
+            }
+            return reject(span, "invalid unary build expression");
+        }
+        if (const auto* binary = std::get_if<BinaryExpr>(&node)) return binary_value(*binary, span, depth);
+        if (const auto* call = std::get_if<CallExpr>(&node)) return call_value(*call, span, depth);
+        if (const auto* condition = std::get_if<IfExpr>(&node)) {
+            auto value = eval(condition->cond, depth + 1);
+            if (!value || !std::holds_alternative<bool>(*value)) return reject(span, "expected bool condition");
+            return eval(std::get<bool>(*value) ? condition->then_branch : condition->else_branch, depth + 1);
+        }
+        if (const auto* block = std::get_if<BlockExpr>(&node)) {
+            scopes_.emplace_back();
+            for (auto action : block->stmts) {
+                if (!statement(action, depth + 1)) {
+                    scopes_.pop_back();
+                    return std::nullopt;
+                }
+            }
+            auto value = eval(block->tail, depth + 1);
+            scopes_.pop_back();
+            return value;
+        }
+        return reject(span, "unsupported build expression");
+    }
+
+    std::optional<Value> integer(std::string_view raw, bool negative, Span span) {
+        const auto parsed = parse_integer_magnitude(raw);
+        constexpr auto limit = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+        if (parsed.error != std::errc{} || parsed.magnitude > limit + negative) {
+            return reject(span, "invalid i64 literal");
+        }
+        return negative && parsed.magnitude != 0
+            ? -static_cast<int64_t>(parsed.magnitude - 1) - 1 : static_cast<int64_t>(parsed.magnitude);
+    }
+
+    std::optional<Value> binary_value(const BinaryExpr& binary, Span span, size_t depth) {
+        if (binary.op == TokenKind::KwOrelse) {
+            const auto* call = std::get_if<CallExpr>(&ast_.exprs.get(binary.lhs.index).kind);
+            if (call) {
+                const auto method = build_call(ast_, *call);
+                if (method && method->method == "option") return call_value(*call, span, depth, binary.rhs);
+            }
+            return reject(span, "orelse is supported only for a build option default");
+        }
+        auto lhs = eval(binary.lhs, depth + 1);
+        if (!lhs) return std::nullopt;
+        if (binary.op == TokenKind::AmpAmp || binary.op == TokenKind::PipePipe) {
+            if (auto* condition = std::get_if<bool>(&*lhs)) {
+                if ((binary.op == TokenKind::AmpAmp && !*condition) ||
+                    (binary.op == TokenKind::PipePipe && *condition)) return *condition;
+                auto rhs = eval(binary.rhs, depth + 1);
+                if (rhs && std::holds_alternative<bool>(*rhs)) return rhs;
+            }
+            return reject(span, "logical operators require bool values");
+        }
+        auto rhs = eval(binary.rhs, depth + 1);
+        if (!rhs) return std::nullopt;
+        const auto left = eval_to_option(*lhs);
+        const auto right = eval_to_option(*rhs);
+        if (left && right && left->index() == right->index()) {
+            if (binary.op == TokenKind::EqEq) return *left == *right;
+            if (binary.op == TokenKind::BangEq) return *left != *right;
+            if (binary.op == TokenKind::PlusPlus && std::holds_alternative<std::string>(*left)) {
+                const auto& a = std::get<std::string>(*left);
+                const auto& b = std::get<std::string>(*right);
+                if (a.size() + b.size() > kMaxBuildSource) return reject(span, "build string exceeds size limit");
+                return a + b;
+            }
+        }
+        return reject(span, "unsupported binary build expression");
+    }
+
+    std::optional<Value> option(const BuildCall& method, const std::vector<Value>& args,
+                                ExprId fallback, Span span, size_t depth) {
+        if (method.types.size() != 1 || args.size() != (fallback ? 2 : 3) ||
+            !std::holds_alternative<std::string>(args[0]) || !std::holds_alternative<std::string>(args[1])) {
+            return reject(span, "expected b.option[T](name, description) orelse default");
+        }
+        const auto* type = std::get_if<NamedType>(&ast_.types.get(method.types.front().index).kind);
+        if (!type || type->path.size() != 1 || !type->type_args.empty()) {
+            return reject(span, "unsupported build option type");
+        }
+        const auto fallback_value = fallback ? eval(fallback, depth + 1) : std::optional<Value>(args[2]);
+        if (!fallback_value) return std::nullopt;
+        const auto scalar = eval_to_option(*fallback_value);
+        if (!scalar) return reject(span, "build option default must be a scalar");
+        const auto& name = std::get<std::string>(args[0]);
+        BuildOptionDef definition{name, std::get<std::string>(args[1]), *scalar, *scalar, {}, false};
+        const auto& type_name = type->path.front();
+        if (type_name == "bool" && std::holds_alternative<bool>(*scalar)) {}
+        else if (type_name == "i64" && std::holds_alternative<int64_t>(*scalar)) {}
+        else if (type_name == "String" && std::holds_alternative<std::string>(*scalar)) {}
+        else if (auto tags = enums_.find(type_name);
+                 tags != enums_.end() && std::holds_alternative<EnumOptionValue>(*scalar)) {
+            definition.enum_tags = tags->second;
+        } else {
+            return reject(span, "default does not match build option type `" + type_name + "`");
+        }
+        if (!options_.declare(std::move(definition), err_)) return std::nullopt;
+        if (const auto flag = domain_.flags.find(name); flag != domain_.flags.end() &&
+            !options_.apply_flag(name, flag->second, err_)) return std::nullopt;
+        return option_to_eval(options_.find(name)->current_value);
+    }
+
+    StepId step(std::string name, StepKind kind, std::string output = {}, bool side_effect = false) {
+        BuildStep node;
+        node.name = std::move(name);
+        node.kind = kind;
+        node.side_effect = side_effect;
+        node.output_path = std::move(output);
+        return dag_.add_step(std::move(node));
+    }
+
+    StepId named_step(const std::string& name) {
+        if (const auto it = result_.targets.find(name); it != result_.targets.end()) return it->second;
+        const auto id = step(name, StepKind::Aggregate);
+        result_.targets.emplace(name, id);
+        return id;
+    }
+
+    StepId compile(const std::string& name, const LazyPath& root, StepKind kind,
+                   const std::string& target, std::string optimize) {
+        const std::string prefix = kind == StepKind::CompileTest ? "test" :
+            kind == StepKind::CompileBench ? "bench" : kind == StepKind::CompileLib ? "lib" : "exe";
+        BuildStep node;
+        node.name = "compile:" + prefix + ":" + name;
+        node.kind = kind;
+        node.target = target;
+        node.optimize = std::move(optimize);
+        node.output_path = ".keel-cache/" + prefix + "/" + name +
+                           (kind == StepKind::CompileLib ? ".a" : "");
+        if (first_compile_ == kInvalidStep && (kind == StepKind::CompileExe || kind == StepKind::CompileLib)) {
+            first_compile_ = static_cast<StepId>(dag_.steps().size());
+            result_.entry_source = root.rel_path;
+        }
+        for (const auto& [alias, dep] : manifest_.deps) node.package_dependencies.emplace(alias, dep.package);
+        if (kind == StepKind::CompileTest || kind == StepKind::CompileBench) {
+            for (const auto& [alias, dep] : manifest_.dev_deps) node.package_dependencies.insert_or_assign(alias, dep.package);
+        }
+        const auto id = dag_.add_step(std::move(node));
+        dag_.consume_lazy_path(id, root);
+        return id;
+    }
+
+    void install(StepId artifact, const std::string& output) {
+        const auto& node = dag_.steps()[artifact];
+        const auto source = LazyPath{artifact, node.output_path, true};
+        if ((node.kind == StepKind::CompileExe && !installed_exe_) ||
+            (node.kind == StepKind::CompileLib && !installed_lib_ && !installed_exe_)) {
+            result_.entry_source = node.inputs.front().rel_path;
+            installed_exe_ = node.kind == StepKind::CompileExe;
+            installed_lib_ = node.kind == StepKind::CompileLib;
+        }
+        install_file(source, output);
+    }
+
+    StepId install_file(const LazyPath& from, const std::string& output) {
+        const auto id = step("install:" + output, StepKind::Install, output);
+        dag_.consume_lazy_path(id, from);
+        dag_.depend_on(named_step("install"), id);
+        return id;
+    }
+
+    template <typename T>
+    static const T* arg(const std::vector<Value>& args, size_t index) {
+        return index < args.size() ? std::get_if<T>(&args[index]) : nullptr;
+    }
+
+    std::optional<Value> builder_call(const BuildCall& method, const std::vector<Value>& args,
+                                      ExprId fallback, Span span, size_t depth) {
+        const auto name = method.method;
+        const auto* text = arg<std::string>(args, 0);
+        const auto* id = arg<StepId>(args, 0);
+        if (name == "option") return option(method, args, fallback, span, depth);
+        if (name == "path" && args.size() == 1 && text) {
+            if (auto path = build_path(*text)) return LazyPath{kInvalidStep, *path, false};
+            return reject(span, "expected a relative source path inside the package");
+        }
+        if (name == "standard_target" && args.empty()) return target_;
+        if (name == "standard_optimize" && args.empty()) return EnumOptionValue{"debug"};
+        if (name == "add_exe" || name == "add_lib" || name == "add_test" || name == "add_bench" ||
+            name == "add_doc") {
+            const size_t offset = text ? 1 : 0;
+            const auto* root = arg<LazyPath>(args, offset);
+            const auto* target = arg<TargetTriple>(args, offset + 1);
+            const auto* optimize = arg<EnumOptionValue>(args, offset + 2);
+            if (!root || args.size() > offset + 3 || (args.size() > offset + 1 && !target) ||
+                (args.size() > offset + 2 && !optimize)) return reject(span, "invalid compile step arguments");
+            auto label = text ? build_path(*text) : build_path(root->rel_path);
+            if (!label || label->starts_with('.') || (text && label->find('/') != std::string::npos)) {
+                // Generated roots live below .keel-cache; keep their basename as the synthetic label.
+                if (!text) label = fs::path(root->rel_path).filename().generic_string();
+                else return reject(span, "invalid build artifact name");
+            }
+            if (name == "add_doc") {
+                const auto docs = step("doc:" + *label, StepKind::GenerateDocs, "keel-out/doc/" + *label);
+                dag_.consume_lazy_path(docs, *root);
+                return docs;
+            }
+            const StepKind kind = name == "add_lib" ? StepKind::CompileLib :
+                name == "add_test" ? StepKind::CompileTest :
+                name == "add_bench" ? StepKind::CompileBench : StepKind::CompileExe;
+            return compile(*label, *root, kind, target ? target->str() : target_.str(),
+                           optimize ? optimize->tag : "debug");
+        }
+        if (name == "add_run_artifact" && args.size() == 1 && id &&
+            is_compile(dag_.steps()[*id].kind) && dag_.steps()[*id].kind != StepKind::CompileLib) {
+            const auto command = LazyPath{*id, dag_.steps()[*id].output_path, true};
+            const auto run = step("run:" + dag_.steps()[*id].name, StepKind::Run, {}, true);
+            dag_.consume_lazy_path(run, command);
+            return run;
+        }
+        if (name == "add_write_files" && args.empty()) {
+            return step("write:" + std::to_string(dag_.steps().size()), StepKind::WriteFiles);
+        }
+        if (name == "add_update_source_files" && args.empty()) {
+            return step("update-source:" + std::to_string(dag_.steps().size()), StepKind::UpdateSourceFiles, {}, true);
+        }
+        if (name == "install_artifact" && args.size() == 1 && id && is_compile(dag_.steps()[*id].kind)) {
+            const auto& source = dag_.steps()[*id];
+            install(*id, (source.kind == StepKind::CompileLib ? "keel-out/lib/" : "keel-out/bin/") +
+                         fs::path(source.output_path).filename().generic_string());
+            return Value{};
+        }
+        if (name == "add_install_file" && args.size() == 2) {
+            const auto* input = arg<LazyPath>(args, 0);
+            const auto* path = arg<std::string>(args, 1);
+            if (input && path) {
+                if (auto destination = build_path(*path)) return install_file(*input, "keel-out/" + *destination);
+            }
+        }
+        if (name == "step" && args.size() == 2 && text && arg<std::string>(args, 1) &&
+            (valid_package_name(*text) || *text == "test" || *text == "bench")) {
+            return named_step(*text);
+        }
+        if (name == "default_step" && args.size() == 1 && id) {
+            result_.default_target = *id;
+            return Value{};
+        }
+        if (name == "add_options" && args.empty()) {
+            option_sets_.emplace_back();
+            return OptionsHandle{option_sets_.size() - 1};
+        }
+        if ((name == "dependency" || name == "build_dependency" || name == "dev_dependency") &&
+            args.size() == 1 && text) {
+            const auto& declared = name == "dependency" ? manifest_.deps :
+                name == "build_dependency" ? manifest_.build_deps : manifest_.dev_deps;
+            if (auto it = declared.find(*text); it != declared.end()) return PackageHandle{it->second.package};
+            return reject(span, "undeclared dependency `" + *text + "`");
+        }
+        return reject(span, "invalid arguments to std.build." + std::string(name));
+    }
+
+    std::optional<Value> step_call(StepId id, std::string_view method, const std::vector<Value>& args, Span span) {
+        const auto kind = dag_.steps()[id].kind;
+        if (method == "depend_on" && args.size() == 1 && arg<StepId>(args, 0)) {
+            dag_.depend_on(id, *arg<StepId>(args, 0));
+            return Value{};
+        }
+        if (method == "step" && args.empty()) return id;
+        if (method == "emitted_bin" && args.empty() && is_compile(kind)) {
+            return LazyPath{id, dag_.steps()[id].output_path, true};
+        }
+        const auto* text = arg<std::string>(args, 0);
+        if (method == "add_arg" && kind == StepKind::Run && args.size() == 1 && text) {
+            dag_.add_arg(id, *text);
+            return Value{};
+        }
+        if (method == "add_file_arg" && kind == StepKind::Run && args.size() == 1 && arg<LazyPath>(args, 0)) {
+            const auto& input = *arg<LazyPath>(args, 0);
+            dag_.consume_lazy_path(id, input);
+            dag_.add_arg(id, input.rel_path);
+            return Value{};
+        }
+        if (method == "add_output_file" && kind == StepKind::Run && args.size() == 1 && text) {
+            if (auto relative = build_path(*text)) {
+                (void)dag_.set_cacheable(id);
+                auto generated = dag_.make_generated_output(id, ".keel-cache/gen/" + std::to_string(id) + "/" + *relative);
+                dag_.add_arg(id, generated.rel_path);
+                return generated;
+            }
+        }
+        if (method == "add" && (kind == StepKind::WriteFiles || kind == StepKind::UpdateSourceFiles) &&
+            args.size() == 2 && text && arg<std::string>(args, 1)) {
+            if (auto relative = build_path(*text)) {
+                const auto output = kind == StepKind::WriteFiles
+                    ? ".keel-cache/files/" + std::to_string(id) + "/" + *relative : *relative;
+                auto path = dag_.make_generated_output(id, output);
+                dag_.add_file(id, path, *arg<std::string>(args, 1));
+                return path;
+            }
+        }
+        if (method == "add_generated_module" && is_compile(kind) && args.size() == 2 && text &&
+            arg<LazyPath>(args, 1) && arg<LazyPath>(args, 1)->is_generated) {
+            dag_.add_module(id, *text, *arg<LazyPath>(args, 1));
+            return Value{};
+        }
+        if (method == "add_options" && is_compile(kind) && args.size() == 2 && text && valid_package_name(*text)) {
+            if (const auto* config = arg<OptionsHandle>(args, 1)) {
+                const auto file = step("options:" + *text, StepKind::WriteFiles);
+                auto generated = dag_.make_generated_output(file, ".keel-cache/files/" + std::to_string(file) + "/" + *text + ".keel");
+                auto module = option_sets_[config->index].emit_build_cfg_keel();
+                module.replace(8, 9, *text);
+                dag_.add_file(file, generated, std::move(module));
+                dag_.add_module(id, *text, generated);
+                return Value{};
+            }
+        }
+        if (method == "add_dep" && is_compile(kind) && args.size() == 2 && text && arg<PackageHandle>(args, 1)) {
+            dag_.add_package_dependency(id, *text, arg<PackageHandle>(args, 1)->name);
+            return Value{};
+        }
+        return reject(span, "invalid receiver or arguments for step method `" + std::string(method) + "`");
+    }
+
+    std::optional<Value> call_value(const CallExpr& call, Span span, size_t depth, ExprId fallback = {}) {
+        const auto method = build_call(ast_, call);
+        if (!method) return reject(span, "expected std.build method call");
+        auto receiver = eval(method->base, depth + 1);
+        if (!receiver) return std::nullopt;
+        std::vector<Value> args;
+        for (auto expression : call.args) {
+            auto value = eval(expression, depth + 1);
+            if (!value) return std::nullopt;
+            args.push_back(std::move(*value));
+        }
+        if ((!method->types.empty() || fallback) && method->method != "option") {
+            return reject(span, "only b.option takes a type argument or a fallback");
+        }
+        if (std::holds_alternative<BuilderHandle>(*receiver)) return builder_call(*method, args, fallback, span, depth);
+        if (const auto* id = std::get_if<StepId>(&*receiver)) return step_call(*id, method->method, args, span);
+        if (const auto* config = std::get_if<OptionsHandle>(&*receiver);
+            config && method->method == "add" && args.size() == 2 && arg<std::string>(args, 0)) {
+            const auto& name = *arg<std::string>(args, 0);
+            const auto value = eval_to_option(args[1]);
+            if (!value) return reject(span, "build_cfg values must be scalar");
+            BuildOptionDef def{name, {}, *value, *value, {}, false};
+            if (const auto* tag = std::get_if<EnumOptionValue>(&*value)) {
+                const auto* option_def = options_.find(name);
+                def.enum_tags = option_def && !option_def->enum_tags.empty() ? option_def->enum_tags
+                                                                           : std::vector<std::string>{tag->tag};
+            }
+            if (!option_sets_[config->index].declare(std::move(def), err_)) return std::nullopt;
+            return Value{};
+        }
+        return reject(span, "invalid std.build method receiver");
+    }
+
+public:
+    bool targets() {
+        if (!TargetTriple::parse(domain_.target_triple, target_) ||
+            !TargetTriple::parse(domain_.host_triple.empty() ? domain_.target_triple : domain_.host_triple, host_)) {
+            return fail({}, "invalid build or host target triple");
+        }
+        return true;
+    }
+
+private:
+    const BuildEvalDomain& domain_;
+    const SourceFile& source_;
+    const AstContext& ast_;
+    const Manifest& manifest_;
+    std::string& err_;
+    TargetTriple target_;
+    TargetTriple host_;
+    std::map<std::string, std::vector<std::string>> enums_;
+    std::vector<std::unordered_map<std::string, Binding>> scopes_;
+    std::vector<BuildOptions> option_sets_;
+    StepId first_compile_ = kInvalidStep;
+    bool legacy_ = false;
+    bool installed_exe_ = false;
+    bool installed_lib_ = false;
+};
+
+}  // namespace
+
+bool BuildEvalDomain::evaluate(const std::string& source, const Manifest& mod, StepDag& dag,
+                                BuildOptions& opts, BuildEvalResult& out, std::string& err) const {
+    err.clear();
+    if (source.size() > kMaxBuildSource) {
+        err = "BuildEvalDomain: build.keel exceeds size limit";
+        return false;
+    }
+    const SourceFile file("build.keel", source);
+    DiagEngine diagnostics;
+    const auto tokens = Lexer(file, diagnostics).tokenize();
+    size_t nesting = 0, unary = 0;
+    for (const auto& token : tokens) {
+        if (token.kind == TokenKind::LBrace || token.kind == TokenKind::LBracket || token.kind == TokenKind::LParen) {
+            ++nesting;
+        } else if (nesting && (token.kind == TokenKind::RBrace || token.kind == TokenKind::RBracket ||
+                               token.kind == TokenKind::RParen)) {
+            --nesting;
+        }
+        unary = token.kind == TokenKind::Bang || token.kind == TokenKind::Minus || token.kind == TokenKind::Plus ||
+                token.kind == TokenKind::Tilde || token.kind == TokenKind::Amp || token.kind == TokenKind::Star ||
+                token.kind == TokenKind::KwTry || token.kind == TokenKind::KwComptime ? unary + 1 : 0;
+        if (nesting > kMaxDepth || unary > kMaxDepth) {
+            err = "BuildEvalDomain: build.keel exceeds nesting limit";
             return false;
         }
     }
-
-    // Parse build.keel through keel_frontend to verify syntactic validity
-    SourceFile sf("build.keel", build_keel_src);
-    DiagEngine diag;
-    Lexer lex(sf, diag);
-    auto toks = lex.tokenize();
-    AstContext ast;
-    Parser parser(sf, toks, ast, diag);
-    auto file = parser.parse_file();
-    if (diag.has_errors()) {
+    if (diagnostics.has_errors()) {
         err = "syntax error in build.keel";
         return false;
     }
-    (void)file;
-
-    // Extract standard `b.option` declarations if present
-    if (build_keel_src.find("enable_tls") != std::string::npos) {
-        opts.declare_bool("enable_tls", "Enable TLS support", false);
+    AstContext ast;
+    const auto script = Parser(file, tokens, ast, diagnostics).parse_file();
+    if (diagnostics.has_errors()) {
+        err = "syntax error in build.keel";
+        return false;
     }
-    if (build_keel_src.find("workers") != std::string::npos) {
-        opts.declare_i64("workers", "Worker count", 4);
+    GraphEvaluator evaluator(*this, file, ast, mod, err);
+    if (!evaluator.targets() || !evaluator.run(script)) return false;
+    std::string key = "keel.graph.v1";
+    pack(key, mod.name);
+    pack(key, mod.version);
+    pack(key, format_fingerprint_hex(mod.fingerprint));
+    pack(key, target_triple);
+    pack(key, host_triple);
+    pack(key, source);
+    pack(key, evaluator.options_.emit_build_cfg_keel());
+    for (const auto& node : evaluator.dag_.steps()) {
+        pack(key, node.name);
+        pack(key, std::to_string(node.package_dependencies.size()));
+        for (const auto& [alias, package] : node.package_dependencies) {
+            pack(key, alias);
+            pack(key, package);
+        }
     }
-
-    // Synthesize sealed StepDag for compile -> install
-    StepId compile = dag.add_step(BuildStep{
-        kInvalidStep, "compile:" + mod.name, StepKind::CompileExe, false,
-        ".keel-cache/" + mod.name + ".o", {}, {}});
-    LazyPath obj_lp = dag.make_generated_output(compile, ".keel-cache/" + mod.name + ".o");
-    StepId install = dag.add_step(BuildStep{
-        kInvalidStep, "install:" + mod.name, StepKind::Install, false,
-        "keel-out/bin/" + mod.name, {}, {}});
-    dag.consume_lazy_path(install, obj_lp);
-
-    if (!dag.validate(err)) return false;
-
-    std::string key_material = mod.name + "|" + mod.version + "|" + target_triple + "|" + build_keel_src;
-    out.graph_key.hash = fnv1a_graph_key(key_material);
-    out.default_target = install;
-    out.entry_source = "src/main.keel";
+    const auto digest = blake3_hex(key);
+    (void)std::from_chars(digest.data(), digest.data() + 16, evaluator.result_.graph_key.hash, 16);
+    dag = std::move(evaluator.dag_);
+    opts = std::move(evaluator.options_);
+    out = std::move(evaluator.result_);
     return true;
+}
+
+bool evaluate_build_keel(const std::string& source, const Manifest& mod, const std::string& target,
+                         StepDag& dag, BuildOptions& opts, BuildEvalResult& out, std::string& err) {
+    return BuildEvalDomain{target, {}, {}}.evaluate(source, mod, dag, opts, out, err);
+}
+
+bool synthesize_default_step_dag(const DefaultStepDag& layout, const Manifest& mod, const std::string& target,
+                                 StepDag& dag, BuildEvalResult& out, std::string& err) {
+    BuildOptions options;
+    return evaluate_build_keel(eject_build_keel(mod, layout), mod, target, dag, options, out, err);
 }
 
 }  // namespace keel::build

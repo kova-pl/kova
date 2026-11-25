@@ -58,6 +58,7 @@ struct DefaultStepDag {
     std::string entry_lib;   // e.g. src/lib.keel
     std::string out_prefix = "keel-out";
     std::vector<std::string> test_files;
+    std::vector<std::string> benchmark_files;
 };
 
 // The high word carries the persisted package identity. The low word binds its name.

@@ -534,28 +534,60 @@ DefaultStepDag synthesize_default_dag(const std::string& pkg_dir, const Manifest
     if (fs::is_regular_file(fs::path(pkg_dir) / "src" / "lib.keel")) {
         dag.entry_lib = (fs::path(pkg_dir) / "src" / "lib.keel").string();
     }
-    fs::path tests_dir = fs::path(pkg_dir) / "tests";
-    if (fs::is_directory(tests_dir)) {
-        for (const auto& entry : fs::directory_iterator(tests_dir)) {
-            if (entry.is_regular_file() && entry.path().filename().string().ends_with("_test.keel")) {
-                dag.test_files.push_back(entry.path().string());
+    const auto discover = [&](std::string_view directory, std::string_view suffix, auto& output) {
+        const auto dir = fs::path(pkg_dir) / directory;
+        if (!fs::is_directory(dir)) return;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            const auto filename = entry.path().filename().generic_string();
+            if (entry.is_regular_file() && filename.ends_with(suffix) && valid_relative_path(filename)) {
+                output.push_back(entry.path().string());
             }
         }
-    }
-    std::ranges::sort(dag.test_files);
+        std::ranges::sort(output);
+    };
+    discover("tests", "_test.keel", dag.test_files);
+    discover("benches", "_bench.keel", dag.benchmark_files);
     return dag;
 }
 
 std::string eject_build_keel(const Manifest& mod, const DefaultStepDag& dag) {
+    namespace fs = std::filesystem;
+    auto literal = [](std::string_view value) {
+        std::string escaped = "\"";
+        for (char c : value) {
+            if (c == '"' || c == '\\') escaped += '\\';
+            escaped += c;
+        }
+        return escaped + '"';
+    };
     std::ostringstream ss;
-    ss << "package build\n\nimport std.build\n\npub fn build(mut b: Build) void {\n";
+    ss << "package build\n\nimport std.build.{Build}\n\npub fn build(mut b: Build) -> void {\n"
+       << "    b.step(\"install\", \"Install package artifacts\")\n"
+       << "    let tests = b.step(\"test\", \"Run package tests\")\n"
+       << "    let benches = b.step(\"bench\", \"Run package benchmarks\")\n"
+       << "    let docs = b.step(\"doc\", \"Generate package documentation\")\n";
+    auto action = [&](std::string_view method, const std::string& root, std::string_view target) {
+        ss << "    " << target << ".depend_on(b.add_run_artifact(b.add_" << method
+           << "(b.path(" << literal(root) << "))))\n";
+    };
+    auto source = [&](std::string_view mode, std::string_view root) {
+        ss << "    let " << mode << " = b.add_" << mode << "(name: " << literal(mod.name)
+           << ", root: b.path(" << literal(root) << "))\n"
+           << "    b.install_artifact(" << mode << ")\n";
+        action("test", std::string(root), "tests");
+        action("bench", std::string(root), "benches");
+        ss << "    docs.depend_on(b.add_doc(b.path(" << literal(root) << ")))\n";
+    };
     if (!dag.entry_bin.empty()) {
-        ss << "    let exe = b.add_exe(name: \"" << mod.name << "\", root: b.path(\"src/main.keel\"))\n"
-           << "    b.install_artifact(exe)\n";
+        source("exe", "src/main.keel");
+        ss << "    b.step(\"run\", \"Run the package\").depend_on(b.add_run_artifact(exe))\n";
     }
-    if (!dag.entry_lib.empty()) {
-        ss << "    let lib = b.add_lib(name: \"" << mod.name << "\", root: b.path(\"src/lib.keel\"))\n"
-           << "    b.install_artifact(lib)\n";
+    if (!dag.entry_lib.empty()) source("lib", "src/lib.keel");
+    for (const auto& path : dag.test_files) {
+        action("test", "tests/" + fs::path(path).filename().generic_string(), "tests");
+    }
+    for (const auto& path : dag.benchmark_files) {
+        action("bench", "benches/" + fs::path(path).filename().generic_string(), "benches");
     }
     ss << "}\n";
     return ss.str();

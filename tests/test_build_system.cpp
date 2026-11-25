@@ -2,6 +2,7 @@
 #include "keel/build/options.hpp"
 #include "keel/build/resolver.hpp"
 #include "keel/build/registry.hpp"
+#include "keel/build/step_dag.hpp"
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
 
@@ -359,6 +360,130 @@ void test_registry_and_lockfile() {
     check(!vendor_packages({{updated}}, cache.string(), vendor.string(), err), "preserve existing modified vendor tree");
 }
 
+void test_build_graph() {
+    StepDag dag;
+    const auto make_step = [&](std::string name, StepKind kind) {
+        BuildStep step;
+        step.name = std::move(name);
+        step.kind = kind;
+        return dag.add_step(std::move(step));
+    };
+    const auto generator = make_step("generator", StepKind::WriteFiles);
+    const auto independent = make_step("independent", StepKind::CompileLib);
+    const auto compile = make_step("compile", StepKind::CompileExe);
+    const auto install = make_step("install", StepKind::Install);
+    (void)make_step("unused", StepKind::Run);
+    const auto gen = dag.make_generated_output(generator, ".keel-cache/gen/table.keel");
+    dag.add_file(generator, gen, "package table");
+    dag.add_module(compile, "table", gen);
+    dag.depend_on(install, compile);
+    dag.depend_on(install, independent);
+    std::string err;
+    std::vector<std::vector<StepId>> plan;
+    check(dag.parallel_plan(install, plan, err), err);
+    check(plan == std::vector<std::vector<StepId>>{{generator, independent}, {compile}, {install}},
+          "independent steps share a batch and unreachable steps are pruned");
+    check(dag.prune_and_schedule(install) == std::vector<StepId>{generator, independent, compile, install},
+          "topological linear order");
+    auto bad = dag;
+    bad.depend_on(generator, install);
+    check(!bad.validate(err) && err.find("cycle") != std::string::npos, "implicit LazyPath edges detect cycles");
+    bad = dag;
+    bad.consume_lazy_path(compile, {generator, ".keel-cache/missing", true});
+    check(!bad.validate(err) && err.find("undeclared LazyPath") != std::string::npos, "reject forged output");
+    bad = dag;
+    (void)bad.make_generated_output(independent, "./.keel-cache/gen/table.keel");
+    check(!bad.validate(err) && err.find("conflicting output") != std::string::npos, "canonical output conflicts");
+    bad = dag;
+    (void)bad.make_generated_output(independent, ".keel-cache/gen");
+    check(!bad.validate(err) && err.find("overlapping output") != std::string::npos, "directory output conflicts");
+    bad = dag;
+    BuildStep update;
+    update.name = "update";
+    update.kind = StepKind::UpdateSourceFiles;
+    bad.depend_on(generator, bad.add_step(std::move(update)));
+    check(!bad.validate(err) && err.find("source writer") != std::string::npos, "install cannot transitively write sources");
+    bad = dag;
+    bad.depend_on(compile, kInvalidStep);
+    check(!bad.validate(err) && err.find("invalid dependency") != std::string::npos, "reject dangling dependency");
+
+    Manifest mod;
+    mod.name = "app";
+    ManifestDependency codec;
+    codec.package = "codec";
+    mod.deps.emplace("codec", codec);
+    const std::string script = R"(
+        package build
+        import std.build.{Build}
+        enum Backend { local, remote }
+        pub fn build(mut b: Build) -> void {
+            // std.net is harmless in a comment or a string.
+            let tls = b.option[bool]("tls", "std.net", false)
+            let workers = b.option[i64]("workers", "Threads") orelse 4
+            let label = b.option[String]("label", "Package label", "test")
+            let backend = b.option[Backend]("backend", "Backend") orelse .local
+            let target = b.standard_target()
+            let fmt_tool = b.add_exe(name: "fmt_tool", root: b.path("tools/fmt.keel"), target: b.host)
+            let generate = b.add_run_artifact(fmt_tool)
+            generate.add_file_arg(b.path("schema.txt"))
+            let generated = generate.add_output_file("schema.keel")
+            let srv = b.add_exe(name: "app", root: b.path("src/main.keel"), target: target)
+            srv.add_generated_module("schema", generated)
+            let cfg = b.add_options()
+            cfg.add("workers", workers)
+            cfg.add("backend", backend)
+            srv.add_options("config", cfg)
+            if tls && target.os == .linux {
+                let addons = b.add_write_files()
+                srv.add_generated_module("feature", addons.add("feature.keel", label))
+            }
+            b.install_artifact(srv)
+        }
+    )";
+    BuildOptions options;
+    BuildEvalResult result;
+    BuildEvalDomain domain{"x86_64-linux-gnu", "aarch64-macos-none",
+                           {{"tls", "true"}, {"workers", "8"}, {"backend", "remote"}}};
+    check(domain.evaluate(script, mod, dag, options, result, err), err);
+    check(result.entry_source == "src/main.keel" && result.targets.at("install") == result.default_target &&
+          result.graph_key.to_hex().size() == 16, "selected installed entry and graph identity");
+    check(dag.steps()[0].target == "aarch64-macos-none" && dag.steps()[1].outputs.size() == 1 &&
+          !dag.steps()[1].side_effect, "host code generator is tracked as a cacheable transformation");
+    check(dag.steps()[2].modules.size() == 3 && dag.steps()[2].target == "x86_64-linux-gnu" &&
+          dag.steps()[2].package_dependencies.contains("codec"), "typed options and generated inputs wire edges");
+    check(std::get<int64_t>(options.find("workers")->current_value) == 8, "evaluator applies typed flags");
+    const auto enabled_key = result.graph_key.to_hex();
+    check(evaluate_build_keel(script, mod, "x86_64-linux-gnu", dag, options, result, err), err);
+    check(result.graph_key.to_hex() != enabled_key && dag.steps()[2].modules.size() == 2,
+          "flags change graph and can enable conditional steps");
+    const auto prior_key = result.graph_key.to_hex();
+    for (const auto* unsafe : {
+        "import std.net\npub fn build(mut b: Build) -> void {}",
+        "pub fn build(mut b: Build) -> void { unsafe { b.path(\"ok\") } }",
+        "pub fn build(mut b: Build) -> void { b.path(\"../outside\") }",
+        "pub fn build(mut b: Build) -> void { if false { system(\"echo\") } }",
+        "pub fn build(mut b: Build) -> void { b.add_system_cmd(\"echo\") }",
+        "pub fn build(mut b: Build) -> void { let t = b.option[bool](\"t\", \"x\") orelse \"bad\" }"}) {
+        check(!evaluate_build_keel(unsafe, mod, "x86_64-linux-gnu", dag, options, result, err) &&
+              err.find("BuildEvalDomain") != std::string::npos && result.graph_key.to_hex() == prior_key, unsafe);
+    }
+    check(evaluate_build_keel("pub fn build(mut b: i64) -> void { let enable_tls = false }",
+                             mod, "x86_64-linux-gnu", dag, options, result, err) &&
+          options.find("enable_tls") && result.entry_source == "src/main.keel", "legacy build script fixture");
+
+    TempDir tmp;
+    write_file(tmp.path / "src/main.keel", "");
+    write_file(tmp.path / "src/lib.keel", "");
+    write_file(tmp.path / "tests/smoke_test.keel", "");
+    write_file(tmp.path / "benches/hot_bench.keel", "");
+    const auto layout = synthesize_default_dag(tmp.path.string(), mod);
+    check(synthesize_default_step_dag(layout, mod, "x86_64-linux-gnu", dag, result, err), err);
+    check(result.targets.size() == 5 && result.entry_source == "src/main.keel" &&
+          dag.prune_and_schedule(result.targets.at("test")).size() == 7 &&
+          dag.prune_and_schedule(result.targets.at("bench")).size() == 7 &&
+          dag.prune_and_schedule(result.targets.at("doc")).size() == 3, "default install/run/test/bench/doc graph");
+}
+
 }  // namespace
 
 int main() {
@@ -367,6 +492,7 @@ int main() {
         test_options();
         test_resolution();
         test_registry_and_lockfile();
+        test_build_graph();
         std::cout << "Build system tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
