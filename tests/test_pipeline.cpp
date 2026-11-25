@@ -1433,11 +1433,11 @@ fn main() -> i64 { return square(6) + 6 }
         std::string llvm_ir, error;
         check(backend.emit_llvm_ir(module, llvm_ir, error, {.opt_level = level}), error.c_str());
         if (level == 0) {
-            check(llvm_ir.find("call i64 @square") != std::string::npos &&
+            check(llvm_ir.find("call i64 @keel_fn_square") != std::string::npos &&
                   llvm_ir.find("llvm.smul.with.overflow") != std::string::npos,
                   "O0 preserves the call and checked multiplication");
         } else {
-            check(llvm_ir.find("call i64 @square") == std::string::npos &&
+            check(llvm_ir.find("call i64 @keel_fn_square") == std::string::npos &&
                   llvm_ir.find("ret i64 42") != std::string::npos,
                   "optimized LLVM IR inlines and folds the expression");
         }
