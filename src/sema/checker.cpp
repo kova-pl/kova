@@ -1352,15 +1352,17 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                                 matched_enums[0] + "." + vp->variant + "`)");
                             }
                         } else if (scr_t < res_.types.size()) {
+                            const SemTypeId qualified_tid = vp->enum_name.empty()
+                                                                ? scr_t
+                                                                : res_.symbols.lookup_type(vp->enum_name).value_or(kInvalidType);
                             SemTypeId enum_tid = scr_t;
-                            if (res_.types.is_error_union(scr_t)) {
-                                if (auto found = res_.symbols.lookup_type(vp->enum_name)) enum_tid = *found;
+                            if (res_.types.is_error_union(scr_t) && qualified_tid != kInvalidType) {
+                                enum_tid = qualified_tid;
                             }
                             if (auto* en = std::get_if<EnumTypeSem>(&res_.types.get(enum_tid).kind)) {
                                 for (const auto& v : en->variants) {
                                     if (v.name == vp->variant) {
-                                        if (enum_tid == scr_t && !arm.guard.valid() &&
-                                            (vp->enum_name.empty() || vp->enum_name == en->name)) {
+                                        if (qualified_tid == scr_t && !arm.guard.valid()) {
                                             covered_variants.insert(v.name);
                                         }
                                         if (vp->bindings.size() != v.payload_types.size()) {
