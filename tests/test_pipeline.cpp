@@ -1301,10 +1301,11 @@ void test_sparse_registry_lockfile_and_cap_audit() {
 
     std::vector<keel::build::SparseIndexRecord> recs;
     std::string err;
-    const std::string ndjson =
-        "{\"name\":\"pg_wire\",\"vers\":\"1.4.2\",\"hash\":\"sha256:abc\",\"url\":\"https://pkg.keel.dev/pg.tar.zst\",\"capabilities\":[\".net\"]}\n";
+    const std::string ndjson = "{\"name\":\"pg_wire\",\"vers\":\"1.4.2\",\"hash\":\"blake3-" +
+        keel::build::blake3_hex("sparse registry fixture") +
+        "\",\"url\":\"https://pkg.keel.dev/pg.tar.zst\",\"capabilities\":[\"net\"]}\n";
     check(keel::build::parse_sparse_index_ndjson(ndjson, recs, err) && recs.size() == 1 &&
-          recs[0].capabilities.size() == 1 && recs[0].capabilities[0] == ".net",
+          recs[0].capabilities == std::vector<std::string>{"net"},
           "parse sparse HTTP index NDJSON");
 
     // Canonical directory tree hash & --locked tamper detection
@@ -1315,14 +1316,19 @@ void test_sparse_registry_lockfile_and_cap_audit() {
     { std::ofstream f(tmp / "src/lib.keel"); f << "pub fn hi() -> i64 { return 1 }\n"; }
     { std::ofstream f(tmp / "README.md"); f << "ignored by whitelist\n"; }
     std::string h1 = keel::build::compute_package_tree_hash(tmp.string(), {"src"});
-    check(h1.starts_with("sha256:") && h1.size() == 71, "canonical tree hash is 256-bit");
+    check(h1.starts_with("blake3-") && h1.size() == 71, "canonical tree hash is BLAKE3-256");
 
     keel::build::Lockfile old_lock;
-    old_lock.entries.push_back({"pg_wire", "1.4.2", h1, "https://example/pg.tar.zst", false, {".net"}});
-    old_lock.entries.push_back({"win_only", "0.1.0", "sha256:deadbeef", "https://example/win.tar.zst", true, {}});
+    old_lock.entries.push_back({"pg_wire", "1.4.2", h1, "https://example/pg.tar.zst", false, {"net"}});
+    old_lock.entries.push_back({"win_only", "0.1.0", h1, "https://example/win.tar.zst", true, {}});
     std::string serialized = keel::build::serialize_keel_lock(old_lock);
     keel::build::Lockfile parsed;
-    check(keel::build::parse_keel_lock(serialized, parsed, err) && parsed.entries.size() == 2, "keel.lock round-trip");
+    const auto round_trip = keel::build::parse_keel_lock(serialized, parsed, err) && parsed.entries.size() == 2;
+    check(round_trip, ("keel.lock round-trip: " + err).c_str());
+    if (!round_trip) {
+        fs::remove_all(tmp);
+        return;
+    }
     check(keel::build::verify_locked_entry(parsed.entries[0], true, tmp.string(), {"src"}, err),
           "--locked passes on intact package");
     check(keel::build::verify_locked_entry(parsed.entries[1], false, "/nonexistent", {"src"}, err),
@@ -1337,7 +1343,7 @@ void test_sparse_registry_lockfile_and_cap_audit() {
     // Capability Escalation Gate: new version silently adds .ffi + .unsafe -> blocked!
     keel::build::Lockfile new_lock = old_lock;
     new_lock.entries[0].version = "1.4.3";
-    new_lock.entries[0].capabilities = {".net", ".ffi", ".unsafe"};
+    new_lock.entries[0].capabilities = {"net", "ffi", "unsafe"};
     auto esc = keel::build::audit_capability_escalation(old_lock, new_lock);
     check(esc.size() == 1 && esc[0].package_name == "pg_wire" && esc[0].added_capabilities.size() == 2,
           "Capability Escalation Gate catches added .ffi/.unsafe capabilities");
