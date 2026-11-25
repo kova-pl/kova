@@ -30,6 +30,9 @@ int64_t keel_vthread_join(int64_t manager, int64_t deadline_ns);
 int64_t keel_vthread_spawned(int64_t manager);
 int64_t keel_vthread_completed(int64_t manager);
 int64_t keel_vthread_active(int64_t manager);
+/* Reports the current isolated worker index, or -1 outside isolated workers.
+ * A virtual thread can observe a different index after a blocking call. */
+int64_t keel_vthread_worker_index(void);
 
 int64_t keel_vthread_chan_create(int64_t capacity);
 void keel_vthread_chan_close(int64_t channel);

@@ -788,6 +788,16 @@ void test_keelc_test_runner() {
     check(keel::driver::execute(opts) == 0, "keelc test discovers, compiles, and runs test blocks");
 }
 
+void test_virtual_thread_ffi() {
+    const std::string path = std::string(KEELC_FIXTURE_DIR) + "/fixtures/runtime_vthread/vthread_demo.keel";
+    int status = -1;
+    const auto output = compile_and_run_keel(path, "vthread_demo", status);
+    check(status == 0, "pure Keel virtual-thread demo exits successfully");
+    check(output == "isolated: count=200 checksum=20100 spawned=3 completed=3 active=0 migrated=1\n"
+                    "local: count=200 checksum=20100 spawned=2 completed=2 active=0\n",
+          "pure Keel virtual-thread demo reports both transfers and migration");
+}
+
 
 void test_minver_resolver_and_v1_v2_coexistence() {
     keel::build::MinVerResolver r;
@@ -1612,6 +1622,7 @@ int main() {
     test_m1_m2_closure_e2e();
     test_dyn_trait_vtable_dispatch();
     test_ffi_extern_c_and_unsafe();
+    test_virtual_thread_ffi();
     test_keelc_test_runner();
     test_minver_resolver_and_v1_v2_coexistence();
     test_sparse_registry_lockfile_and_cap_audit();

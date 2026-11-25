@@ -1,0 +1,224 @@
+extern "c" fn keel_vthread_isolated_create(workers: i64, max_tasks: i64) i64
+extern "c" fn keel_vthread_local_create(max_tasks: i64) i64
+extern "c" fn keel_vthread_destroy(manager: i64) void
+extern "c" fn keel_vthread_spawn_dispatch(manager: i64, entry: i64, arg: i64) i64
+extern "c" fn keel_vthread_join(manager: i64, deadline_ns: i64) i64
+extern "c" fn keel_vthread_spawned(manager: i64) i64
+extern "c" fn keel_vthread_completed(manager: i64) i64
+extern "c" fn keel_vthread_active(manager: i64) i64
+extern "c" fn keel_vthread_worker_index() i64
+extern "c" fn keel_vthread_chan_create(capacity: i64) i64
+extern "c" fn keel_vthread_chan_close(channel: i64) void
+extern "c" fn keel_vthread_chan_destroy(channel: i64) void
+extern "c" fn keel_vthread_chan_send(channel: i64, value: i64) i64
+extern "c" fn keel_vthread_chan_recv(channel: i64, slot: i64) i64
+extern "c" fn keel_vthread_chan_try_recv(channel: i64, slot: i64) i64
+extern "c" fn keel_vthread_slot_create() i64
+extern "c" fn keel_vthread_slot_value(slot: i64) i64
+extern "c" fn keel_vthread_slot_destroy(slot: i64) void
+extern "c" fn keel_monotonic_now_ns() u64
+extern "c" fn keel_eprintln(message: String) void
+extern "c" fn exit(status: i32) void
+
+fn require(ok: bool, message: String) void {
+    if !ok {
+        unsafe {
+            keel_eprintln(message)
+            exit(1)
+        }
+    }
+}
+
+fn new_channel(capacity: i64) i64 {
+    let channel: i64 = unsafe { keel_vthread_chan_create(capacity) }
+    require(channel != 0, "could not create channel")
+    return channel
+}
+
+fn new_slot() i64 {
+    let slot: i64 = unsafe { keel_vthread_slot_create() }
+    require(slot != 0, "could not create receive slot")
+    return slot
+}
+
+fn send(channel: i64, value: i64) void {
+    require(unsafe { keel_vthread_chan_send(channel, value) } == 1, "channel send failed")
+}
+
+fn receive(channel: i64, slot: i64) i64 {
+    require(unsafe { keel_vthread_chan_recv(channel, slot) } == 1, "channel receive failed")
+    return unsafe { keel_vthread_slot_value(slot) }
+}
+
+fn expect_report(channel: i64, slot: i64, expected: i64, message: String) void {
+    require(unsafe { keel_vthread_chan_try_recv(channel, slot) } == 1, "missing report value")
+    require(unsafe { keel_vthread_slot_value(slot) } == expected, message)
+}
+
+fn now_ns() i64 {
+    return unsafe { keel_monotonic_now_ns() as i64 }
+}
+
+// Only the migration proof spins. Parking here would release the worker
+// that this gate is deliberately holding in place.
+fn wait_signal(channel: i64, slot: i64) void {
+    let deadline: i64 = now_ns() + 5000000000
+    while unsafe { keel_vthread_chan_try_recv(channel, slot) } == 0 {
+        require(now_ns() < deadline, "migration handshake timed out")
+    }
+}
+
+fn spawn(manager: i64, entry: i64, args: i64) void {
+    require(unsafe { keel_vthread_spawn_dispatch(manager, entry, args) } == 0, "vthread spawn failed")
+}
+
+fn produce(args: i64) void {
+    let slot: i64 = new_slot()
+    let channel: i64 = receive(args, slot)
+    let manager: i64 = receive(args, slot)
+    let guard_args: i64 = receive(args, slot)
+    let release: i64 = receive(args, slot)
+    unsafe { keel_vthread_slot_destroy(slot) }
+
+    let mut value: i64 = 1
+    while value <= 8 {
+        send(channel, value)
+        value = value + 1
+    }
+    if guard_args != 0 {
+        let original: i64 = unsafe { keel_vthread_worker_index() }
+        require(original >= 0, "producer is outside isolated workers")
+        // The consumer holds the other worker until the guard starts.
+        // The guard is queued on this worker and can start only after this
+        // producer parks on the full channel. It holds this worker until
+        // the consumer wakes the producer and the producer resumes elsewhere.
+        spawn(manager, 3, guard_args)
+        send(channel, value)
+        let resumed: i64 = unsafe { keel_vthread_worker_index() }
+        require(resumed >= 0 && resumed != original, "parked producer did not migrate")
+        send(release, 1)
+        value = value + 1
+    }
+    while value <= 200 {
+        send(channel, value)
+        value = value + 1
+    }
+    unsafe { keel_vthread_chan_close(channel) }
+}
+
+fn consume(args: i64) void {
+    let slot: i64 = new_slot()
+    let channel: i64 = receive(args, slot)
+    let report: i64 = receive(args, slot)
+    let guard_entered: i64 = receive(args, slot)
+    if guard_entered != 0 {
+        send(report, 1)
+        wait_signal(guard_entered, slot)
+    }
+
+    let mut count: i64 = 0
+    let mut checksum: i64 = 0
+    let mut status: i64 = unsafe { keel_vthread_chan_recv(channel, slot) }
+    while status == 1 {
+        let value: i64 = unsafe { keel_vthread_slot_value(slot) }
+        count = count + 1
+        require(value == count, "channel transfer lost FIFO order")
+        checksum = checksum + value
+        status = unsafe { keel_vthread_chan_recv(channel, slot) }
+    }
+    require(status == 4, "consumer did not reach a closed and drained channel")
+    send(report, count)
+    send(report, checksum)
+    unsafe { keel_vthread_slot_destroy(slot) }
+}
+
+fn hold_original_worker(args: i64) void {
+    let slot: i64 = new_slot()
+    let entered: i64 = receive(args, slot)
+    let release: i64 = receive(args, slot)
+    send(entered, 1)
+    wait_signal(release, slot)
+    unsafe { keel_vthread_slot_destroy(slot) }
+}
+
+// The runtime links to one top-level dispatcher. Each branch runs as a
+// virtual thread and can park inside the channel ABI.
+fn keel_vthread_entry(entry: i64, args: i64) void {
+    if entry == 1 {
+        produce(args)
+    } else if entry == 2 {
+        consume(args)
+    } else if entry == 3 {
+        hold_original_worker(args)
+    } else {
+        require(false, "unknown virtual-thread entry")
+    }
+}
+
+fn transfer(isolated: bool) void {
+    let mut manager: i64 = 0
+    let mut guard_args: i64 = 0
+    let mut entered: i64 = 0
+    let mut release: i64 = 0
+    let mut tasks: i64 = 2
+    if isolated {
+        manager = unsafe { keel_vthread_isolated_create(2, 3) }
+        guard_args = new_channel(2)
+        entered = new_channel(1)
+        release = new_channel(1)
+        send(guard_args, entered)
+        send(guard_args, release)
+        tasks = 3
+    } else {
+        manager = unsafe { keel_vthread_local_create(2) }
+    }
+    require(manager != 0, "could not create task manager")
+    let data: i64 = new_channel(8)
+    let report: i64 = new_channel(2)
+    let producer_args: i64 = new_channel(4)
+    send(producer_args, data)
+    send(producer_args, manager)
+    send(producer_args, guard_args)
+    send(producer_args, release)
+    let consumer_args: i64 = new_channel(3)
+    send(consumer_args, data)
+    send(consumer_args, report)
+    send(consumer_args, entered)
+    let slot: i64 = new_slot()
+
+    if isolated {
+        spawn(manager, 2, consumer_args)
+        wait_signal(report, slot)
+        spawn(manager, 1, producer_args)
+    } else {
+        // Local admission is FIFO, so the producer fills the buffer and
+        // parks before the consumer can run on the single owner thread.
+        spawn(manager, 1, producer_args)
+        spawn(manager, 2, consumer_args)
+    }
+    require(unsafe { keel_vthread_join(manager, now_ns() + 10000000000) } == 1, "manager join timed out")
+    expect_report(report, slot, 200, "unexpected received count")
+    expect_report(report, slot, 20100, "unexpected checksum")
+    require(unsafe { keel_vthread_spawned(manager) } == tasks, "unexpected number of spawned tasks")
+    require(unsafe { keel_vthread_completed(manager) } == tasks, "unexpected number of completed tasks")
+    require(unsafe { keel_vthread_active(manager) } == 0, "manager still has active tasks")
+    unsafe {
+        keel_vthread_destroy(manager)
+        keel_vthread_slot_destroy(slot)
+        keel_vthread_chan_destroy(consumer_args)
+        keel_vthread_chan_destroy(producer_args)
+        keel_vthread_chan_destroy(report)
+        keel_vthread_chan_destroy(data)
+        keel_vthread_chan_destroy(guard_args)
+        keel_vthread_chan_destroy(entered)
+        keel_vthread_chan_destroy(release)
+    }
+}
+
+fn main() i64 {
+    transfer(true)
+    println("isolated: count=200 checksum=20100 spawned=3 completed=3 active=0 migrated=1")
+    transfer(false)
+    println("local: count=200 checksum=20100 spawned=2 completed=2 active=0")
+    return 0
+}

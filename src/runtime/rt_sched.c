@@ -1,4 +1,5 @@
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_keel_abi.h"
 
 #include <stdlib.h>
 #if !defined(_WIN32)
@@ -61,6 +62,10 @@ struct keel_os_sched { admission_t admission; };
 
 static KEEL_THREAD_LOCAL ws_worker_t* current_worker;
 static KEEL_THREAD_LOCAL keel_os_sched_t* current_os_mgr;
+
+int64_t keel_vthread_worker_index(void) {
+    return current_worker ? (int64_t)current_worker->index : -1;
+}
 
 static bool admission_init(admission_t* admission, size_t max_tasks) {
     admission->max_tasks = max_tasks;
