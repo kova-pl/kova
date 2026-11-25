@@ -404,7 +404,7 @@ void test_build_graph() {
     update.name = "update";
     update.kind = StepKind::UpdateSourceFiles;
     bad.depend_on(generator, bad.add_step(std::move(update)));
-    check(!bad.validate(err) && err.find("source writer") != std::string::npos, "install cannot transitively write sources");
+    check(!bad.validate(err) && err.find("UpdateSourceFiles") != std::string::npos, "install cannot transitively write sources");
     bad = dag;
     bad.depend_on(compile, kInvalidStep);
     check(!bad.validate(err) && err.find("invalid dependency") != std::string::npos, "reject dangling dependency");
@@ -472,6 +472,13 @@ void test_build_graph() {
     check(evaluate_build_keel("pub fn build(mut b: i64) -> void { let enable_tls = false }",
                              mod, "x86_64-linux-gnu", dag, options, result, err) &&
           options.find("enable_tls") && result.entry_source == "src/main.keel", "legacy build script fixture");
+
+    check(evaluate_build_keel(R"(pub fn build(mut b: Build) -> void {
+            b.add_exe("host_tool", b.path("tools/main.keel"), b.host)
+            b.add_exe("client", b.path("src/main.keel"), b.standard_target())
+        })", mod, "wasm32-wasi-none", dag, options, result, err), err);
+    check(dag.steps()[0].target != "wasm32-wasi-none" && dag.steps()[1].target == "wasm32-wasi-none",
+          "legacy evaluator uses the native build host for tools during cross builds");
 
     TempDir tmp;
     write_file(tmp.path / "src/main.keel", "");

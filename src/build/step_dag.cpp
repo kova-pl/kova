@@ -236,7 +236,7 @@ bool StepDag::validate(std::string& err) const {
             }
             if ((step.kind == StepKind::Install || step.kind == StepKind::CompileTest || step.name == "test" ||
                  step.name == "install") && source_writer[id] != kInvalidStep) {
-                err = "step `" + step.name + "` cannot depend on source writer `" +
+                err = "step `" + step.name + "` cannot depend on UpdateSourceFiles source writer `" +
                       steps_[source_writer[id]].name + "`";
                 return false;
             }
@@ -300,6 +300,22 @@ void pack(std::string& key, std::string_view value) {
     key += std::to_string(value.size());
     key += ':';
     key += value;
+}
+
+std::string native_host_triple() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    constexpr std::string_view arch = "aarch64";
+#else
+    constexpr std::string_view arch = "x86_64";
+#endif
+#if defined(__APPLE__)
+    constexpr std::string_view platform = "-macos-none";
+#elif defined(_WIN32)
+    constexpr std::string_view platform = "-windows-msvc";
+#else
+    constexpr std::string_view platform = "-linux-gnu";
+#endif
+    return std::string(arch) + std::string(platform);
 }
 
 bool is_compile(StepKind kind) {
@@ -388,6 +404,7 @@ public:
         }
         if (!entry) return fail({}, "missing build function");
         const auto& param = entry->params.front();
+        if (!param.type) return fail(param.span, "expected Build parameter");
         const auto* type = std::get_if<NamedType>(&ast_.types.get(param.type.index).kind);
         if (!type || !type->type_args.empty()) return fail(param.span, "expected Build parameter");
         legacy_ = type->path == std::vector<std::string>{"i64"};
@@ -908,7 +925,7 @@ private:
 public:
     bool targets() {
         if (!TargetTriple::parse(domain_.target_triple, target_) ||
-            !TargetTriple::parse(domain_.host_triple.empty() ? domain_.target_triple : domain_.host_triple, host_)) {
+            !TargetTriple::parse(domain_.host_triple, host_)) {
             return fail({}, "invalid build or host target triple");
         }
         return true;
@@ -969,14 +986,16 @@ bool BuildEvalDomain::evaluate(const std::string& source, const Manifest& mod, S
         err = "syntax error in build.keel";
         return false;
     }
-    GraphEvaluator evaluator(*this, file, ast, mod, err);
+    auto effective = *this;
+    if (effective.host_triple.empty()) effective.host_triple = native_host_triple();
+    GraphEvaluator evaluator(effective, file, ast, mod, err);
     if (!evaluator.targets() || !evaluator.run(script)) return false;
     std::string key = "keel.graph.v1";
     pack(key, mod.name);
     pack(key, mod.version);
     pack(key, format_fingerprint_hex(mod.fingerprint));
     pack(key, target_triple);
-    pack(key, host_triple);
+    pack(key, effective.host_triple);
     pack(key, source);
     pack(key, evaluator.options_.emit_build_cfg_keel());
     for (const auto& node : evaluator.dag_.steps()) {
