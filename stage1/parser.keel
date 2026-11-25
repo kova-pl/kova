@@ -148,6 +148,10 @@ fn parse_primary(st: CompilerState) -> String {
             return parse_struct_literal(st, pos, ty)
         }
         if var_id < 0 {
+            if retired_arena_builtin(st, pos, name) {
+                set_last_ty(st, -1)
+                return "(void)"
+            }
             let key: i64 = lookup_context_key(st, pos, name)
             if key != 0 {
                 let key_ty: i64 = ivec_get(key, 2)
@@ -570,6 +574,14 @@ fn integer_operation_hint(st: CompilerState, checked: bool) -> i64 {
     return 0
 }
 
+fn retired_arena_builtin(st: CompilerState, pos: i64, name: String) -> bool {
+    if str_eq(name, "arena_create") || str_eq(name, "arena_destroy") || str_eq(name, "arena_used") || str_eq(name, "arena_live") {
+        report_error_at(st, pos, "E0703", "global `" ++ name ++ "` is retired; use `std.mem.ArenaMgr` (`ArenaMgr.create`, `.destroy`, `.used`, or `.live`)")
+        return true
+    }
+    return false
+}
+
 fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> String {
     let binding: i64 = lookup_var(st, name)
     if binding >= 0 {
@@ -580,18 +592,17 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
     if str_eq(name, "sizeof") {
         return parse_sizeof(st, pos, type_args)
     }
-    let template: i64 = lookup_function_template(st, name)
     let operands: i64 = operand_list()
-    if template != 0 {
-        return parse_specialized_call(st, pos, name, template, type_args, -1, operands)
-    }
-    let id: i64 = lookup_fn(st, name)
-    if str_eq(name, "arena_create") || str_eq(name, "arena_destroy") || str_eq(name, "arena_used") || str_eq(name, "arena_live") {
-        report_error_at(st, pos, "E0703", "global `" ++ name ++ "` is retired; use `std.mem.ArenaMgr` (`ArenaMgr.create`, `.destroy`, `.used`, or `.live`)")
+    if retired_arena_builtin(st, pos, name) {
         let _discard: i64 = collect_arguments(st, name, 0, 0, operands, false)
         set_last_ty(st, -1)
         return "(void)"
     }
+    let template: i64 = lookup_function_template(st, name)
+    if template != 0 {
+        return parse_specialized_call(st, pos, name, template, type_args, -1, operands)
+    }
+    let id: i64 = lookup_fn(st, name)
     if type_args != 0 {
         report_error_at(st, pos, "E0202", "incorrect number of type arguments for `" ++ name ++ "`")
     }
@@ -914,7 +925,9 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
     }
     if svec_len(ivec_get(operands, 0)) != 0 {
         let signature: i64 = ivec_get(template, 3)
-        flow_value_use(st, pos, svec_get(ivec_get(operands, 0), 0), ivec_get(ivec_get(operands, 2), 0), parameter_use(ivec_get(signature, 11), 0))
+        if receiver_moves(ivec_get(signature, 11), token_text(st, pos)) {
+            flow_value_use(st, pos, svec_get(ivec_get(operands, 0), 0), ivec_get(ivec_get(operands, 2), 0), 2)
+        }
     }
     if explicit == 0 {
         infer_call_arguments(st, template, type_args, operands, positions)
@@ -1084,8 +1097,8 @@ fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, inst
         params = fn_param_types(st, id)
         ret_ty = fn_ret(st, id)
     }
-    if instance && id >= 0 {
-        flow_value_use(st, pos, receiver, receiver_ty, parameter_use(ivec_get(st.fn_moves, id), 0))
+    if instance && id >= 0 && receiver_moves(ivec_get(st.fn_moves, id), name) {
+        flow_value_use(st, pos, receiver, receiver_ty, 2)
     }
     let args: String = parse_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands)
     set_last_ty(st, ret_ty)
@@ -1107,7 +1120,9 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
     }
     let signature: i64 = ivec_get(member_types(st, trait_ty), index)
     check_call_effects(st, pos, name, effect_mask(trait_method_flags(st, trait_ty, index)))
-    flow_value_use(st, pos, receiver, dyn_ty, parameter_use(ivec_get(signature, 11), 0))
+    if receiver_moves(ivec_get(signature, 11), name) {
+        flow_value_use(st, pos, receiver, dyn_ty, 2)
+    }
     let args: String = parse_arguments(st, pos, name, ivec_get(signature, 0), ivec_get(signature, 11), operands)
     let ret: i64 = ivec_get(signature, 6)
     set_last_ty(st, ret)
@@ -1120,6 +1135,10 @@ fn parse_arguments(st: CompilerState, pos: i64, name: String, params: i64, moves
         check_call_arity(st, pos, name, ivec_len(params), argc)
     }
     return emit_arguments(st, operands)
+}
+
+fn receiver_moves(moves: i64, name: String) -> bool {
+    return ivec_get(moves, 0) != 0 || str_eq(name, "destroy")
 }
 
 fn parameter_use(moves: i64, index: i64) -> i64 {
@@ -1981,12 +2000,17 @@ fn check_discard(st: CompilerState, pos: i64, value: String, ty: i64) {
             report_error_at(st, pos, "E0711", "discarded unobserved Result")
         }
     } else if type_is_unique(st, ty) {
-        report_error_at(st, pos, "E0709", "discarded `@unique` resource")
+        let binding: i64 = operand_binding(st, value, false)
+        if binding >= 0 && !explicit_move(st, pos) {
+            flow_binding_event(st, binding, 6, pos)
+        } else {
+            report_error_at(st, pos, "E0709", "discarded `@unique` resource")
+        }
     }
 }
 
 fn flow_transfer_return(st: CompilerState, pos: i64, value: String, ty: i64) {
-    if aggregate_kind(st, ty) == 5 && !type_is_unique(st, ty) {
+    if aggregate_kind(st, ty) == 5 {
         flow_value_use(st, pos, value, ty, 2)
     } else {
         flow_value_use(st, pos, value, ty, 8)
@@ -3966,7 +3990,8 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
             if !str_eq(param, "_") && lookup_var(st, param) >= 0 {
                 report_error_at(st, pos, "E0200", "duplicate parameter `" ++ param ++ "`")
             }
-            let binding: String = flow_reg_var(st, pos, param_ty, ivec_get(param_mut, i))
+            let moves: bool = ivec_get(ivec_get(declaration_signature, 11), i) != 0
+            let binding: String = flow_reg_parameter(st, pos, param_ty, ivec_get(param_mut, i), moves)
             let type_pos: i64 = ivec_get(ivec_get(declaration_signature, 4), i)
             let type_end: i64 = ivec_get(ivec_get(declaration_signature, 8), i)
             ivec_set(st.var_type_parameters, var_count(st) - 1, bare_type_parameter(st, type_pos, type_end))

@@ -23,7 +23,7 @@ fn move_flow_start(st: CompilerState) {
 
 // Operations are read (1), move (2), initialize (3), move during a
 // live defer borrow (4), run defer (5), exit (6), overwrite (7),
-// copy (8), and observe a Result (9).
+// copy (8), observe a Result (9), and initialize a borrowed parameter (10).
 fn flow_node(graph: i64, op: i64, binding: i64, pos: i64) -> i64 {
     let node: i64 = ivec_new()
     let _op: i64 = ivec_push(node, op)
@@ -193,11 +193,15 @@ fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
     let mut operation: i64 = op
     if op == 1 {
         flow_capture_read(graph, id, binding)
-    } else if op == 2 || op == 3 {
+    } else if op == 2 || op == 3 || op == 10 {
         let tracked: i64 = ivec_get(graph, 2)
         let mut obligation: i64 = 0
-        if op == 3 {
+        if op == 3 || op == 10 {
             obligation = linear_obligation(st, var_type(st, id))
+            if op == 10 {
+                obligation = 3
+                operation = 3
+            }
         }
         if (obligation != 0 || op == 2) && !contains_number(tracked, binding) {
             let _binding: i64 = ivec_push(tracked, binding)
@@ -213,6 +217,16 @@ fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
 fn flow_reg_var(st: CompilerState, pos: i64, ty: i64, is_mut: i64) -> String {
     let name: String = reg_var(st, pos, ty, is_mut)
     flow_binding_event(st, var_count(st) - 1, 3, pos)
+    return name
+}
+
+fn flow_reg_parameter(st: CompilerState, pos: i64, ty: i64, is_mut: i64, moves: bool) -> String {
+    let name: String = reg_var(st, pos, ty, is_mut)
+    let mut op: i64 = 3
+    if !moves && aggregate_kind(st, ty) != 5 && type_is_unique(st, ty) {
+        op = 10
+    }
+    flow_binding_event(st, var_count(st) - 1, op, pos)
     return name
 }
 
@@ -272,7 +286,11 @@ fn flow_value_use(st: CompilerState, pos: i64, value: String, ty: i64, use: i64)
         return
     }
     if use == 2 || linear_obligation(st, ty) != 0 {
-        flow_binding_event(st, operand_binding(st, value, true), use, pos)
+        let mut operation: i64 = use
+        if use == 9 && type_is_unique(st, ty) {
+            operation = 2
+        }
+        flow_binding_event(st, operand_binding(st, value, true), operation, pos)
     }
 }
 
@@ -488,6 +506,8 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
             } else if op == 2 || op == 4 {
                 if op == 4 {
                     report_move_failure(st, analysis, pos, "E0208", "active `defer` reads the moved value")
+                } else if analysis.obligation == 3 {
+                    report_move_failure(st, analysis, pos, "E0713", "cannot move borrowed `@unique` value")
                 }
                 states = 2
             } else if op == 3 {
@@ -499,7 +519,7 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
                     report_move_failure(st, analysis, pos, "E0711", "unobserved Result would be lost")
                 }
             } else if op == 8 && moved == 0 {
-                if analysis.obligation == 1 {
+                if analysis.obligation == 1 || analysis.obligation == 3 {
                     report_move_failure(st, analysis, pos, "E0713", "implicit copy of `@unique` value")
                 } else if analysis.obligation == 2 {
                     report_move_failure(st, analysis, pos, "E0710", "implicit copy of unobserved Result")
