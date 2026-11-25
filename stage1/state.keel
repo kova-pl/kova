@@ -7,7 +7,8 @@ import runtime_abi
 // st[4]=fn_names, st[5]=fn_rets, st[6]=var_names, st[7]=var_types,
 // st[8]=err_count, st[9]=last_expr_ty (-1=error,0=i64,1=String,2=bool,3=void,4=f64),
 // st[10]=tok_files, st[11]=tok_lines, st[12]=tok_cols, st[13]=fn_param_types,
-// st[14]=var_is_mut, st[15]=var_kir_names, st[16]=var_count, st[17]=aggregate declarations
+// st[14]=var_is_mut, st[15]=var_kir_names, st[16]=var_count, st[17]=aggregate declarations,
+// st[18]=current function return type, st[19]=loop depth, st[20]=temporary counter
 
 fn st_new() -> i64 {
     let st: i64 = ivec_new()
@@ -29,6 +30,9 @@ fn st_new() -> i64 {
     let _15: i64 = ivec_push(st, svec_new())
     let _16: i64 = ivec_push(st, 0)
     let _17: i64 = ivec_push(st, ivec_new())
+    let _18: i64 = ivec_push(st, 3)
+    let _19: i64 = ivec_push(st, 0)
+    let _20: i64 = ivec_push(st, 0)
     return st
 }
 
@@ -158,6 +162,9 @@ fn ty_to_kir(st: i64, ty: i64) -> String {
     if ty == 4 {
         return "f64"
     }
+    if aggregate_kind(st, ty) == 3 {
+        return "enum:" ++ aggregate_name(st, ty)
+    }
     if ty >= 5 {
         return "struct:" ++ aggregate_name(st, ty)
     }
@@ -273,7 +280,8 @@ fn reg_var(st: i64, pos: i64, ty: i64, is_mut: i64) -> String {
 }
 
 // Aggregate type IDs start at 5. Each entry holds its name token, kind
-// (1=struct, 2=C struct), member names, and member types in source order.
+// (1=struct, 2=C struct, 3=enum), member names, and member types in
+// source order. For enums, the member types are vectors of payload types.
 fn aggregate_table(st: i64) -> i64 {
     return ivec_get(st, 17)
 }
@@ -310,4 +318,41 @@ fn contains_number(values: i64, value: i64) -> bool {
         i += 1
     }
     return false
+}
+
+// Expressions that need KIR statements collect them before deciding where
+// their value is evaluated. A capture can be nested inside another capture.
+fn begin_capture(st: i64) -> i64 {
+    let previous: i64 = ivec_get(st, 3)
+    ivec_set(st, 3, buf_new())
+    return previous
+}
+
+fn end_capture(st: i64, previous: i64) -> String {
+    let captured: String = buf_as_str(ivec_get(st, 3))
+    ivec_set(st, 3, previous)
+    return captured
+}
+
+fn emit_statements(st: i64, statements: String) {
+    buf_push_str(ivec_get(st, 3), statements)
+}
+
+fn new_temporary(st: i64) -> String {
+    let id: i64 = ivec_get(st, 20)
+    ivec_set(st, 20, id + 1)
+    return "$tmp." ++ i64_text(id)
+}
+
+fn temporary_value(st: i64, ty: i64, value: String) -> String {
+    if ty < 0 {
+        return value
+    }
+    if ty == 3 {
+        emit_line(st, "EXPR " ++ value)
+        return "(void)"
+    }
+    let name: String = new_temporary(st)
+    emit_line(st, "LET " ++ name ++ " " ++ ty_to_kir(st, ty) ++ " " ++ value)
+    return "(var " ++ name ++ ")"
 }
