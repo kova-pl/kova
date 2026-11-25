@@ -1,4 +1,5 @@
 #include "keel/sema/bmeta.hpp"
+#include "keel/sema/query_engine.hpp"
 #include "keel/sema/ffi_syntax.hpp"
 #include "keel/common/target.hpp"
 #include "keel/frontend/lexer.hpp"
@@ -706,6 +707,8 @@ BmetaFnContract parse_signature(const Json& item) {
 
 }  // namespace
 
+std::string content_hash(std::string_view bytes) { return sha256_hex(bytes); }
+
 std::string spell_type(const AstContext& ast, TypeId type) { return source_type(ast, type); }
 
 std::string spell_type(const TypePool& types, SemTypeId type) { return semantic_type(types, type); }
@@ -979,7 +982,7 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
         ",\"methods\":" + array(methods) + ",\"fns\":" + array(functions) +
         ",\"impls\":" + array(impls) + ",\"keys\":" + array(keys) + target_extension + "}";
     out.semantic_fingerprint = fingerprint(body);
-    out.semantic_hash_hex = sha256_hex(body);
+    out.semantic_hash_hex = content_hash(body);
     const auto digest = quote(hex64(out.semantic_fingerprint));
     out.canonical_json = "{\"version\":1,\"fingerprint\":" + digest +
         ",\"semantic_fingerprint\":" + digest + ",\"summary\":" + body + "}\n";
@@ -1000,7 +1003,7 @@ bool BmetaReader::parse(std::string_view json, BmetaSummary& out, std::string& e
             throw std::runtime_error("missing or malformed fingerprint");
         }
         result.semantic_hash_hex = root.at("sha256").text();
-        if (result.semantic_hash_hex.empty()) result.semantic_hash_hex = sha256_hex(summary.source);
+        if (result.semantic_hash_hex.empty()) result.semantic_hash_hex = content_hash(summary.source);
         result.package_name = summary.at("package").text();
         result.canonical_json = json;
         for (const auto* source : {&root, &summary}) {

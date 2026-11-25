@@ -1,8 +1,11 @@
 #include "keel/driver/driver.hpp"
+#include "keel/sema/query_engine.hpp"
 
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -288,6 +291,70 @@ fn check() -> i64 {
             "inspect must locate diagnostics in the imported file: " + errors.out);
 }
 
+void test_query_engine() {
+    using Engine = keel::sema::QueryEngine<std::string>;
+    using keel::sema::content_hash;
+    Engine engine;
+    const auto first = engine.capture(engine.reserve_revision(), {
+        {"lib", content_hash("old ABI")}, {"unrelated", content_hash("first")},
+    });
+    const auto unrelated = engine.capture(engine.reserve_revision(), {
+        {"lib", content_hash("old ABI")}, {"unrelated", content_hash("changed")},
+    });
+    const auto changed = engine.capture(engine.reserve_revision(), {
+        {"lib", content_hash("new ABI")}, {"unrelated", content_hash("changed")},
+        {"optional", content_hash("present")},
+    });
+    const std::array<std::string, 2> dependencies{"lib", "optional"};
+    const auto evaluate = [](const keel::sema::QuerySnapshot& snapshot) {
+        return std::make_shared<const std::string>(snapshot.inputs.at("lib"));
+    };
+    const auto original = engine.query(first, "dependent", dependencies, evaluate);
+    require(original && engine.query(unrelated, "dependent", dependencies, evaluate) == original,
+            "unrelated snapshot changes should reuse the query");
+    const auto updated = engine.query(changed, "dependent", dependencies, evaluate);
+    require(updated && updated != original && *original == content_hash("old ABI") && *updated == content_hash("new ABI"),
+            "changed dependencies must recompute while old results stay immutable");
+    const std::array<std::string, 1> absent_dependency{"optional"};
+    const auto optional = [](const keel::sema::QuerySnapshot& snapshot) {
+        return std::make_shared<const std::string>(snapshot.inputs.contains("optional") ? "present" : "missing");
+    };
+    require(*engine.query(first, "negative", absent_dependency, optional) == "missing" &&
+            *engine.query(changed, "negative", absent_dependency, optional) == "present", "negative dependency was ignored");
+    require(first->id != changed->id && engine.publish(changed, updated) && !engine.publish(first, original) &&
+            engine.latest()->snapshot == changed && engine.latest()->value == updated,
+            "late publication should leave the newer snapshot visible");
+    const auto stats = engine.stats();
+    require(stats.cache_hits == 1 && stats.recomputes == 4, "unexpected dependency-cache counters");
+
+    std::promise<void> entered;
+    auto started = entered.get_future();
+    std::promise<void> release;
+    const auto released = release.get_future().share();
+    std::stop_source cancelled;
+    const auto shared = [&](const keel::sema::QuerySnapshot&) {
+        entered.set_value();
+        released.wait();
+        return std::make_shared<const std::string>("finished");
+    };
+    auto subscriber = std::async(std::launch::async, [&] {
+        return engine.query(changed, "concurrent", dependencies, shared, cancelled.get_token());
+    });
+    const bool started_work = started.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    auto follower = std::async(std::launch::async, [&] {
+        return engine.query(changed, "concurrent", dependencies, shared);
+    });
+    cancelled.request_stop();
+    const bool cancelled_before_completion = subscriber.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    release.set_value();
+    require(started_work && cancelled_before_completion && !subscriber.get(), "cancelled subscriber must return independently");
+    const auto result = follower.get();
+    require(result && *result == "finished" && engine.query(changed, "concurrent", dependencies, shared) == result,
+            "another subscriber should retain and reuse the shared result");
+    require(engine.stats().recomputes == 5 && engine.stats().cache_hits == 3,
+            "overlapping subscribers must share one computation");
+}
+
 }  // namespace
 
 int main() {
@@ -296,6 +363,7 @@ int main() {
         test_ffi_safety(fixtures);
         test_c_interop(fixtures);
         test_semantic_tooling(fixtures);
+        test_query_engine();
         std::cout << "tooling and FFI tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
