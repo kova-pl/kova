@@ -27,13 +27,16 @@ IrExprPtr Lowerer::maybe_coerce_dyn(IrExprPtr expr, sema::SemTypeId target_type)
 
 void Lowerer::emit_cleanups(size_t from_scope_idx, std::vector<IrStmtPtr>& out) {
     for (size_t s = cleanup_scopes_.size(); s > from_scope_idx; --s) {
-        const auto& items = cleanup_scopes_[s - 1];
-        for (auto it = items.rbegin(); it != items.rend(); ++it) {
-            if (auto* d = std::get_if<DeferCleanup>(&*it)) {
-                out.push_back(std::make_unique<IrStmt>(IrStmt{IrExprStmt{lower_expr(d->expr)}}));
-            } else if (auto* c = std::get_if<ContextPopCleanup>(&*it)) {
+        for (size_t i = cleanup_scopes_[s - 1].size(); i > 0; --i) {
+            // Lowering a deferred expression can push more cleanup scopes.
+            const auto item = cleanup_scopes_[s - 1][i - 1];
+            if (auto* d = std::get_if<DeferCleanup>(&item)) {
+                if (d->expr.valid()) {
+                    out.push_back(std::make_unique<IrStmt>(IrStmt{IrExprStmt{lower_expr(d->expr)}}));
+                }
+            } else if (auto* c = std::get_if<ContextPopCleanup>(&item)) {
                 out.push_back(std::make_unique<IrStmt>(IrStmt{IrContextPop{c->type_id}}));
-            } else if (std::holds_alternative<MemPopCleanup>(*it)) {
+            } else if (std::holds_alternative<MemPopCleanup>(item)) {
                 out.push_back(std::make_unique<IrStmt>(IrStmt{IrMemPop{}}));
             }
         }
@@ -179,6 +182,20 @@ std::vector<IrStmtPtr> Lowerer::lower_block_stmts(const BlockExpr& blk, bool is_
 
 void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
     const auto& node = ast_.stmts.get(id.index);
+    const auto is_loop_boundary = [](const std::vector<CleanupItem>& scope) {
+        const auto* marker = scope.empty() ? nullptr : std::get_if<DeferCleanup>(&scope.front());
+        return marker && !marker->expr.valid();
+    };
+    const auto lower_loop_body = [this](ExprId body) {
+        std::vector<IrStmtPtr> stmts;
+        if (auto* blk = std::get_if<BlockExpr>(&ast_.exprs.get(body.index).kind)) {
+            // An invalid defer marks the scope just outside the loop body.
+            cleanup_scopes_.push_back({DeferCleanup{}});
+            stmts = lower_block_stmts(*blk, false);
+            cleanup_scopes_.pop_back();
+        }
+        return stmts;
+    };
     std::visit(
         [&](const auto& s) {
             using T = std::decay_t<decltype(s)>;
@@ -197,7 +214,7 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
             } else if constexpr (std::is_same_v<T, ReturnStmt>) {
                 bool any_cleanup = false;
                 for (const auto& sc : cleanup_scopes_) {
-                    if (!sc.empty()) { any_cleanup = true; break; }
+                    if (!sc.empty() && !is_loop_boundary(sc)) { any_cleanup = true; break; }
                 }
                 if (s.value.valid() && any_cleanup) {
                     auto val = maybe_coerce_dyn(maybe_widen_result(lower_expr(s.value), current_fn_ret_), current_fn_ret_);
@@ -213,10 +230,7 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
                         IrStmt{IrReturn{s.value.valid() ? maybe_widen_result(lower_expr(s.value), current_fn_ret_) : nullptr}}));
                 }
             } else if constexpr (std::is_same_v<T, WhileStmt>) {
-                std::vector<IrStmtPtr> body;
-                if (auto* blk = std::get_if<BlockExpr>(&ast_.exprs.get(s.body.index).kind)) {
-                    body = lower_block_stmts(*blk, false);
-                }
+                auto body = lower_loop_body(s.body);
                 out.push_back(std::make_unique<IrStmt>(IrStmt{IrWhile{lower_expr(s.cond), std::move(body)}}));
             } else if constexpr (std::is_same_v<T, ForStmt>) {
                 IrExprPtr start, end;
@@ -230,13 +244,16 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
                 }
                 if (!start) start = std::make_unique<IrExpr>(IrExpr{sema_.types.i64_type(), IrIntLit{0}});
                 if (!end) end = std::make_unique<IrExpr>(IrExpr{sema_.types.i64_type(), IrIntLit{0}});
-                std::vector<IrStmtPtr> body;
-                if (auto* blk = std::get_if<BlockExpr>(&ast_.exprs.get(s.body.index).kind)) {
-                    body = lower_block_stmts(*blk, false);
-                }
+                auto body = lower_loop_body(s.body);
                 out.push_back(std::make_unique<IrStmt>(
                     IrStmt{IrForRange{s.binding, std::move(start), std::move(end), inclusive, std::move(body)}}));
             } else if constexpr (std::is_same_v<T, BreakStmt>) {
+                for (size_t scope = cleanup_scopes_.size(); scope > 0; --scope) {
+                    if (is_loop_boundary(cleanup_scopes_[scope - 1])) {
+                        emit_cleanups(scope, out);
+                        break;
+                    }
+                }
                 out.push_back(std::make_unique<IrStmt>(IrStmt{IrBreak{}}));
             } else if constexpr (std::is_same_v<T, ContinueStmt>) {
                 out.push_back(std::make_unique<IrStmt>(IrStmt{IrContinue{}}));
