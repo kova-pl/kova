@@ -240,3 +240,180 @@ fn infer_type_atom(st: CompilerState, parameters: i64, args: i64, actual: i64) {
     }
     let _close: bool = consume_kind(st, 93)
 }
+
+
+// Symbolic receiver heads reuse the nominal type graph and keep one
+// distinct variable for each binder. They have no runtime layout.
+fn impl_type_parameters(st: CompilerState, parameters: i64) -> i64 {
+    let variables: i64 = ivec_new()
+    let mut i: i64 = 0
+    while i < ivec_len(parameters) {
+        let pos: i64 = ivec_get(parameters, i)
+        let identity: i64 = ivec_new()
+        let _pos: i64 = ivec_push(identity, pos)
+        let _index: i64 = ivec_push(identity, i)
+        let _variable: i64 = ivec_push(variables, intern_type(st, pos, 14, identity))
+        i += 1
+    }
+    return variables
+}
+
+fn pattern_parts(st: CompilerState, ty: i64) -> i64 {
+    let kind: i64 = aggregate_kind(st, ty)
+    if kind >= 1 && kind <= 3 {
+        return aggregate_arguments(st, ty)
+    }
+    if kind == 4 || kind == 5 || kind == 6 || kind == 9 || kind == 15 {
+        return member_types(st, ty)
+    }
+    return 0
+}
+
+fn is_impl_pattern(st: CompilerState, ty: i64) -> bool {
+    if aggregate_kind(st, ty) == 14 {
+        return true
+    }
+    let parts: i64 = pattern_parts(st, ty)
+    let mut i: i64 = 0
+    while i < ivec_len(parts) {
+        if is_impl_pattern(st, ivec_get(parts, i)) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn pattern_binding(bindings: i64, ty: i64) -> i64 {
+    let mut current: i64 = ty
+    let mut i: i64 = 0
+    while i < ivec_len(bindings) {
+        if ivec_get(bindings, i) == current {
+            current = ivec_get(bindings, i + 1)
+            i = 0
+        } else {
+            i += 2
+        }
+    }
+    return current
+}
+
+fn pattern_occurs(st: CompilerState, bindings: i64, variable: i64, ty: i64) -> bool {
+    let value: i64 = pattern_binding(bindings, ty)
+    if value == variable {
+        return true
+    }
+    let parts: i64 = pattern_parts(st, value)
+    let mut i: i64 = 0
+    while i < ivec_len(parts) {
+        if pattern_occurs(st, bindings, variable, ivec_get(parts, i)) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn bind_impl_pattern(st: CompilerState, bindings: i64, variable: i64, ty: i64) -> bool {
+    if pattern_occurs(st, bindings, variable, ty) {
+        return false
+    }
+    let _variable: i64 = ivec_push(bindings, variable)
+    let _type: i64 = ivec_push(bindings, ty)
+    return true
+}
+
+fn unify_impl_patterns(st: CompilerState, bindings: i64, first: i64, second: i64) -> bool {
+    let left: i64 = pattern_binding(bindings, first)
+    let right: i64 = pattern_binding(bindings, second)
+    if left == right { return true }
+    let left_kind: i64 = aggregate_kind(st, left)
+    let right_kind: i64 = aggregate_kind(st, right)
+    if left_kind == 14 { return bind_impl_pattern(st, bindings, left, right) }
+    if right_kind == 14 { return bind_impl_pattern(st, bindings, right, left) }
+    if left_kind != right_kind { return false }
+    let left_parts: i64 = pattern_parts(st, left)
+    let right_parts: i64 = pattern_parts(st, right)
+    if ivec_len(left_parts) == 0 || ivec_len(left_parts) != ivec_len(right_parts) {
+        return false
+    }
+    if left_kind >= 1 && left_kind <= 3 {
+        let left_pos: i64 = ivec_get(aggregate_entry(st, left), 0)
+        let right_pos: i64 = ivec_get(aggregate_entry(st, right), 0)
+        if left_pos != right_pos {
+            return false
+        }
+    }
+    let mut i: i64 = 0
+    while i < ivec_len(left_parts) {
+        if !unify_impl_patterns(st, bindings, ivec_get(left_parts, i), ivec_get(right_parts, i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+
+fn metadata_type_name(st: CompilerState, name: String) -> i64 {
+    let mut index: i64 = find_member_name(st.metadata_type_names, name)
+    if index < 0 {
+        index = svec_push(st.metadata_type_names, name)
+    }
+    let identity: i64 = ivec_new()
+    let _name: i64 = ivec_push(identity, index)
+    return intern_type(st, 0, 16, identity)
+}
+
+fn metadata_pattern(st: CompilerState, name: String, side: i64, depth: i64) -> i64 {
+    if depth == 128 {
+        return metadata_type_name(st, name)
+    }
+    if str_starts_with(name, "$") {
+        let variable: i64 = ivec_new()
+        let _side: i64 = ivec_push(variable, side)
+        let _id: i64 = ivec_push(variable, metadata_type_name(st, name))
+        return intern_type(st, 0, 14, variable)
+    }
+    if str_starts_with(name, "ref ") {
+        let parts: i64 = ivec_new()
+        let _name: i64 = ivec_push(parts, metadata_type_name(st, "ref"))
+        let _payload: i64 = ivec_push(parts, metadata_pattern(st, str_slice(name, 4, str_len(name)), side, depth + 1))
+        return intern_type(st, 0, 15, parts)
+    }
+    let mut open: i64 = 0
+    while open < str_len(name) && str_at(name, open) != 91 {
+        open += 1
+    }
+    let end: i64 = str_len(name) - 1
+    if open >= end || str_at(name, end) != 93 {
+        return metadata_type_name(st, name)
+    }
+    let parts: i64 = ivec_new()
+    let _name: i64 = ivec_push(parts, metadata_type_name(st, str_slice(name, 0, open)))
+    let mut nesting: i64 = 0
+    let mut part: i64 = open + 1
+    let mut i: i64 = part
+    while i <= end {
+        let byte: i64 = str_at(name, i)
+        if i == end || (byte == 44 && nesting == 0) {
+            let _part: i64 = ivec_push(parts, metadata_pattern(st, str_slice(name, part, i), side, depth + 1))
+            part = i + 1
+        } else if byte == 91 || byte == 40 {
+            nesting += 1
+        } else if byte == 93 || byte == 41 {
+            nesting -= 1
+        }
+        i += 1
+    }
+    return intern_type(st, 0, 15, parts)
+}
+
+fn metadata_patterns_overlap(st: CompilerState, left: String, right: String) -> bool {
+    if str_eq(left, right) {
+        return true
+    }
+    let first: i64 = metadata_pattern(st, left, -1, 0)
+    let second: i64 = metadata_pattern(st, right, -2, 0)
+    return unify_impl_patterns(st, ivec_new(), first, second)
+}
