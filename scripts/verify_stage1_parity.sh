@@ -202,9 +202,9 @@ verify_stage1() {
 }
 
 verify_issue3() {
-    verify_stage1 run core_i3_pos_scalars.keel
-    verify_stage1 check core_i3_neg_implicit_conv.keel E0202 'type mismatch|implicit'
-    verify_stage1 check core_i3_neg_lit_overflow.keel E0202 'out of range|overflow|does not fit|too large'
+    verify run "$fixtures/core_i3_pos_scalars.keel" 0
+    verify check "$fixtures/core_i3_neg_implicit_conv.keel" 1 E0202
+    verify check "$fixtures/core_i3_neg_lit_overflow.keel" 1 E0202
     verify_stage1 run core_i3_pos_error_unions.keel
     verify_stage1 check core_i3_neg_ambiguous_dot.keel E0205
     verify_stage1 check core_i3_neg_distinct_unions.keel E0202

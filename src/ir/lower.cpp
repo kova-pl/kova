@@ -1,5 +1,7 @@
 #include "keel/ir/lower.hpp"
+#include "keel/frontend/literals.hpp"
 
+#include <bit>
 #include <cstdlib>
 
 namespace keel::ir {
@@ -302,9 +304,8 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
         [&](const auto& e) -> IrExprPtr {
             using T = std::decay_t<decltype(e)>;
             if constexpr (std::is_same_v<T, IntExpr>) {
-                std::string clean;
-                for (char c : e.text) if (c != '_') clean += c;
-                return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{std::strtoll(clean.c_str(), nullptr, 0)}});
+                const auto magnitude = parse_integer_magnitude(e.text).magnitude;
+                return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{std::bit_cast<int64_t>(magnitude)}});
             } else if constexpr (std::is_same_v<T, FloatExpr>) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrFloatLit{std::strtod(e.text.c_str(), nullptr)}});
             } else if constexpr (std::is_same_v<T, StringExpr>) {
@@ -329,6 +330,8 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     unquoted = e.text;
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, IrStringLit{std::move(unquoted)}});
+            } else if constexpr (std::is_same_v<T, CharExpr>) {
+                return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{decode_character_literal(e.text).value()}});
             } else if constexpr (std::is_same_v<T, BoolExpr>) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrBoolLit{e.value}});
             } else if constexpr (std::is_same_v<T, VoidExpr>) {
@@ -351,6 +354,12 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
                 if (e.op == TokenKind::KwMove) {
                     return lower_expr(e.operand);
+                }
+                if (e.op == TokenKind::Minus) {
+                    if (const auto* literal = std::get_if<IntExpr>(&ast_.exprs.get(e.operand.index).kind)) {
+                        const auto bits = uint64_t{0} - parse_integer_magnitude(literal->text).magnitude;
+                        return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{std::bit_cast<int64_t>(bits)}});
+                    }
                 }
                 if (e.op == TokenKind::KwTry) {
                     return std::make_unique<IrExpr>(

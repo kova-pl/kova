@@ -1,4 +1,5 @@
 #include "keel/sema/checker.hpp"
+#include "keel/frontend/literals.hpp"
 #include "ownership.hpp"
 #include "impl_pattern.hpp"
 
@@ -1277,20 +1278,33 @@ void Checker::check_stmt(StmtId id) {
 SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
     if (!id.valid()) return res_.types.void_type();
     const auto& node = ast_.exprs.get(id.index);
+    const auto check_integer = [&](const IntExpr& literal, Span span, bool negative) {
+        const auto type = res_.types.is_int(expected) ? expected : res_.types.i64_type();
+        const auto literal_value = parse_integer_magnitude(literal.text);
+        const auto width = std::min(64u, res_.types.int_bit_width(type));
+        const bool signed_int = res_.types.is_signed_int(type);
+        const auto limit = signed_int ? (uint64_t{1} << (width - 1)) - !negative
+                                      : UINT64_MAX >> (64 - width);
+        if (literal_value.error == std::errc::invalid_argument) {
+            diag_.error("E0001", span, "invalid digit in integer literal");
+        } else if (literal_value.error != std::errc{} || (negative && !signed_int) || literal_value.magnitude > limit) {
+            diag_.error("E0202", span, "integer literal is out of range for " + res_.types.to_string(type));
+        }
+        return type;
+    };
 
     SemTypeId out = std::visit(
         [&](const auto& e) -> SemTypeId {
             using T = std::decay_t<decltype(e)>;
             if constexpr (std::is_same_v<T, IntExpr>) {
-                if (expected != kInvalidType && res_.types.is_int(expected)) return expected;
-                return res_.types.i64_type();
+                return check_integer(e, node.span, false);
             } else if constexpr (std::is_same_v<T, FloatExpr>) {
                 if (expected != kInvalidType && res_.types.is_float(expected)) return expected;
                 return res_.types.f64_type();
             } else if constexpr (std::is_same_v<T, StringExpr>) {
                 return res_.types.string_type();
             } else if constexpr (std::is_same_v<T, CharExpr>) {
-                return res_.types.i64_type();
+                return res_.types.char_type();
             } else if constexpr (std::is_same_v<T, BoolExpr>) {
                 return res_.types.bool_type();
             } else if constexpr (std::is_same_v<T, VoidExpr>) {
@@ -1363,6 +1377,14 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 return res_.types.make_heap_ref(inner);
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
                 if (e.op == TokenKind::KwMove) return check_expr(e.operand, expected);
+                if (e.op == TokenKind::Minus) {
+                    const auto& operand = ast_.exprs.get(e.operand.index);
+                    if (const auto* literal = std::get_if<IntExpr>(&operand.kind)) {
+                        const auto type = check_integer(*literal, operand.span, true);
+                        record_expr_type(e.operand, type);
+                        return type;
+                    }
+                }
                 if (e.op == TokenKind::KwTry) {
                     if (in_defer_) {
                         diag_.error("E0216", node.span,
