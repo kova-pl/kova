@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue41] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue41|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue41)
+        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue41|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -382,6 +382,14 @@ verify_runtime() {
     verify run external/context.keel 0
 }
 
+verify_stdlib_batteries() {
+    local demo fixture
+    for demo in std_ergonomics_demo std_core_backend_demo std_services_demo; do
+        fixture="$root_dir/tests/fixtures/$demo"
+        verify run "$fixture.keel" 0 '' "$fixture.stdout"
+    done
+}
+
 verify_core() {
     verify_issue3
     verify_issue4
@@ -392,6 +400,7 @@ verify_core() {
     verify_issue38
     verify_issue41
     verify_runtime
+    verify_stdlib_batteries
 }
 
 report_summary() {
@@ -408,6 +417,7 @@ case "$gate" in
     issue37) verify_issue37 ;;
     issue38) verify_issue38 ;;
     issue41) verify_issue41 ;;
+    stdlib-batteries) verify_stdlib_batteries ;;
     stage1-core) verify_core ;;
 esac
 if [[ $gate != step12 && $gate != all ]]; then
