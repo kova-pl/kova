@@ -63,7 +63,17 @@ $compilerSource = 'stage1/keelc_s1.keel'
 
 Push-Location -LiteralPath $rootDir
 try {
-    Invoke-CheckedNative 'python' @('scripts/gen_backend_rsp.py', $BuildDir)
+    # CMake's Windows Ninja link line contains backslashes, which POSIX shlex treats as escapes.
+    $generateResponseFile = @'
+import runpy
+import shlex
+import sys
+
+split = shlex.split
+shlex.split = lambda line: split(line.replace('\\', '/'))
+runpy.run_path(sys.argv.pop(1), run_name='__main__')
+'@
+    Invoke-CheckedNative 'python' @('-c', $generateResponseFile, 'scripts/gen_backend_rsp.py', $BuildDir)
     $linkArgs = @(foreach ($entry in (Get-Content -LiteralPath (Join-Path $BuildDir 'keel_backend_libs.rsp'))) {
         if ($entry.Length -gt 0) {
             "--link-lib=$entry"
