@@ -30,6 +30,8 @@ enum class TokenKind : uint16_t {
     KwTrait,
     KwImpl,
     KwFn,
+    KwGen,
+    KwYield,
     KwType,
     KwComptime,
     KwLet,

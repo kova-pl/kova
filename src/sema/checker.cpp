@@ -384,7 +384,7 @@ std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTyp
         sym.param_types.push_back(pt);
         inst.param_types.push_back(pt);
     }
-    sym.ret_type = decl->ret_type.valid() ? resolve_type(decl->ret_type) : res_.types.void_type();
+    sym.ret_type = resolve_fn_return(*decl, mangled, span);
     inst.ret_type = sym.ret_type;
 
     res_.symbols.define_fn(std::move(sym));
@@ -464,6 +464,66 @@ std::string Checker::instantiate_generic_impl_method(SemTypeId self_type, const 
     return {};
 }
 
+SemTypeId Checker::resolve_fn_return(const FnDecl& fn, const std::string& name, Span span) {
+    if (!fn.is_generator) return resolve_type(fn.ret_type);
+    TypeId item;
+    TypeId error;
+    if (fn.ret_type.valid()) {
+        const auto& kind = ast_.types.get(fn.ret_type.index).kind;
+        if (const auto* yielded = std::get_if<YieldType>(&kind)) {
+            item = yielded->element;
+        } else if (const auto* result = std::get_if<NamedType>(&kind);
+                   result && result->path == std::vector<std::string>{"Result"} && result->type_args.size() == 2) {
+            if (const auto* yielded = std::get_if<YieldType>(&ast_.types.get(result->type_args[0].index).kind)) {
+                item = yielded->element;
+                error = result->type_args[1];
+            }
+        }
+    }
+    auto& signature = res_.generators[name];
+    if (item.valid()) signature.item = resolve_type(item);
+    if (!item.valid() || res_.types.is_error(signature.item) || signature.item == res_.types.void_type() ||
+        fn.is_extern || fn.is_comptime || !fn.body.valid() || name == "main") {
+        diag_.error("E0861", span, "generator requires a concrete body and return type -> yield T or -> Result[yield T, E]");
+        signature.item = res_.types.error_type();
+    }
+    if (!error.valid()) return res_.types.void_type();
+    signature.error = resolve_type(error);
+    return res_.types.make_result(res_.types.void_type(), signature.error);
+}
+
+void Checker::check_generator_use(ExprId id, const CallExpr& call, const std::string& name, Span span) {
+    if (!res_.generators.contains(name)) return;
+    const auto owner = current_mono_fn_.empty() ? current_fn_name_ : current_mono_fn_;
+    if (auto current = res_.generators.find(owner); current != res_.generators.end())
+        current->second.dependencies.emplace_back(name, span);
+    if (id != generator_consumer_) {
+        diag_.error("E0863", span, "a stack-bound generator must be consumed directly by a for loop");
+    }
+    for (const auto arg : call.args) {
+        if (res_.types.contains_view(res_.type_of(arg, current_mono_fn_)) || local_ref_scopes_[arg.index])
+            diag_.error("E0863", ast_.exprs.get(arg.index).span, "generator cannot capture a scoped borrow");
+    }
+}
+
+void Checker::check_generator_frames() {
+    // Topological traversal identifies recursive by-value frames, including
+    // cycles through distinct functions.
+    std::unordered_map<std::string, bool> visiting;
+    const auto visit = [&](auto&& visit, const std::string& name) -> void {
+        if (visiting.contains(name)) return;
+        visiting[name] = true;
+        for (const auto& [dependency, span] : res_.generators.at(name).dependencies) {
+            if (auto found = visiting.find(dependency); found != visiting.end() && found->second)
+                diag_.error("E0866", span, "recursive by-value generator frame");
+            else
+                visit(visit, dependency);
+        }
+        visiting[name] = false;
+    };
+    for (const auto& [name, signature] : res_.generators) visit(visit, name);
+}
+
 SemTypeId Checker::resolve_type(TypeId id) {
     if (!id.valid()) return res_.types.void_type();
     const auto& node = ast_.types.get(id.index);
@@ -472,6 +532,9 @@ SemTypeId Checker::resolve_type(TypeId id) {
             using T = std::decay_t<decltype(v)>;
             if constexpr (std::is_same_v<T, VoidType>) {
                 return res_.types.void_type();
+            } else if constexpr (std::is_same_v<T, YieldType>) {
+                diag_.error("E0861", node.span, "yield type is only permitted in a generator return signature");
+                return res_.types.error_type();
             } else if constexpr (std::is_same_v<T, ErrorType>) {
                 return res_.types.error_type();
             } else if constexpr (std::is_same_v<T, NamedType>) {
@@ -1111,7 +1174,7 @@ void Checker::collect_decls(const FileAst& file) {
                 sym.param_mut.push_back(p.is_mut);
                 sym.param_types.push_back(resolve_type(p.type));
             }
-            sym.ret_type = fn->ret_type.valid() ? resolve_type(fn->ret_type) : res_.types.void_type();
+            sym.ret_type = resolve_fn_return(*fn, fn->name, d.span);
             res_.symbols.define_fn(std::move(sym));
         }
     }
@@ -1282,6 +1345,7 @@ SemaResult Checker::check(const FileAst& file) {
             check_ownership(ast_, diag_, res_, *fn, fn->name);
         }
     }
+    check_generator_frames();
     return std::move(res_);
 }
 
@@ -1291,6 +1355,10 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     auto saved = std::tuple{current_fn_ret_, current_effects_, in_defer_, in_unsafe_, domain_entry_,
         ambient_manager_scope_, std::move(local_ref_scopes_), std::move(current_fn_name_),
         std::move(current_mono_fn_), std::move(current_pkg_)};
+    const auto generator = res_.generators.find(lookup_name);
+    const auto saved_yield = std::exchange(current_yield_type_,
+        generator == res_.generators.end() ? kInvalidType : generator->second.item);
+    const auto saved_consumer = std::exchange(generator_consumer_, {});
     const auto saved_cleanups = std::exchange(pending_cleanups_, 0);
     const auto saved_guard = std::exchange(in_match_guard_, false);
     const auto saved_template = std::exchange(in_template_, false);
@@ -1335,6 +1403,8 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
                         res_.types.to_string(body_t) + "`");
     }
     res_.symbols.pop_scope();
+    current_yield_type_ = saved_yield;
+    generator_consumer_ = saved_consumer;
     pending_cleanups_ = saved_cleanups;
     in_match_guard_ = saved_guard;
     in_template_ = saved_template;
@@ -1444,7 +1514,28 @@ void Checker::check_stmt(StmtId id) {
                                 "cannot assign `" + res_.types.to_string(rhs_t) + "` to `" +
                                     res_.types.to_string(lhs_t) + "`");
                 }
+            } else if constexpr (std::is_same_v<T, YieldStmt>) {
+                const auto value = check_expr(s.value, current_yield_type_);
+                if (current_yield_type_ == kInvalidType) {
+                    diag_.error("E0860", node.span, "yield requires an enclosing gen fn");
+                } else if (in_defer_) {
+                    diag_.error("E0864", node.span, "a defer cannot suspend a generator");
+                } else if (!res_.types.compatible(current_yield_type_, value)) {
+                    diag_.error("E0862", node.span, "yield value does not match the generator item type");
+                } else if (res_.types.contains_view(value) || local_ref_scopes_[s.value.index]) {
+                    diag_.error("E0863", node.span, "a generator cannot yield a borrow from its frame");
+                } else if (res_.symbols.has_suspended_borrow(res_.types)) {
+                    diag_.error("E0864", node.span, "a scoped borrow is held across yield");
+                }
             } else if constexpr (std::is_same_v<T, ReturnStmt>) {
+                if (current_yield_type_ != kInvalidType) {
+                    if (!s.value.valid()) return;
+                    if (current_fn_ret_ == res_.types.void_type()) {
+                        (void)check_expr(s.value);
+                        diag_.error("E0861", node.span, "an infallible generator return cannot carry a value");
+                        return;
+                    }
+                }
                 SemTypeId val_t = s.value.valid() ? check_expr(s.value, current_fn_ret_)
                                                   : res_.types.void_type();
                 if (const auto* annotation = find_annotation(node.annotations, "must_tail")) {
@@ -1479,10 +1570,30 @@ void Checker::check_stmt(StmtId id) {
                 }
                 (void)check_expr(s.body);
             } else if constexpr (std::is_same_v<T, ForStmt>) {
-                (void)check_expr(s.iter);
+                auto operand = s.iter;
+                const auto* prefix = std::get_if<UnaryExpr>(&ast_.exprs.get(operand.index).kind);
+                const bool trying = prefix && prefix->op == TokenKind::KwTry;
+                if (trying) operand = prefix->operand;
+                const auto saved = std::exchange(generator_consumer_, operand);
+                (void)check_expr(operand);
+                generator_consumer_ = saved;
+                const auto name = res_.call_target(operand, current_mono_fn_);
+                auto element = res_.types.i64_type();
+                if (const auto generator = res_.generators.find(name); generator != res_.generators.end()) {
+                    element = generator->second.item;
+                    const auto error = generator->second.error;
+                    const auto* output = res_.types.is_result(current_fn_ret_) ?
+                        std::get_if<ResultTypeSem>(&res_.types.get(current_fn_ret_).kind) : nullptr;
+                    if (error != kInvalidType && (!trying || !output || !res_.types.compatible(output->err, error))) {
+                        diag_.error("E0865", node.span, "fallible generator requires for ... in try and a compatible Result return type");
+                    }
+                    res_.generator_bindings[current_mono_fn_.empty() ? current_fn_name_ : current_mono_fn_][id.index] = element;
+                } else if (trying) {
+                    diag_.error("E0202", node.span, "for ... in try requires a generator call");
+                }
                 res_.symbols.push_scope();
                 if (s.binding != "_") {
-                    res_.symbols.define_var(VarSymbol{s.binding, res_.types.i64_type(), false, node.span});
+                    res_.symbols.define_var(VarSymbol{s.binding, element, false, node.span});
                 }
                 (void)check_expr(s.body);
                 res_.symbols.pop_scope();
@@ -1634,6 +1745,10 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     }
                     if (auto key = lookup_key(name, node.span)) return *key;
                     if (const auto* fn = res_.symbols.lookup_fn(name)) {
+                        if (res_.generators.contains(name)) {
+                            diag_.error("E0863", node.span, "a stack-bound generator is not a function value");
+                            return res_.types.error_type();
+                        }
                         if (!fn->is_pub && !fn->defining_pkg.empty() && fn->defining_pkg != current_pkg_) {
                             diag_.error("E0211", node.span, "cannot reference private function `" + name + "`");
                         }
@@ -2004,6 +2119,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             if (sym) {
                                 check_call_effects(sym->effects, name, node.span);
                                 check_call_args(e, sym->param_types, 0, name, node.span);
+                                check_generator_use(id, e, mangled, node.span);
                             }
                             return sym ? sym->ret_type : res_.types.void_type();
                         }
@@ -2024,6 +2140,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             }
                             check_call_args(e, fn->param_types, 0, name, node.span);
                             record_call_target(id, name);
+                            check_generator_use(id, e, name, node.span);
                             return fn->ret_type;
                         }
                         diag_.error("E0201", node.span, "undefined function `" + name + "`");

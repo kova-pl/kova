@@ -9,6 +9,7 @@
 
 #include <llvm/ADT/APFloat.h>
 #include <llvm/IR/DIBuilder.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
@@ -26,6 +27,7 @@
 #include <llvm/Target/TargetOptions.h>
 #include <llvm/TargetParser/Host.h>
 #include <llvm/TargetParser/Triple.h>
+#include <llvm/Transforms/Utils/Local.h>
 #include <lld/Common/Driver.h>
 
 #include <bit>
@@ -122,6 +124,9 @@ public:
         declare_types();
         declare_functions();
         emit_vtables();
+        for (const auto& fn : mod_.functions) {
+            if (fn.generator) emit_generator(fn.name);
+        }
 
         bool has_main = false;
         sema::SemTypeId main_ret = tp_.void_type();
@@ -130,7 +135,7 @@ public:
                 has_main = true;
                 main_ret = fn.ret_type;
             }
-            if (!fn.is_extern) emit_function(fn);
+            if (!fn.is_extern && !fn.generator) emit_function(fn);
         }
 
         if (has_main) {
@@ -163,8 +168,32 @@ private:
     ir::ContextDevirtSummary devirt_;
     std::unordered_map<std::string, std::vector<llvm::Function*>> vtable_thunks_;
 
-    std::vector<std::unordered_map<std::string, std::pair<llvm::AllocaInst*, sema::SemTypeId>>> scopes_;
+    std::vector<std::unordered_map<std::string, std::pair<llvm::Value*, sema::SemTypeId>>> scopes_;
     std::vector<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>> loop_stack_;
+
+    struct GeneratorFunctions {
+        const ir::IrFunction* body;
+        llvm::Function* init;
+        llvm::Function* resume;
+        llvm::Function* drop;
+        uint64_t size = 0;
+        llvm::Align alignment{1};
+    };
+    struct ContextBinding {
+        std::optional<uint64_t> key;
+        llvm::Value* slot;
+    };
+    struct GeneratorEmission {
+        GeneratorFunctions& functions;
+        llvm::Value* frame;
+        llvm::SwitchInst* resumes;
+        llvm::SwitchInst* drops;
+        uint64_t next_state = 1;
+        std::vector<ContextBinding> context{};
+    };
+    std::unordered_map<std::string, GeneratorFunctions> generators_;
+    std::unordered_map<std::string, std::pair<llvm::Function*, llvm::Value*>> generator_frames_;
+    GeneratorEmission* generator_ = nullptr;
 
     llvm::Function* cur_llvm_fn_ = nullptr;
     sema::SemTypeId cur_fn_ret_ = sema::kInvalidType;
@@ -180,15 +209,29 @@ private:
     void push_scope() { scopes_.emplace_back(); }
     void pop_scope() { if (!scopes_.empty()) scopes_.pop_back(); }
 
-    llvm::AllocaInst* create_entry_alloca(llvm::Type* ty, const std::string& name) {
+    llvm::Value* create_entry_alloca(llvm::Type* ty, const std::string& name, llvm::Align minimum = llvm::Align(1)) {
+        if (generator_) {
+            auto& functions = generator_->functions;
+            const auto& layout = llvm_mod_->getDataLayout();
+            auto alignment = std::max(minimum, layout.getABITypeAlign(ty));
+            if (auto explicit_align = explicit_alignment_.find(ty); explicit_align != explicit_alignment_.end())
+                alignment = std::max(alignment, llvm::Align(explicit_align->second));
+            functions.alignment = std::max(functions.alignment, alignment);
+            const auto offset = llvm::alignTo(functions.size, alignment);
+            functions.size = offset + layout.getTypeAllocSize(ty).getFixedValue();
+            llvm::IRBuilder<> entry(&cur_llvm_fn_->getEntryBlock(), cur_llvm_fn_->getEntryBlock().begin());
+            return entry.CreateConstGEP1_64(i8_ty(), generator_->frame, offset, name);
+        }
+
         llvm::IRBuilder<> tmp(&cur_llvm_fn_->getEntryBlock(), cur_llvm_fn_->getEntryBlock().begin());
         auto* slot = tmp.CreateAlloca(ty, nullptr, name);
         if (auto found = explicit_alignment_.find(ty); found != explicit_alignment_.end())
             slot->setAlignment(std::max(slot->getAlign(), llvm::Align(found->second)));
+        slot->setAlignment(std::max(slot->getAlign(), minimum));
         return slot;
     }
 
-    std::pair<llvm::AllocaInst*, sema::SemTypeId>* lookup_var(const std::string& name) {
+    std::pair<llvm::Value*, sema::SemTypeId>* lookup_var(const std::string& name) {
         for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
             if (auto f = it->find(name); f != it->end()) return &f->second;
         }
@@ -480,6 +523,20 @@ private:
         for (const auto& fn : mod_.functions) {
             std::vector<llvm::Type*> params;
             for (const auto& p : fn.params) params.push_back(llvm_type(p.type));
+            if (fn.generator) {
+                const auto make = [&](std::string_view suffix, llvm::Type* result, llvm::ArrayRef<llvm::Type*> args) {
+                    return llvm::Function::Create(llvm::FunctionType::get(result, args, false),
+                        llvm::Function::InternalLinkage, fn.name + std::string(suffix), llvm_mod_.get());
+                };
+                params.insert(params.begin(), ptr_ty());
+                auto* init = make("__init", void_ty(), params);
+                std::vector<llvm::Type*> resume_params{ptr_ty(), ptr_ty()};
+                if (fn.generator->error != sema::kInvalidType) resume_params.push_back(ptr_ty());
+                auto* resume = make("__resume", i64_ty(), resume_params);
+                auto* drop = make("__drop", void_ty(), {ptr_ty()});
+                generators_.emplace(fn.name, GeneratorFunctions{&fn, init, resume, drop});
+                continue;
+            }
             if (fn.is_extern && (arena_ffi_name(fn.name) || fn.name == "keel_str_eq_cstr")) continue;
             if (fn.is_extern && !fn.from_metadata && fn.name.starts_with("keel_abi_select_") &&
                 fn_map_.contains(fn.name)) continue;
@@ -566,6 +623,224 @@ private:
             builder_.CreateCall(fn_map_["keel_rt_domain_shutdown"], {});
             builder_.CreateRet(llvm::ConstantInt::get(i32_ty(), 0));
         }
+    }
+
+    void emit_generator(const std::string& name) {
+        auto& functions = generators_.at(name);
+        if (functions.size) return;
+        const auto& function = *functions.body;
+        for (const auto& dependency : function.generator->dependencies) emit_generator(dependency);
+
+        // The state and the parameter payload start the caller-owned frame.
+        // The continuation allocates further slots as it lowers its body.
+        functions.size = 8;
+        functions.alignment = llvm::Align(8);
+        auto* init_entry = llvm::BasicBlock::Create(ctx_, "entry", functions.init);
+        builder_.SetInsertPoint(init_entry);
+        auto* init_frame = functions.init->getArg(0);
+        builder_.CreateStore(builder_.getInt64(0), init_frame);
+
+        cur_llvm_fn_ = functions.resume;
+        cur_fn_ret_ = function.ret_type;
+        auto* entry = llvm::BasicBlock::Create(ctx_, "entry", functions.resume);
+        auto* resume = llvm::BasicBlock::Create(ctx_, "resume", functions.resume);
+        auto* drop = llvm::BasicBlock::Create(ctx_, "drop", functions.resume);
+        auto* start = llvm::BasicBlock::Create(ctx_, "start", functions.resume);
+        auto* done = llvm::BasicBlock::Create(ctx_, "done", functions.resume);
+        auto* frame = functions.resume->getArg(0);
+        auto* yield_out = functions.resume->getArg(1);
+        builder_.SetInsertPoint(entry);
+        auto* state = builder_.CreateLoad(i64_ty(), frame, "state");
+        builder_.CreateCondBr(builder_.CreateIsNull(yield_out), drop, resume);
+        builder_.SetInsertPoint(resume);
+        auto* resumes = builder_.CreateSwitch(state, done);
+        resumes->addCase(builder_.getInt64(0), start);
+        builder_.SetInsertPoint(drop);
+        auto* drops = builder_.CreateSwitch(state, done);
+        builder_.SetInsertPoint(done);
+        builder_.CreateStore(builder_.getInt64(-1), frame);
+        builder_.CreateRet(builder_.getInt64(1));
+
+        GeneratorEmission emission{functions, frame, resumes, drops};
+        generator_ = &emission;
+        generator_frames_.clear();
+        push_scope();
+        for (unsigned i = 0; i < function.params.size(); ++i) {
+            const auto& param = function.params[i];
+            auto* address = llvm::cast<llvm::GetElementPtrInst>(create_entry_alloca(llvm_type(param.type), param.name));
+            llvm::IRBuilder<> initializer(init_entry);
+            auto* init_address = initializer.CreateGEP(i8_ty(), init_frame, address->getOperand(1));
+            initializer.CreateStore(functions.init->getArg(i + 1), init_address);
+            scopes_.back()[param.name] = {address, param.type};
+        }
+        llvm::IRBuilder<>(init_entry).CreateRetVoid();
+
+        builder_.SetInsertPoint(start);
+        emit_stmts(function.body);
+        if (!builder_.GetInsertBlock()->hasTerminator()) builder_.CreateBr(done);
+        spill_generator_temporaries();
+        pop_scope();
+        generator_ = nullptr;
+
+        auto* drop_entry = llvm::BasicBlock::Create(ctx_, "entry", functions.drop);
+        builder_.SetInsertPoint(drop_entry);
+        auto* null = llvm::ConstantPointerNull::get(ptr_ty());
+        std::vector<llvm::Value*> arguments{functions.drop->getArg(0), null};
+        if (function.generator->error != sema::kInvalidType) arguments.push_back(null);
+        builder_.CreateCall(functions.resume, arguments);
+        builder_.CreateRetVoid();
+    }
+
+    void spill_generator_temporaries() {
+        // A resume edge can bypass an operand evaluated before a nested
+        // yield. Spill those SSA values into the caller's persistent frame.
+        llvm::DominatorTree dominance(*cur_llvm_fn_);
+        std::vector<llvm::Instruction*> spills;
+        for (auto& block : *cur_llvm_fn_) {
+            for (auto& instruction : block) {
+                if (instruction.getType()->isVoidTy()) continue;
+                if (std::ranges::any_of(instruction.uses(), [&](const llvm::Use& use) {
+                    return !dominance.dominates(&instruction, use);
+                })) spills.push_back(&instruction);
+            }
+        }
+        for (auto* instruction : spills) {
+            auto* phi = llvm::dyn_cast<llvm::PHINode>(instruction);
+            auto* slot = phi ? llvm::DemotePHIToStack(phi) : llvm::DemoteRegToStack(*instruction);
+            if (!slot) continue;
+            auto* frame_slot = create_entry_alloca(slot->getAllocatedType(), "suspended.operand", slot->getAlign());
+            slot->replaceAllUsesWith(frame_slot);
+            slot->eraseFromParent();
+        }
+    }
+
+    void push_generator_context(const ContextBinding& binding) {
+        if (binding.key) {
+            builder_.CreateCall(fn_map_.at("keel_ctx_push"), {builder_.getInt64(*binding.key), binding.slot});
+        } else {
+            auto* manager = builder_.CreateLoad(ptr_ty(), binding.slot);
+            builder_.CreateCall(fn_map_.at("keel_mem_push"), {manager});
+        }
+    }
+
+    void pop_generator_context(const ContextBinding& binding) {
+        if (binding.key) {
+            builder_.CreateCall(fn_map_.at("keel_ctx_pop"), {builder_.getInt64(*binding.key)});
+        } else {
+            builder_.CreateCall(fn_map_.at("keel_mem_pop"));
+        }
+    }
+
+    void emit_yield(const ir::IrYield& yield) {
+        auto* item = emit_expr(*yield.value);
+        if (builder_.GetInsertBlock()->hasTerminator()) return;
+        const auto type = generator_->functions.body->generator->item;
+        builder_.CreateStore(coerce_value(item, yield.value->type, type), cur_llvm_fn_->getArg(1));
+        const auto context = generator_->context;
+        for (size_t i = context.size(); i > 0; --i) pop_generator_context(context[i - 1]);
+
+        auto* state = builder_.getInt64(generator_->next_state++);
+        builder_.CreateStore(state, generator_->frame);
+        builder_.CreateRet(builder_.getInt64(0));
+
+        auto* drop = llvm::BasicBlock::Create(ctx_, "drop.suspended", cur_llvm_fn_);
+        generator_->drops->addCase(state, drop);
+        builder_.SetInsertPoint(drop);
+        builder_.CreateStore(builder_.getInt64(-1), generator_->frame);
+        for (const auto& binding : context) push_generator_context(binding);
+        push_scope();
+        emit_stmts(yield.cleanup_on_drop);
+        pop_scope();
+        if (!builder_.GetInsertBlock()->hasTerminator()) builder_.CreateRet(builder_.getInt64(1));
+
+        auto* resume = llvm::BasicBlock::Create(ctx_, "resume.suspended", cur_llvm_fn_);
+        generator_->resumes->addCase(state, resume);
+        builder_.SetInsertPoint(resume);
+        for (const auto& binding : context) push_generator_context(binding);
+    }
+
+    void emit_function_error(llvm::Value* error, sema::SemTypeId type) {
+        const auto target = std::get<sema::ResultTypeSem>(tp_.get(cur_fn_ret_).kind).err;
+        auto* widened = coerce_value(error, type, target);
+        if (generator_) {
+            builder_.CreateStore(builder_.getInt64(-1), generator_->frame);
+            builder_.CreateStore(widened, cur_llvm_fn_->getArg(2));
+            builder_.CreateRet(builder_.getInt64(2));
+        } else {
+            auto* layout = llvm_type(cur_fn_ret_);
+            auto* result = llvm::Constant::getNullValue(layout);
+            builder_.CreateRet(builder_.CreateInsertValue(result, widened, 2));
+        }
+    }
+
+    void emit_generator_return(const ir::IrReturn& ret) {
+        auto* value = ret.value ? emit_expr(*ret.value) : nullptr;
+        if (builder_.GetInsertBlock()->hasTerminator()) return;
+        if (value && tp_.is_result(ret.value->type)) {
+            auto* succeeded = llvm::BasicBlock::Create(ctx_, "generator.done", cur_llvm_fn_);
+            auto* failed = llvm::BasicBlock::Create(ctx_, "generator.failed", cur_llvm_fn_);
+            builder_.CreateCondBr(builder_.CreateExtractValue(value, 0), succeeded, failed);
+            builder_.SetInsertPoint(failed);
+            const auto type = std::get<sema::ResultTypeSem>(tp_.get(ret.value->type).kind).err;
+            emit_function_error(builder_.CreateExtractValue(value, 2), type);
+            builder_.SetInsertPoint(succeeded);
+        }
+        builder_.CreateStore(builder_.getInt64(-1), generator_->frame);
+        builder_.CreateRet(builder_.getInt64(1));
+    }
+
+    void emit_for_generator(const ir::IrForGenerator& loop) {
+        const auto& gen = generators_.at(loop.target);
+        auto* frame_type = llvm::ArrayType::get(i8_ty(), gen.size);
+        auto* frame = create_entry_alloca(frame_type, loop.frame, gen.alignment);
+        auto* output = create_entry_alloca(llvm_type(loop.item), "yield.item");
+        const auto fallible = loop.error != sema::kInvalidType;
+        std::vector<llvm::Value*> resume_args{frame, output};
+        llvm::Value* error = nullptr;
+        if (fallible) {
+            error = create_entry_alloca(llvm_type(loop.error), "yield.error");
+            resume_args.push_back(error);
+        }
+        std::vector<llvm::Value*> init_args{frame};
+        for (size_t i = 0; i < loop.arguments.size(); ++i) {
+            const auto& arg = *loop.arguments[i];
+            auto* value = emit_expr(arg);
+            if (builder_.GetInsertBlock()->hasTerminator()) return;
+            init_args.push_back(coerce_value(value, arg.type, gen.body->params[i].type));
+        }
+        builder_.CreateCall(gen.init, init_args);
+        generator_frames_.insert_or_assign(loop.frame, std::pair{gen.drop, frame});
+
+        auto* next = llvm::BasicBlock::Create(ctx_, "generator.next", cur_llvm_fn_);
+        auto* body = llvm::BasicBlock::Create(ctx_, "generator.body", cur_llvm_fn_);
+        auto* done = llvm::BasicBlock::Create(ctx_, "generator.end", cur_llvm_fn_);
+        builder_.CreateBr(next);
+        builder_.SetInsertPoint(next);
+        auto* status = builder_.CreateCall(gen.resume, resume_args);
+        auto* dispatch = builder_.CreateSwitch(status, done, fallible ? 2 : 1);
+        dispatch->addCase(builder_.getInt64(0), body);
+        if (fallible) {
+            auto* failed = llvm::BasicBlock::Create(ctx_, "generator.error", cur_llvm_fn_);
+            dispatch->addCase(builder_.getInt64(2), failed);
+            builder_.SetInsertPoint(failed);
+            builder_.CreateCall(gen.drop, {frame});
+            emit_stmts(loop.cleanup_on_error);
+            if (!builder_.GetInsertBlock()->hasTerminator())
+                emit_function_error(builder_.CreateLoad(llvm_type(loop.error), error), loop.error);
+        }
+
+        builder_.SetInsertPoint(body);
+        loop_stack_.push_back({next, done});
+        push_scope();
+        if (loop.binding != "_") scopes_.back()[loop.binding] = {output, loop.item};
+        emit_stmts(loop.body);
+        pop_scope();
+        loop_stack_.pop_back();
+        if (!builder_.GetInsertBlock()->hasTerminator()) builder_.CreateBr(next);
+
+        builder_.SetInsertPoint(done);
+        builder_.CreateCall(gen.drop, {frame});
+        generator_frames_.erase(loop.frame);
     }
 
     void emit_function(const ir::IrFunction& fn) {
@@ -668,8 +943,17 @@ private:
                         llvm::Value* res = emit_binary_op(s.op, cur, rhs, s.target->type);
                         builder_.CreateAlignedStore(res, ptr, llvm::Align(1));
                     }
+                } else if constexpr (std::is_same_v<T, ir::IrYield>) {
+                    emit_yield(s);
+                } else if constexpr (std::is_same_v<T, ir::IrForGenerator>) {
+                    emit_for_generator(s);
+                } else if constexpr (std::is_same_v<T, ir::IrGeneratorDrop>) {
+                    const auto& [drop, frame] = generator_frames_.at(s.frame);
+                    builder_.CreateCall(drop, {frame});
                 } else if constexpr (std::is_same_v<T, ir::IrReturn>) {
-                    if (s.value && cur_fn_ret_ != tp_.void_type()) {
+                    if (generator_) {
+                        emit_generator_return(s);
+                    } else if (s.value && cur_fn_ret_ != tp_.void_type()) {
                         llvm::Value* v = emit_expr(*s.value);
                         if (!builder_.GetInsertBlock()->hasTerminator()) {
                             builder_.CreateRet(coerce_value(v, s.value->type, cur_fn_ret_));
@@ -731,6 +1015,11 @@ private:
                 } else if constexpr (std::is_same_v<T, ir::IrForRange>) {
                     llvm::Value* start_v = emit_expr(*s.start);
                     llvm::Value* end_v = emit_expr(*s.end);
+                    llvm::Value* end_slot = nullptr;
+                    if (generator_) {
+                        end_slot = create_entry_alloca(i64_ty(), "for.limit");
+                        builder_.CreateStore(end_v, end_slot);
+                    }
                     auto* idx_slot = create_entry_alloca(i64_ty(), s.binding == "_" ? "_for_i" : s.binding);
                     builder_.CreateStore(start_v, idx_slot);
 
@@ -742,6 +1031,7 @@ private:
 
                     builder_.SetInsertPoint(cond_bb);
                     llvm::Value* cur_i = builder_.CreateLoad(i64_ty(), idx_slot);
+                    if (end_slot) end_v = builder_.CreateLoad(i64_ty(), end_slot);
                     llvm::Value* cmp = s.inclusive ? builder_.CreateICmpSLE(cur_i, end_v)
                                                    : builder_.CreateICmpSLT(cur_i, end_v);
                     builder_.CreateCondBr(cmp, body_bb, end_bb);
@@ -759,6 +1049,7 @@ private:
                     llvm::Value* cur2 = builder_.CreateLoad(i64_ty(), idx_slot);
                     if (s.inclusive) {
                         auto* increment_bb = llvm::BasicBlock::Create(ctx_, "for.increment", cur_llvm_fn_);
+                        if (end_slot) end_v = builder_.CreateLoad(i64_ty(), end_slot);
                         builder_.CreateCondBr(builder_.CreateICmpSGE(cur2, end_v), end_bb, increment_bb);
                         builder_.SetInsertPoint(increment_bb);
                     }
@@ -1498,16 +1789,8 @@ private:
                     builder_.SetInsertPoint(err_bb);
                     emit_stmts(e.cleanup_on_err);
                     const auto& in_r = std::get<sema::ResultTypeSem>(tp_.get(e.expr->type).kind);
-                    const auto& fn_r = std::get<sema::ResultTypeSem>(tp_.get(cur_fn_ret_).kind);
-                    llvm::Value* err_val = builder_.CreateExtractValue(rv, 2, "try.err_val");
-                    llvm::Value* widened = coerce_value(err_val, in_r.err, fn_r.err);
-
-                    llvm::Type* ret_t = llvm_type(cur_fn_ret_);
-                    auto* ret_slot = create_entry_alloca(ret_t, "try.ret_err");
-                    builder_.CreateStore(llvm::Constant::getNullValue(ret_t), ret_slot);
-                    builder_.CreateStore(llvm::ConstantInt::get(i1_ty(), 0), builder_.CreateStructGEP(ret_t, ret_slot, 0));
-                    builder_.CreateStore(widened, builder_.CreateStructGEP(ret_t, ret_slot, 2));
-                    builder_.CreateRet(builder_.CreateLoad(ret_t, ret_slot));
+                    if (!builder_.GetInsertBlock()->hasTerminator())
+                        emit_function_error(builder_.CreateExtractValue(rv, 2, "try.err_val"), in_r.err);
 
                     builder_.SetInsertPoint(ok_bb);
                     return builder_.CreateExtractValue(rv, 1, "try.ok_val");
@@ -1547,7 +1830,7 @@ private:
                     llvm::Value* is_ok = builder_.CreateExtractValue(rv, 0, "catch.is_ok");
                     const auto& res_sem = std::get<sema::ResultTypeSem>(tp_.get(e.lhs->type).kind);
                     llvm::Type* ok_t = llvm_type(expr.type);
-                    llvm::AllocaInst* res_slot = ok_t->isVoidTy() ? nullptr : create_entry_alloca(ok_t, "catch.res");
+                    llvm::Value* res_slot = ok_t->isVoidTy() ? nullptr : create_entry_alloca(ok_t, "catch.res");
 
                     auto* ok_bb = llvm::BasicBlock::Create(ctx_, "catch.ok", cur_llvm_fn_);
                     auto* err_bb = llvm::BasicBlock::Create(ctx_, "catch.err", cur_llvm_fn_);
@@ -1582,7 +1865,7 @@ private:
                 } else if constexpr (std::is_same_v<T, ir::IrIfExpr>) {
                     llvm::Value* cond = emit_expr(*e.cond);
                     llvm::Type* rt = llvm_type(expr.type);
-                    llvm::AllocaInst* res_slot = rt->isVoidTy() ? nullptr : create_entry_alloca(rt, "if.res");
+                    llvm::Value* res_slot = rt->isVoidTy() ? nullptr : create_entry_alloca(rt, "if.res");
 
                     auto* then_bb = llvm::BasicBlock::Create(ctx_, "ifx.then", cur_llvm_fn_);
                     auto* else_bb = llvm::BasicBlock::Create(ctx_, "ifx.else", cur_llvm_fn_);
@@ -1626,7 +1909,7 @@ private:
                     if (scr_slot) builder_.CreateStore(scr_val, scr_slot);
 
                     llvm::Type* res_t = llvm_type(expr.type);
-                    llvm::AllocaInst* res_slot = res_t->isVoidTy() ? nullptr : create_entry_alloca(res_t, "match.res");
+                    llvm::Value* res_slot = res_t->isVoidTy() ? nullptr : create_entry_alloca(res_t, "match.res");
                     auto* end_bb = llvm::BasicBlock::Create(ctx_, "match.end", cur_llvm_fn_);
 
                     auto* failed = planned ? llvm::BasicBlock::Create(ctx_, "match.impossible", cur_llvm_fn_) : end_bb;
@@ -1838,20 +2121,33 @@ private:
                 auto* ft = llvm::FunctionType::get(ret_ty, arg_tys, false);
                 return builder_.CreateCall(ft, fn_ptr, call_args);
             } else if constexpr (std::is_same_v<T, ir::IrWithExpr>) {
+                    const auto saved_context = generator_ ? generator_->context.size() : 0;
                     for (size_t i = 0; i <= e.pushes.size(); ++i) {
                         if (e.mem_push && i == e.mem_position) {
                             auto* manager = manager_handle(*e.mem_push);
-                            if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                            if (builder_.GetInsertBlock()->hasTerminator()) {
+                                if (generator_) generator_->context.resize(saved_context);
+                                return nullptr;
+                            }
+                            if (generator_) {
+                                auto* slot = create_entry_alloca(ptr_ty(), "with.mem");
+                                builder_.CreateStore(manager, slot);
+                                generator_->context.push_back({std::nullopt, slot});
+                            }
                             builder_.CreateCall(fn_map_["keel_mem_push"], {manager});
                         }
                         if (i == e.pushes.size()) break;
                         const auto& item = e.pushes[i];
                         auto* value = emit_expr(*item.value);
-                        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                        if (builder_.GetInsertBlock()->hasTerminator()) {
+                                if (generator_) generator_->context.resize(saved_context);
+                                return nullptr;
+                            }
                         auto* slot = create_entry_alloca(value ? value->getType() : i8_ty(), "with.ctx");
                         if (value) builder_.CreateStore(value, slot);
                         builder_.CreateCall(fn_map_["keel_ctx_push"],
                                             {llvm::ConstantInt::get(i64_ty(), item.context_type_id), slot});
+                        if (generator_) generator_->context.push_back({item.context_type_id, slot});
                     }
 
                     push_scope();
@@ -1870,6 +2166,7 @@ private:
                                 {llvm::ConstantInt::get(i64_ty(), e.pushes[i - 1].context_type_id)});
                         }
                     }
+                    if (generator_) generator_->context.resize(saved_context);
                     return tail_val;
                 }
                 return nullptr;

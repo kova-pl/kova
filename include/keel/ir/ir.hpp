@@ -191,6 +191,21 @@ struct IrForRange {
     bool inclusive = false;
     std::vector<IrStmtPtr> body;
 };
+struct IrForGenerator {
+    std::string target;
+    std::string frame;
+    std::string binding;
+    sema::SemTypeId item = sema::kInvalidType;
+    sema::SemTypeId error = sema::kInvalidType;
+    std::vector<IrExprPtr> arguments;
+    std::vector<IrStmtPtr> body;
+    std::vector<IrStmtPtr> cleanup_on_error;
+};
+struct IrYield {
+    IrExprPtr value;
+    std::vector<IrStmtPtr> cleanup_on_drop;
+};
+struct IrGeneratorDrop { std::string frame; };
 struct IrBreak {};
 struct IrContinue {};
 struct IrContextPop {
@@ -199,12 +214,18 @@ struct IrContextPop {
 struct IrMemPop {};
 
 struct IrStmt {
-    std::variant<IrLet, IrLetPattern, IrAssign, IrReturn, IrExprStmt, IrBlock, IrIf, IrWhile, IrForRange, IrBreak, IrContinue, IrContextPop, IrMemPop> kind;
+    std::variant<IrLet, IrLetPattern, IrAssign, IrReturn, IrExprStmt, IrBlock, IrIf, IrWhile, IrForRange, IrForGenerator, IrYield, IrGeneratorDrop, IrBreak, IrContinue, IrContextPop, IrMemPop> kind;
 };
 
 struct IrParam {
     std::string name;
     sema::SemTypeId type = sema::kInvalidType;
+};
+
+struct IrGenerator {
+    sema::SemTypeId item = sema::kInvalidType;
+    sema::SemTypeId error = sema::kInvalidType;
+    std::vector<std::string> dependencies;
 };
 
 struct IrFunction {
@@ -218,6 +239,7 @@ struct IrFunction {
     enum class Inline { Default, Hint, Always, Never } inline_mode = Inline::Default;
     bool cold = false;
     bool hot = false;
+    std::optional<IrGenerator> generator{};
 };
 
 struct IrVtable {

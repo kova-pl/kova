@@ -1493,6 +1493,85 @@ fn main() {
     }
 }
 
+void test_stack_generators() {
+    expect_compile_error("E0860", "fn f() { yield 1 }");
+    expect_compile_error("E0861", "gen fn f() -> i64 { yield 1 }");
+    expect_compile_error("E0862", "gen fn f() -> yield i64 { yield true }");
+    expect_compile_error("E0863", "gen fn f() -> yield i64 { yield 1 }; fn g() { let frame = f() }");
+    expect_compile_error("E0864", "gen fn f() -> yield i64 { defer { yield 1 }; yield 2 }");
+    expect_compile_error("E0864", "@view struct View { n: i64 }; gen fn f(v: View) -> yield i64 { yield 1 }");
+    expect_compile_error("E0865", "gen fn f() -> Result[yield i64, String] { yield 1 }; fn g() { for n in f() {} }");
+    expect_compile_error("E0866", "gen fn f() -> yield i64 { for n in g() { yield n } }; gen fn g() -> yield i64 { for n in f() { yield n } }");
+
+    TestSources sources("generators");
+    const auto path = sources.put("generator.keel", R"(
+const ID: Key[i64] = Key[i64] {}
+
+gen fn count(limit: i64) -> yield i64 {
+    defer { print_i64(9) }
+    with (ID: 5) {
+        defer { print_i64(context.get(ID) orelse 0) }
+        let mut i = 0
+        while i < limit {
+            yield i + (context.get(ID) orelse 0)
+            i += 1
+        }
+    }
+}
+
+gen fn nested() -> yield i64 {
+    for value in count(3) {
+        yield value
+    }
+}
+
+fn check_step(i: i64) -> Result[void, String] {
+    if i >= 2 { return Err("stop") }
+    return Ok(void)
+}
+
+gen fn fallible() -> Result[yield i64, String] {
+    defer { print_i64(8) }
+    for i in 1..=3 {
+        try check_step(i)
+        yield i
+    }
+}
+
+fn consume() -> Result[void, String] {
+    defer { print_i64(7) }
+    for item in try fallible() {
+        print_i64(item)
+    }
+    return Ok(void)
+}
+
+fn leave() -> i64 {
+    for item in count(1) {
+        return item
+    }
+    return 0
+}
+
+fn main() {
+    with (ID: 4) {
+        for item in nested() {
+            assert_eq(context.get(ID) orelse 0, 4)
+            print_i64(item)
+            if item == 6 { break }
+        }
+        assert_eq(context.get(ID) orelse 0, 4)
+    }
+    assert_eq(leave(), 5)
+    consume() catch |e| { println(e) }
+}
+)");
+    int status = -1;
+    const auto output = compile_and_run_keel(path, "generators", status);
+    check(status == 0 && output == "5\n6\n5\n9\n5\n9\n1\n8\n7\nstop\n",
+          "generators restore context and run defers LIFO on break, return and propagated failure");
+}
+
 void test_wave1_metadata() {
     const auto extract = [](const std::string& source) {
         const keel::SourceFile file("api.keel", source);
@@ -2666,6 +2745,7 @@ ENDFN
 
 int main() {
     test_native_select();
+    test_stack_generators();
     test_wave1_metadata();
     test_wave1_trait_completeness();
     test_wave1_generic_trait_heads();

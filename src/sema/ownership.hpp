@@ -240,7 +240,7 @@ private:
         return kInvalidType;
     }
 
-    void loop(ExprId test, ExprId body, Span span, std::string binding = {}) {
+    void loop(ExprId test, ExprId body, Span span, std::string binding = {}, SemTypeId item = kInvalidType) {
         const auto start = cursor_;
         const auto head = node();
         const auto exit = node();
@@ -253,7 +253,7 @@ private:
 
         loops_.push_back({head, exit, scopes_.size()});
         enter_scope();
-        if (!binding.empty()) bind(binding, sema_.types.i64_type(), span);
+        if (!binding.empty()) bind(binding, item == kInvalidType ? sema_.types.i64_type() : item, span);
         expr(body, Use::Discard);
         leave_scope(span);
         loops_.pop_back();
@@ -353,6 +353,8 @@ private:
             } else if constexpr (std::is_same_v<T, ReturnStmt>) {
                 expr(s.value, Use::Return);
                 exit_function(node.span);
+            } else if constexpr (std::is_same_v<T, YieldStmt>) {
+                expr(s.value, Use::Return);
             } else if constexpr (std::is_same_v<T, DeferStmt>) {
                 Deferred item{s.expr, {}};
                 for (const auto& scope : scopes_) {
@@ -362,8 +364,19 @@ private:
             } else if constexpr (std::is_same_v<T, WhileStmt>) {
                 loop(s.cond, s.body, node.span);
             } else if constexpr (std::is_same_v<T, ForStmt>) {
-                expr(s.iter, Use::Read);
-                loop({}, s.body, node.span, s.binding);
+                auto item = kInvalidType;
+                if (const auto found = sema_.generator_bindings.find(fn_); found != sema_.generator_bindings.end()) {
+                    if (const auto binding = found->second.find(id.index); binding != found->second.end()) item = binding->second;
+                }
+                if (item != kInvalidType) {
+                    auto call = s.iter;
+                    if (const auto* attempt = std::get_if<UnaryExpr>(&ast_.exprs.get(call.index).kind);
+                        attempt && attempt->op == TokenKind::KwTry) call = attempt->operand;
+                    expr(call, Use::Read);
+                } else {
+                    expr(s.iter, Use::Read);
+                }
+                loop({}, s.body, node.span, s.binding, item);
             } else if constexpr (std::is_same_v<T, BreakStmt> || std::is_same_v<T, ContinueStmt>) {
                 jump_loop(std::is_same_v<T, BreakStmt>, node.span);
             } else if constexpr (std::is_same_v<T, ExprStmt>) {

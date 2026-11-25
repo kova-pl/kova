@@ -64,6 +64,7 @@ struct SliceType {
 struct DynType {
     TypeId trait_type{};
 };
+struct YieldType { TypeId element{}; };
 struct RefType {
     TypeId inner{};
 };
@@ -97,7 +98,7 @@ struct ErrorType {};
 
 struct TypeNode {
     Span span{};
-    std::variant<NamedType, SliceType, DynType, RefType, FnType, UnionType, VoidType, ErrorType> kind;
+    std::variant<NamedType, SliceType, DynType, RefType, YieldType, FnType, UnionType, VoidType, ErrorType> kind;
 };
 
 // ---------------- Match Patterns ----------------
@@ -282,6 +283,7 @@ struct AssignStmt {
 struct ReturnStmt {
     ExprId value{};
 };
+struct YieldStmt { ExprId value{}; };
 struct DeferStmt {
     ExprId expr{};
 };
@@ -303,7 +305,7 @@ struct ExprStmt {
 struct StmtNode {
     Span span{};
     std::variant<
-        LetStmt, AssignStmt, ReturnStmt, DeferStmt,
+        LetStmt, AssignStmt, ReturnStmt, YieldStmt, DeferStmt,
         WhileStmt, ForStmt, BreakStmt, ContinueStmt, ExprStmt>
         kind;
     std::vector<Annotation> annotations{};
@@ -357,6 +359,7 @@ struct FnDecl {
     ExprId body{};
     bool from_metadata = false;
     std::string comptime_source{};
+    bool is_generator = false;
 };
 
 struct AssociatedType {

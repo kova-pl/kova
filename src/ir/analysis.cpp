@@ -262,6 +262,13 @@ void scan_devirt_stmt(const IrStmt& stmt, ContextDevirtSummary& out) {
                 if (s.start) scan_devirt_expr(*s.start, out);
                 if (s.end) scan_devirt_expr(*s.end, out);
                 for (const auto& st : s.body) scan_devirt_stmt(*st, out);
+            } else if constexpr (std::is_same_v<T, IrForGenerator>) {
+                for (const auto& argument : s.arguments) scan_devirt_expr(*argument, out);
+                for (const auto& st : s.body) scan_devirt_stmt(*st, out);
+                for (const auto& st : s.cleanup_on_error) scan_devirt_stmt(*st, out);
+            } else if constexpr (std::is_same_v<T, IrYield>) {
+                scan_devirt_expr(*s.value, out);
+                for (const auto& st : s.cleanup_on_drop) scan_devirt_stmt(*st, out);
             }
         },
         stmt.kind);

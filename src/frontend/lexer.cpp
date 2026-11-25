@@ -116,6 +116,8 @@ std::string_view token_kind_name(TokenKind kind) noexcept {
         case TokenKind::KwTrait: return "trait";
         case TokenKind::KwImpl: return "impl";
         case TokenKind::KwFn: return "fn";
+        case TokenKind::KwGen: return "gen";
+        case TokenKind::KwYield: return "yield";
         case TokenKind::KwType: return "type";
         case TokenKind::KwComptime: return "comptime";
         case TokenKind::KwLet: return "let";
@@ -212,6 +214,8 @@ TokenKind lookup_keyword(std::string_view ident) noexcept {
         {"trait", TokenKind::KwTrait},
         {"impl", TokenKind::KwImpl},
         {"fn", TokenKind::KwFn},
+        {"gen", TokenKind::KwGen},
+        {"yield", TokenKind::KwYield},
         {"type", TokenKind::KwType},
         {"comptime", TokenKind::KwComptime},
         {"let", TokenKind::KwLet},

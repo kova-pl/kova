@@ -56,7 +56,15 @@ struct DynCallInfo {
     SemTypeId ret_type = kInvalidType;
 };
 
+struct GeneratorSignature {
+    SemTypeId item = kInvalidType;
+    SemTypeId error = kInvalidType;
+    std::vector<std::pair<std::string, Span>> dependencies;
+};
+
 struct SemaResult {
+    std::unordered_map<std::string, GeneratorSignature> generators;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, SemTypeId>> generator_bindings;
     TypePool types;
     SymbolTable symbols;
     std::unordered_map<uint32_t, SemTypeId> expr_types;
@@ -154,6 +162,11 @@ private:
     DiagEngine& diag_;
     SemaResult res_;
     SemTypeId current_fn_ret_ = kInvalidType;
+    SemTypeId current_yield_type_ = kInvalidType;
+    ExprId generator_consumer_{};
+    SemTypeId resolve_fn_return(const FnDecl& fn, const std::string& name, Span span);
+    void check_generator_use(ExprId id, const CallExpr& call, const std::string& name, Span span);
+    void check_generator_frames();
     uint8_t current_effects_ = 0;
     bool in_defer_ = false;
     size_t pending_cleanups_ = 0;
