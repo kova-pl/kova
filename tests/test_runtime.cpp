@@ -1,3 +1,4 @@
+#include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_io.h"
 #include <unistd.h>
 #include "keel/runtime/rt_conc.h"
@@ -522,6 +523,51 @@ static void test_rt_io_epoll_transfer_and_connpool() {
     check(cp.evicted_tainted_count == 1 && g_conn_destroyed_count == 1, "ConnPool evicts tainted connection");
 }
 
+
+static void test_rt_std_fs_path_mem_embed_sim_mount() {
+    // 1. PathView NUL & traversal security guards
+    check(keel_path_validate({"../etc/passwd", 13}) == KEEL_IO_PERMISSION_DENIED, "PathView blocks `..` traversal");
+    check(keel_path_validate({"/etc/passwd", 11}) == KEEL_IO_PERMISSION_DENIED, "PathView blocks absolute path escape");
+    check(keel_path_validate({"bad\0name", 8}) == KEEL_IO_INVALID_PATH, "PathView rejects embedded NUL");
+    check(keel_path_validate({"data/cfg.json", 13}) == KEEL_IO_OK, "PathView accepts clean relative UTF-8 path");
+
+    // 2. MemFs + monotonic read_only() narrowing
+    keel_memfs_t mfs;
+    keel_memfs_init(&mfs);
+    keel_fs_t fs = keel_memfs_as_fs(&mfs);
+    const uint8_t hello[] = "keel-fs";
+    check(fs.write_atomic(fs.ctx, fs.read_only, {"a.txt", 5}, hello, 7) == KEEL_IO_OK, "MemFs write_atomic");
+    keel_fs_t ro = keel_fs_read_only(fs);
+    check(ro.write_atomic(ro.ctx, ro.read_only, {"b.txt", 5}, hello, 7) == KEEL_IO_READ_ONLY, "read_only() blocks writes");
+    uint8_t buf[32]; size_t n = 0;
+    check(ro.read_bounded(ro.ctx, {"a.txt", 5}, buf, sizeof(buf), &n) == KEEL_IO_OK && n == 7 && memcmp(buf, "keel-fs", 7) == 0,
+          "read_only() reads cleanly");
+
+    // 3. EmbedFs + MountFs VFS routing
+    static const uint8_t asset_bytes[] = "v0.1";
+    keel_embed_entry_t e_entries[1] = {{"ver.txt", asset_bytes, 4}};
+    keel_embedfs_t efs = {e_entries, 1};
+    keel_mountfs_t mnt;
+    keel_mountfs_init(&mnt);
+    check(keel_mountfs_mount(&mnt, "assets", keel_embedfs_as_fs(&efs)), "mount EmbedFs at /assets");
+    check(keel_mountfs_mount(&mnt, "tmp", fs), "mount MemFs at /tmp");
+    keel_fs_t vfs = keel_mountfs_as_fs(&mnt);
+    check(vfs.read_bounded(vfs.ctx, {"assets/ver.txt", 14}, buf, sizeof(buf), &n) == KEEL_IO_OK && n == 4, "MountFs routes assets");
+    check(vfs.write_atomic(vfs.ctx, vfs.read_only, {"assets/x", 8}, hello, 7) == KEEL_IO_READ_ONLY, "MountFs preserves EmbedFs read-only");
+
+    // 4. SimFs AtomicFile commit survives crash
+    keel_sim_storage_t st;
+    keel_sim_storage_init(&st);
+    keel_simfs_t sfs = {&st};
+    keel_fs_t sf = keel_simfs_as_fs(&sfs);
+    check(sf.write_atomic(sf.ctx, sf.read_only, {"state.bin", 9}, hello, 7) == KEEL_IO_OK, "SimFs write_atomic");
+    keel_sim_storage_crash_and_reboot(&st);
+    check(sf.read_bounded(sf.ctx, {"state.bin", 9}, buf, 7, &n) == KEEL_IO_OK && memcmp(buf, "keel-fs", 7) == 0,
+          "SimFs AtomicFile commit survives power-loss crash");
+
+    keel_memfs_destroy(&mfs);
+}
+
 int main() {
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();
@@ -536,6 +582,7 @@ int main() {
     test_rt_std_sync_primitives();
     test_rt_task_scope_cancel_and_supervisor();
     test_rt_io_epoll_transfer_and_connpool();
+    test_rt_std_fs_path_mem_embed_sim_mount();
     if (g_failed == 0) {
         std::cout << "All keel runtime tests passed!\n";
         return 0;
