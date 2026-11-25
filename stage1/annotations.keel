@@ -6,6 +6,7 @@ import lexer
 import scalar_literals
 import process
 import annotation_effects
+import annotation_schema
 
 // Each annotated subject is indexed by its first token after the prefix.
 // An annotation retains the name position and the half-open argument span.
@@ -282,7 +283,8 @@ fn annotation_small_integer(st: CompilerState, pos: i64) -> i64 {
     let mut value: i64 = 0
     while i < str_len(text) {
         let digit: i64 = digit_value(str_at(text, i))
-        if digit < 0 || digit >= base || value > 65536 { return -1 }
+        if digit < 0 || digit >= base { return -1 }
+        if value > (9223372036854775807 - digit) / base { return -1 }
         value = value * base + digit
         i += 1
     }
@@ -419,7 +421,10 @@ fn validate_schema_application(st: CompilerState, records: i64, index: i64, subj
     let ty: i64 = lookup_aggregate(st, name)
     let declaration: i64 = ivec_get(aggregate_entry(st, ty), 0)
     let schema: i64 = annotation_named(st, declaration - 1, "annotation")
-    if ty < 0 || schema == 0 {
+    let flags: i64 = ivec_get(aggregate_entry(st, ty), 7)
+    let visible: bool = has_decl_flag(flags, 16) ||
+        same_package(st, token_package(st, subject), token_package(st, declaration))
+    if ty < 0 || schema == 0 || !visible {
         report_error_at(st, pos, "E0800", "unknown annotation `@" ++ name ++ "`")
         return
     }
@@ -431,7 +436,9 @@ fn validate_schema_application(st: CompilerState, records: i64, index: i64, subj
     if (repeat < 0 || !str_eq(token_text(st, repeat), "true")) &&
         annotation_conflict(st, records, index, name) {
         report_error_at(st, pos, "E0802", "duplicate annotation `@" ++ name ++ "`")
+        return
     }
+    queue_schema_application(st, entry, ty)
 }
 
 fn configure_annotation_target(st: CompilerState) {
@@ -505,8 +512,15 @@ fn valid_annotation_schema(st: CompilerState, schema: i64, flags: i64, subject: 
         str_eq(schema_targets(st, schema), "") {
         return false
     }
-    let repeat: i64 = annotation_arg(st, schema, "repeatable")
-    return repeat < 0 || str_eq(token_text(st, repeat), "true") || str_eq(token_text(st, repeat), "false")
+    let args: i64 = annotation_arguments(st, schema)
+    let targets: i64 = annotation_argument_named(st, args, "targets")
+    let repeat: i64 = annotation_argument_named(st, args, "repeatable")
+    if targets == 0 { return false }
+    if repeat == 0 { return ivec_len(args) == 1 }
+    let value: i64 = ivec_get(repeat, 1)
+    let word: String = token_text(st, value)
+    return ivec_len(args) == 2 && value + 1 == ivec_get(repeat, 2) &&
+        (str_eq(word, "true") || str_eq(word, "false"))
 }
 
 // Field and variant lists use comma and newline boundaries rather than
