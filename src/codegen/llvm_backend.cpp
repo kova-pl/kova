@@ -3738,17 +3738,29 @@ private:
             check_assignment(type, value->type, line);
             if (!legacy_ && name != "_") require_value(type, line);
             append(body, ir::IrLet{bind(scope, name, type), type, true, std::move(value)});
-        } else if (key == "SET" || key == "set" ||
-                   (!legacy_ && (key == "SET_ADD" || key == "set_add" || key == "SET_SUB" || key == "set_sub"))) {
+        } else if (key == "SET" || key == "set" || (!legacy_ && (key == "UPDATE" || key == "update"))) {
+            auto op = TokenKind::Eq;
+            if (key == "UPDATE" || key == "update") {
+                static const std::unordered_map<std::string, TokenKind> ops = {
+                    {"+=", TokenKind::PlusEq}, {"-=", TokenKind::MinusEq}, {"*=", TokenKind::StarEq},
+                    {"/=", TokenKind::SlashEq}, {"%=", TokenKind::PercentEq}, {"&=", TokenKind::AmpEq},
+                    {"|=", TokenKind::PipeEq}, {"^=", TokenKind::CaretEq}, {"<<=", TokenKind::ShlEq},
+                    {">>=", TokenKind::ShrEq},
+                };
+                const auto it = ops.find(line.word());
+                if (it == ops.end()) line.fail("unknown compound assignment operator");
+                op = it->second;
+            }
             auto place = !legacy_ && line.peek() == '(' ? parse_expr(line, scope) : variable(line, scope);
             if (!is_place(*place)) line.fail("SET requires an assignable place");
             auto value = parse_expr(line, scope);
             check_assignment(place->type, value->type, line);
-            auto op = TokenKind::Eq;
-            if (key == "SET_ADD" || key == "set_add") op = TokenKind::PlusEq;
-            if (key == "SET_SUB" || key == "set_sub") op = TokenKind::MinusEq;
-            if (op != TokenKind::Eq && !tp_.is_int_type(place->type) && !tp_.is_float_type(place->type))
-                line.fail("compound assignment requires numeric operands");
+            if (op != TokenKind::Eq && !tp_.is_int_type(place->type)) {
+                const bool arithmetic = op == TokenKind::PlusEq || op == TokenKind::MinusEq ||
+                                        op == TokenKind::StarEq || op == TokenKind::SlashEq;
+                if (!arithmetic || !tp_.is_float_type(place->type))
+                    line.fail("invalid type for compound assignment");
+            }
             if (const auto* variable = std::get_if<ir::IrVar>(&place->kind)) assignments_.push_back(variable->name);
             append(body, ir::IrAssign{op, std::move(place), std::move(value)});
         } else if (key == "EXPR" || key == "expr") {
