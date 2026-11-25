@@ -1,0 +1,623 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+import aggregates
+import scalar_literals
+import move_flow
+import lexer
+import bmeta
+import annotations
+
+struct PatternPlan {
+    condition: String,
+    key: String,
+    bindings: i64,
+}
+
+fn pattern_plan(condition: String, key: String) -> PatternPlan {
+    return PatternPlan { condition: condition, key: key, bindings: ivec_new() }
+}
+
+fn pattern_and(left: String, right: String) -> String {
+    if str_eq(left, "(bool 1)") { return right }
+    if str_eq(right, "(bool 1)") { return left }
+    return "(ifexpr bool " ++ left ++ " " ++ right ++ " (bool 0))"
+}
+
+fn append_pattern_bindings(st: CompilerState, to: i64, from: i64) {
+    let mut i: i64 = 0
+    while i < ivec_len(from) {
+        let binding: i64 = ivec_get(from, i)
+        let pos: i64 = ivec_get(binding, 0)
+        if plan_binding_named(st, to, token_text(st, pos)) != 0 {
+            report_error_at(st, pos, "E0840", "duplicate pattern binding `" ++ token_text(st, pos) ++ "`")
+        }
+        let _binding: i64 = ivec_push(to, binding)
+        i += 1
+    }
+}
+
+fn plan_binding_named(st: CompilerState, bindings: i64, name: String) -> i64 {
+    let mut i: i64 = 0
+    while i < ivec_len(bindings) {
+        let binding: i64 = ivec_get(bindings, i)
+        if str_eq(token_text(st, ivec_get(binding, 0)), name) { return binding }
+        i += 1
+    }
+    return 0
+}
+
+fn binding_pattern(st: CompilerState, pos: i64, ty: i64, mode: i64, subject: String) -> PatternPlan {
+    let plan: PatternPlan = pattern_plan("(bool 1)", "_")
+    if !str_eq(token_text(st, pos), "_") {
+        if ty == 3 {
+            report_error_at(st, pos, "E0844", "cannot bind a void payload")
+        }
+        let binding: i64 = ivec_new()
+        let values: i64 = svec_new()
+        let _position: i64 = ivec_push(binding, pos)
+        let _type: i64 = ivec_push(binding, ty)
+        let _mode: i64 = ivec_push(binding, mode)
+        let _expressions: i64 = ivec_push(binding, values)
+        let _value: i64 = svec_push(values, subject)
+        let _binding: i64 = ivec_push(plan.bindings, binding)
+    }
+    return plan
+}
+
+fn pattern_literal(st: CompilerState, pos: i64, ty: i64, subject: String) -> PatternPlan {
+    let word: String = peek_text(st)
+    let kind: i64 = peek_kind(st)
+    if at_kw(st, "true") || at_kw(st, "false") {
+        advance(st)
+        if ty != 2 { report_error_at(st, pos, "E0844", "boolean pattern requires a bool subject") }
+        let mut value: String = "(bool 0)"
+        if str_eq(word, "true") { value = "(bool 1)" }
+        return pattern_plan("(bin == " ++ subject ++ " " ++ value ++ ")", word)
+    }
+    if kind == 5 {
+        advance(st)
+        if ty != 16 { report_error_at(st, pos, "E0844", "character pattern requires a char subject") }
+        return pattern_plan("(bin == " ++ subject ++ " (scalar char " ++ word ++ "))", word)
+    }
+    let negative: bool = consume_kind(st, 45)
+    let mut number_ty: i64 = ty
+    if !is_integer_type(ty) {
+        report_error_at(st, pos, "E0844", "integer pattern requires an integer subject")
+        number_ty = 0
+    }
+    let value: String = integer_literal_text(st, cur_pos(st), number_ty, negative)
+    advance(st)
+    let literal: String = "(scalar " ++ ty_to_kir(st, number_ty) ++ " " ++ value ++ ")"
+    return pattern_plan("(bin == " ++ subject ++ " " ++ literal ++ ")", value)
+}
+
+fn pattern_field(subject: String, field: String, index: i64) -> String {
+    return "(field " ++ subject ++ " " ++ field ++ " " ++ i64_text(index) ++ ")"
+}
+
+fn parse_struct_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPlan {
+    let pos: i64 = cur_pos(st)
+    let name: String = peek_text(st)
+    advance(st)
+    advance(st)
+    let owner: i64 = lookup_aggregate(st, name)
+    if !is_struct_type(st, ty) || (owner != ty && !str_eq(aggregate_base_name(st, ty), name)) {
+        report_error_at(st, pos, "E0844", "struct pattern `" ++ name ++ "` is incompatible with " ++ type_name(st, ty))
+    }
+    let used: i64 = ivec_new()
+    let merged: i64 = ivec_new()
+    let mut condition: String = "(bool 1)"
+    let mut rest: bool = false
+    let fields: i64 = svec_new()
+    while peek_kind(st) != 125 && peek_kind(st) != 0 {
+        if consume_kind(st, 20) {
+            if rest || (peek_kind(st) != 125 && (peek_kind(st) != 44 || peek_kind_at(st, 1) != 125)) {
+                report_error_at(st, cur_pos(st) - 1, "E0841", "struct rest must appear once, after named fields")
+            }
+            rest = true
+        } else {
+            let field_pos: i64 = cur_pos(st)
+            let field: String = peek_text(st)
+            if !expect_kind(st, 1, "a struct pattern field") { break }
+            let index: i64 = lookup_member(st, ty, field)
+            if index < 0 || contains_number(used, index) {
+                report_error_at(st, field_pos, "E0841", "unknown or duplicate struct pattern field `" ++ field ++ "`")
+            }
+            let _used: i64 = ivec_push(used, index)
+            let field_ty: i64 = ivec_get(member_types(st, ty), index)
+            let value: String = pattern_field(subject, field, index)
+            let mut part: PatternPlan = pattern_plan("(bool 1)", "_")
+            if consume_kind(st, 58) {
+                part = parse_pattern(st, field_ty, value)
+            } else {
+                part = binding_pattern(st, field_pos, field_ty, 0, value)
+            }
+            if !str_eq(part.key, "_") {
+                let _field: i64 = svec_push(fields, field ++ ":" ++ part.key)
+            }
+            condition = pattern_and(condition, part.condition)
+            append_pattern_bindings(st, merged, part.bindings)
+        }
+        if !consume_kind(st, 44) { break }
+    }
+    let _close: bool = expect_kind(st, 125, "`}` after struct pattern")
+    if !rest && ivec_len(used) != svec_len(member_names(st, ty)) {
+        report_error_at(st, pos, "E0841", "struct pattern requires remaining fields or `..`")
+    }
+    let mut key: String = "_"
+    if !str_eq(condition, "(bool 1)") {
+        key = name ++ "{" ++ bmeta_join(fields, ",") ++ "}"
+    }
+    return PatternPlan { condition: condition, key: key, bindings: merged }
+}
+
+fn slice_expression(st: CompilerState, ty: i64, op: String, args: String) -> String {
+    if ty == 1 {
+        let mut runtime: String = "keel_str_byte_len"
+        if str_eq(op, "SLICE_BYTE") { runtime = "keel_str_byte_at" }
+        if str_eq(op, "SLICE_SUB") { runtime = "keel_str_slice_cstr" }
+        if !pattern_keys_have(st.pattern_runtime, runtime) {
+            let _runtime: i64 = svec_push(st.pattern_runtime, runtime)
+        }
+        let mut value: String = "(call " ++ runtime ++ args ++ ")"
+        if str_eq(op, "SLICE_BYTE") { value = "(cast u8 " ++ value ++ ")" }
+        return value
+    }
+    return "(" ++ op ++ args ++ ")"
+}
+
+fn parse_slice_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPlan {
+    let pos: i64 = cur_pos(st)
+    advance(st)
+    let bytes: bool = ty == 1 || (aggregate_kind(st, ty) == 18 && type_component(st, ty, 0) == 9)
+    let valid: bool = ty == 1 || aggregate_kind(st, ty) == 18
+    if !valid {
+        report_error_at(st, pos, "E0844", "slice pattern requires a slice or String subject")
+    }
+    let mut element: i64 = 9
+    if ty != 1 { element = type_component(st, ty, 0) }
+    let parts: i64 = ivec_new()
+    let mut rest: i64 = -1
+    let mut width: i64 = 0
+    let mut after: i64 = 0
+    while peek_kind(st) != 93 && peek_kind(st) != 0 {
+        let start: i64 = cur_pos(st)
+        let mut size: i64 = 1
+        let mut mode: i64 = 0
+        if consume_kind(st, 20) {
+            if rest >= 0 {
+                report_error_at(st, start, "E0842", "slice pattern has more than one rest segment")
+            } else {
+                rest = ivec_len(parts)
+            }
+            if peek_kind(st) == 1 { advance(st) }
+            size = 0
+        } else if peek_kind(st) == 1 && peek_kind_at(st, 1) == 58 {
+            advance(st)
+            advance(st)
+            let negative: bool = consume_kind(st, 45)
+            if peek_kind(st) == 2 {
+                size = annotation_small_integer(st, cur_pos(st))
+                advance(st)
+            } else {
+                size = -1
+            }
+            if !bytes || negative || size <= 0 {
+                report_error_at(st, start, "E0843", "fixed-width pattern requires positive width on a byte slice or String")
+                size = 1
+            }
+            mode = 1
+        } else {
+            // Identify the end of this element before calculating suffix offsets.
+            let mut depth: i64 = 0
+            while peek_kind(st) != 0 {
+                let kind: i64 = peek_kind(st)
+                if depth == 0 && (kind == 44 || kind == 93) { break }
+                if kind == 40 || kind == 91 || kind == 123 { depth += 1 }
+                if kind == 41 || kind == 93 || kind == 125 { depth -= 1 }
+                advance(st)
+            }
+        }
+        let part: i64 = ivec_new()
+        let _pos: i64 = ivec_push(part, start)
+        let _end: i64 = ivec_push(part, cur_pos(st))
+        let _size: i64 = ivec_push(part, size)
+        let _mode: i64 = ivec_push(part, mode)
+        let _part: i64 = ivec_push(parts, part)
+        width += size
+        if rest >= 0 { after += size }
+        if !consume_kind(st, 44) { break }
+    }
+    let _close: bool = expect_kind(st, 93, "`]` after slice pattern")
+    let end: i64 = cur_pos(st)
+    let length: String = slice_expression(st, ty, "SLICE_LEN", " " ++ subject)
+    let mut comparison: String = "=="
+    if rest >= 0 { comparison = ">=" }
+    let mut condition: String = "(bin " ++ comparison ++ " " ++ length ++ " (int " ++ i64_text(width) ++ "))"
+    let bindings: i64 = ivec_new()
+    let keys: i64 = svec_new()
+    let mut offset: i64 = 0
+    let mut i: i64 = 0
+    while i < ivec_len(parts) {
+        let part: i64 = ivec_get(parts, i)
+        let part_pos: i64 = ivec_get(part, 0)
+        let size: i64 = ivec_get(part, 2)
+        let mut index: String = "(int " ++ i64_text(offset) ++ ")"
+        if rest >= 0 && i > rest {
+            index = "(bin - " ++ length ++ " (int " ++ i64_text(width - offset) ++ "))"
+        }
+        let mut plan: PatternPlan = pattern_plan("(bool 1)", "_")
+        if size == 0 {
+            if ivec_get(part, 1) > part_pos + 1 {
+                let limit: String = "(bin - " ++ length ++ " (int " ++ i64_text(after) ++ "))"
+                let value: String = slice_expression(st, ty, "SLICE_SUB", " " ++ subject ++ " " ++ index ++ " " ++ limit)
+                plan = binding_pattern(st, part_pos + 1, ty, 0, value)
+            }
+        } else if ivec_get(part, 3) != 0 {
+            let limit: String = "(bin + " ++ index ++ " (int " ++ i64_text(size) ++ "))"
+            let value: String = slice_expression(st, ty, "SLICE_SUB", " " ++ subject ++ " " ++ index ++ " " ++ limit)
+            plan = binding_pattern(st, part_pos, ty, 0, value)
+        } else {
+            set_pos(st, part_pos)
+            let value: String = slice_expression(st, ty, "SLICE_BYTE", " " ++ subject ++ " " ++ index)
+            plan = parse_pattern(st, element, value)
+            if cur_pos(st) != ivec_get(part, 1) {
+                report_error_at(st, cur_pos(st), "E0844", "invalid slice element pattern")
+            }
+        }
+        let _key: i64 = svec_push(keys, plan.key)
+        condition = pattern_and(condition, plan.condition)
+        append_pattern_bindings(st, bindings, plan.bindings)
+        offset += size
+        i += 1
+    }
+    set_pos(st, end)
+    let mut key: String = "slice:" ++ i64_text(width)
+    if rest >= 0 { key = key ++ "+" }
+    let mut j: i64 = 0
+    while j < svec_len(keys) {
+        if !str_eq(svec_get(keys, j), "_") {
+            key = key ++ ":" ++ bmeta_join(keys, ",")
+            break
+        }
+        j += 1
+    }
+    if str_eq(key, "slice:0+") { key = "_" }
+    return PatternPlan { condition: condition, key: key, bindings: bindings }
+}
+
+// KIR's existing variant operations extract payloads only on a matching tag.
+// Each subpattern reads that payload from the saved scrutinee.
+fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPlan {
+    let pos: i64 = cur_pos(st)
+    let word: String = peek_text(st)
+    let mut record: String = ""
+    let mut key: String = word
+    let mut arity: i64 = 0
+    let payload: i64 = ivec_new()
+    let mut wrapped: bool = false
+    if str_eq(word, "None") || str_eq(word, "Some") || str_eq(word, "Ok") || str_eq(word, "Err") {
+        advance(st)
+        wrapped = true
+        let option: bool = str_eq(word, "None") || str_eq(word, "Some")
+        if (option && aggregate_kind(st, ty) != 4) || (!option && aggregate_kind(st, ty) != 5) {
+            report_error_at(st, pos, "E0844", "pattern `" ++ word ++ "` cannot match " ++ type_name(st, ty))
+        }
+        if str_eq(word, "Some") { record = "some" }
+        if str_eq(word, "None") { record = "none" }
+        if str_eq(word, "Ok") { record = "ok" }
+        if str_eq(word, "Err") { record = "err" }
+        if !str_eq(word, "None") {
+            let mut index: i64 = 0
+            if str_eq(word, "Err") { index = 1 }
+            let _type: i64 = ivec_push(payload, type_component(st, ty, index))
+            arity = 1
+        }
+    } else {
+        let mut owner: i64 = ty
+        if !consume_kind(st, 46) {
+            advance(st)
+            if !str_eq(aggregate_base_name(st, ty), word) { owner = lookup_aggregate(st, word) }
+            if peek_kind(st) == 91 {
+                owner = instantiate_aggregate(st, pos, word, parse_type_arguments(st))
+            }
+            let _dot: bool = expect_kind(st, 46, "`.` in enum pattern")
+        }
+        let variant: String = peek_text(st)
+        if consume_kind(st, 1) {
+            if aggregate_kind(st, owner) == 6 {
+                let members: i64 = member_types(st, owner)
+                owner = -1
+                let mut i: i64 = 0
+                while i < ivec_len(members) {
+                    let candidate: i64 = ivec_get(members, i)
+                    if lookup_member(st, candidate, variant) >= 0 {
+                        if owner >= 0 { break }
+                        owner = candidate
+                    }
+                    i += 1
+                }
+                if i < ivec_len(members) { owner = -1 }
+            }
+            let slot: i64 = lookup_member(st, owner, variant)
+            let union_member: i64 = error_member_index(st, ty, owner)
+            if slot >= 0 && aggregate_kind(st, owner) == 3 && (owner == ty || union_member >= 0) {
+                let name: String = aggregate_name(st, owner)
+                key = name ++ "." ++ variant
+                record = "variant:" ++ name ++ ":" ++ i64_text(slot)
+                if union_member >= 0 { record = "errunion:" ++ i64_text(union_member) ++ ":" ++ name ++ ":" ++ i64_text(slot) }
+                let types: i64 = ivec_get(member_types(st, owner), slot)
+                while arity < ivec_len(types) {
+                    let _type: i64 = ivec_push(payload, ivec_get(types, arity))
+                    arity += 1
+                }
+            }
+        }
+        if str_eq(record, "") {
+            report_error_at(st, pos, "E0844", "enum pattern cannot match " ++ type_name(st, ty))
+        }
+    }
+    let condition_record: String = variant_pattern_record(st, record, payload, -1, "")
+    let mut condition: String = "(match_expr bool " ++ subject ++ " (arm " ++ condition_record ++ " (bool 1)) (default (bool 0)))"
+    let bindings: i64 = ivec_new()
+    let mut count: i64 = 0
+    if consume_kind(st, 40) {
+        while peek_kind(st) != 41 && peek_kind(st) != 0 {
+            let part_ty: i64 = ivec_get(payload, count)
+            let name: String = new_temporary(st)
+            let extract: String = variant_pattern_record(st, record, payload, count, name)
+            let mut value: String = "(void)"
+            if part_ty >= 0 && part_ty != 3 {
+                let fallback: String = pattern_unreachable_value(st, part_ty)
+                value = "(match_expr " ++ ty_to_kir(st, part_ty) ++ " " ++ subject ++ " (arm " ++ extract ++ " (var " ++ name ++ ")) (default " ++ fallback ++ "))"
+            }
+            let plan: PatternPlan = parse_pattern(st, part_ty, value)
+            if !str_eq(plan.key, "_") {
+                key = key ++ ":" ++ i64_text(count) ++ "=" ++ plan.key
+            }
+            condition = pattern_and(condition, plan.condition)
+            append_pattern_bindings(st, bindings, plan.bindings)
+            count += 1
+            if !consume_kind(st, 44) { break }
+        }
+        let _close: bool = expect_kind(st, 41, "`)` after variant pattern")
+    }
+    if count != arity && !(wrapped && count == 0 && ivec_get(payload, 0) == 3) {
+        report_error_at(st, pos, "E0844", "variant pattern expects " ++ i64_text(arity) ++ " payload pattern(s)")
+    }
+    return PatternPlan { condition: condition, key: key, bindings: bindings }
+}
+
+fn variant_pattern_record(st: CompilerState, record: String, payload: i64, selected: i64, name: String) -> String {
+    let out: i64 = buf_new()
+    buf_push_str(out, record)
+    let mut i: i64 = 0
+    while i < ivec_len(payload) {
+        if i == 0 { buf_push_str(out, ":") } else { buf_push_str(out, ",") }
+        let mut binding: String = "_"
+        if i == selected { binding = name }
+        buf_push_str(out, binding ++ ":" ++ ty_to_kir(st, ivec_get(payload, i)))
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn parse_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPlan {
+    let pos: i64 = cur_pos(st)
+    let kind: i64 = peek_kind(st)
+    if kind == 91 { return parse_slice_pattern(st, ty, subject) }
+    if kind == 1 && peek_kind_at(st, 1) == 123 { return parse_struct_pattern(st, ty, subject) }
+    if at_kw(st, "true") || at_kw(st, "false") || kind == 2 || kind == 5 || (kind == 45 && peek_kind_at(st, 1) == 2) {
+        return pattern_literal(st, pos, ty, subject)
+    }
+    if kind == 46 || (kind == 1 && (peek_kind_at(st, 1) == 46 || peek_kind_at(st, 1) == 91)) ||
+        at_kw(st, "None") || at_kw(st, "Some") || at_kw(st, "Ok") || at_kw(st, "Err") {
+        return parse_variant_pattern(st, ty, subject)
+    }
+    let mut mode: i64 = 0
+    if consume_kw(st, "mut") { mode = 1 } else if consume_kw(st, "move") { mode = 2 }
+    let binding_pos: i64 = cur_pos(st)
+    if !consume_kind(st, 1) {
+        report_error_at(st, pos, "E0844", "expected a pattern")
+        return pattern_plan("(bool 0)", "")
+    }
+    return binding_pattern(st, binding_pos, ty, mode, subject)
+}
+
+fn merge_pattern_alternative(st: CompilerState, into: i64, from: i64, pos: i64) {
+    if ivec_len(into) != ivec_len(from) {
+        report_error_at(st, pos, "E0840", "OR-pattern alternatives bind different names")
+        return
+    }
+    let mut i: i64 = 0
+    while i < ivec_len(into) {
+        let binding: i64 = ivec_get(into, i)
+        let name: String = token_text(st, ivec_get(binding, 0))
+        let other: i64 = plan_binding_named(st, from, name)
+        if other == 0 || ivec_get(binding, 1) != ivec_get(other, 1) || ivec_get(binding, 2) != ivec_get(other, 2) {
+            report_error_at(st, pos, "E0840", "OR-pattern binding `" ++ name ++ "` changes name, type, or mode")
+            return
+        }
+        let _value: i64 = svec_push(ivec_get(binding, 3), svec_get(ivec_get(other, 3), 0))
+        i += 1
+    }
+}
+
+fn pattern_selector(conditions: i64) -> String {
+    let mut value: String = "(int -1)"
+    let mut i: i64 = svec_len(conditions)
+    while i > 0 {
+        i -= 1
+        value = "(ifexpr i64 " ++ svec_get(conditions, i) ++ " (int " ++ i64_text(i) ++ ") " ++ value ++ ")"
+    }
+    return value
+}
+
+fn pattern_bindings_kir(st: CompilerState, bindings: i64, selector: String) -> String {
+    let out: i64 = buf_new()
+    let mut i: i64 = 0
+    while i < ivec_len(bindings) {
+        let binding: i64 = ivec_get(bindings, i)
+        let ty: String = ty_to_kir(st, ivec_get(binding, 1))
+        let values: i64 = ivec_get(binding, 3)
+        let name: String = svec_get(values, svec_len(values) - 1)
+        let mut j: i64 = svec_len(values) - 3
+        let mut value: String = svec_get(values, j + 1)
+        while j >= 0 {
+            value = "(ifexpr " ++ ty ++ " (bin == " ++ selector ++ " (int " ++ i64_text(j) ++ ")) " ++ svec_get(values, j) ++ " " ++ value ++ ")"
+            j -= 1
+        }
+        buf_push_str(out, " (let " ++ name ++ " " ++ ty ++ " " ++ value ++ ")")
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn pattern_keys_have(keys: i64, needle: String) -> bool {
+    let mut i: i64 = 0
+    while i < svec_len(keys) {
+        if str_eq(svec_get(keys, i), needle) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn pattern_covered(keys: i64, needle: String) -> bool {
+    if pattern_keys_have(keys, "_") || pattern_keys_have(keys, needle) { return true }
+    let prefix: i64 = buf_new()
+    let mut i: i64 = 0
+    while i < str_len(needle) {
+        let byte: i64 = str_at(needle, i)
+        if i > 6 && str_starts_with(needle, "slice:") && (byte == 43 || byte == 58) {
+            break
+        }
+        if byte == 58 && !str_starts_with(needle, "slice:") { break }
+        buf_push_byte(prefix, byte)
+        i += 1
+    }
+    let general: String = buf_as_str(prefix)
+    if !str_starts_with(needle, "slice:") && pattern_keys_have(keys, general) { return true }
+    if str_starts_with(needle, "slice:") {
+        let width: i64 = pattern_width(general)
+        let mut k: i64 = 0
+        while k < svec_len(keys) {
+            let prior: String = svec_get(keys, k)
+            let min: i64 = pattern_width(prior)
+            if min >= 0 && min <= width && str_at(prior, str_len(prior) - 1) == 43 {
+                return true
+            }
+            k += 1
+        }
+    }
+    return false
+}
+
+fn pattern_width(key: String) -> i64 {
+    if !str_starts_with(key, "slice:") { return -1 }
+    let mut i: i64 = 6
+    let mut width: i64 = 0
+    while is_digit(str_at(key, i)) {
+        width = width * 10 + str_at(key, i) - 48
+        i += 1
+    }
+    return width
+}
+
+fn pattern_witness(st: CompilerState, ty: i64, keys: i64) -> String {
+    if pattern_keys_have(keys, "_") { return "" }
+    let kind: i64 = aggregate_kind(st, ty)
+    if ty == 2 {
+        if !pattern_covered(keys, "false") { return "false" }
+        if !pattern_covered(keys, "true") { return "true" }
+        return ""
+    }
+    if kind == 4 {
+        if !pattern_covered(keys, "None") { return "None" }
+        if !pattern_covered(keys, "Some") { return "Some(_)" }
+        return ""
+    }
+    if kind == 5 {
+        if !pattern_covered(keys, "Ok") { return "Ok(_)" }
+        if !pattern_covered(keys, "Err") { return "Err(_)" }
+        return ""
+    }
+    if kind == 3 {
+        return enum_pattern_witness(st, ty, keys)
+    }
+    if kind == 6 {
+        let members: i64 = member_types(st, ty)
+        let mut i: i64 = 0
+        while i < ivec_len(members) {
+            let witness: String = enum_pattern_witness(st, ivec_get(members, i), keys)
+            if !str_eq(witness, "") { return witness }
+            i += 1
+        }
+        return ""
+    }
+    if ty == 1 || kind == 18 {
+        let mut width: i64 = 0
+        while pattern_covered(keys, "slice:" ++ i64_text(width)) {
+            if pattern_covered(keys, "slice:" ++ i64_text(width) ++ "+") { return "" }
+            width += 1
+        }
+        let out: i64 = buf_new()
+        buf_push_str(out, "[")
+        let mut i: i64 = 0
+        while i < width {
+            if i > 0 { buf_push_str(out, ", ") }
+            buf_push_str(out, "_")
+            i += 1
+        }
+        buf_push_str(out, "]")
+        return buf_as_str(out)
+    }
+    if is_integer_type(ty) || ty == 16 {
+        let mut value: i64 = 0
+        while pattern_keys_have(keys, i64_text(value)) { value += 1 }
+        return i64_text(value)
+    }
+    if is_struct_type(st, ty) { return aggregate_name(st, ty) ++ " { .. }" }
+    return "_"
+}
+
+fn enum_pattern_witness(st: CompilerState, ty: i64, keys: i64) -> String {
+    let names: i64 = member_names(st, ty)
+    let mut i: i64 = 0
+    while i < svec_len(names) {
+        let variant: String = aggregate_name(st, ty) ++ "." ++ svec_get(names, i)
+        if !pattern_covered(keys, variant) { return variant }
+        i += 1
+    }
+    return ""
+}
+
+fn pattern_unreachable_value(st: CompilerState, ty: i64) -> String {
+    if !contains_number(st.pattern_unreachable_types, ty) {
+        let _type: i64 = ivec_push(st.pattern_unreachable_types, ty)
+    }
+    return "(call $pattern.unreachable." ++ i64_text(ty) ++ ")"
+}
+
+fn emit_pattern_runtime(st: CompilerState) {
+    let mut j: i64 = 0
+    while j < ivec_len(st.pattern_unreachable_types) {
+        let ty: i64 = ivec_get(st.pattern_unreachable_types, j)
+        emit_line(st, "FN $pattern.unreachable." ++ i64_text(ty) ++ " " ++ ty_to_kir(st, ty))
+        emit_line(st, "EXPR (call keel_trap (str \"invalid pattern payload\"))")
+        emit_line(st, "ENDFN")
+        j += 1
+    }
+    let mut i: i64 = 0
+    while i < svec_len(st.pattern_runtime) {
+        let name: String = svec_get(st.pattern_runtime, i)
+        if lookup_fn(st, name) < 0 {
+            let mut signature: String = " i64 str"
+            if str_eq(name, "keel_str_byte_at") { signature = " i64 str i64" }
+            if str_eq(name, "keel_str_slice_cstr") { signature = " str str i64 i64" }
+            emit_line(st, "EXT " ++ name ++ signature)
+        }
+        i += 1
+    }
+}

@@ -147,14 +147,13 @@ fn flow_match_arm_end(st: CompilerState, match_graph: i64) {
     }
 }
 
-fn flow_match_route(st: CompilerState, match_graph: i64, keys: i64, count: i64, key: String) {
+fn flow_match_route(st: CompilerState, match_graph: i64, routes: i64, key: String) {
     let entries: i64 = ivec_get(match_graph, 2)
     let retries: i64 = ivec_get(match_graph, 3)
     let mut from: i64 = ivec_get(match_graph, 0)
     let mut i: i64 = 0
-    while from >= 0 && i < count {
-        let candidate: String = svec_get(keys, i)
-        if str_eq(key, candidate) || str_eq(candidate, "_") {
+    while from >= 0 && i < ivec_len(routes) {
+        if pattern_covered(ivec_get(routes, i), key) {
             flow_link(st, from, ivec_get(entries, i))
             from = ivec_get(retries, i)
         }
@@ -162,19 +161,21 @@ fn flow_match_route(st: CompilerState, match_graph: i64, keys: i64, count: i64, 
     }
 }
 
-fn flow_match_end(st: CompilerState, match_graph: i64, keys: i64, count: i64) {
-    if match_graph == 0 {
-        return
-    }
+fn flow_pattern_match_end(st: CompilerState, match_graph: i64, routes: i64) {
+    if match_graph == 0 { return }
     let key: String = svec_get(ivec_get(match_graph, 4), 0)
-    flow_match_route(st, match_graph, keys, count, key)
+    flow_match_route(st, match_graph, routes, key)
     if str_eq(key, "") {
-        // A failed guard may advance only to an arm matching the same tag.
         let mut i: i64 = 0
-        while i < count {
-            let candidate: String = svec_get(keys, i)
-            if !str_eq(candidate, "_") {
-                flow_match_route(st, match_graph, keys, count, candidate)
+        while i < ivec_len(routes) {
+            let keys: i64 = ivec_get(routes, i)
+            let mut j: i64 = 0
+            while j < svec_len(keys) {
+                let candidate: String = svec_get(keys, j)
+                if !str_eq(candidate, "_") {
+                    flow_match_route(st, match_graph, routes, candidate)
+                }
+                j += 1
             }
             i += 1
         }
@@ -282,6 +283,10 @@ fn explicit_move(st: CompilerState, pos: i64) -> bool {
 }
 
 fn flow_value_use(st: CompilerState, pos: i64, value: String, ty: i64, use: i64) {
+    if read_state_cell(st.guard_depth) > 0 && (use == 2 || (use == 9 && type_is_unique(st, ty))) {
+        report_error_at(st, pos, "E0845", "match guard cannot consume a borrowed value")
+        return
+    }
     if explicit_move(st, pos) {
         return
     }

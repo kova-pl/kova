@@ -8,6 +8,7 @@ import generics
 import scalar_literals
 import value_equality
 import move_flow
+import patterns
 
 // ── Expression Parser (Pratt / Precedence Climbing -> KIR S-expr) ─────────────
 
@@ -1194,6 +1195,9 @@ fn parse_unary(st: CompilerState) -> String {
     set_block_exit(st, false)
     let pos: i64 = cur_pos(st)
     if consume_kw(st, "move") {
+        if read_state_cell(st.guard_depth) > 0 {
+            report_error_at(st, pos, "E0845", "match guard cannot move a value")
+        }
         let operand: String = parse_unary(st)
         flow_move_operand(st, pos, operand)
         return operand
@@ -1770,6 +1774,9 @@ fn assignment_kind(st: CompilerState) -> i64 {
 
 fn parse_assignment(st: CompilerState, op: i64) {
     let pos: i64 = cur_pos(st)
+    if read_state_cell(st.guard_depth) > 0 {
+        report_error_at(st, pos, "E0845", "match guard cannot mutate a binding")
+    }
     let name: String = peek_text(st)
     advance(st)
     let id: i64 = lookup_var(st, name)
@@ -2770,70 +2777,39 @@ fn match_wrapper_pattern(st: CompilerState, pos: i64, ty: i64, name: String) -> 
     return tag ++ ":" ++ binding ++ ":" ++ ty_to_kir(st, payload)
 }
 
-fn match_required_arms(st: CompilerState, ty: i64) -> i64 {
-    let kind: i64 = aggregate_kind(st, ty)
-    if ty == 2 || kind == 4 || kind == 5 {
-        return 2
+fn pattern_match_branch(arms: i64, index: i64, prefix: String, result_type: String, value_mode: bool) -> String {
+    let body: String = prefix ++ svec_get(ivec_get(arms, 1), index)
+    let tail: String = svec_get(ivec_get(arms, 0), index)
+    if !value_mode && !str_eq(tail, "") {
+        return "(with_expr void none " ++ kir_block(body ++ " (expr " ++ tail ++ ")", "") ++ ")"
     }
-    if kind == 3 {
-        return svec_len(member_names(st, ty))
-    }
-    if kind == 6 {
-        let members: i64 = member_types(st, ty)
-        let mut count: i64 = 0
-        let mut i: i64 = 0
-        while i < ivec_len(members) {
-            count += svec_len(member_names(st, ivec_get(members, i)))
-            i += 1
-        }
-        return count
-    }
-    return -1
+    if str_eq(body, "") && !str_eq(tail, "") { return tail }
+    return "(with_expr " ++ result_type ++ " none " ++ kir_block(body, tail) ++ ")"
 }
 
-fn kir_match_arm(pattern: String, branch: String) -> String {
-    if str_eq(pattern, "DEFAULT") {
-        return " (default " ++ branch ++ ")"
-    }
-    return " (arm " ++ str_slice(pattern, 4, str_len(pattern)) ++ " " ++ branch ++ ")"
-}
-
-fn match_arm_branch(arms: i64, index: i64, value_mode: bool) -> String {
-    if value_mode {
-        return branch_at(arms, index)
-    }
-    return effect_branch(arms, index)
-}
-
-fn guarded_match(patterns: i64, guards: i64, arms: i64, count: i64, scrutinee: String, result_type: String, value_mode: bool) -> String {
-    let match_result: String = "(match_expr " ++ result_type ++ " " ++ scrutinee
+fn lower_pattern_match(plans: i64, arms: i64, result_type: String, value_mode: bool) -> String {
     let mut fallback: String = ""
-    let mut i: i64 = count - 1
-    while i >= 0 {
-        let pattern: String = svec_get(patterns, i)
-        let mut branch: String = match_arm_branch(arms, i, value_mode)
-        let mut condition: String = svec_get(guards, i)
-        let wildcard: bool = str_eq(pattern, "DEFAULT")
-        if str_eq(condition, "") {
-            if wildcard {
-                fallback = branch
-            } else {
-                let mut otherwise: String = ""
-                if !str_eq(fallback, "") {
-                    otherwise = kir_match_arm("DEFAULT", fallback)
-                }
-                fallback = match_result ++ kir_match_arm(pattern, branch) ++ otherwise ++ ")"
-            }
-        } else {
-            if !wildcard {
-                // Bind the payload for the guard only when the pattern matches.
-                // Rebind it for the selected body without evaluating the guard again.
-                condition = "(match_expr bool " ++ scrutinee ++ kir_match_arm(pattern, condition) ++ " (default (bool 0)))"
-                branch = match_result ++ kir_match_arm(pattern, branch) ++ ")"
-            }
-            fallback = "(ifexpr " ++ result_type ++ " " ++ condition ++ " " ++ branch ++ " " ++ fallback ++ ")"
-        }
+    let mut i: i64 = ivec_len(plans)
+    while i > 0 {
         i -= 1
+        let plan: i64 = ivec_get(plans, i)
+        let selection: String = svec_get(plan, 0)
+        let matches: String = svec_get(plan, 1)
+        let bindings: String = svec_get(plan, 2)
+        let guard: String = svec_get(plan, 3)
+        let branch: String = pattern_match_branch(arms, i, bindings, result_type, value_mode)
+        let mut value: String = branch
+        if !str_eq(fallback, "") {
+            let mut condition: String = matches
+            if !str_eq(guard, "") {
+                condition = pattern_and(matches, kir_branch(bindings, guard))
+            }
+            value = "(ifexpr " ++ result_type ++ " " ++ condition ++ " " ++ branch ++ " " ++ fallback ++ ")"
+        }
+        fallback = value
+        if !str_eq(selection, "") {
+            fallback = "(with_expr " ++ result_type ++ " none " ++ kir_block(selection, value) ++ ")"
+        }
     }
     return fallback
 }
@@ -2844,85 +2820,140 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
     let subject_pos: i64 = cur_pos(st)
     let scrutinee: String = parse_expected(st, -1)
     let ty: i64 = get_last_ty(st)
-    flow_value_use(st, subject_pos, scrutinee, ty, 9)
-    set_last_ty(st, -1)
     if !expect_kind(st, 123, "`{` before match arms") {
+        set_last_ty(st, -1)
         return "(void)"
     }
     if ty == 3 {
-        report_error_at(st, pos, "E0202", "cannot match a void value")
+        report_error_at(st, pos, "E0844", "cannot match a void value")
     }
-    let patterns: i64 = svec_new()
-    let guards: i64 = svec_new()
-    let keys: i64 = svec_new()
+    let subject: String = temporary_value(st, ty, scrutinee)
+    let plans: i64 = ivec_new()
+    let coverage: i64 = svec_new()
+    let routes: i64 = ivec_new()
     let arm_positions: i64 = ivec_new()
     let arms: i64 = operand_list()
     let match_flow: i64 = flow_match_start(st, scrutinee)
-    let required: i64 = match_required_arms(st, ty)
-    let mut covered: i64 = 0
-    let mut exhaustive: bool = false
-    let mut has_guard: bool = false
-    let mut emitted_arms: i64 = 0
+    let mut missing: String = pattern_witness(st, ty, coverage)
     let mut arms_exit: bool = true
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
+        let errors: i64 = error_count(st)
         let arm_pos: i64 = cur_pos(st)
         let base: i64 = var_count(st)
         flow_match_arm(st, match_flow)
-        let pattern: String = parse_match_pattern(st, ty, keys)
+        let first: PatternPlan = parse_pattern(st, ty, subject)
+        let conditions: i64 = svec_new()
+        let keys: i64 = svec_new()
+        let _first_condition: i64 = svec_push(conditions, first.condition)
+        let _first_key: i64 = svec_push(keys, first.key)
+        while consume_kind(st, 124) {
+            let alternative: i64 = cur_pos(st)
+            let other: PatternPlan = parse_pattern(st, ty, subject)
+            merge_pattern_alternative(st, first.bindings, other.bindings, alternative)
+            let _condition: i64 = svec_push(conditions, other.condition)
+            let _key: i64 = svec_push(keys, other.key)
+        }
+        if error_count(st) != errors {
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+
+        let guarded: bool = consume_kw(st, "if")
+        let unique: bool = type_is_unique(st, ty)
+        let mut commit_move: bool = unique
+        let mut i: i64 = 0
+        while i < ivec_len(first.bindings) {
+            let binding: i64 = ivec_get(first.bindings, i)
+            let bind_pos: i64 = ivec_get(binding, 0)
+            let bind_ty: i64 = ivec_get(binding, 1)
+            let bind_mode: i64 = ivec_get(binding, 2)
+            let name: String = reg_var(st, bind_pos, bind_ty, 0)
+            let _kir: i64 = svec_push(ivec_get(binding, 3), name)
+            if bind_mode == 2 { commit_move = true }
+            i += 1
+        }
         let mut guard: String = ""
-        if !str_eq(pattern, "") && consume_kw(st, "if") {
+        if guarded {
             let guard_pos: i64 = cur_pos(st)
+            let depth: i64 = read_state_cell(st.guard_depth)
+            write_state_cell(st.guard_depth, depth + 1)
             guard = parse_scoped_expr(st, 2)
+            write_state_cell(st.guard_depth, depth)
             let _bool: bool = require_type(st, guard_pos, 2, get_last_ty(st), "match guard")
         }
-        if str_eq(pattern, "") || !expect_kind(st, 21, "`=>` after the pattern") {
+        if !expect_kind(st, 21, "`=>` after the pattern") {
             restore_vars(st, base)
             set_last_ty(st, -1)
             return "(void)"
         }
-        let count: i64 = svec_len(keys)
-        let key: String = svec_get(keys, count - 1)
-        let guarded: bool = !str_eq(guard, "")
         flow_match_guard(st, match_flow, guard)
+        if commit_move {
+            flow_value_use(st, subject_pos, scrutinee, ty, 2)
+        } else {
+            flow_value_use(st, subject_pos, scrutinee, ty, 9)
+        }
+        i = 0
+        while i < ivec_len(first.bindings) {
+            let binding: i64 = ivec_get(first.bindings, i)
+            let bind_pos: i64 = ivec_get(binding, 0)
+            if ivec_get(binding, 2) == 1 { ivec_set(st.var_is_mut, base + i, 1) }
+            flow_binding_event(st, base + i, 3, bind_pos)
+            i += 1
+        }
+        let mut reachable: bool = false
+        i = 0
+        while i < svec_len(keys) {
+            let key: String = svec_get(keys, i)
+            reachable = reachable || !pattern_covered(coverage, key)
+            i += 1
+        }
+        if str_eq(missing, "") || !reachable {
+            report_error_at(st, arm_pos, "E0847", "unreachable match arm")
+        }
         if !guarded {
-            let mut j: i64 = 0
-            while j + 1 < count {
-                if str_eq(svec_get(guards, j), "") && str_eq(svec_get(keys, j), key) {
-                    report_error_at(st, arm_pos, "E0200", "duplicate match arm `" ++ key ++ "`")
-                    break
-                }
-                j += 1
+            i = 0
+            while i < svec_len(keys) {
+                let _covered: i64 = svec_push(coverage, svec_get(keys, i))
+                i += 1
             }
-            if j + 1 == count {
-                covered += 1
-            }
+            missing = pattern_witness(st, ty, coverage)
         }
         parse_branch(st, arms)
         flow_exit_bindings(st, base, arm_pos)
         flow_match_arm_end(st, match_flow)
-        let _pattern: i64 = svec_push(patterns, pattern)
-        let _guard: i64 = svec_push(guards, guard)
-        let _position: i64 = ivec_push(arm_positions, arm_pos)
         restore_vars(st, base)
-        if !exhaustive {
-            emitted_arms = count
-            arms_exit = arms_exit && block_exits(st)
-            has_guard = has_guard || guarded
-            exhaustive = !guarded && (str_eq(key, "_") || covered == required)
+
+        let mut selection: String = ""
+        let mut condition: String = first.condition
+        let mut selector: String = "(int 0)"
+        if svec_len(conditions) > 1 {
+            let local: String = new_temporary(st)
+            selection = " (let " ++ local ++ " i64 " ++ pattern_selector(conditions) ++ ")"
+            selector = "(var " ++ local ++ ")"
+            condition = "(bin >= " ++ selector ++ " (int 0))"
         }
-        let _comma: bool = consume_kind(st, 44)
+        let plan: i64 = svec_new()
+        let _selection: i64 = svec_push(plan, selection)
+        let _condition: i64 = svec_push(plan, condition)
+        let _bindings: i64 = svec_push(plan, pattern_bindings_kir(st, first.bindings, selector))
+        let _guard: i64 = svec_push(plan, guard)
+        let _plan: i64 = ivec_push(plans, plan)
+        let _route: i64 = ivec_push(routes, keys)
+        let _position: i64 = ivec_push(arm_positions, arm_pos)
+        arms_exit = arms_exit && block_exits(st)
+        let comma: bool = consume_kind(st, 44)
         while consume_kind(st, 59) {}
-        if peek_kind(st) != 125 && token_line(st, cur_pos(st)) == token_line(st, cur_pos(st) - 1) && !_comma {
+        if peek_kind(st) != 125 && token_line(st, cur_pos(st)) == token_line(st, cur_pos(st) - 1) && !comma {
             report_error_at(st, cur_pos(st), "E0101", "expected `,` between match arms")
             set_last_ty(st, -1)
             return "(void)"
         }
     }
     let _close: bool = expect_kind(st, 125, "`}` after match arms")
-    flow_match_end(st, match_flow, keys, emitted_arms)
-    let arm_count: i64 = svec_len(patterns)
-    if arm_count == 0 || !exhaustive {
-        report_error_at(st, pos, "E0202", "non-exhaustive match")
+    flow_pattern_match_end(st, match_flow, routes)
+    let exhaustive: bool = str_eq(missing, "")
+    if !exhaustive {
+        report_error_at(st, pos, "E0846", "non-exhaustive match; missing witness: " ++ missing)
     }
 
     let operand_types: i64 = ivec_get(arms, 2)
@@ -2931,7 +2962,7 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
     let mut result_ty: i64 = 3
     let mut inferred: bool = false
     let mut i: i64 = 0
-    while value_mode && i < arm_count {
+    while value_mode && i < ivec_len(plans) {
         if !str_eq(svec_get(tails, i), "") {
             let arm_ty: i64 = ivec_get(operand_types, i)
             if inferred {
@@ -2943,22 +2974,7 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
         }
         i += 1
     }
-    let result_type: String = ty_to_kir(st, result_ty)
-    let mut value: String = ""
-    if has_guard && exhaustive {
-        let saved: String = temporary_value(st, ty, scrutinee)
-        value = guarded_match(patterns, guards, arms, emitted_arms, saved, result_type, value_mode)
-    } else {
-        let result: i64 = buf_new()
-        buf_push_str(result, "(match_expr " ++ result_type ++ " " ++ scrutinee)
-        i = 0
-        while i < emitted_arms {
-            buf_push_str(result, kir_match_arm(svec_get(patterns, i), match_arm_branch(arms, i, value_mode)))
-            i += 1
-        }
-        buf_push_str(result, ")")
-        value = buf_as_str(result)
-    }
+    let value: String = lower_pattern_match(plans, arms, ty_to_kir(st, result_ty), value_mode)
     set_last_ty(st, result_ty)
     set_block_exit(st, exhaustive && arms_exit)
     if mode == 2 && block_exits(st) && !inferred {
