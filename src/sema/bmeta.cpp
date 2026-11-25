@@ -279,12 +279,9 @@ std::string render(const BmetaNominal& type) {
             "\"type\":" + quote(field.type) + "}";
     };
     std::vector<std::string> fields;
-    std::vector<std::string> layout;
     for (const auto& field : type.fields) fields.push_back(render_field(field));
-    for (const auto& field : type.layout) layout.push_back(render_field(field));
     return prefix + ",\"has_private_fields\":" + boolean(type.has_private_fields) +
-        ",\"layout_fingerprint\":" + quote(type.layout_fingerprint) + ",\"layout\":" + array(layout) +
-        ",\"pub_fields\":" + array(fields) + "}";
+        ",\"layout_fingerprint\":" + quote(type.layout_fingerprint) + ",\"pub_fields\":" + array(fields) + "}";
 }
 
 std::string render(const BmetaTrait& trait) {
@@ -497,6 +494,18 @@ std::vector<std::string> string_array(const Json& json) {
     return values;
 }
 
+std::vector<std::string> parameter_array(const Json& json) {
+    std::vector<std::string> values;
+    for (const auto& item : json.items()) {
+        if (auto parameter = item.text(item.at("name").text()); !parameter.empty()) {
+            values.push_back(std::move(parameter));
+        } else {
+            throw std::runtime_error("invalid type parameter");
+        }
+    }
+    return values;
+}
+
 std::vector<bool> flag_array(const Json& json) {
     std::vector<bool> values;
     for (const auto& item : json.items()) values.push_back(item.flag());
@@ -515,7 +524,7 @@ BmetaFnContract parse_signature(const Json& item) {
     result.receiver = item.at("receiver").flag();
     result.slot = item.at("slot").number<int64_t>().value_or(-1);
     result.ret_type = item.at("ret").text("void");
-    result.type_params = string_array(item.at("type_params"));
+    result.type_params = parameter_array(item.at("type_params"));
     result.param_types = string_array(item.at("params"));
     result.param_mut = flag_array(item.at("param_mut"));
     result.param_move = flag_array(item.at("param_move"));
@@ -548,7 +557,6 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
                 auto field_type = resolved ? semantic_type(sema.types, resolved->fields[i].type)
                                            : source_type(ast, field.type);
                 layout.push_back(field_type);
-                type.layout.push_back({field.is_pub ? field.name : "", field_type});
                 if (field.is_pub) type.fields.push_back({field.name, std::move(field_type)});
                 else type.has_private_fields = true;
             }
@@ -590,7 +598,6 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
             for (const auto method : decl->methods) {
                 const auto& fn = std::get<FnDecl>(ast.decls.get(method.index).kind);
                 auto contract = signature(ast, sema.types, fn, fn.name, nullptr);
-                if (contract.receiver && !fn.params.front().type.valid()) contract.param_types.front() = "dyn " + decl->name;
                 if (dynamic != sema.traits.end()) {
                     if (auto m = std::ranges::find(dynamic->second, fn.name, &TraitMethodSig::name); m != dynamic->second.end()) {
                         contract.slot = m - dynamic->second.begin();
@@ -680,7 +687,7 @@ bool BmetaReader::parse(std::string_view json, BmetaSummary& out, std::string& e
         result.package_name = summary.at("package").text();
         result.canonical_json = json;
         for (const auto& item : summary.at("aliases").items()) {
-            result.aliases.push_back({item.at("name").text(), item.at("target").text(), string_array(item.at("type_params"))});
+            result.aliases.push_back({item.at("name").text(), item.at("target").text(), parameter_array(item.at("type_params"))});
         }
         for (const bool is_enum : {false, true}) {
             for (const auto& item : summary.at(is_enum ? "enums" : "structs").items()) {
@@ -693,7 +700,7 @@ bool BmetaReader::parse(std::string_view json, BmetaSummary& out, std::string& e
                 type.is_repr_c = item.at("repr_c").flag();
                 type.has_private_fields = item.at("has_private_fields").flag();
                 type.layout_fingerprint = item.at("layout_fingerprint").text();
-                type.type_params = string_array(item.at("type_params"));
+                type.type_params = parameter_array(item.at("type_params"));
                 for (const auto& field : item.at("pub_fields").items()) {
                     type.fields.push_back({field.at("name").text(), field.at("type").text()});
                 }
@@ -711,7 +718,14 @@ bool BmetaReader::parse(std::string_view json, BmetaSummary& out, std::string& e
             for (const auto& assoc : item.at("associated_types").items()) {
                 trait.associated.push_back({assoc.at("name").text(), assoc.at("bound").text()});
             }
-            for (const auto& method : item.at("methods").items()) trait.methods.push_back(parse_signature(method));
+            for (const auto& method : item.at("methods").items()) {
+                auto signature = parse_signature(method);
+                if (method.at("receiver").source.empty() && !signature.param_types.empty()) {
+                    signature.receiver = signature.param_types.front() == "Self" ||
+                        signature.param_types.front() == "dyn " + trait.name;
+                }
+                trait.methods.push_back(std::move(signature));
+            }
             result.traits.push_back(std::move(trait));
         }
         for (const auto& item : summary.at("fns").items()) result.pub_fns.push_back(parse_signature(item));

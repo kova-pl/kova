@@ -1033,6 +1033,7 @@ pub fn weak() -> i64 { return 2 }
           read.pub_fns[0].param_types == std::vector<std::string>{"@no_alloc fn(i64)->i64"},
           "metadata preserves effect masks and nested function parameters");
     check(read.traits.size() == 1 && read.traits[0].methods[0].effect_mask == keel::NoSuspend &&
+          read.traits[0].methods[0].param_types == std::vector<std::string>{"Self"} &&
           read.impls.size() == 1 && read.impls[0].trait == "api.Source" && read.impls[0].receiver == "api.Box",
           "metadata preserves trait method effects and qualified implementation heads");
     check(read.nominals.size() == 3 && read.nominals[0].owner == "api" && read.nominals[0].is_unique &&
@@ -1090,6 +1091,17 @@ fn inject() -> i64 { return with (A: 1) { context.get(A) orelse 0 } }
     diagnose("package client; import api; type Alias = Box; impl Source for Alias {}", "E0720");
     diagnose("package api; import api; impl Source for Box {}", "E0721");
     diagnose("package client; import api; import duplicate; fn main() {}", "E0721");
+    std::ofstream(folder / "generic.bmeta") << R"({
+        "fingerprint":"2","summary":{"package":"generic","impls":[
+            {"trait":"api.Source","type":"api.Box[$0]"}
+        ]}}
+    )";
+    std::ofstream(folder / "concrete.bmeta") << R"({
+        "fingerprint":"3","summary":{"package":"concrete","impls":[
+            {"trait":"api.Source","type":"api.Box[i64]"}
+        ]}}
+    )";
+    diagnose("package client; import generic; import concrete; fn main() {}", "E0721");
     fs::remove_all(folder);
 }
 
