@@ -1,6 +1,7 @@
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
 #include "keel/build/resolver.hpp"
+#include "keel/build/registry.hpp"
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
 
@@ -239,6 +240,125 @@ void test_resolution() {
     check(!validate_links_native_unique({app, another}, err), "native linkage conflict across major versions");
 }
 
+void test_registry_and_lockfile() {
+    check(blake3_hex("") == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+          "BLAKE3 empty vector");
+    check(blake3_hex("abc") == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+          "BLAKE3 abc vector");
+    std::string input(8193, '\0');
+    for (size_t i = 0; i < input.size(); ++i) input[i] = static_cast<char>(i % 251);
+    check(blake3_hex(std::string_view(input).substr(0, 64)) ==
+          "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98", "BLAKE3 block");
+    check(blake3_hex(std::string_view(input).substr(0, 1024)) ==
+          "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7", "BLAKE3 exact chunk");
+    check(blake3_hex(std::string_view(input).substr(0, 1025)) ==
+          "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444", "BLAKE3 two chunks");
+    check(blake3_hex(input) == "bab6c09cb8ce8cf459261398d2e7aef35700bf488116ceb94a36d0f5f1b7bc3b",
+          "BLAKE3 multi-level tree");
+
+    std::string err;
+    check(sparse_index_rel_path("a") == "1/a" && sparse_index_rel_path("ab") == "2/ab" &&
+          sparse_index_rel_path("abc") == "3/a/abc" && sparse_index_rel_path("abcd") == "ab/cd/abcd" &&
+          sparse_index_rel_path("../a").empty(), "sparse index routing");
+    check(validate_sparse_index_url("sparse+https://pkg.example:8443/index/", err), err);
+    for (const auto* invalid : {"https://pkg.example/index/", "sparse+http://pkg.example/",
+                                "sparse+https:///anything/", "sparse+https://me@pkg.example/",
+                                "sparse+https://pkg.example:65536/", "sparse+https://pkg.example/%0a/",
+                                "sparse+https://pkg.example/index?bad=/", "sparse+https://pkg.example/no_slash"}) {
+        check(!validate_sparse_index_url(invalid, err), invalid);
+    }
+    const std::string commit(40, 'a');
+    check(validate_git_source("https://git.example/p.git", commit, err), err);
+    check(!validate_git_source("file:///etc/passwd", commit, err) &&
+          !validate_git_source("https://git.example/p.git", "main", err), "reject mutable or local Git source");
+
+    TempDir temp;
+    const auto root = temp.path / "tree";
+    const auto mirrored = temp.path / "mirror";
+    write_file(root / "src/lib.keel", input);
+    write_file(root / "README", "excluded");
+    write_file(mirrored / "src/lib.keel", input);
+    write_file(mirrored / "README", "different");
+    const auto hash = compute_package_tree_hash(root.string(), {"src"});
+    check(hash.starts_with("blake3-") && hash.size() == 71 &&
+          hash == compute_package_tree_hash(mirrored.string(), {"src"}), "whitelist and root independence");
+    check(compute_package_tree_hash((temp.path / "missing").string(), {}).empty() &&
+          compute_package_tree_hash(root.string(), {"../escape"}).empty(), "reject missing or escaping tree");
+    std::error_code symlink_error;
+    fs::create_symlink(root / "README", root / "src/external", symlink_error);
+    if (!symlink_error) {
+        check(compute_package_tree_hash(root.string(), {"src"}).empty(), "reject symlinks in package tree");
+        fs::remove(root / "src/external");
+    }
+
+    LockEntry prior;
+    prior.name = "pkg";
+    prior.version = "1.1.0";
+    prior.hash = hash;
+    prior.url = "sparse+https://pkg.example/index/";
+    prior.capabilities = {"net"};
+    prior.fingerprint = generate_fingerprint(prior.name);
+    LockEntry updated = prior;
+    updated.version = "1.2.0";
+    updated.capabilities = {"unsafe", "net", "fs", "ffi"};
+    updated.options = {{"backend", EnumOptionValue{"fast"}}, {"count", int64_t{-10}}, {"tls", true},
+                       {"label", std::string("\"a\"\\b\n")}};
+    updated.dependencies = {{"codec", "1.0.0"}};
+    LockEntry v2 = prior;
+    v2.version = "2.0.0";
+    v2.url = "git+https://git.example/p.git#" + commit;
+    v2.lazy = true;
+    v2.capabilities = {"env"};
+    Lockfile lock{{v2, updated}};
+    const std::string canonical = serialize_keel_lock(lock);
+    std::ranges::reverse(lock.entries);
+    std::ranges::reverse(lock.entries[0].capabilities);
+    check(serialize_keel_lock(lock) == canonical, "lock order independent of input order");
+
+    Lockfile parsed;
+    check(parse_keel_lock(canonical, parsed, err), err);
+    check(parsed.entries.size() == 2 && parsed.entries[0].options == updated.options &&
+          parsed.entries[0].dependencies == updated.dependencies &&
+          parsed.entries[1].git_revision == commit && parsed.entries[1].lazy &&
+          serialize_keel_lock(parsed) == canonical, "lock data round trip");
+    const auto keel_lock = ".{lock_version: 1, packages: [.{name: \"pkg\", version: \"1.2.0\", "
+        "source: \"https://pkg.example/a\", hash: \"" + hash + "\", capabilities: [.ffi, .unsafe],},],}";
+    check(parse_keel_lock(keel_lock, parsed, err) && parsed.entries.size() == 1, err);
+    for (const auto& corrupt : {
+             std::string("{}"), std::string("{\"lock_version\":1,\"packages\":[],}"),
+             std::string("{\"lock_version\":2,\"packages\":[]}"),
+             std::string("{/* comment */\"lock_version\":1,\"packages\":[]}"),
+             canonical + "junk", serialize_keel_lock({{prior, updated}})}) {
+        check(!parse_keel_lock(corrupt, parsed, err) && !err.empty(), "reject corrupt lock or duplicate family");
+    }
+    check(parsed.entries.size() == 1, "failed lock parse preserves output");
+
+    std::vector<SparseIndexRecord> index;
+    const auto line = "{ \"name\": \"pkg\", \"vers\": \"1.2.0\", \"hash\": \"" + hash +
+                      "\", \"url\": \"https://pkg.example/pkg.tar\", \"capabilities\": [\"ffi\"] }";
+    check(parse_sparse_index_ndjson("\n" + line + "\r\n", index, err) && index.size() == 1, err);
+    check(!parse_sparse_index_ndjson(line + "\n" + line, index, err) &&
+          !parse_sparse_index_ndjson("{\"name\":\"pkg\",\"name\":\"forged\"}", index, err) &&
+          index.size() == 1, "sparse index must be well-formed and unique");
+    check(verify_locked_entry(updated, true, root.string(), {"src"}, err), err);
+    check(verify_locked_entry(v2, false, "not-a-real-directory", {}, err), "inactive lazy verification skips I/O");
+    write_file(root / "src/lib.keel", "tampered");
+    check(!verify_locked_entry(updated, true, root.string(), {"src"}, err) &&
+          err.find("integrity violation") != std::string::npos, "reject tampered package");
+    const auto escalations = audit_capability_escalation({{v2, prior}}, lock);
+    check(escalations.size() == 1 && escalations[0].old_version == "1.1.0" &&
+          escalations[0].added_capabilities == std::vector<std::string>{"ffi", "fs", "unsafe"},
+          "capability delta compares matching compatibility families");
+
+    const auto cache = temp.path / "packages";
+    const auto vendor = temp.path / "vendor";
+    write_file(cache / hash / "src/lib.keel", input);
+    check(vendor_packages({{updated}}, cache.string(), vendor.string(), err), err);
+    check(verify_locked_entry(updated, true, (vendor / "pkg-1.2.0").string(), {}, err), err);
+    write_file(vendor / "pkg-1.2.0" / "src/lib.keel", "local modification");
+    check(!vendor_packages({{updated}}, cache.string(), vendor.string(), err), "preserve existing modified vendor tree");
+}
+
 }  // namespace
 
 int main() {
@@ -246,6 +366,7 @@ int main() {
         test_manifests();
         test_options();
         test_resolution();
+        test_registry_and_lockfile();
         std::cout << "Build system tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

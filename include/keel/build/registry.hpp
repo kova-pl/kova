@@ -1,7 +1,9 @@
 #pragma once
 
+#include "keel/build/manifest.hpp"
+
 #include <string>
-#include <unordered_set>
+#include <string_view>
 #include <vector>
 
 namespace keel::build {
@@ -12,6 +14,7 @@ struct SparseIndexRecord {
     std::string hash;  // deterministic 256-bit content hash
     std::string url;
     std::vector<std::string> capabilities;
+    uint64_t fingerprint = 0;
 };
 
 struct LockEntry {
@@ -21,6 +24,11 @@ struct LockEntry {
     std::string url;
     bool lazy = false;
     std::vector<std::string> capabilities;
+    uint64_t fingerprint = 0;
+    std::string git_revision;
+    std::string links_native;
+    std::map<std::string, OptionValue> options;
+    std::map<std::string, std::string> dependencies;
 };
 
 struct Lockfile {
@@ -36,6 +44,8 @@ struct CapabilityEscalation {
 
 // Computes standard Sparse HTTP index relative path (`1/a`, `2/ab`, `3/a/abc`, `ab/cd/abcd`).
 [[nodiscard]] std::string sparse_index_rel_path(const std::string& pkg_name);
+[[nodiscard]] bool validate_sparse_index_url(std::string_view url, std::string& err);
+[[nodiscard]] bool validate_git_source(std::string_view url, std::string_view revision, std::string& err);
 
 // Parses NDJSON lines from a Sparse HTTP registry index.
 [[nodiscard]] bool parse_sparse_index_ndjson(const std::string& ndjson,
@@ -43,9 +53,12 @@ struct CapabilityEscalation {
                                              std::string& err);
 
 // Computes deterministic 256-bit canonical directory-tree hash honoring `paths` whitelist
-// (stripping host uid/gid/mtime).
+// (stripping host uid/gid/mtime). An empty result means the tree could not be read safely.
 [[nodiscard]] std::string compute_package_tree_hash(const std::string& dir,
                                                     const std::vector<std::string>& paths_whitelist);
+
+// BLAKE3-256 in lowercase hexadecimal, without a format prefix.
+[[nodiscard]] std::string blake3_hex(std::string_view bytes);
 
 // Serializes and parses `keel.lock`.
 [[nodiscard]] std::string serialize_keel_lock(const Lockfile& lock);

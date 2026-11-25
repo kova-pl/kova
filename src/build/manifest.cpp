@@ -1,8 +1,5 @@
-#include <unordered_map>
-#include "keel/build/registry.hpp"
-#include <algorithm>
-#include <array>
 #include "keel/build/manifest.hpp"
+#include "keel/build/registry.hpp"
 #include "keel/build/resolver.hpp"
 
 #include "keel/common/diag.hpp"
@@ -10,7 +7,13 @@
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/literals.hpp"
 
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <charconv>
+#include <set>
+#include <tuple>
+#include <unordered_map>
 #include <limits>
 #include <locale>
 #include <filesystem>
@@ -32,6 +35,9 @@ uint32_t fnv1a_32(std::string_view sv) noexcept {
     return h;
 }
 
+bool normalize_hash(std::string& hash);
+bool http_url(std::string_view url, bool https_only);
+
 bool ascii_letter(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
@@ -52,15 +58,80 @@ bool valid_relative_path(std::string_view text, bool allow_parent = false, bool 
     return true;
 }
 
+bool json_string(std::string_view raw, std::string& value) {
+    value.clear();
+    const auto hex_code = [&](size_t start, uint32_t& code) {
+        if (start + 4 >= raw.size()) return false;
+        const char* begin = raw.data() + start;
+        const auto [end, ec] = std::from_chars(begin, begin + 4, code, 16);
+        return ec == std::errc{} && end == begin + 4;
+    };
+    for (size_t i = 1; i + 1 < raw.size(); ++i) {
+        const auto byte = static_cast<unsigned char>(raw[i]);
+        if (byte < 32) return false;
+        if (byte != '\\') {
+            value += raw[i];
+            continue;
+        }
+        switch (raw[++i]) {
+            case '"': case '\\': case '/': value += raw[i]; break;
+            case 'b': value += '\b'; break;
+            case 'f': value += '\f'; break;
+            case 'n': value += '\n'; break;
+            case 'r': value += '\r'; break;
+            case 't': value += '\t'; break;
+            case 'u': {
+                uint32_t code = 0;
+                if (!hex_code(i + 1, code)) return false;
+                i += 4;
+                if (code >= 0xd800 && code <= 0xdbff) {
+                    uint32_t low = 0;
+                    if (raw.substr(i + 1, 2) != "\\u" || !hex_code(i + 3, low) ||
+                        low < 0xdc00 || low > 0xdfff) return false;
+                    i += 6;
+                    code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
+                } else if (code >= 0xdc00 && code <= 0xdfff) {
+                    return false;
+                }
+                if (code <= 0x7f) {
+                    value += static_cast<char>(code);
+                } else {
+                    if (code >= 0x10000) value += static_cast<char>(0xf0 | (code >> 18));
+                    if (code >= 0x800) {
+                        value += static_cast<char>((code < 0x10000 ? 0xe0 : 0x80) | ((code >> 12) & 63));
+                    }
+                    value += static_cast<char>((code < 0x800 ? 0xc0 : 0x80) | ((code >> 6) & 63));
+                    value += static_cast<char>(0x80 | (code & 63));
+                }
+                break;
+            }
+            default: return false;
+        }
+    }
+    return true;
+}
+
 // Keep this parser confined to data literals. No AST lowering or evaluation is involved.
 class DataReader {
 public:
-    DataReader(std::string filename, const std::string& content, std::string& error)
-        : src_(std::move(filename), content), err_(error) {
+    DataReader(std::string filename, const std::string& content, std::string& error, bool json = false)
+        : src_(std::move(filename), content), err_(error), json_(json) {
         err_.clear();
         DiagEngine diag;
         toks_ = Lexer(src_, diag).tokenize();
         if (diag.has_errors()) fail("invalid token");
+        if (json_) {
+            size_t end = 0;
+            for (const auto& token : toks_) {
+                if (token.is_synthetic_semi()) continue;
+                if (std::string_view(content).substr(end, token.offset - end).find_first_not_of(" \t\r\n") !=
+                    std::string_view::npos) {
+                    fail("unexpected text between JSON tokens");
+                    break;
+                }
+                end = token.span().end();
+            }
+        }
     }
 
     TokenKind kind() const { return toks_[pos_].kind; }
@@ -96,6 +167,7 @@ public:
     bool string(std::string& value) {
         const auto raw = text();
         if (!take(TokenKind::StringLit)) return fail("expected string literal");
+        if (json_) return json_string(raw, value) || fail("invalid JSON string");
         value = decode_string_literal(raw);
         return true;
     }
@@ -109,11 +181,15 @@ public:
     bool integer(uint64_t& value) {
         const auto raw = text();
         if (!take(TokenKind::IntLit)) return fail("expected integer literal");
+        if (json_ && (raw.find_first_not_of("0123456789") != std::string_view::npos ||
+                      (raw.size() > 1 && raw.front() == '0'))) return fail("invalid JSON integer");
         const auto parsed = parse_integer_magnitude(raw);
         if (parsed.error != std::errc{}) return fail("invalid or overflowing integer literal");
         value = parsed.magnitude;
         return true;
     }
+
+    bool is_json() const { return json_; }
 
     bool tag(std::string& value) {
         if (!expect(TokenKind::Dot)) return false;
@@ -124,14 +200,19 @@ public:
 
     template <typename ReadField>
     bool object(ReadField read) {
-        take(TokenKind::Dot);
+        if (!json_) take(TokenKind::Dot);
         std::unordered_set<std::string> fields;
         return sequence(TokenKind::LBrace, TokenKind::RBrace, [&] {
-            if (text().empty() || (!ascii_letter(text().front()) && text().front() != '_')) {
-                return fail("expected a field name");
+            std::string field;
+            if (json_) {
+                if (!string(field)) return false;
+            } else {
+                if (text().empty() || (!ascii_letter(text().front()) && text().front() != '_')) {
+                    return fail("expected a field name");
+                }
+                field = text();
+                word(field);
             }
-            std::string field(text());
-            word(field);
             if (!fields.insert(field).second) return fail("duplicate field `" + field + "`");
             return expect(TokenKind::Colon) && read(field);
         });
@@ -157,11 +238,12 @@ private:
     template <typename Read>
     bool sequence(TokenKind open, TokenKind close, Read read) {
         if (!expect(open)) return false;
-        while (!take(close)) {
+        if (take(close)) return true;
+        do {
             if (!read()) return false;
             if (take(close)) return true;
             if (!expect(TokenKind::Comma)) return false;
-        }
+        } while (json_ || !take(close));
         return true;
     }
 
@@ -169,6 +251,7 @@ private:
     std::string& err_;
     std::vector<Token> toks_;
     size_t pos_ = 0;
+    bool json_;
 };
 
 bool read_string_list(DataReader& reader, std::vector<std::string>& output,
@@ -200,7 +283,14 @@ bool read_option_value(DataReader& reader, OptionValue& value) {
         case TokenKind::StringLit:
             return reader.string(value.emplace<std::string>());
         case TokenKind::Dot:
-            return reader.tag(value.emplace<EnumOptionValue>().tag);
+            return !reader.is_json() && reader.tag(value.emplace<EnumOptionValue>().tag);
+        case TokenKind::LBrace: {
+            if (!reader.is_json()) return reader.fail("expected scalar option value");
+            auto& tag = value.emplace<EnumOptionValue>().tag;
+            return reader.object([&](const std::string& key) {
+                return key == "enum" && reader.string(tag);
+            }) && (valid_package_name(tag) || reader.fail("invalid enum option value"));
+        }
         default: {
             const bool negative = reader.take(TokenKind::Minus);
             uint64_t magnitude = 0;
@@ -246,6 +336,13 @@ bool read_dependencies(DataReader& reader, std::map<std::string, ManifestDepende
             (sources == 0 && dep.version.empty()) ||
             ((!dep.url.empty() || !dep.git.empty()) && dep.hash.empty())) {
             return reader.fail("invalid source for dependency `" + alias + "`");
+        }
+        std::string source_error;
+        if ((!dep.git.empty() && !validate_git_source(dep.git, dep.rev, source_error)) ||
+            (!dep.url.empty() && !http_url(dep.url, false)) ||
+            (!dep.hash.empty() && !normalize_hash(dep.hash))) {
+            return reader.fail("invalid URL, revision or BLAKE3 hash for dependency `" + alias + "`" +
+                               (source_error.empty() ? "" : ": " + source_error));
         }
         deps.emplace(alias, std::move(dep));
         return true;
@@ -347,9 +444,10 @@ bool parse_keel_work(const std::string& content, WorkspaceManifest& out, std::st
                 auto& target = key == "overrides" ? work.overrides : work.registries;
                 return reader.object([&](const std::string& alias) {
                     auto& value = target[alias];
+                    std::string registry_error;
                     return reader.string(value) &&
                         ((key == "overrides" ? valid_relative_path(value, true) :
-                          value.starts_with("sparse+https://") && value.ends_with('/')) ||
+                          validate_sparse_index_url(value, registry_error)) ||
                          reader.fail("invalid workspace " + key + " entry `" + alias + "`"));
                 });
             }
@@ -466,264 +564,598 @@ std::string eject_build_keel(const Manifest& mod, const DefaultStepDag& dag) {
 
 namespace {
 
-std::string sha256_hex_str(std::string_view data) {
-    static constexpr uint32_t k[64] = {
-        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-        0x983e5152,0xa831c66d,0xb00327c8,0xbef9a3f7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
-    };
-    uint32_t h[8] = {
-        0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
-        0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
-    };
-    auto rotr = [](uint32_t x, uint32_t n) noexcept { return (x >> n) | (x << (32 - n)); };
-    std::vector<uint8_t> msg(data.begin(), data.end());
-    uint64_t bit_len = static_cast<uint64_t>(msg.size()) * 8ULL;
-    msg.push_back(0x80);
-    while ((msg.size() % 64) != 56) msg.push_back(0x00);
-    for (int i = 7; i >= 0; --i) msg.push_back(static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFF));
-    for (size_t off = 0; off < msg.size(); off += 64) {
-        uint32_t w[64];
-        for (int i = 0; i < 16; ++i) {
-            w[i] = (uint32_t(msg[off + i * 4]) << 24) | (uint32_t(msg[off + i * 4 + 1]) << 16) |
-                   (uint32_t(msg[off + i * 4 + 2]) << 8) | uint32_t(msg[off + i * 4 + 3]);
-        }
-        for (int i = 16; i < 64; ++i) {
-            uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-            uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-        }
-        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
-        uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
-        for (int i = 0; i < 64; ++i) {
-            uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-            uint32_t ch = (e & f) ^ ((~e) & g);
-            uint32_t temp1 = hh + S1 + ch + k[i] + w[i];
-            uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-            uint32_t temp2 = S0 + maj;
-            hh = g; g = f; f = e; e = d + temp1;
-            d = c; c = b; b = a; a = temp1 + temp2;
-        }
-        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
-        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
-    }
-    std::ostringstream hex;
-    hex << std::hex << std::setfill('0');
-    for (int i = 0; i < 8; ++i) hex << std::setw(8) << h[i];
-    return hex.str();
+// Portable unkeyed BLAKE3-256. One pending chunk is retained so the final
+// root output can use the original block and ROOT flag.
+using Words = std::array<uint32_t, 8>;
+using Block = std::array<uint32_t, 16>;
+constexpr Words kIv{0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+constexpr uint32_t kChunkStart = 1, kChunkEnd = 2, kParent = 4, kRoot = 8;
+constexpr std::string_view kHex = "0123456789abcdef";
+constexpr std::string_view kHashPrefix = "blake3-";
+
+void mix(Block& v, size_t a, size_t b, size_t c, size_t d, uint32_t x, uint32_t y) {
+    v[a] += v[b] + x;
+    v[d] = std::rotr(v[d] ^ v[a], 16);
+    v[c] += v[d];
+    v[b] = std::rotr(v[b] ^ v[c], 12);
+    v[a] += v[b] + y;
+    v[d] = std::rotr(v[d] ^ v[a], 8);
+    v[c] += v[d];
+    v[b] = std::rotr(v[b] ^ v[c], 7);
 }
 
-std::string json_field(std::string_view line, std::string_view key) {
-    std::string pat = "\"";
-    pat += key;
-    pat += "\":\"";
-    size_t pos = line.find(pat);
-    if (pos == std::string_view::npos) return {};
-    pos += pat.size();
-    size_t end = line.find('"', pos);
-    return end == std::string_view::npos ? std::string{} : std::string(line.substr(pos, end - pos));
+struct BlakeOutput {
+    Words cv;
+    Block block;
+    uint64_t counter;
+    uint32_t length;
+    uint32_t flags;
+
+    Words compress(bool root = false) const {
+        constexpr std::array<size_t, 16> permutation{2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8};
+        const uint64_t count = root ? 0 : counter;
+        Block v{cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+                kIv[0], kIv[1], kIv[2], kIv[3], static_cast<uint32_t>(count),
+                static_cast<uint32_t>(count >> 32), length, flags | (root ? kRoot : 0)};
+        Block m = block;
+        for (int round = 0; round < 7; ++round) {
+            mix(v, 0, 4, 8, 12, m[0], m[1]);
+            mix(v, 1, 5, 9, 13, m[2], m[3]);
+            mix(v, 2, 6, 10, 14, m[4], m[5]);
+            mix(v, 3, 7, 11, 15, m[6], m[7]);
+            mix(v, 0, 5, 10, 15, m[8], m[9]);
+            mix(v, 1, 6, 11, 12, m[10], m[11]);
+            mix(v, 2, 7, 8, 13, m[12], m[13]);
+            mix(v, 3, 4, 9, 14, m[14], m[15]);
+            Block next;
+            for (size_t i = 0; i < next.size(); ++i) next[i] = m[permutation[i]];
+            m = next;
+        }
+        Words digest;
+        for (size_t i = 0; i < digest.size(); ++i) digest[i] = v[i] ^ v[i + 8];
+        return digest;
+    }
+};
+
+BlakeOutput parent_output(const Words& left, const Words& right) {
+    Block block;
+    std::ranges::copy(left, block.begin());
+    std::ranges::copy(right, block.begin() + left.size());
+    return {kIv, block, 0, 64, kParent};
 }
 
-std::vector<std::string> json_str_array(std::string_view line, std::string_view key) {
-    std::vector<std::string> out;
-    std::string pat = "\"";
-    pat += key;
-    pat += "\":[";
-    size_t pos = line.find(pat);
-    if (pos == std::string_view::npos) return out;
-    pos += pat.size();
-    size_t end = line.find(']', pos);
-    if (end == std::string_view::npos) return out;
-    std::string_view arr = line.substr(pos, end - pos);
-    size_t i = 0;
-    while (i < arr.size()) {
-        size_t q1 = arr.find('"', i);
-        if (q1 == std::string_view::npos) break;
-        size_t q2 = arr.find('"', q1 + 1);
-        if (q2 == std::string_view::npos) break;
-        out.emplace_back(arr.substr(q1 + 1, q2 - q1 - 1));
-        i = q2 + 1;
+BlakeOutput chunk_output(std::string_view bytes, uint64_t counter) {
+    Words cv = kIv;
+    for (size_t offset = 0;; offset += 64) {
+        const auto input = bytes.substr(offset, 64);
+        Block block{};
+        for (size_t i = 0; i < input.size(); ++i) {
+            block[i / 4] |= static_cast<uint32_t>(static_cast<unsigned char>(input[i])) << ((i % 4) * 8);
+        }
+        const bool last = offset + input.size() == bytes.size();
+        const BlakeOutput output{cv, block, counter, static_cast<uint32_t>(input.size()),
+                                 (offset == 0 ? kChunkStart : 0) | (last ? kChunkEnd : 0)};
+        if (last) return output;
+        cv = output.compress();
     }
-    return out;
+}
+
+class Blake3 {
+public:
+    void update(std::string_view input) {
+        while (!input.empty()) {
+            if (used_ == pending_.size()) {
+                auto cv = chunk_output(pending_bytes(), chunks_).compress();
+                for (uint64_t count = ++chunks_; (count & 1) == 0; count >>= 1) {
+                    cv = parent_output(stack_[--depth_], cv).compress();
+                }
+                stack_[depth_++] = cv;
+                used_ = 0;
+            }
+            const auto count = std::min(input.size(), pending_.size() - used_);
+            std::ranges::copy(input.substr(0, count), pending_.begin() + used_);
+            used_ += count;
+            input.remove_prefix(count);
+        }
+    }
+
+    std::string hex() const {
+        auto output = chunk_output(pending_bytes(), chunks_);
+        for (size_t i = depth_; i > 0; --i) output = parent_output(stack_[i - 1], output.compress());
+        std::string digest;
+        digest.reserve(64);
+        for (uint32_t word : output.compress(true)) {
+            for (int shift = 0; shift < 32; shift += 8) {
+                digest += kHex[(word >> (shift + 4)) & 15];
+                digest += kHex[(word >> shift) & 15];
+            }
+        }
+        return digest;
+    }
+
+private:
+    std::string_view pending_bytes() const { return {pending_.data(), used_}; }
+    std::array<char, 1024> pending_;
+    std::array<Words, 64> stack_;
+    uint64_t chunks_ = 0;
+    size_t used_ = 0;
+    size_t depth_ = 0;
+};
+
+bool hex_digits(std::string_view text) {
+    return text.find_first_not_of(kHex) == std::string_view::npos;
+}
+
+bool normalize_hash(std::string& hash) {
+    if (hash.size() == 64 && hex_digits(hash)) hash.insert(0, kHashPrefix);
+    if (hash.starts_with("blake3:")) hash[6] = '-';
+    return hash.starts_with(kHashPrefix) && hash.size() == kHashPrefix.size() + 64 &&
+           hex_digits(std::string_view(hash).substr(kHashPrefix.size()));
+}
+
+bool http_url(std::string_view url, bool https_only) {
+    if (url.starts_with("https://")) url.remove_prefix(8);
+    else if (!https_only && url.starts_with("http://")) url.remove_prefix(7);
+    else return false;
+    if (url.empty() || url.find_first_of("\\#") != std::string_view::npos ||
+        std::ranges::any_of(url, [](unsigned char c) { return c < 33 || c > 126; })) return false;
+    for (size_t i = url.find('%'); i != std::string_view::npos; i = url.find('%', i + 3)) {
+        if (i + 2 >= url.size()) return false;
+        unsigned decoded = 0;
+        const auto [end, ec] = std::from_chars(url.data() + i + 1, url.data() + i + 3, decoded, 16);
+        if (ec != std::errc{} || end != url.data() + i + 3 || decoded < 32 || decoded == 127) return false;
+    }
+    const auto authority = url.substr(0, url.find_first_of("/?"));
+    if (authority.empty() || authority.find('@') != std::string_view::npos) return false;
+    auto host = authority;
+    std::string_view port;
+    if (host.starts_with('[')) {
+        const auto end = host.find(']');
+        if (end == std::string_view::npos || end <= 1) return false;
+        const auto ipv6 = host.substr(1, end - 1);
+        if (ipv6.find(':') == std::string_view::npos ||
+            ipv6.find_first_not_of("0123456789abcdefABCDEF:.") != std::string_view::npos) return false;
+        port = host.substr(end + 1);
+    } else {
+        host = authority.substr(0, authority.find(':'));
+        if (host.empty() || !std::ranges::all_of(host, [](char c) {
+            return ascii_letter(c) || ascii_digit(c) || c == '.' || c == '-';
+        }) || host.front() == '.' || host.find("..") != std::string_view::npos) return false;
+        port = authority.substr(host.size());
+    }
+    if (port.empty()) return true;
+    if (!port.starts_with(':')) return false;
+    port.remove_prefix(1);
+    unsigned number = 0;
+    const auto [end, ec] = std::from_chars(port.data(), port.data() + port.size(), number);
+    return ec == std::errc{} && end == port.data() + port.size() && number > 0 && number <= 65535;
+}
+
+bool valid_source(std::string& url, std::string& revision, std::string& err) {
+    if (url.starts_with("git+")) {
+        const auto fragment = url.find('#');
+        if (fragment != std::string::npos) {
+            if (!revision.empty() && revision != url.substr(fragment + 1)) {
+                err = "Git URL and revision disagree";
+                return false;
+            }
+            revision = url.substr(fragment + 1);
+            url.resize(fragment);
+        }
+        return validate_git_source(url, revision, err);
+    }
+    if (!revision.empty()) {
+        if (!validate_git_source(url, revision, err)) return false;
+        url.insert(0, "git+");
+        return true;
+    }
+    if (url.starts_with("sparse+")) return validate_sparse_index_url(url, err);
+    if (http_url(url, false)) return true;
+    err = "invalid package source URL";
+    return false;
+}
+
+std::string quote_json(std::string_view text) {
+    std::string result = "\"";
+    for (unsigned char c : text) {
+        switch (c) {
+            case '"': result += "\\\""; break;
+            case '\\': result += "\\\\"; break;
+            default:
+                if (c < 32) {
+                    result += "\\u00";
+                    result += kHex[c >> 4];
+                    result += kHex[c & 15];
+                } else result += static_cast<char>(c);
+        }
+    }
+    return result + '"';
+}
+
+bool read_caps(DataReader& reader, std::vector<std::string>& capabilities) {
+    std::unordered_set<std::string> seen;
+    return reader.array([&] {
+        std::string cap;
+        if (reader.is_json() ? !reader.string(cap) : !reader.tag(cap)) return false;
+        if (!valid_capability(cap) || !seen.insert(cap).second) {
+            return reader.fail("invalid or duplicate capability `" + cap + "`");
+        }
+        capabilities.push_back(std::move(cap));
+        return true;
+    });
+}
+
+bool read_lock_entry(DataReader& reader, LockEntry& entry, bool sparse) {
+    bool version_seen = false, source_seen = false;
+    if (!reader.object([&](const std::string& key) {
+        if (key == "name") return reader.string(entry.name);
+        if (key == "version" || key == "vers") {
+            if (version_seen) return reader.fail("duplicate package version");
+            version_seen = true;
+            return read_version(reader, entry.version);
+        }
+        if (key == "url" || key == "source" || key == "git") {
+            if (source_seen) return reader.fail("duplicate package source");
+            source_seen = true;
+            if (!reader.string(entry.url)) return false;
+            if (key == "git") entry.url.insert(0, "git+");
+            return true;
+        }
+        if (key == "hash") return reader.string(entry.hash);
+        if (key == "fingerprint") {
+            if (reader.kind() != TokenKind::StringLit) return reader.integer(entry.fingerprint);
+            std::string raw;
+            if (!reader.string(raw)) return false;
+            const auto parsed = parse_integer_magnitude(raw);
+            if (parsed.error != std::errc{}) return reader.fail("invalid fingerprint");
+            entry.fingerprint = parsed.magnitude;
+            return true;
+        }
+        if (key == "capabilities") return read_caps(reader, entry.capabilities);
+        if (key == "rev") return reader.string(entry.git_revision);
+        if (!sparse && key == "lazy") return reader.boolean(entry.lazy);
+        if (!sparse && key == "links_native") {
+            if (!reader.is_json() && reader.word("None")) return true;
+            if (!reader.is_json() && reader.word("Some")) {
+                return reader.expect(TokenKind::LParen) && reader.string(entry.links_native) &&
+                       reader.expect(TokenKind::RParen);
+            }
+            return reader.string(entry.links_native);
+        }
+        if (!sparse && key == "options") {
+            return reader.object([&](const std::string& option) {
+                return valid_package_name(option) && read_option_value(reader, entry.options[option]);
+            });
+        }
+        if (!sparse && key == "deps") {
+            return reader.object([&](const std::string& alias) {
+                return valid_package_name(alias) && read_version(reader, entry.dependencies[alias]);
+            });
+        }
+        return reader.fail("unknown package field `" + key + "`");
+    })) return reader.fail("malformed package entry");
+    if (!valid_package_name(entry.name) || !version_seen || !normalize_hash(entry.hash)) {
+        return reader.fail("package requires a valid name, version and BLAKE3 hash");
+    }
+    if (entry.fingerprint && !verify_fingerprint(entry.name, entry.fingerprint)) {
+        return reader.fail("invalid fingerprint for package `" + entry.name + "`");
+    }
+    std::string source_error;
+    if (!valid_source(entry.url, entry.git_revision, source_error)) return reader.fail(source_error);
+    std::ranges::sort(entry.capabilities);
+    return true;
+}
+
+std::string lock_family(const LockEntry& entry) {
+    SemVer version;
+    return SemVer::parse(entry.version, version) ? version.compat_family() : entry.version;
+}
+
+auto lock_order(const LockEntry& entry) {
+    SemVer version;
+    (void)SemVer::parse(entry.version, version);
+    return std::tuple{entry.name, entry.fingerprint, version, entry.version, entry.url, entry.hash};
 }
 
 }  // namespace
 
+std::string blake3_hex(std::string_view bytes) {
+    Blake3 hash;
+    hash.update(bytes);
+    return hash.hex();
+}
+
 std::string sparse_index_rel_path(const std::string& pkg_name) {
+    if (!valid_package_name(pkg_name)) return {};
     if (pkg_name.size() == 1) return "1/" + pkg_name;
     if (pkg_name.size() == 2) return "2/" + pkg_name;
     if (pkg_name.size() == 3) return "3/" + pkg_name.substr(0, 1) + "/" + pkg_name;
     return pkg_name.substr(0, 2) + "/" + pkg_name.substr(2, 2) + "/" + pkg_name;
 }
 
-bool parse_sparse_index_ndjson(const std::string& ndjson,
-                               std::vector<SparseIndexRecord>& out,
-                               std::string& err) {
-    out.clear();
-    std::istringstream iss(ndjson);
-    std::string line;
-    while (std::getline(iss, line)) {
-        if (line.empty()) continue;
-        SparseIndexRecord rec;
-        rec.name = json_field(line, "name");
-        rec.version = json_field(line, "vers");
-        rec.hash = json_field(line, "hash");
-        rec.url = json_field(line, "url");
-        rec.capabilities = json_str_array(line, "capabilities");
-        if (rec.name.empty() || rec.version.empty() || rec.hash.empty()) {
-            err = "malformed sparse index record: missing name/vers/hash";
-            return false;
-        }
-        out.push_back(std::move(rec));
-    }
-    return true;
+bool validate_sparse_index_url(std::string_view url, std::string& err) {
+    err.clear();
+    if (url.starts_with("sparse+") && url.ends_with('/') &&
+        url.find('?') == std::string_view::npos && http_url(url.substr(7), true)) return true;
+    err = "sparse registry URL must use sparse+https:// and end with '/'";
+    return false;
 }
 
-std::string compute_package_tree_hash(const std::string& dir,
-                                      const std::vector<std::string>& paths_whitelist) {
-    namespace fs = std::filesystem;
-    std::vector<fs::path> files;
-    if (fs::exists(dir)) {
-        for (const auto& entry : fs::recursive_directory_iterator(dir)) {
-            if (!entry.is_regular_file()) continue;
-            std::string rel = fs::relative(entry.path(), dir).generic_string();
-            if (!paths_whitelist.empty()) {
-                bool allowed = false;
-                for (const auto& prefix : paths_whitelist) {
-                    if (rel == prefix || rel.starts_with(prefix + "/")) {
-                        allowed = true;
-                        break;
-                    }
-                }
-                if (!allowed) continue;
-            }
-            files.push_back(entry.path());
-        }
+bool validate_git_source(std::string_view url, std::string_view revision, std::string& err) {
+    err.clear();
+    if (url.starts_with("git+")) url.remove_prefix(4);
+    if (!http_url(url, true) || url.find('?') != std::string_view::npos) {
+        err = "Git source requires a credential-free HTTPS URL";
+        return false;
     }
-    std::sort(files.begin(), files.end());
-    std::ostringstream canonical;
-    for (const auto& f : files) {
-        std::string rel = fs::relative(f, dir).generic_string();
-        std::ifstream ifs(f, std::ios::binary);
-        std::ostringstream content;
-        content << ifs.rdbuf();
-        std::string bytes = content.str();
-        canonical << rel << '\0' << bytes.size() << '\0' << bytes << '\n';
-    }
-    return "sha256:" + sha256_hex_str(canonical.str());
-}
-
-std::string serialize_keel_lock(const Lockfile& lock) {
-    std::ostringstream out;
-    out << "{\n  \"lock_version\": 1,\n  \"packages\": [\n";
-    for (size_t i = 0; i < lock.entries.size(); ++i) {
-        const auto& e = lock.entries[i];
-        out << "    {\"name\":\"" << e.name << "\",\"vers\":\"" << e.version
-            << "\",\"hash\":\"" << e.hash << "\",\"url\":\"" << e.url
-            << "\",\"lazy\":" << (e.lazy ? "true" : "false") << ",\"capabilities\":[";
-        for (size_t j = 0; j < e.capabilities.size(); ++j) {
-            if (j > 0) out << ",";
-            out << "\"" << e.capabilities[j] << "\"";
-        }
-        out << "]}" << (i + 1 < lock.entries.size() ? "," : "") << "\n";
-    }
-    out << "  ]\n}\n";
-    return out.str();
-}
-
-bool parse_keel_lock(const std::string& content, Lockfile& out, std::string& err) {
-    out.entries.clear();
-    std::istringstream iss(content);
-    std::string line;
-    while (std::getline(iss, line)) {
-        if (line.find("\"name\":") == std::string::npos) continue;
-        LockEntry e;
-        e.name = json_field(line, "name");
-        e.version = json_field(line, "vers");
-        e.hash = json_field(line, "hash");
-        e.url = json_field(line, "url");
-        e.lazy = line.find("\"lazy\":true") != std::string::npos;
-        e.capabilities = json_str_array(line, "capabilities");
-        if (e.name.empty() || e.hash.empty()) {
-            err = "invalid keel.lock entry";
-            return false;
-        }
-        out.entries.push_back(std::move(e));
-    }
-    return true;
-}
-
-bool verify_locked_entry(const LockEntry& entry,
-                         bool is_active_platform,
-                         const std::string& pkg_dir,
-                         const std::vector<std::string>& paths_whitelist,
-                         std::string& err) {
-    if (entry.lazy && !is_active_platform) {
-        return true;  // Zero network/disk I/O for inactive lazy dependencies
-    }
-    std::string actual = compute_package_tree_hash(pkg_dir, paths_whitelist);
-    if (actual != entry.hash) {
-        err = "keel.lock integrity violation for `" + entry.name + "@" + entry.version +
-              "`: expected `" + entry.hash + "`, got `" + actual + "`";
+    if ((revision.size() != 40 && revision.size() != 64) || !hex_digits(revision)) {
+        err = "Git source requires a full lowercase commit hash";
         return false;
     }
     return true;
 }
 
+bool parse_sparse_index_ndjson(const std::string& ndjson, std::vector<SparseIndexRecord>& out, std::string& err) {
+    std::vector<SparseIndexRecord> records;
+    std::set<std::pair<std::string, std::string>> versions;
+    std::istringstream input(ndjson);
+    std::string line;
+    err.clear();
+    for (size_t number = 1; std::getline(input, line); ++number) {
+        if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+        DataReader reader("sparse index (line " + std::to_string(number) + ")", line, err, true);
+        LockEntry entry;
+        if (!reader.document([&] { return read_lock_entry(reader, entry, true); })) return false;
+        if (!versions.emplace(entry.name, entry.version).second) return reader.fail("duplicate published version");
+        auto source = std::move(entry.url);
+        if (!entry.git_revision.empty()) source += '#' + entry.git_revision;
+        records.push_back({std::move(entry.name), std::move(entry.version), std::move(entry.hash),
+                           std::move(source), std::move(entry.capabilities), entry.fingerprint});
+    }
+    out = std::move(records);
+    return true;
+}
+
+std::string compute_package_tree_hash(const std::string& dir, const std::vector<std::string>& paths_whitelist) {
+    namespace fs = std::filesystem;
+    try {
+        const fs::path root = fs::path(dir).lexically_normal();
+        if (!fs::is_directory(fs::symlink_status(root))) return {};
+        std::vector<std::string> paths;
+        for (const auto& path : paths_whitelist) {
+            if (!valid_relative_path(path)) return {};
+            const auto normalized = fs::path(path).lexically_normal().generic_string();
+            if (normalized == ".") { paths.clear(); break; }
+            paths.push_back(normalized);
+        }
+        std::vector<std::string> files;
+        for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it) {
+            const auto rel = it->path().lexically_relative(root).generic_string();
+            const auto status = it->symlink_status();
+            const bool included = paths.empty() || std::ranges::any_of(paths, [&](const auto& path) {
+                return rel == path || rel.starts_with(path + "/");
+            });
+            if (fs::is_directory(status)) {
+                if (!included && !std::ranges::any_of(paths, [&](const auto& path) {
+                    return path.starts_with(rel + "/");
+                })) it.disable_recursion_pending();
+            } else if (included) {
+                if (!fs::is_regular_file(status)) return {};
+                files.push_back(rel);
+            } else if (fs::is_symlink(status) && std::ranges::any_of(paths, [&](const auto& path) {
+                return path.starts_with(rel + "/");
+            })) {
+                return {};
+            }
+        }
+        std::ranges::sort(files);
+        Blake3 hash;
+        hash.update("keel.package.tree.v1");
+        std::array<char, 64 * 1024> buffer;
+        for (const auto& relative : files) {
+            const auto file = root / relative;
+            auto remaining = fs::file_size(file);
+            hash.update(std::to_string(relative.size()) + ":" + relative + std::to_string(remaining) + ":");
+            std::ifstream input(file, std::ios::binary);
+            if (!input) return {};
+            while (remaining) {
+                const auto count = static_cast<size_t>(std::min<uintmax_t>(remaining, buffer.size()));
+                if (!input.read(buffer.data(), static_cast<std::streamsize>(count))) return {};
+                hash.update({buffer.data(), count});
+                remaining -= count;
+            }
+            if (input.peek() != std::ifstream::traits_type::eof() || input.bad()) return {};
+        }
+        return std::string(kHashPrefix) + hash.hex();
+    } catch (const fs::filesystem_error&) {
+        return {};
+    }
+}
+
+std::string serialize_keel_lock(const Lockfile& lock) {
+    auto packages = lock.entries;
+    for (auto& entry : packages) {
+        std::string ignored;
+        (void)normalize_hash(entry.hash);
+        (void)valid_source(entry.url, entry.git_revision, ignored);
+        std::ranges::sort(entry.capabilities);
+        entry.capabilities.erase(std::unique(entry.capabilities.begin(), entry.capabilities.end()),
+                                 entry.capabilities.end());
+    }
+    std::ranges::sort(packages, {}, lock_order);
+    std::ostringstream out;
+    out << "{\n  \"lock_version\": 1,\n  \"packages\": [";
+    for (size_t i = 0; i < packages.size(); ++i) {
+        const auto& entry = packages[i];
+        if (i != 0) out << ',';
+        out << "\n    {\"name\":" << quote_json(entry.name) << ",\"vers\":" << quote_json(entry.version)
+            << ",\"hash\":" << quote_json(entry.hash) << ",\"url\":" << quote_json(entry.url)
+            << ",\"lazy\":" << (entry.lazy ? "true" : "false");
+        if (entry.fingerprint) out << ",\"fingerprint\":" << quote_json(format_fingerprint_hex(entry.fingerprint));
+        if (!entry.git_revision.empty()) out << ",\"rev\":" << quote_json(entry.git_revision);
+        if (!entry.links_native.empty()) out << ",\"links_native\":" << quote_json(entry.links_native);
+        out << ",\"capabilities\":[";
+        for (size_t j = 0; j < entry.capabilities.size(); ++j) {
+            if (j != 0) out << ',';
+            out << quote_json(entry.capabilities[j]);
+        }
+        out << "],\"options\":{";
+        bool separator = false;
+        for (const auto& [name, value] : entry.options) {
+            if (separator) out << ',';
+            separator = true;
+            out << quote_json(name) << ':';
+            if (const auto* boolean = std::get_if<bool>(&value)) out << (*boolean ? "true" : "false");
+            else if (const auto* integer = std::get_if<int64_t>(&value)) out << std::to_string(*integer);
+            else if (const auto* str = std::get_if<std::string>(&value)) out << quote_json(*str);
+            else out << "{\"enum\":" << quote_json(std::get<EnumOptionValue>(value).tag) << '}';
+        }
+        out << "},\"deps\":{";
+        separator = false;
+        for (const auto& [name, version] : entry.dependencies) {
+            if (separator) out << ',';
+            separator = true;
+            out << quote_json(name) << ':' << quote_json(version);
+        }
+        out << "}}";
+    }
+    return out.str() + "\n  ]\n}\n";
+}
+
+bool parse_keel_lock(const std::string& content, Lockfile& out, std::string& err) {
+    const size_t start = content.find_first_not_of(" \t\r\n");
+    const bool json = start == std::string::npos || content[start] != '.';
+    DataReader reader("keel.lock", content, err, json);
+    Lockfile lock;
+    uint64_t version = 0;
+    bool has_packages = false;
+    std::set<std::pair<std::string, std::string>> families;
+    std::map<std::string, uint64_t> fingerprints;
+    if (!reader.document([&] {
+        return reader.object([&](const std::string& key) {
+            if (key == "lock_version") return reader.integer(version);
+            if (key != "packages") return reader.fail("unknown lockfile field `" + key + "`");
+            has_packages = true;
+            return reader.array([&] {
+                LockEntry entry;
+                if (!read_lock_entry(reader, entry, false)) return false;
+                if (!families.emplace(entry.name, lock_family(entry)).second) {
+                    return reader.fail("duplicate compatibility family for `" + entry.name + "`");
+                }
+                if (entry.fingerprint) {
+                    auto [it, inserted] = fingerprints.emplace(entry.name, entry.fingerprint);
+                    if (!inserted && it->second != entry.fingerprint) {
+                        return reader.fail("conflicting package fingerprints for `" + entry.name + "`");
+                    }
+                }
+                lock.entries.push_back(std::move(entry));
+                return true;
+            });
+        });
+    })) return false;
+    if (version != 1 || !has_packages) return reader.fail("expected lock_version 1 and packages array");
+    std::ranges::sort(lock.entries, {}, lock_order);
+    out = std::move(lock);
+    return true;
+}
+
+bool verify_locked_entry(const LockEntry& entry, bool active, const std::string& pkg_dir,
+                         const std::vector<std::string>& paths_whitelist, std::string& err) {
+    err.clear();
+    if (entry.lazy && !active) return true;
+    auto expected = entry.hash;
+    if (!normalize_hash(expected)) {
+        err = "invalid locked BLAKE3 digest for `" + entry.name + "`";
+        return false;
+    }
+    auto actual = compute_package_tree_hash(pkg_dir, paths_whitelist);
+    if (actual == expected) return true;
+    err = "keel.lock integrity violation for `" + entry.name + "@" + entry.version +
+          "`: expected `" + expected + "`, got `" + (actual.empty() ? "unreadable tree" : actual) + "`";
+    return false;
+}
+
 std::vector<CapabilityEscalation> audit_capability_escalation(const Lockfile& old_lock,
                                                               const Lockfile& new_lock) {
-    std::unordered_map<std::string, const LockEntry*> old_map;
-    for (const auto& e : old_lock.entries) old_map[e.name] = &e;
-
+    std::map<std::pair<std::string, std::string>, const LockEntry*> prior;
+    for (const auto& entry : old_lock.entries) prior.emplace(std::pair{entry.name, lock_family(entry)}, &entry);
     std::vector<CapabilityEscalation> escalations;
-    for (const auto& ne : new_lock.entries) {
-        std::unordered_set<std::string> prev_caps;
-        std::string old_ver = "<new>";
-        if (auto it = old_map.find(ne.name); it != old_map.end()) {
-            old_ver = it->second->version;
-            for (const auto& c : it->second->capabilities) prev_caps.insert(c);
+    for (const auto& entry : new_lock.entries) {
+        const auto old = prior.find({entry.name, lock_family(entry)});
+        const LockEntry* previous = old == prior.end() ? nullptr : old->second;
+        if (previous && previous->fingerprint && entry.fingerprint && previous->fingerprint != entry.fingerprint) {
+            previous = nullptr;
         }
-        CapabilityEscalation esc;
-        esc.package_name = ne.name;
-        esc.old_version = old_ver;
-        esc.new_version = ne.version;
-        for (const auto& c : ne.capabilities) {
-            if (!prev_caps.contains(c)) esc.added_capabilities.push_back(c);
+        CapabilityEscalation result{entry.name, previous ? previous->version : "<new>", entry.version, {}};
+        for (const auto& capability : entry.capabilities) {
+            if (!previous || std::ranges::find(previous->capabilities, capability) == previous->capabilities.end()) {
+                result.added_capabilities.push_back(capability);
+            }
         }
-        if (!esc.added_capabilities.empty()) escalations.push_back(std::move(esc));
+        std::ranges::sort(result.added_capabilities);
+        result.added_capabilities.erase(std::unique(result.added_capabilities.begin(), result.added_capabilities.end()),
+                                       result.added_capabilities.end());
+        if (!result.added_capabilities.empty()) escalations.push_back(std::move(result));
     }
+    std::ranges::sort(escalations, [](const auto& a, const auto& b) {
+        return std::tie(a.package_name, a.new_version) < std::tie(b.package_name, b.new_version);
+    });
     return escalations;
 }
 
-bool vendor_packages(const Lockfile& lock,
-                     const std::string& cache_root,
-                     const std::string& vendor_dir,
+bool vendor_packages(const Lockfile& lock, const std::string& cache_root, const std::string& vendor_dir,
                      std::string& err) {
     namespace fs = std::filesystem;
-    std::error_code ec;
-    fs::create_directories(vendor_dir, ec);
-    for (const auto& e : lock.entries) {
-        fs::path src = fs::path(cache_root) / e.hash;
-        if (!fs::exists(src)) {
-            if (e.lazy) continue;
-            err = "missing cached package for vendor: `" + e.name + "` (" + src.string() + ")";
+    err.clear();
+    std::vector<std::pair<fs::path, fs::path>> copies;
+    try {
+        for (const auto& entry : lock.entries) {
+            SemVer version;
+            auto digest = entry.hash;
+            if (!valid_package_name(entry.name) || !SemVer::parse(entry.version, version) || !normalize_hash(digest)) {
+                err = "invalid vendor package entry `" + entry.name + "`";
+                return false;
+            }
+            const auto source = fs::path(cache_root) / digest;
+            const auto destination = fs::path(vendor_dir) / (entry.name + "-" + entry.version);
+            if (!fs::exists(fs::symlink_status(source)) && entry.lazy) continue;
+            if (!verify_locked_entry(entry, true, source.string(), {}, err)) return false;
+            if (fs::exists(fs::symlink_status(destination))) {
+                if (!verify_locked_entry(entry, true, destination.string(), {}, err)) return false;
+                continue;
+            }
+            copies.emplace_back(source, destination);
+        }
+        fs::create_directories(vendor_dir);
+        if (!fs::is_directory(fs::symlink_status(vendor_dir))) {
+            err = "vendor root must be a directory";
             return false;
         }
-        fs::path dst = fs::path(vendor_dir) / (e.name + "-" + e.version);
-        fs::remove_all(dst, ec);
-        fs::copy(src, dst, fs::copy_options::recursive, ec);
-        if (ec) {
-            err = "failed to vendor `" + e.name + "`: " + ec.message();
-            return false;
+        for (const auto& [source, destination] : copies) {
+            fs::path staging;
+            do {
+                staging = fs::path(vendor_dir) / (".keel-vendor-" + std::to_string(std::random_device{}()));
+            } while (!fs::create_directory(staging));
+            std::error_code ignored;
+            try {
+                fs::copy(source, staging, fs::copy_options::recursive | fs::copy_options::copy_symlinks);
+                if (compute_package_tree_hash(staging.string(), {}) != source.filename().string()) {
+                    fs::remove_all(staging, ignored);
+                    err = "vendor copy digest changed for `" + destination.filename().string() + "`";
+                    return false;
+                }
+                fs::rename(staging, destination);
+            } catch (...) {
+                fs::remove_all(staging, ignored);
+                throw;
+            }
         }
+        return true;
+    } catch (const fs::filesystem_error& ex) {
+        err = "vendor failed: " + std::string(ex.what());
+        return false;
     }
-    return true;
 }
 
 }  // namespace keel::build
