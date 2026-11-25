@@ -34,8 +34,8 @@ struct keel_domain {
     bool accepting_tasks;
     int shutdown_phases[5];  // Completed phases, in execution order.
     int shutdown_count;
-    /* Runtime-private synchronization and callback storage. */
-    bool shutdown_gate;
+    /* Runtime-private shutdown bookkeeping and callbacks. */
+    bool shutdown_gate;    // Reserved for ABI compatibility.
     uint32_t budget_users;
     size_t shutdown_hook_count;
     struct {
@@ -51,7 +51,7 @@ typedef struct {
     int64_t budget_limit;
     int64_t budget_used;
     uint64_t trace_span_id;
-    bool budget_gate;       // Runtime-private serialization of scope updates.
+    bool budget_gate;       // Reserved for ABI compatibility.
 } keel_task_scope_t;
 
 void keel_domain_boot(keel_domain_t* dom, uint64_t domain_id, int64_t budget_bytes, uint64_t rng_seed);

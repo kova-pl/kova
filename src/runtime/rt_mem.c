@@ -253,14 +253,6 @@ static void init_managed_chunk(chunk_record_t* entry, enum chunk_kind kind, uint
     entry->kind = kind;
 }
 
-static _Atomic int32_t* active_borrows(keel_chunk_hdr_t* hdr) {
-    return (_Atomic int32_t*)&hdr->active_borrows;
-}
-
-static _Atomic int8_t* slot_borrows(keel_chunk_hdr_t* hdr, size_t slot) {
-    return (_Atomic int8_t*)&hdr->slot_borrows[slot];
-}
-
 keel_chunk_mgr_t* keel_chunk_mgr_create(int64_t budget_bytes) {
     keel_chunk_mgr_t* mgr = calloc(1, sizeof(*mgr));
     if (!mgr) return NULL;
@@ -286,7 +278,7 @@ void keel_chunk_mgr_destroy(keel_chunk_mgr_t* mgr) {
         mgr->chunk = NULL;
         hdr->destroyed = true;
         hdr->live_objects = 0;
-        if (atomic_load_explicit(active_borrows(hdr), memory_order_relaxed) == 0) {
+        if (hdr->active_borrows == 0) {
             release_chunk(find_chunk(hdr), false);
         }
     }
@@ -305,7 +297,7 @@ keel_chunk_mgr_stats_t keel_chunk_mgr_stats(const keel_chunk_mgr_t* mgr) {
     keel_chunk_hdr_t* hdr = mgr->chunk;
     if (hdr) {
         stats = (keel_chunk_mgr_stats_t){hdr->used_bytes, hdr->live_objects,
-            atomic_load_explicit(active_borrows(hdr), memory_order_relaxed)};
+            hdr->active_borrows};
     }
     unlock_chunks();
     return stats;
@@ -439,7 +431,8 @@ bool keel_pool_mgr_free_raw(keel_pool_mgr_t* mgr, keel_managed_ref_t ref) {
     bool freed = false;
     if (slot) {
         size_t index = (size_t)(slot - slot->slab->slots);
-        if (!atomic_load_explicit(slot_borrows(slot->slab->entry->base, index), memory_order_relaxed)) {
+        keel_chunk_hdr_t* hdr = slot->slab->entry->base;
+        if (!hdr->slot_borrows[index]) {
             slot->live = false;
             slot->next_free = mgr->free_slots;
             mgr->free_slots = slot;
@@ -512,19 +505,17 @@ static bool adjust_borrow(const void* ptr, const uint64_t* generation, bool writ
     bool changed = false;
     if (entry && borrow_slot(entry, ptr, generation, ending, &index)) {
         keel_chunk_hdr_t* hdr = entry->base;
-        _Atomic int8_t* counter = slot_borrows(hdr, index);
-        int8_t count = atomic_load_explicit(counter, memory_order_relaxed);
+        int8_t count = hdr->slot_borrows[index];
         changed = write ? count == (ending ? -1 : 0)
                         : (ending ? count > 0 : count >= 0 && count < INT8_MAX);
         if (changed) {
             int delta = ending ? -1 : 1;
-            atomic_store_explicit(counter, write ? (ending ? 0 : -1) : count + delta,
-                                  memory_order_relaxed);
-            int32_t prior = atomic_fetch_add_explicit(active_borrows(hdr), delta, memory_order_relaxed);
+            hdr->slot_borrows[index] = write ? (ending ? 0 : -1) : count + delta;
+            hdr->active_borrows += delta;
             if (entry->kind == CHUNK_SLAB) {
                 if (ending) --entry->slab->mgr->stats.active_borrows;
                 else ++entry->slab->mgr->stats.active_borrows;
-            } else if (ending && prior == 1 && hdr->destroyed) {
+            } else if (ending && hdr->active_borrows == 0 && hdr->destroyed) {
                 release_chunk(entry, false);
             }
         }

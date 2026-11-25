@@ -8,16 +8,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define ATOMIC_FIELD(type, ptr) ((_Atomic type*)(ptr))
-#define ATOMIC_CONST_FIELD(type, ptr) ((const _Atomic type*)(ptr))
 #define BUDGET_CLOSED (UINT32_C(1) << 31)
 
-static void lock_gate(bool* gate) {
-    while (atomic_exchange_explicit(ATOMIC_FIELD(bool, gate), true, memory_order_acquire)) {}
+/* Keep public struct storage and alignment identical in C and C++. */
+static atomic_flag domain_gate = ATOMIC_FLAG_INIT;
+static atomic_flag test_alloc_gate = ATOMIC_FLAG_INIT;
+
+static void lock_gate(atomic_flag* gate) {
+    while (atomic_flag_test_and_set_explicit(gate, memory_order_acquire)) {}
 }
 
-static void unlock_gate(bool* gate) {
-    atomic_store_explicit(ATOMIC_FIELD(bool, gate), false, memory_order_release);
+static void unlock_gate(atomic_flag* gate) {
+    atomic_flag_clear_explicit(gate, memory_order_release);
 }
 
 void keel_domain_boot(keel_domain_t* dom, uint64_t domain_id, int64_t budget_bytes, uint64_t rng_seed) {
@@ -29,21 +31,27 @@ void keel_domain_boot(keel_domain_t* dom, uint64_t domain_id, int64_t budget_byt
 }
 
 bool keel_domain_accepts_tasks(const keel_domain_t* dom) {
-    return dom && atomic_load_explicit(ATOMIC_CONST_FIELD(bool, &dom->accepting_tasks),
-                                       memory_order_acquire);
+    if (!dom) return false;
+    lock_gate(&domain_gate);
+    bool accepting = dom->accepting_tasks;
+    unlock_gate(&domain_gate);
+    return accepting;
 }
 
 int64_t keel_domain_budget_used(const keel_domain_t* dom) {
-    return dom ? atomic_load_explicit(ATOMIC_CONST_FIELD(int64_t, &dom->used_budget_bytes),
-                                      memory_order_acquire) : 0;
+    if (!dom) return 0;
+    lock_gate(&domain_gate);
+    int64_t used = dom->used_budget_bytes;
+    unlock_gate(&domain_gate);
+    return used;
 }
 
 bool keel_domain_on_shutdown(keel_domain_t* dom, keel_shutdown_phase_t phase,
                              keel_shutdown_fn fn, void* ctx) {
     if (!dom || !fn || phase < KEEL_SHUTDOWN_CLOSE_ADMISSION ||
         phase > KEEL_SHUTDOWN_DESTROY_ROOT_MEM) return false;
-    lock_gate(&dom->shutdown_gate);
-    bool added = keel_domain_accepts_tasks(dom) &&
+    lock_gate(&domain_gate);
+    bool added = dom->accepting_tasks &&
                  dom->shutdown_hook_count < KEEL_DOMAIN_MAX_SHUTDOWN_HOOKS;
     if (added) {
         size_t i = dom->shutdown_hook_count++;
@@ -51,16 +59,16 @@ bool keel_domain_on_shutdown(keel_domain_t* dom, keel_shutdown_phase_t phase,
         dom->shutdown_hooks[i].fn = fn;
         dom->shutdown_hooks[i].ctx = ctx;
     }
-    unlock_gate(&dom->shutdown_gate);
+    unlock_gate(&domain_gate);
     return added;
 }
 
 void keel_domain_shutdown(keel_domain_t* dom) {
     if (!dom) return;
-    lock_gate(&dom->shutdown_gate);
-    bool first = atomic_exchange_explicit(ATOMIC_FIELD(bool, &dom->accepting_tasks), false,
-                                          memory_order_acq_rel);
-    unlock_gate(&dom->shutdown_gate);
+    lock_gate(&domain_gate);
+    bool first = dom->accepting_tasks;
+    dom->accepting_tasks = false;
+    unlock_gate(&domain_gate);
     if (!first) return;
 
     for (keel_shutdown_phase_t phase = KEEL_SHUTDOWN_CLOSE_ADMISSION;
@@ -71,11 +79,10 @@ void keel_domain_shutdown(keel_domain_t* dom) {
             }
         }
         if (phase == KEEL_SHUTDOWN_DESTROY_ROOT_MEM) {
-            _Atomic uint32_t* users = ATOMIC_FIELD(uint32_t, &dom->budget_users);
-            atomic_fetch_or_explicit(users, BUDGET_CLOSED, memory_order_acq_rel);
-            while (atomic_load_explicit(users, memory_order_acquire) != BUDGET_CLOSED) {}
-            atomic_store_explicit(ATOMIC_FIELD(int64_t, &dom->used_budget_bytes), 0,
-                                  memory_order_release);
+            lock_gate(&domain_gate);
+            dom->budget_users = BUDGET_CLOSED;
+            dom->used_budget_bytes = 0;
+            unlock_gate(&domain_gate);
         }
         dom->shutdown_phases[dom->shutdown_count++] = phase;
     }
@@ -96,50 +103,22 @@ void keel_task_scope_init(keel_task_scope_t* scope, keel_domain_t* dom,
     }
 }
 
-static bool budget_enter(keel_domain_t* dom) {
-    if (!dom) return true;
-    _Atomic uint32_t* users = ATOMIC_FIELD(uint32_t, &dom->budget_users);
-    uint32_t count = atomic_load_explicit(users, memory_order_relaxed);
-    do {
-        if (count >= BUDGET_CLOSED - 1) return false;
-    } while (!atomic_compare_exchange_weak_explicit(users, &count, count + 1,
-                                                     memory_order_acquire, memory_order_relaxed));
-    return true;
-}
-
-static void budget_leave(keel_domain_t* dom) {
-    if (dom) atomic_fetch_sub_explicit(ATOMIC_FIELD(uint32_t, &dom->budget_users), 1,
-                                       memory_order_release);
-}
-
 static bool budget_fits(int64_t current, int64_t limit, int64_t delta) {
     if (limit <= 0) limit = INT64_MAX;
     return delta >= -current && delta <= limit - current;
 }
 
-static bool budget_adjust(_Atomic int64_t* used, int64_t limit, int64_t delta) {
-    int64_t current = atomic_load_explicit(used, memory_order_relaxed);
-    do {
-        if (!budget_fits(current, limit, delta)) return false;
-    } while (!atomic_compare_exchange_weak_explicit(used, &current, current + delta,
-                                                     memory_order_acq_rel, memory_order_relaxed));
-    return true;
-}
-
 static bool task_budget_adjust(keel_task_scope_t* scope, int64_t delta) {
     keel_domain_t* dom = scope->domain;
-    if (!budget_enter(dom)) return false;
-    /* Check the local limit before competing for the shared ledger. An
-     * exhausted scope must never temporarily reserve another scope's bytes. */
-    lock_gate(&scope->budget_gate);
-    _Atomic int64_t* used = ATOMIC_FIELD(int64_t, &scope->budget_used);
-    int64_t current = atomic_load_explicit(used, memory_order_relaxed);
-    bool adjusted = budget_fits(current, scope->budget_limit, delta) &&
-        (!dom || budget_adjust(ATOMIC_FIELD(int64_t, &dom->used_budget_bytes),
-                               dom->root_budget_bytes, delta));
-    if (adjusted) atomic_store_explicit(used, current + delta, memory_order_release);
-    unlock_gate(&scope->budget_gate);
-    budget_leave(dom);
+    lock_gate(&domain_gate);
+    bool adjusted = budget_fits(scope->budget_used, scope->budget_limit, delta) &&
+        (!dom || (!dom->budget_users &&
+                  budget_fits(dom->used_budget_bytes, dom->root_budget_bytes, delta)));
+    if (adjusted) {
+        scope->budget_used += delta;
+        if (dom) dom->used_budget_bytes += delta;
+    }
+    unlock_gate(&domain_gate);
     return adjusted;
 }
 
@@ -298,27 +277,27 @@ uint64_t keel_test_domain_rng_next(keel_test_domain_t* td) {
     return x * 0x2545f4914f6cdd1dULL;
 }
 
-static void test_domain_resize_bytes(keel_test_domain_t* td, size_t old_size, size_t new_size) {
-    _Atomic size_t* bytes = ATOMIC_FIELD(size_t, &td->allocated_bytes);
-    if (new_size >= old_size) atomic_fetch_add_explicit(bytes, new_size - old_size, memory_order_relaxed);
-    else atomic_fetch_sub_explicit(bytes, old_size - new_size, memory_order_relaxed);
+static void test_domain_adjust_allocations(keel_test_domain_t* td, int count_delta,
+                                           size_t old_size, size_t new_size) {
+    lock_gate(&test_alloc_gate);
+    if (count_delta > 0) ++td->live_allocations;
+    if (count_delta < 0) --td->live_allocations;
+    td->allocated_bytes = td->allocated_bytes - old_size + new_size;
+    unlock_gate(&test_alloc_gate);
 }
 
 static void* test_domain_alloc(void* ctx, keel_layout_t layout, keel_alloc_err_t* err) {
     keel_test_domain_t* td = ctx;
     keel_allocator_t inner = keel_system_allocator();
     void* ptr = inner.alloc(inner.ctx, layout, err);
-    if (ptr) {
-        test_domain_resize_bytes(td, 0, layout.size);
-        atomic_fetch_add_explicit(ATOMIC_FIELD(size_t, &td->live_allocations), 1, memory_order_relaxed);
-    }
+    if (ptr) test_domain_adjust_allocations(td, 1, 0, layout.size);
     return ptr;
 }
 
 static bool test_domain_try_resize(void* ctx, void* ptr, size_t old_size, size_t align, size_t new_size) {
     keel_allocator_t inner = keel_system_allocator();
     if (!inner.try_resize(inner.ctx, ptr, old_size, align, new_size)) return false;
-    test_domain_resize_bytes(ctx, old_size, new_size);
+    test_domain_adjust_allocations(ctx, 0, old_size, new_size);
     return true;
 }
 
@@ -327,8 +306,7 @@ static void test_domain_free(void* ctx, void* ptr, size_t size, size_t align) {
     keel_test_domain_t* td = ctx;
     keel_allocator_t inner = keel_system_allocator();
     inner.free(inner.ctx, ptr, size, align);
-    test_domain_resize_bytes(td, size, 0);
-    atomic_fetch_sub_explicit(ATOMIC_FIELD(size_t, &td->live_allocations), 1, memory_order_relaxed);
+    test_domain_adjust_allocations(td, -1, size, 0);
 }
 
 static void* test_domain_realloc(void* ctx, void* ptr, size_t old_size, size_t align,
@@ -341,7 +319,7 @@ static void* test_domain_realloc(void* ctx, void* ptr, size_t old_size, size_t a
     if (!ptr) return test_domain_alloc(ctx, (keel_layout_t){new_size, align}, err);
     keel_allocator_t inner = keel_system_allocator();
     void* replacement = inner.realloc(inner.ctx, ptr, old_size, align, new_size, err);
-    if (replacement) test_domain_resize_bytes(ctx, old_size, new_size);
+    if (replacement) test_domain_adjust_allocations(ctx, 0, old_size, new_size);
     return replacement;
 }
 
@@ -357,10 +335,10 @@ void keel_test_domain_watch_scheduler(keel_test_domain_t* td, keel_ws_sched_t* s
 bool keel_test_domain_audit(const keel_test_domain_t* td, char* err_buf, size_t err_cap) {
     if (err_buf && err_cap) err_buf[0] = '\0';
     if (!td) return true;
-    size_t allocations = atomic_load_explicit(ATOMIC_CONST_FIELD(size_t, &td->live_allocations),
-                                              memory_order_acquire);
-    size_t bytes = atomic_load_explicit(ATOMIC_CONST_FIELD(size_t, &td->allocated_bytes),
-                                       memory_order_acquire);
+    lock_gate(&test_alloc_gate);
+    size_t allocations = td->live_allocations;
+    size_t bytes = td->allocated_bytes;
+    unlock_gate(&test_alloc_gate);
     int64_t budget = keel_domain_budget_used(&td->domain);
     size_t tasks = td->scheduler ? keel_ws_sched_stats(td->scheduler).active_tasks : 0;
     size_t stacks = td->scheduler ? keel_ws_sched_stack_stats(td->scheduler).live_stacks : 0;

@@ -109,6 +109,37 @@ static void test_domain_shutdown() {
           "shutdown closes registration");
 }
 
+static void test_concurrent_allocator_audit() {
+    keel_test_domain_t domain;
+    keel_test_domain_init(&domain, 42);
+    auto allocator = keel_test_domain_allocator(&domain);
+    std::atomic<unsigned> running{4};
+    std::array<std::thread, 4> workers;
+    for (auto& worker : workers) {
+        worker = std::thread([&] {
+            for (unsigned i = 0; i < 2000; ++i) {
+                keel_alloc_err_t err;
+                void* ptr = allocator.alloc(allocator.ctx, {32, 8}, &err);
+                check(ptr, "concurrent test allocation");
+                allocator.free(allocator.ctx, ptr, 32, 8);
+            }
+            --running;
+        });
+    }
+    while (running) {
+        std::array<char, 512> message{};
+        if (!keel_test_domain_audit(&domain, message.data(), message.size())) {
+            auto* counts = std::strstr(message.data(), "live_allocations=");
+            size_t allocations = 0, bytes = 0;
+            check(counts && std::sscanf(counts, "live_allocations=%zu allocated_bytes=%zu",
+                                        &allocations, &bytes) == 2 && bytes == allocations * 32,
+                  "audit observes allocation and byte counts from the same snapshot");
+        }
+    }
+    for (auto& worker : workers) worker.join();
+    check(keel_test_domain_audit(&domain, nullptr, 0), "concurrent allocations are balanced");
+}
+
 static void test_fatal_packet() {
     keel_fault_alloc_t fault;
     keel_fault_alloc_init(&fault, keel_system_allocator(), 0, 0);
@@ -724,6 +755,7 @@ int main() {
     test_atomic_budget();
     test_exhausted_scopes_leave_domain_capacity();
     test_domain_shutdown();
+    test_concurrent_allocator_audit();
     test_fatal_packet();
     test_chunk_and_budget_race();
     test_chunk_watermark_and_freeze();
