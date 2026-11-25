@@ -57,6 +57,10 @@ bool keel_borrow_read_begin(const void* ptr);
 void keel_borrow_read_end(const void* ptr);
 bool keel_borrow_write_begin(const void* ptr);
 void keel_borrow_write_end(const void* ptr);
+/* Validate the generation and acquire the borrow together. End a successful
+ * borrow with keel_borrow_{read,write}_end(ref.ptr). */
+bool keel_borrow_read_begin_ref(keel_managed_ref_t ref);
+bool keel_borrow_write_begin_ref(keel_managed_ref_t ref);
 
 typedef struct keel_pool_mgr keel_pool_mgr_t;
 typedef struct {

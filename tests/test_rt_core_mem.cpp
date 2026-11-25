@@ -309,6 +309,14 @@ static void test_slab_generations_and_borrows() {
     check(current.ptr == first.ptr && current.generation == first.generation + 1 &&
               !keel_pool_mgr_validate(pool, first) && !keel_pool_mgr_free_raw(pool, first),
           "same address is reused with a new generation");
+    check(!keel_borrow_read_begin_ref(first) && !keel_borrow_write_begin_ref(first),
+          "stale references cannot borrow a reused slot");
+    check(keel_borrow_read_begin_ref(current) && !keel_borrow_write_begin_ref(current),
+          "current reference acquires a shared borrow");
+    keel_borrow_read_end(current.ptr);
+    check(keel_borrow_write_begin_ref(current) && !keel_pool_mgr_free_raw(pool, current),
+          "generation-checked writer pins the current slot");
+    keel_borrow_write_end(current.ptr);
 
     auto second = keel_pool_mgr_alloc_raw(pool);
     auto third = keel_pool_mgr_alloc_raw(pool);

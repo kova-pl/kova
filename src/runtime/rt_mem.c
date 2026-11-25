@@ -486,15 +486,17 @@ bool keel_pool_mgr_destroy(keel_pool_mgr_t* mgr) {
     return true;
 }
 
-static bool borrow_slot(chunk_record_t* entry, const void* ptr, bool ending, size_t* index) {
+static bool borrow_slot(chunk_record_t* entry, const void* ptr, const uint64_t* generation,
+                        bool ending, size_t* index) {
     keel_chunk_hdr_t* hdr = entry->base;
-    if (entry->kind == CHUNK_ARENA && (ending || !hdr->destroyed) && arena_contains(hdr, ptr)) {
+    if (entry->kind == CHUNK_ARENA && (ending || !hdr->destroyed) &&
+        (!generation || hdr->generation == *generation) && arena_contains(hdr, ptr)) {
         *index = ((uintptr_t)ptr - (uintptr_t)hdr) / ARENA_ALIGNMENT;
         return true;
     }
     if (entry->kind == CHUNK_SLAB) {
         pool_slot_t* slot = slab_slot(entry->slab, ptr);
-        if (slot && slot->live) {
+        if (slot && slot->live && (!generation || slot->generation == *generation)) {
             *index = (size_t)(slot - entry->slab->slots);
             return true;
         }
@@ -502,13 +504,13 @@ static bool borrow_slot(chunk_record_t* entry, const void* ptr, bool ending, siz
     return false;
 }
 
-static bool adjust_borrow(const void* ptr, bool write, bool ending) {
+static bool adjust_borrow(const void* ptr, const uint64_t* generation, bool write, bool ending) {
     if (!ptr) return false;
     lock_chunks();
     chunk_record_t* entry = find_chunk(keel_chunk_from_ptr(ptr));
     size_t index;
     bool changed = false;
-    if (entry && borrow_slot(entry, ptr, ending, &index)) {
+    if (entry && borrow_slot(entry, ptr, generation, ending, &index)) {
         keel_chunk_hdr_t* hdr = entry->base;
         _Atomic int8_t* counter = slot_borrows(hdr, index);
         int8_t count = atomic_load_explicit(counter, memory_order_relaxed);
@@ -531,10 +533,18 @@ static bool adjust_borrow(const void* ptr, bool write, bool ending) {
     return changed;
 }
 
-bool keel_borrow_read_begin(const void* ptr) { return adjust_borrow(ptr, false, false); }
-void keel_borrow_read_end(const void* ptr) { adjust_borrow(ptr, false, true); }
-bool keel_borrow_write_begin(const void* ptr) { return adjust_borrow(ptr, true, false); }
-void keel_borrow_write_end(const void* ptr) { adjust_borrow(ptr, true, true); }
+bool keel_borrow_read_begin(const void* ptr) { return adjust_borrow(ptr, NULL, false, false); }
+void keel_borrow_read_end(const void* ptr) { adjust_borrow(ptr, NULL, false, true); }
+bool keel_borrow_write_begin(const void* ptr) { return adjust_borrow(ptr, NULL, true, false); }
+void keel_borrow_write_end(const void* ptr) { adjust_borrow(ptr, NULL, true, true); }
+
+bool keel_borrow_read_begin_ref(keel_managed_ref_t ref) {
+    return adjust_borrow(ref.ptr, &ref.generation, false, false);
+}
+
+bool keel_borrow_write_begin_ref(keel_managed_ref_t ref) {
+    return adjust_borrow(ref.ptr, &ref.generation, true, false);
+}
 
 static bool is_pow2(size_t x) { return x > 0 && (x & (x - 1)) == 0; }
 
