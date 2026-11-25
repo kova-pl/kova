@@ -426,6 +426,15 @@ struct reactor_watch {
     unsigned events;
 };
 
+#if defined(_WIN32)
+typedef struct reactor_close_wait {
+    struct reactor_close_wait* next;
+    intptr_t fd;
+    int rc;
+    bool done;
+} reactor_close_wait_t;
+#endif
+
 struct keel_reactor {
     keel_os_mutex_t gate;
     keel_carrier_waker_t drain_waker;
@@ -436,6 +445,10 @@ struct keel_reactor {
     reactor_watch_t* watches;
     reactor_wait_t* timers;
 #if defined(_WIN32)
+    keel_os_cond_t close_done;
+    reactor_close_wait_t* pending_closes;
+    bool driver_alive;
+    bool poll_in_flight;
     SOCKET control_read;
     SOCKET control_write;
     WSAPOLLFD* poll_fds;
@@ -514,11 +527,16 @@ static bool reactor_control_pair(SOCKET* receiver, SOCKET* sender) {
 
 static bool reactor_backend_init(keel_reactor_t* reactor) {
     WSADATA data;
-    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
+    if (!keel_os_cond_init(&reactor->close_done)) return false;
+    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
+        keel_os_cond_destroy(&reactor->close_done);
+        return false;
+    }
     if (reactor_control_pair(&reactor->control_read, &reactor->control_write)) return true;
     if (reactor->control_read != INVALID_SOCKET) closesocket(reactor->control_read);
     if (reactor->control_write != INVALID_SOCKET) closesocket(reactor->control_write);
     WSACleanup();
+    keel_os_cond_destroy(&reactor->close_done);
     return false;
 }
 
@@ -528,6 +546,26 @@ static void reactor_backend_destroy(keel_reactor_t* reactor) {
     free(reactor->poll_fds);
     free(reactor->poll_generations);
     WSACleanup();
+    keel_os_cond_destroy(&reactor->close_done);
+}
+
+static bool reactor_fd_closing(const keel_reactor_t* reactor, intptr_t fd) {
+    for (const reactor_close_wait_t* wait = reactor->pending_closes; wait; wait = wait->next) {
+        if (wait->fd == fd) return true;
+    }
+    return false;
+}
+
+/* Called by the driver under gate, after any WSAPoll snapshot has retired. */
+static void reactor_finish_closes(keel_reactor_t* reactor) {
+    if (!reactor->pending_closes) return;
+    while (reactor->pending_closes) {
+        reactor_close_wait_t* wait = reactor->pending_closes;
+        reactor->pending_closes = wait->next;
+        wait->rc = closesocket((SOCKET)wait->fd);
+        wait->done = true;
+    }
+    keel_os_cond_broadcast(&reactor->close_done);
 }
 
 static void reactor_signal(keel_reactor_t* reactor) {
@@ -707,10 +745,13 @@ static bool reactor_poll(keel_reactor_t* reactor, uint64_t ns, reactor_wait_t** 
         fds[i] = (WSAPOLLFD){(SOCKET)watch->fd, events, 0};
         reactor->poll_generations[i] = watch->generation;
     }
+    reactor->poll_in_flight = true;
     keel_os_mutex_unlock(&reactor->gate);
     int ready = WSAPoll(fds, (ULONG)count, reactor_timeout_ms(ns));
     int error = ready < 0 ? WSAGetLastError() : 0;
     keel_os_mutex_lock(&reactor->gate);
+    reactor->poll_in_flight = false;
+    reactor_finish_closes(reactor);
     if (reactor->stopping) return false;
     if (ready < 0) return error == WSAEINTR;
     reactor_expire(reactor, keel_monotonic_now_ns(), wakes);
@@ -792,6 +833,10 @@ static void reactor_driver(void* arg) {
     reactor_wait_t* wakes = NULL;
     while (reactor->watches) reactor_fail_watch(reactor, reactor->watches, KEEL_IO_CLOSED, &wakes);
     while (reactor->timers) reactor_complete(reactor->timers, KEEL_IO_CLOSED, &wakes);
+#if defined(_WIN32)
+    reactor_finish_closes(reactor);
+    reactor->driver_alive = false;
+#endif
     keel_os_mutex_unlock(&reactor->gate);
     reactor_wake_waiters(wakes);
 }
@@ -801,6 +846,9 @@ keel_reactor_t* keel_reactor_create(void) {
     if (!reactor) return NULL;
     if (!keel_os_mutex_init(&reactor->gate)) goto free_reactor;
     if (!reactor_backend_init(reactor)) goto destroy_gate;
+#if defined(_WIN32)
+    reactor->driver_alive = true;
+#endif
     if (keel_os_thread_start(&reactor->thread, reactor_driver, reactor)) return reactor;
     reactor_backend_destroy(reactor);
 destroy_gate:
@@ -890,6 +938,10 @@ static keel_io_err_t reactor_wait(keel_reactor_t* reactor, intptr_t fd, unsigned
         reactor_complete(&wait, KEEL_IO_CLOSED, &wakes);
     } else if (deadline && deadline <= keel_monotonic_now_ns()) {
         reactor_complete(&wait, timer_result, &wakes);
+#if defined(_WIN32)
+    } else if (events && reactor_fd_closing(reactor, fd)) {
+        reactor_complete(&wait, KEEL_IO_CLOSED, &wakes);
+#endif
     } else if (events) {
         reactor_watch_t* watch = reactor_find_fd(reactor, fd);
         if (!watch) watch = reactor_add_watch(reactor, fd);
@@ -943,10 +995,32 @@ keel_io_err_t keel_reactor_close_fd(keel_reactor_t* reactor, intptr_t fd) {
 #endif
     reactor_wait_t* wakes = NULL;
     keel_os_mutex_lock(&reactor->gate);
+#if defined(_WIN32)
+    if (reactor_fd_closing(reactor, fd)) {
+        keel_os_mutex_unlock(&reactor->gate);
+        return KEEL_IO_CLOSED;
+    }
+#endif
     reactor_watch_t* watch = reactor_find_fd(reactor, fd);
+#if defined(_WIN32)
+    bool defer_close = reactor->driver_alive && (reactor->poll_in_flight || watch);
+#endif
     if (watch) reactor_fail_watch(reactor, watch, KEEL_IO_CLOSED, &wakes);
 #if defined(_WIN32)
-    int rc = closesocket((SOCKET)fd);
+    int rc;
+    if (defer_close) {
+        reactor_close_wait_t wait = {.fd = fd, .next = reactor->pending_closes};
+        reactor->pending_closes = &wait;
+        ++reactor->users;
+        reactor_signal(reactor);
+        /* The poll driver is an independent OS thread. It can acknowledge
+         * the close even if this is the only virtual-thread carrier. */
+        while (!wait.done) keel_os_cond_wait(&reactor->close_done, &reactor->gate, 0);
+        rc = wait.rc;
+        if (--reactor->users == 0) keel_waker_wake(reactor->drain_waker);
+    } else {
+        rc = closesocket((SOCKET)fd);
+    }
 #else
     int rc = close((int)fd);
 #endif

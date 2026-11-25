@@ -214,7 +214,42 @@ void test_reactor_deadlines_and_cancel() {
     require(timer.result == KEEL_IO_CLOSED, "shutdown did not release timer");
 }
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+void test_reactor_socket_close_during_poll() {
+    auto* reactor = keel_reactor_create();
+    require(reactor, "create Windows socket reactor");
+    auto survivor = make_io_pair();
+    ReadWait live{reactor, survivor.reader};
+    std::thread unaffected(wait_for_read, &live);
+    require(live.parking.try_acquire_for(2s), "unrelated socket watch did not park");
+    for (int i = 0; i < 24; ++i) {
+        auto pair = make_io_pair();
+        ReadWait closing{reactor, pair.reader};
+        std::thread waiter(wait_for_read, &closing);
+        require(closing.parking.try_acquire_for(2s) &&
+                    keel_reactor_sleep_ns(reactor, 1'000'000, nullptr) == KEEL_IO_OK,
+                "socket watcher did not enter a poll cycle");
+        require(keel_reactor_close_fd(reactor, pair.reader) == KEEL_IO_OK,
+                "driver did not acknowledge watched socket close");
+        char byte;
+        DWORD timeout_ms = 2000;
+        require(setsockopt(static_cast<SOCKET>(pair.writer), SOL_SOCKET, SO_RCVTIMEO,
+                           reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms)) == 0 &&
+                    recv(static_cast<SOCKET>(pair.writer), &byte, 1, 0) == 0,
+                "watched socket is already closed when close returns");
+        waiter.join();
+        require(closing.result == KEEL_IO_CLOSED &&
+                    keel_reactor_close_fd(reactor, pair.writer) == KEEL_IO_OK,
+                "retired watch did not observe the close");
+    }
+    write_payload(survivor.writer, reactor_payload);
+    unaffected.join();
+    require(live.result == KEEL_IO_OK, "closing watched sockets interrupted unrelated readiness");
+    require(keel_reactor_close_fd(reactor, survivor.reader) == KEEL_IO_OK &&
+                keel_reactor_close_fd(reactor, survivor.writer) == KEEL_IO_OK, "socket cleanup failed");
+    keel_reactor_destroy(reactor);
+}
+#else
 void test_reactor_descriptor_reuse() {
     auto* reactor = keel_reactor_create();
     require(reactor, "reactor creation failed");
@@ -774,7 +809,9 @@ int main() {
     test_read_interleaving(false);
     test_read_interleaving(true);
     test_reactor_deadlines_and_cancel();
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    test_reactor_socket_close_during_poll();
+#else
     test_reactor_descriptor_reuse();
 #endif
     test_offload_saturation();
