@@ -459,8 +459,14 @@ fn emit_dyn_forwarder(st: CompilerState, wrapper: String, target: String, forwar
     emit_line(st, "ENDFN")
 }
 
+fn emit_dyn_box(st: CompilerState, owner: i64, wrapper: String) {
+    if !contains_number(st.dyn_boxes, owner) {
+        let _seen: i64 = ivec_push(st.dyn_boxes, owner)
+        let _decl: i64 = svec_push(st.closure_structs, "STRUCT " ++ wrapper ++ " inner:" ++ ty_to_kir(st, owner))
+    }
+}
+
 fn emit_dyn_vtables(st: CompilerState) {
-    let wrapped: i64 = ivec_new()
     let mut i: i64 = 0
     while i < ivec_len(st.dyn_vtables) {
         let entry: i64 = ivec_get(st.dyn_vtables, i)
@@ -470,26 +476,108 @@ fn emit_dyn_vtables(st: CompilerState) {
         let contract: String = dyn_contract_name(st, dyn_ty)
         let wrapper: String = dyn_wrapped_owner(st, owner)
         let boxed: bool = !is_struct_type(st, owner)
-        if boxed && !contains_number(wrapped, owner) {
-            let _seen: i64 = ivec_push(wrapped, owner)
-            let _decl: i64 = svec_push(st.closure_structs, "STRUCT " ++ wrapper ++ " inner:" ++ ty_to_kir(st, owner))
-        }
+        if boxed { emit_dyn_box(st, owner, wrapper) }
         let names: i64 = member_names(st, trait_ty)
         let mut table: String = "VTABLE $vtable." ++ contract ++ "." ++ wrapper ++ " " ++ contract ++ " " ++ wrapper ++ " ["
         let mut j: i64 = 0
         while j < svec_len(names) {
             let method: String = svec_get(names, j)
             let target: String = trait_impl_method_name(st, trait_ty, owner, method)
-            if boxed {
+            let signature: i64 = ivec_get(member_types(st, trait_ty), j)
+            if boxed && !mutable_dyn_method(signature) {
                 let forwarder: String = "$dyn.call." ++ contract ++ "." ++ wrapper ++ "." ++ method
                 emit_dyn_forwarder(st, wrapper, target, forwarder)
                 table = table ++ " " ++ forwarder
             } else {
-                table = table ++ " " ++ target
+                table = table ++ " " ++ dyn_method_target(signature, target)
             }
             j += 1
         }
         emit_line(st, table ++ " ]")
         i += 1
     }
+}
+
+fn mutable_dyn_method(signature: i64) -> bool {
+    return ivec_get(signature, 3) != 0 && ivec_get(ivec_get(signature, 2), 0) != 0
+}
+
+fn dyn_method_target(signature: i64, target: String) -> String {
+    if mutable_dyn_method(signature) { return target ++ ".$dyn_mut" }
+    return target
+}
+
+struct DynMutableReceiver {
+    value: String,
+    snapshot: String,
+    owner: i64,
+    boxed: bool,
+}
+
+// The vtable thunk supplies its data pointer to the ref receiver. Field
+// operations use that pointer directly. By-value uses take a snapshot.
+fn rewrite_dyn_receiver(st: CompilerState, receiver: DynMutableReceiver, fragment: String) -> String {
+    if str_eq(fragment, receiver.value) { return receiver.snapshot }
+    if !str_starts_with(fragment, "(") { return fragment }
+    let parts: i64 = kir_fragment_parts(fragment)
+    let head: String = svec_get(parts, 0)
+    if str_eq(head, "field") && str_eq(svec_get(parts, 1), receiver.value) && !receiver.boxed {
+        return fragment
+    }
+    if str_eq(head, "set") && str_eq(svec_get(parts, 1), receiver.value) && !receiver.boxed {
+        let temporary: String = new_temporary(st)
+        let copy: String = "(var " ++ temporary ++ ")"
+        let rhs: String = rewrite_dyn_receiver(st, receiver, svec_get(parts, 2))
+        let names: i64 = member_names(st, receiver.owner)
+        let statements: i64 = buf_new()
+        buf_push_str(statements, " (let " ++ temporary ++ " " ++ ty_to_kir(st, receiver.owner) ++ " " ++ rhs ++ ")")
+        let mut i: i64 = 0
+        while i < svec_len(names) {
+            let field: String = svec_get(names, i)
+            buf_push_str(statements, " (set " ++ generator_field(receiver.value, field, i) ++
+                " " ++ generator_field(copy, field, i) ++ ")")
+            i += 1
+        }
+        return kir_block(buf_as_str(statements), "")
+    }
+    let out: i64 = buf_new()
+    buf_push_str(out, "(" ++ head)
+    let mut i: i64 = 1
+    while i < svec_len(parts) {
+        buf_push_str(out, " " ++ rewrite_dyn_receiver(st, receiver, svec_get(parts, i)))
+        i += 1
+    }
+    buf_push_byte(out, 41)
+    return buf_as_str(out)
+}
+
+fn emit_dyn_mut_method(st: CompilerState, name: String, owner: i64, types: i64, ret: i64, body: String) {
+    let binding: String = var_kir_name(st, 0)
+    let value: String = "(var " ++ binding ++ ")"
+    let boxed: bool = !is_struct_type(st, owner)
+    let wrapper: String = dyn_wrapped_owner(st, owner)
+    let mut snapshot: String = generator_field(value, "inner", 0)
+    if boxed {
+        emit_dyn_box(st, owner, wrapper)
+    } else {
+        let names: i64 = member_names(st, owner)
+        snapshot = "(struct " ++ wrapper
+        let mut i: i64 = 0
+        while i < svec_len(names) {
+            let field: String = svec_get(names, i)
+            snapshot = snapshot ++ " " ++ field ++ "=" ++ generator_field(value, field, i)
+            i += 1
+        }
+        snapshot = snapshot ++ ")"
+    }
+    let receiver: DynMutableReceiver = DynMutableReceiver { value: value, snapshot: snapshot, owner: owner, boxed: boxed }
+    let mut signature: String = "FN " ++ name ++ ".$dyn_mut " ++ ty_to_kir(st, ret) ++ " " ++ binding ++ ":ref:struct:" ++ wrapper
+    let mut i: i64 = 1
+    while i < ivec_len(types) {
+        signature = signature ++ " " ++ var_kir_name(st, i) ++ ":" ++ ty_to_kir(st, ivec_get(types, i))
+        i += 1
+    }
+    emit_line(st, signature)
+    emit_line(st, "EXPR (with_expr void none " ++ rewrite_dyn_receiver(st, receiver, kir_block(body, "")) ++ ")")
+    emit_line(st, "ENDFN")
 }

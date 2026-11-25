@@ -3813,7 +3813,8 @@ fn validate_impl(st: CompilerState, entry: i64, emit: bool) {
             }
         }
         if trait_vtable_slot(st, trait_ty, i) >= 0 {
-            buf_push_str(out, " " ++ target)
+            let contract: i64 = ivec_get(member_types(st, trait_ty), i)
+            buf_push_str(out, " " ++ dyn_method_target(contract, target))
         }
         i += 1
     }
@@ -4419,6 +4420,13 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         let saved_policy: i64 = read_state_cell(st.policy_scope)
         let subject: i64 = function_subject(st, ivec_get(st.fn_positions, id))
         write_state_cell(st.policy_scope, annotation_scope(st, subject, ivec_get(declaration, 6)))
+        let mutable_receiver: bool = implementation != 0 && mutable_dyn_method(declaration_signature)
+        let mode: i64 = read_state_cell(st.inline_mode)
+        let mut previous: i64 = 0
+        if mutable_receiver {
+            write_state_cell(st.inline_mode, 1)
+            previous = begin_capture(st)
+        }
         let tail: String = parse_block(st, ret_ty != 3)
         write_state_cell(st.policy_scope, saved_policy)
         flow_exit_bindings(st, 0, cur_pos(st) - 1)
@@ -4429,7 +4437,15 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
             let value: String = coerce_value(st, cur_pos(st) - 1, ret_ty, tail, "function body")
             emit_stmt(st, "RET", "ret", " " ++ value)
         }
-        emit_line(st, "ENDFN")
+        if mutable_receiver {
+            let body: String = end_capture(st, previous)
+            write_state_cell(st.inline_mode, mode)
+            emit_line(st, "EXPR (with_expr void none " ++ kir_block(body, "") ++ ")")
+            emit_line(st, "ENDFN")
+            emit_dyn_mut_method(st, name, ivec_get(implementation, 2), param_types, ret_ty, body)
+        } else {
+            emit_line(st, "ENDFN")
+        }
         write_state_cell(st.active_impl, 0)
         write_state_cell(st.active_trait, -1)
     }
