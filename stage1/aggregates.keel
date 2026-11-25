@@ -2,6 +2,7 @@ package keelc_stage1
 
 import runtime_abi
 import state
+import annotations
 
 fn lookup_aggregate(st: CompilerState, name: String) -> i64 {
     let mut i: i64 = 0
@@ -155,7 +156,7 @@ fn parse_primary_type(st: CompilerState) -> i64 {
         return inner
     }
     if peek_kind(st) == 64 || at_kw(st, "fn") {
-        let flags: i64 = parse_decl_prefix(st)
+        let flags: i64 = parse_annotation_prefix(st, "fn_type")
         if flags < 0 {
             return -1
         }
@@ -699,6 +700,10 @@ fn collect_aggregate_names(st: CompilerState, start: i64) {
             if annotations < 0 {
                 return
             }
+            if cfg_inactive(annotations) {
+                skip_inactive_declaration(st)
+                continue
+            }
             if consume_kw(st, "type") {
                 if !declare_type_alias(st, annotations) {
                     return
@@ -723,71 +728,6 @@ fn collect_aggregate_names(st: CompilerState, start: i64) {
         }
         advance(st)
     }
-}
-
-// Recognize layout and context attributes in the name pass. Other
-// annotations may carry parenthesized arguments without affecting layout.
-fn parse_decl_prefix(st: CompilerState) -> i64 {
-    let mut flags: i64 = 0
-    if consume_kw(st, "pub") {
-        flags = 16
-    }
-    while consume_kind(st, 64) {
-        let pos: i64 = cur_pos(st)
-        let name: String = peek_text(st)
-        if !expect_kind(st, 1, "an annotation name") {
-            return -1
-        }
-        if str_eq(name, "repr") {
-            if !consume_kind(st, 40) || !consume_kw(st, "c") || !consume_kind(st, 41) {
-                report_error_at(st, pos, "E0101", "expected `@repr(c)`")
-                return -1
-            }
-            flags = add_decl_flag(flags, 1)
-        } else {
-            if str_eq(name, "context_value") {
-                report_error_at(st, pos, "E0702", "`@context_value` is retired; use `Key[T]`")
-                return -1
-            } else if str_eq(name, "value") {
-                report_error_at(st, pos, "E0700", "`@value` is retired; structs and enums are pure values by default")
-                return -1
-            } else if str_eq(name, "unique") {
-                flags = add_decl_flag(flags, 4)
-            } else if str_eq(name, "view") {
-                flags = add_decl_flag(flags, 8)
-            } else if str_eq(name, "pure") {
-                flags = add_decl_flag(flags, 32)
-            } else if str_eq(name, "no_alloc") {
-                flags = add_decl_flag(flags, 64)
-            } else if str_eq(name, "no_suspend") {
-                flags = add_decl_flag(flags, 128)
-            } else if str_eq(name, "domain_entry") {
-                flags = add_decl_flag(flags, 256)
-            } else if str_eq(name, "may_suspend") {
-                report_error_at(st, pos, "E0725", "`@may_suspend` is retired; ordinary functions are suspendable by default. Use `@no_suspend` to forbid suspension")
-                return -1
-            }
-            if consume_kind(st, 40) {
-                let mut depth: i64 = 1
-                while depth > 0 && peek_kind(st) != 0 {
-                    if peek_kind(st) == 40 {
-                        depth += 1
-                    } else if peek_kind(st) == 41 {
-                        depth -= 1
-                    }
-                    advance(st)
-                }
-                if depth != 0 {
-                    report_error_at(st, pos, "E0101", "expected `)` after annotation arguments")
-                    return -1
-                }
-            }
-        }
-        if consume_kw(st, "pub") {
-            flags = add_decl_flag(flags, 16)
-        }
-    }
-    return flags
 }
 
 fn parse_aggregate_decl(st: CompilerState) -> bool {
@@ -834,9 +774,13 @@ fn parse_struct_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
     let types: i64 = ivec_get(entry, 3)
     while consume_kind(st, 59) {}
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
-        let flags: i64 = parse_decl_prefix(st)
+        let flags: i64 = parse_annotation_prefix(st, "field")
         if flags < 0 {
             return false
+        }
+        if cfg_inactive(flags) {
+            skip_inactive_member(st)
+            continue
         }
         let field_pos: i64 = cur_pos(st)
         let field: String = peek_text(st)
@@ -882,6 +826,12 @@ fn parse_enum_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
     let decl: i64 = buf_new()
     buf_push_str(decl, "ENUM " ++ name)
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
+        let flags: i64 = parse_annotation_prefix(st, "variant")
+        if flags < 0 { return false }
+        if cfg_inactive(flags) {
+            skip_inactive_member(st)
+            continue
+        }
         let variant_pos: i64 = cur_pos(st)
         let variant: String = peek_text(st)
         if !expect_kind(st, 1, "a variant name") {

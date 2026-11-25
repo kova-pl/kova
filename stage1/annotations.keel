@@ -1,0 +1,522 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+import lexer
+import scalar_literals
+import process
+
+// Each annotated subject is indexed by its first token after the prefix.
+// An annotation retains the name position and the half-open argument span.
+fn annotations_at(st: CompilerState, subject: i64) -> i64 {
+    let mut i: i64 = 0
+    while i < ivec_len(st.annotations) {
+        let entry: i64 = ivec_get(st.annotations, i)
+        if ivec_get(entry, 0) == subject { return ivec_get(entry, 1) }
+        i += 1
+    }
+    return 0
+}
+
+fn find_annotation(st: CompilerState, records: i64, name: String) -> i64 {
+    let mut i: i64 = 0
+    while i < ivec_len(records) {
+        let entry: i64 = ivec_get(records, i)
+        if str_eq(token_text(st, ivec_get(entry, 0)), name) { return entry }
+        i += 1
+    }
+    return 0
+}
+
+fn annotation_named(st: CompilerState, subject: i64, name: String) -> i64 {
+    return find_annotation(st, annotations_at(st, subject), name)
+}
+
+fn declaration_target(st: CompilerState) -> String {
+    if at_kw(st, "extern") || (at_kw(st, "comptime") && str_eq(token_text(st, cur_pos(st) + 1), "fn")) {
+        return "fn"
+    }
+    return peek_text(st)
+}
+
+fn annotation_targets(name: String) -> String {
+    if str_eq(name, "cfg") || str_eq(name, "preview") {
+        return "|package|fn|struct|enum|trait|impl|field|variant|type|const|let|test|"
+    }
+    if str_eq(name, "allow") || str_eq(name, "deny") || str_eq(name, "forbid") {
+        return "|package|fn|struct|enum|trait|impl|stmt|return|type|const|let|test|"
+    }
+    if str_eq(name, "repr") { return "|struct|enum|" }
+    if str_eq(name, "align") { return "|struct|enum|field|" }
+    if str_eq(name, "inline") || str_eq(name, "cold") || str_eq(name, "hot") ||
+        str_eq(name, "export") || str_eq(name, "domain_entry") { return "|fn|" }
+    if str_eq(name, "pure") || str_eq(name, "no_alloc") || str_eq(name, "no_suspend") { return "|fn|fn_type|" }
+    if str_eq(name, "view") || str_eq(name, "annotation") || str_eq(name, "invariant") ||
+        str_eq(name, "config") || str_eq(name, "cli") { return "|struct|" }
+    if str_eq(name, "unique") || str_eq(name, "derive") { return "|struct|enum|" }
+    if str_eq(name, "must_use") { return "|fn|struct|enum|" }
+    if str_eq(name, "deprecated") { return "|fn|struct|enum|trait|field|variant|type|const|" }
+    if str_eq(name, "validate") || str_eq(name, "arg") { return "|field|" }
+    if str_eq(name, "error") { return "|variant|" }
+    if str_eq(name, "must_tail") { return "|return|" }
+    if str_eq(name, "likely") || str_eq(name, "unlikely") { return "|stmt|" }
+    return ""
+}
+
+fn annotation_has_target(targets: String, target: String) -> bool {
+    let needle: String = "|" ++ target ++ "|"
+    let size: i64 = str_len(needle)
+    let mut i: i64 = 0
+    while i + size <= str_len(targets) {
+        if str_eq(str_slice(targets, i, i + size), needle) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn annotation_repeatable(name: String) -> bool {
+    return str_eq(name, "cfg") || str_eq(name, "preview") || str_eq(name, "invariant") || str_eq(name, "derive") ||
+        str_eq(name, "allow") || str_eq(name, "deny") || str_eq(name, "forbid")
+}
+
+fn annotation_flag(name: String) -> i64 {
+    if str_eq(name, "unique") { return 4 }
+    if str_eq(name, "view") { return 8 }
+    if str_eq(name, "pure") { return 32 }
+    if str_eq(name, "no_alloc") { return 64 }
+    if str_eq(name, "no_suspend") { return 128 }
+    if str_eq(name, "domain_entry") { return 256 }
+    return 0
+}
+
+fn annotation_arg(st: CompilerState, entry: i64, name: String) -> i64 {
+    let mut i: i64 = ivec_get(entry, 1)
+    let end: i64 = ivec_get(entry, 2)
+    let mut depth: i64 = 0
+    while i + 2 < end {
+        let kind: i64 = ivec_get(st.tok_kinds, i)
+        let separator: i64 = ivec_get(st.tok_kinds, i + 1)
+        if depth == 0 && kind == 1 && (separator == 58 || separator == 61) &&
+            str_eq(token_text(st, i), name) {
+            return i + 2
+        }
+        if kind == 40 || kind == 91 || kind == 123 { depth += 1 }
+        if kind == 41 || kind == 93 || kind == 125 { depth -= 1 }
+        i += 1
+    }
+    return -1
+}
+
+fn annotation_mode(st: CompilerState, entry: i64) -> String {
+    let mut first: i64 = ivec_get(entry, 1)
+    let end: i64 = ivec_get(entry, 2)
+    if first < end && ivec_get(st.tok_kinds, first) == 46 { first += 1 }
+    if first + 1 == end && ivec_get(st.tok_kinds, first) == 1 {
+        return token_text(st, first)
+    }
+    return ""
+}
+
+fn annotation_blank(text: String) -> bool {
+    let mut i: i64 = 0
+    while i < str_len(text) {
+        let byte: i64 = str_at(text, i)
+        if byte != 32 && byte != 9 && !is_newline(byte) {
+            if byte == 92 {
+                let escaped: i64 = char_escape(str_at(text, i + 1))
+                if escaped != 9 && escaped != 10 && escaped != 13 { return false }
+                i += 1
+            } else {
+                return false
+            }
+        }
+        i += 1
+    }
+    return true
+}
+
+fn cfg_matches(st: CompilerState, entry: i64) -> bool {
+    configure_annotation_target(st)
+    let pos: i64 = ivec_get(entry, 0)
+    let mut i: i64 = ivec_get(entry, 1)
+    let end: i64 = ivec_get(entry, 2)
+    if i == end {
+        report_error_at(st, pos, "E0803", "`@cfg` requires a target predicate")
+        return false
+    }
+    let mut active: bool = true
+    while i < end {
+        let key: String = token_text(st, i)
+        let separator: i64 = ivec_get(st.tok_kinds, i + 1)
+        if i + 2 >= end || (separator != 58 && separator != 61) {
+            report_error_at(st, pos, "E0803", "expected a named target predicate in `@cfg`")
+            return false
+        }
+        let value: String = token_text(st, i + 2)
+        let kind: i64 = ivec_get(st.tok_kinds, i + 2)
+        if str_eq(key, "target_os") && kind == 3 {
+            active = active && str_eq(value, svec_get(st.target_config, 0))
+        } else if str_eq(key, "target_arch") && kind == 3 {
+            active = active && str_eq(value, svec_get(st.target_config, 1))
+        } else if str_eq(key, "pointer_width") && kind == 2 {
+            active = active && str_eq(value, svec_get(st.target_config, 2))
+        } else {
+            report_error_at(st, i, "E0803", "invalid target predicate `" ++ key ++ "`")
+            return false
+        }
+        i += 3
+        if i < end {
+            if ivec_get(st.tok_kinds, i) != 44 {
+                report_error_at(st, i, "E0803", "expected `,` after target predicate")
+                return false
+            }
+            i += 1
+        }
+    }
+    return active
+}
+
+fn preview_enabled(st: CompilerState, entry: i64) -> bool {
+    let first: i64 = ivec_get(entry, 1)
+    if first + 1 != ivec_get(entry, 2) || ivec_get(st.tok_kinds, first) != 3 {
+        return false
+    }
+    let feature: String = token_text(st, first)
+    let enabled: String = unsafe { keel_env_get("KEEL_PREVIEWS") }
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i <= str_len(enabled) {
+        if i == str_len(enabled) || str_at(enabled, i) == 44 {
+            if i > start && str_eq(str_slice(enabled, start, i), feature) { return true }
+            start = i + 1
+        }
+        i += 1
+    }
+    return false
+}
+
+fn cfg_inactive(flags: i64) -> bool {
+    return flags >= 0 && has_decl_flag(flags, 512)
+}
+
+fn read_annotation(st: CompilerState) -> i64 {
+    let pos: i64 = cur_pos(st)
+    if !expect_kind(st, 1, "an annotation name") { return 0 }
+    let entry: i64 = ivec_new()
+    let _pos: i64 = ivec_push(entry, pos)
+    let has_args: bool = consume_kind(st, 40)
+    let _start: i64 = ivec_push(entry, cur_pos(st))
+    if has_args {
+        let mut depth: i64 = 1
+        while depth > 0 && peek_kind(st) != 0 {
+            if peek_kind(st) == 40 { depth += 1 }
+            if peek_kind(st) == 41 { depth -= 1 }
+            if depth > 0 { advance(st) }
+        }
+        if depth != 0 {
+            report_error_at(st, pos, "E0803", "unclosed annotation arguments")
+            return 0
+        }
+    }
+    let _end: i64 = ivec_push(entry, cur_pos(st))
+    if has_args { advance(st) }
+    return entry
+}
+
+fn annotation_conflict(st: CompilerState, records: i64, index: i64, name: String) -> bool {
+    let mut i: i64 = 0
+    while i < index {
+        let other: String = token_text(st, ivec_get(ivec_get(records, i), 0))
+        if (!annotation_repeatable(name) && str_eq(name, other)) ||
+            (str_eq(name, "cold") && str_eq(other, "hot")) ||
+            (str_eq(name, "hot") && str_eq(other, "cold")) ||
+            (str_eq(name, "likely") && str_eq(other, "unlikely")) ||
+            (str_eq(name, "unlikely") && str_eq(other, "likely")) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn annotation_layout(st: CompilerState, entry: i64, name: String, target: String) -> i64 {
+    let pos: i64 = ivec_get(entry, 0)
+    if str_eq(name, "repr") {
+        let mode: String = annotation_mode(st, entry)
+        if str_eq(target, "struct") {
+            if str_eq(mode, "c") { return 1 }
+            if str_eq(mode, "packed") || str_eq(mode, "transparent") { return 0 }
+        } else if str_eq(target, "enum") {
+            if str_eq(mode, "c") || str_eq(mode, "u8") || str_eq(mode, "u16") ||
+                str_eq(mode, "u32") || str_eq(mode, "u64") || str_eq(mode, "i32") { return 0 }
+        }
+        report_error_at(st, pos, "E0815", "invalid representation for " ++ target)
+    } else if str_eq(name, "align") {
+        let arg: i64 = ivec_get(entry, 1)
+        if arg + 1 == ivec_get(entry, 2) && ivec_get(st.tok_kinds, arg) == 2 {
+            let n: i64 = annotation_small_integer(st, arg)
+            let mut power: i64 = 1
+            while power < n && power < 4096 { power = power * 2 }
+            if n == power { return 0 }
+        }
+        report_error_at(st, pos, "E0816", "alignment must be a power of two in 1..4096")
+    } else if str_eq(name, "inline") && ivec_get(entry, 1) != ivec_get(entry, 2) {
+        let mode: String = annotation_mode(st, entry)
+        if !str_eq(mode, "hint") && !str_eq(mode, "always") && !str_eq(mode, "never") {
+            report_error_at(st, pos, "E0803", "invalid inline mode")
+        }
+    }
+    return 0
+}
+
+fn annotation_small_integer(st: CompilerState, pos: i64) -> i64 {
+    let text: String = token_text(st, pos)
+    let mut base: i64 = 10
+    let mut i: i64 = 0
+    if str_at(text, 0) == 48 {
+        base = integer_base(str_at(text, 1))
+        if base != 10 { i = 2 }
+    }
+    if i == str_len(text) { return -1 }
+    let mut value: i64 = 0
+    while i < str_len(text) {
+        let digit: i64 = digit_value(str_at(text, i))
+        if digit < 0 || digit >= base || value > 65536 { return -1 }
+        value = value * base + digit
+        i += 1
+    }
+    return value
+}
+
+fn parse_decl_prefix(st: CompilerState) -> i64 {
+    return parse_annotation_prefix(st, "")
+}
+
+fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
+    let mut flags: i64 = 0
+    if consume_kw(st, "pub") { flags = 16 }
+    if peek_kind(st) != 64 { return flags }
+    let records: i64 = ivec_new()
+    while consume_kind(st, 64) {
+        let entry: i64 = read_annotation(st)
+        if entry == 0 { return -1 }
+        let _entry: i64 = ivec_push(records, entry)
+        if consume_kw(st, "pub") { flags = add_decl_flag(flags, 16) }
+    }
+
+    let subject: i64 = cur_pos(st)
+    let mut target: String = host
+    if str_eq(host, "") { target = declaration_target(st) }
+    if annotations_at(st, subject) == 0 {
+        let index: i64 = ivec_new()
+        let _subject: i64 = ivec_push(index, subject)
+        let _records: i64 = ivec_push(index, records)
+        let _index: i64 = ivec_push(st.annotations, index)
+    }
+
+    let before: i64 = error_count(st)
+    let mut i: i64 = 0
+    while i < ivec_len(records) {
+        let entry: i64 = ivec_get(records, i)
+        let pos: i64 = ivec_get(entry, 0)
+        let name: String = token_text(st, pos)
+        let targets: String = annotation_targets(name)
+        if !str_eq(targets, "") && !annotation_has_target(targets, target) {
+            report_error_at(st, pos, "E0801", "`@" ++ name ++ "` cannot target " ++ target)
+        }
+        i += 1
+    }
+    if error_count(st) != before { return -1 }
+
+    i = 0
+    let mut active: bool = true
+    while i < ivec_len(records) {
+        let entry: i64 = ivec_get(records, i)
+        if str_eq(token_text(st, ivec_get(entry, 0)), "cfg") {
+            active = cfg_matches(st, entry) && active
+        }
+        i += 1
+    }
+    if error_count(st) != before { return -1 }
+    if !active { return add_decl_flag(flags, 512) }
+
+    i = 0
+    while i < ivec_len(records) {
+        let entry: i64 = ivec_get(records, i)
+        let pos: i64 = ivec_get(entry, 0)
+        let name: String = token_text(st, pos)
+        let targets: String = annotation_targets(name)
+        let intrinsic: i64 = annotation_flag(name)
+        if intrinsic != 0 { flags = add_decl_flag(flags, intrinsic) }
+        if str_eq(name, "context_value") {
+            report_error_at(st, pos, "E0702", "`@context_value` is retired; use `Key[T]`")
+        } else if str_eq(name, "value") {
+            report_error_at(st, pos, "E0700", "`@value` is retired; structs and enums are pure values by default")
+        } else if str_eq(name, "may_suspend") {
+            report_error_at(st, pos, "E0725", "`@may_suspend` is retired; ordinary functions are suspendable by default. Use `@no_suspend` to forbid suspension")
+        } else if str_eq(targets, "") {
+            if read_state_cell(st.annotation_name_pass) == 0 {
+                validate_schema_application(st, records, i, subject, target)
+            }
+        } else if annotation_conflict(st, records, i, name) {
+            report_error_at(st, pos, "E0802", "duplicate or conflicting annotation `@" ++ name ++ "`")
+        } else if str_eq(name, "preview") && !preview_enabled(st, entry) {
+            report_error_at(st, pos, "E0809", "preview feature is not enabled")
+        } else {
+            let layout: i64 = annotation_layout(st, entry, name, target)
+            if layout != 0 { flags = add_decl_flag(flags, layout) }
+        }
+        i += 1
+    }
+    let schema: i64 = find_annotation(st, records, "annotation")
+    if schema != 0 && !valid_annotation_schema(st, schema, flags, subject) {
+        report_error_at(st, ivec_get(schema, 0), "E0804", "annotation schema requires a pure struct and valid targets")
+    }
+    if error_count(st) != before { return -1 }
+    return flags
+}
+
+// Consume an inactive item without interpreting its name, types, or body.
+fn skip_inactive_declaration(st: CompilerState) {
+    let mut depth: i64 = 0
+    let start: i64 = cur_pos(st)
+    let kind: String = declaration_target(st)
+    let expects_body: bool = str_eq(kind, "struct") || str_eq(kind, "enum") ||
+        str_eq(kind, "trait") || str_eq(kind, "impl") || str_eq(kind, "fn") || str_eq(kind, "test")
+    while peek_kind(st) != 0 {
+        let token: i64 = peek_kind(st)
+        if depth == 0 {
+            if token == 123 {
+                let _body: bool = skip_braced_body(st)
+                return
+            }
+            if token == 125 || token == 59 { return }
+            if cur_pos(st) > start && token_line(st, cur_pos(st)) != token_line(st, cur_pos(st) - 1) {
+                if !expects_body || token == 64 || at_kw(st, "pub") || at_kw(st, "fn") ||
+                    at_kw(st, "struct") || at_kw(st, "enum") || at_kw(st, "impl") || at_kw(st, "trait") {
+                    return
+                }
+            }
+        }
+        if token == 40 || token == 91 { depth += 1 }
+        if token == 41 || token == 93 { depth -= 1 }
+        advance(st)
+    }
+}
+
+fn validate_schema_application(st: CompilerState, records: i64, index: i64, subject: i64, target: String) {
+    let entry: i64 = ivec_get(records, index)
+    let pos: i64 = ivec_get(entry, 0)
+    let name: String = token_text(st, pos)
+    let ty: i64 = lookup_aggregate(st, name)
+    let declaration: i64 = ivec_get(aggregate_entry(st, ty), 0)
+    let schema: i64 = annotation_named(st, declaration - 1, "annotation")
+    if ty < 0 || schema == 0 {
+        report_error_at(st, pos, "E0800", "unknown annotation `@" ++ name ++ "`")
+        return
+    }
+    if !annotation_has_target(schema_targets(st, schema), target) {
+        report_error_at(st, pos, "E0801", "`@" ++ name ++ "` cannot target " ++ target)
+        return
+    }
+    let repeat: i64 = annotation_arg(st, schema, "repeatable")
+    if (repeat < 0 || !str_eq(token_text(st, repeat), "true")) &&
+        annotation_conflict(st, records, index, name) {
+        report_error_at(st, pos, "E0802", "duplicate annotation `@" ++ name ++ "`")
+    }
+}
+
+fn configure_annotation_target(st: CompilerState) {
+    if svec_len(st.target_config) != 0 { return }
+    let mut os: String = ""
+    let mut arch: String = ""
+    if str_eq(unsafe { keel_env_get("OS") }, "Windows_NT") {
+        os = "windows"
+        arch = unsafe { keel_env_get("PROCESSOR_ARCHITECTURE") }
+    } else {
+        let scratch: String = scratch_directory()
+        if !str_eq(scratch, "") {
+            let path: String = path_join(scratch, "target")
+            let command: i64 = buf_new()
+            buf_push_str(command, "uname -s -m > ")
+            push_shell_word(command, path)
+            if unsafe { keel_run_cmd(buf_as_str(command)) } == 0 {
+                let output: String = unsafe { keel_read_file(path) }
+                let mut split: i64 = 0
+                while str_at(output, split) > 32 { split += 1 }
+                os = str_slice(output, 0, split)
+                while str_at(output, split) == 32 { split += 1 }
+                let mut end: i64 = split
+                while str_at(output, end) > 32 { end += 1 }
+                arch = str_slice(output, split, end)
+            }
+            let _file: i64 = unsafe { keel_remove_file(path) }
+            let _dir: i64 = unsafe { keel_remove_dir(scratch) }
+        }
+    }
+    if str_eq(os, "Darwin") { os = "macos" }
+    if str_eq(os, "Linux") { os = "linux" }
+    if str_eq(arch, "arm64") || str_eq(arch, "ARM64") { arch = "aarch64" }
+    if str_eq(arch, "amd64") || str_eq(arch, "AMD64") { arch = "x86_64" }
+    let _os: i64 = svec_push(st.target_config, os)
+    let _arch: i64 = svec_push(st.target_config, arch)
+    let _width: i64 = svec_push(st.target_config, i64_text(sizeof(usize) * 8))
+}
+
+fn schema_targets(st: CompilerState, schema: i64) -> String {
+    let targets: i64 = annotation_arg(st, schema, "targets")
+    if targets < 0 { return "" }
+    let end: i64 = ivec_get(schema, 2)
+    let list: bool = ivec_get(st.tok_kinds, targets) == 91
+    let mut pos: i64 = targets
+    if list { pos += 1 }
+    let out: i64 = buf_new()
+    buf_push_str(out, "|")
+    let mut count: i64 = 0
+    while pos < end && ivec_get(st.tok_kinds, pos) != 93 {
+        if ivec_get(st.tok_kinds, pos) == 46 { pos += 1 }
+        let name: String = token_text(st, pos)
+        if !annotation_has_target("|struct|enum|field|variant|fn|impl|trait|stmt|return|package|", name) {
+            return ""
+        }
+        buf_push_str(out, name ++ "|")
+        count += 1
+        pos += 1
+        if !list || ivec_get(st.tok_kinds, pos) == 93 { break }
+        if ivec_get(st.tok_kinds, pos) != 44 { return "" }
+        pos += 1
+    }
+    if count == 0 || (list && ivec_get(st.tok_kinds, pos) != 93) { return "" }
+    return buf_as_str(out)
+}
+
+fn valid_annotation_schema(st: CompilerState, schema: i64, flags: i64, subject: i64) -> bool {
+    if has_decl_flag(flags, 4) || has_decl_flag(flags, 8) ||
+        ivec_get(st.tok_kinds, subject + 2) == 91 ||
+        !str_eq(annotation_targets(token_text(st, subject + 1)), "") ||
+        str_eq(schema_targets(st, schema), "") {
+        return false
+    }
+    let repeat: i64 = annotation_arg(st, schema, "repeatable")
+    return repeat < 0 || str_eq(token_text(st, repeat), "true") || str_eq(token_text(st, repeat), "false")
+}
+
+// Field and variant lists use comma and newline boundaries rather than
+// top-level declaration delimiters.
+fn skip_inactive_member(st: CompilerState) {
+    let start: i64 = cur_pos(st)
+    let mut depth: i64 = 0
+    while peek_kind(st) != 0 {
+        let kind: i64 = peek_kind(st)
+        if depth == 0 {
+            if kind == 125 { return }
+            if consume_kind(st, 44) || consume_kind(st, 59) { return }
+            if cur_pos(st) > start && token_line(st, cur_pos(st)) != token_line(st, cur_pos(st) - 1) {
+                return
+            }
+        }
+        if kind == 40 || kind == 91 || kind == 123 { depth += 1 }
+        if kind == 41 || kind == 93 || kind == 125 { depth -= 1 }
+        advance(st)
+    }
+}
