@@ -1,0 +1,383 @@
+//! IEEE floating-point helpers, exact decimals, and deterministic randomness.
+
+package std.math
+
+import std.collections
+import std.fmt
+import std.json
+
+extern "c" fn copysign(magnitude: f64, sign: f64) -> f64
+extern "c" fn memcpy(dst: ref FloatBits, src: ref FloatValue, bytes: i64) -> ref FloatBits
+
+struct FloatValue {
+    value: f64,
+}
+
+struct FloatBits {
+    value: u64,
+}
+
+fn float_bits(value: f64) -> u64 {
+    // Both structs have exactly one aligned 64-bit field. Copy the
+    // representation so NaN class and payload can participate in ordering.
+    let source = new FloatValue { value: value }
+    let target = new FloatBits { value: 0 }
+    let bits = unsafe { memcpy(target, source, 8) }
+    return bits.value
+}
+
+pub fn abs_f64(value: f64) -> f64 {
+    return unsafe { copysign(value, 1.0) }
+}
+
+pub fn is_nan(value: f64) -> bool {
+    return value != value
+}
+
+pub fn is_inf(value: f64) -> bool {
+    return !is_nan(value) && is_nan(value - value)
+}
+
+fn is_negative_f64(value: f64) -> bool {
+    return unsafe { copysign(1.0, value) } < 0.0
+}
+
+// Implements IEEE 754 totalOrder, including signed zeros and the sign, quiet
+// bit, and payload of NaNs. Return values are -1, 0, and 1.
+pub fn total_cmp_f64(a: f64, b: f64) -> i64 {
+    if a < b {
+        return -1
+    }
+    if a > b {
+        return 1
+    }
+    let a_negative = is_negative_f64(a)
+    let b_negative = is_negative_f64(b)
+    if a_negative != b_negative {
+        return if a_negative { -1 } else { 1 }
+    }
+    let a_nan = is_nan(a)
+    let b_nan = is_nan(b)
+    if a_nan && b_nan {
+        let a_bits = float_bits(a)
+        let b_bits = float_bits(b)
+        if a_bits == b_bits {
+            return 0
+        }
+        return if (a_bits < b_bits) != a_negative { -1 } else { 1 }
+    }
+    if a_nan != b_nan {
+        return if a_nan == a_negative { -1 } else { 1 }
+    }
+    return 0
+}
+
+pub fn min_f64(a: f64, b: f64) -> f64 {
+    if is_nan(a) {
+        return a
+    }
+    return if is_nan(b) || total_cmp_f64(a, b) > 0 { b } else { a }
+}
+
+pub fn max_f64(a: f64, b: f64) -> f64 {
+    if is_nan(a) {
+        return a
+    }
+    return if is_nan(b) || total_cmp_f64(a, b) < 0 { b } else { a }
+}
+
+pub fn clamp_i64(value: i64, lower: i64, upper: i64) -> i64 {
+    assert_eq(if lower <= upper { 1 } else { 0 }, 1)
+    if value < lower {
+        return lower
+    }
+    return if value > upper { upper } else { value }
+}
+
+@pure @no_alloc
+fn unsigned_magnitude(value: i64) -> u64 {
+    return if value < 0 { (-(value + 1)) as u64 + 1 } else { value as u64 }
+}
+
+// An unsigned result represents gcd(i64.MIN, 0) exactly.
+@pure @no_alloc
+pub fn gcd_i64(a: i64, b: i64) -> u64 {
+    let mut x = unsigned_magnitude(a)
+    let mut y = unsigned_magnitude(b)
+    while y != 0 {
+        let remainder = x % y
+        x = y
+        y = remainder
+    }
+    return x
+}
+
+pub enum MathErr {
+    InvalidDecimal,
+    InvalidScale,
+    Overflow,
+}
+
+// Represents scaled / 10^scale. Keep trailing zeroes, including after
+// arithmetic. Scales are nonnegative.
+pub struct Decimal {
+    pub scaled: i64,
+    pub scale: i64,
+}
+
+fn decimal_byte(s: String, i: i64) -> i64 {
+    return unsafe { keel_str_byte_at(s, i) }
+}
+
+fn decimal_narrow(value: i128, scale: i64) -> Result[Decimal, MathErr] {
+    if value < (-(9223372036854775807 as i128) - 1) || value > (9223372036854775807 as i128) {
+        return Err(MathErr.Overflow)
+    }
+    return Ok(Decimal { scaled: value as i64, scale: scale })
+}
+
+fn decimal_rescale(value: i64, places: i64) -> Result[i128, MathErr] {
+    if value == 0 {
+        return Ok(0)
+    }
+    // A nonzero coefficient shifted by 20 places already exceeds the
+    // result range, even after cancellation by any i64 coefficient.
+    if places > 19 {
+        return Err(MathErr.Overflow)
+    }
+    let mut scaled = value as i128
+    let mut i = 0
+    while i < places {
+        scaled *= 10
+        i += 1
+    }
+    return Ok(scaled)
+}
+
+impl Decimal {
+    // Fixed-point digits with an optional sign and an optional fraction.
+    // A decimal point requires digits on both sides.
+    pub fn parse(s: String) -> Result[Decimal, MathErr] {
+        let len = unsafe { keel_str_byte_len(s) }
+        let first = decimal_byte(s, 0)
+        let negative = first == 45
+        let mut i = if negative || first == 43 { 1 } else { 0 }
+        let start = i
+        let mut fraction_start = -1
+        let mut value: i128 = 0
+        let limit = if negative { (9223372036854775807 as i128) + 1 } else { 9223372036854775807 as i128 }
+        while i < len {
+            let ch = decimal_byte(s, i)
+            if ch == 46 && fraction_start == -1 && i > start {
+                fraction_start = i + 1
+            } else {
+                if ch < 48 || ch > 57 {
+                    return Err(MathErr.InvalidDecimal)
+                }
+                value = value * 10 + (ch - 48) as i128
+                if value > limit {
+                    return Err(MathErr.Overflow)
+                }
+            }
+            i += 1
+        }
+        if len == start || fraction_start == len {
+            return Err(MathErr.InvalidDecimal)
+        }
+        let scale = if fraction_start >= 0 { len - fraction_start } else { 0 }
+        return decimal_narrow(if negative { -value } else { value }, scale)
+    }
+
+    fn combine(self, other: Decimal, subtract: bool) -> Result[Decimal, MathErr] {
+        if self.scale < 0 || other.scale < 0 {
+            return Err(MathErr.InvalidScale)
+        }
+        let scale = if self.scale > other.scale { self.scale } else { other.scale }
+        let lhs = try decimal_rescale(self.scaled, scale - self.scale)
+        let rhs = try decimal_rescale(other.scaled, scale - other.scale)
+        return decimal_narrow(if subtract { lhs - rhs } else { lhs + rhs }, scale)
+    }
+
+    pub fn add(self, other: Decimal) -> Result[Decimal, MathErr] {
+        return self.combine(other, false)
+    }
+
+    pub fn sub(self, other: Decimal) -> Result[Decimal, MathErr] {
+        return self.combine(other, true)
+    }
+
+    pub fn mul(self, other: Decimal) -> Result[Decimal, MathErr] {
+        if self.scale < 0 || other.scale < 0 {
+            return Err(MathErr.InvalidScale)
+        }
+        if other.scale > 9223372036854775807 - self.scale {
+            return Err(MathErr.Overflow)
+        }
+        return decimal_narrow((self.scaled as i128) * (other.scaled as i128), self.scale + other.scale)
+    }
+
+    pub fn format(self) -> String {
+        assert_eq(if self.scale >= 0 { 1 } else { 0 }, 1)
+        if self.scale == 0 {
+            return fmt_i64(self.scaled)
+        }
+        let text = fmt_i64(self.scaled)
+        let sign_width = if self.scaled < 0 { 1 } else { 0 }
+        let sign = if self.scaled < 0 { "-" } else { "" }
+        let len = unsafe { keel_str_byte_len(text) }
+        let split = len - self.scale
+        if split > sign_width {
+            let left = unsafe { keel_str_slice_cstr(text, 0, split) }
+            let right = unsafe { keel_str_slice_cstr(text, split, len) }
+            return left ++ "." ++ right
+        }
+        let digits = unsafe { keel_str_slice_cstr(text, sign_width, len) }
+        let mut prefix = sign ++ "0."
+        let mut zeros = sign_width - split
+        while zeros > 0 {
+            prefix = prefix ++ "0"
+            zeros -= 1
+        }
+        return prefix ++ digits
+    }
+}
+
+struct ChaChaLane {
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+}
+
+struct ChaChaBlock {
+    row0: ChaChaLane,
+    row1: ChaChaLane,
+    row2: ChaChaLane,
+    row3: ChaChaLane,
+}
+
+fn chacha_lane(a: u32, b: u32, c: u32, d: u32) -> ChaChaLane {
+    return ChaChaLane { a: a, b: b, c: c, d: d }
+}
+
+fn chacha_rotl(word: u32, bits: u32) -> u32 {
+    return (word << bits) | (word >> ((32 as u32) - bits))
+}
+
+fn chacha_quarter(mut a: u32, mut b: u32, mut c: u32, mut d: u32) -> ChaChaLane {
+    a = a.wrapping_add(b)
+    d = chacha_rotl(d ^ a, 16)
+    c = c.wrapping_add(d)
+    b = chacha_rotl(b ^ c, 12)
+    a = a.wrapping_add(b)
+    d = chacha_rotl(d ^ a, 8)
+    c = c.wrapping_add(d)
+    b = chacha_rotl(b ^ c, 7)
+    return chacha_lane(a, b, c, d)
+}
+
+fn chacha_double_round(block: ChaChaBlock) -> ChaChaBlock {
+    let r0 = block.row0
+    let r1 = block.row1
+    let r2 = block.row2
+    let r3 = block.row3
+    let col0 = chacha_quarter(r0.a, r1.a, r2.a, r3.a)
+    let col1 = chacha_quarter(r0.b, r1.b, r2.b, r3.b)
+    let col2 = chacha_quarter(r0.c, r1.c, r2.c, r3.c)
+    let col3 = chacha_quarter(r0.d, r1.d, r2.d, r3.d)
+
+    let diag0 = chacha_quarter(col0.a, col1.b, col2.c, col3.d)
+    let diag1 = chacha_quarter(col1.a, col2.b, col3.c, col0.d)
+    let diag2 = chacha_quarter(col2.a, col3.b, col0.c, col1.d)
+    let diag3 = chacha_quarter(col3.a, col0.b, col1.c, col2.d)
+    return ChaChaBlock {
+        row0: chacha_lane(diag0.a, diag1.a, diag2.a, diag3.a),
+        row1: chacha_lane(diag3.b, diag0.b, diag1.b, diag2.b),
+        row2: chacha_lane(diag2.c, diag3.c, diag0.c, diag1.c),
+        row3: chacha_lane(diag1.d, diag2.d, diag3.d, diag0.d),
+    }
+}
+
+fn chacha_output_lane(queue: VecDeque, initial: ChaChaLane, output: ChaChaLane) -> void {
+    let mut pending = queue
+    pending.push_back(initial.a.wrapping_add(output.a) as i64)
+    pending.push_back(initial.b.wrapping_add(output.b) as i64)
+    pending.push_back(initial.c.wrapping_add(output.c) as i64)
+    pending.push_back(initial.d.wrapping_add(output.d) as i64)
+}
+
+// ChaCha with four double rounds, a 64-bit block counter and a zero nonce.
+// Key words and output are in little-endian stream order. Each stream has
+// one owner. Destroy it once when finished.
+pub struct ChaCha8 {
+    key_low: ChaChaLane,
+    key_high: ChaChaLane,
+    pending: VecDeque,
+}
+
+impl ChaCha8 {
+    pub fn from_seed(s0: u32, s1: u32, s2: u32, s3: u32, s4: u32, s5: u32, s6: u32, s7: u32) -> ChaCha8 {
+        let mut pending = VecDeque.create()
+        pending.push_back(0)
+        return ChaCha8 {
+            key_low: chacha_lane(s0, s1, s2, s3),
+            key_high: chacha_lane(s4, s5, s6, s7),
+            pending: pending,
+        }
+    }
+
+    fn refill(self) -> void {
+        // The counter is the last word in the deque, after the output words.
+        let mut pending = self.pending
+        let counter = (pending.pop_front() orelse 0) as u64
+        let initial = ChaChaBlock {
+            row0: chacha_lane(0x61707865, 0x3320646e, 0x79622d32, 0x6b206574),
+            row1: self.key_low,
+            row2: self.key_high,
+            row3: chacha_lane(counter as u32, (counter >> 32) as u32, 0, 0),
+        }
+        let mut output = initial
+        let mut round = 0
+        while round < 4 {
+            output = chacha_double_round(output)
+            round += 1
+        }
+        chacha_output_lane(pending, initial.row0, output.row0)
+        chacha_output_lane(pending, initial.row1, output.row1)
+        chacha_output_lane(pending, initial.row2, output.row2)
+        chacha_output_lane(pending, initial.row3, output.row3)
+        pending.push_back(counter.wrapping_add(1) as i64)
+    }
+
+    pub fn next_u32(mut self) -> u32 {
+        let mut pending = self.pending
+        if pending.len() == 1 {
+            self.refill()
+        }
+        return (pending.pop_front() orelse 0) as u32
+    }
+
+    pub fn next_u64(mut self) -> u64 {
+        let low = self.next_u32() as u64
+        let high = self.next_u32() as u64
+        return low | (high << 32)
+    }
+
+    // Uniform for positive bounds. An invalid bound traps before reading
+    // the stream. Rejection sampling removes modulo bias.
+    pub fn next_range(mut self, bound: i64) -> i64 {
+        assert_eq(if bound > 0 { 1 } else { 0 }, 1)
+        let n = bound as u64
+        let zero: u64 = 0
+        let threshold = zero.wrapping_sub(n) % n
+        let mut value = self.next_u64()
+        while value < threshold {
+            value = self.next_u64()
+        }
+        return (value % n) as i64
+    }
+
+    pub fn destroy(self) -> void {
+        self.pending.destroy()
+    }
+}
