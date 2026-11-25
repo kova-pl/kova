@@ -67,7 +67,8 @@ fn bmeta_insert(items: i64, value: String) {
 fn bmeta_type(st: CompilerState, ty: i64) -> String {
     let kind: i64 = aggregate_kind(st, ty)
     if kind >= 1 && kind <= 3 {
-        let name: String = aggregate_base_name(st, ty)
+        let mut name: String = aggregate_base_name(st, ty)
+        if str_eq(name, "") { name = aggregate_name(st, ty) }
         let args: i64 = aggregate_arguments(st, ty)
         if ivec_len(args) > 0 {
             let items: i64 = svec_new()
@@ -80,6 +81,7 @@ fn bmeta_type(st: CompilerState, ty: i64) -> String {
         }
         return name
     }
+    if kind == 18 { return "[]" ++ bmeta_type(st, type_component(st, ty, 0)) }
     if kind == 4 {
         return "Option[" ++ bmeta_type(st, type_component(st, ty, 0)) ++ "]"
     }
@@ -229,7 +231,10 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
         ",\"type_params\":" ++ bmeta_type_parameters(st, parameters) ++
         ",\"has_private_fields\":" ++ bmeta_bool(has_private) ++
         ",\"layout_fingerprint\":" ++ bmeta_quote(bmeta_fingerprint("[" ++ bmeta_join(field_types, ",") ++ "]")) ++
-        ",\"pub_fields\":[" ++ bmeta_join(fields, ",") ++ "]}"
+        ",\"pub_fields\":[" ++ bmeta_join(fields, ",") ++ "]" ++
+        bmeta_layout_annotations(st, entry) ++
+        bmeta_policy(st, ivec_get(entry, 0) - 1) ++
+        bmeta_schema_extensions(st, entry, parameters) ++ "}"
 }
 
 fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {
@@ -256,10 +261,11 @@ fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {
         bmeta_nominal_fields(st, entry, parameters) ++
         ",\"type_params\":" ++ bmeta_type_parameters(st, parameters) ++
         ",\"variants\":[" ++ bmeta_join(variants, ",") ++
-        "],\"variant_payloads\":{" ++ bmeta_join(payloads, ",") ++ "}}"
+        "],\"variant_payloads\":{" ++ bmeta_join(payloads, ",") ++ "}" ++
+        bmeta_layout_annotations(st, entry) ++ bmeta_policy(st, ivec_get(entry, 0) - 1) ++ "}"
 }
 
-fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, parameters: i64) -> String {
+fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, parameters: i64, pos: i64) -> String {
     let types: i64 = ivec_get(signature, 0)
     let params: i64 = svec_new()
     let mutability: i64 = svec_new()
@@ -289,7 +295,8 @@ fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, 
         ",\"params\":[" ++ bmeta_join(params, ",") ++
         "],\"param_mut\":[" ++ bmeta_join(mutability, ",") ++
         "],\"param_move\":[" ++ bmeta_join(moves, ",") ++
-        "],\"ret\":" ++ ret ++ "}"
+        "],\"ret\":" ++ ret ++ bmeta_policy(st, function_subject(st, pos)) ++
+        bmeta_comptime_signature(st, signature, flags) ++ "}"
 }
 
 fn bmeta_trait(st: CompilerState, entry: i64) -> String {
@@ -315,7 +322,7 @@ fn bmeta_trait(st: CompilerState, entry: i64) -> String {
     i = 0
     while i < svec_len(names) {
         let flags: i64 = trait_method_flags(st, trait_ty, i)
-        let method: String = bmeta_signature(st, svec_get(names, i), ivec_get(signatures, i), flags, 0)
+        let method: String = bmeta_signature(st, svec_get(names, i), ivec_get(signatures, i), flags, 0, -1)
         bmeta_insert(methods, str_slice(method, 0, str_len(method) - 1) ++ ",\"slot\":" ++ i64_text(trait_vtable_slot(st, trait_ty, i)) ++ "}")
         i += 1
     }
@@ -325,7 +332,7 @@ fn bmeta_trait(st: CompilerState, entry: i64) -> String {
 }
 
 fn bmeta_is_export(st: CompilerState, pos: i64, flags: i64) -> bool {
-    return has_decl_flag(flags, 16) && same_package(st, 0, token_package(st, pos))
+    return pos >= 0 && has_decl_flag(flags, 16) && same_package(st, 0, token_package(st, pos))
 }
 
 fn bmeta_collect_aliases(st: CompilerState, aliases: i64) {
@@ -380,7 +387,7 @@ fn bmeta_collect_function(st: CompilerState, functions: i64, methods: i64, pos: 
         set_pos(st, saved)
         exports = methods
     }
-    bmeta_insert(exports, bmeta_signature(st, name, signature, flags, parameters))
+    bmeta_insert(exports, bmeta_signature(st, name, signature, flags, parameters, pos))
 }
 
 fn bmeta_collect_functions(st: CompilerState, functions: i64, methods: i64) {
@@ -519,7 +526,7 @@ fn canonical_bmeta(st: CompilerState) -> String {
         "],\"methods\":[" ++ bmeta_join(methods, ",") ++
         "],\"fns\":[" ++ bmeta_join(functions, ",") ++
         "],\"impls\":[" ++ bmeta_join(impls, ",") ++
-        "],\"keys\":[" ++ bmeta_join(keys, ",") ++ "]}"
+        "],\"keys\":[" ++ bmeta_join(keys, ",") ++ "]" ++ bmeta_target_extension(st) ++ "}"
     let fingerprint: String = bmeta_quote(bmeta_fingerprint(body))
     return "{\"version\":1,\"fingerprint\":" ++ fingerprint ++ ",\"semantic_fingerprint\":" ++ fingerprint ++ ",\"summary\":" ++ body ++ "}"
 }
@@ -705,13 +712,18 @@ fn bmeta_read_struct(meta: CompilerState, out: i64, node: i64) {
     if !bmeta_identifier(name, false) { return }
     if bmeta_flag(meta, bmeta_field(meta, node, "unique")) { buf_push_str(out, "@unique ") }
     if bmeta_flag(meta, bmeta_field(meta, node, "view")) { buf_push_str(out, "@view ") }
-    if bmeta_flag(meta, bmeta_field(meta, node, "repr_c")) { buf_push_str(out, "@repr(c) ") }
+    bmeta_read_layout(meta, out, node, true)
+    bmeta_read_new_policies(meta, out, node)
+    let schema: i64 = bmeta_field(meta, node, "annotation_schema")
+    if schema != 0 { bmeta_read_schema(meta, out, schema) }
     buf_push_str(out, "pub struct " ++ name)
     bmeta_read_type_parameters(meta, out, node)
     buf_push_str(out, " { ")
     let layout: i64 = bmeta_field(meta, node, "layout")
     let mut fields: i64 = bmeta_array(layout)
-    if layout == 0 {
+    if schema != 0 {
+        fields = bmeta_array(bmeta_field(meta, schema, "fields"))
+    } else if layout == 0 {
         fields = bmeta_array(bmeta_field(meta, node, "pub_fields"))
     }
     let mut i: i64 = 0
@@ -721,14 +733,22 @@ fn bmeta_read_struct(meta: CompilerState, out: i64, node: i64) {
         let ty: String = bmeta_source_type(bmeta_string(meta, bmeta_field(meta, field, "type")))
         if !str_eq(ty, "") {
             if bmeta_identifier(field_name, false) {
-                buf_push_str(out, "pub " ++ field_name ++ ": " ++ ty ++ ", ")
+                let visibility: i64 = bmeta_field(meta, field, "public")
+                if visibility == 0 || bmeta_flag(meta, visibility) { buf_push_str(out, "pub ") }
+                buf_push_str(out, field_name ++ ": " ++ ty)
+                let value: i64 = bmeta_field(meta, field, "default")
+                if schema != 0 && value != 0 {
+                    let default_value: String = bmeta_decoded(meta, value)
+                    buf_push_str(out, " = " ++ default_value)
+                }
+                buf_push_str(out, ", ")
             } else {
                 buf_push_str(out, "__bmeta_private_" ++ i64_text(i) ++ ": " ++ ty ++ ", ")
             }
         }
         i += 1
     }
-    if layout == 0 && bmeta_flag(meta, bmeta_field(meta, node, "has_private_fields")) {
+    if layout == 0 && schema == 0 && bmeta_flag(meta, bmeta_field(meta, node, "has_private_fields")) {
         buf_push_str(out, "__bmeta_private: i64, ")
     }
     buf_push_str(out, "}\n")
@@ -738,6 +758,8 @@ fn bmeta_read_enum(meta: CompilerState, out: i64, node: i64) {
     let name: String = bmeta_string(meta, bmeta_field(meta, node, "name"))
     if !bmeta_identifier(name, false) { return }
     if bmeta_flag(meta, bmeta_field(meta, node, "unique")) { buf_push_str(out, "@unique ") }
+    bmeta_read_layout(meta, out, node, false)
+    bmeta_read_new_policies(meta, out, node)
     buf_push_str(out, "pub enum " ++ name)
     bmeta_read_type_parameters(meta, out, node)
     buf_push_str(out, " { ")
@@ -777,8 +799,17 @@ fn bmeta_read_signature(meta: CompilerState, out: i64, node: i64, name: String, 
         return
     }
     bmeta_write_annotations(out, bmeta_read_effects(meta, node))
-    if !trait_member { buf_push_str(out, "pub extern \"c\" ") }
+    bmeta_read_new_policies(meta, out, node)
+    let comptime_fn: bool = bmeta_flag(meta, bmeta_field(meta, node, "comptime"))
+    let body: String = bmeta_decoded(meta, bmeta_field(meta, node, "comptime_body"))
+    let source_body: bool = !trait_member && comptime_fn && bmeta_valid_comptime_body(body)
+    if !trait_member {
+        buf_push_str(out, "pub ")
+        if !source_body { buf_push_str(out, "extern \"c\" ") }
+        if comptime_fn { buf_push_str(out, "comptime ") }
+    }
     buf_push_str(out, "fn " ++ name ++ "(")
+    let param_names: i64 = bmeta_array(bmeta_field(meta, node, "param_names"))
     let receiver_field: i64 = bmeta_field(meta, node, "receiver")
     let receiver: bool = member && (bmeta_flag(meta, receiver_field) || (receiver_field == 0 && trait_member))
     let mut i: i64 = 0
@@ -795,10 +826,13 @@ fn bmeta_read_signature(meta: CompilerState, out: i64, node: i64, name: String, 
         if bmeta_flag(meta, ivec_get(moves, i)) { buf_push_str(out, "move ") }
         if bmeta_flag(meta, ivec_get(mutability, i)) { buf_push_str(out, "mut ") }
         let ty: String = bmeta_source_type(bmeta_string(meta, ivec_get(params, i)))
-        buf_push_str(out, "p" ++ i64_text(i) ++ ": " ++ ty)
+        let mut param: String = bmeta_string(meta, ivec_get(param_names, i))
+        if !bmeta_identifier(param, false) { param = "p" ++ i64_text(i) }
+        buf_push_str(out, param ++ ": " ++ ty)
         i += 1
     }
-    buf_push_str(out, ") -> " ++ ret ++ ";\n")
+    buf_push_str(out, ") -> " ++ ret)
+    if source_body { buf_push_str(out, " " ++ body ++ "\n") } else { buf_push_str(out, ";\n") }
 }
 
 fn bmeta_read_method(meta: CompilerState, out: i64, node: i64) {
@@ -936,7 +970,12 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String, logical_na
     let document: i64 = bmeta_json_value(meta, 0)
     if ivec_get(document, 0) != 123 || peek_kind(meta) != 0 || error_count(meta) != 0 { return "" }
     let mut summary: i64 = bmeta_field(meta, document, "summary")
-    if summary == 0 { summary = document }
+    if !bmeta_check_requirements(st, meta, document, file) { return "" }
+    if summary == 0 {
+        summary = document
+    } else if !bmeta_check_requirements(st, meta, summary, file) {
+        return ""
+    }
     let mut owner: String = bmeta_string(meta, bmeta_field(meta, summary, "package"))
     if str_eq(owner, "") { owner = logical_name }
     if !bmeta_identifier(owner, true) { return "" }
@@ -980,4 +1019,281 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String, logical_na
         category += 1
     }
     return buf_as_str(out)
+}
+
+fn bmeta_policy(st: CompilerState, subject: i64) -> String {
+    let out: i64 = buf_new()
+    let use_record: i64 = annotation_named(st, subject, "must_use")
+    if use_record != 0 {
+        let reason: String = template_text(token_text(st, ivec_get(use_record, 1)))
+        buf_push_str(out, ",\"must_use\":" ++ bmeta_quote(reason))
+    }
+    let deprecated: i64 = annotation_named(st, subject, "deprecated")
+    if deprecated != 0 {
+        let names: i64 = svec_new()
+        let _note: i64 = svec_push(names, "note")
+        let _replacement: i64 = svec_push(names, "replace_with")
+        let _since: i64 = svec_push(names, "since")
+        let args: i64 = svec_new()
+        let mut i: i64 = 0
+        while i < svec_len(names) {
+            let key: String = svec_get(names, i)
+            let pos: i64 = annotation_arg(st, deprecated, key)
+            if pos >= 0 {
+                let value: String = template_text(token_text(st, pos))
+                let _arg: i64 = svec_push(args, bmeta_quote(key) ++ ":" ++ bmeta_quote(value))
+            }
+            i += 1
+        }
+        buf_push_str(out, ",\"deprecated\":{" ++ bmeta_join(args, ",") ++ "}")
+    }
+    return buf_as_str(out)
+}
+
+fn bmeta_has_target_layout(st: CompilerState, entry: i64) -> bool {
+    let subject: i64 = ivec_get(entry, 0) - 1
+    let repr: i64 = annotation_named(st, subject, "repr")
+    let alignment: i64 = annotation_named(st, subject, "align")
+    return alignment != 0 || (repr != 0 && (ivec_get(entry, 1) == 3 || !has_decl_flag(ivec_get(entry, 7), 1)))
+}
+
+fn bmeta_layout_annotations(st: CompilerState, entry: i64) -> String {
+    let subject: i64 = ivec_get(entry, 0) - 1
+    let out: i64 = buf_new()
+    let repr: i64 = annotation_named(st, subject, "repr")
+    if repr != 0 && (ivec_get(entry, 1) == 3 || !has_decl_flag(ivec_get(entry, 7), 1)) {
+        buf_push_str(out, ",\"repr\":" ++ bmeta_quote(annotation_mode(st, repr)))
+    }
+    let align: i64 = annotation_named(st, subject, "align")
+    if align != 0 {
+        buf_push_str(out, ",\"align\":" ++ i64_text(annotation_small_integer(st, ivec_get(align, 1))))
+    }
+    return buf_as_str(out)
+}
+
+fn bmeta_schema_extensions(st: CompilerState, entry: i64, parameters: i64) -> String {
+    let subject: i64 = ivec_get(entry, 0) - 1
+    let schema: i64 = annotation_named(st, subject, "annotation")
+    let layout: bool = bmeta_has_target_layout(st, entry)
+    if schema == 0 && !layout { return "" }
+
+    let names: i64 = ivec_get(entry, 2)
+    let fields: i64 = ivec_get(entry, 12)
+    let types: i64 = ivec_get(entry, 3)
+    let flags: i64 = ivec_get(entry, 8)
+    let spans: i64 = ivec_get(entry, 9)
+    let output: i64 = svec_new()
+    let mut i: i64 = 0
+    while i < svec_len(names) {
+        let public: bool = has_decl_flag(ivec_get(flags, i), 16)
+        let mut name: String = svec_get(names, i)
+        if !public && schema == 0 { name = "" }
+        let info: i64 = ivec_get(fields, i)
+        let ty: String = bmeta_type_or_tokens(st, ivec_get(types, i), ivec_get(spans, i * 2), ivec_get(spans, i * 2 + 1))
+        let extra: i64 = buf_new()
+        if info != 0 && ivec_get(info, 1) >= 0 && schema != 0 {
+            let value: String = source_tokens(st, ivec_get(info, 1), ivec_get(info, 2))
+            buf_push_str(extra, ",\"default\":" ++ bmeta_quote(value))
+        }
+        let _field: i64 = svec_push(output, "{\"name\":" ++ bmeta_quote(name) ++ ",\"type\":" ++ ty ++
+            ",\"public\":" ++ bmeta_bool(public) ++ buf_as_str(extra) ++ "}")
+        i += 1
+    }
+    let contents: String = "[" ++ bmeta_join(output, ",") ++ "]"
+    if schema == 0 {
+        return ",\"layout\":" ++ contents
+    }
+
+    let targets: i64 = svec_new()
+    let mask: String = schema_targets(st, schema)
+    let mut first: i64 = 1
+    i = first
+    while i < str_len(mask) {
+        if str_at(mask, i) == 124 {
+            bmeta_insert(targets, bmeta_quote(str_slice(mask, first, i)))
+            first = i + 1
+        }
+        i += 1
+    }
+    let repeat: i64 = annotation_arg(st, schema, "repeatable")
+    let repeatable: bool = repeat >= 0 && str_eq(token_text(st, repeat), "true")
+    return ",\"annotation_schema\":{\"fields\":" ++ contents ++ ",\"repeatable\":" ++ bmeta_bool(repeatable) ++
+        ",\"targets\":[" ++ bmeta_join(targets, ",") ++ "]}"
+}
+
+fn bmeta_comptime_signature(st: CompilerState, signature: i64, flags: i64) -> String {
+    if !has_decl_flag(flags, 1024) { return "" }
+    let first: i64 = ivec_get(signature, 7)
+    if first < 0 { return ",\"comptime\":true" }
+    let saved: i64 = cur_pos(st)
+    set_pos(st, first)
+    let _body: bool = skip_braced_body(st)
+    let body: String = source_tokens(st, first, cur_pos(st))
+    set_pos(st, saved)
+    let positions: i64 = ivec_get(signature, 1)
+    let names: i64 = svec_new()
+    let mut i: i64 = 0
+    while i < ivec_len(positions) {
+        let _name: i64 = svec_push(names, bmeta_quote(token_text(st, ivec_get(positions, i))))
+        i += 1
+    }
+    return ",\"comptime\":true,\"comptime_body\":" ++ bmeta_quote(body) ++
+        ",\"param_names\":[" ++ bmeta_join(names, ",") ++ "]"
+}
+
+fn bmeta_target_extension(st: CompilerState) -> String {
+    let mut ty: i64 = first_aggregate_type()
+    while ty < first_aggregate_type() + ivec_len(aggregate_table(st)) {
+        let entry: i64 = aggregate_entry(st, ty)
+        let kind: i64 = aggregate_kind(st, ty)
+        if kind >= 1 && kind <= 3 && bmeta_is_export(st, ivec_get(entry, 0), ivec_get(entry, 7)) &&
+            bmeta_has_target_layout(st, entry) {
+            configure_annotation_target(st)
+            return ",\"required_features\":[\"target_layout\"],\"target_layout\":{" ++
+                "\"pointer_width\":" ++ svec_get(st.target_config, 2) ++
+                ",\"target_arch\":" ++ bmeta_quote(svec_get(st.target_config, 1)) ++
+                ",\"target_os\":" ++ bmeta_quote(svec_get(st.target_config, 0)) ++ "}"
+        }
+        ty += 1
+    }
+    return ""
+}
+
+// The JSON lexer preserves escape spellings for legacy metadata. Decode the
+// new string-valued records when reconstructing source annotations and bodies.
+fn bmeta_decoded(meta: CompilerState, node: i64) -> String {
+    let text: String = bmeta_string(meta, node)
+    let out: i64 = buf_new()
+    let mut i: i64 = 0
+    while i < str_len(text) {
+        let byte: i64 = str_at(text, i)
+        if byte == 92 && i + 1 < str_len(text) {
+            i += 1
+            let next: i64 = str_at(text, i)
+            if next == 117 && i + 4 < str_len(text) {
+                let mut code: i64 = 0
+                let mut j: i64 = 1
+                while j <= 4 {
+                    let digit: i64 = digit_value(str_at(text, i + j))
+                    if digit < 0 { return "" }
+                    code = code * 16 + digit
+                    j += 1
+                }
+                if code == 0 { return "" }
+                let encoded: String = source_char(code)
+                if code < 32 {
+                    buf_push_byte(out, code)
+                } else if code == 39 || code == 92 {
+                    buf_push_byte(out, code)
+                } else {
+                    buf_push_str(out, str_slice(encoded, 1, str_len(encoded) - 1))
+                }
+                i += 4
+            } else if next == 98 {
+                buf_push_byte(out, 8)
+            } else if next == 102 {
+                buf_push_byte(out, 12)
+            } else {
+                let escaped: i64 = char_escape(next)
+                if escaped < 0 { buf_push_byte(out, next) } else { buf_push_byte(out, escaped) }
+            }
+        } else {
+            buf_push_byte(out, byte)
+        }
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn bmeta_read_new_policies(meta: CompilerState, out: i64, node: i64) {
+    let unused: i64 = bmeta_field(meta, node, "must_use")
+    if ivec_get(unused, 0) == 3 {
+        buf_push_str(out, "@must_use(" ++ kir_quote(bmeta_decoded(meta, unused)) ++ ") ")
+    }
+    let deprecated: i64 = bmeta_field(meta, node, "deprecated")
+    if ivec_get(deprecated, 0) == 123 {
+        let names: i64 = svec_new()
+        let _note: i64 = svec_push(names, "note")
+        let _replacement: i64 = svec_push(names, "replace_with")
+        let _since: i64 = svec_push(names, "since")
+        let args: i64 = svec_new()
+        let mut i: i64 = 0
+        while i < svec_len(names) {
+            let key: String = svec_get(names, i)
+            let value: i64 = bmeta_field(meta, deprecated, key)
+            if ivec_get(value, 0) == 3 {
+                let _arg: i64 = svec_push(args, key ++ ": " ++ kir_quote(bmeta_decoded(meta, value)))
+            }
+            i += 1
+        }
+        buf_push_str(out, "@deprecated(" ++ bmeta_join(args, ", ") ++ ") ")
+    }
+}
+
+fn bmeta_read_layout(meta: CompilerState, out: i64, node: i64, is_struct: bool) {
+    let mode: String = bmeta_string(meta, bmeta_field(meta, node, "repr"))
+    if bmeta_identifier(mode, false) {
+        buf_push_str(out, "@repr(." ++ mode ++ ") ")
+    } else if is_struct && bmeta_flag(meta, bmeta_field(meta, node, "repr_c")) {
+        buf_push_str(out, "@repr(c) ")
+    }
+    let alignment: i64 = bmeta_number(meta, bmeta_field(meta, node, "align"))
+    if alignment >= 0 {
+        buf_push_str(out, "@align(" ++ i64_text(alignment) ++ ") ")
+    }
+}
+
+fn bmeta_read_schema(meta: CompilerState, out: i64, schema: i64) {
+    let items: i64 = bmeta_array(bmeta_field(meta, schema, "targets"))
+    let targets: i64 = svec_new()
+    let mut i: i64 = 0
+    while i < ivec_len(items) {
+        let name: String = bmeta_string(meta, ivec_get(items, i))
+        if bmeta_identifier(name, false) {
+            let _target: i64 = svec_push(targets, "." ++ name)
+        }
+        i += 1
+    }
+    let repeatable: bool = bmeta_flag(meta, bmeta_field(meta, schema, "repeatable"))
+    buf_push_str(out, "@annotation(targets: [" ++ bmeta_join(targets, ", ") ++ "], repeatable: " ++ bmeta_bool(repeatable) ++ ") ")
+}
+
+fn bmeta_valid_comptime_body(body: String) -> bool {
+    if !str_starts_with(body, "{") { return false }
+    let source: CompilerState = st_new(false)
+    lex_source(source, body, "<comptime metadata>")
+    if error_count(source) != 0 { return false }
+    return skip_braced_body(source) && peek_kind(source) == 0
+}
+
+fn bmeta_check_requirements(st: CompilerState, meta: CompilerState, record: i64, file: String) -> bool {
+    let requirements: i64 = bmeta_field(meta, record, "required_features")
+    let items: i64 = bmeta_array(requirements)
+    if requirements != 0 && ivec_get(requirements, 0) != 91 {
+        report_error(st, "E0848", file, 1, 1, "invalid required metadata features list")
+        return false
+    }
+    let mut i: i64 = 0
+    while i < ivec_len(items) {
+        let feature: String = bmeta_string(meta, ivec_get(items, i))
+        if !str_eq(feature, "annotations") && !str_eq(feature, "comptime") && !str_eq(feature, "target_layout") {
+            report_error(st, "E0848", file, 1, 1, "unsupported required metadata feature `" ++ feature ++ "`")
+            return false
+        }
+        i += 1
+    }
+    let layout: i64 = bmeta_field(meta, record, "target_layout")
+    if layout == 0 { return true }
+    configure_annotation_target(st)
+    let os: i64 = bmeta_field(meta, layout, "target_os")
+    let arch: i64 = bmeta_field(meta, layout, "target_arch")
+    let width: i64 = bmeta_field(meta, layout, "pointer_width")
+    if ivec_get(layout, 0) != 123 ||
+        (os != 0 && !str_eq(bmeta_string(meta, os), svec_get(st.target_config, 0))) ||
+        (arch != 0 && !str_eq(bmeta_string(meta, arch), svec_get(st.target_config, 1))) ||
+        (width != 0 && !str_eq(i64_text(bmeta_number(meta, width)), svec_get(st.target_config, 2))) {
+        report_error(st, "E0849", file, 1, 1, "imported metadata uses an incompatible target layout")
+        return false
+    }
+    return true
 }
