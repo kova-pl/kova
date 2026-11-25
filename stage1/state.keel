@@ -51,6 +51,8 @@ struct CompilerState {
     context_dispatch_types: i64,
     function_value_targets: i64,
     function_dispatch_types: i64,
+    closure_structs: i64,
+    closure_functions: i64,
 
     pos: StateCell,
     err_count: StateCell,
@@ -76,6 +78,9 @@ struct CompilerState {
     active_type_args: StateCell,
     active_trait: StateCell,
     active_impl: StateCell,
+    closure_captures: StateCell,
+    closure_base: StateCell,
+    next_closure: StateCell,
     aggregate_specialization_depth: StateCell,
     fn_specialization_depth: StateCell,
     alias_request: StateCell,
@@ -138,6 +143,8 @@ fn st_new(running_tests: bool) -> CompilerState {
         context_dispatch_types: ivec_new(),
         function_value_targets: ivec_new(),
         function_dispatch_types: ivec_new(),
+        closure_structs: svec_new(),
+        closure_functions: svec_new(),
         pos: new_state_cell(0),
         err_count: new_state_cell(0),
         var_count: new_state_cell(0),
@@ -161,6 +168,9 @@ fn st_new(running_tests: bool) -> CompilerState {
         active_type_args: new_state_cell(0),
         active_trait: new_state_cell(-1),
         active_impl: new_state_cell(0),
+        closure_captures: new_state_cell(0),
+        closure_base: new_state_cell(0),
+        next_closure: new_state_cell(0),
         aggregate_specialization_depth: new_state_cell(0),
         fn_specialization_depth: new_state_cell(0),
         alias_request: new_state_cell(-1),
@@ -271,6 +281,14 @@ fn effect_mask(flags: i64) -> i64 {
     if has_decl_flag(flags, 64) { mask += 2 }
     if has_decl_flag(flags, 32) { mask += 4 }
     return mask
+}
+
+fn effect_flags(mask: i64) -> i64 {
+    let mut flags: i64 = 0
+    if has_decl_flag(mask, 4) { flags += 32 }
+    if has_decl_flag(mask, 2) { flags += 64 }
+    if has_decl_flag(mask, 1) { flags += 128 }
+    return flags
 }
 
 fn effect_superset(source: i64, destination: i64) -> bool {
@@ -482,6 +500,9 @@ fn ty_to_kir(st: CompilerState, ty: i64) -> String {
     }
     if kind == 10 {
         return "mem"
+    }
+    if kind == 17 {
+        return "struct:" ++ closure_environment_name(type_component(st, ty, 1))
     }
     if kind == 1 || kind == 2 {
         return "struct:" ++ aggregate_name(st, ty)
@@ -892,6 +913,17 @@ fn type_reaches(st: CompilerState, ty: i64, property: i64, visited: i64) -> bool
         return true
     }
     let kind: i64 = aggregate_kind(st, ty)
+    if kind == 17 {
+        let captures: i64 = member_types(st, ty)
+        let mut i: i64 = 2
+        while i < ivec_len(captures) {
+            if type_reaches(st, ivec_get(captures, i), property, visited) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
     if ty < first_aggregate_type() || (kind >= 7 && !(kind == 9 && property == 1)) || contains_number(visited, ty) {
         return false
     }
@@ -1021,6 +1053,10 @@ fn can_widen_result(st: CompilerState, expected: i64, actual: i64) -> bool {
 
 fn coerce_value(st: CompilerState, pos: i64, expected: i64, value: String, site: String) -> String {
     let actual: i64 = get_last_ty(st)
+    if aggregate_kind(st, actual) == 17 && expected != actual && type_contains_view(st, actual) {
+        report_error_at(st, pos, "E0712", "a closure capturing an `@view` cannot escape its local scope")
+        return value
+    }
     if aggregate_kind(st, expected) == 8 && expected != actual {
         let trait_ty: i64 = type_component(st, expected, 0)
         let owner: i64 = pointee_type(st, actual)

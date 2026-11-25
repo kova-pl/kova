@@ -60,6 +60,9 @@ fn parse_primary(st: CompilerState) -> String {
         advance(st)
         return parse_block_expr(st)
     }
+    if k == 124 || k == 16 {
+        return parse_closure(st)
+    }
     if k == 40 {
         advance(st)
         let inner: String = parse_binary(st, 1)
@@ -164,6 +167,7 @@ fn parse_primary(st: CompilerState) -> String {
             set_last_ty(st, -1)
             return "(int 0)"
         }
+        record_closure_capture(st, var_id)
         flow_binding_event(st, var_id, 1, pos)
         set_last_ty(st, var_type(st, var_id))
         return "(var " ++ var_kir_name(st, var_id) ++ ")"
@@ -458,7 +462,7 @@ fn parse_postfix(st: CompilerState) -> String {
 fn parse_postfix_tail(st: CompilerState, initial: String) -> String {
     let mut value: String = initial
     while true {
-        if peek_kind(st) == 40 && aggregate_kind(st, get_last_ty(st)) == 12 {
+        if peek_kind(st) == 40 && callable_type(st, get_last_ty(st)) {
             let pos: i64 = cur_pos(st)
             advance(st)
             value = parse_indirect_call(st, pos, get_last_ty(st), value)
@@ -569,6 +573,7 @@ fn integer_operation_hint(st: CompilerState, checked: bool) -> i64 {
 fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> String {
     let binding: i64 = lookup_var(st, name)
     if binding >= 0 {
+        record_closure_capture(st, binding)
         flow_binding_event(st, binding, 1, pos)
         return parse_indirect_call(st, pos, var_type(st, binding), "(var " ++ var_kir_name(st, binding) ++ ")")
     }
@@ -638,6 +643,9 @@ fn parse_sizeof(st: CompilerState, pos: i64, args: i64) -> String {
 
 fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
     let operands: i64 = operand_list()
+    if aggregate_kind(st, ty) == 17 {
+        return parse_captured_call(st, pos, ty, value)
+    }
     if aggregate_kind(st, ty) != 12 {
         report_error_at(st, pos, "E0202", "called value is not a function")
         let _args: String = parse_arguments(st, pos, "function value", 0, 0, operands)
@@ -660,6 +668,179 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     let arguments: String = parse_arguments(st, pos, "function value", params, 0, operands)
     set_last_ty(st, ivec_get(types, 0))
     return "(call " ++ function_dispatch_name(ty) ++ arguments ++ ")"
+}
+
+fn callable_type(st: CompilerState, ty: i64) -> bool {
+    let kind: i64 = aggregate_kind(st, ty)
+    return kind == 12 || kind == 17
+}
+
+fn record_closure_capture(st: CompilerState, id: i64) {
+    let captures: i64 = read_state_cell(st.closure_captures)
+    if captures != 0 && id >= 0 && id < read_state_cell(st.closure_base) && !contains_number(captures, id) {
+        let _capture: i64 = ivec_push(captures, id)
+    }
+}
+
+fn parse_closure_parameters(st: CompilerState, expected: i64, positions: i64, params: i64) {
+    if consume_kind(st, 16) {
+        return
+    }
+    advance(st)
+    let types: i64 = member_types(st, expected)
+    while peek_kind(st) != 124 && peek_kind(st) != 0 {
+        let pos: i64 = cur_pos(st)
+        if !expect_kind(st, 1, "a closure parameter name") { return }
+        let index: i64 = ivec_len(params) + 2
+        let mut ty: i64 = -1
+        if consume_kind(st, 58) {
+            ty = parse_primary_type(st)
+        } else if aggregate_kind(st, expected) == 12 && index < ivec_len(types) {
+            ty = ivec_get(types, index)
+        } else {
+            report_error_at(st, pos, "E0202", "closure parameter needs a type")
+        }
+        let _position: i64 = ivec_push(positions, pos)
+        let _type: i64 = ivec_push(params, ty)
+        if !consume_kind(st, 44) { break }
+    }
+    let _close: bool = expect_kind(st, 124, "`|` after closure parameters")
+}
+
+fn closure_environment_name(id: i64) -> String {
+    return "$closure.env." ++ i64_text(id)
+}
+
+fn closure_function_name(id: i64) -> String {
+    return "$closure." ++ i64_text(id)
+}
+
+fn parse_closure(st: CompilerState) -> String {
+    let pos: i64 = cur_pos(st)
+    let expected: i64 = read_state_cell(st.expected_expr_ty)
+    let mut ret: i64 = -1
+    let mut effects: i64 = 0
+    if aggregate_kind(st, expected) == 12 {
+        ret = type_component(st, expected, 0)
+        effects = function_effects(st, expected)
+    }
+    let locations: i64 = ivec_new()
+    let params: i64 = ivec_new()
+    parse_closure_parameters(st, expected, locations, params)
+    let id: i64 = read_state_cell(st.next_closure)
+    write_state_cell(st.next_closure, id + 1)
+
+    let base: i64 = var_count(st)
+    let captures: i64 = ivec_new()
+    let old_captures: i64 = read_state_cell(st.closure_captures)
+    let old_base: i64 = read_state_cell(st.closure_base)
+    let old_ret: i64 = read_state_cell(st.return_ty)
+    let old_flags: i64 = read_state_cell(st.current_fn_flags)
+    let old_flow: i64 = read_state_cell(st.move_flow)
+    let old_exit: bool = block_exits(st)
+    let old_loop: i64 = read_state_cell(st.loop_depth)
+    write_state_cell(st.closure_captures, captures)
+    write_state_cell(st.closure_base, base)
+    write_state_cell(st.return_ty, ret)
+    write_state_cell(st.current_fn_flags, effect_flags(effects))
+    write_state_cell(st.move_flow, 0)
+    write_state_cell(st.loop_depth, 0)
+    let param_kir: i64 = buf_new()
+    let mut i: i64 = 0
+    while i < ivec_len(params) {
+        let ty: i64 = ivec_get(params, i)
+        let name: String = reg_var(st, ivec_get(locations, i), ty, 0)
+        buf_push_str(param_kir, " " ++ name ++ ":" ++ ty_to_kir(st, ty))
+        i += 1
+    }
+    let mut body: String = parse_scoped_expr(st, ret)
+    if ret < 0 {
+        ret = get_last_ty(st)
+    } else {
+        body = coerce_value(st, pos, ret, body, "closure body")
+    }
+    if type_contains_view(st, ret) {
+        report_error_at(st, pos, "E0712", "a closure cannot return an `@view` value")
+    }
+    restore_vars(st, base)
+    write_state_cell(st.closure_captures, old_captures)
+    write_state_cell(st.closure_base, old_base)
+    write_state_cell(st.return_ty, old_ret)
+    write_state_cell(st.current_fn_flags, old_flags)
+    write_state_cell(st.move_flow, old_flow)
+    write_state_cell(st.loop_depth, old_loop)
+    set_block_exit(st, old_exit)
+    let signature: i64 = function_type(st, pos, params, ret, effects)
+    let target: String = closure_function_name(id)
+    if ivec_len(captures) == 0 {
+        let fn_id: i64 = reg_fn(st, target, ret, params, pos, effect_flags(effects))
+        let _target: i64 = ivec_push(st.function_value_targets, fn_id)
+        save_closure_function(st, target, ret, buf_as_str(param_kir), body)
+        set_last_ty(st, signature)
+        return "(int " ++ i64_text(fn_id + 1) ++ ")"
+    }
+    let shape: i64 = ivec_new()
+    let _signature: i64 = ivec_push(shape, signature)
+    let _id: i64 = ivec_push(shape, id)
+    let environment: String = closure_environment_name(id)
+    let fields: i64 = buf_new()
+    let initializers: i64 = buf_new()
+    let capture_parameters: i64 = buf_new()
+    i = 0
+    while i < ivec_len(captures) {
+        let binding: i64 = ivec_get(captures, i)
+        let ty: i64 = var_type(st, binding)
+        let name: String = var_kir_name(st, binding)
+        let field: String = "capture" ++ i64_text(i)
+        let kir_type: String = ty_to_kir(st, ty)
+        let _type: i64 = ivec_push(shape, ty)
+        record_closure_capture(st, binding)
+        flow_binding_event(st, binding, 1, pos)
+        flow_binding_event(st, binding, 8, pos)
+        buf_push_str(fields, " " ++ field ++ ":" ++ kir_type)
+        buf_push_str(initializers, " " ++ field ++ "=(var " ++ name ++ ")")
+        buf_push_str(capture_parameters, " " ++ name ++ ":" ++ kir_type)
+        i += 1
+    }
+    let _struct: i64 = svec_push(st.closure_structs, "STRUCT " ++ environment ++ buf_as_str(fields))
+    save_closure_function(st, target, ret, buf_as_str(capture_parameters) ++ buf_as_str(param_kir), body)
+    set_last_ty(st, intern_type(st, pos, 17, shape))
+    return "(struct " ++ environment ++ buf_as_str(initializers) ++ ")"
+}
+
+fn save_closure_function(st: CompilerState, name: String, ret: i64, params: String, body: String) {
+    let mut statement: String = "RET "
+    if ret == 3 { statement = "EXPR " }
+    let declaration: String = "FN " ++ name ++ " " ++ ty_to_kir(st, ret) ++ params ++ "\n" ++ statement ++ body ++ "\nENDFN"
+    let _declaration: i64 = svec_push(st.closure_functions, declaration)
+}
+
+fn parse_captured_call(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
+    let signature: i64 = type_component(st, ty, 0)
+    let sig_types: i64 = member_types(st, signature)
+    let closure_types: i64 = member_types(st, ty)
+    let name: String = closure_function_name(type_component(st, ty, 1))
+    check_call_effects(st, pos, "closure", function_effects(st, signature))
+    let environment: String = temporary_value(st, ty, value)
+    let args: i64 = operand_list()
+    let params: i64 = ivec_new()
+    let mut i: i64 = 2
+    while i < ivec_len(closure_types) {
+        let item: i64 = ivec_get(closure_types, i)
+        let index: String = i64_text(i - 2)
+        let field: String = "(field " ++ environment ++ " capture" ++ index ++ " " ++ index ++ ")"
+        add_operand(args, field, "", item)
+        let _param: i64 = ivec_push(params, item)
+        i += 1
+    }
+    i = 2
+    while i < ivec_len(sig_types) {
+        let _param: i64 = ivec_push(params, ivec_get(sig_types, i))
+        i += 1
+    }
+    let arguments: String = parse_arguments(st, pos, name, params, 0, args)
+    set_last_ty(st, ivec_get(sig_types, 0))
+    return "(call " ++ name ++ arguments ++ ")"
 }
 
 // Function values use whole-program target IDs. The existing KIR2 backend
@@ -1514,6 +1695,11 @@ fn parse_let(st: CompilerState) {
     if !annotated {
         ty = get_last_ty(st)
         type_parameter = receiver_type_parameter(st, init)
+    } else if aggregate_kind(st, get_last_ty(st)) == 17 &&
+        function_compatible(st, ty, type_component(st, get_last_ty(st), 0)) {
+        // A local function binding can keep the closure environment on
+        // the stack. Transfers across an interface still require coercion.
+        ty = get_last_ty(st)
     }
     if ty == 3 {
         report_error_at(st, name_pos, "E0202", "variable `" ++ token_text(st, name_pos) ++ "` cannot have type void")
@@ -1567,6 +1753,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let name: String = peek_text(st)
     advance(st)
     let id: i64 = lookup_var(st, name)
+    record_closure_capture(st, id)
     let whole_binding: bool = peek_kind(st) != 46
     if !whole_binding || op != 61 {
         flow_binding_event(st, id, 1, pos)
