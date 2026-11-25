@@ -545,6 +545,10 @@ static void* sys_alloc_fn(void* ctx, keel_layout_t layout, keel_alloc_err_t* err
         return NULL;
     }
     size_t align = layout.align < sizeof(void*) ? sizeof(void*) : layout.align;
+    if (layout.size > SIZE_MAX - (align - 1)) {
+        if (err) *err = KEEL_ALLOC_OOM;
+        return NULL;
+    }
     size_t sz = (layout.size + align - 1) & ~(align - 1);
     void* p = keel_aligned_alloc(align, sz);
     if (!p) {
@@ -569,7 +573,7 @@ static void* sys_realloc_fn(void* ctx, void* ptr, size_t old_size, size_t align,
     }
     void* np = sys_alloc_fn(ctx, (keel_layout_t){new_size, align}, err);
     if (!np) return NULL;
-    if (ptr && old_size > 0) {
+    if (ptr) {
         size_t copy_n = old_size < new_size ? old_size : new_size;
         memcpy(np, ptr, copy_n);
         keel_aligned_free(ptr);

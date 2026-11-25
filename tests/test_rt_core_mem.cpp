@@ -1,6 +1,7 @@
 #include "keel/runtime/rt_alloc.h"
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_test.h"
 #include "keel/runtime/rt_types.h"
 
 #include <array>
@@ -438,6 +439,97 @@ static void test_shared_string_arc() {
     for (auto& worker : workers) worker.join();
 }
 
+struct TimerRecord {
+    keel_manual_clock_t* clock;
+    int marker;
+    std::vector<int>* order;
+    std::vector<int64_t>* times;
+    TimerRecord* chained{};
+};
+
+static void record_timer(void* arg) {
+    auto& timer = *static_cast<TimerRecord*>(arg);
+    timer.order->push_back(timer.marker);
+    timer.times->push_back(keel_manual_clock_now(timer.clock));
+    if (timer.chained) {
+        check(keel_manual_clock_schedule(timer.clock, 2, record_timer, timer.chained), "schedule during callback");
+    }
+}
+
+static void test_manual_clock_and_audit() {
+    keel_test_domain_t td;
+    keel_test_domain_init(&td, 19);
+    std::array<char, 384> err{};
+    check(keel_test_domain_audit(&td, err.data(), err.size()), "fresh TestDomain is clean");
+    std::vector<int> order;
+    std::vector<int64_t> times;
+    TimerRecord chained{&td.clock, 3, &order, &times};
+    TimerRecord first{&td.clock, 1, &order, &times, &chained};
+    TimerRecord second{&td.clock, 2, &order, &times};
+    TimerRecord fourth{&td.clock, 4, &order, &times};
+    TimerRecord fifth{&td.clock, 5, &order, &times};
+    check(keel_manual_clock_schedule(&td.clock, 10, record_timer, &fourth) &&
+              keel_manual_clock_schedule(&td.clock, 5, record_timer, &first) &&
+              keel_manual_clock_schedule(&td.clock, 10, record_timer, &fifth) &&
+              keel_manual_clock_schedule(&td.clock, 5, record_timer, &second),
+          "register staggered and equal deadlines out of order");
+    auto cancelled = keel_manual_clock_schedule_timer(&td.clock, 6, record_timer, &fifth);
+    check(cancelled && keel_manual_clock_cancel(&td.clock, cancelled) &&
+              !keel_manual_clock_cancel(&td.clock, cancelled), "cancel one exact timer registration");
+    check(!keel_test_domain_audit(&td, err.data(), err.size()) && std::strstr(err.data(), "pending_timers=4"),
+          "audit counts outstanding clock registrations");
+    check(keel_manual_clock_advance(&td.clock, 4) == 0 &&
+              keel_manual_clock_advance(&td.clock, 9) == 5 &&
+              order == std::vector<int>({1, 2, 3, 4, 5}) &&
+              times == std::vector<int64_t>({5, 5, 7, 10, 10}) &&
+              keel_manual_clock_now(&td.clock) == 13, "equal deadlines are FIFO and callbacks observe firing time");
+    for (int i = 0; i < 128; ++i) {
+        check(keel_manual_clock_schedule(&td.clock, 1, nullptr, nullptr) &&
+                  keel_manual_clock_advance(&td.clock, 1) == 1, "fired timers release their queue slots");
+    }
+
+    auto alloc = keel_test_domain_allocator(&td);
+    keel_alloc_err_t allocation_error;
+    void* ptr = alloc.alloc(alloc.ctx, {48, 16}, &allocation_error);
+    check(ptr && allocation_error == KEEL_ALLOC_OK, "tracked allocation");
+    check(alloc.try_resize(alloc.ctx, ptr, 48, 16, 32), "resize tracked allocation");
+    check(!alloc.realloc(alloc.ctx, ptr, 32, 16, SIZE_MAX, &allocation_error) &&
+              allocation_error == KEEL_ALLOC_OOM, "failed realloc preserves tracked allocation");
+    check(!keel_test_domain_audit(&td, err.data(), err.size()) &&
+              std::strstr(err.data(), "live_allocations=1 allocated_bytes=32"),
+          "leaked allocation and exact bytes are reported");
+    ptr = alloc.realloc(alloc.ctx, ptr, 32, 16, 64, &allocation_error);
+    check(ptr && allocation_error == KEEL_ALLOC_OK, "grow tracked allocation");
+    alloc.free(alloc.ctx, ptr, 64, 16);
+    ptr = alloc.realloc(alloc.ctx, nullptr, 0, 16, 16, &allocation_error);
+    check(ptr && !alloc.realloc(alloc.ctx, ptr, 16, 16, 0, &allocation_error) &&
+              allocation_error == KEEL_ALLOC_OK, "track realloc creation and release");
+
+    keel_task_scope_t scope;
+    keel_task_scope_init(&scope, &td.domain, 0, 0, 32);
+    check(keel_task_budget_charge(&scope, 9) &&
+              !keel_test_domain_audit(&td, err.data(), err.size()) && std::strstr(err.data(), "budget_bytes=9"),
+          "unreleased task budget is reported");
+    check(keel_task_budget_release(&scope, 9), "return test domain budget");
+
+    auto* scheduler = keel_ws_sched_create(1, 1);
+    check(scheduler, "create the audited scheduler");
+    keel_test_domain_watch_scheduler(&td, scheduler);
+    BlockedWorker outstanding;
+    check(keel_ws_sched_spawn(scheduler, block_worker, &outstanding) == KEEL_SPAWN_OK &&
+              outstanding.entered.try_acquire_for(std::chrono::seconds(10)), "hold one live task");
+    check(!keel_test_domain_audit(&td, err.data(), err.size()) &&
+              std::strstr(err.data(), "scheduled_tasks=1 live_stacks=1"), "audit observes real task and stack leases");
+    outstanding.leave.release();
+    check(keel_ws_sched_wait_idle(scheduler, keel_monotonic_now_ns() + 10'000'000'000),
+          "drain audited task");
+    check(keel_test_domain_audit(&td, err.data(), err.size()) && err[0] == '\0',
+          "all audited resources are clean");
+    keel_test_domain_watch_scheduler(&td, nullptr);
+    keel_ws_sched_destroy(scheduler);
+    keel_domain_shutdown(&td.domain);
+}
+
 int main() {
     test_atomic_budget();
     test_domain_shutdown();
@@ -447,4 +539,5 @@ int main() {
     test_slab_generations_and_borrows();
     test_migrating_context();
     test_shared_string_arc();
+    test_manual_clock_and_audit();
 }

@@ -1,8 +1,10 @@
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_test.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define ATOMIC_FIELD(type, ptr) ((_Atomic type*)(ptr))
@@ -209,40 +211,72 @@ keel_trap_action_t keel_rt_evaluate_trap(const char* kind, const char* msg) {
     return KEEL_TRAP_ISOLATE_TASK;
 }
 
-#include "keel/runtime/rt_test.h"
-#include <stdio.h>
-#include <stdlib.h>
-
 void keel_manual_clock_init(keel_manual_clock_t* clk, int64_t start_ns) {
     memset(clk, 0, sizeof(*clk));
     clk->now_ns = start_ns;
+    clk->next_timer_id = 1;
 }
 
 int64_t keel_manual_clock_now(const keel_manual_clock_t* clk) {
     return clk ? clk->now_ns : 0;
 }
 
+static int64_t time_add_delay(int64_t now, int64_t delay) {
+    if (delay <= 0) return now;
+    return now > INT64_MAX - delay ? INT64_MAX : now + delay;
+}
+
+uint64_t keel_manual_clock_schedule_timer(keel_manual_clock_t* clk, int64_t delay_ns,
+                                          void (*cb)(void*), void* ctx) {
+    if (!clk || !clk->next_timer_id || clk->timer_count == sizeof(clk->timers) / sizeof(clk->timers[0])) {
+        return 0;
+    }
+    int64_t fire_at = time_add_delay(clk->now_ns, delay_ns);
+    size_t pos = clk->timer_count++;
+    while (pos > 0 && clk->timers[pos - 1].fire_at_ns > fire_at) {
+        clk->timers[pos] = clk->timers[pos - 1];
+        --pos;
+    }
+    uint64_t id = clk->next_timer_id++;
+    clk->timers[pos] = (keel_timer_entry_t){fire_at, cb, ctx, false, id};
+    return id;
+}
+
 bool keel_manual_clock_schedule(keel_manual_clock_t* clk, int64_t delay_ns, void (*cb)(void*), void* ctx) {
-    if (!clk || clk->timer_count >= 64) return false;
-    clk->timers[clk->timer_count].fire_at_ns = clk->now_ns + delay_ns;
-    clk->timers[clk->timer_count].cb = cb;
-    clk->timers[clk->timer_count].ctx = ctx;
-    clk->timers[clk->timer_count].fired = false;
-    clk->timer_count++;
-    return true;
+    return keel_manual_clock_schedule_timer(clk, delay_ns, cb, ctx) != 0;
+}
+
+static void clock_remove_timer(keel_manual_clock_t* clk, size_t index) {
+    --clk->timer_count;
+    memmove(&clk->timers[index], &clk->timers[index + 1],
+            (clk->timer_count - index) * sizeof(clk->timers[0]));
+}
+
+bool keel_manual_clock_cancel(keel_manual_clock_t* clk, uint64_t timer_id) {
+    if (!clk || !timer_id) return false;
+    for (size_t i = 0; i < clk->timer_count; ++i) {
+        if (clk->timers[i].id == timer_id) {
+            clock_remove_timer(clk, i);
+            return true;
+        }
+    }
+    return false;
 }
 
 size_t keel_manual_clock_advance(keel_manual_clock_t* clk, int64_t delta_ns) {
-    if (!clk || delta_ns < 0) return 0;
-    clk->now_ns += delta_ns;
+    if (!clk || delta_ns < 0 || clk->advancing) return 0;
+    int64_t until = time_add_delay(clk->now_ns, delta_ns);
+    clk->advancing = true;
     size_t fired = 0;
-    for (size_t i = 0; i < clk->timer_count; ++i) {
-        if (!clk->timers[i].fired && clk->timers[i].fire_at_ns <= clk->now_ns) {
-            clk->timers[i].fired = true;
-            if (clk->timers[i].cb) clk->timers[i].cb(clk->timers[i].ctx);
-            fired++;
-        }
+    while (clk->timer_count && clk->timers[0].fire_at_ns <= until) {
+        keel_timer_entry_t timer = clk->timers[0];
+        clock_remove_timer(clk, 0);
+        clk->now_ns = timer.fire_at_ns;
+        if (timer.cb) timer.cb(timer.ctx);
+        ++fired;
     }
+    clk->now_ns = until;
+    clk->advancing = false;
     return fired;
 }
 
@@ -251,6 +285,7 @@ void keel_test_domain_init(keel_test_domain_t* td, uint64_t seed) {
     td->seed = seed;
     td->rng_state = seed ? seed : 0x9e3779b97f4a7c15ULL;
     keel_manual_clock_init(&td->clock, 0);
+    keel_domain_boot(&td->domain, seed ? seed : 1, 0, seed);
 }
 
 uint64_t keel_test_domain_rng_next(keel_test_domain_t* td) {
@@ -262,17 +297,83 @@ uint64_t keel_test_domain_rng_next(keel_test_domain_t* td) {
     return x * 0x2545f4914f6cdd1dULL;
 }
 
-bool keel_test_domain_audit(const keel_test_domain_t* td, char* err_buf, size_t err_cap) {
-    if (!td) return true;
-    if (td->live_objects != 0 || td->open_handles != 0 || td->active_tasks != 0) {
-        if (err_buf && err_cap > 0) {
-            snprintf(err_buf, err_cap,
-                     "TestDomain resource leak: live_objects=%lld open_handles=%lld active_tasks=%lld",
-                     (long long)td->live_objects, (long long)td->open_handles, (long long)td->active_tasks);
-        }
-        return false;
+static void test_domain_resize_bytes(keel_test_domain_t* td, size_t old_size, size_t new_size) {
+    _Atomic size_t* bytes = ATOMIC_FIELD(size_t, &td->allocated_bytes);
+    if (new_size >= old_size) atomic_fetch_add_explicit(bytes, new_size - old_size, memory_order_relaxed);
+    else atomic_fetch_sub_explicit(bytes, old_size - new_size, memory_order_relaxed);
+}
+
+static void* test_domain_alloc(void* ctx, keel_layout_t layout, keel_alloc_err_t* err) {
+    keel_test_domain_t* td = ctx;
+    keel_allocator_t inner = keel_system_allocator();
+    void* ptr = inner.alloc(inner.ctx, layout, err);
+    if (ptr) {
+        test_domain_resize_bytes(td, 0, layout.size);
+        atomic_fetch_add_explicit(ATOMIC_FIELD(size_t, &td->live_allocations), 1, memory_order_relaxed);
     }
+    return ptr;
+}
+
+static bool test_domain_try_resize(void* ctx, void* ptr, size_t old_size, size_t align, size_t new_size) {
+    keel_allocator_t inner = keel_system_allocator();
+    if (!inner.try_resize(inner.ctx, ptr, old_size, align, new_size)) return false;
+    test_domain_resize_bytes(ctx, old_size, new_size);
     return true;
+}
+
+static void test_domain_free(void* ctx, void* ptr, size_t size, size_t align) {
+    if (!ptr) return;
+    keel_test_domain_t* td = ctx;
+    keel_allocator_t inner = keel_system_allocator();
+    inner.free(inner.ctx, ptr, size, align);
+    test_domain_resize_bytes(td, size, 0);
+    atomic_fetch_sub_explicit(ATOMIC_FIELD(size_t, &td->live_allocations), 1, memory_order_relaxed);
+}
+
+static void* test_domain_realloc(void* ctx, void* ptr, size_t old_size, size_t align,
+                                 size_t new_size, keel_alloc_err_t* err) {
+    if (!new_size) {
+        test_domain_free(ctx, ptr, old_size, align);
+        if (err) *err = KEEL_ALLOC_OK;
+        return NULL;
+    }
+    if (!ptr) return test_domain_alloc(ctx, (keel_layout_t){new_size, align}, err);
+    keel_allocator_t inner = keel_system_allocator();
+    void* replacement = inner.realloc(inner.ctx, ptr, old_size, align, new_size, err);
+    if (replacement) test_domain_resize_bytes(ctx, old_size, new_size);
+    return replacement;
+}
+
+keel_allocator_t keel_test_domain_allocator(keel_test_domain_t* td) {
+    return (keel_allocator_t){td, test_domain_alloc, test_domain_try_resize,
+                              test_domain_realloc, test_domain_free};
+}
+
+void keel_test_domain_watch_scheduler(keel_test_domain_t* td, keel_ws_sched_t* scheduler) {
+    td->scheduler = scheduler;
+}
+
+bool keel_test_domain_audit(const keel_test_domain_t* td, char* err_buf, size_t err_cap) {
+    if (err_buf && err_cap) err_buf[0] = '\0';
+    if (!td) return true;
+    size_t allocations = atomic_load_explicit(ATOMIC_CONST_FIELD(size_t, &td->live_allocations),
+                                              memory_order_acquire);
+    size_t bytes = atomic_load_explicit(ATOMIC_CONST_FIELD(size_t, &td->allocated_bytes),
+                                       memory_order_acquire);
+    int64_t budget = keel_domain_budget_used(&td->domain);
+    size_t tasks = td->scheduler ? keel_ws_sched_stats(td->scheduler).active_tasks : 0;
+    size_t stacks = td->scheduler ? keel_ws_sched_stack_stats(td->scheduler).live_stacks : 0;
+    if (!td->live_objects && !td->open_handles && !td->active_tasks && !allocations &&
+        !bytes && !budget && !tasks && !stacks && !td->clock.timer_count) return true;
+    if (err_buf && err_cap) {
+        snprintf(err_buf, err_cap,
+                 "TestDomain resource leak: live_objects=%lld open_handles=%lld active_tasks=%lld "
+                 "scheduled_tasks=%zu live_stacks=%zu live_allocations=%zu allocated_bytes=%zu "
+                 "budget_bytes=%lld pending_timers=%zu",
+                 (long long)td->live_objects, (long long)td->open_handles, (long long)td->active_tasks,
+                 tasks, stacks, allocations, bytes, (long long)budget, td->clock.timer_count);
+    }
+    return false;
 }
 
 int64_t keel_black_box_i64(int64_t v) {
