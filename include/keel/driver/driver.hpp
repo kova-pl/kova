@@ -7,10 +7,12 @@
 namespace keel::driver {
 
 struct Options {
-    enum class Command { Check, Build, Run, Test, Fmt, Init };
+    enum class Command { Check, Build, Run, Test, Fmt, Init, EmitHeader, Bindgen };
     Command command = Command::Check;
     std::string input_path;
     std::string output_path = "a.out";
+    bool output_specified = false;
+    std::string c_header_path;
     bool syntax_only = false;
     bool json_diag = false;
     bool dump_ast = false;

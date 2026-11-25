@@ -65,6 +65,14 @@ CommandResult cli(std::vector<std::string> args) {
     return {status, out.str(), err.str()};
 }
 
+std::string read(const fs::path& path) {
+    std::ifstream input(path);
+    require(static_cast<bool>(input), "could not read " + path.string());
+    std::ostringstream text;
+    text << input.rdbuf();
+    return text.str();
+}
+
 void test_ffi_safety(const FixtureDirectory& fixtures) {
     const auto valid = fixtures.write("ffi.keel", R"(
 @repr(.c) pub struct Outer { inner: Inner; items: [2][3]u8; ptr: *mut void; name: String }
@@ -121,12 +129,75 @@ fn call(p: *mut void) { imported_native(p); }
             "imported C ABI contract lost its unsafe requirement: " + imported.out);
 }
 
+void test_c_interop(const FixtureDirectory& fixtures) {
+    const auto source = fixtures.write("abi.keel", R"(
+package abi
+@repr(.c) pub struct Outer {
+    inner: Inner
+    lanes: [2][3]u64
+    title: String
+    ptr: *mut void
+}
+@repr(.c) @align(16) pub struct Inner { value: f64; enabled: bool }
+@export(abi: .c, symbol: "read_item")
+fn read_item_impl(value: i64, weight: f32, name: String) -> i64 { value }
+@export
+fn reset(ptr: *mut Outer) -> void {}
+pub fn keel_only() -> void {}
+)");
+    const auto header = fixtures.path / "abi.h";
+    const auto emitted = cli({"build", "--emit-c-header", header.string(), source.string()});
+    require(emitted.status == 0, "emit C header: " + emitted.err);
+    const auto bytes = read(header);
+    for (const auto* fragment : {"#pragma once", "_Alignas(16) double value", "bool enabled",
+                                  "uint64_t lanes[2][3]", "const char *title", "void *ptr",
+                                  "int64_t read_item(int64_t value, float weight, const char *name);",
+                                  "void reset(Outer *ptr);"}) {
+        require(bytes.find(fragment) != std::string::npos, "missing C header text: " + std::string(fragment));
+    }
+    require(bytes.find("keel_only") == std::string::npos, "only C exports should appear");
+    require(bytes.find("struct Inner {") < bytes.find("struct Outer {"), "C structs must be complete before use");
+
+    const auto duplicate = fixtures.path / "duplicate.h";
+    const auto alias = cli({"emit-header", source.string(), "-o", duplicate.string()});
+    require(alias.status == 0 && read(duplicate) == bytes, "header emission should be deterministic: " + alias.err);
+    const auto binding = fixtures.path / "generated.keel";
+    const auto bind = cli({"bindgen", header.string(), "-o", binding.string()});
+    require(bind.status == 0, "bindgen should accept its own C header: " + bind.err);
+    const auto checked = cli({"check", binding.string()});
+    require(checked.status == 0, "round-trip binding must pass Keel checking: " + checked.err);
+    require(cli({"bindgen", header.string()}).out == read(binding), "bindgen should be deterministic");
+
+    const auto external = fixtures.write("external.h", R"(
+#include <stdint.h>
+#include <stdbool.h>
+/* declarations only */
+typedef struct { int64_t count; uint32_t flags; bool ready; double value; } Foo;
+int64_t foo(int32_t a, const char* s);
+void bar(void* ptr);
+float next(const Foo *foo);
+)");
+    const auto generated = cli({"bindgen", external.string()});
+    require(generated.status == 0, "bindgen should read anonymous C typedefs: " + generated.err);
+    require(generated.out.find("pub extern \"c\" fn foo(a: i32, s: String) -> i64") != std::string::npos &&
+            generated.out.find("fn bar(ptr: *mut void) -> void") != std::string::npos &&
+            generated.out.find("fn next(foo: *Foo) -> f32") != std::string::npos, "incorrect native signatures");
+    require(cli({"check", fixtures.write("external.keel", generated.out).string()}).status == 0,
+            "generated external bindings should be valid Keel");
+
+    const auto bad = fixtures.write("bad.h", "union Value { int n; };\n");
+    const auto failed = cli({"bindgen", bad.string(), "-o", binding.string()});
+    require(failed.status != 0 && failed.err.find("bad.h:1:") != std::string::npos && read(binding) == cli({"bindgen", header.string()}).out,
+            "invalid C input should report a span and preserve the previous binding");
+}
+
 }  // namespace
 
 int main() {
     try {
         const FixtureDirectory fixtures;
         test_ffi_safety(fixtures);
+        test_c_interop(fixtures);
         std::cout << "tooling and FFI tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

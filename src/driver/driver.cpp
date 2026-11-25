@@ -1,4 +1,5 @@
 #include "keel/driver/driver.hpp"
+#include "c_interop.hpp"
 
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/common/diag.hpp"
@@ -47,6 +48,9 @@ void print_usage(std::ostream& out) {
     out << "Usage:\n"
         << "  keelc check <file.keel> [--syntax-only] [--format=json] [--dump-ast] [--dump-ir] [--emit-llvm]\n"
         << "  keelc build <file.keel> [-o <output>] [--emit-llvm] [--dump-ir]\n"
+        << "  keelc build --emit-c-header <out.h> <file.keel>\n"
+        << "  keelc emit-header <file.keel> -o <out.h>\n"
+        << "  keelc bindgen <file.h> [-o <out.keel>]\n"
         << "  keelc run   <file.keel> [--emit-llvm] [--dump-ir]\n"
         << "  keelc fmt   <file.keel> [--check]\n";
 }
@@ -67,6 +71,8 @@ int run_cli(int argc, char** argv) {
     else if (sub == "test") opts.command = Options::Command::Test;
     else if (sub == "fmt") opts.command = Options::Command::Fmt;
     else if (sub == "init") opts.command = Options::Command::Init;
+    else if (sub == "emit-header") opts.command = Options::Command::EmitHeader;
+    else if (sub == "bindgen") opts.command = Options::Command::Bindgen;
     else {
         std::cerr << "unknown command: " << sub << "\n";
         print_usage(std::cerr);
@@ -92,9 +98,10 @@ int run_cli(int argc, char** argv) {
             opts.emit_llvm = true;
         } else if (arg == "--check") {
             opts.fmt_check = true;
-        } else if (opts.command == Options::Command::Fmt && opts.input_path.empty() &&
-                   !arg.empty() && !arg.starts_with('-')) {
+        } else if (opts.input_path.empty() && !arg.empty() && !arg.starts_with('-')) {
             opts.input_path = arg;
+        } else if (arg == "--emit-c-header" && opts.command == Options::Command::Build && i + 1 < argc) {
+            opts.c_header_path = argv[++i];
         } else if (arg == "--emit-bmeta") {
             opts.emit_bmeta = true;
         } else if (arg == "--emit-mgr-graph") {
@@ -131,6 +138,7 @@ int run_cli(int argc, char** argv) {
             opts.init_mode = "work";
         } else if (arg == "-o" && i + 1 < argc) {
             opts.output_path = argv[++i];
+            opts.output_specified = true;
         } else {
             std::cerr << "unknown option: " << arg << "\n";
             print_usage(std::cerr);
@@ -141,6 +149,28 @@ int run_cli(int argc, char** argv) {
 }
 
 int execute(const Options& opts) {
+    const bool has_output = opts.output_specified || opts.output_path != "a.out";
+    if (opts.command == Options::Command::Bindgen) {
+        try {
+            std::ifstream input(opts.input_path, std::ios::binary);
+            if (!input) throw std::runtime_error("cannot open C header `" + opts.input_path + "`");
+            std::ostringstream source;
+            source << input.rdbuf();
+            if (input.bad()) throw std::runtime_error("cannot read C header `" + opts.input_path + "`");
+            const SourceFile header(opts.input_path, source.str());
+            const auto bindings = CBindings(header).emit();
+            if (has_output) write_interop_output(opts.output_path, bindings);
+            else std::cout << bindings;
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "error: " << error.what() << '\n';
+            return 1;
+        }
+    }
+    if (opts.command == Options::Command::EmitHeader && (!has_output || opts.input_path.empty())) {
+        print_usage(std::cerr);
+        return 2;
+    }
     if (opts.command == Options::Command::Init) {
         std::string name = opts.input_path.empty() ? "keel_app" : opts.input_path;
         std::string err;
@@ -356,6 +386,17 @@ int execute(const Options& opts) {
     }
 
     if (!diag.diagnostics().empty() && !opts.json_diag) diag.emit_human(primary_src, std::cerr);
+
+    if (eff.command == Options::Command::EmitHeader || !eff.c_header_path.empty()) {
+        try {
+            const auto& path = eff.c_header_path.empty() ? eff.output_path : eff.c_header_path;
+            write_interop_output(path, CHeader(sema_res).emit(prog));
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "error: " << error.what() << '\n';
+            return 1;
+        }
+    }
 
     if (opts.emit_bmeta) {
         auto bm = sema::BmetaEmitter::emit(prog.merged_file, prog.ast, sema_res);
