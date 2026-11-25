@@ -8,6 +8,23 @@ std::string Lowerer::fresh_tmp(std::string_view prefix) {
     return std::string(prefix) + "_" + std::to_string(++tmp_counter_);
 }
 
+
+IrExprPtr Lowerer::maybe_coerce_dyn(IrExprPtr expr, sema::SemTypeId target_type) {
+    if (!expr || !sema_.types.is_dyn_trait(target_type)) return expr;
+    if (expr->type == target_type) return expr;
+    const auto& dt = std::get<sema::DynTraitSem>(sema_.types.get(target_type).kind);
+    sema::SemTypeId inner = sema_.types.is_heap_ref(expr->type)
+                                ? std::get<sema::HeapRefSem>(sema_.types.get(expr->type).kind).inner
+                                : expr->type;
+    if (inner < sema_.types.size()) {
+        if (auto* st = std::get_if<sema::StructTypeSem>(&sema_.types.get(inner).kind)) {
+            return std::make_unique<IrExpr>(
+                IrExpr{target_type, IrMakeDyn{dt.trait_name, st->name, std::move(expr)}});
+        }
+    }
+    return expr;
+}
+
 void Lowerer::emit_cleanups(size_t from_scope_idx, std::vector<IrStmtPtr>& out) {
     for (size_t s = cleanup_scopes_.size(); s > from_scope_idx; --s) {
         const auto& items = cleanup_scopes_[s - 1];
@@ -67,6 +84,11 @@ IrModule Lowerer::lower(const FileAst& file) {
                 mod.functions.push_back(lower_fn(*fn, fn->name, pts, rt));
             }
         }
+    }
+    for (const auto& vt : sema_.vtables) {
+        mod.vtables.push_back(IrVtable{
+            "keel_vtable_" + vt.trait_name + "_" + vt.concrete_struct,
+            vt.trait_name, vt.concrete_struct, vt.method_fns});
     }
     return mod;
 }
@@ -151,6 +173,9 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
             using T = std::decay_t<decltype(s)>;
             if constexpr (std::is_same_v<T, LetStmt>) {
                 auto init = lower_expr(s.init);
+                if (auto dit = sema_.let_declared_types.find(id.index); dit != sema_.let_declared_types.end()) {
+                    init = maybe_coerce_dyn(std::move(init), dit->second);
+                }
                 out.push_back(std::make_unique<IrStmt>(
                     IrStmt{IrLet{s.name, init->type, s.is_mut, std::move(init)}}));
             } else if constexpr (std::is_same_v<T, AssignStmt>) {
@@ -164,7 +189,7 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
                     if (!sc.empty()) { any_cleanup = true; break; }
                 }
                 if (s.value.valid() && any_cleanup) {
-                    auto val = maybe_widen_result(lower_expr(s.value), current_fn_ret_);
+                    auto val = maybe_coerce_dyn(maybe_widen_result(lower_expr(s.value), current_fn_ret_), current_fn_ret_);
                     const std::string tmp = fresh_tmp("_ret");
                     const auto rt = val->type;
                     out.push_back(std::make_unique<IrStmt>(IrStmt{IrLet{tmp, rt, false, std::move(val)}}));
@@ -311,6 +336,21 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrContextGet{ctx_id, it->second}});
                 }
                 const auto& callee_node = ast_.exprs.get(e.callee.index);
+                if (auto dit = sema_.dyn_calls.find(id.index); dit != sema_.dyn_calls.end()) {
+                    if (auto* fe = std::get_if<FieldExpr>(&callee_node.kind)) {
+                        std::vector<IrExprPtr> args;
+                        for (size_t i = 0; i < e.args.size(); ++i) {
+                            auto a = lower_expr(e.args[i]);
+                            if (i < dit->second.param_types.size()) {
+                                a = maybe_coerce_dyn(std::move(a), dit->second.param_types[i]);
+                            }
+                            args.push_back(std::move(a));
+                        }
+                        return std::make_unique<IrExpr>(IrExpr{
+                            ty, IrDynCall{dit->second.trait_name, dit->second.method_index,
+                                          lower_expr(fe->base), std::move(args)}});
+                    }
+                }
                 if (auto* fe = std::get_if<FieldExpr>(&callee_node.kind)) {
                     std::string target = sema_.call_target(id, current_mono_fn_);
                     // Built-in i64 safe arithmetic methods
@@ -353,8 +393,15 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     }
                     std::string target = sema_.call_target(id, current_mono_fn_);
                     if (target.empty()) target = name;
+                    const auto* sym = sema_.symbols.lookup_fn(target);
                     std::vector<IrExprPtr> args;
-                    for (auto a : e.args) args.push_back(lower_expr(a));
+                    for (size_t i = 0; i < e.args.size(); ++i) {
+                        auto arg_ir = lower_expr(e.args[i]);
+                        if (sym && i < sym->param_types.size()) {
+                            arg_ir = maybe_coerce_dyn(std::move(arg_ir), sym->param_types[i]);
+                        }
+                        args.push_back(std::move(arg_ir));
+                    }
                     return std::make_unique<IrExpr>(IrExpr{ty, IrCall{std::move(target), std::move(args)}});
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, IrVoidLit{}});

@@ -1,3 +1,4 @@
+#include "keel/driver/driver.hpp"
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/build/manifest.hpp"
@@ -680,6 +681,17 @@ void test_m1_m2_closure_e2e() {
     }
 }
 
+
+void test_dyn_trait_vtable_dispatch() {
+    keel::driver::Options opts;
+    opts.command = keel::driver::Options::Command::Run;
+    opts.input_path = std::string(KEELC_EXAMPLE_DIR) + "/dyn_trait_demo.keel";
+    opts.release_opt = false;
+    check(keel::driver::execute(opts) == 0, "dyn_trait_demo.keel runs cleanly in Debug mode");
+    opts.release_opt = true;
+    check(keel::driver::execute(opts) == 0, "dyn_trait_demo.keel runs cleanly in Release O2 mode");
+}
+
 int main() {
     test_issue3_scalars_and_canonical_error_unions();
     test_issue4_visibility_and_bmeta();
@@ -699,6 +711,7 @@ int main() {
     test_multifile_arena_app_llvm();
 
     test_m1_m2_closure_e2e();
+    test_dyn_trait_vtable_dispatch();
     if (g_failed == 0) {
         std::cout << "All keelc static LLVM 23 + embedded LLD pipeline tests passed!\n";
         return 0;

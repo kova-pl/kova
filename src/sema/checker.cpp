@@ -287,6 +287,15 @@ SemTypeId Checker::resolve_type(TypeId id) {
                 }
                 diag_.error("E0201", node.span, "unknown type `" + name + "`");
                 return res_.types.error_type();
+            } else if constexpr (std::is_same_v<T, DynType>) {
+                if (v.trait_type.valid()) {
+                    if (auto* nt = std::get_if<NamedType>(&ast_.types.get(v.trait_type.index).kind)) {
+                        if (!nt->path.empty()) {
+                            return res_.types.make_dyn_trait(nt->path.back(), false);
+                        }
+                    }
+                }
+                return res_.types.error_type();
             } else if constexpr (std::is_same_v<T, UnionType>) {
                 std::vector<SemTypeId> members;
                 for (auto m : v.members) members.push_back(resolve_type(m));
@@ -326,6 +335,7 @@ void Checker::collect_decls(const FileAst& file) {
             res_.symbols.define_type(e->name, tid);
         } else if (auto* tr = std::get_if<TraitDecl>(&d.kind)) {
             trait_defining_pkg_[tr->name] = d.package_name;
+            res_.traits[tr->name];
         } else if (auto* fn = std::get_if<FnDecl>(&d.kind)) {
             if (!fn->type_params.empty()) {
                 generic_fns_[fn->name] = fn;
@@ -438,6 +448,47 @@ void Checker::collect_decls(const FileAst& file) {
                     res_.mono_fns.push_back(std::move(inst));
                 }
             }
+        }
+    }
+
+    // 2.5 Populate Trait method signatures & concrete VtableInfo entries
+    for (auto did : file.decls) {
+        const auto& d = ast_.decls.get(did.index);
+        if (auto* tr = std::get_if<TraitDecl>(&d.kind)) {
+            auto& methods = res_.traits[tr->name];
+            methods.clear();
+            for (auto mid : tr->methods) {
+                const auto* m = std::get_if<FnDecl>(&ast_.decls.get(mid.index).kind);
+                if (!m) continue;
+                TraitMethodSig sig;
+                sig.name = m->name;
+                for (const auto& p : m->params) {
+                    if (p.name == "self") continue;
+                    sig.param_types.push_back(resolve_type(p.type));
+                }
+                sig.ret_type = m->ret_type.valid() ? resolve_type(m->ret_type) : res_.types.void_type();
+                methods.push_back(std::move(sig));
+            }
+        }
+    }
+    for (const auto& [tr_name, impl_set] : trait_impls_) {
+        auto tit = res_.traits.find(tr_name);
+        if (tit == res_.traits.end() || tit->second.empty()) continue;
+        for (const auto& struct_name : impl_set) {
+            VtableInfo vt;
+            vt.trait_name = tr_name;
+            vt.concrete_struct = struct_name;
+            bool complete = true;
+            for (const auto& m : tit->second) {
+                std::string mangled = struct_name + "__" + m.name;
+                if (res_.symbols.lookup_fn(mangled)) {
+                    vt.method_fns.push_back(mangled);
+                } else {
+                    complete = false;
+                    break;
+                }
+            }
+            if (complete) res_.vtables.push_back(std::move(vt));
         }
     }
 
@@ -585,9 +636,10 @@ void Checker::check_stmt(StmtId id) {
             using T = std::decay_t<decltype(s)>;
             if constexpr (std::is_same_v<T, LetStmt>) {
                 SemTypeId declared = s.type.valid() ? resolve_type(s.type) : kInvalidType;
+                if (declared != kInvalidType) res_.let_declared_types[id.index] = declared;
                 SemTypeId init_t = check_expr(s.init, declared);
                 SemTypeId final_t = (declared != kInvalidType) ? declared : init_t;
-                if (s.init.valid()) {
+                if (s.init.valid() && !res_.types.is_dyn_trait(declared)) {
                     if (auto* id_init = std::get_if<IdentExpr>(&ast_.exprs.get(s.init.index).kind)) {
                         if (id_init->path.size() == 1 && init_t < res_.types.size()) {
                             if (auto* st = std::get_if<StructTypeSem>(&res_.types.get(init_t).kind)) {
@@ -898,6 +950,27 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             (void)check_expr(e.args[0], base_t);
                             record_call_target(id, "__f64_total_cmp");
                             return res_.types.i64_type();
+                        }
+                    }
+                    // 2.5 Dynamic dispatch on `dyn Trait` receiver
+                    if (base_t < res_.types.size()) {
+                        if (auto* dt = std::get_if<DynTraitSem>(&res_.types.get(base_t).kind)) {
+                            if (auto tit = res_.traits.find(dt->trait_name); tit != res_.traits.end()) {
+                                for (uint32_t mi = 0; mi < tit->second.size(); ++mi) {
+                                    const auto& sig = tit->second[mi];
+                                    if (sig.name == fe->field) {
+                                        for (size_t i = 0; i < e.args.size(); ++i) {
+                                            SemTypeId pexp = i < sig.param_types.size() ? sig.param_types[i] : kInvalidType;
+                                            (void)check_expr(e.args[i], pexp);
+                                        }
+                                        res_.dyn_calls[id.index] = DynCallInfo{dt->trait_name, mi, sig.param_types, sig.ret_type};
+                                        return sig.ret_type;
+                                    }
+                                }
+                            }
+                            diag_.error("E0223", node.span,
+                                        "trait `" + dt->trait_name + "` has no method `" + fe->field + "`");
+                            return res_.types.error_type();
                         }
                     }
                     // 3. Enum payload constructor

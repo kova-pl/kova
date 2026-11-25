@@ -59,13 +59,18 @@ struct ResultTypeSem {
     SemTypeId err = kInvalidType;
 };
 
+struct DynTraitSem {
+    std::string trait_name;
+    bool is_own = false;
+};
+
 struct FnTypeSem {
     std::vector<SemTypeId> params;
     SemTypeId ret = kInvalidType;
 };
 
 struct SemType {
-    std::variant<PrimType, StructTypeSem, HeapRefSem, EnumTypeSem, ErrorUnionTypeSem, OptionTypeSem, ResultTypeSem, FnTypeSem> kind;
+    std::variant<PrimType, StructTypeSem, HeapRefSem, EnumTypeSem, ErrorUnionTypeSem, OptionTypeSem, ResultTypeSem, DynTraitSem, FnTypeSem> kind;
 };
 
 class TypePool {
@@ -200,6 +205,17 @@ public:
     [[nodiscard]] bool is_result(SemTypeId id) const noexcept {
         return id < types_.size() && std::holds_alternative<ResultTypeSem>(types_[id].kind);
     }
+    [[nodiscard]] bool is_dyn_trait(SemTypeId id) const noexcept {
+        return id < types_.size() && std::holds_alternative<DynTraitSem>(types_[id].kind);
+    }
+    [[nodiscard]] SemTypeId make_dyn_trait(std::string trait_name, bool is_own = false) {
+        for (SemTypeId i = 0; i < types_.size(); ++i) {
+            if (auto* d = std::get_if<DynTraitSem>(&types_[i].kind)) {
+                if (d->trait_name == trait_name && d->is_own == is_own) return i;
+            }
+        }
+        return add(SemType{DynTraitSem{std::move(trait_name), is_own}});
+    }
     [[nodiscard]] bool is_option(SemTypeId id) const noexcept {
         return id < types_.size() && std::holds_alternative<OptionTypeSem>(types_[id].kind);
     }
@@ -252,6 +268,15 @@ public:
         if (auto* oa = std::get_if<OptionTypeSem>(&types_[expected].kind)) {
             if (auto* ob = std::get_if<OptionTypeSem>(&types_[actual].kind)) {
                 return compatible(oa->inner, ob->inner);
+            }
+        }
+        if (auto* da = std::get_if<DynTraitSem>(&types_[expected].kind)) {
+            if (auto* db = std::get_if<DynTraitSem>(&types_[actual].kind)) {
+                return da->trait_name == db->trait_name;
+            }
+            // Concrete struct or HeapRef[struct] coercion to dyn Trait is verified in Checker
+            if (std::holds_alternative<StructTypeSem>(types_[actual].kind) || is_heap_ref(actual)) {
+                return true;
             }
         }
         if (auto* ra = std::get_if<ResultTypeSem>(&types_[expected].kind)) {
@@ -316,6 +341,8 @@ public:
                     s += '_';
                     s += mangle(v.err);
                     return s;
+                } else if constexpr (std::is_same_v<T, DynTraitSem>) {
+                    return "Dyn_" + v.trait_name;
                 } else {
                     return "fn";
                 }
@@ -371,6 +398,8 @@ public:
                     return "Option[" + to_string(v.inner) + "]";
                 } else if constexpr (std::is_same_v<T, ResultTypeSem>) {
                     return "Result[" + to_string(v.ok) + ", " + to_string(v.err) + "]";
+                } else if constexpr (std::is_same_v<T, DynTraitSem>) {
+                    return (v.is_own ? "own dyn " : "dyn ") + v.trait_name;
                 } else if constexpr (std::is_same_v<T, FnTypeSem>) {
                     std::string s = "fn(";
                     for (size_t i = 0; i < v.params.size(); ++i) {

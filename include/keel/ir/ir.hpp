@@ -92,6 +92,17 @@ struct IrContextGet {
     uint64_t context_type_id = 0;
     sema::SemTypeId value_type = sema::kInvalidType;
 };
+struct IrMakeDyn {
+    std::string trait_name;
+    std::string concrete_struct;
+    IrExprPtr value;
+};
+struct IrDynCall {
+    std::string trait_name;
+    uint32_t method_index = 0;
+    IrExprPtr receiver;
+    std::vector<IrExprPtr> args;
+};
 struct IrWithExpr {
     struct PushItem {
         uint64_t context_type_id = 0;
@@ -108,7 +119,7 @@ struct IrExpr {
     std::variant<
         IrIntLit, IrFloatLit, IrStringLit, IrBoolLit, IrVoidLit,
         IrVar, IrEnumLit, IrWidenError, IrUnary, IrBinary, IrIntOp, IrCast, IrCall, IrField,
-        IrStructLit, IrNew, IrWrap, IrTry, IrOrelse, IrCatch, IrIfExpr, IrMatch, IrContextGet, IrWithExpr>
+        IrStructLit, IrNew, IrWrap, IrTry, IrOrelse, IrCatch, IrIfExpr, IrMatch, IrContextGet, IrWithExpr, IrMakeDyn, IrDynCall>
         kind;
 };
 
@@ -171,11 +182,19 @@ struct IrFunction {
     std::vector<IrStmtPtr> body;
 };
 
+struct IrVtable {
+    std::string global_name;
+    std::string trait_name;
+    std::string concrete_struct;
+    std::vector<std::string> method_fns;
+};
+
 struct IrModule {
     std::string package_name;
     const sema::TypePool* types = nullptr;
     std::vector<sema::SemTypeId> struct_types;
     std::vector<sema::SemTypeId> enum_types;
+    std::vector<IrVtable> vtables;
     std::vector<IrFunction> functions;
 };
 

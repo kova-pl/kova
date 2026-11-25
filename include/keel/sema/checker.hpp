@@ -22,6 +22,25 @@ struct MonoFnInstance {
 
 enum class NewPlacement : uint8_t { ContextMem, DirectTarget };
 
+struct TraitMethodSig {
+    std::string name;
+    std::vector<SemTypeId> param_types;  // excluding self
+    SemTypeId ret_type = kInvalidType;
+};
+
+struct VtableInfo {
+    std::string trait_name;
+    std::string concrete_struct;
+    std::vector<std::string> method_fns;  // mangled impl fn names in trait method order
+};
+
+struct DynCallInfo {
+    std::string trait_name;
+    uint32_t method_index = 0;
+    std::vector<SemTypeId> param_types;
+    SemTypeId ret_type = kInvalidType;
+};
+
 struct ExternalFnEffect {
     bool is_pure = false;
     bool is_no_alloc = false;
@@ -36,6 +55,10 @@ struct SemaResult {
     std::unordered_map<uint32_t, SemTypeId> context_get_types;
     std::unordered_map<uint32_t, NewPlacement> new_placements;
     std::unordered_map<uint32_t, std::vector<std::string>> with_expanded_slots;
+    std::unordered_map<std::string, std::vector<TraitMethodSig>> traits;
+    std::vector<VtableInfo> vtables;
+    std::unordered_map<uint32_t, DynCallInfo> dyn_calls;
+    std::unordered_map<uint32_t, SemTypeId> let_declared_types;
     std::vector<SemTypeId> mono_structs;
     std::vector<MonoFnInstance> mono_fns;
     std::unordered_map<std::string, std::unordered_map<uint32_t, SemTypeId>> mono_expr_types;

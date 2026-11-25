@@ -36,6 +36,7 @@ private:
     void lower_stmt(StmtId id, std::vector<IrStmtPtr>& out);
     IrExprPtr lower_expr(ExprId id);
     IrExprPtr maybe_widen_result(IrExprPtr expr, sema::SemTypeId target_type);
+    IrExprPtr maybe_coerce_dyn(IrExprPtr expr, sema::SemTypeId target_type);
     void emit_cleanups(size_t from_scope_idx, std::vector<IrStmtPtr>& out);
     std::vector<IrStmtPtr> snapshot_cleanups(size_t from_scope_idx);
 };

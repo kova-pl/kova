@@ -58,6 +58,7 @@ public:
         declare_runtime();
         declare_types();
         declare_functions();
+        emit_vtables();
 
         bool has_main = false;
         sema::SemTypeId main_ret = tp_.void_type();
@@ -91,6 +92,8 @@ private:
 
     std::unordered_map<sema::SemTypeId, llvm::Type*> type_cache_;
     std::unordered_map<std::string, llvm::Function*> fn_map_;
+    std::unordered_map<std::string, llvm::GlobalVariable*> vtable_map_;
+    llvm::StructType* dyn_trait_ty_ = nullptr;
 
     std::vector<std::unordered_map<std::string, std::pair<llvm::AllocaInst*, sema::SemTypeId>>> scopes_;
     std::vector<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>> loop_stack_;
@@ -178,6 +181,11 @@ private:
                                             ? static_cast<llvm::Type*>(i8_ty())
                                             : llvm_type(v.inner);
                     return llvm::StructType::get(ctx_, {i1_ty(), inner});
+                } else if constexpr (std::is_same_v<T, sema::DynTraitSem>) {
+                    if (!dyn_trait_ty_) {
+                        dyn_trait_ty_ = llvm::StructType::create(ctx_, {ptr_ty(), ptr_ty()}, "keel.dyn_trait");
+                    }
+                    return dyn_trait_ty_;
                 } else if constexpr (std::is_same_v<T, sema::ResultTypeSem>) {
                     llvm::Type* ok = (tp_.is_unknown(v.ok) || tp_.is_error(v.ok) || v.ok == tp_.void_type())
                                          ? static_cast<llvm::Type*>(i8_ty())
@@ -229,7 +237,7 @@ private:
         // Shared Generics TypeMetadata + ValueOps witness table ABI: {size, align, type_id, vtable_ptr}
         llvm::StructType* meta_ty = llvm::StructType::get(ctx_, {i64_ty(), i64_ty(), i64_ty(), ptr_ty()});
         // Borrowed / owned dyn Trait fat-pointer ABI: {data_ptr, vtable_ptr}
-        (void)llvm::StructType::create(ctx_, {ptr_ty(), ptr_ty()}, "keel.dyn_trait");
+        dyn_trait_ty_ = llvm::StructType::create(ctx_, {ptr_ty(), ptr_ty()}, "keel.dyn_trait");
         const auto& dl = llvm_mod_->getDataLayout();
         uint64_t type_id = 1;
         for (auto tid : mod_.struct_types) {
@@ -255,6 +263,56 @@ private:
             auto* lfn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage,
                                                "keel_fn_" + fn.name, llvm_mod_.get());
             fn_map_[fn.name] = lfn;
+        }
+    }
+
+
+    void emit_vtables() {
+        for (const auto& vt : mod_.vtables) {
+            std::vector<llvm::Constant*> entries;
+            for (const auto& fn_name : vt.method_fns) {
+                auto it = fn_map_.find(fn_name);
+                if (it == fn_map_.end()) {
+                    entries.push_back(llvm::ConstantPointerNull::get(ptr_ty()));
+                    continue;
+                }
+                llvm::Function* target = it->second;
+                llvm::FunctionType* tft = target->getFunctionType();
+                // Build thunk: (ptr %raw_self, <rest_args...>) -> ret_ty
+                std::vector<llvm::Type*> thunk_params;
+                thunk_params.push_back(ptr_ty());
+                for (unsigned i = 1; i < tft->getNumParams(); ++i) {
+                    thunk_params.push_back(tft->getParamType(i));
+                }
+                auto* thunk_ft = llvm::FunctionType::get(tft->getReturnType(), thunk_params, false);
+                auto* thunk = llvm::Function::Create(
+                    thunk_ft, llvm::Function::InternalLinkage,
+                    "keel_vthunk_" + vt.trait_name + "_" + fn_name, llvm_mod_.get());
+                auto* bb = llvm::BasicBlock::Create(ctx_, "entry", thunk);
+                llvm::IRBuilder<> tb(bb);
+                std::vector<llvm::Value*> call_args;
+                llvm::Value* raw_self = thunk->getArg(0);
+                if (tft->getNumParams() > 0) {
+                    llvm::Type* self_ty = tft->getParamType(0);
+                    if (self_ty->isPointerTy()) {
+                        call_args.push_back(raw_self);
+                    } else {
+                        call_args.push_back(tb.CreateLoad(self_ty, raw_self, "self_val"));
+                    }
+                }
+                for (unsigned i = 1; i < tft->getNumParams(); ++i) {
+                    call_args.push_back(thunk->getArg(i));
+                }
+                llvm::CallInst* ci = tb.CreateCall(target, call_args);
+                if (tft->getReturnType()->isVoidTy()) tb.CreateRetVoid();
+                else tb.CreateRet(ci);
+                entries.push_back(thunk);
+            }
+            auto* arr_ty = llvm::ArrayType::get(ptr_ty(), entries.size());
+            auto* init = llvm::ConstantArray::get(arr_ty, entries);
+            auto* gv = new llvm::GlobalVariable(
+                *llvm_mod_, arr_ty, true, llvm::GlobalValue::InternalLinkage, init, vt.global_name);
+            vtable_map_[vt.trait_name + "::" + vt.concrete_struct] = gv;
         }
     }
 
@@ -1057,7 +1115,51 @@ private:
 
                     builder_.SetInsertPoint(end_bb);
                     return builder_.CreateLoad(opt_t, opt_slot);
-                } else if constexpr (std::is_same_v<T, ir::IrWithExpr>) {
+                } else if constexpr (std::is_same_v<T, ir::IrMakeDyn>) {
+                llvm::Value* raw_val = emit_expr(*e.value);
+                llvm::Value* data_ptr = nullptr;
+                if (tp_.is_heap_ref(e.value->type)) {
+                    // Managed 8-byte heap reference: zero extra allocation!
+                    data_ptr = raw_val;
+                } else {
+                    llvm::Type* val_ty = raw_val->getType();
+                    uint64_t sz = llvm_mod_->getDataLayout().getTypeAllocSize(val_ty).getFixedValue();
+                    if (sz == 0) sz = 8;
+                    data_ptr = builder_.CreateCall(
+                        fn_map_["keel_arena_alloc"],
+                        {llvm::ConstantPointerNull::get(ptr_ty()), llvm::ConstantInt::get(i64_ty(), sz)},
+                        "dyn_box");
+                    builder_.CreateStore(raw_val, data_ptr);
+                }
+                llvm::Value* vtbl_ptr = llvm::ConstantPointerNull::get(ptr_ty());
+                if (auto vit = vtable_map_.find(e.trait_name + "::" + e.concrete_struct); vit != vtable_map_.end()) {
+                    vtbl_ptr = vit->second;
+                }
+                llvm::Type* dt_ty = llvm_type(expr.type);
+                llvm::Value* fat = llvm::UndefValue::get(dt_ty);
+                fat = builder_.CreateInsertValue(fat, data_ptr, {0});
+                fat = builder_.CreateInsertValue(fat, vtbl_ptr, {1});
+                return fat;
+            } else if constexpr (std::is_same_v<T, ir::IrDynCall>) {
+                llvm::Value* fat = emit_expr(*e.receiver);
+                llvm::Value* data_ptr = builder_.CreateExtractValue(fat, {0}, "dyn_data");
+                llvm::Value* vtbl_ptr = builder_.CreateExtractValue(fat, {1}, "dyn_vtable");
+                llvm::Value* slot_ptr = builder_.CreateInBoundsGEP(
+                    ptr_ty(), vtbl_ptr, llvm::ConstantInt::get(i64_ty(), e.method_index), "vslot_ptr");
+                llvm::Value* fn_ptr = builder_.CreateLoad(ptr_ty(), slot_ptr, "vfn_ptr");
+                std::vector<llvm::Type*> arg_tys;
+                std::vector<llvm::Value*> call_args;
+                arg_tys.push_back(ptr_ty());
+                call_args.push_back(data_ptr);
+                for (const auto& a : e.args) {
+                    llvm::Value* av = emit_expr(*a);
+                    arg_tys.push_back(av->getType());
+                    call_args.push_back(av);
+                }
+                llvm::Type* ret_ty = llvm_type(expr.type);
+                auto* ft = llvm::FunctionType::get(ret_ty, arg_tys, false);
+                return builder_.CreateCall(ft, fn_ptr, call_args);
+            } else if constexpr (std::is_same_v<T, ir::IrWithExpr>) {
                     if (e.mem_push) {
                         llvm::Value* mgr = emit_expr(*e.mem_push);
                         builder_.CreateCall(fn_map_["keel_mem_push"], {mgr});
