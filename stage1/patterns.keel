@@ -89,7 +89,10 @@ fn pattern_literal(st: CompilerState, pos: i64, ty: i64, subject: String) -> Pat
         report_error_at(st, pos, "E0844", "integer pattern requires an integer subject")
         number_ty = 0
     }
+    let previous: i64 = read_state_cell(st.diagnostic_context)
+    write_state_cell(st.diagnostic_context, 4)
     let value: String = integer_literal_text(st, cur_pos(st), number_ty, negative)
+    write_state_cell(st.diagnostic_context, previous)
     advance(st)
     let literal: String = "(scalar " ++ ty_to_kir(st, number_ty) ++ " " ++ value ++ ")"
     return literal_plan("(bin == " ++ subject ++ " " ++ literal ++ ")", value)
@@ -142,7 +145,7 @@ fn parse_struct_pattern(st: CompilerState, ty: i64, subject: String) -> PatternP
             let value: String = pattern_field(subject, field, index)
             let mut part: PatternPlan = pattern_plan("(bool 1)", "_")
             if consume_kind(st, 58) {
-                part = parse_pattern(st, field_ty, value)
+                part = parse_nested_pattern(st, field_ty, value)
             } else {
                 part = binding_pattern(st, field_pos, field_ty, 0, value)
             }
@@ -282,7 +285,7 @@ fn parse_slice_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPl
         } else {
             set_pos(st, part_pos)
             let value: String = slice_expression(st, ty, "SLICE_BYTE", " " ++ subject ++ " " ++ index)
-            plan = parse_pattern(st, element, value)
+            plan = parse_nested_pattern(st, element, value)
             if cur_pos(st) != ivec_get(part, 1) {
                 report_error_at(st, cur_pos(st), "E0844", "invalid slice element pattern")
             }
@@ -396,7 +399,7 @@ fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String) -> Pattern
                 let fallback: String = pattern_unreachable_value(st, part_ty)
                 value = "(match_expr " ++ ty_to_kir(st, part_ty) ++ " " ++ subject ++ " (arm " ++ extract ++ " (var " ++ name ++ ")) (default " ++ fallback ++ "))"
             }
-            let plan: PatternPlan = parse_pattern(st, part_ty, value)
+            let plan: PatternPlan = parse_nested_pattern(st, part_ty, value)
             let _child: i64 = ivec_push(nodes, plan.node)
             if !str_eq(plan.key, "_") {
                 key = key ++ ":" ++ i64_text(count) ++ "=" ++ plan.key
@@ -432,6 +435,11 @@ fn variant_pattern_record(st: CompilerState, record: String, payload: i64, selec
 fn parse_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPlan {
     let pos: i64 = cur_pos(st)
     let kind: i64 = peek_kind(st)
+    if consume_kind(st, 40) {
+        let plan: PatternPlan = parse_nested_pattern(st, ty, subject)
+        let _close: bool = expect_kind(st, 41, "`)` after parenthesized pattern")
+        return plan
+    }
     if kind == 91 { return parse_slice_pattern(st, ty, subject) }
     if kind == 1 && peek_kind_at(st, 1) == 123 { return parse_struct_pattern(st, ty, subject) }
     if at_kw(st, "true") || at_kw(st, "false") || kind == 2 || kind == 5 || (kind == 45 && peek_kind_at(st, 1) == 2) {
@@ -668,4 +676,44 @@ fn pattern_find_length(st: CompilerState, ty: i64, subject: String) -> String {
         i -= 2
     }
     return slice_expression(st, ty, "SLICE_LEN", " " ++ subject)
+}
+
+fn parse_nested_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPlan {
+    let group: PatternGroup = parse_pattern_group(st, ty, subject)
+    let count: i64 = svec_len(group.conditions)
+    if count == 1 {
+        return PatternPlan { condition: svec_get(group.conditions, 0), key: svec_get(group.keys, 0),
+            bindings: group.bindings, node: ivec_get(group.nodes, 0) }
+    }
+    let mut condition: String = svec_get(group.conditions, count - 1)
+    let mut i: i64 = count - 2
+    while i >= 0 {
+        condition = "(ifexpr bool " ++ svec_get(group.conditions, i) ++ " (bool 1) " ++ condition ++ ")"
+        i -= 1
+    }
+    let merged: i64 = ivec_new()
+    i = 0
+    while i < ivec_len(group.bindings) {
+        let binding: i64 = ivec_get(group.bindings, i)
+        let values: i64 = ivec_get(binding, 3)
+        let type_name: String = ty_to_kir(st, ivec_get(binding, 1))
+        let mut value: String = svec_get(values, count - 1)
+        let mut j: i64 = count - 2
+        while j >= 0 {
+            value = "(ifexpr " ++ type_name ++ " " ++ svec_get(group.conditions, j) ++ " " ++ svec_get(values, j) ++ " " ++ value ++ ")"
+            j -= 1
+        }
+        let selected: i64 = svec_new()
+        let _value: i64 = svec_push(selected, value)
+        let slot: i64 = ivec_new()
+        let _pos: i64 = ivec_push(slot, ivec_get(binding, 0))
+        let _type: i64 = ivec_push(slot, ivec_get(binding, 1))
+        let _mode: i64 = ivec_push(slot, ivec_get(binding, 2))
+        let _values: i64 = ivec_push(slot, selected)
+        let _binding: i64 = ivec_push(merged, slot)
+        i += 1
+    }
+    let key: String = "(" ++ bmeta_join(group.keys, "|") ++ ")"
+    let node: i64 = coverage_node(5, key, group.nodes, 0, -1, 0)
+    return PatternPlan { condition: condition, key: key, bindings: merged, node: node }
 }
