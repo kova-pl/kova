@@ -730,101 +730,281 @@ TirAnalysisResult TirAnalyzer::analyze(const IrModule& mod, const MgrPolicy& pol
     return result;
 }
 
-namespace {
-void scan_devirt_expr(const IrExpr& expr, ContextDevirtSummary& out);
-void scan_devirt_stmt(const IrStmt& stmt, ContextDevirtSummary& out) {
-    std::visit(
-        [&](const auto& s) {
-            using T = std::decay_t<decltype(s)>;
-            if constexpr (std::is_same_v<T, IrLet>) {
-                if (s.init) scan_devirt_expr(*s.init, out);
-            } else if constexpr (std::is_same_v<T, IrAssign>) {
-                if (s.target) scan_devirt_expr(*s.target, out);
-                if (s.value) scan_devirt_expr(*s.value, out);
-            } else if constexpr (std::is_same_v<T, IrReturn>) {
-                if (s.value) scan_devirt_expr(*s.value, out);
-            } else if constexpr (std::is_same_v<T, IrExprStmt>) {
-                if (s.expr) scan_devirt_expr(*s.expr, out);
-            } else if constexpr (std::is_same_v<T, IrBlock>) {
-                for (const auto& st : s.stmts) scan_devirt_stmt(*st, out);
-            } else if constexpr (std::is_same_v<T, IrIf>) {
-                if (s.cond) scan_devirt_expr(*s.cond, out);
-                for (const auto& st : s.then_stmts) scan_devirt_stmt(*st, out);
-                for (const auto& st : s.else_stmts) scan_devirt_stmt(*st, out);
-            } else if constexpr (std::is_same_v<T, IrWhile>) {
-                if (s.cond) scan_devirt_expr(*s.cond, out);
-                for (const auto& st : s.body) scan_devirt_stmt(*st, out);
-            } else if constexpr (std::is_same_v<T, IrForRange>) {
-                if (s.start) scan_devirt_expr(*s.start, out);
-                if (s.end) scan_devirt_expr(*s.end, out);
-                for (const auto& st : s.body) scan_devirt_stmt(*st, out);
-            } else if constexpr (std::is_same_v<T, IrForGenerator>) {
-                for (const auto& argument : s.arguments) scan_devirt_expr(*argument, out);
-                for (const auto& st : s.body) scan_devirt_stmt(*st, out);
-                for (const auto& st : s.cleanup_on_error) scan_devirt_stmt(*st, out);
-            } else if constexpr (std::is_same_v<T, IrYield>) {
-                scan_devirt_expr(*s.value, out);
-                for (const auto& st : s.cleanup_on_drop) scan_devirt_stmt(*st, out);
-            }
-        },
-        stmt.kind);
+std::optional<uint64_t> context_slot_id(const IrContextGet& get, const sema::TypePool& types) {
+    if (!get.key) return get.context_type_id;
+    if (const auto* constant = std::get_if<IrIntLit>(&get.key->kind))
+        return static_cast<uint64_t>(constant->value);
+    if (const auto* key = types.key(get.key->type); key && key->nominal_id) return key->nominal_id;
+    return std::nullopt;
 }
 
-void scan_devirt_expr(const IrExpr& expr, ContextDevirtSummary& out) {
-    std::visit(
-        [&](const auto& e) {
-            using T = std::decay_t<decltype(e)>;
-            if constexpr (std::is_same_v<T, IrMakeDyn>) {
-                out.trait_bound_types[e.trait_name].insert(e.concrete_struct);
-                if (e.value) scan_devirt_expr(*e.value, out);
-            } else if constexpr (std::is_same_v<T, IrDynCall>) {
-                out.dyn_call_sites++;
-                if (e.receiver) scan_devirt_expr(*e.receiver, out);
-                for (const auto& a : e.args) if (a) scan_devirt_expr(*a, out);
-            } else if constexpr (std::is_same_v<T, IrCall>) {
-                for (const auto& a : e.args) if (a) scan_devirt_expr(*a, out);
-            } else if constexpr (std::is_same_v<T, IrUnary>) {
-                if (e.operand) scan_devirt_expr(*e.operand, out);
-            } else if constexpr (std::is_same_v<T, IrBinary>) {
-                if (e.lhs) scan_devirt_expr(*e.lhs, out);
-                if (e.rhs) scan_devirt_expr(*e.rhs, out);
-            } else if constexpr (std::is_same_v<T, IrSelect>) {
-                for (const auto& arm : e.arms) {
-                    if (arm.operand) scan_devirt_expr(*arm.operand, out);
-                    if (arm.payload) scan_devirt_expr(*arm.payload, out);
-                    scan_devirt_expr(*arm.body, out);
-                }
-            } else if constexpr (std::is_same_v<T, IrWithExpr>) {
-                if (e.mem_push) {
-                    out.has_local_mem_override = true;
-                    scan_devirt_expr(*e.mem_push, out);
-                }
-                for (const auto& p : e.pushes) if (p.value) scan_devirt_expr(*p.value, out);
-                for (const auto& st : e.body_stmts) scan_devirt_stmt(*st, out);
-                if (e.body_tail) scan_devirt_expr(*e.body_tail, out);
-            } else if constexpr (std::is_same_v<T, IrIfExpr>) {
-                if (e.cond) scan_devirt_expr(*e.cond, out);
-                for (const auto& st : e.then_stmts) scan_devirt_stmt(*st, out);
-                if (e.then_tail) scan_devirt_expr(*e.then_tail, out);
-                for (const auto& st : e.else_stmts) scan_devirt_stmt(*st, out);
-                if (e.else_tail) scan_devirt_expr(*e.else_tail, out);
+namespace {
+
+struct ContextFacts : TirVisitor {
+    struct Read { const IrExpr* expr; uint64_t slot; };
+    const sema::TypePool& types;
+    std::unordered_map<std::string, const IrExpr*> initializers;
+    std::unordered_set<std::string> writes;
+    std::unordered_set<std::string> callees;
+    std::unordered_set<std::string> invoked_traits;
+    std::vector<const IrWithExpr::PushItem*> pushes;
+    std::unordered_set<uint64_t> cleanup_pops;
+    std::vector<Read> reads;
+    std::vector<const IrExpr*> dyn_calls;
+    std::vector<const IrMakeDyn*> coercions;
+    bool mem_override = false;
+
+    ContextFacts(const IrFunction& fn, const sema::TypePool& types) : types(types) {
+        for (const auto& param : fn.params) bind(param.name);
+        stmts(fn.body);
+        for (const auto& name : writes) initializers.erase(name);
+    }
+
+    void bind(const std::string& name, const IrExpr* init = nullptr) {
+        if (!initializers.emplace(name, init).second) initializers[name] = nullptr;
+    }
+
+    void statement(const IrStmt& stmt) override {
+        std::visit([&](const auto& s) {
+            using T = std::decay_t<decltype(s)>;
+            if constexpr (std::is_same_v<T, IrLet>) bind(s.name, s.init.get());
+            if constexpr (std::is_same_v<T, IrLetPattern>)
+                for (const auto& binding : s.plan.bindings) bind(binding.first);
+            if constexpr (std::is_same_v<T, IrAssign>)
+                if (const auto* var = std::get_if<IrVar>(&s.target->kind)) writes.insert(var->name);
+            if constexpr (std::is_same_v<T, IrForRange> || std::is_same_v<T, IrForGenerator>) bind(s.binding);
+            if constexpr (std::is_same_v<T, IrForGenerator>) callees.insert(s.target);
+            if constexpr (std::is_same_v<T, IrContextPop>) cleanup_pops.insert(s.context_type_id);
+        }, stmt.kind);
+        TirVisitor::statement(stmt);
+    }
+
+    void expression(const IrExpr& node) override {
+        if (const auto* with = std::get_if<IrWithExpr>(&node.kind)) {
+            mem_override |= with->mem_push != nullptr;
+            for (const auto& push : with->pushes) pushes.push_back(&push);
+        } else if (const auto* get = std::get_if<IrContextGet>(&node.kind)) {
+            if (auto slot = context_slot_id(*get, types)) reads.push_back({&node, *slot});
+        } else if (const auto* call = std::get_if<IrDynCall>(&node.kind)) {
+            invoked_traits.insert(call->trait_name);
+            dyn_calls.push_back(&node);
+        } else if (const auto* call = std::get_if<IrCall>(&node.kind)) {
+            callees.insert(call->callee);
+        } else if (const auto* address = std::get_if<IrFnAddr>(&node.kind)) {
+            // The address may escape through a scheduler or be invoked indirectly.
+            callees.insert(address->target);
+        } else if (const auto* make = std::get_if<IrMakeDyn>(&node.kind)) {
+            coercions.push_back(make);
+        } else if (const auto* caught = std::get_if<IrCatch>(&node.kind)) {
+            bind(caught->err_binding);
+        } else if (const auto* match = std::get_if<IrMatch>(&node.kind)) {
+            for (const auto& arm : match->arms) {
+                for (const auto& name : arm.bindings)
+                    bind(name, arm.pat_kind == IrMatchArm::PatKind::Some ? match->scrutinee.get() : nullptr);
+                if (arm.plan) bind_pattern(arm.plan->pattern, match->scrutinee.get());
             }
-        },
-        expr.kind);
+        } else if (const auto* select = std::get_if<IrSelect>(&node.kind)) {
+            for (const auto& arm : select->arms) bind(arm.binder);
+        }
+        TirVisitor::expression(node);
+    }
+
+    void bind_pattern(const sema::CheckedPattern& pattern, const IrExpr* source) {
+        using Kind = sema::CheckedPattern::Kind;
+        if (pattern.kind == Kind::Bind) bind(pattern.binding, source);
+        const auto nested = pattern.kind == Kind::Variant && types.is_option(pattern.type) ? source : nullptr;
+        for (const auto& child : pattern.children) bind_pattern(child, nested);
+    }
+};
+
+struct DynSources {
+    std::unordered_set<std::string> types;
+    std::unordered_set<uint64_t> slots;
+    bool unknown = false;
+
+    void merge(const DynSources& other) {
+        types.insert(other.types.begin(), other.types.end());
+        slots.insert(other.slots.begin(), other.slots.end());
+        unknown |= other.unknown;
+    }
+};
+
+DynSources trace_dyn_sources(const IrExpr* node, const ContextFacts& facts,
+                             std::unordered_set<const IrExpr*>& active) {
+    if (!node || !active.insert(node).second) return {{}, {}, true};
+    const auto trace = [&](const IrExprPtr& expr) { return trace_dyn_sources(expr.get(), facts, active); };
+    const auto result = std::visit([&](const auto& e) -> DynSources {
+        using T = std::decay_t<decltype(e)>;
+        if constexpr (std::is_same_v<T, IrMakeDyn>) {
+            return {{e.concrete_struct}, {}, false};
+        } else if constexpr (std::is_same_v<T, IrVar>) {
+            const auto it = facts.initializers.find(e.name);
+            if (it != facts.initializers.end()) return trace_dyn_sources(it->second, facts, active);
+        } else if constexpr (std::is_same_v<T, IrContextGet>) {
+            if (const auto slot = context_slot_id(e, facts.types)) return {{}, {*slot}, false};
+        } else if constexpr (std::is_same_v<T, IrWrap>) {
+            if (e.kind == IrWrap::Kind::None) return {};
+            return trace(e.value);
+        } else if constexpr (std::is_same_v<T, IrOrelse>) {
+            auto lhs = trace(e.lhs);
+            lhs.merge(trace(e.fallback));
+            return lhs;
+        } else if constexpr (std::is_same_v<T, IrIfExpr>) {
+            auto lhs = trace(e.then_tail);
+            lhs.merge(trace(e.else_tail));
+            return lhs;
+        } else if constexpr (std::is_same_v<T, IrWithExpr>) {
+            return trace(e.body_tail);
+        } else if constexpr (std::is_same_v<T, IrMatch>) {
+            DynSources sources;
+            for (const auto& arm : e.arms) sources.merge(trace(arm.body_tail));
+            return sources;
+        }
+        return {{}, {}, true};
+    }, node->kind);
+    active.erase(node);
+    return result;
 }
+
+DynSources trace_dyn_sources(const IrExpr* node, const ContextFacts& facts) {
+    std::unordered_set<const IrExpr*> active;
+    return trace_dyn_sources(node, facts, active);
+}
+
+bool external_dyn_signature(const IrFunction& fn, const sema::TypePool& types) {
+    std::unordered_set<sema::SemTypeId> visited;
+    const auto includes_dyn = [&](auto&& self, sema::SemTypeId id) -> bool {
+        if (id >= types.size() || !visited.insert(id).second) return false;
+        if (types.is_dyn_trait(id)) return true;
+        const auto& type = types.get(id).kind;
+        if (const auto* option = std::get_if<sema::OptionTypeSem>(&type)) return self(self, option->inner);
+        if (const auto* result = std::get_if<sema::ResultTypeSem>(&type))
+            return self(self, result->ok) || self(self, result->err);
+        if (const auto* ref = std::get_if<sema::HeapRefSem>(&type)) return self(self, ref->inner);
+        if (const auto* structure = std::get_if<sema::StructTypeSem>(&type))
+            return std::ranges::any_of(structure->fields, [&](const auto& field) { return self(self, field.type); });
+        return false;
+    };
+    return includes_dyn(includes_dyn, fn.ret_type) ||
+           std::ranges::any_of(fn.params, [&](const auto& param) { return includes_dyn(includes_dyn, param.type); });
+}
+
 }  // namespace
 
 ContextDevirtSummary analyze_context_devirt(const IrModule& mod) {
     ContextDevirtSummary out;
+    if (!mod.types) return out;
+    std::unordered_map<std::string, ContextFacts> functions;
+    bool has_main = false;
+    bool open_world = false;
     for (const auto& fn : mod.functions) {
-        for (const auto& st : fn.body) scan_devirt_stmt(*st, out);
+        if (fn.name == "main" && !fn.is_extern) has_main = true;
+        open_world |= fn.from_metadata || !fn.export_symbol.empty() ||
+                      (fn.is_extern && external_dyn_signature(fn, *mod.types));
+        if (!fn.is_extern) functions.try_emplace(fn.name, fn, *mod.types);
+    }
+
+    std::unordered_map<uint64_t, DynSources> slots;
+    for (auto& [name, facts] : functions) {
+        auto& mask = out.override_masks[name];
+        out.has_local_mem_override |= facts.mem_override;
+        out.dyn_call_sites += static_cast<uint32_t>(facts.dyn_calls.size());
+        open_world |= facts.callees.contains("keel_ctx_push") || facts.callees.contains("keel_ctx_pop");
+        for (const auto& read : facts.reads) out.read_slots.insert(read.slot);
+        for (const auto* dyn : facts.coercions) out.trait_bound_types[dyn->trait_name].insert(dyn->concrete_struct);
+        for (const auto* push : facts.pushes) {
+            mask.insert(push->context_type_id);
+            const auto& value = *push->value;
+            auto& slot = slots[push->context_type_id];
+            if (mod.types->is_dyn_trait(value.type)) slot.merge(trace_dyn_sources(&value, facts));
+            else slot.types.insert(mod.types->mangle(value.type));
+        }
+        for (const auto& vtable : mod.vtables) {
+            if (facts.invoked_traits.contains(vtable.trait_name))
+                facts.callees.insert(vtable.method_fns.begin(), vtable.method_fns.end());
+        }
     }
     for (const auto& vtable : mod.vtables)
         out.trait_bound_types[vtable.trait_name].insert(vtable.concrete_struct);
-    if (std::ranges::any_of(mod.functions, &IrFunction::from_metadata)) return out;
-    for (const auto& [tr, types] : out.trait_bound_types) {
-        if (types.size() == 1) {
-            out.monomorphic_targets[tr] = *types.begin();
+    // Propagate overrides through direct calls, function values and vtable targets.
+    // The masks only grow, including across recursive call cycles.
+    bool changed;
+    do {
+        changed = false;
+        for (const auto& [name, facts] : functions) {
+            auto& mask = out.override_masks.at(name);
+            for (const auto& callee : facts.callees) {
+                if (callee == name) continue;
+                const auto target = out.override_masks.find(callee);
+                if (target == out.override_masks.end()) continue;
+                const auto count = mask.size();
+                mask.insert(target->second.begin(), target->second.end());
+                changed |= count != mask.size();
+            }
+        }
+    } while (changed);
+
+    // A dyn value forwarded from another context slot contributes that slot's types.
+    do {
+        changed = false;
+        for (auto& [id, slot] : slots) {
+            for (uint64_t source : slot.slots) {
+                if (source == id) continue;
+                if (const auto input = slots.find(source); input != slots.end()) {
+                    const auto count = slot.types.size();
+                    const auto unknown = slot.unknown;
+                    slot.types.insert(input->second.types.begin(), input->second.types.end());
+                    slot.unknown |= input->second.unknown;
+                    changed |= count != slot.types.size() || unknown != slot.unknown;
+                }
+            }
+        }
+    } while (changed);
+    for (const auto& [slot, sources] : slots) out.slot_bound_types.emplace(slot, sources.types);
+
+    out.closed_world = has_main && !open_world;
+    if (!out.closed_world) return out;
+    for (const auto& [trait, types] : out.trait_bound_types) {
+        if (types.size() == 1) out.monomorphic_targets.emplace(trait, *types.begin());
+    }
+    std::unordered_set<std::string> reachable;
+    std::vector<std::string> pending{"main"};
+    while (!pending.empty()) {
+        auto name = std::move(pending.back());
+        pending.pop_back();
+        if (!reachable.insert(name).second) continue;
+        if (const auto facts = functions.find(name); facts != functions.end())
+            pending.insert(pending.end(), facts->second.callees.begin(), facts->second.callees.end());
+    }
+    const auto& reachable_overrides = out.override_masks.at("main");
+    for (const auto& [name, facts] : functions) {
+        // The current context ABI supplies None for an unbound key. Runtime
+        // pushes are the sole source of key values in a closed-world module.
+        for (const auto& read : facts.reads) {
+            if (!slots.contains(read.slot) ||
+                (reachable.contains(name) && !reachable_overrides.contains(read.slot)))
+                out.absent_reads.insert(read.expr);
+            // Error and early-exit cleanup can pop the binding before an
+            // outer defer reads the slot. Leave those paths to the runtime.
+            if (!facts.cleanup_pops.contains(read.slot)) out.lexical_load_reads.insert(read.expr);
+        }
+        for (const auto* site : facts.dyn_calls) {
+            const auto& call = std::get<IrDynCall>(site->kind);
+            auto sources = trace_dyn_sources(call.receiver.get(), facts);
+            if (sources.slots.empty()) {
+                if (const auto target = out.monomorphic_targets.find(call.trait_name);
+                    target != out.monomorphic_targets.end())
+                    out.direct_call_targets.emplace(site, target->second);
+                continue;
+            }
+            for (uint64_t id : sources.slots) {
+                if (const auto slot = slots.find(id); slot != slots.end()) {
+                    sources.types.insert(slot->second.types.begin(), slot->second.types.end());
+                    sources.unknown |= slot->second.unknown;
+                }
+            }
+            if (!sources.unknown && sources.types.size() == 1)
+                out.direct_call_targets.emplace(site, *sources.types.begin());
         }
     }
     return out;

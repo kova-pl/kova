@@ -1485,6 +1485,121 @@ void test_context_slot_monomorphic_devirt_release_aot() {
 }
 
 
+void test_context_slot_types_and_override_folding() {
+    constexpr auto fixture = R"keel(
+trait Clock { fn now(self, offset: i64) -> i64 }
+
+struct OsClock { base: i64 }
+struct SimClock { base: i64 }
+
+impl Clock for OsClock {
+    fn now(self, offset: i64) -> i64 { return self.base + offset }
+}
+impl Clock for SimClock {
+    fn now(self, offset: i64) -> i64 { return self.base - offset }
+}
+
+const CLOCK: Key[dyn Clock] = Key[dyn Clock] {}
+const OTHER: Key[dyn Clock] = Key[dyn Clock] {}
+const ABSENT: Key[i64] = Key[i64] {}
+const LOCAL: Key[i64] = Key[i64] {}
+
+@inline(never) fn read_time() -> i64 {
+    let fallback: dyn Clock = OsClock { base: 0 }
+    let c = context.get(CLOCK) orelse fallback
+    return c.now(42)
+}
+@inline(never) fn read_absent() -> i64 { return context.get(ABSENT) orelse 9 }
+@inline(never) fn read_local(n: i64) -> i64 {
+    return with (LOCAL: n) { context.get(LOCAL) orelse -1 }
+}
+fn exercise_slots() {
+    let os: dyn Clock = OsClock { base: 100 }
+    let sim: dyn Clock = SimClock { base: 100 }
+    with (OTHER: sim) { with (CLOCK: os) { assert_eq(read_time(), 142) } }
+    // POLYMORPHIC_BINDING
+    assert_eq(read_time(), 42)
+}
+fn main() -> i64 {
+    exercise_slots()
+    assert_eq(read_absent(), 9)
+    assert_eq(read_local(17), 17)
+    return 0
+}
+)keel";
+    const TestSources outputs("context_devirt");
+    for (const bool polymorphic : {false, true}) {
+        std::string code = fixture;
+        if (polymorphic) {
+            const std::string marker = "// POLYMORPHIC_BINDING";
+            code.replace(code.find(marker), marker.size(),
+                         "with (CLOCK: sim) { assert_eq(read_time(), 58) }");
+        }
+        keel::SourceFile source("context_slots.keel", std::move(code));
+        keel::DiagEngine diag;
+        keel::AstContext ast;
+        const auto tokens = keel::Lexer(source, diag).tokenize();
+        const auto file = keel::Parser(source, tokens, ast, diag).parse_file();
+        const auto sema = keel::sema::Checker(ast, diag).check(file);
+        check(!diag.has_errors(), "context slot fixture type checks");
+        if (diag.has_errors()) {
+            diag.emit_human(source, std::cerr);
+            continue;
+        }
+        auto module = keel::ir::Lowerer(ast, sema).lower(file);
+        const auto summary = keel::ir::analyze_context_devirt(module);
+        check(summary.closed_world, "standalone main is eligible for closed-world context optimization");
+        check(!summary.monomorphic_targets.contains("Clock"), "the trait has two concrete implementations");
+        const auto clock = std::ranges::find_if(summary.slot_bound_types, [](const auto& binding) {
+            return binding.second.contains("OsClock");
+        });
+        check(clock != summary.slot_bound_types.end() &&
+              clock->second.size() == (polymorphic ? 2U : 1U) && summary.read_slots.contains(clock->first) &&
+              summary.override_masks.at("main").contains(clock->first),
+              "per-slot types and reachable override masks follow the context bindings");
+
+        keel::codegen::LlvmBackend backend;
+        for (const int level : {0, 3}) {
+            const keel::codegen::CodegenOptions options{.opt_level = level};
+            std::string llvm_ir, error;
+            check(backend.emit_llvm_ir(module, llvm_ir, error, options), error.c_str());
+            const auto body = [&](std::string_view name) {
+                const auto start = llvm_ir.find(std::string(name) + "(");
+                if (start == std::string::npos) return std::string_view{};
+                return std::string_view(llvm_ir).substr(start, llvm_ir.find("\n}", start) - start);
+            };
+            const auto time = body("@keel_fn_read_time");
+            const auto absent = body("@keel_fn_read_absent");
+            const auto local = body("@keel_fn_read_local");
+            check(!time.empty() && !absent.empty() && !local.empty(), "context fixture functions were emitted");
+            check((time.find("vfn_ptr") != std::string_view::npos) == (level == 0 || polymorphic),
+                  "only the monomorphic release slot loses its indirect vtable call");
+            check((absent.find("@keel_ctx_get") == std::string_view::npos) == (level == 3) &&
+                  (local.find("@keel_ctx_get") == std::string_view::npos) == (level == 3),
+                  "only release folds unbound reads and directly loads lexical bindings");
+            check(time.find("@keel_ctx_get") != std::string_view::npos,
+                  "shared functions still observe caller bindings and absent context");
+
+            const auto obj = outputs.put("slots.o", "");
+            const auto exe = outputs.put("slots.exe", "");
+            const bool compiled = backend.compile_object(module, obj, error, options);
+            check(compiled, error.c_str());
+            if (!compiled) continue;
+            const bool linked = keel::codegen::LlvmBackend::link_executable(obj, exe, error);
+            check(linked, error.c_str());
+            if (!linked) continue;
+            int status = -1;
+            (void)run_and_capture("\"" + exe + "\"", status);
+            check(status == 0, "native context dispatch and nested bindings agree across tracks");
+        }
+
+        module.functions.front().from_metadata = true;
+        const auto open = keel::ir::analyze_context_devirt(module);
+        check(!open.closed_world && open.direct_call_targets.empty() && open.absent_reads.empty(),
+              "metadata boundaries preserve general context dispatch and lookups");
+    }
+}
+
 void test_llvm_optimization_levels() {
     const keel::SourceFile source("optimization.keel", R"(
 fn square(n: i64) -> i64 { return n * n }
@@ -3240,6 +3355,7 @@ int main() {
     test_minver_resolver_and_v1_v2_coexistence();
     test_sparse_registry_lockfile_and_cap_audit();
     test_context_slot_monomorphic_devirt_release_aot();
+    test_context_slot_types_and_override_folding();
     test_llvm_optimization_levels();
     test_target_abi_descriptor();
     test_kir_backend_c_abi();

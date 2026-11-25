@@ -152,8 +152,8 @@ void declare_select_abi(Type i64, Type void_type, Declare declare) {
 class LlvmLowerer {
 public:
     LlvmLowerer(const ir::IrModule& mod, llvm::LLVMContext& ctx, const llvm::TargetMachine& tm, bool release_opt)
-        : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx), release_opt_(release_opt) {
-        if (release_opt_) devirt_ = ir::analyze_context_devirt(mod_);
+        : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx) {
+        if (release_opt) devirt_ = ir::analyze_context_devirt(mod_);
         llvm_mod_ = std::make_unique<llvm::Module>(
             mod.package_name.empty() ? "keel_module" : mod.package_name, ctx_);
         llvm_mod_->setTargetTriple(tm.getTargetTriple());
@@ -209,9 +209,9 @@ private:
     std::unordered_set<llvm::Function*> mut_receiver_functions_;
     std::unordered_map<std::string, llvm::GlobalVariable*> vtable_map_;
     llvm::StructType* dyn_trait_ty_ = nullptr;
-    bool release_opt_ = false;
     ir::ContextDevirtSummary devirt_;
     ir::TirLastUses last_uses_;
+    std::vector<std::pair<uint64_t, llvm::Value*>> lexical_context_;
     std::unordered_map<std::string, std::vector<llvm::Function*>> vtable_thunks_;
 
     using LocalScope = std::unordered_map<std::string, std::pair<llvm::Value*, sema::SemTypeId>>;
@@ -2143,11 +2143,28 @@ private:
                     return res_slot ? builder_.CreateLoad(res_t, res_slot) : nullptr;
                 } else if constexpr (std::is_same_v<T, ir::IrContextGet>) {
                     auto* key = e.key ? emit_expr(*e.key) : llvm::ConstantInt::get(i64_ty(), e.context_type_id);
+                    if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                    llvm::Type* opt_t = llvm_type(expr.type);
+                    if (devirt_.absent_reads.contains(&expr)) return llvm::Constant::getNullValue(opt_t);
+                    if (devirt_.lexical_load_reads.contains(&expr) && !generator_) {
+                        if (const auto id = ir::context_slot_id(e, tp_)) {
+                            for (auto it = lexical_context_.rbegin(); it != lexical_context_.rend(); ++it) {
+                                if (it->first != *id) continue;
+                                if (tp_.is_niche_option(expr.type))
+                                    return builder_.CreateLoad(llvm_type(e.value_type), it->second);
+                                llvm::Value* some = builder_.CreateInsertValue(
+                                    llvm::Constant::getNullValue(opt_t), builder_.getTrue(), 0);
+                                if (e.value_type != tp_.void_type())
+                                    some = builder_.CreateInsertValue(some,
+                                        builder_.CreateLoad(llvm_type(e.value_type), it->second), 1);
+                                return some;
+                            }
+                        }
+                    }
                     llvm::Value* raw_ptr = builder_.CreateCall(fn_map_["keel_ctx_get"], {key});
                     llvm::Value* is_non_null = builder_.CreateICmpNE(
                         raw_ptr, llvm::ConstantPointerNull::get(ptr_ty()));
 
-                    llvm::Type* opt_t = llvm_type(expr.type);
                     auto* opt_slot = create_entry_alloca(opt_t, "ctx.get");
                     builder_.CreateStore(llvm::Constant::getNullValue(opt_t), opt_slot);
 
@@ -2202,16 +2219,12 @@ private:
                     arg_tys.push_back(av->getType());
                     call_args.push_back(av);
                 }
-                // Closed-world Release AOT Monomorphic Devirtualization (|Types(trait)| == 1):
-                // replace indirect vtable load + call ptr with a direct static call so LLVM O2 inlines it!
-                if (release_opt_) {
-                    if (auto mit = devirt_.monomorphic_targets.find(e.trait_name);
-                        mit != devirt_.monomorphic_targets.end()) {
-                        auto tit = vtable_thunks_.find(e.trait_name + "::" + mit->second);
-                        if (tit != vtable_thunks_.end() && e.method_index < tit->second.size() &&
-                            tit->second[e.method_index] != nullptr) {
-                            return builder_.CreateCall(tit->second[e.method_index], call_args);
-                        }
+                if (const auto target = devirt_.direct_call_targets.find(&expr);
+                    target != devirt_.direct_call_targets.end()) {
+                    auto thunks = vtable_thunks_.find(e.trait_name + "::" + target->second);
+                    if (thunks != vtable_thunks_.end() && e.method_index < thunks->second.size() &&
+                        thunks->second[e.method_index] != nullptr) {
+                        return builder_.CreateCall(thunks->second[e.method_index], call_args);
                     }
                 }
                 llvm::Value* vtbl_ptr = builder_.CreateExtractValue(fat, {1}, "dyn_vtable");
@@ -2223,11 +2236,13 @@ private:
                 return builder_.CreateCall(ft, fn_ptr, call_args);
             } else if constexpr (std::is_same_v<T, ir::IrWithExpr>) {
                     const auto saved_context = generator_ ? generator_->context.size() : 0;
+                    const auto saved_lexical = lexical_context_.size();
                     for (size_t i = 0; i <= e.pushes.size(); ++i) {
                         if (e.mem_push && i == e.mem_position) {
                             auto* manager = manager_handle(*e.mem_push);
                             if (builder_.GetInsertBlock()->hasTerminator()) {
                                 if (generator_) generator_->context.resize(saved_context);
+                                lexical_context_.resize(saved_lexical);
                                 return nullptr;
                             }
                             if (generator_) {
@@ -2241,14 +2256,16 @@ private:
                         const auto& item = e.pushes[i];
                         auto* value = emit_expr(*item.value);
                         if (builder_.GetInsertBlock()->hasTerminator()) {
-                                if (generator_) generator_->context.resize(saved_context);
-                                return nullptr;
+                            if (generator_) generator_->context.resize(saved_context);
+                            lexical_context_.resize(saved_lexical);
+                            return nullptr;
                             }
                         auto* slot = create_entry_alloca(value ? value->getType() : i8_ty(), "with.ctx");
                         if (value) builder_.CreateStore(value, slot);
                         builder_.CreateCall(fn_map_["keel_ctx_push"],
                                             {llvm::ConstantInt::get(i64_ty(), item.context_type_id), slot});
                         if (generator_) generator_->context.push_back({item.context_type_id, slot});
+                        else if (devirt_.closed_world) lexical_context_.emplace_back(item.context_type_id, slot);
                     }
 
                     push_scope();
@@ -2268,6 +2285,7 @@ private:
                         }
                     }
                     if (generator_) generator_->context.resize(saved_context);
+                    lexical_context_.resize(saved_lexical);
                     return tail_val;
                 }
                 return nullptr;

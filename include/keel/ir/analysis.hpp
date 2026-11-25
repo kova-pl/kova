@@ -76,7 +76,16 @@ struct ContextDevirtSummary {
     std::unordered_map<std::string, std::string> monomorphic_targets;
     bool has_local_mem_override = false;
     uint32_t dyn_call_sites = 0;
+    bool closed_world = false;
+    std::unordered_map<uint64_t, std::unordered_set<std::string>> slot_bound_types;
+    std::unordered_map<std::string, std::unordered_set<uint64_t>> override_masks;
+    std::unordered_set<uint64_t> read_slots;
+    std::unordered_set<const IrExpr*> absent_reads;
+    std::unordered_set<const IrExpr*> lexical_load_reads;
+    std::unordered_map<const IrExpr*, std::string> direct_call_targets;
 };
+
+[[nodiscard]] std::optional<uint64_t> context_slot_id(const IrContextGet& get, const sema::TypePool& types);
 
 // Universal Context / Trait Slot Devirtualization Analysis Pass (closed-world Release AOT).
 [[nodiscard]] ContextDevirtSummary analyze_context_devirt(const IrModule& mod);
