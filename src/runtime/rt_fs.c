@@ -44,8 +44,21 @@ keel_io_err_t keel_path_validate(keel_path_view_t pv) {
     return KEEL_IO_OK;
 }
 
+static keel_io_err_t fs_write_read_only(void* ctx, bool ro, keel_path_view_t p,
+                                        const uint8_t* d, size_t len) {
+    (void)ctx; (void)ro; (void)p; (void)d; (void)len;
+    return KEEL_IO_READ_ONLY;
+}
+
+static keel_io_err_t fs_remove_read_only(void* ctx, bool ro, keel_path_view_t p) {
+    (void)ctx; (void)ro; (void)p;
+    return KEEL_IO_READ_ONLY;
+}
+
 keel_fs_t keel_fs_read_only(keel_fs_t fs) {
     fs.read_only = true;
+    fs.write_atomic = fs_write_read_only;
+    fs.remove_file = fs_remove_read_only;
     return fs;
 }
 
@@ -140,18 +153,8 @@ static keel_io_err_t embedfs_read_bounded(void* ctx, keel_path_view_t path, uint
     return KEEL_IO_NOT_FOUND;
 }
 
-static keel_io_err_t embedfs_write_ro(void* ctx, bool ro, keel_path_view_t p, const uint8_t* d, size_t l) {
-    (void)ctx; (void)ro; (void)p; (void)d; (void)l;
-    return KEEL_IO_READ_ONLY;
-}
-
-static keel_io_err_t embedfs_remove_ro(void* ctx, bool ro, keel_path_view_t p) {
-    (void)ctx; (void)ro; (void)p;
-    return KEEL_IO_READ_ONLY;
-}
-
 keel_fs_t keel_embedfs_as_fs(const keel_embedfs_t* efs) {
-    return (keel_fs_t){(void*)efs, true, embedfs_read_bounded, embedfs_write_ro, embedfs_remove_ro};
+    return (keel_fs_t){(void*)efs, true, embedfs_read_bounded, fs_write_read_only, fs_remove_read_only};
 }
 
 static keel_io_err_t simfs_read_bounded(void* ctx, keel_path_view_t path, uint8_t* out_buf, size_t max_bytes, size_t* out_len) {

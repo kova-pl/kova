@@ -29,7 +29,7 @@ typedef struct keel_fs {
     keel_io_err_t (*remove_file)(void* ctx, bool read_only, keel_path_view_t path);
 } keel_fs_t;
 
-// Monotonic narrowing: returns a read-only view over any Fs backend
+/* Return a narrowed view whose mutation callbacks always reject writes. */
 keel_fs_t keel_fs_read_only(keel_fs_t fs);
 
 /* A directory capability. Keep it alive while borrowed Fs views or operations

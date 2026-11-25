@@ -441,8 +441,9 @@ void test_osfs_and_mounts() {
 
     auto readonly_disk = keel_fs_read_only(keel_fs_read_only(disk));
     require(atomic_write(readonly_disk, "nested/child/state", "unexpected") == KEEL_IO_READ_ONLY &&
-                readonly_disk.remove_file(readonly_disk.ctx, readonly_disk.read_only, file) ==
+                readonly_disk.write_atomic(readonly_disk.ctx, false, file, patch, sizeof(patch)) ==
                     KEEL_IO_READ_ONLY &&
+                readonly_disk.remove_file(readonly_disk.ctx, false, file) == KEEL_IO_READ_ONLY &&
                 bounded_read(readonly_disk, "nested/child/state") == "new",
             "read-only narrowing failed");
 
