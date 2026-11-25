@@ -1,0 +1,178 @@
+//! Loopback Order API. Run the executable to serve one concurrent client demo.
+
+import std.cache
+import std.compress
+import std.crypto
+import std.fmt
+import std.http
+import std.json
+import std.mem
+import std.obs
+import std.resilience
+import std.sync
+import std.task
+import std.text
+import std.validate
+
+struct OrderService {
+    cache: Cache,
+    limiter: TokenBucket,
+    checkout: CircuitBreaker,
+}
+
+fn demo_check(label: String, passed: bool) -> void {
+    if !passed { println("FAIL: " ++ label) }
+    assert_eq(if passed { 1 } else { 0 }, 1)
+}
+
+fn order_signature(body: String) -> String {
+    return hmac_sha256_hex("loopback-demo-key", "POST /orders\n" ++ sha256_hex(body))
+}
+
+fn parse_quantity(body: String) -> Result[i64, String] {
+    let doc = trim_ascii(body)
+    let colon = find_byte_offset(doc, ":", 0) orelse { return Err("expected a quantity field") }
+    if !starts_with(doc, "{") || !ends_with(doc, "}") || trim_ascii(byte_slice(doc, 1, colon)) != "\"quantity\"" {
+        return Err("expected a quantity field")
+    }
+    let text = trim_ascii(byte_slice(doc, colon + 1, byte_len(doc) - 1))
+    if byte_len(text) > 3 { return Err("quantity out of range") }
+    let parsed = json_parse_value(text) catch |_| { return Err("quantity must be an integer") }
+    let quantity = match parsed { JsonVal.Int(value) => value, _ => 0, }
+    try Validator.create().check_invariant("quantity", fmt_i64(quantity) == text, "must be an integer")
+        .check_range_i64("quantity", quantity, 1, 25).finish()
+    return Ok(quantity)
+}
+
+fn order_json(id: i64, quantity: i64) -> String {
+    let mut json = json_builder_new()
+    defer json.close()
+    json.field_i64("id", id)
+    json.field_i64("quantity", quantity)
+    return json.finish() ++ ""
+}
+
+fn order_error(status: i64, message: String) -> HttpResponse {
+    return HttpResponse { status: status, content_type: "text/plain; charset=utf-8", body: message }
+}
+
+impl OrderService {
+    fn create_order(self, request: HttpRequest, id: i64, now: i64) -> HttpResponse {
+        if !self.limiter.allow(now) { return order_error(429, "rate limit exceeded") }
+        // The loopback client supports query parameters and a content type.
+        if !ct_eq(request.query, "sig=" ++ order_signature(request.body)) {
+            return order_error(401, "invalid signature")
+        }
+        let quantity = parse_quantity(request.body) catch |error| { return HttpResponse.bad_request(error) }
+        if !self.checkout.allow(now) { return order_error(503, "checkout cooling down") }
+        // The demo checkout has ten units available per order.
+        if quantity > 10 {
+            self.checkout.record_failure(now)
+            return order_error(503, "checkout inventory unavailable")
+        }
+        let body = order_json(id, quantity)
+        self.cache.put("/orders/" ++ fmt_i64(id), lz_compress(body), now, 60000000000)
+        self.checkout.record_success()
+        return HttpResponse { status: 201, content_type: "application/json", body: body }
+    }
+
+    fn route(self, request: HttpRequest, orders: Counter, now: i64) -> HttpResponse {
+        if request.method == "POST" && request.path == "/orders" {
+            return self.create_order(request, orders.value() + 1, now)
+        }
+        if request.method == "GET" {
+            if request.path == "/health" { return HttpResponse.json("{\"status\":\"ok\"}") }
+            if request.path == "/metrics" {
+                return HttpResponse {
+                    status: 200, content_type: "application/openmetrics-text; version=1.0.0; charset=utf-8",
+                    body: orders.render_openmetrics(),
+                }
+            }
+            if starts_with(request.path, "/orders/") {
+                let packed = self.cache.get(request.path, now) orelse { return HttpResponse.not_found("order absent") }
+                let body = lz_decompress_bounded(packed, 128) catch |_| { return order_error(500, "invalid cached order") }
+                return HttpResponse.json(body)
+            }
+        }
+        return HttpResponse.not_found("route absent")
+    }
+}
+
+fn serve_orders(ready: Channel) -> Result[void, HttpErr] {
+    defer ready.close()
+    let server = try HttpServer.bind_loopback()
+    defer server.close()
+    let svc = OrderService { cache: Cache.create(16), limiter: TokenBucket.create(8, 4),
+        checkout: CircuitBreaker.create(2, 1000000000) }
+    defer svc.cache.destroy()
+    defer svc.limiter.destroy()
+    defer svc.checkout.destroy()
+    let logger = Logger.create(LogLevel.Info)
+    let mut orders = Counter.create("orders_created_total") catch |_| { return Err(HttpErr.Malformed) }
+    ready.send(server.port()) catch |_| { return Err(HttpErr.InvalidPort) }
+
+    let mut served = 0
+    while served < 4 {
+        let request_mem = ArenaMgr.create(65536)
+        defer request_mem.destroy()
+        with (mem: request_mem) {
+            let conn = try server.accept_request()
+            let span = Span.start("http.request", "order-demo", fmt_i64(served + 1))
+            let response = svc.route(conn.request, orders, monotonic_now_ns())
+            try conn.respond(response)
+            demo_check("request span", span.finish() >= 0)
+            if response.status == 201 {
+                orders = orders.inc() catch |_| { return Err(HttpErr.Malformed) }
+                print_str(logger.log_line(LogLevel.Info, "order created", LogFields.empty()
+                    .field("span", LogValue.Text(span.name)).field("order_id", LogValue.Int(orders.value()))))
+            }
+        }
+        served += 1
+    }
+    return Ok(void)
+}
+
+fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+    if entry == 1 {
+        let ready = Channel.from_task_arg(arg) orelse { demo_check("borrow ready channel", false); return }
+        serve_orders(ready) catch |_| { demo_check("serve Order API", false) }
+    } else if entry == 2 {
+        let health = HttpClient.get_loopback(arg, "/health") catch |_| { demo_check("GET /health", false); return }
+        demo_check("health response", health.status == 200 && health.body == "{\"status\":\"ok\"}")
+    } else if entry == 3 {
+        let body = "{\"quantity\":3}"
+        let order = HttpClient.post_loopback(arg, "/orders?sig=" ++ order_signature(body), "application/json", body)
+            catch |_| { demo_check("POST /orders", false); return }
+        demo_check("created response", order.status == 201 && order.body == "{\"id\":1,\"quantity\":3}")
+    } else {
+        demo_check("known task entry", false)
+    }
+}
+
+fn main() -> i64 {
+    let ready = Channel.create(1)
+    defer ready.destroy()
+    let server = TaskMgr.isolated(1, 1)
+    defer server.destroy()
+    server.spawn(1, ready.task_arg()) catch |_| { demo_check("spawn server", false) }
+    let port = ready.recv() catch |_| { demo_check("receive listener port", false); return 1 }
+
+    // The health and create requests can run together. The dependent reads
+    // start once the two clients have finished and the order is committed.
+    let clients = TaskMgr.isolated(2, 2)
+    defer clients.destroy()
+    clients.spawn(2, port) catch |_| { demo_check("spawn health client", false) }
+    clients.spawn(3, port) catch |_| { demo_check("spawn order client", false) }
+    demo_check("concurrent clients completed", clients.join(monotonic_now_ns() + 5000000000))
+
+    let order = HttpClient.get_loopback(port, "/orders/1") catch |_| { demo_check("GET /orders/1", false); return 1 }
+    demo_check("cached order response", order.status == 200 && order.body == "{\"id\":1,\"quantity\":3}")
+    let metrics = HttpClient.get_loopback(port, "/metrics") catch |_| { demo_check("GET /metrics", false); return 1 }
+    demo_check("OpenMetrics response", metrics.status == 200 &&
+        metrics.content_type == "application/openmetrics-text; version=1.0.0; charset=utf-8" &&
+        metrics.body == "# TYPE orders_created counter\norders_created_total 1\n# EOF\n")
+    demo_check("server completed", server.join(monotonic_now_ns() + 5000000000))
+    print_str(metrics.body)
+    println("Order API PASS")
+    return 0
+}
