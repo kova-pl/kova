@@ -5,21 +5,21 @@
 #include <io.h>
 #endif
 
+#include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 #include "keel/runtime/rt_io.h"
+#include "keel/runtime/rt_internal.h"
 #if defined(__linux__)
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <unistd.h>
-#elif defined(__APPLE__) || defined(__FreeBSD__)
+#elif !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/event.h>
-#include <unistd.h>
-#elif defined(_WIN32)
-/* Windows headers included at top of file */
-#else
 #include <unistd.h>
 #endif
 
@@ -383,4 +383,568 @@ void keel_tcp_close(int64_t fd) {
 #else
     close((int)fd);
 #endif
+}
+
+/* Driver state and all registrations are serialized by gate. Kernel events
+ * carry numeric identities, so queued events never hold pointers to waiters. */
+typedef struct reactor_watch reactor_watch_t;
+typedef struct reactor_wait reactor_wait_t;
+
+struct reactor_wait {
+    keel_carrier_waker_t waker;
+    keel_reactor_t* reactor;
+    reactor_watch_t* watch;
+    reactor_wait_t* watch_next;
+    reactor_wait_t* timer_next;
+    reactor_wait_t** timer_link;
+    reactor_wait_t* wake_next;
+    uint64_t deadline;
+    unsigned events;
+    keel_io_err_t result;
+    keel_io_err_t timer_result;
+    bool canceled;
+};
+
+struct reactor_watch {
+    reactor_watch_t* next;
+    reactor_wait_t* waiters;
+    intptr_t fd;
+    uintptr_t generation;
+    unsigned events;
+};
+
+struct keel_reactor {
+    keel_os_mutex_t gate;
+    keel_os_cond_t drained;
+    keel_os_thread_t thread;
+    bool stopping;
+    size_t users;
+    uintptr_t generation;
+    reactor_watch_t* watches;
+    reactor_wait_t* timers;
+#if defined(_WIN32)
+    SOCKET control_read;
+    SOCKET control_write;
+    WSAPOLLFD* poll_fds;
+    uintptr_t* poll_generations;
+    size_t poll_capacity;
+#else
+    int poll_fd;
+#if defined(__linux__)
+    int control_fd;
+#endif
+#endif
+};
+
+static void reactor_wake_waiters(reactor_wait_t* list) {
+    while (list) {
+        keel_carrier_waker_t waker = list->waker;
+        list = list->wake_next;
+        keel_waker_retain(waker);
+        keel_waker_wake(waker);
+        keel_waker_release(waker);
+    }
+}
+
+static void reactor_add_timer(keel_reactor_t* reactor, reactor_wait_t* wait) {
+    reactor_wait_t** link = &reactor->timers;
+    while (*link && (*link)->deadline <= wait->deadline) link = &(*link)->timer_next;
+    wait->timer_next = *link;
+    if (*link) (*link)->timer_link = &wait->timer_next;
+    wait->timer_link = link;
+    *link = wait;
+}
+
+static void reactor_complete(reactor_wait_t* wait, keel_io_err_t result, reactor_wait_t** wakes) {
+    if (wait->timer_link) {
+        *wait->timer_link = wait->timer_next;
+        if (wait->timer_next) wait->timer_next->timer_link = wait->timer_link;
+        wait->timer_link = NULL;
+    }
+    if (wait->watch) {
+        reactor_wait_t** link = &wait->watch->waiters;
+        while (*link != wait) link = &(*link)->watch_next;
+        *link = wait->watch_next;
+        wait->watch = NULL;
+    }
+    wait->result = result;
+    wait->wake_next = *wakes;
+    *wakes = wait;
+}
+
+#if defined(_WIN32) || defined(__linux__)
+static int reactor_timeout_ms(uint64_t ns) {
+    if (ns == UINT64_MAX) return -1;
+    uint64_t ms = ns / 1000000 + (ns % 1000000 != 0);
+    return ms > INT_MAX ? INT_MAX : (int)ms;
+}
+#endif
+
+#if defined(_WIN32)
+static bool reactor_control_pair(SOCKET* receiver, SOCKET* sender) {
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int size = sizeof(addr);
+    u_long nonblocking = 1;
+    *receiver = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    *sender = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    return *receiver != INVALID_SOCKET && *sender != INVALID_SOCKET &&
+           bind(*receiver, (struct sockaddr*)&addr, size) == 0 &&
+           getsockname(*receiver, (struct sockaddr*)&addr, &size) == 0 &&
+           connect(*sender, (struct sockaddr*)&addr, size) == 0 &&
+           getsockname(*sender, (struct sockaddr*)&addr, &size) == 0 &&
+           connect(*receiver, (struct sockaddr*)&addr, size) == 0 &&
+           ioctlsocket(*receiver, FIONBIO, &nonblocking) == 0 &&
+           ioctlsocket(*sender, FIONBIO, &nonblocking) == 0;
+}
+
+static bool reactor_backend_init(keel_reactor_t* reactor) {
+    WSADATA data;
+    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
+    if (reactor_control_pair(&reactor->control_read, &reactor->control_write)) return true;
+    if (reactor->control_read != INVALID_SOCKET) closesocket(reactor->control_read);
+    if (reactor->control_write != INVALID_SOCKET) closesocket(reactor->control_write);
+    WSACleanup();
+    return false;
+}
+
+static void reactor_backend_destroy(keel_reactor_t* reactor) {
+    closesocket(reactor->control_read);
+    closesocket(reactor->control_write);
+    free(reactor->poll_fds);
+    free(reactor->poll_generations);
+    WSACleanup();
+}
+
+static void reactor_signal(keel_reactor_t* reactor) {
+    send(reactor->control_write, "w", 1, 0);
+}
+
+static keel_io_err_t reactor_watch_update(keel_reactor_t* reactor, reactor_watch_t* watch,
+                                          unsigned events) {
+    (void)reactor;
+    if (events && !watch->events) {
+        int type;
+        int size = sizeof(type);
+        if (getsockopt((SOCKET)watch->fd, SOL_SOCKET, SO_TYPE, (char*)&type, &size) != 0)
+            return KEEL_IO_CLOSED;
+    }
+    return KEEL_IO_OK;
+}
+
+#elif defined(__linux__)
+static bool reactor_backend_init(keel_reactor_t* reactor) {
+    reactor->poll_fd = epoll_create1(EPOLL_CLOEXEC);
+    if (reactor->poll_fd < 0) return false;
+    reactor->control_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    struct epoll_event control = {.events = EPOLLIN, .data.u64 = 0};
+    if (reactor->control_fd >= 0 &&
+        epoll_ctl(reactor->poll_fd, EPOLL_CTL_ADD, reactor->control_fd, &control) == 0)
+        return true;
+    if (reactor->control_fd >= 0) close(reactor->control_fd);
+    close(reactor->poll_fd);
+    return false;
+}
+
+static void reactor_backend_destroy(keel_reactor_t* reactor) {
+    close(reactor->control_fd);
+    close(reactor->poll_fd);
+}
+
+static void reactor_signal(keel_reactor_t* reactor) {
+    uint64_t one = 1;
+    while (write(reactor->control_fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+}
+
+static keel_io_err_t reactor_watch_update(keel_reactor_t* reactor, reactor_watch_t* watch,
+                                          unsigned events) {
+    const int op = !events ? EPOLL_CTL_DEL : (watch->events ? EPOLL_CTL_MOD : EPOLL_CTL_ADD);
+    struct epoll_event ev = {.data.u64 = watch->generation};
+    if (events & KEEL_REACTOR_READ) ev.events |= EPOLLIN | EPOLLRDHUP;
+    if (events & KEEL_REACTOR_WRITE) ev.events |= EPOLLOUT;
+    int rc;
+    do {
+        rc = epoll_ctl(reactor->poll_fd, op, (int)watch->fd, &ev);
+    } while (rc < 0 && errno == EINTR);
+    if (rc == 0 || !events) return KEEL_IO_OK;
+    return errno == EBADF || errno == ENOENT ? KEEL_IO_CLOSED : KEEL_IO_OTHER;
+}
+
+#else
+static int reactor_kqueue_change(keel_reactor_t* reactor, struct kevent* ev) {
+    int rc;
+    do {
+        rc = kevent(reactor->poll_fd, ev, 1, NULL, 0, NULL);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+static bool reactor_backend_init(keel_reactor_t* reactor) {
+    reactor->poll_fd = kqueue();
+    if (reactor->poll_fd < 0) return false;
+    struct kevent control;
+    EV_SET(&control, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (fcntl(reactor->poll_fd, F_SETFD, FD_CLOEXEC) == 0 &&
+        reactor_kqueue_change(reactor, &control) == 0) return true;
+    close(reactor->poll_fd);
+    return false;
+}
+
+static void reactor_backend_destroy(keel_reactor_t* reactor) {
+    close(reactor->poll_fd);
+}
+
+static void reactor_signal(keel_reactor_t* reactor) {
+    struct kevent control;
+    EV_SET(&control, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+    reactor_kqueue_change(reactor, &control);
+}
+
+static keel_io_err_t reactor_watch_update(keel_reactor_t* reactor, reactor_watch_t* watch,
+                                          unsigned events) {
+    for (unsigned bit = KEEL_REACTOR_READ; bit <= KEEL_REACTOR_WRITE; bit <<= 1) {
+        if (!((watch->events ^ events) & bit)) continue;
+        const short filter = bit == KEEL_REACTOR_READ ? EVFILT_READ : EVFILT_WRITE;
+        struct kevent ev;
+        EV_SET(&ev, (uintptr_t)watch->fd, filter, events & bit ? EV_ADD : EV_DELETE,
+               0, 0, (void*)watch->generation);
+        if (reactor_kqueue_change(reactor, &ev) < 0 && (events & bit))
+            return errno == EBADF || errno == ENOENT ? KEEL_IO_CLOSED : KEEL_IO_OTHER;
+        watch->events ^= bit;  /* Record partial changes for cleanup on error. */
+    }
+    return KEEL_IO_OK;
+}
+#endif
+
+static void reactor_drop_watch(keel_reactor_t* reactor, reactor_watch_t* watch) {
+    reactor_watch_update(reactor, watch, 0);
+    reactor_watch_t** link = &reactor->watches;
+    while (*link != watch) link = &(*link)->next;
+    *link = watch->next;
+    free(watch);
+}
+
+static void reactor_fail_watch(keel_reactor_t* reactor, reactor_watch_t* watch,
+                               keel_io_err_t result, reactor_wait_t** wakes) {
+    while (watch->waiters) reactor_complete(watch->waiters, result, wakes);
+    reactor_drop_watch(reactor, watch);
+}
+
+static void reactor_refresh_watch(keel_reactor_t* reactor, reactor_watch_t* watch,
+                                  reactor_wait_t** wakes) {
+    unsigned events = 0;
+    for (reactor_wait_t* wait = watch->waiters; wait; wait = wait->watch_next)
+        events |= wait->events;
+    if (!events) {
+        reactor_drop_watch(reactor, watch);
+    } else if (events != watch->events) {
+        keel_io_err_t result = reactor_watch_update(reactor, watch, events);
+        if (result == KEEL_IO_OK) watch->events = events;
+        else reactor_fail_watch(reactor, watch, result, wakes);
+    }
+}
+
+static void reactor_ready(keel_reactor_t* reactor, uintptr_t generation, unsigned events,
+                          keel_io_err_t result, reactor_wait_t** wakes) {
+    reactor_watch_t* watch = reactor->watches;
+    while (watch && watch->generation != generation) watch = watch->next;
+    if (!watch) return;
+    for (reactor_wait_t* wait = watch->waiters; wait;) {
+        reactor_wait_t* next = wait->watch_next;
+        if (wait->events & events) reactor_complete(wait, result, wakes);
+        wait = next;
+    }
+    reactor_refresh_watch(reactor, watch, wakes);
+}
+
+static void reactor_expire(keel_reactor_t* reactor, uint64_t now, reactor_wait_t** wakes) {
+    while (reactor->timers && reactor->timers->deadline <= now) {
+        reactor_wait_t* wait = reactor->timers;
+        reactor_watch_t* watch = wait->watch;
+        reactor_complete(wait, wait->timer_result, wakes);
+        if (watch) reactor_refresh_watch(reactor, watch, wakes);
+    }
+}
+
+/* Called with gate held and returns with it held. Expire deadlines before
+ * processing the returned readiness batch. */
+static bool reactor_poll(keel_reactor_t* reactor, uint64_t ns, reactor_wait_t** wakes) {
+#if defined(_WIN32)
+    size_t count = 1;
+    for (reactor_watch_t* watch = reactor->watches; watch; watch = watch->next) ++count;
+    if (count > reactor->poll_capacity) {
+        if (count > ULONG_MAX || count > SIZE_MAX / sizeof(WSAPOLLFD) ||
+            count > SIZE_MAX / sizeof(uintptr_t)) return false;
+        WSAPOLLFD* fds = realloc(reactor->poll_fds, count * sizeof(*fds));
+        if (!fds) return false;
+        reactor->poll_fds = fds;
+        uintptr_t* ids = realloc(reactor->poll_generations, count * sizeof(*ids));
+        if (!ids) return false;
+        reactor->poll_generations = ids;
+        reactor->poll_capacity = count;
+    }
+    WSAPOLLFD* fds = reactor->poll_fds;
+    fds[0] = (WSAPOLLFD){reactor->control_read, POLLIN, 0};
+    size_t i = 1;
+    for (reactor_watch_t* watch = reactor->watches; watch; watch = watch->next, ++i) {
+        short events = 0;
+        if (watch->events & KEEL_REACTOR_READ) events |= POLLRDNORM;
+        if (watch->events & KEEL_REACTOR_WRITE) events |= POLLWRNORM;
+        fds[i] = (WSAPOLLFD){(SOCKET)watch->fd, events, 0};
+        reactor->poll_generations[i] = watch->generation;
+    }
+    keel_os_mutex_unlock(&reactor->gate);
+    int ready = WSAPoll(fds, (ULONG)count, reactor_timeout_ms(ns));
+    int error = ready < 0 ? WSAGetLastError() : 0;
+    keel_os_mutex_lock(&reactor->gate);
+    if (reactor->stopping) return false;
+    if (ready < 0) return error == WSAEINTR;
+    reactor_expire(reactor, keel_monotonic_now_ns(), wakes);
+    if (fds[0].revents & POLLIN) {
+        char bytes[64];
+        while (recv(reactor->control_read, bytes, sizeof(bytes), 0) > 0) {}
+    }
+    for (i = 1; ready > 0 && i < count; ++i) {
+        short revents = fds[i].revents;
+        if (!revents) continue;
+        --ready;
+        unsigned events = 0;
+        if (revents & (POLLRDNORM | POLLERR | POLLHUP | POLLNVAL)) events |= KEEL_REACTOR_READ;
+        if (revents & (POLLWRNORM | POLLERR | POLLHUP | POLLNVAL)) events |= KEEL_REACTOR_WRITE;
+        reactor_ready(reactor, reactor->poll_generations[i], events,
+                      revents & POLLNVAL ? KEEL_IO_CLOSED : KEEL_IO_OK, wakes);
+    }
+#elif defined(__linux__)
+    struct epoll_event events[64];
+    keel_os_mutex_unlock(&reactor->gate);
+    int ready = epoll_wait(reactor->poll_fd, events, 64, reactor_timeout_ms(ns));
+    int error = errno;
+    keel_os_mutex_lock(&reactor->gate);
+    if (reactor->stopping) return false;
+    if (ready < 0) return error == EINTR;
+    reactor_expire(reactor, keel_monotonic_now_ns(), wakes);
+    for (int i = 0; i < ready; ++i) {
+        uintptr_t generation = (uintptr_t)events[i].data.u64;
+        if (!generation) {
+            uint64_t counter;
+            while (read(reactor->control_fd, &counter, sizeof(counter)) < 0 && errno == EINTR) {}
+            continue;
+        }
+        uint32_t flags = events[i].events;
+        unsigned mask = 0;
+        if (flags & (EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) mask |= KEEL_REACTOR_READ;
+        if (flags & (EPOLLOUT | EPOLLERR | EPOLLHUP)) mask |= KEEL_REACTOR_WRITE;
+        reactor_ready(reactor, generation, mask, KEEL_IO_OK, wakes);
+    }
+#else
+    struct kevent events[64];
+    /* Cap a single kernel wait so the conversion also fits narrow time_t. */
+    if (ns != UINT64_MAX && ns > UINT64_C(86400000000000)) ns = UINT64_C(86400000000000);
+    const struct timespec timeout = {
+        (time_t)(ns / UINT64_C(1000000000)), (long)(ns % UINT64_C(1000000000))
+    };
+    keel_os_mutex_unlock(&reactor->gate);
+    int ready = kevent(reactor->poll_fd, NULL, 0, events, 64, ns == UINT64_MAX ? NULL : &timeout);
+    int error = errno;
+    keel_os_mutex_lock(&reactor->gate);
+    if (reactor->stopping) return false;
+    if (ready < 0) return error == EINTR;
+    reactor_expire(reactor, keel_monotonic_now_ns(), wakes);
+    for (int i = 0; i < ready; ++i) {
+        if (events[i].filter == EVFILT_USER) continue;
+        unsigned mask = events[i].filter == EVFILT_READ ? KEEL_REACTOR_READ : KEEL_REACTOR_WRITE;
+        reactor_ready(reactor, (uintptr_t)events[i].udata, mask,
+                      events[i].flags & EV_ERROR ? KEEL_IO_OTHER : KEEL_IO_OK, wakes);
+    }
+#endif
+    return true;
+}
+
+static void reactor_driver(void* arg) {
+    keel_reactor_t* reactor = arg;
+    keel_os_mutex_lock(&reactor->gate);
+    while (!reactor->stopping) {
+        reactor_wait_t* wakes = NULL;
+        uint64_t now = keel_monotonic_now_ns();
+        reactor_expire(reactor, now, &wakes);
+        if (!wakes) {
+            uint64_t interval = reactor->timers ? reactor->timers->deadline - now : UINT64_MAX;
+            if (!reactor_poll(reactor, interval, &wakes)) reactor->stopping = true;
+        }
+        keel_os_mutex_unlock(&reactor->gate);
+        reactor_wake_waiters(wakes);
+        keel_os_mutex_lock(&reactor->gate);
+    }
+    reactor_wait_t* wakes = NULL;
+    while (reactor->watches) reactor_fail_watch(reactor, reactor->watches, KEEL_IO_CLOSED, &wakes);
+    while (reactor->timers) reactor_complete(reactor->timers, KEEL_IO_CLOSED, &wakes);
+    keel_os_mutex_unlock(&reactor->gate);
+    reactor_wake_waiters(wakes);
+}
+
+keel_reactor_t* keel_reactor_create(void) {
+    keel_reactor_t* reactor = calloc(1, sizeof(*reactor));
+    if (!reactor) return NULL;
+    if (!keel_os_mutex_init(&reactor->gate)) goto free_reactor;
+    if (!keel_os_cond_init(&reactor->drained)) goto destroy_gate;
+    if (!reactor_backend_init(reactor)) goto destroy_cond;
+    if (keel_os_thread_start(&reactor->thread, reactor_driver, reactor)) return reactor;
+    reactor_backend_destroy(reactor);
+destroy_cond:
+    keel_os_cond_destroy(&reactor->drained);
+destroy_gate:
+    keel_os_mutex_destroy(&reactor->gate);
+free_reactor:
+    free(reactor);
+    return NULL;
+}
+
+void keel_reactor_destroy(keel_reactor_t* reactor) {
+    if (!reactor) return;
+    keel_os_mutex_lock(&reactor->gate);
+    reactor->stopping = true;
+    reactor_signal(reactor);
+    keel_os_mutex_unlock(&reactor->gate);
+    keel_os_thread_join(reactor->thread);
+    keel_os_mutex_lock(&reactor->gate);
+    while (reactor->users) keel_os_cond_wait(&reactor->drained, &reactor->gate, 0);
+    keel_os_mutex_unlock(&reactor->gate);
+    reactor_backend_destroy(reactor);
+    keel_os_cond_destroy(&reactor->drained);
+    keel_os_mutex_destroy(&reactor->gate);
+    free(reactor);
+}
+
+static reactor_watch_t* reactor_find_fd(keel_reactor_t* reactor, intptr_t fd) {
+    reactor_watch_t* watch = reactor->watches;
+    while (watch && watch->fd != fd) watch = watch->next;
+    return watch;
+}
+
+static reactor_watch_t* reactor_add_watch(keel_reactor_t* reactor, intptr_t fd) {
+    if (reactor->generation == UINTPTR_MAX) return NULL;
+    reactor_watch_t* watch = calloc(1, sizeof(*watch));
+    if (!watch) return NULL;
+    watch->fd = fd;
+    watch->generation = ++reactor->generation;
+    watch->next = reactor->watches;
+    reactor->watches = watch;
+    return watch;
+}
+
+static void reactor_cancel_wait(void* arg) {
+    reactor_wait_t* wait = arg;
+    keel_reactor_t* reactor = wait->reactor;
+    reactor_wait_t* wakes = NULL;
+    keel_os_mutex_lock(&reactor->gate);
+    wait->canceled = true;
+    if (wait->watch || wait->timer_link) {
+        reactor_watch_t* watch = wait->watch;
+        reactor_complete(wait, KEEL_IO_CANCELED, &wakes);
+        if (watch) reactor_refresh_watch(reactor, watch, &wakes);
+        reactor_signal(reactor);
+    }
+    keel_os_mutex_unlock(&reactor->gate);
+    reactor_wake_waiters(wakes);
+}
+
+static keel_io_err_t reactor_wait(keel_reactor_t* reactor, intptr_t fd, unsigned events,
+                                  keel_cancel_state_t* cancel, uint64_t deadline) {
+    if (!reactor) return KEEL_IO_OTHER;
+    keel_io_err_t timer_result = events ? KEEL_IO_WOULD_BLOCK : KEEL_IO_OK;
+    if (cancel && cancel->deadline_ns > 0 &&
+        (!deadline || (uint64_t)cancel->deadline_ns < deadline)) {
+        deadline = (uint64_t)cancel->deadline_ns;
+        timer_result = KEEL_IO_WOULD_BLOCK;
+    }
+    reactor_wait_t wait = {
+        .reactor = reactor, .deadline = deadline, .events = events, .timer_result = timer_result
+    };
+    wait.waker = keel_coro_arm_waker();
+    if (!wait.waker.target) return KEEL_IO_OTHER;
+
+    reactor_wait_t* wakes = NULL;
+    keel_os_mutex_lock(&reactor->gate);
+    if (reactor->stopping) {
+        keel_os_mutex_unlock(&reactor->gate);
+        keel_coro_disarm_waker(wait.waker);
+        keel_waker_release(wait.waker);
+        return KEEL_IO_CLOSED;
+    }
+    ++reactor->users;
+    keel_os_mutex_unlock(&reactor->gate);
+    keel_cancel_subscription_t* subscription = keel_cancel_subscribe(cancel, reactor_cancel_wait, &wait);
+
+    keel_os_mutex_lock(&reactor->gate);
+    if (wait.canceled) {
+        reactor_complete(&wait, KEEL_IO_CANCELED, &wakes);
+    } else if (reactor->stopping) {
+        reactor_complete(&wait, KEEL_IO_CLOSED, &wakes);
+    } else if (deadline && deadline <= keel_monotonic_now_ns()) {
+        reactor_complete(&wait, timer_result, &wakes);
+    } else if (events) {
+        reactor_watch_t* watch = reactor_find_fd(reactor, fd);
+        if (!watch) watch = reactor_add_watch(reactor, fd);
+        if (watch) {
+            wait.watch = watch;
+            wait.watch_next = watch->waiters;
+            watch->waiters = &wait;
+            if (deadline) reactor_add_timer(reactor, &wait);
+            reactor_refresh_watch(reactor, watch, &wakes);
+        } else {
+            reactor_complete(&wait, KEEL_IO_OTHER, &wakes);
+        }
+    } else {
+        reactor_add_timer(reactor, &wait);
+    }
+    reactor_signal(reactor);
+    keel_os_mutex_unlock(&reactor->gate);
+    reactor_wake_waiters(wakes);
+
+    keel_coro_park_with_waker(wait.waker, 0);
+    keel_coro_disarm_waker(wait.waker);
+    keel_waker_release(wait.waker);
+    keel_cancel_unsubscribe(subscription);
+    keel_os_mutex_lock(&reactor->gate);
+    if (--reactor->users == 0) keel_os_cond_signal(&reactor->drained);
+    keel_os_mutex_unlock(&reactor->gate);
+    return wait.result;
+}
+
+keel_io_err_t keel_reactor_wait_fd(keel_reactor_t* reactor, intptr_t fd, unsigned events,
+                                  keel_cancel_state_t* cancel, uint64_t deadline_ns) {
+    if (!events || events & ~(KEEL_REACTOR_READ | KEEL_REACTOR_WRITE)) return KEEL_IO_OTHER;
+    if (fd < 0) return KEEL_IO_CLOSED;
+#if !defined(_WIN32)
+    if (fd > INT_MAX) return KEEL_IO_CLOSED;
+#endif
+    return reactor_wait(reactor, fd, events, cancel, deadline_ns);
+}
+
+keel_io_err_t keel_reactor_sleep_ns(keel_reactor_t* reactor, uint64_t ns,
+                                   keel_cancel_state_t* cancel) {
+    uint64_t now = keel_monotonic_now_ns();
+    uint64_t deadline = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
+    return reactor_wait(reactor, -1, 0, cancel, deadline ? deadline : 1);
+}
+
+keel_io_err_t keel_reactor_close_fd(keel_reactor_t* reactor, intptr_t fd) {
+    if (!reactor || fd < 0) return KEEL_IO_OTHER;
+#if !defined(_WIN32)
+    if (fd > INT_MAX) return KEEL_IO_OTHER;
+#endif
+    reactor_wait_t* wakes = NULL;
+    keel_os_mutex_lock(&reactor->gate);
+    reactor_watch_t* watch = reactor_find_fd(reactor, fd);
+    if (watch) reactor_fail_watch(reactor, watch, KEEL_IO_CLOSED, &wakes);
+#if defined(_WIN32)
+    int rc = closesocket((SOCKET)fd);
+#else
+    int rc = close((int)fd);
+#endif
+    reactor_signal(reactor);
+    keel_os_mutex_unlock(&reactor->gate);
+    reactor_wake_waiters(wakes);
+    return rc == 0 ? KEEL_IO_OK : KEEL_IO_OTHER;
 }

@@ -55,6 +55,24 @@ int keel_io_engine_poll(keel_io_engine_t* eng, void** ready_tags, int max_events
 // Shielded close: succeeds even when caller's CancelState is already canceled
 keel_io_err_t keel_io_engine_close_shielded(keel_io_engine_t* eng, int* fd_slot);
 
+typedef struct keel_reactor keel_reactor_t;
+enum { KEEL_REACTOR_READ = 1, KEEL_REACTOR_WRITE = 2 };
+
+keel_reactor_t* keel_reactor_create(void);
+/* Closes admission, wakes existing waits with CLOSED, and joins the driver.
+ * The owner must exclude new API calls while destroying the reactor. */
+void keel_reactor_destroy(keel_reactor_t* reactor);
+/* Absolute monotonic deadline, or zero for no deadline. Readiness is advisory
+ * and includes peer EOF. On Windows fd is a Winsock SOCKET. */
+keel_io_err_t keel_reactor_wait_fd(keel_reactor_t* reactor, intptr_t fd, unsigned events,
+                                  keel_cancel_state_t* cancel, uint64_t deadline_ns);
+keel_io_err_t keel_reactor_sleep_ns(keel_reactor_t* reactor, uint64_t ns,
+                                   keel_cancel_state_t* cancel);
+/* Retire all watches before releasing the descriptor number to the OS. Use
+ * this instead of a raw close on a watched fd, and serialize ownership of the
+ * fd against new waits and replacement (including dup2). */
+keel_io_err_t keel_reactor_close_fd(keel_reactor_t* reactor, intptr_t fd);
+
 // Stream Reader / Writer vtable + bounded read + write_all with TransferErr
 typedef struct keel_reader {
     void* ctx;
