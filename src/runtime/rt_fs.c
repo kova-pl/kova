@@ -281,4 +281,3 @@ void keel_fs_mem_free(int64_t handle) {
     keel_memfs_destroy(mfs);
     free(mfs);
 }
-
