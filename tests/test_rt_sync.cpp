@@ -563,6 +563,133 @@ static void test_singleflight_and_once_map() {
     keel_ws_sched_destroy(ws);
 }
 
+struct ScopeTest {
+    keel_ws_sched_t* ws = nullptr;
+    keel_local_sched_t* local = nullptr;
+    keel_mpmc_chan_t* channel = nullptr;
+    keel_cancel_state_t root;
+    keel_completion_t parent_parked;
+    keel_completion_t leaf_parked;
+    keel_completion_t leaf_canceled;
+    keel_completion_t allow_exit;
+    std::atomic<bool> leaf_exited{false};
+    std::atomic<bool> joined{false};
+};
+
+static keel_vscope_t* make_scope(ScopeTest& test, keel_cancel_state_t* parent, int64_t deadline) {
+    return test.local ? keel_vscope_create_local(test.local, parent, deadline)
+                      : keel_vscope_create_ws(test.ws, parent, deadline);
+}
+
+static int nested_scope_leaf(keel_cancel_state_t* cancel, void* arg, int64_t*) {
+    auto& test = *static_cast<ScopeTest*>(arg);
+    check(cancel == keel_cancel_current() && cancel->deadline_ns == test.root.deadline_ns,
+          "scope carrier carries the child token and inherited deadline");
+    keel_carrier_set_switch_observer(announce_park, &test.leaf_parked);
+    int64_t out = -1;
+    auto status = keel_mpmc_chan_recv_wait(test.channel, &out, cancel, 0);
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+    check(status == KEEL_SYNC_WAIT_CANCELED && out == -1, "fail-fast cancels nested parked receive");
+    keel_completion_signal(&test.leaf_canceled);
+    check(keel_completion_wait(&test.allow_exit, nullptr, after(5 * second)) == KEEL_WAIT_OK,
+          "scope waits for canceled child's cleanup");
+    test.leaf_exited = true;
+    return -1;
+}
+
+static int nested_scope(keel_cancel_state_t* cancel, void* arg, int64_t*) {
+    auto& test = *static_cast<ScopeTest*>(arg);
+    check(cancel == keel_cancel_current(), "scope callback gets its bound token");
+    auto* nested = make_scope(test, nullptr, 0);
+    check(nested && keel_vscope_spawn(nested, nested_scope_leaf, &test) == KEEL_SPAWN_OK,
+          "nested scope inherits cancellation from the running task");
+    check(keel_vscope_join(nested) == -1, "nested join drains after parent cancellation");
+    keel_vscope_destroy(nested);
+    return -1;
+}
+
+static int fail_scope_child(keel_cancel_state_t*, void* arg, int64_t*) {
+    auto& test = *static_cast<ScopeTest*>(arg);
+    check(keel_completion_wait(&test.leaf_parked, nullptr, after(5 * second)) == KEEL_WAIT_OK,
+          "sibling reaches channel park before failure");
+    check(keel_completion_wait(&test.parent_parked, nullptr, after(5 * second)) == KEEL_WAIT_OK,
+          "parent reaches scope join park before failure");
+    return 503;
+}
+
+static void join_scope_children(void* arg) {
+    auto& test = *static_cast<ScopeTest*>(arg);
+    auto* scope = make_scope(test, &test.root, 0);
+    check(scope, "create task scope");
+    check(keel_vscope_spawn(scope, nested_scope, &test) == KEEL_SPAWN_OK, "spawn nested scope");
+    check(keel_vscope_spawn(scope, fail_scope_child, &test) == KEEL_SPAWN_OK, "spawn failing child");
+    keel_carrier_set_switch_observer(announce_park, &test.parent_parked);
+    check(keel_vscope_join(scope) == 503, "parent joins whole scope and returns first child error");
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+    check(test.leaf_exited, "parent sees child cleanup before join returns");
+    check(!keel_cancel_is_canceled(&test.root), "fail-fast keeps parent token active");
+    check(keel_vscope_spawn(scope, fail_scope_child, &test) == KEEL_SPAWN_SHUTTING_DOWN,
+          "joined scope rejects new children");
+    keel_vscope_destroy(scope);
+    test.joined = true;
+}
+
+static void test_structured_scopes() {
+    for (bool pinned : {true, false}) {
+        ScopeTest test;
+        if (pinned) test.local = keel_local_sched_create(0);
+        else test.ws = keel_ws_sched_create(4, 0);
+        check(test.local || test.ws, "create scope scheduler");
+        test.channel = keel_mpmc_chan_create(1);
+        check(test.channel, "create parked child channel");
+        keel_cancel_init(&test.root, nullptr, after(30 * second));
+        keel_completion_init(&test.parent_parked);
+        keel_completion_init(&test.leaf_parked);
+        keel_completion_init(&test.leaf_canceled);
+        keel_completion_init(&test.allow_exit);
+
+        auto spawned = pinned ? keel_local_sched_spawn(test.local, join_scope_children, &test)
+                              : keel_ws_sched_spawn(test.ws, join_scope_children, &test);
+        check(spawned == KEEL_SPAWN_OK, "spawn the joining parent");
+        std::thread release([&] {
+            check(keel_completion_wait(&test.leaf_canceled, nullptr, after(5 * second)) == KEEL_WAIT_OK,
+                  "fail-fast wakes a parked nested child before its 30-second deadline");
+            check(!test.joined, "parent is still joining during canceled child cleanup");
+            keel_completion_signal(&test.allow_exit);
+        });
+        bool idle = pinned ? keel_local_sched_wait_idle(test.local, after(10 * second))
+                           : keel_ws_sched_wait_idle(test.ws, after(10 * second));
+        check(idle && test.joined, "parent and all scoped children terminate");
+        release.join();
+        auto stats = pinned ? keel_local_sched_stats(test.local) : keel_ws_sched_stats(test.ws);
+        check(stats.spawned_total == 4 && stats.completed_total == 4 && stats.active_tasks == 0,
+              "each scoped task exits exactly once");
+        keel_local_sched_destroy(test.local);
+        keel_ws_sched_destroy(test.ws);
+        keel_mpmc_chan_destroy(test.channel);
+    }
+}
+
+static int increment_scope_child(keel_cancel_state_t*, void* arg, int64_t*) {
+    ++*static_cast<std::atomic<int>*>(arg);
+    return 0;
+}
+
+static void test_scope_exit_races() {
+    auto* ws = keel_ws_sched_create(4, 0);
+    check(ws, "create scope exit race scheduler");
+    std::atomic<int> finished{0};
+    for (int round = 0; round < 250; ++round) {
+        auto* scope = keel_vscope_create_ws(ws, nullptr, 0);
+        check(scope && keel_vscope_spawn(scope, increment_scope_child, &finished) == KEEL_SPAWN_OK,
+              "spawn a short-lived scope child");
+        check(keel_vscope_join(scope) == 0 && finished == round + 1, "last child and join registration race");
+        keel_vscope_destroy(scope);
+    }
+    check(keel_ws_sched_wait_idle(ws, after(5 * second)), "short-lived scope children drain");
+    keel_ws_sched_destroy(ws);
+}
+
 int main() {
     test_cancel_subscriptions();
     test_mpmc_cross_carrier();
@@ -573,5 +700,7 @@ int main() {
     test_comutex_contention();
     test_once_retry();
     test_singleflight_and_once_map();
+    test_structured_scopes();
+    test_scope_exit_races();
     return 0;
 }

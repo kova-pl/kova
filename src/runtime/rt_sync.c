@@ -1243,6 +1243,172 @@ int keel_task_scope_race(keel_task_scope_group_t* grp, size_t* winner_idx, int64
     return won ? 0 : (grp->first_error ? grp->first_error : -1);
 }
 
+typedef struct {
+    sync_source_t drain;
+    keel_ws_sched_t* ws;
+    keel_local_sched_t* local;
+    keel_cancel_state_t cancel;
+    size_t active;
+    bool closing;
+    bool canceled_child;
+    int first_error;
+} task_group_t;
+
+struct keel_vscope {
+    task_group_t group;
+};
+
+typedef struct {
+    task_group_t* group;
+    keel_scoped_task_fn fn;
+    void* arg;
+} group_child_t;
+
+static bool task_group_init(task_group_t* group, keel_ws_sched_t* ws, keel_local_sched_t* local,
+                            keel_cancel_state_t* parent, int64_t deadline_ns) {
+    if ((!ws && !local) || !source_init(&group->drain)) return false;
+    group->ws = ws;
+    group->local = local;
+    keel_cancel_init(&group->cancel, parent, deadline_ns);
+    return true;
+}
+
+keel_cancel_state_t* keel_cancel_current(void) {
+    return keel_current_frame()->cancel_state;
+}
+
+static void task_group_release(task_group_t* group) {
+    sync_source_t* source = &group->drain;
+    keel_os_mutex_lock(&source->gate);
+    --group->active;
+    if (!group->active && group->closing) sync_pump_unlock(source, group, false);
+    else keel_os_mutex_unlock(&source->gate);
+}
+
+static void group_child_exited(void* arg, keel_switch_stage_t stage) {
+    if (stage != KEEL_SWITCH_AFTER_RETURN) abort();
+    group_child_t* child = arg;
+    task_group_t* group = child->group;
+    free(child);
+    task_group_release(group);
+}
+
+static void group_child_run(void* arg) {
+    group_child_t* child = arg;
+    task_group_t* group = child->group;
+    keel_context_frame_t* frame = keel_current_frame();
+    frame->cancel_state = &group->cancel;
+    frame->deadline_ns = group->cancel.deadline_ns > 0 ? (uint64_t)group->cancel.deadline_ns : 0;
+
+    int64_t result = 0;
+    int status = child->fn(&group->cancel, child->arg, &result);
+    if (status) {
+        keel_os_mutex_lock(&group->drain.gate);
+        bool fail_fast = status > 0 && !group->first_error;
+        if (fail_fast) {
+            group->first_error = status;
+            group->closing = true;
+        }
+        if (status < 0) group->canceled_child = true;
+        keel_os_mutex_unlock(&group->drain.gate);
+        if (fail_fast) keel_cancel_trigger(&group->cancel);
+    }
+    frame->cancel_state = NULL;
+    frame->deadline_ns = 0;
+
+    /* Install only at the terminal return. The scheduler invokes this
+     * once, on its own stack, after this child has left its stack. */
+    keel_carrier_set_switch_observer(group_child_exited, child);
+}
+
+static keel_spawn_err_t task_group_spawn(task_group_t* group, keel_scoped_task_fn fn, void* arg) {
+    keel_os_mutex_lock(&group->drain.gate);
+    if (group->closing || keel_cancel_is_canceled(&group->cancel)) {
+        keel_os_mutex_unlock(&group->drain.gate);
+        return KEEL_SPAWN_SHUTTING_DOWN;
+    }
+    ++group->active;
+    keel_os_mutex_unlock(&group->drain.gate);
+
+    keel_spawn_err_t status = KEEL_SPAWN_OVERLOADED;
+    group_child_t* child = fn ? malloc(sizeof(*child)) : NULL;
+    if (child) {
+        *child = (group_child_t){.group = group, .fn = fn, .arg = arg};
+        status = group->ws ? keel_ws_sched_spawn(group->ws, group_child_run, child)
+                           : keel_local_sched_spawn(group->local, group_child_run, child);
+        if (status == KEEL_SPAWN_OK) return status;
+        free(child);
+    }
+    task_group_release(group);
+    return status;
+}
+
+static bool task_group_drained(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
+    (void)outcome;
+    const task_group_t* group = waiter->owner;
+    return !group->active;
+}
+
+static void task_group_close(task_group_t* group) {
+    keel_os_mutex_lock(&group->drain.gate);
+    group->closing = true;
+    keel_os_mutex_unlock(&group->drain.gate);
+}
+
+static void task_group_wait(task_group_t* group) {
+    if (sync_wait(&group->drain, group, task_group_drained, NULL, false, NULL, 0) != KEEL_WAIT_OK) {
+        abort();
+    }
+}
+
+static keel_vscope_t* vscope_create(keel_ws_sched_t* ws, keel_local_sched_t* local,
+                                   keel_cancel_state_t* parent, int64_t deadline_ns) {
+    keel_vscope_t* scope = calloc(1, sizeof(*scope));
+    if (!scope) return NULL;
+    if (!parent) parent = keel_cancel_current();
+    if (task_group_init(&scope->group, ws, local, parent, deadline_ns)) return scope;
+    free(scope);
+    return NULL;
+}
+
+keel_vscope_t* keel_vscope_create_ws(keel_ws_sched_t* sched, keel_cancel_state_t* parent,
+                                    int64_t deadline_ns) {
+    return vscope_create(sched, NULL, parent, deadline_ns);
+}
+
+keel_vscope_t* keel_vscope_create_local(keel_local_sched_t* sched, keel_cancel_state_t* parent,
+                                       int64_t deadline_ns) {
+    return vscope_create(NULL, sched, parent, deadline_ns);
+}
+
+keel_spawn_err_t keel_vscope_spawn(keel_vscope_t* scope, keel_scoped_task_fn fn, void* arg) {
+    if (!scope) return KEEL_SPAWN_SHUTTING_DOWN;
+    return task_group_spawn(&scope->group, fn, arg);
+}
+
+void keel_vscope_cancel(keel_vscope_t* scope) {
+    keel_cancel_trigger(&scope->group.cancel);
+}
+
+int keel_vscope_join(keel_vscope_t* scope) {
+    task_group_t* group = &scope->group;
+    task_group_close(group);
+    task_group_wait(group);
+    if (group->first_error) return group->first_error;
+    if (group->canceled_child || keel_cancel_is_canceled(&group->cancel)) return -1;
+    return 0;
+}
+
+void keel_vscope_destroy(keel_vscope_t* scope) {
+    if (!scope) return;
+    task_group_t* group = &scope->group;
+    task_group_close(group);
+    keel_cancel_trigger(&group->cancel);
+    task_group_wait(group);
+    keel_os_mutex_destroy(&group->drain.gate);
+    free(scope);
+}
+
 void keel_supervisor_init(keel_supervisor_t* sup, size_t max_detached) {
     memset(sup, 0, sizeof(*sup));
     sup->max_detached = max_detached;

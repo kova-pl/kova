@@ -80,6 +80,24 @@ int keel_task_scope_join_all(keel_task_scope_group_t* grp);
 // task.race: runs branches; first winner cancels all siblings and returns winner index
 int keel_task_scope_race(keel_task_scope_group_t* grp, size_t* winner_idx, int64_t* winner_val);
 
+typedef struct keel_vscope keel_vscope_t;
+/* The scheduler and parent token outlive the scope. A NULL parent inherits
+ * the current task's token. The local scheduler must be running while
+ * joining active children. A task on that same scheduler can join. */
+keel_vscope_t* keel_vscope_create_ws(keel_ws_sched_t* sched, keel_cancel_state_t* parent,
+                                    int64_t deadline_ns);
+keel_vscope_t* keel_vscope_create_local(keel_local_sched_t* sched, keel_cancel_state_t* parent,
+                                       int64_t deadline_ns);
+keel_spawn_err_t keel_vscope_spawn(keel_vscope_t* scope, keel_scoped_task_fn fn, void* arg);
+keel_cancel_state_t* keel_cancel_current(void);
+void keel_vscope_cancel(keel_vscope_t* scope);
+/* Join closes admission and waits for all admitted children. Returns the
+ * first positive child error, -1 on cancellation, or 0. Join and destroy
+ * belong to the scope owner and cannot be called from an owned child. */
+int keel_vscope_join(keel_vscope_t* scope);
+/* Cancels and joins any remaining children. Serialize with other callers. */
+void keel_vscope_destroy(keel_vscope_t* scope);
+
 // Supervisor: detached background task pool with backpressure & graceful shutdown
 typedef struct {
     keel_task_mgr_t mgr;
