@@ -31,15 +31,15 @@ fn parse_primary(st: i64) -> String {
     }
     if at_kw(st, "unsafe") {
         advance(st)
-        let _lb: bool = consume_kind(st, 123)
+        let _lb: bool = expect_kind(st, 123, "`{` after `unsafe`")
         let inner: String = parse_expr(st)
-        let _rb: bool = consume_kind(st, 125)
+        let _rb: bool = expect_kind(st, 125, "`}`")
         return inner
     }
     if k == 40 {
         advance(st)
         let inner: String = parse_expr(st)
-        let _rp: bool = consume_kind(st, 41)
+        let _rp: bool = expect_kind(st, 41, "`)`")
         return inner
     }
     if k == 1 {
@@ -53,9 +53,11 @@ fn parse_primary(st: i64) -> String {
             while peek_kind(st) != 41 && peek_kind(st) != 0 {
                 buf_push_str(b, " ")
                 buf_push_str(b, parse_expr(st))
-                let _cm: bool = consume_kind(st, 44)
+                if !consume_kind(st, 44) {
+                    break
+                }
             }
-            let _rp: bool = consume_kind(st, 41)
+            let _rp: bool = expect_kind(st, 41, "`)`")
             buf_push_str(b, ")")
             set_last_ty(st, lookup_fn_ret(st, name))
             return buf_as_str(b)
@@ -63,6 +65,7 @@ fn parse_primary(st: i64) -> String {
         set_last_ty(st, lookup_var_ty(st, name))
         return "(var " ++ name ++ ")"
     }
+    report_error_at(st, cur_pos(st), "E0101", "expected an expression")
     advance(st)
     set_last_ty(st, 0)
     return "(int 0)"
@@ -197,15 +200,15 @@ fn parse_stmt(st: i64) {
         advance(st)
         let _mut: bool = consume_kw(st, "mut")
         let vname: String = peek_text(st)
-        advance(st)
+        let _name: bool = expect_kind(st, 1, "a variable name")
         let mut has_ann: bool = false
         let mut vty: i64 = 0
         if consume_kind(st, 58) {
             has_ann = true
             vty = ty_from_name(peek_text(st))
-            advance(st)
+            let _type: bool = expect_kind(st, 1, "a type name")
         }
-        let _eq: bool = consume_kind(st, 61)
+        let _eq: bool = expect_kind(st, 61, "`=` in a variable declaration")
         let init_e: String = parse_expr(st)
         if !has_ann {
             vty = get_last_ty(st)
@@ -263,15 +266,17 @@ fn parse_stmt(st: i64) {
 }
 
 fn parse_block(st: i64) {
-    let _lb: bool = consume_kind(st, 123)
+    if !expect_kind(st, 123, "`{` to open a block") {
+        return
+    }
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         parse_stmt(st)
     }
-    let _rb: bool = consume_kind(st, 125)
+    let _rb: bool = expect_kind(st, 125, "`}`")
 }
 
 fn skip_balanced_braces(st: i64) {
-    if !consume_kind(st, 123) {
+    if !expect_kind(st, 123, "`{` to open a function body") {
         return
     }
     let mut depth: i64 = 1
@@ -284,6 +289,9 @@ fn skip_balanced_braces(st: i64) {
         }
         advance(st)
     }
+    if depth != 0 {
+        report_error_at(st, cur_pos(st), "E0101", "expected `}` to close the function body")
+    }
 }
 
 // ── Top-level Two-Pass Compilation (Pass 1: Signatures + EXT; Pass 2: FNs) ────
@@ -291,54 +299,60 @@ fn skip_balanced_braces(st: i64) {
 fn collect_signatures(st: i64, start: i64) {
     set_pos(st, start)
     while peek_kind(st) != 0 {
-        if at_kw(st, "pub") {
-            advance(st)
+        if consume_kind(st, 59) || consume_kw(st, "pub") {
         } else if at_kw(st, "extern") {
             advance(st)
-            if peek_kind(st) == 3 {
-                advance(st)
+            if !str_eq(peek_text(st), "c") {
+                report_error_at(st, cur_pos(st), "E0101", "expected the C ABI after `extern`")
+                return
             }
-            let _fn: bool = consume_kw(st, "fn")
+            let _abi: bool = expect_kind(st, 3, "a quoted ABI")
+            if !consume_kw(st, "fn") {
+                report_error_at(st, cur_pos(st), "E0101", "expected `fn` after the ABI")
+                return
+            }
             let name: String = peek_text(st)
-            advance(st)
-            let _lp: bool = consume_kind(st, 40)
+            let _name: bool = expect_kind(st, 1, "a function name")
+            let _lp: bool = expect_kind(st, 40, "`(` before parameters")
             let pbuf: i64 = buf_new()
             while peek_kind(st) != 41 && peek_kind(st) != 0 {
-                // param: type
-                advance(st)
-                let _col: bool = consume_kind(st, 58)
+                let _param: bool = expect_kind(st, 1, "a parameter name")
+                let _col: bool = expect_kind(st, 58, "`:` after the parameter name")
                 let pty: i64 = ty_from_name(peek_text(st))
-                advance(st)
+                let _pty: bool = expect_kind(st, 1, "a parameter type")
                 buf_push_str(pbuf, " ")
                 buf_push_str(pbuf, ty_to_kir(pty))
-                let _cm: bool = consume_kind(st, 44)
+                if !consume_kind(st, 44) {
+                    break
+                }
             }
-            let _rp: bool = consume_kind(st, 41)
+            let _rp: bool = expect_kind(st, 41, "`)`")
             let mut rty: i64 = 3
             if consume_kind(st, 10) {
                 rty = ty_from_name(peek_text(st))
-                advance(st)
+                let _rty: bool = expect_kind(st, 1, "a return type")
             }
             reg_fn(st, name, rty)
             emit_line(st, "EXT " ++ name ++ " " ++ ty_to_kir(rty) ++ buf_as_str(pbuf))
         } else if at_kw(st, "fn") {
             advance(st)
             let name: String = peek_text(st)
-            advance(st)
-            let _lp: bool = consume_kind(st, 40)
+            let _name: bool = expect_kind(st, 1, "a function name")
+            let _lp: bool = expect_kind(st, 40, "`(` before parameters")
             while peek_kind(st) != 41 && peek_kind(st) != 0 {
                 advance(st)
             }
-            let _rp: bool = consume_kind(st, 41)
+            let _rp: bool = expect_kind(st, 41, "`)`")
             let mut rty: i64 = 3
             if consume_kind(st, 10) {
                 rty = ty_from_name(peek_text(st))
-                advance(st)
+                let _rty: bool = expect_kind(st, 1, "a return type")
             }
             reg_fn(st, name, rty)
             skip_balanced_braces(st)
         } else {
-            advance(st)
+            report_error_at(st, cur_pos(st), "E0101", "expected a top-level function declaration")
+            return
         }
     }
 }
@@ -346,8 +360,7 @@ fn collect_signatures(st: i64, start: i64) {
 fn emit_functions(st: i64, start: i64) {
     set_pos(st, start)
     while peek_kind(st) != 0 {
-        if at_kw(st, "pub") {
-            advance(st)
+        if consume_kind(st, 59) || consume_kw(st, "pub") {
         } else if at_kw(st, "extern") {
             advance(st)
             if peek_kind(st) == 3 {
@@ -355,39 +368,41 @@ fn emit_functions(st: i64, start: i64) {
             }
             let _fn: bool = consume_kw(st, "fn")
             advance(st)
-            let _lp: bool = consume_kind(st, 40)
+            let _lp: bool = expect_kind(st, 40, "`(` before parameters")
             while peek_kind(st) != 41 && peek_kind(st) != 0 {
                 advance(st)
             }
-            let _rp: bool = consume_kind(st, 41)
+            let _rp: bool = expect_kind(st, 41, "`)`")
             if consume_kind(st, 10) {
                 advance(st)
             }
         } else if at_kw(st, "fn") {
             advance(st)
             let name: String = peek_text(st)
-            advance(st)
+            let _name: bool = expect_kind(st, 1, "a function name")
             reset_vars(st)
-            let _lp: bool = consume_kind(st, 40)
+            let _lp: bool = expect_kind(st, 40, "`(` before parameters")
             let pbuf: i64 = buf_new()
             while peek_kind(st) != 41 && peek_kind(st) != 0 {
                 let pname: String = peek_text(st)
-                advance(st)
-                let _col: bool = consume_kind(st, 58)
+                let _param: bool = expect_kind(st, 1, "a parameter name")
+                let _col: bool = expect_kind(st, 58, "`:` after the parameter name")
                 let pty: i64 = ty_from_name(peek_text(st))
-                advance(st)
+                let _pty: bool = expect_kind(st, 1, "a parameter type")
                 reg_var(st, pname, pty)
                 buf_push_str(pbuf, " ")
                 buf_push_str(pbuf, pname)
                 buf_push_str(pbuf, ":")
                 buf_push_str(pbuf, ty_to_kir(pty))
-                let _cm: bool = consume_kind(st, 44)
+                if !consume_kind(st, 44) {
+                    break
+                }
             }
-            let _rp: bool = consume_kind(st, 41)
+            let _rp: bool = expect_kind(st, 41, "`)`")
             let mut rty: i64 = 3
             if consume_kind(st, 10) {
                 rty = ty_from_name(peek_text(st))
-                advance(st)
+                let _rty: bool = expect_kind(st, 1, "a return type")
             }
             emit_line(st, "FN " ++ name ++ " " ++ ty_to_kir(rty) ++ buf_as_str(pbuf))
             parse_block(st)

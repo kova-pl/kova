@@ -72,49 +72,61 @@ fn load_module(st: i64, loader: i64, root: String, file: String) -> bool {
     let _mark: i64 = ivec_push(loaded, 0)
 
     let start: i64 = ivec_len(ivec_get(st, 0))
-    lex_source(st, unsafe { keel_read_file(file) })
+    lex_source(st, unsafe { keel_read_file(file) }, path_relative(root, file))
+    if error_count(st) != 0 {
+        return false
+    }
     set_pos(st, start)
     skip_semis(st)
     if consume_kw(st, "package") {
-        if peek_kind(st) == 1 {
-            advance(st)
-            while consume_kind(st, 46) && peek_kind(st) == 1 {
-                advance(st)
+        if !expect_kind(st, 1, "a package name") {
+            return false
+        }
+        while consume_kind(st, 46) {
+            if !expect_kind(st, 1, "an identifier in the package path") {
+                return false
             }
         }
         skip_semis(st)
     }
 
     let dir: String = path_dirname(file)
-    while consume_kw(st, "import") {
-        if peek_kind(st) != 1 {
-            unsafe { keel_eprintln(file ++ ": expected a module name after import") }
+    while at_kw(st, "import") {
+        let import_pos: i64 = cur_pos(st)
+        advance(st)
+        let first: String = peek_text(st)
+        if !expect_kind(st, 1, "a module name after import") {
             return false
         }
-        let first: String = peek_text(st)
         let mut name: String = first
         let mut relative: String = first
         let mut leaf: String = first
-        advance(st)
         while consume_kind(st, 46) {
             if consume_kind(st, 123) {
-                while peek_kind(st) != 125 && peek_kind(st) != 0 {
-                    advance(st)
+                while peek_kind(st) != 125 {
+                    if !expect_kind(st, 1, "an imported item") {
+                        return false
+                    }
+                    if !consume_kind(st, 44) {
+                        break
+                    }
                 }
-                let _items: bool = consume_kind(st, 125)
+                if !expect_kind(st, 125, "`}` after imported items") {
+                    return false
+                }
                 break
             }
-            if peek_kind(st) != 1 {
-                unsafe { keel_eprintln(file ++ ": expected an identifier in import " ++ name) }
+            leaf = peek_text(st)
+            if !expect_kind(st, 1, "an identifier in the import path") {
                 return false
             }
-            leaf = peek_text(st)
             name = name ++ "." ++ leaf
             relative = relative ++ "/" ++ leaf
-            advance(st)
         }
-        if consume_kw(st, "as") && peek_kind(st) == 1 {
-            advance(st)
+        if consume_kw(st, "as") {
+            if !expect_kind(st, 1, "an import alias") {
+                return false
+            }
         }
         skip_semis(st)
         let next: i64 = cur_pos(st)
@@ -127,7 +139,7 @@ fn load_module(st: i64, loader: i64, root: String, file: String) -> bool {
         }
         if str_eq(resolved, "") {
             if !has_virtual_import(name) {
-                unsafe { keel_eprintln(file ++ ": cannot resolve imported module `" ++ name ++ "`") }
+                report_error_at(st, import_pos, "E0151", "cannot resolve imported module `" ++ name ++ "`")
                 return false
             }
         } else {
@@ -138,7 +150,7 @@ fn load_module(st: i64, loader: i64, root: String, file: String) -> bool {
                 }
                 set_pos(st, next)
             } else if ivec_get(loaded, previous) == 0 {
-                unsafe { keel_eprintln(file ++ ": cyclic import detected for module `" ++ name ++ "` (" ++ resolved ++ ")") }
+                report_error_at(st, import_pos, "E0150", "cyclic import detected for module `" ++ name ++ "` (" ++ path_relative(root, resolved) ++ ")")
                 return false
             }
         }
@@ -152,7 +164,7 @@ fn load_module(st: i64, loader: i64, root: String, file: String) -> bool {
 fn load_program(st: i64, entry: String, starts: i64) -> bool {
     let file: String = canonical_file(entry)
     if str_eq(file, "") {
-        unsafe { keel_eprintln("cannot open source file `" ++ entry ++ "`") }
+        report_error(st, "E0151", entry, 1, 1, "cannot open source file")
         return false
     }
 
