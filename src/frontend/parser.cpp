@@ -503,6 +503,9 @@ DeclId Parser::parse_trait(bool is_pub, std::vector<Annotation> annos, uint32_t 
         diag_.error("E0111", cur().span(), "expected trait name");
     }
     t.type_params = parse_type_params();
+    if (match(TokenKind::Colon)) {
+        do { t.supertraits.push_back(parse_type()); } while (match(TokenKind::Plus));
+    }
 
     if (expect(TokenKind::LBrace, "`{`")) {
         skip_semis();
@@ -685,6 +688,7 @@ TypeId Parser::parse_return_type() {
         case TokenKind::LBracket:
         case TokenKind::LParen:
         case TokenKind::KwDyn:
+        case TokenKind::KwOwn:
         case TokenKind::KwRef:
         case TokenKind::KwFn:
         case TokenKind::At:
@@ -724,9 +728,11 @@ TypeId Parser::parse_primary_type() {
         TypeId inner = parse_primary_type();
         return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, RefType{inner}});
     }
+    const bool owning_dyn = at(TokenKind::KwOwn) && peek().kind == TokenKind::KwDyn;
+    if (owning_dyn) advance();
     if (match(TokenKind::KwDyn)) {
         TypeId inner = parse_primary_type();
-        return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, DynType{inner}});
+        return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, DynType{inner, owning_dyn}});
     }
     auto annotations = parse_annotations();
     if (match(TokenKind::KwFn)) {
@@ -765,6 +771,15 @@ std::vector<TypeId> Parser::parse_type_arg_list() {
     std::vector<TypeId> args;
     if (!match(TokenKind::LBracket)) return args;
     while (!at_end() && !at(TokenKind::RBracket)) {
+        if (at(TokenKind::Ident) && peek().kind == TokenKind::Eq) {
+            const auto key = advance();
+            advance();
+            const auto value = parse_type();
+            args.push_back(ctx_.add_type({{key.offset, cur().offset - key.offset},
+                AssociatedArgumentType{std::string(text_of(key)), value}}));
+            if (!match(TokenKind::Comma)) break;
+            continue;
+        }
         DiagEngine diagnostics;
         Parser trial(src_, tokens_, ctx_, diagnostics);
         trial.pos_ = pos_;
@@ -1631,7 +1646,9 @@ std::string fmt_type(const AstContext& ctx, TypeId id) {
             } else if constexpr (std::is_same_v<T, YieldType>) {
                 return "yield " + fmt_type(ctx, v.element);
             } else if constexpr (std::is_same_v<T, DynType>) {
-                return "dyn " + fmt_type(ctx, v.trait_type);
+                return std::string(v.is_own ? "own dyn " : "dyn ") + fmt_type(ctx, v.trait_type);
+            } else if constexpr (std::is_same_v<T, AssociatedArgumentType>) {
+                return v.name + " = " + fmt_type(ctx, v.value);
             } else if constexpr (std::is_same_v<T, FnType>) {
                 std::string s;
                 if (v.effects & Pure) s += "@pure ";

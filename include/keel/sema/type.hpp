@@ -96,6 +96,8 @@ struct ResultTypeSem {
 struct DynTraitSem {
     std::string trait_name;
     bool is_own = false;
+    std::vector<SemTypeId> arguments{};
+    std::vector<std::pair<std::string, SemTypeId>> associated{};
 };
 
 struct FnTypeSem {
@@ -313,6 +315,10 @@ public:
         return is_option(id) && is_heap_ref(std::get<OptionTypeSem>(types_[id].kind).inner);
     }
 
+    [[nodiscard]] bool is_niche_option(SemTypeId id) const noexcept {
+        return is_option(id) && (is_ref_option(id) || is_dyn_trait(std::get<OptionTypeSem>(types_[id].kind).inner));
+    }
+
     SemTypeId make_option(SemTypeId inner) {
         for (SemTypeId i = 0; i < types_.size(); ++i) {
             if (auto* o = std::get_if<OptionTypeSem>(&types_[i].kind)) {
@@ -366,13 +372,16 @@ public:
     [[nodiscard]] bool is_dyn_trait(SemTypeId id) const noexcept {
         return id < types_.size() && std::holds_alternative<DynTraitSem>(types_[id].kind);
     }
-    [[nodiscard]] SemTypeId make_dyn_trait(std::string trait_name, bool is_own = false) {
+    [[nodiscard]] SemTypeId make_dyn_trait(std::string trait_name, bool is_own = false,
+        std::vector<SemTypeId> arguments = {}, std::vector<std::pair<std::string, SemTypeId>> associated = {}) {
+        std::ranges::sort(associated, {}, &std::pair<std::string, SemTypeId>::first);
         for (SemTypeId i = 0; i < types_.size(); ++i) {
             if (auto* d = std::get_if<DynTraitSem>(&types_[i].kind)) {
-                if (d->trait_name == trait_name && d->is_own == is_own) return i;
+                if (d->trait_name == trait_name && d->is_own == is_own &&
+                    d->arguments == arguments && d->associated == associated) return i;
             }
         }
-        return add(SemType{DynTraitSem{std::move(trait_name), is_own}});
+        return add(SemType{DynTraitSem{std::move(trait_name), is_own, std::move(arguments), std::move(associated)}});
     }
     [[nodiscard]] bool is_option(SemTypeId id) const noexcept {
         return id < types_.size() && std::holds_alternative<OptionTypeSem>(types_[id].kind);
@@ -497,11 +506,8 @@ public:
         }
         if (auto* da = std::get_if<DynTraitSem>(&types_[expected].kind)) {
             if (auto* db = std::get_if<DynTraitSem>(&types_[actual].kind)) {
-                return da->trait_name == db->trait_name;
-            }
-            // Concrete struct or HeapRef[struct] coercion to dyn Trait is verified in Checker
-            if (std::holds_alternative<StructTypeSem>(types_[actual].kind) || is_heap_ref(actual)) {
-                return true;
+                return da->trait_name == db->trait_name && (!da->is_own || db->is_own) &&
+                       da->arguments == db->arguments && da->associated == db->associated;
             }
         }
         if (const auto* destination = key(expected)) {
@@ -515,6 +521,14 @@ public:
             }
         }
         return false;
+    }
+
+    [[nodiscard]] std::string dyn_dispatch_key(SemTypeId id) const {
+        const auto& type = std::get<DynTraitSem>(types_[id].kind);
+        auto key = type.trait_name;
+        for (const auto argument : type.arguments) key += "__arg_" + mangle(argument);
+        for (const auto& [name, binding] : type.associated) key += "__" + name + "_" + mangle(binding);
+        return key;
     }
 
     [[nodiscard]] std::string mangle(SemTypeId id) const {
@@ -580,7 +594,7 @@ public:
                     s += mangle(v.err);
                     return s;
                 } else if constexpr (std::is_same_v<T, DynTraitSem>) {
-                    return "Dyn_" + v.trait_name;
+                    return std::string(v.is_own ? "OwnDyn_" : "Dyn_") + dyn_dispatch_key(id);
                 } else if constexpr (std::is_same_v<T, TypeVariableSem>) {
                     return "TypeVar" + std::to_string(id);
                 } else {
@@ -651,7 +665,18 @@ public:
                 } else if constexpr (std::is_same_v<T, ResultTypeSem>) {
                     return "Result[" + to_string(v.ok) + ", " + to_string(v.err) + "]";
                 } else if constexpr (std::is_same_v<T, DynTraitSem>) {
-                    return (v.is_own ? "own dyn " : "dyn ") + v.trait_name;
+                    std::string spelling = (v.is_own ? "own dyn " : "dyn ") + v.trait_name;
+                    if (v.arguments.empty() && v.associated.empty()) return spelling;
+                    std::string separator = "[";
+                    for (const auto argument : v.arguments) {
+                        spelling += separator + to_string(argument);
+                        separator = ", ";
+                    }
+                    for (const auto& [name, binding] : v.associated) {
+                        spelling += separator + name + " = " + to_string(binding);
+                        separator = ", ";
+                    }
+                    return spelling + "]";
                 } else if constexpr (std::is_same_v<T, TypeVariableSem>) {
                     return "$" + std::to_string(v.ordinal);
                 } else if constexpr (std::is_same_v<T, FnTypeSem>) {

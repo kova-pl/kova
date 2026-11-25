@@ -64,8 +64,10 @@ struct SliceType {
 };
 struct FixedArrayType { ExprId length{}; TypeId element{}; };
 struct ConstArgumentType { ExprId value{}; };
+struct AssociatedArgumentType { std::string name; TypeId value{}; };
 struct DynType {
     TypeId trait_type{};
+    bool is_own = false;
 };
 struct YieldType { TypeId element{}; };
 struct RefType {
@@ -101,7 +103,7 @@ struct ErrorType {};
 
 struct TypeNode {
     Span span{};
-    std::variant<NamedType, SliceType, FixedArrayType, ConstArgumentType, DynType, RefType, YieldType, FnType, UnionType, VoidType, ErrorType> kind;
+    std::variant<NamedType, SliceType, FixedArrayType, ConstArgumentType, AssociatedArgumentType, DynType, RefType, YieldType, FnType, UnionType, VoidType, ErrorType> kind;
 };
 
 // ---------------- Match Patterns ----------------
@@ -380,6 +382,7 @@ struct TraitDecl {
     std::vector<TypeParam> type_params;
     std::vector<DeclId> methods;
     std::vector<AssociatedType> associated_types;
+    std::vector<TypeId> supertraits{};
 };
 
 struct ImplDecl {

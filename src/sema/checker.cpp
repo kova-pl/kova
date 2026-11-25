@@ -127,6 +127,10 @@ bool Checker::value_compatible(SemTypeId expected, SemTypeId actual, Span span) 
                     res_.types.to_string(expected) + "`");
         return true;
     }
+    if (res_.types.is_dyn_trait(expected) && !res_.types.is_dyn_trait(actual) &&
+        !res_.types.is_error(actual) && !res_.types.is_unknown(actual)) {
+        return check_dynamic_coercion(expected, actual, span);
+    }
     return res_.types.compatible(expected, actual);
 }
 
@@ -531,6 +535,7 @@ void Checker::check_generator_frames() {
 }
 
 #include "const_generics.inc"
+#include "dynamic_traits.inc"
 
 SemTypeId Checker::resolve_type(TypeId id) {
     if (!id.valid()) return res_.types.void_type();
@@ -540,6 +545,9 @@ SemTypeId Checker::resolve_type(TypeId id) {
             using T = std::decay_t<decltype(v)>;
             if constexpr (std::is_same_v<T, VoidType>) {
                 return res_.types.void_type();
+            } else if constexpr (std::is_same_v<T, AssociatedArgumentType>) {
+                diag_.error("E0883", node.span, "associated bindings require a dyn trait type");
+                return res_.types.error_type();
             } else if constexpr (std::is_same_v<T, ConstArgumentType>) {
                 diag_.error("E0872", node.span, "expected a type argument, found a const operand");
                 return res_.types.error_type();
@@ -604,10 +612,7 @@ SemTypeId Checker::resolve_type(TypeId id) {
             } else if constexpr (std::is_same_v<T, RefType>) {
                 return res_.types.make_heap_ref(resolve_type(v.inner));
             } else if constexpr (std::is_same_v<T, DynType>) {
-                const auto trait = resolve_trait(v.trait_type);
-                if (!trait.empty()) return res_.types.make_dyn_trait(trait, false);
-                diag_.error("E0201", node.span, "unknown trait in `dyn` type");
-                return res_.types.error_type();
+                return resolve_dynamic_type(v, node.span);
             } else if constexpr (std::is_same_v<T, UnionType>) {
                 std::vector<SemTypeId> members;
                 for (auto m : v.members) members.push_back(resolve_type(m));
@@ -875,6 +880,7 @@ void Checker::collect_impl(const ImplDecl& declaration, Span span, SemTypeId spe
             return existing.trait == implementation.trait && impl_heads_overlap(existing.receiver, nominal);
         };
         if (!specialized && (std::ranges::any_of(res_.impl_heads, conflicts) || std::ranges::any_of(external_impls_, conflicts))) {
+            ambiguous_impls_.push_back({implementation.trait, nominal, current_pkg_});
             diag_.error("E0721", span, "overlapping implementation of `" + implementation.trait + "` for `" + nominal + "`");
             active_type_subst_ = saved_subst;
             return;
@@ -885,6 +891,17 @@ void Checker::collect_impl(const ImplDecl& declaration, Span span, SemTypeId spe
             diag_.error("E0724", span, "generic impl parameters must be determined by the receiver");
         }
         const auto* contract = trait->second.declaration;
+        const auto& head = std::get<NamedType>(ast_.types.get(declaration.trait_type.index).kind);
+        if (contract && head.type_args.size() != contract->type_params.size()) {
+            diag_.error("E0724", span, "trait implementation has the wrong number of trait arguments");
+        } else if (contract) {
+            implementation.trait_arguments = resolve_generic_arguments(contract->type_params, head.type_args);
+            for (size_t i = 0; i < implementation.trait_arguments.size(); ++i) {
+                const auto& param = contract->type_params[i].name;
+                active_type_subst_[param] = implementation.trait_arguments[i];
+                implementation.type_subst[param] = implementation.trait_arguments[i];
+            }
+        }
         for (const auto& assoc : declaration.associated_types) {
             const auto binding = resolve_type(assoc.value);
             if (!contract || std::ranges::none_of(contract->associated_types, [&](const auto& required) {
@@ -920,6 +937,9 @@ void Checker::collect_impl(const ImplDecl& declaration, Span span, SemTypeId spe
             diag_.error("E0724", node.span, "duplicate method `" + method->name + "`");
             continue;
         }
+        if (!implementation.trait.empty() && !method->params.empty() &&
+            method->params.front().name == "self" && method->params.front().is_mut)
+            res_.trait_mut_receivers.insert(mangled);
         if (implementation.trait.empty()) impl_methods_[type_name][method->name] = method;
         else if (!symbolic) trait_method_targets_[nominal + "." + method->name].push_back(mangled);
 
@@ -958,7 +978,10 @@ void Checker::collect_impl(const ImplDecl& declaration, Span span, SemTypeId spe
         active_type_subst_ = method_base;
     }
     if (symbolic) generic_trait_impls_.push_back(std::move(implementation));
-    else if (specialized) validate_impl(implementation);
+    else if (specialized) {
+        validate_impl(implementation);
+        specialized_trait_impls_.push_back(std::move(implementation));
+    }
     else if (!implementation.trait.empty()) concrete_impls_.push_back(std::move(implementation));
     active_type_subst_ = saved_subst;
 }
@@ -1021,7 +1044,8 @@ void Checker::collect_dynamic_traits() {
     current_pkg_ = saved_pkg;
 }
 
-void Checker::validate_impl(const ConcreteImpl& impl) {
+void Checker::validate_impl(ConcreteImpl& impl) {
+    const auto errors = diag_.error_count();
     const auto& source = trait_sources_.at(impl.trait);
     const auto* trait = source.declaration;
     if (!trait) return;
@@ -1089,17 +1113,7 @@ void Checker::validate_impl(const ConcreteImpl& impl) {
         active_type_subst_ = associated_subst;
     }
 
-    if (!impl.symbolic && std::holds_alternative<StructTypeSem>(res_.types.get(impl.receiver).kind)) {
-        VtableInfo vtable{impl.trait, res_.types.mangle(impl.receiver), {}};
-        for (const auto& method : res_.traits[impl.trait]) {
-            if (auto target = impl.method_targets.find(method.name); target != impl.method_targets.end()) {
-                vtable.method_fns.push_back(target->second);
-            }
-        }
-        if (!vtable.method_fns.empty() && vtable.method_fns.size() == res_.traits[impl.trait].size()) {
-            res_.vtables.push_back(std::move(vtable));
-        }
-    }
+    impl.compliant = diag_.error_count() == errors;
     active_type_subst_ = saved_subst;
     current_pkg_ = saved_pkg;
 }
@@ -1222,8 +1236,8 @@ void Checker::collect_decls(const FileAst& file) {
         if (const auto* impl = std::get_if<ImplDecl>(&d.kind)) collect_impl(*impl, d.span);
     }
     collect_dynamic_traits();
-    for (const auto& impl : concrete_impls_) validate_impl(impl);
-    for (const auto& impl : generic_trait_impls_) validate_impl(impl);
+    for (auto& impl : concrete_impls_) validate_impl(impl);
+    for (auto& impl : generic_trait_impls_) validate_impl(impl);
     coherence_ready_ = true;
     auto instantiated = res_.mono_structs;
     instantiated.insert(instantiated.end(), res_.mono_enums.begin(), res_.mono_enums.end());
@@ -1952,7 +1966,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     }
                     SemTypeId inner = std::get<OptionTypeSem>(res_.types.get(lt).kind).inner;
                     SemTypeId rt = check_expr(e.rhs, inner);
-                    if (rt != res_.types.void_type() && !res_.types.compatible(inner, rt)) {
+                    if (rt != res_.types.void_type() && !value_compatible(inner, rt, node.span)) {
                         diag_.error("E0202", node.span,
                                     "`orelse` fallback type `" + res_.types.to_string(rt) +
                                         "` does not match `" + res_.types.to_string(inner) + "`");
@@ -1997,8 +2011,10 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         return lt;
                 }
             } else if constexpr (std::is_same_v<T, CastExpr>) {
-                (void)check_expr(e.expr);
-                return resolve_type(e.target);
+                const auto actual = check_expr(e.expr);
+                const auto target = resolve_type(e.target);
+                if (res_.types.is_dyn_trait(target)) (void)value_compatible(target, actual, node.span);
+                return target;
             } else if constexpr (std::is_same_v<T, CallExpr>) {
                 const auto& callee_node = ast_.exprs.get(e.callee.index);
                 if (const auto* inferred = std::get_if<InferredVariantExpr>(&callee_node.kind)) {
@@ -2066,22 +2082,26 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     }
                     // 2.5 Dynamic dispatch on `dyn Trait` receiver
                     if (base_t < res_.types.size()) {
-                        if (auto* dt = std::get_if<DynTraitSem>(&res_.types.get(base_t).kind)) {
-                            if (auto tit = res_.traits.find(dt->trait_name); tit != res_.traits.end()) {
-                                for (uint32_t mi = 0; mi < tit->second.size(); ++mi) {
-                                    const auto& sig = tit->second[mi];
-                                    if (sig.name == fe->field) {
-                                        const auto trait_name = dt->trait_name;
-                                        const auto signature = sig;
-                                        check_call_effects(signature.effects, signature.name, node.span);
-                                        check_call_args(e, signature.param_types, 0, signature.name, node.span);
-                                        res_.dyn_calls[id.index] = DynCallInfo{trait_name, mi, signature.param_types, signature.ret_type};
-                                        return signature.ret_type;
+                        if (res_.types.is_dyn_trait(base_t)) {
+                            const auto methods = res_.dynamic_methods.find(base_t);
+                            if (methods != res_.dynamic_methods.end()) {
+                                const auto found = std::ranges::find(methods->second, fe->field, &TraitMethodSig::name);
+                                if (found != methods->second.end()) {
+                                    const auto slot = static_cast<uint32_t>(found - methods->second.begin());
+                                    const auto signature = *found;
+                                    if ((current_effects_ & ~signature.effects) ||
+                                        (signature.mut_receiver && !dynamic_receiver_mutable(fe->base))) {
+                                        diag_.error("E0886", node.span, "dynamic call has incompatible effects or receiver mutability");
                                     }
+                                    if (in_match_guard_ && !(signature.effects & NoSuspend))
+                                        diag_.error("E0845", node.span, "match guard cannot call a suspendable dynamic method");
+                                    check_call_args(e, signature.param_types, 0, signature.name, node.span);
+                                    res_.dyn_calls[current_mono_fn_][id.index] = DynCallInfo{
+                                        res_.types.dyn_dispatch_key(base_t), slot, signature.param_types, signature.ret_type};
+                                    return signature.ret_type;
                                 }
                             }
-                            diag_.error("E0223", node.span,
-                                        "trait `" + dt->trait_name + "` has no method `" + fe->field + "`");
+                            diag_.error("E0223", node.span, "dynamic trait has no method " + fe->field);
                             return res_.types.error_type();
                         }
                     }
@@ -2170,6 +2190,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                                   ? std::get<ResultTypeSem>(res_.types.get(expected).kind).err
                                                   : res_.types.unknown_type();
                             SemTypeId vt = check_expr(e.args[0], ok_exp);
+                            if (res_.types.is_dyn_trait(ok_exp) && value_compatible(ok_exp, vt, node.span)) vt = ok_exp;
                             return res_.types.make_result(vt, err_t);
                         }
                         if (name == "Err" && e.args.size() == 1) {
@@ -2180,6 +2201,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                                     ? std::get<ResultTypeSem>(res_.types.get(expected).kind).err
                                                     : kInvalidType;
                             SemTypeId et = check_expr(e.args[0], err_exp);
+                            if (res_.types.is_dyn_trait(err_exp) && value_compatible(err_exp, et, node.span)) et = err_exp;
                             SemTypeId final_err = (err_exp != kInvalidType && res_.types.is_error_union(err_exp) &&
                                                    res_.types.error_union_member_index(err_exp, et) >= 0)
                                                       ? err_exp
@@ -2191,6 +2213,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                                    ? std::get<OptionTypeSem>(res_.types.get(expected).kind).inner
                                                    : kInvalidType;
                             SemTypeId vt = check_expr(e.args[0], in_exp);
+                            if (res_.types.is_dyn_trait(in_exp) && value_compatible(in_exp, vt, node.span))
+                                return res_.types.make_option(in_exp);
                             return res_.types.make_option(vt);
                         }
                         if (auto gf = generic_fns_.find(name); gf != generic_fns_.end()) {
@@ -2415,7 +2439,13 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                 "`if` condition must be `bool`, found `" + res_.types.to_string(ct) + "`");
                 }
                 SemTypeId tt = check_expr(e.then_branch, expected);
-                if (e.else_branch.valid()) (void)check_expr(e.else_branch, tt);
+                if (res_.types.is_dyn_trait(expected) && tt != res_.types.void_type() && e.else_branch.valid()) {
+                    const auto other = check_expr(e.else_branch, expected);
+                    if (!value_compatible(expected, tt, node.span) || !value_compatible(expected, other, node.span)) {
+                        diag_.error("E0202", node.span, "incompatible dynamic branch result types");
+                    }
+                    tt = expected;
+                } else if (e.else_branch.valid()) (void)check_expr(e.else_branch, tt);
                 inherit_ref_scope(id, e.then_branch);
                 inherit_ref_scope(id, e.else_branch);
                 return tt;
@@ -2523,7 +2553,10 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         res_.symbols.define_var({arm.binder, res_.select_recv_type, false, arm.span, 0, 0});
                     }
                     const auto value = check_expr(arm.body, result == kInvalidType ? expected : result);
-                    if (result == kInvalidType) result = value;
+                    if (result == kInvalidType) {
+                        result = res_.types.is_dyn_trait(expected) && value_compatible(expected, value, arm.span)
+                            ? expected : value;
+                    }
                     else if (!value_compatible(result, value, arm.span)) {
                         diag_.error("E0854", arm.span, "incompatible select arm result types");
                     }
@@ -2565,7 +2598,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     inherit_ref_scope(id, arm.body);
                     if (value != res_.types.void_type()) {
                         if (!inferred) {
-                            result = value;
+                            result = res_.types.is_dyn_trait(expected) && value_compatible(expected, value, arm.span)
+                                ? expected : value;
                             inferred = true;
                         } else if (!value_compatible(result, value, arm.span)) {
                             diag_.error("E0202", arm.span, "incompatible match arm result types");

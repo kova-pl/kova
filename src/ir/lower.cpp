@@ -14,17 +14,15 @@ std::string Lowerer::fresh_tmp(std::string_view prefix) {
 
 
 IrExprPtr Lowerer::maybe_coerce_dyn(IrExprPtr expr, sema::SemTypeId target_type) {
-    if (!expr || !sema_.types.is_dyn_trait(target_type)) return expr;
+    if (!expr || expr->type == sema_.types.void_type() || !sema_.types.is_dyn_trait(target_type)) return expr;
     if (expr->type == target_type) return expr;
-    const auto& dt = std::get<sema::DynTraitSem>(sema_.types.get(target_type).kind);
+    const auto dispatch = sema_.types.dyn_dispatch_key(target_type);
     sema::SemTypeId inner = sema_.types.is_heap_ref(expr->type)
                                 ? std::get<sema::HeapRefSem>(sema_.types.get(expr->type).kind).inner
                                 : expr->type;
-    if (inner < sema_.types.size()) {
-        if (auto* st = std::get_if<sema::StructTypeSem>(&sema_.types.get(inner).kind)) {
-            return std::make_unique<IrExpr>(
-                IrExpr{target_type, IrMakeDyn{dt.trait_name, st->name, std::move(expr)}});
-        }
+    if (inner < sema_.types.size() && !sema_.types.is_dyn_trait(inner)) {
+        return std::make_unique<IrExpr>(IrExpr{target_type, IrMakeDyn{
+            dispatch, sema_.types.mangle(inner), std::move(expr)}});
     }
     return expr;
 }
@@ -81,12 +79,13 @@ IrModule Lowerer::lower(const FileAst& file) {
     for (auto tid : sema_.mono_structs) mod.struct_types.push_back(tid);
     for (auto tid : sema_.mono_enums) mod.enum_types.push_back(tid);
 
-    const auto lower_external = [](const FnDecl& fn, const std::string& name,
+    const auto lower_external = [this](const FnDecl& fn, const std::string& name,
                                    const std::vector<sema::SemTypeId>& params, sema::SemTypeId result) {
         IrFunction external;
         external.name = name;
         external.ret_type = result;
         external.is_extern = true;
+        external.borrow_mut_self = sema_.trait_mut_receivers.contains(name);
         external.from_metadata = fn.from_metadata;
         for (size_t i = 0; i < fn.params.size(); ++i) external.params.push_back({fn.params[i].name, params.at(i)});
         return external;
@@ -128,6 +127,7 @@ IrFunction Lowerer::lower_fn(const FnDecl& fn, const std::string& mangled_name,
                              const std::vector<sema::SemTypeId>& param_types, sema::SemTypeId ret_type) {
     IrFunction out;
     out.name = mangled_name;
+    out.borrow_mut_self = sema_.trait_mut_receivers.contains(mangled_name);
     out.export_symbol = sema::export_name(ast_, fn);
     out.cold = sema::find_annotation(fn.annotations, "cold");
     out.hot = sema::find_annotation(fn.annotations, "hot");
@@ -189,7 +189,7 @@ std::vector<IrStmtPtr> Lowerer::lower_block_stmts(const BlockExpr& blk, bool is_
 
     if (blk.tail.valid()) {
         if (is_fn_root) {
-            auto val = maybe_widen_result(lower_expr(blk.tail), current_fn_ret_);
+            auto val = maybe_coerce_dyn(maybe_widen_result(lower_expr(blk.tail), current_fn_ret_), current_fn_ret_);
             if (!cleanup_scopes_.back().empty()) {
                 const std::string tmp = fresh_tmp("_ret");
                 const auto rt = val->type;
@@ -245,7 +245,8 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
                     IrStmt{IrLet{s.name, init->type, s.is_mut, std::move(init)}}));
             } else if constexpr (std::is_same_v<T, AssignStmt>) {
                 out.push_back(std::make_unique<IrStmt>(
-                    IrStmt{IrAssign{s.op, lower_expr(s.target), lower_expr(s.value)}}));
+                    IrStmt{IrAssign{s.op, lower_expr(s.target),
+                        maybe_coerce_dyn(lower_expr(s.value), sema_.type_of(s.target, current_mono_fn_))}}));
             } else if constexpr (std::is_same_v<T, DeferStmt>) {
                 if (!cleanup_scopes_.empty()) cleanup_scopes_.back().push_back(DeferCleanup{s.expr});
             } else if constexpr (std::is_same_v<T, YieldStmt>) {
@@ -266,7 +267,8 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
                         IrStmt{IrReturn{std::make_unique<IrExpr>(IrExpr{rt, IrVar{tmp}})}}));
                 } else {
                     emit_cleanups(0, out);
-                    auto value = s.value.valid() ? maybe_widen_result(lower_expr(s.value), current_fn_ret_) : nullptr;
+                    auto value = s.value.valid() ? maybe_coerce_dyn(
+                        maybe_widen_result(lower_expr(s.value), current_fn_ret_), current_fn_ret_) : nullptr;
                     if (value && sema::find_annotation(node.annotations, "must_tail")) {
                         if (auto* call = std::get_if<IrCall>(&value->kind)) call->must_tail = true;
                     }
@@ -369,7 +371,12 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
         const auto& en = std::get<sema::EnumTypeSem>(sema_.types.get(owner).kind);
         const auto found = sema_.types.find_enum_variant(owner, variant);
         std::vector<IrExprPtr> payload;
-        for (auto arg : args) payload.push_back(lower_expr(arg));
+        for (size_t i = 0; i < args.size(); ++i) {
+            auto value = lower_expr(args[i]);
+            if (found.owner != sema::kInvalidType && i < en.variants[found.index].payload_types.size())
+                value = maybe_coerce_dyn(std::move(value), en.variants[found.index].payload_types[i]);
+            payload.push_back(std::move(value));
+        }
         return std::make_unique<IrExpr>(IrExpr{ty,
             IrEnumLit{en.name, variant, static_cast<int32_t>(found.index), std::move(payload)}});
     };
@@ -484,12 +491,14 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrUnary{e.op, lower_expr(e.operand)}});
             } else if constexpr (std::is_same_v<T, BinaryExpr>) {
                 if (e.op == TokenKind::KwOrelse) {
-                    IrOrelse o{lower_expr(e.lhs), {}, lower_expr(e.rhs)};
+                    IrOrelse o{lower_expr(e.lhs), {}, maybe_coerce_dyn(lower_expr(e.rhs), ty)};
                     return std::make_unique<IrExpr>(IrExpr{ty, std::move(o)});
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, IrBinary{e.op, lower_expr(e.lhs), lower_expr(e.rhs)}});
             } else if constexpr (std::is_same_v<T, CastExpr>) {
-                return std::make_unique<IrExpr>(IrExpr{ty, IrCast{lower_expr(e.expr), ty}});
+                auto operand = lower_expr(e.expr);
+                if (sema_.types.is_dyn_trait(ty)) return maybe_coerce_dyn(std::move(operand), ty);
+                return std::make_unique<IrExpr>(IrExpr{ty, IrCast{std::move(operand), ty}});
             } else if constexpr (std::is_same_v<T, CallExpr>) {
                 if (auto it = sema_.sizeof_types.find(id.index); it != sema_.sizeof_types.end()) {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrSizeOf{it->second}});
@@ -506,18 +515,24 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 if (const auto* inferred = std::get_if<InferredVariantExpr>(&callee_node.kind)) {
                     return lower_variant(ty, inferred->name, e.args);
                 }
-                if (auto dit = sema_.dyn_calls.find(id.index); dit != sema_.dyn_calls.end()) {
+                const auto instance_calls = sema_.dyn_calls.find(current_mono_fn_);
+                const sema::DynCallInfo* dyn_call = nullptr;
+                if (instance_calls != sema_.dyn_calls.end()) {
+                    if (const auto call = instance_calls->second.find(id.index); call != instance_calls->second.end())
+                        dyn_call = &call->second;
+                }
+                if (dyn_call) {
                     if (auto* fe = std::get_if<FieldExpr>(&callee_node.kind)) {
                         std::vector<IrExprPtr> args;
                         for (size_t i = 0; i < e.args.size(); ++i) {
                             auto a = lower_expr(e.args[i]);
-                            if (i < dit->second.param_types.size()) {
-                                a = maybe_coerce_dyn(std::move(a), dit->second.param_types[i]);
+                            if (i < dyn_call->param_types.size()) {
+                                a = maybe_coerce_dyn(std::move(a), dyn_call->param_types[i]);
                             }
                             args.push_back(std::move(a));
                         }
                         return std::make_unique<IrExpr>(IrExpr{
-                            ty, IrDynCall{dit->second.trait_name, dit->second.method_index,
+                            ty, IrDynCall{dyn_call->trait_name, dyn_call->method_index,
                                           lower_expr(fe->base), std::move(args)}});
                     }
                 }
@@ -548,15 +563,21 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 if (auto* id_e = std::get_if<IdentExpr>(&callee_node.kind)) {
                     const std::string name = id_e->path.empty() ? "" : id_e->path.back();
                     if (name == "Ok" && e.args.size() == 1) {
-                        return std::make_unique<IrExpr>(IrExpr{ty, IrWrap{IrWrap::Kind::Ok, lower_expr(e.args[0])}});
+                        const auto target = std::get<sema::ResultTypeSem>(sema_.types.get(ty).kind).ok;
+                        return std::make_unique<IrExpr>(IrExpr{ty, IrWrap{IrWrap::Kind::Ok,
+                            maybe_coerce_dyn(lower_expr(e.args[0]), target)}});
                     }
                     if (name == "Err" && e.args.size() == 1) {
-                        auto inner = lower_expr(e.args[0]);
+                        const auto target = std::get<sema::ResultTypeSem>(sema_.types.get(ty).kind).err;
+                        auto inner = maybe_coerce_dyn(lower_expr(e.args[0]), target);
                         auto wrap = std::make_unique<IrExpr>(IrExpr{ty, IrWrap{IrWrap::Kind::Err, std::move(inner)}});
                         return maybe_widen_result(std::move(wrap), ty);
                     }
                     if (name == "Some" && e.args.size() == 1) {
-                        return std::make_unique<IrExpr>(IrExpr{ty, IrWrap{IrWrap::Kind::Some, lower_expr(e.args[0])}});
+                        const auto target = std::get<sema::OptionTypeSem>(sema_.types.get(ty).kind).inner;
+                        return std::make_unique<IrExpr>(IrExpr{ty, IrWrap{IrWrap::Kind::Some,
+                            maybe_coerce_dyn(lower_expr(e.args[0]), target)}});
+
                     }
                 }
                 auto target = sema_.call_target(id, current_mono_fn_);
@@ -611,8 +632,12 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 }
                 IrStructLit sl;
                 sl.struct_name = sema_.types.mangle(ty);
+                const auto& fields = std::get<sema::StructTypeSem>(sema_.types.get(ty).kind).fields;
                 for (const auto& f : e.fields) {
-                    sl.fields.emplace_back(f.name, lower_expr(f.value));
+                    auto value = lower_expr(f.value);
+                    const auto field = std::ranges::find(fields, f.name, &sema::StructFieldSem::name);
+                    if (field != fields.end()) value = maybe_coerce_dyn(std::move(value), field->type);
+                    sl.fields.emplace_back(f.name, std::move(value));
                 }
                 if (e.spread_base.valid()) {
                     sl.spread_base = lower_expr(e.spread_base);
@@ -641,8 +666,8 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 cleanup_scopes_.pop_back();
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(w)});
             } else if constexpr (std::is_same_v<T, IfExpr>) {
-                IrIfExpr ie{lower_expr(e.cond), {}, lower_expr(e.then_branch), {},
-                    e.else_branch.valid() ? lower_expr(e.else_branch) : nullptr};
+                IrIfExpr ie{lower_expr(e.cond), {}, maybe_coerce_dyn(lower_expr(e.then_branch), ty), {},
+                    e.else_branch.valid() ? maybe_coerce_dyn(lower_expr(e.else_branch), ty) : nullptr};
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(ie)});
             } else if constexpr (std::is_same_v<T, SelectExpr>) {
                 IrSelect select;
@@ -678,7 +703,7 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     IrMatchArm lowered;
                     lowered.plan = *sema_.pattern(arm.pat, current_mono_fn_);
                     if (arm.guard.valid()) lowered.guard = lower_expr(arm.guard);
-                    lowered.body_tail = lower_expr(arm.body);
+                    lowered.body_tail = maybe_coerce_dyn(lower_expr(arm.body), ty);
                     match.arms.push_back(std::move(lowered));
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(match)});

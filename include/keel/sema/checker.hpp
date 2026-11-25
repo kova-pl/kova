@@ -35,6 +35,7 @@ struct TraitMethodSig {
     std::vector<SemTypeId> param_types;  // excluding self
     SemTypeId ret_type = kInvalidType;
     uint8_t effects = 0;
+    bool mut_receiver = false;
 };
 
 struct TraitImplHead {
@@ -94,8 +95,10 @@ struct SemaResult {
     std::unordered_map<uint32_t, SemTypeId> sizeof_types;
     std::unordered_map<std::string, std::vector<TraitMethodSig>> traits;
     std::vector<VtableInfo> vtables;
+    std::unordered_set<std::string> trait_mut_receivers;
     std::vector<TraitImplHead> impl_heads;
-    std::unordered_map<uint32_t, DynCallInfo> dyn_calls;
+    std::unordered_map<SemTypeId, std::vector<TraitMethodSig>> dynamic_methods;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, DynCallInfo>> dyn_calls;
     std::unordered_map<uint32_t, SemTypeId> let_declared_types;
     bool requires_ffi_cap = false;
     bool requires_unsafe_cap = false;
@@ -226,12 +229,22 @@ private:
         std::unordered_map<std::string, SemTypeId> type_subst;
         std::string owner;
         bool symbolic = false;
+        bool compliant = false;
+        std::vector<SemTypeId> trait_arguments{};
     };
     std::unordered_map<std::string, TraitSource> trait_sources_;
     std::unordered_map<std::string, std::string> trait_short_names_;
     std::unordered_map<std::string, std::vector<std::string>> trait_method_targets_;
     std::vector<ConcreteImpl> concrete_impls_;
     std::vector<ConcreteImpl> generic_trait_impls_;
+    std::vector<ConcreteImpl> specialized_trait_impls_;
+    std::vector<TraitImplHead> ambiguous_impls_;
+    std::unordered_set<SemTypeId> resolving_dynamic_types_;
+    std::unordered_set<SemTypeId> invalid_dynamic_types_;
+    SemTypeId resolve_dynamic_type(const DynType& syntax, Span span);
+    bool check_dynamic_coercion(SemTypeId destination, SemTypeId operand, Span span);
+    bool implements_bound(SemTypeId type, const std::string& trait) const;
+    bool dynamic_receiver_mutable(ExprId id) const;
     std::unordered_set<std::string> trait_specializations_;
     bool coherence_ready_ = false;
     bool checking_bodies_ = false;
@@ -262,7 +275,7 @@ private:
     void collect_impl(const ImplDecl& declaration, Span span, SemTypeId specialization = kInvalidType);
     void specialize_trait_impls(SemTypeId receiver);
     bool match_impl_receiver(SemTypeId pattern, SemTypeId receiver, std::unordered_map<SemTypeId, SemTypeId>& bindings) const;
-    void validate_impl(const ConcreteImpl& impl);
+    void validate_impl(ConcreteImpl& impl);
     void collect_dynamic_traits();
     std::string resolve_trait(TypeId type) const;
     std::optional<SemTypeId> resolve_alias(std::string_view name, Span span);

@@ -240,6 +240,7 @@ struct IrFunction {
     bool cold = false;
     bool hot = false;
     std::optional<IrGenerator> generator{};
+    bool borrow_mut_self = false;
 };
 
 struct IrVtable {

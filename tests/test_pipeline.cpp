@@ -1653,6 +1653,111 @@ pub type Four = FixedBuf[i64, )" + arg + "]\n");
           "import recovers the canonical scalar-keyed specialization");
 }
 
+void test_dynamic_trait_contract() {
+    expect_compile_error("E0880", R"(
+trait Draw { fn draw(self) -> i64 }
+struct Widget { n: i64 }
+fn f(w: Widget) { let d: dyn Draw = w }
+)");
+    expect_compile_error("E0880", R"(
+trait Draw { fn draw(self) -> i64 }
+struct Widget { n: i64 }
+impl Draw for Widget { fn draw(self) -> i64 { 1 } }
+impl Draw for Widget { fn draw(self) -> i64 { 2 } }
+fn f(w: Widget) { let d: dyn Draw = w }
+)");
+    expect_compile_error("E0881", R"(
+trait Base { fn base(self) -> i64 }
+trait Draw: Base { fn draw(self) -> i64 }
+struct Widget { n: i64 }
+impl Draw for Widget { fn draw(self) -> i64 { 1 } }
+fn f(w: Widget) { let d: dyn Draw = w }
+)");
+    expect_compile_error("E0882", "trait Iter { type Item; fn next(self) -> Option[Self.Item] }; fn f(x: dyn Iter) {}");
+    expect_compile_error("E0883", "trait Iter { type Item; fn next(self) -> Self.Wrong }; fn f(x: dyn Iter[Item = i64]) {}");
+    expect_compile_error("E0883", R"(
+trait Iter { type Item; fn next(self) -> Self.Item }
+struct X { n: i64 }
+impl Iter for X { type Item = i64; fn next(self) -> i64 { self.n } }
+fn f(x: X) { let d: dyn Iter[Item = String] = x }
+)");
+    for (const auto* method : {"fn static_method() -> i64", "fn moved(move self) -> i64",
+                               "fn generic[T](self, arg: T) -> i64", "fn copied(self) -> Option[Self]",
+                               "fn argument(self, other: ref Self) -> i64"}) {
+        expect_compile_error("E0884", std::string("trait Unsafe { ") + method + " }; fn f(x: dyn Unsafe) {}");
+    }
+    expect_compile_error("E0885", "trait Marker {}; fn f(x: dyn Marker) {}");
+    expect_compile_error("E0886", "trait Mutable { fn mutate(mut self) }; fn f(x: dyn Mutable) { x.mutate() }");
+    for (const auto* effect : {"no_suspend", "no_alloc", "pure"}) {
+        expect_compile_error("E0886", std::string("trait Work { fn work(self) }; @") + effect +
+            " fn f(x: dyn Work) { x.work() }");
+    }
+    TestSources sources("dyn_traits");
+    const auto path = sources.put("dynamic.keel", R"(
+trait Stable {
+    fn marker(self) -> i64
+}
+
+trait Counter: Stable {
+    type Item
+    @no_suspend
+    @no_alloc
+    fn current(self) -> Self.Item
+    fn step(mut self, by: Item) -> Self.Item
+}
+
+struct IntCounter { n: i64 }
+
+impl Stable for IntCounter {
+    fn marker(self) -> i64 { 7 }
+}
+
+impl Counter for IntCounter {
+    type Item = i64
+    @no_suspend
+    @no_alloc
+    fn current(self) -> i64 { self.n }
+    fn step(mut self, by: i64) -> i64 {
+        self.n += by
+        self.n
+    }
+}
+
+@no_suspend
+@no_alloc
+fn read(d: dyn Counter[Item = i64]) -> i64 {
+    d.current()
+}
+
+fn boxed() -> dyn Counter[Item = i64] {
+    return IntCounter { n: 37 }
+}
+
+fn main() {
+    assert_eq(sizeof[dyn Counter[Item = i64]](), 16)
+    assert_eq(sizeof[Option[dyn Counter[Item = i64]]](), 16)
+    let mut d = boxed()
+    assert_eq(d.step(5), 42)
+    assert_eq(read(d), 42)
+    let present: Option[dyn Counter[Item = i64]] = Some(IntCounter { n: 42 })
+    assert_eq(match present {
+        Some(value) => read(value),
+        None => 0,
+    }, 42)
+    let missing: Option[dyn Counter[Item = i64]] = None
+    assert_eq(match missing {
+        Some(value) => read(value),
+        None => 12,
+    }, 12)
+    let choose = missing orelse d
+    assert_eq(read(choose), 42)
+}
+)");
+    int status = -1;
+    (void)compile_and_run_keel(path, "dynamic_traits", status);
+    check(status == 0, "dyn traits dispatch through concrete erased signatures and Option uses the vtable niche");
+}
+
 void test_wave1_metadata() {
     const auto extract = [](const std::string& source) {
         const keel::SourceFile file("api.keel", source);
@@ -1805,7 +1910,7 @@ impl Iterate for Entry {
     @no_suspend @no_alloc fn next(self) -> Self.Item { return self.n }
     @pure @no_suspend fn offset(self, by: i64) -> i64 { return self.n + by }
 }
-@pure fn abstract(entry: dyn Iterate) -> i64 { return entry.offset(2) }
+@pure fn abstract(entry: dyn Iterate[Item = i64]) -> i64 { return entry.offset(2) }
 fn main() -> i64 {
     let entry = Entry { n: 40 }
     assert_eq(entry.next(), 40)
@@ -1882,7 +1987,7 @@ void test_wave1_effect_contracts() {
     expect_compile_error("E0219", R"(@no_alloc fn f() { let x = "a" ++ "b" })");
     expect_compile_error("E0220", "fn work() {}; @no_suspend fn f() { work() }");
     expect_compile_error("E0220", R"(extern "c" fn work(); @no_suspend fn f() { unsafe { work() } })");
-    expect_compile_error("E0220", "trait Work { fn work(self) }; @no_suspend fn f(x: dyn Work) { x.work() }");
+    expect_compile_error("E0886", "trait Work { fn work(self) }; @no_suspend fn f(x: dyn Work) { x.work() }");
     expect_compile_error("E0220", "@no_suspend fn f(work: fn()) { work() }");
     expect_compile_error("E0729", "fn work() {}; fn f() { let cb: @no_suspend fn() = work }");
     expect_compile_error("E0729", "fn work() {}; fn f(cb: @pure fn()) {}; fn outer() { f(work) }");
@@ -2828,6 +2933,7 @@ int main() {
     test_native_select();
     test_stack_generators();
     test_restricted_const_generics();
+    test_dynamic_trait_contract();
     test_wave1_metadata();
     test_wave1_trait_completeness();
     test_wave1_generic_trait_heads();

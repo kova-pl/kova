@@ -162,6 +162,7 @@ private:
     std::unordered_map<llvm::Type*, unsigned> explicit_alignment_;
     std::unordered_map<llvm::Type*, std::vector<std::vector<unsigned>>> field_paths_;
     std::unordered_map<std::string, llvm::Function*> fn_map_;
+    std::unordered_set<llvm::Function*> mut_receiver_functions_;
     std::unordered_map<std::string, llvm::GlobalVariable*> vtable_map_;
     llvm::StructType* dyn_trait_ty_ = nullptr;
     bool release_opt_ = false;
@@ -405,6 +406,7 @@ private:
                     else return ptr_ty();
                 } else if constexpr (std::is_same_v<T, sema::OptionTypeSem>) {
                     if (tp_.is_heap_ref(v.inner)) return ptr_ty();
+                    if (tp_.is_dyn_trait(v.inner)) return llvm_type(v.inner);
                     llvm::Type* inner = (tp_.is_unknown(v.inner) || tp_.is_error(v.inner) || v.inner == tp_.void_type())
                                             ? static_cast<llvm::Type*>(i8_ty())
                                             : llvm_type(v.inner);
@@ -468,7 +470,8 @@ private:
         // Shared Generics TypeMetadata + ValueOps witness table ABI: {size, align, type_id, vtable_ptr}
         llvm::StructType* meta_ty = llvm::StructType::get(ctx_, {i64_ty(), i64_ty(), i64_ty(), ptr_ty()});
         // Borrowed / owned dyn Trait fat-pointer ABI: {data_ptr, vtable_ptr}
-        dyn_trait_ty_ = llvm::StructType::create(ctx_, {ptr_ty(), ptr_ty()}, "keel.dyn_trait");
+        if (!dyn_trait_ty_)
+            dyn_trait_ty_ = llvm::StructType::create(ctx_, {ptr_ty(), ptr_ty()}, "keel.dyn_trait");
         const auto& dl = llvm_mod_->getDataLayout();
         uint64_t type_id = 1;
         for (auto tid : mod_.struct_types) {
@@ -511,12 +514,15 @@ private:
     }
 
     llvm::Value* option_present(llvm::Value* value) {
+        if (value->getType() == dyn_trait_ty_)
+            return builder_.CreateIsNotNull(builder_.CreateExtractValue(value, 1));
         return value->getType()->isPointerTy() ? builder_.CreateIsNotNull(value)
                                                : builder_.CreateExtractValue(value, 0);
     }
 
     llvm::Value* option_payload(llvm::Value* value) {
-        return value->getType()->isPointerTy() ? value : builder_.CreateExtractValue(value, 1);
+        return value->getType()->isPointerTy() || value->getType() == dyn_trait_ty_
+            ? value : builder_.CreateExtractValue(value, 1);
     }
 
 #include "llvm_exports.inc"
@@ -525,6 +531,7 @@ private:
         for (const auto& fn : mod_.functions) {
             std::vector<llvm::Type*> params;
             for (const auto& p : fn.params) params.push_back(llvm_type(p.type));
+            if (fn.borrow_mut_self) params.front() = ptr_ty();
             if (fn.generator) {
                 const auto make = [&](std::string_view suffix, llvm::Type* result, llvm::ArrayRef<llvm::Type*> args) {
                     return llvm::Function::Create(llvm::FunctionType::get(result, args, false),
@@ -549,6 +556,7 @@ private:
             if (fn.is_extern) {
                 lfn->addFnAttr(llvm::Attribute::NoUnwind);
             }
+            if (fn.borrow_mut_self) mut_receiver_functions_.insert(lfn);
             function_annotations(*lfn, fn);
             fn_map_[fn.name] = lfn;
             if (!fn.export_symbol.empty()) emit_c_export(fn, lfn);
@@ -856,6 +864,10 @@ private:
         for (auto& arg : cur_llvm_fn_->args()) {
             const auto& p = fn.params[idx++];
             arg.setName(p.name);
+            if (idx == 1 && fn.borrow_mut_self) {
+                scopes_.back()[p.name] = {&arg, p.type};
+                continue;
+            }
             auto* slot = create_entry_alloca(llvm_type(p.type), p.name);
             builder_.CreateStore(&arg, slot);
             scopes_.back()[p.name] = {slot, p.type};
@@ -1103,7 +1115,7 @@ private:
             auto* zero = llvm::Constant::getNullValue(dst_t);
             if (tp_.is_unknown(source)) return zero;
             auto* payload = coerce_value(option_payload(v), source, destination);
-            if (tp_.is_ref_option(to_ty)) return builder_.CreateSelect(option_present(v), payload, zero);
+            if (tp_.is_niche_option(to_ty)) return builder_.CreateSelect(option_present(v), payload, zero);
             auto* wrapped = builder_.CreateInsertValue(zero, option_present(v), 0);
             return builder_.CreateInsertValue(wrapped, payload, 1);
         }
@@ -1260,7 +1272,7 @@ private:
             return tagged_equal(lhs, rhs, variants);
         }
         if (const auto* option = std::get_if<sema::OptionTypeSem>(&tp_.get(type).kind);
-            option && !tp_.is_ref_option(type)) {
+            option && !tp_.is_niche_option(type)) {
             return tagged_wrappers_equal(lhs, rhs, option->inner, tp_.void_type(), true);
         }
         if (const auto* result = std::get_if<sema::ResultTypeSem>(&tp_.get(type).kind)) {
@@ -1691,7 +1703,19 @@ private:
                     if (!callee) return nullptr;
                     std::vector<llvm::Value*> args;
                     for (size_t i = 0; i < e.args.size(); ++i) {
-                        llvm::Value* av = emit_expr(*e.args[i]);
+                        const auto& operand = *e.args[i];
+                        if (i == 0 && mut_receiver_functions_.contains(callee) && !tp_.is_heap_ref(operand.type)) {
+                            auto* address = emit_lvalue_ptr(operand);
+                            if (!address) {
+                                auto* value = emit_expr(operand);
+                                if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                                address = create_entry_alloca(llvm_type(operand.type), "self");
+                                builder_.CreateStore(value, address);
+                            }
+                            args.push_back(address);
+                            continue;
+                        }
+                        llvm::Value* av = emit_expr(operand);
                         // Auto-deref HeapRefSem if method takes value `self`
                         if (i == 0 && tp_.is_heap_ref(e.args[i]->type) &&
                             callee->arg_size() > 0 && !callee->getArg(0)->getType()->isPointerTy()) {
@@ -1743,9 +1767,9 @@ private:
                     return builder_.CreateLoad(st, slot);
                 } else if constexpr (std::is_same_v<T, ir::IrWrap>) {
                     llvm::Type* wt = llvm_type(expr.type);
-                    if (tp_.is_ref_option(expr.type)) {
+                    if (tp_.is_niche_option(expr.type)) {
                         return e.kind == ir::IrWrap::Kind::Some ? emit_expr(*e.value)
-                                                               : llvm::ConstantPointerNull::get(ptr_ty());
+                                                               : llvm::Constant::getNullValue(wt);
                     }
                     auto* slot = create_entry_alloca(wt, "wrap");
                     builder_.CreateStore(llvm::Constant::getNullValue(wt), slot);
@@ -2060,7 +2084,7 @@ private:
                     builder_.CreateCondBr(is_non_null, found_bb, end_bb);
 
                     builder_.SetInsertPoint(found_bb);
-                    if (tp_.is_ref_option(expr.type)) {
+                    if (tp_.is_niche_option(expr.type)) {
                         builder_.CreateStore(builder_.CreateLoad(llvm_type(e.value_type), raw_ptr), opt_slot);
                     } else {
                         builder_.CreateStore(builder_.getTrue(), builder_.CreateStructGEP(opt_t, opt_slot, 0));
@@ -2075,6 +2099,7 @@ private:
                     return builder_.CreateLoad(opt_t, opt_slot);
                 } else if constexpr (std::is_same_v<T, ir::IrMakeDyn>) {
                 llvm::Value* raw_val = emit_expr(*e.value);
+                if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
                 llvm::Value* data_ptr = nullptr;
                 if (tp_.is_heap_ref(e.value->type)) {
                     // Managed 8-byte heap reference: zero extra allocation!

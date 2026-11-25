@@ -323,6 +323,9 @@ ContextDevirtSummary analyze_context_devirt(const IrModule& mod) {
     for (const auto& fn : mod.functions) {
         for (const auto& st : fn.body) scan_devirt_stmt(*st, out);
     }
+    for (const auto& vtable : mod.vtables)
+        out.trait_bound_types[vtable.trait_name].insert(vtable.concrete_struct);
+    if (std::ranges::any_of(mod.functions, &IrFunction::from_metadata)) return out;
     for (const auto& [tr, types] : out.trait_bound_types) {
         if (types.size() == 1) {
             out.monomorphic_targets[tr] = *types.begin();
