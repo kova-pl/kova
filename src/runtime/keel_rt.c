@@ -1,11 +1,35 @@
+#include "keel/runtime/rt_core.h"
+#include "keel/runtime/rt_mem.h"
+#include "keel/runtime/rt_types.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+static keel_domain_t g_default_domain;
+static bool g_default_domain_booted = false;
+
+void keel_rt_domain_boot(void) {
+    if (!g_default_domain_booted) {
+        keel_domain_boot(&g_default_domain, 1, 64LL * 1024LL * 1024LL, 0x9e3779b97f4a7c15ULL);
+        g_default_domain_booted = true;
+    }
+}
+
+void keel_rt_domain_shutdown(void) {
+    if (g_default_domain_booted) {
+        keel_domain_shutdown(&g_default_domain);
+        g_default_domain_booted = false;
+    }
+}
+
 void keel_trap(const char* msg) {
-    fprintf(stderr, "keel runtime trap: %s\n", msg ? msg : "unknown trap");
+    keel_trap_action_t act = keel_rt_evaluate_trap("RuntimeTrap", msg ? msg : "unknown trap");
+    fprintf(stderr, "keel runtime trap (%s): %s\n",
+            act == KEEL_TRAP_POISON_AND_ABORT ? "PoisonAndAbort" : "IsolateTask",
+            msg ? msg : "unknown trap");
     exit(101);
 }
 
@@ -36,80 +60,49 @@ void keel_assert_eq(int64_t a, int64_t b) {
     }
 }
 
-const char* keel_str_concat(const char* a, const char* b) {
-    const size_t la = a ? strlen(a) : 0;
-    const size_t lb = b ? strlen(b) : 0;
-    char* out = (char*)malloc(la + lb + 1);
-    if (!out) keel_trap("out of memory in str_concat");
-    if (la > 0) memcpy(out, a, la);
-    if (lb > 0) memcpy(out + la, b, lb);
-    out[la + lb] = '\0';
-    return out;
-}
-
 /* ============================================================
- * MemManager Arena Runtime (`new T { ... }` & `with (mem: ...)`)
+ * MemManager 64KB Chunk/Slab Bridge (`new T` & `with (mem: ...)`)
  * ============================================================ */
-typedef struct {
-    uint8_t* buffer;
-    int64_t capacity;
-    int64_t used;
-    int64_t live_objects;
-    uint64_t generation;
-    bool destroyed;
-} keel_arena_t;
-
 #define KEEL_MEM_MAX_DEPTH 128
-static _Thread_local keel_arena_t* g_mem_stack[KEEL_MEM_MAX_DEPTH];
+static _Thread_local keel_chunk_mgr_t* g_mem_stack[KEEL_MEM_MAX_DEPTH];
 static _Thread_local size_t g_mem_depth = 0;
-static _Thread_local keel_arena_t* g_root_arena = NULL;
+static _Thread_local keel_chunk_mgr_t* g_root_arena = NULL;
 
 void* keel_arena_create(int64_t capacity) {
-    if (capacity <= 0) capacity = 64 * 1024;
-    keel_arena_t* a = (keel_arena_t*)calloc(1, sizeof(keel_arena_t));
-    if (!a) keel_trap("out of memory creating arena");
-    a->buffer = (uint8_t*)calloc(1, (size_t)capacity);
-    if (!a->buffer) keel_trap("out of memory allocating arena chunk");
-    a->capacity = capacity;
-    a->used = 0;
-    a->live_objects = 0;
-    a->generation = 1;
-    a->destroyed = false;
-    return a;
+    if (capacity <= 0) capacity = (int64_t)KEEL_CHUNK_SIZE;
+    keel_chunk_mgr_t* m = keel_chunk_mgr_create(capacity);
+    if (!m) keel_trap("out of memory creating 64KB chunk MemManager");
+    return m;
 }
 
 void keel_arena_destroy(void* mgr) {
-    keel_arena_t* a = (keel_arena_t*)mgr;
-    if (!a || a->destroyed) return;
-    a->destroyed = true;
-    a->generation += 1;
-    a->used = 0;
-    a->live_objects = 0;
-    free(a->buffer);
-    a->buffer = NULL;
+    if (!mgr) return;
+    keel_chunk_mgr_destroy((keel_chunk_mgr_t*)mgr);
 }
 
 int64_t keel_arena_used(void* mgr) {
-    keel_arena_t* a = (keel_arena_t*)mgr;
-    return a ? a->used : 0;
+    keel_chunk_mgr_t* m = (keel_chunk_mgr_t*)mgr;
+    if (!m || !m->chunk || m->chunk->destroyed) return 0;
+    return m->chunk->used_bytes;
 }
 
 int64_t keel_arena_live(void* mgr) {
-    keel_arena_t* a = (keel_arena_t*)mgr;
-    return a ? a->live_objects : 0;
+    keel_chunk_mgr_t* m = (keel_chunk_mgr_t*)mgr;
+    if (!m || !m->chunk || m->chunk->destroyed) return 0;
+    return m->chunk->live_objects;
 }
 
 void* keel_mem_current(void) {
     if (g_mem_depth > 0) return g_mem_stack[g_mem_depth - 1];
     if (!g_root_arena) {
-        g_root_arena = (keel_arena_t*)keel_arena_create(1024 * 1024);
+        g_root_arena = keel_chunk_mgr_create((int64_t)KEEL_CHUNK_SIZE);
     }
     return g_root_arena;
 }
 
 void keel_mem_push(void* mgr) {
     if (g_mem_depth >= KEEL_MEM_MAX_DEPTH) keel_trap("context.mem stack overflow");
-    g_mem_stack[g_mem_depth++] = (keel_arena_t*)mgr;
+    g_mem_stack[g_mem_depth++] = (keel_chunk_mgr_t*)mgr;
 }
 
 void keel_mem_pop(void) {
@@ -117,17 +110,22 @@ void keel_mem_pop(void) {
 }
 
 void* keel_arena_alloc(void* mgr, int64_t size) {
-    keel_arena_t* a = mgr ? (keel_arena_t*)mgr : (keel_arena_t*)keel_mem_current();
-    if (!a || a->destroyed) keel_trap("allocation from destroyed MemManager");
-    int64_t aligned = (size + 7) & ~7LL;
-    if (aligned <= 0) aligned = 8;
-    if (a->used + aligned > a->capacity) {
-        keel_trap("MemManager budget exceeded");
-    }
-    void* ptr = a->buffer + a->used;
-    a->used += aligned;
-    a->live_objects += 1;
-    return ptr;
+    keel_chunk_mgr_t* m = mgr ? (keel_chunk_mgr_t*)mgr : (keel_chunk_mgr_t*)keel_mem_current();
+    if (!m || !m->chunk || m->chunk->destroyed) keel_trap("allocation from destroyed MemManager");
+    if (size <= 0) size = 8;
+    keel_managed_ref_t ref = keel_chunk_mgr_alloc(m, (size_t)size);
+    if (!ref.ptr) keel_trap("MemManager budget exceeded");
+    return ref.ptr;
+}
+
+const char* keel_str_concat(const char* a, const char* b) {
+    const size_t la = a ? strlen(a) : 0;
+    const size_t lb = b ? strlen(b) : 0;
+    char* out = (char*)keel_arena_alloc(NULL, (int64_t)(la + lb + 1));
+    if (la > 0) memcpy(out, a, la);
+    if (lb > 0) memcpy(out + la, b, lb);
+    out[la + lb] = '\0';
+    return out;
 }
 
 /* ============================================================
