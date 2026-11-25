@@ -567,6 +567,16 @@ private:
                         if (val) builder_.CreateStore(coerce_value(val, s.init->type, s.type), slot);
                         scopes_.back()[s.name] = {slot, s.type};
                     }
+                } else if constexpr (std::is_same_v<T, ir::IrLetPattern>) {
+                    auto* value = emit_expr(*s.init);
+                    if (builder_.GetInsertBlock()->hasTerminator()) return;
+                    pattern_bindings(s.plan.bindings);
+                    auto* failure = llvm::BasicBlock::Create(ctx_, "let.impossible", cur_llvm_fn_);
+                    const auto point = builder_.saveIP();
+                    builder_.SetInsertPoint(failure);
+                    builder_.CreateUnreachable();
+                    builder_.restoreIP(point);
+                    match_pattern(s.plan.pattern, value, failure);
                 } else if constexpr (std::is_same_v<T, ir::IrAssign>) {
                     llvm::Value* ptr = emit_lvalue_ptr(*s.target);
                     llvm::Value* rhs = emit_expr(*s.value);
@@ -1066,6 +1076,7 @@ private:
     }
 
 #include "llvm_templates.inc"
+#include "llvm_patterns.inc"
 
     llvm::Value* emit_expr(const ir::IrExpr& expr) {
         return std::visit(
@@ -1414,103 +1425,126 @@ private:
                     return res_slot ? builder_.CreateLoad(rt, res_slot) : nullptr;
                 } else if constexpr (std::is_same_v<T, ir::IrMatch>) {
                     llvm::Value* scr_val = emit_expr(*e.scrutinee);
+                    if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
                     llvm::Type* scr_t = llvm_type(e.scrutinee->type);
-                    auto* scr_slot = create_entry_alloca(scr_t, "match.scr");
-                    builder_.CreateStore(scr_val, scr_slot);
+                    const bool planned = !e.arms.empty() && e.arms.front().plan.has_value();
+                    auto* scr_slot = planned ? nullptr : create_entry_alloca(scr_t, "match.scr");
+                    if (scr_slot) builder_.CreateStore(scr_val, scr_slot);
 
                     llvm::Type* res_t = llvm_type(expr.type);
                     llvm::AllocaInst* res_slot = res_t->isVoidTy() ? nullptr : create_entry_alloca(res_t, "match.res");
                     auto* end_bb = llvm::BasicBlock::Create(ctx_, "match.end", cur_llvm_fn_);
 
+                    auto* failed = planned ? llvm::BasicBlock::Create(ctx_, "match.impossible", cur_llvm_fn_) : end_bb;
+                    if (planned) {
+                        const auto point = builder_.saveIP();
+                        builder_.SetInsertPoint(failed);
+                        builder_.CreateUnreachable();
+                        builder_.restoreIP(point);
+                    }
                     for (size_t i = 0; i < e.arms.size(); ++i) {
                         const auto& arm = e.arms[i];
                         auto* arm_bb = llvm::BasicBlock::Create(ctx_, "match.arm", cur_llvm_fn_);
                         auto* next_bb = (i + 1 < e.arms.size())
                                             ? llvm::BasicBlock::Create(ctx_, "match.next", cur_llvm_fn_)
-                                            : end_bb;
+                                            : failed;
 
-                        llvm::Value* matched = nullptr;
-                        switch (arm.pat_kind) {
-                            case ir::IrMatchArm::PatKind::Wildcard:
-                                matched = llvm::ConstantInt::get(i1_ty(), 1);
-                                break;
-                            case ir::IrMatchArm::PatKind::Int:
-                                matched = builder_.CreateICmpEQ(
-                                    scr_val, llvm::ConstantInt::get(i64_ty(), static_cast<uint64_t>(arm.int_val), true));
-                                break;
-                            case ir::IrMatchArm::PatKind::Bool:
-                                matched = builder_.CreateICmpEQ(
-                                    scr_val, llvm::ConstantInt::get(i1_ty(), arm.int_val ? 1 : 0));
-                                break;
-                            case ir::IrMatchArm::PatKind::Some:
-                            case ir::IrMatchArm::PatKind::Ok:
-                                matched = option_present(scr_val);
-                                break;
-                            case ir::IrMatchArm::PatKind::None:
-                            case ir::IrMatchArm::PatKind::Err:
-                                matched = builder_.CreateNot(option_present(scr_val));
-                                break;
-                            case ir::IrMatchArm::PatKind::EnumVariant: {
-                                llvm::Value* tag = builder_.CreateExtractValue(scr_val, 0);
-                                matched = builder_.CreateICmpEQ(
-                                    tag, llvm::ConstantInt::get(tag->getType(), static_cast<uint64_t>(arm.int_val)));
-                                break;
-                            }
-                            case ir::IrMatchArm::PatKind::ErrorUnionVariant: {
-                                llvm::Value* midx = builder_.CreateExtractValue(scr_val, 0);
-                                llvm::Value* m_ok = builder_.CreateICmpEQ(
-                                    midx, llvm::ConstantInt::get(i32_ty(), static_cast<uint32_t>(arm.union_member_idx)));
-                                llvm::Value* payload_ptr = builder_.CreateStructGEP(scr_t, scr_slot, 1);
-                                llvm::Value* inner_enum = builder_.CreateAlignedLoad(
-                                    llvm_type(arm.enum_type), payload_ptr, llvm::Align(1));
-                                llvm::Value* etag = builder_.CreateExtractValue(inner_enum, 0);
-                                llvm::Value* t_ok = builder_.CreateICmpEQ(
-                                    etag, llvm::ConstantInt::get(etag->getType(), static_cast<uint64_t>(arm.int_val)));
-                                matched = builder_.CreateAnd(m_ok, t_ok);
-                                break;
-                            }
-                        }
-                        builder_.CreateCondBr(matched, arm_bb, next_bb);
+                        if (arm.plan) {
+                            push_scope();
+                            pattern_bindings(arm.plan->bindings);
+                            match_pattern(arm.plan->pattern, scr_val, next_bb);
+                            if (arm.guard) {
+                                auto* guard = emit_expr(*arm.guard);
+                                if (!builder_.GetInsertBlock()->hasTerminator()) branch(*arm.guard, guard, arm_bb, next_bb);
+                            } else {
+                                    builder_.CreateBr(arm_bb);
+                                }
+                                builder_.SetInsertPoint(arm_bb);
+                            } else {
 
-                        builder_.SetInsertPoint(arm_bb);
-                        push_scope();
-                        if (!arm.bindings.empty()) {
-                            if (arm.pat_kind == ir::IrMatchArm::PatKind::Some ||
-                                arm.pat_kind == ir::IrMatchArm::PatKind::Ok) {
-                                if (arm.bindings[0] != "_" && !arm.binding_types.empty()) {
-                                    llvm::Type* bt = llvm_type(arm.binding_types[0]);
-                                    auto* bslot = create_entry_alloca(bt, arm.bindings[0]);
-                                    builder_.CreateStore(option_payload(scr_val), bslot);
-                                    scopes_.back()[arm.bindings[0]] = {bslot, arm.binding_types[0]};
+                                llvm::Value* matched = nullptr;
+                            switch (arm.pat_kind) {
+                                case ir::IrMatchArm::PatKind::Wildcard:
+                                    matched = llvm::ConstantInt::get(i1_ty(), 1);
+                                    break;
+                                case ir::IrMatchArm::PatKind::Int:
+                                    matched = builder_.CreateICmpEQ(
+                                        scr_val, llvm::ConstantInt::get(i64_ty(), static_cast<uint64_t>(arm.int_val), true));
+                                    break;
+                                case ir::IrMatchArm::PatKind::Bool:
+                                    matched = builder_.CreateICmpEQ(
+                                        scr_val, llvm::ConstantInt::get(i1_ty(), arm.int_val ? 1 : 0));
+                                    break;
+                                case ir::IrMatchArm::PatKind::Some:
+                                case ir::IrMatchArm::PatKind::Ok:
+                                    matched = option_present(scr_val);
+                                    break;
+                                case ir::IrMatchArm::PatKind::None:
+                                case ir::IrMatchArm::PatKind::Err:
+                                    matched = builder_.CreateNot(option_present(scr_val));
+                                    break;
+                                case ir::IrMatchArm::PatKind::EnumVariant: {
+                                    llvm::Value* tag = builder_.CreateExtractValue(scr_val, 0);
+                                    matched = builder_.CreateICmpEQ(
+                                        tag, llvm::ConstantInt::get(tag->getType(), static_cast<uint64_t>(arm.int_val)));
+                                    break;
                                 }
-                            } else if (arm.pat_kind == ir::IrMatchArm::PatKind::Err) {
-                                if (arm.bindings[0] != "_" && !arm.binding_types.empty()) {
-                                    llvm::Type* bt = llvm_type(arm.binding_types[0]);
-                                    auto* bslot = create_entry_alloca(bt, arm.bindings[0]);
-                                    builder_.CreateStore(builder_.CreateExtractValue(scr_val, 2), bslot);
-                                    scopes_.back()[arm.bindings[0]] = {bslot, arm.binding_types[0]};
+                                case ir::IrMatchArm::PatKind::ErrorUnionVariant: {
+                                    llvm::Value* midx = builder_.CreateExtractValue(scr_val, 0);
+                                    llvm::Value* m_ok = builder_.CreateICmpEQ(
+                                        midx, llvm::ConstantInt::get(i32_ty(), static_cast<uint32_t>(arm.union_member_idx)));
+                                    llvm::Value* payload_ptr = builder_.CreateStructGEP(scr_t, scr_slot, 1);
+                                    llvm::Value* inner_enum = builder_.CreateAlignedLoad(
+                                        llvm_type(arm.enum_type), payload_ptr, llvm::Align(1));
+                                    llvm::Value* etag = builder_.CreateExtractValue(inner_enum, 0);
+                                    llvm::Value* t_ok = builder_.CreateICmpEQ(
+                                        etag, llvm::ConstantInt::get(etag->getType(), static_cast<uint64_t>(arm.int_val)));
+                                    matched = builder_.CreateAnd(m_ok, t_ok);
+                                    break;
                                 }
-                            } else if (arm.pat_kind == ir::IrMatchArm::PatKind::EnumVariant ||
-                                       arm.pat_kind == ir::IrMatchArm::PatKind::ErrorUnionVariant) {
-                                llvm::Value* enum_ptr = scr_slot;
-                                llvm::Type* enum_t = scr_t;
-                                if (arm.pat_kind == ir::IrMatchArm::PatKind::ErrorUnionVariant) {
-                                    enum_ptr = builder_.CreateStructGEP(scr_t, scr_slot, 1);
-                                    enum_t = llvm_type(arm.enum_type);
-                                }
-                                llvm::Value* payload_ptr = builder_.CreateStructGEP(enum_t, enum_ptr, 1);
-                                uint64_t off = 0;
-                                for (size_t bi = 0; bi < arm.bindings.size() && bi < arm.binding_types.size(); ++bi) {
-                                    llvm::Type* bt = llvm_type(arm.binding_types[bi]);
-                                    if (arm.bindings[bi] != "_") {
-                                        llvm::Value* gep = builder_.CreateInBoundsGEP(
-                                            i8_ty(), payload_ptr, llvm::ConstantInt::get(i64_ty(), off));
-                                        llvm::Value* bv = builder_.CreateAlignedLoad(bt, gep, llvm::Align(1));
-                                        auto* bslot = create_entry_alloca(bt, arm.bindings[bi]);
-                                        builder_.CreateStore(bv, bslot);
-                                        scopes_.back()[arm.bindings[bi]] = {bslot, arm.binding_types[bi]};
+                            }
+                            builder_.CreateCondBr(matched, arm_bb, next_bb);
+
+                            builder_.SetInsertPoint(arm_bb);
+                            push_scope();
+                            if (!arm.bindings.empty()) {
+                                if (arm.pat_kind == ir::IrMatchArm::PatKind::Some ||
+                                    arm.pat_kind == ir::IrMatchArm::PatKind::Ok) {
+                                    if (arm.bindings[0] != "_" && !arm.binding_types.empty()) {
+                                        llvm::Type* bt = llvm_type(arm.binding_types[0]);
+                                        auto* bslot = create_entry_alloca(bt, arm.bindings[0]);
+                                        builder_.CreateStore(option_payload(scr_val), bslot);
+                                        scopes_.back()[arm.bindings[0]] = {bslot, arm.binding_types[0]};
                                     }
-                                    off += enum_payload_slot_size(bt);
+                                } else if (arm.pat_kind == ir::IrMatchArm::PatKind::Err) {
+                                    if (arm.bindings[0] != "_" && !arm.binding_types.empty()) {
+                                        llvm::Type* bt = llvm_type(arm.binding_types[0]);
+                                        auto* bslot = create_entry_alloca(bt, arm.bindings[0]);
+                                        builder_.CreateStore(builder_.CreateExtractValue(scr_val, 2), bslot);
+                                        scopes_.back()[arm.bindings[0]] = {bslot, arm.binding_types[0]};
+                                    }
+                                } else if (arm.pat_kind == ir::IrMatchArm::PatKind::EnumVariant ||
+                                           arm.pat_kind == ir::IrMatchArm::PatKind::ErrorUnionVariant) {
+                                    llvm::Value* enum_ptr = scr_slot;
+                                    llvm::Type* enum_t = scr_t;
+                                    if (arm.pat_kind == ir::IrMatchArm::PatKind::ErrorUnionVariant) {
+                                        enum_ptr = builder_.CreateStructGEP(scr_t, scr_slot, 1);
+                                        enum_t = llvm_type(arm.enum_type);
+                                    }
+                                    llvm::Value* payload_ptr = builder_.CreateStructGEP(enum_t, enum_ptr, 1);
+                                    uint64_t off = 0;
+                                    for (size_t bi = 0; bi < arm.bindings.size() && bi < arm.binding_types.size(); ++bi) {
+                                        llvm::Type* bt = llvm_type(arm.binding_types[bi]);
+                                        if (arm.bindings[bi] != "_") {
+                                            llvm::Value* gep = builder_.CreateInBoundsGEP(
+                                                i8_ty(), payload_ptr, llvm::ConstantInt::get(i64_ty(), off));
+                                            llvm::Value* bv = builder_.CreateAlignedLoad(bt, gep, llvm::Align(1));
+                                            auto* bslot = create_entry_alloca(bt, arm.bindings[bi]);
+                                            builder_.CreateStore(bv, bslot);
+                                            scopes_.back()[arm.bindings[bi]] = {bslot, arm.binding_types[bi]};
+                                        }
+                                        off += enum_payload_slot_size(bt);
+                                    }
                                 }
                             }
                         }
@@ -1525,7 +1559,7 @@ private:
                         pop_scope();
                         if (!builder_.GetInsertBlock()->hasTerminator()) builder_.CreateBr(end_bb);
 
-                        if (next_bb != end_bb) builder_.SetInsertPoint(next_bb);
+                        if (next_bb != failed) builder_.SetInsertPoint(next_bb);
                     }
 
                     builder_.SetInsertPoint(end_bb);

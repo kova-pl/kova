@@ -1,5 +1,6 @@
 #include "keel/sema/checker.hpp"
 #include "keel/sema/annotation.hpp"
+#include "patterns.hpp"
 #include "keel/frontend/literals.hpp"
 #include "ownership.hpp"
 #include "impl_pattern.hpp"
@@ -75,6 +76,8 @@ uint64_t builtin_context_id(std::string_view name) {
 
 void Checker::check_call_effects(uint8_t callee, std::string_view name, Span span) {
     const auto missing = current_effects_ & ~callee;
+    if (in_match_guard_ && !(callee & NoSuspend))
+        diag_.error("E0845", span, "match guard cannot call suspendable function `" + std::string(name) + "`");
     if (in_template_ && (missing & (Pure | NoAlloc)))
         diag_.error("E0834", span, "template hole violates the enclosing function effects");
     const auto requirement = [&](uint8_t bit, const char* code, std::string_view annotation) {
@@ -348,6 +351,7 @@ std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTyp
         SemTypeId pt = resolve_type(p.type);
         sym.param_names.push_back(p.name);
         sym.param_moves.push_back(p.is_move || p.is_own);
+        sym.param_mut.push_back(p.is_mut);
         sym.param_types.push_back(pt);
         inst.param_types.push_back(pt);
     }
@@ -407,6 +411,7 @@ std::string Checker::instantiate_generic_impl_method(SemTypeId self_type, const 
                     SemTypeId pt = (p.name == "self" && !p.type.valid()) ? self_type : resolve_type(p.type);
                     sym.param_names.push_back(p.name);
                     sym.param_moves.push_back(p.is_move || p.is_own);
+                    sym.param_mut.push_back(p.is_mut);
                     sym.param_types.push_back(pt);
                     inst.param_types.push_back(pt);
                 }
@@ -812,6 +817,7 @@ void Checker::collect_impl(const ImplDecl& declaration, Span span, SemTypeId spe
             const auto type = param.name == "self" && !param.type.valid() ? receiver : resolve_type(param.type);
             symbol.param_names.push_back(param.name);
             symbol.param_moves.push_back(param.is_own || param.is_move);
+            symbol.param_mut.push_back(param.is_mut);
             symbol.param_types.push_back(type);
             inst.param_types.push_back(type);
         }
@@ -1075,6 +1081,7 @@ void Checker::collect_decls(const FileAst& file) {
             for (const auto& p : fn->params) {
                 sym.param_names.push_back(p.name);
                 sym.param_moves.push_back(p.is_move || p.is_own);
+                sym.param_mut.push_back(p.is_mut);
                 sym.param_types.push_back(resolve_type(p.type));
             }
             sym.ret_type = fn->ret_type.valid() ? resolve_type(fn->ret_type) : res_.types.void_type();
@@ -1225,6 +1232,7 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
         ambient_manager_scope_, std::move(local_ref_scopes_), std::move(current_fn_name_),
         std::move(current_mono_fn_), std::move(current_pkg_)};
     const auto saved_cleanups = std::exchange(pending_cleanups_, 0);
+    const auto saved_guard = std::exchange(in_match_guard_, false);
     current_fn_ret_ = sym ? sym->ret_type : res_.types.void_type();
     current_effects_ = effect_mask(fn.annotations);
     current_pkg_ = sym ? sym->defining_pkg : "";
@@ -1258,6 +1266,7 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     }
     res_.symbols.pop_scope();
     pending_cleanups_ = saved_cleanups;
+    in_match_guard_ = saved_guard;
     std::tie(current_fn_ret_, current_effects_, in_defer_, in_unsafe_, domain_entry_, ambient_manager_scope_,
         local_ref_scopes_, current_fn_name_, current_mono_fn_, current_pkg_) = std::move(saved);
 }
@@ -1291,6 +1300,10 @@ bool Checker::is_lvalue_mutable(ExprId id, Span span) {
 void Checker::check_stmt(StmtId id) {
     if (!id.valid()) return;
     const auto& node = ast_.stmts.get(id.index);
+    if (in_match_guard_ && (std::holds_alternative<AssignStmt>(node.kind) ||
+        std::holds_alternative<ReturnStmt>(node.kind) || std::holds_alternative<DeferStmt>(node.kind))) {
+        diag_.error("E0845", node.span, "match guard cannot mutate bindings or leave its read-only scope");
+    }
     std::visit(
         [&](const auto& s) {
             using T = std::decay_t<decltype(s)>;
@@ -1309,6 +1322,19 @@ void Checker::check_stmt(StmtId id) {
                                 "type mismatch in `let " + s.name + "`: expected `" +
                                     res_.types.to_string(declared) + "`, found `" +
                                     res_.types.to_string(init_t) + "`");
+                }
+                if (s.pattern.valid()) {
+                    auto plan = PatternChecker(ast_, res_.types, diag_, [this](auto name) { return lookup_type(name); })
+                        .check(s.pattern, final_t);
+                    if (const auto witness = PatternCoverage(res_.types).missing(final_t, {plan.pattern})) {
+                        diag_.error("E0844", node.span, "let pattern must be irrefutable; missing witness: " + *witness);
+                    }
+                    for (const auto& [name, binding] : plan.bindings) {
+                        res_.symbols.define_var({name, binding.type, binding.mode == BindingMode::Mut, node.span, 0,
+                            local_ref_scopes_[s.init.index]});
+                    }
+                    res_.patterns[current_mono_fn_][s.pattern.index] = std::move(plan);
+                    return;
                 }
                 if (s.name != "_") {
                     const size_t ref_scope = s.init.valid() ? local_ref_scopes_[s.init.index] : 0;
@@ -1576,7 +1602,10 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 }
                 return res_.types.make_heap_ref(inner);
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
-                if (e.op == TokenKind::KwMove) return check_expr(e.operand, expected);
+                if (e.op == TokenKind::KwMove) {
+                    if (in_match_guard_) diag_.error("E0845", node.span, "match guard cannot move a binding");
+                    return check_expr(e.operand, expected);
+                }
                 if (e.op == TokenKind::Minus) {
                     const auto& operand = ast_.exprs.get(e.operand.index);
                     if (const auto* literal = std::get_if<IntExpr>(&operand.kind)) {
@@ -2089,28 +2118,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 inherit_ref_scope(id, e.then_branch);
                 inherit_ref_scope(id, e.else_branch);
                 return tt;
-            } else if constexpr (std::is_same_v<T, IfLetExpr>) {
-                SemTypeId scr_t = check_expr(e.scrutinee);
-                SemTypeId bind_t = res_.types.unknown_type();
-                if (e.variant == "Some" && res_.types.is_option(scr_t)) {
-                    bind_t = std::get<OptionTypeSem>(res_.types.get(scr_t).kind).inner;
-                } else if (e.variant == "Ok" && res_.types.is_result(scr_t)) {
-                    bind_t = std::get<ResultTypeSem>(res_.types.get(scr_t).kind).ok;
-                } else if (e.variant == "Err" && res_.types.is_result(scr_t)) {
-                    bind_t = std::get<ResultTypeSem>(res_.types.get(scr_t).kind).err;
-                }
-                res_.symbols.push_scope();
-                if (!e.binding.empty() && e.binding != "_") {
-                    res_.symbols.define_var(VarSymbol{e.binding, bind_t, false, node.span, 0,
-                        local_ref_scopes_[e.scrutinee.index]});
-                }
-                SemTypeId tt = check_expr(e.then_branch, expected);
-                res_.symbols.pop_scope();
-                if (e.else_branch.valid()) (void)check_expr(e.else_branch, tt);
-                inherit_ref_scope(id, e.then_branch);
-                inherit_ref_scope(id, e.else_branch);
-                return tt;
             } else if constexpr (std::is_same_v<T, WithExpr>) {
+                if (in_match_guard_) diag_.error("E0845", node.span, "match guard cannot modify context");
                 const auto ambient_before = ambient_manager_scope_;
                 std::vector<WithSlot> slots;
                 std::unordered_set<uint64_t> seen_keys;
@@ -2172,109 +2181,66 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 ambient_manager_scope_ = ambient_before;
                 return body;
             } else if constexpr (std::is_same_v<T, MatchExpr>) {
-                SemTypeId scr_t = check_expr(e.scrutinee);
-                const size_t scrutinee_scope = local_ref_scopes_[e.scrutinee.index];
-                SemTypeId arm_t = expected != kInvalidType ? expected : res_.types.void_type();
-                bool first_arm = true;
-                bool covers_wildcard = false;
-                bool covers_bool[2] = {};
-                std::unordered_map<SemTypeId, std::unordered_set<std::string>> covered_variants;
+                const auto subject = check_expr(e.scrutinee);
+                const auto ref_scope = local_ref_scopes_[e.scrutinee.index];
+                auto result = expected == kInvalidType ? res_.types.void_type() : expected;
+                bool inferred = false;
+                bool invalid_patterns = false;
+                std::vector<CheckedPattern> coverage;
+                PatternChecker patterns(ast_, res_.types, diag_, [this](auto name) { return lookup_type(name); });
                 for (const auto& arm : e.arms) {
-                    if (!arm.guard.valid()) {
-                        if (std::holds_alternative<WildcardPat>(arm.pat.kind)) covers_wildcard = true;
-                        if (auto* bp = std::get_if<BoolPat>(&arm.pat.kind)) covers_bool[bp->value] = true;
+                    const auto errors = diag_.error_count();
+                    auto plan = patterns.check(arm.pat, subject);
+                    invalid_patterns |= diag_.error_count() != errors;
+                    if (!invalid_patterns && !e.from_if_let && !PatternCoverage(res_.types).reachable(plan.pattern, coverage)) {
+                        diag_.error("E0847", arm.span, "match arm is covered by previous unguarded arms");
                     }
+                    if (!arm.guard.valid()) coverage.push_back(plan.pattern);
                     res_.symbols.push_scope();
-                    if (auto* vp = std::get_if<VariantPat>(&arm.pat.kind)) {
-                        if (vp->variant == "None" && res_.types.is_option(scr_t)) {
-                            // None has no payload to bind.
-                        } else if (vp->variant == "Some" && res_.types.is_option(scr_t) && !vp->bindings.empty()) {
-                            SemTypeId in = std::get<OptionTypeSem>(res_.types.get(scr_t).kind).inner;
-                            if (vp->bindings[0] != "_") res_.symbols.define_var(VarSymbol{vp->bindings[0], in, false, arm.span, 0, scrutinee_scope});
-                        } else if (vp->variant == "Ok" && res_.types.is_result(scr_t) && !vp->bindings.empty()) {
-                            SemTypeId ok = std::get<ResultTypeSem>(res_.types.get(scr_t).kind).ok;
-                            if (vp->bindings[0] != "_") res_.symbols.define_var(VarSymbol{vp->bindings[0], ok, false, arm.span, 0, scrutinee_scope});
-                        } else if (vp->variant == "Err" && res_.types.is_result(scr_t) && !vp->bindings.empty()) {
-                            SemTypeId err = std::get<ResultTypeSem>(res_.types.get(scr_t).kind).err;
-                            if (vp->bindings[0] != "_") res_.symbols.define_var(VarSymbol{vp->bindings[0], err, false, arm.span, 0, scrutinee_scope});
-                        } else if (scr_t < res_.types.size() &&
-                                   (res_.types.is_error_union(scr_t) ||
-                                    std::holds_alternative<EnumTypeSem>(res_.types.get(scr_t).kind))) {
-                            std::optional<SemTypeId> qualifier;
-                            if (!vp->enum_name.empty()) {
-                                const auto* en = std::get_if<EnumTypeSem>(&res_.types.get(scr_t).kind);
-                                qualifier = en && en->generic_name == vp->enum_name ? scr_t
-                                    : lookup_type(vp->enum_name).value_or(kInvalidType);
-                            }
-                            const auto found = res_.types.find_enum_variant(scr_t, vp->variant, qualifier);
-                            if (found.ambiguous) {
-                                diag_.error("E0205", arm.span,
-                                            "ambiguous error variant `." + vp->variant + "` in error union; qualify explicitly");
-                            } else if (found.owner == kInvalidType) {
-                                diag_.error("E0201", arm.pat.span, "unknown variant `" + vp->variant + "` in match");
-                            } else {
-                                const auto& en = std::get<EnumTypeSem>(res_.types.get(found.owner).kind);
-                                const auto& variant = en.variants[found.index];
-                                if (!arm.guard.valid()) covered_variants[found.owner].insert(variant.name);
-                                if (vp->bindings.size() != variant.payload_types.size()) {
-                                    diag_.error("E0202", arm.pat.span,
-                                                "enum variant `" + en.name + "." + variant.name +
-                                                    "` pattern expects " + std::to_string(variant.payload_types.size()) +
-                                                    " payload binding(s), got " + std::to_string(vp->bindings.size()));
-                                }
-                                for (size_t i = 0; i < vp->bindings.size() && i < variant.payload_types.size(); ++i) {
-                                    if (vp->bindings[i] != "_") {
-                                        res_.symbols.define_var(VarSymbol{vp->bindings[i], variant.payload_types[i], false, arm.span, 0, scrutinee_scope});
-                                    }
-                                }
-                            }
-                        } else if (!res_.types.is_error(scr_t) && !res_.types.is_unknown(scr_t)) {
-                            diag_.error("E0202", arm.pat.span, "variant pattern requires a matching enum, Option, or Result");
-                        }
-                    }
+                    for (const auto& [name, binding] : plan.bindings)
+                        res_.symbols.define_var({name, binding.type, false, arm.span, 0, ref_scope});
                     if (arm.guard.valid()) {
-                        const auto guard = check_expr(arm.guard, res_.types.bool_type());
-                        if (!res_.types.compatible(res_.types.bool_type(), guard)) {
-                            diag_.error("E0202", arm.span, "match guard must be `bool`");
-                        }
+                        const auto guard_before = std::exchange(in_match_guard_, true);
+                        const auto type = check_expr(arm.guard, res_.types.bool_type());
+                        in_match_guard_ = guard_before;
+                        if (!res_.types.compatible(res_.types.bool_type(), type))
+                            diag_.error("E0202", arm.span, "match guard must be bool");
                     }
-                    SemTypeId bt = check_expr(arm.body, first_arm ? expected : arm_t);
+                    for (const auto& [name, binding] : plan.bindings) {
+                        if (binding.mode == BindingMode::Mut)
+                            res_.symbols.define_var({name, binding.type, true, arm.span, 0, ref_scope});
+                    }
+                    const auto value = check_expr(arm.body, inferred ? result : expected);
                     inherit_ref_scope(id, arm.body);
-                    if (first_arm) { arm_t = bt; first_arm = false; }
-                    res_.symbols.pop_scope();
-                }
-                if (!covers_wildcard && scr_t < res_.types.size()) {
-                    const auto covers_enum = [&](SemTypeId member) {
-                        const auto* en = std::get_if<EnumTypeSem>(&res_.types.get(member).kind);
-                        if (!en) return false;
-                        for (const auto& v : en->variants) {
-                            if (!covered_variants[member].contains(v.name)) {
-                                diag_.error("E0202", node.span,
-                                            "non-exhaustive match: missing `" + en->name + "." + v.name + "`");
-                                return false;
-                            }
+                    if (value != res_.types.void_type()) {
+                        if (!inferred) {
+                            result = value;
+                            inferred = true;
+                        } else if (!value_compatible(result, value, arm.span)) {
+                            diag_.error("E0202", arm.span, "incompatible match arm result types");
                         }
-                        return true;
-                    };
-                    if (const auto* error_union = std::get_if<ErrorUnionTypeSem>(&res_.types.get(scr_t).kind)) {
-                        for (auto member : error_union->members) {
-                            if (!covers_enum(member)) break;
-                        }
-                    } else if (std::holds_alternative<EnumTypeSem>(res_.types.get(scr_t).kind)) {
-                        (void)covers_enum(scr_t);
-                    } else if (scr_t == res_.types.bool_type() && (!covers_bool[false] || !covers_bool[true])) {
-                        diag_.error("E0202", node.span, "non-exhaustive match: cover both `true` and `false` or add `_`");
-                    } else if (res_.types.is_int(scr_t)) {
-                        diag_.error("E0202", node.span, "non-exhaustive integer match: add a `_` arm");
                     }
+                    res_.symbols.pop_scope();
+                    res_.patterns[current_mono_fn_][arm.pat.index] = std::move(plan);
                 }
-                return arm_t;
+                if (!invalid_patterns && !e.from_if_let && !res_.types.is_error(subject)) {
+                    if (const auto witness = PatternCoverage(res_.types).missing(subject, coverage))
+                        diag_.error("E0846", node.span, "non-exhaustive match; missing witness: " + *witness);
+                }
+                return inferred ? result : res_.types.void_type();
             } else {
                 return res_.types.unknown_type();
             }
         },
         node.kind);
 
+    if (in_match_guard_ && std::holds_alternative<CallExpr>(node.kind)) {
+        if (const auto* signature = res_.symbols.lookup_fn(res_.call_target(id, current_mono_fn_)); signature &&
+            (std::ranges::any_of(signature->param_moves, [](bool value) { return value; }) ||
+             std::ranges::any_of(signature->param_mut, [](bool value) { return value; }))) {
+            diag_.error("E0845", node.span, "match guard cannot pass a binding to a consuming or mutating parameter");
+        }
+    }
     if (res_.types.contains_ref(out)) {
         if (const auto* call = std::get_if<CallExpr>(&node.kind)) {
             const auto* callee = std::get_if<IdentExpr>(&ast_.exprs.get(call->callee.index).kind);

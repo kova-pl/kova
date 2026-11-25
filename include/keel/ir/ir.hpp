@@ -2,6 +2,7 @@
 
 #include "keel/frontend/token.hpp"
 #include "keel/sema/type.hpp"
+#include "keel/sema/pattern.hpp"
 
 #include <memory>
 #include <ostream>
@@ -97,6 +98,8 @@ struct IrMatchArm {
     std::vector<sema::SemTypeId> binding_types;
     std::vector<IrStmtPtr> body_stmts;
     IrExprPtr body_tail;
+    std::optional<sema::PatternPlan> plan{};
+    IrExprPtr guard{};
 };
 struct IrMatch {
     IrExprPtr scrutinee;
@@ -145,6 +148,7 @@ struct IrLet {
     bool is_mut = false;
     IrExprPtr init;
 };
+struct IrLetPattern { sema::PatternPlan plan; IrExprPtr init; };
 struct IrAssign {
     TokenKind op = TokenKind::Eq;
     IrExprPtr target;
@@ -183,7 +187,7 @@ struct IrContextPop {
 struct IrMemPop {};
 
 struct IrStmt {
-    std::variant<IrLet, IrAssign, IrReturn, IrExprStmt, IrBlock, IrIf, IrWhile, IrForRange, IrBreak, IrContinue, IrContextPop, IrMemPop> kind;
+    std::variant<IrLet, IrLetPattern, IrAssign, IrReturn, IrExprStmt, IrBlock, IrIf, IrWhile, IrForRange, IrBreak, IrContinue, IrContextPop, IrMemPop> kind;
 };
 
 struct IrParam {

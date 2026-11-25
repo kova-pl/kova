@@ -261,11 +261,78 @@ private:
         cursor_ = start ? std::optional<NodeId>{exit} : std::nullopt;
     }
 
+    using MovePath = std::pair<std::string, SemTypeId>;
+    using PatternMoves = std::vector<std::vector<MovePath>>;
+
+    PatternMoves pattern_moves(const CheckedPattern& pattern, const std::string& path) const {
+        using Kind = CheckedPattern::Kind;
+        if (pattern.kind == Kind::Bind && pattern.mode == BindingMode::Move) return {{{path, pattern.type}}};
+        if (pattern.kind == Kind::Or) {
+            PatternMoves alternatives;
+            for (const auto& child : pattern.children) {
+                auto branch = pattern_moves(child, path);
+                alternatives.insert(alternatives.end(), std::make_move_iterator(branch.begin()),
+                                    std::make_move_iterator(branch.end()));
+            }
+            return alternatives;
+        }
+        if (pattern.kind == Kind::Struct) {
+            const auto& fields = std::get<StructTypeSem>(sema_.types.get(pattern.type).kind).fields;
+            PatternMoves combinations{{}};
+            for (size_t index = 0; index < pattern.children.size(); ++index) {
+                auto projections = pattern_moves(pattern.children[index], path + "." + fields[index].name);
+                PatternMoves next;
+                for (const auto& prior : combinations) {
+                    for (const auto& projection : projections) {
+                        auto joined = prior;
+                        joined.insert(joined.end(), projection.begin(), projection.end());
+                        next.push_back(std::move(joined));
+                    }
+                }
+                combinations = std::move(next);
+            }
+            return combinations;
+        }
+        for (const auto& child : pattern.children) {
+            const auto nested = pattern_moves(child, path);
+            if (std::ranges::any_of(nested, [](const auto& locations) { return !locations.empty(); }))
+                return {{{path, pattern.type}}};
+        }
+        return {{}};
+    }
+
+    void commit_pattern_moves(const CheckedPattern& pattern, ExprId subject, Span span) {
+        const auto original = place(subject);
+        if (!original || !cursor_) return;
+        const auto paths = pattern_moves(pattern, projection(subject));
+        if (paths.size() == 1) {
+            for (const auto& [name, type] : paths.front())
+                use_place(*original, Use::Move, type, span, name);
+            return;
+        }
+        const auto start = cursor_;
+        const auto join = node();
+        for (const auto& alternative : paths) {
+            cursor_ = start;
+            for (const auto& [name, type] : alternative)
+                use_place(*original, Use::Move, type, span, name);
+            edge(cursor_, join);
+        }
+        cursor_ = join;
+    }
+
     void stmt(StmtId id) {
         const auto& node = ast_.stmts.get(id.index);
         std::visit([&](const auto& s) {
             using T = std::decay_t<decltype(s)>;
             if constexpr (std::is_same_v<T, LetStmt>) {
+                if (const auto* plan = sema_.pattern(s.pattern, fn_)) {
+                    expr(s.init, Use::Read);
+                    commit_pattern_moves(plan->pattern, s.init, node.span);
+                    for (const auto& [name, binding] : plan->bindings)
+                        bind(name, binding.type, node.span, binding.mode == BindingMode::Move);
+                    return;
+                }
                 expr(s.init, s.name == "_" ? Use::Discard : Use::Copy);
                 if (s.name != "_") bind(s.name, type(s.init), node.span, true, carries_view_closure(s.init));
             } else if constexpr (std::is_same_v<T, AssignStmt>) {
@@ -408,36 +475,45 @@ private:
                 expr(e.cond, Use::Read);
                 branch(e.then_branch, e.else_branch, use);
                 if (carries_view_closure(e.then_branch) || carries_view_closure(e.else_branch)) view_closures_.insert(id.index);
-            } else if constexpr (std::is_same_v<T, IfLetExpr>) {
-                expr(e.scrutinee, Use::Observe);
-                const auto payload = payload_type(type(e.scrutinee), e.variant, 0);
-                branch(e.then_branch, e.else_branch, use, e.binding, payload);
-                if (carries_view_closure(e.then_branch) || carries_view_closure(e.else_branch)) view_closures_.insert(id.index);
             } else if constexpr (std::is_same_v<T, CatchExpr>) {
                 expr(e.lhs, Use::Observe);
                 branch(e.handler, {}, use, e.err_binding, payload_type(type(e.lhs), "Err", 0));
             } else if constexpr (std::is_same_v<T, MatchExpr>) {
-                expr(e.scrutinee, Use::Observe);
+                const auto subject_use = sema_.types.is_result(type(e.scrutinee)) ? Use::Observe : Use::Read;
+                expr(e.scrutinee, subject_use);
                 const auto start = cursor_;
                 const auto join = this->node();
-                auto guard_failure = std::optional<NodeId>{};
+                auto next = start;
                 for (const auto& arm : e.arms) {
-                    const auto arm_entry = this->node();
-                    edge(start, arm_entry);
-                    edge(guard_failure, arm_entry);
-                    cursor_ = arm_entry;
-                    enter_scope();
-                    if (const auto* variant = std::get_if<VariantPat>(&arm.pat.kind)) {
-                        for (size_t i = 0; i < variant->bindings.size(); ++i) {
-                            bind(variant->bindings[i], payload_type(type(e.scrutinee), variant->variant, i), arm.span);
-                        }
+                    const auto entry = this->node();
+                    edge(next, entry);
+                    const auto* plan = sema_.pattern(arm.pat, fn_);
+                    const auto failure = this->node();
+                    if (!plan || !plan->pattern.unconstrained()) edge(next, failure);
+                    cursor_ = entry;
+                    if (arm.guard.valid()) {
+                        enter_scope();
+                        if (plan) for (const auto& [name, binding] : plan->bindings)
+                            bind(name, binding.type, arm.span, false);
+                        expr(arm.guard, Use::Read);
+                        leave_scope(arm.span);
+                        edge(cursor_, failure);
+                        const auto success = this->node();
+                        edge(cursor_, success);
+                        cursor_ = success;
                     }
-                    expr(arm.guard, Use::Read);
-                    guard_failure = arm.guard.valid() ? cursor_ : std::nullopt;
+                    enter_scope();
+                    if (plan) {
+                        commit_pattern_moves(plan->pattern, e.scrutinee, arm.span);
+                        for (const auto& [name, binding] : plan->bindings)
+                            bind(name, binding.type, arm.span, binding.mode == BindingMode::Move ||
+                                sema_.types.is_result(binding.type));
+                    }
                     expr(arm.body, use);
                     if (carries_view_closure(arm.body)) view_closures_.insert(id.index);
                     leave_scope(arm.span);
                     edge(cursor_, join);
+                    next = failure;
                 }
                 cursor_ = start ? std::optional<NodeId>{join} : std::nullopt;
             } else if constexpr (std::is_same_v<T, WithExpr>) {

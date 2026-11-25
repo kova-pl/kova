@@ -226,6 +226,10 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
             using T = std::decay_t<decltype(s)>;
             if constexpr (std::is_same_v<T, LetStmt>) {
                 auto init = lower_expr(s.init);
+                if (const auto* plan = sema_.pattern(s.pattern, current_mono_fn_)) {
+                    out.push_back(std::make_unique<IrStmt>(IrStmt{IrLetPattern{*plan, std::move(init)}}));
+                    return;
+                }
                 if (auto dit = sema_.let_declared_types.find(id.index); dit != sema_.let_declared_types.end()) {
                     init = maybe_coerce_dyn(std::move(init), dit->second);
                 }
@@ -580,8 +584,22 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(c)});
             } else if constexpr (std::is_same_v<T, BlockExpr>) {
                 IrWithExpr w;
+                const auto scope = cleanup_scopes_.size();
+                cleanup_scopes_.emplace_back();
                 for (auto st : e.stmts) lower_stmt(st, w.body_stmts);
                 if (e.tail.valid()) w.body_tail = lower_expr(e.tail);
+                if (!cleanup_scopes_.back().empty() && w.body_tail) {
+                    const auto type = w.body_tail->type;
+                    if (type == sema_.types.void_type()) {
+                        w.body_stmts.push_back(std::make_unique<IrStmt>(IrStmt{IrExprStmt{std::move(w.body_tail)}}));
+                    } else {
+                        const auto name = fresh_tmp("_scope_result");
+                        w.body_stmts.push_back(std::make_unique<IrStmt>(IrStmt{IrLet{name, type, false, std::move(w.body_tail)}}));
+                        w.body_tail = std::make_unique<IrExpr>(IrExpr{type, IrVar{name}});
+                    }
+                }
+                emit_cleanups(scope, w.body_stmts);
+                cleanup_scopes_.pop_back();
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(w)});
             } else if constexpr (std::is_same_v<T, IfExpr>) {
                 IrIfExpr ie;
@@ -601,112 +619,17 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     }
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(ie)});
-            } else if constexpr (std::is_same_v<T, IfLetExpr>) {
-                // Desugar `if let Some(v) = expr { then } else { else }` directly to IrMatch!
-                IrMatch m;
-                m.scrutinee = lower_expr(e.scrutinee);
-                const auto scr_t = m.scrutinee->type;
-
-                IrMatchArm then_arm;
-                if (e.variant == "Some") {
-                    then_arm.pat_kind = IrMatchArm::PatKind::Some;
-                    if (sema_.types.is_option(scr_t)) {
-                        then_arm.binding_types.push_back(
-                            std::get<sema::OptionTypeSem>(sema_.types.get(scr_t).kind).inner);
-                    }
-                } else if (e.variant == "Ok") {
-                    then_arm.pat_kind = IrMatchArm::PatKind::Ok;
-                    if (sema_.types.is_result(scr_t)) {
-                        then_arm.binding_types.push_back(
-                            std::get<sema::ResultTypeSem>(sema_.types.get(scr_t).kind).ok);
-                    }
-                } else {
-                    then_arm.pat_kind = IrMatchArm::PatKind::Err;
-                    if (sema_.types.is_result(scr_t)) {
-                        then_arm.binding_types.push_back(
-                            std::get<sema::ResultTypeSem>(sema_.types.get(scr_t).kind).err);
-                    }
-                }
-                if (!e.binding.empty()) then_arm.bindings.push_back(e.binding);
-                if (auto* tb = std::get_if<BlockExpr>(&ast_.exprs.get(e.then_branch.index).kind)) {
-                    for (auto s : tb->stmts) lower_stmt(s, then_arm.body_stmts);
-                    if (tb->tail.valid()) then_arm.body_tail = lower_expr(tb->tail);
-                }
-                m.arms.push_back(std::move(then_arm));
-
-                IrMatchArm else_arm;
-                else_arm.pat_kind = IrMatchArm::PatKind::Wildcard;
-                if (e.else_branch.valid()) {
-                    if (auto* eb = std::get_if<BlockExpr>(&ast_.exprs.get(e.else_branch.index).kind)) {
-                        for (auto s : eb->stmts) lower_stmt(s, else_arm.body_stmts);
-                        if (eb->tail.valid()) else_arm.body_tail = lower_expr(eb->tail);
-                    } else {
-                        else_arm.body_tail = lower_expr(e.else_branch);
-                    }
-                }
-                m.arms.push_back(std::move(else_arm));
-                return std::make_unique<IrExpr>(IrExpr{ty, std::move(m)});
             } else if constexpr (std::is_same_v<T, MatchExpr>) {
-                IrMatch m;
-                m.scrutinee = lower_expr(e.scrutinee);
-                const auto scr_t = m.scrutinee->type;
+                IrMatch match;
+                match.scrutinee = lower_expr(e.scrutinee);
                 for (const auto& arm : e.arms) {
-                    IrMatchArm ia;
-                    std::visit(
-                        [&](const auto& p) {
-                            using P = std::decay_t<decltype(p)>;
-                            if constexpr (std::is_same_v<P, WildcardPat>) {
-                                ia.pat_kind = IrMatchArm::PatKind::Wildcard;
-                            } else if constexpr (std::is_same_v<P, IntPat>) {
-                                ia.pat_kind = IrMatchArm::PatKind::Int;
-                                ia.int_val = p.value;
-                            } else if constexpr (std::is_same_v<P, BoolPat>) {
-                                ia.pat_kind = IrMatchArm::PatKind::Bool;
-                                ia.int_val = p.value ? 1 : 0;
-                            } else if constexpr (std::is_same_v<P, VariantPat>) {
-                                ia.bindings = p.bindings;
-                                if (sema_.types.is_option(scr_t) && p.variant == "Some") {
-                                    ia.pat_kind = IrMatchArm::PatKind::Some;
-                                    ia.binding_types.push_back(
-                                        std::get<sema::OptionTypeSem>(sema_.types.get(scr_t).kind).inner);
-                                } else if (sema_.types.is_option(scr_t) && p.variant == "None") {
-                                    ia.pat_kind = IrMatchArm::PatKind::None;
-                                } else if (sema_.types.is_result(scr_t) && p.variant == "Ok") {
-                                    ia.pat_kind = IrMatchArm::PatKind::Ok;
-                                    ia.binding_types.push_back(
-                                        std::get<sema::ResultTypeSem>(sema_.types.get(scr_t).kind).ok);
-                                } else if (sema_.types.is_result(scr_t) && p.variant == "Err") {
-                                    ia.pat_kind = IrMatchArm::PatKind::Err;
-                                    ia.binding_types.push_back(
-                                        std::get<sema::ResultTypeSem>(sema_.types.get(scr_t).kind).err);
-                                } else {
-                                    const bool is_union = sema_.types.is_error_union(scr_t);
-                                    std::optional<sema::SemTypeId> qualifier;
-                                    if (is_union && !p.enum_name.empty()) {
-                                        if (!current_pkg_.empty()) qualifier = sema_.symbols.lookup_type(current_pkg_ + "." + p.enum_name);
-                                        if (!qualifier) qualifier = sema_.symbols.lookup_type(p.enum_name);
-                                    }
-                                    const auto found = sema_.types.find_enum_variant(scr_t, p.variant, qualifier);
-                                    if (found.owner == sema::kInvalidType) return;
-                                    ia.pat_kind = is_union ? IrMatchArm::PatKind::ErrorUnionVariant : IrMatchArm::PatKind::EnumVariant;
-                                    ia.enum_type = found.owner;
-                                    ia.union_member_idx = sema_.types.error_union_member_index(scr_t, found.owner);
-                                    ia.int_val = static_cast<int64_t>(found.index);
-                                    const auto& en = std::get<sema::EnumTypeSem>(sema_.types.get(found.owner).kind);
-                                    ia.binding_types = en.variants[found.index].payload_types;
-                                }
-                            }
-                        },
-                        arm.pat.kind);
-                    if (auto* blk = std::get_if<BlockExpr>(&ast_.exprs.get(arm.body.index).kind)) {
-                        for (auto s : blk->stmts) lower_stmt(s, ia.body_stmts);
-                        if (blk->tail.valid()) ia.body_tail = lower_expr(blk->tail);
-                    } else {
-                        ia.body_tail = lower_expr(arm.body);
-                    }
-                    m.arms.push_back(std::move(ia));
+                    IrMatchArm lowered;
+                    lowered.plan = *sema_.pattern(arm.pat, current_mono_fn_);
+                    if (arm.guard.valid()) lowered.guard = lower_expr(arm.guard);
+                    lowered.body_tail = lower_expr(arm.body);
+                    match.arms.push_back(std::move(lowered));
                 }
-                return std::make_unique<IrExpr>(IrExpr{ty, std::move(m)});
+                return std::make_unique<IrExpr>(IrExpr{ty, std::move(match)});
             } else if constexpr (std::is_same_v<T, WithExpr>) {
                 IrWithExpr w;
                 cleanup_scopes_.emplace_back();

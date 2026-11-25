@@ -205,9 +205,31 @@ void test_order_demo_llvm() {
     check(p1 != std::string::npos && p2 != std::string::npos && p1 < p2, "defer must execute LIFO");
 }
 
+std::string full_features_fixture(const TestSources& fixtures) {
+    std::ifstream source(std::string(KEELC_EXAMPLE_DIR) + "/full_features_demo.keel");
+    std::ostringstream input;
+    input << source.rdbuf();
+    auto text = input.str();
+    const std::string dead_arm = "            _ => -9,\n";
+    const auto offset = text.find(dead_arm);
+    check(offset != std::string::npos, "legacy full-features fixture has the redundant error-union arm");
+    if (offset != std::string::npos) text.erase(offset, dead_arm.size());
+    return fixtures.put("full_features_demo.keel", text);
+}
+
 void test_full_features_demo_llvm() {
     int rc = -1;
-    const std::string path = std::string(KEELC_EXAMPLE_DIR) + "/full_features_demo.keel";
+    {
+        keel::DiagEngine diag;
+        keel::driver::LoadedProgram program;
+        const auto example = std::string(KEELC_EXAMPLE_DIR) + "/full_features_demo.keel";
+        check(keel::driver::ModuleLoader(diag).load(example, program), "original example still parses");
+        (void)keel::sema::Checker(program.ast, diag).check(program.merged_file);
+        check(std::ranges::any_of(diag.diagnostics(), [](const auto& d) { return d.code == "E0847"; }),
+              "the legacy fallback after complete enum coverage is unreachable");
+    }
+    const TestSources fixture("full_features");
+    const auto path = full_features_fixture(fixture);
     const std::string out = compile_and_run_keel(path, "full_features", rc);
     check(rc == 0, "full_features_demo.keel should exit 0");
     check(out.find("order total with context: 112") != std::string::npos, "expected context total 112");
@@ -303,7 +325,8 @@ void test_issue21_step_dag_and_lazypath() {
 }
 
 void test_issue9_dual_track_and_type_metadata() {
-    const std::string path = std::string(KEELC_EXAMPLE_DIR) + "/full_features_demo.keel";
+    const TestSources fixture("full_features_dual_track");
+    const auto path = full_features_fixture(fixture);
     keel::DiagEngine diag;
     keel::driver::LoadedProgram prog;
     keel::driver::ModuleLoader loader(diag);
@@ -590,6 +613,89 @@ fn main() -> i64 {
         (void)keel::sema::Checker(context, errors).check(parsed);
         check(std::ranges::any_of(errors.diagnostics(), [&](const auto& d) { return d.code == expected; }),
               expected.c_str());
+    }
+}
+
+void test_structural_patterns() {
+    const TestSources sources("structural_patterns");
+    const auto path = sources.put("patterns.keel", R"(
+struct Point { x: i64, y: i64 }
+enum Shape { Left(i64), Right(i64) }
+@unique struct Ticket { value: i64 }
+impl Ticket { fn destroy(self) {} }
+struct Holder { ticket: Ticket }
+@no_suspend fn no() -> bool { return false }
+fn packet(data: []u8) -> i64 {
+    return match data {
+        [magic: 4, ver, len: 2, ..rest] =>
+            (magic[0] as i64) + (ver as i64) + (len[1] as i64) + rest.len,
+        [] => 0,
+        [head, .., last] => (head as i64) + (last as i64),
+        [_] => 1,
+    }
+}
+fn main() -> i64 {
+    let p = Point { x: 5, y: 6 }
+    let Point { x: a, y } = p
+    assert_eq(a + y, 11)
+    let value = match Shape.Right(7) {
+        Shape.Left(n) | Shape.Right(n) => n,
+    };
+    assert_eq(value, 7)
+    let candidate = Holder { ticket: Ticket { value: 43 } }
+    let guarded = match candidate {
+        Holder { ticket: move first } if no() => { first.destroy(); 0 },
+        Holder { ticket: move next } => { let n = next.value; next.destroy(); n },
+    };
+    assert_eq(guarded, 43)
+    let data: []u8 = [1, 2, 3, 4, 5, 6, 7, 8]
+    assert_eq(packet(data), 14)
+    if let [first, .., last] = "AZ" {
+        assert_eq((first as i64) + (last as i64), 155)
+    } else { return 1 }
+    let suffix = match "abcdef" {
+        [left: 2, ..middle, end: 2] => left ++ middle ++ end,
+        _ => "missing",
+    };
+    println(suffix)
+    return 0
+}
+)");
+    int rc = -1;
+    const auto output = compile_and_run_keel(path, "structural_patterns", rc);
+    check(rc == 0 && output == "abcdef\n", "struct, byte/slice, OR and deferred move patterns execute");
+
+    for (const auto& [program, expected] : std::vector<std::pair<std::string, std::string>>{
+             {"enum E { A(i64), B(i64) } fn f(x: E) { match x { .A(a) | .B(b) => {}, _ => {} } }", "E0840"},
+             {"enum E { A(i64), B(bool) } fn f(x: E) { match x { .A(a) | .B(a) => {} } }", "E0840"},
+             {"enum E { A(i64), B(i64) } fn f(x: E) { match x { .A(move a) | .B(a) => {} } }", "E0840"},
+             {"struct S { n: i64 } fn f(x: S) { match x { S { unknown, .. } => {} } }", "E0841"},
+             {"struct S { n: i64, b: i64 } fn f(x: S) { match x { S { n } => {} } }", "E0841"},
+             {"fn f(x: String) { match x { [..a, ..b] => {}, _ => {} } }", "E0842"},
+             {"fn f(x: String) { match x { [head: 0, ..] => {}, _ => {} } }", "E0843"},
+             {"fn f(x: []i64) { match x { [head: 2, ..] => {}, _ => {} } }", "E0843"},
+             {"fn f(x: bool) { match x { 0 => {}, _ => {} } }", "E0844"},
+             {"fn f(x: bool) { match x { b if move b => {}, _ => {} } }", "E0845"},
+             {"fn f(x: bool) { match x { mut b if { b = false; b } => {}, _ => {} } }", "E0845"},
+             {"fn slow() -> bool { return true } fn f(x: bool) { match x { _ if slow() => {}, _ => {} } }", "E0845"},
+             {"fn f(x: bool) { match x { true => {}, false if true => {} } }", "E0846"},
+             {"fn f(x: String) { match x { [_, ..] => {} } }", "E0846"},
+             {"fn f(x: bool) { match x { _ => {}, true if true => {} } }", "E0847"},
+             {"fn f(x: bool) { match x { false | true => {}, _ => {} } }", "E0847"},
+         }) {
+        const keel::SourceFile fixture("invalid_pattern.keel", program);
+        keel::DiagEngine errors;
+        keel::AstContext ast;
+        auto tokens = keel::Lexer(fixture, errors).tokenize();
+        auto file = keel::Parser(fixture, tokens, ast, errors).parse_file();
+        if (!errors.has_errors()) (void)keel::sema::Checker(ast, errors).check(file);
+        const auto diagnostic = std::ranges::find(errors.diagnostics(), expected, &keel::Diagnostic::code);
+        check(diagnostic != errors.diagnostics().end(), expected.c_str());
+        if (expected == "E0846" && diagnostic != errors.diagnostics().end()) {
+            const auto witness = program.find("String") != std::string::npos ? "[]" : "false";
+            check(diagnostic->message.find(std::string("missing witness: ") + witness) != std::string::npos,
+                "pattern exhaustiveness emits a concrete witness");
+        }
     }
 }
 
@@ -2300,6 +2406,7 @@ int main() {
     test_issue7_comptime_and_annotations();
     test_annotation_codegen();
     test_stage0_template_execution();
+    test_structural_patterns();
     test_issue8_tir_mgr_graph_and_policy();
     test_issue9_dual_track_and_type_metadata();
     test_issue21_step_dag_and_lazypath();

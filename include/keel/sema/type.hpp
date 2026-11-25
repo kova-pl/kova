@@ -661,6 +661,8 @@ private:
             } else if constexpr (std::is_same_v<T, PrimType>) {
                 return property == Property::NoEquality && !is_int(id) &&
                     id != bool_id_ && id != char_id_ && id != string_id_ && id != void_id_;
+            } else if constexpr (std::is_same_v<T, SliceTypeSem>) {
+                return property == Property::NoEquality || has(type.element);
             } else if constexpr (std::is_same_v<T, HeapRefSem>) {
                 return property == Property::Reference;
             } else {

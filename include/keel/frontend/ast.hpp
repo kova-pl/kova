@@ -15,11 +15,13 @@ struct TypeTag {};
 struct ExprTag {};
 struct StmtTag {};
 struct DeclTag {};
+struct PatternTag {};
 
 using TypeId = Handle<TypeTag>;
 using ExprId = Handle<ExprTag>;
 using StmtId = Handle<StmtTag>;
 using DeclId = Handle<DeclTag>;
+using PatternId = Handle<PatternTag>;
 
 struct AnnotationArgument {
     std::string name;
@@ -98,17 +100,34 @@ struct TypeNode {
 
 // ---------------- Match Patterns ----------------
 struct WildcardPat {};
-struct IntPat { int64_t value = 0; };
+struct IntPat { std::string literal; bool negative = false; bool character = false; };
 struct BoolPat { bool value = false; };
+enum class BindingMode { Read, Mut, Move };
+struct BindPat { std::string name; BindingMode mode = BindingMode::Read; };
 struct VariantPat {
-    std::string enum_name;   // empty for Ok / Err / Some / None
-    std::string variant;     // e.g. "Some", "None", "Ok", "Err", "NotFound"
-    std::vector<std::string> bindings;  // e.g. ["id"]
+    std::string enum_name;
+    std::string variant;
+    std::vector<PatternId> payload;
+    bool explicit_variant = false;
 };
+struct StructPat {
+    std::string name;
+    std::vector<std::pair<std::string, PatternId>> fields;
+    bool has_rest = false;
+};
+struct SlicePat {
+    struct Segment {
+        PatternId pattern;
+        std::string width;
+        bool is_rest = false;
+    };
+    std::vector<Segment> elements;
+};
+struct OrPat { std::vector<PatternId> alternatives; };
 
 struct MatchPattern {
     Span span{};
-    std::variant<WildcardPat, IntPat, BoolPat, VariantPat> kind;
+    std::variant<WildcardPat, IntPat, BoolPat, BindPat, VariantPat, StructPat, SlicePat, OrPat> kind;
 };
 
 // ---------------- Expressions ----------------
@@ -201,22 +220,16 @@ struct IfExpr {
     ExprId then_branch{};
     ExprId else_branch{};
 };
-struct IfLetExpr {
-    std::string variant;   // "Some", "Ok", "Err"
-    std::string binding;
-    ExprId scrutinee{};
-    ExprId then_branch{};
-    ExprId else_branch{};
-};
 struct MatchArm {
     Span span{};
-    MatchPattern pat;
+    PatternId pat;
     ExprId guard{};
     ExprId body{};
 };
 struct MatchExpr {
     ExprId scrutinee{};
     std::vector<MatchArm> arms;
+    bool from_if_let = false;
 };
 struct WithBinding {
     std::string name;  // built-in slot or named key, empty for memory-manager shorthand
@@ -233,7 +246,7 @@ struct ExprNode {
     std::variant<
         IntExpr, FloatExpr, StringExpr, CharExpr, BoolExpr, VoidExpr, ContextExpr, InferredVariantExpr,
         IdentExpr, UnaryExpr, NewExpr, BinaryExpr, CastExpr, CallExpr, IndexExpr, FieldExpr,
-        StructLitExpr, ArrayLitExpr, ClosureExpr, CatchExpr, BlockExpr, IfExpr, IfLetExpr,
+        StructLitExpr, ArrayLitExpr, ClosureExpr, CatchExpr, BlockExpr, IfExpr,
         MatchExpr, WithExpr, ComptimeExpr, ConstantExpr, BranchHintExpr, TemplateExpr, ErrorExpr>
         kind;
 };
@@ -245,6 +258,7 @@ struct LetStmt {
     std::vector<std::string> tuple_bindings;
     TypeId type{};
     ExprId init{};
+    PatternId pattern{};
 };
 struct AssignStmt {
     TokenKind op = TokenKind::Eq;
@@ -396,7 +410,9 @@ struct AstContext {
     Pool<ExprNode> exprs;
     Pool<StmtNode> stmts;
     Pool<DeclNode> decls;
+    Pool<MatchPattern> patterns;
 
+    PatternId add_pattern(MatchPattern node) { return PatternId{patterns.emplace(std::move(node))}; }
     TypeId add_type(TypeNode node) { return TypeId{types.emplace(std::move(node))}; }
     ExprId add_expr(ExprNode node) { return ExprId{exprs.emplace(std::move(node))}; }
     StmtId add_stmt(StmtNode node) { return StmtId{stmts.emplace(std::move(node))}; }
