@@ -16,7 +16,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #if defined(__linux__)
+#include <linux/openat2.h>
 #include <sys/random.h>
+#include <sys/syscall.h>
+#elif defined(__APPLE__)
+#include <sys/param.h>
 #endif
 #endif
 
@@ -466,7 +470,8 @@ static keel_io_err_t osfs_nt_child(keel_osfs_root_t* root, osfs_handle_t parent,
 }
 
 static keel_io_err_t osfs_open_dir(keel_osfs_root_t* root, osfs_handle_t parent,
-                                 const char* name, osfs_handle_t* out) {
+                                 const char* name, const char* relative, osfs_handle_t* out) {
+    (void)relative;
     bool is_dir;
     /* Keep each directory pinned with sharing that excludes deletion and
      * opening it for writes while we use it for relative name resolution. */
@@ -489,7 +494,8 @@ static keel_io_err_t osfs_create_dir(keel_osfs_root_t* root, osfs_handle_t paren
 }
 
 static keel_io_err_t osfs_open_file(keel_osfs_root_t* root, osfs_handle_t parent, const char* name,
-                                  bool write, bool exclusive, osfs_handle_t* out) {
+                                  const char* relative, bool write, bool exclusive, osfs_handle_t* out) {
+    (void)relative;
     bool is_dir;
     ACCESS_MASK access = write ? FILE_WRITE_DATA | FILE_APPEND_DATA : FILE_READ_DATA;
     if (exclusive) access |= DELETE;
@@ -504,8 +510,9 @@ static keel_io_err_t osfs_open_file(keel_osfs_root_t* root, osfs_handle_t parent
     return result;
 }
 
-static keel_io_err_t osfs_target(keel_osfs_root_t* root, osfs_handle_t parent, const char* name,
-                                bool allow_dir, bool remove) {
+static keel_io_err_t osfs_target(keel_osfs_root_t* root, osfs_handle_t parent, char* relative,
+                                const char* name, bool allow_dir, bool remove) {
+    (void)relative;
     osfs_handle_t handle;
     bool is_dir;
     keel_io_err_t result = osfs_nt_child(root, parent, name, remove ? DELETE : 0,
@@ -567,8 +574,9 @@ static void osfs_discard_temp(osfs_handle_t file, osfs_handle_t parent, const ch
 }
 
 static keel_io_err_t osfs_replace(keel_osfs_root_t* root, osfs_handle_t file, osfs_handle_t parent,
-                                  const char* temp_name, const char* name) {
+                                  const char* temp_name, char* relative, const char* name) {
     (void)temp_name;
+    (void)relative;
     struct {
         union { BOOLEAN replace; ULONG flags; } mode;
         HANDLE parent;
@@ -611,6 +619,10 @@ typedef int osfs_handle_t;
 
 struct keel_osfs_root {
     osfs_handle_t handle;
+#if defined(__APPLE__)
+    char canonical[MAXPATHLEN];
+    size_t canonical_len;
+#endif
 };
 
 static keel_io_err_t osfs_error(int error) {
@@ -619,6 +631,7 @@ static keel_io_err_t osfs_error(int error) {
         case EACCES:
         case EPERM:
         case ELOOP:
+        case EXDEV:
         case ENOTDIR: return KEEL_IO_PERMISSION_DENIED;
         case EROFS: return KEEL_IO_READ_ONLY;
         case ENAMETOOLONG:
@@ -636,30 +649,119 @@ static keel_io_err_t osfs_configure_root(keel_osfs_root_t* root, const char* pat
     do {
         root->handle = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     } while (root->handle < 0 && errno == EINTR);
-    return root->handle < 0 ? osfs_error(errno) : KEEL_IO_OK;
+    if (root->handle < 0) return osfs_error(errno);
+#if defined(__APPLE__)
+    if (fcntl(root->handle, F_GETPATH, root->canonical) != 0) return osfs_error(errno);
+    root->canonical_len = strlen(root->canonical);
+#endif
+    return KEEL_IO_OK;
+}
+
+#if defined(__linux__)
+static int osfs_open_beneath(osfs_handle_t root, const char* relative, int flags, mode_t mode) {
+    const struct open_how how = {
+        .flags = (uint64_t)flags,
+        .mode = mode,
+        .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
+    };
+    int fd;
+    do {
+        fd = (int)syscall(SYS_openat2, root, relative, &how, sizeof(how));
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0 && errno == EAGAIN) errno = EACCES;
+    return fd;
+}
+#endif
+
+static keel_io_err_t osfs_check_parent(keel_osfs_root_t* root, osfs_handle_t parent,
+                                      char* relative, const char* name) {
+#if defined(__APPLE__)
+    (void)relative;
+    (void)name;
+    /* Darwin lacks openat2. Check the live handle immediately before the
+     * leaf operation to narrow the concurrent-move window as far as the
+     * kernel permits. */
+    char canonical[MAXPATHLEN];
+    size_t prefix = root->canonical_len;
+    if (fcntl(parent, F_GETPATH, canonical) != 0 ||
+        strncmp(canonical, root->canonical, prefix) != 0 ||
+        (canonical[prefix] && canonical[prefix] != '/' && root->canonical[prefix - 1] != '/'))
+        return KEEL_IO_PERMISSION_DENIED;
+#elif defined(__linux__)
+    if (parent == root->handle) return KEEL_IO_OK;
+    /* Name-based mutations require a parent descriptor. Re-resolve its
+     * full prefix from the root and confirm it still names that directory. */
+    size_t split = (size_t)(name - relative) - 1;
+    relative[split] = '\0';
+    int resolved = osfs_open_beneath(root->handle, relative, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    int error = errno;
+    relative[split] = '/';
+    if (resolved < 0)
+        return error == ENOSYS ? KEEL_IO_OK : KEEL_IO_PERMISSION_DENIED;
+    struct stat actual, expected;
+    bool same = fstat(parent, &actual) == 0 && fstat(resolved, &expected) == 0 &&
+                actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino;
+    osfs_close(resolved);
+    if (!same) return KEEL_IO_PERMISSION_DENIED;
+#else
+    (void)root;
+    (void)parent;
+    (void)relative;
+    (void)name;
+#endif
+    return KEEL_IO_OK;
 }
 
 static keel_io_err_t osfs_open_dir(keel_osfs_root_t* root, osfs_handle_t parent,
-                                 const char* name, osfs_handle_t* out) {
+                                 const char* name, const char* relative, osfs_handle_t* out) {
+    int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#if defined(__linux__)
+    *out = osfs_open_beneath(root->handle, relative, flags, 0);
+    if (*out >= 0 || errno != ENOSYS) return *out < 0 ? osfs_error(errno) : KEEL_IO_OK;
+#elif defined(__APPLE__)
+    (void)relative;
+    keel_io_err_t confinement = osfs_check_parent(root, parent, NULL, NULL);
+    if (confinement != KEEL_IO_OK) return confinement;
+#else
     (void)root;
+    (void)relative;
+#endif
     do {
-        *out = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        *out = openat(parent, name, flags);
     } while (*out < 0 && errno == EINTR);
     return *out < 0 ? osfs_error(errno) : KEEL_IO_OK;
 }
 
 static keel_io_err_t osfs_create_dir(keel_osfs_root_t* root, osfs_handle_t parent, const char* name) {
+#if defined(__APPLE__)
+    keel_io_err_t result = osfs_check_parent(root, parent, NULL, NULL);
+    if (result != KEEL_IO_OK) return result;
+#else
     (void)root;
+#endif
     return mkdirat(parent, name, 0700) == 0 ? KEEL_IO_OK : osfs_error(errno);
 }
 
 static keel_io_err_t osfs_open_file(keel_osfs_root_t* root, osfs_handle_t parent, const char* name,
-                                  bool write, bool exclusive, osfs_handle_t* out) {
-    (void)root;
+                                  const char* relative, bool write, bool exclusive, osfs_handle_t* out) {
     int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
     flags |= write ? O_WRONLY | O_CREAT : O_RDONLY;
     if (exclusive) flags |= O_EXCL;
     int file;
+#if defined(__linux__)
+    file = osfs_open_beneath(relative ? root->handle : parent, relative ? relative : name,
+                             flags, write ? 0600 : 0);
+    if (file < 0 && errno != ENOSYS) return osfs_error(errno);
+    if (file < 0)
+#else
+    (void)relative;
+#if defined(__APPLE__)
+    keel_io_err_t confinement = osfs_check_parent(root, parent, NULL, NULL);
+    if (confinement != KEEL_IO_OK) return confinement;
+#else
+    (void)root;
+#endif
+#endif
     do {
         file = openat(parent, name, flags, 0600);
     } while (file < 0 && errno == EINTR);
@@ -677,9 +779,10 @@ static keel_io_err_t osfs_open_file(keel_osfs_root_t* root, osfs_handle_t parent
     return result;
 }
 
-static keel_io_err_t osfs_target(keel_osfs_root_t* root, osfs_handle_t parent, const char* name,
-                                bool allow_dir, bool remove) {
-    (void)root;
+static keel_io_err_t osfs_target(keel_osfs_root_t* root, osfs_handle_t parent, char* relative,
+                                const char* name, bool allow_dir, bool remove) {
+    keel_io_err_t result = osfs_check_parent(root, parent, relative, name);
+    if (result != KEEL_IO_OK) return result;
     struct stat stat;
     if (fstatat(parent, name, &stat, AT_SYMLINK_NOFOLLOW) != 0) return osfs_error(errno);
     if (S_ISLNK(stat.st_mode)) return KEEL_IO_PERMISSION_DENIED;
@@ -687,8 +790,11 @@ static keel_io_err_t osfs_target(keel_osfs_root_t* root, osfs_handle_t parent, c
     if (!S_ISREG(stat.st_mode) && !(is_dir && allow_dir)) return KEEL_IO_INVALID_PATH;
     /* unlinkat acts on the entry itself even if a racing writer substitutes
      * a symlink after fstatat. */
-    if (remove && unlinkat(parent, name, is_dir ? AT_REMOVEDIR : 0) != 0)
-        return osfs_error(errno);
+    if (remove) {
+        result = osfs_check_parent(root, parent, relative, name);
+        if (result != KEEL_IO_OK) return result;
+        if (unlinkat(parent, name, is_dir ? AT_REMOVEDIR : 0) != 0) return osfs_error(errno);
+    }
     return KEEL_IO_OK;
 }
 
@@ -735,9 +841,10 @@ static void osfs_discard_temp(osfs_handle_t file, osfs_handle_t parent, const ch
 }
 
 static keel_io_err_t osfs_replace(keel_osfs_root_t* root, osfs_handle_t file, osfs_handle_t parent,
-                                  const char* temp_name, const char* name) {
-    (void)root;
+                                  const char* temp_name, char* relative, const char* name) {
     (void)file;
+    keel_io_err_t result = osfs_check_parent(root, parent, relative, name);
+    if (result != KEEL_IO_OK) return result;
     return renameat(parent, temp_name, parent, name) == 0 ? KEEL_IO_OK : osfs_error(errno);
 }
 
@@ -850,12 +957,17 @@ static keel_io_err_t osfs_walk(keel_osfs_t* fs, keel_path_view_t path, bool mkdi
         }
         if (slash) *slash = '\0';
         osfs_handle_t child;
-        result = osfs_open_dir(walk->root, walk->parent, name, &child);
+        result = osfs_open_dir(walk->root, walk->parent, name, walk->storage, &child);
         if (result == KEEL_IO_NOT_FOUND && mkdir_all) {
+#if defined(__linux__)
+            result = osfs_check_parent(walk->root, walk->parent, walk->storage, name);
+            if (result != KEEL_IO_OK) return result;
+#endif
             result = osfs_create_dir(walk->root, walk->parent, name);
             if (result == KEEL_IO_OK || result == KEEL_IO_WOULD_BLOCK)
-                result = osfs_open_dir(walk->root, walk->parent, name, &child);
+                result = osfs_open_dir(walk->root, walk->parent, name, walk->storage, &child);
         }
+        if (slash) *slash = '/';
         if (result != KEEL_IO_OK) return result;
 #if defined(_WIN32)
         walk->ancestors[walk->depth++] = child;
@@ -873,7 +985,7 @@ static keel_io_err_t osfs_open_read(keel_osfs_t* fs, keel_path_view_t path, osfs
     osfs_walk_t walk = {0};
     keel_io_err_t result = osfs_walk(fs, path, false, &walk);
     if (result == KEEL_IO_OK)
-        result = osfs_open_file(walk.root, walk.parent, walk.leaf, false, false, file);
+        result = osfs_open_file(walk.root, walk.parent, walk.leaf, walk.storage, false, false, file);
     osfs_walk_close(&walk);
     return result;
 }
@@ -942,7 +1054,7 @@ keel_io_err_t keel_osfs_write_at(keel_osfs_t* fs, keel_path_view_t path, uint64_
     osfs_walk_t walk = {0};
     keel_io_err_t result = osfs_walk(fs, path, false, &walk);
     if (result == KEEL_IO_OK)
-        result = osfs_open_file(walk.root, walk.parent, walk.leaf, true, false, &file);
+        result = osfs_open_file(walk.root, walk.parent, walk.leaf, walk.storage, true, false, &file);
     size_t count = 0;
     if (result == KEEL_IO_OK) {
         result = osfs_write_from(file, offset, data, len, &count);
@@ -964,7 +1076,7 @@ static keel_io_err_t osfs_remove_entry(keel_osfs_t* fs, keel_path_view_t path, b
     osfs_walk_t walk = {0};
     keel_io_err_t result = osfs_walk(fs, path, false, &walk);
     if (result == KEEL_IO_OK)
-        result = osfs_target(walk.root, walk.parent, walk.leaf, allow_dir, true);
+        result = osfs_target(walk.root, walk.parent, walk.storage, walk.leaf, allow_dir, true);
     osfs_walk_close(&walk);
     return result;
 }
@@ -1033,7 +1145,7 @@ static keel_io_err_t osfs_write_atomic(void* ctx, bool read_only, keel_path_view
     osfs_walk_t walk = {0};
     keel_io_err_t result = osfs_walk(ctx, path, false, &walk);
     if (result == KEEL_IO_OK) {
-        result = osfs_target(walk.root, walk.parent, walk.leaf, false, false);
+        result = osfs_target(walk.root, walk.parent, walk.storage, walk.leaf, false, false);
         if (result == KEEL_IO_NOT_FOUND) result = KEEL_IO_OK;
     }
     if (result != KEEL_IO_OK) {
@@ -1051,7 +1163,11 @@ static keel_io_err_t osfs_write_atomic(void* ctx, bool read_only, keel_path_view
             result = KEEL_IO_WOULD_BLOCK;
             continue;
         }
-        result = osfs_open_file(walk.root, walk.parent, name, true, true, &file);
+#if defined(__linux__)
+        result = osfs_check_parent(walk.root, walk.parent, walk.storage, walk.leaf);
+        if (result != KEEL_IO_OK) break;
+#endif
+        result = osfs_open_file(walk.root, walk.parent, name, NULL, true, true, &file);
         if (result != KEEL_IO_WOULD_BLOCK) break;
     }
     if (result == KEEL_IO_OK) {
@@ -1059,8 +1175,15 @@ static keel_io_err_t osfs_write_atomic(void* ctx, bool read_only, keel_path_view
         result = osfs_write_from(file, 0, data, len, &count);
         if (result == KEEL_IO_OK) result = osfs_flush(file);
         if (result == KEEL_IO_OK)
-            result = osfs_replace(walk.root, file, walk.parent, name, walk.leaf);
-        if (result != KEEL_IO_OK) osfs_discard_temp(file, walk.parent, name);
+            result = osfs_replace(walk.root, file, walk.parent, name, walk.storage, walk.leaf);
+        if (result != KEEL_IO_OK) {
+#if !defined(_WIN32)
+            keel_io_err_t confinement = osfs_check_parent(walk.root, walk.parent, walk.storage, walk.leaf);
+            if (confinement != KEEL_IO_OK) result = confinement;
+            else
+#endif
+                osfs_discard_temp(file, walk.parent, name);
+        }
         osfs_close(file);
     }
     osfs_walk_close(&walk);

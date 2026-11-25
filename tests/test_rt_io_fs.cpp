@@ -743,6 +743,36 @@ void test_osfs_confinement() {
     require(actual == "outside", "outside sentinel was modified");
 }
 
+#if defined(__APPLE__) || defined(__linux__)
+void test_osfs_root_path_identity() {
+    FsFixture fixture;
+    auto disk = keel_osfs_as_fs(&fixture.os);
+    require(fs::create_directory(fixture.root / "directory"), "create a nested directory");
+    require(atomic_write(disk, "directory/record", "original") == KEEL_IO_OK &&
+                bounded_read(disk, "directory//./record") == "original",
+            "open a normalized nested path from the root");
+
+    const auto moved = fixture.scratch / "root-neighbor";
+    fs::rename(fixture.root, moved);
+    require(fs::create_directory(fixture.root), "recreate the original root pathname");
+    std::ofstream(fixture.root / "record") << "different directory";
+#if defined(__APPLE__)
+    // The sibling shares the original path prefix but is outside its boundary.
+    assert_blocked(&fixture.os, "directory/record");
+    require(keel_osfs_mkdir_all(&fixture.os, path_view("directory/new")) == KEEL_IO_PERMISSION_DENIED &&
+                !fs::exists(moved / "directory" / "new"), "Darwin rejects the moved parent");
+    require(fs::exists(moved / "directory" / "record"), "Darwin preserves the moved directory entry");
+#else
+    require(bounded_read(disk, "directory/record") == "original",
+            "Linux resolves the full path relative to the original root descriptor");
+    uint8_t byte;
+    size_t count;
+    require(keel_osfs_read_at(&fixture.os, path_view("record"), 0, &byte, 1, &count) ==
+                KEEL_IO_NOT_FOUND, "Linux never reopens the old root pathname");
+#endif
+}
+#endif
+
 void test_osfs_atomic_visibility() {
     FsFixture fixture;
     auto disk = keel_osfs_as_fs(&fixture.os);
@@ -821,6 +851,9 @@ int main() {
     test_legacy_offload();
     test_osfs_and_mounts();
     test_osfs_confinement();
+#if defined(__APPLE__) || defined(__linux__)
+    test_osfs_root_path_identity();
+#endif
     test_osfs_atomic_visibility();
     return 0;
 }
