@@ -52,6 +52,10 @@ static int64_t after(int64_t ns) {
     return static_cast<int64_t>(keel_monotonic_now_ns()) + ns;
 }
 
+static void announce_park(void* arg, keel_switch_stage_t stage) {
+    if (stage == KEEL_SWITCH_BEFORE_PARK) keel_completion_signal(static_cast<keel_completion_t*>(arg));
+}
+
 static constexpr int item_count = 6'000;
 static constexpr int producer_count = 6;
 
@@ -178,21 +182,35 @@ struct SelectRace {
     int64_t output = -1;
     size_t winner = KEEL_SELECT_NO_ARM;
     keel_wait_status_t status = 0;
+    bool sending = false;
 };
 
-static void select_receives(void* arg) {
+static void select_channels(void* arg) {
     auto& race = *static_cast<SelectRace*>(arg);
-    const keel_select_arm_t arms[]{
+    keel_select_arm_t arms[]{
         {.kind = KEEL_SELECT_RECV, .as = {.recv = {race.channels[0], &race.output}}},
         {.kind = KEEL_SELECT_RECV, .as = {.recv = {race.channels[1], &race.output}}},
         {.kind = KEEL_SELECT_CANCEL, .as = {.cancel = &race.cancel}},
         {.kind = KEEL_SELECT_DEADLINE, .as = {.deadline_ns = after(300'000)}},
     };
+    if (race.sending) {
+        arms[0] = {.kind = KEEL_SELECT_SEND, .as = {.send = {race.channels[0], 1}}};
+        arms[1] = {.kind = KEEL_SELECT_SEND, .as = {.send = {race.channels[1], 2}}};
+    }
     keel_completion_signal(&race.started);
     race.status = keel_select_wait(arms, 4, nullptr, 0, &race.winner);
 }
 
-static void test_select_races() {
+static void supply_select_resource(keel_mpmc_chan_t* channel, int64_t value, bool sending) {
+    if (sending) {
+        int64_t removed = -1;
+        check(keel_mpmc_chan_try_recv(channel, &removed) && removed == 0, "release occupied select send slot");
+    } else {
+        check(keel_mpmc_chan_try_send(channel, value), "racing send supplies a select receive");
+    }
+}
+
+static void test_select_races(bool sending) {
     auto* ws = keel_ws_sched_create(4, 0);
     check(ws, "create select race scheduler");
     auto* left = keel_mpmc_chan_create(1);
@@ -200,19 +218,24 @@ static void test_select_races() {
     check(left && right, "create select race channels");
     for (int i = 0; i < 500; ++i) {
         SelectRace race{{left, right}, {}, {}};
+        race.sending = sending;
+        if (sending) {
+            check(keel_mpmc_chan_try_send(left, 0) && keel_mpmc_chan_try_send(right, 0),
+                  "occupy both select send slots");
+        }
         keel_cancel_init(&race.cancel, nullptr, 0);
         keel_completion_init(&race.started);
-        check(keel_ws_sched_spawn(ws, select_receives, &race) == KEEL_SPAWN_OK, "spawn select");
+        check(keel_ws_sched_spawn(ws, select_channels, &race) == KEEL_SPAWN_OK, "spawn select");
         check(keel_completion_wait(&race.started, nullptr, after(second)) == KEEL_WAIT_OK, "select starts");
         std::thread competitor([&] {
             if (i % 2 == 0) keel_cancel_trigger(&race.cancel);
-            check(keel_mpmc_chan_try_send(right, 2), "right racing send");
+            supply_select_resource(right, 2, sending);
         });
-        check(keel_mpmc_chan_try_send(left, 1), "left racing send");
+        supply_select_resource(left, 1, sending);
         competitor.join();
         check(keel_ws_sched_wait_idle(ws, after(second)), "racing selection drains");
         if (race.status == KEEL_WAIT_OK) {
-            check(race.winner < 2 && race.output == static_cast<int64_t>(race.winner + 1),
+            check(race.winner < 2 && (sending || race.output == static_cast<int64_t>(race.winner + 1)),
                   "winning arm reports the transferred message");
         } else {
             check(race.output == -1 &&
@@ -223,7 +246,8 @@ static void test_select_races() {
         for (size_t arm = 0; arm < 2; ++arm) {
             int64_t value = -1;
             bool remains = keel_mpmc_chan_try_recv(race.channels[arm], &value);
-            check(remains == (race.status != KEEL_WAIT_OK || race.winner != arm), "select losing arm preserved");
+            bool won = race.status == KEEL_WAIT_OK && race.winner == arm;
+            check(remains == (sending ? won : !won), "only the winning arm committed its transfer");
             if (remains) check(value == static_cast<int64_t>(arm + 1), "remaining message is exact");
             check(!keel_mpmc_chan_try_recv(race.channels[arm], nullptr), "no phantom message");
         }
@@ -238,6 +262,8 @@ struct ChannelFamilies {
     keel_watch_i64_t watch;
     keel_broadcast_i64_t broadcast;
     keel_completion_t ready;
+    keel_completion_t watch_parked;
+    keel_completion_t broadcast_parked;
     keel_completion_t sent;
 };
 
@@ -253,17 +279,22 @@ static void receive_channel_families(void* arg) {
           KEEL_WAIT_OK && value == 30, "oneshot value crosses carriers");
     check(keel_oneshot_i64_recv_wait(&channels.oneshot, &value, nullptr, 0) ==
           KEEL_SYNC_WAIT_CLOSED && value == 30, "oneshot consumption is terminal");
+    keel_carrier_set_switch_observer(announce_park, &channels.watch_parked);
     check(keel_watch_i64_changed_wait(&channels.watch, &version, &value, nullptr, after(second)) ==
           KEEL_WAIT_OK && version == 2 && value == 20, "watch observes new version");
+    keel_carrier_set_switch_observer(announce_park, &channels.broadcast_parked);
+    check(keel_broadcast_i64_recv_wait(&channels.broadcast, &cursor, &value, nullptr, nullptr, after(second)) ==
+          KEEL_WAIT_OK && cursor == 1 && value == -10, "broadcast wakes a parked subscriber");
+    keel_carrier_set_switch_observer(nullptr, nullptr);
     check(keel_completion_wait(&channels.sent, nullptr, after(second)) == KEEL_WAIT_OK,
           "broadcast producer finished");
     value = -1;
     uint64_t skipped = 0;
     check(keel_broadcast_i64_recv_wait(&channels.broadcast, &cursor, &value, &skipped, nullptr, after(second)) ==
-          KEEL_SYNC_WAIT_LAGGED && cursor == 4 && skipped == 4 && value == -1, "broadcast lag advances cursor only");
+          KEEL_SYNC_WAIT_LAGGED && cursor == 5 && skipped == 4 && value == -1, "broadcast lag advances cursor only");
     check(keel_broadcast_i64_recv_wait(&channels.broadcast, &cursor, &value, &skipped, nullptr, after(second)) ==
-          KEEL_WAIT_OK && cursor == 5 && value == 4, "broadcast resumes at retained value");
-    uint64_t independent = 4;
+          KEEL_WAIT_OK && cursor == 6 && value == 4, "broadcast resumes at retained value");
+    uint64_t independent = 5;
     check(keel_broadcast_i64_try_recv(&channels.broadcast, &independent, &value, nullptr) == KEEL_BCAST_OK &&
           value == 4, "second broadcast subscriber reads independently");
 }
@@ -273,7 +304,12 @@ static void send_channel_families(void* arg) {
     check(keel_completion_wait(&channels.ready, nullptr, after(second)) == KEEL_WAIT_OK, "receiver starts");
     check(keel_oneshot_i64_send(&channels.oneshot, 30), "single accepted oneshot send");
     check(!keel_oneshot_i64_send(&channels.oneshot, 31), "second oneshot send rejected");
+    check(keel_completion_wait(&channels.watch_parked, nullptr, after(second)) == KEEL_WAIT_OK,
+          "watch waiter reaches carrier park before send");
     keel_watch_i64_send(&channels.watch, 20);
+    check(keel_completion_wait(&channels.broadcast_parked, nullptr, after(second)) == KEEL_WAIT_OK,
+          "broadcast waiter reaches carrier park before send");
+    keel_broadcast_i64_send(&channels.broadcast, -10);
     for (int i = 0; i < 20; ++i) keel_broadcast_i64_send(&channels.broadcast, i);
     keel_completion_signal(&channels.sent);
 }
@@ -287,6 +323,8 @@ static void test_channel_families() {
         keel_watch_i64_init(&channels.watch, 10);
         keel_broadcast_i64_init(&channels.broadcast);
         keel_completion_init(&channels.ready);
+        keel_completion_init(&channels.watch_parked);
+        keel_completion_init(&channels.broadcast_parked);
         keel_completion_init(&channels.sent);
         auto os_task = raw_receiver ? receive_channel_families : send_channel_families;
         auto ws_task = raw_receiver ? send_channel_families : receive_channel_families;
@@ -318,10 +356,6 @@ static void test_channel_families() {
     uint64_t cursor = 0;
     check(keel_broadcast_i64_recv_wait(&broadcast, &cursor, &value, nullptr, nullptr, after(1'000'000)) ==
           KEEL_SYNC_WAIT_TIMED_OUT && cursor == 0 && value == -1, "empty broadcast times out");
-}
-
-static void announce_park(void* arg, keel_switch_stage_t stage) {
-    if (stage == KEEL_SWITCH_BEFORE_PARK) keel_completion_signal(static_cast<keel_completion_t*>(arg));
 }
 
 struct LockHandoff {
@@ -814,7 +848,8 @@ int main() {
     test_cancel_subscriptions();
     test_mpmc_cross_carrier();
     test_select_arms();
-    test_select_races();
+    test_select_races(false);
+    test_select_races(true);
     test_channel_families();
     test_lock_handoffs();
     test_comutex_contention();
