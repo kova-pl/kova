@@ -23,21 +23,24 @@ bool ModuleLoader::load(const std::string& entry_path, LoadedProgram& out) {
 std::string ModuleLoader::resolve_import_path(const std::string& current_file,
                                               const std::vector<std::string>& import_path) const {
     if (import_path.empty()) return {};
-    if (import_path == std::vector<std::string>{"std", "mem"}) {
-        for (auto dir = fs::path(current_file).parent_path(); !dir.empty();) {
-            const auto standard_mem = dir / "std/mem/mem.keel";
-            if (fs::exists(standard_mem)) return fs::weakly_canonical(standard_mem).string();
-            if (dir == dir.parent_path()) break;
-            dir = dir.parent_path();
-        }
-        const auto standard_mem = fs::path(__FILE__).parent_path().parent_path().parent_path() / "std/mem/mem.keel";
-        if (fs::exists(standard_mem)) return fs::weakly_canonical(standard_mem).string();
-        return {};
-    }
-    if (import_path[0] == "std") return {};
-
     fs::path rel;
     for (const auto& part : import_path) rel /= part;
+    if (import_path.front() == "std") {
+        const auto source_root = fs::path(__FILE__).parent_path().parent_path().parent_path();
+        for (const auto* extension : {".keel", ".bmeta"}) {
+            const auto nested = rel / (import_path.back() + extension);
+            for (auto dir = fs::path(current_file).parent_path(); !dir.empty(); dir = dir.parent_path()) {
+                const auto candidate = dir / nested;
+                if (fs::is_regular_file(candidate)) return fs::weakly_canonical(candidate).string();
+                if (dir == dir.parent_path()) break;
+            }
+            if (fs::is_regular_file(nested)) return fs::weakly_canonical(nested).string();
+            const auto bundled = source_root / nested;
+            if (fs::is_regular_file(bundled)) return fs::weakly_canonical(bundled).string();
+        }
+        return {};
+    }
+
     const std::vector<fs::path> candidates{
         fs::path(current_file).parent_path() / rel,
         fs::path(root_dir_) / rel,
@@ -101,9 +104,12 @@ bool ModuleLoader::load_file(const std::string& path, LoadedProgram& out) {
 
     // Recursively load imported modules before appending current file's decls (topological order)
     for (const auto& imp : parsed.imports) {
-        if (imp.path.empty() || (imp.path[0] == "std" && imp.path != std::vector<std::string>{"std", "mem"})) continue;
+        if (imp.path.empty()) continue;
         std::string resolved = resolve_import_path(path, imp.path);
         if (resolved.empty()) {
+            // Intrinsic modules may have no source package.
+            if (imp.path == std::vector<std::string>{"std", "io"} ||
+                imp.path == std::vector<std::string>{"std", "build"}) continue;
             std::string joined;
             for (size_t i = 0; i < imp.path.size(); ++i) {
                 if (i > 0) joined += '.';

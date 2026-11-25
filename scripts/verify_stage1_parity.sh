@@ -64,6 +64,7 @@ case "$gate" in
             printf '%s requires Stage-1 and cannot be combined with --stage0-only\n' "--gate=$gate" >&2
             exit 2
         fi
+        require_compiler "$stage0"
         require_compiler "$stage1"
         ;;
 esac
@@ -260,6 +261,15 @@ verify_issue5() {
     verify_stage1 check core_i5_neg_move_defer.keel
 }
 
+verify_runtime() {
+    local module runtime="$root_dir/tests/fixtures/runtime_vthread"
+    for module in task sync io fs mem; do
+        verify check "$root_dir/std/$module/$module.keel" 0
+    done
+    verify run "$runtime/vthread_demo.keel" 0
+    verify run "$runtime/std_runtime_demo.keel" 0
+}
+
 report_summary() {
     printf '%d/%d cases passed\n' "$((total - failures))" "$total"
     ((failures == 0))
@@ -273,6 +283,7 @@ case "$gate" in
         verify_issue3
         verify_issue4
         verify_issue5
+        verify_runtime
         ;;
 esac
 if [[ $gate != step12 && $gate != all ]]; then
@@ -299,16 +310,16 @@ else
     )
 fi
 
-if [[ $gate == all ]]; then
-    positives+=("$root_dir/tests/fixtures/runtime_vthread/vthread_demo.keel")
-fi
-
 for source in "${positives[@]}"; do
     case "$source" in
         "$examples/test_suite_demo.keel") verify test "$source" 0 ;;
         *) verify run "$source" 0 ;;
     esac
 done
+
+if [[ $gate == all ]]; then
+    verify_runtime
+fi
 
 verify check "$fixtures/neg_import_cycle/a.keel" 1 E0150
 for source in "$fixtures"/neg_*.keel; do
