@@ -1,6 +1,6 @@
 # keelc (Stage-0 C++23 + Static LLVM 23 + Embedded LLD)
 
-`keelc` 是 **Keel（龙骨）v0.1** 的 Stage-0 宿主编译器（C++23），**静态链接 LLVM 23 并内嵌 `lld` ELF 链接器**：编译出的 `keelc` 二进制本身不依赖系统 `libLLVM.so` / `liblld.so`，也不调用外部 `cc` 或 `ld` 进程；同时仓库 `stage1/` 已包含通过三阶段固定点验证的纯 Keel 自举编译器（`keelc-stage1`）。
+`keelc` 是 **Keel（龙骨）v0.1** 的 Stage-0 宿主编译器（C++23），**链接 LLVM 23 并内嵌 `lld`（支持 ELF / Mach-O / COFF 多目标链接）**：编译出的 `keelc` 二进制不依赖外部 `cc` 或 `ld` 进程（Linux 下静态链接实现零 `libLLVM.so` / `liblld.so` 依赖）；同时仓库 `stage1/` 已包含通过三阶段固定点验证的纯 Keel 自举编译器（`keelc-stage1`）。
 
 ## 语言教程与官方文档 (`docs/`)
 
@@ -39,7 +39,7 @@ keel_sema     (include/keel/sema,     src/sema)     ── TypePool, SymbolTable
       ▲
 keel_ir       (include/keel/ir,       src/ir)       ── Typed IR, LIFO defer + context/mem 清理, 错误联合提升, if let 降级
       ▲
-keel_codegen  (include/keel/codegen,  src/codegen)  ── Static LLVM 23 (IR → .o) + 进程内 lldELF 链接器 + 溢出检查内建指令
+keel_codegen  (include/keel/codegen,  src/codegen)  ── LLVM 23 (IR → .o) + 进程内 lld (ELF/Mach-O/COFF) 链接器 + 溢出检查内建指令
       ▲
 keel_driver   (include/keel/driver,   src/driver)   ── 多文件 ModuleLoader (拓扑排序/循环依赖检测) + CLI (check / build / run)
 

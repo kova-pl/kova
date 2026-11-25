@@ -203,9 +203,9 @@ struct CoreCounterShard {
 
 | Keel 源码参数形式 | 类型性质前提 | 发射的 LLVM IR 指针属性（当 ABI 采用地址传递时） | 安全性证明与边界说明 |
 | :---- | :---- | :---- | :---- |
-| `x: T（默认只读借用）` | `T` 为 `@value` 或不含内部可变原语（`!CONTAINS_INTERIOR_MUT`） | `readonly nocapture noundef nonnull align(A)` | MVS 保证调用期间无可变别名写入该对象，且非 `@view` 返回值不捕获局部借用指针；LLVM 可将循环内重复字段读取安全外提至寄存器（LICM） |
-| `x: T（默认只读借用）` | `T` 内部含 `Mutex` / `Atomic*` 等内部可变同步原语 | `nocapture noundef nonnull align(A)`（**严禁发射 `readonly`！**） | 即使源码签名为只读借用，底层同步原语仍会通过合法并发协议修改内部锁字或原子计数；若误标 `readonly` 将导致 LLVM 错误删掉锁状态读取 |
-| `mut x: T（独占可变借用）` | 经 MVS 检查器验证无重叠别名 | `noalias nocapture noundef nonnull align(A)` | 独占写契约与 LLVM `noalias`（基于访问域 Scoped NoAlias）精确同构，解锁激进的死存储消除（DSE）与跨调用寄存器驻留 |
+| **`x: T`（默认只读借用）** | 经语义与效应分析证明 `T` 不含内部可变原语（`!CONTAINS_INTERIOR_MUT`）且无逃逸写别名 | `readonly nocapture noundef nonnull align(A)` | 仅在后端证明调用期间不存在通过任何别名的写入时方可发射 `readonly`（LLVM 属性按 LLVM 自身语义证明，而非仅凭源码 MVS 标签直接推出） |
+| **`x: T`（默认只读借用）** | `T` 内部含 `Mutex` / `Atomic*` 等内部可变同步原语 | `nocapture noundef nonnull align(A)`（**严禁发射 `readonly`！**） | 即使源码签名为只读借用，底层同步原语仍会通过合法并发协议修改内部锁字或原子计数；若误标 `readonly` 将导致 LLVM 错误删掉锁状态读取 |
+| **`mut x: T`（独占可变借用）** | 经语义检查证明无重叠别名 | `noalias nocapture noundef nonnull align(A)` | 仅在后端证明独占写无重叠别名时发射 `noalias`，解锁死存储消除（DSE）与寄存器驻留 |
 | `@no_alloc @pure fn` | 已通过阶段六静态零分配与纯度验证 | 函数级 `memory(argmem: read)`（或纯标量参数时 `memory(none)`）+ `nosync nounwind willreturn`（若确认无 `trap`/死循环） | 允许编译器对重复纯函数调用执行公共子表达式消除（CSE）与死调用删除 |
 
 ### 4.5 原生 C FFI 与有栈协程安全交互注解：`@extern(...)` 与 `@export(...)`
@@ -280,29 +280,34 @@ import std.meta.AnnotTarget
 
 | 注解名称 | 层级 | 允许附着目标 | 前端 / TIR 静态检查动作 | 极速 Debug 原生轨道行为 | 生产 AOT / LLVM 映射 | .bmeta 影响 |
 | :---- | :---- | :---- | :---- | :---- | :---- | :---- |
-| **`@value`** | T0 | `struct, enum` | 递归验证全字段深层不可变；自动授予 `CopyFrom + Send + Share` | 内联平铺存储，按值复制 | 标量拆解（SROA），只读传参 readonly | 写入类型身份与布局 |
-| **`@view`** **`@borrow`** T0 `函数返回类型` 声明返回 `@view` 或 `[]T`/`[]mut T` 精确绑定的输入参数子集（或 static），校验无未声明参数借用混入 调用点冻结对应实参写权限与销毁 零运行期开销，编译期静态擦除 写入函数返回借用源契约摘要  | T0 | `struct` | 允许含 `[]T`；静态封死 `new` 堆化、嵌堆字段与跨脱离协程逃逸 | 栈帧分配，追踪借用源 | 纯栈寄存器/切片对表示，零堆分配 | 写入栈专用借用契约 |
-| **`@pure`** | T0 | `fn, 函数类型` | 禁读外部 `context` 槽位与可变全局状态；校验被调纯度闭包 | 记录纯度摘要 | 满足零分配时发射 memory(argmem: read) | 写入公共效果摘要 |
-| **`@no_alloc`** | T0 | `fn, 函数类型` | 沿调用图静态拦截 `new`、动态扩容、长串分配与装箱 | 运行期零分配核验 | 消除分配器慢路径分支 | 写入公共效果摘要 **`@may_suspend`** T0 `trait 方法, fn, 函数类型` 标记可挂起/阻塞当前执行载体；拦截未标注接口内调用挂起原语及持 MutexGuard 挂起 保持一致调用与挂起检查 生成载体挂起安全点元数据 写入公共效果极性摘要 **`@derive`** T0 `struct, enum` 触发编译器内建安全契约合成（如 @derive(copy\_from) 递归跨池深拷贝 + 运行期引用环检测 trap） 编译期展开并执行完整 TIR 校验 内联或共享生成方法 派生的公开 Trait 实现进入 .bmeta  |
+| **`@value`**（已移除） | T0 | `struct, enum`（历史） | 方案 A 已移除 `@value`：所有 `struct`/`enum` 默认纯值，纯数据性质由字段自动推导 | — | — | — |
+| **`@unique`** | T0 | `struct, enum` | 标记独占资源/守卫；静态强制显式 `move` 转移，禁止隐式复制 | 栈/寄存器传递，跟踪初始化与移动状态 | 遵循目标 PCS 值传递，零额外标签 | 写入独占资源契约 |
+| **`@view`** | T0 | `struct` | 允许含 `[]T`；静态封死 `new` 堆化、嵌堆字段与跨脱离协程逃逸 | 栈帧分配，追踪借用源 | 纯栈寄存器/切片对表示，零堆分配 | 写入栈专用借用契约 |
+| **`@borrow`** | T0 | `函数返回类型` | 声明返回 `@view` 或 `[]T`/`[]mut T` 精确绑定的输入参数子集（或 `static`），校验无未声明参数借用混入 | 调用点冻结对应实参写权限与销毁 | 零运行期开销，编译期静态擦除 | 写入函数返回借用源契约摘要 |
+| **`@pure`** | T0 | `fn, 函数类型` | 禁读外部 `context` 槽位与可变全局状态；校验被调纯度闭包 | 记录纯度摘要 | 满足零分配时发射 `memory(argmem: read)` | 写入公共效果摘要 |
+| **`@no_alloc`** | T0 | `fn, 函数类型` | 沿调用图静态拦截 `new`、动态扩容、长串分配与装箱 | 运行期零分配核验 | 消除分配器慢路径分支 | 写入公共效果摘要 |
+| **`@may_suspend`** | T0 | `trait 方法, fn, 函数类型` | 标记可挂起/阻塞当前执行载体；拦截未标注接口内调用挂起原语及持 `MutexGuard` 挂起 | 保持一致调用与挂起检查 | 生成载体挂起安全点元数据 | 写入公共效果极性摘要 |
+| **`@derive`** | T0 | `struct, enum` | 触发编译器内建安全契约合成（如 `@derive(copy_from)` 递归跨池深拷贝 + 运行期引用环检测 `trap`） | 编译期展开并执行完整 TIR 校验 | 内联或共享生成方法 | 派生的公开 Trait 实现进入 `.bmeta` |
 | **`@mgr_accepts`** | T0 | `MemManager struct` | 生成编译期 `accepts[T]()` 类型白名单校验 | 无额外运行期开销 | 编译期静态消除 | 写入管理器准入契约 |
 | **`@mgr_policy`** | T0 | `package, keel.mod` | 在 TIR 对象持有图上拦截违规跨 `MemManager` 引用边 | 无运行期开销 | 编译期静态消除 | 纳入包检查缓存键 |
-| **`@context_value`** | T0 | `@value struct` | 校验必须同时具备 `@value`；分配全局唯一上下文类型槽位 ID | 挂入 TaskScope 只读表 | 支持封闭域去虚化与快速槽位索引 | 写入上下文槽位身份 |
+| **`@context_value`** | T0 | `struct` | 校验字段合法性；分配全局唯一上下文类型槽位 ID | 挂入 TaskScope 只读表 | 支持封闭域去虚化与快速槽位索引 | 写入上下文槽位身份 |
 | **`@cfg`** | T0 | 模块, 顶层声明 | 按目标 `os`/`arch`/`abi` 静态裁剪平台专属底层绑定 | 仅装载已激活目标分支 | 仅编译目标平台激活声明 | 按目标配置隔离缓存 |
 | **`@preview`** | T0 | 任意声明, 模块 | 核查调用方 `keel.mod` 是否显式启用对应实验特性标识 | 无运行期差异 | 无运行期差异 | 写入预览依赖集合 |
 | **`@test` / `@doctest`** | T0 | `test 块, 文档示例` | 校验隔离模式（`.domain` / `.process`）、超时与预期错误码 | 注入独立 TestDomain | 按需合编测试二进制 | 生产构建完全剥离 |
 | **`@repr`** | T1A | `struct, enum` | 校验 `.c` / `.packed` / `.transparent` / 整数 Tag 约束；封禁 `packed` 字段取引用 | 严格采用同一字节偏移 | 锁定字段顺序、align 1 访问或透明传参 | 写入精确 ABI 布局 |
 | **`@align(N)`** | T1A | `struct, fn, 静态常量` | 校验 `N` 为 2 的幂且不小于自然对齐；同步传入 `MemManager` `Layout` | 按 N 字节对齐栈与堆槽 | 发射 align N 类型/栈/全局对齐指令 | 写入类型对齐契约 |
-| **`@extern` / `@export`** | T1A | `fn, 静态常量` | 校验 `keel.mod` `ffi` 权限与 C 兼容类型签名；拒绝未打桩 `test.sim` | 通过 VM↔Native FFI 桥接并切系统栈 | 生成系统栈切换跳板或阻塞线程摘离钩子 | 写入 ffi 能力与符号表 |
+| **`@extern` / `@export`** | T1A | `fn, 静态常量` | 校验 `keel.mod` `ffi` 权限与 C 兼容类型签名；拒绝未打桩 `test.sim` | 通过原生系统栈跳板与 C 符号互操作（无独立运行期 VM） | 生成系统栈切换跳板或阻塞线程摘离钩子 | 写入 `ffi` 能力与符号表 |
 | **`@inline`** | T1B | `fn` | 校验 `.always` 无递归死环；`.always`/`.hint` 导出函数体 TIR | 忽略（或仅内联微函数） | 映射 alwaysinline / inlinehint / noinline | 仅更新跨包内联体指纹 |
 | **`@cold` / `@hot`** | T1B | `fn, 分支块` | 无语义副作用检查 | 忽略 | 发射 cold/hot 属性、放入 .text.unlikely、优化寄存器保存 | 不影响 .bmeta |
 | **`@likely` / `@unlikely`** | T1B | 条件表达式, 分支 | 校验布尔或模式条件上下文 | 忽略 | 发射 llvm.expect 与 \!prof 分支权重 | 不影响 .bmeta |
-| **`@must_tail`** | T1B\* | `return call(...)` | **硬校验**：尾位置、无待执行 `defer`/栈守卫清理、无借用局部栈帧、ABI 兼容 | 强制复用当前 VM 栈帧 | 发射 musttail call 保证零栈增长 | 不影响外部签名 |
+| **`@must_tail`** | T1B\* | `return call(...)` | **硬校验**：尾位置、无待执行 `defer`/栈守卫清理、无借用局部栈帧、ABI 兼容 | 与 Release 同源执行尾调用校验并复用当前原生栈帧 | 发射 `musttail call` 保证零栈增长 | 不影响外部签名 |
 | **`@unroll` / `@simd`** | T1B | `for, while 循环` | `@simd(.require)` 验证循环无跨迭代依赖且可向量化 | 忽略 | 发射 llvm.loop.unroll / vectorize 元数据 | 不影响 .bmeta |
 | **`@multiversion`** | T1B | `@pure fn` | 校验目标 ISA 特性字符串合法性且各克隆体语义一致 | 执行 default 通用实现 | 编译多份 SIMD 克隆并在启动时按 CPUID 绑定 | 不影响外部签名 |
-| **`@must_use`** | T2 | `struct, enum, fn` | 控制流出口检查返回值未被裸丢弃 | 无运行期开销 | 无运行期开销 | 写入公共诊断契约 |
+| **`@must_use`** | T2 | `struct, enum, fn` | 针对非 `Result` 普通返回值的可配置诊断提醒（区别于 `Result[T, E]` 不可压制的语言硬规则） | 无运行期开销 | 无运行期开销 | 写入公共诊断契约 |
 | **`@deprecated`** | T2 | 任意公开声明 | 发射弃用警告；验证等价性后驱动 `keel fix` 补丁 | 无运行期开销 | 无运行期开销 | 写入 .bmeta 与 .bdoc |
 | **`@allow` / `@deny` / `@forbid`** | T2 | 模块, 声明, 块 | 强制核查 `@allow` 附带非空 `reason`；禁止突破上游 `@forbid` 或压制语言硬错误 | 无运行期开销 | 无运行期开销 | `@forbid 可作用于包树` |
-| **`@annotation`** | T3 | `@value struct` | 验证注解结构体自身为深层不可变 `@value` 并注册目标掩码 | 默认零运行期内存占用 | 默认零二进制体积（除非 retain\_runtime: true） | 写入注解定义元数据 **`@additive`** T3 `build.keel / keel.mod 包选项` keel check --publish 静态验证布尔开关开启前后不删改既有公开签名与类型布局，允许菱形依赖幂等并集合并（\[Issue \#23\](https\://github.com/jihuayu/keel/issues/23)） 构建图决议期合并求值 经 build\_cfg 常量折叠裁剪 写入包配置契约摘要  |
+| **`@annotation`** | T3 | `struct` | 验证注解结构体自身纯数据字段合法性并注册目标掩码 | 默认零运行期内存占用 | 默认零二进制体积（除非 `retain_runtime: true`） | 写入注解定义元数据 |
+| **`@additive`** | T3 | `build.keel / keel.mod 包选项` | `keel check --publish` 静态验证布尔开关开启前后不删改既有公开签名与类型布局，允许菱形依赖幂等并集合并（[Issue #23](https://github.com/jihuayu/keel/issues/23)） | 构建图决议期合并求值 | 经 `build_cfg` 常量折叠裁剪 | 写入包配置契约摘要 |
 
 ### 6.2 综合实战剖析：多类注解在同一高性能网络解析模块中的协同
 

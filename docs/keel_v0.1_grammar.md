@@ -4,9 +4,9 @@
 
 ## 1. 编译器友好设计硬约束
 
-1. **全前缀关键字引导（LL(1) 零回溯）**：所有顶层声明与语句均由唯一关键字或 `@` 注解起始，解析器仅需 1 个 Token 前瞻即可确定语法分支。
+1. **前缀引导与最小前瞻（LL(1) 零回溯主干）**：绝大多数顶层声明与语句由前缀关键字或 `@` 注解起始；表达式、中性方括号后缀消歧与行末分隔规则（ASI）在 Pratt 解析与第 5.1 节边界下协同工作。
 
-2. **上下文无关解析（零符号表依赖）**：采用方括号泛型 `[T]`（含受限常量泛型 `[T, const N: usize]`）与预导入 `Result[T, E]` / `Option[T]`（摒弃 `E!T` 前缀语法与 C++ 尖括号泛型），Parse 阶段完全不依赖类型或符号表，所有 `.keel` 源文件可 100% 并行词法与语法分析。
+2. **上下文无关解析（零符号表依赖）**：采用方括号泛型 `[T]`（含受限常量泛型 `[T, const N: usize]`）与预导入 `Result[T, E]` / `Option[T]`（可失败结果类型仅写作 `Result[T, E]`，**`E!T` 与 `T ! E` 均非受支持表层语法**；亦摒弃 C++ 尖括号泛型），Parse 阶段完全不依赖类型或符号表，所有 `.keel` 源文件可 100% 并行词法与语法分析。
 
 3. **统一 `@annotation` 前置位**：所有编译期修饰（`@unique`、`@view`、`@borrow`、`@pure`、`@no_alloc`、`@may_suspend`、`@derive`、`@mgr_policy`、`@mgr_accepts`、`@context_value`、`@cfg`、`@preview`、`@must_use`、`@allow`、`@test`、`@doctest`、`@additive`、`@json`、`@orm`；方案 A 下已移除 `@value`，见 [语言规范 §3.7](keel_v0.1_language_spec.md#37-%E6%96%B9%E6%A1%88-a-%E5%86%85%E5%AD%98%E4%B8%8E%E6%89%80%E6%9C%89%E6%9D%83%E6%94%B6%E6%95%9B%E4%BF%AE%E8%AE%A2v011-%E6%89%B9%E5%87%86%E5%9F%BA%E7%BA%BF)）均采用小写蛇形 `@name(...)` 语法且只附着在声明、字段、语句或类型头部，不污染关键字表。
 
@@ -124,6 +124,7 @@ ImplMember   ::= Annotation* Visibility?
 AssocTypeBind::= 'type' Ident '=' Type ;
 
 (* 函数与栈绑定生成器声明：返回类型强制显式标注，支持 @borrow(...) 借用源声明 *)
+(* 注：本规范采用无箭头返回类型 `fn f() T`；仓库既有源码亦存在 `-> T` 写法，且 Stage-1 声明解析含同行省略返回类型启发式，均属待收敛的引导期兼容语法。 *)
 FnDecl       ::= FnSig Block ;
 ExternFnDecl ::= 'extern' StringLit? FnSig ;
 FnSig        ::= 'comptime'? 'gen'? 'fn' Ident GenericParams?
@@ -223,13 +224,13 @@ MatchArm     ::= Pattern ( 'if' Expr )? '=>' ( Block | Expr ','? ) ;
 
 SelectExpr   ::= 'select' '{' SelectArm* '}' ;
 SelectArm    ::= SelectPat '=>' ( '|' Ident '|' )? ( Block | Expr ','? ) ;
-SelectPat    ::= 'canceled' | Ident '(' CallArgList? ')' ;
+SelectPat    ::= 'canceled' | Ident '(' CallArgList? ')' ;   (* `canceled` 在此处为上下文关键字 *)
 
 ForStmt      ::= 'comptime'? 'for' 'try'? Pattern 'in' NoStructExpr Block ;
 WhileStmt    ::= 'while' NoStructExpr Block ;
 
-(* 表达式主体由第 4 节 Pratt 绑定力表驱动 *)
-Expr         ::= PrefixExpr ( InfixOp Expr | PostfixOp )* ;
+(* 表达式主体由第 4 节 Pratt 绑定力表驱动；`orelse`/`catch` 为低优先级左结合恢复中缀，非紧绑定后缀 *)
+Expr         ::= PrefixExpr ( InfixOp Expr | PostfixOp | RecoveryOp )* ;
 
 PrefixExpr   ::= 'try' Expr
                | 'move' Expr
@@ -245,6 +246,7 @@ ClosureParams::= Param ( ',' Param )* ','? ;
 PrimaryExpr  ::= Literal
                | TaggedStrLit
                | 'context'
+               | WithStmt
                | Block
                | IfStmt
                | MatchStmt
@@ -267,18 +269,20 @@ StructFieldInit   ::= Ident ':' Expr ;
 PostfixOp    ::= '.' Ident ( '[' TypeOrConstList ']' )?
                | '(' CallArgList? ')'
                | '[' Expr ']'
-               | 'as' PrimaryType
-               | 'orelse' Expr
+               | 'as' PrimaryType ;
+
+RecoveryOp   ::= 'orelse' Expr
                | 'catch' ( '|' Ident '|' )? ( Block | Expr ) ;
 
 CallArgList  ::= CallArg ( ',' CallArg )* ','? ;
 CallArg      ::= ( Ident ':' )? ( 'mut' | 'move' )? Expr ;
 
 (* 模式匹配唯一规范产生式（§3.5 LetStmt 与 §3.6 IfStmt/MatchArm/ForStmt 共享；语义见语言规范 §5.2） *)
+(* 因子化分解 `mut Ident` 与 `ModulePath` 起始模式，消除同一前瞻集合上的重复入口 *)
 Pattern          ::= PatternAtom ( '|' PatternAtom )* ;
 PatternAtom      ::= '_'
                    | Literal
-                   | 'mut'? Ident
+                   | 'mut' Ident
                    | '.' Ident ( '(' PatternList? ')' )?
                    | ModulePath ( '{' FieldPatternList? '}' | '(' PatternList? ')' )?
                    | '[' SlicePatternList? ']'
@@ -333,8 +337,9 @@ PatternList      ::= Pattern ( ',' Pattern )* ','? ;
 4. **结构体字面量 vs 控制流块（`NoStructExpr`）**：
    * 在 `if`、`while`、`match`、`for` 的条件/目标表达式中禁止顶层无括号结构体字面量（与 Rust/Go 相同），`if cond { ... }` 的 `{` 永远确定性地解析为代码块起始。
 
-5. **`Result[T, E]` 彻底消除 `E!T` 前瞻**：
-   * `!` 仅保留作为一元逻辑非前缀运算符，返回类型解析纯 LL(1) 无回溯；返回借用视图注解 `@borrow(p)` 直接挂载在 `ReturnType` 前置注解位。
+5. **`Result[T, E]` 彻底消除 `E!T` 与 `T ! E` 前瞻**：
+   * 可失败结果类型仅写作 `Result[T, E]`（`E!T`、`T ! E` 及后缀 `?` 均不受支持）；`!` 仅保留作为一元逻辑非前缀运算符，返回类型解析纯 LL(1) 无回溯；返回借用视图注解 `@borrow(p)` 直接挂载在 `ReturnType` 前置注解位。
+   * 恢复运算符 `orelse` / `catch` 归属低优先级左结合 `RecoveryOp`：`try` 向上传播 `Result`，`catch` 消费 `Result`，`orelse` 为 `Option` 提供回退，且仅执行被选中的回退分支；`try f() catch h` 结合为 `(try f()) catch h`，外层 `catch` 仍要求左侧为 `Result`。
 
 6. **赋值不为表达式**：
    * `=` 仅允许出现在语句层，消除 `if a = b` 误写，同时简化控制流图（CFG）构造。

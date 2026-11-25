@@ -26,7 +26,7 @@ Keel 继承 [Go 标准库](https://pkg.go.dev/std) 的覆盖广度与简洁直�
 | :---- | :---- | :---- |
 | **进程级隐式全局状态** | [Go `net/http`](https://pkg.go.dev/net/http) 暴露无超时的 `DefaultClient` 与全局可变 `DefaultServeMux`，[Go `log`](https://pkg.go.dev/log) 依赖全局单例，易引发超时雪崩、路由污染与并行单测串台 | 语言层禁止未受控模块级可变全局变量；横切能力统一走双层 `context`（`DomainScope` + `TaskScope`），`HttpClient` 与 `HttpServer` 强制显式构造并绑定超时/配额策略 |
 | **流式 I/O 切片逃逸与 EOF 歧义** | [Go `io.Reader`](https://pkg.go.dev/io) 传入 `[]byte` 经接口动态分派时常触发编译器保守堆逃逸；`io.EOF` 作为错误值返回易被调用方误判为异常 | `std.io.Reader` 接收局部可变借用切片 `[]mut u8`，MVS 借用规则静态保证栈缓冲区不逃逸；正常流结束返回 `Ok(0)`，传输故障走结构化 `IoErr` |
-| **网络地址表示** | 早期 `net.IP` 采用可变堆切片 `[]byte`，不可比较、不可作 Map 键，后补建 [`net/netip`](https://pkg.go.dev/net/netip) | `std.net` 首版直接将 `IpAddr`、`AddrPort`、`IpPrefix` 定义为 16–24 字节 `@value struct`，零堆分配、深层不可变、天然支持相等比较与哈希键 |
+| **网络地址表示** | 早期 `net.IP` 采用可变堆切片 `[]byte`，不可比较、不可作 Map 键，后补建 [`net/netip`](https://pkg.go.dev/net/netip) | `std.net` 首版直接将 `IpAddr`、`AddrPort`、`IpPrefix` 定义为 16–24 字节纯值结构/枚举，零堆分配、不可变、天然支持相等比较与哈希键 |
 | **JSON 编解码与运行期反射** | 早期 `encoding/json` 依赖重度运行期反射、默认静默忽略未知字段且存在 `any` 指针陷阱，后演进至 [`encoding/json/v2`](https://pkg.go.dev/encoding/json/v2) | `std.encoding.json` 基于 `std.meta` 受控 `comptime` 结构化反射与类型化 `@json(...)` 注解在编译期生成专用编解码代码，无运行期动态反射开销，默认提供未知字段严格门禁与流式 Token 读写 |
 | **上下文传参与无类型键值** | `context.Context` 需在全调用链手动作为首参透传，`WithValue(any, any)` 缺乏编译期类型与依赖可见性 | 语言内置只读 `context` 视图，函数签名免手写首参且真实槽位依赖写入 `.bmeta`；扩展数据采用 `@value @context_value` 强类型槽位 `context.get[T]()` |
 | **并发泄漏与裸锁风险** | `go fn()` 默认无父子生命周期约束；`sync.Mutex` 与受保护数据分离，持锁阻塞易造成尾延迟毛刺 | 并发分支强制收口于 `task.scope`（默认 Fail-Fast）或带背压 `Result[void, SpawnErr]` 的 `Supervisor`；`std.sync.Mutex[T]` 包裹受保护状态，配合 `lint.tail_latency` 静态拦截持锁挂起与写锁 trap 中毒隔离 |
@@ -60,8 +60,8 @@ Keel 继承 [Go 标准库](https://pkg.go.dev/std) 的覆盖广度与简洁直�
 
 为避免大型标准库内部形成隐式循环耦合，并确保 `@no_alloc` 底层模块与构建工具 VM 可裁剪加载，`std` 严格划分为自底向上的六个单向依赖层（上层仅允许依赖同层无环兄弟包或下层包，由编译器构建本身强制校验）：
 
-* **Layer 1：内存管理器、数据结构与文本/数值计算**（`std.alloc`、`std.mem`、`std.collections`、`std.bytes`、`std.str`、`std.unicode`、`std.math`、`std.fmt`、`std.regex`）—— 仅依赖 `context.mem`（及哈希种子的只读随机源抽象），不触碰网络与文件系统。
-* **Layer 1：内存管理器、数据结构与文本/数值计算**（`std.mem`、`std.collections`、`std.bytes`、`std.str`、`std.unicode`、`std.math`、`std.fmt`、`std.regex`）—— 仅依赖 `context.mem`（及哈希种子的只读随机源抽象），不触碰网络与文件系统。
+* **Layer 0：语言预导入核心与受控编译期反射**（`std.core`、`std.meta`、`std.err`、`std.iter`）—— 定义 `Option[T]`、`Result[T, E]`、`String`、`Bytes`、基础 Trait 契约与编译期反射，零向下依赖。
+* **Layer 1：内存管理器、数据结构与文本/数值计算**（`std.alloc`、`std.mem`、`std.collections`、`std.cache`、`std.bytes`、`std.str`、`std.unicode`、`std.math`、`std.fmt`、`std.regex`、`std.semver`）—— 仅依赖 Layer 0 与 `context.mem`（及哈希种子的只读随机源注入），不触碰网络与文件系统。
 * **Layer 2：流式 I/O 协议、时间、随机与并发调度原语**（`std.io`、`std.time`、`std.rand`、`std.sync`、`std.task`、`std.runtime`）—— 定义跨生态流接口、结构化并发作用域、同步锁/通道及运行域根引导装配器。
 * **Layer 3：数据格式编解码、密码学、压缩归档与可观测性**（`std.encoding.*`、`std.crypto.*`、`std.compress.*`、`std.archive.*`、`std.uuid`、`std.obs.*`）—— 纯流式或内存转换协议层，全部构建于 `std.io`、`std.meta` 与 `context.rng`/`context.trace` 之上。
 * **Layer 4：宿主操作系统抽象、虚拟文件系统与网络传输栈**（`std.os.*`、`std.fs`、`std.path`、`std.cli`、`std.net`、`std.net.dns`、`std.net.tls`）—— 收口平台系统调用差异，提供统一可仿真的文件、进程、套接字与安全传输层。
@@ -90,7 +90,7 @@ Keel 继承 [Go 标准库](https://pkg.go.dev/std) 的覆盖广度与简洁直�
 | **L3** | `std.obs.*` | 结构化日志、分布式追踪 Span、分片指标与 OpenMetrics 导出；新增 `std.obs.jfr`（常驻每核环形缓冲飞行记录仪，对标 [JDK Flight Recorder](https://docs.oracle.com/en/java/javase/25/jfapi/index.html)） | [`log/slog`](https://pkg.go.dev/log/slog), `runtime/metrics` | 读写 `context.trace` 与 `context.clock` |
 | **L4** | `std.fs` / `std.path` | `Fs` Trait、`Dir`、`File`（含跨平台 `read_at`/`write_at`）、`ReadDir`、`OpenOptions`、`AtomicFile`、`TempDir`、UTF-8 优先 `PathView`/`PathBuf`；四套同构后端 `OsFs`/`MemFs`/`EmbedFs`/`SimFs` 与 VFS `MountFs` | `io/fs`, `os`, `path/filepath`, `embed` | 独立 `context.fs` 能力槽位（对应 `fs` 权限，支持 `with (fs: sub_dir)` 单调收窄）；底层异步调用经 `context.io` 调度 |
 | **L4** | `std.os.*` / `cli` / `config` | `process`、`signal`、`env`、`@cli` 编译期强类型命令解析器；新增 `std.config`（多源分层配置加载与启动校验，对标 Spring ConfigurationProperties 与 [Figment](https://github.com/sergiobenitez/figment)） | `os/exec`, `os/signal`, `flag` | 分别要求 `proc` / `env` 能力；信号接入 `Supervisor` |
-| **L4** | `std.net` / `dns` / `tls` | `@valueIpAddr/AddrPort`、`TcpStream`、`UdpSocket`、纯 Keel DNS、[TLS 1.3（RFC 8446）](https://www.rfc-editor.org/info/rfc8446/) | `net`, [`net/netip`](https://pkg.go.dev/net/netip), `crypto/tls` | 要求 `net` 能力；全面兼容 `SimIo` |
+| **L4** | `std.net` / `dns` / `tls` | `IpAddr`/`AddrPort`、`TcpStream`、`UdpSocket`、纯 Keel DNS、[TLS 1.3（RFC 8446）](https://www.rfc-editor.org/info/rfc8446/) | `net`, [`net/netip`](https://pkg.go.dev/net/netip), `crypto/tls` | 要求 `net` 能力；全面兼容 `SimIo` |
 | **L5** | `std.net.http` | `Method` / `Status` / `Version` / `Headers` / 非泛型 `HttpBody`、[HTTP/1.1](https://www.rfc-editor.org/info/rfc9112/) 与 [HTTP/2](https://www.rfc-editor.org/rfc/rfc9113.html) Server/Client、ALPN+mTLS 开箱即用 HTTPS、RST\_STREAM 取消联动与 Rapid Reset 防御、基数树 `Router`、6 个内置中间件、SSE、`HttpMgr` 请求级 Arena 托管 | [`net/http`](https://pkg.go.dev/net/http), `net/http/httptest` | 要求 `net` 能力；自动联动 `deadline`、`trace` 与 `HttpMgr` |
 | **L5** | `std.rpc` / `resilience` / `sql` | 通用 `Service[Req]`；新增 `std.resilience`（限流、熔断、舱壁隔离、抖动重试与 Hedging，对标 [Resilience4j](https://github.com/resilience4j/resilience4j) 与 [Tower](https://github.com/tower-rs/tower)）；SQL 连接池与显式 `DbTx` | `net/rpc`, [`database/sql`](https://pkg.go.dev/database) | 连接池与 RPC 调用受 `deadline` 与 `trace` 约束 |
 | **L5** | `std.testing` / `sim` / `build` / `debug` | 结构化断言、Fuzz、P999 `Bench`、多节点 `sim.Universe`、`Build`/`LazyPath`、在线 `pprof`/Manager 诊断页 | [`testing`](https://pkg.go.dev/testing), [`testing/synctest`](https://pkg.go.dev/testing/synctest), `net/http/pprof` | 测试运行器注入独立 `TestDomain` / `SimDomain` |
@@ -124,8 +124,6 @@ Keel 继承 [Go 标准库](https://pkg.go.dev/std) 的覆盖广度与简洁直�
   * **格式说明子集**：`f"..."`（及底层 `formatTo(writer, ...)`）在 v0.1 支持 `{expr}`（`Display`）、`{expr:?}`（`Debug`）、`{expr:x}` / `{expr:X}`（整数十六进制）与 `{expr:.Nf}`（定点小数输出，字面量 `N ∈ 0..18`）；宽度、对齐、Locale、动态精度与隐式格式转换延后。格式化器在插值空洞处静态分派。
   * **数值格式确定性**：内置数值输出与宿主 Locale 无关，舍入采用四舍五入至偶数（ties-to-even），保留 `-0.0`；常规浮点 `Display` 输出对应位宽的最短往返（shortest round-tripping）表示；非有限值拼写固定为 `nan`、`inf` 与 `-inf`。
   * **写入器与效果边界**：`formatTo(writer, ...)` 增量写入并在失败时返回写入器的类型化错误（失败前已写入的前缀可见；写入有界缓冲超限返回空间不足错误）；`f"..."` 按当前 `context.mem` 分配规则构造 `String`。标记 `@no_alloc` 的格式化调用要求写入器、格式化器与**所有空洞表达式**均不分配；`@pure` 调用额外要求上述全部环节满足纯度契约（文件写入器或空洞读取 `context.clock` 均阻断纯度）。
-
-### 3.2 `std.mem`：开箱即用的标准内存管理器实现
 
 ### 3.2 `std.alloc`（底层字节/页分配器）与 `std.mem`（受管对象管理器）两层正交分层
 
@@ -195,7 +193,7 @@ pub fn decode_batch_ids(count: usize) Result[Vec[u64], AllocErr] {
 ```
 package std.io
 
-@value pub enum IoErr {
+pub enum IoErr {
     UnexpectedEof,
     BrokenPipe,
     ConnectionReset,
@@ -203,6 +201,7 @@ package std.io
     Canceled,
     Interrupted,
     PermissionDenied,
+    ReadOnly,
     NotFound,
     InvalidData(reason: String),
     LimitExceeded(limit: usize),
@@ -237,11 +236,9 @@ pub trait Closer {
 ### 4.2 `std.fs` 与 `std.os`：虚拟文件系统、编译期内嵌与宿主流控
 
 **（一）`context.fs` 与 `context.io` 分层交互契约**
-`context.io` 收敛为运行域底层异步调度驱动（`IoEngine`），`context.fs` 作为独立 `Fs` Trait 能力槽位纳入 `DomainScope`，并在 `TaskScope` 允许 `with (fs: sub_dir)` / `with (fs: dir.read_only())` 单调收窄（禁换底层引擎）；句柄绑定创建域 `IoEngine`，每次 `@may_suspend` 操作动态读取调用点 `CurrentCarrier` 与 `TaskScope`（`deadline`、`CancelState`、`trace`、`budget`）；`Fs` 内部元数据归属域级内存池，返回业务的 `Bytes` 与目录项从调用点 `context.mem` 分配。受益于编译器通用的 Context 槽位去虚化与内联优化 Pass，封闭世界 Release AOT 下单态 `context.fs`（含静态组合 VFS 装饰器如 `MetricsFs[OsDir]`）可完全内联为直接调用。
+`context.io` 收敛为运行域底层异步调度驱动（`IoEngine`），`context.fs` 作为独立 `Fs` Trait 能力槽位纳入 `DomainScope`，并在 `TaskScope` 允许 `with (fs: sub_dir)` 或先解包 `let ro = try dir.read_only(); with (fs: ro) { ... }` 进行单调收窄（禁换底层引擎）；句柄绑定创建域 `IoEngine`，每次 `@may_suspend` 操作动态读取调用点 `CurrentCarrier` 与 `TaskScope`（`deadline`、`CancelState`、`trace`、`budget`）；`Fs` 内部元数据归属域级内存池，返回业务的 `Bytes` 与目录项从调用点 `context.mem` 分配。受益于编译器通用的 Context 槽位去虚化与内联优化 Pass，封闭世界 Release AOT 下单态 `context.fs`（含静态组合 VFS 装饰器如 `MetricsFs[OsDir]`）可完全内联为直接调用。
 
 **（二）对象安全的 `Fs` Trait 最小原语集（参考 Rust `std::fs` + `cap-std`）**
-
-*
 
 ```
 pub trait Fs {
@@ -255,7 +252,7 @@ pub trait Fs {
     @may_suspend fn remove_file(self, path: PathView) Result[void, IoErr]
     @may_suspend fn remove_dir(self, path: PathView) Result[void, IoErr]
     @may_suspend fn remove_dir_all(self, path: PathView) Result[void, IoErr]
-    @may_suspend fn rename(from: PathView, to: PathView) Result[void, IoErr]
+    @may_suspend fn rename(self, from: PathView, to: PathView) Result[void, IoErr]
     @may_suspend fn sync_dir(self, path: PathView) Result[void, IoErr]
     fn read_only(self) Result[Dir, IoErr]
 }
@@ -329,19 +326,18 @@ pub trait Fs {
 6. **取消屏蔽与词法取消树**：通过 `with (cancel: .shielded(timeout: ...))` 允许在 `defer` 清理帧或 `SingleFlight` 后台回源时显式屏蔽父取消；通过显式 `CancelSource`，外部事件可通过 `with (cancel: src.token())` 接入词法取消树，同时保持 `context` 只读。
 7. **高层结构化组合子**：基于 `task.scope` 提供 `task.all`、`task.race`（首个胜出后自动取消其余分支并等待在途 I/O 安全收尾）以及带并发度限制与 Fail-Fast 语义的 `task.for_each_concurrent(items, limit: 16, |item| ...)`。
 
+## 6. 数据格式编解码、密码学与压缩归档（Layer 3）
+
 ### 6.1 `std.encoding.*` 与 `std.uuid`：零动态反射的高性能编解码
 
 * **`std.encoding.json`（遵循 [RFC 8259](https://www.rfc-editor.org/info/rfc8259/)，融合 [Go `encoding/json/v2`](https://pkg.go.dev/encoding/json/v2) 语义教训，关联 GitHub Issue [\#30](https://github.com/jihuayu/keel/issues/30)）**：
-  * **类型化编译期注解与语法重写**：定义 `@value pub struct json { rename: Option[String] = None, omit_none: bool = true, flatten: bool = false, string_num: bool = false, tag: Option[String] = None, content: Option[String] = None, untagged: bool = false, rename_all: Option[RenameRule] = None }`。拼写错误如 `@json(renam: "id")` 或 `tag` 与变体字段名冲突，直接由 `std.meta` 在编译期静态拦截报错，彻底告别 Go 结构体字符串 Tag 拼错仅在运行期静默失效的顽疾。
+  * **类型化编译期注解与语法重写**：定义 `pub struct json { rename: Option[String] = None, omit_none: bool = true, flatten: bool = false, string_num: bool = false, tag: Option[String] = None, content: Option[String] = None, untagged: bool = false, rename_all: Option[RenameRule] = None }`。拼写错误如 `@json(renam: "id")` 或 `tag` 与变体字段名冲突，直接由 `std.meta` 在编译期静态拦截报错，彻底告别 Go 结构体字符串 Tag 拼错仅在运行期静默失效的顽疾。
   * **共享元数据与放弃通用 Visitor（反 Serde 架构设计）**：明确不采用 Rust `serde` 的通用 `Serializer/Deserializer` Visitor 模型，避免 `M × N` 单态化膨胀与固定 29 类型最小公分母限制。`JsonEncode` 与 `JsonDecode` 直接面向具体 `@view struct JsonReader` 与 `JsonWriter`，原生保留原始数字字节切片供 `Decimal` / `i128` 解析，冷路径内置包含精确字段路径与偏移量的错误信息 `JsonErr { path: String, offset: usize, kind: JsonErrorKind }`。
   * **效果极性解耦**：`JsonEncode` 与 `JsonDecode` 默认面向内存切片/缓冲区且不标 `@may_suspend`，保持纯计算过程，不污染业务 DTO 签名；网络入口 `json.read_from[T](mut stream, max_bytes)` 有界读入请求 `ArenaMgr` 后执行解码；GB 级大流与 NDJSON 批处理另行提供显式 `@may_suspend` 的 `JsonSeqReader[R: Reader]`。
   * **mark / rewind 零缓冲两遍扫描**：针对多态 enum 变体定位，`JsonReader` 在有界内存缓冲区上通过 `mark()` 与 `rewind()` 执行两遍轻量扫描先识别 `tag` 字段再精准反序列化，彻底消除 Rust `serde` 的 `Content` 堆缓冲树与精度丢失问题，且完全不破坏 `@view` 零拷贝 DTO 视图。
-  * **Patch[T] 与 Arena DOM 节点**：内置 `@value enum Patch[T] { Absent, Null, Value(T) }`，从类型层面消除 REST `PATCH` 请求中“字段未传递”与“显式传 null”的语义歧义；默认启用 `reject_duplicate_keys: true` 防范 JSON 走私攻击；半结构化 `JsonValue` DOM 节点完全挂靠当前请求的 `ArenaMgr`，请求结束时执行 `O(1)` 整块复位归还。
+  * **Patch[T] 与 Arena DOM 节点**：内置 `enum Patch[T] { Absent, Null, Value(T) }`，从类型层面消除 REST `PATCH` 请求中“字段未传递”与“显式传 null”的语义歧义；默认启用 `reject_duplicate_keys: true` 防范 JSON 走私攻击；半结构化 `JsonValue` DOM 节点完全挂靠当前请求的 `ArenaMgr`，请求结束时执行 `O(1)` 整块复位归还（含 `@unique` 资源的复合体除外）。
   * **安全默认选项**：默认开启最大嵌套深度限制（`max_depth: 64`）、拒绝非有限浮点数（`NaN`/`Inf` 返回 `JsonErr.Semantic`），并提供 `strict_unknown_fields: bool` 选项（对外网关入参校验可设为 `true` 返回精确字段路径错误，下游兼容读取可设为 `false`）。
-  * **三层 API 形态**：（1）面向 `@value` 或普通 `struct` 的一步编解码 `json.marshal(val)` / `json.unmarshal[T](bytes)`；（2）直接对接 `io.Reader` / `io.Writer` 的流式 `json.write_to(mut w, val)` / `json.read_from[T](mut r, max_bytes: 1.mb)`；（3）零堆分配拉模式词法游标 `@view struct JsonPullParser` 与半结构化 `JsonValue`。
-  * **类型化编译期注解**：定义 `@value pub struct json { rename: Option[String] = None, omit_none: bool = true, flatten: bool = false, string_num: bool = false }`。拼写错误如 `@json(renam: "id")` 直接在编译期报错，彻底告别 Go 结构体字符串 Tag 拼错仅在运行期静默失效的顽疾。
-  * **安全默认选项**：默认开启最大嵌套深度限制（`max_depth: 64`）、拒绝非有限浮点数（`NaN`/`Inf` 返回 `JsonErr.Semantic`），并提供 `strict_unknown_fields: bool` 选项（对外网关入参校验可设为 `true` 返回精确字段路径错误，下游兼容读取可设为 `false`）。
-  * **三层 API 形态**：（1）面向 `@value` 或普通 `struct` 的一步编解码 `json.marshal(val)` / `json.unmarshal[T](bytes)`；（2）直接对接 `io.Reader` / `io.Writer` 的流式 `json.write_to(mut w, val)` / `json.read_from[T](mut r, max_bytes: 1.mb)`；（3）零堆分配拉模式词法游标 `@view struct JsonPullParser` 与半结构化 `JsonValue`。
+  * **三层 API 形态**：（1）面向普通 `struct` 的一步编解码 `json.marshal(val)` / `json.unmarshal[T](bytes)`；（2）直接对接 `io.Reader` / `io.Writer` 的流式 `json.write_to(mut w, val)` / `json.read_from[T](mut r, max_bytes: 1.mb)`；（3）零堆分配拉模式词法游标 `@view struct JsonPullParser` 与半结构化 `JsonValue`。
 * **完备配套编码包**：
   * **二进制与字节编解码（`std.encoding.binary` / `hex` / `base64` / `url`）**：提供显式大小端定长整数读写器、规范无符号 varint 与具名 zigzag 有符号变体（拒绝截断、超长非最小编码及溢出；标量读取失败保持游标位置不变）；校验和同时支持硬件加速 **`CRC32C` / `CRC64`** 与通用线协议 **`CRC-32/ISO-HDLC`**（用于 `gzip`/`ZIP` 校验）的显式档案。`hex` 仅接受成对 ASCII 十六进制字符并输出小写；分别命名标准填充 `base64` 与无填充 `base64url` 档案，拒绝混用字母表、空白、非法填充与非零未使用比特。URI **组件**编码（`url`）保留非保留字符、输出大写百分号十六进制、拒绝畸形转义并将 `+` 视为字面量（除非调用方要求受检 UTF-8 否则返回字节；完整 URL 与表单解析延后）。
   * **有界 UTF-8 CSV 流式编解码（`std.encoding.csv`）**：支持逗号分隔、双引号转义、带引号换行、CRLF 输出与 CRLF/LF 输入，保留空字段，拒绝畸形引号，并暴露有限的字段数、记录数、列数与总字节配额。
@@ -364,9 +360,9 @@ pub trait Fs {
 
 ### 7.1 `std.net`、`std.net.dns` 与 `std.net.tls`
 
-* **纯值网络原语**：`@value struct IpAddr`（`V4([4]u8)` / `V6([16]u8, zone_id: u32)`）、`AddrPort`、`IpPrefix`（CIDR 子网匹配 `@pure @no_alloc`），对标 [Go `net/netip`](https://pkg.go.dev/net/netip)。
+* **纯值网络原语**：`enum IpAddr`（`IpAddr.V4([4]u8)` / `IpAddr.V6([16]u8, zone_id: u32)`）、`AddrPort`、`IpPrefix`（CIDR 子网匹配 `@pure @no_alloc`），对标 [Go `net/netip`](https://pkg.go.dev/net/netip)。
 * **独立 context.net 能力槽位（关联 GitHub Issue [\#31](https://github.com/jihuayu/keel/issues/31)）**：对称于 `context.fs`，将对象安全的 `Net` Trait（包含 `@may_suspend` 的 `tcp_connect` / `tcp_listen` / `udp_bind` / `resolve`）作为独立槽位挂入 `DomainScope`，精确对应 `keel.mod` 的 `net` 权限（生产注入委托 `context.io` 的 `OsNet`，`SimDomain` 注入 `SimNet`，`TestDomain` 默认注入拒绝外连的 `DeniedNet`），并享受编译器通用 Context 去虚化与内联优化 Pass。
-* **套接字与平台异步引擎解耦及全双工 TcpStream 拆分**：`TcpListener` / `TcpStream`（遵循 [RFC 9293](https://www.rfc-editor.org/rfc/rfc9293.html)）、`UdpSocket`（遵循 [RFC 768](https://www.rfc-editor.org/rfc/rfc768.html)）与 `UnixStream` 统一调用 `context.io` 槽位。为了在 MVS 独占借用规则下支持全双工并发读写，`TcpStream` 提供栈借用拆分 `stream.split(mut self) -> (@view TcpReadHalf, @view TcpWriteHalf)`（配合 `task.scope` 执行并发读写）与所有权拆分 `into_split(move self) -> (OwnedReadHalf, OwnedWriteHalf)`（通过内部原子引用计数管理 fd 的释放），并显式提供半关闭方法 `shutdown_write(mut self)`。Linux 生产环境默认自适应 `io_uring` 或 `epoll`，macOS 采用 `kqueue`，Windows 采用 `IOCP`；业务代码保持直观同步写法。
+* **套接字与平台异步引擎解耦及全双工 TcpStream 拆分**：`TcpListener` / `TcpStream`（遵循 [RFC 9293](https://www.rfc-editor.org/rfc/rfc9293.html)）、`UdpSocket`（遵循 [RFC 768](https://www.rfc-editor.org/rfc/rfc768.html)）与 `UnixStream` 统一调用 `context.io` 槽位。为了在 MVS 独占借用规则下支持全双工并发读写，`TcpStream` 提供栈借用拆分 `stream.split(mut self) (TcpReadHalf, TcpWriteHalf)`（返回两个 `@view` 结构体，仅在结构化作用域内有效且跨挂起保活规则见主规范 §5.1）与所有权拆分 `into_split(move self) (OwnedReadHalf, OwnedWriteHalf)`（通过内部原子引用计数管理 fd 的释放），并显式提供半关闭方法 `shutdown_write(mut self)`。Linux 生产环境默认自适应 `io_uring` 或 `epoll`，macOS 采用 `kqueue`，Windows 采用 `IOCP`；业务代码保持直观同步写法。
 * **纯 Keel 异步 DNS 与 TLS 1.3**：
   * `std.net.dns` 默认提供纯 Keel UDP/TCP DNS 解析器（解析 `/etc/resolv.conf` 与 `/etc/hosts`，支持 Happy Eyeballs 双栈并发拨号与 `context.deadline` 即时取消），彻底避免调用 C 库 `getaddrinfo` 占满系统线程或逃逸出 `SimRuntime`。
   * `std.net.tls` 原生实现 [TLS 1.3（RFC 8446）](https://www.rfc-editor.org/info/rfc8446/) 及安全子集 TLS 1.2，支持 ALPN 协议协商、mTLS 客户端证书验证、Session Ticket 轮换与无锁原子证书热更新。
@@ -458,8 +454,8 @@ import std.obs.metrics.{Counter, Histogram, Registry}
 import std.sql.{Pool, DbTx, DbErr}
 import std.os.signal
 
-// 1. 深层不可变 DTO + 编译期类型化 @json 注解（无运行期反射，拼写错误编译期即报错）
-@value pub struct CreateOrderReq {
+// 1. 纯值 DTO + 编译期类型化 @json 注解（无运行期反射，拼写错误编译期即报错）
+pub struct CreateOrderReq {
     @json(rename: "sku_id")
     sku_id: String,
     qty: u32,
@@ -467,7 +463,7 @@ import std.os.signal
     coupon: Option[String] = None,
 }
 
-@value pub struct CreateOrderResp {
+pub struct CreateOrderResp {
     order_id: Uuid,
     paid_cents: i64,
     trace_id: String,
@@ -573,16 +569,16 @@ pub fn main() Result[void, ExitErr] {
 }
 ```
 
-## 12. 稳定性治理、分阶段落地路线与待决问题
+## 10. 稳定性治理、分阶段落地路线与待决问题
 
-### 12.1 演化与兼容性治理（避免标准库僵化）
+### 10.1 演化与兼容性治理（避免标准库僵化）
 
 全面型标准库最大的长期风险是"早期不成熟 API 被永久兼容承诺锁死"（如 Go 早期 `encoding/json` v1、`log` 与 `net` 部分接口被迫保留十余年）。Keel 采用双层门禁治理：
 
 1. **核心稳定契约层（Tier-1 Stable）**：`std.core`、`std.mem`、`std.io`、`std.collections`、`std.time`、`std.sync`、`std.task`、`std.net` 与 `std.net.http` 核心接口一旦进入 `v1.0`，遵循严格源码与语义兼容承诺。
 2. **`@preview("...")` 编译期特性门禁（Tier-2 Incubation）**：新兴协议或尚在打磨细节的模块（例如未来的 `std.net.http3`、列式数据交换接口或新型压缩参数）在标准库内统一标注 `@preview("std_http3_v1")`。业务包必须在 `keel.mod` 显式声明启用对应预览特性方可导入，编译器在 `.bmeta` 中记录预览依赖并允许在正式转正前根据真实生产反馈修正签名。
 
-### 12.2 对齐语言 MVP 的四阶段标准库交付路线
+### 10.2 对齐语言 MVP 的四阶段标准库交付路线
 
 标准库建设严格对齐[主规范第 12.2 节](https://docs.google.com/document/d/1rfz3STur27hhL6app6clck6Ar0FFs2_U8Obciaxg0y4/edit)的四阶段验收门槛，拒绝脱离编译器能力空转堆砌 API：
 
@@ -592,7 +588,7 @@ pub fn main() Result[void, ExitErr] {
 * **阶段四（数据生态完备、性能特化与 AI Coding 基准验收）**：交付 `std.sql` 连接池与驱动 SPI、`std.rpc` 治理中间件、`std.resilience`（限流/熔断/对冲请求）、`std.actor`、`std.cache`（W-TinyLFU）、`std.compress.*`（与 `#36` 对齐 `gzip`/`zstd`） / `std.archive.*`（§6.3）、`std.debug` 在线 `pprof`/Manager 诊断页、`std.obs.jfr` 常驻飞行记录仪、`SingleFlight` / `SlotMap` / `LruCache`；对热点路径执行 SIMD 与 AOT 特化优化，并用独立后端任务集（主规范第 13.9 节）实测仅靠 `std.*` 时的 AI Coding 首次编译与测试通过率、P999 尾延迟及多租户配额隔离表现。
 * **v0.1 目标平台分级**：Tier-1 生产一等目标 Linux `x86_64`/`aarch64`、Tier-2 开发机一等目标 macOS `aarch64`、Tier-3 Windows `x86_64` 延后至 v0.2（v0.1 仅保持标准库接口跨平台中立）。
 
-### 12.3 待决设计事项（Open Questions）
+### 10.3 待决设计事项（Open Questions）
 
 1. **零拷贝网络缓冲与 `Bytes` 池化交接协议（已收敛，2026-11-25）**：连接读缓冲采用分配自 `std.alloc.ChunkPool` 的 64KB 原子引用计数页块（`BytesChunk`），`BytesBuf.split_to(n)` `O(1)` 零拷贝切出不可变 `Bytes`；跨请求晋升至长命缓存时同步扣减 `context.budget` 晋升配额，且当引用切片长度低于页块 1/8 时由 `bytes.compact()` 紧凑拷贝释放 64KB 原页以防大页滞留。
 2. **`std.sql` 编译期查询校验深度**：首版 `std.sql` 仅在编译期强制 SQL 模板为不可拼接常量并由运行期/单测校验列类型，还是在 `std.meta` 中预留可选离线 Schema 快照校验钩子（供 `build.keel` 生成强类型查询行绑定）。
@@ -600,7 +596,7 @@ pub fn main() Result[void, ExitErr] {
 4. **正则引擎与 Unicode 表体积裁剪**：`std.unicode` 与 `std.regex` 完整的 Unicode 16.0.0 属性表可能带来数百 KB 静态数据体积，需在各支持目标上实测并记录按需链接（切分/规范化表与正则字符类）的静态体积增量门禁。
 5. **待审批的局部裁切与对齐项**：（a）`Decimal[S]` 的 64 位有符号尾数（`S ∈ 0..18`）首版实现与 §2.2 远期 128 位 `Decimal` 的衔接审批；（b）`std.compress` 的 `zstd` 提供方与 `#36` HTTP `Compress` 中间件的统一落地。
 
-## 13. 参考规范与借鉴依据
+## 11. 参考规范与借鉴依据
 
 * [Keel 语言架构与工程设计规范（v0.1 草案）](https://docs.google.com/document/d/1rfz3STur27hhL6app6clck6Ar0FFs2_U8Obciaxg0y4/edit)：语言内存模型、统一 Manager 家族、MVS 访问契约、无染色结构化并发、隐式 `context` 与 AI Coding 工具链基线。
 * [Go Standard Library (`std`)](https://pkg.go.dev/std)、[Go `io`](https://pkg.go.dev/io)、[Go `net/http`](https://pkg.go.dev/net/http)、[Go `net/netip`](https://pkg.go.dev/net/netip)、[Go `log/slog`](https://pkg.go.dev/log/slog)、[Go `encoding/json/v2`](https://pkg.go.dev/encoding/json/v2)、[Go `database/sql`](https://pkg.go.dev/database) 与 [Go `testing/synctest`](https://pkg.go.dev/testing/synctest)：高覆盖度服务端标准库范围划分、流式接口正交组合及历史 API 演进经验参考。
