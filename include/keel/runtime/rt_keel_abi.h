@@ -49,6 +49,65 @@ int64_t keel_vthread_slot_create(void);
 int64_t keel_vthread_slot_value(int64_t slot);
 void keel_vthread_slot_destroy(int64_t slot);
 
+/* Scoped dispatch uses the same application entry point as manager dispatch.
+ * The scope borrows its manager. For a local manager, drive pending children
+ * with the manager's owner or join from a task running on that manager. */
+int64_t keel_vthread_scope_create(int64_t manager, int64_t deadline_ns);
+int64_t keel_vthread_scope_spawn_dispatch(int64_t scope, int64_t entry, int64_t arg);
+void keel_vthread_scope_cancel(int64_t scope);
+int64_t keel_vthread_scope_join(int64_t scope);
+void keel_vthread_scope_destroy(int64_t scope);
+
+/* Scoped children can cancel or time out these waits. Slots follow the same
+ * ownership rules as the vthread channel ABI above. */
+int64_t keel_sync_chan_send(int64_t channel, int64_t value);
+int64_t keel_sync_chan_recv(int64_t channel, int64_t slot);
+void keel_sync_chan_destroy(int64_t channel);
+
+int64_t keel_sync_mutex_create(void);
+int64_t keel_sync_mutex_lock(int64_t mutex);
+void keel_sync_mutex_unlock(int64_t mutex);
+void keel_sync_mutex_destroy(int64_t mutex);
+
+int64_t keel_sync_sem_create(int64_t permits);
+int64_t keel_sync_sem_acquire(int64_t semaphore);
+void keel_sync_sem_release(int64_t semaphore);
+void keel_sync_sem_destroy(int64_t semaphore);
+
+int64_t keel_sync_completion_create(void);
+void keel_sync_completion_complete(int64_t completion);
+int64_t keel_sync_completion_wait(int64_t completion);
+void keel_sync_completion_destroy(int64_t completion);
+
+enum {
+    KEEL_SYNC_SHARE_CHANNEL = 1,
+    KEEL_SYNC_SHARE_MUTEX,
+    KEEL_SYNC_SHARE_SEMAPHORE,
+    KEEL_SYNC_SHARE_COMPLETION,
+};
+/* Share a borrowed, kind-checked token through a scalar dispatch argument.
+ * A token stays valid until destruction. The owner must let borrowers finish
+ * before destroying the resource. A failed lookup returns zero. */
+int64_t keel_sync_export_handle(int64_t handle, int64_t kind);
+int64_t keel_sync_import_handle(int64_t token, int64_t kind);
+
+int64_t keel_io_reactor_create(void);
+/* A deadline that cuts the sleep short returns KEEL_IO_WOULD_BLOCK. */
+int64_t keel_io_reactor_sleep_ns(int64_t reactor, int64_t ns);
+void keel_io_reactor_destroy(int64_t reactor);
+int64_t keel_io_offload_create(int64_t workers, int64_t capacity);
+void keel_io_offload_destroy(int64_t pool);
+
+int64_t keel_fs_os_open(const char* root);
+int64_t keel_fs_os_mkdir_all(int64_t fs, const char* path);
+int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* content);
+const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_bytes);
+int64_t keel_fs_os_remove(int64_t fs, const char* path);
+void keel_fs_os_destroy(int64_t fs);
+/* Read immediately after open/read without an intervening suspension. Empty
+ * files return "" with KEEL_IO_OK. Successful strings outlive the Fs handle. */
+int64_t keel_fs_os_last_err(void);
+
 #ifdef __cplusplus
 }
 #endif
