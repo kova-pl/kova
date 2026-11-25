@@ -1,0 +1,154 @@
+//! Deterministic rate limiting, circuit breaking, and retry delays.
+
+package std.resilience
+
+extern "c" fn calloc(count: i64, size: i64) -> i64
+extern "c" fn free(address: i64) -> void
+extern "c" fn keel_atomic_i64_load(address: i64, order: i32) -> i64
+extern "c" fn keel_atomic_i64_store(address: i64, value: i64, order: i32) -> void
+
+// Fixed-size state behind a value handle, matching the bootstrap ABI.
+struct ResilienceWords {
+    address: i64,
+}
+
+impl ResilienceWords {
+    fn create(count: i64) -> ResilienceWords {
+        let address = unsafe { calloc(count, 8) }
+        assert_eq(if address != 0 { 1 } else { 0 }, 1)
+        return ResilienceWords { address: address }
+    }
+
+    fn load(self, index: i64) -> i64 {
+        return unsafe { keel_atomic_i64_load(self.address + index * 8, 0) }
+    }
+
+    fn store(self, index: i64, value: i64) -> void {
+        unsafe { keel_atomic_i64_store(self.address + index * 8, value, 0) }
+    }
+
+    fn destroy(self) -> void {
+        unsafe { free(self.address) }
+    }
+}
+
+// Starts full. One owner uses the bucket serially and calls destroy once.
+pub struct TokenBucket {
+    capacity: i64,
+    refill_per_sec: i64,
+    // Whole tokens, fractional nanotokens, last clock, clock initialized.
+    words: ResilienceWords,
+}
+
+impl TokenBucket {
+    pub fn create(cap: i64, refill_per_sec: i64) -> TokenBucket {
+        let capacity = if cap > 0 { cap } else { 0 }
+        let rate = if refill_per_sec > 0 { refill_per_sec } else { 0 }
+        let words = ResilienceWords.create(4)
+        words.store(0, capacity)
+        return TokenBucket { capacity: capacity, refill_per_sec: rate, words: words }
+    }
+
+    // Consume one token. A clock reading behind the last one adds no credit.
+    pub fn allow(self, now_ns: i64) -> bool {
+        let scale: u128 = 1000000000
+        let mut credit = (self.words.load(0) as u128) * scale + (self.words.load(1) as u128)
+        let last = self.words.load(2)
+        if self.words.load(3) == 0 {
+            self.words.store(2, now_ns)
+            self.words.store(3, 1)
+        } else if now_ns > last {
+            let elapsed = ((now_ns as i128) - (last as i128)) as u128
+            let capacity = (self.capacity as u128) * scale
+            credit += elapsed * (self.refill_per_sec as u128)
+            if credit > capacity { credit = capacity }
+            self.words.store(2, now_ns)
+        }
+
+        let admitted = credit >= scale
+        if admitted { credit -= scale }
+        self.words.store(0, (credit / scale) as i64)
+        self.words.store(1, (credit % scale) as i64)
+        return admitted
+    }
+
+    pub fn destroy(self) -> void { self.words.destroy() }
+}
+
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+// Use serially and report the outcome of an admitted operation. One owner
+// calls destroy once. Only one probe may be in flight while HalfOpen.
+pub struct CircuitBreaker {
+    failure_threshold: i64,
+    open_duration_ns: i64,
+    // State tag, consecutive failures, last opening time.
+    words: ResilienceWords,
+}
+
+impl CircuitBreaker {
+    pub fn create(failure_threshold: i64, open_duration_ns: i64) -> CircuitBreaker {
+        return CircuitBreaker {
+            failure_threshold: if failure_threshold > 0 { failure_threshold } else { 1 },
+            open_duration_ns: if open_duration_ns > 0 { open_duration_ns } else { 0 },
+            words: ResilienceWords.create(3),
+        }
+    }
+
+    pub fn state(self) -> CircuitState {
+        return match self.words.load(0) {
+            1 => CircuitState.Open,
+            2 => CircuitState.HalfOpen,
+            _ => CircuitState.Closed,
+        }
+    }
+
+    pub fn allow(self, now_ns: i64) -> bool {
+        let state = self.state()
+        if state == CircuitState.Closed { return true }
+        if state == CircuitState.HalfOpen { return false }
+        let elapsed = (now_ns as i128) - (self.words.load(2) as i128)
+        if elapsed < self.open_duration_ns as i128 { return false }
+        self.words.store(0, 2)
+        return true
+    }
+
+    pub fn record_success(self) -> void {
+        if self.state() == CircuitState.Open { return }
+        self.words.store(0, 0)
+        self.words.store(1, 0)
+    }
+
+    pub fn record_failure(self, now_ns: i64) -> void {
+        match self.state() {
+            CircuitState.Open => { return },
+            CircuitState.Closed => {
+                let failures = self.words.load(1) + 1
+                self.words.store(1, failures)
+                if failures < self.failure_threshold { return }
+            },
+            CircuitState.HalfOpen => {},
+        }
+        self.words.store(2, now_ns)
+        self.words.store(0, 1)
+    }
+
+    pub fn destroy(self) -> void { self.words.destroy() }
+}
+
+// Attempt zero returns the base. Double each time and cap before overflow.
+pub fn backoff_delay_ms(attempt: i64, base_ms: i64, max_ms: i64) -> i64 {
+    if base_ms <= 0 || max_ms <= 0 { return 0 }
+    let mut delay = base_ms
+    let mut remaining = attempt
+    while remaining > 0 && delay < max_ms {
+        if delay > max_ms / 2 { return max_ms }
+        delay *= 2
+        remaining -= 1
+    }
+    return if delay < max_ms { delay } else { max_ms }
+}
