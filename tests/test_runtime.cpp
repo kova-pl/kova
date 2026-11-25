@@ -1,3 +1,5 @@
+#include "keel/runtime/rt_io.h"
+#include <unistd.h>
 #include "keel/runtime/rt_conc.h"
 #include "keel/runtime/rt_sync.h"
 #include "keel/runtime/rt_alloc.h"
@@ -453,6 +455,73 @@ static void test_rt_task_scope_cancel_and_supervisor() {
     keel_chunk_pool_destroy(&pool);
 }
 
+
+struct MemReaderCtx { const uint8_t* data; size_t len; size_t pos; };
+static keel_io_err_t mem_read_fn(void* ctx, uint8_t* buf, size_t len, size_t* out_n) {
+    auto* m = (MemReaderCtx*)ctx;
+    if (m->pos >= m->len) { *out_n = 0; return KEEL_IO_EOF; }
+    size_t n = (m->len - m->pos) < len ? (m->len - m->pos) : len;
+    memcpy(buf, m->data + m->pos, n);
+    m->pos += n;
+    *out_n = n;
+    return KEEL_IO_OK;
+}
+
+struct PartialWriterCtx { size_t max_before_cancel; size_t written; keel_cancel_state_t* cancel; };
+static keel_io_err_t partial_write_fn(void* ctx, const uint8_t* buf, size_t len, size_t* out_n) {
+    (void)buf;
+    auto* w = (PartialWriterCtx*)ctx;
+    size_t chunk = len < 4 ? len : 4;
+    w->written += chunk;
+    *out_n = chunk;
+    if (w->written >= w->max_before_cancel && w->cancel) keel_cancel_trigger(w->cancel);
+    return KEEL_IO_OK;
+}
+
+static int g_conn_destroyed_count = 0;
+static void on_conn_destroy(int fd) { (void)fd; g_conn_destroyed_count++; }
+
+static void test_rt_io_epoll_transfer_and_connpool() {
+    // 1. Real Linux epoll IoEngine over OS pipe + idempotent shielded close
+    keel_io_engine_t eng;
+    check(keel_io_engine_init(&eng), "epoll IoEngine init");
+    int fds[2] = {-1, -1};
+    check(pipe(fds) == 0, "create OS pipe");
+    int tag_val = 42;
+    check(keel_io_engine_watch_read(&eng, fds[0], &tag_val), "epoll watch read fd");
+    const char msg[] = "ping";
+    check(write(fds[1], msg, 4) == 4, "write to pipe");
+    void* ready[4] = {};
+    check(keel_io_engine_poll(&eng, ready, 4, 100) == 1 && ready[0] == &tag_val, "epoll wakes on readable pipe");
+    check(keel_io_engine_close_shielded(&eng, &fds[0]) == KEEL_IO_OK && fds[0] == -1, "shielded close fd0");
+    check(keel_io_engine_close_shielded(&eng, &fds[0]) == KEEL_IO_OK, "shielded close is idempotent");
+    keel_io_engine_close_shielded(&eng, &fds[1]);
+    keel_io_engine_destroy(&eng);
+
+    // 2. read_all_bounded enforces max_bytes with LimitExceeded
+    const uint8_t payload[21] = "0123456789abcdefghij";
+    MemReaderCtx rctx{payload, 20, 0};
+    uint8_t out[16];
+    size_t out_n = 0;
+    check(keel_io_read_all_bounded({&rctx, mem_read_fn}, out, 10, &out_n) == KEEL_IO_LIMIT_EXCEEDED,
+          "read_all_bounded returns LimitExceeded");
+
+    // 3. write_all returns exact partial transferred count on mid-write cancel + ConnPool Tainted eviction
+    keel_cancel_state_t cs;
+    keel_cancel_init(&cs, nullptr, 0);
+    PartialWriterCtx wctx{8, 0, &cs};
+    auto te = keel_io_write_all({&wctx, partial_write_fn}, payload, 20, &cs);
+    check(te.cause == KEEL_IO_CANCELED && te.transferred == 8, "TransferErr preserves exact transferred=8 on cancel");
+
+    keel_conn_pool_t cp;
+    keel_conn_pool_init(&cp, 4);
+    g_conn_destroyed_count = 0;
+    int s0 = keel_conn_pool_acquire(&cp, nullptr);
+    keel_conn_pool_mark_tainted(&cp, s0);
+    keel_conn_pool_release(&cp, s0, on_conn_destroy);
+    check(cp.evicted_tainted_count == 1 && g_conn_destroyed_count == 1, "ConnPool evicts tainted connection");
+}
+
 int main() {
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();
@@ -466,6 +535,7 @@ int main() {
     test_rt_std_alloc_and_chunk_pool();
     test_rt_std_sync_primitives();
     test_rt_task_scope_cancel_and_supervisor();
+    test_rt_io_epoll_transfer_and_connpool();
     if (g_failed == 0) {
         std::cout << "All keel runtime tests passed!\n";
         return 0;

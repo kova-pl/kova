@@ -1,0 +1,91 @@
+#pragma once
+
+#include "keel/runtime/rt_conc.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    KEEL_IO_OK = 0,
+    KEEL_IO_EOF = 1,
+    KEEL_IO_CLOSED = 2,
+    KEEL_IO_LIMIT_EXCEEDED = 3,
+    KEEL_IO_CANCELED = 4,
+    KEEL_IO_PERMISSION_DENIED = 5,
+    KEEL_IO_NOT_FOUND = 6,
+    KEEL_IO_READ_ONLY = 7,
+    KEEL_IO_INVALID_PATH = 8,
+    KEEL_IO_WOULD_BLOCK = 9,
+    KEEL_IO_OTHER = 10,
+} keel_io_err_t;
+
+// Partial-transfer progress error (std.io.TransferErr)
+typedef struct {
+    size_t transferred;
+    keel_io_err_t cause;
+} keel_transfer_err_t;
+
+// Async IoEngine backed by Linux epoll with shielded cleanup submission
+typedef struct {
+    int epoll_fd;
+    uint64_t submitted_ops;
+    uint64_t shielded_closes;
+} keel_io_engine_t;
+
+bool keel_io_engine_init(keel_io_engine_t* eng);
+void keel_io_engine_destroy(keel_io_engine_t* eng);
+bool keel_io_engine_watch_read(keel_io_engine_t* eng, int fd, void* tag);
+int keel_io_engine_poll(keel_io_engine_t* eng, void** ready_tags, int max_events, int timeout_ms);
+// Shielded close: succeeds even when caller's CancelState is already canceled
+keel_io_err_t keel_io_engine_close_shielded(keel_io_engine_t* eng, int* fd_slot);
+
+// Stream Reader / Writer vtable + bounded read + write_all with TransferErr
+typedef struct keel_reader {
+    void* ctx;
+    keel_io_err_t (*read)(void* ctx, uint8_t* buf, size_t len, size_t* out_n);
+} keel_reader_t;
+
+typedef struct keel_writer {
+    void* ctx;
+    keel_io_err_t (*write)(void* ctx, const uint8_t* buf, size_t len, size_t* out_n);
+} keel_writer_t;
+
+// Enforces hard max_bytes ceiling (returns KEEL_IO_LIMIT_EXCEEDED if exceeded)
+keel_io_err_t keel_io_read_all_bounded(keel_reader_t r, uint8_t* out_buf, size_t max_bytes, size_t* out_len);
+
+// Writes all bytes, returning exact `transferred` count on partial write / cancel
+keel_transfer_err_t keel_io_write_all(keel_writer_t w, const uint8_t* data, size_t len, const keel_cancel_state_t* cancel);
+
+// ConnPool[C] with Tainted Eviction state machine
+#define KEEL_CONN_POOL_MAX 16
+typedef struct {
+    int fd;
+    bool in_use;
+    bool tainted;
+    bool alive;
+} keel_conn_slot_t;
+
+typedef struct {
+    keel_conn_slot_t slots[KEEL_CONN_POOL_MAX];
+    size_t cap;
+    uint64_t evicted_tainted_count;
+    uint64_t reused_count;
+} keel_conn_pool_t;
+
+void keel_conn_pool_init(keel_conn_pool_t* pool, size_t cap);
+int keel_conn_pool_acquire(keel_conn_pool_t* pool, int (*factory)(void));
+void keel_conn_pool_mark_tainted(keel_conn_pool_t* pool, int slot_idx);
+void keel_conn_pool_release(keel_conn_pool_t* pool, int slot_idx, void (*destroy_fn)(int fd));
+
+// Blocking C FFI offload wrapper
+typedef int64_t (*keel_blocking_fn_t)(void* arg);
+int64_t keel_ffi_offload_blocking(keel_blocking_fn_t fn, void* arg);
+
+#ifdef __cplusplus
+}
+#endif

@@ -361,3 +361,145 @@ size_t keel_sim_run_until_idle(keel_sim_universe_t* u) {
     }
     return processed;
 }
+
+#include "keel/runtime/rt_io.h"
+#include <sys/epoll.h>
+#include <unistd.h>
+
+bool keel_io_engine_init(keel_io_engine_t* eng) {
+    memset(eng, 0, sizeof(*eng));
+    eng->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+    return eng->epoll_fd >= 0;
+}
+
+void keel_io_engine_destroy(keel_io_engine_t* eng) {
+    if (eng && eng->epoll_fd >= 0) {
+        close(eng->epoll_fd);
+        eng->epoll_fd = -1;
+    }
+}
+
+bool keel_io_engine_watch_read(keel_io_engine_t* eng, int fd, void* tag) {
+    if (!eng || eng->epoll_fd < 0 || fd < 0) return false;
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.ptr = tag;
+    eng->submitted_ops++;
+    return epoll_ctl(eng->epoll_fd, EPOLL_CTL_ADD, fd, &ev) == 0;
+}
+
+int keel_io_engine_poll(keel_io_engine_t* eng, void** ready_tags, int max_events, int timeout_ms) {
+    if (!eng || eng->epoll_fd < 0 || max_events <= 0) return -1;
+    struct epoll_event evs[32];
+    int cap = max_events < 32 ? max_events : 32;
+    int n = epoll_wait(eng->epoll_fd, evs, cap, timeout_ms);
+    for (int i = 0; i < n; ++i) {
+        if (ready_tags) ready_tags[i] = evs[i].data.ptr;
+    }
+    return n;
+}
+
+keel_io_err_t keel_io_engine_close_shielded(keel_io_engine_t* eng, int* fd_slot) {
+    if (!fd_slot || *fd_slot < 0) return KEEL_IO_OK;  // Idempotent close!
+    close(*fd_slot);
+    *fd_slot = -1;
+    if (eng) eng->shielded_closes++;
+    return KEEL_IO_OK;
+}
+
+keel_io_err_t keel_io_read_all_bounded(keel_reader_t r, uint8_t* out_buf, size_t max_bytes, size_t* out_len) {
+    size_t total = 0;
+    for (;;) {
+        uint8_t tmp[64];
+        size_t chunk_cap = sizeof(tmp);
+        size_t n = 0;
+        keel_io_err_t err = r.read(r.ctx, tmp, chunk_cap, &n);
+        if (err == KEEL_IO_EOF || (err == KEEL_IO_OK && n == 0)) {
+            if (out_len) *out_len = total;
+            return KEEL_IO_OK;
+        }
+        if (err != KEEL_IO_OK) {
+            if (out_len) *out_len = total;
+            return err;
+        }
+        if (total + n > max_bytes) {
+            if (out_len) *out_len = total;
+            return KEEL_IO_LIMIT_EXCEEDED;
+        }
+        if (out_buf) memcpy(out_buf + total, tmp, n);
+        total += n;
+    }
+}
+
+keel_transfer_err_t keel_io_write_all(keel_writer_t w, const uint8_t* data, size_t len, const keel_cancel_state_t* cancel) {
+    keel_transfer_err_t res = {0, KEEL_IO_OK};
+    while (res.transferred < len) {
+        if (cancel && keel_cancel_is_canceled(cancel)) {
+            res.cause = KEEL_IO_CANCELED;
+            return res;
+        }
+        size_t n = 0;
+        keel_io_err_t err = w.write(w.ctx, data + res.transferred, len - res.transferred, &n);
+        res.transferred += n;
+        if (err != KEEL_IO_OK) {
+            res.cause = err;
+            return res;
+        }
+        if (n == 0) {
+            res.cause = KEEL_IO_CLOSED;
+            return res;
+        }
+    }
+    return res;
+}
+
+void keel_conn_pool_init(keel_conn_pool_t* pool, size_t cap) {
+    memset(pool, 0, sizeof(*pool));
+    pool->cap = cap <= KEEL_CONN_POOL_MAX ? cap : KEEL_CONN_POOL_MAX;
+}
+
+int keel_conn_pool_acquire(keel_conn_pool_t* pool, int (*factory)(void)) {
+    for (size_t i = 0; i < pool->cap; ++i) {
+        if (pool->slots[i].alive && !pool->slots[i].in_use && !pool->slots[i].tainted) {
+            pool->slots[i].in_use = true;
+            pool->reused_count++;
+            return (int)i;
+        }
+    }
+    for (size_t i = 0; i < pool->cap; ++i) {
+        if (!pool->slots[i].alive) {
+            int fd = factory ? factory() : (int)(100 + i);
+            if (fd < 0) return -1;
+            pool->slots[i].fd = fd;
+            pool->slots[i].alive = true;
+            pool->slots[i].in_use = true;
+            pool->slots[i].tainted = false;
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+void keel_conn_pool_mark_tainted(keel_conn_pool_t* pool, int slot_idx) {
+    if (slot_idx >= 0 && (size_t)slot_idx < pool->cap) {
+        pool->slots[slot_idx].tainted = true;
+    }
+}
+
+void keel_conn_pool_release(keel_conn_pool_t* pool, int slot_idx, void (*destroy_fn)(int fd)) {
+    if (slot_idx < 0 || (size_t)slot_idx >= pool->cap) return;
+    keel_conn_slot_t* s = &pool->slots[slot_idx];
+    s->in_use = false;
+    if (s->tainted) {
+        if (destroy_fn && s->fd >= 0) destroy_fn(s->fd);
+        s->fd = -1;
+        s->alive = false;
+        s->tainted = false;
+        pool->evicted_tainted_count++;
+    }
+}
+
+int64_t keel_ffi_offload_blocking(keel_blocking_fn_t fn, void* arg) {
+    return fn ? fn(arg) : 0;
+}
