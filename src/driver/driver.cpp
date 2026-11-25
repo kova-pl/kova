@@ -125,6 +125,20 @@ int execute(const Options& opts) {
             std::cerr << "error: " << err << "\n";
             return 1;
         }
+        if (opts.init_mode != "work") {
+            const auto path = opts.init_mode == "lib" ? "src/lib.keel" : "src/main.keel";
+            std::ostringstream source;
+            {
+                std::ifstream input(path);
+                source << input.rdbuf();
+            }
+            std::ofstream output(path);
+            output << Formatter::insert_return_arrows(SourceFile(path, source.str()));
+            if (!output) {
+                std::cerr << "error: cannot write " << path << "\n";
+                return 1;
+            }
+        }
         return 0;
     }
     Options eff = opts;
@@ -172,7 +186,7 @@ int execute(const Options& opts) {
             std::filesystem::create_directories(".keel-cache");
             {
                 std::ofstream cfg_out(".keel-cache/build_cfg.keel");
-                cfg_out << bopts.emit_build_cfg_keel();
+                cfg_out << Formatter::insert_return_arrows(SourceFile("build_cfg.keel", bopts.emit_build_cfg_keel()));
             }
             {
                 std::ofstream key_out(".keel-cache/graph.key");
@@ -183,7 +197,7 @@ int execute(const Options& opts) {
             auto dag = build::synthesize_default_dag(".", mod);
             if (eff.eject_build) {
                 std::ofstream bf("build.keel");
-                bf << build::eject_build_keel(mod, dag);
+                bf << Formatter::insert_return_arrows(SourceFile("build.keel", build::eject_build_keel(mod, dag)));
                 return 0;
             }
             eff.input_path = !dag.entry_bin.empty() ? dag.entry_bin : dag.entry_lib;

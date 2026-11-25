@@ -2829,7 +2829,7 @@ private:
             ir::IrExprPtr manager;
             if (head == "new_in" || head == "NEW_IN") {
                 manager = parse_expr(line, scope);
-                if (!tp_.is_mem_manager(manager->type) && manager->type != tp_.i64_type()) {
+                if (!is_kir_manager(*manager)) {
                     line.fail("NEW_IN requires a memory manager");
                 }
             }
@@ -3132,9 +3132,18 @@ private:
         return expr(type, std::move(match));
     }
 
+    bool is_kir_manager(const ir::IrExpr& operand) const {
+        if (tp_.is_mem_manager(operand.type)) return true;
+        if (operand.type != tp_.i64_type()) return false;
+        const auto* field = std::get_if<ir::IrField>(&operand.kind);
+        const auto* structure = field ? as<sema::StructTypeSem>(unwrap_ref(field->base->type)) : nullptr;
+        return structure && field->field == "handle" &&
+            (structure->name == "ArenaMgr" || structure->name == "std.mem.ArenaMgr");
+    }
+
     void with_mem(KirLine& line, Scope& inner, ir::IrWithExpr& with) {
         with.mem_push = parse_expr(line, inner);
-        if (!tp_.is_mem_manager(with.mem_push->type) && with.mem_push->type != tp_.i64_type()) {
+        if (!is_kir_manager(*with.mem_push)) {
             line.fail("WITH_MEM requires a memory manager");
         }
         inner.cleanups.emplace_back(ir::IrMemPop{});

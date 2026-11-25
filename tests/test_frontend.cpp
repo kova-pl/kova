@@ -188,6 +188,12 @@ fn omitted() {}
     check(dump.str().find("(fn entry -> ref Token") != std::string::npos, "ref return is a dedicated type");
     check(dump.str().find("(new\n") != std::string::npos, "placement is a dedicated allocation expression");
 
+    const keel::SourceFile unformatted("fmt_wave.keel",
+        "@no_suspend fn allocate(mgr: ArenaMgr)->ref Token { return new (mgr) Token{id:1} }");
+    const auto formatted = keel::Formatter::format(unformatted);
+    check(formatted.find("-> ref Token { return new(mgr) Token {") != std::string::npos,
+          "formatter preserves annotation and canonical reference placement");
+
     const keel::SourceFile retired("retired.keel", R"(
 @value struct A {}
 @context_value struct B {}

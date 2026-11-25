@@ -1,4 +1,6 @@
 #include "keel/frontend/formatter.hpp"
+#include "keel/frontend/lexer.hpp"
+#include "keel/frontend/parser.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -78,6 +80,13 @@ std::string normalize_code_segment(std::string_view seg) {
                 prev_space = true;
             }
             continue;
+        }
+
+        if (c == '(' && out.ends_with("new ")) {
+            const auto start = out.size() - 4;
+            if (start == 0 || (!std::isalnum(static_cast<unsigned char>(out[start - 1])) && out[start - 1] != '_')) {
+                out.pop_back();
+            }
         }
 
         // Ensure single space before `{` when preceded by identifier/paren/bracket
@@ -252,6 +261,22 @@ std::string Formatter::format(const SourceFile& src) {
     }
 
     return out.str();
+}
+
+std::string Formatter::insert_return_arrows(const SourceFile& src) {
+    DiagEngine diagnostics;
+    auto tokens = Lexer(src, diagnostics).tokenize();
+    AstContext ast;
+    (void)Parser(src, tokens, ast, diagnostics).parse_file();
+    std::vector<uint32_t> offsets;
+    for (const auto& diagnostic : diagnostics.diagnostics()) {
+        if (diagnostic.code == "E0701") offsets.push_back(diagnostic.span.offset);
+    }
+    std::ranges::sort(offsets, std::greater{});
+    offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
+    std::string output(src.text());
+    for (auto offset : offsets) output.insert(offset, "-> ");
+    return output;
 }
 
 }  // namespace keel

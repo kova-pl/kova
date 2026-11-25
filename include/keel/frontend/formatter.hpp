@@ -11,6 +11,8 @@ namespace keel {
 class Formatter {
 public:
     [[nodiscard]] static std::string format(const SourceFile& src);
+    // Migrate source produced by generators that still use implicit arrows.
+    [[nodiscard]] static std::string insert_return_arrows(const SourceFile& src);
 };
 
 }  // namespace keel

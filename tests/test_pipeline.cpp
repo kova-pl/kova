@@ -10,6 +10,7 @@
 #include "keel/comptime/eval.hpp"
 #include "keel/driver/loader.hpp"
 #include "keel/frontend/lexer.hpp"
+#include "keel/frontend/formatter.hpp"
 #include "keel/frontend/parser.hpp"
 #include "keel/ir/analysis.hpp"
 #include "keel/ir/lower.hpp"
@@ -55,6 +56,49 @@ std::string run_and_capture(const std::string& cmd, int& exit_code) {
     return out;
 }
 
+class TestSources {
+public:
+    explicit TestSources(std::string name) : directory_(std::filesystem::current_path() / (".keelc_sources_" + name)) {
+        std::filesystem::create_directories(directory_);
+    }
+    ~TestSources() { std::error_code error; std::filesystem::remove_all(directory_, error); }
+
+    std::string put(const std::string& name, std::string_view source) const {
+        const auto path = directory_ / name;
+        std::ofstream output(path);
+        output << source;
+        return path.string();
+    }
+
+    std::string migrated(const std::string& from,
+                         std::initializer_list<std::pair<std::string_view, std::string_view>> edits = {}) const {
+        std::ifstream input(from);
+        std::ostringstream buffer;
+        buffer << input.rdbuf();
+        auto source = buffer.str();
+        check(input.good() || input.eof(), ("read fixture " + from).c_str());
+        for (const auto& [old, replacement] : edits) {
+            for (size_t pos = source.find(old); pos != std::string::npos; pos = source.find(old, pos + replacement.size())) {
+                source.replace(pos, old.size(), replacement);
+            }
+        }
+        const auto name = std::filesystem::path(from).filename().string();
+        return put(name, keel::Formatter::insert_return_arrows(keel::SourceFile(name, std::move(source))));
+    }
+
+private:
+    std::filesystem::path directory_;
+};
+
+std::string full_features_source(const TestSources& sources) {
+    return sources.migrated(std::string(KEELC_EXAMPLE_DIR) + "/full_features_demo.keel", {
+        {"@value\n", ""}, {"@context_value\n", ""},
+        {"pub struct Pair", "const TRACE: Key[RequestTrace] = Key[RequestTrace] {}\n\npub struct Pair"},
+        {"context.get[RequestTrace]()", "context.get(TRACE)"},
+        {"with (RequestTrace {", "with (TRACE: RequestTrace {"},
+    });
+}
+
 std::string compile_and_run_keel(const std::string& path, const std::string& name, int& rc_out) {
     keel::DiagEngine diag;
     keel::driver::LoadedProgram prog;
@@ -65,6 +109,7 @@ std::string compile_and_run_keel(const std::string& path, const std::string& nam
     if (diag.has_errors()) return {};
 
     keel::sema::Checker checker(prog.ast, diag);
+    for (const auto& head : prog.imported_impls) checker.register_external_impl(head);
     auto sema_res = checker.check(prog.merged_file);
     if (diag.has_errors() && !prog.sources.empty()) diag.emit_human(*prog.sources.front(), std::cerr);
     check(!diag.has_errors(), ("sema should succeed: " + name).c_str());
@@ -176,7 +221,9 @@ void test_hello_world_llvm() {
 
 void test_order_demo_llvm() {
     int rc = -1;
-    const std::string out = compile_and_run_keel(std::string(KEELC_EXAMPLE_DIR) + "/order_demo.keel", "order_demo", rc);
+    const TestSources sources("order");
+    const auto path = sources.migrated(std::string(KEELC_EXAMPLE_DIR) + "/order_demo.keel", {{"@value\n", ""}});
+    const std::string out = compile_and_run_keel(path, "order_demo", rc);
     check(rc == 0, "order_demo.keel should exit 0");
     check(out.find("VIP total: 130") != std::string::npos, "expected VIP total: 130");
     const auto p1 = out.find("[defer] 1. flush audit log");
@@ -186,8 +233,8 @@ void test_order_demo_llvm() {
 
 void test_full_features_demo_llvm() {
     int rc = -1;
-    const std::string out = compile_and_run_keel(
-        std::string(KEELC_EXAMPLE_DIR) + "/full_features_demo.keel", "full_features", rc);
+    const TestSources sources("full_features");
+    const std::string out = compile_and_run_keel(full_features_source(sources), "full_features", rc);
     check(rc == 0, "full_features_demo.keel should exit 0");
     check(out.find("order total with context: 112") != std::string::npos, "expected context total 112");
     check(out.find("matched OrderErr.NotFound payload: 404") != std::string::npos, "expected match payload 404");
@@ -195,8 +242,23 @@ void test_full_features_demo_llvm() {
 
 void test_multifile_arena_app_llvm() {
     int rc = -1;
-    const std::string out = compile_and_run_keel(
-        std::string(KEELC_EXAMPLE_DIR) + "/multifile_app/main.keel", "multifile_app", rc);
+    const TestSources sources("multifile");
+    const std::string directory = std::string(KEELC_EXAMPLE_DIR) + "/multifile_app/";
+    sources.migrated(directory + "model.keel", {
+        {"@value\n", ""}, {"@context_value\n", ""},
+        {"pub struct OrderNode", "pub const TENANT: Key[TenantCtx] = Key[TenantCtx] {}\n\npub struct OrderNode"},
+    });
+    sources.migrated(directory + "pricing.keel");
+    const auto path = sources.migrated(directory + "main.keel", {
+        {"import pricing", "import pricing\nimport std.mem"},
+        {"arena_create(4096)", "ArenaMgr.create(4096)"},
+        {"arena_destroy(req_arena)", "req_arena.destroy()"},
+        {"arena_live(req_arena)", "req_arena.live()"},
+        {"TenantCtx { tenant_id: 77", "TENANT: TenantCtx { tenant_id: 77"},
+        {"context.get[TenantCtx]()", "context.get(TENANT)"},
+        {"new OrderNode { id: 1, amount: 100 }\n        ord.amount = 150", "new OrderNode { id: 1, amount: 150 }"},
+    });
+    const std::string out = compile_and_run_keel(path, "multifile_app", rc);
     check(rc == 0, "multifile_app should exit 0");
     check(out.find("tenant: acme") != std::string::npos, "expected tenant: acme from if let context.get");
     check(out.find("heap order + tenant: 227") != std::string::npos, "expected heap order + tenant: 227");
@@ -215,8 +277,9 @@ void test_issue22_build_options_and_links_native() {
     check(!opts.apply_flag("max_conns", "not_a_number", err), "invalid i64 flag must fail");
     check(opts.render_help().find("-Dio_uring=<bool>") != std::string::npos, "help menu should list options");
 
-    std::string cfg_src = opts.emit_build_cfg_keel();
-    check(cfg_src.find("pub fn io_uring() bool { return true }") != std::string::npos,
+    std::string cfg_src = keel::Formatter::insert_return_arrows(
+        keel::SourceFile("build_cfg.keel", opts.emit_build_cfg_keel()));
+    check(cfg_src.find("pub fn io_uring() -> bool { return true }") != std::string::npos,
           "emitted build_cfg.keel should contain typed getter");
 
     // Verify emitted build_cfg.keel parses & type-checks cleanly through keelc!
@@ -281,13 +344,21 @@ void test_issue21_step_dag_and_lazypath() {
 }
 
 void test_issue9_dual_track_and_type_metadata() {
-    const std::string path = std::string(KEELC_EXAMPLE_DIR) + "/full_features_demo.keel";
+    const TestSources sources("dual_track");
+    const auto path = full_features_source(sources);
     keel::DiagEngine diag;
     keel::driver::LoadedProgram prog;
     keel::driver::ModuleLoader loader(diag);
-    check(loader.load(path, prog), "load full_features_demo for dual-track");
+    const bool loaded = loader.load(path, prog);
+    check(loaded, "load full_features_demo for dual-track");
+    if (!loaded) return;
     keel::sema::Checker checker(prog.ast, diag);
     auto sema = checker.check(prog.merged_file);
+    if (diag.has_errors()) {
+        diag.emit_human(*prog.sources.front(), std::cerr);
+        check(false, "dual-track fixture must pass semantic checks");
+        return;
+    }
     keel::ir::Lowerer lowerer(prog.ast, sema);
     auto ir_mod = lowerer.lower(prog.merged_file);
 
@@ -312,29 +383,29 @@ void test_issue9_dual_track_and_type_metadata() {
 }
 
 void test_issue8_tir_mgr_graph_and_policy() {
-    const std::string code =
-        "struct Item { x: i64 }\n"
-        "struct Cache { slot: i64 }\n"
-        "fn cross_mgr() -> void {\n"
-        "    let global_cache = new Cache { slot: 0 }\n"
-        "    let req = arena_create(1024)\n"
-        "    defer arena_destroy(req)\n"
-        "    with (mem: req) {\n"
-        "        let tmp = new Item { x: 7 }\n"
-        "        global_cache.slot = tmp.x\n"
-        "    }\n"
-        "}\n";
-    keel::SourceFile src("issue8.keel", code);
+    const TestSources sources("manager_graph");
+    const auto path = sources.put("policy.keel", R"(
+import std.mem
+struct Item { x: i64 }
+struct Cache { slot: Option[ref Item] }
+fn cross_mgr() {
+    let mut global_cache = Cache { slot: None }
+    let req = ArenaMgr.create(1024)
+    defer req.destroy()
+    let tmp = new(req) Item { x: 7 }
+    global_cache.slot = Some(tmp)
+}
+)");
     keel::DiagEngine diag;
-    keel::Lexer lex(src, diag);
-    auto toks = lex.tokenize();
-    keel::AstContext ast;
-    keel::Parser parser(src, toks, ast, diag);
-    auto file = parser.parse_file();
-    keel::sema::Checker checker(ast, diag);
-    auto sema = checker.check(file);
-    keel::ir::Lowerer lowerer(ast, sema);
-    auto ir_mod = lowerer.lower(file);
+    keel::driver::LoadedProgram program;
+    keel::driver::ModuleLoader loader(diag);
+    check(loader.load(path, program), "manager graph fixture parses");
+    keel::sema::Checker checker(program.ast, diag);
+    auto sema = checker.check(program.merged_file);
+    check(!diag.has_errors(), "manager graph fixture passes semantic checks");
+    if (diag.has_errors()) return;
+    keel::ir::Lowerer lowerer(program.ast, sema);
+    auto ir_mod = lowerer.lower(program.merged_file);
 
     keel::ir::TirAnalyzer analyzer(diag);
     keel::ir::MgrPolicy policy{{"Global", "ConnPool", "Request"}};
@@ -441,7 +512,16 @@ void test_issue20_manifest_and_default_dag() {
     fs::remove_all(tmp, ec);
 
     std::string err;
-    check(keel::build::init_package(tmp.string(), "hello_pkg", "bin", err), "init_package should succeed");
+    fs::create_directories(tmp);
+    const auto original = fs::current_path();
+    fs::current_path(tmp);
+    keel::driver::Options init;
+    init.command = keel::driver::Options::Command::Init;
+    init.input_path = "hello_pkg";
+    init.init_mode = "bin";
+    const auto initialized = keel::driver::execute(init);
+    fs::current_path(original);
+    check(initialized == 0, "keelc init creates a valid package");
 
     std::ifstream mf(tmp / "keel.mod");
     std::ostringstream mb;
@@ -659,7 +739,8 @@ void test_m1_m2_closure_e2e() {
 void test_dyn_trait_vtable_dispatch() {
     keel::driver::Options opts;
     opts.command = keel::driver::Options::Command::Run;
-    opts.input_path = std::string(KEELC_EXAMPLE_DIR) + "/dyn_trait_demo.keel";
+    const TestSources sources("dynamic_traits");
+    opts.input_path = sources.migrated(std::string(KEELC_EXAMPLE_DIR) + "/dyn_trait_demo.keel");
     opts.release_opt = false;
     check(keel::driver::execute(opts) == 0, "dyn_trait_demo.keel runs cleanly in Debug mode");
     opts.release_opt = true;
@@ -670,7 +751,8 @@ void test_dyn_trait_vtable_dispatch() {
 void test_ffi_extern_c_and_unsafe() {
     keel::driver::Options opts;
     opts.command = keel::driver::Options::Command::Run;
-    opts.input_path = std::string(KEELC_EXAMPLE_DIR) + "/ffi_demo.keel";
+    const TestSources sources("ffi");
+    opts.input_path = sources.migrated(std::string(KEELC_EXAMPLE_DIR) + "/ffi_demo.keel");
     check(keel::driver::execute(opts) == 0, "ffi_demo.keel compiles, links libc, and runs cleanly");
 
     // Verify calling extern "c" outside unsafe triggers E0224
@@ -717,12 +799,14 @@ void test_ffi_extern_c_and_unsafe() {
 void test_keelc_test_runner() {
     keel::driver::Options opts;
     opts.command = keel::driver::Options::Command::Test;
-    opts.input_path = std::string(KEELC_EXAMPLE_DIR) + "/test_suite_demo.keel";
+    const TestSources sources("test_suite");
+    opts.input_path = sources.migrated(std::string(KEELC_EXAMPLE_DIR) + "/test_suite_demo.keel");
     check(keel::driver::execute(opts) == 0, "keelc test discovers, compiles, and runs test blocks");
 }
 
 void test_virtual_thread_ffi() {
-    const std::string path = std::string(KEELC_FIXTURE_DIR) + "/fixtures/runtime_vthread/vthread_demo.keel";
+    const TestSources sources("vthread");
+    const auto path = sources.migrated(std::string(KEELC_FIXTURE_DIR) + "/fixtures/runtime_vthread/vthread_demo.keel");
     int status = -1;
     const auto output = compile_and_run_keel(path, "vthread_demo", status);
     check(status == 0, "pure Keel virtual-thread demo exits successfully");

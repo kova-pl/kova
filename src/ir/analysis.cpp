@@ -98,6 +98,24 @@ TirAnalysisResult TirAnalyzer::analyze(const IrModule& mod, const MgrPolicy& pol
         // 2. Provenance tracking: var_name -> manager role ("Global", "Request", or local arena var name)
         std::unordered_map<std::string, std::string> var_role;
         std::unordered_set<std::string> local_arenas;
+        const auto local_arena = [&](const IrExpr& expr) {
+            const auto* variable = std::get_if<IrVar>(&expr.kind);
+            return variable && local_arenas.contains(variable->name);
+        };
+        const auto allocation_role = [&](const IrNew& allocation, const std::string& ambient) {
+            if (!allocation.manager) return ambient;
+            return local_arena(*allocation.manager) ? std::string("Request") : std::string("Global");
+        };
+        const auto stored_role = [&](auto&& self, const IrExpr& value, const std::string& ambient) -> std::string {
+            if (auto* variable = std::get_if<IrVar>(&value.kind)) {
+                if (auto role = var_role.find(variable->name); role != var_role.end()) return role->second;
+            } else if (auto* allocation = std::get_if<IrNew>(&value.kind)) {
+                return allocation_role(*allocation, ambient);
+            } else if (auto* wrapped = std::get_if<IrWrap>(&value.kind); wrapped && wrapped->value) {
+                return self(self, *wrapped->value, ambient);
+            }
+            return "Global";
+        };
 
         auto analyze_stmts = [&](auto& self, const std::vector<IrStmtPtr>& stmts, const std::string& active_role) -> void {
             for (const auto& s : stmts) {
@@ -108,12 +126,12 @@ TirAnalysisResult TirAnalyzer::analyze(const IrModule& mod, const MgrPolicy& pol
                             if (st.init) {
                                 collect_var_reads(*st.init, read_counts);
                                 if (auto* c = std::get_if<IrCall>(&st.init->kind)) {
-                                    if (c->callee == "arena_create") {
+                                    if (c->callee == "arena_create" || c->callee == "ArenaMgr__create") {
                                         local_arenas.insert(st.name);
                                         var_role[st.name] = "Request";
                                     }
-                                } else if (std::holds_alternative<IrNew>(st.init->kind)) {
-                                    var_role[st.name] = active_role;
+                                } else if (const auto* allocation = std::get_if<IrNew>(&st.init->kind)) {
+                                    var_role[st.name] = allocation_role(*allocation, active_role);
                                 } else if (auto* w = std::get_if<IrWithExpr>(&st.init->kind)) {
                                     std::string inner_role = active_role;
                                     if (w->mem_push) {
@@ -131,10 +149,7 @@ TirAnalysisResult TirAnalyzer::analyze(const IrModule& mod, const MgrPolicy& pol
                             if (auto* fe = std::get_if<IrField>(&st.target->kind)) {
                                 if (auto* hv = std::get_if<IrVar>(&fe->base->kind)) {
                                     std::string hrole = var_role.contains(hv->name) ? var_role[hv->name] : "Global";
-                                    std::string trole = active_role;
-                                    if (auto* rv = std::get_if<IrVar>(&st.value->kind)) {
-                                        if (var_role.contains(rv->name)) trole = var_role[rv->name];
-                                    }
+                                    const auto trole = stored_role(stored_role, *st.value, active_role);
                                     if (hrole != trole) {
                                         res.mgr_graph.edges.push_back(MgrHoldEdge{hrole, trole, fn.name, fe->field, false});
                                     }
