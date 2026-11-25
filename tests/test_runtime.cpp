@@ -438,10 +438,11 @@ static int race_fast_branch(keel_cancel_state_t* c, void* arg, int64_t* out) {
 static void test_rt_task_scope_cancel_and_supervisor() {
     // 1. Fail-Fast task.scope (Appendix A.5 fetch_dashboard pattern)
     keel_task_scope_group_t grp;
-    keel_task_scope_group_init(&grp, nullptr, 1000);
+    keel_task_scope_group_init(&grp, nullptr, 0);
     bool sibling_canceled = false;
-    keel_task_scope_spawn(&grp, dash_fail_branch, nullptr);
-    keel_task_scope_spawn(&grp, dash_slow_branch, &sibling_canceled);
+    check(keel_task_scope_spawn(&grp, dash_fail_branch, nullptr) == 0 &&
+              keel_task_scope_spawn(&grp, dash_slow_branch, &sibling_canceled) == 1,
+          "untimed scope admits both fail-fast branches");
     int err = keel_task_scope_join_all(&grp);
     check(err == 503 && grp.fail_fast_triggered && sibling_canceled, "task.scope Fail-Fast cancels sibling immediately");
 

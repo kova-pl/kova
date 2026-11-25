@@ -74,6 +74,8 @@ typedef struct {
     bool fail_fast_triggered;
 } keel_task_scope_group_t;
 
+/* Deadlines are absolute monotonic times. Zero leaves admission untimed
+ * unless the parent has a deadline. */
 void keel_task_scope_group_init(keel_task_scope_group_t* grp, keel_cancel_state_t* parent, int64_t deadline_ns);
 int keel_task_scope_spawn(keel_task_scope_group_t* grp, keel_scoped_task_fn fn, void* arg);
 int keel_task_scope_join_all(keel_task_scope_group_t* grp);
@@ -83,7 +85,9 @@ int keel_task_scope_race(keel_task_scope_group_t* grp, size_t* winner_idx, int64
 typedef struct keel_vscope keel_vscope_t;
 /* The scheduler and parent token outlive the scope. A NULL parent inherits
  * the current task's token. The local scheduler must be running while
- * joining active children. A task on that same scheduler can join. */
+ * joining active children. A task on that same scheduler can join.
+ * An expired deadline closes admission. If the deadline expires during a
+ * join, the scope cancels its children and waits for all of them to exit. */
 keel_vscope_t* keel_vscope_create_ws(keel_ws_sched_t* sched, keel_cancel_state_t* parent,
                                     int64_t deadline_ns);
 keel_vscope_t* keel_vscope_create_local(keel_local_sched_t* sched, keel_cancel_state_t* parent,
