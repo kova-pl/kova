@@ -388,6 +388,7 @@ verify_stdlib_batteries() {
         fixture="$root_dir/tests/fixtures/$demo"
         verify run "$fixture.keel" 0 '' "$fixture.stdout"
     done
+    verify run "$root_dir/tests/fixtures/std_resilience_demo.keel" 0
 }
 
 verify_core() {
@@ -431,6 +432,7 @@ if $stage0_only || [[ $gate == all ]]; then
         "$fixtures"/pos_*/main.keel
         "$examples"/*.keel
         "$examples/multifile_app/main.keel"
+        "$examples/backend_service/main.keel"
         "$root_dir/std/std_test.keel"
         "$root_dir"/tests/pass/*.keel
     )
