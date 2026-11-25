@@ -157,6 +157,29 @@ void test_issue12_runtime_core() {
 
 }  // namespace
 
+
+static void test_rt_map_set_fixed_vec() {
+    keel_map_i64_t m;
+    keel_map_i64_init(&m, 0x123456789abcdef0ULL);
+    for (int64_t i = 0; i < 40; ++i) check(keel_map_i64_put(&m, i, i * 10), "map put");
+    int64_t out = 0;
+    check(keel_map_i64_get(&m, 25, &out) && out == 250, "map get 25 == 250");
+    check(keel_map_i64_remove(&m, 25) && !keel_map_i64_get(&m, 25, &out), "map remove 25");
+    keel_map_i64_free(&m);
+
+    keel_set_i64_t s;
+    keel_set_i64_init(&s, 42);
+    check(keel_set_i64_insert(&s, 7) && keel_set_i64_contains(&s, 7) && !keel_set_i64_contains(&s, 8), "set ops");
+    keel_set_i64_free(&s);
+
+    keel_fixed_vec_i64_t fv;
+    keel_fixed_vec_i64_init(&fv, 2);
+    check(keel_fixed_vec_i64_try_push(&fv, 10) && keel_fixed_vec_i64_try_push(&fv, 20), "fixed_vec push");
+    check(!keel_fixed_vec_i64_try_push(&fv, 30), "fixed_vec rejects overflow");
+    int64_t popped = 0;
+    check(keel_fixed_vec_i64_pop(&fv, &popped) && popped == 20, "fixed_vec pop");
+}
+
 int main() {
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();

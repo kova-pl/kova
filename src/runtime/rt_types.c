@@ -163,3 +163,126 @@ void keel_copy_visit_leave(const void* ptr) {
         --g_copy_depth;
     }
 }
+
+static uint64_t keel_hash_i64(int64_t key, uint64_t seed) {
+    uint64_t x = (uint64_t)key ^ seed;
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+void keel_map_i64_init(keel_map_i64_t* m, uint64_t rng_seed) {
+    memset(m, 0, sizeof(*m));
+    m->seed = rng_seed ? rng_seed : 0x9e3779b97f4a7c15ULL;
+}
+
+void keel_map_i64_free(keel_map_i64_t* m) {
+    free(m->keys);
+    free(m->vals);
+    free(m->states);
+    memset(m, 0, sizeof(*m));
+}
+
+static bool keel_map_i64_rehash(keel_map_i64_t* m, size_t new_cap) {
+    int64_t* nk = (int64_t*)calloc(new_cap, sizeof(int64_t));
+    int64_t* nv = (int64_t*)calloc(new_cap, sizeof(int64_t));
+    uint8_t* ns = (uint8_t*)calloc(new_cap, sizeof(uint8_t));
+    if (!nk || !nv || !ns) { free(nk); free(nv); free(ns); return false; }
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < m->cap; ++i) {
+        if (m->states[i] == 1) {
+            size_t idx = (size_t)(keel_hash_i64(m->keys[i], m->seed) & mask);
+            while (ns[idx] == 1) idx = (idx + 1) & mask;
+            nk[idx] = m->keys[i];
+            nv[idx] = m->vals[i];
+            ns[idx] = 1;
+        }
+    }
+    free(m->keys); free(m->vals); free(m->states);
+    m->keys = nk; m->vals = nv; m->states = ns; m->cap = new_cap;
+    return true;
+}
+
+bool keel_map_i64_put(keel_map_i64_t* m, int64_t key, int64_t val) {
+    if (m->iter_borrows > 0) return false;
+    if (m->cap == 0 || (m->len + 1) * 10 >= m->cap * 7) {
+        size_t next = m->cap == 0 ? 16 : m->cap * 2;
+        if (!keel_map_i64_rehash(m, next)) return false;
+    }
+    size_t mask = m->cap - 1;
+    size_t idx = (size_t)(keel_hash_i64(key, m->seed) & mask);
+    size_t first_tomb = (size_t)-1;
+    for (;;) {
+        if (m->states[idx] == 0) {
+            size_t dst = (first_tomb != (size_t)-1) ? first_tomb : idx;
+            m->keys[dst] = key;
+            m->vals[dst] = val;
+            m->states[dst] = 1;
+            m->len++;
+            return true;
+        }
+        if (m->states[idx] == 1 && m->keys[idx] == key) {
+            m->vals[idx] = val;
+            return true;
+        }
+        if (m->states[idx] == 2 && first_tomb == (size_t)-1) first_tomb = idx;
+        idx = (idx + 1) & mask;
+    }
+}
+
+bool keel_map_i64_get(const keel_map_i64_t* m, int64_t key, int64_t* out) {
+    if (m->cap == 0) return false;
+    size_t mask = m->cap - 1;
+    size_t idx = (size_t)(keel_hash_i64(key, m->seed) & mask);
+    for (size_t probe = 0; probe < m->cap; ++probe) {
+        if (m->states[idx] == 0) return false;
+        if (m->states[idx] == 1 && m->keys[idx] == key) {
+            if (out) *out = m->vals[idx];
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+    return false;
+}
+
+bool keel_map_i64_remove(keel_map_i64_t* m, int64_t key) {
+    if (m->iter_borrows > 0 || m->cap == 0) return false;
+    size_t mask = m->cap - 1;
+    size_t idx = (size_t)(keel_hash_i64(key, m->seed) & mask);
+    for (size_t probe = 0; probe < m->cap; ++probe) {
+        if (m->states[idx] == 0) return false;
+        if (m->states[idx] == 1 && m->keys[idx] == key) {
+            m->states[idx] = 2;
+            m->len--;
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+    return false;
+}
+
+void keel_set_i64_init(keel_set_i64_t* s, uint64_t rng_seed) { keel_map_i64_init(&s->inner, rng_seed); }
+void keel_set_i64_free(keel_set_i64_t* s) { keel_map_i64_free(&s->inner); }
+bool keel_set_i64_insert(keel_set_i64_t* s, int64_t key) { return keel_map_i64_put(&s->inner, key, 1); }
+bool keel_set_i64_contains(const keel_set_i64_t* s, int64_t key) { return keel_map_i64_get(&s->inner, key, NULL); }
+
+void keel_fixed_vec_i64_init(keel_fixed_vec_i64_t* v, size_t cap) {
+    v->len = 0;
+    v->cap = cap <= KEEL_FIXED_VEC_MAX ? cap : KEEL_FIXED_VEC_MAX;
+}
+
+bool keel_fixed_vec_i64_try_push(keel_fixed_vec_i64_t* v, int64_t val) {
+    if (v->len >= v->cap) return false;
+    v->data[v->len++] = val;
+    return true;
+}
+
+bool keel_fixed_vec_i64_pop(keel_fixed_vec_i64_t* v, int64_t* out) {
+    if (v->len == 0) return false;
+    int64_t val = v->data[--v->len];
+    if (out) *out = val;
+    return true;
+}

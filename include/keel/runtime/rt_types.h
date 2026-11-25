@@ -53,6 +53,46 @@ void keel_vec_i64_iter_end(keel_vec_i64_t* v);
 bool keel_copy_visit_enter(const void* ptr);
 void keel_copy_visit_leave(const void* ptr);
 
+
+// Open-addressing Map[i64, i64] with per-domain RNG hash seed (anti-HashDoS & deterministic replay)
+typedef struct {
+    int64_t* keys;
+    int64_t* vals;
+    uint8_t* states;  // 0 = empty, 1 = occupied, 2 = tombstone
+    size_t cap;
+    size_t len;
+    uint64_t seed;
+    int32_t iter_borrows;
+} keel_map_i64_t;
+
+void keel_map_i64_init(keel_map_i64_t* m, uint64_t rng_seed);
+void keel_map_i64_free(keel_map_i64_t* m);
+bool keel_map_i64_put(keel_map_i64_t* m, int64_t key, int64_t val);
+bool keel_map_i64_get(const keel_map_i64_t* m, int64_t key, int64_t* out);
+bool keel_map_i64_remove(keel_map_i64_t* m, int64_t key);
+
+// Open-addressing Set[i64]
+typedef struct {
+    keel_map_i64_t inner;
+} keel_set_i64_t;
+
+void keel_set_i64_init(keel_set_i64_t* s, uint64_t rng_seed);
+void keel_set_i64_free(keel_set_i64_t* s);
+bool keel_set_i64_insert(keel_set_i64_t* s, int64_t key);
+bool keel_set_i64_contains(const keel_set_i64_t* s, int64_t key);
+
+// Zero-heap stack FixedVec[i64, 64] for @no_alloc paths
+#define KEEL_FIXED_VEC_MAX 64
+typedef struct {
+    int64_t data[KEEL_FIXED_VEC_MAX];
+    size_t len;
+    size_t cap;
+} keel_fixed_vec_i64_t;
+
+void keel_fixed_vec_i64_init(keel_fixed_vec_i64_t* v, size_t cap);
+bool keel_fixed_vec_i64_try_push(keel_fixed_vec_i64_t* v, int64_t val);
+bool keel_fixed_vec_i64_pop(keel_fixed_vec_i64_t* v, int64_t* out);
+
 #ifdef __cplusplus
 }
 #endif
