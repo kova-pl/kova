@@ -250,7 +250,7 @@ fn parse_slice_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPl
     }
     let _close: bool = expect_kind(st, 93, "`]` after slice pattern")
     let end: i64 = cur_pos(st)
-    let length: String = slice_expression(st, ty, "SLICE_LEN", " " ++ subject)
+    let length: String = pattern_find_length(st, ty, subject)
     let mut comparison: String = "=="
     if rest >= 0 { comparison = ">=" }
     let mut condition: String = "(bin " ++ comparison ++ " " ++ length ++ " (int " ++ i64_text(width) ++ "))"
@@ -320,10 +320,8 @@ fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String) -> Pattern
     let mut key: String = word
     let mut arity: i64 = 0
     let payload: i64 = ivec_new()
-    let mut wrapped: bool = false
     if str_eq(word, "None") || str_eq(word, "Some") || str_eq(word, "Ok") || str_eq(word, "Err") {
         advance(st)
-        wrapped = true
         let option: bool = str_eq(word, "None") || str_eq(word, "Some")
         if (option && aggregate_kind(st, ty) != 4) || (!option && aggregate_kind(st, ty) != 5) {
             report_error_at(st, pos, "E0844", "pattern `" ++ word ++ "` cannot match " ++ type_name(st, ty))
@@ -410,7 +408,7 @@ fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String) -> Pattern
         }
         let _close: bool = expect_kind(st, 41, "`)` after variant pattern")
     }
-    if count != arity && !(wrapped && count == 0 && ivec_get(payload, 0) == 3) {
+    if count != 0 && count != arity {
         report_error_at(st, pos, "E0844", "variant pattern expects " ++ i64_text(arity) ++ " payload pattern(s)")
     }
     let node: i64 = coverage_node(2, label, nodes, 0, -1, 0)
@@ -482,21 +480,25 @@ fn pattern_selector(conditions: i64) -> String {
     return value
 }
 
+fn pattern_binding_kir(st: CompilerState, binding: i64, selector: String) -> String {
+    let ty: String = ty_to_kir(st, ivec_get(binding, 1))
+    let values: i64 = ivec_get(binding, 3)
+    let name: String = svec_get(values, svec_len(values) - 1)
+    let mut i: i64 = svec_len(values) - 3
+    let mut value: String = svec_get(values, i + 1)
+    while i >= 0 {
+        value = "(ifexpr " ++ ty ++ " (bin == " ++ selector ++ " (int " ++ i64_text(i) ++ ")) " ++
+            svec_get(values, i) ++ " " ++ value ++ ")"
+        i -= 1
+    }
+    return " " ++ name ++ " " ++ ty ++ " " ++ value
+}
+
 fn pattern_bindings_kir(st: CompilerState, bindings: i64, selector: String) -> String {
     let out: i64 = buf_new()
     let mut i: i64 = 0
     while i < ivec_len(bindings) {
-        let binding: i64 = ivec_get(bindings, i)
-        let ty: String = ty_to_kir(st, ivec_get(binding, 1))
-        let values: i64 = ivec_get(binding, 3)
-        let name: String = svec_get(values, svec_len(values) - 1)
-        let mut j: i64 = svec_len(values) - 3
-        let mut value: String = svec_get(values, j + 1)
-        while j >= 0 {
-            value = "(ifexpr " ++ ty ++ " (bin == " ++ selector ++ " (int " ++ i64_text(j) ++ ")) " ++ svec_get(values, j) ++ " " ++ value ++ ")"
-            j -= 1
-        }
-        buf_push_str(out, " (let " ++ name ++ " " ++ ty ++ " " ++ value ++ ")")
+        buf_push_str(out, " (let" ++ pattern_binding_kir(st, ivec_get(bindings, i), selector) ++ ")")
         i += 1
     }
     return buf_as_str(out)
@@ -579,4 +581,91 @@ fn emit_pattern_runtime(st: CompilerState) {
         }
         i += 1
     }
+}
+
+struct PatternGroup {
+    bindings: i64,
+    conditions: i64,
+    keys: i64,
+    nodes: i64,
+}
+
+fn parse_pattern_group(st: CompilerState, ty: i64, subject: String) -> PatternGroup {
+    let first: PatternPlan = parse_pattern(st, ty, subject)
+    let conditions: i64 = svec_new()
+    let keys: i64 = svec_new()
+    let nodes: i64 = ivec_new()
+    let _first_condition: i64 = svec_push(conditions, first.condition)
+    let _first_key: i64 = svec_push(keys, first.key)
+    let _first_node: i64 = ivec_push(nodes, first.node)
+    while consume_kind(st, 124) {
+        let pos: i64 = cur_pos(st)
+        let alternative: PatternPlan = parse_pattern(st, ty, subject)
+        merge_pattern_alternative(st, first.bindings, alternative.bindings, pos)
+        let _condition: i64 = svec_push(conditions, alternative.condition)
+        let _key: i64 = svec_push(keys, alternative.key)
+        let _node: i64 = ivec_push(nodes, alternative.node)
+    }
+    return PatternGroup { bindings: first.bindings, conditions: conditions, keys: keys, nodes: nodes }
+}
+
+fn pattern_group_witness(st: CompilerState, group: PatternGroup, ty: i64) -> String {
+    let rows: i64 = ivec_new()
+    let mut i: i64 = 0
+    while i < ivec_len(group.nodes) {
+        let _row: i64 = ivec_push(rows, coverage_type_vector(ivec_get(group.nodes, i)))
+        i += 1
+    }
+    return coverage_missing(st, rows, ty)
+}
+
+fn register_pattern_bindings(st: CompilerState, bindings: i64) -> bool {
+    let mut moved: bool = false
+    let mut i: i64 = 0
+    while i < ivec_len(bindings) {
+        let binding: i64 = ivec_get(bindings, i)
+        let name: String = reg_var(st, ivec_get(binding, 0), ivec_get(binding, 1), 0)
+        let _kir: i64 = svec_push(ivec_get(binding, 3), name)
+        if ivec_get(binding, 2) == 2 { moved = true }
+        i += 1
+    }
+    return moved
+}
+
+fn commit_pattern_bindings(st: CompilerState, bindings: i64, base: i64) {
+    let mut i: i64 = 0
+    while i < ivec_len(bindings) {
+        let binding: i64 = ivec_get(bindings, i)
+        if ivec_get(binding, 2) == 1 { ivec_set(st.var_is_mut, base + i, 1) }
+        flow_binding_event(st, base + i, 3, ivec_get(binding, 0))
+        i += 1
+    }
+}
+
+fn emit_pattern_bindings(st: CompilerState, bindings: i64, selector: String) {
+    let mut i: i64 = 0
+    while i < ivec_len(bindings) {
+        let args: String = pattern_binding_kir(st, ivec_get(bindings, i), selector)
+        emit_stmt(st, "LET", "let", args)
+        i += 1
+    }
+}
+
+fn pattern_save_subject(st: CompilerState, ty: i64, value: String) -> String {
+    let subject: String = temporary_value(st, ty, value)
+    if ty == 1 || aggregate_kind(st, ty) == 18 {
+        let length: String = temporary_value(st, 0, slice_expression(st, ty, "SLICE_LEN", " " ++ subject))
+        let _subject: i64 = svec_push(st.slice_subject_lengths, subject)
+        let _length: i64 = svec_push(st.slice_subject_lengths, length)
+    }
+    return subject
+}
+
+fn pattern_find_length(st: CompilerState, ty: i64, subject: String) -> String {
+    let mut i: i64 = svec_len(st.slice_subject_lengths) - 2
+    while i >= 0 {
+        if str_eq(svec_get(st.slice_subject_lengths, i), subject) { return svec_get(st.slice_subject_lengths, i + 1) }
+        i -= 2
+    }
+    return slice_expression(st, ty, "SLICE_LEN", " " ++ subject)
 }
