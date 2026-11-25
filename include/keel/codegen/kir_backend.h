@@ -6,6 +6,9 @@
 extern "C" {
 #endif
 
+// Build-time source tree used as a fallback for compiler standard-library imports.
+const char* keel_backend_source_root(void);
+
 // Phase A5 C-ABI boundary for Stage-1 self-hosting compiler:
 // Compiles canonical deterministic Keel IR (`.kir` v1) text through
 // TirAnalyzer -> LlvmBackend (LLVM 23) -> embedded lldELF into a native binary.

@@ -3498,6 +3498,12 @@ bool deserialize_kir_module(std::string_view text, sema::TypePool& tp, ir::IrMod
 
 }  // namespace
 
+extern "C" const char* keel_backend_source_root(void) {
+    static const auto root = std::filesystem::path(__FILE__).parent_path()
+        .parent_path().parent_path().generic_string();
+    return root.c_str();
+}
+
 extern "C" int64_t keel_backend_compile_kir(const char* kir_text,
                                             const char* out_exe_path,
                                             const char* keep_obj_path,

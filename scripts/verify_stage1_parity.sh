@@ -299,6 +299,9 @@ verify_runtime() {
     done
     verify run "$runtime/vthread_demo.keel" 0
     verify run "$runtime/std_runtime_demo.keel" 0
+    mkdir -- external
+    cp -- "$fixtures/pos_context_mem.keel" external/context.keel
+    verify run external/context.keel 0
 }
 
 verify_core() {

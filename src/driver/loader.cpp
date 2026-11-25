@@ -1,5 +1,6 @@
 #include "keel/driver/loader.hpp"
 
+#include "keel/codegen/kir_backend.h"
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
 #include "keel/sema/bmeta.hpp"
@@ -26,7 +27,7 @@ std::string ModuleLoader::resolve_import_path(const std::string& current_file,
     fs::path rel;
     for (const auto& part : import_path) rel /= part;
     if (import_path.front() == "std") {
-        const auto source_root = fs::path(__FILE__).parent_path().parent_path().parent_path();
+        const fs::path source_root = keel_backend_source_root();
         for (const auto* extension : {".keel", ".bmeta"}) {
             const auto nested = rel / (import_path.back() + extension);
             for (auto dir = fs::path(current_file).parent_path(); !dir.empty(); dir = dir.parent_path()) {
