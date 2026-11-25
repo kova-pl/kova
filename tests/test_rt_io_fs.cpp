@@ -358,6 +358,44 @@ void test_offload_shutdown() {
             "shutdown did not drain accepted jobs");
 }
 
+void test_offload_deadlines() {
+    auto* pool = keel_offload_pool_create(1, 1);
+    auto* sched = keel_local_sched_create(2);
+    require(pool && sched, "create offload deadline fixture");
+    keel_cancel_state_t expired;
+    keel_cancel_init(&expired, nullptr, 1);
+    OffloadCall rejected{pool, &expired};
+    submit_offload(&rejected);
+    require(rejected.result == KEEL_IO_WOULD_BLOCK && rejected.value == -1 &&
+                !rejected.entered.try_acquire(), "expired offload was rejected without calling its function");
+
+    keel_cancel_state_t running_deadline, queued_deadline;
+    auto now = keel_monotonic_now_ns();
+    keel_cancel_init(&running_deadline, nullptr, now + second_ns / 5);
+    keel_cancel_init(&queued_deadline, nullptr, now + second_ns / 3);
+    OffloadCall running{pool, &running_deadline, true};
+    OffloadCall queued{pool, &queued_deadline};
+    require(keel_local_sched_spawn(sched, submit_offload, &running) == KEEL_SPAWN_OK,
+            "spawn the offload that occupies the only worker");
+    std::thread controller([&] {
+        require(running.entered.try_acquire_for(2s), "timed running call did not start");
+        require(keel_local_sched_spawn(sched, submit_offload, &queued) == KEEL_SPAWN_OK &&
+                    queued.parking.try_acquire_for(2s), "timed call did not enter the queue");
+        require(queued.done.try_acquire_for(2s) && queued.result == KEEL_IO_WOULD_BLOCK &&
+                    queued.value == -1, "queued deadline releases the caller before the worker");
+        require(!queued.entered.try_acquire() && !running.done.try_acquire(),
+                "expired queued work stays unstarted and running work retains its argument");
+        running.release.release();
+    });
+    require(keel_local_sched_wait_idle(sched, keel_monotonic_now_ns() + 4 * second_ns),
+            "timed offload callers did not drain");
+    controller.join();
+    require(running.result == KEEL_IO_WOULD_BLOCK && running.value == -1,
+            "running work reports expiration after the worker returns");
+    keel_local_sched_destroy(sched);
+    keel_offload_pool_destroy(pool);
+}
+
 void test_legacy_offload() {
     OffloadCall raw{nullptr};
     auto thread = keel_os_thread_id();
@@ -741,6 +779,7 @@ int main() {
 #endif
     test_offload_saturation();
     test_offload_shutdown();
+    test_offload_deadlines();
     test_single_carrier_destroy();
     test_legacy_offload();
     test_osfs_and_mounts();

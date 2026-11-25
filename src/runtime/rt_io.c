@@ -978,6 +978,7 @@ struct offload_job {
     keel_blocking_fn_t fn;
     void* arg;
     keel_carrier_waker_t waker;
+    uint64_t deadline_ns;
     offload_phase_t phase;
     bool canceled;
     keel_io_err_t status;
@@ -1042,6 +1043,10 @@ static void offload_notify(keel_carrier_waker_t waker) {
     keel_waker_release(waker);
 }
 
+static bool offload_expired(uint64_t deadline_ns) {
+    return deadline_ns && deadline_ns <= keel_monotonic_now_ns();
+}
+
 static void offload_cancel(void* arg) {
     offload_job_t* job = arg;
     keel_offload_pool_t* pool = job->pool;
@@ -1068,14 +1073,17 @@ static void offload_worker(void* arg) {
         if (!job) break;
         offload_remove(job);
         offload_promote(pool);
-        job->phase = OFFLOAD_RUNNING;
-        keel_os_mutex_unlock(&pool->gate);
-
-        int64_t result = job->fn(job->arg);
-
-        keel_os_mutex_lock(&pool->gate);
-        keel_carrier_waker_t waker =
-            offload_complete(job, job->canceled ? KEEL_IO_CANCELED : KEEL_IO_OK, result);
+        int64_t result = 0;
+        keel_io_err_t status = KEEL_IO_WOULD_BLOCK;
+        if (!offload_expired(job->deadline_ns)) {
+            job->phase = OFFLOAD_RUNNING;
+            keel_os_mutex_unlock(&pool->gate);
+            result = job->fn(job->arg);
+            keel_os_mutex_lock(&pool->gate);
+            if (job->canceled) status = KEEL_IO_CANCELED;
+            else if (!offload_expired(job->deadline_ns)) status = KEEL_IO_OK;
+        }
+        keel_carrier_waker_t waker = offload_complete(job, status, result);
         keel_os_mutex_unlock(&pool->gate);
         offload_notify(waker);
         keel_os_mutex_lock(&pool->gate);
@@ -1129,7 +1137,11 @@ static keel_io_err_t offload_run(keel_offload_pool_t* pool, keel_blocking_fn_t f
     if (!pool || !fn) return KEEL_IO_OTHER;
     if (active_offload_pool == pool) return KEEL_IO_WOULD_BLOCK;
 
-    offload_job_t job = {.pool = pool, .fn = fn, .arg = arg, .status = KEEL_IO_OTHER};
+    uint64_t deadline_ns = cancel && cancel->deadline_ns > 0 ? (uint64_t)cancel->deadline_ns : 0;
+    if (offload_expired(deadline_ns)) return KEEL_IO_WOULD_BLOCK;
+    offload_job_t job = {
+        .pool = pool, .fn = fn, .arg = arg, .deadline_ns = deadline_ns, .status = KEEL_IO_OTHER
+    };
     job.waker = keel_coro_arm_waker();
     if (!job.waker.target) return KEEL_IO_OTHER;
 
@@ -1144,6 +1156,8 @@ static keel_io_err_t offload_run(keel_offload_pool_t* pool, keel_blocking_fn_t f
         job.status = KEEL_IO_CANCELED;
     } else if (pool->stopping) {
         job.status = KEEL_IO_CLOSED;
+    } else if (offload_expired(job.deadline_ns)) {
+        job.status = KEEL_IO_WOULD_BLOCK;
     } else if (pool->queue.count < pool->capacity) {
         job.phase = OFFLOAD_QUEUED;
         offload_push(&pool->queue, &job);
@@ -1158,7 +1172,26 @@ static keel_io_err_t offload_run(keel_offload_pool_t* pool, keel_blocking_fn_t f
     }
     keel_os_mutex_unlock(&pool->gate);
 
-    if (queued) keel_coro_park_with_waker(job.waker, 0);
+    if (queued && !keel_coro_park_with_waker(job.waker, job.deadline_ns)) {
+        keel_os_mutex_lock(&pool->gate);
+        if (job.phase == OFFLOAD_QUEUED) {
+            offload_remove(&job);
+            offload_promote(pool);
+            job.phase = OFFLOAD_DONE;
+            job.status = KEEL_IO_WOULD_BLOCK;
+        } else if (job.phase == OFFLOAD_RUNNING) {
+            /* The worker may still be using the caller's argument. Switch to
+             * an untimed wait for completion before unwinding its stack. */
+            keel_coro_disarm_waker(job.waker);
+            keel_waker_release(job.waker);
+            job.waker = keel_coro_arm_waker();
+            if (!job.waker.target) abort();
+            keel_os_mutex_unlock(&pool->gate);
+            keel_coro_park_with_waker(job.waker, 0);
+            keel_os_mutex_lock(&pool->gate);
+        }
+        keel_os_mutex_unlock(&pool->gate);
+    }
     keel_coro_disarm_waker(job.waker);
     keel_waker_release(job.waker);
     keel_cancel_unsubscribe(subscription);
