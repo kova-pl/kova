@@ -106,7 +106,20 @@ fn bmeta_type(st: CompilerState, ty: i64) -> String {
         return aggregate_name(st, ty)
     }
     if kind == 8 {
-        return "dyn " ++ aggregate_name(st, type_component(st, ty, 0))
+        let trait_ty: i64 = type_component(st, ty, 0)
+        let prefix: String = "dyn " ++ aggregate_name(st, trait_ty)
+        let names: i64 = trait_assoc_names(st, trait_ty)
+        let bindings: i64 = svec_new()
+        let mut slot: i64 = 0
+        while slot < svec_len(names) {
+            let binding: i64 = dyn_binding(st, ty, slot)
+            if binding >= 0 {
+                bmeta_insert(bindings, svec_get(names, slot) ++ "=" ++ bmeta_type(st, binding))
+            }
+            slot += 1
+        }
+        if svec_len(bindings) == 0 { return prefix }
+        return prefix ++ "[" ++ bmeta_join(bindings, ",") ++ "]"
     }
     if kind == 9 {
         return "ref " ++ bmeta_type(st, type_component(st, ty, 0))
@@ -345,13 +358,23 @@ fn bmeta_trait(st: CompilerState, entry: i64) -> String {
     i = 0
     while i < svec_len(names) {
         let flags: i64 = trait_method_flags(st, trait_ty, i)
-        let method: String = bmeta_signature(st, svec_get(names, i), ivec_get(signatures, i), flags, 0, -1)
-        bmeta_insert(methods, str_slice(method, 0, str_len(method) - 1) ++ ",\"slot\":" ++ i64_text(trait_vtable_slot(st, trait_ty, i)) ++ "}")
+        let signature: i64 = ivec_get(signatures, i)
+        let method: String = bmeta_signature(st, svec_get(names, i), signature, flags, ivec_get(signature, 13), -1)
+        bmeta_insert(methods, str_slice(method, 0, str_len(method) - 1) ++ ",\"slot\":" ++ i64_text(dyn_metadata_slot(st, trait_ty, i)) ++ "}")
         i += 1
     }
+    let supers: i64 = trait_supertraits(st, trait_ty)
+    let bounds_text: i64 = svec_new()
+    i = 0
+    while i < ivec_len(supers) {
+        bmeta_insert(bounds_text, bmeta_quote(aggregate_name(st, ivec_get(supers, i))))
+        i += 1
+    }
+    let mut supertraits: String = ""
+    if svec_len(bounds_text) > 0 { supertraits = ",\"supertraits\":[" ++ bmeta_join(bounds_text, ",") ++ "]" }
     return "{\"name\":" ++ bmeta_quote(name) ++ ",\"owner\":" ++ bmeta_quote(package_name(st, pos)) ++
         ",\"associated_types\":[" ++ bmeta_join(associated, ",") ++
-        "],\"methods\":[" ++ bmeta_join(methods, ",") ++ "]}"
+        "],\"methods\":[" ++ bmeta_join(methods, ",") ++ "]" ++ supertraits ++ "}"
 }
 
 fn bmeta_is_export(st: CompilerState, pos: i64, flags: i64) -> bool {
@@ -830,7 +853,7 @@ fn bmeta_read_signature(meta: CompilerState, out: i64, node: i64, name: String, 
     let mut ret: String = bmeta_source_type(bmeta_string(meta, bmeta_field(meta, node, "ret")))
     if str_eq(ret, "") { ret = "void" }
     let parameters: i64 = bmeta_array(bmeta_field(meta, node, "type_params"))
-    if ivec_len(parameters) > 0 {
+    if ivec_len(parameters) > 0 && !trait_member {
         // Generic bodies are supplied by source packages.
         return
     }
@@ -844,7 +867,9 @@ fn bmeta_read_signature(meta: CompilerState, out: i64, node: i64, name: String, 
         if !source_body { buf_push_str(out, "extern \"c\" ") }
         if comptime_fn { buf_push_str(out, "comptime ") }
     }
-    buf_push_str(out, "fn " ++ name ++ "(")
+    buf_push_str(out, "fn " ++ name)
+    if trait_member { bmeta_read_type_parameters(meta, out, node) }
+    buf_push_byte(out, 40)
     let param_names: i64 = bmeta_array(bmeta_field(meta, node, "param_names"))
     let receiver_field: i64 = bmeta_field(meta, node, "receiver")
     let receiver: bool = member && (bmeta_flag(meta, receiver_field) || (receiver_field == 0 && trait_member))
@@ -887,7 +912,18 @@ fn bmeta_read_method(meta: CompilerState, out: i64, node: i64) {
 fn bmeta_read_trait(meta: CompilerState, out: i64, node: i64) {
     let name: String = bmeta_string(meta, bmeta_field(meta, node, "name"))
     if !bmeta_identifier(name, false) { return }
-    buf_push_str(out, "pub trait " ++ name ++ " {\n")
+    buf_push_str(out, "pub trait " ++ name)
+    let supers: i64 = bmeta_array(bmeta_field(meta, node, "supertraits"))
+    let mut bound: i64 = 0
+    while bound < ivec_len(supers) {
+        let name: String = bmeta_string(meta, ivec_get(supers, bound))
+        if bmeta_identifier(name, false) {
+            if bound == 0 { buf_push_str(out, ": ") } else { buf_push_str(out, " + ") }
+            buf_push_str(out, name)
+        }
+        bound += 1
+    }
+    buf_push_str(out, " {\n")
     let associated: i64 = bmeta_array(bmeta_field(meta, node, "associated_types"))
     let mut i: i64 = 0
     while i < ivec_len(associated) {

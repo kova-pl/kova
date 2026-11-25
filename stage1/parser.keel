@@ -16,6 +16,7 @@ import annotation_recipes
 import native_select
 import generators
 import const_generics
+import dyn_traits
 
 // ── Expression Parser (Pratt / Precedence Climbing -> KIR S-expr) ─────────────
 
@@ -1306,24 +1307,35 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
     let trait_ty: i64 = type_component(st, dyn_ty, 0)
     check_named_type_access(st, pos, trait_ty)
     let index: i64 = lookup_member(st, trait_ty, name)
-    let slot: i64 = trait_vtable_slot(st, trait_ty, index)
     let operands: i64 = operand_list()
     add_operand(operands, receiver, "", dyn_ty)
-    if slot < 0 || explicit != 0 {
+    if index < 0 {
         report_error_at(st, pos, "E0223", "no matching method `" ++ name ++ "` on " ++ type_name(st, dyn_ty))
         let _args: String = parse_arguments(st, pos, name, 0, 0, operands)
         set_last_ty(st, -1)
         return "(void)"
     }
-    let signature: i64 = ivec_get(member_types(st, trait_ty), index)
-    check_call_effects(st, pos, name, effect_mask(trait_method_flags(st, trait_ty, index)))
-    if receiver_moves(ivec_get(signature, 11), name) {
-        flow_value_use(st, pos, receiver, dyn_ty, 2)
+    let valid: bool = check_dyn_contract(st, pos, dyn_ty)
+    if !valid || explicit != 0 {
+        if valid { report_error_at(st, pos, "E0884", "an erased method cannot take generic arguments") }
+        let _args: String = parse_arguments(st, pos, name, 0, 0, operands)
+        set_last_ty(st, -1)
+        return "(void)"
     }
-    let args: String = parse_arguments(st, pos, name, ivec_get(signature, 0), ivec_get(signature, 11), operands)
-    let ret: i64 = ivec_get(signature, 6)
+    let signature: i64 = ivec_get(member_types(st, trait_ty), index)
+    let guarantees: i64 = effect_mask(trait_method_flags(st, trait_ty, index))
+    let caller: i64 = effect_mask(read_state_cell(st.current_fn_flags))
+    if !effect_superset(guarantees, caller) || (read_state_cell(st.guard_depth) > 0 && !has_decl_flag(guarantees, 1)) {
+        report_error_at(st, pos, "E0886", "erased method `" ++ name ++ "` does not provide the required effects")
+    }
+    if ivec_get(ivec_get(signature, 2), 0) != 0 && !dyn_receiver_mutable(st, receiver) {
+        report_error_at(st, pos, "E0886", "`mut self` requires a mutable dyn receiver")
+    }
+    let params: i64 = dyn_method_params(st, pos, dyn_ty, signature)
+    let args: String = parse_arguments(st, pos, name, params, ivec_get(signature, 11), operands)
+    let ret: i64 = normalize_dyn_type(st, pos, dyn_ty, ivec_get(signature, 6))
     set_last_ty(st, ret)
-    return "(dyn_call " ++ aggregate_name(st, trait_ty) ++ " " ++ i64_text(slot) ++ " " ++ ty_to_kir(st, ret) ++ args ++ ")"
+    return "(dyn_call " ++ dyn_contract_name(st, dyn_ty) ++ " " ++ i64_text(index) ++ " " ++ ty_to_kir(st, ret) ++ args ++ ")"
 }
 
 fn parse_arguments(st: CompilerState, pos: i64, name: String, params: i64, moves: i64, operands: i64) -> String {
@@ -3183,10 +3195,6 @@ fn collect_signature(st: CompilerState, external: bool, owner: i64, flags: i64) 
             report_error_at(st, name_pos, "E0724", "duplicate trait method implementation")
             return false
         }
-        if peek_kind(st) == 91 {
-            report_error_at(st, name_pos, "E0724", "generic method does not match the trait contract")
-            return false
-        }
     } else if owner >= 0 {
         name = method_name(st, owner, name)
     }
@@ -3329,6 +3337,7 @@ fn read_signature(st: CompilerState, external: bool, owner: i64) -> i64 {
     let _owner: i64 = ivec_push(signature, owner)
     let _moves: i64 = ivec_push(signature, param_moves)
     let _yield: i64 = ivec_push(signature, yield_ty)
+    let _generic: i64 = ivec_push(signature, 0)
     return signature
 }
 
@@ -3350,6 +3359,7 @@ fn collect_function_template(st: CompilerState, name_pos: i64, name: String, par
     let _name: i64 = ivec_push(template, name_pos)
     let _params: i64 = ivec_push(template, parameters)
     let _start: i64 = ivec_push(template, start)
+    ivec_set(signature, 13, parameters)
     let _signature: i64 = ivec_push(template, signature)
     let _impl_type: i64 = ivec_push(template, impl_type)
     let _impl_count: i64 = ivec_push(template, impl_count)
@@ -3487,23 +3497,24 @@ fn collect_trait_associated_types(st: CompilerState, trait_ty: i64) -> bool {
     return true
 }
 
-fn collect_trait(st: CompilerState) -> bool {
+fn collect_trait(st: CompilerState, associated_pass: bool) -> bool {
     let pos: i64 = cur_pos(st)
     let name: String = peek_text(st)
-    if !expect_kind(st, 1, "a trait name") || !expect_kind(st, 123, "`{` before trait methods") {
-        return false
-    }
+    if !expect_kind(st, 1, "a trait name") { return false }
     let trait_ty: i64 = lookup_trait(st, name)
-    let dyn_ty: i64 = unary_type(st, pos, 8, trait_ty)
-    if !collect_trait_associated_types(st, trait_ty) {
-        return false
+    if !read_supertraits(st, trait_ty, associated_pass) { return false }
+    let body: i64 = cur_pos(st)
+    if !expect_kind(st, 123, "`{` before trait methods") { return false }
+    if associated_pass {
+        if !collect_trait_associated_types(st, trait_ty) { return false }
+        set_pos(st, body)
+        return skip_braced_body(st)
     }
+    let dyn_ty: i64 = unary_type(st, pos, 8, trait_ty)
     write_state_cell(st.active_trait, trait_ty)
     let valid: bool = collect_trait_methods(st, trait_ty, dyn_ty)
     write_state_cell(st.active_trait, -1)
-    if !valid {
-        return false
-    }
+    if !valid { return false }
     emit_trait_declaration(st, trait_ty)
     return expect_kind(st, 125, "`}` after trait members")
 }
@@ -3535,7 +3546,14 @@ fn collect_trait_methods(st: CompilerState, trait_ty: i64, dyn_ty: i64) -> bool 
         if !expect_kind(st, 1, "a method name") {
             return false
         }
+        let parameters: i64 = parse_type_parameters(st, true)
+        let saved_params: i64 = read_state_cell(st.active_type_params)
+        let saved_args: i64 = read_state_cell(st.active_type_args)
+        write_state_cell(st.active_type_params, parameters)
+        write_state_cell(st.active_type_args, empty_type_arguments(parameters))
         let signature: i64 = read_signature(st, true, dyn_ty)
+        write_state_cell(st.active_type_params, saved_params)
+        write_state_cell(st.active_type_args, saved_args)
         if signature == 0 {
             return false
         }
@@ -3543,6 +3561,7 @@ fn collect_trait_methods(st: CompilerState, trait_ty: i64, dyn_ty: i64) -> bool 
             report_error_at(st, method_pos, "E0724", "duplicate trait method `" ++ method ++ "`")
             return false
         }
+        ivec_set(signature, 13, parameters)
         let _name: i64 = svec_push(member_names(st, trait_ty), method)
         let _signature: i64 = ivec_push(member_types(st, trait_ty), signature)
         let _flags: i64 = ivec_push(ivec_get(aggregate_entry(st, trait_ty), 8), flags)
@@ -3555,7 +3574,7 @@ fn has_trait_projection(st: CompilerState, ty: i64) -> bool {
     if kind == 13 {
         return true
     }
-    if kind == 11 {
+    if kind == 11 || kind == 18 || kind == 20 {
         return has_trait_projection(st, type_component(st, ty, 0))
     }
     let parts: i64 = pattern_parts(st, ty)
@@ -3580,7 +3599,7 @@ fn has_trait_projection(st: CompilerState, ty: i64) -> bool {
 
 fn object_safe_method(st: CompilerState, signature: i64) -> bool {
     if ivec_get(signature, 3) == 0 || ivec_get(ivec_get(signature, 11), 0) != 0 ||
-        has_trait_projection(st, ivec_get(signature, 6)) {
+        ivec_len(ivec_get(signature, 13)) != 0 || has_trait_projection(st, ivec_get(signature, 6)) {
         return false
     }
     let params: i64 = ivec_get(signature, 0)
@@ -3658,6 +3677,10 @@ fn same_trait_type(st: CompilerState, expected: i64, actual: i64, implementation
             i += 1
         }
         return ivec_len(left) != 0
+    }
+    if kind == 18 || kind == 20 {
+        return type_component(st, expected, 1) == type_component(st, actual, 1) &&
+            same_trait_type(st, type_component(st, expected, 0), type_component(st, actual, 0), implementation)
     }
     if kind == 4 || kind == 9 || kind == 11 {
         return same_trait_type(st, type_component(st, expected, 0), type_component(st, actual, 0), implementation)
@@ -3759,7 +3782,7 @@ fn validate_impl(st: CompilerState, entry: i64, emit: bool) {
         if binding < 0 {
             complete = false
             report_error_at(st, pos, "E0722", "implementation of `" ++ trait_name ++ "` is missing associated type `" ++ name ++ "`")
-        } else if bound >= 0 && !is_impl_pattern(st, binding) && !implements_trait(st, bound, binding) {
+        } else if emit && bound >= 0 && !is_impl_pattern(st, binding) && !implements_trait(st, bound, binding) {
             report_error_at(st, pos, "E0724", "associated type `" ++ name ++ "` does not satisfy its trait bound")
         }
         i += 1
@@ -3774,12 +3797,18 @@ fn validate_impl(st: CompilerState, entry: i64, emit: bool) {
         let id: i64 = lookup_fn(st, target)
         if !emit {
             let record: i64 = find_impl_signature(st, entry, method, id)
-            let actual: i64 = ivec_get(record, 0)
-            let flags: i64 = ivec_get(record, 1)
+            let mut actual: i64 = ivec_get(record, 0)
+            let mut flags: i64 = ivec_get(record, 1)
             let contract: i64 = ivec_get(member_types(st, trait_ty), i)
+            let generic: i64 = lookup_function_template(st, target)
+            if actual == 0 && generic != 0 {
+                actual = ivec_get(generic, 3)
+                flags = ivec_get(generic, 6)
+            }
             if actual == 0 {
                 report_error_at(st, pos, "E0723", "implementation of `" ++ trait_name ++ "` is missing method `" ++ method ++ "`")
-            } else if complete && !matches_trait_signature(st, actual, contract, entry, flags, trait_method_flags(st, trait_ty, i)) {
+            } else if complete && (ivec_len(ivec_get(actual, 13)) != ivec_len(ivec_get(contract, 13)) ||
+                !matches_trait_signature(st, actual, contract, entry, flags, trait_method_flags(st, trait_ty, i))) {
                 report_error_at(st, pos, "E0724", "signature or effects of method `" ++ method ++ "` do not match trait `" ++ trait_name ++ "`")
             }
         }
@@ -3874,15 +3903,15 @@ fn register_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner: i64, p
     }
     if lookup_trait_impl(st, trait_ty, owner) != 0 ||
         imported_impl(st, bmeta_qualified_type(st, trait_ty), bmeta_qualified_type(st, owner)) != 0 {
-        report_error_at(st, pos, "E0721", "overlapping trait implementation")
-        return 0
+        record_trait_conflict(st, pos, trait_ty, owner)
+        return -1
     }
     let mut i: i64 = 0
     while i < ivec_len(st.trait_implementations) {
         let entry: i64 = ivec_get(st.trait_implementations, i)
         if ivec_get(entry, 1) == trait_ty && unify_impl_patterns(st, ivec_new(), owner, ivec_get(entry, 2)) {
-            report_error_at(st, pos, "E0721", "overlapping trait implementation")
-            return 0
+            record_trait_conflict(st, pos, trait_ty, owner)
+            return -1
         }
         i += 1
     }
@@ -4013,9 +4042,11 @@ fn collect_impl(st: CompilerState) -> bool {
     let mut implementation: i64 = 0
     if trait_ty >= 0 {
         implementation = register_trait_impl(st, pos, trait_ty, owner, 0)
-        if implementation == 0 {
-            return false
+        if implementation < 0 {
+            set_pos(st, cur_pos(st) - 1)
+            return skip_braced_body(st)
         }
+        if implementation == 0 { return false }
         if !collect_impl_associated_types(st, implementation) {
             return false
         }
@@ -4068,7 +4099,7 @@ fn collect_impl_members(st: CompilerState, owner: i64, implementation: i64) -> b
     return expect_kind(st, 125, "`}` after impl members")
 }
 
-fn collect_trait_signatures(st: CompilerState, start: i64) {
+fn collect_trait_signatures(st: CompilerState, start: i64, associated_pass: bool) {
     set_pos(st, start)
     let mut depth: i64 = 0
     while peek_kind(st) != 0 {
@@ -4081,7 +4112,7 @@ fn collect_trait_signatures(st: CompilerState, start: i64) {
             }
         }
         if depth == 0 && consume_kw(st, "trait") {
-            if !collect_trait(st) { return }
+            if !collect_trait(st, associated_pass) { return }
         } else {
             if peek_kind(st) == 123 { depth += 1 }
             if peek_kind(st) == 125 { depth -= 1 }
@@ -4116,6 +4147,10 @@ fn collect_symbolic_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner
         return false
     }
     let entry: i64 = register_trait_impl(st, pos, trait_ty, owner, parameters)
+    if entry < 0 {
+        set_pos(st, cur_pos(st) - 1)
+        return skip_braced_body(st)
+    }
     if entry == 0 { return false }
     if !collect_impl_associated_types(st, entry) { return false }
     write_state_cell(st.active_trait, trait_ty)
@@ -4244,6 +4279,7 @@ fn collect_declaration(st: CompilerState, tests: i64) -> bool {
     }
     if consume_kw(st, "trait") {
         advance(st)
+        while peek_kind(st) != 123 && peek_kind(st) != 0 { advance(st) }
         return skip_braced_body(st)
     }
     if consume_kw(st, "type") {

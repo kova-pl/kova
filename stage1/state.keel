@@ -33,6 +33,9 @@ struct CompilerState {
     select_runtime: StateCell,
     generators: i64,
     array_accessors: i64,
+    dyn_contracts: i64,
+    dyn_vtables: i64,
+    trait_conflicts: i64,
     generator_edges: i64,
     current_generator: StateCell,
     const_deduction_pos: StateCell,
@@ -151,6 +154,9 @@ fn st_new(running_tests: bool) -> CompilerState {
         select_runtime: new_state_cell(0),
         generators: ivec_new(),
         array_accessors: ivec_new(),
+        dyn_contracts: ivec_new(),
+        dyn_vtables: ivec_new(),
+        trait_conflicts: ivec_new(),
         generator_edges: ivec_new(),
         current_generator: new_state_cell(0),
         const_deduction_pos: new_state_cell(-1),
@@ -572,7 +578,7 @@ fn ty_to_kir(st: CompilerState, ty: i64) -> String {
         return "(errunion:" ++ kir_error_members(st, ty) ++ ")"
     }
     if kind == 8 {
-        return "dyn:" ++ aggregate_name(st, type_component(st, ty, 0))
+        return "dyn:" ++ dyn_contract_name(st, ty)
     }
     if kind == 9 {
         return "ref:" ++ ty_to_kir(st, type_component(st, ty, 0))
@@ -1170,19 +1176,8 @@ fn coerce_value(st: CompilerState, pos: i64, expected: i64, value: String, site:
         report_error_at(st, pos, "E0712", "a closure capturing an `@view` cannot escape its local scope")
         return value
     }
-    if aggregate_kind(st, expected) == 8 && expected != actual {
-        let trait_ty: i64 = type_component(st, expected, 0)
-        let owner: i64 = pointee_type(st, actual)
-        let entry: i64 = lookup_trait_impl(st, trait_ty, owner)
-        if entry != 0 {
-            let _implementation: i64 = instantiate_trait_impl(st, entry, owner)
-            if type_contains_view(st, owner) {
-                report_error_at(st, pos, "E0712", "cannot erase a type containing an `@view` as `dyn`")
-                return value
-            }
-            set_last_ty(st, expected)
-            return "(make_dyn " ++ aggregate_name(st, trait_ty) ++ " " ++ aggregate_name(st, owner) ++ " " ++ value ++ ")"
-        }
+    if aggregate_kind(st, expected) == 8 && expected != actual && actual >= 0 {
+        return coerce_dyn(st, pos, expected, actual, value)
     }
     let member: i64 = error_member_index(st, expected, actual)
     if member >= 0 {
