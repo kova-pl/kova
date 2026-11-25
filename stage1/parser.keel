@@ -349,7 +349,7 @@ fn parse_postfix_tail(st: i64, initial: String) -> String {
             let operands: i64 = operand_list()
             add_operand(operands, value, "", receiver_ty)
             value = parse_integer_operation(st, pos, op, operands, 2)
-        } else if peek_kind_at(st, 1) == 40 {
+        } else if peek_kind_at(st, 1) == 40 || peek_kind_at(st, 1) == 91 {
             value = parse_method_call(st, get_last_ty(st), value, true)
         } else {
             value = parse_field(st, value)
@@ -407,12 +407,36 @@ fn parse_call(st: i64, pos: i64, name: String, type_args: i64) -> String {
 
 fn parse_specialized_call(st: i64, pos: i64, name: String, template: i64, explicit: i64, owner: i64, operands: i64) -> String {
     let parameters: i64 = ivec_get(template, 1)
-    let mut type_args: i64 = explicit
+    let type_args: i64 = empty_type_arguments(parameters)
     let positions: i64 = ivec_new()
+    let impl_count: i64 = ivec_get(template, 5)
+    if impl_count > 0 {
+        let impl_type: i64 = ivec_get(template, 4)
+        infer_signature_type(st, impl_type, parameters, type_args, owner)
+        let actual_owner: i64 = resolve_signature_type(st, impl_type, parameters, type_args)
+        if actual_owner != owner {
+            report_error_at(st, pos, "E0202", "incorrect receiver for method `" ++ name ++ "`")
+            let _args: String = parse_arguments(st, pos, name, 0, operands)
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+    }
     if explicit == 0 {
-        type_args = empty_type_arguments(parameters)
         infer_call_arguments(st, template, type_args, operands, positions)
         default_type_arguments(type_args)
+    } else {
+        let count: i64 = ivec_len(parameters) - impl_count
+        if count == 0 || count != ivec_len(explicit) {
+            report_error_at(st, pos, "E0202", "incorrect number of type arguments for `" ++ name ++ "`")
+            let _args: String = parse_arguments(st, pos, name, 0, operands)
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        let mut i: i64 = 0
+        while i < count {
+            ivec_set(type_args, impl_count + i, ivec_get(explicit, i))
+            i += 1
+        }
     }
     let id: i64 = specialize_function(st, pos, name, template, type_args, owner)
     if id < 0 {
@@ -470,7 +494,15 @@ fn infer_call_arguments(st: i64, template: i64, args: i64, operands: i64, positi
 fn parse_method_call(st: i64, owner: i64, receiver: String, instance: bool) -> String {
     let pos: i64 = cur_pos(st)
     let name: String = peek_text(st)
-    if !expect_kind(st, 1, "a method name") || !expect_kind(st, 40, "`(` before method arguments") {
+    if !expect_kind(st, 1, "a method name") {
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let mut explicit: i64 = 0
+    if peek_kind(st) == 91 {
+        explicit = parse_type_arguments(st)
+    }
+    if !expect_kind(st, 40, "`(` before method arguments") {
         set_last_ty(st, -1)
         return "(void)"
     }
@@ -485,12 +517,30 @@ fn parse_method_call(st: i64, owner: i64, receiver: String, instance: bool) -> S
     if instance {
         add_operand(operands, receiver, "", owner)
     }
+    if id < 0 && kind >= 1 && kind <= 3 {
+        let mut template: i64 = lookup_function_template(st, target)
+        if template == 0 && aggregate_arguments(st, owner) != 0 {
+            template = lookup_function_template(st, impl_template_name(aggregate_base_name(st, owner), name))
+        }
+        if template != 0 {
+            let has_self: bool = ivec_get(ivec_get(template, 3), 3) != 0
+            if has_self == instance {
+                return parse_specialized_call(st, pos, target, template, explicit, owner, operands)
+            }
+            report_error_at(st, pos, "E0202", "incorrect receiver for method `" ++ name ++ "`")
+            let _args: String = parse_arguments(st, pos, name, 0, operands)
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+    }
     let mut params: i64 = 0
     let mut ret_ty: i64 = -1
     if id < 0 {
         report_error_at(st, pos, "E0201", "unknown method `" ++ name ++ "` on " ++ type_name(st, owner))
     } else if has_receiver(st, id) != instance {
         report_error_at(st, pos, "E0202", "incorrect receiver for method `" ++ name ++ "`")
+    } else if explicit != 0 {
+        report_error_at(st, pos, "E0202", "incorrect number of type arguments for `" ++ name ++ "`")
     } else {
         params = fn_param_types(st, id)
         ret_ty = fn_ret(st, id)
@@ -1533,7 +1583,7 @@ fn collect_signature(st: i64, external: bool, owner: i64) -> bool {
             report_error_at(st, name_pos, "E0202", "this function cannot have type parameters")
             return false
         }
-        return collect_function_template(st, name_pos, name, parameters, owner)
+        return collect_function_template(st, name_pos, name, parameters, owner, -1, 0)
     }
     let signature: i64 = read_signature(st, external, owner)
     if signature == 0 {
@@ -1560,7 +1610,7 @@ fn read_signature(st: i64, external: bool, owner: i64) -> i64 {
         }
         let mut ty: i64 = owner
         let mut type_pos: i64 = -1
-        if str_eq(token_text(st, pos), "self") && owner >= 0 && ivec_len(param_types) == 0 {
+        if str_eq(token_text(st, pos), "self") && owner != -1 && ivec_len(param_types) == 0 {
             receiver = 1
             if consume_kind(st, 58) {
                 type_pos = cur_pos(st)
@@ -1615,7 +1665,7 @@ fn read_signature(st: i64, external: bool, owner: i64) -> i64 {
     return signature
 }
 
-fn collect_function_template(st: i64, name_pos: i64, name: String, parameters: i64, owner: i64) -> bool {
+fn collect_function_template(st: i64, name_pos: i64, name: String, parameters: i64, owner: i64, impl_type: i64, impl_count: i64) -> bool {
     let start: i64 = cur_pos(st)
     ivec_set(st, 26, parameters)
     ivec_set(st, 27, empty_type_arguments(parameters))
@@ -1634,6 +1684,8 @@ fn collect_function_template(st: i64, name_pos: i64, name: String, parameters: i
     let _params: i64 = ivec_push(template, parameters)
     let _start: i64 = ivec_push(template, start)
     let _signature: i64 = ivec_push(template, signature)
+    let _impl_type: i64 = ivec_push(template, impl_type)
+    let _impl_count: i64 = ivec_push(template, impl_count)
     let _register_name: i64 = svec_push(ivec_get(st, 29), name)
     let _entry: i64 = ivec_push(ivec_get(st, 30), template)
     return true
@@ -1697,6 +1749,9 @@ fn specialize_function(st: i64, pos: i64, name: String, template: i64, args: i64
 }
 
 fn collect_impl(st: i64) -> bool {
+    if peek_kind(st) == 91 {
+        return collect_generic_impl(st)
+    }
     let pos: i64 = cur_pos(st)
     let owner: i64 = parse_type(st)
     let kind: i64 = aggregate_kind(st, owner)
@@ -1715,6 +1770,53 @@ fn collect_impl(st: i64) -> bool {
                 return false
             }
             if !collect_signature(st, false, owner) {
+                return false
+            }
+        }
+    }
+    return expect_kind(st, 125, "`}` after impl methods")
+}
+
+fn collect_generic_impl(st: i64) -> bool {
+    let impl_parameters: i64 = parse_type_parameters(st)
+    let count: i64 = ivec_len(impl_parameters)
+    let pos: i64 = cur_pos(st)
+    let source_name: String = peek_text(st)
+    if !expect_kind(st, 1, "a generic impl target") {
+        return false
+    }
+    let aggregate: i64 = lookup_aggregate_template(st, source_name)
+    if aggregate == 0 || peek_kind(st) != 91 {
+        report_error_at(st, pos, "E0202", "generic impl requires a generic aggregate target")
+        return false
+    }
+    // Validate the target syntax with unbound parameters. Its concrete
+    // argument pattern is matched against the receiver at each call site.
+    set_pos(st, pos)
+    ivec_set(st, 26, impl_parameters)
+    ivec_set(st, 27, empty_type_arguments(impl_parameters))
+    let _target: i64 = parse_type(st)
+    ivec_set(st, 26, 0)
+    ivec_set(st, 27, 0)
+    if !expect_kind(st, 123, "`{` before impl methods") {
+        return false
+    }
+    while peek_kind(st) != 125 && peek_kind(st) != 0 {
+        if !consume_kind(st, 59) {
+            let _pub: bool = consume_kw(st, "pub")
+            if !consume_kw(st, "fn") {
+                report_error_at(st, cur_pos(st), "E0101", "expected a method declaration")
+                return false
+            }
+            let name_pos: i64 = cur_pos(st)
+            let name: String = peek_text(st)
+            if !expect_kind(st, 1, "a method name") {
+                return false
+            }
+            let method_parameters: i64 = parse_type_parameters(st)
+            let parameters: i64 = merge_type_parameters(st, impl_parameters, method_parameters)
+            let target: String = impl_template_name(source_name, name)
+            if !collect_function_template(st, name_pos, target, parameters, -2, pos, count) {
                 return false
             }
         }
