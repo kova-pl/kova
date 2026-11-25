@@ -1,0 +1,750 @@
+//! UTF-8 text operations and a bounded Thompson NFA.
+
+package std.text
+
+import std.json
+
+extern "c" fn strchr(s: String, byte: i32) -> i64
+extern "c" fn strstr(address: i64, needle: String) -> i64
+extern "c" fn strndup(address: i64, count: i64) -> String
+extern "c" fn calloc(count: i64, size: i64) -> i64
+extern "c" fn free(address: i64) -> void
+extern "c" fn memcpy(dest: i64, source: i64, count: i64) -> i64
+extern "c" fn keel_atomic_i64_load(address: i64, order: i32) -> i64
+extern "c" fn keel_atomic_i64_store(address: i64, value: i64, order: i32) -> void
+
+pub enum TextErr {
+    InvalidUtf8,
+    InvalidPattern,
+    PatternTooLarge,
+}
+
+pub fn byte_len(s: String) -> i64 {
+    return unsafe { keel_str_byte_len(s) }
+}
+
+fn text_address(s: String, size: i64) -> i64 {
+    return unsafe { strchr(s, 0) } - size
+}
+
+// A byte slice may cut through a UTF-8 sequence.
+pub fn byte_slice(s: String, start: i64, end: i64) -> String {
+    let size = byte_len(s)
+    if start < 0 || end > size || start >= end {
+        return ""
+    }
+    return unsafe { strndup(text_address(s, size) + start, end - start) }
+}
+
+pub fn starts_with(s: String, prefix: String) -> bool {
+    return find_byte_offset(s, prefix, 0) == Some(0)
+}
+
+pub fn ends_with(s: String, suffix: String) -> bool {
+    let size = byte_len(s)
+    let start = size - byte_len(suffix)
+    if start < 0 {
+        return false
+    }
+    return find_byte_offset(s, suffix, start) == Some(start)
+}
+
+// Search at or after a byte offset, including the end for an empty needle.
+pub fn find_byte_offset(s: String, needle: String, start: i64) -> Option[i64] {
+    let size = byte_len(s)
+    if start < 0 || start > size {
+        return None
+    }
+    let address = text_address(s, size)
+    let found = unsafe { strstr(address + start, needle) }
+    return if found == 0 { None } else { Some(found - address) }
+}
+
+pub fn contains(s: String, needle: String) -> bool {
+    return match find_byte_offset(s, needle, 0) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+// Scratch words have one owner. No reference escapes the operation that
+// allocated them. The bootstrap runtime provides aligned, relaxed word access.
+struct TextWords {
+    address: i64,
+}
+
+impl TextWords {
+    fn create(count: i64) -> TextWords {
+        let address = unsafe { calloc(count, 8) }
+        assert_eq(if address != 0 { 1 } else { 0 }, 1)
+        return TextWords { address: address }
+    }
+
+    fn load(self, index: i64) -> i64 {
+        return unsafe { keel_atomic_i64_load(self.address + index * 8, 0) }
+    }
+
+    fn store(self, index: i64, value: i64) -> void {
+        unsafe { keel_atomic_i64_store(self.address + index * 8, value, 0) }
+    }
+
+    fn close(self) -> void {
+        unsafe { free(self.address) }
+    }
+}
+
+// The bootstrap string byte-at primitive scans for the terminator on every
+// call. Read a byte at the checked offset through one aligned scratch word.
+struct TextBytes {
+    address: i64,
+    scratch: TextWords,
+    size: i64,
+}
+
+impl TextBytes {
+    fn open(s: String) -> TextBytes {
+        let size = byte_len(s)
+        return TextBytes { address: text_address(s, size), scratch: TextWords.create(1), size: size }
+    }
+
+    fn byte(self, index: i64) -> i64 {
+        if index >= self.size {
+            return -1
+        }
+        let _copied = unsafe { memcpy(self.scratch.address, self.address + index, 1) }
+        let word = self.scratch.load(0)
+        // Only the first byte of the zero-initialized word is written.
+        return (word & 255) | ((word >> 56) & 255)
+    }
+
+    fn close(self) -> void {
+        self.scratch.close()
+    }
+}
+
+struct Scalar {
+    code: i64,
+    width: i64,
+}
+
+fn decode_scalar(bytes: TextBytes, pos: i64) -> Scalar {
+    let first = bytes.byte(pos)
+    if first >= 0 && first < 128 {
+        return Scalar { code: first, width: 1 }
+    }
+    let invalid = Scalar { code: -1, width: 1 }
+    if first < 194 || first > 244 {
+        return invalid
+    }
+    let width = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+    let mut code = first & (127 >> width)
+    let mut i = 1
+    while i < width {
+        let next_byte = bytes.byte(pos + i)
+        if next_byte < 128 || next_byte > 191 {
+            return invalid
+        }
+        code = code * 64 + next_byte - 128
+        i += 1
+    }
+    if (width == 3 && code < 2048) || (width == 4 && code < 65536) ||
+        (code >= 55296 && code <= 57343) || code > 1114111 {
+        return invalid
+    }
+    return Scalar { code: code, width: width }
+}
+
+fn count_scalars(bytes: TextBytes) -> i64 {
+    let mut pos = 0
+    let mut count = 0
+    while pos < bytes.size {
+        let scalar = decode_scalar(bytes, pos)
+        if scalar.code < 0 {
+            return -1
+        }
+        pos += scalar.width
+        count += 1
+    }
+    return count
+}
+
+pub fn is_valid_utf8(s: String) -> bool {
+    return char_count(s) >= 0
+}
+
+// Returns -1 for ill-formed UTF-8.
+pub fn char_count(s: String) -> i64 {
+    let bytes = TextBytes.open(s)
+    defer bytes.close()
+    return count_scalars(bytes)
+}
+
+fn ascii_space(code: i64) -> bool {
+    return code == 32 || (code >= 9 && code <= 13)
+}
+
+fn unicode_space(code: i64) -> bool {
+    return ascii_space(code) || code == 133 || code == 160 || code == 5760 ||
+        (code >= 8192 && code <= 8202) || code == 8232 || code == 8233 ||
+        code == 8239 || code == 8287 || code == 12288
+}
+
+fn trim_spaces(s: String, unicode: bool) -> String {
+    let bytes = TextBytes.open(s)
+    defer bytes.close()
+    let mut first = -1
+    let mut last = 0
+    let mut pos = 0
+    while pos < bytes.size {
+        let scalar = decode_scalar(bytes, pos)
+        let space = if unicode { unicode_space(scalar.code) } else { ascii_space(scalar.code) }
+        if !space {
+            if first < 0 {
+                first = pos
+            }
+            last = pos + scalar.width
+        }
+        pos += scalar.width
+    }
+    return byte_slice(s, first, last)
+}
+
+pub fn trim_ascii(s: String) -> String {
+    return trim_spaces(s, false)
+}
+
+pub fn trim(s: String) -> String {
+    return trim_spaces(s, true)
+}
+
+pub struct Split {
+    input: String,
+    address: i64,
+    delimiter: String,
+    size: i64,
+    delimiter_size: i64,
+    pos: i64,
+}
+
+pub struct SplitPart {
+    pub value: String,
+    pub rest: Split,
+}
+
+pub fn split(s: String, delimiter: String) -> Split {
+    let size = byte_len(s)
+    return Split {
+        input: s, address: text_address(s, size), delimiter: delimiter,
+        size: size, delimiter_size: byte_len(delimiter), pos: 0,
+    }
+}
+
+impl Split {
+    // Nonempty delimiters preserve empty fields. An empty delimiter splits
+    // at UTF-8 scalar boundaries, treating malformed bytes as single units.
+    pub fn next(mut self) -> Option[SplitPart] {
+        let start = self.pos
+        if start > self.size {
+            return None
+        }
+        let mut end = self.size
+        if self.delimiter_size == 0 {
+            if start == self.size {
+                return None
+            }
+            let bytes = TextBytes { address: self.address, scratch: TextWords.create(1), size: self.size }
+            defer bytes.close()
+            end = start + decode_scalar(bytes, start).width
+            self.pos = end
+        } else {
+            let found = unsafe { strstr(self.address + start, self.delimiter) }
+            if found != 0 {
+                end = found - self.address
+            }
+            self.pos = if found == 0 { self.size + 1 } else { end + self.delimiter_size }
+        }
+        let value = unsafe { strndup(self.address + start, end - start) }
+        return Some(SplitPart { value: value, rest: self })
+    }
+}
+
+pub fn replace_all(s: String, old: String, replacement: String) -> String {
+    let bytes = TextBytes.open(s)
+    defer bytes.close()
+    let size = bytes.size
+    let old_size = byte_len(old)
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut pos = 0
+    if old_size == 0 {
+        unsafe { keel_buf_push_str(buffer, replacement) }
+        while pos < size {
+            let limit = pos + decode_scalar(bytes, pos).width
+            while pos < limit {
+                unsafe { keel_buf_push_byte(buffer, bytes.byte(pos)) }
+                pos += 1
+            }
+            unsafe { keel_buf_push_str(buffer, replacement) }
+        }
+    } else {
+        while pos < size {
+            let found = unsafe { strstr(bytes.address + pos, old) }
+            let end = if found == 0 { size } else { found - bytes.address }
+            while pos < end {
+                unsafe { keel_buf_push_byte(buffer, bytes.byte(pos)) }
+                pos += 1
+            }
+            if found != 0 {
+                unsafe { keel_buf_push_str(buffer, replacement) }
+                pos += old_size
+            }
+        }
+    }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+fn rx_literal() -> i64 { return 1 }
+fn rx_any() -> i64 { return 2 }
+fn rx_class() -> i64 { return 3 }
+fn rx_not_class() -> i64 { return 4 }
+fn rx_range() -> i64 { return 5 }
+fn rx_begin() -> i64 { return 6 }
+fn rx_end() -> i64 { return 7 }
+fn rx_jump() -> i64 { return 8 }
+fn rx_split() -> i64 { return 9 }
+fn rx_match() -> i64 { return 10 }
+
+fn rx_digit() -> i64 { return -2 }
+fn rx_word() -> i64 { return -3 }
+fn rx_space() -> i64 { return -4 }
+fn rx_max_pattern() -> i64 { return 1024 }
+fn rx_max_depth() -> i64 { return 64 }
+
+pub struct MatchSpan {
+    pub start: i64,
+    pub end: i64,
+}
+
+pub struct Regex {
+    program: String,
+    size: i64,
+    start: i64,
+}
+
+// Pending outgoing edges form a linked list until they are patched. Offset
+// zero is reserved. A fragment remembers both ends for constant-time joins.
+struct Fragment {
+    entry: i64,
+    first: i64,
+    last: i64,
+    repeatable: bool,
+}
+
+struct RegexCompiler {
+    input: TextBytes,
+    code: TextWords,
+    cursor: TextWords,
+}
+
+impl RegexCompiler {
+    fn position(self) -> i64 {
+        return self.cursor.load(0)
+    }
+
+    fn advance(self, count: i64) -> void {
+        self.cursor.store(0, self.position() + count)
+    }
+
+    fn instruction_count(self) -> i64 {
+        return self.cursor.load(1)
+    }
+
+    fn peek(self) -> i64 {
+        return self.input.byte(self.position())
+    }
+
+    fn emit(self, op: i64, a: i64, b: i64) -> i64 {
+        let index = self.instruction_count()
+        self.code.store(index * 3, op)
+        self.code.store(index * 3 + 1, a)
+        self.code.store(index * 3 + 2, b)
+        self.cursor.store(1, index + 1)
+        return index
+    }
+
+    fn single(self, op: i64, operand: i64, repeatable: bool) -> Fragment {
+        let entry = self.emit(op, operand, 0)
+        let edge = entry * 3 + 2
+        return Fragment { entry: entry, first: edge, last: edge, repeatable: repeatable }
+    }
+
+    fn patch(self, fragment: Fragment, target: i64) -> void {
+        let mut edge = fragment.first
+        while edge != 0 {
+            let next_edge = self.code.load(edge)
+            self.code.store(edge, target)
+            edge = next_edge
+        }
+    }
+
+    fn read_code(self) -> Result[i64, TextErr] {
+        if self.peek() != 92 {
+            let scalar = decode_scalar(self.input, self.position())
+            if scalar.code < 0 {
+                return Err(TextErr.InvalidPattern)
+            }
+            self.advance(scalar.width)
+            return Ok(scalar.code)
+        }
+        self.advance(1)
+        let escaped = self.peek()
+        self.advance(1)
+        return match escaped {
+            100 => Ok(rx_digit()),
+            119 => Ok(rx_word()),
+            115 => Ok(rx_space()),
+            110 => Ok(10),
+            114 => Ok(13),
+            116 => Ok(9),
+            92 => Ok(escaped),
+            46 => Ok(escaped),
+            42 => Ok(escaped),
+            43 => Ok(escaped),
+            63 => Ok(escaped),
+            124 => Ok(escaped),
+            40 => Ok(escaped),
+            41 => Ok(escaped),
+            91 => Ok(escaped),
+            93 => Ok(escaped),
+            94 => Ok(escaped),
+            36 => Ok(escaped),
+            45 => Ok(escaped),
+            123 => Ok(escaped),
+            125 => Ok(escaped),
+            _ => Err(TextErr.InvalidPattern),
+        }
+    }
+
+    fn read_class(self) -> Result[Fragment, TextErr] {
+        self.advance(1)
+        let negated = self.peek() == 94
+        if negated {
+            self.advance(1)
+        }
+        let first = self.instruction_count()
+        while self.peek() >= 0 && self.peek() != 93 {
+            let low = try self.read_code()
+            let mut high = low
+            if self.peek() == 45 && self.input.byte(self.position() + 1) != 93 {
+                self.advance(1)
+                high = try self.read_code()
+                if low < 0 || high < low {
+                    return Err(TextErr.InvalidPattern)
+                }
+            }
+            let _range = self.emit(rx_range(), low, high)
+        }
+        if self.peek() != 93 || self.instruction_count() == first {
+            return Err(TextErr.InvalidPattern)
+        }
+        self.advance(1)
+        return Ok(self.single(if negated { rx_not_class() } else { rx_class() }, first, true))
+    }
+
+    fn atom(self, depth: i64) -> Result[Fragment, TextErr] {
+        let token = self.peek()
+        if token == 40 {
+            if depth == rx_max_depth() {
+                return Err(TextErr.PatternTooLarge)
+            }
+            self.advance(1)
+            let group = try self.alternation(depth + 1)
+            if self.peek() != 41 {
+                return Err(TextErr.InvalidPattern)
+            }
+            self.advance(1)
+            return Ok(group)
+        }
+        if token == 91 {
+            return self.read_class()
+        }
+        if token == 46 || token == 94 || token == 36 {
+            self.advance(1)
+            let op = if token == 46 { rx_any() } else if token == 94 { rx_begin() } else { rx_end() }
+            return Ok(self.single(op, 0, token == 46))
+        }
+        if token == 42 || token == 43 || token == 63 || token == 93 || token == 123 || token == 125 {
+            return Err(TextErr.InvalidPattern)
+        }
+        let code = try self.read_code()
+        return Ok(self.single(rx_literal(), code, true))
+    }
+
+    fn repeated(self, depth: i64) -> Result[Fragment, TextErr] {
+        let atom = try self.atom(depth)
+        let token = self.peek()
+        if token != 42 && token != 43 && token != 63 {
+            return Ok(atom)
+        }
+        if !atom.repeatable {
+            return Err(TextErr.InvalidPattern)
+        }
+        self.advance(1)
+        let lazy = self.peek() == 63
+        if lazy {
+            self.advance(1)
+        }
+        let fork = self.emit(rx_split(), if lazy { 0 } else { atom.entry }, if lazy { atom.entry } else { 0 })
+        let exit = fork * 3 + (if lazy { 1 } else { 2 })
+        if token == 63 {
+            self.code.store(atom.last, exit)
+            return Ok(Fragment { entry: fork, first: atom.first, last: exit, repeatable: true })
+        }
+        self.patch(atom, fork)
+        return Ok(Fragment {
+            entry: if token == 43 { atom.entry } else { fork },
+            first: exit, last: exit, repeatable: true,
+        })
+    }
+
+    fn sequence(self, depth: i64) -> Result[Fragment, TextErr] {
+        if self.peek() < 0 || self.peek() == 41 || self.peek() == 124 {
+            return Ok(self.single(rx_jump(), 0, true))
+        }
+        let mut sequence = try self.repeated(depth)
+        while self.peek() >= 0 && self.peek() != 41 && self.peek() != 124 {
+            let tail = try self.repeated(depth)
+            self.patch(sequence, tail.entry)
+            sequence = Fragment {
+                entry: sequence.entry, first: tail.first, last: tail.last, repeatable: true,
+            }
+        }
+        return Ok(sequence)
+    }
+
+    fn alternation(self, depth: i64) -> Result[Fragment, TextErr] {
+        let mut left = try self.sequence(depth)
+        while self.peek() == 124 {
+            self.advance(1)
+            let right = try self.sequence(depth)
+            let fork = self.emit(rx_split(), left.entry, right.entry)
+            self.code.store(left.last, right.first)
+            left = Fragment { entry: fork, first: left.first, last: right.last, repeatable: true }
+        }
+        return Ok(left)
+    }
+
+    fn snapshot(self) -> String {
+        // Pack each signed operand into four nonzero bytes so the program
+        // can be retained as an immutable bootstrap String.
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        let mut word = 0
+        while word < self.instruction_count() * 3 {
+            let value = self.code.load(word) + 4
+            let mut shift = 0
+            while shift < 24 {
+                unsafe { keel_buf_push_byte(buffer, 32 + ((value >> shift) & 63)) }
+                shift += 6
+            }
+            word += 1
+        }
+        return unsafe { keel_buf_as_str(buffer) } ++ ""
+    }
+}
+
+fn unpack(program: TextBytes, size: i64) -> TextWords {
+    let code = TextWords.create(size * 3)
+    let mut word = 0
+    while word < size * 3 {
+        let offset = word * 4
+        let value = (program.byte(offset) - 32) | ((program.byte(offset + 1) - 32) << 6) |
+            ((program.byte(offset + 2) - 32) << 12) | ((program.byte(offset + 3) - 32) << 18)
+        code.store(word, value - 4)
+        word += 1
+    }
+    return code
+}
+
+fn matches_operand(operand: i64, code: i64) -> bool {
+    let digit = code >= 48 && code <= 57
+    if operand == rx_digit() {
+        return digit
+    }
+    if operand == rx_word() {
+        return digit || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95
+    }
+    if operand == rx_space() {
+        return ascii_space(code)
+    }
+    return code == operand
+}
+
+fn matches_state(program: TextWords, state: i64, code: i64) -> bool {
+    let op = program.load(state * 3)
+    let operand = program.load(state * 3 + 1)
+    if op == rx_literal() {
+        return matches_operand(operand, code)
+    }
+    if op == rx_any() {
+        return code != 10
+    }
+    let mut index = operand
+    while index < state {
+        let low = program.load(index * 3 + 1)
+        let high = program.load(index * 3 + 2)
+        let accepts = if low < 0 { matches_operand(low, code) } else { code >= low && code <= high }
+        if accepts {
+            return op == rx_class()
+        }
+        index += 1
+    }
+    return op == rx_not_class()
+}
+
+struct StateSet {
+    data: TextWords,
+    size: i64,
+}
+
+impl StateSet {
+    fn create(size: i64) -> StateSet {
+        return StateSet { data: TextWords.create(size * 4 + 2), size: size }
+    }
+
+    fn len(self) -> i64 {
+        return self.data.load(self.size * 4 + 1)
+    }
+
+    fn reset(self) -> void {
+        self.data.store(self.size * 4 + 1, 0)
+    }
+
+    fn state(self, index: i64) -> i64 {
+        return self.data.load(self.size + index * 2)
+    }
+
+    fn origin(self, index: i64) -> i64 {
+        return self.data.load(self.size + index * 2 + 1)
+    }
+
+    // DFS epsilon closure, with the preferred branch visited first. A state
+    // is expanded once per position, even across distinct candidate starts.
+    fn add(self, program: TextWords, entry: i64, origin: i64, pos: i64, end: i64) -> void {
+        let stack = self.size * 3
+        let epoch = pos + 1
+        let mut depth = 1
+        self.data.store(stack, entry)
+        while depth > 0 {
+            depth -= 1
+            let state = self.data.load(stack + depth)
+            if self.data.load(state) == epoch {
+                continue
+            }
+            self.data.store(state, epoch)
+            let op = program.load(state * 3)
+            let target = program.load(state * 3 + 2)
+            if op == rx_split() {
+                self.data.store(stack + depth, target)
+                self.data.store(stack + depth + 1, program.load(state * 3 + 1))
+                depth += 2
+            } else if op == rx_jump() || (op == rx_begin() && pos == 0) || (op == rx_end() && pos == end) {
+                self.data.store(stack + depth, target)
+                depth += 1
+            } else if op != rx_begin() && op != rx_end() {
+                self.data.store(self.size + self.len() * 2, state)
+                self.data.store(self.size + self.len() * 2 + 1, origin)
+                self.data.store(self.size * 4 + 1, self.len() + 1)
+            }
+        }
+    }
+}
+
+impl Regex {
+    pub fn compile(pattern: String) -> Result[Regex, TextErr] {
+        if byte_len(pattern) > rx_max_pattern() {
+            return Err(TextErr.PatternTooLarge)
+        }
+        let input = TextBytes.open(pattern)
+        defer input.close()
+        if count_scalars(input) < 0 {
+            return Err(TextErr.InvalidUtf8)
+        }
+        // Each pattern byte can contribute at most one instruction plus an
+        // empty branch. Reserve room for the final match instruction.
+        let code = TextWords.create((input.size * 2 + 2) * 3)
+        defer code.close()
+        let cursor = TextWords.create(2)
+        defer cursor.close()
+        let compiler = RegexCompiler { input: input, code: code, cursor: cursor }
+        let entry = try compiler.alternation(0)
+        if compiler.position() != input.size {
+            return Err(TextErr.InvalidPattern)
+        }
+        let accept = compiler.emit(rx_match(), 0, 0)
+        compiler.patch(entry, accept)
+        return Ok(Regex { program: compiler.snapshot(), size: compiler.instruction_count(), start: entry.entry })
+    }
+
+    pub fn is_match(self, input: String) -> bool {
+        return match self.find_first(input) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    // Leftmost-first byte offsets. Each input position expands at most one
+    // closure per NFA state. All class ranges together are bounded by program
+    // size, so the simulation is O(input bytes * program size), O(program
+    // size) in state-set space, and never restarts at an earlier input offset.
+    pub fn find_first(self, input: String) -> Option[MatchSpan] {
+        let bytes = TextBytes.open(input)
+        defer bytes.close()
+        if count_scalars(bytes) < 0 {
+            return None
+        }
+        let packed = TextBytes.open(self.program)
+        defer packed.close()
+        let program = unpack(packed, self.size)
+        defer program.close()
+        let mut current = StateSet.create(self.size)
+        let mut next_states = StateSet.create(self.size)
+        let current_data = current.data
+        let next_data = next_states.data
+        defer current_data.close()
+        defer next_data.close()
+        let mut best: Option[MatchSpan] = None
+        let mut start_more = true
+        let mut pos = 0
+        while pos <= bytes.size {
+            if start_more {
+                current.add(program, self.start, pos, pos, bytes.size)
+            }
+            let scalar = decode_scalar(bytes, pos)
+            next_states.reset()
+            let mut index = 0
+            while index < current.len() {
+                let state = current.state(index)
+                let origin = current.origin(index)
+                if program.load(state * 3) == rx_match() {
+                    best = Some(MatchSpan { start: origin, end: pos })
+                    // Only states earlier in this set can beat this match.
+                    start_more = false
+                    break
+                }
+                if pos < bytes.size && matches_state(program, state, scalar.code) {
+                    next_states.add(program, program.load(state * 3 + 2), origin, pos + scalar.width, bytes.size)
+                }
+                index += 1
+            }
+            if !start_more && next_states.len() == 0 {
+                return best
+            }
+            let old = current
+            current = next_states
+            next_states = old
+            pos += scalar.width
+        }
+        return best
+    }
+}
