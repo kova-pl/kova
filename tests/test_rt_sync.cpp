@@ -1,8 +1,10 @@
 #include "keel/runtime/rt_conc.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_keel_abi.h"
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -255,6 +257,243 @@ static void test_select_races(bool sending) {
     keel_ws_sched_destroy(ws);
     keel_mpmc_chan_destroy(left);
     keel_mpmc_chan_destroy(right);
+}
+
+static void check_abi_select(int64_t sel, int64_t winner, keel_wait_status_t status, const char* message) {
+    check(keel_abi_select_wait(sel) == winner && keel_abi_select_status(sel) == status, message);
+}
+
+static void test_abi_select_pre_ready() {
+    keel_cancel_state_t cancel;
+    keel_cancel_init(&cancel, nullptr, 0);
+    keel_cancel_trigger(&cancel);
+    auto* frame = keel_current_frame();
+    auto* previous_cancel = frame->cancel_state;
+    frame->cancel_state = &cancel;
+
+    enum Arm { recv, send, tick, canceled };
+    for (Arm first : {recv, send, tick, canceled}) {
+        auto* ready_recv = keel_mpmc_chan_create(1);
+        auto* ready_send = keel_mpmc_chan_create(1);
+        int64_t sel = keel_abi_select_create(5);
+        check(ready_recv && ready_send && sel, "create pre-ready ABI select");
+        check(keel_mpmc_chan_try_send(ready_recv, 41), "prime pre-ready ABI receive");
+        // Set arms in reverse order so installation order differs from source order.
+        for (int i = 3; i >= 0; --i) {
+            switch ((first + i) % 4) {
+            case recv: keel_abi_select_set_recv(sel, i, reinterpret_cast<intptr_t>(ready_recv)); break;
+            case send: keel_abi_select_set_send(sel, i, reinterpret_cast<intptr_t>(ready_send), 42); break;
+            case tick: keel_abi_select_set_tick(sel, i, 0); break;
+            case canceled: keel_abi_select_set_canceled(sel, i); break;
+            }
+        }
+        keel_abi_select_set_canceled(sel, 4);
+        check_abi_select(sel, 0, first == canceled ? KEEL_SYNC_WAIT_CANCELED : KEEL_WAIT_OK,
+                         "lowest source ordinal wins among ready recv, send, tick, and canceled arms");
+        if (first == recv) check(keel_abi_select_value(sel) == 41, "winning ABI receive returns its value");
+        keel_abi_select_destroy(sel);
+        int64_t value = 0;
+        check(keel_mpmc_chan_try_recv(ready_recv, &value) == (first != recv), "losing ABI recv leaves its item");
+        if (first != recv) check(value == 41, "losing ABI recv leaves the original payload");
+        check(keel_mpmc_chan_try_recv(ready_send, &value) == (first == send), "losing ABI send enqueues nothing");
+        if (first == send) check(value == 42, "winning ABI send enqueues its payload");
+        keel_mpmc_chan_destroy(ready_recv);
+        keel_mpmc_chan_destroy(ready_send);
+    }
+    frame->cancel_state = previous_cancel;
+}
+
+static void test_abi_select_closed() {
+    int64_t closed = keel_vthread_chan_create(1);
+    int64_t blocked = keel_vthread_chan_create(1);
+    int64_t sel = keel_abi_select_create(3);
+    check(closed && blocked && sel, "create closed-channel ABI select");
+    check(keel_vthread_chan_send(closed, INT64_MIN) == KEEL_WAIT_OK, "buffer an item before closing");
+    keel_vthread_chan_close(closed);
+    keel_abi_select_set_recv(sel, 0, blocked);
+    keel_abi_select_set_recv(sel, 1, closed);
+    keel_abi_select_set_send(sel, 2, closed, 1);
+    check_abi_select(sel, 1, KEEL_WAIT_OK, "ABI recv drains a buffered value after close");
+    check(keel_abi_select_value(sel) == INT64_MIN, "ABI preserves the entire signed receive payload");
+    check_abi_select(sel, 1, KEEL_SYNC_WAIT_CLOSED, "closed ABI recv returns its ordinal and closed status");
+    keel_abi_select_set_recv(sel, 1, blocked);
+    check_abi_select(sel, 2, KEEL_SYNC_WAIT_CLOSED, "closed ABI send returns its ordinal and closed status");
+    keel_abi_select_destroy(sel);
+    keel_vthread_chan_destroy(blocked);
+    keel_vthread_chan_destroy(closed);
+}
+
+static void test_abi_select_ticks() {
+    constexpr int64_t delay = 2'000'000;
+    int64_t channel = keel_vthread_chan_create(1);
+    int64_t sel = keel_abi_select_create(9);
+    check(channel && sel, "create ABI select with heap-backed registrations");
+    keel_abi_select_set_recv(sel, 0, channel);
+    keel_abi_select_set_canceled(sel, 1);
+    for (int i = 2; i < 9; ++i) keel_abi_select_set_tick(sel, i, INT64_MAX);
+    keel_abi_select_set_tick(sel, 3, delay * 3);
+    keel_abi_select_set_tick(sel, 6, delay);
+    keel_abi_select_set_tick(sel, 7, delay);
+    std::this_thread::sleep_for(std::chrono::milliseconds(8));
+    for (int i = 0; i < 2; ++i) {
+        uint64_t start = keel_monotonic_now_ns();
+        check_abi_select(sel, 6, KEEL_WAIT_OK, "earliest ABI tick reports the lowest ordinal among equal deadlines");
+        check(keel_monotonic_now_ns() - start >= delay, "ABI wait rebases relative ticks at each wait entry");
+    }
+    keel_abi_select_destroy(sel);
+    keel_vthread_chan_destroy(channel);
+}
+
+static void test_abi_select_cancellation() {
+    enum class Scenario { matched, unmatched, channel_race };
+    struct Test {
+        int64_t channel;
+        Scenario scenario;
+        keel_completion_t parked;
+        bool received = false;
+    };
+    auto wait = [](keel_cancel_state_t*, void* arg, int64_t*) {
+        auto& test = *static_cast<Test*>(arg);
+        int64_t sel = keel_abi_select_create(4);
+        check(sel, "create ABI select watching scoped cancellation");
+        keel_abi_select_set_recv(sel, 0, test.channel);
+        keel_abi_select_set_tick(sel, 1, 5 * second);
+        if (test.scenario != Scenario::unmatched) {
+            keel_abi_select_set_canceled(sel, 2);
+            keel_abi_select_set_canceled(sel, 3);
+        } else {
+            keel_abi_select_set_recv(sel, 2, test.channel);
+            keel_abi_select_set_recv(sel, 3, test.channel);
+        }
+        keel_carrier_set_switch_observer(announce_park, &test.parked);
+        int64_t winner = keel_abi_select_wait(sel);
+        keel_carrier_set_switch_observer(nullptr, nullptr);
+        if (test.scenario == Scenario::channel_race && winner == 0) {
+            check(keel_abi_select_status(sel) == KEEL_WAIT_OK && keel_abi_select_value(sel) == 98,
+                  "ABI receive that beats cancellation returns the exact payload");
+            test.received = true;
+        } else {
+            check(winner == (test.scenario == Scenario::unmatched ? -1 : 2) &&
+                  keel_abi_select_status(sel) == KEEL_SYNC_WAIT_CANCELED,
+                  "scoped cancellation wakes a blocked ABI select and reports the first matching arm");
+        }
+        keel_abi_select_destroy(sel);
+        return 0;
+    };
+
+    auto* ws = keel_ws_sched_create(2, 0);
+    check(ws, "create ABI cancellation scheduler");
+    for (Scenario scenario : {Scenario::matched, Scenario::unmatched, Scenario::channel_race}) {
+        Test test{keel_vthread_chan_create(1), scenario, {}};
+        keel_completion_init(&test.parked);
+        auto* scope = keel_vscope_create_ws(ws, nullptr, 0);
+        check(test.channel && scope && keel_vscope_spawn(scope, wait, &test) == KEEL_SPAWN_OK,
+              "spawn ABI select in a cancellable scope");
+        check(keel_completion_wait(&test.parked, nullptr, after(second)) == KEEL_WAIT_OK,
+              "ABI select parks on empty channels before cancellation");
+        if (scenario == Scenario::channel_race) {
+            std::thread sender([&] {
+                check(keel_vthread_chan_send(test.channel, 98) == KEEL_WAIT_OK, "send races ABI cancellation");
+            });
+            keel_vscope_cancel(scope);
+            sender.join();
+        } else {
+            keel_vscope_cancel(scope);
+        }
+        check(keel_ws_sched_wait_idle(ws, after(second)), "canceled ABI select exits promptly");
+        keel_vscope_destroy(scope);
+        int64_t slot = keel_vthread_slot_create();
+        check(slot, "create slot to inspect channel after ABI cancellation");
+        if (scenario == Scenario::channel_race) {
+            check(keel_vthread_chan_try_recv(test.channel, slot) == !test.received,
+                  "ABI cancellation and receive commit only the winning arm");
+            if (!test.received) check(keel_vthread_slot_value(slot) == 98, "cancel preserves the racing payload");
+        }
+        check(keel_vthread_chan_send(test.channel, 99) == KEEL_WAIT_OK &&
+              keel_vthread_chan_try_recv(test.channel, slot) && keel_vthread_slot_value(slot) == 99,
+              "destroyed ABI select leaves no registered receive");
+        keel_vthread_slot_destroy(slot);
+        keel_vthread_chan_destroy(test.channel);
+    }
+    keel_ws_sched_destroy(ws);
+}
+
+static constexpr int abi_producers = 4;
+static constexpr int abi_items = 2'400;
+
+struct AbiSelectStress {
+    int64_t channels[2];
+    std::array<std::atomic<unsigned>, abi_items> seen{};
+    std::atomic<int> producers_left{abi_producers};
+};
+
+struct AbiSelectProducer {
+    AbiSelectStress& stress;
+    int index;
+};
+
+static void abi_select_produce(void* arg) {
+    auto& producer = *static_cast<AbiSelectProducer*>(arg);
+    auto& stress = producer.stress;
+    int64_t sel = keel_abi_select_create(3);
+    check(sel, "create ABI stress send select");
+    keel_abi_select_set_tick(sel, 2, 5 * second);
+    for (int i = producer.index; i < abi_items; i += abi_producers) {
+        int first = (i / abi_producers + producer.index) % 2;
+        keel_abi_select_set_send(sel, 0, stress.channels[first], i);
+        keel_abi_select_set_send(sel, 1, stress.channels[1 - first], i);
+        int64_t winner = keel_abi_select_wait(sel);
+        check((winner == 0 || winner == 1) && keel_abi_select_status(sel) == KEEL_WAIT_OK,
+              "ABI stress send commits to one channel");
+    }
+    keel_abi_select_destroy(sel);
+    if (--stress.producers_left == 0) {
+        for (int64_t channel : stress.channels) keel_vthread_chan_close(channel);
+    }
+}
+
+static void abi_select_consume(void* arg) {
+    auto& stress = *static_cast<AbiSelectStress*>(arg);
+    int64_t sel = keel_abi_select_create(3);
+    check(sel, "create ABI stress receive select");
+    keel_abi_select_set_recv(sel, 0, stress.channels[0]);
+    keel_abi_select_set_recv(sel, 1, stress.channels[1]);
+    keel_abi_select_set_tick(sel, 2, 5 * second);
+    int open = 2;
+    while (open) {
+        int64_t winner = keel_abi_select_wait(sel);
+        check(winner == 0 || winner == 1, "ABI stress receive progresses before timeout");
+        if (keel_abi_select_status(sel) == KEEL_SYNC_WAIT_CLOSED) {
+            keel_abi_select_set_canceled(sel, winner);
+            --open;
+        } else {
+            int64_t value = keel_abi_select_value(sel);
+            check(keel_abi_select_status(sel) == KEEL_WAIT_OK && value >= 0 && value < abi_items,
+                  "ABI stress receive returns a valid payload");
+            check(stress.seen[value].fetch_add(1) == 0, "ABI stress rejects a duplicate payload");
+        }
+    }
+    keel_abi_select_destroy(sel);
+}
+
+static void test_abi_select_cross_carrier() {
+    AbiSelectStress stress{{keel_vthread_chan_create(1), keel_vthread_chan_create(2)}};
+    int64_t ws = keel_vthread_isolated_create(4, 0);
+    int64_t local = keel_vthread_local_create(0);
+    check(ws && local && stress.channels[0] && stress.channels[1], "create ABI stress managers and channels");
+    AbiSelectProducer producers[abi_producers]{{stress, 0}, {stress, 1}, {stress, 2}, {stress, 3}};
+    for (int i = 0; i < abi_producers; ++i) {
+        int64_t manager = i % 2 ? local : ws;
+        check(keel_vthread_spawn_native(manager, abi_select_consume, &stress) == KEEL_SPAWN_OK &&
+              keel_vthread_spawn_native(manager, abi_select_produce, &producers[i]) == KEEL_SPAWN_OK,
+              "spawn ABI select producers and consumers on both managers");
+    }
+    check(keel_vthread_join(local, after(10 * second)) && keel_vthread_join(ws, after(second)),
+          "ABI select stress drains on both managers");
+    for (const auto& count : stress.seen) check(count == 1, "ABI select transfers every unique payload once");
+    keel_vthread_destroy(local);
+    keel_vthread_destroy(ws);
+    for (int64_t channel : stress.channels) keel_vthread_chan_destroy(channel);
 }
 
 struct ChannelFamilies {
@@ -901,6 +1140,11 @@ int main() {
     test_select_arms();
     test_select_races(false);
     test_select_races(true);
+    test_abi_select_pre_ready();
+    test_abi_select_closed();
+    test_abi_select_ticks();
+    test_abi_select_cancellation();
+    test_abi_select_cross_carrier();
     test_channel_families();
     test_lock_handoffs();
     test_comutex_contention();
