@@ -65,10 +65,30 @@ fn compile_program_to_kir(st: CompilerState, starts: i64) -> String {
         return ""
     }
     emit_value_equality_functions(st)
+    emit_context_dispatchers(st)
     let program: String = buf_as_str(read_state_cell(st.kir_buf))
     write_state_cell(st.kir_buf, buf_new())
     emit_line(st, "KIR 2")
     emit_aggregate_declarations(st)
+    let keys: i64 = ivec_new()
+    i = 0
+    while i < ivec_len(st.context_key_types) {
+        let ty: i64 = ivec_get(st.context_key_types, i)
+        let id: i64 = context_key_id(st, ty)
+        let mut j: i64 = ivec_push(keys, ty)
+        while j > 0 && id < context_key_id(st, ivec_get(keys, j - 1)) {
+            ivec_set(keys, j, ivec_get(keys, j - 1))
+            j -= 1
+        }
+        ivec_set(keys, j, ty)
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(keys) {
+        let ty: i64 = ivec_get(keys, i)
+        emit_line(st, "CTX_KEY " ++ i64_text(context_key_id(st, ty)) ++ " " ++ ty_to_kir(st, type_component(st, ty, 0)))
+        i += 1
+    }
     emit_statements(st, program)
     return buf_as_str(read_state_cell(st.kir_buf))
 }
@@ -96,6 +116,29 @@ fn compile_input(in_path: String, running_tests: bool, emit_bmeta: bool) -> Stri
         println(canonical_bmeta(st))
     }
     return kir
+}
+
+fn bootstrap_kir(kir: String) -> String {
+    // Older KIR2 readers infer these same key types from ctx/get forms.
+    let out: i64 = buf_new()
+    let width: i64 = str_len(kir)
+    let mut start: i64 = 0
+    let mut end: i64 = 0
+    while end < width {
+        if str_at(kir, end) == 10 {
+            let line: String = str_slice(kir, start, end + 1)
+            if !str_starts_with(line, "CTX_KEY ") {
+                buf_push_str(out, line)
+            }
+            start = end + 1
+        }
+        end += 1
+    }
+    if start == 0 {
+        return kir
+    }
+    buf_push_str(out, str_slice(kir, start, width))
+    return buf_as_str(out)
 }
 
 fn build_command(argc: i64) -> i64 {
@@ -147,7 +190,7 @@ fn build_command(argc: i64) -> i64 {
             return 2
         }
     }
-    return build_program(kir, out_path, keep_obj_path, release_opt, self_link)
+    return build_program(bootstrap_kir(kir), out_path, keep_obj_path, release_opt, self_link)
 }
 
 fn main() -> i64 {
@@ -176,5 +219,5 @@ fn main() -> i64 {
     if check {
         return 0
     }
-    return run_program(kir, argc, 4)
+    return run_program(bootstrap_kir(kir), argc, 4)
 }

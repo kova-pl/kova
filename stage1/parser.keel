@@ -82,7 +82,7 @@ fn parse_primary(st: CompilerState) -> String {
         advance(st)
         if str_eq(name, "None") {
             let mut ty: i64 = read_state_cell(st.expected_expr_ty)
-            if aggregate_kind(st, ty) != 4 {
+            if ty != 5 && aggregate_kind(st, ty) != 4 {
                 ty = 5
             }
             set_last_ty(st, ty)
@@ -91,6 +91,16 @@ fn parse_primary(st: CompilerState) -> String {
         if str_eq(name, "void") {
             set_last_ty(st, 3)
             return "(void)"
+        }
+        if str_eq(name, "Key") && peek_kind(st) == 91 {
+            set_pos(st, pos)
+            let ty: i64 = parse_primary_type(st)
+            let opened: bool = expect_kind(st, 123, "`{` in a Key initializer")
+            if opened {
+                let _close: bool = expect_kind(st, 125, "`}` after empty Key initializer")
+            }
+            set_last_ty(st, ty)
+            return "(int 0)"
         }
         let mut type_args: i64 = 0
         if peek_kind(st) == 91 {
@@ -135,6 +145,12 @@ fn parse_primary(st: CompilerState) -> String {
             return parse_struct_literal(st, pos, ty)
         }
         if var_id < 0 {
+            let key: i64 = lookup_context_key(st, pos, name)
+            if key != 0 {
+                let key_ty: i64 = ivec_get(key, 2)
+                set_last_ty(st, key_ty)
+                return "(int " ++ i64_text(context_key_id(st, key_ty)) ++ ")"
+            }
             report_error_at(st, pos, "E0201", "undefined variable `" ++ name ++ "`")
             set_last_ty(st, -1)
             return "(int 0)"
@@ -163,7 +179,9 @@ fn parse_constructor(st: CompilerState, pos: i64, name: String) -> String {
     }
     let kind: i64 = aggregate_kind(st, expected)
     let mut payload_ty: i64 = -1
-    if (some && kind == 4) || (!some && kind == 5) {
+    if some && expected == 5 {
+        payload_ty = 0
+    } else if (some && kind == 4) || (!some && kind == 5) {
         payload_ty = type_component(st, expected, index)
     }
     let mut payload: String = "(void)"
@@ -902,12 +920,7 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
         let ty: i64 = get_last_ty(st)
         let _close: bool = expect_kind(st, 41, "`)` after placement manager")
         if is_arena_manager(st, ty) {
-            let binding: i64 = operand_binding(st, operand, true)
-            if binding >= read_state_cell(st.parameter_count) {
-                manager_depth = ivec_get(st.var_depths, binding)
-            } else if binding < 0 {
-                manager_depth = read_state_cell(st.scope_depth)
-            }
+            manager_depth = manager_scope(st, operand)
             manager = "(field " ++ temporary_value(st, ty, operand) ++ " handle 0)"
         } else {
             report_error_at(st, pos, "E0705", "`new` placement requires an ArenaMgr or MemManager")
@@ -916,6 +929,9 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
     let mut inner_expected: i64 = -1
     if aggregate_kind(st, expected) == 9 {
         inner_expected = pointee_type(st, expected)
+    }
+    if str_eq(manager, "") {
+        manager_depth = read_state_cell(st.ambient_manager_depth)
     }
     write_state_cell(st.expected_expr_ty, inner_expected)
     let mut value: String = resolve_numeric(st, parse_primary(st), inner_expected)
@@ -938,7 +954,13 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
         return allocation
     }
     set_last_ty(st, ref_ty)
-    return "(new " ++ value ++ ")"
+    let allocation: String = "(new " ++ value ++ ")"
+    if manager_depth > 0 {
+        let reference: String = temporary_value(st, ref_ty, allocation)
+        remember_placement(st, reference, manager_depth)
+        return reference
+    }
+    return allocation
 }
 
 fn remember_placement(st: CompilerState, value: String, depth: i64) {
@@ -1136,6 +1158,8 @@ fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, mi
             }
             let _close: bool = expect_kind(st, 124, "`|` after the error binding")
         }
+    } else if ty == 5 {
+        payload = 0
     } else if aggregate_kind(st, ty) == 4 {
         payload = type_component(st, ty, 0)
     } else if ty >= 0 {
@@ -1349,6 +1373,18 @@ fn parse_let(st: CompilerState) {
         ty = -1
     } else if annotated {
         init = coerce_value(st, init_pos, ty, init, "initializer of `" ++ token_text(st, name_pos) ++ "`")
+    }
+    if aggregate_kind(st, ty) == 11 && assignable(st, ty, get_last_ty(st)) {
+        ty = get_last_ty(st)
+        if context_key_id(st, ty) == 0 && str_eq(init, "(int 0)") {
+            let owner: String = package_name(st, name_pos)
+            let name: String = token_text(st, name_pos)
+            let scope: String = svec_get(st.fn_names, read_state_cell(st.current_fn_id))
+            let canonical: String = qualified_name(owner, scope ++ "." ++ name)
+            let id: i64 = hash_context_key(canonical)
+            ty = key_type(st, name_pos, type_component(st, ty, 0), id)
+            init = "(int " ++ i64_text(id) ++ ")"
+        }
     }
     if str_eq(token_text(st, name_pos), "_") {
         check_discard(st, init_pos, init, ty)
@@ -1706,30 +1742,145 @@ fn parse_block_expr(st: CompilerState) -> String {
     return "(with_expr " ++ ty_to_kir(st, get_last_ty(st)) ++ " (mem none) " ++ kir_block(body, tail) ++ ")"
 }
 
+fn find_context_key(st: CompilerState, owner: String, name: String) -> i64 {
+    let mut i: i64 = 0
+    while i < ivec_len(st.context_keys) {
+        let entry: i64 = ivec_get(st.context_keys, i)
+        let pos: i64 = ivec_get(entry, 0)
+        if str_eq(owner, package_name(st, pos)) && str_eq(name, token_text(st, pos)) {
+            return entry
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn lookup_context_key(st: CompilerState, pos: i64, name: String) -> i64 {
+    let owner: String = package_name(st, pos)
+    let local: i64 = find_context_key(st, owner, name)
+    if local != 0 {
+        return local
+    }
+    let mut found: i64 = 0
+    let mut i: i64 = 0
+    while i < ivec_len(st.context_keys) {
+        let entry: i64 = ivec_get(st.context_keys, i)
+        let decl: i64 = ivec_get(entry, 0)
+        if str_eq(name, token_text(st, decl)) && has_decl_flag(ivec_get(entry, 1), 16) {
+            if found != 0 {
+                report_error_at(st, pos, "E0200", "ambiguous context key `" ++ name ++ "`")
+                return 0
+            }
+            found = entry
+        }
+        i += 1
+    }
+    return found
+}
+
+fn collect_context_key(st: CompilerState, flags: i64) -> bool {
+    let pos: i64 = cur_pos(st)
+    let name: String = peek_text(st)
+    if !expect_kind(st, 1, "a Key declaration name") || !expect_kind(st, 58, "`:` after Key name") {
+        return false
+    }
+    let annotated: i64 = parse_type(st)
+    if !expect_kind(st, 61, "`=` before Key initializer") {
+        return false
+    }
+    let init: i64 = parse_type(st)
+    if !expect_kind(st, 123, "`{` in Key initializer") || !expect_kind(st, 125, "`}` after empty Key initializer") {
+        return false
+    }
+    if aggregate_kind(st, annotated) != 11 || annotated != init {
+        report_error_at(st, pos, "E0202", "global declaration requires an immutable `Key[T]` with a matching initializer")
+        return false
+    }
+    let owner: String = package_name(st, pos)
+    if find_context_key(st, owner, name) != 0 {
+        report_error_at(st, pos, "E0200", "duplicate context key `" ++ name ++ "`")
+        return false
+    }
+    let id: i64 = hash_context_key(qualified_name(owner, name))
+    let ty: i64 = key_type(st, pos, type_component(st, annotated, 0), id)
+    let key: i64 = ivec_new()
+    let _pos: i64 = ivec_push(key, pos)
+    let _flags: i64 = ivec_push(key, flags)
+    let _ty: i64 = ivec_push(key, ty)
+    let _entry: i64 = ivec_push(st.context_keys, key)
+    return true
+}
+
 fn parse_context_get(st: CompilerState) -> String {
     let pos: i64 = cur_pos(st) - 1
     set_last_ty(st, -1)
     if !expect_kind(st, 46, "`.` after context") {
         return "(void)"
     }
+    let name: String = peek_text(st)
     if !consume_kw(st, "get") {
-        report_error_at(st, pos, "E0101", "expected `context.get[T]()`")
+        if builtin_scope_slot(name) != 0 {
+            advance(st)
+            set_last_ty(st, 5)
+            return "(ctx_get " ++ i64_text(builtin_scope_slot(name)) ++ " i64)"
+        }
+        report_error_at(st, pos, "E0101", "expected `context.get(KEY)`")
         return "(void)"
     }
-    if !expect_kind(st, 91, "`[` before the context type") {
+    if !expect_kind(st, 40, "`(` before the context key") {
         return "(void)"
     }
-    let ty: i64 = parse_type(st)
-    if !expect_kind(st, 93, "`]` after the context type") || !expect_kind(st, 40, "`(` after context.get type") || !expect_kind(st, 41, "`)` after context.get") {
+    let key: String = parse_expected(st, -1)
+    let ty: i64 = get_last_ty(st)
+    let _close: bool = expect_kind(st, 41, "`)` after the context key")
+    if aggregate_kind(st, ty) != 11 {
+        report_error_at(st, pos, "E0733", "`context.get` requires a `Key[T]` operand")
+        set_last_ty(st, -1)
         return "(void)"
     }
-    let id: i64 = context_type_id(st, ty)
-    if id == 0 {
-        report_error_at(st, pos, "E0202", "`context.get` requires an `@context_value` struct")
-        return "(void)"
+    let payload: i64 = type_component(st, ty, 0)
+    let result: i64 = option_type(st, pos, payload)
+    let id: i64 = context_key_id(st, ty)
+    let payload_kir: String = ty_to_kir(st, payload)
+    if id != 0 {
+        emit_stmt(st, "EXPR", "expr", " " ++ key)
+        set_last_ty(st, result)
+        return "(ctx_get " ++ i64_text(id) ++ " " ++ payload_kir ++ ")"
     }
-    set_last_ty(st, option_type(st, pos, ty))
-    return "(ctx_get " ++ i64_text(id) ++ " " ++ ty_to_kir(st, ty) ++ ")"
+    if !contains_number(st.context_dispatch_types, payload) {
+        let _dispatch: i64 = ivec_push(st.context_dispatch_types, payload)
+    }
+    set_last_ty(st, result)
+    return "(call " ++ context_dispatch_name(payload) ++ " " ++ key ++ ")"
+}
+
+fn context_dispatch_name(payload: i64) -> String {
+    return "$context.get." ++ i64_text(payload)
+}
+
+fn emit_context_dispatchers(st: CompilerState) {
+    let mut next: i64 = 0
+    while next < ivec_len(st.context_dispatch_types) {
+        let payload: i64 = ivec_get(st.context_dispatch_types, next)
+        let result: i64 = option_type(st, 0, payload)
+        let payload_kir: String = ty_to_kir(st, payload)
+        let option_kir: String = ty_to_kir(st, result)
+        emit_line(st, "FN " ++ context_dispatch_name(payload) ++ " " ++ option_kir ++ " $key:i64")
+        let mut i: i64 = 0
+        while i < ivec_len(st.context_key_types) {
+            let candidate: i64 = ivec_get(st.context_key_types, i)
+            if type_component(st, candidate, 0) == payload {
+                let number: String = i64_text(context_key_id(st, candidate))
+                emit_line(st, "IF (bin == (var $key) (int " ++ number ++ "))")
+                emit_line(st, "RET (ctx_get " ++ number ++ " " ++ payload_kir ++ ")")
+                emit_line(st, "ENDIF")
+            }
+            i += 1
+        }
+        emit_line(st, "RET (wrap none " ++ option_kir ++ ")")
+        emit_line(st, "ENDFN")
+        next += 1
+    }
 }
 
 fn parse_scoped_expr(st: CompilerState, expected: i64) -> String {
@@ -1746,39 +1897,105 @@ fn parse_scoped_expr(st: CompilerState, expected: i64) -> String {
     return "(with_expr " ++ ty_to_kir(st, get_last_ty(st)) ++ " none " ++ kir_block(prelude, value) ++ ")"
 }
 
+fn builtin_scope_slot(name: String) -> i64 {
+    if str_eq(name, "io") { return 1 }
+    if str_eq(name, "clock") { return 2 }
+    if str_eq(name, "rng") { return 3 }
+    if str_eq(name, "fs") { return 4 }
+    if str_eq(name, "net") { return 5 }
+    if str_eq(name, "deadline") { return 6 }
+    if str_eq(name, "budget") { return 7 }
+    if str_eq(name, "trace") { return 8 }
+    if str_eq(name, "mem") { return 9 }
+    return 0
+}
+
+fn manager_scope(st: CompilerState, manager: String) -> i64 {
+    let binding: i64 = operand_binding(st, manager, true)
+    if binding >= read_state_cell(st.parameter_count) {
+        return ivec_get(st.var_depths, binding)
+    }
+    if binding < 0 {
+        return read_state_cell(st.scope_depth)
+    }
+    return 0
+}
+
 fn parse_with(st: CompilerState) -> String {
     if !expect_kind(st, 40, "`(` before with bindings") {
         set_last_ty(st, -1)
         return "(void)"
     }
-    let mut mem: String = ""
-    let contexts: i64 = buf_new()
+    let ambient: i64 = read_state_cell(st.ambient_manager_depth)
+    let scopes: i64 = svec_new()
+    let seen: i64 = ivec_new()
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
         let pos: i64 = cur_pos(st)
-        let mut named_mem: bool = false
+        let mut slot: i64 = 0
+        let mut key: i64 = 0
+        let mut expected: i64 = -1
+        let mut name: String = ""
         if peek_kind(st) == 1 && peek_kind_at(st, 1) == 58 {
-            named_mem = at_kw(st, "mem")
-            if !named_mem {
-                report_error_at(st, pos, "E0202", "unsupported with binding `" ++ peek_text(st) ++ "`")
+            name = peek_text(st)
+            advance(st)
+            advance(st)
+            slot = builtin_scope_slot(name)
+            if slot == 0 {
+                let binding: i64 = lookup_var(st, name)
+                let mut key_ty: i64 = -1
+                if binding >= 0 {
+                    key_ty = var_type(st, binding)
+                } else {
+                    let declaration: i64 = lookup_context_key(st, pos, name)
+                    if declaration != 0 {
+                        key_ty = ivec_get(declaration, 2)
+                    }
+                }
+                key = context_key_id(st, key_ty)
+                if key == 0 {
+                    report_error_at(st, pos, "E0733", "`with` operand `" ++ name ++ "` must name a nominal `Key[T]`")
+                } else {
+                    expected = type_component(st, key_ty, 0)
+                }
+            } else if slot <= 3 && !has_decl_flag(read_state_cell(st.current_fn_flags), 256) {
+                report_error_at(st, pos, "E0730", "DomainScope slot `" ++ name ++ "` can only be bound in `main` or `@domain_entry`")
             }
-            advance(st)
-            advance(st)
         }
-        let value: String = parse_scoped_expr(st, -1)
+        let value_pos: i64 = cur_pos(st)
+        let raw: String = parse_scoped_expr(st, expected)
         let ty: i64 = get_last_ty(st)
-        let id: i64 = context_type_id(st, ty)
-        if named_mem || is_arena_manager(st, ty) {
-            if !is_arena_manager(st, ty) {
-                report_error_at(st, pos, "E0705", "`with (mem: ...)` requires an ArenaMgr or MemManager")
+        if str_eq(name, "") {
+            if is_arena_manager(st, ty) {
+                slot = 9
+            } else {
+                report_error_at(st, pos, "E0733", "`with` requires a key binding or a `std.mem.ArenaMgr` handle")
             }
-            if !str_eq(mem, "") {
-                report_error_at(st, pos, "E0202", "duplicate with memory binding")
+        }
+        if slot == 9 {
+            if is_arena_manager(st, ty) {
+                let _scope: i64 = svec_push(scopes, "(mem (field " ++ raw ++ " handle 0))")
+                write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
+            } else {
+                report_error_at(st, pos, "E0202", "`with (mem: ...)` requires an ArenaMgr or MemManager")
             }
-            mem = "(field " ++ value ++ " handle 0)"
-        } else if id != 0 {
-            buf_push_str(contexts, " (ctx " ++ i64_text(id) ++ " " ++ value ++ ")")
-        } else if ty >= 0 {
-            report_error_at(st, pos, "E0202", "with requires an arena or an `@context_value` struct")
+        } else if slot != 0 || key != 0 {
+            let mut id: i64 = key
+            let mut value: String = raw
+            if key == 0 {
+                id = slot
+            } else if !assignable(st, expected, ty) && ty >= 0 {
+                report_error_at(st, value_pos, "E0731", "context key `" ++ name ++ "` expects `" ++ type_name(st, expected) ++ "`")
+            } else {
+                value = coerce_value(st, value_pos, expected, value, "context key")
+            }
+            let _scope: i64 = svec_push(scopes, "none (ctx " ++ i64_text(id) ++ " " ++ value ++ ")")
+        }
+        let identity: i64 = key + slot
+        if identity != 0 {
+            if contains_number(seen, identity) {
+                report_error_at(st, pos, "E0732", "duplicate context binding `" ++ name ++ "`")
+            }
+            let _seen: i64 = ivec_push(seen, identity)
         }
         if !consume_kind(st, 44) {
             break
@@ -1786,18 +2003,31 @@ fn parse_with(st: CompilerState) -> String {
     }
     if !expect_kind(st, 41, "`)` after with bindings") || peek_kind(st) != 123 {
         report_error_at(st, cur_pos(st), "E0101", "expected a block after with bindings")
+        write_state_cell(st.ambient_manager_depth, ambient)
         set_last_ty(st, -1)
         return "(void)"
     }
     let parts: i64 = operand_list()
     parse_branch(st, parts)
+    write_state_cell(st.ambient_manager_depth, ambient)
     let body: String = svec_get(ivec_get(parts, 1), 0)
     let tail: String = svec_get(ivec_get(parts, 0), 0)
-    let mut memory: String = "none"
-    if !str_eq(mem, "") {
-        memory = "(mem " ++ mem ++ ")"
+    let result: String = ty_to_kir(st, get_last_ty(st))
+    let mut i: i64 = svec_len(scopes)
+    let mut block: String = kir_block(body, tail)
+    while i > 0 {
+        i -= 1
+        let scoped: String = "(with_expr " ++ result ++ " " ++ svec_get(scopes, i) ++ " " ++ block ++ ")"
+        if i == 0 {
+            return scoped
+        }
+        if get_last_ty(st) == 3 {
+            block = kir_block(" (expr " ++ scoped ++ ")", "")
+        } else {
+            block = kir_block("", scoped)
+        }
     }
-    return "(with_expr " ++ ty_to_kir(st, get_last_ty(st)) ++ " " ++ memory ++ buf_as_str(contexts) ++ " " ++ kir_block(body, tail) ++ ")"
+    return "(with_expr " ++ result ++ " none " ++ block ++ ")"
 }
 
 fn effect_branch(parts: i64, index: i64) -> String {
@@ -2784,6 +3014,9 @@ fn collect_declaration(st: CompilerState, tests: i64) -> bool {
         report_error_at(st, cur_pos(st), "E0213", "module-level mutable globals are forbidden")
         return false
     }
+    if consume_kw(st, "const") || consume_kw(st, "let") {
+        return collect_context_key(st, annotations)
+    }
     let external: bool = consume_kw(st, "extern")
     if external {
         if peek_kind(st) != 3 || !str_eq(peek_text(st), "c") {
@@ -2878,6 +3111,12 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
     if start >= 0 {
         set_pos(st, start)
         write_state_cell(st.parameter_count, ivec_len(param_types))
+        let mut flags: i64 = ivec_get(st.fn_flags, id)
+        if str_eq(name, "main") {
+            flags = add_decl_flag(flags, 256)
+        }
+        write_state_cell(st.current_fn_flags, flags)
+        write_state_cell(st.current_fn_id, id)
         write_state_cell(st.return_ty, ret_ty)
         write_state_cell(st.expected_expr_ty, ret_ty)
         write_state_cell(st.fn_specialization_depth, ivec_get(declaration, 4))
@@ -2930,6 +3169,8 @@ fn emit_test_declarations(st: CompilerState, tests: i64) {
             previous = begin_capture(st)
         }
         restore_vars(st, 0)
+        write_state_cell(st.current_fn_flags, 0)
+        write_state_cell(st.current_fn_id, -1)
         write_state_cell(st.return_ty, 3)
         set_pos(st, ivec_get(tests, i + 1))
         move_flow_start(st)

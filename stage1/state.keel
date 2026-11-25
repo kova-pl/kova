@@ -43,6 +43,9 @@ struct CompilerState {
     pending_trait_bounds: i64,
     numeric_nodes: i64,
     equality_types: i64,
+    context_keys: i64,
+    context_key_types: i64,
+    context_dispatch_types: i64,
 
     pos: StateCell,
     err_count: StateCell,
@@ -55,6 +58,9 @@ struct CompilerState {
     move_flow: StateCell,
     scope_depth: StateCell,
     parameter_count: StateCell,
+    current_fn_flags: StateCell,
+    current_fn_id: StateCell,
+    ambient_manager_depth: StateCell,
     placed_refs: StateCell,
     placement_depths: StateCell,
 
@@ -117,6 +123,9 @@ fn st_new(running_tests: bool) -> CompilerState {
         pending_trait_bounds: ivec_new(),
         numeric_nodes: ivec_new(),
         equality_types: ivec_new(),
+        context_keys: ivec_new(),
+        context_key_types: ivec_new(),
+        context_dispatch_types: ivec_new(),
         pos: new_state_cell(0),
         err_count: new_state_cell(0),
         var_count: new_state_cell(0),
@@ -128,6 +137,9 @@ fn st_new(running_tests: bool) -> CompilerState {
         move_flow: new_state_cell(0),
         scope_depth: new_state_cell(0),
         parameter_count: new_state_cell(0),
+        current_fn_flags: new_state_cell(0),
+        current_fn_id: new_state_cell(-1),
+        ambient_manager_depth: new_state_cell(0),
         placed_refs: new_state_cell(0),
         placement_depths: new_state_cell(0),
         kir_buf: new_state_cell(buf_new()),
@@ -443,7 +455,7 @@ fn require_type(st: CompilerState, pos: i64, expected: i64, actual: i64, site: S
     if expected < 0 || actual < 0 {
         return false
     }
-    if expected == actual {
+    if expected == actual || key_compatible(st, expected, actual) {
         return true
     }
     report_error_at(st, pos, "E0202", "type mismatch in " ++ site ++ ": expected " ++ type_name(st, expected) ++ ", found " ++ type_name(st, actual))
@@ -575,7 +587,7 @@ fn reg_var(st: CompilerState, pos: i64, ty: i64, is_mut: i64) -> String {
 // their component types in the same slot (4=Option, 5=Result, 6=error union).
 // Traits (7) store signatures in the member slot, and dyn types (8)
 // store the trait ID as their component. Managed references (9) store their
-// pointee type, and the arena manager (10) has no components.
+// pointee type. Context keys (11) store the payload and nominal ID.
 fn aggregate_table(st: CompilerState) -> i64 {
     return st.aggregates
 }
@@ -692,12 +704,42 @@ fn is_arena_ffi(name: String) -> bool {
         str_eq(name, "keel_arena_used") || str_eq(name, "keel_arena_live")
 }
 
-fn context_type_id(st: CompilerState, ty: i64) -> i64 {
-    let kind: i64 = aggregate_kind(st, ty)
-    if kind == 1 || kind == 2 {
-        return ivec_get(aggregate_entry(st, ty), 6)
+fn key_type(st: CompilerState, pos: i64, payload: i64, id: i64) -> i64 {
+    if payload < 0 {
+        return -1
+    }
+    let components: i64 = ivec_new()
+    let _payload: i64 = ivec_push(components, payload)
+    let _id: i64 = ivec_push(components, id)
+    let ty: i64 = intern_type(st, pos, 11, components)
+    if id != 0 && !contains_number(st.context_key_types, ty) {
+        let _key: i64 = ivec_push(st.context_key_types, ty)
+    }
+    return ty
+}
+
+fn context_key_id(st: CompilerState, ty: i64) -> i64 {
+    if aggregate_kind(st, ty) == 11 {
+        return type_component(st, ty, 1)
     }
     return 0
+}
+
+fn key_compatible(st: CompilerState, expected: i64, actual: i64) -> bool {
+    return aggregate_kind(st, expected) == 11 && aggregate_kind(st, actual) == 11 &&
+        type_component(st, expected, 0) == type_component(st, actual, 0) &&
+        (context_key_id(st, expected) == 0 || context_key_id(st, actual) == 0)
+}
+
+fn package_name(st: CompilerState, pos: i64) -> String {
+    return svec_get(st.module_packages, token_package(st, pos))
+}
+
+fn qualified_name(owner: String, name: String) -> String {
+    if str_eq(owner, "") {
+        return name
+    }
+    return owner ++ "." ++ name
 }
 
 fn is_struct_type(st: CompilerState, ty: i64) -> bool {
@@ -836,7 +878,8 @@ fn error_member_index(st: CompilerState, union_ty: i64, member: i64) -> i64 {
 }
 
 fn assignable(st: CompilerState, expected: i64, actual: i64) -> bool {
-    return expected == actual || error_member_index(st, expected, actual) >= 0
+    return expected == actual || key_compatible(st, expected, actual) ||
+        error_member_index(st, expected, actual) >= 0
 }
 
 fn can_widen_error(st: CompilerState, expected: i64, actual: i64) -> bool {
