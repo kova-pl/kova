@@ -836,6 +836,11 @@ fn parse_unary(st: CompilerState) -> String {
                 let _ok: bool = require_type(st, pos, target, err, "`try` propagation")
             }
             set_last_ty(st, type_component(st, ty, 0))
+            if flow_defer_count(st) > 0 {
+                let success: i64 = flow_split(st, "")
+                flow_run_defers(st, 0)
+                flow_select(st, success)
+            }
         }
         return "(try " ++ operand ++ ")"
     }
@@ -1302,8 +1307,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
 fn parse_defer_stmt(st: CompilerState) {
     let depth: i64 = read_state_cell(st.loop_depth)
     let return_ty: i64 = read_state_cell(st.return_ty)
-    let graph: i64 = read_state_cell(st.move_flow)
-    write_state_cell(st.move_flow, 0)
+    let cleanup: i64 = flow_defer_start(st)
     write_state_cell(st.loop_depth, 0)
     write_state_cell(st.return_ty, -2)
     emit_control(st, "DEFER", " (defer (block")
@@ -1314,7 +1318,7 @@ fn parse_defer_stmt(st: CompilerState) {
         emit_stmt(st, "EXPR", "expr", " " ++ value)
     }
     emit_control(st, "ENDDEFER", "))")
-    write_state_cell(st.move_flow, graph)
+    flow_defer_finish(st, cleanup)
     write_state_cell(st.return_ty, return_ty)
     write_state_cell(st.loop_depth, depth)
 }
@@ -1402,6 +1406,9 @@ fn parse_stmt(st: CompilerState, allow_tail: bool) -> String {
             let coerced: String = coerce_value(st, value_pos, ret_ty, value, "return")
             emit_stmt(st, "RET", "ret", " " ++ coerced)
         }
+        if ret_ty != -2 {
+            flow_run_defers(st, 0)
+        }
         flow_select(st, -1)
         set_block_exit(st, true)
         return ""
@@ -1447,6 +1454,7 @@ fn parse_block(st: CompilerState, allow_tail: bool) -> String {
         return ""
     }
     let base: i64 = var_count(st)
+    let cleanup_base: i64 = flow_defer_count(st)
     let mut tail: String = ""
     let mut exits: bool = false
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
@@ -1454,6 +1462,7 @@ fn parse_block(st: CompilerState, allow_tail: bool) -> String {
         exits = exits || block_exits(st)
     }
     let _close: bool = expect_kind(st, 125, "`}`")
+    flow_scope_exit(st, cleanup_base)
     restore_vars(st, base)
     set_block_exit(st, exits)
     if str_eq(tail, "") {
