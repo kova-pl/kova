@@ -212,8 +212,8 @@ fn same_package(st: CompilerState, left: i64, right: i64) -> bool {
 }
 
 // Declaration flags share one representation across the parser and metadata.
-// 1=repr(c), 2=context_value, 4=value, 8=view, 16=pub,
-// 32=pure, 64=no_alloc, 128=may_suspend.
+// 1=repr(c), 4=unique, 8=view, 16=pub,
+// 32=pure, 64=no_alloc, 128=no_suspend, 256=domain_entry.
 fn has_decl_flag(flags: i64, flag: i64) -> bool {
     return (flags / flag) % 2 == 1
 }
@@ -401,7 +401,7 @@ fn ty_to_kir(st: CompilerState, ty: i64) -> String {
         return "dyn:" ++ aggregate_name(st, type_component(st, ty, 0))
     }
     if kind == 9 {
-        return "heap:" ++ ty_to_kir(st, type_component(st, ty, 0))
+        return "ref:" ++ ty_to_kir(st, type_component(st, ty, 0))
     }
     if kind == 10 {
         return "mem"
@@ -690,38 +690,39 @@ fn is_struct_type(st: CompilerState, ty: i64) -> bool {
     return kind == 1 || kind == 2
 }
 
-fn is_value_aggregate(st: CompilerState, ty: i64) -> bool {
+fn structural_equality_type(st: CompilerState, ty: i64) -> bool {
     let kind: i64 = aggregate_kind(st, ty)
-    return kind >= 1 && kind <= 3 && has_decl_flag(ivec_get(aggregate_entry(st, ty), 7), 4)
+    return (kind >= 1 && kind <= 6) || ty == 5
 }
 
 fn is_view_struct(st: CompilerState, ty: i64) -> bool {
     return is_struct_type(st, ty) && has_decl_flag(ivec_get(aggregate_entry(st, ty), 7), 8)
 }
 
-fn is_value_struct(st: CompilerState, ty: i64) -> bool {
-    return is_struct_type(st, ty) && is_value_aggregate(st, ty)
-}
-
 fn type_has_float(st: CompilerState, ty: i64) -> bool {
-    return type_reaches(st, ty, false, ivec_new())
+    return type_reaches(st, ty, 0, ivec_new())
 }
 
 fn type_contains_view(st: CompilerState, ty: i64) -> bool {
-    if ty < first_aggregate_type() {
-        return false
-    }
-    return type_reaches(st, ty, true, ivec_new())
+    return type_reaches(st, ty, 1, ivec_new())
 }
 
-// Look for a property anywhere in the type graph. Visiting each type once
-// also handles recursive declarations before layout validation runs.
-fn type_reaches(st: CompilerState, ty: i64, seeking_view: bool, visited: i64) -> bool {
-    if seeking_view && is_view_struct(st, ty) || !seeking_view && is_float_type(ty) {
+fn type_is_unique(st: CompilerState, ty: i64) -> bool {
+    return type_reaches(st, ty, 2, ivec_new())
+}
+
+// Visit by-value components once. A reference does not carry the
+// ownership or equality restrictions of its pointee.
+fn type_reaches(st: CompilerState, ty: i64, property: i64, visited: i64) -> bool {
+    if (property == 0 && is_float_type(ty)) || (property == 1 && is_view_struct(st, ty)) {
+        return true
+    }
+    let tag: i64 = aggregate_kind(st, ty)
+    if property == 2 && tag >= 1 && tag <= 3 && has_decl_flag(ivec_get(aggregate_entry(st, ty), 7), 4) {
         return true
     }
     let kind: i64 = aggregate_kind(st, ty)
-    if ty < first_aggregate_type() || (kind >= 7 && !(kind == 9 && seeking_view)) || contains_number(visited, ty) {
+    if ty < first_aggregate_type() || (kind >= 7 && !(kind == 9 && property == 1)) || contains_number(visited, ty) {
         return false
     }
     let _visit: i64 = ivec_push(visited, ty)
@@ -732,12 +733,12 @@ fn type_reaches(st: CompilerState, ty: i64, seeking_view: bool, visited: i64) ->
         if kind == 3 {
             let mut j: i64 = 0
             while j < ivec_len(member) {
-                if type_reaches(st, ivec_get(member, j), seeking_view, visited) {
+                if type_reaches(st, ivec_get(member, j), property, visited) {
                     return true
                 }
                 j += 1
             }
-        } else if type_reaches(st, member, seeking_view, visited) {
+        } else if type_reaches(st, member, property, visited) {
             return true
         }
         i += 1
@@ -853,7 +854,7 @@ fn coerce_value(st: CompilerState, pos: i64, expected: i64, value: String, site:
         let owner: i64 = pointee_type(st, actual)
         if lookup_trait_impl(st, trait_ty, owner) != 0 {
             if type_contains_view(st, owner) {
-                report_error_at(st, pos, "E0214", "cannot erase a type containing an `@view` as `dyn`")
+                report_error_at(st, pos, "E0712", "cannot erase a type containing an `@view` as `dyn`")
                 return value
             }
             set_last_ty(st, expected)
