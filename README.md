@@ -49,28 +49,51 @@ stage1        (stage1/*.keel)                       ── 纯 Keel 自举前端
 
 ## 构建与测试
 
-构建 `keelc` 本身需要 C++23 编译器与 LLVM 23 / LLD 23 静态开发库（`llvm-23-dev`、`liblld-23-dev`、`libpolly-23-dev`）；生成的 `keelc` 二进制运行时**零 LLVM/LLD 动态库依赖**：
+构建 `keelc` 需要 C++23 编译器与 LLVM 23 / LLD 23 开发库（macOS 使用 Homebrew `llvm` + `lld`；Linux 静态链接实现零 `libLLVM.so` / `liblld.so` 依赖）：
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-ctest --test-dir build --output-on-failure
-readelf -d build/keelc | grep NEEDED
+# 使用预设构建（macOS arm64 / Linux x86_64 / Windows x64）
+cmake --preset macos-arm64-release
+cmake --build --preset macos-arm64-release
+
+# 运行全部 10 个 CTest 测试套件（前端、管线、构建系统、虚拟线程/同步/异步 I/O/OsFs/内存/崩溃符号化、FFI 与工具链）
+ctest --preset macos-arm64-release --output-on-failure
+
+# 验证 Stage-0 -> Stage-1 -> Stage-2 == Stage-3 字节级自举不动点（5/5）
+bash scripts/verify_bootstrap.sh build/macos-arm64-release
+
+# 验证 Stage-0 与 Stage-1 全量一致性门禁（214/214）
+bash scripts/verify_stage1_parity.sh build/macos-arm64-release --gate=all
+
+# 运行零 GC 原生 Release (-O3) 性能基准
+bash benchmarks/run_benchmarks.sh build/macos-arm64-release
 ```
 
-## CLI 使用示例
+## CLI 与开发工具链示例
 
 ```bash
-# 1. 编译 Hello World 原生可执行文件并运行
-./build/keelc build examples/hello.keel -o build/hello
-./build/hello
+# 1. 编译运行零 GC、零 unsafe 的并发 HTTP + JSON + OpenMetrics 订单微服务
+./build/macos-arm64-release/keelc build --release examples/backend_service/main.keel -o /tmp/order_api
+/tmp/order_api
 
-# 2. 运行多文件综合 Demo（跨文件 import、Arena MemManager + new 堆分配、..base、move、if let、泛型 impl[T]、Trait 约束、安全整数运算）
-./build/keelc run examples/multifile_app/main.keel
+# 2. 运行多文件综合 Demo 与纯 Keel 标准库运行时 Demo（虚拟线程 + select + Channel + Reactor + OsFs）
+./build/macos-arm64-release/keelc run examples/multifile_app/main.keel
+./build/macos-arm64-release/keelc run tests/fixtures/runtime_vthread/std_runtime_demo.keel
 
-# 3. 运行全特性单文件 Demo（泛型、match、with/context.get[T]()、错误联合 + try/catch + defer）
-./build/keelc run examples/full_features_demo.keel
-
-# 4. 查看 LLVM 23 IR 输出
-./build/keelc check examples/hello.keel --emit-llvm
+# 3. 格式化、静态检查、文档提取、AI Agent 语义内省与 C 头文件互操作
+./build/macos-arm64-release/keelc fmt --check examples/backend_service/main.keel
+./build/macos-arm64-release/keelc lint examples/backend_service/main.keel
+./build/macos-arm64-release/keelc doc std/http/http.keel
+./build/macos-arm64-release/keelc inspect examples/backend_service/main.keel
+./build/macos-arm64-release/keelc build --emit-c-header /tmp/keel_exports.h <source.keel>
+./build/macos-arm64-release/keelc bindgen <input.h>
 ```
+
+## Release (`-O3`) 零 GC 实测基准（Apple Silicon）
+
+| 基准负载 | 规模 | 吞吐（ops/sec） | 平均延迟（ns/op） |
+| --- | ---: | ---: | ---: |
+| 虚拟线程 MPMC Channel + `select` | 10,000 次传输 | **2,188,662** | **456.9 ns** |
+| 纯 Keel SHA-256 + BLAKE3 | 1,000 对哈希 | **287,108** | **3,483 ns** |
+| 线性时间 `O(n·s)` Thompson NFA 正则 | 5,000 次匹配 | **171,821** | **5,820 ns** |
+| 环回 HTTP + 每请求 `ArenaMgr` + JSON 校验 | 2,000 请求 | **11,497** | **86.9 µs** |
