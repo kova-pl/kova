@@ -382,13 +382,21 @@ void test_http_header_syntax() {
     send_http(server_fd, response);
     expect_http(keel_http_conn_recv_http_response(client, http_limit, 0), response);
 
-    send_http(client_fd, "GET / HTTP/1.1\r\nHost: local\nhost\r\n\r\n");
-    require(!keel_tcp_recv_http(server_fd, http_limit), "legacy HTTP request rejects bare LF in its headers");
-    send_http(server_fd, "HTTP/1.1 200 OK\r\nX_Request_Id: 1\n2\r\nContent-Length: 0\r\n\r\n");
-    require(!keel_tcp_recv_http_response(client_fd, http_limit, 0),
-            "legacy HTTP response rejects bare LF in its headers");
     keel_http_conn_destroy(client);
     keel_http_conn_destroy(server);
+
+    const auto reject_legacy = [listener](std::string_view message, bool response) {
+        const auto [writer, reader] = open_http_pair(listener);
+        send_http(writer, message);
+        const auto fd = keel_http_conn_fd(reader);
+        const char* wire = response ? keel_tcp_recv_http_response(fd, http_limit, 0)
+                                    : keel_tcp_recv_http(fd, http_limit);
+        require(!wire, "legacy HTTP framing rejects bare LF in its headers");
+        keel_http_conn_destroy(reader);
+        keel_tcp_close(writer);
+    };
+    reject_legacy("GET / HTTP/1.1\r\nHost: local\nhost\r\n\r\n", false);
+    reject_legacy("HTTP/1.1 200 OK\r\nX_Request_Id: 1\n2\r\nContent-Length: 0\r\n\r\n", true);
     keel_tcp_close(listener);
 }
 
