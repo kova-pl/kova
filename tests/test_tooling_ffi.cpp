@@ -484,6 +484,11 @@ fn call(p: *mut void) { imported_native(p); }
     require(imported.status == 1 && imported.out.find("E0224") != std::string::npos,
             "imported C ABI contract lost its unsafe requirement: " + imported.out);
 
+    const auto bundled = fixtures.write("stage0-bundled-ffi.keel", "import std.cache\nfn main() {}\n");
+    const auto bundled_checked = cli({"check", bundled.string()});
+    require(bundled_checked.status == 0,
+            "Stage-0 bundled FFI module must resolve: " + bundled_checked.err);
+
 }
 
 void test_c_interop(const FixtureDirectory& fixtures) {
