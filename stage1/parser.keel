@@ -1003,6 +1003,12 @@ fn parse_postfix(st: CompilerState) -> String {
 fn parse_postfix_tail(st: CompilerState, initial: String) -> String {
     let mut value: String = initial
     while true {
+        if peek_kind(st) == 63 {
+            let pos: i64 = cur_pos(st)
+            advance(st)
+            value = lower_try_operator(st, pos, value)
+            continue
+        }
         if peek_kind(st) == 40 && callable_type(st, get_last_ty(st)) {
             let pos: i64 = cur_pos(st)
             advance(st)
@@ -2177,6 +2183,83 @@ fn convert_try_result(st: CompilerState, pos: i64, ty: i64, target: i64, operand
         " (arm err:" ++ err_name ++ ":" ++ ty_to_kir(st, err) ++ " (wrap err " ++ shape ++ " " ++ conversion ++ ")))"
 }
 
+fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: String, label: String) -> String {
+    let ty: i64 = get_last_ty(st)
+    let ret: i64 = read_state_cell(st.return_ty)
+    let mut result: String = operand
+    let mut result_ty: i64 = ty
+    if aggregate_kind(st, ty) != 5 || aggregate_kind(st, ret) != 5 {
+        report_error_at(st, pos, "E0205", label ++ " requires a Result operand and a Result return type")
+        set_last_ty(st, -1)
+    } else {
+        let target: i64 = type_component(st, ret, 1)
+        let err: i64 = type_component(st, ty, 1)
+        if !can_widen_error(st, target, err) {
+            result = convert_try_result(st, pos, ty, target, operand)
+            result_ty = get_last_ty(st)
+        }
+        set_last_ty(st, type_component(st, ty, 0))
+        flow_value_use(st, operand_pos, operand, ty, 9)
+        let success: i64 = flow_split(st, "")
+        flow_run_defers(st, 0)
+        flow_exit_bindings(st, 0, pos)
+        flow_select(st, success)
+    }
+    if read_state_cell(st.current_generator) != 0 && aggregate_kind(st, ty) == 5 && aggregate_kind(st, ret) == 5 {
+        return "(gen_try " ++ ty_to_kir(st, type_component(st, ty, 0)) ++ " " ++
+            ty_to_kir(st, type_component(st, result_ty, 1)) ++ " " ++ result ++ ")"
+    }
+    return "(try " ++ result ++ ")"
+}
+
+fn option_payload_type(st: CompilerState, ty: i64) -> i64 {
+    if ty == 5 { return 0 }
+    if aggregate_kind(st, ty) == 4 { return type_component(st, ty, 0) }
+    return -1
+}
+
+fn option_pattern(st: CompilerState, binding: String, payload: i64) -> String {
+    return "some:" ++ binding ++ ":" ++ ty_to_kir(st, payload)
+}
+
+fn lower_try_option(st: CompilerState, pos: i64, operand: String) -> String {
+    let ty: i64 = get_last_ty(st)
+    let ret: i64 = read_state_cell(st.return_ty)
+    if ret != 5 && aggregate_kind(st, ret) != 4 {
+        report_error_at(st, pos, "E0205", "`?` on an Option requires the enclosing function to return an Option")
+        set_last_ty(st, -1)
+        return operand
+    }
+    let payload: i64 = option_payload_type(st, ty)
+    let subject: String = temporary_value(st, ty, operand)
+    let present: String = "(match_expr bool " ++ subject ++ " (arm " ++ option_pattern(st, "_", payload) ++
+        " (bool 1)) (default (bool 0)))"
+    let success: i64 = flow_split(st, present)
+    emit_control(st, "IF (un ! " ++ present ++ ")", " (if (un ! " ++ present ++ ") (block")
+    flow_run_defers(st, 0)
+    flow_exit_bindings(st, 0, pos)
+    emit_stmt(st, "RET", "ret", " (wrap none " ++ ty_to_kir(st, ret) ++ ")")
+    emit_control(st, "ENDIF", "))")
+    flow_select(st, success)
+    set_last_ty(st, payload)
+    let name: String = new_temporary(st)
+    let fallback: String = pattern_unreachable_value(st, payload)
+    return "(match_expr " ++ ty_to_kir(st, payload) ++ " " ++ subject ++ " (arm " ++
+        option_pattern(st, name, payload) ++ " (var " ++ name ++ ")) (default " ++ fallback ++ "))"
+}
+
+fn lower_try_operator(st: CompilerState, pos: i64, operand: String) -> String {
+    if aggregate_kind(st, get_last_ty(st)) == 5 {
+        return lower_try_result(st, pos, pos, operand, "`?`")
+    }
+    if get_last_ty(st) == 5 || aggregate_kind(st, get_last_ty(st)) == 4 {
+        return lower_try_option(st, pos, operand)
+    }
+    report_error_at(st, pos, "E0205", "`?` requires a Result or Option operand")
+    set_last_ty(st, -1)
+    return operand
+}
+
 fn parse_unary(st: CompilerState) -> String {
     set_block_exit(st, false)
     let pos: i64 = cur_pos(st)
@@ -2200,32 +2283,7 @@ fn parse_unary(st: CompilerState) -> String {
         let operand_pos: i64 = cur_pos(st)
         let operand: String = resolve_numeric(st, parse_unary(st), -1)
         write_state_cell(st.expected_expr_ty, expected)
-        let ty: i64 = get_last_ty(st)
-        let ret: i64 = read_state_cell(st.return_ty)
-        let mut result: String = operand
-        let mut result_ty: i64 = ty
-        if aggregate_kind(st, ty) != 5 || aggregate_kind(st, ret) != 5 {
-            report_error_at(st, pos, "E0205", "`try` requires a Result operand and a Result return type")
-            set_last_ty(st, -1)
-        } else {
-            let target: i64 = type_component(st, ret, 1)
-            let err: i64 = type_component(st, ty, 1)
-            if !can_widen_error(st, target, err) {
-                result = convert_try_result(st, pos, ty, target, operand)
-                result_ty = get_last_ty(st)
-            }
-            set_last_ty(st, type_component(st, ty, 0))
-            flow_value_use(st, operand_pos, operand, ty, 9)
-            let success: i64 = flow_split(st, "")
-            flow_run_defers(st, 0)
-            flow_exit_bindings(st, 0, pos)
-            flow_select(st, success)
-        }
-        if read_state_cell(st.current_generator) != 0 && aggregate_kind(st, ty) == 5 && aggregate_kind(st, ret) == 5 {
-            return "(gen_try " ++ ty_to_kir(st, type_component(st, ty, 0)) ++ " " ++
-                ty_to_kir(st, type_component(st, result_ty, 1)) ++ " " ++ result ++ ")"
-        }
-        return "(try " ++ result ++ ")"
+        return lower_try_result(st, pos, operand_pos, operand, "`try`")
     }
     let kind: i64 = peek_kind(st)
     if kind == 45 && peek_kind_at(st, 1) == 2 && peek_kind_at(st, 2) != 46 && !str_eq(token_text(st, pos + 2), "as") {
