@@ -449,6 +449,100 @@ fn main() -> i64 {
           "HoistContextLookupPass runs before late loop optimization");
 }
 
+void test_logical_short_circuit(const std::filesystem::path& work) {
+    const auto source = work / "short_circuit.keel";
+    {
+        std::ofstream output(source);
+        output << R"KEL(fn bump() -> bool {
+    println("bump")
+    return true
+}
+fn leaf(a: bool, b: bool) -> i64 {
+    if a && b { return 1 }
+    return 0
+}
+fn chain3(a: bool, b: bool, c: bool) -> i64 {
+    if a && b && c { return 1 }
+    return 0
+}
+fn mixed(a: bool, b: bool, c: bool) -> i64 {
+    if (a || b) && c { return 1 }
+    return 0
+}
+fn combo(a: bool, b: bool, c: bool, d: bool) -> i64 {
+    if (a && b) || (c && d) { return 1 }
+    return 0
+}
+fn main() -> i64 {
+    let zero = 0
+    let guarded_and = false && (100 / zero > 1)
+    assert_eq(if guarded_and { 1 } else { 0 }, 0)
+    let guarded_or = true || (100 / zero > 1)
+    assert_eq(if guarded_or { 1 } else { 0 }, 1)
+
+    let first = false && bump()
+    assert_eq(if first { 1 } else { 0 }, 0)
+    let second = true && bump()
+    assert_eq(if second { 1 } else { 0 }, 1)
+    let third = true || bump()
+    assert_eq(if third { 1 } else { 0 }, 1)
+    let fourth = false || bump()
+    assert_eq(if fourth { 1 } else { 0 }, 1)
+
+    assert_eq(leaf(false, false), 0)
+    assert_eq(leaf(true, false), 0)
+    assert_eq(leaf(false, true), 0)
+    assert_eq(leaf(true, true), 1)
+    assert_eq(chain3(true, true, false), 0)
+    assert_eq(chain3(true, true, true), 1)
+    assert_eq(mixed(true, false, false), 0)
+    assert_eq(mixed(false, true, true), 1)
+
+    for i in 0..16 {
+        let a = (i & 1) != 0
+        let b = (i & 2) != 0
+        let c = (i & 4) != 0
+        let d = (i & 8) != 0
+        let want = if (i & 3) == 3 { 1 } else if (i & 12) == 12 { 1 } else { 0 }
+        assert_eq(combo(a, b, c, d), want)
+    }
+    return 0
+}
+)KEL";
+    }
+
+    const auto debug = build_source(source, work, "short-circuit-debug", 0, true);
+    check(debug.ok, "short-circuit fixture builds at O0 with DWARF 5 verification: " + debug.error);
+    const auto main_body = function_body(debug.ir, "@keel_fn_main");
+    check(main_body.find("phi i1") != std::string_view::npos,
+          "&& and || lower to a short-circuit PHI instead of bitwise and/or");
+    check(main_body.find("logic.and.rhs") != std::string_view::npos,
+          "&& keeps the rhs in its own basic block");
+    check(main_body.find("keel_trap") != std::string_view::npos,
+          "the unevaluated rhs trap guard is still emitted for the short-circuited path");
+    if (debug.ok) {
+        std::string output;
+        const int code = run_and_capture(debug.executable, output);
+        check(code == 0, "false && trapped rhs and true || trapped rhs do not trap at O0" +
+                             (code == 0 ? std::string() : " (exit " + std::to_string(code) + "): " + output));
+        check(output == "bump\nbump\n",
+              "false && bump(), true || bump() skip the call; true && bump(), false || bump() run it" +
+                  (output == "bump\nbump\n" ? std::string() : ": " + output));
+    }
+
+    const auto release = build_source(source, work, "short-circuit-release", 3, true);
+    check(release.ok, "short-circuit fixture builds at O3: " + release.error);
+    if (release.ok) {
+        std::string output;
+        const int code = run_and_capture(release.executable, output);
+        check(code == 0, "short-circuit guards and side-effect ordering hold at O3" +
+                             (code == 0 ? std::string() : " (exit " + std::to_string(code) + "): " + output));
+        check(output == "bump\nbump\n",
+              "O3 keeps the same short-circuit side-effect order" +
+                  (output == "bump\nbump\n" ? std::string() : ": " + output));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -465,6 +559,7 @@ int main() {
     test_release_size_and_strip(work);
     test_inline_select(work);
     test_invariant_and_context_hoisting(work);
+    test_logical_short_circuit(work);
 
     fs::remove_all(work, error);
     if (failures != 0) {
