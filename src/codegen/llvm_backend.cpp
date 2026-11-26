@@ -52,6 +52,7 @@
 
 #include <bit>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -73,6 +74,20 @@ LLD_HAS_DRIVER(elf)
 #endif
 
 namespace keel::codegen {
+
+namespace {
+
+int64_t monotonic_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+double elapsed_us(int64_t start_ns) {
+    return static_cast<double>(monotonic_now_ns() - start_ns) / 1000.0;
+}
+
+}  // namespace
 
 uint64_t target_abi_fingerprint(const TargetDescriptor& target) noexcept {
     uint64_t hash = 14695981039346656037ULL;
@@ -171,8 +186,10 @@ void declare_select_abi(Type i64, Type void_type, Declare declare) {
 
 class LlvmLowerer {
 public:
-    LlvmLowerer(const ir::IrModule& mod, llvm::LLVMContext& ctx, const llvm::TargetMachine& tm, bool release_opt)
-        : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx), release_opt_(release_opt) {
+    LlvmLowerer(const ir::IrModule& mod, llvm::LLVMContext& ctx, const llvm::TargetMachine& tm, bool release_opt,
+                bool verify_llvm)
+        : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx), release_opt_(release_opt),
+          verify_llvm_(verify_llvm) {
         if (release_opt) devirt_ = ir::analyze_context_devirt(mod_);
         llvm_mod_ = std::make_unique<llvm::Module>(
             mod.package_name.empty() ? "keel_module" : mod.package_name, ctx_);
@@ -207,11 +224,13 @@ public:
         }
         promote_read_only_arrays();
 
-        std::string verify_err;
-        llvm::raw_string_ostream os(verify_err);
-        if (llvm::verifyModule(*llvm_mod_, &os)) {
-            error_out = "LLVM IR verification failed:\n" + verify_err;
-            return nullptr;
+        if (verify_llvm_) {
+            std::string verify_err;
+            llvm::raw_string_ostream os(verify_err);
+            if (llvm::verifyModule(*llvm_mod_, &os)) {
+                error_out = "LLVM IR verification failed:\n" + verify_err;
+                return nullptr;
+            }
         }
         return std::move(llvm_mod_);
     }
@@ -222,6 +241,7 @@ private:
     llvm::LLVMContext& ctx_;
     llvm::IRBuilder<> builder_;
     bool release_opt_;
+    bool verify_llvm_;
     std::unique_ptr<llvm::Module> llvm_mod_;
     std::unordered_map<llvm::Constant*, llvm::GlobalVariable*> constant_arrays_;
 
@@ -3247,9 +3267,12 @@ std::optional<llvm::OptimizationLevel> optimization_level(const CodegenOptions& 
 
 std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::LLVMContext& ctx,
                                                llvm::TargetMachine& tm, llvm::OptimizationLevel level,
-                                               std::string& error_out) {
+                                               std::string& error_out, bool verify_llvm,
+                                               CodegenTimings* timings) {
     const bool optimized = level != llvm::OptimizationLevel::O0;
-    auto module = LlvmLowerer(mod, ctx, tm, optimized).build(error_out);
+    const int64_t lower_start = monotonic_now_ns();
+    auto module = LlvmLowerer(mod, ctx, tm, optimized, verify_llvm).build(error_out);
+    if (timings) timings->llvm_lower_us = elapsed_us(lower_start);
     if (!module) return nullptr;
     // String indexing and explicit byte-length calls share this runtime
     // symbol. LLVM can reuse the length until a possible write to the string.
@@ -3304,12 +3327,16 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     pb.registerLoopAnalyses(lam);
     pb.crossRegisterProxies(lam, fam, cgam, mam);
     auto pipeline = optimized ? pb.buildPerModuleDefaultPipeline(level) : pb.buildO0DefaultPipeline(level);
+    const int64_t codegen_start = monotonic_now_ns();
     pipeline.run(*module, mam);
-    std::string verify_error;
-    llvm::raw_string_ostream diagnostics(verify_error);
-    if (llvm::verifyModule(*module, &diagnostics)) {
-        error_out = "LLVM IR verification failed after optimization:\n" + verify_error;
-        return nullptr;
+    if (timings) timings->llvm_codegen_us = elapsed_us(codegen_start);
+    if (verify_llvm) {
+        std::string verify_error;
+        llvm::raw_string_ostream diagnostics(verify_error);
+        if (llvm::verifyModule(*module, &diagnostics)) {
+            error_out = "LLVM IR verification failed after optimization:\n" + verify_error;
+            return nullptr;
+        }
     }
     return module;
 }
@@ -3325,7 +3352,7 @@ bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
     if (!tm) return false;
 
     llvm::LLVMContext ctx;
-    auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out);
+    auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_);
     if (!llvm_mod) return false;
     llvm::raw_string_ostream os(ir_out);
     llvm_mod->print(os, nullptr);
@@ -3342,7 +3369,7 @@ bool LlvmBackend::compile_object(const ir::IrModule& mod,
     if (!tm) return false;
 
     llvm::LLVMContext ctx;
-    auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out);
+    auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_);
     if (!llvm_mod) return false;
 
     std::error_code ec;
@@ -3357,8 +3384,10 @@ bool LlvmBackend::compile_object(const ir::IrModule& mod,
         error_out = "LLVM TargetMachine cannot emit object file";
         return false;
     }
+    const int64_t emit_start = monotonic_now_ns();
     pass.run(*llvm_mod);
     dest.flush();
+    timings_.llvm_codegen_us += elapsed_us(emit_start);
     return true;
 }
 
@@ -5689,17 +5718,57 @@ extern "C" int64_t keel_backend_compile_kir(const char* kir_text,
                                 release_opt ? 3 : 0, link_self_backend, "");
 }
 
-extern "C" int64_t keel_backend_link_kir(const char* kir_text, const char* out_exe_path,
-                                        const char* keep_obj_path, int64_t opt_level,
-                                        int64_t link_self_backend, const char* link_libraries) {
+namespace {
+
+struct KirLinkTimings {
+    int64_t kir_deserialize_us = 0;
+    int64_t llvm_lower_us = 0;
+    int64_t llvm_codegen_us = 0;
+    int64_t lld_link_us = 0;
+};
+
+thread_local KirLinkTimings g_last_kir_link_timings;
+
+int64_t round_us(double value) {
+    return static_cast<int64_t>(value + 0.5);
+}
+
+}  // namespace
+
+extern "C" int64_t keel_backend_last_timing_us(int64_t which) {
+    switch (which) {
+        case 0: return g_last_kir_link_timings.kir_deserialize_us;
+        case 1: return g_last_kir_link_timings.llvm_lower_us;
+        case 2: return g_last_kir_link_timings.llvm_codegen_us;
+        case 3: return g_last_kir_link_timings.lld_link_us;
+        default: return 0;
+    }
+}
+
+extern "C" const char* keel_backend_last_timings_json(void) {
+    thread_local std::string json;
+    json = "{\"kir_deserialize_us\":" + std::to_string(g_last_kir_link_timings.kir_deserialize_us) +
+           ",\"llvm_lower_us\":" + std::to_string(g_last_kir_link_timings.llvm_lower_us) +
+           ",\"llvm_codegen_us\":" + std::to_string(g_last_kir_link_timings.llvm_codegen_us) +
+           ",\"lld_link_us\":" + std::to_string(g_last_kir_link_timings.lld_link_us) + "}";
+    return json.c_str();
+}
+
+extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* out_exe_path,
+                                           const char* keep_obj_path, int64_t opt_level,
+                                           int64_t link_self_backend, const char* link_libraries,
+                                           int64_t verify_llvm, int64_t retain_debug_obj) {
     if (!kir_text || !out_exe_path || (opt_level != 0 && opt_level != 2 && opt_level != 3)) return 1;
+    g_last_kir_link_timings = {};
     sema::TypePool tp;
     ir::IrModule mod;
     std::string err;
+    const int64_t deserialize_start = monotonic_now_ns();
     if (!deserialize_kir_module(kir_text, tp, mod, err)) {
         fprintf(stderr, "kir deserialize error: %s\n", err.c_str());
         return 2;
     }
+    g_last_kir_link_timings.kir_deserialize_us = round_us(elapsed_us(deserialize_start));
 
     auto extra_libs = link_self_backend ? LlvmBackend::bootstrap_link_libraries()
                                         : std::vector<std::string>{};
@@ -5716,8 +5785,14 @@ extern "C" int64_t keel_backend_link_kir(const char* kir_text, const char* out_e
 
     const bool keep_object = keep_obj_path && *keep_obj_path;
     std::string obj_path;
+    bool retain_object = keep_object;
     if (keep_object) {
         obj_path = keep_obj_path;
+    } else if (retain_debug_obj != 0 && opt_level == 0) {
+        // Debug symbols in Mach-O objects record the absolute N_OSO path.
+        // Persisting the object keeps LLDB source mapping valid after link.
+        obj_path = std::string(out_exe_path) + ".o";
+        retain_object = true;
     } else {
         llvm::SmallString<128> temp;
         if (const auto error = llvm::sys::fs::createTemporaryFile("keel-kir", "o", temp)) {
@@ -5727,25 +5802,37 @@ extern "C" int64_t keel_backend_link_kir(const char* kir_text, const char* out_e
         obj_path = std::string(temp);
     }
     const auto remove_scratch = [&] {
-        if (!keep_object) {
+        if (!retain_object) {
             std::error_code ec;
             std::filesystem::remove(obj_path, ec);
         }
     };
     LlvmBackend backend;
-    if (!backend.compile_object(mod, obj_path, err, {.opt_level = static_cast<int>(opt_level)})) {
+    if (!backend.compile_object(mod, obj_path, err,
+                                {.opt_level = static_cast<int>(opt_level), .verify_llvm = verify_llvm != 0})) {
         fprintf(stderr, "kir compile_object error: %s\n", err.c_str());
         remove_scratch();
         return 3;
     }
+    g_last_kir_link_timings.llvm_lower_us = round_us(backend.last_timings().llvm_lower_us);
+    g_last_kir_link_timings.llvm_codegen_us = round_us(backend.last_timings().llvm_codegen_us);
 
+    const int64_t link_start = monotonic_now_ns();
     const bool ok = LlvmBackend::link_executable(obj_path, out_exe_path, err, extra_libs);
+    g_last_kir_link_timings.lld_link_us = round_us(elapsed_us(link_start));
     remove_scratch();
     if (!ok) {
         fprintf(stderr, "kir link_executable error: %s\n", err.c_str());
         return 4;
     }
     return 0;
+}
+
+extern "C" int64_t keel_backend_link_kir(const char* kir_text, const char* out_exe_path,
+                                        const char* keep_obj_path, int64_t opt_level,
+                                        int64_t link_self_backend, const char* link_libraries) {
+    return keel_backend_link_kir_ex(kir_text, out_exe_path, keep_obj_path, opt_level,
+                                    link_self_backend, link_libraries, 0, 0);
 }
 
 extern "C" int64_t keel_backend_inspect_kir(const char* kir_text, int64_t opt_level, int64_t emit_llvm,
