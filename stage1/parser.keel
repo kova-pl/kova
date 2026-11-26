@@ -1571,6 +1571,12 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
         set_last_ty(st, -1)
         return "(void)"
     }
+    let mut target: String = svec_get(st.fn_names, id)
+    if owner >= 0 && container_mut_receiver(st, id) && is_struct_type(st, owner) {
+        let receiver_expr: String = svec_get(ivec_get(operands, 0), 0)
+        check_mut_self_receiver(st, pos, name, receiver_expr)
+        target = target ++ ".$place"
+    }
     let params: i64 = fn_param_types(st, id)
     let mut args: String = ""
     if explicit != 0 {
@@ -1609,7 +1615,7 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
         }
     }
     set_last_ty(st, fn_ret(st, id))
-    return "(call " ++ svec_get(st.fn_names, id) ++ args ++ ")"
+    return "(call " ++ target ++ args ++ ")"
 }
 
 fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i64, positions: i64) {
@@ -1753,6 +1759,12 @@ fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, inst
     if instance && id >= 0 && read_state_cell(st.guard_depth) > 0 && ivec_get(ivec_get(st.fn_param_mut, id), 0) != 0 {
         report_error_at(st, pos, "E0845", "match guard cannot use a mutable receiver")
     }
+    let mut place_call: bool = false
+    if instance && id >= 0 && container_mut_receiver(st, id) && is_struct_type(st, pointee_type(st, receiver_ty)) {
+        let receiver_expr: String = svec_get(ivec_get(operands, 0), 0)
+        check_mut_self_receiver(st, pos, name, receiver_expr)
+        place_call = true
+    }
     if instance && id >= 0 && receiver_moves(ivec_get(st.fn_moves, id), name) {
         flow_value_use(st, pos, receiver, receiver_ty, 2)
     }
@@ -1773,6 +1785,7 @@ fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, inst
         }
     }
     set_last_ty(st, ret_ty)
+    if place_call { target = target ++ ".$place" }
     return "(call " ++ target ++ args ++ ")"
 }
 
@@ -1849,6 +1862,64 @@ fn validate_container_method(st: CompilerState, pos: i64, id: i64, name: String,
 
 fn container_mut_receiver(st: CompilerState, id: i64) -> bool {
     return ivec_get(ivec_get(st.fn_param_mut, id), 0) != 0
+}
+
+fn receiver_starts_with_binding(value: String) -> bool {
+    return str_starts_with(value, "(var ") || str_starts_with(value, "(field ");
+}
+
+// A `mut self` value method writes through the receiver address. Only a
+// mutable binding or a mutable field place may be passed that way; writable
+// heap storage and raw-pointer places are already mutable by construction.
+fn receiver_place_mutable(st: CompilerState, value: String) -> bool {
+    if str_starts_with(value, "(field ") {
+        return receiver_place_mutable(st, field_base_fragment(value))
+    }
+    if !str_starts_with(value, "(var ") {
+        return true
+    }
+    let name: String = receiver_binding_name(value)
+    let mut i: i64 = var_count(st)
+    while i > 0 {
+        i -= 1
+        if str_eq(name, var_kir_name(st, i)) {
+            return var_mutable(st, i)
+        }
+    }
+    return false
+}
+
+fn field_base_fragment(value: String) -> String {
+    let mut i: i64 = 0
+    let mut depth: i64 = 0
+    while i < str_len(value) {
+        let byte: i64 = str_at(value, i)
+        if byte == 40 {
+            depth += 1
+        } else if byte == 41 {
+            depth -= 1
+        } else if byte == 32 && depth == 1 {
+            return str_slice(value, 7, i)
+        }
+        i += 1
+    }
+    return value
+}
+
+fn receiver_binding_name(value: String) -> String {
+    let mut end: i64 = 5
+    while end < str_len(value) && str_at(value, end) != 41 {
+        end += 1
+    }
+    return str_slice(value, 5, end)
+}
+
+fn check_mut_self_receiver(st: CompilerState, pos: i64, name: String, value: String) {
+    if !receiver_starts_with_binding(value) { return }
+    if !receiver_place_mutable(st, value) {
+        report_error_at(st, pos, "E0203", "`mut self` method `" ++ name ++
+            "` requires a mutable receiver; declare the binding with `let mut` or use a mutable field place")
+    }
 }
 
 fn container_call(st: CompilerState, id: i64, receiver: String, args: String) -> String {
@@ -5460,7 +5531,7 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         write_state_cell(st.policy_scope, annotation_scope(st, subject, ivec_get(declaration, 6)))
         let mutable_receiver: bool = implementation != 0 && mutable_dyn_method(declaration_signature)
         let place_receiver: bool = has_receiver(st, id) && is_struct_type(st, ivec_get(param_types, 0)) &&
-            container_mut_receiver(st, id) && protocol_place_method(token_text(st, ivec_get(st.fn_positions, id)))
+            container_mut_receiver(st, id)
         let mode: i64 = read_state_cell(st.inline_mode)
         let mut previous: i64 = 0
         if mutable_receiver || place_receiver {

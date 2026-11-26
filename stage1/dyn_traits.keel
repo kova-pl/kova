@@ -269,6 +269,32 @@ fn dyn_receiver_mutable(st: CompilerState, value: String) -> bool {
     return false
 }
 
+fn dyn_place_mutable(st: CompilerState, value: String) -> bool {
+    let parts: i64 = kir_fragment_parts(value)
+    let head: String = svec_get(parts, 0)
+    if str_eq(head, "field") { return dyn_place_mutable(st, svec_get(parts, 1)) }
+    if !str_eq(head, "var") { return false }
+    let name: String = svec_get(parts, 1)
+    let mut i: i64 = var_count(st)
+    while i > 0 {
+        i -= 1
+        if str_eq(name, var_kir_name(st, i)) {
+            return var_mutable(st, i)
+        }
+    }
+    return false
+}
+
+fn trait_has_mut_method(st: CompilerState, trait_ty: i64) -> bool {
+    let signatures: i64 = member_types(st, trait_ty)
+    let mut i: i64 = 0
+    while i < ivec_len(signatures) {
+        if mutable_dyn_method(ivec_get(signatures, i)) { return true }
+        i += 1
+    }
+    return false
+}
+
 fn check_dyn_supertraits(st: CompilerState, trait_ty: i64, owner: i64, visited: i64) -> bool {
     if contains_number(visited, trait_ty) { return true }
     let _visit: i64 = ivec_push(visited, trait_ty)
@@ -391,6 +417,11 @@ fn coerce_dyn(st: CompilerState, pos: i64, dyn_ty: i64, actual: i64, value: Stri
         return value
     }
     if !check_dyn_contract(st, pos, dyn_ty) { return value }
+    if aggregate_kind(st, actual) == 9 && trait_has_mut_method(st, trait_ty) && !dyn_place_mutable(st, value) {
+        report_error_at(st, pos, "E0886", "cannot coerce an immutable `" ++ type_name(st, actual) ++
+            "` into `dyn " ++ aggregate_name(st, trait_ty) ++ "` because it has `mut self` methods; bind the reference with `let mut`")
+        return value
+    }
     if type_contains_view(st, owner) {
         report_error_at(st, pos, "E0712", "cannot erase a type containing an `@view` as `dyn`")
         return value
