@@ -1283,7 +1283,11 @@ fn parse_closure_parameters(st: CompilerState, expected: i64, positions: i64, pa
             ty = parse_primary_type(st)
         } else if aggregate_kind(st, expected) == 12 && index < ivec_len(types) {
             ty = ivec_get(types, index)
+        } else if read_state_cell(st.select_handler) != 0 {
+            ty = 0
         } else {
+            report_error_at(st, pos, "E0202", "cannot infer the type of closure parameter `" ++
+                token_text(st, pos) ++ "`; add an explicit type annotation")
             ty = 0
         }
         let _position: i64 = ivec_push(positions, pos)
@@ -1344,6 +1348,9 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     let old_inferred: i64 = read_state_cell(st.closure_return_ty)
     let old_flags: i64 = read_state_cell(st.current_fn_flags)
     let old_flow: i64 = read_state_cell(st.move_flow)
+    let old_placed: i64 = read_state_cell(st.placed_refs)
+    let old_depths: i64 = read_state_cell(st.placement_depths)
+    let old_parameters: i64 = read_state_cell(st.parameter_count)
     let old_exit: bool = block_exits(st)
     let old_loop: i64 = read_state_cell(st.loop_depth)
     let old_ambient: i64 = read_state_cell(st.ambient_manager_depth)
@@ -1355,13 +1362,13 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     write_state_cell(st.closure_return_ty, -1)
     if ret < 0 { write_state_cell(st.return_ty, -3) } else { write_state_cell(st.return_ty, ret) }
     write_state_cell(st.current_fn_flags, effect_flags(effects))
-    write_state_cell(st.move_flow, 0)
+    move_flow_start(st)
     write_state_cell(st.loop_depth, 0)
     let param_kir: i64 = buf_new()
     let mut i: i64 = 0
     while i < ivec_len(params) {
         let ty: i64 = ivec_get(params, i)
-        let name: String = reg_var(st, ivec_get(locations, i), ty, 0)
+        let name: String = flow_reg_var(st, ivec_get(locations, i), ty, 0)
         buf_push_str(param_kir, " " ++ name ++ ":" ++ ty_to_kir(st, ty))
         i += 1
     }
@@ -1395,6 +1402,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     } else if ret != 3 && !block_exits(st) {
         report_error_at(st, pos, "E0202", "closure must produce a return value")
     }
+    move_flow_finish(st)
     let body: String = end_capture(st, previous)
     write_state_cell(st.inline_mode, mode)
     if type_contains_view(st, ret) {
@@ -1406,6 +1414,9 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     write_state_cell(st.return_ty, old_ret)
     write_state_cell(st.closure_return_ty, old_inferred)
     write_state_cell(st.current_fn_flags, old_flags)
+    write_state_cell(st.placed_refs, old_placed)
+    write_state_cell(st.placement_depths, old_depths)
+    write_state_cell(st.parameter_count, old_parameters)
     write_state_cell(st.move_flow, old_flow)
     write_state_cell(st.loop_depth, old_loop)
     write_state_cell(st.ambient_manager_depth, old_ambient)
@@ -3056,6 +3067,10 @@ fn parse_assignment(st: CompilerState, op: i64) {
     advance(st)
     let id: i64 = lookup_var(st, name)
     record_closure_capture(st, id)
+    if id >= 0 && read_state_cell(st.closure_base) != 0 && id < read_state_cell(st.closure_base) {
+        report_error_at(st, pos, "E0203", "cannot mutate `" ++ name ++
+            "` inside a closure: captured variables are read-only snapshots unless owned or shared through an explicit cell or handle")
+    }
     let whole_binding: bool = peek_kind(st) != 46 && peek_kind(st) != 91
     if !whole_binding || op != 61 {
         flow_binding_event(st, id, 1, pos)
