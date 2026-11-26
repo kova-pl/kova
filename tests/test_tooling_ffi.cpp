@@ -220,6 +220,9 @@ fn write(p: *i64) { unsafe { *p = 1 } }
     const auto imported = invoke({"check", c_consumer.string(), "--format=json"});
     require(imported.status == 1 && imported.out.find("E0224") != std::string::npos,
             "a metadata import must retain the extern C unsafe requirement");
+    const auto bundled = fixtures.write("bootstrap-ffi.keel",
+        "import std.cache\nimport std.math\nfn main() {}\n");
+    check({"check", bundled.string()});
 
     const auto unresolved = fixtures.write("unresolved.keel",
         "fn main() -> Unknown { return missing().field + 1 }\n");
