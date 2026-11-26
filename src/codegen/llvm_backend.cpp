@@ -976,6 +976,9 @@ private:
     }
 
     llvm::Value* emit_lvalue_ptr(const ir::IrExpr& e) {
+        if (const auto* unary = std::get_if<ir::IrUnary>(&e.kind); unary && unary->op == TokenKind::Star) {
+            return emit_expr(*unary->operand);
+        }
         if (auto* v = std::get_if<ir::IrVar>(&e.kind)) {
             if (auto* found = lookup_var(v->name)) return found->first;
         } else if (const auto* index = std::get_if<ir::IrSliceByte>(&e.kind)) {
@@ -2032,6 +2035,8 @@ private:
                     return pack_error_union(expr.type, e.member_index, inner);
                 } else if constexpr (std::is_same_v<T, ir::IrUnary>) {
                     llvm::Value* v = emit_expr(*e.operand);
+                    if (e.op == TokenKind::Star)
+                        return builder_.CreateAlignedLoad(llvm_type(expr.type), v, llvm::Align(1));
                     if (e.op == TokenKind::Minus) {
                         if (tp_.is_float_type(expr.type)) return builder_.CreateFNeg(v);
                         if (tp_.is_signed_int(expr.type)) {
@@ -4334,6 +4339,11 @@ private:
         } else if (op == "~" && !legacy_) {
             token = TokenKind::Tilde;
             if (!tp_.is_int_type(type)) line.fail("bitwise complement requires an integer operand");
+        } else if (op == "*" && !legacy_) {
+            const auto* pointer = tp_.raw_pointer(type);
+            if (!pointer || pointer->pointee == tp_.void_type()) line.fail("dereference requires a pointer to a sized value");
+            token = TokenKind::Star;
+            type = pointer->pointee;
         } else if (op == "-" || legacy_) {
             token = TokenKind::Minus;
             if (legacy_) type = tp_.i64_type();
@@ -4623,8 +4633,9 @@ private:
             const auto source = val->type;
             const bool integral = tp_.is_int_type(source) || tp_.is_char_type(source) || source == tp_.bool_type();
             const bool numeric_target = tp_.is_int_type(type) || tp_.is_float_type(type);
+            const bool pointer_cast = tp_.raw_pointer(type) && tp_.raw_pointer(source);
             if (type != source && !(numeric_target && (integral || tp_.is_float_type(source))) &&
-                !(tp_.is_char_type(type) && integral)) {
+                !(tp_.is_char_type(type) && integral) && !pointer_cast) {
                 line.fail("unsupported cast from " + tp_.to_string(source) + " to " + tp_.to_string(type));
             }
             return expr(type, ir::IrCast{std::move(val), type});
@@ -4756,6 +4767,10 @@ private:
 
     bool is_place(const ir::IrExpr& place) const {
         if (std::holds_alternative<ir::IrVar>(place.kind)) return true;
+        if (const auto* unary = std::get_if<ir::IrUnary>(&place.kind); unary && unary->op == TokenKind::Star) {
+            const auto* pointer = tp_.raw_pointer(unary->operand->type);
+            return pointer && pointer->is_mut;
+        }
         if (const auto* index = std::get_if<ir::IrSliceByte>(&place.kind)) {
             const auto* slice = tp_.slice(index->base->type);
             return slice && slice->is_mut;

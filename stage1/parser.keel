@@ -83,7 +83,11 @@ fn parse_primary(st: CompilerState) -> String {
     }
     if at_kw(st, "unsafe") {
         advance(st)
-        return materialize_generator_value(st, parse_block_expr(st))
+        let depth: i64 = read_state_cell(st.unsafe_depth)
+        write_state_cell(st.unsafe_depth, depth + 1)
+        let value: String = parse_block_expr(st)
+        write_state_cell(st.unsafe_depth, depth)
+        return materialize_generator_value(st, value)
     }
     if k == 124 || k == 16 {
         return parse_closure(st)
@@ -713,6 +717,18 @@ fn parse_cast(st: CompilerState, value: String) -> String {
     if source < 0 || target < 0 {
         return value
     }
+    if source != target && aggregate_kind(st, source) == 12 && has_decl_flag(function_effects(st, source), 8) {
+        report_error_at(st, pos, "E0224", "cannot remove the unsafe requirement from an extern C function value")
+        return value
+    }
+    if aggregate_kind(st, source) == 21 || aggregate_kind(st, target) == 21 {
+        if aggregate_kind(st, source) != 21 || aggregate_kind(st, target) != 21 {
+            report_error_at(st, pos, "E0202", "raw pointer casts require two raw pointer types")
+        } else if read_state_cell(st.unsafe_depth) == 0 {
+            report_error_at(st, pos, "E0223", "raw pointer cast requires an unsafe block")
+        }
+        return "(cast " ++ ty_to_kir(st, target) ++ " " ++ value ++ ")"
+    }
     if source != target && (can_widen_result(st, target, source) || (aggregate_kind(st, target) == 6 && can_widen_error(st, target, source))) {
         return "(with_expr " ++ ty_to_kir(st, target) ++ " none " ++ kir_block("", value) ++ ")"
     }
@@ -824,6 +840,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
         report_error_at(st, pos, "E0201", "undefined function `" ++ name ++ "`")
     } else {
         let flags: i64 = ivec_get(st.fn_flags, id)
+        validate_extern_call(st, pos, flags, name)
         check_decl_access(st, pos, ivec_get(st.fn_positions, id), flags, "function", "call")
         check_call_effects(st, pos, name, effect_mask(flags))
         warn_deprecated_call(st, pos, id, name)
@@ -878,7 +895,11 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
         set_last_ty(st, -1)
         return "(void)"
     }
-    check_call_effects(st, pos, "function value", function_effects(st, ty))
+    let effects: i64 = function_effects(st, ty)
+    if has_decl_flag(effects, 8) && read_state_cell(st.unsafe_depth) == 0 {
+        report_error_at(st, pos, "E0224", "calling an extern C function value requires an unsafe block")
+    }
+    check_call_effects(st, pos, "function value", effects)
     if !contains_number(st.function_dispatch_types, ty) {
         let _dispatch: i64 = ivec_push(st.function_dispatch_types, ty)
     }
@@ -1338,6 +1359,7 @@ fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, inst
         report_error_at(st, pos, "E0202", "incorrect number of type arguments for `" ++ name ++ "`")
     } else {
         let mut flags: i64 = ivec_get(st.fn_flags, id)
+        validate_extern_call(st, pos, flags, name)
         if through_bound {
             flags = trait_method_flags(st, bound, lookup_member(st, bound, name))
         } else {
@@ -1457,6 +1479,9 @@ fn emit_arguments(st: CompilerState, operands: i64) -> String {
 fn parse_unary(st: CompilerState) -> String {
     set_block_exit(st, false)
     let pos: i64 = cur_pos(st)
+    if consume_kind(st, 42) {
+        return raw_dereference(st, pos, parse_unary(st), false)
+    }
     if consume_kw(st, "move") {
         if read_state_cell(st.guard_depth) > 0 {
             report_error_at(st, pos, "E0845", "match guard cannot move a value")
@@ -1533,6 +1558,24 @@ fn parse_unary(st: CompilerState) -> String {
         return "(un " ++ op ++ " " ++ inner ++ ")"
     }
     return parse_postfix(st)
+}
+
+fn raw_dereference(st: CompilerState, pos: i64, operand: String, writing: bool) -> String {
+    let pointer: i64 = get_last_ty(st)
+    let element: i64 = type_component(st, pointer, 0)
+    if aggregate_kind(st, pointer) != 21 || element == 3 {
+        report_error_at(st, pos, "E0202", "dereference requires a raw pointer to a sized value")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    if read_state_cell(st.unsafe_depth) == 0 {
+        report_error_at(st, pos, "E0223", "raw pointer dereference requires an unsafe block")
+    }
+    if writing && !raw_pointer_mutable(st, pointer) {
+        report_error_at(st, pos, "E0203", "cannot write through a read-only raw pointer")
+    }
+    set_last_ty(st, element)
+    return "(un * " ++ operand ++ ")"
 }
 
 fn parse_new(st: CompilerState, pos: i64) -> String {
@@ -2147,10 +2190,12 @@ fn assignment_operator(kind: i64) -> i64 {
 }
 
 fn assignment_kind(st: CompilerState) -> i64 {
-    if peek_kind(st) != 1 {
+    let mut offset: i64 = 0
+    while peek_kind_at(st, offset) == 42 { offset += 1 }
+    if peek_kind_at(st, offset) != 1 {
         return 0
     }
-    let mut offset: i64 = 1
+    offset += 1
     while true {
         if peek_kind_at(st, offset) == 46 && peek_kind_at(st, offset + 1) == 1 {
             offset += 2
@@ -2171,6 +2216,35 @@ fn assignment_kind(st: CompilerState) -> i64 {
         return op
     }
     return 0
+}
+
+fn parse_raw_assignment(st: CompilerState, op: i64) {
+    let pos: i64 = cur_pos(st)
+    advance(st)
+    let place: String = raw_dereference(st, pos, parse_unary(st), true)
+    let ty: i64 = get_last_ty(st)
+    let operator: String = peek_text(st)
+    advance(st)
+    let rhs_pos: i64 = cur_pos(st)
+    let previous: i64 = begin_capture(st)
+    let rhs: String = parse_expected(st, ty)
+    let actual: i64 = get_last_ty(st)
+    flow_value_use(st, rhs_pos, rhs, actual, 8)
+    let prelude: String = end_capture(st, previous)
+    let mut value: String = rhs
+    if op == 61 {
+        value = coerce_value(st, rhs_pos, ty, rhs, "raw pointer assignment")
+    } else {
+        let _ty: i64 = binary_result_type(st, pos, assignment_operator(op), ty, actual)
+    }
+    if !str_eq(prelude, "") {
+        value = "(with_expr " ++ ty_to_kir(st, ty) ++ " (mem none) " ++ kir_block(prelude, value) ++ ")"
+    }
+    if op == 61 {
+        emit_stmt(st, "SET", "set", " " ++ place ++ " " ++ value)
+    } else {
+        emit_stmt(st, "UPDATE", "update", " " ++ operator ++ " " ++ place ++ " " ++ value)
+    }
 }
 
 fn parse_assignment(st: CompilerState, op: i64) {
@@ -2423,7 +2497,8 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
     }
     let op: i64 = assignment_kind(st)
     if op != 0 {
-        parse_assignment(st, op)
+        if peek_kind(st) == 42 { parse_raw_assignment(st, op) }
+        else { parse_assignment(st, op) }
         return ""
     }
     let expr_pos: i64 = cur_pos(st)
@@ -3295,6 +3370,27 @@ fn collect_signature(st: CompilerState, external: bool, owner: i64, flags: i64) 
     return true
 }
 
+fn extern_abi(st: CompilerState) -> i64 {
+    let pos: i64 = cur_pos(st)
+    let abi: String = peek_text(st)
+    if consume_kind(st, 3) {
+        if str_eq(abi, "c") { return 1 }
+        let file: String = svec_get(st.tok_files, pos)
+        let length: i64 = str_len(file)
+        if str_eq(abi, "keel") && length >= 6 && str_eq(str_slice(file, length - 6, length), ".bmeta") {
+            return 0
+        }
+    }
+    report_error_at(st, pos, "E0101", "expected the quoted C ABI after `extern`")
+    return -1
+}
+
+fn validate_extern_call(st: CompilerState, pos: i64, flags: i64, name: String) {
+    if is_extern_c(flags) && read_state_cell(st.unsafe_depth) == 0 {
+        report_error_at(st, pos, "E0224", "calling extern C function `" ++ name ++ "` requires an unsafe block")
+    }
+}
+
 fn starts_arrowless_return(st: CompilerState, close: i64, external: bool) -> bool {
     if peek_kind(st) == 40 {
         return !external || token_line(st, cur_pos(st)) == token_line(st, close)
@@ -4152,14 +4248,17 @@ fn collect_impl_members(st: CompilerState, owner: i64, implementation: i64) -> b
             continue
         }
         let external: bool = consume_kw(st, "extern")
+        let mut abi: i64 = 0
         if external {
-            if implementation != 0 || peek_kind(st) != 3 || !str_eq(peek_text(st), "c") {
+            if implementation != 0 {
                 report_error_at(st, cur_pos(st), "E0101", "expected a C ABI declaration in an inherent impl")
                 return false
             }
-            advance(st)
+            abi = extern_abi(st)
+            if abi < 0 { return false }
         }
-        let method_flags: i64 = comptime_function_prefix(st, flags)
+        let mut method_flags: i64 = comptime_function_prefix(st, flags)
+        if abi == 1 { method_flags = add_decl_flag(method_flags, 2048) }
         if !consume_kw(st, "fn") {
             report_error_at(st, cur_pos(st), "E0101", "expected a method declaration")
             return false
@@ -4390,14 +4489,13 @@ fn collect_declaration(st: CompilerState, tests: i64) -> bool {
         return collect_context_key(st, annotations)
     }
     let external: bool = consume_kw(st, "extern")
+    let mut abi: i64 = 0
     if external {
-        if peek_kind(st) != 3 || !str_eq(peek_text(st), "c") {
-            report_error_at(st, cur_pos(st), "E0101", "expected the quoted C ABI after `extern`")
-            return false
-        }
-        advance(st)
+        abi = extern_abi(st)
+        if abi < 0 { return false }
     }
-    let flags: i64 = comptime_function_prefix(st, annotations)
+    let mut flags: i64 = comptime_function_prefix(st, annotations)
+    if abi == 1 { flags = add_decl_flag(flags, 2048) }
     let generator: bool = consume_kw(st, "gen")
     if !consume_kw(st, "fn") {
         report_error_at(st, cur_pos(st), "E0101", "expected a top-level declaration")
@@ -4446,6 +4544,10 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
     let param_types: i64 = fn_param_types(st, id)
     let param_positions: i64 = ivec_get(declaration_signature, 1)
     let param_mut: i64 = ivec_get(declaration_signature, 2)
+    let external_c: bool = is_extern_c(ivec_get(st.fn_flags, id))
+    if external_c && !c_abi_type(st, ret_ty, true) {
+        report_error_at(st, ivec_get(declaration_signature, 5), "E0226", "extern C return type must use a C-ABI type")
+    }
     let signature: i64 = buf_new()
     if start < 0 {
         buf_push_str(signature, "EXT ")
@@ -4464,6 +4566,9 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
     while i < ivec_len(param_types) {
         buf_push_str(signature, " ")
         let param_ty: i64 = ivec_get(param_types, i)
+        if external_c && !c_abi_type(st, param_ty, false) {
+            report_error_at(st, ivec_get(param_positions, i), "E0226", "extern C parameter must use a C-ABI type")
+        }
         if start >= 0 {
             let pos: i64 = ivec_get(param_positions, i)
             let param: String = token_text(st, pos)

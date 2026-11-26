@@ -52,6 +52,7 @@ struct CompilerState {
     slice_subject_lengths: i64,
     pattern_unreachable_types: i64,
     guard_depth: StateCell,
+    unsafe_depth: StateCell,
     template_depth: StateCell,
 
     fn_names: i64,
@@ -183,6 +184,7 @@ fn st_new(running_tests: bool) -> CompilerState {
         slice_subject_lengths: svec_new(),
         pattern_unreachable_types: ivec_new(),
         guard_depth: new_state_cell(0),
+        unsafe_depth: new_state_cell(0),
         template_depth: new_state_cell(0),
         fn_names: svec_new(),
         fn_rets: ivec_new(),
@@ -654,7 +656,8 @@ fn require_type(st: CompilerState, pos: i64, expected: i64, actual: i64, site: S
     if expected < 0 || actual < 0 {
         return false
     }
-    if expected == actual || key_compatible(st, expected, actual) || function_compatible(st, expected, actual) {
+    if expected == actual || key_compatible(st, expected, actual) || function_compatible(st, expected, actual) ||
+        pointer_compatible(st, expected, actual) {
         return true
     }
     if same_function_shape(st, expected, actual) {
@@ -921,6 +924,14 @@ fn raw_pointer_mutable(st: CompilerState, ty: i64) -> bool {
     return aggregate_kind(st, ty) == 21 && type_component(st, ty, 1) != 0
 }
 
+fn pointer_compatible(st: CompilerState, expected: i64, actual: i64) -> bool {
+    return aggregate_kind(st, expected) == 21 && aggregate_kind(st, actual) == 21 &&
+        type_component(st, expected, 0) == type_component(st, actual, 0) &&
+        (!raw_pointer_mutable(st, expected) || raw_pointer_mutable(st, actual))
+}
+
+fn is_extern_c(flags: i64) -> bool { return has_decl_flag(flags, 2048) }
+
 fn raw_pointer_type(st: CompilerState, pos: i64, element: i64, mutable: bool) -> i64 {
     if element < 0 { return element }
     let parts: i64 = ivec_new()
@@ -969,8 +980,11 @@ fn function_type(st: CompilerState, pos: i64, params: i64, ret: i64, effects: i6
 }
 
 fn function_value_type(st: CompilerState, id: i64) -> i64 {
+    let flags: i64 = ivec_get(st.fn_flags, id)
+    let mut effects: i64 = effect_mask(flags)
+    if is_extern_c(flags) { effects += 8 }
     return function_type(st, ivec_get(st.fn_positions, id), fn_param_types(st, id),
-        fn_ret(st, id), effect_mask(ivec_get(st.fn_flags, id)))
+        fn_ret(st, id), effects)
 }
 
 fn same_function_shape(st: CompilerState, expected: i64, actual: i64) -> bool {
@@ -998,6 +1012,7 @@ fn function_effects(st: CompilerState, ty: i64) -> i64 {
 
 fn function_compatible(st: CompilerState, expected: i64, actual: i64) -> bool {
     return same_function_shape(st, expected, actual) &&
+        (!has_decl_flag(function_effects(st, actual), 8) || has_decl_flag(function_effects(st, expected), 8)) &&
         effect_superset(function_effects(st, actual), function_effects(st, expected))
 }
 
@@ -1197,7 +1212,8 @@ fn error_member_index(st: CompilerState, union_ty: i64, member: i64) -> i64 {
 
 fn assignable(st: CompilerState, expected: i64, actual: i64) -> bool {
     return expected == actual || key_compatible(st, expected, actual) ||
-        function_compatible(st, expected, actual) || error_member_index(st, expected, actual) >= 0
+        function_compatible(st, expected, actual) || pointer_compatible(st, expected, actual) ||
+        error_member_index(st, expected, actual) >= 0
 }
 
 fn can_widen_error(st: CompilerState, expected: i64, actual: i64) -> bool {
@@ -1226,6 +1242,10 @@ fn can_widen_result(st: CompilerState, expected: i64, actual: i64) -> bool {
 
 fn coerce_value(st: CompilerState, pos: i64, expected: i64, value: String, site: String) -> String {
     let actual: i64 = get_last_ty(st)
+    if expected != actual && pointer_compatible(st, expected, actual) {
+        set_last_ty(st, expected)
+        return "(cast " ++ ty_to_kir(st, expected) ++ " " ++ value ++ ")"
+    }
     if aggregate_kind(st, actual) == 17 && expected != actual && type_contains_view(st, actual) {
         report_error_at(st, pos, "E0712", "a closure capturing an `@view` cannot escape its local scope")
         return value

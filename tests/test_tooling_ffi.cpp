@@ -157,6 +157,53 @@ pub fn twice(value: i64) -> i64 { return value * 2 }
     const auto graph = check({"check", source.string(), "--emit-mgr-graph=json"});
     (void)keel::sema::JsonReader(graph).read();
 
+    const auto native = fixtures.write("native-pointer.keel", R"(
+extern "c" fn strchr(s: String, byte: i32) -> *u8
+extern "c" fn malloc(size: usize) -> *mut i64
+extern "c" fn free(ptr: *mut void)
+fn main() -> i64 {
+    unsafe {
+        let byte = strchr("foo", 102)
+        let memory = malloc(8)
+        *memory = 40
+        *memory += 2
+        let value = *memory
+        free(memory as *mut void)
+        let missing = Some(strchr("foo", 122))
+        let tagged = match missing { .Some(_) => true, .None => false }
+        let expected: u8 = 102
+        if *byte == expected && value == 42 && tagged { 0 } else { 1 }
+    }
+}
+)");
+    check({"run", native.string(), "-O0"});
+    check({"run", native.string(), "-O3"});
+    const auto unsafe_calls = fixtures.write("unsafe-calls.keel", R"(
+extern "c" fn external()
+extern "c" fn invalid(slice: []u8)
+fn direct() { external() }
+fn indirect() { let call = external; call() }
+fn load(p: *i64) -> i64 { *p }
+fn write(p: *i64) { unsafe { *p = 1 } }
+)");
+    const auto unsafe_result = invoke({"check", unsafe_calls.string(), "--format=json"});
+    require(unsafe_result.status == 1, "Stage-1 must reject unsafe C operations");
+    for (const auto code : {"E0223", "E0224", "E0226", "E0203", "function value requires"}) {
+        require(unsafe_result.out.find(code) != std::string::npos,
+                "Stage-1 FFI diagnostics are missing " + std::string(code) + ": " + unsafe_result.out);
+    }
+    const auto c_module = fixtures.write("native_module.keel",
+        "package native_module\npub extern \"c\" fn imported_native(p: *mut void)\n");
+    const auto metadata = check({"check", c_module.string(), "--emit-bmeta"});
+    require(metadata.find("\"extern_abi\":\"c\"") != std::string::npos, "metadata must retain the C calling contract");
+    fs::remove(c_module);
+    fixtures.write("native_module.bmeta", metadata);
+    const auto c_consumer = fixtures.write("native_consumer.keel",
+        "import native_module\nfn call(p: *mut void) { imported_native(p) }\n");
+    const auto imported = invoke({"check", c_consumer.string(), "--format=json"});
+    require(imported.status == 1 && imported.out.find("E0224") != std::string::npos,
+            "a metadata import must retain the extern C unsafe requirement");
+
     const auto unresolved = fixtures.write("unresolved.keel",
         "fn main() -> Unknown { return missing().field + 1 }\n");
     require(check({"check", unresolved.string(), "--syntax-only", "--dump-ast"}).find("(fn main") != std::string::npos &&
