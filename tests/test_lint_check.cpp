@@ -140,6 +140,41 @@ std::set<std::string> warning_rules(std::string_view json) {
     return rules;
 }
 
+const keel::sema::Json* find_warning(const keel::sema::Json& document,
+                                     std::string_view rule) {
+    for (const auto& warning : document.at("warnings").items()) {
+        if (warning.at("rule").text() == rule) return &warning;
+    }
+    return nullptr;
+}
+
+std::string warning_field(std::string_view json,
+                          std::string_view rule,
+                          std::string_view field) {
+    const auto document = JsonReader(json).read();
+    const auto* warning = find_warning(document, rule);
+    require(warning != nullptr, "missing warning rule " + std::string(rule));
+    return warning->at(field).text();
+}
+
+constexpr std::string_view kAckMain = R"(package ackdemo.main
+
+pub fn build_batch(items: i64) -> String {
+    let mut text = ""
+    let mut i = 0
+    while i < items {
+        text = text ++ "x"
+        i = i + 1
+    }
+    return text
+}
+)";
+
+void write_ack_project(const FixtureDirectory& fixture) {
+    fixture.write("keel.mod", ".{name: \"ackdemo\"}\n");
+    fixture.write("src/main.keel", kAckMain);
+}
+
 constexpr std::string_view kLintMain = R"(package lintdemo.main
 
 import std.math
@@ -275,6 +310,303 @@ void test_lint_fix(const std::string& compiler) {
     require(rules.contains("unreachable_code") && rules.contains("shadowed_binding") &&
                 rules.contains("deprecated"),
             "non-fixable warnings must remain after --fix");
+}
+
+void test_finding_ids_and_inline_allow(const std::string& compiler) {
+    FixtureDirectory fixture;
+    write_ack_project(fixture);
+    const auto main = fixture.path / "src/main.keel";
+
+    const auto initial = run_lint(compiler, {main.string(), "--format=json"});
+    require(initial.code == 0, "tail-latency lint must be a non-fatal warning: " + initial.err);
+    const auto initial_document = JsonReader(initial.out).read();
+    const auto* tail = find_warning(initial_document, "W_TAIL_ALLOC_IN_LOOP");
+    require(tail != nullptr, "expected W_TAIL_ALLOC_IN_LOOP: " + initial.out);
+    const auto finding_id = tail->at("finding_id").text();
+    require(finding_id.size() == 12, "finding ids must be 12 hex characters");
+    require(tail->at("symbol").text() == "build_batch", "finding must be anchored to its function");
+    require(tail->at("category").text() == "tail_latency", "tail finding category is wrong");
+    require(tail->at("ack_status").text() == "unacked", "new tail finding must be unacked");
+    require(tail->at("ack_command").text().find(finding_id) != std::string::npos,
+            "ack_command must contain the stable finding id");
+    require(tail->at("ai_hint").text().find("with (mem: arena)") != std::string::npos,
+            "tail finding must carry the arena hint");
+
+    fixture.write("src/main.keel",
+        "package ackdemo.main\n"
+        "\n"
+        "// inserted comment that must not invalidate a confirmation\n"
+        "\n"
+        "pub fn build_batch(items: i64) -> String {\n"
+        "    let mut text = \"\"\n"
+        "    let mut i = 0\n"
+        "    while i < items {\n"
+        "        text = text ++ \"x\"\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return text\n"
+        "}\n");
+    const auto shifted = run_lint(compiler, {main.string(), "--format=json"});
+    require(shifted.code == 0, "shifted lint must still run: " + shifted.err);
+    const auto shifted_document = JsonReader(shifted.out).read();
+    const auto* shifted_tail = find_warning(shifted_document, "W_TAIL_ALLOC_IN_LOOP");
+    require(shifted_tail != nullptr, "shifted source must still report the tail finding");
+    require(shifted_tail->at("finding_id").text() == finding_id,
+            "finding id must survive inserting blank/comment lines above the function");
+    require(shifted_tail->at("line").number<int>().value_or(0) >
+                tail->at("line").number<int>().value_or(0),
+            "the shifted finding must report its new line number");
+
+    fixture.write("src/main.keel",
+        "package ackdemo.main\n"
+        "\n"
+        "@allow(W_TAIL_ALLOC_IN_LOOP, reason: \"cold path bounded to eight items\")\n"
+        "pub fn build_batch(items: i64) -> String {\n"
+        "    let mut text = \"\"\n"
+        "    let mut i = 0\n"
+        "    while i < items {\n"
+        "        text = text ++ \"x\"\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return text\n"
+        "}\n");
+    const auto allowed = run_lint(compiler, {main.string(), "--format=json"});
+    require(allowed.code == 0, "reasoned @allow must suppress the warning cleanly: " + allowed.err);
+    const auto allowed_document = JsonReader(allowed.out).read();
+    require(allowed_document.at("warning_count").number<int>().value_or(-1) == 0,
+            "reasoned @allow must leave no visible warnings: " + allowed.out);
+    require(allowed_document.at("acked_count").number<int>().value_or(0) == 1,
+            "reasoned @allow must count as an inline acknowledgement");
+    require(!warning_rules(allowed.out).contains("W_TAIL_ALLOC_IN_LOOP"),
+            "reasoned @allow must keep the tail warning out of the default warning list");
+    const auto allowed_denied = run_lint(compiler, {main.string(), "--deny-warnings"});
+    require(allowed_denied.code == 0, "inline-acked warnings must not fail --deny-warnings");
+
+    fixture.write("src/main.keel",
+        "package ackdemo.main\n"
+        "\n"
+        "@allow(W_TAIL_ALLOC_IN_LOOP)\n"
+        "pub fn build_batch(items: i64) -> String {\n"
+        "    let mut text = \"\"\n"
+        "    let mut i = 0\n"
+        "    while i < items {\n"
+        "        text = text ++ \"x\"\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return text\n"
+        "}\n");
+    const auto bare = run_lint(compiler, {main.string(), "--format=json"});
+    require(bare.code == 0, "bare @allow must remain a warning, not a hard error: " + bare.err);
+    const auto bare_rules = warning_rules(bare.out);
+    require(bare_rules.contains("W_ALLOW_MISSING_REASON"),
+            "bare @allow must emit W_ALLOW_MISSING_REASON: " + bare.out);
+    require(bare_rules.contains("W_TAIL_ALLOC_IN_LOOP"),
+            "bare @allow must not suppress the underlying warning: " + bare.out);
+    const auto bare_denied = run_lint(compiler, {main.string(), "--deny-warnings"});
+    require(bare_denied.code == 1, "bare @allow findings must still fail --deny-warnings");
+}
+
+void test_baseline_ack_workflow(const std::string& compiler) {
+    FixtureDirectory fixture;
+    write_ack_project(fixture);
+    const auto main = fixture.path / "src/main.keel";
+    const auto baseline_path = fixture.path / "keel.baseline.json";
+
+    const auto initial = run_lint(compiler, {main.string(), "--format=json"});
+    const auto id = warning_field(initial.out, "W_TAIL_ALLOC_IN_LOOP", "finding_id");
+    require(!id.empty(), "initial tail finding must have an id");
+
+    const auto acked = run_lint(compiler, {main.string(), "--ack", id,
+                                           "--reason", "reviewed safe", "--format=json"});
+    require(acked.code == 0, "keelc lint --ack must succeed: " + acked.err);
+    const auto acked_document = JsonReader(acked.out).read();
+    require(acked_document.at("acked_count").number<int>().value_or(0) == 1,
+            "ack must report one acknowledged finding: " + acked.out);
+    require(acked_document.at("warning_count").number<int>().value_or(-1) == 0,
+            "acked findings must leave the default warning list: " + acked.out);
+    require(fs::is_regular_file(baseline_path), "ack must create keel.baseline.json");
+    const auto baseline_text = read_file(baseline_path);
+    const auto ledger = JsonReader(baseline_text).read();
+    require(ledger.at("schema_version").number<int>().value_or(0) == 1,
+            "baseline schema_version must be 1");
+    const auto& entries = ledger.at("entries").items();
+    require(entries.size() == 1, "baseline must contain exactly one entry");
+    require(entries.front().at("id").text() == id, "baseline entry must keep the finding id");
+    require(entries.front().at("rule").text() == "W_TAIL_ALLOC_IN_LOOP",
+            "baseline entry must record the rule");
+    require(entries.front().at("file").text() == "src/main.keel",
+            "baseline entry must record the project-relative file");
+    require(entries.front().at("symbol").text() == "build_batch",
+            "baseline entry must record the enclosing symbol");
+    require(entries.front().at("status").text() == "confirmed_ok",
+            "baseline entry status must be confirmed_ok");
+    require(entries.front().at("reason").text() == "reviewed safe",
+            "baseline entry must keep the confirmation reason");
+    require(entries.front().at("confirmed_at").text().size() == 10,
+            "baseline entry must record a YYYY-MM-DD date");
+
+    const auto denied = run_lint(compiler, {main.string(), "--deny-warnings", "--format=json"});
+    require(denied.code == 0, "baseline-acked findings must not fail --deny-warnings: " + denied.err);
+    const auto denied_document = JsonReader(denied.out).read();
+    require(denied_document.at("warning_count").number<int>().value_or(-1) == 0,
+            "deny-warnings must not display acked findings by default");
+    require(denied_document.at("acked_count").number<int>().value_or(0) == 1,
+            "deny-warnings must still count the baseline acknowledgement");
+
+    const auto shown = run_lint(compiler, {main.string(), "--show-acked", "--format=json"});
+    require(shown.code == 0, "--show-acked must succeed: " + shown.err);
+    const auto shown_document = JsonReader(shown.out).read();
+    const auto* shown_warning = find_warning(shown_document, "W_TAIL_ALLOC_IN_LOOP");
+    require(shown_warning != nullptr, "--show-acked must include acked warnings");
+    require(shown_warning->at("ack_status").text() == "acked_baseline",
+            "--show-acked must report acked_baseline");
+    require(shown_warning->at("ack_reason").text() == "reviewed safe",
+            "--show-acked must report the baseline reason");
+
+    fixture.write("src/main.keel",
+        "package ackdemo.main\n"
+        "\n"
+        "pub fn build_batch(items: i64) -> String {\n"
+        "    let mut text = \"\"\n"
+        "    let mut i = 0\n"
+        "    while i < items {\n"
+        "        text = text ++ \"x\"\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return text\n"
+        "}\n"
+        "\n"
+        "pub fn second_batch(items: i64) -> String {\n"
+        "    let mut text = \"\"\n"
+        "    let mut i = 0\n"
+        "    while i < items {\n"
+        "        text = text ++ \"y\"\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return text\n"
+        "}\n");
+    const auto regressed = run_lint(compiler, {main.string(), "--deny-warnings", "--format=json"});
+    require(regressed.code == 1, "a new unacked warning must fail --deny-warnings");
+    const auto regressed_document = JsonReader(regressed.out).read();
+    require(regressed_document.at("acked_count").number<int>().value_or(0) == 1,
+            "adding a new warning must not disturb the existing baseline entry");
+    require(regressed_document.at("warning_count").number<int>().value_or(0) == 1,
+            "only the new unacked warning should be visible");
+    const auto* new_tail = find_warning(regressed_document, "W_TAIL_ALLOC_IN_LOOP");
+    require(new_tail != nullptr && new_tail->at("finding_id").text() != id,
+            "the new warning must have its own finding id");
+}
+
+void test_baseline_stale_prune(const std::string& compiler) {
+    FixtureDirectory fixture;
+    write_ack_project(fixture);
+    const auto main = fixture.path / "src/main.keel";
+    const auto baseline_path = fixture.path / "keel.baseline.json";
+
+    const auto initial = run_lint(compiler, {main.string(), "--format=json"});
+    const auto id = warning_field(initial.out, "W_TAIL_ALLOC_IN_LOOP", "finding_id");
+    require(run_lint(compiler, {main.string(), "--ack", id, "--reason", "reviewed safe"}).code == 0,
+            "initial acknowledgement must succeed");
+
+    fixture.write("src/main.keel",
+        "package ackdemo.main\n"
+        "\n"
+        "pub fn build_batch(items: i64) -> i64 {\n"
+        "    return items\n"
+        "}\n");
+    const auto stale = run_lint(compiler, {main.string(), "--show-acked", "--format=json"});
+    require(stale.code == 0, "stale baseline detection must be non-fatal: " + stale.err);
+    const auto stale_document = JsonReader(stale.out).read();
+    require(stale_document.at("stale_baseline_count").number<int>().value_or(0) == 1,
+            "removing the underlying code must make the baseline entry stale");
+    require(warning_rules(stale.out).contains("W_STALE_BASELINE_ENTRY"),
+            "stale baseline entries must be reported with W_STALE_BASELINE_ENTRY");
+
+    const auto pruned = run_lint(compiler, {main.string(), "--update-baseline", "--format=json"});
+    require(pruned.code == 0, "--update-baseline must prune cleanly: " + pruned.err);
+    const auto pruned_document = JsonReader(pruned.out).read();
+    require(pruned_document.at("stale_baseline_count").number<int>().value_or(-1) == 0,
+            "pruning must clear the stale baseline count");
+    const auto baseline_text = read_file(baseline_path);
+    const auto ledger = JsonReader(baseline_text).read();
+    require(ledger.at("entries").items().empty(), "pruned baseline must contain no stale entries");
+}
+
+void test_ai_hints_and_hard_error_immunity(const std::string& compiler) {
+    FixtureDirectory fixture;
+    fixture.write("keel.mod", ".{name: \"aidemo\"}\n");
+    const auto leaf = fixture.write("src/leaf.keel",
+        "package aidemo.leaf\n"
+        "\n"
+        "pub fn add(left: i64, right: i64) -> i64 {\n"
+        "    return left + right\n"
+        "}\n");
+    const auto hinted = run_lint(compiler, {leaf.string(), "--ai-hints", "--format=json"});
+    require(hinted.code == 0, "--ai-hints must keep hints non-fatal: " + hinted.err);
+    const auto hinted_document = JsonReader(hinted.out).read();
+    const auto* pure = find_warning(hinted_document, "W_MISSING_PURE_CANDIDATE");
+    const auto* no_alloc = find_warning(hinted_document, "W_MISSING_NO_ALLOC_CANDIDATE");
+    require(pure != nullptr, "--ai-hints must report W_MISSING_PURE_CANDIDATE");
+    require(no_alloc != nullptr, "--ai-hints must report W_MISSING_NO_ALLOC_CANDIDATE");
+    for (const auto* warning : {pure, no_alloc}) {
+        require(warning->at("category").text() == "ai_optimization",
+                "AI candidate category must be ai_optimization");
+        require(!warning->at("ai_hint").text().empty(),
+                "AI candidate must carry a rich ai_hint");
+        require(!warning->at("suggested_annotation").text().empty(),
+                "AI candidate must carry a suggested_annotation");
+        require(warning->at("ack_command").text().find(warning->at("finding_id").text()) !=
+                    std::string::npos,
+                "AI candidate ack_command must contain its finding id");
+    }
+    require(pure->at("suggested_annotation").text() == "@pure",
+            "pure candidate must suggest @pure");
+    require(no_alloc->at("suggested_annotation").text() == "@no_alloc",
+            "no_alloc candidate must suggest @no_alloc");
+    require(warning_rules(hinted.out).contains("W_MISSING_PURE_CANDIDATE"),
+            "AI hints must be visible when requested");
+
+    const auto silent = run_lint(compiler, {leaf.string(), "--format=json"});
+    require(!warning_rules(silent.out).contains("W_MISSING_PURE_CANDIDATE") &&
+                !warning_rules(silent.out).contains("W_MISSING_NO_ALLOC_CANDIDATE"),
+            "optimization candidates must stay silent without --ai-hints");
+
+    const auto broken = fixture.write("src/broken.keel",
+        "package aidemo.broken\n"
+        "\n"
+        "@allow(W_TAIL_ALLOC_IN_LOOP, reason: \"attempt to hide a hard error\")\n"
+        "pub fn broken() -> i64 {\n"
+        "    let value: i64 = \"not an integer\"\n"
+        "    return value\n"
+        "}\n");
+    const auto errors = run_lint(compiler, {broken.string(), "--format=json"});
+    require(errors.code == 1, "hard errors must fail even when wrapped in @allow");
+    const auto error_document = JsonReader(errors.out).read();
+    require(error_document.at("error_count").number<int>().value_or(0) >= 1,
+            "hard errors must remain in the error list");
+    require(errors.out.find("\"E0202\"") != std::string::npos,
+            "@allow must never suppress a hard E* diagnostic");
+
+    fixture.write("keel.baseline.json",
+        "{\n"
+        "  \"schema_version\": 1,\n"
+        "  \"entries\": [\n"
+        "    {\n"
+        "      \"id\": \"000000000001\",\n"
+        "      \"rule\": \"E0202\",\n"
+        "      \"file\": \"src/broken.keel\",\n"
+        "      \"symbol\": \"broken\",\n"
+        "      \"status\": \"confirmed_ok\",\n"
+        "      \"reason\": \"attempt to hide a hard error\",\n"
+        "      \"confirmed_at\": \"2026-11-26\"\n"
+        "    }\n"
+        "  ]\n"
+        "}\n");
+    const auto baseline_errors = run_lint(compiler, {broken.string(), "--format=json"});
+    require(baseline_errors.code == 1,
+            "a baseline entry must never suppress a hard error");
+    require(baseline_errors.out.find("\"E0202\"") != std::string::npos,
+            "hard E* diagnostics must survive baseline matching");
 }
 
 void test_check_recursive_targets(const std::string& compiler) {
@@ -446,6 +778,10 @@ int main(int argc, char** argv) {
     try {
         test_lint_detection_and_exit_codes(compiler);
         test_lint_fix(compiler);
+        test_finding_ids_and_inline_allow(compiler);
+        test_baseline_ack_workflow(compiler);
+        test_baseline_stale_prune(compiler);
+        test_ai_hints_and_hard_error_immunity(compiler);
         test_check_recursive_targets(compiler);
         test_check_all_targets(compiler);
         test_check_raw_modes(compiler);
