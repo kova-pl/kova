@@ -370,6 +370,20 @@ inline std::string resolve_reported_path(const std::string& entry, std::string_v
     return canonical_string(fs::path(entry).parent_path() / value);
 }
 
+inline void remap_snapshot_paths(Stage1Snapshot& snapshot,
+                                 const std::string& from,
+                                 const std::string& to) {
+    const auto source = canonical_string(from);
+    const auto target = canonical_string(to);
+    const auto remap = [&](std::string& file) {
+        if (file.empty()) return;
+        if (canonical_string(file) == source) file = target;
+    };
+    for (auto& file : snapshot.files) remap(file.path);
+    for (auto& diagnostic : snapshot.diagnostics) remap(diagnostic.file);
+    for (auto& lint : snapshot.lints) remap(lint.file);
+}
+
 inline bool is_keel_compiler(const std::string& executable) {
     if (executable.empty()) return false;
     const auto output = run_process(executable, {"--version"});
@@ -403,12 +417,15 @@ inline bool known_lint_rule(std::string_view rule) {
     return lint_codes().contains(std::string(rule));
 }
 
-inline std::optional<Stage1Snapshot> snapshot_from_stage0(const std::string& entry) {
+inline std::optional<Stage1Snapshot> snapshot_from_stage0(
+    const std::string& entry,
+    const ModuleLoader::Overlay* overlay = nullptr) {
     try {
         SemanticQueryOptions options;
         options.local_lints = true;
         static SemanticQuerySession session;
-        const auto publication = session.analyze(canonical_string(entry), options);
+        const auto publication = session.analyze(canonical_string(entry), options,
+                                                 std::stop_token{}, overlay);
         if (!publication.value) return std::nullopt;
         const auto& analysis = *publication.value;
         Stage1Snapshot snapshot;
@@ -1200,24 +1217,37 @@ inline std::optional<Stage1Snapshot> analyze_snapshot_for_lint(
     const auto original = read_text_file(path);
     if (source == original) return analyze_snapshot_for(entry, compiler);
 
+    ModuleLoader::Overlay overlay;
+    overlay.emplace(path, source);
     if (has_stage1_analyzer()) {
-        ModuleLoader::Overlay overlay;
-        overlay.emplace(path, source);
         if (auto snapshot = analyze_with_stage1(path, &overlay, true)) return snapshot;
     }
 
-    if (!original.empty() && atomic_write_file(path, source)) {
-        struct Restore {
-            std::string path;
-            std::string content;
-            ~Restore() { atomic_write_file(path, content); }
-        } restore{path, original};
-        if (!compiler.empty()) {
-            if (auto snapshot = snapshot_from_compiler(compiler, path)) return snapshot;
+    if (!compiler.empty()) {
+        std::error_code error;
+        const auto directory = fs::temp_directory_path(error);
+        if (!error) {
+            const auto candidate = directory /
+                ("keel-lint-" + std::to_string(next_temp_id()) + "-" +
+                 std::to_string(static_cast<unsigned long long>(
+                     std::chrono::steady_clock::now().time_since_epoch().count())) +
+                 ".keel");
+            if (atomic_write_file(candidate, source)) {
+                struct Cleanup {
+                    fs::path path;
+                    ~Cleanup() {
+                        std::error_code error;
+                        fs::remove(path, error);
+                    }
+                } cleanup{candidate};
+                if (auto snapshot = snapshot_from_compiler(compiler, candidate.generic_string())) {
+                    remap_snapshot_paths(*snapshot, candidate.generic_string(), path);
+                    return snapshot;
+                }
+            }
         }
-        return snapshot_from_stage0(path);
     }
-    return analyze_snapshot_for(entry, compiler);
+    return snapshot_from_stage0(path, &overlay);
 }
 
 inline bool source_uses_memory_manager(const SourceFileModel& model,
@@ -1622,6 +1652,7 @@ struct LintRunReport {
     std::vector<LintTargetReport> targets;
     std::vector<std::pair<std::string, Stage1Diagnostic>> errors;
     std::vector<LintWarning> warnings;
+    std::set<std::string> analyzed_files;
     std::size_t acked_count = 0;
     std::size_t stale_baseline_count = 0;
     std::string baseline_path;
@@ -1639,6 +1670,15 @@ inline std::string source_relative_path(const std::string& file,
         }
     }
     return display_path(file);
+}
+
+inline bool path_within_project(const std::string& file, const std::string& project_root) {
+    if (project_root.empty()) return false;
+    const auto root = canonical_string(project_root);
+    const auto path = canonical_string(file);
+    if (path == root) return true;
+    return path.size() > root.size() && path.compare(0, root.size(), root) == 0 &&
+        (path[root.size()] == '/' || path[root.size()] == '\\');
 }
 
 inline LintFindingInfo make_finding_info(const SourceFileModel& model,
@@ -1669,20 +1709,22 @@ inline LintRunReport lint_targets(const std::vector<std::string>& targets,
     std::set<std::string> error_keys;
     std::set<std::string> warning_keys;
     std::map<std::string, SourceFileModel> models;
-    for (const auto& target : targets) {
-        const auto canonical_target = canonical_string(target);
-        if (models.contains(canonical_target)) continue;
-        models.emplace(canonical_target,
-                       load_source_model(canonical_target,
-                                         source_relative_path(canonical_target,
-                                                              project_root)));
-    }
+    const auto model_for = [&](const std::string& path) -> const SourceFileModel* {
+        const auto canonical = canonical_string(path);
+        auto found = models.find(canonical);
+        if (found == models.end()) {
+            found = models.emplace(canonical,
+                                   load_source_model(canonical,
+                                                     source_relative_path(canonical,
+                                                                          project_root))).first;
+        }
+        return &found->second;
+    };
     for (const auto& target : targets) {
         LintTargetReport target_report;
         target_report.target = target;
         const auto canonical_target = canonical_string(target);
-        const auto model_found = models.find(canonical_target);
-        const SourceFileModel* model = model_found == models.end() ? nullptr : &model_found->second;
+        const SourceFileModel* model = model_for(canonical_target);
         const auto snapshot = model
             ? analyze_snapshot_for_lint(target, compiler,
                                         blank_allow_annotations(model->content))
@@ -1700,6 +1742,16 @@ inline LintRunReport lint_targets(const std::vector<std::string>& targets,
             target_report.diagnostics.push_back(diagnostic);
         } else {
             target_report.analyzed = true;
+            report.analyzed_files.insert(
+                source_relative_path(canonical_target, project_root));
+            for (const auto& file : snapshot->files) {
+                if (file.path.empty()) continue;
+                const auto resolved = resolve_reported_path(target, file.path);
+                if (resolved == canonical_target || path_within_project(resolved, project_root)) {
+                    report.analyzed_files.insert(
+                        source_relative_path(resolved, project_root));
+                }
+            }
             for (auto diagnostic : snapshot->diagnostics) {
                 if (diagnostic.severity != "error") continue;
                 diagnostic.file = resolve_reported_path(target, diagnostic.file);
@@ -1707,7 +1759,8 @@ inline LintRunReport lint_targets(const std::vector<std::string>& targets,
             }
             for (auto lint : snapshot->lints) {
                 auto resolved = resolve_reported_path(target, lint.file);
-                if (resolved != canonical_target) continue;
+                if (resolved != canonical_target &&
+                    !path_within_project(resolved, project_root)) continue;
                 lint.file = std::move(resolved);
                 target_report.lints.push_back(std::move(lint));
             }
@@ -1719,7 +1772,8 @@ inline LintRunReport lint_targets(const std::vector<std::string>& targets,
                 lint.severity = "warning";
                 lint.message = diagnostic.message;
                 lint.file = resolve_reported_path(target, diagnostic.file);
-                if (lint.file != canonical_target) continue;
+                if (lint.file != canonical_target &&
+                    !path_within_project(lint.file, project_root)) continue;
                 lint.offset = diagnostic.offset;
                 lint.length = diagnostic.length;
                 lint.line = diagnostic.line;
@@ -1746,8 +1800,8 @@ inline LintRunReport lint_targets(const std::vector<std::string>& targets,
                 std::to_string(lint.length) + ":" + lint.rule + ":" + lint.message;
             if (!warning_keys.insert(key).second) continue;
             LintFindingInfo info;
-            if (model) {
-                info = make_finding_info(*model, lint);
+            if (const auto* lint_model = model_for(lint.file)) {
+                info = make_finding_info(*lint_model, lint);
             } else {
                 info.finding_id = baseline_finding_id(
                     source_relative_path(lint.file, project_root), lint.rule, {},
@@ -1838,6 +1892,7 @@ inline void apply_baseline_statuses(LintRunReport& report,
 
 inline void append_stale_baseline(LintRunReport& report,
                                   const BaselineLedger& ledger,
+                                  const std::set<std::string>& analyzed_files,
                                   bool emit_warnings) {
     report.warnings.erase(
         std::remove_if(report.warnings.begin(), report.warnings.end(),
@@ -1851,6 +1906,7 @@ inline void append_stale_baseline(LintRunReport& report,
 
     report.stale_baseline_count = 0;
     for (const auto& entry : ledger.entries) {
+        if (!analyzed_files.contains(entry.file)) continue;
         if (current_ids.contains(entry.id)) continue;
         ++report.stale_baseline_count;
         if (!emit_warnings) continue;
@@ -2092,7 +2148,7 @@ inline int run_lint_cli(int argc, char** argv) {
         for (const auto& warning : report.warnings) {
             if (!warning.info.stale) valid_ids[warning.info.finding_id] = true;
         }
-        ledger.prune(valid_ids);
+        ledger.prune(valid_ids, report.analyzed_files);
         if (reason_set) {
             for (const auto& warning : report.warnings) {
                 if (warning.info.stale || warning.info.ack_status != "unacked") continue;
@@ -2112,7 +2168,8 @@ inline int run_lint_cli(int argc, char** argv) {
     if (wrote_baseline) {
         detail::apply_baseline_statuses(report, ledger);
     }
-    detail::append_stale_baseline(report, ledger, show_acked || ai_hints);
+    detail::append_stale_baseline(report, ledger, report.analyzed_files,
+                                  show_acked || ai_hints);
 
     const auto visible = detail::visible_warnings(report, show_acked, ai_hints);
     const auto unacked = detail::unacked_warning_count(report);

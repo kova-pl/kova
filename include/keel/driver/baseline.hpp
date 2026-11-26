@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -191,10 +192,12 @@ struct BaselineLedger {
         entries.push_back(std::move(entry));
     }
 
-    void prune(const std::map<std::string, bool>& valid_ids) {
+    void prune(const std::map<std::string, bool>& valid_ids,
+               const std::set<std::string>& analyzed_files) {
         entries.erase(std::remove_if(entries.begin(), entries.end(),
                                      [&](const BaselineEntry& entry) {
-                                         return !valid_ids.contains(entry.id);
+                                         return analyzed_files.contains(entry.file) &&
+                                             !valid_ids.contains(entry.id);
                                      }),
                       entries.end());
     }
