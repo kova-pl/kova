@@ -32,7 +32,70 @@ fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, secon
     let _id: i64 = reg_fn(st, name, ret, param_types, -1, 0)
 }
 
-fn compile_program_to_kir(st: CompilerState, starts: i64) -> String {
+fn timing_mark(timings: i64, index: i64) {
+    let now: i64 = unsafe { keel_monotonic_now_ns() }
+    let previous: i64 = ivec_get(timings, 0)
+    ivec_set(timings, index, (now - previous) / 1000)
+    ivec_set(timings, 0, now)
+}
+
+fn timings_new() -> i64 {
+    let timings: i64 = ivec_new()
+    let mut i: i64 = 0
+    while i < 12 {
+        let _value: i64 = ivec_push(timings, 0)
+        i += 1
+    }
+    let now: i64 = unsafe { keel_monotonic_now_ns() }
+    ivec_set(timings, 0, now)
+    ivec_set(timings, 11, now)
+    return timings
+}
+
+fn capture_backend_timings(timings: i64) {
+    if timings == 0 { return }
+    ivec_set(timings, 6, unsafe { keel_backend_last_timing_us(0) })
+    ivec_set(timings, 7, unsafe { keel_backend_last_timing_us(1) })
+    ivec_set(timings, 8, unsafe { keel_backend_last_timing_us(2) })
+    ivec_set(timings, 9, unsafe { keel_backend_last_timing_us(3) })
+}
+
+fn timing_value(timings: i64, index: i64) -> String {
+    return i64_text(ivec_get(timings, index))
+}
+
+fn print_timing_row(name: String, value: String) {
+    unsafe { keel_eprintln("  " ++ name ++ "  " ++ value) }
+}
+
+fn print_timings(timings: i64, json: bool) {
+    if json {
+        println("{\"project_resolve_us\":" ++ timing_value(timings, 1) ++
+            ",\"load_lex_us\":" ++ timing_value(timings, 2) ++
+            ",\"parse_collect_us\":" ++ timing_value(timings, 3) ++
+            ",\"comptime_us\":" ++ timing_value(timings, 4) ++
+            ",\"sema_emit_kir_us\":" ++ timing_value(timings, 5) ++
+            ",\"kir_deserialize_us\":" ++ timing_value(timings, 6) ++
+            ",\"llvm_lower_us\":" ++ timing_value(timings, 7) ++
+            ",\"llvm_codegen_us\":" ++ timing_value(timings, 8) ++
+            ",\"lld_link_us\":" ++ timing_value(timings, 9) ++
+            ",\"total_us\":" ++ timing_value(timings, 10) ++ "}")
+        return
+    }
+    unsafe { keel_eprintln("keelc timings (microseconds)") }
+    print_timing_row("project_resolve ", timing_value(timings, 1))
+    print_timing_row("load_lex        ", timing_value(timings, 2))
+    print_timing_row("parse_collect   ", timing_value(timings, 3))
+    print_timing_row("comptime        ", timing_value(timings, 4))
+    print_timing_row("sema_emit_kir   ", timing_value(timings, 5))
+    print_timing_row("kir_deserialize ", timing_value(timings, 6))
+    print_timing_row("llvm_lower      ", timing_value(timings, 7))
+    print_timing_row("llvm_codegen    ", timing_value(timings, 8))
+    print_timing_row("lld_link        ", timing_value(timings, 9))
+    print_timing_row("total           ", timing_value(timings, 10))
+}
+
+fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64) -> String {
     register_builtin(st, "println", 3, 1, -1)
     register_builtin(st, "print_str", 3, 1, -1)
     register_builtin(st, "print_i64", 3, 0, -1)
@@ -77,7 +140,9 @@ fn compile_program_to_kir(st: CompilerState, starts: i64) -> String {
     if error_count(st) != 0 {
         return ""
     }
+    if timings != 0 { timing_mark(timings, 3) }
     fold_comptime_constants(st)
+    if timings != 0 { timing_mark(timings, 4) }
     validate_schema_fields(st)
     validate_schema_applications(st)
     generate_recipes(st)
@@ -151,6 +216,7 @@ fn compile_program_to_kir(st: CompilerState, starts: i64) -> String {
     emit_select_runtime(st)
     emit_statements(st, program)
     if error_count(st) != 0 { return "" }
+    if timings != 0 { timing_mark(timings, 5) }
     return buf_as_str(read_state_cell(st.kir_buf))
 }
 
@@ -172,6 +238,8 @@ struct CliOptions {
     emit_llvm: bool,
     emit_sema_json: bool,
     json_diagnostics: bool,
+    timings: bool,
+    verify_llvm: bool,
     syntax_only: bool,
     dump_ast: bool,
     dump_ir: bool,
@@ -184,10 +252,10 @@ struct CliOptions {
 
 fn print_usage() {
     println("Usage: keelc <command> [options]")
-    println("  check [file|project] [--syntax-only] [--format=json] [--emit-sema-json] [--emit-bmeta] [--emit-llvm] [--emit-mgr-graph=<mermaid|dot|json>]")
-    println("  build [file|project] [-o <out>] [--emit-kir=<path>] [--keep-obj=<path>] [--self-link]")
-    println("  run   [file|project] [-- <args...>]")
-    println("  test  [file|project] [--doc]")
+    println("  check [file|project] [--syntax-only] [--format=json] [--emit-sema-json] [--emit-bmeta] [--emit-llvm] [--emit-mgr-graph=<mermaid|dot|json>] [--timings] [--verify-llvm]")
+    println("  build [file|project] [-o <out>] [--emit-kir=<path>] [--keep-obj=<path>] [--self-link] [--timings] [--verify-llvm]")
+    println("  run   [file|project] [-- <args...>] [--timings] [--verify-llvm]")
+    println("  test  [file|project] [--doc] [--timings] [--verify-llvm]")
     println("  fmt   [file|dir] [--check] [--stdin]")
     println("  doc   [file|dir] [--html] [-o <path|dir>] [--json]")
     println("  lint  [file|dir|./...] [--fix] [--format=json]")
@@ -195,6 +263,7 @@ fn print_usage() {
     println("  lsp, inspect, init, fetch, bindgen")
     println("  emit-header <file> -o <header>")
     println("Optimization: -O0 (default), -O2, -O3, or --release.")
+    println("Telemetry: --timings (or --time-report); add --format=json for JSON.")
 }
 
 fn any_arg_equals(value: String) -> bool {
@@ -282,7 +351,8 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
         input: "", output: "", kir_path: "", object_path: "", header_path: "",
         graph: "", target: "", definitions: buf_new(), libraries: buf_new(),
         opt_level: -1, args_start: argc, emit_bmeta: false, emit_llvm: false,
-        emit_sema_json: false, json_diagnostics: false, syntax_only: false, dump_ast: false,
+        emit_sema_json: false, json_diagnostics: false, timings: false, verify_llvm: false,
+        syntax_only: false, dump_ast: false,
         dump_ir: false, self_link: false, system_libs: false, eject: false,
         help: false, valid: true,
     }
@@ -332,6 +402,10 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
             opts.emit_sema_json = true
         } else if str_eq(arg, "--format=json") || str_eq(arg, "--json") {
             opts.json_diagnostics = true
+        } else if str_eq(arg, "--timings") || str_eq(arg, "--time-report") {
+            opts.timings = true
+        } else if str_eq(arg, "--verify-llvm") {
+            opts.verify_llvm = true
         } else if str_eq(arg, "--syntax-only") {
             opts.syntax_only = true
         } else if str_eq(arg, "--dump-ast") {
@@ -371,19 +445,20 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
     return opts
 }
 
-fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions) -> String {
+fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions, timings: i64) -> String {
     let st: CompilerState = st_new(testing)
     let starts: i64 = ivec_new()
     if opts.json_diagnostics || opts.emit_sema_json { write_state_cell(st.structured_output, 1) }
     if opts.dump_ast { write_state_cell(st.syntax_dump, 1) }
     let mut kir: String = ""
     if load_program(st, in_path, starts, project) {
+        if timings != 0 { timing_mark(timings, 2) }
         if opts.syntax_only || opts.dump_ast {
             parse_program_syntax(st, starts, opts.dump_ast)
         }
         if error_count(st) == 0 {
             if opts.syntax_only { kir = "syntax checked" }
-            else { kir = compile_program_to_kir(st, starts) }
+            else { kir = compile_program_to_kir(st, starts, timings) }
         }
     }
     if opts.emit_sema_json {
@@ -396,9 +471,32 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions)
     return kir
 }
 
-fn compile_target(command: String, opts: CliOptions, project: i64, input: String) -> i64 {
+fn backend_build(kir: String, output: String, keep_obj: String, opt_level: i64, self_link: i64,
+                 libraries: String, verify_llvm: i64, retain_debug_obj: i64) -> i64 {
+    let rc: i64 = unsafe {
+        keel_backend_link_kir_ex(kir, output, keep_obj, opt_level, self_link, libraries,
+            verify_llvm, retain_debug_obj)
+    }
+    if rc != 0 {
+        cli_error("backend compile failed")
+    }
+    return rc
+}
+
+fn debug_object_path(project: i64, output: String) -> String {
+    let root: String = unsafe { keel_host_project_root(project) }
+    if str_eq(root, "") {
+        return output ++ ".o"
+    }
+    let object: String = path_join(path_join(path_join(root, ".keel-cache"), "obj"),
+        path_stem(output) ++ ".o")
+    let _created: i64 = unsafe { keel_host_create_output_directory(object) }
+    return object
+}
+
+fn compile_target(command: String, opts: CliOptions, project: i64, input: String, timings: i64) -> i64 {
     let testing: bool = str_eq(command, "test")
-    let kir: String = compile_input(input, project, testing, opts)
+    let kir: String = compile_input(input, project, testing, opts, timings)
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
 
@@ -425,9 +523,34 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
                 return 1
             }
         }
-        return build_program(kir, output, opts.object_path, opts.opt_level, flag(opts.self_link), libraries)
+        let mut object_path: String = opts.object_path
+        let mut retain: i64 = 0
+        if !str_eq(object_path, "") {
+            retain = 1
+        } else if opts.opt_level == 0 {
+            object_path = debug_object_path(project, output)
+            retain = 1
+        }
+        let rc: i64 = backend_build(kir, output, object_path, opts.opt_level, flag(opts.self_link),
+            libraries, flag(opts.verify_llvm), retain)
+        if timings != 0 { capture_backend_timings(timings) }
+        return rc
     }
-    return run_program(kir, opts.args_start, opts.opt_level, libraries, unsafe { keel_host_project_cwd(project) })
+    let directory: String = scratch_directory()
+    if str_eq(directory, "") { return 1 }
+    let executable: String = directory ++ "/program" ++ unsafe { keel_host_executable_suffix() }
+    let mut retain: i64 = 0
+    if !str_eq(opts.object_path, "") { retain = 1 }
+    let mut rc: i64 = backend_build(kir, executable, opts.object_path, opts.opt_level, 0, libraries,
+        flag(opts.verify_llvm), retain)
+    if timings != 0 { capture_backend_timings(timings) }
+    if rc == 0 {
+        let cwd: String = unsafe { keel_host_project_cwd(project) }
+        rc = unsafe { keel_host_run(executable, opts.args_start, cwd) }
+    }
+    let _binary: i64 = unsafe { keel_remove_file(executable) }
+    let _directory: i64 = unsafe { keel_remove_dir(directory) }
+    return rc
 }
 
 fn stage1_analyze_snapshot(entry_path: String, overlay_handle: i64, include_lints: i64) -> String {
@@ -439,7 +562,7 @@ fn stage1_analyze_snapshot(entry_path: String, overlay_handle: i64, include_lint
     let starts: i64 = ivec_new()
     if load_program(st, entry_path, starts, 0) {
         if error_count(st) == 0 {
-            let _kir: String = compile_program_to_kir(st, starts)
+            let _kir: String = compile_program_to_kir(st, starts, 0)
         }
     }
     return semantic_snapshot(st)
@@ -459,6 +582,8 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
         print_usage()
         if !str_eq(command, "build") { return 0 }
     }
+    let mut timings: i64 = 0
+    if opts.timings { timings = timings_new() }
     let project: i64 = unsafe {
         keel_host_resolve_project(opts.input, command, opts.target, flag(opts.system_libs), flag(opts.eject), flag(opts.help), buf_as_str(opts.definitions))
     }
@@ -479,15 +604,21 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
         }
         return 1
     }
+    if timings != 0 { timing_mark(timings, 1) }
     let count: i64 = unsafe { keel_host_project_input_count(project) }
     let mut result: i64 = 0
     let mut i: i64 = 0
     while i < count {
-        let status: i64 = compile_target(command, opts, project, unsafe { keel_host_project_input(project, i) })
+        let status: i64 = compile_target(command, opts, project, unsafe { keel_host_project_input(project, i) }, timings)
         if status != 0 { result = status }
         i += 1
     }
     unsafe { keel_host_close_project(project) }
+    if timings != 0 {
+        let now: i64 = unsafe { keel_monotonic_now_ns() }
+        ivec_set(timings, 10, (now - ivec_get(timings, 11)) / 1000)
+        print_timings(timings, opts.json_diagnostics)
+    }
     return result
 }
 
