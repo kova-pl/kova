@@ -197,8 +197,9 @@ static bool tls_prepare_socket(tls_socket_t socket) {
 
 /* A custom BIO keeps Winsock SOCKET width and suppresses SIGPIPE on POSIX. */
 static int tls_bio_read(BIO* bio, char* data, int length) {
-    const tls_stream_t* stream = tls.BIO_get_data(bio);
     tls.BIO_clear_flags(bio, BIO_RETRY_MASK);
+    if (!data || length <= 0) return 0;
+    const tls_stream_t* stream = tls.BIO_get_data(bio);
     for (;;) {
         int count = (int)recv((tls_socket_t)stream->fd, data, length, 0);
         if (count >= 0) return count;
@@ -210,8 +211,9 @@ static int tls_bio_read(BIO* bio, char* data, int length) {
 }
 
 static int tls_bio_write(BIO* bio, const char* data, int length) {
-    const tls_stream_t* stream = tls.BIO_get_data(bio);
     tls.BIO_clear_flags(bio, BIO_RETRY_MASK);
+    if (!data || length <= 0) return 0;
+    const tls_stream_t* stream = tls.BIO_get_data(bio);
 #ifdef MSG_NOSIGNAL
     const int flags = MSG_NOSIGNAL;
 #else
@@ -389,15 +391,13 @@ static bool tls_windows_roots(SSL_CTX* ctx) {
 #endif
 
 static bool tls_trust(SSL_CTX* ctx, const char* ca_file) {
+    if (ca_file && ca_file[0]) return tls.SSL_CTX_load_verify_locations(ctx, ca_file, NULL) == 1;
     bool loaded = tls.SSL_CTX_set_default_verify_paths(ctx) == 1;
 #if defined(__APPLE__)
     if (tls.SSL_CTX_load_verify_locations(ctx, "/etc/ssl/cert.pem", NULL) == 1) loaded = true;
 #elif defined(_WIN32)
     if (tls_windows_roots(ctx)) loaded = true;
 #endif
-    if (ca_file && ca_file[0]) {
-        loaded = tls.SSL_CTX_load_verify_locations(ctx, ca_file, NULL) == 1;
-    }
     return loaded;
 }
 

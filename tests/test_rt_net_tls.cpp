@@ -138,25 +138,25 @@ void test_dns() {
     require(*keel_net_resolve_host("localhost", 65536) == '\0', "invalid port rejected");
 }
 
-void set_tls_disable(const std::optional<std::string>& value) {
+void set_test_env(const char* name, const std::optional<std::string>& value) {
 #if defined(_WIN32)
-    require(_putenv_s("KEEL_TLS_DISABLE", value ? value->c_str() : "") == 0, "set TLS backend override");
+    const int status = _putenv_s(name, value ? value->c_str() : "");
 #else
-    const int status = value ? setenv("KEEL_TLS_DISABLE", value->c_str(), 1) : unsetenv("KEEL_TLS_DISABLE");
-    require(status == 0, "set TLS backend override");
+    const int status = value ? setenv(name, value->c_str(), 1) : unsetenv(name);
 #endif
+    require(status == 0, "set TLS test environment");
 }
 
 void test_disabled() {
     const char* previous = std::getenv("KEEL_TLS_DISABLE");
     const std::optional<std::string> saved = previous ? std::optional<std::string>(previous) : std::nullopt;
-    set_tls_disable(std::string("1"));
+    set_test_env("KEEL_TLS_DISABLE", std::string("1"));
     require(keel_tls_backend_status() == KEEL_TLS_BACKEND_UNAVAILABLE, "TLS disabled status");
     require(keel_tls_connect_fd(-1, "localhost", nullptr, 0) == KEEL_TLS_BACKEND_UNAVAILABLE,
             "disabled TLS client reports typed status");
     require(keel_tls_accept_fd(-1, "", "", 0) == KEEL_TLS_BACKEND_UNAVAILABLE,
             "disabled TLS server reports typed status");
-    set_tls_disable(saved);
+    set_test_env("KEEL_TLS_DISABLE", saved);
 }
 
 struct Scratch {
@@ -225,6 +225,7 @@ std::string openssl_cli(const fs::path& log) {
 
 struct Certificates {
     std::string ca;
+    std::string other_ca;
     std::string leaf;
     std::string key;
 };
@@ -233,6 +234,8 @@ Certificates create_certificates(const fs::path& directory, const fs::path& log,
     const auto conf = (directory / "openssl.conf").string();
     const auto ca = (directory / "ca.pem").string();
     const auto ca_key = (directory / "ca-key.pem").string();
+    const auto other_ca = (directory / "other-ca.pem").string();
+    const auto other_ca_key = (directory / "other-ca-key.pem").string();
     const auto leaf = (directory / "localhost.pem").string();
     const auto key = (directory / "localhost-key.pem").string();
     const auto csr = (directory / "localhost.csr").string();
@@ -245,16 +248,20 @@ Certificates create_certificates(const fs::path& directory, const fs::path& log,
               "subjectAltName=DNS:localhost,IP:127.0.0.1\n";
     script.close();
     require(script.good(), "write OpenSSL config");
-    require(openssl_call(openssl, log, {"req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                                       "-sha256", "-config", conf, "-extensions", "ca", "-subj", "/CN=Keel Test CA",
-                                       "-keyout", ca_key, "-out", ca}), "generate test CA");
+    const auto make_ca = [&](const std::string& cert, const std::string& private_key, const char* subject) {
+        require(openssl_call(openssl, log, {"req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                                           "-sha256", "-config", conf, "-extensions", "ca", "-subj", subject,
+                                           "-keyout", private_key, "-out", cert}), "generate test CA");
+    };
+    make_ca(ca, ca_key, "/CN=Keel Test CA");
+    make_ca(other_ca, other_ca_key, "/CN=Keel Other CA");
     require(openssl_call(openssl, log, {"req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256",
                                        "-config", conf, "-subj", "/CN=localhost", "-keyout", key, "-out", csr}),
             "create leaf CSR");
     require(openssl_call(openssl, log, {"x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key,
                                        "-set_serial", "2", "-days", "1", "-sha256", "-extfile", conf,
                                        "-extensions", "server", "-out", leaf}), "sign leaf certificate");
-    return {ca, leaf, key};
+    return {ca, other_ca, leaf, key};
 }
 
 void write_tls(int64_t stream, std::string_view bytes, uint64_t until) {
@@ -304,6 +311,12 @@ void test_tls_case(const Certificates& certs, const char* host, const char* ca_f
     const auto result = keel_tls_connect_fd(client.fd, host, ca_file, until);
     if (trusted) {
         TlsConnection stream(result, client);
+        require(keel_tls_read(stream.handle, nullptr, 0, until) == 0 &&
+                    keel_tls_write(stream.handle, nullptr, 0, until) == 0,
+                "empty TLS transfers do not consume data");
+        require(keel_tls_read(stream.handle, nullptr, 1, until) == KEEL_TLS_IO_FAILED &&
+                    keel_tls_write(stream.handle, nullptr, 1, until) == KEEL_TLS_IO_FAILED,
+                "nonempty TLS transfers require a buffer");
         write_tls(stream.handle, transfer, until);
         require(read_tls(stream.handle, transfer.size(), until) == transfer, "client binary TLS echo");
         char byte = 0;
@@ -350,6 +363,13 @@ void test_tls() {
     test_tls_case(certs, "127.0.0.1", certs.ca.c_str(), true);
     test_tls_case(certs, "localhost", nullptr, false);
     test_tls_case(certs, "wrong.localhost", certs.ca.c_str(), false);
+    // Trust the issuing CA by default, then supply a different CA explicitly.
+    const char* previous = std::getenv("SSL_CERT_FILE");
+    const std::optional<std::string> saved = previous ? std::optional<std::string>(previous) : std::nullopt;
+    set_test_env("SSL_CERT_FILE", certs.ca);
+    test_tls_case(certs, "localhost", nullptr, true);
+    test_tls_case(certs, "localhost", certs.other_ca.c_str(), false);
+    set_test_env("SSL_CERT_FILE", saved);
     test_tls_timeout(certs);
 }
 
