@@ -1718,6 +1718,46 @@ private:
         return builder_.CreateICmpEQ(lhs, rhs);
     }
 
+    // `&&` and `||` must not evaluate the right operand when the left operand
+    // already decides the result. Both sides are i1 booleans, so the merge
+    // block carries the short-circuit constant on the path that skipped rhs.
+    llvm::Value* emit_logical_binary(const ir::IrBinary& bin) {
+        const bool is_and = bin.op == TokenKind::AmpAmp;
+        auto* lhs = emit_expr(*bin.lhs);
+        // The lhs may itself contain short-circuiting or other control flow, so
+        // only after it finishes do we know the block the conditional branch
+        // and the short-circuit PHI edge leave from.
+        if (!lhs || builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        auto* lhs_bb = builder_.GetInsertBlock();
+
+        auto* rhs_bb = llvm::BasicBlock::Create(ctx_, is_and ? "logic.and.rhs" : "logic.or.rhs",
+                                                cur_llvm_fn_);
+        auto* merge_bb = llvm::BasicBlock::Create(ctx_, is_and ? "logic.and.end" : "logic.or.end",
+                                                  cur_llvm_fn_);
+        auto* short_circuit = llvm::ConstantInt::get(i1_ty(), is_and ? 0 : 1);
+        if (is_and) {
+            builder_.CreateCondBr(lhs, rhs_bb, merge_bb);
+        } else {
+            builder_.CreateCondBr(lhs, merge_bb, rhs_bb);
+        }
+
+        builder_.SetInsertPoint(rhs_bb);
+        auto* rhs = emit_expr(*bin.rhs);
+        auto* rhs_end_bb = builder_.GetInsertBlock();
+        // A rhs that always diverges (trap, return, ...) contributes no value
+        // and no edge to the merge block; the merge is then only reachable via
+        // the short-circuit edge from lhs_bb.
+        const bool rhs_diverges = rhs_end_bb->hasTerminator();
+        if (!rhs_diverges) builder_.CreateBr(merge_bb);
+
+        builder_.SetInsertPoint(merge_bb);
+        if (rhs_diverges || !rhs || !rhs->getType()->isIntegerTy(1)) return short_circuit;
+        auto* phi = builder_.CreatePHI(i1_ty(), 2, is_and ? "logic.and" : "logic.or");
+        phi->addIncoming(short_circuit, lhs_bb);
+        phi->addIncoming(rhs, rhs_end_bb);
+        return phi;
+    }
+
     llvm::Value* emit_binary_op(TokenKind op, llvm::Value* l, llvm::Value* r, sema::SemTypeId ty) {
         const bool is_fp = tp_.is_float_type(ty);
         const bool signed_int = tp_.is_signed_int(ty);
@@ -1789,8 +1829,6 @@ private:
             case TokenKind::Ge:
                 return is_fp ? builder_.CreateFCmpOGE(l, r)
                              : builder_.CreateICmp(signed_int ? llvm::CmpInst::ICMP_SGE : llvm::CmpInst::ICMP_UGE, l, r);
-            case TokenKind::AmpAmp:    return builder_.CreateAnd(l, r);
-            case TokenKind::PipePipe:  return builder_.CreateOr(l, r);
             default:                   return l;
         }
     }
@@ -2729,6 +2767,9 @@ private:
                     if (e.op == TokenKind::Bang || e.op == TokenKind::Tilde) return builder_.CreateNot(v);
                     return v;
                 } else if constexpr (std::is_same_v<T, ir::IrBinary>) {
+                    if (e.op == TokenKind::AmpAmp || e.op == TokenKind::PipePipe) {
+                        return emit_logical_binary(e);
+                    }
                     llvm::Value* l = emit_expr(*e.lhs);
                     llvm::Value* r = emit_expr(*e.rhs);
                     return emit_binary_op(e.op, l, r, e.lhs->type);
