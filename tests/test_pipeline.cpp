@@ -1849,6 +1849,78 @@ fn main() -> i64 {
     }
 }
 
+void test_llvm_selected_aggregate_call() {
+    const keel::SourceFile source("aggregate_call.keel", R"(
+extern "c" fn getchar() -> i32
+struct Shifts {
+    counts: [6]i64,
+    extra: [6]i64,
+    mixes: [6]i64,
+    salt: i64,
+}
+@cold fn apply(table: Shifts, choose: bool, seed: i64) -> i64 {
+    let a = seed << table.counts[0]
+    let b = a ^ table.salt
+    if choose { return b << table.counts[1] }
+    return b << table.counts[2]
+}
+fn shifts(flag: bool) -> Shifts {
+    if flag {
+        return Shifts { counts: [1, 1, 3, 2, 3, 4], extra: [1, 2, 3, 4, 5, 6], mixes: [2, 3, 4, 5, 6, 7], salt: 0 }
+    }
+    return Shifts { counts: [2, 7, 64, 1, 2, 1], extra: [7, 6, 5, 4, 3, 2], mixes: [7, 2, 7, 4, 7, 6], salt: 1 }
+}
+@inline(never) fn run_loop(seed: i64, limit: i64) -> i64 {
+    let mut acc = seed
+    let yes = shifts(true)
+    let no = shifts(false)
+    for i in 0..limit {
+        let flag = (i & 1) == 0
+        let table = if flag { yes } else { no }
+        acc = apply(table, flag, acc)
+    }
+    return acc
+}
+fn main() -> i64 {
+    let mode = unsafe { getchar() } as i64
+    assert_eq(run_loop(2, mode - 47), 8)
+    return 0
+}
+)");
+    keel::DiagEngine diag;
+    keel::AstContext ast;
+    const auto tokens = keel::Lexer(source, diag).tokenize();
+    const auto file = keel::Parser(source, tokens, ast, diag).parse_file();
+    const auto sema = keel::sema::Checker(ast, diag).check(file);
+    if (diag.has_errors()) diag.emit_human(source, std::cerr);
+    check(!diag.has_errors(), "selected aggregate fixture type checks");
+    if (diag.has_errors()) return;
+    const auto module = keel::ir::Lowerer(ast, sema).lower(file);
+    const TestSources outputs("aggregate_call");
+    const auto safe = outputs.put("safe", "0");
+    const auto unsafe = outputs.put("unsafe", "1");
+    for (int level : {0, 3}) {
+        std::string llvm_ir;
+        const auto exe = emit_and_link_optimization_fixture(module, outputs, level, llvm_ir);
+        if (exe.empty()) continue;
+        if (level == 3) {
+            const auto generic = llvm_function_body(llvm_ir, "keel_fn_apply");
+            const auto caller = llvm_function_body(llvm_ir, "keel_fn_run_loop");
+            check(generic.find("%struct.Shifts") != std::string_view::npos &&
+                  generic.find("@keel_trap") != std::string_view::npos &&
+                  caller.find("@keel_fn_apply.") != std::string_view::npos &&
+                  caller.find("%struct.Shifts") == std::string_view::npos,
+                  "the hot call uses scalar arguments and the generic ABI retains checks");
+        }
+        int status = -1;
+        (void)run_and_capture("\"" + exe + "\" < \"" + safe + "\"", status);
+        check(status == 0, "the selected aggregate produces the expected result");
+        const auto output = run_and_capture("\"" + exe + "\" < \"" + unsafe + "\" 2>&1", status);
+        check(status != 0 && output.find("shift count out of bounds") != std::string::npos,
+              "a reachable bad field in the selected aggregate still traps");
+    }
+}
+
 void test_llvm_context_loop_hoisting() {
     const TestSources outputs("context_loops");
     const auto path = outputs.put("context_loops.keel", R"(
@@ -3995,6 +4067,7 @@ int main() {
     test_llvm_optimization_levels();
     test_llvm_constant_arrays();
     test_llvm_integer_range_proofs();
+    test_llvm_selected_aggregate_call();
     test_llvm_context_loop_hoisting();
     test_target_abi_descriptor();
     test_kir_backend_c_abi();

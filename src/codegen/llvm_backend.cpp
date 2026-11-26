@@ -40,8 +40,10 @@
 #include <llvm/TargetParser/Host.h>
 #include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
+#include <llvm/Transforms/IPO/DeadArgumentElimination.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/LoopSimplify.h>
 #include <lld/Common/Driver.h>
@@ -2661,6 +2663,83 @@ private:
     }
 };
 
+// Preserve the correlation between a by-value aggregate and a selector that
+// is already passed to the same call. Specialize just the local call edge;
+// the externally callable definition continues to accept arbitrary fields.
+class SelectedAggregateCallPass : public llvm::OptionalPassInfoMixin<SelectedAggregateCallPass> {
+public:
+    llvm::PreservedAnalyses run(llvm::Module& module, llvm::ModuleAnalysisManager& am) {
+        auto& fam = am.getResult<llvm::FunctionAnalysisManagerModuleProxy>(module).getManager();
+        llvm::SmallVector<Specialization, 8> work;
+        llvm::SmallPtrSet<llvm::Function*, 8> scheduled;
+        for (auto& caller : module) {
+            if (caller.isDeclaration() || caller.hasOptSize()) continue;
+            const auto& loops = fam.getResult<llvm::LoopAnalysis>(caller);
+            for (auto& block : caller) {
+                if (!loops.getLoopFor(&block)) continue;
+                for (auto& inst : block) {
+                    auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
+                    if (!call || call->isMustTailCall() || call->isNoInline() ||
+                        call->hasOperandBundles()) continue;
+                    auto* callee = call->getCalledFunction();
+                    if (!callee || callee == &caller || scheduled.contains(callee) ||
+                        !callee->hasExactDefinition() || callee->isInterposable() || callee->hasOptSize() ||
+                        callee->isVarArg() || callee->getInstructionCount() > 256) continue;
+                    if (auto candidate = selected_argument(*call)) {
+                        work.push_back(*candidate);
+                        scheduled.insert(callee);
+                    }
+                }
+            }
+        }
+        for (const auto& [call, aggregate, selector, choice] : work) {
+            llvm::ValueToValueMapTy values;
+            auto* clone = llvm::CloneFunction(call->getCalledFunction(), values);
+            clone->setLinkage(llvm::GlobalValue::InternalLinkage);
+            clone->setVisibility(llvm::GlobalValue::DefaultVisibility);
+            clone->setComdat(nullptr);
+            clone->setDSOLocal(true);
+            auto& entry = clone->getEntryBlock();
+            llvm::IRBuilder<> builder(&entry, entry.getFirstInsertionPt());
+            auto* selected = builder.CreateSelect(clone->getArg(selector), choice->getTrueValue(),
+                                                   choice->getFalseValue(), "selected.aggregate");
+            clone->getArg(aggregate)->replaceAllUsesWith(selected);
+            // A defined condition is unchanged. Freeze picks one allowed
+            // value even if LLVM can see undef/poison in an incoming edge.
+            // Both operands of the specialized call use that same choice.
+            builder.SetInsertPoint(call);
+            auto* condition = builder.CreateFreeze(choice->getCondition(), "aggregate.selector");
+            call->setArgOperand(selector, condition);
+            call->setArgOperand(aggregate, builder.CreateSelect(condition, choice->getTrueValue(),
+                                                               choice->getFalseValue()));
+            call->setCalledFunction(clone);
+        }
+        return work.empty() ? llvm::PreservedAnalyses::all() : llvm::PreservedAnalyses::none();
+    }
+
+private:
+    struct Specialization {
+        llvm::CallInst* call;
+        unsigned aggregate;
+        unsigned selector;
+        llvm::SelectInst* choice;
+    };
+
+    static std::optional<Specialization> selected_argument(llvm::CallInst& call) {
+        for (unsigned index = 0; index < call.arg_size(); ++index) {
+            auto* choice = llvm::dyn_cast<llvm::SelectInst>(call.getArgOperand(index));
+            if (!choice || !choice->getType()->isAggregateType() ||
+                !llvm::isa<llvm::Constant>(choice->getTrueValue()) ||
+                !llvm::isa<llvm::Constant>(choice->getFalseValue())) continue;
+            for (unsigned selector = 0; selector < call.arg_size(); ++selector) {
+                if (call.getArgOperand(selector) == choice->getCondition())
+                    return Specialization{&call, index, selector, choice};
+            }
+        }
+        return std::nullopt;
+    }
+};
+
 // Work on the SSA shared by native and KIR lowering. Meet independent facts
 // at the use, and join PHI inputs at their own program points. A cyclic input
 // without an independently established bound contributes the full range.
@@ -3030,6 +3109,12 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
         fpm.addPass(ProveIntegerChecksPass());
         fpm.addPass(llvm::InstCombinePass());
         fpm.addPass(llvm::SimplifyCFGPass());
+    });
+    pb.registerOptimizerEarlyEPCallback([](llvm::ModulePassManager& mpm,
+                                           llvm::OptimizationLevel opt, llvm::ThinOrFullLTOPhase) {
+        if (opt != llvm::OptimizationLevel::O3) return;
+        mpm.addPass(SelectedAggregateCallPass());
+        mpm.addPass(llvm::DeadArgumentEliminationPass());
     });
     pb.registerVectorizerStartEPCallback([](llvm::FunctionPassManager& fpm, llvm::OptimizationLevel opt) {
         if (opt != llvm::OptimizationLevel::O3) return;
