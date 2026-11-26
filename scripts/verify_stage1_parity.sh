@@ -457,6 +457,8 @@ verify_runtime() {
 }
 
 verify_stdlib_batteries() {
+    verify check "$root_dir/std/bytes/bytes.keel" 0
+    verify check "$root_dir/std/tls/tls.keel" 0
     local demo fixture
     for demo in std_ergonomics_demo std_core_backend_demo std_services_demo \
         std_data_demo std_net_demo; do
@@ -465,6 +467,7 @@ verify_stdlib_batteries() {
     done
     verify run "$root_dir/tests/fixtures/std_resilience_demo.keel" 0
     verify run "$root_dir/tests/fixtures/std_sql_real_demo.keel" 0
+    verify run "$root_dir/tests/fixtures/std_eco_demo.keel" 0
 }
 
 verify_core() {
