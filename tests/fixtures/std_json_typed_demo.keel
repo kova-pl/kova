@@ -1,0 +1,312 @@
+import std.json
+import std.mem
+
+struct Detail {
+    label: String,
+    enabled: bool,
+}
+
+struct Record {
+    id: i64,
+    detail: Detail,
+    alternate: Option[Detail],
+}
+
+impl JsonEncode for Detail {
+    pub fn to_json(self) -> String {
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_str("label", self.label)
+        b.field_bool("enabled", self.enabled)
+        b.end_object()
+        return b.finish()
+    }
+}
+
+fn read_detail(cursor: JsonCursor) -> Result[Detail, JsonDecodeErr] {
+    try cursor.expect_object_start()
+    let mut label: Option[String] = None
+    let mut enabled: Option[bool] = None
+    while true {
+        let key = (try cursor.next_object_field()) orelse { break }
+        if key == "label" {
+            label = Some(try cursor.read_string())
+        } else if key == "enabled" {
+            enabled = Some(try cursor.read_bool())
+        } else {
+            try cursor.skip_value()
+        }
+    }
+    return Ok(Detail {
+        label: label orelse { return Err(JsonDecodeErr.MissingField) },
+        enabled: enabled orelse { return Err(JsonDecodeErr.MissingField) },
+    })
+}
+
+impl JsonDecode for Detail {
+    pub fn from_json(text: String) -> Result[Detail, JsonDecodeErr] {
+        return decode[Detail](text, read_detail)
+    }
+}
+
+impl JsonEncode for Record {
+    pub fn to_json(self) -> String {
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_i64("id", self.id)
+        b.field_raw("detail", json_encode(self.detail))
+        match self.alternate {
+            Some(value) => { b.field_raw("alternate", json_encode(value)) },
+            None => { b.field_null("alternate") },
+        }
+        b.end_object()
+        return b.finish()
+    }
+}
+
+fn read_record(cursor: JsonCursor) -> Result[Record, JsonDecodeErr] {
+    try cursor.expect_object_start()
+    let mut id: Option[i64] = None
+    let mut detail: Option[Detail] = None
+    let mut alternate: Option[Detail] = None
+    while true {
+        let key = (try cursor.next_object_key()) orelse { break }
+        if key == "id" {
+            id = Some(try cursor.read_i64())
+        } else if key == "detail" {
+            detail = Some(try read_detail(cursor))
+        } else if key == "alternate" {
+            if cursor.is_null() {
+                try cursor.read_null()
+                alternate = None
+            } else {
+                alternate = Some(try read_detail(cursor))
+            }
+        } else {
+            try cursor.skip_value()
+        }
+    }
+    return Ok(Record {
+        id: id orelse { return Err(JsonDecodeErr.MissingField) },
+        detail: detail orelse { return Err(JsonDecodeErr.MissingField) },
+        alternate: alternate,
+    })
+}
+
+impl JsonDecode for Record {
+    pub fn from_json(text: String) -> Result[Record, JsonDecodeErr] {
+        return decode[Record](text, read_record)
+    }
+}
+
+impl JsonCodec for Record {}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println(label)
+        assert_eq(0, 1)
+    }
+}
+
+fn check_error[T](label: String, result: Result[T, JsonDecodeErr], expected: JsonDecodeErr) -> void {
+    let same = match result {
+        Err(error) => error == expected,
+        Ok(_) => false,
+    }
+    require(label, same)
+}
+
+fn control_string() -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    unsafe {
+        keel_buf_push_byte(buffer, 8)
+        keel_buf_push_byte(buffer, 12)
+        keel_buf_push_byte(buffer, 1)
+        keel_buf_push_byte(buffer, 31)
+        return keel_buf_as_str(buffer) ++ ""
+    }
+}
+
+fn raw_invalid_utf8() -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    unsafe {
+        keel_buf_push_byte(buffer, 34)
+        keel_buf_push_byte(buffer, 192)
+        keel_buf_push_byte(buffer, 175)
+        keel_buf_push_byte(buffer, 34)
+        return keel_buf_as_str(buffer) ++ ""
+    }
+}
+
+fn verify_builder() -> Result[void, JsonDecodeErr] {
+    let control = control_string()
+    let key = "key\"\\" ++ control
+    let mut b = JsonBuilder.create()
+    b.begin_array()
+    b.elem_str("quote: \" slash: \\ line\r\n\t🚀")
+    b.elem_i64(-9223372036854775808)
+    b.elem_bool(false)
+    b.begin_object()
+    b.field_str(key, control)
+    b.field_f64("real", -1.25e-7)
+    b.field_f64("subnormal", 5e-324)
+    b.field_f64("maximum", 1.7976931348623157e308)
+    b.field_null("absent")
+    b.field_raw("nested", "[[],{\"a\":true}]")
+    b.end_object()
+    b.elem_raw(" [] ")
+    b.end_array()
+    let encoded = b.finish()
+    b.close()
+
+    let cursor = JsonCursor.create(encoded)
+    try cursor.expect_array_start()
+    require("string element", try cursor.next_array_elem())
+    require("array string escapes", (try cursor.read_string()) == "quote: \" slash: \\ line\r\n\t🚀")
+    require("integer element", try cursor.next_array_elem())
+    require("array integer", (try cursor.read_i64()) == -9223372036854775808)
+    require("boolean element", try cursor.next_array_elem())
+    require("array boolean", !(try cursor.read_bool()))
+    require("object element", try cursor.next_array_elem())
+    try cursor.expect_object_start()
+    require("quoted key escapes", (try cursor.next_object_field()) == Some(key))
+    require("control characters in strings", (try cursor.read_string()) == control)
+    require("binary64 key", (try cursor.next_object_field()) == Some("real"))
+    require("binary64 round trip", (try cursor.read_f64()) == -1.25e-7)
+    require("subnormal key", (try cursor.next_object_field()) == Some("subnormal"))
+    require("subnormal round trip", (try cursor.read_f64()) == 5e-324)
+    require("binary64 maximum key", (try cursor.next_object_field()) == Some("maximum"))
+    require("binary64 maximum round trip", (try cursor.read_f64()) == 1.7976931348623157e308)
+    require("null key", (try cursor.next_object_field()) == Some("absent"))
+    require("null look-ahead", cursor.is_null())
+    try cursor.read_null()
+    require("raw fragment key", (try cursor.next_object_field()) == Some("nested"))
+    try cursor.skip_value()
+    require("object exhausted", (try cursor.next_object_field()) == None)
+    require("raw array element", try cursor.next_array_elem())
+    try cursor.expect_array_start()
+    require("empty raw array", !(try cursor.next_array_elem()))
+    require("outer array exhausted", !(try cursor.next_array_elem()))
+    try cursor.expect_eof()
+    return Ok(void)
+}
+
+fn verify_typed() -> Result[void, JsonDecodeErr] {
+    let detail = Detail { label: "quoted \"text\"\n🚀", enabled: true }
+    let record = Record { id: 9223372036854775807, detail: detail, alternate: None }
+    let encoded = encode[Record](record)
+    require("null option is encoded", encoded ==
+        "{\"id\":9223372036854775807,\"detail\":{\"label\":\"quoted \\\"text\\\"\\n🚀\",\"enabled\":true},\"alternate\":null}")
+    let value = try Record.from_json(encoded)
+    require("required and optional fields round trip",
+        value.id == record.id && value.detail.label == detail.label && value.detail.enabled && value.alternate == None)
+
+    let input = " \t{ \"i\\u0064\":-9223372036854775808," ++
+        "\"alternate\":{\"label\":\"\\u0041\\uD83D\\uDE80\\/\",\"enabled\":false}," ++
+        "\"discard\":[-3.5E+2,true,null,{\"\\u0000\":\"escaped NUL \\u0000\",\"deep\":[[],{}]}]," ++
+        "\"detail\":{\"enabled\":true,\"extra\":{\"x\":[1,2]},\"label\":\"ok\"}}\r\n"
+    let decoded = try decode[Record](input, read_record)
+    let alternate = decoded.alternate orelse { return Err(JsonDecodeErr.MissingField) }
+    require("surrogate pair and escaped slash", alternate.label == "A🚀/" && !alternate.enabled)
+    require("unknown fields skipped", decoded.id == -9223372036854775808 && decoded.detail.label == "ok")
+    let round_trip = try Record.from_json(json_encode(decoded))
+    let present = round_trip.alternate orelse { return Err(JsonDecodeErr.MissingField) }
+    require("present nested option round trips", present.label == alternate.label && present.enabled == alternate.enabled)
+
+    let cursor = JsonCursor.create(" \t\r\nfalse")
+    require("peek before whitespace skip", cursor.peek_byte() == 32)
+    cursor.skip_ws()
+    require("peek after whitespace skip", cursor.peek_byte() == 102)
+    require("false literal", !(try cursor.read_bool()))
+    try cursor.expect_eof()
+    require("peek at EOF", cursor.peek_byte() == -1)
+    return Ok(void)
+}
+
+fn verify_rejections() -> Result[void, JsonDecodeErr] {
+    check_error("trailing garbage", Detail.from_json("{\"label\":\"x\",\"enabled\":false} true"), JsonDecodeErr.TrailingGarbage)
+    check_error("missing required field", Record.from_json("{\"id\":0}"), JsonDecodeErr.MissingField)
+    check_error("type mismatch", Record.from_json("{\"id\":false}"), JsonDecodeErr.TypeMismatch)
+    check_error("unescaped newline", JsonCursor.create("\"a\nb\"").read_string(), JsonDecodeErr.InvalidSyntax)
+    check_error("malformed UTF-8", JsonCursor.create(raw_invalid_utf8()).skip_value(), JsonDecodeErr.InvalidSyntax)
+    check_error("unknown escape", JsonCursor.create("\"\\x41\"").skip_value(), JsonDecodeErr.InvalidEscape)
+    check_error("invalid hex escape", JsonCursor.create("\"\\u00x1\"").read_string(), JsonDecodeErr.InvalidEscape)
+    check_error("unpaired high surrogate", JsonCursor.create("\"\\uD83D\"").read_string(), JsonDecodeErr.InvalidEscape)
+    check_error("unpaired low surrogate", JsonCursor.create("\"\\uDE80\"").skip_value(), JsonDecodeErr.InvalidEscape)
+    check_error("high surrogate with non-low code", JsonCursor.create("\"\\uD83D\\u0041\"").skip_value(), JsonDecodeErr.InvalidEscape)
+    check_error("escaped NUL cannot be a Keel String", JsonCursor.create("\"a\\u0000b\"").read_string(), JsonDecodeErr.InvalidEscape)
+    check_error("positive overflow", JsonCursor.create("9223372036854775808").read_i64(), JsonDecodeErr.InvalidNumber)
+    check_error("negative overflow", JsonCursor.create("-9223372036854775809").read_i64(), JsonDecodeErr.InvalidNumber)
+    check_error("fraction cannot be read as i64", JsonCursor.create("3.5").read_i64(), JsonDecodeErr.TypeMismatch)
+    check_error("f64 overflow", JsonCursor.create("1e400").read_f64(), JsonDecodeErr.InvalidNumber)
+    check_error("leading zero", JsonCursor.create("[01]").skip_value(), JsonDecodeErr.InvalidNumber)
+    check_error("incomplete fraction", JsonCursor.create("1.").skip_value(), JsonDecodeErr.InvalidNumber)
+    check_error("incomplete exponent", JsonCursor.create("1e+").skip_value(), JsonDecodeErr.InvalidNumber)
+    check_error("glued number", JsonCursor.create("1null").skip_value(), JsonDecodeErr.InvalidNumber)
+    check_error("glued literal", JsonCursor.create("nullify").skip_value(), JsonDecodeErr.InvalidSyntax)
+    check_error("incomplete literal", JsonCursor.create("tru").skip_value(), JsonDecodeErr.UnexpectedEof)
+    check_error("array trailing comma", JsonCursor.create("[true,]").skip_value(), JsonDecodeErr.InvalidSyntax)
+    check_error("object trailing comma", JsonCursor.create("{\"a\":1,}").skip_value(), JsonDecodeErr.InvalidSyntax)
+    check_error("missing comma", JsonCursor.create("[0 1]").skip_value(), JsonDecodeErr.InvalidSyntax)
+    check_error("missing colon", JsonCursor.create("{\"a\" 1}").skip_value(), JsonDecodeErr.InvalidSyntax)
+    check_error("missing value", JsonCursor.create("{\"a\":}").skip_value(), JsonDecodeErr.InvalidSyntax)
+    check_error("unclosed array", JsonCursor.create("[1").skip_value(), JsonDecodeErr.UnexpectedEof)
+    require("null look-ahead ignores suffixes", !JsonCursor.create("nullx").is_null())
+
+    let mut nested = "null"
+    let mut depth = 0
+    while depth < 64 {
+        nested = "[" ++ nested ++ "]"
+        depth += 1
+    }
+    let at_limit = JsonCursor.create(nested)
+    try at_limit.skip_value()
+    try at_limit.expect_eof()
+    check_error("depth 65 through skip", JsonCursor.create("[" ++ nested ++ "]").skip_value(), JsonDecodeErr.MaxDepthExceeded)
+    check_error("depth includes containing typed object",
+        Record.from_json("{\"discard\":" ++ nested ++ "}"), JsonDecodeErr.MaxDepthExceeded)
+    return Ok(void)
+}
+
+fn arena_round_trip(record: Record, budget: i64) -> Result[i64, JsonDecodeErr] {
+    let arena = ArenaMgr.create(budget)
+    defer arena.destroy()
+    let initial_bytes = arena.used()
+    require("a fresh arena has no live allocations", arena.live() == 0)
+    with (mem: arena) {
+        let decoded = try Record.from_json(json_encode(record))
+        require("scoped round trip", decoded.id == record.id && decoded.detail.label == record.detail.label)
+    }
+    return Ok(arena.used() - initial_bytes)
+}
+
+fn verify_scoped_arena() -> Result[void, JsonDecodeErr] {
+    let record = Record { id: 42, detail: Detail { label: "one \"line\"\n🚀", enabled: true }, alternate: None }
+    let budget = 65536
+    let mut bytes = 0
+    let mut cycle = 0
+    while cycle < 10000 {
+        let used = try arena_round_trip(record, budget)
+        if cycle == 0 {
+            require("codec allocates within the scoped arena", used > 0 && used < budget)
+            bytes = used
+        }
+        require("arena footprint remains flat across cycles", used == bytes)
+        cycle += 1
+    }
+    println(f"10000 scoped round trips, {bytes} arena bytes per cycle")
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    verify_builder() catch |_| { println("builder check returned an error"); return 1 }
+    verify_typed() catch |_| { println("typed check returned an error"); return 1 }
+    verify_rejections() catch |_| { println("rejection check returned an error"); return 1 }
+    verify_scoped_arena() catch |_| { println("arena check returned an error"); return 1 }
+    println("std JSON typed demo PASS")
+    return 0
+}
