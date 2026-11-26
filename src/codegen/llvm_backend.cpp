@@ -22,6 +22,7 @@
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Support/CodeGen.h>
 #include <llvm/Support/FileSystem.h>
+#include <llvm/Support/ModRef.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/Program.h>
 #include <llvm/Support/raw_ostream.h>
@@ -2542,6 +2543,16 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     const bool optimized = level != llvm::OptimizationLevel::O0;
     auto module = LlvmLowerer(mod, ctx, tm, optimized).build(error_out);
     if (!module) return nullptr;
+    // String indexing and explicit byte-length calls share this runtime
+    // symbol. LLVM can reuse the length until a possible write to the string.
+    if (auto* length = module->getFunction("keel_str_byte_len");
+        length && length->isDeclaration() && !length->isVarArg() &&
+        length->getReturnType()->isIntegerTy(64) && length->arg_size() == 1 &&
+        length->getArg(0)->getType()->isPointerTy()) {
+        length->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
+        length->addFnAttr(llvm::Attribute::NoUnwind);
+        length->addFnAttr(llvm::Attribute::WillReturn);
+    }
     if (!optimized) {
         module->addModuleFlag(llvm::Module::Warning, "Dwarf Version", 5);
         module->addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);

@@ -1602,6 +1602,15 @@ void test_llvm_optimization_levels() {
     const keel::SourceFile source("optimization.keel", R"(
 fn square(n: i64) -> i64 { return n * n }
 fn main() -> i64 { return square(6) + 6 }
+
+extern "c" fn keel_str_byte_len(text: String) -> i64
+
+fn sum_bytes(text: String) -> i64 {
+    let length = unsafe { keel_str_byte_len(text) }
+    let mut sum = 0
+    for i in 0..length { sum += text[i] as i64 }
+    return sum
+}
 )");
     keel::DiagEngine diag;
     keel::AstContext ast;
@@ -1617,6 +1626,12 @@ fn main() -> i64 { return square(6) + 6 }
         std::string llvm_ir, error;
         check(backend.emit_llvm_ir(module, llvm_ir, error, {.opt_level = level}), error.c_str());
         check(llvm_ir.find("keel.abi.fingerprint") != std::string::npos, "LLVM IR carries target ABI fingerprint");
+        constexpr std::string_view length_call = "call i64 @keel_str_byte_len(";
+        const auto first_length = llvm_ir.find(length_call);
+        const auto second_length = first_length != std::string::npos
+            ? llvm_ir.find(length_call, first_length + length_call.size()) : std::string::npos;
+        check(first_length != std::string::npos && (second_length != std::string::npos) == (level == 0),
+              "optimized string indexing reuses the byte length of an unchanged string");
         if (level == 0) {
             check(llvm_ir.find("call i64 @keel_fn_square") != std::string::npos &&
                   llvm_ir.find("llvm.smul.with.overflow") != std::string::npos,
