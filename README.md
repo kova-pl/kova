@@ -41,13 +41,13 @@ keel_ir       (include/keel/ir,       src/ir)       ── Typed IR, LIFO defer 
       ▲
 keel_codegen  (include/keel/codegen,  src/codegen)  ── LLVM 23 (IR → .o) + 进程内 lld (ELF/Mach-O/COFF) 链接器 + 溢出检查内建指令
       ▲
-keel_driver   (include/keel/driver,   src/driver)   ── 多文件 ModuleLoader (拓扑排序/循环依赖检测) + CLI (check / build / run)
+keel_driver   (include/keel/driver,   src/driver)   ── 多文件 ModuleLoader (拓扑排序/循环依赖检测)、项目发现、JSON-RPC 2.0 LSP 与统一 CLI
 
-keel_rt       (src/runtime/*.c)                     ── 静态运行时 (Arena MemManager、context.mem/ctx 栈、有栈协程、keel_trap、I/O)
+keel_rt       (src/runtime/*.c)                     ── 静态运行时 (可增长 64KB Chunk Arena、非阻塞 Reactor TCP/UDP、内嵌 ACID WAL SQL、有栈协程、keel_trap)
 stage1        (stage1/*.keel)                       ── 纯 Keel 自举前端与 KIR v2 发射器（通过三阶段固定点校验）
 ```
 
-## 构建与测试
+## 构建、验证与发布打包
 
 构建 `keelc` 需要 C++23 编译器与 LLVM 23 / LLD 23 开发库（macOS 使用 Homebrew `llvm` + `lld`；Linux 静态链接实现零 `libLLVM.so` / `liblld.so` 依赖）：
 
@@ -56,31 +56,40 @@ stage1        (stage1/*.keel)                       ── 纯 Keel 自举前端
 cmake --preset macos-arm64-release
 cmake --build --preset macos-arm64-release
 
-# 运行全部 10 个 CTest 测试套件（前端、管线、构建系统、虚拟线程/同步/异步 I/O/OsFs/内存/崩溃符号化、FFI 与工具链）
+# 运行全部 11 个 CTest 测试套件（前端、管线、构建系统、虚拟线程/同步/异步 TCP&UDP/OsFs/Arena 内存/内嵌 WAL SQL/崩溃符号化、FFI 与 LSP）
 ctest --preset macos-arm64-release --output-on-failure
 
 # 验证 Stage-0 -> Stage-1 -> Stage-2 == Stage-3 字节级自举不动点（5/5）
 bash scripts/verify_bootstrap.sh build/macos-arm64-release
 
-# 验证 Stage-0 与 Stage-1 全量一致性门禁（214/214）
+# 验证 Stage-0 与 Stage-1 全量一致性门禁（218/218）
 bash scripts/verify_stage1_parity.sh build/macos-arm64-release --gate=all
 
-# 运行零 GC 原生 Release (-O3) 性能基准
-bash benchmarks/run_benchmarks.sh build/macos-arm64-release
+# 一键复现跨语言基准测试（Keel -O3 vs Go 1.27.3 vs Rust 1.96.1 vs Apple Clang 21）
+bash benchmarks/cross_lang/run_all.sh
+
+# 打包可重定位的 v0.1.0 发行归档与 SHA256SUMS.txt（自带离线解包冒烟校验）
+bash scripts/package_release.sh build/macos-arm64-release v0.1.0
 ```
 
-## CLI 与开发工具链示例
+## CLI、项目工程与 IDE/LSP 工具链
 
 ```bash
-# 1. 编译运行零 GC、零 unsafe 的并发 HTTP + JSON + OpenMetrics 订单微服务
+# 1. 创建新项目并基于 keel.mod 自动发现构建、运行与测试
+./build/macos-arm64-release/keelc init my_service
+./build/macos-arm64-release/keelc build my_service
+./build/macos-arm64-release/keelc run my_service
+./build/macos-arm64-release/keelc test my_service
+
+# 2. 启动标准 Content-Length JSON-RPC 2.0 语言服务器（供 VS Code / Neovim / Helix 接入）
+./build/macos-arm64-release/keelc lsp
+
+# 3. 编译运行零 GC、零 unsafe 的并发 HTTP + JSON + OpenMetrics 订单微服务与持久化 SQL 示例
 ./build/macos-arm64-release/keelc build --release examples/backend_service/main.keel -o /tmp/order_api
 /tmp/order_api
+./build/macos-arm64-release/keelc run tests/fixtures/std_sql_real_demo.keel
 
-# 2. 运行多文件综合 Demo 与纯 Keel 标准库运行时 Demo（虚拟线程 + select + Channel + Reactor + OsFs）
-./build/macos-arm64-release/keelc run examples/multifile_app/main.keel
-./build/macos-arm64-release/keelc run tests/fixtures/runtime_vthread/std_runtime_demo.keel
-
-# 3. 格式化、静态检查、文档提取、AI Agent 语义内省与 C 头文件互操作
+# 4. 格式化、静态检查、文档提取、AI Agent 语义内省与 C 头文件互操作
 ./build/macos-arm64-release/keelc fmt --check examples/backend_service/main.keel
 ./build/macos-arm64-release/keelc lint examples/backend_service/main.keel
 ./build/macos-arm64-release/keelc doc std/http/http.keel
@@ -89,11 +98,16 @@ bash benchmarks/run_benchmarks.sh build/macos-arm64-release
 ./build/macos-arm64-release/keelc bindgen <input.h>
 ```
 
-## Release (`-O3`) 零 GC 实测基准（Apple Silicon）
+## 跨语言同台实测基准（Apple M2 Max · macOS arm64）
 
-| 基准负载 | 规模 | 吞吐（ops/sec） | 平均延迟（ns/op） |
-| --- | ---: | ---: | ---: |
-| 虚拟线程 MPMC Channel + `select` | 10,000 次传输 | **2,188,662** | **456.9 ns** |
-| 纯 Keel SHA-256 + BLAKE3 | 1,000 对哈希 | **287,108** | **3,483 ns** |
-| 线性时间 `O(n·s)` Thompson NFA 正则 | 5,000 次匹配 | **171,821** | **5,820 ns** |
-| 环回 HTTP + 每请求 `ArenaMgr` + JSON 校验 | 2,000 请求 | **11,497** | **86.9 µs** |
+完整复现脚本、6 组负载源码与每轮原始数据见 [`benchmarks/cross_lang/results.md`](benchmarks/cross_lang/results.md) 与 [`benchmarks/cross_lang/README.md`](benchmarks/cross_lang/README.md)（1 轮预热 + 3 轮正式测量取中位数，Keel `-O3` 对比 Go 1.27.3、Rust 1.96.1 `--release` 与 Apple Clang 21 `-O3`）：
+
+| 基准负载 | 核心指标 | Keel `-O3` | Go 1.27.3 | Rust 1.96.1 | Apple Clang 21 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **B1 · 4-Worker MPMC + `select`** | 吞吐（transfers/s） / RSS | 1.43M · **2.23 MiB** | 6.63M · 4.70 MiB | 3.26M · 1.98 MiB | 4.96M · 1.70 MiB |
+| **B2 · 256 MiB 驻留堆请求尾延迟** | P50 / P99 / Peak RSS | 25.0 / 43.0 µs · **259.6 MiB**（0 GC） | 15.3 / 29.9 µs · 617.0 MiB（3 GC） | 16.1 / 32.3 µs · 259.9 MiB | 19.9 / 28.6 µs · 259.2 MiB |
+| **B3 · HTTP/1.1 Keep-Alive（32 并发）** | QPS / P99 / Server RSS | **50,803** · 1.76 ms · **5.23 MiB** | 62,827 · 1.51 ms · 19.59 MiB | 69,123 · 1.28 ms · 2.97 MiB | 72,069 · 1.13 ms · 2.81 MiB |
+| **B3 · HTTP/1.1 Keep-Alive（64 并发）** | QPS / P99 / Server RSS | **45,719** · 11.34 ms · **8.36 MiB** | 71,270 · 2.46 ms · 19.73 MiB | 75,111 · 2.00 ms · 3.83 MiB | 74,167 · 1.94 ms · 3.91 MiB |
+| **B4 · 纯源码 SHA-256 + BLAKE3 + NFA** | 耗时 / Peak RSS | **8.48 ms** · **1.77 MiB** | 11.89 ms · 4.30 MiB | 3.28 ms · 1.83 MiB | 3.33 ms · 1.66 MiB |
+| **B5 · 生成器遍历（500 万次迭代）** | Generator / Dynamic | **9.23 ms** / 12.82 ms | 10.80 ms / 10.64 ms | 9.24 ms / 10.69 ms | 9.26 ms / 11.50 ms |
+| **B6 · 冷编译时间与裁剪产物（B4+B2）** | 编译耗时 / 裁剪体积 | **86.8 ms (`-O0`)** · 266.7 ms (`-O3`) / **234.8 KiB** | 2,076.4 ms / 2,308.6 KiB | 255.4 ms / 398.9 KiB | 140.4 ms / 33.3 KiB |
