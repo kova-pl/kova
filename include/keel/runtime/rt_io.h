@@ -86,6 +86,12 @@ int64_t keel_tcp_send_bytes(int64_t fd, const char* data, int64_t len);
 int64_t keel_tcp_recv_bytes(int64_t fd, char* data, int64_t len, int32_t peek);
 const char* keel_tcp_recv_str(int64_t fd, int64_t max_bytes);
 const char* keel_tcp_recv_chunk(int64_t fd, int64_t max_bytes);
+/* Read one Content-Length-framed HTTP/1.1 message. An empty string marks
+ * clean EOF before a message. NULL marks a framing, allocation, or I/O error.
+ * Serialize reads and discard the stream after a framing error. */
+const char* keel_tcp_recv_http(int64_t fd, int64_t max_bytes);
+/* The response to HEAD has no wire body even when it advertises a length. */
+const char* keel_tcp_recv_http_response(int64_t fd, int64_t max_bytes, int32_t head_request);
 void keel_tcp_close(int64_t fd);
 
 int64_t keel_udp_bind_loopback(int64_t port_hint);

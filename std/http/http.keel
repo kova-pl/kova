@@ -1,4 +1,4 @@
-//! Bounded, single-message HTTP/1.1 framing and loopback TCP services.
+//! Bounded HTTP/1.1 framing and loopback TCP services.
 
 package std.http
 
@@ -8,6 +8,14 @@ import std.fmt
 import std.json
 
 extern "c" fn strspn(s: String, accept: String) -> i64
+extern "c" fn keel_http_slice(s: String, start: i64, end: i64) -> String
+extern "c" fn keel_tcp_recv_http_response(fd: i64, max_bytes: i64, head_request: i32) -> String
+extern "c" fn keel_http_conn_create(fd: i64) -> i64
+extern "c" fn keel_http_conn_fd(handle: i64) -> i64
+extern "c" fn keel_http_conn_request_flags(handle: i64) -> i64
+extern "c" fn keel_http_conn_set_request_flags(handle: i64, flags: i64) -> void
+extern "c" fn keel_http_conn_disconnect(handle: i64) -> void
+extern "c" fn keel_http_conn_destroy(handle: i64) -> void
 
 pub enum HttpErr {
     Malformed,
@@ -59,6 +67,11 @@ impl HttpResponse {
 fn max_head_bytes() -> i64 { return 32768 }
 fn max_body_bytes() -> i64 { return 1048576 }
 fn tcp_chunk_bytes() -> i64 { return 4096 }
+fn max_message_bytes() -> i64 { return max_head_bytes() + max_body_bytes() }
+
+fn http_slice(s: String, start: i64, end: i64) -> String {
+    return unsafe { keel_http_slice(s, start, end) }
+}
 
 fn http_byte(s: String, index: i64) -> i64 {
     return unsafe { keel_str_byte_at(s, index) }
@@ -96,7 +109,7 @@ fn trim_ows(s: String) -> String {
     if start == 0 && end == byte_len(s) {
         return s
     }
-    return byte_slice(s, start, end)
+    return http_slice(s, start, end)
 }
 
 fn same_header(name: String, lower: String) -> bool {
@@ -156,8 +169,8 @@ fn split_target(target: String) -> RequestTarget {
         return RequestTarget { path: target, query: "" }
     }
     return RequestTarget {
-        path: byte_slice(target, 0, question),
-        query: byte_slice(target, question + 1, byte_len(target)),
+        path: http_slice(target, 0, question),
+        query: http_slice(target, question + 1, byte_len(target)),
     }
 }
 
@@ -190,7 +203,7 @@ fn valid_host(s: String) -> bool {
     let mut end = size
     if starts_with(s, "[") {
         let bracket = find_byte_offset(s, "]", 1) orelse { return false }
-        let literal = byte_slice(s, 1, bracket)
+        let literal = http_slice(s, 1, bracket)
         // A bracketed IP literal may contain IPv6 punctuation.
         if literal == "" || unsafe {
             strspn(literal, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:.-_~!$&'()*+,;=")
@@ -200,7 +213,7 @@ fn valid_host(s: String) -> bool {
         end = bracket + 1
     } else {
         end = find_byte_offset(s, ":", 0) orelse size
-        let name = byte_slice(s, 0, end)
+        let name = http_slice(s, 0, end)
         if name == "" || unsafe {
             strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+;=%")
         } != byte_len(name) || !valid_percent_encoding(name) {
@@ -213,7 +226,7 @@ fn valid_host(s: String) -> bool {
     if http_byte(s, end) != 58 {
         return false
     }
-    let port = byte_slice(s, end + 1, size)
+    let port = http_slice(s, end + 1, size)
     return port != "" && unsafe { strspn(port, "0123456789") } == byte_len(port)
 }
 
@@ -223,6 +236,20 @@ struct HeaderFields {
     has_content_type: bool,
     has_host: bool,
     has_connection: bool,
+    close_connection: bool,
+}
+
+fn connection_closes(value: String) -> bool {
+    let size = byte_len(value)
+    let mut offset = 0
+    while offset < size {
+        let end = find_byte_offset(value, ",", offset) orelse size
+        if same_header(trim_ows(http_slice(value, offset, end)), "close") {
+            return true
+        }
+        offset = end + 1
+    }
+    return false
 }
 
 fn inspect_headers(headers: String) -> Result[HeaderFields, HttpErr] {
@@ -231,19 +258,20 @@ fn inspect_headers(headers: String) -> Result[HeaderFields, HttpErr] {
     }
     let mut fields = HeaderFields {
         content_length: -1, content_type: "", has_content_type: false,
-        has_host: false, has_connection: false,
+        has_host: false, has_connection: false, close_connection: false,
     }
-    if headers == "" {
-        return Ok(fields)
-    }
-    let mut lines = split(headers, "\r\n")
-    while true {
-        let part = lines.next() orelse { break }
-        let line = part.value
-        lines = part.rest
+    let size = byte_len(headers)
+    let mut offset = 0
+    while offset < size {
+        let end = find_byte_offset(headers, "\r\n", offset) orelse size
+        let line = http_slice(headers, offset, end)
+        offset = end + 2
+        if end + 2 == size {
+            return Err(HttpErr.Malformed)
+        }
         let colon = find_byte_offset(line, ":", 0) orelse { return Err(HttpErr.Malformed) }
-        let name = byte_slice(line, 0, colon)
-        let value = byte_slice(line, colon + 1, byte_len(line))
+        let name = http_slice(line, 0, colon)
+        let value = http_slice(line, colon + 1, byte_len(line))
         if !is_token(name) || !is_field_value(value) {
             return Err(HttpErr.Malformed)
         }
@@ -267,6 +295,9 @@ fn inspect_headers(headers: String) -> Result[HeaderFields, HttpErr] {
             fields.content_type = trim_ows(value)
         } else if same_header(name, "connection") {
             fields.has_connection = true
+            if connection_closes(value) {
+                fields.close_connection = true
+            }
         }
     }
     return Ok(fields)
@@ -284,10 +315,10 @@ fn inspect_head(raw: String, head_end: i64) -> Result[WireHead, HttpErr] {
         return Err(HttpErr.MessageTooLarge)
     }
     let line_end = find_byte_offset(raw, "\r\n", 0) orelse { return Err(HttpErr.Incomplete) }
-    let headers = byte_slice(raw, line_end + 2, head_end)
+    let headers = http_slice(raw, line_end + 2, head_end)
     let fields = try inspect_headers(headers)
     return Ok(WireHead {
-        line: byte_slice(raw, 0, line_end), headers: headers,
+        line: http_slice(raw, 0, line_end), headers: headers,
         fields: fields, body_offset: head_end + 4,
     })
 }
@@ -303,9 +334,9 @@ fn request_from_head(head: WireHead) -> Result[HttpRequest, HttpErr] {
     let line = head.line
     let first = find_byte_offset(line, " ", 0) orelse { return Err(HttpErr.Malformed) }
     let second = find_byte_offset(line, " ", first + 1) orelse { return Err(HttpErr.Malformed) }
-    let method = byte_slice(line, 0, first)
-    let target = split_target(byte_slice(line, first + 1, second))
-    if byte_slice(line, second + 1, byte_len(line)) != "HTTP/1.1" || !is_token(method) ||
+    let method = http_slice(line, 0, first)
+    let target = split_target(http_slice(line, first + 1, second))
+    if http_slice(line, second + 1, byte_len(line)) != "HTTP/1.1" || !is_token(method) ||
         !valid_target(method, target.path, target.query) || !head.fields.has_host {
         return Err(HttpErr.Malformed)
     }
@@ -322,7 +353,7 @@ fn status_from_line(line: String) -> Result[i64, HttpErr] {
     let a = http_byte(line, 9) - 48
     let b = http_byte(line, 10) - 48
     let c = http_byte(line, 11) - 48
-    if a < 1 || a > 5 || b < 0 || b > 9 || c < 0 || c > 9 || !is_field_value(byte_slice(line, 13, size)) {
+    if a < 1 || a > 5 || b < 0 || b > 9 || c < 0 || c > 9 || !is_field_value(http_slice(line, 13, size)) {
         return Err(HttpErr.Malformed)
     }
     return Ok(a * 100 + b * 10 + c)
@@ -363,10 +394,14 @@ fn check_body_length(actual: i64, expected: i64) -> Result[void, HttpErr] {
 
 pub fn parse_http_request(raw: String) -> Result[HttpRequest, HttpErr] {
     let head = try split_head(raw)
+    return parse_request_body(raw, head)
+}
+
+fn parse_request_body(raw: String, head: WireHead) -> Result[HttpRequest, HttpErr] {
     let mut request = try request_from_head(head)
     let size = byte_len(raw)
     try check_body_length(size - head.body_offset, request_length(head.fields))
-    request.body = byte_slice(raw, head.body_offset, size)
+    request.body = http_slice(raw, head.body_offset, size)
     return Ok(request)
 }
 
@@ -377,11 +412,19 @@ pub fn parse_http_response(raw: String) -> Result[HttpResponse, HttpErr] {
     let size = byte_len(raw)
     try check_body_length(size - head.body_offset, expected)
     return Ok(HttpResponse {
-        status: status, content_type: head.fields.content_type, body: byte_slice(raw, head.body_offset, size),
+        status: status, content_type: head.fields.content_type, body: http_slice(raw, head.body_offset, size),
     })
 }
 
+fn connection_line(keep_alive: bool) -> String {
+    return if keep_alive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" }
+}
+
 pub fn format_http_request(request: HttpRequest) -> Result[String, HttpErr] {
+    return format_http_request_with_connection(request, true)
+}
+
+pub fn format_http_request_with_connection(request: HttpRequest, keep_alive: bool) -> Result[String, HttpErr] {
     if !is_token(request.method) || !valid_target(request.method, request.path, request.query) {
         return Err(HttpErr.Malformed)
     }
@@ -393,13 +436,13 @@ pub fn format_http_request(request: HttpRequest) -> Result[String, HttpErr] {
     try check_body_length(size, fields.content_length)
     let target = if request.query == "" { request.path } else { request.path ++ "?" ++ request.query }
     let length_line = if fields.content_length < 0 { "Content-Length: " ++ fmt_i64(size) ++ "\r\n" } else { "" }
-    let connection = if fields.has_connection { "" } else { "Connection: close\r\n" }
+    let connection = if fields.has_connection { "" } else { connection_line(keep_alive) }
     let head = request.method ++ " " ++ target ++ " HTTP/1.1\r\n" ++ request.headers ++ "\r\n" ++
         length_line ++ connection ++ "\r\n"
     if byte_len(head) > max_head_bytes() {
         return Err(HttpErr.MessageTooLarge)
     }
-    return Ok(head ++ request.body)
+    return Ok(if size == 0 { head } else { head ++ request.body })
 }
 
 fn reason_phrase(status: i64) -> String {
@@ -417,6 +460,14 @@ fn reason_phrase(status: i64) -> String {
 }
 
 pub fn format_http_response(response: HttpResponse) -> Result[String, HttpErr] {
+    return format_http_response_with_connection(response, true)
+}
+
+pub fn format_http_response_with_connection(response: HttpResponse, keep_alive: bool) -> Result[String, HttpErr] {
+    return format_response(response, keep_alive, false)
+}
+
+fn format_response(response: HttpResponse, keep_alive: bool, head_only: bool) -> Result[String, HttpErr] {
     let status = response.status
     let size = byte_len(response.body)
     if status < 100 || status > 599 || !is_field_value(response.content_type) ||
@@ -427,11 +478,11 @@ pub fn format_http_response(response: HttpResponse) -> Result[String, HttpErr] {
     let content_type = if response.content_type == "" { "" } else { "Content-Type: " ++ response.content_type ++ "\r\n" }
     let length = if no_content(status) && status != 205 { "" } else { "Content-Length: " ++ fmt_i64(size) ++ "\r\n" }
     let head = "HTTP/1.1 " ++ fmt_i64(status) ++ " " ++ reason_phrase(status) ++ "\r\n" ++
-        content_type ++ length ++ "Connection: close\r\n\r\n"
+        content_type ++ length ++ connection_line(keep_alive) ++ "\r\n"
     if byte_len(head) > max_head_bytes() {
         return Err(HttpErr.MessageTooLarge)
     }
-    return Ok(head ++ response.body)
+    return Ok(if head_only || size == 0 { head } else { head ++ response.body })
 }
 
 struct PendingMessage {
@@ -452,7 +503,7 @@ fn receive_head(stream: TcpStream) -> Result[PendingMessage, HttpErr] {
         match find_byte_offset(raw, "\r\n\r\n", search) {
             Some(end) => {
                 let head = try inspect_head(raw, end)
-                return Ok(PendingMessage { head: head, partial_body: byte_slice(raw, head.body_offset, size) })
+                return Ok(PendingMessage { head: head, partial_body: http_slice(raw, head.body_offset, size) })
             },
             None => {},
         }
@@ -491,17 +542,9 @@ fn receive_body(stream: TcpStream, first: String, expected: i64) -> Result[Strin
 }
 
 fn send_message(stream: TcpStream, raw: String) -> Result[void, HttpErr] {
-    let size = byte_len(raw)
-    let mut sent = 0
-    // Most messages fit in one send. Continue from the exact byte offset
-    // if the socket accepted only a prefix.
-    while sent < size {
-        let payload = if sent == 0 { raw } else { byte_slice(raw, sent, size) }
-        let count = stream.send(payload) catch |error| { return Err(HttpErr.Network(error)) }
-        if count <= 0 {
-            return Err(HttpErr.Network(NetErr.IoFailed))
-        }
-        sent += count
+    let count = stream.send(raw) catch |error| { return Err(HttpErr.Network(error)) }
+    if count != byte_len(raw) {
+        return Err(HttpErr.Network(NetErr.IoFailed))
     }
     return Ok(void)
 }
@@ -521,6 +564,29 @@ fn receive_response(stream: TcpStream) -> Result[HttpResponse, HttpErr] {
     return Ok(HttpResponse { status: status, content_type: pending.head.fields.content_type, body: body })
 }
 
+fn client_request(port: i64, method: String, target: String, content_type: String, body: String,
+    keep_alive: bool) -> Result[String, HttpErr] {
+    if !is_field_value(content_type) {
+        return Err(HttpErr.Malformed)
+    }
+    let mut headers = "Host: 127.0.0.1:" ++ fmt_i64(port)
+    if content_type != "" {
+        headers = headers ++ "\r\nContent-Type: " ++ content_type
+    }
+    let parts = split_target(target)
+    return format_http_request_with_connection(HttpRequest {
+        method: method, path: parts.path, query: parts.query, headers: headers, body: body,
+    }, keep_alive)
+}
+
+fn connect_http_stream(port: i64) -> Result[TcpStream, HttpErr] {
+    if port <= 0 || port > 65535 {
+        return Err(HttpErr.InvalidPort)
+    }
+    let stream = tcp_connect_loopback(port) catch |error| { return Err(HttpErr.Network(error)) }
+    return Ok(stream)
+}
+
 pub struct HttpClient {}
 
 impl HttpClient {
@@ -528,18 +594,8 @@ impl HttpClient {
         if port <= 0 || port > 65535 {
             return Err(HttpErr.InvalidPort)
         }
-        if !is_field_value(content_type) {
-            return Err(HttpErr.Malformed)
-        }
-        let mut headers = "Host: 127.0.0.1:" ++ fmt_i64(port)
-        if content_type != "" {
-            headers = headers ++ "\r\nContent-Type: " ++ content_type
-        }
-        let parts = split_target(target)
-        let wire = try format_http_request(HttpRequest {
-            method: method, path: parts.path, query: parts.query, headers: headers, body: body,
-        })
-        let stream = tcp_connect_loopback(port) catch |error| { return Err(HttpErr.Network(error)) }
+        let wire = try client_request(port, method, target, content_type, body, false)
+        let stream = try connect_http_stream(port)
         defer stream.close()
         try send_message(stream, wire)
         return receive_response(stream)
@@ -564,12 +620,165 @@ impl HttpConn {
     pub fn respond(self, response: HttpResponse) -> Result[void, HttpErr] {
         let stream = self.stream
         defer stream.close()
-        let wire = try format_http_response(response)
+        let wire = try format_http_response_with_connection(response, false)
         return send_message(stream, wire)
     }
 
     pub fn close(mut self) -> void {
         self.stream.close()
+    }
+}
+
+// Connection state is allocated once and owned by the connection. Per-request
+// strings can use a short-lived arena while the connection remains open.
+struct HttpSocket {
+    handle: i64,
+}
+
+impl HttpSocket {
+    fn from_stream(stream: TcpStream) -> HttpSocket {
+        return HttpSocket { handle: unsafe { keel_http_conn_create(stream.fd) } }
+    }
+
+    fn stream(self) -> TcpStream {
+        return TcpStream { fd: unsafe { keel_http_conn_fd(self.handle) } }
+    }
+
+    fn set_request(self, keep_alive: bool, head_only: bool) -> void {
+        let flags = (if keep_alive { 1 } else { 0 }) + (if head_only { 2 } else { 0 })
+        unsafe { keel_http_conn_set_request_flags(self.handle, flags) }
+    }
+
+    fn request_flags(self) -> i64 {
+        return unsafe { keel_http_conn_request_flags(self.handle) }
+    }
+
+    fn disconnect(self) -> void {
+        unsafe { keel_http_conn_disconnect(self.handle) }
+    }
+
+    fn close(self) -> void {
+        unsafe { keel_http_conn_destroy(self.handle) }
+    }
+}
+
+// Use one owner and handle one exchange at a time. Call close once after
+// the last exchange, including when the peer closes first.
+pub struct HttpKeepAliveConn {
+    socket: HttpSocket,
+}
+
+impl HttpKeepAliveConn {
+    pub fn from_stream(stream: TcpStream) -> HttpKeepAliveConn {
+        return HttpKeepAliveConn { socket: HttpSocket.from_stream(stream) }
+    }
+
+    pub fn next_request(self) -> Result[Option[HttpRequest], HttpErr] {
+        if self.socket.handle == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
+        let stream = self.socket.stream()
+        if stream.fd < 0 { return Ok(None) }
+        let raw = stream.recv_http(max_message_bytes())
+        if raw == "" {
+            self.socket.disconnect()
+            return Ok(None)
+        }
+        if byte_len(raw) == 0 {
+            self.socket.disconnect()
+            return Err(HttpErr.Incomplete)
+        }
+        let head = split_head(raw) catch |error| {
+            self.socket.disconnect()
+            return Err(error)
+        }
+        let request = parse_request_body(raw, head) catch |error| {
+            self.socket.disconnect()
+            return Err(error)
+        }
+        self.socket.set_request(!head.fields.close_connection, request.method == "HEAD")
+        return Ok(Some(request))
+    }
+
+    pub fn respond(self, resp: HttpResponse, keep_alive: bool) -> Result[void, HttpErr] {
+        let stream = self.socket.stream()
+        if stream.fd < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
+        let flags = self.socket.request_flags()
+        let keep = keep_alive && (flags & 1) != 0
+        let wire = try format_response(resp, keep, (flags & 2) != 0)
+        send_message(stream, wire) catch |error| {
+            self.socket.disconnect()
+            return Err(error)
+        }
+        if !keep { self.socket.disconnect() }
+        return Ok(void)
+    }
+
+    pub fn close(self) -> void {
+        self.socket.close()
+    }
+}
+
+pub struct HttpClientConn {
+    socket: HttpSocket,
+    port: i64,
+}
+
+impl HttpClientConn {
+    pub fn connect_loopback(port: i64) -> Result[HttpClientConn, HttpErr] {
+        let socket = HttpSocket.from_stream(try connect_http_stream(port))
+        if socket.handle == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
+        return Ok(HttpClientConn { socket: socket, port: port })
+    }
+
+    fn receive(self, stream: TcpStream, method: String) -> Result[HttpResponse, HttpErr] {
+        let head_only = method == "HEAD"
+        while true {
+            let raw = unsafe { keel_tcp_recv_http_response(stream.fd, max_message_bytes(), if head_only { 1 } else { 0 }) }
+            if byte_len(raw) == 0 { return Err(HttpErr.Incomplete) }
+            let head = try split_head(raw)
+            let status = try status_from_line(head.line)
+            let expected = try response_length(status, head.fields.content_length)
+            let size = byte_len(raw)
+            try check_body_length(size - head.body_offset, if head_only { 0 } else { expected })
+            if status >= 200 || status == 101 {
+                let mut body = http_slice(raw, head.body_offset, size)
+                if !head_only && expected < 0 {
+                    if !head.fields.close_connection { return Err(HttpErr.Incomplete) }
+                    body = try receive_body(stream, body, -1)
+                }
+                if head.fields.close_connection || status == 101 { self.socket.disconnect() }
+                return Ok(HttpResponse {
+                    status: status, content_type: head.fields.content_type, body: body,
+                })
+            }
+        }
+        return Err(HttpErr.Incomplete)
+    }
+
+    pub fn request(self, method: String, path: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
+        let stream = self.socket.stream()
+        if stream.fd < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
+        let wire = try client_request(self.port, method, path, content_type, body, true)
+        send_message(stream, wire) catch |error| {
+            self.socket.disconnect()
+            return Err(error)
+        }
+        let response = self.receive(stream, method) catch |error| {
+            self.socket.disconnect()
+            return Err(error)
+        }
+        return Ok(response)
+    }
+
+    pub fn get(self, path: String) -> Result[HttpResponse, HttpErr] {
+        return self.request("GET", path, "", "")
+    }
+
+    pub fn post(self, path: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
+        return self.request("POST", path, content_type, body)
+    }
+
+    pub fn close(self) -> void {
+        self.socket.close()
     }
 }
 
@@ -593,8 +802,19 @@ impl HttpServer {
         return self.listener.port
     }
 
-    pub fn accept_request(self) -> Result[HttpConn, HttpErr] {
+    pub fn accept_stream(self) -> Result[TcpStream, HttpErr] {
         let stream = self.listener.accept() catch |error| { return Err(HttpErr.Network(error)) }
+        return Ok(stream)
+    }
+
+    pub fn accept_conn(self) -> Result[HttpKeepAliveConn, HttpErr] {
+        let conn = HttpKeepAliveConn.from_stream(try self.accept_stream())
+        if conn.socket.handle == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
+        return Ok(conn)
+    }
+
+    pub fn accept_request(self) -> Result[HttpConn, HttpErr] {
+        let stream = try self.accept_stream()
         let request = receive_request(stream) catch |error| {
             stream.close()
             return Err(error)

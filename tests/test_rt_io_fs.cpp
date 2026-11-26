@@ -251,6 +251,92 @@ void test_udp_reactor() {
     keel_udp_close(receiver.fd);
 }
 
+void test_http_keep_alive() {
+    constexpr int exchanges = 2000;
+    static constexpr std::string_view request = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    static constexpr std::string_view response =
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+    struct Exchange {
+        int64_t listener;
+        std::string large_request;
+        std::string pipeline;
+    } test{keel_tcp_listen_loopback(0), {}, {}};
+    const std::string body(72 * 1024, 'x');
+    test.large_request = "POST /echo HTTP/1.1\r\nHost: localhost\r\ncOnTeNt-LeNgTh:\t" +
+                         std::to_string(body.size()) + " \r\n\r\n" + body;
+    test.pipeline = test.large_request + std::string(request);
+    require(test.listener >= 0, "listen for persistent HTTP");
+    const auto baseline = keel_global_chunk_pool_stats().checked_out;
+    auto* sched = keel_ws_sched_create(1, 4);
+    require(sched, "create one-worker HTTP scheduler");
+    auto server = [](void* arg) {
+        auto& state = *static_cast<Exchange*>(arg);
+        auto stream = keel_tcp_accept(state.listener);
+        require(stream >= 0, "accept one persistent HTTP stream");
+        for (int i = 0; i < exchanges + 2; ++i) {
+            auto* arena = keel_chunk_mgr_create(128 * 1024);
+            require(arena, "create per-exchange HTTP arena");
+            keel_mem_push(arena);
+            auto* wire = keel_tcp_recv_http(stream, 128 * 1024);
+            const std::string_view expected = i == exchanges
+                ? std::string_view(state.large_request) : request;
+            require(wire && std::string_view(wire) == expected &&
+                        keel_chunk_validate({const_cast<char*>(wire), arena->generation}),
+                    "HTTP receives exactly one complete message in its scoped arena");
+            require(keel_tcp_send_str(stream, response.data()) ==
+                        static_cast<int64_t>(response.size()), "send response on the same connection");
+            keel_mem_pop();
+            keel_chunk_mgr_dispose(arena);
+        }
+        auto* eof = keel_tcp_recv_http(stream, 128 * 1024);
+        require(eof && *eof == '\0', "persistent HTTP reports clean EOF between messages");
+        keel_tcp_close(stream);
+    };
+    auto client = [](void* arg) {
+        auto& state = *static_cast<Exchange*>(arg);
+        auto stream = keel_tcp_connect_loopback(keel_tcp_local_port(state.listener));
+        require(stream >= 0, "connect persistent HTTP client");
+        auto receive = [stream] {
+            auto* wire = keel_tcp_recv_http(stream, 128 * 1024);
+            require(wire && std::string_view(wire) == response,
+                    "persistent response returns at Content-Length without peer EOF");
+            std::free(const_cast<char*>(wire));
+        };
+        for (int i = 0; i < exchanges; ++i) {
+            require(keel_tcp_send_str(stream, request.data()) ==
+                        static_cast<int64_t>(request.size()), "send keep-alive request");
+            receive();
+        }
+        require(keel_tcp_send_str(stream, state.pipeline.c_str()) ==
+                    static_cast<int64_t>(state.pipeline.size()), "send pipelined HTTP requests");
+        receive();
+        receive();
+        keel_tcp_close(stream);
+    };
+    require(keel_ws_sched_spawn(sched, server, &test) == KEEL_SPAWN_OK &&
+                keel_ws_sched_spawn(sched, client, &test) == KEEL_SPAWN_OK &&
+                keel_ws_sched_wait_idle(sched, keel_monotonic_now_ns() + 15 * second_ns),
+            "thousands of HTTP exchanges complete on one socket and one worker");
+    keel_ws_sched_destroy(sched);
+    keel_tcp_close(test.listener);
+    require(keel_global_chunk_pool_stats().checked_out == baseline,
+            "persistent HTTP releases every per-exchange arena");
+}
+
+void test_http_incomplete_message() {
+    const auto listener = keel_tcp_listen_loopback(0);
+    const auto client = keel_tcp_connect_loopback(keel_tcp_local_port(listener));
+    const auto server = keel_tcp_accept(listener);
+    require(client >= 0 && server >= 0, "open HTTP stream to test truncated body");
+    const char* partial = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nab";
+    require(keel_tcp_send_str(client, partial) == static_cast<int64_t>(std::strlen(partial)),
+            "send a truncated HTTP body");
+    keel_tcp_close(client);
+    require(!keel_tcp_recv_http(server, 4096), "truncated HTTP body is distinct from clean EOF");
+    keel_tcp_close(server);
+    keel_tcp_close(listener);
+}
+
 void test_read_interleaving(bool work_stealing) {
     auto* reactor = keel_reactor_create();
     require(reactor, "reactor creation failed");
@@ -994,6 +1080,8 @@ int main() {
     test_socket_reactor(1);
     test_socket_reactor(4);
     test_udp_reactor();
+    test_http_keep_alive();
+    test_http_incomplete_message();
     test_reactor_deadlines_and_cancel();
 #if defined(_WIN32)
     test_reactor_socket_close_during_poll();
