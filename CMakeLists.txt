@@ -384,9 +384,11 @@ keel_add_runtime_test(sql)
 
 add_executable(keelc_tooling_ffi_tests tests/test_tooling_ffi.cpp)
 target_link_libraries(keelc_tooling_ffi_tests PRIVATE keel_driver)
+target_include_directories(keelc_tooling_ffi_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+add_dependencies(keelc_tooling_ffi_tests keelc)
 keel_enable_warnings(keelc_tooling_ffi_tests)
 keel_apply_rpath(keelc_tooling_ffi_tests)
 # The driver uses fixed names for temporary run artifacts.
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tooling-ffi-tests")
-add_test(NAME keelc_tooling_ffi_tests COMMAND keelc_tooling_ffi_tests
+add_test(NAME keelc_tooling_ffi_tests COMMAND keelc_tooling_ffi_tests "${_keel_public_exe}"
          WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tooling-ffi-tests")

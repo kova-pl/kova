@@ -1,7 +1,11 @@
+#include <cstdint>
+
 #include "keel/driver/driver.hpp"
 #include "keel/driver/query_session.hpp"
 #include "keel/sema/json.hpp"
 #include "keel/sema/query_engine.hpp"
+
+#include <llvm/Support/Program.h>
 
 #include <array>
 #include <chrono>
@@ -10,6 +14,7 @@
 #include <future>
 #include <initializer_list>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -81,6 +86,123 @@ std::string read(const fs::path& path) {
     std::ostringstream text;
     text << input.rdbuf();
     return text.str();
+}
+
+void test_public_cli(const FixtureDirectory& fixtures, const std::string& compiler) {
+    const auto invoke = [&](const std::vector<std::string>& arguments, const std::string& input = {}) {
+        const auto stdin_path = (fixtures.path / "stdin").string();
+        const auto stdout_path = (fixtures.path / "stdout").string();
+        const auto stderr_path = (fixtures.path / "stderr").string();
+        std::ofstream(stdin_path, std::ios::binary) << input;
+        fs::remove(stdout_path);
+        fs::remove(stderr_path);
+        std::vector<llvm::StringRef> argv{compiler};
+        for (const auto& arg : arguments) argv.emplace_back(arg);
+        const std::array<std::optional<llvm::StringRef>, 3> streams{stdin_path, stdout_path, stderr_path};
+        std::string error;
+        const auto status = llvm::sys::ExecuteAndWait(compiler, argv, std::nullopt, streams, 30, 0, &error);
+        require(status >= 0, "could not launch public keelc: " + error);
+        return CommandResult{status, read(stdout_path), read(stderr_path)};
+    };
+    const auto check = [&](const std::vector<std::string>& arguments) {
+        auto result = invoke(arguments);
+        require(result.status == 0, "public keelc " + arguments.front() + " failed: " + result.err);
+        return result.out;
+    };
+
+    require(check({"--version"}).find("(stage1 self-hosted)") != std::string::npos,
+            "the public compiler must be Stage-1");
+    const auto source = fixtures.write("analysis.keel", R"(package analysis
+/// A documented C export.
+@export(symbol: "double_value")
+pub fn twice(value: i64) -> i64 { return value * 2 }
+)");
+    const auto snapshot = check({"check", source.string(), "--emit-sema-json"});
+    require(snapshot == check({"check", source.string(), "--emit-sema-json"}),
+            "semantic snapshots must be deterministic");
+    const auto semantic = keel::sema::JsonReader(snapshot).read();
+    require(semantic.at("schema_version").number<int>() == 1 &&
+            semantic.at("files").items().at(0).at("package").text() == "analysis" &&
+            semantic.at("diagnostics").items().empty(), "invalid Stage-1 semantic snapshot");
+    bool function = false;
+    bool parameter = false;
+    for (const auto& symbol : semantic.at("symbols").items()) {
+        if (symbol.at("qualified_name").text() == "analysis.twice") {
+            function = symbol.at("kind").text() == "fn" &&
+                symbol.at("signature").text() == "fn twice(value: i64) -> i64" &&
+                symbol.at("doc").text() == "A documented C export." &&
+                symbol.at("line").number<int>() == 4 && symbol.at("length").number<int>() == 5 &&
+                symbol.at("is_pub").flag();
+        }
+        if (symbol.at("qualified_name").text() == "analysis.twice.value") {
+            parameter = symbol.at("kind").text() == "param" && symbol.at("type").text() == "i64";
+        }
+    }
+    require(function && parameter, "semantic snapshot must contain typed declarations and docs");
+    const auto header = fixtures.path / "public.h";
+    check({"build", source.string(), "--emit-c-header", header.string()});
+    require(read(header).find("int64_t double_value(int64_t value);") != std::string::npos,
+            "Stage-1 KIR export must appear in the C header");
+    require(check({"check", source.string(), "--emit-llvm", "-O3"}).find("@double_value") != std::string::npos,
+            "Stage-1 KIR must emit LLVM IR");
+    const auto graph = check({"check", source.string(), "--emit-mgr-graph=json"});
+    (void)keel::sema::JsonReader(graph).read();
+
+    const auto unresolved = fixtures.write("unresolved.keel",
+        "fn main() -> Unknown { return missing().field + 1 }\n");
+    require(check({"check", unresolved.string(), "--syntax-only", "--dump-ast"}).find("(fn main") != std::string::npos &&
+            invoke({"check", unresolved.string()}).status == 1,
+            "syntax-only must parse bodies independently of their semantic errors");
+    const auto malformed = fixtures.write("malformed.keel",
+        "fn main() -> Unknown { return missing().field + }\n");
+    const auto invalid = invoke({"check", malformed.string(), "--syntax-only", "--format=json"});
+    const auto diagnostic = keel::sema::JsonReader(invalid.out).read().at("diagnostics").items().at(0);
+    require(invalid.status == 1 && diagnostic.at("code").text() == "E0101" &&
+            diagnostic.at("offset").number<int>() > 30, "syntax-only must report errors after unresolved names");
+
+    const auto project = fixtures.path / "public project";
+    const auto dependency = fixtures.path / "support";
+    check({"init", project.string()});
+    check({"init", dependency.string(), "--lib"});
+    std::ofstream(dependency / "src/lib.keel") << "package support\npub fn answer() -> i64 { return 42 }\n";
+    std::ofstream(project / "keel.mod") << R"(.{name: "public_project", deps: .{support: .{path: "../support"}}})";
+    std::ofstream(project / "src/main.keel") << R"(package public_project
+import support
+extern "c" fn keel_argv(index: i64) -> String
+fn main() -> i64 {
+    assert_eq(answer(), 42)
+    println(unsafe { keel_argv(1) })
+    return 0
+}
+)";
+    check({"fetch", project.string()});
+    require(fs::is_regular_file(project / "keel.lock"), "fetch must publish the offline dependency lock");
+    check({"fetch", project.string(), "--offline"});
+    check({"check", project.string()});
+    check({"build", project.string(), "--release"});
+#if defined(_WIN32)
+    const auto app = "public_project.exe";
+#else
+    const auto app = "public_project";
+#endif
+    require(fs::is_regular_file(project / "keel-out/bin" / app), "missing project binary");
+    require(check({"run", project.string(), "-O0", "--", "literal space & apostrophe '"}) ==
+            "literal space & apostrophe '\n", "Stage-1 run must pass literal arguments to the child");
+    require(check({"test", project.string(), "-O3"}).find("[PASS] arithmetic") != std::string::npos,
+            "Stage-1 test must discover project tests");
+
+    std::string lsp;
+    for (const std::string_view body : {
+             R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})",
+             R"({"jsonrpc":"2.0","id":2,"method":"shutdown"})",
+             R"({"jsonrpc":"2.0","method":"exit"})"}) {
+        lsp += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + std::string(body);
+    }
+    const auto server = invoke({"lsp"}, lsp);
+    require(server.status == 0 && server.out.starts_with("Content-Length: ") &&
+            server.out.find("\"hoverProvider\":true") != std::string::npos &&
+            server.out.find("\"id\":2,\"result\":null") != std::string::npos,
+            "public keelc must dispatch an LSP stdio session");
 }
 
 void test_project_cli(const FixtureDirectory& fixtures) {
@@ -577,9 +699,11 @@ void test_semantic_query_session(const FixtureDirectory& fixtures) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const FixtureDirectory fixtures;
+        require(argc == 2, "expected the public keelc path from CTest");
+        test_public_cli(fixtures, argv[1]);
         test_project_cli(fixtures);
         test_lsp(fixtures);
         test_cli_optimization(fixtures);

@@ -33,8 +33,14 @@ root_dir="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 if ! build_dir="$(CDPATH= cd -- "$build_arg" && pwd -P)"; then
     exit 2
 fi
-stage0="$build_dir/keelc"
-stage1="$build_dir/keelc-stage1"
+suffix=
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) suffix=.exe ;;
+esac
+stage0="$build_dir/keelc-bootstrap$suffix"
+stage1="$build_dir/keelc$suffix"
+formatter=$stage1
+if $stage0_only; then formatter=$stage0; fi
 fixtures="$root_dir/tests/stage1_conformance"
 examples="$root_dir/examples"
 
@@ -53,7 +59,7 @@ require_compiler() {
 }
 
 case "$gate" in
-    fmt) require_compiler "$stage0" ;;
+    fmt) require_compiler "$formatter" ;;
     step12|all)
         require_compiler "$stage0"
         if ! $stage0_only; then
@@ -71,8 +77,8 @@ case "$gate" in
 esac
 
 # Stage-0 writes fixed-name build artifacts in the current directory.
-temp_dir="$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)"
-work_dir="$(mktemp -d "$temp_dir/keel-stage1-parity.XXXXXXXX")"
+work_dir="$(mktemp -d "$build_dir/keel-stage1-parity.XXXXXXXX")"
+export TMPDIR="$work_dir"
 trap 'rm -rf -- "$work_dir"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -414,11 +420,11 @@ verify_generators() {
 verify_format_roundtrip() {
     local source=$1 formatted="formatter/${1##*/}"
     cp -- "$source" "$formatted" &&
-        "$stage0" fmt "$formatted" &&
+        "$formatter" fmt "$formatted" &&
         cp -- "$formatted" "$formatted.once" &&
-        "$stage0" fmt "$formatted" &&
+        "$formatter" fmt "$formatted" &&
         diff -u "$formatted.once" "$formatted" &&
-        "$stage0" fmt --check "$formatted"
+        "$formatter" fmt --check "$formatted"
 }
 
 verify_fmt() {

@@ -2,52 +2,52 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BUILD_DIR="$(realpath "${1:-$ROOT_DIR/build}")"
+BUILD_DIR="$(cd "${1:-$ROOT_DIR/build}" && pwd -P)"
 
-cd "$ROOT_DIR"
-python3 scripts/gen_backend_rsp.py "$BUILD_DIR"
+echo "[1/5] keelc-bootstrap -> public keelc (Stage-1)"
+cmake --build "$BUILD_DIR" --target keelc
+cmp "$BUILD_DIR/keelc" "$BUILD_DIR/keelc-stage1"
 
-LINK_ARGS=()
-while IFS= read -r lib; do
-    [ -n "$lib" ] && LINK_ARGS+=("--link-lib=$lib")
-done < "$BUILD_DIR/keel_backend_libs.rsp"
+WORK_DIR="$(mktemp -d "$BUILD_DIR/bootstrap.XXXXXXXX")"
+trap 'rm -rf -- "$WORK_DIR"' EXIT
+export TMPDIR="$WORK_DIR"
+cd "$WORK_DIR"
 
-echo "[1/5] Stage-0 (C++) -> Stage-1 (Pure Keel)"
-"$BUILD_DIR/keelc" build stage1/keelc_s1.keel -o "$BUILD_DIR/keelc-stage1" "${LINK_ARGS[@]}"
+hello="$ROOT_DIR/examples/hello.keel"
+source="$ROOT_DIR/stage1/keelc_s1.keel"
 
-echo "[2/5] Functional check: Stage-1 -> examples/hello.keel"
-"$BUILD_DIR/keelc-stage1" build examples/hello.keel -o "$BUILD_DIR/.s1_hello"
-OUT1="$("$BUILD_DIR/.s1_hello")"
-[ "$OUT1" = "Hello, World!" ] || { echo "Unexpected Stage-1 hello output: $OUT1"; exit 1; }
+echo "[2/5] Functional check of public keelc"
+"$BUILD_DIR/keelc" --version | grep -E '^keelc [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
+"$BUILD_DIR/keelc" check "$hello" --emit-sema-json | python3 -c '
+import json, sys
+snapshot = json.load(sys.stdin)
+assert snapshot["schema_version"] == 1 and not snapshot["diagnostics"]
+assert any(symbol["kind"] == "fn" and symbol["name"] == "main" for symbol in snapshot["symbols"])
+'
+test "$("$BUILD_DIR/keelc" run "$hello")" = "Hello, World!"
 
-echo "[3/5] Stage-1 -> Stage-2 (self-hosting)"
-"$BUILD_DIR/keelc-stage1" build stage1/keelc_s1.keel \
+echo "[3/5] public keelc (Stage-1) -> keelc-stage2"
+"$BUILD_DIR/keelc" build "$source" \
     -o "$BUILD_DIR/keelc-stage2" \
     --emit-kir="$BUILD_DIR/stage2.kir" \
     --keep-obj="$BUILD_DIR/stage2.o" \
     --self-link
 
-echo "[4/5] Stage-2 -> Stage-3 (fixed point)"
-"$BUILD_DIR/keelc-stage2" build stage1/keelc_s1.keel \
+echo "[4/5] keelc-stage2 -> keelc-stage3"
+"$BUILD_DIR/keelc-stage2" build "$source" \
     -o "$BUILD_DIR/keelc-stage3" \
     --emit-kir="$BUILD_DIR/stage3.kir" \
     --keep-obj="$BUILD_DIR/stage3.o" \
     --self-link
+test "$("$BUILD_DIR/keelc-stage3" run "$hello")" = "Hello, World!"
 
-echo "[5/5] Fixed-Point SHA-256 Verification"
+echo "[5/5] Fixed-point SHA-256 and byte comparison"
 if command -v sha256sum >/dev/null 2>&1; then
     SHA256_CMD=(sha256sum)
 else
     SHA256_CMD=(shasum -a 256)
 fi
-"${SHA256_CMD[@]}" "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir"
-"${SHA256_CMD[@]}" "$BUILD_DIR/stage2.o" "$BUILD_DIR/stage3.o"
+"${SHA256_CMD[@]}" "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir" "$BUILD_DIR/stage2.o" "$BUILD_DIR/stage3.o"
 cmp "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir"
 cmp "$BUILD_DIR/stage2.o" "$BUILD_DIR/stage3.o"
-
-"$BUILD_DIR/keelc-stage3" build examples/hello.keel -o "$BUILD_DIR/.s3_hello"
-OUT3="$("$BUILD_DIR/.s3_hello")"
-[ "$OUT3" = "Hello, World!" ] || { echo "Unexpected Stage-3 hello output: $OUT3"; exit 1; }
-
-rm -f "$BUILD_DIR/.s1_hello" "$BUILD_DIR/.s3_hello"
-echo "Bootstrap fixed point verified: stage2.kir == stage3.kir and stage2.o == stage3.o!"
+echo "Bootstrap fixed point verified: stage2.kir == stage3.kir and stage2.o == stage3.o"
