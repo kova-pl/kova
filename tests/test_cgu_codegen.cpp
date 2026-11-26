@@ -1,6 +1,9 @@
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/llvm_backend.hpp"
 
+#include <llvm/Object/ObjectFile.h>
+#include <llvm/Support/Error.h>
+
 #include <cstdlib>
 #include <charconv>
 #include <filesystem>
@@ -105,9 +108,9 @@ struct LinkResult {
 };
 
 LinkResult build_kir(const std::string& kir, const std::filesystem::path& executable,
-                     const char* keep_object) {
+                     const char* keep_object, int level = 0) {
     const int code = static_cast<int>(keel_backend_link_kir_ex(
-        kir.c_str(), executable.string().c_str(), keep_object, 0, 0, nullptr, 0, 0));
+        kir.c_str(), executable.string().c_str(), keep_object, level, 0, nullptr, 0, 0));
     LinkResult result;
     result.code = code;
     result.timings = keel_backend_last_timings_json();
@@ -116,6 +119,31 @@ LinkResult build_kir(const std::string& kir, const std::filesystem::path& execut
     result.misses = json_integer(result.timings, "cgu_misses");
     result.codegen_ms = static_cast<double>(json_integer(result.timings, "llvm_codegen_us")) / 1000.0;
     return result;
+}
+
+bool has_global_symbol(const std::filesystem::path& object, std::string_view suffix) {
+    auto binary = llvm::object::createBinary(object.string());
+    if (!binary) {
+        llvm::consumeError(binary.takeError());
+        return false;
+    }
+    const auto* file = llvm::dyn_cast<llvm::object::ObjectFile>(binary->getBinary());
+    if (!file) return false;
+    for (const auto symbol : file->symbols()) {
+        auto name = symbol.getName();
+        if (!name) {
+            llvm::consumeError(name.takeError());
+            continue;
+        }
+        auto flags = symbol.getFlags();
+        if (!flags) {
+            llvm::consumeError(flags.takeError());
+            continue;
+        }
+        if (name->ends_with(suffix) && (*flags & llvm::object::SymbolRef::SF_Global))
+            return true;
+    }
+    return false;
 }
 
 void test_kir_source_locations(const std::filesystem::path& work) {
@@ -165,6 +193,28 @@ ENDFN
     }
 }
 
+void test_host_entry_symbols(const std::filesystem::path& work) {
+    constexpr std::string_view kir = R"(KIR 2
+FN stage1_analyze_snapshot i64 entry:i64 overlay:i64 lints:i64
+RET (var entry)
+ENDFN
+FN stage1_analyzer_available i64
+RET (int 1)
+ENDFN
+FN main i64
+RET (int 0)
+ENDFN
+)";
+    const auto object = work / "host-entry.o";
+    const auto built = build_kir(std::string(kir), work / "host-entry", object.string().c_str(), 2);
+    check(built.code == 0, "release KIR with host bridge entries compiles");
+    if (built.code != 0) return;
+    check(has_global_symbol(object, "keel_fn_stage1_analyze_snapshot"),
+          "Stage-1 analyzer entry keeps external linkage");
+    check(has_global_symbol(object, "keel_fn_stage1_analyzer_available"),
+          "Stage-1 analyzer probe keeps external linkage");
+}
+
 }  // namespace
 
 int main() {
@@ -185,6 +235,7 @@ int main() {
 #endif
 
     test_kir_source_locations(work);
+    test_host_entry_symbols(work);
 
     const auto original = build_synthetic_kir(false);
     const auto mutated = build_synthetic_kir(true);

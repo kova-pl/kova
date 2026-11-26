@@ -831,10 +831,13 @@ private:
             std::string sym_name = fn.is_extern && !fn.from_metadata ? fn.name : "keel_fn_" + fn.name;
             // Single-module builds can keep every non-exported Keel function
             // internal, enabling LLD dead stripping and stronger local
-            // optimization. Sharded Debug builds still need cross-CGU symbols,
-            // and the runtime dispatch entry is referenced from C.
-            const bool internal = internalize_ && shard_count_ <= 1 && !fn.is_extern && fn.name != "main" &&
-                fn.name != "keel_vthread_entry" && fn.export_symbol.empty();
+            // optimization. Sharded Debug builds still need cross-CGU symbols.
+            // The runtime dispatch and Stage-1 analyzer entries are resolved
+            // from C, so they must stay externally visible.
+            const bool host_entry = fn.name == "main" || fn.name == "keel_vthread_entry" ||
+                fn.name == "stage1_analyze_snapshot" || fn.name == "stage1_analyzer_available";
+            const bool internal = internalize_ && shard_count_ <= 1 && !fn.is_extern && !host_entry &&
+                fn.export_symbol.empty();
             auto* lfn = llvm::Function::Create(ft,
                                                internal ? llvm::GlobalValue::InternalLinkage
                                                         : llvm::GlobalValue::ExternalLinkage,

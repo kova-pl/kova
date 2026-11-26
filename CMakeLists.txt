@@ -436,6 +436,7 @@ add_test(NAME keelc_lint_check_tests COMMAND keelc_lint_check_tests "${_keel_pub
 
 add_executable(keelc_cgu_codegen_tests tests/test_cgu_codegen.cpp)
 target_link_libraries(keelc_cgu_codegen_tests PRIVATE keel_driver)
+target_include_directories(keelc_cgu_codegen_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(keelc_cgu_codegen_tests PRIVATE KEEL_VERIFY_LLVM_IR=1)
 keel_enable_warnings(keelc_cgu_codegen_tests)
 keel_apply_rpath(keelc_cgu_codegen_tests)
