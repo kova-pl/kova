@@ -1,0 +1,357 @@
+//! Scripted loopback peer for Redis binary framing and reply ordering.
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.net.{TcpListener, TcpStream, NetErr}
+import std.redis
+import std.sync.{Channel}
+import std.task.{TaskMgr, worker_index, monotonic_now_ns}
+
+fn require(label: String, ok: bool) -> void {
+    if !ok { println("FAIL: " ++ label) }
+    assert_eq(if ok { 1 } else { 0 }, 1)
+}
+
+fn fail(label: String) -> void { require(label, false) }
+
+fn wire_bytes(text: String) -> ByteBuffer {
+    return Bytes.from_str(text) catch |_| {
+        fail("mock byte allocation")
+        return wire_bytes("")
+    }
+}
+
+fn binary_value() -> ByteBuffer {
+    let buffer = wire_bytes("")
+    buffer.push_byte(0) catch |_| { fail("mock byte append") }
+    buffer.append_str("KEEL\r\n") catch |_| { fail("mock byte append") }
+    buffer.push_byte(0) catch |_| { fail("mock byte append") }
+    return buffer
+}
+
+fn expect_bytes(stream: TcpStream, expected: ByteBuffer, label: String) -> Result[void, NetErr] {
+    let data = wire_bytes("")
+    defer data.destroy()
+    while data.len() < expected.len() {
+        let part = try stream.recv_bytes(expected.len() - data.len())
+        require("request did not end early: " ++ label, !part.is_empty())
+        data.append_bytes(part) catch |_| { fail("mock receive append") }
+        part.destroy()
+    }
+    require("wire request: " ++ label, data.eq(expected))
+    return Ok(void)
+}
+
+fn expect(stream: TcpStream, expected: String, label: String) -> Result[void, NetErr] {
+    let data = wire_bytes(expected)
+    defer data.destroy()
+    return expect_bytes(stream, data, label)
+}
+
+fn fragmented(stream: TcpStream, frame: ByteBuffer) -> Result[void, NetErr] {
+    let mut offset = 0
+    let mut width = 1
+    while offset < frame.len() {
+        let count = if width < frame.len() - offset { width } else { frame.len() - offset }
+        let chunk = frame.slice(offset, offset + count) catch |_| {
+            fail("mock fragment allocation")
+            return Err(NetErr.IoFailed)
+        }
+        let result = stream.send_bytes(chunk)
+        chunk.destroy()
+        require("fragment written", try result == count)
+        offset += count
+        width = if width == 3 { 1 } else { width + 1 }
+    }
+    return Ok(void)
+}
+
+fn reply(stream: TcpStream, text: String) -> Result[void, NetErr] {
+    let data = wire_bytes(text)
+    defer data.destroy()
+    return fragmented(stream, data)
+}
+
+fn exchange(stream: TcpStream, request: String, response: String, label: String) -> Result[void, NetErr] {
+    try expect(stream, request, label)
+    return reply(stream, response)
+}
+
+fn serve_session(stream: TcpStream) -> Result[void, NetErr] {
+    try exchange(stream, "*1\r\n$4\r\nPING\r\n", "+PONG\r\n", "PING")
+    try exchange(stream, "*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n", "+OK\r\n", "AUTH password")
+    try exchange(stream, "*3\r\n$4\r\nAUTH\r\n$5\r\nalice\r\n$6\r\nsecret\r\n", "+OK\r\n", "AUTH user")
+    try exchange(stream, "*3\r\n$3\r\nSET\r\n$8\r\ngreeting\r\n$3\r\n猫\r\n", "+OK\r\n", "SET UTF-8")
+    try exchange(stream, "*2\r\n$3\r\nGET\r\n$8\r\ngreeting\r\n", "$3\r\n猫\r\n", "GET UTF-8")
+    try exchange(stream, "*4\r\n$5\r\nSETEX\r\n$3\r\nttl\r\n$2\r\n30\r\n$1\r\nx\r\n", "+OK\r\n", "SETEX")
+    try exchange(stream, "*3\r\n$6\r\nEXPIRE\r\n$3\r\nttl\r\n$1\r\n5\r\n", ":1\r\n", "EXPIRE")
+    try exchange(stream, "*2\r\n$3\r\nDEL\r\n$3\r\nttl\r\n", ":1\r\n", "DEL")
+    try exchange(stream, "*4\r\n$4\r\nHSET\r\n$1\r\nh\r\n$1\r\nf\r\n$1\r\nv\r\n", ":1\r\n", "HSET")
+    try exchange(stream, "*3\r\n$4\r\nHGET\r\n$1\r\nh\r\n$1\r\nf\r\n", "$1\r\nv\r\n", "HGET")
+    try exchange(stream, "*3\r\n$5\r\nLPUSH\r\n$1\r\nl\r\n$1\r\nv\r\n", ":1\r\n", "LPUSH")
+    try exchange(stream, "*2\r\n$4\r\nRPOP\r\n$1\r\nl\r\n", "$1\r\nv\r\n", "RPOP")
+
+    let data = binary_value()
+    defer data.destroy()
+    let set = wire_bytes("*3\r\n$3\r\nSET\r\n$3\r\nbin\r\n$8\r\n")
+    defer set.destroy()
+    set.append_bytes(data) catch |_| { fail("mock binary SET") }
+    set.append_str("\r\n") catch |_| { fail("mock binary SET terminator") }
+    try expect_bytes(stream, set, "SET binary")
+    try reply(stream, "+OK\r\n")
+    let bulk = wire_bytes("$8\r\n")
+    defer bulk.destroy()
+    bulk.append_bytes(data) catch |_| { fail("mock binary GET") }
+    bulk.append_str("\r\n") catch |_| { fail("mock binary GET terminator") }
+    let mut reads = 0
+    while reads < 2 {
+        try expect(stream, "*2\r\n$3\r\nGET\r\n$3\r\nbin\r\n", "GET binary")
+        try fragmented(stream, bulk)
+        reads += 1
+    }
+    try exchange(stream, "*1\r\n$7\r\nUNKNOWN\r\n", "-ERR direct\r\n", "direct server error")
+
+    // No replies until all ten commands have arrived.
+    try expect(stream, "*2\r\n$3\r\nGET\r\n$1\r\na\r\n" ++
+        "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\nb\r\n" ++
+        "*2\r\n$3\r\nDEL\r\n$3\r\nold\r\n" ++
+        "*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n" ++
+        "*1\r\n$5\r\nBOGUS\r\n" ++
+        "*2\r\n$3\r\nGET\r\n$7\r\nmissing\r\n" ++
+        "*2\r\n$6\r\nEXISTS\r\n$1\r\na\r\n" ++
+        "*3\r\n$6\r\nZSCORE\r\n$1\r\nz\r\n$1\r\nm\r\n" ++
+        "*1\r\n$4\r\nEXEC\r\n" ++
+        "*4\r\n$6\r\nLRANGE\r\n$1\r\nl\r\n$1\r\n0\r\n$2\r\n-1\r\n", "whole pipeline")
+
+    try reply(stream, "$3\r\none\r\n+OK\r\n:2\r\n" ++
+        "|1\r\n+source\r\n+mock\r\n>2\r\n+notice\r\n+push\r\n" ++
+        "%2\r\n+proto\r\n:3\r\n+ready\r\n#t\r\n" ++
+        "-ERR middle\r\n$-1\r\n#f\r\n,-1.25e+3\r\n*-1\r\n" ++
+        "*?\r\n_\r\n~1\r\n:9223372036854775807\r\n" ++
+        "(-9223372036854775809\r\n=7\r\ntxt:abc\r\n!3\r\nbad\r\n" ++
+        "$?\r\n;1\r\na\r\n;2\r\nbc\r\n;0\r\n.\r\n")
+    try exchange(stream, "*1\r\n$4\r\nPING\r\n", "|1\r\n+ttl\r\n:5\r\n+PONG\r\n", "after pipeline")
+    return exchange(stream, "*2\r\n$3\r\nGET\r\n$3\r\nbad\r\n", "$3\r\none\rX", "malformed bulk")
+}
+
+fn serve(ready: Channel) -> Result[void, NetErr] {
+    let mut listener = try TcpListener.bind("127.0.0.1", 0)
+    defer { listener.close() }
+    ready.send(listener.port) catch |_| { fail("publish Redis port") }
+    {
+        let mut stream = try listener.accept()
+        defer { stream.close() }
+        try serve_session(stream)
+    }
+    {
+        let mut stream = try listener.accept()
+        defer { stream.close() }
+        try exchange(stream, "*1\r\n$4\r\nPING\r\n", "$16777216\r\n", "oversize declaration")
+    }
+    {
+        let mut stream = try listener.accept()
+        defer { stream.close() }
+        let mut nested = "+"
+        let mut i = 0
+        while i < 33 {
+            nested = "*1\r\n" ++ nested
+            i += 1
+        }
+        try expect(stream, "*1\r\n$4\r\nPING\r\n", "too deeply nested")
+        try reply(stream, nested)
+    }
+    return Ok(void)
+}
+
+fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+    require("Redis mock virtual thread", entry == 1 && worker_index() >= 0)
+    let channel = Channel.from_task_arg(arg) orelse {
+        fail("borrow Redis channel")
+        return
+    }
+    serve(channel) catch |_| { fail("Redis mock I/O") }
+}
+
+fn queue(batch: RedisPipeline, args: Vec[RedisArg], words: [4]String, count: i64) -> Result[void, RedisErr] {
+    args.clear()
+    let mut i = 0
+    while i < count {
+        args.push(RedisArg.Text(words[i]))
+        i += 1
+    }
+    return batch.queue(args)
+}
+
+fn item(replies: RedisReplies, index: i64) -> RedisValue {
+    return replies.get(index) orelse {
+        fail("missing Redis pipeline reply")
+        return RedisValue.Null
+    }
+}
+
+fn at(items: Vec[RedisValue], index: i64) -> RedisValue {
+    return items.get(index) orelse {
+        fail("missing Redis aggregate item")
+        return RedisValue.Null
+    }
+}
+
+fn is_text(value: RedisValue, expected: String) -> bool {
+    return match value {
+        RedisValue.Simple(text) => text == expected,
+        RedisValue.Bulk(bytes) => match bytes.to_str() {
+            Ok(text) => text == expected,
+            Err(_) => false,
+        },
+        _ => false,
+    }
+}
+
+fn pipeline_test(client: RedisClient) -> Result[void, RedisErr] {
+    let batch = RedisPipeline.create()
+    defer batch.destroy()
+    let args = Vec[RedisArg].create()
+    defer args.destroy()
+    try queue(batch, args, ["GET", "a", "", ""], 2)
+    try queue(batch, args, ["SET", "a", "b", ""], 3)
+    try queue(batch, args, ["DEL", "old", "", ""], 2)
+    try queue(batch, args, ["HELLO", "3", "", ""], 2)
+    try queue(batch, args, ["BOGUS", "", "", ""], 1)
+    try queue(batch, args, ["GET", "missing", "", ""], 2)
+    try queue(batch, args, ["EXISTS", "a", "", ""], 2)
+    try queue(batch, args, ["ZSCORE", "z", "m", ""], 3)
+    try queue(batch, args, ["EXEC", "", "", ""], 1)
+    try queue(batch, args, ["LRANGE", "l", "0", "-1"], 4)
+    require("queued 10 commands", batch.len() == 10)
+    let replies = try client.flush(batch)
+    defer replies.destroy()
+    require("10 associated replies", replies.len() == 10 && batch.len() == 0)
+    require("pipeline bulk", is_text(item(replies, 0), "one"))
+    require("pipeline simple", is_text(item(replies, 1), "OK"))
+    require("pipeline integer", item(replies, 2) == RedisValue.Int(2))
+    if let RedisValue.Map(pairs) = item(replies, 3) {
+        require("map", pairs.len() == 4 && is_text(at(pairs, 0), "proto") &&
+            at(pairs, 1) == RedisValue.Int(3) && is_text(at(pairs, 2), "ready") &&
+            at(pairs, 3) == RedisValue.Bool(true))
+    } else { fail("expected map") }
+    require("pipeline middle error", item(replies, 4) == RedisValue.ServerError("ERR middle"))
+    require("null bulk", item(replies, 5) == RedisValue.Null)
+    require("false", item(replies, 6) == RedisValue.Bool(false))
+    require("double", item(replies, 7) == RedisValue.Double("-1.25e+3"))
+    require("null array", item(replies, 8) == RedisValue.Null)
+    if let RedisValue.Array(items) = item(replies, 9) {
+        require("streamed array", items.len() == 6 && at(items, 0) == RedisValue.Null)
+        if let RedisValue.Set(values) = at(items, 1) {
+            require("set", values.len() == 1 && at(values, 0) == RedisValue.Int(9223372036854775807))
+        } else { fail("expected set") }
+        require("big number", at(items, 2) == RedisValue.BigNumber("-9223372036854775809"))
+        if let RedisValue.Verbatim(bytes) = at(items, 3) {
+            require("verbatim", (bytes.to_str() catch |_| { "" }) == "txt:abc")
+        } else { fail("expected verbatim") }
+        if let RedisValue.BlobError(bytes) = at(items, 4) {
+            require("blob error", (bytes.to_str() catch |_| { "" }) == "bad")
+        } else { fail("expected blob error") }
+        require("streamed bulk", is_text(at(items, 5), "abc"))
+    } else { fail("expected streamed array") }
+
+    let pushes = client.take_pushes() orelse {
+        fail("missing push")
+        return Err(RedisErr.Protocol)
+    }
+    defer pushes.destroy()
+    require("one out-of-band push", pushes.len() == 1)
+    if let RedisValue.Push(values) = item(pushes, 0).data() {
+        require("push retained", values.len() == 2 && is_text(at(values, 1), "push"))
+    } else { fail("expected push") }
+    return Ok(void)
+}
+
+fn client_test(port: i64) -> Result[void, RedisErr] {
+    let client = try RedisClient.connect("127.0.0.1", port)
+    defer { client.close() }
+    require("PING", try client.ping() == "PONG")
+    try client.auth("secret")
+    try client.auth_user("alice", "secret")
+    try client.set("greeting", "猫")
+    require("GET UTF-8", try client.get("greeting") == Some("猫"))
+    try client.set_ex("ttl", "x", 30)
+    require("EXPIRE", try client.expire("ttl", 5))
+    require("DEL", try client.del("ttl") == 1)
+    require("HSET", try client.hset("h", "f", "v") == 1)
+    require("HGET", try client.hget("h", "f") == Some("v"))
+    require("LPUSH", try client.lpush("l", "v") == 1)
+    require("RPOP", try client.rpop("l") == Some("v"))
+
+    let data = binary_value()
+    defer data.destroy()
+    try client.set_bytes("bin", data)
+    let received = (try client.get_bytes("bin")) orelse {
+        fail("missing binary GET")
+        return Err(RedisErr.Protocol)
+    }
+    require("binary round trip", received.eq(data))
+    received.destroy()
+    require("binary value rejected as text", match client.get("bin") {
+        Err(error) => error == RedisErr.InvalidUtf8,
+        Ok(_) => false,
+    })
+
+    let args = Vec[RedisArg].create()
+    defer args.destroy()
+    args.push(RedisArg.Text("UNKNOWN"))
+    require("raw command returns server error", match client.command(args) {
+        Err(error) => error == RedisErr.Server("ERR direct"),
+        Ok(_) => false,
+    })
+    try pipeline_test(client)
+    require("same connection after pipeline", try client.ping() == "PONG")
+    require("malformed CRLF", match client.get("bad") {
+        Err(error) => error == RedisErr.Protocol,
+        Ok(_) => false,
+    })
+    require("malformed connection closed", match client.ping() {
+        Err(error) => error == RedisErr.Closed,
+        Ok(_) => false,
+    })
+
+    let mut attempt = 0
+    while attempt < 2 {
+        let bounded = try RedisClient.connect("127.0.0.1", port)
+        defer { bounded.close() }
+        require("wire size/depth cap " ++ fmt_i64(attempt), match bounded.ping() {
+            Err(error) => error == RedisErr.FrameTooLarge,
+            Ok(_) => false,
+        })
+        attempt += 1
+    }
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    let ready = Channel.create(1)
+    defer ready.destroy()
+    let mgr = TaskMgr.isolated(1, 2)
+    defer mgr.destroy()
+    mgr.spawn(1, ready.task_arg()) catch |_| { fail("spawn Redis mock") }
+    let port = ready.recv() catch |_| {
+        fail("receive Redis port")
+        return 1
+    }
+    client_test(port) catch |error| {
+        println(match error {
+            RedisErr.Network(_) => "Network",
+            RedisErr.Tls(_) => "Tls",
+            RedisErr.Protocol => "Protocol",
+            RedisErr.Server(message) => message,
+            RedisErr.FrameTooLarge => "FrameTooLarge",
+            RedisErr.InvalidUtf8 => "InvalidUtf8",
+            RedisErr.OutOfMemory => "OutOfMemory",
+            RedisErr.Closed => "Closed",
+        })
+        fail("Redis client fixture")
+    }
+    require("Redis mock joined", mgr.join(monotonic_now_ns() + 5000000000) && mgr.completed() == 1)
+    println("std.redis PASS")
+    return 0
+}
