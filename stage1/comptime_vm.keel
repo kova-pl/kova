@@ -65,8 +65,8 @@ fn comptime_step(vm: ComptimeVM, pos: i64, depth: i64) -> bool {
         comptime_fail(vm, pos, "E0812", "comptime exceeded 1000000 steps")
         return false
     }
-    if depth >= 128 {
-        comptime_fail(vm, pos, "E0813", "comptime stack limit exceeded")
+    if depth >= 64 {
+        comptime_fail(vm, pos, "E0813", "comptime recursion depth exceeded 64")
         return false
     }
     write_state_cell(vm.remaining, left - 1)
@@ -208,6 +208,68 @@ fn comptime_integer(vm: ComptimeVM, pos: i64, op: i64, a: i64, b: i64) -> Compti
     return comptime_void()
 }
 
+fn comptime_mask_integer(bits: i64, ty: i64) -> i64 {
+    let width: i64 = integer_bit_width(ty)
+    if width <= 0 || width >= 64 { return bits }
+    let modulus: i64 = 1 << width
+    let mut value: i64 = bits % modulus
+    if value < 0 { value += modulus }
+    if !is_unsigned_type(ty) && value >= modulus / 2 { value -= modulus }
+    return value
+}
+
+fn comptime_bitwise(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right: ComptimeValue) -> ComptimeValue {
+    let ty: i64 = left.ty
+    let width: i64 = integer_bit_width(ty)
+    if width <= 0 || width > 64 {
+        return comptime_not_allowed(vm, pos, "apply this bitwise operator")
+    }
+    let a: i64 = comptime_mask_integer(left.bits, ty)
+    let b: i64 = comptime_mask_integer(right.bits, ty)
+    let mut bits: i64 = 0
+    if op == 38 {
+        bits = a & b
+    } else if op == 124 {
+        bits = a | b
+    } else {
+        bits = a ^ b
+    }
+    return comptime_value(ty, comptime_mask_integer(bits, ty), "")
+}
+
+fn comptime_shift(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right: ComptimeValue) -> ComptimeValue {
+    let ty: i64 = left.ty
+    let width: i64 = integer_bit_width(ty)
+    if width <= 0 || width > 64 {
+        return comptime_not_allowed(vm, pos, "apply this shift operator")
+    }
+    if right.bits < 0 || right.bits >= width {
+        comptime_fail(vm, pos, "E0813", "comptime shift count out of range")
+        return comptime_void()
+    }
+    let count: i64 = right.bits
+    let value: i64 = comptime_mask_integer(left.bits, ty)
+    let mut bits: i64 = 0
+    if op == 256 {
+        bits = ((value as u64) << (count as u64)) as i64
+    } else if is_unsigned_type(ty) {
+        bits = ((value as u64) >> (count as u64)) as i64
+    } else {
+        bits = value >> count
+    }
+    return comptime_value(ty, comptime_mask_integer(bits, ty), "")
+}
+
+fn comptime_bitwise_not(vm: ComptimeVM, pos: i64, value: ComptimeValue) -> ComptimeValue {
+    let ty: i64 = value.ty
+    let width: i64 = integer_bit_width(ty)
+    if width <= 0 || width > 64 {
+        return comptime_not_allowed(vm, pos, "apply unary `~`")
+    }
+    let bits: i64 = ~comptime_mask_integer(value.bits, ty)
+    return comptime_value(ty, comptime_mask_integer(bits, ty), "")
+}
+
 fn comptime_hex_mantissa(value: i64) -> String {
     let digits: i64 = ivec_new()
     let out: i64 = buf_new()
@@ -300,6 +362,12 @@ fn comptime_binary(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right
         return comptime_value(1, 0, left.text ++ right.text)
     }
     if is_integer_type(left.ty) && is_integer_type(right.ty) {
+        if op == 38 || op == 124 || op == 94 {
+            return comptime_bitwise(vm, pos, op, left, right)
+        }
+        if op == 256 || op == 257 {
+            return comptime_shift(vm, pos, op, left, right)
+        }
         return comptime_integer(vm, pos, op, left.bits, right.bits)
     }
     return comptime_not_allowed(vm, pos, "apply this operator to the operands")
@@ -523,7 +591,7 @@ fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: 
         return value
     }
     let kind: i64 = peek_kind(st)
-    if kind == 45 || kind == 33 {
+    if kind == 45 || kind == 33 || kind == 126 {
         advance(st)
         if kind == 45 && peek_kind(st) == 2 {
             let number: i64 = cur_pos(st)
@@ -534,6 +602,10 @@ fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: 
         let value: ComptimeValue = comptime_primary(vm, frame, enabled, depth + 1)
         if !enabled { return comptime_void() }
         if kind == 33 { return comptime_bool(!comptime_truth(vm, pos, value)) }
+        if kind == 126 {
+            if !is_integer_type(value.ty) { return comptime_not_allowed(vm, pos, "apply unary `~`") }
+            return comptime_bitwise_not(vm, pos, value)
+        }
         if is_float_type(value.ty) {
             return comptime_float(vm, pos, value.ty, -comptime_float_operand(value))
         }
@@ -683,7 +755,8 @@ fn comptime_statement(vm: ComptimeVM, frame: ComptimeFrame, depth: i64) -> Compt
         return comptime_void()
     }
     let op: i64 = peek_kind_at(st, 1)
-    if peek_kind(st) == 1 && (op == 61 || op == 18 || op == 19) {
+    if peek_kind(st) == 1 && (op == 61 || op == 18 || op == 19 ||
+        op == 261 || op == 262 || op == 263 || op == 264 || op == 265) {
         let index: i64 = comptime_local(frame, peek_text(st))
         let slot: i64 = ivec_get(frame.values, index)
         if index < 0 || ivec_get(slot, 4) == 0 {
@@ -696,6 +769,11 @@ fn comptime_statement(vm: ComptimeVM, frame: ComptimeFrame, depth: i64) -> Compt
         if op != 61 {
             let mut operation: i64 = 43
             if op == 19 { operation = 45 }
+            if op == 261 { operation = 38 }
+            if op == 262 { operation = 124 }
+            if op == 263 { operation = 94 }
+            if op == 264 { operation = 256 }
+            if op == 265 { operation = 257 }
             value = comptime_binary(vm, pos, operation, previous, value)
         }
         comptime_store(slot, comptime_coerce(vm, pos, previous.ty, value))
