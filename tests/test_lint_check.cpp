@@ -17,6 +17,10 @@
 #include <utility>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
+
 namespace {
 
 namespace fs = std::filesystem;
@@ -532,6 +536,108 @@ void test_baseline_stale_prune(const std::string& compiler) {
     require(ledger.at("entries").items().empty(), "pruned baseline must contain no stale entries");
 }
 
+constexpr std::string_view kScopedTail = R"(package scoped.%s
+
+pub fn build_batch(items: i64) -> String {
+    let mut text = ""
+    let mut i = 0
+    while i < items {
+        text = text ++ "x"
+        i = i + 1
+    }
+    return text
+}
+)";
+
+std::string scoped_source(std::string_view name) {
+    auto text = std::string(kScopedTail);
+    const auto marker = text.find("%s");
+    if (marker != std::string::npos) text.replace(marker, 2, name);
+    return text;
+}
+
+void test_baseline_update_is_scoped(const std::string& compiler) {
+    FixtureDirectory fixture;
+    fixture.write("keel.mod", ".{name: \"scoped\"}\n");
+    const auto first = fixture.write("src/a.keel", scoped_source("a"));
+    const auto second = fixture.write("src/b.keel", scoped_source("b"));
+    const auto baseline_path = fixture.path / "keel.baseline.json";
+
+    const auto first_lint = run_lint(compiler, {first.string(), "--format=json"});
+    const auto second_lint = run_lint(compiler, {second.string(), "--format=json"});
+    const auto first_id = warning_field(first_lint.out, "W_TAIL_ALLOC_IN_LOOP", "finding_id");
+    const auto second_id = warning_field(second_lint.out, "W_TAIL_ALLOC_IN_LOOP", "finding_id");
+    require(!first_id.empty() && !second_id.empty() && first_id != second_id,
+            "scoped baseline fixtures need distinct findings");
+    require(run_lint(compiler, {first.string(), "--ack", first_id,
+                                "--reason", "first reviewed"}).code == 0,
+            "acknowledging a.keel must succeed");
+    require(run_lint(compiler, {second.string(), "--ack", second_id,
+                                "--reason", "second reviewed"}).code == 0,
+            "acknowledging b.keel must succeed");
+
+    const auto updated = run_lint(compiler, {first.string(), "--update-baseline", "--format=json"});
+    require(updated.code == 0, "--update-baseline must succeed: " + updated.err);
+    const auto updated_document = JsonReader(updated.out).read();
+    require(updated_document.at("stale_baseline_count").number<int>().value_or(-1) == 0,
+            "linting a.keel must not report b.keel's baseline as stale");
+    require(!warning_rules(updated.out).contains("W_STALE_BASELINE_ENTRY"),
+            "scoped update must not emit W_STALE_BASELINE_ENTRY for b.keel");
+
+    const auto ledger = JsonReader(read_file(baseline_path)).read();
+    bool kept_first = false;
+    bool kept_second = false;
+    for (const auto& entry : ledger.at("entries").items()) {
+        if (entry.at("id").text() == first_id) {
+            kept_first = true;
+            require(entry.at("file").text() == "src/a.keel",
+                    "a.keel entry must stay scoped to src/a.keel");
+        }
+        if (entry.at("id").text() == second_id) {
+            kept_second = true;
+            require(entry.at("file").text() == "src/b.keel",
+                    "b.keel entry must stay scoped to src/b.keel");
+        }
+    }
+    require(kept_first && kept_second,
+            "linting a.keel --update-baseline must preserve b.keel entries");
+}
+
+void test_lint_does_not_mutate_source(const std::string& compiler) {
+    FixtureDirectory fixture;
+    fixture.write("keel.mod", ".{name: \"readonly\"}\n");
+    const auto main = fixture.write("src/main.keel",
+        "package readonly.main\n"
+        "\n"
+        "@allow(W_TAIL_ALLOC_IN_LOOP, reason: \"bounded cold path\")\n"
+        "pub fn build_batch(items: i64) -> String {\n"
+        "    let mut text = \"\"\n"
+        "    let mut i = 0\n"
+        "    while i < items {\n"
+        "        text = text ++ \"x\"\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return text\n"
+        "}\n");
+    const auto before_content = read_file(main);
+    const auto before_time = fs::last_write_time(main);
+#if !defined(_WIN32)
+    struct stat before_stat {};
+    require(::stat(main.c_str(), &before_stat) == 0, "could not stat lint fixture");
+#endif
+
+    const auto linted = run_lint(compiler, {main.string(), "--format=json"});
+    require(linted.code == 0, "read-only lint must succeed: " + linted.err);
+    require(read_file(main) == before_content, "lint must not rewrite user source");
+    require(fs::last_write_time(main) == before_time, "lint must not touch source mtime");
+#if !defined(_WIN32)
+    struct stat after_stat {};
+    require(::stat(main.c_str(), &after_stat) == 0, "could not restat lint fixture");
+    require(before_stat.st_ino == after_stat.st_ino,
+            "lint must not replace the user source inode");
+#endif
+}
+
 void test_ai_hints_and_hard_error_immunity(const std::string& compiler) {
     FixtureDirectory fixture;
     fixture.write("keel.mod", ".{name: \"aidemo\"}\n");
@@ -781,6 +887,8 @@ int main(int argc, char** argv) {
         test_finding_ids_and_inline_allow(compiler);
         test_baseline_ack_workflow(compiler);
         test_baseline_stale_prune(compiler);
+        test_baseline_update_is_scoped(compiler);
+        test_lint_does_not_mutate_source(compiler);
         test_ai_hints_and_hard_error_immunity(compiler);
         test_check_recursive_targets(compiler);
         test_check_all_targets(compiler);
