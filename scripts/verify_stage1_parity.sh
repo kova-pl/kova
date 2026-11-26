@@ -570,6 +570,43 @@ verify_stage1_v02_case() {
     fi
 }
 
+verify_wa55_bmeta_closure() (
+    local fixture="$fixtures/wa55_bmeta_closure"
+    local package_dir=wa55-bmeta
+    mkdir -- "$package_dir" || exit 1
+    cp -- "$fixture/upstream.keel" "$package_dir/" || exit 1
+    "$stage1" check "$package_dir/upstream.keel" --emit-bmeta > "$package_dir/upstream.bmeta" || exit 1
+    "$stage1" check "$fixture/upstream_changed.keel" --emit-bmeta > "$package_dir/changed.bmeta" || exit 1
+    if ! cmp -s "$package_dir/upstream.bmeta" "$package_dir/changed.bmeta"; then
+        printf '  Unreferenced private pure helper changed the metadata bytes\n' >&2
+        exit 1
+    fi
+    mv -- "$package_dir/upstream.keel" "$package_dir/producer.keel" || exit 1
+    cp -- "$fixture/downstream.keel" "$fixture/leak.keel" "$package_dir/" || exit 1
+    cd -- "$package_dir" || exit 1
+    "$stage1" run downstream.keel >/dev/null 2>&1 || exit 1
+    local status=0
+    "$stage1" check leak.keel >leak.stdout 2>leak.stderr || status=$?
+    if ((status != 1)) || [[ $(primary_diagnostic leak.stderr) != E0211 ]]; then
+        printf '  Imported private comptime helper leaked into downstream scope\n' >&2
+        exit 1
+    fi
+)
+
+verify_wa55_kir_locs() (
+    local package_dir=wa55-kir
+    local source="$fixtures/wa55_pos_comptime_bitwise.keel"
+    mkdir -- "$package_dir" || exit 1
+    cd -- "$package_dir" || exit 1
+    "$stage1" check "$source" --emit-kir=plain.kir || exit 1
+    KEEL_KIR_LOCS=1 "$stage1" check "$source" --emit-kir=locs1.kir || exit 1
+    KEEL_KIR_LOCS=1 "$stage1" check "$source" --emit-kir=locs2.kir || exit 1
+    ! grep -q '^; @' plain.kir || exit 1
+    cmp -s locs1.kir locs2.kir || exit 1
+    grep -q '^; @file 0 "' locs1.kir || exit 1
+    grep -q '^; @loc 0 ' locs1.kir || exit 1
+)
+
 verify_stage1_v02() {
     verify_stage1_v02_case run lang1_slicing_intrinsics.keel
     verify_stage1_v02_case run v02_neg_string_slice_bounds.keel 'slice range out of bounds'
@@ -599,6 +636,27 @@ verify_stage1_v02() {
     verify_stage1_v02_case check v02_neg_derive_display_trait.keel E0827
     verify_stage1_v02_case check v02_neg_derive_json_field.keel E0827
     verify_stage1_v02_case check v02_neg_derive_generic.keel E0827
+    verify_stage1_v02_case run wa55_pos_comptime_bitwise.keel
+    verify_stage1_v02_case check wa55_neg_comptime_shift_width.keel E0813
+    verify_stage1_v02_case check wa55_neg_comptime_shift_negative.keel E0813
+    verify_stage1_v02_case check wa55_neg_comptime_shift_u32.keel E0813
+    verify_stage1_v02_case check wa55_neg_comptime_depth.keel E0813
+    verify_stage1_v02_case check wa55_neg_comptime_private_noncomptime.keel E0811
+
+    ((total += 1))
+    if verify_wa55_bmeta_closure; then
+        printf 'PASS Stage-1 wa55_bmeta_closure\n'
+    else
+        printf 'FAIL Stage-1 wa55_bmeta_closure\n' >&2
+        ((failures += 1))
+    fi
+    ((total += 1))
+    if verify_wa55_kir_locs; then
+        printf 'PASS Stage-1 wa55_kir_locs\n'
+    else
+        printf 'FAIL Stage-1 wa55_kir_locs\n' >&2
+        ((failures += 1))
+    fi
 }
 
 report_summary() {
