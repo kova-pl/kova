@@ -326,17 +326,16 @@ void keel_abi_select_set_canceled(int64_t sel, int64_t index) {
 }
 
 int64_t keel_abi_select_wait(int64_t sel) {
-    uint64_t now = keel_monotonic_now_ns();
-    int64_t origin = now > INT64_MAX ? INT64_MAX : (int64_t)now;
-    if (origin == 0) origin = 1; /* Zero is the runtime's indefinite deadline. */
     abi_select_t* select = (abi_select_t*)(intptr_t)sel;
     if (!select) return -1;
     select->status = KEEL_SYNC_WAIT_INIT_FAILED;
     select->value = 0;
+    bool has_deadline = false;
     for (size_t i = 0; i < select->count; ++i) {
         const keel_select_arm_t* arm = &select->arms[i];
         if ((arm->kind == KEEL_SELECT_RECV && !arm->as.recv.channel) ||
             (arm->kind == KEEL_SELECT_SEND && !arm->as.send.channel)) return -1;
+        if (arm->kind == KEEL_SELECT_DEADLINE) has_deadline = true;
     }
 
     keel_select_arm_t local[9];
@@ -344,21 +343,32 @@ int64_t keel_abi_select_wait(int64_t sel) {
     keel_select_arm_t* arms = count <= sizeof(local) / sizeof(local[0])
         ? local : malloc(count * sizeof(*arms));
     if (!arms) return -1;
+    int64_t origin = 0;
+    if (has_deadline) {
+        uint64_t now = keel_monotonic_now_ns();
+        origin = now > INT64_MAX ? INT64_MAX : (int64_t)now;
+        if (origin == 0) origin = 1; /* Zero is the runtime's indefinite deadline. */
+    }
+    /* The ordered marker preserves source precedence; without a tick arm its
+     * origin is irrelevant, so no clock sample is taken. */
     arms[0] = (keel_select_arm_t){.kind = KEEL_SELECT_ABI_ORDERED, .as.deadline_ns = origin};
-    for (size_t i = 1; i < count; ++i) {
-        arms[i] = select->arms[i - 1];
-        if (arms[i].kind == KEEL_SELECT_RECV) {
-            arms[i].as.recv.out = &select->value;
-        } else if (arms[i].kind == KEEL_SELECT_DEADLINE) {
-            int64_t delay = arms[i].as.deadline_ns;
+    const size_t offset = 1;
+    for (size_t i = 0; i < select->count; ++i) {
+        keel_select_arm_t* arm = &arms[offset + i];
+        *arm = select->arms[i];
+        if (arm->kind == KEEL_SELECT_RECV) {
+            arm->as.recv.out = &select->value;
+        } else if (has_deadline && arm->kind == KEEL_SELECT_DEADLINE) {
+            int64_t delay = arm->as.deadline_ns;
             if (delay < 0) delay = 0;
             if (delay > INT64_MAX - origin) delay = INT64_MAX - origin;
-            arms[i].as.deadline_ns = origin + delay;
+            arm->as.deadline_ns = origin + delay;
         }
     }
 
     size_t winner;
-    // Tick arms already carry their deadlines and compete by source order.
+    // Tick arms already carry absolute deadlines and compete by source order.
+    // Without a tick arm no clock sample is needed at all.
     select->status = keel_select_wait(arms, count, keel_cancel_current(), 0, &winner);
     if (arms != local) free(arms);
     if (winner == KEEL_SELECT_NO_ARM) {
@@ -384,6 +394,47 @@ int64_t keel_abi_select_value(int64_t sel) {
 
 void keel_abi_select_destroy(int64_t sel) {
     free((void*)(intptr_t)sel);
+}
+
+int64_t keel_abi_select_wait_inline(keel_select_arm_t* arms, int64_t arm_count,
+                                    int64_t* value_out) {
+    if (!arms || arm_count <= 0 || (uint64_t)arm_count > 16) return -1;
+    size_t source_count = (size_t)arm_count;
+    bool has_deadline = false;
+    for (size_t i = 0; i < source_count; ++i) {
+        if ((arms[i].kind == KEEL_SELECT_RECV && !arms[i].as.recv.channel) ||
+            (arms[i].kind == KEEL_SELECT_SEND && !arms[i].as.send.channel)) return -1;
+        if (arms[i].kind == KEEL_SELECT_DEADLINE) has_deadline = true;
+    }
+
+    keel_select_arm_t local[17];
+    int64_t value = 0;
+    int64_t origin = 0;
+    if (has_deadline) {
+        uint64_t now = keel_monotonic_now_ns();
+        origin = now > INT64_MAX ? INT64_MAX : (int64_t)now;
+        if (origin == 0) origin = 1;
+    }
+    local[0] = (keel_select_arm_t){.kind = KEEL_SELECT_ABI_ORDERED, .as.deadline_ns = origin};
+    const size_t offset = 1;
+    for (size_t i = 0; i < source_count; ++i) {
+        keel_select_arm_t* arm = &local[offset + i];
+        *arm = arms[i];
+        if (arm->kind == KEEL_SELECT_RECV) {
+            arm->as.recv.out = &value;
+        } else if (has_deadline && arm->kind == KEEL_SELECT_DEADLINE) {
+            int64_t delay = arm->as.deadline_ns;
+            if (delay < 0) delay = 0;
+            if (delay > INT64_MAX - origin) delay = INT64_MAX - origin;
+            arm->as.deadline_ns = origin + delay;
+        }
+    }
+    size_t winner;
+    size_t count = source_count + offset;
+    (void)keel_select_wait(local, count, keel_cancel_current(), 0, &winner);
+    if (winner == KEEL_SELECT_NO_ARM) return -1;
+    if (local[winner + offset].kind == KEEL_SELECT_RECV && value_out) *value_out = value;
+    return (int64_t)winner;
 }
 
 int64_t keel_sync_mutex_create(void) {

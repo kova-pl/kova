@@ -494,6 +494,31 @@ static void test_abi_select_pre_ready() {
     frame->cancel_state = previous_cancel;
 }
 
+static void test_abi_select_inline_fast_path() {
+    auto* empty = keel_mpmc_chan_create(1);
+    auto* ready = keel_mpmc_chan_create(1);
+    check(empty && ready && keel_mpmc_chan_try_send(ready, 7), "prime inline ABI select");
+    keel_select_arm_t arms[]{
+        {.kind = KEEL_SELECT_RECV, .as = {.recv = {empty, nullptr}}},
+        {.kind = KEEL_SELECT_RECV, .as = {.recv = {ready, nullptr}}},
+    };
+    int64_t value = -1;
+    check(keel_abi_select_wait_inline(arms, 2, &value) == 1 && value == 7,
+          "inline ABI select returns the ready arm and its value");
+    check(keel_mpmc_chan_try_send(ready, 7), "re-prime inline ABI select");
+    keel_select_arm_t with_tick[]{
+        {.kind = KEEL_SELECT_RECV, .as = {.recv = {ready, nullptr}}},
+        {.kind = KEEL_SELECT_DEADLINE, .as = {.deadline_ns = 0}},
+    };
+    check(keel_abi_select_wait_inline(with_tick, 2, &value) == 0 && value == 7,
+          "inline ABI select keeps source order when a tick arm is present");
+    check(keel_abi_select_wait_inline(nullptr, 2, &value) == -1 &&
+              keel_abi_select_wait_inline(arms, 17, &value) == -1,
+          "inline ABI select rejects invalid arm counts");
+    keel_mpmc_chan_destroy(empty);
+    keel_mpmc_chan_destroy(ready);
+}
+
 static void test_abi_select_closed() {
     int64_t closed = keel_vthread_chan_create(1);
     int64_t blocked = keel_vthread_chan_create(1);
@@ -1336,6 +1361,7 @@ int main() {
     test_select_races(true);
     test_ordered_select_explicit_deadline();
     test_abi_select_pre_ready();
+    test_abi_select_inline_fast_path();
     test_abi_select_closed();
     test_abi_select_ticks();
     test_abi_select_cancellation();

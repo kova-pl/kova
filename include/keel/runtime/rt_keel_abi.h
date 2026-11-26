@@ -77,6 +77,11 @@ int64_t keel_abi_select_wait(int64_t sel);
 int64_t keel_abi_select_status(int64_t sel); /* KEEL_SYNC_WAIT_* */
 int64_t keel_abi_select_value(int64_t sel);  /* valid for a successful recv */
 void keel_abi_select_destroy(int64_t sel);
+/* Stack-buffer fast path for future compiler lowering: at most 16 arms,
+ * caller-owned scratch, relative tick delays. Returns the winning zero-based
+ * arm or -1, writing a successful receive to value_out. */
+int64_t keel_abi_select_wait_inline(keel_select_arm_t* arms, int64_t arm_count,
+                                    int64_t* value_out);
 
 /* Runtime-internal marker. Its deadline field carries the entry clock sample
  * and subsequent arms retain their zero-based source ordinals. */

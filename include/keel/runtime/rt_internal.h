@@ -43,6 +43,7 @@ bool keel_os_mutex_init(keel_os_mutex_t* mutex);
 void keel_os_mutex_destroy(keel_os_mutex_t* mutex);
 void keel_os_mutex_lock(keel_os_mutex_t* mutex);
 void keel_os_mutex_unlock(keel_os_mutex_t* mutex);
+bool keel_os_mutex_trylock(keel_os_mutex_t* mutex);
 bool keel_os_cond_init(keel_os_cond_t* cond);
 void keel_os_cond_destroy(keel_os_cond_t* cond);
 void keel_os_cond_signal(keel_os_cond_t* cond);

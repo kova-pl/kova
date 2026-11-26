@@ -1003,6 +1003,9 @@ static uint64_t select_random(void) {
     return x * UINT64_C(2685821657736338717);
 }
 
+/* Spread the first probe across arms without a global cursor. */
+static KEEL_THREAD_LOCAL uint32_t select_rotation;
+
 static size_t select_gcd(size_t a, size_t b) {
     while (b) {
         size_t remainder = a % b;
@@ -1020,9 +1023,15 @@ static keel_wait_outcome_t select_random_probe(const keel_select_arm_t* arms, si
 
     size_t order[16];
     if (count <= sizeof(order) / sizeof(order[0])) {
-        for (size_t i = 0; i < count; ++i) order[i] = i;
+        size_t first = select_rotation++ % count;
+        outcome = select_probe(&arms[first], first, limits, winner);
+        if (outcome != KEEL_WAIT_PENDING) return outcome;
+        size_t remaining_count = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (i != first) order[remaining_count++] = i;
+        }
         /* Draw one arm at a time from the remaining Fisher-Yates pool. */
-        for (size_t remaining = count; remaining; --remaining) {
+        for (size_t remaining = remaining_count; remaining; --remaining) {
             size_t draw = remaining > 1 ? select_random() % remaining : 0;
             size_t index = order[draw];
             outcome = select_probe(&arms[index], index, limits, winner);
@@ -1031,7 +1040,7 @@ static keel_wait_outcome_t select_random_probe(const keel_select_arm_t* arms, si
         }
     } else {
         /* Walk a full cycle for large selections using constant storage. */
-        size_t index = select_random() % count;
+        size_t index = select_rotation++ % count;
         size_t stride;
         do {
             stride = 1 + select_random() % (count - 1);

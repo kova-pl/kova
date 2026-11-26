@@ -21,6 +21,7 @@ bool keel_os_mutex_init(keel_os_mutex_t* mutex) {
 void keel_os_mutex_destroy(keel_os_mutex_t* mutex) { DeleteCriticalSection(mutex); }
 void keel_os_mutex_lock(keel_os_mutex_t* mutex) { EnterCriticalSection(mutex); }
 void keel_os_mutex_unlock(keel_os_mutex_t* mutex) { LeaveCriticalSection(mutex); }
+bool keel_os_mutex_trylock(keel_os_mutex_t* mutex) { return TryEnterCriticalSection(mutex) != 0; }
 
 bool keel_os_cond_init(keel_os_cond_t* cond) {
     InitializeConditionVariable(cond);
@@ -93,6 +94,7 @@ void keel_os_mutex_lock(keel_os_mutex_t* mutex) {
 void keel_os_mutex_unlock(keel_os_mutex_t* mutex) {
     if (pthread_mutex_unlock(mutex)) abort();
 }
+bool keel_os_mutex_trylock(keel_os_mutex_t* mutex) { return pthread_mutex_trylock(mutex) == 0; }
 
 bool keel_os_cond_init(keel_os_cond_t* cond) {
 #if defined(__APPLE__)
@@ -533,9 +535,15 @@ void keel_wait_op_destroy(keel_wait_op_t* op) {
 }
 
 keel_wait_outcome_t keel_wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns) {
-    keel_os_mutex_lock(&op->gate);
-    bool pending = op->outcome == KEEL_WAIT_PENDING;
-    keel_os_mutex_unlock(&op->gate);
+    bool pending;
+    if (keel_os_mutex_trylock(&op->gate)) {
+        pending = op->outcome == KEEL_WAIT_PENDING;
+        keel_os_mutex_unlock(&op->gate);
+    } else {
+        keel_os_mutex_lock(&op->gate);
+        pending = op->outcome == KEEL_WAIT_PENDING;
+        keel_os_mutex_unlock(&op->gate);
+    }
     bool timed_out = pending && !keel_coro_park_with_waker(op->waker, deadline_ns);
     keel_os_mutex_lock(&op->gate);
     if (timed_out && op->outcome == KEEL_WAIT_PENDING) op->outcome = KEEL_WAIT_TIMED_OUT;
@@ -558,7 +566,7 @@ keel_carrier_waker_t keel_wait_op_claim_locked(keel_wait_op_t* op, keel_wait_out
 
 bool keel_wait_op_try_complete(keel_wait_op_t* op, keel_wait_outcome_t outcome,
                                size_t arm_index, uintptr_t result) {
-    keel_os_mutex_lock(&op->gate);
+    if (!keel_os_mutex_trylock(&op->gate)) keel_os_mutex_lock(&op->gate);
     keel_carrier_waker_t notification = keel_wait_op_claim_locked(op, outcome, arm_index, result);
     keel_os_mutex_unlock(&op->gate);
     bool won = notification.target != NULL;
