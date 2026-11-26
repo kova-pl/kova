@@ -2,6 +2,8 @@
 
 package std.fs
 
+import std.bytes
+
 extern "c" fn keel_fs_os_open(root: String) -> i64
 extern "c" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
 extern "c" fn keel_fs_os_temp_dir(fs: i64) -> String
@@ -10,6 +12,16 @@ extern "c" fn keel_fs_os_read_string(fs: i64, path: String, max_bytes: i64) -> S
 extern "c" fn keel_fs_os_remove(fs: i64, path: String) -> i64
 extern "c" fn keel_fs_os_destroy(fs: i64) -> void
 extern "c" fn keel_fs_os_last_err() -> i64
+extern "c" fn keel_osfs_read_at(fs: i64, path: FsPathView, offset: u64, data: *mut u8, len: usize, count: *mut usize) -> i32
+extern "c" fn keel_bytes_data(handle: i64) -> *mut u8
+extern "c" fn keel_bytes_commit(handle: i64, length: i64) -> void
+
+// Mirrors keel_path_view_t from the runtime.
+@repr(.c)
+struct FsPathView {
+    text: String,
+    length: usize,
+}
 
 pub enum FsErr {
     NotFound,
@@ -79,11 +91,92 @@ impl OsFs {
         return Ok(content)
     }
 
+    // The caller owns the returned buffer. A file over max_bytes is an error.
+    pub fn read_bytes(self, rel_path: String, max_bytes: i64) -> Result[ByteBuffer, FsErr] {
+        if max_bytes < 0 { return Err(FsErr.LimitExceeded) }
+        let path = FsPathView { text: rel_path, length: rel_path.len as usize }
+        let count_buffer = ByteBuffer.with_capacity(sizeof(max_bytes)) catch |_| { return Err(FsErr.Other) }
+        defer count_buffer.destroy()
+        let count = unsafe { keel_bytes_data(count_buffer.runtime_handle()) as *mut usize }
+        let limit = if max_bytes < 9223372036854775807 { max_bytes + 1 } else { max_bytes }
+        let mut capacity = if limit < 4096 { limit } else { 4096 }
+        while true {
+            let buffer = ByteBuffer.with_capacity(capacity) catch |_| { return Err(FsErr.Other) }
+            let handle = buffer.runtime_handle()
+            let status = unsafe {
+                keel_osfs_read_at(self.handle, path, 0, keel_bytes_data(handle), capacity as usize, count)
+            }
+            if status != 0 {
+                buffer.destroy()
+                return Err(fs_error(status as i64))
+            }
+            let size = (unsafe { *count }) as i64
+            if size > max_bytes {
+                buffer.destroy()
+                return Err(FsErr.LimitExceeded)
+            }
+            if size < capacity || capacity == limit {
+                unsafe { keel_bytes_commit(handle, size) }
+                return Ok(buffer)
+            }
+            // Retry from offset zero so replacement between calls cannot
+            // splice together bytes read from different files.
+            buffer.destroy()
+            capacity = if capacity <= limit / 2 { capacity * 2 } else { limit }
+        }
+        return Err(FsErr.Other)
+    }
+
     pub fn remove(self, path: String) -> Result[void, FsErr] {
         return fs_result(unsafe { keel_fs_os_remove(self.handle, path) })
     }
 
     pub fn destroy(self) -> void {
         unsafe { keel_fs_os_destroy(self.handle) }
+    }
+}
+
+// Owns a file in a private temporary directory and an independent OsFs handle.
+// Register defer file.close() after acquiring or moving it.
+@unique
+pub struct ScopedTempFile {
+    fs: OsFs,
+    directory: String,
+    path: String,
+}
+
+impl ScopedTempFile {
+    pub fn create(root: String) -> Result[ScopedTempFile, FsErr] {
+        let fs = try OsFs.open(root)
+        let directory = fs.temp_dir() catch |error| {
+            fs.destroy()
+            return Err(error)
+        }
+        let path = directory ++ "/file"
+        fs.write_atomic(path, "") catch |error| {
+            fs.remove(directory) catch |_| {}
+            fs.destroy()
+            return Err(error)
+        }
+        return Ok(ScopedTempFile { fs: fs, directory: directory, path: path })
+    }
+
+    pub fn relative_path(self) -> String { return self.path }
+
+    pub fn write_atomic(self, content: String) -> Result[void, FsErr] {
+        return self.fs.write_atomic(self.path, content)
+    }
+
+    pub fn read_bytes(self, max_bytes: i64) -> Result[ByteBuffer, FsErr] {
+        return self.fs.read_bytes(self.path, max_bytes)
+    }
+
+    pub fn close(move self) -> void { self.destroy() }
+
+    fn destroy(self) -> void {
+        let fs = self.fs
+        fs.remove(self.path) catch |_| {}
+        fs.remove(self.directory) catch |_| {}
+        fs.destroy()
     }
 }
