@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+os=$(uname -s)
+arch=$(uname -m)
+case "$os" in
+    Darwin) os=macos ;;
+    Linux) os=linux ;;
+    MINGW*|MSYS*|CYGWIN*) os=windows ;;
+esac
+case "$arch" in
+    aarch64) arch=arm64 ;;
+    amd64) arch=x86_64 ;;
+esac
+case "$os-$arch" in
+    linux-x86_64) preset=linux-x64-release ;;
+    windows-x86_64) preset=windows-x64-release ;;
+    *) preset="$os-$arch-release" ;;
+esac
+build=$(cd -- "${1:-$root/build/$preset}" && pwd)
+version=${2:-0.1.0}
+version=${version#v}
+if [[ $# -gt 2 || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?$ ]]; then
+    echo "Usage: $0 [build_dir] [version]" >&2
+    exit 2
+fi
+
+name="keel-v$version-$os-$arch"
+work=$(mktemp -d "${TMPDIR:-/tmp}/keel-package.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+package="$work/$name"
+mkdir -p "$package/bin" "$package/lib"
+suffix=
+[[ "$os" != windows ]] || suffix=.exe
+install -m 755 "$build/keelc$suffix" "$package/bin/keelc$suffix"
+for compiler in keelc-stage1 keelc-s1; do
+    if [[ -f "$build/$compiler$suffix" ]]; then
+        install -m 755 "$build/$compiler$suffix" "$package/bin/keelc-stage1$suffix"
+        break
+    fi
+done
+runtime="$build/libkeel_rt.a"
+if [[ "$os" == windows && ! -f "$runtime" ]]; then runtime="$build/keel_rt.lib"; fi
+install -m 644 "$runtime" "$package/lib/libkeel_rt.a"
+cp -R "$root/std" "$root/include" "$root/README.md" "$package/"
+
+# A shared LLVM/LLD build must carry its non-system Mach-O dependencies.
+bundle_macho() {
+    local original=$1 target=$2 relative=$3
+    local dep candidate leaf bundled id
+    id=$(otool -D "$original" | sed -n '2p')
+    while IFS= read -r dep; do
+        [[ "$dep" != "$id" ]] || continue
+        case "$dep" in
+            /usr/lib/*|/System/Library/*) continue ;;
+            @rpath/*)
+                candidate="$(dirname -- "$original")/${dep#@rpath/}"
+                if [[ ! -f "$candidate" ]]; then
+                    while IFS= read -r rpath; do
+                        rpath=${rpath/@loader_path/$(dirname -- "$original")}
+                        rpath=${rpath/@executable_path/$build}
+                        candidate="$rpath/${dep#@rpath/}"
+                        [[ ! -f "$candidate" ]] || break
+                    done < <(otool -l "$original" | awk '/cmd LC_RPATH/ { getline; getline; print $2 }')
+                fi
+                ;;
+            @loader_path/*) candidate="$(dirname -- "$original")/${dep#@loader_path/}" ;;
+            @executable_path/*) candidate="$build/${dep#@executable_path/}" ;;
+            *) candidate=$dep ;;
+        esac
+        if [[ ! -f "$candidate" ]]; then
+            echo "Cannot bundle $dep required by $original" >&2
+            return 1
+        fi
+        leaf=${dep##*/}
+        bundled="$package/lib/$leaf"
+        if [[ ! -f "$bundled" ]]; then
+            cp -L "$candidate" "$bundled"
+            chmod u+w "$bundled"
+            install_name_tool -id "@loader_path/$leaf" "$bundled"
+            bundle_macho "$candidate" "$bundled" '@loader_path'
+        fi
+        install_name_tool -change "$dep" "$relative/$leaf" "$target"
+    done < <(otool -L "$original" | sed -n '2,$s/^[[:space:]]*\(.*\) (compatibility version.*$/\1/p')
+    codesign --force --sign - "$target" 2>/dev/null
+}
+
+if [[ "$os" == macos ]]; then
+    for binary in "$package"/bin/*; do
+        bundle_macho "$binary" "$binary" '@loader_path/../lib'
+    done
+fi
+
+archive="$name.tar.gz"
+tar -czf "$work/$archive" -C "$work" "$name"
+mkdir "$work/unpacked" "$work/clean"
+tar -xzf "$work/$archive" -C "$work/unpacked"
+(
+    cd "$work/clean"
+    compiler="$work/unpacked/$name/bin/keelc$suffix"
+    "$compiler" init smoke
+    cat > smoke/src/main.keel <<'KEEL'
+package smoke
+import std.sync
+
+pub fn main() -> i64 {
+    let channel = Channel.create(1)
+    channel.destroy()
+    return 0
+}
+KEEL
+    "$compiler" build smoke
+    "$compiler" run smoke
+    "$compiler" test smoke
+)
+
+dist=${KEEL_DIST_DIR:-"$root/dist"}
+mkdir -p "$dist"
+mv -- "$work/$archive" "$dist/$archive"
+(
+    cd "$dist"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum keel-v*.tar.gz
+    else
+        shasum -a 256 keel-v*.tar.gz
+    fi
+) > "$work/SHA256SUMS.txt"
+mv -- "$work/SHA256SUMS.txt" "$dist/SHA256SUMS.txt"
+printf '%s\n' "$dist/$archive" "$dist/SHA256SUMS.txt"

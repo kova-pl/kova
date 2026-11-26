@@ -2394,6 +2394,23 @@ bool LlvmBackend::compile_object(const ir::IrModule& mod,
     return true;
 }
 
+std::string LlvmBackend::executable_directory() {
+    const auto executable = llvm::sys::fs::getMainExecutable(
+        "keelc", reinterpret_cast<void*>(&LlvmBackend::executable_directory));
+    return std::filesystem::path(executable).parent_path().string();
+}
+
+static std::string runtime_library() {
+    namespace fs = std::filesystem;
+    const auto executable = LlvmBackend::executable_directory();
+    if (!executable.empty()) {
+        auto installed = fs::path(executable).parent_path() / "lib" / "libkeel_rt.a";
+        std::error_code error;
+        if (fs::is_regular_file(installed, error)) return installed.string();
+    }
+    return KEEL_RT_LIB_PATH;
+}
+
 std::vector<std::string> LlvmBackend::bootstrap_link_libraries() {
     auto rsp = std::filesystem::path(KEEL_RT_LIB_PATH).parent_path() / "keel_backend_libs.rsp";
     std::ifstream input(rsp);
@@ -2446,7 +2463,7 @@ bool LlvmBackend::link_executable(const std::string& obj_path,
             arg_storage.push_back(lib);
         }
     }
-    arg_storage.push_back(std::string(KEEL_RT_LIB_PATH));
+    arg_storage.push_back(runtime_library());
     arg_storage.push_back("-lSystem");
 
     std::vector<const char*> args;
@@ -2483,7 +2500,7 @@ bool LlvmBackend::link_executable(const std::string& obj_path,
     }
     arg_storage.push_back(obj_path);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
-    arg_storage.push_back(std::string(KEEL_RT_LIB_PATH));
+    arg_storage.push_back(runtime_library());
 #if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
     arg_storage.push_back("msvcrtd.lib");
     arg_storage.push_back("vcruntimed.lib");
@@ -2556,7 +2573,7 @@ bool LlvmBackend::link_executable(const std::string& obj_path,
     if (!crti.empty()) arg_storage.push_back(crti);
     arg_storage.push_back(obj_path);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
-    arg_storage.push_back(std::string(KEEL_RT_LIB_PATH));
+    arg_storage.push_back(runtime_library());
     if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
 #if defined(KEEL_LINK_LIBDL)
     arg_storage.push_back("-ldl");
@@ -4445,8 +4462,16 @@ bool deserialize_kir_module(std::string_view text, sema::TypePool& tp, ir::IrMod
 }  // namespace
 
 extern "C" const char* keel_backend_source_root(void) {
-    static const auto root = std::filesystem::path(__FILE__).parent_path()
-        .parent_path().parent_path().generic_string();
+    static const auto root = [] {
+        namespace fs = std::filesystem;
+        const auto directory = codegen::LlvmBackend::executable_directory();
+        if (!directory.empty()) {
+            const auto installed = fs::path(directory).parent_path();
+            std::error_code error;
+            if (fs::is_directory(installed / "std", error)) return installed.generic_string();
+        }
+        return fs::path(__FILE__).parent_path().parent_path().parent_path().generic_string();
+    }();
     return root.c_str();
 }
 

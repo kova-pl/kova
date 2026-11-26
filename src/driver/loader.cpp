@@ -1,6 +1,7 @@
 #include "keel/driver/loader.hpp"
 
 #include "keel/codegen/kir_backend.h"
+#include "keel/codegen/llvm_backend.hpp"
 #include "keel/frontend/lexer.hpp"
 #include "keel/sema/ffi_syntax.hpp"
 #include "keel/sema/bmeta.hpp"
@@ -114,6 +115,7 @@ std::string ModuleLoader::resolve_import_path(const std::string& current_file,
     };
     if (import_path.front() == "std") {
         const fs::path source_root = keel_backend_source_root();
+        const fs::path executable_dir = codegen::LlvmBackend::executable_directory();
         for (const auto* extension : {".keel", ".bmeta"}) {
             const auto nested = rel / (import_path.back() + extension);
             for (auto dir = fs::path(current_file).parent_path(); !dir.empty(); dir = dir.parent_path()) {
@@ -122,6 +124,8 @@ std::string ModuleLoader::resolve_import_path(const std::string& current_file,
                 if (dir == dir.parent_path()) break;
             }
             if (exists(nested)) return canonical(nested);
+            const auto installed = executable_dir.parent_path() / nested;
+            if (!executable_dir.empty() && exists(installed)) return canonical(installed);
             const auto bundled = source_root / nested;
             if (exists(bundled)) return canonical(bundled);
         }
