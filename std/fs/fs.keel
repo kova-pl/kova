@@ -11,12 +11,13 @@ extern "c" fn keel_fs_os_temp_dir(fs: i64) -> String
 extern "c" fn keel_fs_os_write_atomic(fs: i64, path: String, content: String) -> i64
 extern "c" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes_handle: i64) -> i64
 extern "c" fn keel_fs_os_read_string(fs: i64, path: String, max_bytes: i64) -> String
+extern "c" fn keel_fs_os_exists(fs: i64, path: String) -> i64
+extern "c" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
+extern "c" fn keel_fs_os_is_dir(fs: i64, path: String) -> i64
 extern "c" fn keel_fs_os_remove(fs: i64, path: String) -> i64
 extern "c" fn keel_fs_os_destroy(fs: i64) -> void
 extern "c" fn keel_fs_os_last_err() -> i64
 extern "c" fn keel_osfs_read_at(fs: i64, path: FsPathView, offset: u64, data: *mut u8, len: usize, count: *mut usize) -> i32
-extern "c" fn opendir(path: String) -> i64
-extern "c" fn closedir(directory: i64) -> i32
 
 // Mirrors keel_path_view_t from the runtime.
 @repr(.c)
@@ -145,25 +146,17 @@ impl OsFs {
 
     pub fn exists(self, path: String) -> bool {
         if !self.valid_relative(path) { return false }
-        return unsafe { keel_path_realpath(path_join(self.root, path)) } != ""
+        return unsafe { keel_fs_os_exists(self.handle, path) } != 0
     }
 
     pub fn is_file(self, path: String) -> bool {
         if !self.valid_relative(path) { return false }
-        let full = path_join(self.root, path)
-        if unsafe { keel_path_realpath(full) } == "" { return false }
-        let directory = unsafe { opendir(full) }
-        if directory == 0 { return true }
-        let _ = unsafe { closedir(directory) }
-        return false
+        return unsafe { keel_fs_os_is_file(self.handle, path) } != 0
     }
 
     pub fn is_dir(self, path: String) -> bool {
         if !self.valid_relative(path) { return false }
-        let directory = unsafe { opendir(path_join(self.root, path)) }
-        if directory == 0 { return false }
-        let _ = unsafe { closedir(directory) }
-        return true
+        return unsafe { keel_fs_os_is_dir(self.handle, path) } != 0
     }
 
     pub fn copy(self, src_path: String, dst_path: String, max_bytes: i64) -> Result[void, FsErr] {
@@ -179,8 +172,8 @@ impl OsFs {
         if unsafe { keel_str_byte_at(path, 0) } == 47 {
             return false
         }
-        // These helpers resolve through libc instead of the sandboxed handle,
-        // so reject any parent-directory component before escaping the root.
+        // Reject parent-directory components before handing the path to the
+        // capability root, matching the sandbox's no-escape contract.
         let size = path.len
         let mut index = 0
         while index < size {
