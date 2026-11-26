@@ -5,11 +5,12 @@ package std.http
 import std.net
 import std.text
 import std.fmt
-import std.bytes.{Bytes}
+import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.task.{TaskMgr, monotonic_now_ns}
 import std.mem.{ArenaMgr}
 import std.json
+import std.encoding.{ByteString, base64_encode_bytes}
 import std.tls.{TlsClientConfig, TlsServerConfig, TlsStream, TlsErr}
 
 extern "c" fn strspn(s: String, accept: String) -> i64
@@ -119,6 +120,36 @@ impl HttpResponse {
 
     pub fn created(body: String) -> HttpResponse {
         return HttpResponse { status: 201, content_type: "text/plain; charset=utf-8", body: body }
+    }
+
+    // JSON builders use an explicit charset for new call sites. The historical
+    // json()/json_with_status() content types remain unchanged.
+    pub fn ok_json(body: String) -> HttpResponse {
+        return HttpResponse { status: 200, content_type: "application/json; charset=utf-8", body: body }
+    }
+
+    pub fn created_json(body: String) -> HttpResponse {
+        return HttpResponse { status: 201, content_type: "application/json; charset=utf-8", body: body }
+    }
+
+    pub fn no_content() -> HttpResponse {
+        return HttpResponse { status: 204, content_type: "text/plain; charset=utf-8", body: "" }
+    }
+
+    pub fn unauthorized(msg: String) -> HttpResponse {
+        return HttpResponse { status: 401, content_type: "text/plain; charset=utf-8", body: msg }
+    }
+
+    pub fn forbidden(msg: String) -> HttpResponse {
+        return HttpResponse { status: 403, content_type: "text/plain; charset=utf-8", body: msg }
+    }
+
+    pub fn internal_error(msg: String) -> HttpResponse {
+        return HttpResponse { status: 500, content_type: "text/plain; charset=utf-8", body: msg }
+    }
+
+    pub fn sse(body: String) -> HttpResponse {
+        return HttpResponse { status: 200, content_type: "text/event-stream; charset=utf-8", body: body }
     }
 
     pub fn try_redirect(status: i64, location: String) -> Result[HttpResponseWithHeaders, HttpErr] {
@@ -2240,5 +2271,779 @@ impl MiddlewareChain {
         let allow = if forced_allow != "" && response.status == 405 { forced_allow }
             else if route.status == 405 && response.status == 405 { route.allow() } else { "" }
         return RoutedResponse { response: response, allow: allow }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server-Sent Events (WHATWG event stream format)
+
+pub struct SseEvent {
+    pub event: String,
+    pub data: String,
+    pub id: String,
+    pub retry_ms: Option[i64],
+}
+
+fn sse_data_lines(data: String) -> String {
+    let size = byte_len(data)
+    let mut output = ""
+    let mut start = 0
+    while true {
+        let newline = find_byte_offset(data, "\n", start)
+        let end = newline orelse size
+        let mut line_end = end
+        if line_end > start && http_byte(data, line_end - 1) == 13 {
+            line_end -= 1
+        }
+        output = output ++ "data: " ++ http_slice(data, start, line_end) ++ "\n"
+        match newline {
+            None => { break },
+            Some(_) => {
+                start = end + 1
+                // A trailing newline denotes one final empty data line.
+                if start == size {
+                    output = output ++ "data: \n"
+                    break
+                }
+            },
+        }
+    }
+    return output
+}
+
+impl SseEvent {
+    pub fn data_only(data: String) -> SseEvent {
+        return SseEvent { event: "", data: data, id: "", retry_ms: None }
+    }
+
+    pub fn named(event: String, data: String) -> SseEvent {
+        return SseEvent { event: event, data: data, id: "", retry_ms: None }
+    }
+
+    pub fn with_id(self, id: String) -> SseEvent {
+        return SseEvent { event: self.event, data: self.data, id: id, retry_ms: self.retry_ms }
+    }
+
+    pub fn with_retry_ms(self, retry_ms: i64) -> SseEvent {
+        return SseEvent { event: self.event, data: self.data, id: self.id, retry_ms: Some(retry_ms) }
+    }
+
+    pub fn format(self) -> String {
+        let mut output = ""
+        if self.id != "" {
+            output = output ++ "id: " ++ self.id ++ "\n"
+        }
+        if self.event != "" {
+            output = output ++ "event: " ++ self.event ++ "\n"
+        }
+        match self.retry_ms {
+            Some(retry_ms) => {
+                if retry_ms >= 0 {
+                    output = output ++ "retry: " ++ fmt_i64(retry_ms) ++ "\n"
+                }
+            },
+            None => {},
+        }
+        output = output ++ sse_data_lines(self.data)
+        return output ++ "\n"
+    }
+}
+
+pub struct SseStream {
+    body: String,
+}
+
+impl SseStream {
+    pub fn create() -> SseStream {
+        return SseStream { body: "" }
+    }
+
+    pub fn push(mut self, ev: SseEvent) -> void {
+        self.body = self.body ++ ev.format()
+    }
+
+    pub fn push_data(mut self, data: String) -> void {
+        self.body = self.body ++ SseEvent.data_only(data).format()
+    }
+
+    pub fn push_comment(mut self, comment: String) -> void {
+        let size = byte_len(comment)
+        let mut start = 0
+        while true {
+            let newline = find_byte_offset(comment, "\n", start)
+            let end = newline orelse size
+            let mut line_end = end
+            if line_end > start && http_byte(comment, line_end - 1) == 13 {
+                line_end -= 1
+            }
+            self.body = self.body ++ ": " ++ http_slice(comment, start, line_end) ++ "\n"
+            match newline {
+                None => { break },
+                Some(_) => {
+                    start = end + 1
+                    if start == size {
+                        self.body = self.body ++ ": \n"
+                        break
+                    }
+                },
+            }
+        }
+        self.body = self.body ++ "\n"
+    }
+
+    pub fn finish(self) -> String {
+        return self.body
+    }
+
+    pub fn to_response(self) -> HttpResponse {
+        return HttpResponse.sse(self.body)
+    }
+
+    pub fn destroy(self) -> void {
+    }
+}
+
+struct SseLine {
+    text: String,
+    next: i64,
+}
+
+fn sse_line_at(raw: String, start: i64) -> Option[SseLine] {
+    let size = byte_len(raw)
+    if start < 0 || start >= size {
+        return None
+    }
+    let newline = find_byte_offset(raw, "\n", start)
+    let end = newline orelse size
+    let mut line_end = end
+    if line_end > start && http_byte(raw, line_end - 1) == 13 {
+        line_end -= 1
+    }
+    return Some(SseLine {
+        text: http_slice(raw, start, line_end),
+        next: if end < size { end + 1 } else { size },
+    })
+}
+
+fn sse_parse_retry(value: String) -> Option[i64] {
+    let size = byte_len(value)
+    if size == 0 {
+        return None
+    }
+    let mut parsed = 0
+    let mut index = 0
+    while index < size {
+        let ch = http_byte(value, index)
+        if ch < 48 || ch > 57 {
+            return None
+        }
+        let digit = ch - 48
+        if parsed > 922337203685477580 || (parsed == 922337203685477580 && digit > 7) {
+            return None
+        }
+        parsed = parsed * 10 + digit
+        index += 1
+    }
+    return Some(parsed)
+}
+
+// Parse an event-stream body back into events. Comments are ignored. Field
+// values lose exactly one optional leading space, per WHATWG parsing rules.
+pub fn sse_parse(raw: String) -> Vec[SseEvent] {
+    let mut events = Vec[SseEvent].create()
+    let mut event = ""
+    let mut data = ""
+    let mut id = ""
+    let mut retry: Option[i64] = None
+    let mut has_data = false
+    let mut has_fields = false
+    let mut position = 0
+    while true {
+        let line = sse_line_at(raw, position) orelse { break }
+        position = line.next
+        if line.text == "" {
+            if has_fields {
+                events.push(SseEvent { event: event, data: data, id: id, retry_ms: retry })
+                event = ""
+                data = ""
+                id = ""
+                retry = None
+                has_data = false
+                has_fields = false
+            }
+            continue
+        }
+        if starts_with(line.text, ":") {
+            continue
+        }
+        let size = byte_len(line.text)
+        let colon = find_byte_offset(line.text, ":", 0) orelse size
+        let field = http_slice(line.text, 0, colon)
+        let mut value = if colon < size { http_slice(line.text, colon + 1, size) } else { "" }
+        if starts_with(value, " ") {
+            value = http_slice(value, 1, byte_len(value))
+        }
+        if field == "data" {
+            data = if has_data { data ++ "\n" ++ value } else { value }
+            has_data = true
+            has_fields = true
+        } else if field == "event" {
+            event = value
+            has_fields = true
+        } else if field == "id" {
+            id = value
+            has_fields = true
+        } else if field == "retry" {
+            match sse_parse_retry(value) {
+                Some(parsed) => {
+                    retry = Some(parsed)
+                    has_fields = true
+                },
+                None => {},
+            }
+        }
+    }
+    if has_fields {
+        events.push(SseEvent { event: event, data: data, id: id, retry_ms: retry })
+    }
+    return events
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6455 WebSocket handshake and framing
+
+struct Sha1State {
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    e: u32,
+}
+
+fn sha1_rotate_left(value: u32, bits: u32) -> u32 {
+    return (value << bits) | (value >> ((32 as u32) - bits))
+}
+
+fn sha1_compress(state: Sha1State, offset: i64, padded: ByteBuffer) -> Sha1State {
+    let mut words: [80]u32 = [0 as u32; 80]
+    let mut index = 0
+    while index < 16 {
+        let base = offset + index * 4
+        let byte0 = (padded.at(base) orelse 0) as u32
+        let byte1 = (padded.at(base + 1) orelse 0) as u32
+        let byte2 = (padded.at(base + 2) orelse 0) as u32
+        let byte3 = (padded.at(base + 3) orelse 0) as u32
+        words[index] = (byte0 << 24) | (byte1 << 16) | (byte2 << 8) | byte3
+        index += 1
+    }
+    while index < 80 {
+        let mixed = words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16]
+        words[index] = sha1_rotate_left(mixed, 1)
+        index += 1
+    }
+
+    let mut a = state.a
+    let mut b = state.b
+    let mut c = state.c
+    let mut d = state.d
+    let mut e = state.e
+    let mut round = 0
+    while round < 80 {
+        let mut f: u32 = 0
+        let mut k: u32 = 0
+        if round < 20 {
+            f = (b & c) | ((~b) & d)
+            k = 0x5a827999
+        } else if round < 40 {
+            f = b ^ c ^ d
+            k = 0x6ed9eba1
+        } else if round < 60 {
+            f = (b & c) | (b & d) | (c & d)
+            k = 0x8f1bbcdc
+        } else {
+            f = b ^ c ^ d
+            k = 0xca62c1d6
+        }
+        let temp = sha1_rotate_left(a, 5).wrapping_add(f).wrapping_add(e)
+            .wrapping_add(k).wrapping_add(words[round])
+        e = d
+        d = c
+        c = sha1_rotate_left(b, 30)
+        b = a
+        a = temp
+        round += 1
+    }
+    return Sha1State {
+        a: state.a.wrapping_add(a), b: state.b.wrapping_add(b),
+        c: state.c.wrapping_add(c), d: state.d.wrapping_add(d),
+        e: state.e.wrapping_add(e),
+    }
+}
+
+fn sha1_pad(input: ByteString) -> Result[ByteBuffer, HttpErr] {
+    let size = input.len()
+    let padded_size = ((size + 9 + 63) / 64) * 64
+    let padded = Bytes.with_capacity(padded_size) catch |_| { return Err(HttpErr.MessageTooLarge) }
+    let mut cursor = input.reader()
+    while cursor.remaining() > 0 {
+        padded.push_byte(cursor.byte() orelse 0) catch |_| {
+            padded.destroy()
+            return Err(HttpErr.MessageTooLarge)
+        }
+        cursor = cursor.advance()
+    }
+    padded.push_byte(0x80) catch |_| {
+        padded.destroy()
+        return Err(HttpErr.MessageTooLarge)
+    }
+    while padded.len() % 64 != 56 {
+        padded.push_byte(0) catch |_| {
+            padded.destroy()
+            return Err(HttpErr.MessageTooLarge)
+        }
+    }
+    let bit_length = (size as u64) * 8
+    let mut index = 0
+    while index < 8 {
+        let shift = ((7 - index) * 8) as u64
+        padded.push_byte(((bit_length >> shift) & 255) as u8) catch |_| {
+            padded.destroy()
+            return Err(HttpErr.MessageTooLarge)
+        }
+        index += 1
+    }
+    return Ok(padded)
+}
+
+fn sha1_digest(input: ByteString) -> Result[ByteBuffer, HttpErr] {
+    let padded = try sha1_pad(input)
+    defer padded.destroy()
+    let mut state = Sha1State {
+        a: 0x67452301, b: 0xefcdab89, c: 0x98badcfe, d: 0x10325476, e: 0xc3d2e1f0,
+    }
+    let mut offset = 0
+    while offset < padded.len() {
+        state = sha1_compress(state, offset, padded)
+        offset += 64
+    }
+    let digest = Bytes.with_capacity(20) catch |_| { return Err(HttpErr.MessageTooLarge) }
+    let parts: [5]u32 = [state.a, state.b, state.c, state.d, state.e]
+    let mut part = 0
+    while part < 5 {
+        let word = parts[part]
+        let mut byte = 0
+        while byte < 4 {
+            let shift = ((3 - byte) * 8) as u32
+            digest.push_byte(((word >> shift) & 255) as u8) catch |_| {
+                digest.destroy()
+                return Err(HttpErr.MessageTooLarge)
+            }
+            byte += 1
+        }
+        part += 1
+    }
+    return Ok(digest)
+}
+
+pub fn ws_accept_key(sec_websocket_key: String) -> Result[String, HttpErr] {
+    if sec_websocket_key == "" || !is_field_value(sec_websocket_key) {
+        return Err(HttpErr.Malformed)
+    }
+    let message = sec_websocket_key ++ "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    let digest = try sha1_digest(ByteString.from_str(message))
+    let encoded = base64_encode_bytes(ByteString.from_bytes(digest))
+    digest.destroy()
+    return Ok(encoded)
+}
+
+pub enum WsOpcode {
+    Continuation,
+    Text,
+    Binary,
+    Close,
+    Ping,
+    Pong,
+}
+
+pub enum WsErr {
+    IncompleteFrame,
+    InvalidOpcode,
+    ReservedBitsSet,
+    ControlFrameTooLarge,
+    ControlFrameFragmented,
+    InvalidClosePayload,
+    InvalidUtf8,
+    BufferError,
+}
+
+fn ws_opcode_code(opcode: WsOpcode) -> i64 {
+    return match opcode {
+        WsOpcode.Continuation => 0,
+        WsOpcode.Text => 1,
+        WsOpcode.Binary => 2,
+        WsOpcode.Close => 8,
+        WsOpcode.Ping => 9,
+        WsOpcode.Pong => 10,
+    }
+}
+
+fn ws_opcode_parse(code: i64) -> Result[WsOpcode, WsErr] {
+    return match code {
+        0 => Ok(WsOpcode.Continuation),
+        1 => Ok(WsOpcode.Text),
+        2 => Ok(WsOpcode.Binary),
+        8 => Ok(WsOpcode.Close),
+        9 => Ok(WsOpcode.Ping),
+        10 => Ok(WsOpcode.Pong),
+        _ => Err(WsErr.InvalidOpcode),
+    }
+}
+
+fn ws_control_opcode(opcode: WsOpcode) -> bool {
+    return opcode == WsOpcode.Close || opcode == WsOpcode.Ping || opcode == WsOpcode.Pong
+}
+
+fn ws_close_code_valid(code: i64) -> bool {
+    if code == 1000 || code == 1001 || code == 1002 || code == 1003 || code == 1007 ||
+        code == 1008 || code == 1009 || code == 1010 || code == 1011 || code == 1012 ||
+        code == 1013 || code == 1014 {
+        return true
+    }
+    return code >= 3000 && code <= 4999
+}
+
+pub struct WsFrame {
+    pub fin: bool,
+    pub opcode: WsOpcode,
+    pub masked: bool,
+    pub mask_key: u32,
+    pub payload: ByteBuffer,
+}
+
+impl WsFrame {
+    pub fn text(text: String) -> Result[WsFrame, WsErr] {
+        let payload = Bytes.from_str(text) catch |_| { return Err(WsErr.BufferError) }
+        return Ok(WsFrame {
+            fin: true, opcode: WsOpcode.Text, masked: false, mask_key: 0, payload: payload,
+        })
+    }
+
+    // Binary and control constructors take ownership of the payload buffer.
+    pub fn binary(data: ByteBuffer) -> WsFrame {
+        return WsFrame { fin: true, opcode: WsOpcode.Binary, masked: false, mask_key: 0, payload: data }
+    }
+
+    pub fn ping(payload: ByteBuffer) -> WsFrame {
+        return WsFrame { fin: true, opcode: WsOpcode.Ping, masked: false, mask_key: 0, payload: payload }
+    }
+
+    pub fn pong(payload: ByteBuffer) -> WsFrame {
+        return WsFrame { fin: true, opcode: WsOpcode.Pong, masked: false, mask_key: 0, payload: payload }
+    }
+
+    pub fn close_code(code: i64, reason: String) -> Result[WsFrame, WsErr] {
+        if !ws_close_code_valid(code) || byte_len(reason) > 123 {
+            return Err(WsErr.InvalidClosePayload)
+        }
+        let payload = Bytes.with_capacity(2 + byte_len(reason)) catch |_| { return Err(WsErr.BufferError) }
+        payload.push_byte(((code >> 8) & 255) as u8) catch |_| {
+            payload.destroy()
+            return Err(WsErr.BufferError)
+        }
+        payload.push_byte((code & 255) as u8) catch |_| {
+            payload.destroy()
+            return Err(WsErr.BufferError)
+        }
+        payload.append_str(reason) catch |_| {
+            payload.destroy()
+            return Err(WsErr.BufferError)
+        }
+        return Ok(WsFrame {
+            fin: true, opcode: WsOpcode.Close, masked: false, mask_key: 0, payload: payload,
+        })
+    }
+
+    pub fn payload_text(self) -> Result[String, WsErr] {
+        return match self.payload.to_str() {
+            Ok(text) => Ok(text),
+            Err(_) => Err(WsErr.InvalidUtf8),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.payload.destroy()
+    }
+}
+
+fn ws_validate_close_payload(payload: ByteBuffer) -> Result[void, WsErr] {
+    let size = payload.len()
+    if size == 0 {
+        return Ok(void)
+    }
+    if size == 1 {
+        return Err(WsErr.InvalidClosePayload)
+    }
+    let code = (((payload.at(0) orelse 0) as i64) << 8) | ((payload.at(1) orelse 0) as i64)
+    if !ws_close_code_valid(code) {
+        return Err(WsErr.InvalidClosePayload)
+    }
+    if size > 2 {
+        let reason = payload.slice(2, size) catch |_| { return Err(WsErr.BufferError) }
+        defer reason.destroy()
+        reason.to_str() catch |_| { return Err(WsErr.InvalidUtf8) }
+    }
+    return Ok(void)
+}
+
+pub fn ws_encode_frame(frame: WsFrame) -> Result[ByteBuffer, WsErr] {
+    defer frame.payload.destroy()
+    let payload_size = frame.payload.len()
+    if ws_control_opcode(frame.opcode) {
+        if !frame.fin {
+            return Err(WsErr.ControlFrameFragmented)
+        }
+        if payload_size > 125 {
+            return Err(WsErr.ControlFrameTooLarge)
+        }
+        if frame.opcode == WsOpcode.Close {
+            try ws_validate_close_payload(frame.payload)
+        }
+    }
+
+    let mut capacity = 2 + payload_size
+    if payload_size > 125 {
+        capacity += if payload_size <= 65535 { 2 } else { 8 }
+    }
+    if frame.masked {
+        capacity += 4
+    }
+    let output = Bytes.with_capacity(capacity) catch |_| { return Err(WsErr.BufferError) }
+    let first = ((if frame.fin { 0x80 } else { 0 }) as i64) | ws_opcode_code(frame.opcode)
+    output.push_byte(first as u8) catch |_| {
+        output.destroy()
+        return Err(WsErr.BufferError)
+    }
+    let mask_bit = if frame.masked { 0x80 } else { 0 }
+    if payload_size <= 125 {
+        output.push_byte((mask_bit | payload_size) as u8) catch |_| {
+            output.destroy()
+            return Err(WsErr.BufferError)
+        }
+    } else if payload_size <= 65535 {
+        output.push_byte((mask_bit | 126) as u8) catch |_| {
+            output.destroy()
+            return Err(WsErr.BufferError)
+        }
+        output.push_byte((payload_size >> 8) as u8) catch |_| {
+            output.destroy()
+            return Err(WsErr.BufferError)
+        }
+        output.push_byte(payload_size as u8) catch |_| {
+            output.destroy()
+            return Err(WsErr.BufferError)
+        }
+    } else {
+        output.push_byte((mask_bit | 127) as u8) catch |_| {
+            output.destroy()
+            return Err(WsErr.BufferError)
+        }
+        let length = payload_size as u64
+        let mut index = 0
+        while index < 8 {
+            let shift = ((7 - index) * 8) as u64
+            output.push_byte(((length >> shift) & 255) as u8) catch |_| {
+                output.destroy()
+                return Err(WsErr.BufferError)
+            }
+            index += 1
+        }
+    }
+    if frame.masked {
+        let mut index = 0
+        while index < 4 {
+            let shift = ((3 - index) * 8) as u32
+            output.push_byte(((frame.mask_key >> shift) & 255) as u8) catch |_| {
+                output.destroy()
+                return Err(WsErr.BufferError)
+            }
+            index += 1
+        }
+    }
+    let mut index = 0
+    while index < payload_size {
+        let mut byte = frame.payload.at(index) orelse 0
+        if frame.masked {
+            let shift = ((3 - index % 4) * 8) as u32
+            byte = byte ^ (((frame.mask_key >> shift) & 255) as u8)
+        }
+        output.push_byte(byte) catch |_| {
+            output.destroy()
+            return Err(WsErr.BufferError)
+        }
+        index += 1
+    }
+    return Ok(output)
+}
+
+pub struct WsDecoded {
+    pub frame: WsFrame,
+    pub consumed: i64,
+}
+
+pub fn ws_decode_frame(buf: ByteBuffer, offset: i64) -> Result[WsDecoded, WsErr] {
+    let size = buf.len()
+    if offset < 0 {
+        return Err(WsErr.BufferError)
+    }
+    if offset >= size {
+        return Err(WsErr.IncompleteFrame)
+    }
+    if offset + 2 > size {
+        return Err(WsErr.IncompleteFrame)
+    }
+    let first = buf.at(offset) orelse 0
+    let second = buf.at(offset + 1) orelse 0
+    if (first & 0x70) != 0 {
+        return Err(WsErr.ReservedBitsSet)
+    }
+    let fin = (first & 0x80) != 0
+    let opcode = try ws_opcode_parse((first & 15) as i64)
+    let masked = (second & 0x80) != 0
+    let short_length = (second & 127) as i64
+    let mut cursor = offset + 2
+    let mut payload_size = short_length
+    if short_length == 126 {
+        if cursor + 2 > size {
+            return Err(WsErr.IncompleteFrame)
+        }
+        payload_size = (((buf.at(cursor) orelse 0) as i64) << 8) | ((buf.at(cursor + 1) orelse 0) as i64)
+        cursor += 2
+    } else if short_length == 127 {
+        if cursor + 8 > size {
+            return Err(WsErr.IncompleteFrame)
+        }
+        let mut length: u64 = 0
+        let mut index = 0
+        while index < 8 {
+            length = (length << 8) | ((buf.at(cursor + index) orelse 0) as u64)
+            index += 1
+        }
+        if length > 9223372036854775807 {
+            return Err(WsErr.BufferError)
+        }
+        payload_size = length as i64
+        cursor += 8
+    }
+    if ws_control_opcode(opcode) {
+        if !fin {
+            return Err(WsErr.ControlFrameFragmented)
+        }
+        if payload_size > 125 {
+            return Err(WsErr.ControlFrameTooLarge)
+        }
+    }
+    let mut mask_key: u32 = 0
+    if masked {
+        if cursor + 4 > size {
+            return Err(WsErr.IncompleteFrame)
+        }
+        mask_key = (((buf.at(cursor) orelse 0) as u32) << 24) |
+            (((buf.at(cursor + 1) orelse 0) as u32) << 16) |
+            (((buf.at(cursor + 2) orelse 0) as u32) << 8) |
+            ((buf.at(cursor + 3) orelse 0) as u32)
+        cursor += 4
+    }
+    if payload_size > size - cursor {
+        return Err(WsErr.IncompleteFrame)
+    }
+    let payload = Bytes.with_capacity(payload_size) catch |_| { return Err(WsErr.BufferError) }
+    let mut index = 0
+    while index < payload_size {
+        let mut byte = buf.at(cursor + index) orelse 0
+        if masked {
+            let shift = ((3 - index % 4) * 8) as u32
+            byte = byte ^ (((mask_key >> shift) & 255) as u8)
+        }
+        payload.push_byte(byte) catch |_| {
+            payload.destroy()
+            return Err(WsErr.BufferError)
+        }
+        index += 1
+    }
+    if opcode == WsOpcode.Close {
+        match ws_validate_close_payload(payload) {
+            Ok(_) => {},
+            Err(error) => {
+                payload.destroy()
+                return Err(error)
+            },
+        }
+    } else if opcode == WsOpcode.Text && fin {
+        payload.to_str() catch |_| {
+            payload.destroy()
+            return Err(WsErr.InvalidUtf8)
+        }
+    }
+    return Ok(WsDecoded {
+        frame: WsFrame {
+            fin: fin, opcode: opcode, masked: masked, mask_key: mask_key, payload: payload,
+        },
+        consumed: cursor + payload_size - offset,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// In-memory net/http/httptest-style client
+
+pub type Router = HttpRouter
+
+fn http_test_default_recover(state: MiddlewareContext, error: HttpErr) -> HttpResponse {
+    return HttpResponse.internal_error("Internal Server Error")
+}
+
+pub struct HttpTestClient {
+    router: Router,
+    chain: MiddlewareChain,
+}
+
+impl HttpTestClient {
+    pub fn create(router: Router, chain: MiddlewareChain) -> HttpTestClient {
+        return HttpTestClient { router: router, chain: chain }
+    }
+
+    pub fn simple(router: Router) -> HttpTestClient {
+        let hooks: []HttpMiddleware = []
+        return HttpTestClient.create(router, MiddlewareChain.create(hooks, http_test_default_recover))
+    }
+
+    pub fn get(self, path: String) -> RoutedResponse {
+        return self.request("GET", path, "", "")
+    }
+
+    pub fn delete(self, path: String) -> RoutedResponse {
+        return self.request("DELETE", path, "", "")
+    }
+
+    pub fn post_json(self, path: String, body: String) -> RoutedResponse {
+        return self.request("POST", path, "application/json", body)
+    }
+
+    pub fn put_json(self, path: String, body: String) -> RoutedResponse {
+        return self.request("PUT", path, "application/json", body)
+    }
+
+    pub fn request(self, method: String, path: String, content_type: String, body: String) -> RoutedResponse {
+        let target = split_target(path)
+        let mut headers = "Host: localhost\r\n"
+        if content_type != "" {
+            headers = headers ++ "Content-Type: " ++ content_type ++ "\r\n"
+        }
+        if body != "" {
+            headers = headers ++ "Content-Length: " ++ fmt_i64(byte_len(body)) ++ "\r\n"
+        }
+        let request = HttpRequest {
+            method: method, path: target.path, query: target.query, headers: headers, body: body,
+        }
+        return self.router.handle_with_middleware(request, self.chain)
     }
 }
