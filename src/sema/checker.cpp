@@ -2460,6 +2460,28 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                         name.substr(6) + "`");
                             return res_.types.error_type();
                         }
+                        if (name == "alignof" && e.args.empty() && id_e->type_args.size() == 1) {
+                            const auto subject = resolve_type(id_e->type_args.front());
+                            res_.alignof_types[current_mono_fn_][id.index] = subject;
+                            return res_.types.i64_type();
+                        }
+                        if (name == "ptr_load" && id_e->type_args.size() == 1) {
+                            const auto element = resolve_type(id_e->type_args.front());
+                            const auto i64 = res_.types.i64_type();
+                            check_call_args(e, {i64, i64}, 0, name, node.span);
+                            return element;
+                        }
+                        if (name == "ptr_store" && id_e->type_args.size() == 1) {
+                            const auto element = resolve_type(id_e->type_args.front());
+                            const auto i64 = res_.types.i64_type();
+                            check_call_args(e, {i64, i64, element}, 0, name, node.span);
+                            return res_.types.void_type();
+                        }
+                        if (name == "assert_msg" && e.args.size() == 2) {
+                            check_call_args(e, {res_.types.bool_type(), res_.types.string_type()}, 0, name,
+                                            node.span);
+                            return res_.types.void_type();
+                        }
                         if (name == "sizeof" && e.args.size() == 1) {
                             const auto subject = check_expr(e.args.front());
                             res_.sizeof_types[current_mono_fn_][id.index] = subject;

@@ -654,6 +654,32 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 }
                 if (auto* id_e = std::get_if<IdentExpr>(&callee_node.kind)) {
                     const std::string name = id_e->path.empty() ? "" : id_e->path.back();
+                    if (name == "alignof" && e.args.empty() && id_e->type_args.size() == 1) {
+                        std::vector<IrExprPtr> args;
+                        const auto instance = sema_.alignof_types.find(current_mono_fn_);
+                        const auto subject = instance != sema_.alignof_types.end() ?
+                            instance->second.at(id.index) : sema_.types.i64_type();
+                        args.push_back(std::make_unique<IrExpr>(IrExpr{sema_.types.i64_type(), IrSizeOf{subject}}));
+                        return std::make_unique<IrExpr>(
+                            IrExpr{ty, IrCall{"$kir.storage.align", std::move(args)}});
+                    }
+                    if (name == "ptr_load" && e.args.size() == 2) {
+                        std::vector<IrExprPtr> args;
+                        for (auto arg : e.args) args.push_back(lower_expr(arg));
+                        return std::make_unique<IrExpr>(
+                            IrExpr{ty, IrCall{"$kir.storage.load", std::move(args)}});
+                    }
+                    if (name == "ptr_store" && e.args.size() == 3) {
+                        std::vector<IrExprPtr> args;
+                        for (auto arg : e.args) args.push_back(lower_expr(arg));
+                        return std::make_unique<IrExpr>(
+                            IrExpr{ty, IrCall{"$kir.storage.store", std::move(args)}});
+                    }
+                    if (name == "assert_msg" && e.args.size() == 2) {
+                        std::vector<IrExprPtr> args;
+                        for (auto arg : e.args) args.push_back(lower_expr(arg));
+                        return std::make_unique<IrExpr>(IrExpr{ty, IrCall{"$kir.assert", std::move(args)}});
+                    }
                     if (name == "Ok" && e.args.size() == 1) {
                         const auto target = std::get<sema::ResultTypeSem>(sema_.types.get(ty).kind).ok;
                         return std::make_unique<IrExpr>(IrExpr{ty, IrWrap{IrWrap::Kind::Ok,

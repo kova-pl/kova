@@ -143,6 +143,7 @@ struct SemaResult {
         return std::nullopt;
     }
     std::unordered_map<std::string, std::unordered_map<uint32_t, SemTypeId>> sizeof_types;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, SemTypeId>> alignof_types;
     std::unordered_map<std::string, std::vector<TraitMethodSig>> traits;
     std::vector<VtableInfo> vtables;
     std::unordered_set<std::string> trait_mut_receivers;

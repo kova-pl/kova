@@ -575,7 +575,7 @@ DeclId Parser::parse_fn(bool is_pub, bool is_comptime, std::vector<Annotation> a
     f.is_comptime = is_comptime;
     f.annotations = std::move(annos);
 
-    if (at(TokenKind::Ident)) {
+    if (at(TokenKind::Ident) || at(TokenKind::KwNew)) {
         f.name = std::string(text_of(advance()));
     } else {
         diag_.error("E0114", cur().span(), "expected function name");
@@ -1019,7 +1019,7 @@ ExprId Parser::parse_expr(uint8_t min_bp, bool allow_struct_lit) {
                 advance();
                 const uint32_t start = ctx_.exprs.get(lhs.index).span.offset;
                 std::string field;
-                if (at(TokenKind::Ident) || at(TokenKind::IntLit)) {
+                if (at(TokenKind::Ident) || at(TokenKind::IntLit) || at(TokenKind::KwNew)) {
                     field = std::string(text_of(advance()));
                 } else {
                     diag_.error("E0140", cur().span(), "expected field or method name after `.`");
@@ -1283,7 +1283,10 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
                 expect(TokenKind::RBrace, "`}`");
                 return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, std::move(lit)});
             }
-            if (index.valid() && path != std::vector<std::string>{"sizeof"}) {
+            const bool generic_intrinsic = path.size() == 1 &&
+                (path.front() == "sizeof" || path.front() == "alignof" ||
+                 path.front() == "ptr_load" || path.front() == "ptr_store");
+            if (index.valid() && !generic_intrinsic) {
                 auto base = ctx_.add_expr({{start, base_end - start}, IdentExpr{std::move(path), {}}});
                 return ctx_.add_expr({{start, cur().offset - start}, IndexExpr{base, index, std::move(targs)}});
             }
