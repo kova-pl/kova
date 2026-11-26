@@ -494,6 +494,64 @@ int64_t keel_abi_select_wait_inline(keel_select_arm_t* arms, int64_t arm_count,
     return (int64_t)winner;
 }
 
+_Static_assert(sizeof(keel_abi_select_arm_t) == 3 * sizeof(int64_t),
+               "flat select arms must stay three i64 fields");
+
+int64_t keel_abi_select_wait_inline_ex(keel_abi_select_arm_t* arms, int64_t arm_count,
+                                       int64_t* value_out, int64_t* status_out) {
+    if (status_out) *status_out = KEEL_SYNC_WAIT_INIT_FAILED;
+    if (!arms || arm_count <= 0 || (uint64_t)arm_count > 16) return -1;
+    const size_t source_count = (size_t)arm_count;
+    bool has_deadline = false;
+    for (size_t i = 0; i < source_count; ++i) {
+        const int64_t kind = arms[i].kind;
+        if (kind == KEEL_SELECT_RECV || kind == KEEL_SELECT_SEND) {
+            if (!arms[i].arg0) return -1;
+        } else if (kind == KEEL_SELECT_DEADLINE) {
+            has_deadline = true;
+        } else if (kind != KEEL_SELECT_CANCEL) {
+            return -1;
+        }
+    }
+
+    keel_select_arm_t local[17];
+    int64_t value = 0;
+    int64_t origin = 0;
+    if (has_deadline) {
+        uint64_t now = keel_monotonic_now_ns();
+        origin = now > INT64_MAX ? INT64_MAX : (int64_t)now;
+        if (origin == 0) origin = 1;
+    }
+    local[0] = (keel_select_arm_t){.kind = KEEL_SELECT_ABI_ORDERED, .as.deadline_ns = origin};
+    const size_t offset = 1;
+    for (size_t i = 0; i < source_count; ++i) {
+        keel_select_arm_t* arm = &local[offset + i];
+        *arm = (keel_select_arm_t){0};
+        const int64_t kind = arms[i].kind;
+        arm->kind = (keel_select_kind_t)kind;
+        if (kind == KEEL_SELECT_RECV) {
+            arm->as.recv.channel = (keel_mpmc_chan_t*)(intptr_t)arms[i].arg0;
+            arm->as.recv.out = &value;
+        } else if (kind == KEEL_SELECT_SEND) {
+            arm->as.send.channel = (keel_mpmc_chan_t*)(intptr_t)arms[i].arg0;
+            arm->as.send.value = arms[i].arg1;
+        } else if (kind == KEEL_SELECT_DEADLINE) {
+            int64_t delay = arms[i].arg0;
+            if (delay < 0) delay = 0;
+            if (delay > INT64_MAX - origin) delay = INT64_MAX - origin;
+            arm->as.deadline_ns = origin + delay;
+        }
+    }
+
+    size_t winner;
+    keel_wait_status_t status = keel_select_wait(local, source_count + offset,
+                                                 keel_cancel_current(), 0, &winner);
+    if (status_out) *status_out = (int64_t)status;
+    if (winner == KEEL_SELECT_NO_ARM || winner >= source_count) return -1;
+    if (local[winner + offset].kind == KEEL_SELECT_RECV && value_out) *value_out = value;
+    return (int64_t)winner;
+}
+
 int64_t keel_sync_mutex_create(void) {
     keel_comutex_t* mutex = malloc(sizeof(*mutex));
     if (mutex) keel_comutex_init(mutex);

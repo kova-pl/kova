@@ -77,11 +77,26 @@ int64_t keel_abi_select_wait(int64_t sel);
 int64_t keel_abi_select_status(int64_t sel); /* KEEL_SYNC_WAIT_* */
 int64_t keel_abi_select_value(int64_t sel);  /* valid for a successful recv */
 void keel_abi_select_destroy(int64_t sel);
+/* Flat, platform-independent arm layout for the stack-inline select fast
+ * path. Using three i64 fields avoids C union/enum padding differences across
+ * macOS, Linux, and Windows. `kind` uses the keel_select_kind_t values, while
+ * `arg0`/`arg1` carry a channel handle and (for send) the packed payload, or
+ * a relative tick delay for a deadline arm. */
+typedef struct {
+    int64_t kind;
+    int64_t arg0;
+    int64_t arg1;
+} keel_abi_select_arm_t;
 /* Stack-buffer fast path for future compiler lowering: at most 16 arms,
  * caller-owned scratch, relative tick delays. Returns the winning zero-based
  * arm or -1, writing a successful receive to value_out. */
 int64_t keel_abi_select_wait_inline(keel_select_arm_t* arms, int64_t arm_count,
                                     int64_t* value_out);
+/* Stack-buffer fast path with the flat arm layout above. Returns the winning
+ * zero-based arm or -1, writing a successful receive to value_out and the
+ * exact keel_select_wait status to status_out. */
+int64_t keel_abi_select_wait_inline_ex(keel_abi_select_arm_t* arms, int64_t arm_count,
+                                       int64_t* value_out, int64_t* status_out);
 
 /* Runtime-internal marker. Its deadline field carries the entry clock sample
  * and subsequent arms retain their zero-based source ordinals. */
