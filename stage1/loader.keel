@@ -6,8 +6,19 @@ import lexer
 import bmeta
 import annotations
 
+extern "c" fn keel_host_frontend_bmeta(path: String) -> String
+extern "c" fn keel_host_frontend_patch_file() -> String
+extern "c" fn keel_host_frontend_patch_package() -> String
+
 // Token streams are appended as files are discovered. The loader returns
 // their declaration offsets in DFS post-order, with one EOF per module.
+
+fn source_has_extension(path: String, extension: String) -> bool {
+    let path_len: i64 = str_len(path)
+    let extension_len: i64 = str_len(extension)
+    if path_len < extension_len { return false }
+    return str_eq(str_slice(path, path_len - extension_len, path_len), extension)
+}
 
 fn find_loaded_path(paths: i64, path: String) -> i64 {
     let mut i: i64 = 0
@@ -140,19 +151,32 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
     let _mark: i64 = ivec_push(loaded, 0)
 
     let start: i64 = ivec_len(st.tok_kinds)
-    let display: String = path_relative(root, file)
+    let mut display: String = path_relative(root, file)
     let mut source: String = ""
     let mut from_overlay: i64 = 0
+    let mut from_metadata: i64 = 0
     let overlay_handle: i64 = read_state_cell(st.overlay_handle)
-    if overlay_handle != 0 && unsafe { keel_host_overlay_has(overlay_handle, file) } != 0 {
+    if unsafe { keel_host_frontend_mode() } == 2 {
+        source = unsafe { keel_host_frontend_bmeta(file) }
+        if !str_eq(source, "") {
+            from_metadata = 1
+        }
+    }
+    if from_metadata == 0 && overlay_handle != 0 &&
+        unsafe { keel_host_overlay_has(overlay_handle, file) } != 0 {
         source = unsafe { keel_host_overlay_read(overlay_handle, file) }
         from_overlay = 1
     }
-    if from_overlay == 0 {
+    if from_metadata == 0 && from_overlay == 0 {
         source = unsafe { keel_host_source_text(project, file) }
         if str_eq(source, "") { source = unsafe { keel_read_file(file) } }
     }
-    if str_eq(str_slice(file, str_len(file) - 6, str_len(file)), ".bmeta") {
+    // Deserialized metadata only parses when its token file carries the
+    // `.bmeta` suffix; that suffix is what permits `extern "keel"`.
+    if from_metadata != 0 && !source_has_extension(display, ".bmeta") {
+        display = display ++ ".bmeta"
+    }
+    if from_metadata != 0 || source_has_extension(file, ".bmeta") {
         let before: i64 = error_count(st)
         source = bmeta_module_source(st, source, display, logical_name)
         if str_eq(source, "") {
@@ -293,6 +317,20 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
     return true
 }
 
+// Patch mode compiles the changed package as the program root. Imported
+// modules are pulled in lazily by `load_module` and served from KBM2 metadata,
+// which keeps the work proportional to the changed package's import closure
+// instead of the whole repository.
+fn cache_patch_entry(st: CompilerState, loader: i64, root: String, entry: String,
+                     logical_name: String) -> bool {
+    let changed: String = unsafe { keel_host_frontend_patch_file() }
+    let changed_package: String = unsafe { keel_host_frontend_patch_package() }
+    if str_eq(changed, "") || str_eq(changed_package, "") {
+        return load_module(st, loader, root, entry, logical_name)
+    }
+    return load_module(st, loader, root, changed, changed_package)
+}
+
 fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> bool {
     let mut file: String = canonical_file(entry)
     if str_eq(file, "") && read_state_cell(st.overlay_handle) != 0 &&
@@ -317,7 +355,17 @@ fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> 
     if end > 0 && str_eq(str_slice(leaf, end, str_len(leaf)), ".keel") {
         logical_name = str_slice(leaf, 0, end)
     }
-    if !load_module(st, loader, root, file, logical_name) { return false }
+    // A one-package patch only needs the changed package plus the packages it
+    // actually imports. Every imported module is loaded from its cached KBM2
+    // metadata, so the untouched remainder of the program is never lexed.
+    if unsafe { keel_host_frontend_mode() } == 2 &&
+        !cache_patch_entry(st, loader, root, file, logical_name) {
+        return false
+    }
+    if unsafe { keel_host_frontend_mode() } != 2 &&
+        !load_module(st, loader, root, file, logical_name) {
+        return false
+    }
     let derive: i64 = json_derive_token(st)
     if derive < 0 { return true }
     let json: String = resolve_std_import(st, root, "std/json", "json", ".keel")

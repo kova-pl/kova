@@ -24,6 +24,18 @@ import sema_json
 import syntax
 
 extern "c" fn keel_backend_set_global_cache_dir(path: String)
+extern "c" fn keel_host_frontend_begin(project: i64, options_key: String) -> i64
+extern "c" fn keel_host_frontend_end()
+extern "c" fn keel_host_frontend_mode() -> i64
+extern "c" fn keel_host_frontend_kir() -> String
+extern "c" fn keel_host_frontend_changed_package() -> String
+extern "c" fn keel_host_frontend_store(kir: String) -> i64
+extern "c" fn keel_host_frontend_store_package(name: String, files: String, functions: String,
+                                               main: i64, body: String) -> i64
+extern "c" fn keel_host_frontend_patch(kir: String, bmeta: String) -> i64
+extern "c" fn keel_host_frontend_digest(text: String) -> String
+extern "c" fn keel_host_frontend_disable_patch()
+extern "c" fn keel_host_frontend_stat(name: String) -> String
 
 fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, second: i64) {
     let param_types: i64 = ivec_new()
@@ -87,6 +99,11 @@ fn print_timings(timings: i64, json: bool) {
             ",\"cgu_total\":" ++ timing_value(timings, 12) ++
             ",\"cgu_hits\":" ++ timing_value(timings, 13) ++
             ",\"cgu_misses\":" ++ timing_value(timings, 14) ++
+            ",\"frontend_whole_hits\":" ++ unsafe { keel_host_frontend_stat("whole_hits") } ++
+            ",\"frontend_patch_hits\":" ++ unsafe { keel_host_frontend_stat("patch_hits") } ++
+            ",\"frontend_package_hits\":" ++ unsafe { keel_host_frontend_stat("package_hits") } ++
+            ",\"frontend_package_misses\":" ++ unsafe { keel_host_frontend_stat("package_misses") } ++
+            ",\"frontend_invalidations\":" ++ unsafe { keel_host_frontend_stat("invalidations") } ++
             ",\"total_us\":" ++ timing_value(timings, 10) ++ "}")
         return
     }
@@ -103,6 +120,10 @@ fn print_timings(timings: i64, json: bool) {
     print_timing_row("cgu_total       ", timing_value(timings, 12))
     print_timing_row("cgu_hits        ", timing_value(timings, 13))
     print_timing_row("cgu_misses      ", timing_value(timings, 14))
+    print_timing_row("frontend_hits   ", unsafe { keel_host_frontend_stat("patch_hits") })
+    print_timing_row("frontend_whole  ", unsafe { keel_host_frontend_stat("whole_hits") })
+    print_timing_row("frontend_pkg_hit", unsafe { keel_host_frontend_stat("package_hits") })
+    print_timing_row("frontend_pkg_mis", unsafe { keel_host_frontend_stat("package_misses") })
     print_timing_row("total           ", timing_value(timings, 10))
 }
 
@@ -468,7 +489,20 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
     return opts
 }
 
-fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions, timings: i64) -> String {
+fn frontend_cache_eligible(command: String, opts: CliOptions) -> bool {
+    return str_eq(command, "build") && !opts.syntax_only && !opts.dump_ast &&
+        !opts.emit_sema_json && !opts.emit_bmeta && !opts.dump_ir && !opts.emit_llvm &&
+        str_eq(opts.graph, "") && str_eq(opts.header_path, "")
+}
+
+fn frontend_cache_options_key(command: String, opts: CliOptions) -> String {
+    return command ++ "\n" ++ opts.target ++ "\n" ++ buf_as_str(opts.definitions) ++
+        "\n" ++ i64_text(flag(opts.system_libs)) ++ "\n" ++ i64_text(opts.opt_level) ++
+        "\n" ++ unsafe { keel_env_get("KEEL_KIR_LOCS") }
+}
+
+fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions, timings: i64,
+                 cache_open: i64) -> String {
     let st: CompilerState = st_new(testing)
     let starts: i64 = ivec_new()
     if opts.emit_sema_json {
@@ -494,6 +528,30 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         println(diagnostic_json(st, in_path))
     }
     if error_count(st) != 0 { return "" }
+    if cache_open != 0 && !str_eq(kir, "") {
+        let mode: i64 = unsafe { keel_host_frontend_mode() }
+        if mode == 2 {
+            let changed: String = unsafe { keel_host_frontend_changed_package() }
+            let changed_meta: String = canonical_bmeta_for(st, changed)
+            if unsafe { keel_host_frontend_patch(kir, changed_meta) } != 0 {
+                kir = unsafe { keel_host_frontend_kir() }
+            } else {
+                unsafe { keel_host_frontend_disable_patch() }
+                return compile_input(in_path, project, testing, opts, timings, cache_open)
+            }
+        } else if mode == 0 {
+            let mut debug: i64 = 0
+            if str_eq(unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }, "1") { debug = 1 }
+            let started: i64 = unsafe { keel_monotonic_now_ns() }
+            let manifest_ok: i64 = bmeta_cache_manifest(st)
+            if debug != 0 {
+                unsafe { keel_eprintln("[frontend-cache] manifest " ++ i64_text((unsafe { keel_monotonic_now_ns() } - started) / 1000) ++ " us") }
+            }
+            if manifest_ok != 0 {
+                let _stored: i64 = unsafe { keel_host_frontend_store(kir) }
+            }
+        }
+    }
     if opts.emit_bmeta && !opts.syntax_only { println(canonical_bmeta(st)) }
     return kir
 }
@@ -523,7 +581,18 @@ fn debug_object_path(project: i64, output: String) -> String {
 
 fn compile_target(command: String, opts: CliOptions, project: i64, input: String, timings: i64) -> i64 {
     let testing: bool = str_eq(command, "test")
-    let kir: String = compile_input(input, project, testing, opts, timings)
+    let mut cache_open: i64 = 0
+    if frontend_cache_eligible(command, opts) {
+        cache_open = unsafe {
+            keel_host_frontend_begin(project, frontend_cache_options_key(command, opts))
+        }
+    }
+    let mut kir: String = ""
+    if cache_open != 0 && unsafe { keel_host_frontend_mode() } == 1 {
+        kir = unsafe { keel_host_frontend_kir() }
+    } else {
+        kir = compile_input(input, project, testing, opts, timings, cache_open)
+    }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
 
@@ -650,6 +719,7 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
         ivec_set(timings, 10, (now - ivec_get(timings, 11)) / 1000)
         print_timings(timings, opts.json_diagnostics)
     }
+    unsafe { keel_host_frontend_end() }
     return result
 }
 
