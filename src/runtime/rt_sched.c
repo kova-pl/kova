@@ -192,17 +192,17 @@ static void ready_sched_destroy(ready_sched_t* sched) {
     admission_destroy(&sched->admission);
 }
 
-/* Queue publication and its epoch update share the idle gate. Workers never
- * hold a deque lock while acquiring the idle gate. Timer delivery and
- * context switching also happen outside that gate. */
-static void publish_work(ready_sched_t* sched) {
+/* Called with the idle gate held. Workers never hold a deque lock while
+ * acquiring that gate. Wake delivery skips the gate while it can prove no
+ * worker is sleeping and re-checks that proof afterwards. */
+static void publish_work_locked(ready_sched_t* sched) {
     atomic_fetch_add_explicit(&sched->work_epoch, 1, memory_order_relaxed);
     if (atomic_load_explicit(&sched->sleeping_workers, memory_order_relaxed) > 0) {
         keel_os_cond_signal(&sched->work_changed);
     }
 }
 
-static void publish_task(ready_sched_t* sched, ready_task_t* task, bool resumed) {
+static void queue_task(ready_sched_t* sched, ready_task_t* task, bool resumed) {
     ws_worker_t* worker = current_worker;
     if (worker && worker->sched == sched) {
         /* New local work is LIFO. Resumed work goes on the steal side so
@@ -211,7 +211,11 @@ static void publish_task(ready_sched_t* sched, ready_task_t* task, bool resumed)
     } else {
         ready_push(&sched->injection, task, false);
     }
-    publish_work(sched);
+}
+
+static void publish_task_locked(ready_sched_t* sched, ready_task_t* task, bool resumed) {
+    queue_task(sched, task, resumed);
+    publish_work_locked(sched);
 }
 
 static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
@@ -219,10 +223,18 @@ static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
     ready_sched_t* sched = task->sched;
     (void)rec;
     if (atomic_load_explicit(&sched->sleeping_workers, memory_order_relaxed) == 0) {
-        publish_task(sched, task, true);
+        queue_task(sched, task, true);
+        atomic_fetch_add_explicit(&sched->work_epoch, 1, memory_order_relaxed);
+        /* A worker may have committed to sleep after our first sample. Lock
+         * before signalling so that commit cannot lose the wake. */
+        if (atomic_load_explicit(&sched->sleeping_workers, memory_order_seq_cst) > 0) {
+            keel_os_mutex_lock(&sched->admission.gate);
+            keel_os_cond_signal(&sched->work_changed);
+            keel_os_mutex_unlock(&sched->admission.gate);
+        }
     } else {
         keel_os_mutex_lock(&sched->admission.gate);
-        publish_task(sched, task, true);
+        publish_task_locked(sched, task, true);
         keel_os_mutex_unlock(&sched->admission.gate);
     }
 }
@@ -232,7 +244,7 @@ static void ready_deadline_add(void* owner, keel_wake_target_t* target, uint64_t
     keel_os_mutex_lock(&sched->admission.gate);
     uint64_t previous = keel_deadline_next(&sched->deadlines);
     keel_deadline_insert(&sched->deadlines, target, deadline_ns);
-    if (!previous || deadline_ns < previous) publish_work(sched);
+    if (!previous || deadline_ns < previous) publish_work_locked(sched);
     keel_os_mutex_unlock(&sched->admission.gate);
 }
 
@@ -258,7 +270,7 @@ static keel_spawn_err_t ready_sched_spawn(ready_sched_t* sched, keel_coro_fn_t f
             task->sched = sched;
             keel_exec_attach(task->rec, task, &ready_ops);
             admission_accept(admission);
-            publish_task(sched, task, false);
+            publish_task_locked(sched, task, false);
         } else {
             free(task);
             status = KEEL_SPAWN_OVERLOADED;
