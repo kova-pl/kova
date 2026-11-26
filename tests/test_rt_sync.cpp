@@ -454,6 +454,54 @@ static void test_ordered_select_explicit_deadline() {
     keel_mpmc_chan_destroy(channel);
 }
 
+static void test_tick_free_expired_scope_cancel() {
+    auto* channel = keel_mpmc_chan_create(1);
+    check(channel && keel_mpmc_chan_try_send(channel, 41), "prime tick-free scope receive");
+    keel_cancel_state_t scope;
+    keel_cancel_init(&scope, nullptr, after(-1'000'000));
+    auto* frame = keel_current_frame();
+    auto* previous_cancel = frame->cancel_state;
+    frame->cancel_state = &scope;
+
+    int64_t sel = keel_abi_select_create(2);
+    check(sel, "create tick-free ABI select");
+    keel_abi_select_set_canceled(sel, 0);
+    keel_abi_select_set_recv(sel, 1, reinterpret_cast<intptr_t>(channel));
+    check_abi_select(sel, 0, KEEL_SYNC_WAIT_CANCELED,
+                     "expired scope deadline wins without a tick arm");
+    int64_t value = -1;
+    check(keel_mpmc_chan_try_recv(channel, &value) && value == 41,
+          "losing tick-free ABI receive leaves its item");
+    keel_abi_select_destroy(sel);
+    check(keel_mpmc_chan_try_send(channel, 41), "re-prime inline tick-free receive");
+
+    keel_select_arm_t inline_arms[]{
+        {.kind = KEEL_SELECT_CANCEL, .as = {.cancel = nullptr}},
+        {.kind = KEEL_SELECT_RECV, .as = {.recv = {channel, nullptr}}},
+    };
+    value = -1;
+    check(keel_abi_select_wait_inline(inline_arms, 2, &value) == 0 && value == -1,
+          "inline tick-free select honors an expired scope deadline");
+    check(keel_mpmc_chan_try_recv(channel, &value) && value == 41,
+          "losing inline tick-free receive leaves its item");
+    check(keel_mpmc_chan_try_send(channel, 41), "re-prime flat inline tick-free receive");
+
+    keel_abi_select_arm_t flat_arms[]{
+        {KEEL_SELECT_CANCEL, 0, 0},
+        {KEEL_SELECT_RECV, reinterpret_cast<intptr_t>(channel), 0},
+    };
+    int64_t status = -1;
+    value = -1;
+    check(keel_abi_select_wait_inline_ex(flat_arms, 2, &value, &status) == 0 &&
+              status == KEEL_SYNC_WAIT_TIMED_OUT && value == -1,
+          "flat inline tick-free select honors an expired scope deadline");
+    check(keel_mpmc_chan_try_recv(channel, &value) && value == 41,
+          "losing flat inline tick-free receive leaves its item");
+
+    frame->cancel_state = previous_cancel;
+    keel_mpmc_chan_destroy(channel);
+}
+
 static void test_abi_select_pre_ready() {
     keel_cancel_state_t cancel;
     keel_cancel_init(&cancel, nullptr, 0);
@@ -1360,6 +1408,7 @@ int main() {
     test_select_races(false);
     test_select_races(true);
     test_ordered_select_explicit_deadline();
+    test_tick_free_expired_scope_cancel();
     test_abi_select_pre_ready();
     test_abi_select_inline_fast_path();
     test_abi_select_closed();

@@ -969,7 +969,8 @@ static keel_wait_outcome_t select_ordered_probe(const keel_select_arm_t* arms, s
     bool canceled = keel_cancel_is_canceled(limits->cancel);
     int64_t deadline = limits->cancel ? limits->cancel->deadline_ns : 0;
     keel_wait_outcome_t interruption = canceled ? KEEL_WAIT_CANCELED
-        : deadline > 0 && deadline <= origin ? KEEL_WAIT_TIMED_OUT : KEEL_WAIT_PENDING;
+        : deadline > 0 && (uint64_t)deadline <= keel_monotonic_now_ns()
+            ? KEEL_WAIT_TIMED_OUT : KEEL_WAIT_PENDING;
     if (interruption != KEEL_WAIT_PENDING && limits->cancel_arm == KEEL_WAIT_NO_ARM) {
         return interruption;
     }

@@ -382,6 +382,13 @@ void keel_abi_select_set_canceled(int64_t sel, int64_t index) {
     if (arm) *arm = (keel_select_arm_t){.kind = KEEL_SELECT_CANCEL};
 }
 
+static int64_t abi_select_origin(bool has_deadline, keel_cancel_state_t* cancel) {
+    if (!has_deadline && (!cancel || cancel->deadline_ns <= 0)) return 0;
+    uint64_t now = keel_monotonic_now_ns();
+    int64_t origin = now > INT64_MAX ? INT64_MAX : (int64_t)now;
+    return origin ? origin : 1; /* Zero is the runtime's indefinite deadline. */
+}
+
 int64_t keel_abi_select_wait(int64_t sel) {
     abi_select_t* select = (abi_select_t*)(intptr_t)sel;
     if (!select) return -1;
@@ -400,14 +407,10 @@ int64_t keel_abi_select_wait(int64_t sel) {
     keel_select_arm_t* arms = count <= sizeof(local) / sizeof(local[0])
         ? local : malloc(count * sizeof(*arms));
     if (!arms) return -1;
-    int64_t origin = 0;
-    if (has_deadline) {
-        uint64_t now = keel_monotonic_now_ns();
-        origin = now > INT64_MAX ? INT64_MAX : (int64_t)now;
-        if (origin == 0) origin = 1; /* Zero is the runtime's indefinite deadline. */
-    }
-    /* The ordered marker preserves source precedence; without a tick arm its
-     * origin is irrelevant, so no clock sample is taken. */
+    keel_cancel_state_t* cancel = keel_cancel_current();
+    int64_t origin = abi_select_origin(has_deadline, cancel);
+    /* The ordered marker preserves source precedence. An active scope
+     * deadline also needs an entry timestamp even without a tick arm. */
     arms[0] = (keel_select_arm_t){.kind = KEEL_SELECT_ABI_ORDERED, .as.deadline_ns = origin};
     const size_t offset = 1;
     for (size_t i = 0; i < select->count; ++i) {
@@ -425,8 +428,7 @@ int64_t keel_abi_select_wait(int64_t sel) {
 
     size_t winner;
     // Tick arms already carry absolute deadlines and compete by source order.
-    // Without a tick arm no clock sample is needed at all.
-    select->status = keel_select_wait(arms, count, keel_cancel_current(), 0, &winner);
+    select->status = keel_select_wait(arms, count, cancel, 0, &winner);
     if (arms != local) free(arms);
     if (winner == KEEL_SELECT_NO_ARM) {
         if (select->status == KEEL_SYNC_WAIT_CLOSED) select->status = KEEL_SYNC_WAIT_INIT_FAILED;
@@ -466,12 +468,8 @@ int64_t keel_abi_select_wait_inline(keel_select_arm_t* arms, int64_t arm_count,
 
     keel_select_arm_t local[17];
     int64_t value = 0;
-    int64_t origin = 0;
-    if (has_deadline) {
-        uint64_t now = keel_monotonic_now_ns();
-        origin = now > INT64_MAX ? INT64_MAX : (int64_t)now;
-        if (origin == 0) origin = 1;
-    }
+    keel_cancel_state_t* cancel = keel_cancel_current();
+    int64_t origin = abi_select_origin(has_deadline, cancel);
     local[0] = (keel_select_arm_t){.kind = KEEL_SELECT_ABI_ORDERED, .as.deadline_ns = origin};
     const size_t offset = 1;
     for (size_t i = 0; i < source_count; ++i) {
@@ -488,7 +486,7 @@ int64_t keel_abi_select_wait_inline(keel_select_arm_t* arms, int64_t arm_count,
     }
     size_t winner;
     size_t count = source_count + offset;
-    (void)keel_select_wait(local, count, keel_cancel_current(), 0, &winner);
+    (void)keel_select_wait(local, count, cancel, 0, &winner);
     if (winner == KEEL_SELECT_NO_ARM) return -1;
     if (local[winner + offset].kind == KEEL_SELECT_RECV && value_out) *value_out = value;
     return (int64_t)winner;
@@ -516,12 +514,8 @@ int64_t keel_abi_select_wait_inline_ex(keel_abi_select_arm_t* arms, int64_t arm_
 
     keel_select_arm_t local[17];
     int64_t value = 0;
-    int64_t origin = 0;
-    if (has_deadline) {
-        uint64_t now = keel_monotonic_now_ns();
-        origin = now > INT64_MAX ? INT64_MAX : (int64_t)now;
-        if (origin == 0) origin = 1;
-    }
+    keel_cancel_state_t* cancel = keel_cancel_current();
+    int64_t origin = abi_select_origin(has_deadline, cancel);
     local[0] = (keel_select_arm_t){.kind = KEEL_SELECT_ABI_ORDERED, .as.deadline_ns = origin};
     const size_t offset = 1;
     for (size_t i = 0; i < source_count; ++i) {
@@ -545,7 +539,7 @@ int64_t keel_abi_select_wait_inline_ex(keel_abi_select_arm_t* arms, int64_t arm_
 
     size_t winner;
     keel_wait_status_t status = keel_select_wait(local, source_count + offset,
-                                                 keel_cancel_current(), 0, &winner);
+                                                 cancel, 0, &winner);
     if (status_out) *status_out = (int64_t)status;
     if (winner == KEEL_SELECT_NO_ARM || winner >= source_count) return -1;
     if (local[winner + offset].kind == KEEL_SELECT_RECV && value_out) *value_out = value;
