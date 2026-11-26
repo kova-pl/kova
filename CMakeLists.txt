@@ -440,3 +440,11 @@ target_compile_definitions(keelc_cgu_codegen_tests PRIVATE KEEL_VERIFY_LLVM_IR=1
 keel_enable_warnings(keelc_cgu_codegen_tests)
 keel_apply_rpath(keelc_cgu_codegen_tests)
 add_test(NAME keelc_cgu_codegen_tests COMMAND keelc_cgu_codegen_tests)
+
+add_executable(keelc_llvm_perf_tests tests/test_llvm_perf.cpp)
+target_link_libraries(keelc_llvm_perf_tests PRIVATE keel_driver)
+target_include_directories(keelc_llvm_perf_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_compile_definitions(keelc_llvm_perf_tests PRIVATE KEEL_VERIFY_LLVM_IR=1)
+keel_enable_warnings(keelc_llvm_perf_tests)
+keel_apply_rpath(keelc_llvm_perf_tests)
+add_test(NAME keelc_llvm_perf_tests COMMAND keelc_llvm_perf_tests)
