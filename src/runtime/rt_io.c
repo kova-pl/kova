@@ -509,6 +509,49 @@ static bool http_field_is(const char* name, size_t size, const char* lower) {
     return true;
 }
 
+static const char http_token_chars[] =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^`|~";
+
+static bool http_field_value_valid(const char* value, size_t size) {
+    for (size_t i = 0; i < size; ++i) {
+        unsigned char c = (unsigned char)value[i];
+        if ((c < 32 && c != '\t') || c == 127) return false;
+    }
+    return true;
+}
+
+int32_t keel_http_field_value_valid(const char* value) {
+    return !value || http_field_value_valid(value, strlen(value));
+}
+
+/* Numeric codes are shared with std.http's header inspection. */
+enum {
+    HTTP_FIELD_INVALID = -1,
+    HTTP_FIELD_OTHER = 0,
+    HTTP_FIELD_CONTENT_LENGTH,
+    HTTP_FIELD_TRANSFER_ENCODING,
+    HTTP_FIELD_HOST,
+    HTTP_FIELD_CONTENT_TYPE,
+    HTTP_FIELD_CONNECTION,
+};
+
+int32_t keel_http_header_kind(const char* headers, int64_t start, int64_t colon, int64_t end) {
+    if (!headers || start < 0 || colon <= start || end <= colon ||
+        (uint64_t)end > strlen(headers) || headers[colon] != ':') return HTTP_FIELD_INVALID;
+    const char* name = headers + start;
+    size_t size = (size_t)(colon - start);
+    if (strspn(name, http_token_chars) != size ||
+        !http_field_value_valid(headers + colon + 1, (size_t)(end - colon - 1))) {
+        return HTTP_FIELD_INVALID;
+    }
+    if (http_field_is(name, size, "content-length")) return HTTP_FIELD_CONTENT_LENGTH;
+    if (http_field_is(name, size, "transfer-encoding")) return HTTP_FIELD_TRANSFER_ENCODING;
+    if (http_field_is(name, size, "host")) return HTTP_FIELD_HOST;
+    if (http_field_is(name, size, "content-type")) return HTTP_FIELD_CONTENT_TYPE;
+    if (http_field_is(name, size, "connection")) return HTTP_FIELD_CONNECTION;
+    return HTTP_FIELD_OTHER;
+}
+
 static bool http_content_length(const char* first, const char* end, size_t* out) {
     while (first < end && (*first == ' ' || *first == '\t')) ++first;
     while (end > first && (end[-1] == ' ' || end[-1] == '\t')) --end;
@@ -664,8 +707,6 @@ static void http_conn_consume(http_conn_t* conn, size_t used) {
  * and promotion to a spill buffer don't restart the search. */
 static bool http_conn_scan_head(const char* data, size_t size, size_t* scan,
                                 size_t* line_start, size_t* head_size) {
-    static const char token[] =
-        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^`|~";
     while (*scan < size) {
         const char* lf = memchr(data + *scan, '\n', size - *scan);
         if (!lf) break;
@@ -678,7 +719,7 @@ static bool http_conn_scan_head(const char* data, size_t size, size_t* scan,
                 return true;
             }
             const char* line = data + *line_start;
-            size_t name = strspn(line, token); /* Stops at or before the CR. */
+            size_t name = strspn(line, http_token_chars); /* Stops at or before the CR. */
             if (!name || line[name] != ':') return false;
         } else if (line_size >= 9 && memcmp(data, "HTTP/1.1 ", 9) == 0) {
             if (line_size < 12) return false;
@@ -796,7 +837,8 @@ int64_t keel_http_conn_send_response(int64_t handle, int64_t status, const char*
                                      const char* content_type, const char* body, int32_t keep_alive) {
     http_conn_t* conn = (http_conn_t*)(intptr_t)handle;
     if (!conn || conn->fd < 0 || !status_text || !content_type || !body ||
-        status < 100 || status > 599 || strpbrk(status_text, "\r\n") || strpbrk(content_type, "\r\n")) {
+        status < 100 || status > 599 || !keel_http_field_value_valid(status_text) ||
+        !keel_http_field_value_valid(content_type)) {
         return -1;
     }
     size_t length = strlen(body);

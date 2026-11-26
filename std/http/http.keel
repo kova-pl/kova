@@ -9,6 +9,8 @@ import std.json
 
 extern "c" fn strspn(s: String, accept: String) -> i64
 extern "c" fn keel_http_slice(s: String, start: i64, end: i64) -> String
+extern "c" fn keel_http_field_value_valid(value: String) -> i32
+extern "c" fn keel_http_header_kind(headers: String, start: i64, colon: i64, end: i64) -> i32
 extern "c" fn keel_http_conn_create(fd: i64) -> i64
 extern "c" fn keel_http_conn_fd(handle: i64) -> i64
 extern "c" fn keel_http_conn_recv_http(handle: i64, max_bytes: i64) -> String
@@ -88,16 +90,7 @@ fn is_token(s: String) -> bool {
 }
 
 fn is_field_value(s: String) -> bool {
-    let size = byte_len(s)
-    let mut i = 0
-    while i < size {
-        let byte = http_byte(s, i)
-        if (byte < 32 && byte != 9) || byte == 127 {
-            return false
-        }
-        i += 1
-    }
-    return true
+    return unsafe { keel_http_field_value_valid(s) } != 0
 }
 
 fn trim_ows(s: String) -> String {
@@ -159,7 +152,8 @@ fn valid_target(method: String, path: String, query: String) -> bool {
     if method == "OPTIONS" && path == "*" {
         return query == ""
     }
-    return starts_with(path, "/") && is_target_component(path, false) && is_target_component(query, true)
+    return starts_with(path, "/") && is_target_component(path, false) &&
+        (query == "" || is_target_component(query, true))
 }
 
 struct RequestTarget {
@@ -267,36 +261,34 @@ fn inspect_headers(headers: String) -> Result[HeaderFields, HttpErr] {
     let mut offset = 0
     while offset < size {
         let end = find_byte_offset(headers, "\r\n", offset) orelse size
-        let line = http_slice(headers, offset, end)
-        offset = end + 2
         if end + 2 == size {
             return Err(HttpErr.Malformed)
         }
-        let colon = find_byte_offset(line, ":", 0) orelse { return Err(HttpErr.Malformed) }
-        let name = http_slice(line, 0, colon)
-        let value = http_slice(line, colon + 1, byte_len(line))
-        if !is_token(name) || !is_field_value(value) {
-            return Err(HttpErr.Malformed)
-        }
-        if same_header(name, "content-length") {
+        let colon = find_byte_offset(headers, ":", offset) orelse { return Err(HttpErr.Malformed) }
+        // The runtime validates the line and classifies fields without copying it.
+        let kind = unsafe { keel_http_header_kind(headers, offset, colon, end) }
+        offset = end + 2
+        if kind < 0 { return Err(HttpErr.Malformed) }
+        if kind == 0 { continue }
+        if kind == 2 { return Err(HttpErr.UnsupportedTransferEncoding) }
+        let value = http_slice(headers, colon + 1, end)
+        if kind == 1 {
             if fields.content_length >= 0 {
                 return Err(HttpErr.Malformed)
             }
             fields.content_length = try parse_content_length(trim_ows(value))
-        } else if same_header(name, "transfer-encoding") {
-            return Err(HttpErr.UnsupportedTransferEncoding)
-        } else if same_header(name, "host") {
+        } else if kind == 3 {
             if fields.has_host || !valid_host(trim_ows(value)) {
                 return Err(HttpErr.Malformed)
             }
             fields.has_host = true
-        } else if same_header(name, "content-type") {
+        } else if kind == 4 {
             if fields.has_content_type {
                 return Err(HttpErr.Malformed)
             }
             fields.has_content_type = true
             fields.content_type = trim_ows(value)
-        } else if same_header(name, "connection") {
+        } else if kind == 5 {
             fields.has_connection = true
             if connection_closes(value) {
                 fields.close_connection = true
