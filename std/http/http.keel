@@ -6,6 +6,7 @@ import std.net
 import std.text
 import std.fmt
 import std.bytes.{Bytes}
+import std.collections.{Vec}
 import std.task.{TaskMgr, monotonic_now_ns}
 import std.mem.{ArenaMgr}
 import std.json
@@ -1469,8 +1470,17 @@ pub struct RouteMatch {
     methods: i64,
 }
 
+pub type HttpHandler = fn(HttpRequest, RouteParams) -> Result[HttpResponse, HttpErr]
+
+struct ClosureRoute {
+    method: String,
+    pattern: String,
+    handler: HttpHandler,
+}
+
 pub struct HttpRouter {
     routes: []HttpRoute,
+    dyn_routes: Option[Vec[ClosureRoute]],
 }
 
 fn http_method_bit(method: String) -> i64 {
@@ -1560,24 +1570,118 @@ impl RouteMatch {
     }
 
     pub fn allow(self) -> String {
-        let names: []String = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
-        let mut index = 0
-        let mut allowed = ""
-        while index < names.len {
-            if (self.methods & (1 << index)) != 0 {
-                allowed = if allowed == "" { names[index] } else { allowed ++ ", " ++ names[index] }
-            }
-            index += 1
-        }
-        return allowed
+        return http_method_allow(self.methods)
     }
+}
+
+fn http_method_allow(methods: i64) -> String {
+    let names: []String = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
+    let mut index = 0
+    let mut allowed = ""
+    while index < names.len {
+        if (methods & (1 << index)) != 0 {
+            allowed = if allowed == "" { names[index] } else { allowed ++ ", " ++ names[index] }
+        }
+        index += 1
+    }
+    return allowed
 }
 
 impl HttpRouter {
     // The route table and its strings must outlive the router. Among
     // equally specific routes for the same method, the first route wins.
     pub fn create(routes: []HttpRoute) -> HttpRouter {
-        return HttpRouter { routes: routes }
+        return HttpRouter { routes: routes, dyn_routes: None }
+    }
+
+    pub fn new() -> HttpRouter {
+        let empty: []HttpRoute = []
+        return HttpRouter { routes: empty, dyn_routes: Some(Vec[ClosureRoute].create()) }
+    }
+
+    pub fn route(mut self, method: String, pattern: String, handler: HttpHandler) -> void {
+        match self.dyn_routes {
+            Some(routes) => {
+                routes.push(ClosureRoute { method: method, pattern: pattern, handler: handler })
+            },
+            None => { assert_msg(false, "HttpRouter.route requires HttpRouter.new()") },
+        }
+    }
+
+    pub fn get(mut self, pattern: String, handler: HttpHandler) -> void {
+        self.route("GET", pattern, handler)
+    }
+
+    pub fn post(mut self, pattern: String, handler: HttpHandler) -> void {
+        self.route("POST", pattern, handler)
+    }
+
+    pub fn put(mut self, pattern: String, handler: HttpHandler) -> void {
+        self.route("PUT", pattern, handler)
+    }
+
+    pub fn delete(mut self, pattern: String, handler: HttpHandler) -> void {
+        self.route("DELETE", pattern, handler)
+    }
+
+    pub fn handle(self, request: HttpRequest) -> RoutedResponse {
+        let routes = match self.dyn_routes {
+            Some(found) => found,
+            None => {
+                return RoutedResponse {
+                    response: HttpResponse.not_found("Not Found"),
+                    allow: "",
+                }
+            },
+        }
+        let mut chosen: Option[ClosureRoute] = None
+        let mut best = -1
+        let mut methods = 0
+        let mut index = 0
+        while index < routes.len() {
+            let route = routes.iter_get(index)
+            index += 1
+            let score = http_route_score(route.pattern, request.path)
+            if score < 0 { continue }
+            methods = methods | http_method_bit(route.method)
+            if route.method == request.method && score > best {
+                best = score
+                chosen = Some(route)
+            }
+        }
+        let selected = chosen orelse {
+            if methods != 0 {
+                return RoutedResponse {
+                    response: HttpResponse {
+                        status: 405, content_type: "text/plain; charset=utf-8",
+                        body: "Method Not Allowed",
+                    },
+                    allow: http_method_allow(methods),
+                }
+            }
+            return RoutedResponse {
+                response: HttpResponse.not_found("Not Found"),
+                allow: "",
+            }
+        }
+        let params = RouteParams { pattern: selected.pattern, path: request.path }
+        let response = selected.handler(request, params) catch |_| {
+            HttpResponse {
+                status: 500, content_type: "text/plain; charset=utf-8",
+                body: "Internal Server Error",
+            }
+        }
+        return RoutedResponse { response: response, allow: "" }
+    }
+
+    pub fn destroy(mut self) -> void {
+        match self.dyn_routes {
+            Some(routes) => {
+                routes.destroy()
+                self.dyn_routes = None
+            },
+            None => {},
+        }
     }
 
     pub fn lookup(self, method: String, path: String) -> RouteMatch {
