@@ -44,6 +44,7 @@ public:
 
     fs::path write(const std::string& name, const std::string& contents) const {
         auto file = path / name;
+        fs::create_directories(file.parent_path());
         std::ofstream output(file);
         output << contents;
         require(static_cast<bool>(output), "could not write " + file.string());
@@ -57,6 +58,22 @@ struct CommandResult {
     int status;
     std::string out;
     std::string err;
+};
+
+class ScopedCurrentPath {
+public:
+    explicit ScopedCurrentPath(const fs::path& path) : previous_(fs::current_path()) {
+        fs::current_path(path);
+    }
+    ~ScopedCurrentPath() {
+        std::error_code error;
+        fs::current_path(previous_, error);
+    }
+    ScopedCurrentPath(const ScopedCurrentPath&) = delete;
+    ScopedCurrentPath& operator=(const ScopedCurrentPath&) = delete;
+
+private:
+    fs::path previous_;
 };
 
 CommandResult cli(std::vector<std::string> args, const std::string& input = {}) {
@@ -110,8 +127,87 @@ void test_public_cli(const FixtureDirectory& fixtures, const std::string& compil
         return result.out;
     };
 
-    require(check({"--version"}).find("(stage1 self-hosted)") != std::string::npos,
+    require(check({"--version"}).find("keelc 0.2.0 (stage1 self-hosted)") != std::string::npos,
             "the public compiler must be Stage-1");
+
+    const auto cli_project = fixtures.path / "cli_project";
+    fixtures.write("cli_project/keel.mod", R"({
+    name: "cli_project",
+    version: "0.2.0",
+    keel: "0.2.0",
+    paths: ["src", "keel.mod"],
+    capabilities: [],
+}
+)");
+    const auto project_main = fixtures.write("cli_project/src/main.keel", R"(//! Probe package.
+//!
+//! ```keel
+//! assert_eq(2 + 1, 3)
+//! ```
+package cli_project
+
+/// Adds one.
+pub fn add_one(value: i64) -> i64 { value + 1 }
+
+fn main() -> i64 {
+    let unused = 1
+    let mut stable = 2
+    stable
+}
+)");
+
+    require(invoke({"tidy", "--check", cli_project.string()}).status == 0,
+            "public keelc tidy --check must accept a tidy project");
+    require(invoke({"tidy", cli_project.string()}).status == 0,
+            "public keelc tidy must update a project in place");
+
+    const auto v02 = fixtures.write("cli_project/src/fmt_v02.keel",
+                                    "@pure pub fn twice(value:i64)->i64{value*2}\n");
+    require(invoke({"fmt", "--check", v02.string()}).status == 1,
+            "public keelc fmt --check must report v0.2 formatting changes");
+    const auto stdin_format = invoke({"fmt", "--stdin"}, "@pure pub fn twice(value:i64)->i64{value*2}\n");
+    require(stdin_format.status == 0 &&
+                stdin_format.out.find("@pure pub fn twice(value: i64) -> i64 { value * 2 }") !=
+                    std::string::npos,
+            "public keelc fmt --stdin must format v0.2 syntax");
+    require(invoke({"fmt", "--check", "--stdin"}, "@pure pub fn twice(value:i64)->i64{value*2}\n").status == 1,
+            "public keelc fmt --check --stdin must report pending changes");
+    require(invoke({"fmt", v02.string()}).status == 0 &&
+                invoke({"fmt", "--check", v02.string()}).status == 0,
+            "public keelc fmt must write canonical v0.2 source");
+
+    const auto site = fixtures.path / "site";
+    require(invoke({"doc", "--html", "-o", site.string(), cli_project.string()}).status == 0,
+            "public keelc doc --html must generate a site");
+    require(fs::is_regular_file(site / "index.html") && fs::is_regular_file(site / "main.html"),
+            "public keelc doc --html must write index and module pages");
+    const auto doctest = invoke({"test", "--doc", cli_project.string()});
+    require(doctest.status == 0 &&
+                doctest.out.find("running 1 doc-tests") != std::string::npos &&
+                doctest.out.find("1 passed; 0 failed; 0 ignored") != std::string::npos,
+            "public keelc test --doc failed: " + doctest.out + doctest.err);
+
+    const auto lint = invoke({"lint", "--format=json", cli_project.string()});
+    require(lint.status == 0 && lint.out.find("\"rule\":\"unused_variables\"") != std::string::npos &&
+                lint.out.find("\"rule\":\"unused_mut\"") != std::string::npos,
+            "public keelc lint --format=json failed: " + lint.out + lint.err);
+    require(invoke({"lint", "--fix", "--format=json", cli_project.string()}).status == 0,
+            "public keelc lint --fix must apply safe fixes");
+    const auto clean_lint = invoke({"lint", "--format=json", cli_project.string()});
+    require(clean_lint.status == 0 &&
+                clean_lint.out.find("\"warning_count\":0") != std::string::npos,
+            "public keelc lint must be clean after --fix: " + clean_lint.out + clean_lint.err);
+
+    const auto all_targets = invoke({"check", "--all-targets", cli_project.string()});
+    require(all_targets.status == 0 && all_targets.out.find("2 passed, 0 failed") != std::string::npos,
+            "public keelc check --all-targets failed: " + all_targets.out + all_targets.err);
+    {
+        const ScopedCurrentPath guard(cli_project);
+        const auto recursive = invoke({"check", "./..."});
+        require(recursive.status == 0 && recursive.out.find("passed, 0 failed") != std::string::npos,
+                "public keelc check ./... failed: " + recursive.out + recursive.err);
+    }
+
     const auto source = fixtures.write("analysis.keel", R"(package analysis
 /// A documented C export.
 @export(symbol: "double_value")
