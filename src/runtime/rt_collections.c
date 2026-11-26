@@ -183,3 +183,41 @@ const char* keel_bytes_to_str(int64_t handle) {
 }
 
 int32_t keel_bytes_has_text(const char* text) { return text != NULL; }
+
+int64_t keel_map_control_create(int64_t capacity) {
+    if (capacity <= 0 || (uint64_t)capacity > SIZE_MAX) return 0;
+    return (int64_t)(intptr_t)calloc((size_t)capacity, sizeof(uint8_t));
+}
+
+void keel_map_control_destroy(int64_t control) {
+    free((void*)(intptr_t)control);
+}
+
+int64_t keel_map_control_get(int64_t control, int64_t index) {
+    return ((const uint8_t*)(intptr_t)control)[index];
+}
+
+void keel_map_control_set(int64_t control, int64_t index, int64_t state) {
+    ((uint8_t*)(intptr_t)control)[index] = (uint8_t)state;
+}
+
+static int64_t signed_hash(uint64_t bits) {
+    int64_t value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+int64_t keel_collection_hash_string(const char* text) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (const unsigned char* p = (const unsigned char*)text; *p; ++p) {
+        hash = (hash ^ *p) * UINT64_C(1099511628211);
+    }
+    return signed_hash(hash);
+}
+
+int64_t keel_collection_mix_hash(int64_t hash) {
+    uint64_t bits = (uint64_t)hash;
+    bits = (bits ^ (bits >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    bits = (bits ^ (bits >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return signed_hash(bits ^ (bits >> 31));
+}

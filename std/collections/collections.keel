@@ -430,6 +430,10 @@ impl[T] Vec[T] {
 
     pub fn get(self, index: i64) -> Option[T] {
         if index < 0 || index >= self.len() { return None }
+        return self.read(index)
+    }
+
+    fn read(self, index: i64) -> Option[T] {
         let page = self.leaf(index, false) orelse { return None }
         return page.value.slots[index % 8]
     }
@@ -452,4 +456,196 @@ impl[T] Vec[T] {
     }
 
     pub fn destroy(self) -> void { self.arena.destroy() }
+}
+
+extern "c" fn keel_map_control_create(capacity: i64) -> i64
+extern "c" fn keel_map_control_destroy(control: i64) -> void
+extern "c" fn keel_map_control_get(control: i64, index: i64) -> i64
+extern "c" fn keel_map_control_set(control: i64, index: i64, state: i64) -> void
+extern "c" fn keel_collection_hash_string(text: String) -> i64
+extern "c" fn keel_collection_mix_hash(hash: i64) -> i64
+
+// Equal keys must have equal hashes. Both operations must remain stable for
+// as long as a key is stored, and must not mutate or reenter the map. Declare
+// the key type and its methods public when using the map across packages.
+pub trait HashKey {
+    fn hash(self) -> i64
+    fn equal(self, other: Self) -> bool
+}
+
+impl HashKey for i64 {
+    fn hash(self) -> i64 { return self }
+    fn equal(self, other: i64) -> bool { return self == other }
+}
+
+impl HashKey for String {
+    fn hash(self) -> i64 { return unsafe { keel_collection_hash_string(self) } }
+    fn equal(self, other: String) -> bool { return self == other }
+}
+
+struct MapEntry[K, V] {
+    hash: i64,
+    key: K,
+    value: V,
+}
+
+struct MapTable[K, V] {
+    entries: Vec[MapEntry[K, V]],
+    control: i64,
+    capacity: i64,
+    length: i64,
+    used: i64,
+}
+
+fn map_empty() -> i64 { return 0 }
+fn map_occupied() -> i64 { return 1 }
+fn map_deleted() -> i64 { return 2 }
+
+fn map_table[K, V](capacity: i64) -> MapTable[K, V] {
+    let entries = Vec[MapEntry[K, V]].with_capacity(capacity)
+    let control = unsafe { keel_map_control_create(capacity) }
+    assert_eq(if control != 0 { 1 } else { 0 }, 1)
+    return MapTable[K, V] {
+        entries: entries, control: control, capacity: capacity, length: 0, used: 0,
+    }
+}
+
+fn map_destroy_table[K, V](table: MapTable[K, V]) -> void {
+    unsafe { keel_map_control_destroy(table.control) }
+    table.entries.destroy()
+}
+
+// Copies alias the same map. Serialize use and destroy once. Key and value
+// lifetimes follow ordinary Keel value copies, including any managed refs.
+pub struct HashMap[K, V] {
+    arena: ArenaMgr,
+    state: ref CollectionCell[MapTable[K, V]],
+}
+
+impl[K: HashKey, V] HashMap[K, V] {
+    pub fn create() -> HashMap[K, V] {
+        let arena = collection_arena()
+        let state = collection_cell[MapTable[K, V]](arena, map_table[K, V](8))
+        return HashMap[K, V] { arena: arena, state: state }
+    }
+
+    pub fn len(self) -> i64 { return self.state.value.length }
+    pub fn is_empty(self) -> bool { return self.len() == 0 }
+
+    fn probe(self, table: MapTable[K, V], key: K, hash: i64) -> i64 {
+        let mask = table.capacity - 1
+        let mut index = hash & mask
+        let mut deleted = -1
+        // The load threshold guarantees at least one empty slot.
+        while true {
+            let control = unsafe { keel_map_control_get(table.control, index) }
+            if control == map_empty() {
+                return if deleted >= 0 { deleted } else { index }
+            }
+            if control == map_deleted() {
+                if deleted < 0 { deleted = index }
+            } else {
+                let entry = table.entries.read(index) orelse {
+                    assert_eq(0, 1)
+                    return index
+                }
+                if entry.hash == hash && entry.key.equal(key) { return index }
+            }
+            index = (index + 1) & mask
+        }
+        return index
+    }
+
+    fn rehash(self, table: MapTable[K, V], capacity: i64) -> MapTable[K, V] {
+        let mut next = map_table[K, V](capacity)
+        let mask = capacity - 1
+        let mut index = 0
+        while index < table.capacity {
+            if unsafe { keel_map_control_get(table.control, index) } == map_occupied() {
+                let entry = table.entries.read(index) orelse {
+                    assert_eq(0, 1)
+                    return next
+                }
+                let mut dest = entry.hash & mask
+                while unsafe { keel_map_control_get(next.control, dest) } == map_occupied() {
+                    dest = (dest + 1) & mask
+                }
+                next.entries.write(dest, Some(entry))
+                unsafe { keel_map_control_set(next.control, dest, map_occupied()) }
+            }
+            index += 1
+        }
+        next.length = table.length
+        next.used = table.length
+        return next
+    }
+
+    pub fn insert(self, key: K, value: V) -> Option[V] {
+        let hash = unsafe { keel_collection_mix_hash(key.hash()) }
+        let mut table = self.state.value
+        let mut index = self.probe(table, key, hash)
+        let mut control = unsafe { keel_map_control_get(table.control, index) }
+        if control == map_occupied() {
+            let old = table.entries.read(index) orelse {
+                assert_eq(0, 1)
+                return None
+            }
+            let entry = MapEntry[K, V] { hash: hash, key: old.key, value: value }
+            table.entries.write(index, Some(entry))
+            return Some(old.value)
+        }
+        if table.used >= table.capacity - table.capacity / 4 {
+            let capacity = if table.length >= table.capacity / 2 { table.capacity * 2 } else { table.capacity }
+            let old = table
+            table = self.rehash(old, capacity)
+            collection_replace[MapTable[K, V]](self.state, table)
+            map_destroy_table[K, V](old)
+            index = self.probe(table, key, hash)
+            control = map_empty()
+        }
+
+        table.entries.write(index, Some(MapEntry[K, V] { hash: hash, key: key, value: value }))
+        unsafe { keel_map_control_set(table.control, index, map_occupied()) }
+        if control == map_empty() { table.used += 1 }
+        table.length += 1
+        collection_replace[MapTable[K, V]](self.state, table)
+        return None
+    }
+
+    pub fn get(self, key: K) -> Option[V] {
+        let hash = unsafe { keel_collection_mix_hash(key.hash()) }
+        let table = self.state.value
+        let index = self.probe(table, key, hash)
+        if unsafe { keel_map_control_get(table.control, index) } != map_occupied() { return None }
+        let entry = table.entries.read(index) orelse {
+            assert_eq(0, 1)
+            return None
+        }
+        return Some(entry.value)
+    }
+
+    pub fn contains(self, key: K) -> bool {
+        return match self.get(key) { Some(_) => true, None => false }
+    }
+
+    pub fn remove(self, key: K) -> Option[V] {
+        let hash = unsafe { keel_collection_mix_hash(key.hash()) }
+        let mut table = self.state.value
+        let index = self.probe(table, key, hash)
+        if unsafe { keel_map_control_get(table.control, index) } != map_occupied() { return None }
+        let entry = table.entries.read(index) orelse {
+            assert_eq(0, 1)
+            return None
+        }
+        table.entries.write(index, None)
+        unsafe { keel_map_control_set(table.control, index, map_deleted()) }
+        table.length -= 1
+        collection_replace[MapTable[K, V]](self.state, table)
+        return Some(entry.value)
+    }
+
+    pub fn destroy(self) -> void {
+        map_destroy_table[K, V](self.state.value)
+        self.arena.destroy()
+    }
 }

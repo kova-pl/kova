@@ -28,6 +28,14 @@ int32_t keel_bytes_valid_text(int64_t handle);
 const char* keel_bytes_to_str(int64_t handle);
 int32_t keel_bytes_has_text(const char* text);
 
+/* Map control bytes contain only slot state. Keys and values stay in Keel. */
+int64_t keel_map_control_create(int64_t capacity);
+void keel_map_control_destroy(int64_t control);
+int64_t keel_map_control_get(int64_t control, int64_t index);
+void keel_map_control_set(int64_t control, int64_t index, int64_t state);
+int64_t keel_collection_hash_string(const char* text);
+int64_t keel_collection_mix_hash(int64_t hash);
+
 #ifdef __cplusplus
 }
 #endif
