@@ -1,5 +1,6 @@
 #include "keel/runtime/rt_http_tls.h"
 
+#include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_mem.h"
@@ -872,6 +873,38 @@ int64_t keel_http_wire_send(int64_t handle, const char* data, int64_t bytes) {
         sent += n;
     }
     return sent;
+}
+
+const char* keel_http_wire_slice(const char* text, int64_t start, int64_t end) {
+    size_t size = (size_t)(end - start);
+    char* result = keel_rt_alloc_cstr(size);
+    if (!result) return NULL;
+    memcpy(result, text + start, size);
+    result[size] = '\0';
+    return result;
+}
+
+int64_t keel_http_wire_octet(const char* text, int64_t offset) {
+    return (unsigned char)text[offset];
+}
+
+int64_t keel_http_wire_find_octet(const char* text, int64_t start, int64_t end, int32_t octet) {
+    const char* found = memchr(text + start, octet, (size_t)(end - start));
+    return found ? found - text : -1;
+}
+
+int32_t keel_http_wire_copy_chunk(int64_t buffer, int64_t at, const char* text, int64_t start, int64_t size) {
+    if (at < 0 || size < 0 || size > keel_bytes_capacity(buffer) - at) return 0;
+    const char* payload = text + start;
+    if (memchr(payload, '\0', (size_t)size)) return 0;
+    memcpy(keel_bytes_data(buffer) + at, payload, (size_t)size);
+    return 1;
+}
+
+const char* keel_http_wire_chunk_text(int64_t buffer, int64_t bytes) {
+    if (bytes == 0) return "";
+    if (bytes < 0 || bytes > keel_bytes_capacity(buffer)) return NULL;
+    return keel_http_wire_slice(keel_bytes_data(buffer), 0, bytes);
 }
 
 int64_t keel_http_chunk_encode(const char* data, int64_t bytes, char* out, int64_t capacity) {

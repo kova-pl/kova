@@ -66,6 +66,14 @@ int32_t keel_http_wire_claim(int64_t wire);
 int32_t keel_http_wire_can_keep_alive(int64_t wire);
 int32_t keel_http_wire_complete(int64_t wire);
 
+/* Counted primitives for the Keel chunk parser. The caller validates the
+ * offsets against the original String length before making these calls. */
+const char* keel_http_wire_slice(const char* text, int64_t start, int64_t end);
+int64_t keel_http_wire_octet(const char* text, int64_t offset);
+int64_t keel_http_wire_find_octet(const char* text, int64_t start, int64_t end, int32_t octet);
+int32_t keel_http_wire_copy_chunk(int64_t buffer, int64_t at, const char* text, int64_t start, int64_t size);
+const char* keel_http_wire_chunk_text(int64_t buffer, int64_t bytes);
+
 /* Decode exactly one complete counted chunked body. Input and output must
  * be disjoint. An empty decoded body returns zero. */
 int64_t keel_http_chunk_decode(const char* wire, int64_t bytes, char* out, int64_t capacity);

@@ -31,6 +31,12 @@ extern "c" fn keel_http_wire_timeouts(handle: i64, header_ns: u64, idle_ns: u64)
 extern "c" fn keel_http_wire_disconnect(handle: i64) -> void
 extern "c" fn keel_http_wire_destroy(handle: i64) -> void
 
+extern "c" fn keel_http_wire_slice(text: String, start: i64, end: i64) -> String
+extern "c" fn keel_http_wire_octet(text: String, offset: i64) -> i64
+extern "c" fn keel_http_wire_find_octet(text: String, start: i64, end: i64, octet: i32) -> i64
+extern "c" fn keel_http_wire_copy_chunk(buffer: i64, at: i64, text: String, start: i64, size: i64) -> i32
+extern "c" fn keel_http_wire_chunk_text(buffer: i64, bytes: i64) -> String
+
 extern "c" fn keel_http_shutdown_open() -> i64
 extern "c" fn keel_http_shutdown_close(handle: i64) -> void
 extern "c" fn keel_http_shutdown_signal(handle: i64, deadline_ns: i64) -> void
@@ -553,27 +559,31 @@ fn http_token_byte(ch: i64) -> bool {
         ch == 94 || ch == 95 || ch == 96 || ch == 124 || ch == 126
 }
 
+fn chunk_octet(raw: String, index: i64) -> i64 {
+    return unsafe { keel_http_wire_octet(raw, index) }
+}
+
 fn chunk_ows(raw: String, start: i64, end: i64) -> i64 {
     let mut pos = start
-    while pos < end && (http_byte(raw, pos) == 32 || http_byte(raw, pos) == 9) { pos += 1 }
+    while pos < end && (chunk_octet(raw, pos) == 32 || chunk_octet(raw, pos) == 9) { pos += 1 }
     return pos
 }
 
 fn chunk_token(raw: String, start: i64, end: i64) -> i64 {
     let mut pos = start
-    while pos < end && http_token_byte(http_byte(raw, pos)) { pos += 1 }
+    while pos < end && http_token_byte(chunk_octet(raw, pos)) { pos += 1 }
     return pos
 }
 
 fn chunk_quoted(raw: String, start: i64, end: i64) -> Result[i64, HttpErr] {
     let mut pos = start + 1
     while pos < end {
-        let mut ch = http_byte(raw, pos)
+        let mut ch = chunk_octet(raw, pos)
         if ch == 34 { return Ok(pos + 1) }
         if ch == 92 {
             pos += 1
             if pos >= end { return Err(HttpErr.Malformed) }
-            ch = http_byte(raw, pos)
+            ch = chunk_octet(raw, pos)
         }
         if (ch < 32 && ch != 9) || ch == 127 { return Err(HttpErr.Malformed) }
         pos += 1
@@ -585,15 +595,15 @@ fn validate_chunk_extensions(raw: String, start: i64, end: i64) -> Result[void, 
     let mut pos = start
     while pos < end {
         pos = chunk_ows(raw, pos, end)
-        if pos == end || http_byte(raw, pos) != 59 { return Err(HttpErr.Malformed) }
+        if pos == end || chunk_octet(raw, pos) != 59 { return Err(HttpErr.Malformed) }
         let name = chunk_ows(raw, pos + 1, end)
         pos = chunk_token(raw, name, end)
         if pos == name { return Err(HttpErr.Malformed) }
         let equals = chunk_ows(raw, pos, end)
-        if equals < end && http_byte(raw, equals) == 61 {
+        if equals < end && chunk_octet(raw, equals) == 61 {
             let value = chunk_ows(raw, equals + 1, end)
             if value == end { return Err(HttpErr.Malformed) }
-            if http_byte(raw, value) == 34 {
+            if chunk_octet(raw, value) == 34 {
                 pos = try chunk_quoted(raw, value, end)
             } else {
                 pos = chunk_token(raw, value, end)
@@ -604,9 +614,10 @@ fn validate_chunk_extensions(raw: String, start: i64, end: i64) -> Result[void, 
     return Ok(void)
 }
 
-fn chunk_line(raw: String, start: i64) -> Result[i64, HttpErr] {
-    let lf = find_byte_offset(raw, "\n", start) orelse { return Err(HttpErr.Incomplete) }
-    if lf == start || http_byte(raw, lf - 1) != 13 { return Err(HttpErr.Malformed) }
+fn chunk_line(raw: String, start: i64, size: i64) -> Result[i64, HttpErr] {
+    let lf = unsafe { keel_http_wire_find_octet(raw, start, size, 10) }
+    if lf < 0 { return Err(HttpErr.Incomplete) }
+    if lf == start || chunk_octet(raw, lf - 1) != 13 { return Err(HttpErr.Malformed) }
     if lf - start >= max_head_bytes() { return Err(HttpErr.MessageTooLarge) }
     return Ok(lf - 1)
 }
@@ -615,7 +626,7 @@ fn read_chunk_size(raw: String, start: i64, end: i64, available: i64) -> Result[
     let mut pos = start
     let mut size = 0
     while pos < end {
-        let digit = http_hex_value(http_byte(raw, pos))
+        let digit = http_hex_value(chunk_octet(raw, pos))
         if digit < 0 { break }
         size = size * 16 + digit
         if size > available { return Err(HttpErr.MessageTooLarge) }
@@ -626,19 +637,21 @@ fn read_chunk_size(raw: String, start: i64, end: i64, available: i64) -> Result[
     return Ok(size)
 }
 
-fn http_check_trailers(raw: String, start: i64) -> Result[void, HttpErr] {
+fn http_check_trailers(raw: String, start: i64, size: i64) -> Result[void, HttpErr] {
     let mut pos = start
     while true {
-        let end = try chunk_line(raw, pos)
+        let end = try chunk_line(raw, pos, size)
         if end == pos {
-            if end + 2 != byte_len(raw) { return Err(HttpErr.TrailingData) }
+            if end + 2 != size { return Err(HttpErr.TrailingData) }
             return Ok(void)
         }
-        let colon = find_byte_offset(raw, ":", pos) orelse { return Err(HttpErr.Malformed) }
-        if colon >= end { return Err(HttpErr.Malformed) }
-        let kind = unsafe { keel_http_header_kind(raw, pos, colon, end) }
+        let colon = unsafe { keel_http_wire_find_octet(raw, pos, end, 58) }
+        if colon <= pos { return Err(HttpErr.Malformed) }
+        let line = unsafe { keel_http_wire_slice(raw, pos, end) }
+        if unsafe { keel_http_wire_empty(line) } != 0 { return Err(HttpErr.MessageTooLarge) }
+        let kind = unsafe { keel_http_header_kind(line, 0, colon - pos, end - pos) }
         if kind < 0 || kind == 1 || kind == 2 || kind == 3 || kind == 5 { return Err(HttpErr.Malformed) }
-        let name = http_slice(raw, pos, colon)
+        let name = http_slice(line, 0, colon - pos)
         if same_header(name, "trailer") || same_header(name, "upgrade") { return Err(HttpErr.Malformed) }
         pos = end + 2
     }
@@ -650,23 +663,31 @@ pub fn decode_http_chunks(raw: String, offset: i64) -> Result[String, HttpErr] {
     let size = byte_len(raw)
     if size > max_message_bytes() { return Err(HttpErr.MessageTooLarge) }
     if offset < 0 || offset > size { return Err(HttpErr.Malformed) }
-    let mut writer = StringWriter.create()
-    defer writer.close()
+    if offset == size { return Err(HttpErr.Incomplete) }
+    let capacity = if size - offset < max_body_bytes() { size - offset } else { max_body_bytes() }
+    let output = Bytes.with_capacity(capacity) catch |_| { return Err(HttpErr.MessageTooLarge) }
+    defer output.destroy()
+    let buffer = output.runtime_handle()
     let mut pos = offset
     let mut total = 0
     while true {
-        let end = try chunk_line(raw, pos)
+        let end = try chunk_line(raw, pos, size)
         let count = try read_chunk_size(raw, pos, end, max_body_bytes() - total)
         pos = end + 2
         if count == 0 {
-            try http_check_trailers(raw, pos)
-            return Ok(writer.finish())
+            try http_check_trailers(raw, pos, size)
+            if total == 0 { return Ok("") }
+            let text = unsafe { keel_http_wire_chunk_text(buffer, total) }
+            if unsafe { keel_http_wire_empty(text) } != 0 { return Err(HttpErr.MessageTooLarge) }
+            return Ok(text)
         }
         if count + 2 > size - pos { return Err(HttpErr.Incomplete) }
-        if http_byte(raw, pos + count) != 13 || http_byte(raw, pos + count + 1) != 10 {
+        if chunk_octet(raw, pos + count) != 13 || chunk_octet(raw, pos + count + 1) != 10 {
             return Err(HttpErr.Malformed)
         }
-        writer.write_str(http_slice(raw, pos, pos + count)) catch |_| { return Err(HttpErr.MessageTooLarge) }
+        if unsafe { keel_http_wire_copy_chunk(buffer, total, raw, pos, count) } == 0 {
+            return Err(HttpErr.Malformed)
+        }
         total += count
         pos += count + 2
     }
