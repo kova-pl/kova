@@ -1,0 +1,1185 @@
+//! PostgreSQL v3.0 client with text results and parameter binding.
+
+package std.pg
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec, HashMap}
+import std.crypto.{sha256_hex_bytes, hmac_sha256_hex_bytes, ct_eq}
+import std.encoding.{ByteString, base64_decode, base64_encode_bytes, hex_decode}
+import std.net.{TcpStream, NetErr}
+import std.tls.{TlsStream, TlsClientConfig, TlsErr}
+
+pub enum PgErrorKind {
+    Network(NetErr),
+    Tls(TlsErr),
+    TlsRefused,
+    Protocol,
+    Server,
+    Authentication,
+    UnsupportedAuth,
+    Entropy,
+    FrameTooLarge,
+    OutOfMemory,
+    Closed,
+}
+
+pub struct PgError {
+    pub kind: PgErrorKind,
+    pub sqlstate: String,
+    pub message: String,
+}
+
+pub enum PgTxStatus {
+    Idle,
+    InTransaction,
+    FailedTransaction,
+}
+
+// Append exactly 32 fresh CSPRNG bytes to the empty buffer.
+// Return false on entropy failure. The callback borrows the buffer.
+pub type PgEntropy = fn(ByteBuffer) -> bool
+
+pub struct PgConfig {
+    pub user: String,
+    pub database: String,
+    pub application_name: String,
+    pub password: String,
+    pub entropy: Option[PgEntropy],
+}
+
+impl PgConfig {
+    pub fn create(user: String, database: String, password: String) -> PgConfig {
+        return PgConfig {
+            user: user, database: database, application_name: "keel", password: password, entropy: None,
+        }
+    }
+
+    pub fn with_entropy(mut self, source: PgEntropy) -> PgConfig {
+        self.entropy = Some(source)
+        return self
+    }
+}
+
+fn pg_error(kind: PgErrorKind, message: String) -> PgError {
+    return PgError { kind: kind, sqlstate: "", message: message }
+}
+
+fn pg_protocol(message: String) -> PgError { return pg_error(PgErrorKind.Protocol, message) }
+
+fn pg_limit() -> PgError { return pg_error(PgErrorKind.FrameTooLarge, "PostgreSQL message or result exceeds its limit") }
+
+fn pg_memory() -> PgError { return pg_error(PgErrorKind.OutOfMemory, "PostgreSQL byte buffer allocation failed") }
+
+fn pg_closed() -> PgError { return pg_error(PgErrorKind.Closed, "PostgreSQL connection is closed") }
+
+fn max_frame() -> i64 { return 16777216 }
+
+fn pg_bytes(capacity: i64) -> Result[ByteBuffer, PgError] {
+    let bytes = Bytes.with_capacity(capacity) catch |_| { return Err(pg_memory()) }
+    return Ok(bytes)
+}
+
+fn pg_put(out: ByteBuffer, byte: u8) -> Result[void, PgError] {
+    if out.len() == max_frame() { return Err(pg_limit()) }
+    out.push_byte(byte) catch |_| { return Err(pg_memory()) }
+    return Ok(void)
+}
+
+fn pg_uint(out: ByteBuffer, word: u32, width: i64) -> Result[void, PgError] {
+    let mut i = width
+    while i > 0 {
+        i -= 1
+        try pg_put(out, (word >> ((i * 8) as u32)) as u8)
+    }
+    return Ok(void)
+}
+
+fn pg_append(out: ByteBuffer, text: String) -> Result[void, PgError] {
+    if ByteString.from_str(text).len() > max_frame() - out.len() { return Err(pg_limit()) }
+    out.append_str(text) catch |_| { return Err(pg_memory()) }
+    return Ok(void)
+}
+
+fn pg_cstring(out: ByteBuffer, text: String) -> Result[void, PgError] {
+    try pg_append(out, text)
+    return pg_put(out, 0)
+}
+
+fn pg_start(out: ByteBuffer, tag: u8) -> Result[i64, PgError] {
+    try pg_put(out, tag)
+    let offset = out.len()
+    try pg_uint(out, 0, 4)
+    return Ok(offset)
+}
+
+fn pg_finish(out: ByteBuffer, offset: i64) -> Result[void, PgError] {
+    let length = (out.len() - offset) as u32
+    let mut i = 0
+    while i < 4 {
+        out.set(offset + i, (length >> ((3 - i) * 8) as u32) as u8) catch |_| {
+            return Err(pg_protocol("invalid outgoing message length"))
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn pg_uint_at(input: ByteBuffer, offset: i64, width: i64) -> Result[u32, PgError] {
+    if offset < 0 || width > input.len() - offset { return Err(pg_protocol("truncated integer")) }
+    let mut word: u32 = 0
+    let mut i = 0
+    while i < width {
+        let byte = input.at(offset + i) orelse { return Err(pg_protocol("truncated integer")) }
+        word = (word << 8) | (byte as u32)
+        i += 1
+    }
+    return Ok(word)
+}
+
+fn pg_text(input: ByteBuffer, start: i64, end: i64) -> Result[String, PgError] {
+    if start < 0 || end < start || end > input.len() { return Err(pg_protocol("invalid text field length")) }
+    let bytes = input.slice(start, end) catch |_| { return Err(pg_memory()) }
+    defer bytes.destroy()
+    let text = bytes.to_str() catch |_| { return Err(pg_protocol("invalid PostgreSQL text")) }
+    return Ok(text)
+}
+
+struct PgText {
+    text: String,
+    next: i64,
+}
+
+fn pg_read_cstring(input: ByteBuffer, start: i64) -> Result[PgText, PgError] {
+    let mut i = start
+    while i < input.len() {
+        if input.at(i) == Some(0 as u8) {
+            return Ok(PgText { text: try pg_text(input, start, i), next: i + 1 })
+        }
+        i += 1
+    }
+    return Err(pg_protocol("unterminated PostgreSQL string"))
+}
+
+fn pg_one_cstring(input: ByteBuffer) -> Result[String, PgError] {
+    let field = try pg_read_cstring(input, 0)
+    if field.next != input.len() { return Err(pg_protocol("trailing bytes after PostgreSQL string")) }
+    return Ok(field.text)
+}
+
+enum PgWire {
+    Tcp(TcpStream),
+    Tls(TlsStream),
+}
+
+impl PgWire {
+    fn send(self, bytes: ByteBuffer) -> Result[i64, PgError] {
+        return match self {
+            PgWire.Tcp(tcp) => {
+                let count = tcp.send_bytes(bytes) catch |error| {
+                    return Err(pg_error(PgErrorKind.Network(error), "TCP write failed"))
+                }
+                Ok(count)
+            },
+            PgWire.Tls(tls) => {
+                let count = tls.send_bytes(bytes) catch |error| {
+                    return Err(pg_error(PgErrorKind.Tls(error), "TLS write failed"))
+                }
+                Ok(count)
+            },
+        }
+    }
+
+    fn write_all(self, bytes: ByteBuffer) -> Result[void, PgError] {
+        let mut written = try self.send(bytes)
+        if written <= 0 || written > bytes.len() {
+            return Err(pg_error(PgErrorKind.Network(NetErr.IoFailed), "write made no progress"))
+        }
+        while written < bytes.len() {
+            let tail = bytes.slice(written, bytes.len()) catch |_| { return Err(pg_memory()) }
+            let outcome = self.send(tail)
+            tail.destroy()
+            let count = try outcome
+            if count <= 0 || count > bytes.len() - written {
+                return Err(pg_error(PgErrorKind.Network(NetErr.IoFailed), "write made no progress"))
+            }
+            written += count
+        }
+        return Ok(void)
+    }
+
+    fn recv(self, limit: i64) -> Result[ByteBuffer, PgError] {
+        let bytes = match self {
+            PgWire.Tcp(tcp) => tcp.recv_bytes(limit) catch |error| {
+                return Err(pg_error(PgErrorKind.Network(error), "TCP read failed"))
+            },
+            PgWire.Tls(tls) => tls.recv_bytes(limit) catch |error| {
+                return Err(pg_error(PgErrorKind.Tls(error), "TLS read failed"))
+            },
+        }
+        if bytes.is_empty() {
+            bytes.destroy()
+            return Err(pg_error(PgErrorKind.Network(NetErr.IoFailed), "unexpected PostgreSQL EOF"))
+        }
+        return Ok(bytes)
+    }
+
+    fn close(self) -> void {
+        match self {
+            PgWire.Tcp(stream) => {
+                let mut tcp = stream
+                tcp.close()
+            },
+            PgWire.Tls(tls) => { tls.close() catch |_| {} },
+        }
+    }
+}
+
+// Managed cells preserve mutation across concrete calls on the bootstrap ABI.
+trait PgSlot {
+    type Item
+    fn replace(mut self, value: Item) -> void
+}
+
+struct PgCell[T] {
+    value: T,
+}
+
+impl[T] PgSlot for PgCell[T] {
+    type Item = T
+    fn replace(mut self, value: T) -> void { self.value = value }
+}
+
+fn pg_store[T](cell: ref PgCell[T], value: T) -> void {
+    let slot: Option[dyn PgSlot[Item = T]] = Some(cell)
+    let mut target = slot orelse { return }
+    target.replace(value)
+}
+
+struct PgReadState {
+    chunk: Option[ByteBuffer],
+    offset: i64,
+}
+
+struct PgReader {
+    state: ref PgCell[PgReadState],
+}
+
+struct PgMessage {
+    tag: u8,
+    body: ByteBuffer,
+}
+
+impl PgReader {
+    fn create() -> PgReader {
+        let initial = PgReadState { chunk: None, offset: 0 }
+        return PgReader { state: new PgCell[PgReadState] { value: initial } }
+    }
+
+    fn clear(self) -> void {
+        if let Some(chunk) = self.state.value.chunk { chunk.destroy() }
+        pg_store[PgReadState](self.state, PgReadState { chunk: None, offset: 0 })
+    }
+
+    fn fill(self, wire: PgWire) -> Result[ByteBuffer, PgError] {
+        let state = self.state.value
+        if let Some(chunk) = state.chunk {
+            if state.offset < chunk.len() { return Ok(chunk) }
+        }
+        self.clear()
+        let chunk = try wire.recv(8192)
+        pg_store[PgReadState](self.state, PgReadState { chunk: Some(chunk), offset: 0 })
+        return Ok(chunk)
+    }
+
+    fn copy_into(self, wire: PgWire, output: ByteBuffer, size: i64) -> Result[void, PgError] {
+        let mut left = size
+        while left > 0 {
+            let data = try self.fill(wire)
+            let start = self.state.value.offset
+            let available = data.len() - start
+            let count = if available < left { available } else { left }
+            let part = data.slice(start, start + count) catch |_| { return Err(pg_memory()) }
+            let appended = output.append_bytes(part)
+            part.destroy()
+            appended catch |_| { return Err(pg_memory()) }
+            pg_store[PgReadState](self.state, PgReadState { chunk: Some(data), offset: start + count })
+            left -= count
+        }
+        return Ok(void)
+    }
+
+    fn message(self, wire: PgWire) -> Result[PgMessage, PgError] {
+        let header = try pg_bytes(5)
+        defer header.destroy()
+        try self.copy_into(wire, header, 5)
+        let tag = header.at(0) orelse { return Err(pg_protocol("missing backend message tag")) }
+        let length = (try pg_uint_at(header, 1, 4)) as i64
+        if length < 4 { return Err(pg_protocol("invalid backend message length")) }
+        if length > max_frame() { return Err(pg_limit()) }
+        let body = try pg_bytes(length - 4)
+        self.copy_into(wire, body, length - 4) catch |error| {
+            body.destroy()
+            return Err(error)
+        }
+        return Ok(PgMessage { tag: tag, body: body })
+    }
+}
+
+fn pg_fields(input: ByteBuffer) -> Result[PgError, PgError] {
+    let mut sqlstate = ""
+    let mut message: Option[String] = None
+    let mut pos = 0
+    while pos < input.len() {
+        let tag = input.at(pos) orelse { return Err(pg_protocol("missing diagnostic field")) }
+        pos += 1
+        if tag == 0 {
+            if pos != input.len() || ByteString.from_str(sqlstate).len() != 5 {
+                return Err(pg_protocol("malformed PostgreSQL diagnostic"))
+            }
+            let detail = message orelse { return Err(pg_protocol("missing diagnostic message")) }
+            return Ok(PgError { kind: PgErrorKind.Server, sqlstate: sqlstate, message: detail })
+        }
+        let field = try pg_read_cstring(input, pos)
+        if tag == 67 { sqlstate = field.text }
+        if tag == 77 { message = Some(field.text) }
+        pos = field.next
+    }
+    return Err(pg_protocol("unterminated PostgreSQL diagnostic"))
+}
+
+fn pg_ready(body: ByteBuffer) -> Result[PgTxStatus, PgError] {
+    if body.len() != 1 { return Err(pg_protocol("malformed ReadyForQuery")) }
+    let status = body.at(0) orelse { return Err(pg_protocol("missing transaction status")) }
+    return match status {
+        73 => Ok(PgTxStatus.Idle),
+        84 => Ok(PgTxStatus.InTransaction),
+        69 => Ok(PgTxStatus.FailedTransaction),
+        _ => Err(pg_protocol("unknown transaction status")),
+    }
+}
+
+fn pg_startup(wire: PgWire, config: PgConfig) -> Result[void, PgError] {
+    if config.user == "" || config.database == "" {
+        return Err(pg_protocol("startup requires a user and database"))
+    }
+    let out = try pg_bytes(128)
+    defer out.destroy()
+    try pg_uint(out, 0, 4)
+    try pg_uint(out, 196608, 4)
+    try pg_cstring(out, "user")
+    try pg_cstring(out, config.user)
+    try pg_cstring(out, "database")
+    try pg_cstring(out, config.database)
+    try pg_cstring(out, "application_name")
+    try pg_cstring(out, config.application_name)
+    try pg_cstring(out, "client_encoding")
+    try pg_cstring(out, "UTF8")
+    try pg_put(out, 0)
+    try pg_finish(out, 0)
+    return wire.write_all(out)
+}
+
+fn pg_ssl_request(wire: PgWire) -> Result[void, PgError] {
+    let request = try pg_bytes(8)
+    defer request.destroy()
+    try pg_uint(request, 8, 4)
+    try pg_uint(request, 80877103, 4)
+    try wire.write_all(request)
+    let response = try wire.recv(1)
+    defer response.destroy()
+    if response.at(0) == Some(83 as u8) { return Ok(void) }
+    if response.at(0) == Some(78 as u8) {
+        return Err(pg_error(PgErrorKind.TlsRefused, "server refused PostgreSQL TLS upgrade"))
+    }
+    return Err(pg_protocol("invalid SSLRequest reply"))
+}
+
+enum PgPasswordKind { Cleartext, SaslInitial, SaslResponse }
+
+fn pg_password(wire: PgWire, message: String, kind: PgPasswordKind) -> Result[void, PgError] {
+    let out = try pg_bytes(128)
+    defer out.destroy()
+    let offset = try pg_start(out, 112)
+    if kind == PgPasswordKind.SaslInitial {
+        try pg_cstring(out, "SCRAM-SHA-256")
+        try pg_uint(out, ByteString.from_str(message).len() as u32, 4)
+    }
+    try pg_append(out, message)
+    if kind == PgPasswordKind.Cleartext { try pg_put(out, 0) }
+    try pg_finish(out, offset)
+    return wire.write_all(out)
+}
+
+fn pg_auth_error(message: String) -> PgError {
+    return pg_error(PgErrorKind.Authentication, message)
+}
+
+fn pg_scram_error() -> PgError {
+    return pg_auth_error("malformed SCRAM-SHA-256 challenge or response")
+}
+
+fn pg_sasl_supported(body: ByteBuffer) -> Result[void, PgError] {
+    let mut pos = 4
+    let mut supported = false
+    while pos < body.len() {
+        let field = try pg_read_cstring(body, pos)
+        if field.text == "" && field.next == body.len() {
+            if supported { return Ok(void) }
+            return Err(pg_error(PgErrorKind.UnsupportedAuth, "server did not offer SCRAM-SHA-256"))
+        }
+        if field.text == "" { return Err(pg_scram_error()) }
+        if field.text == "SCRAM-SHA-256" { supported = true }
+        pos = field.next
+    }
+    return Err(pg_scram_error())
+}
+
+fn pg_hex(bytes: ByteBuffer) -> Result[String, PgError] {
+    let out = try pg_bytes(bytes.len() * 2)
+    defer out.destroy()
+    let digits = ByteString.from_str("0123456789abcdef")
+    let mut i = 0
+    while i < bytes.len() {
+        let byte = bytes.at(i) orelse { return Err(pg_scram_error()) }
+        try pg_put(out, digits.at((byte >> 4) as i64) orelse 0)
+        try pg_put(out, digits.at((byte & 15) as i64) orelse 0)
+        i += 1
+    }
+    let text = out.to_str() catch |_| { return Err(pg_memory()) }
+    return Ok(text)
+}
+
+fn pg_decode_hex(hex: String) -> Result[ByteString, PgError] {
+    let decoded = hex_decode(hex) catch |_| { return Err(pg_scram_error()) }
+    return Ok(decoded)
+}
+
+fn pg_base64(text: String) -> Result[ByteString, PgError] {
+    let bytes = base64_decode(text) catch |_| { return Err(pg_scram_error()) }
+    return Ok(bytes)
+}
+
+fn pg_scram_credential(text: String) -> Result[ByteString, PgError] {
+    let bytes = ByteString.from_str(text)
+    if bytes.len() > 1024 { return Err(pg_auth_error("SCRAM credential exceeds 1024 bytes")) }
+    let mut i = 0
+    while i < bytes.len() {
+        let byte = bytes.at(i) orelse 0
+        // Printable ASCII is unchanged by SASLprep. Applying it to Unicode
+        // requires normalization tables absent from the bootstrap stdlib.
+        if byte < 32 || byte > 126 {
+            return Err(pg_auth_error("SCRAM credentials require printable ASCII"))
+        }
+        i += 1
+    }
+    return Ok(bytes)
+}
+
+struct PgScramStart {
+    nonce: String,
+    bare: String,
+}
+
+fn pg_scram_start(wire: PgWire, body: ByteBuffer, config: PgConfig) -> Result[PgScramStart, PgError] {
+    try pg_sasl_supported(body)
+    let user = try pg_scram_credential(config.user)
+    let _password = try pg_scram_credential(config.password)
+    let source = config.entropy orelse {
+        return Err(pg_error(PgErrorKind.Entropy, "SCRAM requires a secure entropy source"))
+    }
+    let random = try pg_bytes(32)
+    defer random.destroy()
+    if !source(random) || random.len() != 32 {
+        return Err(pg_error(PgErrorKind.Entropy, "SCRAM entropy source must supply 32 bytes"))
+    }
+    let nonce = try pg_hex(random)
+    let escaped = try pg_bytes(user.len())
+    defer escaped.destroy()
+    let mut i = 0
+    while i < user.len() {
+        let byte = user.at(i) orelse { return Err(pg_scram_error()) }
+        match byte {
+            44 => { try pg_append(escaped, "=2C") },
+            61 => { try pg_append(escaped, "=3D") },
+            _ => { try pg_put(escaped, byte) },
+        }
+        i += 1
+    }
+    let name = escaped.to_str() catch |_| { return Err(pg_memory()) }
+    let bare = "n=" ++ name ++ ",r=" ++ nonce
+    try pg_password(wire, "n,," ++ bare, PgPasswordKind.SaslInitial)
+    return Ok(PgScramStart { nonce: nonce, bare: bare })
+}
+
+struct PgScramField {
+    attribute: u8,
+    text: String,
+    next: i64,
+}
+
+fn pg_scram_field(input: ByteBuffer, start: i64) -> Result[PgScramField, PgError] {
+    let tag = input.at(start) orelse { return Err(pg_scram_error()) }
+    if (tag < 65 || tag > 90) && (tag < 97 || tag > 122) { return Err(pg_scram_error()) }
+    if input.at(start + 1) != Some(61 as u8) { return Err(pg_scram_error()) }
+    let mut end = start + 2
+    while end < input.len() {
+        let byte = input.at(end) orelse { return Err(pg_scram_error()) }
+        if byte == 44 { break }
+        if byte == 0 { return Err(pg_scram_error()) }
+        end += 1
+    }
+    if end == start + 2 || (end < input.len() && end + 1 == input.len()) {
+        return Err(pg_scram_error())
+    }
+    let text = try pg_text(input, start + 2, end)
+    return Ok(PgScramField { attribute: tag, text: text, next: if end < input.len() { end + 1 } else { end } })
+}
+
+fn pg_attr_bit(attribute: u8) -> u64 {
+    return (1 as u64) << ((attribute - 65) as u64)
+}
+
+fn pg_scram_extensions(input: ByteBuffer, mut pos: i64, mut seen: u64) -> Result[void, PgError] {
+    while pos < input.len() {
+        let extension = try pg_scram_field(input, pos)
+        let bit = pg_attr_bit(extension.attribute)
+        if extension.attribute == 109 || (seen & bit) != 0 { return Err(pg_scram_error()) }
+        seen |= bit
+        pos = extension.next
+    }
+    return Ok(void)
+}
+
+fn pg_matching_nonce(prefix: String, nonce: String) -> bool {
+    let expected = ByteString.from_str(prefix)
+    let combined = ByteString.from_str(nonce)
+    if combined.len() <= expected.len() || combined.len() > 1024 { return false }
+    let mut i = 0
+    while i < combined.len() {
+        let byte = combined.at(i) orelse 0
+        if byte < 33 || byte > 126 || byte == 44 { return false }
+        if i < expected.len() && Some(byte) != expected.at(i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn pg_iterations(text: String) -> Result[i64, PgError] {
+    let digits = ByteString.from_str(text)
+    if digits.len() == 0 || digits.len() > 6 || digits.at(0) == Some(48 as u8) {
+        return Err(pg_scram_error())
+    }
+    let mut iterations = 0
+    let mut i = 0
+    while i < digits.len() {
+        let digit = (digits.at(i) orelse 0) as i64 - 48
+        if digit < 0 || digit > 9 { return Err(pg_scram_error()) }
+        iterations = iterations * 10 + digit
+        i += 1
+    }
+    if iterations > 100000 {
+        return Err(pg_auth_error("SCRAM iteration count exceeds 100000"))
+    }
+    return Ok(iterations)
+}
+
+// PBKDF2-HMAC-SHA-256, one 32-byte block. Hash APIs expose hex digests,
+// so decode each U value before feeding it back into the next HMAC.
+fn pg_salted_password(password: ByteString, salt: ByteString, iterations: i64) -> Result[ByteString, PgError] {
+    let input = try pg_bytes(salt.len() + 4)
+    defer input.destroy()
+    let mut j = 0
+    while j < salt.len() {
+        let byte = salt.at(j) orelse { return Err(pg_scram_error()) }
+        try pg_put(input, byte)
+        j += 1
+    }
+    try pg_uint(input, 1, 4)
+    let initial = try pg_decode_hex(try pg_hex(input))
+    let mut u = try pg_decode_hex(hmac_sha256_hex_bytes(password, initial))
+    let folded = try pg_bytes(32)
+    defer folded.destroy()
+    j = 0
+    while j < 32 {
+        try pg_put(folded, u.at(j) orelse 0)
+        j += 1
+    }
+    let mut i = 1
+    while i < iterations {
+        u = try pg_decode_hex(hmac_sha256_hex_bytes(password, u))
+        j = 0
+        while j < 32 {
+            let byte = (folded.at(j) orelse 0) ^ (u.at(j) orelse 0)
+            folded.set(j, byte) catch |_| { return Err(pg_scram_error()) }
+            j += 1
+        }
+        i += 1
+    }
+    return pg_decode_hex(try pg_hex(folded))
+}
+
+fn pg_scram_continue(wire: PgWire, body: ByteBuffer, start: PgScramStart, password: String) -> Result[String, PgError] {
+    let nonce = try pg_scram_field(body, 4)
+    let salt_field = try pg_scram_field(body, nonce.next)
+    let count = try pg_scram_field(body, salt_field.next)
+    if nonce.attribute != 114 || salt_field.attribute != 115 || count.attribute != 105 {
+        return Err(pg_scram_error())
+    }
+    if !pg_matching_nonce(start.nonce, nonce.text) {
+        return Err(pg_auth_error("server SCRAM nonce must extend the client nonce"))
+    }
+    try pg_scram_extensions(body, count.next, pg_attr_bit(114) | pg_attr_bit(115) | pg_attr_bit(105))
+    let salt = try pg_base64(salt_field.text)
+    if salt.len() == 0 || salt.len() > 1024 { return Err(pg_scram_error()) }
+    let iterations = try pg_iterations(count.text)
+    let salted = try pg_salted_password(ByteString.from_str(password), salt, iterations)
+    let client_key = try pg_decode_hex(hmac_sha256_hex_bytes(salted, ByteString.from_str("Client Key")))
+    let stored = try pg_decode_hex(sha256_hex_bytes(client_key))
+    let server_key = try pg_decode_hex(hmac_sha256_hex_bytes(salted, ByteString.from_str("Server Key")))
+    let final_bare = "c=biws,r=" ++ nonce.text
+    let first = try pg_text(body, 4, body.len())
+    let transcript = ByteString.from_str(start.bare ++ "," ++ first ++ "," ++ final_bare)
+    let client_sig = try pg_decode_hex(hmac_sha256_hex_bytes(stored, transcript))
+    let server_sig = try pg_decode_hex(hmac_sha256_hex_bytes(server_key, transcript))
+    let proof = try pg_bytes(32)
+    defer proof.destroy()
+    let mut i = 0
+    while i < 32 {
+        try pg_put(proof, (client_key.at(i) orelse 0) ^ (client_sig.at(i) orelse 0))
+        i += 1
+    }
+    let encoded = base64_encode_bytes(try pg_decode_hex(try pg_hex(proof)))
+    try pg_password(wire, final_bare ++ ",p=" ++ encoded, PgPasswordKind.SaslResponse)
+    return Ok(base64_encode_bytes(server_sig))
+}
+
+fn pg_scram_verify(body: ByteBuffer, expected: String) -> Result[void, PgError] {
+    let field = try pg_scram_field(body, 4)
+    try pg_scram_extensions(body, field.next, pg_attr_bit(118) | pg_attr_bit(101))
+    if field.attribute == 101 { return Err(pg_auth_error("server rejected SCRAM authentication")) }
+    if field.attribute != 118 { return Err(pg_scram_error()) }
+    if !ct_eq(field.text, expected) { return Err(pg_auth_error("SCRAM server signature mismatch")) }
+    return Ok(void)
+}
+
+pub struct PgBackendKey {
+    pub process_id: u32,
+    pub secret_key: u32,
+}
+
+enum PgAuthStep {
+    Initial,
+    PasswordSent,
+    ScramStarted(PgScramStart),
+    ScramProofSent(String),
+    ScramVerified,
+    Authenticated,
+}
+
+fn pg_auth(wire: PgWire, body: ByteBuffer, config: PgConfig, step: PgAuthStep) -> Result[PgAuthStep, PgError] {
+    if body.len() > 8192 { return Err(pg_limit()) }
+    let code = try pg_uint_at(body, 0, 4)
+    if code == 0 && body.len() == 4 {
+        return match step {
+            PgAuthStep.Initial => Ok(PgAuthStep.Authenticated),
+            PgAuthStep.PasswordSent => Ok(PgAuthStep.Authenticated),
+            PgAuthStep.ScramVerified => Ok(PgAuthStep.Authenticated),
+            _ => Err(pg_auth_error("unexpected AuthenticationOk")),
+        }
+    }
+    return match step {
+        PgAuthStep.Initial => match code {
+            3 => {
+                if body.len() != 4 { return Err(pg_protocol("invalid cleartext challenge")) }
+                try pg_password(wire, config.password, PgPasswordKind.Cleartext)
+                Ok(PgAuthStep.PasswordSent)
+            },
+            5 => {
+                if body.len() != 8 { return Err(pg_protocol("invalid MD5 challenge")) }
+                Err(pg_error(PgErrorKind.UnsupportedAuth, "PostgreSQL MD5 authentication is disabled"))
+            },
+            10 => Ok(PgAuthStep.ScramStarted(try pg_scram_start(wire, body, config))),
+            _ => Err(pg_error(PgErrorKind.UnsupportedAuth, "unsupported PostgreSQL authentication method")),
+        },
+        PgAuthStep.ScramStarted(start) => {
+            if code != 11 { return Err(pg_auth_error("expected AuthenticationSASLContinue")) }
+            let signature = try pg_scram_continue(wire, body, start, config.password)
+            Ok(PgAuthStep.ScramProofSent(signature))
+        },
+        PgAuthStep.ScramProofSent(expected) => {
+            if code != 12 { return Err(pg_auth_error("expected AuthenticationSASLFinal")) }
+            try pg_scram_verify(body, expected)
+            Ok(PgAuthStep.ScramVerified)
+        },
+        _ => Err(pg_auth_error("unexpected authentication message")),
+    }
+}
+
+pub struct PgRows {
+    names: Vec[String],
+    cells: Vec[Option[String]],
+    count: i64,
+    tag: String,
+}
+
+pub struct PgRow {
+    rows: PgRows,
+    index: i64,
+}
+
+impl PgRows {
+    pub fn row_count(self) -> i64 { return self.count }
+    pub fn col_count(self) -> i64 { return self.names.len() }
+    pub fn col_name(self, index: i64) -> Option[String] { return self.names.get(index) }
+    pub fn command_tag(self) -> String { return self.tag }
+
+    pub fn row(self, index: i64) -> Option[PgRow] {
+        if index < 0 || index >= self.count { return None }
+        return Some(PgRow { rows: self, index: index })
+    }
+
+    fn cell(self, row: i64, col: i64) -> Option[Option[String]] {
+        if row < 0 || row >= self.count || col < 0 || col >= self.col_count() { return None }
+        return self.cells.get(row * self.col_count() + col)
+    }
+
+    pub fn get_str(self, row: i64, col: i64) -> Option[String] {
+        return self.cell(row, col) orelse None
+    }
+
+    pub fn get_i64(self, row: i64, col: i64) -> Option[i64] {
+        let text = self.get_str(row, col) orelse { return None }
+        return pg_parse_i64(text)
+    }
+
+    pub fn is_null(self, row: i64, col: i64) -> bool {
+        return match self.cell(row, col) {
+            Some(value) => value == None,
+            None => false,
+        }
+    }
+
+    // A PgRow borrows these arrays. Destroy the PgRows after its last use.
+    pub fn destroy(self) -> void {
+        let names = self.names
+        let cells = self.cells
+        names.destroy()
+        cells.destroy()
+    }
+}
+
+impl PgRow {
+    pub fn get_str(self, col: i64) -> Option[String] { return self.rows.get_str(self.index, col) }
+    pub fn get_i64(self, col: i64) -> Option[i64] { return self.rows.get_i64(self.index, col) }
+    pub fn is_null(self, col: i64) -> bool { return self.rows.is_null(self.index, col) }
+}
+
+fn pg_parse_i64(text: String) -> Option[i64] {
+    let bytes = ByteString.from_str(text)
+    if bytes.len() == 0 || bytes.len() > 20 { return None }
+    let first = bytes.at(0) orelse 0
+    let mut i = if first == 43 || first == 45 { 1 } else { 0 }
+    if i == bytes.len() { return None }
+    let limit: u64 = if first == 45 { 9223372036854775808 } else { 9223372036854775807 }
+    let mut value: u64 = 0
+    while i < bytes.len() {
+        let digit = (bytes.at(i) orelse 0) as i64 - 48
+        if digit < 0 || digit > 9 || value > (limit - digit as u64) / 10 { return None }
+        value = value * 10 + digit as u64
+        i += 1
+    }
+    if first == 45 && value > 0 { return Some(-((value - 1) as i64) - 1) }
+    return Some(value as i64)
+}
+
+fn pg_describe(input: ByteBuffer, names: Vec[String]) -> Result[void, PgError] {
+    let count = (try pg_uint_at(input, 0, 2)) as i64
+    if count > 4096 { return Err(pg_limit()) }
+    let mut pos = 2
+    let mut i = 0
+    while i < count {
+        let name = try pg_read_cstring(input, pos)
+        let format = try pg_uint_at(input, name.next + 16, 2)
+        if format != 0 { return Err(pg_protocol("expected text column format")) }
+        names.push(name.text)
+        pos = name.next + 18
+        i += 1
+    }
+    if pos != input.len() { return Err(pg_protocol("invalid RowDescription size")) }
+    return Ok(void)
+}
+
+fn pg_data_row(input: ByteBuffer, cols: i64, cells: Vec[Option[String]]) -> Result[void, PgError] {
+    let count = (try pg_uint_at(input, 0, 2)) as i64
+    if count != cols { return Err(pg_protocol("DataRow column count differs from RowDescription")) }
+    if count > 262144 - cells.len() { return Err(pg_limit()) }
+    let mut pos = 2
+    let mut i = 0
+    while i < count {
+        let length = (try pg_uint_at(input, pos, 4)) as i32 as i64
+        pos += 4
+        if length == -1 {
+            cells.push(None)
+        } else {
+            if length < 0 || length > input.len() - pos {
+                return Err(pg_protocol("invalid DataRow column length"))
+            }
+            cells.push(Some(try pg_text(input, pos, pos + length)))
+            pos += length
+        }
+        i += 1
+    }
+    if pos != input.len() { return Err(pg_protocol("trailing bytes in DataRow")) }
+    return Ok(void)
+}
+
+fn pg_simple(out: ByteBuffer, sql: String) -> Result[void, PgError] {
+    let offset = try pg_start(out, 81)
+    try pg_cstring(out, sql)
+    return pg_finish(out, offset)
+}
+
+fn pg_extended(out: ByteBuffer, sql: String, params: Vec[Option[String]]) -> Result[void, PgError] {
+    if params.len() > 65535 { return Err(pg_limit()) }
+
+    let parse = try pg_start(out, 80)
+    try pg_put(out, 0) // Unnamed statement.
+    try pg_cstring(out, sql)
+    try pg_uint(out, 0, 2) // Infer parameter types from the statement.
+    try pg_finish(out, parse)
+
+    let bind = try pg_start(out, 66)
+    try pg_uint(out, 0, 2) // Unnamed portal and statement.
+    try pg_uint(out, 0, 2) // All parameter formats are text.
+    try pg_uint(out, params.len() as u32, 2)
+    let mut i = 0
+    while i < params.len() {
+        let param = params.get(i) orelse { return Err(pg_protocol("missing parameter")) }
+        match param {
+            Some(text) => {
+                try pg_uint(out, ByteString.from_str(text).len() as u32, 4)
+                try pg_append(out, text)
+            },
+            None => { try pg_uint(out, 0xffffffff, 4) },
+        }
+        i += 1
+    }
+    try pg_uint(out, 0, 2) // All result formats are text.
+    try pg_finish(out, bind)
+
+    let describe = try pg_start(out, 68)
+    try pg_put(out, 80) // Describe the portal.
+    try pg_put(out, 0)
+    try pg_finish(out, describe)
+
+    let execute = try pg_start(out, 69)
+    try pg_put(out, 0) // Unnamed portal.
+    try pg_uint(out, 0, 4) // Fetch all rows.
+    try pg_finish(out, execute)
+    return pg_empty_message(out, 83)
+}
+
+fn pg_empty_message(out: ByteBuffer, tag: u8) -> Result[void, PgError] {
+    let offset = try pg_start(out, tag)
+    return pg_finish(out, offset)
+}
+
+struct PgSession {
+    wire: Option[PgWire],
+    params: HashMap[String, String],
+    backend_key: Option[PgBackendKey],
+    status: PgTxStatus,
+}
+
+// One owner serializes exchanges. Server errors preserve synchronization.
+// Transport and framing failures close the connection.
+pub struct PgClient {
+    reader: PgReader,
+    state: ref PgCell[PgSession],
+}
+
+impl PgClient {
+    // On plaintext connections a server may request a cleartext password.
+    pub fn connect(host: String, port: i64, config: PgConfig) -> Result[PgClient, PgError] {
+        let tcp = TcpStream.connect(host, port) catch |error| {
+            return Err(pg_error(PgErrorKind.Network(error), "PostgreSQL TCP connect failed"))
+        }
+        return PgClient.open(PgWire.Tcp(tcp), config)
+    }
+
+    pub fn connect_tls(host: String, port: i64, config: PgConfig, tls_cfg: TlsClientConfig) -> Result[PgClient, PgError] {
+        let mut tcp = TcpStream.connect(host, port) catch |error| {
+            return Err(pg_error(PgErrorKind.Network(error), "PostgreSQL TCP connect failed"))
+        }
+        pg_ssl_request(PgWire.Tcp(tcp)) catch |error| {
+            tcp.close()
+            return Err(error)
+        }
+        let tls = TlsStream.connect(tcp, tls_cfg) catch |error| {
+            tcp.close()
+            return Err(pg_error(PgErrorKind.Tls(error), "PostgreSQL TLS handshake failed"))
+        }
+        return PgClient.open(PgWire.Tls(tls), config)
+    }
+
+    fn open(wire: PgWire, config: PgConfig) -> Result[PgClient, PgError] {
+        let session = PgSession {
+            wire: Some(wire), params: HashMap[String, String].create(), backend_key: None, status: PgTxStatus.Idle,
+        }
+        let client = PgClient { reader: PgReader.create(), state: new PgCell[PgSession] { value: session } }
+        client.start(wire, config) catch |error| {
+            client.disconnect()
+            return Err(error)
+        }
+        return Ok(client)
+    }
+
+    fn start(self, wire: PgWire, config: PgConfig) -> Result[void, PgError] {
+        try pg_startup(wire, config)
+        let mut auth = PgAuthStep.Initial
+        let mut count = 0
+        while count < 256 {
+            let message = try self.reader.message(wire)
+            let body = message.body
+            defer body.destroy()
+            count += 1
+            if body.len() > 65536 { return Err(pg_limit()) }
+            if message.tag == 69 { return Err(try pg_fields(body)) }
+            if message.tag == 82 {
+                auth = try pg_auth(wire, body, config, auth)
+            } else if message.tag != 78 {
+                if let PgAuthStep.Authenticated = auth {
+                    match message.tag {
+                        83 => { try self.update_parameter(body) },
+                        75 => { try self.update_key(body) },
+                        90 => {
+                            try self.update_ready(body)
+                            return Ok(void)
+                        },
+                        _ => { return Err(pg_protocol("unexpected startup message")) },
+                    }
+                } else {
+                    return Err(pg_auth_error("startup completed before authentication"))
+                }
+            }
+        }
+        return Err(pg_limit())
+    }
+
+    fn update_parameter(self, body: ByteBuffer) -> Result[void, PgError] {
+        if body.len() > 8192 { return Err(pg_limit()) }
+        let name = try pg_read_cstring(body, 0)
+        let value = try pg_read_cstring(body, name.next)
+        if name.text == "" || value.next != body.len() { return Err(pg_protocol("invalid ParameterStatus")) }
+        let params = self.state.value.params
+        if params.len() == 128 && !params.contains(name.text) { return Err(pg_limit()) }
+        let _previous = params.insert(name.text, value.text)
+        return Ok(void)
+    }
+
+    fn update_key(self, body: ByteBuffer) -> Result[void, PgError] {
+        if body.len() != 8 { return Err(pg_protocol("invalid BackendKeyData")) }
+        let mut state = self.state.value
+        state.backend_key = Some(PgBackendKey {
+            process_id: try pg_uint_at(body, 0, 4),
+            secret_key: try pg_uint_at(body, 4, 4),
+        })
+        pg_store[PgSession](self.state, state)
+        return Ok(void)
+    }
+
+    fn update_ready(self, body: ByteBuffer) -> Result[void, PgError] {
+        let mut state = self.state.value
+        state.status = try pg_ready(body)
+        pg_store[PgSession](self.state, state)
+        return Ok(void)
+    }
+
+    pub fn parameter(self, name: String) -> Option[String] {
+        if self.state.value.wire == None { return None }
+        return self.state.value.params.get(name)
+    }
+
+    pub fn backend_key(self) -> Option[PgBackendKey] { return self.state.value.backend_key }
+
+    pub fn transaction_status(self) -> PgTxStatus { return self.state.value.status }
+
+    fn disconnect(self) -> void {
+        let mut state = self.state.value
+        if let Some(wire) = state.wire {
+            state.wire = None
+            state.backend_key = None
+            pg_store[PgSession](self.state, state)
+            self.reader.clear()
+            state.params.destroy()
+            wire.close()
+        }
+    }
+
+    pub fn close(self) -> Result[void, PgError] {
+        let wire = self.state.value.wire orelse { return Ok(void) }
+        defer self.disconnect()
+        let out = try pg_bytes(5)
+        defer out.destroy()
+        try pg_empty_message(out, 88)
+        return wire.write_all(out)
+    }
+
+    pub fn query(self, sql: String) -> Result[PgRows, PgError] {
+        let out = try pg_bytes(128)
+        defer out.destroy()
+        try pg_simple(out, sql)
+        return self.exchange(out, false)
+    }
+
+    pub fn query_params(self, sql: String, params: Vec[Option[String]]) -> Result[PgRows, PgError] {
+        let out = try pg_bytes(128)
+        defer out.destroy()
+        try pg_extended(out, sql, params)
+        return self.exchange(out, true)
+    }
+
+    pub fn exec(self, sql: String) -> Result[String, PgError] {
+        let rows = try self.query(sql)
+        defer rows.destroy()
+        return Ok(rows.command_tag())
+    }
+
+    pub fn exec_params(self, sql: String, params: Vec[Option[String]]) -> Result[String, PgError] {
+        let rows = try self.query_params(sql, params)
+        defer rows.destroy()
+        return Ok(rows.command_tag())
+    }
+
+    pub fn begin(self) -> Result[void, PgError] {
+        let _tag = try self.exec("BEGIN")
+        return Ok(void)
+    }
+
+    pub fn commit(self) -> Result[void, PgError] {
+        let _tag = try self.exec("COMMIT")
+        return Ok(void)
+    }
+
+    pub fn rollback(self) -> Result[void, PgError] {
+        let _tag = try self.exec("ROLLBACK")
+        return Ok(void)
+    }
+
+    fn exchange(self, out: ByteBuffer, extended: bool) -> Result[PgRows, PgError] {
+        let wire = self.state.value.wire orelse { return Err(pg_closed()) }
+        wire.write_all(out) catch |error| {
+            self.disconnect()
+            return Err(error)
+        }
+        let mut rows = PgRows { names: Vec[String].create(), cells: Vec[Option[String]].create(), count: 0, tag: "" }
+        rows = self.collect(wire, rows, extended) catch |error| {
+            rows.destroy()
+            if error.kind != PgErrorKind.Server { self.disconnect() }
+            return Err(error)
+        }
+        return Ok(rows)
+    }
+
+    // As with PQexec, a multi-statement simple query returns its last result.
+    fn collect(self, wire: PgWire, mut rows: PgRows, extended: bool) -> Result[PgRows, PgError] {
+        let mut remaining = 67108864
+        let mut frames = 0
+        let mut query_error: Option[PgError] = None
+        let mut described = false
+        let mut completed = false
+        let mut phase = 0
+        while frames < 262144 {
+            let message = try self.reader.message(wire)
+            let body = message.body
+            defer body.destroy()
+            remaining -= body.len() + 5
+            if remaining < 0 { return Err(pg_limit()) }
+            frames += 1
+
+            if message.tag == 90 {
+                try self.update_ready(body)
+                if let Some(error) = query_error { return Err(error) }
+                if described || !completed { return Err(pg_protocol("query missing command completion")) }
+                return Ok(rows)
+            }
+            if message.tag == 69 {
+                if query_error == None {
+                    let diagnostic = pg_fields(body) catch |error| { error }
+                    query_error = Some(diagnostic)
+                }
+                continue
+            }
+            if message.tag == 83 {
+                try self.update_parameter(body)
+                continue
+            }
+            if message.tag == 78 || message.tag == 65 { continue } // Notice or asynchronous notification.
+            // Sync is already on the wire. Keep reading through ReadyForQuery.
+            if query_error != None { continue }
+
+            match message.tag {
+                49 => {
+                    if !extended || phase != 0 || !body.is_empty() {
+                        return Err(pg_protocol("unexpected ParseComplete"))
+                    }
+                    phase = 1
+                },
+                50 => {
+                    if !extended || phase != 1 || !body.is_empty() {
+                        return Err(pg_protocol("unexpected BindComplete"))
+                    }
+                    phase = 2
+                },
+                110 => {
+                    if !extended || phase != 2 || !body.is_empty() {
+                        return Err(pg_protocol("unexpected NoData"))
+                    }
+                    phase = 3
+                },
+                84 => {
+                    if described || (extended && phase != 2) {
+                        return Err(pg_protocol("unexpected RowDescription"))
+                    }
+                    rows.names.clear()
+                    rows.cells.clear()
+                    rows.count = 0
+                    try pg_describe(body, rows.names)
+                    phase = 3
+                    described = true
+                    completed = false
+                },
+                68 => {
+                    if !described { return Err(pg_protocol("DataRow without RowDescription")) }
+                    try pg_data_row(body, rows.col_count(), rows.cells)
+                    rows.count += 1
+                },
+                67 => {
+                    if extended && (phase != 3 || completed) {
+                        return Err(pg_protocol("unexpected CommandComplete"))
+                    }
+                    if !described {
+                        rows.names.clear()
+                        rows.cells.clear()
+                        rows.count = 0
+                    }
+                    rows.tag = try pg_one_cstring(body)
+                    described = false
+                    completed = true
+                },
+                73 => {
+                    if described || !body.is_empty() || (extended && (phase != 3 || completed)) {
+                        return Err(pg_protocol("unexpected EmptyQueryResponse"))
+                    }
+                    rows.names.clear()
+                    rows.cells.clear()
+                    rows.count = 0
+                    rows.tag = ""
+                    completed = true
+                },
+                _ => { return Err(pg_protocol("unexpected backend query message")) },
+            }
+        }
+        return Err(pg_limit())
+    }
+}

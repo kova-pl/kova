@@ -1,0 +1,626 @@
+//! Scripted loopback peer for PostgreSQL v3 authentication and query recovery.
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{ByteString}
+import std.net.{TcpListener, TcpStream, NetErr}
+import std.pg
+import std.sync.{Channel}
+import std.task.{TaskMgr, worker_index, monotonic_now_ns}
+import std.tls.{TlsClientConfig}
+
+fn require(label: String, ok: bool) -> void {
+    if !ok { println("FAIL: " ++ label) }
+    assert_eq(if ok { 1 } else { 0 }, 1)
+}
+
+fn bytes(text: String) -> ByteBuffer {
+    return Bytes.from_str(text) catch |_| {
+        require("mock byte allocation", false)
+        return bytes("")
+    }
+}
+
+fn put(out: ByteBuffer, byte: u8) -> void {
+    out.push_byte(byte) catch |_| { require("mock append byte", false) }
+}
+
+fn append(out: ByteBuffer, text: String) -> void {
+    out.append_str(text) catch |_| { require("mock append text", false) }
+}
+
+fn append_bytes(out: ByteBuffer, data: ByteBuffer) -> void {
+    out.append_bytes(data) catch |_| { require("mock append bytes", false) }
+}
+
+fn cstring(out: ByteBuffer, text: String) -> void {
+    append(out, text)
+    put(out, 0)
+}
+
+fn word(out: ByteBuffer, value: u32, width: i64) -> void {
+    let mut i = width
+    while i > 0 {
+        i -= 1
+        put(out, (value >> (i * 8) as u32) as u8)
+    }
+}
+
+fn read_exact(stream: TcpStream, count: i64) -> Result[ByteBuffer, NetErr] {
+    let data = bytes("")
+    while data.len() < count {
+        let chunk = stream.recv_bytes(count - data.len()) catch |error| {
+            data.destroy()
+            return Err(error)
+        }
+        require("frontend did not close mid-message", !chunk.is_empty())
+        append_bytes(data, chunk)
+        chunk.destroy()
+    }
+    return Ok(data)
+}
+
+fn read_word(data: ByteBuffer, offset: i64) -> i64 {
+    let mut value = 0
+    let mut i = 0
+    while i < 4 {
+        let byte = data.at(offset + i) orelse {
+            require("expected int32", false)
+            return -1
+        }
+        value = value * 256 + byte as i64
+        i += 1
+    }
+    return value
+}
+
+fn expect_message(stream: TcpStream, tag: u8, expected: ByteBuffer, label: String) -> Result[void, NetErr] {
+    let header = try read_exact(stream, 5)
+    defer header.destroy()
+    require("frontend tag: " ++ label, header.at(0) == Some(tag))
+    require("frontend length: " ++ label, read_word(header, 1) == expected.len() + 4)
+    let data = try read_exact(stream, expected.len())
+    defer data.destroy()
+    require("frontend payload: " ++ label, data.eq(expected))
+    return Ok(void)
+}
+
+fn expect_startup(stream: TcpStream, user: String) -> Result[void, NetErr] {
+    let expected = bytes("")
+    defer expected.destroy()
+    word(expected, 196608, 4)
+    cstring(expected, "user")
+    cstring(expected, user)
+    cstring(expected, "database")
+    cstring(expected, "keel")
+    cstring(expected, "application_name")
+    cstring(expected, "keel")
+    cstring(expected, "client_encoding")
+    cstring(expected, "UTF8")
+    put(expected, 0)
+    let header = try read_exact(stream, 4)
+    defer header.destroy()
+    require("StartupMessage length", read_word(header, 0) == expected.len() + 4)
+    let actual = try read_exact(stream, expected.len())
+    defer actual.destroy()
+    require("StartupMessage protocol and fields", actual.eq(expected))
+    return Ok(void)
+}
+
+fn fragmented(stream: TcpStream, frame: ByteBuffer) -> Result[void, NetErr] {
+    let mut offset = 0
+    let mut width = 1
+    while offset < frame.len() {
+        let count = if width < frame.len() - offset { width } else { frame.len() - offset }
+        let chunk = frame.slice(offset, offset + count) catch |_| { return Err(NetErr.IoFailed) }
+        let result = stream.send_bytes(chunk)
+        chunk.destroy()
+        require("mock fragment written", try result == count)
+        offset += count
+        width = if width == 3 { 1 } else { width + 1 }
+    }
+    return Ok(void)
+}
+
+fn send(stream: TcpStream, tag: u8, body: ByteBuffer) -> Result[void, NetErr] {
+    let frame = bytes("")
+    defer frame.destroy()
+    put(frame, tag)
+    word(frame, (body.len() + 4) as u32, 4)
+    append_bytes(frame, body)
+    return fragmented(stream, frame)
+}
+
+fn send_text(stream: TcpStream, tag: u8, text: String, terminated: bool) -> Result[void, NetErr] {
+    let body = bytes(text)
+    defer body.destroy()
+    if terminated { put(body, 0) }
+    return send(stream, tag, body)
+}
+
+fn auth(stream: TcpStream, code: u32, text: String) -> Result[void, NetErr] {
+    let body = bytes("")
+    defer body.destroy()
+    word(body, code, 4)
+    append(body, text)
+    return send(stream, 82, body)
+}
+
+fn offer_scram(stream: TcpStream) -> Result[void, NetErr] {
+    let body = bytes("")
+    defer body.destroy()
+    word(body, 10, 4)
+    cstring(body, "SCRAM-SHA-256-PLUS")
+    cstring(body, "SCRAM-SHA-256")
+    put(body, 0)
+    return send(stream, 82, body)
+}
+
+fn diagnostic(stream: TcpStream, tag: u8, state: String, message: String) -> Result[void, NetErr] {
+    let body = bytes("")
+    defer body.destroy()
+    cstring(body, "Sfixture")
+    cstring(body, "C" ++ state)
+    cstring(body, "M" ++ message)
+    put(body, 0)
+    return send(stream, tag, body)
+}
+
+fn startup_done(stream: TcpStream) -> Result[void, NetErr] {
+    try auth(stream, 0, "")
+    let parameter = bytes("")
+    defer parameter.destroy()
+    cstring(parameter, "server_version")
+    cstring(parameter, "17.0")
+    try send(stream, 83, parameter)
+    let key = bytes("")
+    defer key.destroy()
+    word(key, 42, 4)
+    word(key, 0xff102030, 4)
+    try send(stream, 75, key)
+    try diagnostic(stream, 78, "00000", "startup notice")
+    return send_text(stream, 90, "I", false)
+}
+
+fn expect_closed(stream: TcpStream) -> Result[void, NetErr] {
+    let eof = try stream.recv_bytes(1)
+    defer eof.destroy()
+    require("aborted handshake sent no further bytes", eof.is_empty())
+    return Ok(void)
+}
+
+fn scram_nonce() -> String {
+    return "303132333435363738396162636465666768696a6b6c6d6e6f70717273747576"
+}
+
+enum ScramCase { Valid, BadSignature, NoProof, EchoNonce, MissingEntropy, FailedEntropy, ShortEntropy }
+
+fn scram(stream: TcpStream, scenario: ScramCase) -> Result[void, NetErr] {
+    try expect_startup(stream, "lane,c=alice")
+    try offer_scram(stream)
+    if scenario == ScramCase.MissingEntropy || scenario == ScramCase.FailedEntropy || scenario == ScramCase.ShortEntropy {
+        return expect_closed(stream)
+    }
+
+    let client_first = "n,,n=lane=2Cc=3Dalice,r=" ++ scram_nonce()
+    let initial = bytes("")
+    defer initial.destroy()
+    cstring(initial, "SCRAM-SHA-256")
+    word(initial, ByteString.from_str(client_first).len() as u32, 4)
+    append(initial, client_first)
+    try expect_message(stream, 112, initial, "SASLInitialResponse")
+    if scenario == ScramCase.NoProof {
+        try auth(stream, 0, "")
+        return expect_closed(stream)
+    }
+
+    let server_nonce = if scenario == ScramCase.EchoNonce { scram_nonce() } else { scram_nonce() ++ "serverKEEL+37" }
+    try auth(stream, 11, "r=" ++ server_nonce ++ ",s=AEtFRUwNc2FsdP8=,i=4096,x=未来 data")
+    if scenario == ScramCase.EchoNonce { return expect_closed(stream) }
+
+    // Independent PBKDF2-HMAC-SHA256 vector for password pencil, the binary
+    // salt above, and the complete transcript (including the extension).
+    let proof = bytes("c=biws,r=" ++ server_nonce ++ ",p=CqUG9gYMMsuUqA1Jz5VAD7sKGX+Qn/TT1Q4prci1KZo=")
+    defer proof.destroy()
+    try expect_message(stream, 112, proof, "SASLResponse and client proof")
+    let signature = if scenario == ScramCase.BadSignature {
+        "aCsxjA8iadEfNrOsQlPDuKTkU1Qg38sSMoyoHeHdwhA="
+    } else {
+        "FCsxjA8iadEfNrOsQlPDuKTkU1Qg38sSMoyoHeHdwhA="
+    }
+    try auth(stream, 12, "v=" ++ signature ++ ",x=未来 data")
+    if scenario == ScramCase.BadSignature { return expect_closed(stream) }
+    return startup_done(stream)
+}
+
+fn expect_simple(stream: TcpStream, sql: String) -> Result[void, NetErr] {
+    let expected = bytes("")
+    defer expected.destroy()
+    cstring(expected, sql)
+    return expect_message(stream, 81, expected, "Q " ++ sql)
+}
+
+fn column(out: ByteBuffer, name: String, oid: u32, width: u32) -> void {
+    cstring(out, name)
+    word(out, 0, 4) // Table OID.
+    word(out, 0, 2) // Attribute number.
+    word(out, oid, 4)
+    word(out, width, 2)
+    word(out, 0xffffffff, 4) // Type modifier.
+    word(out, 0, 2) // Text format.
+}
+
+fn description(stream: TcpStream, first: String, second: String, numeric: bool) -> Result[void, NetErr] {
+    let body = bytes("")
+    defer body.destroy()
+    word(body, if second == "" { 1 } else { 2 }, 2)
+    column(body, first, if numeric { 20 } else { 25 }, if numeric { 8 } else { 65535 })
+    if second != "" { column(body, second, 25, 65535) }
+    return send(stream, 84, body)
+}
+
+fn data_field(out: ByteBuffer, field: Option[String]) -> void {
+    match field {
+        Some(text) => {
+            word(out, ByteString.from_str(text).len() as u32, 4)
+            append(out, text)
+        },
+        None => { word(out, 0xffffffff, 4) },
+    }
+}
+
+fn data_row(stream: TcpStream, first: String, second: Option[String], count: u32) -> Result[void, NetErr] {
+    let row = bytes("")
+    defer row.destroy()
+    word(row, count, 2)
+    data_field(row, Some(first))
+    if count == 2 { data_field(row, second) }
+    return send(stream, 68, row)
+}
+
+fn complete(stream: TcpStream, command: String, status: String) -> Result[void, NetErr] {
+    try send_text(stream, 67, command, true)
+    return send_text(stream, 90, status, false)
+}
+
+fn literal_parameter() -> String { return "O'Brien; DROP TABLE users;--" }
+
+fn expect_extended(stream: TcpStream, sql: String, first: String, count: u32) -> Result[void, NetErr] {
+    let parse = bytes("")
+    defer parse.destroy()
+    put(parse, 0)
+    cstring(parse, sql)
+    word(parse, 0, 2)
+    try expect_message(stream, 80, parse, "Parse")
+
+    let bind = bytes("")
+    defer bind.destroy()
+    word(bind, 0, 2) // Portal and statement names.
+    word(bind, 0, 2) // Parameter format codes.
+    word(bind, count, 2)
+    data_field(bind, Some(first))
+    if count == 2 { data_field(bind, None) }
+    word(bind, 0, 2) // Result format codes.
+    try expect_message(stream, 66, bind, "Bind carries literal parameter bytes and SQL NULL")
+
+    let describe = bytes("P")
+    defer describe.destroy()
+    put(describe, 0)
+    try expect_message(stream, 68, describe, "Describe portal")
+
+    let execute = bytes("")
+    defer execute.destroy()
+    word(execute, 0, 1)
+    word(execute, 0, 4)
+    try expect_message(stream, 69, execute, "Execute")
+    let empty = bytes("")
+    defer empty.destroy()
+    return expect_message(stream, 83, empty, "Sync")
+}
+
+fn acknowledge_extended(stream: TcpStream) -> Result[void, NetErr] {
+    try send_text(stream, 49, "", false)
+    return send_text(stream, 50, "", false)
+}
+
+fn expect_terminate(stream: TcpStream) -> Result[void, NetErr] {
+    let empty = bytes("")
+    defer empty.destroy()
+    return expect_message(stream, 88, empty, "Terminate")
+}
+
+fn serve_queries(stream: TcpStream) -> Result[void, NetErr] {
+    try expect_simple(stream, "SELECT id, name FROM users ORDER BY id")
+    try description(stream, "id", "name", true)
+    try data_row(stream, "7", Some("Keel 猫"), 2)
+    try data_row(stream, "-9223372036854775808", None, 2)
+    try complete(stream, "SELECT 2", "I")
+
+    try expect_extended(stream, "SELECT $1::text AS value, $2::text AS optional", literal_parameter(), 2)
+    try acknowledge_extended(stream)
+    try description(stream, "value", "optional", false)
+    try data_row(stream, literal_parameter(), None, 2)
+    try complete(stream, "SELECT 1", "I")
+
+    try expect_simple(stream, "BEGIN")
+    try complete(stream, "BEGIN", "T")
+    try expect_extended(stream, "INSERT INTO users(name) VALUES ($1::text)", "duplicate", 1)
+    try acknowledge_extended(stream)
+    try send_text(stream, 110, "", false)
+    try diagnostic(stream, 69, "23505", "duplicate name")
+    try diagnostic(stream, 78, "00000", "notice during recovery")
+    try send_text(stream, 90, "E", false)
+
+    try expect_simple(stream, "ROLLBACK")
+    try complete(stream, "ROLLBACK", "I")
+    try expect_simple(stream, "SELECT nonexistent")
+    try diagnostic(stream, 69, "42703", "undefined column")
+    try send_text(stream, 90, "I", false)
+
+    // A second extended exchange on the same socket after both errors.
+    try expect_simple(stream, "BEGIN")
+    try complete(stream, "BEGIN", "T")
+    try expect_extended(stream, "UPDATE users SET name = $1::text", "duplicate", 1)
+    try acknowledge_extended(stream)
+    try send_text(stream, 110, "", false)
+    try complete(stream, "UPDATE 1", "T")
+    try expect_simple(stream, "COMMIT")
+    try complete(stream, "COMMIT", "I")
+
+    try expect_simple(stream, "")
+    try send_text(stream, 73, "", false)
+    try send_text(stream, 90, "I", false)
+    return expect_terminate(stream)
+}
+
+fn cleartext(stream: TcpStream, correct: bool) -> Result[void, NetErr] {
+    try expect_startup(stream, "alice")
+    try auth(stream, 3, "")
+    let expected = bytes("")
+    defer expected.destroy()
+    cstring(expected, if correct { "secret" } else { "wrong" })
+    try expect_message(stream, 112, expected, "cleartext password")
+    if !correct {
+        try diagnostic(stream, 69, "28P01", "password authentication failed")
+        return expect_closed(stream)
+    }
+    try startup_done(stream)
+    return expect_terminate(stream)
+}
+
+fn ssl_refusal(stream: TcpStream) -> Result[void, NetErr] {
+    let ssl = try read_exact(stream, 8)
+    defer ssl.destroy()
+    require("SSLRequest length and code", read_word(ssl, 0) == 8 && read_word(ssl, 4) == 80877103)
+    let refusal = bytes("N")
+    defer refusal.destroy()
+    try fragmented(stream, refusal)
+    return expect_closed(stream)
+}
+
+fn frame_limit(stream: TcpStream) -> Result[void, NetErr] {
+    try expect_startup(stream, "alice")
+    try startup_done(stream)
+    try expect_simple(stream, "SELECT 1")
+    let header = bytes("D")
+    defer header.destroy()
+    word(header, 16777217, 4)
+    try fragmented(stream, header)
+    return expect_closed(stream)
+}
+
+fn md5(stream: TcpStream) -> Result[void, NetErr] {
+    try expect_startup(stream, "alice")
+    try auth(stream, 5, "salt")
+    return expect_closed(stream)
+}
+
+fn serve(ready: Channel) -> Result[void, NetErr] {
+    let mut listener = try TcpListener.bind("127.0.0.1", 0)
+    defer { listener.close() }
+    ready.send(listener.port) catch |_| { require("publish PostgreSQL port", false) }
+    {
+        let mut stream = try listener.accept()
+        defer { stream.close() }
+        try scram(stream, ScramCase.Valid)
+        try serve_queries(stream)
+    }
+
+    let cases = [ScramCase.BadSignature, ScramCase.NoProof, ScramCase.EchoNonce,
+                 ScramCase.MissingEntropy, ScramCase.FailedEntropy, ScramCase.ShortEntropy]
+    let mut i = 0
+    while i < 6 {
+        let mut stream = try listener.accept()
+        defer { stream.close() }
+        try scram(stream, cases[i])
+        i += 1
+    }
+    {
+        let mut stream = try listener.accept()
+        defer { stream.close() }
+        try cleartext(stream, true)
+    }
+    {
+        let mut stream = try listener.accept()
+        defer { stream.close() }
+        try cleartext(stream, false)
+    }
+    {
+        let mut stream = try listener.accept()
+        defer { stream.close() }
+        try ssl_refusal(stream)
+    }
+    {
+        let mut stream = try listener.accept()
+        defer { stream.close() }
+        try md5(stream)
+    }
+    {
+        let mut stream = try listener.accept()
+        defer { stream.close() }
+        try frame_limit(stream)
+    }
+    return Ok(void)
+}
+
+fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+    require("PostgreSQL mock virtual thread", entry == 1 && worker_index() >= 0)
+    let channel = Channel.from_task_arg(arg) orelse {
+        require("borrow PostgreSQL channel", false)
+        return
+    }
+    serve(channel) catch |_| { require("PostgreSQL mock I/O", false) }
+}
+
+fn deterministic_entropy(out: ByteBuffer) -> bool {
+    append(out, "0123456789abcdefghijklmnopqrstuv")
+    return true
+}
+
+fn fail_entropy(out: ByteBuffer) -> bool { return false }
+
+fn short_entropy(out: ByteBuffer) -> bool {
+    put(out, 0)
+    return true
+}
+
+fn client_queries(client: PgClient) -> Result[void, PgError] {
+    require("startup parameter", client.parameter("server_version") == Some("17.0"))
+    require("BackendKeyData", match client.backend_key() {
+        Some(key) => key.process_id == 42 && key.secret_key == 0xff102030,
+        None => false,
+    })
+    require("initial ready state", client.transaction_status() == PgTxStatus.Idle)
+
+    let rows = try client.query("SELECT id, name FROM users ORDER BY id")
+    defer rows.destroy()
+    require("simple rows", rows.row_count() == 2 && rows.col_count() == 2 && rows.command_tag() == "SELECT 2")
+    require("simple columns", rows.col_name(0) == Some("id") && rows.col_name(1) == Some("name"))
+    require("typed row values", rows.get_i64(0, 0) == Some(7) && rows.get_str(0, 1) == Some("Keel 猫"))
+    let row = rows.row(1) orelse {
+        require("second simple query row", false)
+        return Ok(void)
+    }
+    require("NULL and i64 minimum", row.is_null(1) && row.get_str(1) == None &&
+        row.get_i64(0) == Some(-9223372036854775807 - 1))
+    require("invalid index is distinct from SQL NULL", !rows.is_null(2, 0) && rows.get_str(2, 0) == None)
+
+    let params = Vec[Option[String]].create()
+    defer params.destroy()
+    params.push(Some(literal_parameter()))
+    params.push(None)
+    let bound = try client.query_params("SELECT $1::text AS value, $2::text AS optional", params)
+    defer bound.destroy()
+    require("parameterized row", bound.row_count() == 1 && bound.col_count() == 2)
+    require("injection-shaped input remains data", bound.get_str(0, 0) == Some(literal_parameter()) && bound.is_null(0, 1))
+
+    try client.begin()
+    require("in transaction", client.transaction_status() == PgTxStatus.InTransaction)
+    params.clear()
+    params.push(Some("duplicate"))
+    require("extended 23505 diagnostic", match client.exec_params("INSERT INTO users(name) VALUES ($1::text)", params) {
+        Err(error) => error.kind == PgErrorKind.Server && error.sqlstate == "23505" && error.message == "duplicate name",
+        Ok(_) => false,
+    })
+    require("failed transaction status after drain", client.transaction_status() == PgTxStatus.FailedTransaction)
+    try client.rollback()
+    require("rollback after failed extended query", client.transaction_status() == PgTxStatus.Idle)
+    require("simple query diagnostic", match client.query("SELECT nonexistent") {
+        Err(error) => error.sqlstate == "42703" && error.message == "undefined column",
+        Ok(unexpected) => {
+            unexpected.destroy()
+            false
+        },
+    })
+    try client.begin()
+    require("same connection still accepts parameterized queries",
+        try client.exec_params("UPDATE users SET name = $1::text", params) == "UPDATE 1")
+    try client.commit()
+    require("idle after commit", client.transaction_status() == PgTxStatus.Idle)
+
+    let empty = try client.query("")
+    defer empty.destroy()
+    require("EmptyQueryResponse", empty.row_count() == 0 && empty.command_tag() == "")
+    return Ok(void)
+}
+
+fn check_auth_failure(port: i64, config: PgConfig, kind: PgErrorKind, label: String) -> void {
+    require(label, match PgClient.connect("127.0.0.1", port, config) {
+        Err(error) => error.kind == kind,
+        Ok(client) => {
+            client.close() catch |_| {}
+            false
+        },
+    })
+}
+
+fn client_demo(port: i64) -> Result[void, PgError] {
+    let config = PgConfig.create("lane,c=alice", "keel", "pencil")
+    let scram_config = config.with_entropy(deterministic_entropy)
+    {
+        let client = try PgClient.connect("127.0.0.1", port, scram_config)
+        defer { client.close() catch |_| {} }
+        try client_queries(client)
+        try client.close()
+    }
+    check_auth_failure(port, scram_config, PgErrorKind.Authentication, "wrong server signature")
+    check_auth_failure(port, scram_config, PgErrorKind.Authentication, "authentication before server proof")
+    check_auth_failure(port, scram_config, PgErrorKind.Authentication, "server nonce has no suffix")
+    check_auth_failure(port, config, PgErrorKind.Entropy, "missing SCRAM entropy source")
+    check_auth_failure(port, config.with_entropy(fail_entropy), PgErrorKind.Entropy, "failed entropy source")
+    check_auth_failure(port, config.with_entropy(short_entropy), PgErrorKind.Entropy, "short entropy source")
+
+    let plain = PgConfig.create("alice", "keel", "secret")
+    {
+        let client = try PgClient.connect("127.0.0.1", port, plain)
+        defer { client.close() catch |_| {} }
+        require("cleartext authentication", client.transaction_status() == PgTxStatus.Idle)
+        try client.close()
+    }
+    require("wrong password is SQLSTATE 28P01", match PgClient.connect("127.0.0.1", port, PgConfig.create("alice", "keel", "wrong")) {
+        Err(error) => error.kind == PgErrorKind.Server && error.sqlstate == "28P01" &&
+            error.message == "password authentication failed",
+        Ok(client) => {
+            client.close() catch |_| {}
+            false
+        },
+    })
+    require("server refused TLS and client closed", match PgClient.connect_tls(
+        "127.0.0.1", port, plain, TlsClientConfig.create("localhost")
+    ) {
+        Err(error) => error.kind == PgErrorKind.TlsRefused,
+        Ok(client) => {
+            client.close() catch |_| {}
+            false
+        },
+    })
+    check_auth_failure(port, plain, PgErrorKind.UnsupportedAuth, "MD5 auth rejected cleanly")
+
+    let limited = try PgClient.connect("127.0.0.1", port, plain)
+    defer { limited.close() catch |_| {} }
+    require("oversized backend frame", match limited.exec("SELECT 1") {
+        Err(error) => error.kind == PgErrorKind.FrameTooLarge,
+        Ok(_) => false,
+    })
+    require("framing failure closed the connection", match limited.exec("SELECT 1") {
+        Err(error) => error.kind == PgErrorKind.Closed,
+        Ok(_) => false,
+    })
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    let ready = Channel.create(1)
+    defer ready.destroy()
+    let mgr = TaskMgr.isolated(1, 2)
+    defer mgr.destroy()
+    mgr.spawn(1, ready.task_arg()) catch |_| { require("spawn PostgreSQL mock", false) }
+    let port = ready.recv() catch |_| {
+        require("receive PostgreSQL port", false)
+        return 1
+    }
+    client_demo(port) catch |error| { require("PostgreSQL client: " ++ error.message, false) }
+    require("PostgreSQL mock joined", mgr.join(monotonic_now_ns() + 5000000000) && mgr.completed() == 1)
+    println("std.pg PASS")
+    return 0
+}
