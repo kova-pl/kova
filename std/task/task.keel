@@ -2,6 +2,8 @@
 
 package std.task
 
+import std.mem.{__alloc_state, __free_state}
+
 extern "c" fn keel_vthread_isolated_create(workers: i64, max_tasks: i64) -> i64
 extern "c" fn keel_vthread_local_create(max_tasks: i64) -> i64
 extern "c" fn keel_vthread_spawn_dispatch(manager: i64, entry: i64, arg: i64) -> i64
@@ -126,4 +128,131 @@ pub fn worker_index() -> i64 {
 
 pub fn monotonic_now_ns() -> i64 {
     return unsafe { keel_monotonic_now_ns() as i64 }
+}
+
+// The object-safe task admission contract. `spawn_entry` uses the same
+// application entry point as `TaskMgr.spawn`; `join_all` closes a batch and
+// waits until the manager has drained it.
+pub trait TaskManager {
+    pub fn spawn_entry(self, entry: i64, arg: i64) -> Result[void, SpawnErr]
+    pub fn join_all(self, deadline_ns: i64) -> bool
+    pub fn active_count(self) -> i64
+}
+
+impl TaskManager for TaskMgr {
+    pub fn spawn_entry(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
+        return self.spawn(entry, arg)
+    }
+
+    pub fn join_all(self, deadline_ns: i64) -> bool {
+        return self.join(deadline_ns)
+    }
+
+    pub fn active_count(self) -> i64 {
+        return self.active()
+    }
+}
+
+struct LimitState {
+    admitted: i64,
+    rejected: i64,
+    inflight: i64,
+    max_concurrent: i64,
+}
+
+fn limit_state(address: i64) -> LimitState {
+    return unsafe { ptr_load[LimitState](address, 0) }
+}
+
+fn limit_store(address: i64, state: LimitState) -> void {
+    unsafe { ptr_store[LimitState](address, 0, state) }
+}
+
+// Concurrency-capped TaskManager. A batch remains "in flight" until
+// `join_all`, so admission is deterministic for local and isolated managers.
+pub struct LimitMgr {
+    inner: TaskMgr,
+    state: i64,
+}
+
+impl LimitMgr {
+    pub fn create(inner: TaskMgr, max_concurrent: i64) -> LimitMgr {
+        let mut limit = max_concurrent
+        if limit <= 0 { limit = 1 }
+        let address = __alloc_state(sizeof[LimitState]())
+        assert_eq(if address != 0 { 1 } else { 0 }, 1)
+        limit_store(address, LimitState {
+            admitted: 0,
+            rejected: 0,
+            inflight: 0,
+            max_concurrent: limit,
+        })
+        return LimitMgr { inner: inner, state: address }
+    }
+
+    pub fn admitted_count(self) -> i64 {
+        return limit_state(self.state).admitted
+    }
+
+    pub fn rejected_count(self) -> i64 {
+        return limit_state(self.state).rejected
+    }
+
+    pub fn max_concurrent(self) -> i64 {
+        return limit_state(self.state).max_concurrent
+    }
+
+    pub fn inner(self) -> TaskMgr {
+        return self.inner
+    }
+
+    pub fn destroy(self) -> void {
+        let state = self.state
+        self.inner.destroy()
+        __free_state(state)
+    }
+}
+
+impl TaskManager for LimitMgr {
+    pub fn spawn_entry(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
+        let state = limit_state(self.state)
+        if state.inflight >= state.max_concurrent {
+            limit_store(self.state, LimitState {
+                admitted: state.admitted,
+                rejected: state.rejected + 1,
+                inflight: state.inflight,
+                max_concurrent: state.max_concurrent,
+            })
+            return Err(SpawnErr.Overloaded)
+        }
+        let admitted = self.inner.spawn(entry, arg)
+        return match admitted {
+            Ok(_) => {
+                limit_store(self.state, LimitState {
+                    admitted: state.admitted + 1,
+                    rejected: state.rejected,
+                    inflight: state.inflight + 1,
+                    max_concurrent: state.max_concurrent,
+                })
+                Ok(void)
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn join_all(self, deadline_ns: i64) -> bool {
+        let drained = self.inner.join(deadline_ns)
+        let state = limit_state(self.state)
+        limit_store(self.state, LimitState {
+            admitted: state.admitted,
+            rejected: state.rejected,
+            inflight: 0,
+            max_concurrent: state.max_concurrent,
+        })
+        return drained
+    }
+
+    pub fn active_count(self) -> i64 {
+        return limit_state(self.state).inflight
+    }
 }

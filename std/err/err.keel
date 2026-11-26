@@ -3,6 +3,15 @@
 package std.err
 
 import std.internal.rt
+import std.mem.{__alloc_state, __free_state}
+
+extern "c" fn keel_rt_trap_try_call(body: extern "c" fn(i64) -> i64, argument: i64,
+    handler: extern "c" fn(i64, String, String, i64) -> i64, context: i64,
+    trapped_out: i64) -> i64
+extern "c" fn keel_err_mgr_push(handler: extern "c" fn(i64, String, String, i64) -> i64,
+    context: i64) -> void
+extern "c" fn keel_err_mgr_pop() -> void
+extern "c" fn keel_rt_last_trap_message() -> String
 
 pub struct ErrReport {
     pub code: String,
@@ -280,4 +289,152 @@ pub fn ensure(cond: bool, code: String, message: String) -> Result[void, AnyErro
         return Ok(void)
     }
     return Err(bail(code, message))
+}
+
+// The runtime trap actions are 0 (isolate) and 1 (poison/abort). `Propagate`
+// deliberately maps to the fatal path: the current ABI supports either a clean
+// isolation boundary or process termination, not a re-raise into an outer
+// native frame.
+pub enum TrapAction {
+    Propagate,
+    IsolateTask,
+    Abort,
+}
+
+pub fn trap_action_code(action: TrapAction) -> i64 {
+    return match action {
+        TrapAction.IsolateTask => 0,
+        TrapAction.Propagate => 1,
+        TrapAction.Abort => 1,
+    }
+}
+
+pub trait ErrorManager {
+    pub fn on_trap(self, message: String) -> TrapAction
+    pub fn trap_count(self) -> i64
+    pub fn last_trap(self) -> String
+}
+
+struct ErrMgrState {
+    traps: i64,
+    last: String,
+}
+
+fn err_mgr_state(address: i64) -> ErrMgrState {
+    return unsafe { ptr_load[ErrMgrState](address, 0) }
+}
+
+fn err_mgr_store(address: i64, state: ErrMgrState) -> void {
+    unsafe { ptr_store[ErrMgrState](address, 0, state) }
+}
+
+fn copy_trap_message(message: String) -> String {
+    let length = unsafe { keel_str_byte_len(message) }
+    if length <= 0 {
+        return ""
+    }
+    return unsafe { keel_str_slice_cstr(message, 0, length) }
+}
+
+fn new_err_state() -> i64 {
+    let address = __alloc_state(sizeof[ErrMgrState]())
+    assert_eq(if address != 0 { 1 } else { 0 }, 1)
+    err_mgr_store(address, ErrMgrState { traps: 0, last: "" })
+    return address
+}
+
+// Production ErrorManager: isolate the current task, count the trap, and keep
+// the message visible to the caller after the `with (err: ...)` scope closes.
+pub struct ServiceErrMgr {
+    state: i64,
+}
+
+impl ServiceErrMgr {
+    pub fn create() -> ServiceErrMgr {
+        return ServiceErrMgr { state: new_err_state() }
+    }
+
+    pub fn destroy(self) -> void {
+        __free_state(self.state)
+    }
+}
+
+impl ErrorManager for ServiceErrMgr {
+    pub fn on_trap(self, message: String) -> TrapAction {
+        let state = err_mgr_state(self.state)
+        err_mgr_store(self.state, ErrMgrState {
+            traps: state.traps + 1,
+            last: copy_trap_message(message),
+        })
+        return TrapAction.IsolateTask
+    }
+
+    pub fn trap_count(self) -> i64 {
+        return err_mgr_state(self.state).traps
+    }
+
+    pub fn last_trap(self) -> String {
+        return err_mgr_state(self.state).last
+    }
+}
+
+// Fatal-policy ErrorManager: fatal traps still terminate through the normal
+// runtime diagnostic path.
+pub struct StrictErrMgr {
+    state: i64,
+}
+
+impl StrictErrMgr {
+    pub fn create() -> StrictErrMgr {
+        return StrictErrMgr { state: new_err_state() }
+    }
+
+    pub fn destroy(self) -> void {
+        __free_state(self.state)
+    }
+}
+
+impl ErrorManager for StrictErrMgr {
+    pub fn on_trap(self, message: String) -> TrapAction {
+        let state = err_mgr_state(self.state)
+        err_mgr_store(self.state, ErrMgrState {
+            traps: state.traps + 1,
+            last: copy_trap_message(message),
+        })
+        return TrapAction.Propagate
+    }
+
+    pub fn trap_count(self) -> i64 {
+        return err_mgr_state(self.state).traps
+    }
+
+    pub fn last_trap(self) -> String {
+        return err_mgr_state(self.state).last
+    }
+}
+
+struct ErrMgrBridge {
+    manager: dyn ErrorManager,
+}
+
+fn err_trap_dispatch(bridge_address: i64, kind: String, message: String, holding_shared_lock: i64) -> i64 {
+    let bridge = unsafe { ptr_load[ErrMgrBridge](bridge_address, 0) }
+    let action = bridge.manager.on_trap(message)
+    return trap_action_code(action)
+}
+
+pub fn __open_error_manager(manager: dyn ErrorManager) -> i64 {
+    let address = __alloc_state(sizeof[ErrMgrBridge]())
+    assert_eq(if address != 0 { 1 } else { 0 }, 1)
+    unsafe { ptr_store[ErrMgrBridge](address, 0, ErrMgrBridge { manager: manager }) }
+    return address
+}
+
+pub fn __close_error_manager(bridge_address: i64) -> void {
+    __free_state(bridge_address)
+}
+
+pub fn __trap_dispatch(bridge_address: i64, kind: String, message: String,
+    holding_shared_lock: i64) -> i64 {
+    return err_trap_dispatch(bridge_address, kind, message, holding_shared_lock)
 }

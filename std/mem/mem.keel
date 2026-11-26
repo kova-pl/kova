@@ -4,6 +4,28 @@ extern "c" fn keel_arena_create(budget: i64) -> i64
 extern "c" fn keel_arena_destroy(handle: i64) -> void
 extern "c" fn keel_arena_used(handle: i64) -> i64
 extern "c" fn keel_arena_live(handle: i64) -> i64
+extern "c" fn keel_arena_alloc(handle: i64, size: i64) -> i64
+
+extern "c" fn keel_custom_mem_mgr_create(state: i64,
+    alloc_fn: extern "c" fn(i64, i64, i64) -> i64,
+    destroy_fn: extern "c" fn(i64) -> void,
+    used_fn: extern "c" fn(i64) -> i64) -> i64
+extern "c" fn keel_custom_mem_mgr_destroy(handle: i64) -> void
+extern "c" fn keel_custom_mem_mgr_used(handle: i64) -> i64
+
+extern "c" fn malloc(size: i64) -> i64
+extern "c" fn free(address: i64) -> void
+
+// State-plane allocation helpers shared by the other standard managers. The
+// C symbols themselves may only be declared once per program, so packages that
+// need control-plane storage import these instead of redeclaring malloc/free.
+pub fn __alloc_state(bytes: i64) -> i64 {
+    return unsafe { malloc(bytes) }
+}
+
+pub fn __free_state(address: i64) -> void {
+    unsafe { free(address) }
+}
 
 // Deliberately not `@unique`: `with (mem: arena)` binds the manager by value
 // for the dynamic extent of the scope and `mem.live()` borrows it afterwards,
@@ -30,4 +52,293 @@ impl ArenaMgr {
     pub fn live(self) -> i64 {
         return unsafe { keel_arena_live(self.handle) }
     }
+}
+
+// The object-safe allocation contract used by `with (mem: ...)`, placement
+// `new(mgr) T`, and the custom-memory runtime bridge. `alloc_bytes` returns a
+// non-zero byte address or 0 when the manager rejects the request. The runtime
+// turns a 0 result into the usual managed "budget exceeded" trap.
+pub trait MemManager {
+    pub fn alloc_bytes(self, size: i64, align: i64) -> i64
+    pub fn reset(self) -> void
+    pub fn used_bytes(self) -> i64
+}
+
+struct QuotaState {
+    arena_handle: i64,
+    used: i64,
+    limit: i64,
+    exceeded: i64,
+}
+
+fn quota_state(address: i64) -> QuotaState {
+    return unsafe { ptr_load[QuotaState](address, 0) }
+}
+
+fn quota_store(address: i64, state: QuotaState) -> void {
+    unsafe { ptr_store[QuotaState](address, 0, state) }
+}
+
+fn quota_round_up(value: i64, align: i64) -> i64 {
+    if align <= 1 { return value }
+    return (value + align - 1) / align * align
+}
+
+// A real quota-enforcing arena: every allocation is admitted by the byte
+// budget before it reaches the backing 64KB chunk manager. Over-quota requests
+// return 0 and increment `quota_exceeded_count()` instead of corrupting state.
+pub struct QuotaArenaMgr {
+    state: i64,
+}
+
+impl QuotaArenaMgr {
+    pub fn create(limit_bytes: i64) -> QuotaArenaMgr {
+        let mut limit = limit_bytes
+        if limit < 0 { limit = 0 }
+        let arena_handle = unsafe { keel_arena_create(limit + 4096) }
+        let address = unsafe { malloc(sizeof[QuotaState]()) }
+        assert_eq(if address != 0 { 1 } else { 0 }, 1)
+        quota_store(address, QuotaState {
+            arena_handle: arena_handle,
+            used: 0,
+            limit: limit,
+            exceeded: 0,
+        })
+        return QuotaArenaMgr { state: address }
+    }
+
+    pub fn destroy(self) -> void {
+        let state = quota_state(self.state)
+        unsafe { keel_arena_destroy(state.arena_handle) }
+        unsafe { free(self.state) }
+    }
+
+    pub fn limit_bytes(self) -> i64 {
+        return quota_state(self.state).limit
+    }
+
+    pub fn quota_exceeded_count(self) -> i64 {
+        return quota_state(self.state).exceeded
+    }
+}
+
+impl MemManager for QuotaArenaMgr {
+    pub fn alloc_bytes(self, size: i64, align: i64) -> i64 {
+        let request = if size > 0 { size } else { 1 }
+        let alignment = if align > 0 { align } else { 1 }
+        let state = quota_state(self.state)
+        let start = quota_round_up(state.used, alignment)
+        let end = start + request
+        if end < start || end > state.limit {
+            quota_store(self.state, QuotaState {
+                arena_handle: state.arena_handle,
+                used: state.used,
+                limit: state.limit,
+                exceeded: state.exceeded + 1,
+            })
+            return 0
+        }
+        let pointer = unsafe { keel_arena_alloc(state.arena_handle, request) }
+        quota_store(self.state, QuotaState {
+            arena_handle: state.arena_handle,
+            used: end,
+            limit: state.limit,
+            exceeded: state.exceeded,
+        })
+        return pointer
+    }
+
+    pub fn reset(self) -> void {
+        let state = quota_state(self.state)
+        unsafe { keel_arena_destroy(state.arena_handle) }
+        let arena_handle = unsafe { keel_arena_create(state.limit + 4096) }
+        quota_store(self.state, QuotaState {
+            arena_handle: arena_handle,
+            used: 0,
+            limit: state.limit,
+            exceeded: 0,
+        })
+    }
+
+    pub fn used_bytes(self) -> i64 {
+        return quota_state(self.state).used
+    }
+}
+
+struct PoolState {
+    base: i64,
+    slot_size: i64,
+    slot_count: i64,
+    free_head: i64,
+    used_slots: i64,
+    used_bytes: i64,
+}
+
+fn pool_state(address: i64) -> PoolState {
+    return unsafe { ptr_load[PoolState](address, 0) }
+}
+
+fn pool_store(address: i64, state: PoolState) -> void {
+    unsafe { ptr_store[PoolState](address, 0, state) }
+}
+
+fn pool_slot_address(state: PoolState, index: i64) -> i64 {
+    return state.base + index * state.slot_size
+}
+
+fn pool_rebuild_free_list(address: i64) -> void {
+    let state = pool_state(address)
+    let mut index: i64 = 0
+    while index < state.slot_count {
+        let next = if index + 1 < state.slot_count { index + 1 } else { -1 }
+        unsafe { ptr_store[i64](pool_slot_address(state, index), 0, next) }
+        index += 1
+    }
+    pool_store(address, PoolState {
+        base: state.base,
+        slot_size: state.slot_size,
+        slot_count: state.slot_count,
+        free_head: if state.slot_count > 0 { 0 } else { -1 },
+        used_slots: 0,
+        used_bytes: 0,
+    })
+}
+
+// Fixed-slot pool with O(1) admission and release. The first eight bytes of a
+// free slot store the next free index, so no side bitmap is needed.
+pub struct PoolMgr {
+    state: i64,
+}
+
+impl PoolMgr {
+    pub fn create(slot_size: i64, slot_count: i64) -> PoolMgr {
+        let mut stride = slot_size
+        if stride < 16 { stride = 16 }
+        stride = (stride + 15) / 16 * 16
+        let mut count = slot_count
+        if count < 0 { count = 0 }
+        let base = unsafe { malloc(stride * count) }
+        assert_eq(if count == 0 || base != 0 { 1 } else { 0 }, 1)
+        let address = unsafe { malloc(sizeof[PoolState]()) }
+        assert_eq(if address != 0 { 1 } else { 0 }, 1)
+        pool_store(address, PoolState {
+            base: base,
+            slot_size: stride,
+            slot_count: count,
+            free_head: if count > 0 { 0 } else { -1 },
+            used_slots: 0,
+            used_bytes: 0,
+        })
+        pool_rebuild_free_list(address)
+        return PoolMgr { state: address }
+    }
+
+    pub fn alloc_slot(self) -> i64 {
+        let state = pool_state(self.state)
+        if state.free_head < 0 { return 0 }
+        let pointer = pool_slot_address(state, state.free_head)
+        let next = unsafe { ptr_load[i64](pointer, 0) }
+        pool_store(self.state, PoolState {
+            base: state.base,
+            slot_size: state.slot_size,
+            slot_count: state.slot_count,
+            free_head: next,
+            used_slots: state.used_slots + 1,
+            used_bytes: state.used_bytes + state.slot_size,
+        })
+        return pointer
+    }
+
+    pub fn free_slot(self, pointer: i64) -> bool {
+        let state = pool_state(self.state)
+        if state.slot_size <= 0 || pointer < state.base ||
+            pointer >= state.base + state.slot_count * state.slot_size ||
+            (pointer - state.base) % state.slot_size != 0 {
+            return false
+        }
+        let index = (pointer - state.base) / state.slot_size
+        unsafe { ptr_store[i64](pointer, 0, state.free_head) }
+        pool_store(self.state, PoolState {
+            base: state.base,
+            slot_size: state.slot_size,
+            slot_count: state.slot_count,
+            free_head: index,
+            used_slots: state.used_slots - 1,
+            used_bytes: state.used_bytes - state.slot_size,
+        })
+        return true
+    }
+
+    pub fn slot_size(self) -> i64 {
+        return pool_state(self.state).slot_size
+    }
+
+    pub fn slot_count(self) -> i64 {
+        return pool_state(self.state).slot_count
+    }
+
+    pub fn live_slots(self) -> i64 {
+        return pool_state(self.state).used_slots
+    }
+
+    pub fn destroy(self) -> void {
+        let state = pool_state(self.state)
+        unsafe { free(state.base) }
+        unsafe { free(self.state) }
+    }
+}
+
+impl MemManager for PoolMgr {
+    pub fn alloc_bytes(self, size: i64, align: i64) -> i64 {
+        let state = pool_state(self.state)
+        let request = if size > 0 { size } else { 1 }
+        if request > state.slot_size || align > 16 { return 0 }
+        return self.alloc_slot()
+    }
+
+    pub fn reset(self) -> void {
+        pool_rebuild_free_list(self.state)
+    }
+
+    pub fn used_bytes(self) -> i64 {
+        return pool_state(self.state).used_bytes
+    }
+}
+
+struct CustomMemState {
+    manager: dyn MemManager,
+}
+
+fn custom_mem_alloc(state: i64, size: i64, align: i64) -> i64 {
+    let bridge = unsafe { ptr_load[CustomMemState](state, 0) }
+    return bridge.manager.alloc_bytes(size, align)
+}
+
+fn custom_mem_destroy(state: i64) -> void {
+    unsafe { free(state) }
+}
+
+fn custom_mem_used(state: i64) -> i64 {
+    let bridge = unsafe { ptr_load[CustomMemState](state, 0) }
+    return bridge.manager.used_bytes()
+}
+
+// Compiler bridge for `with (mem: custom_mgr)`. The wrapper state is control
+// plane storage owned by the runtime descriptor and freed exactly once by
+// `keel_custom_mem_mgr_destroy`.
+pub fn __open_custom_mem(manager: dyn MemManager) -> i64 {
+    let address = unsafe { malloc(sizeof[CustomMemState]()) }
+    assert_eq(if address != 0 { 1 } else { 0 }, 1)
+    unsafe { ptr_store[CustomMemState](address, 0, CustomMemState { manager: manager }) }
+    return unsafe {
+        keel_custom_mem_mgr_create(address, custom_mem_alloc, custom_mem_destroy, custom_mem_used)
+    }
+}
+
+pub fn __close_custom_mem(handle: i64) -> void {
+    unsafe { keel_custom_mem_mgr_destroy(handle) }
+}
+
+pub fn __custom_mem_used(handle: i64) -> i64 {
+    return unsafe { keel_custom_mem_mgr_used(handle) }
 }
