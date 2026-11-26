@@ -1396,6 +1396,83 @@ HostBmeta make_bmeta_fixture(std::string_view artifact,
     return finalize_bmeta(std::move(meta), artifact);
 }
 
+std::string struct_layout_bmeta_json(bool wide_field) {
+    std::ostringstream json;
+    const std::string_view field_type = wide_field ? "i64" : "i32";
+    json << R"({"version":1,"summary":{"package":"lib","fns":[],"methods":[],)"
+         << R"("structs":[{"name":"Point","repr_c":false,"owner":"lib","unique":false,)"
+         << R"("view":false,"type_params":[],"has_private_fields":false,"layout_fingerprint":")"
+         << blake3_hex(std::string("[") + std::string(field_type) + "]")
+         << R"(","pub_fields":[{"name":"x","type":")" << field_type << R"("}]}],)"
+         << R"("enums":[],"traits":[],"aliases":[],"keys":[],"impls":[]}})";
+    return json.str();
+}
+
+void test_struct_layout_early_cutoff() {
+    TempDir tmp;
+    ActionCache cache(tmp.path);
+    const std::string bmeta_path = "lib::lib.bmeta";
+    BuildStep consumer;
+    consumer.name = "compile:app";
+    consumer.output_path = "out/app.o";
+    consumer.inputs.push_back({kInvalidStep, "src/app.keel", false});
+    int consumer_compiles = 0;
+    const HostBmeta* active = nullptr;
+
+    std::string err;
+    HostBmeta narrow;
+    HostBmeta wide;
+    check(parse_bmeta_json(struct_layout_bmeta_json(false), narrow, err), err);
+    check(parse_bmeta_json(struct_layout_bmeta_json(true), wide, err), err);
+    const auto* narrow_symbol = narrow.find_symbol("Point");
+    const auto* wide_symbol = wide.find_symbol("Point");
+    check(narrow_symbol && wide_symbol &&
+              narrow_symbol->signature == wide_symbol->signature,
+          "exported struct keeps its nominal signature across a field type change");
+    check(narrow_symbol && wide_symbol &&
+              narrow_symbol->symbol_digest != wide_symbol->symbol_digest,
+          "a field type change feeds canonical layout into the per-symbol digest");
+    check(narrow.semantic_fingerprint != wide.semantic_fingerprint,
+          "a field type change moves the semantic fingerprint");
+    if (!narrow_symbol || !wide_symbol) return;
+
+    const auto run = [&](const HostBmeta& meta) {
+        std::string bytes;
+        check(encode_bmeta_bin(meta, bytes, err), err);
+        active = &meta;
+        ActionSpec spec{"keelc@1", "aarch64-macos-none", "debug",
+                        {{"src/app.keel", blake3_hex("app-source-v1")},
+                         {bmeta_path, blake3_hex(bytes)}}};
+        spec.upstreams[bmeta_path] = meta;
+        CachedActionResult result;
+        check(cache.run(consumer, spec, [&](ActionOutputs& out, std::string&) {
+            ++consumer_compiles;
+            out.artifacts[consumer.output_path] =
+                "app-object-" + std::to_string(consumer_compiles);
+            const auto* symbol = active->find_symbol("Point");
+            check(symbol != nullptr, "consumer observes the exported struct symbol");
+            UsedSymbols used;
+            used.upstream_package = "lib";
+            if (symbol) used.referenced.push_back({symbol->name, symbol->symbol_digest});
+            used.normalize();
+            out.used_symbols["lib"] = std::move(used);
+            return true;
+        }, result, err), err);
+    };
+
+    run(narrow);
+    check(consumer_compiles == 1, "cold consumer compiles once");
+    run(narrow);
+    check(consumer_compiles == 1, "unchanged struct layout stays an exact cache hit");
+
+    const auto invalidations = cache.early_cutoff_stats().invalidations;
+    run(wide);
+    check(consumer_compiles == 2,
+          "changing an exported struct field from i32 to i64 misses Level-2 Early Cutoff");
+    check(cache.early_cutoff_stats().invalidations == invalidations + 1,
+          "the struct layout change is counted as an Early Cutoff invalidation");
+}
+
 void test_bmeta_binary_codec() {
     const auto meta = make_bmeta_fixture("obj-archive-v1");
     check(meta.semantic_fingerprint.size() == 64 && meta.link_fingerprint.size() == 64,
@@ -1701,6 +1778,7 @@ int main() {
         test_cache_cli();
         test_keelc_tidy();
         test_bmeta_binary_codec();
+        test_struct_layout_early_cutoff();
         test_per_symbol_early_cutoff();
         std::cout << "Build system tests passed\n";
     } catch (const std::exception& error) {

@@ -192,6 +192,83 @@ std::string nominal_signature(std::string_view keyword, const sema::Json& nomina
     return signature;
 }
 
+std::string json_number_text(const sema::Json& value, std::string_view key) {
+    const auto& field = value.at(key);
+    if (const auto* number = std::get_if<sema::Json::Number>(&field.value))
+        return std::string(number->text);
+    return {};
+}
+
+// Per-symbol digests must cover the canonical target layout, not just the
+// nominal declaration. Otherwise changing an exported struct field from i32 to
+// i64 leaves the symbol digest unchanged and a consumer can hit a stale
+// Level-2 Early Cutoff record.
+std::string type_layout_metadata(std::string_view collection, const sema::Json& item) {
+    std::string layout = "layout;collection=";
+    layout += collection;
+    layout += ";repr_c=";
+    layout += item.at("repr_c").flag() ? "true" : "false";
+    layout += ";repr=";
+    layout += json_text(item, "repr");
+    layout += ";align=";
+    layout += json_number_text(item, "align");
+    layout += ";layout_fingerprint=";
+    layout += json_text(item, "layout_fingerprint");
+    layout += ";has_private_fields=";
+    layout += item.at("has_private_fields").flag() ? "true" : "false";
+
+    layout += ";fields=[";
+    const auto& layout_fields = item.at("layout");
+    const bool has_layout = std::holds_alternative<sema::Json::Array>(layout_fields.value) &&
+                            !layout_fields.items().empty();
+    const auto& fields = has_layout ? layout_fields.items() : item.at("pub_fields").items();
+    for (size_t i = 0; i < fields.size(); ++i) {
+        if (i) layout.push_back(',');
+        layout += json_text(fields[i], "name");
+        layout.push_back(':');
+        layout += json_text(fields[i], "type");
+        layout.push_back(':');
+        layout += has_layout && !fields[i].at("public").flag() ? "priv" : "pub";
+        layout.push_back(':');
+        layout += json_number_text(fields[i], "align");
+    }
+    layout += "]";
+
+    layout += ";variants=[";
+    const auto& variants = item.at("variants").items();
+    for (size_t i = 0; i < variants.size(); ++i) {
+        if (i) layout.push_back(',');
+        const auto name = variants[i].text();
+        layout += name;
+        layout += ":[";
+        const auto& payloads = item.at("variant_payloads").at(name).items();
+        for (size_t j = 0; j < payloads.size(); ++j) {
+            if (j) layout.push_back(',');
+            layout += payloads[j].text();
+        }
+        layout += "]";
+    }
+    layout += "]";
+    return layout;
+}
+
+std::string compute_symbol_digest_with_layout(ExportKind kind, std::string_view name,
+                                              std::string_view signature, bool is_template,
+                                              bool is_comptime, std::string_view body,
+                                              std::string_view layout) {
+    std::string framed = "keel.sym.v2";
+    framed += frame({
+        export_kind_name(kind),
+        name,
+        signature,
+        is_template ? "template" : "plain",
+        is_comptime ? "comptime" : "runtime",
+        body,
+        layout,
+    });
+    return blake3_hex(framed);
+}
+
 void add_synthesized_symbols(const sema::Json& summary, std::vector<ExportedSymbol>& out) {
     const auto add = [&](std::string_view key, ExportKind kind, std::string_view keyword) {
         for (const auto& item : summary.at(key).items()) {
@@ -213,7 +290,18 @@ void add_synthesized_symbols(const sema::Json& summary, std::vector<ExportedSymb
             // The whole entry (including `comptime_body`) feeds the digest, so a
             // template body or private comptime closure edit changes it.
             const std::string_view body = is_template || is_comptime ? item.source : std::string_view{};
-            out.push_back(make_exported_symbol(kind, name, signature, is_template, is_comptime, body));
+            const std::string layout = (key == "structs" || key == "enums")
+                ? type_layout_metadata(key, item)
+                : std::string{};
+            ExportedSymbol symbol;
+            symbol.kind = kind;
+            symbol.name = name;
+            symbol.signature = signature;
+            symbol.is_template = is_template;
+            symbol.is_comptime = is_comptime;
+            symbol.symbol_digest = compute_symbol_digest_with_layout(
+                kind, name, signature, is_template, is_comptime, body, layout);
+            out.push_back(std::move(symbol));
         }
     };
     add("fns", ExportKind::Function, "fn");
@@ -258,16 +346,8 @@ ExportKind export_kind_from_name(std::string_view name) noexcept {
 std::string compute_symbol_digest(ExportKind kind, std::string_view name,
                                   std::string_view signature, bool is_template,
                                   bool is_comptime, std::string_view body) {
-    std::string framed = "keel.symbol.v1";
-    framed += frame({
-        export_kind_name(kind),
-        name,
-        signature,
-        is_template ? "template" : "plain",
-        is_comptime ? "comptime" : "runtime",
-        body,
-    });
-    return blake3_hex(framed);
+    return compute_symbol_digest_with_layout(kind, name, signature, is_template, is_comptime,
+                                             body, {});
 }
 
 ExportedSymbol make_exported_symbol(ExportKind kind, std::string name, std::string signature,
