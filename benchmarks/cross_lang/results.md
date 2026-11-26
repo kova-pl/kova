@@ -1,70 +1,72 @@
-# Keel cross-language benchmark baseline
+# Keel cross-language benchmark
 
 Apple M2 Max · 12 logical CPUs · 64 GiB RAM · macOS 27.0.1 (26A434)
 One warmup and 3 measured rounds per row. Tables show medians of per-round measurements.
 
-- Keel compiler SHA-256 `4cdcf1212bb726a435129433e18dadff3e1c9593813df7eb512eeae2b9b7348a`
-- Keel runtime archive SHA-256 `8c53bf5b68f754790279926977d0ba8e40f104830b1f5995e711e20e67defee6`
-- Keel std snapshot `b30d50693d7bbc4113b3f8dc5d0576cb340fa377` · HTTP adapter `legacy`
+- Keel compiler SHA-256 `035901e7da303e3deb0176678c17b4b8c68c0adefb94c12902297c397b76186c`
+- Keel runtime archive SHA-256 `fd6aad8b835bb34f675f687946003f27891f7e360abc38646914eefdb8e4a84c`
+- Keel std snapshot `e8a048942ed48d9c9be360899822c739efd1afe8` · HTTP adapter `native`
 - go version go1.27.3 darwin/arm64 · rustc 1.96.1 (31fca3adb 2026-06-26) · Apple clang version 21.0.0 (clang-2100.1.1.101)
 
 ## B1 · Four-worker MPMC fan-in
 
 | Profile | Transfers/s | Wall ms | Peak RSS MiB |
 | --- | ---: | ---: | ---: |
-| Keel -O3 | 2,137,072 | 46.79 | 2.27 |
-| Go | 8,671,585 | 11.53 | 4.67 |
-| Rust release | 6,470,241 | 15.46 | 1.98 |
-| Apple Clang -O3 | 8,670,332 | 11.53 | 1.70 |
+| Keel -O3 | 1,979,336 | 50.52 | 2.23 |
+| Go | 8,693,857 | 11.50 | 4.64 |
+| Rust release | 5,579,099 | 17.92 | 1.98 |
+| Apple Clang -O3 | 7,708,862 | 12.97 | 1.70 |
 
 ## B2 · Retained-heap request latency
 
 | Profile | P50 µs | P99 µs | P99.9 µs | Max µs | Peak RSS MiB | Go GC cycles |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Keel -O3 | 148.00 | 227.00 | 295.00 | 801.00 | 261.03 | — |
-| Go | 14.12 | 26.17 | 77.42 | 253.25 | 626.69 | 4 |
-| Rust release | 14.21 | 22.21 | 54.58 | 134.38 | 259.89 | — |
-| Apple Clang -O3 | 17.88 | 27.17 | 63.12 | 158.33 | 259.22 | — |
+| Keel -O3 | 24.00 | 35.00 | 83.00 | 159.00 | 259.61 | — |
+| Go | 14.79 | 26.62 | 74.58 | 200.62 | 616.34 | 4 |
+| Rust release | 15.46 | 22.00 | 57.08 | 133.88 | 259.91 | — |
+| Apple Clang -O3 | 19.00 | 28.21 | 68.92 | 184.96 | 259.20 | — |
 
 ## B3 · HTTP/1.1 keep-alive
 
 | Profile | Connections | QPS | P50 µs | P99 µs | P99.9 µs | Errors | Server RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Keel -O3 | 32 | 15,355 | 614.62 | 25362.29 | 44951.50 | 0 | 12.41 |
-| Go | 32 | 71,605 | 389.71 | 1232.50 | 1529.83 | 0 | 19.44 |
-| Rust release | 32 | 76,318 | 388.67 | 1063.42 | 1247.67 | 0 | 2.94 |
-| Keel -O3 | 64 | 3,268 | 1792.54 | 164030.71 | 230940.62 | 0 | 14.88 |
-| Go | 64 | 77,778 | 730.25 | 2072.21 | 2634.04 | 0 | 19.48 |
-| Rust release | 64 | 78,379 | 766.96 | 1803.21 | 2074.17 | 0 | 3.81 |
+| Keel -O3 | 32 | 56,432 | 486.42 | 1605.46 | 4017.25 | 0 | 5.23 |
+| Go | 32 | 71,413 | 389.17 | 1311.33 | 1648.88 | 0 | 19.38 |
+| Rust release | 32 | 74,876 | 395.00 | 1113.38 | 1298.21 | 0 | 2.97 |
+| Apple Clang -O3 | 32 | 74,738 | 394.42 | 1101.00 | 1269.54 | 0 | 2.83 |
+| Keel -O3 | 64 | 48,754 | 1073.08 | 4196.12 | 14632.42 | 0 | 8.33 |
+| Go | 64 | 76,128 | 723.83 | 2314.96 | 2688.67 | 0 | 20.05 |
+| Rust release | 64 | 76,526 | 786.33 | 1872.79 | 2162.62 | 0 | 3.83 |
+| Apple Clang -O3 | 64 | 76,525 | 785.88 | 1843.79 | 2263.79 | 0 | 3.91 |
 
 ## B4 · Scalar SHA-256, BLAKE3 and Thompson NFA
 
 | Profile | Wall ms | Peak RSS MiB |
 | --- | ---: | ---: |
-| Keel -O3 | 7.74 | 1.80 |
-| Go | 11.74 | 4.38 |
-| Rust release | 3.07 | 1.83 |
-| Apple Clang -O3 | 3.15 | 1.66 |
+| Keel -O3 | 8.35 | 1.77 |
+| Go | 11.78 | 4.30 |
+| Rust release | 3.20 | 1.83 |
+| Apple Clang -O3 | 3.37 | 1.66 |
 
 ## B5 · Dispatch and iteration
 
 | Profile | Dynamic ms | Direct ms | Generator ms | Plain ms | Context ms | Peak RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Keel -O0 | 48.75 | 53.20 | 50.36 | 45.08 | 58.18 | 1.83 |
-| Keel -O3 | 9.83 | 11.64 | 8.41 | 9.79 | 28.02 | 1.80 |
-| Go | 10.33 | 9.87 | 9.87 | 9.98 | — | 4.39 |
-| Rust release | 9.96 | 8.45 | 8.45 | 8.43 | — | 1.83 |
-| Apple Clang -O3 | 10.54 | 8.46 | 8.43 | 8.37 | — | 1.66 |
+| Keel -O0 | 51.90 | 57.42 | 52.70 | 47.91 | 59.38 | 1.86 |
+| Keel -O3 | 10.29 | 12.15 | 8.97 | 10.44 | 28.81 | 1.81 |
+| Go | 10.44 | 10.65 | 10.67 | 10.75 | — | 4.33 |
+| Rust release | 10.37 | 9.08 | 8.84 | 9.21 | — | 1.83 |
+| Apple Clang -O3 | 11.57 | 8.87 | 9.23 | 9.05 | — | 1.66 |
 
 ## B6 · Cold compile of the B4+B2 program
 
 | Profile | Compile ms | Stripped KiB | SLOC |
 | --- | ---: | ---: | ---: |
-| Keel -O0 | 83.74 | 330.10 | 362 |
-| Keel -O3 | 252.79 | 217.16 | 362 |
-| Go | 1,928.69 | 2,308.62 | 307 |
-| Rust release | 239.61 | 398.89 | 347 |
-| Apple Clang -O3 | 132.99 | 33.32 | 256 |
-| Rust debug | 248.69 | 449.50 | 347 |
+| Keel -O0 | 95.54 | 331.57 | 362 |
+| Keel -O3 | 272.47 | 234.76 | 362 |
+| Go | 2,124.86 | 2,308.62 | 307 |
+| Rust release | 260.97 | 398.89 | 347 |
+| Apple Clang -O3 | 142.42 | 33.32 | 256 |
+| Rust debug | 274.12 | 449.50 | 347 |
 
 All measured rounds and warmups passed the workload checks. The JSON report contains individual rounds and the exact toolchain and host metadata.
