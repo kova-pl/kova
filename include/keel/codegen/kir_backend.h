@@ -8,19 +8,46 @@ extern "C" {
 
 // Build-time source tree used as a fallback for compiler standard-library imports.
 const char* keel_backend_source_root(void);
+const char* keel_backend_installed_root(void);
 
-// Phase A5 C-ABI boundary for Stage-1 self-hosting compiler:
-// Compiles canonical deterministic Keel IR (`.kir` v1) text through
-// TirAnalyzer -> LlvmBackend (LLVM 23) -> embedded lldELF into a native binary.
-// - If `keep_obj_path` is non-null/non-empty, writes the `.o` object file there (for fixed-point comparison).
-// - If `link_self_backend != 0`, links the C++ LLVM 23 / LLD 23 backend archives so the output binary
-//   is itself a standalone self-hosting compiler (keelc-stage2 / keelc-stage3).
-// Returns 0 on success, non-zero on error.
-int64_t keel_backend_compile_kir(const char* kir_text,
-                                 const char* out_exe_path,
-                                 const char* keep_obj_path,
-                                 int64_t release_opt,
-                                 int64_t link_self_backend);
+// Compiles KIR to a native executable. An empty object path uses a scratch
+// object. Self-link includes the native compiler services and LLVM/LLD.
+int64_t keel_backend_compile_kir(const char* kir_text, const char* out_exe_path,
+                                const char* keep_obj_path, int64_t release_opt,
+                                int64_t link_self_backend);
+// Linker inputs are newline-separated. opt_level is 0, 2, or 3.
+int64_t keel_backend_link_kir(const char* kir_text, const char* out_exe_path,
+                             const char* keep_obj_path, int64_t opt_level,
+                             int64_t link_self_backend, const char* link_libraries);
+// Emit the requested analysis products from KIR. Empty graph/header strings
+// disable those outputs. Text products other than the header go to stdout.
+int64_t keel_backend_inspect_kir(const char* kir_text, int64_t opt_level, int64_t emit_llvm,
+                                const char* graph_format, const char* header_path, int64_t dump_ir);
+int64_t keel_backend_run(const char* executable, const char* const* args, int64_t argc);
+
+int64_t keel_host_dispatch_tool(int argc, char** argv);
+int64_t keel_host_dispatch_current_tool(int64_t argc);
+int64_t keel_host_run(const char* executable, int64_t args_start, const char* working_directory);
+const char* keel_host_executable_suffix(void);
+int64_t keel_host_create_output_directory(const char* path);
+const char* keel_host_os(void);
+const char* keel_host_arch(void);
+
+// A process-local project handle owns all returned strings until close.
+// A zero handle indicates discovery failed. A successful plan with zero
+// inputs means the requested build help or build script was already emitted.
+int64_t keel_host_resolve_project(const char* input, const char* command, const char* target,
+                                 int64_t system_libs, int64_t eject, int64_t help,
+                                 const char* definitions);
+void keel_host_close_project(int64_t project);
+const char* keel_host_project_error(void);
+int64_t keel_host_project_input_count(int64_t project);
+const char* keel_host_project_input(int64_t project, int64_t index);
+const char* keel_host_project_output(int64_t project);
+const char* keel_host_project_root(int64_t project);
+const char* keel_host_project_cwd(int64_t project);
+const char* keel_host_source_path(int64_t project, const char* candidate);
+const char* keel_host_source_text(int64_t project, const char* path);
 
 #ifdef __cplusplus
 }

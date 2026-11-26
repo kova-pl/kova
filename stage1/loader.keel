@@ -22,6 +22,11 @@ fn find_loaded_path(paths: i64, path: String) -> i64 {
 
 fn resolve_std_import(dir: String, relative: String, leaf: String, extension: String) -> String {
     let suffix: String = relative ++ "/" ++ leaf ++ extension
+    let installed: String = unsafe { keel_backend_installed_root() }
+    if !str_eq(installed, "") {
+        let candidate: String = canonical_file(path_join(installed, suffix))
+        if !str_eq(candidate, "") { return candidate }
+    }
     let mut ancestor: String = dir
     while true {
         let candidate: String = canonical_file(path_join(ancestor, suffix))
@@ -42,22 +47,29 @@ fn resolve_std_import(dir: String, relative: String, leaf: String, extension: St
     return canonical_file(path_join(source_root, suffix))
 }
 
-fn resolve_relative_import(dir: String, root: String, relative: String, leaf: String, extension: String) -> String {
+fn source_candidate(project: i64, path: String) -> String {
+    let local: String = canonical_file(path)
+    if !str_eq(local, "") { return local }
+    let virtual_path: String = unsafe { keel_host_source_path(project, path) }
+    return str_slice(virtual_path, 0, str_len(virtual_path))
+}
+
+fn resolve_relative_import(project: i64, dir: String, root: String, relative: String, leaf: String, extension: String) -> String {
     let flat: String = relative ++ extension
-    // Keep the Stage-0 lookup order before checking directory-style modules.
-    let mut candidate: String = canonical_file(path_join(dir, flat))
-    if str_eq(candidate, "") {
-        candidate = canonical_file(path_join(root, flat))
-    }
-    if str_eq(candidate, "") {
-        candidate = canonical_file(path_join(root, leaf ++ extension))
-    }
     let nested: String = relative ++ "/" ++ leaf ++ extension
-    if str_eq(candidate, "") {
-        candidate = canonical_file(path_join(dir, nested))
-    }
-    if str_eq(candidate, "") {
-        candidate = canonical_file(path_join(root, nested))
+    let mut candidate: String = source_candidate(project, path_join(dir, flat))
+    if str_eq(candidate, "") { candidate = source_candidate(project, path_join(root, flat)) }
+    if str_eq(candidate, "") { candidate = source_candidate(project, path_join(root, leaf ++ extension)) }
+    if str_eq(candidate, "") { candidate = source_candidate(project, path_join(dir, nested)) }
+    if str_eq(candidate, "") { candidate = source_candidate(project, path_join(root, nested)) }
+    if project != 0 && str_eq(candidate, "") {
+        let project_root: String = unsafe { keel_host_project_root(project) }
+        if !str_eq(project_root, "") {
+            let package_source: String = path_join(project_root, "src")
+            candidate = source_candidate(project, path_join(package_source, flat))
+            if str_eq(candidate, "") { candidate = source_candidate(project, path_join(package_source, nested)) }
+            if str_eq(candidate, "") { candidate = source_candidate(project, path_join(path_join(project_root, ".keel-cache"), flat)) }
+        }
     }
     return candidate
 }
@@ -76,12 +88,14 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
     let paths: i64 = ivec_get(loader, 0)
     let loaded: i64 = ivec_get(loader, 1)
     let starts: i64 = ivec_get(loader, 2)
+    let project: i64 = ivec_get(loader, 3)
     let id: i64 = svec_push(paths, file)
     let _mark: i64 = ivec_push(loaded, 0)
 
     let start: i64 = ivec_len(st.tok_kinds)
     let display: String = path_relative(root, file)
-    let mut source: String = unsafe { keel_read_file(file) }
+    let mut source: String = unsafe { keel_host_source_text(project, file) }
+    if str_eq(source, "") { source = unsafe { keel_read_file(file) } }
     if str_eq(str_slice(file, str_len(file) - 6, str_len(file)), ".bmeta") {
         let before: i64 = error_count(st)
         source = bmeta_module_source(st, source, display, logical_name)
@@ -176,12 +190,12 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
                 resolved = resolve_std_import(dir, relative, leaf, ".bmeta")
             }
         } else {
-            resolved = resolve_relative_import(dir, root, relative, leaf, ".keel")
+            resolved = resolve_relative_import(project, dir, root, relative, leaf, ".keel")
             if str_eq(resolved, "") && str_eq(name, "mem.mem") {
                 resolved = resolve_std_import(dir, "std/mem", "mem", ".keel")
             }
             if str_eq(resolved, "") {
-                resolved = resolve_relative_import(dir, root, relative, leaf, ".bmeta")
+                resolved = resolve_relative_import(project, dir, root, relative, leaf, ".bmeta")
             }
         }
         if str_eq(resolved, "") {
@@ -208,7 +222,7 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
     return true
 }
 
-fn load_program(st: CompilerState, entry: String, starts: i64) -> bool {
+fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> bool {
     let file: String = canonical_file(entry)
     if str_eq(file, "") {
         report_error(st, "E0151", entry, 1, 1, "cannot open source file")
@@ -219,6 +233,7 @@ fn load_program(st: CompilerState, entry: String, starts: i64) -> bool {
     let _paths: i64 = ivec_push(loader, svec_new())
     let _loaded: i64 = ivec_push(loader, ivec_new())
     let _starts: i64 = ivec_push(loader, starts)
+    let _project: i64 = ivec_push(loader, project)
     let root: String = path_dirname(file)
     let leaf: String = path_relative(root, file)
     let mut logical_name: String = leaf

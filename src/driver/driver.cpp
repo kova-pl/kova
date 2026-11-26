@@ -1,4 +1,7 @@
+#include <cstdint>
+
 #include "keel/driver/driver.hpp"
+#include "keel/codegen/kir_backend.h"
 #include "c_interop.hpp"
 #include "lsp.hpp"
 #include "semantic_tooling.hpp"
@@ -21,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <string_view>
@@ -337,17 +341,52 @@ void init_project(const Options& options) {
     }
 }
 
-int execute_project(Options options, const fs::path& root) {
-    build::Manifest mod;
-    const auto overlay = load_project_overlay(root, mod);
+std::string resolve_project_entry(const Options& options, const fs::path& root,
+                                  const build::Manifest& mod, const build::DefaultStepDag& layout) {
     std::string error;
-    if (!build::validate_links_native_unique({mod}, error)) {
-        throw std::runtime_error(error);
-    }
+    if (!build::validate_links_native_unique({mod}, error)) throw std::runtime_error(error);
     build::TargetTriple triple;
     if (!build::TargetTriple::parse(options.target_triple, triple))
         throw std::runtime_error("invalid target triple `" + options.target_triple + "`");
     triple.system_libs = options.system_libs;
+
+    std::string entry;
+    if (fs::exists(root / "build.keel") && !options.eject_build) {
+        std::ifstream input(root / "build.keel");
+        std::ostringstream source;
+        source << input.rdbuf();
+        build::StepDag dag;
+        build::BuildOptions build_options;
+        build::BuildEvalResult evaluation;
+        if (!build::evaluate_build_keel(source.str(), mod, triple.str(), dag, build_options, evaluation, error))
+            throw std::runtime_error(error);
+        if (options.build_help) {
+            std::cout << build_options.render_help();
+            return {};
+        }
+        for (const auto& [key, value] : options.define_opts) {
+            if (!build_options.apply_flag(key, value, error)) throw std::runtime_error(error);
+        }
+        fs::create_directories(root / ".keel-cache");
+        write_interop_output((root / ".keel-cache/build_cfg.keel").string(), Formatter::insert_return_arrows(
+            SourceFile("build_cfg.keel", build_options.emit_build_cfg_keel())));
+        write_interop_output((root / ".keel-cache/graph.key").string(), evaluation.graph_key.to_hex() + "\n");
+        if (!evaluation.entry_source.empty()) entry = (root / evaluation.entry_source).string();
+    } else {
+        if (options.eject_build) {
+            write_interop_output((root / "build.keel").string(), Formatter::insert_return_arrows(
+                SourceFile("build.keel", build::eject_build_keel(mod, layout))));
+            return {};
+        }
+        entry = layout.entry_bin.empty() ? layout.entry_lib : layout.entry_bin;
+    }
+    if (entry.empty()) throw std::runtime_error("project has no entry source");
+    return entry;
+}
+
+int execute_project(Options options, const fs::path& root) {
+    build::Manifest mod;
+    const auto overlay = load_project_overlay(root, mod);
 
     // Build scripts and applications use paths relative to the project root.
     struct RestoreDirectory {
@@ -368,36 +407,8 @@ int execute_project(Options options, const fs::path& root) {
         }
         return result;
     }
-    if (fs::exists("build.keel") && !options.eject_build) {
-        std::ifstream input("build.keel");
-        std::ostringstream source;
-        source << input.rdbuf();
-        build::StepDag dag;
-        build::BuildOptions build_options;
-        build::BuildEvalResult evaluation;
-        if (!build::evaluate_build_keel(source.str(), mod, triple.str(), dag, build_options, evaluation, error))
-            throw std::runtime_error(error);
-        if (options.build_help) {
-            std::cout << build_options.render_help();
-            return 0;
-        }
-        for (const auto& [key, value] : options.define_opts) {
-            if (!build_options.apply_flag(key, value, error)) throw std::runtime_error(error);
-        }
-        fs::create_directories(".keel-cache");
-        write_interop_output(".keel-cache/build_cfg.keel", Formatter::insert_return_arrows(
-            SourceFile("build_cfg.keel", build_options.emit_build_cfg_keel())));
-        write_interop_output(".keel-cache/graph.key", evaluation.graph_key.to_hex() + "\n");
-        options.input_path = evaluation.entry_source;
-    } else {
-        if (options.eject_build) {
-            write_interop_output("build.keel", Formatter::insert_return_arrows(
-                SourceFile("build.keel", build::eject_build_keel(mod, layout))));
-            return 0;
-        }
-        options.input_path = layout.entry_bin.empty() ? layout.entry_lib : layout.entry_bin;
-    }
-    if (options.input_path.empty()) throw std::runtime_error("project has no entry source");
+    options.input_path = resolve_project_entry(options, ".", mod, layout);
+    if (options.input_path.empty()) return 0;
     if (options.command == Options::Command::Build && options.output_path == "a.out" &&
         !options.output_specified) {
         fs::create_directories("keel-out/bin");
@@ -718,7 +729,7 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
     if (eff.command == Options::Command::EmitHeader || !eff.c_header_path.empty()) {
         try {
             const auto& path = eff.c_header_path.empty() ? eff.output_path : eff.c_header_path;
-            write_interop_output(path, CHeader(sema_res).emit(prog));
+            write_interop_output(path, CHeader(sema_res.types).emit(prog, sema_res));
             return 0;
         } catch (const std::exception& error) {
             std::cerr << "error: " << error.what() << '\n';
@@ -811,7 +822,7 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
     }
 
     if (std::ranges::any_of(ir_mod.functions, [](const auto& fn) {
-            return fn.is_extern && fn.name == "keel_backend_compile_kir";
+            return fn.is_extern && (fn.name == "keel_backend_compile_kir" || fn.name == "keel_backend_link_kir");
         })) {
         for (auto& lib : codegen::LlvmBackend::bootstrap_link_libraries()) {
             if (std::ranges::find(eff.extra_libs, lib) == eff.extra_libs.end()) eff.extra_libs.push_back(std::move(lib));
@@ -837,6 +848,160 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
 
 int execute(const Options& opts) {
     return execute_impl(opts, nullptr);
+}
+
+namespace {
+
+struct HostProject {
+    std::vector<std::string> inputs;
+    std::string root;
+    std::string cwd;
+    std::string output;
+    ModuleLoader::Overlay overlay;
+};
+
+HostProject& host_project(int64_t handle) {
+    return *reinterpret_cast<HostProject*>(static_cast<uintptr_t>(handle));
+}
+
+thread_local std::string host_project_error;
+
+}  // namespace
+
+extern "C" int64_t keel_host_dispatch_tool(int argc, char** argv) {
+    if (argc < 2) return 2;
+    const std::string_view command = argv[1];
+    constexpr std::string_view tools[] = {"init", "fetch", "bindgen", "fmt", "lint", "doc", "inspect", "lsp"};
+    if (std::ranges::find(tools, command) == std::end(tools)) return 2;
+    try {
+        return run_cli(argc, argv);
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
+    }
+}
+
+extern "C" const char* keel_host_executable_suffix() {
+#if defined(_WIN32)
+    return ".exe";
+#else
+    return "";
+#endif
+}
+
+extern "C" const char* keel_host_os() {
+#if defined(_WIN32)
+    return "windows";
+#elif defined(__APPLE__)
+    return "macos";
+#else
+    return "linux";
+#endif
+}
+
+extern "C" const char* keel_host_arch() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return "aarch64";
+#else
+    return "x86_64";
+#endif
+}
+
+extern "C" int64_t keel_host_create_output_directory(const char* path) {
+    std::error_code error;
+    fs::create_directories(fs::path(path).parent_path(), error);
+    if (error) std::cerr << "error: " << error.message() << '\n';
+    return error ? 1 : 0;
+}
+
+extern "C" int64_t keel_host_resolve_project(const char* input, const char* command, const char* target,
+                                             int64_t system_libs, int64_t eject, int64_t help,
+                                             const char* definitions) {
+    try {
+        auto project = std::make_unique<HostProject>();
+        const auto path = *input ? fs::weakly_canonical(fs::absolute(input)) : fs::current_path();
+        const bool directory = !*input || fs::is_directory(path);
+        auto root = directory ? path : path.parent_path();
+        while (!fs::is_regular_file(root / "keel.mod")) {
+            if (root == root.parent_path()) {
+                root.clear();
+                break;
+            }
+            root = root.parent_path();
+        }
+        if (root.empty() && directory) throw std::runtime_error("no keel.mod found");
+        build::Manifest manifest;
+        if (!root.empty()) project->overlay = load_project_overlay(root, manifest);
+        project->root = root.generic_string();
+        const std::string_view action(command);
+        if (!directory) {
+            project->inputs.push_back(path.generic_string());
+        } else {
+            project->cwd = project->root;
+            const auto layout = build::synthesize_default_dag(root.string(), manifest);
+            if (action == "test") {
+                const auto& entry = layout.entry_bin.empty() ? layout.entry_lib : layout.entry_bin;
+                if (!entry.empty()) project->inputs.push_back(fs::path(entry).generic_string());
+                for (const auto& test : layout.test_files) project->inputs.push_back(fs::path(test).generic_string());
+                if (project->inputs.empty()) throw std::runtime_error("no project test sources found");
+            } else {
+                Options options;
+                if (*target) options.target_triple = target;
+                options.system_libs = system_libs != 0;
+                options.eject_build = eject != 0;
+                options.build_help = help != 0;
+                std::istringstream flags(definitions);
+                for (std::string flag; std::getline(flags, flag);) {
+                    const auto equal = flag.find('=');
+                    options.define_opts.emplace_back(flag.substr(0, equal),
+                        equal == std::string::npos ? "true" : flag.substr(equal + 1));
+                }
+                const auto entry = resolve_project_entry(options, root, manifest, layout);
+                if (!entry.empty()) project->inputs.push_back(fs::path(entry).generic_string());
+            }
+            if (action == "build" && !project->inputs.empty()) {
+                project->output = (root / "keel-out/bin" /
+                    (manifest.name + keel_host_executable_suffix())).generic_string();
+            }
+        }
+        return static_cast<int64_t>(reinterpret_cast<uintptr_t>(project.release()));
+    } catch (const std::exception& error) {
+        host_project_error = error.what();
+        return 0;
+    }
+}
+
+extern "C" const char* keel_host_project_error() { return host_project_error.c_str(); }
+
+extern "C" void keel_host_close_project(int64_t handle) { delete &host_project(handle); }
+
+extern "C" int64_t keel_host_project_input_count(int64_t handle) {
+    return static_cast<int64_t>(host_project(handle).inputs.size());
+}
+
+extern "C" const char* keel_host_project_input(int64_t handle, int64_t index) {
+    return host_project(handle).inputs.at(static_cast<size_t>(index)).c_str();
+}
+
+extern "C" const char* keel_host_project_output(int64_t handle) { return host_project(handle).output.c_str(); }
+extern "C" const char* keel_host_project_root(int64_t handle) { return host_project(handle).root.c_str(); }
+extern "C" const char* keel_host_project_cwd(int64_t handle) { return host_project(handle).cwd.c_str(); }
+
+extern "C" const char* keel_host_source_path(int64_t handle, const char* candidate) {
+    if (!handle) return "";
+    thread_local std::string path;
+    std::error_code error;
+    const auto absolute = fs::weakly_canonical(candidate, error);
+    if (error || !host_project(handle).overlay.contains(absolute.string())) return "";
+    path = absolute.generic_string();
+    return path.c_str();
+}
+
+extern "C" const char* keel_host_source_text(int64_t handle, const char* path) {
+    if (!handle) return "";
+    const auto& overlay = host_project(handle).overlay;
+    const auto found = overlay.find(fs::path(path).make_preferred().string());
+    return found == overlay.end() ? "" : found->second.c_str();
 }
 
 }  // namespace keel::driver

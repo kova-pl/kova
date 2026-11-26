@@ -153,106 +153,247 @@ fn compile_program_to_kir(st: CompilerState, starts: i64) -> String {
 
 // ── CLI Driver ────────────────────────────────────────────────────────────────
 
+struct CliOptions {
+    input: String,
+    output: String,
+    kir_path: String,
+    object_path: String,
+    header_path: String,
+    graph: String,
+    target: String,
+    definitions: i64,
+    libraries: i64,
+    opt_level: i64,
+    args_start: i64,
+    emit_bmeta: bool,
+    emit_llvm: bool,
+    dump_ir: bool,
+    self_link: bool,
+    system_libs: bool,
+    eject: bool,
+    help: bool,
+    valid: bool,
+}
+
 fn print_usage() {
-    unsafe { keel_eprintln("usage: keelc-stage1 check <input.keel> [--emit-bmeta]") }
-    unsafe { keel_eprintln("       keelc-stage1 build <input.keel> [-o <out>] [--emit-bmeta] [--emit-kir=<path>] [--keep-obj=<path>] [--release] [--self-link]") }
-    unsafe { keel_eprintln("       keelc-stage1 run <input.keel> [-- <args...>]") }
-    unsafe { keel_eprintln("       keelc-stage1 test <input.keel>") }
+    println("Usage: keelc <command> [options]")
+    println("  check [file|project] [--emit-bmeta] [--emit-llvm] [--emit-mgr-graph=<mermaid|dot|json>]")
+    println("  build [file|project] [-o <out>] [--emit-kir=<path>] [--keep-obj=<path>] [--self-link]")
+    println("  run   [file|project] [-- <args...>]")
+    println("  test  [file|project]")
+    println("  emit-header <file> -o <header>")
+    println("  init, fetch, bindgen, fmt, lint, doc, inspect, lsp")
+    println("Optimization: -O0 (default), -O2, -O3, or --release.")
 }
 
-fn compile_input(in_path: String, running_tests: bool, emit_bmeta: bool) -> String {
-    let st: CompilerState = st_new(running_tests)
-    let starts: i64 = ivec_new()
-    if !load_program(st, in_path, starts) {
-        return ""
-    }
-    let kir: String = compile_program_to_kir(st, starts)
-    if error_count(st) != 0 {
-        return ""
-    }
-    if emit_bmeta {
-        println(canonical_bmeta(st))
-    }
-    return kir
+fn flag(enabled: bool) -> i64 {
+    if enabled { return 1 }
+    return 0
 }
 
-fn build_command(argc: i64) -> i64 {
-    let mut in_path: String = ""
-    let mut out_path: String = "a.out"
-    let mut emit_kir_path: String = ""
-    let mut keep_obj_path: String = ""
-    let mut release_opt: i64 = 0
-    let mut self_link: i64 = 0
-    let mut emit_bmeta: bool = false
+fn option_value(arg: String, prefix: i64) -> String {
+    return str_slice(arg, prefix, str_len(arg))
+}
+
+fn cli_record_option(buf: i64, value: String) -> bool {
+    let mut i: i64 = 0
+    while i < str_len(value) {
+        if str_at(value, i) == 10 { return false }
+        i += 1
+    }
+    if str_eq(value, "") { return false }
+    buf_push_str(buf, value ++ "\n")
+    return true
+}
+
+fn cli_seed(value: String) -> bool {
+    if str_eq(value, "") { return false }
+    let mut i: i64 = 0
+    while i < str_len(value) {
+        if !is_digit(str_at(value, i)) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn parse_cli(argc: i64, command: String) -> CliOptions {
+    let mut opts: CliOptions = CliOptions {
+        input: "", output: "", kir_path: "", object_path: "", header_path: "",
+        graph: "", target: "", definitions: buf_new(), libraries: buf_new(),
+        opt_level: -1, args_start: argc, emit_bmeta: false, emit_llvm: false,
+        dump_ir: false, self_link: false, system_libs: false, eject: false,
+        help: false, valid: true,
+    }
+    let mut release: bool = false
     let mut i: i64 = 2
     while i < argc {
         let arg: String = unsafe { keel_argv(i) }
+        if str_eq(arg, "--") && str_eq(command, "run") {
+            opts.args_start = i + 1
+            break
+        }
         if str_eq(arg, "-o") && i + 1 < argc {
-            out_path = unsafe { keel_argv(i + 1) }
             i += 1
+            opts.output = unsafe { keel_argv(i) }
+            opts.valid = !str_eq(opts.output, "")
+        } else if str_eq(arg, "--emit-c-header") && i + 1 < argc {
+            i += 1
+            opts.header_path = unsafe { keel_argv(i) }
+            opts.valid = !str_eq(opts.header_path, "")
         } else if str_starts_with(arg, "--emit-kir=") && str_len(arg) > 11 {
-            emit_kir_path = str_slice(arg, 11, str_len(arg))
+            opts.kir_path = option_value(arg, 11)
         } else if str_starts_with(arg, "--keep-obj=") && str_len(arg) > 11 {
-            keep_obj_path = str_slice(arg, 11, str_len(arg))
+            opts.object_path = option_value(arg, 11)
+        } else if str_starts_with(arg, "--link-lib=") {
+            opts.valid = cli_record_option(opts.libraries, option_value(arg, 11))
+        } else if str_starts_with(arg, "-D") {
+            opts.valid = cli_record_option(opts.definitions, option_value(arg, 2))
+        } else if str_starts_with(arg, "--target=") && str_len(arg) > 9 {
+            opts.target = option_value(arg, 9)
+        } else if str_starts_with(arg, "--seed=") && str_eq(command, "test") {
+            opts.valid = cli_seed(option_value(arg, 7))
         } else if str_eq(arg, "--release") {
-            release_opt = 1
+            release = true
+        } else if str_eq(arg, "-O0") || str_eq(arg, "--opt=0") {
+            opts.opt_level = 0
+        } else if str_eq(arg, "-O2") || str_eq(arg, "--opt=2") {
+            opts.opt_level = 2
+        } else if str_eq(arg, "-O3") || str_eq(arg, "--opt=3") {
+            opts.opt_level = 3
         } else if str_eq(arg, "--self-link") {
-            self_link = 1
+            opts.self_link = true
         } else if str_eq(arg, "--emit-bmeta") {
-            emit_bmeta = true
-        } else if str_eq(in_path, "") && !str_starts_with(arg, "-") {
-            in_path = arg
+            opts.emit_bmeta = true
+        } else if str_eq(arg, "--emit-llvm") {
+            opts.emit_llvm = true
+        } else if str_eq(arg, "--dump-ir") {
+            opts.dump_ir = true
+        } else if str_eq(arg, "--emit-mgr-graph") {
+            opts.graph = "mermaid"
+        } else if str_starts_with(arg, "--emit-mgr-graph=") {
+            opts.graph = option_value(arg, 17)
+            opts.valid = str_eq(opts.graph, "mermaid") || str_eq(opts.graph, "dot") || str_eq(opts.graph, "json")
+        } else if str_eq(arg, "--system-libs") {
+            opts.system_libs = true
+        } else if str_eq(arg, "--eject-build") {
+            opts.eject = true
+        } else if str_eq(arg, "--help") || str_eq(arg, "-h") {
+            opts.help = true
+        } else if str_eq(opts.input, "") && !str_starts_with(arg, "-") {
+            opts.input = arg
         } else {
-            cli_error("unexpected build argument `" ++ arg ++ "`")
-            print_usage()
-            return 1
+            opts.valid = false
+        }
+        if !opts.valid {
+            cli_error("invalid " ++ command ++ " argument `" ++ arg ++ "`")
+            return opts
         }
         i += 1
     }
+    if opts.opt_level < 0 {
+        opts.opt_level = 0
+        if release { opts.opt_level = 3 }
+    }
+    if str_eq(command, "emit-header") {
+        opts.header_path = opts.output
+        opts.valid = !str_eq(opts.header_path, "") && !str_eq(opts.input, "")
+    }
+    return opts
+}
 
-    if str_eq(in_path, "") || str_eq(out_path, "") {
-        print_usage()
-        return 1
+fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions) -> String {
+    let st: CompilerState = st_new(testing)
+    let starts: i64 = ivec_new()
+    if !load_program(st, in_path, starts, project) { return "" }
+    let kir: String = compile_program_to_kir(st, starts)
+    if error_count(st) != 0 { return "" }
+    if opts.emit_bmeta { println(canonical_bmeta(st)) }
+    return kir
+}
+
+fn compile_target(command: String, opts: CliOptions, project: i64, input: String) -> i64 {
+    let testing: bool = str_eq(command, "test")
+    let kir: String = compile_input(input, project, testing, opts)
+    if str_eq(kir, "") { return 1 }
+
+    if !str_eq(opts.kir_path, "") && unsafe { keel_write_file(opts.kir_path, kir) } != 0 {
+        cli_error("failed to write KIR file " ++ opts.kir_path)
+        return 2
     }
-    let kir: String = compile_input(in_path, false, emit_bmeta)
-    if str_eq(kir, "") {
-        return 1
-    }
-    if !str_eq(emit_kir_path, "") {
-        let wr: i64 = unsafe { keel_write_file(emit_kir_path, kir) }
-        if wr != 0 {
-            cli_error("failed to write KIR file " ++ emit_kir_path)
-            return 2
+    if opts.emit_llvm || opts.dump_ir || !str_eq(opts.graph, "") || !str_eq(opts.header_path, "") {
+        let rc: i64 = unsafe {
+            keel_backend_inspect_kir(kir, opts.opt_level, flag(opts.emit_llvm), opts.graph, opts.header_path, flag(opts.dump_ir))
         }
+        if rc != 0 || !str_eq(opts.header_path, "") { return rc }
     }
-    return build_program(kir, out_path, keep_obj_path, release_opt, self_link)
+    if str_eq(command, "check") { return 0 }
+    let libraries: String = buf_as_str(opts.libraries)
+    if str_eq(command, "build") {
+        let mut output: String = opts.output
+        if str_eq(output, "") {
+            output = unsafe { keel_host_project_output(project) }
+            if str_eq(output, "") {
+                output = "a.out"
+                if !str_eq(unsafe { keel_host_executable_suffix() }, "") { output = "a.exe" }
+            } else if unsafe { keel_host_create_output_directory(output) } != 0 {
+                return 1
+            }
+        }
+        return build_program(kir, output, opts.object_path, opts.opt_level, flag(opts.self_link), libraries)
+    }
+    return run_program(kir, opts.args_start, opts.opt_level, libraries, unsafe { keel_host_project_cwd(project) })
+}
+
+fn dispatch_compiler(argc: i64, command: String) -> i64 {
+    let opts: CliOptions = parse_cli(argc, command)
+    if !opts.valid {
+        print_usage()
+        return 2
+    }
+    if opts.help && (!str_eq(command, "build") || str_eq(opts.input, "")) {
+        print_usage()
+        if !str_eq(command, "build") { return 0 }
+    }
+    let project: i64 = unsafe {
+        keel_host_resolve_project(opts.input, command, opts.target, flag(opts.system_libs), flag(opts.eject), flag(opts.help), buf_as_str(opts.definitions))
+    }
+    if project == 0 {
+        if opts.help { return 0 }
+        cli_error(unsafe { keel_host_project_error() })
+        return 1
+    }
+    let count: i64 = unsafe { keel_host_project_input_count(project) }
+    let mut result: i64 = 0
+    let mut i: i64 = 0
+    while i < count {
+        let status: i64 = compile_target(command, opts, project, unsafe { keel_host_project_input(project, i) })
+        if status != 0 { result = status }
+        i += 1
+    }
+    unsafe { keel_host_close_project(project) }
+    return result
 }
 
 fn main() -> i64 {
     let argc: i64 = unsafe { keel_argc() }
     let command: String = unsafe { keel_argv(1) }
-    if str_eq(command, "build") {
-        return build_command(argc)
-    }
-    let check: bool = str_eq(command, "check")
-    let run: bool = str_eq(command, "run")
-    let testing: bool = str_eq(command, "test")
-    if argc < 3 || (!check && !run && !testing) {
-        print_usage()
-        return 1
-    }
-    let emit_bmeta: bool = check && argc == 4 && str_eq(unsafe { keel_argv(3) }, "--emit-bmeta")
-    if argc > 3 && !emit_bmeta && (!run || !str_eq(unsafe { keel_argv(3) }, "--")) {
-        print_usage()
-        return 1
-    }
-    let in_path: String = unsafe { keel_argv(2) }
-    let kir: String = compile_input(in_path, testing, emit_bmeta)
-    if str_eq(kir, "") {
-        return 1
-    }
-    if check {
+    if str_eq(command, "--version") {
+        println("keelc 0.1.0 (stage1 self-hosted)")
         return 0
     }
-    return run_program(kir, argc, 4)
+    if str_eq(command, "--help") || str_eq(command, "-h") {
+        print_usage()
+        return 0
+    }
+    if str_eq(command, "check") || str_eq(command, "build") || str_eq(command, "run") ||
+        str_eq(command, "test") || str_eq(command, "emit-header") {
+        return dispatch_compiler(argc, command)
+    }
+    if str_eq(command, "init") || str_eq(command, "fetch") || str_eq(command, "bindgen") ||
+        str_eq(command, "fmt") || str_eq(command, "lint") || str_eq(command, "doc") ||
+        str_eq(command, "inspect") || str_eq(command, "lsp") {
+        return unsafe { keel_host_dispatch_current_tool(argc) }
+    }
+    print_usage()
+    return 2
 }

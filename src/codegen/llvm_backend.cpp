@@ -1,8 +1,10 @@
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/target_abi.hpp"
+#include "../driver/c_interop.hpp"
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include "keel/ir/analysis.hpp"
 #include "keel/ir/templates.hpp"
@@ -3206,15 +3208,21 @@ static std::string runtime_library() {
     namespace fs = std::filesystem;
     const auto executable = LlvmBackend::executable_directory();
     if (!executable.empty()) {
-        auto installed = fs::path(executable).parent_path() / "lib" / "libkeel_rt.a";
         std::error_code error;
+        const auto installed = fs::path(executable).parent_path() / "lib" / "libkeel_rt.a";
         if (fs::is_regular_file(installed, error)) return installed.string();
+        const auto adjacent = fs::path(executable) / fs::path(KEEL_RT_LIB_PATH).filename();
+        if (fs::is_regular_file(adjacent, error)) return adjacent.string();
     }
     return KEEL_RT_LIB_PATH;
 }
 
 std::vector<std::string> LlvmBackend::bootstrap_link_libraries() {
-    auto rsp = std::filesystem::path(KEEL_RT_LIB_PATH).parent_path() / "keel_backend_libs.rsp";
+    namespace fs = std::filesystem;
+    const auto name = "keel_backend_libs.rsp";
+    auto rsp = fs::path(executable_directory()) / name;
+    std::error_code error;
+    if (!fs::is_regular_file(rsp, error)) rsp = fs::path(KEEL_RT_LIB_PATH).parent_path() / name;
     std::ifstream input(rsp);
     std::vector<std::string> libraries;
     std::string line;
@@ -5304,7 +5312,7 @@ bool deserialize_kir_module(std::string_view text, sema::TypePool& tp, ir::IrMod
 
 }  // namespace
 
-extern "C" const char* keel_backend_source_root(void) {
+extern "C" const char* keel_backend_installed_root(void) {
     static const auto root = [] {
         namespace fs = std::filesystem;
         const auto directory = codegen::LlvmBackend::executable_directory();
@@ -5313,9 +5321,16 @@ extern "C" const char* keel_backend_source_root(void) {
             std::error_code error;
             if (fs::is_directory(installed / "std", error)) return installed.generic_string();
         }
-        return fs::path(__FILE__).parent_path().parent_path().parent_path().generic_string();
+        return std::string{};
     }();
     return root.c_str();
+}
+
+extern "C" const char* keel_backend_source_root(void) {
+    const auto* installed = keel_backend_installed_root();
+    if (*installed) return installed;
+    static const auto source = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().generic_string();
+    return source.c_str();
 }
 
 extern "C" int64_t keel_backend_compile_kir(const char* kir_text,
@@ -5323,7 +5338,14 @@ extern "C" int64_t keel_backend_compile_kir(const char* kir_text,
                                             const char* keep_obj_path,
                                             int64_t release_opt,
                                             int64_t link_self_backend) {
-    if (!kir_text || !out_exe_path) return 1;
+    return keel_backend_link_kir(kir_text, out_exe_path, keep_obj_path,
+                                release_opt ? 3 : 0, link_self_backend, "");
+}
+
+extern "C" int64_t keel_backend_link_kir(const char* kir_text, const char* out_exe_path,
+                                        const char* keep_obj_path, int64_t opt_level,
+                                        int64_t link_self_backend, const char* link_libraries) {
+    if (!kir_text || !out_exe_path || (opt_level != 0 && opt_level != 2 && opt_level != 3)) return 1;
     sema::TypePool tp;
     ir::IrModule mod;
     std::string err;
@@ -5332,27 +5354,101 @@ extern "C" int64_t keel_backend_compile_kir(const char* kir_text,
         return 2;
     }
 
-    std::string obj_path = (keep_obj_path && keep_obj_path[0] != '\0')
-                               ? std::string(keep_obj_path)
-                               : (std::filesystem::current_path() / ".keel_kir_tmp.o").string();
+    auto extra_libs = link_self_backend ? LlvmBackend::bootstrap_link_libraries()
+                                        : std::vector<std::string>{};
+    if (link_self_backend && extra_libs.empty()) {
+        fprintf(stderr, "error: --self-link requires keel_backend_libs.rsp from a source build\n");
+        return 4;
+    }
+    if (link_libraries) {
+        std::istringstream input(link_libraries);
+        for (std::string library; std::getline(input, library);) {
+            if (!library.empty()) extra_libs.push_back(std::move(library));
+        }
+    }
+
+    const bool keep_object = keep_obj_path && *keep_obj_path;
+    std::string obj_path;
+    if (keep_object) {
+        obj_path = keep_obj_path;
+    } else {
+        llvm::SmallString<128> temp;
+        if (const auto error = llvm::sys::fs::createTemporaryFile("keel-kir", "o", temp)) {
+            fprintf(stderr, "error creating scratch object: %s\n", error.message().c_str());
+            return 3;
+        }
+        obj_path = std::string(temp);
+    }
+    const auto remove_scratch = [&] {
+        if (!keep_object) {
+            std::error_code ec;
+            std::filesystem::remove(obj_path, ec);
+        }
+    };
     LlvmBackend backend;
-    if (!backend.compile_object(mod, obj_path, err, CodegenOptions{release_opt != 0})) {
+    if (!backend.compile_object(mod, obj_path, err, {.opt_level = static_cast<int>(opt_level)})) {
         fprintf(stderr, "kir compile_object error: %s\n", err.c_str());
+        remove_scratch();
         return 3;
     }
 
-    const auto extra_libs = link_self_backend ? LlvmBackend::bootstrap_link_libraries()
-                                              : std::vector<std::string>{};
-    bool ok = LlvmBackend::link_executable(obj_path, out_exe_path, err, extra_libs);
-    if (!keep_obj_path || keep_obj_path[0] == '\0') {
-        std::error_code ec;
-        std::filesystem::remove(obj_path, ec);
-    }
+    const bool ok = LlvmBackend::link_executable(obj_path, out_exe_path, err, extra_libs);
+    remove_scratch();
     if (!ok) {
         fprintf(stderr, "kir link_executable error: %s\n", err.c_str());
         return 4;
     }
     return 0;
+}
+
+extern "C" int64_t keel_backend_inspect_kir(const char* kir_text, int64_t opt_level, int64_t emit_llvm,
+                                            const char* graph_format, const char* header_path, int64_t dump_ir) {
+    sema::TypePool types;
+    ir::IrModule module;
+    std::string error;
+    if (!kir_text || !deserialize_kir_module(kir_text, types, module, error)) {
+        std::cerr << "kir deserialize error: " << error << '\n';
+        return 2;
+    }
+    if (dump_ir) ir::dump_ir(module, std::cout);
+    if (graph_format && *graph_format) {
+        DiagEngine diagnostics;
+        auto result = ir::TirAnalyzer(diagnostics).analyze(module);
+        const std::string_view format(graph_format);
+        if (format == "json") std::cout << result.mgr_graph.to_json();
+        else if (format == "dot") std::cout << result.mgr_graph.to_dot();
+        else std::cout << result.mgr_graph.to_mermaid();
+        if (diagnostics.has_errors()) {
+            diagnostics.emit_human(SourceFile("<kir>", ""), std::cerr);
+            return 1;
+        }
+    }
+    if (emit_llvm) {
+        std::string llvm_ir;
+        if (!LlvmBackend().emit_llvm_ir(module, llvm_ir, error, {.opt_level = static_cast<int>(opt_level)})) {
+            std::cerr << "error[E0300]: " << error << '\n';
+            return 1;
+        }
+        std::cout << llvm_ir;
+    }
+    if (header_path && *header_path) {
+        try {
+            driver::write_interop_output(header_path, driver::CHeader(types).emit(module));
+        } catch (const std::exception& exception) {
+            std::cerr << "error: " << exception.what() << '\n';
+            return 1;
+        }
+    }
+    return 0;
+}
+
+extern "C" int64_t keel_backend_run(const char* executable, const char* const* args, int64_t argc) {
+    std::vector<llvm::StringRef> arguments{executable};
+    for (int64_t i = 0; i < argc; ++i) arguments.emplace_back(args[i]);
+    std::string error;
+    const auto code = llvm::sys::ExecuteAndWait(executable, arguments, std::nullopt, {}, 0, 0, &error);
+    if (code < 0 && !error.empty()) std::cerr << "error: " << error << '\n';
+    return code < 0 ? 1 : code;
 }
 
 }  // namespace keel::codegen
