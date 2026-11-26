@@ -84,8 +84,13 @@ static void dns_release(dns_job_t* job) {
 }
 
 static struct addrinfo* lookup(const char* host, const char* service, int type, int flags) {
+#if !defined(_WIN32)
+    flags |= AI_NUMERICSERV;
+#endif
+    /* The service is always a decimal port. Winsock providers do not
+     * support AI_NUMERICSERV. */
     const struct addrinfo hints = {
-        .ai_flags = AI_NUMERICSERV | flags,
+        .ai_flags = flags,
         .ai_family = AF_UNSPEC,
         .ai_socktype = type,
     };

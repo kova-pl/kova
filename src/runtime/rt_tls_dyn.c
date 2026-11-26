@@ -21,6 +21,8 @@
 typedef HMODULE tls_module_t;
 typedef FARPROC tls_symbol_t;
 typedef SOCKET tls_socket_t;
+#define TLS_PATH_SEPARATOR "\\"
+#define TLS_INET_PTON InetPtonA
 #else
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -30,6 +32,8 @@ typedef SOCKET tls_socket_t;
 typedef void* tls_module_t;
 typedef void* tls_symbol_t;
 typedef int tls_socket_t;
+#define TLS_PATH_SEPARATOR "/"
+#define TLS_INET_PTON inet_pton
 #endif
 
 /* Explicit OpenSSL 3 ABI. Keep the opaque declarations and macro values here
@@ -230,11 +234,11 @@ static long tls_bio_ctrl(BIO* bio, int command, long arg, void* ptr) {
 
 static bool tls_load_pair(const char* directory, const char* crypto_name, const char* ssl_name) {
     char path[1024];
-    int length = snprintf(path, sizeof(path), "%s/%s", directory, crypto_name);
+    int length = snprintf(path, sizeof(path), "%s" TLS_PATH_SEPARATOR "%s", directory, crypto_name);
     if (length < 0 || (size_t)length >= sizeof(path)) return false;
     tls_module_t crypto = tls_open(path);
     if (!crypto) return false;
-    length = snprintf(path, sizeof(path), "%s/%s", directory, ssl_name);
+    length = snprintf(path, sizeof(path), "%s" TLS_PATH_SEPARATOR "%s", directory, ssl_name);
     tls_module_t ssl = length > 0 && (size_t)length < sizeof(path) ? tls_open(path) : NULL;
     if (!ssl) goto fail;
 
@@ -279,8 +283,8 @@ static void tls_initialize(void) {
 #endif
     char app[MAX_PATH];
     char system[MAX_PATH];
-    const char* dirs[] = { NULL, NULL, "C:/Program Files/OpenSSL-Win64/bin",
-                           "C:/Program Files/OpenSSL-Win32/bin" };
+    const char* dirs[] = { NULL, NULL, "C:\\Program Files\\OpenSSL-Win64\\bin",
+                           "C:\\Program Files\\OpenSSL-Win32\\bin" };
     DWORD length = GetModuleFileNameA(NULL, app, sizeof(app));
     if (length && length < sizeof(app)) {
         char* end = strrchr(app, '\\');
@@ -400,7 +404,7 @@ static bool tls_trust(SSL_CTX* ctx, const char* ca_file) {
 static bool tls_peer(SSL* ssl, const char* hostname) {
     unsigned char address[16];
     X509_VERIFY_PARAM* param = tls.SSL_get0_param(ssl);
-    if (inet_pton(AF_INET, hostname, address) == 1 || inet_pton(AF_INET6, hostname, address) == 1) {
+    if (TLS_INET_PTON(AF_INET, hostname, address) == 1 || TLS_INET_PTON(AF_INET6, hostname, address) == 1) {
         return tls.X509_VERIFY_PARAM_set1_ip_asc(param, hostname) == 1;
     }
     tls.X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
