@@ -720,6 +720,8 @@ verify_stage1_v02() {
     verify_stage1_v02_case run wg_pos_multi_tuples.keel
     verify_stage1_v02_case check wg_neg_tuple_bounds.keel E0201
     verify_stage1_v02_case check wg_neg_tuple_arity.keel E0202
+    verify_stage1_v02_case run wg_pos_annotation_option_field.keel
+    verify_stage1_v02_case check wg_neg_annotation_option_type.keel E0803
 
     ((total += 1))
     if verify_wa55_bmeta_closure; then

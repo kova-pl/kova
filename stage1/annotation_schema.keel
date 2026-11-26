@@ -17,6 +17,18 @@ fn queue_schema_application(st: CompilerState, record: i64, schema: i64) {
     let _item: i64 = ivec_push(st.schema_applications, item)
 }
 
+// `Option[T]` annotation fields accept a bare `T` value as `Some(value)` and a
+// bare `None` as the empty option, so schema authors can write
+// `@orm(col: "user_id")` without spelling `Some(...)` at every site.
+fn schema_option_value(st: CompilerState, vm: ComptimeVM, pos: i64, ty: i64, value: ComptimeValue) -> ComptimeValue {
+    if value.result != 0 { return comptime_coerce(vm, pos, ty, value) }
+    let payload_ty: i64 = type_component(st, ty, 0)
+    let payload: ComptimeValue = comptime_coerce(vm, pos, payload_ty, value)
+    if read_state_cell(vm.failed) != 0 { return comptime_void() }
+    return ComptimeValue { ty: ty, bits: payload.bits, text: payload.text, result: 1,
+        node: payload.node, payload: payload_ty }
+}
+
 fn schema_value(st: CompilerState, ty: i64, first: i64, end: i64) -> bool {
     if first < 0 || first >= end { return false }
     if aggregate_kind(st, ty) == 18 {
@@ -31,6 +43,10 @@ fn schema_value(st: CompilerState, ty: i64, first: i64, end: i64) -> bool {
     let consumed: bool = cur_pos(st) == end
     set_pos(st, saved)
     let mut compatible: bool = value.result == 0 && ty == value.ty
+    if read_state_cell(vm.failed) == 0 && aggregate_kind(st, ty) == 4 {
+        let option: ComptimeValue = schema_option_value(st, vm, first, ty, value)
+        compatible = read_state_cell(vm.failed) == 0 && option.ty == ty
+    }
     if read_state_cell(vm.failed) == 0 && value.result == 0 {
         if is_numeric_type(ty) && is_numeric_type(value.ty) {
             if is_float_type(ty) {

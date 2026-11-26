@@ -993,13 +993,27 @@ fn comptime_descriptor_has_attr(vm: ComptimeVM, pos: i64, value: ComptimeValue, 
     return comptime_not_allowed(vm, pos, "query an attribute of this value")
 }
 
+// Annotation schemas may declare `Option[T]` fields. A bare `T` argument means
+// `Some(T)`; `None` and `Some(...)` keep their tagged coercion.
+fn comptime_attribute_coerce(vm: ComptimeVM, pos: i64, ty: i64, value: ComptimeValue) -> ComptimeValue {
+    let st: CompilerState = vm.st
+    if aggregate_kind(st, ty) != 4 || value.result != 0 || value.ty == ty {
+        return comptime_coerce(vm, pos, ty, value)
+    }
+    let payload_ty: i64 = type_component(st, ty, 0)
+    let payload: ComptimeValue = comptime_coerce(vm, pos, payload_ty, value)
+    if read_state_cell(vm.failed) != 0 { return comptime_void() }
+    return ComptimeValue { ty: ty, bits: payload.bits, text: payload.text, result: 1,
+        node: payload.node, payload: payload_ty }
+}
+
 fn comptime_attribute_field(vm: ComptimeVM, pos: i64, ty: i64, start: i64, depth: i64) -> ComptimeValue {
     let st: CompilerState = vm.st
     if start < 0 { return comptime_void() }
     let saved: i64 = cur_pos(st)
     set_pos(st, start)
     let value: ComptimeValue = comptime_expression(vm, comptime_frame(), 1, true, depth + 1)
-    let coerced: ComptimeValue = comptime_coerce(vm, pos, ty, value)
+    let coerced: ComptimeValue = comptime_attribute_coerce(vm, pos, ty, value)
     set_pos(st, saved)
     return coerced
 }
@@ -2093,8 +2107,11 @@ fn comptime_kir_value(st: CompilerState, pos: i64, expected: i64, value: Comptim
             }
             let mut payload: String = "(void)"
             if value.result != 3 {
-                payload = comptime_kir_value(st, pos, payload_ty,
-                    comptime_node_value(st, value), depth + 1)
+                let mut inner: ComptimeValue = comptime_node_value(st, value)
+                if value.node < 0 && payload_ty >= 0 && inner.ty != payload_ty {
+                    inner = comptime_plain(payload_ty, value.bits, value.text, -1)
+                }
+                payload = comptime_kir_value(st, pos, payload_ty, inner, depth + 1)
             }
             return "(wrap " ++ tag ++ " " ++ ty_to_kir(st, wrapper) ++ " " ++ payload ++ ")"
         }
@@ -2401,7 +2418,7 @@ fn meta_eval_attribute_expr(st: CompilerState, pos: i64, ty: i64, start: i64) ->
     let vm: ComptimeVM = comptime_vm(st)
     set_pos(st, start)
     let value: ComptimeValue = comptime_expression(vm, comptime_frame(), 1, true, 0)
-    let coerced: ComptimeValue = comptime_coerce(vm, pos, ty, value)
+    let coerced: ComptimeValue = comptime_attribute_coerce(vm, pos, ty, value)
     let text: String = comptime_kir_value(st, pos, ty, coerced, 0)
     set_pos(st, saved)
     return text
