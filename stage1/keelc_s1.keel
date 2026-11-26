@@ -20,6 +20,7 @@ import generators
 import const_generics
 import dyn_traits
 import sema_json
+import syntax
 
 fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, second: i64) {
     let param_types: i64 = ivec_new()
@@ -170,6 +171,8 @@ struct CliOptions {
     emit_llvm: bool,
     emit_sema_json: bool,
     json_diagnostics: bool,
+    syntax_only: bool,
+    dump_ast: bool,
     dump_ir: bool,
     self_link: bool,
     system_libs: bool,
@@ -180,7 +183,7 @@ struct CliOptions {
 
 fn print_usage() {
     println("Usage: keelc <command> [options]")
-    println("  check [file|project] [--format=json] [--emit-sema-json] [--emit-bmeta] [--emit-llvm] [--emit-mgr-graph=<mermaid|dot|json>]")
+    println("  check [file|project] [--syntax-only] [--format=json] [--emit-sema-json] [--emit-bmeta] [--emit-llvm] [--emit-mgr-graph=<mermaid|dot|json>]")
     println("  build [file|project] [-o <out>] [--emit-kir=<path>] [--keep-obj=<path>] [--self-link]")
     println("  run   [file|project] [-- <args...>]")
     println("  test  [file|project]")
@@ -224,7 +227,7 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
         input: "", output: "", kir_path: "", object_path: "", header_path: "",
         graph: "", target: "", definitions: buf_new(), libraries: buf_new(),
         opt_level: -1, args_start: argc, emit_bmeta: false, emit_llvm: false,
-        emit_sema_json: false, json_diagnostics: false,
+        emit_sema_json: false, json_diagnostics: false, syntax_only: false, dump_ast: false,
         dump_ir: false, self_link: false, system_libs: false, eject: false,
         help: false, valid: true,
     }
@@ -274,6 +277,10 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
             opts.emit_sema_json = true
         } else if str_eq(arg, "--format=json") || str_eq(arg, "--json") {
             opts.json_diagnostics = true
+        } else if str_eq(arg, "--syntax-only") {
+            opts.syntax_only = true
+        } else if str_eq(arg, "--dump-ast") {
+            opts.dump_ast = true
         } else if str_eq(arg, "--dump-ir") {
             opts.dump_ir = true
         } else if str_eq(arg, "--emit-mgr-graph") {
@@ -313,15 +320,24 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions)
     let st: CompilerState = st_new(testing)
     let starts: i64 = ivec_new()
     if opts.json_diagnostics || opts.emit_sema_json { write_state_cell(st.structured_output, 1) }
+    if opts.dump_ast { write_state_cell(st.syntax_dump, 1) }
     let mut kir: String = ""
-    if load_program(st, in_path, starts, project) { kir = compile_program_to_kir(st, starts) }
+    if load_program(st, in_path, starts, project) {
+        if opts.syntax_only || opts.dump_ast {
+            parse_program_syntax(st, starts, opts.dump_ast)
+        }
+        if error_count(st) == 0 {
+            if opts.syntax_only { kir = "syntax checked" }
+            else { kir = compile_program_to_kir(st, starts) }
+        }
+    }
     if opts.emit_sema_json {
         println(semantic_snapshot(st))
     } else if opts.json_diagnostics {
         println(diagnostic_json(st, in_path))
     }
     if error_count(st) != 0 { return "" }
-    if opts.emit_bmeta { println(canonical_bmeta(st)) }
+    if opts.emit_bmeta && !opts.syntax_only { println(canonical_bmeta(st)) }
     return kir
 }
 
@@ -329,6 +345,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
     let testing: bool = str_eq(command, "test")
     let kir: String = compile_input(input, project, testing, opts)
     if str_eq(kir, "") { return 1 }
+    if opts.syntax_only { return 0 }
 
     if !str_eq(opts.kir_path, "") && unsafe { keel_write_file(opts.kir_path, kir) } != 0 {
         cli_error("failed to write KIR file " ++ opts.kir_path)

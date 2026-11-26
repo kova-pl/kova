@@ -1,0 +1,626 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+import loader
+import parser
+import annotations
+import bmeta
+
+// Syntax checking shares the compiler's token stream and precedence table.
+// These productions keep consuming independently of unresolved types and
+// values, including bodies that the signature pass would otherwise skip.
+
+fn syntax_token(st: CompilerState, kind: i64, expected: String) -> String {
+    let text: String = peek_text(st)
+    if !expect_kind(st, kind, expected) { return "" }
+    return text
+}
+
+fn syntax_annotations(st: CompilerState) {
+    while consume_kind(st, 64) {
+        let annotation: i64 = read_annotation(st)
+        if annotation == 0 { return }
+    }
+}
+
+fn syntax_end(st: CompilerState, close: i64) -> bool {
+    return peek_kind(st) == close || peek_kind(st) == 0 || error_count(st) != 0
+}
+
+fn syntax_primary_type(st: CompilerState) {
+    if consume_kind(st, 91) {
+        if peek_kind(st) != 93 {
+            let _length: String = syntax_expr(st, 1, false)
+        }
+        let _end: bool = expect_kind(st, 93, "`]` after array or slice prefix")
+        let _mut: bool = consume_kw(st, "mut")
+        syntax_primary_type(st)
+        return
+    }
+    if consume_kind(st, 40) {
+        syntax_type(st)
+        let _end: bool = expect_kind(st, 41, "`)` after type")
+        return
+    }
+    if consume_kind(st, 42) || consume_kw(st, "ref") || consume_kw(st, "yield") {
+        let _mut: bool = consume_kw(st, "mut")
+        syntax_primary_type(st)
+        return
+    }
+    syntax_annotations(st)
+    if consume_kw(st, "fn") {
+        let _open: bool = expect_kind(st, 40, "`(` before function-type parameters")
+        while !syntax_end(st, 41) {
+            syntax_type(st)
+            if !consume_kind(st, 44) { break }
+        }
+        let close: i64 = cur_pos(st)
+        let _end: bool = expect_kind(st, 41, "`)` after function-type parameters")
+        syntax_return_type(st, close, true)
+        return
+    }
+    let _dyn: bool = consume_kw(st, "dyn")
+    let _name: String = syntax_token(st, 1, "a type")
+    while consume_kind(st, 46) {
+        let _part: String = syntax_token(st, 1, "a qualified type name")
+    }
+    if consume_kind(st, 91) {
+        while !syntax_end(st, 93) {
+            let kind: i64 = peek_kind(st)
+            if kind == 2 || kind == 3 || kind == 4 || kind == 5 || kind == 45 {
+                let _value: String = syntax_expr(st, 1, false)
+            } else {
+                syntax_type(st)
+                if consume_kind(st, 61) { syntax_type(st) }
+            }
+            if !consume_kind(st, 44) { break }
+        }
+        let _end: bool = expect_kind(st, 93, "`]` after type arguments")
+    }
+}
+
+fn syntax_type(st: CompilerState) {
+    syntax_primary_type(st)
+    while consume_kind(st, 124) { syntax_primary_type(st) }
+    if consume_kind(st, 33) {
+        syntax_primary_type(st)
+        while consume_kind(st, 124) { syntax_primary_type(st) }
+    }
+}
+
+fn syntax_return_type(st: CompilerState, close: i64, external: bool) {
+    if consume_kind(st, 10) {
+        syntax_type(st)
+    } else if starts_arrowless_return(st, close, external) {
+        report_error_at(st, cur_pos(st), "E0701", "insert `->` before the explicit return type")
+        syntax_type(st)
+    }
+}
+
+fn syntax_type_parameters(st: CompilerState) {
+    if !consume_kind(st, 91) { return }
+    while true {
+        let constant: bool = consume_kw(st, "const")
+        let _name: String = syntax_token(st, 1, "a type parameter")
+        if constant || peek_kind(st) == 58 {
+            let _colon: bool = expect_kind(st, 58, "`:` before the parameter bound")
+            syntax_type(st)
+            while consume_kind(st, 43) { syntax_type(st) }
+        }
+        if !consume_kind(st, 44) || syntax_end(st, 93) { break }
+    }
+    let _end: bool = expect_kind(st, 93, "`]` after type parameters")
+}
+
+fn syntax_after_brackets(st: CompilerState) -> i64 {
+    let mut depth: i64 = 1
+    let mut offset: i64 = 1
+    while depth > 0 && peek_kind_at(st, offset) != 0 {
+        let kind: i64 = peek_kind_at(st, offset)
+        if kind == 91 { depth += 1 }
+        if kind == 93 { depth -= 1 }
+        offset += 1
+    }
+    return peek_kind_at(st, offset)
+}
+
+fn syntax_subscript(st: CompilerState) -> String {
+    let items: i64 = buf_new()
+    while !syntax_end(st, 93) {
+        let start: i64 = cur_pos(st)
+        if at_kw(st, "ref") || at_kw(st, "dyn") || at_kw(st, "fn") ||
+            (peek_kind(st) == 91 && syntax_after_brackets(st) == 1) {
+            syntax_type(st)
+            buf_push_str(items, " (type " ++ bmeta_type_tokens(st, start, cur_pos(st)) ++ ")")
+        } else {
+            buf_push_str(items, " " ++ syntax_expr(st, 1, false))
+        }
+        if !consume_kind(st, 44) { break }
+    }
+    let _end: bool = expect_kind(st, 93, "`]` after subscript or type arguments")
+    return buf_as_str(items)
+}
+
+fn syntax_items(st: CompilerState, close: i64, named: bool) -> String {
+    let values: i64 = buf_new()
+    while !syntax_end(st, close) {
+        if named && peek_kind(st) == 1 && peek_kind_at(st, 1) == 58 {
+            let label: String = peek_text(st)
+            advance(st)
+            advance(st)
+            buf_push_str(values, " (" ++ label ++ " " ++ syntax_expr(st, 1, false) ++ ")")
+        } else {
+            buf_push_str(values, " " ++ syntax_expr(st, 1, false))
+        }
+        if !consume_kind(st, 44) { break }
+    }
+    let _close: bool = expect_kind(st, close, "a closing delimiter after expressions")
+    return buf_as_str(values)
+}
+
+fn syntax_initializer(st: CompilerState, target: String) -> String {
+    let items: i64 = buf_new()
+    while !syntax_end(st, 125) {
+        if consume_kind(st, 20) {
+            buf_push_str(items, " (spread " ++ syntax_expr(st, 1, false) ++ ")")
+        } else {
+            let field: String = syntax_token(st, 1, "a field name")
+            let _colon: bool = expect_kind(st, 58, "`:` before the field value")
+            buf_push_str(items, " (" ++ field ++ " " ++ syntax_expr(st, 1, false) ++ ")")
+        }
+        if !consume_kind(st, 44) && token_line(st, cur_pos(st)) == token_line(st, cur_pos(st) - 1) { break }
+    }
+    let _end: bool = expect_kind(st, 125, "`}` after initializer")
+    return "(struct_lit " ++ target ++ buf_as_str(items) ++ ")"
+}
+
+fn syntax_pattern(st: CompilerState) {
+    syntax_pattern_atom(st)
+    while consume_kind(st, 124) { syntax_pattern_atom(st) }
+}
+
+fn syntax_pattern_list(st: CompilerState, close: i64) {
+    while !syntax_end(st, close) {
+        if consume_kind(st, 20) {
+            let _name: bool = consume_kind(st, 1)
+        } else if peek_kind(st) == 1 && peek_kind_at(st, 1) == 58 {
+            advance(st)
+            advance(st)
+            syntax_pattern(st)
+        } else {
+            syntax_pattern(st)
+        }
+        if !consume_kind(st, 44) { break }
+    }
+    let _end: bool = expect_kind(st, close, "a closing delimiter after patterns")
+}
+
+fn syntax_pattern_atom(st: CompilerState) {
+    if consume_kind(st, 40) {
+        syntax_pattern(st)
+        let _end: bool = expect_kind(st, 41, "`)` after pattern")
+        return
+    }
+    if consume_kind(st, 91) {
+        syntax_pattern_list(st, 93)
+        return
+    }
+    if consume_kind(st, 45) {
+        let _number: String = syntax_token(st, 2, "an integer pattern")
+        return
+    }
+    if consume_kind(st, 2) || consume_kind(st, 5) || consume_kind(st, 3) { return }
+    let _mut: bool = consume_kw(st, "mut") || consume_kw(st, "move")
+    if !at_kw(st, "true") && !at_kw(st, "false") && peek_kind(st) == 46 {
+        advance(st)
+    }
+    let _name: String = syntax_token(st, 1, "a pattern")
+    if consume_kind(st, 91) {
+        while !syntax_end(st, 93) {
+            syntax_type(st)
+            if !consume_kind(st, 44) { break }
+        }
+        let _end: bool = expect_kind(st, 93, "`]` after pattern type arguments")
+    }
+    while consume_kind(st, 46) {
+        let _part: String = syntax_token(st, 1, "a qualified pattern")
+    }
+    if consume_kind(st, 40) { syntax_pattern_list(st, 41) }
+    else if consume_kind(st, 123) { syntax_pattern_list(st, 125) }
+}
+
+fn syntax_branch(st: CompilerState, selecting: bool) -> String {
+    let out: i64 = buf_new()
+    if !selecting { buf_push_str(out, " " ++ syntax_expr(st, 1, true)) }
+    let _open: bool = expect_kind(st, 123, "`{` before arms")
+    skip_semis(st)
+    while !syntax_end(st, 125) {
+        if selecting {
+            let operation: String = syntax_token(st, 1, "a select operation")
+            if !str_eq(operation, "canceled") {
+                let _open: bool = expect_kind(st, 40, "`(` before select operands")
+                let _args: String = syntax_items(st, 41, false)
+            }
+        } else {
+            syntax_pattern(st)
+            if consume_kw(st, "if") {
+                let _guard: String = syntax_expr(st, 1, true)
+            }
+        }
+        let _arrow: bool = expect_kind(st, 21, "`=>` before the arm body")
+        if selecting && consume_kind(st, 124) {
+            let _binding: String = syntax_token(st, 1, "a receive binding")
+            let _close: bool = expect_kind(st, 124, "`|` after the receive binding")
+        }
+        buf_push_str(out, " (arm " ++ syntax_expr(st, 1, false) ++ ")")
+        let comma: bool = consume_kind(st, 44)
+        skip_semis(st)
+        if !comma && token_line(st, cur_pos(st)) == token_line(st, cur_pos(st) - 1) { break }
+    }
+    let _end: bool = expect_kind(st, 125, "`}` after arms")
+    if selecting { return "(select" ++ buf_as_str(out) ++ ")" }
+    return "(match" ++ buf_as_str(out) ++ ")"
+}
+
+fn syntax_if(st: CompilerState) -> String {
+    if consume_kw(st, "let") {
+        // A binding pattern and the equals sign precede the condition.
+        syntax_pattern(st)
+        let _equals: bool = expect_kind(st, 61, "`=` after if-let binding")
+    }
+    let condition: String = syntax_expr(st, 1, true)
+    let body: String = syntax_block(st)
+    let mut otherwise: String = ""
+    if consume_kw(st, "else") {
+        if consume_kw(st, "if") { otherwise = " " ++ syntax_if(st) }
+        else { otherwise = " " ++ syntax_block(st) }
+    }
+    return "(if " ++ condition ++ " " ++ body ++ otherwise ++ ")"
+}
+
+fn syntax_template(st: CompilerState) -> String {
+    let parts: i64 = buf_new()
+    while !syntax_end(st, 28) {
+        if peek_kind(st) == 25 {
+            let text: String = peek_text(st)
+            advance(st)
+            buf_push_str(parts, " " ++ bmeta_quote(text))
+        } else {
+            let _open: bool = expect_kind(st, 26, "an interpolation hole")
+            buf_push_str(parts, " " ++ syntax_expr(st, 1, false))
+            let _end: bool = expect_kind(st, 27, "`}` after interpolation")
+        }
+    }
+    let _close: bool = expect_kind(st, 28, "the end of the template")
+    return "(template" ++ buf_as_str(parts) ++ ")"
+}
+
+fn syntax_closure(st: CompilerState) -> String {
+    if !consume_kind(st, 16) {
+        advance(st)
+        while !syntax_end(st, 124) {
+            let _mut: bool = consume_kw(st, "mut")
+            let _param: String = syntax_token(st, 1, "a closure parameter")
+            // A parameter's outer pipe also closes the closure signature.
+            if consume_kind(st, 58) { syntax_primary_type(st) }
+            if !consume_kind(st, 44) { break }
+        }
+        let _end: bool = expect_kind(st, 124, "`|` after closure parameters")
+    }
+    if consume_kind(st, 10) { syntax_type(st) }
+    return "(closure " ++ syntax_expr(st, 1, false) ++ ")"
+}
+
+fn syntax_atom(st: CompilerState, before_block: bool) -> String {
+    let kind: i64 = peek_kind(st)
+    let text: String = peek_text(st)
+    if kind == 123 { return syntax_block(st) }
+    if kind == 124 || kind == 16 { return syntax_closure(st) }
+    if consume_kind(st, 40) {
+        let expr: String = syntax_expr(st, 1, false)
+        let _end: bool = expect_kind(st, 41, "`)` after expression")
+        return expr
+    }
+    if consume_kind(st, 91) { return "(array" ++ syntax_items(st, 93, false) ++ ")" }
+    if consume_kind(st, 24) { return syntax_template(st) }
+    if consume_kind(st, 2) { return "(int " ++ text ++ ")" }
+    if consume_kind(st, 3) { return "(str \"" ++ text ++ "\")" }
+    if consume_kind(st, 4) { return "(float " ++ text ++ ")" }
+    if consume_kind(st, 5) { return "(char " ++ text ++ ")" }
+    if consume_kw(st, "true") || consume_kw(st, "false") { return "(bool " ++ text ++ ")" }
+    if consume_kw(st, "void") { return "(void)" }
+    if consume_kw(st, "if") { return syntax_if(st) }
+    if consume_kw(st, "match") { return syntax_branch(st, false) }
+    if consume_kw(st, "select") { return syntax_branch(st, true) }
+    if consume_kw(st, "unsafe") { return "(unsafe " ++ syntax_block(st) ++ ")" }
+    if consume_kw(st, "comptime") { return "(comptime " ++ syntax_prefix(st, before_block) ++ ")" }
+    if consume_kw(st, "with") {
+        let _open: bool = expect_kind(st, 40, "`(` before with bindings")
+        let bindings: String = syntax_items(st, 41, true)
+        return "(with" ++ bindings ++ " " ++ syntax_block(st) ++ ")"
+    }
+    if consume_kind(st, 46) {
+        return "(variant ." ++ syntax_token(st, 1, "an inferred variant name") ++ ")"
+    }
+    if consume_kind(st, 1) {
+        // In a condition, an unlabelled brace begins the control-flow body.
+        if peek_kind(st) == 123 && (!before_block || peek_kind_at(st, 1) == 20 || peek_kind_at(st, 2) == 58) {
+            advance(st)
+            return syntax_initializer(st, text)
+        }
+        return "(ident " ++ text ++ ")"
+    }
+    report_error_at(st, cur_pos(st), "E0101", "expected an expression")
+    return "(error_expr)"
+}
+
+fn syntax_prefix(st: CompilerState, before_block: bool) -> String {
+    let op: String = peek_text(st)
+    let kind: i64 = peek_kind(st)
+    if branch_hint_start(st) {
+        advance(st)
+        let hint: String = syntax_token(st, 1, "a branch hint")
+        let _open: bool = expect_kind(st, 40, "`(` before branch hint")
+        return "(" ++ hint ++ syntax_items(st, 41, false) ++ ")"
+    }
+    if consume_kw(st, "new") {
+        let mut placement: String = ""
+        if consume_kind(st, 40) { placement = syntax_items(st, 41, false) }
+        return "(new" ++ placement ++ " " ++ syntax_prefix(st, before_block) ++ ")"
+    }
+    if kind == 33 || kind == 45 || kind == 126 || kind == 42 || kind == 38 || at_kw(st, "move") || at_kw(st, "try") {
+        advance(st)
+        return "(unary " ++ op ++ " " ++ syntax_prefix(st, before_block) ++ ")"
+    }
+    let mut value: String = syntax_atom(st, before_block)
+    while error_count(st) == 0 {
+        if consume_kind(st, 40) {
+            value = "(call " ++ value ++ syntax_items(st, 41, true) ++ ")"
+        } else if consume_kind(st, 91) {
+            value = "(index " ++ value ++ syntax_subscript(st) ++ ")"
+        } else if consume_kind(st, 46) {
+            let field: String = syntax_token(st, 1, "a field name after `.`")
+            value = "(field ." ++ field ++ " " ++ value ++ ")"
+        } else if consume_kw(st, "as") {
+            let start: i64 = cur_pos(st)
+            syntax_primary_type(st)
+            value = "(as " ++ bmeta_type_tokens(st, start, cur_pos(st)) ++ " " ++ value ++ ")"
+        } else if peek_kind(st) == 123 && (peek_kind_at(st, 1) == 20 || peek_kind_at(st, 2) == 58 ||
+            (peek_kind_at(st, 1) == 125 && !before_block)) {
+            advance(st)
+            value = syntax_initializer(st, value)
+        } else {
+            break
+        }
+    }
+    return value
+}
+
+fn syntax_expr(st: CompilerState, minimum: i64, before_block: bool) -> String {
+    let mut left: String = syntax_prefix(st, before_block)
+    while error_count(st) == 0 {
+        let kind: i64 = peek_kind(st)
+        let precedence: i64 = binary_precedence(kind)
+        let pos: i64 = cur_pos(st)
+        if precedence < minimum || (kind != 22 && kind != 23 && token_line(st, pos) != token_line(st, pos - 1)) { break }
+        let op: String = peek_text(st)
+        advance(st)
+        let mut binding: String = ""
+        if kind == 23 && consume_kind(st, 124) {
+            binding = " |" ++ syntax_token(st, 1, "an error binding") ++ "|"
+            let _close: bool = expect_kind(st, 124, "`|` after the error binding")
+        }
+        let right: String = syntax_expr(st, precedence + 1, before_block)
+        left = "(bin " ++ op ++ binding ++ " " ++ left ++ " " ++ right ++ ")"
+    }
+    return left
+}
+
+fn syntax_binding(st: CompilerState, head: String) -> String {
+    let start: i64 = cur_pos(st)
+    syntax_pattern(st)
+    let binding: String = bmeta_type_tokens(st, start, cur_pos(st))
+    let mut ty: String = ""
+    if consume_kind(st, 58) {
+        let first: i64 = cur_pos(st)
+        syntax_type(st)
+        ty = " : " ++ bmeta_type_tokens(st, first, cur_pos(st))
+    }
+    let _equals: bool = expect_kind(st, 61, "`=` before initializer")
+    return "(" ++ head ++ " " ++ binding ++ ty ++ " " ++ syntax_expr(st, 1, false) ++ ")"
+}
+
+fn syntax_stmt(st: CompilerState) -> String {
+    if !branch_hint_start(st) { syntax_annotations(st) }
+    let keyword: String = peek_text(st)
+    let start: i64 = cur_pos(st)
+    if consume_kw(st, "let") { return syntax_binding(st, "let") }
+    if consume_kw(st, "break") || consume_kw(st, "continue") { return "(" ++ keyword ++ ")" }
+    if consume_kw(st, "return") || consume_kw(st, "yield") {
+        if peek_kind(st) == 125 || peek_kind(st) == 59 || peek_kind(st) == 0 || token_line(st, cur_pos(st)) != token_line(st, start) {
+            return "(" ++ keyword ++ ")"
+        }
+        return "(" ++ keyword ++ " " ++ syntax_expr(st, 1, false) ++ ")"
+    }
+    if consume_kw(st, "defer") { return "(defer " ++ syntax_expr(st, 1, false) ++ ")" }
+    if consume_kw(st, "while") {
+        return "(while " ++ syntax_expr(st, 1, true) ++ " " ++ syntax_block(st) ++ ")"
+    }
+    if consume_kw(st, "for") {
+        let binding: String = syntax_token(st, 1, "a range binding")
+        if !consume_kw(st, "in") { report_error_at(st, cur_pos(st), "E0101", "expected `in` after the range binding") }
+        let first: String = syntax_expr(st, 1, true)
+        let mut range: String = ""
+        if consume_kind(st, 20) {
+            let _inclusive: bool = consume_kind(st, 61)
+            range = " " ++ syntax_expr(st, 1, true)
+        }
+        return "(for " ++ binding ++ " " ++ first ++ range ++ " " ++ syntax_block(st) ++ ")"
+    }
+    let value: String = syntax_expr(st, 1, false)
+    if peek_kind(st) == 61 || assignment_operator(peek_kind(st)) != 0 {
+        let operation: String = peek_text(st)
+        advance(st)
+        return "(assign " ++ operation ++ " " ++ value ++ " " ++ syntax_expr(st, 1, false) ++ ")"
+    }
+    return value
+}
+
+fn syntax_block(st: CompilerState) -> String {
+    let _open: bool = expect_kind(st, 123, "`{` before block")
+    let body: i64 = buf_new()
+    skip_semis(st)
+    while !syntax_end(st, 125) {
+        buf_push_str(body, " " ++ syntax_stmt(st))
+        skip_semis(st)
+    }
+    let _close: bool = expect_kind(st, 125, "`}` after block")
+    return "(block" ++ buf_as_str(body) ++ ")"
+}
+
+fn syntax_function(st: CompilerState, external: bool) -> String {
+    let name: String = syntax_token(st, 1, "a function name")
+    syntax_type_parameters(st)
+    let _open: bool = expect_kind(st, 40, "`(` before parameters")
+    while !syntax_end(st, 41) {
+        let _move: bool = consume_kw(st, "move")
+        let _mut: i64 = parse_mutability(st)
+        let param: String = syntax_token(st, 1, "a parameter name")
+        if consume_kind(st, 58) { syntax_type(st) }
+        else if !str_eq(param, "self") {
+            report_error_at(st, cur_pos(st), "E0101", "expected `:` after the parameter name")
+        }
+        if !consume_kind(st, 44) { break }
+    }
+    let close: i64 = cur_pos(st)
+    let _close: bool = expect_kind(st, 41, "`)` after parameters")
+    syntax_return_type(st, close, external)
+    let mut ret: String = "void"
+    if cur_pos(st) > close + 2 { ret = bmeta_type_tokens(st, close + 2, cur_pos(st)) }
+    let mut body: String = ""
+    if !external { body = " " ++ syntax_block(st) }
+    return "(fn " ++ name ++ " -> " ++ ret ++ body ++ ")"
+}
+
+fn syntax_fields(st: CompilerState, variants: bool) -> i64 {
+    let mut count: i64 = 0
+    let _open: bool = expect_kind(st, 123, "`{` before members")
+    skip_semis(st)
+    while !syntax_end(st, 125) {
+        syntax_annotations(st)
+        let _pub: bool = consume_kw(st, "pub")
+        let _name: String = syntax_token(st, 1, "a member name")
+        count += 1
+        if !variants {
+            let _colon: bool = expect_kind(st, 58, "`:` before the field type")
+            syntax_type(st)
+            if consume_kind(st, 61) {
+                let _default: String = syntax_expr(st, 1, false)
+            }
+        } else if consume_kind(st, 40) {
+            while !syntax_end(st, 41) {
+                syntax_type(st)
+                if !consume_kind(st, 44) { break }
+            }
+            let _close: bool = expect_kind(st, 41, "`)` after variant payload")
+        } else if peek_kind(st) == 123 {
+            let _fields: i64 = syntax_fields(st, false)
+        }
+        let comma: bool = consume_kind(st, 44)
+        skip_semis(st)
+        if !comma && token_line(st, cur_pos(st)) == token_line(st, cur_pos(st) - 1) { break }
+    }
+    let _end: bool = expect_kind(st, 125, "`}` after members")
+    return count
+}
+
+fn syntax_decl(st: CompilerState, trait_member: bool, in_impl: bool) -> String {
+    syntax_annotations(st)
+    let _pub: bool = consume_kw(st, "pub")
+    let kind: String = peek_text(st)
+    if consume_kw(st, "const") || consume_kw(st, "let") { return syntax_binding(st, kind) }
+    if consume_kw(st, "type") {
+        let name: String = syntax_token(st, 1, "a type name")
+        syntax_type_parameters(st)
+        let start: i64 = cur_pos(st)
+        if trait_member {
+            if consume_kind(st, 58) { syntax_type(st) }
+        } else {
+            let _equals: bool = expect_kind(st, 61, "`=` before the alias target")
+            syntax_type(st)
+        }
+        return "(type " ++ name ++ " " ++ bmeta_type_tokens(st, start, cur_pos(st)) ++ ")"
+    }
+    if !in_impl && (consume_kw(st, "struct") || consume_kw(st, "enum")) {
+        let name: String = syntax_token(st, 1, "an aggregate name")
+        syntax_type_parameters(st)
+        let en: bool = str_eq(kind, "enum")
+        let count: i64 = syntax_fields(st, en)
+        let mut label: String = " fields="
+        if en { label = " variants=" }
+        return "(" ++ kind ++ " " ++ name ++ label ++ i64_text(count) ++ ")"
+    }
+    if !in_impl && (consume_kw(st, "trait") || consume_kw(st, "impl")) {
+        let start: i64 = cur_pos(st)
+        let implementing: bool = str_eq(kind, "impl")
+        if implementing {
+            syntax_type_parameters(st)
+            syntax_type(st)
+            if consume_kw(st, "for") { syntax_type(st) }
+        } else {
+            let _name: String = syntax_token(st, 1, "a trait name")
+            if consume_kind(st, 58) {
+                syntax_type(st)
+                while consume_kind(st, 43) { syntax_type(st) }
+            }
+        }
+        let head: String = bmeta_type_tokens(st, start, cur_pos(st))
+        let _open: bool = expect_kind(st, 123, "`{` before members")
+        let mut methods: i64 = 0
+        skip_semis(st)
+        while !syntax_end(st, 125) {
+            let member: String = syntax_decl(st, !implementing, true)
+            if str_starts_with(member, "(fn ") { methods += 1 }
+            skip_semis(st)
+        }
+        let _end: bool = expect_kind(st, 125, "`}` after members")
+        return "(" ++ kind ++ " " ++ head ++ " methods=" ++ i64_text(methods) ++ ")"
+    }
+    if !in_impl && (consume_kw(st, "test") || consume_kw(st, "bench")) {
+        let label: String = syntax_token(st, 3, "a test name")
+        return "(" ++ kind ++ " " ++ bmeta_quote(label) ++ " " ++ syntax_block(st) ++ ")"
+    }
+    let external: bool = consume_kw(st, "extern")
+    if external {
+        let _abi: String = syntax_token(st, 3, "an extern ABI")
+    }
+    let _comptime: bool = consume_kw(st, "comptime")
+    let _gen: bool = consume_kw(st, "gen")
+    if !consume_kw(st, "fn") {
+        report_error_at(st, cur_pos(st), "E0101", "expected a declaration")
+        return "(error_decl)"
+    }
+    return syntax_function(st, external || trait_member)
+}
+
+fn parse_program_syntax(st: CompilerState, starts: i64, dump: bool) {
+    let out: i64 = buf_new()
+    let mut i: i64 = ivec_len(starts)
+    while i > 0 && error_count(st) == 0 {
+        i -= 1
+        let start: i64 = ivec_get(starts, i)
+        let file: String = svec_get(st.tok_files, start)
+        let record: i64 = snapshot_record(st, file)
+        let imports: i64 = svec_len(ivec_get(record, 1))
+        buf_push_str(out, "(file package=" ++ package_name(st, start) ++ " imports=" ++ i64_text(imports) ++ "\n")
+        set_pos(st, start)
+        skip_semis(st)
+        while !syntax_end(st, 0) {
+            buf_push_str(out, "  " ++ syntax_decl(st, false, false) ++ "\n")
+            skip_semis(st)
+        }
+        buf_push_str(out, ")\n")
+    }
+    if dump { print_str(buf_as_str(out)) }
+}
