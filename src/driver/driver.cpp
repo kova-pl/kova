@@ -14,6 +14,7 @@
 #include "keel/build/tidy.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/build/fetch.hpp"
+#include "keel/build/global_cache.hpp"
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
 #include "keel/build/step_dag.hpp"
@@ -284,6 +285,7 @@ void print_usage(std::ostream& out) {
         << "  keelc doc     [file|dir] [--html] [--json] [-o <output>]\n"
         << "  keelc lint    [file|dir|./...] [--fix] [--format=json]\n"
         << "  keelc tidy    [project_dir] [--check] [--format=json]\n"
+        << "  keelc cache   [info|gc|verify|clean] [--global-cache-dir <dir>] [--format=json]\n"
         << "  keelc inspect <file.keel>\n"
         << "  keelc run   [dir_or_file] [--emit-llvm] [--dump-ir] [optimization]\n"
         << "  keelc test  [dir_or_file] [--doc]\n"
@@ -592,6 +594,7 @@ int run_cli(int argc, char** argv) {
     const std::string_view sub = argv[1];
     if (sub == "fetch") return fetch_cli(argc, argv);
     if (sub == "tidy") return build::run_tidy_cli(argc, argv);
+    if (sub == "cache") return build::run_cache_cli(argc, argv);
     if (sub == "fmt") return run_fmt_cli(argc, argv);
     if (sub == "doc") return run_doc_cli(argc, argv);
     if (sub == "lint") {
@@ -1000,7 +1003,7 @@ extern "C" int64_t keel_host_dispatch_tool(int argc, char** argv) {
     if (argc < 2) return 2;
     const std::string_view command = argv[1];
     constexpr std::string_view tools[] = {
-        "init", "fetch", "bindgen", "fmt", "lint", "doc", "inspect", "lsp", "tidy", "check", "test",
+        "init", "fetch", "bindgen", "fmt", "lint", "doc", "inspect", "lsp", "tidy", "cache", "check", "test",
     };
     if (std::ranges::find(tools, command) == std::end(tools)) return 2;
     try {
