@@ -727,6 +727,9 @@ verify_stage1_v02() {
     verify_stage1_v02_case check wg_neg_no_alloc_violation.keel E0219
     verify_stage1_v02_case check wg_neg_no_alloc_typed_alloc.keel E0219
     verify_stage1_v02_case check wg_neg_no_suspend_violation.keel E0220
+    verify_stage1_v02_case run wg_pos_unique_handle.keel
+    verify_stage1_v02_case check wg_neg_unique_forget_close.keel E0709
+    verify_stage1_v02_case check wg_neg_unique_use_after_close.keel E0208
 
     ((total += 1))
     if verify_wa55_bmeta_closure; then

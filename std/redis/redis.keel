@@ -558,6 +558,10 @@ impl RedisPipeline {
     }
 }
 
+// Owns the decoded reply values for one flushed pipeline. Reading a reply
+// borrows the collection; transferring ownership to another function needs
+// `move`, and the last owner releases the values with `destroy`.
+@unique
 pub struct RedisReplies {
     items: Vec[RedisValue],
 }
@@ -571,6 +575,9 @@ impl RedisReplies {
 
 // Use one owner and one in-flight exchange. Transport and framing failures
 // close the connection. A complete server error leaves it synchronized.
+// Deliberately not `@unique`: the wire and push buffers live behind a shared
+// `ref RedisCell[RedisClientState]`, so the client is a borrowable handle by
+// design. `close()` stays the caller's obligation.
 pub struct RedisClient {
     reader: RedisReader,
     state: ref RedisCell[RedisClientState],
@@ -611,7 +618,18 @@ impl RedisClient {
             wire.close()
         }
         self.reader.clear()
-        if let Some(pending) = self.take_pushes() { pending.destroy() }
+        self.drain_pushes()
+    }
+
+    // Closing frees buffered pushes in place: moving a `@unique`
+    // `RedisReplies` out of an `if let` payload would be a borrow.
+    fn drain_pushes(self) -> void {
+        let mut state = self.state.value
+        if let Some(items) = state.pushes { destroy_values(items) }
+        state.pushes = None
+        state.push_bytes = 0
+        state.push_aggregates = 0
+        store[RedisClientState](self.state, state)
     }
 
     // Pushes encountered while reading replies are delivered separately,

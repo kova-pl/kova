@@ -44,6 +44,11 @@ pub enum NetErr {
     FrameTooLarge,
 }
 
+// Deliberately not `@unique`: `std.http` stores a listener inside its server
+// value and hands streams to keep-alive connections and the fd-based
+// `ConnPool`, all of which copy the handle. Linearising it would require
+// threading `move` through those shared owners. Callers still own the
+// `close`/`defer close()` obligation.
 pub struct TcpStream {
     pub fd: i64,
 }
@@ -97,6 +102,8 @@ impl TcpStream {
     }
 }
 
+// See `TcpStream`: shared by the HTTP server value, so ownership stays
+// copy-based instead of linear.
 pub struct TcpListener {
     pub fd: i64,
     pub port: i64,
@@ -147,6 +154,10 @@ pub fn tcp_connect_loopback(port: i64) -> Result[TcpStream, NetErr] {
     return Ok(TcpStream { fd: fd })
 }
 
+// Owns the underlying UDP socket. Transfer ownership with `move` and release
+// it with `close`, either directly or from a `defer`. A socket that is dropped
+// without closing, or used after it is closed, is a compile error.
+@unique
 pub struct UdpSocket {
     pub fd: i64,
     pub port: i64,
@@ -190,10 +201,11 @@ impl UdpSocket {
         return unsafe { keel_udp_recv_from(self.fd, max_bytes) }
     }
 
-    pub fn close(mut self) -> void {
+    pub fn close(move self) -> void { self.destroy() }
+
+    fn destroy(self) -> void {
         if self.fd >= 0 {
             unsafe { keel_udp_close(self.fd) }
-            self.fd = -1
         }
     }
 }
