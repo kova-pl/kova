@@ -22,16 +22,68 @@ function markup(content) {
     return content.kind === 'plaintext' ? markdown.appendText(content.value) : markdown.appendMarkdown(content.value);
 }
 
-function definition(location) {
-    if (location.targetUri) {
+function diagnostic(item) {
+    const result = new vscode.Diagnostic(range(item.range), item.message,
+        item.severity ? item.severity - 1 : vscode.DiagnosticSeverity.Error);
+    result.code = item.code;
+    result.source = item.source ?? 'keelc';
+    return result;
+}
+
+function location(item) {
+    if (item.targetUri) {
         return {
-            targetUri: vscode.Uri.parse(location.targetUri),
-            targetRange: range(location.targetRange),
-            targetSelectionRange: range(location.targetSelectionRange),
-            originSelectionRange: location.originSelectionRange && range(location.originSelectionRange)
+            targetUri: vscode.Uri.parse(item.targetUri),
+            targetRange: range(item.targetRange),
+            targetSelectionRange: range(item.targetSelectionRange),
+            originSelectionRange: item.originSelectionRange && range(item.originSelectionRange)
         };
     }
-    return new vscode.Location(vscode.Uri.parse(location.uri), range(location.range));
+    if (item.location) return new vscode.Location(vscode.Uri.parse(item.location.uri), range(item.location.range));
+    return new vscode.Location(vscode.Uri.parse(item.uri), range(item.range));
+}
+
+function symbolInformation(item) {
+    return new vscode.SymbolInformation(item.name, item.kind - 1, item.containerName ?? '',
+        location(item));
+}
+
+function workspaceEdit(edit) {
+    const result = new vscode.WorkspaceEdit();
+    for (const [uri, edits] of Object.entries(edit?.changes ?? {})) {
+        result.set(vscode.Uri.parse(uri),
+            edits.map((item) => vscode.TextEdit.replace(range(item.range), item.newText)));
+    }
+    for (const change of edit?.documentChanges ?? []) {
+        const target = change.textDocument?.uri;
+        if (!target) continue;
+        result.set(vscode.Uri.parse(target),
+            (change.edits ?? []).map((item) => vscode.TextEdit.replace(range(item.range), item.newText)));
+    }
+    return result;
+}
+
+function codeAction(item) {
+    const action = new vscode.CodeAction(item.title, item.kind ?? vscode.CodeActionKind.QuickFix);
+    action.edit = workspaceEdit(item.edit);
+    action.diagnostics = (item.diagnostics ?? []).map(diagnostic);
+    action.isPreferred = item.isPreferred === true;
+    return action;
+}
+
+function signatureHelp(item) {
+    const help = new vscode.SignatureHelp();
+    help.signatures = (item.signatures ?? []).map((signature) => {
+        const result = new vscode.SignatureInformation(signature.label,
+            signature.documentation && markup(signature.documentation));
+        result.parameters = (signature.parameters ?? []).map((parameter) =>
+            new vscode.ParameterInformation(parameter.label,
+                parameter.documentation && markup(parameter.documentation)));
+        return result;
+    });
+    help.activeSignature = item.activeSignature ?? 0;
+    help.activeParameter = item.activeParameter ?? 0;
+    return help;
 }
 
 function completion(item) {
@@ -57,11 +109,23 @@ function completion(item) {
 function documentSymbol(symbol) {
     if (symbol.location) {
         return new vscode.SymbolInformation(symbol.name, symbol.kind - 1, symbol.containerName ?? '',
-            definition(symbol.location));
+            location(symbol.location));
     }
     const result = new vscode.DocumentSymbol(symbol.name, symbol.detail ?? '', symbol.kind - 1,
         range(symbol.range), range(symbol.selectionRange));
     result.children = (symbol.children ?? []).map(documentSymbol);
+    return result;
+}
+
+function inlayHint(item) {
+    const result = new vscode.InlayHint(position(item.position), item.label);
+    if (item.kind) result.kind = item.kind;
+    if (item.tooltip) result.tooltip = typeof item.tooltip === 'string' ? item.tooltip : markup(item.tooltip);
+    if (item.paddingLeft !== undefined) result.paddingLeft = item.paddingLeft;
+    if (item.paddingRight !== undefined) result.paddingRight = item.paddingRight;
+    if (item.textEdits?.length) {
+        result.textEdits = item.textEdits.map((edit) => vscode.TextEdit.replace(range(edit.range), edit.newText));
+    }
     return result;
 }
 
@@ -93,7 +157,18 @@ function registerProviders(context, connection, capabilities, output) {
             async provideDefinition(document, point, token) {
                 const locations = await request('textDocument/definition', pointParams(document, point), token);
                 if (!locations) return undefined;
-                return Array.isArray(locations) ? locations.map(definition) : definition(locations);
+                return Array.isArray(locations) ? locations.map(location) : location(locations);
+            }
+        }));
+    }
+    if (capabilities.referencesProvider) {
+        context.subscriptions.push(vscode.languages.registerReferenceProvider(selector, {
+            async provideReferences(document, point, referenceContext, token) {
+                const locations = await request('textDocument/references', {
+                    ...pointParams(document, point),
+                    context: { includeDeclaration: referenceContext.includeDeclaration }
+                }, token);
+                return locations?.map(location);
             }
         }));
     }
@@ -110,6 +185,14 @@ function registerProviders(context, connection, capabilities, output) {
             }
         }, ...(capabilities.completionProvider.triggerCharacters ?? [])));
     }
+    if (capabilities.signatureHelpProvider) {
+        context.subscriptions.push(vscode.languages.registerSignatureHelpProvider(selector, {
+            async provideSignatureHelp(document, point, token) {
+                const result = await request('textDocument/signatureHelp', pointParams(document, point), token);
+                return result && signatureHelp(result);
+            }
+        }, ...(capabilities.signatureHelpProvider.triggerCharacters ?? [])));
+    }
     if (capabilities.documentSymbolProvider) {
         context.subscriptions.push(vscode.languages.registerDocumentSymbolProvider(selector, {
             async provideDocumentSymbols(document, token) {
@@ -117,6 +200,78 @@ function registerProviders(context, connection, capabilities, output) {
                     textDocument: documentId(document)
                 }, token);
                 return symbols?.map(documentSymbol);
+            }
+        }));
+    }
+    if (capabilities.workspaceSymbolProvider) {
+        context.subscriptions.push(vscode.languages.registerWorkspaceSymbolProvider({
+            async provideWorkspaceSymbols(query, token) {
+                const symbols = await request('workspace/symbol', { query }, token);
+                return symbols?.map(symbolInformation);
+            }
+        }));
+    }
+    if (capabilities.renameProvider) {
+        context.subscriptions.push(vscode.languages.registerRenameProvider(selector, {
+            async prepareRename(document, point, token) {
+                const result = await request('textDocument/prepareRename',
+                    pointParams(document, point), token);
+                if (!result) return undefined;
+                return { range: range(result.range), placeholder: result.placeholder };
+            },
+            async provideRenameEdits(document, point, newName, token) {
+                const edit = await request('textDocument/rename', {
+                    ...pointParams(document, point), newName
+                }, token);
+                return edit && workspaceEdit(edit);
+            }
+        }));
+    }
+    if (capabilities.codeActionProvider) {
+        context.subscriptions.push(vscode.languages.registerCodeActionsProvider(selector, {
+            async provideCodeActions(document, docRange, actionContext, token) {
+                const actions = await request('textDocument/codeAction', {
+                    textDocument: documentId(document),
+                    range: {
+                        start: { line: docRange.start.line, character: docRange.start.character },
+                        end: { line: docRange.end.line, character: docRange.end.character }
+                    },
+                    context: {
+                        diagnostics: [],
+                        only: actionContext.only ? [actionContext.only.value] : undefined
+                    }
+                }, token);
+                return actions?.map(codeAction);
+            }
+        }, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }));
+    }
+    const legend = capabilities.semanticTokensProvider?.legend;
+    if (capabilities.semanticTokensProvider && Array.isArray(legend?.tokenTypes)) {
+        const emitter = new vscode.EventEmitter();
+        const provider = {
+            onDidChangeSemanticTokens: emitter.event,
+            async provideDocumentSemanticTokens(document, token) {
+                const result = await request('textDocument/semanticTokens/full', {
+                    textDocument: documentId(document)
+                }, token);
+                return result && new vscode.SemanticTokens(new Uint32Array(result.data));
+            },
+            releaseDocumentSemanticTokens() {}
+        };
+        context.subscriptions.push(emitter, vscode.languages.registerDocumentSemanticTokensProvider(
+            selector, provider, new vscode.SemanticTokensLegend(legend.tokenTypes, legend.tokenModifiers ?? [])));
+    }
+    if (capabilities.inlayHintProvider) {
+        context.subscriptions.push(vscode.languages.registerInlayHintsProvider(selector, {
+            async provideInlayHints(document, docRange, token) {
+                const hints = await request('textDocument/inlayHint', {
+                    textDocument: documentId(document),
+                    range: {
+                        start: { line: docRange.start.line, character: docRange.start.character },
+                        end: { line: docRange.end.line, character: docRange.end.character }
+                    }
+                }, token);
+                return hints?.map(inlayHint);
             }
         }));
     }
@@ -136,13 +291,7 @@ function showDiagnostics(collection, message) {
     const uri = vscode.Uri.parse(message.uri);
     const current = vscode.workspace.textDocuments.find((document) => document.uri.toString() === message.uri);
     if (!current || (message.version !== undefined && message.version !== current.version)) return;
-    collection.set(uri, message.diagnostics.map((item) => {
-        const result = new vscode.Diagnostic(range(item.range), item.message,
-            item.severity ? item.severity - 1 : vscode.DiagnosticSeverity.Error);
-        result.code = item.code;
-        result.source = item.source ?? 'keelc';
-        return result;
-    }));
+    collection.set(uri, message.diagnostics.map(diagnostic));
 }
 
 async function start(context) {
@@ -176,11 +325,36 @@ async function start(context) {
             })) ?? null,
             capabilities: {
                 general: { positionEncodings: ['utf-16'] },
+                workspace: { symbol: {} },
                 textDocument: {
+                    synchronization: { didSave: false },
                     hover: { contentFormat: ['markdown', 'plaintext'] },
                     definition: { linkSupport: true },
+                    references: {},
                     completion: { completionItem: { snippetSupport: true, insertReplaceSupport: true } },
+                    signatureHelp: {
+                        signatureInformation: {
+                            documentationFormat: ['markdown', 'plaintext'],
+                            parameterInformation: { labelOffsetSupport: true }
+                        }
+                    },
                     documentSymbol: { hierarchicalDocumentSymbolSupport: true },
+                    rename: { prepareSupport: true },
+                    codeAction: {
+                        codeActionLiteralSupport: {
+                            codeActionKind: { valueSet: ['quickfix'] }
+                        }
+                    },
+                    semanticTokens: {
+                        requests: { full: true },
+                        tokenTypes: [],
+                        tokenModifiers: [],
+                        formats: ['relative'],
+                        overlappingTokenSupport: false,
+                        multilineTokenSupport: false
+                    },
+                    inlayHint: { dynamicRegistration: false },
+                    formatting: {},
                     publishDiagnostics: { versionSupport: true }
                 }
             }
