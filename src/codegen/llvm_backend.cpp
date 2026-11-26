@@ -238,6 +238,7 @@ private:
     std::unordered_map<std::string, llvm::Function*> fn_map_;
     std::unordered_map<llvm::Function*, llvm::Function*> spawn_trampolines_;
     std::unordered_set<llvm::Function*> mut_receiver_functions_;
+    std::unordered_map<llvm::Function*, llvm::Function*> closure_entries_;
     std::unordered_map<std::string, llvm::GlobalVariable*> vtable_map_;
     llvm::StructType* dyn_trait_ty_ = nullptr;
     ir::ContextDevirtSummary devirt_;
@@ -1702,6 +1703,56 @@ private:
         return nullptr;
     }
 
+    llvm::Function* closure_entry(llvm::Function* target) {
+        if (auto it = closure_entries_.find(target); it != closure_entries_.end()) return it->second;
+        // A named function or a captureless lambda has an ordinary entry point.
+        // Its native callable entry point ignores the hidden environment.
+        auto* target_type = target->getFunctionType();
+        std::vector<llvm::Type*> params{ptr_ty()};
+        params.insert(params.end(), target_type->param_begin(), target_type->param_end());
+        auto* signature = llvm::FunctionType::get(target_type->getReturnType(), params, false);
+        auto* wrapper = llvm::Function::Create(signature, llvm::GlobalValue::InternalLinkage,
+            target->getName() + ".closure", llvm_mod_.get());
+        llvm::IRBuilder<> entry(llvm::BasicBlock::Create(ctx_, "entry", wrapper));
+        std::vector<llvm::Value*> args;
+        for (auto it = std::next(wrapper->arg_begin()); it != wrapper->arg_end(); ++it) args.push_back(&*it);
+        auto* call = entry.CreateCall(target, args);
+        if (target_type->getReturnType()->isVoidTy()) entry.CreateRetVoid();
+        else entry.CreateRet(call);
+        closure_entries_.emplace(target, wrapper);
+        return wrapper;
+    }
+
+    llvm::Value* emit_closure(const ir::IrCall& call, sema::SemTypeId result) {
+        auto* entry = llvm::cast<llvm::Function>(emit_expr(*call.args.front()));
+        llvm::Value* env = llvm::ConstantPointerNull::get(ptr_ty());
+        if (call.args.size() == 2) {
+            env = emit_expr(*call.args[1]);
+            if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        } else {
+            entry = closure_entry(entry);
+        }
+        return slice_pair(llvm_type(result), entry, env);
+    }
+
+    llvm::Value* invoke_closure(const ir::IrCall& call, sema::SemTypeId result) {
+        auto* closure = emit_expr(*call.args.front());
+        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        auto* entry = builder_.CreateExtractValue(closure, 0);
+        auto* env = builder_.CreateExtractValue(closure, 1);
+        std::vector<llvm::Type*> params{ptr_ty()};
+        std::vector<llvm::Value*> args{env};
+        for (size_t i = 1; i < call.args.size(); ++i) {
+            auto* value = emit_expr(*call.args[i]);
+            if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+            params.push_back(value->getType());
+            args.push_back(value);
+        }
+        auto* signature = llvm::FunctionType::get(llvm_type(result), params, false);
+        auto* value = builder_.CreateCall(signature, entry, args);
+        return signature->getReturnType()->isVoidTy() ? nullptr : value;
+    }
+
     llvm::Value* emit_range(const ir::IrCall& range, sema::SemTypeId result) {
         const auto& base = *range.args[0];
         const bool string = result == tp_.string_type();
@@ -2145,17 +2196,22 @@ private:
                     return emit_channel_slot(e);
                 } else if constexpr (std::is_same_v<T, ir::IrIndirectCall>) {
                     auto* callee = emit_expr(*e.callee);
+                    if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
                     const auto& fn = *tp_.function(e.callee->type);
                     std::vector<llvm::Type*> params;
                     std::vector<llvm::Value*> args;
                     for (size_t i = 0; i < e.args.size(); ++i) {
                         params.push_back(llvm_type(fn.params[i]));
-                        args.push_back(coerce_value(emit_expr(*e.args[i]), e.args[i]->type, fn.params[i]));
+                        auto* value = emit_expr(*e.args[i]);
+                        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                        args.push_back(coerce_value(value, e.args[i]->type, fn.params[i]));
                     }
                     auto* signature = llvm::FunctionType::get(llvm_type(fn.ret), params, false);
                     auto* call = builder_.CreateCall(signature, callee, args);
                     return signature->getReturnType()->isVoidTy() ? nullptr : call;
                 } else if constexpr (std::is_same_v<T, ir::IrCall>) {
+                    if (e.callee == "$kir.closure.make") return emit_closure(e, expr.type);
+                    if (e.callee == "$kir.closure.invoke") return invoke_closure(e, expr.type);
                     if (e.callee == "$kir.assert") {
                         auto* cond = emit_expr(*e.args[0]);
                         if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
@@ -3732,6 +3788,7 @@ private:
     std::unordered_map<std::string, Type> enums_;
     std::unordered_map<std::string, std::vector<std::pair<std::string, Signature>>> traits_;
     std::unordered_map<std::string, Signature> functions_;
+    std::unordered_map<Type, Signature> closures_;
     std::unordered_map<uint64_t, Type> context_types_;
     std::unordered_map<Type, sema::FixedArraySem> c_arrays_;
     bool legacy_ = false;
@@ -3811,6 +3868,23 @@ private:
         if (name == "bool") return tp_.bool_type();
         if (name == "void") return tp_.void_type();
         if (name == "mem") return tp_.arena_mgr_type();
+        if (name == "closure" || name == "fnptr") {
+            line.expect(':');
+            auto params = parameter_types(line);
+            line.expect(':');
+            auto result = parse_ty(line);
+            if (name == "fnptr") return tp_.make_function(std::move(params), result, 0, true);
+            for (const auto& [type, sig] : closures_) {
+                if (sig.ret == result && sig.params == params) return type;
+            }
+            const auto ptr = tp_.make_raw_pointer(tp_.void_type(), false);
+            auto shape = sema::StructTypeSem{};
+            shape.name = "$kir.closure." + std::to_string(tp_.size());
+            shape.fields = {{"entry", ptr}, {"env", ptr}};
+            const auto type = tp_.add(sema::SemType{std::move(shape)});
+            closures_.emplace(type, Signature{result, std::move(params)});
+            return type;
+        }
         if (name == "ptr" || name == "ptr_mut") {
             line.expect(':');
             return tp_.make_raw_pointer(parse_ty(line), name == "ptr_mut");
@@ -4538,6 +4612,55 @@ private:
         return expr(tp_.void_type(), ir::IrCall{"$kir.storage.store", std::move(args)});
     }
 
+    const Signature& closure_signature(Type type, KirLine& line) const {
+        auto it = closures_.find(type);
+        if (it == closures_.end()) line.fail("expected a closure value");
+        return it->second;
+    }
+
+    ir::IrExprPtr callable_address(const std::string& head, KirLine& line, const Scope& scope) {
+        const auto type = parse_ty(line);
+        auto target = line.word();
+        const auto& actual = lookup(functions_, target, line, "function");
+        const auto function = std::ranges::find(mod_.functions, target, &ir::IrFunction::name);
+        if (function != mod_.functions.end() && function->borrow_mut_self)
+            line.fail("a borrowed receiver entry point is not a function value");
+        if (head == "FN_ADDR") {
+            const auto* pointer = tp_.function(type);
+            if (!pointer || pointer->params != actual.params || pointer->ret != actual.ret)
+                line.fail("incompatible C callback signature");
+            return expr(type, ir::IrFnAddr{std::move(target)});
+        }
+        const auto& closure = closure_signature(type, line);
+        auto params = closure.params;
+        const auto result = closure.ret;
+        ir::IrExprPtr env;
+        if (line.peek() != ')') {
+            env = parse_expr(line, scope);
+            if (!tp_.is_heap_ref(env->type)) line.fail("a closure environment must be a managed reference");
+            params.insert(params.begin(), env->type);
+        }
+        if (actual.params != params || actual.ret != result) line.fail("incompatible closure entry point");
+        const auto entry = tp_.make_function(std::move(params), result, 0);
+        std::vector<ir::IrExprPtr> args;
+        args.push_back(expr(entry, ir::IrFnAddr{std::move(target)}));
+        if (env) args.push_back(std::move(env));
+        return expr(type, ir::IrCall{"$kir.closure.make", std::move(args)});
+    }
+
+    ir::IrExprPtr invoke(KirLine& line, const Scope& scope) {
+        auto callable = parse_expr(line, scope);
+        auto args = arguments(line, scope);
+        if (const auto* pointer = tp_.function(callable->type)) {
+            check_arguments("C callback", pointer->params, args, line);
+            return expr(pointer->ret, ir::IrIndirectCall{std::move(callable), std::move(args)});
+        }
+        const auto& closure = closure_signature(callable->type, line);
+        check_arguments("closure", closure.params, args, line);
+        args.insert(args.begin(), std::move(callable));
+        return expr(closure.ret, ir::IrCall{"$kir.closure.invoke", std::move(args)});
+    }
+
     ir::IrExprPtr struct_literal(KirLine& line, const Scope& scope, bool spread) {
         auto name = line.word();
         const auto type = lookup(structs_, name, line, "struct");
@@ -4713,6 +4836,8 @@ private:
         if (!legacy_ && (head == "ALIGNOF" || head == "TYPED_ALLOC" || head == "PTR_LOAD" || head == "PTR_STORE")) {
             return typed_storage(head, line, scope);
         }
+        if (!legacy_ && (head == "CLOSURE" || head == "FN_ADDR")) return callable_address(head, line, scope);
+        if (!legacy_ && head == "INVOKE") return invoke(line, scope);
         if (!legacy_ && head == "ASSERT") {
             std::vector<ir::IrExprPtr> args;
             args.push_back(condition(line, scope));

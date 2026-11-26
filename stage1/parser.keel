@@ -27,7 +27,7 @@ fn parse_primary(st: CompilerState) -> String {
     if branch_hint_start(st) {
         return parse_branch_hint(st)
     }
-    if k == 24 { return track_string_allocation(st, parse_template(st)) }
+    if k == 24 { return track_scoped_allocation(st, parse_template(st)) }
     if k == 91 { return parse_slice_literal(st) }
     if at_kw(st, "comptime") {
         let pos: i64 = cur_pos(st)
@@ -145,7 +145,7 @@ fn parse_primary(st: CompilerState) -> String {
             if type_args == 0 && (str_eq(name, "Some") || str_eq(name, "Ok") || str_eq(name, "Err")) {
                 return parse_constructor(st, pos, name)
             }
-            return track_string_allocation(st, parse_call(st, pos, name, type_args))
+            return track_scoped_allocation(st, parse_call(st, pos, name, type_args))
         }
         let template: i64 = lookup_function_template(st, name)
         if type_args != 0 && template != 0 {
@@ -181,7 +181,7 @@ fn parse_primary(st: CompilerState) -> String {
             if kind == 3 && (lookup_member(st, ty, peek_text(st)) >= 0 || peek_kind_at(st, 1) != 40) {
                 return parse_enum_literal(st, ty)
             }
-            return track_string_allocation(st, parse_method_call(st, ty, "", false))
+            return track_scoped_allocation(st, parse_method_call(st, ty, "", false))
         }
         if (kind == 1 || kind == 2) && peek_kind(st) == 123 && (var_id < 0 || peek_kind_at(st, 1) == 20 || peek_kind_at(st, 2) == 58) {
             if alias == 0 && type_args == 0 {
@@ -237,11 +237,22 @@ fn function_reference(st: CompilerState, pos: i64, name: String, id: i64) -> Str
         return "(void)"
     }
     check_decl_access(st, pos, ivec_get(st.fn_positions, id), ivec_get(st.fn_flags, id), "function", "reference")
-    if !contains_number(st.function_value_targets, id) {
-        let _target: i64 = ivec_push(st.function_value_targets, id)
+    let ty: i64 = function_value_type(st, id)
+    let expected: i64 = read_state_cell(st.expected_expr_ty)
+    let target: String = kir_function_name(st, name)
+    if c_function_pointer(st, ty) || can_form_c_callback(st, expected, ty) {
+        let mut thin: i64 = ty
+        if !c_function_pointer(st, ty) { thin = expected }
+        set_last_ty(st, thin)
+        return "(FN_ADDR " ++ ty_to_kir(st, thin) ++ " " ++ target ++ ")"
     }
-    set_last_ty(st, function_value_type(st, id))
-    return "(int " ++ i64_text(id + 1) ++ ")"
+    set_last_ty(st, ty)
+    return "(CLOSURE " ++ ty_to_kir(st, ty) ++ " " ++ target ++ ")"
+}
+
+fn can_form_c_callback(st: CompilerState, expected: i64, actual: i64) -> bool {
+    return c_function_pointer(st, expected) && same_function_shape(st, expected, actual) &&
+        effect_superset(function_effects(st, actual), function_effects(st, expected))
 }
 
 fn parse_constructor(st: CompilerState, pos: i64, name: String) -> String {
@@ -692,7 +703,7 @@ fn parse_slice_range(st: CompilerState, pos: i64, base_ty: i64, operands: i64, p
     if base_ty == 1 {
         check_no_alloc(st, pos, "slice a String")
         set_last_ty(st, 1)
-        return track_string_allocation(st, "(STRING_SUB" ++ args ++ ")")
+        return track_scoped_allocation(st, "(STRING_SUB" ++ args ++ ")")
     }
     if kind == 18 {
         set_last_ty(st, base_ty)
@@ -754,7 +765,7 @@ fn parse_postfix_tail(st: CompilerState, initial: String) -> String {
         if peek_kind(st) == 40 && callable_type(st, get_last_ty(st)) {
             let pos: i64 = cur_pos(st)
             advance(st)
-            value = track_string_allocation(st, parse_indirect_call(st, pos, get_last_ty(st), value))
+            value = track_scoped_allocation(st, parse_indirect_call(st, pos, get_last_ty(st), value))
             continue
         }
         if peek_kind(st) == 91 {
@@ -787,8 +798,11 @@ fn parse_postfix_tail(st: CompilerState, initial: String) -> String {
             value = parse_integer_operation(st, pos, op, operands)
         } else {
             value = resolve_numeric(st, value, -1)
-            if peek_kind_at(st, 1) == 40 || (peek_kind_at(st, 1) == 91 && lookup_member(st, pointee_type(st, get_last_ty(st)), peek_text(st)) < 0) {
-                value = track_string_allocation(st, parse_method_call(st, get_last_ty(st), value, true))
+            let owner: i64 = pointee_type(st, get_last_ty(st))
+            let field: i64 = lookup_member(st, owner, peek_text(st))
+            let callable_field: bool = is_struct_type(st, owner) && field >= 0 && callable_type(st, type_component(st, owner, field))
+            if (peek_kind_at(st, 1) == 40 && !callable_field) || (peek_kind_at(st, 1) == 91 && field < 0) {
+                value = track_scoped_allocation(st, parse_method_call(st, get_last_ty(st), value, true))
             } else {
                 value = parse_field(st, value)
             }
@@ -1046,9 +1060,6 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
         report_error_at(st, pos, "E0224", "calling an extern C function value requires an unsafe block")
     }
     check_call_effects(st, pos, "function value", effects)
-    if !contains_number(st.function_dispatch_types, ty) {
-        let _dispatch: i64 = ivec_push(st.function_dispatch_types, ty)
-    }
     let params: i64 = ivec_new()
     let _handle: i64 = ivec_push(params, ty)
     add_operand(operands, value, "", ty)
@@ -1060,7 +1071,7 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     }
     let arguments: String = parse_arguments(st, pos, "function value", params, 0, operands)
     set_last_ty(st, ivec_get(types, 0))
-    return "(call " ++ function_dispatch_name(ty) ++ arguments ++ ")"
+    return "(INVOKE" ++ arguments ++ ")"
 }
 
 fn callable_type(st: CompilerState, ty: i64) -> bool {
@@ -1091,7 +1102,7 @@ fn parse_closure_parameters(st: CompilerState, expected: i64, positions: i64, pa
         } else if aggregate_kind(st, expected) == 12 && index < ivec_len(types) {
             ty = ivec_get(types, index)
         } else {
-            report_error_at(st, pos, "E0202", "closure parameter needs a type")
+            ty = 0
         }
         let _position: i64 = ivec_push(positions, pos)
         let _type: i64 = ivec_push(params, ty)
@@ -1124,6 +1135,9 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     let locations: i64 = ivec_new()
     let params: i64 = ivec_new()
     parse_closure_parameters(st, expected, locations, params)
+    if consume_kind(st, 10) {
+        ret = parse_type(st)
+    }
     let id: i64 = read_state_cell(st.next_closure)
     write_state_cell(st.next_closure, id + 1)
 
@@ -1138,7 +1152,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     let old_loop: i64 = read_state_cell(st.loop_depth)
     let old_ambient: i64 = read_state_cell(st.ambient_manager_depth)
     let generator: i64 = read_state_cell(st.current_generator)
-    if spawning { write_state_cell(st.ambient_manager_depth, 0) }
+    write_state_cell(st.ambient_manager_depth, 0)
     write_state_cell(st.current_generator, 0)
     write_state_cell(st.closure_captures, captures)
     write_state_cell(st.closure_base, base)
@@ -1154,15 +1168,35 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
         buf_push_str(param_kir, " " ++ name ++ ":" ++ ty_to_kir(st, ty))
         i += 1
     }
-    let mut body: String = parse_scoped_expr(st, ret)
-    if ret < 0 {
-        ret = get_last_ty(st)
-    } else if spawning && get_last_ty(st) != 3 {
-        check_discard(st, pos, body, get_last_ty(st))
-        body = "(with_expr void none (block (expr " ++ body ++ ")))"
+    let mode: i64 = read_state_cell(st.inline_mode)
+    write_state_cell(st.inline_mode, 1)
+    let previous: i64 = begin_capture(st)
+    let mut tail: String = ""
+    if peek_kind(st) == 123 {
+        let prior: i64 = read_state_cell(st.expected_expr_ty)
+        write_state_cell(st.expected_expr_ty, ret)
+        tail = parse_block(st, true)
+        write_state_cell(st.expected_expr_ty, prior)
     } else {
-        body = coerce_value(st, pos, ret, body, "closure body")
+        tail = parse_expected(st, ret)
     }
+    let actual: i64 = get_last_ty(st)
+    if ret < 0 { ret = actual }
+    if !str_eq(tail, "") {
+        let tail_pos: i64 = cur_pos(st) - 1
+        if spawning && actual != 3 {
+            check_discard(st, tail_pos, tail, actual)
+            emit_stmt(st, "EXPR", "expr", " " ++ tail)
+        } else {
+            let value: String = coerce_value(st, tail_pos, ret, tail, "closure body")
+            if ret == 3 { emit_stmt(st, "EXPR", "expr", " " ++ value) }
+            else { emit_stmt(st, "RET", "ret", " " ++ value) }
+        }
+    } else if ret != 3 && !block_exits(st) {
+        report_error_at(st, pos, "E0202", "closure must produce a return value")
+    }
+    let body: String = end_capture(st, previous)
+    write_state_cell(st.inline_mode, mode)
     if type_contains_view(st, ret) {
         report_error_at(st, pos, "E0712", "a closure cannot return an `@view` value")
     }
@@ -1179,11 +1213,10 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     let signature: i64 = function_type(st, pos, params, ret, effects)
     let target: String = closure_function_name(id)
     if ivec_len(captures) == 0 {
-        let fn_id: i64 = reg_fn(st, target, ret, params, pos, effect_flags(effects))
-        let _target: i64 = ivec_push(st.function_value_targets, fn_id)
         save_closure_function(st, target, ret, buf_as_str(param_kir), body)
         set_last_ty(st, signature)
-        return "(int " ++ i64_text(fn_id + 1) ++ ")"
+        if c_function_pointer(st, signature) { return "(FN_ADDR " ++ ty_to_kir(st, signature) ++ " " ++ target ++ ")" }
+        return "(CLOSURE " ++ ty_to_kir(st, signature) ++ " " ++ target ++ ")"
     }
     let shape: i64 = ivec_new()
     let _signature: i64 = ivec_push(shape, signature)
@@ -1192,6 +1225,9 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     let fields: i64 = buf_new()
     let initializers: i64 = buf_new()
     let capture_parameters: i64 = buf_new()
+    let loads: i64 = buf_new()
+    let mut stack_only: bool = spawning
+    let mut managed_depth: i64 = old_ambient
     i = 0
     while i < ivec_len(captures) {
         let binding: i64 = ivec_get(captures, i)
@@ -1203,21 +1239,45 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
         record_closure_capture(st, binding)
         flow_binding_event(st, binding, 1, pos)
         flow_binding_event(st, binding, 8, pos)
+        if type_contains_view(st, ty) { stack_only = true }
+        let scope: i64 = ivec_get(st.var_managers, binding)
+        if scope > managed_depth { managed_depth = scope }
         buf_push_str(fields, " " ++ field ++ ":" ++ kir_type)
         buf_push_str(initializers, " " ++ field ++ "=(var " ++ name ++ ")")
         buf_push_str(capture_parameters, " " ++ name ++ ":" ++ kir_type)
+        buf_push_str(loads, " (let " ++ name ++ " " ++ kir_type ++ " (field (var $environment) " ++
+            field ++ " " ++ i64_text(i) ++ "))")
         i += 1
     }
     let _struct: i64 = svec_push(st.closure_structs, "STRUCT " ++ environment ++ buf_as_str(fields))
-    save_closure_function(st, target, ret, buf_as_str(capture_parameters) ++ buf_as_str(param_kir), body)
-    set_last_ty(st, intern_type(st, pos, 17, shape))
-    return "(struct " ++ environment ++ buf_as_str(initializers) ++ ")"
+    let captured: String = "(struct " ++ environment ++ buf_as_str(initializers) ++ ")"
+    if c_function_pointer(st, signature) {
+        report_error_at(st, pos, "E0729", "a capturing closure cannot be used as a C callback")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    if stack_only {
+        save_closure_function(st, target, ret, buf_as_str(capture_parameters) ++ buf_as_str(param_kir), body)
+        set_last_ty(st, intern_type(st, pos, 17, shape))
+        return captured
+    }
+    check_no_alloc(st, pos, "capture a closure environment")
+    save_closure_function(st, target, ret, " $environment:ref:struct:" ++ environment ++ buf_as_str(param_kir),
+        buf_as_str(loads) ++ body)
+    let value: String = "(CLOSURE " ++ ty_to_kir(st, signature) ++ " " ++ target ++ " (new " ++ captured ++ "))"
+    if managed_depth > 0 {
+        let placed: String = temporary_value(st, signature, value)
+        remember_placement(st, placed, managed_depth)
+        set_last_ty(st, signature)
+        return placed
+    }
+    set_last_ty(st, signature)
+    return value
 }
 
 fn save_closure_function(st: CompilerState, name: String, ret: i64, params: String, body: String) {
-    let mut statement: String = "RET "
-    if ret == 3 { statement = "EXPR " }
-    let declaration: String = "FN " ++ name ++ " " ++ ty_to_kir(st, ret) ++ params ++ "\n" ++ statement ++ body ++ "\nENDFN"
+    let declaration: String = "FN " ++ name ++ " " ++ ty_to_kir(st, ret) ++ params ++
+        "\nEXPR (with_expr void none " ++ kir_block(body, "") ++ ")\nENDFN"
     let _declaration: i64 = svec_push(st.closure_functions, declaration)
 }
 
@@ -1247,52 +1307,6 @@ fn parse_captured_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     let arguments: String = parse_arguments(st, pos, name, params, 0, args)
     set_last_ty(st, ivec_get(sig_types, 0))
     return "(call " ++ name ++ arguments ++ ")"
-}
-
-// Function values use whole-program target IDs. The existing KIR2 backend
-// can lower their calls using ordinary typed calls and a generated dispatch.
-fn function_dispatch_name(ty: i64) -> String {
-    return "$fn.call." ++ i64_text(ty)
-}
-
-fn emit_function_dispatchers(st: CompilerState) {
-    let mut next: i64 = 0
-    while next < ivec_len(st.function_dispatch_types) {
-        let ty: i64 = ivec_get(st.function_dispatch_types, next)
-        let types: i64 = member_types(st, ty)
-        let ret: i64 = ivec_get(types, 0)
-        let signature: i64 = buf_new()
-        let arguments: i64 = buf_new()
-        buf_push_str(signature, "FN " ++ function_dispatch_name(ty) ++ " " ++ ty_to_kir(st, ret) ++ " $target:i64")
-        let mut i: i64 = 2
-        while i < ivec_len(types) {
-            let name: String = "$arg" ++ i64_text(i - 2)
-            buf_push_str(signature, " " ++ name ++ ":" ++ ty_to_kir(st, ivec_get(types, i)))
-            buf_push_str(arguments, " (var " ++ name ++ ")")
-            i += 1
-        }
-        emit_line(st, buf_as_str(signature))
-        i = 0
-        while i < ivec_len(st.function_value_targets) {
-            let id: i64 = ivec_get(st.function_value_targets, i)
-            if function_compatible(st, ty, function_value_type(st, id)) {
-                let name: String = kir_function_name(st, svec_get(st.fn_names, id))
-                let call: String = "(call " ++ name ++ buf_as_str(arguments) ++ ")"
-                emit_line(st, "IF (bin == (var $target) (int " ++ i64_text(id + 1) ++ "))")
-                if ret == 3 {
-                    emit_line(st, "EXPR " ++ call)
-                    emit_line(st, "RET")
-                } else {
-                    emit_line(st, "RET " ++ call)
-                }
-                emit_line(st, "ENDIF")
-            }
-            i += 1
-        }
-        emit_line(st, "EXPR (call keel_trap (str \"invalid function value\"))")
-        emit_line(st, "ENDFN")
-        next += 1
-    }
 }
 
 fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i64, explicit: i64, owner: i64, operands: i64) -> String {
@@ -1640,7 +1654,7 @@ fn parse_container_index(st: CompilerState, pos: i64, receiver: String, ty: i64)
     }
     if receiver_moves(ivec_get(st.fn_moves, id), name) { flow_value_use(st, pos, receiver, ty, 2) }
     set_last_ty(st, fn_ret(st, id))
-    return track_string_allocation(st, container_call(st, id, receiver, " " ++ key))
+    return track_scoped_allocation(st, container_call(st, id, receiver, " " ++ key))
 }
 
 fn parse_container_set(st: CompilerState, receiver: String, ty: i64, writable: bool, op: i64) {
@@ -1946,10 +1960,10 @@ fn remember_placement(st: CompilerState, value: String, depth: i64) {
     }
 }
 
-fn track_string_allocation(st: CompilerState, value: String) -> String {
+fn track_scoped_allocation(st: CompilerState, value: String) -> String {
     let depth: i64 = read_state_cell(st.ambient_manager_depth)
     let ty: i64 = get_last_ty(st)
-    if depth == 0 || !type_contains_string(st, ty) {
+    if depth == 0 || (!type_contains_string(st, ty) && !type_reaches(st, ty, 6, ivec_new())) {
         return value
     }
     let temporary: String = temporary_value(st, ty, value)
@@ -2137,7 +2151,7 @@ fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: 
     }
     let expression: String = "(bin " ++ token_text(st, pos) ++ " " ++ left ++ " " ++ right ++ ")"
     if kind == 17 {
-        return track_string_allocation(st, expression)
+        return track_scoped_allocation(st, expression)
     }
     return expression
 }
@@ -3829,11 +3843,34 @@ fn collect_signature(st: CompilerState, external: bool, owner: i64, flags: i64) 
     if signature == 0 {
         return false
     }
+    if is_extern_c(flags) { adapt_c_signature(st, name_pos, signature) }
     let id: i64 = register_signature(st, name_pos, name, signature, 0, 0, 0, flags)
     if ivec_get(signature, 12) >= 0 {
         register_generator(st, id, signature)
     }
     return true
+}
+
+fn thin_callback_type(st: CompilerState, pos: i64, ty: i64) -> i64 {
+    if aggregate_kind(st, ty) != 12 || c_function_pointer(st, ty) { return ty }
+    let parts: i64 = member_types(st, ty)
+    let params: i64 = ivec_new()
+    let mut i: i64 = 2
+    while i < ivec_len(parts) {
+        let _param: i64 = ivec_push(params, ivec_get(parts, i))
+        i += 1
+    }
+    return function_type(st, pos, params, ivec_get(parts, 0), function_effects(st, ty) + 8)
+}
+
+fn adapt_c_signature(st: CompilerState, pos: i64, signature: i64) {
+    let params: i64 = ivec_get(signature, 0)
+    let mut i: i64 = 0
+    while i < ivec_len(params) {
+        ivec_set(params, i, thin_callback_type(st, pos, ivec_get(params, i)))
+        i += 1
+    }
+    ivec_set(signature, 6, thin_callback_type(st, pos, ivec_get(signature, 6)))
 }
 
 fn extern_abi(st: CompilerState) -> i64 {
