@@ -5,6 +5,8 @@ package std.http
 import std.net
 import std.text
 import std.fmt
+import std.bytes.{Bytes}
+import std.task.{monotonic_now_ns}
 import std.json
 import std.tls.{TlsClientConfig, TlsServerConfig, TlsStream, TlsErr}
 
@@ -502,17 +504,19 @@ fn validate_response(response: HttpResponse, size: i64) -> Result[void, HttpErr]
 }
 
 pub fn format_http_response_with_connection(response: HttpResponse, keep_alive: bool) -> Result[String, HttpErr] {
-    return format_response_wire(response, keep_alive, false)
+    return format_response_wire(response, keep_alive, false, "")
 }
 
-fn format_response_wire(response: HttpResponse, keep_alive: bool, head_only: bool) -> Result[String, HttpErr] {
+fn format_response_wire(response: HttpResponse, keep_alive: bool, head_only: bool, allow: String) -> Result[String, HttpErr] {
     let status = response.status
     let size = byte_len(response.body)
     try validate_response(response, size)
     let content_type = if response.content_type == "" { "" } else { "Content-Type: " ++ response.content_type ++ "\r\n" }
     let length = if no_content(status) && status != 205 { "" } else { "Content-Length: " ++ fmt_i64(size) ++ "\r\n" }
+    if !is_field_value(allow) { return Err(HttpErr.Malformed) }
+    let allow_line = if allow == "" { "" } else { "Allow: " ++ allow ++ "\r\n" }
     let head = "HTTP/1.1 " ++ fmt_i64(status) ++ " " ++ reason_phrase(status) ++ "\r\n" ++
-        content_type ++ length ++ connection_line(keep_alive) ++ "\r\n"
+        content_type ++ length ++ allow_line ++ connection_line(keep_alive) ++ "\r\n"
     if byte_len(head) > max_head_bytes() {
         return Err(HttpErr.MessageTooLarge)
     }
@@ -861,8 +865,17 @@ impl HttpKeepAliveConn {
                 return Err(HttpErr.Network(NetErr.IoFailed))
             }
         } else {
-            try self.socket.send(try format_response_wire(resp, keep, (flags & 2) != 0))
+            try self.socket.send(try format_response_wire(resp, keep, (flags & 2) != 0, ""))
         }
+        if !keep { self.socket.disconnect() }
+        return Ok(void)
+    }
+
+    pub fn respond_routed(self, result: RoutedResponse, keep_alive: bool) -> Result[void, HttpErr] {
+        if result.allow == "" { return self.respond(result.response, keep_alive) }
+        let flags = self.socket.request_flags()
+        let keep = keep_alive && (flags & 1) != 0
+        try self.socket.send(try format_response_wire(result.response, keep, (flags & 2) != 0, result.allow))
         if !keep { self.socket.disconnect() }
         return Ok(void)
     }
@@ -1115,5 +1128,343 @@ impl HttpsServer {
 
     pub fn close(self) -> void {
         self.server.close()
+    }
+}
+
+fn http_query_decode(text: String) -> Option[String] {
+    if !contains(text, "%") && !contains(text, "+") { return Some(text) }
+    let size = byte_len(text)
+    let output = Bytes.with_capacity(size) catch |_| { return None }
+    defer output.destroy()
+    let mut pos = 0
+    while pos < size {
+        let mut byte = http_byte(text, pos)
+        if byte == 37 {
+            if pos + 2 >= size { return None }
+            let high = http_hex_value(http_byte(text, pos + 1))
+            let low = http_hex_value(http_byte(text, pos + 2))
+            if high < 0 || low < 0 { return None }
+            byte = high * 16 + low
+            pos += 2
+        } else if byte == 43 {
+            byte = 32
+        }
+        if byte == 0 { return None }
+        output.push_byte(byte as u8) catch |_| { return None }
+        pos += 1
+    }
+    let decoded = output.to_str() catch |_| { return None }
+    return Some(decoded)
+}
+
+fn http_find_equals(text: String, start: i64, end: i64) -> i64 {
+    let mut pos = start
+    while pos < end && http_byte(text, pos) != 61 { pos += 1 }
+    return pos
+}
+
+// Returns the first matching key. A key without '=' has an empty value.
+// Invalid escapes, NUL, and invalid decoded UTF-8 produce None.
+pub fn parse_query_param(query: String, key: String) -> Option[String] {
+    let size = byte_len(query)
+    let mut pos = 0
+    while pos < size {
+        let end = find_byte_offset(query, "&", pos) orelse size
+        let equals = http_find_equals(query, pos, end)
+        let name = http_query_decode(http_slice(query, pos, equals))
+        if name == Some(key) {
+            return http_query_decode(http_slice(query, equals + 1, end))
+        }
+        pos = end + 1
+    }
+    return None
+}
+
+struct HttpHeaderValue {
+    value: String,
+    next: i64,
+}
+
+fn find_http_header(headers: String, lower_name: String, start: i64) -> Option[HttpHeaderValue] {
+    let size = byte_len(headers)
+    let mut offset = start
+    while offset < size {
+        let end = find_byte_offset(headers, "\r\n", offset) orelse size
+        let colon = find_byte_offset(headers, ":", offset) orelse { return None }
+        if colon < end && same_header(http_slice(headers, offset, colon), lower_name) {
+            return Some(HttpHeaderValue { value: trim_ows(http_slice(headers, colon + 1, end)), next: end + 2 })
+        }
+        offset = end + 2
+    }
+    return None
+}
+
+// Names supplied by the caller are lowercase ASCII.
+pub fn header_value(headers: String, lower_name: String) -> Option[String] {
+    let field = find_http_header(headers, lower_name, 0) orelse { return None }
+    return Some(field.value)
+}
+
+fn http_cookie_value(cookies: String, name: String) -> Option[String] {
+    let size = byte_len(cookies)
+    let mut pos = 0
+    while pos < size {
+        let end = find_byte_offset(cookies, ";", pos) orelse size
+        let equals = http_find_equals(cookies, pos, end)
+        if equals < end && trim_ows(http_slice(cookies, pos, equals)) == name {
+            let value = trim_ows(http_slice(cookies, equals + 1, end))
+            let length = byte_len(value)
+            if length >= 2 && http_byte(value, 0) == 34 && http_byte(value, length - 1) == 34 {
+                return Some(http_slice(value, 1, length - 1))
+            }
+            return Some(value)
+        }
+        pos = end + 1
+    }
+    return None
+}
+
+// Cookie names are case sensitive. The first occurrence wins.
+pub fn parse_cookie(headers: String, name: String) -> Option[String] {
+    let mut pos = 0
+    while true {
+        let cookie = find_http_header(headers, "cookie", pos) orelse { return None }
+        match http_cookie_value(cookie.value, name) {
+            Some(value) => { return Some(value) },
+            None => { pos = cookie.next },
+        }
+    }
+    return None
+}
+
+pub struct HttpRoute {
+    pub method: String,
+    pub pattern: String,
+    pub id: i64,
+}
+
+pub struct RouteParams {
+    pattern: String,
+    path: String,
+}
+
+pub struct RouteMatch {
+    pub status: i64,
+    pub route_id: i64,
+    pub params: RouteParams,
+    methods: i64,
+}
+
+pub struct HttpRouter {
+    routes: []HttpRoute,
+}
+
+fn http_method_bit(method: String) -> i64 {
+    if method == "GET" { return 1 }
+    if method == "POST" { return 2 }
+    if method == "PUT" { return 4 }
+    if method == "DELETE" { return 8 }
+    if method == "PATCH" { return 16 }
+    if method == "HEAD" { return 32 }
+    if method == "OPTIONS" { return 64 }
+    return 0
+}
+
+fn http_segment_end(text: String, start: i64, size: i64) -> i64 {
+    return find_byte_offset(text, "/", start) orelse size
+}
+
+fn http_range_eq(left: String, from: i64, to: i64, right: String, start: i64, end: i64) -> bool {
+    let size = to - from
+    if size != end - start { return false }
+    let mut i = 0
+    while i < size {
+        if http_byte(left, from + i) != http_byte(right, start + i) { return false }
+        i += 1
+    }
+    return true
+}
+
+// Higher scores prefer literal segments. A non-wildcard wins a tie.
+// No slices are allocated during matching.
+fn http_route_score(pattern: String, path: String) -> i64 {
+    if pattern == "*" { return if path == "*" { 0 } else { -1 } }
+    if !starts_with(pattern, "/") || !starts_with(path, "/") { return -1 }
+    let pattern_size = byte_len(pattern)
+    let path_size = byte_len(path)
+    let mut p = 1
+    let mut at = 1
+    let mut score = 1
+    while true {
+        let p_end = http_segment_end(pattern, p, pattern_size)
+        let end = http_segment_end(path, at, path_size)
+        let marker = if p < p_end { http_byte(pattern, p) } else { 0 }
+        if marker == 42 {
+            return if p_end == pattern_size && p + 1 < p_end { score - 1 } else { -1 }
+        }
+        if marker == 58 {
+            if p + 1 >= p_end || at == end { return -1 }
+        } else {
+            if !http_range_eq(pattern, p, p_end, path, at, end) { return -1 }
+            score += 2
+        }
+        if p_end == pattern_size || end == path_size {
+            return if p_end == pattern_size && end == path_size { score } else { -1 }
+        }
+        p = p_end + 1
+        at = end + 1
+    }
+    return -1
+}
+
+impl RouteParams {
+    // Names and values are case sensitive. Values are raw path bytes.
+    pub fn param(self, name: String) -> Option[String] {
+        if self.pattern == "" || self.pattern == "*" || name == "" { return None }
+        let p_size = byte_len(self.pattern)
+        let size = byte_len(self.path)
+        let name_size = byte_len(name)
+        let mut p = 1
+        let mut at = 1
+        while p < p_size {
+            let p_end = http_segment_end(self.pattern, p, p_size)
+            let end = http_segment_end(self.path, at, size)
+            let marker = http_byte(self.pattern, p)
+            if (marker == 58 || marker == 42) && http_range_eq(self.pattern, p + 1, p_end, name, 0, name_size) {
+                return Some(http_slice(self.path, at, if marker == 42 { size } else { end }))
+            }
+            p = p_end + 1
+            at = end + 1
+        }
+        return None
+    }
+}
+
+impl RouteMatch {
+    pub fn param(self, name: String) -> Option[String] {
+        return self.params.param(name)
+    }
+
+    pub fn allow(self) -> String {
+        let names: []String = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
+        let mut index = 0
+        let mut allowed = ""
+        while index < names.len {
+            if (self.methods & (1 << index)) != 0 {
+                allowed = if allowed == "" { names[index] } else { allowed ++ ", " ++ names[index] }
+            }
+            index += 1
+        }
+        return allowed
+    }
+}
+
+impl HttpRouter {
+    // The route table and its strings must outlive the router. Among
+    // equally specific routes for the same method, the first route wins.
+    pub fn create(routes: []HttpRoute) -> HttpRouter {
+        return HttpRouter { routes: routes }
+    }
+
+    pub fn lookup(self, method: String, path: String) -> RouteMatch {
+        let mut chosen = RouteMatch {
+            status: 404, route_id: 0, params: RouteParams { pattern: "", path: "" }, methods: 0,
+        }
+        let mut best = -1
+        let mut index = 0
+        while index < self.routes.len {
+            let route = self.routes[index]
+            index += 1
+            let score = http_route_score(route.pattern, path)
+            if score < 0 { continue }
+            chosen.methods = chosen.methods | http_method_bit(route.method)
+            if route.method == method && score > best {
+                best = score
+                chosen.route_id = route.id
+                chosen.params = RouteParams { pattern: route.pattern, path: path }
+            }
+        }
+        chosen.status = if best >= 0 { 200 } else if chosen.methods != 0 { 405 } else { 404 }
+        return chosen
+    }
+
+    pub fn dispatch(self, request: HttpRequest, chain: MiddlewareChain, handler: HttpRouteHandler) -> RoutedResponse {
+        return chain.run(request, self.lookup(request.method, request.path), handler)
+    }
+}
+
+pub struct MiddlewareContext {
+    pub request: HttpRequest,
+    pub request_id: String,
+    pub started_ns: i64,
+}
+
+impl MiddlewareContext {
+    pub fn elapsed_ns(self) -> i64 {
+        return monotonic_now_ns() - self.started_ns
+    }
+}
+
+pub enum MiddlewareStep {
+    Continue(MiddlewareContext),
+    Reply(HttpResponse),
+}
+
+pub type HttpRouteHandler = fn(RouteMatch, MiddlewareContext) -> Result[HttpResponse, HttpErr]
+pub type HttpBefore = fn(MiddlewareContext) -> MiddlewareStep
+pub type HttpAfter = fn(MiddlewareContext, HttpResponse) -> HttpResponse
+pub type HttpRecover = fn(MiddlewareContext, HttpErr) -> HttpResponse
+
+pub struct HttpMiddleware {
+    pub before: HttpBefore,
+    pub after: HttpAfter,
+}
+
+pub struct RoutedResponse {
+    pub response: HttpResponse,
+    pub allow: String,
+}
+
+pub struct MiddlewareChain {
+    hooks: []HttpMiddleware,
+    recover: HttpRecover,
+}
+
+impl MiddlewareChain {
+    // Use function items (or non-capturing callables) and keep the hook slice
+    // alive through dispatch. Before hooks run in registration order.
+    // After hooks unwind in reverse order, including after early replies.
+    pub fn create(hooks: []HttpMiddleware, recover: HttpRecover) -> MiddlewareChain {
+        return MiddlewareChain { hooks: hooks, recover: recover }
+    }
+
+    fn run(self, request: HttpRequest, route: RouteMatch, handler: HttpRouteHandler) -> RoutedResponse {
+        let mut state = MiddlewareContext { request: request, request_id: "", started_ns: monotonic_now_ns() }
+        let mut index = 0
+        let mut reply: Option[HttpResponse] = None
+        while index < self.hooks.len {
+            let before = self.hooks[index].before
+            index += 1
+            match before(state) {
+                MiddlewareStep.Continue(updated) => { state = updated },
+                MiddlewareStep.Reply(response) => { reply = Some(response); break },
+            }
+        }
+        let mut response = reply orelse {
+            if route.status == 404 {
+                HttpResponse.not_found("Not Found")
+            } else if route.status == 405 {
+                HttpResponse { status: 405, content_type: "text/plain; charset=utf-8", body: "Method Not Allowed" }
+            } else {
+                let recover = self.recover
+                handler(route, state) catch |error| { recover(state, error) }
+            }
+        }
+        while index > 0 {
+            index -= 1
+            let after = self.hooks[index].after
+            response = after(state, response)
+        }
+        return RoutedResponse { response: response, allow: if route.status == 405 && response.status == 405 { route.allow() } else { "" } }
     }
 }
