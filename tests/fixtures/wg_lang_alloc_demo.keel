@@ -1,0 +1,141 @@
+//! Wave G1 Lane 4 showcase: multi-element tuples, `Option[T]` annotation
+//! defaults, the `std.alloc` byte allocator layer, `@no_alloc` compliance and
+//! `@unique` move safety in one runnable program.
+
+package wg_lang_alloc_demo
+
+import std.alloc.{Allocator, FaultInjectAllocator, FixedBufferAllocator, Layout, SystemAllocator}
+import std.fmt.{fmt_i64}
+
+// Annotation fields may default to `None` and accept both `Some("...")` and a
+// bare `"..."`, which coerces into `Option[String]`.
+@annotation(targets: [.field]) struct orm {
+    pub col: Option[String] = None,
+    pub pk: bool = false,
+}
+
+struct Account {
+    @orm(col: "user_id", pk: true)
+    pub id: i64,
+    @orm
+    pub name: String,
+    @orm(col: Some("email_address"))
+    pub email: String,
+}
+
+comptime fn orm_layout[T]() -> String {
+    let mut out = ""
+    for i, f in meta.fields[T]() {
+        let tag = f.attr[orm]() orelse orm { col: None, pk: false }
+        if i != 0 { out = out ++ "," }
+        out = out ++ f.name
+        match tag.col {
+            Some(col) => out = out ++ "=" ++ col,
+            None => out = out ++ "=none",
+        }
+        if tag.pk { out = out ++ "*" }
+    }
+    return out
+}
+
+const ACCOUNT_ORM = comptime orm_layout[Account]();
+
+// A linear handle: exactly one owner must release it.
+@unique struct Lease {
+    id: i64,
+}
+
+impl Lease {
+    fn destroy(self) -> void {}
+}
+
+fn release(move lease: Lease) -> i64 {
+    defer lease.destroy()
+    return lease.id
+}
+
+fn make_triple() -> (i64, String, bool) {
+    return (7, "keel", true)
+}
+
+// Bump allocation from a caller-owned buffer, with no heap traffic at all:
+// `pool.alloc` and `Layout.of` are both `@no_alloc`.
+@no_alloc fn bump_count(requests: i64) -> i64 {
+    let mut pool = FixedBufferAllocator.create()
+    let layout = Layout.of(32, 8)
+    let mut served = 0
+    let mut i = 0
+    while i < requests {
+        if let Ok(_) = pool.alloc(layout) { served += 1 }
+        i += 1
+    }
+    let used = pool.used()
+    pool.reset()
+    if pool.used() != 0 { return -1 }
+    if used != served * 32 { return -1 }
+    return served
+}
+
+fn main() -> i64 {
+    // 1. Tuples: literal, projection, destructuring and element-wise equality.
+    let triple: (i64, String, bool) = (7, "keel", true)
+    let (count, label, ready) = make_triple()
+    print_i64(triple.0 + count)
+    println(":" ++ triple.1 ++ ":" ++ label)
+    print_bool(triple.2 && ready)
+    if triple != (7, "keel", true) || triple == (7, "keel", false) { return 1 }
+    let (mut left, right) = (11, 31)
+    left += 1
+    print_i64(left + right)
+
+    // 2. Annotation schema: `Option[String] = None` defaults, bare and
+    //    `Some(...)` arguments, read back through `meta.fields` + `attr`.
+    println(ACCOUNT_ORM)
+    comptime for (i, f) in meta.fields[Account]() {
+        comptime if i == 1 {
+            let tag = f.attr[orm]() orelse orm { col: None, pk: false }
+            match tag.col {
+                Some(_) => assert(false),
+                None => assert(true),
+            }
+            assert(!tag.pk)
+        }
+    }
+    println("annotation defaults ok")
+
+    // 3. std.alloc: rounding, a `@no_alloc` bump allocator, and deterministic
+    //    out-of-memory injection over the system allocator.
+    print_i64(Layout.of(9, 8).aligned_size())
+    print_i64(Layout.of(3, 5).aligned_size())
+    print_i64(bump_count(20))
+    print_i64(bump_count(17))
+    let layout = Layout.of(24, 8)
+    let mut system = FaultInjectAllocator.failing_at(-1)
+    let first = system.alloc(layout)
+    if let Ok(ptr) = first { system.free(ptr, layout) }
+    print_i64(system.live_bytes())
+    let mut oom = FaultInjectAllocator.over(SystemAllocator.create(), 1)
+    let before = oom.alloc(layout)
+    let after = oom.alloc(layout)
+    if let Ok(ptr) = before { oom.free(ptr, layout) }
+    println(match before { Ok(_) => "injected after first ok", Err(_) => "injected too early" })
+    println(match after { Ok(_) => "second ok", Err(_) => "second oom" })
+    print_i64(oom.attempts())
+    print_i64(oom.injected())
+    println("alloc layer ok")
+
+    // 4. `@no_alloc`: `bump_count` above is checked at compile time; the
+    //    negative twin lives in tests/stage1_conformance.
+    println("no_alloc ok")
+
+    // 5. `@unique`: ownership transfer needs `move`, release needs `destroy`.
+    let lease = Lease { id: 99 }
+    let transferred = move lease
+    if release(move transferred) != 99 { return 5 }
+    let local = Lease { id: 5 }
+    defer local.destroy()
+    print_i64(local.id)
+
+    println("wg language + alloc demo PASS")
+    return 0
+}

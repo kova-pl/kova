@@ -528,6 +528,7 @@ verify_stdlib_batteries() {
     verify_stage1 run "$root_dir/tests/fixtures/std_json_typed_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_unique_resources_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_v02_integration_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/wg_lang_alloc_demo.keel" 0
     verify_stage1 run "$root_dir/std/std_test.keel" 0
 }
 
