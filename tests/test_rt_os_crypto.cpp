@@ -132,6 +132,19 @@ int child_command(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::seconds(15));
         return 0;
     }
+#if defined(_WIN32)
+    if (mode == "--console-signal") {
+        // A fresh console confines the broadcast to this test child.
+        if (!FreeConsole() || !AllocConsole()) return 30;
+        int64_t watcher = keel_signal_watch_shutdown();
+        if (watcher <= 0) return 31;
+        bool delivered = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0) &&
+            keel_signal_wait(watcher, deadline(), nullptr) == SIGTERM;
+        keel_signal_close(watcher);
+        FreeConsole();
+        return delivered ? 0 : 32;
+    }
+#endif
     if (mode == "--signal") {
         std::raise(SIGTERM);
         return 18;
@@ -180,12 +193,23 @@ void test_process(const char* exe) {
     require(keel_process_run(signal, 0, 3000000000ULL, nullptr, &signaled.output) == 0 &&
             signaled.output.signal_num == SIGTERM && signaled.output.exit_code == -1 &&
             !signaled.output.timed_out, "report a child terminated by signal");
+#else
+    const char* console_signal[] = {exe, "--console-signal", nullptr};
+    Capture console;
+    require(keel_process_run(console_signal, 0, 10000000000ULL, nullptr, &console.output) == 0 &&
+            console.output.exit_code == 0 && !console.output.timed_out,
+            "deliver real Windows console control event to the isolated child");
 #endif
 
     const char* missing[] = {"keel-test-no-such-program-9c4b", nullptr};
     Capture failed;
-    require(keel_process_run(missing, 0, 100000000, nullptr, &failed.output) == KEEL_OS_ERROR,
-            "missing program returns spawn error");
+    auto status = keel_process_run(missing, 0, 1000000000, nullptr, &failed.output);
+    bool rejected = status == KEEL_OS_ERROR;
+#if !defined(_WIN32)
+    // POSIX also permits the child to report post-spawn exec failure as 127.
+    rejected = rejected || (status == 0 && failed.output.exit_code == 127 && !failed.output.timed_out);
+#endif
+    require(rejected, "missing program fails to execute");
 }
 
 std::vector<uint8_t> hex(std::string_view text) {
