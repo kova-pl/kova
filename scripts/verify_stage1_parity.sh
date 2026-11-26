@@ -722,6 +722,9 @@ verify_stage1_v02() {
     verify_stage1_v02_case check wg_neg_tuple_arity.keel E0202
     verify_stage1_v02_case run wg_pos_annotation_option_field.keel
     verify_stage1_v02_case check wg_neg_annotation_option_type.keel E0803
+    verify_stage1_v02_case run wg_pos_no_alloc_clean.keel
+    verify_stage1_v02_case check wg_neg_no_alloc_violation.keel E0219
+    verify_stage1_v02_case check wg_neg_no_suspend_violation.keel E0220
 
     ((total += 1))
     if verify_wa55_bmeta_closure; then
