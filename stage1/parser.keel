@@ -1188,6 +1188,12 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
     if id < 0 && (str_eq(name, "assert") || str_eq(name, "assert_msg")) {
         return parse_assertion(st, pos, name, operands)
     }
+    if id < 0 && type_args == 0 && str_eq(name, "assert_eq") {
+        return parse_builtin_assert_eq(st, pos)
+    }
+    if id < 0 && type_args == 0 && str_eq(name, "eprintln") {
+        return parse_builtin_eprintln(st, pos)
+    }
     if id < 0 && is_integer_operation(name) {
         return parse_integer_operation(st, pos, name, operands)
     }
@@ -1743,6 +1749,291 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
     infer_signature_type(st, result_source, parameters, args, expected_result)
 }
 
+fn builtin_comparable_type(st: CompilerState, ty: i64) -> bool {
+    if ty < 0 { return false }
+    if is_numeric_type(ty) || ty == 1 || ty == 2 || ty == 16 { return true }
+    return supports_value_equality(st, ty, ivec_new())
+}
+
+fn parse_builtin_assert_eq(st: CompilerState, pos: i64) -> String {
+    let operands: i64 = operand_list()
+    let first_pos: i64 = cur_pos(st)
+    parse_typed_operand(st, operands, -1)
+    flow_value_use(st, first_pos, svec_get(ivec_get(operands, 0), 0), get_last_ty(st), 8)
+    let second_pos: i64 = cur_pos(st)
+    if consume_kind(st, 44) { parse_typed_operand(st, operands, -1) }
+    let _close: bool = expect_kind(st, 41, "`)` after `assert_eq(`")
+    let argc: i64 = svec_len(ivec_get(operands, 0))
+    check_call_arity(st, pos, "assert_eq", 2, argc)
+    set_last_ty(st, 3)
+    if argc != 2 { return "(void)" }
+    flow_value_use(st, second_pos, svec_get(ivec_get(operands, 0), 1), get_last_ty(st), 8)
+    let types: i64 = ivec_get(operands, 2)
+    let mut left_ty: i64 = ivec_get(types, 0)
+    let mut right_ty: i64 = ivec_get(types, 1)
+    if deferred_numeric(left_ty) && !deferred_numeric(right_ty) { left_ty = right_ty }
+    if deferred_numeric(right_ty) && !deferred_numeric(left_ty) { right_ty = left_ty }
+    if deferred_numeric(left_ty) { left_ty = 0 }
+    if deferred_numeric(right_ty) { right_ty = 0 }
+    if left_ty < 0 || right_ty < 0 { return "(void)" }
+    let same: bool = require_type(st, pos, left_ty, right_ty, "argument 2 of `assert_eq`")
+    if !same || !builtin_comparable_type(st, left_ty) {
+        if same {
+            report_error_at(st, pos, "E0202", "`assert_eq` cannot compare values of type " ++ type_name(st, left_ty))
+        }
+        return "(void)"
+    }
+    coerce_operand(st, operands, 0, pos, left_ty, "`assert_eq` argument 1")
+    coerce_operand(st, operands, 1, pos, left_ty, "`assert_eq` argument 2")
+    emit_operand_preludes(st, operands, -1)
+    let left: String = svec_get(ivec_get(operands, 0), 0)
+    let right: String = svec_get(ivec_get(operands, 0), 1)
+    let equal: String = value_equality_expr(st, left_ty, left, right)
+    set_last_ty(st, 3)
+    return "(ASSERT " ++ equal ++ " (str \"assertion failed\"))"
+}
+
+fn parse_builtin_eprintln(st: CompilerState, pos: i64) -> String {
+    request_builtin_support(st, 2)
+    let operands: i64 = operand_list()
+    parse_typed_operand(st, operands, 1)
+    let _close: bool = expect_kind(st, 41, "`)` after `eprintln(`")
+    let argc: i64 = svec_len(ivec_get(operands, 0))
+    check_call_arity(st, pos, "eprintln", 1, argc)
+    coerce_operand(st, operands, 0, pos, 1, "`eprintln` argument")
+    let args: String = emit_arguments(st, operands)
+    set_last_ty(st, 3)
+    return "(call keel_eprintln" ++ args ++ ")"
+}
+
+fn request_builtin_support(st: CompilerState, flag: i64) {
+    let mask: i64 = read_state_cell(st.builtin_methods)
+    if flag == 1 && mask % 2 == 0 { write_state_cell(st.builtin_methods, mask + 1) }
+    if flag == 2 && (mask / 2) % 2 == 0 { write_state_cell(st.builtin_methods, mask + 2) }
+}
+
+fn install_builtin_support(st: CompilerState) {
+    let mask: i64 = read_state_cell(st.builtin_methods)
+    if mask == 0 { return }
+    let saved: i64 = read_state_cell(st.pos)
+    if mask % 2 == 1 { install_string_method_support(st) }
+    if (mask / 2) % 2 == 1 { install_eprintln_support(st) }
+    write_state_cell(st.pos, saved)
+}
+
+fn install_string_method_support(st: CompilerState) {
+    if lookup_fn(st, "__keel_str_contains") >= 0 { return }
+    let mut source: String = ""
+    if lookup_fn(st, "keel_str_byte_len") < 0 {
+        source = source ++ "extern \"c\" fn keel_str_byte_len(s: String) -> i64\n"
+    }
+    if lookup_fn(st, "keel_str_byte_at_known") < 0 {
+        source = source ++ "extern \"c\" fn keel_str_byte_at_known(s: String, len: i64, idx: i64) -> i64\n"
+    }
+    source = source ++
+        "fn __keel_str_matches(s: String, n: i64, needle: String, m: i64, start: i64) -> bool {\n" ++
+        "  let mut offset = 0\n" ++
+        "  while offset < m {\n" ++
+        "    let at = unsafe { keel_str_byte_at_known(s, n, start + offset) }\n" ++
+        "    let want = unsafe { keel_str_byte_at_known(needle, m, offset) }\n" ++
+        "    if at != want { return false }\n" ++
+        "    offset += 1\n" ++
+        "  }\n" ++
+        "  return true\n" ++
+        "}\n" ++
+        "pub fn __keel_str_contains(s: String, needle: String) -> bool {\n" ++
+        "  let n = unsafe { keel_str_byte_len(s) }\n" ++
+        "  let m = unsafe { keel_str_byte_len(needle) }\n" ++
+        "  if m == 0 { return true }\n" ++
+        "  if m > n { return false }\n" ++
+        "  let mut start = 0\n" ++
+        "  while start + m <= n {\n" ++
+        "    if __keel_str_matches(s, n, needle, m, start) { return true }\n" ++
+        "    start += 1\n" ++
+        "  }\n" ++
+        "  return false\n" ++
+        "}\n" ++
+        "pub fn __keel_str_starts_with(s: String, prefix: String) -> bool {\n" ++
+        "  let n = unsafe { keel_str_byte_len(s) }\n" ++
+        "  let m = unsafe { keel_str_byte_len(prefix) }\n" ++
+        "  if m > n { return false }\n" ++
+        "  return __keel_str_matches(s, n, prefix, m, 0)\n" ++
+        "}\n" ++
+        "pub fn __keel_str_ends_with(s: String, suffix: String) -> bool {\n" ++
+        "  let n = unsafe { keel_str_byte_len(s) }\n" ++
+        "  let m = unsafe { keel_str_byte_len(suffix) }\n" ++
+        "  if m > n { return false }\n" ++
+        "  return __keel_str_matches(s, n, suffix, m, n - m)\n" ++
+        "}\n"
+    let start: i64 = recipe_module(st, source, "<built-in String methods>", "std.string")
+    collect_signatures(st, start, ivec_new())
+}
+
+fn install_eprintln_support(st: CompilerState) {
+    if lookup_fn(st, "keel_eprintln") >= 0 { return }
+    let source: String = "extern \"c\" fn keel_eprintln(s: String)\n"
+    let start: i64 = recipe_module(st, source, "<built-in eprintln>", "std.io")
+    collect_signatures(st, start, ivec_new())
+}
+
+fn parse_builtin_method(st: CompilerState, pos: i64, receiver_ty: i64, receiver: String, name: String, explicit: i64) -> String {
+    if explicit != 0 { return "" }
+    let kind: i64 = aggregate_kind(st, receiver_ty)
+    if receiver_ty == 5 || kind == 4 { return parse_option_method(st, pos, receiver_ty, receiver, name) }
+    if kind == 5 { return parse_result_method(st, pos, receiver_ty, receiver, name) }
+    if receiver_ty == 1 { return parse_string_method(st, pos, receiver, name) }
+    if kind == 18 || kind == 20 { return parse_slice_method(st, pos, receiver_ty, receiver, name) }
+    return ""
+}
+
+fn parse_no_argument_method(st: CompilerState, pos: i64, name: String) -> bool {
+    if peek_kind(st) == 41 {
+        advance(st)
+        return true
+    }
+    report_error_at(st, pos, "E0202", "`" ++ name ++ "` does not take arguments")
+    return false
+}
+
+fn parse_option_method(st: CompilerState, pos: i64, ty: i64, receiver: String, name: String) -> String {
+    let payload: i64 = option_payload_type(st, ty)
+    if payload < 0 { return "" }
+    let known: bool = str_eq(name, "is_some") || str_eq(name, "is_none") || str_eq(name, "unwrap_or")
+    if known { flow_value_use(st, pos, receiver, ty, 9) }
+    if str_eq(name, "is_some") || str_eq(name, "is_none") {
+        if !parse_no_argument_method(st, pos, name) {
+            set_last_ty(st, -1)
+            return "(bool 0)"
+        }
+        let subject: String = temporary_value(st, ty, receiver)
+        let mut present: String = "(bool 1)"
+        let mut missing: String = "(bool 0)"
+        if str_eq(name, "is_none") {
+            present = "(bool 0)"
+            missing = "(bool 1)"
+        }
+        set_last_ty(st, 2)
+        return "(match_expr bool " ++ subject ++ " (arm " ++ option_pattern(st, "_", payload) ++ " " ++
+            present ++ ") (default " ++ missing ++ "))"
+    }
+    if str_eq(name, "unwrap_or") {
+        let operands: i64 = operand_list()
+        parse_typed_operand(st, operands, payload)
+        let _close: bool = expect_kind(st, 41, "`)` after `unwrap_or(`")
+        let argc: i64 = svec_len(ivec_get(operands, 0))
+        check_call_arity(st, pos, name, 1, argc)
+        coerce_operand(st, operands, 0, pos, payload, "`unwrap_or` default")
+        let value: String = svec_get(ivec_get(operands, 0), 0)
+        let prelude: String = svec_get(ivec_get(operands, 1), 0)
+        set_last_ty(st, payload)
+        let subject: String = temporary_value(st, ty, receiver)
+        return "(orelse " ++ subject ++ " " ++ kir_branch(prelude, value) ++ ")"
+    }
+    return ""
+}
+
+fn parse_result_method(st: CompilerState, pos: i64, ty: i64, receiver: String, name: String) -> String {
+    let ok: i64 = type_component(st, ty, 0)
+    let err: i64 = type_component(st, ty, 1)
+    let known: bool = str_eq(name, "is_ok") || str_eq(name, "is_err") || str_eq(name, "unwrap_or")
+    if known { flow_value_use(st, pos, receiver, ty, 9) }
+    let ok_arm: String = "ok:_:" ++ ty_to_kir(st, ok)
+    let err_arm: String = "err:_:" ++ ty_to_kir(st, err)
+    if str_eq(name, "is_ok") || str_eq(name, "is_err") {
+        if !parse_no_argument_method(st, pos, name) {
+            set_last_ty(st, -1)
+            return "(bool 0)"
+        }
+        let subject: String = temporary_value(st, ty, receiver)
+        let mut present: String = "(bool 1)"
+        let mut missing: String = "(bool 0)"
+        if str_eq(name, "is_err") {
+            present = "(bool 0)"
+            missing = "(bool 1)"
+        }
+        set_last_ty(st, 2)
+        return "(match_expr bool " ++ subject ++ " (arm " ++ ok_arm ++ " " ++ present ++ ") (arm " ++
+            err_arm ++ " " ++ missing ++ "))"
+    }
+    if str_eq(name, "unwrap_or") {
+        let operands: i64 = operand_list()
+        parse_typed_operand(st, operands, ok)
+        let _close: bool = expect_kind(st, 41, "`)` after `unwrap_or(`")
+        let argc: i64 = svec_len(ivec_get(operands, 0))
+        check_call_arity(st, pos, name, 1, argc)
+        coerce_operand(st, operands, 0, pos, ok, "`unwrap_or` default")
+        let value: String = svec_get(ivec_get(operands, 0), 0)
+        let prelude: String = svec_get(ivec_get(operands, 1), 0)
+        set_last_ty(st, ok)
+        let subject: String = temporary_value(st, ty, receiver)
+        let binding: String = new_temporary(st)
+        let fallback: String = kir_branch(prelude, value)
+        return "(match_expr " ++ ty_to_kir(st, ok) ++ " " ++ subject ++ " (arm ok:" ++ binding ++ ":" ++
+            ty_to_kir(st, ok) ++ " (var " ++ binding ++ ")) (arm " ++ err_arm ++ " " ++ fallback ++ "))"
+    }
+    return ""
+}
+
+fn parse_string_method(st: CompilerState, pos: i64, receiver: String, name: String) -> String {
+    if str_eq(name, "len") {
+        if !parse_no_argument_method(st, pos, name) {
+            set_last_ty(st, -1)
+            return "(int 0)"
+        }
+        set_last_ty(st, 0)
+        return slice_expression(st, 1, "SLICE_LEN", " " ++ receiver)
+    }
+    if str_eq(name, "is_empty") {
+        if !parse_no_argument_method(st, pos, name) {
+            set_last_ty(st, -1)
+            return "(bool 0)"
+        }
+        set_last_ty(st, 2)
+        return "(bin == " ++ slice_expression(st, 1, "SLICE_LEN", " " ++ receiver) ++ " (int 0))"
+    }
+    let mut helper: String = ""
+    if str_eq(name, "contains") { helper = "__keel_str_contains" }
+    if str_eq(name, "starts_with") { helper = "__keel_str_starts_with" }
+    if str_eq(name, "ends_with") { helper = "__keel_str_ends_with" }
+    if str_eq(helper, "") { return "" }
+    request_builtin_support(st, 1)
+    let operands: i64 = operand_list()
+    add_operand(operands, receiver, "", 1)
+    parse_typed_operand(st, operands, 1)
+    let _close: bool = expect_kind(st, 41, "`)` after `" ++ name ++ "(`")
+    let argc: i64 = svec_len(ivec_get(operands, 0)) - 1
+    check_call_arity(st, pos, name, 1, argc)
+    coerce_operand(st, operands, 1, pos, 1, "`" ++ name ++ "` argument")
+    let args: String = emit_arguments(st, operands)
+    set_last_ty(st, 2)
+    return "(call " ++ helper ++ args ++ ")"
+}
+
+fn parse_slice_method(st: CompilerState, pos: i64, ty: i64, receiver: String, name: String) -> String {
+    if str_eq(name, "len") {
+        if !parse_no_argument_method(st, pos, name) {
+            set_last_ty(st, -1)
+            return "(int 0)"
+        }
+        set_last_ty(st, 0)
+        if aggregate_kind(st, ty) == 20 {
+            return "(int " ++ i64_text(type_component(st, ty, 1)) ++ ")"
+        }
+        return slice_expression(st, ty, "SLICE_LEN", " " ++ receiver)
+    }
+    if str_eq(name, "is_empty") {
+        if !parse_no_argument_method(st, pos, name) {
+            set_last_ty(st, -1)
+            return "(bool 0)"
+        }
+        set_last_ty(st, 2)
+        let mut length: String = "(int " ++ i64_text(type_component(st, ty, 1)) ++ ")"
+        if aggregate_kind(st, ty) != 20 { length = slice_expression(st, ty, "SLICE_LEN", " " ++ receiver) }
+        return "(bin == " ++ length ++ " (int 0))"
+    }
+    return ""
+}
+
 fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, instance: bool) -> String {
     let pos: i64 = cur_pos(st)
     let name: String = peek_text(st)
@@ -1762,6 +2053,10 @@ fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, inst
     if !expect_kind(st, 40, "`(` before method arguments") {
         set_last_ty(st, -1)
         return "(void)"
+    }
+    if instance {
+        let builtin: String = parse_builtin_method(st, pos, receiver_ty, receiver, name, explicit)
+        if !str_eq(builtin, "") { return builtin }
     }
     if aggregate_kind(st, receiver_ty) == 8 {
         return parse_dyn_call(st, pos, receiver_ty, receiver, name, explicit)
