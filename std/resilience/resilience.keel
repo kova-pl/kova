@@ -3,6 +3,7 @@
 package std.resilience
 
 import std.cache
+import std.task.{monotonic_now_ns}
 
 // Starts full. One owner uses the bucket serially and calls destroy once.
 pub struct TokenBucket {
@@ -42,6 +43,10 @@ impl TokenBucket {
         self.words.store(0, (credit / scale) as i64)
         self.words.store(1, (credit % scale) as i64)
         return admitted
+    }
+
+    pub fn allow_now(self) -> bool {
+        return self.allow(monotonic_now_ns())
     }
 
     pub fn destroy(self) -> void { self.words.destroy() }
@@ -109,6 +114,14 @@ impl CircuitBreaker {
         self.words.store(0, 1)
     }
 
+    pub fn allow_now(self) -> bool {
+        return self.allow(monotonic_now_ns())
+    }
+
+    pub fn record_failure_now(self) -> void {
+        self.record_failure(monotonic_now_ns())
+    }
+
     pub fn destroy(self) -> void { self.words.destroy() }
 }
 
@@ -123,4 +136,65 @@ pub fn backoff_delay_ms(attempt: i64, base_ms: i64, max_ms: i64) -> i64 {
         remaining -= 1
     }
     return if delay < max_ms { delay } else { max_ms }
+}
+
+fn splitmix64(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9E3779B97F4A7C15)
+    let mut mixed = value
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D049BB133111EB)
+    return mixed ^ (mixed >> 31)
+}
+
+// Full jitter is deterministic for a given seed but spreads attempts over
+// [0, backoff_delay_ms(...)], avoiding synchronized retry waves.
+pub fn jitter_backoff_ms(attempt: i64, base_ms: i64, max_ms: i64, seed: u64) -> i64 {
+    let ceiling = backoff_delay_ms(attempt, base_ms, max_ms)
+    if ceiling <= 0 {
+        return 0
+    }
+    let stream = attempt as u64
+    let mixed = splitmix64(seed ^ splitmix64(stream))
+    return (mixed % (ceiling as u64).wrapping_add(1)) as i64
+}
+
+pub struct RetryPolicy {
+    pub max_attempts: i64,
+    pub base_ms: i64,
+    pub max_ms: i64,
+}
+
+impl RetryPolicy {
+    pub fn create(max_attempts: i64, base_ms: i64, max_ms: i64) -> RetryPolicy {
+        return RetryPolicy {
+            max_attempts: max_attempts,
+            base_ms: base_ms,
+            max_ms: max_ms,
+        }
+    }
+
+    pub fn delay_for_attempt(self, attempt: i64) -> i64 {
+        return backoff_delay_ms(attempt, self.base_ms, self.max_ms)
+    }
+
+    pub fn jitter_delay_for_attempt(self, attempt: i64, seed: u64) -> i64 {
+        return jitter_backoff_ms(attempt, self.base_ms, self.max_ms, seed)
+    }
+}
+
+// Attempts are zero-based. A non-positive max_attempts still runs once.
+pub fn retry_sync[T, E](policy: RetryPolicy, op: fn(i64) -> Result[T, E]) -> Result[T, E] {
+    let limit = if policy.max_attempts > 0 { policy.max_attempts } else { 1 }
+    let mut attempt = 0
+    while true {
+        match op(attempt) {
+            Ok(value) => { return Ok(value) },
+            Err(err) => {
+                attempt += 1
+                if attempt >= limit {
+                    return Err(err)
+                }
+            },
+        }
+    }
 }
