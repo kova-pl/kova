@@ -727,7 +727,6 @@ impl ConnPool {
     }
 
     pub fn acquire(self) -> Option[TcpStream] {
-        if self.state[0].closed { return None }
         self.gate.lock()
         defer self.gate.unlock()
         if self.state[0].closed { return None }
@@ -741,10 +740,6 @@ impl ConnPool {
 
     pub fn release(self, mut stream: TcpStream) -> void {
         if stream.fd < 0 { return }
-        if self.state[0].closed {
-            stream.close()
-            return
-        }
         self.gate.lock()
         defer self.gate.unlock()
         if self.state[0].closed {
@@ -774,10 +769,6 @@ impl ConnPool {
 
     pub fn release_poisoned(self, mut stream: TcpStream) -> void {
         if stream.fd < 0 { return }
-        if self.state[0].closed {
-            stream.close()
-            return
-        }
         self.gate.lock()
         defer self.gate.unlock()
         if self.state[0].closed {
@@ -817,7 +808,6 @@ impl ConnPool {
     }
 
     pub fn idle_count(self) -> i64 {
-        if self.state[0].closed { return 0 }
         self.gate.lock()
         defer self.gate.unlock()
         if self.state[0].closed { return 0 }
@@ -826,7 +816,6 @@ impl ConnPool {
 
     // Counts poisoned streams and streams dropped because the idle pool was full.
     pub fn evicted_count(self) -> i64 {
-        if self.state[0].closed { return self.state[0].evicted_count }
         self.gate.lock()
         defer self.gate.unlock()
         if self.state[0].closed { return self.state[0].evicted_count }
@@ -834,8 +823,9 @@ impl ConnPool {
     }
 
     pub fn close(self) -> void {
-        if self.state[0].closed { return }
         self.gate.lock()
+        defer self.gate.unlock()
+        if self.state[0].closed { return }
         let mut cursor = self.state[0].idle
         while cursor.len > 0 {
             let mut stream = TcpStream { fd: cursor[0].fd }
@@ -846,7 +836,12 @@ impl ConnPool {
         self.state[0].idle = []
         self.state[0].unused = []
         self.state[0].idle_count = 0
-        self.gate.unlock()
+    }
+
+    // Releases the pool mutex. Call only after close() and after every task
+    // that used the pool has joined; no pool operation may follow.
+    pub fn teardown(self) -> void {
+        self.close()
         self.gate.destroy()
     }
 }
