@@ -27,7 +27,7 @@ fn parse_primary(st: CompilerState) -> String {
     if branch_hint_start(st) {
         return parse_branch_hint(st)
     }
-    if k == 24 { return parse_template(st) }
+    if k == 24 { return track_string_allocation(st, parse_template(st)) }
     if k == 91 { return parse_slice_literal(st) }
     if at_kw(st, "comptime") {
         let pos: i64 = cur_pos(st)
@@ -144,7 +144,7 @@ fn parse_primary(st: CompilerState) -> String {
             if type_args == 0 && (str_eq(name, "Some") || str_eq(name, "Ok") || str_eq(name, "Err")) {
                 return parse_constructor(st, pos, name)
             }
-            return parse_call(st, pos, name, type_args)
+            return track_string_allocation(st, parse_call(st, pos, name, type_args))
         }
         let template: i64 = lookup_function_template(st, name)
         if type_args != 0 && template != 0 {
@@ -180,7 +180,7 @@ fn parse_primary(st: CompilerState) -> String {
             if kind == 3 && (lookup_member(st, ty, peek_text(st)) >= 0 || peek_kind_at(st, 1) != 40) {
                 return parse_enum_literal(st, ty)
             }
-            return parse_method_call(st, ty, "", false)
+            return track_string_allocation(st, parse_method_call(st, ty, "", false))
         }
         if (kind == 1 || kind == 2) && peek_kind(st) == 123 && (var_id < 0 || peek_kind_at(st, 1) == 20 || peek_kind_at(st, 2) == 58) {
             if alias == 0 && type_args == 0 {
@@ -670,7 +670,7 @@ fn parse_postfix_tail(st: CompilerState, initial: String) -> String {
         if peek_kind(st) == 40 && callable_type(st, get_last_ty(st)) {
             let pos: i64 = cur_pos(st)
             advance(st)
-            value = parse_indirect_call(st, pos, get_last_ty(st), value)
+            value = track_string_allocation(st, parse_indirect_call(st, pos, get_last_ty(st), value))
             continue
         }
         if peek_kind(st) == 91 {
@@ -696,7 +696,7 @@ fn parse_postfix_tail(st: CompilerState, initial: String) -> String {
         } else {
             value = resolve_numeric(st, value, -1)
             if peek_kind_at(st, 1) == 40 || (peek_kind_at(st, 1) == 91 && lookup_member(st, pointee_type(st, get_last_ty(st)), peek_text(st)) < 0) {
-                value = parse_method_call(st, get_last_ty(st), value, true)
+                value = track_string_allocation(st, parse_method_call(st, get_last_ty(st), value, true))
             } else {
                 value = parse_field(st, value)
             }
@@ -1595,6 +1595,17 @@ fn remember_placement(st: CompilerState, value: String, depth: i64) {
     }
 }
 
+fn track_string_allocation(st: CompilerState, value: String) -> String {
+    let depth: i64 = read_state_cell(st.ambient_manager_depth)
+    let ty: i64 = get_last_ty(st)
+    if depth == 0 || !type_contains_string(st, ty) {
+        return value
+    }
+    let temporary: String = temporary_value(st, ty, value)
+    remember_placement(st, temporary, depth)
+    return temporary
+}
+
 fn contains_expression(value: String, expression: String) -> bool {
     let width: i64 = str_len(expression)
     let mut i: i64 = 0
@@ -1773,7 +1784,11 @@ fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: 
         }
         return equal
     }
-    return "(bin " ++ token_text(st, pos) ++ " " ++ left ++ " " ++ right ++ ")"
+    let expression: String = "(bin " ++ token_text(st, pos) ++ " " ++ left ++ " " ++ right ++ ")"
+    if kind == 17 {
+        return track_string_allocation(st, expression)
+    }
+    return expression
 }
 
 fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, min_prec: i64) -> String {
