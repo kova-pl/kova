@@ -1,4 +1,5 @@
 #include "keel/build/fetch.hpp"
+#include "keel/build/global_cache.hpp"
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/literals.hpp"
 #include "keel/sema/json.hpp"
@@ -16,6 +17,7 @@
 #include <process.h>
 #else
 #include <spawn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <cerrno>
 extern char** environ;
@@ -350,6 +352,28 @@ fs::path checkout_path(const fs::path& cache, const std::string& name, std::stri
     return cache / (name + "-" + std::string(commit.substr(0, 12)));
 }
 
+std::string package_hash_hex(std::string_view hash) {
+    if (hash.starts_with("blake3-")) hash.remove_prefix(7);
+    return std::string(hash);
+}
+
+void seal_package_files(const fs::path& root) {
+    std::error_code error;
+    for (auto it = fs::recursive_directory_iterator(root, error);
+         !error && it != fs::recursive_directory_iterator(); ++it) {
+        std::error_code entry_error;
+        if (!it->is_regular_file(entry_error) || entry_error) continue;
+#ifdef _WIN32
+        const auto attributes = GetFileAttributesW(it->path().c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES) {
+            (void)SetFileAttributesW(it->path().c_str(), attributes | FILE_ATTRIBUTE_READONLY);
+        }
+#else
+        (void)::chmod(it->path().c_str(), 0444);
+#endif
+    }
+}
+
 std::string git_tree_digest(const fs::path& root) {
     const auto digest = compute_package_tree_hash(root.string(), {});
     if (digest.empty()) throw std::runtime_error("cannot hash Git dependency tree: " + root.string());
@@ -372,6 +396,18 @@ public:
         : root_(std::move(root)), options_(options), prior_(std::move(prior)) {
         const char* cache = std::getenv("KEEL_CACHE_DIR");
         cache_ = (root_ / (cache && *cache ? fs::path(cache) : fs::path(".keel-cache"))).lexically_normal();
+        const char* global = std::getenv("KEEL_GLOBAL_CACHE_DIR");
+        const char* opt_in = std::getenv("KEEL_GLOBAL_CACHE");
+        const bool explicit_global = global && *global;
+        const bool opted_in = opt_in && *opt_in && std::string_view(opt_in) != "0" &&
+                              std::string_view(opt_in) != "false";
+        global_packages_ = explicit_global || (!(cache && *cache) && opted_in);
+        if (global_packages_) {
+            package_root_ = explicit_global ? fs::path(global) : resolve_global_cache_root();
+            std::error_code error;
+            const auto canonical = fs::weakly_canonical(package_root_, error);
+            package_root_ = error ? package_root_.lexically_normal() : canonical;
+        }
     }
 
     void resolve(Manifest& root_manifest, const GitSources& root_git) {
@@ -406,10 +442,18 @@ private:
 
     fs::path git_checkout(const ManifestDependency& dep, const GitSource& source, const GitLocation& location,
                           const LockEntry* pin, std::string& revision, std::string& hash) {
+        const auto cached_path = [&](std::string_view package_hash, std::string_view commit) {
+            if (!global_packages_) return checkout_path(cache_, dep.package, commit);
+            const auto hex = package_hash_hex(package_hash);
+            if (hex.size() != 64 || hex.find_first_not_of("0123456789abcdef") != std::string::npos) {
+                throw std::runtime_error("invalid global package hash for " + dep.package);
+            }
+            return GlobalCacheLayout(package_root_).package_path(hex);
+        };
         if (pin) {
             revision = pin->git_revision;
             if (!commit_id(revision)) throw std::runtime_error("invalid Git commit pin for " + dep.package);
-            const auto cached = checkout_path(cache_, dep.package, revision);
+            const auto cached = cached_path(pin->hash, revision);
             if (fs::exists(fs::symlink_status(cached))) {
                 (void)real_package(cached);
                 hash = git_tree_digest(cached);
@@ -419,9 +463,11 @@ private:
         }
         if (options_.offline) throw std::runtime_error("offline Git dependency is missing from cache: " + dep.package);
 
-        fs::create_directories(cache_);
-        if (cache_ != fs::canonical(cache_)) throw std::runtime_error("Git cache path contains a symbolic link");
-        FetchScratch staging(cache_);
+        const auto staging_root = global_packages_ ? package_root_ : cache_;
+        fs::create_directories(staging_root);
+        if (fs::is_symlink(fs::symlink_status(staging_root)))
+            throw std::runtime_error("Git cache path contains a symbolic link");
+        FetchScratch staging(staging_root);
         const auto checkout = staging.path / "checkout";
         run_fetch_git({"clone", "--quiet", "--no-checkout", "--no-local", "--template=", "--",
                        location.remote, checkout.string()});
@@ -444,13 +490,19 @@ private:
         hash = git_tree_digest(checkout);
         if (pin && hash != pin->hash) throw std::runtime_error("Git digest mismatch for " + dep.package);
 
-        const auto cached = checkout_path(cache_, dep.package, revision);
+        const auto cached = cached_path(hash, revision);
+        if (global_packages_) {
+            fs::create_directories(cached.parent_path());
+            seal_package_files(checkout);
+        }
         std::error_code rename_error;
         fs::rename(checkout, cached, rename_error);
         if (rename_error) {
             if (!fs::is_directory(fs::symlink_status(cached))) throw fs::filesystem_error("publish checkout", checkout, cached, rename_error);
             (void)real_package(cached);
             if (git_tree_digest(cached) != hash) throw std::runtime_error("Git cache collision for " + dep.package);
+        } else if (global_packages_) {
+            seal_package_files(cached);
         }
         return cached;
     }
@@ -545,6 +597,8 @@ private:
     }
 
     fs::path root_, cache_;
+    fs::path package_root_;
+    bool global_packages_ = false;
     FetchOptions options_;
     Lockfile prior_;
     std::set<fs::path> visiting_;

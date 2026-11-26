@@ -1146,6 +1146,46 @@ void test_cache_cli() {
           "clean removes entries after clearing read-only bits");
 }
 
+void test_fetch_global_package_cache() {
+    TempDir tmp;
+    const auto global = tmp.path / "global";
+    const auto global_text = global.string();
+    EnvGuard global_cache_dir("KEEL_GLOBAL_CACHE_DIR", global_text.c_str());
+    EnvGuard cache_dir("KEEL_CACHE_DIR", nullptr);
+    EnvGuard global_opt_in("KEEL_GLOBAL_CACHE", nullptr);
+
+    const auto app = tmp.path / "app";
+    const auto original_dir = fs::current_path();
+    struct RestoreDirectory {
+        fs::path path;
+        ~RestoreDirectory() { std::error_code ignored; fs::current_path(path, ignored); }
+    } restore{original_dir};
+    fs::current_path(tmp.path);
+    const auto git = [](const char* command) { check(std::system(command) == 0, command); };
+    git("git init -q --bare remote.git");
+    git("git init -q -b main work");
+    write_file("work/keel.mod", R"(.{name: "remote"})");
+    write_file("work/src/lib.keel", "package remote\npub fn answer() -> i64 { 42 }\n");
+    git("git -C work add .");
+    git("git -C work -c user.name=Keel -c user.email=keel@example.invalid -c commit.gpgsign=false commit -qm first");
+    git("git -C work push -q ../remote.git main");
+    git("git --git-dir=remote.git symbolic-ref HEAD refs/heads/main");
+    write_file(app / "keel.mod", R"(.{name: "app", deps: .{remote: .{git = "../remote.git", branch = "main"}}})");
+
+    std::string error;
+    check(fetch_dependencies(app, {}, error), error);
+    Lockfile lock;
+    check(read_fetch_lock(app / "keel.lock", lock, error) && lock.entries.size() == 1, error);
+    const auto& hash = lock.entries.front().hash;
+    check(hash.starts_with("blake3-") && hash.size() == 71, "lock records a content hash");
+    const auto hex = hash.substr(7);
+    const auto package = GlobalCacheLayout(global).package_path(hex);
+    check(package.parent_path().filename().string() == hex.substr(0, 2), "2-char package shard");
+    check(fs::is_regular_file(package / "src/lib.keel"), "package published into the global cache");
+    check(is_read_only(package / "src/lib.keel"), "global package files are read-only");
+    check(fetch_dependencies(app, {.offline = true}, error), "offline fetch reuses the global package");
+}
+
 void test_keelc_tidy() {
     TempDir tmp;
     const auto app = tmp.path / "app";
@@ -1335,6 +1375,7 @@ int main() {
         test_registry_and_lockfile();
         test_fetch_path_dependencies();
         test_fetch_git_dependencies();
+        test_fetch_global_package_cache();
         test_tidy_transitive_lock_hygiene();
         test_build_graph();
         test_action_cache();
