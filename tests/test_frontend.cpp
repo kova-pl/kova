@@ -4,14 +4,17 @@
 #include "keel/frontend/parser.hpp"
 #include "keel/frontend/formatter.hpp"
 #include "keel/common/source.hpp"
+#include "../src/driver/fmt_tool.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -199,15 +202,7 @@ value
         for (const auto& entry : std::filesystem::recursive_directory_iterator(root / dir)) {
             if (!entry.is_regular_file() || entry.path().extension() != ".keel") continue;
             const auto relative = std::filesystem::relative(entry.path(), root).generic_string();
-            // The C++ frontend intentionally tracks the v0.1 grammar. Wave 2
-            // stdlib sources are formatted and checked by canonical Stage 1 in
-            // scripts/verify_stage1_parity.sh.
-            if (relative == "std/collections/collections.keel" ||
-                relative == "std/fs/fs.keel" ||
-                relative == "std/http/http.keel" ||
-                relative == "std/json/json.keel") {
-                continue;
-            }
+            (void)relative;
             const auto path = entry.path().string();
             const auto once = format_source({path, read_file(path)});
             check(format_source({path, once}) == once, ("idempotent formatting for " + path).c_str());
@@ -314,6 +309,310 @@ void test_template_scanner() {
     }
 }
 
+void test_v02_syntax_formatting() {
+    const keel::SourceFile source("v02-format.keel", R"KEEL(package demo.app
+
+@derive ( Display , Debug , Json )
+struct Slot {
+    key: i64,
+    value: i64,
+}
+
+fn slice_span(s: String, a: i64, b: i64) -> String {
+    return s[ a .. b ]
+}
+
+fn visit(map: HashMap[i64, i64]) -> void {
+    for(k ,v)in map {
+        let _ = k
+        let _ = v
+    }
+}
+
+fn increment() -> Fn {
+    return move| x : i64 |-> i64 { x + 1 }
+}
+
+fn empty() -> Fn {
+    return ||{ 1 }
+}
+
+fn size() -> i64 {
+    return sizeof [ Slot ] ( )
+}
+
+fn ok() -> Result[i64, Err] {
+    return Ok()
+}
+
+fn bytes() -> Bytes {
+    return Bytes
+}
+
+fn pointer(data: *mut u8) -> *mut u8 {
+    return data as *mut u8
+}
+)KEEL");
+    const auto formatted = format_source(source);
+    check(formatted.find("@derive(Display, Debug, Json)") != std::string::npos,
+          "fmt keeps @derive list canonical");
+    check(formatted.find("s[a..b]") != std::string::npos, "fmt keeps slice ranges tight");
+    check(formatted.find("for (k, v) in map") != std::string::npos, "fmt keeps tuple loop bindings");
+    check(formatted.find("move |x: i64| -> i64 { x + 1 }") != std::string::npos,
+          "fmt keeps capturing closure pipes tight");
+    check(formatted.find("return || { 1 }") != std::string::npos, "fmt keeps zero-arg closures");
+    check(formatted.find("sizeof[Slot]()") != std::string::npos, "fmt keeps generic calls tight");
+    check(formatted.find("return Ok()") != std::string::npos, "fmt keeps bare Ok() calls tight");
+    check(formatted.find("return Bytes") != std::string::npos, "fmt keeps bare Bytes types");
+    check(formatted.find("*mut u8") != std::string::npos, "fmt keeps pointer mutability tight");
+    check(formatted.find("* mut") == std::string::npos, "fmt never splits pointer mutability");
+    check(format_source({source.path(), formatted}) == formatted,
+          "v0.2 syntax formats idempotently");
+}
+
+void test_import_sorting_and_grouping() {
+    const keel::SourceFile source("imports.keel", R"KEEL(package demo.imports
+
+import model
+import std.json
+// keep me attached
+import std.mem
+import std.json
+import pricing
+
+fn run() -> i64 {
+    return 1
+}
+)KEEL");
+    const auto formatted = format_source(source);
+    const auto json_position = formatted.find("import std.json");
+    const auto mem_position = formatted.find("import std.mem");
+    const auto model_position = formatted.find("import model");
+    const auto pricing_position = formatted.find("import pricing");
+    check(json_position != std::string::npos && mem_position != std::string::npos,
+          "std imports are preserved");
+    check(json_position < mem_position, "std imports are sorted alphabetically");
+    check(mem_position < model_position && model_position < pricing_position,
+          "non-std imports follow std imports and are sorted");
+    check(formatted.find("// keep me attached") != std::string::npos,
+          "attached import comments survive sorting");
+    check(formatted.find("import std.json", json_position + 1) == std::string::npos,
+          "duplicate imports are removed");
+    const auto group_gap = formatted.find("import std.mem\n\nimport model");
+    check(group_gap != std::string::npos, "std and local import groups are separated by a blank line");
+    check(format_source({source.path(), formatted}) == formatted, "import sorting is idempotent");
+}
+
+void test_long_line_wrapping() {
+    const keel::SourceFile source("wrapping.keel", R"KEEL(package demo.wrapping
+
+fn wide(first_parameter: i64, second_parameter: i64, third_parameter: i64, fourth_parameter: i64, fifth_parameter: i64) -> i64 {
+    let record = Record { first_field: first_parameter, second_field: second_parameter, third_field: third_parameter, fourth_field: fourth_parameter, fifth_field: fifth_parameter }
+    return combine(first_parameter, second_parameter, third_parameter, fourth_parameter, fifth_parameter)
+}
+)KEEL");
+    const auto formatted = format_source(source);
+    check(formatted.find("fn wide(\n") != std::string::npos, "long parameter lists wrap");
+    check(formatted.find("fifth_parameter: i64,\n) -> i64 {") != std::string::npos,
+          "wrapped parameter lists get a trailing comma");
+    check(formatted.find("Record {\n") != std::string::npos, "long struct initializers wrap");
+    check(formatted.find("fifth_field: fifth_parameter,\n") != std::string::npos,
+          "wrapped struct fields get a trailing comma");
+    check(formatted.find("combine(\n") != std::string::npos, "long call argument lists wrap");
+    check(formatted.find("fifth_parameter,\n") != std::string::npos,
+          "wrapped call arguments get a trailing comma");
+    check(format_source({source.path(), formatted}) == formatted, "wrapping is idempotent");
+
+    for (const auto& line : [&] {
+             std::vector<std::string> lines;
+             std::istringstream stream(formatted);
+             std::string line;
+             while (std::getline(stream, line)) lines.push_back(line);
+             return lines;
+         }()) {
+        check(line.size() <= 100, ("wrapped line stays within 100 columns: " + line).c_str());
+    }
+}
+
+void test_syntax_error_rejection() {
+    const auto rejects = [](const std::string& code) {
+        keel::SourceFile source("broken.keel", code);
+        keel::DiagEngine diagnostics;
+        return !keel::Formatter::format(source, diagnostics).has_value();
+    };
+    check(rejects("fn broken("), "unclosed `(` is rejected");
+    check(rejects("fn broken() { if true {\n"), "unclosed `{` is rejected");
+    check(rejects("fn broken() { let x = 1 ) }\n"), "stray `)` is rejected");
+    check(rejects("fn broken() { let x = \"unterminated }\n"), "unterminated string is rejected");
+    check(rejects("fn broken() { let x = 1 # 2 }\n"), "invalid token is rejected");
+}
+
+namespace {
+
+struct TempDirectory {
+    explicit TempDirectory(std::string name) {
+        std::random_device device;
+        path = std::filesystem::temp_directory_path() /
+               (std::move(name) + "_" + std::to_string(device()));
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
+        std::filesystem::create_directories(path, error);
+    }
+    ~TempDirectory() {
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
+    }
+    std::string write(const std::string& relative, const std::string& contents) const {
+        const auto full = path / relative;
+        std::filesystem::create_directories(full.parent_path());
+        std::ofstream output(full, std::ios::binary | std::ios::trunc);
+        output << contents;
+        return full.string();
+    }
+    std::filesystem::path path;
+};
+
+int run_fmt_cli(std::vector<std::string> arguments) {
+    std::vector<char*> argv;
+    argv.reserve(arguments.size());
+    for (auto& argument : arguments) argv.push_back(argument.data());
+    return keel::driver::run_fmt_cli(static_cast<int>(argv.size()), argv.data());
+}
+
+struct StreamSwap {
+    StreamSwap(std::istream& input, std::streambuf* input_buffer)
+        : input_(input), input_original_(input.rdbuf(input_buffer)) {}
+    ~StreamSwap() { input_.rdbuf(input_original_); }
+    std::istream& input_;
+    std::streambuf* input_original_;
+};
+
+struct OutputSwap {
+    OutputSwap(std::ostream& output, std::streambuf* output_buffer)
+        : output_(output), output_original_(output.rdbuf(output_buffer)) {}
+    ~OutputSwap() { output_.rdbuf(output_original_); }
+    std::ostream& output_;
+    std::streambuf* output_original_;
+};
+
+}  // namespace
+
+void test_fmt_cli_recursive_and_check() {
+    TempDirectory directory("keelc_fmt_tree");
+    const auto main = directory.write("src/main.keel", "fn main()->i64{return 1}");
+    const auto nested = directory.write("tests/case.keel", "fn case()->i64{return 2}");
+    const auto skipped_build = directory.write("build/generated.keel", "fn build()->i64{return 3}");
+    const auto skipped_git = directory.write(".git/hooks.keel", "fn git()->i64{return 4}");
+    const auto skipped_modules = directory.write("node_modules/pkg/x.keel", "fn module()->i64{return 5}");
+
+    std::ostringstream output;
+    std::ostringstream errors;
+    const int status = keel::driver::format_paths({directory.path.string()}, {}, output, errors);
+    check(status == 0, "recursive directory formatting succeeds");
+    check(read_file(main) == "fn main() -> i64 { return 1 }\n", "recursive formatting rewrites files");
+    check(read_file(nested) == "fn case() -> i64 { return 2 }\n", "nested directories are formatted");
+    check(read_file(skipped_build) == "fn build()->i64{return 3}", "build directories are skipped");
+    check(read_file(skipped_git) == "fn git()->i64{return 4}", ".git directories are skipped");
+    check(read_file(skipped_modules) == "fn module()->i64{return 5}",
+          "node_modules directories are skipped");
+
+    const auto pending = directory.write("src/pending.keel", "fn pending()->i64{return 6}");
+    output.str({});
+    output.clear();
+    const int check_status =
+        keel::driver::format_paths({directory.path.string()}, {.check = true}, output, errors);
+    check(check_status == 1, "fmt --check reports pending changes");
+    check(output.str().find(pending) != std::string::npos, "fmt --check prints unformatted paths");
+    check(read_file(pending) == "fn pending()->i64{return 6}", "fmt --check does not write files");
+
+    std::ostringstream missing_errors;
+    check(keel::driver::format_paths({(directory.path / "missing.keel").string()}, {}, output,
+                                     missing_errors) == 2,
+          "fmt reports missing paths as I/O errors");
+
+    const auto cli_file = directory.write("src/cli.keel", "fn cli()->i64{return 7}");
+    std::ostringstream cli_output;
+    int cli_status = 0;
+    {
+        OutputSwap output_swap(std::cout, cli_output.rdbuf());
+        cli_status = run_fmt_cli({"keelc", "fmt", cli_file});
+    }
+    check(cli_status == 0, "run_fmt_cli formats a single file");
+    check(read_file(cli_file) == "fn cli() -> i64 { return 7 }\n", "run_fmt_cli writes canonical source");
+}
+
+void test_fmt_cli_diff() {
+    TempDirectory directory("keelc_fmt_diff");
+    const auto path = directory.write("diff.keel", "fn sample()->i64{1}\n");
+    std::ostringstream output;
+    std::ostringstream errors;
+    const int status =
+        keel::driver::format_paths({path}, {.check = true, .diff = true}, output, errors);
+    const auto diff = output.str();
+    check(status == 1, "fmt --check --diff reports pending changes");
+    check(diff.find("--- " + path) != std::string::npos, "diff has an old-file header");
+    check(diff.find("+++ " + path) != std::string::npos, "diff has a new-file header");
+    check(diff.find("@@") != std::string::npos, "diff has a hunk header");
+    check(diff.find("-fn sample()->i64{1}") != std::string::npos, "diff shows the old line");
+    check(diff.find("+fn sample() -> i64 { 1 }") != std::string::npos, "diff shows the new line");
+    check(read_file(path) == "fn sample()->i64{1}\n", "fmt --check --diff does not write files");
+
+    output.str({});
+    output.clear();
+    const int write_status = keel::driver::format_paths({path}, {.diff = true}, output, errors);
+    check(write_status == 0, "fmt --diff still formats the file");
+    check(read_file(path) == "fn sample() -> i64 { 1 }\n", "fmt --diff writes canonical source");
+    check(output.str().find("@@") != std::string::npos, "fmt --diff prints the change");
+
+    const auto cli_path = directory.write("cli_diff.keel", "fn cli()->i64{2}\n");
+    std::ostringstream cli_output;
+    int cli_status = 0;
+    {
+        OutputSwap output_swap(std::cout, cli_output.rdbuf());
+        cli_status = run_fmt_cli({"keelc", "fmt", "--check", "--diff", cli_path});
+    }
+    check(cli_status == 1, "run_fmt_cli --check --diff reports changes");
+    check(cli_output.str().find("@@") != std::string::npos, "run_fmt_cli --diff prints a hunk");
+    check(read_file(cli_path) == "fn cli()->i64{2}\n", "run_fmt_cli --check does not write");
+}
+
+void test_fmt_cli_stdin() {
+    std::istringstream input("fn sample()->i64{1}");
+    std::ostringstream output;
+    {
+        StreamSwap input_swap(std::cin, input.rdbuf());
+        OutputSwap output_swap(std::cout, output.rdbuf());
+        const int status = run_fmt_cli({"keelc", "fmt", "--stdin"});
+        check(status == 0, "fmt --stdin succeeds");
+    }
+    check(output.str() == "fn sample() -> i64 { 1 }\n", "fmt --stdin emits canonical source");
+
+    std::istringstream broken_input("fn broken(");
+    std::ostringstream broken_output;
+    std::ostringstream broken_errors;
+    int broken_status = 0;
+    {
+        StreamSwap input_swap(std::cin, broken_input.rdbuf());
+        OutputSwap output_swap(std::cout, broken_output.rdbuf());
+        OutputSwap error_swap(std::cerr, broken_errors.rdbuf());
+        broken_status = run_fmt_cli({"keelc", "fmt", "--stdin"});
+    }
+    check(broken_status == 2, "fmt --stdin rejects syntax errors");
+
+    std::istringstream clean_input("fn sample() -> i64 { 1 }\n");
+    {
+        StreamSwap input_swap(std::cin, clean_input.rdbuf());
+        const int status = run_fmt_cli({"keelc", "fmt", "--check", "--stdin"});
+        check(status == 0, "fmt --check --stdin accepts formatted input");
+    }
+    std::istringstream dirty_input("fn sample()->i64{1}");
+    {
+        StreamSwap input_swap(std::cin, dirty_input.rdbuf());
+        const int status = run_fmt_cli({"keelc", "fmt", "--check", "--stdin"});
+        check(status == 1, "fmt --check --stdin reports unformatted input");
+    }
+}
+
 int main() {
     test_lexer_asi_and_comments();
     test_template_scanner();
@@ -322,6 +621,13 @@ int main() {
     test_formatter_token_spacing_and_comments();
     test_formatter_corpus_and_asi();
     test_formatter_milestone_syntax();
+    test_v02_syntax_formatting();
+    test_import_sorting_and_grouping();
+    test_long_line_wrapping();
+    test_syntax_error_rejection();
+    test_fmt_cli_recursive_and_check();
+    test_fmt_cli_diff();
+    test_fmt_cli_stdin();
     test_pratt_precedence();
     test_fixture_pass("pass/managers_traits.keel", 8);
     test_fixture_fail_and_json();
