@@ -32,7 +32,6 @@ B5 = "b5_dispatch_gen"
 B6 = "b6_ergonomics"
 WORKLOADS = (B1, B2, B3, B4, B5, B6)
 LANGUAGES = ("keel-o3", "go", "rust-release", "c")
-HTTP_LANGUAGES = LANGUAGES[:3]
 DISPATCH_LANGUAGES = ("keel-o0", *LANGUAGES)
 BUILD_PROFILES = (*DISPATCH_LANGUAGES, "rust-debug")
 
@@ -384,8 +383,7 @@ def runtime_workloads(results, meta, env, rounds):
     loadgen = WORK / "loadgen"
     command(["go", "build", "-trimpath", "-o", loadgen, SUITE / "loadgen.go"], env=env)
     for workload in WORKLOADS[:-1]:
-        profiles = (HTTP_LANGUAGES if workload == B3 else
-                    DISPATCH_LANGUAGES if workload == B5 else LANGUAGES)
+        profiles = DISPATCH_LANGUAGES if workload == B5 else LANGUAGES
         binaries = {}
         for profile in profiles:
             output = WORK / f"{workload}-{profile}"
@@ -447,7 +445,7 @@ def report_markdown(report):
     host = meta["host"]
     results = report["benchmarks"]
     lines = [
-        "# Keel cross-language benchmark baseline",
+        "# Keel cross-language benchmark",
         "",
         f"{host['cpu']} · {host['logical_cpus']} logical CPUs · {host['memory_bytes'] // 1024**3} GiB RAM · macOS {host['macos']} ({host['os_build']})",
         f"One warmup and {report['measured_rounds']} measured rounds per row. Tables show medians of per-round measurements.",
@@ -489,7 +487,7 @@ def report_markdown(report):
     lines.append("")
     table("B3 · HTTP/1.1 keep-alive", ["Profile", "Connections", "QPS", "P50 µs", "P99 µs", "P99.9 µs", "Errors", "Server RSS MiB"])
     for width in HTTP_WIDTHS:
-        for profile in HTTP_LANGUAGES:
+        for profile in LANGUAGES:
             logs = samples(B3, profile, width)
             row(LABELS[profile], width, f"{median(logs, 'qps'):,.0f}",
                 *[f"{median(logs, k, 1e3):.2f}" for k in ("p50_ns", "p99_ns", "p999_ns")],

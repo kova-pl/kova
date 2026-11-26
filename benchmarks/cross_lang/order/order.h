@@ -45,7 +45,7 @@ static char *format_order(Order order) {
     return out;
 }
 
-static void order_fixture(char *dst, size_t cap, int id, const char *sku, int qty, int unit) {
+static inline void order_fixture(char *dst, size_t cap, int id, const char *sku, int qty, int unit) {
     if (snprintf(dst, cap, "{\"id\":%d,\"sku\":\"%s\",\"qty\":%d,\"unit\":%d}", id, sku, qty, unit)
         >= (int)cap) abort();
 }
