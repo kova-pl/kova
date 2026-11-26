@@ -3918,12 +3918,12 @@ bool LlvmBackend::compile_object_shard(const ir::IrModule& mod,
 #else
     (void)split_dwarf_file;
 #endif
-    const auto tm = create_native_target_machine(*level, error_out, std::move(split));
+    const auto tm = create_native_target_machine(*level, error_out, split);
     if (!tm) return false;
 
     llvm::LLVMContext ctx;
     auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_,
-                                      /*internalize=*/true, shard_index, shard_count, locations);
+                                      /*internalize=*/true, shard_index, shard_count, locations, split);
     if (!llvm_mod) return false;
 
     std::error_code ec;
@@ -7012,13 +7012,26 @@ public:
         return root_ / "cas" / digest.substr(0, 2) / ("cgu-" + digest + ".o");
     }
 
-    [[nodiscard]] std::optional<std::filesystem::path> lookup(const std::string& key) const {
+    [[nodiscard]] std::filesystem::path dwo_path_for(std::string_view key) const {
+        auto path = path_for(key);
+        path += ".dwo";
+        return path;
+    }
+
+    [[nodiscard]] std::optional<std::filesystem::path> lookup(const std::string& key,
+                                                               bool require_dwo = false) const {
         if (!enabled()) return std::nullopt;
         const auto path = path_for(key);
         std::error_code error;
         if (!std::filesystem::is_regular_file(path, error)) return std::nullopt;
         const auto size = std::filesystem::file_size(path, error);
         if (error || size == 0) return std::nullopt;
+        if (require_dwo) {
+            const auto dwo = dwo_path_for(key);
+            if (!std::filesystem::is_regular_file(dwo, error)) return std::nullopt;
+            const auto dwo_size = std::filesystem::file_size(dwo, error);
+            if (error || dwo_size == 0) return std::nullopt;
+        }
         return path;
     }
 
@@ -7045,6 +7058,35 @@ public:
         llvm::SmallString<256> temp;
         if (const auto result = llvm::sys::fs::createTemporaryFile("keel-cgu", "o", temp)) {
             error = "cannot create CGU scratch object: " + result.message();
+            return {};
+        }
+        return fs::path(std::string(temp));
+    }
+
+    [[nodiscard]] std::filesystem::path make_temp_dwo_path(const std::string& key,
+                                                           std::string& error) const {
+        namespace fs = std::filesystem;
+        if (enabled()) {
+            const auto parent = path_for(key).parent_path();
+            std::error_code ec;
+            fs::create_directories(parent, ec);
+            if (ec && !fs::is_directory(parent)) {
+                error = "cannot create CGU cache shard `" + parent.string() + "`: " + ec.message();
+                return {};
+            }
+            llvm::SmallString<256> model((parent / ("cgu-" + key + ".dwo.tmp.%%%%%%")).string());
+            llvm::SmallString<256> unique;
+            int fd = -1;
+            if (const auto result = llvm::sys::fs::createUniqueFile(model, fd, unique)) {
+                error = "cannot create CGU temp split DWARF: " + result.message();
+                return {};
+            }
+            llvm::sys::fs::closeFile(fd);
+            return fs::path(std::string(unique));
+        }
+        llvm::SmallString<256> temp;
+        if (const auto result = llvm::sys::fs::createTemporaryFile("keel-cgu", "dwo", temp)) {
+            error = "cannot create CGU scratch split DWARF: " + result.message();
             return {};
         }
         return fs::path(std::string(temp));
@@ -7077,6 +7119,33 @@ public:
         return true;
     }
 
+    [[nodiscard]] bool publish_dwo(const std::filesystem::path& temp, const std::string& key,
+                                   std::filesystem::path& final_path, std::string& error) const {
+        namespace fs = std::filesystem;
+        final_path = dwo_path_for(key);
+        if (!enabled()) {
+            final_path = temp;
+            return true;
+        }
+        std::error_code ec;
+        fs::permissions(temp, fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read,
+                        fs::perm_options::replace, ec);
+        if (ec) {
+            error = "cannot seal CGU split DWARF: " + ec.message();
+            return false;
+        }
+        fs::rename(temp, final_path, ec);
+        if (ec) {
+            if (fs::is_regular_file(final_path)) {
+                fs::remove(temp);
+                return true;
+            }
+            error = "cannot publish CGU split DWARF: " + ec.message();
+            return false;
+        }
+        return true;
+    }
+
 private:
     bool enabled_;
     std::filesystem::path root_;
@@ -7099,13 +7168,19 @@ bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
     result.objects.resize(shards.size());
     result.total = shard_count;
     CguObjectCache cache(opts.enable_cgu_cache);
+#if defined(__linux__)
+    const bool debug_build = opts.opt_level < 0 ? !opts.release_opt : opts.opt_level == 0;
+    const bool split_dwarf = cache.enabled() && debug_build;
+#else
+    const bool split_dwarf = false;
+#endif
     std::vector<std::string> keys(shards.size());
     std::vector<bool> misses(shards.size(), false);
     for (size_t index = 0; index < shards.size(); ++index) {
         shards[index].key = keel::build::blake3_hex(cgu_key_material(
             shards[index], opts.opt_level >= 0 ? opts.opt_level : 0, !source.locations.functions.empty()));
         keys[index] = shards[index].key;
-        if (const auto hit = cache.lookup(keys[index])) {
+        if (const auto hit = cache.lookup(keys[index], split_dwarf)) {
             result.objects[index] = *hit;
             ++result.hits;
         } else {
@@ -7143,15 +7218,26 @@ bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
                 }
                 LlvmBackend backend;
                 std::string split_dwarf_file;
+                std::filesystem::path dwo_temp;
 #if defined(__linux__)
-                if (cache.enabled())
-                    split_dwarf_file = cache.path_for(keys[index]).string() + ".dwo";
+                if (split_dwarf) {
+                    dwo_temp = cache.make_temp_dwo_path(keys[index], error);
+                    if (dwo_temp.empty()) {
+                        std::error_code ec;
+                        std::filesystem::remove(temp, ec);
+                        std::lock_guard lock(error_mutex);
+                        if (result.error.empty()) result.error = error;
+                        continue;
+                    }
+                    split_dwarf_file = dwo_temp.string();
+                }
 #endif
                 if (!backend.compile_object_shard(shards[index].module, temp.string(), error, opts,
                                                   shards[index].index, shard_count,
                                                   &source.locations, split_dwarf_file)) {
                     std::error_code ec;
                     std::filesystem::remove(temp, ec);
+                    if (!dwo_temp.empty()) std::filesystem::remove(dwo_temp, ec);
                     std::lock_guard lock(error_mutex);
                     if (result.error.empty())
                         result.error = "CGU shard " + std::to_string(index) + ": " + error;
@@ -7163,6 +7249,14 @@ bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
                     std::lock_guard lock(error_mutex);
                     if (result.error.empty()) result.error = error;
                     continue;
+                }
+                if (!dwo_temp.empty()) {
+                    std::filesystem::path published_dwo;
+                    if (!cache.publish_dwo(dwo_temp, keys[index], published_dwo, error)) {
+                        std::lock_guard lock(error_mutex);
+                        if (result.error.empty()) result.error = error;
+                        continue;
+                    }
                 }
                 result.objects[index] = published;
                 if (!cache.enabled()) {
