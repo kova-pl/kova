@@ -105,6 +105,9 @@ add_library(keel_rt STATIC
     src/runtime/rt_keel_abi.c
     src/runtime/rt_keel_dispatch.c
     src/runtime/rt_io.c
+    src/runtime/rt_net_public.c
+    src/runtime/rt_tls_dyn.c
+    src/runtime/rt_collections.c
     src/runtime/rt_fs.c
     src/runtime/rt_debug.c
     src/runtime/rt_sql.c
@@ -341,6 +344,7 @@ keel_add_runtime_test(carrier_sched)
 set_tests_properties(keelc_rt_carrier_sched_tests PROPERTIES TIMEOUT 90)
 keel_add_runtime_test(sync)
 keel_add_runtime_test(io_fs)
+keel_add_runtime_test(net_tls)
 keel_add_runtime_test(core_mem)
 keel_add_runtime_test(debug)
 keel_add_runtime_test(sql)
