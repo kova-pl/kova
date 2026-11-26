@@ -1,0 +1,350 @@
+//! End-to-end checks for the upgraded sync, collections, and resilience APIs.
+
+package fixtures.std_sync_col_demo
+
+import std.collections
+import std.resilience
+import std.sync
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_eq(if passed { 1 } else { 0 }, 1)
+}
+
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+fn test_mutex() -> void {
+    let scalar = Mutex[i64].create(10)
+    require("mutex initial read", scalar.get() == 10)
+    scalar.set(11)
+    require("mutex set", scalar.get() == 11 && scalar.replace(12) == 11)
+    require("mutex update", scalar.update(|value| { return value + 1 }) == 13)
+    require("mutex with_lock", scalar.with_lock[i64](|value| { return value * 2 }) == 26)
+    scalar.destroy()
+
+    let point = Mutex[Point].create(Point { x: 3, y: 4 })
+    let read = point.get()
+    require("mutex struct value", read.x == 3 && read.y == 4)
+    point.set(Point { x: 5, y: 12 })
+    let replaced = point.replace(Point { x: 0, y: 0 })
+    require("mutex struct replace", replaced.x == 5 && replaced.y == 12 && point.get().x == 0)
+    point.destroy()
+}
+
+fn test_once() -> void {
+    let once = Once.create()
+    require("once not done initially", !once.is_done())
+    require("once first call", once.call_once(|| {}))
+    require("once second call", !once.call_once(|| {}))
+    require("once final state", once.is_done())
+    once.destroy()
+}
+
+fn test_waitgroup() -> void {
+    let manager = TaskMgr.isolated(2, 8)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    let group = WaitGroup.create()
+    defer group.destroy()
+    let counter = Mutex[i64].create(0)
+    defer counter.destroy()
+
+    group.add(8)
+    let mut spawned = 0
+    while spawned < 8 {
+        match scope.spawn(move || {
+            let _ = counter.update(|value| { return value + 1 })
+            group.done()
+        }) {
+            Ok(_) => {},
+            Err(_) => { require("waitgroup spawn", false) },
+        }
+        spawned += 1
+    }
+    match group.wait() {
+        Ok(_) => { require("waitgroup completion", true) },
+        Err(_) => { require("waitgroup completion", false) },
+    }
+    require("waitgroup zero", group.count() == 0)
+    require("waitgroup concurrent updates", counter.get() == 8)
+    require("waitgroup scope join", scope.join() == 0)
+}
+
+fn test_once_concurrent() -> void {
+    let manager = TaskMgr.isolated(2, 8)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    let once = Once.create()
+    defer once.destroy()
+    let executions = Mutex[i64].create(0)
+    defer executions.destroy()
+    let winners = Mutex[i64].create(0)
+    defer winners.destroy()
+
+    let mut spawned = 0
+    while spawned < 8 {
+        match scope.spawn(move || {
+            let first = once.call_once(|| {
+                let _ = executions.update(|value| { return value + 1 })
+            })
+            if first {
+                let _ = winners.update(|value| { return value + 1 })
+            }
+        }) {
+            Ok(_) => {},
+            Err(_) => { require("once spawn", false) },
+        }
+        spawned += 1
+    }
+    require("once scope join", scope.join() == 0)
+    require("once executes exactly once", executions.get() == 1)
+    require("once single winner", winners.get() == 1)
+}
+
+fn test_oneshot_and_watch() -> void {
+    let oneshot = Oneshot[String].create()
+    match oneshot.send("payload") {
+        Ok(_) => {},
+        Err(_) => { require("oneshot send", false) },
+    }
+    require("oneshot try_recv", oneshot.try_recv() == Some("payload"))
+    require("oneshot exhausted", oneshot.try_recv() == None)
+    oneshot.destroy()
+
+    let watch = Watch[String].create("initial")
+    require("watch initial", watch.version() == 0 && watch.borrow() == "initial")
+    let first_version = watch.send("second")
+    require("watch first send", first_version == 1 && watch.has_changed(0))
+    require("watch seen current", !watch.has_changed(first_version))
+    let second_version = watch.send("third")
+    require("watch monotonic version", second_version == 2)
+    match watch.recv_if_changed(first_version) {
+        Some(update) => {
+            require("watch update value", update.value == "third" && update.version == 2)
+        },
+        None => { require("watch update value", false) },
+    }
+    require("watch no change", watch.recv_if_changed(second_version) == None)
+    watch.destroy()
+}
+
+fn test_singleflight() -> void {
+    let manager = TaskMgr.isolated(2, 8)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    let flight = SingleFlight[i64].create()
+    defer flight.destroy()
+    let calls = Mutex[i64].create(0)
+    defer calls.destroy()
+    let errors = Mutex[i64].create(0)
+    defer errors.destroy()
+    let release = Completion.create()
+    defer release.destroy()
+    let started = ChannelOf[i64].create(1)
+    defer started.destroy()
+
+    match scope.spawn(move || {
+        let result = flight.do_call("shared-key", || {
+            let _ = calls.update(|value| { return value + 1 })
+            match started.send(1) { Ok(_) => {}, Err(_) => {} }
+            match release.wait() { Ok(_) => {}, Err(_) => {} }
+            return 41
+        })
+        if result.value != 41 || result.shared {
+            let _ = errors.update(|value| { return value + 1 })
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("singleflight leader spawn", false) },
+    }
+    match started.recv() {
+        Ok(_) => {},
+        Err(_) => { let _ = errors.update(|value| { return value + 10 }) },
+    }
+
+    match scope.spawn(move || {
+        let result = flight.do_call("shared-key", || {
+            let _ = calls.update(|value| { return value + 1 })
+            return 99
+        })
+        if result.value != 41 || !result.shared {
+            let _ = errors.update(|value| { return value + 100 })
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => { require("singleflight follower spawn", false) },
+    }
+
+    let deadline = monotonic_now_ns() + 2000000000
+    while flight.waiter_count() < 1 && monotonic_now_ns() < deadline {}
+    require("singleflight waiter registered", flight.waiter_count() == 1)
+    release.complete()
+    require("singleflight scope join", scope.join() == 0)
+    require("singleflight task results", errors.get() == 0)
+    require("singleflight work once", calls.get() == 1)
+    require("singleflight drained", flight.in_flight_count() == 0)
+}
+
+fn test_deque() -> void {
+    let deque = Deque[i64].create()
+    let mut index = 0
+    while index < 8 {
+        deque.push_back(index)
+        index += 1
+    }
+    require("deque full ring", deque.len() == 8 && deque.capacity() == 8)
+    require("deque pop front", deque.pop_front() == Some(0) && deque.pop_front() == Some(1))
+    deque.push_back(8)
+    deque.push_back(9)
+    deque.push_front(-1)
+    require("deque wrap and grow", deque.len() == 9 && deque.capacity() == 16)
+    require("deque ends", deque.front() == Some(-1) && deque.back() == Some(9))
+    require("deque get set", deque.get(1) == Some(2) && deque.set(1, 20) && deque.get(1) == Some(20))
+    let mut total = 0
+    for value in deque {
+        total += value
+    }
+    require("deque native iteration", total == 61)
+    require("deque pop back", deque.pop_back() == Some(9))
+    queue_legacy_check()
+    deque.destroy()
+}
+
+fn queue_legacy_check() -> void {
+    let mut legacy = VecDeque.create()
+    legacy.push_back(1)
+    legacy.push_front(0)
+    require("legacy VecDeque still works", legacy.len() == 2 &&
+        legacy.peek_front() == Some(0) && legacy.pop_back() == Some(1))
+    legacy.destroy()
+}
+
+fn test_priority_queue() -> void {
+    let queue = PriorityQueue[String].create()
+    queue.push(5, "five")
+    queue.push(1, "one")
+    queue.push(4, "four")
+    queue.push(3, "three")
+    queue.push(2, "two")
+    require("priority queue length", queue.len() == 5)
+    let expected = ["one", "two", "three", "four", "five"]
+    let mut index = 0
+    while index < 5 {
+        match queue.pop() {
+            Some(item) => {
+                require("priority queue sorted", item.value == expected[index] &&
+                    item.priority == index + 1)
+            },
+            None => { require("priority queue sorted", false) },
+        }
+        index += 1
+    }
+    require("priority queue empty", queue.is_empty() && queue.pop() == None)
+    queue.destroy()
+
+    let max_heap = MaxHeap[i64].create()
+    max_heap.push_max(2, 20)
+    max_heap.push_max(9, 90)
+    max_heap.push_max(4, 40)
+    let top = max_heap.pop() orelse { return }
+    require("max heap convenience", top.priority == 9 && top.value == 90)
+    max_heap.destroy()
+}
+
+fn test_slotmap() -> void {
+    let map = SlotMap[String].create()
+    let alpha = map.insert("alpha")
+    let beta = map.insert("beta")
+    require("slotmap insert", map.len() == 2 && map.get(alpha) == Some("alpha"))
+    require("slotmap contains", map.contains_key(alpha) && map.contains_key(beta))
+    require("slotmap remove", map.remove(alpha) == Some("alpha") && map.get(alpha) == None)
+    let gamma = map.insert("gamma")
+    require("slotmap slot reuse", gamma.index == alpha.index && gamma.generation != alpha.generation)
+    require("slotmap stale key rejected", map.get(alpha) == None && map.set(alpha, "stale") == false)
+    require("slotmap reused key valid", map.get(gamma) == Some("gamma") && map.set(gamma, "delta"))
+    map.clear()
+    require("slotmap clear invalidates", map.is_empty() && map.get(beta) == None &&
+        map.get(gamma) == None)
+    let fresh = map.insert("fresh")
+    require("slotmap insert after clear", map.get(fresh) == Some("fresh") && map.get(gamma) == None)
+    require("slotkey null", SlotKey { index: -1, generation: 0 }.is_null())
+    map.destroy()
+}
+
+fn test_bounded_vec() -> void {
+    let bounded = BoundedVec[i64].with_capacity(3)
+    require("bounded initial", bounded.is_empty() && bounded.remaining() == 3)
+    require("bounded fill", bounded.try_push(10) && bounded.try_push(20) && bounded.try_push(30))
+    require("bounded full", bounded.is_full() && bounded.remaining() == 0 && !bounded.try_push(40))
+    require("bounded contents", bounded.get(0) == Some(10) && bounded.get(2) == Some(30))
+    require("bounded pop", bounded.pop() == Some(30) && bounded.try_push(40) && bounded.get(2) == Some(40))
+    bounded.clear()
+    require("bounded clear", bounded.is_empty() && bounded.remaining() == 3)
+    bounded.destroy()
+}
+
+fn test_resilience() -> void {
+    let jitter = jitter_backoff_ms(0, 100, 1000, 42)
+    require("jitter deterministic", jitter == jitter_backoff_ms(0, 100, 1000, 42))
+    require("jitter bounded", jitter >= 0 && jitter <= 100)
+    require("jitter saturates", jitter_backoff_ms(20, 100, 1000, 7) <= 1000)
+
+    let policy = RetryPolicy.create(3, 20, 1000)
+    require("retry policy backoff", policy.delay_for_attempt(0) == 20 &&
+        policy.delay_for_attempt(2) == 80 && policy.delay_for_attempt(10) == 1000)
+    require("retry policy jitter", policy.jitter_delay_for_attempt(2, 9) <= 80)
+    match retry_sync[i64, i64](policy, |attempt| {
+        if attempt < 2 { return Err(attempt) }
+        return Ok(attempt)
+    }) {
+        Ok(value) => { require("retry succeeds after retries", value == 2) },
+        Err(_) => { require("retry succeeds after retries", false) },
+    }
+    match retry_sync[i64, i64](RetryPolicy.create(2, 1, 10), |attempt| {
+        return Err(attempt)
+    }) {
+        Ok(_) => { require("retry returns final error", false) },
+        Err(value) => { require("retry returns final error", value == 1) },
+    }
+    match retry_sync[i64, i64](RetryPolicy.create(0, 1, 10), |attempt| {
+        return Err(attempt + 7)
+    }) {
+        Ok(_) => { require("retry non-positive limit", false) },
+        Err(value) => { require("retry non-positive limit", value == 7) },
+    }
+
+    let bucket = TokenBucket.create(1, 0)
+    require("token bucket allow_now", bucket.allow_now() && !bucket.allow_now())
+    bucket.destroy()
+
+    let breaker = CircuitBreaker.create(1, 1000000000)
+    require("breaker allow_now", breaker.allow_now())
+    breaker.record_failure_now()
+    require("breaker opens now", breaker.state() == CircuitState.Open && !breaker.allow_now())
+    breaker.destroy()
+}
+
+fn main() -> i64 {
+    test_mutex()
+    test_once()
+    test_waitgroup()
+    test_once_concurrent()
+    test_oneshot_and_watch()
+    test_singleflight()
+    test_deque()
+    test_priority_queue()
+    test_slotmap()
+    test_bounded_vec()
+    test_resilience()
+    println("std sync/collections/resilience demo PASS")
+    return 0
+}
