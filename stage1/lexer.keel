@@ -3,6 +3,14 @@ package keelc_stage1
 import runtime_abi
 import state
 
+extern "c" fn keel_str_byte_at_known(s: String, len: i64, idx: i64) -> i64
+
+// Hot scanning loops already know the source length; this avoids the O(N)
+// strlen performed by `str_at` on every probe.
+fn scan_at(src: String, len: i64, idx: i64) -> i64 {
+    return unsafe { keel_str_byte_at_known(src, len, idx) }
+}
+
 // ── Character helpers ─────────────────────────────────────────────────────────
 
 fn is_alpha(c: i64) -> bool {
@@ -67,10 +75,10 @@ fn compound_kind(first: i64, second: i64, third: i64) -> i64 {
     return 0
 }
 
-fn scan_digits(src: String, start: i64, out: i64) -> i64 {
+fn scan_digits(src: String, len: i64, start: i64, out: i64) -> i64 {
     let mut i: i64 = start
-    while is_digit(str_at(src, i)) || str_at(src, i) == 95 {
-        let byte: i64 = str_at(src, i)
+    while is_digit(scan_at(src, len, i)) || scan_at(src, len, i) == 95 {
+        let byte: i64 = scan_at(src, len, i)
         if byte != 95 {
             buf_push_byte(out, byte)
         }
@@ -93,13 +101,13 @@ fn integer_base(prefix: i64) -> i64 {
     return 10
 }
 
-fn lex_number(st: CompilerState, src: String, start: i64, file: String, line: i64, col: i64) -> i64 {
+fn lex_number(st: CompilerState, src: String, len: i64, start: i64, file: String, line: i64, col: i64) -> i64 {
     let number: i64 = buf_new()
-    if str_at(src, start) == 48 && integer_base(str_at(src, start + 1)) != 10 {
+    if scan_at(src, len, start) == 48 && integer_base(scan_at(src, len, start + 1)) != 10 {
         buf_push_str(number, str_slice(src, start, start + 2))
         let mut i: i64 = start + 2
-        while is_alnum(str_at(src, i)) {
-            let byte: i64 = str_at(src, i)
+        while is_alnum(scan_at(src, len, i)) {
+            let byte: i64 = scan_at(src, len, i)
             if byte != 95 {
                 buf_push_byte(number, byte)
             }
@@ -108,26 +116,26 @@ fn lex_number(st: CompilerState, src: String, start: i64, file: String, line: i6
         push_tok(st, 2, buf_as_str(number), file, line, col)
         return i
     }
-    let mut i: i64 = scan_digits(src, start, number)
+    let mut i: i64 = scan_digits(src, len, start, number)
     let mut kind: i64 = 2
-    if str_at(src, i) == 46 && is_digit(str_at(src, i + 1)) {
+    if scan_at(src, len, i) == 46 && is_digit(scan_at(src, len, i + 1)) {
         kind = 4
         buf_push_byte(number, 46)
-        i = scan_digits(src, i + 1, number)
+        i = scan_digits(src, len, i + 1, number)
     }
-    if str_at(src, i) == 101 || str_at(src, i) == 69 {
+    if scan_at(src, len, i) == 101 || scan_at(src, len, i) == 69 {
         kind = 4
         buf_push_byte(number, 101)
         i += 1
-        let sign: i64 = str_at(src, i)
+        let sign: i64 = scan_at(src, len, i)
         if sign == 43 || sign == 45 {
             buf_push_byte(number, sign)
             i += 1
         }
-        if !is_digit(str_at(src, i)) {
+        if !is_digit(scan_at(src, len, i)) {
             report_error(st, "E0001", file, line, col, "expected exponent digits")
         }
-        i = scan_digits(src, i, number)
+        i = scan_digits(src, len, i, number)
     }
     push_tok(st, kind, buf_as_str(number), file, line, col)
     return i
@@ -150,15 +158,15 @@ fn utf8_char_width(byte: i64) -> i64 {
     return 0
 }
 
-fn utf8_char_value(src: String, start: i64, width: i64) -> i64 {
-    let byte: i64 = str_at(src, start)
+fn utf8_char_value(src: String, len: i64, start: i64, width: i64) -> i64 {
+    let byte: i64 = scan_at(src, len, start)
     if width == 1 { return byte }
     let mut value: i64 = byte - 192
     if width == 3 { value = byte - 224 }
     if width == 4 { value = byte - 240 }
     let mut i: i64 = 1
     while i < width {
-        let next: i64 = str_at(src, start + i)
+        let next: i64 = scan_at(src, len, start + i)
         if next < 128 || next > 191 { return -1 }
         value = value * 64 + next - 128
         i += 1
@@ -170,28 +178,28 @@ fn utf8_char_value(src: String, start: i64, width: i64) -> i64 {
     return value
 }
 
-fn lex_char(st: CompilerState, src: String, start: i64, file: String, line: i64, col: i64) -> i64 {
-    let first: i64 = str_at(src, start + 1)
+fn lex_char(st: CompilerState, src: String, len: i64, start: i64, file: String, line: i64, col: i64) -> i64 {
+    let first: i64 = scan_at(src, len, start + 1)
     let mut end: i64 = start + 1
     let mut value: i64 = -1
-    if first == 92 && !is_newline(str_at(src, end + 1)) && str_at(src, end + 1) >= 0 {
-        value = char_escape(str_at(src, end + 1))
+    if first == 92 && !is_newline(scan_at(src, len, end + 1)) && scan_at(src, len, end + 1) >= 0 {
+        value = char_escape(scan_at(src, len, end + 1))
         end += 2
     } else if first != 39 && !is_newline(first) {
         let width: i64 = utf8_char_width(first)
         if width > 0 {
-            value = utf8_char_value(src, end, width)
+            value = utf8_char_value(src, len, end, width)
             end += width
         }
     }
-    if value >= 0 && str_at(src, end) == 39 {
+    if value >= 0 && scan_at(src, len, end) == 39 {
         push_tok(st, 5, i64_text(value), file, line, col)
         return end + 1
     }
     report_error(st, "E0003", file, line, col, "expected a single character or a valid escape in character literal")
     end = start + 1
-    while str_at(src, end) >= 0 && !is_newline(str_at(src, end)) {
-        if str_at(src, end) == 39 { return end + 1 }
+    while scan_at(src, len, end) >= 0 && !is_newline(scan_at(src, len, end)) {
+        if scan_at(src, len, end) == 39 { return end + 1 }
         end += 1
     }
     return end
@@ -223,13 +231,13 @@ fn template_format_spec(spec: String) -> bool {
     return true
 }
 
-fn lex_template_hole(st: CompilerState, src: String, start: i64, file: String, line: i64, col: i64) -> i64 {
+fn lex_template_hole(st: CompilerState, src: String, len: i64, start: i64, file: String, line: i64, col: i64) -> i64 {
     let delimiters: i64 = ivec_new()
     let mut depth: i64 = 0
     let first: i64 = ivec_len(st.tok_kinds)
     let mut i: i64 = start
-    while str_at(src, i) >= 0 && !is_newline(str_at(src, i)) {
-        let byte: i64 = str_at(src, i)
+    while scan_at(src, len, i) >= 0 && !is_newline(scan_at(src, len, i)) {
+        let byte: i64 = scan_at(src, len, i)
         if depth == 0 && (byte == 125 || byte == 58) {
             if first == ivec_len(st.tok_kinds) {
                 report_error(st, "E0831", file, line, col, "empty interpolation hole")
@@ -238,16 +246,16 @@ fn lex_template_hole(st: CompilerState, src: String, start: i64, file: String, l
             if byte == 58 {
                 let spec_start: i64 = i + 1
                 i = spec_start
-                while str_at(src, i) >= 0 && !is_newline(str_at(src, i)) &&
-                    str_at(src, i) != 125 && str_at(src, i) != 34 {
+                while scan_at(src, len, i) >= 0 && !is_newline(scan_at(src, len, i)) &&
+                    scan_at(src, len, i) != 125 && scan_at(src, len, i) != 34 {
                     i += 1
                 }
                 spec = str_slice(src, spec_start, i)
-                if str_at(src, i) == 125 && !template_format_spec(spec) {
+                if scan_at(src, len, i) == 125 && !template_format_spec(spec) {
                     report_error(st, "E0832", file, line, col + spec_start - start, "invalid template format specifier")
                 }
             }
-            if str_at(src, i) == 125 {
+            if scan_at(src, len, i) == 125 {
                 push_tok(st, 27, spec, file, line, col + i - start)
                 return i + 1
             }
@@ -268,24 +276,24 @@ fn lex_template_hole(st: CompilerState, src: String, start: i64, file: String, l
                 return i + 1
             }
             depth -= 1
-        } else if byte == 34 && quoted_end(src, i) < 0 {
+        } else if byte == 34 && quoted_end(src, len, i) < 0 {
             break
         }
-        i = lex_token(st, src, i, file, line, col + i - start)
+        i = lex_token(st, src, len, i, file, line, col + i - start)
     }
     report_error(st, "E0830", file, line, col - 1, "unclosed interpolation hole")
     return i
 }
 
-fn lex_template(st: CompilerState, src: String, quote: i64, tag: String, file: String, line: i64, col: i64) -> i64 {
+fn lex_template(st: CompilerState, src: String, len: i64, quote: i64, tag: String, file: String, line: i64, col: i64) -> i64 {
     push_tok(st, 24, tag, file, line, col)
     let mut i: i64 = quote + 1
     let mut part: i64 = buf_new()
     let mut part_start: i64 = i
     let errors: i64 = error_count(st)
-    while str_at(src, i) >= 0 && !is_newline(str_at(src, i)) {
-        let byte: i64 = str_at(src, i)
-        let next: i64 = str_at(src, i + 1)
+    while scan_at(src, len, i) >= 0 && !is_newline(scan_at(src, len, i)) {
+        let byte: i64 = scan_at(src, len, i)
+        let next: i64 = scan_at(src, len, i + 1)
         if byte == 34 {
             push_tok(st, 25, buf_as_str(part), file, line, col + part_start - quote)
             push_tok(st, 28, "", file, line, col + i - quote)
@@ -300,9 +308,9 @@ fn lex_template(st: CompilerState, src: String, quote: i64, tag: String, file: S
         } else if byte == 123 {
             push_tok(st, 25, buf_as_str(part), file, line, col + part_start - quote)
             push_tok(st, 26, "", file, line, col + i - quote)
-            i = lex_template_hole(st, src, i + 1, file, line, col + i - quote + 1)
+            i = lex_template_hole(st, src, len, i + 1, file, line, col + i - quote + 1)
             if error_count(st) != errors {
-                while str_at(src, i) >= 0 && !is_newline(str_at(src, i)) {
+                while scan_at(src, len, i) >= 0 && !is_newline(scan_at(src, len, i)) {
                     i += 1
                 }
                 return i
@@ -321,11 +329,11 @@ fn lex_template(st: CompilerState, src: String, quote: i64, tag: String, file: S
     return i
 }
 
-fn quoted_end(src: String, start: i64) -> i64 {
+fn quoted_end(src: String, len: i64, start: i64) -> i64 {
     let mut i: i64 = start + 1
-    while str_at(src, i) >= 0 && !is_newline(str_at(src, i)) {
-        if str_at(src, i) == 34 { return i }
-        if str_at(src, i) == 92 && str_at(src, i + 1) >= 0 && !is_newline(str_at(src, i + 1)) {
+    while scan_at(src, len, i) >= 0 && !is_newline(scan_at(src, len, i)) {
+        if scan_at(src, len, i) == 34 { return i }
+        if scan_at(src, len, i) == 92 && scan_at(src, len, i + 1) >= 0 && !is_newline(scan_at(src, len, i + 1)) {
             i += 1
         }
         i += 1
@@ -333,27 +341,27 @@ fn quoted_end(src: String, start: i64) -> i64 {
     return -i
 }
 
-fn lex_token(st: CompilerState, src: String, start: i64, file: String, line: i64, col: i64) -> i64 {
-    let c: i64 = str_at(src, start)
-    let next: i64 = str_at(src, start + 1)
+fn lex_token(st: CompilerState, src: String, len: i64, start: i64, file: String, line: i64, col: i64) -> i64 {
+    let c: i64 = scan_at(src, len, start)
+    let next: i64 = scan_at(src, len, start + 1)
     let mut i: i64 = start + 1
     if c == 32 || c == 9 {
         return i
     }
     if c == 47 && next == 47 {
         i += 1
-        while str_at(src, i) >= 0 && !is_newline(str_at(src, i)) {
+        while scan_at(src, len, i) >= 0 && !is_newline(scan_at(src, len, i)) {
             i += 1
         }
         return i
     }
     if is_alpha(c) {
-        while is_alnum(str_at(src, i)) {
+        while is_alnum(scan_at(src, len, i)) {
             i += 1
         }
         let word: String = str_slice(src, start, i)
-        if str_at(src, i) == 34 && template_tag(word) {
-            return lex_template(st, src, i, word, file, line, col + i - start)
+        if scan_at(src, len, i) == 34 && template_tag(word) {
+            return lex_template(st, src, len, i, word, file, line, col + i - start)
         }
         let mut kind: i64 = 1
         if str_eq(word, "orelse") {
@@ -363,11 +371,11 @@ fn lex_token(st: CompilerState, src: String, start: i64, file: String, line: i64
         }
         push_tok(st, kind, word, file, line, col)
     } else if is_digit(c) {
-        i = lex_number(st, src, start, file, line, col)
+        i = lex_number(st, src, len, start, file, line, col)
     } else if c == 39 {
-        i = lex_char(st, src, start, file, line, col)
+        i = lex_char(st, src, len, start, file, line, col)
     } else if c == 34 {
-        let end: i64 = quoted_end(src, start)
+        let end: i64 = quoted_end(src, len, start)
         if end < 0 {
             report_error(st, "E0002", file, line, col, "unterminated string literal")
             return -end
@@ -378,7 +386,7 @@ fn lex_token(st: CompilerState, src: String, start: i64, file: String, line: i64
     } else if c < 32 {
         report_error(st, "E0001", file, line, col, "invalid source character")
     } else {
-        let compound: i64 = compound_kind(c, next, str_at(src, start + 2))
+        let compound: i64 = compound_kind(c, next, scan_at(src, len, start + 2))
         if compound != 0 {
             i += 1
             if compound == 264 || compound == 265 { i += 1 }
@@ -397,16 +405,16 @@ fn lex_source(st: CompilerState, src: String, file: String) {
     let mut col: i64 = 1
     while i < n {
         let start: i64 = i
-        let c: i64 = str_at(src, i)
+        let c: i64 = scan_at(src, n, i)
         if is_newline(c) {
             i += 1
-            if c == 13 && str_at(src, i) == 10 {
+            if c == 13 && scan_at(src, n, i) == 10 {
                 i += 1
             }
             line += 1
             col = 1
         } else {
-            i = lex_token(st, src, i, file, line, col)
+            i = lex_token(st, src, n, i, file, line, col)
             col += i - start
         }
     }
