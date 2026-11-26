@@ -1849,6 +1849,113 @@ fn main() -> i64 {
     }
 }
 
+void test_llvm_context_loop_hoisting() {
+    const TestSources outputs("context_loops");
+    const auto path = outputs.put("context_loops.keel", R"(
+import std.task.{TaskMgr}
+const KEY: Key[i64] = Key[i64] {}
+extern "c" fn getchar() -> i32
+
+@no_suspend fn step(acc: i64, value: i64, i: i64) -> i64 {
+    return acc.wrapping_add(value) ^ i
+}
+@inline(never) @no_suspend fn contextual(limit: i64, seed: i64) -> i64 {
+    let mut acc = seed
+    for i in 0..limit {
+        let value = context.get(KEY) orelse { return -1 }
+        acc = step(acc, value, i)
+    }
+    return acc
+}
+@inline(never) @no_suspend fn read_key() -> i64 {
+    return context.get(KEY) orelse -1
+}
+@inline(never) @no_suspend fn override_for(value: i64) -> i64 {
+    with (KEY: value) { return read_key() }
+}
+@inline(never) @no_suspend fn effectful(limit: i64) -> i64 {
+    let mut acc = 0
+    for i in 0..limit {
+        let outer = context.get(KEY) orelse { return -1 }
+        let inner = override_for(i)
+        acc = acc.wrapping_add(outer ^ inner)
+    }
+    return acc
+}
+@inline(never) @no_suspend fn trap_first(limit: i64, shift: i64) -> i64 {
+    let mut acc = 1
+    for i in 0..limit {
+        let next = acc << shift
+        let value = context.get(KEY) orelse { return -1 }
+        acc = next ^ value
+    }
+    return acc
+}
+fn main() -> i64 {
+    if unsafe { getchar() } == 49 { return trap_first(1, 64) }
+    assert_eq(contextual(0, 17), 17)
+    assert_eq(contextual(-1, 17), 17)
+    assert_eq(contextual(4, 17), -1)
+    assert_eq(trap_first(0, 64), 1)
+    with (KEY: 5) {
+        assert_eq(contextual(4, 7), 31)
+        assert_eq(effectful(4), 22)
+        assert_eq(read_key(), 5)
+    }
+    let tasks = TaskMgr.local(1)
+    match tasks.spawn(|| {
+        assert_eq(contextual(0, 17), 17)
+        assert_eq(contextual(4, 17), -1)
+        with (KEY: 5) {
+            assert_eq(contextual(4, 7), 31)
+            assert_eq(effectful(4), 22)
+        }
+    }) { .Ok(_) => void, .Err(_) => assert_eq(0, 1) }
+    assert_eq(if tasks.join(0) { 1 } else { 0 }, 1)
+    tasks.destroy()
+    return 0
+}
+)");
+    keel::DiagEngine diag;
+    keel::driver::LoadedProgram program;
+    (void)keel::driver::ModuleLoader(diag).load(path, program);
+    const auto sema = keel::sema::Checker(program.ast, diag).check(program.merged_file);
+    if (diag.has_errors() && !program.sources.empty()) diag.emit_human(*program.sources.front(), std::cerr);
+    check(!diag.has_errors(), "context loop fixture type checks");
+    if (diag.has_errors()) return;
+    const auto module = keel::ir::Lowerer(program.ast, sema).lower(program.merged_file);
+    for (int level : {0, 3}) {
+        std::string llvm_ir;
+        const auto exe = emit_and_link_optimization_fixture(module, outputs, level, llvm_ir);
+        if (exe.empty()) continue;
+        const auto pure = llvm_function_body(llvm_ir, "keel_fn_contextual");
+        const auto effectful = llvm_function_body(llvm_ir, "keel_fn_effectful");
+        if (level == 3) {
+            const auto cached = pure.find("%ctx.cached =");
+            const auto get = pure.find("@keel_ctx_get(", cached);
+            check(pure.find("@keel_current_carrier(") < cached && cached < pure.find(" = phi i64") &&
+                  get != std::string_view::npos && pure.find("@keel_ctx_get(", get + 1) != std::string_view::npos,
+                  "O3 caches one lookup before the thread loop and keeps a coroutine fallback");
+            check(effectful.find("@keel_ctx_get(") != std::string_view::npos &&
+                  effectful.find("@keel_fn_override_for(") != std::string_view::npos &&
+                  effectful.find("@keel_current_carrier(") == std::string_view::npos,
+                  "transitive context overrides are a hoisting barrier");
+        } else {
+            check(pure.find("@keel_ctx_get(") != std::string_view::npos &&
+                  pure.find("@keel_current_carrier(") == std::string_view::npos,
+                  "O0 uses the original lookup");
+        }
+        const auto no_trap = outputs.put("no_trap", "0");
+        const auto trap = outputs.put("trap", "1");
+        int status = -1;
+        (void)run_and_capture("\"" + exe + "\" < \"" + no_trap + "\"", status);
+        check(status == 0, "zero-trip, missing, and nested context bindings behave identically");
+        const auto output = run_and_capture("\"" + exe + "\" < \"" + trap + "\" 2>&1", status);
+        check(status != 0 && output.find("shift count out of bounds") != std::string::npos,
+              "a shift trap preceding a missing context lookup still executes first");
+    }
+}
+
 void test_target_abi_descriptor() {
     using namespace keel::codegen;
     const TargetDescriptor mac{"arm64-apple-macosx14.0", "macos", "aarch64", "darwin-aapcs64", 64};
@@ -3888,6 +3995,7 @@ int main() {
     test_llvm_optimization_levels();
     test_llvm_constant_arrays();
     test_llvm_integer_range_proofs();
+    test_llvm_context_loop_hoisting();
     test_target_abi_descriptor();
     test_kir_backend_c_abi();
     test_kir_v2_structs_and_scalars();

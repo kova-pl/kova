@@ -7,11 +7,13 @@
 #include "keel/ir/analysis.hpp"
 #include "keel/ir/templates.hpp"
 #include "keel/frontend/literals.hpp"
+#include "keel/runtime/rt_internal.h"
 
 #include <llvm/ADT/APFloat.h>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/LazyValueInfo.h>
 #include <llvm/Analysis/ScalarEvolution.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DIBuilder.h>
@@ -38,7 +40,9 @@
 #include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Local.h>
+#include <llvm/Transforms/Utils/LoopSimplify.h>
 #include <lld/Common/Driver.h>
 
 #include <bit>
@@ -2751,6 +2755,163 @@ public:
     }
 };
 
+class ContextLoopEffects {
+public:
+    ContextLoopEffects(llvm::Function& lookup, llvm::Function& trap) : lookup_(lookup), trap_(trap) {}
+
+    bool preserves_binding(const llvm::Instruction& inst) {
+        if (const auto* call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+            const auto* target = call->getCalledFunction();
+            if (!target || call->isConvergent() || call->hasOperandBundles()) return false;
+            if (target == &lookup_ || target == &trap_) return true;
+            if (llvm::isa<llvm::IntrinsicInst>(call))
+                return call->doesNotAccessMemory() && llvm::isSafeToSpeculativelyExecute(call);
+            if (!target->hasExactDefinition() || target->isInterposable()) return false;
+            const auto [entry, inserted] = safe_functions_.try_emplace(target, false);
+            if (!inserted) return entry->second;
+            // The initial false also makes recursion a barrier.
+            for (const auto& block : *target) {
+                if (!llvm::all_of(block, [&](const auto& i) { return preserves_binding(i); })) return false;
+            }
+            safe_functions_[target] = true;
+            return true;
+        }
+        if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(&inst)) return load->isSimple();
+        if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst))
+            return store->isSimple() &&
+                   llvm::isa<llvm::AllocaInst>(llvm::getUnderlyingObject(store->getPointerOperand()));
+        return !inst.isAtomic() && !inst.mayWriteToMemory();
+    }
+
+private:
+    llvm::Function& lookup_;
+    llvm::Function& trap_;
+    std::unordered_map<const llvm::Function*, bool> safe_functions_;
+};
+
+// The runtime and target machine are both built for the native platform. Use
+// the bundled carrier declaration for the field offset and lower its two-word
+// C return according to the platform ABI.
+class RuntimeCarrierQuery {
+public:
+    explicit RuntimeCarrierQuery(llvm::Module& module) : module_(module) {
+        const auto& triple = module_.getTargetTriple();
+        auto& ctx = module_.getContext();
+        auto* ptr = llvm::PointerType::getUnqual(ctx);
+        if (triple.isAArch64())
+            result_ = llvm::ArrayType::get(llvm::Type::getInt64Ty(ctx), 2);
+        else if (triple.getArch() == llvm::Triple::x86_64)
+            result_ = llvm::StructType::get(ctx, {ptr, ptr});
+        if (!result_) return;
+        indirect_ = triple.isOSWindows() && !triple.isAArch64();
+        type_ = indirect_ ? llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), {ptr}, false)
+                          : llvm::FunctionType::get(result_, false);
+    }
+
+    bool available() const {
+        if (!type_) return false;
+        auto* existing = module_.getNamedValue("keel_current_carrier");
+        if (!existing) return true;
+        const auto* fn = llvm::dyn_cast<llvm::Function>(existing);
+        return fn && fn->isDeclaration() && fn->getFunctionType() == type_ &&
+               fn->getCallingConv() == llvm::CallingConv::C;
+    }
+
+    llvm::Value* is_coroutine(llvm::IRBuilder<>& builder) const {
+        auto callee = module_.getOrInsertFunction("keel_current_carrier", type_);
+        llvm::Value* hooks;
+        if (indirect_) {
+            auto& entry = builder.GetInsertBlock()->getParent()->getEntryBlock();
+            llvm::IRBuilder<> allocas(&entry, entry.getFirstInsertionPt());
+            auto* slot = allocas.CreateAlloca(result_, nullptr, "current.carrier");
+            auto* call = builder.CreateCall(callee, {slot});
+            call->addParamAttr(0, llvm::Attribute::getWithStructRetType(module_.getContext(), result_));
+            hooks = builder.CreateLoad(builder.getPtrTy(), builder.CreateStructGEP(result_, slot, 1));
+        } else {
+            hooks = builder.CreateExtractValue(builder.CreateCall(callee), 1);
+            if (hooks->getType()->isIntegerTy()) hooks = builder.CreateIntToPtr(hooks, builder.getPtrTy());
+        }
+        static_assert(sizeof(keel_carrier_hooks_t::is_coro) == 1);
+        auto* kind = builder.CreateConstGEP1_64(builder.getInt8Ty(), hooks,
+                                               offsetof(keel_carrier_hooks_t, is_coro));
+        return builder.CreateIsNotNull(builder.CreateAlignedLoad(builder.getInt8Ty(), kind, llvm::Align(1)),
+                                       "ctx.on.coroutine");
+    }
+
+private:
+    llvm::Module& module_;
+    llvm::Type* result_ = nullptr;
+    llvm::FunctionType* type_ = nullptr;
+    bool indirect_ = false;
+};
+
+class HoistContextLookupPass : public llvm::OptionalPassInfoMixin<HoistContextLookupPass> {
+public:
+    llvm::PreservedAnalyses run(llvm::Function& fn, llvm::FunctionAnalysisManager& am) {
+        auto& module = *fn.getParent();
+        auto* lookup = module.getFunction("keel_ctx_get");
+        auto* trap = module.getFunction("keel_trap");
+        if (!lookup || !trap || lookup->use_empty()) return llvm::PreservedAnalyses::all();
+        RuntimeCarrierQuery carrier(module);
+        if (!carrier.available()) return llvm::PreservedAnalyses::all();
+        auto& loops = am.getResult<llvm::LoopAnalysis>(fn);
+        const auto ordered_loops = loops.getLoopsInPreorder();
+        ContextLoopEffects effects(*lookup, *trap);
+        bool changed = false;
+        for (auto* loop : llvm::reverse(ordered_loops)) {
+            auto* preheader = loop->getLoopPreheader();
+            if (!preheader) continue;
+            auto* call = first_lookup(*loop->getHeader(), lookup);
+            if (!call || !loop->hasLoopInvariantOperands(call) ||
+                !llvm::all_of(loop->blocks(), [&](const auto* block) {
+                    return llvm::all_of(*block, [&](const auto& i) { return effects.preserves_binding(i); });
+                })) continue;
+
+            // The preheader already passed the trip guard. The lookup is the
+            // first observable operation of the header, including on a thread
+            // whose carrier has not been initialized. Coroutines keep their
+            // per-lookup registry synchronization through the original call.
+            llvm::IRBuilder<> builder(preheader->getTerminator());
+            auto* on_coro = carrier.is_coroutine(builder);
+            auto* on_thread = builder.CreateNot(on_coro);
+            auto* thread = llvm::SplitBlockAndInsertIfThen(on_thread, preheader->getTerminator(), false,
+                                                         nullptr, nullptr, &loops);
+            auto* loop_entry = thread->getSuccessor(0);
+            builder.SetInsertPoint(thread);
+            auto* cached = builder.CreateCall(lookup, {call->getArgOperand(0)}, "ctx.cached");
+            builder.SetInsertPoint(loop_entry, loop_entry->begin());
+            auto* binding = builder.CreatePHI(call->getType(), 2, "ctx.thread.binding");
+            binding->addIncoming(cached, thread->getParent());
+            binding->addIncoming(llvm::ConstantPointerNull::get(builder.getPtrTy()), preheader);
+
+            auto* header = call->getParent();
+            auto* fallback = llvm::SplitBlockAndInsertIfThen(on_coro, call, false, nullptr, nullptr, &loops);
+            auto* resume = call->getParent();
+            builder.SetInsertPoint(resume, call->getIterator());
+            auto* selected = builder.CreatePHI(call->getType(), 2, "ctx.binding");
+            call->replaceAllUsesWith(selected);
+            call->moveBeforePreserving(fallback->getIterator());
+            call->setMetadata("keel.ctx.carrier.checked", llvm::MDNode::get(fn.getContext(), {}));
+            selected->addIncoming(binding, header);
+            selected->addIncoming(call, fallback->getParent());
+            changed = true;
+        }
+        return changed ? llvm::PreservedAnalyses::none() : llvm::PreservedAnalyses::all();
+    }
+
+private:
+    static llvm::CallInst* first_lookup(llvm::BasicBlock& header, const llvm::Function* lookup) {
+        for (auto& inst : header) {
+            if (llvm::isa<llvm::PHINode>(inst)) continue;
+            if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
+                call && call->getCalledFunction() == lookup &&
+                !call->getMetadata("keel.ctx.carrier.checked")) return call;
+            if (inst.mayReadOrWriteMemory() || !llvm::isSafeToSpeculativelyExecute(&inst)) break;
+        }
+        return nullptr;
+    }
+};
+
 std::optional<llvm::OptimizationLevel> optimization_level(const CodegenOptions& opts, std::string& error_out) {
     switch (opts.opt_level) {
         case -1: return opts.release_opt ? llvm::OptimizationLevel::O3 : llvm::OptimizationLevel::O0;
@@ -2800,6 +2961,11 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
         fpm.addPass(ProveIntegerChecksPass());
         fpm.addPass(llvm::InstCombinePass());
         fpm.addPass(llvm::SimplifyCFGPass());
+    });
+    pb.registerVectorizerStartEPCallback([](llvm::FunctionPassManager& fpm, llvm::OptimizationLevel opt) {
+        if (opt != llvm::OptimizationLevel::O3) return;
+        fpm.addPass(llvm::LoopSimplifyPass());
+        fpm.addPass(HoistContextLookupPass());
     });
     pb.registerModuleAnalyses(mam);
     pb.registerCGSCCAnalyses(cgam);
