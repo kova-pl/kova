@@ -101,6 +101,10 @@ bash scripts/package_release.sh build/macos-arm64-release v0.1.0
 ./build/macos-arm64-release/keelc inspect examples/backend_service/main.keel
 ./build/macos-arm64-release/keelc build --emit-c-header /tmp/keel_exports.h <source.keel>
 ./build/macos-arm64-release/keelc bindgen <input.h>
+
+# 5. 查看/校验共享全局缓存（默认 ~/.cache/keel；--global-cache-dir 可指向隔离目录）
+./build/macos-arm64-release/keelc cache info --format=json
+./build/macos-arm64-release/keelc cache verify
 ```
 
 ## 跨语言同台实测基准（Apple M2 Max · macOS arm64）
