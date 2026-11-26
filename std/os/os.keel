@@ -6,7 +6,13 @@ import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.encoding
 import std.fmt
+import std.internal.rt
 import std.text
+
+extern "c" fn getenv(name: String) -> i64
+extern "c" fn getcwd(buffer: *mut u8, size: usize) -> i64
+extern "c" fn strlen(address: *mut u8) -> i64
+extern "c" fn getpid() -> i64
 
 pub enum OsErr {
     EmptyProgram,
@@ -18,6 +24,64 @@ pub enum OsErr {
     Canceled,
     Closed,
     System,
+}
+
+// Looks up the process environment. A present key with an empty value is
+// distinguishable from a missing key because only a null pointer means absent.
+pub fn env_get(key: String) -> Option[String] {
+    if key == "" {
+        return None
+    }
+    let pointer = unsafe { getenv(key) }
+    if pointer == 0 {
+        return None
+    }
+    let mut length = 0
+    while unsafe { ptr_load[u8](pointer, length) } != 0 {
+        length += 1
+    }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut index = 0
+    while index < length {
+        unsafe { keel_buf_push_byte(buffer, ptr_load[u8](pointer, index) as i64) }
+        index += 1
+    }
+    return Some(unsafe { keel_buf_as_str(buffer) } ++ "")
+}
+
+pub fn args() -> Vec[String] {
+    let values = Vec[String].create()
+    let count = unsafe { keel_argc() }
+    let mut index = 0
+    while index < count {
+        let value = unsafe { keel_argv(index) }
+        values.push(value ++ "")
+        index += 1
+    }
+    return values
+}
+
+pub fn cwd() -> Result[String, OsErr] {
+    let size = 4096
+    let buffer = Bytes.with_capacity(size) catch |_| { return Err(OsErr.System) }
+    defer buffer.destroy()
+    let data = unsafe { keel_bytes_data(buffer.runtime_handle()) }
+    if unsafe { getcwd(data, size as usize) } == 0 {
+        return Err(OsErr.System)
+    }
+    let length = unsafe { strlen(data) }
+    unsafe { keel_bytes_commit(buffer.runtime_handle(), length) }
+    let text = buffer.to_str() catch |_| { return Err(OsErr.InvalidUtf8) }
+    return Ok(text)
+}
+
+pub fn pid() -> i64 {
+    return unsafe { getpid() }
+}
+
+pub fn exit(code: i64) -> void {
+    unsafe { keel_exit(code) }
 }
 
 // Bootstrap String values cannot carry embedded NUL. Check binary callers'
