@@ -1,4 +1,6 @@
 #include "keel/codegen/llvm_backend.hpp"
+#include "keel/build/global_cache.hpp"
+#include "keel/build/registry.hpp"
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/target_abi.hpp"
 #include "../driver/c_interop.hpp"
@@ -18,6 +20,7 @@
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/Analysis/ValueTracking.h>
+#include <llvm/Config/llvm-config.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/IR/Dominators.h>
@@ -51,6 +54,8 @@
 #include <lld/Common/Driver.h>
 
 #include <bit>
+#include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -59,10 +64,13 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(__APPLE__)
@@ -74,6 +82,10 @@ LLD_HAS_DRIVER(elf)
 #endif
 
 namespace keel::codegen {
+
+const std::string* KirSourceLocationTable::file(uint32_t id) const noexcept {
+    return id < files.size() ? &files[id] : nullptr;
+}
 
 namespace {
 
@@ -187,9 +199,9 @@ void declare_select_abi(Type i64, Type void_type, Declare declare) {
 class LlvmLowerer {
 public:
     LlvmLowerer(const ir::IrModule& mod, llvm::LLVMContext& ctx, const llvm::TargetMachine& tm, bool release_opt,
-                bool verify_llvm)
+                bool verify_llvm, int shard_index = -1, int shard_count = 1)
         : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx), release_opt_(release_opt),
-          verify_llvm_(verify_llvm) {
+          verify_llvm_(verify_llvm), shard_index_(shard_index), shard_count_(shard_count) {
         if (release_opt) devirt_ = ir::analyze_context_devirt(mod_);
         llvm_mod_ = std::make_unique<llvm::Module>(
             mod.package_name.empty() ? "keel_module" : mod.package_name, ctx_);
@@ -242,6 +254,8 @@ private:
     llvm::IRBuilder<> builder_;
     bool release_opt_;
     bool verify_llvm_;
+    int shard_index_;
+    int shard_count_;
     std::unique_ptr<llvm::Module> llvm_mod_;
     std::unordered_map<llvm::Constant*, llvm::GlobalVariable*> constant_arrays_;
 
@@ -581,6 +595,9 @@ private:
         // Borrowed / owned dyn Trait fat-pointer ABI: {data_ptr, vtable_ptr}
         if (!dyn_trait_ty_)
             dyn_trait_ty_ = llvm::StructType::create(ctx_, {ptr_ty(), ptr_ty()}, "keel.dyn_trait");
+        // Shared module metadata is owned by shard 0. Other shards only need
+        // the struct layouts to lower their own functions.
+        if (shard_count_ > 1 && shard_index_ != 0) return;
         const auto& dl = llvm_mod_->getDataLayout();
         uint64_t type_id = 1;
         for (auto tid : mod_.struct_types) {
@@ -665,6 +682,13 @@ private:
             if (fn.is_extern) {
                 lfn->addFnAttr(llvm::Attribute::NoUnwind);
             }
+            if (shard_count_ > 1 && fn.export_symbol.empty() &&
+                (!fn.is_extern || fn.from_metadata)) {
+                // Keel-internal definitions move behind hidden visibility so
+                // separate CGUs never publish duplicate global symbols. C
+                // `main` and `@export` wrappers stay default-visible.
+                lfn->setVisibility(llvm::GlobalValue::HiddenVisibility);
+            }
             if (fn.borrow_mut_self) mut_receiver_functions_.insert(lfn);
             function_annotations(*lfn, fn);
             fn_map_[fn.name] = lfn;
@@ -674,7 +698,16 @@ private:
 
 
     void emit_vtables() {
+        const bool sharded = shard_count_ > 1;
         for (const auto& vt : mod_.vtables) {
+            if (sharded && shard_index_ != 0) {
+                auto* arr_ty = llvm::ArrayType::get(ptr_ty(), vt.method_fns.size());
+                auto* gv = new llvm::GlobalVariable(
+                    *llvm_mod_, arr_ty, true, llvm::GlobalValue::ExternalLinkage, nullptr, vt.global_name);
+                gv->setVisibility(llvm::GlobalValue::HiddenVisibility);
+                vtable_map_[vt.trait_name + "::" + vt.concrete_struct] = gv;
+                continue;
+            }
             std::vector<llvm::Constant*> entries;
             for (const auto& fn_name : vt.method_fns) {
                 auto it = fn_map_.find(fn_name);
@@ -716,8 +749,11 @@ private:
             }
             auto* arr_ty = llvm::ArrayType::get(ptr_ty(), entries.size());
             auto* init = llvm::ConstantArray::get(arr_ty, entries);
+            const auto linkage = sharded ? llvm::GlobalValue::ExternalLinkage
+                                         : llvm::GlobalValue::InternalLinkage;
             auto* gv = new llvm::GlobalVariable(
-                *llvm_mod_, arr_ty, true, llvm::GlobalValue::InternalLinkage, init, vt.global_name);
+                *llvm_mod_, arr_ty, true, linkage, init, vt.global_name);
+            if (sharded) gv->setVisibility(llvm::GlobalValue::HiddenVisibility);
             vtable_map_[vt.trait_name + "::" + vt.concrete_struct] = gv;
             std::vector<llvm::Function*> thunks;
             for (auto* c : entries) thunks.push_back(llvm::dyn_cast<llvm::Function>(c));
@@ -3268,10 +3304,12 @@ std::optional<llvm::OptimizationLevel> optimization_level(const CodegenOptions& 
 std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::LLVMContext& ctx,
                                                llvm::TargetMachine& tm, llvm::OptimizationLevel level,
                                                std::string& error_out, bool verify_llvm,
-                                               CodegenTimings* timings) {
+                                               CodegenTimings* timings,
+                                               int shard_index = -1,
+                                               int shard_count = 1) {
     const bool optimized = level != llvm::OptimizationLevel::O0;
     const int64_t lower_start = monotonic_now_ns();
-    auto module = LlvmLowerer(mod, ctx, tm, optimized, verify_llvm).build(error_out);
+    auto module = LlvmLowerer(mod, ctx, tm, optimized, verify_llvm, shard_index, shard_count).build(error_out);
     if (timings) timings->llvm_lower_us = elapsed_us(lower_start);
     if (!module) return nullptr;
     // String indexing and explicit byte-length calls share this runtime
@@ -3363,13 +3401,23 @@ bool LlvmBackend::compile_object(const ir::IrModule& mod,
                                  const std::string& obj_path,
                                  std::string& error_out,
                                  const CodegenOptions& opts) {
+    return compile_object_shard(mod, obj_path, error_out, opts, -1, 1);
+}
+
+bool LlvmBackend::compile_object_shard(const ir::IrModule& mod,
+                                       const std::string& obj_path,
+                                       std::string& error_out,
+                                       const CodegenOptions& opts,
+                                       int shard_index,
+                                       int shard_count) {
     const auto level = optimization_level(opts, error_out);
     if (!level) return false;
     const auto tm = create_native_target_machine(*level, error_out);
     if (!tm) return false;
 
     llvm::LLVMContext ctx;
-    auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_);
+    auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_,
+                                      shard_index, shard_count);
     if (!llvm_mod) return false;
 
     std::error_code ec;
@@ -3434,6 +3482,17 @@ bool LlvmBackend::link_executable(const std::string& obj_path,
                                   const std::string& exe_path,
                                   std::string& error_out,
                                   const std::vector<std::string>& extra_libs) {
+    return link_executable(std::vector<std::string>{obj_path}, exe_path, error_out, extra_libs);
+}
+
+bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
+                                  const std::string& exe_path,
+                                  std::string& error_out,
+                                  const std::vector<std::string>& extra_libs) {
+    if (obj_paths.empty()) {
+        error_out = "link_executable requires at least one object file";
+        return false;
+    }
 #if defined(__APPLE__)
     const std::string sdk_path = find_first_existing({
 #ifdef KEEL_MACOS_SDK_PATH
@@ -3461,7 +3520,7 @@ bool LlvmBackend::link_executable(const std::string& obj_path,
     }
     arg_storage.push_back("-o");
     arg_storage.push_back(exe_path);
-    arg_storage.push_back(obj_path);
+    for (const auto& obj : obj_paths) arg_storage.push_back(obj);
     for (const auto& lib : extra_libs) {
         if (lib.rfind("-Wl,-rpath,", 0) == 0) {
             arg_storage.push_back("-rpath");
@@ -3505,7 +3564,7 @@ bool LlvmBackend::link_executable(const std::string& obj_path,
             start = sep + 1;
         }
     }
-    arg_storage.push_back(obj_path);
+    for (const auto& obj : obj_paths) arg_storage.push_back(obj);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
     arg_storage.push_back(runtime_library());
 #if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
@@ -3578,7 +3637,7 @@ bool LlvmBackend::link_executable(const std::string& obj_path,
     arg_storage.push_back(exe_path);
     if (!scrt1.empty()) arg_storage.push_back(scrt1);
     if (!crti.empty()) arg_storage.push_back(crti);
-    arg_storage.push_back(obj_path);
+    for (const auto& obj : obj_paths) arg_storage.push_back(obj);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
     arg_storage.push_back(runtime_library());
     if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
@@ -3610,6 +3669,12 @@ namespace {
 
 struct KirError {
     std::string message;
+};
+
+struct KirModuleSource {
+    std::string global_text;
+    std::vector<std::pair<std::string, std::string>> function_text;
+    KirSourceLocationTable locations;
 };
 
 class KirLine {
@@ -3728,14 +3793,21 @@ class KirDeserializer {
     };
 
 public:
-    KirDeserializer(std::string_view text, sema::TypePool& types, ir::IrModule& module)
-        : tp_(types), mod_(module) {
+    KirDeserializer(std::string_view text, sema::TypePool& types, ir::IrModule& module,
+                    KirModuleSource* source)
+        : tp_(types), mod_(module), source_(source) {
         std::istringstream input{std::string(text)};
         std::string line;
         for (size_t number = 1; std::getline(input, line); ++number) {
-            if (line.find_first_not_of(" \t\r") != std::string::npos) {
-                lines_.push_back({std::move(line), number});
+            const auto first = line.find_first_not_of(" \t\r");
+            if (first == std::string::npos) continue;
+            std::string_view content(line);
+            content.remove_prefix(first);
+            if (content.front() == ';') {
+                record_comment(content.substr(1), number);
+                continue;
             }
+            lines_.push_back({std::move(line), number});
         }
     }
 
@@ -3772,9 +3844,12 @@ public:
                 if (key == "EXT") {
                     declare_function(line, true);
                 } else {
+                    const auto start = i;
                     bodies.push_back({mod_.functions.size(), i + 1});
                     declare_function(line, false);
+                    const auto function_name = mod_.functions.back().name;
                     i = skip_function(i + 1);
+                    function_ranges_.push_back({start, i, function_name});
                 }
             } else if (!legacy_ && (key == "STRUCT" || key == "STRUCT_C" || key == "ENUM" || key == "TRAIT")) {
                 define_type(key, line);
@@ -3815,6 +3890,7 @@ public:
             fn.body = parse_block(i, std::move(scope), {"ENDFN"});
             expect_directive(i, "ENDFN");
         }
+        record_source();
     }
 
     sema::TypePool c_layout_types() const {
@@ -3824,9 +3900,141 @@ public:
     }
 
 private:
+    struct SourceComment {
+        size_t source_line;
+        enum class Kind { File, Loc };
+        Kind kind;
+        uint32_t file_id = 0;
+        uint32_t line = 0;
+        uint32_t column = 0;
+        std::string path;
+    };
+    struct FunctionRange {
+        size_t first_line;
+        size_t last_line;
+        std::string name;
+    };
+
+    static void trim_left(std::string_view& text) {
+        while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
+    }
+
+    static bool parse_u32(std::string_view& text, uint32_t& value) {
+        trim_left(text);
+        const auto* first = text.data();
+        const auto* last = text.data() + text.size();
+        const auto result = std::from_chars(first, last, value);
+        if (result.ec != std::errc{} || result.ptr == first) return false;
+        text.remove_prefix(static_cast<size_t>(result.ptr - first));
+        return true;
+    }
+
+    static bool parse_quoted(std::string_view& text, std::string& value) {
+        trim_left(text);
+        if (text.empty() || text.front() != '"') return false;
+        text.remove_prefix(1);
+        value.clear();
+        while (!text.empty()) {
+            char c = text.front();
+            text.remove_prefix(1);
+            if (c == '"') return true;
+            if (c == '\\' && !text.empty()) {
+                c = text.front();
+                text.remove_prefix(1);
+                if (c == 'n') c = '\n';
+                else if (c == 't') c = '\t';
+                else if (c == 'r') c = '\r';
+            }
+            value.push_back(c);
+        }
+        return false;
+    }
+
+    void record_comment(std::string_view text, size_t number) {
+        trim_left(text);
+        const auto directive = [&](std::string_view name) {
+            return text.starts_with(name) &&
+                (text.size() == name.size() || text[name.size()] == ' ' || text[name.size()] == '\t');
+        };
+        if (directive("@file")) {
+            text.remove_prefix(5);
+            SourceComment comment{number, SourceComment::Kind::File, 0, 0, 0, {}};
+            if (!parse_u32(text, comment.file_id) || !parse_quoted(text, comment.path)) return;
+            file_paths_.insert_or_assign(comment.file_id, comment.path);
+            comments_.push_back(std::move(comment));
+        } else if (directive("@loc")) {
+            text.remove_prefix(4);
+            SourceComment comment{number, SourceComment::Kind::Loc, 0, 0, 0, {}};
+            if (!parse_u32(text, comment.file_id) || !parse_u32(text, comment.line) ||
+                !parse_u32(text, comment.column)) return;
+            comments_.push_back(std::move(comment));
+        }
+    }
+
+    void record_source() {
+        if (!source_) return;
+        if (!file_paths_.empty()) {
+            uint32_t max_file = 0;
+            for (const auto& [id, path] : file_paths_) max_file = std::max(max_file, id);
+            source_->locations.files.resize(max_file + 1);
+            for (const auto& [id, path] : file_paths_) source_->locations.files[id] = path;
+        }
+
+        size_t previous_last_line = 0;
+        for (const auto& range : function_ranges_) {
+            std::string text;
+            for (size_t i = range.first_line; i <= range.last_line && i < lines_.size(); ++i) {
+                if (!text.empty()) text.push_back('\n');
+                text += lines_[i].text;
+            }
+            source_->function_text.emplace_back(range.name, std::move(text));
+
+            KirFunctionSourceLocations locations;
+            const auto first = lines_[range.first_line].number;
+            const auto last = lines_[range.last_line].number;
+            const SourceComment* declaration = nullptr;
+            for (const auto& comment : comments_) {
+                if (comment.kind != SourceComment::Kind::Loc) continue;
+                if (comment.source_line > previous_last_line && comment.source_line < first)
+                    declaration = &comment;
+                if (comment.source_line <= first || comment.source_line > last) continue;
+                KirSourceLocation location{comment.file_id, comment.line, comment.column};
+                if (locations.instructions.empty()) {
+                    locations.first = location;
+                    if (const auto* file = source_->locations.file(comment.file_id)) locations.file = *file;
+                }
+                locations.instructions.push_back(location);
+            }
+            if (declaration) {
+                locations.first = {declaration->file_id, declaration->line, declaration->column};
+                locations.file.clear();
+                if (const auto* file = source_->locations.file(declaration->file_id)) locations.file = *file;
+            }
+            source_->locations.functions.insert_or_assign(range.name, std::move(locations));
+            previous_last_line = last;
+        }
+
+        size_t cursor = 0;
+        for (const auto& range : function_ranges_) {
+            for (; cursor < range.first_line && cursor < lines_.size(); ++cursor) {
+                if (!source_->global_text.empty()) source_->global_text.push_back('\n');
+                source_->global_text += lines_[cursor].text;
+            }
+            cursor = std::max(cursor, range.last_line + 1);
+        }
+        for (; cursor < lines_.size(); ++cursor) {
+            if (!source_->global_text.empty()) source_->global_text.push_back('\n');
+            source_->global_text += lines_[cursor].text;
+        }
+    }
+
     sema::TypePool& tp_;
     ir::IrModule& mod_;
+    KirModuleSource* source_;
     std::vector<Line> lines_;
+    std::vector<SourceComment> comments_;
+    std::vector<FunctionRange> function_ranges_;
+    std::unordered_map<uint32_t, std::string> file_paths_;
     std::unordered_map<std::string, Type> structs_;
     std::unordered_map<std::string, Type> enums_;
     std::unordered_map<std::string, std::vector<std::pair<std::string, Signature>>> traits_;
@@ -5673,10 +5881,11 @@ private:
     }
 };
 
-bool deserialize_kir_module(std::string_view text, sema::TypePool& tp, ir::IrModule& mod, std::string& err,
-                            sema::TypePool* c_types = nullptr) {
+bool deserialize_kir_module_impl(std::string_view text, sema::TypePool& tp, ir::IrModule& mod,
+                                 std::string& err, sema::TypePool* c_types,
+                                 KirModuleSource* source) {
     try {
-        KirDeserializer parser(text, tp, mod);
+        KirDeserializer parser(text, tp, mod, source);
         parser.parse();
         if (c_types) *c_types = parser.c_layout_types();
         return true;
@@ -5686,7 +5895,665 @@ bool deserialize_kir_module(std::string_view text, sema::TypePool& tp, ir::IrMod
     }
 }
 
+ir::IrExprPtr clone_ir_expr(const ir::IrExpr& source);
+ir::IrStmtPtr clone_ir_stmt(const ir::IrStmt& source);
+
+ir::IrExprPtr clone_ir_expr_optional(const ir::IrExprPtr& source) {
+    return source ? clone_ir_expr(*source) : nullptr;
+}
+
+std::vector<ir::IrExprPtr> clone_exprs(const std::vector<ir::IrExprPtr>& source) {
+    std::vector<ir::IrExprPtr> result;
+    result.reserve(source.size());
+    for (const auto& value : source) result.push_back(clone_ir_expr_optional(value));
+    return result;
+}
+
+std::vector<ir::IrStmtPtr> clone_stmts(const std::vector<ir::IrStmtPtr>& source) {
+    std::vector<ir::IrStmtPtr> result;
+    result.reserve(source.size());
+    for (const auto& value : source) result.push_back(value ? clone_ir_stmt(*value) : nullptr);
+    return result;
+}
+
+ir::IrMatchArm clone_match_arm(const ir::IrMatchArm& source) {
+    ir::IrMatchArm result;
+    result.pat_kind = source.pat_kind;
+    result.int_val = source.int_val;
+    result.union_member_idx = source.union_member_idx;
+    result.enum_type = source.enum_type;
+    result.bindings = source.bindings;
+    result.binding_types = source.binding_types;
+    result.body_stmts = clone_stmts(source.body_stmts);
+    result.body_tail = clone_ir_expr_optional(source.body_tail);
+    result.plan = source.plan;
+    result.guard = clone_ir_expr_optional(source.guard);
+    return result;
+}
+
+ir::IrSelectArm clone_select_arm(const ir::IrSelectArm& source) {
+    ir::IrSelectArm result;
+    result.kind = source.kind;
+    result.operand = clone_ir_expr_optional(source.operand);
+    result.payload = clone_ir_expr_optional(source.payload);
+    result.binder = source.binder;
+    result.body = clone_ir_expr_optional(source.body);
+    result.element = source.element;
+    result.recv_type = source.recv_type;
+    return result;
+}
+
+ir::IrExprPtr clone_ir_expr(const ir::IrExpr& source) {
+    auto result = std::make_unique<ir::IrExpr>();
+    result->type = source.type;
+    std::visit(
+        [&](const auto& value) {
+            using T = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<T, ir::IrEnumLit>) {
+                ir::IrEnumLit copy;
+                copy.enum_name = value.enum_name;
+                copy.variant = value.variant;
+                copy.tag = value.tag;
+                copy.payload = clone_exprs(value.payload);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrWidenError>) {
+                ir::IrWidenError copy{value.member_index, nullptr};
+                copy.inner = clone_ir_expr_optional(value.inner);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrUnary>) {
+                ir::IrUnary copy{value.op, nullptr};
+                copy.operand = clone_ir_expr_optional(value.operand);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrBinary>) {
+                ir::IrBinary copy{value.op, nullptr, nullptr};
+                copy.lhs = clone_ir_expr_optional(value.lhs);
+                copy.rhs = clone_ir_expr_optional(value.rhs);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrIntOp>) {
+                ir::IrIntOp copy{value.op_name, nullptr, nullptr};
+                copy.lhs = clone_ir_expr_optional(value.lhs);
+                copy.rhs = clone_ir_expr_optional(value.rhs);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrCast>) {
+                ir::IrCast copy{nullptr, value.target};
+                copy.expr = clone_ir_expr_optional(value.expr);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrCall>) {
+                ir::IrCall copy{value.callee, {}, value.must_tail};
+                copy.args = clone_exprs(value.args);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrIndirectCall>) {
+                ir::IrIndirectCall copy{nullptr, {}};
+                copy.callee = clone_ir_expr_optional(value.callee);
+                copy.args = clone_exprs(value.args);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrSpawnClosure>) {
+                ir::IrSpawnClosure copy{value.scoped, nullptr, value.target, {}, nullptr};
+                copy.handle = clone_ir_expr_optional(value.handle);
+                copy.captures = clone_exprs(value.captures);
+                copy.environment = clone_ir_expr_optional(value.environment);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrHeapBox>) {
+                ir::IrHeapBox copy{value.operation, nullptr};
+                copy.operand = clone_ir_expr_optional(value.operand);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrChannelSlot>) {
+                ir::IrChannelSlot copy{value.operation, value.element, nullptr};
+                copy.operand = clone_ir_expr_optional(value.operand);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrField>) {
+                ir::IrField copy{nullptr, value.field, value.field_index};
+                copy.base = clone_ir_expr_optional(value.base);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrStructLit>) {
+                ir::IrStructLit copy;
+                copy.struct_name = value.struct_name;
+                copy.fields.reserve(value.fields.size());
+                for (const auto& [name, init] : value.fields)
+                    copy.fields.emplace_back(name, clone_ir_expr(*init));
+                copy.spread_base = clone_ir_expr_optional(value.spread_base);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrSliceLit>) {
+                ir::IrSliceLit copy{{}};
+                copy.elements = clone_exprs(value.elements);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrSliceLen>) {
+                ir::IrSliceLen copy{nullptr};
+                copy.base = clone_ir_expr_optional(value.base);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrSliceByte>) {
+                ir::IrSliceByte copy{nullptr, nullptr};
+                copy.base = clone_ir_expr_optional(value.base);
+                copy.index = clone_ir_expr_optional(value.index);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrSliceSub>) {
+                ir::IrSliceSub copy{nullptr, nullptr, nullptr};
+                copy.base = clone_ir_expr_optional(value.base);
+                copy.start = clone_ir_expr_optional(value.start);
+                copy.end = clone_ir_expr_optional(value.end);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrTemplate>) {
+                ir::IrTemplate copy{value.parts, {}, value.specs, value.log};
+                copy.values = clone_exprs(value.values);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrNew>) {
+                ir::IrNew copy{nullptr, nullptr};
+                copy.init = clone_ir_expr_optional(value.init);
+                copy.manager = clone_ir_expr_optional(value.manager);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrWrap>) {
+                ir::IrWrap copy{value.kind, nullptr};
+                copy.value = clone_ir_expr_optional(value.value);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrTry>) {
+                ir::IrTry copy{nullptr, {}};
+                copy.expr = clone_ir_expr_optional(value.expr);
+                copy.cleanup_on_err = clone_stmts(value.cleanup_on_err);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrOrelse>) {
+                ir::IrOrelse copy{nullptr, {}, nullptr};
+                copy.lhs = clone_ir_expr_optional(value.lhs);
+                copy.fallback_stmts = clone_stmts(value.fallback_stmts);
+                copy.fallback = clone_ir_expr_optional(value.fallback);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrCatch>) {
+                ir::IrCatch copy{nullptr, value.err_binding, {}, nullptr};
+                copy.lhs = clone_ir_expr_optional(value.lhs);
+                copy.handler_stmts = clone_stmts(value.handler_stmts);
+                copy.handler_tail = clone_ir_expr_optional(value.handler_tail);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrIfExpr>) {
+                ir::IrIfExpr copy{nullptr, {}, nullptr, {}, nullptr};
+                copy.cond = clone_ir_expr_optional(value.cond);
+                copy.then_stmts = clone_stmts(value.then_stmts);
+                copy.then_tail = clone_ir_expr_optional(value.then_tail);
+                copy.else_stmts = clone_stmts(value.else_stmts);
+                copy.else_tail = clone_ir_expr_optional(value.else_tail);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrMatch>) {
+                ir::IrMatch copy{nullptr, {}};
+                copy.scrutinee = clone_ir_expr_optional(value.scrutinee);
+                copy.arms.reserve(value.arms.size());
+                for (const auto& arm : value.arms) copy.arms.push_back(clone_match_arm(arm));
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrSelect>) {
+                ir::IrSelect copy{{}};
+                copy.arms.reserve(value.arms.size());
+                for (const auto& arm : value.arms) copy.arms.push_back(clone_select_arm(arm));
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrContextGet>) {
+                ir::IrContextGet copy{value.context_type_id, value.value_type, nullptr};
+                copy.key = clone_ir_expr_optional(value.key);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrMakeDyn>) {
+                ir::IrMakeDyn copy{value.trait_name, value.concrete_struct, nullptr};
+                copy.value = clone_ir_expr_optional(value.value);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrDynCall>) {
+                ir::IrDynCall copy{value.trait_name, value.method_index, nullptr, {}};
+                copy.receiver = clone_ir_expr_optional(value.receiver);
+                copy.args = clone_exprs(value.args);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrWithExpr>) {
+                ir::IrWithExpr copy{nullptr, value.mem_position, {}, {}, nullptr};
+                copy.mem_push = clone_ir_expr_optional(value.mem_push);
+                copy.pushes.reserve(value.pushes.size());
+                for (const auto& item : value.pushes)
+                    copy.pushes.push_back({item.context_type_id, clone_ir_expr(*item.value)});
+                copy.body_stmts = clone_stmts(value.body_stmts);
+                copy.body_tail = clone_ir_expr_optional(value.body_tail);
+                result->kind = std::move(copy);
+            } else {
+                result->kind = value;
+            }
+        },
+        source.kind);
+    return result;
+}
+
+ir::IrStmtPtr clone_ir_stmt(const ir::IrStmt& source) {
+    auto result = std::make_unique<ir::IrStmt>();
+    std::visit(
+        [&](const auto& value) {
+            using T = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<T, ir::IrLet>) {
+                ir::IrLet copy{value.name, value.type, value.is_mut, nullptr};
+                copy.init = clone_ir_expr_optional(value.init);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrLetPattern>) {
+                ir::IrLetPattern copy{value.plan, nullptr};
+                copy.init = clone_ir_expr_optional(value.init);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrAssign>) {
+                ir::IrAssign copy{value.op, nullptr, nullptr, value.span};
+                copy.target = clone_ir_expr_optional(value.target);
+                copy.value = clone_ir_expr_optional(value.value);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrReturn>) {
+                ir::IrReturn copy{nullptr};
+                copy.value = clone_ir_expr_optional(value.value);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrExprStmt>) {
+                ir::IrExprStmt copy{nullptr};
+                copy.expr = clone_ir_expr_optional(value.expr);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrBlock>) {
+                ir::IrBlock copy{{}, value.defer_capture};
+                copy.stmts = clone_stmts(value.stmts);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrIf>) {
+                ir::IrIf copy{nullptr, {}, {}};
+                copy.cond = clone_ir_expr_optional(value.cond);
+                copy.then_stmts = clone_stmts(value.then_stmts);
+                copy.else_stmts = clone_stmts(value.else_stmts);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrWhile>) {
+                ir::IrWhile copy{nullptr, {}};
+                copy.cond = clone_ir_expr_optional(value.cond);
+                copy.body = clone_stmts(value.body);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrForRange>) {
+                ir::IrForRange copy{value.binding, nullptr, nullptr, value.inclusive, {}};
+                copy.start = clone_ir_expr_optional(value.start);
+                copy.end = clone_ir_expr_optional(value.end);
+                copy.body = clone_stmts(value.body);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrForGenerator>) {
+                ir::IrForGenerator copy{value.target, value.frame, value.binding, value.item,
+                                        value.error, {}, {}, {}};
+                copy.arguments = clone_exprs(value.arguments);
+                copy.body = clone_stmts(value.body);
+                copy.cleanup_on_error = clone_stmts(value.cleanup_on_error);
+                result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrYield>) {
+                ir::IrYield copy{nullptr, {}};
+                copy.value = clone_ir_expr_optional(value.value);
+                copy.cleanup_on_drop = clone_stmts(value.cleanup_on_drop);
+                result->kind = std::move(copy);
+            } else {
+                result->kind = value;
+            }
+        },
+        source.kind);
+    return result;
+}
+
+struct CguShard {
+    ir::IrModule module;
+    std::string key_source;
+    std::string key;
+    int index = 0;
+};
+
+uint64_t stable_shard_hash(std::string_view text) {
+    uint64_t hash = 14695981039346656037ULL;
+    for (const unsigned char value : text) {
+        hash ^= value;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+ir::IrFunction clone_function_without_body(const ir::IrFunction& source, bool declaration) {
+    ir::IrFunction copy;
+    copy.name = source.name;
+    copy.params = source.params;
+    copy.ret_type = source.ret_type;
+    copy.is_extern = declaration;
+    copy.from_metadata = source.from_metadata;
+    copy.export_symbol = declaration ? std::string{} : source.export_symbol;
+    copy.inline_mode = source.inline_mode;
+    copy.cold = source.cold;
+    copy.hot = source.hot;
+    copy.generator = source.generator;
+    copy.borrow_mut_self = source.borrow_mut_self;
+    copy.package_name = source.package_name;
+    return copy;
+}
+
+std::string function_abi_signature(const ir::IrFunction& fn, const sema::TypePool& types) {
+    std::string text = fn.name;
+    text.push_back(' ');
+    text += types.to_string(fn.ret_type);
+    text.push_back('(');
+    for (size_t index = 0; index < fn.params.size(); ++index) {
+        if (index) text.push_back(',');
+        text += types.to_string(fn.params[index].type);
+    }
+    text.push_back(')');
+    if (fn.borrow_mut_self) text += " borrow_mut_self";
+    if (fn.generator) text += " generator";
+    return text;
+}
+
+std::string stable_source_file_key(std::string_view file) {
+    const std::filesystem::path path{std::string(file)};
+    const auto name = path.filename().generic_string();
+    const auto parent = path.parent_path().filename().generic_string();
+    return parent.empty() ? name : parent + "/" + name;
+}
+
+std::string normalize_kir_key_text(std::string_view text) {
+    std::string normalized;
+    size_t start = 0;
+    while (start < text.size()) {
+        const auto end = text.find('\n', start);
+        std::string_view line = text.substr(start, end == std::string_view::npos ? text.size() - start
+                                                                                : end - start);
+        const auto first = line.find_first_not_of(" \t\r");
+        if (first != std::string_view::npos) {
+            line.remove_prefix(first);
+            while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r'))
+                line.remove_suffix(1);
+            if (!line.empty() && line.front() != ';') {
+                normalized.append(line);
+                normalized.push_back('\n');
+            }
+        }
+        if (end == std::string_view::npos) break;
+        start = end + 1;
+    }
+    return normalized;
+}
+
+std::vector<CguShard> partition_ir_module(const ir::IrModule& module, const KirModuleSource& source,
+                                          int shard_count) {
+    std::vector<CguShard> shards;
+    shards.resize(static_cast<size_t>(shard_count));
+    for (int index = 0; index < shard_count; ++index) {
+        auto& shard = shards[static_cast<size_t>(index)];
+        shard.index = index;
+        shard.module.package_name = module.package_name;
+        shard.module.types = module.types;
+        shard.module.struct_types = module.struct_types;
+        shard.module.enum_types = module.enum_types;
+        shard.module.vtables = module.vtables;
+        shard.module.manager_policies = module.manager_policies;
+    }
+
+    std::unordered_set<std::string> source_files;
+    for (const auto& fn : module.functions) {
+        if (fn.is_extern || fn.name == "main") continue;
+        if (const auto found = source.locations.functions.find(fn.name);
+            found != source.locations.functions.end() && !found->second.file.empty()) {
+            source_files.insert(stable_source_file_key(found->second.file));
+        }
+    }
+    const bool use_file_affinity = source_files.size() >= 2;
+    std::unordered_map<std::string, int> assignment;
+    for (const auto& fn : module.functions) {
+        if (fn.name == "main") {
+            assignment.emplace(fn.name, 0);
+            continue;
+        }
+        if (fn.is_extern || fn.generator) continue;
+        std::string seed = fn.name;
+        if (const auto found = source.locations.functions.find(fn.name);
+            found != source.locations.functions.end() && !found->second.file.empty()) {
+            const auto file = stable_source_file_key(found->second.file);
+            seed = use_file_affinity ? "file:" + file : file + "::" + fn.name;
+        }
+        assignment.emplace(fn.name, static_cast<int>(stable_shard_hash(seed) % static_cast<uint64_t>(shard_count)));
+    }
+
+    std::vector<std::string> signatures;
+    signatures.reserve(module.functions.size());
+    for (const auto& fn : module.functions) {
+        if (fn.name == "main") continue;
+        signatures.push_back(function_abi_signature(fn, *module.types));
+    }
+    std::ranges::sort(signatures);
+
+    for (const auto& fn : module.functions) {
+        if (fn.name == "main") {
+            ir::IrFunction definition = clone_function_without_body(fn, false);
+            definition.body = clone_stmts(fn.body);
+            shards[0].module.functions.push_back(std::move(definition));
+            continue;
+        }
+        if (fn.is_extern) {
+            for (auto& shard : shards) shard.module.functions.push_back(clone_function_without_body(fn, true));
+            continue;
+        }
+        const auto found = assignment.find(fn.name);
+        if (found == assignment.end()) continue;
+        auto& shard = shards[static_cast<size_t>(found->second)];
+        ir::IrFunction definition = clone_function_without_body(fn, false);
+        definition.body = clone_stmts(fn.body);
+        shard.module.functions.push_back(std::move(definition));
+        for (auto& other : shards) {
+            if (&other == &shard) continue;
+            auto declaration = clone_function_without_body(fn, true);
+            declaration.from_metadata = true;
+            other.module.functions.push_back(std::move(declaration));
+        }
+    }
+
+    for (auto& shard : shards) {
+        std::string text = "shard=" + std::to_string(shard.index) + "/" + std::to_string(shard_count) + "\n";
+        text += "package=" + module.package_name + "\n";
+        text += "aggregates\n";
+        text += normalize_kir_key_text(source.global_text);
+        text += "\nexterns\n";
+        for (const auto& signature : signatures) {
+            text += signature;
+            text.push_back('\n');
+        }
+        for (const auto& fn : shard.module.functions) {
+            if (fn.is_extern) continue;
+            for (const auto& [name, body] : source.function_text) {
+                if (name != fn.name) continue;
+                text += "function ";
+                text += name;
+                text.push_back('\n');
+                text += normalize_kir_key_text(body);
+                text.push_back('\n');
+                break;
+            }
+        }
+        shard.key_source = std::move(text);
+    }
+    return shards;
+}
+
+std::string cgu_key_material(const CguShard& shard, int opt_level, bool has_locations) {
+    std::string target = llvm::sys::getDefaultTargetTriple();
+#if defined(__APPLE__)
+    target += ";macosx-min=" KEEL_MACOS_PROGRAM_MIN_VERSION;
+#endif
+    std::string material = "keel-cgu-v3\n";
+    material += "compiler=keelc-0.1\n";
+    material += std::string("llvm=") + LLVM_VERSION_STRING + "\n";
+    material += "triple=" + target + "\n";
+    material += "opt=" + std::to_string(opt_level) + "\n";
+    material += "debug=1\n";
+    material += std::string("locs=") + (has_locations ? "1" : "0") + "\n";
+    material += shard.key_source;
+    return material;
+}
+
+class CguObjectCache {
+public:
+    explicit CguObjectCache(bool enabled) : enabled_(enabled) {
+        if (enabled_) root_ = keel::build::resolve_global_cache_root();
+    }
+
+    [[nodiscard]] bool enabled() const noexcept { return enabled_ && !root_.empty(); }
+
+    [[nodiscard]] std::filesystem::path path_for(std::string_view key) const {
+        const std::string digest(key);
+        return root_ / "cas" / digest.substr(0, 2) / ("cgu-" + digest + ".o");
+    }
+
+    [[nodiscard]] std::optional<std::filesystem::path> lookup(const std::string& key) const {
+        if (!enabled()) return std::nullopt;
+        const auto path = path_for(key);
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(path, error)) return std::nullopt;
+        const auto size = std::filesystem::file_size(path, error);
+        if (error || size == 0) return std::nullopt;
+        return path;
+    }
+
+    [[nodiscard]] std::filesystem::path make_temp_path(const std::string& key, std::string& error) const {
+        namespace fs = std::filesystem;
+        if (enabled()) {
+            const auto parent = path_for(key).parent_path();
+            std::error_code ec;
+            fs::create_directories(parent, ec);
+            if (ec && !fs::is_directory(parent)) {
+                error = "cannot create CGU cache shard `" + parent.string() + "`: " + ec.message();
+                return {};
+            }
+            llvm::SmallString<256> model((parent / ("cgu-" + key + ".o.tmp.%%%%%%")).string());
+            llvm::SmallString<256> unique;
+            int fd = -1;
+            if (const auto result = llvm::sys::fs::createUniqueFile(model, fd, unique)) {
+                error = "cannot create CGU temp object: " + result.message();
+                return {};
+            }
+            llvm::sys::fs::closeFile(fd);
+            return fs::path(std::string(unique));
+        }
+        llvm::SmallString<256> temp;
+        if (const auto result = llvm::sys::fs::createTemporaryFile("keel-cgu", "o", temp)) {
+            error = "cannot create CGU scratch object: " + result.message();
+            return {};
+        }
+        return fs::path(std::string(temp));
+    }
+
+    [[nodiscard]] bool publish(const std::filesystem::path& temp, const std::string& key,
+                               std::filesystem::path& final_path, std::string& error) const {
+        namespace fs = std::filesystem;
+        if (!enabled()) {
+            final_path = temp;
+            return true;
+        }
+        final_path = path_for(key);
+        std::error_code ec;
+        fs::permissions(temp, fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read,
+                        fs::perm_options::replace, ec);
+        if (ec) {
+            error = "cannot seal CGU object: " + ec.message();
+            return false;
+        }
+        fs::rename(temp, final_path, ec);
+        if (ec) {
+            if (fs::is_regular_file(final_path)) {
+                fs::remove(temp);
+                return true;
+            }
+            error = "cannot publish CGU object: " + ec.message();
+            return false;
+        }
+        return true;
+    }
+
+private:
+    bool enabled_;
+    std::filesystem::path root_;
+};
+
+struct CguBuildResult {
+    std::vector<std::filesystem::path> objects;
+    std::vector<std::filesystem::path> scratch;
+    int total = 0;
+    int hits = 0;
+    int misses = 0;
+    double lower_us = 0;
+    double codegen_us = 0;
+    std::string error;
+};
+
+bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& source,
+                           const CodegenOptions& opts, int shard_count, CguBuildResult& result) {
+    auto shards = partition_ir_module(module, source, shard_count);
+    result.objects.resize(shards.size());
+    result.total = shard_count;
+    CguObjectCache cache(opts.enable_cgu_cache);
+    std::vector<std::string> keys(shards.size());
+    std::vector<bool> misses(shards.size(), false);
+    for (size_t index = 0; index < shards.size(); ++index) {
+        shards[index].key = keel::build::blake3_hex(cgu_key_material(
+            shards[index], opts.opt_level >= 0 ? opts.opt_level : 0, !source.locations.functions.empty()));
+        keys[index] = shards[index].key;
+        if (const auto hit = cache.lookup(keys[index])) {
+            result.objects[index] = *hit;
+            ++result.hits;
+        } else {
+            misses[index] = true;
+            ++result.misses;
+        }
+    }
+
+    if (result.misses == 0) {
+        result.codegen_us = 0;
+        return true;
+    }
+
+    ensure_native_target_initialized();
+    std::atomic<size_t> next{0};
+    std::atomic<double> lower_sum{0.0};
+    std::mutex error_mutex;
+    const int worker_count = std::max(1, std::min<int>(
+        result.misses, static_cast<int>(std::max(1u, std::thread::hardware_concurrency()))));
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(worker_count));
+    const int64_t codegen_start = monotonic_now_ns();
+    for (int worker = 0; worker < worker_count; ++worker) {
+        workers.emplace_back([&] {
+            for (;;) {
+                const auto index = next.fetch_add(1);
+                if (index >= shards.size()) return;
+                if (!misses[index]) continue;
+                std::string error;
+                auto temp = cache.make_temp_path(keys[index], error);
+                if (temp.empty()) {
+                    std::lock_guard lock(error_mutex);
+                    if (result.error.empty()) result.error = error;
+                    continue;
+                }
+                LlvmBackend backend;
+                if (!backend.compile_object_shard(shards[index].module, temp.string(), error, opts,
+                                                  shards[index].index, shard_count)) {
+                    std::error_code ec;
+                    std::filesystem::remove(temp, ec);
+                    std::lock_guard lock(error_mutex);
+                    if (result.error.empty())
+                        result.error = "CGU shard " + std::to_string(index) + ": " + error;
+                    continue;
+                }
+                lower_sum.fetch_add(backend.last_timings().llvm_lower_us);
+                std::filesystem::path published;
+                if (!cache.publish(temp, keys[index], published, error)) {
+                    std::lock_guard lock(error_mutex);
+                    if (result.error.empty()) result.error = error;
+                    continue;
+                }
+                result.objects[index] = published;
+                if (!cache.enabled()) {
+                    std::lock_guard lock(error_mutex);
+                    result.scratch.push_back(temp);
+                }
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    result.codegen_us = elapsed_us(codegen_start);
+    result.lower_us = lower_sum.load();
+    return result.error.empty();
+}
+
 }  // namespace
+
+bool deserialize_kir_module(std::string_view text, sema::TypePool& types, ir::IrModule& module,
+                            std::string& error, KirSourceLocationTable* locations) {
+    KirModuleSource source;
+    if (!deserialize_kir_module_impl(text, types, module, error, nullptr, &source)) return false;
+    if (locations) *locations = std::move(source.locations);
+    return true;
+}
 
 extern "C" const char* keel_backend_installed_root(void) {
     static const auto root = [] {
@@ -5725,6 +6592,9 @@ struct KirLinkTimings {
     int64_t llvm_lower_us = 0;
     int64_t llvm_codegen_us = 0;
     int64_t lld_link_us = 0;
+    int64_t cgu_total = 0;
+    int64_t cgu_hits = 0;
+    int64_t cgu_misses = 0;
 };
 
 thread_local KirLinkTimings g_last_kir_link_timings;
@@ -5741,6 +6611,9 @@ extern "C" int64_t keel_backend_last_timing_us(int64_t which) {
         case 1: return g_last_kir_link_timings.llvm_lower_us;
         case 2: return g_last_kir_link_timings.llvm_codegen_us;
         case 3: return g_last_kir_link_timings.lld_link_us;
+        case 4: return g_last_kir_link_timings.cgu_total;
+        case 5: return g_last_kir_link_timings.cgu_hits;
+        case 6: return g_last_kir_link_timings.cgu_misses;
         default: return 0;
     }
 }
@@ -5750,7 +6623,10 @@ extern "C" const char* keel_backend_last_timings_json(void) {
     json = "{\"kir_deserialize_us\":" + std::to_string(g_last_kir_link_timings.kir_deserialize_us) +
            ",\"llvm_lower_us\":" + std::to_string(g_last_kir_link_timings.llvm_lower_us) +
            ",\"llvm_codegen_us\":" + std::to_string(g_last_kir_link_timings.llvm_codegen_us) +
-           ",\"lld_link_us\":" + std::to_string(g_last_kir_link_timings.lld_link_us) + "}";
+           ",\"lld_link_us\":" + std::to_string(g_last_kir_link_timings.lld_link_us) +
+           ",\"cgu_total\":" + std::to_string(g_last_kir_link_timings.cgu_total) +
+           ",\"cgu_hits\":" + std::to_string(g_last_kir_link_timings.cgu_hits) +
+           ",\"cgu_misses\":" + std::to_string(g_last_kir_link_timings.cgu_misses) + "}";
     return json.c_str();
 }
 
@@ -5762,9 +6638,10 @@ extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* ou
     g_last_kir_link_timings = {};
     sema::TypePool tp;
     ir::IrModule mod;
+    KirModuleSource source;
     std::string err;
     const int64_t deserialize_start = monotonic_now_ns();
-    if (!deserialize_kir_module(kir_text, tp, mod, err)) {
+    if (!deserialize_kir_module_impl(kir_text, tp, mod, err, nullptr, &source)) {
         fprintf(stderr, "kir deserialize error: %s\n", err.c_str());
         return 2;
     }
@@ -5784,6 +6661,75 @@ extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* ou
     }
 
     const bool keep_object = keep_obj_path && *keep_obj_path;
+    CodegenOptions opts;
+    opts.opt_level = static_cast<int>(opt_level);
+    opts.verify_llvm = verify_llvm != 0;
+    int requested_cgu = 0;
+    bool cgu_explicitly_disabled = false;
+    if (const char* value = std::getenv("KEEL_CGU_COUNT")) {
+        int parsed = 0;
+        const std::string_view text(value);
+        const auto result = std::from_chars(text.data(), text.data() + text.size(), parsed);
+        if (result.ec == std::errc{} && result.ptr == text.data() + text.size()) {
+            requested_cgu = parsed;
+            cgu_explicitly_disabled = parsed <= 1;
+        }
+    }
+    opts.cgu_count = requested_cgu;
+    if (const char* value = std::getenv("KEEL_CGU_CACHE")) {
+        const std::string_view mode(value);
+        opts.enable_cgu_cache = mode != "0" && mode != "false" && mode != "off";
+    }
+
+    int defined_functions = 0;
+    bool has_generator = false;
+    for (const auto& fn : mod.functions) {
+        if (fn.is_extern) continue;
+        ++defined_functions;
+        has_generator = has_generator || fn.generator.has_value();
+    }
+    int shard_count = 0;
+    if (opt_level == 0 && !keep_object && retain_debug_obj == 0 && !has_generator &&
+        !cgu_explicitly_disabled) {
+        if (requested_cgu >= 2) shard_count = requested_cgu;
+        else if (defined_functions >= 16) shard_count = std::clamp(defined_functions / 8, 2, 16);
+        shard_count = std::min(shard_count, defined_functions);
+        if (shard_count < 2) shard_count = 0;
+    }
+
+    if (shard_count >= 2) {
+        CguBuildResult cgu;
+        if (!build_sharded_objects(mod, source, opts, shard_count, cgu)) {
+            for (const auto& path : cgu.scratch) {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+            fprintf(stderr, "kir CGU codegen error: %s\n", cgu.error.c_str());
+            return 3;
+        }
+        g_last_kir_link_timings.llvm_lower_us = round_us(cgu.lower_us);
+        g_last_kir_link_timings.llvm_codegen_us = round_us(cgu.codegen_us);
+        g_last_kir_link_timings.cgu_total = cgu.total;
+        g_last_kir_link_timings.cgu_hits = cgu.hits;
+        g_last_kir_link_timings.cgu_misses = cgu.misses;
+
+        std::vector<std::string> objects;
+        objects.reserve(cgu.objects.size());
+        for (const auto& path : cgu.objects) objects.push_back(path.string());
+        const int64_t link_start = monotonic_now_ns();
+        const bool ok = LlvmBackend::link_executable(objects, out_exe_path, err, extra_libs);
+        g_last_kir_link_timings.lld_link_us = round_us(elapsed_us(link_start));
+        for (const auto& path : cgu.scratch) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+        if (!ok) {
+            fprintf(stderr, "kir link_executable error: %s\n", err.c_str());
+            return 4;
+        }
+        return 0;
+    }
+
     std::string obj_path;
     bool retain_object = keep_object;
     if (keep_object) {
@@ -5808,8 +6754,7 @@ extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* ou
         }
     };
     LlvmBackend backend;
-    if (!backend.compile_object(mod, obj_path, err,
-                                {.opt_level = static_cast<int>(opt_level), .verify_llvm = verify_llvm != 0})) {
+    if (!backend.compile_object(mod, obj_path, err, opts)) {
         fprintf(stderr, "kir compile_object error: %s\n", err.c_str());
         remove_scratch();
         return 3;
@@ -5842,7 +6787,8 @@ extern "C" int64_t keel_backend_inspect_kir(const char* kir_text, int64_t opt_le
     if (header_path && *header_path) c_types.emplace();
     ir::IrModule module;
     std::string error;
-    if (!kir_text || !deserialize_kir_module(kir_text, types, module, error, c_types ? &*c_types : nullptr)) {
+    if (!kir_text || !deserialize_kir_module_impl(kir_text, types, module, error,
+                                                   c_types ? &*c_types : nullptr, nullptr)) {
         std::cerr << "kir deserialize error: " << error << '\n';
         return 2;
     }
