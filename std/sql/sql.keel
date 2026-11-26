@@ -8,6 +8,7 @@ import std.sync
 pub enum SqlErr {
     InvalidIdentifier,
     EmptyTable,
+    Runtime(SqlRuntimeErr),
 }
 
 fn is_ident_start(ch: i64) -> bool {
@@ -492,9 +493,22 @@ fn sql_transaction_result(status: i64) -> Result[void, SqlRuntimeErr] {
     return Ok(void)
 }
 
+fn sql_prepare(db: i64, sql: String) -> Result[SqlStmt, SqlRuntimeErr] {
+    let handle = unsafe { keel_sql_stmt_prepare(db, sql) }
+    if handle <= 0 { return Err(sql_runtime_error()) }
+    return Ok(SqlStmt { handle: handle })
+}
+
+fn sql_exec(db: i64, sql: String) -> Result[i64, SqlRuntimeErr] {
+    let stmt = try sql_prepare(db, sql)
+    defer stmt.finalize()
+    return stmt.exec()
+}
+
 // File paths name the durable journal. Transactions run on the native
 // thread that begins them. Finish the transaction before yielding that
 // thread to other tasks. Use defer db.close() to release the file lock.
+@unique
 pub struct SqlDb {
     handle: i64,
 }
@@ -511,19 +525,58 @@ impl SqlDb {
     }
 
     pub fn exec(self, sql: String) -> Result[i64, SqlRuntimeErr] {
-        let stmt = try self.prepare(sql)
-        defer stmt.finalize()
-        return stmt.exec()
+        return sql_exec(self.handle, sql)
     }
 
     pub fn prepare(self, sql: String) -> Result[SqlStmt, SqlRuntimeErr] {
-        let handle = unsafe { keel_sql_stmt_prepare(self.handle, sql) }
-        if handle <= 0 { return Err(sql_runtime_error()) }
-        return Ok(SqlStmt { handle: handle })
+        return sql_prepare(self.handle, sql)
+    }
+
+    // Return the first column of the first row, or None if there is no row.
+    pub fn query_i64(self, sql: String) -> Result[Option[i64], SqlErr] {
+        let stmt = self.prepare(sql) catch |error| { return Err(SqlErr.Runtime(error)) }
+        defer stmt.finalize()
+        let has_row = stmt.step() catch |error| { return Err(SqlErr.Runtime(error)) }
+        if !has_row { return Ok(None) }
+        let value = stmt.col_i64(0) catch |error| { return Err(SqlErr.Runtime(error)) }
+        return Ok(Some(value))
+    }
+
+    pub fn query_text(self, sql: String) -> Result[Option[String], SqlErr] {
+        let stmt = self.prepare(sql) catch |error| { return Err(SqlErr.Runtime(error)) }
+        defer stmt.finalize()
+        let has_row = stmt.step() catch |error| { return Err(SqlErr.Runtime(error)) }
+        if !has_row { return Ok(None) }
+        let value = stmt.col_text(0) catch |error| { return Err(SqlErr.Runtime(error)) }
+        return Ok(Some(value))
+    }
+
+    pub fn query_str(self, sql: String) -> Result[Option[String], SqlErr] {
+        return self.query_text(sql)
+    }
+
+    pub fn exec_in_tx(self, sql_list: []String) -> Result[void, SqlRuntimeErr] {
+        let tx = try self.transaction()
+        defer tx.rollback_if_uncommitted()
+        let mut i = 0
+        while i < sql_list.len {
+            try tx.exec(sql_list[i])
+            i += 1
+        }
+        return tx.commit()
+    }
+
+    pub fn exec_tx(self, sql_list: []String) -> Result[void, SqlRuntimeErr] {
+        return self.exec_in_tx(sql_list)
     }
 
     pub fn begin(self) -> Result[void, SqlRuntimeErr] {
         return sql_transaction_result(unsafe { keel_sql_begin(self.handle) })
+    }
+
+    pub fn transaction(self) -> Result[TxGuard, SqlRuntimeErr] {
+        try self.begin()
+        return Ok(TxGuard { handle: self.handle, active: [true] })
     }
 
     pub fn commit(self) -> Result[void, SqlRuntimeErr] {
@@ -534,13 +587,17 @@ impl SqlDb {
         return sql_transaction_result(unsafe { keel_sql_rollback(self.handle) })
     }
 
-    pub fn close(self) -> void {
+    pub fn close(move self) -> void { self.destroy() }
+
+    fn destroy(self) -> void {
+        // The runtime removes the ID from its registry before releasing it.
         unsafe { keel_sql_close(self.handle) }
     }
 }
 
 // Use one statement per caller, or serialize its bind/exec/step/read
 // sequence. Parameters are one-based and columns are zero-based.
+@unique
 pub struct SqlStmt {
     handle: i64,
 }
@@ -581,7 +638,47 @@ impl SqlStmt {
         return Ok("" ++ value)
     }
 
-    pub fn finalize(self) -> void {
+    pub fn finalize(move self) -> void { self.destroy() }
+
+    fn destroy(self) -> void {
         unsafe { keel_sql_stmt_finalize(self.handle) }
+    }
+}
+
+// Keep the database open and use the guard for transaction control until
+// commit or rollback. Like SqlDb.begin(), the guard stays on its native thread.
+pub struct TxGuard {
+    handle: i64,
+    active: []mut bool,
+}
+
+impl TxGuard {
+    pub fn exec(self, sql: String) -> Result[i64, SqlRuntimeErr] {
+        if !self.active[0] { return Err(SqlRuntimeErr { message: "transaction is closed" }) }
+        let mut pos = 0
+        while sql_space(sql_byte(sql, pos)) { pos += 1 }
+        if sql_tx_control(sql, pos) {
+            return Err(SqlRuntimeErr { message: "use TxGuard methods for transaction control" })
+        }
+        return sql_exec(self.handle, sql)
+    }
+
+    pub fn commit(self) -> Result[void, SqlRuntimeErr] {
+        if !self.active[0] { return Err(SqlRuntimeErr { message: "transaction is closed" }) }
+        try sql_transaction_result(unsafe { keel_sql_commit(self.handle) })
+        self.active[0] = false
+        return Ok(void)
+    }
+
+    pub fn rollback(self) -> Result[void, SqlRuntimeErr] {
+        if !self.active[0] { return Ok(void) }
+        try sql_transaction_result(unsafe { keel_sql_rollback(self.handle) })
+        self.active[0] = false
+        return Ok(void)
+    }
+
+    // Register immediately after begin to cover early returns and try failures.
+    pub fn rollback_if_uncommitted(self) -> void {
+        self.rollback() catch |_| {}
     }
 }
