@@ -292,11 +292,16 @@ fn inspect_headers(headers: String) -> Result[HeaderFields, HttpErr] {
     let size = byte_len(headers)
     let mut offset = 0
     while offset < size {
-        let end = find_byte_offset(headers, "\r\n", offset) orelse size
-        if end + 2 == size {
-            return Err(HttpErr.Malformed)
+        let lf = unsafe { keel_http_wire_find_octet(headers, offset, size, 10) }
+        let mut end = size
+        if lf >= 0 {
+            if lf == offset || unsafe { keel_http_wire_octet(headers, lf - 1) } != 13 || lf + 1 == size {
+                return Err(HttpErr.Malformed)
+            }
+            end = lf - 1
         }
-        let colon = find_byte_offset(headers, ":", offset) orelse { return Err(HttpErr.Malformed) }
+        let colon = unsafe { keel_http_wire_find_octet(headers, offset, end, 58) }
+        if colon <= offset { return Err(HttpErr.Malformed) }
         // The runtime validates the line and classifies fields without copying it.
         let kind = unsafe { keel_http_header_kind(headers, offset, colon, end) }
         offset = end + 2
@@ -892,29 +897,35 @@ impl HttpKeepAliveConn {
         self.socket.set_timeouts(timeouts)
     }
 
-    fn read_request(self) -> Result[Option[HttpRequest], HttpErr] {
-        let raw = try self.socket.receive(0)
-        if raw == "" { return Ok(None) }
-        let head = try split_head(raw)
-        let request = try parse_request_body(raw, head)
-        if !self.socket.admit() { return Ok(None) }
+    pub fn next_request(self) -> Result[Option[HttpRequest], HttpErr] {
+        let handle = self.socket.handle
+        if handle == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
+        let raw = unsafe { keel_http_wire_recv(handle, max_message_bytes(), 0) }
+        if unsafe { keel_http_wire_empty(raw) } != 0 {
+            let status = unsafe { keel_http_wire_error(handle) } as i64
+            self.socket.disconnect()
+            if status < 0 { return Err(http_wire_error(status)) }
+            return Ok(None)
+        }
+        let head = split_head(raw) catch |error| {
+            self.socket.disconnect()
+            return Err(error)
+        }
+        let request = parse_request_body(raw, head) catch |error| {
+            self.socket.disconnect()
+            return Err(error)
+        }
+        if !self.socket.admit() {
+            self.socket.disconnect()
+            return Ok(None)
+        }
         self.socket.set_request(!head.fields.close_connection, request.method == "HEAD")
         return Ok(Some(request))
     }
 
-    pub fn next_request(self) -> Result[Option[HttpRequest], HttpErr] {
-        if self.socket.handle == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
-        let next = self.read_request() catch |error| {
-            self.socket.disconnect()
-            return Err(error)
-        }
-        if next == None { self.socket.disconnect() }
-        return Ok(next)
-    }
-
     pub fn respond(self, resp: HttpResponse, keep_alive: bool) -> Result[void, HttpErr] {
-        try self.socket.check()
         let flags = self.socket.request_flags()
+        if flags < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
         let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
         let writer = self.socket.tcp_writer
         if writer != 0 {
@@ -936,6 +947,7 @@ impl HttpKeepAliveConn {
     pub fn respond_routed(self, result: RoutedResponse, keep_alive: bool) -> Result[void, HttpErr] {
         if result.allow == "" { return self.respond(result.response, keep_alive) }
         let flags = self.socket.request_flags()
+        if flags < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
         let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
         try self.socket.send(try format_response_wire(result.response, keep, (flags & 2) != 0, result.allow))
         self.socket.finish_response(keep, result.response.status)
@@ -944,6 +956,7 @@ impl HttpKeepAliveConn {
 
     pub fn respond_chunked(self, status: i64, content_type: String, chunks: []String, keep_alive: bool) -> Result[void, HttpErr] {
         let flags = self.socket.request_flags()
+        if flags < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
         let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
         let raw = try chunked_response_wire(status, content_type, chunks, keep, (flags & 2) != 0)
         try self.socket.send(raw)

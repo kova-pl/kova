@@ -354,6 +354,7 @@ void keel_http_wire_disconnect(int64_t handle) {
     else if (wire->tcp_writer) keel_http_conn_disconnect(wire->tcp_writer);
     else keel_tcp_close(wire->fd);
     wire->fd = -1;
+    wire->error = 0;
     if (wire->peer) {
         release_peer(wire->peer);
         wire->peer = NULL;
@@ -381,7 +382,7 @@ const char* keel_http_wire_host(int64_t handle) {
 
 int64_t keel_http_wire_flags(int64_t handle) {
     http_wire_t* wire = wire_handle(handle);
-    return wire ? wire->flags : 0;
+    return wire && wire->fd >= 0 ? wire->flags : -1;
 }
 
 void keel_http_wire_set_flags(int64_t handle, int64_t flags) {
