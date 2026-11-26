@@ -1,5 +1,6 @@
 #include "keel/driver/driver.hpp"
 #include "c_interop.hpp"
+#include "lsp.hpp"
 #include "semantic_tooling.hpp"
 
 #include "keel/codegen/llvm_backend.hpp"
@@ -22,6 +23,11 @@
 #include <random>
 #include <sstream>
 #include <string_view>
+
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace keel::driver {
 namespace {
@@ -165,6 +171,7 @@ void print_usage(std::ostream& out) {
     out << "Usage:\n"
         << "  keelc check <file.keel> [--syntax-only] [--format=json] [--dump-ast] [--dump-ir] [--emit-llvm]\n"
         << "  keelc init  [dir]\n"
+        << "  keelc lsp\n"
         << "  keelc build [dir_or_file] [-o <output>] [--emit-llvm] [--dump-ir] [optimization]\n"
         << "  keelc build --emit-c-header <out.h> <file.keel>\n"
         << "  keelc emit-header <file.keel> -o <out.h>\n"
@@ -319,11 +326,12 @@ const sema::BmetaSummary* SemanticAnalysis::bmeta() const {
 }
 
 SemanticQuerySession::Engine::Publication SemanticQuerySession::analyze(
-    const std::string& entry, SemanticQueryOptions options, std::stop_token subscriber) {
+    const std::string& entry, SemanticQueryOptions options, std::stop_token subscriber,
+    const ModuleLoader::Overlay* overlay) {
     if (subscriber.stop_requested()) return {};
     const auto revision = engine_.reserve_revision();
     auto pending = std::make_shared<SemanticAnalysis>();
-    ModuleLoader loader(pending->diagnostics, subscriber);
+    ModuleLoader loader(pending->diagnostics, subscriber, overlay);
     (void)loader.load(entry, pending->program);
     if (subscriber.stop_requested()) return {};
 
@@ -384,6 +392,7 @@ int run_cli(int argc, char** argv) {
     else if (sub == "doc") opts.command = Options::Command::Doc;
     else if (sub == "lint") opts.command = Options::Command::Lint;
     else if (sub == "inspect") opts.command = Options::Command::Inspect;
+    else if (sub == "lsp") opts.command = Options::Command::Lsp;
     else {
         std::cerr << "unknown command: " << sub << "\n";
         print_usage(std::cerr);
@@ -463,6 +472,21 @@ int run_cli(int argc, char** argv) {
 }
 
 int execute(const Options& opts) {
+    if (opts.command == Options::Command::Lsp) {
+#if defined(_WIN32)
+        const auto input_mode = _setmode(_fileno(stdin), _O_BINARY);
+        const auto output_mode = _setmode(_fileno(stdout), _O_BINARY);
+#endif
+        SemanticQueryOptions query;
+        query.config = semantic_config();
+        query.target_triple = opts.target_triple;
+        const auto result = LanguageServer(std::cin, std::cout, std::move(query)).run();
+#if defined(_WIN32)
+        if (input_mode != -1) _setmode(_fileno(stdin), input_mode);
+        if (output_mode != -1) _setmode(_fileno(stdout), output_mode);
+#endif
+        return result;
+    }
     const bool has_output = opts.output_specified || opts.output_path != "a.out";
     if (opts.command == Options::Command::Bindgen) {
         try {

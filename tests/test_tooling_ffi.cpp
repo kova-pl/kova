@@ -1,5 +1,6 @@
 #include "keel/driver/driver.hpp"
 #include "keel/driver/query_session.hpp"
+#include "keel/sema/json.hpp"
 #include "keel/sema/query_engine.hpp"
 
 #include <array>
@@ -53,20 +54,23 @@ struct CommandResult {
     std::string err;
 };
 
-CommandResult cli(std::vector<std::string> args) {
+CommandResult cli(std::vector<std::string> args, const std::string& input = {}) {
     args.insert(args.begin(), "keelc");
     std::vector<char*> argv;
     for (auto& arg : args) argv.push_back(arg.data());
     std::ostringstream out;
     std::ostringstream err;
+    std::istringstream in(input);
     struct Restore {
+        std::streambuf* in;
         std::streambuf* out;
         std::streambuf* err;
         ~Restore() {
+            std::cin.rdbuf(in);
             std::cout.rdbuf(out);
             std::cerr.rdbuf(err);
         }
-    } restore{std::cout.rdbuf(out.rdbuf()), std::cerr.rdbuf(err.rdbuf())};
+    } restore{std::cin.rdbuf(in.rdbuf()), std::cout.rdbuf(out.rdbuf()), std::cerr.rdbuf(err.rdbuf())};
     const auto status = keel::driver::run_cli(static_cast<int>(argv.size()), argv.data());
     return {status, out.str(), err.str()};
 }
@@ -114,6 +118,80 @@ void test_project_cli(const FixtureDirectory& fixtures) {
     const auto failed = cli({"test"});
     require(failed.status != 0 && failed.err.find("extra_test.keel") != std::string::npos,
             "project test must discover additional test files");
+}
+
+void test_lsp(const FixtureDirectory& fixtures) {
+    const auto path = fixtures.path / "unsaved file.keel";
+    auto uri = path.generic_string();
+#if defined(_WIN32)
+    uri.insert(0, "/");
+#endif
+    for (std::size_t space = 0; (space = uri.find(' ', space)) != std::string::npos; space += 3)
+        uri.replace(space, 1, "%20");
+    uri = "\"file://" + uri + "\"";
+    std::string session;
+    const auto frame = [&](const std::string& content) {
+        session += "Content-Length: " + std::to_string(content.size()) + "\r\n\r\n" + content;
+    };
+    frame(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
+    frame(R"({"jsonrpc":"2.0","method":"initialized","params":{}})");
+    frame(R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":)" + uri +
+          R"(,"version":1,"languageId":"keel","text":"fn main() -> i64 { missing }\n"}}})");
+    frame(R"({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":)" + uri +
+          R"(,"version":2},"contentChanges":[{"text":"/// Returns the answer.\nfn answer()->i64{42}\nfn main()->i64{answer()}\n"}]}})");
+    frame(R"({"jsonrpc":"2.0","id":"hover","method":"textDocument/hover","params":{"textDocument":{"uri":)" + uri +
+          R"(},"position":{"line":2,"character":16}}})");
+    frame(R"({"jsonrpc":"2.0","id":3,"method":"textDocument/formatting","params":{"textDocument":{"uri":)" + uri +
+          R"(},"options":{"tabSize":4,"insertSpaces":true}}})");
+    frame(R"({"jsonrpc":"2.0","id":4,"method":"shutdown"})");
+    frame(R"({"jsonrpc":"2.0","method":"exit"})");
+    const auto server = cli({"lsp"}, session);
+    require(server.status == 0 && server.err.empty() && !fs::exists(path), "LSP session or overlay failed");
+
+    std::istringstream output(server.out);
+    const auto response = [&] {
+        std::string length, boundary;
+        require(static_cast<bool>(std::getline(output, length)) && length.starts_with("Content-Length: "),
+                "LSP output must be framed");
+        require(static_cast<bool>(std::getline(output, boundary)) && boundary == "\r", "LSP frame separator");
+        std::string body(std::stoul(length.substr(16)), '\0');
+        require(static_cast<bool>(output.read(body.data(), static_cast<std::streamsize>(body.size()))),
+                "LSP frame length mismatch");
+        return body;
+    };
+    const auto init = response();
+    const auto capabilities = keel::sema::JsonReader(init).read().at("result").at("capabilities");
+    require(capabilities.at("textDocumentSync").number<int>() == 1 &&
+            capabilities.at("hoverProvider").flag() && capabilities.at("documentFormattingProvider").flag(),
+            "LSP must advertise implemented capabilities");
+    const auto open = response();
+    const auto opened = keel::sema::JsonReader(open).read();
+    const auto& errors = opened.at("params").at("diagnostics").items();
+    require(opened.at("method").text() == "textDocument/publishDiagnostics" && errors.size() == 1 &&
+            errors[0].at("code").text() == "E0201" && errors[0].at("message").text().find("missing") != std::string::npos &&
+            errors[0].at("range").at("start").at("line").number<int>() == 0 &&
+            errors[0].at("range").at("start").at("character").number<int>() == 19,
+            "LSP error should contain its source range, code and message: " + open);
+    const auto change = response();
+    const auto cleared = keel::sema::JsonReader(change).read().at("params");
+    require(cleared.at("version").number<int>() == 2 &&
+            std::holds_alternative<keel::sema::Json::Array>(cleared.at("diagnostics").value) &&
+            cleared.at("diagnostics").items().empty(), "LSP must clear the previous diagnostics");
+    const auto hovered = response();
+    const auto hover = keel::sema::JsonReader(hovered).read();
+    const auto markup = hover.at("result").at("contents").at("value").text();
+    require(hover.at("id").text() == "hover" && markup.find("fn answer() -> i64") != std::string::npos &&
+            markup.find("Returns the answer.") != std::string::npos, "hover should include signature and docs: " + hovered);
+    const auto formatted = response();
+    const auto edits = keel::sema::JsonReader(formatted).read().at("result").items();
+    const auto on_disk = fixtures.write("canonical.keel",
+        "/// Returns the answer.\nfn answer()->i64{42}\nfn main()->i64{answer()}\n");
+    require(cli({"fmt", on_disk.string()}).status == 0 && edits.size() == 1 &&
+            edits[0].at("newText").text() == read(on_disk), "formatting edit should match keelc fmt");
+    const auto stopped = response();
+    const auto shutdown = keel::sema::JsonReader(stopped).read();
+    require(shutdown.at("id").number<int>() == 4 && shutdown.at("result").source == "null" &&
+            output.peek() == std::char_traits<char>::eof(), "LSP shutdown should finish with a null result");
 }
 
 void test_cli_optimization(const FixtureDirectory& fixtures) {
@@ -497,6 +575,7 @@ int main() {
     try {
         const FixtureDirectory fixtures;
         test_project_cli(fixtures);
+        test_lsp(fixtures);
         test_cli_optimization(fixtures);
         test_ffi_safety(fixtures);
         test_c_interop(fixtures);

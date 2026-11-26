@@ -179,6 +179,16 @@ public:
         }
     }
 
+    std::optional<ToolSymbol> hover_symbol(std::string_view name) const {
+        const auto local = std::ranges::find(symbols_, name, &ToolSymbol::name);
+        if (local != symbols_.end()) return *local;
+        for (const auto id : program_.merged_file.decls) {
+            if (auto symbol = describe(program_.ast.decls.get(id.index));
+                symbol && symbol->is_pub && symbol->name == name) return symbol;
+        }
+        return std::nullopt;
+    }
+
     void inspect(std::ostream& out, const DiagEngine& diagnostics, std::string_view snapshot_id) const {
         out << "{\"schema_major\":1,\"schema_minor\":0,\"kind\":\"inspect\",\"snapshot_id\":"
             << json_string(snapshot_id) << ",\"payload\":{";

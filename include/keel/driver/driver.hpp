@@ -8,7 +8,7 @@
 namespace keel::driver {
 
 struct Options {
-    enum class Command { Check, Build, Run, Test, Fmt, Init, EmitHeader, Bindgen, Doc, Lint, Inspect };
+    enum class Command { Check, Build, Run, Test, Fmt, Init, EmitHeader, Bindgen, Doc, Lint, Inspect, Lsp };
     Command command = Command::Check;
     std::string input_path;
     std::string output_path = "a.out";

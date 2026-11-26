@@ -36,7 +36,8 @@ public:
     using Engine = sema::QueryEngine<SemanticAnalysis>;
 
     [[nodiscard]] Engine::Publication analyze(const std::string& entry, SemanticQueryOptions options = {},
-                                               std::stop_token subscriber = {});
+                                               std::stop_token subscriber = {},
+                                               const ModuleLoader::Overlay* overlay = nullptr);
     [[nodiscard]] std::shared_ptr<const Engine::Publication> latest() const { return engine_.latest(); }
     [[nodiscard]] sema::QueryStats stats() const { return engine_.stats(); }
 

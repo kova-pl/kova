@@ -108,18 +108,22 @@ std::string ModuleLoader::resolve_import_path(const std::string& current_file,
     if (import_path.empty()) return {};
     fs::path rel;
     for (const auto& part : import_path) rel /= part;
+    const auto canonical = [](const fs::path& path) { return fs::weakly_canonical(fs::absolute(path)).string(); };
+    const auto exists = [&](const fs::path& candidate) {
+        return fs::is_regular_file(candidate) || (overlay_ && overlay_->contains(canonical(candidate)));
+    };
     if (import_path.front() == "std") {
         const fs::path source_root = keel_backend_source_root();
         for (const auto* extension : {".keel", ".bmeta"}) {
             const auto nested = rel / (import_path.back() + extension);
             for (auto dir = fs::path(current_file).parent_path(); !dir.empty(); dir = dir.parent_path()) {
                 const auto candidate = dir / nested;
-                if (fs::is_regular_file(candidate)) return fs::weakly_canonical(candidate).string();
+                if (exists(candidate)) return canonical(candidate);
                 if (dir == dir.parent_path()) break;
             }
-            if (fs::is_regular_file(nested)) return fs::weakly_canonical(nested).string();
+            if (exists(nested)) return canonical(nested);
             const auto bundled = source_root / nested;
-            if (fs::is_regular_file(bundled)) return fs::weakly_canonical(bundled).string();
+            if (exists(bundled)) return canonical(bundled);
         }
         return {};
     }
@@ -132,7 +136,7 @@ std::string ModuleLoader::resolve_import_path(const std::string& current_file,
     for (const auto* extension : {".keel", ".bmeta"}) {
         for (auto candidate : candidates) {
             candidate += extension;
-            if (fs::is_regular_file(candidate)) return fs::weakly_canonical(candidate).string();
+            if (exists(candidate)) return canonical(candidate);
         }
     }
 
@@ -147,18 +151,24 @@ bool ModuleLoader::load_file(const std::string& path, LoadedProgram& out, Span i
         return false;
     }
 
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) {
-        diag_.error("E0151", imported_at, "cannot open source file `" + path + "`");
-        return false;
+    std::string contents;
+    if (const auto open = overlay_ ? overlay_->find(path) : Overlay::const_iterator{};
+        overlay_ && open != overlay_->end()) {
+        contents = open->second;
+    } else {
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) {
+            diag_.error("E0151", imported_at, "cannot open source file `" + path + "`");
+            return false;
+        }
+        std::ostringstream buf;
+        buf << ifs.rdbuf();
+        if (ifs.bad()) {
+            diag_.error("E0151", imported_at, "cannot read source file `" + path + "`");
+            return false;
+        }
+        contents = std::move(buf).str();
     }
-    std::ostringstream buf;
-    buf << ifs.rdbuf();
-    if (ifs.bad()) {
-        diag_.error("E0151", imported_at, "cannot read source file `" + path + "`");
-        return false;
-    }
-    auto contents = std::move(buf).str();
     const uint64_t next_offset = out.sources.empty() ? 0 :
         uint64_t{out.source_offsets.back()} + out.sources.back()->text().size() + 1;
     if (next_offset + contents.size() > std::numeric_limits<uint32_t>::max()) {

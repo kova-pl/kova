@@ -8,6 +8,7 @@
 #include <memory>
 #include <stop_token>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -41,14 +42,17 @@ struct LoadedProgram {
 // Detects cyclic imports (E0150) and missing local modules (E0151).
 class ModuleLoader {
 public:
-    explicit ModuleLoader(DiagEngine& diag, std::stop_token subscriber = {})
-        : diag_(diag), subscriber_(subscriber) {}
+    using Overlay = std::unordered_map<std::string, std::string>;
+
+    explicit ModuleLoader(DiagEngine& diag, std::stop_token subscriber = {}, const Overlay* overlay = nullptr)
+        : diag_(diag), subscriber_(subscriber), overlay_(overlay) {}
 
     [[nodiscard]] bool load(const std::string& entry_path, LoadedProgram& out);
 
 private:
     DiagEngine& diag_;
     std::stop_token subscriber_;
+    const Overlay* overlay_;
     std::string root_dir_;
     std::unordered_set<std::string> visiting_;
     std::unordered_set<std::string> visited_;
