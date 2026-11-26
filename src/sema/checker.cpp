@@ -2467,12 +2467,42 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         }
                         if (name == "ptr_load" && id_e->type_args.size() == 1) {
                             const auto element = resolve_type(id_e->type_args.front());
+                            if (element == res_.types.void_type() || res_.types.is_error(element)) {
+                                diag_.error("E0202", node.span,
+                                            "`ptr_load` requires one non-void type argument");
+                                return res_.types.error_type();
+                            }
+                            check_call_effects(0, name, node.span);
+                            if (!in_unsafe_) {
+                                diag_.error("E0223", node.span,
+                                            "`ptr_load` requires an `unsafe { ... }` block");
+                            }
+                            if (res_.types.is_unique(element) ||
+                                res_.types.contains_view(element)) {
+                                diag_.error("E0202", node.span,
+                                            "typed pointer access requires a copyable value");
+                            }
                             const auto i64 = res_.types.i64_type();
                             check_call_args(e, {i64, i64}, 0, name, node.span);
                             return element;
                         }
                         if (name == "ptr_store" && id_e->type_args.size() == 1) {
                             const auto element = resolve_type(id_e->type_args.front());
+                            if (element == res_.types.void_type() || res_.types.is_error(element)) {
+                                diag_.error("E0202", node.span,
+                                            "`ptr_store` requires one non-void type argument");
+                                return res_.types.error_type();
+                            }
+                            check_call_effects(0, name, node.span);
+                            if (!in_unsafe_) {
+                                diag_.error("E0223", node.span,
+                                            "`ptr_store` requires an `unsafe { ... }` block");
+                            }
+                            if (res_.types.is_unique(element) ||
+                                res_.types.contains_view(element)) {
+                                diag_.error("E0202", node.span,
+                                            "typed pointer access requires a copyable value");
+                            }
                             const auto i64 = res_.types.i64_type();
                             check_call_args(e, {i64, i64, element}, 0, name, node.span);
                             return res_.types.void_type();

@@ -663,13 +663,15 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                         return std::make_unique<IrExpr>(
                             IrExpr{ty, IrCall{"$kir.storage.align", std::move(args)}});
                     }
-                    if (name == "ptr_load" && e.args.size() == 2) {
+                    if (id_e->path.size() == 1 && id_e->type_args.size() == 1 &&
+                        name == "ptr_load" && e.args.size() == 2) {
                         std::vector<IrExprPtr> args;
                         for (auto arg : e.args) args.push_back(lower_expr(arg));
                         return std::make_unique<IrExpr>(
                             IrExpr{ty, IrCall{"$kir.storage.load", std::move(args)}});
                     }
-                    if (name == "ptr_store" && e.args.size() == 3) {
+                    if (id_e->path.size() == 1 && id_e->type_args.size() == 1 &&
+                        name == "ptr_store" && e.args.size() == 3) {
                         std::vector<IrExprPtr> args;
                         for (auto arg : e.args) args.push_back(lower_expr(arg));
                         return std::make_unique<IrExpr>(

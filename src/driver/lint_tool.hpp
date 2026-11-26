@@ -273,6 +273,15 @@ inline std::string json_string(std::string_view text) {
     return "\"" + json_escape(text) + "\"";
 }
 
+inline std::string shell_join(const std::vector<std::string>& argv) {
+    std::string command;
+    for (const auto& argument : argv) {
+        if (!command.empty()) command.push_back(' ');
+        command += shell_quote(argument);
+    }
+    return command;
+}
+
 inline int64_t json_integer(const sema::Json& value, std::string_view key, int64_t fallback = 0) {
     return value.at(key).number<int64_t>().value_or(fallback);
 }
@@ -307,6 +316,28 @@ inline Stage1File parse_file(const sema::Json& value) {
     result.module_doc = value.at("module_doc").text();
     result.import_names = json_strings(value, "imports");
     for (const auto& item : value.at("import_decls").items()) result.imports.push_back(parse_import(item));
+    return result;
+}
+
+inline Stage1Symbol parse_symbol(const sema::Json& value) {
+    Stage1Symbol result;
+    result.kind = value.at("kind").text();
+    result.name = value.at("name").text();
+    result.qualified_name = value.at("qualified_name").text();
+    result.owner = value.at("owner").text();
+    result.signature = value.at("signature").text();
+    result.type = value.at("type").text();
+    result.doc = value.at("doc").text();
+    result.deprecated = value.at("deprecated").text();
+    result.is_pub = value.at("is_pub").flag();
+    result.effects = json_strings(value, "effects");
+    result.file = value.at("file").text();
+    result.offset = json_integer(value, "offset");
+    result.length = json_integer(value, "length");
+    result.line = json_int(value, "line");
+    result.col = json_int(value, "col");
+    result.end_line = json_int(value, "end_line", result.line);
+    result.end_col = json_int(value, "end_col", result.col);
     return result;
 }
 
@@ -354,6 +385,8 @@ inline std::optional<Stage1Snapshot> parse_snapshot_json(std::string_view text) 
         Stage1Snapshot snapshot;
         snapshot.schema_version = json_integer(root, "schema_version", 1);
         for (const auto& item : root.at("files").items()) snapshot.files.push_back(parse_file(item));
+        for (const auto& item : root.at("symbols").items())
+            snapshot.symbols.push_back(parse_symbol(item));
         for (const auto& item : root.at("diagnostics").items())
             snapshot.diagnostics.push_back(parse_diagnostic(item));
         for (const auto& item : root.at("lints").items()) snapshot.lints.push_back(parse_lint(item));
@@ -1799,8 +1832,24 @@ inline bool has_any_allocation(const SourceFileModel& model,
 }
 
 inline std::vector<Stage1Lint> progressive_lints_for(const SourceFileModel& model,
-                                                     bool ai_hints) {
+                                                     bool ai_hints,
+                                                     const Stage1Snapshot* snapshot = nullptr) {
     std::vector<Stage1Lint> lints;
+    std::map<std::string, bool> callee_no_suspend;
+    if (snapshot) {
+        for (const auto& symbol : snapshot->symbols) {
+            if (symbol.kind != "fn") continue;
+            const bool no_suspend =
+                std::ranges::find(symbol.effects, "no_suspend") != symbol.effects.end();
+            const auto record = [&](const std::string& name) {
+                if (name.empty()) return;
+                const auto [found, inserted] = callee_no_suspend.emplace(name, no_suspend);
+                if (!inserted) found->second = found->second && no_suspend;
+            };
+            record(symbol.name);
+            record(symbol.qualified_name);
+        }
+    }
 
     for (const auto& annotation : model.allows) {
         if (annotation.has_reason) continue;
@@ -1901,6 +1950,10 @@ inline std::vector<Stage1Lint> progressive_lints_for(const SourceFileModel& mode
                 const auto& token = model.tokens[i];
                 if (token.kind != SourceToken::Kind::Identifier ||
                     !suspendable.contains(token.text)) {
+                    continue;
+                }
+                if (const auto effects = callee_no_suspend.find(token.text);
+                    effects != callee_no_suspend.end() && effects->second) {
                     continue;
                 }
                 const bool call = i + 1 < end && model.tokens[i + 1].text == "(";
@@ -2033,9 +2086,16 @@ struct LintFindingInfo {
     std::string ai_hint;
     std::string suggested_annotation;
     std::string ack_command;
+    std::vector<std::string> ack_argv;
     bool stale = false;
     bool hard_error = false;
 };
+
+inline void set_ack_command(LintFindingInfo& info, const std::string& file) {
+    info.ack_argv = {"keelc", "lint", display_path(file), "--ack", info.finding_id,
+                     "--reason", "<why this is safe>"};
+    info.ack_command = shell_join(info.ack_argv);
+}
 
 inline std::string lint_json(const Stage1Lint& lint,
                              const std::string& file,
@@ -2066,6 +2126,12 @@ inline std::string lint_json(const Stage1Lint& lint,
             << ",\"ai_hint\":" << json_string(info->ai_hint)
             << ",\"suggested_annotation\":" << json_string(info->suggested_annotation)
             << ",\"ack_command\":" << json_string(info->ack_command);
+        out << ",\"ack_argv\":[";
+        for (std::size_t i = 0; i < info->ack_argv.size(); ++i) {
+            if (i != 0) out << ',';
+            out << json_string(info->ack_argv[i]);
+        }
+        out << ']';
     }
     out << '}';
     return out.str();
@@ -2135,8 +2201,7 @@ inline LintFindingInfo make_finding_info(const SourceFileModel& model,
         info.ack_status = "acked_inline";
         info.ack_reason = allow->reason;
     }
-    info.ack_command = "keelc lint " + display_path(lint.file) +
-        " --ack " + info.finding_id + " --reason \"<why this is safe>\"";
+    set_ack_command(info, lint.file);
     return info;
 }
 
@@ -2222,7 +2287,7 @@ inline LintRunReport lint_targets(const std::vector<std::string>& targets,
                 target_report.lints.push_back(std::move(lint));
             }
             if (model) {
-                auto progressive = progressive_lints_for(*model, ai_hints);
+                auto progressive = progressive_lints_for(*model, ai_hints, &*snapshot);
                 target_report.lints.insert(target_report.lints.end(),
                                            std::make_move_iterator(progressive.begin()),
                                            std::make_move_iterator(progressive.end()));
@@ -2246,8 +2311,7 @@ inline LintRunReport lint_targets(const std::vector<std::string>& targets,
                     source_relative_path(lint.file, project_root), lint.rule, {},
                     baseline_normalized_snippet(lint.message));
                 info.category = category_for_rule(lint.rule);
-                info.ack_command = "keelc lint " + display_path(lint.file) +
-                    " --ack " + info.finding_id + " --reason \"<why this is safe>\"";
+                set_ack_command(info, lint.file);
             }
             report.warnings.push_back(LintWarning{target_report.target, std::move(lint),
                                                   std::move(info)});
@@ -2369,7 +2433,8 @@ inline void append_stale_baseline(LintRunReport& report,
         info.ack_reason = entry.reason;
         info.ai_hint = progressive_rule_meta(lint.rule).ai_hint;
         info.suggested_annotation = progressive_rule_meta(lint.rule).suggested_annotation;
-        info.ack_command = "keelc lint --update-baseline";
+        info.ack_argv = {"keelc", "lint", "--update-baseline"};
+        info.ack_command = shell_join(info.ack_argv);
         info.stale = true;
         report.warnings.push_back(LintWarning{entry.file, std::move(lint), std::move(info)});
     }

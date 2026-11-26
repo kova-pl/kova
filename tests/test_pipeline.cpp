@@ -222,6 +222,43 @@ fn choose(c: Choice) -> i64 {
     check(!diag.has_errors(), "qualified enum alias patterns cover the underlying enum");
 }
 
+void test_stage0_ptr_intrinsics_require_unsafe() {
+    const auto check_source = [](std::string_view code) {
+        keel::SourceFile src("ptr_intrinsic.keel", std::string(code));
+        keel::DiagEngine diag;
+        keel::Lexer lex(src, diag);
+        auto tokens = lex.tokenize();
+        keel::AstContext ast;
+        keel::Parser parser(src, tokens, ast, diag);
+        auto file = parser.parse_file();
+        keel::sema::Checker checker(ast, diag);
+        (void)checker.check(file);
+        return diag;
+    };
+    {
+        const auto diag = check_source(R"(
+fn load(address: i64) -> i64 {
+    return ptr_load[i64](address, 0)
+}
+fn store(address: i64, value: i64) {
+    ptr_store[i64](address, 0, value)
+}
+)");
+        const auto errors = std::ranges::count_if(diag.diagnostics(), [](const auto& diagnostic) {
+            return diagnostic.severity == keel::Severity::Error && diagnostic.code == "E0223";
+        });
+        check(errors == 2, "Stage-0 ptr_load/ptr_store outside unsafe must report E0223");
+    }
+    {
+        const auto diag = check_source(R"(
+fn load(address: i64) -> i64 {
+    return unsafe { ptr_load[i64](address, 0) }
+}
+)");
+        check(!diag.has_errors(), "Stage-0 ptr_load inside unsafe should type check");
+    }
+}
+
 void test_hello_world_llvm() {
     int rc = -1;
     const std::string out = compile_and_run_keel(std::string(KEELC_EXAMPLE_DIR) + "/hello.keel", "hello", rc);
@@ -4050,6 +4087,7 @@ int main() {
     test_sema_rejects_unhandled_result_and_immutable_assign();
     test_sema_rejects_move_pure_and_trait_bounds();
     test_sema_enum_alias_match_exhaustiveness();
+    test_stage0_ptr_intrinsics_require_unsafe();
     test_hello_world_llvm();
     test_order_demo_llvm();
     test_full_features_demo_llvm();

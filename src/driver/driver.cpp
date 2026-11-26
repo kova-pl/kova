@@ -29,6 +29,7 @@
 #include "keel/sema/checker.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cstdlib>
 #include <chrono>
@@ -1083,6 +1084,50 @@ std::string read_binary_file(const std::filesystem::path& path, uint64_t limit) 
     return bytes;
 }
 
+std::optional<std::string> hash_file_contents(const std::filesystem::path& path,
+                                              std::string& error) {
+    constexpr uint64_t kLimit = 512ull * 1024 * 1024;
+    std::error_code status_error;
+    const auto size = std::filesystem::file_size(path, status_error);
+    if (status_error || size > kLimit) {
+        error = "cannot size frontend source " + path.string();
+        return std::nullopt;
+    }
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        error = "cannot open frontend source " + path.string();
+        return std::nullopt;
+    }
+    std::string bytes(static_cast<size_t>(size), '\0');
+    if (!bytes.empty()) input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if ((!bytes.empty() && static_cast<size_t>(input.gcount()) != bytes.size()) ||
+        input.peek() != std::ifstream::traits_type::eof() || input.bad()) {
+        error = "cannot read frontend source " + path.string();
+        return std::nullopt;
+    }
+    return build::blake3_hex(bytes);
+}
+
+uint64_t current_process_id() {
+#if defined(_WIN32)
+    return static_cast<uint64_t>(GetCurrentProcessId());
+#else
+    return static_cast<uint64_t>(::getpid());
+#endif
+}
+
+std::string random_hex_suffix() {
+    static thread_local std::mt19937_64 generator([] {
+        std::random_device device;
+        return std::mt19937_64{device() ^ static_cast<uint64_t>(current_process_id())};
+    }());
+    static std::atomic<uint64_t> counter{0};
+    const auto sequence = counter.fetch_add(1, std::memory_order_relaxed);
+    std::ostringstream out;
+    out << std::hex << generator() << generator() << sequence;
+    return out.str();
+}
+
 bool write_atomic(const std::filesystem::path& path, std::string_view bytes) {
     std::error_code error;
     if (std::filesystem::is_regular_file(path, error) &&
@@ -1092,16 +1137,28 @@ bool write_atomic(const std::filesystem::path& path, std::string_view bytes) {
     }
     std::filesystem::create_directories(path.parent_path(), error);
     if (error) return false;
-    static uint64_t counter = 0;
-    const auto temporary = path.string() + ".tmp." + std::to_string(++counter);
+    const auto temporary = path.string() + ".tmp." +
+        std::to_string(current_process_id()) + "." + random_hex_suffix();
     {
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
         if (!output) return false;
         output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        if (!output) return false;
+        output.flush();
+        if (!output.good()) {
+            output.close();
+            std::filesystem::remove(temporary, error);
+            return false;
+        }
+        output.close();
+        if (!output) {
+            std::filesystem::remove(temporary, error);
+            return false;
+        }
     }
+#if defined(_WIN32)
     std::filesystem::remove(path, error);
     error.clear();
+#endif
     std::filesystem::rename(temporary, path, error);
     if (error) {
         std::filesystem::remove(temporary, error);
@@ -1266,8 +1323,8 @@ bool is_frontend_source_file(const std::filesystem::path& path) {
 }
 
 bool skip_frontend_directory(std::string_view name) {
-    return !name.empty() && (name.front() == '.' || name == "build" || name == "keel-out" ||
-        name == "target" || name == "node_modules");
+    return name == ".git" || name == ".keel-cache" || name == "keel-out" ||
+        name == "node_modules";
 }
 
 struct FrontendSourceFile {
@@ -1298,34 +1355,65 @@ std::vector<FrontendSourceFile> collect_frontend_sources(const std::filesystem::
 // Bundled stdlib modules are read from the compiler's installed or source root
 // at build time; they are data files, not part of the compiler binary. They sit
 // outside the project tree, so `collect_frontend_sources` never sees them and
-// editing `std/*.keel` would otherwise reuse a stale cache entry. Labels are
-// relative to the stdlib root so two worktrees share the same cache key.
-std::vector<FrontendSourceFile> collect_stdlib_sources() {
+// editing `std/*.keel` would otherwise reuse a stale cache entry. Labels for
+// the primary root are relative to it so two worktrees share the same cache
+// key; project-ancestor and CWD overrides are labelled by root index.
+std::vector<FrontendSourceFile> collect_stdlib_sources(
+    const std::filesystem::path& project_root) {
     std::vector<FrontendSourceFile> files;
-    std::string root = keel_backend_installed_root();
-    if (root.empty()) root = keel_backend_source_root();
-    if (root.empty()) return files;
-    const auto std_root = std::filesystem::path(root) / "std";
+    std::vector<std::filesystem::path> roots;
+    const auto add_root = [&](const std::filesystem::path& candidate) {
+        std::error_code error;
+        if (!std::filesystem::is_directory(candidate, error)) return;
+        auto canonical = std::filesystem::weakly_canonical(candidate, error);
+        if (error) canonical = candidate.lexically_normal();
+        const auto key = canonical.generic_string();
+        if (std::ranges::any_of(roots, [&](const auto& existing) {
+                return existing.generic_string() == key;
+            })) return;
+        roots.push_back(std::move(canonical));
+    };
+    std::string installed = keel_backend_installed_root();
+    if (installed.empty()) installed = keel_backend_source_root();
+    if (!installed.empty()) add_root(std::filesystem::path(installed) / "std");
+    const std::string source_root = keel_backend_source_root();
+    if (!source_root.empty()) add_root(std::filesystem::path(source_root) / "std");
     std::error_code error;
-    if (!std::filesystem::is_directory(std_root, error)) return files;
-    std::filesystem::recursive_directory_iterator iterator(
-        std_root, std::filesystem::directory_options::skip_permission_denied, error);
-    const std::filesystem::recursive_directory_iterator end;
-    while (!error && iterator != end) {
-        const auto path = iterator->path();
-        if (iterator->is_directory(error)) {
-            if (skip_frontend_directory(path.filename().string())) iterator.disable_recursion_pending();
-        } else if (iterator->is_regular_file(error)) {
-            const auto extension = path.extension().string();
-            if (extension == ".keel" || extension == ".bmeta") {
-                auto relative = std::filesystem::relative(path, std_root, error).generic_string();
-                if (!error) {
-                    relative = "@stdlib/" + relative;
-                    files.push_back({std::move(relative), path});
+    auto ancestor = std::filesystem::weakly_canonical(project_root, error);
+    if (error) ancestor = project_root;
+    while (!ancestor.empty()) {
+        add_root(ancestor / "std");
+        const auto parent = ancestor.parent_path();
+        if (parent.empty() || parent == ancestor) break;
+        ancestor = parent;
+    }
+    auto working = std::filesystem::current_path(error);
+    if (!error) add_root(working / "std");
+
+    for (size_t root_index = 0; root_index < roots.size(); ++root_index) {
+        const auto& std_root = roots[root_index];
+        const auto label_prefix = root_index == 0
+            ? std::string("@stdlib/")
+            : "@stdlib-" + std::to_string(root_index) + "/";
+        error.clear();
+        std::filesystem::recursive_directory_iterator iterator(
+            std_root, std::filesystem::directory_options::skip_permission_denied, error);
+        const std::filesystem::recursive_directory_iterator end;
+        while (!error && iterator != end) {
+            const auto path = iterator->path();
+            if (iterator->is_directory(error)) {
+                if (skip_frontend_directory(path.filename().string()))
+                    iterator.disable_recursion_pending();
+            } else if (iterator->is_regular_file(error)) {
+                const auto extension = path.extension().string();
+                if (extension == ".keel" || extension == ".bmeta") {
+                    auto relative =
+                        std::filesystem::relative(path, std_root, error).generic_string();
+                    if (!error) files.push_back({label_prefix + relative, path});
                 }
             }
+            iterator.increment(error);
         }
-        iterator.increment(error);
     }
     std::ranges::sort(files, {}, &FrontendSourceFile::relative);
     return files;
@@ -1335,12 +1423,10 @@ std::vector<FrontendSourceFile> collect_stdlib_sources() {
 // stdlib modules and the sources mounted by `dependency_overlay` for path
 // dependencies. Both are content-addressed so a change forces a full rebuild
 // instead of patching a stale base entry.
-std::string frontend_dependency_fingerprint(HostProject& project,
-                                            build::WorkspaceHashIndex& index,
-                                            std::string& error) {
+std::string frontend_dependency_fingerprint(HostProject& project, std::string& error) {
     std::vector<std::pair<std::string, std::string>> entries;
-    for (const auto& source : collect_stdlib_sources()) {
-        const auto digest = index.hash_file(source.absolute, error);
+    for (const auto& source : collect_stdlib_sources(project.root)) {
+        const auto digest = hash_file_contents(source.absolute, error);
         if (!digest) return {};
         entries.emplace_back(source.relative, *digest);
     }
@@ -1486,12 +1572,37 @@ template <typename Callback>
 void for_each_generated_token(std::string_view text, std::string_view prefix,
                               Callback&& callback) {
     size_t position = 0;
-    while ((position = text.find(prefix, position)) != std::string_view::npos) {
+    bool quoted = false;
+    while (position < text.size()) {
+        if (quoted) {
+            if (text[position] == '\\' && position + 1 < text.size()) {
+                position += 2;
+                continue;
+            }
+            if (text[position] == '"') quoted = false;
+            ++position;
+            continue;
+        }
+        if (text[position] == '"') {
+            quoted = true;
+            ++position;
+            continue;
+        }
+        if (text.substr(position, prefix.size()) != prefix) {
+            ++position;
+            continue;
+        }
         size_t end = position + prefix.size();
         while (end < text.size() && text[end] >= '0' && text[end] <= '9') ++end;
         if (end > position + prefix.size()) callback(position, end);
         position = end;
     }
+}
+
+bool text_has_generated_token(std::string_view text, std::string_view prefix) {
+    bool found = false;
+    for_each_generated_token(text, prefix, [&](size_t, size_t) { found = true; });
+    return found;
 }
 
 std::vector<std::string> collected_generated_tokens(const std::vector<std::string>& lines,
@@ -1562,6 +1673,24 @@ bool patch_frontend_kir(std::string_view base_kir, std::string_view new_kir,
     if (!parse_frontend_kir(base_kir, base, error) ||
         !parse_frontend_kir(new_kir, changed, error)) {
         return false;
+    }
+
+    // `$trap.N` helpers are numbered per compilation just like closures, but
+    // their companion `__keel_trap_env_N` symbols carry no package marker in
+    // the call sites. Until the splice can remap the whole trap pair, a patch
+    // must never guess: reject it so the driver performs a full rebuild.
+    for (const auto& segment : changed.segments) {
+        if (segment.function && segment.name.starts_with('$') &&
+            !segment.name.starts_with("$closure.")) {
+            error = "patch mode cannot remap generated function `" + segment.name + "`";
+            return false;
+        }
+        for (const auto& line : segment.lines) {
+            if (text_has_generated_token(line, "$trap.")) {
+                error = "patch mode cannot remap generated trap helpers";
+                return false;
+            }
+        }
     }
 
     std::unordered_map<std::string, std::string> function_package;
@@ -1779,17 +1908,47 @@ bool patch_frontend_kir(std::string_view base_kir, std::string_view new_kir,
     return true;
 }
 
-// Stage-1 reports loader display paths relative to the import root (for
-// example `pkg00/pkg00.keel`), while the C++ manifest records project-relative
-// paths (`src/pkg00/pkg00.keel`). Accept either spelling when the shorter path
-// is a path-component suffix of the longer one.
+std::string normalize_frontend_path(std::string_view path) {
+    auto normalized =
+        std::filesystem::path(std::string(path)).lexically_normal().generic_string();
+    while (normalized.starts_with("./")) normalized.erase(0, 2);
+    if (normalized == ".") normalized.clear();
+    return normalized;
+}
+
+// Package file lists originate in Stage-1's loader display paths, which may be
+// relative to the import root rather than the project root. Resolve them to the
+// manifest's canonical project-relative spelling at store time, then compare
+// exactly. Ambiguous suffixes are deliberately left unmatched: a cache miss is
+// safe, while patching the wrong package is not.
+std::string canonical_package_file(const FrontendCacheSession& session,
+                                   std::string_view file) {
+    auto normalized = normalize_frontend_path(file);
+    if (normalized.empty()) return {};
+    std::error_code error;
+    std::filesystem::path candidate(normalized);
+    if (!candidate.is_absolute()) candidate = session.project->root / candidate;
+    const auto canonical = std::filesystem::weakly_canonical(candidate, error);
+    if (!error && std::filesystem::is_regular_file(canonical, error)) {
+        auto relative = std::filesystem::relative(canonical, session.project->root, error);
+        if (!error) return normalize_frontend_path(relative.generic_string());
+    }
+    std::vector<std::string> matches;
+    for (size_t i = 0; i < session.absolute_files.size(); ++i) {
+        const auto absolute = session.absolute_files[i].lexically_normal().generic_string();
+        if (absolute.size() <= normalized.size() ||
+            !absolute.ends_with(normalized) ||
+            absolute[absolute.size() - normalized.size() - 1] != '/') {
+            continue;
+        }
+        matches.push_back(session.files[i].first);
+    }
+    if (matches.size() == 1) return matches.front();
+    return normalized;
+}
+
 bool frontend_path_matches(std::string_view lhs, std::string_view rhs) {
-    if (lhs == rhs) return true;
-    const auto matches = [](std::string_view longer, std::string_view shorter) {
-        return longer.size() > shorter.size() && longer.ends_with(shorter) &&
-            longer[longer.size() - shorter.size() - 1] == '/';
-    };
-    return matches(lhs, rhs) || matches(rhs, lhs);
+    return normalize_frontend_path(lhs) == normalize_frontend_path(rhs);
 }
 
 const FrontendCachePackage* package_for_file(const FrontendCacheEntry& entry,
@@ -1895,12 +2054,9 @@ bool begin_frontend_cache(int64_t handle, std::string_view options_key) {
 
     const auto sources = collect_frontend_sources(project->root);
     if (sources.empty()) return false;
-    build::WorkspaceHashIndex index =
-        build::WorkspaceHashIndex::for_local_cache(session->local_root);
     std::string error;
-    (void)index.load(error);
     for (const auto& source : sources) {
-        const auto digest = index.hash_file(source.absolute, error);
+        const auto digest = hash_file_contents(source.absolute, error);
         if (!digest) {
             frontend_session.reset();
             return false;
@@ -1911,14 +2067,12 @@ bool begin_frontend_cache(int64_t handle, std::string_view options_key) {
     // Stdlib and mounted dependency sources live outside the project root.
     // Fold their digests into the options key so both the entry key and the
     // local patch anchor change when any of them changes.
-    const auto dependency = frontend_dependency_fingerprint(*project, index, error);
+    const auto dependency = frontend_dependency_fingerprint(*project, error);
     if (dependency.empty()) {
         frontend_session.reset();
         return false;
     }
     session->options_key += "\ndeps=" + dependency;
-    error.clear();
-    (void)index.save(error);
     open_ms("hash-sources");
     session->all_key = compose_frontend_key(
         session->compiler_fingerprint, session->options_key, session->files);
@@ -2011,8 +2165,12 @@ bool store_frontend_package(const char* name, const char* files_json,
     package.name = name;
     if (package.name.empty()) return false;
     try {
-        for (const auto& item : sema::JsonReader(files_json).read().items())
-            package.files.push_back(item.text());
+        std::unordered_set<std::string> seen_files;
+        for (const auto& item : sema::JsonReader(files_json).read().items()) {
+            auto file = canonical_package_file(*frontend_session, item.text());
+            if (!file.empty() && seen_files.insert(file).second)
+                package.files.push_back(std::move(file));
+        }
         for (const auto& item : sema::JsonReader(functions_json).read().items())
             package.functions.push_back(item.text());
     } catch (const std::exception&) {

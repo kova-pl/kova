@@ -66,7 +66,7 @@ case "$os" in
         ;;
 esac
 
-name="keel-$version_number-$platform"
+name="keel-v$version_number-$platform"
 archive="$name.tar.gz"
 base="https://github.com/$repo/releases/download/$version"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/keel-install.XXXXXX")
@@ -118,14 +118,17 @@ tar -xzf "$tmp/$archive" -C "$tmp"
     exit 1
 }
 
-install -d "$prefix/bin" "$prefix/lib/keel"
+install -d "$prefix/bin" "$prefix/lib" "$prefix/std"
 install -m 755 "$tmp/$name/bin/keelc" "$prefix/bin/keelc"
-install -m 644 "$tmp/$name/lib/libkeel_rt.a" "$prefix/lib/keel/libkeel_rt.a"
-rm -rf "$prefix/lib/keel/std"
-cp -R "$tmp/$name/std" "$prefix/lib/keel/std"
+for library in "$tmp/$name"/lib/*; do
+    [ -e "$library" ] || continue
+    cp -R "$library" "$prefix/lib/"
+done
+rm -rf "$prefix/std"
+cp -R "$tmp/$name/std" "$prefix/std"
 
 echo "Installed keelc $version_number into $prefix/bin/keelc"
-echo "Installed libkeel_rt.a and std/ into $prefix/lib/keel"
+echo "Installed lib/ and std/ into $prefix"
 case ":$PATH:" in
     *":$prefix/bin:"*) ;;
     *) echo "Add the compiler to PATH:"; echo "  export PATH=\"$prefix/bin:\$PATH\"" ;;

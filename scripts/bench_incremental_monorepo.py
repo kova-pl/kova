@@ -179,6 +179,13 @@ def generate_package(index: int, deps: list[int]) -> str:
         "    return bump(scale(seed))",
         "}",
         "",
+        f"pub fn {n}_literal(seed: i64) -> i64 {{",
+        '    let marker = "$tmp.0 \\"$closure.0\\" \\\\ $trap.0"',
+        "    println(marker)",
+        "    let scale = |x: i64| -> i64 { return x * 3 }",
+        "    return scale(seed)",
+        "}",
+        "",
         f"pub fn {n}_loop(limit: i64) -> i64 {{",
         "    let mut acc: i64 = 0",
         "    let mut i: i64 = 0",
@@ -332,6 +339,21 @@ def median_build(
     return statistics.median(walls), timings
 
 
+def first_and_warm_build(
+    keelc: str, workspace: Path, output: Path, cache_dir: Path, repeat: int
+) -> tuple[tuple[float, dict[str, int]], tuple[float, dict[str, int]] | None]:
+    """Keep the first build separate so cache transitions are never averaged away."""
+    first = run_build(keelc, workspace, output, cache_dir)
+    if repeat <= 1:
+        return first, None
+    warm_runs = [run_build(keelc, workspace, output, cache_dir) for _ in range(repeat - 1)]
+    warm = (
+        statistics.median(wall for wall, _ in warm_runs),
+        {phase: int(statistics.median(run[phase] for _, run in warm_runs)) for phase in PHASES},
+    )
+    return first, warm
+
+
 def assert_frontend(tag: str, timings: dict[str, int], *, whole: int = 0, patch: int = 0,
                     invalidations: int | None = None) -> None:
     """Assert the frontend cache did exactly what the scenario expects."""
@@ -416,7 +438,17 @@ def cache_self_test(keelc: str, packages: int = 12) -> list[str]:
                 "body edit: unchanged packages were not reused from metadata "
                 f"({timings['frontend_package_hits']} of {packages})"
             )
-        expect_kir("body edit", path, reference_kir())
+        expected = reference_kir()
+        literal = '(str "$tmp.0 \\"$closure.0\\" \\\\ $trap.0")'
+        if literal not in expected:
+            raise SystemExit(
+                "cache self-test: the splice regression string fixture is missing from KIR"
+            )
+        expect_kir("body edit", path, expected)
+        if literal not in path.read_text(encoding="utf-8"):
+            raise SystemExit(
+                "body edit: frontend splice corrupted a user string literal containing $tmp/$closure/$trap"
+            )
 
         # (a) exported signature change: one extra parameter on an unused export.
         leaf_text = leaf.read_text(encoding="utf-8")
@@ -632,7 +664,9 @@ def main() -> int:
         if "return 3" not in leaf_text:
             raise SystemExit("leaf private-body marker missing")
         leaf_file.write_text(leaf_text.replace("return 3", "return 4", 1), encoding="utf-8")
-        leaf_result = median_build(keelc, workspace, output, cache, args.repeat)
+        leaf_result, leaf_warm = first_and_warm_build(
+            keelc, workspace, output, cache, args.repeat
+        )
 
         root_file = files[-1]
         root_text = root_file.read_text(encoding="utf-8")
@@ -645,13 +679,17 @@ def main() -> int:
             "}\n\n"
         )
         root_file.write_text(root_text.replace(marker, exported + marker, 1), encoding="utf-8")
-        root_result = median_build(keelc, workspace, output, cache, args.repeat)
+        root_result, root_warm = first_and_warm_build(
+            keelc, workspace, output, cache, args.repeat
+        )
 
         shutil.copytree(workspace / "src", workspace2 / "src")
         shutil.copy2(workspace / "keel.mod", workspace2 / "keel.mod")
         output2 = workspace2 / "bin" / "app"
         output2.parent.mkdir(parents=True, exist_ok=True)
-        worktree2 = median_build(keelc, workspace2, output2, cache, args.repeat)
+        worktree2, worktree2_warm = first_and_warm_build(
+            keelc, workspace2, output2, cache, args.repeat
+        )
 
         print(
             f"Generated {args.packages} packages, {total_lines} source lines "
@@ -666,8 +704,23 @@ def main() -> int:
             "repeat": args.repeat,
             "cold": {"wall_ms": round(cold[0], 3), **cold[1]},
             "leaf_body_edit": {"wall_ms": round(leaf_result[0], 3), **leaf_result[1]},
+            "leaf_body_edit_warm": (
+                None
+                if leaf_warm is None
+                else {"wall_ms": round(leaf_warm[0], 3), **leaf_warm[1]}
+            ),
             "root_interface_edit": {"wall_ms": round(root_result[0], 3), **root_result[1]},
+            "root_interface_edit_warm": (
+                None
+                if root_warm is None
+                else {"wall_ms": round(root_warm[0], 3), **root_warm[1]}
+            ),
             "worktree2_cold": {"wall_ms": round(worktree2[0], 3), **worktree2[1]},
+            "worktree2_warm": (
+                None
+                if worktree2_warm is None
+                else {"wall_ms": round(worktree2_warm[0], 3), **worktree2_warm[1]}
+            ),
             "cache_dir": str(cache),
         }
         print(json.dumps(summary, indent=2, sort_keys=True))

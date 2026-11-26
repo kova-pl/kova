@@ -882,6 +882,57 @@ void test_inspect_ai_context_json(const std::string& compiler) {
             "ai-context must count findings acknowledged through keel.baseline.json");
 }
 
+void test_ai_context_ack_argv_quotes_paths(const std::string& compiler) {
+    FixtureDirectory fixture;
+    fixture.write("keel.mod", ".{name: \"spacedemo\"}\n");
+    const auto main = fixture.write("dir with spaces/main.keel", R"(package spacedemo.main
+
+struct WidePayload {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    e: i64,
+    f: i64,
+    g: i64,
+    h: i64,
+    i: i64,
+}
+
+pub fn consume(payload: WidePayload) -> i64 {
+    return payload.a
+}
+
+pub fn main() -> i64 {
+    return 0
+}
+)");
+    const auto result = run_ai_context(compiler, {main.string(), "--format=json"});
+    require(result.code == 0, "ai-context with a spaced path must succeed: " + result.err + result.out);
+    const auto document = JsonReader(result.out).read();
+    const auto* finding = find_rule(document, "findings", "W_LARGE_VALUE_COPY");
+    require(finding != nullptr, "spaced fixture must report a large value finding");
+    const auto& argv = finding->at("ack_argv");
+    require(argv.items().size() >= 7, "ai-context findings must expose a structured ack argv");
+    require(argv.items()[0].text() == "keelc" && argv.items()[1].text() == "lint",
+            "ack argv must start with `keelc lint`");
+    const auto file_argument = argv.items()[2].text();
+    require(file_argument.find("dir with spaces") != std::string::npos,
+            "ack argv must keep the spaced path as one argument");
+    require(argv.items()[3].text() == "--ack" &&
+                argv.items()[4].text() == finding->at("finding_id").text(),
+            "ack argv must carry the finding id");
+    require(finding->at("ack_command").text().find("'" + file_argument + "'") !=
+                std::string::npos,
+            "ack command text must shell-quote paths containing spaces");
+
+    const auto human = run_ai_context(compiler, {main.string()});
+    require(human.code == 0, "human ai-context must succeed: " + human.err);
+    require(human.out.find("ack: ") != std::string::npos &&
+                human.out.find("'" + file_argument + "'") != std::string::npos,
+            "human ai-context ack command must quote the spaced path: " + human.out);
+}
+
 constexpr std::string_view kLargeValueMain = R"(package demo.large
 
 struct Huge {
@@ -998,6 +1049,24 @@ void test_annotation_driven_lints(const std::string& compiler) {
             "suspend in @no_suspend must be a tail_latency finding");
     require(suspend_warning->at("suggested_annotation").text() == "@no_suspend",
             "suspend finding must suggest keeping @no_suspend");
+
+    const auto quiet = fixture.write("src/query.keel",
+        "package demo.query\n"
+        "\n"
+        "@no_suspend\n"
+        "pub fn query(value: i64) -> i64 {\n"
+        "    return value * 2\n"
+        "}\n"
+        "\n"
+        "@no_suspend\n"
+        "pub fn caller(value: i64) -> i64 {\n"
+        "    return query(value)\n"
+        "}\n");
+    const auto quiet_result = run_lint(compiler, {quiet.string(), "--format=json"});
+    const auto quiet_document = JsonReader(quiet_result.out).read();
+    require(find_warning(quiet_document, "W_SUSPEND_IN_NO_SUSPEND") == nullptr,
+            "a @no_suspend callee named like a suspendable operation must not be flagged: " +
+                quiet_result.out);
 }
 
 void test_check_recursive_targets(const std::string& compiler) {
@@ -1176,6 +1245,7 @@ int main(int argc, char** argv) {
         test_lint_does_not_mutate_source(compiler);
         test_ai_hints_and_hard_error_immunity(compiler);
         test_inspect_ai_context_json(compiler);
+        test_ai_context_ack_argv_quotes_paths(compiler);
         test_large_value_copy_lint(compiler);
         test_annotation_driven_lints(compiler);
         test_check_recursive_targets(compiler);
