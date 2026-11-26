@@ -526,6 +526,61 @@ void test_buffered_http_responses() {
     keel_tcp_close(listener);
 }
 
+void test_sharded_http_keep_alive() {
+    constexpr int connections = 64;
+    constexpr int exchanges = 64;
+    static constexpr std::string_view ok_head =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: ";
+    const auto listener = keel_tcp_listen_loopback(0);
+    auto* scheduler = keel_ws_sched_create(4, 0);
+    require(listener >= 0 && scheduler, "create 64-connection HTTP workload");
+    auto* reactor = keel_default_reactor();
+    require(reactor && keel_default_reactor() == reactor, "default reactor has a stable handle");
+
+    struct Peer { int64_t conn; keel_completion_t* start; };
+    keel_completion_t start;
+    keel_completion_init(&start);
+    std::array<Peer, connections> clients;
+    std::array<int64_t, connections> servers;
+    for (int i = 0; i < connections; ++i) {
+        auto [fd, server] = open_http_pair(listener);
+        servers[i] = server;
+        clients[i] = {keel_http_conn_create(fd), &start};
+        require(clients[i].conn, "adopt keep-alive client");
+        require(keel_ws_sched_spawn(scheduler, [](void* arg) {
+            const auto conn = *static_cast<const int64_t*>(arg);
+            for (int j = 0; j < exchanges; ++j) {
+                expect_http(keel_http_conn_recv_http(conn, http_limit), http_get);
+                require(keel_http_conn_send_response(conn, 200, "OK", "text/plain", "ok",
+                                                     j + 1 < exchanges) > 0,
+                        "send concurrent keep-alive reply");
+            }
+            keel_http_conn_destroy(conn);
+        }, &servers[i]) == KEEL_SPAWN_OK, "spawn keep-alive server");
+        require(keel_ws_sched_spawn(scheduler, [](void* arg) {
+            const auto& peer = *static_cast<Peer*>(arg);
+            require(keel_completion_wait(peer.start, nullptr, 0) == KEEL_WAIT_OK,
+                    "start all keep-alive clients together");
+            const auto fd = keel_http_conn_fd(peer.conn);
+            const auto keep = std::string(ok_head) + "keep-alive\r\n\r\nok";
+            const auto last = std::string(ok_head) + "close\r\n\r\nok";
+            for (int j = 0; j < exchanges; ++j) {
+                send_http(fd, http_get);
+                expect_http(keel_http_conn_recv_http_response(peer.conn, http_limit, 0),
+                            j + 1 < exchanges ? keep : last);
+            }
+            const char* eof = keel_http_conn_recv_http_response(peer.conn, http_limit, 0);
+            require(eof && !*eof, "final keep-alive response is followed by EOF");
+            keel_http_conn_destroy(peer.conn);
+        }, &clients[i]) == KEEL_SPAWN_OK, "spawn keep-alive client");
+    }
+    keel_completion_signal(&start);
+    require(keel_ws_sched_wait_idle(scheduler, keel_monotonic_now_ns() + 15 * second_ns),
+            "all 64 persistent HTTP connections finish every exchange");
+    keel_ws_sched_destroy(scheduler);
+    keel_tcp_close(listener);
+}
+
 void test_read_interleaving(bool work_stealing) {
     auto* reactor = keel_reactor_create();
     require(reactor, "reactor creation failed");
@@ -615,8 +670,7 @@ void test_reactor_deadlines_and_cancel() {
 }
 
 #if defined(_WIN32)
-void test_reactor_socket_close_during_poll() {
-    auto* reactor = keel_reactor_create();
+void test_reactor_socket_close_during_poll(keel_reactor_t* reactor) {
     require(reactor, "create Windows socket reactor");
     auto survivor = make_io_pair();
     ReadWait live{reactor, survivor.reader};
@@ -647,11 +701,9 @@ void test_reactor_socket_close_during_poll() {
     require(live.result == KEEL_IO_OK, "closing watched sockets interrupted unrelated readiness");
     require(keel_reactor_close_fd(reactor, survivor.reader) == KEEL_IO_OK &&
                 keel_reactor_close_fd(reactor, survivor.writer) == KEEL_IO_OK, "socket cleanup failed");
-    keel_reactor_destroy(reactor);
 }
 #else
-void test_reactor_descriptor_reuse() {
-    auto* reactor = keel_reactor_create();
+void test_reactor_descriptor_reuse(keel_reactor_t* reactor) {
     require(reactor, "reactor creation failed");
     auto old_pair = make_io_pair();
     auto replacement = make_io_pair();
@@ -680,7 +732,6 @@ void test_reactor_descriptor_reuse() {
                 close(static_cast<int>(replacement.reader)) == 0 &&
                 close(static_cast<int>(replacement.writer)) == 0,
             "pipe cleanup failed");
-    keel_reactor_destroy(reactor);
 }
 #endif
 
@@ -1274,12 +1325,17 @@ int main() {
     test_buffered_http_requests();
     test_buffered_http_rejections();
     test_buffered_http_responses();
+    test_sharded_http_keep_alive();
     test_reactor_deadlines_and_cancel();
+    auto* standalone = keel_reactor_create();
+    for (auto* reactor : {standalone, keel_default_reactor()}) {
 #if defined(_WIN32)
-    test_reactor_socket_close_during_poll();
+        test_reactor_socket_close_during_poll(reactor);
 #else
-    test_reactor_descriptor_reuse();
+        test_reactor_descriptor_reuse(reactor);
 #endif
+    }
+    keel_reactor_destroy(standalone);
     test_offload_saturation();
     test_offload_shutdown();
     test_offload_deadlines();

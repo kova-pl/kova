@@ -73,7 +73,7 @@ keel_io_err_t keel_reactor_sleep_ns(keel_reactor_t* reactor, uint64_t ns,
  * fd against new waits and replacement (including dup2). */
 keel_io_err_t keel_reactor_close_fd(keel_reactor_t* reactor, intptr_t fd);
 
-/* Borrowed process-wide reactor used by the socket primitives. */
+/* Borrowed process-wide reactor. Each socket uses a single backend shard. */
 keel_reactor_t* keel_default_reactor(void);
 
 int64_t keel_tcp_listen_loopback(int64_t port_hint);
