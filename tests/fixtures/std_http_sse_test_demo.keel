@@ -1,0 +1,224 @@
+//! SSE, RFC 6455 framing, and in-memory HTTP test-client regressions.
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.http.{HttpErr, HttpRequest, HttpResponse, HttpRouter, HttpTestClient, RouteParams,
+    SseEvent, SseStream, WsErr, WsFrame, WsOpcode, sse_parse, ws_accept_key, ws_decode_frame,
+    ws_encode_frame}
+import std.text.{byte_len, contains}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_eq(if passed { 1 } else { 0 }, 1)
+}
+
+fn test_accept_key() -> Result[void, HttpErr] {
+    let accepted = try ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    require("RFC 6455 accept-key vector", accepted == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    require("empty websocket key rejected", match ws_accept_key("") {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    })
+    return Ok(void)
+}
+
+fn test_unmasked_text() -> Result[void, WsErr] {
+    let wire = try ws_encode_frame(try WsFrame.text("hello"))
+    let decoded = try ws_decode_frame(wire, 0)
+    let text = try decoded.frame.payload_text()
+    require("unmasked text round trip", decoded.frame.opcode == WsOpcode.Text &&
+        decoded.frame.fin && !decoded.frame.masked && text == "hello" &&
+        decoded.consumed == wire.len() && wire.len() == 7)
+    decoded.frame.destroy()
+    wire.destroy()
+    return Ok(void)
+}
+
+fn test_masked_text() -> Result[void, WsErr] {
+    let mut frame = try WsFrame.text("masked client")
+    frame.masked = true
+    frame.mask_key = 0x11223344
+    let wire = try ws_encode_frame(frame)
+    let decoded = try ws_decode_frame(wire, 0)
+    let text = try decoded.frame.payload_text()
+    require("masked client frame round trip", decoded.frame.masked &&
+        decoded.frame.mask_key == 0x11223344 && text == "masked client")
+    decoded.frame.destroy()
+    wire.destroy()
+    return Ok(void)
+}
+
+fn test_extended_length() -> Result[void, WsErr] {
+    let mut text = ""
+    let mut index = 0
+    while index < 200 {
+        text = text ++ "x"
+        index += 1
+    }
+    let wire = try ws_encode_frame(try WsFrame.text(text))
+    let decoded = try ws_decode_frame(wire, 0)
+    let payload = try decoded.frame.payload_text()
+    require("16-bit payload length", byte_len(payload) == 200 && decoded.consumed == wire.len() &&
+        wire.len() == 204)
+    decoded.frame.destroy()
+    wire.destroy()
+    return Ok(void)
+}
+
+fn test_control_frames() -> Result[void, WsErr] {
+    let ping_wire = try ws_encode_frame(WsFrame.ping(Bytes.from_str("ping") catch |_| {
+        return Err(WsErr.BufferError)
+    }))
+    let ping = try ws_decode_frame(ping_wire, 0)
+    require("ping round trip", ping.frame.opcode == WsOpcode.Ping &&
+        (try ping.frame.payload_text()) == "ping")
+    ping.frame.destroy()
+    ping_wire.destroy()
+
+    let pong_wire = try ws_encode_frame(WsFrame.pong(Bytes.from_str("pong") catch |_| {
+        return Err(WsErr.BufferError)
+    }))
+    let pong = try ws_decode_frame(pong_wire, 0)
+    require("pong round trip", pong.frame.opcode == WsOpcode.Pong &&
+        (try pong.frame.payload_text()) == "pong")
+    pong.frame.destroy()
+    pong_wire.destroy()
+
+    let close_wire = try ws_encode_frame(try WsFrame.close_code(1000, "bye"))
+    let close = try ws_decode_frame(close_wire, 0)
+    require("close code round trip", close.frame.opcode == WsOpcode.Close &&
+        close.frame.payload.len() == 5 && close.frame.payload.at(0) == Some(3) &&
+        close.frame.payload.at(1) == Some(232))
+    close.frame.destroy()
+    close_wire.destroy()
+    return Ok(void)
+}
+
+fn test_frame_rejections() -> Result[void, WsErr] {
+    let incomplete = Bytes.with_capacity(2) catch |_| { return Err(WsErr.BufferError) }
+    incomplete.push_byte(0x81) catch |_| { return Err(WsErr.BufferError) }
+    incomplete.push_byte(0x05) catch |_| { return Err(WsErr.BufferError) }
+    require("incomplete frame rejected", match ws_decode_frame(incomplete, 0) {
+        Err(WsErr.IncompleteFrame) => true,
+        _ => false,
+    })
+    incomplete.destroy()
+
+    let fragmented_control = Bytes.with_capacity(2) catch |_| { return Err(WsErr.BufferError) }
+    fragmented_control.push_byte(0x09) catch |_| { return Err(WsErr.BufferError) }
+    fragmented_control.push_byte(0x00) catch |_| { return Err(WsErr.BufferError) }
+    require("fragmented control frame rejected", match ws_decode_frame(fragmented_control, 0) {
+        Err(WsErr.ControlFrameFragmented) => true,
+        _ => false,
+    })
+    fragmented_control.destroy()
+
+    let oversized_control = Bytes.with_capacity(4) catch |_| { return Err(WsErr.BufferError) }
+    oversized_control.push_byte(0x89) catch |_| { return Err(WsErr.BufferError) }
+    oversized_control.push_byte(0x7e) catch |_| { return Err(WsErr.BufferError) }
+    oversized_control.push_byte(0x00) catch |_| { return Err(WsErr.BufferError) }
+    oversized_control.push_byte(0x7e) catch |_| { return Err(WsErr.BufferError) }
+    require("oversized control frame rejected", match ws_decode_frame(oversized_control, 0) {
+        Err(WsErr.ControlFrameTooLarge) => true,
+        _ => false,
+    })
+    oversized_control.destroy()
+    return Ok(void)
+}
+
+fn test_sse() -> void {
+    let event = SseEvent.named("message", "first\r\nsecond\nthird").with_id("42").with_retry_ms(3000)
+    let wire = event.format()
+    require("SSE formatting", wire ==
+        "id: 42\nevent: message\nretry: 3000\ndata: first\ndata: second\ndata: third\n\n")
+    let parsed = sse_parse(wire)
+    require("SSE parse count", parsed.len() == 1)
+    let round_trip = parsed.iter_get(0)
+    require("SSE parse fields", round_trip.event == "message" && round_trip.id == "42" &&
+        round_trip.data == "first\nsecond\nthird" && round_trip.retry_ms == Some(3000))
+
+    let mut stream = SseStream.create()
+    stream.push(SseEvent.data_only("alpha\nbeta"))
+    stream.push_data("gamma")
+    stream.push_comment("keep-alive")
+    let body = stream.finish()
+    require("SSE stream comment", contains(body, ": keep-alive\n\n"))
+    let events = sse_parse(body)
+    require("SSE stream parse", events.len() == 2 &&
+        events.iter_get(0).data == "alpha\nbeta" && events.iter_get(1).data == "gamma")
+
+    let mut response_stream = SseStream.create()
+    response_stream.push_data("token")
+    let response = response_stream.to_response()
+    require("SSE response builder", response.status == 200 &&
+        response.content_type == "text/event-stream; charset=utf-8" &&
+        response.body == "data: token\n\n")
+}
+
+fn test_response_builders() -> void {
+    require("ok_json builder", match HttpResponse.ok_json("{\"ok\":true}") {
+        response => response.status == 200 &&
+            response.content_type == "application/json; charset=utf-8" && response.body == "{\"ok\":true}",
+    })
+    require("created_json builder", HttpResponse.created_json("{}").status == 201)
+    require("no_content builder", HttpResponse.no_content().status == 204 &&
+        HttpResponse.no_content().body == "")
+    require("unauthorized builder", HttpResponse.unauthorized("auth").status == 401)
+    require("forbidden builder", HttpResponse.forbidden("forbidden").status == 403)
+    require("internal_error builder", HttpResponse.internal_error("boom").status == 500)
+}
+
+fn test_get_user(request: HttpRequest, params: RouteParams) -> Result[HttpResponse, HttpErr] {
+    let id = params.param("id") orelse { return Err(HttpErr.Malformed) }
+    return Ok(HttpResponse.ok_json("{\"id\":\"" ++ id ++ "\"}"))
+}
+
+fn test_create_item(request: HttpRequest, params: RouteParams) -> Result[HttpResponse, HttpErr] {
+    return Ok(HttpResponse.created_json(request.body))
+}
+
+fn test_stream(request: HttpRequest, params: RouteParams) -> Result[HttpResponse, HttpErr] {
+    let mut stream = SseStream.create()
+    stream.push_data("token")
+    return Ok(stream.to_response())
+}
+
+fn test_in_memory_client() -> void {
+    let mut router = HttpRouter.new()
+    defer router.destroy()
+    router.get("/users/:id", test_get_user)
+    router.post("/items", test_create_item)
+    router.get("/events", test_stream)
+    let client = HttpTestClient.simple(router)
+
+    let found = client.get("/users/42?trace=1")
+    require("in-memory GET param", found.response.status == 200 &&
+        found.response.body == "{\"id\":\"42\"}")
+    let created = client.post_json("/items", "{\"name\":\"keel\"}")
+    require("in-memory POST JSON", created.response.status == 201 &&
+        created.response.content_type == "application/json; charset=utf-8" &&
+        created.response.body == "{\"name\":\"keel\"}")
+    let missing = client.get("/missing")
+    require("in-memory 404", missing.response.status == 404)
+    let refused = client.get("/items")
+    require("in-memory 405 and Allow", refused.response.status == 405 && refused.allow == "POST")
+    let streamed = client.get("/events")
+    require("in-memory SSE", streamed.response.status == 200 &&
+        streamed.response.content_type == "text/event-stream; charset=utf-8" &&
+        streamed.response.body == "data: token\n\n")
+}
+
+fn main() -> i64 {
+    test_accept_key() catch |_| { require("websocket accept key", false) }
+    test_unmasked_text() catch |_| { require("unmasked text frame", false) }
+    test_masked_text() catch |_| { require("masked text frame", false) }
+    test_extended_length() catch |_| { require("extended payload length", false) }
+    test_control_frames() catch |_| { require("control frames", false) }
+    test_frame_rejections() catch |_| { require("frame rejections", false) }
+    test_sse()
+    test_response_builders()
+    test_in_memory_client()
+    println("std HTTP SSE/WebSocket demo passed")
+    return 0
+}
