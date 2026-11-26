@@ -1,0 +1,130 @@
+#pragma once
+
+#include "keel/driver/loader.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+extern "C" {
+
+using keel_stage1_analyze_fn = const char* (*)(const char* entry_path,
+                                               int64_t overlay_handle,
+                                               int64_t include_lints);
+
+void keel_host_register_stage1_analyzer(keel_stage1_analyze_fn fn);
+int64_t keel_host_overlay_has(int64_t overlay_handle, const char* path);
+const char* keel_host_overlay_read(int64_t overlay_handle, const char* path);
+const char* keel_host_analyze_with_stage1_json(const char* entry_path,
+                                               int64_t overlay_handle,
+                                               int64_t include_lints);
+
+}  // extern "C"
+
+namespace keel::driver {
+
+struct Stage1Import {
+    std::string path;
+    std::string alias;
+    std::string file;
+    std::string resolved_path;
+    int64_t offset = 0;
+    int64_t length = 0;
+    int line = 0;
+    int col = 0;
+};
+
+struct Stage1File {
+    std::string path;
+    std::string package;
+    std::string module_doc;
+    std::vector<std::string> import_names;
+    std::vector<Stage1Import> imports;
+};
+
+struct Stage1Symbol {
+    std::string kind;
+    std::string name;
+    std::string qualified_name;
+    std::string owner;
+    std::string signature;
+    std::string type;
+    std::string doc;
+    std::string deprecated;
+    bool is_pub = false;
+    std::vector<std::string> effects;
+    std::string file;
+    int64_t offset = 0;
+    int64_t length = 0;
+    int line = 0;
+    int col = 0;
+    int end_line = 0;
+    int end_col = 0;
+};
+
+struct Stage1Reference {
+    std::string name;
+    std::string file;
+    int64_t offset = 0;
+    int64_t length = 0;
+    int line = 0;
+    int col = 0;
+    std::string target_file;
+    int64_t target_offset = 0;
+    int target_line = 0;
+    int target_col = 0;
+    std::string target_name;
+    std::string target_kind;
+    std::string type;
+};
+
+struct Stage1Diagnostic {
+    std::string code;
+    std::string severity;
+    std::string message;
+    std::string hint;
+    std::string file;
+    int64_t offset = 0;
+    int64_t length = 0;
+    int line = 0;
+    int col = 0;
+    int end_line = 0;
+    int end_col = 0;
+};
+
+struct Stage1Lint {
+    std::string rule;
+    std::string code;
+    std::string severity;
+    std::string message;
+    std::string file;
+    int64_t offset = 0;
+    int64_t length = 0;
+    int line = 0;
+    int col = 0;
+    int end_line = 0;
+    int end_col = 0;
+    std::string fix_title;
+    int64_t fix_start = 0;
+    int64_t fix_end = 0;
+    std::string fix_replacement;
+};
+
+struct Stage1Snapshot {
+    int64_t schema_version = 0;
+    std::vector<Stage1File> files;
+    std::vector<Stage1Symbol> symbols;
+    std::vector<Stage1Reference> references;
+    std::vector<Stage1Diagnostic> diagnostics;
+    std::vector<Stage1Lint> lints;
+};
+
+[[nodiscard]] bool has_stage1_analyzer();
+
+[[nodiscard]] std::optional<Stage1Snapshot> analyze_with_stage1(
+    const std::string& entry_path,
+    const ModuleLoader::Overlay* overlay = nullptr,
+    bool include_lints = true);
+
+}  // namespace keel::driver

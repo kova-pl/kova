@@ -20,16 +20,16 @@ fn find_loaded_path(paths: i64, path: String) -> i64 {
     return -1
 }
 
-fn resolve_std_import(dir: String, relative: String, leaf: String, extension: String) -> String {
+fn resolve_std_import(st: CompilerState, dir: String, relative: String, leaf: String, extension: String) -> String {
     let suffix: String = relative ++ "/" ++ leaf ++ extension
     let installed: String = unsafe { keel_backend_installed_root() }
     if !str_eq(installed, "") {
-        let candidate: String = canonical_file(path_join(installed, suffix))
+        let candidate: String = overlay_candidate(st, path_join(installed, suffix))
         if !str_eq(candidate, "") { return candidate }
     }
     let mut ancestor: String = dir
     while true {
-        let candidate: String = canonical_file(path_join(ancestor, suffix))
+        let candidate: String = overlay_candidate(st, path_join(ancestor, suffix))
         if !str_eq(candidate, "") {
             return candidate
         }
@@ -39,36 +39,44 @@ fn resolve_std_import(dir: String, relative: String, leaf: String, extension: St
         }
         ancestor = parent
     }
-    let local: String = canonical_file(suffix)
+    let local: String = overlay_candidate(st, suffix)
     if !str_eq(local, "") {
         return local
     }
     let source_root: String = unsafe { keel_backend_source_root() }
-    return canonical_file(path_join(source_root, suffix))
+    return overlay_candidate(st, path_join(source_root, suffix))
 }
 
-fn source_candidate(project: i64, path: String) -> String {
-    let local: String = canonical_file(path)
+fn source_candidate(st: CompilerState, project: i64, path: String) -> String {
+    let local: String = overlay_candidate(st, path)
     if !str_eq(local, "") { return local }
     let virtual_path: String = unsafe { keel_host_source_path(project, path) }
     return str_slice(virtual_path, 0, str_len(virtual_path))
 }
 
-fn resolve_relative_import(project: i64, dir: String, root: String, relative: String, leaf: String, extension: String) -> String {
+fn overlay_candidate(st: CompilerState, path: String) -> String {
+    let overlay_handle: i64 = read_state_cell(st.overlay_handle)
+    if overlay_handle != 0 && unsafe { keel_host_overlay_has(overlay_handle, path) } != 0 {
+        return path
+    }
+    return canonical_file(path)
+}
+
+fn resolve_relative_import(st: CompilerState, project: i64, dir: String, root: String, relative: String, leaf: String, extension: String) -> String {
     let flat: String = relative ++ extension
     let nested: String = relative ++ "/" ++ leaf ++ extension
-    let mut candidate: String = source_candidate(project, path_join(dir, flat))
-    if str_eq(candidate, "") { candidate = source_candidate(project, path_join(root, flat)) }
-    if str_eq(candidate, "") { candidate = source_candidate(project, path_join(root, leaf ++ extension)) }
-    if str_eq(candidate, "") { candidate = source_candidate(project, path_join(dir, nested)) }
-    if str_eq(candidate, "") { candidate = source_candidate(project, path_join(root, nested)) }
+    let mut candidate: String = source_candidate(st, project, path_join(dir, flat))
+    if str_eq(candidate, "") { candidate = source_candidate(st, project, path_join(root, flat)) }
+    if str_eq(candidate, "") { candidate = source_candidate(st, project, path_join(root, leaf ++ extension)) }
+    if str_eq(candidate, "") { candidate = source_candidate(st, project, path_join(dir, nested)) }
+    if str_eq(candidate, "") { candidate = source_candidate(st, project, path_join(root, nested)) }
     if project != 0 && str_eq(candidate, "") {
         let project_root: String = unsafe { keel_host_project_root(project) }
         if !str_eq(project_root, "") {
             let package_source: String = path_join(project_root, "src")
-            candidate = source_candidate(project, path_join(package_source, flat))
-            if str_eq(candidate, "") { candidate = source_candidate(project, path_join(package_source, nested)) }
-            if str_eq(candidate, "") { candidate = source_candidate(project, path_join(path_join(project_root, ".keel-cache"), flat)) }
+            candidate = source_candidate(st, project, path_join(package_source, flat))
+            if str_eq(candidate, "") { candidate = source_candidate(st, project, path_join(package_source, nested)) }
+            if str_eq(candidate, "") { candidate = source_candidate(st, project, path_join(path_join(project_root, ".keel-cache"), flat)) }
         }
     }
     return candidate
@@ -119,7 +127,12 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
 
     let start: i64 = ivec_len(st.tok_kinds)
     let display: String = path_relative(root, file)
-    let mut source: String = unsafe { keel_host_source_text(project, file) }
+    let mut source: String = ""
+    let overlay_handle: i64 = read_state_cell(st.overlay_handle)
+    if overlay_handle != 0 && unsafe { keel_host_overlay_has(overlay_handle, file) } != 0 {
+        source = unsafe { keel_host_overlay_read(overlay_handle, file) }
+    }
+    if str_eq(source, "") { source = unsafe { keel_host_source_text(project, file) } }
     if str_eq(source, "") { source = unsafe { keel_read_file(file) } }
     if str_eq(str_slice(file, str_len(file) - 6, str_len(file)), ".bmeta") {
         let before: i64 = error_count(st)
@@ -215,17 +228,17 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
 
         let mut resolved: String = ""
         if str_eq(first, "std") {
-            resolved = resolve_std_import(dir, relative, leaf, ".keel")
+            resolved = resolve_std_import(st, dir, relative, leaf, ".keel")
             if str_eq(resolved, "") {
-                resolved = resolve_std_import(dir, relative, leaf, ".bmeta")
+                resolved = resolve_std_import(st, dir, relative, leaf, ".bmeta")
             }
         } else {
-            resolved = resolve_relative_import(project, dir, root, relative, leaf, ".keel")
+            resolved = resolve_relative_import(st, project, dir, root, relative, leaf, ".keel")
             if str_eq(resolved, "") && str_eq(name, "mem.mem") {
-                resolved = resolve_std_import(dir, "std/mem", "mem", ".keel")
+                resolved = resolve_std_import(st, dir, "std/mem", "mem", ".keel")
             }
             if str_eq(resolved, "") {
-                resolved = resolve_relative_import(project, dir, root, relative, leaf, ".bmeta")
+                resolved = resolve_relative_import(st, project, dir, root, relative, leaf, ".bmeta")
             }
         }
         if str_eq(resolved, "") {
@@ -253,7 +266,11 @@ fn load_module(st: CompilerState, loader: i64, root: String, file: String, logic
 }
 
 fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> bool {
-    let file: String = canonical_file(entry)
+    let mut file: String = canonical_file(entry)
+    if str_eq(file, "") && read_state_cell(st.overlay_handle) != 0 &&
+        unsafe { keel_host_overlay_has(read_state_cell(st.overlay_handle), entry) } != 0 {
+        file = entry
+    }
     if str_eq(file, "") {
         report_error(st, "E0151", entry, 1, 1, "cannot open source file")
         return false
@@ -274,7 +291,7 @@ fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> 
     if !load_module(st, loader, root, file, logical_name) { return false }
     let derive: i64 = json_derive_token(st)
     if derive < 0 { return true }
-    let json: String = resolve_std_import(root, "std/json", "json", ".keel")
+    let json: String = resolve_std_import(st, root, "std/json", "json", ".keel")
     if str_eq(json, "") {
         report_error_at(st, derive, "E0151", "Json derive requires the bundled std.json module")
         return false
