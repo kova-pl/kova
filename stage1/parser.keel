@@ -2759,6 +2759,12 @@ fn parse_for_stmt(st: CompilerState) {
     let start_pos: i64 = cur_pos(st)
     parse_operand(st, bounds)
     let ty: i64 = get_last_ty(st)
+    if aggregate_kind(st, ty) == 18 || aggregate_kind(st, ty) == 20 {
+        emit_operand_preludes(st, bounds, -1)
+        parse_native_for(st, start_pos, ty, svec_get(ivec_get(bounds, 0), 0), binding_pos, second)
+        set_block_exit(st, false)
+        return
+    }
     if peek_kind(st) != 20 && is_struct_type(st, pointee_type(st, ty)) {
         emit_operand_preludes(st, bounds, -1)
         parse_container_for(st, start_pos, ty, svec_get(ivec_get(bounds, 0), 0), binding_pos, second)
@@ -2793,6 +2799,49 @@ fn parse_for_stmt(st: CompilerState) {
     write_state_cell(st.loop_depth, depth)
     restore_vars(st, base)
     emit_control(st, "ENDFOR", "))")
+}
+
+// `for x in slice` and `for x in array` desugar to an index loop over the
+// collection length, so everyday collections need no iterator protocol.
+fn parse_native_for(st: CompilerState, pos: i64, ty: i64, value: String, first: i64, second: i64) {
+    let element: i64 = type_component(st, ty, 0)
+    let receiver: String = temporary_value(st, ty, value)
+    let mut length: String = ""
+    if aggregate_kind(st, ty) == 20 {
+        length = "(int " ++ i64_text(type_component(st, ty, 1)) ++ ")"
+    } else {
+        length = slice_expression(st, ty, "SLICE_LEN", " " ++ receiver)
+    }
+    let base: i64 = var_count(st)
+    let head: i64 = flow_label(st)
+    flow_step(st, head)
+    let exit: i64 = flow_split(st, "")
+    let loop: i64 = flow_enter_loop(st, head, exit)
+    let index: String = new_temporary(st)
+    let header: String = index ++ " (int 0) " ++ length ++ " 0"
+    let depth: i64 = read_state_cell(st.loop_depth)
+    write_state_cell(st.loop_depth, depth + 1)
+    emit_control(st, "FOR " ++ header, " (for " ++ header ++ " (block")
+    let item: String = native_index_item(st, pos, ty, receiver, "(var " ++ index ++ ")")
+    if second >= 0 {
+        emit_loop_binding(st, first, 0, "(var " ++ index ++ ")")
+        emit_loop_binding(st, second, element, item)
+    } else {
+        emit_loop_binding(st, first, element, item)
+    }
+    let _body: String = parse_block(st, false)
+    flow_exit_bindings(st, base, cur_pos(st) - 1)
+    flow_leave_loop(st, loop)
+    write_state_cell(st.loop_depth, depth)
+    restore_vars(st, base)
+    emit_control(st, "ENDFOR", "))")
+}
+
+fn native_index_item(st: CompilerState, pos: i64, ty: i64, receiver: String, index: String) -> String {
+    if aggregate_kind(st, ty) == 20 {
+        return fixed_array_index(st, pos, ty, receiver, index)
+    }
+    return slice_expression(st, ty, "SLICE_BYTE", " " ++ receiver ++ " " ++ index)
 }
 
 fn emit_loop_binding(st: CompilerState, pos: i64, ty: i64, value: String) {
