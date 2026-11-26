@@ -2,11 +2,16 @@
 
 #include "keel/driver/driver.hpp"
 #include "keel/codegen/kir_backend.h"
+#include "check_tool.hpp"
 #include "c_interop.hpp"
+#include "doc_tool.hpp"
+#include "fmt_tool.hpp"
+#include "lint_tool.hpp"
 #include "lsp.hpp"
 #include "semantic_tooling.hpp"
 
 #include "keel/codegen/llvm_backend.hpp"
+#include "keel/build/tidy.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/build/fetch.hpp"
 #include "keel/build/manifest.hpp"
@@ -32,10 +37,95 @@
 #if defined(_WIN32)
 #include <fcntl.h>
 #include <io.h>
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace keel::driver {
 namespace {
+
+std::string current_executable_path(const char* argv0) {
+    std::string resolved;
+#if defined(_WIN32)
+    std::wstring buffer(32768, L'\0');
+    const auto length = GetModuleFileNameW(nullptr, buffer.data(),
+                                           static_cast<DWORD>(buffer.size()));
+    if (length != 0 && length < buffer.size()) {
+        buffer.resize(length);
+        const auto bytes = WideCharToMultiByte(CP_UTF8, 0, buffer.data(), static_cast<int>(buffer.size()),
+                                               nullptr, 0, nullptr, nullptr);
+        if (bytes > 0) {
+            resolved.resize(static_cast<std::size_t>(bytes));
+            WideCharToMultiByte(CP_UTF8, 0, buffer.data(), static_cast<int>(buffer.size()),
+                                resolved.data(), bytes, nullptr, nullptr);
+        }
+    }
+#elif defined(__APPLE__)
+    std::uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    if (size != 0) {
+        std::vector<char> buffer(size, '\0');
+        if (_NSGetExecutablePath(buffer.data(), &size) == 0) {
+            buffer.resize(std::char_traits<char>::length(buffer.data()));
+            resolved.assign(buffer.begin(), buffer.end());
+        }
+    }
+#else
+    std::vector<char> buffer(4096);
+    for (;;) {
+        const auto length = ::readlink("/proc/self/exe", buffer.data(), buffer.size());
+        if (length < 0) break;
+        if (static_cast<std::size_t>(length) < buffer.size()) {
+            resolved.assign(buffer.data(), static_cast<std::size_t>(length));
+            break;
+        }
+        buffer.resize(buffer.size() * 2);
+    }
+#endif
+    if (resolved.empty() && argv0 && *argv0) resolved = argv0;
+    if (resolved.empty()) return {};
+    std::error_code error;
+    const auto absolute = std::filesystem::absolute(resolved, error);
+    if (!error) return absolute.lexically_normal().string();
+    return resolved;
+}
+
+bool is_check_positional(const std::string_view argument) {
+    return !argument.empty() && !argument.starts_with('-');
+}
+
+bool check_uses_host_tool(int argc, char** argv) {
+    bool watch_or_all = false;
+    int positionals = 0;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view argument = argv[i] ? argv[i] : "";
+        if (argument == "--all-targets" || argument == "--watch" || argument == "--watch-once" ||
+            argument.starts_with("--watch-cycles=") || argument == "./...")
+            watch_or_all = true;
+        if (argument == "-o" || argument == "--format") {
+            ++i;
+            continue;
+        }
+        if (is_check_positional(argument)) ++positionals;
+    }
+    return watch_or_all || positionals > 1;
+}
+
+std::string dispatch_executable_path(int argc, char** argv) {
+    const char* invoked = argc > 0 ? argv[0] : nullptr;
+    const auto actual = current_executable_path(invoked);
+    if (actual.empty()) return {};
+    if (invoked && *invoked) {
+        const std::string_view name(invoked);
+        if (name.find('/') == std::string_view::npos && name.find('\\') == std::string_view::npos &&
+            std::filesystem::path(actual).stem() != std::filesystem::path(name).stem())
+            return {};
+    }
+    return actual;
+}
 
 // A dereference is an access to a one-field record at offset zero. Apply that
 // view only at the access itself so nullable pointers keep their own layout
@@ -174,6 +264,7 @@ sema::InputHashes semantic_inputs(const SemanticAnalysis& analysis, const Semant
 
 void print_usage(std::ostream& out) {
     out << "Usage:\n"
+        << "  keelc check <file|dir|./...> [--all-targets] [--watch|--watch-once] [--watch-cycles=N]\n"
         << "  keelc check <file.keel> [--syntax-only] [--format=json] [--dump-ast] [--dump-ir] [--emit-llvm]\n"
         << "  keelc init  [dir]\n"
         << "  keelc fetch [project_dir] [--update] [--offline]\n"
@@ -182,12 +273,13 @@ void print_usage(std::ostream& out) {
         << "  keelc build --emit-c-header <out.h> <file.keel>\n"
         << "  keelc emit-header <file.keel> -o <out.h>\n"
         << "  keelc bindgen <file.h> [-o <out.keel>]\n"
-        << "  keelc doc     <file.keel> [--json] [-o <output>]\n"
-        << "  keelc lint    <file.keel> [--format=json]\n"
+        << "  keelc doc     [file|dir] [--html] [--json] [-o <output>]\n"
+        << "  keelc lint    [file|dir|./...] [--fix] [--format=json]\n"
+        << "  keelc tidy    [project_dir] [--check] [--format=json]\n"
         << "  keelc inspect <file.keel>\n"
         << "  keelc run   [dir_or_file] [--emit-llvm] [--dump-ir] [optimization]\n"
-        << "  keelc test  [dir_or_file]\n"
-        << "  keelc fmt   <file.keel> [--check]\n"
+        << "  keelc test  [dir_or_file] [--doc]\n"
+        << "  keelc fmt   <file.keel> [--check] [--stdin] [--diff]\n"
         << "Optimization: -O0 (default), -O2, -O3, or --opt=0/2/3.\n"
         << "  --release selects -O3 unless an explicit level is supplied.\n";
 }
@@ -487,6 +579,23 @@ int run_cli(int argc, char** argv) {
     Options opts;
     const std::string_view sub = argv[1];
     if (sub == "fetch") return fetch_cli(argc, argv);
+    if (sub == "tidy") return build::run_tidy_cli(argc, argv);
+    if (sub == "fmt") return run_fmt_cli(argc, argv);
+    if (sub == "doc") return run_doc_cli(argc, argv);
+    if (sub == "lint") {
+        const auto executable = dispatch_executable_path(argc, argv);
+        std::error_code error;
+        if (!executable.empty() && std::filesystem::is_regular_file(executable, error))
+            return run_lint_cli(argc, argv);
+    }
+    if (sub == "test") {
+        for (int i = 2; i < argc; ++i) {
+            if (std::string_view(argv[i] ? argv[i] : "") == "--doc")
+                return run_doctest_cli(argc, argv, current_executable_path(argc > 0 ? argv[0] : nullptr));
+        }
+    }
+    if (sub == "check" && check_uses_host_tool(argc, argv))
+        return run_check_cli(argc, argv, current_executable_path(argc > 0 ? argv[0] : nullptr));
     if (sub == "check") opts.command = Options::Command::Check;
     else if (sub == "build") opts.command = Options::Command::Build;
     else if (sub == "run") opts.command = Options::Command::Run;
@@ -871,9 +980,13 @@ thread_local std::string host_project_error;
 extern "C" int64_t keel_host_dispatch_tool(int argc, char** argv) {
     if (argc < 2) return 2;
     const std::string_view command = argv[1];
-    constexpr std::string_view tools[] = {"init", "fetch", "bindgen", "fmt", "lint", "doc", "inspect", "lsp"};
+    constexpr std::string_view tools[] = {
+        "init", "fetch", "bindgen", "fmt", "lint", "doc", "inspect", "lsp", "tidy", "check", "test",
+    };
     if (std::ranges::find(tools, command) == std::end(tools)) return 2;
     try {
+        if (command == "check")
+            return run_check_cli(argc, argv, current_executable_path(argc > 0 ? argv[0] : nullptr));
         return run_cli(argc, argv);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
