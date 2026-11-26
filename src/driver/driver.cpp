@@ -1295,6 +1295,74 @@ std::vector<FrontendSourceFile> collect_frontend_sources(const std::filesystem::
     return files;
 }
 
+// Bundled stdlib modules are read from the compiler's installed or source root
+// at build time; they are data files, not part of the compiler binary. They sit
+// outside the project tree, so `collect_frontend_sources` never sees them and
+// editing `std/*.keel` would otherwise reuse a stale cache entry. Labels are
+// relative to the stdlib root so two worktrees share the same cache key.
+std::vector<FrontendSourceFile> collect_stdlib_sources() {
+    std::vector<FrontendSourceFile> files;
+    std::string root = keel_backend_installed_root();
+    if (root.empty()) root = keel_backend_source_root();
+    if (root.empty()) return files;
+    const auto std_root = std::filesystem::path(root) / "std";
+    std::error_code error;
+    if (!std::filesystem::is_directory(std_root, error)) return files;
+    std::filesystem::recursive_directory_iterator iterator(
+        std_root, std::filesystem::directory_options::skip_permission_denied, error);
+    const std::filesystem::recursive_directory_iterator end;
+    while (!error && iterator != end) {
+        const auto path = iterator->path();
+        if (iterator->is_directory(error)) {
+            if (skip_frontend_directory(path.filename().string())) iterator.disable_recursion_pending();
+        } else if (iterator->is_regular_file(error)) {
+            const auto extension = path.extension().string();
+            if (extension == ".keel" || extension == ".bmeta") {
+                auto relative = std::filesystem::relative(path, std_root, error).generic_string();
+                if (!error) {
+                    relative = "@stdlib/" + relative;
+                    files.push_back({std::move(relative), path});
+                }
+            }
+        }
+        iterator.increment(error);
+    }
+    std::ranges::sort(files, {}, &FrontendSourceFile::relative);
+    return files;
+}
+
+// Digests every frontend input that lives outside `project_root`: bundled
+// stdlib modules and the sources mounted by `dependency_overlay` for path
+// dependencies. Both are content-addressed so a change forces a full rebuild
+// instead of patching a stale base entry.
+std::string frontend_dependency_fingerprint(HostProject& project,
+                                            build::WorkspaceHashIndex& index,
+                                            std::string& error) {
+    std::vector<std::pair<std::string, std::string>> entries;
+    for (const auto& source : collect_stdlib_sources()) {
+        const auto digest = index.hash_file(source.absolute, error);
+        if (!digest) return {};
+        entries.emplace_back(source.relative, *digest);
+    }
+    for (const auto& [path, content] : project.overlay) {
+        std::error_code relative_error;
+        const auto relative = std::filesystem::relative(path, project.root, relative_error);
+        std::string label = relative_error
+            ? std::string(path)
+            : "@overlay/" + relative.generic_string();
+        entries.emplace_back(label, build::blake3_hex(content));
+    }
+    std::ranges::sort(entries, {}, &std::pair<std::string, std::string>::first);
+    std::string material = "keel.frontend.deps.v1\n";
+    for (const auto& [label, digest] : entries) {
+        material += label;
+        material.push_back('\0');
+        material += digest;
+        material.push_back('\0');
+    }
+    return build::blake3_hex(material);
+}
+
 std::string executable_fingerprint() {
     static const std::string digest = [] {
         const auto path = current_executable_path(nullptr);
@@ -1840,6 +1908,15 @@ bool begin_frontend_cache(int64_t handle, std::string_view options_key) {
         session->files.emplace_back(source.relative, *digest);
         session->absolute_files.push_back(source.absolute);
     }
+    // Stdlib and mounted dependency sources live outside the project root.
+    // Fold their digests into the options key so both the entry key and the
+    // local patch anchor change when any of them changes.
+    const auto dependency = frontend_dependency_fingerprint(*project, index, error);
+    if (dependency.empty()) {
+        frontend_session.reset();
+        return false;
+    }
+    session->options_key += "\ndeps=" + dependency;
     error.clear();
     (void)index.save(error);
     open_ms("hash-sources");
