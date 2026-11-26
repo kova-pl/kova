@@ -1181,6 +1181,9 @@ inline std::string blank_allow_annotations(std::string content) {
         "W_UNBOUNDED_ALLOC_BOUNDARY",
         "W_MISSING_PURE_CANDIDATE",
         "W_MISSING_NO_ALLOC_CANDIDATE",
+        "W_LARGE_VALUE_COPY",
+        "W_ALLOC_IN_NO_ALLOC",
+        "W_SUSPEND_IN_NO_SUSPEND",
         "W_ALLOW_MISSING_REASON",
         "W_STALE_BASELINE_ENTRY",
     };
@@ -1256,6 +1259,309 @@ inline bool source_uses_memory_manager(const SourceFileModel& model,
     return compact.find("with(mem:") != std::string::npos;
 }
 
+struct TypeLayout {
+    std::uint64_t size = 0;
+    std::uint64_t align = 1;
+};
+
+inline std::uint64_t align_up(std::uint64_t value, std::uint64_t alignment) {
+    if (alignment <= 1) return value;
+    const auto remainder = value % alignment;
+    return remainder == 0 ? value : value + (alignment - remainder);
+}
+
+inline const SourceSymbol* find_struct_symbol(const SourceFileModel& model,
+                                              std::string_view name) {
+    for (const auto& symbol : model.symbols) {
+        if (symbol.kind == "struct" && symbol.name == name) return &symbol;
+    }
+    return nullptr;
+}
+
+inline std::string token_span_text(const SourceFileModel& model,
+                                   std::size_t begin,
+                                   std::size_t end) {
+    if (begin >= end || begin >= model.tokens.size()) return {};
+    end = std::min(end, model.tokens.size());
+    const auto& first = model.tokens[begin];
+    const auto& last = model.tokens[end - 1];
+    const auto start = first.offset;
+    const auto finish = last.offset + last.text.size();
+    if (finish <= start || start >= model.content.size()) return {};
+    return model.content.substr(start, std::min(finish, model.content.size()) - start);
+}
+
+inline std::vector<std::pair<std::size_t, std::size_t>> split_token_segments(
+    const SourceFileModel& model, std::size_t begin, std::size_t end) {
+    std::vector<std::pair<std::size_t, std::size_t>> segments;
+    int parens = 0;
+    int brackets = 0;
+    std::size_t segment_start = begin;
+    end = std::min(end, model.tokens.size());
+    for (std::size_t i = begin; i < end; ++i) {
+        const auto& text = model.tokens[i].text;
+        if (text == "(") {
+            ++parens;
+        } else if (text == ")") {
+            parens = std::max(0, parens - 1);
+        } else if (text == "[") {
+            ++brackets;
+        } else if (text == "]") {
+            brackets = std::max(0, brackets - 1);
+        } else if (text == "," && parens == 0 && brackets == 0) {
+            if (segment_start < i) segments.emplace_back(segment_start, i);
+            segment_start = i + 1;
+        }
+    }
+    if (segment_start < end) segments.emplace_back(segment_start, end);
+    return segments;
+}
+
+inline std::optional<std::size_t> find_token(const SourceFileModel& model,
+                                             std::size_t begin,
+                                             std::size_t end,
+                                             std::string_view text) {
+    end = std::min(end, model.tokens.size());
+    for (std::size_t i = begin; i < end; ++i) {
+        if (model.tokens[i].text == text) return i;
+    }
+    return std::nullopt;
+}
+
+inline std::string base_type_name(std::string_view raw_type) {
+    std::string compact;
+    compact.reserve(raw_type.size());
+    for (const unsigned char ch : raw_type) {
+        if (!std::isspace(ch)) compact += static_cast<char>(ch);
+    }
+    if (compact.starts_with("dyn")) compact.erase(0, 3);
+    if (compact.starts_with("move")) compact.erase(0, 4);
+    if (compact.starts_with("mut")) compact.erase(0, 3);
+    std::size_t begin = 0;
+    while (begin < compact.size() &&
+           !std::isalpha(static_cast<unsigned char>(compact[begin])) &&
+           compact[begin] != '_') {
+        ++begin;
+    }
+    std::size_t end = begin;
+    while (end < compact.size() &&
+           (std::isalnum(static_cast<unsigned char>(compact[end])) ||
+            compact[end] == '_')) {
+        ++end;
+    }
+    return compact.substr(begin, end - begin);
+}
+
+inline std::optional<TypeLayout> estimate_struct_layout(
+    const SourceFileModel& model,
+    std::string_view name,
+    int depth = 0,
+    std::set<std::string>* visiting = nullptr);
+
+inline TypeLayout estimate_type_layout(const SourceFileModel& model,
+                                       std::string_view raw_type,
+                                       int depth = 0,
+                                       std::set<std::string>* visiting = nullptr) {
+    std::string compact;
+    compact.reserve(raw_type.size());
+    for (const unsigned char ch : raw_type) {
+        if (!std::isspace(ch)) compact += static_cast<char>(ch);
+    }
+    if (compact.empty()) return {8, 8};
+    if (compact == "void" || compact == "()") return {0, 1};
+    if (compact == "bool" || compact == "i8" || compact == "u8" || compact == "byte") {
+        return {1, 1};
+    }
+    if (compact == "i16" || compact == "u16" || compact == "f16") return {2, 2};
+    if (compact == "i32" || compact == "u32" || compact == "f32") return {4, 4};
+    if (compact == "i64" || compact == "u64" || compact == "f64" ||
+        compact == "isize" || compact == "usize" || compact == "int" ||
+        compact == "uint" || compact == "String" || compact == "str" ||
+        compact == "Bytes" || compact == "ref" || compact.starts_with("ref ") ||
+        compact.starts_with("&") || compact.starts_with("*")) {
+        return {8, 8};
+    }
+    if (compact == "i128" || compact == "u128") return {16, 16};
+    if (compact.starts_with("fn(") || compact.starts_with("fn ") || compact == "fn") {
+        return {16, 8};
+    }
+    if (compact.starts_with("[]") || compact.starts_with("[")) {
+        const auto close = compact.find(']');
+        if (close != std::string::npos && close > 1) {
+            const auto count_text = compact.substr(1, close - 1);
+            bool numeric = !count_text.empty();
+            for (const unsigned char ch : count_text) {
+                if (!std::isdigit(ch)) {
+                    numeric = false;
+                    break;
+                }
+            }
+            if (numeric) {
+                std::uint64_t count = 0;
+                for (const unsigned char ch : count_text) count = count * 10 + (ch - '0');
+                const auto element = estimate_type_layout(model, compact.substr(close + 1),
+                                                          depth, visiting);
+                return {count * element.size, element.align};
+            }
+        }
+        return {16, 8};
+    }
+    if (compact.starts_with("dyn")) return {16, 8};
+    const auto base = base_type_name(compact);
+    if (base.empty()) return {8, 8};
+    if (base == "String" || base == "Bytes" || base == "str") return {8, 8};
+    if (const auto* symbol = find_struct_symbol(model, base)) {
+        (void)symbol;
+        if (const auto layout = estimate_struct_layout(model, base, depth + 1, visiting)) {
+            return *layout;
+        }
+    }
+    for (const auto& symbol : model.symbols) {
+        if (symbol.name == base && symbol.kind == "enum") return {8, 8};
+    }
+    return {8, 8};
+}
+
+inline std::optional<TypeLayout> estimate_struct_layout(
+    const SourceFileModel& model,
+    std::string_view name,
+    int depth,
+    std::set<std::string>* visiting) {
+    if (depth > 16) return std::nullopt;
+    const auto* symbol = find_struct_symbol(model, name);
+    if (!symbol) return std::nullopt;
+
+    std::set<std::string> local_visiting;
+    auto& active = visiting ? *visiting : local_visiting;
+    const std::string key(name);
+    if (active.contains(key)) return std::nullopt;
+    active.insert(key);
+
+    const auto begin = std::min(symbol->body_first_token + 1, model.tokens.size());
+    const auto end = std::min(symbol->body_last_token, model.tokens.size());
+    std::uint64_t offset = 0;
+    std::uint64_t struct_align = 1;
+    for (const auto& [segment_begin, segment_end] :
+         split_token_segments(model, begin, end)) {
+        const auto colon = find_token(model, segment_begin, segment_end, ":");
+        if (!colon || *colon + 1 >= segment_end) continue;
+        const auto raw_type = token_span_text(model, *colon + 1, segment_end);
+        if (trim_copy(raw_type).empty()) continue;
+        const auto layout = estimate_type_layout(model, raw_type, depth, &active);
+        struct_align = std::max(struct_align, layout.align);
+        offset = align_up(offset, layout.align);
+        offset += layout.size;
+    }
+    active.erase(key);
+    return TypeLayout{align_up(offset, struct_align), struct_align};
+}
+
+inline std::uint64_t estimate_struct_bytes(const SourceFileModel& model,
+                                           std::string_view name) {
+    const auto layout = estimate_struct_layout(model, name);
+    return layout ? layout->size : 0;
+}
+
+struct SourceParameter {
+    std::string name;
+    std::string type;
+    int line = 0;
+    bool is_mut = false;
+    bool is_move = false;
+    bool is_ref = false;
+    bool is_self = false;
+};
+
+inline std::vector<SourceParameter> source_parameters(const SourceFileModel& model,
+                                                      const SourceSymbol& symbol) {
+    std::vector<SourceParameter> parameters;
+    if (symbol.kind != "fn") return parameters;
+    const auto body_begin = std::min(symbol.body_first_token, model.tokens.size());
+    std::size_t open = model.tokens.size();
+    for (std::size_t i = symbol.first_token; i < body_begin; ++i) {
+        if (model.tokens[i].text == "(") {
+            open = i;
+            break;
+        }
+    }
+    if (open >= model.tokens.size()) return parameters;
+    std::size_t close = open + 1;
+    int depth = 1;
+    for (; close < body_begin; ++close) {
+        if (model.tokens[close].text == "(") {
+            ++depth;
+        } else if (model.tokens[close].text == ")") {
+            --depth;
+            if (depth == 0) break;
+        }
+    }
+    if (close >= body_begin) close = body_begin;
+
+    for (const auto& [segment_begin, segment_end] :
+         split_token_segments(model, open + 1, close)) {
+        SourceParameter parameter;
+        parameter.line = model.tokens[segment_begin].line;
+        for (std::size_t i = segment_begin; i < segment_end; ++i) {
+            const auto& text = model.tokens[i].text;
+            if (text == "mut") parameter.is_mut = true;
+            else if (text == "move") parameter.is_move = true;
+            else if (text == "ref" || text == "&" || text == "*") parameter.is_ref = true;
+            else if (text == "self") parameter.is_self = true;
+        }
+        if (parameter.is_self) continue;
+        const auto colon = find_token(model, segment_begin, segment_end, ":");
+        if (colon) {
+            for (std::size_t i = segment_begin; i < *colon; ++i) {
+                if (model.tokens[i].kind == SourceToken::Kind::Identifier &&
+                    model.tokens[i].text != "pub" && model.tokens[i].text != "mut" &&
+                    model.tokens[i].text != "move") {
+                    parameter.name = model.tokens[i].text;
+                    break;
+                }
+            }
+            parameter.type = token_span_text(model, *colon + 1, segment_end);
+        }
+        if (!parameter.type.empty()) parameters.push_back(std::move(parameter));
+    }
+    return parameters;
+}
+
+inline std::string source_return_type(const SourceFileModel& model,
+                                      const SourceSymbol& symbol) {
+    if (symbol.kind != "fn") return {};
+    const auto end = std::min(symbol.body_first_token, model.tokens.size());
+    const auto start = std::min(symbol.first_token, model.tokens.size());
+    if (start >= end) return {};
+    const auto header = token_span_text(model, start, end);
+    const auto arrow = header.find("->");
+    if (arrow == std::string::npos) return {};
+    auto result = header.substr(arrow + 2);
+    const auto brace = result.find('{');
+    if (brace != std::string::npos) result.resize(brace);
+    return trim_copy(result);
+}
+
+inline bool is_large_value_type(const SourceFileModel& model, std::string_view raw_type,
+                                std::uint64_t* size_out = nullptr) {
+    std::string compact;
+    compact.reserve(raw_type.size());
+    for (const unsigned char ch : raw_type) {
+        if (!std::isspace(ch)) compact += static_cast<char>(ch);
+    }
+    if (compact.starts_with("[") || compact.starts_with("fn") ||
+        compact.starts_with("dyn") || compact.starts_with("ref") ||
+        compact.starts_with("&") || compact.starts_with("*")) {
+        return false;
+    }
+    const auto base = base_type_name(raw_type);
+    if (base.empty()) return false;
+    const auto* symbol = find_struct_symbol(model, base);
+    if (!symbol) return false;
+    const auto size = estimate_struct_bytes(model, base);
+    if (size_out) *size_out = size;
+    return size >= 64;
+}
+
 inline Stage1Lint make_source_lint(const SourceFileModel& model,
                                    std::string rule,
                                    std::string code,
@@ -1310,6 +1616,25 @@ inline ProgressiveRuleMeta progressive_rule_meta(std::string_view rule) {
                 "deterministic zero-allocation hot path and prevent regressions.",
                 "@no_alloc"};
     }
+    if (rule == "W_LARGE_VALUE_COPY") {
+        return {"tail_latency",
+                "Large structs copied by value inflate stack traffic and cache pressure. "
+                "Take a reference or `move` the value, or acknowledge the cold path with "
+                "`@allow(W_LARGE_VALUE_COPY, reason: \"...\")`.",
+                "ref"};
+    }
+    if (rule == "W_ALLOC_IN_NO_ALLOC") {
+        return {"tail_latency",
+                "An `@no_alloc` function must stay on the deterministic zero-allocation path. "
+                "Remove the allocation or move it outside the annotated function.",
+                "@no_alloc"};
+    }
+    if (rule == "W_SUSPEND_IN_NO_SUSPEND") {
+        return {"tail_latency",
+                "An `@no_suspend` function or a lock-holding critical section must not block. "
+                "Move the suspendable call outside the critical section or drop the guard first.",
+                "@no_suspend"};
+    }
     if (rule == "W_ALLOW_MISSING_REASON") {
         return {"correctness",
                 "Every `@allow` must carry an auditable reason; add "
@@ -1347,6 +1672,32 @@ inline bool body_has_token(const SourceFileModel& model,
         if (model.tokens[i].text == token_text) return true;
     }
     return false;
+}
+
+inline std::optional<std::string> collection_allocation_at(
+    const SourceFileModel& model, std::size_t index, std::size_t end) {
+    if (index >= end || model.tokens[index].kind != SourceToken::Kind::Identifier) {
+        return std::nullopt;
+    }
+    const auto& name = model.tokens[index].text;
+    if (name != "Vec" && name != "HashMap" && name != "HashSet") return std::nullopt;
+    std::size_t cursor = index + 1;
+    if (cursor < end && model.tokens[cursor].text == "[") {
+        int depth = 0;
+        for (; cursor < end; ++cursor) {
+            if (model.tokens[cursor].text == "[") ++depth;
+            else if (model.tokens[cursor].text == "]" && --depth == 0) {
+                ++cursor;
+                break;
+            }
+        }
+    }
+    if (cursor + 1 >= end || model.tokens[cursor].text != ".") return std::nullopt;
+    const auto& method = model.tokens[cursor + 1].text;
+    if (method != "new" && method != "create" && method != "with_capacity") {
+        return std::nullopt;
+    }
+    return name + "." + method;
 }
 
 inline bool body_has_io_call(const SourceFileModel& model,
@@ -1480,6 +1831,91 @@ inline std::vector<Stage1Lint> progressive_lints_for(const SourceFileModel& mode
                 "allocation inside a loop can destabilize tail latency; hoist the "
                 "buffer/arena outside the loop or bind `with (mem: arena)`",
                 *allocation, 1));
+        }
+
+        for (const auto& parameter : source_parameters(model, symbol)) {
+            if (parameter.is_mut || parameter.is_move || parameter.is_ref) continue;
+            std::uint64_t size = 0;
+            if (!is_large_value_type(model, parameter.type, &size)) continue;
+            const auto type = base_type_name(parameter.type);
+            lints.push_back(make_source_lint(
+                model, "W_LARGE_VALUE_COPY", "W1207",
+                "parameter `" + parameter.name + ": " + type + "` copies " +
+                    std::to_string(size) +
+                    " bytes by value; take `ref " + type + "`, `mut " + type +
+                    "`, or `move " + type + "`",
+                parameter.line, 1));
+        }
+
+        if (!source_loops(model, symbol).empty()) {
+            std::uint64_t size = 0;
+            const auto return_type = source_return_type(model, symbol);
+            if (is_large_value_type(model, return_type, &size)) {
+                const auto type = base_type_name(return_type);
+                lints.push_back(make_source_lint(
+                    model, "W_LARGE_VALUE_COPY", "W1207",
+                    "function returns `" + type + "` (" + std::to_string(size) +
+                        " bytes) from a loop and may copy it repeatedly; return `ref " +
+                        type + "` or move the value once",
+                    symbol.start_line, 1));
+            }
+        }
+
+        if (model.symbol_has_annotation(symbol, "no_alloc")) {
+            const auto begin = std::min(symbol.body_first_token + 1, model.tokens.size());
+            const auto end = std::min(symbol.body_last_token, model.tokens.size());
+            for (std::size_t i = begin; i < end; ++i) {
+                const auto& token = model.tokens[i];
+                std::string kind;
+                if (token.text == "new") {
+                    if (i > begin && model.tokens[i - 1].text == ".") continue;
+                    kind = "new";
+                } else if (token.text == "++") {
+                    kind = "string concat (++)";
+                } else if (const auto allocation =
+                               collection_allocation_at(model, i, end)) {
+                    kind = *allocation;
+                }
+                if (kind.empty()) continue;
+                lints.push_back(make_source_lint(
+                    model, "W_ALLOC_IN_NO_ALLOC", "W1208",
+                    "`@no_alloc` function allocates with `" + kind +
+                        "`; this can spike tail latency and break the deterministic path",
+                    token.line, 1));
+            }
+        }
+
+        const bool annotated_no_suspend = model.symbol_has_annotation(symbol, "no_suspend");
+        const auto body_text = compact_text(model.sanitized_body(symbol));
+        const bool holds_lock_guard = body_text.find("Mutex") != std::string::npos ||
+            body_text.find("RwLock") != std::string::npos ||
+            body_text.find(".lock(") != std::string::npos;
+        if (annotated_no_suspend || holds_lock_guard) {
+            static const std::set<std::string> suspendable{
+                "recv", "send", "sleep", "select", "accept", "connect",
+                "query", "exec",
+            };
+            const auto begin = std::min(symbol.body_first_token + 1, model.tokens.size());
+            const auto end = std::min(symbol.body_last_token, model.tokens.size());
+            for (std::size_t i = begin; i < end; ++i) {
+                const auto& token = model.tokens[i];
+                if (token.kind != SourceToken::Kind::Identifier ||
+                    !suspendable.contains(token.text)) {
+                    continue;
+                }
+                const bool call = i + 1 < end && model.tokens[i + 1].text == "(";
+                const bool method_call = i >= 2 && model.tokens[i - 1].text == "." &&
+                    i + 1 < end && model.tokens[i + 1].text == "(";
+                if (!call && !method_call) continue;
+                const auto location = annotated_no_suspend
+                    ? "`@no_suspend` function"
+                    : "critical section holding a `Mutex`/`RwLock` guard";
+                lints.push_back(make_source_lint(
+                    model, "W_SUSPEND_IN_NO_SUSPEND", "W1209",
+                    std::string(location) + " calls suspendable `" + token.text +
+                        "`; blocking here can stall the tail of the run queue",
+                    token.line, 1));
+            }
         }
 
         if (!ai_hints) continue;
@@ -1691,6 +2127,9 @@ inline LintFindingInfo make_finding_info(const SourceFileModel& model,
     const auto meta = progressive_rule_meta(lint.rule);
     info.category = category_for_rule(lint.rule);
     info.ai_hint = meta.ai_hint;
+    if (lint.rule == "W_LARGE_VALUE_COPY") {
+        info.ai_hint += " Estimated copy size: " + lint.message;
+    }
     info.suggested_annotation = meta.suggested_annotation;
     if (const auto* allow = find_valid_allow(model, lint.rule, lint.code, lint.line)) {
         info.ack_status = "acked_inline";
