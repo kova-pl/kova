@@ -398,3 +398,26 @@ keel_apply_rpath(keelc_tooling_ffi_tests)
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tooling-ffi-tests")
 add_test(NAME keelc_tooling_ffi_tests COMMAND keelc_tooling_ffi_tests "${_keel_public_exe}"
          WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tooling-ffi-tests")
+
+add_executable(keelc_doc_tool_tests tests/test_doc_tool.cpp)
+target_link_libraries(keelc_doc_tool_tests PRIVATE keel_driver)
+target_include_directories(keelc_doc_tool_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/driver")
+target_compile_definitions(keelc_doc_tool_tests PRIVATE
+    KEELC_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+)
+add_dependencies(keelc_doc_tool_tests keelc)
+keel_enable_warnings(keelc_doc_tool_tests)
+keel_apply_rpath(keelc_doc_tool_tests)
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/doc-tool-tests")
+add_test(NAME keelc_doc_tool_tests
+         COMMAND keelc_doc_tool_tests "${_keel_public_exe}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/doc-tool-tests")
+
+add_executable(keelc_lint_check_tests tests/test_lint_check.cpp)
+target_link_libraries(keelc_lint_check_tests PRIVATE keel_driver)
+add_dependencies(keelc_lint_check_tests keelc)
+keel_enable_warnings(keelc_lint_check_tests)
+keel_apply_rpath(keelc_lint_check_tests)
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/lint-check-tests")
+add_test(NAME keelc_lint_check_tests COMMAND keelc_lint_check_tests "${_keel_public_exe}"
+         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/lint-check-tests")
