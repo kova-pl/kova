@@ -169,8 +169,9 @@ std::unique_ptr<llvm::TargetMachine> create_native_target_machine(llvm::Optimiza
     const auto opt_level = level == llvm::OptimizationLevel::O3 ? llvm::CodeGenOptLevel::Aggressive
                            : level == llvm::OptimizationLevel::O2 ? llvm::CodeGenOptLevel::Default
                                                                   : llvm::CodeGenOptLevel::None;
+    const std::string cpu = triple.isAArch64() && triple.isOSDarwin() ? "apple-m1" : "generic";
     std::unique_ptr<llvm::TargetMachine> tm(
-        target->createTargetMachine(triple, "generic", "", llvm::TargetOptions{}, llvm::Reloc::PIC_,
+        target->createTargetMachine(triple, cpu, "", llvm::TargetOptions{}, llvm::Reloc::PIC_,
                                     std::nullopt, opt_level));
     if (!tm) error_out = "LLVM failed to create TargetMachine";
     return tm;
@@ -183,8 +184,8 @@ std::string find_first_existing(std::initializer_list<std::string> candidates) {
     return {};
 }
 
-template<class Type, class Declare>
-void declare_select_abi(Type i64, Type void_type, Declare declare) {
+template<class Type, class Ptr, class Declare>
+void declare_select_abi(Type i64, Type void_type, Ptr ptr, Declare declare) {
     declare("keel_abi_select_create", i64, {i64});
     declare("keel_abi_select_set_recv", void_type, {i64, i64, i64});
     declare("keel_abi_select_set_send", void_type, {i64, i64, i64, i64});
@@ -194,14 +195,16 @@ void declare_select_abi(Type i64, Type void_type, Declare declare) {
     declare("keel_abi_select_status", i64, {i64});
     declare("keel_abi_select_value", i64, {i64});
     declare("keel_abi_select_destroy", void_type, {i64});
+    declare("keel_abi_select_wait_inline_ex", i64, {ptr, i64, ptr, ptr});
 }
 
 class LlvmLowerer {
 public:
     LlvmLowerer(const ir::IrModule& mod, llvm::LLVMContext& ctx, const llvm::TargetMachine& tm, bool release_opt,
-                bool verify_llvm, int shard_index = -1, int shard_count = 1)
+                bool verify_llvm, bool internalize, int shard_index = -1, int shard_count = 1)
         : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx), release_opt_(release_opt),
-          verify_llvm_(verify_llvm), shard_index_(shard_index), shard_count_(shard_count) {
+          internalize_(internalize), verify_llvm_(verify_llvm), shard_index_(shard_index),
+          shard_count_(shard_count) {
         if (release_opt) devirt_ = ir::analyze_context_devirt(mod_);
         llvm_mod_ = std::make_unique<llvm::Module>(
             mod.package_name.empty() ? "keel_module" : mod.package_name, ctx_);
@@ -253,6 +256,7 @@ private:
     llvm::LLVMContext& ctx_;
     llvm::IRBuilder<> builder_;
     bool release_opt_;
+    bool internalize_;
     bool verify_llvm_;
     int shard_index_;
     int shard_count_;
@@ -584,7 +588,7 @@ private:
         decl("keel_mem_pop", void_ty(), {});
         decl("keel_ctx_push", void_ty(), {i64_ty(), ptr_ty()});
         decl("keel_ctx_pop", void_ty(), {i64_ty()});
-        declare_select_abi<llvm::Type*>(i64_ty(), void_ty(), decl);
+        declare_select_abi<llvm::Type*, llvm::Type*>(i64_ty(), void_ty(), ptr_ty(), decl);
         decl("keel_ctx_get", ptr_ty(), {i64_ty()});
     }
 
@@ -602,16 +606,22 @@ private:
         uint64_t type_id = 1;
         for (auto tid : mod_.struct_types) {
             llvm::Type* st = llvm_type(tid);
-            const auto& sem = std::get<sema::StructTypeSem>(tp_.get(tid).kind);
+            const auto* sem = std::get_if<sema::StructTypeSem>(&tp_.get(tid).kind);
+            if (!sem) {
+                // Native fixed arrays carry no struct metadata, but keep the
+                // numeric type-id sequence stable for the remaining structs.
+                ++type_id;
+                continue;
+            }
             uint64_t sz = st->isSized() ? dl.getTypeAllocSize(st).getFixedValue() : 8;
-            uint64_t al = std::max<uint64_t>(sem.alignment, st->isSized() ? dl.getABITypeAlign(st).value() : 8);
+            uint64_t al = std::max<uint64_t>(sem->alignment, st->isSized() ? dl.getABITypeAlign(st).value() : 8);
             auto* init = llvm::ConstantStruct::get(
                 meta_ty, {llvm::ConstantInt::get(i64_ty(), sz),
                           llvm::ConstantInt::get(i64_ty(), al),
                           llvm::ConstantInt::get(i64_ty(), type_id++),
                           llvm::ConstantPointerNull::get(ptr_ty())});
             new llvm::GlobalVariable(*llvm_mod_, meta_ty, true, llvm::GlobalValue::InternalLinkage,
-                                     init, "keel_type_meta_" + sem.name);
+                                     init, "keel_type_meta_" + sem->name);
         }
     }
 
@@ -677,7 +687,15 @@ private:
                 fn_map_.contains(fn.name)) continue;
             auto* ft = llvm::FunctionType::get(llvm_type(fn.ret_type), params, false);
             std::string sym_name = fn.is_extern && !fn.from_metadata ? fn.name : "keel_fn_" + fn.name;
-            auto* lfn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage,
+            // Single-module builds can keep every non-exported Keel function
+            // internal, enabling LLD dead stripping and stronger local
+            // optimization. Sharded Debug builds still need cross-CGU symbols,
+            // and the runtime dispatch entry is referenced from C.
+            const bool internal = internalize_ && shard_count_ <= 1 && !fn.is_extern && fn.name != "main" &&
+                fn.name != "keel_vthread_entry" && fn.export_symbol.empty();
+            auto* lfn = llvm::Function::Create(ft,
+                                               internal ? llvm::GlobalValue::InternalLinkage
+                                                        : llvm::GlobalValue::ExternalLinkage,
                                                sym_name, llvm_mod_.get());
             if (fn.is_extern) {
                 lfn->addFnAttr(llvm::Attribute::NoUnwind);
@@ -1189,12 +1207,13 @@ private:
                     llvm::Value* rhs = emit_expr(*s.value);
                     if (!ptr || !rhs) return;
                     llvm::Type* ty = llvm_type(s.target->type);
+                    const auto alignment = place_alignment(*s.target, ty);
                     if (s.op == TokenKind::Eq) {
-                        builder_.CreateAlignedStore(coerce_value(rhs, s.value->type, s.target->type), ptr, llvm::Align(1));
+                        builder_.CreateAlignedStore(coerce_value(rhs, s.value->type, s.target->type), ptr, alignment);
                     } else {
-                        llvm::Value* cur = builder_.CreateAlignedLoad(ty, ptr, llvm::Align(1));
+                        llvm::Value* cur = builder_.CreateAlignedLoad(ty, ptr, alignment);
                         llvm::Value* res = emit_binary_op(s.op, cur, rhs, s.target->type);
-                        builder_.CreateAlignedStore(res, ptr, llvm::Align(1));
+                        builder_.CreateAlignedStore(res, ptr, alignment);
                     }
                 } else if constexpr (std::is_same_v<T, ir::IrYield>) {
                     emit_yield(s);
@@ -1853,6 +1872,178 @@ private:
         return dest;
     }
 
+    llvm::Align natural_alignment(llvm::Type* type) const {
+        return llvm_mod_->getDataLayout().getABITypeAlign(type);
+    }
+
+    bool packed_place(const ir::IrExpr& place) const {
+        if (const auto* field = std::get_if<ir::IrField>(&place.kind)) {
+            auto base = field->base->type;
+            if (tp_.is_heap_ref(base)) base = std::get<sema::HeapRefSem>(tp_.get(base).kind).inner;
+            if (const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(base).kind); structure && structure->packed)
+                return true;
+            return packed_place(*field->base);
+        }
+        if (const auto* index = std::get_if<ir::IrSliceByte>(&place.kind)) {
+            if (const auto* array = tp_.fixed_array(index->base->type)) {
+                const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(array->element).kind);
+                return structure && structure->packed;
+            }
+            if (const auto* slice = tp_.slice(index->base->type)) {
+                const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(slice->element).kind);
+                return structure && structure->packed;
+            }
+        }
+        return false;
+    }
+
+    llvm::Align place_alignment(const ir::IrExpr& place, llvm::Type* type) const {
+        return packed_place(place) ? llvm::Align(1) : natural_alignment(type);
+    }
+
+    llvm::Value* emit_array_base_pointer(const ir::IrExpr& base, bool writable) {
+        auto* type = llvm_type(base.type);
+        auto* address = emit_lvalue_ptr(base);
+        if (!address) {
+            auto* value = emit_expr(base);
+            if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+            if (!writable) address = constant_array(value);
+            if (!address) {
+                address = create_entry_alloca(type, "array.index");
+                builder_.CreateStore(value, address);
+            }
+        }
+        return address;
+    }
+
+    llvm::Value* checked_array_element(llvm::Type* array_type, llvm::Value* base, llvm::Value* index,
+                                       uint64_t length, const char* message) {
+        emit_trap_branch(builder_.CreateICmpUGE(index, builder_.getInt64(length)), message);
+        return builder_.CreateInBoundsGEP(array_type, base,
+            {builder_.getInt64(0), index}, "array.element");
+    }
+
+    llvm::Value* emit_array_lit(const ir::IrCall& call, sema::SemTypeId type) {
+        const auto* array = tp_.fixed_array(type);
+        if (!array || call.args.size() != array->length) return nullptr;
+        auto* array_type = llvm_type(type);
+        auto* element_type = llvm_type(array->element);
+        if (call.args.empty()) return llvm::Constant::getNullValue(array_type);
+        std::vector<llvm::Value*> values;
+        values.reserve(call.args.size());
+        bool constant = true;
+        for (const auto& argument : call.args) {
+            auto* value = emit_expr(*argument);
+            if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+            value = coerce_value(value, argument->type, array->element);
+            constant = constant && llvm::isa<llvm::Constant>(value);
+            values.push_back(value);
+        }
+        if (constant) {
+            std::vector<llvm::Constant*> elements;
+            elements.reserve(values.size());
+            for (auto* value : values) elements.push_back(llvm::cast<llvm::Constant>(value));
+            return llvm::ConstantArray::get(llvm::cast<llvm::ArrayType>(array_type), elements);
+        }
+        auto* slot = create_entry_alloca(array_type, "array.lit");
+        const auto alignment = natural_alignment(element_type);
+        for (size_t i = 0; i < values.size(); ++i) {
+            builder_.CreateAlignedStore(values[i],
+                builder_.CreateInBoundsGEP(array_type, slot, {builder_.getInt64(0), builder_.getInt64(i)}),
+                alignment);
+        }
+        return builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
+    }
+
+    llvm::Value* emit_array_repeat(const ir::IrCall& call, sema::SemTypeId type) {
+        const auto* array = tp_.fixed_array(type);
+        if (!array || call.args.size() != 1) return nullptr;
+        auto* array_type = llvm_type(type);
+        auto* element_type = llvm_type(array->element);
+        auto* value = emit_expr(*call.args.front());
+        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        value = coerce_value(value, call.args.front()->type, array->element);
+        if (array->length == 0) return llvm::Constant::getNullValue(array_type);
+        if (auto* constant = llvm::dyn_cast<llvm::Constant>(value)) {
+            if (constant->isNullValue()) {
+                auto* slot = create_entry_alloca(array_type, "array.repeat");
+                builder_.CreateMemSet(slot, builder_.getInt8(0),
+                    llvm_mod_->getDataLayout().getTypeAllocSize(array_type).getFixedValue(),
+                    natural_alignment(array_type));
+                return builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
+            }
+            std::vector<llvm::Constant*> elements(array->length, constant);
+            return llvm::ConstantArray::get(llvm::cast<llvm::ArrayType>(array_type), elements);
+        }
+        auto* slot = create_entry_alloca(array_type, "array.repeat");
+        auto* entry = builder_.GetInsertBlock();
+        auto* loop = llvm::BasicBlock::Create(ctx_, "array.repeat.loop", cur_llvm_fn_);
+        auto* done = llvm::BasicBlock::Create(ctx_, "array.repeat.done", cur_llvm_fn_);
+        builder_.CreateBr(loop);
+        builder_.SetInsertPoint(loop);
+        auto* index = builder_.CreatePHI(i64_ty(), 2, "array.repeat.index");
+        index->addIncoming(builder_.getInt64(0), entry);
+        auto* address = builder_.CreateInBoundsGEP(array_type, slot,
+            {builder_.getInt64(0), index});
+        builder_.CreateAlignedStore(value, address, natural_alignment(element_type));
+        auto* next = builder_.CreateAdd(index, builder_.getInt64(1));
+        index->addIncoming(next, loop);
+        builder_.CreateCondBr(builder_.CreateICmpULT(next, builder_.getInt64(array->length)), loop, done);
+        builder_.SetInsertPoint(done);
+        return builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
+    }
+
+    llvm::Value* emit_array_get(const ir::IrCall& call, sema::SemTypeId result) {
+        if (call.args.size() != 2) return nullptr;
+        const auto* array = tp_.fixed_array(call.args[0]->type);
+        if (!array) return nullptr;
+        auto* address = emit_array_base_pointer(*call.args[0], /*writable=*/false);
+        if (!address) return nullptr;
+        auto* index = emit_expr(*call.args[1]);
+        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        auto* element = checked_array_element(llvm_type(call.args[0]->type), address, index,
+            array->length, "fixed array index is out of bounds");
+        return builder_.CreateAlignedLoad(llvm_type(result), element,
+            natural_alignment(llvm_type(array->element)));
+    }
+
+    llvm::Value* emit_array_with(const ir::IrCall& call, sema::SemTypeId type) {
+        const auto* array = tp_.fixed_array(type);
+        if (!array || call.args.size() != 3) return nullptr;
+        auto* array_type = llvm_type(type);
+        auto* slot = create_entry_alloca(array_type, "array.with");
+        auto* base = emit_expr(*call.args[0]);
+        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        builder_.CreateStore(base, slot);
+        auto* index = emit_expr(*call.args[1]);
+        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        auto* address = checked_array_element(array_type, slot, index, array->length,
+            "fixed array index is out of bounds");
+        auto* value = emit_expr(*call.args[2]);
+        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        builder_.CreateAlignedStore(
+            coerce_value(value, call.args[2]->type, array->element), address,
+            natural_alignment(llvm_type(array->element)));
+        return builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
+    }
+
+    void emit_array_set(const ir::IrCall& call) {
+        if (call.args.size() != 3) return;
+        const auto* array = tp_.fixed_array(call.args[0]->type);
+        if (!array) return;
+        auto* base = emit_array_base_pointer(*call.args[0], /*writable=*/true);
+        if (!base) return;
+        auto* index = emit_expr(*call.args[1]);
+        if (builder_.GetInsertBlock()->hasTerminator()) return;
+        auto* address = checked_array_element(llvm_type(call.args[0]->type), base, index,
+            array->length, "fixed array index is out of bounds");
+        auto* value = emit_expr(*call.args[2]);
+        if (builder_.GetInsertBlock()->hasTerminator()) return;
+        builder_.CreateAlignedStore(
+            coerce_value(value, call.args[2]->type, array->element), address,
+            natural_alignment(llvm_type(array->element)));
+    }
+
     llvm::Value* emit_heap_box(const ir::IrHeapBox& box, sema::SemTypeId type) {
         using Operation = ir::IrHeapBox::Operation;
         auto* value = emit_expr(*box.operand);
@@ -1900,7 +2091,8 @@ private:
         }
         for (unsigned i = 0; i < layout->getNumElements(); ++i) {
             auto* field = build.CreateStructGEP(layout, environment, i);
-            args.push_back(build.CreateAlignedLoad(layout->getElementType(i), field, llvm::Align(1)));
+            args.push_back(build.CreateAlignedLoad(layout->getElementType(i), field,
+                natural_alignment(layout->getElementType(i))));
         }
         build.CreateCall(body, args);
         build.CreateCall(heap_deallocator(), {environment});
@@ -1944,7 +2136,8 @@ private:
         builder_.CreateCondBr(builder_.CreateIsNull(env), done, ready);
         builder_.SetInsertPoint(ready);
         for (unsigned i = 0; i < values.size(); ++i)
-            builder_.CreateAlignedStore(values[i], builder_.CreateStructGEP(layout, env, i), llvm::Align(1));
+            builder_.CreateAlignedStore(values[i], builder_.CreateStructGEP(layout, env, i),
+                natural_alignment(values[i]->getType()));
         auto* status = call(trampoline, env);
         auto* admitted = builder_.GetInsertBlock();
         builder_.CreateCondBr(builder_.CreateICmpEQ(status, builder_.getInt64(0)), done, failed);
@@ -2031,7 +2224,8 @@ private:
         return builder_.CreateMul(builder_.CreateTrunc(delay, i64_ty()), builder_.getInt64(ns_per_ms));
     }
 
-    void emit_select_recv(llvm::Value* selection, llvm::Value* status, const std::string& name, sema::SemTypeId type) {
+    void emit_select_recv_impl(llvm::Value* selection, llvm::Value* received, llvm::Value* status,
+                               const std::string& name, sema::SemTypeId type) {
         const auto& result = std::get<sema::ResultTypeSem>(tp_.get(type).kind);
         const auto error_type = result.err;
         auto* result_layout = llvm_type(type);
@@ -2048,7 +2242,7 @@ private:
         builder_.CreateCondBr(ok, success, failure);
 
         builder_.SetInsertPoint(success);
-        auto* value = builder_.CreateCall(fn_map_.at("keel_abi_select_value"), {selection});
+        auto* value = received ? received : builder_.CreateCall(fn_map_.at("keel_abi_select_value"), {selection});
         builder_.CreateStore(unpack_channel_slot(value, llvm_type(result.ok)),
                              builder_.CreateStructGEP(result_layout, slot, 1));
         builder_.CreateBr(done);
@@ -2069,7 +2263,119 @@ private:
         builder_.SetInsertPoint(done);
     }
 
+    void emit_select_recv(llvm::Value* selection, llvm::Value* status, const std::string& name, sema::SemTypeId type) {
+        emit_select_recv_impl(selection, nullptr, status, name, type);
+    }
+
+    llvm::Value* emit_select_inline(const ir::IrSelect& select, sema::SemTypeId type) {
+        using Kind = ir::IrSelectArm::Kind;
+        const auto call = [&](const char* name, llvm::ArrayRef<llvm::Value*> args) {
+            return builder_.CreateCall(fn_map_.at(name), args);
+        };
+
+        // Evaluate every operand before allocating scratch storage. An operand
+        // can exit the enclosing function through try or return.
+        std::vector<std::vector<llvm::Value*>> operands;
+        for (const auto& arm : select.arms) {
+            auto& values = operands.emplace_back();
+            if (arm.operand) {
+                auto* value = emit_expr(*arm.operand);
+                if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                values.push_back(arm.kind == Kind::Tick ? select_delay_ns(value, arm.operand->type) : value);
+            }
+            if (arm.payload) {
+                auto* payload = emit_expr(*arm.payload);
+                if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                values.push_back(payload);
+            }
+        }
+
+        auto* arm_layout = llvm::StructType::get(ctx_, {i64_ty(), i64_ty(), i64_ty()});
+        auto* arms = create_entry_alloca(llvm::ArrayType::get(arm_layout, select.arms.size()), "select.arms");
+        auto* value_slot = create_entry_alloca(i64_ty(), "select.value");
+        auto* status_slot = create_entry_alloca(i64_ty(), "select.status");
+        builder_.CreateStore(builder_.getInt64(0), value_slot);
+        builder_.CreateStore(builder_.getInt64(6), status_slot);  // KEEL_SYNC_WAIT_INIT_FAILED
+
+        std::vector<std::pair<size_t, llvm::Value*>> boxed_sends;
+        for (size_t i = 0; i < select.arms.size(); ++i) {
+            const auto& arm = select.arms[i];
+            int64_t kind = 3;  // KEEL_SELECT_CANCEL
+            llvm::Value* arg0 = builder_.getInt64(0);
+            llvm::Value* arg1 = builder_.getInt64(0);
+            switch (arm.kind) {
+                case Kind::Recv:
+                    kind = 0;  // KEEL_SELECT_RECV
+                    arg0 = operands[i][0];
+                    break;
+                case Kind::Send: {
+                    kind = 1;  // KEEL_SELECT_SEND
+                    arg0 = operands[i][0];
+                    auto* payload = coerce_value(operands[i][1], arm.payload->type, arm.element);
+                    arg1 = pack_channel_slot(payload);
+                    if (channel_boxed(payload->getType())) boxed_sends.emplace_back(i, arg1);
+                    break;
+                }
+                case Kind::Tick:
+                    kind = 4;  // KEEL_SELECT_DEADLINE
+                    arg0 = operands[i][0];
+                    break;
+                case Kind::Canceled:
+                    break;
+            }
+            auto* arm_ptr = builder_.CreateInBoundsGEP(
+                llvm::ArrayType::get(arm_layout, select.arms.size()), arms,
+                {builder_.getInt64(0), builder_.getInt64(i)});
+            builder_.CreateStore(builder_.getInt64(kind), builder_.CreateStructGEP(arm_layout, arm_ptr, 0));
+            builder_.CreateStore(arg0, builder_.CreateStructGEP(arm_layout, arm_ptr, 1));
+            builder_.CreateStore(arg1, builder_.CreateStructGEP(arm_layout, arm_ptr, 2));
+        }
+
+        auto* winner = call("keel_abi_select_wait_inline_ex",
+            {arms, builder_.getInt64(select.arms.size()), value_slot, status_slot});
+        auto* status = builder_.CreateLoad(i64_ty(), status_slot);
+        auto* value = builder_.CreateLoad(i64_ty(), value_slot);
+        auto* success = builder_.CreateICmpEQ(status, builder_.getInt64(1));
+        for (const auto& [index, payload] : boxed_sends) {
+            auto* sent = builder_.CreateAnd(success, builder_.CreateICmpEQ(winner, builder_.getInt64(index)));
+            discard_channel_box(builder_.CreateSelect(sent, builder_.getInt64(0), payload));
+        }
+
+        auto* layout = llvm_type(type);
+        auto* slot = layout->isVoidTy() ? nullptr : create_entry_alloca(layout, "select.result");
+        auto* failure = llvm::BasicBlock::Create(ctx_, "select.failed", cur_llvm_fn_);
+        auto* done = llvm::BasicBlock::Create(ctx_, "select.done", cur_llvm_fn_);
+        auto* dispatch = builder_.CreateSwitch(winner, failure, select.arms.size());
+        builder_.SetInsertPoint(failure);
+        call("keel_trap", {builder_.CreateGlobalString("select completed without a matching arm")});
+        builder_.CreateUnreachable();
+        for (size_t i = 0; i < select.arms.size(); ++i) {
+            const auto& arm = select.arms[i];
+            auto* entry = llvm::BasicBlock::Create(ctx_, "select.arm", cur_llvm_fn_);
+            dispatch->addCase(builder_.getInt64(i), entry);
+            builder_.SetInsertPoint(entry);
+            push_scope();
+            if (arm.kind == Kind::Recv) {
+                if (!arm.binder.empty() && arm.binder != "_") {
+                    emit_select_recv_impl(nullptr, value, status, arm.binder, arm.recv_type);
+                } else if (channel_boxed(llvm_type(arm.element))) {
+                    discard_channel_box(builder_.CreateSelect(success, value, builder_.getInt64(0)));
+                }
+            }
+            auto* arm_value = emit_expr(*arm.body);
+            if (!builder_.GetInsertBlock()->hasTerminator()) {
+                if (slot && arm_value)
+                    builder_.CreateStore(coerce_value(arm_value, arm.body->type, type), slot);
+                builder_.CreateBr(done);
+            }
+            pop_scope();
+        }
+        builder_.SetInsertPoint(done);
+        return slot ? builder_.CreateLoad(layout, slot) : nullptr;
+    }
+
     llvm::Value* emit_select(const ir::IrSelect& select, sema::SemTypeId type) {
+        if (!select.arms.empty() && select.arms.size() <= 16) return emit_select_inline(select, type);
         using Kind = ir::IrSelectArm::Kind;
         const auto call = [&](const char* name, llvm::ArrayRef<llvm::Value*> args) {
             return builder_.CreateCall(fn_map_.at(name), args);
@@ -2191,7 +2497,8 @@ private:
                     return slice_value(value, e.base->type).length;
                 } else if constexpr (std::is_same_v<T, ir::IrSliceByte>) {
                     auto* address = slice_element_address(e, /*read_only=*/true);
-                    return address ? builder_.CreateAlignedLoad(llvm_type(expr.type), address, llvm::Align(1)) : nullptr;
+                    return address ? builder_.CreateAlignedLoad(llvm_type(expr.type), address,
+                        place_alignment(expr, llvm_type(expr.type))) : nullptr;
                 } else if constexpr (std::is_same_v<T, ir::IrSliceSub>) {
                     auto* base = emit_expr(*e.base);
                     if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
@@ -2238,7 +2545,8 @@ private:
                 } else if constexpr (std::is_same_v<T, ir::IrUnary>) {
                     llvm::Value* v = emit_expr(*e.operand);
                     if (e.op == TokenKind::Star)
-                        return builder_.CreateAlignedLoad(llvm_type(expr.type), v, llvm::Align(1));
+                        return builder_.CreateAlignedLoad(llvm_type(expr.type), v,
+                                                          natural_alignment(llvm_type(expr.type)));
                     if (e.op == TokenKind::Minus) {
                         if (tp_.is_float_type(expr.type)) return builder_.CreateFNeg(v);
                         if (tp_.is_signed_int(expr.type)) {
@@ -2280,6 +2588,14 @@ private:
                     auto* call = builder_.CreateCall(signature, callee, args);
                     return signature->getReturnType()->isVoidTy() ? nullptr : call;
                 } else if constexpr (std::is_same_v<T, ir::IrCall>) {
+                    if (e.callee == "$kir.array.lit") return emit_array_lit(e, expr.type);
+                    if (e.callee == "$kir.array.repeat") return emit_array_repeat(e, expr.type);
+                    if (e.callee == "$kir.array.get") return emit_array_get(e, expr.type);
+                    if (e.callee == "$kir.array.with") return emit_array_with(e, expr.type);
+                    if (e.callee == "$kir.array.set") {
+                        emit_array_set(e);
+                        return nullptr;
+                    }
                     if (e.callee == "$kir.closure.make") return emit_closure(e, expr.type);
                     if (e.callee == "$kir.closure.invoke") return invoke_closure(e, expr.type);
                     if (e.callee == "$kir.assert") {
@@ -2337,11 +2653,14 @@ private:
                         sema::SemTypeId inner = std::get<sema::HeapRefSem>(tp_.get(e.base->type).kind).inner;
                         llvm::Value* heap_ptr = emit_expr(*e.base);
                         llvm::Value* gep = field_address(llvm_type(inner), heap_ptr, e.field_index, e.field);
-                        return builder_.CreateAlignedLoad(llvm_type(expr.type), gep, llvm::Align(1));
+                        return builder_.CreateAlignedLoad(llvm_type(expr.type), gep,
+                            place_alignment(expr, llvm_type(expr.type)));
                     }
                     llvm::Value* bv = emit_expr(*e.base);
                     return extract_field(bv, e.field_index, e.field);
                 } else if constexpr (std::is_same_v<T, ir::IrStructLit>) {
+                    if (tp_.fixed_array(expr.type) && e.fields.empty() && !e.spread_base)
+                        return llvm::Constant::getNullValue(llvm_type(expr.type));
                     llvm::Type* st = llvm_type(expr.type);
                     auto* slot = e.spread_base ? reusable_struct_slot(*e.spread_base, expr.type) : nullptr;
                     if (!slot) {
@@ -2361,8 +2680,12 @@ private:
                             }
                         }
                         llvm::Value* fv = emit_expr(*f.second);
-                        if (fv) builder_.CreateAlignedStore(coerce_value(fv, f.second->type, fty),
-                            field_address(st, slot, fidx), llvm::Align(1));
+                        if (fv) {
+                            const auto alignment = st_sem.packed ? llvm::Align(1)
+                                                                 : natural_alignment(llvm_type(fty));
+                            builder_.CreateAlignedStore(coerce_value(fv, f.second->type, fty),
+                                field_address(st, slot, fidx), alignment);
+                        }
                     }
                     return builder_.CreateLoad(st, slot);
                 } else if constexpr (std::is_same_v<T, ir::IrWrap>) {
@@ -2758,7 +3081,8 @@ private:
                 llvm::Value* vtbl_ptr = builder_.CreateExtractValue(fat, {1}, "dyn_vtable");
                 llvm::Value* slot_ptr = builder_.CreateInBoundsGEP(
                     ptr_ty(), vtbl_ptr, llvm::ConstantInt::get(i64_ty(), e.method_index), "vslot_ptr");
-                llvm::Value* fn_ptr = builder_.CreateLoad(ptr_ty(), slot_ptr, "vfn_ptr");
+                auto* fn_ptr = builder_.CreateAlignedLoad(ptr_ty(), slot_ptr, natural_alignment(ptr_ty()), "vfn_ptr");
+                fn_ptr->setMetadata(llvm::LLVMContext::MD_invariant_load, llvm::MDNode::get(ctx_, {}));
                 llvm::Type* ret_ty = llvm_type(expr.type);
                 auto* ft = llvm::FunctionType::get(ret_ty, arg_tys, false);
                 return builder_.CreateCall(ft, fn_ptr, call_args);
@@ -3304,12 +3628,13 @@ std::optional<llvm::OptimizationLevel> optimization_level(const CodegenOptions& 
 std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::LLVMContext& ctx,
                                                llvm::TargetMachine& tm, llvm::OptimizationLevel level,
                                                std::string& error_out, bool verify_llvm,
-                                               CodegenTimings* timings,
+                                               CodegenTimings* timings, bool internalize,
                                                int shard_index = -1,
                                                int shard_count = 1) {
     const bool optimized = level != llvm::OptimizationLevel::O0;
     const int64_t lower_start = monotonic_now_ns();
-    auto module = LlvmLowerer(mod, ctx, tm, optimized, verify_llvm, shard_index, shard_count).build(error_out);
+    auto module = LlvmLowerer(mod, ctx, tm, optimized, verify_llvm, internalize,
+                              shard_index, shard_count).build(error_out);
     if (timings) timings->llvm_lower_us = elapsed_us(lower_start);
     if (!module) return nullptr;
     // String indexing and explicit byte-length calls share this runtime
@@ -3351,13 +3676,17 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     pb.registerOptimizerEarlyEPCallback([](llvm::ModulePassManager& mpm,
                                            llvm::OptimizationLevel opt, llvm::ThinOrFullLTOPhase) {
         if (opt != llvm::OptimizationLevel::O3) return;
+        // Hoist context lookups immediately after inlining and before loop
+        // unswitching / integer-check proving, so hot loop bodies see the
+        // cached binding rather than a repeated registry lookup.
+        mpm.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::LoopSimplifyPass()));
+        mpm.addPass(llvm::createModuleToFunctionPassAdaptor(HoistContextLookupPass()));
         mpm.addPass(SelectedAggregateCallPass());
         mpm.addPass(llvm::DeadArgumentEliminationPass());
     });
     pb.registerVectorizerStartEPCallback([](llvm::FunctionPassManager& fpm, llvm::OptimizationLevel opt) {
         if (opt != llvm::OptimizationLevel::O3) return;
         fpm.addPass(llvm::LoopSimplifyPass());
-        fpm.addPass(HoistContextLookupPass());
     });
     pb.registerModuleAnalyses(mam);
     pb.registerCGSCCAnalyses(cgam);
@@ -3390,7 +3719,8 @@ bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
     if (!tm) return false;
 
     llvm::LLVMContext ctx;
-    auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_);
+    auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_,
+                                      /*internalize=*/false);
     if (!llvm_mod) return false;
     llvm::raw_string_ostream os(ir_out);
     llvm_mod->print(os, nullptr);
@@ -3417,7 +3747,7 @@ bool LlvmBackend::compile_object_shard(const ir::IrModule& mod,
 
     llvm::LLVMContext ctx;
     auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_,
-                                      shard_index, shard_count);
+                                      /*internalize=*/true, shard_index, shard_count);
     if (!llvm_mod) return false;
 
     std::error_code ec;
@@ -3518,6 +3848,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         arg_storage.push_back("-syslibroot");
         arg_storage.push_back(sdk_path);
     }
+    arg_storage.push_back("-dead_strip");
     arg_storage.push_back("-o");
     arg_storage.push_back(exe_path);
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
@@ -3552,6 +3883,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     arg_storage.push_back("/nologo");
     arg_storage.push_back("/machine:x64");
     arg_storage.push_back("/subsystem:console");
+    arg_storage.push_back("/OPT:REF");
     arg_storage.push_back("/out:" + exe_path);
     if (const char* lib_env = std::getenv("LIB")) {
         std::string libs(lib_env);
@@ -3629,6 +3961,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     arg_storage.push_back("ld.lld");
     arg_storage.push_back("-pie");
     arg_storage.push_back("--eh-frame-hdr");
+    arg_storage.push_back("--gc-sections");
     if (!dyn_linker.empty()) {
         arg_storage.push_back("-dynamic-linker");
         arg_storage.push_back(dyn_linker);
@@ -3890,7 +4223,17 @@ public:
             fn.body = parse_block(i, std::move(scope), {"ENDFN"});
             expect_directive(i, "ENDFN");
         }
+        apply_c_array_types();
         record_source();
+    }
+
+    void apply_c_array_types() {
+        // Only flat declarations become native [N]T values. The legacy tree
+        // keeps its recursive struct layout for Stage-0/Stage-1 compatibility.
+        for (const auto& [type, array] : c_arrays_) {
+            auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind);
+            if (structure && structure->fields.empty()) tp_.get(type).kind = array;
+        }
     }
 
     sema::TypePool c_layout_types() const {
@@ -4449,10 +4792,13 @@ private:
             return field.name == name && found != c_arrays_.end() &&
                 found->second.element == element && found->second.length == size;
         };
-        const bool valid = count == 0 ? fields.empty() :
-            count == 1 ? fields.size() == 1 && fields[0].name == "value" && fields[0].type == element :
-            fields.size() == 2 && branch(fields[0], "left", count / 2) &&
-                branch(fields[1], "right", count - count / 2);
+        // A flat empty struct is the native fixed-array declaration. The
+        // legacy recursive tree remains valid for Stage-0/Stage-1 KIR.
+        const bool flat = fields.empty();
+        const bool valid = flat ||
+            (count == 1 ? fields.size() == 1 && fields[0].name == "value" && fields[0].type == element :
+             fields.size() == 2 && branch(fields[0], "left", count / 2) &&
+                 branch(fields[1], "right", count - count / 2));
         if (!valid || record.is_repr_c || type == element ||
             !c_arrays_.emplace(type, sema::FixedArraySem{element, count}).second)
             line.fail("invalid or duplicate C array layout");
@@ -4514,7 +4860,7 @@ private:
         add("arena_used", n, {m});
         add("arena_live", n, {m});
         functions_.emplace("keel_str_concat", Signature{s, {s, s}, true});
-        declare_select_abi(n, v, [&](const char* name, Type ret, std::vector<Type> arguments) {
+        declare_select_abi(n, v, n, [&](const char* name, Type ret, std::vector<Type> arguments) {
             functions_.emplace(name, Signature{ret, std::move(arguments), true});
         });
         functions_.emplace("keel_trap", Signature{v, {s}, true});
@@ -4962,6 +5308,38 @@ private:
         return error_union->members[index];
     }
 
+    const sema::FixedArraySem& native_array(Type type, KirLine& line) const {
+        const auto found = c_arrays_.find(type);
+        const auto* structure = as<sema::StructTypeSem>(type);
+        if (found == c_arrays_.end() || !structure || !structure->fields.empty())
+            line.fail("expected a flat native fixed-array struct");
+        return found->second;
+    }
+
+    ir::IrExprPtr array_named_expression(const std::string& head, KirLine& line, const Scope& scope) {
+        const auto name = line.word();
+        const auto type = lookup(structs_, name, line, "struct");
+        const auto array = native_array(type, line);
+        if (head == "ARRAY_LIT") {
+            std::vector<ir::IrExprPtr> elements;
+            while (line.peek() != ')') {
+                auto value = parse_expr(line, scope);
+                check_type(array.element, value->type, line);
+                elements.push_back(std::move(value));
+            }
+            if (elements.size() != array.length) line.fail("fixed array literal has the wrong element count");
+            return expr(type, ir::IrCall{"$kir.array.lit", std::move(elements)});
+        }
+        if (head == "ARRAY_REPEAT") {
+            auto value = parse_expr(line, scope);
+            check_type(array.element, value->type, line);
+            std::vector<ir::IrExprPtr> args;
+            args.push_back(std::move(value));
+            return expr(type, ir::IrCall{"$kir.array.repeat", std::move(args)});
+        }
+        line.fail("internal error: unsupported array expression " + head);
+    }
+
     ir::IrExprPtr wrap(KirLine& line, const Scope& scope) {
         const auto kind = line.word();
         const auto type = parse_ty(line);
@@ -5073,6 +5451,33 @@ private:
             }
             if (sql) return ir::sql_query(tp_, template_types_, std::move(text), std::move(values));
             return ir::command_spec(tp_, template_types_, std::move(text), std::move(values));
+        }
+        if (!legacy_ && (head == "ARRAY_LIT" || head == "ARRAY_REPEAT")) {
+            return array_named_expression(head, line, scope);
+        }
+        if (!legacy_ && head == "ARRAY_GET") {
+            auto base = parse_expr(line, scope);
+            const auto array = native_array(base->type, line);
+            auto index = parse_expr(line, scope);
+            check_type(tp_.i64_type(), index->type, line);
+            std::vector<ir::IrExprPtr> args;
+            args.push_back(std::move(base));
+            args.push_back(std::move(index));
+            return expr(array.element, ir::IrCall{"$kir.array.get", std::move(args)});
+        }
+        if (!legacy_ && head == "ARRAY_WITH") {
+            auto base = parse_expr(line, scope);
+            const auto array = native_array(base->type, line);
+            const auto type = base->type;
+            auto index = parse_expr(line, scope);
+            check_type(tp_.i64_type(), index->type, line);
+            auto value = parse_expr(line, scope);
+            check_type(array.element, value->type, line);
+            std::vector<ir::IrExprPtr> args;
+            args.push_back(std::move(base));
+            args.push_back(std::move(index));
+            args.push_back(std::move(value));
+            return expr(type, ir::IrCall{"$kir.array.with", std::move(args)});
         }
         if (!legacy_ && head == "SLICE_LITERAL") {
             const auto type = parse_ty(line);
@@ -5759,6 +6164,19 @@ private:
             check_assignment(type, value->type, line);
             if (!legacy_ && name != "_") require_value(type, line);
             append(body, ir::IrLet{bind(scope, name, type), type, true, std::move(value)});
+        } else if (!legacy_ && key == "ARRAY_SET") {
+            auto place = parse_expr(line, scope);
+            const auto array = native_array(place->type, line);
+            if (!is_place(*place)) line.fail("ARRAY_SET requires an addressable fixed array place");
+            auto index = parse_expr(line, scope);
+            check_type(tp_.i64_type(), index->type, line);
+            auto value = parse_expr(line, scope);
+            check_type(array.element, value->type, line);
+            std::vector<ir::IrExprPtr> args;
+            args.push_back(std::move(place));
+            args.push_back(std::move(index));
+            args.push_back(std::move(value));
+            append(body, ir::IrExprStmt{expr(tp_.void_type(), ir::IrCall{"$kir.array.set", std::move(args)})});
         } else if (key == "SET" || key == "set" || (!legacy_ && (key == "UPDATE" || key == "update"))) {
             auto op = TokenKind::Eq;
             if (key == "UPDATE" || key == "update") {
