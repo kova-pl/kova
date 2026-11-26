@@ -81,6 +81,14 @@ LLD_HAS_DRIVER(coff)
 LLD_HAS_DRIVER(elf)
 #endif
 
+namespace {
+std::string g_keel_cgu_cache_override;
+}
+
+extern "C" void keel_backend_set_global_cache_dir(const char* path) {
+    g_keel_cgu_cache_override = path ? path : "";
+}
+
 namespace keel::codegen {
 
 const std::string* KirSourceLocationTable::file(uint32_t id) const noexcept {
@@ -6960,7 +6968,14 @@ std::string cgu_key_material(const CguShard& shard, int opt_level, bool has_loca
 class CguObjectCache {
 public:
     explicit CguObjectCache(bool enabled) : enabled_(enabled) {
-        if (enabled_) root_ = keel::build::resolve_global_cache_root();
+        if (!enabled_) return;
+        if (!g_keel_cgu_cache_override.empty()) {
+            root_ = std::filesystem::path(g_keel_cgu_cache_override).lexically_normal();
+        } else if (const char* cache = std::getenv("KEEL_CACHE_DIR"); cache && *cache) {
+            root_ = std::filesystem::path(cache).lexically_normal();
+        } else {
+            root_ = keel::build::resolve_global_cache_root();
+        }
     }
 
     [[nodiscard]] bool enabled() const noexcept { return enabled_ && !root_.empty(); }
@@ -7280,7 +7295,7 @@ extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* ou
         has_generator = has_generator || fn.generator.has_value();
     }
     int shard_count = 0;
-    if (opt_level == 0 && !keep_object && retain_debug_obj == 0 && !has_generator &&
+    if (opt_level == 0 && !keep_object && !has_generator &&
         !cgu_explicitly_disabled) {
         if (requested_cgu >= 2) shard_count = requested_cgu;
         else if (defined_functions >= 16) shard_count = std::clamp(defined_functions / 8, 2, 16);

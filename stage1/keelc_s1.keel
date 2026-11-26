@@ -23,6 +23,8 @@ import dyn_traits
 import sema_json
 import syntax
 
+extern "c" fn keel_backend_set_global_cache_dir(path: String)
+
 fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, second: i64) {
     let param_types: i64 = ivec_new()
     let _first: i64 = ivec_push(param_types, first)
@@ -42,7 +44,7 @@ fn timing_mark(timings: i64, index: i64) {
 fn timings_new() -> i64 {
     let timings: i64 = ivec_new()
     let mut i: i64 = 0
-    while i < 12 {
+    while i < 15 {
         let _value: i64 = ivec_push(timings, 0)
         i += 1
     }
@@ -58,6 +60,9 @@ fn capture_backend_timings(timings: i64) {
     ivec_set(timings, 7, ivec_get(timings, 7) + unsafe { keel_backend_last_timing_us(1) })
     ivec_set(timings, 8, ivec_get(timings, 8) + unsafe { keel_backend_last_timing_us(2) })
     ivec_set(timings, 9, ivec_get(timings, 9) + unsafe { keel_backend_last_timing_us(3) })
+    ivec_set(timings, 12, ivec_get(timings, 12) + unsafe { keel_backend_last_timing_us(4) })
+    ivec_set(timings, 13, ivec_get(timings, 13) + unsafe { keel_backend_last_timing_us(5) })
+    ivec_set(timings, 14, ivec_get(timings, 14) + unsafe { keel_backend_last_timing_us(6) })
 }
 
 fn timing_value(timings: i64, index: i64) -> String {
@@ -79,6 +84,9 @@ fn print_timings(timings: i64, json: bool) {
             ",\"llvm_lower_us\":" ++ timing_value(timings, 7) ++
             ",\"llvm_codegen_us\":" ++ timing_value(timings, 8) ++
             ",\"lld_link_us\":" ++ timing_value(timings, 9) ++
+            ",\"cgu_total\":" ++ timing_value(timings, 12) ++
+            ",\"cgu_hits\":" ++ timing_value(timings, 13) ++
+            ",\"cgu_misses\":" ++ timing_value(timings, 14) ++
             ",\"total_us\":" ++ timing_value(timings, 10) ++ "}")
         return
     }
@@ -92,6 +100,9 @@ fn print_timings(timings: i64, json: bool) {
     print_timing_row("llvm_lower      ", timing_value(timings, 7))
     print_timing_row("llvm_codegen    ", timing_value(timings, 8))
     print_timing_row("lld_link        ", timing_value(timings, 9))
+    print_timing_row("cgu_total       ", timing_value(timings, 12))
+    print_timing_row("cgu_hits        ", timing_value(timings, 13))
+    print_timing_row("cgu_misses      ", timing_value(timings, 14))
     print_timing_row("total           ", timing_value(timings, 10))
 }
 
@@ -230,6 +241,7 @@ struct CliOptions {
     kir_path: String,
     object_path: String,
     header_path: String,
+    global_cache_dir: String,
     graph: String,
     target: String,
     definitions: i64,
@@ -255,7 +267,7 @@ struct CliOptions {
 fn print_usage() {
     println("Usage: keelc <command> [options]")
     println("  check [file|project] [--syntax-only] [--format=json] [--emit-sema-json] [--emit-bmeta] [--emit-llvm] [--emit-mgr-graph=<mermaid|dot|json>] [--timings] [--verify-llvm]")
-    println("  build [file|project] [-o <out>] [--emit-kir=<path>] [--keep-obj=<path>] [--self-link] [--timings] [--verify-llvm]")
+    println("  build [file|project] [-o <out>] [--emit-kir=<path>] [--keep-obj=<path>] [--global-cache-dir=<dir>] [--self-link] [--timings] [--verify-llvm]")
     println("  run   [file|project] [-- <args...>] [--timings] [--verify-llvm]")
     println("  test  [file|project] [--doc] [--timings] [--verify-llvm]")
     println("  fmt   [file|dir] [--check] [--stdin]")
@@ -295,7 +307,8 @@ fn positional_input_count() -> i64 {
     let mut i: i64 = 2
     while i < argc {
         let arg: String = unsafe { keel_argv(i) }
-        if str_eq(arg, "-o") || str_eq(arg, "--format") || str_eq(arg, "--emit-c-header") {
+        if str_eq(arg, "-o") || str_eq(arg, "--format") || str_eq(arg, "--emit-c-header") ||
+            str_eq(arg, "--global-cache-dir") {
             i += 2
         } else {
             if !str_starts_with(arg, "-") && !str_eq(arg, "") {
@@ -352,6 +365,7 @@ fn cli_seed(value: String) -> bool {
 fn parse_cli(argc: i64, command: String) -> CliOptions {
     let mut opts: CliOptions = CliOptions {
         input: "", output: "", kir_path: "", object_path: "", header_path: "",
+        global_cache_dir: "",
         graph: "", target: "", definitions: buf_new(), libraries: buf_new(),
         opt_level: -1, args_start: argc, emit_bmeta: false, emit_llvm: false,
         emit_sema_json: false, json_diagnostics: false, timings: false, verify_llvm: false,
@@ -379,6 +393,12 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
             opts.kir_path = option_value(arg, 11)
         } else if str_starts_with(arg, "--keep-obj=") && str_len(arg) > 11 {
             opts.object_path = option_value(arg, 11)
+        } else if str_starts_with(arg, "--global-cache-dir=") && str_len(arg) > 19 {
+            opts.global_cache_dir = option_value(arg, 19)
+        } else if str_eq(arg, "--global-cache-dir") && i + 1 < argc {
+            i += 1
+            opts.global_cache_dir = unsafe { keel_argv(i) }
+            opts.valid = !str_eq(opts.global_cache_dir, "")
         } else if str_starts_with(arg, "--link-lib=") {
             opts.valid = cli_record_option(opts.libraries, option_value(arg, 11))
         } else if str_starts_with(arg, "-D") {
@@ -530,12 +550,11 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
                 return 1
             }
         }
-        let mut object_path: String = opts.object_path
+        let object_path: String = opts.object_path
         let mut retain: i64 = 0
         if !str_eq(object_path, "") {
             retain = 1
         } else if opts.opt_level == 0 {
-            object_path = debug_object_path(project, output)
             retain = 1
         }
         let rc: i64 = backend_build(kir, output, object_path, opts.opt_level, flag(opts.self_link),
@@ -589,6 +608,9 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
     if opts.help && (!str_eq(command, "build") || str_eq(opts.input, "")) {
         print_usage()
         if !str_eq(command, "build") { return 0 }
+    }
+    if !str_eq(opts.global_cache_dir, "") {
+        unsafe { keel_backend_set_global_cache_dir(opts.global_cache_dir) }
     }
     let mut timings: i64 = 0
     if opts.timings { timings = timings_new() }
