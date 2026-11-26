@@ -515,7 +515,7 @@ static bool http_field_is(const char* name, size_t size, const char* lower) {
 }
 
 static const char http_token_chars[] =
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^`|~";
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~";
 
 static bool http_field_value_valid(const char* value, size_t size) {
     for (size_t i = 0; i < size; ++i) {
@@ -584,6 +584,7 @@ static bool http_body_size(const char* head, size_t size, bool head_request, siz
     for (const char* line = line_end + 2; line < end - 2; line = line_end + 2) {
         line_end = memchr(line, '\r', (size_t)(end - line));
         if (!line_end || line_end[1] != '\n') return false;
+        if (memchr(line, '\n', (size_t)(line_end - line))) return false;
         const char* colon = memchr(line, ':', (size_t)(line_end - line));
         if (!colon || colon == line) return false;
         size_t name_size = (size_t)(colon - line);

@@ -92,6 +92,8 @@ const char* keel_tcp_recv_chunk(int64_t fd, int64_t max_bytes);
 const char* keel_tcp_recv_http(int64_t fd, int64_t max_bytes);
 /* The response to HEAD has no wire body even when it advertises a length. */
 const char* keel_tcp_recv_http_response(int64_t fd, int64_t max_bytes, int32_t head_request);
+/* std.http header classification. Returns -1 for invalid fields and 0 for extension fields. */
+int32_t keel_http_header_kind(const char* headers, int64_t start, int64_t colon, int64_t end);
 /* One owner per HTTP connection. The handle owns the socket. */
 int64_t keel_http_conn_create(int64_t fd);
 /* Copy the host into the connection's HTTP Host header prefix. */

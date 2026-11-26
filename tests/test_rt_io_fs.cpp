@@ -364,6 +364,34 @@ void expect_http(const char* wire, std::string_view expected) {
 constexpr int64_t http_limit = 128 * 1024;
 constexpr std::string_view http_get = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
+void test_http_header_syntax() {
+    constexpr std::string_view header = "X_Request_Id: 1";
+    require(keel_http_header_kind(header.data(), 0, header.find(':'), header.size()) == 0,
+            "classify header names with underscores as valid extension fields");
+    const auto listener = keel_tcp_listen_loopback(0);
+    require(listener >= 0, "listen for HTTP header syntax cases");
+    const auto [client_fd, server] = open_http_pair(listener);
+    const auto client = keel_http_conn_create(client_fd);
+    require(client, "adopt HTTP client");
+    const auto server_fd = keel_http_conn_fd(server);
+
+    constexpr std::string_view request = "GET / HTTP/1.1\r\nHost: localhost\r\nX_Request_Id: 1\r\n\r\n";
+    constexpr std::string_view response = "HTTP/1.1 200 OK\r\nX_Request_Id: 1\r\nContent-Length: 2\r\n\r\nok";
+    send_http(client_fd, request);
+    expect_http(keel_http_conn_recv_http(server, http_limit), request);
+    send_http(server_fd, response);
+    expect_http(keel_http_conn_recv_http_response(client, http_limit, 0), response);
+
+    send_http(client_fd, "GET / HTTP/1.1\r\nHost: local\nhost\r\n\r\n");
+    require(!keel_tcp_recv_http(server_fd, http_limit), "legacy HTTP request rejects bare LF in its headers");
+    send_http(server_fd, "HTTP/1.1 200 OK\r\nX_Request_Id: 1\n2\r\nContent-Length: 0\r\n\r\n");
+    require(!keel_tcp_recv_http_response(client_fd, http_limit, 0),
+            "legacy HTTP response rejects bare LF in its headers");
+    keel_http_conn_destroy(client);
+    keel_http_conn_destroy(server);
+    keel_tcp_close(listener);
+}
+
 void test_buffered_http_requests() {
     const auto listener = keel_tcp_listen_loopback(0);
     require(listener >= 0, "listen for buffered HTTP requests");
@@ -1322,6 +1350,7 @@ int main() {
     test_udp_reactor();
     test_http_keep_alive();
     test_http_incomplete_message();
+    test_http_header_syntax();
     test_buffered_http_requests();
     test_buffered_http_rejections();
     test_buffered_http_responses();
