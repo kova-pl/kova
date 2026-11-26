@@ -1119,6 +1119,19 @@ fn closure_function_name(id: i64) -> String {
     return "$closure." ++ i64_text(id)
 }
 
+fn record_closure_return(st: CompilerState, pos: i64, ty: i64) {
+    if ty < 0 {
+        return
+    }
+    let known: i64 = read_state_cell(st.closure_return_ty)
+    if known < 0 {
+        write_state_cell(st.closure_return_ty, ty)
+    } else if known != ty && !assignable(st, known, ty) {
+        report_error_at(st, pos, "E0202", "conflicting closure return types: expected " ++
+            type_name(st, known) ++ ", found " ++ type_name(st, ty))
+    }
+}
+
 fn parse_closure(st: CompilerState) -> String {
     return parse_closure_with_policy(st, false)
 }
@@ -1146,6 +1159,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     let old_captures: i64 = read_state_cell(st.closure_captures)
     let old_base: i64 = read_state_cell(st.closure_base)
     let old_ret: i64 = read_state_cell(st.return_ty)
+    let old_inferred: i64 = read_state_cell(st.closure_return_ty)
     let old_flags: i64 = read_state_cell(st.current_fn_flags)
     let old_flow: i64 = read_state_cell(st.move_flow)
     let old_exit: bool = block_exits(st)
@@ -1156,7 +1170,8 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     write_state_cell(st.current_generator, 0)
     write_state_cell(st.closure_captures, captures)
     write_state_cell(st.closure_base, base)
-    write_state_cell(st.return_ty, ret)
+    write_state_cell(st.closure_return_ty, -1)
+    if ret < 0 { write_state_cell(st.return_ty, -3) } else { write_state_cell(st.return_ty, ret) }
     write_state_cell(st.current_fn_flags, effect_flags(effects))
     write_state_cell(st.move_flow, 0)
     write_state_cell(st.loop_depth, 0)
@@ -1181,7 +1196,10 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
         tail = parse_expected(st, ret)
     }
     let actual: i64 = get_last_ty(st)
-    if ret < 0 { ret = actual }
+    if ret < 0 {
+        let inferred: i64 = read_state_cell(st.closure_return_ty)
+        ret = if inferred >= 0 { inferred } else { actual }
+    }
     if !str_eq(tail, "") {
         let tail_pos: i64 = cur_pos(st) - 1
         if spawning && actual != 3 {
@@ -1204,6 +1222,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     write_state_cell(st.closure_captures, old_captures)
     write_state_cell(st.closure_base, old_base)
     write_state_cell(st.return_ty, old_ret)
+    write_state_cell(st.closure_return_ty, old_inferred)
     write_state_cell(st.current_fn_flags, old_flags)
     write_state_cell(st.move_flow, old_flow)
     write_state_cell(st.loop_depth, old_loop)
@@ -2983,6 +3002,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         let pos: i64 = cur_pos(st)
         advance(st)
         let ret_ty: i64 = read_state_cell(st.return_ty)
+        let inferring: bool = ret_ty == -3
         let must_tail: i64 = annotation_named(st, pos, "must_tail")
         if ret_ty == -2 {
             report_error_at(st, pos, "E0202", "`return` cannot exit a defer block")
@@ -2994,20 +3014,31 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
                 report_error_at(st, pos, "E0819", "`@must_tail` requires a direct return call")
             }
             if read_state_cell(st.current_generator) == 0 {
-                let _ok: bool = require_type(st, pos, ret_ty, 3, "return")
+                if inferring {
+                    record_closure_return(st, pos, 3)
+                } else {
+                    let _ok: bool = require_type(st, pos, ret_ty, 3, "return")
+                }
             }
             emit_stmt(st, "RET", "ret", "")
         } else {
             if read_state_cell(st.current_generator) != 0 && ret_ty == 3 {
                 report_error_at(st, pos, "E0861", "an infallible generator return cannot carry a value")
             }
-            let value: String = parse_expected(st, ret_ty)
-            check_placement_escape(st, value_pos, placement_depth(st, get_last_ty(st), value), 0)
-            flow_transfer_return(st, value_pos, value, get_last_ty(st))
+            let expected: i64 = if inferring { -1 } else { ret_ty }
+            let value: String = parse_expected(st, expected)
+            let actual: i64 = get_last_ty(st)
+            if inferring {
+                record_closure_return(st, pos, actual)
+            }
+            check_placement_escape(st, value_pos, placement_depth(st, actual, value), 0)
+            flow_transfer_return(st, value_pos, value, actual)
             if must_tail == 0 {
-                let coerced: String = coerce_value(st, value_pos, ret_ty, value, "return")
+                let coerced: String = if inferring { value } else {
+                    coerce_value(st, value_pos, ret_ty, value, "return")
+                }
                 emit_stmt(st, "RET", "ret", " " ++ coerced)
-            } else if ret_ty == -2 || get_last_ty(st) != ret_ty || !must_tail_valid(st, value) {
+            } else if ret_ty == -2 || actual != ret_ty || !must_tail_valid(st, value) {
                 report_error_at(st, pos, "E0819", "`@must_tail` requires a direct call with matching ABI and zero pending defers")
             } else {
                 emit_stmt(st, "MUST_TAIL_CALL", "must_tail_call", " " ++ value)
