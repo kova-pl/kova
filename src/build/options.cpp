@@ -488,3 +488,5 @@ bool MinVerResolver::resolve(ResolutionGraph& out, std::string& err) const {
 }
 
 }  // namespace keel::build
+
+#include "fetch.inc"

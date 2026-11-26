@@ -1,3 +1,4 @@
+#include "keel/build/fetch.hpp"
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
 #include "keel/build/resolver.hpp"
@@ -8,12 +9,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <filesystem>
 #include <future>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 
@@ -47,6 +50,124 @@ void write_file(const fs::path& path, std::string_view contents) {
     output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
     output.close();
     check(static_cast<bool>(output), "write test fixture");
+}
+
+std::string read_file(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    check(static_cast<bool>(input), "open test file");
+    std::ostringstream contents;
+    contents << input.rdbuf();
+    return std::move(contents).str();
+}
+
+void test_fetch_path_dependencies() {
+    TempDir tmp;
+    const auto app = tmp.path / "app";
+    const auto lib = tmp.path / "lib";
+    write_file(app / "keel.mod", R"(.{name: "app", deps: .{util: .{package: "lib", path = "../lib"}}})");
+    write_file(lib / "keel.mod", R"(.{name: "lib", deps: .{nested: .{path: "../nested"}}})");
+    write_file(lib / "src/lib.keel", "package lib\npub fn answer() -> i64 { 42 }\n");
+    write_file(lib / "src/math.keel", "package lib.math\n");
+    write_file(tmp.path / "nested/keel.mod", R"(.{name: "nested"})");
+
+    std::string error;
+    check(fetch_dependencies(app, {}, error), error);
+    const auto lock_path = app / "keel.lock";
+    const auto initial = read_file(lock_path);
+    Lockfile lock;
+    check(read_fetch_lock(lock_path, lock, error), error);
+    check(lock.entries.size() == 2 && lock.entries.front().name == "lib" &&
+          lock.entries.front().url == "path:../lib" &&
+          lock.entries.front().dependencies.at("nested") == "0.1.0" &&
+          lock.entries.front().hash.starts_with("blake3-"), "relative path dependency and digest");
+    write_file(lib / "README.md", "irrelevant to source digest");
+    fs::rename(lib / "src/lib.keel", lib / "src/temporary");
+    fs::rename(lib / "src/temporary", lib / "src/lib.keel");
+    check(fetch_dependencies(app, {}, error) && read_file(lock_path) == initial, "deterministic path lock");
+    check(fetch_dependencies(app, {.offline = true}, error), error);
+    write_file(lib / "src/lib.keel", "package lib\npub fn answer() -> i64 { 43 }\n");
+    check(!fetch_dependencies(app, {.offline = true}, error) && read_file(lock_path) == initial,
+          "offline path digest mismatch preserves lock");
+    check(fetch_dependencies(app, {}, error) && read_file(lock_path) != initial, "path source change updates digest");
+    const auto updated = read_file(lock_path);
+    fs::remove(lib / "keel.mod");
+    check(!fetch_dependencies(app, {}, error) && read_file(lock_path) == updated,
+          "missing path manifest preserves lock");
+    write_file(app / "keel.mod", R"(.{name: "app", deps: .{lib: .{path: "/etc"}}})");
+    check(!fetch_dependencies(app, {}, error) && read_file(lock_path) == updated, "reject absolute dependency path");
+}
+
+void test_fetch_git_dependencies() {
+    TempDir tmp;
+    const auto app = tmp.path / "app";
+    const auto original_dir = fs::current_path();
+    struct RestoreDirectory {
+        fs::path path;
+        ~RestoreDirectory() { std::error_code ignored; fs::current_path(path, ignored); }
+    } restore{original_dir};
+    fs::current_path(tmp.path);
+    const auto git = [](const char* command) { check(std::system(command) == 0, command); };
+    git("git init -q --bare remote.git");
+    git("git init -q -b main work");
+    write_file("work/keel.mod", R"(.{name: "remote"})");
+    write_file("work/src/lib.keel", "package remote\npub fn answer() -> i64 { 42 }\n");
+    git("git -C work add .");
+    git("git -C work -c user.name=Keel -c user.email=keel@example.invalid -c commit.gpgsign=false commit -qm first");
+    git("git -C work tag v1");
+    git("git -C work push -q ../remote.git main --tags");
+    git("git --git-dir=remote.git symbolic-ref HEAD refs/heads/main");
+
+    const auto manifest = app / "keel.mod";
+    const auto lock_path = app / "keel.lock";
+    write_file(manifest, R"(.{name: "app", deps: .{remote: .{git = "../remote.git", branch = "main"}}})");
+    std::string error;
+    check(fetch_dependencies(app, {}, error), error);
+    const auto initial = read_file(lock_path);
+    Lockfile lock;
+    check(read_fetch_lock(lock_path, lock, error) && lock.entries.size() == 1, error);
+    const auto first = lock.entries.front().git_revision;
+    check(first.size() == 40, "first fetch pins a full commit");
+    const auto first_cache = app / ".keel-cache" / ("remote-" + first.substr(0, 12));
+    check(fs::is_regular_file(first_cache / "src/lib.keel") && !fs::exists(first_cache / ".git"), "checkout published");
+
+    write_file("work/src/lib.keel", "package remote\npub fn answer() -> i64 { 43 }\n");
+    git("git -C work add .");
+    git("git -C work -c user.name=Keel -c user.email=keel@example.invalid -c commit.gpgsign=false commit -qm second");
+    git("git -C work push -q ../remote.git main");
+    fs::remove_all(first_cache);
+    check(fetch_dependencies(app, {}, error) && read_file(lock_path) == initial, "ordinary fetch restores original pin");
+    check(fetch_dependencies(app, {.update = true}, error), error);
+    check(read_fetch_lock(lock_path, lock, error), error);
+    const auto second = lock.entries.front().git_revision;
+    check(second.size() == 40 && second != first, "update advances the branch pin");
+
+    write_file(manifest, R"(.{name: "app", deps: .{remote: .{git: "../remote.git", tag: "v1"}}})");
+    check(fetch_dependencies(app, {.update = true}, error) &&
+          read_fetch_lock(lock_path, lock, error) && lock.entries.front().git_revision == first,
+          "resolve Git tag");
+    write_file(manifest, ".{name: \"app\", deps: .{remote: .{git: \"../remote.git\", rev: \"" + second + "\"}}}");
+    check(fetch_dependencies(app, {.update = true}, error) &&
+          read_fetch_lock(lock_path, lock, error) && lock.entries.front().git_revision == second,
+          "resolve explicit Git revision");
+    const auto updated = read_file(lock_path);
+    fs::rename("remote.git", "removed.git");
+    check(fetch_dependencies(app, {.offline = true}, error) && read_file(lock_path) == updated, error);
+    Manifest mod;
+    std::vector<DependencySource> sources;
+    check(load_dependency_sources(app, mod, sources, error) && sources.size() == 1 &&
+          read_file(sources.front().root / "src/lib.keel").find("43") != std::string::npos,
+          "load pinned checkout while the remote is absent");
+    check(!fetch_dependencies(app, {.update = true}, error) && read_file(lock_path) == updated,
+          "unavailable remote preserves existing lock");
+    write_file(manifest, R"(.{name: "app", deps: .{remote: .{git: "../remote.git", tag: "v1", branch: "main"}}})");
+    check(!fetch_dependencies(app, {}, error) && read_file(lock_path) == updated, "reject multiple selectors");
+    write_file(manifest, R"(.{name: "app", deps: .{remote: .{git: "../work/keel.mod"}}})");
+    check(!fetch_dependencies(app, {.update = true}, error) && read_file(lock_path) == updated,
+          "malformed repository preserves existing lock");
+    write_file(manifest, R"(.{name: "app", deps: .{remote: .{git: "../remote.git"}}})");
+    fs::remove_all(app / ".keel-cache" / ("remote-" + second.substr(0, 12)));
+    check(!fetch_dependencies(app, {.offline = true}, error) && read_file(lock_path) == updated,
+          "offline fetch fails for missing checkout");
 }
 
 void test_manifests() {
@@ -612,6 +733,8 @@ int main() {
         test_options();
         test_resolution();
         test_registry_and_lockfile();
+        test_fetch_path_dependencies();
+        test_fetch_git_dependencies();
         test_build_graph();
         test_action_cache();
         std::cout << "Build system tests passed\n";

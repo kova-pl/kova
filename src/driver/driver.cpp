@@ -5,6 +5,7 @@
 
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/common/diag.hpp"
+#include "keel/build/fetch.hpp"
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
 #include "keel/build/step_dag.hpp"
@@ -171,6 +172,7 @@ void print_usage(std::ostream& out) {
     out << "Usage:\n"
         << "  keelc check <file.keel> [--syntax-only] [--format=json] [--dump-ast] [--dump-ir] [--emit-llvm]\n"
         << "  keelc init  [dir]\n"
+        << "  keelc fetch [project_dir] [--update] [--offline]\n"
         << "  keelc lsp\n"
         << "  keelc build [dir_or_file] [-o <output>] [--emit-llvm] [--dump-ir] [optimization]\n"
         << "  keelc build --emit-c-header <out.h> <file.keel>\n"
@@ -187,6 +189,83 @@ void print_usage(std::ostream& out) {
 }
 
 namespace fs = std::filesystem;
+
+int execute_impl(const Options& options, const ModuleLoader::Overlay* overlay);
+
+int fetch_cli(int argc, char** argv) {
+    fs::path project;
+    build::FetchOptions options;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--update") options.update = true;
+        else if (arg == "--offline") options.offline = true;
+        else if (arg == "--help" || arg == "-h") {
+            std::cout << "Usage: keelc fetch [project_dir] [--update] [--offline]\n";
+            return 0;
+        } else if (project.empty() && !arg.empty() && !arg.starts_with('-')) {
+            project = arg;
+        } else {
+            std::cerr << "invalid fetch argument: " << arg << '\n';
+            return 2;
+        }
+    }
+    std::string error;
+    if (build::fetch_dependencies(project.empty() ? fs::path(".") : project, options, error)) return 0;
+    std::cerr << "error: " << error << '\n';
+    return 1;
+}
+
+ModuleLoader::Overlay dependency_overlay(const fs::path& project,
+                                          const std::vector<build::DependencySource>& dependencies) {
+    ModuleLoader::Overlay overlay;
+    std::map<fs::path, fs::path> mapped;
+    const auto mount = [&](const fs::path& relative, const fs::path& source,
+                           const std::string& forwarding_import = {}) {
+        const auto target = project / "src" / relative;
+        // Local project files keep the normal import precedence.
+        if (fs::is_regular_file(target)) return;
+        const auto [prior, inserted] = mapped.emplace(target, source);
+        if (!inserted && prior->second != source)
+            throw std::runtime_error("ambiguous dependency module " + relative.generic_string());
+        if (!inserted) return;
+        if (!forwarding_import.empty()) {
+            overlay.emplace(fs::weakly_canonical(target).string(), "import " + forwarding_import + "\n");
+            return;
+        }
+        std::ifstream input(source, std::ios::binary);
+        if (!input) throw std::runtime_error("cannot open dependency source " + source.string());
+        std::ostringstream text;
+        text << input.rdbuf();
+        if (input.bad()) throw std::runtime_error("cannot read dependency source " + source.string());
+        overlay.emplace(fs::weakly_canonical(target).string(), std::move(text).str());
+    };
+    for (const auto& dep : dependencies) {
+        const auto source = dep.root / "src";
+        if (fs::is_directory(source)) {
+            for (const auto& file : fs::recursive_directory_iterator(source)) {
+                if (file.is_regular_file() && file.path().extension() == ".keel")
+                    mount(fs::path(dep.alias) / file.path().lexically_relative(source), file.path());
+            }
+        }
+        for (const auto& entry : {source / "lib.keel", source / (dep.package + ".keel"),
+                                  dep.root / (dep.package + ".keel"), source / "main.keel"}) {
+            if (!fs::is_regular_file(entry)) continue;
+            // Give the entry the same virtual directory as its sibling modules.
+            const auto leaf = entry.parent_path() == source ? entry.stem().string() : "__keel_fetch_entry";
+            mount(fs::path(dep.alias) / (leaf + ".keel"), entry);
+            mount(dep.alias + ".keel", entry, dep.alias + "." + leaf);
+            break;
+        }
+    }
+    return overlay;
+}
+
+ModuleLoader::Overlay load_project_overlay(const fs::path& root, build::Manifest& manifest) {
+    std::vector<build::DependencySource> dependencies;
+    std::string error;
+    if (!build::load_dependency_sources(root, manifest, dependencies, error)) throw std::runtime_error(error);
+    return dependency_overlay(root, dependencies);
+}
 
 class ScratchDirectory {
 public:
@@ -259,13 +338,10 @@ void init_project(const Options& options) {
 }
 
 int execute_project(Options options, const fs::path& root) {
-    std::ifstream manifest(root / "keel.mod");
-    std::ostringstream contents;
-    contents << manifest.rdbuf();
     build::Manifest mod;
+    const auto overlay = load_project_overlay(root, mod);
     std::string error;
-    if (!build::parse_keel_mod(contents.str(), mod, error) ||
-        !build::validate_links_native_unique({mod}, error)) {
+    if (!build::validate_links_native_unique({mod}, error)) {
         throw std::runtime_error(error);
     }
     build::TargetTriple triple;
@@ -288,7 +364,7 @@ int execute_project(Options options, const fs::path& root) {
         int result = 0;
         for (const auto& test : layout.test_files) {
             options.input_path = test;
-            if (const auto status = execute(options); status != 0) result = status;
+            if (const auto status = execute_impl(options, &overlay); status != 0) result = status;
         }
         return result;
     }
@@ -330,7 +406,7 @@ int execute_project(Options options, const fs::path& root) {
         options.output_path += ".exe";
 #endif
     }
-    return execute(options);
+    return execute_impl(options, &overlay);
 }
 
 }  // namespace
@@ -399,6 +475,7 @@ int run_cli(int argc, char** argv) {
 
     Options opts;
     const std::string_view sub = argv[1];
+    if (sub == "fetch") return fetch_cli(argc, argv);
     if (sub == "check") opts.command = Options::Command::Check;
     else if (sub == "build") opts.command = Options::Command::Build;
     else if (sub == "run") opts.command = Options::Command::Run;
@@ -489,7 +566,9 @@ int run_cli(int argc, char** argv) {
     return execute(opts);
 }
 
-int execute(const Options& opts) {
+namespace {
+
+int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
     if (opts.command == Options::Command::Lsp) {
 #if defined(_WIN32)
         const auto input_mode = _setmode(_fileno(stdin), _O_BINARY);
@@ -534,14 +613,21 @@ int execute(const Options& opts) {
         }
         const bool project_command = opts.command == Options::Command::Build ||
             opts.command == Options::Command::Run || opts.command == Options::Command::Test;
-        if (project_command && (opts.input_path.empty() || fs::is_directory(opts.input_path))) {
-            auto root = opts.input_path.empty() ? fs::current_path() : fs::weakly_canonical(opts.input_path);
+        if (project_command && !overlay) {
+            const bool directory = opts.input_path.empty() || fs::is_directory(opts.input_path);
+            const auto input = opts.input_path.empty() ? fs::current_path() : fs::weakly_canonical(opts.input_path);
+            auto root = directory ? input : fs::absolute(input).parent_path();
             for (;;) {
-                if (fs::is_regular_file(root / "keel.mod")) return execute_project(opts, root);
+                if (fs::is_regular_file(root / "keel.mod")) {
+                    if (directory) return execute_project(opts, root);
+                    build::Manifest manifest;
+                    const auto project_overlay = load_project_overlay(root, manifest);
+                    return execute_impl(opts, &project_overlay);
+                }
                 if (root == root.parent_path()) break;
                 root = root.parent_path();
             }
-            throw std::runtime_error("no keel.mod found");
+            if (directory) throw std::runtime_error("no keel.mod found");
         }
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
@@ -589,7 +675,7 @@ int execute(const Options& opts) {
     query.synthesize_tests = eff.command == Options::Command::Test;
     query.local_lints = eff.command == Options::Command::Lint || eff.command == Options::Command::Inspect;
     static SemanticQuerySession compiler;
-    const auto [snapshot, analysis] = compiler.analyze(eff.input_path, std::move(query));
+    const auto [snapshot, analysis] = compiler.analyze(eff.input_path, std::move(query), {}, overlay);
     const auto& prog = analysis->program;
     DiagEngine diag = analysis->diagnostics;
     const SourceFile fallback_src(eff.input_path, "");
@@ -745,6 +831,12 @@ int execute(const Options& opts) {
         return rc == 0 ? 0 : 1;
     }
     return 0;
+}
+
+}  // namespace
+
+int execute(const Options& opts) {
+    return execute_impl(opts, nullptr);
 }
 
 }  // namespace keel::driver
