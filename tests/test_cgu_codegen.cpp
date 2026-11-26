@@ -84,6 +84,35 @@ std::string build_synthetic_kir(bool mutate_helper) {
     return kir.str();
 }
 
+std::string build_located_kir(std::string_view file, int shifted_function = -1,
+                              int line_delta = 0) {
+    std::ostringstream kir;
+    kir << "KIR 2\n";
+    kir << "; @file 0 \"" << file << "\"\n";
+    constexpr int kFunctions = 64;
+    for (int function = 0; function < kFunctions; ++function) {
+        const int declaration_line = 1000 + function * 10;
+        const int statement_line = declaration_line + 2;
+        const int shifted_line = function == shifted_function
+            ? statement_line + line_delta
+            : statement_line;
+        kir << "; @loc 0 " << declaration_line << " 1\n";
+        kir << "FN helper_" << function << " i64 x:i64\n";
+        kir << "; @loc 0 " << shifted_line << " 2\n";
+        kir << "LET v i64 (bin + (var x) (int " << (function + 1) << "))\n";
+        if (function + 1 < kFunctions)
+            kir << "RET (call helper_" << (function + 1) << " (var v))\n";
+        else
+            kir << "RET (var v)\n";
+        kir << "ENDFN\n";
+    }
+    kir << "FN main i64\n";
+    kir << "LET result i64 (call helper_0 (int 1))\n";
+    kir << "RET (var result)\n";
+    kir << "ENDFN\n";
+    return kir.str();
+}
+
 int run_and_capture(const std::filesystem::path& executable, std::string& output) {
     const auto capture = executable.string() + ".stdout";
     const auto command = "\"" + executable.string() + "\" > \"" + capture + "\" 2>&1";
@@ -272,6 +301,24 @@ void test_default_debug_cache(const std::filesystem::path& work,
 #endif
 }
 
+void test_cgu_locations_key(const std::filesystem::path& work) {
+    const auto base_kir = build_located_kir("/tmp/workspace-a/src/module.keel");
+    const auto base = build_kir(base_kir, work / "located-base", nullptr, 0, true);
+    check(base.code == 0 && base.total >= 2, "located Debug build activates CGUs");
+    check(base.hits == 0 && base.misses == base.total,
+          "located Debug cold build compiles every CGU");
+
+    const auto relocated_kir = build_located_kir("/tmp/workspace-b/src/module.keel");
+    const auto relocated = build_kir(relocated_kir, work / "located-relocated", nullptr, 0, true);
+    check(relocated.code == 0 && relocated.hits == relocated.total && relocated.misses == 0,
+          "identical relative paths and line numbers still hit 100% of CGUs across workspaces");
+
+    const auto shifted_kir = build_located_kir("/tmp/workspace-a/src/module.keel", 7, 3);
+    const auto shifted = build_kir(shifted_kir, work / "located-shifted", nullptr, 0, true);
+    check(shifted.code == 0 && shifted.misses == 1 && shifted.hits == shifted.total - 1,
+          "shifting one function's @loc line invalidates exactly its CGU");
+}
+
 }  // namespace
 
 int main() {
@@ -293,6 +340,7 @@ int main() {
 
     test_kir_source_locations(work);
     test_host_entry_symbols(work);
+    test_cgu_locations_key(work);
 
     const auto original = build_synthetic_kir(false);
     const auto mutated = build_synthetic_kir(true);

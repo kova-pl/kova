@@ -6944,6 +6944,32 @@ std::vector<CguShard> partition_ir_module(const ir::IrModule& module, const KirM
                 text.push_back('\n');
                 break;
             }
+            const auto found = source.locations.functions.find(fn.name);
+            if (found == source.locations.functions.end()) continue;
+            const auto& locations = found->second;
+            if (locations.first.line == 0 && locations.instructions.empty()) continue;
+            const auto file_key = [&](uint32_t file_id) {
+                const auto* path = source.locations.file(file_id);
+                return path && !path->empty() ? stable_source_file_key(*path)
+                                              : std::to_string(file_id);
+            };
+            text += "decl-loc ";
+            text += locations.file.empty() ? file_key(locations.first.file_id)
+                                           : stable_source_file_key(locations.file);
+            text.push_back(' ');
+            text += std::to_string(locations.first.line);
+            text.push_back(' ');
+            text += std::to_string(locations.first.column);
+            text.push_back('\n');
+            for (const auto& location : locations.instructions) {
+                text += "stmt-loc ";
+                text += file_key(location.file_id);
+                text.push_back(' ');
+                text += std::to_string(location.line);
+                text.push_back(' ');
+                text += std::to_string(location.column);
+                text.push_back('\n');
+            }
         }
         shard.key_source = std::move(text);
     }
