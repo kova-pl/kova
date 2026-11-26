@@ -116,6 +116,11 @@ add_library(keel_rt STATIC
 )
 target_include_directories(keel_rt PUBLIC include)
 set_target_properties(keel_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(MSVC)
+    target_compile_options(keel_rt PRIVATE /Gy)
+else()
+    target_compile_options(keel_rt PRIVATE -ffunction-sections -fdata-sections)
+endif()
 if(APPLE)
     # The runtime ships inside generated programs, whose deployment target can
     # be older than the compiler host and its LLVM and LLD dependencies.
