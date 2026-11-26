@@ -492,11 +492,12 @@ verify_fmt() {
 
 verify_runtime() {
     local module runtime="$root_dir/tests/fixtures/runtime_vthread"
-    for module in task sync io fs mem; do
+    for module in task sync io mem; do
         verify check "$root_dir/std/$module/$module.keel" 0
     done
+    verify_stage1 check "$root_dir/std/fs/fs.keel" 0
     verify run "$runtime/vthread_demo.keel" 0
-    verify run "$runtime/std_runtime_demo.keel" 0
+    verify_stage1 run "$runtime/std_runtime_demo.keel" 0
     verify run "$runtime/legacy_spawn_arena.keel" 0
     verify run "$root_dir/stage1/tests/native_spawn.keel" 0
     verify run "$root_dir/stage1/tests/generic_channel.keel" 0
@@ -526,6 +527,7 @@ verify_stdlib_batteries() {
     verify_stage1 run "$root_dir/tests/fixtures/std_json_typed_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_unique_resources_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_v02_integration_demo.keel" 0
+    verify_stage1 run "$root_dir/std/std_test.keel" 0
 }
 
 verify_core() {
@@ -623,7 +625,6 @@ if $stage0_only || [[ $gate == all ]]; then
         "$fixtures"/pos_*/main.keel
         "$examples"/*.keel
         "$examples/multifile_app/main.keel"
-        "$root_dir/std/std_test.keel"
         "$root_dir"/tests/pass/*.keel
     )
 else
