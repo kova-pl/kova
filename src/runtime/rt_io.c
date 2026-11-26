@@ -298,7 +298,12 @@ static bool socket_nonblocking(keel_socket_t fd) {
 #define KEEL_SOCKET_READ_LIMIT (16 * 1024 * 1024)
 #define KEEL_UDP_PAYLOAD_LIMIT 65507
 
+#if defined(__APPLE__)
+/* Two kqueue shards gave lower P99 at 64 persistent connections. */
+enum { DEFAULT_REACTOR_SHARDS = 2 };
+#else
 enum { DEFAULT_REACTOR_SHARDS = 4 };
+#endif
 static keel_reactor_t* default_reactor;
 static keel_reactor_t* reactor_create_shards(size_t count);
 
