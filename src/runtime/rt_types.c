@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_types.h"
 
 #include <stdatomic.h>
@@ -328,30 +329,60 @@ typedef struct {
     char* data;
     size_t len;
     size_t cap;
+    keel_chunk_mgr_t* arena;
 } keel_c_strbuf_t;
 
+extern void keel_trap(const char* msg);
+
 int64_t keel_buf_new(void) {
-    keel_c_strbuf_t* b = (keel_c_strbuf_t*)calloc(1, sizeof(keel_c_strbuf_t));
-    if (b) {
+    keel_chunk_mgr_t* arena = keel_mem_scoped_arena();
+    keel_c_strbuf_t* b;
+    if (arena) {
+        const size_t cap = 512;
+        b = keel_chunk_mgr_alloc_bytes(arena, sizeof(*b) + cap);
+        if (!b) {
+            keel_trap("out of memory creating scoped string buffer");
+            return 0;
+        }
+        *b = (keel_c_strbuf_t){.data = (char*)(b + 1), .cap = cap, .arena = arena};
+    } else {
+        b = calloc(1, sizeof(*b));
+        if (!b) return 0;
         b->cap = 64;
-        b->data = (char*)malloc(b->cap);
-        if (b->data) b->data[0] = '\0';
+        b->data = malloc(b->cap);
+        if (!b->data) { free(b); return 0; }
     }
+    b->data[0] = '\0';
     return (int64_t)(intptr_t)b;
 }
 
-static void keel_buf_ensure(keel_c_strbuf_t* b, size_t extra) {
-    if (b->len + extra + 1 <= b->cap) return;
-    size_t nc = b->cap * 2;
-    while (nc < b->len + extra + 1) nc *= 2;
-    char* nd = (char*)realloc(b->data, nc);
-    if (nd) { b->data = nd; b->cap = nc; }
+static bool keel_buf_ensure(keel_c_strbuf_t* b, size_t extra) {
+    if (extra < b->cap - b->len) return true;
+    if (extra >= SIZE_MAX - b->len) return false;
+    size_t need = b->len + extra + 1;
+    size_t cap = b->cap;
+    while (cap < need) cap = cap > SIZE_MAX / 2 ? need : cap * 2;
+    char* data;
+    if (b->arena) {
+        data = keel_chunk_mgr_alloc_bytes(b->arena, cap);
+        if (!data) return false;
+        memcpy(data, b->data, b->len + 1);
+    } else {
+        data = realloc(b->data, cap);
+        if (!data) return false;
+    }
+    b->data = data;
+    b->cap = cap;
+    return true;
 }
 
 void keel_buf_push_byte(int64_t h, int64_t ch) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     if (!b) return;
-    keel_buf_ensure(b, 1);
+    if (!keel_buf_ensure(b, 1)) {
+        keel_trap("out of memory growing string buffer");
+        return;
+    }
     b->data[b->len++] = (char)(ch & 0xFF);
     b->data[b->len] = '\0';
 }
@@ -360,7 +391,12 @@ void keel_buf_push_str(int64_t h, const char* s) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     if (!b || !s) return;
     size_t n = strlen(s);
-    keel_buf_ensure(b, n);
+    uintptr_t offset = (uintptr_t)s - (uintptr_t)b->data;
+    if (!keel_buf_ensure(b, n)) {
+        keel_trap("out of memory growing string buffer");
+        return;
+    }
+    if (offset < b->len) s = b->data + offset;
     memcpy(b->data + b->len, s, n);
     b->len += n;
     b->data[b->len] = '\0';
@@ -379,7 +415,7 @@ const char* keel_buf_as_str(int64_t h) {
 
 void keel_buf_free(int64_t h) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
-    if (!b) return;
+    if (!b || b->arena) return;
     free(b->data);
     free(b);
 }

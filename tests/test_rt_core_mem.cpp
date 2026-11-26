@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <semaphore>
+#include <string>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -648,6 +649,84 @@ static void test_scoped_strings() {
 #endif
 }
 
+static void test_scoped_byte_alignment() {
+    auto* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    keel_mem_push(arena);
+    auto* first = keel_rt_alloc_cstr(5);
+    auto* second = keel_rt_alloc_cstr(6);
+    auto object = keel_chunk_mgr_alloc(arena, 5);
+    auto* last = keel_rt_alloc_cstr(7);
+    check(first && second && object.ptr && last &&
+              reinterpret_cast<uintptr_t>(first) % 16 == 0 && second == first + 16 &&
+              reinterpret_cast<uintptr_t>(object.ptr) % 64 == 0 &&
+              last == static_cast<char*>(object.ptr) + 64,
+          "strings pack at 16 bytes and managed allocations retain their own aligned slots");
+    std::strcpy(first, "first");
+    std::strcpy(second, "second");
+    std::strcpy(last, "last");
+    check(keel_chunk_validate({second, object.generation}) && keel_borrow_write_begin_ref(object),
+          "packed strings validate and managed allocations remain borrowable");
+    std::memset(object.ptr, 0xab, 5);
+    keel_borrow_write_end(object.ptr);
+    check(std::strcmp(first, "first") == 0 && std::strcmp(second, "second") == 0 &&
+              std::strcmp(last, "last") == 0, "managed writes leave adjacent strings intact");
+    keel_mem_pop();
+    keel_chunk_mgr_dispose(arena);
+    check(!keel_chunk_validate({second, object.generation}), "packed strings retire with their arena");
+}
+
+static void test_scoped_string_buffers() {
+    const auto baseline = keel_global_chunk_pool_stats().checked_out;
+    const std::string payload(2'048, 'x');
+    int64_t heap = keel_buf_new();
+    check(heap && std::strcmp(keel_buf_as_str(heap), "") == 0, "heap buffer begins NUL-terminated");
+    keel_buf_push_str(heap, "heap");
+
+    auto* outer = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    auto* inner = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    keel_mem_push(outer);
+    int64_t scoped = keel_buf_new();
+    auto* initial = keel_buf_as_str(scoped);
+    check(scoped && initial[0] == '\0' &&
+              keel_chunk_from_ptr(initial) == outer->chunk &&
+              keel_chunk_from_ptr(reinterpret_cast<void*>(static_cast<uintptr_t>(scoped))) == outer->chunk,
+          "new scopes allocate both the buffer handle and initial bytes in the arena");
+    keel_buf_push_str(scoped, "prefix");
+    keel_buf_push_byte(scoped, ':');
+    keel_buf_push_i64(scoped, INT64_MIN);
+
+    keel_mem_push(inner);
+    auto inner_before = keel_chunk_mgr_stats(inner);
+    auto outer_before = keel_chunk_mgr_stats(outer);
+    keel_buf_push_str(scoped, payload.c_str());
+    keel_buf_push_str(heap, payload.c_str());
+    auto* expanded = keel_buf_as_str(scoped);
+    auto* heap_text = keel_buf_as_str(heap);
+    check(expanded != initial && std::string(expanded) == "prefix:-9223372036854775808" + payload &&
+              std::string(heap_text) == "heap" + payload, "growth preserves initialized bytes and the terminator");
+    check(keel_chunk_mgr_stats(inner).used_bytes == inner_before.used_bytes &&
+              keel_chunk_mgr_stats(outer).used_bytes > outer_before.used_bytes &&
+              keel_chunk_validate({const_cast<char*>(expanded), outer->generation}) &&
+              !keel_chunk_validate({const_cast<char*>(heap_text), inner->generation}),
+          "growth keeps the allocator selected at construction across nested scopes");
+    keel_buf_free(heap);
+    keel_mem_pop();
+    keel_chunk_mgr_dispose(inner);
+
+    check(keel_buf_clear(scoped) == 0 && expanded[0] == '\0', "scoped clear reuses its backing span");
+    keel_buf_push_str(scoped, "reused");
+    auto before_free = keel_chunk_mgr_stats(outer);
+    keel_buf_free(scoped);
+    check(std::strcmp(expanded, "reused") == 0 &&
+              keel_chunk_mgr_stats(outer).used_bytes == before_free.used_bytes,
+          "scoped free leaves the returned string valid until arena teardown");
+    auto generation = outer->generation;
+    keel_mem_pop();
+    keel_chunk_mgr_dispose(outer);
+    check(!keel_chunk_validate({const_cast<char*>(expanded), generation}) &&
+              keel_global_chunk_pool_stats().checked_out == baseline, "arena teardown reclaims the buffer storage");
+}
+
 static void test_slab_generations_and_borrows() {
     auto before = keel_global_chunk_pool_stats().checked_out;
     auto* pool = keel_pool_mgr_create(30'000);
@@ -1085,6 +1164,8 @@ int main() {
     test_chunk_and_budget_race();
     test_chunk_watermark_and_freeze();
     test_scoped_strings();
+    test_scoped_byte_alignment();
+    test_scoped_string_buffers();
     test_slab_generations_and_borrows();
     test_os_task_inherited_arena();
     test_migrating_context();

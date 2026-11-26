@@ -474,6 +474,7 @@ void keel_chunk_pool_destroy(keel_chunk_pool_t* pool) {
 }
 
 #define ARENA_ALIGNMENT 64
+#define ARENA_BYTE_ALIGNMENT 16
 #define ALIGN_TO(value, alignment) (((value) + (alignment) - 1) & ~((alignment) - 1))
 #define ARENA_START ALIGN_TO(sizeof(keel_chunk_hdr_t), ARENA_ALIGNMENT)
 #define SLAB_START ARENA_START
@@ -693,16 +694,17 @@ keel_chunk_mgr_stats_t keel_chunk_mgr_stats(const keel_chunk_mgr_t* mgr) {
     return stats;
 }
 
-static keel_managed_ref_t arena_alloc(arena_mgr_t* mgr, size_t size, bool shared, bool locked,
-                                      bool* needs_gate) {
+static keel_managed_ref_t arena_alloc(arena_mgr_t* mgr, size_t size, size_t alignment,
+                                      bool shared, bool locked, bool* needs_gate) {
     keel_managed_ref_t ref = {NULL, 0};
     arena_lease_t* lease = &mgr->lease;
     chunk_record_t* entry = mgr->current;
     keel_chunk_hdr_t* hdr = entry->base;
-    int64_t aligned = (int64_t)ALIGN_TO(size ? size : 1, ARENA_ALIGNMENT);
+    int64_t start = (int64_t)ALIGN_TO((size_t)hdr->used_bytes, alignment);
+    int64_t aligned = (int64_t)ALIGN_TO(size ? size : 1, alignment);
     bool oversized = size > ARENA_LARGE_THRESHOLD;
-    bool grow = oversized || hdr->used_bytes > (int64_t)KEEL_CHUNK_SIZE - aligned;
-    int64_t charge = aligned + (grow ? (int64_t)ARENA_START : 0);
+    bool grow = oversized || start > (int64_t)KEEL_CHUNK_SIZE - aligned;
+    int64_t charge = aligned + (grow ? (int64_t)ARENA_START : start - hdr->used_bytes);
     if (charge > mgr->public.budget_bytes - lease->stats.used_bytes) return ref;
     if (grow) {
         entry = !shared && !oversized ? take_cached_chunk(current_cache()) : NULL;
@@ -714,16 +716,17 @@ static keel_managed_ref_t arena_alloc(arena_mgr_t* mgr, size_t size, bool shared
         }
         bind_arena_chunk(mgr, entry, shared);
         hdr = entry->base;
+        start = ARENA_START;
     }
-    ref = (keel_managed_ref_t){(uint8_t*)hdr + hdr->used_bytes, hdr->generation};
-    hdr->used_bytes += aligned;
+    ref = (keel_managed_ref_t){(uint8_t*)hdr + start, hdr->generation};
+    hdr->used_bytes = start + aligned;
     ++hdr->live_objects;
     lease->stats.used_bytes += charge;
     ++lease->stats.live_objects;
     return ref;
 }
 
-keel_managed_ref_t keel_chunk_mgr_alloc(keel_chunk_mgr_t* mgr, size_t size) {
+static keel_managed_ref_t alloc_from_arena(keel_chunk_mgr_t* mgr, size_t size, size_t alignment) {
     keel_managed_ref_t ref = {NULL, 0};
     if (!mgr || size > SIZE_MAX - KEEL_CHUNK_SIZE - ARENA_START ||
         size > INT64_MAX - KEEL_CHUNK_SIZE) return ref;
@@ -733,7 +736,7 @@ keel_managed_ref_t keel_chunk_mgr_alloc(keel_chunk_mgr_t* mgr, size_t size) {
     bool needs_gate = false;
     enum arena_state state = admit_arena(lease, owner);
     if (state == ARENA_PRIVATE_BUSY || state == ARENA_SHARED_BUSY) {
-        ref = arena_alloc(impl, size, state == ARENA_SHARED_BUSY, false, &needs_gate);
+        ref = arena_alloc(impl, size, alignment, state == ARENA_SHARED_BUSY, false, &needs_gate);
         leave_arena(lease, state);
         if (!needs_gate) return ref;
     } else if (state != ARENA_PRIVATE) {
@@ -743,11 +746,19 @@ keel_managed_ref_t keel_chunk_mgr_alloc(keel_chunk_mgr_t* mgr, size_t size) {
     state = admit_arena(lease, true);
     if (!owner && state == ARENA_PRIVATE_BUSY) state = share_arena(lease);
     if (state == ARENA_PRIVATE_BUSY || state == ARENA_SHARED_BUSY) {
-        ref = arena_alloc(impl, size, state == ARENA_SHARED_BUSY, true, &needs_gate);
+        ref = arena_alloc(impl, size, alignment, state == ARENA_SHARED_BUSY, true, &needs_gate);
         leave_arena(lease, state);
     }
     unlock_chunks();
     return ref;
+}
+
+keel_managed_ref_t keel_chunk_mgr_alloc(keel_chunk_mgr_t* mgr, size_t size) {
+    return alloc_from_arena(mgr, size, ARENA_ALIGNMENT);
+}
+
+void* keel_chunk_mgr_alloc_bytes(keel_chunk_mgr_t* mgr, size_t size) {
+    return alloc_from_arena(mgr, size, ARENA_BYTE_ALIGNMENT).ptr;
 }
 
 static bool arena_contains(const keel_chunk_hdr_t* hdr, const void* ptr) {

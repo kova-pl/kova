@@ -91,6 +91,11 @@ void* keel_mem_current(void);
 void keel_mem_push(void* mgr);
 void keel_mem_pop(void);
 bool keel_mem_has_scoped_arena(void);
+/* Runtime helpers for byte buffers. Capture the scope at construction so
+ * later growth uses the same arena. Byte allocations have 16-byte alignment
+ * and may be validated by generation, but do not have distinct borrow slots. */
+keel_chunk_mgr_t* keel_mem_scoped_arena(void);
+void* keel_chunk_mgr_alloc_bytes(keel_chunk_mgr_t* mgr, size_t size);
 /* Allocate len bytes plus room for a terminator. Outside a scope the caller
  * owns the heap allocation. Inside a scope the arena owns it. */
 char* keel_rt_alloc_cstr(size_t len);

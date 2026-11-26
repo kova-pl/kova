@@ -300,20 +300,20 @@ void* keel_arena_alloc(void* mgr, int64_t size) {
     return ref.ptr;
 }
 
-static keel_chunk_mgr_t* scoped_arena(void) {
+keel_chunk_mgr_t* keel_mem_scoped_arena(void) {
     keel_current_carrier_t carrier = keel_current_carrier();
     if (!carrier.hooks->is_coro && !g_tls_scopes.mem_depth) return NULL;
     return keel_current_frame()->mem_mgr;
 }
 
 bool keel_mem_has_scoped_arena(void) {
-    return scoped_arena() != NULL;
+    return keel_mem_scoped_arena() != NULL;
 }
 
 char* keel_rt_alloc_cstr(size_t len) {
     if (len == SIZE_MAX) return NULL;
-    keel_chunk_mgr_t* arena = scoped_arena();
-    return arena ? keel_chunk_mgr_alloc(arena, len + 1).ptr : malloc(len + 1);
+    keel_chunk_mgr_t* arena = keel_mem_scoped_arena();
+    return arena ? keel_chunk_mgr_alloc_bytes(arena, len + 1) : malloc(len + 1);
 }
 
 const char* keel_str_concat(const char* a, const char* b) {

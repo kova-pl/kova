@@ -37,6 +37,17 @@ const uint8_t* keel_str_data(const keel_str_t* s);
 keel_str_t keel_str_slice(keel_str_t s, size_t start, size_t end, bool* ok);
 bool keel_str_eq(keel_str_t a, keel_str_t b);
 
+/* A scoped buffer and its string storage belong to the arena active at
+ * creation. Outside a scope, release the buffer with keel_buf_free.
+ * The string view is NUL-terminated and may change when the buffer is edited. */
+int64_t keel_buf_new(void);
+void keel_buf_push_byte(int64_t h, int64_t ch);
+void keel_buf_push_str(int64_t h, const char* s);
+void keel_buf_push_i64(int64_t h, int64_t v);
+const char* keel_buf_as_str(int64_t h);
+void keel_buf_free(int64_t h);
+int64_t keel_buf_clear(int64_t h);
+
 // Managed Vec[i64] with iterator read-borrow guard
 typedef struct {
     int64_t* data;
