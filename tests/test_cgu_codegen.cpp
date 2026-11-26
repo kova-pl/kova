@@ -1,0 +1,258 @@
+#include "keel/codegen/kir_backend.h"
+#include "keel/codegen/llvm_backend.hpp"
+
+#include <cstdlib>
+#include <charconv>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <string_view>
+
+#if defined(_WIN32)
+#include <process.h>
+#define KEEL_GETPID _getpid
+#else
+#include <unistd.h>
+#define KEEL_GETPID getpid
+#endif
+
+extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* out_exe_path,
+                                            const char* keep_obj_path, int64_t opt_level,
+                                            int64_t link_self_backend, const char* link_libraries,
+                                            int64_t verify_llvm, int64_t retain_debug_obj);
+extern "C" const char* keel_backend_last_timings_json(void);
+
+namespace {
+
+int failures = 0;
+
+void check(bool condition, const std::string& label) {
+    std::cout << (condition ? "PASS " : "FAIL ") << label << '\n';
+    if (!condition) ++failures;
+}
+
+int64_t json_integer(std::string_view json, std::string_view key) {
+    const auto needle = "\"" + std::string(key) + "\":";
+    const auto position = json.find(needle);
+    if (position == std::string_view::npos) return -1;
+    const auto start = position + needle.size();
+    const auto end = json.find_first_of(",}", start);
+    if (end == std::string_view::npos) return -1;
+    int64_t value = 0;
+    const auto text = json.substr(start, end - start);
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (result.ec != std::errc{}) return -1;
+    return value;
+}
+
+std::string read_text(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    std::ostringstream contents;
+    contents << input.rdbuf();
+    return contents.str();
+}
+
+std::string build_synthetic_kir(bool mutate_helper) {
+    std::ostringstream kir;
+    kir << "KIR 2\n";
+    for (int function = 0; function < 200; ++function) {
+        kir << "FN helper_" << function << " i64 x:i64\n";
+        for (int step = 0; step < 50; ++step) {
+            int value = step + 1;
+            if (mutate_helper && function == 97 && step == 0) value += 1;
+            kir << "LET v" << step << " i64 (bin + "
+                << (step == 0 ? "(var x)" : "(var v" + std::to_string(step - 1) + ")")
+                << " (int " << value << "))\n";
+        }
+        if (function + 1 < 200)
+            kir << "RET (call helper_" << (function + 1) << " (var v49))\n";
+        else
+            kir << "RET (var v49)\n";
+        kir << "ENDFN\n";
+    }
+    kir << "FN main i64\n";
+    kir << "LET result i64 (call helper_0 (int 1))\n";
+    kir << "EXPR (call print_i64 (var result))\n";
+    kir << "RET (int 0)\n";
+    kir << "ENDFN\n";
+    return kir.str();
+}
+
+int run_and_capture(const std::filesystem::path& executable, std::string& output) {
+    const auto capture = executable.string() + ".stdout";
+    const auto command = "\"" + executable.string() + "\" > \"" + capture + "\" 2>&1";
+    const int raw = std::system(command.c_str());
+#if defined(_WIN32)
+    const int code = raw;
+#else
+    const int code = raw == -1 ? -1 : (raw >> 8) & 0xff;
+#endif
+    output = read_text(capture);
+    std::error_code error;
+    std::filesystem::remove(capture, error);
+    return code;
+}
+
+struct LinkResult {
+    int code = -1;
+    int64_t total = 0;
+    int64_t hits = 0;
+    int64_t misses = 0;
+    double codegen_ms = 0;
+    std::string timings;
+};
+
+LinkResult build_kir(const std::string& kir, const std::filesystem::path& executable,
+                     const char* keep_object) {
+    const int code = static_cast<int>(keel_backend_link_kir_ex(
+        kir.c_str(), executable.string().c_str(), keep_object, 0, 0, nullptr, 0, 0));
+    LinkResult result;
+    result.code = code;
+    result.timings = keel_backend_last_timings_json();
+    result.total = json_integer(result.timings, "cgu_total");
+    result.hits = json_integer(result.timings, "cgu_hits");
+    result.misses = json_integer(result.timings, "cgu_misses");
+    result.codegen_ms = static_cast<double>(json_integer(result.timings, "llvm_codegen_us")) / 1000.0;
+    return result;
+}
+
+void test_kir_source_locations(const std::filesystem::path& work) {
+    constexpr std::string_view kir = R"(KIR 2
+; ordinary comments are ignored
+; @file 0 "alpha.keel"
+; @note ignored
+; @loc 0 3 5
+FN main i64
+; @loc 0 7 9
+LET x i64 (int 41)
+; @loc 0 8 3
+EXPR (call print_i64 (bin + (var x) (int 1)))
+RET (int 0)
+ENDFN
+)";
+    keel::sema::TypePool types;
+    keel::ir::IrModule module;
+    keel::codegen::KirSourceLocationTable locations;
+    std::string error;
+    const bool parsed = keel::codegen::deserialize_kir_module(kir, types, module, error, &locations);
+    check(parsed, "KIR comments with @file/@loc parse cleanly");
+    if (!parsed) {
+        std::cerr << error << '\n';
+        return;
+    }
+    check(locations.files.size() == 1 && locations.files[0] == "alpha.keel",
+          "@file records the source path");
+    const auto function = locations.functions.find("main");
+    check(function != locations.functions.end(), "@loc attaches to the current function");
+    if (function != locations.functions.end()) {
+        check(function->second.file == "alpha.keel", "function location resolves its file id");
+        check(function->second.first.file_id == 0 && function->second.first.line == 3 &&
+                  function->second.first.column == 5,
+              "function keeps its declaration source location");
+        check(function->second.instructions.size() == 2,
+              "all function source locations are retained");
+    }
+
+    const auto executable = work / "loc-exec";
+    const auto built = build_kir(std::string(kir), executable, nullptr);
+    check(built.code == 0, "KIR with ignored comments compiles");
+    if (built.code == 0) {
+        std::string output;
+        const int code = run_and_capture(executable, output);
+        check(code == 0 && output == "42\n", "ignored KIR comments preserve execution semantics");
+    }
+}
+
+}  // namespace
+
+int main() {
+    namespace fs = std::filesystem;
+    const auto work = fs::temp_directory_path() /
+        ("keel-cgu-test-" + std::to_string(static_cast<long long>(KEEL_GETPID())));
+    std::error_code error;
+    fs::remove_all(work, error);
+    fs::create_directories(work, error);
+
+    const auto cache = work / "global-cache";
+#if defined(_WIN32)
+    _putenv_s("KEEL_GLOBAL_CACHE_DIR", cache.string().c_str());
+    _putenv_s("KEEL_CGU_COUNT", "");
+#else
+    setenv("KEEL_GLOBAL_CACHE_DIR", cache.string().c_str(), 1);
+    unsetenv("KEEL_CGU_COUNT");
+#endif
+
+    test_kir_source_locations(work);
+
+    const auto original = build_synthetic_kir(false);
+    const auto mutated = build_synthetic_kir(true);
+    const auto single_exe = work / "single";
+    const auto single_obj = work / "single.o";
+    const auto sharded_exe = work / "sharded";
+    const auto mutated_exe = work / "mutated";
+    const auto mutated_single_exe = work / "mutated-single";
+    const auto mutated_single_obj = work / "mutated-single.o";
+
+    const auto single = build_kir(original, single_exe, single_obj.string().c_str());
+    check(single.code == 0 && single.total == 0, "single-object Debug build succeeds without CGUs");
+    std::string single_output;
+    const int single_exit = single.code == 0 ? run_and_capture(single_exe, single_output) : -1;
+    check(single_exit == 0 && !single_output.empty(), "single-object build runs");
+
+    const auto cold = build_kir(original, sharded_exe, nullptr);
+    check(cold.code == 0, "cold parallel CGU build succeeds");
+    check(cold.total >= 8, "cold build uses at least 8 CGU shards");
+    check(cold.hits == 0 && cold.misses == cold.total, "cold build compiles every shard");
+    std::string sharded_output;
+    const int sharded_exit = cold.code == 0 ? run_and_capture(sharded_exe, sharded_output) : -1;
+    check(sharded_exit == single_exit && sharded_output == single_output,
+          "sharded CGU output and exit code match the single-module build");
+
+    const auto warm = build_kir(original, sharded_exe, nullptr);
+    check(warm.code == 0 && warm.hits == warm.total && warm.misses == 0,
+          "unchanged rebuild hits every CGU object");
+
+    std::string relocated = original;
+    relocated.insert(6, "; @file 0 \"/tmp/other-workspace/src/module.keel\"\n");
+    const auto relocated_build = build_kir(relocated, work / "relocated", nullptr);
+    check(relocated_build.code == 0 && relocated_build.hits == warm.total &&
+              relocated_build.misses == 0,
+          "location path changes reuse normalized CGU objects");
+
+    const auto changed = build_kir(mutated, mutated_exe, nullptr);
+    const auto mutated_single =
+        build_kir(mutated, mutated_single_exe, mutated_single_obj.string().c_str());
+    check(changed.code == 0 && mutated_single.code == 0,
+          "mutated Debug builds succeed in sharded and single modes");
+    check(changed.misses == 1 && changed.hits == changed.total - 1,
+          "mutating one function recompiles exactly one CGU");
+    check(changed.codegen_ms <= 180.0,
+          "mutated CGU LLVM codegen stays <= 180ms (" + std::to_string(changed.codegen_ms) + "ms)");
+
+    std::string changed_output;
+    std::string changed_single_output;
+    const int changed_exit = changed.code == 0 ? run_and_capture(mutated_exe, changed_output) : -1;
+    const int changed_single_exit = mutated_single.code == 0
+        ? run_and_capture(mutated_single_exe, changed_single_output) : -1;
+    check(changed_exit == changed_single_exit && changed_output == changed_single_output,
+          "mutated sharded build matches its single-module build");
+    check(changed_output != single_output, "the one-function mutation changes program output");
+
+    std::cout << "CGU cold: total=" << cold.total << " hits=" << cold.hits
+              << " misses=" << cold.misses << " codegen_ms=" << cold.codegen_ms << '\n';
+    std::cout << "CGU single: total=" << single.total << " codegen_ms=" << single.codegen_ms << '\n';
+    std::cout << "CGU warm: total=" << warm.total << " hits=" << warm.hits
+              << " misses=" << warm.misses << " codegen_ms=" << warm.codegen_ms << '\n';
+    std::cout << "CGU edit: total=" << changed.total << " hits=" << changed.hits
+              << " misses=" << changed.misses << " codegen_ms=" << changed.codegen_ms << '\n';
+
+    fs::remove_all(work, error);
+    if (failures != 0) {
+        std::cerr << failures << " CGU test(s) failed\n";
+        return 1;
+    }
+    std::cout << "All CGU codegen tests passed\n";
+    return 0;
+}
