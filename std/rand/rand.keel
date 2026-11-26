@@ -1,0 +1,176 @@
+//! Operating-system randomness and a deterministic xoshiro256** generator.
+
+package std.rand
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+
+extern "c" fn keel_crypto_random_buffer(out: i64) -> i32
+
+pub enum RandErr {
+    InvalidRange,
+    EmptyCollection,
+    SystemEntropy,
+}
+
+pub struct Csprng {}
+
+impl Csprng {
+    pub fn bytes(len: i64) -> Result[ByteBuffer, RandErr] {
+        if len < 0 {
+            return Err(RandErr.InvalidRange)
+        }
+        let output = Bytes.with_capacity(len) catch |_| { return Err(RandErr.SystemEntropy) }
+        let status = unsafe { keel_crypto_random_buffer(output.runtime_handle()) }
+        if status != 0 {
+            output.destroy()
+            return Err(RandErr.SystemEntropy)
+        }
+        return Ok(output)
+    }
+
+    pub fn fill(buf: ByteBuffer) -> Result[void, RandErr] {
+        let status = unsafe { keel_crypto_random_buffer(buf.runtime_handle()) }
+        if status != 0 {
+            return Err(RandErr.SystemEntropy)
+        }
+        return Ok(void)
+    }
+
+    pub fn next_u64() -> Result[u64, RandErr] {
+        let bytes = try Csprng.bytes(8)
+        defer bytes.destroy()
+        let mut value: u64 = 0
+        let mut index = 0
+        while index < 8 {
+            let byte = (bytes.at(index) orelse { return Err(RandErr.SystemEntropy) }) as u64
+            value |= byte << ((index * 8) as u64)
+            index += 1
+        }
+        return Ok(value)
+    }
+
+    pub fn next_i64() -> Result[i64, RandErr] {
+        return Ok((try Csprng.next_u64()) as i64)
+    }
+
+    pub fn token_hex(num_bytes: i64) -> Result[String, RandErr] {
+        if num_bytes < 0 || num_bytes > 4611686018427387903 {
+            return Err(RandErr.InvalidRange)
+        }
+        let random = try Csprng.bytes(num_bytes)
+        defer random.destroy()
+        let output = Bytes.with_capacity(num_bytes * 2) catch |_| { return Err(RandErr.SystemEntropy) }
+        defer output.destroy()
+        let mut index = 0
+        while index < num_bytes {
+            let byte = (random.at(index) orelse { return Err(RandErr.SystemEntropy) }) as i64
+            let high_nibble = byte >> 4
+            let low_nibble = byte & 15
+            let high = if high_nibble < 10 { high_nibble + 48 } else { high_nibble + 87 }
+            let low = if low_nibble < 10 { low_nibble + 48 } else { low_nibble + 87 }
+            output.push_byte(high as u8) catch |_| { return Err(RandErr.SystemEntropy) }
+            output.push_byte(low as u8) catch |_| { return Err(RandErr.SystemEntropy) }
+            index += 1
+        }
+        let text = output.to_str() catch |_| { return Err(RandErr.SystemEntropy) }
+        return Ok(text)
+    }
+}
+
+struct SplitMixStep {
+    value: u64,
+    state: u64,
+}
+
+fn splitmix_step(state: u64) -> SplitMixStep {
+    let next = state.wrapping_add(0x9e3779b97f4a7c15)
+    let mut value = next
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb)
+    value = value ^ (value >> 31)
+    return SplitMixStep { value: value, state: next }
+}
+
+fn rotl64(value: u64, bits: u64) -> u64 {
+    return (value << bits) | (value >> ((64 as u64) - bits))
+}
+
+pub struct Rng {
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+}
+
+impl Rng {
+    pub fn seeded(seed: u64) -> Rng {
+        let first = splitmix_step(seed)
+        let second = splitmix_step(first.state)
+        let third = splitmix_step(second.state)
+        let fourth = splitmix_step(third.state)
+        return Rng { s0: first.value, s1: second.value, s2: third.value, s3: fourth.value }
+    }
+
+    pub fn from_os() -> Result[Rng, RandErr] {
+        return Ok(Rng.seeded(try Csprng.next_u64()))
+    }
+
+    pub fn next_u64(mut self) -> u64 {
+        let result = rotl64(self.s1.wrapping_mul(5), 7).wrapping_mul(9)
+        let shifted = self.s1 << 17
+        self.s2 = self.s2 ^ self.s0
+        self.s3 = self.s3 ^ self.s1
+        self.s1 = self.s1 ^ self.s2
+        self.s0 = self.s0 ^ self.s3
+        self.s2 = self.s2 ^ shifted
+        self.s3 = rotl64(self.s3, 45)
+        return result
+    }
+
+    pub fn next_i64(mut self) -> i64 {
+        return self.next_u64() as i64
+    }
+
+    pub fn next_bool(mut self) -> bool {
+        return (self.next_u64() >> 63) != 0
+    }
+
+    pub fn next_f64(mut self) -> f64 {
+        let value = self.next_u64() >> 11
+        return (value as f64) * (1.0 / 9007199254740992.0)
+    }
+
+    pub fn range_i64(mut self, min_inclusive: i64, max_exclusive: i64) -> Result[i64, RandErr] {
+        if min_inclusive >= max_exclusive {
+            return Err(RandErr.InvalidRange)
+        }
+        let span = (max_exclusive as u64).wrapping_sub(min_inclusive as u64)
+        let zero: u64 = 0
+        let threshold = zero.wrapping_sub(span) % span
+        let mut sample = self.next_u64()
+        while sample < threshold {
+            sample = self.next_u64()
+        }
+        return Ok((min_inclusive as u64).wrapping_add(sample % span) as i64)
+    }
+
+    pub fn choose_index(mut self, len: i64) -> Result[i64, RandErr] {
+        if len <= 0 {
+            return Err(RandErr.EmptyCollection)
+        }
+        return self.range_i64(0, len)
+    }
+
+    pub fn shuffle_i64(mut self, items: Vec[i64]) -> void {
+        let mut index = items.len() - 1
+        while index > 0 {
+            let selected = self.range_i64(0, index + 1) catch |_| { return }
+            let left = items.get(index) orelse { return }
+            let right = items.get(selected) orelse { return }
+            let _ = items.set(index, right)
+            let _ = items.set(selected, left)
+            index -= 1
+        }
+    }
+}
