@@ -1,0 +1,33 @@
+#pragma once
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* A Bytes handle owns its allocation. Borrowed spans are valid until mutation
+ * or destruction. The owner must exclude those operations during span I/O. */
+int64_t keel_bytes_create(int64_t capacity);
+int64_t keel_bytes_from_str(const char* text);
+void keel_bytes_destroy(int64_t handle);
+int64_t keel_bytes_len(int64_t handle);
+int64_t keel_bytes_capacity(int64_t handle);
+char* keel_bytes_data(int64_t handle);
+/* For a fresh receive buffer after its prefix has been initialized by I/O. */
+void keel_bytes_commit(int64_t handle, int64_t length);
+int32_t keel_bytes_push(int64_t handle, int64_t byte);
+int32_t keel_bytes_append(int64_t handle, int64_t source);
+int32_t keel_bytes_append_str(int64_t handle, const char* text);
+int64_t keel_bytes_at(int64_t handle, int64_t index);
+int32_t keel_bytes_set(int64_t handle, int64_t index, int64_t byte);
+int64_t keel_bytes_slice(int64_t handle, int64_t start, int64_t end);
+int32_t keel_bytes_eq(int64_t left, int64_t right);
+int32_t keel_bytes_valid_text(int64_t handle);
+/* Returns a Keel-runtime string or NULL on invalid text or allocation failure. */
+const char* keel_bytes_to_str(int64_t handle);
+int32_t keel_bytes_has_text(const char* text);
+
+#ifdef __cplusplus
+}
+#endif

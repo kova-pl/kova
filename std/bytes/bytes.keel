@@ -1,0 +1,110 @@
+//! Owned byte buffers and checked UTF-8 conversion.
+
+package std.bytes
+
+extern "c" fn keel_bytes_create(capacity: i64) -> i64
+extern "c" fn keel_bytes_from_str(text: String) -> i64
+extern "c" fn keel_bytes_destroy(handle: i64) -> void
+extern "c" fn keel_bytes_len(handle: i64) -> i64
+extern "c" fn keel_bytes_capacity(handle: i64) -> i64
+extern "c" fn keel_bytes_push(handle: i64, byte: i64) -> i32
+extern "c" fn keel_bytes_append(handle: i64, source: i64) -> i32
+extern "c" fn keel_bytes_append_str(handle: i64, text: String) -> i32
+extern "c" fn keel_bytes_at(handle: i64, index: i64) -> i64
+extern "c" fn keel_bytes_set(handle: i64, index: i64, byte: i64) -> i32
+extern "c" fn keel_bytes_slice(handle: i64, start: i64, end: i64) -> i64
+extern "c" fn keel_bytes_eq(left: i64, right: i64) -> i32
+extern "c" fn keel_bytes_valid_text(handle: i64) -> i32
+extern "c" fn keel_bytes_to_str(handle: i64) -> String
+extern "c" fn keel_bytes_has_text(text: String) -> i32
+
+pub enum BytesErr {
+    InvalidCapacity,
+    OutOfBounds,
+    InvalidText,
+    OutOfMemory,
+}
+
+// Copies of the handle alias the same buffer. Destroy once, after all uses.
+// Operations on a buffer must be serialized, including socket I/O.
+pub struct Bytes {
+    handle: i64,
+}
+
+impl Bytes {
+    pub fn create() -> Result[Bytes, BytesErr] {
+        return Bytes.with_capacity(0)
+    }
+
+    pub fn with_capacity(capacity: i64) -> Result[Bytes, BytesErr] {
+        if capacity < 0 { return Err(BytesErr.InvalidCapacity) }
+        return Bytes.from_runtime(unsafe { keel_bytes_create(capacity) })
+    }
+
+    pub fn from_str(text: String) -> Result[Bytes, BytesErr] {
+        return Bytes.from_runtime(unsafe { keel_bytes_from_str(text) })
+    }
+
+    fn from_runtime(handle: i64) -> Result[Bytes, BytesErr] {
+        if handle == 0 { return Err(BytesErr.OutOfMemory) }
+        return Ok(Bytes { handle: handle })
+    }
+
+    // Borrow for a runtime call. The buffer must outlive the call.
+    pub fn runtime_handle(self) -> i64 {
+        return self.handle
+    }
+
+    pub fn len(self) -> i64 { return unsafe { keel_bytes_len(self.handle) } }
+    pub fn capacity(self) -> i64 { return unsafe { keel_bytes_capacity(self.handle) } }
+    pub fn is_empty(self) -> bool { return self.len() == 0 }
+
+    pub fn push_byte(self, byte: u8) -> Result[void, BytesErr] {
+        if unsafe { keel_bytes_push(self.handle, byte as i64) } == 0 { return Err(BytesErr.OutOfMemory) }
+        return Ok(void)
+    }
+
+    pub fn append_bytes(self, source: Bytes) -> Result[void, BytesErr] {
+        if unsafe { keel_bytes_append(self.handle, source.handle) } == 0 { return Err(BytesErr.OutOfMemory) }
+        return Ok(void)
+    }
+
+    pub fn append_str(self, text: String) -> Result[void, BytesErr] {
+        if unsafe { keel_bytes_append_str(self.handle, text) } == 0 { return Err(BytesErr.OutOfMemory) }
+        return Ok(void)
+    }
+
+    pub fn at(self, index: i64) -> Option[u8] {
+        let value = unsafe { keel_bytes_at(self.handle, index) }
+        if value < 0 { return None }
+        return Some(value as u8)
+    }
+
+    pub fn set(self, index: i64, byte: u8) -> Result[void, BytesErr] {
+        if unsafe { keel_bytes_set(self.handle, index, byte as i64) } == 0 { return Err(BytesErr.OutOfBounds) }
+        return Ok(void)
+    }
+
+    // Half-open byte range. The returned buffer owns a copy.
+    pub fn slice(self, start: i64, end: i64) -> Result[Bytes, BytesErr] {
+        if start < 0 || end < start || end > self.len() { return Err(BytesErr.OutOfBounds) }
+        return Bytes.from_runtime(unsafe { keel_bytes_slice(self.handle, start, end) })
+    }
+
+    pub fn eq(self, other: Bytes) -> bool {
+        return unsafe { keel_bytes_eq(self.handle, other.handle) } == 1
+    }
+
+    pub fn to_str(self) -> Result[String, BytesErr] {
+        let text = unsafe { keel_bytes_to_str(self.handle) }
+        if unsafe { keel_bytes_has_text(text) } == 0 {
+            if unsafe { keel_bytes_valid_text(self.handle) } == 0 { return Err(BytesErr.InvalidText) }
+            return Err(BytesErr.OutOfMemory)
+        }
+        return Ok(text)
+    }
+
+    pub fn destroy(self) -> void {
+        unsafe { keel_bytes_destroy(self.handle) }
+    }
+}
