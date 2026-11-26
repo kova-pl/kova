@@ -27,19 +27,13 @@ if [[ $# -gt 2 || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?$
 fi
 
 name="keel-v$version-$os-$arch"
-work=$(mktemp -d "${TMPDIR:-/tmp}/keel-package.XXXXXXXX")
+work=$(mktemp -d "$build/keel-package.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 package="$work/$name"
 mkdir -p "$package/bin" "$package/lib"
 suffix=
 [[ "$os" != windows ]] || suffix=.exe
 install -m 755 "$build/keelc$suffix" "$package/bin/keelc$suffix"
-for compiler in keelc-stage1 keelc-s1; do
-    if [[ -f "$build/$compiler$suffix" ]]; then
-        install -m 755 "$build/$compiler$suffix" "$package/bin/keelc-stage1$suffix"
-        break
-    fi
-done
 runtime="$build/libkeel_rt.a"
 if [[ "$os" == windows && ! -f "$runtime" ]]; then runtime="$build/keel_rt.lib"; fi
 install -m 644 "$runtime" "$package/lib/libkeel_rt.a"
@@ -87,10 +81,9 @@ bundle_macho() {
 }
 
 if [[ "$os" == macos ]]; then
-    for binary in "$package"/bin/*; do
-        bundle_macho "$binary" "$binary" '@loader_path/../lib'
-    done
+    bundle_macho "$package/bin/keelc" "$package/bin/keelc" '@loader_path/../lib'
 fi
+install -m 755 "$package/bin/keelc$suffix" "$package/bin/keelc-stage1$suffix"
 
 archive="$name.tar.gz"
 tar -czf "$work/$archive" -C "$work" "$name"
@@ -98,8 +91,11 @@ mkdir "$work/unpacked" "$work/clean"
 tar -xzf "$work/$archive" -C "$work/unpacked"
 (
     cd "$work/clean"
+    export TMPDIR="$work/clean"
     compiler="$work/unpacked/$name/bin/keelc$suffix"
+    "$compiler" --version | grep -E '^keelc [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
     "$compiler" init smoke
+    "$compiler" fetch smoke --offline
     cat > smoke/src/main.keel <<'KEEL'
 package smoke
 import std.sync
@@ -113,6 +109,14 @@ KEEL
     "$compiler" build smoke
     "$compiler" run smoke
     "$compiler" test smoke
+    "$compiler" check smoke --emit-sema-json | python3 -c '
+import json, sys
+snapshot = json.load(sys.stdin)
+assert snapshot["schema_version"] == 1 and not snapshot["diagnostics"]
+assert any("/unpacked/" in file["path"] and file["path"].endswith("/std/sync/sync.keel")
+           for file in snapshot["files"]), "expected the bundled std.sync"
+'
+    node "$root/editors/vscode/test_lsp_stdio.mjs" "$compiler"
 )
 
 dist=${KEEL_DIST_DIR:-"$root/dist"}

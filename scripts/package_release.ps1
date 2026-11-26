@@ -21,7 +21,7 @@ if ($Version -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?\z') {
 $name = "keel-v$Version-windows-x86_64"
 $archiveName = "$name.zip"
 $dist = if ($env:KEEL_DIST_DIR) { $env:KEEL_DIST_DIR } else { Join-Path $root 'dist' }
-$work = Join-Path ([System.IO.Path]::GetTempPath()) ("keel-package-" + [guid]::NewGuid().ToString('N'))
+$work = Join-Path $build ("keel-package-" + [guid]::NewGuid().ToString('N'))
 $package = Join-Path $work $name
 $archive = Join-Path $work $archiveName
 
@@ -31,13 +31,7 @@ try {
     New-Item -ItemType Directory -Path $bin, $lib | Out-Null
 
     Copy-Item -LiteralPath (Join-Path $build 'keelc.exe') -Destination $bin
-    foreach ($stage1 in @('keelc-stage1.exe', 'keelc-s1.exe')) {
-        $candidate = Join-Path $build $stage1
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-            Copy-Item -LiteralPath $candidate -Destination (Join-Path $bin 'keelc-stage1.exe')
-            break
-        }
-    }
+    Copy-Item -LiteralPath (Join-Path $bin 'keelc.exe') -Destination (Join-Path $bin 'keelc-stage1.exe')
 
     $runtime = Join-Path $build 'keel_rt.lib'
     if (-not (Test-Path -LiteralPath $runtime -PathType Leaf)) {
@@ -56,10 +50,21 @@ try {
     New-Item -ItemType Directory -Path $clean | Out-Null
 
     $compiler = Join-Path $unpacked "$name/bin/keelc.exe"
+    $priorTmp = $env:TMP
+    $priorTemp = $env:TEMP
+    $env:TMP = $clean
+    $env:TEMP = $clean
     Push-Location -LiteralPath $clean
     try {
+        $versionLine = & $compiler --version
+        if ($LASTEXITCODE -ne 0 -or $versionLine -cnotmatch '^keelc [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$') {
+            throw "Package smoke expected Stage-1 keelc, got '$versionLine'."
+        }
+        Write-Host $versionLine
         & $compiler init smoke
         if ($LASTEXITCODE -ne 0) { throw "Package smoke init failed ($LASTEXITCODE)." }
+        & $compiler fetch smoke --offline
+        if ($LASTEXITCODE -ne 0) { throw "Package smoke offline fetch failed ($LASTEXITCODE)." }
         @'
 package smoke
 import std.sync
@@ -75,9 +80,18 @@ pub fn main() -> i64 {
             & $compiler $command smoke
             if ($LASTEXITCODE -ne 0) { throw "Package smoke $command failed ($LASTEXITCODE)." }
         }
+        $snapshot = & $compiler check smoke --emit-sema-json | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $snapshot.schema_version -ne 1 -or $snapshot.diagnostics.Count -ne 0 -or
+            -not ($snapshot.files | Where-Object { $_.path -like '*/unpacked/*/std/sync/sync.keel' })) {
+            throw 'Package smoke expected the bundled std.sync in the semantic snapshot.'
+        }
+        & node (Join-Path $root 'editors/vscode/test_lsp_stdio.mjs') $compiler
+        if ($LASTEXITCODE -ne 0) { throw "Package smoke LSP failed ($LASTEXITCODE)." }
     }
     finally {
         Pop-Location
+        $env:TMP = $priorTmp
+        $env:TEMP = $priorTemp
     }
 
     $checksum = Join-Path $work 'SHA256SUMS.txt'
