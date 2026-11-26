@@ -656,12 +656,15 @@ private:
             visiting_.erase(source);
             return false;
         }
+        alias_names_[alias] = package.name;
 
         LockEntry entry;
         entry.name = package.name;
         entry.version = package.version;
         entry.fingerprint = package.fingerprint;
-        entry.url = "path:" + fs::path(dep.path).lexically_normal().generic_string();
+        auto relative = source.lexically_relative(root_);
+        if (relative.empty()) relative = fs::path(dep.path).lexically_normal();
+        entry.url = "path:" + relative.generic_string();
         entry.hash = fetch_path_digest(source, error);
         if (!error.empty()) {
             visiting_.erase(source);
@@ -682,7 +685,7 @@ private:
 
     bool visit_dependencies(const fs::path& dir, const Manifest& package,
                             std::map<std::string, std::string>& dependencies, std::string& error) {
-        for (const auto* group : {&package.deps, &package.dev_deps, &package.build_deps}) {
+        for (const auto* group : {&package.deps, &package.build_deps}) {
             for (const auto& [alias, dep] : *group) {
                 std::string version;
                 if (!add_declared(dir, alias, dep, version, error)) return false;
@@ -698,6 +701,7 @@ private:
 
     bool add_declared(const fs::path& declaring, const std::string& alias,
                       const ManifestDependency& dep, std::string& selected, std::string& error) {
+        alias_names_[alias] = dep.package.empty() ? alias : dep.package;
         if (!dep.path.empty()) return add_path(declaring, alias, dep, selected, error);
         if (const auto* prior = find_prior(dep)) {
             selected = prior->version;
@@ -740,9 +744,11 @@ private:
         while (!pending.empty()) {
             const auto [alias, version] = std::move(pending.back());
             pending.pop_back();
-            (void)alias;
+            std::string name = alias;
+            if (const auto found = alias_names_.find(alias); found != alias_names_.end())
+                name = found->second;
             for (const auto& candidate : prior_.entries) {
-                if (candidate.version != version) continue;
+                if (candidate.name != name || candidate.version != version) continue;
                 if (!kept.insert(entry_key(candidate)).second) continue;
                 if (keys_.contains(entry_key(candidate))) continue;
                 const auto index = result_.entries.size();
@@ -758,6 +764,7 @@ private:
     Lockfile prior_;
     Lockfile result_;
     std::map<std::string, size_t> keys_;
+    std::map<std::string, std::string> alias_names_;
     std::set<fs::path> visiting_;
 };
 

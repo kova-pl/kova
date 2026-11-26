@@ -17,6 +17,7 @@
 #include <iostream>
 #include <limits>
 #include <random>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -486,6 +487,61 @@ void test_registry_and_lockfile() {
     check(!vendor_packages({{updated}}, cache.string(), vendor.string(), err), "preserve existing modified vendor tree");
 }
 
+void test_tidy_transitive_lock_hygiene() {
+    TempDir tmp;
+    const auto app = tmp.path / "app";
+    const auto lib = app / "deps" / "lib";
+    write_file(app / "keel.mod", R"({
+        name: "app",
+        version: "0.1.0",
+        paths: ["src"],
+        deps: .{lib: .{package: "lib", path: "deps/lib"}},
+    })");
+    write_file(app / "src/main.keel", "package app\n");
+    write_file(lib / "keel.mod", R"({
+        name: "lib",
+        version: "0.1.0",
+        paths: ["src"],
+        deps: .{
+            shared: .{package: "shared", path: "../../shared"},
+            util: .{package: "util", version: "0.1.0"},
+        },
+        dev_deps: .{testonly: .{package: "testonly", path: "../../testonly"}},
+    })");
+    write_file(lib / "src/lib.keel", "package lib\n");
+    write_file(app / "shared/keel.mod", R"({name: "shared", version: "0.2.0", paths: ["src"]})");
+    write_file(app / "shared/src/lib.keel", "package shared\n");
+    write_file(app / "testonly/keel.mod", R"({name: "testonly", version: "0.1.0", paths: ["src"]})");
+    write_file(app / "testonly/src/lib.keel", "package testonly\n");
+
+    Manifest manifest;
+    std::string error;
+    check(parse_keel_mod(read_file(app / "keel.mod"), manifest, error), error);
+    Lockfile prior;
+    prior.entries.push_back(LockEntry{
+        .name = "util", .version = "0.1.0", .hash = "blake3-util", .url = "registry:util"});
+    prior.entries.push_back(LockEntry{
+        .name = "ghost", .version = "0.1.0", .hash = "blake3-ghost", .url = "registry:ghost"});
+
+    tidy_detail::LockSynchronizer sync(app, prior);
+    check(sync.sync(manifest, error), error);
+    const auto& lock = sync.lock();
+    std::set<std::string> names;
+    std::string shared_url;
+    for (const auto& entry : lock.entries) {
+        names.insert(entry.name);
+        if (entry.name == "shared") shared_url = entry.url;
+    }
+    check(names.contains("lib") && names.contains("shared") && names.contains("util"),
+          "transitive dependency graph keeps the real dependencies");
+    check(!names.contains("ghost"),
+          "same-version transitive retention does not resurrect a different dependency name");
+    check(!names.contains("testonly"),
+          "transitive dependency traversal ignores a dependency's dev_deps");
+    check(shared_url == "path:shared",
+          "transitive path URLs are relative to the project root, not the intermediate package");
+}
+
 void test_build_graph() {
     StepDag dag;
     const auto make_step = [&](std::string name, StepKind kind) {
@@ -915,6 +971,7 @@ int main() {
         test_registry_and_lockfile();
         test_fetch_path_dependencies();
         test_fetch_git_dependencies();
+        test_tidy_transitive_lock_hygiene();
         test_build_graph();
         test_action_cache();
         test_keelc_tidy();
