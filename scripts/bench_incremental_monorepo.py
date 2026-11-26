@@ -61,7 +61,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--assert-sub-1s",
         action="store_true",
-        help="fail unless the leaf-body edit builds in under 1 second",
+        help="fail unless the leaf-body edit and worktree-2 cold build are under 1 second",
     )
     args = parser.parse_args()
     args.keelc = args.keelc or args.keelc_pos
@@ -378,6 +378,10 @@ def main() -> int:
             if leaf_result[0] >= 1000.0:
                 raise SystemExit(
                     f"leaf_body_edit wall {leaf_result[0]:.1f}ms is not under 1000ms"
+                )
+            if worktree2[0] >= 1000.0:
+                raise SystemExit(
+                    f"worktree2_cold wall {worktree2[0]:.1f}ms is not under 1000ms"
                 )
             if worktree2[1]["cgu_total"] <= 0:
                 raise SystemExit("worktree2_cold did not use the CGU cache")
