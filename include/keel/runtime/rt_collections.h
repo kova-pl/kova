@@ -18,6 +18,10 @@ int64_t keel_bytes_capacity(int64_t handle);
 char* keel_bytes_data(int64_t handle);
 /* For a fresh receive buffer after its prefix has been initialized by I/O. */
 void keel_bytes_commit(int64_t handle, int64_t length);
+void keel_bytes_clear(int64_t handle);
+/* Ensure room for extra bytes beyond the current length. Returns 1 on success. */
+int32_t keel_bytes_reserve(int64_t handle, int64_t extra);
+int32_t keel_bytes_is_arena_backed(int64_t handle);
 int32_t keel_bytes_push(int64_t handle, int64_t byte);
 int32_t keel_bytes_append(int64_t handle, int64_t source);
 int32_t keel_bytes_append_str(int64_t handle, const char* text);
@@ -25,6 +29,10 @@ int64_t keel_bytes_at(int64_t handle, int64_t index);
 int32_t keel_bytes_set(int64_t handle, int64_t index, int64_t byte);
 int64_t keel_bytes_slice(int64_t handle, int64_t start, int64_t end);
 int32_t keel_bytes_eq(int64_t left, int64_t right);
+int32_t keel_bytes_starts_with(int64_t handle, int64_t prefix);
+int32_t keel_bytes_ends_with(int64_t handle, int64_t suffix);
+/* Returns -1 if the start is out of bounds or the byte is absent. */
+int64_t keel_bytes_index_of_byte(int64_t handle, int64_t byte, int64_t start);
 int32_t keel_bytes_valid_text(int64_t handle);
 /* Returns a Keel-runtime string or NULL on invalid text or allocation failure. */
 const char* keel_bytes_to_str(int64_t handle);

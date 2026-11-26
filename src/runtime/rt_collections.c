@@ -70,6 +70,12 @@ void keel_bytes_commit(int64_t handle, int64_t length) {
     buffer->len = (size_t)length;
 }
 
+void keel_bytes_clear(int64_t handle) { bytes(handle)->len = 0; }
+
+int32_t keel_bytes_is_arena_backed(int64_t handle) {
+    return handle && bytes(handle)->arena_backed;
+}
+
 static bool bytes_reserve(bytes_t* buffer, size_t extra) {
     const size_t limit = byte_limit();
     if (extra > limit - buffer->len) return false;
@@ -86,6 +92,11 @@ static bool bytes_reserve(bytes_t* buffer, size_t extra) {
     buffer->ptr = data;
     buffer->cap = capacity;
     return true;
+}
+
+int32_t keel_bytes_reserve(int64_t handle, int64_t extra) {
+    return handle && extra >= 0 && (uint64_t)extra <= byte_limit() &&
+           bytes_reserve(bytes(handle), (size_t)extra);
 }
 
 static int64_t bytes_copy(const char* data, size_t length) {
@@ -156,6 +167,27 @@ int32_t keel_bytes_eq(int64_t left, int64_t right) {
     const bytes_t* a = bytes(left);
     const bytes_t* b = bytes(right);
     return a->len == b->len && (!a->len || memcmp(a->ptr, b->ptr, a->len) == 0);
+}
+
+int32_t keel_bytes_starts_with(int64_t handle, int64_t prefix) {
+    const bytes_t* buffer = bytes(handle);
+    const bytes_t* part = bytes(prefix);
+    return part->len == 0 || (part->len <= buffer->len &&
+           memcmp(buffer->ptr, part->ptr, part->len) == 0);
+}
+
+int32_t keel_bytes_ends_with(int64_t handle, int64_t suffix) {
+    const bytes_t* buffer = bytes(handle);
+    const bytes_t* part = bytes(suffix);
+    return part->len == 0 || (part->len <= buffer->len &&
+           memcmp(buffer->ptr + (buffer->len - part->len), part->ptr, part->len) == 0);
+}
+
+int64_t keel_bytes_index_of_byte(int64_t handle, int64_t byte, int64_t start) {
+    const bytes_t* buffer = bytes(handle);
+    if (byte < 0 || byte > UINT8_MAX || start < 0 || (uint64_t)start >= buffer->len) return -1;
+    const char* match = memchr(buffer->ptr + start, (int)byte, buffer->len - (size_t)start);
+    return match ? (int64_t)(match - buffer->ptr) : -1;
 }
 
 int32_t keel_bytes_valid_text(int64_t handle) {

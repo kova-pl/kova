@@ -7,6 +7,9 @@ extern "c" fn keel_bytes_from_str(text: String) -> i64
 extern "c" fn keel_bytes_destroy(handle: i64) -> void
 extern "c" fn keel_bytes_len(handle: i64) -> i64
 extern "c" fn keel_bytes_capacity(handle: i64) -> i64
+extern "c" fn keel_bytes_clear(handle: i64) -> void
+extern "c" fn keel_bytes_reserve(handle: i64, extra: i64) -> i32
+extern "c" fn keel_bytes_is_arena_backed(handle: i64) -> i32
 extern "c" fn keel_bytes_push(handle: i64, byte: i64) -> i32
 extern "c" fn keel_bytes_append(handle: i64, source: i64) -> i32
 extern "c" fn keel_bytes_append_str(handle: i64, text: String) -> i32
@@ -14,6 +17,9 @@ extern "c" fn keel_bytes_at(handle: i64, index: i64) -> i64
 extern "c" fn keel_bytes_set(handle: i64, index: i64, byte: i64) -> i32
 extern "c" fn keel_bytes_slice(handle: i64, start: i64, end: i64) -> i64
 extern "c" fn keel_bytes_eq(left: i64, right: i64) -> i32
+extern "c" fn keel_bytes_starts_with(handle: i64, prefix: i64) -> i32
+extern "c" fn keel_bytes_ends_with(handle: i64, suffix: i64) -> i32
+extern "c" fn keel_bytes_index_of_byte(handle: i64, byte: i64, start: i64) -> i64
 extern "c" fn keel_bytes_valid_text(handle: i64) -> i32
 extern "c" fn keel_bytes_to_str(handle: i64) -> String
 extern "c" fn keel_bytes_has_text(text: String) -> i32
@@ -25,7 +31,8 @@ pub enum BytesErr {
     OutOfMemory,
 }
 
-// Copies of the handle alias the same buffer. Destroy once, after all uses.
+// Copies of the handle alias the same buffer. Destroy heap-backed buffers once,
+// after all uses. Arena-backed buffers live until their creation arena is destroyed.
 // Operations on a buffer must be serialized, including socket I/O.
 pub struct Bytes {
     handle: i64,
@@ -61,6 +68,18 @@ impl Bytes {
     pub fn len(self) -> i64 { return unsafe { keel_bytes_len(self.handle) } }
     pub fn capacity(self) -> i64 { return unsafe { keel_bytes_capacity(self.handle) } }
     pub fn is_empty(self) -> bool { return self.len() == 0 }
+    pub fn is_arena_backed(self) -> bool { return unsafe { keel_bytes_is_arena_backed(self.handle) } == 1 }
+
+    pub fn clear(self) -> void {
+        unsafe { keel_bytes_clear(self.handle) }
+    }
+
+    // Ensure room for extra bytes beyond the current length.
+    pub fn reserve(self, extra: i64) -> Result[void, BytesErr] {
+        if extra < 0 { return Err(BytesErr.InvalidCapacity) }
+        if unsafe { keel_bytes_reserve(self.handle, extra) } == 0 { return Err(BytesErr.OutOfMemory) }
+        return Ok(void)
+    }
 
     pub fn push_byte(self, byte: u8) -> Result[void, BytesErr] {
         if unsafe { keel_bytes_push(self.handle, byte as i64) } == 0 { return Err(BytesErr.OutOfMemory) }
@@ -96,6 +115,20 @@ impl Bytes {
 
     pub fn eq(self, other: Bytes) -> bool {
         return unsafe { keel_bytes_eq(self.handle, other.handle) } == 1
+    }
+
+    pub fn starts_with(self, prefix: ByteBuffer) -> bool {
+        return unsafe { keel_bytes_starts_with(self.handle, prefix.handle) } == 1
+    }
+
+    pub fn ends_with(self, suffix: ByteBuffer) -> bool {
+        return unsafe { keel_bytes_ends_with(self.handle, suffix.handle) } == 1
+    }
+
+    pub fn index_of_byte(self, byte: u8, start: i64) -> Option[i64] {
+        let index = unsafe { keel_bytes_index_of_byte(self.handle, byte as i64, start) }
+        if index < 0 { return None }
+        return Some(index)
     }
 
     pub fn to_str(self) -> Result[String, BytesErr] {
