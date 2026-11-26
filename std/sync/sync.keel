@@ -2,6 +2,8 @@
 
 package std.sync
 
+import std.collections.{HashMap, Vec}
+
 extern "c" fn keel_vthread_chan_create(capacity: i64) -> i64
 extern "c" fn keel_vthread_chan_close(channel: i64) -> void
 extern "c" fn keel_vthread_chan_try_recv(channel: i64, slot: i64) -> i64
@@ -290,5 +292,489 @@ impl Completion {
     pub fn destroy(self) -> void {
         assert_eq(if self.owned { 1 } else { 0 }, 1)
         unsafe { keel_sync_completion_destroy(self.handle) }
+    }
+}
+
+fn sync_cell_create[T](value: T) -> Vec[T] {
+    let cell = Vec[T].with_capacity(1)
+    cell.push(value)
+    return cell
+}
+
+fn sync_cell_get[T](cell: Vec[T]) -> T {
+    return cell.index_get(0)
+}
+
+fn sync_cell_set[T](cell: Vec[T], value: T) -> void {
+    let _ = cell.set(0, value)
+}
+
+fn sync_i64_cell_create(value: i64) -> Vec[i64] {
+    return sync_cell_create[i64](value)
+}
+
+// The data lives in a one-element typed buffer behind a CoMutex. Copies of
+// this value share the storage; callers must not destroy it while in use.
+pub struct Mutex[T] {
+    gate: CoMutex,
+    cell: Vec[T],
+}
+
+impl[T] Mutex[T] {
+    pub fn create(initial: T) -> Mutex[T] {
+        return Mutex[T] {
+            gate: CoMutex.create(),
+            cell: sync_cell_create[T](initial),
+        }
+    }
+
+    pub fn get(self) -> T {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return sync_cell_get[T](self.cell)
+    }
+
+    pub fn set(self, value: T) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        sync_cell_set[T](self.cell, value)
+    }
+
+    pub fn replace(self, value: T) -> T {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let previous = sync_cell_get[T](self.cell)
+        sync_cell_set[T](self.cell, value)
+        return previous
+    }
+
+    pub fn with_lock[R](self, f: fn(T) -> R) -> R {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return f(sync_cell_get[T](self.cell))
+    }
+
+    pub fn update(self, f: fn(T) -> T) -> T {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let next = f(sync_cell_get[T](self.cell))
+        sync_cell_set[T](self.cell, next)
+        return next
+    }
+
+    pub fn destroy(self) -> void {
+        let gate = self.gate
+        let cell = self.cell
+        gate.destroy()
+        cell.destroy()
+    }
+}
+
+// `call_once` keeps the gate held while running f so every other caller
+// observes a fully initialized side effect.
+pub struct Once {
+    gate: CoMutex,
+    done: Vec[i64],
+}
+
+impl Once {
+    pub fn create() -> Once {
+        return Once { gate: CoMutex.create(), done: sync_i64_cell_create(0) }
+    }
+
+    pub fn call_once(self, f: fn() -> void) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if sync_cell_get[i64](self.done) != 0 {
+            return false
+        }
+        f()
+        sync_cell_set[i64](self.done, 1)
+        return true
+    }
+
+    pub fn is_done(self) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return sync_cell_get[i64](self.done) != 0
+    }
+
+    pub fn destroy(self) -> void {
+        let gate = self.gate
+        let done = self.done
+        gate.destroy()
+        done.destroy()
+    }
+}
+
+// Add before spawning workers and wait after joining them. A WaitGroup is
+// single-use: once it reaches zero, later positive adds are not observable.
+pub struct WaitGroup {
+    gate: CoMutex,
+    count_cell: Vec[i64],
+    finished: Completion,
+}
+
+impl WaitGroup {
+    pub fn create() -> WaitGroup {
+        return WaitGroup {
+            gate: CoMutex.create(),
+            count_cell: sync_i64_cell_create(0),
+            finished: Completion.create(),
+        }
+    }
+
+    pub fn add(self, delta: i64) -> void {
+        self.gate.lock()
+        let current = sync_cell_get[i64](self.count_cell)
+        let next = current + delta
+        if next <= 0 {
+            sync_cell_set[i64](self.count_cell, 0)
+            if current > 0 {
+                self.finished.complete()
+            }
+            self.gate.unlock()
+            return
+        }
+        sync_cell_set[i64](self.count_cell, next)
+        self.gate.unlock()
+    }
+
+    pub fn done(self) -> void {
+        self.add(-1)
+    }
+
+    pub fn wait(self) -> Result[void, SyncErr] {
+        self.gate.lock()
+        let remaining = sync_cell_get[i64](self.count_cell)
+        self.gate.unlock()
+        if remaining == 0 {
+            return Ok(void)
+        }
+        return self.finished.wait()
+    }
+
+    pub fn count(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return sync_cell_get[i64](self.count_cell)
+    }
+
+    pub fn destroy(self) -> void {
+        let gate = self.gate
+        let count_cell = self.count_cell
+        let finished = self.finished
+        gate.destroy()
+        count_cell.destroy()
+        finished.destroy()
+    }
+}
+
+// A one-slot channel closed after the first successful send.
+pub struct Oneshot[T] {
+    channel: ChannelOf[T],
+}
+
+impl[T] Oneshot[T] {
+    pub fn create() -> Oneshot[T] {
+        return Oneshot[T] { channel: ChannelOf[T].create(1) }
+    }
+
+    pub fn send(self, value: T) -> Result[void, SyncErr] {
+        let status = self.channel.send(value)
+        if match status { Ok(_) => true, Err(_) => false } {
+            self.channel.close()
+        }
+        return status
+    }
+
+    pub fn recv(self) -> Result[T, SyncErr] {
+        return self.channel.recv()
+    }
+
+    pub fn try_recv(self) -> Option[T] {
+        return self.channel.try_recv()
+    }
+
+    pub fn close(self) -> void {
+        self.channel.close()
+    }
+
+    pub fn destroy(self) -> void {
+        self.channel.destroy()
+    }
+}
+
+pub struct WatchUpdate[T] {
+    pub value: T,
+    pub version: i64,
+}
+
+// Latest-value broadcaster. Values and the monotonic version share one lock,
+// so a returned update is always internally consistent.
+pub struct Watch[T] {
+    gate: CoMutex,
+    value_cell: Vec[T],
+    version_cell: Vec[i64],
+}
+
+impl[T] Watch[T] {
+    pub fn create(initial: T) -> Watch[T] {
+        return Watch[T] {
+            gate: CoMutex.create(),
+            value_cell: sync_cell_create[T](initial),
+            version_cell: sync_i64_cell_create(0),
+        }
+    }
+
+    pub fn send(self, value: T) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        sync_cell_set[T](self.value_cell, value)
+        let next = sync_cell_get[i64](self.version_cell) + 1
+        sync_cell_set[i64](self.version_cell, next)
+        return next
+    }
+
+    pub fn borrow(self) -> T {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return sync_cell_get[T](self.value_cell)
+    }
+
+    pub fn version(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return sync_cell_get[i64](self.version_cell)
+    }
+
+    pub fn has_changed(self, seen_version: i64) -> bool {
+        return self.version() != seen_version
+    }
+
+    pub fn recv_if_changed(self, seen_version: i64) -> Option[WatchUpdate[T]] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let current = sync_cell_get[i64](self.version_cell)
+        if current == seen_version {
+            return None
+        }
+        return Some(WatchUpdate[T] {
+            value: sync_cell_get[T](self.value_cell),
+            version: current,
+        })
+    }
+
+    pub fn destroy(self) -> void {
+        let gate = self.gate
+        let value_cell = self.value_cell
+        let version_cell = self.version_cell
+        gate.destroy()
+        value_cell.destroy()
+        version_cell.destroy()
+    }
+}
+
+pub struct FlightResult[V] {
+    pub value: V,
+    pub shared: bool,
+}
+
+// Entry layout: completion, value index, waiter count, in-flight flag, done.
+fn flight_completion_word() -> i64 { return 0 }
+fn flight_value_word() -> i64 { return 1 }
+fn flight_waiters_word() -> i64 { return 2 }
+fn flight_active_word() -> i64 { return 3 }
+fn flight_done_word() -> i64 { return 4 }
+fn flight_words_per_entry() -> i64 { return 5 }
+
+// Concurrent callers with the same key share one execution. Completed
+// entries are retained until their waiters have read the result, then reused.
+pub struct SingleFlight[V] {
+    gate: CoMutex,
+    entries: Vec[i64],
+    free: Vec[i64],
+    values: Vec[V],
+    value_free: Vec[i64],
+    calls: HashMap[String, i64],
+}
+
+impl[V] SingleFlight[V] {
+    pub fn create() -> SingleFlight[V] {
+        return SingleFlight[V] {
+            gate: CoMutex.create(),
+            entries: Vec[i64].create(),
+            free: Vec[i64].create(),
+            values: Vec[V].create(),
+            value_free: Vec[i64].create(),
+            calls: HashMap[String, i64].create(),
+        }
+    }
+
+    fn entry_index(self, base: i64, offset: i64) -> i64 {
+        return base * flight_words_per_entry() + offset
+    }
+
+    fn entry_word(self, slot: i64, offset: i64) -> i64 {
+        return self.entries.index_get(self.entry_index(slot, offset))
+    }
+
+    fn set_entry_word(self, slot: i64, offset: i64, value: i64) -> void {
+        let _ = self.entries.set(self.entry_index(slot, offset), value)
+    }
+
+    fn alloc_entry(self) -> i64 {
+        let slot = self.free.pop() orelse {
+            let base = self.entries.len() / flight_words_per_entry()
+            self.entries.push(0)
+            self.entries.push(0)
+            self.entries.push(0)
+            self.entries.push(0)
+            self.entries.push(0)
+            return base
+        }
+        return slot
+    }
+
+    fn start_entry(self, slot: i64) -> i64 {
+        let completion = Completion.create()
+        self.set_entry_word(slot, flight_completion_word(), completion.handle)
+        self.set_entry_word(slot, flight_value_word(), -1)
+        self.set_entry_word(slot, flight_waiters_word(), 0)
+        self.set_entry_word(slot, flight_active_word(), 1)
+        self.set_entry_word(slot, flight_done_word(), 0)
+        return completion.handle
+    }
+
+    fn release_entry(self, slot: i64) -> void {
+        let completion = self.entry_word(slot, flight_completion_word())
+        if completion != 0 {
+            Completion { handle: completion, owned: true }.destroy()
+        }
+        let value_index = self.entry_word(slot, flight_value_word())
+        if value_index >= 0 {
+            self.value_free.push(value_index)
+        }
+        self.set_entry_word(slot, flight_completion_word(), 0)
+        self.set_entry_word(slot, flight_value_word(), -1)
+        self.set_entry_word(slot, flight_waiters_word(), 0)
+        self.set_entry_word(slot, flight_active_word(), 0)
+        self.set_entry_word(slot, flight_done_word(), 0)
+        self.free.push(slot)
+    }
+
+    fn store_value(self, slot: i64, value: V) -> void {
+        let mut index = 0
+        match self.value_free.pop() {
+            Some(reused) => {
+                index = reused
+                let _ = self.values.set(index, value)
+            },
+            None => {
+                index = self.values.len()
+                self.values.push(value)
+            },
+        }
+        self.set_entry_word(slot, flight_value_word(), index)
+    }
+
+    fn load_value(self, slot: i64) -> V {
+        return self.values.index_get(self.entry_word(slot, flight_value_word()))
+    }
+
+    pub fn do_call(self, key: String, work: fn() -> V) -> FlightResult[V] {
+        let mut slot = 0
+        let mut completion_handle = 0
+        let mut leader = false
+
+        self.gate.lock()
+        if let Some(existing) = self.calls.get(key) {
+            slot = existing
+            completion_handle = self.entry_word(slot, flight_completion_word())
+            let waiters = self.entry_word(slot, flight_waiters_word()) + 1
+            self.set_entry_word(slot, flight_waiters_word(), waiters)
+        } else {
+            slot = self.alloc_entry()
+            completion_handle = self.start_entry(slot)
+            let _ = self.calls.insert(key, slot)
+            leader = true
+        }
+        self.gate.unlock()
+
+        if leader {
+            let value = work()
+            self.gate.lock()
+            self.store_value(slot, value)
+            self.set_entry_word(slot, flight_done_word(), 1)
+            self.set_entry_word(slot, flight_active_word(), 0)
+            let _ = self.calls.remove(key)
+            let waiters = self.entry_word(slot, flight_waiters_word())
+            Completion { handle: completion_handle, owned: false }.complete()
+            if waiters == 0 {
+                self.release_entry(slot)
+            }
+            self.gate.unlock()
+            return FlightResult[V] { value: value, shared: false }
+        }
+
+        match Completion { handle: completion_handle, owned: false }.wait() {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        self.gate.lock()
+        let value = self.load_value(slot)
+        let waiters = self.entry_word(slot, flight_waiters_word()) - 1
+        self.set_entry_word(slot, flight_waiters_word(), waiters)
+        let done = self.entry_word(slot, flight_done_word()) != 0
+        let active = self.entry_word(slot, flight_active_word()) != 0
+        if waiters == 0 && done && !active {
+            self.release_entry(slot)
+        }
+        self.gate.unlock()
+        return FlightResult[V] { value: value, shared: true }
+    }
+
+    pub fn in_flight_count(self) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let total = self.entries.len() / flight_words_per_entry()
+        let mut index = 0
+        let mut count = 0
+        while index < total {
+            if self.entry_word(index, flight_active_word()) != 0 {
+                count += 1
+            }
+            index += 1
+        }
+        return count
+    }
+
+    pub fn destroy(self) -> void {
+        let entries = self.entries
+        let free = self.free
+        let values = self.values
+        let value_free = self.value_free
+        let calls = self.calls
+        let total = entries.len() / flight_words_per_entry()
+        let mut index = 0
+        while index < total {
+            let base = index * flight_words_per_entry()
+            let completion = entries.index_get(base + flight_completion_word())
+            let value_index = entries.index_get(base + flight_value_word())
+            if completion != 0 {
+                Completion { handle: completion, owned: true }.destroy()
+            }
+            if value_index >= 0 {
+                value_free.push(value_index)
+            }
+            index += 1
+        }
+        let gate = self.gate
+        gate.destroy()
+        entries.destroy()
+        free.destroy()
+        values.destroy()
+        value_free.destroy()
+        calls.destroy()
     }
 }
