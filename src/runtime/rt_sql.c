@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -105,7 +106,7 @@ static char* copy_string(const char* data, size_t len) {
     return copy;
 }
 
-typedef enum { UNBOUND, NULL_VALUE, INT, TEXT, BOOL } ValueType;
+typedef enum { VALUE_UNBOUND, VALUE_NULL, VALUE_INT, VALUE_TEXT, VALUE_BOOL } ValueType;
 
 /* Text is immutable. Reference counts, including those in result snapshots,
  * are protected by the owning database mutex. */
@@ -135,12 +136,12 @@ static Text* text_alloc(size_t len) {
 }
 
 static Value retain(Value value) {
-    if (value.type == TEXT) ++value.as.text->refs;
+    if (value.type == VALUE_TEXT) ++value.as.text->refs;
     return value;
 }
 
 static void drop(Value value) {
-    if (value.type == TEXT && --value.as.text->refs == 0) free(value.as.text);
+    if (value.type == VALUE_TEXT && --value.as.text->refs == 0) free(value.as.text);
 }
 
 typedef struct {
@@ -262,7 +263,7 @@ typedef struct {
     int64_t wal_end;
 } Db;
 
-typedef enum { CREATE, INSERT, SELECT, UPDATE, DELETE, BEGIN, COMMIT, ROLLBACK } Command;
+typedef enum { CMD_CREATE, CMD_INSERT, CMD_SELECT, CMD_UPDATE, CMD_DELETE, CMD_BEGIN, CMD_COMMIT, CMD_ROLLBACK } Command;
 typedef enum { EQ, NE, LT, LE, GT, GE } Comparison;
 
 typedef struct {
@@ -637,11 +638,11 @@ static bool snapshot_encode(const Snapshot* state, Buffer* out) {
         }
         for (size_t i = 0; i < table->rows * table->width; ++i) {
             Value val = table->cells[i];
-            if (!buffer_number(out, val.type != NULL_VALUE, 1)) return false;
-            if (val.type == NULL_VALUE) continue;
-            if (val.type == TEXT) {
+            if (!buffer_number(out, val.type != VALUE_NULL, 1)) return false;
+            if (val.type == VALUE_NULL) continue;
+            if (val.type == VALUE_TEXT) {
                 if (!buffer_string(out, val.as.text->bytes, val.as.text->len)) return false;
-            } else if (!buffer_number(out, (uint64_t)val.as.integer, val.type == BOOL ? 1 : 8)) {
+            } else if (!buffer_number(out, (uint64_t)val.as.integer, val.type == VALUE_BOOL ? 1 : 8)) {
                 return false;
             }
         }
@@ -706,10 +707,10 @@ static bool decode_cell(Input* input, ValueType type, Value* cell) {
         return false;
     }
     if (!present) {
-        cell->type = NULL_VALUE;
+        cell->type = VALUE_NULL;
         return true;
     }
-    if (type == TEXT) {
+    if (type == VALUE_TEXT) {
         size_t len;
         const char* bytes = input_string(input, &len);
         if (!bytes) return false;
@@ -719,12 +720,12 @@ static bool decode_cell(Input* input, ValueType type, Value* cell) {
             return false;
         }
         memcpy(text->bytes, bytes, len);
-        *cell = (Value){.type = TEXT, .as.text = text};
+        *cell = (Value){.type = VALUE_TEXT, .as.text = text};
         return true;
     }
     uint64_t value;
-    if (!input_number(input, &value, type == BOOL ? 1 : 8)) return false;
-    if (type == BOOL && value > 1) {
+    if (!input_number(input, &value, type == VALUE_BOOL ? 1 : 8)) return false;
+    if (type == VALUE_BOOL && value > 1) {
         fail("invalid WAL boolean");
         return false;
     }
@@ -755,7 +756,7 @@ static bool decode_table(Input* input, Table* table) {
         col->name = input_name(input);
         uint64_t type;
         if (!col->name || !input_number(input, &type, 1)) return false;
-        if (type != INT && type != TEXT && type != BOOL) {
+        if (type != VALUE_INT && type != VALUE_TEXT && type != VALUE_BOOL) {
             fail("invalid WAL column type");
             return false;
         }
@@ -1030,7 +1031,7 @@ static bool parse_text(Parser* p, Value* value) {
         text->bytes[i] = ch;
         if (ch == '\'') ++start;
     }
-    *value = (Value){.type = TEXT, .as.text = text};
+    *value = (Value){.type = VALUE_TEXT, .as.text = text};
     return true;
 }
 
@@ -1084,15 +1085,15 @@ static bool parse_expr(Parser* p, Expr* expr) {
     }
     if (token(p, '\'')) return parse_text(p, &expr->literal);
     if (keyword(p, "null")) {
-        expr->literal.type = NULL_VALUE;
+        expr->literal.type = VALUE_NULL;
         return true;
     }
     if (keyword(p, "true")) {
-        expr->literal = (Value){.type = BOOL, .as.integer = 1};
+        expr->literal = (Value){.type = VALUE_BOOL, .as.integer = 1};
         return true;
     }
     if (keyword(p, "false")) {
-        expr->literal.type = BOOL;
+        expr->literal.type = VALUE_BOOL;
         return true;
     }
     bool negative = ch == '-';
@@ -1100,7 +1101,7 @@ static bool parse_expr(Parser* p, Expr* expr) {
     uint64_t magnitude;
     if (!parse_digits(p, (uint64_t)INT64_MAX + negative, &magnitude)) return false;
     uint64_t bits = negative ? UINT64_C(0) - magnitude : magnitude;
-    expr->literal = (Value){.type = INT, .as.integer = signed_bits(bits)};
+    expr->literal = (Value){.type = VALUE_INT, .as.integer = signed_bits(bits)};
     return true;
 }
 
@@ -1135,9 +1136,9 @@ static bool parse_create(Parser* p) {
     do {
         Part* field = add_part(&stmt->fields);
         if (!field || !parse_column(p, field)) return false;
-        if (keyword(p, "int")) field->type = INT;
-        else if (keyword(p, "text")) field->type = TEXT;
-        else if (keyword(p, "bool")) field->type = BOOL;
+        if (keyword(p, "int")) field->type = VALUE_INT;
+        else if (keyword(p, "text")) field->type = VALUE_TEXT;
+        else if (keyword(p, "bool")) field->type = VALUE_BOOL;
         else {
             fail("expected INT, TEXT, or BOOL");
             return false;
@@ -1271,10 +1272,10 @@ static bool parse_sql(Stmt* stmt, const char* sql) {
         Command command;
         bool (*parse_body)(Parser*);
     } commands[] = {
-        {"create", CREATE, parse_create}, {"insert", INSERT, parse_insert},
-        {"select", SELECT, parse_select}, {"update", UPDATE, parse_update},
-        {"delete", DELETE, parse_delete}, {"begin", BEGIN, NULL},
-        {"commit", COMMIT, NULL}, {"rollback", ROLLBACK, NULL},
+        {"create", CMD_CREATE, parse_create}, {"insert", CMD_INSERT, parse_insert},
+        {"select", CMD_SELECT, parse_select}, {"update", CMD_UPDATE, parse_update},
+        {"delete", CMD_DELETE, parse_delete}, {"begin", CMD_BEGIN, NULL},
+        {"commit", CMD_COMMIT, NULL}, {"rollback", CMD_ROLLBACK, NULL},
     };
     Parser p = {.next = sql, .stmt = stmt};
     stmt->limit = UINT64_MAX;
@@ -1329,9 +1330,9 @@ static bool resolve_parts(const Stmt* stmt, const Table* table, const Parts* par
         Value value = part->expr.binding == SIZE_MAX
                     ? part->expr.literal : stmt->bindings[part->expr.binding].value;
         ValueType type = table->columns[column].type;
-        if (type == BOOL && value.type == INT && part->expr.binding != SIZE_MAX &&
-            (value.as.integer == 0 || value.as.integer == 1)) value.type = BOOL;
-        if (value.type != type && value.type != NULL_VALUE) {
+        if (type == VALUE_BOOL && value.type == VALUE_INT && part->expr.binding != SIZE_MAX &&
+            (value.as.integer == 0 || value.as.integer == 1)) value.type = VALUE_BOOL;
+        if (value.type != type && value.type != VALUE_NULL) {
             fail("value does not match SQL column type");
             return false;
         }
@@ -1341,10 +1342,10 @@ static bool resolve_parts(const Stmt* stmt, const Table* table, const Parts* par
 }
 
 static int compare_values(Value a, Value b) {
-    if (a.type == NULL_VALUE || b.type == NULL_VALUE) {
-        return (b.type == NULL_VALUE) - (a.type == NULL_VALUE);
+    if (a.type == VALUE_NULL || b.type == VALUE_NULL) {
+        return (b.type == VALUE_NULL) - (a.type == VALUE_NULL);
     }
-    if (a.type == TEXT) {
+    if (a.type == VALUE_TEXT) {
         int order = strcmp(a.as.text->bytes, b.as.text->bytes);
         return (order > 0) - (order < 0);
     }
@@ -1367,7 +1368,7 @@ static bool row_matches(const Value* row, const Resolved* where, size_t count) {
     for (size_t i = 0; i < count; ++i) {
         Value value = row[where[i].column];
         Value expected = where[i].value;
-        if (value.type == NULL_VALUE || expected.type == NULL_VALUE ||
+        if (value.type == VALUE_NULL || expected.type == VALUE_NULL ||
             !compare_matches(compare_values(value, expected), where[i].comparison)) return false;
     }
     return true;
@@ -1399,7 +1400,7 @@ static int64_t insert_row(Table* table, const Stmt* stmt, const Resolved* fields
     if (!cells) return fail(out_of_memory);
     table->cells = cells;
     Value* row = cells + table->rows * table->width;
-    for (size_t i = 0; i < table->width; ++i) row[i] = (Value){.type = NULL_VALUE};
+    for (size_t i = 0; i < table->width; ++i) row[i] = (Value){.type = VALUE_NULL};
     for (size_t i = 0; i < stmt->fields.count; ++i) {
         row[fields[i].column] = retain(fields[i].value);
     }
@@ -1443,10 +1444,10 @@ static int64_t delete_rows(Table* table, const Stmt* stmt, const Resolved* where
 }
 
 static int64_t mutate(Snapshot* state, const Stmt* stmt) {
-    if (stmt->command == CREATE) return create_table(state, stmt);
+    if (stmt->command == CMD_CREATE) return create_table(state, stmt);
     Table* table = snapshot_find(state, stmt->table);
     if (!table) return fail("unknown table");
-    if (stmt->command == INSERT && !stmt->fields.items[0].name &&
+    if (stmt->command == CMD_INSERT && !stmt->fields.items[0].name &&
         stmt->fields.count != table->width) return fail("INSERT needs one value per column");
 
     Resolved* fields = NULL;
@@ -1455,9 +1456,9 @@ static int64_t mutate(Snapshot* state, const Stmt* stmt) {
     if (resolve_parts(stmt, table, &stmt->fields, true, &fields) &&
         resolve_parts(stmt, table, &stmt->where, false, &where)) {
         switch (stmt->command) {
-            case INSERT: affected = insert_row(table, stmt, fields); break;
-            case UPDATE: affected = update_rows(table, stmt, fields, where); break;
-            case DELETE: affected = delete_rows(table, stmt, where); break;
+            case CMD_INSERT: affected = insert_row(table, stmt, fields); break;
+            case CMD_UPDATE: affected = update_rows(table, stmt, fields, where); break;
+            case CMD_DELETE: affected = delete_rows(table, stmt, where); break;
             default: break;
         }
     }
@@ -1618,10 +1619,10 @@ static int64_t execute_locked(Stmt* stmt) {
     Db* db = stmt->db;
     if (stmt->bind_error) return fail(stmt->bind_error);
     for (size_t i = 0; i < stmt->binding_count; ++i) {
-        if (stmt->bindings[i].value.type == UNBOUND) return fail("unbound SQL parameter");
+        if (stmt->bindings[i].value.type == VALUE_UNBOUND) return fail("unbound SQL parameter");
     }
     Snapshot* visible = db->tx_dirty ? &db->pending : &db->committed;
-    if (stmt->command == SELECT) return select_from(visible, stmt);
+    if (stmt->command == CMD_SELECT) return select_from(visible, stmt);
     if (db->tx_dirty || (!db->owner && db->fd < 0)) return mutate(visible, stmt);
 
     /* Start copying only on the first mutation of an explicit transaction.
@@ -1694,15 +1695,15 @@ static int64_t transaction(int64_t id, Command command) {
     Db* db = (Db*)find_handle(id, DB_HANDLE, false);
     if (!db) return -1;
     mutex_lock(&db->mutex);
-    int64_t result = command == BEGIN ? begin_locked(db) : finish_locked(db, command == COMMIT);
+    int64_t result = command == CMD_BEGIN ? begin_locked(db) : finish_locked(db, command == CMD_COMMIT);
     mutex_unlock(&db->mutex);
     release_handle(&db->handle);
     return result;
 }
 
-int64_t keel_sql_begin(int64_t db) { return transaction(db, BEGIN); }
-int64_t keel_sql_commit(int64_t db) { return transaction(db, COMMIT); }
-int64_t keel_sql_rollback(int64_t db) { return transaction(db, ROLLBACK); }
+int64_t keel_sql_begin(int64_t db) { return transaction(db, CMD_BEGIN); }
+int64_t keel_sql_commit(int64_t db) { return transaction(db, CMD_COMMIT); }
+int64_t keel_sql_rollback(int64_t db) { return transaction(db, CMD_ROLLBACK); }
 
 int64_t keel_sql_stmt_prepare(int64_t id, const char* sql) {
     last_error = NULL;
@@ -1758,8 +1759,8 @@ static void stmt_bind(int64_t id, int64_t index, ValueType type, int64_t integer
         } else {
             Value* value = &stmt->bindings[slot].value;
             Value next = {0};
-            if (type == INT) {
-                next = (Value){.type = INT, .as.integer = integer};
+            if (type == VALUE_INT) {
+                next = (Value){.type = VALUE_INT, .as.integer = integer};
             } else if (!bytes) {
                 stmt->bind_error = "TEXT parameter is missing";
             } else {
@@ -1767,7 +1768,7 @@ static void stmt_bind(int64_t id, int64_t index, ValueType type, int64_t integer
                 Text* text = text_alloc(len);
                 if (text) {
                     memcpy(text->bytes, bytes, len);
-                    next = (Value){.type = TEXT, .as.text = text};
+                    next = (Value){.type = VALUE_TEXT, .as.text = text};
                 } else {
                     stmt->bind_error = out_of_memory;
                 }
@@ -1782,11 +1783,11 @@ static void stmt_bind(int64_t id, int64_t index, ValueType type, int64_t integer
 }
 
 void keel_sql_stmt_bind_i64(int64_t stmt, int64_t idx, int64_t val) {
-    stmt_bind(stmt, idx, INT, val, NULL);
+    stmt_bind(stmt, idx, VALUE_INT, val, NULL);
 }
 
 void keel_sql_stmt_bind_text(int64_t stmt, int64_t idx, const char* val) {
-    stmt_bind(stmt, idx, TEXT, 0, val);
+    stmt_bind(stmt, idx, VALUE_TEXT, 0, val);
 }
 
 int64_t keel_sql_stmt_exec(int64_t id) {
@@ -1795,10 +1796,10 @@ int64_t keel_sql_stmt_exec(int64_t id) {
     int64_t affected = -1;
     if (stmt->bind_error) {
         fail(stmt->bind_error);
-    } else if (stmt->command == BEGIN) {
+    } else if (stmt->command == CMD_BEGIN) {
         affected = begin_locked(stmt->db);
-    } else if (stmt->command == COMMIT || stmt->command == ROLLBACK) {
-        affected = finish_locked(stmt->db, stmt->command == COMMIT);
+    } else if (stmt->command == CMD_COMMIT || stmt->command == CMD_ROLLBACK) {
+        affected = finish_locked(stmt->db, stmt->command == CMD_COMMIT);
     } else if (wait_for_lease(stmt->db)) {
         rows_clear(&stmt->result);
         affected = execute_locked(stmt);
@@ -1818,7 +1819,7 @@ int64_t keel_sql_stmt_step(int64_t id) {
     Stmt* stmt = lock_stmt(id);
     if (!stmt) return -1;
     int64_t status = -1;
-    if (stmt->command != SELECT) {
+    if (stmt->command != CMD_SELECT) {
         fail("step requires a SELECT statement");
     } else if (wait_for_lease(stmt->db) && cursor_current(stmt) &&
                (stmt->result.started || execute_locked(stmt) >= 0)) {
@@ -1846,7 +1847,7 @@ int64_t keel_sql_stmt_col_i64(int64_t id, int64_t col) {
     if (!stmt) return 0;
     Value value = column_value(stmt, col);
     int64_t result = 0;
-    if (value.type == INT || value.type == BOOL) result = value.as.integer;
+    if (value.type == VALUE_INT || value.type == VALUE_BOOL) result = value.as.integer;
     else if (!last_error) fail("column is not an INT or BOOL value");
     unlock_stmt(stmt);
     return result;
@@ -1857,7 +1858,7 @@ const char* keel_sql_stmt_col_text(int64_t id, int64_t col) {
     if (!stmt) return "";
     Value value = column_value(stmt, col);
     const char* result = "";
-    if (value.type == TEXT) result = value.as.text->bytes;
+    if (value.type == VALUE_TEXT) result = value.as.text->bytes;
     else if (!last_error) fail("column is not a TEXT value");
     unlock_stmt(stmt);
     return result;
