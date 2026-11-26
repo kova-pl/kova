@@ -419,6 +419,16 @@ public:
         return has_property(id, Property::Reference, active);
     }
 
+    [[nodiscard]] bool contains_arena_handle(SemTypeId id) const {
+        std::unordered_set<SemTypeId> active;
+        return has_property(id, Property::ArenaHandle, active);
+    }
+
+    [[nodiscard]] bool contains_string(SemTypeId id) const {
+        std::unordered_set<SemTypeId> active;
+        return has_property(id, Property::String, active);
+    }
+
     [[nodiscard]] bool supports_equality(SemTypeId id) const {
         std::unordered_set<SemTypeId> active;
         return !has_property(id, Property::NoEquality, active);
@@ -723,10 +733,12 @@ public:
     }
 
 private:
-    enum class Property { Unique, View, NoEquality, Reference };
+    enum class Property { Unique, View, NoEquality, Reference, ArenaHandle, String };
 
     bool has_property(SemTypeId id, Property property, std::unordered_set<SemTypeId>& active) const {
         if (is_unknown(id) || is_error(id)) return false;
+        if (property == Property::ArenaHandle && is_mem_manager(id)) return true;
+        if (property == Property::String && id == string_id_) return true;
         if (id >= types_.size()) return property == Property::NoEquality;
         if (!active.insert(id).second) return property == Property::NoEquality;
         const auto has = [&](SemTypeId nested) { return has_property(nested, property, active); };

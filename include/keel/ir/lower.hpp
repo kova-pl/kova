@@ -21,6 +21,7 @@ private:
     std::string current_mono_fn_;
     std::string current_pkg_;
     sema::SemTypeId current_fn_ret_ = sema::kInvalidType;
+    std::vector<IrFunction> spawn_bodies_;
 
     struct DeferCleanup { ExprId expr; std::string capture{}; };
     struct ContextPopCleanup { uint64_t type_id = 0; };
@@ -37,6 +38,7 @@ private:
     std::vector<IrStmtPtr> lower_block_stmts(const BlockExpr& blk, bool is_fn_root);
     void lower_stmt(StmtId id, std::vector<IrStmtPtr>& out);
     IrExprPtr lower_expr(ExprId id);
+    IrExprPtr lower_spawn(ExprId receiver, const sema::SpawnClosureInfo& info, sema::SemTypeId type);
     IrExprPtr maybe_widen_result(IrExprPtr expr, sema::SemTypeId target_type);
     IrExprPtr maybe_coerce_dyn(IrExprPtr expr, sema::SemTypeId target_type);
     void emit_cleanups(size_t from_scope_idx, std::vector<IrStmtPtr>& out);

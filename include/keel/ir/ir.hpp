@@ -46,6 +46,18 @@ struct IrCast { IrExprPtr expr; sema::SemTypeId target = sema::kInvalidType; };
 struct IrCall { std::string callee; std::vector<IrExprPtr> args; bool must_tail = false; };
 struct IrFnAddr { std::string target; };
 struct IrIndirectCall { IrExprPtr callee; std::vector<IrExprPtr> args; };
+struct IrSpawnClosure {
+    bool scoped;
+    IrExprPtr handle;
+    std::string target;
+    std::vector<IrExprPtr> captures;
+    IrExprPtr environment;  // KIR2 supplies a trampoline and an existing box.
+};
+struct IrHeapBox {
+    enum class Operation { Allocate, Load, Free };
+    Operation operation;
+    IrExprPtr operand;
+};
 struct IrField { IrExprPtr base; std::string field; uint32_t field_index = 0; };
 struct IrStructLit {
     std::string struct_name;
@@ -150,7 +162,8 @@ struct IrExpr {
     sema::SemTypeId type = sema::kInvalidType;
     std::variant<
         IrIntLit, IrFloatLit, IrStringLit, IrBoolLit, IrVoidLit, IrSizeOf,
-        IrVar, IrEnumLit, IrWidenError, IrUnary, IrBinary, IrIntOp, IrCast, IrCall, IrFnAddr, IrIndirectCall, IrField,
+        IrVar, IrEnumLit, IrWidenError, IrUnary, IrBinary, IrIntOp, IrCast, IrCall, IrFnAddr, IrIndirectCall,
+        IrSpawnClosure, IrHeapBox, IrField,
         IrStructLit, IrSliceLit, IrSliceLen, IrSliceByte, IrSliceSub, IrTemplate, IrNew, IrWrap, IrTry, IrOrelse, IrCatch, IrIfExpr, IrMatch, IrSelect, IrContextGet, IrWithExpr, IrMakeDyn, IrDynCall>
         kind;
 };

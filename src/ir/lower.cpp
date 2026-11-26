@@ -146,7 +146,50 @@ IrModule Lowerer::lower(const FileAst& file) {
             "keel_vtable_" + vt.trait_name + "_" + vt.concrete_struct,
             vt.trait_name, vt.concrete_struct, vt.method_fns});
     }
+    for (auto& body : spawn_bodies_) mod.functions.push_back(std::move(body));
+    spawn_bodies_.clear();
     return mod;
+}
+
+IrExprPtr Lowerer::lower_spawn(ExprId receiver, const sema::SpawnClosureInfo& info, sema::SemTypeId type) {
+    const auto i64 = sema_.types.i64_type();
+    const auto void_type = sema_.types.void_type();
+    auto manager = lower_expr(receiver);
+    IrSpawnClosure spawn{info.scoped,
+        std::make_unique<IrExpr>(IrExpr{i64, IrField{std::move(manager), "handle", 0}}),
+        fresh_tmp("__keel_spawn_body"), {}, nullptr};
+    IrFunction body;
+    body.name = spawn.target;
+    body.ret_type = void_type;
+    body.package_name = current_pkg_;
+    if (info.body.valid()) {
+        for (const auto& capture : info.captures) {
+            body.params.push_back({capture.name, capture.type});
+            spawn.captures.push_back(std::make_unique<IrExpr>(IrExpr{capture.type, IrVar{capture.name}}));
+        }
+        auto saved_cleanups = std::exchange(cleanup_scopes_, {});
+        const auto previous_ret = std::exchange(current_fn_ret_, void_type);
+        const auto& expression = ast_.exprs.get(info.body.index).kind;
+        if (const auto* block = std::get_if<BlockExpr>(&expression)) {
+            body.body = lower_block_stmts(*block, true);
+        } else {
+            body.body.push_back(std::make_unique<IrStmt>(IrStmt{IrExprStmt{lower_expr(info.body)}}));
+        }
+        current_fn_ret_ = previous_ret;
+        cleanup_scopes_ = std::move(saved_cleanups);
+    } else {
+        auto callable = lower_expr(info.callable);
+        const auto signature = callable->type;
+        spawn.captures.push_back(std::move(callable));
+        body.params.push_back({"$callable", signature});
+        auto invoke = IrIndirectCall{std::make_unique<IrExpr>(IrExpr{signature, IrVar{"$callable"}}), {}};
+        body.body.push_back(std::make_unique<IrStmt>(IrStmt{
+            IrExprStmt{std::make_unique<IrExpr>(IrExpr{void_type, std::move(invoke)})}}));
+    }
+    spawn_bodies_.push_back(std::move(body));
+    IrCall result{"spawn_result", {}};
+    result.args.push_back(std::make_unique<IrExpr>(IrExpr{i64, std::move(spawn)}));
+    return std::make_unique<IrExpr>(IrExpr{type, std::move(result)});
 }
 
 IrFunction Lowerer::lower_fn(const FnDecl& fn, const std::string& mangled_name,
@@ -531,6 +574,10 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 if (sema_.types.is_dyn_trait(ty)) return maybe_coerce_dyn(std::move(operand), ty);
                 return std::make_unique<IrExpr>(IrExpr{ty, IrCast{std::move(operand), ty}});
             } else if constexpr (std::is_same_v<T, CallExpr>) {
+                if (const auto* spawn = sema_.spawn_closure(id, current_mono_fn_)) {
+                    const auto& field = std::get<FieldExpr>(ast_.exprs.get(e.callee.index).kind);
+                    return lower_spawn(field.base, *spawn, ty);
+                }
                 if (auto size = sema_.sizeof_types.find(current_mono_fn_); size != sema_.sizeof_types.end()) {
                     if (auto subject = size->second.find(id.index); subject != size->second.end())
                         return std::make_unique<IrExpr>(IrExpr{ty, IrSizeOf{subject->second}});

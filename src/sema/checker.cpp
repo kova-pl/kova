@@ -1557,6 +1557,7 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     const auto saved_guard = std::exchange(in_match_guard_, false);
     const auto saved_template = std::exchange(in_template_, false);
     const auto saved_write_only = std::exchange(write_only_, {});
+    auto saved_captures = std::exchange(spawn_captures_, {});
     const auto saved_policy = policy_;
     policy_ = package_policies_[sym ? sym->defining_pkg : current_pkg_];
     if (const auto outer = impl_policies_.find(&fn); outer != impl_policies_.end())
@@ -1604,9 +1605,77 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     in_match_guard_ = saved_guard;
     in_template_ = saved_template;
     write_only_ = saved_write_only;
+    spawn_captures_ = std::move(saved_captures);
     policy_ = saved_policy;
     std::tie(current_fn_ret_, current_effects_, in_defer_, in_unsafe_, domain_entry_, ambient_manager_scope_,
         local_ref_scopes_, current_fn_name_, current_mono_fn_, current_pkg_) = std::move(saved);
+}
+
+void Checker::record_spawn_capture(const VarSymbol& var, Span use) {
+    for (auto& scope : spawn_captures_) {
+        if (var.scope_depth > scope.depth ||
+            std::ranges::any_of(scope.bindings, [&](const auto& binding) {
+                return binding.name == var.name;
+            })) continue;
+        scope.bindings.push_back(var);
+        if (res_.types.contains_view(var.type)) {
+            diag_.error("E0712", use, "a spawn closure cannot capture an escaping `@view` value");
+        } else if (var.ref_scope || res_.types.contains_arena_handle(var.type)) {
+            diag_.error("E0707", use, "a spawn closure cannot capture a local memory manager or its allocation");
+        } else if (res_.types.is_unique(var.type)) {
+            diag_.error("E0714", use, "a spawn closure cannot transfer an `@unique` resource across failed admission");
+        }
+    }
+}
+
+SemTypeId Checker::check_spawn_closure(ExprId id, const CallExpr& call, bool scoped) {
+    const auto span = ast_.exprs.get(id.index).span;
+    check_call_effects(0, "spawn", span);
+    if (in_match_guard_) diag_.error("E0845", span, "match guard cannot spawn a task");
+    const auto arg = call.args.front();
+    auto callable = arg;
+    if (const auto* unary = std::get_if<UnaryExpr>(&ast_.exprs.get(arg.index).kind);
+        unary && unary->op == TokenKind::KwMove) callable = unary->operand;
+    SpawnClosureInfo info{scoped, arg, {}, {}};
+    const auto ret = res_.types.void_type();
+    if (const auto* closure = std::get_if<ClosureExpr>(&ast_.exprs.get(callable.index).kind)) {
+        info.body = closure->body;
+        if (!closure->params.empty()) diag_.error("E0202", span, "spawn closure must have zero parameters");
+        spawn_captures_.push_back({res_.symbols.scope_depth(), {}});
+        const auto previous_ret = std::exchange(current_fn_ret_, ret);
+        const auto previous_yield = std::exchange(current_yield_type_, kInvalidType);
+        const auto previous_defer = std::exchange(in_defer_, false);
+        const auto previous_guard = std::exchange(in_match_guard_, false);
+        const auto previous_cleanups = std::exchange(pending_cleanups_, 0);
+        const auto previous_ambient = std::exchange(ambient_manager_scope_, 0);
+        res_.symbols.push_scope();
+        for (const auto& name : closure->params) define_local({name, res_.types.unknown_type(), false, span});
+        const auto type = check_expr(closure->body, ret);
+        if (const auto* block = std::get_if<BlockExpr>(&ast_.exprs.get(closure->body.index).kind)) {
+            if (block->tail.valid()) check_discard(block->tail, type, ast_.exprs.get(block->tail.index).span);
+        } else {
+            check_discard(closure->body, type, ast_.exprs.get(closure->body.index).span);
+        }
+        res_.symbols.pop_scope();
+        ambient_manager_scope_ = previous_ambient;
+        pending_cleanups_ = previous_cleanups;
+        in_match_guard_ = previous_guard;
+        in_defer_ = previous_defer;
+        current_yield_type_ = previous_yield;
+        current_fn_ret_ = previous_ret;
+        info.captures = std::move(spawn_captures_.back().bindings);
+        spawn_captures_.pop_back();
+        if (callable == arg && !info.captures.empty())
+            diag_.error("E0202", span, "a capturing spawn closure requires `move`");
+    } else {
+        const auto type = check_expr(arg, res_.types.make_function({}, ret, 0));
+        const auto* signature = res_.types.function(type);
+        if (!signature || !signature->params.empty() || signature->ret != ret || signature->requires_unsafe)
+            diag_.error("E0202", span, "spawn expects a Keel function of type `fn() -> void`");
+    }
+    res_.spawn_closures[current_mono_fn_].insert_or_assign(id.index, std::move(info));
+    const auto error = res_.symbols.lookup_type("std.task.SpawnErr");
+    return error ? res_.types.make_result(ret, *error) : res_.types.error_type();
 }
 
 bool Checker::is_lvalue_mutable(ExprId id, Span span) {
@@ -1714,7 +1783,8 @@ void Checker::check_stmt(StmtId id) {
                     if (var && depth > var->scope_depth) {
                         diag_.error("E0707", node.span, "managed reference outlives its local memory manager");
                     }
-                    if (var) res_.symbols.set_ref_scope(name, base == s.target ? depth : std::max(depth, var->ref_scope));
+                    if (var && (spawn_captures_.empty() || var->scope_depth > spawn_captures_.back().depth))
+                        res_.symbols.set_ref_scope(name, base == s.target ? depth : std::max(depth, var->ref_scope));
                 }
                 if (!value_compatible(lhs_t, rhs_t, node.span)) {
                     diag_.error("E0202", node.span,
@@ -1969,6 +2039,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         return res_.types.make_option(res_.types.unknown_type());
                     }
                     if (const auto* var = res_.symbols.lookup_var(name)) {
+                        record_spawn_capture(*var, node.span);
                         if (var->lint_binding && id != write_only_) local_lints_[var->lint_binding - 1].used = true;
                         if (var->ref_scope) local_ref_scopes_[id.index] = var->ref_scope;
                         return var->type;
@@ -2198,6 +2269,16 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         return res_.types.make_option(target);
                     }
                     SemTypeId base_t = check_expr(fe->base);
+                    if (fe->field == "spawn" && e.args.size() == 1) {
+                        const auto owner = res_.types.is_heap_ref(base_t)
+                            ? std::get<HeapRefSem>(res_.types.get(base_t).kind).inner : base_t;
+                        if (owner < res_.types.size()) {
+                            const auto* task = std::get_if<StructTypeSem>(&res_.types.get(owner).kind);
+                            if (task && task->defining_pkg == "std.task" &&
+                                (task->name == "TaskMgr" || task->name == "TaskScope"))
+                                return check_spawn_closure(id, e, task->name == "TaskScope");
+                        }
+                    }
                     // 2. Built-in integer & float numeric methods (.wrapping_*, .saturating_*, .checked_*, .overflowing_*, .total_cmp, .to_str)
                     if (res_.types.is_int(base_t)) {
                         if (fe->field == "to_str" && e.args.empty()) {
@@ -2810,7 +2891,14 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
             }
         }
     }
-    if (res_.types.contains_ref(out)) {
+    const auto carries_string = res_.types.contains_string(out);
+    if (ambient_manager_scope_ && carries_string) {
+        const auto* binary = std::get_if<BinaryExpr>(&node.kind);
+        if (std::holds_alternative<CallExpr>(node.kind) || std::holds_alternative<TemplateExpr>(node.kind) ||
+            (binary && binary->op == TokenKind::PlusPlus))
+            local_ref_scopes_[id.index] = std::max(local_ref_scopes_[id.index], ambient_manager_scope_);
+    }
+    if (res_.types.contains_ref(out) || carries_string) {
         if (const auto* call = std::get_if<CallExpr>(&node.kind)) {
             const auto* callee = std::get_if<IdentExpr>(&ast_.exprs.get(call->callee.index).kind);
             if (callee && call->args.size() == 1 && (callee->path.back() == "Some" ||

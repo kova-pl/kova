@@ -72,6 +72,7 @@ private:
     std::optional<size_t> capture_base_;
     bool captures_view_ = false;
     bool replaying_defer_ = false;
+    size_t function_base_ = 0;
 
     void error(const char* code, Span span, const std::string& message) {
         if (diagnostics_.emplace(code, span.offset).second) diag_.error(code, span, message);
@@ -201,7 +202,7 @@ private:
     }
 
     void exit_function(Span span) {
-        if (!replaying_defer_) exit_scopes(0, span);
+        if (!replaying_defer_) exit_scopes(function_base_, span);
         cursor_.reset();
     }
 
@@ -464,6 +465,36 @@ private:
                 for (auto item : e.elems) expr(item, Use::Escape);
             } else if constexpr (std::is_same_v<T, CallExpr>) {
                 const auto& callee = ast_.exprs.get(e.callee.index).kind;
+                if (const auto* spawn = sema_.spawn_closure(id, fn_)) {
+                    expr(std::get<FieldExpr>(callee).base, Use::Read);
+                    if (spawn->body.valid()) {
+                        for (const auto& capture : spawn->captures) {
+                            if (const auto binding = lookup(capture.name))
+                                use_place(*binding, sema_.types.is_result(capture.type) ? Use::Move : Use::Read,
+                                          capture.type, node.span);
+                        }
+                        const auto caller = cursor_;
+                        const auto body = this->node();
+                        edge(caller, body);
+                        cursor_ = body;
+                        const auto base = std::exchange(function_base_, scopes_.size());
+                        auto loops = std::exchange(loops_, {});
+                        const auto replay = std::exchange(replaying_defer_, false);
+                        enter_scope();
+                        for (const auto& capture : spawn->captures)
+                            bind(capture.name, capture.type, capture.span, true);
+                        expr(spawn->body, Use::Discard);
+                        leave_scope(node.span);
+                        replaying_defer_ = replay;
+                        loops_ = std::move(loops);
+                        function_base_ = base;
+                        cursor_ = caller;
+                    } else {
+                        expr(spawn->callable, Use::Read);
+                    }
+                    if (use == Use::Discard) discarded(ty, node.span);
+                    return;
+                }
                 const auto target = sema_.call_target(id, fn_);
                 const auto* signature = sema_.symbols.lookup_fn(target);
                 size_t receiver = 0;

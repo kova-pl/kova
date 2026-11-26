@@ -63,6 +63,13 @@ struct GeneratorSignature {
     std::vector<std::pair<std::string, Span>> dependencies;
 };
 
+struct SpawnClosureInfo {
+    bool scoped;
+    ExprId callable;
+    ExprId body;
+    std::vector<VarSymbol> captures;
+};
+
 struct SemaResult {
     std::unordered_map<std::string, GeneratorSignature> generators;
     std::unordered_map<std::string, std::unordered_map<uint32_t, SemTypeId>> generator_bindings;
@@ -70,6 +77,20 @@ struct SemaResult {
     SymbolTable symbols;
     std::unordered_map<uint32_t, SemTypeId> expr_types;
     std::unordered_map<uint32_t, std::string> resolved_calls;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, SpawnClosureInfo>> spawn_closures;
+
+    [[nodiscard]] const SpawnClosureInfo* spawn_closure(ExprId id, const std::string& function) const {
+        const auto find = [&](const std::string& name) -> const SpawnClosureInfo* {
+            const auto instance = spawn_closures.find(name);
+            if (instance == spawn_closures.end()) return nullptr;
+            const auto call = instance->second.find(id.index);
+            return call == instance->second.end() ? nullptr : &call->second;
+        };
+        if (!function.empty()) {
+            if (const auto* binding = find(function)) return binding;
+        }
+        return find("");
+    }
     std::unordered_map<uint32_t, SemTypeId> context_get_types;
     std::unordered_map<uint32_t, uint64_t> builtin_context_get;
     std::unordered_map<uint32_t, std::vector<WithSlot>> with_slots;
@@ -217,6 +238,13 @@ private:
     bool in_unsafe_ = false;
     bool domain_entry_ = false;
     std::unordered_map<uint32_t, size_t> local_ref_scopes_;
+    struct CaptureScope {
+        size_t depth;
+        std::vector<VarSymbol> bindings;
+    };
+    std::vector<CaptureScope> spawn_captures_;
+    void record_spawn_capture(const VarSymbol& var, Span use);
+    SemTypeId check_spawn_closure(ExprId id, const CallExpr& call, bool scoped);
     size_t ambient_manager_scope_ = 0;
     std::unordered_set<uint64_t> used_key_ids_;
     std::unordered_set<std::string> private_keys_;

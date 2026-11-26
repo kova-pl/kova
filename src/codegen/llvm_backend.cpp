@@ -206,6 +206,7 @@ private:
     std::unordered_map<llvm::Type*, unsigned> explicit_alignment_;
     std::unordered_map<llvm::Type*, std::vector<std::vector<unsigned>>> field_paths_;
     std::unordered_map<std::string, llvm::Function*> fn_map_;
+    std::unordered_map<llvm::Function*, llvm::Function*> spawn_trampolines_;
     std::unordered_set<llvm::Function*> mut_receiver_functions_;
     std::unordered_map<std::string, llvm::GlobalVariable*> vtable_map_;
     llvm::StructType* dyn_trait_ty_ = nullptr;
@@ -1534,6 +1535,124 @@ private:
 #include "llvm_templates.inc"
 #include "llvm_patterns.inc"
 
+    llvm::FunctionCallee heap_allocator() {
+        return llvm_mod_->getOrInsertFunction("malloc", ptr_ty(), i64_ty());
+    }
+
+    llvm::FunctionCallee heap_deallocator() {
+        return llvm_mod_->getOrInsertFunction("free", void_ty(), ptr_ty());
+    }
+
+    llvm::Value* heap_allocate(llvm::Type* layout) {
+        const auto bytes = llvm_mod_->getDataLayout().getTypeAllocSize(layout).getFixedValue();
+        return builder_.CreateCall(heap_allocator(), {builder_.getInt64(std::max(uint64_t{1}, bytes))}, "env");
+    }
+
+    llvm::Value* emit_heap_box(const ir::IrHeapBox& box, sema::SemTypeId type) {
+        using Operation = ir::IrHeapBox::Operation;
+        auto* value = emit_expr(*box.operand);
+        if (!value || builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        if (box.operation == Operation::Allocate) {
+            auto* pointer = heap_allocate(value->getType());
+            auto* ready = llvm::BasicBlock::Create(ctx_, "box.ready", cur_llvm_fn_);
+            auto* done = llvm::BasicBlock::Create(ctx_, "box.done", cur_llvm_fn_);
+            builder_.CreateCondBr(builder_.CreateIsNull(pointer), done, ready);
+            builder_.SetInsertPoint(ready);
+            builder_.CreateAlignedStore(value, pointer, llvm::Align(1));
+            builder_.CreateBr(done);
+            builder_.SetInsertPoint(done);
+            return builder_.CreatePtrToInt(pointer, i64_ty());
+        }
+        auto* pointer = builder_.CreateIntToPtr(value, ptr_ty());
+        if (box.operation == Operation::Load)
+            return builder_.CreateAlignedLoad(llvm_type(type), pointer, llvm::Align(1));
+        builder_.CreateCall(heap_deallocator(), {pointer});
+        return nullptr;
+    }
+
+    llvm::Function* spawn_trampoline(const ir::IrSpawnClosure& spawn, llvm::StructType* layout) {
+        auto* body = fn_map_.at(spawn.target);
+        const auto name = spawn.environment ? spawn.target :
+            std::string(spawn.scoped ? "__keel_scope_trampoline_" : "__keel_spawn_trampoline_") +
+            spawn.target.substr(spawn.target.find_last_of('_') + 1);
+        if (const auto existing = spawn_trampolines_.find(body); existing != spawn_trampolines_.end())
+            return existing->second;
+        std::vector<llvm::Type*> parameters(spawn.scoped ? 3 : 1, ptr_ty());
+        auto* type = llvm::FunctionType::get(spawn.scoped ? static_cast<llvm::Type*>(i32_ty()) : void_ty(),
+                                             parameters, false);
+        auto* trampoline = llvm::Function::Create(type, llvm::Function::InternalLinkage, name, llvm_mod_.get());
+        spawn_trampolines_.emplace(body, trampoline);
+        llvm::IRBuilder<> build(llvm::BasicBlock::Create(ctx_, "entry", trampoline));
+        auto* environment = trampoline->getArg(spawn.scoped ? 1 : 0);
+        environment->setName("raw_env");
+        std::vector<llvm::Value*> args;
+        if (spawn.environment) {
+            for (auto& arg : trampoline->args()) args.push_back(build.CreatePtrToInt(&arg, i64_ty()));
+            auto* result = build.CreateCall(body, args);
+            if (spawn.scoped) build.CreateRet(result);
+            else build.CreateRetVoid();
+            return trampoline;
+        }
+        for (unsigned i = 0; i < layout->getNumElements(); ++i) {
+            auto* field = build.CreateStructGEP(layout, environment, i);
+            args.push_back(build.CreateAlignedLoad(layout->getElementType(i), field, llvm::Align(1)));
+        }
+        build.CreateCall(body, args);
+        build.CreateCall(heap_deallocator(), {environment});
+        if (spawn.scoped) build.CreateRet(build.getInt32(0));
+        else build.CreateRetVoid();
+        return trampoline;
+    }
+
+    llvm::Value* emit_spawn(const ir::IrSpawnClosure& spawn) {
+        auto* handle = emit_expr(*spawn.handle);
+        if (!handle || builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        const auto call = [&](llvm::Function* trampoline, llvm::Value* env) -> llvm::Value* {
+            if (spawn.scoped) {
+                auto callee = llvm_mod_->getOrInsertFunction("keel_vscope_spawn", i32_ty(), ptr_ty(), ptr_ty(), ptr_ty());
+                auto* scope = builder_.CreateIntToPtr(handle, ptr_ty());
+                return builder_.CreateZExt(builder_.CreateCall(callee, {scope, trampoline, env}), i64_ty());
+            }
+            auto callee = llvm_mod_->getOrInsertFunction("keel_vthread_spawn_native", i64_ty(), i64_ty(), ptr_ty(), ptr_ty());
+            return builder_.CreateCall(callee, {handle, trampoline, env});
+        };
+        if (spawn.environment) {
+            auto* value = emit_expr(*spawn.environment);
+            if (!value || builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+            return call(spawn_trampoline(spawn, nullptr), builder_.CreateIntToPtr(value, ptr_ty()));
+        }
+        std::vector<llvm::Value*> values;
+        std::vector<llvm::Type*> types;
+        for (const auto& capture : spawn.captures) {
+            auto* value = emit_expr(*capture);
+            if (!value || builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+            values.push_back(value);
+            types.push_back(value->getType());
+        }
+        auto* layout = llvm::StructType::get(ctx_, types);
+        auto* trampoline = spawn_trampoline(spawn, layout);
+        auto* env = heap_allocate(layout);
+        auto* allocation = builder_.GetInsertBlock();
+        auto* ready = llvm::BasicBlock::Create(ctx_, "spawn.ready", cur_llvm_fn_);
+        auto* failed = llvm::BasicBlock::Create(ctx_, "spawn.failed", cur_llvm_fn_);
+        auto* done = llvm::BasicBlock::Create(ctx_, "spawn.done", cur_llvm_fn_);
+        builder_.CreateCondBr(builder_.CreateIsNull(env), done, ready);
+        builder_.SetInsertPoint(ready);
+        for (unsigned i = 0; i < values.size(); ++i)
+            builder_.CreateAlignedStore(values[i], builder_.CreateStructGEP(layout, env, i), llvm::Align(1));
+        auto* status = call(trampoline, env);
+        builder_.CreateCondBr(builder_.CreateICmpEQ(status, builder_.getInt64(0)), done, failed);
+        builder_.SetInsertPoint(failed);
+        builder_.CreateCall(heap_deallocator(), {env});
+        builder_.CreateBr(done);
+        builder_.SetInsertPoint(done);
+        auto* result = builder_.CreatePHI(i64_ty(), 3);
+        result->addIncoming(builder_.getInt64(1), allocation);  // KEEL_SPAWN_OVERLOADED
+        result->addIncoming(status, ready);
+        result->addIncoming(status, failed);
+        return result;
+    }
+
     llvm::Value* select_delay_ns(llvm::Value* delay, sema::SemTypeId type) {
         constexpr int64_t ns_per_ms = 1'000'000;
         auto* wide = llvm::Type::getInt128Ty(ctx_);
@@ -1751,6 +1870,10 @@ private:
                     return emit_cast(e);
                 } else if constexpr (std::is_same_v<T, ir::IrFnAddr>) {
                     return fn_map_.at(runtime_symbol(e.target));
+                } else if constexpr (std::is_same_v<T, ir::IrSpawnClosure>) {
+                    return emit_spawn(e);
+                } else if constexpr (std::is_same_v<T, ir::IrHeapBox>) {
+                    return emit_heap_box(e, expr.type);
                 } else if constexpr (std::is_same_v<T, ir::IrIndirectCall>) {
                     auto* callee = emit_expr(*e.callee);
                     const auto& fn = *tp_.function(e.callee->type);
@@ -3651,6 +3774,33 @@ private:
         if (head == "var") return variable(line, scope);
         if (head == "un") return unary(line, scope);
         if (head == "bin") return binary(line, scope);
+        if (!legacy_ && (head == "SPAWN_CLOSURE" || head == "SCOPE_SPAWN_CLOSURE")) {
+            const bool scoped = head == "SCOPE_SPAWN_CLOSURE";
+            const auto i64 = tp_.i64_type();
+            auto handle = parse_expr(line, scope);
+            check_type(i64, handle->type, line);
+            auto trampoline = line.word();
+            const auto& signature = lookup(functions_, trampoline, line, "trampoline");
+            if (signature.runtime || signature.params != std::vector<Type>(scoped ? 3 : 1, i64) ||
+                signature.ret != (scoped ? tp_.i32_type() : tp_.void_type()))
+                line.fail("incompatible spawn trampoline signature " + trampoline);
+            auto env = parse_expr(line, scope);
+            check_type(i64, env->type, line);
+            return expr(i64, ir::IrSpawnClosure{scoped, std::move(handle), std::move(trampoline), {}, std::move(env)});
+        }
+        if (!legacy_ && (head == "BOX_ALLOC" || head == "BOX_LOAD" || head == "BOX_FREE")) {
+            using Operation = ir::IrHeapBox::Operation;
+            auto type = head == "BOX_LOAD" ? parse_ty(line) :
+                head == "BOX_FREE" ? tp_.void_type() : tp_.i64_type();
+            auto operand = parse_expr(line, scope);
+            if (head == "BOX_ALLOC") {
+                require_value(operand->type, line);
+                return expr(type, ir::IrHeapBox{Operation::Allocate, std::move(operand)});
+            }
+            if (head == "BOX_LOAD") require_value(type, line);
+            check_type(tp_.i64_type(), operand->type, line);
+            return expr(type, ir::IrHeapBox{head == "BOX_LOAD" ? Operation::Load : Operation::Free, std::move(operand)});
+        }
         if (!legacy_ && (head == "FMT_SPEC" || head == "fmt_spec" || head == "LOG_TEMPLATE" || head == "log_template")) {
             const bool log = head == "LOG_TEMPLATE" || head == "log_template";
             ir::IrTemplate format{{line.quoted()}, {}, {}, log};

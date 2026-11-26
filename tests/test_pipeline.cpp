@@ -1055,17 +1055,15 @@ void test_issue20_manifest_and_default_dag() {
 
     std::string err;
     fs::create_directories(tmp);
-    const auto original = fs::current_path();
-    fs::current_path(tmp);
+    const auto project = tmp / "hello_pkg";
     keel::driver::Options init;
     init.command = keel::driver::Options::Command::Init;
-    init.input_path = "hello_pkg";
+    init.input_path = project.string();
     init.init_mode = "bin";
     const auto initialized = keel::driver::execute(init);
-    fs::current_path(original);
     check(initialized == 0, "keelc init creates a valid package");
 
-    std::ifstream mf(tmp / "keel.mod");
+    std::ifstream mf(project / "keel.mod");
     std::ostringstream mb;
     mb << mf.rdbuf();
     keel::build::Manifest mod;
@@ -1073,7 +1071,7 @@ void test_issue20_manifest_and_default_dag() {
     check(mod.name == "hello_pkg" && keel::build::verify_fingerprint(mod.name, mod.fingerprint),
           "parsed manifest name and fingerprint should match");
 
-    auto dag = keel::build::synthesize_default_dag(tmp.string(), mod);
+    auto dag = keel::build::synthesize_default_dag(project.string(), mod);
     check(!dag.entry_bin.empty(), "default DAG should detect src/main.keel");
     std::string ejected = keel::build::eject_build_keel(mod, dag);
     check(ejected.find("b.add_exe") != std::string::npos, "--eject-build should emit valid build.keel");
@@ -1786,6 +1784,151 @@ fn main() {
         check(llvm.find(std::string("@keel_abi_select_") + name + "(") != std::string::npos,
               "native select uses the locked scalar ABI");
     }
+}
+
+void test_capturing_spawn() {
+    TestSources sources("capturing_spawn");
+    const auto source = sources.put("spawn.keel", R"(
+import std.task
+import std.sync
+
+struct Report { base: i64, extra: i64 }
+
+fn report(ch: Channel, value: i64) {
+    match ch.send(value) { .Ok(_) => void, .Err(_) => assert_eq(0, 1) }
+}
+
+fn collect(ch: Channel) -> i64 {
+    return ch.recv() catch |_| { -1 }
+}
+
+fn no_arguments() { println("function reference") }
+
+fn keel_vthread_entry(entry: i64, arg: i64) {
+    assert_eq(entry, 7)
+    assert_eq(arg, 8)
+}
+
+fn main() {
+    let mgr = TaskMgr.local(1)
+    let ch = Channel.create(2)
+    let mut value = 39
+    let record = Report { base: 10, extra: 32 }
+    match mgr.spawn(move || {
+        value += 3
+        defer { report(ch, value) }
+        assert_eq(record.base + record.extra, 42)
+        return
+    }) { .Ok(_) => void, .Err(_) => assert_eq(0, 1) }
+    value = 90
+    match mgr.spawn(move || { report(ch, value) }) {
+        .Ok(_) => assert_eq(0, 1),
+        .Err(SpawnErr.Overloaded) => void,
+        .Err(_) => assert_eq(0, 2),
+    }
+    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
+    assert_eq(collect(ch), 42)
+    assert_eq(value, 90)
+
+    let scope = TaskScope.create(mgr, 0)
+    let offset = 12
+    match scope.spawn(move || {
+        let local = 30
+        report(ch, local + offset)
+    }) { .Ok(_) => void, .Err(_) => assert_eq(0, 1) }
+    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
+    assert_eq(scope.join(), 0)
+    assert_eq(collect(ch), 42)
+    match scope.spawn(move || { report(ch, offset) }) {
+        .Ok(_) => assert_eq(0, 1),
+        .Err(SpawnErr.ShuttingDown) => void,
+        .Err(_) => assert_eq(0, 2),
+    }
+    scope.destroy()
+    let legacy = TaskScope.create(mgr, 0)
+    match legacy.spawn(7, 8) { .Ok(_) => void, .Err(_) => assert_eq(0, 1) }
+    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
+    assert_eq(legacy.join(), 0)
+    legacy.destroy()
+    match mgr.spawn(|| { println("no captures") }) { .Ok(_) => void, .Err(_) => assert_eq(0, 1) }
+    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
+    match mgr.spawn(no_arguments) { .Ok(_) => void, .Err(_) => assert_eq(0, 1) }
+    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
+    match mgr.spawn(7, 8) { .Ok(_) => void, .Err(_) => assert_eq(0, 1) }
+    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
+    ch.destroy()
+    mgr.destroy()
+}
+)");
+    int status = -1;
+    const auto output = compile_and_run_keel(source, "capturing_spawn", status);
+    check(status == 0 && output == "no captures\nfunction reference\n",
+          "native closure captures by value and both spawn forms preserve admission and legacy calls");
+
+    const auto invalid = sources.put("invalid.keel", R"(
+import std.task
+import std.mem
+@view struct View { n: i64 }
+struct Data { n: i64 }
+fn bad(mgr: TaskMgr, view: View) {
+    let arena = ArenaMgr.create(65536)
+    let data = new (arena) Data { n: 1 }
+    match mgr.spawn(move || { print_i64(view.n) }) { .Ok(_) => void, .Err(_) => void }
+    match mgr.spawn(move || { print_i64(data.n) }) { .Ok(_) => void, .Err(_) => void }
+    match mgr.spawn(move || { arena.destroy() }) { .Ok(_) => void, .Err(_) => void }
+    with (mem: arena) {
+        let message = "request" ++ " arena"
+        match mgr.spawn(move || { println(message) }) { .Ok(_) => void, .Err(_) => void }
+    }
+    let n = 42
+    match mgr.spawn(|| { print_i64(n) }) { .Ok(_) => void, .Err(_) => void }
+    arena.destroy()
+}
+)");
+    keel::DiagEngine diagnostics;
+    keel::driver::LoadedProgram program;
+    keel::driver::ModuleLoader loader(diagnostics);
+    const auto loaded = loader.load(invalid, program);
+    check(loaded, "invalid spawn program parses");
+    (void)keel::sema::Checker(program.ast, diagnostics).check(program.merged_file);
+    const auto count = [&](std::string_view code) {
+        return std::ranges::count(diagnostics.diagnostics(), code, &keel::Diagnostic::code);
+    };
+    check(count("E0712") == 1 && count("E0707") == 3 && count("E0202") == 1,
+          "spawn rejects borrowed views, arenas and their allocations, and capturing without move");
+}
+
+void test_kir_spawn_closure() {
+    run_kir_v2("spawn_closure", R"(KIR 2
+EXT keel_vthread_local_create i64 i64
+EXT keel_vthread_join i64 i64 i64
+EXT keel_vthread_scope_create i64 i64 i64
+EXT keel_vthread_scope_join i64 i64
+EXT keel_vthread_scope_destroy void i64
+EXT keel_vthread_destroy void i64
+FN task void arg:i64
+EXPR (call print_i64 (BOX_LOAD i64 (var arg)))
+EXPR (BOX_FREE (var arg))
+ENDFN
+FN scoped i32 cancel:i64 arg:i64 out:i64
+EXPR (call task (var arg))
+RET (scalar i32 0)
+ENDFN
+FN main i64
+LET mgr i64 (call keel_vthread_local_create (int 2))
+LET scope i64 (call keel_vthread_scope_create (var mgr) (int 0))
+LET first i64 (BOX_ALLOC (int 42))
+LET second i64 (BOX_ALLOC (int 43))
+EXPR (call assert_eq (SPAWN_CLOSURE (var mgr) task (var first)) (int 0))
+EXPR (call assert_eq (call keel_vthread_join (var mgr) (int 0)) (int 1))
+EXPR (call assert_eq (SCOPE_SPAWN_CLOSURE (var scope) scoped (var second)) (int 0))
+EXPR (call assert_eq (call keel_vthread_join (var mgr) (int 0)) (int 1))
+EXPR (call assert_eq (call keel_vthread_scope_join (var scope)) (int 0))
+EXPR (call keel_vthread_scope_destroy (var scope))
+EXPR (call keel_vthread_destroy (var mgr))
+RET (int 0)
+ENDFN
+)", "42\n43\n");
 }
 
 void test_stack_generators() {
@@ -3306,6 +3449,8 @@ ENDFN
 int main() {
     test_formatter_cli_exit_codes();
     test_native_select();
+    test_capturing_spawn();
+    test_kir_spawn_closure();
     test_stack_generators();
     test_restricted_const_generics();
     test_dynamic_trait_contract();
