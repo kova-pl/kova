@@ -1,0 +1,87 @@
+import std.fmt.{fmt_i64}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+
+fn recv_i64(ch: Channel) -> i64 {
+    return ch.recv() catch |_| { assert_eq(0, 1); return -1 }
+}
+
+fn send_i64(ch: Channel, value: i64) -> void {
+    ch.send(value) catch |_| { assert_eq(0, 1) }
+}
+
+fn open_channel(token: i64) -> Channel {
+    return Channel.from_task_arg(token) orelse { assert_eq(0, 1); return Channel.create(1) }
+}
+
+// TaskMgr's scalar entry ABI is available in the pinned compiler.
+fn keel_vthread_entry(worker: i64, arg: i64) -> void {
+    let config = open_channel(arg)
+    let first = open_channel(recv_i64(config))
+    let second = open_channel(recv_i64(config))
+    let output = open_channel(recv_i64(config))
+    if worker < 2 {
+        for task_id in worker * 5000..(worker + 1) * 5000 {
+            for item in 1..=10 {
+                let value = task_id * 10 + item
+                if value % 2 == 0 { send_i64(first, value) } else { send_i64(second, value) }
+            }
+        }
+    } else {
+        let mut sum = 0
+        let mut squares = 0
+        for _item in 0..50000 {
+            let value = select {
+                recv(first) => |res| { res catch |_| { -1 } },
+                recv(second) => |res| { res catch |_| { -1 } },
+            }
+            if value < 1 || value > 100000 { assert_eq(0, 1) }
+            sum += value
+            squares += value * value
+        }
+        send_i64(output, sum)
+        send_i64(output, squares)
+    }
+}
+
+fn config(first: Channel, second: Channel, output: Channel) -> Channel {
+    let ch = Channel.create(3)
+    send_i64(ch, first.task_arg())
+    send_i64(ch, second.task_arg())
+    send_i64(ch, output.task_arg())
+    return ch
+}
+
+fn main() -> i64 {
+    let first = Channel.create(64)
+    let second = Channel.create(64)
+    let out0 = Channel.create(2)
+    let out1 = Channel.create(2)
+    defer first.destroy()
+    defer second.destroy()
+    defer out0.destroy()
+    defer out1.destroy()
+    let w0 = config(first, second, out0)
+    let w1 = config(first, second, out0)
+    let w2 = config(first, second, out0)
+    let w3 = config(first, second, out1)
+    defer w0.destroy()
+    defer w1.destroy()
+    defer w2.destroy()
+    defer w3.destroy()
+    let mgr = TaskMgr.isolated(4, 4)
+    defer mgr.destroy()
+
+    let start = monotonic_now_ns()
+    mgr.spawn(0, w0.task_arg()) catch |_| { return 1 }
+    mgr.spawn(1, w1.task_arg()) catch |_| { return 1 }
+    mgr.spawn(2, w2.task_arg()) catch |_| { return 1 }
+    mgr.spawn(3, w3.task_arg()) catch |_| { return 1 }
+    if !mgr.join(start + 30000000000) { return 1 }
+    let elapsed = monotonic_now_ns() - start
+    let sum = recv_i64(out0) + recv_i64(out1)
+    let squares = recv_i64(out0) + recv_i64(out1)
+    if sum != 5000050000 || squares != 333338333350000 { return 1 }
+    println("fan_in " ++ fmt_i64(elapsed) ++ " 100000 " ++ fmt_i64(sum) ++ " " ++ fmt_i64(squares))
+    return 0
+}
