@@ -1,0 +1,321 @@
+//! End-to-end checks for the Go/Rust-grade std.err, std.obs, std.json, and
+//! std.cli ergonomics.
+
+import std.cli
+import std.collections.{Vec}
+import std.err
+import std.json
+import std.obs
+import std.text.{contains}
+
+struct DemoRecord {
+    id: i64,
+    name: String,
+    active: bool,
+}
+
+impl JsonEncode for DemoRecord {
+    pub fn to_json(self) -> String {
+        let mut builder = JsonBuilder.create()
+        defer builder.close()
+        builder.begin_object()
+        builder.field_i64("id", self.id)
+        builder.field_str("name", self.name)
+        builder.field_bool("active", self.active)
+        builder.end_object()
+        return builder.finish()
+    }
+}
+
+fn read_demo_record(cursor: JsonCursor) -> Result[DemoRecord, JsonDecodeErr] {
+    try cursor.expect_object_start()
+    let mut id: Option[i64] = None
+    let mut name: Option[String] = None
+    let mut active: Option[bool] = None
+    while true {
+        let key = (try cursor.next_object_field()) orelse { break }
+        if key == "id" {
+            id = Some(try cursor.read_i64())
+        } else if key == "name" {
+            name = Some(try cursor.read_string())
+        } else if key == "active" {
+            active = Some(try cursor.read_bool())
+        } else {
+            try cursor.skip_value()
+        }
+    }
+    return Ok(DemoRecord {
+        id: id orelse { return Err(JsonDecodeErr.MissingField) },
+        name: name orelse { return Err(JsonDecodeErr.MissingField) },
+        active: active orelse { return Err(JsonDecodeErr.MissingField) },
+    })
+}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed {
+        println("FAIL: " ++ label)
+    }
+    assert_eq(if passed { 1 } else { 0 }, 1)
+}
+
+fn test_err() -> Result[void, AnyError] {
+    let report = err_new("CONFIG", "cannot load").with_ctx("file", "app.json")
+    require("ErrReport display code", report.error_code() == "CONFIG")
+    require("ErrReport display message", report.error_message() == "cannot load")
+
+    let plain = AnyError.msg("plain failure")
+    require("AnyError default code", plain.code() == "ERR" && plain.message() == "plain failure")
+
+    let root = AnyError.coded("ROOT", "disk full").with_field("path", "/tmp/data")
+    let chained = root.context("write snapshot").context_coded("SNAP", "persist failed")
+    require("AnyError outer code and message", chained.code() == "SNAP" && chained.message() == "persist failed")
+    require("AnyError root code and message", chained.root_code() == "ROOT" && chained.root_message() == "disk full")
+    require("AnyError depth", chained.depth() == 3)
+    require("AnyError has binary code", chained.has_code("SNAP") && chained.has_code("ROOT") &&
+        !chained.has_code("MISSING"))
+    require("AnyError chain formatting",
+        chained.format_chain() == "persist failed: write snapshot: [ROOT] disk full (path=/tmp/data)")
+    require("AnyError display trait", chained.error_code() == "SNAP" && chained.error_message() == "persist failed")
+
+    let adapted = AnyError.from_report(report)
+    require("AnyError from ErrReport", adapted.code() == "CONFIG" &&
+        adapted.format_chain() == "[ROOT] cannot load (file=app.json)")
+
+    let bailed = bail("BAIL", "stop")
+    require("bail helper", bailed.code() == "BAIL" && bailed.message() == "stop")
+
+    let ok_value: Result[i64, AnyError] = Ok(41)
+    require("err_ctx forwards success", (try err_ctx[i64](ok_value, "unused")) == 41)
+    let ok_field: Result[i64, AnyError] = Ok(42)
+    require("err_field forwards success", (try err_field[i64](ok_field, "unused", "value")) == 42)
+
+    match err_ctx[i64](Err(root), "outer context") {
+        Err(error) => {
+            require("err_ctx adds outer frame", error.message() == "outer context" && error.depth() == 2)
+        },
+        Ok(_) => { require("err_ctx error path", false) },
+    }
+    match err_field[i64](Err(root), "retry", "3") {
+        Err(error) => {
+            require("err_field attaches a field", error.format_chain() ==
+                "[ROOT] disk full (retry=3, path=/tmp/data)")
+        },
+        Ok(_) => { require("err_field error path", false) },
+    }
+
+    try ensure(true, "UNUSED", "condition passes")
+    match ensure(false, "GUARD", "condition fails") {
+        Err(error) => { require("ensure error", error.code() == "GUARD" && error.message() == "condition fails") },
+        Ok(_) => { require("ensure error path", false) },
+    }
+    println("std.err ergonomics PASS")
+    return Ok(void)
+}
+
+fn test_obs() -> void {
+    let base = LogFields.empty().str("service", "api").int("attempt", 3)
+    let overlay = LogFields.empty().bool_val("ok", true).str("service", "worker")
+    let merged = base.merge(overlay)
+
+    let merged_line = Logger.create(LogLevel.Info).with_fields(merged)
+        .info_line("ready", LogFields.empty().int("port", 8080))
+    require("LogFields typed helpers and merge", contains(merged_line, "\"attempt\":3") &&
+        contains(merged_line, "\"ok\":true") && contains(merged_line, "\"service\":\"worker\"") &&
+        contains(merged_line, "\"port\":8080") && !contains(merged_line, "\"service\":\"api\""))
+
+    let base_line = Logger.create(LogLevel.Info).with_fields(base).info_line("base", LogFields.empty())
+    require("LogFields.merge does not mutate", contains(base_line, "\"service\":\"api\"") &&
+        !contains(base_line, "\"service\":\"worker\""))
+
+    let debug_hidden = Logger.create(LogLevel.Info).debug_line("hidden", LogFields.empty())
+    require("level-specific line helpers", debug_hidden == "" &&
+        contains(Logger.create(LogLevel.Info).warn_line("warn", LogFields.empty()), "\"level\":\"warn\"") &&
+        contains(Logger.create(LogLevel.Info).error_line("error", LogFields.empty()), "\"level\":\"error\""))
+
+    let trace = Span.start("request", "trace-1", "span-1")
+    let child = trace.child("database", "span-2")
+    require("span child inheritance", child.trace_id == "trace-1" && child.parent_span_id == "span-1")
+    require("span elapsed", child.elapsed_ns() >= 0)
+    let span_line = Logger.create(LogLevel.Debug).with_span(child)
+        .debug_line("query", child.log_fields())
+    require("span log fields", contains(span_line, "\"trace_id\":\"trace-1\"") &&
+        contains(span_line, "\"span_id\":\"span-2\"") && contains(span_line, "\"span\":\"database\""))
+
+    let emissions = Logger.create(LogLevel.Error)
+    emissions.debug("hidden debug", LogFields.empty())
+    emissions.info("hidden info", LogFields.empty())
+    emissions.warn("hidden warn", LogFields.empty())
+    emissions.error("visible error", LogFields.empty().str("kind", "test"))
+    emissions.debug_msg("hidden debug msg")
+    emissions.info_msg("hidden info msg")
+    emissions.warn_msg("hidden warn msg")
+    emissions.error_msg("visible error msg")
+    println("std.obs ergonomics PASS")
+}
+
+fn test_json() -> Result[void, JsonDecodeErr] {
+    let record = DemoRecord { id: 7, name: "猫", active: true }
+    let encoded = to_string(record)
+    require("to_string", encoded == "{\"id\":7,\"name\":\"猫\",\"active\":true}")
+    let pretty_record = try to_string_pretty(record, 2)
+    require("to_string_pretty", pretty_record ==
+        "{\n  \"id\": 7,\n  \"name\": \"猫\",\n  \"active\": true\n}\n")
+
+    let decoded = try from_string[DemoRecord](" { \"id\" : 8, \"name\" : \"ok\", \"active\" : false } ", read_demo_record)
+    require("from_string", decoded.id == 8 && decoded.name == "ok" && !decoded.active)
+
+    let document = "{\"user\":{\"name\":\"A\\u732b\",\"roles\":[\"admin\",{\"id\":2}]," ++
+        "\"a/b\":true,\"a~b\":9},\"empty\":null}"
+    require("json_valid accepts a document", json_valid(document))
+    require("json_valid rejects malformed input", !json_valid("{]"))
+    let minified = try json_minify(" { \"a\" : [ 1, true, null ] } ")
+    require("json_minify", minified == "{\"a\":[1,true,null]}")
+    let pretty = try json_pretty("{\"a\":[1,true,null],\"empty\":{},\"list\":[]}", 2)
+    require("json_pretty", pretty ==
+        "{\n  \"a\": [\n    1,\n    true,\n    null\n  ],\n  \"empty\": {},\n  \"list\": []\n}\n")
+    require("json_pretty empty containers", (try json_pretty("{}", 0)) == "{}\n" &&
+        (try json_pretty("[]", 4)) == "[]\n")
+
+    require("json_get_string dot path", (try json_get_string(document, "user.name")) == Some("A猫"))
+    require("json_get_i64 array path", (try json_get_i64(document, "user.roles.1.id")) == Some(2))
+    require("json_get_bool dot path with slash", (try json_get_bool(document, "user.a/b")) == Some(true))
+    require("json_get_raw object", (try json_get_raw(document, "user.roles.1")) == Some("{\"id\":2}"))
+    require("json_get_raw pointer", (try json_get_raw(document, "/user/roles/0")) == Some("\"admin\""))
+    require("JSON Pointer slash escape", (try json_get_bool(document, "/user/a~1b")) == Some(true))
+    require("JSON Pointer tilde escape", (try json_get_i64(document, "/user/a~0b")) == Some(9))
+    require("missing paths return None", (try json_get_i64(document, "user.missing")) == None &&
+        (try json_get_i64(document, "/user/roles/9")) == None)
+    require("null paths return None", (try json_get_string(document, "empty")) == None)
+    require("root path", (try json_get_raw("[]", "")) == Some("[]"))
+
+    match json_get_bool(document, "user.name") {
+        Err(error) => { require("typed path mismatch", error == JsonDecodeErr.TypeMismatch) },
+        Ok(_) => { require("typed path mismatch", false) },
+    }
+    match json_get_i64(document, "/user/roles/not-a-number") {
+        Err(error) => { require("invalid array index", error == JsonDecodeErr.InvalidSyntax) },
+        Ok(_) => { require("invalid array index", false) },
+    }
+    match json_minify("{]") {
+        Err(error) => { require("json_minify validates input", error == JsonDecodeErr.InvalidSyntax) },
+        Ok(_) => { require("json_minify validates input", false) },
+    }
+    println("std.json ergonomics PASS")
+    return Ok(void)
+}
+
+fn require_schema(label: String, result: Result[CliSchema, CliSchemaErr]) -> CliSchema {
+    return match result {
+        Ok(schema) => schema,
+        Err(_) => {
+            require(label, false)
+            return CliSchema.create("invalid", "")
+        },
+    }
+}
+
+fn require_app(label: String, result: Result[CliApp, CliSchemaErr]) -> CliApp {
+    return match result {
+        Ok(app) => app,
+        Err(_) => {
+            require(label, false)
+            return CliApp.create("invalid", "")
+        },
+    }
+}
+
+fn test_cli() -> Result[void, CliError] {
+    let mut schema = CliSchema.create("serve", "Serve requests")
+    schema = require_schema("schema flag builder", schema.flag("verbose", "v", "Verbose output"))
+    schema = require_schema("schema text builder", schema.text_opt("name", "n", "Service name"))
+    schema = require_schema("schema int builder", schema.int_opt("port", "p", "Listen port"))
+    schema = require_schema("schema multi text builder", schema.multi_text_opt("tag", "t", "Resource tag"))
+
+    let slice_values: []String = ["--verbose", "-n", "api", "-p", "7000", "-t", "one", "--tag=two", "file"]
+    let parsed = try parse(CliArgs.from_slice(slice_values), schema)
+    match parsed {
+        CliOutcome.Parsed(matches) => {
+            require("has_flag and flag_count", matches.has_flag("verbose") && matches.flag_count("verbose") == 1)
+            require("typed string getters", matches.get_str("name") == Some("api") &&
+                matches.get_str_or("missing", "fallback") == "fallback")
+            require("typed integer getters", matches.get_i64("port") == Some(7000) &&
+                matches.get_i64_or("missing", 8080) == 8080)
+            let tags = matches.get_all_str("tag")
+            require("repeated string getter", tags.len() == 2 &&
+                tags.get(0) == Some("one") && tags.get(1) == Some("two"))
+            tags.destroy()
+            let positional = matches.positionals()
+            require("positionals getter", positional.len() == 1 && positional.get(0) == Some("file"))
+            positional.destroy()
+        },
+        CliOutcome.Help => { require("builder schema parse", false) },
+    }
+
+    let vec_values = Vec[String].create()
+    vec_values.push("-p")
+    vec_values.push("7100")
+    let from_vec = try parse(CliArgs.from_vec(vec_values), schema)
+    vec_values.destroy()
+    match from_vec {
+        CliOutcome.Parsed(matches) => { require("CliArgs.from_vec", matches.get_i64("port") == Some(7100)) },
+        CliOutcome.Help => { require("CliArgs.from_vec", false) },
+    }
+
+    let argv_values = Vec[String].create()
+    argv_values.push("program-name")
+    argv_values.push("--verbose")
+    let from_argv = try parse(CliArgs.from_argv(argv_values), schema)
+    argv_values.destroy()
+    match from_argv {
+        CliOutcome.Parsed(matches) => { require("CliArgs.from_argv skips argv[0]", matches.has_flag("verbose")) },
+        CliOutcome.Help => { require("CliArgs.from_argv skips argv[0]", false) },
+    }
+
+    let help = render_help(schema)
+    require("legacy render_help", contains(help, "Usage: serve") && contains(help, "--verbose") &&
+        contains(help, "--tag <text> (repeatable)"))
+
+    let mut app = CliApp.create("tool", "Tool description")
+    app = require_app("CliApp.subcommand", app.subcommand("serve", schema))
+    let app_help = app.render_help()
+    require("CliApp.render_help", contains(app_help, "Usage: tool <command>") && contains(app_help, "serve"))
+
+    match try app.parse(CliArgs.create()) {
+        CliAppOutcome.Help(text) => { require("empty args show help", contains(text, "Usage: tool")) },
+        _ => { require("empty args show help", false) },
+    }
+    match try app.parse(CliArgs.from_slice(["--help"])) {
+        CliAppOutcome.Help(text) => { require("app --help", contains(text, "Commands:")) },
+        _ => { require("app --help", false) },
+    }
+    match try app.parse(CliArgs.from_slice(["-h"])) {
+        CliAppOutcome.Help(text) => { require("app -h", contains(text, "Tool description")) },
+        _ => { require("app -h", false) },
+    }
+    match try app.parse(CliArgs.from_slice(["serve", "--help"])) {
+        CliAppOutcome.Help(text) => { require("subcommand help", contains(text, "Usage: serve") &&
+            contains(text, "--port <int>")) },
+        _ => { require("subcommand help", false) },
+    }
+    match try app.parse(CliArgs.from_slice(["missing"])) {
+        CliAppOutcome.UnknownSubcommand(name) => { require("unknown subcommand", name == "missing") },
+        _ => { require("unknown subcommand", false) },
+    }
+    match try app.parse(CliArgs.from_slice(["serve", "-p", "9000"])) {
+        CliAppOutcome.Subcommand(name, matches) => {
+            require("subcommand routing", name == "serve" && matches.get_i64("port") == Some(9000))
+        },
+        _ => { require("subcommand routing", false) },
+    }
+    println("std.cli ergonomics PASS")
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    test_err() catch |_| { require("std.err ergonomic checks", false) }
+    test_obs()
+    test_json() catch |_| { require("std.json ergonomic checks", false) }
+    test_cli() catch |_| { require("std.cli ergonomic checks", false) }
+    println("std T0 ergonomics demo PASS")
+    return 0
+}
