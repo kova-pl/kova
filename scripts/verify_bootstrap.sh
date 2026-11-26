@@ -16,6 +16,16 @@ cd "$WORK_DIR"
 hello="$ROOT_DIR/examples/hello.keel"
 source="$ROOT_DIR/stage1/keelc_s1.keel"
 
+# Keep Stage-2 and Stage-3 at the same optimization level as the Stage-1 seed
+# produced by CMake. Release/RelWithDebInfo seeds are built with --release.
+OPT_FLAG="--release"
+if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
+    build_type="$(sed -n 's/^CMAKE_BUILD_TYPE:STRING=//p' "$BUILD_DIR/CMakeCache.txt")"
+    if [[ "$build_type" == "Debug" ]]; then
+        OPT_FLAG="--opt=0"
+    fi
+fi
+
 echo "[2/5] Functional check of public keelc"
 "$BUILD_DIR/keelc" --version | grep -E '^keelc [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
 "$BUILD_DIR/keelc" check "$hello" --emit-sema-json | python3 -c '
@@ -31,6 +41,7 @@ echo "[3/5] public keelc (Stage-1) -> keelc-stage2"
     -o "$BUILD_DIR/keelc-stage2" \
     --emit-kir="$BUILD_DIR/stage2.kir" \
     --keep-obj="$BUILD_DIR/stage2.o" \
+    "$OPT_FLAG" \
     --self-link
 
 echo "[4/5] keelc-stage2 -> keelc-stage3"
@@ -38,6 +49,7 @@ echo "[4/5] keelc-stage2 -> keelc-stage3"
     -o "$BUILD_DIR/keelc-stage3" \
     --emit-kir="$BUILD_DIR/stage3.kir" \
     --keep-obj="$BUILD_DIR/stage3.o" \
+    "$OPT_FLAG" \
     --self-link
 test "$("$BUILD_DIR/keelc-stage3" run "$hello")" = "Hello, World!"
 

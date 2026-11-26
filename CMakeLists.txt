@@ -319,6 +319,10 @@ add_custom_command(
             "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CXX_COMPILER}"
     COMMAND keelc-bootstrap build "${CMAKE_CURRENT_SOURCE_DIR}/stage1/keelc_s1.keel"
             -o "${_keel_stage1_exe}"
+            # Keep the bootstrap seed at -O0 in Debug builds, and optimize the
+            # self-hosted compiler for Release/RelWithDebInfo (single- and
+            # multi-config generators).
+            "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
     DEPENDS ${_keel_stage1_sources} keelc-bootstrap keel_codegen keel_driver keel_rt
             scripts/gen_backend_rsp.py
     VERBATIM
@@ -353,6 +357,7 @@ target_link_libraries(keelc_pipeline_tests PRIVATE keel_driver)
 target_compile_definitions(keelc_pipeline_tests PRIVATE
     KEELC_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests"
     KEELC_EXAMPLE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/examples"
+    KEEL_VERIFY_LLVM_IR=1
 )
 keel_enable_warnings(keelc_pipeline_tests)
 keel_apply_rpath(keelc_pipeline_tests)
@@ -391,6 +396,7 @@ keel_add_runtime_test(collections)
 add_executable(keelc_tooling_ffi_tests tests/test_tooling_ffi.cpp)
 target_link_libraries(keelc_tooling_ffi_tests PRIVATE keel_driver)
 target_include_directories(keelc_tooling_ffi_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_compile_definitions(keelc_tooling_ffi_tests PRIVATE KEEL_VERIFY_LLVM_IR=1)
 add_dependencies(keelc_tooling_ffi_tests keelc)
 keel_enable_warnings(keelc_tooling_ffi_tests)
 keel_apply_rpath(keelc_tooling_ffi_tests)
