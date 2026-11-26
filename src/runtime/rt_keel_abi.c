@@ -1,4 +1,5 @@
 #include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_internal.h"
 
@@ -511,6 +512,17 @@ int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* conten
     keel_fs_t view = keel_osfs_as_fs((keel_osfs_t*)(intptr_t)fs);
     return view.write_atomic(view.ctx, view.read_only, cstr_path(path),
                              (const uint8_t*)content, strlen(content));
+}
+
+int64_t keel_fs_os_write_bytes_atomic(int64_t fs, const char* path, int64_t bytes_handle) {
+    if (!fs) return KEEL_IO_CLOSED;
+    if (!path) return KEEL_IO_INVALID_PATH;
+    if (!bytes_handle) return KEEL_IO_OTHER;
+    const uint8_t* data = (const uint8_t*)keel_bytes_data(bytes_handle);
+    int64_t len = keel_bytes_len(bytes_handle);
+    if (len < 0 || (!data && len > 0)) return KEEL_IO_OTHER;
+    keel_fs_t view = keel_osfs_as_fs((keel_osfs_t*)(intptr_t)fs);
+    return view.write_atomic(view.ctx, view.read_only, cstr_path(path), data, (size_t)len);
 }
 
 const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_bytes) {

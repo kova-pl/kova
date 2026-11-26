@@ -385,6 +385,7 @@ keel_add_runtime_test(os_crypto)
 keel_add_runtime_test(core_mem)
 keel_add_runtime_test(debug)
 keel_add_runtime_test(sql)
+keel_add_runtime_test(collections)
 
 add_executable(keelc_tooling_ffi_tests tests/test_tooling_ffi.cpp)
 target_link_libraries(keelc_tooling_ffi_tests PRIVATE keel_driver)
