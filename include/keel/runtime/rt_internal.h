@@ -74,6 +74,31 @@ typedef struct keel_context_frame {
     uint64_t deadline_ns;
 } keel_context_frame_t;
 
+/* Scoped `with (mem: ...)` / `with (ctx: ...)` stacks live directly in a
+ * coroutine's execution record. The inline tiers cover ordinary nesting with
+ * no allocation; deeper scopes spill into a single heap array that is freed
+ * with the record. */
+#define KEEL_SCOPE_MEM_INLINE 8
+#define KEEL_SCOPE_CTX_INLINE 16
+#define KEEL_SCOPE_MEM_MAX 128
+#define KEEL_SCOPE_CTX_MAX 256
+
+typedef struct {
+    uint64_t type_id;
+    const void* ptr;
+} keel_ctx_entry_t;
+
+typedef struct {
+    keel_chunk_mgr_t* mem_inline[KEEL_SCOPE_MEM_INLINE];
+    keel_ctx_entry_t ctx_inline[KEEL_SCOPE_CTX_INLINE];
+    keel_chunk_mgr_t** mem_spill;
+    keel_ctx_entry_t* ctx_spill;
+    size_t mem_depth;
+    size_t ctx_depth;
+    size_t mem_capacity;
+    size_t ctx_capacity;
+} keel_scope_stacks_t;
+
 typedef enum {
     KEEL_CARRIER_READY,
     KEEL_CARRIER_RUNNING,
@@ -106,6 +131,11 @@ struct keel_carrier_wake_ops {
 keel_current_carrier_t keel_current_carrier(void);
 keel_context_frame_t** keel_current_frame_slot(void);
 keel_context_frame_t* keel_current_frame(void);
+
+/* The scope stacks are embedded in the execution record, so this is an O(1)
+ * pointer derivation with no registry lookup or lock. */
+keel_scope_stacks_t* keel_carrier_scopes(keel_exec_rec_t* rec);
+void keel_scope_stacks_release(keel_scope_stacks_t* stacks);
 
 /* Legacy rt_sync.h owns the unprefixed node/queue names and layouts.
  * Resource predicates and membership share the resource lock. Acquire it

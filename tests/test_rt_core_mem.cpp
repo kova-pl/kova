@@ -702,6 +702,71 @@ static void test_scoped_strings() {
 #endif
 }
 
+static void coroutine_scope_churn_task(void*) {
+    for (int iteration = 0; iteration < 50'000; ++iteration) {
+        auto* outer = static_cast<keel_chunk_mgr_t*>(keel_arena_create(400 * 1024));
+        auto* inner = static_cast<keel_chunk_mgr_t*>(keel_arena_create(200 * 1024));
+        keel_mem_push(outer);
+        check(keel_mem_has_scoped_arena() && keel_mem_scoped_arena() == outer,
+              "coroutine scope installs its outer arena");
+        auto* outer_text = keel_str_concat("outer", " text");
+        check(keel_chunk_validate({const_cast<char*>(outer_text), outer->generation}),
+              "coroutine string allocation uses the outer arena");
+        keel_mem_push(inner);
+        auto* inner_text = keel_str_concat("inner", " text");
+        check(keel_mem_scoped_arena() == inner &&
+                  keel_chunk_validate({const_cast<char*>(inner_text), inner->generation}),
+              "nested coroutine scope installs and uses the inner arena");
+        keel_ctx_push(iteration % 7 + 1, inner_text);
+        check(keel_ctx_get(iteration % 7 + 1) == inner_text, "coroutine context lookup follows nesting");
+        keel_ctx_pop(iteration % 7 + 1);
+        check(keel_ctx_get(iteration % 7 + 1) == nullptr, "coroutine context pop restores the outer view");
+        keel_mem_pop();
+        check(keel_mem_scoped_arena() == outer, "coroutine scope pop restores the outer arena");
+        keel_mem_pop();
+        check(!keel_mem_has_scoped_arena(), "coroutine scope pop restores the ambient arena");
+        keel_arena_destroy(inner);
+        keel_arena_destroy(outer);
+    }
+
+    // Exercise the dynamically spilled tiers beyond the inline capacities.
+    std::array<keel_chunk_mgr_t*, 12> arenas{};
+    for (auto& arena : arenas) {
+        arena = static_cast<keel_chunk_mgr_t*>(keel_arena_create(KEEL_CHUNK_SIZE));
+        keel_mem_push(arena);
+    }
+    check(keel_mem_scoped_arena() == arenas.back(), "coroutine arena stack spills past the inline tier");
+    for (size_t i = arenas.size(); i > 0; --i) {
+        check(keel_mem_scoped_arena() == arenas[i - 1], "spilled arena pops in stack order");
+        keel_mem_pop();
+    }
+    check(!keel_mem_has_scoped_arena(), "spilled arena stack unwinds completely");
+    for (auto* arena : arenas) keel_arena_destroy(arena);
+    for (uint64_t id = 1; id <= 20; ++id) keel_ctx_push(id, reinterpret_cast<const void*>(id));
+    for (uint64_t id = 20; id > 0; --id) {
+        check(keel_ctx_get(id) == reinterpret_cast<const void*>(id),
+              "coroutine context stack spills past the inline tier");
+        keel_ctx_pop(id);
+    }
+    check(keel_ctx_get(1) == nullptr, "spilled context stack unwinds completely");
+}
+
+static void test_coroutine_scoped_arena_churn() {
+    const auto baseline = keel_global_chunk_pool_stats();
+    keel_local_sched_t* scheduler = keel_local_sched_create(0);
+    check(scheduler, "create local scheduler for coroutine scope churn");
+    check(keel_local_sched_spawn(scheduler, coroutine_scope_churn_task, nullptr) == KEEL_SPAWN_OK,
+          "spawn coroutine scope churn");
+    check(keel_local_sched_wait_idle(scheduler, keel_monotonic_now_ns() + 30'000'000'000),
+          "coroutine scope churn drains");
+    auto stats = keel_local_sched_stats(scheduler);
+    check(stats.spawned_total == 1 && stats.completed_total == 1 && stats.active_tasks == 0,
+          "coroutine scope churn completes exactly one task");
+    keel_local_sched_destroy(scheduler);
+    check(keel_global_chunk_pool_stats().checked_out == baseline.checked_out,
+          "50,000 coroutine scope cycles leak no chunk leases");
+}
+
 static void test_scoped_byte_alignment() {
     auto* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
     keel_mem_push(arena);
@@ -1225,6 +1290,7 @@ int main() {
     test_chunk_and_budget_race();
     test_chunk_watermark_and_freeze();
     test_scoped_strings();
+    test_coroutine_scoped_arena_churn();
     test_scoped_byte_alignment();
     test_scoped_string_buffers();
     test_slab_generations_and_borrows();

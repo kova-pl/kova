@@ -189,6 +189,7 @@ struct keel_exec_rec {
     const keel_exec_scheduler_ops_t* scheduler_ops;
     keel_switch_observer_t observer;
     void* observer_arg;
+    keel_scope_stacks_t scopes;
 };
 
 struct keel_wake_target {
@@ -231,8 +232,11 @@ static void exec_release(keel_exec_rec_t* rec) {
     if (atomic_fetch_sub_explicit(&rec->refs, 1, memory_order_acq_rel) != 1) return;
     if (!rec->coroutine) keel_os_cond_destroy(&rec->thread_cond);
     keel_os_mutex_destroy(&rec->gate);
+    keel_scope_stacks_release(&rec->scopes);
     free(rec);
 }
+
+keel_scope_stacks_t* keel_carrier_scopes(keel_exec_rec_t* rec) { return &rec->scopes; }
 
 static void target_retain(keel_wake_target_t* target) {
     atomic_fetch_add_explicit(&target->refs, 1, memory_order_relaxed);
