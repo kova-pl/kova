@@ -1,6 +1,8 @@
-//! Growable integer deques and priority queues.
+//! Growable vectors, hash maps, integer deques, and priority queues.
 
 package std.collections
+
+import std.mem.{ArenaMgr}
 
 extern "c" fn calloc(count: i64, size: i64) -> i64
 extern "c" fn free(address: i64) -> void
@@ -269,4 +271,185 @@ impl BinaryHeap {
     pub fn destroy(self) -> void {
         self.entries.destroy()
     }
+}
+
+// Both bootstrap compilers support mutable trait dispatch through a managed
+// reference. The backing cells are allocated in the collection's own arena.
+// Their fields remain typed throughout construction, mutation, and lookup.
+trait CollectionSlot {
+    type Item
+    fn replace(mut self, value: Item) -> void
+}
+
+// Collection arenas are transferred to the collection owner.
+fn collection_arena() -> ArenaMgr { return ArenaMgr.create(9223372036854775807) }
+
+struct CollectionCell[T] {
+    value: T,
+}
+
+impl[T] CollectionSlot for CollectionCell[T] {
+    type Item = T
+    fn replace(mut self, value: T) -> void {
+        self.value = value
+    }
+}
+
+// A cell borrows its caller's collection arena. The arena and all cells in it
+// share the owner's lifetime. Cells never escape through the public API.
+fn collection_cell_ref[T](cell: ref CollectionCell[T]) -> ref CollectionCell[T] { return cell }
+
+fn collection_cell[T](arena: ArenaMgr, value: T) -> ref CollectionCell[T] {
+    let cell = new(arena) CollectionCell[T] { value: value }
+    return collection_cell_ref[T](cell)
+}
+
+fn collection_replace[T](cell: ref CollectionCell[T], value: T) -> void {
+    let mut target: dyn CollectionSlot[Item = T] = cell
+    target.replace(value)
+}
+
+struct VecPage[T] {
+    left: Option[ref CollectionCell[VecPage[T]]],
+    right: Option[ref CollectionCell[VecPage[T]]],
+    slots: [8]Option[T],
+}
+
+struct VecState[T] {
+    root: ref CollectionCell[VecPage[T]],
+    capacity: i64,
+    length: i64,
+}
+
+fn vec_new_page[T](arena: ArenaMgr) -> ref CollectionCell[VecPage[T]] {
+    let page = VecPage[T] {
+        left: None,
+        right: None,
+        slots: [None, None, None, None, None, None, None, None],
+    }
+    return collection_cell[VecPage[T]](arena, page)
+}
+
+// Eight-slot typed pages form a binary tree. Pages are allocated on first use
+// and reused after pop or clear. Each element access takes logarithmic time.
+// Copies alias the same owner. Serialize use and destroy the arena once.
+pub struct Vec[T] {
+    arena: ArenaMgr,
+    state: ref CollectionCell[VecState[T]],
+}
+
+impl[T] Vec[T] {
+    pub fn create() -> Vec[T] {
+        return Vec[T].with_capacity(0)
+    }
+
+    // Reserves the addressable range. Physical pages are created as needed.
+    pub fn with_capacity(capacity: i64) -> Vec[T] {
+        assert_eq(if capacity >= 0 { 1 } else { 0 }, 1)
+        let arena = collection_arena()
+        let root = vec_new_page[T](arena)
+        let initial = VecState[T] { root: root, capacity: 8, length: 0 }
+        let state = collection_cell[VecState[T]](arena, initial)
+        let vec = Vec[T] { arena: arena, state: state }
+        vec.reserve(capacity)
+        return vec
+    }
+
+    pub fn len(self) -> i64 { return self.state.value.length }
+    pub fn capacity(self) -> i64 { return self.state.value.capacity }
+    pub fn is_empty(self) -> bool { return self.len() == 0 }
+
+    fn reserve(self, capacity: i64) -> void {
+        let mut state = self.state.value
+        if state.capacity >= capacity { return }
+        // A fully populated tree has fewer than two pages per leaf.
+        let max_pages = 9223372036854775807 / (sizeof[CollectionCell[VecPage[T]]]() + 64)
+        assert_eq(if capacity / 2 <= max_pages { 1 } else { 0 }, 1)
+        while state.capacity < capacity {
+            let root = vec_new_page[T](self.arena)
+            let mut page = root.value
+            page.left = Some(state.root)
+            collection_replace[VecPage[T]](root, page)
+            state.root = root
+            state.capacity *= 2
+        }
+        collection_replace[VecState[T]](self.state, state)
+    }
+
+    fn leaf(self, index: i64, create: bool) -> Option[ref CollectionCell[VecPage[T]]] {
+        let state = self.state.value
+        let mut current = state.root
+        let mut start = 0
+        let mut span = state.capacity
+        while span > 8 {
+            span /= 2
+            let is_left = index - start < span
+            if !is_left { start += span }
+            let mut page = current.value
+            let child = if is_left { page.left } else { page.right }
+            match child {
+                Some(found) => { current = found },
+                None => {
+                    if !create { return None }
+                    let fresh = vec_new_page[T](self.arena)
+                    if is_left { page.left = Some(fresh) } else { page.right = Some(fresh) }
+                    collection_replace[VecPage[T]](current, page)
+                    current = fresh
+                },
+            }
+        }
+        return Some(current)
+    }
+
+    fn write(self, index: i64, value: Option[T]) -> void {
+        let leaf = self.leaf(index, true) orelse { return }
+        let mut page = leaf.value
+        page.slots[index % 8] = value
+        collection_replace[VecPage[T]](leaf, page)
+    }
+
+    pub fn push(self, value: T) -> void {
+        let index = self.len()
+        self.reserve(index + 1)
+        self.write(index, Some(value))
+        let mut state = self.state.value
+        state.length = index + 1
+        collection_replace[VecState[T]](self.state, state)
+    }
+
+    pub fn pop(self) -> Option[T] {
+        if self.is_empty() { return None }
+        let mut state = self.state.value
+        let index = state.length - 1
+        let value = self.get(index)
+        self.write(index, None)
+        state.length = index
+        collection_replace[VecState[T]](self.state, state)
+        return value
+    }
+
+    pub fn get(self, index: i64) -> Option[T] {
+        if index < 0 || index >= self.len() { return None }
+        let page = self.leaf(index, false) orelse { return None }
+        return page.value.slots[index % 8]
+    }
+
+    pub fn set(self, index: i64, value: T) -> bool {
+        if index < 0 || index >= self.len() { return false }
+        self.write(index, Some(value))
+        return true
+    }
+
+    pub fn clear(self) -> void {
+        let mut state = self.state.value
+        let mut index = 0
+        while index < state.length {
+            self.write(index, None)
+            index += 1
+        }
+        state.length = 0
+        collection_replace[VecState[T]](self.state, state)
+    }
+
+    pub fn destroy(self) -> void { self.arena.destroy() }
 }
