@@ -116,6 +116,8 @@ void test_public_cli(const FixtureDirectory& fixtures, const std::string& compil
 /// A documented C export.
 @export(symbol: "double_value")
 pub fn twice(value: i64) -> i64 { return value * 2 }
+@repr(.c) pub struct Packet { lanes: [2][3]u64; data: *mut void }
+@export fn read_packet(packet: *Packet) -> *Packet { return packet }
 )");
     const auto snapshot = check({"check", source.string(), "--emit-sema-json"});
     require(snapshot == check({"check", source.string(), "--emit-sema-json"}),
@@ -141,8 +143,15 @@ pub fn twice(value: i64) -> i64 { return value * 2 }
     require(function && parameter, "semantic snapshot must contain typed declarations and docs");
     const auto header = fixtures.path / "public.h";
     check({"build", source.string(), "--emit-c-header", header.string()});
-    require(read(header).find("int64_t double_value(int64_t value);") != std::string::npos,
-            "Stage-1 KIR export must appear in the C header");
+    const auto declarations = read(header);
+    for (const auto declaration : {"int64_t double_value(int64_t value);", "uint64_t lanes[2][3];",
+                                   "void *data;", "const Packet *read_packet(const Packet *packet);"}) {
+        require(declarations.find(declaration) != std::string::npos,
+                "Stage-1 C header is missing " + std::string(declaration));
+    }
+    const auto bindings = fixtures.path / "bindings.keel";
+    check({"bindgen", header.string(), "-o", bindings.string()});
+    check({"check", bindings.string()});
     require(check({"check", source.string(), "--emit-llvm", "-O3"}).find("@double_value") != std::string::npos,
             "Stage-1 KIR must emit LLVM IR");
     const auto graph = check({"check", source.string(), "--emit-mgr-graph=json"});

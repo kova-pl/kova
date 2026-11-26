@@ -444,6 +444,8 @@ private:
                     return llvm::ArrayType::get(llvm_type(v.element), v.length);
                 } else if constexpr (std::is_same_v<T, sema::HeapRefSem>) {
                     return ptr_ty();  // 8-byte managed heap reference
+                } else if constexpr (std::is_same_v<T, sema::RawPointerSem>) {
+                    return ptr_ty();
                 } else if constexpr (std::is_same_v<T, sema::StructTypeSem>) {
                     auto* st = llvm::StructType::create(ctx_, "struct." + v.name);
                     type_cache_[id] = st;
@@ -3620,6 +3622,12 @@ public:
         }
     }
 
+    sema::TypePool c_layout_types() const {
+        auto types = tp_;
+        for (const auto& [id, array] : c_arrays_) types.get(id).kind = array;
+        return types;
+    }
+
 private:
     sema::TypePool& tp_;
     ir::IrModule& mod_;
@@ -3629,6 +3637,7 @@ private:
     std::unordered_map<std::string, std::vector<std::pair<std::string, Signature>>> traits_;
     std::unordered_map<std::string, Signature> functions_;
     std::unordered_map<uint64_t, Type> context_types_;
+    std::unordered_map<Type, sema::FixedArraySem> c_arrays_;
     bool legacy_ = false;
     Type return_type_ = sema::kInvalidType;
     sema::TemplateTypes template_types_{};
@@ -3706,6 +3715,10 @@ private:
         if (name == "bool") return tp_.bool_type();
         if (name == "void") return tp_.void_type();
         if (name == "mem") return tp_.arena_mgr_type();
+        if (name == "ptr" || name == "ptr_mut") {
+            line.expect(':');
+            return tp_.make_raw_pointer(parse_ty(line), name == "ptr_mut");
+        }
         if (!legacy_ && (name == "slice" || name == "slice_mut")) {
             line.expect(':');
             const auto element = parse_ty(line);
@@ -3954,8 +3967,9 @@ private:
                     !fn.export_symbol.empty() || std::ranges::any_of(mod_.functions, [&](const auto& other) {
                         return other.export_symbol == symbol || (other.is_extern && other.name == symbol);
                     })) line.fail("invalid or duplicate export symbol");
-                if (!sema::c_abi_type(tp_, fn.ret_type, true) || !std::ranges::all_of(fn.params, [&](const auto& param) {
-                        return sema::c_abi_type(tp_, param.type);
+                const auto c_types = c_layout_types();
+                if (!sema::c_abi_type(c_types, fn.ret_type, true) || !std::ranges::all_of(fn.params, [&](const auto& param) {
+                        return sema::c_abi_type(c_types, param.type);
                     })) line.fail("export signature does not use C ABI types");
                 fn.export_symbol = std::move(symbol);
             } else line.fail("unknown function attribute " + attribute);
@@ -3970,7 +3984,12 @@ private:
         } else if (subject == "struct" || subject == "enum") {
             const auto type = subject == "struct" ? lookup(structs_, name, line, "struct") :
                 lookup(enums_, name, line, "enum");
-            if (attribute == "align") {
+            if (attribute == "c_array" && subject == "struct") {
+                const auto count = unsigned_int(line, line.word());
+                const auto element = parse_ty(line);
+                require_value(element, line);
+                register_c_array(type, element, count, line);
+            } else if (attribute == "align") {
                 auto alignment = unsigned_int(line, line.word());
                 if (!std::has_single_bit(alignment) || alignment > 4096) line.fail("invalid alignment");
                 if (auto* st = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind)) st->alignment = alignment;
@@ -3997,6 +4016,23 @@ private:
         line.end();
     }
 
+    void register_c_array(Type type, Type element, uint64_t count, KirLine& line) {
+        const auto& record = *as<sema::StructTypeSem>(type);
+        const auto& fields = record.fields;
+        const auto branch = [&](const auto& field, std::string_view name, uint64_t size) {
+            const auto found = c_arrays_.find(field.type);
+            return field.name == name && found != c_arrays_.end() &&
+                found->second.element == element && found->second.length == size;
+        };
+        const bool valid = count == 0 ? fields.empty() :
+            count == 1 ? fields.size() == 1 && fields[0].name == "value" && fields[0].type == element :
+            fields.size() == 2 && branch(fields[0], "left", count / 2) &&
+                branch(fields[1], "right", count - count / 2);
+        if (!valid || record.is_repr_c || type == element ||
+            !c_arrays_.emplace(type, sema::FixedArraySem{element, count}).second)
+            line.fail("invalid or duplicate C array layout");
+    }
+
     void validate_layout(Type id, std::vector<bool>& active, std::vector<bool>& done) const {
         if (done[id]) return;
         if (active[id]) throw KirError{"recursive by-value type " + tp_.to_string(id)};
@@ -4020,6 +4056,12 @@ private:
     }
 
     void validate_aggregate_layouts() const {
+        for (const auto& [type, _] : c_arrays_) {
+            const auto& record = *as<sema::StructTypeSem>(type);
+            if (record.alignment || record.is_repr_c || record.packed || record.transparent ||
+                std::ranges::any_of(record.fields, [](const auto& field) { return field.alignment != 0; }))
+                throw KirError{"C array layout cannot have representation or alignment overrides"};
+        }
         std::vector<bool> active(tp_.size()), done(tp_.size());
         for (auto type : mod_.struct_types) validate_layout(type, active, done);
         for (auto type : mod_.enum_types) validate_layout(type, active, done);
@@ -5300,9 +5342,12 @@ private:
     }
 };
 
-bool deserialize_kir_module(std::string_view text, sema::TypePool& tp, ir::IrModule& mod, std::string& err) {
+bool deserialize_kir_module(std::string_view text, sema::TypePool& tp, ir::IrModule& mod, std::string& err,
+                            sema::TypePool* c_types = nullptr) {
     try {
-        KirDeserializer(text, tp, mod).parse();
+        KirDeserializer parser(text, tp, mod);
+        parser.parse();
+        if (c_types) *c_types = parser.c_layout_types();
         return true;
     } catch (const KirError& error) {
         err = error.message;
@@ -5404,9 +5449,11 @@ extern "C" int64_t keel_backend_link_kir(const char* kir_text, const char* out_e
 extern "C" int64_t keel_backend_inspect_kir(const char* kir_text, int64_t opt_level, int64_t emit_llvm,
                                             const char* graph_format, const char* header_path, int64_t dump_ir) {
     sema::TypePool types;
+    std::optional<sema::TypePool> c_types;
+    if (header_path && *header_path) c_types.emplace();
     ir::IrModule module;
     std::string error;
-    if (!kir_text || !deserialize_kir_module(kir_text, types, module, error)) {
+    if (!kir_text || !deserialize_kir_module(kir_text, types, module, error, c_types ? &*c_types : nullptr)) {
         std::cerr << "kir deserialize error: " << error << '\n';
         return 2;
     }
@@ -5431,9 +5478,9 @@ extern "C" int64_t keel_backend_inspect_kir(const char* kir_text, int64_t opt_le
         }
         std::cout << llvm_ir;
     }
-    if (header_path && *header_path) {
+    if (c_types) {
         try {
-            driver::write_interop_output(header_path, driver::CHeader(types).emit(module));
+            driver::write_interop_output(header_path, driver::CHeader(*c_types).emit(module));
         } catch (const std::exception& exception) {
             std::cerr << "error: " << exception.what() << '\n';
             return 1;
