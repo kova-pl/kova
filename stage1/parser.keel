@@ -627,6 +627,49 @@ fn parse_index(st: CompilerState, base: String) -> String {
     return parse_index_place(st, base, 0)
 }
 
+fn parse_slice_range(st: CompilerState, pos: i64, base_ty: i64, operands: i64, places: i64) -> String {
+    parse_typed_operand(st, operands, 0)
+    let _close: bool = expect_kind(st, 93, "`]` after slice range")
+    coerce_operand(st, operands, 1, pos, 0, "slice range")
+    coerce_operand(st, operands, 2, pos, 0, "slice range")
+    if places != 0 {
+        report_error_at(st, pos, "E0203", "cannot assign to a slice range")
+    }
+    let kind: i64 = aggregate_kind(st, base_ty)
+    if kind == 20 {
+        // Keep the original array place even when the bounds need preludes.
+        let values: i64 = ivec_get(operands, 0)
+        let preludes: i64 = ivec_get(operands, 1)
+        let mut i: i64 = 1
+        while i < 3 {
+            let prelude: String = svec_get(preludes, i)
+            if !str_eq(prelude, "") {
+                svec_set(values, i, "(with_expr i64 (mem none) " ++ kir_block(prelude, svec_get(values, i)) ++ ")")
+            }
+            i += 1
+        }
+        let ty: i64 = slice_type(st, pos, type_component(st, base_ty, 0), false)
+        let value: String = temporary_value(st, ty, "(ARRAY_SUB " ++ svec_get(values, 0) ++ " " ++
+            svec_get(values, 1) ++ " " ++ svec_get(values, 2) ++ ")")
+        remember_placement(st, value, read_state_cell(st.scope_depth))
+        set_last_ty(st, ty)
+        return value
+    }
+    let args: String = emit_arguments(st, operands)
+    if base_ty == 1 {
+        check_no_alloc(st, pos, "slice a String")
+        set_last_ty(st, 1)
+        return track_string_allocation(st, "(STRING_SUB" ++ args ++ ")")
+    }
+    if kind == 18 {
+        set_last_ty(st, base_ty)
+        return "(SLICE_RANGE" ++ args ++ ")"
+    }
+    report_error_at(st, pos, "E0202", "slicing requires an array, slice, or String")
+    set_last_ty(st, -1)
+    return "(void)"
+}
+
 fn parse_index_place(st: CompilerState, base: String, places: i64) -> String {
     let pos: i64 = cur_pos(st)
     let base_ty: i64 = get_last_ty(st)
@@ -634,6 +677,7 @@ fn parse_index_place(st: CompilerState, base: String, places: i64) -> String {
     let pair: i64 = operand_list()
     add_operand(pair, base, "", base_ty)
     parse_typed_operand(st, pair, 0)
+    if consume_kind(st, 20) { return parse_slice_range(st, pos, base_ty, pair, places) }
     let _close: bool = expect_kind(st, 93, "`]` after slice index")
     let _index: bool = require_type(st, pos, 0, get_last_ty(st), "slice index")
     if aggregate_kind(st, base_ty) == 20 {
@@ -689,6 +733,14 @@ fn parse_postfix_tail(st: CompilerState, initial: String) -> String {
             break
         }
         let receiver_ty: i64 = get_last_ty(st)
+        if receiver_ty == 1 && str_eq(peek_text(st), "len") && peek_kind_at(st, 1) == 40 {
+            advance(st)
+            advance(st)
+            let _close: bool = expect_kind(st, 41, "`)` after `String.len(`")
+            set_last_ty(st, 0)
+            value = slice_expression(st, receiver_ty, "SLICE_LEN", " " ++ value)
+            continue
+        }
         if aggregate_kind(st, receiver_ty) == 0 && peek_kind_at(st, 1) == 40 && is_integer_operation(peek_text(st)) {
             let pos: i64 = cur_pos(st)
             let op: String = peek_text(st)

@@ -242,6 +242,7 @@ private:
     llvm::StructType* dyn_trait_ty_ = nullptr;
     ir::ContextDevirtSummary devirt_;
     ir::TirLastUses last_uses_;
+    std::unordered_set<const llvm::Value*> borrowed_array_slots_;
     std::vector<std::pair<uint64_t, llvm::Value*>> lexical_context_;
     std::unordered_map<std::string, std::vector<llvm::Function*>> vtable_thunks_;
 
@@ -937,6 +938,7 @@ private:
 
     void emit_function(const ir::IrFunction& fn) {
         last_uses_ = ir::analyze_last_uses(fn);
+        borrowed_array_slots_.clear();
         cur_llvm_fn_ = fn_map_[fn.name];
         cur_fn_ret_ = fn.ret_type;
         auto* entry = llvm::BasicBlock::Create(ctx_, "entry", cur_llvm_fn_);
@@ -1001,7 +1003,9 @@ private:
         if (source.type != type || !last_uses_.contains(&source)) return nullptr;
         const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind);
         if (!structure || structure->is_unique || structure->is_view || tp_.is_mem_manager(type)) return nullptr;
-        return emit_lvalue_ptr(source);
+        auto* slot = emit_lvalue_ptr(source);
+        if (slot && borrowed_array_slots_.contains(llvm::getUnderlyingObject(slot))) return nullptr;
+        return slot;
     }
 
     static bool defined_initializer(const llvm::Constant& value) {
@@ -1652,6 +1656,43 @@ private:
         return builder_.CreateCall(heap_allocator(), {builder_.getInt64(std::max(uint64_t{1}, bytes))}, "env");
     }
 
+    llvm::Value* checked_slice_length(llvm::Value* start, llvm::Value* end, llvm::Value* limit) {
+        auto* outside = builder_.CreateICmpUGT(end, limit);
+        auto* reversed = builder_.CreateICmpUGT(start, end);
+        emit_trap_branch(builder_.CreateOr(outside, reversed), "slice range out of bounds");
+        return builder_.CreateSub(end, start);
+    }
+
+    llvm::Value* emit_range(const ir::IrCall& range, sema::SemTypeId result) {
+        const auto& base = *range.args[0];
+        const bool string = result == tp_.string_type();
+        llvm::Value* data = string ? emit_expr(base) : emit_lvalue_ptr(base);
+        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        if (!string && data) borrowed_array_slots_.insert(llvm::getUnderlyingObject(data));
+        if (!data) {
+            auto* value = emit_expr(base);
+            if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+            data = create_entry_alloca(llvm_type(base.type), "array.slice");
+            builder_.CreateStore(value, data);
+        }
+        auto* start = emit_expr(*range.args[1]);
+        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        auto* end = emit_expr(*range.args[2]);
+        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        if (!string) {
+            auto* length = checked_slice_length(start, end, emit_expr(*range.args[3]));
+            auto* first = builder_.CreateGEP(slice_element(result), data, start);
+            return slice_pair(llvm_type(result), first, length);
+        }
+        auto* length = checked_slice_length(start, end, slice_value(data, result).length);
+        auto* dest = builder_.CreateCall(platform_function("keel_rt_alloc_cstr", ptr_ty(), {i64_ty()}), {length});
+        emit_trap_branch(builder_.CreateIsNull(dest), "out of memory slicing String");
+        auto* first = builder_.CreateGEP(i8_ty(), data, start);
+        builder_.CreateMemCpy(dest, llvm::Align(1), first, llvm::Align(1), length);
+        builder_.CreateStore(builder_.getInt8(0), builder_.CreateGEP(i8_ty(), dest, length));
+        return dest;
+    }
+
     llvm::Value* emit_heap_box(const ir::IrHeapBox& box, sema::SemTypeId type) {
         using Operation = ir::IrHeapBox::Operation;
         auto* value = emit_expr(*box.operand);
@@ -1992,13 +2033,14 @@ private:
                     auto* address = slice_element_address(e, /*read_only=*/true);
                     return address ? builder_.CreateAlignedLoad(llvm_type(expr.type), address, llvm::Align(1)) : nullptr;
                 } else if constexpr (std::is_same_v<T, ir::IrSliceSub>) {
-                    const auto slice = slice_value(emit_expr(*e.base), e.base->type);
+                    auto* base = emit_expr(*e.base);
+                    if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                    const auto slice = slice_value(base, e.base->type);
                     auto* start = emit_expr(*e.start);
+                    if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
                     auto* end = emit_expr(*e.end);
-                    auto* outside = builder_.CreateICmpUGT(end, slice.length);
-                    auto* reversed = builder_.CreateICmpUGT(start, end);
-                    emit_trap_branch(builder_.CreateOr(outside, reversed), "slice range out of bounds");
-                    auto* length = builder_.CreateSub(end, start);
+                    if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                    auto* length = checked_slice_length(start, end, slice.length);
                     return slice_pair(llvm_type(expr.type),
                         builder_.CreateGEP(slice_element(e.base->type), slice.data, start), length);
                 } else if constexpr (std::is_same_v<T, ir::IrNew>) {
@@ -2075,6 +2117,7 @@ private:
                     auto* call = builder_.CreateCall(signature, callee, args);
                     return signature->getReturnType()->isVoidTy() ? nullptr : call;
                 } else if constexpr (std::is_same_v<T, ir::IrCall>) {
+                    if (e.callee == "$array.sub" || e.callee == "$string.sub") return emit_range(e, expr.type);
                     if (e.callee == "__keel_likely" || e.callee == "__keel_unlikely") {
                         auto* condition = emit_expr(*e.args.front());
                         if (!condition || builder_.GetInsertBlock()->hasTerminator()) return nullptr;
@@ -4591,8 +4634,27 @@ private:
             for (const auto& item : items) check_type(element, item->type, line);
             return expr(type, ir::IrSliceLit{std::move(items)});
         }
+        if (!legacy_ && (head == "ARRAY_SUB" || head == "STRING_SUB")) {
+            const bool string = head == "STRING_SUB";
+            auto base = parse_expr(line, scope);
+            const auto array = c_arrays_.find(base->type);
+            if (string) check_type(tp_.string_type(), base->type, line);
+            else if (array == c_arrays_.end()) line.fail("ARRAY_SUB requires a fixed array");
+            auto start = parse_expr(line, scope);
+            auto end = parse_expr(line, scope);
+            const auto i64 = tp_.i64_type();
+            check_type(i64, start->type, line);
+            check_type(i64, end->type, line);
+            std::vector<ir::IrExprPtr> args;
+            args.push_back(std::move(base));
+            args.push_back(std::move(start));
+            args.push_back(std::move(end));
+            if (string) return expr(tp_.string_type(), ir::IrCall{"$string.sub", std::move(args)});
+            args.push_back(expr(i64, ir::IrIntLit{static_cast<int64_t>(array->second.length)}));
+            return expr(tp_.make_slice(array->second.element), ir::IrCall{"$array.sub", std::move(args)});
+        }
         if (!legacy_ && (head == "SLICE_LEN" || head == "slice_len" || head == "SLICE_BYTE" ||
-                         head == "slice_byte" || head == "SLICE_SUB" || head == "slice_sub")) {
+                         head == "slice_byte" || head == "SLICE_SUB" || head == "slice_sub" || head == "SLICE_RANGE")) {
             auto base = parse_expr(line, scope);
             const auto* slice = tp_.slice(base->type);
             if (!slice && base->type != tp_.string_type()) line.fail("expected a slice or String");
@@ -4605,7 +4667,7 @@ private:
                 return expr(element, ir::IrSliceByte{std::move(base), std::move(index)});
             auto limit = parse_expr(line, scope);
             check_type(tp_.i64_type(), limit->type, line);
-            const auto result = tp_.make_slice(element);
+            const auto result = head == "SLICE_RANGE" && slice ? base->type : tp_.make_slice(element);
             return expr(result, ir::IrSliceSub{std::move(base), std::move(index), std::move(limit)});
         }
         if (!legacy_ && (head == "likely" || head == "unlikely")) {

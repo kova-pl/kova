@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|generators|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|stage1-v02|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|generators|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=stage1-core|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=generators|--gate=fmt|--gate=stdlib-batteries)
+        --gate=step12|--gate=all|--gate=stage1-core|--gate=stage1-v02|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=generators|--gate=fmt|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -60,6 +60,13 @@ require_compiler() {
 
 case "$gate" in
     fmt) require_compiler "$formatter" ;;
+    stage1-v02)
+        if $stage0_only; then
+            printf '%s requires Stage-1 and cannot be combined with --stage0-only\n' "--gate=$gate" >&2
+            exit 2
+        fi
+        require_compiler "$stage1"
+        ;;
     step12|all)
         require_compiler "$stage0"
         if ! $stage0_only; then
@@ -498,6 +505,36 @@ verify_core() {
     verify_stdlib_batteries
 }
 
+verify_stage1_v02_case() {
+    local command=$1 source="$fixtures/$2" expected=${3:-} status=0 failed=0
+    ((total += 1))
+    "$stage1" "$command" "$source" >v02.stdout 2>v02.stderr || status=$?
+    if [[ $command == check && -n $expected ]]; then
+        if ((status != 1)) || [[ $(primary_diagnostic v02.stderr) != "$expected" ]]; then failed=1; fi
+    elif [[ -n $expected ]]; then
+        if ((status == 0)) || ! grep -Fq -- "$expected" v02.stderr; then failed=1; fi
+    elif ((status != 0)); then
+        failed=1
+    elif [[ -f ${source%.keel}.stdout ]] && ! diff -u "${source%.keel}.stdout" v02.stdout; then
+        failed=1
+    fi
+    if ((failed)); then
+        printf 'FAIL Stage-1 %s %s (exit %d, expected %s)\n' "$command" "$2" "$status" "${expected:-success}" >&2
+        cat -- v02.stderr >&2
+        ((failures += 1))
+    else
+        printf 'PASS Stage-1 %s %s\n' "$command" "$2"
+    fi
+}
+
+verify_stage1_v02() {
+    verify_stage1_v02_case run lang1_slicing_intrinsics.keel
+    verify_stage1_v02_case run v02_neg_string_slice_bounds.keel 'slice range out of bounds'
+    verify_stage1_v02_case run v02_neg_array_slice_bounds.keel 'slice range out of bounds'
+    verify_stage1_v02_case run v02_neg_slice_reversed.keel 'slice range out of bounds'
+    verify_stage1_v02_case check v02_neg_array_slice_escape.keel E0707
+}
+
 report_summary() {
     printf '%d/%d cases passed\n' "$((total - failures))" "$total"
     ((failures == 0))
@@ -518,6 +555,7 @@ case "$gate" in
     generators) verify_generators ;;
     fmt) verify_fmt ;;
     stdlib-batteries) verify_stdlib_batteries ;;
+    stage1-v02) verify_stage1_v02 ;;
     stage1-core) verify_core ;;
 esac
 if [[ $gate != step12 && $gate != all ]]; then
@@ -559,6 +597,7 @@ if [[ $gate == all ]]; then
         verify_fmt
     else
         verify_core
+        verify_stage1_v02
     fi
     verify check "$root_dir/tests/fail/bad_syntax.keel" 1 E0120
     verify check "$root_dir/tests/fail/move_and_pure.keel" 1 E0209
