@@ -20,6 +20,9 @@ struct CompilerState {
     structured_output: StateCell,
     syntax_dump: StateCell,
     snapshot_files: i64,
+    source_files: i64,
+    emit_kir_locs: StateCell,
+    kir_stmt_pos: StateCell,
     snapshot_file_records: i64,
     snapshot_impls: i64,
     snapshot_references: i64,
@@ -151,6 +154,8 @@ fn write_state_cell(cell: StateCell, value: i64) {
 }
 
 fn st_new(running_tests: bool) -> CompilerState {
+    let mut kir_locs: i64 = 0
+    if str_eq(unsafe { keel_env_get("KEEL_KIR_LOCS") }, "1") { kir_locs = 1 }
     return CompilerState {
         tok_kinds: ivec_new(),
         tok_texts: svec_new(),
@@ -163,6 +168,9 @@ fn st_new(running_tests: bool) -> CompilerState {
         structured_output: new_state_cell(0),
         syntax_dump: new_state_cell(0),
         snapshot_files: svec_new(),
+        source_files: svec_new(),
+        emit_kir_locs: new_state_cell(kir_locs),
+        kir_stmt_pos: new_state_cell(-1),
         snapshot_file_records: ivec_new(),
         snapshot_impls: ivec_new(),
         snapshot_references: ivec_new(),
@@ -288,6 +296,7 @@ fn emit_stmt(st: CompilerState, directive: String, form: String, args: String) {
     if inline_statements(st) {
         buf_push_str(read_state_cell(st.kir_buf), " (" ++ form ++ args ++ ")")
     } else {
+        emit_kir_location(st, read_state_cell(st.kir_stmt_pos))
         emit_line(st, directive ++ args)
     }
 }
@@ -296,8 +305,52 @@ fn emit_control(st: CompilerState, directive: String, inline_form: String) {
     if inline_statements(st) {
         buf_push_str(read_state_cell(st.kir_buf), inline_form)
     } else {
+        emit_kir_location(st, read_state_cell(st.kir_stmt_pos))
         emit_line(st, directive)
     }
+}
+
+fn kir_comment_quote(value: String) -> String {
+    let out: i64 = buf_new()
+    buf_push_byte(out, 34)
+    let mut i: i64 = 0
+    while i < str_len(value) {
+        let byte: i64 = str_at(value, i)
+        if byte == 34 || byte == 92 {
+            buf_push_byte(out, 92)
+        }
+        buf_push_byte(out, byte)
+        i += 1
+    }
+    buf_push_byte(out, 34)
+    return buf_as_str(out)
+}
+
+fn kir_source_file_id(st: CompilerState, file: String) -> i64 {
+    let mut i: i64 = 0
+    while i < svec_len(st.source_files) {
+        if str_eq(svec_get(st.source_files, i), file) {
+            return i
+        }
+        i += 1
+    }
+    let id: i64 = svec_len(st.source_files)
+    let _file: i64 = svec_push(st.source_files, file)
+    return id
+}
+
+// Emitted only when the Wave B KIR reader can skip `;` comment lines. The
+// default stays byte-identical for the v0.1 bootstrap fixed point.
+fn emit_kir_location(st: CompilerState, pos: i64) {
+    if read_state_cell(st.emit_kir_locs) == 0 || pos < 0 || inline_statements(st) { return }
+    let file: String = svec_get(st.tok_files, pos)
+    let known: i64 = svec_len(st.source_files)
+    let id: i64 = kir_source_file_id(st, file)
+    if id == known {
+        emit_line(st, "; @file " ++ i64_text(id) ++ " " ++ kir_comment_quote(file))
+    }
+    emit_line(st, "; @loc " ++ i64_text(id) ++ " " ++ i64_text(token_line(st, pos)) ++
+        " " ++ i64_text(ivec_get(st.tok_cols, pos)))
 }
 
 fn block_exits(st: CompilerState) -> bool {
