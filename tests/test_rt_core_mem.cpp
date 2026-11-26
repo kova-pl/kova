@@ -704,6 +704,11 @@ static void test_scoped_string_buffers() {
     const std::string payload(2'048, 'x');
     int64_t heap = keel_buf_new();
     check(heap && std::strcmp(keel_buf_as_str(heap), "") == 0, "heap buffer begins NUL-terminated");
+    keel_buf_push_i64(heap, 0);
+    keel_buf_push_byte(heap, ':');
+    keel_buf_push_i64(heap, INT64_MAX);
+    check(std::strcmp(keel_buf_as_str(heap), "0:9223372036854775807") == 0 && keel_buf_clear(heap) == 0,
+          "decimal formatting handles zero and the maximum signed integer");
     keel_buf_push_str(heap, "heap");
 
     auto* outer = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
@@ -724,10 +729,12 @@ static void test_scoped_string_buffers() {
     auto outer_before = keel_chunk_mgr_stats(outer);
     keel_buf_push_str(scoped, payload.c_str());
     keel_buf_push_str(heap, payload.c_str());
+    keel_buf_push_str(heap, keel_buf_as_str(heap));
     auto* expanded = keel_buf_as_str(scoped);
     auto* heap_text = keel_buf_as_str(heap);
     check(expanded != initial && std::string(expanded) == "prefix:-9223372036854775808" + payload &&
-              std::string(heap_text) == "heap" + payload, "growth preserves initialized bytes and the terminator");
+              std::string(heap_text) == "heap" + payload + "heap" + payload,
+          "growth preserves initialized bytes, aliased input, and the terminator");
     check(keel_chunk_mgr_stats(inner).used_bytes == inner_before.used_bytes &&
               keel_chunk_mgr_stats(outer).used_bytes > outer_before.used_bytes &&
               keel_chunk_validate({const_cast<char*>(expanded), outer->generation}) &&

@@ -1,4 +1,3 @@
-#include <stdio.h>
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_types.h"
 
@@ -387,25 +386,38 @@ void keel_buf_push_byte(int64_t h, int64_t ch) {
     b->data[b->len] = '\0';
 }
 
-void keel_buf_push_str(int64_t h, const char* s) {
-    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
-    if (!b || !s) return;
-    size_t n = strlen(s);
-    uintptr_t offset = (uintptr_t)s - (uintptr_t)b->data;
-    if (!keel_buf_ensure(b, n)) {
-        keel_trap("out of memory growing string buffer");
-        return;
+static void keel_buf_append(keel_c_strbuf_t* b, const char* s, size_t n) {
+    if (n >= b->cap - b->len) {
+        uintptr_t offset = (uintptr_t)s - (uintptr_t)b->data;
+        if (!keel_buf_ensure(b, n)) {
+            keel_trap("out of memory growing string buffer");
+            return;
+        }
+        if (offset < b->len) s = b->data + offset;
     }
-    if (offset < b->len) s = b->data + offset;
     memcpy(b->data + b->len, s, n);
     b->len += n;
     b->data[b->len] = '\0';
 }
 
+void keel_buf_push_str(int64_t h, const char* s) {
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    if (b && s) keel_buf_append(b, s, strlen(s));
+}
+
 void keel_buf_push_i64(int64_t h, int64_t v) {
-    char tmp[32];
-    int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
-    if (n > 0) keel_buf_push_str(h, tmp);
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    if (!b) return;
+    char digits[20];
+    char* end = digits + sizeof(digits);
+    char* start = end;
+    uint64_t magnitude = v < 0 ? 0 - (uint64_t)v : (uint64_t)v;
+    do {
+        *--start = (char)('0' + magnitude % 10);
+        magnitude /= 10;
+    } while (magnitude);
+    if (v < 0) *--start = '-';
+    keel_buf_append(b, start, (size_t)(end - start));
 }
 
 const char* keel_buf_as_str(int64_t h) {

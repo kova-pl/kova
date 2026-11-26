@@ -256,13 +256,13 @@ int64_t keel_arena_live(void* mgr) {
 
 void* keel_mem_current(void) {
     keel_current_carrier_t carrier = keel_current_carrier();
+    keel_context_frame_t** slot = carrier.hooks->current_frame_slot(carrier.carrier);
     if (!carrier.hooks->is_coro) {
-        keel_context_frame_t* frame = keel_current_frame();
+        keel_context_frame_t* frame = *slot;
         if (frame->mem_mgr || g_tls_scopes.mem_depth) return frame->mem_mgr;
         return thread_root_arena();
     }
 
-    keel_context_frame_t** slot = keel_current_frame_slot();
     keel_scoped_frame_t* frame = scoped_frame(slot, false);
     if ((*slot)->mem_mgr || (frame && frame->stacks.mem_depth)) return (*slot)->mem_mgr;
     return virtual_root_arena();
@@ -270,7 +270,7 @@ void* keel_mem_current(void) {
 
 void keel_mem_push(void* mgr) {
     keel_current_carrier_t carrier = keel_current_carrier();
-    keel_context_frame_t** slot = keel_current_frame_slot();
+    keel_context_frame_t** slot = carrier.hooks->current_frame_slot(carrier.carrier);
     keel_scoped_frame_t* frame = carrier.hooks->is_coro ? scoped_frame(slot, true) : NULL;
     keel_scope_stacks_t* stacks = frame ? &frame->stacks : &g_tls_scopes;
     if (stacks->mem_depth >= KEEL_MEM_MAX_DEPTH) keel_trap("context.mem stack overflow");
@@ -280,7 +280,7 @@ void keel_mem_push(void* mgr) {
 
 void keel_mem_pop(void) {
     keel_current_carrier_t carrier = keel_current_carrier();
-    keel_context_frame_t** slot = keel_current_frame_slot();
+    keel_context_frame_t** slot = carrier.hooks->current_frame_slot(carrier.carrier);
     keel_scoped_frame_t* frame = carrier.hooks->is_coro ? scoped_frame(slot, false) : NULL;
     if (carrier.hooks->is_coro && !frame) return;
     keel_scope_stacks_t* stacks = frame ? &frame->stacks : &g_tls_scopes;
@@ -303,7 +303,7 @@ void* keel_arena_alloc(void* mgr, int64_t size) {
 keel_chunk_mgr_t* keel_mem_scoped_arena(void) {
     keel_current_carrier_t carrier = keel_current_carrier();
     if (!carrier.hooks->is_coro && !g_tls_scopes.mem_depth) return NULL;
-    return keel_current_frame()->mem_mgr;
+    return (*carrier.hooks->current_frame_slot(carrier.carrier))->mem_mgr;
 }
 
 bool keel_mem_has_scoped_arena(void) {
@@ -317,8 +317,8 @@ char* keel_rt_alloc_cstr(size_t len) {
 }
 
 const char* keel_str_concat(const char* a, const char* b) {
-    const size_t la = a ? strlen(a) : 0;
-    const size_t lb = b ? strlen(b) : 0;
+    const size_t la = a && *a ? strlen(a) : 0;
+    const size_t lb = b && *b ? strlen(b) : 0;
     if (la > SIZE_MAX - lb) keel_trap("out of memory concatenating string");
     char* out = keel_rt_alloc_cstr(la + lb);
     if (!out) keel_trap("out of memory concatenating string");
