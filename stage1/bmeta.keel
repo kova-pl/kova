@@ -465,6 +465,210 @@ fn bmeta_collect_functions(st: CompilerState, functions: i64, methods: i64) {
     }
 }
 
+fn bmeta_private_fn_id(st: CompilerState, name: String, owner: i64) -> i64 {
+    let id: i64 = lookup_fn(st, name)
+    if id < 0 { return -1 }
+    let pos: i64 = ivec_get(st.fn_positions, id)
+    let flags: i64 = ivec_get(st.fn_flags, id)
+    if pos < 0 || has_decl_flag(flags, 16) || !same_package(st, owner, token_package(st, pos)) {
+        return -1
+    }
+    return id
+}
+
+fn bmeta_private_const_entry(st: CompilerState, name: String, owner: i64) -> i64 {
+    let mut i: i64 = 0
+    while i < ivec_len(st.comptime_constants) {
+        let entry: i64 = ivec_get(st.comptime_constants, i)
+        let pos: i64 = ivec_get(entry, 0)
+        if str_eq(token_text(st, pos), name) && !has_decl_flag(ivec_get(entry, 6), 16) &&
+            same_package(st, owner, token_package(st, pos)) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn bmeta_fn_body_end(st: CompilerState, signature: i64) -> i64 {
+    let start: i64 = ivec_get(signature, 7)
+    if start < 0 { return start }
+    let saved: i64 = cur_pos(st)
+    set_pos(st, start)
+    let _body: bool = skip_braced_body(st)
+    let end: i64 = cur_pos(st)
+    set_pos(st, saved)
+    return end
+}
+
+fn bmeta_trace_range(st: CompilerState, start: i64, end: i64, owner: i64,
+    private_fns: i64, private_consts: i64) {
+    let mut i: i64 = start
+    while i < end {
+        if ivec_get(st.tok_kinds, i) == 1 && (i == 0 || ivec_get(st.tok_kinds, i - 1) != 46) {
+            let name: String = token_text(st, i)
+            let fn_id: i64 = bmeta_private_fn_id(st, name, owner)
+            if fn_id >= 0 {
+                if has_decl_flag(ivec_get(st.fn_flags, fn_id), 1024) {
+                    if !contains_number(private_fns, fn_id) {
+                        let _id: i64 = ivec_push(private_fns, fn_id)
+                    }
+                } else if i + 1 < end && ivec_get(st.tok_kinds, i + 1) == 40 {
+                    if error_count(st) == 0 {
+                        report_error_at(st, i, "E0811", "comptime cannot call non-comptime private function `" ++ name ++ "`")
+                    }
+                }
+            }
+            let const_id: i64 = bmeta_private_const_entry(st, name, owner)
+            if const_id >= 0 && !contains_number(private_consts, const_id) {
+                let _id: i64 = ivec_push(private_consts, const_id)
+            }
+        }
+        i += 1
+    }
+}
+
+fn bmeta_collect_private_closure(st: CompilerState, private_fns: i64, private_consts: i64) {
+    let owner: i64 = 0
+    let mut i: i64 = 0
+    while i < ivec_len(st.declarations) {
+        let declaration: i64 = ivec_get(st.declarations, i)
+        let id: i64 = ivec_get(declaration, 0)
+        let pos: i64 = ivec_get(st.fn_positions, id)
+        let flags: i64 = ivec_get(st.fn_flags, id)
+        if ivec_get(declaration, 4) == 0 && has_decl_flag(flags, 1024) && bmeta_is_export(st, pos, flags) {
+            let signature: i64 = ivec_get(declaration, 1)
+            let end: i64 = bmeta_fn_body_end(st, signature)
+            if end >= 0 {
+                bmeta_trace_range(st, ivec_get(signature, 7), end, owner, private_fns, private_consts)
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.fn_templates) {
+        let template: i64 = ivec_get(st.fn_templates, i)
+        let flags: i64 = ivec_get(template, 6)
+        let pos: i64 = ivec_get(template, 0)
+        if has_decl_flag(flags, 1024) && bmeta_is_export(st, pos, flags) {
+            let signature: i64 = ivec_get(template, 3)
+            let end: i64 = bmeta_fn_body_end(st, signature)
+            if end >= 0 {
+                bmeta_trace_range(st, ivec_get(signature, 7), end, owner, private_fns, private_consts)
+            }
+        }
+        i += 1
+    }
+    let mut scanned_fns: i64 = 0
+    let mut scanned_consts: i64 = 0
+    let mut progress: bool = true
+    while progress {
+        progress = false
+        while scanned_fns < ivec_len(private_fns) {
+            let id: i64 = ivec_get(private_fns, scanned_fns)
+            scanned_fns += 1
+            let signature: i64 = ivec_get(st.comptime_signatures, id)
+            if signature != 0 {
+                let end: i64 = bmeta_fn_body_end(st, signature)
+                if end >= 0 {
+                    bmeta_trace_range(st, ivec_get(signature, 7), end, owner, private_fns, private_consts)
+                }
+            }
+            progress = true
+        }
+        while scanned_consts < ivec_len(private_consts) {
+            let entry: i64 = ivec_get(st.comptime_constants, ivec_get(private_consts, scanned_consts))
+            scanned_consts += 1
+            bmeta_trace_range(st, ivec_get(entry, 1), ivec_get(entry, 2), owner, private_fns, private_consts)
+            progress = true
+        }
+    }
+}
+
+fn bmeta_validate_private_comptime_calls(st: CompilerState) {
+    let private_fns: i64 = ivec_new()
+    let private_consts: i64 = ivec_new()
+    bmeta_collect_private_closure(st, private_fns, private_consts)
+}
+
+fn bmeta_private_fn_source(st: CompilerState, id: i64) -> String {
+    let signature: i64 = ivec_get(st.comptime_signatures, id)
+    if signature == 0 { return "" }
+    let out: i64 = buf_new()
+    buf_push_str(out, "comptime fn " ++ svec_get(st.fn_names, id) ++ "(")
+    let types: i64 = ivec_get(signature, 0)
+    let positions: i64 = ivec_get(signature, 1)
+    let mutability: i64 = ivec_get(signature, 2)
+    let type_starts: i64 = ivec_get(signature, 4)
+    let type_ends: i64 = ivec_get(signature, 8)
+    let moves: i64 = ivec_get(signature, 11)
+    let mut i: i64 = 0
+    while i < ivec_len(types) {
+        if i > 0 { buf_push_str(out, ", ") }
+        if ivec_get(moves, i) != 0 { buf_push_str(out, "move ") }
+        if ivec_get(mutability, i) != 0 { buf_push_str(out, "mut ") }
+        buf_push_str(out, token_text(st, ivec_get(positions, i)) ++ ": ")
+        let start: i64 = ivec_get(type_starts, i)
+        let end: i64 = ivec_get(type_ends, i)
+        if start >= 0 && end >= start {
+            buf_push_str(out, source_tokens(st, start, end))
+        } else {
+            buf_push_str(out, bmeta_type(st, ivec_get(types, i)))
+        }
+        i += 1
+    }
+    buf_push_str(out, ") -> ")
+    let ret: i64 = ivec_get(signature, 6)
+    let ret_start: i64 = ivec_get(signature, 5)
+    let ret_end: i64 = ivec_get(signature, 9)
+    if ret == 3 {
+        buf_push_str(out, "void")
+    } else if ret_start >= 0 && ret_end >= ret_start {
+        buf_push_str(out, source_tokens(st, ret_start, ret_end))
+    } else {
+        buf_push_str(out, bmeta_type(st, ret))
+    }
+    buf_push_str(out, " ")
+    let start: i64 = ivec_get(signature, 7)
+    let end: i64 = bmeta_fn_body_end(st, signature)
+    buf_push_str(out, source_tokens(st, start, end))
+    buf_push_str(out, "\n")
+    return buf_as_str(out)
+}
+
+fn bmeta_private_const_source(st: CompilerState, entry: i64) -> String {
+    let out: i64 = buf_new()
+    buf_push_str(out, "const " ++ token_text(st, ivec_get(entry, 0)))
+    let ty: i64 = ivec_get(entry, 3)
+    if ty >= 0 {
+        buf_push_str(out, ": " ++ bmeta_type(st, ty))
+    }
+    buf_push_str(out, " = " ++ source_tokens(st, ivec_get(entry, 1), ivec_get(entry, 2)) ++ ";\n")
+    return buf_as_str(out)
+}
+
+fn bmeta_collect_private_entries(st: CompilerState, fn_entries: i64, const_entries: i64) {
+    let private_fns: i64 = ivec_new()
+    let private_constants: i64 = ivec_new()
+    bmeta_collect_private_closure(st, private_fns, private_constants)
+    let mut i: i64 = 0
+    while i < ivec_len(private_fns) {
+        let id: i64 = ivec_get(private_fns, i)
+        let name: String = svec_get(st.fn_names, id)
+        let source: String = bmeta_private_fn_source(st, id)
+        bmeta_insert(fn_entries, "{\"name\":" ++ bmeta_quote(name) ++ ",\"source\":" ++ bmeta_quote(source) ++ "}")
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(private_constants) {
+        let entry: i64 = ivec_get(st.comptime_constants, ivec_get(private_constants, i))
+        let name: String = token_text(st, ivec_get(entry, 0))
+        let source: String = bmeta_private_const_source(st, entry)
+        bmeta_insert(const_entries, "{\"name\":" ++ bmeta_quote(name) ++ ",\"source\":" ++ bmeta_quote(source) ++ "}")
+        i += 1
+    }
+}
+
 // Only the lowest byte changes during the FNV-1a XOR. Work a bit at a
 // time so this stays in the common Stage-0 and Stage-1 integer subset.
 fn bmeta_xor_byte(left: i64, right: i64) -> i64 {
@@ -557,6 +761,8 @@ fn canonical_bmeta(st: CompilerState) -> String {
     let methods: i64 = svec_new()
     let keys: i64 = svec_new()
     let impls: i64 = svec_new()
+    let private_fns: i64 = svec_new()
+    let private_consts: i64 = svec_new()
     let mut ty: i64 = first_aggregate_type()
     while ty < ivec_len(aggregate_table(st)) + first_aggregate_type() {
         let kind: i64 = aggregate_kind(st, ty)
@@ -575,6 +781,14 @@ fn canonical_bmeta(st: CompilerState) -> String {
     bmeta_collect_functions(st, functions, methods)
     bmeta_collect_impls(st, impls)
     bmeta_collect_keys(st, keys)
+    bmeta_collect_private_entries(st, private_fns, private_consts)
+    let mut private_closure: String = ""
+    if svec_len(private_fns) > 0 {
+        private_closure = ",\"private_comptime_fns\":[" ++ bmeta_join(private_fns, ",") ++ "]"
+    }
+    if svec_len(private_consts) > 0 {
+        private_closure = private_closure ++ ",\"private_consts\":[" ++ bmeta_join(private_consts, ",") ++ "]"
+    }
     let body: String = "{\"package\":" ++ bmeta_quote(svec_get(st.module_packages, 0)) ++
         ",\"aliases\":[" ++ bmeta_join(aliases, ",") ++
         "],\"structs\":[" ++ bmeta_join(structs, ",") ++
@@ -583,7 +797,7 @@ fn canonical_bmeta(st: CompilerState) -> String {
         "],\"methods\":[" ++ bmeta_join(methods, ",") ++
         "],\"fns\":[" ++ bmeta_join(functions, ",") ++
         "],\"impls\":[" ++ bmeta_join(impls, ",") ++
-        "],\"keys\":[" ++ bmeta_join(keys, ",") ++ "]" ++ bmeta_target_extension(st) ++ "}"
+        "],\"keys\":[" ++ bmeta_join(keys, ",") ++ "]" ++ private_closure ++ bmeta_target_extension(st) ++ "}"
     let fingerprint: String = bmeta_quote(bmeta_fingerprint(body))
     return "{\"version\":1,\"fingerprint\":" ++ fingerprint ++ ",\"semantic_fingerprint\":" ++ fingerprint ++ ",\"summary\":" ++ body ++ "}"
 }
@@ -1053,6 +1267,49 @@ fn bmeta_read_impl(st: CompilerState, meta: CompilerState, node: i64, owner: Str
     let _entry: i64 = ivec_push(st.imported_impls, entry)
 }
 
+fn bmeta_source_has_word(source: CompilerState, word: String) -> bool {
+    let mut i: i64 = 0
+    while i < ivec_len(source.tok_kinds) {
+        if ivec_get(source.tok_kinds, i) == 1 && str_eq(token_text(source, i), word) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn bmeta_valid_private_source(text: String, declaration: String) -> bool {
+    if str_eq(text, "") { return false }
+    let source: CompilerState = st_new(false)
+    lex_source(source, text, "<private comptime metadata>")
+    if error_count(source) != 0 { return false }
+    return bmeta_source_has_word(source, declaration) && !bmeta_source_has_word(source, "pub")
+}
+
+fn bmeta_read_private_source(st: CompilerState, meta: CompilerState, out: i64, node: i64,
+    declaration: String, file: String) {
+    let source: String = bmeta_decoded(meta, bmeta_field(meta, node, "source"))
+    if !bmeta_valid_private_source(source, declaration) {
+        let name: String = bmeta_string(meta, bmeta_field(meta, node, "name"))
+        report_error(st, "E0891", file, 1, 1, "invalid private comptime metadata for `" ++ name ++ "`")
+        return
+    }
+    buf_push_str(out, source)
+    if str_len(source) == 0 || str_at(source, str_len(source) - 1) != 10 {
+        buf_push_byte(out, 10)
+    }
+}
+
+fn bmeta_read_private_list(st: CompilerState, meta: CompilerState, out: i64, summary: i64,
+    field: String, declaration: String, file: String) {
+    let records: i64 = bmeta_array(bmeta_field(meta, summary, field))
+    let mut i: i64 = 0
+    while i < ivec_len(records) {
+        bmeta_read_private_source(st, meta, out, ivec_get(records, i), declaration, file)
+        i += 1
+    }
+}
+
 fn bmeta_module_source(st: CompilerState, data: String, file: String, logical_name: String) -> String {
     let meta: CompilerState = st_new(false)
     lex_source(meta, data, file)
@@ -1117,6 +1374,8 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String, logical_na
         }
         category += 1
     }
+    bmeta_read_private_list(st, meta, out, summary, "private_comptime_fns", "fn", file)
+    bmeta_read_private_list(st, meta, out, summary, "private_consts", "const", file)
     return buf_as_str(out)
 }
 
