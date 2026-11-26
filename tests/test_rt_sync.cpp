@@ -126,6 +126,193 @@ static void test_mpmc_cross_carrier() {
     keel_mpmc_chan_destroy(stress.channel);
 }
 
+static void test_mpmc_vyukov_stress() {
+    constexpr int producers = 4;
+    constexpr int consumers = 4;
+    constexpr int per_producer = 30'000;
+    constexpr int items = producers * per_producer;
+    struct Stress {
+        keel_mpmc_chan_t* channel = keel_mpmc_chan_create(8);
+        std::array<std::atomic<unsigned>, items> seen{};
+        std::atomic<int> producers_left{producers};
+        std::atomic<int> received{0};
+        std::atomic<int64_t> checksum{0};
+    } stress;
+    check(stress.channel, "create Vyukov stress channel");
+    const int64_t deadline = after(30 * second);
+    std::vector<std::thread> workers;
+    for (int p = 0; p < producers; ++p) {
+        workers.emplace_back([&stress, p, deadline] {
+            for (int i = 0; i < per_producer; ++i) {
+                const int64_t value = int64_t{p} * per_producer + i;
+                check(keel_mpmc_chan_send_wait(stress.channel, value, nullptr, deadline) == KEEL_WAIT_OK,
+                      "Vyukov stress send");
+            }
+            if (--stress.producers_left == 0) keel_mpmc_chan_close(stress.channel);
+        });
+    }
+    for (int c = 0; c < consumers; ++c) {
+        workers.emplace_back([&stress, deadline] {
+            int64_t value;
+            for (;;) {
+                const auto status = keel_mpmc_chan_recv_wait(stress.channel, &value, nullptr, deadline);
+                if (status == KEEL_SYNC_WAIT_CLOSED) return;
+                check(status == KEEL_WAIT_OK && value >= 0 && value < items, "Vyukov stress receive");
+                check(stress.seen[value].fetch_add(1) == 0, "Vyukov stress receives every value once");
+                ++stress.received;
+                stress.checksum += value;
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    check(stress.received == items && stress.checksum == int64_t{items} * (items - 1) / 2,
+          "Vyukov stress transfers every item exactly once");
+    for (const auto& count : stress.seen) check(count.load() == 1, "Vyukov stress has no duplicates");
+    keel_mpmc_chan_destroy(stress.channel);
+}
+
+static void test_mpmc_exact_capacity() {
+    for (size_t capacity : {size_t{1}, size_t{2}, size_t{3}, size_t{5}, size_t{7}, size_t{64}}) {
+        auto* channel = keel_mpmc_chan_create(capacity);
+        check(channel, "create exact-capacity channel");
+        for (size_t i = 0; i < capacity; ++i) {
+            check(keel_mpmc_chan_try_send(channel, static_cast<int64_t>(i)),
+                  "buffered send within exact capacity");
+        }
+        check(!keel_mpmc_chan_try_send(channel, -1), "exact capacity rejects the next send");
+        for (size_t i = 0; i < capacity; ++i) {
+            int64_t value = -1;
+            check(keel_mpmc_chan_try_recv(channel, &value) && value == static_cast<int64_t>(i),
+                  "exact capacity preserves FIFO order");
+        }
+        int64_t empty = -1;
+        check(!keel_mpmc_chan_try_recv(channel, &empty), "exact capacity drains to empty");
+
+        for (size_t i = 0; i < capacity; ++i) {
+            check(keel_mpmc_chan_try_send(channel, static_cast<int64_t>(i)), "refill exact capacity");
+        }
+        std::atomic<bool> returned{false};
+        keel_wait_status_t status = 0;
+        std::thread blocked([&] {
+            status = keel_mpmc_chan_send_wait(channel, 999, nullptr, after(5 * second));
+            returned = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        check(!returned.load(), "send beyond exact capacity parks");
+        int64_t value = -1;
+        check(keel_mpmc_chan_try_recv(channel, &value) && value == 0, "freeing one slot keeps FIFO order");
+        const int64_t wake_deadline = after(2 * second);
+        while (!returned.load() && keel_monotonic_now_ns() < static_cast<uint64_t>(wake_deadline)) {
+            std::this_thread::yield();
+        }
+        check(returned.load() && status == KEEL_WAIT_OK, "freeing a slot wakes the parked sender");
+        blocked.join();
+        for (size_t i = 1; i < capacity; ++i) {
+            check(keel_mpmc_chan_try_recv(channel, &value) && value == static_cast<int64_t>(i),
+                  "drain retained values after the wake");
+        }
+        check(keel_mpmc_chan_try_recv(channel, &value) && value == 999, "parked sender enqueued its value");
+        keel_mpmc_chan_destroy(channel);
+    }
+}
+
+static void test_mpmc_close_wakes_parked() {
+    auto* channel = keel_mpmc_chan_create(2);
+    check(channel && keel_mpmc_chan_try_send(channel, 1) && keel_mpmc_chan_try_send(channel, 2),
+          "fill closed-wakeup channel");
+    std::array<std::atomic<int>, 4> statuses{};
+    std::vector<std::thread> senders;
+    for (size_t i = 0; i < statuses.size(); ++i) {
+        senders.emplace_back([&, i] {
+            statuses[i] = keel_mpmc_chan_send_wait(channel, static_cast<int64_t>(100 + i), nullptr,
+                                                   after(5 * second));
+        });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    keel_mpmc_chan_close(channel);
+    for (auto& sender : senders) sender.join();
+    for (const auto& status : statuses) {
+        check(status.load() == KEEL_SYNC_WAIT_CLOSED, "close wakes every parked sender");
+    }
+    int64_t value = -1;
+    check(keel_mpmc_chan_try_recv(channel, &value) && value == 1 &&
+              keel_mpmc_chan_try_recv(channel, &value) && value == 2 &&
+              !keel_mpmc_chan_try_recv(channel, &value),
+          "receivers still drain committed values after close");
+    keel_mpmc_chan_destroy(channel);
+}
+
+struct SelectWake {
+    keel_mpmc_chan_t* first;
+    keel_mpmc_chan_t* second;
+    keel_completion_t parked;
+    int64_t value = -1;
+    size_t winner = KEEL_SELECT_NO_ARM;
+    keel_wait_status_t status = 0;
+    bool sending = false;
+};
+
+static void parked_select(void* arg) {
+    auto& wake = *static_cast<SelectWake*>(arg);
+    keel_select_arm_t arms[2]{
+        {.kind = KEEL_SELECT_RECV, .as = {.recv = {wake.first, &wake.value}}},
+        {.kind = KEEL_SELECT_RECV, .as = {.recv = {wake.second, &wake.value}}},
+    };
+    if (wake.sending) {
+        arms[0] = {.kind = KEEL_SELECT_SEND, .as = {.send = {wake.first, 11}}};
+        arms[1] = {.kind = KEEL_SELECT_SEND, .as = {.send = {wake.second, 12}}};
+    }
+    keel_carrier_set_switch_observer(announce_park, &wake.parked);
+    wake.status = keel_select_wait(arms, 2, nullptr, after(10 * second), &wake.winner);
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+}
+
+static void test_mpmc_select_lock_free_wakeup() {
+    auto* ws = keel_ws_sched_create(2, 0);
+    check(ws, "create select wakeup scheduler");
+    auto* alpha = keel_mpmc_chan_create(1);
+    auto* beta = keel_mpmc_chan_create(1);
+    check(alpha && beta, "create select wakeup channels");
+    for (bool sending : {false, true}) {
+        if (sending) {
+            check(keel_mpmc_chan_try_send(alpha, 0) && keel_mpmc_chan_try_send(beta, 0),
+                  "occupy select send slots");
+        }
+        SelectWake wake{alpha, beta, {}, -1, KEEL_SELECT_NO_ARM, 0, sending};
+        keel_completion_init(&wake.parked);
+        check(keel_ws_sched_spawn(ws, parked_select, &wake) == KEEL_SPAWN_OK, "spawn parked select");
+        check(keel_completion_wait(&wake.parked, nullptr, after(second)) == KEEL_WAIT_OK,
+              "select parks before the producer runs");
+        if (sending) {
+            int64_t released = -1;
+            check(keel_mpmc_chan_try_recv(beta, &released) && released == 0,
+                  "free a select send slot from a plain thread");
+        } else {
+            check(keel_mpmc_chan_try_send(beta, 77), "plain send wakes a parked select receive");
+        }
+        check(keel_ws_sched_wait_idle(ws, after(2 * second)), "woken select completes");
+        check(wake.status == KEEL_WAIT_OK, "locked-free wakeup completes the select");
+        if (sending) {
+            check(wake.winner == 1, "the freed channel's send arm wins");
+            int64_t value = -1;
+            check(keel_mpmc_chan_try_recv(beta, &value) && value == 12,
+                  "the woken send arm enqueues its payload");
+            check(keel_mpmc_chan_try_recv(alpha, &value) && value == 0,
+                  "the losing send arm leaves its slot untouched");
+        } else {
+            check(wake.winner == 1 && wake.value == 77, "the woken receive arm returns its payload");
+        }
+        keel_mpmc_chan_close(alpha);
+        keel_mpmc_chan_close(beta);
+        alpha = keel_mpmc_chan_create(1);
+        beta = keel_mpmc_chan_create(1);
+        check(alpha && beta, "recreate select wakeup channels");
+    }
+    keel_mpmc_chan_destroy(alpha);
+    keel_mpmc_chan_destroy(beta);
+    keel_ws_sched_destroy(ws);
+}
+
 static void test_select_arms() {
     auto* left = keel_mpmc_chan_create(1);
     auto* right = keel_mpmc_chan_create(1);
@@ -1401,6 +1588,10 @@ static void test_supervisor_drain() {
 int main() {
     test_cancel_subscriptions();
     test_mpmc_cross_carrier();
+    test_mpmc_vyukov_stress();
+    test_mpmc_exact_capacity();
+    test_mpmc_close_wakes_parked();
+    test_mpmc_select_lock_free_wakeup();
     test_select_arms();
     test_select_fast_path();
     test_select_rendezvous();
