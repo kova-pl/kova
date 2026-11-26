@@ -1,4 +1,4 @@
-//! Bounded HTTP/1.1 framing and loopback TCP services.
+//! Bounded HTTP/1.1 framing and TCP services.
 
 package std.http
 
@@ -563,12 +563,12 @@ fn receive_response(stream: TcpStream) -> Result[HttpResponse, HttpErr] {
     return Ok(HttpResponse { status: status, content_type: pending.head.fields.content_type, body: body })
 }
 
-fn client_request(port: i64, method: String, target: String, content_type: String, body: String,
+fn client_request(host_header: String, port: i64, method: String, target: String, content_type: String, body: String,
     keep_alive: bool) -> Result[String, HttpErr] {
     if !is_field_value(content_type) {
         return Err(HttpErr.Malformed)
     }
-    let mut headers = "Host: 127.0.0.1:" ++ fmt_i64(port)
+    let mut headers = host_header ++ fmt_i64(port)
     if content_type != "" {
         headers = headers ++ "\r\nContent-Type: " ++ content_type
     }
@@ -593,7 +593,7 @@ impl HttpClient {
         if port <= 0 || port > 65535 {
             return Err(HttpErr.InvalidPort)
         }
-        let wire = try client_request(port, method, target, content_type, body, false)
+        let wire = try client_request("Host: 127.0.0.1:", port, method, target, content_type, body, false)
         let stream = try connect_http_stream(port)
         defer stream.close()
         try send_message(stream, wire)
@@ -632,11 +632,12 @@ impl HttpConn {
 // strings can use a short-lived arena while the connection remains open.
 struct HttpSocket {
     handle: i64,
+    host_header: String,
 }
 
 impl HttpSocket {
     fn from_stream(stream: TcpStream) -> HttpSocket {
-        return HttpSocket { handle: unsafe { keel_http_conn_create(stream.fd) } }
+        return HttpSocket { handle: unsafe { keel_http_conn_create(stream.fd) }, host_header: "Host: 127.0.0.1:" }
     }
 
     fn stream(self) -> TcpStream {
@@ -725,6 +726,18 @@ pub struct HttpClientConn {
 }
 
 impl HttpClientConn {
+    pub fn connect(host: String, port: i64) -> Result[HttpClientConn, HttpErr] {
+        if port <= 0 || port > 65535 { return Err(HttpErr.InvalidPort) }
+        if !is_field_value(host) { return Err(HttpErr.Malformed) }
+        let stream = TcpStream.connect(host, port) catch |error| { return Err(HttpErr.Network(error)) }
+        let authority_host = if contains(host, ":") { "[" ++ host ++ "]" } else { host }
+        let socket = HttpSocket {
+            handle: unsafe { keel_http_conn_create(stream.fd) }, host_header: "Host: " ++ authority_host ++ ":",
+        }
+        if socket.handle == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
+        return Ok(HttpClientConn { socket: socket, port: port })
+    }
+
     pub fn connect_loopback(port: i64) -> Result[HttpClientConn, HttpErr] {
         let socket = HttpSocket.from_stream(try connect_http_stream(port))
         if socket.handle == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
@@ -759,7 +772,7 @@ impl HttpClientConn {
     pub fn request(self, method: String, path: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
         let stream = self.socket.stream()
         if stream.fd < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
-        let wire = try client_request(self.port, method, path, content_type, body, true)
+        let wire = try client_request(self.socket.host_header, self.port, method, path, content_type, body, true)
         send_message(stream, wire) catch |error| {
             self.socket.disconnect()
             return Err(error)
@@ -791,6 +804,12 @@ pub struct HttpServer {
 }
 
 impl HttpServer {
+    pub fn bind(host: String, port: i64) -> Result[HttpServer, HttpErr] {
+        if port < 0 || port > 65535 { return Err(HttpErr.InvalidPort) }
+        let listener = TcpListener.bind(host, port) catch |error| { return Err(HttpErr.Network(error)) }
+        return Ok(HttpServer { listener: listener })
+    }
+
     pub fn bind_loopback() -> Result[HttpServer, HttpErr] {
         let listener = tcp_listen_loopback() catch |error| { return Err(HttpErr.Network(error)) }
         if listener.port <= 0 {

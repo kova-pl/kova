@@ -1,7 +1,10 @@
 import std.bytes.{ByteBuffer, Bytes, BytesErr}
 import std.collections.{HashKey, HashMap, Vec}
+import std.fmt.{fmt_i64}
+import std.http.{HttpClientConn, HttpErr, HttpResponse, HttpServer}
 import std.net.{NetErr, TcpListener, TcpStream, UdpSocket, dns_resolve, dns_resolve_all}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.text.{starts_with}
 import std.tls.{TlsClientConfig, TlsErr, TlsServerConfig, TlsStream, backend_available}
 
 extern "c" fn keel_env_get(name: String) -> String
@@ -167,6 +170,33 @@ fn test_udp_and_dns() -> Result[void, NetErr] {
     return Ok(void)
 }
 
+fn reply_http(server: HttpServer, expected_host: String) -> Result[void, HttpErr] {
+    let conn = try server.accept_conn()
+    defer conn.close()
+    let request = (try conn.next_request()) orelse { return Err(HttpErr.Incomplete) }
+    require(starts_with(request.headers, "Host: " ++ expected_host ++ "\r\n"), "HTTP Host authority")
+    return conn.respond(HttpResponse.ok(request.path), false)
+}
+
+fn test_http(bind_host: String, connect_host: String, authority_host: String) -> Result[void, HttpErr] {
+    let server = try HttpServer.bind(bind_host, 0)
+    defer server.close()
+    let client = try HttpClientConn.connect(connect_host, server.port())
+    defer client.close()
+    let expected_host = authority_host ++ ":" ++ fmt_i64(server.port())
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 8000000000)
+    defer scope.destroy()
+    scope.spawn(move || {
+        reply_http(server, expected_host) catch |_| { require(false, "HTTP server exchange") }
+    }) catch |_| { require(false, "spawn HTTP server") }
+    let response = try client.get("/public")
+    require(response.status == 200 && response.body == "/public", "HTTP client response")
+    assert_eq(scope.join(), 0)
+    return Ok(void)
+}
+
 fn close_tls(stream: TlsStream) -> void {
     // Socket ownership ends even if the peer has already gone away.
     match stream.close() { Ok(_) => {}, Err(_) => {} }
@@ -267,7 +297,9 @@ fn main() -> i64 {
     test_tcp("127.0.0.1") catch |_| { return 2 }
     test_tcp("::1") catch |_| { return 3 }
     test_udp_and_dns() catch |_| { return 4 }
+    test_http("127.0.0.1", "localhost", "localhost") catch |_| { return 5 }
+    test_http("::1", "::1", "[::1]") catch |_| { return 6 }
     test_tls()
-    println("Bytes, Vec, HashMap, TCP, UDP, DNS, and TLS APIs passed")
+    println("Bytes, Vec, HashMap, TCP, UDP, DNS, HTTP, and TLS APIs passed")
     return 0
 }
