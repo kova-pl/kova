@@ -9,6 +9,8 @@ typedef struct {
     char* ptr;
     size_t len;
     size_t cap;
+    void* owner_arena;
+    bool arena_backed;
 } bytes_t;
 
 static bytes_t* bytes(int64_t handle) {
@@ -19,14 +21,22 @@ static size_t byte_limit(void) {
     return SIZE_MAX < INT64_MAX ? SIZE_MAX : (size_t)INT64_MAX;
 }
 
+static void* scoped_arena(void) {
+    return keel_mem_has_scoped_arena() ? keel_mem_current() : NULL;
+}
+
 int64_t keel_bytes_create(int64_t capacity) {
     if (capacity < 0 || (uint64_t)capacity > byte_limit()) return 0;
-    bytes_t* buffer = calloc(1, sizeof(*buffer));
+    void* arena = scoped_arena();
+    bytes_t* buffer = arena ? keel_chunk_mgr_alloc(arena, sizeof(*buffer)).ptr
+                            : calloc(1, sizeof(*buffer));
     if (!buffer) return 0;
+    *buffer = (bytes_t){.owner_arena = arena, .arena_backed = arena != NULL};
     if (capacity != 0) {
-        buffer->ptr = malloc((size_t)capacity);
+        buffer->ptr = arena ? keel_chunk_mgr_alloc_bytes(arena, (size_t)capacity)
+                            : malloc((size_t)capacity);
         if (!buffer->ptr) {
-            free(buffer);
+            if (!arena) free(buffer);
             return 0;
         }
         buffer->cap = (size_t)capacity;
@@ -36,7 +46,7 @@ int64_t keel_bytes_create(int64_t capacity) {
 
 void keel_bytes_destroy(int64_t handle) {
     bytes_t* buffer = bytes(handle);
-    if (!buffer) return;
+    if (!buffer || buffer->arena_backed) return;
     free(buffer->ptr);
     free(buffer);
 }
@@ -62,8 +72,10 @@ static bool bytes_reserve(bytes_t* buffer, size_t extra) {
     size_t capacity = buffer->cap < 8 ? 8 : buffer->cap;
     if (capacity <= limit / 2) capacity *= 2;
     if (capacity < needed) capacity = needed;
-    char* data = realloc(buffer->ptr, capacity);
+    char* data = buffer->arena_backed ? keel_chunk_mgr_alloc_bytes(buffer->owner_arena, capacity)
+                                     : realloc(buffer->ptr, capacity);
     if (!data) return false;
+    if (buffer->arena_backed && buffer->len) memcpy(data, buffer->ptr, buffer->len);
     buffer->ptr = data;
     buffer->cap = capacity;
     return true;

@@ -6,8 +6,10 @@
 extern "C" {
 #endif
 
-/* A Bytes handle owns its allocation. Borrowed spans are valid until mutation
- * or destruction. The owner must exclude those operations during span I/O. */
+/* A Bytes handle uses the arena active at creation, or owns its heap storage.
+ * Destroy releases heap storage. Arena storage lives until arena teardown.
+ * Borrowed spans are valid until mutation or storage reclamation. The owner
+ * must exclude those operations during span I/O. */
 int64_t keel_bytes_create(int64_t capacity);
 int64_t keel_bytes_from_str(const char* text);
 void keel_bytes_destroy(int64_t handle);
