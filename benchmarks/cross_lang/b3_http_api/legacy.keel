@@ -1,0 +1,81 @@
+import api.{response, workers, ready}
+import order.{keel_arena_alloc, memset, index}
+import std.http.{HttpErr, HttpResponse, parse_http_request, format_http_response}
+import std.mem.{ArenaMgr}
+import std.net.{TcpStream, TcpListener, tcp_listen_loopback}
+import std.task.{TaskMgr}
+import std.text.{byte_len, byte_slice, find_byte_offset, contains}
+
+extern "c" fn listen(fd: i32, backlog: i32) -> i32
+extern "c" fn read(fd: i32, data: i64, size: i64) -> i64
+extern "c" fn write(fd: i32, data: i64, size: i64) -> i64
+
+// The legacy runtime blocks the carrier in socket I/O. Each concurrently
+// active connection needs a carrier. Clients send one request at a time.
+fn exchange(stream: TcpStream) -> bool {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    with (mem: arena) {
+        let capacity = 4096
+        let data = unsafe { keel_arena_alloc(0, capacity + 1) }
+        let raw = unsafe { memset(data, 0, capacity + 1) }
+        let mut length = 0
+        while length < capacity {
+            let received = unsafe { read(stream.fd as i32, data + length, capacity - length) }
+            if received <= 0 { return false }
+            length += received
+            match parse_http_request(raw) {
+                Ok(req) => {
+                    let keep = !contains(req.headers, "\r\nConnection: close")
+                    let formatted = format_http_response(response(req)) catch |_| { return false }
+                    let size = byte_len(formatted)
+                    let mut wire = formatted
+                    if keep {
+                        // The v0.1 baseline formatter hardcodes close. Change that
+                        // framed header only; the body and length stay untouched.
+                        let start = find_byte_offset(formatted, "\r\nConnection: close\r\n\r\n", 0) orelse {
+                            return false
+                        }
+                        wire = byte_slice(formatted, 0, start) ++ "\r\nConnection: keep-alive\r\n\r\n" ++
+                            byte_slice(formatted, start + 23, size)
+                    }
+                    let size = byte_len(wire)
+                    let address = unsafe { index(wire, 0) } - size
+                    let mut sent = 0
+                    while sent < size {
+                        let count = unsafe { write(stream.fd as i32, address + sent, size - sent) }
+                        if count <= 0 { return false }
+                        sent += count
+                    }
+                    return keep
+                },
+                Err(HttpErr.Incomplete) => {},
+                Err(_) => { return false },
+            }
+        }
+    }
+    return false
+}
+
+fn keel_vthread_entry(_entry: i64, fd: i64) -> void {
+    let listener = TcpListener { fd: fd, port: 0 }
+    while true {
+        let stream = listener.accept() catch |_| { return }
+        while exchange(stream) {}
+        stream.close()
+    }
+}
+
+fn main() -> i64 {
+    let listener = tcp_listen_loopback() catch |_| { return 1 }
+    defer listener.close()
+    if unsafe { listen(listener.fd as i32, 128) } != 0 { return 1 }
+    let count = workers()
+    let manager = TaskMgr.isolated(count, count)
+    defer manager.destroy()
+    for _worker in 0..count {
+        manager.spawn(1, listener.fd) catch |_| { return 1 }
+    }
+    ready(listener.port)
+    return if manager.join(0) { 0 } else { 1 }
+}

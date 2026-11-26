@@ -1,0 +1,36 @@
+import api.{response, workers, ready}
+import std.http.{HttpServer, HttpKeepAliveConn}
+import std.mem.{ArenaMgr}
+import std.task.{TaskMgr}
+
+fn exchange(conn: HttpKeepAliveConn) -> bool {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    with (mem: arena) {
+        let next = conn.next_request() catch |_| { return false }
+        let request = next orelse { return false }
+        conn.respond(response(request), true) catch |_| { return false }
+    }
+    return true
+}
+
+fn serve(conn: HttpKeepAliveConn) -> void {
+    defer conn.close()
+    while exchange(conn) {}
+}
+
+fn main() -> i64 {
+    let server = HttpServer.bind_loopback() catch |_| { return 1 }
+    defer server.close()
+    let manager = TaskMgr.isolated(workers(), 0)
+    defer manager.destroy()
+    ready(server.port())
+    while true {
+        let conn = server.accept_conn() catch |_| { return 1 }
+        manager.spawn(move || { serve(conn) }) catch |_| {
+            conn.close()
+            return 1
+        }
+    }
+    return 0
+}
