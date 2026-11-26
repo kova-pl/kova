@@ -337,6 +337,195 @@ void test_http_incomplete_message() {
     keel_tcp_close(listener);
 }
 
+struct HttpPair {
+    int64_t client;
+    int64_t conn;
+};
+
+HttpPair open_http_pair(int64_t listener) {
+    const auto client = keel_tcp_connect_loopback(keel_tcp_local_port(listener));
+    const auto server = keel_tcp_accept(listener);
+    require(client >= 0 && server >= 0, "open loopback HTTP pair");
+    const auto conn = keel_http_conn_create(server);
+    require(conn, "adopt loopback HTTP connection");
+    return {client, conn};
+}
+
+void send_http(int64_t fd, std::string_view bytes) {
+    require(keel_tcp_send_bytes(fd, bytes.data(), static_cast<int64_t>(bytes.size())) ==
+            static_cast<int64_t>(bytes.size()), "send complete HTTP bytes");
+}
+
+void expect_http(const char* wire, std::string_view expected) {
+    require(wire && std::string_view(wire) == expected, "read exactly one expected HTTP message");
+    std::free(const_cast<char*>(wire));
+}
+
+constexpr int64_t http_limit = 128 * 1024;
+constexpr std::string_view http_get = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+void test_buffered_http_requests() {
+    const auto listener = keel_tcp_listen_loopback(0);
+    require(listener >= 0, "listen for buffered HTTP requests");
+    auto [client, conn] = open_http_pair(listener);
+    const std::string post = "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\ndata";
+    const std::string burst = std::string(http_get) + post + std::string(http_get);
+#if defined(_WIN32)
+    auto sent = send(static_cast<SOCKET>(client), burst.data(), static_cast<int>(burst.size()), 0);
+#else
+    auto sent = send(static_cast<int>(client), burst.data(), burst.size(), 0);
+#endif
+    require(sent == static_cast<decltype(sent)>(burst.size()), "pipeline three requests in one send");
+    for (std::string_view message : {http_get, std::string_view(post), http_get}) {
+        expect_http(keel_http_conn_recv_http(conn, http_limit), message);
+    }
+
+    // Force separate read episodes, including inside the CRLF separator and body.
+    std::thread fragments([&] {
+        for (const char& byte : post) {
+            send_http(client, std::string_view(&byte, 1));
+            std::this_thread::sleep_for(250us);
+        }
+    });
+    expect_http(keel_http_conn_recv_http(conn, http_limit), post);
+    fragments.join();
+
+    const std::string large_head = "GET /wide HTTP/1.1\r\nHost: localhost\r\nLong: " +
+                                   std::string(19 * 1024, 'x') + "\r\n\r\n";
+    const std::string body(72 * 1024, 'b');
+    const std::string large_body = "POST /echo HTTP/1.1\r\nHost: localhost\r\ncOnTeNt-LeNgTh:\t" +
+                                   std::to_string(body.size()) + " \r\n\r\n" + body;
+    std::thread spill([&] {
+        send_http(client, std::string(http_get) + large_head + large_body + std::string(http_get));
+        keel_tcp_close(client);
+    });
+    auto* arena = keel_chunk_mgr_create(128 * 1024);
+    require(arena, "create arena for buffered HTTP message");
+    keel_mem_push(arena);
+    const char* wire = keel_http_conn_recv_http(conn, http_limit);
+    require(wire && wire == http_get && keel_chunk_validate({const_cast<char*>(wire), arena->generation}),
+            "buffered HTTP returns arena-owned message strings");
+    keel_mem_pop();
+    keel_chunk_mgr_dispose(arena);
+    expect_http(keel_http_conn_recv_http(conn, http_limit), large_head);
+    expect_http(keel_http_conn_recv_http(conn, http_limit), large_body);
+    expect_http(keel_http_conn_recv_http(conn, http_limit), http_get);
+    const char* eof = keel_http_conn_recv_http(conn, http_limit);
+    require(eof && !*eof, "buffered read reports clean EOF at a frame boundary");
+    spill.join();
+    keel_http_conn_destroy(conn);
+    keel_tcp_close(listener);
+}
+
+void test_buffered_http_rejections() {
+    const auto listener = keel_tcp_listen_loopback(0);
+    require(listener >= 0, "listen for malformed HTTP cases");
+    std::string header_nul = "GET / HTTP/1.1\r\nHost: local*host\r\n\r\n";
+    header_nul[header_nul.find('*')] = '\0';
+    std::string body_nul = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n*";
+    body_nul.back() = '\0';
+    const std::string oversized_head =
+        "GET / HTTP/1.1\r\nHost: localhost\r\nLong: " + std::string(32 * 1024, 'x') + "\r\n\r\n";
+    const std::string_view invalid[]{
+        "GET / HTTP/1.1\nHost: localhost\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: local\nhost\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding : chunked\r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: 1\r\ncOnTeNt-LeNgTh: 1\r\n\r\na",
+        "POST / HTTP/1.1\r\nContent-Length: 1, 1\r\n\r\na",
+        "POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: 18446744073709551616\r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: 131072\r\n\r\n",
+        "POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nabc",
+        "GET / HTTP/1.1\r\nHost: localhost\r\n",
+        header_nul, body_nul, oversized_head,
+    };
+    for (auto message : invalid) {
+        const auto [client, conn] = open_http_pair(listener);
+        send_http(client, message);
+        keel_tcp_close(client);
+        require(!keel_http_conn_recv_http(conn, http_limit),
+                "malformed, incomplete or oversized frames return an error");
+        keel_http_conn_destroy(conn);
+    }
+    const auto [client, conn] = open_http_pair(listener);
+    send_http(client, http_get);
+    require(!keel_http_conn_recv_http(conn, static_cast<int64_t>(http_get.size()) - 1),
+            "message length includes the header");
+    keel_http_conn_destroy(conn);
+    keel_tcp_close(client);
+    keel_tcp_close(listener);
+}
+
+void test_buffered_http_responses() {
+    const auto listener = keel_tcp_listen_loopback(0);
+    require(listener >= 0, "listen for buffered HTTP responses");
+    auto [server, conn] = open_http_pair(listener);
+    const std::string_view no_body[]{
+        "HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n",
+        "HTTP/1.1 100 Continue\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\n\r\n",
+        "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 304 Not Modified\r\nContent-Length: 500\r\n\r\n",
+    };
+    const std::string_view close_head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+    std::string pipeline;
+    for (auto response : no_body) pipeline += response;
+    pipeline += close_head;
+    pipeline += "close-delimited";
+    send_http(server, pipeline);
+    keel_tcp_close(server);
+    for (size_t i = 0; i < std::size(no_body); ++i) {
+        expect_http(keel_http_conn_recv_http_response(conn, http_limit, i == 0), no_body[i]);
+    }
+    expect_http(keel_http_conn_recv_http_response(conn, http_limit, 0), close_head);
+    std::string close_body;
+    for (;;) {
+        const char* chunk = keel_http_conn_recv_chunk(conn, 5);
+        require(chunk, "read close-delimited response chunk");
+        if (!*chunk) break;
+        require(std::strlen(chunk) <= 5, "buffered chunk respects its byte limit");
+        close_body += chunk;
+        std::free(const_cast<char*>(chunk));
+    }
+    require(close_body == "close-delimited", "close-delimited response drains buffered bytes before EOF");
+    keel_http_conn_destroy(conn);
+
+    auto [peer, writer] = open_http_pair(listener);
+    const auto reader = keel_http_conn_create(peer);
+    require(reader, "adopt HTTP response reader");
+    const std::string oversized_type(32 * 1024, 'x');
+    require(keel_http_conn_send_response(writer, 200, "OK", oversized_type.c_str(), "ok", 1) == -2,
+            "oversized response header fails before writing bytes");
+    const std::string_view small =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+    require(keel_http_conn_send_response(writer, 200, "OK", "text/plain", "ok", 1) ==
+                static_cast<int64_t>(small.size()), "assemble and send keep-alive response");
+    expect_http(keel_http_conn_recv_http_response(reader, http_limit, 0), small);
+
+    keel_http_conn_set_request_flags(writer, 3);
+    const auto head = small.substr(0, small.size() - 2);
+    require(keel_http_conn_send_response(writer, 200, "OK", "text/plain", "ok", 1) ==
+                static_cast<int64_t>(head.size()), "HEAD advertises length and sends no body");
+    expect_http(keel_http_conn_recv_http_response(reader, http_limit, 1), head);
+    keel_http_conn_set_request_flags(writer, 1);
+
+    const std::string body(72 * 1024, 'z');
+    const std::string large = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " +
+                              std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    std::thread sender([&] {
+        require(keel_http_conn_send_response(writer, 200, "OK", "text/plain", body.c_str(), 0) ==
+                    static_cast<int64_t>(large.size()), "send large close response with complete body");
+        keel_http_conn_destroy(writer);
+    });
+    expect_http(keel_http_conn_recv_http_response(reader, http_limit, 0), large);
+    const char* eof = keel_http_conn_recv_http_response(reader, http_limit, 0);
+    require(eof && !*eof, "closing writer ends the stream after its response");
+    sender.join();
+    keel_http_conn_destroy(reader);
+    keel_tcp_close(listener);
+}
+
 void test_read_interleaving(bool work_stealing) {
     auto* reactor = keel_reactor_create();
     require(reactor, "reactor creation failed");
@@ -1082,6 +1271,9 @@ int main() {
     test_udp_reactor();
     test_http_keep_alive();
     test_http_incomplete_message();
+    test_buffered_http_requests();
+    test_buffered_http_rejections();
+    test_buffered_http_responses();
     test_reactor_deadlines_and_cancel();
 #if defined(_WIN32)
     test_reactor_socket_close_during_poll();

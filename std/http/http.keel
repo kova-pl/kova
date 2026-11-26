@@ -9,9 +9,12 @@ import std.json
 
 extern "c" fn strspn(s: String, accept: String) -> i64
 extern "c" fn keel_http_slice(s: String, start: i64, end: i64) -> String
-extern "c" fn keel_tcp_recv_http_response(fd: i64, max_bytes: i64, head_request: i32) -> String
 extern "c" fn keel_http_conn_create(fd: i64) -> i64
 extern "c" fn keel_http_conn_fd(handle: i64) -> i64
+extern "c" fn keel_http_conn_recv_http(handle: i64, max_bytes: i64) -> String
+extern "c" fn keel_http_conn_recv_http_response(handle: i64, max_bytes: i64, head_request: i32) -> String
+extern "c" fn keel_http_conn_recv_chunk(handle: i64, max_bytes: i64) -> String
+extern "c" fn keel_http_conn_send_response(handle: i64, status: i64, status_text: String, content_type: String, body: String, keep_alive: i32) -> i64
 extern "c" fn keel_http_conn_request_flags(handle: i64) -> i64
 extern "c" fn keel_http_conn_set_request_flags(handle: i64, flags: i64) -> void
 extern "c" fn keel_http_conn_disconnect(handle: i64) -> void
@@ -463,18 +466,19 @@ pub fn format_http_response(response: HttpResponse) -> Result[String, HttpErr] {
     return format_http_response_with_connection(response, true)
 }
 
-pub fn format_http_response_with_connection(response: HttpResponse, keep_alive: bool) -> Result[String, HttpErr] {
-    return format_response(response, keep_alive, false)
-}
-
-fn format_response(response: HttpResponse, keep_alive: bool, head_only: bool) -> Result[String, HttpErr] {
+fn validate_response(response: HttpResponse, size: i64) -> Result[void, HttpErr] {
     let status = response.status
-    let size = byte_len(response.body)
     if status < 100 || status > 599 || !is_field_value(response.content_type) ||
         (no_content(status) && size != 0) {
         return Err(HttpErr.Malformed)
     }
-    try check_body_length(size, -1)
+    return check_body_length(size, -1)
+}
+
+pub fn format_http_response_with_connection(response: HttpResponse, keep_alive: bool) -> Result[String, HttpErr] {
+    let status = response.status
+    let size = byte_len(response.body)
+    try validate_response(response, size)
     let content_type = if response.content_type == "" { "" } else { "Content-Type: " ++ response.content_type ++ "\r\n" }
     let length = if no_content(status) && status != 205 { "" } else { "Content-Length: " ++ fmt_i64(size) ++ "\r\n" }
     let head = "HTTP/1.1 " ++ fmt_i64(status) ++ " " ++ reason_phrase(status) ++ "\r\n" ++
@@ -482,7 +486,7 @@ fn format_response(response: HttpResponse, keep_alive: bool, head_only: bool) ->
     if byte_len(head) > max_head_bytes() {
         return Err(HttpErr.MessageTooLarge)
     }
-    return Ok(if head_only || size == 0 { head } else { head ++ response.body })
+    return Ok(if size == 0 { head } else { head ++ response.body })
 }
 
 struct PendingMessage {
@@ -516,7 +520,7 @@ fn receive_head(stream: TcpStream) -> Result[PendingMessage, HttpErr] {
     return Err(HttpErr.Incomplete)
 }
 
-fn receive_body(stream: TcpStream, first: String, expected: i64) -> Result[String, HttpErr] {
+fn receive_body(stream: TcpStream, handle: i64, first: String, expected: i64) -> Result[String, HttpErr] {
     let mut size = byte_len(first)
     if expected >= 0 && size >= expected {
         try check_body_length(size, expected)
@@ -526,11 +530,14 @@ fn receive_body(stream: TcpStream, first: String, expected: i64) -> Result[Strin
     defer writer.close()
     writer.write_str(first) catch |_| { return Err(HttpErr.MessageTooLarge) }
     while expected < 0 || size < expected {
-        let chunk = stream.recv_bounded(tcp_chunk_bytes())
-        let count = byte_len(chunk)
-        if count == 0 {
-            break
+        let chunk = if handle == 0 {
+            stream.recv_bounded(tcp_chunk_bytes())
+        } else {
+            unsafe { keel_http_conn_recv_chunk(handle, tcp_chunk_bytes()) }
         }
+        if chunk == "" { break }
+        let count = byte_len(chunk)
+        if count == 0 { return Err(HttpErr.Incomplete) }
         size += count
         if size > max_body_bytes() || (expected >= 0 && size > expected) {
             try check_body_length(size, expected)
@@ -552,7 +559,7 @@ fn send_message(stream: TcpStream, raw: String) -> Result[void, HttpErr] {
 fn receive_request(stream: TcpStream) -> Result[HttpRequest, HttpErr] {
     let pending = try receive_head(stream)
     let mut request = try request_from_head(pending.head)
-    request.body = try receive_body(stream, pending.partial_body, request_length(pending.head.fields))
+    request.body = try receive_body(stream, 0, pending.partial_body, request_length(pending.head.fields))
     return Ok(request)
 }
 
@@ -560,7 +567,7 @@ fn receive_response(stream: TcpStream) -> Result[HttpResponse, HttpErr] {
     let pending = try receive_head(stream)
     let status = try status_from_line(pending.head.line)
     let expected = try response_length(status, pending.head.fields.content_length)
-    let body = try receive_body(stream, pending.partial_body, expected)
+    let body = try receive_body(stream, 0, pending.partial_body, expected)
     return Ok(HttpResponse { status: status, content_type: pending.head.fields.content_type, body: body })
 }
 
@@ -677,7 +684,7 @@ impl HttpKeepAliveConn {
         if self.socket.handle == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
         let stream = self.socket.stream()
         if stream.fd < 0 { return Ok(None) }
-        let raw = stream.recv_http(max_message_bytes())
+        let raw = unsafe { keel_http_conn_recv_http(self.socket.handle, max_message_bytes()) }
         if raw == "" {
             self.socket.disconnect()
             return Ok(None)
@@ -703,10 +710,13 @@ impl HttpKeepAliveConn {
         if stream.fd < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
         let flags = self.socket.request_flags()
         let keep = keep_alive && (flags & 1) != 0
-        let wire = try format_response(resp, keep, (flags & 2) != 0)
-        send_message(stream, wire) catch |error| {
+        try validate_response(resp, byte_len(resp.body))
+        let sent = unsafe { keel_http_conn_send_response(self.socket.handle, resp.status,
+            reason_phrase(resp.status), resp.content_type, resp.body, if keep { 1 } else { 0 }) }
+        if sent == -2 { return Err(HttpErr.MessageTooLarge) }
+        if sent < 0 {
             self.socket.disconnect()
-            return Err(error)
+            return Err(HttpErr.Network(NetErr.IoFailed))
         }
         if !keep { self.socket.disconnect() }
         return Ok(void)
@@ -732,7 +742,7 @@ impl HttpClientConn {
     fn receive(self, stream: TcpStream, method: String) -> Result[HttpResponse, HttpErr] {
         let head_only = method == "HEAD"
         while true {
-            let raw = unsafe { keel_tcp_recv_http_response(stream.fd, max_message_bytes(), if head_only { 1 } else { 0 }) }
+            let raw = unsafe { keel_http_conn_recv_http_response(self.socket.handle, max_message_bytes(), if head_only { 1 } else { 0 }) }
             if byte_len(raw) == 0 { return Err(HttpErr.Incomplete) }
             let head = try split_head(raw)
             let status = try status_from_line(head.line)
@@ -743,7 +753,7 @@ impl HttpClientConn {
                 let mut body = http_slice(raw, head.body_offset, size)
                 if !head_only && expected < 0 {
                     if !head.fields.close_connection { return Err(HttpErr.Incomplete) }
-                    body = try receive_body(stream, body, -1)
+                    body = try receive_body(stream, self.socket.handle, body, -1)
                 }
                 if head.fields.close_connection || status == 101 { self.socket.disconnect() }
                 return Ok(HttpResponse {

@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -620,13 +621,209 @@ const char* keel_http_slice(const char* text, int64_t start, int64_t end) {
 typedef struct {
     int64_t fd;
     int64_t request_flags;
+    size_t rpos;
+    size_t rlen;
+    char rbuf[16384];
+    char wbuf[KEEL_HTTP_HEAD_LIMIT + 1];
 } http_conn_t;
 
 int64_t keel_http_conn_create(int64_t fd) {
     http_conn_t* conn = malloc(sizeof(*conn));
-    if (conn) *conn = (http_conn_t){ .fd = fd, .request_flags = 1 };
-    else keel_tcp_close(fd);
+    if (conn) {
+        conn->fd = fd;
+        conn->request_flags = 1;
+        conn->rpos = conn->rlen = 0;
+    } else {
+        keel_tcp_close(fd);
+    }
     return (int64_t)(intptr_t)conn;
+}
+
+/* An empty buffer is normalized when consuming it. Compact only when the
+ * unconsumed suffix reaches the end of the inline buffer. */
+static int64_t http_conn_fill(http_conn_t* conn) {
+    if (conn->rlen == sizeof(conn->rbuf) && conn->rpos) {
+        conn->rlen -= conn->rpos;
+        memmove(conn->rbuf, conn->rbuf + conn->rpos, conn->rlen);
+        conn->rpos = 0;
+    }
+    int64_t n = keel_tcp_recv_bytes(conn->fd, conn->rbuf + conn->rlen,
+                                    (int64_t)(sizeof(conn->rbuf) - conn->rlen), 0);
+    if (n > 0) conn->rlen += (size_t)n;
+    return n;
+}
+
+static void http_conn_consume(http_conn_t* conn, size_t used) {
+    conn->rpos += used;
+    if (conn->rpos == conn->rlen) conn->rpos = conn->rlen = 0;
+}
+
+/* Keep scanning offsets relative to the start of the frame so compaction
+ * and promotion to a spill buffer don't restart the search. */
+static bool http_conn_scan_head(const char* data, size_t size, size_t* scan,
+                                size_t* line_start, size_t* head_size) {
+    static const char token[] =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^`|~";
+    while (*scan < size) {
+        const char* lf = memchr(data + *scan, '\n', size - *scan);
+        if (!lf) break;
+        size_t at = (size_t)(lf - data);
+        if (at == *line_start || lf[-1] != '\r') return false;
+        size_t line_size = at - *line_start - 1;
+        if (*line_start) {
+            if (!line_size) {
+                *head_size = at + 1;
+                return true;
+            }
+            const char* line = data + *line_start;
+            size_t name = strspn(line, token); /* Stops at or before the CR. */
+            if (!name || line[name] != ':') return false;
+        } else if (line_size >= 9 && memcmp(data, "HTTP/1.1 ", 9) == 0) {
+            if (line_size < 12) return false;
+            for (size_t i = 9; i < 12; ++i) {
+                if (data[i] < '0' || data[i] > '9') return false;
+            }
+        }
+        *line_start = *scan = at + 1;
+    }
+    *scan = size;
+    return true;
+}
+
+static const char* http_conn_recv_frame(http_conn_t* conn, int64_t max_bytes, bool head_request) {
+    if (!conn || conn->fd < 0 || max_bytes <= 0) return NULL;
+    if (max_bytes > KEEL_SOCKET_READ_LIMIT) max_bytes = KEEL_SOCKET_READ_LIMIT;
+    size_t limit = (size_t)max_bytes;
+    size_t head_limit = limit < KEEL_HTTP_HEAD_LIMIT ? limit : KEEL_HTTP_HEAD_LIMIT;
+    size_t head = 0;
+    size_t scan = 0, line_start = 0, used = 0;
+    char* spill = NULL;
+    const char* data;
+    for (;;) {
+        data = spill ? spill : conn->rbuf + conn->rpos;
+        if (!spill) used = conn->rlen - conn->rpos;
+        size_t scan_end = used < head_limit ? used : head_limit;
+        if (!http_conn_scan_head(data, scan_end, &scan, &line_start, &head)) goto fail;
+        if (head) break;
+        if (used >= head_limit) goto fail;
+
+        if (!spill && used == sizeof(conn->rbuf)) {
+            spill = malloc(head_limit);
+            if (!spill) goto fail;
+            memcpy(spill, data, used);
+        }
+        if (spill) {
+            int64_t n = keel_tcp_recv_bytes(conn->fd, spill + used, (int64_t)(head_limit - used), 0);
+            if (n <= 0) goto fail;
+            used += (size_t)n;
+        } else {
+            int64_t n = http_conn_fill(conn);
+            if (n <= 0) return n == 0 && used == 0 ? "" : NULL;
+        }
+    }
+
+    size_t body;
+    if (memchr(data, '\0', head) || !http_body_size(data, head, head_request, &body) ||
+        body > limit - head) goto fail;
+    size_t total = head + body;
+    if (!spill && total <= sizeof(conn->rbuf)) {
+        while (used < total) {
+            if (http_conn_fill(conn) <= 0) goto fail;
+            used = conn->rlen - conn->rpos;
+        }
+        data = conn->rbuf + conn->rpos;
+    }
+
+    /* For large bodies, read the rest straight into the final allocation.
+     * Exact-size reads stop at the next message boundary. */
+    char* out = keel_rt_alloc_cstr(total);
+    if (!out) goto fail;
+    size_t from_buffer = used < total ? used : total;
+    memcpy(out, data, from_buffer);
+    if ((from_buffer < total && !tcp_read_exact(conn->fd, out + from_buffer, total - from_buffer)) ||
+        memchr(out + head, '\0', body)) {
+        if (!keel_mem_has_scoped_arena()) free(out);
+        goto fail;
+    }
+    out[total] = '\0';
+    if (spill) {
+        /* Spill starts after a full inline buffer with no separator. The
+         * suffix after that separator always fits back into the inline buffer. */
+        conn->rpos = 0;
+        conn->rlen = used - from_buffer;
+        memcpy(conn->rbuf, spill + from_buffer, conn->rlen);
+        free(spill);
+    } else {
+        http_conn_consume(conn, from_buffer);
+    }
+    return out;
+
+fail:
+    free(spill);
+    return NULL;
+}
+
+const char* keel_http_conn_recv_http(int64_t handle, int64_t max_bytes) {
+    return http_conn_recv_frame((http_conn_t*)(intptr_t)handle, max_bytes, false);
+}
+
+const char* keel_http_conn_recv_http_response(int64_t handle, int64_t max_bytes, int32_t head_request) {
+    return http_conn_recv_frame((http_conn_t*)(intptr_t)handle, max_bytes, head_request != 0);
+}
+
+const char* keel_http_conn_recv_chunk(int64_t handle, int64_t max_bytes) {
+    http_conn_t* conn = (http_conn_t*)(intptr_t)handle;
+    if (!conn || conn->fd < 0 || max_bytes <= 0) return NULL;
+    if (conn->rpos == conn->rlen) {
+        int64_t n = http_conn_fill(conn);
+        if (n <= 0) return n == 0 ? "" : NULL;
+    }
+    size_t count = conn->rlen - conn->rpos;
+    if ((uint64_t)max_bytes < count) count = (size_t)max_bytes;
+    const char* data = conn->rbuf + conn->rpos;
+    if (memchr(data, '\0', count)) return NULL;
+    char* out = keel_rt_alloc_cstr(count);
+    if (!out) return NULL;
+    memcpy(out, data, count);
+    out[count] = '\0';
+    http_conn_consume(conn, count);
+    return out;
+}
+
+int64_t keel_http_conn_send_response(int64_t handle, int64_t status, const char* status_text,
+                                     const char* content_type, const char* body, int32_t keep_alive) {
+    http_conn_t* conn = (http_conn_t*)(intptr_t)handle;
+    if (!conn || conn->fd < 0 || !status_text || !content_type || !body ||
+        status < 100 || status > 599 || strpbrk(status_text, "\r\n") || strpbrk(content_type, "\r\n")) {
+        return -1;
+    }
+    size_t length = strlen(body);
+    bool no_body = status < 200 || status == 204 || status == 205 || status == 304;
+    if (no_body && length) return -1;
+
+    const char* type_prefix = *content_type ? "Content-Type: " : "";
+    const char* type_end = *content_type ? "\r\n" : "";
+    const char* connection = keep_alive ? "keep-alive" : "close";
+    int head;
+    if (no_body && status != 205) {
+        head = snprintf(conn->wbuf, sizeof(conn->wbuf), "HTTP/1.1 %d %s\r\n%s%s%sConnection: %s\r\n\r\n",
+                        (int)status, status_text, type_prefix, content_type, type_end, connection);
+    } else {
+        head = snprintf(conn->wbuf, sizeof(conn->wbuf),
+                        "HTTP/1.1 %d %s\r\n%s%s%sContent-Length: %zu\r\nConnection: %s\r\n\r\n",
+                        (int)status, status_text, type_prefix, content_type, type_end, length, connection);
+    }
+    if (head < 0) return -1;
+    if ((size_t)head >= sizeof(conn->wbuf)) return -2;
+    if (conn->request_flags & 2) length = 0; /* HEAD advertises the corresponding GET length. */
+    if ((uint64_t)length > (uint64_t)(INT64_MAX - head)) return -1;
+    if (length <= sizeof(conn->wbuf) - (size_t)head) {
+        memcpy(conn->wbuf + head, body, length);
+        return keel_tcp_send_bytes(conn->fd, conn->wbuf, head + (int64_t)length);
+    }
+    if (keel_tcp_send_bytes(conn->fd, conn->wbuf, head) < 0 ||
+        keel_tcp_send_bytes(conn->fd, body, (int64_t)length) < 0) return -1;
+    return head + (int64_t)length;
 }
 
 int64_t keel_http_conn_fd(int64_t handle) {
