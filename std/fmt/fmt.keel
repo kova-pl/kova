@@ -2,7 +2,7 @@
 
 package std.fmt
 
-import std.json
+import std.internal.rt
 
 pub enum FmtErr {
     BufferFull,
@@ -76,6 +76,7 @@ impl FormatWriter for BoundedWriter {
     }
 }
 
+@pure
 fn writer_snapshot(buffer: i64) -> String {
     let s = unsafe { keel_buf_as_str(buffer) }
     // Concatenation copies the borrowed runtime buffer into a Keel string.
@@ -121,23 +122,74 @@ fn digit(v: i64, upper: bool) -> String {
 
 @pure
 fn fmt_unsigned(mut n: u64, radix: u64, upper: bool) -> String {
-    let mut text = digit((n % radix) as i64, upper)
-    n = n / radix
-    while n != 0 {
-        text = digit((n % radix) as i64, upper) ++ text
-        n = n / radix
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    if n == 0 {
+        unsafe { keel_buf_push_byte(buffer, 48) }
+        return writer_snapshot(buffer)
     }
-    return text
+    if radix == 10 && n <= 9223372036854775807 {
+        unsafe { keel_buf_push_i64(buffer, n as i64) }
+        return writer_snapshot(buffer)
+    }
+
+    // Emit least-significant digits into a scratch buffer, then copy them
+    // back in reverse. This never computes a place value, so full-width
+    // u64 inputs cannot overflow.
+    let scratch = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(scratch) } }
+    while n != 0 {
+        unsafe { keel_buf_push_byte(scratch, digit_byte((n % radix) as i64, upper)) }
+        n /= radix
+    }
+    let digits = unsafe { keel_buf_as_str(scratch) }
+    let mut index = unsafe { keel_str_byte_len(digits) }
+    while index > 0 {
+        index -= 1
+        unsafe { keel_buf_push_byte(buffer, keel_str_byte_at(digits, index)) }
+    }
+    return writer_snapshot(buffer)
+}
+
+@pure @no_alloc
+fn digit_byte(value: i64, upper: bool) -> i64 {
+    if value < 10 {
+        return 48 + value
+    }
+    return if upper { 55 + value } else { 87 + value }
+}
+
+@pure
+fn push_u64_decimal(buffer: i64, n: u64) -> void {
+    if n <= 9223372036854775807 {
+        unsafe { keel_buf_push_i64(buffer, n as i64) }
+        return
+    }
+    push_u64_decimal(buffer, n / 10)
+    unsafe { keel_buf_push_byte(buffer, 48 + (n % 10) as i64) }
 }
 
 @pure
 pub fn fmt_i64(v: i64) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
     if v < 0 {
         // Compute the magnitude without negating i64's minimum value.
         let magnitude = (-(v + 1)) as u64
-        return "-" ++ fmt_unsigned(magnitude + 1, 10, false)
+        unsafe { keel_buf_push_byte(buffer, 45) }
+        push_u64_decimal(buffer, magnitude + 1)
+        return writer_snapshot(buffer)
     }
-    return fmt_unsigned(v as u64, 10, false)
+    push_u64_decimal(buffer, v as u64)
+    return writer_snapshot(buffer)
+}
+
+@pure
+pub fn fmt_u64(v: u64) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    push_u64_decimal(buffer, v)
+    return writer_snapshot(buffer)
 }
 
 // Hex formats the full two's-complement bit pattern for negative integers.
