@@ -5,6 +5,8 @@ import state
 import loader
 import bmeta
 import comptime_vm
+import annotations
+import annotation_effects
 
 fn snapshot_record(st: CompilerState, file: String) -> i64 {
     return ivec_get(st.snapshot_file_records, find_loaded_path(st.snapshot_files, file))
@@ -15,6 +17,82 @@ fn snapshot_location(st: CompilerState, file: String, line: i64, col: i64, lengt
     let offset: i64 = ivec_get(ivec_get(record, 2), line - 1) + col - 1
     return ",\"file\":" ++ bmeta_quote(file) ++ ",\"offset\":" ++ i64_text(offset) ++
         ",\"length\":" ++ i64_text(length) ++ ",\"line\":" ++ i64_text(line) ++ ",\"col\":" ++ i64_text(col)
+}
+
+fn snapshot_end(st: CompilerState, pos: i64, file: String, line: i64, col: i64, length: i64) -> String {
+    let mut i: i64 = pos
+    let limit: i64 = pos + 512
+    while i < ivec_len(st.tok_kinds) && i < limit && ivec_get(st.tok_kinds, i) != 123 &&
+        ivec_get(st.tok_kinds, i) != 59 && ivec_get(st.tok_kinds, i) != 0 {
+        i += 1
+    }
+    if i < ivec_len(st.tok_kinds) && ivec_get(st.tok_kinds, i) == 123 {
+        let mut depth: i64 = 0
+        while i < ivec_len(st.tok_kinds) {
+            let kind: i64 = ivec_get(st.tok_kinds, i)
+            if kind == 123 { depth += 1 }
+            if kind == 125 {
+                depth -= 1
+                if depth == 0 {
+                    return ",\"end_line\":" ++ i64_text(token_line(st, i)) ++
+                        ",\"end_col\":" ++ i64_text(ivec_get(st.tok_cols, i) + 1)
+                }
+            }
+            if kind == 0 { break }
+            i += 1
+        }
+    }
+    return ",\"end_line\":" ++ i64_text(line) ++ ",\"end_col\":" ++ i64_text(col + length)
+}
+
+fn snapshot_effects(flags: i64) -> String {
+    let output: i64 = svec_new()
+    if has_decl_flag(flags, 32) { let _value: i64 = svec_push(output, "\"pure\"") }
+    if has_decl_flag(flags, 64) { let _value: i64 = svec_push(output, "\"no_alloc\"") }
+    if has_decl_flag(flags, 128) { let _value: i64 = svec_push(output, "\"no_suspend\"") }
+    return "[" ++ bmeta_join(output, ",") ++ "]"
+}
+
+fn snapshot_deprecated_text(st: CompilerState, annotation: i64) -> String {
+    if annotation == 0 { return "" }
+    let note: i64 = annotation_arg(st, annotation, "note")
+    if note >= 0 { return token_text(st, note) }
+    let since: i64 = annotation_arg(st, annotation, "since")
+    if since >= 0 { return "since " ++ token_text(st, since) }
+    return "deprecated"
+}
+
+fn snapshot_deprecated(st: CompilerState, subject: i64) -> String {
+    return snapshot_deprecated_text(st, annotation_named(st, subject, "deprecated"))
+}
+
+fn snapshot_deprecated_function(st: CompilerState, name_pos: i64) -> String {
+    return snapshot_deprecated_text(st, annotation_named(st, function_subject(st, name_pos), "deprecated"))
+}
+
+fn snapshot_module_doc(record: i64) -> String {
+    let source: String = svec_get(ivec_get(record, 0), 0)
+    let lines: i64 = ivec_get(record, 2)
+    let comments: i64 = svec_new()
+    let mut i: i64 = 0
+    while i < ivec_len(lines) {
+        let mut start: i64 = ivec_get(lines, i)
+        let mut end: i64 = start
+        if i + 1 < ivec_len(lines) { end = ivec_get(lines, i + 1) }
+        if end > str_len(source) { end = str_len(source) }
+        while end > start && is_newline(str_at(source, end - 1)) { end -= 1 }
+        while start < end && (str_at(source, start) == 32 || str_at(source, start) == 9) { start += 1 }
+        if start == end {
+            i += 1
+            continue
+        }
+        if !str_starts_with(str_slice(source, start, end), "//!") { break }
+        start += 3
+        if start < end && str_at(source, start) == 32 { start += 1 }
+        let _comment: i64 = svec_push(comments, str_slice(source, start, end))
+        i += 1
+    }
+    return bmeta_join(comments, "\n")
 }
 
 fn snapshot_diagnostics(st: CompilerState, legacy: bool) -> String {
@@ -32,6 +110,9 @@ fn snapshot_diagnostics(st: CompilerState, legacy: bool) -> String {
         let mut location: String = snapshot_location(st, file, line, col, length)
         if legacy {
             location = location ++ ",\"end_line\":" ++ i64_text(line) ++ ",\"end_col\":" ++ i64_text(col + length)
+        } else {
+            location = ",\"hint\":\"\"" ++ location ++
+                ",\"end_line\":" ++ i64_text(line) ++ ",\"end_col\":" ++ i64_text(col + length)
         }
         let _diag: i64 = svec_push(output, "{\"code\":" ++ bmeta_quote(code) ++ ",\"severity\":" ++ bmeta_quote(severity) ++ ",\"message\":" ++
             bmeta_quote(message) ++ location ++ "}")
@@ -47,14 +128,31 @@ fn snapshot_files_json(st: CompilerState) -> String {
         let record: i64 = ivec_get(st.snapshot_file_records, i)
         let imports: i64 = ivec_get(record, 1)
         let names: i64 = svec_new()
+        let declarations: i64 = svec_new()
         let mut j: i64 = 0
         while j < svec_len(imports) {
             let _import: i64 = svec_push(names, bmeta_quote(svec_get(imports, j)))
+            let positions: i64 = ivec_get(record, 3)
+            let resolved: String = svec_get(ivec_get(record, 4), j)
+            let alias: String = svec_get(ivec_get(record, 5), j)
+            let start: i64 = ivec_get(positions, j * 2)
+            let end: i64 = ivec_get(positions, j * 2 + 1)
+            let offset: i64 = token_offset(st, start)
+            let length: i64 = token_offset(st, end) - offset
+            let location: String = ",\"file\":" ++ bmeta_quote(svec_get(st.snapshot_files, i)) ++
+                ",\"line\":" ++ i64_text(token_line(st, start)) ++
+                ",\"col\":" ++ i64_text(ivec_get(st.tok_cols, start)) ++
+                ",\"offset\":" ++ i64_text(offset) ++ ",\"length\":" ++ i64_text(length)
+            let _declaration: i64 = svec_push(declarations, "{\"path\":" ++ bmeta_quote(svec_get(imports, j)) ++
+                ",\"alias\":" ++ bmeta_quote(alias) ++ location ++
+                ",\"resolved_path\":" ++ bmeta_quote(resolved) ++ "}")
             j += 1
         }
         let _file: i64 = svec_push(output, "{\"path\":" ++ bmeta_quote(svec_get(st.snapshot_files, i)) ++
             ",\"package\":" ++ bmeta_quote(svec_get(ivec_get(record, 0), 1)) ++
-            ",\"imports\":[" ++ bmeta_join(names, ",") ++ "]}")
+            ",\"module_doc\":" ++ bmeta_quote(snapshot_module_doc(record)) ++
+            ",\"imports\":[" ++ bmeta_join(names, ",") ++ "]" ++
+            ",\"import_decls\":[" ++ bmeta_join(declarations, ",") ++ "]}")
         i += 1
     }
     return "[" ++ bmeta_join(output, ",") ++ "]"
@@ -92,7 +190,8 @@ fn snapshot_doc(record: i64, line: i64) -> String {
 }
 
 fn snapshot_symbol(st: CompilerState, output: i64, pos: i64, kind: String, name: String, owner: String,
-                   signature: String, ty: String, is_pub: bool, has_doc: bool) {
+                   signature: String, ty: String, is_pub: bool, has_doc: bool,
+                   effects: String, deprecated: String) {
     if pos < 0 { return }
     let file: String = svec_get(st.tok_files, pos)
     let record: i64 = snapshot_record(st, file)
@@ -103,9 +202,12 @@ fn snapshot_symbol(st: CompilerState, output: i64, pos: i64, kind: String, name:
     if has_doc { doc = snapshot_doc(record, line) }
     let qualified: String = qualified_name(package_name(st, pos), qualified_name(owner, name))
     let _symbol: i64 = svec_push(output, "{\"kind\":" ++ bmeta_quote(kind) ++ ",\"name\":" ++ bmeta_quote(name) ++
-        ",\"qualified_name\":" ++ bmeta_quote(qualified) ++ ",\"signature\":" ++ bmeta_quote(signature) ++
+        ",\"qualified_name\":" ++ bmeta_quote(qualified) ++ ",\"owner\":" ++ bmeta_quote(owner) ++
+        ",\"signature\":" ++ bmeta_quote(signature) ++
         ",\"type\":" ++ bmeta_quote(ty) ++ ",\"doc\":" ++ bmeta_quote(doc) ++ ",\"is_pub\":" ++ bmeta_bool(is_pub) ++
-        snapshot_location(st, file, line, col, str_len(token_text(st, pos))) ++ "}")
+        ",\"effects\":" ++ effects ++ ",\"deprecated\":" ++ bmeta_quote(deprecated) ++
+        snapshot_location(st, file, line, col, str_len(token_text(st, pos))) ++
+        snapshot_end(st, pos, file, line, col, str_len(token_text(st, pos))) ++ "}")
 }
 
 fn snapshot_type(st: CompilerState, ty: i64, start: i64, end: i64) -> String {
@@ -148,7 +250,7 @@ fn snapshot_fn(st: CompilerState, output: i64, pos: i64, owner: String, sig: i64
         let _type: i64 = svec_push(types, ty)
         let _decl: i64 = svec_push(declarations, declaration)
         snapshot_symbol(st, output, param, "param", param_name, qualified_name(owner, name), declaration, ty, false,
-            token_line(st, param) != token_line(st, pos))
+            token_line(st, param) != token_line(st, pos), "[]", "")
         i += 1
     }
     let result: String = snapshot_type(st, ivec_get(sig, 6), ivec_get(sig, 5), ivec_get(sig, 9))
@@ -157,7 +259,8 @@ fn snapshot_fn(st: CompilerState, output: i64, pos: i64, owner: String, sig: i64
     let display_name: String = bmeta_type_tokens(st, pos, end_name)
     let signature: String = "fn " ++ display_name ++ "(" ++ bmeta_join(declarations, ", ") ++ ") -> " ++ result
     snapshot_symbol(st, output, pos, "fn", name, owner, signature,
-        "fn(" ++ bmeta_join(types, ", ") ++ ") -> " ++ result, has_decl_flag(flags, 16), true)
+        "fn(" ++ bmeta_join(types, ", ") ++ ") -> " ++ result, has_decl_flag(flags, 16), true,
+        snapshot_effects(flags), snapshot_deprecated_function(st, pos))
 }
 
 fn snapshot_fields(st: CompilerState, output: i64, owner: String, entry: i64) {
@@ -172,7 +275,8 @@ fn snapshot_fields(st: CompilerState, output: i64, owner: String, entry: i64) {
         let name: String = token_text(st, pos)
         let ty: String = snapshot_type(st, ivec_get(types, i), ivec_get(spans, i * 2), ivec_get(spans, i * 2 + 1))
         snapshot_symbol(st, output, pos, "field", name, owner, name ++ ": " ++ ty, ty,
-            has_decl_flag(ivec_get(flags, i), 16), token_line(st, pos) != line)
+            has_decl_flag(ivec_get(flags, i), 16), token_line(st, pos) != line, "[]",
+            snapshot_deprecated(st, pos))
         i += 1
     }
 }
@@ -194,7 +298,7 @@ fn snapshot_enum_fields(st: CompilerState, output: i64, owner: String, entry: i6
                 let pos: i64 = ivec_get(ivec_get(variant, 4), j)
                 let ty: String = snapshot_type(st, ivec_get(types, j), ivec_get(spans, j * 2), ivec_get(spans, j * 2 + 1))
                 snapshot_symbol(st, output, pos, "field", name, qualifier, name ++ ": " ++ ty, ty, public,
-                    token_line(st, pos) != token_line(st, parent))
+                    token_line(st, pos) != token_line(st, parent), "[]", snapshot_deprecated(st, pos))
             }
             j += 1
         }
@@ -211,7 +315,8 @@ fn snapshot_nominal(st: CompilerState, output: i64, entry: i64) {
     if category == 3 { kind = "enum" }
     if category == 7 { kind = "trait" }
     let public: bool = has_decl_flag(ivec_get(entry, 7), 16)
-    snapshot_symbol(st, output, pos, kind, name, "", kind ++ " " ++ name, name, public, true)
+    snapshot_symbol(st, output, pos, kind, name, "", kind ++ " " ++ name, name, public, true, "[]",
+        snapshot_deprecated(st, pos))
     if category < 3 {
         snapshot_fields(st, output, name, entry)
     } else if category == 3 {
@@ -235,7 +340,7 @@ fn snapshot_nominal(st: CompilerState, output: i64, entry: i64) {
             let mut signature: String = "type " ++ member
             if !str_eq(ty, "") { signature = signature ++ ": " ++ ty }
             snapshot_symbol(st, output, binding, "type", member, name, signature, ty, public,
-                token_line(st, binding) != token_line(st, pos))
+                token_line(st, binding) != token_line(st, pos), "[]", snapshot_deprecated(st, binding))
             i += 1
         }
     }
@@ -298,7 +403,7 @@ fn snapshot_symbols(st: CompilerState) -> String {
         let name: String = token_text(st, pos)
         let ty: String = snapshot_type(st, ivec_get(alias, 5), ivec_get(alias, 2), ivec_get(alias, 6))
         snapshot_symbol(st, output, pos, "type", name, "", "type " ++ name ++ " = " ++ ty, ty,
-            has_decl_flag(ivec_get(alias, 3), 16), true)
+            has_decl_flag(ivec_get(alias, 3), 16), true, "[]", snapshot_deprecated(st, pos))
         i += 1
     }
     i = 0
@@ -310,7 +415,7 @@ fn snapshot_symbols(st: CompilerState) -> String {
         if ty < 0 && ivec_get(entry, 4) == 2 { ty = comptime_load(ivec_get(entry, 5)).ty }
         let type_text: String = snapshot_type(st, ty, -1, -1)
         snapshot_symbol(st, output, pos, "const", name, "", "const " ++ name ++ ": " ++ type_text, type_text,
-            has_decl_flag(ivec_get(entry, 6), 16), true)
+            has_decl_flag(ivec_get(entry, 6), 16), true, "[]", snapshot_deprecated(st, pos))
         i += 1
     }
     i = 0
@@ -320,7 +425,7 @@ fn snapshot_symbols(st: CompilerState) -> String {
         let name: String = token_text(st, pos)
         let ty: String = bmeta_type(st, ivec_get(entry, 2))
         snapshot_symbol(st, output, pos, "const", name, "", "const " ++ name ++ ": " ++ ty, ty,
-            has_decl_flag(ivec_get(entry, 1), 16), true)
+            has_decl_flag(ivec_get(entry, 1), 16), true, "[]", snapshot_deprecated(st, pos))
         i += 1
     }
     i = 0
@@ -328,16 +433,75 @@ fn snapshot_symbols(st: CompilerState) -> String {
         let pos: i64 = ivec_get(st.snapshot_impls, i)
         let name: String = snapshot_impl_head(st, pos, ivec_get(st.snapshot_impls, i + 1))
         snapshot_symbol(st, output, pos, "impl", name, "", "impl " ++ name, name,
-            has_decl_flag(ivec_get(st.snapshot_impls, i + 2), 16), true)
+            has_decl_flag(ivec_get(st.snapshot_impls, i + 2), 16), true, "[]", "")
         i += 3
     }
     snapshot_fns(st, output)
+    snapshot_locals(st, output)
+    return "[" ++ bmeta_join(output, ",") ++ "]"
+}
+
+fn snapshot_locals(st: CompilerState, output: i64) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.snapshot_locals) {
+        let pos: i64 = ivec_get(st.snapshot_locals, i)
+        let ty: i64 = ivec_get(st.snapshot_locals, i + 1)
+        let name: String = svec_get(st.snapshot_local_strings, i / 4 * 2)
+        let owner: String = svec_get(st.snapshot_local_strings, i / 4 * 2 + 1)
+        let file: String = svec_get(st.tok_files, pos)
+        let line: i64 = token_line(st, pos)
+        let col: i64 = ivec_get(st.tok_cols, pos)
+        let length: i64 = str_len(token_text(st, pos))
+        let mut type_text: String = ""
+        if ty >= 0 { type_text = bmeta_type(st, ty) }
+        let _local: i64 = svec_push(output, "{\"kind\":\"local\",\"name\":" ++ bmeta_quote(name) ++
+            ",\"qualified_name\":" ++ bmeta_quote(qualified_name(package_name(st, pos), qualified_name(owner, name))) ++
+            ",\"owner\":" ++ bmeta_quote(owner) ++ ",\"signature\":\"\",\"type\":" ++ bmeta_quote(type_text) ++
+            ",\"doc\":\"\",\"is_pub\":false,\"effects\":[],\"deprecated\":\"\"" ++
+            snapshot_location(st, file, line, col, length) ++
+            ",\"end_line\":" ++ i64_text(line) ++ ",\"end_col\":" ++ i64_text(col + length) ++ "}")
+        i += 4
+    }
+}
+
+fn snapshot_references_json(st: CompilerState) -> String {
+    let output: i64 = svec_new()
+    let mut i: i64 = 0
+    while i < ivec_len(st.snapshot_references) {
+        let strings: i64 = i / 8 * 5
+        let name: String = svec_get(st.snapshot_reference_strings, strings)
+        let file: String = svec_get(st.snapshot_reference_strings, strings + 1)
+        let target_file: String = svec_get(st.snapshot_reference_strings, strings + 2)
+        let target_name: String = svec_get(st.snapshot_reference_strings, strings + 3)
+        let target_kind: String = svec_get(st.snapshot_reference_strings, strings + 4)
+        let ty: i64 = ivec_get(st.snapshot_references, i + 7)
+        let mut type_text: String = ""
+        if ty >= 0 { type_text = bmeta_type(st, ty) }
+        let _reference: i64 = svec_push(output, "{\"name\":" ++ bmeta_quote(name) ++
+            ",\"file\":" ++ bmeta_quote(file) ++
+            ",\"offset\":" ++ i64_text(ivec_get(st.snapshot_references, i)) ++
+            ",\"length\":" ++ i64_text(ivec_get(st.snapshot_references, i + 1)) ++
+            ",\"line\":" ++ i64_text(ivec_get(st.snapshot_references, i + 2)) ++
+            ",\"col\":" ++ i64_text(ivec_get(st.snapshot_references, i + 3)) ++
+            ",\"target_file\":" ++ bmeta_quote(target_file) ++
+            ",\"target_offset\":" ++ i64_text(ivec_get(st.snapshot_references, i + 4)) ++
+            ",\"target_line\":" ++ i64_text(ivec_get(st.snapshot_references, i + 5)) ++
+            ",\"target_col\":" ++ i64_text(ivec_get(st.snapshot_references, i + 6)) ++
+            ",\"target_name\":" ++ bmeta_quote(target_name) ++
+            ",\"target_kind\":" ++ bmeta_quote(target_kind) ++
+            ",\"type\":" ++ bmeta_quote(type_text) ++ "}")
+        i += 8
+    }
     return "[" ++ bmeta_join(output, ",") ++ "]"
 }
 
 fn semantic_snapshot(st: CompilerState) -> String {
-    return "{\"schema_version\":1,\"files\":" ++ snapshot_files_json(st) ++
-        ",\"symbols\":" ++ snapshot_symbols(st) ++ ",\"diagnostics\":" ++ snapshot_diagnostics(st, false) ++ "}"
+    return "{\"schema_version\":" ++ i64_text(read_state_cell(st.snapshot_schema)) ++
+        ",\"files\":" ++ snapshot_files_json(st) ++
+        ",\"symbols\":" ++ snapshot_symbols(st) ++
+        ",\"references\":" ++ snapshot_references_json(st) ++
+        ",\"diagnostics\":" ++ snapshot_diagnostics(st, false) ++
+        ",\"lints\":[]}"
 }
 
 fn diagnostic_json(st: CompilerState, path: String) -> String {

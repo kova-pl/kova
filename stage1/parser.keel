@@ -20,6 +20,111 @@ import generators
 import const_generics
 import dyn_traits
 
+// ── Semantic snapshot capture ────────────────────────────────────────────────
+
+fn snapshot_owner(st: CompilerState) -> String {
+    let id: i64 = read_state_cell(st.current_fn_id)
+    if id >= 0 && id < svec_len(st.fn_names) {
+        return svec_get(st.fn_names, id)
+    }
+    return ""
+}
+
+fn reference_recorded(st: CompilerState, offset: i64, name: String) -> bool {
+    let mut i: i64 = 0
+    while i < ivec_len(st.snapshot_references) {
+        if ivec_get(st.snapshot_references, i) == offset &&
+            str_eq(svec_get(st.snapshot_reference_strings, i / 8 * 5), name) {
+            return true
+        }
+        i += 8
+    }
+    return false
+}
+
+fn record_reference(st: CompilerState, use_pos: i64, name: String, target_pos: i64,
+                    target_name: String, target_kind: String, ty: i64) {
+    if read_state_cell(st.structured_output) == 0 || use_pos < 0 { return }
+    let offset: i64 = token_offset(st, use_pos)
+    if reference_recorded(st, offset, name) { return }
+    let file: String = svec_get(st.tok_files, use_pos)
+    let mut target_file: String = ""
+    let mut target_offset: i64 = 0
+    let mut target_line: i64 = 0
+    let mut target_col: i64 = 0
+    if target_pos >= 0 {
+        target_file = svec_get(st.tok_files, target_pos)
+        target_offset = token_offset(st, target_pos)
+        target_line = token_line(st, target_pos)
+        target_col = ivec_get(st.tok_cols, target_pos)
+    }
+    let _offset: i64 = ivec_push(st.snapshot_references, offset)
+    let _length: i64 = ivec_push(st.snapshot_references, str_len(token_text(st, use_pos)))
+    let _line: i64 = ivec_push(st.snapshot_references, token_line(st, use_pos))
+    let _col: i64 = ivec_push(st.snapshot_references, ivec_get(st.tok_cols, use_pos))
+    let _target_offset: i64 = ivec_push(st.snapshot_references, target_offset)
+    let _target_line: i64 = ivec_push(st.snapshot_references, target_line)
+    let _target_col: i64 = ivec_push(st.snapshot_references, target_col)
+    let _type: i64 = ivec_push(st.snapshot_references, ty)
+    let _name: i64 = svec_push(st.snapshot_reference_strings, name)
+    let _file: i64 = svec_push(st.snapshot_reference_strings, file)
+    let _target_file: i64 = svec_push(st.snapshot_reference_strings, target_file)
+    let _target_name: i64 = svec_push(st.snapshot_reference_strings, target_name)
+    let _target_kind: i64 = svec_push(st.snapshot_reference_strings, target_kind)
+}
+
+fn record_local(st: CompilerState, pos: i64, ty: i64, is_mut: i64, owner: String) {
+    if read_state_cell(st.structured_output) == 0 || pos < 0 { return }
+    let mut i: i64 = 0
+    while i < ivec_len(st.snapshot_locals) {
+        if ivec_get(st.snapshot_locals, i) == pos { return }
+        i += 4
+    }
+    let _pos: i64 = ivec_push(st.snapshot_locals, pos)
+    let _ty: i64 = ivec_push(st.snapshot_locals, ty)
+    let _mut: i64 = ivec_push(st.snapshot_locals, is_mut)
+    let _depth: i64 = ivec_push(st.snapshot_locals, read_state_cell(st.scope_depth))
+    let _name: i64 = svec_push(st.snapshot_local_strings, token_text(st, pos))
+    let _owner: i64 = svec_push(st.snapshot_local_strings, owner)
+}
+
+fn record_type_reference_span(st: CompilerState, start: i64, end: i64) {
+    if read_state_cell(st.structured_output) == 0 { return }
+    let mut i: i64 = start
+    while i < end {
+        if ivec_get(st.tok_kinds, i) == 1 {
+            let name: String = token_text(st, i)
+            let ty: i64 = lookup_aggregate(st, name)
+            if ty >= 0 {
+                let kind: i64 = aggregate_kind(st, ty)
+                let mut target_kind: String = "struct"
+                if kind == 3 { target_kind = "enum" }
+                if kind == 7 { target_kind = "trait" }
+                record_reference(st, i, name, ivec_get(aggregate_entry(st, ty), 0), name, target_kind, ty)
+            } else {
+                let alias: i64 = lookup_type_alias(st, name)
+                if alias != 0 {
+                    record_reference(st, i, name, ivec_get(alias, 0), name, "type",
+                        ivec_get(alias, 5))
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+fn record_deprecated_site(st: CompilerState, pos: i64, name: String, id: i64) {
+    if read_state_cell(st.structured_output) == 0 || id < 0 { return }
+    if function_annotation(st, id, "deprecated") == 0 { return }
+    let _pos: i64 = ivec_push(st.deprecated_sites, pos)
+    let _name: i64 = svec_push(st.deprecated_names, name)
+}
+
+fn record_must_use_site(st: CompilerState, pos: i64) {
+    if read_state_cell(st.structured_output) == 0 { return }
+    let _pos: i64 = ivec_push(st.must_use_sites, pos)
+}
+
 // ── Expression Parser (Pratt / Precedence Climbing -> KIR S-expr) ─────────────
 
 fn parse_primary(st: CompilerState) -> String {
@@ -173,6 +278,11 @@ fn parse_primary(st: CompilerState) -> String {
             }
         }
         let kind: i64 = aggregate_kind(st, ty)
+        if var_id < 0 && ty >= 0 && kind >= 1 && kind <= 3 {
+            let mut target_kind: String = "struct"
+            if kind == 3 { target_kind = "enum" }
+            record_reference(st, pos, name, ivec_get(aggregate_entry(st, ty), 0), name, target_kind, ty)
+        }
         if var_id < 0 && kind >= 1 && kind <= 3 && peek_kind(st) == 46 {
             if alias == 0 && type_args == 0 {
                 check_named_type_access(st, pos, ty)
@@ -197,6 +307,7 @@ fn parse_primary(st: CompilerState) -> String {
             let constant: i64 = comptime_constant_named(st, name)
             if constant != 0 {
                 check_decl_access(st, pos, ivec_get(constant, 0), ivec_get(constant, 6), "constant", "read")
+                record_reference(st, pos, name, ivec_get(constant, 0), name, "const", ivec_get(constant, 3))
                 return comptime_kir(st, pos, comptime_load(ivec_get(constant, 5)), -1)
             }
             let key: i64 = parse_global_context_key(st, pos, name)
@@ -206,13 +317,18 @@ fn parse_primary(st: CompilerState) -> String {
                 return "(int " ++ i64_text(context_key_id(st, key_ty)) ++ ")"
             }
             let function: i64 = lookup_fn(st, name)
-            if function >= 0 { return function_reference(st, pos, name, function) }
+            if function >= 0 {
+                record_reference(st, pos, name, ivec_get(st.fn_positions, function), name, "fn",
+                    function_value_type(st, function))
+                return function_reference(st, pos, name, function)
+            }
             report_error_at(st, pos, "E0201", "undefined variable `" ++ name ++ "`")
             set_last_ty(st, -1)
             return "(int 0)"
         }
         record_closure_capture(st, var_id)
         flow_binding_event(st, var_id, 1, pos)
+        record_reference(st, pos, name, ivec_get(st.var_positions, var_id), name, "local", var_type(st, var_id))
         set_last_ty(st, var_type(st, var_id))
         return "(var " ++ var_kir_name(st, var_id) ++ ")"
     }
@@ -479,6 +595,9 @@ fn parse_enum_literal(st: CompilerState, ty: i64) -> String {
     }
     let target: String = name ++ "." ++ variant
     let variant_info: i64 = ivec_get(ivec_get(aggregate_entry(st, ty), 12), tag)
+    if tag >= 0 {
+        record_reference(st, pos, variant, ivec_get(variant_info, 0), variant, "variant", ty)
+    }
     let names: i64 = ivec_get(variant_info, 3)
     let named: bool = !str_eq(svec_get(names, 0), "")
     let mut arguments: String = ""
@@ -582,6 +701,8 @@ fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
         let mut field_ty: i64 = -1
         if index >= 0 {
             field_ty = ivec_get(member_types(st, ty), index)
+            let info: i64 = ivec_get(ivec_get(aggregate_entry(st, ty), 12), index)
+            record_reference(st, field_pos, field, ivec_get(info, 0), field, "field", field_ty)
         }
         let previous: i64 = begin_capture(st)
         let value: String = parse_expected(st, field_ty)
@@ -659,6 +780,9 @@ fn parse_field(st: CompilerState, base: String) -> String {
         return base
     }
     check_named_type_access(st, pos, ty)
+    let field_info: i64 = ivec_get(ivec_get(aggregate_entry(st, ty), 12), index)
+    record_reference(st, pos, field, ivec_get(field_info, 0), field, "field",
+        ivec_get(member_types(st, ty), index))
     let owner: i64 = token_package(st, ivec_get(aggregate_entry(st, ty), 0))
     if !same_package(st, token_package(st, pos), owner) && !has_decl_flag(ivec_get(ivec_get(aggregate_entry(st, ty), 8), index), 16) {
         report_error_at(st, pos, "E0212", "cannot access private field `" ++ field ++ "` on `" ++ aggregate_name(st, ty) ++ "` from package `" ++ svec_get(st.module_packages, owner) ++ "`")
@@ -913,6 +1037,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
     if binding >= 0 && type_args == 0 {
         record_closure_capture(st, binding)
         flow_binding_event(st, binding, 1, pos)
+        record_reference(st, pos, name, ivec_get(st.var_positions, binding), name, "local", var_type(st, binding))
         return parse_indirect_call(st, pos, var_type(st, binding), "(var " ++ var_kir_name(st, binding) ++ ")")
     }
     if str_eq(name, "__keel_invariant_check") { return parse_invariant_check(st, pos) }
@@ -948,11 +1073,14 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
     if id < 0 {
         report_error_at(st, pos, "E0201", "undefined function `" ++ name ++ "`")
     } else {
+        record_reference(st, pos, name, ivec_get(st.fn_positions, id), name, "fn",
+            function_value_type(st, id))
         let flags: i64 = ivec_get(st.fn_flags, id)
         validate_extern_call(st, pos, flags, name)
         check_decl_access(st, pos, ivec_get(st.fn_positions, id), flags, "function", "call")
         check_call_effects(st, pos, name, effect_mask(flags))
         warn_deprecated_call(st, pos, id, name)
+        record_deprecated_site(st, pos, name, id)
         params = fn_param_types(st, id)
         ret_ty = fn_ret(st, id)
     }
@@ -1563,6 +1691,8 @@ fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, inst
         }
         check_call_effects(st, pos, name, effect_mask(flags))
         warn_deprecated_call(st, pos, id, name)
+        record_reference(st, pos, name, ivec_get(st.fn_positions, id), name, "fn", function_value_type(st, id))
+        record_deprecated_site(st, pos, name, id)
         params = fn_param_types(st, id)
         ret_ty = fn_ret(st, id)
     }
@@ -1612,6 +1742,7 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
         return "(void)"
     }
     let signature: i64 = ivec_get(member_types(st, trait_ty), index)
+    record_reference(st, pos, name, ivec_get(signature, 14), name, "fn", ivec_get(signature, 6))
     let guarantees: i64 = effect_mask(trait_method_flags(st, trait_ty, index))
     let caller: i64 = effect_mask(read_state_cell(st.current_fn_flags))
     if !effect_superset(guarantees, caller) || (read_state_cell(st.guard_depth) > 0 && !has_decl_flag(guarantees, 1)) {
@@ -2652,6 +2783,7 @@ fn parse_let(st: CompilerState) {
     if annotated {
         let type_pos: i64 = cur_pos(st)
         ty = parse_type(st)
+        record_type_reference_span(st, type_pos, cur_pos(st))
         type_parameter = bare_type_parameter(st, type_pos, cur_pos(st))
     }
     if !expect_kind(st, 61, "`=` in a variable declaration") {
@@ -2691,6 +2823,7 @@ fn parse_let(st: CompilerState) {
         emit_stmt(st, "EXPR", "expr", " " ++ init)
         return
     }
+    record_local(st, name_pos, ty, is_mut, snapshot_owner(st))
     flow_value_use(st, init_pos, init, get_last_ty(st), 8)
     let name: String = flow_reg_var(st, name_pos, ty, is_mut)
     let manager_depth: i64 = placement_depth(st, ty, init)
@@ -3098,6 +3231,10 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
 
 fn check_discard(st: CompilerState, pos: i64, value: String, ty: i64) {
     check_must_use(st, pos, value, ty)
+    let callee: i64 = lookup_fn(st, kir_direct_target(value))
+    if aggregate_kind(st, ty) == 5 || (callee >= 0 && function_annotation(st, callee, "must_use") != 0) {
+        record_must_use_site(st, pos)
+    }
     if aggregate_kind(st, ty) == 5 {
         let binding: i64 = operand_binding(st, value, false)
         if binding >= 0 && !explicit_move(st, pos) {
@@ -4081,6 +4218,7 @@ fn read_signature(st: CompilerState, external: bool, owner: i64) -> i64 {
             if consume_kind(st, 58) {
                 type_pos = cur_pos(st)
                 ty = parse_type(st)
+                record_type_reference_span(st, type_pos, cur_pos(st))
                 let _same: bool = require_type(st, pos, owner, ty, "method receiver")
             }
         } else {
@@ -4089,6 +4227,7 @@ fn read_signature(st: CompilerState, external: bool, owner: i64) -> i64 {
             }
             type_pos = cur_pos(st)
             ty = parse_type(st)
+            record_type_reference_span(st, type_pos, cur_pos(st))
         }
         if ty == 3 {
             report_error_at(st, pos, "E0202", "parameter `" ++ token_text(st, pos) ++ "` cannot have type void")
@@ -4124,6 +4263,7 @@ fn read_signature(st: CompilerState, external: bool, owner: i64) -> i64 {
             report_error_at(st, return_pos, "E0701", "insert `->` before the explicit return type")
         }
         ret_ty = parse_type(st)
+        record_type_reference_span(st, return_pos, cur_pos(st))
     }
     let return_end: i64 = cur_pos(st)
     let mut start: i64 = -1
@@ -5161,7 +5301,9 @@ fn collect_type_alias(st: CompilerState) -> bool {
     let errors: i64 = error_count(st)
     write_state_cell(st.active_type_params, parameters)
     write_state_cell(st.active_type_args, empty_type_arguments(parameters))
+    let type_start: i64 = cur_pos(st)
     let target: i64 = parse_type(st)
+    record_type_reference_span(st, type_start, cur_pos(st))
     ivec_set(alias, 5, target)
     ivec_set(alias, 6, cur_pos(st))
     write_state_cell(st.active_type_args, 0)
