@@ -12,6 +12,8 @@ extern "c" fn keel_http_slice(s: String, start: i64, end: i64) -> String
 extern "c" fn keel_http_field_value_valid(value: String) -> i32
 extern "c" fn keel_http_header_kind(headers: String, start: i64, colon: i64, end: i64) -> i32
 extern "c" fn keel_http_conn_create(fd: i64) -> i64
+extern "c" fn keel_http_conn_create_for_host(fd: i64, host: String) -> i64
+extern "c" fn keel_http_conn_host_header(handle: i64) -> String
 extern "c" fn keel_http_conn_fd(handle: i64) -> i64
 extern "c" fn keel_http_conn_recv_http(handle: i64, max_bytes: i64) -> String
 extern "c" fn keel_http_conn_recv_http_response(handle: i64, max_bytes: i64, head_request: i32) -> String
@@ -632,12 +634,11 @@ impl HttpConn {
 // strings can use a short-lived arena while the connection remains open.
 struct HttpSocket {
     handle: i64,
-    host_header: String,
 }
 
 impl HttpSocket {
     fn from_stream(stream: TcpStream) -> HttpSocket {
-        return HttpSocket { handle: unsafe { keel_http_conn_create(stream.fd) }, host_header: "Host: 127.0.0.1:" }
+        return HttpSocket { handle: unsafe { keel_http_conn_create(stream.fd) } }
     }
 
     fn stream(self) -> TcpStream {
@@ -730,10 +731,7 @@ impl HttpClientConn {
         if port <= 0 || port > 65535 { return Err(HttpErr.InvalidPort) }
         if !is_field_value(host) { return Err(HttpErr.Malformed) }
         let stream = TcpStream.connect(host, port) catch |error| { return Err(HttpErr.Network(error)) }
-        let authority_host = if contains(host, ":") { "[" ++ host ++ "]" } else { host }
-        let socket = HttpSocket {
-            handle: unsafe { keel_http_conn_create(stream.fd) }, host_header: "Host: " ++ authority_host ++ ":",
-        }
+        let socket = HttpSocket { handle: unsafe { keel_http_conn_create_for_host(stream.fd, host) } }
         if socket.handle == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
         return Ok(HttpClientConn { socket: socket, port: port })
     }
@@ -772,7 +770,8 @@ impl HttpClientConn {
     pub fn request(self, method: String, path: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
         let stream = self.socket.stream()
         if stream.fd < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
-        let wire = try client_request(self.socket.host_header, self.port, method, path, content_type, body, true)
+        let host_header = unsafe { keel_http_conn_host_header(self.socket.handle) }
+        let wire = try client_request(host_header, self.port, method, path, content_type, body, true)
         send_message(stream, wire) catch |error| {
             self.socket.disconnect()
             return Err(error)

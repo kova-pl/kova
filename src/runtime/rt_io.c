@@ -675,18 +675,34 @@ typedef struct {
     size_t rlen;
     char rbuf[16384];
     char wbuf[KEEL_HTTP_HEAD_LIMIT + 1];
+    char host_header[];
 } http_conn_t;
 
-int64_t keel_http_conn_create(int64_t fd) {
-    http_conn_t* conn = malloc(sizeof(*conn));
+int64_t keel_http_conn_create_for_host(int64_t fd, const char* host) {
+    const size_t host_len = host ? strlen(host) : 0;
+    if (host_len > KEEL_HTTP_HEAD_LIMIT - sizeof("Host: []:")) {
+        keel_tcp_close(fd);
+        return 0;
+    }
+    const size_t header_size = host ? host_len + sizeof("Host: []:") : 1;
+    http_conn_t* conn = malloc(sizeof(*conn) + header_size);
     if (conn) {
         conn->fd = fd;
         conn->request_flags = 1;
         conn->rpos = conn->rlen = 0;
+        if (host) {
+            snprintf(conn->host_header, header_size, strchr(host, ':') ? "Host: [%s]:" : "Host: %s:", host);
+        } else {
+            conn->host_header[0] = '\0';
+        }
     } else {
         keel_tcp_close(fd);
     }
     return (int64_t)(intptr_t)conn;
+}
+
+int64_t keel_http_conn_create(int64_t fd) {
+    return keel_http_conn_create_for_host(fd, NULL);
 }
 
 /* An empty buffer is normalized when consuming it. Compact only when the
@@ -878,6 +894,11 @@ int64_t keel_http_conn_send_response(int64_t handle, int64_t status, const char*
 int64_t keel_http_conn_fd(int64_t handle) {
     const http_conn_t* conn = (const http_conn_t*)(intptr_t)handle;
     return conn ? conn->fd : -1;
+}
+
+const char* keel_http_conn_host_header(int64_t handle) {
+    const http_conn_t* conn = (const http_conn_t*)(intptr_t)handle;
+    return conn && conn->host_header[0] ? conn->host_header : "Host: 127.0.0.1:";
 }
 
 int64_t keel_http_conn_request_flags(int64_t handle) {

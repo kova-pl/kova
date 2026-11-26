@@ -94,6 +94,9 @@ const char* keel_tcp_recv_http(int64_t fd, int64_t max_bytes);
 const char* keel_tcp_recv_http_response(int64_t fd, int64_t max_bytes, int32_t head_request);
 /* One owner per HTTP connection. The handle owns the socket. */
 int64_t keel_http_conn_create(int64_t fd);
+/* Copy the host into the connection's HTTP Host header prefix. */
+int64_t keel_http_conn_create_for_host(int64_t fd, const char* host);
+const char* keel_http_conn_host_header(int64_t handle);
 int64_t keel_http_conn_fd(int64_t handle);
 int64_t keel_http_conn_request_flags(int64_t handle);
 void keel_http_conn_set_request_flags(int64_t handle, int64_t flags);
