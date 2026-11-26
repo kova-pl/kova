@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|stage1-v02|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|generators|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|stage1-v02|s1-sound-ergo|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|generators|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=stage1-core|--gate=stage1-v02|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=generators|--gate=fmt|--gate=stdlib-batteries)
+        --gate=step12|--gate=all|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=generators|--gate=fmt|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -60,7 +60,7 @@ require_compiler() {
 
 case "$gate" in
     fmt) require_compiler "$formatter" ;;
-    stage1-v02|stdlib-batteries)
+    stage1-v02|s1-sound-ergo|stdlib-batteries)
         if $stage0_only; then
             printf '%s requires Stage-1 and cannot be combined with --stage0-only\n' "--gate=$gate" >&2
             exit 2
@@ -632,6 +632,45 @@ verify_wb56_static_kir() (
     "$stage1" run "$source" >/dev/null || exit 1
 )
 
+verify_s1_sound_ergo_demo() {
+    local source="$root_dir/tests/fixtures/s1_sound_ergo_demo.keel" status=0 failed=0
+    ((total += 1))
+    "$stage1" run "$source" >demo.stdout 2>demo.stderr || status=$?
+    if ((status != 0)); then
+        failed=1
+    elif ! cmp -s "${source%.keel}.stdout" demo.stdout; then
+        printf '  Demo stdout differs from the fixture\n' >&2
+        diff -u -L Expected -L Stage-1 "${source%.keel}.stdout" demo.stdout >&2 || true
+        failed=1
+    fi
+    if ((failed)); then
+        printf 'FAIL Stage-1 run tests/fixtures/s1_sound_ergo_demo.keel (exit %d)\n' "$status" >&2
+        cat -- demo.stderr >&2
+        ((failures += 1))
+    else
+        printf 'PASS Stage-1 run tests/fixtures/s1_sound_ergo_demo.keel\n'
+    fi
+}
+
+verify_s1_sound_ergo() {
+    verify_stage1_v02_case run s1_pos_mut_self_persists.keel
+    verify_stage1_v02_case check s1_neg_mut_self_immutable.keel E0203
+    verify_stage1_v02_case check s1_neg_dyn_ref_immutable.keel E0886
+    verify_stage1_v02_case check s1_neg_closure_unique_leak.keel E0709
+    verify_stage1_v02_case check s1_neg_closure_unhandled_result.keel E0711
+    verify_stage1_v02_case check s1_neg_closure_capture_mutation.keel E0203
+    verify_stage1_v02_case check s1_neg_closure_param_uninferrable.keel E0202
+    verify_stage1_v02_case run s1_pos_for_in_slice_array.keel
+    verify_stage1_v02_case run s1_pos_while_let.keel
+    verify_stage1_v02_case run s1_pos_struct_shorthand.keel
+    verify_stage1_v02_case run s1_pos_open_ranges.keel
+    verify_stage1_v02_case run s1_pos_postfix_try.keel
+    verify_stage1_v02_case run s1_pos_builtin_methods.keel
+    verify_stage1_v02_case run s1_pos_assert_eq_eprintln.keel
+    verify_stage1_v02_case run s1_pos_derive_json_wide.keel
+    verify_s1_sound_ergo_demo
+}
+
 verify_stage1_v02() {
     verify_stage1_v02_case run lang1_slicing_intrinsics.keel
     verify_stage1_v02_case run v02_neg_string_slice_bounds.keel 'slice range out of bounds'
@@ -730,6 +769,7 @@ case "$gate" in
     fmt) verify_fmt ;;
     stdlib-batteries) verify_stdlib_batteries ;;
     stage1-v02) verify_stage1_v02 ;;
+    s1-sound-ergo) verify_s1_sound_ergo ;;
     stage1-core) verify_core ;;
 esac
 if [[ $gate != step12 && $gate != all ]]; then
@@ -773,6 +813,7 @@ if [[ $gate == all ]]; then
     else
         verify_core
         verify_stage1_v02
+        verify_s1_sound_ergo
     fi
     verify check "$root_dir/tests/fail/bad_syntax.keel" 1 E0120
     verify check "$root_dir/tests/fail/move_and_pure.keel" 1 E0209
