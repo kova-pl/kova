@@ -76,7 +76,7 @@ test.sim "主从账本在网络分区与节点掉电重启下保持不丢账" (u
 
 吸收 [Zig Build System](https://ziglang.org/learn/build-system/)、[Go Modules MinVer](https://go.dev/ref/mod) 与 [Bazel Hermeticity](https://bazel.build/basics/hermeticity) 的优点，Keel 彻底告别了黑盒 `build.rs` 与脆弱的 `mtime` 缓存：
 
-1. **密封求值域 `BuildEvalDomain`**：`build.keel` 的 `pub fn build(mut b: Build) void` 运行在编译器受限 `comptime` 求值器中（禁联网、禁启动宿主 Shell、禁污染源码树），用类型安全的 `LazyPath` 连接代码生成器与主程序，IDE 和 AI Agent 执行 `keel inspect build-graph --format=json` 即可秒级获取完整构建图。
+1. **密封求值域 `BuildEvalDomain`**：`build.keel` 的 `pub fn build(mut b: Build) -> void` 运行在编译器受限 `comptime` 求值器中（禁联网、禁启动宿主 Shell、禁污染源码树），用类型安全的 `LazyPath` 连接代码生成器与主程序，IDE 和 AI Agent 执行 `keel inspect build-graph --format=json` 即可秒级获取完整构建图。
 2. **强类型选项双分支全检（`b.option[T]` → `build_cfg`）**：业务代码里的 `if build_cfg.use_uring { ... } else { ... }` **两侧分支都会接受完整的名称与类型检查**，彻底消灭 `#ifdef` / `#[cfg]` 未激活分支烂掉多年才发现的顽疾。
 3. **同主版本 `MinVer` + 跨主版本免改源码并存 + 权限膨胀阻断**：同一依赖图允许 `pg_wire` 的 `1.x` 与 `2.x` 按 `(name, fingerprint, major)` 隔离并存而无需把全仓源码改成 `import ".../v2"`；执行 `keel update` 时，如果某个小版本升级悄悄在 `keel.mod` 新增了 `.net` 或 `.ffi` 权限，工具链默认**直接拦截告警**！
 
@@ -86,7 +86,7 @@ package build
 
 import std.build.{Build, LazyPath}
 
-pub fn build(mut b: Build) void {
+pub fn build(mut b: Build) -> void {
     let target = b.standard_target()
     let optimize = b.standard_optimize()
 
@@ -125,16 +125,15 @@ pub fn build(mut b: Build) void {
 package compress.c_lz4
 
 @repr(.c)
-@value
 pub struct CBufferStats {
     pub raw_len: usize,
     pub compressed_len: usize,
 }
 
 @extern(abi: .c, symbol: "LZ4_compress_default")
-extern "c" fn lz4_compress(src: *const u8, dst: *mut u8, src_size: i32, dst_cap: i32) i32
+extern "c" fn lz4_compress(src: *const u8, dst: *mut u8, src_size: i32, dst_cap: i32) -> i32
 
-pub fn compress_block(src: []u8, mut dst: []mut u8) Result[usize, CompressErr] {
+pub fn compress_block(src: []u8, mut dst: []mut u8) -> Result[usize, CompressErr] {
     let src_i32 = try i32.try_from(src.len)
     let dst_i32 = try i32.try_from(dst.len)
 

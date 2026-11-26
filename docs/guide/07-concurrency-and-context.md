@@ -13,32 +13,32 @@ Keel 的每个协程都携带一个轻量双层 `ContextFrame = (DomainScope, Ta
 | 层级 | 包含的内置槽位 | 注入规则与防串台护栏 |
 | :---- | :---- | :---- |
 | **域级锁定槽位（`DomainScope`）** | 根 `mem` / `task` / `err`、`io`（底层 `IoEngine`）、`fs`、`net`、`clock`、`rng` | **仅允许在运行域入口**（`Runtime.boot`、`keel test` 用例、`test.sim` 虚拟节点）一次性装配；业务中途静态禁止替换底层引擎，彻底杜绝全局单例串台 |
-| **任务级派生槽位（`TaskScope`）** | `deadline`、`budget`、`trace`、`cancel`、局部 `mem`/`task`/`err`、`fs` 收窄视图及 `@context_value` | 通过 `with (...) { ... }` 词法块局部派生，**出块 100% 自动恢复父视图**；其中 `deadline`、`budget` 与 `fs` 目录权限仅允许**单调收紧**（禁止子函数私自延长超时或越权访问父目录） |
+| **任务级派生槽位（`TaskScope`）** | `deadline`、`budget`、`trace`、`cancel`、局部 `mem`/`task`/`err`、`fs` 收窄视图及 `Key[T]` 槽位 | 通过 `with (...) { ... }` 词法块局部派生，**出块 100% 自动恢复父视图**；其中 `deadline`、`budget` 与 `fs` 目录权限仅允许**单调收紧**（禁止子函数私自延长超时或越权访问父目录） |
 
-### 自定义强类型扩展槽位：`@value @context_value`
+### 自定义强类型扩展槽位：`Key[T]`
 
-想把网关层解析出的租户身份、登录用户或灰度标透传给下游模块？只需定义一个 `@value @context_value` 结构体（彻底告别字符串 Key 字典强转）：
+想把网关层解析出的租户身份、登录用户或灰度标透传给下游模块？声明一个 `Key[T]` 常量，由键指定载荷类型：
 
 ```keel
 package auth.middleware
 
-@value
-@context_value
 pub struct AuthPrincipal {
     pub tenant_id: u64,
     pub user_id: u64,
     pub role: String,
 }
 
-// 下游深层函数：签名干干净净，内部通过 context.get[T]() 强类型读取（依赖自动写入 .bmeta）
-pub fn current_tenant_or_err() Result[AuthPrincipal, HttpErr] {
-    return Ok(context.get[AuthPrincipal]() orelse return Err(HttpErr.Unauthorized))
+const AUTH: Key[AuthPrincipal] = Key[AuthPrincipal] {}
+
+// 用声明的键读取对应类型的载荷
+pub fn current_tenant_or_err() -> Result[AuthPrincipal, HttpErr] {
+    return Ok(context.get(AUTH) orelse { return Err(HttpErr.Unauthorized) })
 }
 
-pub fn run_with_authenticated_user() Result[u64, HttpErr] {
+pub fn run_with_authenticated_user() -> Result[u64, HttpErr] {
     with (
         deadline: 300.ms, // 入块一次性换算为 min(父截止时刻, 单调钟 now + 300ms)
-        AuthPrincipal { tenant_id: 1001, user_id: 42, role: "admin" },
+        AUTH: AuthPrincipal { tenant_id: 1001, user_id: 42, role: "admin" },
     ) {
         let auth = try current_tenant_or_err()
         return Ok(auth.tenant_id)
@@ -60,8 +60,7 @@ pub fn run_with_authenticated_user() Result[u64, HttpErr] {
 ```keel
 package bff.dashboard
 
-@may_suspend
-pub fn fetch_user_dashboard(uid: u64) Result[Dashboard, RpcErr | CancelErr] {
+pub fn fetch_user_dashboard(uid: u64) -> Result[Dashboard, RpcErr | CancelErr] {
     // 1. 结构化并发扇出（Fan-out）：
     //    - 子任务共享父任务的请求 ArenaMgr，且可直接只读借用父栈帧局部变量！
     //    - 即时异步 Fail-Fast：只要任一分支报错，运行时立即向同组其余在途分支广播取消信号（无需傻等顺序 join 到它），
@@ -112,7 +111,7 @@ defer {
 
 1. **包裹受保护数据的锁家族**：短临界区 `Mutex[T]` / `UpgradableRwLock[T]`（与受保护状态 `T` 绑定，无法绕过锁裸改数据；`lint.tail_latency` 静态拦截持锁挂起）与显式允许跨 I/O 持锁的协程锁 `CoMutex[T]`。
 2. **四种语义清晰的通道**：
-   - `Channel[T].bounded(cap)`：多生产者多消费者（MPMC）背压工作队列；
+   - `Channel[T].create(cap)`：多生产者多消费者（MPMC）背压工作队列；
    - `oneshot.Channel[T]`：单次异步请求-应答回传；
    - `watch.Channel[T]`：单写多读配置/健康状态最新快照监听；
    - `broadcast.Channel[T]`：多订阅者环形事件广播（慢消费者显式收到 `Lagged(skipped)` 提醒）。
@@ -120,16 +119,15 @@ defer {
 4. **表达式级类型安全 `select`**：每个分支具备独立词法借用检查，所有分支合流为统一返回类型，并在 `test.sim` 中支持按确定性种子穷尽竞争序列：
 
 ```keel
-@may_suspend
 pub fn worker_next_event(
     mut jobs: Channel[Job],
     mut reload_watch: watch.Receiver[AppConfig],
     mut flush_tick: Ticker,
-) WorkerEvent {
+) -> WorkerEvent {
     return select {
         recv(jobs) => |res| match res {
-            .Ok(job) => WorkerEvent.RunJob(move job),
-            .Closed => WorkerEvent.QueueClosed,
+            Ok(job) => WorkerEvent.RunJob(job),
+            Err(_) => WorkerEvent.QueueClosed,
         },
         recv(reload_watch) => |cfg| WorkerEvent.ConfigUpdated(cfg),
         tick(flush_tick) => WorkerEvent.PeriodicFlush,

@@ -15,7 +15,7 @@ Keel 标准库（`std.*`）采用对标 [Go 标准库](https://pkg.go.dev/std) �
 `std.fs` 通过 `context.fs` 暴露对象安全的 `Fs` Trait（四套同构后端：基于 `openat2(RESOLVE_BENEATH)` 硬件级防 `..` 目录穿越的 `OsDir`、单测默认 `MemFs`、编译期内嵌静态资源的 `EmbedFs`、以及模拟掉电脏页丢失的 `SimFs`）：
 
 ```keel
-pub fn save_config_atomically(sub_dir: Dir, content: Bytes) Result[void, IoErr] {
+pub fn save_config_atomically(sub_dir: Dir, content: Bytes) -> Result[void, IoErr] {
     // 单调收窄：将子树内的文件系统视野严格限制在 sub_dir 目录内！
     with (fs: sub_dir) {
         let mut af = try AtomicFile.create("routes.json")
@@ -25,7 +25,7 @@ pub fn save_config_atomically(sub_dir: Dir, content: Bytes) Result[void, IoErr] 
         try af.write_all(content.as_slice())
         // commit 内部严格执行：sync_data -> close -> rename -> 父目录 sync_dir，掉电零半写损坏！
         try af.commit()
-        return Ok(())
+        return Ok(void)
     }
 }
 ```
@@ -39,7 +39,6 @@ Keel 的 `std.encoding.json` 基于 `std.meta` 编译期反射生成编解码逻
 3. **内置 `Patch[T]` 解决 REST `PATCH` 痛点**：清晰区分字段未传（`.Absent`）、显式置空（`.Null`）与更新为新值（`.Value(v)`）：
 
 ```keel
-@value
 @json(rename_all: .camel_case, strict_unknown_fields: true)
 pub struct UpdateProfileReq {
     pub display_name: Patch[String] = .Absent,
@@ -49,7 +48,7 @@ pub struct UpdateProfileReq {
 
 ## 8.3 全栈网络、TLS 1.3 与旗舰 HTTP 套件（`std.net.http`）
 
-- **纯值网络地址与全双工拆分**：`IpAddr`、`AddrPort`、`IpPrefix` 均为 16–24 字节 `@value struct`（零堆分配、可做 `Map` 键）；`TcpStream` 提供栈借用双工拆分 `let (mut r, mut w) = stream.split()`，配合 `task.scope` 并发读写零借用冲突。
+- **纯值网络地址与全双工拆分**：`IpAddr`、`AddrPort`、`IpPrefix` 均为 16–24 字节 纯值 `struct`（零堆分配、可做 `Map` 键）；`TcpStream` 提供栈借用双工拆分 `let (mut r, mut w) = stream.split()`，配合 `task.scope` 并发读写零借用冲突。
 - **零 C 动态库依赖安全传输**：内置纯 Keel 异步可取消 DNS（支持 Happy Eyeballs 双栈拨号）与纯 Keel TLS 1.3 状态机；底层密码学算子与 X.509 校验静态内嵌经 FIPS 140-3 认证的 **AWS-LC** 与 **BLAKE3**，并提供自动防日志泄漏且释放时清零物理内存的 `SecretBytes`。
 - **`HttpMgr` 一体化请求护航**：`HttpServer` 严禁全局可变 `DefaultServeMux`，接入每笔请求时自动挂载独立请求级 `ArenaMgr`（如 256KB 软预算）、`HandlerTimeout` 截止时刻、W3C `traceparent` 追踪 Span 以及单请求 `trap` 熔断器。
 
@@ -71,7 +70,6 @@ import std.net.http.{HttpServer, Router, HttpRequest, HttpResponse, Status}
 import std.sql.{Pool, DbTx}
 import std.obs.metrics.{Registry, Counter, Histogram}
 
-@value
 @json(rename_all: .snake_case, strict_unknown_fields: true)
 pub struct CreateOrderReq {
     pub sku_id: String,
@@ -79,7 +77,6 @@ pub struct CreateOrderReq {
     pub coupon: Option[String] = None,
 }
 
-@value
 @json(rename_all: .snake_case)
 pub struct CreateOrderResp {
     pub order_id: Uuid,
@@ -94,8 +91,8 @@ pub struct OrderService {
 }
 
 impl OrderService {
-    @may_suspend
-    pub fn handle_create(self, req: HttpRequest) Result[HttpResponse, HttpErr] {
+
+    pub fn handle_create(self, req: HttpRequest) -> Result[HttpResponse, HttpErr] {
         // 1. 内建 Span 作用域守卫：离开该 with 块时编译器自动闭合 Span 记录耗时与异常
         with (trace: context.trace.span("orders.create", (method: "POST"))) {
             let t0 = context.clock.monotonic_now()
@@ -142,24 +139,22 @@ impl OrderService {
         }
     }
 
-    @may_suspend
-    fn fetch_sku_price(self, sku: String) Result[i64, HttpErr] { return Ok(99_00) }
+    fn fetch_sku_price(self, sku: String) -> Result[i64, HttpErr] { return Ok(99_00) }
 
-    @may_suspend
-    fn eval_coupon(self, code: Option[String]) Result[i64, HttpErr] {
+    fn eval_coupon(self, code: Option[String]) -> Result[i64, HttpErr] {
         let _c = code orelse return Ok(0)
         return Ok(10_00)
     }
 }
 
-pub fn main() Result[void, ExitErr] {
+pub fn main() -> Result[void, ExitErr] {
     let root_mem = GlobalSlabMgr.create(budget: 2.gb)
     let root_sup = Supervisor.create(max_tasks: 65536)
 
     // 进程运行域根装配：退出时自动按严格逆序排空协程、刷写追踪并释放连接与内存池
     Runtime.boot with (mem: root_mem, task: root_sup, err: root_sup) {
         let mut metrics = Registry.new()
-        let svc = new OrderService {
+        let svc: ref OrderService = new OrderService {
             db: try Pool.connect(driver: pg_driver(), dsn: "postgres://localhost/shop", max_conns: 64),
             orders_created: metrics.counter("orders_created_total"),
             checkout_ms: metrics.histogram("order_checkout_duration_ms"),
@@ -171,7 +166,7 @@ pub fn main() Result[void, ExitErr] {
 
         // 一行起服：默认挂载每请求 256KB ArenaMgr、10s 读头超时与 SIGTERM 优雅排空
         try HttpServer.serve(":8080", router)
-        return Ok(())
+        return Ok(void)
     }
 }
 ```

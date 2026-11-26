@@ -16,19 +16,17 @@ Keel 原生支持**无序幂等结构化错误联合**：
 ```keel
 package checkout.flow
 
-@value
 pub enum OrderErr {
     Expired,
-    InsufficientBalance(needed: i64, current: i64),
+    InsufficientBalance(i64, i64),
 }
 
-@value
 pub enum DbErr {
     Timeout,
     Deadlock,
 }
 
-pub fn load_balance(uid: u64) Result[i64, DbErr] {
+pub fn load_balance(uid: u64) -> Result[i64, DbErr] {
     if uid == 0 {
         return Err(DbErr.Timeout)
     }
@@ -36,14 +34,14 @@ pub fn load_balance(uid: u64) Result[i64, DbErr] {
 }
 
 // 无需手写包装枚举或 From 转换：直接声明 OrderErr | DbErr 联合！
-pub fn charge_user(uid: u64, price: i64, expired: bool) Result[i64, OrderErr | DbErr] {
+pub fn charge_user(uid: u64, price: i64, expired: bool) -> Result[i64, OrderErr | DbErr] {
     if expired {
         return Err(OrderErr.Expired)
     }
     // `try` 自动将 DbErr 无损拓宽进 OrderErr | DbErr，失败时按逆序跑完当前块 defer 后立即返回
     let bal = try load_balance(uid)
     if bal < price {
-        return Err(OrderErr.InsufficientBalance(needed: price, current: bal))
+        return Err(OrderErr.InsufficientBalance(price, bal))
     }
     return Ok(bal - price)
 }
@@ -54,7 +52,7 @@ pub fn charge_user(uid: u64, price: i64, expired: bool) Result[i64, OrderErr | D
 在生产事故复盘中，“忘记检查某次写库或扣款的错误返回值”是高频根因。因此 Keel 将 **未消费 `Result[T, E]` 确立为不可用 `@allow` 压制的编译器硬错误**：
 
 ```keel
-pub fn strict_consumption_demo() void {
+pub fn strict_consumption_demo() -> void {
     // charge_user(1, 100, false)          // ❌ 编译硬错误：未消费 Result[i64, OrderErr | DbErr]
     // let _ = charge_user(1, 100, false)  // ❌ 编译硬错误：禁止用普通 `let _` 静默吞掉 Result！
 
@@ -78,7 +76,7 @@ pub fn strict_consumption_demo() void {
 捕获到 `OrderErr | DbErr` 后，`match` 支持**按具体错误类型分派**与**按枚举变体直接匹配**两种优雅写法：
 
 ```keel
-pub fn map_error_to_http_status(err: OrderErr | DbErr) u16 {
+pub fn map_error_to_http_status(err: OrderErr | DbErr) -> u16 {
     // 写法 A：按成员错误类型分支提取（适合把整类底层错误交给子处理函数）
     return match err {
         OrderErr(ord_err) => match ord_err {
@@ -100,14 +98,13 @@ pub fn map_error_to_http_status(err: OrderErr | DbErr) u16 {
 - **跨请求 `ArenaMgr` 零悬垂保证**：`AnyError` 与 `.ctx(...)` 内部采用 **SSO 小对象内联 + 不可变 ARC 引用计数缓冲**（静态禁止直接包裹可变受管对象引用）。因此即使单次请求的局部 `ArenaMgr` 在出块时已被 O(1) 销毁，冒泡到外层 `HttpMgr` / `ErrorManager.on_err` 的 `AnyError` 诊断链依然 100% 安全可读！
 
 ```keel
-@value
 @error("库存服务节点 {node} 响应超时（耗时 {cost_ms}ms）")
 pub struct InventoryTimeoutErr {
     pub node: String,
     pub cost_ms: u32,
 }
 
-pub fn load_tenant_config(tenant_id: u64) Result[Bytes, AnyError] {
+pub fn load_tenant_config(tenant_id: u64) -> Result[Bytes, AnyError] {
     let path = f"configs/tenant_{tenant_id}.json"
     let raw = std.fs.read_bounded(path, max_bytes: 256.kb)
         .ctx(|| f"读取租户配置失败 (tenant_id={tenant_id}, path={path})")

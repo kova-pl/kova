@@ -7,7 +7,7 @@
 在 Keel 中，不存在游离于管理器之外的裸堆指针，也不存在像 `Box<T>` / `Rc<T>` 那样零散触发单对象释放风暴的孤立堆包装器：
 
 1. **纯栈构造（`let`）**：`let item = Order { ... }` 在当前协程栈帧或寄存器中构造，随词法作用域退出自动销毁，**物理零堆分配**。
-2. **受管堆创建（`new`）**：`let ord = new Order { ... }` 在当前默认内存管理器 `context.mem`（或赋值目标所属的 `MemManager`）中分配；源码类型**直接写 `Order`**（无需写 `Ref[Order]` 或 `*Order`），底层采用 **64 位 8 字节虚拟地址指针**（`Option[Order]` 以全零 `0` 编码 `None`）。
+2. **受管堆创建（`new`）**：`let ord = new Order { ... }` 在当前默认内存管理器 `context.mem`（或赋值目标所属的 `MemManager`）中分配；源码类型写作 `ref Order`，底层采用 **64 位 8 字节虚拟地址指针**（`Option[ref Order]` 以全零 `0` 编码 `None`）。
 3. **不开放用户自定义隐式 `Drop`**：普通业务类型不允许挂隐式析构函数！这一取舍保证了单次 HTTP 请求处理完后，`ArenaMgr.destroy()` 是纯粹的 **O(1) 指针复位与代际号递增**——哪怕请求期间创建了十万个 JSON 节点与临时对象，销毁耗时也是常数级几纳秒，彻底根除 Rust 大树递归 `Drop` 与 Go GC 扫描停顿；而文件、套接字、事务等外部系统资源则由 `@must_use` + 幂等 `close(mut self)` + 块级 `defer` 显式确定性释放。
 
 ## 4.2 可变值语义（MVS）：三种参数访问契约
@@ -23,25 +23,25 @@ pub struct StockBucket {
 }
 
 // 1. 默认只读借用（Read-only Borrow）：借用期间禁止通过其他路径修改或销毁 bucket
-pub fn can_fulfill(bucket: StockBucket, qty: u32) bool {
+pub fn can_fulfill(bucket: StockBucket, qty: u32) -> bool {
     return bucket.available >= qty
 }
 
 // 2. 独占可变借用（Exclusive Mutable Borrow）：声明端与调用端均须显式写 `mut`！
-pub fn deduct_stock(mut bucket: StockBucket, qty: u32) Result[void, StockErr] {
+pub fn deduct_stock(mut bucket: StockBucket, qty: u32) -> Result[void, StockErr] {
     if bucket.available < qty {
         return Err(StockErr.OutOfStock)
     }
     bucket.available -= qty
-    return Ok(())
+    return Ok(void)
 }
 
 // 3. 显式所有权转移（Move）：消费源栈绑定，调用后原绑定进入已移动（Moved）状态
-pub fn archive_bucket(move bucket: StockBucket) u32 {
+pub fn archive_bucket(move bucket: StockBucket) -> u32 {
     return bucket.available
 }
 
-pub fn run_inventory_demo() Result[void, StockErr] {
+pub fn run_inventory_demo() -> Result[void, StockErr] {
     let mut item = StockBucket { sku: "KEEL-BOOK", available: 10 }
 
     let ok = can_fulfill(item, 3)         // 只读借用，无需修饰
@@ -50,13 +50,13 @@ pub fn run_inventory_demo() Result[void, StockErr] {
     try deduct_stock(mut item, 3)         // 独占可变借用，调用点清晰可见 `mut item`！
     assert_eq(item.available, 7)
 
-    let left = archive_bucket(move item)  // 显式 move 转移栈上普通 struct
+    let left = archive_bucket(move item)  // 显式 move 对应消费参数
     assert_eq(left, 7)
 
     // 亮点：let mut 绑定被 move 后并非永久作废，重新赋入新值即可安全“复活”！
     item = StockBucket { sku: "KEEL-SHIRT", available: 50 }
     assert_eq(item.available, 50)
-    return Ok(())
+    return Ok(void)
 }
 ```
 
@@ -66,7 +66,7 @@ pub fn run_inventory_demo() Result[void, StockErr] {
 
 | 赋值方向 | 代码示例 | 底层执行语义与安全保障 |
 | :---- | :---- | :---- |
-| **栈 → 栈** | `let b = move a` | `@value` 按值逻辑复制；栈上普通可变 `struct` 强制写 `move` 转移 |
+| **栈 → 栈** | `let b = a` | 普通 `struct` 按值复制；`@unique` 资源使用 `move` |
 | **栈 → `mgr` 堆字段** | `sess.prof = stack_prof` | 自动将栈值迁入 `sess` 所属的 `mgr` 存储中，物理根绝“堆对象持有悬垂栈地址” |
 | **同 `mgr` 堆 → 堆** | `req_ord.buyer = req_user` | 直接传递 8 字节受管引用（零深拷贝） |
 | **跨 `mgr` 堆 → 堆** | `cache.ord = req_ord` 或 `cache_mgr.copy_from(req_ord)` | 默认传递受管引用（受运行期代际守卫与可选 `@mgr_policy` 保护）；独立存活须调 `copy_from` |
@@ -81,24 +81,24 @@ pub struct Order {
 
 pub struct ConnSession {
     pub uid: u64,
-    pub last_order: Option[Order] = None,
+    pub last_order: Option[ref Order] = None,
 }
 
-pub fn on_new_order(mut sess: ConnSession) void {
+pub fn on_new_order(mut sess: ConnSession) -> void {
     // 1. 直接目标上下文：编译器识别 sess.last_order 属于连接级 conn_mgr，
     //    直接在 conn_mgr 中原位构造 Order，无需手写 conn_mgr.new(...)！
     sess.last_order = Some(new Order { id: 1001, cents: 299_00 })
 
     // 2. 独立 let 绑定：100% 确定性分配在当前 context.mem（例如单次请求 ArenaMgr），
     //    杜绝后续 try 早退时半成品垃圾滞留在长命连接池中。
-    let draft = new Order { id: 1002, cents: 50_00 }
+    let draft: ref Order = new Order { id: 1002, cents: 50_00 }
     assert_eq(draft.cents, 50_00)
 }
 ```
 
 ## 4.4 标准 `MemManager` 家族与栈守卫生命周期
 
-在 Keel 中，所有管理器都是实现标准 `MemManager` Trait 的普通结构体（底层基于 `std.alloc` 静态内嵌的 `mimalloc` 隔离堆 `mi_heap_t` 与 64KB 对齐 `ChunkPool` 构建），遵循**“本体在堆、守卫在栈（OwnerGuard）”**模型——栈守卫离开作用域时自动触发 `destroy()`：
+在 Keel 中，所有管理器都是实现标准 `MemManager` Trait 的普通结构体（底层基于 `std.alloc` 静态内嵌的 `mimalloc` 隔离堆 `mi_heap_t` 与 64KB 对齐 `ChunkPool` 构建），遵循**“本体在堆、守卫在栈（OwnerGuard）”**模型——用 `defer mgr.destroy()` 注册作用域清理：
 
 - **`GlobalSlabMgr`**：进程/运行域根默认池，多尺寸分类无锁缓存，支撑常驻路由、配置与长命服务实例。
 - **`ArenaMgr`**：单请求 / 单批处理线性碰撞指针池，`destroy()` O(1) 推进 Chunk 页头代际并将页块归还 `ChunkPool` 复用（不直接 `munmap` 制造野页）。
@@ -115,7 +115,9 @@ pub fn on_new_order(mut sess: ConnSession) void {
 **铁律**：堆对象从创建到销毁，其物理内存终生归属创建它的那个 `MemManager`，绝不允许把 A 池的单个块“过户”给 B 池释放。如果希望请求内算出的数据在全局缓存池 `cache_mgr` 中独立长期存活，需要使用 `CopyFrom` Trait：
 
 ```keel
-// 普通可变 struct 可通过 @derive(copy_from) 自动生成跨池递归深拷贝（内置运行期引用环检测 trap）
+import std.mem.{ArenaMgr}
+
+// 普通 struct 可通过 @derive(copy_from) 自动生成跨池递归深拷贝（内置运行期引用环检测 trap）
 @derive(copy_from)
 pub struct CachedCart {
     pub uid: u64,
@@ -124,11 +126,11 @@ pub struct CachedCart {
 
 // 在模块头或 keel.mod 启用生命周期偏序门禁：静态禁止长命池持有短命请求池引用！
 @mgr_policy(lifetime: GlobalCache > ConnPool > RequestArena)
-
-pub fn promote_to_cache(mut cache_mgr: GlobalSlabMgr) CachedCart {
-    let req_arena = ArenaMgr.create(budget: 64.kb)
+pub fn promote_to_cache(mut cache_mgr: GlobalSlabMgr) -> ref CachedCart {
+    let req_arena = ArenaMgr.create(65536)
+    defer req_arena.destroy()
     with (mem: req_arena) {
-        let temp_cart = new CachedCart { uid: 42, total_cents: 88_00 }
+        let temp_cart: ref CachedCart = new CachedCart { uid: 42, total_cents: 88_00 }
 
         // 若直接把 temp_cart 赋给 GlobalCache 对象，@mgr_policy 会在编译期直接报错拦截！
         // 正确做法：通过 copy_into / copy_from 在目标长命池构造独立深拷贝（同时扣减当前请求晋升预算）

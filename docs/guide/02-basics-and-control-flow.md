@@ -20,7 +20,7 @@ package billing.tax
 /// assert_eq(add_vat(1000, 10), 1100)
 /// ```
 @pure
-pub fn add_vat(cents: i64, rate_pct: i64) i64 {
+pub fn add_vat(cents: i64, rate_pct: i64) -> i64 {
     return cents + cents * rate_pct / 100
 }
 ```
@@ -49,7 +49,7 @@ let host = env_ lookup("DB_HOST")
 ```keel
 const MAX_RETRY: u32 = 3           // 模块顶层仅允许编译期常量 const，禁止未受控可变全局变量！
 
-pub fn accumulate_scores() i64 {
+pub fn accumulate_scores() -> i64 {
     let base = 100                 // 推导为 i64，不可变绑定
     let mut total: i64 = base      // 显式可变绑定
     total += 25
@@ -84,7 +84,7 @@ Keel 严格规定：**常规算术运算符 `+`、`-`、`*`、`/`、`%`、`<<`�
 
 ```keel
 @pure
-pub fn safe_math_showcase(a: i64, b: i64) i64 {
+pub fn safe_math_showcase(a: i64, b: i64) -> i64 {
     // 1. 可检查算术：溢出返回 None，配合 orelse 优雅降级
     let sum = a.checked_add(b) orelse i64.MAX
 
@@ -112,7 +112,7 @@ Keel **彻底禁止任何隐式数值宽窄或有/无符号转换**，并将显�
 3. **可失败窄化与解析转换（`TryFrom[T]`）**：遵循 `trait TryFrom[T]`，返回 `Result[Self, Self.Err]`，强制调用方处理越界或格式错误：
 
 ```keel
-pub fn parse_port_number(raw: i64) Result[u16, NumConvertErr] {
+pub fn parse_port_number(raw: i64) -> Result[u16, NumConvertErr] {
     // 若 raw 为负数或大于 65535，try_from 返回 Err，经 try 自动向上传播
     let port = try u16.try_from(raw)
     return Ok(port)
@@ -121,12 +121,12 @@ pub fn parse_port_number(raw: i64) Result[u16, NumConvertErr] {
 
 ## 2.5 字符串 `String`、字节 `Bytes` 与受控标签模板
 
-- **`String` 与 `Bytes` 均为深层不可变值类型（`@value`）**：底层采用“**24 字节短串内联（SSO，≤ 23 字节零堆分配）+ 长串原子引用计数（ARC）不可变缓冲**”。这意味着对大报文做子串切片 `payload[10..128]` 是纯 **O(1) 零拷贝**操作，且跨协程、跨 `MemManager` 共享完全无锁内存安全。
+- **`String` 与 `Bytes` 均为不可变值类型**：底层采用“**24 字节短串内联（SSO，≤ 23 字节零堆分配）+ 长串原子引用计数（ARC）不可变缓冲**”。这意味着对大报文做子串切片 `payload[10..128]` 是纯 **O(1) 零拷贝**操作，且跨协程、跨 `MemManager` 共享完全无锁内存安全。
 - **`String` 强制维持 UTF-8 编码不变量**：`Bytes` 转 `String` 必须经过显式校验 `String.from_utf8(bytes)`（返回 `Result[String, Utf8Err]`）；若切片下标落在多字节 UTF-8 字符中间，确定性触发 `trap`。
 - **字符串插值 `f"..."` 与受控安全模板 `tag"..."`**：
 
 ```keel
-pub fn format_greeting(user: String, order_count: u32, paid_cents: i64) String {
+pub fn format_greeting(user: String, order_count: u32, paid_cents: i64) -> String {
     // 1. `++` 确定性拼接
     let prefix = "[ORDER] " ++ user
 
@@ -145,7 +145,7 @@ pub fn format_greeting(user: String, order_count: u32, paid_cents: i64) String {
 Keel 没有 `cond ? a : b` 三元运算符，因为 `if ... else ...`、`match` 和普通 `{ ... }` 代码块本身就是**有类型的表达式**（块内最后一行无分号表达式即为该块的结果值）：
 
 ```keel
-pub fn compute_tier_rate(vip_level: u8, amount_cents: i64) i64 {
+pub fn compute_tier_rate(vip_level: u8, amount_cents: i64) -> i64 {
     let base_rate = if vip_level >= 3 {
         80
     } else if vip_level >= 1 {
@@ -168,7 +168,7 @@ pub fn compute_tier_rate(vip_level: u8, amount_cents: i64) i64 {
 `for` 循环基于标准 `Iterator` Trait 统一驱动区间、切片、容器与生成器流，并支持 `for try` 处理流式 I/O 元素错误：
 
 ```keel
-pub fn sum_even_squares(limit: i64) i64 {
+pub fn sum_even_squares(limit: i64) -> i64 {
     let mut acc = 0
     // 半开区间 0..limit（闭区间写 0..=limit）
     for n in 0..limit {
@@ -188,7 +188,7 @@ Go 语言的 `defer` 绑定在**外层函数退出点**——如果在 `for` 循
 Keel 明确将 `defer` 设计为**词法块级作用域（Block-Scoped LIFO）**：任何通过正常块尾、`return`、`break`、`continue`、`try` 早退或 `trap` 离开当前 `{ ... }` 的路径，都会严格按**后进先出（LIFO）**逆序执行当前块已注册的 `defer`：
 
 ```keel
-pub fn process_batches(paths: []String) Result[usize, IoErr] {
+pub fn process_batches(paths: []String) -> Result[usize, IoErr] {
     let mut total_bytes: usize = 0
 
     for path in paths {

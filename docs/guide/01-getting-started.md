@@ -35,7 +35,7 @@ ctest --test-dir build --output-on-failure
 
 package app.hello
 
-pub fn main() i64 {
+pub fn main() -> i64 {
     let target = "Keel"
     println("Hello, " ++ target ++ "! 欢迎来到高并发服务端世界。")
     return 0
@@ -45,7 +45,7 @@ pub fn main() i64 {
 阅读这段代码可以立刻看到几处标志性特征：
 
 1. **包声明置顶**：每个源文件以 `package <路径>` 起始，`//!` 为包级文档注释，`///` 为声明级文档注释。
-2. **无箭头返回类型**：函数签名直接写 `pub fn main() i64`（无返回时写 `void`），干净利落，支持单遍零回溯 LL(1) 解析。
+2. **返回类型**：用箭头写明返回类型，例如 `pub fn main() -> i64` 或 `fn cleanup() -> void`。
 3. **自动换行终止（ASI）**：与 [Effective Go](https://go.dev/doc/effective_go) 一致，行尾无需手写分号 `;`，由词法器确定性终结语句。
 4. **专用字符串拼接符 `++`**：避免 `+` 在数值加法与文本拼接之间产生隐式转换歧义。
 
@@ -79,7 +79,7 @@ order-gateway/
 └── benches/            # P50 / P99 / P999 尾延迟基准测试
 ```
 
-其中 `keel.mod` 不发明外部 TOML/YAML 语法，直接使用 Keel 自身的 `@value` 匿名结构体字面量子集（天然支持注释、尾随逗号与 `keel fmt` 自动格式化）：
+其中 `keel.mod` 不发明外部 TOML/YAML 语法，直接使用 Keel 自身的匿名结构体字面量子集（天然支持注释、尾随逗号与 `keel fmt` 自动格式化）：
 
 ```keel
 // keel.mod —— 纯数据清单，零任意代码执行
@@ -110,15 +110,15 @@ Keel 规定**每个目录构成一个独立包**（同一目录下的多个 `.ke
 package model
 
 // 深层不可变值类型：按值自由复制，自动具备 Send + Share
-@value
+
 pub struct Money {
     pub currency: i64,
     pub cents: i64,
 }
 
 // 强类型隐式上下文扩展槽位
-@value
-@context_value
+
+
 pub struct TenantCtx {
     pub tenant_id: i64,
     pub label: String,
@@ -140,7 +140,7 @@ import model.{Money}
 
 // @pure 编译期保证：函数内部绝不读取时钟、随机数、I/O 或外部可变状态
 @pure
-pub fn apply_discount(m: Money, off_cents: i64) Money {
+pub fn apply_discount(m: Money, off_cents: i64) -> Money {
     // `..m` 展开更新语法：基于旧值构造新不可变值
     return Money { cents: m.cents - off_cents, ..m }
 }
@@ -153,21 +153,27 @@ package app.main
 
 import model.{Money, TenantCtx, OrderNode}
 import pricing.{apply_discount}
+import std.mem.{ArenaMgr}
 
-pub fn main() i64 {
+const TENANT: Key[TenantCtx] = Key[TenantCtx] {}
+
+pub fn main() -> i64 {
     let m1 = Money { currency: 840, cents: 500 }
     let m2 = apply_discount(m1, 80)
     assert_eq(m2.cents, 420)
 
     // 创建 4KB 请求级 Arena 内存池，并注册块级 defer 确保函数退出时 O(1) 销毁
-    let req_arena = arena_create(4096)
-    defer arena_destroy(req_arena)
+    let req_arena = ArenaMgr.create(4096)
+    defer req_arena.destroy()
 
     // 将 req_arena 与租户身份注入当前词法块的双层 context
-    let total = with (mem: req_arena, TenantCtx { tenant_id: 77, label: "acme" }) {
-        let ord = new OrderNode { id: 1, amount: m2.cents } // 自动分配于 req_arena
-        let tenant = context.get[TenantCtx]() orelse TenantCtx { tenant_id: 0, label: "anon" }
-        ord.amount + tenant.tenant_id
+    let mut total = 0
+    with (mem: req_arena) {
+        with (TENANT: TenantCtx { tenant_id: 77, label: "acme" }) {
+            let ord: ref OrderNode = new OrderNode { id: 1, amount: m2.cents }
+            let tenant = context.get(TENANT) orelse TenantCtx { tenant_id: 0, label: "anon" }
+            total = ord.amount + tenant.tenant_id
+        }
     }
 
     assert_eq(total, 497)
