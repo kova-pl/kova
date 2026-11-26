@@ -17,14 +17,30 @@ std::atomic<keel_stage1_analyze_fn> stage1_analyzer{nullptr};
 
 // The Stage-1 subset cannot spell a C function-pointer type, so the generated
 // analyzer is also reachable through the symbol it emits for the capture-free
-// `stage1_analyze_snapshot` function. The weak reference is null in the
-// private Stage-0 bootstrap and resolves to the analyzer in public keelc.
-extern "C" const char* keel_fn_stage1_analyze_snapshot(const char*, int64_t, int64_t)
-    __attribute__((weak));
+// `stage1_analyze_snapshot` function. Keep the weak reference optional: the
+// private bootstrap and standalone tool tests must not gain a fake analyzer.
+#if defined(__GNUC__) || defined(__clang__)
+extern "C" __attribute__((weak))
+const char* keel_fn_stage1_analyze_snapshot(const char*, int64_t, int64_t) {
+    return nullptr;
+}
+
+extern "C" __attribute__((weak)) int64_t keel_fn_stage1_analyzer_available() {
+    return 0;
+}
+#endif
+
+keel_stage1_analyze_fn linked_analyzer() {
+#if defined(__GNUC__) || defined(__clang__)
+    return &keel_fn_stage1_analyze_snapshot;
+#else
+    return nullptr;
+#endif
+}
 
 keel_stage1_analyze_fn effective_analyzer() {
     if (const auto registered = stage1_analyzer.load(std::memory_order_acquire)) return registered;
-    return &keel_fn_stage1_analyze_snapshot;
+    return linked_analyzer();
 }
 
 struct OverlayView {
@@ -224,7 +240,13 @@ extern "C" const char* keel_host_analyze_with_stage1_json(const char* entry_path
 namespace keel::driver {
 
 bool has_stage1_analyzer() {
-    return effective_analyzer() != nullptr;
+    if (stage1_analyzer.load(std::memory_order_acquire)) return true;
+#if defined(__GNUC__) || defined(__clang__)
+    return keel_fn_stage1_analyzer_available != nullptr &&
+        keel_fn_stage1_analyzer_available() != 0;
+#else
+    return false;
+#endif
 }
 
 std::optional<Stage1Snapshot> analyze_with_stage1(const std::string& entry_path,

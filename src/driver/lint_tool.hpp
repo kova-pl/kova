@@ -29,19 +29,6 @@
 #include <sys/wait.h>
 #endif
 
-// Standalone tool tests link keel_driver without the generated Stage-1 image.
-// Provide a weak null analyzer so the bridge's symbol is always resolvable; a
-// real self-hosted keelc supplies the strong definition at final link time.
-#if !defined(_WIN32)
-#if !defined(KEEL_STAGE1_ANALYZER_STUB)
-#define KEEL_STAGE1_ANALYZER_STUB
-extern "C" __attribute__((weak)) const char* keel_fn_stage1_analyze_snapshot(
-    const char*, int64_t, int64_t) {
-    return nullptr;
-}
-#endif
-#endif
-
 namespace keel::driver::detail {
 
 namespace fs = std::filesystem;

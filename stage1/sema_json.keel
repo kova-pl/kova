@@ -557,20 +557,29 @@ fn lint_push(st: CompilerState, output: i64, rule: String, code: String, message
 }
 
 fn lint_reference_target_count(st: CompilerState, target: i64) -> i64 {
+    if target < 0 { return 0 }
+    let target_file: String = svec_get(st.tok_files, target)
     let offset: i64 = token_offset(st, target)
     let mut count: i64 = 0
     let mut i: i64 = 0
     while i < ivec_len(st.snapshot_references) {
-        if ivec_get(st.snapshot_references, i + 4) == offset { count += 1 }
+        if ivec_get(st.snapshot_references, i + 4) == offset &&
+            str_eq(svec_get(st.snapshot_reference_strings, i / 8 * 5 + 2), target_file) {
+            count += 1
+        }
         i += 8
     }
     return count
 }
 
 fn lint_local_used(st: CompilerState, target: i64) -> bool {
+    if target < 0 { return false }
+    let target_file: String = svec_get(st.tok_files, target)
+    let target_offset: i64 = token_offset(st, target)
     let mut i: i64 = 0
     while i < ivec_len(st.snapshot_references) {
-        if ivec_get(st.snapshot_references, i + 4) == target &&
+        if ivec_get(st.snapshot_references, i + 4) == target_offset &&
+            str_eq(svec_get(st.snapshot_reference_strings, i / 8 * 5 + 2), target_file) &&
             str_eq(svec_get(st.snapshot_reference_strings, i / 8 * 5 + 4), "local") {
             return true
         }
@@ -588,12 +597,19 @@ fn lint_import_used(st: CompilerState, file: String, resolved: String) -> bool {
         let mut suffix: String = target_file
         while str_starts_with(suffix, "../") { suffix = str_slice(suffix, 3, str_len(suffix)) }
         if str_len(suffix) > 0 && str_eq(svec_get(st.snapshot_reference_strings, strings + 1), file) &&
-            lint_ends_with(resolved, suffix) {
+            lint_import_path_matches(resolved, suffix) {
             return true
         }
         i += 8
     }
     return false
+}
+
+fn lint_import_path_matches(resolved: String, suffix: String) -> bool {
+    if str_eq(resolved, suffix) { return true }
+    if str_len(suffix) + 1 > str_len(resolved) { return false }
+    if !lint_ends_with(resolved, suffix) { return false }
+    return str_at(resolved, str_len(resolved) - str_len(suffix) - 1) == 47
 }
 
 fn lint_ends_with(s: String, suffix: String) -> bool {
@@ -714,18 +730,11 @@ fn lint_unused_imports(st: CompilerState, output: i64) {
         while i < svec_len(imports) {
             let positions: i64 = ivec_get(record, 3)
             let resolved: String = svec_get(ivec_get(record, 4), i)
-            let alias: String = svec_get(ivec_get(record, 5), i)
             let start: i64 = ivec_get(positions, i * 2)
-            let mut used: bool = lint_import_used(st, file, resolved)
-            if str_eq(resolved, "") && !str_eq(alias, "") {
-                let bounds: i64 = lint_file_tokens(st, file)
-                let mut t: i64 = ivec_get(bounds, 0)
-                while t < ivec_get(bounds, 1) {
-                    if ivec_get(st.tok_kinds, t) == 1 && str_eq(token_text(st, t), alias) && token_offset(st, t) > token_offset(st, start) {
-                        used = true
-                    }
-                    t += 1
-                }
+            let used: bool = lint_import_used(st, file, resolved)
+            if str_eq(resolved, "") {
+                i += 1
+                continue
             }
             if !used {
                 let path: String = svec_get(imports, i)
@@ -749,7 +758,7 @@ fn lint_unused_variables(st: CompilerState, output: i64) {
         let pos: i64 = ivec_get(st.snapshot_locals, i)
         let name: String = svec_get(st.snapshot_local_strings, i / 4 * 2)
         let offset: i64 = token_offset(st, pos)
-        if !str_eq(name, "_") && !str_starts_with(name, "_") && !lint_local_used(st, offset) {
+        if !str_eq(name, "_") && !str_starts_with(name, "_") && !lint_local_used(st, pos) {
             let mut file: String = ""
             if pos >= 0 { file = svec_get(st.tok_files, pos) }
             let line: i64 = token_line(st, pos)
@@ -837,28 +846,36 @@ fn lint_unreachable(st: CompilerState, output: i64) {
         let bounds: i64 = lint_file_tokens(st, file)
         let start: i64 = ivec_get(bounds, 0)
         let end: i64 = ivec_get(bounds, 1)
-        let mut depth: i64 = 0
+        let mut brace_depth: i64 = 0
+        let mut paren_depth: i64 = 0
+        let mut bracket_depth: i64 = 0
         let mut i: i64 = start
         while i < end {
             let kind: i64 = ivec_get(st.tok_kinds, i)
-            if kind == 123 { depth += 1 }
-            if kind == 125 { depth -= 1 }
+            if kind == 123 { brace_depth += 1 }
+            if kind == 125 { brace_depth -= 1 }
+            if kind == 40 { paren_depth += 1 }
+            if kind == 41 { paren_depth -= 1 }
+            if kind == 91 { bracket_depth += 1 }
+            if kind == 93 { bracket_depth -= 1 }
             if kind == 1 {
                 let keyword: String = token_text(st, i)
-                if str_eq(keyword, "return") || str_eq(keyword, "break") || str_eq(keyword, "continue") {
+                if brace_depth > 0 && paren_depth == 0 && bracket_depth == 0 &&
+                    lint_block_statement_start(st, i) &&
+                    (str_eq(keyword, "return") || str_eq(keyword, "break") || str_eq(keyword, "continue")) {
                     let line: i64 = token_line(st, i)
                     let mut j: i64 = i + 1
-                    let mut nested: i64 = depth
+                    let mut nested: i64 = brace_depth
                     while j < end {
                         let next: i64 = ivec_get(st.tok_kinds, j)
                         if next == 123 { nested += 1 }
                         if next == 125 {
-                            if nested == depth { break }
+                            if nested == brace_depth { break }
                             nested -= 1
                         }
                         let starts_statement: bool = next == 1 || next == 2 || next == 3 || next == 4 ||
                             next == 5 || next == 40 || next == 64 || next == 91
-                        if nested == depth && token_line(st, j) > line && starts_statement {
+                        if nested == brace_depth && token_line(st, j) > line && starts_statement {
                             lint_push(st, output, "unreachable_code", "W0105", "unreachable statement",
                                 file, token_line(st, j), ivec_get(st.tok_cols, j),
                                 str_len(token_text(st, j)), "", 0, 0, "")
@@ -872,6 +889,12 @@ fn lint_unreachable(st: CompilerState, output: i64) {
         }
         f += 1
     }
+}
+
+fn lint_block_statement_start(st: CompilerState, pos: i64) -> bool {
+    if pos <= 0 { return false }
+    let previous: i64 = ivec_get(st.tok_kinds, pos - 1)
+    return previous == 59 || previous == 123 || previous == 125
 }
 
 fn lint_shadowed_bindings(st: CompilerState, output: i64) {

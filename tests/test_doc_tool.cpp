@@ -20,13 +20,6 @@
 #include <unistd.h>
 #endif
 
-// The private Stage-0 test binary does not self-host Stage-1. The bridge keeps a
-// weak reference to this generated symbol so the same driver library can link
-// without embedding the full self-hosted compiler.
-extern "C" const char* keel_fn_stage1_analyze_snapshot(const char*, int64_t, int64_t) {
-    return nullptr;
-}
-
 namespace {
 
 namespace fs = std::filesystem;
