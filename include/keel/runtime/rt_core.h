@@ -99,6 +99,54 @@ void keel_rt_enter_shared_write_lock(void);
 void keel_rt_exit_shared_write_lock(void);
 keel_trap_action_t keel_rt_evaluate_trap(const char* kind, const char* msg);
 
+/* ============================================================
+ * ErrorManager trap isolation (`.IsolateTask` vs `.PoisonAndAbort`)
+ * ============================================================ */
+
+/* Consulted with the running task's shared-write-lock depth. Returning
+ * KEEL_TRAP_ISOLATE_TASK unwinds to the enclosing isolation boundary when the
+ * task holds no shared write lock; the abort action is always fatal. */
+typedef int64_t (*keel_trap_handler_fn)(void* ctx, const char* kind, const char* msg,
+                                        int64_t holding_shared_lock);
+typedef int64_t (*keel_isolated_fn)(void* arg);
+
+/* Runs fn(arg) under an active ErrorManager trap boundary. If fn traps:
+ * - on_trap (or the innermost keel_err_mgr_push handler) decides the action.
+ * - KEEL_TRAP_ISOLATE_TASK with holding_lock == 0 unwinds cleanly, restores
+ *   the coroutine/thread mem and ctx scope depths saved at entry, records the
+ *   message for keel_rt_last_trap_message(), and returns 0 with *trapped_out=1.
+ * - KEEL_TRAP_POISON_AND_ABORT or holding_lock > 0 records the fatal packet
+ *   and exits 101.
+ * Boundaries nest; the innermost one catches the trap. */
+int64_t keel_rt_trap_try_call(keel_isolated_fn fn, void* arg,
+                              keel_trap_handler_fn on_trap, void* handler_ctx,
+                              int64_t* trapped_out);
+/* Thread/coroutine-local scoped ErrorManager push/pop for `with (err: ...)`.
+ * Handlers installed here take precedence over the try_call handler. */
+void keel_err_mgr_push(keel_trap_handler_fn on_trap, void* ctx);
+void keel_err_mgr_pop(void);
+/* Message of the most recent isolated trap on this execution, or "". */
+const char* keel_rt_last_trap_message(void);
+
+/* ============================================================
+ * Custom MemManager hook ABI
+ * ============================================================ */
+
+typedef void* (*keel_custom_alloc_fn)(void* state, int64_t size, int64_t align);
+typedef void (*keel_custom_destroy_fn)(void* state);
+typedef int64_t (*keel_custom_used_fn)(void* state);
+
+/* Registers a user-owned MemManager and returns a tagged handle suitable for
+ * keel_mem_push / `with (mem: ...)`. The runtime never frees `state`; it calls
+ * destroy_fn exactly once from keel_custom_mem_mgr_destroy (or
+ * keel_arena_destroy on the handle). alloc_fn must return 16-byte-aligned
+ * storage for `align == 16` and NULL when the quota is exhausted. */
+int64_t keel_custom_mem_mgr_create(void* state, keel_custom_alloc_fn alloc_fn,
+                                   keel_custom_destroy_fn destroy_fn,
+                                   keel_custom_used_fn used_fn);
+void keel_custom_mem_mgr_destroy(int64_t handle);
+int64_t keel_custom_mem_mgr_used(int64_t handle);
+
 #ifdef __cplusplus
 }
 #endif

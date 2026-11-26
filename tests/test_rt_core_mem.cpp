@@ -25,11 +25,19 @@
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #endif
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 extern "C" void* keel_arena_create(int64_t capacity);
 extern "C" void keel_arena_destroy(void* arena);
+extern "C" void* keel_arena_alloc(void* arena, int64_t size);
+extern "C" int64_t keel_arena_used(void* arena);
+extern "C" int64_t keel_arena_live(void* arena);
 extern "C" const char* keel_str_concat(const char* a, const char* b);
 extern "C" const char* keel_str_slice_cstr(const char* s, int64_t start, int64_t end);
+extern "C" void keel_trap(const char* msg);
 
 static void check(bool ok, const char* message) {
     if (!ok) {
@@ -1304,6 +1312,251 @@ static void test_deterministic_sim_replay() {
     check(first.hash != run_sim_replay(2026, 0x52).hash, "trace records simulated storage contents");
 }
 
+struct TrapProbe {
+    int handler_calls = 0;
+    const char* kind = nullptr;
+    const char* message = nullptr;
+    int64_t holding_lock = -1;
+    bool ran_after_trap = false;
+};
+
+static int64_t isolate_handler(void* ctx, const char* kind, const char* msg, int64_t holding_lock) {
+    auto& probe = *static_cast<TrapProbe*>(ctx);
+    ++probe.handler_calls;
+    probe.kind = kind;
+    probe.message = msg;
+    probe.holding_lock = holding_lock;
+    return KEEL_TRAP_ISOLATE_TASK;
+}
+
+static int64_t trap_boom(void* arg) {
+    if (arg) static_cast<TrapProbe*>(arg)->ran_after_trap = false;
+    keel_trap("boom");
+    if (arg) static_cast<TrapProbe*>(arg)->ran_after_trap = true;
+    return 99;
+}
+
+static int64_t return_forty_two(void*) {
+    return 42;
+}
+
+struct TrapScene {
+    keel_chunk_mgr_t* outer = nullptr;
+    keel_chunk_mgr_t* inner = nullptr;
+    const int* outer_context = nullptr;
+    const int* inner_context = nullptr;
+    TrapProbe probe;
+};
+
+static int64_t push_scopes_then_trap(void* arg) {
+    auto& scene = *static_cast<TrapScene*>(arg);
+    keel_mem_push(scene.inner);
+    keel_ctx_push(context_key, scene.inner_context);
+    return trap_boom(&scene.probe);
+}
+
+static void test_trap_isolation() {
+    int outer_value = 1;
+    int inner_value = 2;
+    TrapScene scene;
+    scene.outer = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    scene.inner = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    scene.outer_context = &outer_value;
+    scene.inner_context = &inner_value;
+    check(scene.outer && scene.inner, "create trap isolation scopes");
+
+    keel_mem_push(scene.outer);
+    keel_ctx_push(context_key, scene.outer_context);
+    int64_t trapped = -1;
+    const int64_t result = keel_rt_trap_try_call(push_scopes_then_trap, &scene, isolate_handler,
+                                                 &scene.probe, &trapped);
+    check(result == 0 && trapped == 1, "isolated trap returns zero and reports trapped");
+    check(!scene.probe.ran_after_trap && scene.probe.handler_calls == 1,
+          "longjmp skips the remainder of the trapping function");
+    check(scene.probe.kind && std::strcmp(scene.probe.kind, "RuntimeTrap") == 0 &&
+              scene.probe.message && std::strcmp(scene.probe.message, "boom") == 0 &&
+              scene.probe.holding_lock == 0, "handler observes kind, message, and lock depth");
+    check(std::strcmp(keel_rt_last_trap_message(), "boom") == 0, "last trap message is recorded");
+    check(keel_current_frame()->mem_mgr == scene.outer && keel_mem_current() == scene.outer &&
+              keel_ctx_get(context_key) == scene.outer_context,
+          "unwind restores nested mem and ctx scopes to the boundary entry depth");
+    keel_ctx_pop(context_key);
+    keel_mem_pop();
+    check(!keel_mem_has_scoped_arena() && !keel_ctx_get(context_key), "outer scopes pop normally");
+
+    trapped = -1;
+    check(keel_rt_trap_try_call(return_forty_two, nullptr, isolate_handler, &scene.probe, &trapped) == 42 &&
+              trapped == 0, "a non-trapping body returns its value");
+    trapped = -1;
+    check(keel_rt_trap_try_call(trap_boom, nullptr, nullptr, nullptr, &trapped) == 0 && trapped == 1 &&
+              std::strcmp(keel_rt_last_trap_message(), "boom") == 0,
+          "the default ErrorManager isolates when no handler is installed");
+    check(keel_rt_trap_try_call(trap_boom, nullptr, nullptr, nullptr, nullptr) == 0,
+          "a null trapped_out is allowed");
+
+    keel_chunk_mgr_dispose(scene.inner);
+    keel_chunk_mgr_dispose(scene.outer);
+}
+
+struct NestScene {
+    TrapProbe inner_probe;
+    TrapProbe outer_probe;
+    int64_t inner_result = -1;
+    int64_t inner_trapped = -1;
+};
+
+static int64_t nested_boundary(void* arg) {
+    auto& nest = *static_cast<NestScene*>(arg);
+    nest.inner_result = keel_rt_trap_try_call(trap_boom, nullptr, isolate_handler, &nest.inner_probe,
+                                              &nest.inner_trapped);
+    return 5;
+}
+
+static void test_nested_trap_isolation() {
+    NestScene nest;
+    int64_t trapped = -1;
+    const int64_t result = keel_rt_trap_try_call(nested_boundary, &nest, isolate_handler,
+                                                 &nest.outer_probe, &trapped);
+    check(result == 5 && trapped == 0 && nest.inner_result == 0 && nest.inner_trapped == 1,
+          "the innermost boundary catches the trap and the outer body continues");
+    check(nest.inner_probe.handler_calls == 1 && nest.outer_probe.handler_calls == 0,
+          "only the innermost ErrorManager is consulted");
+}
+
+static void test_err_mgr_scope() {
+    TrapProbe pushed;
+    TrapProbe boundary;
+    keel_err_mgr_push(isolate_handler, &pushed);
+    int64_t trapped = -1;
+    check(keel_rt_trap_try_call(trap_boom, nullptr, isolate_handler, &boundary, &trapped) == 0 &&
+              trapped == 1 && pushed.handler_calls == 1 && boundary.handler_calls == 0,
+          "with (err:) handler takes precedence over the try_call handler");
+    keel_err_mgr_pop();
+
+    trapped = -1;
+    check(keel_rt_trap_try_call(trap_boom, nullptr, isolate_handler, &boundary, &trapped) == 0 &&
+              trapped == 1 && pushed.handler_calls == 1 && boundary.handler_calls == 1,
+          "pop restores the boundary handler");
+}
+
+#if !defined(_WIN32)
+static int lock_probe_fd = -1;
+
+static int64_t lock_probe_handler(void* ctx, const char*, const char*, int64_t holding_lock) {
+    auto& probe = *static_cast<TrapProbe*>(ctx);
+    ++probe.handler_calls;
+    probe.holding_lock = holding_lock;
+    const char byte = holding_lock ? 'L' : 'N';
+    (void)!write(lock_probe_fd, &byte, 1);
+    return KEEL_TRAP_ISOLATE_TASK;
+}
+
+static void test_shared_write_lock_forces_abort() {
+    int fds[2];
+    check(pipe(fds) == 0, "create lock trap probe pipe");
+    const pid_t pid = fork();
+    check(pid >= 0, "fork lock trap child");
+    if (pid == 0) {
+        close(fds[0]);
+        lock_probe_fd = fds[1];
+        TrapProbe probe;
+        keel_rt_enter_shared_write_lock();
+        int64_t trapped = 0;
+        keel_rt_trap_try_call(trap_boom, nullptr, lock_probe_handler, &probe, &trapped);
+        _exit(0);
+    }
+    close(fds[1]);
+    char byte = 0;
+    check(read(fds[0], &byte, 1) == 1 && byte == 'L',
+          "handler sees the shared write lock before the abort decision");
+    close(fds[0]);
+    int status = 0;
+    check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 101,
+          "holding a shared write lock forces PoisonAndAbort (exit 101)");
+}
+#endif
+
+struct BumpState {
+    alignas(16) unsigned char storage[4096]{};
+    int64_t used = 0;
+    int64_t limit = 4096;
+    int allocs = 0;
+    int destroys = 0;
+};
+
+static void* bump_alloc(void* state, int64_t size, int64_t align) {
+    auto& bump = *static_cast<BumpState*>(state);
+    if (size <= 0) size = 1;
+    if (align <= 0) align = 1;
+    const int64_t base = (bump.used + align - 1) / align * align;
+    if (base > bump.limit || size > bump.limit - base) return nullptr;
+    ++bump.allocs;
+    bump.used = base + size;
+    return bump.storage + base;
+}
+
+static void bump_destroy(void* state) {
+    ++static_cast<BumpState*>(state)->destroys;
+}
+
+static int64_t bump_used(void* state) {
+    return static_cast<BumpState*>(state)->used;
+}
+
+static int64_t allocate_past_quota(void*) {
+    return static_cast<int64_t>(reinterpret_cast<uintptr_t>(keel_arena_alloc(nullptr, 4096)));
+}
+
+static void test_custom_mem_manager() {
+    BumpState bump;
+    const int64_t handle = keel_custom_mem_mgr_create(&bump, bump_alloc, bump_destroy, bump_used);
+    check(handle != 0 && (handle & 1) == 1 && keel_custom_mem_mgr_used(handle) == 0,
+          "custom MemManager handle is tagged and starts empty");
+
+    void* active = reinterpret_cast<void*>(static_cast<uintptr_t>(handle));
+    keel_mem_push(active);
+    check(keel_mem_current() == active && keel_mem_has_scoped_arena(),
+          "custom MemManager becomes the active context.mem handle");
+
+    auto* numbers = static_cast<int*>(keel_arena_alloc(nullptr, sizeof(int) * 4));
+    *numbers = 7;
+    char* text = keel_rt_alloc_cstr(8);
+    std::strcpy(text, "custom");
+    const char* joined = keel_str_concat("cu", "stom!");
+    check(reinterpret_cast<uintptr_t>(numbers) % 16 == 0 && bump.allocs == 3 &&
+              *numbers == 7 && std::strcmp(text, "custom") == 0 &&
+              std::strcmp(joined, "custom!") == 0,
+          "arena, cstr, and concat allocations route through the hook");
+    check(keel_custom_mem_mgr_used(handle) == bump.used && keel_arena_used(active) == bump.used &&
+              keel_arena_live(active) == 0,
+          "custom used counters are visible through the arena ABI");
+
+    const int64_t remaining = bump.limit - bump.used;
+    check(!keel_rt_alloc_cstr(static_cast<size_t>(remaining + 1)),
+          "quota exhaustion makes cstr allocation return null");
+    TrapProbe probe;
+    int64_t trapped = -1;
+    check(keel_rt_trap_try_call(allocate_past_quota, nullptr, isolate_handler, &probe, &trapped) == 0 &&
+              trapped == 1 && probe.handler_calls == 1 &&
+              std::strcmp(keel_rt_last_trap_message(), "MemManager budget exceeded") == 0,
+          "arena allocation past the custom quota traps inside the isolation boundary");
+
+    keel_mem_pop();
+    check(!keel_mem_has_scoped_arena() && keel_mem_current() != active,
+          "popping the custom MemManager restores ambient memory");
+    keel_custom_mem_mgr_destroy(handle);
+    check(bump.destroys == 1 && keel_custom_mem_mgr_used(handle) == -1,
+          "destroy invokes the hook once and invalidates the handle");
+    keel_custom_mem_mgr_destroy(handle);
+    check(bump.destroys == 1, "destroying an invalid handle is a no-op");
+
+    BumpState routed;
+    const int64_t arena_handle = keel_custom_mem_mgr_create(&routed, bump_alloc, bump_destroy, bump_used);
+    keel_arena_destroy(reinterpret_cast<void*>(static_cast<uintptr_t>(arena_handle)));
+    check(arena_handle != 0 && routed.destroys == 1 && keel_custom_mem_mgr_used(arena_handle) == -1,
+          "keel_arena_destroy routes tagged handles through the destroy hook");
+}
+
 int main() {
     test_thread_exit_with_cached_and_live_arenas();
     test_atomic_budget();
@@ -1330,4 +1583,11 @@ int main() {
     test_shared_string_arc();
     test_manual_clock_and_audit();
     test_deterministic_sim_replay();
+    test_trap_isolation();
+    test_nested_trap_isolation();
+    test_err_mgr_scope();
+#if !defined(_WIN32)
+    test_shared_write_lock_forces_abort();
+#endif
+    test_custom_mem_manager();
 }
