@@ -526,6 +526,10 @@ pub enum CryptoErr {
     System,
     BackendUnavailable,
     AuthenticationFailed,
+    InvalidToken,
+    UnsupportedAlgorithm,
+    Expired,
+    NotYetValid,
 }
 
 extern "c" fn keel_crypto_random_buffer(out: i64) -> i32
@@ -624,4 +628,106 @@ pub fn seal(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, plaintext: Byte
 
 pub fn open(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, ciphertext_with_tag: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
     return chacha20_poly1305(0, key, nonce, aad, ciphertext_with_tag)
+}
+
+extern "c" fn keel_crypto_jwt_signature(input: String, length: i64, secret: String, secret_len: i64, out: i64) -> i32
+extern "c" fn keel_crypto_jwt_verify_signature(token: String, token_len: i64, input_len: i64, secret: String, secret_len: i64) -> i32
+extern "c" fn keel_crypto_jwt_find_dot(text: String, length: i64, start: i64) -> i64
+extern "c" fn keel_crypto_jwt_base64url(encode: i32, text: String, length: i64, start: i64, end: i64, out: i64) -> i32
+extern "c" fn keel_crypto_jwt_compare_date(raw: String, length: i64, now: i64) -> i32
+
+fn jwt_byte(text: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(text, index) }
+}
+
+fn jwt_base64url_text(encode: i32, text: String, start: i64, end: i64) -> Result[String, CryptoErr] {
+    let count = end - start
+    if encode != 0 && count > 6917529027641081855 { return Err(CryptoErr.InvalidArgument) }
+    let capacity = if encode != 0 {
+        count / 3 * 4 + (if count % 3 == 0 { 0 } else { count % 3 + 1 })
+    } else {
+        count / 4 * 3 + count % 4 * 3 / 4
+    }
+    let bytes = try crypto_buffer(capacity)
+    defer bytes.destroy()
+    let status = unsafe { keel_crypto_jwt_base64url(encode, text, text.len, start, end, bytes.runtime_handle()) }
+    if status != 0 { return Err(CryptoErr.InvalidToken) }
+    let utf8 = bytes.to_str() catch |_| { return Err(CryptoErr.InvalidToken) }
+    return Ok(utf8)
+}
+
+fn jwt_validate_object(json: String) -> Result[void, CryptoErr] {
+    let root = json_get_path(json, "$") catch |_| { return Err(CryptoErr.InvalidToken) }
+    if jwt_byte(root.raw(), 0) != 123 { return Err(CryptoErr.InvalidToken) }
+    return Ok(void)
+}
+
+fn jwt_validate_header(header: String) -> Result[void, CryptoErr] {
+    let alg = json_get_path(header, "$.alg") catch |err| {
+        if err.reason == "field not found" { return Err(CryptoErr.UnsupportedAlgorithm) }
+        return Err(CryptoErr.InvalidToken)
+    }
+    let name = alg.as_string() catch |_| { return Err(CryptoErr.UnsupportedAlgorithm) }
+    if name != "HS256" { return Err(CryptoErr.UnsupportedAlgorithm) }
+
+    // Only ordinary base64url JWS is supported. Reject critical extensions
+    // and the unencoded-payload option.
+    match json_get_path(header, "$.crit") {
+        Ok(_) => { return Err(CryptoErr.InvalidToken) },
+        Err(_) => {},
+    }
+    match json_get_path(header, "$.b64") {
+        Ok(_) => { return Err(CryptoErr.InvalidToken) },
+        Err(_) => {},
+    }
+    return Ok(void)
+}
+
+fn jwt_check_date(payload: String, path: String, now: i64, expiration: bool) -> Result[void, CryptoErr] {
+    let claim = json_get_path(payload, path) catch |err| {
+        if err.reason == "field not found" { return Ok(void) }
+        return Err(CryptoErr.InvalidToken)
+    }
+    let raw = claim.raw()
+    let ordering = unsafe { keel_crypto_jwt_compare_date(raw, raw.len, now) }
+    if ordering == 2 { return Err(CryptoErr.InvalidToken) }
+    if expiration && ordering <= 0 { return Err(CryptoErr.Expired) }
+    if !expiration && ordering > 0 { return Err(CryptoErr.NotYetValid) }
+    return Ok(void)
+}
+
+// Use a high-entropy secret with at least 32 bytes for HS256.
+pub fn jwt_sign_hs256(payload_json: String, secret: String) -> Result[String, CryptoErr] {
+    if secret.len == 0 { return Err(CryptoErr.InvalidArgument) }
+    try jwt_validate_object(payload_json)
+    let encoded = try jwt_base64url_text(1, payload_json, 0, payload_json.len)
+    let input = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." ++ encoded
+    let buffer = try crypto_buffer(43)
+    defer buffer.destroy()
+    let status = unsafe { keel_crypto_jwt_signature(input, input.len, secret, secret.len, buffer.runtime_handle()) }
+    if status != 0 { return Err(crypto_err(status)) }
+    let signature = buffer.to_str() catch |_| { return Err(CryptoErr.System) }
+    return Ok(input ++ "." ++ signature)
+}
+
+pub fn jwt_verify_hs256(token: String, secret: String, now_unix_secs: i64) -> Result[String, CryptoErr] {
+    if secret.len == 0 { return Err(CryptoErr.InvalidArgument) }
+    let length = token.len
+    let first = unsafe { keel_crypto_jwt_find_dot(token, length, 0) }
+    if first < 0 { return Err(CryptoErr.InvalidToken) }
+    let second = unsafe { keel_crypto_jwt_find_dot(token, length, first + 1) }
+    if second < 0 { return Err(CryptoErr.InvalidToken) }
+
+    let header = try jwt_base64url_text(0, token, 0, first)
+    try jwt_validate_header(header)
+    let status = unsafe { keel_crypto_jwt_verify_signature(token, length, second, secret, secret.len) }
+    if status != 0 { return Err(crypto_err(status)) }
+
+    let payload = try jwt_base64url_text(0, token, first + 1, second)
+    try jwt_validate_object(payload)
+    if now_unix_secs > 0 {
+        try jwt_check_date(payload, "$.exp", now_unix_secs, true)
+        try jwt_check_date(payload, "$.nbf", now_unix_secs, false)
+    }
+    return Ok(payload)
 }

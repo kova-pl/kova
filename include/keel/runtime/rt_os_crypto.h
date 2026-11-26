@@ -102,6 +102,22 @@ int32_t keel_crypto_aead_buffer(int32_t seal, int64_t key, int64_t nonce, int64_
                                int64_t input, int64_t out);
 void keel_crypto_wipe_buffer(int64_t out);
 
+
+/* HS256 signs the exact compact JWS signing input. Output is the canonical
+ * 43-character base64url signature. Verification compares it in constant time. */
+int32_t keel_crypto_jwt_signature(const char* signing_input, int64_t input_len,
+                                  const char* secret, int64_t secret_len, int64_t out);
+int32_t keel_crypto_jwt_verify_signature(const char* token, int64_t token_len, int64_t input_len,
+                                         const char* secret, int64_t secret_len);
+int64_t keel_crypto_jwt_find_dot(const char* text, int64_t len, int64_t start);
+/* Encode or decode a segment into a caller-sized Bytes buffer using the
+ * unpadded RFC 4648 URL-safe alphabet. */
+int32_t keel_crypto_jwt_base64url(int32_t encode, const char* text, int64_t len,
+                                 int64_t start, int64_t end, int64_t out);
+/* Compare an exact JSON decimal to a positive Unix second. Returns -1, 0,
+ * 1 for the ordering or 2 for invalid input. */
+int32_t keel_crypto_jwt_compare_date(const char* text, int64_t len, int64_t now);
+
 #ifdef __cplusplus
 }
 #endif
