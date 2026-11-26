@@ -13,8 +13,8 @@
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/InlineCost.h>
 #include <llvm/Analysis/LazyValueInfo.h>
-#include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/Analysis/LoopInfo.h>
+#include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DIBuilder.h>
@@ -51,6 +51,7 @@
 #include <bit>
 #include <charconv>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <initializer_list>
 #include <limits>
@@ -2939,6 +2940,9 @@ private:
 class RuntimeCarrierQuery {
 public:
     explicit RuntimeCarrierQuery(llvm::Module& module) : module_(module) {
+        static_assert(sizeof(keel_current_carrier_t) == 2 * sizeof(void*));
+        static_assert(offsetof(keel_current_carrier_t, hooks) == sizeof(void*));
+        if (module_.getDataLayout().getPointerSizeInBits() != 64) return;
         const auto& triple = module_.getTargetTriple();
         auto& ctx = module_.getContext();
         auto* ptr = llvm::PointerType::getUnqual(ctx);
@@ -2958,7 +2962,8 @@ public:
         if (!existing) return true;
         const auto* fn = llvm::dyn_cast<llvm::Function>(existing);
         return fn && fn->isDeclaration() && fn->getFunctionType() == type_ &&
-               fn->getCallingConv() == llvm::CallingConv::C;
+               fn->getCallingConv() == llvm::CallingConv::C &&
+               (!indirect_ || fn->hasParamAttribute(0, llvm::Attribute::StructRet));
     }
 
     llvm::Value* is_coroutine(llvm::IRBuilder<>& builder) const {
@@ -2968,8 +2973,10 @@ public:
             auto& entry = builder.GetInsertBlock()->getParent()->getEntryBlock();
             llvm::IRBuilder<> allocas(&entry, entry.getFirstInsertionPt());
             auto* slot = allocas.CreateAlloca(result_, nullptr, "current.carrier");
+            const auto sret = llvm::Attribute::getWithStructRetType(module_.getContext(), result_);
+            llvm::cast<llvm::Function>(callee.getCallee())->addParamAttr(0, sret);
             auto* call = builder.CreateCall(callee, {slot});
-            call->addParamAttr(0, llvm::Attribute::getWithStructRetType(module_.getContext(), result_));
+            call->addParamAttr(0, sret);
             hooks = builder.CreateLoad(builder.getPtrTy(), builder.CreateStructGEP(result_, slot, 1));
         } else {
             hooks = builder.CreateExtractValue(builder.CreateCall(callee), 1);
