@@ -2,7 +2,8 @@
 
 package std.encoding
 
-import std.json
+import std.bytes.{Bytes, BytesErr}
+import std.internal.rt
 
 pub enum EncodingErr {
     InvalidLength,
@@ -18,6 +19,7 @@ enum ByteSource {
     Text,
     Hex,
     Base64,
+    BytesSource(Bytes),
 }
 
 // The bootstrap String ABI is NUL-terminated. Keep small binary values
@@ -28,6 +30,9 @@ pub struct ByteString {
     text: String,
     size: i64,
     packed: u128,
+    // Cached String payload address. `keel_str_byte_at` recomputes `strlen`
+    // per byte, which turns whole-buffer walks into O(N^2).
+    address: i64,
 }
 
 pub struct ByteReader {
@@ -67,12 +72,19 @@ impl ByteBuilder {
     }
 
     fn finish(self) -> ByteString {
-        return ByteString { source: ByteSource.Packed, text: "", size: self.size, packed: self.packed }
+        return ByteString { source: ByteSource.Packed, text: "", size: self.size, packed: self.packed, address: 0 }
     }
 }
 
 fn encoding_byte(s: String, index: i64) -> i64 {
-    return unsafe { keel_str_byte_at(s, index) }
+    if index < 0 || index >= s.len {
+        return -1
+    }
+    return byte_at_address(string_base(s), index)
+}
+
+fn byte_at_address(address: i64, index: i64) -> i64 {
+    return unsafe { ptr_load[u8](address, index) } as i64
 }
 
 fn encoding_snapshot(buffer: i64) -> String {
@@ -81,7 +93,11 @@ fn encoding_snapshot(buffer: i64) -> String {
 
 impl ByteString {
     pub fn from_str(s: String) -> ByteString {
-        return ByteString { source: ByteSource.Text, text: s, size: unsafe { keel_str_byte_len(s) }, packed: 0 }
+        return ByteString { source: ByteSource.Text, text: s, size: s.len, packed: 0, address: string_base(s) }
+    }
+
+    pub fn from_bytes(bytes: Bytes) -> ByteString {
+        return ByteString { source: ByteSource.BytesSource(bytes), text: "", size: bytes.len(), packed: 0, address: 0 }
     }
 
     pub fn len(self) -> i64 {
@@ -98,11 +114,26 @@ impl ByteString {
         }
         let byte = match self.source {
             ByteSource.Packed => (self.packed >> ((index * 8) as u128)) as u8,
-            ByteSource.Text => encoding_byte(self.text, index) as u8,
-            ByteSource.Hex => hex_pair(self.text, index * 2) as u8,
-            ByteSource.Base64 => base64_byte(self.text, index) as u8,
+            ByteSource.Text => byte_at_address(self.address, index) as u8,
+            ByteSource.Hex => hex_pair_at(self.address, index * 2) as u8,
+            ByteSource.Base64 => base64_byte_at(self.address, index) as u8,
+            ByteSource.BytesSource(bytes) => bytes.at(index) orelse 0,
         }
         return Some(byte)
+    }
+
+    pub fn to_bytes(self) -> Result[Bytes, BytesErr] {
+        let output = try Bytes.with_capacity(self.size)
+        let mut index = 0
+        while index < self.size {
+            let byte = self.at(index) orelse 0
+            output.push_byte(byte) catch |error| {
+                output.destroy()
+                return Err(error)
+            }
+            index += 1
+        }
+        return Ok(output)
     }
 
     // Convert NUL-free UTF-8 to String. Binary payloads remain in ByteString.
@@ -251,11 +282,12 @@ pub fn varint_decode_i64(input: ByteString) -> Result[i64, EncodingErr] {
 }
 
 pub fn crc32_str(s: String) -> u64 {
-    let len = unsafe { keel_str_byte_len(s) }
+    let len = s.len
+    let base = string_base(s)
     let mut crc: u32 = 0xffffffff
     let mut i = 0
     while i < len {
-        crc ^= encoding_byte(s, i) as u32
+        crc ^= byte_at_address(base, i) as u32
         let mut bit = 0
         while bit < 8 {
             let low = crc & 1
@@ -301,29 +333,39 @@ pub fn hex_encode_bytes(input: ByteString) -> String {
     return encoding_snapshot(buffer)
 }
 
-fn hex_pair(s: String, index: i64) -> i64 {
-    let high = hex_value(encoding_byte(s, index))
-    let low = hex_value(encoding_byte(s, index + 1))
+fn hex_pair_at(address: i64, index: i64) -> i64 {
+    let high = hex_value(byte_at_address(address, index))
+    let low = hex_value(byte_at_address(address, index + 1))
     return (high << 4) | low
 }
 
 pub fn hex_decode(s: String) -> Result[ByteString, EncodingErr] {
-    let len = unsafe { keel_str_byte_len(s) }
+    let len = s.len
     if len % 2 != 0 {
         return Err(EncodingErr.InvalidLength)
     }
+    let base = string_base(s)
     let mut i = 0
     while i < len {
-        if hex_pair(s, i) < 0 {
+        if hex_pair_at(base, i) < 0 {
             return Err(EncodingErr.InvalidCharacter)
         }
         i += 2
     }
-    return Ok(ByteString { source: ByteSource.Hex, text: s, size: len / 2, packed: 0 })
+    return Ok(ByteString { source: ByteSource.Hex, text: s, size: len / 2, packed: 0, address: base })
 }
 
 fn base64_digit(value: i64) -> i64 {
-    return encoding_byte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", value)
+    if value < 26 {
+        return 65 + value
+    }
+    if value < 52 {
+        return 97 + value - 26
+    }
+    if value < 62 {
+        return 48 + value - 52
+    }
+    return if value == 62 { 43 } else { 47 }
 }
 
 fn base64_value(ch: i64) -> i64 {
@@ -365,27 +407,28 @@ pub fn base64_encode_bytes(input: ByteString) -> String {
     return encoding_snapshot(buffer)
 }
 
-fn base64_byte(s: String, index: i64) -> i64 {
+fn base64_byte_at(address: i64, index: i64) -> i64 {
     let slot = index % 3
     let offset = index / 3 * 4 + slot
-    let high = base64_value(encoding_byte(s, offset))
-    let low = base64_value(encoding_byte(s, offset + 1))
+    let high = base64_value(byte_at_address(address, offset))
+    let low = base64_value(byte_at_address(address, offset + 1))
     return (high << (2 + slot * 2)) | (low >> (4 - slot * 2))
 }
 
 // RFC 4648 standard alphabet with required padding and zero pad bits.
 pub fn base64_decode(s: String) -> Result[ByteString, EncodingErr] {
-    let len = unsafe { keel_str_byte_len(s) }
+    let len = s.len
     if len % 4 != 0 {
         return Err(EncodingErr.InvalidLength)
     }
+    let base = string_base(s)
     let mut size = len / 4 * 3
     let mut i = 0
     while i < len {
-        let a = base64_value(encoding_byte(s, i))
-        let b = base64_value(encoding_byte(s, i + 1))
-        let third = encoding_byte(s, i + 2)
-        let fourth = encoding_byte(s, i + 3)
+        let a = base64_value(byte_at_address(base, i))
+        let b = base64_value(byte_at_address(base, i + 1))
+        let third = byte_at_address(base, i + 2)
+        let fourth = byte_at_address(base, i + 3)
         if a < 0 || b < 0 {
             return Err(EncodingErr.InvalidCharacter)
         }
@@ -412,7 +455,7 @@ pub fn base64_decode(s: String) -> Result[ByteString, EncodingErr] {
         }
         i += 4
     }
-    return Ok(ByteString { source: ByteSource.Base64, text: s, size: size, packed: 0 })
+    return Ok(ByteString { source: ByteSource.Base64, text: s, size: size, packed: 0, address: base })
 }
 
 pub struct CsvRow {
