@@ -1,0 +1,132 @@
+#!/bin/sh
+# Install the published Keel compiler for macOS arm64 or Linux x86_64.
+set -eu
+
+repo=${KEEL_REPO:-jihuayu/keel}
+version=${KEEL_VERSION:-v0.2.0}
+prefix=${KEEL_PREFIX:-"$HOME/.local"}
+
+usage() {
+    echo "usage: $0 [--version <vX.Y.Z>] [--prefix <dir>]" >&2
+    echo "env: KEEL_VERSION, KEEL_REPO, KEEL_PREFIX" >&2
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --version)
+            [ "$#" -ge 2 ] || { usage; exit 2; }
+            version=$2
+            shift 2
+            ;;
+        --prefix)
+            [ "$#" -ge 2 ] || { usage; exit 2; }
+            prefix=$2
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            usage
+            exit 2
+            ;;
+    esac
+done
+
+case "$version" in
+    v*) version_number=${version#v} ;;
+    *) version_number=$version; version="v$version" ;;
+esac
+case "$version_number" in
+    [0-9]*.[0-9]*.[0-9]*) ;;
+    *) echo "error: invalid version '$version'" >&2; exit 2 ;;
+esac
+
+os=$(uname -s)
+arch=$(uname -m)
+case "$os" in
+    Darwin)
+        [ "$arch" = arm64 ] || {
+            echo "error: macOS release packages support arm64 only (found $arch)" >&2
+            exit 1
+        }
+        platform=macos-arm64
+        ;;
+    Linux)
+        [ "$arch" = x86_64 ] || [ "$arch" = amd64 ] || {
+            echo "error: Linux release packages support x86_64 only (found $arch)" >&2
+            exit 1
+        }
+        platform=linux-x86_64
+        ;;
+    *)
+        echo "error: unsupported operating system '$os'" >&2
+        exit 1
+        ;;
+esac
+
+name="keel-$version_number-$platform"
+archive="$name.tar.gz"
+base="https://github.com/$repo/releases/download/$version"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/keel-install.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
+fetch() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$1" -o "$2"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q "$1" -O "$2"
+    else
+        echo "error: curl or wget is required" >&2
+        exit 1
+    fi
+}
+
+echo "Downloading $base/$archive"
+fetch "$base/$archive" "$tmp/$archive"
+fetch "$base/SHA256SUMS.txt" "$tmp/SHA256SUMS.txt"
+
+expected=$(awk -v name="$archive" '$2 == name { print $1; exit }' "$tmp/SHA256SUMS.txt")
+[ -n "$expected" ] || {
+    echo "error: $archive is not listed in SHA256SUMS.txt" >&2
+    exit 1
+}
+if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$tmp/$archive" | awk '{print $1}')
+else
+    actual=$(shasum -a 256 "$tmp/$archive" | awk '{print $1}')
+fi
+[ "$actual" = "$expected" ] || {
+    echo "error: SHA-256 mismatch for $archive" >&2
+    echo "  expected: $expected" >&2
+    echo "  actual:   $actual" >&2
+    exit 1
+}
+
+tar -xzf "$tmp/$archive" -C "$tmp"
+[ -x "$tmp/$name/bin/keelc" ] || {
+    echo "error: archive does not contain bin/keelc" >&2
+    exit 1
+}
+[ -f "$tmp/$name/lib/libkeel_rt.a" ] || {
+    echo "error: archive does not contain lib/libkeel_rt.a" >&2
+    exit 1
+}
+[ -d "$tmp/$name/std" ] || {
+    echo "error: archive does not contain std/" >&2
+    exit 1
+}
+
+install -d "$prefix/bin" "$prefix/lib/keel"
+install -m 755 "$tmp/$name/bin/keelc" "$prefix/bin/keelc"
+install -m 644 "$tmp/$name/lib/libkeel_rt.a" "$prefix/lib/keel/libkeel_rt.a"
+rm -rf "$prefix/lib/keel/std"
+cp -R "$tmp/$name/std" "$prefix/lib/keel/std"
+
+echo "Installed keelc $version_number into $prefix/bin/keelc"
+echo "Installed libkeel_rt.a and std/ into $prefix/lib/keel"
+case ":$PATH:" in
+    *":$prefix/bin:"*) ;;
+    *) echo "Add the compiler to PATH:"; echo "  export PATH=\"$prefix/bin:\$PATH\"" ;;
+esac
