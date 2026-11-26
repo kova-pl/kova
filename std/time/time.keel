@@ -2,9 +2,53 @@
 
 package std.time
 
+import std.bytes.{Bytes}
 import std.fmt
-import std.json
+import std.internal.rt
 import std.task
+
+// struct timeval is 8 bytes of seconds followed by microseconds. read_parts
+// copies the fields byte by byte, so it is correct whether the platform
+// stores the second field as i32 or i64.
+extern "c" fn gettimeofday(value: *mut u8, timezone: i64) -> i32
+
+fn read_unsigned_le(buffer: Bytes, start: i64, count: i64) -> u64 {
+    let mut value: u64 = 0
+    let mut index = 0
+    while index < count {
+        let byte = (buffer.at(start + index) orelse 0) as u64
+        value |= byte << ((index * 8) as u64)
+        index += 1
+    }
+    return value
+}
+
+struct WallClock {
+    seconds: i64,
+    micros: i64,
+}
+
+fn wall_clock_now() -> WallClock {
+    let buffer = Bytes.with_capacity(16) catch |_| { return WallClock { seconds: 0, micros: 0 } }
+    defer buffer.destroy()
+    let data = unsafe { keel_bytes_data(buffer.runtime_handle()) }
+    if unsafe { gettimeofday(data, 0) } != 0 {
+        return WallClock { seconds: 0, micros: 0 }
+    }
+    unsafe { keel_bytes_commit(buffer.runtime_handle(), 16) }
+    let seconds = read_unsigned_le(buffer, 0, 8) as i64
+    let micros = read_unsigned_le(buffer, 8, 4) as i64
+    return WallClock { seconds: seconds, micros: micros }
+}
+
+pub fn unix_now_secs() -> i64 {
+    return wall_clock_now().seconds
+}
+
+pub fn unix_now_ms() -> i64 {
+    let now = wall_clock_now()
+    return now.seconds * 1000 + now.micros / 1000
+}
 
 // An instant can only be obtained from the monotonic clock or arithmetic on
 // another instant. Its origin is unrelated to the Unix epoch.
@@ -53,8 +97,28 @@ impl Duration {
         return Duration.from_ns(millis * 1000000)
     }
 
+    pub fn from_millis(millis: i64) -> Duration {
+        return Duration.from_ns(millis * 1000000)
+    }
+
+    pub fn from_micros(micros: i64) -> Duration {
+        return Duration.from_ns(micros * 1000)
+    }
+
     pub fn from_secs(seconds: i64) -> Duration {
         return Duration.from_ns(seconds * 1000000000)
+    }
+
+    pub fn add(self, other: Duration) -> Duration {
+        return Duration.from_ns(self.nanos + other.nanos)
+    }
+
+    pub fn sub(self, other: Duration) -> Duration {
+        return Duration.from_ns(self.nanos - other.nanos)
+    }
+
+    pub fn mul(self, factor: i64) -> Duration {
+        return Duration.from_ns(self.nanos * factor)
     }
 
     pub fn as_ns(self) -> i64 {
@@ -65,8 +129,16 @@ impl Duration {
         return self.nanos / 1000000
     }
 
+    pub fn as_millis(self) -> i64 {
+        return self.nanos / 1000000
+    }
+
     pub fn as_secs(self) -> i64 {
         return self.nanos / 1000000000
+    }
+
+    pub fn as_secs_f64(self) -> f64 {
+        return (self.nanos as f64) / 1000000000.0
     }
 }
 
@@ -157,7 +229,7 @@ pub fn parse_rfc3339(s: String) -> Result[UtcDateTime, TimeErr] {
         if zone == 20 {
             return Err(TimeErr.InvalidSyntax)
         }
-        fraction = unsafe { keel_str_slice_cstr(s, 19, zone) }
+        fraction = byte_slice_raw(s, 19, zone)
     }
 
     let suffix = time_byte(s, zone)
@@ -301,10 +373,16 @@ fn datetime_from_civil(civil: UtcDateTime, nanos: i64) -> DateTime {
 }
 
 impl DateTime {
+    pub fn now() -> DateTime {
+        let now = wall_clock_now()
+        return datetime_from_civil(UtcDateTime.from_unix_secs(now.seconds), now.micros * 1000)
+    }
+
     pub fn parse_rfc3339(text: String) -> Result[DateTime, TimeErr] {
         let civil = try parse_rfc3339(text)
         let width = unsafe { keel_str_byte_len(civil.fraction) }
-        if width > 10 || time_byte(text, 10) != 84 || time_byte(text, 19 + width) == 122 {
+        let separator = time_byte(text, 10)
+        if width > 10 || (separator != 84 && separator != 116) {
             return Err(TimeErr.InvalidSyntax)
         }
         let mut nanos = if width == 0 { 0 } else { read_digits(civil.fraction, 1, width - 1) }
@@ -330,7 +408,7 @@ impl DateTime {
             let digits = pad_time_number(self.nanosecond, 9)
             let mut end = 9
             while time_byte(digits, end - 1) == 48 { end -= 1 }
-            fraction = "." ++ unsafe { keel_str_slice_cstr(digits, 0, end) }
+            fraction = "." ++ byte_slice_raw(digits, 0, end)
         }
         return self.civil(fraction).format_rfc3339()
     }
