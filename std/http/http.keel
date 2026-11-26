@@ -78,6 +78,16 @@ pub struct HttpResponse {
     pub body: String,
 }
 
+// Extra response headers are carried separately so the historical
+// HttpResponse { status, content_type, body } literals stay source compatible.
+// Use HttpResponse.with_header(), HttpResponse.redirect(), and the
+// respond_with_headers()/format_http_response_with_headers() entry points.
+pub struct HttpResponseWithHeaders {
+    pub response: HttpResponse,
+    // Pre-formatted `Name: Value\r\n` lines, with a trailing CRLF.
+    pub extra_headers: String,
+}
+
 impl HttpResponse {
     pub fn ok(body: String) -> HttpResponse {
         return HttpResponse { status: 200, content_type: "text/plain; charset=utf-8", body: body }
@@ -85,6 +95,14 @@ impl HttpResponse {
 
     pub fn json(body: String) -> HttpResponse {
         return HttpResponse { status: 200, content_type: "application/json", body: body }
+    }
+
+    pub fn json_with_status(status: i64, body: String) -> HttpResponse {
+        return HttpResponse { status: status, content_type: "application/json", body: body }
+    }
+
+    pub fn text(status: i64, body: String) -> HttpResponse {
+        return HttpResponse { status: status, content_type: "text/plain; charset=utf-8", body: body }
     }
 
     pub fn not_found(msg: String) -> HttpResponse {
@@ -97,6 +115,62 @@ impl HttpResponse {
 
     pub fn created(body: String) -> HttpResponse {
         return HttpResponse { status: 201, content_type: "text/plain; charset=utf-8", body: body }
+    }
+
+    pub fn try_redirect(status: i64, location: String) -> Result[HttpResponseWithHeaders, HttpErr] {
+        if status < 300 || status > 399 || !is_field_value(location) {
+            return Err(HttpErr.Malformed)
+        }
+        return Ok(HttpResponseWithHeaders {
+            response: HttpResponse { status: status, content_type: "text/plain; charset=utf-8", body: "" },
+            extra_headers: "Location: " ++ location ++ "\r\n",
+        })
+    }
+
+    // Invalid redirect targets produce a safe 400 response. Use
+    // try_redirect() when the caller needs to observe the rejection.
+    pub fn redirect(status: i64, location: String) -> HttpResponseWithHeaders {
+        return HttpResponse.try_redirect(status, location) catch |_| {
+            HttpResponseWithHeaders {
+                response: HttpResponse.bad_request("invalid redirect target"),
+                extra_headers: "",
+            }
+        }
+    }
+
+    pub fn try_with_header(self, name: String, value: String) -> Result[HttpResponseWithHeaders, HttpErr] {
+        if !is_token(name) || !is_field_value(value) {
+            return Err(HttpErr.Malformed)
+        }
+        return Ok(HttpResponseWithHeaders {
+            response: self,
+            extra_headers: name ++ ": " ++ value ++ "\r\n",
+        })
+    }
+
+    // Invalid header names or values are ignored. Use try_with_header() when
+    // the caller must distinguish a rejected header from an accepted one.
+    pub fn with_header(self, name: String, value: String) -> HttpResponseWithHeaders {
+        return self.try_with_header(name, value) catch |_| {
+            HttpResponseWithHeaders { response: self, extra_headers: "" }
+        }
+    }
+}
+
+impl HttpResponseWithHeaders {
+    pub fn try_header(self, name: String, value: String) -> Result[HttpResponseWithHeaders, HttpErr] {
+        if !is_token(name) || !is_field_value(value) {
+            return Err(HttpErr.Malformed)
+        }
+        return Ok(HttpResponseWithHeaders {
+            response: self.response,
+            extra_headers: self.extra_headers ++ name ++ ": " ++ value ++ "\r\n",
+        })
+    }
+
+    // Invalid header names or values are ignored.
+    pub fn header(self, name: String, value: String) -> HttpResponseWithHeaders {
+        return self.try_header(name, value) catch |_| { self }
     }
 }
 
@@ -149,6 +223,25 @@ fn same_header(name: String, lower: String) -> bool {
         let ch = http_byte(name, i)
         let folded = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
         if folded != http_byte(lower, i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn same_header_ci(left: String, right: String) -> bool {
+    let size = byte_len(left)
+    if size != byte_len(right) {
+        return false
+    }
+    let mut i = 0
+    while i < size {
+        let a = http_byte(left, i)
+        let b = http_byte(right, i)
+        let folded_a = if a >= 65 && a <= 90 { a + 32 } else { a }
+        let folded_b = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if folded_a != folded_b {
             return false
         }
         i += 1
@@ -508,7 +601,12 @@ fn reason_phrase(status: i64) -> String {
         201 => "Created",
         204 => "No Content",
         205 => "Reset Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
         304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -530,24 +628,69 @@ fn validate_response(response: HttpResponse, size: i64) -> Result[void, HttpErr]
     return check_body_length(size, -1)
 }
 
+fn response_header_managed(name: String) -> bool {
+    return same_header(name, "content-type") || same_header(name, "content-length") ||
+        same_header(name, "transfer-encoding") || same_header(name, "connection")
+}
+
+// Response headers are raw `Name: Value\r\n` lines, with a trailing CRLF.
+// Framing and content-type fields are managed by the response serializer.
+fn validate_response_extra_headers(headers: String) -> Result[void, HttpErr] {
+    let size = byte_len(headers)
+    if size == 0 {
+        return Ok(void)
+    }
+    if size > max_head_bytes() || !ends_with(headers, "\r\n") {
+        return Err(HttpErr.Malformed)
+    }
+    let mut offset = 0
+    while offset < size {
+        let lf = unsafe { keel_http_wire_find_octet(headers, offset, size, 10) }
+        if lf <= offset || unsafe { keel_http_wire_octet(headers, lf - 1) } != 13 {
+            return Err(HttpErr.Malformed)
+        }
+        let end = lf - 1
+        let colon = unsafe { keel_http_wire_find_octet(headers, offset, end, 58) }
+        if colon <= offset {
+            return Err(HttpErr.Malformed)
+        }
+        let name = http_slice(headers, offset, colon)
+        if response_header_managed(name) || !is_token(name) || !is_field_value(http_slice(headers, colon + 1, end)) {
+            return Err(HttpErr.Malformed)
+        }
+        offset = lf + 1
+    }
+    return Ok(void)
+}
+
 pub fn format_http_response_with_connection(response: HttpResponse, keep_alive: bool) -> Result[String, HttpErr] {
     return format_response_wire(response, keep_alive, false, "")
 }
 
 fn format_response_wire(response: HttpResponse, keep_alive: bool, head_only: bool, allow: String) -> Result[String, HttpErr] {
+    return format_response_wire_headers(response, "", keep_alive, head_only, allow)
+}
+
+fn format_response_wire_headers(response: HttpResponse, extra_headers: String,
+    keep_alive: bool, head_only: bool, allow: String) -> Result[String, HttpErr] {
     let status = response.status
     let size = byte_len(response.body)
     try validate_response(response, size)
+    try validate_response_extra_headers(extra_headers)
     let content_type = if response.content_type == "" { "" } else { "Content-Type: " ++ response.content_type ++ "\r\n" }
     let length = if no_content(status) && status != 205 { "" } else { "Content-Length: " ++ fmt_i64(size) ++ "\r\n" }
     if !is_field_value(allow) { return Err(HttpErr.Malformed) }
     let allow_line = if allow == "" { "" } else { "Allow: " ++ allow ++ "\r\n" }
     let head = "HTTP/1.1 " ++ fmt_i64(status) ++ " " ++ reason_phrase(status) ++ "\r\n" ++
-        content_type ++ length ++ allow_line ++ connection_line(keep_alive) ++ "\r\n"
+        content_type ++ length ++ extra_headers ++ allow_line ++ connection_line(keep_alive) ++ "\r\n"
     if byte_len(head) > max_head_bytes() {
         return Err(HttpErr.MessageTooLarge)
     }
     return Ok(if size == 0 || head_only { head } else { head ++ response.body })
+}
+
+pub fn format_http_response_with_headers(response: HttpResponseWithHeaders) -> Result[String, HttpErr] {
+    return format_response_wire_headers(response.response, response.extra_headers, true, false, "")
 }
 
 // The String HTTP API is text-only. The transport rejects NUL before any
@@ -945,6 +1088,16 @@ impl HttpKeepAliveConn {
         return Ok(void)
     }
 
+    pub fn respond_with_headers(self, resp: HttpResponseWithHeaders, keep_alive: bool) -> Result[void, HttpErr] {
+        let flags = self.socket.request_flags()
+        if flags < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
+        let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
+        let raw = try format_response_wire_headers(resp.response, resp.extra_headers, keep, (flags & 2) != 0, "")
+        try self.socket.send(raw)
+        self.socket.finish_response(keep, resp.response.status)
+        return Ok(void)
+    }
+
     pub fn respond_routed(self, result: RoutedResponse, keep_alive: bool) -> Result[void, HttpErr] {
         if result.allow == "" { return self.respond(result.response, keep_alive) }
         let flags = self.socket.request_flags()
@@ -1037,6 +1190,18 @@ impl HttpClientConn {
         return Ok(if content_type == "" { headers } else { headers ++ "\r\nContent-Type: " ++ content_type })
     }
 
+    fn request_headers(self, extra_headers: String, content_type: String) -> Result[String, HttpErr] {
+        let base = try self.request_head(content_type)
+        let mut end = byte_len(extra_headers)
+        while end >= 2 && http_byte(extra_headers, end - 2) == 13 && http_byte(extra_headers, end - 1) == 10 {
+            end -= 2
+        }
+        let extra = if end == byte_len(extra_headers) { extra_headers } else { http_slice(extra_headers, 0, end) }
+        let headers = if extra == "" { base } else { base ++ "\r\n" ++ extra }
+        try inspect_headers(headers)
+        return Ok(headers)
+    }
+
     fn exchange(self, wire: String, method: String) -> Result[HttpResponse, HttpErr] {
         try self.socket.send(wire)
         let response = self.receive(method) catch |error| {
@@ -1057,6 +1222,17 @@ impl HttpClientConn {
 
     pub fn request(self, method: String, path: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
         return self.request_with_connection(method, path, content_type, body, true)
+    }
+
+    // extra_headers contains pre-formatted `Name: Value\r\n` lines. A single
+    // trailing CRLF is optional. Invalid lines are rejected before I/O.
+    pub fn request_with_headers(self, method: String, path: String, extra_headers: String,
+        content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
+        try self.socket.check()
+        let headers = try self.request_headers(extra_headers, content_type)
+        let parts = split_target(path)
+        let request = HttpRequest { method: method, path: parts.path, query: parts.query, headers: headers, body: body }
+        return self.exchange(try format_http_request_with_connection(request, true), method)
     }
 
     pub fn request_chunked(self, method: String, path: String, content_type: String,
@@ -1086,6 +1262,101 @@ impl HttpClientConn {
 
 pub struct HttpClient {}
 
+struct HttpUrl {
+    secure: bool,
+    host: String,
+    port: i64,
+    path: String,
+}
+
+fn http_url_digit(ch: i64) -> bool {
+    return ch >= 48 && ch <= 57
+}
+
+fn http_url_port(text: String) -> Result[i64, HttpErr] {
+    if text == "" {
+        return Err(HttpErr.InvalidPort)
+    }
+    let size = byte_len(text)
+    if size > 5 {
+        return Err(HttpErr.InvalidPort)
+    }
+    let mut value = 0
+    let mut i = 0
+    while i < size {
+        let ch = http_byte(text, i)
+        if !http_url_digit(ch) {
+            return Err(HttpErr.InvalidPort)
+        }
+        value = value * 10 + (ch - 48)
+        i += 1
+    }
+    if value <= 0 || value > 65535 {
+        return Err(HttpErr.InvalidPort)
+    }
+    return Ok(value)
+}
+
+fn http_url_safe(text: String) -> bool {
+    let size = byte_len(text)
+    let mut i = 0
+    while i < size {
+        let ch = http_byte(text, i)
+        if ch <= 32 || ch == 127 || ch == 35 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Parse http://host[:port][/path][?query] and https:// equivalents.
+fn parse_http_url(url: String) -> Result[HttpUrl, HttpErr] {
+    if !http_url_safe(url) {
+        return Err(HttpErr.Malformed)
+    }
+    let secure = starts_with(url, "https://")
+    let start = if secure { 8 } else if starts_with(url, "http://") { 7 } else { return Err(HttpErr.Malformed) }
+    let size = byte_len(url)
+    if start == size {
+        return Err(HttpErr.Malformed)
+    }
+    let slash = find_byte_offset(url, "/", start) orelse size
+    let question = find_byte_offset(url, "?", start) orelse size
+    let authority_end = if slash < question { slash } else { question }
+    let authority = http_slice(url, start, authority_end)
+    if authority == "" {
+        return Err(HttpErr.Malformed)
+    }
+    let mut host = authority
+    let mut port = if secure { 443 } else { 80 }
+    if starts_with(authority, "[") {
+        let bracket = find_byte_offset(authority, "]", 1) orelse { return Err(HttpErr.Malformed) }
+        host = http_slice(authority, 1, bracket)
+        if host == "" {
+            return Err(HttpErr.Malformed)
+        }
+        if bracket + 1 < byte_len(authority) {
+            if http_byte(authority, bracket + 1) != 58 {
+                return Err(HttpErr.Malformed)
+            }
+            port = try http_url_port(http_slice(authority, bracket + 2, byte_len(authority)))
+        }
+    } else {
+        let colon = find_byte_offset(authority, ":", 0) orelse byte_len(authority)
+        host = http_slice(authority, 0, colon)
+        if host == "" {
+            return Err(HttpErr.Malformed)
+        }
+        if colon < byte_len(authority) {
+            port = try http_url_port(http_slice(authority, colon + 1, byte_len(authority)))
+        }
+    }
+    let tail = http_slice(url, authority_end, size)
+    let path = if tail == "" { "/" } else if starts_with(tail, "?") { "/" ++ tail } else { tail }
+    return Ok(HttpUrl { secure: secure, host: host, port: port, path: path })
+}
+
 impl HttpClient {
     fn exchange(port: i64, method: String, path: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
         let conn = try HttpClientConn.connect_loopback(port)
@@ -1100,6 +1371,34 @@ impl HttpClient {
     pub fn post_loopback(port: i64, path: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
         return HttpClient.exchange(port, "POST", path, content_type, body)
     }
+
+    fn open_url(url: String) -> Result[HttpUrl, HttpErr] {
+        return parse_http_url(url)
+    }
+
+    pub fn get_url(url: String) -> Result[HttpResponse, HttpErr] {
+        let target = try HttpClient.open_url(url)
+        if target.secure {
+            let conn = try HttpClientConn.connect_tls(target.host, target.port, TlsClientConfig.create(target.host))
+            defer conn.close()
+            return conn.request("GET", target.path, "", "")
+        }
+        let conn = try HttpClientConn.connect(target.host, target.port)
+        defer conn.close()
+        return conn.request("GET", target.path, "", "")
+    }
+
+    pub fn post_url(url: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
+        let target = try HttpClient.open_url(url)
+        if target.secure {
+            let conn = try HttpClientConn.connect_tls(target.host, target.port, TlsClientConfig.create(target.host))
+            defer conn.close()
+            return conn.request("POST", target.path, content_type, body)
+        }
+        let conn = try HttpClientConn.connect(target.host, target.port)
+        defer conn.close()
+        return conn.request("POST", target.path, content_type, body)
+    }
 }
 
 // An accepted connection has one owner. Respond or close it once.
@@ -1112,6 +1411,11 @@ impl HttpConn {
     pub fn respond(self, response: HttpResponse) -> Result[void, HttpErr] {
         defer self.conn.close()
         return self.conn.respond(response, false)
+    }
+
+    pub fn respond_with_headers(self, response: HttpResponseWithHeaders) -> Result[void, HttpErr] {
+        defer self.conn.close()
+        return self.conn.respond_with_headers(response, false)
     }
 
     pub fn close(mut self) -> void {
@@ -1298,7 +1602,10 @@ fn http_handshake_config(mut config: TlsServerConfig, timeout_ns: u64) -> TlsSer
 
 fn http_serve_exchange(conn: HttpKeepAliveConn, handler: HttpServeHandler, state: i64) -> bool {
     // The request arena holds the wire frame, parsed fields and response.
-    let arena = ArenaMgr.create(8 * max_message_bytes())
+    // ArenaMgr's budget is a cap; chunks grow on demand, so one message-sized
+    // cap avoids the historical 8x over-reservation without allocating it up
+    // front.
+    let arena = ArenaMgr.create(max_message_bytes())
     defer arena.destroy()
     with (mem: arena) {
         let next = conn.next_request() catch |_| { return false }
@@ -1400,13 +1707,13 @@ struct HttpHeaderValue {
     next: i64,
 }
 
-fn find_http_header(headers: String, lower_name: String, start: i64) -> Option[HttpHeaderValue] {
+fn find_http_header(headers: String, name: String, start: i64) -> Option[HttpHeaderValue] {
     let size = byte_len(headers)
     let mut offset = start
     while offset < size {
         let end = find_byte_offset(headers, "\r\n", offset) orelse size
         let colon = find_byte_offset(headers, ":", offset) orelse { return None }
-        if colon < end && same_header(http_slice(headers, offset, colon), lower_name) {
+        if colon < end && same_header_ci(http_slice(headers, offset, colon), name) {
             return Some(HttpHeaderValue { value: trim_ows(http_slice(headers, colon + 1, end)), next: end + 2 })
         }
         offset = end + 2
@@ -1414,9 +1721,9 @@ fn find_http_header(headers: String, lower_name: String, start: i64) -> Option[H
     return None
 }
 
-// Names supplied by the caller are lowercase ASCII.
-pub fn header_value(headers: String, lower_name: String) -> Option[String] {
-    let field = find_http_header(headers, lower_name, 0) orelse { return None }
+// Header names are matched case-insensitively.
+pub fn header_value(headers: String, name: String) -> Option[String] {
+    let field = find_http_header(headers, name, 0) orelse { return None }
     return Some(field.value)
 }
 
@@ -1641,6 +1948,10 @@ impl HttpRouter {
         self.route("PUT", pattern, handler)
     }
 
+    pub fn patch(mut self, pattern: String, handler: HttpHandler) -> void {
+        self.route("PATCH", pattern, handler)
+    }
+
     pub fn delete(mut self, pattern: String, handler: HttpHandler) -> void {
         self.route("DELETE", pattern, handler)
     }
@@ -1705,6 +2016,65 @@ impl HttpRouter {
             }
         }
         return RoutedResponse { response: response, allow: "" }
+    }
+
+    // Dispatch a dynamic HttpRouter.new() route table through middleware.
+    // The route handler runs after before hooks and before after hooks.
+    pub fn handle_with_middleware(self, request: HttpRequest, chain: MiddlewareChain) -> RoutedResponse {
+        let routes = match self.dyn_routes {
+            Some(found) => found,
+            None => {
+                return RoutedResponse {
+                    response: HttpResponse.not_found("Not Found"),
+                    allow: "",
+                }
+            },
+        }
+        let mut chosen: Option[ClosureRoute] = None
+        let mut best = -1
+        let mut methods = 0
+        let mut extra_allow = ""
+        let mut path_matched = false
+        let mut index = 0
+        while index < routes.len() {
+            let route = routes.iter_get(index)
+            index += 1
+            let score = http_route_score(route.pattern, request.path)
+            if score < 0 { continue }
+            path_matched = true
+            let bit = http_method_bit(route.method)
+            if bit != 0 {
+                methods = methods | bit
+            } else {
+                extra_allow = http_allow_add(extra_allow, route.method)
+            }
+            if route.method == request.method && score > best {
+                best = score
+                chosen = Some(route)
+            }
+        }
+        let selected = chosen orelse {
+            if path_matched {
+                let standard = http_method_allow(methods)
+                let allow = if extra_allow == "" { standard }
+                    else if standard == "" { extra_allow }
+                    else { standard ++ ", " ++ extra_allow }
+                let route = RouteMatch {
+                    status: 405, route_id: 0, params: RouteParams { pattern: "", path: request.path },
+                    methods: methods,
+                }
+                return chain.run_invoke(request, route, RouteInvoker.None, allow)
+            }
+            let route = RouteMatch {
+                status: 404, route_id: 0, params: RouteParams { pattern: "", path: request.path }, methods: 0,
+            }
+            return chain.run_invoke(request, route, RouteInvoker.None, "")
+        }
+        let route = RouteMatch {
+            status: 200, route_id: index, params: RouteParams { pattern: selected.pattern, path: request.path },
+            methods: http_method_bit(selected.method),
+        }
+        return chain.run_invoke(request, route, RouteInvoker.Closure(selected), "")
     }
 
     pub fn destroy(mut self) -> void {
@@ -1776,6 +2146,12 @@ pub struct RoutedResponse {
     pub allow: String,
 }
 
+enum RouteInvoker {
+    None,
+    Handler(HttpRouteHandler),
+    Closure(ClosureRoute),
+}
+
 pub struct MiddlewareChain {
     hooks: []HttpMiddleware,
     recover: HttpRecover,
@@ -1790,6 +2166,11 @@ impl MiddlewareChain {
     }
 
     fn run(self, request: HttpRequest, route: RouteMatch, handler: HttpRouteHandler) -> RoutedResponse {
+        return self.run_invoke(request, route, RouteInvoker.Handler(handler), "")
+    }
+
+    fn run_invoke(self, request: HttpRequest, route: RouteMatch, invoker: RouteInvoker,
+        forced_allow: String) -> RoutedResponse {
         let mut state = MiddlewareContext { request: request, request_id: "", started_ns: monotonic_now_ns() }
         let mut index = 0
         let mut reply: Option[HttpResponse] = None
@@ -1807,8 +2188,22 @@ impl MiddlewareChain {
             } else if route.status == 405 {
                 HttpResponse { status: 405, content_type: "text/plain; charset=utf-8", body: "Method Not Allowed" }
             } else {
-                let recover = self.recover
-                handler(route, state) catch |error| { recover(state, error) }
+                match invoker {
+                    RouteInvoker.Handler(handler) => {
+                        let recover = self.recover
+                        handler(route, state) catch |error| { recover(state, error) }
+                    },
+                    RouteInvoker.Closure(route_closure) => {
+                        let recover = self.recover
+                        route_closure.handler(state.request, route.params) catch |error| { recover(state, error) }
+                    },
+                    RouteInvoker.None => {
+                        HttpResponse {
+                            status: 500, content_type: "text/plain; charset=utf-8",
+                            body: "Internal Server Error",
+                        }
+                    },
+                }
             }
         }
         while index > 0 {
@@ -1816,6 +2211,8 @@ impl MiddlewareChain {
             let after = self.hooks[index].after
             response = after(state, response)
         }
-        return RoutedResponse { response: response, allow: if route.status == 405 && response.status == 405 { route.allow() } else { "" } }
+        let allow = if forced_allow != "" && response.status == 405 { forced_allow }
+            else if route.status == 405 && response.status == 405 { route.allow() } else { "" }
+        return RoutedResponse { response: response, allow: allow }
     }
 }
