@@ -1735,6 +1735,120 @@ fn main() -> i64 {
     }
 }
 
+void test_llvm_integer_range_proofs() {
+    const keel::SourceFile source("range_proofs.keel", R"(
+extern "c" fn getchar() -> i32
+
+@inline(never) fn bounded(input: u32, limit: i64) -> i64 {
+    let table: [16]i64 = [13, 72, 31, 91, 7, 45, 82, 11, 53, 23, 12, 9, 6, 3, 11, 5]
+    let end = (limit & 3) + 5
+    let mut acc = input as i64
+    for i in 0..end {
+        let slot = (4 * i + 3) % 16
+        let salt = table[(slot + 1) % 16] & 3
+        acc = ((acc ^ (acc >> 7)) * 33 + i + salt) & 0x7fffffff
+    }
+    return acc
+}
+@inline(never) fn rotate(x: u32, n: u32) -> u32 {
+    if n == 0 || n >= 32 { return x }
+    return (x >> n) | (x << ((32 as u32) - n))
+}
+@inline(never) fn add(a: i64, b: i64) -> i64 { return a + b }
+@inline(never) fn sub(a: i64, b: i64) -> i64 { return a - b }
+@inline(never) fn mul(a: i64, b: i64) -> i64 { return a * b }
+@inline(never) fn umul(a: u64, b: u64) -> u64 { return a * b }
+@inline(never) fn index(i: i64) -> i64 {
+    let a: [4]i64 = [13, 22, 17, 91]
+    return a[i]
+}
+@inline(never) fn remainder(x: i64) -> i64 { return x % 16 }
+@inline(never) fn last_next(limit: i64) -> i64 {
+    let mut last = -1
+    for i in 0..limit { last = i + 1 }
+    return last
+}
+@inline(never) fn count_inclusive(lo: i64, hi: i64) -> i64 {
+    let mut count = 0
+    for i in lo..=hi { count = count.wrapping_add(1) }
+    return count
+}
+fn main() -> i64 {
+    let mode = unsafe { getchar() }
+    if mode == 49 { return add(9223372036854775807, 1) }
+    if mode == 50 { return sub(-9223372036854775808, 1) }
+    if mode == 51 { return mul(9223372036854775807, 2) }
+    if mode == 52 { return index(-1) }
+    if mode == 53 { return index(4) }
+    if mode == 54 { return index(remainder(-1)) }
+    if mode == 55 { return umul(18446744073709551615, 2) as i64 }
+    assert_eq(remainder(-1), -1)
+    assert_eq(last_next(0), -1)
+    assert_eq(last_next(5), 5)
+    assert_eq(count_inclusive(9223372036854775806, 9223372036854775807), 2)
+    assert_eq(count_inclusive(1, 0), 0)
+    assert_eq(rotate(2, 1) as i64, 1)
+    assert_eq(rotate(2, 32) as i64, 2)
+    print_i64(bounded(mode as u32, mode as i64))
+    return 0
+}
+)");
+    keel::DiagEngine diag;
+    keel::AstContext ast;
+    const auto tokens = keel::Lexer(source, diag).tokenize();
+    const auto file = keel::Parser(source, tokens, ast, diag).parse_file();
+    const auto sema = keel::sema::Checker(ast, diag).check(file);
+    if (diag.has_errors()) diag.emit_human(source, std::cerr);
+    check(!diag.has_errors(), "integer range fixture type checks");
+    if (diag.has_errors()) return;
+    const auto module = keel::ir::Lowerer(ast, sema).lower(file);
+    const TestSources outputs("range_proofs");
+    std::string debug_ir, release_ir;
+    const auto debug = emit_and_link_optimization_fixture(module, outputs, 0, debug_ir);
+    const auto release = emit_and_link_optimization_fixture(module, outputs, 3, release_ir);
+    if (debug.empty() || release.empty()) return;
+
+    const auto bounded = llvm_function_body(release_ir, "keel_fn_bounded");
+    const auto rotate = llvm_function_body(release_ir, "keel_fn_rotate");
+    const auto last_next = llvm_function_body(release_ir, "keel_fn_last_next");
+    check(!bounded.empty() && bounded.find("with.overflow") == std::string_view::npos &&
+          bounded.find("keel_trap") == std::string_view::npos,
+          "O3 proves every check in bounded indexing and masked arithmetic");
+    check(!last_next.empty() && last_next.find("keel_trap") == std::string_view::npos,
+          "a half-open induction increment fits even with a dynamic limit");
+    check(rotate.find("@llvm.fshr.i32") != std::string_view::npos &&
+          rotate.find("keel_trap") == std::string_view::npos,
+          "bounded rotate uses a funnel shift without shift traps");
+    for (const auto* name : {"keel_fn_add", "keel_fn_sub", "keel_fn_mul", "keel_fn_umul", "keel_fn_index"})
+        check(llvm_function_body(release_ir, name).find("keel_trap") != std::string_view::npos,
+              "unchecked input still has a reachable trap in O3");
+
+    const std::string_view expected[] = {
+        "", "integer overflow", "integer overflow", "integer overflow", "array index out of bounds",
+        "array index out of bounds", "array index out of bounds", "integer overflow",
+    };
+    for (unsigned i = 0; i < std::size(expected); ++i) {
+        const auto mode = std::to_string(i);
+        const auto input = outputs.put("mode", mode);
+        const auto run = [&](const std::string& exe, int& status) {
+            return run_and_capture("\"" + exe + "\" < \"" + input + "\" 2>&1", status);
+        };
+        int debug_status = -1, release_status = -1;
+        const auto debug_output = run(debug, debug_status);
+        const auto release_output = run(release, release_status);
+        check(debug_status == release_status && (debug_status == 0) == expected[i].empty(),
+              ("O0 and O3 exit identically for input " + mode).c_str());
+        if (expected[i].empty()) {
+            check(!debug_output.empty() && debug_output == release_output,
+                  "both levels produce the same checksum and correctly handle zero trips");
+        } else {
+            check(debug_output.find(expected[i]) != std::string::npos &&
+                  release_output.find(expected[i]) != std::string::npos,
+                  ("both levels report the expected trap for input " + mode).c_str());
+        }
+    }
+}
+
 void test_target_abi_descriptor() {
     using namespace keel::codegen;
     const TargetDescriptor mac{"arm64-apple-macosx14.0", "macos", "aarch64", "darwin-aapcs64", 64};
@@ -3773,6 +3887,7 @@ int main() {
     test_context_slot_types_and_override_folding();
     test_llvm_optimization_levels();
     test_llvm_constant_arrays();
+    test_llvm_integer_range_proofs();
     test_target_abi_descriptor();
     test_kir_backend_c_abi();
     test_kir_v2_structs_and_scalars();

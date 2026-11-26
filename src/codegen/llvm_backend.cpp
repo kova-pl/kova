@@ -9,10 +9,16 @@
 #include "keel/frontend/literals.hpp"
 
 #include <llvm/ADT/APFloat.h>
+#include <llvm/Analysis/AssumptionCache.h>
+#include <llvm/Analysis/LazyValueInfo.h>
+#include <llvm/Analysis/ScalarEvolution.h>
+#include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/LegacyPassManager.h>
@@ -30,6 +36,8 @@
 #include <llvm/Target/TargetOptions.h>
 #include <llvm/TargetParser/Host.h>
 #include <llvm/TargetParser/Triple.h>
+#include <llvm/Transforms/InstCombine/InstCombine.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #include <llvm/Transforms/Utils/Local.h>
 #include <lld/Common/Driver.h>
 
@@ -2583,6 +2591,166 @@ private:
 }  // namespace
 
 namespace {
+
+// Work on the SSA shared by native and KIR lowering. Meet independent facts
+// at the use, and join PHI inputs at their own program points. A cyclic input
+// without an independently established bound contributes the full range.
+class IntegerRanges {
+public:
+    IntegerRanges(llvm::Function& function, llvm::FunctionAnalysisManager& am)
+        : lvi_(am.getResult<llvm::LazyValueAnalysis>(function)),
+          scev_(am.getResult<llvm::ScalarEvolutionAnalysis>(function)),
+          query_(function.getDataLayout(), &am.getResult<llvm::DominatorTreeAnalysis>(function),
+                 &am.getResult<llvm::AssumptionAnalysis>(function)) {}
+
+    llvm::ConstantRange at(llvm::Value* value, llvm::Instruction* point) {
+        return range(value, point, 0);
+    }
+
+private:
+    llvm::LazyValueInfo& lvi_;
+    llvm::ScalarEvolution& scev_;
+    llvm::SimplifyQuery query_;
+    llvm::SmallPtrSet<llvm::Value*, 16> active_;
+
+    llvm::ConstantRange range(llvm::Value* value, llvm::Instruction* point, unsigned depth) {
+        using llvm::ConstantRange;
+        if (const auto* literal = llvm::dyn_cast<llvm::ConstantInt>(value))
+            return ConstantRange(literal->getValue());
+        const auto width = value->getType()->getIntegerBitWidth();
+        if (llvm::isa<llvm::UndefValue>(value)) return ConstantRange::getFull(width);
+        auto facts = lvi_.getConstantRange(value, point, /*UndefAllowed=*/false);
+        facts = facts.intersectWith(llvm::computeConstantRangeIncludingKnownBits(
+            value, /*ForSigned=*/true, query_.getWithInstruction(point)));
+        if (facts.isSingleElement() || facts.isEmptySet()) return facts;
+
+        const auto* evolution = scev_.getSCEV(value);
+        facts = facts.intersectWith(scev_.getSignedRange(evolution));
+        facts = facts.intersectWith(scev_.getUnsignedRange(evolution));
+        // Bound work and break recurrences; the facts above are valid
+        // independently of our recursive transfer functions.
+        if (depth == 8 || !active_.insert(value).second) return facts;
+        auto derived = transfer(value, point, depth + 1);
+        active_.erase(value);
+        return facts.intersectWith(derived);
+    }
+
+    llvm::ConstantRange transfer(llvm::Value* value, llvm::Instruction* point, unsigned depth) {
+        using llvm::ConstantRange;
+        const auto width = value->getType()->getIntegerBitWidth();
+        const auto operand = [&](llvm::Value* v) { return range(v, point, depth); };
+        if (auto* phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+            auto joined = ConstantRange::getEmpty(width);
+            for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+                auto* incoming = phi->getIncomingValue(i);
+                auto* pred = phi->getIncomingBlock(i);
+                joined = joined.unionWith(range(incoming, pred->getTerminator(), depth),
+                                          ConstantRange::Signed);
+                if (joined.isFullSet()) break;
+            }
+            return joined;
+        }
+        if (auto* select = llvm::dyn_cast<llvm::SelectInst>(value))
+            return operand(select->getTrueValue()).unionWith(operand(select->getFalseValue()));
+        if (auto* cast = llvm::dyn_cast<llvm::CastInst>(value);
+            cast && cast->getSrcTy()->isIntegerTy()) {
+            switch (cast->getOpcode()) {
+                case llvm::Instruction::ZExt: return operand(cast->getOperand(0)).zeroExtend(width);
+                case llvm::Instruction::SExt: return operand(cast->getOperand(0)).signExtend(width);
+                case llvm::Instruction::Trunc: return operand(cast->getOperand(0)).truncate(width);
+                default: break;
+            }
+        }
+        if (auto* extract = llvm::dyn_cast<llvm::ExtractValueInst>(value);
+            extract && extract->getNumIndices() == 1 && extract->getIndices().front() == 0) {
+            if (auto* checked = llvm::dyn_cast<llvm::WithOverflowInst>(extract->getAggregateOperand()))
+                // The value field of a checked operation is the modular result.
+                return operand(checked->getLHS()).binaryOp(checked->getBinaryOp(), operand(checked->getRHS()));
+        }
+        if (auto* binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+            const auto opcode = binary->getOpcode();
+            // A mask bounds its result even when the other operand is a loop PHI.
+            if (opcode == llvm::Instruction::And) {
+                if (auto* mask = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1)))
+                    return ConstantRange::getFull(width).binaryAnd(ConstantRange(mask->getValue()));
+            }
+            return operand(binary->getOperand(0)).binaryOp(opcode, operand(binary->getOperand(1)));
+        }
+        return ConstantRange::getFull(width);
+    }
+};
+
+bool never_overflows(const llvm::WithOverflowInst& operation, const llvm::ConstantRange& lhs,
+                     const llvm::ConstantRange& rhs) {
+    if (lhs.isEmptySet() || rhs.isEmptySet()) return false;
+    const auto width = lhs.getBitWidth();
+    const bool signed_op = operation.isSigned();
+    // At twice the operand width all signed products and all unsigned
+    // products fit. An unsigned negative difference wraps high and fails fits().
+    const auto extend = [&](const llvm::APInt& value) {
+        return signed_op ? value.sext(2 * width) : value.zext(2 * width);
+    };
+    const auto fits = [&](const llvm::APInt& value) {
+        return signed_op ? value.isSignedIntN(width) : value.isIntN(width);
+    };
+    const auto a = extend(signed_op ? lhs.getSignedMin() : lhs.getUnsignedMin());
+    const auto b = extend(signed_op ? lhs.getSignedMax() : lhs.getUnsignedMax());
+    const auto c = extend(signed_op ? rhs.getSignedMin() : rhs.getUnsignedMin());
+    const auto d = extend(signed_op ? rhs.getSignedMax() : rhs.getUnsignedMax());
+    switch (operation.getBinaryOp()) {
+        case llvm::Instruction::Add: return fits(a + c) && fits(b + d);
+        case llvm::Instruction::Sub: return fits(a - d) && fits(b - c);
+        case llvm::Instruction::Mul: return fits(a * c) && fits(a * d) && fits(b * c) && fits(b * d);
+        default: return false;
+    }
+}
+
+class ProveIntegerChecksPass : public llvm::OptionalPassInfoMixin<ProveIntegerChecksPass> {
+public:
+    llvm::PreservedAnalyses run(llvm::Function& fn, llvm::FunctionAnalysisManager& am) {
+        IntegerRanges ranges(fn, am);
+        llvm::SmallVector<llvm::WithOverflowInst*, 8> arithmetic;
+        llvm::SmallVector<std::pair<llvm::ICmpInst*, bool>, 8> comparisons;
+        for (auto& block : fn) {
+            for (auto& inst : block) {
+                if (auto* checked = llvm::dyn_cast<llvm::WithOverflowInst>(&inst);
+                    checked && checked->getLHS()->getType()->isIntegerTy()) {
+                    if (never_overflows(*checked, ranges.at(checked->getLHS(), checked),
+                                        ranges.at(checked->getRHS(), checked)))
+                        arithmetic.push_back(checked);
+                } else if (auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(&inst);
+                           cmp && cmp->getOperand(0)->getType()->isIntegerTy() &&
+                           (llvm::isa<llvm::ConstantInt>(cmp->getOperand(0)) ||
+                            llvm::isa<llvm::ConstantInt>(cmp->getOperand(1)))) {
+                    const auto lhs = ranges.at(cmp->getOperand(0), cmp);
+                    const auto rhs = ranges.at(cmp->getOperand(1), cmp);
+                    if (lhs.isEmptySet() || rhs.isEmptySet()) continue;
+                    if (lhs.icmp(cmp->getPredicate(), rhs)) comparisons.emplace_back(cmp, true);
+                    else if (lhs.icmp(cmp->getInversePredicate(), rhs)) comparisons.emplace_back(cmp, false);
+                }
+            }
+        }
+        // Keep all analyses on the original graph until every proof is recorded.
+        for (auto* checked : arithmetic) {
+            auto* value = llvm::BinaryOperator::Create(checked->getBinaryOp(), checked->getLHS(),
+                                                       checked->getRHS(), "checked.value", checked->getIterator());
+            if (checked->isSigned()) value->setHasNoSignedWrap();
+            else value->setHasNoUnsignedWrap();
+            llvm::IRBuilder<> builder(checked);
+            auto* result = builder.CreateInsertValue(llvm::PoisonValue::get(checked->getType()), value, 0);
+            result = builder.CreateInsertValue(result, builder.getFalse(), 1);
+            checked->replaceAllUsesWith(result);
+            checked->eraseFromParent();
+        }
+        for (auto [cmp, result] : comparisons) {
+            cmp->replaceAllUsesWith(llvm::ConstantInt::getBool(fn.getContext(), result));
+            cmp->eraseFromParent();
+        }
+        return arithmetic.empty() && comparisons.empty() ? llvm::PreservedAnalyses::all()
+                                                        : llvm::PreservedAnalyses::none();
+    }
+};
+
 std::optional<llvm::OptimizationLevel> optimization_level(const CodegenOptions& opts, std::string& error_out) {
     switch (opts.opt_level) {
         case -1: return opts.release_opt ? llvm::OptimizationLevel::O3 : llvm::OptimizationLevel::O0;
@@ -2626,6 +2794,13 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     llvm::CGSCCAnalysisManager cgam;
     llvm::ModuleAnalysisManager mam;
     llvm::PassBuilder pb(&tm);
+    pb.registerScalarOptimizerLateEPCallback([](llvm::FunctionPassManager& fpm,
+                                                llvm::OptimizationLevel opt) {
+        if (opt != llvm::OptimizationLevel::O3) return;
+        fpm.addPass(ProveIntegerChecksPass());
+        fpm.addPass(llvm::InstCombinePass());
+        fpm.addPass(llvm::SimplifyCFGPass());
+    });
     pb.registerModuleAnalyses(mam);
     pb.registerCGSCCAnalyses(cgam);
     pb.registerFunctionAnalyses(fam);
