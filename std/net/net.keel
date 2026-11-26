@@ -1,7 +1,8 @@
-//! Loopback TCP and UDP, HTTP/1.1 helpers, and DNS wire codecs.
+//! TCP and UDP sockets, hostname resolution, HTTP/1.1 helpers, and DNS wire codecs.
 
 package std.net
 
+import std.bytes.{Bytes, ByteBuffer}
 import std.encoding.{ByteString, hex_decode, hex_encode, hex_encode_bytes, u16_encode_be}
 import std.fmt.{fmt_i64, StringWriter, FormatWriter}
 import std.sync.{CoMutex}
@@ -23,6 +24,15 @@ extern "c" fn keel_udp_send_to_loopback(fd: i64, port: i64, data: String, len: i
 extern "c" fn keel_udp_recv_from(fd: i64, max_bytes: i64) -> String
 extern "c" fn keel_udp_close(fd: i64) -> void
 
+extern "c" fn keel_tcp_listen_addr(host: String, port: i64) -> i64
+extern "c" fn keel_tcp_connect_addr(host: String, port: i64) -> i64
+extern "c" fn keel_net_local_port(fd: i64) -> i64
+extern "c" fn keel_udp_bind_addr(host: String, port: i64) -> i64
+extern "c" fn keel_udp_send_to_addr(fd: i64, host: String, port: i64, data: String, len: i64) -> i64
+extern "c" fn keel_net_resolve_host(host: String, port: i64) -> String
+extern "c" fn keel_net_send_buffer(fd: i64, buffer: i64) -> i64
+extern "c" fn keel_net_recv_buffer(fd: i64, buffer: i64) -> i64
+
 pub enum NetErr {
     BindFailed,
     ConnectFailed,
@@ -39,6 +49,30 @@ pub struct TcpStream {
 }
 
 impl TcpStream {
+    pub fn connect(host: String, port: i64) -> Result[TcpStream, NetErr] {
+        let fd = unsafe { keel_tcp_connect_addr(host, port) }
+        if fd < 0 { return Err(NetErr.ConnectFailed) }
+        return Ok(TcpStream { fd: fd })
+    }
+
+    // Returns the number of bytes written. A large buffer can be sent partially.
+    pub fn send_bytes(self, data: ByteBuffer) -> Result[i64, NetErr] {
+        let count = unsafe { keel_net_send_buffer(self.fd, data.runtime_handle()) }
+        if count < 0 { return Err(NetErr.IoFailed) }
+        return Ok(count)
+    }
+
+    // Reads one available chunk. An empty buffer marks EOF for a positive limit.
+    pub fn recv_bytes(self, max_bytes: i64) -> Result[ByteBuffer, NetErr] {
+        if max_bytes < 0 || max_bytes > net_frame_limit() { return Err(NetErr.IoFailed) }
+        let data = Bytes.with_capacity(max_bytes) catch |_| { return Err(NetErr.IoFailed) }
+        if unsafe { keel_net_recv_buffer(self.fd, data.runtime_handle()) } < 0 {
+            data.destroy()
+            return Err(NetErr.IoFailed)
+        }
+        return Ok(data)
+    }
+
     pub fn send(self, data: String) -> Result[i64, NetErr] {
         let n = unsafe { keel_tcp_send_str(self.fd, data) }
         if n < 0 {
@@ -69,6 +103,17 @@ pub struct TcpListener {
 }
 
 impl TcpListener {
+    pub fn bind(host: String, port: i64) -> Result[TcpListener, NetErr] {
+        let fd = unsafe { keel_tcp_listen_addr(host, port) }
+        if fd < 0 { return Err(NetErr.BindFailed) }
+        let actual_port = unsafe { keel_net_local_port(fd) }
+        if actual_port <= 0 {
+            unsafe { keel_tcp_close(fd) }
+            return Err(NetErr.BindFailed)
+        }
+        return Ok(TcpListener { fd: fd, port: actual_port })
+    }
+
     pub fn accept(self) -> Result[TcpStream, NetErr] {
         let cfd = unsafe { keel_tcp_accept(self.fd) }
         if cfd < 0 {
@@ -108,6 +153,23 @@ pub struct UdpSocket {
 }
 
 impl UdpSocket {
+    pub fn bind(host: String, port: i64) -> Result[UdpSocket, NetErr] {
+        let fd = unsafe { keel_udp_bind_addr(host, port) }
+        if fd < 0 { return Err(NetErr.BindFailed) }
+        let actual_port = unsafe { keel_net_local_port(fd) }
+        if actual_port <= 0 {
+            unsafe { keel_udp_close(fd) }
+            return Err(NetErr.BindFailed)
+        }
+        return Ok(UdpSocket { fd: fd, port: actual_port })
+    }
+
+    pub fn send_to(self, host: String, port: i64, data: String) -> Result[i64, NetErr] {
+        let count = unsafe { keel_udp_send_to_addr(self.fd, host, port, data, byte_len(data)) }
+        if count < 0 { return Err(NetErr.IoFailed) }
+        return Ok(count)
+    }
+
     pub fn bind_loopback(port_hint: i64) -> Result[UdpSocket, NetErr] {
         return udp_bind_loopback(port_hint)
     }
@@ -147,6 +209,20 @@ pub fn udp_bind_loopback(port_hint: i64) -> Result[UdpSocket, NetErr] {
         return Err(NetErr.BindFailed)
     }
     return Ok(UdpSocket { fd: fd, port: port })
+}
+
+// Numeric IPv4 and IPv6 addresses in resolver order, separated by newlines.
+pub fn dns_resolve_all(host: String) -> Result[String, NetErr] {
+    let addresses = unsafe { keel_net_resolve_host(host, 0) }
+    if addresses == "" { return Err(NetErr.BadDns) }
+    return Ok(addresses)
+}
+
+pub fn dns_resolve(host: String) -> Result[String, NetErr] {
+    let addresses = try dns_resolve_all(host)
+    let separator = find_byte_offset(addresses, "\n", 0) orelse -1
+    if separator < 0 { return Ok(addresses) }
+    return Ok(byte_slice(addresses, 0, separator))
 }
 
 pub fn http_format_get(path: String, host: String) -> String {
