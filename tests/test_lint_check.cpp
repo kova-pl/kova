@@ -129,6 +129,13 @@ RunResult run_check(const std::string& compiler, std::vector<std::string> argume
     });
 }
 
+RunResult run_ai_context(const std::string& compiler, std::vector<std::string> arguments) {
+    arguments.insert(arguments.begin(), "ai-context");
+    arguments.insert(arguments.begin(), "inspect");
+    const auto result = keel::driver::detail::run_process(compiler, arguments);
+    return {result.status, result.out, result.err};
+}
+
 std::string canonical_path(const fs::path& path) {
     std::error_code error;
     auto result = fs::weakly_canonical(path, error);
@@ -142,6 +149,32 @@ std::set<std::string> warning_rules(std::string_view json) {
     std::set<std::string> rules;
     for (const auto& warning : document.at("warnings").items()) rules.insert(warning.at("rule").text());
     return rules;
+}
+
+const keel::sema::Json* find_named(const keel::sema::Json& document,
+                                   std::string_view key,
+                                   std::string_view name) {
+    for (const auto& item : document.at(key).items()) {
+        if (item.at("name").text() == name) return &item;
+    }
+    return nullptr;
+}
+
+const keel::sema::Json* find_rule(const keel::sema::Json& document,
+                                  std::string_view key,
+                                  std::string_view rule) {
+    for (const auto& item : document.at(key).items()) {
+        if (item.at("rule").text() == rule) return &item;
+    }
+    return nullptr;
+}
+
+bool string_array_contains(const keel::sema::Json& value,
+                           std::string_view needle) {
+    for (const auto& item : value.items()) {
+        if (item.text().find(needle) != std::string::npos) return true;
+    }
+    return false;
 }
 
 const keel::sema::Json* find_warning(const keel::sema::Json& document,
@@ -715,6 +748,258 @@ void test_ai_hints_and_hard_error_immunity(const std::string& compiler) {
             "hard E* diagnostics must survive baseline matching");
 }
 
+constexpr std::string_view kAiContextMain = R"(package demo.ai
+
+import std.math
+
+const REQUEST: Key[i64] = Key[i64] {}
+
+struct Small {
+    x: i64,
+}
+
+struct BigPayload {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    e: i64,
+    f: i64,
+    g: i64,
+    h: i64,
+    i: i64,
+}
+
+@pure
+pub fn compute(input: BigPayload) -> i64 {
+    let slot = context.REQUEST
+    with (mem: arena) {
+        let values = Vec[i64].new()
+    }
+    return helper(input)
+}
+
+fn helper(payload: BigPayload) -> i64 {
+    return payload.a
+}
+
+pub fn main() -> i64 {
+    return 0
+}
+)";
+
+void test_inspect_ai_context_json(const std::string& compiler) {
+    FixtureDirectory fixture;
+    fixture.write("keel.mod", ".{name: \"demo\"}\n");
+    const auto main = fixture.write("src/main.keel", kAiContextMain);
+
+    const auto result = run_ai_context(compiler, {main.string(), "--format=json"});
+    require(result.code == 0, "inspect ai-context must succeed: " + result.err + result.out);
+    const auto document = JsonReader(result.out).read();
+    require(document.at("schema_version").number<int>().value_or(0) == 1,
+            "ai-context schema_version must be 1");
+    require(document.at("command").text() == "inspect.ai-context",
+            "ai-context command name is wrong");
+    require(document.at("file").text().find("main.keel") != std::string::npos,
+            "ai-context must report the inspected file");
+    require(document.at("package").text() == "demo.ai",
+            "ai-context must report the Stage-1 package");
+    require(string_array_contains(document.at("imports"), "std.math"),
+            "ai-context must report Stage-1 imports");
+
+    const auto& symbols = document.at("symbols");
+    require(symbols.items().size() >= 4, "ai-context must list file symbols");
+    const auto* big = find_named(document, "symbols", "BigPayload");
+    const auto* compute = find_named(document, "symbols", "compute");
+    const auto* helper = find_named(document, "symbols", "helper");
+    require(big != nullptr && compute != nullptr && helper != nullptr,
+            "ai-context must list BigPayload, compute, and helper");
+    require(big->at("kind").text() == "struct", "BigPayload must stay a struct symbol");
+    require(big->at("estimated_bytes").number<int>().value_or(0) == 72,
+            "ai-context must estimate BigPayload at 72 bytes");
+    require(string_array_contains(compute->at("annotations"), "@pure"),
+            "ai-context must expose function annotations");
+    require(string_array_contains(compute->at("context_slots_touched"), "context.REQUEST"),
+            "ai-context must detect context slots");
+    require(string_array_contains(compute->at("context_slots_touched"), "with(mem: arena)"),
+            "ai-context must detect with(...) slots");
+    require(string_array_contains(compute->at("calls"), "helper"),
+            "ai-context must expose direct callees");
+    bool saw_vec_allocation = false;
+    for (const auto& site : compute->at("allocation_sites").items()) {
+        if (site.at("kind").text() == "Vec.new") saw_vec_allocation = true;
+    }
+    require(saw_vec_allocation, "ai-context must detect Vec.new allocation sites");
+    require(string_array_contains(big->at("callers"), "compute") &&
+                string_array_contains(big->at("callers"), "helper"),
+            "ai-context must expose in-file callers");
+
+    const auto* large = find_rule(document, "findings", "W_LARGE_VALUE_COPY");
+    require(large != nullptr, "ai-context findings must include W_LARGE_VALUE_COPY");
+    require(large->at("category").text() == "tail_latency",
+            "large value findings must be tail_latency");
+    require(large->at("finding_id").text().size() == 12,
+            "ai-context findings need stable finding ids");
+    require(large->at("ai_hint").text().find("72") != std::string::npos,
+            "large value ai_hint must include the estimated byte size");
+    require(large->at("ack_command").text().find(large->at("finding_id").text()) !=
+                std::string::npos,
+            "ai-context findings need an ack command");
+    require(large->at("suggested_annotation").text() == "ref",
+            "large value findings should suggest a reference parameter");
+    require(document.at("acked_findings_count").number<int>().value_or(-1) == 0,
+            "fresh ai-context must report zero acked findings");
+    require(!document.at("summary").at("module_boundaries").items().empty(),
+            "ai-context summary must describe module boundaries");
+    require(!document.at("summary").at("tail_latency_risks").items().empty(),
+            "ai-context summary must list tail-latency risks");
+
+    const auto filtered = run_ai_context(
+        compiler, {main.string(), "--symbol", "compute", "--format=json"});
+    require(filtered.code == 0, "ai-context --symbol must succeed: " + filtered.err);
+    const auto filtered_document = JsonReader(filtered.out).read();
+    require(filtered_document.at("symbols").items().size() == 1,
+            "ai-context --symbol must filter to one symbol");
+    require(filtered_document.at("symbols").items().front().at("name").text() == "compute",
+            "ai-context --symbol must keep the requested symbol");
+
+    const auto human = run_ai_context(compiler, {main.string()});
+    require(human.code == 0, "ai-context human output must succeed: " + human.err);
+    require(human.out.find("package: demo.ai") != std::string::npos &&
+                human.out.find("compute") != std::string::npos &&
+                human.out.find("findings:") != std::string::npos,
+            "ai-context human output must stay concise and informative: " + human.out);
+
+    const auto finding_id = large->at("finding_id").text();
+    (void)run_lint(compiler, {main.string(), "--ack", finding_id,
+                              "--reason", "cold admin path"});
+    require(fs::is_regular_file(fixture.path / "keel.baseline.json"),
+            "acking an ai-context finding must create keel.baseline.json");
+    const auto after_ack = run_ai_context(compiler, {main.string(), "--format=json"});
+    require(after_ack.code == 0, "ai-context after ack must succeed: " + after_ack.err);
+    const auto after_document = JsonReader(after_ack.out).read();
+    require(after_document.at("acked_findings_count").number<int>().value_or(0) >= 1,
+            "ai-context must count findings acknowledged through keel.baseline.json");
+}
+
+constexpr std::string_view kLargeValueMain = R"(package demo.large
+
+struct Huge {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    e: i64,
+    f: i64,
+    g: i64,
+    h: i64,
+    i: i64,
+}
+
+pub fn consume(payload: Huge) -> i64 {
+    return payload.a
+}
+
+pub fn main() -> i64 {
+    return 0
+}
+)";
+
+void test_large_value_copy_lint(const std::string& compiler) {
+    FixtureDirectory fixture;
+    fixture.write("keel.mod", ".{name: \"large\"}\n");
+    const auto main = fixture.write("src/main.keel", kLargeValueMain);
+
+    const auto initial = run_lint(compiler, {main.string(), "--format=json"});
+    require(initial.code == 0, "large value copy must be a non-fatal warning: " + initial.err);
+    const auto document = JsonReader(initial.out).read();
+    const auto* large = find_warning(document, "W_LARGE_VALUE_COPY");
+    require(large != nullptr, "expected W_LARGE_VALUE_COPY: " + initial.out);
+    require(large->at("message").text().find("72") != std::string::npos,
+            "W_LARGE_VALUE_COPY message must include the exact byte size");
+    require(large->at("ai_hint").text().find("72") != std::string::npos,
+            "W_LARGE_VALUE_COPY ai_hint must include the exact byte size");
+    require(large->at("category").text() == "tail_latency",
+            "W_LARGE_VALUE_COPY must be a tail-latency finding");
+
+    fixture.write("src/main.keel",
+        "package demo.large\n"
+        "\n"
+        "struct Huge {\n"
+        "    a: i64,\n"
+        "    b: i64,\n"
+        "    c: i64,\n"
+        "    d: i64,\n"
+        "    e: i64,\n"
+        "    f: i64,\n"
+        "    g: i64,\n"
+        "    h: i64,\n"
+        "    i: i64,\n"
+        "}\n"
+        "\n"
+        "@allow(W_LARGE_VALUE_COPY, reason: \"cold admin path\")\n"
+        "pub fn consume(payload: Huge) -> i64 {\n"
+        "    return payload.a\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i64 {\n"
+        "    return 0\n"
+        "}\n");
+    const auto allowed = run_lint(compiler, {main.string(), "--format=json"});
+    require(allowed.code == 0, "reasoned @allow must silence large value copies: " + allowed.err);
+    const auto allowed_document = JsonReader(allowed.out).read();
+    require(!warning_rules(allowed.out).contains("W_LARGE_VALUE_COPY"),
+            "reasoned @allow must remove W_LARGE_VALUE_COPY from visible warnings");
+    require(allowed_document.at("warning_count").number<int>().value_or(-1) == 0,
+            "reasoned @allow must leave no visible large-value warning");
+    require(allowed_document.at("acked_count").number<int>().value_or(0) == 1,
+            "reasoned @allow must count as an inline acknowledgement");
+}
+
+void test_annotation_driven_lints(const std::string& compiler) {
+    FixtureDirectory fixture;
+    fixture.write("keel.mod", ".{name: \"annotated\"}\n");
+    const auto alloc = fixture.write("src/alloc.keel",
+        "package demo.alloc\n"
+        "\n"
+        "import std.collections\n"
+        "\n"
+        "@no_alloc\n"
+        "pub fn fast() -> i64 {\n"
+        "    let values = Vec[i64].new()\n"
+        "    return 0\n"
+        "}\n");
+    const auto alloc_result = run_lint(compiler, {alloc.string(), "--format=json"});
+    const auto alloc_document = JsonReader(alloc_result.out).read();
+    const auto* alloc_warning = find_warning(alloc_document, "W_ALLOC_IN_NO_ALLOC");
+    require(alloc_warning != nullptr,
+            "expected W_ALLOC_IN_NO_ALLOC inside an @no_alloc function: " + alloc_result.out);
+    require(alloc_warning->at("category").text() == "tail_latency",
+            "allocation in @no_alloc must be a tail_latency finding");
+    require(alloc_warning->at("suggested_annotation").text() == "@no_alloc",
+            "allocation finding must suggest keeping @no_alloc");
+
+    const auto suspend = fixture.write("src/suspend.keel",
+        "package demo.suspend\n"
+        "\n"
+        "import std.sync\n"
+        "\n"
+        "@no_suspend\n"
+        "pub fn wait(channel: Channel) -> i64 {\n"
+        "    let value = channel.recv()\n"
+        "    return value\n"
+        "}\n");
+    const auto suspend_result = run_lint(compiler, {suspend.string(), "--format=json"});
+    const auto suspend_document = JsonReader(suspend_result.out).read();
+    const auto* suspend_warning = find_warning(suspend_document, "W_SUSPEND_IN_NO_SUSPEND");
+    require(suspend_warning != nullptr,
+            "expected W_SUSPEND_IN_NO_SUSPEND inside @no_suspend: " + suspend_result.out);
+    require(suspend_warning->at("category").text() == "tail_latency",
+            "suspend in @no_suspend must be a tail_latency finding");
+    require(suspend_warning->at("suggested_annotation").text() == "@no_suspend",
+            "suspend finding must suggest keeping @no_suspend");
+}
+
 void test_check_recursive_targets(const std::string& compiler) {
     FixtureDirectory fixture;
     fixture.write("keel.mod", ".{name: \"checkdemo\"}\n");
@@ -890,6 +1175,9 @@ int main(int argc, char** argv) {
         test_baseline_update_is_scoped(compiler);
         test_lint_does_not_mutate_source(compiler);
         test_ai_hints_and_hard_error_immunity(compiler);
+        test_inspect_ai_context_json(compiler);
+        test_large_value_copy_lint(compiler);
+        test_annotation_driven_lints(compiler);
         test_check_recursive_targets(compiler);
         test_check_all_targets(compiler);
         test_check_raw_modes(compiler);
