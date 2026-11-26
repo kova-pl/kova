@@ -1029,11 +1029,15 @@ struct reactor_wait {
 };
 
 struct reactor_watch {
-    reactor_watch_t* next;
     reactor_wait_t* waiters;
     intptr_t fd;
     uintptr_t generation;
     unsigned events;
+    unsigned ready_events;
+    bool registered;
+    bool armed;
+    reactor_watch_t* fd_next;
+    reactor_watch_t* generation_next;
 };
 
 #if defined(_WIN32)
@@ -1052,7 +1056,10 @@ struct reactor_shard {
     bool stopping;
     size_t users;
     uintptr_t generation;
-    reactor_watch_t* watches;
+    reactor_watch_t** watch_index;
+    reactor_watch_t** generation_index;
+    size_t watch_buckets;
+    size_t watch_count;
     reactor_wait_t* timers;
 #if defined(_WIN32)
     keel_os_cond_t close_done;
@@ -1208,7 +1215,7 @@ static void reactor_signal(reactor_shard_t* shard) {
 static keel_io_err_t reactor_watch_update(reactor_shard_t* shard, reactor_watch_t* watch,
                                           unsigned events) {
     (void)shard;
-    if (events && !watch->events) {
+    if (events && !watch->registered) {
         int type;
         int size = sizeof(type);
         if (getsockopt((SOCKET)watch->fd, SOL_SOCKET, SO_TYPE, (char*)&type, &size) != 0)
@@ -1243,15 +1250,20 @@ static void reactor_signal(reactor_shard_t* shard) {
 
 static keel_io_err_t reactor_watch_update(reactor_shard_t* shard, reactor_watch_t* watch,
                                           unsigned events) {
-    const int op = !events ? EPOLL_CTL_DEL : (watch->events ? EPOLL_CTL_MOD : EPOLL_CTL_ADD);
+    const int op = !events ? EPOLL_CTL_DEL
+                          : (watch->registered ? EPOLL_CTL_MOD : EPOLL_CTL_ADD);
     struct epoll_event ev = {.data.u64 = watch->generation};
     if (events & KEEL_REACTOR_READ) ev.events |= EPOLLIN | EPOLLRDHUP;
     if (events & KEEL_REACTOR_WRITE) ev.events |= EPOLLOUT;
+    /* One-shot registration: an event disarms the fd until the next waiter
+     * explicitly rearms it, so idle keep-alive sockets never spin. */
+    ev.events |= EPOLLONESHOT;
     int rc;
     do {
         rc = epoll_ctl(shard->poll_fd, op, (int)watch->fd, &ev);
     } while (rc < 0 && errno == EINTR);
-    if (rc == 0 || !events) return KEEL_IO_OK;
+    if (rc == 0) return KEEL_IO_OK;
+    if (!events && errno == ENOENT) return KEEL_IO_OK;
     return errno == EBADF || errno == ENOENT ? KEEL_IO_CLOSED : KEEL_IO_OTHER;
 }
 
@@ -1288,24 +1300,108 @@ static void reactor_signal(reactor_shard_t* shard) {
 static keel_io_err_t reactor_watch_update(reactor_shard_t* shard, reactor_watch_t* watch,
                                           unsigned events) {
     for (unsigned bit = KEEL_REACTOR_READ; bit <= KEEL_REACTOR_WRITE; bit <<= 1) {
-        if (!((watch->events ^ events) & bit)) continue;
+        const bool want = (events & bit) != 0;
+        const bool had = (watch->events & bit) != 0;
+        if (!had && !want) continue;
         const short filter = bit == KEEL_REACTOR_READ ? EVFILT_READ : EVFILT_WRITE;
         struct kevent ev;
-        EV_SET(&ev, (uintptr_t)watch->fd, filter, events & bit ? EV_ADD : EV_DELETE,
+        EV_SET(&ev, (uintptr_t)watch->fd, filter,
+               want ? EV_ADD | EV_CLEAR : EV_DELETE,
                0, 0, (void*)watch->generation);
-        if (reactor_kqueue_change(shard, &ev) < 0 && (events & bit))
-            return errno == EBADF || errno == ENOENT ? KEEL_IO_CLOSED : KEEL_IO_OTHER;
-        watch->events ^= bit;  /* Record partial changes for cleanup on error. */
+        if (reactor_kqueue_change(shard, &ev) < 0) {
+            if (want) return errno == EBADF || errno == ENOENT ? KEEL_IO_CLOSED : KEEL_IO_OTHER;
+            if (errno != EBADF && errno != ENOENT) return KEEL_IO_OTHER;
+        }
     }
     return KEEL_IO_OK;
 }
 #endif
 
+static size_t reactor_watch_bucket(uintptr_t key, size_t buckets) {
+    key ^= key >> 33;
+    key *= (uintptr_t)UINT64_C(0xff51afd7ed558ccd);
+    key ^= key >> 33;
+    return (size_t)(key & (buckets - 1));
+}
+
+static void reactor_index_link(reactor_shard_t* shard, reactor_watch_t* watch) {
+    size_t bucket = reactor_watch_bucket((uintptr_t)watch->fd, shard->watch_buckets);
+    watch->fd_next = shard->watch_index[bucket];
+    shard->watch_index[bucket] = watch;
+    bucket = reactor_watch_bucket(watch->generation, shard->watch_buckets);
+    watch->generation_next = shard->generation_index[bucket];
+    shard->generation_index[bucket] = watch;
+}
+
+static bool reactor_watch_rehash(reactor_shard_t* shard, size_t buckets) {
+    reactor_watch_t** index = calloc(buckets, sizeof(*index));
+    if (!index) return false;
+    for (size_t i = 0; i < shard->watch_buckets; ++i) {
+        for (reactor_watch_t* watch = shard->watch_index[i]; watch; watch = watch->fd_next) {
+            size_t bucket = reactor_watch_bucket((uintptr_t)watch->fd, buckets);
+            watch->fd_next = index[bucket];
+            index[bucket] = watch;
+        }
+    }
+    reactor_watch_t** generations = calloc(buckets, sizeof(*generations));
+    if (!generations) {
+        free(index);
+        return false;
+    }
+    for (size_t i = 0; i < shard->watch_buckets; ++i) {
+        for (reactor_watch_t* watch = shard->generation_index[i]; watch;
+             watch = watch->generation_next) {
+            size_t bucket = reactor_watch_bucket(watch->generation, buckets);
+            watch->generation_next = generations[bucket];
+            generations[bucket] = watch;
+        }
+    }
+    free(shard->watch_index);
+    free(shard->generation_index);
+    shard->watch_index = index;
+    shard->generation_index = generations;
+    shard->watch_buckets = buckets;
+    return true;
+}
+
+static reactor_watch_t* reactor_find_fd(reactor_shard_t* shard, intptr_t fd) {
+    if (!shard->watch_buckets) return NULL;
+    size_t bucket = reactor_watch_bucket((uintptr_t)fd, shard->watch_buckets);
+    for (reactor_watch_t* watch = shard->watch_index[bucket]; watch; watch = watch->fd_next) {
+        if (watch->fd == fd) return watch;
+    }
+    return NULL;
+}
+
+static reactor_watch_t* reactor_find_generation(reactor_shard_t* shard, uintptr_t generation) {
+    if (!shard->watch_buckets) return NULL;
+    size_t bucket = reactor_watch_bucket(generation, shard->watch_buckets);
+    for (reactor_watch_t* watch = shard->generation_index[bucket]; watch;
+         watch = watch->generation_next) {
+        if (watch->generation == generation) return watch;
+    }
+    return NULL;
+}
+
+static void reactor_index_unlink(reactor_shard_t* shard, reactor_watch_t* watch) {
+    size_t bucket = reactor_watch_bucket((uintptr_t)watch->fd, shard->watch_buckets);
+    reactor_watch_t** link = &shard->watch_index[bucket];
+    while (*link && *link != watch) link = &(*link)->fd_next;
+    if (*link) *link = watch->fd_next;
+    bucket = reactor_watch_bucket(watch->generation, shard->watch_buckets);
+    link = &shard->generation_index[bucket];
+    while (*link && *link != watch) link = &(*link)->generation_next;
+    if (*link) *link = watch->generation_next;
+    watch->fd_next = watch->generation_next = NULL;
+}
+
 static void reactor_drop_watch(reactor_shard_t* shard, reactor_watch_t* watch) {
-    reactor_watch_update(shard, watch, 0);
-    reactor_watch_t** link = &shard->watches;
-    while (*link != watch) link = &(*link)->next;
-    *link = watch->next;
+    if (watch->registered) {
+        (void)reactor_watch_update(shard, watch, 0);
+        watch->registered = false;
+    }
+    reactor_index_unlink(shard, watch);
+    --shard->watch_count;
     free(watch);
 }
 
@@ -1321,24 +1417,41 @@ static void reactor_refresh_watch(reactor_shard_t* shard, reactor_watch_t* watch
     for (reactor_wait_t* wait = watch->waiters; wait; wait = wait->watch_next)
         events |= wait->events;
     if (!events) {
-        reactor_drop_watch(shard, watch);
-    } else if (events != watch->events) {
-        keel_io_err_t result = reactor_watch_update(shard, watch, events);
-        if (result == KEEL_IO_OK) watch->events = events;
-        else reactor_fail_watch(shard, watch, result, wakes);
+#if defined(_WIN32)
+        /* WSAPoll has no persistent registration, so drop the interest mask
+         * while keeping the indexed entry for the next keep-alive request. */
+        watch->events = 0;
+#endif
+        return;
+    }
+    if (watch->registered && watch->armed && watch->events == events) return;
+    keel_io_err_t result = reactor_watch_update(shard, watch, events);
+    if (result == KEEL_IO_OK) {
+        watch->events = events;
+        watch->registered = true;
+        watch->armed = true;
+    } else {
+        reactor_fail_watch(shard, watch, result, wakes);
     }
 }
 
 static void reactor_ready(reactor_shard_t* shard, uintptr_t generation, unsigned events,
                           keel_io_err_t result, reactor_wait_t** wakes) {
-    reactor_watch_t* watch = shard->watches;
-    while (watch && watch->generation != generation) watch = watch->next;
+    reactor_watch_t* watch = reactor_find_generation(shard, generation);
     if (!watch) return;
+    watch->armed = false;
+    bool matched = false;
     for (reactor_wait_t* wait = watch->waiters; wait;) {
         reactor_wait_t* next = wait->watch_next;
-        if (wait->events & events) reactor_complete(wait, result, wakes);
+        if (wait->events & events) {
+            reactor_complete(wait, result, wakes);
+            matched = true;
+        }
         wait = next;
     }
+    /* Preserve readiness observed while nobody was waiting; the next waiter
+     * can consume it immediately instead of relying on a re-armed filter. */
+    if (!matched && result == KEEL_IO_OK) watch->ready_events |= events;
     reactor_refresh_watch(shard, watch, wakes);
 }
 
@@ -1356,7 +1469,11 @@ static void reactor_expire(reactor_shard_t* shard, uint64_t now, reactor_wait_t*
 static bool reactor_poll(reactor_shard_t* shard, uint64_t ns, reactor_wait_t** wakes) {
 #if defined(_WIN32)
     size_t count = 1;
-    for (reactor_watch_t* watch = shard->watches; watch; watch = watch->next) ++count;
+    for (size_t bucket = 0; bucket < shard->watch_buckets; ++bucket) {
+        for (reactor_watch_t* watch = shard->watch_index[bucket]; watch; watch = watch->fd_next) {
+            if (watch->events) ++count;
+        }
+    }
     if (count > shard->poll_capacity) {
         if (count > ULONG_MAX || count > SIZE_MAX / sizeof(WSAPOLLFD) ||
             count > SIZE_MAX / sizeof(uintptr_t)) return false;
@@ -1371,12 +1488,16 @@ static bool reactor_poll(reactor_shard_t* shard, uint64_t ns, reactor_wait_t** w
     WSAPOLLFD* fds = shard->poll_fds;
     fds[0] = (WSAPOLLFD){shard->control_read, POLLIN, 0};
     size_t i = 1;
-    for (reactor_watch_t* watch = shard->watches; watch; watch = watch->next, ++i) {
-        short events = 0;
-        if (watch->events & KEEL_REACTOR_READ) events |= POLLRDNORM;
-        if (watch->events & KEEL_REACTOR_WRITE) events |= POLLWRNORM;
-        fds[i] = (WSAPOLLFD){(SOCKET)watch->fd, events, 0};
-        shard->poll_generations[i] = watch->generation;
+    for (size_t bucket = 0; bucket < shard->watch_buckets; ++bucket) {
+        for (reactor_watch_t* watch = shard->watch_index[bucket]; watch; watch = watch->fd_next) {
+            if (!watch->events) continue;
+            short events = 0;
+            if (watch->events & KEEL_REACTOR_READ) events |= POLLRDNORM;
+            if (watch->events & KEEL_REACTOR_WRITE) events |= POLLWRNORM;
+            fds[i] = (WSAPOLLFD){(SOCKET)watch->fd, events, 0};
+            shard->poll_generations[i] = watch->generation;
+            ++i;
+        }
     }
     shard->poll_in_flight = true;
     keel_os_mutex_unlock(&shard->gate);
@@ -1448,6 +1569,17 @@ static bool reactor_poll(reactor_shard_t* shard, uint64_t ns, reactor_wait_t** w
     return true;
 }
 
+static void reactor_fail_all_watches(reactor_shard_t* shard, reactor_wait_t** wakes) {
+    for (size_t bucket = 0; bucket < shard->watch_buckets; ++bucket) {
+        reactor_watch_t* watch = shard->watch_index[bucket];
+        while (watch) {
+            reactor_watch_t* next = watch->fd_next;
+            reactor_fail_watch(shard, watch, KEEL_IO_CLOSED, wakes);
+            watch = next;
+        }
+    }
+}
+
 static void reactor_driver(void* arg) {
     reactor_shard_t* shard = arg;
     keel_os_mutex_lock(&shard->gate);
@@ -1464,7 +1596,7 @@ static void reactor_driver(void* arg) {
         keel_os_mutex_lock(&shard->gate);
     }
     reactor_wait_t* wakes = NULL;
-    while (shard->watches) reactor_fail_watch(shard, shard->watches, KEEL_IO_CLOSED, &wakes);
+    reactor_fail_all_watches(shard, &wakes);
     while (shard->timers) reactor_complete(shard->timers, KEEL_IO_CLOSED, &wakes);
 #if defined(_WIN32)
     reactor_finish_closes(shard);
@@ -1477,11 +1609,17 @@ static void reactor_driver(void* arg) {
 static bool reactor_shard_init(reactor_shard_t* shard) {
     if (!keel_os_mutex_init(&shard->gate)) return false;
     if (!reactor_backend_init(shard)) goto destroy_gate;
+    if (!reactor_watch_rehash(shard, 64)) {
+        reactor_backend_destroy(shard);
+        goto destroy_gate;
+    }
 #if defined(_WIN32)
     shard->driver_alive = true;
 #endif
     if (keel_os_thread_start(&shard->thread, reactor_driver, shard)) return true;
     reactor_backend_destroy(shard);
+    free(shard->watch_index);
+    free(shard->generation_index);
 destroy_gate:
     keel_os_mutex_destroy(&shard->gate);
     return false;
@@ -1495,6 +1633,8 @@ static void reactor_shard_destroy(reactor_shard_t* shard) {
     keel_os_mutex_unlock(&shard->gate);
     keel_os_thread_join(shard->thread);
     reactor_backend_destroy(shard);
+    free(shard->watch_index);
+    free(shard->generation_index);
     keel_os_mutex_destroy(&shard->gate);
 }
 
@@ -1520,20 +1660,16 @@ void keel_reactor_destroy(keel_reactor_t* reactor) {
     free(reactor);
 }
 
-static reactor_watch_t* reactor_find_fd(reactor_shard_t* shard, intptr_t fd) {
-    reactor_watch_t* watch = shard->watches;
-    while (watch && watch->fd != fd) watch = watch->next;
-    return watch;
-}
-
 static reactor_watch_t* reactor_add_watch(reactor_shard_t* shard, intptr_t fd) {
-    if (shard->generation == UINTPTR_MAX) return NULL;
+    if (shard->generation == UINTPTR_MAX || !shard->watch_buckets) return NULL;
+    if (shard->watch_count >= shard->watch_buckets * 2 &&
+        !reactor_watch_rehash(shard, shard->watch_buckets * 2)) return NULL;
     reactor_watch_t* watch = calloc(1, sizeof(*watch));
     if (!watch) return NULL;
     watch->fd = fd;
     watch->generation = ++shard->generation;
-    watch->next = shard->watches;
-    shard->watches = watch;
+    reactor_index_link(shard, watch);
+    ++shard->watch_count;
     return watch;
 }
 
@@ -1592,8 +1728,13 @@ static keel_io_err_t reactor_wait(reactor_shard_t* shard, intptr_t fd, unsigned 
             wait.watch = watch;
             wait.watch_next = watch->waiters;
             watch->waiters = &wait;
-            if (deadline) reactor_add_timer(shard, &wait);
-            reactor_refresh_watch(shard, watch, &wakes);
+            if (watch->ready_events & events) {
+                watch->ready_events &= ~events;
+                reactor_complete(&wait, KEEL_IO_OK, &wakes);
+            } else {
+                if (deadline) reactor_add_timer(shard, &wait);
+                reactor_refresh_watch(shard, watch, &wakes);
+            }
         } else {
             reactor_complete(&wait, KEEL_IO_OTHER, &wakes);
         }
