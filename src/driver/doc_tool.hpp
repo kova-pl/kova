@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -319,11 +320,12 @@ inline ProcessResult run_process(const std::string& executable, const std::vecto
 
 class TempDirectory {
 public:
-    TempDirectory() {
+    explicit TempDirectory(fs::path parent = {}) {
         static std::atomic<uint64_t> sequence{0};
         std::error_code error;
-        auto base = fs::temp_directory_path(error);
+        auto base = parent.empty() ? fs::temp_directory_path(error) : std::move(parent);
         if (error) base = fs::current_path(error);
+        fs::create_directories(base, error);
         const auto id = sequence.fetch_add(1, std::memory_order_relaxed);
         path_ = base / ("keel-doc-" + std::to_string(
 #if defined(_WIN32)
@@ -2354,6 +2356,7 @@ inline std::vector<DocTest> scan_doc_tests(std::string_view source, const fs::pa
     std::vector<DocTest> tests;
     bool in_fence = false;
     bool supported = false;
+    std::size_t fence_ticks = 0;
     int start_line = 0;
     DocTestMode mode = DocTestMode::Run;
     std::vector<std::string> code;
@@ -2373,6 +2376,7 @@ inline std::vector<DocTest> scan_doc_tests(std::string_view source, const fs::pa
         }
         in_fence = false;
         supported = false;
+        fence_ticks = 0;
         code.clear();
     };
     int line_number = 0;
@@ -2388,32 +2392,48 @@ inline std::vector<DocTest> scan_doc_tests(std::string_view source, const fs::pa
         text.remove_prefix(3);
         if (starts_with(text, " ")) text.remove_prefix(1);
         if (!in_fence && starts_with(text, "```")) {
+            fence_ticks = 0;
+            while (fence_ticks < text.size() && text[fence_ticks] == '`') ++fence_ticks;
             in_fence = true;
             start_line = line_number;
             code.clear();
-            std::string info = trim(text.substr(3));
+            std::string info = trim(text.substr(fence_ticks));
             std::vector<std::string> parts;
-            size_t start = 0;
-            while (start <= info.size()) {
-                const auto comma = info.find(',', start);
-                parts.push_back(trim(info.substr(start, comma == std::string::npos ? std::string::npos : comma - start)));
-                if (comma == std::string::npos) break;
-                start = comma + 1;
+            for (std::size_t start = 0; start < info.size();) {
+                while (start < info.size() &&
+                       (std::isspace(static_cast<unsigned char>(info[start])) || info[start] == ',')) ++start;
+                const auto end = info.find_first_of(", \t", start);
+                if (end == start) break;
+                parts.push_back(lower(info.substr(start, end == std::string::npos
+                                                           ? std::string::npos : end - start)));
+                start = end == std::string::npos ? info.size() : end;
             }
-            const auto language = parts.empty() ? std::string{} : lower(parts.front());
-            supported = language.empty() || language == "keel";
+            const auto flag = [](std::string_view value) {
+                return value == "ignore" || value == "no_run" || value == "compile_fail";
+            };
+            supported = true;
+            bool language_seen = false;
             mode = DocTestMode::Run;
-            for (size_t i = 1; i < parts.size(); ++i) {
-                const auto flag = lower(parts[i]);
-                if (flag == "ignore") mode = DocTestMode::Ignore;
-                else if (flag == "no_run" && mode != DocTestMode::Ignore) mode = DocTestMode::NoRun;
-                else if (flag == "compile_fail" && mode != DocTestMode::Ignore) mode = DocTestMode::CompileFail;
+            for (const auto& part : parts) {
+                if (!flag(part) && !language_seen) {
+                    language_seen = true;
+                    supported = part.empty() || part == "keel";
+                    continue;
+                }
+                if (part == "ignore") mode = DocTestMode::Ignore;
+                else if (part == "ignore") mode = DocTestMode::Ignore;
+                else if (part == "no_run" && mode != DocTestMode::Ignore) mode = DocTestMode::NoRun;
+                else if (part == "compile_fail" && mode != DocTestMode::Ignore) mode = DocTestMode::CompileFail;
             }
             continue;
         }
         if (in_fence && starts_with(text, "```")) {
-            flush();
-            continue;
+            std::size_t ticks = 0;
+            while (ticks < text.size() && text[ticks] == '`') ++ticks;
+            if (ticks == fence_ticks && trim_view(text.substr(ticks)).empty()) {
+                flush();
+                continue;
+            }
         }
         if (in_fence && supported) code.emplace_back(text);
     }
@@ -2422,40 +2442,98 @@ inline std::vector<DocTest> scan_doc_tests(std::string_view source, const fs::pa
 }
 
 inline bool contains_fn_main(std::string_view code) {
-    size_t pos = 0;
-    while ((pos = code.find("fn", pos)) != std::string_view::npos) {
-        const bool left = pos == 0 || !is_ident_char(code[pos - 1]);
-        size_t after = pos + 2;
-        const bool right = after >= code.size() || !is_ident_char(code[after]);
-        if (!left || !right) {
-            pos += 2;
+    for (size_t pos = 0; pos < code.size();) {
+        if (code[pos] == '"' || code[pos] == '\'') {
+            pos = skip_quoted(code, pos);
             continue;
         }
-        after = skip_space_and_comments(code, after);
-        if (code.substr(after, 4) == "main" && (after + 4 >= code.size() || !is_ident_char(code[after + 4])))
+        if (code.substr(pos, 2) == "//" || code.substr(pos, 2) == "/*") {
+            pos = skip_space_and_comments(code, pos);
+            continue;
+        }
+        if (!is_ident_start(code[pos])) {
+            ++pos;
+            continue;
+        }
+        const auto begin = pos++;
+        while (pos < code.size() && is_ident_char(code[pos])) ++pos;
+        if (code.substr(begin, pos - begin) != "fn") continue;
+        auto after = skip_space_and_comments(code, pos);
+        if (code.substr(after, 4) == "main" &&
+            (after + 4 >= code.size() || !is_ident_char(code[after + 4])))
             return true;
-        pos = after + 4;
+    }
+    return false;
+}
+
+inline std::size_t delimiter_delta(std::string_view line) {
+    std::size_t depth = 0;
+    char quote = '\0';
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char ch = line[i];
+        if (quote != '\0') {
+            if (ch == '\\') ++i;
+            else if (ch == quote) quote = '\0';
+            continue;
+        }
+        if (ch == '"' || ch == '\'') {
+            quote = ch;
+        } else if (ch == '/' && i + 1 < line.size() && line[i + 1] == '/') {
+            break;
+        } else if (ch == '(' || ch == '[' || ch == '{') {
+            ++depth;
+        } else if (ch == ')' || ch == ']' || ch == '}') {
+            if (depth > 0) --depth;
+        }
+    }
+    return depth;
+}
+
+inline bool doc_test_declaration(std::string_view line) {
+    auto view = trim_view(line);
+    if (starts_with(view, "pub ")) view = trim_view(view.substr(4));
+    for (const auto prefix : {"import ", "package ", "struct ", "enum ", "trait ", "impl ",
+                              "fn ", "const ", "type "}) {
+        if (starts_with(view, prefix)) return true;
     }
     return false;
 }
 
 inline std::string prepare_doc_test_snippet(std::string_view code) {
     if (contains_fn_main(code)) return std::string(code);
-    const auto lines = split_lines(code);
-    std::string header;
+    std::string declarations;
     std::string body;
+    std::vector<std::string> annotations;
+    std::size_t depth = 0;
+    bool in_declaration = false;
+    const auto lines = split_lines(code);
     for (const auto& line : lines) {
         const auto view = trim_view(line);
-        if (starts_with(view, "import ") || starts_with(view, "package ")) {
-            header += line;
-            header += '\n';
+        if (!in_declaration && depth == 0 && starts_with(view, "@")) {
+            annotations.push_back(line);
+            continue;
+        }
+        if (!in_declaration && depth == 0 && doc_test_declaration(view)) {
+            for (const auto& annotation : annotations) {
+                declarations += annotation;
+                declarations += '\n';
+            }
+            annotations.clear();
+            in_declaration = true;
+        }
+        if (in_declaration) {
+            declarations += line;
+            declarations += '\n';
+            depth += delimiter_delta(line);
+            if (depth == 0) in_declaration = false;
         } else {
             body += line;
             body += '\n';
         }
     }
+    for (const auto& annotation : annotations) body += annotation + '\n';
     if (trim_view(body).empty()) body = "// empty doc-test\n";
-    std::string result = header;
+    std::string result = declarations;
     if (!result.empty()) result += '\n';
     result += "fn main() {\n";
     for (const auto& line : split_lines(body)) {
@@ -2469,9 +2547,14 @@ inline std::string prepare_doc_test_snippet(std::string_view code) {
 inline int run_doctest_cli(int argc, char** argv, const std::string& compiler_exe) {
     std::string compiler = compiler_exe;
     fs::path input;
+    bool after_separator = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "test" || arg == "--doc" || arg == "doc") continue;
+        if (arg == "--") {
+            after_separator = true;
+            continue;
+        }
+        if (!after_separator && ((i == 1 && arg == "test") || arg == "--doc")) continue;
         if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: keelc test --doc [file|dir] [--compiler <keelc>]\n";
             return 0;
@@ -2511,8 +2594,14 @@ inline int run_doctest_cli(int argc, char** argv, const std::string& compiler_ex
             std::cout << "test " << label << " ... ignored\n";
             continue;
         }
-        TempDirectory temp;
-        const auto snippet = temp.path() / "snippet.keel";
+        const auto package_root = find_project_root(test.file);
+        std::unique_ptr<TempDirectory> temp;
+        if (fs::is_regular_file(package_root / "keel.mod")) {
+            temp = std::make_unique<TempDirectory>(package_root);
+        } else {
+            temp = std::make_unique<TempDirectory>();
+        }
+        const auto snippet = temp->path() / "snippet.keel";
         const auto prepared = prepare_doc_test_snippet(test.code);
         if (!write_file(snippet, prepared)) {
             ++failed;
@@ -2522,7 +2611,7 @@ inline int run_doctest_cli(int argc, char** argv, const std::string& compiler_ex
         const std::vector<std::string> arguments = test.mode == DocTestMode::Run
             ? std::vector<std::string>{"run", "snippet.keel"}
             : std::vector<std::string>{"check", "snippet.keel"};
-        const auto result = run_process(compiler, arguments, temp.path());
+        const auto result = run_process(compiler, arguments, temp->path());
         bool ok = false;
         if (test.mode == DocTestMode::CompileFail) ok = result.status != 0;
         else ok = result.status == 0;
@@ -2557,7 +2646,7 @@ inline int run_doc_cli(int argc, char** argv) {
     bool json = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "doc") continue;
+        if (i == 1 && arg == "doc") continue;
         if (arg == "--help" || arg == "-h") {
             print_doc_usage(std::cout);
             return 0;

@@ -297,6 +297,90 @@ void test_doctests(const fs::path& package_dir, const fs::path& compiler, const 
             "broken doc-test summary is wrong:\n" + failure.out);
 }
 
+void test_doctest_parsing() {
+    const auto tests = keel::driver::doc_detail::scan_doc_tests(
+        "/// ````keel no_run\n"
+        "/// ```\n"
+        "/// let text = \"four\"\n"
+        "/// ````\n"
+        "/// ```ignore\n"
+        "/// intentionally invalid\n"
+        "/// ```\n"
+        "/// ```keel,compile_fail\n"
+        "/// let value: i64 = \"type error\"\n"
+        "/// ```\n",
+        fs::path("fences.keel"));
+    require(tests.size() == 3, "doc-test fence scanner missed a snippet");
+    require(tests[0].mode == keel::driver::doc_detail::DocTestMode::NoRun,
+            "space-separated doc-test flags are not recognized");
+    require(contains(tests[0].code, "```") && contains(tests[0].code, "let text"),
+            "a four-backtick fence closed on a three-backtick body line");
+    require(tests[1].mode == keel::driver::doc_detail::DocTestMode::Ignore,
+            "bare doc-test flags are not recognized");
+    require(tests[2].mode == keel::driver::doc_detail::DocTestMode::CompileFail,
+            "comma-separated doc-test flags are not recognized");
+
+    require(!keel::driver::doc_detail::contains_fn_main(
+                "// fn main() {}\nlet text = \"fn main() {}\"\n"),
+            "fn main detection must ignore comments and string literals");
+    const auto prepared = keel::driver::doc_detail::prepare_doc_test_snippet(
+        "import std.io\n"
+        "struct Helper { value: i64 }\n"
+        "let helper = Helper { value: 1 }\n"
+        "assert_eq(helper.value, 1)\n");
+    const auto helper = prepared.find("struct Helper");
+    const auto main = prepared.find("fn main()");
+    const auto statement = prepared.find("let helper");
+    require(helper != std::string::npos && main != std::string::npos &&
+                statement != std::string::npos && helper < main && main < statement,
+            "doc-test wrapper must keep declarations outside fn main");
+}
+
+void test_doctest_package_import(const fs::path& compiler, const TempDirectory& temp) {
+    const auto package = temp.path / "doc_import_pkg";
+    write(package / "keel.mod",
+          "{name: \"doc_import_pkg\", version: \"0.1.0\", keel: \"0.2.0\", paths: [\"src\"]}\n");
+    write(package / "src/doc_import_pkg.keel",
+          "//! Package-import doc test.\n"
+          "//!\n"
+          "//! ```keel\n"
+          "//! import doc_import_pkg\n"
+          "//! let point = Point { x: 7 }\n"
+          "//! assert_eq(point.x, 7)\n"
+          "//! ```\n"
+          "package doc_import_pkg\n"
+          "pub struct Point { pub x: i64 }\n");
+    const auto result = run_doctest(package, compiler);
+    require(result.status == 0, "self-package doc-test failed:\n" + result.out + result.err);
+    require(contains(result.out, "1 passed; 0 failed"), "self-package doc-test did not run");
+}
+
+void test_doctest_positional_names(const fs::path& compiler, const TempDirectory& temp) {
+    const auto directory = temp.path / "doc";
+    write(directory / "keel.mod",
+          "{name: \"doc_paths\", version: \"0.1.0\", keel: \"0.2.0\", paths: [\"src\"]}\n");
+    const auto source = directory / "src/doc_paths.keel";
+    write(source,
+          "//! Positional path handling.\n"
+          "//!\n"
+          "//! ```keel\n"
+          "//! assert_eq(1 + 1, 2)\n"
+          "//! ```\n"
+          "package doc_paths\n");
+
+    const auto previous = fs::current_path();
+    struct Restore {
+        fs::path path;
+        ~Restore() { std::error_code error; fs::current_path(path, error); }
+    } restore{previous};
+    fs::current_path(temp.path);
+    const auto tests = run_doctest(fs::path("doc"), compiler);
+    require(tests.status == 0 && contains(tests.out, "1 passed; 0 failed"),
+            "a positional path named `doc` must not be skipped");
+    const auto docs = run_doc({"doc"});
+    require(docs.status == 0, "a positional path named `doc` must still generate docs: " + docs.err);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -319,6 +403,9 @@ int main(int argc, char** argv) {
         test_json(package_dir, library, temp);
         test_html(package_dir, temp);
         test_doctests(package_dir, compiler, temp);
+        test_doctest_parsing();
+        test_doctest_package_import(compiler, temp);
+        test_doctest_positional_names(compiler, temp);
         std::cout << "test_doc_tool: PASS\n";
         return 0;
     } catch (const std::exception& error) {
