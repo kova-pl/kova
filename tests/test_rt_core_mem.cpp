@@ -525,11 +525,10 @@ struct ContextMigration {
 static void migrate_context(void* arg) {
     auto& test = *static_cast<ContextMigration*>(arg);
     auto* original_frame = keel_current_frame();
-    auto* inherited_arena = original_frame->mem_mgr;
     auto* outer = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
     auto* inner = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
-    check(outer && inner && inherited_arena && !keel_ctx_get(context_key),
-          "typed context starts empty and memory inherits via the parent frame");
+    check(outer && inner && !original_frame->mem_mgr && !keel_ctx_get(context_key),
+          "virtual thread starts without the parent's scoped memory or typed context");
     int first = 1, second = 2;
     keel_mem_push(outer);
     keel_ctx_push(context_key, &first);
@@ -548,7 +547,7 @@ static void migrate_context(void* arg) {
     check(keel_mem_current() == outer && keel_ctx_get(context_key) == &first, "pop restores outer scopes");
     keel_mem_pop();
     keel_ctx_pop(context_key);
-    check(keel_current_frame() == original_frame && keel_mem_current() == inherited_arena &&
+    check(keel_current_frame() == original_frame && !keel_mem_has_scoped_arena() &&
               !keel_ctx_get(context_key), "last pop restores the original carrier frame");
     keel_chunk_mgr_dispose(inner);
     keel_chunk_mgr_dispose(outer);

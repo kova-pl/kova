@@ -1610,34 +1610,13 @@ private:
         auto* handle = emit_expr(*spawn.handle);
         if (!handle || builder_.GetInsertBlock()->hasTerminator()) return nullptr;
         const auto call = [&](llvm::Function* trampoline, llvm::Value* env) -> llvm::Value* {
-            // The scheduler copies the caller's context frame on admission.
-            // Give the child a default allocator even if that frame is scoped.
-            auto has_arena = llvm_mod_->getOrInsertFunction("keel_mem_has_scoped_arena", i1_ty());
-            auto* scoped_arena = builder_.CreateCall(has_arena);
-            auto* clear = llvm::BasicBlock::Create(ctx_, "spawn.default.mem", cur_llvm_fn_);
-            auto* admit = llvm::BasicBlock::Create(ctx_, "spawn.admit", cur_llvm_fn_);
-            auto* restore = llvm::BasicBlock::Create(ctx_, "spawn.restore.mem", cur_llvm_fn_);
-            auto* done = llvm::BasicBlock::Create(ctx_, "spawn.admitted", cur_llvm_fn_);
-            builder_.CreateCondBr(scoped_arena, clear, admit);
-            builder_.SetInsertPoint(clear);
-            builder_.CreateCall(fn_map_.at("keel_mem_push"), {llvm::ConstantPointerNull::get(ptr_ty())});
-            builder_.CreateBr(admit);
-            builder_.SetInsertPoint(admit);
-            llvm::Value* status;
             if (spawn.scoped) {
                 auto callee = llvm_mod_->getOrInsertFunction("keel_vscope_spawn", i32_ty(), ptr_ty(), ptr_ty(), ptr_ty());
                 auto* scope = builder_.CreateIntToPtr(handle, ptr_ty());
-                status = builder_.CreateZExt(builder_.CreateCall(callee, {scope, trampoline, env}), i64_ty());
-            } else {
-                auto callee = llvm_mod_->getOrInsertFunction("keel_vthread_spawn_native", i64_ty(), i64_ty(), ptr_ty(), ptr_ty());
-                status = builder_.CreateCall(callee, {handle, trampoline, env});
+                return builder_.CreateZExt(builder_.CreateCall(callee, {scope, trampoline, env}), i64_ty());
             }
-            builder_.CreateCondBr(scoped_arena, restore, done);
-            builder_.SetInsertPoint(restore);
-            builder_.CreateCall(fn_map_.at("keel_mem_pop"));
-            builder_.CreateBr(done);
-            builder_.SetInsertPoint(done);
-            return status;
+            auto callee = llvm_mod_->getOrInsertFunction("keel_vthread_spawn_native", i64_ty(), i64_ty(), ptr_ty(), ptr_ty());
+            return builder_.CreateCall(callee, {handle, trampoline, env});
         };
         if (spawn.environment) {
             auto* value = emit_expr(*spawn.environment);

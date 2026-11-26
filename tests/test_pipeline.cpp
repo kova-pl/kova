@@ -1349,6 +1349,11 @@ void test_virtual_thread_ffi() {
     check(output == "isolated: count=200 checksum=20100 spawned=3 completed=3 active=0 migrated=1\n"
                     "local: count=200 checksum=20100 spawned=2 completed=2 active=0\n",
           "pure Keel virtual-thread demo reports both transfers and migration");
+
+    const auto arena_path = std::string(KEELC_FIXTURE_DIR) + "/fixtures/runtime_vthread/legacy_spawn_arena.keel";
+    const auto arena_output = compile_and_run_keel(arena_path, "legacy_spawn_arena", status);
+    check(status == 0 && arena_output == "142\n242\n",
+          "legacy manager and scope children concatenate after the parent arena is destroyed");
 }
 
 

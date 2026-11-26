@@ -573,6 +573,8 @@ static keel_exec_rec_t* exec_create(bool coroutine, keel_coro_fn_t fn, void* arg
     rec->machine.coro.arg = arg;
     const keel_context_frame_t* parent = keel_current_frame();
     rec->root_frame = *parent;
+    // A virtual thread can start after the parent's scoped arena is disposed.
+    if (coroutine) rec->root_frame.mem_mgr = NULL;
     rec->root_frame.shared_write_lock_depth = 0;
     return rec;
 }
