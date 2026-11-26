@@ -74,6 +74,14 @@ struct Peers {
     Socket server{keel_tcp_accept(listener.fd)};
 };
 
+/* The response writer and body-tail ABI live in rt_http_tls.c; the public
+ * header is shared with other lanes, so declare the lane symbols here. */
+extern "C" int64_t keel_http_wire_send_response(int64_t handle, int64_t status, const char* reason,
+                                                const char* content_type, const char* body,
+                                                int32_t keep_alive, int32_t head_only,
+                                                const char* extra_headers, const char* allow);
+extern "C" const char* keel_http_wire_tail(const char* text, int64_t start);
+
 void test_chunk_codec() {
     char output[64];
     auto input = chunked.substr(chunked.find("\r\n\r\n") + 4);
@@ -130,6 +138,111 @@ void test_rejection() {
     reject(head + te + "\r\n100001\r\n", KEEL_HTTP_TOO_LARGE);
     reject(chunked, KEEL_HTTP_TOO_LARGE, chunked.size() - 1);
     reject(head + te + "\r\n0\r\n", KEEL_HTTP_INCOMPLETE);
+}
+
+void test_response_writer_bytes() {
+    auto check = [](std::string_view expected, int32_t parse_as, int64_t status, const char* reason,
+                    const char* content_type, const char* body, int32_t keep_alive, int32_t head_only,
+                    const char* extra, const char* allow) {
+        Peers peers;
+        Wire server(peers.server);
+        Wire client(peers.client);
+        const int64_t sent = keel_http_wire_send_response(server.handle, status, reason, content_type, body,
+                                                          keep_alive, head_only, extra, allow);
+        require(sent == static_cast<int64_t>(expected.size()), "response writer byte count");
+        client.expect(expected, parse_as);
+    };
+
+    check("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n"
+          "Connection: keep-alive\r\n\r\nhello"sv,
+          1, 200, "OK", "text/plain", "hello", 1, 0, "", "");
+    check("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n"
+          "Connection: close\r\n\r\nhello"sv,
+          1, 200, "OK", "text/plain", "hello", 0, 0, "", "");
+    // HEAD keeps the advertised length but sends no body.
+    check("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n"
+          "Connection: keep-alive\r\n\r\n"sv,
+          2, 200, "OK", "text/plain", "hello", 1, 1, "", "");
+    check("HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"sv,
+          1, 201, "Created", "", "", 1, 0, "", "");
+    check("HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n"sv,
+          1, 204, "No Content", "", "", 1, 0, "", "");
+    check("HTTP/1.1 304 Not Modified\r\nConnection: keep-alive\r\n\r\n"sv,
+          1, 304, "Not Modified", "", "", 1, 0, "", "");
+    // 205 resets content but still frames an explicit zero length.
+    check("HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"sv,
+          1, 205, "Reset Content", "", "", 1, 0, "", "");
+    check("HTTP/1.1 405 Method Not Allowed\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n"
+          "X-Trace: abc\r\nAllow: GET, POST\r\nConnection: keep-alive\r\n\r\n"sv,
+          1, 405, "Method Not Allowed", "text/plain", "", 1, 0, "X-Trace: abc\r\n", "GET, POST");
+}
+
+void test_response_writer_rejects() {
+    Peers peers;
+    Wire server(peers.server);
+    const auto send = [&](int64_t status, const char* reason, const char* content_type, const char* body,
+                          const char* extra, const char* allow) {
+        return keel_http_wire_send_response(server.handle, status, reason, content_type, body, 1, 0, extra,
+                                            allow);
+    };
+    require(send(200, "OK", "text/plain\r\nX-Evil: 1", "", "", "") == KEEL_HTTP_MALFORMED,
+            "reject CRLF in content type");
+    require(send(200, "OK", "text/plain", "", "", "GET\r\nX-Evil: 1") == KEEL_HTTP_MALFORMED,
+            "reject CRLF in Allow");
+    require(send(200, "OK", "text/plain", "", "X-Trace: 1\n", "") == KEEL_HTTP_MALFORMED,
+            "reject bare LF in extra headers");
+    require(send(200, "OK", "text/plain", "", "X-Trace: 1", "") == KEEL_HTTP_MALFORMED,
+            "reject unterminated extra headers");
+    require(send(99, "OK", "", "", "", "") == KEEL_HTTP_MALFORMED, "reject low status");
+    require(send(600, "OK", "", "", "", "") == KEEL_HTTP_MALFORMED, "reject high status");
+    require(send(204, "No Content", "", "body", "", "") == KEEL_HTTP_MALFORMED,
+            "reject body on no-content status");
+    const std::string oversized(1048576 + 1, 'x');
+    require(send(200, "OK", "", oversized.c_str(), "", "") == KEEL_HTTP_TOO_LARGE,
+            "reject body larger than the wire budget");
+}
+
+void test_response_writer_large_body() {
+    const std::string body(600 * 1024, 'a');
+    const std::string expected =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 614400\r\n"
+        "Connection: keep-alive\r\n\r\n" +
+        body;
+    Peers peers;
+    Wire server(peers.server);
+    Wire client(peers.client);
+    auto sender = std::async(std::launch::async, [&] {
+        require(keel_http_wire_send_response(server.handle, 200, "OK", "application/octet-stream",
+                                             body.c_str(), 1, 0, "", "") ==
+                    static_cast<int64_t>(expected.size()),
+                "send 600 KiB response");
+    });
+    client.expect(expected, 1);
+    sender.get();
+}
+
+void test_wire_tail_aliases() {
+    constexpr auto frame = "POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello"sv;
+    const int64_t offset = static_cast<int64_t>(frame.size() - 5);
+    const char* tail = keel_http_wire_tail(frame.data(), offset);
+    require(tail == frame.data() + offset, "tail aliases the received frame");
+    require(std::string_view(tail) == "hello", "tail exposes the body bytes");
+    require(*keel_http_wire_tail(frame.data(), static_cast<int64_t>(frame.size())) == '\0',
+            "tail at the frame end is empty");
+    require(*keel_http_wire_tail(frame.data(), static_cast<int64_t>(frame.size()) + 1) == '\0',
+            "tail past the frame end is empty");
+
+    Peers peers;
+    Wire wire(peers.server);
+    require(keel_tcp_send_bytes(peers.client.fd, fixed.data(), fixed.size()) ==
+                static_cast<int64_t>(fixed.size()), "write fixed request");
+    const char* raw = keel_http_wire_recv(wire.handle, max_frame, 0);
+    require(raw != nullptr, "receive request frame");
+    const size_t body_offset = std::string_view(raw).find("\r\n\r\n") + 4;
+    const char* body = keel_http_wire_tail(raw, static_cast<int64_t>(body_offset));
+    require(body == raw + body_offset, "parsed body aliases the receive buffer");
+    require(std::string_view(body) == "end", "aliased body is exact");
+    std::free(const_cast<char*>(raw));
 }
 
 void expect_timeout(const Wire& wire, int32_t response = 0) {
@@ -342,6 +455,10 @@ int main() {
         test_pipelined(false);
         test_pipelined(true);
         test_rejection();
+        test_response_writer_bytes();
+        test_response_writer_rejects();
+        test_response_writer_large_body();
+        test_wire_tail_aliases();
         test_timeout(false);
         test_timeout(true);
         test_keep_alive_idle_timeout();

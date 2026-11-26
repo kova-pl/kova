@@ -23,6 +23,10 @@ extern "c" fn keel_http_wire_host(handle: i64) -> String
 extern "c" fn keel_http_wire_recv(handle: i64, max_bytes: i64, response: i32) -> String
 extern "c" fn keel_http_wire_recv_tail(handle: i64, max_bytes: i64) -> String
 extern "c" fn keel_http_wire_send(handle: i64, wire: String, bytes: i64) -> i64
+extern "c" fn keel_http_wire_send_response(handle: i64, status: i64, reason: String,
+    content_type: String, body: String, keep_alive: i32, head_only: i32,
+    extra_headers: String, allow: String) -> i64
+extern "c" fn keel_http_wire_tail(text: String, start: i64) -> String
 extern "c" fn keel_http_wire_flags(handle: i64) -> i64
 extern "c" fn keel_http_wire_set_flags(handle: i64, flags: i64) -> void
 extern "c" fn keel_http_wire_opened(handle: i64) -> i32
@@ -537,7 +541,9 @@ fn parse_request_body(raw: String, head: WireHead) -> Result[HttpRequest, HttpEr
         return Ok(request)
     }
     try check_body_length(size - head.body_offset, request_length(head.fields))
-    request.body = http_slice(raw, head.body_offset, size)
+    // The received frame is already terminated, so the body slice aliases it
+    // instead of paying a second copy into the request arena.
+    request.body = unsafe { keel_http_wire_tail(raw, head.body_offset) }
     return Ok(request)
 }
 
@@ -1082,7 +1088,14 @@ impl HttpKeepAliveConn {
                 return Err(HttpErr.Network(NetErr.IoFailed))
             }
         } else {
-            try self.socket.send(try format_response_wire(resp, keep, (flags & 2) != 0, ""))
+            try validate_response(resp, byte_len(resp.body))
+            let sent = unsafe { keel_http_wire_send_response(self.socket.handle, resp.status,
+                reason_phrase(resp.status), resp.content_type, resp.body,
+                if keep { 1 } else { 0 }, if (flags & 2) != 0 { 1 } else { 0 }, "", "") }
+            if sent < 0 {
+                self.socket.disconnect()
+                return Err(http_wire_error(sent))
+            }
         }
         self.socket.finish_response(keep, resp.status)
         return Ok(void)
@@ -1092,8 +1105,15 @@ impl HttpKeepAliveConn {
         let flags = self.socket.request_flags()
         if flags < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
         let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
-        let raw = try format_response_wire_headers(resp.response, resp.extra_headers, keep, (flags & 2) != 0, "")
-        try self.socket.send(raw)
+        try validate_response(resp.response, byte_len(resp.response.body))
+        try validate_response_extra_headers(resp.extra_headers)
+        let sent = unsafe { keel_http_wire_send_response(self.socket.handle, resp.response.status,
+            reason_phrase(resp.response.status), resp.response.content_type, resp.response.body,
+            if keep { 1 } else { 0 }, if (flags & 2) != 0 { 1 } else { 0 }, resp.extra_headers, "") }
+        if sent < 0 {
+            self.socket.disconnect()
+            return Err(http_wire_error(sent))
+        }
         self.socket.finish_response(keep, resp.response.status)
         return Ok(void)
     }
@@ -1103,7 +1123,14 @@ impl HttpKeepAliveConn {
         let flags = self.socket.request_flags()
         if flags < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
         let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
-        try self.socket.send(try format_response_wire(result.response, keep, (flags & 2) != 0, result.allow))
+        try validate_response(result.response, byte_len(result.response.body))
+        let sent = unsafe { keel_http_wire_send_response(self.socket.handle, result.response.status,
+            reason_phrase(result.response.status), result.response.content_type, result.response.body,
+            if keep { 1 } else { 0 }, if (flags & 2) != 0 { 1 } else { 0 }, "", result.allow) }
+        if sent < 0 {
+            self.socket.disconnect()
+            return Err(http_wire_error(sent))
+        }
         self.socket.finish_response(keep, result.response.status)
         return Ok(void)
     }
@@ -1601,9 +1628,9 @@ fn http_handshake_config(mut config: TlsServerConfig, timeout_ns: u64) -> TlsSer
 }
 
 fn http_serve_exchange(conn: HttpKeepAliveConn, handler: HttpServeHandler, state: i64) -> bool {
-    // The request arena simultaneously holds the receive frame, the parsed
-    // body, headers, and the response. Budget three body-sized copies plus
-    // headroom so a body near the limit never trips the arena cap.
+    // The request arena holds the receive frame (the body aliases its tail),
+    // the parsed headers, and the response. Reserve three body-sized copies so
+    // a near-limit request body plus a near-limit response never trips the cap.
     let arena = ArenaMgr.create(max_body_bytes() * 3 + 65536)
     defer arena.destroy()
     with (mem: arena) {

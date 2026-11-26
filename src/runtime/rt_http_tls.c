@@ -20,6 +20,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #endif
 
@@ -66,6 +67,10 @@ typedef struct {
     size_t end;
     size_t capacity;
     char* data;
+    /* Reused response head scratch. One buffer per connection keeps the
+     * keep-alive fast path free of per-request formatting allocations. */
+    char* head_data;
+    size_t head_capacity;
     char inline_data[HTTP_BUFFER_SIZE];
     char host[];
 } http_wire_t;
@@ -315,6 +320,8 @@ static int64_t wire_open(int64_t fd, int64_t tls, const char* host, http_peer_t*
     wire->start = wire->end = 0;
     wire->capacity = sizeof(wire->inline_data);
     wire->data = wire->inline_data;
+    wire->head_data = NULL;
+    wire->head_capacity = 0;
     if (host) {
         snprintf(wire->host, host_size + sizeof("Host: []:"),
                  strchr(host, ':') ? "Host: [%s]:" : "Host: %s:", host);
@@ -362,6 +369,7 @@ void keel_http_wire_destroy(int64_t handle) {
     keel_http_wire_disconnect(handle);
     keel_http_conn_destroy(wire->tcp_writer);
     if (wire->data != wire->inline_data) free(wire->data);
+    free(wire->head_data);
     free(wire);
 }
 
@@ -869,6 +877,227 @@ int64_t keel_http_wire_send(int64_t handle, const char* data, int64_t bytes) {
         sent += n;
     }
     return sent;
+}
+
+/* A response head is a handful of short fields. Building it in one reused
+ * connection buffer avoids the per-request string concatenations (and the
+ * full body copy that a head ++ body join performed). */
+typedef struct {
+    char* data;
+    size_t len;
+    size_t capacity;
+    bool ok;
+} http_head_buf_t;
+
+static void head_append(http_head_buf_t* out, const char* text, size_t size) {
+    if (!out->ok) return;
+    if (size > out->capacity - out->len) {
+        out->ok = false;
+        return;
+    }
+    if (size) memcpy(out->data + out->len, text, size);
+    out->len += size;
+}
+
+static void head_append_str(http_head_buf_t* out, const char* text) {
+    head_append(out, text, strlen(text));
+}
+
+static void head_append_i64(http_head_buf_t* out, int64_t value) {
+    char digits[24];
+    int size = snprintf(digits, sizeof(digits), "%lld", (long long)value);
+    if (size > 0) head_append(out, digits, (size_t)size);
+}
+
+/* Field values may contain tab and visible bytes only, matching the language
+ * side's is_field_value gate. This rejects any smuggled CR/LF. */
+static bool head_field_text(const char* text) {
+    if (!text) return false;
+    for (const unsigned char* p = (const unsigned char*)text; *p; ++p) {
+        if ((*p < 32 && *p != '\t') || *p == 127) return false;
+    }
+    return true;
+}
+
+static bool head_extra_text(const char* extra) {
+    if (!extra || !*extra) return true;
+    size_t size = strlen(extra);
+    if (size < 2 || size > HTTP_HEAD_LIMIT || extra[size - 2] != '\r' || extra[size - 1] != '\n') {
+        return false;
+    }
+    for (size_t i = 0; i < size; ++i) {
+        unsigned char c = (unsigned char)extra[i];
+        if (c == '\n' && (i == 0 || extra[i - 1] != '\r')) return false;
+        if (c < 32 && c != '\r' && c != '\n' && c != '\t') return false;
+        if (c == 127) return false;
+    }
+    return true;
+}
+
+static char* wire_head_reserve(http_wire_t* wire, size_t needed) {
+    if (needed > HTTP_HEAD_LIMIT + 1) return NULL;
+    if (wire->head_capacity >= needed) return wire->head_data;
+    size_t capacity = wire->head_capacity ? wire->head_capacity : 512;
+    if (capacity < needed) capacity = needed;
+    char* data = realloc(wire->head_data, capacity);
+    if (!data) return NULL;
+    wire->head_data = data;
+    wire->head_capacity = capacity;
+    return data;
+}
+
+static size_t build_response_head(char* data, size_t capacity, int64_t status, const char* reason,
+                                  const char* content_type, int64_t body_length, bool include_length,
+                                  const char* extra_headers, const char* allow, bool keep_alive) {
+    http_head_buf_t head = {data, 0, capacity, true};
+    head_append_str(&head, "HTTP/1.1 ");
+    head_append_i64(&head, status);
+    head_append(&head, " ", 1);
+    head_append_str(&head, reason);
+    head_append(&head, "\r\n", 2);
+    if (content_type && *content_type) {
+        head_append_str(&head, "Content-Type: ");
+        head_append_str(&head, content_type);
+        head_append(&head, "\r\n", 2);
+    }
+    if (include_length) {
+        head_append_str(&head, "Content-Length: ");
+        head_append_i64(&head, body_length);
+        head_append(&head, "\r\n", 2);
+    }
+    if (extra_headers && *extra_headers) head_append_str(&head, extra_headers);
+    if (allow && *allow) {
+        head_append_str(&head, "Allow: ");
+        head_append_str(&head, allow);
+        head_append(&head, "\r\n", 2);
+    }
+    head_append_str(&head, keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
+    head_append(&head, "\r\n", 2);
+    return head.ok ? head.len : SIZE_MAX;
+}
+
+static int64_t wire_send_tls(http_wire_t* wire, const char* data, size_t size) {
+    uint64_t deadline = deadline_after(wire->idle_ns);
+    int64_t sent = 0;
+    while (sent < (int64_t)size) {
+        int64_t n = tls_status(keel_tls_write(wire->tls, data + sent, (int64_t)size - sent, deadline));
+        if (n <= 0) return n ? n : KEEL_HTTP_IO_FAILED;
+        sent += n;
+    }
+    return sent;
+}
+
+/* Head and body go out together in one scatter/gather syscall on the hot
+ * cleartext path, so splitting the join never costs an extra packet. */
+static int64_t wire_send_parts(http_wire_t* wire, const char* head, size_t head_size,
+                               const char* body, size_t body_size) {
+    if (wire->tls) {
+        int64_t sent = wire_send_tls(wire, head, head_size);
+        if (sent < 0) return sent;
+        if (body_size) {
+            int64_t more = wire_send_tls(wire, body, body_size);
+            if (more < 0) return more;
+            sent += more;
+        }
+        return sent;
+    }
+#if defined(_WIN32)
+    if (keel_tcp_send_bytes(wire->fd, head, (int64_t)head_size) < 0) return KEEL_HTTP_IO_FAILED;
+    if (body_size && keel_tcp_send_bytes(wire->fd, body, (int64_t)body_size) < 0) {
+        return KEEL_HTTP_IO_FAILED;
+    }
+    return (int64_t)(head_size + body_size);
+#else
+    struct iovec iov[2];
+    size_t count = 1;
+    size_t total = head_size + body_size;
+    iov[0] = (struct iovec){(void*)head, head_size};
+    if (body_size) iov[count++] = (struct iovec){(void*)body, body_size};
+    size_t sent = 0;
+    while (sent < total) {
+        ssize_t n = writev((int)wire->fd, iov, (int)count);
+        if (n > 0) {
+            size_t left = (size_t)n;
+            sent += left;
+            size_t index = 0;
+            while (index < count && left >= iov[index].iov_len) {
+                left -= iov[index].iov_len;
+                ++index;
+            }
+            if (left && index < count) {
+                iov[index].iov_base = (char*)iov[index].iov_base + left;
+                iov[index].iov_len -= left;
+            }
+            if (index) {
+                memmove(iov, iov + index, (count - index) * sizeof(iov[0]));
+                count -= index;
+            }
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            keel_io_err_t ready = keel_reactor_wait_fd(
+                keel_default_reactor(), (intptr_t)wire->fd, KEEL_REACTOR_WRITE,
+                keel_cancel_current(), deadline_after(wire->idle_ns));
+            if (ready == KEEL_IO_OK) continue;
+            return ready == KEEL_IO_WOULD_BLOCK ? KEEL_HTTP_TIMED_OUT : KEEL_HTTP_IO_FAILED;
+        }
+        return KEEL_HTTP_IO_FAILED;
+    }
+    return (int64_t)sent;
+#endif
+}
+
+/* Serialize and send one buffered response. `reason` is the language-side
+ * phrase, `extra_headers` is a validated CRLF-terminated block, and `allow`
+ * is the pre-validated Allow value. Returns the bytes written or an error. */
+int64_t keel_http_wire_send_response(int64_t handle, int64_t status, const char* reason,
+                                     const char* content_type, const char* body,
+                                     int32_t keep_alive, int32_t head_only,
+                                     const char* extra_headers, const char* allow) {
+    http_wire_t* wire = wire_handle(handle);
+    if (!wire || wire->fd < 0) return KEEL_HTTP_IO_FAILED;
+    if (status < 100 || status > 599) return KEEL_HTTP_MALFORMED;
+    if (!head_field_text(reason) || !head_field_text(content_type) || !head_field_text(allow) ||
+        !head_extra_text(extra_headers)) return KEEL_HTTP_MALFORMED;
+    if (!content_type) content_type = "";
+    if (!body) body = "";
+    if (!reason) reason = "";
+    if (!allow) allow = "";
+    if (!extra_headers) extra_headers = "";
+    size_t body_size = strlen(body);
+    if (body_size > HTTP_BODY_LIMIT) return KEEL_HTTP_TOO_LARGE;
+    bool no_content = status < 200 || status == 204 || status == 205 || status == 304;
+    if (no_content && body_size) return KEEL_HTTP_MALFORMED;
+    bool include_length = !(no_content && status != 205);
+
+    char* data = wire_head_reserve(wire, 512);
+    if (!data) return KEEL_HTTP_IO_FAILED;
+    size_t head_size = build_response_head(data, wire->head_capacity, status, reason, content_type,
+                                           (int64_t)body_size, include_length, extra_headers, allow,
+                                           keep_alive != 0);
+    if (head_size == SIZE_MAX) {
+        if (wire->head_capacity > HTTP_HEAD_LIMIT) return KEEL_HTTP_TOO_LARGE;
+        data = wire_head_reserve(wire, HTTP_HEAD_LIMIT + 1);
+        if (!data) return KEEL_HTTP_IO_FAILED;
+        head_size = build_response_head(data, wire->head_capacity, status, reason, content_type,
+                                        (int64_t)body_size, include_length, extra_headers, allow,
+                                        keep_alive != 0);
+        if (head_size == SIZE_MAX) return KEEL_HTTP_TOO_LARGE;
+    }
+    if (head_size > HTTP_HEAD_LIMIT) return KEEL_HTTP_TOO_LARGE;
+    if (head_only) body_size = 0;
+    return wire_send_parts(wire, data, head_size, body, body_size);
+}
+
+/* The frame produced by keel_http_wire_recv already carries a terminator, so
+ * a body that reaches the end of the frame can alias it instead of paying a
+ * second arena copy. */
+const char* keel_http_wire_tail(const char* text, int64_t start) {
+    if (!text || start < 0) return "";
+    size_t size = strlen(text);
+    if ((uint64_t)start > size) return "";
+    return text + start;
 }
 
 const char* keel_http_wire_slice(const char* text, int64_t start, int64_t end) {
