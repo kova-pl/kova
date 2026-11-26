@@ -2,6 +2,8 @@
 
 package std.err
 
+import std.internal.rt
+
 pub struct ErrReport {
     pub code: String,
     pub message: String,
@@ -38,4 +40,244 @@ pub fn map_ctx[T](move res: Result[T, ErrReport], key: String, val: String) -> R
         Ok(_) => res,
         Err(report) => Err(report.with_ctx(key, val)),
     }
+}
+
+pub trait ErrorDisplay {
+    pub fn error_code(self) -> String
+    pub fn error_message(self) -> String
+}
+
+impl ErrorDisplay for ErrReport {
+    pub fn error_code(self) -> String {
+        return self.code
+    }
+
+    pub fn error_message(self) -> String {
+        return self.message
+    }
+}
+
+struct ErrorFieldNode {
+    key: String,
+    value: String,
+    next: Option[ref ErrorFieldNode],
+}
+
+struct AnyErrorFrame {
+    code: String,
+    message: String,
+    fields: Option[ref ErrorFieldNode],
+    next: Option[ref AnyErrorFrame],
+}
+
+// A durable error has a linked outer-to-root cause chain. Each context()
+// prepends one frame, so walking next always moves toward the root cause.
+pub struct AnyError {
+    head: Option[ref AnyErrorFrame],
+    depth: i64,
+}
+
+fn error_byte_len(text: String) -> i64 {
+    return unsafe { keel_str_byte_len(text) }
+}
+
+fn error_byte_at(text: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(text, index) }
+}
+
+fn error_slice(text: String, start: i64, end: i64) -> String {
+    return unsafe { keel_str_slice_cstr(text, start, end) }
+}
+
+// ErrReport stores context as "key=value, key=value". Preserve those entries
+// as structured fields when adapting to an AnyError.
+fn error_context_fields(text: String) -> Option[ref ErrorFieldNode] {
+    let size = error_byte_len(text)
+    if size == 0 {
+        return None
+    }
+    let mut fields: Option[ref ErrorFieldNode] = None
+    let mut end = size
+    while end > 0 {
+        let mut start = 0
+        let mut index = 0
+        while index < end {
+            if error_byte_at(text, index) == 44 && index + 1 < end && error_byte_at(text, index + 1) == 32 {
+                start = index + 2
+            }
+            index += 1
+        }
+        let mut equals = -1
+        index = start
+        while index < end {
+            if error_byte_at(text, index) == 61 {
+                equals = index
+                break
+            }
+            index += 1
+        }
+        let key = if equals < 0 { error_slice(text, start, end) } else { error_slice(text, start, equals) }
+        let value = if equals < 0 { "" } else { error_slice(text, equals + 1, end) }
+        fields = Some(new ErrorFieldNode { key: key, value: value, next: fields })
+        end = if start == 0 { 0 } else { start - 2 }
+    }
+    return fields
+}
+
+fn error_frame(code: String, message: String, fields: Option[ref ErrorFieldNode],
+    next: Option[ref AnyErrorFrame]) -> AnyErrorFrame {
+    return AnyErrorFrame { code: code, message: message, fields: fields, next: next }
+}
+
+impl AnyError {
+    pub fn msg(message: String) -> AnyError {
+        return AnyError.coded("ERR", message)
+    }
+
+    pub fn coded(code: String, message: String) -> AnyError {
+        let frame = error_frame(code, message, None, None)
+        return AnyError { head: Some(new AnyErrorFrame {
+            code: frame.code, message: frame.message, fields: frame.fields, next: frame.next,
+        }), depth: 1 }
+    }
+
+    pub fn from_report(report: ErrReport) -> AnyError {
+        let frame = error_frame(report.code, report.message, error_context_fields(report.context_text), None)
+        return AnyError { head: Some(new AnyErrorFrame {
+            code: frame.code, message: frame.message, fields: frame.fields, next: frame.next,
+        }), depth: 1 }
+    }
+
+    pub fn context(self, message: String) -> AnyError {
+        return self.context_coded("ERR", message)
+    }
+
+    pub fn context_coded(self, code: String, message: String) -> AnyError {
+        let frame = error_frame(code, message, None, self.head)
+        return AnyError { head: Some(new AnyErrorFrame {
+            code: frame.code, message: frame.message, fields: frame.fields, next: frame.next,
+        }), depth: self.depth + 1 }
+    }
+
+    pub fn with_field(self, key: String, val: String) -> AnyError {
+        let top = self.head orelse { return self }
+        let field = new ErrorFieldNode { key: key, value: val, next: top.fields }
+        let frame = error_frame(top.code, top.message, Some(field), top.next)
+        return AnyError { head: Some(new AnyErrorFrame {
+            code: frame.code, message: frame.message, fields: frame.fields, next: frame.next,
+        }), depth: self.depth }
+    }
+
+    pub fn code(self) -> String {
+        let frame = self.head orelse { return "" }
+        return frame.code
+    }
+
+    pub fn message(self) -> String {
+        let frame = self.head orelse { return "" }
+        return frame.message
+    }
+
+    pub fn root_message(self) -> String {
+        let mut cursor = self.head
+        let mut message = ""
+        while true {
+            let frame = cursor orelse { return message }
+            message = frame.message
+            cursor = frame.next
+        }
+        return message
+    }
+
+    pub fn root_code(self) -> String {
+        let mut cursor = self.head
+        let mut code = ""
+        while true {
+            let frame = cursor orelse { return code }
+            code = frame.code
+            cursor = frame.next
+        }
+        return code
+    }
+
+    pub fn depth(self) -> i64 {
+        return self.depth
+    }
+
+    pub fn has_code(self, code: String) -> bool {
+        let mut cursor = self.head
+        while true {
+            let frame = cursor orelse { return false }
+            if frame.code == code {
+                return true
+            }
+            cursor = frame.next
+        }
+        return false
+    }
+
+    pub fn format_chain(self) -> String {
+        let mut rendered = ""
+        let mut cursor = self.head
+        let mut first = true
+        while true {
+            let frame = cursor orelse { return rendered }
+            if !first {
+                rendered = rendered ++ ": "
+            }
+            first = false
+            if frame.next == None {
+                rendered = rendered ++ "[ROOT] "
+            }
+            rendered = rendered ++ frame.message
+            let mut field = frame.fields
+            let mut field_first = true
+            while true {
+                let node = field orelse { break }
+                rendered = rendered ++ (if field_first { " (" } else { ", " }) ++ node.key ++ "=" ++ node.value
+                field_first = false
+                field = node.next
+            }
+            if !field_first {
+                rendered = rendered ++ ")"
+            }
+            cursor = frame.next
+        }
+        return rendered
+    }
+}
+
+impl ErrorDisplay for AnyError {
+    pub fn error_code(self) -> String {
+        return self.code()
+    }
+
+    pub fn error_message(self) -> String {
+        return self.message()
+    }
+}
+
+pub fn bail(code: String, message: String) -> AnyError {
+    return AnyError.coded(code, message)
+}
+
+pub fn err_ctx[T](move res: Result[T, AnyError], message: String) -> Result[T, AnyError] {
+    return match res {
+        Ok(_) => res,
+        Err(error) => Err(error.context(message)),
+    }
+}
+
+pub fn err_field[T](move res: Result[T, AnyError], key: String, val: String) -> Result[T, AnyError] {
+    return match res {
+        Ok(_) => res,
+        Err(error) => Err(error.with_field(key, val)),
+    }
+}
+
+pub fn ensure(cond: bool, code: String, message: String) -> Result[void, AnyError] {
+    if cond {
+        return Ok(void)
+    }
+    return Err(bail(code, message))
 }
