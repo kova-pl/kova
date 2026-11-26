@@ -2,6 +2,7 @@
 
 package std.cli
 
+import std.collections.{Vec}
 import std.json
 
 pub enum CliKind {
@@ -91,6 +92,40 @@ impl CliArgs {
     pub fn push(self, arg: String) -> CliArgs {
         return CliArgs { args: cli_prepend[String](arg, self.args) }
     }
+
+    // Values are arguments only; they do not include an executable name.
+    pub fn from_vec(values: Vec[String]) -> CliArgs {
+        let mut args = CliArgs.create()
+        let mut index = 0
+        while index < values.len() {
+            args = args.push(values.get(index) orelse "")
+            index += 1
+        }
+        return args
+    }
+
+    // Values are arguments only; they do not include an executable name.
+    pub fn from_slice(values: []String) -> CliArgs {
+        let mut args = CliArgs.create()
+        let mut index = 0
+        while index < values.len {
+            args = args.push(values[index])
+            index += 1
+        }
+        return args
+    }
+
+    // Convenience for std.os.args(): argv[0] is treated as the program name
+    // and skipped. Empty argv produces empty arguments.
+    pub fn from_argv(values: Vec[String]) -> CliArgs {
+        let mut args = CliArgs.create()
+        let mut index = 1
+        while index < values.len() {
+            args = args.push(values.get(index) orelse "")
+            index += 1
+        }
+        return args
+    }
 }
 
 pub struct CliSchema {
@@ -125,6 +160,22 @@ impl CliSchema {
             description: self.description,
             options: cli_prepend[CliOption](spec, self.options),
         })
+    }
+
+    pub fn flag(self, long: String, short: String, help: String) -> Result[CliSchema, CliSchemaErr] {
+        return self.add(CliOption { long: long, short: short, kind: CliKind.Flag, repeated: false, help: help })
+    }
+
+    pub fn text_opt(self, long: String, short: String, help: String) -> Result[CliSchema, CliSchemaErr] {
+        return self.add(CliOption { long: long, short: short, kind: CliKind.Text, repeated: false, help: help })
+    }
+
+    pub fn int_opt(self, long: String, short: String, help: String) -> Result[CliSchema, CliSchemaErr] {
+        return self.add(CliOption { long: long, short: short, kind: CliKind.Int, repeated: false, help: help })
+    }
+
+    pub fn multi_text_opt(self, long: String, short: String, help: String) -> Result[CliSchema, CliSchemaErr] {
+        return self.add(CliOption { long: long, short: short, kind: CliKind.Text, repeated: true, help: help })
     }
 
     @pure @no_alloc
@@ -228,6 +279,78 @@ impl CliMatches {
             },
             None => None,
         }
+    }
+
+    pub fn has_flag(self, long: String) -> bool {
+        return self.flag_count(long) > 0
+    }
+
+    pub fn flag_count(self, long: String) -> i64 {
+        let mut count = 0
+        let mut index = 0
+        while true {
+            let value = cli_value_at(self.entries, long, index) orelse { return count }
+            if value == CliValue.Flag {
+                count += 1
+            }
+            index += 1
+        }
+        return count
+    }
+
+    pub fn get_str(self, long: String) -> Option[String] {
+        return match self.option(long) {
+            Some(value) => match value {
+                CliValue.Text(text) => Some(text),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    pub fn get_str_or(self, long: String, fallback: String) -> String {
+        return self.get_str(long) orelse fallback
+    }
+
+    pub fn get_all_str(self, long: String) -> Vec[String] {
+        let values = Vec[String].create()
+        let mut index = 0
+        while true {
+            let value = cli_value_at(self.entries, long, index) orelse { return values }
+            match value {
+                CliValue.Text(text) => { values.push(text) },
+                _ => {},
+            }
+            index += 1
+        }
+        return values
+    }
+
+    pub fn get_i64(self, long: String) -> Option[i64] {
+        return match self.option(long) {
+            Some(value) => match value {
+                CliValue.Int(number) => Some(number),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    pub fn get_i64_or(self, long: String, fallback: i64) -> i64 {
+        return self.get_i64(long) orelse fallback
+    }
+
+    pub fn positionals(self) -> Vec[String] {
+        let values = Vec[String].create()
+        let mut index = 0
+        while index < self.positionals {
+            match self.positional_at(index) {
+                Some(text) => { values.push(text) },
+                None => {},
+            }
+            index += 1
+        }
+        return values
     }
 }
 
@@ -434,4 +557,103 @@ pub fn render_help(schema: CliSchema) -> String {
     let usage = "Usage: " ++ schema.program ++ " [options] [--] [args...]\n"
     let description = if schema.description == "" { "" } else { "\n" ++ schema.description ++ "\n" }
     return usage ++ description ++ "\nOptions:\n" ++ lines
+}
+
+pub enum CliAppOutcome {
+    Subcommand(String, CliMatches),
+    Help(String),
+    UnknownSubcommand(String),
+}
+
+struct CliSubcommandNode {
+    name: String,
+    description: String,
+    schema: CliSchema,
+    next: Option[ref CliSubcommandNode],
+}
+
+pub struct CliApp {
+    name: String,
+    description: String,
+    subcommands: Option[ref CliSubcommandNode],
+}
+
+impl CliApp {
+    pub fn create(name: String, description: String) -> CliApp {
+        return CliApp { name: name, description: description, subcommands: None }
+    }
+
+    pub fn subcommand(self, name: String, schema: CliSchema) -> Result[CliApp, CliSchemaErr] {
+        if name == "help" || !valid_long_name(name) {
+            return Err(CliSchemaErr.InvalidLong(name))
+        }
+        if self.has_subcommand(name) {
+            return Err(CliSchemaErr.DuplicateLong(name))
+        }
+        let node = new CliSubcommandNode {
+            name: name, description: schema.description, schema: schema, next: self.subcommands,
+        }
+        return Ok(CliApp { name: self.name, description: self.description, subcommands: Some(node) })
+    }
+
+    fn has_subcommand(self, name: String) -> bool {
+        return match self.find_subcommand(name) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    fn find_subcommand(self, name: String) -> Option[ref CliSubcommandNode] {
+        let mut cursor = self.subcommands
+        while true {
+            let node = cursor orelse { return None }
+            if node.name == name {
+                return Some(node)
+            }
+            cursor = node.next
+        }
+        return None
+    }
+
+    pub fn render_help(self) -> String {
+        let mut lines = ""
+        let mut cursor = self.subcommands
+        while true {
+            let node = cursor orelse { break }
+            lines = "  " ++ node.name ++ "\t" ++ node.description ++ "\n" ++ lines
+            cursor = node.next
+        }
+        let usage = "Usage: " ++ self.name ++ " <command> [args...]\n"
+        let description = if self.description == "" { "" } else { "\n" ++ self.description ++ "\n" }
+        return usage ++ description ++ "\nCommands:\n" ++ lines ++ "  -h, --help\tShow this help\n"
+    }
+
+    pub fn parse(self, args: CliArgs) -> Result[CliAppOutcome, CliError] {
+        let mut cursor = cli_reverse[String](args.args)
+        let first = match cursor {
+            Some(node) => node,
+            None => { return Ok(CliAppOutcome.Help(self.render_help())) },
+        }
+        if first.item == "--help" || first.item == "-h" {
+            return Ok(CliAppOutcome.Help(self.render_help()))
+        }
+        let subcommand = match self.find_subcommand(first.item) {
+            Some(found) => found,
+            None => { return Ok(CliAppOutcome.UnknownSubcommand(first.item)) },
+        }
+
+        let mut remaining: Option[ref CliNode[String]] = None
+        cursor = first.next
+        while true {
+            let node = cursor orelse { break }
+            remaining = cli_prepend[String](node.item, remaining)
+            cursor = node.next
+        }
+        let rest = CliArgs { args: remaining }
+        let outcome = try parse(rest, subcommand.schema)
+        return match outcome {
+            CliOutcome.Parsed(matches) => Ok(CliAppOutcome.Subcommand(subcommand.name, matches)),
+            CliOutcome.Help => Ok(CliAppOutcome.Help(render_help(subcommand.schema))),
+        }
+    }
 }
