@@ -10,12 +10,15 @@
 
 ## v0.2 已交付核心能力
 
-- **Go 级开发体验与语言人体工学**：支持 `for x in slice/array`、`while let`、结构体字段简写、开放切片边界（`s[..i]` / `s[i..]` / `s[..]`）、后缀错误传播 `?`、内建 `Option`/`Result`/`String` 常用方法、泛型 `assert_eq`、`eprintln`、广义 `@derive(Json)` 与 `f"{x:?}"` 调试格式化插值。
+> **全量门禁验证通过**：**20/20 CTest · 5/5 自举固定点 · 354/354 Stage-1 门禁 · 13/13 LSP · 500 包增量 < 0.8s**
+
+- **语言人体工学与编译期安全**：支持真短路求值 `&&`/`||`、多元素元组 `(A, B, C)`、注解 `Option[T]` 默认值、编译期 `@no_alloc` / `@no_suspend` 静态约束、`@unique` 线性句柄、`for x in slice/array`、`while let`、结构体字段简写、开放切片边界（`s[..i]` / `s[i..]` / `s[..]`）、后缀错误传播 `?`、泛型 `assert_eq`、`eprintln`、广义 `@derive(Json)` 与 `f"{x:?}"` 调试格式化插值。
+- **统一可组合 `Manager` 模型（v0.2 已实装可运行）**：提供 `MemManager`（`ArenaMgr` / `QuotaArenaMgr` / `PoolMgr`）、`TaskManager`（`TaskMgr` / `LimitMgr`）、`ErrorManager`（`ServiceErrMgr` / `StrictErrMgr` + `TrapAction.IsolateTask` 单协程隔离恢复）、三合一复合 `with (http_mgr)` 挂载与 `std.alloc`（`Allocator` / `FixedBufferAllocator` / `SystemAllocator` / `FaultInjectAllocator`）。
 - **受控 `comptime` 与编译期反射**：支持 `comptime` 复合字面量、`comptime for`、`std.meta` 类型信息反射与 `meta.builder[T]()` 结构化构建。
-- **AI 时代渐进式质量闭环**：`keelc lint --ack` 支持逐条确认收敛基线，`keel.baseline.json` 记录历史债务，`@allow(rule, reason)` 强制附带豁免理由，`--ai-hints` 输出结构化优化与架构提示。
+- **AI 时代渐进式质量闭环**：`keelc inspect ai-context --json` 输出机器可读的模块与上下文契约、`keelc lint --ack` 支持逐条确认收敛基线、`keel.baseline.json` 记录历史债务、`@allow(rule, reason)` 强制附带豁免理由、`--ai-hints` 输出结构化优化与架构提示。
 - **原生调试与离线符号化**：发射 DWARF 5 调试信息，支持 macOS `N_OSO` / Split DWARF 调试侧车与 crash packet v2 故障现场。
-- **全局 CAS 缓存与并行 CGU `-O0`**：共享用户级内容寻址缓存（`~/.cache/keel`）与 16-CGU 并行代码生成；50 包（15,894 LOC）单体仓库冷编译 `405.2 ms`，叶包改动 `199.7 ms`（15/16 CGU 命中），第二 Git Worktree 冷编译 `184.6 ms`（16/16 CGU 命中，LLVM 降级与代码生成均为 `0 ms`）。
-- **核心与后端标准库**：开箱提供 `std.os`、`std.fs`、`std.time`、`std.text`、`std.collections.HashSet`、`std.math`、`std.http`、`std.pg`、`std.redis`、`std.sql`。
+- **全局 CAS 缓存与并行 CGU `-O0`**：共享用户级内容寻址缓存（`~/.cache/keel`）与 16-CGU 并行代码生成；**500 包（162.5K LOC）单体仓库叶包改动 `777.2 ms`（< 1s），第二 Git Worktree 冷编译 `586.4 ms`（< 1s，16/16 CGU 命中）**。
+- **39 包、23,399 LOC Go/Rust 级标准库**：涵盖 `std.testing`、`std.rand`、`std.uuid`（v4/v7 + ULID）、`std.regex`（线性时间 Thompson NFA）、`std.url`、`std.signal`、`std.process`、`std.alloc`、可组合 `std.io`（`Reader`/`Writer`/`BufReader`/`BufWriter`）、`std.err.AnyError`、`std.obs`（绑定 Logger/Span）、`std.json`（格式化与路径查询）、`std.cli.CliApp`（子命令）、`std.sync`（`Mutex[T]`/`SingleFlight`/`Watch`/`Oneshot`/`WaitGroup`/`Once`）、`std.collections`（`Deque`/`PriorityQueue`/`SlotMap`/`BoundedVec`/`HashSet`）、`std.resilience.RetryPolicy`、`std.http`（SSE/WebSocket/`HttpTestClient`），以及 `std.os`、`std.fs`、`std.time`、`std.text`、`std.math`、`std.pg`、`std.redis`、`std.sql`。
 
 ## 语言教程与官方文档 (`docs/`)
 
@@ -35,7 +38,7 @@
   10. [Effective Keel —— 地道编码惯用法与速查手册](docs/guide/10-effective-keel.md)
 - **专题深潜（与 `gh-pages` 第 6–7 章同步）**：
   - [隐式 `context` 与作用域依赖注入](docs/guide/06-context.md) — 13 槽位双层 `ContextFrame`、`DomainScope` vs `TaskScope`、`Key[T]`、`.bmeta`、`@pure` 与工程红线
-  - [统一 `Manager` 架构与自定义 Mem / Task / Error 管理器](docs/guide/07-custom-managers.md) — `OwnerGuard`、`with (mgr)`、`MemManager` + `std.alloc`、`TaskManager` + `Waker`、`ErrorManager`、三合一 `HttpMgr` 与 v0.2 实现状态边界
+  - [统一 `Manager` 架构与自定义 Mem / Task / Error 管理器](docs/guide/07-custom-managers.md) — **v0.2 已实装可运行**：`MemManager`（`QuotaArenaMgr` / `PoolMgr`）+ `std.alloc`、`TaskManager`（`LimitMgr`）、`ErrorManager`（`ServiceErrMgr` / `StrictErrMgr` + `TrapAction.IsolateTask`）与三合一 `HttpMgr` 复合挂载
 
 ## 底层架构设计规范 (`docs/`)
 
@@ -122,6 +125,7 @@ bash scripts/package_release.sh build/macos-arm64-release v0.2.0
 ./build/macos-arm64-release/keelc lint --ack examples/backend_service/main.keel
 ./build/macos-arm64-release/keelc doc std/http/http.keel
 ./build/macos-arm64-release/keelc inspect examples/backend_service/main.keel
+./build/macos-arm64-release/keelc inspect ai-context --json examples/backend_service/main.keel
 ./build/macos-arm64-release/keelc build --emit-c-header /tmp/keel_exports.h <source.keel>
 ./build/macos-arm64-release/keelc bindgen <input.h>
 
@@ -130,25 +134,24 @@ bash scripts/package_release.sh build/macos-arm64-release v0.2.0
 ./build/macos-arm64-release/keelc cache verify
 ```
 
-## 跨语言与增量构建实测基准（Apple M2 Max · macOS arm64 · `cbf13a4`）
+## 跨语言与增量构建实测基准（Apple M2 Max · macOS arm64 · `cb42bbb`）
 
 空载环境下实测（Apple M2 Max · 12 逻辑核 · 64 GiB RAM · macOS 27.0.1），完整原始数据、工具链 SHA-256 与复现说明见 [`benchmarks/cross_lang/results.md`](benchmarks/cross_lang/results.md) 与 [`benchmarks/cross_lang/README.md`](benchmarks/cross_lang/README.md)（B1–B6 为 1 轮预热 + 3 轮正式测量中位数）：
 
 | 基准负载 | 核心指标 | Keel `-O3` | Go 1.27.3 | Rust 1.96.1 | Apple Clang 21 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **B1 · 4-Worker MPMC + `select`** | 吞吐（transfers/s） / RSS | **4.81M** · **2.02 MiB** | 8.85M · 4.66 MiB | 6.52M · 1.98 MiB | 8.93M · 1.70 MiB |
-| **B2 · 256 MiB 驻留堆请求尾延迟** | P50 / P99 / P99.9 / RSS | **17.0 / 25.0 / 46.0 µs** · **259.4 MiB**（0 GC） | 13.8 / 22.8 / 53.5 µs · 629.9 MiB（3 GC） | 14.2 / 21.2 / 40.6 µs · 259.9 MiB | 17.9 / 26.0 / 43.1 µs · 259.2 MiB |
-| **B3 · HTTP/1.1 Keep-Alive（32 并发）** | QPS / P99 / Server RSS | **69,824** · 1.31 ms · **4.22 MiB** | 72,279 · 1.29 ms · 19.17 MiB | 77,712 · 1.04 ms · 2.95 MiB | 77,758 · 1.02 ms · 2.81 MiB |
-| **B3 · HTTP/1.1 Keep-Alive（64 并发）** | QPS / P99 / Server RSS | **60,205** · 2.75 ms · **6.53 MiB** | 77,220 · 2.19 ms · 19.78 MiB | 80,103 · 1.72 ms · 3.81 MiB | 79,797 · 1.74 ms · 3.88 MiB |
-| **B4 · 纯源码 SHA-256 + BLAKE3 + NFA** | 耗时 / Peak RSS | **2.79 ms**（#1） · **1.67 MiB** | 11.79 ms · 4.36 MiB | 3.05 ms · 1.83 MiB | 3.24 ms · 1.66 MiB |
-| **B5 · 派发、生成器与 Context（500 万次）** | Direct / Gen / Context | **8.34**（#1） / 9.73 / **9.72 ms** | 9.78 / 9.84 ms / — | 8.41 / 8.36 ms / — | 8.47 / 8.43 ms / — |
-| **B6 · 冷编译时间与裁剪产物（B4+B2）** | 编译耗时 / 裁剪体积 | **72.83 ms (`-O0`)** · 170.54 ms (`-O3`) / **69.59 KiB** | 1,861.50 ms / 2,308.62 KiB | 235.99 ms / 398.89 KiB | 128.73 ms / 33.32 KiB |
+| **B1 · Vyukov 无锁 MPMC（4-Worker）** | 吞吐（transfers/s） / RSS | **6,096,074** · **2.11 MiB** | 8,724,322 · 4.61 MiB | 6,385,424 · 1.98 MiB | 8,722,737 · 1.70 MiB |
+| **B2 · 256 MiB 驻留堆请求尾延迟** | P50 / P99 / P99.9 / RSS | **18.00 / 25.00 / 40.00 µs** · **259.44 MiB**（0 GC） | 13.96 / 23.25 / 47.33 µs · 617.86 MiB（3 GC） | 14.17 / 20.46 / 32.33 µs · 259.89 MiB | 17.83 / 25.17 / 37.12 µs · 259.22 MiB |
+| **B3 · HTTP/1.1 Keep-Alive（32 并发）** | QPS / P99 / Server RSS | **66,213** · 1.30 ms · **4.33 MiB** | 74,196 · 1.22 ms · 19.42 MiB | 76,427 · 1.09 ms · 2.94 MiB | 77,322 · 1.05 ms · 2.81 MiB |
+| **B3 · HTTP/1.1 Keep-Alive（64 并发）** | QPS / P99 / Server RSS | **58,193** · 2.95 ms · **6.73 MiB** | 77,694 · 2.03 ms · 19.77 MiB | 81,132 · 1.76 ms · 3.80 MiB | 80,242 · 1.76 ms · 3.89 MiB |
+| **B4 · 纯源码 SHA-256 + BLAKE3 + NFA** | 耗时 / Peak RSS | **2.96 ms**（#1） · **1.70 MiB** | 11.51 ms · 4.28 MiB | 3.00 ms · 1.83 MiB | 3.24 ms · 1.66 MiB |
+| **B5 · 派发、生成器与 Context（500 万次）** | Direct / Gen / Context | **8.46** / 9.84 / **9.77 ms** | 9.84 / 9.80 ms / — | 8.44 / 8.40 ms / — | 8.34 / 8.42 ms / — |
+| **B6 · 冷编译时间与裁剪产物（B4+B2）** | 编译耗时 / 裁剪体积 | **101.66 ms (`-O0`)** · 226.63 ms (`-O3`) / **69.95 KiB** | 1,914.11 ms / 2,308.62 KiB | 241.67 ms / 398.89 KiB | 132.53 ms / 33.32 KiB |
 
-**50 包单体仓库增量与多 Worktree 构建（15,894 LOC · 16 CGU · `-O0` · 全局 CAS 缓存）**：
+**50 / 200 / 500 包单体仓库增量与多 Worktree 构建（16 CGU · `-O0` · 全局 CAS 缓存）**：
 
-| 场景 | 端到端耗时 (`wall_ms`) | CGU 缓存命中 | LLVM 降级 (`llvm_lower_us`) | LLVM 代码生成 (`llvm_codegen_us`) | LLD 链接 (`lld_link_us`) |
+| 规模 | 源码行数 | 冷编译 (`wall_ms`) | 叶包改动 (`wall_ms`) | 根接口改动 (`wall_ms`) | Worktree 2 冷编译 (`wall_ms`) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **冷编译（Cold build）** | 405.2 ms | 0 / 16 | 132,739 µs | 77,131 µs | 39,921 µs |
-| **叶包实现改动（Leaf body edit）** | **199.7 ms** | **15 / 16** | 1,642 µs | 15,228 µs | 14,455 µs |
-| **根包接口改动（Root interface edit）** | 224.5 ms | 0 / 16 | 69,271 µs | 44,185 µs | 13,724 µs |
-| **Worktree 2 首次冷编译（共享缓存）** | **184.6 ms** | **16 / 16** | **0 µs** | **0 µs** | 14,452 µs |
+| **50 包** | 16,244 LOC | 320.6 ms | **111.1 ms** | 273.1 ms | **85.3 ms** |
+| **200 包** | 64,997 LOC | 993.5 ms | **299.0 ms** | 945.7 ms | **214.6 ms** |
+| **500 包** | 162,506 LOC | 2,641.9 ms | **777.2 ms**（< 1s） | 2,522.6 ms | **586.4 ms**（< 1s） |

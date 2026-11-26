@@ -2,6 +2,11 @@
 
 Keel 标准库（`std.*`）采用对标 [Go 标准库](https://pkg.go.dev/std) 的**“高覆盖度、开箱即用（Batteries-Included）”**哲学——**无需引入任何第三方框架**，仅凭 `std.*` 即可构建具备 HTTP/1.1 + HTTP/2、TLS 1.3、零反射 JSON、防注入 SQL 事务连接池、现代密码学与 OpenTelemetry 可观测性的生产级网关或核心交易服务，且全栈原生兼容第 9 章的 `test.sim` 确定性故障仿真。
 
+> **v0.2 已实装 39 包、23,399 LOC 标准库全景**（通过 **354/354 Stage-1 门禁 + 5/5 自举固定点验证**）：
+> - **基础与测试**：`std.testing`、`std.rand`、`std.uuid`（v4/v7 + ULID）、`std.regex`（线性时间 Thompson NFA）、`std.url`、`std.signal`、`std.process`、`std.cli.CliApp`（子命令解析）
+> - **内存、I/O 与错误处理**：`std.alloc`（`Allocator` / `FixedBufferAllocator` / `SystemAllocator` / `FaultInjectAllocator`）、可组合 `std.io`（`Reader` / `Writer` / `BufReader` / `BufWriter`）、`std.err.AnyError`、`std.obs`（绑定 Logger/Span）、`std.json`（格式化与路径查询）
+> - **并发、集合、韧性与网络**：`std.sync`（`Mutex[T]` / `SingleFlight` / `Watch` / `Oneshot` / `WaitGroup` / `Once`）、`std.collections`（`Deque` / `PriorityQueue` / `SlotMap` / `BoundedVec` / `HashSet`）、`std.resilience.RetryPolicy`、`std.http`（SSE / WebSocket / `HttpTestClient`）
+
 ## 8.1 流式 I/O（`std.io`）与能力化文件系统（`std.fs`）
 
 ### 零逃逸流契约与半写进度 `TransferErr`
