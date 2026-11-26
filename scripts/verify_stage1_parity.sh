@@ -448,6 +448,8 @@ verify_runtime() {
     done
     verify run "$runtime/vthread_demo.keel" 0
     verify run "$runtime/std_runtime_demo.keel" 0
+    verify run "$root_dir/stage1/tests/native_spawn.keel" 0
+    verify run "$root_dir/stage1/tests/generic_channel.keel" 0
     mkdir -- external
     cp -- "$fixtures/pos_context_mem.keel" external/context.keel
     verify run external/context.keel 0
@@ -461,6 +463,7 @@ verify_stdlib_batteries() {
         verify run "$fixture.keel" 0 '' "$fixture.stdout"
     done
     verify run "$root_dir/tests/fixtures/std_resilience_demo.keel" 0
+    verify run "$root_dir/tests/fixtures/std_sql_real_demo.keel" 0
 }
 
 verify_core() {
