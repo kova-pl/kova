@@ -1587,6 +1587,27 @@ fn http_method_allow(methods: i64) -> String {
     return allowed
 }
 
+fn http_allow_contains(allowed: String, method: String) -> bool {
+    let size = byte_len(allowed)
+    let method_size = byte_len(method)
+    let mut start = 0
+    while start <= size {
+        let end = find_byte_offset(allowed, ", ", start) orelse size
+        if http_range_eq(allowed, start, end, method, 0, method_size) {
+            return true
+        }
+        if end == size { break }
+        start = end + 2
+    }
+    return false
+}
+
+fn http_allow_add(allowed: String, method: String) -> String {
+    if http_allow_contains(allowed, method) { return allowed }
+    if allowed == "" { return method }
+    return allowed ++ ", " ++ method
+}
+
 impl HttpRouter {
     // The route table and its strings must outlive the router. Among
     // equally specific routes for the same method, the first route wins.
@@ -1637,26 +1658,38 @@ impl HttpRouter {
         let mut chosen: Option[ClosureRoute] = None
         let mut best = -1
         let mut methods = 0
+        let mut extra_allow = ""
+        let mut path_matched = false
         let mut index = 0
         while index < routes.len() {
             let route = routes.iter_get(index)
             index += 1
             let score = http_route_score(route.pattern, request.path)
             if score < 0 { continue }
-            methods = methods | http_method_bit(route.method)
+            path_matched = true
+            let bit = http_method_bit(route.method)
+            if bit != 0 {
+                methods = methods | bit
+            } else {
+                extra_allow = http_allow_add(extra_allow, route.method)
+            }
             if route.method == request.method && score > best {
                 best = score
                 chosen = Some(route)
             }
         }
         let selected = chosen orelse {
-            if methods != 0 {
+            if path_matched {
+                let standard = http_method_allow(methods)
+                let allow = if extra_allow == "" { standard }
+                    else if standard == "" { extra_allow }
+                    else { standard ++ ", " ++ extra_allow }
                 return RoutedResponse {
                     response: HttpResponse {
                         status: 405, content_type: "text/plain; charset=utf-8",
                         body: "Method Not Allowed",
                     },
-                    allow: http_method_allow(methods),
+                    allow: allow,
                 }
             }
             return RoutedResponse {
