@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 import os
 import shlex
+import subprocess
 import sys
 
 build_dir = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "build")
-link_txt = os.path.join(build_dir, "CMakeFiles", "keelc.dir", "link.txt")
+link_txt = os.path.join(build_dir, "CMakeFiles", "keelc-bootstrap.dir", "link.txt")
 build_ninja = os.path.join(build_dir, "build.ninja")
 
 raw_toks = []
 if os.path.exists(link_txt):
-    with open(link_txt, "r") as f:
-        toks = f.read().strip().split()
+    with open(link_txt, encoding="utf-8") as f:
+        toks = shlex.split(f.read())
     idx = 0
     for i, t in enumerate(toks):
         if t == "-o" and i + 1 < len(toks):
@@ -21,7 +22,7 @@ elif os.path.exists(build_ninja):
     with open(build_ninja, "r") as f:
         in_keelc = False
         for line in f:
-            if line.startswith("build keelc:") or line.startswith("build keelc.exe:"):
+            if line.startswith(("build keelc-bootstrap:", "build keelc-bootstrap.exe:")):
                 in_keelc = True
                 continue
             if in_keelc:
@@ -29,25 +30,20 @@ elif os.path.exists(build_ninja):
                     break
                 stripped = line.strip()
                 if stripped.startswith("LINK_LIBRARIES ="):
-                    raw_toks = shlex.split(stripped.split("=", 1)[1].strip())
+                    link_line = stripped.split("=", 1)[1].strip()
+                    if sys.platform == "win32":
+                        link_line = link_line.replace("\\", "/")
+                    raw_toks = shlex.split(link_line)
                     break
 else:
     raise SystemExit(f"Cannot find {link_txt} or {build_ninja}")
 
-skip_libs = {
-    "libkeel_driver.a",
-    "libkeel_build.a",
-    "libkeel_comptime.a",
-    "keel_driver.lib",
-    "keel_build.lib",
-    "keel_comptime.lib",
-}
+if not raw_toks:
+    raise SystemExit("Cannot find native link libraries for keelc-bootstrap")
 
 out = []
 seen = set()
 for t in raw_toks:
-    if os.path.basename(t) in skip_libs:
-        continue
     if (t.endswith(".a") or t.endswith(".lib")) and not os.path.isabs(t):
         cand = os.path.join(build_dir, t)
         if os.path.exists(cand):
@@ -62,11 +58,14 @@ if sys.platform == "darwin":
 elif sys.platform == "win32":
     extras = ["msvcprt.lib"]
 else:
-    extras = [
-        "/usr/lib/gcc/x86_64-linux-gnu/12/libstdc++.so",
-        "/usr/lib/gcc/x86_64-linux-gnu/12/../../../x86_64-linux-gnu/libgcc_s.so.1",
-        "-lpthread",
-    ]
+    cxx = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("CXX", "c++")
+    extras = []
+    for library in ("libstdc++.so", "libgcc_s.so.1"):
+        path = subprocess.check_output([cxx, f"-print-file-name={library}"], text=True).strip()
+        if not os.path.isfile(path):
+            raise SystemExit(f"{cxx} could not locate {library}")
+        extras.append(os.path.abspath(path))
+    extras.append("-lpthread")
 
 for extra in extras:
     if extra not in seen:

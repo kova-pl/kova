@@ -295,11 +295,44 @@ function(keel_apply_rpath target)
     endif()
 endfunction()
 
-# CLI binary
-add_executable(keelc src/main.cpp)
-target_link_libraries(keelc PRIVATE keel_driver)
-keel_enable_warnings(keelc)
-keel_apply_rpath(keelc)
+# Private source bootstrap seed
+add_executable(keelc-bootstrap src/main.cpp)
+target_link_libraries(keelc-bootstrap PRIVATE keel_driver)
+keel_enable_warnings(keelc-bootstrap)
+keel_apply_rpath(keelc-bootstrap)
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+file(GLOB_RECURSE _keel_stage1_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/stage1/*.keel")
+set(_keel_stage1_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-bin")
+set(_keel_stage1_exe "${_keel_stage1_dir}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
+set(_keel_public_exe "${CMAKE_CURRENT_BINARY_DIR}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
+set(_keel_stage1_alias "${CMAKE_CURRENT_BINARY_DIR}/keelc-stage1${CMAKE_EXECUTABLE_SUFFIX}")
+set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
+add_custom_command(
+    OUTPUT "${_keel_stage1_exe}"
+    BYPRODUCTS "${_keel_backend_rsp}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_stage1_dir}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
+            "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CXX_COMPILER}"
+    COMMAND keelc-bootstrap build "${CMAKE_CURRENT_SOURCE_DIR}/stage1/keelc_s1.keel"
+            -o "${_keel_stage1_exe}"
+    DEPENDS ${_keel_stage1_sources} keelc-bootstrap keel_codegen keel_driver keel_rt
+            scripts/gen_backend_rsp.py
+    VERBATIM
+    COMMENT "Bootstrapping the self-hosted keelc"
+)
+# Keep the tracked output in a subdirectory so the Ninja phony target can
+# share the public executable's basename. Recreate either public copy on demand.
+add_custom_target(keelc ALL
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_stage1_exe}" "${_keel_public_exe}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_stage1_exe}" "${_keel_stage1_alias}"
+    BYPRODUCTS "${_keel_stage1_alias}"
+    DEPENDS "${_keel_stage1_exe}"
+    VERBATIM
+)
+install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
+install(FILES "$<TARGET_FILE:keel_rt>" DESTINATION lib RENAME libkeel_rt.a)
+install(DIRECTORY std/ DESTINATION std)
 
 # Tests
 enable_testing()
