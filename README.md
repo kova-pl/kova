@@ -41,9 +41,9 @@ keel_ir       (include/keel/ir,       src/ir)       ── Typed IR, LIFO defer 
       ▲
 keel_codegen  (include/keel/codegen,  src/codegen)  ── LLVM 23 (IR → .o) + 进程内 lld (ELF/Mach-O/COFF) 链接器 + 溢出检查内建指令
       ▲
-keel_driver   (include/keel/driver,   src/driver)   ── 多文件 ModuleLoader (拓扑排序/循环依赖检测)、项目发现、JSON-RPC 2.0 LSP 与统一 CLI
+keel_driver   (include/keel/driver,   src/driver)   ── 多文件 ModuleLoader (拓扑排序/循环依赖检测)、项目发现、`keelc fetch`、JSON-RPC 2.0 LSP 与统一 CLI
 
-keel_rt       (src/runtime/*.c)                     ── 静态运行时 (可增长 64KB Chunk Arena、非阻塞 Reactor TCP/UDP、内嵌 ACID WAL SQL、有栈协程、keel_trap)
+keel_rt       (src/runtime/*.c)                     ── 静态运行时 (私域无锁 64KB Arena、分片异步 Reactor TCP/UDP/DNS、动态 OpenSSL 3 TLS、内嵌 ACID WAL SQL、有栈协程)
 stage1        (stage1/*.keel)                       ── 纯 Keel 自举前端与 KIR v2 发射器（通过三阶段固定点校验）
 ```
 
@@ -56,38 +56,43 @@ stage1        (stage1/*.keel)                       ── 纯 Keel 自举前端
 cmake --preset macos-arm64-release
 cmake --build --preset macos-arm64-release
 
-# 运行全部 11 个 CTest 测试套件（前端、管线、构建系统、虚拟线程/同步/异步 TCP&UDP/OsFs/Arena 内存/内嵌 WAL SQL/崩溃符号化、FFI 与 LSP）
+# 运行全部 12 个 CTest 测试套件（前端、管线、构建系统/fetch、虚拟线程/同步/异步 TCP&UDP/OsFs/公网 DNS&TLS/Arena 内存/内嵌 WAL SQL/崩溃符号化、FFI 与 LSP）
 ctest --preset macos-arm64-release --output-on-failure
 
 # 验证 Stage-0 -> Stage-1 -> Stage-2 == Stage-3 字节级自举不动点（5/5）
 bash scripts/verify_bootstrap.sh build/macos-arm64-release
 
-# 验证 Stage-0 与 Stage-1 全量一致性门禁（218/218）
+# 验证 Stage-0 与 Stage-1 全量一致性门禁（221/221）
 bash scripts/verify_stage1_parity.sh build/macos-arm64-release --gate=all
+
+# 验证零依赖 VS Code 插件的 stdio JSON-RPC 2.0 LSP 握手与诊断
+node editors/vscode/test_lsp_stdio.mjs build/macos-arm64-release/keelc
 
 # 一键复现跨语言基准测试（Keel -O3 vs Go 1.27.3 vs Rust 1.96.1 vs Apple Clang 21）
 bash benchmarks/cross_lang/run_all.sh
 
-# 打包可重定位的 v0.1.0 发行归档与 SHA256SUMS.txt（自带离线解包冒烟校验）
+# 打包可重定位的 v0.1.0 发行归档与 SHA256SUMS.txt（macOS/Linux 使用 .sh，Windows 使用 .ps1）
 bash scripts/package_release.sh build/macos-arm64-release v0.1.0
 ```
 
 ## CLI、项目工程与 IDE/LSP 工具链
 
 ```bash
-# 1. 创建新项目并基于 keel.mod 自动发现构建、运行与测试
+# 1. 创建新项目、拉取/锁定路径与 Git 依赖，并基于 keel.mod 自动发现构建、运行与测试
 ./build/macos-arm64-release/keelc init my_service
+./build/macos-arm64-release/keelc fetch my_service
 ./build/macos-arm64-release/keelc build my_service
 ./build/macos-arm64-release/keelc run my_service
 ./build/macos-arm64-release/keelc test my_service
 
-# 2. 启动标准 Content-Length JSON-RPC 2.0 语言服务器（供 VS Code / Neovim / Helix 接入）
+# 2. 启动标准 Content-Length JSON-RPC 2.0 语言服务器（可配合 editors/vscode/ 零依赖扩展接入）
 ./build/macos-arm64-release/keelc lsp
 
-# 3. 编译运行零 GC、零 unsafe 的并发 HTTP + JSON + OpenMetrics 订单微服务与持久化 SQL 示例
+# 3. 编译运行零 GC、零 unsafe 的并发 HTTP + JSON + OpenMetrics 微服务、公网/TLS/泛型容器与持久化 SQL 示例
 ./build/macos-arm64-release/keelc build --release examples/backend_service/main.keel -o /tmp/order_api
 /tmp/order_api
 ./build/macos-arm64-release/keelc run tests/fixtures/std_sql_real_demo.keel
+./build/macos-arm64-release/keelc run tests/fixtures/std_eco_demo.keel
 
 # 4. 格式化、静态检查、文档提取、AI Agent 语义内省与 C 头文件互操作
 ./build/macos-arm64-release/keelc fmt --check examples/backend_service/main.keel
@@ -104,10 +109,10 @@ bash scripts/package_release.sh build/macos-arm64-release v0.1.0
 
 | 基准负载 | 核心指标 | Keel `-O3` | Go 1.27.3 | Rust 1.96.1 | Apple Clang 21 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **B1 · 4-Worker MPMC + `select`** | 吞吐（transfers/s） / RSS | 1.43M · **2.23 MiB** | 6.63M · 4.70 MiB | 3.26M · 1.98 MiB | 4.96M · 1.70 MiB |
-| **B2 · 256 MiB 驻留堆请求尾延迟** | P50 / P99 / Peak RSS | 25.0 / 43.0 µs · **259.6 MiB**（0 GC） | 15.3 / 29.9 µs · 617.0 MiB（3 GC） | 16.1 / 32.3 µs · 259.9 MiB | 19.9 / 28.6 µs · 259.2 MiB |
-| **B3 · HTTP/1.1 Keep-Alive（32 并发）** | QPS / P99 / Server RSS | **50,803** · 1.76 ms · **5.23 MiB** | 62,827 · 1.51 ms · 19.59 MiB | 69,123 · 1.28 ms · 2.97 MiB | 72,069 · 1.13 ms · 2.81 MiB |
-| **B3 · HTTP/1.1 Keep-Alive（64 并发）** | QPS / P99 / Server RSS | **45,719** · 11.34 ms · **8.36 MiB** | 71,270 · 2.46 ms · 19.73 MiB | 75,111 · 2.00 ms · 3.83 MiB | 74,167 · 1.94 ms · 3.91 MiB |
-| **B4 · 纯源码 SHA-256 + BLAKE3 + NFA** | 耗时 / Peak RSS | **8.48 ms** · **1.77 MiB** | 11.89 ms · 4.30 MiB | 3.28 ms · 1.83 MiB | 3.33 ms · 1.66 MiB |
-| **B5 · 生成器遍历（500 万次迭代）** | Generator / Dynamic | **9.23 ms** / 12.82 ms | 10.80 ms / 10.64 ms | 9.24 ms / 10.69 ms | 9.26 ms / 11.50 ms |
-| **B6 · 冷编译时间与裁剪产物（B4+B2）** | 编译耗时 / 裁剪体积 | **86.8 ms (`-O0`)** · 266.7 ms (`-O3`) / **234.8 KiB** | 2,076.4 ms / 2,308.6 KiB | 255.4 ms / 398.9 KiB | 140.4 ms / 33.3 KiB |
+| **B1 · 4-Worker MPMC + `select`** | 吞吐（transfers/s） / RSS | **4.29M** · **2.17 MiB** | 8.84M · 4.69 MiB | 6.37M · 1.98 MiB | 8.25M · 1.70 MiB |
+| **B2 · 256 MiB 驻留堆请求尾延迟** | P50 / P99 / P99.9 / RSS | **18.0 / 26.0 / 32.0 µs** · **259.5 MiB**（0 GC） | 14.0 / 22.0 / 45.4 µs · 619.7 MiB（4 GC） | 14.2 / 19.8 / 24.5 µs · 259.9 MiB | 17.9 / 24.8 / 29.2 µs · 259.2 MiB |
+| **B3 · HTTP/1.1 Keep-Alive（32 并发）** | QPS / P99 / Server RSS | **62,835** · 1.46 ms · **5.75 MiB** | 70,154 · 1.28 ms · 19.45 MiB | 75,741 · 1.06 ms · 2.95 MiB | 75,272 · 1.06 ms · 2.81 MiB |
+| **B3 · HTTP/1.1 Keep-Alive（64 并发）** | QPS / P99 / Server RSS | **58,922** · 2.94 ms · **9.38 MiB** | 76,432 · 2.08 ms · 19.73 MiB | 78,139 · 1.74 ms · 3.81 MiB | 78,236 · 1.77 ms · 3.91 MiB |
+| **B4 · 纯源码 SHA-256 + BLAKE3 + NFA** | 耗时 / Peak RSS | **3.94 ms** · **1.77 MiB** | 11.59 ms · 4.34 MiB | 3.03 ms · 1.83 MiB | 3.06 ms · 1.66 MiB |
+| **B5 · 派发、生成器与 Context（500 万次）** | Direct / Gen / Context | **8.50 / 8.40 / 9.92 ms** | 9.88 / 9.84 ms / — | 8.45 / 8.48 ms / — | 8.67 / 9.04 ms / — |
+| **B6 · 冷编译时间与裁剪产物（B4+B2）** | 编译耗时 / 裁剪体积 | **84.5 ms (`-O0`)** · 238.5 ms (`-O3`) / **235.5 KiB** | 1,862.9 ms / 2,308.6 KiB | 236.6 ms / 398.9 KiB | 128.9 ms / 33.3 KiB |
