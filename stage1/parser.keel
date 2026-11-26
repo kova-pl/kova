@@ -869,6 +869,10 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
     if str_eq(name, "sizeof") {
         return parse_sizeof(st, pos, type_args)
     }
+    let storage: String = storage_operation(name)
+    if !str_eq(storage, "") {
+        return parse_storage_intrinsic(st, pos, name, storage, type_args)
+    }
     let operands: i64 = operand_list()
     if retired_arena_builtin(st, pos, name) {
         let _discard: i64 = collect_arguments(st, name, 0, 0, operands, false)
@@ -934,6 +938,46 @@ fn parse_sizeof(st: CompilerState, pos: i64, args: i64) -> String {
     }
     set_last_ty(st, 0)
     return "(sizeof " ++ ty_to_kir(st, ty) ++ ")"
+}
+
+fn storage_operation(name: String) -> String {
+    if str_eq(name, "alignof") { return "ALIGNOF" }
+    if str_eq(name, "keel_typed_alloc_raw") { return "TYPED_ALLOC" }
+    if str_eq(name, "ptr_load") || str_eq(name, "keel_typed_ptr_load") { return "PTR_LOAD" }
+    if str_eq(name, "ptr_store") || str_eq(name, "keel_typed_ptr_store") { return "PTR_STORE" }
+    return ""
+}
+
+fn parse_storage_intrinsic(st: CompilerState, pos: i64, name: String, op: String, types: i64) -> String {
+    let params: i64 = ivec_new()
+    let ty: i64 = ivec_get(types, 0)
+    if ivec_len(types) != 1 || ty == 3 {
+        report_error_at(st, pos, "E0202", "`" ++ name ++ "` requires one non-void type argument")
+    }
+    let mut result: i64 = 0
+    if str_eq(op, "TYPED_ALLOC") {
+        check_call_effects(st, pos, name, 1)
+        let _count: i64 = ivec_push(params, 0)
+    } else if !str_eq(op, "ALIGNOF") {
+        check_call_effects(st, pos, name, 3)
+        if read_state_cell(st.unsafe_depth) == 0 {
+            report_error_at(st, pos, "E0223", "`" ++ name ++ "` requires an unsafe block")
+        }
+        if type_is_unique(st, ty) || type_contains_view(st, ty) {
+            report_error_at(st, pos, "E0202", "typed pointer access requires a copyable value")
+        }
+        let _addr: i64 = ivec_push(params, 0)
+        let _index: i64 = ivec_push(params, 0)
+        if str_eq(op, "PTR_STORE") {
+            let _item: i64 = ivec_push(params, ty)
+            result = 3
+        } else {
+            result = ty
+        }
+    }
+    let args: String = parse_arguments(st, pos, name, params, 0, operand_list())
+    set_last_ty(st, result)
+    return "(" ++ op ++ " " ++ ty_to_kir(st, ty) ++ args ++ ")"
 }
 
 fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> String {

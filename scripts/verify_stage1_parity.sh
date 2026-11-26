@@ -533,6 +533,8 @@ verify_stage1_v02() {
     verify_stage1_v02_case run v02_neg_array_slice_bounds.keel 'slice range out of bounds'
     verify_stage1_v02_case run v02_neg_slice_reversed.keel 'slice range out of bounds'
     verify_stage1_v02_case check v02_neg_array_slice_escape.keel E0707
+    verify_stage1_v02_case check v02_neg_typed_access_unsafe.keel E0223
+    verify_stage1_v02_case run v02_neg_typed_allocation_size.keel 'typed allocation size out of range'
 }
 
 report_summary() {

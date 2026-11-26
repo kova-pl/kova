@@ -386,11 +386,16 @@ private:
     llvm::Value* allocate_storage(llvm::Type* type, llvm::Value* manager, uint64_t count = 1) {
         const auto& layout = llvm_mod_->getDataLayout();
         const auto alignment = layout.getABITypeAlign(type);
-        const uint64_t mask = alignment.value() > 16 ? alignment.value() - 1 : 0;
         const uint64_t size = std::max<uint64_t>(1, layout.getTypeAllocSize(type).getFixedValue() * count);
-        auto* allocation = builder_.CreateCall(fn_map_.at("keel_arena_alloc"), {manager, builder_.getInt64(size + mask)});
+        return allocate_aligned_bytes(builder_.getInt64(size), manager, alignment);
+    }
+
+    llvm::Value* allocate_aligned_bytes(llvm::Value* size, llvm::Value* manager, llvm::Align alignment) {
+        const uint64_t mask = alignment.value() > 16 ? alignment.value() - 1 : 0;
+        if (mask) size = builder_.CreateAdd(size, builder_.getInt64(mask));
+        auto* allocation = builder_.CreateCall(fn_map_.at("keel_arena_alloc"), {manager, size});
         if (!mask) return allocation;
-        auto* word = layout.getIntPtrType(ctx_);
+        auto* word = llvm_mod_->getDataLayout().getIntPtrType(ctx_);
         auto* raw = builder_.CreatePtrToInt(allocation, word);
         auto* address = builder_.CreateAnd(builder_.CreateAdd(raw, llvm::ConstantInt::get(word, mask)),
             llvm::ConstantInt::get(word, ~mask));
@@ -1663,6 +1668,36 @@ private:
         return builder_.CreateSub(end, start);
     }
 
+    llvm::Value* emit_typed_storage(const ir::IrCall& call, sema::SemTypeId result) {
+        const auto& layout = llvm_mod_->getDataLayout();
+        if (call.callee == "$kir.storage.align" || call.callee == "$kir.storage.alloc") {
+            auto* subject = llvm_type(std::get<ir::IrSizeOf>(call.args[0]->kind).subject);
+            const auto alignment = layout.getABITypeAlign(subject);
+            if (call.callee == "$kir.storage.align") return builder_.getInt64(alignment.value());
+            auto* count = emit_expr(*call.args[1]);
+            if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+            const auto stride = std::max<uint64_t>(1, layout.getTypeAllocSize(subject).getFixedValue());
+            const auto max_count = (INT64_MAX - (alignment.value() - 1)) / stride;
+            emit_trap_branch(builder_.CreateICmpUGT(count, builder_.getInt64(max_count)), "typed allocation size out of range");
+            auto* bytes = builder_.CreateMul(count, builder_.getInt64(stride));
+            auto* addr = allocate_aligned_bytes(bytes, llvm::ConstantPointerNull::get(ptr_ty()), alignment);
+            return builder_.CreatePtrToInt(addr, i64_ty());
+        }
+        auto* base = emit_expr(*call.args[0]);
+        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        auto* index = emit_expr(*call.args[1]);
+        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        const bool store = call.callee == "$kir.storage.store";
+        auto* element = llvm_type(store ? call.args[2]->type : result);
+        auto* address = builder_.CreateGEP(element, builder_.CreateIntToPtr(base, ptr_ty()), index);
+        const auto alignment = layout.getABITypeAlign(element);
+        if (!store) return builder_.CreateAlignedLoad(element, address, alignment);
+        auto* value = emit_expr(*call.args[2]);
+        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        builder_.CreateAlignedStore(value, address, alignment);
+        return nullptr;
+    }
+
     llvm::Value* emit_range(const ir::IrCall& range, sema::SemTypeId result) {
         const auto& base = *range.args[0];
         const bool string = result == tp_.string_type();
@@ -2117,7 +2152,8 @@ private:
                     auto* call = builder_.CreateCall(signature, callee, args);
                     return signature->getReturnType()->isVoidTy() ? nullptr : call;
                 } else if constexpr (std::is_same_v<T, ir::IrCall>) {
-                    if (e.callee == "$array.sub" || e.callee == "$string.sub") return emit_range(e, expr.type);
+                    if (e.callee == "$kir.array.sub" || e.callee == "$kir.string.sub") return emit_range(e, expr.type);
+                    if (e.callee.starts_with("$kir.storage.")) return emit_typed_storage(e, expr.type);
                     if (e.callee == "__keel_likely" || e.callee == "__keel_unlikely") {
                         auto* condition = emit_expr(*e.args.front());
                         if (!condition || builder_.GetInsertBlock()->hasTerminator()) return nullptr;
@@ -4147,6 +4183,7 @@ private:
         ir::IrFunction fn;
         fn.is_extern = external;
         fn.name = line.word();
+        if (fn.name.starts_with("$kir.")) line.fail("reserved KIR intrinsic name " + fn.name);
         fn.ret_type = parse_ty(line);
         Signature sig{fn.ret_type, {}};
         declaration_list(line, [&] {
@@ -4462,6 +4499,29 @@ private:
         return expr(type, ir::IrIntOp{std::move(op), std::move(lhs), std::move(rhs)});
     }
 
+    ir::IrExprPtr typed_storage(const std::string& head, KirLine& line, const Scope& scope) {
+        const auto type = parse_ty(line);
+        require_value(type, line);
+        const auto i64 = tp_.i64_type();
+        std::vector<ir::IrExprPtr> args;
+        if (head == "ALIGNOF" || head == "TYPED_ALLOC") {
+            // An unevaluated layout operand carries the type through the shared IR.
+            args.push_back(expr(i64, ir::IrSizeOf{type}));
+            if (head == "ALIGNOF") return expr(i64, ir::IrCall{"$kir.storage.align", std::move(args)});
+            args.push_back(parse_expr(line, scope));
+            check_type(i64, args.back()->type, line);
+            return expr(i64, ir::IrCall{"$kir.storage.alloc", std::move(args)});
+        }
+        args.push_back(parse_expr(line, scope));
+        args.push_back(parse_expr(line, scope));
+        check_type(i64, args[0]->type, line);
+        check_type(i64, args[1]->type, line);
+        if (head == "PTR_LOAD") return expr(type, ir::IrCall{"$kir.storage.load", std::move(args)});
+        args.push_back(parse_expr(line, scope));
+        check_type(type, args.back()->type, line);
+        return expr(tp_.void_type(), ir::IrCall{"$kir.storage.store", std::move(args)});
+    }
+
     ir::IrExprPtr struct_literal(KirLine& line, const Scope& scope, bool spread) {
         auto name = line.word();
         const auto type = lookup(structs_, name, line, "struct");
@@ -4634,6 +4694,9 @@ private:
             for (const auto& item : items) check_type(element, item->type, line);
             return expr(type, ir::IrSliceLit{std::move(items)});
         }
+        if (!legacy_ && (head == "ALIGNOF" || head == "TYPED_ALLOC" || head == "PTR_LOAD" || head == "PTR_STORE")) {
+            return typed_storage(head, line, scope);
+        }
         if (!legacy_ && (head == "ARRAY_SUB" || head == "STRING_SUB")) {
             const bool string = head == "STRING_SUB";
             auto base = parse_expr(line, scope);
@@ -4649,9 +4712,9 @@ private:
             args.push_back(std::move(base));
             args.push_back(std::move(start));
             args.push_back(std::move(end));
-            if (string) return expr(tp_.string_type(), ir::IrCall{"$string.sub", std::move(args)});
+            if (string) return expr(tp_.string_type(), ir::IrCall{"$kir.string.sub", std::move(args)});
             args.push_back(expr(i64, ir::IrIntLit{static_cast<int64_t>(array->second.length)}));
-            return expr(tp_.make_slice(array->second.element), ir::IrCall{"$array.sub", std::move(args)});
+            return expr(tp_.make_slice(array->second.element), ir::IrCall{"$kir.array.sub", std::move(args)});
         }
         if (!legacy_ && (head == "SLICE_LEN" || head == "slice_len" || head == "SLICE_BYTE" ||
                          head == "slice_byte" || head == "SLICE_SUB" || head == "slice_sub" || head == "SLICE_RANGE")) {
