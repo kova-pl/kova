@@ -717,6 +717,9 @@ verify_stage1_v02() {
     verify_stage1_v02_case check wb56_neg_comptime_index_bounds.keel E0813
     verify_stage1_v02_case check wb56_neg_comptime_err.keel E0814
     verify_stage1_v02_case run wb56_pos_comptime_static_kir.keel
+    verify_stage1_v02_case run wg_pos_multi_tuples.keel
+    verify_stage1_v02_case check wg_neg_tuple_bounds.keel E0201
+    verify_stage1_v02_case check wg_neg_tuple_arity.keel E0202
 
     ((total += 1))
     if verify_wa55_bmeta_closure; then
