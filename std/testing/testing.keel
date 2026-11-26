@@ -1,0 +1,280 @@
+//! Test assertions, microbenchmarks, and deterministic property checks.
+
+package std.testing
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.rand.{Rng}
+import std.task.{monotonic_now_ns}
+import std.text.{contains, starts_with}
+
+pub struct TestFailure {
+    pub name: String,
+    pub message: String,
+}
+
+pub struct TestContext {
+    suite: String,
+    failures: Vec[TestFailure],
+    passed: i64,
+    failed: i64,
+}
+
+impl TestContext {
+    pub fn create(suite: String) -> TestContext {
+        return TestContext {
+            suite: suite,
+            failures: Vec[TestFailure].create(),
+            passed: 0,
+            failed: 0,
+        }
+    }
+
+    fn pass(mut self) -> void {
+        self.passed += 1
+    }
+
+    fn fail(mut self, name: String, message: String) -> void {
+        self.failed += 1
+        self.failures.push(TestFailure { name: name, message: message })
+    }
+
+    pub fn expect_true(mut self, cond: bool, msg: String) -> bool {
+        if cond {
+            self.pass()
+            return true
+        }
+        self.fail(msg, "expected true")
+        return false
+    }
+
+    pub fn expect_false(mut self, cond: bool, msg: String) -> bool {
+        if !cond {
+            self.pass()
+            return true
+        }
+        self.fail(msg, "expected false")
+        return false
+    }
+
+    pub fn expect_eq_i64(mut self, actual: i64, expected: i64, label: String) -> bool {
+        if actual == expected {
+            self.pass()
+            return true
+        }
+        self.fail(label, "expected " ++ fmt_i64(expected) ++ ", got " ++ fmt_i64(actual))
+        return false
+    }
+
+    pub fn expect_ne_i64(mut self, actual: i64, unexpected: i64, label: String) -> bool {
+        if actual != unexpected {
+            self.pass()
+            return true
+        }
+        self.fail(label, "did not expect " ++ fmt_i64(unexpected))
+        return false
+    }
+
+    pub fn expect_eq_str(mut self, actual: String, expected: String, label: String) -> bool {
+        if actual == expected {
+            self.pass()
+            return true
+        }
+        self.fail(label, "expected \"" ++ expected ++ "\", got \"" ++ actual ++ "\"")
+        return false
+    }
+
+    pub fn expect_eq_bool(mut self, actual: bool, expected: bool, label: String) -> bool {
+        if actual == expected {
+            self.pass()
+            return true
+        }
+        self.fail(label, "boolean comparison failed")
+        return false
+    }
+
+    pub fn expect_contains(mut self, haystack: String, needle: String, label: String) -> bool {
+        if contains(haystack, needle) {
+            self.pass()
+            return true
+        }
+        self.fail(label, "missing \"" ++ needle ++ "\"")
+        return false
+    }
+
+    pub fn expect_starts_with(mut self, text: String, prefix: String, label: String) -> bool {
+        if starts_with(text, prefix) {
+            self.pass()
+            return true
+        }
+        self.fail(label, "missing prefix \"" ++ prefix ++ "\"")
+        return false
+    }
+
+    pub fn expect_near_f64(mut self, actual: f64, expected: f64, eps: f64, label: String) -> bool {
+        let mut delta = actual - expected
+        if delta < 0.0 {
+            delta = -delta
+        }
+        if delta <= eps {
+            self.pass()
+            return true
+        }
+        self.fail(label, "value is outside tolerance")
+        return false
+    }
+
+    pub fn expect_ok[T, E](mut self, res: Result[T, E], label: String) -> Option[T] {
+        return match res {
+            Ok(value) => {
+                self.pass()
+                Some(value)
+            },
+            Err(_) => {
+                self.fail(label, "expected Ok")
+                None
+            },
+        }
+    }
+
+    pub fn expect_err[T, E](mut self, res: Result[T, E], label: String) -> bool {
+        return match res {
+            Ok(_) => {
+                self.fail(label, "expected Err")
+                false
+            },
+            Err(_) => {
+                self.pass()
+                true
+            },
+        }
+    }
+
+    pub fn expect_some[T](mut self, opt: Option[T], label: String) -> Option[T] {
+        return match opt {
+            Some(value) => {
+                self.pass()
+                Some(value)
+            },
+            None => {
+                self.fail(label, "expected Some")
+                None
+            },
+        }
+    }
+
+    pub fn expect_none[T](mut self, opt: Option[T], label: String) -> bool {
+        return match opt {
+            Some(_) => {
+                self.fail(label, "expected None")
+                false
+            },
+            None => {
+                self.pass()
+                true
+            },
+        }
+    }
+
+    pub fn passed_count(self) -> i64 {
+        return self.passed
+    }
+
+    pub fn failed_count(self) -> i64 {
+        return self.failed
+    }
+
+    pub fn is_ok(self) -> bool {
+        return self.failed == 0
+    }
+
+    pub fn report(self) -> String {
+        let mut text = self.suite ++ ": " ++ fmt_i64(self.passed) ++ " passed, " ++ fmt_i64(self.failed) ++ " failed"
+        let mut index = 0
+        while index < self.failures.len() {
+            let failure = self.failures.get(index) orelse TestFailure { name: "", message: "" }
+            text = text ++ "\n  [" ++ failure.name ++ "] " ++ failure.message
+            index += 1
+        }
+        return text
+    }
+
+    pub fn assert_all_passed(self) -> void {
+        if !self.is_ok() {
+            assert_msg(false, self.report())
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.failures.destroy()
+    }
+}
+
+pub struct BenchResult {
+    pub name: String,
+    pub iterations: i64,
+    pub total_ns: i64,
+    pub ns_per_op: i64,
+}
+
+impl BenchResult {
+    pub fn format(self) -> String {
+        return "bench " ++ self.name ++ ": " ++ fmt_i64(self.iterations) ++ " iterations, " ++
+            fmt_i64(self.total_ns) ++ " ns total, " ++ fmt_i64(self.ns_per_op) ++ " ns/op"
+    }
+}
+
+pub fn bench(name: String, iterations: i64, work: fn() -> void) -> BenchResult {
+    let count = if iterations < 0 { 0 } else { iterations }
+    let start = monotonic_now_ns()
+    let mut index = 0
+    while index < count {
+        work()
+        index += 1
+    }
+    let mut elapsed = monotonic_now_ns() - start
+    if elapsed < 0 {
+        elapsed = 0
+    }
+    let per_op = if count > 0 { elapsed / count } else { 0 }
+    return BenchResult {
+        name: name,
+        iterations: count,
+        total_ns: elapsed,
+        ns_per_op: per_op,
+    }
+}
+
+pub fn prop_check_i64(name: String, seed: u64, cases: i64, min_val: i64, max_val: i64,
+                      prop: fn(i64) -> bool) -> Result[void, String] {
+    if cases < 0 {
+        return Err(name ++ ": case count must be non-negative")
+    }
+    if min_val > max_val {
+        return Err(name ++ ": invalid range")
+    }
+    let mut rng = Rng.seeded(seed)
+    let width = (max_val as u64).wrapping_sub(min_val as u64).wrapping_add(1)
+    let zero: u64 = 0
+    let threshold: u64 = if width == 0 { 0 } else { zero.wrapping_sub(width) % width }
+    let mut index = 0
+    while index < cases {
+        let mut sample = rng.next_u64()
+        while width != 0 && sample < threshold {
+            sample = rng.next_u64()
+        }
+        let value = if min_val == max_val {
+            min_val
+        } else if width == 0 {
+            sample as i64
+        } else {
+            (min_val as u64).wrapping_add(sample % width) as i64
+        }
+        if !prop(value) {
+            return Err(name ++ ": failed seed=" ++ fmt_u64(seed) ++ " case=" ++ fmt_i64(index) ++
+                " value=" ++ fmt_i64(value))
+        }
+        index += 1
+    }
+    return Ok(void)
+}
