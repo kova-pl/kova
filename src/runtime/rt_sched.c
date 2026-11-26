@@ -222,21 +222,12 @@ static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
     ready_task_t* task = owner;
     ready_sched_t* sched = task->sched;
     (void)rec;
-    if (atomic_load_explicit(&sched->sleeping_workers, memory_order_relaxed) == 0) {
-        queue_task(sched, task, true);
-        atomic_fetch_add_explicit(&sched->work_epoch, 1, memory_order_relaxed);
-        /* A worker may have committed to sleep after our first sample. Lock
-         * before signalling so that commit cannot lose the wake. */
-        if (atomic_load_explicit(&sched->sleeping_workers, memory_order_seq_cst) > 0) {
-            keel_os_mutex_lock(&sched->admission.gate);
-            keel_os_cond_signal(&sched->work_changed);
-            keel_os_mutex_unlock(&sched->admission.gate);
-        }
-    } else {
-        keel_os_mutex_lock(&sched->admission.gate);
-        publish_task_locked(sched, task, true);
-        keel_os_mutex_unlock(&sched->admission.gate);
-    }
+    /* Destruction closes admission and waits for active tasks under this
+     * gate. Keep the whole publication visible to that check so a worker
+     * cannot finish the task and let the scheduler be freed mid-wake. */
+    keel_os_mutex_lock(&sched->admission.gate);
+    publish_task_locked(sched, task, true);
+    keel_os_mutex_unlock(&sched->admission.gate);
 }
 
 static void ready_deadline_add(void* owner, keel_wake_target_t* target, uint64_t deadline_ns) {
