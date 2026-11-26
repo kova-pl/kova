@@ -623,6 +623,15 @@ verify_wb56_bmeta_composites() (
     "$stage1" run downstream.keel >/dev/null 2>&1 || exit 1
 )
 
+verify_wb56_static_kir() (
+    local source="$fixtures/wb56_pos_comptime_static_kir.keel"
+    "$stage1" check "$source" --emit-kir=wb56-static.kir || exit 1
+    grep -Fq '(struct IpPrefix addr=(scalar u32 3232235520) prefix=(scalar u8 8))' wb56-static.kir || exit 1
+    grep -Fq '(struct $array' wb56-static.kir || exit 1
+    grep -Fq '(enum Mode Slow 1 (scalar u8 7))' wb56-static.kir || exit 1
+    "$stage1" run "$source" >/dev/null || exit 1
+)
+
 verify_stage1_v02() {
     verify_stage1_v02_case run lang1_slicing_intrinsics.keel
     verify_stage1_v02_case run v02_neg_string_slice_bounds.keel 'slice range out of bounds'
@@ -668,6 +677,7 @@ verify_stage1_v02() {
     verify_stage1_v02_case check wb56_neg_comptime_quota.keel E0813
     verify_stage1_v02_case check wb56_neg_comptime_index_bounds.keel E0813
     verify_stage1_v02_case check wb56_neg_comptime_err.keel E0814
+    verify_stage1_v02_case run wb56_pos_comptime_static_kir.keel
 
     ((total += 1))
     if verify_wa55_bmeta_closure; then
@@ -688,6 +698,13 @@ verify_stage1_v02() {
         printf 'PASS Stage-1 wb56_bmeta_composites\n'
     else
         printf 'FAIL Stage-1 wb56_bmeta_composites\n' >&2
+        ((failures += 1))
+    fi
+    ((total += 1))
+    if verify_wb56_static_kir; then
+        printf 'PASS Stage-1 wb56_static_kir\n'
+    else
+        printf 'FAIL Stage-1 wb56_static_kir\n' >&2
         ((failures += 1))
     fi
 }
