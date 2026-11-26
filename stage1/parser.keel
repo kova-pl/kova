@@ -93,10 +93,7 @@ fn parse_primary(st: CompilerState) -> String {
         return parse_closure(st)
     }
     if k == 40 {
-        advance(st)
-        let inner: String = parse_binary(st, 1)
-        let _rp: bool = expect_kind(st, 41, "`)`")
-        return inner
+        return parse_parenthesized(st)
     }
     if k == 46 {
         advance(st)
@@ -312,6 +309,42 @@ fn parse_operand(st: CompilerState, list: i64) {
 
 fn parse_typed_operand(st: CompilerState, list: i64, expected: i64) {
     capture_operand(st, list, expected, false)
+}
+
+fn parse_parenthesized(st: CompilerState) -> String {
+    let pos: i64 = cur_pos(st)
+    advance(st)
+    let expected: i64 = read_state_cell(st.expected_expr_ty)
+    let left: String = parse_binary(st, 1)
+    if !consume_kind(st, 44) {
+        let _close: bool = expect_kind(st, 41, "`)` after expression")
+        return left
+    }
+    let values: i64 = operand_list()
+    let mut first: i64 = -1
+    let mut second: i64 = -1
+    if aggregate_kind(st, expected) == 22 {
+        first = type_component(st, expected, 0)
+        second = type_component(st, expected, 1)
+    }
+    let item: String = resolve_numeric(st, left, first)
+    flow_value_use(st, pos + 1, item, get_last_ty(st), 8)
+    add_operand(values, item, "", get_last_ty(st))
+    let rhs_pos: i64 = cur_pos(st)
+    parse_typed_operand(st, values, second)
+    flow_value_use(st, rhs_pos, svec_get(ivec_get(values, 0), 1), get_last_ty(st), 8)
+    let _comma: bool = consume_kind(st, 44)
+    let _close: bool = expect_kind(st, 41, "`)` after tuple")
+    if first >= 0 {
+        coerce_operand(st, values, 0, pos + 1, first, "tuple")
+        coerce_operand(st, values, 1, rhs_pos, second, "tuple")
+    }
+    let types: i64 = ivec_get(values, 2)
+    let ty: i64 = tuple_type(st, pos, ivec_get(types, 0), ivec_get(types, 1))
+    emit_operand_preludes(st, values, -1)
+    set_last_ty(st, ty)
+    let args: i64 = ivec_get(values, 0)
+    return "(struct " ++ tuple_name(ty) ++ " first=" ++ svec_get(args, 0) ++ " second=" ++ svec_get(args, 1) ++ ")"
 }
 
 fn capture_operand(st: CompilerState, list: i64, expected: i64, defer_number: bool) {
@@ -2344,18 +2377,35 @@ fn parse_destructuring_let(st: CompilerState) {
 }
 
 fn parse_for_stmt(st: CompilerState) {
+    let pair: bool = consume_kind(st, 40)
     let binding_pos: i64 = cur_pos(st)
-    if !expect_kind(st, 1, "a range binding") {
+    if !expect_kind(st, 1, "a loop binding") {
         return
+    }
+    let mut second: i64 = -1
+    if pair {
+        if !expect_kind(st, 44, "`,` between loop bindings") { return }
+        second = cur_pos(st)
+        if !expect_kind(st, 1, "a second loop binding") || !expect_kind(st, 41, "`)` after loop bindings") { return }
+        if str_eq(token_text(st, binding_pos), token_text(st, second)) && !str_eq(token_text(st, second), "_") {
+            report_error_at(st, second, "E0840", "duplicate loop binding")
+        }
     }
     if !consume_kw(st, "in") {
         report_error_at(st, cur_pos(st), "E0101", "expected `in` after the range binding")
         return
     }
-    if parse_generator_for(st, binding_pos) { return }
+    if !pair && parse_generator_for(st, binding_pos) { return }
     let bounds: i64 = operand_list()
     let start_pos: i64 = cur_pos(st)
     parse_operand(st, bounds)
+    let ty: i64 = get_last_ty(st)
+    if peek_kind(st) != 20 && is_struct_type(st, pointee_type(st, ty)) {
+        emit_operand_preludes(st, bounds, -1)
+        parse_container_for(st, start_pos, ty, svec_get(ivec_get(bounds, 0), 0), binding_pos, second)
+        return
+    }
+    if pair { report_error_at(st, binding_pos, "E0202", "destructuring requires a container loop") }
     let _start: bool = require_type(st, start_pos, 0, get_last_ty(st), "range start")
     if !expect_kind(st, 20, "`..` or `..=` in a for range") {
         return
@@ -2384,6 +2434,114 @@ fn parse_for_stmt(st: CompilerState) {
     write_state_cell(st.loop_depth, depth)
     restore_vars(st, base)
     emit_control(st, "ENDFOR", "))")
+}
+
+fn emit_loop_binding(st: CompilerState, pos: i64, ty: i64, value: String) {
+    if str_eq(token_text(st, pos), "_") {
+        check_discard(st, pos, value, ty)
+        emit_stmt(st, "EXPR", "expr", " " ++ value)
+        return
+    }
+    let name: String = flow_reg_var(st, pos, ty, 0)
+    emit_stmt(st, "LET", "let", " " ++ name ++ " " ++ ty_to_kir(st, ty) ++ " " ++ value)
+}
+
+fn emit_container_bindings(st: CompilerState, first: i64, second: i64, ty: i64, value: String) {
+    if second < 0 {
+        emit_loop_binding(st, first, ty, value)
+        return
+    }
+    let tuple: bool = aggregate_kind(st, ty) == 22
+    let fields: i64 = member_names(st, ty)
+    if !tuple && (!is_struct_type(st, ty) || svec_len(fields) != 2) {
+        report_error_at(st, first, "E0202", "loop destructuring requires a two-element tuple or two-field struct")
+        return
+    }
+    let item: String = temporary_value(st, ty, value)
+    let mut names: i64 = fields
+    if tuple {
+        names = svec_new()
+        let _first: i64 = svec_push(names, "first")
+        let _second: i64 = svec_push(names, "second")
+    } else {
+        check_named_type_access(st, first, ty)
+    }
+    let mut i: i64 = 0
+    while i < 2 {
+        let field: String = svec_get(names, i)
+        let entry: i64 = aggregate_entry(st, ty)
+        if !tuple && !same_package(st, token_package(st, first), token_package(st, ivec_get(entry, 0))) &&
+            !has_decl_flag(ivec_get(ivec_get(entry, 8), i), 16) {
+            report_error_at(st, first, "E0212", "cannot destructure private field `" ++ field ++ "`")
+        }
+        let mut binding: i64 = first
+        if i == 1 { binding = second }
+        emit_loop_binding(st, binding, type_component(st, ty, i), pattern_field(item, field, i))
+        i += 1
+    }
+}
+
+fn parse_container_for(st: CompilerState, pos: i64, ty: i64, value: String, first: i64, second: i64) {
+    let owner: i64 = pointee_type(st, ty)
+    let len: i64 = container_method(st, pos, value, owner, "iter_len")
+    let get: i64 = container_method(st, pos, value, owner, "iter_get")
+    let indexed: bool = len >= 0 && get >= 0
+    let mut next: i64 = -1
+    let mut item_ty: i64 = -1
+    if indexed {
+        let _len: bool = validate_container_method(st, pos, len, "iter_len", owner, 1)
+        let _get: bool = validate_container_method(st, pos, get, "iter_get", owner, 2)
+        item_ty = fn_ret(st, get)
+        if container_mut_receiver(st, len) || container_mut_receiver(st, get) ||
+            receiver_moves(ivec_get(st.fn_moves, len), "iter_len") || receiver_moves(ivec_get(st.fn_moves, get), "iter_get") ||
+            fn_ret(st, len) != 0 || ivec_get(fn_param_types(st, get), 1) != 0 || item_ty == 3 {
+            report_error_at(st, pos, "E0202", "expected `iter_len(self) -> i64` and `iter_get(self, i64) -> T`")
+        }
+    } else {
+        next = container_method(st, pos, value, owner, "next")
+        if next < 0 {
+            report_error_at(st, pos, "E0202", "container loop requires `iter_len` and `iter_get`, or `next(mut self) -> Option[T]`")
+        } else {
+            let _valid: bool = validate_container_method(st, pos, next, "next", owner, 1)
+            let option: i64 = fn_ret(st, next)
+            if !container_mut_receiver(st, next) || aggregate_kind(st, option) != 4 || ty != owner {
+                report_error_at(st, pos, "E0202", "expected a value iterator with `next(mut self) -> Option[T]`")
+            } else {
+                item_ty = type_component(st, option, 0)
+            }
+        }
+    }
+    if item_ty < 0 {
+        let _body: String = parse_block(st, false)
+        return
+    }
+    flow_value_use(st, pos, value, ty, 8)
+    let receiver: String = temporary_value(st, ty, value)
+    let base: i64 = var_count(st)
+    let head: i64 = flow_label(st)
+    flow_step(st, head)
+    let exit: i64 = flow_split(st, "")
+    let loop: i64 = flow_enter_loop(st, head, exit)
+    let depth: i64 = read_state_cell(st.loop_depth)
+    write_state_cell(st.loop_depth, depth + 1)
+    let mut item: String = ""
+    if indexed {
+        let index: String = new_temporary(st)
+        let header: String = index ++ " (int 0) " ++ container_call(st, len, receiver, "") ++ " 0"
+        emit_control(st, "FOR " ++ header, " (for " ++ header ++ " (block")
+        item = container_call(st, get, receiver, " (var " ++ index ++ ")")
+    } else {
+        emit_control(st, "WHILE (bool 1)", " (while (bool 1) (block")
+        item = "(orelse " ++ container_call(st, next, receiver, "") ++ " (block (break)))"
+    }
+    emit_container_bindings(st, first, second, item_ty, item)
+    let _body: String = parse_block(st, false)
+    flow_exit_bindings(st, base, cur_pos(st) - 1)
+    flow_leave_loop(st, loop)
+    write_state_cell(st.loop_depth, depth)
+    restore_vars(st, base)
+    if indexed { emit_control(st, "ENDFOR", "))") }
+    else { emit_control(st, "ENDWHILE", "))") }
 }
 
 fn parse_let(st: CompilerState) {
@@ -4878,7 +5036,7 @@ fn collect_type_alias(st: CompilerState) -> bool {
 }
 
 fn protocol_place_method(name: String) -> bool {
-    return str_eq(name, "index_get") || str_eq(name, "index_set")
+    return str_eq(name, "index_get") || str_eq(name, "index_set") || str_eq(name, "next")
 }
 
 fn emit_declaration(st: CompilerState, declaration: i64) {
