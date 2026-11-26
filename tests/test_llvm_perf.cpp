@@ -213,6 +213,54 @@ ENDFN
           "constant in-bounds index folds the bounds trap away");
 }
 
+void test_packed_struct_array_alignment(const std::filesystem::path& work) {
+    constexpr std::string_view packed = R"KIR(KIR 2
+STRUCT $array.i64.4
+ATTR struct $array.i64.4 c_array 4 (i64)
+STRUCT Packed pad:u8 arr:struct:$array.i64.4
+ATTR struct Packed repr packed
+FN main i64
+LET p struct:Packed (struct Packed pad=(scalar u8 7) arr=(ARRAY_LIT $array.i64.4 (int 10) (int 20) (int 30) (int 40)))
+EXPR (call print_i64 (ARRAY_GET (field (var p) arr 1) (int 1)))
+ARRAY_SET (field (var p) arr 1) (int 2) (int 77)
+EXPR (call print_i64 (ARRAY_GET (field (var p) arr 1) (int 2)))
+RET (int 0)
+ENDFN
+)KIR";
+
+    keel::sema::TypePool types;
+    keel::ir::IrModule module;
+    std::string error;
+    if (!keel::codegen::deserialize_kir_module(packed, types, module, error)) {
+        check(false, "packed struct array KIR parses: " + error);
+        return;
+    }
+    std::string ir;
+    keel::codegen::LlvmBackend backend;
+    check(backend.emit_llvm_ir(module, ir, error, {.opt_level = 0}),
+          "packed struct array IR emits: " + error);
+    const auto main_body = function_body(ir, "@keel_fn_main");
+    bool load_align1 = false;
+    bool store_align1 = false;
+    std::istringstream lines{std::string(main_body)};
+    for (std::string line; std::getline(lines, line);) {
+        if (line.find("load i64") != std::string::npos && line.find("align 1") != std::string::npos)
+            load_align1 = true;
+        if (line.find("store i64") != std::string::npos && line.find("align 1") != std::string::npos)
+            store_align1 = true;
+    }
+    check(load_align1, "ARRAY_GET inside @packed struct lowers to an aligned-1 load");
+    check(store_align1, "ARRAY_SET inside @packed struct lowers to an aligned-1 store");
+
+    const auto executable = work / "packed-array";
+    const auto built = build_kir(std::string(packed), executable);
+    check(built == 0, "packed struct array program compiles and links");
+    if (built != 0) return;
+    std::string output;
+    const int code = run_and_capture(executable, output);
+    check(code == 0 && output == "20\n77\n", "packed struct array program runs cleanly");
+}
+
 void test_release_size_and_strip(const std::filesystem::path& work) {
     constexpr std::string_view hello = R"KIR(KIR 2
 FN main i64
@@ -413,6 +461,7 @@ int main() {
 
     test_kir_native_arrays(work);
     test_array_bounds_and_constant_fold(work);
+    test_packed_struct_array_alignment(work);
     test_release_size_and_strip(work);
     test_inline_select(work);
     test_invariant_and_context_hoisting(work);

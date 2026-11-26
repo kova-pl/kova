@@ -2054,6 +2054,7 @@ private:
             return packed_place(*field->base);
         }
         if (const auto* index = std::get_if<ir::IrSliceByte>(&place.kind)) {
+            if (packed_place(*index->base)) return true;
             if (const auto* array = tp_.fixed_array(index->base->type)) {
                 const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(array->element).kind);
                 return structure && structure->packed;
@@ -2173,7 +2174,7 @@ private:
         auto* element = checked_array_element(llvm_type(call.args[0]->type), address, index,
             array->length, "fixed array index is out of bounds");
         return builder_.CreateAlignedLoad(llvm_type(result), element,
-            natural_alignment(llvm_type(array->element)));
+            place_alignment(*call.args[0], llvm_type(array->element)));
     }
 
     llvm::Value* emit_array_with(const ir::IrCall& call, sema::SemTypeId type) {
@@ -2210,7 +2211,7 @@ private:
         if (builder_.GetInsertBlock()->hasTerminator()) return;
         builder_.CreateAlignedStore(
             coerce_value(value, call.args[2]->type, array->element), address,
-            natural_alignment(llvm_type(array->element)));
+            place_alignment(*call.args[0], llvm_type(array->element)));
     }
 
     llvm::Value* emit_heap_box(const ir::IrHeapBox& box, sema::SemTypeId type) {
