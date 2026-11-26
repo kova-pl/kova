@@ -2,12 +2,21 @@
 
 package std.collections
 
-import std.mem.{ArenaMgr}
-
 extern "c" fn keel_collection_words_create(count: i64) -> i64
 extern "c" fn keel_collection_words_destroy(address: i64) -> void
 extern "c" fn keel_collection_word_load(address: i64, index: i64) -> i64
 extern "c" fn keel_collection_word_store(address: i64, index: i64, value: i64) -> void
+extern "c" fn keel_typed_buf_create(elem_size: i64, elem_align: i64, initial_cap: i64) -> i64
+extern "c" fn keel_typed_buf_data(handle: i64) -> i64
+extern "c" fn keel_typed_buf_len(handle: i64) -> i64
+extern "c" fn keel_typed_buf_cap(handle: i64) -> i64
+extern "c" fn keel_typed_buf_reserve(handle: i64, needed_cap: i64) -> i64
+extern "c" fn keel_typed_buf_set_len(handle: i64, new_len: i64) -> void
+extern "c" fn keel_typed_buf_clear(handle: i64) -> void
+extern "c" fn keel_typed_buf_destroy(handle: i64) -> void
+extern "c" fn keel_typed_buf_is_arena_backed(handle: i64) -> i32
+extern "c" fn keel_collection_hash_string(text: String) -> i64
+extern "c" fn keel_collection_mix_hash(hash: i64) -> i64
 
 fn data_word() -> i64 { return 0 }
 fn capacity_word() -> i64 { return 1 }
@@ -273,71 +282,38 @@ impl BinaryHeap {
     }
 }
 
-// Both bootstrap compilers support mutable trait dispatch through a managed
-// reference. The backing cells are allocated in the collection's own arena.
-// Their fields remain typed throughout construction, mutation, and lookup.
-trait CollectionSlot {
-    type Item
-    fn replace(mut self, value: Item) -> void
+fn contiguous_size[T]() -> i64 {
+    let size = sizeof[T]()
+    return if size > 0 { size } else { 1 }
 }
 
-// Collection arenas are transferred to the collection owner.
-fn collection_arena() -> ArenaMgr { return ArenaMgr.create(9223372036854775807) }
-
-struct CollectionCell[T] {
-    value: T,
+fn contiguous_align[T]() -> i64 {
+    let alignment = alignof[T]()
+    return if alignment > 0 { alignment } else { 1 }
 }
 
-impl[T] CollectionSlot for CollectionCell[T] {
-    type Item = T
-    fn replace(mut self, value: T) -> void {
-        self.value = value
-    }
+fn contiguous_stride[T]() -> i64 {
+    let size = contiguous_size[T]()
+    let alignment = contiguous_align[T]()
+    return ((size + alignment - 1) / alignment) * alignment
 }
 
-// A cell borrows its caller's collection arena. The arena and all cells in it
-// share the owner's lifetime. Cells never escape through the public API.
-fn collection_cell_ref[T](cell: ref CollectionCell[T]) -> ref CollectionCell[T] { return cell }
-
-fn collection_cell[T](arena: ArenaMgr, value: T) -> ref CollectionCell[T] {
-    let cell = new(arena) CollectionCell[T] { value: value }
-    return collection_cell_ref[T](cell)
+fn typed_buffer_create(size: i64, alignment: i64, capacity: i64) -> i64 {
+    let handle = unsafe { keel_typed_buf_create(size, alignment, capacity) }
+    assert_eq(if handle != 0 { 1 } else { 0 }, 1)
+    return handle
 }
 
-fn collection_replace[T](cell: ref CollectionCell[T], value: T) -> void {
-    // Some lowers the vtable separately for each Stage-0 specialization.
-    let slot: Option[dyn CollectionSlot[Item = T]] = Some(cell)
-    let mut target = slot orelse { return }
-    target.replace(value)
+fn typed_buffer_reserve(handle: i64, capacity: i64) -> void {
+    let ok = unsafe { keel_typed_buf_reserve(handle, capacity) }
+    assert_eq(if ok != 0 { 1 } else { 0 }, 1)
 }
 
-struct VecPage[T] {
-    left: Option[ref CollectionCell[VecPage[T]]],
-    right: Option[ref CollectionCell[VecPage[T]]],
-    slots: [8]Option[T],
-}
-
-struct VecState[T] {
-    root: ref CollectionCell[VecPage[T]],
-    capacity: i64,
-    length: i64,
-}
-
-fn vec_new_page[T](arena: ArenaMgr) -> ref CollectionCell[VecPage[T]] {
-    let page = VecPage[T] {
-        left: None,
-        right: None,
-        slots: [None, None, None, None, None, None, None, None],
-    }
-    return collection_cell[VecPage[T]](arena, page)
-}
-
-// Eight-slot typed pages form a binary tree. Pages are allocated on first use
-// and reused after pop or clear. Each element access takes logarithmic time.
-// Copies alias the same owner. Serialize use and destroy the arena once.
+// Elements live in one aligned contiguous allocation. Growth preserves all
+// initialized elements. With mem scoped to an arena, both the header and its
+// storage belong to that arena and destroy becomes a no-op.
 pub struct Vec[T] {
-    arena: ArenaMgr,
-    state: ref CollectionCell[VecState[T]],
+    handle: i64,
 }
 
 impl[T] Vec[T] {
@@ -345,127 +321,97 @@ impl[T] Vec[T] {
         return Vec[T].with_capacity(0)
     }
 
-    // Reserves the addressable range. Physical pages are created as needed.
     pub fn with_capacity(capacity: i64) -> Vec[T] {
         assert_eq(if capacity >= 0 { 1 } else { 0 }, 1)
-        let arena = collection_arena()
-        let root = vec_new_page[T](arena)
-        let initial = VecState[T] { root: root, capacity: 8, length: 0 }
-        let state = collection_cell[VecState[T]](arena, initial)
-        let vec = Vec[T] { arena: arena, state: state }
-        vec.reserve(capacity)
-        return vec
+        return Vec[T] {
+            handle: typed_buffer_create(contiguous_stride[T](), contiguous_align[T](), capacity),
+        }
     }
 
-    pub fn len(self) -> i64 { return self.state.value.length }
-    pub fn capacity(self) -> i64 { return self.state.value.capacity }
+    pub fn len(self) -> i64 {
+        return unsafe { keel_typed_buf_len(self.handle) }
+    }
+
+    pub fn capacity(self) -> i64 {
+        return unsafe { keel_typed_buf_cap(self.handle) }
+    }
+
     pub fn is_empty(self) -> bool { return self.len() == 0 }
 
-    fn reserve(self, capacity: i64) -> void {
-        let mut state = self.state.value
-        if state.capacity >= capacity { return }
-        // A fully populated tree has fewer than two pages per leaf.
-        let max_pages = 9223372036854775807 / (sizeof[CollectionCell[VecPage[T]]]() + 64)
-        assert_eq(if capacity / 2 <= max_pages { 1 } else { 0 }, 1)
-        while state.capacity < capacity {
-            let root = vec_new_page[T](self.arena)
-            let mut page = root.value
-            page.left = Some(state.root)
-            collection_replace[VecPage[T]](root, page)
-            state.root = root
-            state.capacity *= 2
-        }
-        collection_replace[VecState[T]](self.state, state)
+    pub fn is_arena_backed(self) -> bool {
+        return unsafe { keel_typed_buf_is_arena_backed(self.handle) } == 1
     }
 
-    fn leaf(self, index: i64, create: bool) -> Option[ref CollectionCell[VecPage[T]]] {
-        let state = self.state.value
-        let mut current = state.root
-        let mut start = 0
-        let mut span = state.capacity
-        while span > 8 {
-            span /= 2
-            let is_left = index - start < span
-            if !is_left { start += span }
-            let mut page = current.value
-            let child = if is_left { page.left } else { page.right }
-            match child {
-                Some(found) => { current = found },
-                None => {
-                    if !create { return None }
-                    let fresh = vec_new_page[T](self.arena)
-                    if is_left { page.left = Some(fresh) } else { page.right = Some(fresh) }
-                    collection_replace[VecPage[T]](current, page)
-                    current = fresh
-                },
-            }
-        }
-        return Some(current)
+    pub fn reserve(self, needed: i64) -> void {
+        assert_eq(if needed >= 0 { 1 } else { 0 }, 1)
+        typed_buffer_reserve(self.handle, needed)
     }
 
-    fn write(self, index: i64, value: Option[T]) -> void {
-        let leaf = self.leaf(index, true) orelse { return }
-        let mut page = leaf.value
-        page.slots[index % 8] = value
-        collection_replace[VecPage[T]](leaf, page)
+    fn read(self, index: i64) -> T {
+        return unsafe { ptr_load[T](keel_typed_buf_data(self.handle), index) }
+    }
+
+    fn write(self, index: i64, value: T) -> void {
+        unsafe { ptr_store[T](keel_typed_buf_data(self.handle), index, value) }
     }
 
     pub fn push(self, value: T) -> void {
         let index = self.len()
-        self.reserve(index + 1)
-        self.write(index, Some(value))
-        let mut state = self.state.value
-        state.length = index + 1
-        collection_replace[VecState[T]](self.state, state)
+        if index == self.capacity() {
+            let next = if index == 0 { 8 } else { index * 2 }
+            typed_buffer_reserve(self.handle, next)
+        }
+        self.write(index, value)
+        unsafe { keel_typed_buf_set_len(self.handle, index + 1) }
     }
 
     pub fn pop(self) -> Option[T] {
-        if self.is_empty() { return None }
-        let mut state = self.state.value
-        let index = state.length - 1
-        let value = self.get(index)
-        self.write(index, None)
-        state.length = index
-        collection_replace[VecState[T]](self.state, state)
-        return value
+        let len = self.len()
+        if len == 0 { return None }
+        let value = self.read(len - 1)
+        unsafe { keel_typed_buf_set_len(self.handle, len - 1) }
+        return Some(value)
     }
 
     pub fn get(self, index: i64) -> Option[T] {
         if index < 0 || index >= self.len() { return None }
-        return self.read(index)
-    }
-
-    fn read(self, index: i64) -> Option[T] {
-        let page = self.leaf(index, false) orelse { return None }
-        return page.value.slots[index % 8]
+        return Some(self.read(index))
     }
 
     pub fn set(self, index: i64, value: T) -> bool {
         if index < 0 || index >= self.len() { return false }
-        self.write(index, Some(value))
+        self.write(index, value)
         return true
     }
 
     pub fn clear(self) -> void {
-        let mut state = self.state.value
-        let mut index = 0
-        while index < state.length {
-            self.write(index, None)
-            index += 1
-        }
-        state.length = 0
-        collection_replace[VecState[T]](self.state, state)
+        unsafe { keel_typed_buf_clear(self.handle) }
     }
 
-    pub fn destroy(self) -> void { self.arena.destroy() }
-}
+    pub fn destroy(self) -> void {
+        unsafe { keel_typed_buf_destroy(self.handle) }
+    }
 
-extern "c" fn keel_map_control_create(capacity: i64) -> i64
-extern "c" fn keel_map_control_destroy(control: i64) -> void
-extern "c" fn keel_map_control_get(control: i64, index: i64) -> i64
-extern "c" fn keel_map_control_set(control: i64, index: i64, state: i64) -> void
-extern "c" fn keel_collection_hash_string(text: String) -> i64
-extern "c" fn keel_collection_mix_hash(hash: i64) -> i64
+    pub fn index_get(self, index: i64) -> T {
+        let value = self.get(index) orelse {
+            assert_msg(false, "Vec index out of bounds")
+            return self.iter_get(index)
+        }
+        return value
+    }
+
+    pub fn index_set(mut self, index: i64, value: T) -> void {
+        if index < 0 || index >= self.len() {
+            assert_msg(false, "Vec index out of bounds")
+            return
+        }
+        self.write(index, value)
+    }
+
+    pub fn iter_len(self) -> i64 { return self.len() }
+
+    pub fn iter_get(self, index: i64) -> T { return self.read(index) }
+}
 
 // Equal keys must have equal hashes. Both operations must remain stable for
 // as long as a key is stored, and must not mutate or reenter the map. Declare
@@ -491,66 +437,92 @@ struct MapEntry[K, V] {
     value: V,
 }
 
-struct MapTable[K, V] {
-    entries: Vec[MapEntry[K, V]],
-    control: i64,
+struct MapHeader {
+    entries: i64,
+    slots: i64,
     capacity: i64,
     length: i64,
     used: i64,
 }
 
-fn map_empty() -> i64 { return 0 }
-fn map_occupied() -> i64 { return 1 }
-fn map_deleted() -> i64 { return 2 }
+fn map_empty_slot() -> i64 { return -1 }
+fn map_tombstone_slot() -> i64 { return -2 }
 
-fn map_table[K, V](capacity: i64) -> MapTable[K, V] {
-    let entries = Vec[MapEntry[K, V]].with_capacity(capacity)
-    let control = unsafe { keel_map_control_create(capacity) }
-    assert_eq(if control != 0 { 1 } else { 0 }, 1)
-    return MapTable[K, V] {
-        entries: entries, control: control, capacity: capacity, length: 0, used: 0,
-    }
+fn map_load_header(header: i64) -> MapHeader {
+    return unsafe { ptr_load[MapHeader](keel_typed_buf_data(header), 0) }
 }
 
-fn map_destroy_table[K, V](table: MapTable[K, V]) -> void {
-    unsafe { keel_map_control_destroy(table.control) }
-    table.entries.destroy()
+fn map_store_header(header: i64, state: MapHeader) -> void {
+    unsafe { ptr_store[MapHeader](keel_typed_buf_data(header), 0, state) }
+}
+
+fn map_entry_at[K, V](entries: i64, index: i64) -> MapEntry[K, V] {
+    return unsafe { ptr_load[MapEntry[K, V]](keel_typed_buf_data(entries), index) }
+}
+
+fn map_store_entry[K, V](entries: i64, index: i64, entry: MapEntry[K, V]) -> void {
+    unsafe { ptr_store[MapEntry[K, V]](keel_typed_buf_data(entries), index, entry) }
+}
+
+fn map_read_slot(slots: i64, index: i64) -> i64 {
+    return unsafe { ptr_load[i64](keel_typed_buf_data(slots), index) }
+}
+
+fn map_write_slot(slots: i64, index: i64, value: i64) -> void {
+    unsafe { ptr_store[i64](keel_typed_buf_data(slots), index, value) }
+}
+
+fn map_fill_slots(slots: i64, capacity: i64, value: i64) -> void {
+    let mut index = 0
+    while index < capacity {
+        map_write_slot(slots, index, value)
+        index += 1
+    }
+    unsafe { keel_typed_buf_set_len(slots, capacity) }
 }
 
 // Copies alias the same map. Serialize use and destroy once. Key and value
-// lifetimes follow ordinary Keel value copies, including any managed refs.
+// lifetimes follow ordinary Keel value copies. Entries stay dense while an
+// open-addressed slot table stores their indices for O(1) lookup.
 pub struct HashMap[K, V] {
-    arena: ArenaMgr,
-    state: ref CollectionCell[MapTable[K, V]],
+    header: i64,
 }
 
 impl[K: HashKey, V] HashMap[K, V] {
     pub fn create() -> HashMap[K, V] {
-        let arena = collection_arena()
-        let state = collection_cell[MapTable[K, V]](arena, map_table[K, V](8))
-        return HashMap[K, V] { arena: arena, state: state }
+        let entries = typed_buffer_create(
+            contiguous_stride[MapEntry[K, V]](), contiguous_align[MapEntry[K, V]](), 0)
+        let slots = typed_buffer_create(sizeof[i64](), alignof[i64](), 8)
+        map_fill_slots(slots, 8, map_empty_slot())
+        let header = typed_buffer_create(sizeof[MapHeader](), alignof[MapHeader](), 1)
+        unsafe { keel_typed_buf_set_len(header, 1) }
+        map_store_header(header, MapHeader {
+            entries: entries, slots: slots, capacity: 8, length: 0, used: 0,
+        })
+        return HashMap[K, V] { header: header }
     }
 
-    pub fn len(self) -> i64 { return self.state.value.length }
+    pub fn len(self) -> i64 { return map_load_header(self.header).length }
     pub fn is_empty(self) -> bool { return self.len() == 0 }
 
-    fn probe(self, table: MapTable[K, V], key: K, hash: i64) -> i64 {
-        let mask = table.capacity - 1
+    pub fn is_arena_backed(self) -> bool {
+        return unsafe { keel_typed_buf_is_arena_backed(self.header) } == 1
+    }
+
+    fn probe(self, state: MapHeader, key: K, hash: i64) -> i64 {
+        let mask = state.capacity - 1
         let mut index = hash & mask
         let mut deleted = -1
-        // The load threshold guarantees at least one empty slot.
+        // The load threshold guarantees at least one empty bucket.
         while true {
-            let control = unsafe { keel_map_control_get(table.control, index) }
-            if control == map_empty() {
+            let slot = map_read_slot(state.slots, index)
+            if slot == map_empty_slot() {
                 return if deleted >= 0 { deleted } else { index }
             }
-            if control == map_deleted() {
+            if slot == map_tombstone_slot() {
                 if deleted < 0 { deleted = index }
             } else {
-                let entry = table.entries.read(index) orelse {
-                    assert_eq(0, 1)
-                    return index
-                }
+                let entry = map_entry_at[K, V](state.entries, slot)
                 if entry.hash == hash && entry.key.equal(key) { return index }
             }
             index = (index + 1) & mask
@@ -558,71 +530,64 @@ impl[K: HashKey, V] HashMap[K, V] {
         return index
     }
 
-    fn rehash(self, table: MapTable[K, V], capacity: i64) -> MapTable[K, V] {
-        let mut next = map_table[K, V](capacity)
+    fn rehash(self, mut state: MapHeader, capacity: i64) -> MapHeader {
+        typed_buffer_reserve(state.slots, capacity)
+        map_fill_slots(state.slots, capacity, map_empty_slot())
         let mask = capacity - 1
         let mut index = 0
-        while index < table.capacity {
-            if unsafe { keel_map_control_get(table.control, index) } == map_occupied() {
-                let entry = table.entries.read(index) orelse {
-                    assert_eq(0, 1)
-                    return next
-                }
-                let mut dest = entry.hash & mask
-                while unsafe { keel_map_control_get(next.control, dest) } == map_occupied() {
-                    dest = (dest + 1) & mask
-                }
-                next.entries.write(dest, Some(entry))
-                unsafe { keel_map_control_set(next.control, dest, map_occupied()) }
+        while index < state.length {
+            let entry = map_entry_at[K, V](state.entries, index)
+            let mut dest = entry.hash & mask
+            while map_read_slot(state.slots, dest) != map_empty_slot() {
+                dest = (dest + 1) & mask
             }
+            map_write_slot(state.slots, dest, index)
             index += 1
         }
-        next.length = table.length
-        next.used = table.length
-        return next
+        state.capacity = capacity
+        state.used = state.length
+        return state
     }
 
     pub fn insert(self, key: K, value: V) -> Option[V] {
         let hash = unsafe { keel_collection_mix_hash(key.hash()) }
-        let mut table = self.state.value
-        let mut index = self.probe(table, key, hash)
-        let mut control = unsafe { keel_map_control_get(table.control, index) }
-        if control == map_occupied() {
-            let old = table.entries.read(index) orelse {
-                assert_eq(0, 1)
-                return None
-            }
-            let entry = MapEntry[K, V] { hash: hash, key: old.key, value: value }
-            table.entries.write(index, Some(entry))
+        let mut state = map_load_header(self.header)
+        let mut bucket = self.probe(state, key, hash)
+        let mut dense = map_read_slot(state.slots, bucket)
+        if dense >= 0 {
+            let old = map_entry_at[K, V](state.entries, dense)
+            map_store_entry[K, V](state.entries, dense, MapEntry[K, V] {
+                hash: hash, key: old.key, value: value,
+            })
             return Some(old.value)
         }
-        if table.used >= table.capacity - table.capacity / 4 {
-            let capacity = if table.length >= table.capacity / 2 { table.capacity * 2 } else { table.capacity }
-            let old = table
-            table = self.rehash(old, capacity)
-            collection_replace[MapTable[K, V]](self.state, table)
-            map_destroy_table[K, V](old)
-            index = self.probe(table, key, hash)
-            control = map_empty()
+        if state.used >= state.capacity - state.capacity / 4 {
+            state = self.rehash(state, state.capacity * 2)
+            bucket = self.probe(state, key, hash)
+            dense = map_read_slot(state.slots, bucket)
         }
 
-        table.entries.write(index, Some(MapEntry[K, V] { hash: hash, key: key, value: value }))
-        unsafe { keel_map_control_set(table.control, index, map_occupied()) }
-        if control == map_empty() { table.used += 1 }
-        table.length += 1
-        collection_replace[MapTable[K, V]](self.state, table)
+        let next = unsafe { keel_typed_buf_len(state.entries) }
+        typed_buffer_reserve(state.entries, next + 1)
+        map_store_entry[K, V](state.entries, next, MapEntry[K, V] {
+            hash: hash, key: key, value: value,
+        })
+        unsafe { keel_typed_buf_set_len(state.entries, next + 1) }
+        let was_empty = dense == map_empty_slot()
+        map_write_slot(state.slots, bucket, next)
+        if was_empty { state.used += 1 }
+        state.length += 1
+        map_store_header(self.header, state)
         return None
     }
 
     pub fn get(self, key: K) -> Option[V] {
         let hash = unsafe { keel_collection_mix_hash(key.hash()) }
-        let table = self.state.value
-        let index = self.probe(table, key, hash)
-        if unsafe { keel_map_control_get(table.control, index) } != map_occupied() { return None }
-        let entry = table.entries.read(index) orelse {
-            assert_eq(0, 1)
-            return None
-        }
+        let state = map_load_header(self.header)
+        let bucket = self.probe(state, key, hash)
+        let dense = map_read_slot(state.slots, bucket)
+        if dense < 0 { return None }
+        let entry = map_entry_at[K, V](state.entries, dense)
         return Some(entry.value)
     }
 
@@ -632,22 +597,67 @@ impl[K: HashKey, V] HashMap[K, V] {
 
     pub fn remove(self, key: K) -> Option[V] {
         let hash = unsafe { keel_collection_mix_hash(key.hash()) }
-        let mut table = self.state.value
-        let index = self.probe(table, key, hash)
-        if unsafe { keel_map_control_get(table.control, index) } != map_occupied() { return None }
-        let entry = table.entries.read(index) orelse {
-            assert_eq(0, 1)
-            return None
+        let mut state = map_load_header(self.header)
+        let bucket = self.probe(state, key, hash)
+        let dense = map_read_slot(state.slots, bucket)
+        if dense < 0 { return None }
+        let entry = map_entry_at[K, V](state.entries, dense)
+        let last = unsafe { keel_typed_buf_len(state.entries) } - 1
+        if dense != last {
+            let moved = map_entry_at[K, V](state.entries, last)
+            map_store_entry[K, V](state.entries, dense, moved)
+            let mask = state.capacity - 1
+            let mut moved_bucket = moved.hash & mask
+            while map_read_slot(state.slots, moved_bucket) != last {
+                moved_bucket = (moved_bucket + 1) & mask
+            }
+            map_write_slot(state.slots, moved_bucket, dense)
         }
-        table.entries.write(index, None)
-        unsafe { keel_map_control_set(table.control, index, map_deleted()) }
-        table.length -= 1
-        collection_replace[MapTable[K, V]](self.state, table)
+        unsafe { keel_typed_buf_set_len(state.entries, last) }
+        map_write_slot(state.slots, bucket, map_tombstone_slot())
+        state.length -= 1
+        if state.length == 0 {
+            map_fill_slots(state.slots, state.capacity, map_empty_slot())
+            state.used = 0
+        }
+        map_store_header(self.header, state)
         return Some(entry.value)
     }
 
+    pub fn clear(self) -> void {
+        let mut state = map_load_header(self.header)
+        unsafe { keel_typed_buf_clear(state.entries) }
+        map_fill_slots(state.slots, state.capacity, map_empty_slot())
+        state.length = 0
+        state.used = 0
+        map_store_header(self.header, state)
+    }
+
+    pub fn index_get(self, key: K) -> V {
+        let value = self.get(key) orelse {
+            assert_msg(false, "HashMap key not found")
+            return map_entry_at[K, V](map_load_header(self.header).entries, 0).value
+        }
+        return value
+    }
+
+    pub fn index_set(mut self, key: K, value: V) -> void {
+        let _ = self.insert(key, value)
+    }
+
+    pub fn iter_len(self) -> i64 { return self.len() }
+
+    pub fn iter_get(self, index: i64) -> (K, V) {
+        let entry = map_entry_at[K, V](map_load_header(self.header).entries, index)
+        return (entry.key, entry.value)
+    }
+
     pub fn destroy(self) -> void {
-        map_destroy_table[K, V](self.state.value)
-        self.arena.destroy()
+        let state = map_load_header(self.header)
+        unsafe {
+            keel_typed_buf_destroy(state.entries)
+            keel_typed_buf_destroy(state.slots)
+            keel_typed_buf_destroy(self.header)
+        }
     }
 }
