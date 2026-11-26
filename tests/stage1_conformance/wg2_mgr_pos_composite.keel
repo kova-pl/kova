@@ -1,0 +1,97 @@
+package wg2_mgr_pos_composite
+
+import std.mem.{MemManager, QuotaArenaMgr}
+import std.task.{LimitMgr, SpawnErr, TaskManager, TaskMgr}
+import std.err.{ErrorManager, ServiceErrMgr, TrapAction}
+
+struct Item {
+    value: i64,
+}
+
+struct HttpMgr {
+    mem: QuotaArenaMgr,
+    tasks: LimitMgr,
+    errs: ServiceErrMgr,
+}
+
+impl HttpMgr {
+    fn create() -> HttpMgr {
+        let inner = TaskMgr.local(2)
+        return HttpMgr {
+            mem: QuotaArenaMgr.create(8192),
+            tasks: LimitMgr.create(inner, 2),
+            errs: ServiceErrMgr.create(),
+        }
+    }
+
+    fn destroy(self) -> void {
+        let mem = self.mem
+        let tasks = self.tasks
+        let errs = self.errs
+        mem.destroy()
+        tasks.destroy()
+        errs.destroy()
+    }
+}
+
+impl MemManager for HttpMgr {
+    pub fn alloc_bytes(self, size: i64, align: i64) -> i64 {
+        return self.mem.alloc_bytes(size, align)
+    }
+
+    pub fn reset(self) -> void {
+        self.mem.reset()
+    }
+
+    pub fn used_bytes(self) -> i64 {
+        return self.mem.used_bytes()
+    }
+}
+
+impl TaskManager for HttpMgr {
+    pub fn spawn_entry(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
+        return self.tasks.spawn_entry(entry, arg)
+    }
+
+    pub fn join_all(self, deadline_ns: i64) -> bool {
+        return self.tasks.join_all(deadline_ns)
+    }
+
+    pub fn active_count(self) -> i64 {
+        return self.tasks.active_count()
+    }
+}
+
+impl ErrorManager for HttpMgr {
+    pub fn on_trap(self, message: String) -> TrapAction {
+        return self.errs.on_trap(message)
+    }
+
+    pub fn trap_count(self) -> i64 {
+        return self.errs.trap_count()
+    }
+
+    pub fn last_trap(self) -> String {
+        return self.errs.last_trap()
+    }
+}
+
+fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+    return
+}
+
+fn main() -> i64 {
+    let manager = HttpMgr.create()
+    defer manager.destroy()
+    with (manager) {
+        let item = new Item { value: 41 }
+        assert_eq(item.value + 1, 42)
+        assert_eq(match manager.spawn_entry(1, 0) { Ok(_) => 1, Err(_) => 0 }, 1)
+        assert_eq(if manager.join_all(0) { 1 } else { 0 }, 1)
+        assert_msg(false, "composite conformance trap")
+    }
+    assert_eq(manager.used_bytes() > 0, true)
+    assert_eq(manager.trap_count(), 1)
+    assert_eq(manager.last_trap() == "composite conformance trap", true)
+    return 0
+}

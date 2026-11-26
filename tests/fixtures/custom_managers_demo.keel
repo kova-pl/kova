@@ -1,0 +1,170 @@
+//! End-to-end proof for the runnable Custom Manager family.
+//!
+//! 1. QuotaArenaMgr routes real `new` allocations and enforces its byte quota.
+//! 2. PoolMgr serves fixed-slot allocations and resets its free list.
+//! 3. LimitMgr caps concurrent task admission under `with (task: ...)`.
+//! 4. ServiceErrMgr isolates a real runtime trap and records it.
+//! 5. HttpMgr implements all three traits and is mounted by one `with`.
+
+package custom_managers_demo
+
+import std.mem.{MemManager, PoolMgr, QuotaArenaMgr}
+import std.task.{LimitMgr, SpawnErr, TaskManager, TaskMgr}
+import std.err.{ErrorManager, ServiceErrMgr, TrapAction}
+
+struct QuotaItem {
+    value: i64,
+    tag: i64,
+}
+
+struct PoolItem {
+    value: i64,
+}
+
+struct CompositeItem {
+    value: i64,
+}
+
+struct HttpMgr {
+    mem: QuotaArenaMgr,
+    tasks: LimitMgr,
+    errs: ServiceErrMgr,
+}
+
+impl HttpMgr {
+    fn create() -> HttpMgr {
+        let inner = TaskMgr.local(2)
+        return HttpMgr {
+            mem: QuotaArenaMgr.create(8192),
+            tasks: LimitMgr.create(inner, 2),
+            errs: ServiceErrMgr.create(),
+        }
+    }
+
+    fn destroy(self) -> void {
+        let mem = self.mem
+        let tasks = self.tasks
+        let errs = self.errs
+        mem.destroy()
+        tasks.destroy()
+        errs.destroy()
+    }
+}
+
+impl MemManager for HttpMgr {
+    pub fn alloc_bytes(self, size: i64, align: i64) -> i64 {
+        return self.mem.alloc_bytes(size, align)
+    }
+
+    pub fn reset(self) -> void {
+        self.mem.reset()
+    }
+
+    pub fn used_bytes(self) -> i64 {
+        return self.mem.used_bytes()
+    }
+}
+
+impl TaskManager for HttpMgr {
+    pub fn spawn_entry(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
+        return self.tasks.spawn_entry(entry, arg)
+    }
+
+    pub fn join_all(self, deadline_ns: i64) -> bool {
+        return self.tasks.join_all(deadline_ns)
+    }
+
+    pub fn active_count(self) -> i64 {
+        return self.tasks.active_count()
+    }
+}
+
+impl ErrorManager for HttpMgr {
+    pub fn on_trap(self, message: String) -> TrapAction {
+        return self.errs.on_trap(message)
+    }
+
+    pub fn trap_count(self) -> i64 {
+        return self.errs.trap_count()
+    }
+
+    pub fn last_trap(self) -> String {
+        return self.errs.last_trap()
+    }
+}
+
+fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+    return
+}
+
+fn main() -> i64 {
+    let quota = QuotaArenaMgr.create(1024)
+    defer quota.destroy()
+    with (mem: quota) {
+        let first = new QuotaItem { value: 11, tag: 1 }
+        let second = new QuotaItem { value: 31, tag: 2 }
+        assert_eq(first.value + second.value, 42)
+    }
+    assert_eq(quota.used_bytes() > 0, true)
+    let rejected = quota.alloc_bytes(4096, 16)
+    assert_eq(rejected, 0)
+    assert_eq(quota.quota_exceeded_count(), 1)
+    println("quota ok")
+
+    let pool = PoolMgr.create(64, 4)
+    defer pool.destroy()
+    with (mem: pool) {
+        let item = new PoolItem { value: 7 }
+        assert_eq(item.value, 7)
+    }
+    assert_eq(pool.live_slots(), 1)
+    let slot = pool.alloc_slot()
+    assert_eq(slot != 0, true)
+    assert_eq(pool.free_slot(slot), true)
+    pool.reset()
+    assert_eq(pool.used_bytes(), 0)
+    println("pool ok")
+
+    let inner = TaskMgr.local(2)
+    let limiter = LimitMgr.create(inner, 1)
+    defer limiter.destroy()
+    with (task: limiter) {
+        assert_eq(match limiter.spawn_entry(1, 0) { Ok(_) => 1, Err(_) => 0 }, 1)
+        assert_eq(match limiter.spawn_entry(2, 0) {
+            Ok(_) => 1,
+            Err(SpawnErr.Overloaded) => 0,
+            Err(_) => 9,
+        }, 0)
+        assert_eq(limiter.active_count(), 1)
+        assert_eq(if limiter.join_all(0) { 1 } else { 0 }, 1)
+        assert_eq(limiter.active_count(), 0)
+    }
+    assert_eq(limiter.admitted_count(), 1)
+    assert_eq(limiter.rejected_count(), 1)
+    println("task ok")
+
+    let err_mgr = ServiceErrMgr.create()
+    defer err_mgr.destroy()
+    with (err: err_mgr) {
+        assert_msg(false, "simulated handler panic")
+        println("unreachable after isolated trap")
+    }
+    assert_eq(err_mgr.trap_count(), 1)
+    assert_eq(err_mgr.last_trap() == "simulated handler panic", true)
+    println("err ok: " ++ err_mgr.last_trap())
+
+    let http_mgr = HttpMgr.create()
+    defer http_mgr.destroy()
+    with (http_mgr) {
+        let item = new CompositeItem { value: 99 }
+        assert_eq(item.value, 99)
+        assert_eq(match http_mgr.spawn_entry(1, 0) { Ok(_) => 1, Err(_) => 0 }, 1)
+        assert_eq(if http_mgr.join_all(0) { 1 } else { 0 }, 1)
+        assert_msg(false, "composite boom")
+    }
+    assert_eq(http_mgr.used_bytes() > 0, true)
+    assert_eq(http_mgr.trap_count(), 1)
+    assert_eq(http_mgr.last_trap() == "composite boom", true)
+    println("composite ok")
+    return 0
+}
