@@ -1,0 +1,248 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+
+// The generated readers share std.json's cursor. These adapters extend only
+// the two scalar operations the public cursor/builder pair does not expose.
+fn json_recipe_support(st: CompilerState) {
+    let source: String =
+        "pub fn __keel_json_read_unsigned(cursor: JsonCursor) -> Result[u64, JsonDecodeErr] {\n" ++
+        "  let start = try cursor.value_start()\n" ++
+        "  let number = try cursor.scan_number(start)\n" ++
+        "  if !number.integer || cursor.input.byte(start) == 45 { return Err(JsonDecodeErr.TypeMismatch) }\n" ++
+        "  let mut value: u64 = 0\n" ++
+        "  let mut pos = start\n" ++
+        "  while pos < number.end {\n" ++
+        "    let digit = (cursor.input.byte(pos) - 48) as u64\n" ++
+        "    if value > (18446744073709551615 - digit) / 10 { return Err(JsonDecodeErr.InvalidNumber) }\n" ++
+        "    value = value * 10 + digit\n" ++
+        "    pos += 1\n" ++
+        "  }\n" ++
+        "  cursor.did_read(number.end)\n" ++
+        "  return Ok(value)\n" ++
+        "}\n" ++
+        "pub fn __keel_json_elem_f64(builder: JsonBuilder, value: f64) {\n" ++
+        "  builder.start_value(false)\n" ++
+        "  json_push_f64(builder.buf, value)\n" ++
+        "}\n" ++
+        "pub fn __keel_json_problem(error: JsonDecodeErr, path: String) -> String {\n" ++
+        "  let reason = match error {\n" ++
+        "    .UnexpectedEof => \"unexpected end of JSON\",\n" ++
+        "    .InvalidSyntax => \"invalid JSON syntax\",\n" ++
+        "    .InvalidEscape => \"invalid JSON string escape\",\n" ++
+        "    .InvalidNumber => \"invalid JSON number\",\n" ++
+        "    .TypeMismatch => \"JSON type mismatch\",\n" ++
+        "    .MissingField => \"missing required field\",\n" ++
+        "    .TrailingGarbage => \"trailing data after JSON value\",\n" ++
+        "    .MaxDepthExceeded => \"JSON nesting depth exceeded\",\n" ++
+        "  }\n" ++
+        "  return path ++ \": \" ++ reason\n" ++
+        "}\n"
+    let start: i64 = recipe_module(st, source, "<JSON derive support>", "std.json")
+    collect_signatures(st, start, ivec_new())
+}
+
+fn json_recipe_type(st: CompilerState, ty: i64) -> bool {
+    if ty >= 0 && ty <= 4 && ty != 3 { return true }
+    if ty == 8 || ty == 11 || ty == 12 { return true }
+    let kind: i64 = aggregate_kind(st, ty)
+    if kind == 4 { return json_recipe_type(st, type_component(st, ty, 0)) }
+    return kind >= 1 && kind <= 3 && aggregate_arguments(st, ty) == 0 &&
+        has_derive_recipe(st, ivec_get(aggregate_entry(st, ty), 0) - 1, "Json")
+}
+
+fn json_recipe_fields(st: CompilerState, pos: i64, fields: i64) -> bool {
+    let mut valid: bool = true
+    let mut i: i64 = 0
+    while i < ivec_len(fields) {
+        let ty: i64 = ivec_get(fields, i)
+        if !json_recipe_type(st, ty) {
+            report_error_at(st, pos, "E0827", "Json derive has no codec for " ++ bmeta_type(st, ty))
+            valid = false
+        }
+        i += 1
+    }
+    return valid
+}
+
+fn json_write_call(key: String, field: String, element: String, value: String) -> String {
+    if str_eq(key, "") { return "builder.elem_" ++ element ++ "(" ++ value ++ ")\n" }
+    return "builder.field_" ++ field ++ "(" ++ kir_quote(key) ++ ", " ++ value ++ ")\n"
+}
+
+fn json_write_value(st: CompilerState, out: i64, ty: i64, key: String, value: String, depth: i64) {
+    if aggregate_kind(st, ty) == 4 {
+        let binding: String = "__json_item" ++ i64_text(depth)
+        buf_push_str(out, "match " ++ value ++ " {\nSome(" ++ binding ++ ") => {\n")
+        json_write_value(st, out, type_component(st, ty, 0), key, binding, depth + 1)
+        buf_push_str(out, "}, None => {\n")
+        buf_push_str(out, json_write_call(key, "raw", "raw", "\"null\""))
+        buf_push_str(out, "}, }\n")
+    } else if ty == 1 {
+        buf_push_str(out, json_write_call(key, "str", "str", value))
+    } else if ty == 2 {
+        buf_push_str(out, json_write_call(key, "bool", "bool", value))
+    } else if ty == 0 || ty == 8 {
+        buf_push_str(out, json_write_call(key, "i64", "i64", value ++ " as i64"))
+    } else if ty == 4 {
+        if str_eq(key, "") {
+            buf_push_str(out, "__keel_json_elem_f64(builder, " ++ value ++ ")\n")
+        } else {
+            buf_push_str(out, json_write_call(key, "f64", "raw", value))
+        }
+    } else if ty == 11 || ty == 12 {
+        buf_push_str(out, json_write_call(key, "raw", "raw", "f\"{" ++ value ++ "}\""))
+    } else {
+        buf_push_str(out, json_write_call(key, "raw", "raw", value ++ ".to_json()"))
+    }
+}
+
+fn json_recipe_write(st: CompilerState, ty: i64, out: i64) {
+    let fields: i64 = member_names(st, ty)
+    let types: i64 = member_types(st, ty)
+    buf_push_str(out, "pub fn to_json(self) -> String {\nlet mut builder = JsonBuilder.create()\ndefer builder.close()\n")
+    if aggregate_kind(st, ty) == 3 {
+        buf_push_str(out, "match self {\n")
+        let mut tag: i64 = 0
+        while tag < svec_len(fields) {
+            let variant: String = svec_get(fields, tag)
+            let payload: i64 = ivec_get(types, tag)
+            buf_push_str(out, "." ++ variant)
+            append_recipe_payload_bindings(out, payload)
+            buf_push_str(out, " => {\nbuilder.begin_array()\nbuilder.elem_str(" ++ kir_quote(variant) ++ ")\n")
+            let mut i: i64 = 0
+            while i < ivec_len(payload) {
+                json_write_value(st, out, ivec_get(payload, i), "", recipe_payload_name(i), 0)
+                i += 1
+            }
+            buf_push_str(out, "builder.end_array()\n},\n")
+            tag += 1
+        }
+        buf_push_str(out, "}\n")
+    } else {
+        buf_push_str(out, "builder.begin_object()\n")
+        let mut i: i64 = 0
+        while i < svec_len(fields) {
+            let field: String = svec_get(fields, i)
+            json_write_value(st, out, ivec_get(types, i), field, "self." ++ field, 0)
+            i += 1
+        }
+        buf_push_str(out, "builder.end_object()\n")
+    }
+    buf_push_str(out, "return builder.finish()\n}\n")
+}
+
+fn json_read_checked(call: String, path: String) -> String {
+    return "(" ++ call ++ " catch |error| { return Err(__keel_json_problem(error, " ++ kir_quote(path) ++ ")) })"
+}
+
+fn json_read_value(st: CompilerState, ty: i64, path: String) -> String {
+    if ty == 0 { return json_read_checked("cursor.read_i64()", path) }
+    if ty == 1 { return json_read_checked("cursor.read_string()", path) }
+    if ty == 2 { return json_read_checked("cursor.read_bool()", path) }
+    if ty == 4 { return json_read_checked("cursor.read_f64()", path) }
+    if ty == 12 { return json_read_checked("__keel_json_read_unsigned(cursor)", path) }
+    if ty == 8 || ty == 11 {
+        let mut read: String = "cursor.read_i64()"
+        let mut invalid: String = "number < -2147483648 || number > 2147483647"
+        if ty == 11 {
+            read = "__keel_json_read_unsigned(cursor)"
+            invalid = "number > 4294967295"
+        }
+        return "({ let number = " ++ json_read_checked(read, path) ++ "\nif " ++ invalid ++
+            " { return Err(" ++ kir_quote(path ++ ": JSON number out of range") ++ ") }\nnumber as " ++ bmeta_type(st, ty) ++ "\n})"
+    }
+    if aggregate_kind(st, ty) == 4 {
+        return "(if cursor.is_null() {\n" ++ json_read_checked("cursor.read_null()", path) ++ "\nNone\n} else {\nSome(" ++
+            json_read_value(st, type_component(st, ty, 0), path) ++ ")\n})"
+    }
+    return "(try " ++ aggregate_name(st, ty) ++ ".__keel_json_read(cursor))"
+}
+
+fn json_field_local(index: i64) -> String { return "__json_field" ++ i64_text(index) }
+
+fn json_read_struct(st: CompilerState, ty: i64, name: String, out: i64) {
+    let fields: i64 = member_names(st, ty)
+    let types: i64 = member_types(st, ty)
+    buf_push_str(out, json_read_checked("cursor.expect_object_start()", name) ++ "\n")
+    let mut i: i64 = 0
+    while i < svec_len(fields) {
+        buf_push_str(out, "let mut " ++ json_field_local(i) ++ ": Option[" ++ bmeta_type(st, ivec_get(types, i)) ++ "] = None\n")
+        i += 1
+    }
+    buf_push_str(out, "while true {\nlet key = " ++ json_read_checked("cursor.next_object_key()", name) ++ " orelse { break }\n")
+    i = 0
+    while i < svec_len(fields) {
+        let field: String = svec_get(fields, i)
+        let local: String = json_field_local(i)
+        let path: String = name ++ "." ++ field
+        buf_push_str(out, "if key == " ++ kir_quote(field) ++ " {\nif let Some(_) = " ++ local ++ " { return Err(" ++
+            kir_quote(path ++ ": duplicate JSON field") ++ ") }\n" ++ local ++ " = Some(" ++
+            json_read_value(st, ivec_get(types, i), path) ++ ")\ncontinue\n}\n")
+        i += 1
+    }
+    buf_push_str(out, json_read_checked("cursor.skip_value()", name) ++ "\n}\nreturn Ok(" ++ name ++ " {")
+    i = 0
+    while i < svec_len(fields) {
+        let field: String = svec_get(fields, i)
+        let mut fallback: String = "{ return Err(" ++ kir_quote(name ++ "." ++ field ++ ": missing required field") ++ ") }"
+        if aggregate_kind(st, ivec_get(types, i)) == 4 { fallback = "None" }
+        buf_push_str(out, "\n" ++ field ++ ": " ++ json_field_local(i) ++ " orelse " ++ fallback ++ ",")
+        i += 1
+    }
+    buf_push_str(out, "\n})\n")
+}
+
+fn json_read_enum(st: CompilerState, ty: i64, name: String, out: i64) {
+    let variants: i64 = member_names(st, ty)
+    let types: i64 = member_types(st, ty)
+    buf_push_str(out, json_read_checked("cursor.expect_array_start()", name) ++ "\nif !" ++
+        json_read_checked("cursor.next_array_elem()", name) ++ " { return Err(" ++ kir_quote(name ++ ": missing variant tag") ++ ") }\n" ++
+        "let tag = " ++ json_read_checked("cursor.read_string()", name) ++ "\n")
+    let mut tag: i64 = 0
+    while tag < svec_len(variants) {
+        let variant: String = svec_get(variants, tag)
+        let payload: i64 = ivec_get(types, tag)
+        let path: String = name ++ "." ++ variant
+        buf_push_str(out, "if tag == " ++ kir_quote(variant) ++ " {\n")
+        let mut i: i64 = 0
+        while i < ivec_len(payload) {
+            let item: String = path ++ "[" ++ i64_text(i) ++ "]"
+            let field_ty: i64 = ivec_get(payload, i)
+            buf_push_str(out, "if !" ++ json_read_checked("cursor.next_array_elem()", item) ++ " { return Err(" ++
+                kir_quote(item ++ ": missing variant payload") ++ ") }\nlet " ++ recipe_payload_name(i) ++ ": " ++
+                bmeta_type(st, field_ty) ++ " = " ++ json_read_value(st, field_ty, item) ++ "\n")
+            i += 1
+        }
+        buf_push_str(out, "if " ++ json_read_checked("cursor.next_array_elem()", path) ++ " { return Err(" ++
+            kir_quote(path ++ ": extra variant payload") ++ ") }\nreturn Ok(" ++ path)
+        append_recipe_payload_bindings(out, payload)
+        buf_push_str(out, ")\n}\n")
+        tag += 1
+    }
+    buf_push_str(out, "return Err(" ++ kir_quote(name ++ ": unknown JSON variant ") ++ " ++ tag)\n")
+}
+
+fn append_json_recipe(st: CompilerState, ty: i64, pos: i64, body: i64, methods: i64) {
+    let types: i64 = member_types(st, ty)
+    if aggregate_kind(st, ty) == 3 {
+        let mut i: i64 = 0
+        while i < ivec_len(types) {
+            if !json_recipe_fields(st, pos, ivec_get(types, i)) { return }
+            i += 1
+        }
+    } else if !json_recipe_fields(st, pos, types) {
+        return
+    }
+    if !recipe_method(st, ty, pos, "to_json", methods) || !recipe_method(st, ty, pos, "from_json", methods) ||
+        !recipe_method(st, ty, pos, "__keel_json_read", methods) { return }
+    let name: String = aggregate_name(st, ty)
+    json_recipe_write(st, ty, body)
+    buf_push_str(body, "pub fn __keel_json_read(cursor: JsonCursor) -> Result[" ++ name ++ ", String] {\n")
+    if aggregate_kind(st, ty) == 3 { json_read_enum(st, ty, name, body) }
+    else { json_read_struct(st, ty, name, body) }
+    buf_push_str(body, "}\npub fn from_json(raw: String) -> Result[" ++ name ++ ", String] {\n" ++
+        "let cursor = JsonCursor.create(raw)\nlet value = try " ++ name ++ ".__keel_json_read(cursor)\n" ++
+        json_read_checked("cursor.expect_eof()", name) ++ "\nreturn Ok(value)\n}\n")
+}
