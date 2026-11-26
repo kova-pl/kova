@@ -752,6 +752,168 @@ fn bmeta_collect_keys(st: CompilerState, keys: i64) {
     }
 }
 
+// A folded composite constant is exported as the source literal that rebuilds
+// it. Downstream packages fold the same initializer with their own comptime VM.
+fn comptime_source_value(st: CompilerState, ty: i64, value: ComptimeValue, depth: i64) -> String {
+    if depth >= 64 { return "" }
+    if value.result != 0 {
+        if value.result == 3 { return "None" }
+        let kind: i64 = aggregate_kind(st, ty)
+        let mut payload_ty: i64 = value.payload
+        if payload_ty < 0 {
+            if kind == 5 && value.result == 2 {
+                payload_ty = type_component(st, ty, 1)
+            } else {
+                payload_ty = type_component(st, ty, 0)
+            }
+        }
+        let payload: String = comptime_source_value(st, payload_ty,
+            comptime_plain(value.ty, value.bits, value.text, value.node), depth + 1)
+        if str_eq(payload, "") { return "" }
+        if kind == 5 {
+            if value.result == 2 { return "Err(" ++ payload ++ ")" }
+            return "Ok(" ++ payload ++ ")"
+        }
+        return "Some(" ++ payload ++ ")"
+    }
+    if value.node >= 0 {
+        let kind: i64 = comptime_node_kind(st, value.node)
+        if kind == COMPTIME_NODE_STRUCT {
+            let names: i64 = member_names(st, ty)
+            let types: i64 = member_types(st, ty)
+            let out: i64 = buf_new()
+            buf_push_str(out, aggregate_name(st, ty) ++ " {")
+            let mut i: i64 = 0
+            while i < svec_len(names) {
+                let field: String = comptime_source_value(st, ivec_get(types, i),
+                    comptime_elem_get(st, value.node, i), depth + 1)
+                if str_eq(field, "") { return "" }
+                buf_push_str(out, " " ++ svec_get(names, i) ++ ": " ++ field ++ ",")
+                i += 1
+            }
+            buf_push_str(out, " }")
+            return buf_as_str(out)
+        }
+        if kind == COMPTIME_NODE_ENUM {
+            let names: i64 = member_names(st, ty)
+            let tag: i64 = value.bits
+            if tag < 0 || tag >= svec_len(names) { return "" }
+            let out: i64 = buf_new()
+            buf_push_str(out, aggregate_name(st, ty) ++ "." ++ svec_get(names, tag))
+            let payload_types: i64 = ivec_get(member_types(st, ty), tag)
+            if comptime_node_len(st, value.node) > 0 {
+                buf_push_str(out, "(")
+                let mut i: i64 = 0
+                while i < comptime_node_len(st, value.node) {
+                    let mut expected: i64 = -1
+                    if i < ivec_len(payload_types) { expected = ivec_get(payload_types, i) }
+                    let item: String = comptime_source_value(st, expected,
+                        comptime_elem_get(st, value.node, i), depth + 1)
+                    if str_eq(item, "") { return "" }
+                    if i > 0 { buf_push_str(out, ", ") }
+                    buf_push_str(out, item)
+                    i += 1
+                }
+                buf_push_str(out, ")")
+            }
+            return buf_as_str(out)
+        }
+        if kind == COMPTIME_NODE_ARRAY {
+            let element: i64 = type_component(st, ty, 0)
+            let out: i64 = buf_new()
+            buf_push_str(out, "[")
+            let mut i: i64 = 0
+            while i < comptime_node_len(st, value.node) {
+                let item: String = comptime_source_value(st, element,
+                    comptime_elem_get(st, value.node, i), depth + 1)
+                if str_eq(item, "") { return "" }
+                if i > 0 { buf_push_str(out, ", ") }
+                buf_push_str(out, item)
+                i += 1
+            }
+            buf_push_str(out, "]")
+            return buf_as_str(out)
+        }
+    }
+    // Payload-less variants carry only their tag, so they have no arena node.
+    if aggregate_kind(st, ty) == 3 {
+        let names: i64 = member_names(st, ty)
+        if value.bits >= 0 && value.bits < svec_len(names) {
+            return aggregate_name(st, ty) ++ "." ++ svec_get(names, value.bits)
+        }
+    }
+    let ty2: i64 = ty
+    if ty2 == 1 { return kir_quote(value.text) }
+    if ty2 == 2 {
+        if value.bits == 0 { return "false" }
+        return "true"
+    }
+    if ty2 == 16 { return source_char(value.bits) }
+    if is_integer_type(ty2) {
+        if is_unsigned_type(ty2) { return unsigned_text(value.bits as u64) }
+        return i64_text(value.bits)
+    }
+    return ""
+}
+
+// A folded constant is only importable when every type in its shape is also
+// exported; otherwise downstream seeding would reference a private type.
+fn bmeta_type_exported(st: CompilerState, ty: i64, depth: i64) -> bool {
+    if depth >= 16 || ty < 0 { return false }
+    let kind: i64 = aggregate_kind(st, ty)
+    if kind >= 1 && kind <= 3 {
+        let entry: i64 = aggregate_entry(st, ty)
+        if !bmeta_is_export(st, ivec_get(entry, 0), ivec_get(entry, 7)) { return false }
+        let args: i64 = aggregate_arguments(st, ty)
+        let mut i: i64 = 0
+        while i < ivec_len(args) {
+            if !bmeta_type_exported(st, ivec_get(args, i), depth + 1) { return false }
+            i += 1
+        }
+        return true
+    }
+    if kind == 4 || kind == 18 || kind == 20 || kind == 21 {
+        return bmeta_type_exported(st, type_component(st, ty, 0), depth + 1)
+    }
+    if kind == 5 {
+        return bmeta_type_exported(st, type_component(st, ty, 0), depth + 1) &&
+            bmeta_type_exported(st, type_component(st, ty, 1), depth + 1)
+    }
+    return true
+}
+
+fn bmeta_const_record(st: CompilerState, entry: i64) -> String {
+    let ty: i64 = ivec_get(entry, 3)
+    let kind: i64 = aggregate_kind(st, ty)
+    let mut composite: bool = ty == 5 || kind == 4 || kind == 5
+    if kind == 1 || kind == 2 || kind == 3 || kind == 20 { composite = true }
+    if !composite { return "" }
+    if !bmeta_type_exported(st, ty, 0) { return "" }
+    let value: ComptimeValue = comptime_load(ivec_get(entry, 5))
+    let source: String = comptime_source_value(st, ty, value, 0)
+    if str_eq(source, "") { return "" }
+    return "{\"name\":" ++ bmeta_quote(token_text(st, ivec_get(entry, 0))) ++
+        ",\"type\":" ++ bmeta_quote(bmeta_type(st, ty)) ++
+        ",\"value\":" ++ bmeta_quote(source) ++ "}"
+}
+
+fn bmeta_collect_consts(st: CompilerState, consts: i64) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.comptime_constants) {
+        let entry: i64 = ivec_get(st.comptime_constants, i)
+        if ivec_get(entry, 4) == 2 && bmeta_is_export(st, ivec_get(entry, 0), ivec_get(entry, 6)) {
+            let record: String = bmeta_const_record(st, entry)
+            if !str_eq(record, "") { bmeta_insert(consts, record) }
+        }
+        i += 1
+    }
+}
+
+fn bmeta_consts_extension(consts: i64) -> String {
+    if svec_len(consts) == 0 { return "" }
+    return ",\"consts\":[" ++ bmeta_join(consts, ",") ++ "]"
+}
+
 fn canonical_bmeta(st: CompilerState) -> String {
     let aliases: i64 = svec_new()
     let structs: i64 = svec_new()
@@ -760,6 +922,7 @@ fn canonical_bmeta(st: CompilerState) -> String {
     let functions: i64 = svec_new()
     let methods: i64 = svec_new()
     let keys: i64 = svec_new()
+    let consts: i64 = svec_new()
     let impls: i64 = svec_new()
     let private_fns: i64 = svec_new()
     let private_consts: i64 = svec_new()
@@ -781,6 +944,7 @@ fn canonical_bmeta(st: CompilerState) -> String {
     bmeta_collect_functions(st, functions, methods)
     bmeta_collect_impls(st, impls)
     bmeta_collect_keys(st, keys)
+    bmeta_collect_consts(st, consts)
     bmeta_collect_private_entries(st, private_fns, private_consts)
     let mut private_closure: String = ""
     if svec_len(private_fns) > 0 {
@@ -797,7 +961,8 @@ fn canonical_bmeta(st: CompilerState) -> String {
         "],\"methods\":[" ++ bmeta_join(methods, ",") ++
         "],\"fns\":[" ++ bmeta_join(functions, ",") ++
         "],\"impls\":[" ++ bmeta_join(impls, ",") ++
-        "],\"keys\":[" ++ bmeta_join(keys, ",") ++ "]" ++ private_closure ++ bmeta_target_extension(st) ++ "}"
+        "],\"keys\":[" ++ bmeta_join(keys, ",") ++ "]" ++
+        bmeta_consts_extension(consts) ++ private_closure ++ bmeta_target_extension(st) ++ "}"
     let fingerprint: String = bmeta_quote(bmeta_fingerprint(body))
     return "{\"version\":1,\"fingerprint\":" ++ fingerprint ++ ",\"semantic_fingerprint\":" ++ fingerprint ++ ",\"summary\":" ++ body ++ "}"
 }
@@ -1213,6 +1378,14 @@ fn bmeta_read_key(st: CompilerState, meta: CompilerState, out: i64, owner: Strin
     buf_push_str(out, "pub const " ++ name ++ ": Key[" ++ payload ++ "] = Key[" ++ payload ++ "] {}\n")
 }
 
+fn bmeta_read_const(meta: CompilerState, out: i64, node: i64) {
+    let name: String = bmeta_string(meta, bmeta_field(meta, node, "name"))
+    let ty: String = bmeta_source_type(bmeta_decoded(meta, bmeta_field(meta, node, "type")))
+    let value: String = bmeta_decoded(meta, bmeta_field(meta, node, "value"))
+    if !bmeta_identifier(name, false) || str_eq(ty, "") || str_eq(value, "") { return }
+    buf_push_str(out, "pub const " ++ name ++ ": " ++ ty ++ " = " ++ value ++ "\n")
+}
+
 fn imported_context_id(st: CompilerState, name: String) -> i64 {
     let mut i: i64 = 0
     while i < ivec_len(st.imported_keys) {
@@ -1342,6 +1515,7 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String, logical_na
     let _impls: i64 = svec_push(categories, "impls")
     let _trait_impls: i64 = svec_push(categories, "trait_impls")
     let _methods: i64 = svec_push(categories, "methods")
+    let _consts: i64 = svec_push(categories, "consts")
     let mut category: i64 = 0
     while category < svec_len(categories) {
         let records: i64 = bmeta_array(bmeta_field(meta, summary, svec_get(categories, category)))
@@ -1367,6 +1541,8 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String, logical_na
                 bmeta_read_key(st, meta, out, owner, node)
             } else if category == 8 {
                 bmeta_read_method(meta, out, node)
+            } else if category == 9 {
+                bmeta_read_const(meta, out, node)
             } else {
                 bmeta_read_impl(st, meta, node, owner, file)
             }
