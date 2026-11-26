@@ -179,15 +179,18 @@
         return slice ? llvm_type(slice->element) : i8_ty();
     }
 
-    llvm::Value* slice_element_address(const ir::IrSliceByte& expr) {
+    llvm::Value* slice_element_address(const ir::IrSliceByte& expr, bool read_only = false) {
         if (const auto* array = tp_.fixed_array(expr.base->type)) {
             auto* type = llvm_type(expr.base->type);
             auto* base = emit_lvalue_ptr(*expr.base);
             if (!base) {
                 auto* value = emit_expr(*expr.base);
                 if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
-                base = create_entry_alloca(type, "array.index");
-                builder_.CreateStore(value, base);
+                if (read_only) base = constant_array(value);
+                if (!base) {
+                    base = create_entry_alloca(type, "array.index");
+                    builder_.CreateStore(value, base);
+                }
             }
             auto* index = emit_expr(*expr.index);
             if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;

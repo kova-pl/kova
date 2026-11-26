@@ -154,7 +154,7 @@ void declare_select_abi(Type i64, Type void_type, Declare declare) {
 class LlvmLowerer {
 public:
     LlvmLowerer(const ir::IrModule& mod, llvm::LLVMContext& ctx, const llvm::TargetMachine& tm, bool release_opt)
-        : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx) {
+        : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx), release_opt_(release_opt) {
         if (release_opt) devirt_ = ir::analyze_context_devirt(mod_);
         llvm_mod_ = std::make_unique<llvm::Module>(
             mod.package_name.empty() ? "keel_module" : mod.package_name, ctx_);
@@ -187,6 +187,7 @@ public:
         if (has_main) {
             emit_c_main_wrapper(main_ret);
         }
+        promote_read_only_arrays();
 
         std::string verify_err;
         llvm::raw_string_ostream os(verify_err);
@@ -202,7 +203,16 @@ private:
     const sema::TypePool& tp_;
     llvm::LLVMContext& ctx_;
     llvm::IRBuilder<> builder_;
+    bool release_opt_;
     std::unique_ptr<llvm::Module> llvm_mod_;
+    std::unordered_map<llvm::Constant*, llvm::GlobalVariable*> constant_arrays_;
+
+    struct ArrayInitialization {
+        llvm::AllocaInst* slot;
+        llvm::Instruction* copy;
+        llvm::GlobalVariable* source;
+    };
+    std::vector<ArrayInitialization> read_only_arrays_;
 
     std::unordered_map<sema::SemTypeId, llvm::Type*> type_cache_;
     std::unordered_map<llvm::Type*, unsigned> explicit_alignment_;
@@ -971,6 +981,61 @@ private:
         return emit_lvalue_ptr(source);
     }
 
+    static bool defined_initializer(const llvm::Constant& value) {
+        if (llvm::isa<llvm::UndefValue>(value)) return false;
+        if (!llvm::isa<llvm::ConstantAggregate, llvm::ConstantExpr>(value)) return true;
+        return llvm::all_of(value.operands(), [](const llvm::Use& operand) {
+            return defined_initializer(*llvm::cast<llvm::Constant>(operand.get()));
+        });
+    }
+
+    llvm::GlobalVariable* constant_array(llvm::Value* value) {
+        auto* constant = llvm::dyn_cast_or_null<llvm::Constant>(value);
+        if (!release_opt_ || !constant || !constant->getType()->isArrayTy() ||
+            !defined_initializer(*constant)) return nullptr;
+        auto [entry, inserted] = constant_arrays_.try_emplace(constant, nullptr);
+        if (inserted) {
+            auto* global = new llvm::GlobalVariable(*llvm_mod_, constant->getType(), true,
+                llvm::GlobalValue::PrivateLinkage, constant, ".keel.array");
+            global->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+            global->setAlignment(llvm_mod_->getDataLayout().getABITypeAlign(constant->getType()));
+            entry->second = global;
+        }
+        return entry->second;
+    }
+
+    void promote_read_only_arrays() {
+        llvm::Function* function = nullptr;
+        llvm::DominatorTree dominance;
+        for (const auto& [slot, copy, source] : read_only_arrays_) {
+            if (function != slot->getFunction()) {
+                function = slot->getFunction();
+                dominance.recalculate(*function);
+            }
+            // The binding's LLVM uses also cover implicit address-taking (e.g. a
+            // mutable receiver). Only loads and address arithmetic are transparent.
+            llvm::SmallVector<llvm::Value*, 8> addresses{slot};
+            bool safe = true;
+            while (safe && !addresses.empty()) {
+                auto* address = addresses.pop_back_val();
+                for (auto* user : address->users()) {
+                    if (user == copy) continue;
+                    if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+                        addresses.push_back(gep);
+                    } else if (auto* load = llvm::dyn_cast<llvm::LoadInst>(user);
+                               !load || !load->isSimple() || !dominance.dominates(copy, load)) {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+            if (!safe) continue;
+            copy->eraseFromParent();
+            slot->replaceAllUsesWith(source);
+            slot->eraseFromParent();
+        }
+    }
+
     void emit_trap_branch(llvm::Value* trap_cond, const char* msg) {
         auto* trap_bb = llvm::BasicBlock::Create(ctx_, "trap", cur_llvm_fn_);
         auto* ok_bb = llvm::BasicBlock::Create(ctx_, "trap.ok", cur_llvm_fn_);
@@ -999,7 +1064,21 @@ private:
                     llvm::Type* ty = llvm_type(s.type);
                     if (!ty->isVoidTy() && s.name != "_") {
                         auto* slot = create_entry_alloca(ty, s.name);
-                        if (val) builder_.CreateStore(coerce_value(val, s.init->type, s.type), slot);
+                        if (val) {
+                            val = coerce_value(val, s.init->type, s.type);
+                            if (auto* source = constant_array(val)) {
+                                const auto& layout = llvm_mod_->getDataLayout();
+                                const auto align = layout.getABITypeAlign(ty);
+                                auto* copy = builder_.CreateMemCpy(slot, align, source, align,
+                                                                   layout.getTypeAllocSize(ty));
+                                // KIR does not carry declaration mutability. The
+                                // emitted use graph proves whether storage is read-only.
+                                if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(slot))
+                                    read_only_arrays_.push_back({alloca, copy, source});
+                            } else {
+                                builder_.CreateStore(val, slot);
+                            }
+                        }
                         scopes_.back()[s.name] = {slot, s.type};
                     }
                 } else if constexpr (std::is_same_v<T, ir::IrLetPattern>) {
@@ -1887,7 +1966,7 @@ private:
                     if (const auto* array = tp_.fixed_array(e.base->type)) return builder_.getInt64(array->length);
                     return slice_value(value, e.base->type).length;
                 } else if constexpr (std::is_same_v<T, ir::IrSliceByte>) {
-                    auto* address = slice_element_address(e);
+                    auto* address = slice_element_address(e, /*read_only=*/true);
                     return address ? builder_.CreateAlignedLoad(llvm_type(expr.type), address, llvm::Align(1)) : nullptr;
                 } else if constexpr (std::is_same_v<T, ir::IrSliceSub>) {
                     const auto slice = slice_value(emit_expr(*e.base), e.base->type);

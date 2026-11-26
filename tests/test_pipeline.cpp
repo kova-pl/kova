@@ -1649,6 +1649,92 @@ fn sum_bytes(text: String) -> i64 {
     }
 }
 
+std::string_view llvm_function_body(std::string_view llvm_ir, std::string_view name) {
+    const auto symbol = "@" + std::string(name) + "(";
+    for (auto pos = llvm_ir.find(symbol); pos != std::string_view::npos;
+         pos = llvm_ir.find(symbol, pos + symbol.size())) {
+        const auto previous = llvm_ir.rfind('\n', pos);
+        const auto start = previous == std::string_view::npos ? 0 : previous + 1;
+        if (llvm_ir.substr(start).starts_with("define "))
+            return llvm_ir.substr(start, llvm_ir.find("\n}", pos) - start);
+    }
+    return {};
+}
+
+std::string emit_and_link_optimization_fixture(const keel::ir::IrModule& module, const TestSources& outputs,
+                                               int level, std::string& llvm_ir) {
+    keel::codegen::LlvmBackend backend;
+    const keel::codegen::CodegenOptions options{.opt_level = level};
+    const auto stem = "opt" + std::to_string(level);
+    std::string error;
+    if (!backend.emit_llvm_ir(module, llvm_ir, error, options)) {
+        check(false, error.c_str());
+        return {};
+    }
+    const auto object = outputs.put(stem + ".o", "");
+    const auto exe = outputs.put(stem + ".exe", "");
+    if (!backend.compile_object(module, object, error, options) ||
+        !keel::codegen::LlvmBackend::link_executable(object, exe, error)) {
+        check(false, error.c_str());
+        return {};
+    }
+    return exe;
+}
+
+void test_llvm_constant_arrays() {
+    const keel::SourceFile source("constant_arrays.keel", R"(
+@inline(never) fn read_at(i: i64) -> i64 {
+    let table: [4]i64 = [13, 22, 17, 91]
+    return table[i]
+}
+@inline(never) fn write_at(i: i64, value: i64) -> i64 {
+    let mut table: [4]i64 = [13, 22, 17, 91]
+    table[i] = value
+    return table[0] * 100 + table[1]
+}
+fn main() -> i64 {
+    assert_eq(read_at(1), 22)
+    assert_eq(write_at(1, 11), 1311)
+    assert_eq(write_at(0, 77), 7722)
+    assert_eq(read_at(1), 22)
+    return 0
+}
+)");
+    keel::DiagEngine diag;
+    keel::AstContext ast;
+    const auto tokens = keel::Lexer(source, diag).tokenize();
+    const auto file = keel::Parser(source, tokens, ast, diag).parse_file();
+    const auto sema = keel::sema::Checker(ast, diag).check(file);
+    if (diag.has_errors()) diag.emit_human(source, std::cerr);
+    check(!diag.has_errors(), "constant array fixture type checks");
+    if (diag.has_errors()) return;
+    const auto module = keel::ir::Lowerer(ast, sema).lower(file);
+    const TestSources outputs("constant_arrays");
+    for (int level : {0, 3}) {
+        std::string llvm_ir;
+        const auto exe = emit_and_link_optimization_fixture(module, outputs, level, llvm_ir);
+        if (exe.empty()) continue;
+        const auto read = llvm_function_body(llvm_ir, "keel_fn_read_at");
+        check(!read.empty(), "array lookup function is present");
+        if (level == 3) {
+            check(llvm_ir.find("private unnamed_addr constant [4 x i64] [i64 13, i64 22, i64 17, i64 91]") !=
+                      std::string::npos &&
+                  read.find("getelementptr") != std::string_view::npos &&
+                  read.find("@.keel.array") != std::string_view::npos &&
+                  read.find("alloca") == std::string_view::npos &&
+                  read.find("memcpy") == std::string_view::npos &&
+                  read.find("load [4 x i64]") == std::string_view::npos,
+                  "O3 indexes pooled immutable array storage directly");
+        } else {
+            check(read.find("alloca [4 x i64]") != std::string_view::npos,
+                  "O0 retains the local array storage");
+        }
+        int status = -1;
+        (void)run_and_capture("\"" + exe + "\"", status);
+        check(status == 0, "mutable array initializers produce independent local copies");
+    }
+}
+
 void test_target_abi_descriptor() {
     using namespace keel::codegen;
     const TargetDescriptor mac{"arm64-apple-macosx14.0", "macos", "aarch64", "darwin-aapcs64", 64};
@@ -3686,6 +3772,7 @@ int main() {
     test_context_slot_monomorphic_devirt_release_aot();
     test_context_slot_types_and_override_folding();
     test_llvm_optimization_levels();
+    test_llvm_constant_arrays();
     test_target_abi_descriptor();
     test_kir_backend_c_abi();
     test_kir_v2_structs_and_scalars();
