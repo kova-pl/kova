@@ -709,6 +709,42 @@ void test_reactor_deadlines_and_cancel() {
     require(timer.result == KEEL_IO_CLOSED, "shutdown did not release timer");
 }
 
+void test_reactor_watch_rehash_stress() {
+    constexpr size_t watch_count = 160;
+    struct Watch {
+        IoPair pair;
+        ReadWait wait{nullptr, -1};
+    };
+    auto* reactor = keel_reactor_create();
+    require(reactor, "create rehash stress reactor");
+    auto* sched = keel_ws_sched_create(4, 0);
+    require(sched, "create rehash stress scheduler");
+    std::array<Watch, watch_count> watches{};
+    for (auto& watch : watches) {
+        watch.pair = make_io_pair();
+        watch.wait.reactor = reactor;
+        watch.wait.fd = watch.pair.reader;
+        require(keel_ws_sched_spawn(sched, wait_for_read, &watch.wait) == KEEL_SPAWN_OK,
+                "spawn rehash stress reader");
+    }
+    for (auto& watch : watches) {
+        require(watch.wait.parking.try_acquire_for(2s),
+                "rehash stress reader did not park");
+    }
+    for (auto& watch : watches) write_payload(watch.pair.writer, reactor_payload);
+    require(keel_ws_sched_wait_idle(sched, keel_monotonic_now_ns() + 5 * second_ns),
+            "rehash stress scheduler did not drain");
+    for (auto& watch : watches) {
+        require(watch.wait.done.try_acquire() && watch.wait.result == KEEL_IO_OK,
+                "rehashed watch was stranded or completed incorrectly");
+        require(keel_reactor_close_fd(reactor, watch.pair.reader) == KEEL_IO_OK &&
+                    keel_reactor_close_fd(reactor, watch.pair.writer) == KEEL_IO_OK,
+                "close rehash stress pipe");
+    }
+    keel_ws_sched_destroy(sched);
+    keel_reactor_destroy(reactor);
+}
+
 #if defined(_WIN32)
 void test_reactor_socket_close_during_poll(keel_reactor_t* reactor) {
     require(reactor, "create Windows socket reactor");
@@ -1410,6 +1446,7 @@ int main() {
     test_buffered_http_responses();
     test_sharded_http_keep_alive();
     test_reactor_deadlines_and_cancel();
+    test_reactor_watch_rehash_stress();
     auto* standalone = keel_reactor_create();
     for (auto* reactor : {standalone, keel_default_reactor()}) {
 #if defined(_WIN32)

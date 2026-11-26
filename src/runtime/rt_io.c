@@ -1335,25 +1335,28 @@ static void reactor_index_link(reactor_shard_t* shard, reactor_watch_t* watch) {
 
 static bool reactor_watch_rehash(reactor_shard_t* shard, size_t buckets) {
     reactor_watch_t** index = calloc(buckets, sizeof(*index));
-    if (!index) return false;
-    for (size_t i = 0; i < shard->watch_buckets; ++i) {
-        for (reactor_watch_t* watch = shard->watch_index[i]; watch; watch = watch->fd_next) {
-            size_t bucket = reactor_watch_bucket((uintptr_t)watch->fd, buckets);
-            watch->fd_next = index[bucket];
-            index[bucket] = watch;
-        }
-    }
     reactor_watch_t** generations = calloc(buckets, sizeof(*generations));
-    if (!generations) {
+    if (!index || !generations) {
         free(index);
+        free(generations);
         return false;
     }
     for (size_t i = 0; i < shard->watch_buckets; ++i) {
-        for (reactor_watch_t* watch = shard->generation_index[i]; watch;
-             watch = watch->generation_next) {
+        for (reactor_watch_t* watch = shard->watch_index[i]; watch;) {
+            reactor_watch_t* next = watch->fd_next;
+            size_t bucket = reactor_watch_bucket((uintptr_t)watch->fd, buckets);
+            watch->fd_next = index[bucket];
+            index[bucket] = watch;
+            watch = next;
+        }
+    }
+    for (size_t i = 0; i < shard->watch_buckets; ++i) {
+        for (reactor_watch_t* watch = shard->generation_index[i]; watch;) {
+            reactor_watch_t* next = watch->generation_next;
             size_t bucket = reactor_watch_bucket(watch->generation, buckets);
             watch->generation_next = generations[bucket];
             generations[bucket] = watch;
+            watch = next;
         }
     }
     free(shard->watch_index);
