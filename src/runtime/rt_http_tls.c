@@ -31,6 +31,12 @@
 #define HTTP_CLOSE_NS 100000000
 #define HTTP_TLS_RECORD_SIZE 16384
 
+#if defined(__linux__) && defined(MSG_NOSIGNAL)
+#define KEEL_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define KEEL_SEND_FLAGS 0
+#endif
+
 typedef struct http_shutdown http_shutdown_t;
 
 typedef struct http_peer {
@@ -919,19 +925,50 @@ static bool head_field_text(const char* text) {
     return true;
 }
 
+static bool head_name_char(unsigned char c) {
+    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+        return true;
+    }
+    switch (c) {
+    case '!': case '#': case '$': case '%': case '&': case '\'': case '*': case '+':
+    case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Extra headers are non-empty `name: value\r\n` lines. Every CR must belong
+ * to a CRLF pair, empty lines are rejected (they terminate the head and
+ * enable response splitting), and every line must start with a non-empty
+ * RFC 7230 token immediately followed by ':'. */
 static bool head_extra_text(const char* extra) {
     if (!extra || !*extra) return true;
     size_t size = strlen(extra);
     if (size < 2 || size > HTTP_HEAD_LIMIT || extra[size - 2] != '\r' || extra[size - 1] != '\n') {
         return false;
     }
-    for (size_t i = 0; i < size; ++i) {
+    size_t line_start = 0;
+    for (size_t i = 0; i < size;) {
+        if (extra[i] == '\r') {
+            size_t length = i - line_start;
+            if (length == 0 || i + 1 >= size || extra[i + 1] != '\n') return false;
+            size_t name = 0;
+            while (name < length && head_name_char((unsigned char)extra[line_start + name])) ++name;
+            if (name == 0 || name >= length || extra[line_start + name] != ':') return false;
+            for (size_t j = name + 1; j < length; ++j) {
+                unsigned char c = (unsigned char)extra[line_start + j];
+                if ((c < 32 && c != '\t') || c == 127) return false;
+            }
+            i += 2;
+            line_start = i;
+            continue;
+        }
         unsigned char c = (unsigned char)extra[i];
-        if (c == '\n' && (i == 0 || extra[i - 1] != '\r')) return false;
-        if (c < 32 && c != '\r' && c != '\n' && c != '\t') return false;
-        if (c == 127) return false;
+        if (c == '\n' || (c < 32 && c != '\t') || c == 127) return false;
+        ++i;
     }
-    return true;
+    return line_start == size;
 }
 
 static char* wire_head_reserve(http_wire_t* wire, size_t needed) {
@@ -1013,9 +1050,12 @@ static int64_t wire_send_parts(http_wire_t* wire, const char* head, size_t head_
     size_t total = head_size + body_size;
     iov[0] = (struct iovec){(void*)head, head_size};
     if (body_size) iov[count++] = (struct iovec){(void*)body, body_size};
+    struct msghdr msg = {0};
+    msg.msg_iov = iov;
     size_t sent = 0;
     while (sent < total) {
-        ssize_t n = writev((int)wire->fd, iov, (int)count);
+        msg.msg_iovlen = count;
+        ssize_t n = sendmsg((int)wire->fd, &msg, KEEL_SEND_FLAGS);
         if (n > 0) {
             size_t left = (size_t)n;
             sent += left;
@@ -1058,13 +1098,13 @@ int64_t keel_http_wire_send_response(int64_t handle, int64_t status, const char*
     http_wire_t* wire = wire_handle(handle);
     if (!wire || wire->fd < 0) return KEEL_HTTP_IO_FAILED;
     if (status < 100 || status > 599) return KEEL_HTTP_MALFORMED;
-    if (!head_field_text(reason) || !head_field_text(content_type) || !head_field_text(allow) ||
-        !head_extra_text(extra_headers)) return KEEL_HTTP_MALFORMED;
-    if (!content_type) content_type = "";
     if (!body) body = "";
     if (!reason) reason = "";
+    if (!content_type) content_type = "";
     if (!allow) allow = "";
     if (!extra_headers) extra_headers = "";
+    if (!head_field_text(reason) || !head_field_text(content_type) || !head_field_text(allow) ||
+        !head_extra_text(extra_headers)) return KEEL_HTTP_MALFORMED;
     size_t body_size = strlen(body);
     if (body_size > HTTP_BODY_LIMIT) return KEEL_HTTP_TOO_LARGE;
     bool no_content = status < 200 || status == 204 || status == 205 || status == 304;

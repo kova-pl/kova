@@ -175,6 +175,9 @@ void test_response_writer_bytes() {
     check("HTTP/1.1 405 Method Not Allowed\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n"
           "X-Trace: abc\r\nAllow: GET, POST\r\nConnection: keep-alive\r\n\r\n"sv,
           1, 405, "Method Not Allowed", "text/plain", "", 1, 0, "X-Trace: abc\r\n", "GET, POST");
+    // NULL optional fields default to empty strings instead of being rejected.
+    check("HTTP/1.1 200 \r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"sv,
+          1, 200, nullptr, nullptr, nullptr, 1, 0, nullptr, nullptr);
 }
 
 void test_response_writer_rejects() {
@@ -193,6 +196,20 @@ void test_response_writer_rejects() {
             "reject bare LF in extra headers");
     require(send(200, "OK", "text/plain", "", "X-Trace: 1", "") == KEEL_HTTP_MALFORMED,
             "reject unterminated extra headers");
+    require(send(200, "OK", "text/plain", "", "X-Trace: 1\rX-Evil: 2\r\n", "") == KEEL_HTTP_MALFORMED,
+            "reject a bare CR inside extra headers");
+    require(send(200, "OK", "text/plain", "", "X-Trace: 1\r\n\r\n", "") == KEEL_HTTP_MALFORMED,
+            "reject an empty extra-header line");
+    require(send(200, "OK", "text/plain", "", "\r\nX-Trace: 1\r\n", "") == KEEL_HTTP_MALFORMED,
+            "reject a leading empty extra-header line");
+    require(send(200, "OK", "text/plain", "", "MissingColon\r\n", "") == KEEL_HTTP_MALFORMED,
+            "reject an extra-header line without a colon");
+    require(send(200, "OK", "text/plain", "", ": value\r\n", "") == KEEL_HTTP_MALFORMED,
+            "reject an empty extra-header name");
+    require(send(200, "OK", "text/plain", "", "Bad Name: value\r\n", "") == KEEL_HTTP_MALFORMED,
+            "reject whitespace in an extra-header name");
+    require(send(200, "OK", "text/plain", "", "X-Trace: 1\r\nX-Other: 2\r\n", "") > 0,
+            "accept well-formed extra headers");
     require(send(99, "OK", "", "", "", "") == KEEL_HTTP_MALFORMED, "reject low status");
     require(send(600, "OK", "", "", "", "") == KEEL_HTTP_MALFORMED, "reject high status");
     require(send(204, "No Content", "", "body", "", "") == KEEL_HTTP_MALFORMED,

@@ -242,6 +242,134 @@ static void test_mpmc_close_wakes_parked() {
     keel_mpmc_chan_destroy(channel);
 }
 
+static void test_mpmc_capacity_stress(size_t capacity) {
+    constexpr int producers = 3;
+    constexpr int consumers = 3;
+    constexpr int per_producer = 12'000;
+    constexpr int items = producers * per_producer;
+    struct Stress {
+        keel_mpmc_chan_t* channel = nullptr;
+        std::array<std::atomic<unsigned>, items> seen{};
+        std::atomic<int> producers_left{producers};
+        std::atomic<int> received{0};
+        std::atomic<int64_t> checksum{0};
+    } stress;
+    stress.channel = keel_mpmc_chan_create(capacity);
+    check(stress.channel, "create bounded-capacity stress channel");
+    const int64_t deadline = after(20 * second);
+    std::vector<std::thread> workers;
+    for (int p = 0; p < producers; ++p) {
+        workers.emplace_back([&stress, p, deadline] {
+            for (int i = 0; i < per_producer; ++i) {
+                const int64_t value = int64_t{p} * per_producer + i;
+                check(keel_mpmc_chan_send_wait(stress.channel, value, nullptr, deadline) == KEEL_WAIT_OK,
+                      "bounded-capacity send");
+            }
+            if (--stress.producers_left == 0) keel_mpmc_chan_close(stress.channel);
+        });
+    }
+    for (int c = 0; c < consumers; ++c) {
+        workers.emplace_back([&stress, deadline] {
+            int64_t value;
+            for (;;) {
+                const auto status = keel_mpmc_chan_recv_wait(stress.channel, &value, nullptr, deadline);
+                if (status == KEEL_SYNC_WAIT_CLOSED) return;
+                check(status == KEEL_WAIT_OK && value >= 0 && value < items,
+                      "bounded-capacity receive");
+                check(stress.seen[value].fetch_add(1) == 0, "bounded-capacity receives every value once");
+                ++stress.received;
+                stress.checksum += value;
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    check(stress.received == items && stress.checksum == int64_t{items} * (items - 1) / 2,
+          "bounded-capacity transfers every item exactly once");
+    for (const auto& count : stress.seen) check(count.load() == 1, "bounded-capacity has no duplicates");
+    keel_mpmc_chan_destroy(stress.channel);
+}
+
+static void test_mpmc_close_drains_accepted(size_t capacity) {
+    constexpr int producers = 4;
+    constexpr int consumers = 4;
+    constexpr int per_producer = 50'000;
+    constexpr int items = producers * per_producer;
+    struct Stress {
+        keel_mpmc_chan_t* channel = nullptr;
+        std::array<std::atomic<unsigned>, items> seen{};
+        /* 0 pending, 1 accepted, 2 closed, 3 unexpected status. */
+        std::array<std::atomic<int>, items> status{};
+        std::atomic<int> accepted{0};
+        std::atomic<int> producers_left{producers};
+        std::atomic<int> received{0};
+        std::atomic<bool> start{false};
+    } stress;
+    stress.channel = keel_mpmc_chan_create(capacity);
+    check(stress.channel, "create close-race channel");
+    const int64_t deadline = after(20 * second);
+    std::vector<std::thread> workers;
+    for (int p = 0; p < producers; ++p) {
+        workers.emplace_back([&stress, p, deadline] {
+            while (!stress.start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (int i = 0; i < per_producer; ++i) {
+                const int index = p * per_producer + i;
+                const auto status = keel_mpmc_chan_send_wait(stress.channel, index, nullptr, deadline);
+                if (status == KEEL_WAIT_OK) {
+                    stress.status[index].store(1, std::memory_order_relaxed);
+                    stress.accepted.fetch_add(1, std::memory_order_relaxed);
+                } else if (status == KEEL_SYNC_WAIT_CLOSED) {
+                    stress.status[index].store(2, std::memory_order_relaxed);
+                } else {
+                    stress.status[index].store(3, std::memory_order_relaxed);
+                }
+            }
+            stress.producers_left.fetch_sub(1, std::memory_order_acq_rel);
+        });
+    }
+    std::thread closer([&stress] {
+        while (!stress.start.load(std::memory_order_acquire)) std::this_thread::yield();
+        while (stress.accepted.load(std::memory_order_relaxed) < 256 &&
+               stress.producers_left.load(std::memory_order_acquire) != 0) {
+            std::this_thread::yield();
+        }
+        keel_mpmc_chan_close(stress.channel);
+    });
+    for (int c = 0; c < consumers; ++c) {
+        workers.emplace_back([&stress, deadline] {
+            int64_t value;
+            for (;;) {
+                const auto status = keel_mpmc_chan_recv_wait(stress.channel, &value, nullptr, deadline);
+                if (status == KEEL_SYNC_WAIT_CLOSED) return;
+                check(status == KEEL_WAIT_OK && value >= 0 && value < items,
+                      "close-race receive accepts only committed values");
+                check(stress.seen[value].fetch_add(1) == 0, "close-race delivery is unique");
+                stress.received.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    stress.start.store(true, std::memory_order_release);
+    closer.join();
+    for (auto& worker : workers) worker.join();
+    check(stress.producers_left.load() == 0, "close-race producers finished");
+    check(stress.accepted.load() > 0, "close-race admitted at least one send");
+    check(stress.received.load() == stress.accepted.load(),
+          "close-race drains every accepted send");
+    int accepted = 0;
+    for (int i = 0; i < items; ++i) {
+        const int status = stress.status[i].load(std::memory_order_relaxed);
+        if (status == 1) {
+            ++accepted;
+            check(stress.seen[i].load() == 1, "close-race delivers each accepted value exactly once");
+        } else if (status == 2) {
+            check(stress.seen[i].load() == 0, "close-race never delivers a rejected value");
+        } else {
+            check(false, "close-race send neither succeeded nor observed closure");
+        }
+    }
+    check(accepted == stress.accepted.load(), "close-race accepted status count matches");
+    keel_mpmc_chan_destroy(stress.channel);
+}
+
 struct SelectWake {
     keel_mpmc_chan_t* first;
     keel_mpmc_chan_t* second;
@@ -1591,6 +1719,10 @@ int main() {
     test_mpmc_vyukov_stress();
     test_mpmc_exact_capacity();
     test_mpmc_close_wakes_parked();
+    test_mpmc_capacity_stress(1);
+    test_mpmc_capacity_stress(3);
+    test_mpmc_close_drains_accepted(1);
+    test_mpmc_close_drains_accepted(3);
     test_mpmc_select_lock_free_wakeup();
     test_select_arms();
     test_select_fast_path();
