@@ -2,6 +2,7 @@
 
 #include "keel/driver/driver.hpp"
 #include "keel/codegen/kir_backend.h"
+#include "keel/driver/ai_context.hpp"
 #include "check_tool.hpp"
 #include "c_interop.hpp"
 #include "doc_tool.hpp"
@@ -290,6 +291,7 @@ void print_usage(std::ostream& out) {
         << "  keelc tidy    [project_dir] [--check] [--format=json]\n"
         << "  keelc cache   [info|gc|verify|clean] [--global-cache-dir <dir>] [--format=json]\n"
         << "  keelc inspect <file.keel>\n"
+        << "  keelc inspect ai-context <file.keel> [--symbol <name>] [--format=json]\n"
         << "  keelc run   [dir_or_file] [--emit-llvm] [--dump-ir] [optimization]\n"
         << "  keelc test  [dir_or_file] [--doc]\n"
         << "  keelc fmt   <file.keel> [--check] [--stdin] [--diff]\n"
@@ -600,6 +602,10 @@ int run_cli(int argc, char** argv) {
     if (sub == "cache") return build::run_cache_cli(argc, argv);
     if (sub == "fmt") return run_fmt_cli(argc, argv);
     if (sub == "doc") return run_doc_cli(argc, argv);
+    if (sub == "inspect" && argc >= 3 &&
+        std::string_view(argv[2] ? argv[2] : "") == "ai-context") {
+        return run_inspect_ai_context_cli(argc, argv);
+    }
     if (sub == "lint") {
         const auto executable = dispatch_executable_path(argc, argv);
         std::error_code error;
