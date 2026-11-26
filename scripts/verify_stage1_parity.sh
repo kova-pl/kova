@@ -511,7 +511,14 @@ verify_stdlib_batteries() {
     verify_stage1 check "$root_dir/std/bytes/bytes.keel" 0
     verify_stage1 check "$root_dir/std/collections/collections.keel" 0
     verify_stage1 check "$root_dir/std/http/http.keel" 0
+    verify_stage1 check "$root_dir/std/process/process.keel" 0
+    verify_stage1 check "$root_dir/std/rand/rand.keel" 0
+    verify_stage1 check "$root_dir/std/regex/regex.keel" 0
+    verify_stage1 check "$root_dir/std/signal/signal.keel" 0
+    verify_stage1 check "$root_dir/std/testing/testing.keel" 0
     verify_stage1 check "$root_dir/std/tls/tls.keel" 0
+    verify_stage1 check "$root_dir/std/url/url.keel" 0
+    verify_stage1 check "$root_dir/std/uuid/uuid.keel" 0
     local demo fixture
     for demo in std_ergonomics_demo std_core_backend_demo std_services_demo \
         std_data_demo std_net_demo; do
@@ -529,6 +536,11 @@ verify_stdlib_batteries() {
     verify_stage1 run "$root_dir/tests/fixtures/std_unique_resources_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_v02_integration_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/wg_lang_alloc_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_foundations_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_regex_url_os_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_t0_ergo_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_sync_col_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_http_sse_test_demo.keel" 0
     verify_stage1 run "$root_dir/std/std_test.keel" 0
 }
 
