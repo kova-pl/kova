@@ -81,6 +81,17 @@ fn comptime_node_tag(st: CompilerState, id: i64) -> i64 {
     return ivec_get(node, 2)
 }
 
+// A tagged value keeps the wrapper type but points at the payload node, so any
+// unwrapped view must take its type from the node itself.
+fn comptime_node_value(st: CompilerState, value: ComptimeValue) -> ComptimeValue {
+    let mut ty: i64 = value.ty
+    if value.node >= 0 {
+        let node_ty: i64 = comptime_node_ty(st, value.node)
+        if node_ty >= 0 { ty = node_ty }
+    }
+    return comptime_plain(ty, value.bits, value.text, value.node)
+}
+
 fn comptime_node_len(st: CompilerState, id: i64) -> i64 {
     let node: i64 = comptime_node_handle(st, id)
     if node < 0 { return 0 }
@@ -699,7 +710,7 @@ fn comptime_coerce_tagged(vm: ComptimeVM, pos: i64, ty: i64, value: ComptimeValu
         return comptime_tagged(ty, payload_ty, 0, "", -1, 3)
     }
     let payload: ComptimeValue = comptime_coerce(vm, pos, payload_ty,
-        comptime_plain(value.ty, value.bits, value.text, value.node))
+        comptime_node_value(st, value))
     if read_state_cell(vm.failed) != 0 { return comptime_void() }
     return ComptimeValue { ty: ty, bits: payload.bits, text: payload.text, result: value.result,
         node: payload.node, payload: payload_ty }
@@ -718,7 +729,7 @@ fn comptime_coerce(vm: ComptimeVM, pos: i64, ty: i64, value: ComptimeValue) -> C
             comptime_fail(vm, pos, "E0814", "comptime returned Err: " ++ detail)
             return comptime_void()
         }
-        let payload: ComptimeValue = comptime_plain(value.ty, value.bits, value.text, value.node)
+        let payload: ComptimeValue = comptime_node_value(st, value)
         return comptime_coerce(vm, pos, ty, payload)
     }
     if aggregate_kind(st, ty) == 3 && value.ty < 0 && str_starts_with(value.text, ".") {
@@ -1397,7 +1408,7 @@ fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: 
     if consume_kw(st, "try") {
         let value: ComptimeValue = comptime_primary(vm, frame, enabled, depth + 1)
         if enabled && value.result == 2 { write_state_cell(frame.transfer, 1) }
-        if value.result == 1 { return comptime_plain(value.ty, value.bits, value.text, value.node) }
+        if value.result == 1 { return comptime_node_value(st, value) }
         return value
     }
     if kind == 1 {
@@ -1654,32 +1665,39 @@ fn comptime_block(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: i6
 fn comptime_kir_value(st: CompilerState, pos: i64, expected: i64, value: ComptimeValue, depth: i64) -> String {
     if depth >= 64 { return "(void)" }
     if value.result != 0 {
-        if expected >= 0 && comptime_tagged_type(st, expected) {
+        // Without an expected type the wrapper still has to survive, so the
+        // value keeps the `Option`/`Result` type recorded on it.
+        let mut wrapper: i64 = expected
+        if wrapper < 0 && comptime_tagged_type(st, value.ty) { wrapper = value.ty }
+        if wrapper >= 0 && comptime_tagged_type(st, wrapper) {
+            let kind: i64 = aggregate_kind(st, wrapper)
             let mut tag: String = "ok"
+            if kind == 4 { tag = "some" }
             if value.result == 2 { tag = "err" }
             if value.result == 3 { tag = "none" }
-            let kind: i64 = aggregate_kind(st, expected)
+            if value.result == 3 { return "(wrap none " ++ ty_to_kir(st, wrapper) ++ ")" }
             let mut payload_ty: i64 = value.payload
             if payload_ty < 0 {
                 if kind == 5 && value.result == 2 {
-                    payload_ty = type_component(st, expected, 1)
+                    payload_ty = type_component(st, wrapper, 1)
                 } else {
-                    payload_ty = type_component(st, expected, 0)
+                    payload_ty = type_component(st, wrapper, 0)
                 }
             }
             let mut payload: String = "(void)"
             if value.result != 3 {
                 payload = comptime_kir_value(st, pos, payload_ty,
-                    comptime_plain(value.ty, value.bits, value.text, value.node), depth + 1)
+                    comptime_node_value(st, value), depth + 1)
             }
-            return "(wrap " ++ tag ++ " " ++ ty_to_kir(st, expected) ++ " " ++ payload ++ ")"
+            return "(wrap " ++ tag ++ " " ++ ty_to_kir(st, wrapper) ++ " " ++ payload ++ ")"
         }
-        let payload: ComptimeValue = comptime_plain(value.ty, value.bits, value.text, value.node)
+        let payload: ComptimeValue = comptime_node_value(st, value)
         return comptime_kir_value(st, pos, expected, payload, depth + 1)
     }
     if value.node >= 0 {
         let kind: i64 = comptime_node_kind(st, value.node)
-        let ty: i64 = value.ty
+        let mut ty: i64 = comptime_node_ty(st, value.node)
+        if ty < 0 { ty = value.ty }
         if kind == COMPTIME_NODE_STRUCT {
             let names: i64 = member_names(st, ty)
             let types: i64 = member_types(st, ty)
