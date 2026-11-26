@@ -141,10 +141,30 @@ pub fn json_parse_value(input: String) -> Result[JsonVal, JsonErr] {
 }
 
 // These address arguments use the same 64-bit C ABI as std.text.
-extern "c" fn rindex(s: String, byte: i32) -> i64
+extern "c" fn strpbrk(s: String, accept: String) -> i64
 extern "c" fn strncpy(dst: i64, src: String, size: usize) -> *mut void
+@cfg(target_os: "windows")
+extern "c" fn _gcvt(value: f64, digits: i32, output: i64) -> String
+@cfg(target_os: "windows")
+fn json_format_f64(value: f64, address: i64) -> String {
+    return unsafe { _gcvt(value, 17, address) }
+}
+
+@cfg(target_os: "macos")
 extern "c" fn gcvt(value: f64, digits: i32, output: i64) -> String
+@cfg(target_os: "macos")
+fn json_format_f64(value: f64, address: i64) -> String {
+    return unsafe { gcvt(value, 17, address) }
+}
+
+@cfg(target_os: "linux")
+extern "c" fn gcvt(value: f64, digits: i32, output: i64) -> String
+@cfg(target_os: "linux")
+fn json_format_f64(value: f64, address: i64) -> String {
+    return unsafe { gcvt(value, 17, address) }
+}
 extern "c" fn localeconv() -> *JsonNumericLocale
+extern "c" fn strtod(text: String, end: usize) -> f64
 
 @repr(.c)
 struct JsonNumericLocale {
@@ -161,8 +181,10 @@ struct JsonInput {
 impl JsonInput {
     fn open(text: String) -> JsonInput {
         let size = unsafe { keel_str_byte_len(text) }
-        let end = unsafe { rindex(text, 0) }
-        return JsonInput { address: end - size, size: size }
+        // With its own bytes as the search set, a nonempty string matches
+        // at its first byte. Empty input never needs a byte load.
+        let address = if size == 0 { 0 } else { unsafe { strpbrk(text, text) } }
+        return JsonInput { address: address, size: size }
     }
 
     fn byte(self, index: i64) -> i64 {
@@ -236,12 +258,7 @@ fn json_push_f64(buffer: i64, value: f64) -> void {
         keel_buf_push_str(scratch, "                                ")
     }
     let address = JsonInput.open(unsafe { keel_buf_as_str(scratch) }).address
-    let text = unsafe { gcvt(value, 17, address) }
-    if decimal == "." {
-        unsafe { keel_buf_push_str(buffer, text) }
-        return
-    }
-    let input = JsonInput.open(text)
+    let input = JsonInput.open(json_format_f64(value, address))
     let mut pos = 0
     while pos < input.size {
         let ch = input.byte(pos)
@@ -249,8 +266,8 @@ fn json_push_f64(buffer: i64, value: f64) -> void {
             unsafe { keel_buf_push_byte(buffer, ch) }
             pos += 1
         } else {
-            unsafe { keel_buf_push_byte(buffer, 46) }
             pos += decimal_size
+            if is_digit(input.byte(pos)) { unsafe { keel_buf_push_byte(buffer, 46) } }
         }
     }
 }
@@ -277,8 +294,9 @@ impl JsonBuilder {
         let buffer = unsafe { keel_buf_new() }
         let state_buffer = unsafe { keel_buf_new() }
         json_builder_require(buffer != 0 && state_buffer != 0, "out of memory creating JSON builder")
-        // The runtime's initial buffer fits the three aligned 64-bit fields.
-        // Only free the scratch buffer after using its storage as state.
+        // Reserve storage for the three aligned 64-bit fields. After taking
+        // its address the scratch buffer is used only as state until freed.
+        unsafe { keel_buf_push_str(state_buffer, "                        ") }
         let address = JsonInput.open(unsafe { keel_buf_as_str(state_buffer) }).address
         let builder = JsonBuilder { buf: buffer, field_count: 0, state_buffer: state_buffer, state_address: address }
         let state = builder.state()
@@ -539,11 +557,11 @@ struct JsonChar {
     end: i64,
 }
 
-fn json_hex_quad(source: String, start: i64) -> i64 {
+fn json_hex_quad(source: JsonInput, start: i64) -> i64 {
     let mut code = 0
     let mut pos = start
     while pos < start + 4 {
-        let ch = json_byte(source, pos)
+        let ch = source.byte(pos)
         let digit = if is_digit(ch) { ch - 48 }
             else if ch >= 65 && ch <= 70 { ch - 55 }
             else if ch >= 97 && ch <= 102 { ch - 87 }
@@ -556,17 +574,17 @@ fn json_hex_quad(source: String, start: i64) -> i64 {
 }
 
 // Decode one JSON string scalar. A negative code marks invalid input.
-fn json_string_char(source: String, pos: i64) -> JsonChar {
-    let first = json_byte(source, pos)
+fn json_string_char(source: JsonInput, pos: i64) -> JsonChar {
+    let first = source.byte(pos)
     let invalid = JsonChar { code: -1, end: pos }
     if first < 32 { return invalid }
     if first == 92 {
-        let escaped = json_byte(source, pos + 1)
+        let escaped = source.byte(pos + 1)
         if escaped == 117 {
             let code = json_hex_quad(source, pos + 2)
             if code < 0 || (code >= 56320 && code <= 57343) { return invalid }
             if code < 55296 || code > 56319 { return JsonChar { code: code, end: pos + 6 } }
-            if json_byte(source, pos + 6) != 92 || json_byte(source, pos + 7) != 117 { return invalid }
+            if source.byte(pos + 6) != 92 || source.byte(pos + 7) != 117 { return invalid }
             let low = json_hex_quad(source, pos + 8)
             if low < 56320 || low > 57343 { return invalid }
             return JsonChar { code: 65536 + (code - 55296) * 1024 + low - 56320, end: pos + 12 }
@@ -588,7 +606,7 @@ fn json_string_char(source: String, pos: i64) -> JsonChar {
     let mut code = first & (127 >> width)
     let mut i = 1
     while i < width {
-        let byte = json_byte(source, pos + i)
+        let byte = source.byte(pos + i)
         if byte < 128 || byte > 191 { return invalid }
         code = code * 64 + byte - 128
         i += 1
@@ -599,12 +617,13 @@ fn json_string_char(source: String, pos: i64) -> JsonChar {
 }
 
 fn json_read_quoted(source: String, start: i64, path: []JsonPathStep) -> Result[JsonSpan, JsonPathError] {
+    let input = JsonInput.open(source)
     let mut pos = start + 1
     while true {
-        let byte = json_byte(source, pos)
+        let byte = input.byte(pos)
         if byte == 34 { return Ok(JsonSpan { start: start, end: pos + 1 }) }
         if byte < 0 { return Err(json_error(path, pos, "unterminated string")) }
-        let scalar = json_string_char(source, pos)
+        let scalar = json_string_char(input, pos)
         if scalar.code < 0 { return Err(json_error(path, pos, "invalid string character or escape")) }
         pos = scalar.end
     }
@@ -613,11 +632,13 @@ fn json_read_quoted(source: String, start: i64, path: []JsonPathStep) -> Result[
 
 // Names are compared as decoded scalars so different escape spellings agree.
 fn json_key_equal(left: String, a: JsonSpan, right: String, b: JsonSpan) -> bool {
+    let left_input = JsonInput.open(left)
+    let right_input = JsonInput.open(right)
     let mut i = a.start + 1
     let mut j = b.start + 1
     while i < a.end - 1 && j < b.end - 1 {
-        let x = json_string_char(left, i)
-        let y = json_string_char(right, j)
+        let x = json_string_char(left_input, i)
+        let y = json_string_char(right_input, j)
         if x.code != y.code { return false }
         i = x.end
         j = y.end
@@ -639,33 +660,70 @@ fn json_atom(kind: JsonKind, start: i64, end: i64) -> JsonData {
     return JsonData { span: JsonSpan { start: start, end: end }, kind: kind, children: [] }
 }
 
-fn json_read_number(source: String, start: i64, path: []JsonPathStep) -> Result[JsonData, JsonPathError] {
+struct JsonNumber {
+    end: i64,
+    integer: bool,
+    error: String,
+}
+
+fn json_scan_number(source: JsonInput, start: i64) -> JsonNumber {
     let mut pos = start
-    if json_byte(source, pos) == 45 { pos += 1 }
-    if !is_digit(json_byte(source, pos)) { return Err(json_error(path, pos, "expected digit")) }
-    if json_byte(source, pos) == 48 {
+    if source.byte(pos) == 45 { pos += 1 }
+    if !is_digit(source.byte(pos)) {
+        return JsonNumber { end: pos, integer: false, error: "expected digit" }
+    }
+    if source.byte(pos) == 48 {
         pos += 1
-        if is_digit(json_byte(source, pos)) { return Err(json_error(path, pos, "leading zero in number")) }
+        if is_digit(source.byte(pos)) {
+            return JsonNumber { end: pos, integer: false, error: "leading zero in number" }
+        }
     } else {
-        while is_digit(json_byte(source, pos)) { pos += 1 }
+        while is_digit(source.byte(pos)) { pos += 1 }
     }
-    let mut kind = JsonKind.Integer
-    if json_byte(source, pos) == 46 {
-        kind = JsonKind.Number
+    let mut integer = true
+    if source.byte(pos) == 46 {
+        integer = false
         pos += 1
-        if !is_digit(json_byte(source, pos)) { return Err(json_error(path, pos, "expected fractional digit")) }
-        while is_digit(json_byte(source, pos)) { pos += 1 }
+        if !is_digit(source.byte(pos)) {
+            return JsonNumber { end: pos, integer: false, error: "expected fractional digit" }
+        }
+        while is_digit(source.byte(pos)) { pos += 1 }
     }
-    let ch = json_byte(source, pos)
+    let ch = source.byte(pos)
     if ch == 101 || ch == 69 {
-        kind = JsonKind.Number
+        integer = false
         pos += 1
-        let sign = json_byte(source, pos)
+        let sign = source.byte(pos)
         if sign == 43 || sign == 45 { pos += 1 }
-        if !is_digit(json_byte(source, pos)) { return Err(json_error(path, pos, "expected exponent digit")) }
-        while is_digit(json_byte(source, pos)) { pos += 1 }
+        if !is_digit(source.byte(pos)) {
+            return JsonNumber { end: pos, integer: false, error: "expected exponent digit" }
+        }
+        while is_digit(source.byte(pos)) { pos += 1 }
     }
-    return Ok(json_atom(kind, start, pos))
+    return JsonNumber { end: pos, integer: integer, error: "" }
+}
+
+// Accumulate in the negative range so INT64_MIN never needs negating.
+fn json_integer(source: JsonInput, start: i64, end: i64) -> Result[i64, i64] {
+    let mut pos = start
+    let negative = source.byte(pos) == 45
+    if negative { pos += 1 }
+    let limit = if negative { -9223372036854775808 } else { -9223372036854775807 }
+    let mut value = 0
+    while pos < end {
+        let digit = source.byte(pos) - 48
+        if value < (limit + digit) / 10 { return Err(pos) }
+        value = value * 10 - digit
+        pos += 1
+    }
+    return Ok(if negative { value } else { -value })
+}
+
+fn json_read_number(source: String, start: i64, path: []JsonPathStep) -> Result[JsonData, JsonPathError] {
+    let number = json_scan_number(JsonInput.open(source), start)
+    if number.error != "" { return Err(json_error(path, number.end, number.error)) }
+    let kind = if number.integer { JsonKind.Integer } else { JsonKind.Number }
+    return Ok(json_atom(kind, start, number.end))
 }
 
 fn json_read_literal(source: String, start: i64, path: []JsonPathStep, literal: String, kind: JsonKind) -> Result[JsonData, JsonPathError] {
@@ -761,23 +819,14 @@ impl JsonNode {
     }
 
     pub fn as_i64(self) -> Result[i64, JsonPathError] {
-        let mut pos = self.data.span.start
+        let pos = self.data.span.start
         if self.data.kind != JsonKind.Integer {
             return Err(JsonPathError { path: self.path, offset: pos, reason: "expected integer" })
         }
-        let negative = json_byte(self.source, pos) == 45
-        if negative { pos += 1 }
-        let limit = if negative { -9223372036854775808 } else { -9223372036854775807 }
-        let mut value = 0
-        while pos < self.data.span.end {
-            let digit = json_byte(self.source, pos) - 48
-            if value < (limit + digit) / 10 {
-                return Err(JsonPathError { path: self.path, offset: pos, reason: "integer out of range" })
-            }
-            value = value * 10 - digit
-            pos += 1
+        let value = json_integer(JsonInput.open(self.source), pos, self.data.span.end) catch |offset| {
+            return Err(JsonPathError { path: self.path, offset: offset, reason: "integer out of range" })
         }
-        return Ok(if negative { value } else { -value })
+        return Ok(value)
     }
 
     pub fn as_bool(self) -> Result[bool, JsonPathError] {
@@ -795,9 +844,10 @@ impl JsonNode {
         }
         let buffer = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buffer) } }
+        let input = JsonInput.open(self.source)
         let mut pos = start + 1
         while pos < self.data.span.end - 1 {
-            let scalar = json_string_char(self.source, pos)
+            let scalar = json_string_char(input, pos)
             if scalar.code == 0 {
                 return Err(JsonPathError { path: self.path, offset: pos, reason: "string contains NUL" })
             }
@@ -970,4 +1020,313 @@ fn json_write_patch(buffer: i64, doc: String, target: JsonData, source: String, 
         cursor = member.next
     }
     unsafe { keel_buf_push_byte(buffer, 125) }
+}
+
+pub enum JsonDecodeErr {
+    UnexpectedEof,
+    InvalidSyntax,
+    InvalidEscape,
+    InvalidNumber,
+    TypeMismatch,
+    MissingField,
+    TrailingGarbage,
+    MaxDepthExceeded,
+}
+
+struct JsonCursorState {
+    pos: i64,
+    depth: i64,
+    objects: u64,
+    nonempty: u64,
+    pending: u64,
+}
+
+fn json_value_delimiter(ch: i64) -> bool {
+    return ch < 0 || is_ws(ch) || ch == 44 || ch == 93 || ch == 125
+}
+
+fn json_cursor_ws(input: JsonInput, mut pos: i64) -> i64 {
+    while is_ws(input.byte(pos)) { pos += 1 }
+    return pos
+}
+
+fn json_scan_literal(input: JsonInput, start: i64, text: String) -> Result[i64, JsonDecodeErr] {
+    let literal = JsonInput.open(text)
+    let mut i = 0
+    while i < literal.size {
+        let ch = input.byte(start + i)
+        if ch < 0 { return Err(JsonDecodeErr.UnexpectedEof) }
+        if ch != literal.byte(i) { return Err(JsonDecodeErr.InvalidSyntax) }
+        i += 1
+    }
+    if !json_value_delimiter(input.byte(start + i)) { return Err(JsonDecodeErr.InvalidSyntax) }
+    return Ok(start + i)
+}
+
+// A zero buffer validates and skips strings, including escaped NUL. Keel's
+// C-string ABI cannot materialize NUL in a String without truncating it.
+fn json_scan_string(input: JsonInput, start: i64, buffer: i64) -> Result[i64, JsonDecodeErr] {
+    let mut pos = start + 1
+    while true {
+        let ch = input.byte(pos)
+        if ch == 34 { return Ok(pos + 1) }
+        if ch < 0 { return Err(JsonDecodeErr.UnexpectedEof) }
+        let scalar = json_string_char(input, pos)
+        if scalar.code < 0 {
+            return Err(if ch == 92 { JsonDecodeErr.InvalidEscape } else { JsonDecodeErr.InvalidSyntax })
+        }
+        if buffer != 0 {
+            if scalar.code == 0 { return Err(JsonDecodeErr.InvalidEscape) }
+            json_push_scalar(buffer, scalar.code)
+        }
+        pos = scalar.end
+    }
+    return Err(JsonDecodeErr.UnexpectedEof)
+}
+
+// One cursor per document. Copies share the current position and container
+// state. After an error, discard the cursor. Keep input alive while using it.
+pub struct JsonCursor {
+    input: JsonInput,
+    state: []mut JsonCursorState,
+}
+
+impl JsonCursor {
+    pub fn create(input: String) -> JsonCursor {
+        return JsonCursor {
+            input: JsonInput.open(input),
+            state: [JsonCursorState { pos: 0, depth: 0, objects: 0, nonempty: 0, pending: 0 }],
+        }
+    }
+
+    pub fn skip_ws(self) -> void {
+        self.state[0].pos = json_cursor_ws(self.input, self.state[0].pos)
+    }
+
+    // Return the byte at the current position, or -1 at end of input.
+    pub fn peek_byte(self) -> i64 {
+        return self.input.byte(self.state[0].pos)
+    }
+
+    pub fn expect_eof(self) -> Result[void, JsonDecodeErr] {
+        self.skip_ws()
+        if self.peek_byte() >= 0 { return Err(JsonDecodeErr.TrailingGarbage) }
+        if self.state[0].depth != 0 { return Err(JsonDecodeErr.UnexpectedEof) }
+        return Ok(void)
+    }
+
+    fn container_bit(self) -> u64 {
+        return (1 as u64) << ((self.state[0].depth - 1) as u64)
+    }
+
+    fn value_start(self) -> Result[i64, JsonDecodeErr] {
+        if self.state[0].depth > 0 {
+            if (self.state[0].pending & self.container_bit()) == 0 {
+                return Err(JsonDecodeErr.InvalidSyntax)
+            }
+        }
+        self.skip_ws()
+        if self.peek_byte() < 0 { return Err(JsonDecodeErr.UnexpectedEof) }
+        return Ok(self.state[0].pos)
+    }
+
+    fn did_read(self, end: i64) -> void {
+        self.state[0].pos = end
+        if self.state[0].depth > 0 {
+            self.state[0].pending = self.state[0].pending & ~self.container_bit()
+        }
+    }
+
+    fn expect_container_start(self, object: bool) -> Result[void, JsonDecodeErr] {
+        let start = try self.value_start()
+        if self.peek_byte() != (if object { 123 } else { 91 }) {
+            return Err(JsonDecodeErr.TypeMismatch)
+        }
+        let depth = self.state[0].depth
+        if depth >= 64 { return Err(JsonDecodeErr.MaxDepthExceeded) }
+        self.did_read(start + 1)
+        let bit = (1 as u64) << (depth as u64)
+        if object {
+            self.state[0].objects = self.state[0].objects | bit
+        } else {
+            self.state[0].objects = self.state[0].objects & ~bit
+        }
+        self.state[0].nonempty = self.state[0].nonempty & ~bit
+        self.state[0].depth = depth + 1
+        return Ok(void)
+    }
+
+    pub fn expect_object_start(self) -> Result[void, JsonDecodeErr] {
+        return self.expect_container_start(true)
+    }
+
+    pub fn expect_array_start(self) -> Result[void, JsonDecodeErr] {
+        return self.expect_container_start(false)
+    }
+
+    fn next_member(self, object: bool) -> Result[bool, JsonDecodeErr] {
+        if self.state[0].depth == 0 { return Err(JsonDecodeErr.InvalidSyntax) }
+        let bit = self.container_bit()
+        if (((self.state[0].objects & bit) != 0) != object) || (self.state[0].pending & bit) != 0 {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+        let close = if object { 125 } else { 93 }
+        self.skip_ws()
+        let first = self.peek_byte()
+        if first < 0 { return Err(JsonDecodeErr.UnexpectedEof) }
+        if first == close {
+            self.state[0].pos += 1
+            self.state[0].depth -= 1
+            return Ok(false)
+        }
+        if (self.state[0].nonempty & bit) != 0 {
+            if first != 44 { return Err(JsonDecodeErr.InvalidSyntax) }
+            self.state[0].pos += 1
+            self.skip_ws()
+            let next = self.peek_byte()
+            if next < 0 { return Err(JsonDecodeErr.UnexpectedEof) }
+            if next == close { return Err(JsonDecodeErr.InvalidSyntax) }
+        }
+        self.state[0].nonempty = self.state[0].nonempty | bit
+        self.state[0].pending = self.state[0].pending | bit
+        return Ok(true)
+    }
+
+    fn read_key(self, buffer: i64) -> Result[void, JsonDecodeErr] {
+        if self.peek_byte() != 34 { return Err(JsonDecodeErr.InvalidSyntax) }
+        let end = try json_scan_string(self.input, self.state[0].pos, buffer)
+        let colon = json_cursor_ws(self.input, end)
+        let ch = self.input.byte(colon)
+        if ch < 0 { return Err(JsonDecodeErr.UnexpectedEof) }
+        if ch != 58 { return Err(JsonDecodeErr.InvalidSyntax) }
+        self.state[0].pos = colon + 1
+        return Ok(void)
+    }
+
+    pub fn next_object_field(self) -> Result[Option[String], JsonDecodeErr] {
+        if !(try self.next_member(true)) { return Ok(None) }
+        let buffer = unsafe { keel_buf_new() }
+        json_builder_require(buffer != 0, "out of memory decoding JSON key")
+        defer { unsafe { keel_buf_free(buffer) } }
+        try self.read_key(buffer)
+        return Ok(Some(unsafe { keel_buf_as_str(buffer) } ++ ""))
+    }
+
+    pub fn next_object_key(self) -> Result[Option[String], JsonDecodeErr] {
+        return self.next_object_field()
+    }
+
+    pub fn next_array_elem(self) -> Result[bool, JsonDecodeErr] {
+        return self.next_member(false)
+    }
+
+    pub fn read_string(self) -> Result[String, JsonDecodeErr] {
+        let start = try self.value_start()
+        if self.peek_byte() != 34 { return Err(JsonDecodeErr.TypeMismatch) }
+        let buffer = unsafe { keel_buf_new() }
+        json_builder_require(buffer != 0, "out of memory decoding JSON string")
+        defer { unsafe { keel_buf_free(buffer) } }
+        let end = try json_scan_string(self.input, start, buffer)
+        self.did_read(end)
+        return Ok(unsafe { keel_buf_as_str(buffer) } ++ "")
+    }
+
+    fn scan_number(self, start: i64) -> Result[JsonNumber, JsonDecodeErr] {
+        let ch = self.input.byte(start)
+        if ch != 45 && !is_digit(ch) { return Err(JsonDecodeErr.TypeMismatch) }
+        let number = json_scan_number(self.input, start)
+        if number.error != "" || !json_value_delimiter(self.input.byte(number.end)) {
+            return Err(JsonDecodeErr.InvalidNumber)
+        }
+        return Ok(number)
+    }
+
+    pub fn read_i64(self) -> Result[i64, JsonDecodeErr] {
+        let start = try self.value_start()
+        let number = try self.scan_number(start)
+        if !number.integer { return Err(JsonDecodeErr.TypeMismatch) }
+        let value = json_integer(self.input, start, number.end) catch |_| {
+            return Err(JsonDecodeErr.InvalidNumber)
+        }
+        self.did_read(number.end)
+        return Ok(value)
+    }
+
+    pub fn read_f64(self) -> Result[f64, JsonDecodeErr] {
+        let start = try self.value_start()
+        let number = try self.scan_number(start)
+        let buffer = unsafe { keel_buf_new() }
+        json_builder_require(buffer != 0, "out of memory decoding JSON number")
+        defer { unsafe { keel_buf_free(buffer) } }
+        let decimal = json_decimal_point()
+        let mut pos = start
+        while pos < number.end {
+            let ch = self.input.byte(pos)
+            unsafe {
+                if ch == 46 { keel_buf_push_str(buffer, decimal) } else { keel_buf_push_byte(buffer, ch) }
+            }
+            pos += 1
+        }
+        let value = unsafe { strtod(keel_buf_as_str(buffer), 0) }
+        if (value - value) != 0.0 { return Err(JsonDecodeErr.InvalidNumber) }
+        self.did_read(number.end)
+        return Ok(value)
+    }
+
+    pub fn read_bool(self) -> Result[bool, JsonDecodeErr] {
+        let start = try self.value_start()
+        let ch = self.peek_byte()
+        if ch != 116 && ch != 102 { return Err(JsonDecodeErr.TypeMismatch) }
+        let value = ch == 116
+        let end = try json_scan_literal(self.input, start, if value { "true" } else { "false" })
+        self.did_read(end)
+        return Ok(value)
+    }
+
+    pub fn read_null(self) -> Result[void, JsonDecodeErr] {
+        let start = try self.value_start()
+        if self.peek_byte() != 110 { return Err(JsonDecodeErr.TypeMismatch) }
+        let end = try json_scan_literal(self.input, start, "null")
+        self.did_read(end)
+        return Ok(void)
+    }
+
+    pub fn is_null(self) -> bool {
+        let start = json_cursor_ws(self.input, self.state[0].pos)
+        return match json_scan_literal(self.input, start, "null") {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    pub fn skip_value(self) -> Result[void, JsonDecodeErr] {
+        let start = try self.value_start()
+        let ch = self.peek_byte()
+        if ch == 123 {
+            try self.expect_object_start()
+            while try self.next_member(true) {
+                try self.read_key(0)
+                try self.skip_value()
+            }
+            return Ok(void)
+        }
+        if ch == 91 {
+            try self.expect_array_start()
+            while try self.next_array_elem() { try self.skip_value() }
+            return Ok(void)
+        }
+        if ch == 34 {
+            self.did_read(try json_scan_string(self.input, start, 0))
+        } else if ch == 45 || is_digit(ch) {
+            let number = try self.scan_number(start)
+            self.did_read(number.end)
+        } else if ch == 116 || ch == 102 {
+            let _value = try self.read_bool()
+        } else if ch == 110 {
+            try self.read_null()
+        } else {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+        return Ok(void)
+    }
 }
