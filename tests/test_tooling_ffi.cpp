@@ -713,7 +713,7 @@ fn private_check() -> i64 {
     const auto lint = cli({"lint", source.string(), "--format=json"});
     require(lint.status == 0, "default lint severity should be a warning: " + lint.out + lint.err);
     for (const auto* rule : {"unused_variables", "unused_mut", "deprecated", "must_use"}) {
-        require(occurrences(lint.out, "\"code\": \"" + std::string(rule) + "\"") == 1,
+        require(occurrences(lint.out, "\"rule\":\"" + std::string(rule) + "\"") == 1,
                 "expected one unsuppressed " + std::string(rule) + " diagnostic: " + lint.out);
     }
     const auto strict = fixtures.write("strict.keel", R"(
@@ -729,7 +729,7 @@ fn check() -> i64 {
 }
 )");
     const auto denied = cli({"lint", strict.string(), "--format=json"});
-    require(denied.status == 1 && occurrences(denied.out, "\"code\": \"E0809\"") == 2 &&
+    require(denied.status == 1 && occurrences(denied.out, "\"code\":\"E0809\"") == 2 &&
             denied.out.find("E0806") != std::string::npos && denied.out.find("E0805") != std::string::npos,
             "lint policy did not preserve deny, forbid, and nonblank reasons: " + denied.out);
 
