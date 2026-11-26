@@ -7,8 +7,8 @@
 
 #include <array>
 #include <atomic>
-#include <barrier>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +35,30 @@ static void check(bool ok, const char* message) {
         std::abort();
     }
 }
+
+class ArenaTestBarrier {
+public:
+    explicit ArenaTestBarrier(unsigned participants) : participants_(participants), pending_(participants) {}
+
+    void arrive_and_wait() {
+        std::unique_lock lock(mutex_);
+        unsigned phase = phase_;
+        if (--pending_ == 0) {
+            pending_ = participants_;
+            ++phase_;
+            changed_.notify_all();
+        } else {
+            changed_.wait(lock, [&] { return phase_ != phase; });
+        }
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    const unsigned participants_;
+    unsigned pending_;
+    unsigned phase_ = 0;
+};
 
 static void test_atomic_budget() {
     keel_domain_t domain;
@@ -449,7 +473,7 @@ static void test_private_arena_thread_caches() {
     constexpr unsigned chunks_per_thread = 3;
     std::array<std::array<keel_chunk_hdr_t*, chunks_per_thread>, thread_count> chunks{};
     std::array<std::thread, thread_count> threads;
-    std::barrier warm(static_cast<std::ptrdiff_t>(thread_count + 1));
+    ArenaTestBarrier warm(thread_count + 1);
     const auto baseline = keel_global_chunk_pool_stats();
     for (unsigned id = 0; id < thread_count; ++id) {
         threads[id] = std::thread([&, id] {
@@ -504,7 +528,7 @@ static void test_private_arena_thread_caches() {
 static void test_cross_thread_arena_sharing() {
     constexpr unsigned rounds = 1'000;
     constexpr unsigned allocations = 48;
-    std::barrier phase(2);
+    ArenaTestBarrier phase(2);
     keel_chunk_mgr_t* arena = nullptr;
     keel_managed_ref_t seed{};
     std::array<keel_managed_ref_t, allocations> local{}, foreign{};
@@ -552,7 +576,7 @@ static void test_cross_thread_arena_sharing() {
 
 static void test_private_retirement_race() {
     constexpr int rounds = 10'000;
-    std::barrier phase(2);
+    ArenaTestBarrier phase(2);
     keel_managed_ref_t ref{};
     std::thread borrower([&] {
         for (int round = 0; round < rounds; ++round) {
