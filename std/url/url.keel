@@ -1,0 +1,825 @@
+//! RFC 3986 URL parsing, resolution, and query-string handling.
+
+package std.url
+
+import std.collections.{Vec}
+import std.internal.rt
+
+pub enum UrlErr {
+    EmptyInput,
+    InvalidScheme,
+    InvalidHost,
+    InvalidPort,
+    InvalidPercentEncoding,
+    ControlCharacter,
+    InvalidRelativeUrl,
+}
+
+pub struct Url {
+    pub scheme: String,
+    pub username: String,
+    pub password: Option[String],
+    pub host: String,
+    pub port: Option[i64],
+    pub path: String,
+    pub raw_query: String,
+    pub fragment: Option[String],
+    has_authority: bool,
+}
+
+fn url_size(text: String) -> i64 {
+    return unsafe { keel_str_byte_len(text) }
+}
+
+fn url_byte(text: String, index: i64) -> i64 {
+    if index < 0 || index >= url_size(text) {
+        return -1
+    }
+    return unsafe { keel_str_byte_at(text, index) }
+}
+
+fn url_slice(text: String, start: i64, end: i64) -> String {
+    return byte_slice_raw(text, start, end)
+}
+
+fn url_find_char(text: String, byte: i64, start: i64, end: i64) -> i64 {
+    let mut index = start
+    while index < end {
+        if url_byte(text, index) == byte {
+            return index
+        }
+        index += 1
+    }
+    return -1
+}
+
+fn url_find_last_char(text: String, byte: i64, start: i64, end: i64) -> i64 {
+    let mut index = end - 1
+    while index >= start {
+        if url_byte(text, index) == byte {
+            return index
+        }
+        index -= 1
+    }
+    return -1
+}
+
+fn url_starts_with_at(text: String, start: i64, needle: String, end: i64) -> bool {
+    let size = url_size(needle)
+    if start < 0 || start + size > end {
+        return false
+    }
+    let mut index = 0
+    while index < size {
+        if url_byte(text, start + index) != url_byte(needle, index) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn url_is_alpha(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+}
+
+fn url_is_digit(ch: i64) -> bool {
+    return ch >= 48 && ch <= 57
+}
+
+fn url_is_hex(ch: i64) -> bool {
+    return url_is_digit(ch) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102)
+}
+
+fn url_hex_value(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 {
+        return ch - 48
+    }
+    if ch >= 65 && ch <= 70 {
+        return ch - 55
+    }
+    return ch - 87
+}
+
+fn url_is_scheme_char(ch: i64) -> bool {
+    return url_is_alpha(ch) || url_is_digit(ch) || ch == 43 || ch == 45 || ch == 46
+}
+
+fn url_has_forbidden_char(text: String) -> bool {
+    let size = url_size(text)
+    let mut index = 0
+    while index < size {
+        let ch = url_byte(text, index)
+        if ch <= 32 || ch == 127 {
+            return true
+        }
+        index += 1
+    }
+    return false
+}
+
+fn url_valid_percent_encoding(text: String) -> bool {
+    let size = url_size(text)
+    let mut index = 0
+    while index < size {
+        if url_byte(text, index) == 37 {
+            if index + 2 >= size || !url_is_hex(url_byte(text, index + 1)) ||
+                !url_is_hex(url_byte(text, index + 2)) {
+                return false
+            }
+            index += 2
+        }
+        index += 1
+    }
+    return true
+}
+
+fn url_lowercase_scheme(text: String, start: i64, end: i64) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut index = start
+    while index < end {
+        let ch = url_byte(text, index)
+        unsafe { keel_buf_push_byte(buffer, if ch >= 65 && ch <= 90 { ch + 32 } else { ch }) }
+        index += 1
+    }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+fn url_snapshot(buffer: i64) -> String {
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+fn url_host_has_colon(host: String) -> bool {
+    return url_find_char(host, 58, 0, url_size(host)) >= 0
+}
+
+struct UrlTail {
+    path: String,
+    query: Option[String],
+    fragment: Option[String],
+}
+
+fn url_parse_tail(raw: String, start: i64, end: i64) -> UrlTail {
+    let mut path_end = end
+    let mut fragment: Option[String] = None
+    let hash = url_find_char(raw, 35, start, end)
+    if hash >= 0 {
+        fragment = Some(url_slice(raw, hash + 1, end))
+        path_end = hash
+    }
+    let mut query: Option[String] = None
+    let question = url_find_char(raw, 63, start, path_end)
+    if question >= 0 {
+        query = Some(url_slice(raw, question + 1, path_end))
+        path_end = question
+    }
+    return UrlTail {
+        path: url_slice(raw, start, path_end),
+        query: query,
+        fragment: fragment,
+    }
+}
+
+struct AuthorityParts {
+    username: String,
+    password: Option[String],
+    host: String,
+    port: Option[i64],
+}
+
+fn url_parse_port(raw: String, start: i64, end: i64) -> Result[Option[i64], UrlErr] {
+    if start < 0 {
+        return Ok(None)
+    }
+    if start >= end {
+        return Err(UrlErr.InvalidPort)
+    }
+    let mut value = 0
+    let mut index = start
+    while index < end {
+        let ch = url_byte(raw, index)
+        if !url_is_digit(ch) {
+            return Err(UrlErr.InvalidPort)
+        }
+        value = value * 10 + (ch - 48)
+        if value > 65535 {
+            return Err(UrlErr.InvalidPort)
+        }
+        index += 1
+    }
+    if value < 1 {
+        return Err(UrlErr.InvalidPort)
+    }
+    return Ok(Some(value))
+}
+
+fn url_parse_authority(raw: String, start: i64, end: i64) -> Result[AuthorityParts, UrlErr] {
+    if start >= end {
+        return Err(UrlErr.InvalidHost)
+    }
+    let mut userinfo_end = start
+    let at = url_find_last_char(raw, 64, start, end)
+    let mut host_start = start
+    let mut username = ""
+    let mut password: Option[String] = None
+    if at >= 0 {
+        userinfo_end = at
+        let colon = url_find_char(raw, 58, start, at)
+        if colon >= 0 {
+            username = url_slice(raw, start, colon)
+            password = Some(url_slice(raw, colon + 1, at))
+        } else {
+            username = url_slice(raw, start, at)
+        }
+        host_start = at + 1
+    }
+
+    let mut host = ""
+    let mut port_start = -1
+    if host_start < end && url_byte(raw, host_start) == 91 {
+        let close = url_find_char(raw, 93, host_start + 1, end)
+        if close < 0 {
+            return Err(UrlErr.InvalidHost)
+        }
+        host = url_slice(raw, host_start + 1, close)
+        if close + 1 < end {
+            if url_byte(raw, close + 1) != 58 {
+                return Err(UrlErr.InvalidHost)
+            }
+            port_start = close + 2
+        }
+    } else {
+        let colon = url_find_char(raw, 58, host_start, end)
+        if colon >= 0 {
+            host = url_slice(raw, host_start, colon)
+            port_start = colon + 1
+        } else {
+            host = url_slice(raw, host_start, end)
+        }
+    }
+    if host == "" {
+        return Err(UrlErr.InvalidHost)
+    }
+    let port = try url_parse_port(raw, port_start, end)
+    return Ok(AuthorityParts {
+        username: username,
+        password: password,
+        host: host,
+        port: port,
+    })
+}
+
+impl Url {
+    pub fn parse(raw: String) -> Result[Url, UrlErr] {
+        if raw == "" {
+            return Err(UrlErr.EmptyInput)
+        }
+        if url_has_forbidden_char(raw) {
+            return Err(UrlErr.ControlCharacter)
+        }
+        if !url_valid_percent_encoding(raw) {
+            return Err(UrlErr.InvalidPercentEncoding)
+        }
+
+        let size = url_size(raw)
+        let mut colon = -1
+        let mut index = 0
+        while index < size {
+            let ch = url_byte(raw, index)
+            if ch == 58 {
+                colon = index
+                break
+            }
+            if ch == 47 || ch == 63 || ch == 35 {
+                break
+            }
+            index += 1
+        }
+        if colon <= 0 {
+            return Err(UrlErr.InvalidRelativeUrl)
+        }
+        if !url_is_alpha(url_byte(raw, 0)) {
+            return Err(UrlErr.InvalidScheme)
+        }
+        let mut scheme_index = 1
+        while scheme_index < colon {
+            if !url_is_scheme_char(url_byte(raw, scheme_index)) {
+                return Err(UrlErr.InvalidScheme)
+            }
+            scheme_index += 1
+        }
+        let scheme = url_lowercase_scheme(raw, 0, colon)
+        let rest = colon + 1
+        let has_authority = rest + 1 < size && url_byte(raw, rest) == 47 && url_byte(raw, rest + 1) == 47
+        if has_authority {
+            let authority_start = rest + 2
+            let mut authority_end = authority_start
+            while authority_end < size {
+                let ch = url_byte(raw, authority_end)
+                if ch == 47 || ch == 63 || ch == 35 {
+                    break
+                }
+                authority_end += 1
+            }
+            let authority = try url_parse_authority(raw, authority_start, authority_end)
+            let tail = url_parse_tail(raw, authority_end, size)
+            return Ok(Url {
+                scheme: scheme,
+                username: authority.username,
+                password: authority.password,
+                host: authority.host,
+                port: authority.port,
+                path: tail.path,
+                raw_query: tail.query orelse "",
+                fragment: tail.fragment,
+                has_authority: true,
+            })
+        }
+
+        let tail = url_parse_tail(raw, rest, size)
+        return Ok(Url {
+            scheme: scheme,
+            username: "",
+            password: None,
+            host: "",
+            port: None,
+            path: tail.path,
+            raw_query: tail.query orelse "",
+            fragment: tail.fragment,
+            has_authority: false,
+        })
+    }
+
+    pub fn effective_port(self) -> Option[i64] {
+        match self.port {
+            Some(port) => { return Some(port) },
+            None => {},
+        }
+        if self.scheme == "http" || self.scheme == "ws" {
+            return Some(80)
+        }
+        if self.scheme == "https" || self.scheme == "wss" {
+            return Some(443)
+        }
+        if self.scheme == "postgres" || self.scheme == "postgresql" {
+            return Some(5432)
+        }
+        if self.scheme == "redis" {
+            return Some(6379)
+        }
+        return None
+    }
+
+    pub fn authority(self) -> String {
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        if self.username != "" || self.password != None {
+            unsafe { keel_buf_push_str(buffer, self.username) }
+            match self.password {
+                Some(password) => {
+                    unsafe { keel_buf_push_byte(buffer, 58) }
+                    unsafe { keel_buf_push_str(buffer, password) }
+                },
+                None => {},
+            }
+            unsafe { keel_buf_push_byte(buffer, 64) }
+        }
+        if url_host_has_colon(self.host) {
+            unsafe { keel_buf_push_byte(buffer, 91) }
+            unsafe { keel_buf_push_str(buffer, self.host) }
+            unsafe { keel_buf_push_byte(buffer, 93) }
+        } else {
+            unsafe { keel_buf_push_str(buffer, self.host) }
+        }
+        match self.port {
+            Some(port) => {
+                unsafe {
+                    keel_buf_push_byte(buffer, 58)
+                    keel_buf_push_i64(buffer, port)
+                }
+            },
+            None => {},
+        }
+        return url_snapshot(buffer)
+    }
+
+    pub fn request_target(self) -> String {
+        let path = if self.path == "" { "/" } else { self.path }
+        if self.raw_query == "" {
+            return path
+        }
+        return path ++ "?" ++ self.raw_query
+    }
+
+    pub fn to_string(self) -> String {
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        unsafe { keel_buf_push_str(buffer, self.scheme) }
+        if self.has_authority {
+            unsafe {
+                keel_buf_push_str(buffer, "://")
+                keel_buf_push_str(buffer, self.authority())
+            }
+        } else {
+            unsafe { keel_buf_push_byte(buffer, 58) }
+        }
+        unsafe { keel_buf_push_str(buffer, self.path) }
+        if self.raw_query != "" {
+            unsafe {
+                keel_buf_push_byte(buffer, 63)
+                keel_buf_push_str(buffer, self.raw_query)
+            }
+        }
+        match self.fragment {
+            Some(fragment) => {
+                unsafe {
+                    keel_buf_push_byte(buffer, 35)
+                    keel_buf_push_str(buffer, fragment)
+                }
+            },
+            None => {},
+        }
+        return url_snapshot(buffer)
+    }
+
+    pub fn join(self, reference: String) -> Result[Url, UrlErr] {
+        if reference == "" {
+            return Ok(Url {
+                scheme: self.scheme, username: self.username, password: self.password,
+                host: self.host, port: self.port, path: self.path,
+                raw_query: self.raw_query, fragment: None, has_authority: self.has_authority,
+            })
+        }
+        if url_has_forbidden_char(reference) {
+            return Err(UrlErr.ControlCharacter)
+        }
+        if !url_valid_percent_encoding(reference) {
+            return Err(UrlErr.InvalidPercentEncoding)
+        }
+
+        let size = url_size(reference)
+        let mut colon = -1
+        let mut index = 0
+        while index < size {
+            let ch = url_byte(reference, index)
+            if ch == 58 {
+                colon = index
+                break
+            }
+            if ch == 47 || ch == 63 || ch == 35 {
+                break
+            }
+            index += 1
+        }
+        if colon > 0 && url_is_alpha(url_byte(reference, 0)) {
+            let mut valid = true
+            let mut cursor = 1
+            while cursor < colon {
+                if !url_is_scheme_char(url_byte(reference, cursor)) {
+                    valid = false
+                }
+                cursor += 1
+            }
+            if valid {
+                return Url.parse(reference)
+            }
+        }
+
+        if reference.len >= 2 && url_starts_with_at(reference, 0, "//", size) {
+            if !self.has_authority {
+                return Err(UrlErr.InvalidRelativeUrl)
+            }
+            return Url.parse(self.scheme ++ ":" ++ reference)
+        }
+        if !self.has_authority {
+            return Err(UrlErr.InvalidRelativeUrl)
+        }
+
+        let tail = url_parse_tail(reference, 0, size)
+        let mut output_path = self.path
+        let mut output_query = self.raw_query
+        if tail.path != "" {
+            if url_byte(tail.path, 0) == 47 {
+                output_path = url_remove_dot_segments(tail.path)
+            } else {
+                let base_path = if self.path == "" { "/" } else { self.path }
+                let slash = url_find_last_char(base_path, 47, 0, url_size(base_path))
+                let prefix = if slash >= 0 { url_slice(base_path, 0, slash + 1) } else { "" }
+                output_path = url_remove_dot_segments(prefix ++ tail.path)
+            }
+            output_query = tail.query orelse ""
+        } else if tail.query != None {
+            output_query = tail.query orelse ""
+        }
+        return Ok(Url {
+            scheme: self.scheme, username: self.username, password: self.password,
+            host: self.host, port: self.port, path: output_path,
+            raw_query: output_query, fragment: tail.fragment, has_authority: true,
+        })
+    }
+
+    pub fn query_params(self) -> Result[QueryParams, UrlErr] {
+        return QueryParams.parse(self.raw_query)
+    }
+}
+
+fn url_remove_last_segment(path: String) -> String {
+    let slash = url_find_last_char(path, 47, 0, url_size(path))
+    if slash < 0 {
+        return ""
+    }
+    return url_slice(path, 0, slash)
+}
+
+fn url_remove_dot_segments(path: String) -> String {
+    let mut input = path
+    let mut output = ""
+    while input != "" {
+        let size = url_size(input)
+        if url_starts_with_at(input, 0, "../", size) {
+            input = url_slice(input, 3, size)
+        } else if url_starts_with_at(input, 0, "./", size) {
+            input = url_slice(input, 2, size)
+        } else if url_starts_with_at(input, 0, "/./", size) {
+            input = "/" ++ url_slice(input, 3, size)
+        } else if input == "/." {
+            input = "/"
+        } else if url_starts_with_at(input, 0, "/../", size) {
+            input = "/" ++ url_slice(input, 4, size)
+            output = url_remove_last_segment(output)
+        } else if input == "/.." {
+            input = "/"
+            output = url_remove_last_segment(output)
+        } else if input == "." || input == ".." {
+            input = ""
+        } else {
+            let start = if url_byte(input, 0) == 47 { 1 } else { 0 }
+            let slash = url_find_char(input, 47, start, size)
+            if slash < 0 {
+                output = output ++ input
+                input = ""
+            } else {
+                output = output ++ url_slice(input, 0, slash)
+                input = url_slice(input, slash, size)
+            }
+        }
+    }
+    return output
+}
+
+fn url_is_unreserved(ch: i64) -> bool {
+    return url_is_alpha(ch) || url_is_digit(ch) || ch == 45 || ch == 46 || ch == 95 || ch == 126
+}
+
+fn url_push_percent(buffer: i64, byte: i64) -> void {
+    let digits = "0123456789ABCDEF"
+    unsafe {
+        keel_buf_push_byte(buffer, 37)
+        keel_buf_push_byte(buffer, keel_str_byte_at(digits, (byte / 16) % 16))
+        keel_buf_push_byte(buffer, keel_str_byte_at(digits, byte % 16))
+    }
+}
+
+pub fn percent_encode(text: String) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let size = url_size(text)
+    let mut index = 0
+    while index < size {
+        let ch = url_byte(text, index)
+        if url_is_unreserved(ch) {
+            unsafe { keel_buf_push_byte(buffer, ch) }
+        } else {
+            url_push_percent(buffer, ch)
+        }
+        index += 1
+    }
+    return url_snapshot(buffer)
+}
+
+pub fn percent_decode(text: String) -> Result[String, UrlErr] {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let size = url_size(text)
+    let mut index = 0
+    while index < size {
+        let ch = url_byte(text, index)
+        if ch == 37 {
+            if index + 2 >= size {
+                return Err(UrlErr.InvalidPercentEncoding)
+            }
+            let high = url_byte(text, index + 1)
+            let low = url_byte(text, index + 2)
+            if !url_is_hex(high) || !url_is_hex(low) {
+                return Err(UrlErr.InvalidPercentEncoding)
+            }
+            let byte = url_hex_value(high) * 16 + url_hex_value(low)
+            if byte == 0 {
+                return Err(UrlErr.InvalidPercentEncoding)
+            }
+            unsafe { keel_buf_push_byte(buffer, byte) }
+            index += 3
+        } else {
+            unsafe { keel_buf_push_byte(buffer, ch) }
+            index += 1
+        }
+    }
+    return Ok(url_snapshot(buffer))
+}
+
+pub fn query_escape(text: String) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let size = url_size(text)
+    let mut index = 0
+    while index < size {
+        let ch = url_byte(text, index)
+        if ch == 32 {
+            unsafe { keel_buf_push_byte(buffer, 43) }
+        } else if url_is_unreserved(ch) {
+            unsafe { keel_buf_push_byte(buffer, ch) }
+        } else {
+            url_push_percent(buffer, ch)
+        }
+        index += 1
+    }
+    return url_snapshot(buffer)
+}
+
+pub fn query_unescape(text: String) -> Result[String, UrlErr] {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let size = url_size(text)
+    let mut index = 0
+    while index < size {
+        let ch = url_byte(text, index)
+        if ch == 43 {
+            unsafe { keel_buf_push_byte(buffer, 32) }
+            index += 1
+        } else if ch == 37 {
+            if index + 2 >= size {
+                return Err(UrlErr.InvalidPercentEncoding)
+            }
+            let high = url_byte(text, index + 1)
+            let low = url_byte(text, index + 2)
+            if !url_is_hex(high) || !url_is_hex(low) {
+                return Err(UrlErr.InvalidPercentEncoding)
+            }
+            let byte = url_hex_value(high) * 16 + url_hex_value(low)
+            if byte == 0 {
+                return Err(UrlErr.InvalidPercentEncoding)
+            }
+            unsafe { keel_buf_push_byte(buffer, byte) }
+            index += 3
+        } else {
+            unsafe { keel_buf_push_byte(buffer, ch) }
+            index += 1
+        }
+    }
+    return Ok(url_snapshot(buffer))
+}
+
+struct QParam {
+    key: String,
+    value: String,
+}
+
+pub struct QueryParams {
+    entries: Vec[QParam],
+}
+
+impl QueryParams {
+    pub fn create() -> QueryParams {
+        return QueryParams { entries: Vec[QParam].create() }
+    }
+
+    pub fn parse(raw: String) -> Result[QueryParams, UrlErr] {
+        let params = QueryParams.create()
+        let size = url_size(raw)
+        let mut start = 0
+        while start <= size {
+            let mut end = url_find_char(raw, 38, start, size)
+            if end < 0 {
+                end = size
+            }
+            if end > start {
+                let equals = url_find_char(raw, 61, start, end)
+                let key_end = if equals >= 0 { equals } else { end }
+                let key = query_unescape(url_slice(raw, start, key_end)) catch |error| {
+                    params.destroy()
+                    return Err(error)
+                }
+                let value = if equals >= 0 {
+                    query_unescape(url_slice(raw, equals + 1, end)) catch |error| {
+                        params.destroy()
+                        return Err(error)
+                    }
+                } else {
+                    ""
+                }
+                params.entries.push(QParam { key: key, value: value })
+            }
+            if end == size {
+                break
+            }
+            start = end + 1
+        }
+        return Ok(params)
+    }
+
+    pub fn get(self, key: String) -> Option[String] {
+        let mut index = 0
+        while index < self.entries.len() {
+            let entry = self.entries.get(index) orelse { return None }
+            if entry.key == key {
+                return Some(entry.value)
+            }
+            index += 1
+        }
+        return None
+    }
+
+    pub fn get_all(self, key: String) -> Vec[String] {
+        let values = Vec[String].create()
+        let mut index = 0
+        while index < self.entries.len() {
+            let entry = self.entries.get(index) orelse { break }
+            if entry.key == key {
+                values.push(entry.value)
+            }
+            index += 1
+        }
+        return values
+    }
+
+    pub fn has(self, key: String) -> bool {
+        return match self.get(key) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn set(self, key: String, value: String) -> void {
+        let mut found = false
+        let mut index = 0
+        while index < self.entries.len() {
+            let entry = self.entries.get(index) orelse { break }
+            if entry.key == key {
+                if !found {
+                    let _ = self.entries.set(index, QParam { key: entry.key, value: value })
+                    found = true
+                    index += 1
+                } else {
+                    let _ = self.entries.remove(index)
+                }
+            } else {
+                index += 1
+            }
+        }
+        if !found {
+            self.entries.push(QParam { key: key, value: value })
+        }
+    }
+
+    pub fn append(self, key: String, value: String) -> void {
+        self.entries.push(QParam { key: key, value: value })
+    }
+
+    pub fn remove(self, key: String) -> void {
+        let mut index = 0
+        while index < self.entries.len() {
+            let entry = self.entries.get(index) orelse { break }
+            if entry.key == key {
+                let _ = self.entries.remove(index)
+            } else {
+                index += 1
+            }
+        }
+    }
+
+    pub fn encode(self) -> String {
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        let mut index = 0
+        while index < self.entries.len() {
+            let entry = self.entries.get(index) orelse { break }
+            if index > 0 {
+                unsafe { keel_buf_push_byte(buffer, 38) }
+            }
+            unsafe { keel_buf_push_str(buffer, query_escape(entry.key)) }
+            unsafe { keel_buf_push_byte(buffer, 61) }
+            unsafe { keel_buf_push_str(buffer, query_escape(entry.value)) }
+            index += 1
+        }
+        return url_snapshot(buffer)
+    }
+
+    pub fn destroy(self) -> void {
+        self.entries.destroy()
+    }
+}

@@ -1,0 +1,187 @@
+//! Ergonomic signal handling over the process-wide std.os shutdown watcher.
+//!
+//! This module binds the same runtime ABI as `std.os.SignalWatcher` instead of
+//! importing `std.os`: the compiler keeps one global type namespace, and the
+//! `std.text` types reachable through `std.os` collide with `std.regex`
+//! (`Regex`, `Scalar`, `Fragment`, `RegexCompiler`). Importing `std.os` here
+//! would make it impossible to use `std.signal` and `std.regex` together.
+
+package std.signal
+
+import std.task.{monotonic_now_ns}
+
+extern "c" fn keel_signal_watch_shutdown() -> i64
+extern "c" fn keel_signal_wait_current(watcher: i64, deadline_ns: i64) -> i64
+extern "c" fn keel_signal_trigger_for_test(watcher: i64, sig: i32) -> i32
+extern "c" fn keel_signal_close(watcher: i64) -> void
+
+pub enum Signal {
+    SigHup,
+    SigInt,
+    SigQuit,
+    SigTerm,
+    SigUsr1,
+    SigUsr2,
+    Other(i64),
+}
+
+pub enum SignalErr {
+    Busy,
+    Canceled,
+    Closed,
+    InvalidSignal,
+    System,
+}
+
+@cfg(target_os: "macos")
+fn usr1_number() -> i64 { return 30 }
+@cfg(target_os: "macos")
+fn usr2_number() -> i64 { return 31 }
+@cfg(target_os: "linux")
+fn usr1_number() -> i64 { return 10 }
+@cfg(target_os: "linux")
+fn usr2_number() -> i64 { return 12 }
+@cfg(target_os: "windows")
+fn usr1_number() -> i64 { return 10 }
+@cfg(target_os: "windows")
+fn usr2_number() -> i64 { return 12 }
+
+pub fn signal_from_num(num: i64) -> Signal {
+    if num == 1 { return Signal.SigHup }
+    if num == 2 { return Signal.SigInt }
+    if num == 3 { return Signal.SigQuit }
+    if num == 15 { return Signal.SigTerm }
+    if num == usr1_number() { return Signal.SigUsr1 }
+    if num == usr2_number() { return Signal.SigUsr2 }
+    return Signal.Other(num)
+}
+
+pub fn signal_to_num(sig: Signal) -> i64 {
+    return match sig {
+        Signal.SigHup => 1,
+        Signal.SigInt => 2,
+        Signal.SigQuit => 3,
+        Signal.SigTerm => 15,
+        Signal.SigUsr1 => usr1_number(),
+        Signal.SigUsr2 => usr2_number(),
+        Signal.Other(num) => num,
+    }
+}
+
+pub fn signal_name(sig: Signal) -> String {
+    return match sig {
+        Signal.SigHup => "SIGHUP",
+        Signal.SigInt => "SIGINT",
+        Signal.SigQuit => "SIGQUIT",
+        Signal.SigTerm => "SIGTERM",
+        Signal.SigUsr1 => "SIGUSR1",
+        Signal.SigUsr2 => "SIGUSR2",
+        Signal.Other(_) => "SIGOTHER",
+    }
+}
+
+fn signal_error(status: i64) -> SignalErr {
+    return match status {
+        -2 => SignalErr.InvalidSignal,
+        -3 => SignalErr.Busy,
+        -4 => SignalErr.Canceled,
+        -5 => SignalErr.Closed,
+        _ => SignalErr.System,
+    }
+}
+
+struct SignalWatcher {
+    handle: i64,
+}
+
+impl SignalWatcher {
+    fn watch_shutdown() -> Result[SignalWatcher, SignalErr] {
+        let handle = unsafe { keel_signal_watch_shutdown() }
+        if handle < 0 {
+            return Err(signal_error(handle))
+        }
+        return Ok(SignalWatcher { handle: handle })
+    }
+
+    fn wait(self, deadline_ns: i64) -> Result[Option[i64], SignalErr] {
+        let signal_num = unsafe { keel_signal_wait_current(self.handle, deadline_ns) }
+        if signal_num < 0 {
+            return Err(signal_error(signal_num))
+        }
+        if signal_num == 0 {
+            return Ok(None)
+        }
+        return Ok(Some(signal_num))
+    }
+
+    fn trigger_for_test(self, sig: i64) -> Result[void, SignalErr] {
+        if sig < 1 || sig > 255 {
+            return Err(SignalErr.InvalidSignal)
+        }
+        let status = unsafe { keel_signal_trigger_for_test(self.handle, sig as i32) }
+        if status < 0 {
+            return Err(signal_error(status as i64))
+        }
+        return Ok(void)
+    }
+
+    fn close(self) -> void {
+        unsafe { keel_signal_close(self.handle) }
+    }
+}
+
+pub struct ShutdownSignal {
+    watcher: SignalWatcher,
+}
+
+impl ShutdownSignal {
+    pub fn watch() -> Result[ShutdownSignal, SignalErr] {
+        let watcher = SignalWatcher.watch_shutdown() catch |error| {
+            return Err(error)
+        }
+        return Ok(ShutdownSignal { watcher: watcher })
+    }
+
+    pub fn wait(self) -> Result[Signal, SignalErr] {
+        let value = self.watcher.wait(0) catch |error| {
+            return Err(error)
+        }
+        let signal_num = value orelse { return Err(SignalErr.Canceled) }
+        return Ok(signal_from_num(signal_num))
+    }
+
+    pub fn wait_timeout_ms(self, timeout_ms: i64) -> Result[Option[Signal], SignalErr] {
+        if timeout_ms < 0 {
+            return Err(SignalErr.InvalidSignal)
+        }
+        let now = monotonic_now_ns()
+        if timeout_ms > (9223372036854775807 - now) / 1000000 {
+            return Err(SignalErr.System)
+        }
+        let deadline = now + timeout_ms * 1000000
+        let value = self.watcher.wait(deadline) catch |error| {
+            return Err(error)
+        }
+        return match value {
+            Some(signal_num) => Ok(Some(signal_from_num(signal_num))),
+            None => Ok(None),
+        }
+    }
+
+    pub fn trigger_for_test(self, sig: Signal) -> Result[void, SignalErr] {
+        // The runtime test hook only synthesizes SIGINT and SIGTERM; every
+        // other value is reported as InvalidSignal.
+        let signal_num = signal_to_num(sig)
+        if signal_num < 1 || signal_num > 255 {
+            return Err(SignalErr.InvalidSignal)
+        }
+        self.watcher.trigger_for_test(signal_num) catch |error| {
+            return Err(error)
+        }
+        return Ok(void)
+    }
+
+    pub fn close(self) -> void {
+        self.watcher.close()
+    }
+}
