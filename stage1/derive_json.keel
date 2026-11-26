@@ -43,11 +43,20 @@ fn json_recipe_support(st: CompilerState) {
     collect_signatures(st, start, ivec_new())
 }
 
+fn json_vec_element(st: CompilerState, ty: i64) -> i64 {
+    if aggregate_kind(st, ty) != 1 || !str_eq(aggregate_base_name(st, ty), "Vec") { return -1 }
+    let args: i64 = aggregate_arguments(st, ty)
+    if ivec_len(args) != 1 { return -1 }
+    return ivec_get(args, 0)
+}
+
 fn json_recipe_type(st: CompilerState, ty: i64) -> bool {
     if ty >= 0 && ty <= 4 && ty != 3 { return true }
-    if ty == 8 || ty == 11 || ty == 12 { return true }
+    if ty >= 6 && ty <= 15 && ty != 17 && ty != 18 { return true }
     let kind: i64 = aggregate_kind(st, ty)
     if kind == 4 { return json_recipe_type(st, type_component(st, ty, 0)) }
+    let element: i64 = json_vec_element(st, ty)
+    if element >= 0 { return json_recipe_type(st, element) }
     return kind >= 1 && kind <= 3 && aggregate_arguments(st, ty) == 0 &&
         has_derive_recipe(st, ivec_get(aggregate_entry(st, ty), 0) - 1, "Json")
 }
@@ -71,7 +80,23 @@ fn json_write_call(key: String, field: String, element: String, value: String) -
     return "builder.field_" ++ field ++ "(" ++ kir_quote(key) ++ ", " ++ value ++ ")\n"
 }
 
+fn json_write_vec(st: CompilerState, out: i64, element: i64, key: String, value: String, depth: i64) {
+    let suffix: String = i64_text(depth)
+    let element_name: String = bmeta_type(st, element)
+    let element_code: i64 = buf_new()
+    json_write_value(st, element_code, element, "", "__json_item" ++ suffix, depth + 1)
+    let array: String = "({ let mut builder = JsonBuilder.create()\nbuilder.begin_array()\n" ++
+        "let mut __json_index" ++ suffix ++ " = 0\n" ++
+        "while __json_index" ++ suffix ++ " < " ++ value ++ ".len() {\n" ++
+        "let __json_item" ++ suffix ++ ": " ++ element_name ++ " = " ++ value ++ ".iter_get(__json_index" ++ suffix ++ ")\n" ++
+        buf_as_str(element_code) ++
+        "__json_index" ++ suffix ++ " += 1\n}\nbuilder.end_array()\n" ++
+        "let __json_array" ++ suffix ++ " = builder.finish()\nbuilder.close()\n__json_array" ++ suffix ++ " })"
+    buf_push_str(out, json_write_call(key, "raw", "raw", array))
+}
+
 fn json_write_value(st: CompilerState, out: i64, ty: i64, key: String, value: String, depth: i64) {
+    let vec_element: i64 = json_vec_element(st, ty)
     if aggregate_kind(st, ty) == 4 {
         let binding: String = "__json_item" ++ i64_text(depth)
         buf_push_str(out, "match " ++ value ++ " {\nSome(" ++ binding ++ ") => {\n")
@@ -83,16 +108,20 @@ fn json_write_value(st: CompilerState, out: i64, ty: i64, key: String, value: St
         buf_push_str(out, json_write_call(key, "str", "str", value))
     } else if ty == 2 {
         buf_push_str(out, json_write_call(key, "bool", "bool", value))
-    } else if ty == 0 || ty == 8 {
+    } else if ty == 0 || ty == 6 || ty == 7 || ty == 8 || ty == 9 || ty == 10 || ty == 13 {
         buf_push_str(out, json_write_call(key, "i64", "i64", value ++ " as i64"))
-    } else if ty == 4 {
+    } else if ty == 4 || ty == 15 {
+        let mut number: String = value
+        if ty == 15 { number = value ++ " as f64" }
         if str_eq(key, "") {
-            buf_push_str(out, "__keel_json_elem_f64(builder, " ++ value ++ ")\n")
+            buf_push_str(out, "__keel_json_elem_f64(builder, " ++ number ++ ")\n")
         } else {
-            buf_push_str(out, json_write_call(key, "f64", "raw", value))
+            buf_push_str(out, json_write_call(key, "f64", "raw", number))
         }
-    } else if ty == 11 || ty == 12 {
+    } else if ty == 11 || ty == 12 || ty == 14 {
         buf_push_str(out, json_write_call(key, "raw", "raw", "f\"{" ++ value ++ "}\""))
+    } else if vec_element >= 0 {
+        json_write_vec(st, out, vec_element, key, value, depth)
     } else {
         buf_push_str(out, json_write_call(key, "raw", "raw", value ++ ".to_json()"))
     }
@@ -137,21 +166,37 @@ fn json_read_checked(call: String, path: String) -> String {
     return "(" ++ call ++ " catch |error| { return Err(__keel_json_problem(error, " ++ kir_quote(path) ++ ")) })"
 }
 
+fn json_read_range(st: CompilerState, ty: i64, path: String, read: String, condition: String) -> String {
+    if !str_eq(condition, "") {
+        return "({ let number = " ++ json_read_checked(read, path) ++ "\nif " ++ condition ++
+            " { return Err(" ++ kir_quote(path ++ ": JSON number out of range") ++ ") }\nnumber as " ++ bmeta_type(st, ty) ++ "\n})"
+    }
+    return json_read_checked(read, path) ++ " as " ++ bmeta_type(st, ty)
+}
+
 fn json_read_value(st: CompilerState, ty: i64, path: String) -> String {
     if ty == 0 { return json_read_checked("cursor.read_i64()", path) }
     if ty == 1 { return json_read_checked("cursor.read_string()", path) }
     if ty == 2 { return json_read_checked("cursor.read_bool()", path) }
     if ty == 4 { return json_read_checked("cursor.read_f64()", path) }
     if ty == 12 { return json_read_checked("__keel_json_read_unsigned(cursor)", path) }
-    if ty == 8 || ty == 11 {
-        let mut read: String = "cursor.read_i64()"
-        let mut invalid: String = "number < -2147483648 || number > 2147483647"
-        if ty == 11 {
-            read = "__keel_json_read_unsigned(cursor)"
-            invalid = "number > 4294967295"
-        }
-        return "({ let number = " ++ json_read_checked(read, path) ++ "\nif " ++ invalid ++
-            " { return Err(" ++ kir_quote(path ++ ": JSON number out of range") ++ ") }\nnumber as " ++ bmeta_type(st, ty) ++ "\n})"
+    if ty == 6 { return json_read_range(st, ty, path, "cursor.read_i64()", "number < -128 || number > 127") }
+    if ty == 7 { return json_read_range(st, ty, path, "cursor.read_i64()", "number < -32768 || number > 32767") }
+    if ty == 8 { return json_read_range(st, ty, path, "cursor.read_i64()", "number < -2147483648 || number > 2147483647") }
+    if ty == 13 { return json_read_range(st, ty, path, "cursor.read_i64()", "") }
+    if ty == 9 { return json_read_range(st, ty, path, "__keel_json_read_unsigned(cursor)", "number > 255") }
+    if ty == 10 { return json_read_range(st, ty, path, "__keel_json_read_unsigned(cursor)", "number > 65535") }
+    if ty == 11 { return json_read_range(st, ty, path, "__keel_json_read_unsigned(cursor)", "number > 4294967295") }
+    if ty == 14 { return json_read_range(st, ty, path, "cursor.read_i64()", "number < 0") }
+    if ty == 15 { return "(" ++ json_read_checked("cursor.read_f64()", path) ++ " as f32)" }
+    let vec_element: i64 = json_vec_element(st, ty)
+    if vec_element >= 0 {
+        return "({ let mut __json_vec = " ++ bmeta_type(st, ty) ++ ".create()\n" ++
+            json_read_checked("cursor.expect_array_start()", path) ++ "\n" ++
+            "while " ++ json_read_checked("cursor.next_array_elem()", path) ++ " {\n" ++
+            "let __json_element: " ++ bmeta_type(st, vec_element) ++ " = " ++
+            json_read_value(st, vec_element, path ++ "[]") ++ "\n" ++
+            "__json_vec.push(__json_element)\n}\n__json_vec })"
     }
     if aggregate_kind(st, ty) == 4 {
         return "(if cursor.is_null() {\n" ++ json_read_checked("cursor.read_null()", path) ++ "\nNone\n} else {\nSome(" ++

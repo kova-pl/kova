@@ -1757,17 +1757,13 @@ fn builtin_comparable_type(st: CompilerState, ty: i64) -> bool {
 
 fn parse_builtin_assert_eq(st: CompilerState, pos: i64) -> String {
     let operands: i64 = operand_list()
-    let first_pos: i64 = cur_pos(st)
-    parse_typed_operand(st, operands, -1)
-    flow_value_use(st, first_pos, svec_get(ivec_get(operands, 0), 0), get_last_ty(st), 8)
-    let second_pos: i64 = cur_pos(st)
-    if consume_kind(st, 44) { parse_typed_operand(st, operands, -1) }
+    capture_operand(st, operands, -1, true)
+    if consume_kind(st, 44) { capture_operand(st, operands, -1, true) }
     let _close: bool = expect_kind(st, 41, "`)` after `assert_eq(`")
     let argc: i64 = svec_len(ivec_get(operands, 0))
     check_call_arity(st, pos, "assert_eq", 2, argc)
     set_last_ty(st, 3)
     if argc != 2 { return "(void)" }
-    flow_value_use(st, second_pos, svec_get(ivec_get(operands, 0), 1), get_last_ty(st), 8)
     let types: i64 = ivec_get(operands, 2)
     let mut left_ty: i64 = ivec_get(types, 0)
     let mut right_ty: i64 = ivec_get(types, 1)
@@ -1785,6 +1781,8 @@ fn parse_builtin_assert_eq(st: CompilerState, pos: i64) -> String {
     }
     coerce_operand(st, operands, 0, pos, left_ty, "`assert_eq` argument 1")
     coerce_operand(st, operands, 1, pos, left_ty, "`assert_eq` argument 2")
+    flow_value_use(st, pos, svec_get(ivec_get(operands, 0), 0), left_ty, 8)
+    flow_value_use(st, pos, svec_get(ivec_get(operands, 0), 1), left_ty, 8)
     emit_operand_preludes(st, operands, -1)
     let left: String = svec_get(ivec_get(operands, 0), 0)
     let right: String = svec_get(ivec_get(operands, 0), 1)
@@ -6216,18 +6214,22 @@ fn parse_branch_hint(st: CompilerState) -> String {
 }
 
 fn format_template_operand(st: CompilerState, pos: i64, ty: i64, operands: i64) -> i64 {
+    return format_template_call(st, pos, ty, operands, "to_string")
+}
+
+fn format_template_call(st: CompilerState, pos: i64, ty: i64, operands: i64, name: String) -> i64 {
     let owner: i64 = pointee_type(st, ty)
     let kind: i64 = aggregate_kind(st, owner)
     if kind < 1 || kind > 3 { return ty }
     let values: i64 = ivec_get(operands, 0)
     let index: i64 = svec_len(values) - 1
     let value: String = svec_get(values, index)
-    let method: i64 = container_method(st, pos, value, owner, "to_string")
+    let method: i64 = container_method(st, pos, value, owner, name)
     if method < 0 || !has_receiver(st, method) || ivec_len(fn_param_types(st, method)) != 1 ||
-        fn_ret(st, method) != 1 || container_mut_receiver(st, method) || receiver_moves(ivec_get(st.fn_moves, method), "to_string") {
+        fn_ret(st, method) != 1 || container_mut_receiver(st, method) || receiver_moves(ivec_get(st.fn_moves, method), name) {
         return ty
     }
-    let _ok: bool = validate_container_method(st, pos, method, "to_string", owner, 1)
+    let _ok: bool = validate_container_method(st, pos, method, name, owner, 1)
     svec_set(values, index, container_call(st, method, value, ""))
     ivec_set(ivec_get(operands, 2), index, 1)
     return 1
@@ -6269,12 +6271,25 @@ fn parse_template(st: CompilerState) -> String {
             set_last_ty(st, -1)
             return "(void)"
         }
-        let spec: String = peek_text(st)
-        if str_eq(tag, "f") && str_eq(spec, "") && !template_accepts(ty, spec) {
-            ty = format_template_operand(st, hole, ty, operands)
+        let mut spec: String = peek_text(st)
+        let mut reported: bool = false
+        if str_eq(tag, "f") && !template_accepts(ty, spec) {
+            if str_eq(spec, "?") {
+                let converted: i64 = format_template_call(st, hole, ty, operands, "debug_str")
+                if converted == 1 {
+                    ty = 1
+                    spec = ""
+                } else {
+                    report_error_at(st, hole, "E0833", "`{...:?}` requires a `debug_str` method for `" ++
+                        type_name(st, ty) ++ "`; add `@derive(Debug)`")
+                    reported = true
+                }
+            } else if str_eq(spec, "") {
+                ty = format_template_operand(st, hole, ty, operands)
+            }
         }
         write_state_cell(st.template_depth, depth)
-        if ty >= 0 && (!template_accepts(ty, spec) || (str_eq(tag, "sql") && !str_eq(spec, ""))) {
+        if !reported && ty >= 0 && (!template_accepts(ty, spec) || (str_eq(tag, "sql") && !str_eq(spec, ""))) {
             report_error_at(st, hole, "E0833", "invalid template parameter or format for " ++ type_name(st, ty))
         }
         let _spec: i64 = svec_push(specs, spec)
