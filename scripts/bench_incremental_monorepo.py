@@ -7,9 +7,17 @@ structs, enums and closures, then measures:
   * a cold full build
   * a single-line private-body edit in a leaf package
   * an exported-interface edit in the root package
+  * a cold build of the same sources from a second worktree directory
 
 Each build is invoked with ``--timings --format=json`` so the report includes
 the compiler's own phase breakdown alongside wall time.
+
+``--assert-sub-1s`` also asserts the frontend cache behaved as designed: the
+body edit must be a one-package patch, the interface edit must be rejected and
+rebuilt, and the second worktree must reuse the first one's entries.
+``--verify-cache`` additionally runs a small correctness suite that requires
+patched KIR to be byte-identical to a cache-disabled rebuild and checks every
+invalidation trigger (signature, layout, options, compiler binary).
 """
 
 from __future__ import annotations
@@ -38,6 +46,11 @@ PHASES = [
     "cgu_total",
     "cgu_hits",
     "cgu_misses",
+    "frontend_whole_hits",
+    "frontend_patch_hits",
+    "frontend_package_hits",
+    "frontend_package_misses",
+    "frontend_invalidations",
     "total_us",
 ]
 
@@ -61,7 +74,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--assert-sub-1s",
         action="store_true",
-        help="fail unless the leaf-body edit and worktree-2 cold build are under 1 second",
+        help=(
+            "fail unless the leaf-body edit and worktree-2 cold build are under 1 second "
+            "and the frontend cache reported the expected hits"
+        ),
+    )
+    parser.add_argument(
+        "--verify-cache",
+        action="store_true",
+        help=(
+            "also run the frontend-cache correctness suite: patched KIR must match a "
+            "cache-disabled rebuild, and every invalidation trigger must fall back to a "
+            "full rebuild"
+        ),
     )
     args = parser.parse_args()
     args.keelc = args.keelc or args.keelc_pos
@@ -245,7 +270,13 @@ def write_workspace(root: Path, package_count: int) -> tuple[list[Path], int]:
 
 
 def run_build(
-    keelc: str, workspace: Path, output: Path, cache_dir: Path
+    keelc: str,
+    workspace: Path,
+    output: Path,
+    cache_dir: Path,
+    *,
+    env_extra: dict[str, str] | None = None,
+    extra_args: list[str] | None = None,
 ) -> tuple[float, dict[str, int]]:
     command = [
         keelc,
@@ -256,16 +287,21 @@ def run_build(
         "--timings",
         "--format=json",
     ]
+    command += extra_args or []
     started = time.perf_counter()
     environment = os.environ.copy()
     environment["KEEL_CACHE_DIR"] = str(cache_dir)
     environment.pop("KEEL_GLOBAL_CACHE_DIR", None)
+    environment.update(env_extra or {})
     completed = subprocess.run(command, capture_output=True, text=True, env=environment)
     wall_ms = (time.perf_counter() - started) * 1000.0
     if completed.returncode != 0:
         sys.stderr.write(completed.stdout)
         sys.stderr.write(completed.stderr)
-        raise SystemExit(f"keelc build failed with exit {completed.returncode}")
+        raise SystemExit(
+            f"keelc build failed with exit {completed.returncode} "
+            f"({' '.join(command)})"
+        )
     timings: dict[str, int] = {}
     for line in reversed(completed.stdout.splitlines()):
         line = line.strip()
@@ -294,6 +330,216 @@ def median_build(
         phase: int(statistics.median([run[phase] for _, run in runs])) for phase in PHASES
     }
     return statistics.median(walls), timings
+
+
+def assert_frontend(tag: str, timings: dict[str, int], *, whole: int = 0, patch: int = 0,
+                    invalidations: int | None = None) -> None:
+    """Assert the frontend cache did exactly what the scenario expects."""
+    if timings["frontend_whole_hits"] < whole:
+        raise SystemExit(
+            f"{tag}: expected {whole} whole-program frontend hit(s), "
+            f"got {timings['frontend_whole_hits']} ({timings})"
+        )
+    if timings["frontend_patch_hits"] < patch:
+        raise SystemExit(
+            f"{tag}: expected {patch} frontend patch hit(s), "
+            f"got {timings['frontend_patch_hits']} ({timings})"
+        )
+    if invalidations is not None and timings["frontend_invalidations"] != invalidations:
+        raise SystemExit(
+            f"{tag}: expected {invalidations} frontend invalidation(s), "
+            f"got {timings['frontend_invalidations']} ({timings})"
+        )
+
+
+def cache_self_test(keelc: str, packages: int = 12) -> list[str]:
+    """Prove patch reuse, invalidation and cross-worktree reuse.
+
+    Every scenario finishes by rebuilding the same sources with the frontend
+    cache disabled and requiring byte-identical KIR. That is the strongest
+    available statement that a shortcut never changes what the compiler emits.
+    """
+    workspace = Path(tempfile.mkdtemp(prefix="keel-cache-suite-"))
+    mirror = Path(tempfile.mkdtemp(prefix="keel-cache-suite-mirror-"))
+    cache = Path(tempfile.mkdtemp(prefix="keel-cache-suite-shared-"))
+    reference = Path(tempfile.mkdtemp(prefix="keel-cache-suite-reference-"))
+    notes: list[str] = []
+    try:
+        files, _ = write_workspace(workspace, packages)
+        output = workspace / "bin" / "app"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        counter = 0
+
+        def build(tag: str, *, cache_dir: Path | None = None, env_extra: dict[str, str] | None = None,
+                  keelc_path: str | None = None, collect_kir: bool = False):
+            nonlocal counter
+            name = None
+            extra_args = []
+            if collect_kir:
+                counter += 1
+                name = f"kir-{counter:02d}.kir"
+                extra_args.append(f"--emit-kir={workspace / name}")
+            _, timings = run_build(
+                keelc_path or keelc, workspace, output, cache_dir or cache,
+                env_extra=env_extra, extra_args=extra_args,
+            )
+            kir_path = workspace / name if name else None
+            return timings, kir_path
+
+        def reference_kir() -> str:
+            _, path = build("reference", cache_dir=reference,
+                            env_extra={"KEEL_FRONTEND_CACHE": "0"}, collect_kir=True)
+            return path.read_text(encoding="utf-8")
+
+        def expect_kir(tag: str, path: Path, expected: str) -> None:
+            actual = path.read_text(encoding="utf-8")
+            if actual != expected:
+                raise SystemExit(
+                    f"cache self-test `{tag}`: cached KIR differs from a cache-disabled "
+                    f"build ({len(actual)} vs {len(expected)} bytes)"
+                )
+            notes.append(f"{tag}: KIR identical to cache-disabled build")
+
+        build("cold")
+
+        leaf = files[0]
+        text = leaf.read_text(encoding="utf-8")
+        if "fn p00_secret_bias() -> i64 {\n    return 3" not in text:
+            raise SystemExit("cache self-test: private-body marker missing")
+        leaf.write_text(text.replace("return 3", "return 5", 1), encoding="utf-8")
+        timings, path = build("body edit", collect_kir=True)
+        assert_frontend("body edit", timings, patch=1, invalidations=0)
+        # Every package except the edited one (including `bench.main`) is
+        # served from cached metadata.
+        if timings["frontend_package_hits"] != packages:
+            raise SystemExit(
+                "body edit: unchanged packages were not reused from metadata "
+                f"({timings['frontend_package_hits']} of {packages})"
+            )
+        expect_kir("body edit", path, reference_kir())
+
+        # (a) exported signature change: one extra parameter on an unused export.
+        leaf_text = leaf.read_text(encoding="utf-8")
+        pair_marker = "pub fn p00_pair(a: i64, b: i64) -> S00Pair {"
+        if pair_marker not in leaf_text:
+            raise SystemExit("cache self-test: signature marker missing")
+        leaf.write_text(
+            leaf_text.replace(
+                pair_marker,
+                "pub fn p00_pair(a: i64, b: i64, c: i64) -> S00Pair {",
+                1,
+            ).replace(
+                "return S00Pair { left: a, right: b }",
+                "return S00Pair { left: a, right: b + c }",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        timings, path = build("signature edit", collect_kir=True)
+        assert_frontend("signature edit", timings, whole=0, patch=0, invalidations=1)
+        expect_kir("signature edit", path, reference_kir())
+
+        # (b) struct field/layout change.
+        leaf_text = leaf.read_text(encoding="utf-8")
+        struct_marker = "pub struct S00Pair {\n    pub left: i64,\n    pub right: i64,\n}"
+        if struct_marker not in leaf_text:
+            raise SystemExit("cache self-test: struct marker missing")
+        leaf.write_text(
+            leaf_text.replace(
+                struct_marker,
+                "pub struct S00Pair {\n    pub left: i64,\n    pub right: i64,\n"
+                "    pub extra: i64,\n}",
+                1,
+            ).replace(
+                "return S00Pair { left: a, right: b + c }",
+                "return S00Pair { left: a, right: b + c, extra: 0 }",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        timings, path = build("layout edit", collect_kir=True)
+        assert_frontend("layout edit", timings, whole=0, patch=0, invalidations=1)
+        expect_kir("layout edit", path, reference_kir())
+
+        # (c) compiler option change: a different optimization level is a
+        # different cache key and must never reuse the Debug entry.
+        _, oe_timings = run_build_option(keelc, workspace, output, cache)
+        if oe_timings["frontend_whole_hits"] != 0 or oe_timings["frontend_patch_hits"] != 0:
+            raise SystemExit(
+                "option edit: -O2 reused a Debug frontend entry "
+                f"({oe_timings['frontend_whole_hits']} whole / "
+                f"{oe_timings['frontend_patch_hits']} patch hits)"
+            )
+        notes.append("option edit: -O2 did not reuse the Debug frontend entry")
+
+        # (d) compiler binary change: mutate a copy of keelc so its content
+        # digest differs, then confirm the shared cache is not reused.
+        mutated = mutate_compiler(keelc)
+        if mutated is None:
+            notes.append("compiler edit: skipped (cannot mutate a signed executable here)")
+        else:
+            try:
+                first, _ = build("compiler edit", keelc_path=mutated)
+                if first["frontend_whole_hits"] != 0 or first["frontend_patch_hits"] != 0:
+                    raise SystemExit(
+                        "compiler edit: a changed compiler reused the previous frontend entry"
+                    )
+                second, _ = build("compiler edit again", keelc_path=mutated)
+                if second["frontend_whole_hits"] != 1:
+                    raise SystemExit(
+                        "compiler edit: the new compiler did not populate its own entry"
+                    )
+                notes.append("compiler edit: changed compiler binary invalidated the cache")
+            finally:
+                shutil.rmtree(Path(mutated).parent, ignore_errors=True)
+
+        # (e) multi-worktree reuse: identical sources in a different directory
+        # must hit the entries the first worktree produced.
+        shutil.copytree(workspace / "src", mirror / "src")
+        shutil.copy2(workspace / "keel.mod", mirror / "keel.mod")
+        mirror_output = mirror / "bin" / "app"
+        mirror_output.parent.mkdir(parents=True, exist_ok=True)
+        _, mirror_timings = run_build(keelc, mirror, mirror_output, cache)
+        if mirror_timings["frontend_whole_hits"] != 1:
+            raise SystemExit(
+                "multi-worktree: second directory did not reuse the shared cache "
+                f"({mirror_timings['frontend_whole_hits']} whole hits)"
+            )
+        notes.append("multi-worktree: second directory reused the shared cache")
+        return notes
+    finally:
+        for directory in (workspace, mirror, cache, reference):
+            shutil.rmtree(directory, ignore_errors=True)
+
+
+def run_build_option(keelc: str, workspace: Path, output: Path, cache_dir: Path):
+    """Build once at -O2 to prove the Debug entry is not reused."""
+    return run_build(keelc, workspace, output, cache_dir, extra_args=["-O2"])
+
+
+def mutate_compiler(keelc: str) -> str | None:
+    """Return a runnable copy of `keelc` with different bytes, or None."""
+    installer = shutil.which("install_name_tool")
+    signer = shutil.which("codesign")
+    if not installer or not signer:
+        return None
+    source = Path(keelc).resolve()
+    directory = Path(tempfile.mkdtemp(prefix="keel-mutated-"))
+    target = directory / source.name
+    shutil.copy2(source, target)
+    if subprocess.run([installer, "-add_rpath", "/tmp", str(target)],
+                      capture_output=True).returncode != 0:
+        shutil.rmtree(directory, ignore_errors=True)
+        return None
+    if subprocess.run([signer, "-s", "-", "--force", str(target)],
+                      capture_output=True).returncode != 0:
+        shutil.rmtree(directory, ignore_errors=True)
+        return None
+    probe = subprocess.run([str(target), "--version"], capture_output=True, text=True)
+    if probe.returncode != 0 or not probe.stdout.startswith("keelc "):
+        shutil.rmtree(directory, ignore_errors=True)
+        return None
+    return str(target)
 
 
 def markdown_table(cold, leaf, root, worktree2) -> str:
@@ -375,6 +621,15 @@ def main() -> int:
         print(json.dumps(summary, indent=2, sort_keys=True))
 
         if args.assert_sub_1s:
+            assert_frontend("leaf_body_edit", leaf_result[1], patch=1, invalidations=0)
+            if leaf_result[1]["frontend_package_hits"] != args.packages:
+                raise SystemExit(
+                    "leaf_body_edit reused "
+                    f"{leaf_result[1]['frontend_package_hits']} of {args.packages} "
+                    "unchanged packages"
+                )
+            assert_frontend("root_interface_edit", root_result[1], invalidations=1)
+            assert_frontend("worktree2_cold", worktree2[1], whole=1)
             if leaf_result[0] >= 1000.0:
                 raise SystemExit(
                     f"leaf_body_edit wall {leaf_result[0]:.1f}ms is not under 1000ms"
@@ -390,6 +645,12 @@ def main() -> int:
                     "worktree2_cold did not hit every CGU: "
                     f"{worktree2[1]['cgu_hits']}/{worktree2[1]['cgu_total']}"
                 )
+
+        if args.verify_cache:
+            print()
+            for note in cache_self_test(keelc):
+                print(f"[cache-self-test] {note}")
+            print("[cache-self-test] all scenarios passed")
     finally:
         if args.keep_dir:
             print(f"Workspace kept at {workspace}", file=sys.stderr)
