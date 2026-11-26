@@ -115,20 +115,25 @@ fn serve_orders(ready: Channel) -> Result[void, HttpErr] {
     let mut orders = Counter.create("orders_created_total") catch |_| { return Err(HttpErr.Malformed) }
     ready.send(server.port()) catch |_| { return Err(HttpErr.InvalidPort) }
 
+    let span_name = "http.request"
     let mut served = 0
     while served < 4 {
         let request_mem = ArenaMgr.create(65536)
         defer request_mem.destroy()
+        let mut created = false
         with (mem: request_mem) {
             let conn = try server.accept_request()
-            let span = Span.start("http.request", "order-demo", fmt_i64(served + 1))
+            let span = Span.start(span_name, "order-demo", fmt_i64(served + 1))
             let response = svc.route(conn.request, orders, monotonic_now_ns())
             try conn.respond(response)
             demo_check("request span", span.finish() >= 0)
-            if response.status == 201 {
-                orders = orders.inc() catch |_| { return Err(HttpErr.Malformed) }
+            created = response.status == 201
+        }
+        if created {
+            orders = orders.inc() catch |_| { return Err(HttpErr.Malformed) }
+            with (mem: request_mem) {
                 print_str(logger.log_line(LogLevel.Info, "order created", LogFields.empty()
-                .field("span", LogValue.Text(span.name)).field("order_id", LogValue.Int(orders.value()))))
+                .field("span", LogValue.Text(span_name)).field("order_id", LogValue.Int(orders.value()))))
             }
         }
         served += 1
