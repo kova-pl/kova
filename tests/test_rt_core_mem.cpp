@@ -1,4 +1,5 @@
 #include "keel/runtime/rt_alloc.h"
+#include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
@@ -1439,6 +1440,39 @@ static void test_err_mgr_scope() {
           "pop restores the boundary handler");
 }
 
+static std::atomic<int> g_nested_err_inner_calls{0};
+
+static int64_t inner_depth_handler(void*, const char*, const char*, int64_t) {
+    g_nested_err_inner_calls.fetch_add(1);
+    return KEEL_TRAP_ISOLATE_TASK;
+}
+
+static int64_t nested_err_depth_body(void*) {
+    keel_err_mgr_push(inner_depth_handler, nullptr);
+    return trap_boom(nullptr);
+}
+
+static void test_nested_err_depth_restore() {
+    g_nested_err_inner_calls.store(0);
+    TrapProbe outer_probe;
+    TrapProbe boundary_probe;
+    keel_err_mgr_push(isolate_handler, &outer_probe);
+
+    int64_t trapped = -1;
+    check(keel_rt_trap_try_call(nested_err_depth_body, nullptr, isolate_handler, &boundary_probe,
+                                &trapped) == 0 &&
+              trapped == 1 && g_nested_err_inner_calls.load() == 1 &&
+              outer_probe.handler_calls == 0 && boundary_probe.handler_calls == 0,
+          "an isolated body may push and unwind a nested ErrorManager");
+
+    trapped = -1;
+    check(keel_rt_trap_try_call(trap_boom, nullptr, isolate_handler, &boundary_probe, &trapped) == 0 &&
+              trapped == 1 && g_nested_err_inner_calls.load() == 1 &&
+              outer_probe.handler_calls == 1,
+          "unwinding restores err_depth and never reuses the abandoned nested handler");
+    keel_err_mgr_pop();
+}
+
 #if !defined(_WIN32)
 static int lock_probe_fd = -1;
 
@@ -1474,10 +1508,55 @@ static void test_shared_write_lock_forces_abort() {
     check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 101,
           "holding a shared write lock forces PoisonAndAbort (exit 101)");
 }
+
+static int64_t recursively_trapping_handler(void*, const char*, const char*, int64_t) {
+    keel_trap("handler boom");
+    return KEEL_TRAP_ISOLATE_TASK;
+}
+
+static void test_recursive_trap_handler_aborts() {
+    const pid_t pid = fork();
+    check(pid >= 0, "fork recursive trap child");
+    if (pid == 0) {
+        int64_t trapped = 0;
+        keel_rt_trap_try_call(trap_boom, nullptr, recursively_trapping_handler, nullptr, &trapped);
+        _exit(0);
+    }
+    int status = 0;
+    check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 101,
+          "a trap raised by an ErrorManager handler forces PoisonAndAbort");
+}
+
+static int64_t yield_inside_isolation(void*) {
+    keel_coro_yield();
+    return 0;
+}
+
+static void suspend_inside_isolation_task(void*) {
+    TrapProbe probe;
+    int64_t trapped = 0;
+    keel_rt_trap_try_call(yield_inside_isolation, nullptr, isolate_handler, &probe, &trapped);
+}
+
+static void test_suspend_inside_isolation_aborts() {
+    const pid_t pid = fork();
+    check(pid >= 0, "fork isolation suspension child");
+    if (pid == 0) {
+        keel_local_sched_t* scheduler = keel_local_sched_create(1);
+        check(scheduler, "create scheduler for isolation suspension");
+        check(keel_local_sched_spawn(scheduler, suspend_inside_isolation_task, nullptr) == KEEL_SPAWN_OK,
+              "spawn isolation suspension task");
+        (void)keel_local_sched_wait_idle(scheduler, keel_monotonic_now_ns() + 5'000'000'000);
+        _exit(0);
+    }
+    int status = 0;
+    check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 101,
+          "a coroutine cannot suspend inside an active trap isolation boundary");
+}
 #endif
 
 struct BumpState {
-    alignas(16) unsigned char storage[4096]{};
+    alignas(64) unsigned char storage[4096]{};
     int64_t used = 0;
     int64_t limit = 4096;
     int allocs = 0;
@@ -1557,6 +1636,79 @@ static void test_custom_mem_manager() {
           "keel_arena_destroy routes tagged handles through the destroy hook");
 }
 
+static void test_custom_mem_collection_routing() {
+    BumpState bump;
+    const int64_t handle = keel_custom_mem_mgr_create(&bump, bump_alloc, bump_destroy, bump_used);
+    check(handle != 0, "create custom MemManager for collection routing");
+    void* active = reinterpret_cast<void*>(static_cast<uintptr_t>(handle));
+    keel_mem_push(active);
+
+    const int allocs_before = bump.allocs;
+    int64_t bytes = keel_bytes_create(32);
+    check(bytes != 0 && bump.allocs > allocs_before && keel_bytes_is_arena_backed(bytes) == 1,
+          "Bytes routes its header and storage through the custom allocator");
+    check(keel_bytes_append_str(bytes, "custom bytes") == 1 &&
+              keel_bytes_len(bytes) == 12 &&
+              std::memcmp(keel_bytes_data(bytes), "custom bytes", 12) == 0,
+          "Bytes grows and writes through custom-manager-backed storage");
+    const char* bytes_text = keel_bytes_to_str(bytes);
+    check(bytes_text && std::strcmp(bytes_text, "custom bytes") == 0,
+          "Bytes text conversion stays on the custom manager");
+
+    int64_t typed = keel_typed_buf_create(64, 64, 2);
+    check(typed != 0 && keel_typed_buf_is_arena_backed(typed) == 1 &&
+              keel_typed_buf_data(typed) % 64 == 0,
+          "TypedBuffer honors alignment through the custom allocator");
+    auto* values = reinterpret_cast<int64_t*>(static_cast<uintptr_t>(keel_typed_buf_data(typed)));
+    values[0] = 11;
+    values[1] = 22;
+    keel_typed_buf_set_len(typed, 2);
+    check(keel_typed_buf_reserve(typed, 8) == 1 &&
+              reinterpret_cast<int64_t*>(static_cast<uintptr_t>(keel_typed_buf_data(typed)))[0] == 11 &&
+              reinterpret_cast<int64_t*>(static_cast<uintptr_t>(keel_typed_buf_data(typed)))[1] == 22,
+          "TypedBuffer growth preserves contents and remains custom-backed");
+
+    int64_t buf = keel_buf_new();
+    check(buf != 0, "StringBuilder starts on the custom manager");
+    keel_buf_push_str(buf, "scoped");
+    keel_buf_push_i64(buf, 42);
+    check(std::strcmp(keel_buf_as_str(buf), "scoped42") == 0,
+          "StringBuilder reads back custom-manager-backed bytes");
+
+    keel_buf_free(buf);
+    keel_typed_buf_destroy(typed);
+    keel_bytes_destroy(bytes);
+    check(bump.destroys == 0, "destroying arena-backed collection handles never frees through the heap");
+    keel_mem_pop();
+    keel_custom_mem_mgr_destroy(handle);
+    check(keel_custom_mem_mgr_used(handle) == -1, "collection routing scope tears down cleanly");
+}
+
+static void test_custom_mem_descriptor_reuse() {
+    BumpState bump;
+    const size_t baseline = keel_custom_mem_mgr_live_count();
+    for (unsigned iteration = 0; iteration < 20'000; ++iteration) {
+        const int64_t handle = keel_custom_mem_mgr_create(&bump, bump_alloc, bump_destroy, bump_used);
+        check(handle != 0 && keel_custom_mem_mgr_live_count() == baseline + 1,
+              "each scope owns exactly one live descriptor");
+        keel_custom_mem_mgr_destroy(handle);
+        check(keel_custom_mem_mgr_live_count() == baseline,
+              "normal scope exit returns the descriptor slot");
+    }
+
+    std::vector<int64_t> handles;
+    handles.reserve(64);
+    for (unsigned i = 0; i < 64; ++i) {
+        handles.push_back(keel_custom_mem_mgr_create(&bump, bump_alloc, bump_destroy, bump_used));
+        check(handles.back() != 0, "slot table serves concurrent custom managers");
+    }
+    check(keel_custom_mem_mgr_live_count() == baseline + handles.size(),
+          "live descriptor accounting tracks nested custom managers");
+    for (int64_t handle : handles) keel_custom_mem_mgr_destroy(handle);
+    check(keel_custom_mem_mgr_live_count() == baseline,
+          "destroying all nested custom managers restores the baseline");
+}
+
 int main() {
     test_thread_exit_with_cached_and_live_arenas();
     test_atomic_budget();
@@ -1586,8 +1738,13 @@ int main() {
     test_trap_isolation();
     test_nested_trap_isolation();
     test_err_mgr_scope();
+    test_nested_err_depth_restore();
 #if !defined(_WIN32)
     test_shared_write_lock_forces_abort();
+    test_recursive_trap_handler_aborts();
+    test_suspend_inside_isolation_aborts();
 #endif
     test_custom_mem_manager();
+    test_custom_mem_collection_routing();
+    test_custom_mem_descriptor_reuse();
 }

@@ -127,6 +127,8 @@ void keel_err_mgr_push(keel_trap_handler_fn on_trap, void* ctx);
 void keel_err_mgr_pop(void);
 /* Message of the most recent isolated trap on this execution, or "". */
 const char* keel_rt_last_trap_message(void);
+/* Number of live custom MemManager descriptors (diagnostics and leak tests). */
+size_t keel_custom_mem_mgr_live_count(void);
 
 /* ============================================================
  * Custom MemManager hook ABI

@@ -100,6 +100,26 @@ typedef struct {
     size_t ctx_capacity;
 } keel_scope_stacks_t;
 
+/* Trap isolation is execution-local. A coroutine carries its own boundary and
+ * ErrorManager stack so another task on the same worker cannot observe or
+ * unwind it. Raw OS threads fall back to the runtime's thread-local state. */
+#define KEEL_ERR_MGR_MAX 32
+
+typedef struct {
+    keel_trap_handler_fn on_trap;
+    void* ctx;
+} keel_err_mgr_entry_t;
+
+struct keel_isolation_frame;
+
+typedef struct {
+    struct keel_isolation_frame* isolation_top;
+    keel_err_mgr_entry_t err_mgrs[KEEL_ERR_MGR_MAX];
+    size_t err_depth;
+    char last_trap[256];
+    int in_trap_handler;
+} keel_isolation_state_t;
+
 typedef enum {
     KEEL_CARRIER_READY,
     KEEL_CARRIER_RUNNING,
@@ -137,6 +157,17 @@ keel_context_frame_t* keel_current_frame(void);
  * pointer derivation with no registry lookup or lock. */
 keel_scope_stacks_t* keel_carrier_scopes(keel_exec_rec_t* rec);
 void keel_scope_stacks_release(keel_scope_stacks_t* stacks);
+keel_isolation_state_t* keel_carrier_isolation(keel_exec_rec_t* rec);
+
+/* Scoped allocations shared by byte buffers and typed buffers. `arena` is
+ * either a real keel_chunk_mgr_t* or a tagged custom MemManager handle. The
+ * custom path requests `align` directly; the chunk path provides the same
+ * alignment via a 16-byte-aligned byte span. Returns NULL on exhaustion. */
+void* keel_mem_scoped_alloc(void* arena, size_t size, size_t align);
+void* keel_chunk_mgr_alloc_aligned(keel_chunk_mgr_t* mgr, size_t size, size_t align);
+
+/* Terminal runtime faults that must bypass user trap handlers. */
+void keel_rt_fatal_trap(const char* msg);
 
 /* Legacy rt_sync.h owns the unprefixed node/queue names and layouts.
  * Resource predicates and membership share the resource lock. Acquire it

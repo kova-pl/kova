@@ -5,6 +5,7 @@
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_coro.h"
+#include "keel/runtime/rt_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -35,12 +36,12 @@ static void* scoped_arena(void) {
 int64_t keel_bytes_create(int64_t capacity) {
     if (capacity < 0 || (uint64_t)capacity > byte_limit()) return 0;
     void* arena = scoped_arena();
-    bytes_t* buffer = arena ? keel_chunk_mgr_alloc(arena, sizeof(*buffer)).ptr
+    bytes_t* buffer = arena ? keel_mem_scoped_alloc(arena, sizeof(*buffer), 16)
                             : calloc(1, sizeof(*buffer));
     if (!buffer) return 0;
     *buffer = (bytes_t){.owner_arena = arena, .arena_backed = arena != NULL};
     if (capacity != 0) {
-        buffer->ptr = arena ? keel_chunk_mgr_alloc_bytes(arena, (size_t)capacity)
+        buffer->ptr = arena ? keel_mem_scoped_alloc(arena, (size_t)capacity, 16)
                             : malloc((size_t)capacity);
         if (!buffer->ptr) {
             if (!arena) free(buffer);
@@ -85,7 +86,7 @@ static bool bytes_reserve(bytes_t* buffer, size_t extra) {
     size_t capacity = buffer->cap < 8 ? 8 : buffer->cap;
     if (capacity <= limit / 2) capacity *= 2;
     if (capacity < needed) capacity = needed;
-    char* data = buffer->arena_backed ? keel_chunk_mgr_alloc_bytes(buffer->owner_arena, capacity)
+    char* data = buffer->arena_backed ? keel_mem_scoped_alloc(buffer->owner_arena, capacity, 16)
                                      : realloc(buffer->ptr, capacity);
     if (!data) return false;
     if (buffer->arena_backed && buffer->len) memcpy(data, buffer->ptr, buffer->len);
@@ -274,7 +275,7 @@ int64_t keel_typed_buf_create(int64_t elem_size, int64_t elem_align, int64_t ini
     }
 
     void* arena = scoped_arena();
-    typed_buf_t* buffer = arena ? keel_chunk_mgr_alloc(arena, sizeof(*buffer)).ptr
+    typed_buf_t* buffer = arena ? keel_mem_scoped_alloc(arena, sizeof(*buffer), 16)
                                : malloc(sizeof(*buffer));
     if (!buffer) return 0;
     *buffer = (typed_buf_t){.elem_size = (size_t)elem_size, .elem_align = (size_t)elem_align,
@@ -306,9 +307,7 @@ int64_t keel_typed_buf_reserve(int64_t handle, int64_t needed_cap) {
 
     void* arena = buffer->owner_arena;
     const size_t alignment = buffer->elem_align;
-    /* Arena byte allocations start on a 16-byte boundary. */
-    const size_t padding = arena && alignment > 16 ? alignment - 16 : 0;
-    const size_t max_cap = (byte_limit() - padding) / buffer->elem_size;
+    const size_t max_cap = byte_limit() / buffer->elem_size;
     if ((uint64_t)needed_cap > max_cap) return 0;
     size_t capacity = (size_t)needed_cap;
     if (buffer->cap <= max_cap / 2 && capacity < buffer->cap * 2) capacity = buffer->cap * 2;
@@ -316,9 +315,8 @@ int64_t keel_typed_buf_reserve(int64_t handle, int64_t needed_cap) {
 
     void* data;
     if (arena) {
-        unsigned char* base = keel_chunk_mgr_alloc_bytes(arena, size + padding);
-        if (!base) return 0;
-        data = base + ((-(uintptr_t)base) & (alignment - 1));
+        data = keel_mem_scoped_alloc(arena, size, alignment);
+        if (!data) return 0;
     } else {
         data = typed_heap_alloc(size, alignment);
         if (!data) return 0;

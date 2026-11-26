@@ -205,6 +205,7 @@ struct keel_exec_rec {
     keel_switch_observer_t observer;
     void* observer_arg;
     keel_scope_stacks_t scopes;
+    keel_isolation_state_t isolation;
     keel_wake_target_t park_target;
 };
 
@@ -243,6 +244,7 @@ static void exec_release(keel_exec_rec_t* rec) {
 }
 
 keel_scope_stacks_t* keel_carrier_scopes(keel_exec_rec_t* rec) { return &rec->scopes; }
+keel_isolation_state_t* keel_carrier_isolation(keel_exec_rec_t* rec) { return &rec->isolation; }
 
 static void target_retain(keel_wake_target_t* target) {
     atomic_fetch_add_explicit(&target->refs, 1, memory_order_relaxed);
@@ -384,6 +386,9 @@ static keel_carrier_waker_t carrier_arm(keel_exec_rec_t* rec) {
 
 static bool carrier_park(keel_exec_rec_t* rec, keel_carrier_waker_t waker, uint64_t deadline_ns) {
     if (waker.ops != &episode_ops || waker.target->carrier != rec) return false;
+    if (rec->coroutine && rec->isolation.isolation_top) {
+        keel_rt_fatal_trap("cannot suspend a carrier inside an active trap isolation boundary");
+    }
     keel_os_mutex_lock(&rec->gate);
     if (!episode_matches(rec, waker.target) || rec->phase != KEEL_CARRIER_PARKING) {
         keel_os_mutex_unlock(&rec->gate);
@@ -709,6 +714,9 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
 void keel_carrier_yield(void) {
     keel_exec_rec_t* rec = bound_rec;
     if (!rec || !rec->coroutine) return;
+    if (rec->isolation.isolation_top) {
+        keel_rt_fatal_trap("cannot suspend a carrier inside an active trap isolation boundary");
+    }
     keel_os_mutex_lock(&rec->gate);
     bool running = rec->phase == KEEL_CARRIER_RUNNING;
     keel_os_mutex_unlock(&rec->gate);

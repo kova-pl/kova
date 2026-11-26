@@ -1,5 +1,6 @@
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_types.h"
+#include "keel/runtime/rt_internal.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -333,17 +334,17 @@ typedef struct {
     char* data;
     size_t len;
     size_t cap;
-    keel_chunk_mgr_t* arena;
+    void* arena;
 } keel_c_strbuf_t;
 
 extern void keel_trap(const char* msg);
 
 int64_t keel_buf_new(void) {
-    keel_chunk_mgr_t* arena = keel_mem_scoped_arena();
+    void* arena = keel_mem_has_scoped_arena() ? keel_mem_current() : NULL;
     keel_c_strbuf_t* b;
     if (arena) {
         const size_t cap = 512;
-        b = keel_chunk_mgr_alloc_bytes(arena, sizeof(*b) + cap);
+        b = keel_mem_scoped_alloc(arena, sizeof(*b) + cap, 16);
         if (!b) {
             keel_trap("out of memory creating scoped string buffer");
             return 0;
@@ -368,7 +369,7 @@ static bool keel_buf_ensure(keel_c_strbuf_t* b, size_t extra) {
     while (cap < need) cap = cap > SIZE_MAX / 2 ? need : cap * 2;
     char* data;
     if (b->arena) {
-        data = keel_chunk_mgr_alloc_bytes(b->arena, cap);
+        data = keel_mem_scoped_alloc(b->arena, cap, 16);
         if (!data) return false;
         memcpy(data, b->data, b->len + 1);
     } else {

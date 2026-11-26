@@ -72,17 +72,20 @@ static void keel_trap_write(const char* text, size_t len) {
 static KEEL_THREAD_LOCAL keel_scope_stacks_t g_tls_scopes;
 
 /* An isolation boundary keeps the trap target on the native stack of the
- * task that entered it. Nested boundaries form a thread-local chain; a trap
+ * task that entered it. Nested boundaries form a per-execution chain; a trap
  * always unwinds to the innermost live boundary. The frame is fully written
- * before setjmp and is read-only afterwards, so its saved scope state stays
- * valid across longjmp. */
+ * before setjmp and is read-only afterwards, so its saved state stays valid
+ * across longjmp. Suspend points reject an active native jump frame, so the
+ * chain can never migrate to a different worker. */
 typedef struct keel_isolation_frame {
     struct keel_isolation_frame* prev;
+    keel_isolation_state_t* state;
     keel_trap_handler_fn on_trap;
     void* handler_ctx;
     keel_chunk_mgr_t* mem_mgr;
     size_t mem_depth;
     size_t ctx_depth;
+    size_t err_depth;
 #if defined(_WIN32)
     jmp_buf env;
 #else
@@ -90,36 +93,32 @@ typedef struct keel_isolation_frame {
 #endif
 } keel_isolation_frame_t;
 
-#define KEEL_ERR_MGR_MAX 32
+static KEEL_THREAD_LOCAL keel_isolation_state_t g_tls_isolation;
 
-typedef struct {
-    keel_trap_handler_fn on_trap;
-    void* ctx;
-} keel_err_mgr_entry_t;
-
-static KEEL_THREAD_LOCAL keel_isolation_frame_t* g_isolation_top;
-static KEEL_THREAD_LOCAL keel_err_mgr_entry_t g_err_mgrs[KEEL_ERR_MGR_MAX];
-static KEEL_THREAD_LOCAL size_t g_err_depth;
-static KEEL_THREAD_LOCAL char g_last_trap[256];
-static KEEL_THREAD_LOCAL int g_in_trap_handler;
-
-const char* keel_rt_last_trap_message(void) {
-    return g_last_trap;
+static keel_isolation_state_t* current_isolation_state(void) {
+    keel_current_carrier_t carrier = keel_current_carrier();
+    return carrier.hooks->is_coro ? keel_carrier_isolation(carrier.carrier) : &g_tls_isolation;
 }
 
-static void remember_trap_message(const char* msg) {
+const char* keel_rt_last_trap_message(void) {
+    return current_isolation_state()->last_trap;
+}
+
+static void remember_trap_message(keel_isolation_state_t* state, const char* msg) {
     size_t size = strlen(msg);
-    if (size >= sizeof(g_last_trap)) size = sizeof(g_last_trap) - 1;
-    memcpy(g_last_trap, msg, size);
-    g_last_trap[size] = '\0';
+    if (size >= sizeof(state->last_trap)) size = sizeof(state->last_trap) - 1;
+    memcpy(state->last_trap, msg, size);
+    state->last_trap[size] = '\0';
 }
 
 static void capture_isolation_scopes(keel_isolation_frame_t* frame) {
     keel_current_carrier_t carrier = keel_current_carrier();
     keel_scope_stacks_t* stacks = carrier.hooks->is_coro
         ? keel_carrier_scopes(carrier.carrier) : &g_tls_scopes;
+    frame->state = current_isolation_state();
     frame->mem_depth = stacks->mem_depth;
     frame->ctx_depth = stacks->ctx_depth;
+    frame->err_depth = frame->state->err_depth;
     frame->mem_mgr = (*carrier.hooks->current_frame_slot(carrier.carrier))->mem_mgr;
 }
 
@@ -130,15 +129,26 @@ static void restore_isolation_scopes(const keel_isolation_frame_t* frame) {
     stacks->mem_depth = frame->mem_depth;
     stacks->ctx_depth = frame->ctx_depth;
     (*carrier.hooks->current_frame_slot(carrier.carrier))->mem_mgr = frame->mem_mgr;
+    keel_isolation_state_t* state = frame->state;
+    if (state->err_depth > frame->err_depth) {
+        memset(&state->err_mgrs[frame->err_depth], 0,
+               (state->err_depth - frame->err_depth) * sizeof(state->err_mgrs[0]));
+    }
+    state->err_depth = frame->err_depth;
+    state->in_trap_handler = 0;
 }
 
 void keel_err_mgr_push(keel_trap_handler_fn on_trap, void* ctx) {
-    if (g_err_depth >= KEEL_ERR_MGR_MAX) keel_trap("ErrorManager stack overflow");
-    g_err_mgrs[g_err_depth++] = (keel_err_mgr_entry_t){on_trap, ctx};
+    keel_isolation_state_t* state = current_isolation_state();
+    if (state->err_depth >= KEEL_ERR_MGR_MAX) keel_trap("ErrorManager stack overflow");
+    state->err_mgrs[state->err_depth++] = (keel_err_mgr_entry_t){on_trap, ctx};
 }
 
 void keel_err_mgr_pop(void) {
-    if (g_err_depth) --g_err_depth;
+    keel_isolation_state_t* state = current_isolation_state();
+    if (state->err_depth) {
+        state->err_mgrs[--state->err_depth] = (keel_err_mgr_entry_t){0};
+    }
 }
 
 int64_t keel_rt_trap_try_call(keel_isolated_fn fn, void* arg,
@@ -147,18 +157,19 @@ int64_t keel_rt_trap_try_call(keel_isolated_fn fn, void* arg,
     if (trapped_out) *trapped_out = 0;
     if (!fn) return 0;
     keel_isolation_frame_t frame;
-    frame.prev = g_isolation_top;
     frame.on_trap = on_trap;
     frame.handler_ctx = handler_ctx;
     capture_isolation_scopes(&frame);
+    keel_isolation_state_t* state = frame.state;
+    frame.prev = state->isolation_top;
 #if defined(_WIN32)
     if (setjmp(frame.env) == 0) {
 #else
     if (sigsetjmp(frame.env, 0) == 0) {
 #endif
-        g_isolation_top = &frame;
+        state->isolation_top = &frame;
         int64_t result = fn(arg);
-        g_isolation_top = frame.prev;
+        state->isolation_top = frame.prev;
         return result;
     }
     /* keel_trap already unlinked this frame and restored the saved scopes. */
@@ -166,44 +177,10 @@ int64_t keel_rt_trap_try_call(keel_isolated_fn fn, void* arg,
     return 0;
 }
 
-void keel_trap(const char* msg) {
-    const char* text = msg ? msg : "unknown trap";
-    /* Without a boundary or an installed manager the trap is unconditionally
-     * fatal, so keep the historical path free of frame/arena resolution. */
-    if (g_isolation_top || g_err_depth) {
-        keel_context_frame_t* frame = keel_current_frame();
-        const int64_t holding_lock = frame && frame->shared_write_lock_depth > 0 ? 1 : 0;
-        keel_trap_action_t action = KEEL_TRAP_ISOLATE_TASK;
-        if (!g_in_trap_handler) {
-            keel_trap_handler_fn handler = g_err_depth
-                ? g_err_mgrs[g_err_depth - 1].on_trap
-                : (g_isolation_top ? g_isolation_top->on_trap : NULL);
-            void* handler_ctx = g_err_depth
-                ? g_err_mgrs[g_err_depth - 1].ctx
-                : (g_isolation_top ? g_isolation_top->handler_ctx : NULL);
-            if (handler) {
-                g_in_trap_handler = 1;
-                action = (keel_trap_action_t)handler(handler_ctx, "RuntimeTrap", text, holding_lock);
-                g_in_trap_handler = 0;
-            }
-        }
-        /* The handler is observed for diagnostics, but a held shared write lock
-         * always poisons the task, whatever action it requested. */
-        if (holding_lock) action = KEEL_TRAP_POISON_AND_ABORT;
-        if (action == KEEL_TRAP_ISOLATE_TASK && !holding_lock && g_isolation_top) {
-            keel_isolation_frame_t* target = g_isolation_top;
-            g_isolation_top = target->prev;
-            remember_trap_message(text);
-            restore_isolation_scopes(target);
-#if defined(_WIN32)
-            longjmp(target->env, 1);
-#else
-            siglongjmp(target->env, 1);
-#endif
-        }
-    }
+void keel_rt_fatal_trap(const char* msg) {
     /* The legacy ABI has no frame argument, and resolving a frame can allocate
      * on a previously unseen OS thread. Capture the identity already available. */
+    const char* text = msg ? msg : "unknown trap";
     uint64_t domain_id = atomic_load_explicit(&g_default_domain_booted, memory_order_acquire) ? 1 : 0;
     if (keel_rt_record_fatal_packet("RuntimeTrap", text, domain_id, 0)) {
         static const char prefix[] = "keel runtime trap: ";
@@ -216,6 +193,53 @@ void keel_trap(const char* msg) {
         keel_rt_wait_fatal_emitted();
     }
     _Exit(101);
+}
+
+void keel_trap(const char* msg) {
+    const char* text = msg ? msg : "unknown trap";
+    keel_isolation_state_t* state = current_isolation_state();
+    /* Resolve the context frame only when a boundary or manager can observe
+     * it; an unisolated trap remains unconditionally fatal. */
+    if (state->isolation_top || state->err_depth) {
+        /* A fault inside an ErrorManager callback means that callback cannot
+         * be trusted to isolate the original fault too. Never recurse into a
+         * handler; poison the task instead. */
+        if (state->in_trap_handler) {
+            state->in_trap_handler = 0;
+            keel_rt_fatal_trap(text);
+        }
+        keel_context_frame_t* frame = keel_current_frame();
+        const int64_t holding_lock = frame && frame->shared_write_lock_depth > 0 ? 1 : 0;
+        keel_trap_action_t action = KEEL_TRAP_ISOLATE_TASK;
+        keel_trap_handler_fn handler = state->err_depth
+            ? state->err_mgrs[state->err_depth - 1].on_trap
+            : (state->isolation_top ? state->isolation_top->on_trap : NULL);
+        void* handler_ctx = state->err_depth
+            ? state->err_mgrs[state->err_depth - 1].ctx
+            : (state->isolation_top ? state->isolation_top->handler_ctx : NULL);
+        if (handler) {
+            state->in_trap_handler = 1;
+            action = (keel_trap_action_t)handler(handler_ctx, "RuntimeTrap", text, holding_lock);
+            state->in_trap_handler = 0;
+        }
+        /* The handler is observed for diagnostics, but a held shared write lock
+         * always poisons the task, whatever action it requested. */
+        if (holding_lock) action = KEEL_TRAP_POISON_AND_ABORT;
+        if (action == KEEL_TRAP_ISOLATE_TASK && !holding_lock && state->isolation_top) {
+            keel_isolation_frame_t* target = state->isolation_top;
+            state->isolation_top = target->prev;
+            state->in_trap_handler = 0;
+            remember_trap_message(state, text);
+            restore_isolation_scopes(target);
+#if defined(_WIN32)
+            longjmp(target->env, 1);
+#else
+            siglongjmp(target->env, 1);
+#endif
+        }
+    }
+    state->in_trap_handler = 0;
+    keel_rt_fatal_trap(text);
 }
 
 void keel_println(const char* s) {
@@ -250,72 +274,156 @@ void keel_assert_eq(int64_t a, int64_t b) {
  * ============================================================ */
 static _Atomic(keel_chunk_mgr_t*) g_virtual_root_arena;
 
-/* Custom MemManager handles tag a heap descriptor with bit 0, so the arena hot
- * path only pays one branch and real chunk pointers stay untagged. */
+/* Custom MemManager handles are generation-tagged slot indices. Bit 0 marks a
+ * custom handle so the arena hot path only pays one branch and real chunk
+ * pointers stay untagged. Descriptors live in a reusable table: destroying one
+ * returns its slot to the free list, so repeated `with (mem: custom)` scopes
+ * use O(1) control-plane memory and a stale handle cannot alias a newer scope. */
 #define KEEL_CUSTOM_MEM_TAG ((uintptr_t)1)
-#define KEEL_CUSTOM_MEM_MAGIC UINT64_C(0x4B45454C4D454D31)
+#define KEEL_CUSTOM_MEM_SLOTS 1024
+#define KEEL_CUSTOM_MEM_INDEX_BITS 10
+#define KEEL_CUSTOM_MEM_INDEX_MASK ((uintptr_t)(KEEL_CUSTOM_MEM_SLOTS - 1))
+#define KEEL_CUSTOM_MEM_GEN_SHIFT (KEEL_CUSTOM_MEM_INDEX_BITS + 1)
 
 typedef struct {
-    uint64_t magic;
+    uint64_t generation;
     void* state;
     keel_custom_alloc_fn alloc_fn;
     keel_custom_destroy_fn destroy_fn;
     keel_custom_used_fn used_fn;
+    bool live;
 } keel_custom_mem_mgr_t;
+
+static keel_custom_mem_mgr_t g_custom_mem_slots[KEEL_CUSTOM_MEM_SLOTS];
+static uint16_t g_custom_mem_free[KEEL_CUSTOM_MEM_SLOTS];
+static size_t g_custom_mem_free_top;
+static size_t g_custom_mem_high_water;
+static size_t g_custom_mem_live;
+static atomic_flag g_custom_mem_gate = ATOMIC_FLAG_INIT;
+
+static void lock_custom_mem(void) {
+    while (atomic_flag_test_and_set_explicit(&g_custom_mem_gate, memory_order_acquire)) {}
+}
+
+static void unlock_custom_mem(void) {
+    atomic_flag_clear_explicit(&g_custom_mem_gate, memory_order_release);
+}
 
 static bool handle_is_custom(const void* handle) {
     return ((uintptr_t)handle & KEEL_CUSTOM_MEM_TAG) != 0;
 }
 
+static bool custom_mem_parts(const void* handle, size_t* index_out, uint64_t* generation_out) {
+    const uintptr_t bits = (uintptr_t)handle;
+    if ((bits & KEEL_CUSTOM_MEM_TAG) == 0) return false;
+    const size_t index = (size_t)((bits >> 1) & KEEL_CUSTOM_MEM_INDEX_MASK);
+    const uint64_t generation = (uint64_t)bits >> KEEL_CUSTOM_MEM_GEN_SHIFT;
+    if (index >= KEEL_CUSTOM_MEM_SLOTS) return false;
+    *index_out = index;
+    *generation_out = generation;
+    return true;
+}
+
 static keel_custom_mem_mgr_t* custom_mem_mgr(const void* handle) {
-    if (!handle_is_custom(handle)) return NULL;
-    keel_custom_mem_mgr_t* mgr =
-        (keel_custom_mem_mgr_t*)((uintptr_t)handle & ~KEEL_CUSTOM_MEM_TAG);
-    if (!mgr || mgr->magic != KEEL_CUSTOM_MEM_MAGIC) return NULL;
-    return mgr;
+    size_t index;
+    uint64_t generation;
+    if (!custom_mem_parts(handle, &index, &generation)) return NULL;
+    keel_custom_mem_mgr_t* slot = &g_custom_mem_slots[index];
+    lock_custom_mem();
+    const bool valid = slot->live && slot->generation == generation;
+    unlock_custom_mem();
+    return valid ? slot : NULL;
 }
 
 int64_t keel_custom_mem_mgr_create(void* state, keel_custom_alloc_fn alloc_fn,
                                    keel_custom_destroy_fn destroy_fn,
                                    keel_custom_used_fn used_fn) {
     if (!alloc_fn) return 0;
-    keel_custom_mem_mgr_t* mgr = malloc(sizeof(*mgr));
-    if (!mgr) return 0;
-    mgr->magic = KEEL_CUSTOM_MEM_MAGIC;
-    mgr->state = state;
-    mgr->alloc_fn = alloc_fn;
-    mgr->destroy_fn = destroy_fn;
-    mgr->used_fn = used_fn;
-    return (int64_t)((uintptr_t)mgr | KEEL_CUSTOM_MEM_TAG);
+    lock_custom_mem();
+    size_t index;
+    if (g_custom_mem_free_top) {
+        index = g_custom_mem_free[--g_custom_mem_free_top];
+    } else if (g_custom_mem_high_water < KEEL_CUSTOM_MEM_SLOTS) {
+        index = g_custom_mem_high_water++;
+    } else {
+        unlock_custom_mem();
+        return 0;
+    }
+    keel_custom_mem_mgr_t* slot = &g_custom_mem_slots[index];
+    if (++slot->generation == 0) slot->generation = 1;
+    slot->state = state;
+    slot->alloc_fn = alloc_fn;
+    slot->destroy_fn = destroy_fn;
+    slot->used_fn = used_fn;
+    slot->live = true;
+    ++g_custom_mem_live;
+    const uint64_t handle = (slot->generation << KEEL_CUSTOM_MEM_GEN_SHIFT) |
+                            ((uint64_t)index << 1) | KEEL_CUSTOM_MEM_TAG;
+    unlock_custom_mem();
+    return (int64_t)handle;
 }
 
 void keel_custom_mem_mgr_destroy(int64_t handle) {
-    keel_custom_mem_mgr_t* mgr = custom_mem_mgr((void*)(uintptr_t)handle);
-    if (!mgr) return;
-    mgr->magic = 0;
-    if (mgr->destroy_fn) mgr->destroy_fn(mgr->state);
-    mgr->state = NULL;
-    mgr->alloc_fn = NULL;
-    mgr->destroy_fn = NULL;
-    mgr->used_fn = NULL;
-    /* The descriptor is control-plane state, not pool memory. Keep it
-     * allocated so a stale handle reports -1 instead of touching freed pages. */
+    size_t index;
+    uint64_t generation;
+    if (!custom_mem_parts((void*)(uintptr_t)handle, &index, &generation)) return;
+    keel_custom_mem_mgr_t* mgr = &g_custom_mem_slots[index];
+    keel_custom_destroy_fn destroy_fn = NULL;
+    void* state = NULL;
+    lock_custom_mem();
+    if (mgr->live && mgr->generation == generation) {
+        destroy_fn = mgr->destroy_fn;
+        state = mgr->state;
+        mgr->live = false;
+        mgr->state = NULL;
+        mgr->alloc_fn = NULL;
+        mgr->destroy_fn = NULL;
+        mgr->used_fn = NULL;
+        g_custom_mem_free[g_custom_mem_free_top++] = (uint16_t)index;
+        --g_custom_mem_live;
+    }
+    unlock_custom_mem();
+    if (destroy_fn) destroy_fn(state);
 }
 
 int64_t keel_custom_mem_mgr_used(int64_t handle) {
-    keel_custom_mem_mgr_t* mgr = custom_mem_mgr((void*)(uintptr_t)handle);
-    if (!mgr) return -1;
-    return mgr->used_fn ? mgr->used_fn(mgr->state) : 0;
+    size_t index;
+    uint64_t generation;
+    if (!custom_mem_parts((void*)(uintptr_t)handle, &index, &generation)) return -1;
+    keel_custom_mem_mgr_t* mgr = &g_custom_mem_slots[index];
+    lock_custom_mem();
+    keel_custom_used_fn used_fn = NULL;
+    void* state = NULL;
+    bool valid = false;
+    if (mgr->live && mgr->generation == generation) {
+        valid = true;
+        used_fn = mgr->used_fn;
+        state = mgr->state;
+    }
+    unlock_custom_mem();
+    if (!valid) return -1;
+    return used_fn ? used_fn(state) : 0;
 }
 
-static void* custom_mem_alloc(keel_custom_mem_mgr_t* mgr, int64_t size) {
-    int64_t align = 16;
+size_t keel_custom_mem_mgr_live_count(void) {
+    lock_custom_mem();
+    const size_t live = g_custom_mem_live;
+    unlock_custom_mem();
+    return live;
+}
+
+static void* custom_mem_alloc_aligned(keel_custom_mem_mgr_t* mgr, int64_t size, int64_t align) {
     if (size <= 0) size = 8;
+    if (align <= 0) align = 16;
     void* ptr = mgr->alloc_fn(mgr->state, size, align);
     if (ptr && ((uintptr_t)ptr % (uintptr_t)align) != 0) {
         keel_trap("custom MemManager returned misaligned storage");
     }
     return ptr;
+}
+
+static void* custom_mem_alloc(keel_custom_mem_mgr_t* mgr, int64_t size) {
+    return custom_mem_alloc_aligned(mgr, size, 16);
 }
 
 static size_t mem_capacity(const keel_scope_stacks_t* stacks) {
@@ -545,6 +653,34 @@ void* keel_arena_alloc(void* mgr, int64_t size) {
                                                     : "allocation from destroyed MemManager");
     }
     return ref.ptr;
+}
+
+void* keel_chunk_mgr_alloc_aligned(keel_chunk_mgr_t* mgr, size_t size, size_t align) {
+    if (size == 0) size = 8;
+    if (align == 0) align = 16;
+    if ((align & (align - 1)) != 0) {
+        keel_trap("invalid scoped allocation alignment");
+    }
+    if (align <= 16) return keel_chunk_mgr_alloc_bytes(mgr, size);
+    const size_t padding = align - 16;
+    if (size > SIZE_MAX - padding) return NULL;
+    unsigned char* base = keel_chunk_mgr_alloc_bytes(mgr, size + padding);
+    if (!base) return NULL;
+    return base + ((-(uintptr_t)base) & (align - 1));
+}
+
+void* keel_mem_scoped_alloc(void* arena, size_t size, size_t align) {
+    if (!arena) return NULL;
+    if ((align & (align - 1)) != 0) {
+        keel_trap("invalid scoped allocation alignment");
+    }
+    if (handle_is_custom(arena)) {
+        keel_custom_mem_mgr_t* custom = custom_mem_mgr(arena);
+        if (!custom) keel_trap("invalid custom MemManager handle");
+        return custom_mem_alloc_aligned(custom, size == 0 ? 8 : (int64_t)size,
+                                        align == 0 ? 16 : (int64_t)align);
+    }
+    return keel_chunk_mgr_alloc_aligned((keel_chunk_mgr_t*)arena, size, align);
 }
 
 keel_chunk_mgr_t* keel_mem_scoped_arena(void) {
