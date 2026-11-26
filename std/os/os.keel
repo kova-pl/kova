@@ -11,6 +11,11 @@ pub enum OsErr {
     NulByte,
     InvalidUtf8,
     InvalidEnvKey,
+    InvalidArgument,
+    Busy,
+    Canceled,
+    Closed,
+    System,
 }
 
 // Bootstrap String values cannot carry embedded NUL. Check binary callers'
@@ -174,5 +179,52 @@ impl EnvSnapshot {
             Some(_) => true,
             None => false,
         }
+    }
+}
+
+extern "c" fn keel_signal_watch_shutdown() -> i64
+extern "c" fn keel_signal_wait_current(watcher: i64, deadline_ns: i64) -> i64
+extern "c" fn keel_signal_trigger_for_test(watcher: i64, sig: i32) -> i32
+extern "c" fn keel_signal_close(watcher: i64) -> void
+
+fn os_runtime_error(status: i64) -> OsErr {
+    return match status {
+        -2 => OsErr.InvalidArgument,
+        -3 => OsErr.Busy,
+        -4 => OsErr.Canceled,
+        -5 => OsErr.Closed,
+        _ => OsErr.System,
+    }
+}
+
+// The process owns at most one active shutdown watcher. Copies share it.
+pub struct SignalWatcher {
+    handle: i64,
+}
+
+impl SignalWatcher {
+    pub fn watch_shutdown() -> Result[SignalWatcher, OsErr] {
+        let handle = unsafe { keel_signal_watch_shutdown() }
+        if handle < 0 { return Err(os_runtime_error(handle)) }
+        return Ok(SignalWatcher { handle: handle })
+    }
+
+    // Absolute monotonic deadline in ns. Zero waits until a signal or cancellation.
+    pub fn wait(self, deadline_ns: i64) -> Result[Option[i64], OsErr] {
+        let signal_num = unsafe { keel_signal_wait_current(self.handle, deadline_ns) }
+        if signal_num < 0 { return Err(os_runtime_error(signal_num)) }
+        if signal_num == 0 { return Ok(None) }
+        return Ok(Some(signal_num))
+    }
+
+    pub fn trigger_for_test(self, sig: i64) -> Result[void, OsErr] {
+        if sig < 1 || sig > 255 { return Err(OsErr.InvalidArgument) }
+        let status = unsafe { keel_signal_trigger_for_test(self.handle, sig as i32) }
+        if status < 0 { return Err(os_runtime_error(status as i64)) }
+        return Ok(void)
+    }
+
+    pub fn close(self) -> void {
+        unsafe { keel_signal_close(self.handle) }
     }
 }
