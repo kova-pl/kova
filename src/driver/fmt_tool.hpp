@@ -5,6 +5,9 @@
 #include "keel/frontend/formatter.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -14,6 +17,13 @@
 #include <system_error>
 #include <unordered_set>
 #include <vector>
+
+#if defined(_WIN32)
+#include <process.h>
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace keel::driver {
 
@@ -40,8 +50,17 @@ inline bool read_file(const std::filesystem::path& path, std::string& contents) 
 
 inline bool write_file_atomic(const std::filesystem::path& path, std::string_view contents,
                               std::string& error) {
+    static std::atomic<std::uint64_t> sequence{0};
+    const auto id = sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+#if defined(_WIN32)
+    const auto process = static_cast<long long>(_getpid());
+#else
+    const auto process = static_cast<long long>(getpid());
+#endif
     auto temporary = path;
-    temporary += ".keel-fmt.tmp";
+    temporary += ".keel-fmt-" + std::to_string(process) + "-" +
+        std::to_string(static_cast<unsigned long long>(stamp)) + "-" + std::to_string(id) + ".tmp";
     std::error_code status_error;
     const auto permissions = std::filesystem::status(path, status_error).permissions();
     {
@@ -54,6 +73,8 @@ inline bool write_file_atomic(const std::filesystem::path& path, std::string_vie
         output.flush();
         if (!output) {
             error = "cannot write `" + path.string() + "`";
+            std::error_code ignored;
+            std::filesystem::remove(temporary, ignored);
             return false;
         }
     }
@@ -62,19 +83,23 @@ inline bool write_file_atomic(const std::filesystem::path& path, std::string_vie
         std::filesystem::permissions(temporary, permissions, ignored);
     }
     std::error_code ec;
-    std::filesystem::rename(temporary, path, ec);
-    if (ec) {
+#if defined(_WIN32)
+    if (!MoveFileExW(temporary.c_str(), path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        error = "cannot replace `" + path.string() + "`";
         std::error_code ignored;
-        std::filesystem::remove(path, ignored);
-        ec.clear();
-        std::filesystem::rename(temporary, path, ec);
+        std::filesystem::remove(temporary, ignored);
+        return false;
     }
+#else
+    std::filesystem::rename(temporary, path, ec);
     if (ec) {
         error = "cannot replace `" + path.string() + "`: " + ec.message();
         std::error_code ignored;
         std::filesystem::remove(temporary, ignored);
         return false;
     }
+#endif
     return true;
 }
 

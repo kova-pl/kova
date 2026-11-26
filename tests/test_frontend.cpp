@@ -224,6 +224,51 @@ yield select{recv(ch)=>| value |{value catch | _ |0},tick(0)=>1,}
     check(format_source({source.path(), formatted}) == formatted, "milestone syntax formats idempotently");
 }
 
+void test_formatter_multiline_import_sort() {
+    const keel::SourceFile source("imports.keel", R"(
+package demo
+
+import zebra.{
+    beta,
+    alpha,
+}
+import alpha.{
+    delta,
+    charlie,
+}
+
+fn value() -> i64 { return 0 }
+)");
+    const auto formatted = format_source(source);
+    const auto alpha = formatted.find("import alpha.{");
+    const auto zebra = formatted.find("import zebra.{");
+    check(alpha != std::string::npos && zebra != std::string::npos && alpha < zebra,
+          "multi-line imports sort by their complete statement");
+    check(formatted.find("import alpha.{\n    delta,\n    charlie,\n}") != std::string::npos,
+          "multi-line import bodies stay attached to their declaration");
+    check(formatted.find("import zebra.{\n    beta,\n    alpha,\n}") != std::string::npos,
+          "multi-line import bodies move with their declaration");
+    check(format_source({source.path(), formatted}) == formatted,
+          "multi-line import sorting is idempotent");
+}
+
+void test_formatter_prefix_spacing() {
+    const keel::SourceFile source("prefix.keel", R"(
+fn f() -> i64 {
+    let a = { -1 }
+    let b = 0..-1
+    if -a > 0 { return 2 }
+    let p: []*mut i64 = []
+    return 0
+}
+)");
+    const auto formatted = format_source(source);
+    check(formatted.find("{ -1 }") != std::string::npos, "unary literals keep normal brace spacing");
+    check(formatted.find("0..-1") != std::string::npos, "range endpoints do not gain stray spaces");
+    check(formatted.find("if -a > 0") != std::string::npos, "conditional unary values stay compact");
+    check(formatted.find("[]*mut i64") != std::string::npos, "array pointer types stay compact");
+}
+
 void test_wave1_syntax() {
     const keel::SourceFile src("wave1.keel", R"(
 pub const ID: Key[i64] = Key[i64] {}
@@ -621,6 +666,8 @@ int main() {
     test_formatter_token_spacing_and_comments();
     test_formatter_corpus_and_asi();
     test_formatter_milestone_syntax();
+    test_formatter_multiline_import_sort();
+    test_formatter_prefix_spacing();
     test_v02_syntax_formatting();
     test_import_sorting_and_grouping();
     test_long_line_wrapping();

@@ -32,7 +32,10 @@ bool is_prefix(Kind kind, Kind before) {
     return (kind == Kind::Minus || kind == Kind::Plus || kind == Kind::Star || kind == Kind::Amp) &&
            (is_operator(before) || before == Kind::LParen || before == Kind::LBracket ||
             before == Kind::Comma || before == Kind::Colon || before == Kind::KwAs ||
-            before == Kind::KwReturn);
+            before == Kind::KwReturn || before == Kind::LBrace || before == Kind::RBracket ||
+            before == Kind::DotDot || before == Kind::DotDotEq || before == Kind::Semi ||
+            before == Kind::KwIf || before == Kind::KwWhile || before == Kind::KwYield ||
+            before == Kind::KwMatch || before == Kind::KwIn || before == Kind::Eof);
 }
 
 bool wants_space(Kind left, Kind right, bool prefix) {
@@ -290,6 +293,9 @@ Rendered render_layout(const std::vector<Piece>& pieces, const std::vector<bool>
                 if (piece.kind == Kind::Ident && previous_index != kNoMatch &&
                     pieces[previous_index].kind == Kind::RBracket) {
                     space = !hints.tight_after_rbracket[previous_index];
+                } else if (have_previous && previous == Kind::RBracket &&
+                           is_prefix(piece.kind, previous)) {
+                    space = false;
                 } else if (piece.kind == Kind::Ident && previous_index != kNoMatch &&
                            hints.compact_brace[previous_index]) {
                     space = false;
@@ -614,18 +620,18 @@ std::vector<std::string> split_lines(std::string_view text) {
 
 struct ImportEntry {
     std::vector<std::string> leading;
-    std::string line;
+    std::vector<std::string> body;
     std::string spec;
 };
 
 void sort_group(std::vector<ImportEntry>& group) {
     std::ranges::stable_sort(group, [](const ImportEntry& left, const ImportEntry& right) {
         if (left.spec != right.spec) return left.spec < right.spec;
-        return left.line < right.line;
+        return left.body < right.body;
     });
     std::vector<ImportEntry> unique;
     for (auto& entry : group) {
-        if (!unique.empty() && unique.back().spec == entry.spec && unique.back().line == entry.line) {
+        if (!unique.empty() && unique.back().spec == entry.spec && unique.back().body == entry.body) {
             for (auto& comment : entry.leading) {
                 if (std::ranges::find(unique.back().leading, comment) == unique.back().leading.end()) {
                     unique.back().leading.push_back(std::move(comment));
@@ -640,7 +646,33 @@ void sort_group(std::vector<ImportEntry>& group) {
 
 void append_entry(std::vector<std::string>& lines, const ImportEntry& entry) {
     lines.insert(lines.end(), entry.leading.begin(), entry.leading.end());
-    lines.push_back(entry.line);
+    lines.insert(lines.end(), entry.body.begin(), entry.body.end());
+}
+
+int brace_delta(std::string_view line) {
+    int depth = 0;
+    char quote = '\0';
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char ch = line[i];
+        if (quote != '\0') {
+            if (ch == '\\') {
+                ++i;
+            } else if (ch == quote) {
+                quote = '\0';
+            }
+            continue;
+        }
+        if (ch == '"' || ch == '\'') {
+            quote = ch;
+        } else if (ch == '/' && i + 1 < line.size() && line[i + 1] == '/') {
+            break;
+        } else if (ch == '{') {
+            ++depth;
+        } else if (ch == '}') {
+            --depth;
+        }
+    }
+    return depth;
 }
 
 std::string sort_imports(std::string_view text) {
@@ -669,8 +701,12 @@ std::string sort_imports(std::string_view text) {
                 ImportEntry entry;
                 entry.leading = std::move(pending);
                 pending.clear();
-                entry.line = std::move(lines[cursor++]);
-                entry.spec = import_spec(entry.line);
+                int balance = 0;
+                do {
+                    balance += brace_delta(lines[cursor]);
+                    entry.body.push_back(std::move(lines[cursor++]));
+                } while (cursor < lines.size() && balance > 0);
+                entry.spec = import_spec(entry.body.front());
                 entries.push_back(std::move(entry));
             } else {
                 break;
