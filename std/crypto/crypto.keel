@@ -1,7 +1,8 @@
-//! SHA-256, HMAC-SHA256, BLAKE3, and explicit secret handling.
+//! Hashes, operating-system randomness, key derivation, and authenticated encryption.
 
 package std.crypto
 
+import std.bytes.{Bytes, ByteBuffer}
 import std.encoding
 import std.json
 
@@ -518,4 +519,109 @@ impl SecretBytes {
     pub fn format(self) -> String {
         return "[REDACTED]"
     }
+}
+
+pub enum CryptoErr {
+    InvalidArgument,
+    System,
+    BackendUnavailable,
+    AuthenticationFailed,
+}
+
+extern "c" fn keel_crypto_random_buffer(out: i64) -> i32
+extern "c" fn keel_crypto_hkdf_extract_buffer(salt: i64, ikm: i64, out: i64) -> i32
+extern "c" fn keel_crypto_hkdf_expand_buffer(prk: i64, info: i64, out: i64) -> i32
+extern "c" fn keel_crypto_aead_buffer(encrypt: i32, key: i64, nonce: i64, aad: i64, input: i64, out: i64) -> i32
+extern "c" fn keel_crypto_wipe_buffer(out: i64) -> void
+
+fn crypto_err(status: i32) -> CryptoErr {
+    return match status {
+        -1 => CryptoErr.InvalidArgument,
+        -3 => CryptoErr.BackendUnavailable,
+        -4 => CryptoErr.AuthenticationFailed,
+        _ => CryptoErr.System,
+    }
+}
+
+fn crypto_buffer(capacity: i64) -> Result[ByteBuffer, CryptoErr] {
+    if capacity < 0 { return Err(CryptoErr.InvalidArgument) }
+    let bytes = Bytes.with_capacity(capacity) catch |_| { return Err(CryptoErr.System) }
+    return Ok(bytes)
+}
+
+fn crypto_output(bytes: ByteBuffer, status: i32) -> Result[ByteBuffer, CryptoErr] {
+    if status == 0 { return Ok(bytes) }
+    bytes.destroy()
+    return Err(crypto_err(status))
+}
+
+fn crypto_wipe_and_destroy(bytes: ByteBuffer) -> void {
+    unsafe { keel_crypto_wipe_buffer(bytes.runtime_handle()) }
+    bytes.destroy()
+}
+
+pub fn random_bytes(count: i64) -> Result[ByteBuffer, CryptoErr] {
+    let bytes = try crypto_buffer(count)
+    let status = unsafe { keel_crypto_random_buffer(bytes.runtime_handle()) }
+    return crypto_output(bytes, status)
+}
+
+pub fn random_hex(byte_count: i64) -> Result[String, CryptoErr] {
+    if byte_count < 0 || byte_count > 4611686018427387903 { return Err(CryptoErr.InvalidArgument) }
+    let bytes = try random_bytes(byte_count)
+    defer crypto_wipe_and_destroy(bytes)
+    let hex = try crypto_buffer(byte_count * 2)
+    defer hex.destroy()
+    let mut index = 0
+    while index < byte_count {
+        let byte = (bytes.at(index) orelse { return Err(CryptoErr.System) }) as i64
+        hex.push_byte(digest_hex_digit(byte >> 4) as u8) catch |_| { return Err(CryptoErr.System) }
+        hex.push_byte(digest_hex_digit(byte & 15) as u8) catch |_| { return Err(CryptoErr.System) }
+        index += 1
+    }
+    let output = hex.to_str() catch |_| { return Err(CryptoErr.System) }
+    return Ok(output)
+}
+
+// RFC 5869, with an empty salt denoting HashLen zero bytes.
+pub fn hkdf_sha256_extract(salt: ByteBuffer, ikm: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+    let prk = try crypto_buffer(32)
+    let status = unsafe { keel_crypto_hkdf_extract_buffer(salt.runtime_handle(), ikm.runtime_handle(), prk.runtime_handle()) }
+    return crypto_output(prk, status)
+}
+
+pub fn hkdf_sha256_expand(prk: ByteBuffer, info: ByteBuffer, length: i64) -> Result[ByteBuffer, CryptoErr] {
+    if length < 0 || length > 8160 || prk.len() < 32 { return Err(CryptoErr.InvalidArgument) }
+    let output = try crypto_buffer(length)
+    let status = unsafe { keel_crypto_hkdf_expand_buffer(prk.runtime_handle(), info.runtime_handle(), output.runtime_handle()) }
+    return crypto_output(output, status)
+}
+
+pub fn hkdf_sha256(salt: ByteBuffer, ikm: ByteBuffer, info: ByteBuffer, length: i64) -> Result[ByteBuffer, CryptoErr] {
+    let prk = try hkdf_sha256_extract(salt, ikm)
+    defer crypto_wipe_and_destroy(prk)
+    return hkdf_sha256_expand(prk, info, length)
+}
+
+fn chacha20_poly1305(encrypt: i32, key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, input: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+    if key.len() != 32 || nonce.len() != 12 { return Err(CryptoErr.InvalidArgument) }
+    let length = input.len()
+    let payload = if encrypt != 0 { length } else { length - 16 }
+    if payload < 0 || payload > 274877906880 { return Err(CryptoErr.InvalidArgument) }
+    let output = try crypto_buffer(if encrypt != 0 { payload + 16 } else { payload })
+    let status = unsafe {
+        keel_crypto_aead_buffer(encrypt, key.runtime_handle(), nonce.runtime_handle(),
+                                aad.runtime_handle(), input.runtime_handle(), output.runtime_handle())
+    }
+    return crypto_output(output, status)
+}
+
+// RFC 8439 ChaCha20-Poly1305. The caller must use a fresh 12-byte nonce
+// for every message sealed with the same key. The tag follows the ciphertext.
+pub fn seal(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, plaintext: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+    return chacha20_poly1305(1, key, nonce, aad, plaintext)
+}
+
+pub fn open(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, ciphertext_with_tag: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+    return chacha20_poly1305(0, key, nonce, aad, ciphertext_with_tag)
 }

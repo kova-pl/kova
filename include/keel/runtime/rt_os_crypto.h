@@ -58,6 +58,50 @@ int32_t keel_process_capture_signal(int64_t handle);
 int32_t keel_process_capture_timed_out(int64_t handle);
 void keel_process_capture_destroy(int64_t handle);
 
+
+enum {
+    KEEL_CRYPTO_INVALID = -1,
+    KEEL_CRYPTO_SYSTEM = -2,
+    KEEL_CRYPTO_BACKEND = -3,
+    KEEL_CRYPTO_AUTH = -4,
+};
+
+enum {
+    KEEL_SHA256_SIZE = 32,
+    KEEL_HKDF_SHA256_MAX = 255 * KEEL_SHA256_SIZE,
+    KEEL_CHACHA20_KEY_SIZE = 32,
+    KEEL_CHACHA20_NONCE_SIZE = 12,
+    KEEL_POLY1305_TAG_SIZE = 16,
+};
+
+/* Return 0 on success or a KEEL_CRYPTO_* error. Empty spans may be NULL.
+ * Output parameters must have the documented capacity and must not overlap
+ * input spans. The AEAD output is ciphertext followed by its 16-byte tag.
+ * Open clears the entire plaintext span on authentication failure. */
+int32_t keel_crypto_random_bytes(uint8_t* out, size_t len);
+int32_t keel_crypto_hkdf_sha256_extract(const uint8_t* salt, size_t salt_len,
+                                      const uint8_t* ikm, size_t ikm_len, uint8_t prk[32]);
+int32_t keel_crypto_hkdf_sha256_expand(const uint8_t* prk, size_t prk_len,
+                                     const uint8_t* info, size_t info_len, uint8_t* out, size_t len);
+int32_t keel_crypto_hkdf_sha256(const uint8_t* salt, size_t salt_len,
+                              const uint8_t* ikm, size_t ikm_len, const uint8_t* info,
+                              size_t info_len, uint8_t* out, size_t len);
+int32_t keel_crypto_chacha20_poly1305_seal(const uint8_t key[32], const uint8_t nonce[12],
+                                        const uint8_t* aad, size_t aad_len,
+                                        const uint8_t* plain, size_t len, uint8_t* sealed);
+int32_t keel_crypto_chacha20_poly1305_open(const uint8_t key[32], const uint8_t nonce[12],
+                                        const uint8_t* aad, size_t aad_len,
+                                        const uint8_t* sealed, size_t len, uint8_t* plain);
+
+/* Buffer handles borrow std.bytes storage. Success commits the output length.
+ * Failure clears output from a prior call and leaves its length zero. */
+int32_t keel_crypto_random_buffer(int64_t out);
+int32_t keel_crypto_hkdf_extract_buffer(int64_t salt, int64_t ikm, int64_t out);
+int32_t keel_crypto_hkdf_expand_buffer(int64_t prk, int64_t info, int64_t out);
+int32_t keel_crypto_aead_buffer(int32_t seal, int64_t key, int64_t nonce, int64_t aad,
+                               int64_t input, int64_t out);
+void keel_crypto_wipe_buffer(int64_t out);
+
 #ifdef __cplusplus
 }
 #endif

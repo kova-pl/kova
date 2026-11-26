@@ -6,11 +6,13 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -186,6 +188,135 @@ void test_process(const char* exe) {
             "missing program returns spawn error");
 }
 
+std::vector<uint8_t> hex(std::string_view text) {
+    auto nibble = [](char c) -> unsigned {
+        if (c >= '0' && c <= '9') return static_cast<unsigned>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<unsigned>(c - 'a' + 10);
+        throw std::runtime_error("bad test vector hex");
+    };
+    require(text.size() % 2 == 0, "even test vector hex length");
+    std::vector<uint8_t> bytes(text.size() / 2);
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        bytes[i] = static_cast<uint8_t>((nibble(text[2 * i]) << 4) | nibble(text[2 * i + 1]));
+    }
+    return bytes;
+}
+
+void test_random() {
+    std::array<uint8_t, 64> random1{}, random2{};
+    require(keel_crypto_random_bytes(random1.data(), random1.size()) == 0 &&
+            keel_crypto_random_bytes(random2.data(), random2.size()) == 0 &&
+            random1 != random2 && std::any_of(random1.begin(), random1.end(), [](auto b) { return b != 0; }),
+            "OS random bytes");
+    require(keel_crypto_random_bytes(nullptr, 0) == 0 &&
+            keel_crypto_random_bytes(nullptr, 1) == KEEL_CRYPTO_INVALID, "random argument bounds");
+#if defined(_WIN32)
+    require(_putenv_s("KEEL_CSPRNG_FAIL_TEST", "1") == 0, "enable injected RNG failure");
+#else
+    require(setenv("KEEL_CSPRNG_FAIL_TEST", "1", 1) == 0, "enable injected RNG failure");
+#endif
+    std::fill(random1.begin(), random1.end(), 0xff);
+    int32_t status = keel_crypto_random_bytes(random1.data(), random1.size());
+#if defined(_WIN32)
+    int reset = _putenv_s("KEEL_CSPRNG_FAIL_TEST", "");
+#else
+    int reset = unsetenv("KEEL_CSPRNG_FAIL_TEST");
+#endif
+    require(reset == 0 && status == KEEL_CRYPTO_SYSTEM &&
+            std::all_of(random1.begin(), random1.end(), [](auto b) { return b == 0; }),
+            "CSPRNG error propagates and clears output");
+}
+
+void check_hkdf(const std::vector<uint8_t>& salt, const std::vector<uint8_t>& ikm,
+                const std::vector<uint8_t>& info, std::string_view prk_hex, std::string_view okm_hex) {
+    const auto expected_prk = hex(prk_hex);
+    const auto expected_okm = hex(okm_hex);
+    std::array<uint8_t, KEEL_SHA256_SIZE> prk;
+    std::vector<uint8_t> output(expected_okm.size());
+    require(keel_crypto_hkdf_sha256_extract(salt.data(), salt.size(), ikm.data(), ikm.size(), prk.data()) == 0 &&
+            std::equal(prk.begin(), prk.end(), expected_prk.begin(), expected_prk.end()),
+            "RFC 5869 extract");
+    require(keel_crypto_hkdf_sha256_expand(prk.data(), prk.size(), info.data(), info.size(),
+                                         output.data(), output.size()) == 0 && output == expected_okm,
+            "RFC 5869 expand");
+    std::fill(output.begin(), output.end(), 0);
+    require(keel_crypto_hkdf_sha256(salt.data(), salt.size(), ikm.data(), ikm.size(), info.data(), info.size(),
+                                  output.data(), output.size()) == 0 && output == expected_okm,
+            "RFC 5869 extract and expand");
+    require(keel_crypto_hkdf_sha256_expand(prk.data(), prk.size(), nullptr, 0, nullptr, 0) == 0 &&
+            keel_crypto_hkdf_sha256_expand(prk.data(), prk.size(), nullptr, 0, output.data(),
+                                          KEEL_HKDF_SHA256_MAX + 1) == KEEL_CRYPTO_INVALID &&
+            keel_crypto_hkdf_sha256_expand(prk.data(), prk.size() - 1, nullptr, 0,
+                                          output.data(), output.size()) == KEEL_CRYPTO_INVALID,
+            "HKDF output and PRK bounds");
+}
+
+void test_hkdf() {
+    // RFC 5869 Appendix A.1, A.2, and A.3 (all SHA-256 test cases).
+    std::vector<uint8_t> ikm(22, 0x0b);
+    check_hkdf(hex("000102030405060708090a0b0c"), ikm, hex("f0f1f2f3f4f5f6f7f8f9"),
+               "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
+               "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+    std::vector<uint8_t> long_ikm(80), salt(80), info(80);
+    for (size_t i = 0; i < 80; ++i) {
+        long_ikm[i] = static_cast<uint8_t>(i);
+        salt[i] = static_cast<uint8_t>(0x60 + i);
+        info[i] = static_cast<uint8_t>(0xb0 + i);
+    }
+    check_hkdf(salt, long_ikm, info,
+               "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244",
+               "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c"
+               "59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71"
+               "cc30c58179ec3e87c14c01d5c1f3434f1d87");
+    check_hkdf({}, ikm, {},
+               "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04",
+               "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8");
+}
+
+void test_aead() {
+    // RFC 8439 section 2.8.2.
+    auto key = hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+    auto nonce = hex("070000004041424344454647");
+    auto aad = hex("50515253c0c1c2c3c4c5c6c7");
+    const auto plain = hex("4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a20"
+                           "4966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f722074686520"
+                           "6675747572652c2073756e73637265656e20776f756c642062652069742e");
+    const auto expected = hex("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282"
+                              "fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab3"
+                              "24e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"
+                              "1ae10b594f09e26a7e902ecbd0600691");
+    std::vector<uint8_t> sealed(expected.size());
+    std::vector<uint8_t> opened(plain.size());
+    require(keel_crypto_chacha20_poly1305_seal(key.data(), nonce.data(), aad.data(), aad.size(),
+                                             plain.data(), plain.size(), sealed.data()) == 0 && sealed == expected,
+            "RFC 8439 ciphertext and tag");
+    require(keel_crypto_chacha20_poly1305_open(key.data(), nonce.data(), aad.data(), aad.size(),
+                                             sealed.data(), sealed.size(), opened.data()) == 0 && opened == plain,
+            "RFC 8439 decrypt");
+    auto reject = [&](uint8_t& corrupt) {
+        corrupt ^= 1;
+        std::fill(opened.begin(), opened.end(), 0xff);
+        int32_t status = keel_crypto_chacha20_poly1305_open(key.data(), nonce.data(), aad.data(), aad.size(),
+                                                          sealed.data(), sealed.size(), opened.data());
+        corrupt ^= 1;
+        require(status == KEEL_CRYPTO_AUTH &&
+                std::all_of(opened.begin(), opened.end(), [](auto b) { return b == 0; }),
+                "reject tampered AEAD and clear plaintext");
+    };
+    reject(sealed.front());
+    reject(sealed.back());
+    reject(aad.front());
+    reject(key.front());
+    reject(nonce.front());
+
+    std::array<uint8_t, KEEL_POLY1305_TAG_SIZE> empty_tag;
+    require(keel_crypto_chacha20_poly1305_seal(key.data(), nonce.data(), nullptr, 0, nullptr, 0,
+                                             empty_tag.data()) == 0 &&
+            keel_crypto_chacha20_poly1305_open(key.data(), nonce.data(), nullptr, 0, empty_tag.data(),
+                                             empty_tag.size(), nullptr) == 0,
+            "authenticate empty payload and AAD");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -193,6 +324,9 @@ int main(int argc, char** argv) {
     try {
         test_signals();
         test_process(argv[0]);
+        test_random();
+        test_hkdf();
+        test_aead();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "runtime OS/crypto: %s\n", error.what());
         return 1;
