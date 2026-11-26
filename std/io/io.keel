@@ -450,6 +450,31 @@ impl[W: Writer] BufWriter[W] {
     }
 }
 
+// A Writer may accept a positive prefix. Keep feeding it the unwritten suffix
+// and only report WriteZero when a nonempty write makes no progress.
+fn io_write_fully[W: Writer](mut writer: W, src: ByteBuffer, count: i64) -> Result[i64, IoErr] {
+    let mut offset = 0
+    while offset < count {
+        let remaining = if offset == 0 {
+            src
+        } else {
+            src.slice(offset, count) catch |_| { return Err(IoErr.Other) }
+        }
+        let mut sink = writer
+        let written = sink.write_bytes(remaining) catch |error| {
+            if offset != 0 { remaining.destroy() }
+            return Err(error)
+        }
+        let length = remaining.len()
+        if offset != 0 { remaining.destroy() }
+        if written <= 0 {
+            return Err(IoErr.WriteZero)
+        }
+        offset += if written > length { length } else { written }
+    }
+    return Ok(count)
+}
+
 impl[W: Writer] Writer for BufWriter[W] {
     pub fn write_bytes(mut self, src: ByteBuffer) -> Result[i64, IoErr] {
         let count = src.len()
@@ -460,11 +485,7 @@ impl[W: Writer] Writer for BufWriter[W] {
             if self.buffer.len() > 0 {
                 try self.flush()
             }
-            let written = try self.inner.write_bytes(src)
-            if written != count {
-                return Err(IoErr.WriteZero)
-            }
-            return Ok(count)
+            return io_write_fully(self.inner, src, count)
         }
         if self.buffer.len() + count > self.capacity {
             try self.flush()
@@ -477,14 +498,57 @@ impl[W: Writer] Writer for BufWriter[W] {
     }
 
     pub fn flush(mut self) -> Result[void, IoErr] {
-        if self.buffer.len() > 0 {
-            let count = try self.inner.write_bytes(self.buffer)
-            if count != self.buffer.len() {
-                return Err(IoErr.WriteZero)
+        let total = self.buffer.len()
+        if total == 0 {
+            return self.inner.flush()
+        }
+        let mut offset = 0
+        let mut failure: Option[IoErr] = None
+        while offset < total {
+            let remaining = if offset == 0 {
+                self.buffer
+            } else {
+                self.buffer.slice(offset, total) catch |_| {
+                    failure = Some(IoErr.Other)
+                    break
+                }
+            }
+            let mut sink = self.inner
+            let written = sink.write_bytes(remaining) catch |error| {
+                if offset != 0 { remaining.destroy() }
+                failure = Some(error)
+                break
+            }
+            let length = remaining.len()
+            if offset != 0 { remaining.destroy() }
+            if written <= 0 {
+                failure = Some(IoErr.WriteZero)
+                break
+            }
+            offset += if written > length { length } else { written }
+        }
+        // Retain only the suffix the inner writer has not accepted. The buffer
+        // handle may be shared by copies of this writer, so mutate it in place.
+        if offset > 0 {
+            let unwritten = if offset < total {
+                self.buffer.slice(offset, total) catch |_| { allocate_buffer(0) }
+            } else {
+                allocate_buffer(0)
             }
             self.buffer.clear()
+            if unwritten.len() > 0 {
+                self.buffer.append_bytes(unwritten) catch |_| {
+                    failure = Some(IoErr.Other)
+                }
+            }
+            unwritten.destroy()
         }
-        return self.inner.flush()
+        match failure {
+            Some(error) => { return Err(error) },
+            None => {},
+        }
+        let mut sink = self.inner
+        return sink.flush()
     }
 }
 
@@ -504,10 +568,7 @@ pub fn io_copy[
         if count == 0 {
             break
         }
-        let written = try writer.write_bytes(buffer)
-        if written != count {
-            return Err(IoErr.WriteZero)
-        }
+        let _ = try io_write_fully(writer, buffer, count)
         total += count
     }
     try writer.flush()
@@ -532,10 +593,7 @@ pub fn io_copy_n[
         if count == 0 {
             break
         }
-        let written = try writer.write_bytes(buffer)
-        if written != count {
-            return Err(IoErr.WriteZero)
-        }
+        let _ = try io_write_fully(writer, buffer, count)
         total += count
         remaining -= count
     }

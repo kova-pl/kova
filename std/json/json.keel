@@ -988,9 +988,15 @@ impl JsonPatch {
 }
 
 fn json_write_span(buffer: i64, source: String, span: JsonSpan) -> void {
+    let base = string_base(source)
+    let size = unsafe { keel_str_byte_len(source) }
+    if span.start < 0 || span.start >= size {
+        return
+    }
+    let end = if span.end < size { span.end } else { size }
     let mut pos = span.start
-    while pos < span.end {
-        unsafe { keel_buf_push_byte(buffer, keel_str_byte_at(source, pos)) }
+    while pos < end {
+        unsafe { keel_buf_push_byte(buffer, ptr_load[u8](base, pos) as i64) }
         pos += 1
     }
 }
@@ -1474,12 +1480,7 @@ fn json_write_pretty_value(buffer: i64, source: String, data: JsonData, depth: i
 }
 
 pub fn json_valid(text: String) -> bool {
-    let cursor = JsonCursor.create(text)
-    match cursor.skip_value() {
-        Err(_) => { return false },
-        Ok(_) => {},
-    }
-    return match cursor.expect_eof() {
+    return match json_document(text) {
         Ok(_) => true,
         Err(_) => false,
     }
@@ -1497,6 +1498,11 @@ pub fn json_minify(text: String) -> Result[String, JsonDecodeErr] {
 }
 
 pub fn json_pretty(text: String, indent_spaces: i64) -> Result[String, JsonDecodeErr] {
+    // The parser caps nesting at 64 levels, so bounding the per-level indent
+    // also bounds total whitespace expansion.
+    if indent_spaces > 64 {
+        return Err(JsonDecodeErr.InvalidSyntax)
+    }
     let root = json_document(text) catch |error| {
         return Err(json_decode_from_path(error))
     }

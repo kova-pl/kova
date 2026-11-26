@@ -207,6 +207,38 @@ fn property_never(value: i64) -> bool {
     return false
 }
 
+pub struct ShortWriter {
+    data: ByteBuffer,
+    limit: i64,
+}
+
+impl ShortWriter {
+    fn text(self) -> String {
+        return self.data.to_str() catch |_| { "" }
+    }
+
+    fn destroy(self) -> void {
+        self.data.destroy()
+    }
+}
+
+impl Writer for ShortWriter {
+    pub fn write_bytes(mut self, src: ByteBuffer) -> Result[i64, IoErr] {
+        let count = if src.len() < self.limit { src.len() } else { self.limit }
+        if count <= 0 {
+            return Ok(0)
+        }
+        let chunk = src.slice(0, count) catch |_| { return Err(IoErr.Other) }
+        defer chunk.destroy()
+        self.data.append_bytes(chunk) catch |_| { return Err(IoErr.Other) }
+        return Ok(count)
+    }
+
+    pub fn flush(mut self) -> Result[void, IoErr] {
+        return Ok(void)
+    }
+}
+
 fn test_testing() -> void {
     let mut passing = TestContext.create("passing")
     require("expect_true", passing.expect_true(true, "true"))
@@ -388,6 +420,20 @@ fn test_io() -> void {
     assert_eq(sink.len(), 0)
     writer.destroy()
     sink.destroy()
+
+    let short_sink = ShortWriter {
+        data: Bytes.with_capacity(0) catch |_| { return },
+        limit: 2,
+    }
+    let mut short_writer = BufWriter[ShortWriter].create(short_sink, 4)
+    assert_eq(short_writer.write_str("ab") catch |_| 0, 2)
+    assert_eq(short_writer.write_str("cdef") catch |_| 0, 4)
+    assert_eq(short_writer.buffered(), 0)
+    assert_eq(short_writer.write_str("gh") catch |_| 0, 2)
+    short_writer.flush() catch |_| { require("BufWriter short-write flush", false) }
+    require("BufWriter tolerates positive short writes", short_sink.text() == "abcdefgh")
+    short_writer.destroy()
+    short_sink.destroy()
 
     let copy_source = MemoryReader.from_str("copy me now") catch |_| { return }
     let copy_sink = MemoryWriter.create()

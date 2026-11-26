@@ -60,46 +60,46 @@ fn text_byte(base: i64, size: i64, index: i64) -> i64 {
     return unsafe { ptr_load[u8](base, index) } as i64
 }
 
-struct Scalar {
+struct RxScalar {
     code: i64,
     width: i64,
 }
 
-fn decode_scalar(base: i64, size: i64, pos: i64) -> Scalar {
+fn rx_decode_scalar(base: i64, size: i64, pos: i64) -> RxScalar {
     let first = text_byte(base, size, pos)
     if first >= 0 && first < 128 {
-        return Scalar { code: first, width: 1 }
+        return RxScalar { code: first, width: 1 }
     }
     if first < 194 || first > 244 || pos + 1 >= size {
-        return Scalar { code: first, width: 1 }
+        return RxScalar { code: first, width: 1 }
     }
     let width = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
     if pos + width > size {
-        return Scalar { code: first, width: 1 }
+        return RxScalar { code: first, width: 1 }
     }
     let mut code = first & (127 >> width)
     let mut offset = 1
     while offset < width {
         let next = text_byte(base, size, pos + offset)
         if next < 128 || next > 191 {
-            return Scalar { code: first, width: 1 }
+            return RxScalar { code: first, width: 1 }
         }
         code = code * 64 + next - 128
         offset += 1
     }
     if (width == 3 && code < 2048) || (width == 4 && code < 65536) ||
         (code >= 55296 && code <= 57343) || code > 1114111 {
-        return Scalar { code: first, width: 1 }
+        return RxScalar { code: first, width: 1 }
     }
-    return Scalar { code: code, width: width }
+    return RxScalar { code: code, width: width }
 }
 
-fn is_digit(code: i64) -> bool {
+fn rx_is_digit(code: i64) -> bool {
     return code >= 48 && code <= 57
 }
 
 fn is_word(code: i64) -> bool {
-    return is_digit(code) || (code >= 65 && code <= 90) ||
+    return rx_is_digit(code) || (code >= 65 && code <= 90) ||
         (code >= 97 && code <= 122) || code == 95
 }
 
@@ -109,7 +109,7 @@ fn is_space(code: i64) -> bool {
 
 fn matches_symbol(operand: i64, code: i64) -> bool {
     if operand == sym_digit() {
-        return is_digit(code)
+        return rx_is_digit(code)
     }
     if operand == sym_word() {
         return is_word(code)
@@ -118,7 +118,7 @@ fn matches_symbol(operand: i64, code: i64) -> bool {
         return is_space(code)
     }
     if operand == sym_not_digit() {
-        return !is_digit(code)
+        return !rx_is_digit(code)
     }
     if operand == sym_not_word() {
         return !is_word(code)
@@ -129,18 +129,18 @@ fn matches_symbol(operand: i64, code: i64) -> bool {
     return code == operand
 }
 
-fn matches_operand(operand: i64, code: i64) -> bool {
+fn rx_matches_operand(operand: i64, code: i64) -> bool {
     if operand < 0 {
         return matches_symbol(operand, code)
     }
     return code == operand
 }
 
-fn matches_state(program: Vec[i64], state: i64, code: i64) -> bool {
+fn rx_matches_state(program: Vec[i64], state: i64, code: i64) -> bool {
     let op = program.get(state * 3) orelse { return false }
     let operand = program.get(state * 3 + 1) orelse { return false }
     if op == op_literal() {
-        return matches_operand(operand, code)
+        return rx_matches_operand(operand, code)
     }
     if op == op_any() {
         return code != 10
@@ -165,19 +165,19 @@ fn matches_state(program: Vec[i64], state: i64, code: i64) -> bool {
 // A fragment is an entry instruction plus the head of its pending outgoing
 // edges. Each edge slot links to the next one until it is patched to a target
 // instruction.
-struct Fragment {
+struct RxFragment {
     entry: i64,
     first: i64,
     repeatable: bool,
 }
 
-struct Bounds {
+struct RxBounds {
     minimum: i64,
     maximum: i64,
     unbounded: bool,
 }
 
-struct RegexCompiler {
+struct RxCompiler {
     pattern: String,
     base: i64,
     length: i64,
@@ -185,7 +185,7 @@ struct RegexCompiler {
     code: Vec[i64],
 }
 
-impl RegexCompiler {
+impl RxCompiler {
     fn pos(self) -> i64 {
         return self.cursor.get(0) orelse 0
     }
@@ -218,13 +218,13 @@ impl RegexCompiler {
         return index
     }
 
-    fn single(self, op: i64, operand: i64, repeatable: bool) -> Fragment {
+    fn single(self, op: i64, operand: i64, repeatable: bool) -> RxFragment {
         let entry = self.emit(op, operand, 0)
         let edge = entry * 3 + 2
-        return Fragment { entry: entry, first: edge, repeatable: repeatable }
+        return RxFragment { entry: entry, first: edge, repeatable: repeatable }
     }
 
-    fn patch(self, fragment: Fragment, target: i64) -> void {
+    fn patch(self, fragment: RxFragment, target: i64) -> void {
         let mut edge = fragment.first
         while edge != 0 {
             let next_edge = self.code.get(edge) orelse 0
@@ -250,7 +250,7 @@ impl RegexCompiler {
 
     fn read_code(self) -> Result[i64, RegexErr] {
         if self.peek() != 92 {
-            let scalar = decode_scalar(self.base, self.length, self.pos())
+            let scalar = rx_decode_scalar(self.base, self.length, self.pos())
             self.advance(scalar.width)
             return Ok(scalar.code)
         }
@@ -289,7 +289,7 @@ impl RegexCompiler {
         }
     }
 
-    fn read_class(self) -> Result[Fragment, RegexErr] {
+    fn read_class(self) -> Result[RxFragment, RegexErr] {
         self.advance(1)
         let negated = self.peek() == 94
         if negated {
@@ -315,7 +315,7 @@ impl RegexCompiler {
         return Ok(self.single(if negated { op_not_class() } else { op_class() }, first, true))
     }
 
-    fn atom(self, depth: i64) -> Result[Fragment, RegexErr] {
+    fn atom(self, depth: i64) -> Result[RxFragment, RegexErr] {
         let token = self.peek()
         if token == 40 {
             if depth >= max_group_depth() {
@@ -356,7 +356,7 @@ impl RegexCompiler {
     fn read_number(self) -> Result[i64, RegexErr] {
         let start = self.pos()
         let mut value = 0
-        while is_digit(self.peek()) {
+        while rx_is_digit(self.peek()) {
             if value > max_repeat_count() {
                 return Err(RegexErr.PatternTooComplex)
             }
@@ -369,12 +369,12 @@ impl RegexCompiler {
         return Ok(value)
     }
 
-    fn read_bounds(self) -> Result[Bounds, RegexErr] {
+    fn read_bounds(self) -> Result[RxBounds, RegexErr] {
         self.advance(1)
         let minimum = try self.read_number()
         if self.peek() == 125 {
             self.advance(1)
-            return Ok(Bounds { minimum: minimum, maximum: minimum, unbounded: false })
+            return Ok(RxBounds { minimum: minimum, maximum: minimum, unbounded: false })
         }
         if self.peek() != 44 {
             return Err(RegexErr.InvalidQuantifier)
@@ -382,21 +382,21 @@ impl RegexCompiler {
         self.advance(1)
         if self.peek() == 125 {
             self.advance(1)
-            return Ok(Bounds { minimum: minimum, maximum: 0, unbounded: true })
+            return Ok(RxBounds { minimum: minimum, maximum: 0, unbounded: true })
         }
         let maximum = try self.read_number()
         if self.peek() != 125 || maximum < minimum {
             return Err(RegexErr.InvalidQuantifier)
         }
         self.advance(1)
-        return Ok(Bounds { minimum: minimum, maximum: maximum, unbounded: false })
+        return Ok(RxBounds { minimum: minimum, maximum: maximum, unbounded: false })
     }
 
-    fn empty_fragment(self) -> Fragment {
+    fn empty_fragment(self) -> RxFragment {
         return self.single(op_jump(), 0, true)
     }
 
-    fn copy_atom(self, source_start: i64, resume: i64, depth: i64) -> Result[Fragment, RegexErr] {
+    fn copy_atom(self, source_start: i64, resume: i64, depth: i64) -> Result[RxFragment, RegexErr] {
         self.set_pos(source_start)
         let copy = try self.atom(depth)
         self.set_pos(resume)
@@ -406,8 +406,8 @@ impl RegexCompiler {
         return Ok(copy)
     }
 
-    fn build_repeat(self, atom: Fragment, source_start: i64, resume: i64, depth: i64,
-        minimum: i64, maximum: i64, unbounded: bool) -> Result[Fragment, RegexErr] {
+    fn build_repeat(self, atom: RxFragment, source_start: i64, resume: i64, depth: i64,
+        minimum: i64, maximum: i64, unbounded: bool) -> Result[RxFragment, RegexErr] {
         let copies = if unbounded { minimum + 1 } else { maximum }
         if copies > max_repeat_count() {
             return Err(RegexErr.PatternTooComplex)
@@ -425,7 +425,7 @@ impl RegexCompiler {
         while made < minimum {
             let copy = try self.copy_atom(source_start, resume, depth)
             self.patch(result, copy.entry)
-            result = Fragment {
+            result = RxFragment {
                 entry: result.entry, first: copy.first, repeatable: true,
             }
             has_result = true
@@ -438,10 +438,10 @@ impl RegexCompiler {
             self.patch(copy, fork)
             let exit = fork * 3 + 2
             if minimum == 0 {
-                return Ok(Fragment { entry: fork, first: exit, repeatable: true })
+                return Ok(RxFragment { entry: fork, first: exit, repeatable: true })
             }
             self.patch(result, fork)
-            return Ok(Fragment {
+            return Ok(RxFragment {
                 entry: result.entry, first: exit, repeatable: true,
             })
         }
@@ -454,11 +454,11 @@ impl RegexCompiler {
             let _ = self.code.set(exit, copy.first)
             if has_result {
                 self.patch(result, fork)
-                result = Fragment {
+                result = RxFragment {
                     entry: result.entry, first: exit, repeatable: true,
                 }
             } else {
-                result = Fragment {
+                result = RxFragment {
                     entry: fork, first: exit, repeatable: true,
                 }
                 has_result = true
@@ -468,7 +468,7 @@ impl RegexCompiler {
         return Ok(result)
     }
 
-    fn repeated(self, depth: i64) -> Result[Fragment, RegexErr] {
+    fn repeated(self, depth: i64) -> Result[RxFragment, RegexErr] {
         let source_start = self.pos()
         let atom = try self.atom(depth)
         let token = self.peek()
@@ -501,7 +501,7 @@ impl RegexCompiler {
         return self.build_repeat(atom, source_start, self.pos(), depth, minimum, maximum, unbounded)
     }
 
-    fn sequence(self, depth: i64) -> Result[Fragment, RegexErr] {
+    fn sequence(self, depth: i64) -> Result[RxFragment, RegexErr] {
         if self.peek() < 0 || self.peek() == 41 || self.peek() == 124 {
             return Ok(self.empty_fragment())
         }
@@ -509,14 +509,14 @@ impl RegexCompiler {
         while self.peek() >= 0 && self.peek() != 41 && self.peek() != 124 {
             let tail = try self.repeated(depth)
             self.patch(sequence, tail.entry)
-            sequence = Fragment {
+            sequence = RxFragment {
                 entry: sequence.entry, first: tail.first, repeatable: true,
             }
         }
         return Ok(sequence)
     }
 
-    fn alternation(self, depth: i64) -> Result[Fragment, RegexErr] {
+    fn alternation(self, depth: i64) -> Result[RxFragment, RegexErr] {
         let mut left = try self.sequence(depth)
         while self.peek() == 124 {
             self.advance(1)
@@ -528,7 +528,7 @@ impl RegexCompiler {
                 self.append_pending(left.first, right.first)
                 left.first
             }
-            left = Fragment {
+            left = RxFragment {
                 entry: fork, first: first, repeatable: true,
             }
         }
@@ -536,13 +536,13 @@ impl RegexCompiler {
     }
 }
 
-pub struct Regex {
+pub struct RxRegex {
     program: Vec[i64],
     size: i64,
     start: i64,
 }
 
-struct StateSet {
+struct RxStateSet {
     states: Vec[i64],
     origins: Vec[i64],
     seen: Vec[i64],
@@ -550,8 +550,8 @@ struct StateSet {
     size: i64,
 }
 
-impl StateSet {
-    fn create(size: i64) -> StateSet {
+impl RxStateSet {
+    fn create(size: i64) -> RxStateSet {
         let states = Vec[i64].with_capacity(size + 4)
         let origins = Vec[i64].with_capacity(size + 4)
         let seen = Vec[i64].with_capacity(size)
@@ -560,7 +560,7 @@ impl StateSet {
             seen.push(0)
             index += 1
         }
-        return StateSet {
+        return RxStateSet {
             states: states, origins: origins, seen: seen,
             stack: Vec[i64].with_capacity(size * 2 + 8), size: size,
         }
@@ -623,8 +623,8 @@ impl StateSet {
     }
 }
 
-impl Regex {
-    pub fn compile(pattern: String) -> Result[Regex, RegexErr] {
+impl RxRegex {
+    pub fn compile(pattern: String) -> Result[RxRegex, RegexErr] {
         if pattern == "" {
             return Err(RegexErr.EmptyPattern)
         }
@@ -634,7 +634,7 @@ impl Regex {
         }
         let cursor = Vec[i64].with_capacity(1)
         cursor.push(0)
-        let compiler = new RegexCompiler {
+        let compiler = new RxCompiler {
             pattern: pattern, base: text_base(pattern), length: length, cursor: cursor,
             code: Vec[i64].with_capacity(length * 6 + 16),
         }
@@ -673,16 +673,29 @@ impl Regex {
         let program = compiler.code
         let cursor = compiler.cursor
         cursor.destroy()
-        return Ok(Regex { program: program, size: size, start: entry.entry })
+        return Ok(RxRegex { program: program, size: size, start: entry.entry })
     }
 
-    fn find_from(self, text: String, from: i64) -> Option[Match] {
+    // Search without materializing the matched text. Threads are ordered by
+    // start offset and then source priority. The earliest start wins; inside
+    // one start, the first matching branch fixes the end, while higher-priority
+    // live threads may extend it.
+    fn find_span(self, text: String, from: i64) -> Option[Match] {
         let size = text_size(text)
         let base = text_base(text)
-        let start_at = if from < 0 { 0 } else if from > size { size } else { from }
+        let mut start_at = if from < 0 { 0 } else if from > size { size } else { from }
+        // A byte offset inside a multibyte scalar is advanced to the next
+        // scalar boundary instead of yielding a fragment of that scalar.
+        while start_at > 0 && start_at < size {
+            let byte = text_byte(base, size, start_at)
+            if byte < 0 || (byte & 192) != 128 {
+                break
+            }
+            start_at += 1
+        }
         let program = self.program
-        let mut current = StateSet.create(self.size)
-        let mut next_states = StateSet.create(self.size)
+        let mut current = RxStateSet.create(self.size)
+        let mut next_states = RxStateSet.create(self.size)
         defer current.destroy()
         defer next_states.destroy()
         let mut best_start = -1
@@ -693,7 +706,7 @@ impl Regex {
             if start_more {
                 current.add(program, self.start, pos, pos, size)
             }
-            let scalar = decode_scalar(base, size, pos)
+            let scalar = rx_decode_scalar(base, size, pos)
             next_states.clear()
             let mut index = 0
             while index < current.len() {
@@ -701,12 +714,16 @@ impl Regex {
                 let origin = current.origin(index)
                 let op = program.get(state * 3) orelse op_jump()
                 if op == op_match() {
-                    if best_start < 0 || origin < best_start || (origin == best_start && pos > best_end) {
+                    if best_start < 0 || origin < best_start {
                         best_start = origin
+                        best_end = pos
+                    } else if origin == best_start {
                         best_end = pos
                     }
                     start_more = false
-                } else if pos < size && matches_state(program, state, scalar.code) {
+                    // Later threads at this position have lower priority.
+                    break
+                } else if pos < size && rx_matches_state(program, state, scalar.code) {
                     let target = program.get(state * 3 + 2) orelse 0
                     next_states.add(program, target, origin, pos + scalar.width, size)
                 }
@@ -726,15 +743,20 @@ impl Regex {
         if best_start < 0 {
             return None
         }
+        return Some(Match { start: best_start, end: best_end, text: "" })
+    }
+
+    fn find_from(self, text: String, from: i64) -> Option[Match] {
+        let found = self.find_span(text, from) orelse { return None }
         return Some(Match {
-            start: best_start,
-            end: best_end,
-            text: byte_slice_raw(text, best_start, best_end),
+            start: found.start,
+            end: found.end,
+            text: byte_slice_raw(text, found.start, found.end),
         })
     }
 
     pub fn is_match(self, text: String) -> bool {
-        return match self.find(text) {
+        return match self.find_span(text, 0) {
             Some(_) => true,
             None => false,
         }
@@ -761,7 +783,7 @@ impl Regex {
             if end > start {
                 pos = end
             } else if end < size {
-                let scalar = decode_scalar(base, size, end)
+                let scalar = rx_decode_scalar(base, size, end)
                 pos = end + scalar.width
             } else {
                 break

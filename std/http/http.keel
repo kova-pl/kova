@@ -12,6 +12,7 @@ import std.mem.{ArenaMgr}
 import std.json
 import std.encoding.{ByteString, base64_encode_bytes}
 import std.tls.{TlsClientConfig, TlsServerConfig, TlsStream, TlsErr}
+import std.internal.rt
 
 extern "c" fn strspn(s: String, accept: String) -> i64
 extern "c" fn keel_http_slice(s: String, start: i64, end: i64) -> String
@@ -559,10 +560,10 @@ fn check_body_length(actual: i64, expected: i64) -> Result[void, HttpErr] {
 
 pub fn parse_http_request(raw: String) -> Result[HttpRequest, HttpErr] {
     let head = try split_head(raw)
-    return parse_request_body(raw, head)
+    return parse_request_body(raw, head, false)
 }
 
-fn parse_request_body(raw: String, head: WireHead) -> Result[HttpRequest, HttpErr] {
+fn parse_request_body(raw: String, head: WireHead, alias_body: bool) -> Result[HttpRequest, HttpErr] {
     let mut request = try request_from_head(head)
     let size = byte_len(raw)
     if head.fields.chunked {
@@ -572,9 +573,14 @@ fn parse_request_body(raw: String, head: WireHead) -> Result[HttpRequest, HttpEr
         return Ok(request)
     }
     try check_body_length(size - head.body_offset, request_length(head.fields))
-    // The received frame is already terminated, so the body slice aliases it
-    // instead of paying a second copy into the request arena.
-    request.body = unsafe { keel_http_wire_tail(raw, head.body_offset) }
+    // A caller-owned frame may die while the request lives, so the public
+    // parser copies the body. The keep-alive receive path owns both the frame
+    // and the request in the same arena, where the tail alias is safe.
+    request.body = if alias_body {
+        unsafe { keel_http_wire_tail(raw, head.body_offset) }
+    } else {
+        http_slice(raw, head.body_offset, size)
+    }
     return Ok(request)
 }
 
@@ -1092,7 +1098,7 @@ impl HttpKeepAliveConn {
             self.socket.disconnect()
             return Err(error)
         }
-        let request = parse_request_body(raw, head) catch |error| {
+        let request = parse_request_body(raw, head, true) catch |error| {
             self.socket.disconnect()
             return Err(error)
         }
@@ -2284,29 +2290,75 @@ pub struct SseEvent {
     pub retry_ms: Option[i64],
 }
 
+struct SseLine {
+    text: String,
+    next: i64,
+}
+
+// Event-stream fields are line-oriented. Treat LF, CRLF, and a standalone CR
+// as equivalent terminators so one spelling cannot smuggle an extra field.
+fn sse_line_at(raw: String, start: i64) -> Option[SseLine] {
+    let size = byte_len(raw)
+    if start < 0 || start >= size {
+        return None
+    }
+    let mut end = start
+    while end < size {
+        let ch = http_byte(raw, end)
+        if ch == 10 || ch == 13 {
+            break
+        }
+        end += 1
+    }
+    let mut next = end
+    if end < size {
+        next = if http_byte(raw, end) == 13 && end + 1 < size && http_byte(raw, end + 1) == 10 {
+            end + 2
+        } else {
+            end + 1
+        }
+    }
+    return Some(SseLine { text: http_slice(raw, start, end), next: next })
+}
+
+fn sse_ends_with_terminator(raw: String) -> bool {
+    let size = byte_len(raw)
+    if size == 0 {
+        return false
+    }
+    let last = http_byte(raw, size - 1)
+    return last == 10 || last == 13
+}
+
+fn sse_sanitize_field(value: String, strip_nul: bool) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let size = byte_len(value)
+    let mut index = 0
+    while index < size {
+        let ch = http_byte(value, index)
+        if ch != 10 && ch != 13 && !(strip_nul && ch == 0) {
+            unsafe { keel_buf_push_byte(buffer, ch) }
+        }
+        index += 1
+    }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
 fn sse_data_lines(data: String) -> String {
     let size = byte_len(data)
+    if size == 0 {
+        return "data: \n"
+    }
     let mut output = ""
-    let mut start = 0
-    while true {
-        let newline = find_byte_offset(data, "\n", start)
-        let end = newline orelse size
-        let mut line_end = end
-        if line_end > start && http_byte(data, line_end - 1) == 13 {
-            line_end -= 1
-        }
-        output = output ++ "data: " ++ http_slice(data, start, line_end) ++ "\n"
-        match newline {
-            None => { break },
-            Some(_) => {
-                start = end + 1
-                // A trailing newline denotes one final empty data line.
-                if start == size {
-                    output = output ++ "data: \n"
-                    break
-                }
-            },
-        }
+    let mut position = 0
+    while position < size {
+        let line = sse_line_at(data, position) orelse { break }
+        output = output ++ "data: " ++ line.text ++ "\n"
+        position = line.next
+    }
+    if sse_ends_with_terminator(data) {
+        output = output ++ "data: \n"
     }
     return output
 }
@@ -2330,11 +2382,13 @@ impl SseEvent {
 
     pub fn format(self) -> String {
         let mut output = ""
-        if self.id != "" {
-            output = output ++ "id: " ++ self.id ++ "\n"
+        let id = sse_sanitize_field(self.id, true)
+        let event = sse_sanitize_field(self.event, false)
+        if id != "" {
+            output = output ++ "id: " ++ id ++ "\n"
         }
-        if self.event != "" {
-            output = output ++ "event: " ++ self.event ++ "\n"
+        if event != "" {
+            output = output ++ "event: " ++ event ++ "\n"
         }
         match self.retry_ms {
             Some(retry_ms) => {
@@ -2368,25 +2422,18 @@ impl SseStream {
 
     pub fn push_comment(mut self, comment: String) -> void {
         let size = byte_len(comment)
-        let mut start = 0
-        while true {
-            let newline = find_byte_offset(comment, "\n", start)
-            let end = newline orelse size
-            let mut line_end = end
-            if line_end > start && http_byte(comment, line_end - 1) == 13 {
-                line_end -= 1
-            }
-            self.body = self.body ++ ": " ++ http_slice(comment, start, line_end) ++ "\n"
-            match newline {
-                None => { break },
-                Some(_) => {
-                    start = end + 1
-                    if start == size {
-                        self.body = self.body ++ ": \n"
-                        break
-                    }
-                },
-            }
+        if size == 0 {
+            self.body = self.body ++ ": \n\n"
+            return
+        }
+        let mut position = 0
+        while position < size {
+            let line = sse_line_at(comment, position) orelse { break }
+            self.body = self.body ++ ": " ++ line.text ++ "\n"
+            position = line.next
+        }
+        if sse_ends_with_terminator(comment) {
+            self.body = self.body ++ ": \n"
         }
         self.body = self.body ++ "\n"
     }
@@ -2401,28 +2448,6 @@ impl SseStream {
 
     pub fn destroy(self) -> void {
     }
-}
-
-struct SseLine {
-    text: String,
-    next: i64,
-}
-
-fn sse_line_at(raw: String, start: i64) -> Option[SseLine] {
-    let size = byte_len(raw)
-    if start < 0 || start >= size {
-        return None
-    }
-    let newline = find_byte_offset(raw, "\n", start)
-    let end = newline orelse size
-    let mut line_end = end
-    if line_end > start && http_byte(raw, line_end - 1) == 13 {
-        line_end -= 1
-    }
-    return Some(SseLine {
-        text: http_slice(raw, start, line_end),
-        next: if end < size { end + 1 } else { size },
-    })
 }
 
 fn sse_parse_retry(value: String) -> Option[i64] {
@@ -2503,9 +2528,7 @@ pub fn sse_parse(raw: String) -> Vec[SseEvent] {
             }
         }
     }
-    if has_fields {
-        events.push(SseEvent { event: event, data: data, id: id, retry_ms: retry })
-    }
+    // A truncated stream without a blank line is not a dispatched event.
     return events
 }
 
@@ -2667,6 +2690,7 @@ pub enum WsOpcode {
 
 pub enum WsErr {
     IncompleteFrame,
+    NonMinimalLength,
     InvalidOpcode,
     ReservedBitsSet,
     ControlFrameTooLarge,
@@ -2775,6 +2799,47 @@ impl WsFrame {
     }
 }
 
+// Validate UTF-8 over the raw frame bytes. Converting to a Keel String would
+// reject a valid U+0000 payload and allocate a throwaway buffer.
+fn ws_valid_utf8_from(payload: ByteBuffer, start: i64) -> bool {
+    let size = payload.len()
+    let mut index = start
+    while index < size {
+        let first = (payload.at(index) orelse 0) as i64
+        if first < 128 {
+            index += 1
+            continue
+        }
+        if first < 194 || first > 244 {
+            return false
+        }
+        let width = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+        if index + width > size {
+            return false
+        }
+        let mut code = first & (127 >> width)
+        let mut offset = 1
+        while offset < width {
+            let next = (payload.at(index + offset) orelse 0) as i64
+            if next < 128 || next > 191 {
+                return false
+            }
+            code = code * 64 + next - 128
+            offset += 1
+        }
+        if (width == 3 && code < 2048) || (width == 4 && code < 65536) ||
+            (code >= 55296 && code <= 57343) || code > 1114111 {
+            return false
+        }
+        index += width
+    }
+    return true
+}
+
+fn ws_valid_utf8(payload: ByteBuffer) -> bool {
+    return ws_valid_utf8_from(payload, 0)
+}
+
 fn ws_validate_close_payload(payload: ByteBuffer) -> Result[void, WsErr] {
     let size = payload.len()
     if size == 0 {
@@ -2787,16 +2852,13 @@ fn ws_validate_close_payload(payload: ByteBuffer) -> Result[void, WsErr] {
     if !ws_close_code_valid(code) {
         return Err(WsErr.InvalidClosePayload)
     }
-    if size > 2 {
-        let reason = payload.slice(2, size) catch |_| { return Err(WsErr.BufferError) }
-        defer reason.destroy()
-        reason.to_str() catch |_| { return Err(WsErr.InvalidUtf8) }
+    if size > 2 && !ws_valid_utf8_from(payload, 2) {
+        return Err(WsErr.InvalidUtf8)
     }
     return Ok(void)
 }
 
 pub fn ws_encode_frame(frame: WsFrame) -> Result[ByteBuffer, WsErr] {
-    defer frame.payload.destroy()
     let payload_size = frame.payload.len()
     if ws_control_opcode(frame.opcode) {
         if !frame.fin {
@@ -2918,6 +2980,9 @@ pub fn ws_decode_frame(buf: ByteBuffer, offset: i64) -> Result[WsDecoded, WsErr]
         }
         payload_size = (((buf.at(cursor) orelse 0) as i64) << 8) | ((buf.at(cursor + 1) orelse 0) as i64)
         cursor += 2
+        if payload_size < 126 {
+            return Err(WsErr.NonMinimalLength)
+        }
     } else if short_length == 127 {
         if cursor + 8 > size {
             return Err(WsErr.IncompleteFrame)
@@ -2933,6 +2998,9 @@ pub fn ws_decode_frame(buf: ByteBuffer, offset: i64) -> Result[WsDecoded, WsErr]
         }
         payload_size = length as i64
         cursor += 8
+        if payload_size < 65536 {
+            return Err(WsErr.NonMinimalLength)
+        }
     }
     if ws_control_opcode(opcode) {
         if !fin {
@@ -2978,11 +3046,9 @@ pub fn ws_decode_frame(buf: ByteBuffer, offset: i64) -> Result[WsDecoded, WsErr]
                 return Err(error)
             },
         }
-    } else if opcode == WsOpcode.Text && fin {
-        payload.to_str() catch |_| {
-            payload.destroy()
-            return Err(WsErr.InvalidUtf8)
-        }
+    } else if opcode == WsOpcode.Text && fin && !ws_valid_utf8(payload) {
+        payload.destroy()
+        return Err(WsErr.InvalidUtf8)
     }
     return Ok(WsDecoded {
         frame: WsFrame {
@@ -3004,16 +3070,30 @@ fn http_test_default_recover(state: MiddlewareContext, error: HttpErr) -> HttpRe
 pub struct HttpTestClient {
     router: Router,
     chain: MiddlewareChain,
+    static_handler: Option[HttpRouteHandler],
 }
 
 impl HttpTestClient {
     pub fn create(router: Router, chain: MiddlewareChain) -> HttpTestClient {
-        return HttpTestClient { router: router, chain: chain }
+        return HttpTestClient { router: router, chain: chain, static_handler: None }
+    }
+
+    // Static HttpRouter.create tables carry route ids instead of closures.
+    // Supply the same handler that dispatch() would receive in production.
+    pub fn create_with_handler(router: Router, chain: MiddlewareChain,
+        handler: HttpRouteHandler) -> HttpTestClient {
+        return HttpTestClient { router: router, chain: chain, static_handler: Some(handler) }
     }
 
     pub fn simple(router: Router) -> HttpTestClient {
         let hooks: []HttpMiddleware = []
         return HttpTestClient.create(router, MiddlewareChain.create(hooks, http_test_default_recover))
+    }
+
+    pub fn simple_with_handler(router: Router, handler: HttpRouteHandler) -> HttpTestClient {
+        let hooks: []HttpMiddleware = []
+        return HttpTestClient.create_with_handler(
+            router, MiddlewareChain.create(hooks, http_test_default_recover), handler)
     }
 
     pub fn get(self, path: String) -> RoutedResponse {
@@ -3043,6 +3123,17 @@ impl HttpTestClient {
         }
         let request = HttpRequest {
             method: method, path: target.path, query: target.query, headers: headers, body: body,
+        }
+        if self.router.dyn_routes == None {
+            match self.static_handler {
+                Some(handler) => { return self.router.dispatch(request, self.chain, handler) },
+                None => {
+                    return RoutedResponse {
+                        response: HttpResponse.internal_error("static router requires a handler"),
+                        allow: "",
+                    }
+                },
+            }
         }
         return self.router.handle_with_middleware(request, self.chain)
     }
