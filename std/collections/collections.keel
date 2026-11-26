@@ -943,3 +943,563 @@ impl[T: HashKey] HashSet[T] {
         self.map.destroy()
     }
 }
+
+// The original VecDeque above is the i64 API kept for compatibility. Keel
+// rejects duplicate type names, so the typed ring buffer is named Deque.
+pub struct Deque[T] {
+    state: i64,
+}
+
+fn deque_data_word() -> i64 { return 0 }
+fn deque_capacity_word() -> i64 { return 1 }
+fn deque_head_word() -> i64 { return 2 }
+fn deque_length_word() -> i64 { return 3 }
+
+fn deque_power_of_two(cap: i64) -> i64 {
+    let mut next = 8
+    while next < cap {
+        next *= 2
+    }
+    return next
+}
+
+fn deque_buffer_create[T](capacity: i64) -> i64 {
+    return typed_buffer_create(contiguous_stride[T](), contiguous_align[T](), capacity)
+}
+
+fn deque_buffer_read[T](handle: i64, index: i64) -> T {
+    return unsafe { ptr_load[T](keel_typed_buf_data(handle), index) }
+}
+
+fn deque_buffer_write[T](handle: i64, index: i64, value: T) -> void {
+    unsafe { ptr_store[T](keel_typed_buf_data(handle), index, value) }
+}
+
+impl[T] Deque[T] {
+    pub fn create() -> Deque[T] {
+        return Deque[T].with_capacity(8)
+    }
+
+    pub fn with_capacity(cap: i64) -> Deque[T] {
+        let requested = if cap > 0 { cap } else { 8 }
+        let capacity = deque_power_of_two(requested)
+        let state = allocate_words(4)
+        store_word(state, deque_data_word(), deque_buffer_create[T](capacity))
+        store_word(state, deque_capacity_word(), capacity)
+        store_word(state, deque_head_word(), 0)
+        return Deque[T] { state: state }
+    }
+
+    pub fn len(self) -> i64 {
+        return load_word(self.state, deque_length_word())
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.len() == 0
+    }
+
+    pub fn capacity(self) -> i64 {
+        return load_word(self.state, deque_capacity_word())
+    }
+
+    fn physical(self, index: i64) -> i64 {
+        let capacity = self.capacity()
+        let head = load_word(self.state, deque_head_word())
+        return (head + index) % capacity
+    }
+
+    fn read(self, index: i64) -> T {
+        let handle = load_word(self.state, deque_data_word())
+        return deque_buffer_read[T](handle, self.physical(index))
+    }
+
+    fn write(self, index: i64, value: T) -> void {
+        let handle = load_word(self.state, deque_data_word())
+        deque_buffer_write[T](handle, self.physical(index), value)
+    }
+
+    fn grow(self) -> void {
+        let capacity = self.capacity()
+        let next_capacity = capacity * 2
+        let next = deque_buffer_create[T](next_capacity)
+        let length = self.len()
+        let mut index = 0
+        while index < length {
+            deque_buffer_write[T](next, index, self.read(index))
+            index += 1
+        }
+        unsafe { keel_typed_buf_destroy(load_word(self.state, deque_data_word())) }
+        store_word(self.state, deque_data_word(), next)
+        store_word(self.state, deque_capacity_word(), next_capacity)
+        store_word(self.state, deque_head_word(), 0)
+    }
+
+    pub fn push_back(self, value: T) -> void {
+        let length = self.len()
+        if length == self.capacity() {
+            self.grow()
+        }
+        self.write(length, value)
+        store_word(self.state, deque_length_word(), length + 1)
+    }
+
+    pub fn push_front(self, value: T) -> void {
+        let length = self.len()
+        if length == self.capacity() {
+            self.grow()
+        }
+        let capacity = self.capacity()
+        let head = load_word(self.state, deque_head_word())
+        let next_head = if head == 0 { capacity - 1 } else { head - 1 }
+        store_word(self.state, deque_head_word(), next_head)
+        self.write(0, value)
+        store_word(self.state, deque_length_word(), length + 1)
+    }
+
+    pub fn pop_front(self) -> Option[T] {
+        let length = self.len()
+        if length == 0 {
+            return None
+        }
+        let value = self.read(0)
+        let capacity = self.capacity()
+        let head = load_word(self.state, deque_head_word())
+        let next_head = if head + 1 == capacity { 0 } else { head + 1 }
+        store_word(self.state, deque_head_word(), next_head)
+        store_word(self.state, deque_length_word(), length - 1)
+        if length == 1 {
+            store_word(self.state, deque_head_word(), 0)
+        }
+        return Some(value)
+    }
+
+    pub fn pop_back(self) -> Option[T] {
+        let length = self.len()
+        if length == 0 {
+            return None
+        }
+        let value = self.read(length - 1)
+        store_word(self.state, deque_length_word(), length - 1)
+        return Some(value)
+    }
+
+    pub fn front(self) -> Option[T] {
+        if self.is_empty() {
+            return None
+        }
+        return Some(self.read(0))
+    }
+
+    pub fn back(self) -> Option[T] {
+        let length = self.len()
+        if length == 0 {
+            return None
+        }
+        return Some(self.read(length - 1))
+    }
+
+    pub fn get(self, index: i64) -> Option[T] {
+        if index < 0 || index >= self.len() {
+            return None
+        }
+        return Some(self.read(index))
+    }
+
+    pub fn set(self, index: i64, value: T) -> bool {
+        if index < 0 || index >= self.len() {
+            return false
+        }
+        self.write(index, value)
+        return true
+    }
+
+    pub fn clear(self) -> void {
+        store_word(self.state, deque_head_word(), 0)
+        store_word(self.state, deque_length_word(), 0)
+    }
+
+    pub fn iter_len(self) -> i64 { return self.len() }
+
+    pub fn iter_get(self, index: i64) -> T {
+        if index < 0 || index >= self.len() {
+            assert_msg(false, "Deque index out of bounds")
+        }
+        return self.read(index)
+    }
+
+    pub fn destroy(self) -> void {
+        unsafe { keel_typed_buf_destroy(load_word(self.state, deque_data_word())) }
+        unsafe { keel_collection_words_destroy(self.state) }
+    }
+}
+
+pub struct PriorityItem[T] {
+    pub priority: i64,
+    pub value: T,
+}
+
+// A binary min-heap by default; create_max orders larger priorities first.
+pub struct PriorityQueue[T] {
+    priorities: Vec[i64],
+    values: Vec[T],
+    max_first: bool,
+}
+
+impl[T] PriorityQueue[T] {
+    pub fn create() -> PriorityQueue[T] {
+        return PriorityQueue[T].with_capacity(0)
+    }
+
+    pub fn with_capacity(cap: i64) -> PriorityQueue[T] {
+        return PriorityQueue[T] {
+            priorities: Vec[i64].with_capacity(cap),
+            values: Vec[T].with_capacity(cap),
+            max_first: false,
+        }
+    }
+
+    pub fn create_max() -> PriorityQueue[T] {
+        let mut queue = PriorityQueue[T].with_capacity(0)
+        queue.max_first = true
+        return queue
+    }
+
+    pub fn len(self) -> i64 {
+        return self.values.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.values.is_empty()
+    }
+
+    fn before(self, left: i64, right: i64) -> bool {
+        let a = self.priorities.index_get(left)
+        let b = self.priorities.index_get(right)
+        if a == b {
+            return left < right
+        }
+        return if self.max_first { a > b } else { a < b }
+    }
+
+    fn swap_entries(self, left: i64, right: i64) -> void {
+        let left_priority = self.priorities.index_get(left)
+        let right_priority = self.priorities.index_get(right)
+        let left_value = self.values.index_get(left)
+        let right_value = self.values.index_get(right)
+        let _ = self.priorities.set(left, right_priority)
+        let _ = self.priorities.set(right, left_priority)
+        let _ = self.values.set(left, right_value)
+        let _ = self.values.set(right, left_value)
+    }
+
+    fn sift_up(self, start: i64) -> void {
+        let mut index = start
+        while index > 0 {
+            let parent = (index - 1) / 2
+            if !self.before(index, parent) {
+                return
+            }
+            self.swap_entries(index, parent)
+            index = parent
+        }
+    }
+
+    fn sift_down(self, start: i64) -> void {
+        let count = self.len()
+        let mut index = start
+        while true {
+            let left = index * 2 + 1
+            if left >= count {
+                return
+            }
+            let mut selected = left
+            let right = left + 1
+            if right < count {
+                if self.before(right, left) {
+                    selected = right
+                }
+            }
+            if !self.before(selected, index) {
+                return
+            }
+            self.swap_entries(index, selected)
+            index = selected
+        }
+    }
+
+    pub fn push(self, priority: i64, value: T) -> void {
+        self.priorities.push(priority)
+        self.values.push(value)
+        self.sift_up(self.len() - 1)
+    }
+
+    pub fn peek(self) -> Option[PriorityItem[T]] {
+        if self.is_empty() {
+            return None
+        }
+        return Some(PriorityItem[T] {
+            priority: self.priorities.index_get(0),
+            value: self.values.index_get(0),
+        })
+    }
+
+    pub fn pop(self) -> Option[PriorityItem[T]] {
+        let count = self.len()
+        if count == 0 {
+            return None
+        }
+        let priority = self.priorities.index_get(0)
+        let value = self.values.index_get(0)
+        let last = count - 1
+        if last > 0 {
+            self.swap_entries(0, last)
+        }
+        let _ = self.priorities.pop()
+        let _ = self.values.pop()
+        if self.len() > 0 {
+            self.sift_down(0)
+        }
+        return Some(PriorityItem[T] { priority: priority, value: value })
+    }
+
+    pub fn clear(self) -> void {
+        self.priorities.clear()
+        self.values.clear()
+    }
+
+    pub fn destroy(self) -> void {
+        let priorities = self.priorities
+        let values = self.values
+        priorities.destroy()
+        values.destroy()
+    }
+}
+
+pub struct SlotKey {
+    pub index: i64,
+    pub generation: u64,
+}
+
+impl SlotKey {
+    pub fn eq(self, other: SlotKey) -> bool {
+        return self.index == other.index && self.generation == other.generation
+    }
+
+    pub fn is_null(self) -> bool {
+        return self.index < 0
+    }
+}
+
+// A generational arena. Removed or cleared keys stay stale even after their
+// slots are reused because every reuse carries a new generation.
+pub struct SlotMap[T] {
+    values: Vec[T],
+    generations: Vec[i64],
+    occupied: Vec[i64],
+    free: Vec[i64],
+    state: i64,
+}
+
+impl[T] SlotMap[T] {
+    pub fn create() -> SlotMap[T] {
+        return SlotMap[T].with_capacity(0)
+    }
+
+    pub fn with_capacity(cap: i64) -> SlotMap[T] {
+        return SlotMap[T] {
+            values: Vec[T].with_capacity(cap),
+            generations: Vec[i64].with_capacity(cap),
+            occupied: Vec[i64].with_capacity(cap),
+            free: Vec[i64].with_capacity(cap),
+            state: allocate_words(1),
+        }
+    }
+
+    pub fn len(self) -> i64 {
+        return load_word(self.state, 0)
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.len() == 0
+    }
+
+    pub fn capacity(self) -> i64 {
+        return self.values.capacity()
+    }
+
+    fn valid(self, key: SlotKey) -> bool {
+        if key.index < 0 || key.index >= self.values.len() {
+            return false
+        }
+        if self.occupied.index_get(key.index) == 0 {
+            return false
+        }
+        return (self.generations.index_get(key.index) as u64) == key.generation
+    }
+
+    fn bump(self, index: i64) -> void {
+        let current = self.generations.index_get(index) as u64
+        let next = current.wrapping_add(2)
+        let _ = self.generations.set(index, next as i64)
+    }
+
+    pub fn insert(self, value: T) -> SlotKey {
+        let mut index = self.values.len()
+        match self.free.pop() {
+            Some(reused) => {
+                index = reused
+                let _ = self.values.set(index, value)
+                let _ = self.occupied.set(index, 1)
+            },
+            None => {
+                self.values.push(value)
+                self.generations.push(1)
+                self.occupied.push(1)
+            },
+        }
+        store_word(self.state, 0, self.len() + 1)
+        return SlotKey {
+            index: index,
+            generation: self.generations.index_get(index) as u64,
+        }
+    }
+
+    pub fn contains_key(self, key: SlotKey) -> bool {
+        return self.valid(key)
+    }
+
+    pub fn get(self, key: SlotKey) -> Option[T] {
+        if !self.valid(key) {
+            return None
+        }
+        return Some(self.values.index_get(key.index))
+    }
+
+    pub fn set(self, key: SlotKey, value: T) -> bool {
+        if !self.valid(key) {
+            return false
+        }
+        return self.values.set(key.index, value)
+    }
+
+    pub fn remove(self, key: SlotKey) -> Option[T] {
+        if !self.valid(key) {
+            return None
+        }
+        let value = self.values.index_get(key.index)
+        let _ = self.occupied.set(key.index, 0)
+        self.bump(key.index)
+        self.free.push(key.index)
+        store_word(self.state, 0, self.len() - 1)
+        return Some(value)
+    }
+
+    pub fn clear(self) -> void {
+        let count = self.values.len()
+        self.free.clear()
+        let mut index = 0
+        while index < count {
+            if self.occupied.index_get(index) != 0 {
+                self.bump(index)
+            }
+            let _ = self.occupied.set(index, 0)
+            self.free.push(index)
+            index += 1
+        }
+        store_word(self.state, 0, 0)
+    }
+
+    pub fn destroy(self) -> void {
+        let values = self.values
+        let generations = self.generations
+        let occupied = self.occupied
+        let free = self.free
+        let state = self.state
+        values.destroy()
+        generations.destroy()
+        occupied.destroy()
+        free.destroy()
+        unsafe { keel_collection_words_destroy(state) }
+    }
+}
+
+// Fixed capacity: try_push never reallocates and reports overflow instead.
+pub struct BoundedVec[T] {
+    handle: i64,
+    max_len: i64,
+}
+
+impl[T] BoundedVec[T] {
+    pub fn with_capacity(max_len: i64) -> BoundedVec[T] {
+        assert_eq(if max_len >= 0 { 1 } else { 0 }, 1)
+        return BoundedVec[T] {
+            handle: typed_buffer_create(
+                contiguous_stride[T](), contiguous_align[T](), max_len),
+            max_len: max_len,
+        }
+    }
+
+    pub fn len(self) -> i64 {
+        return unsafe { keel_typed_buf_len(self.handle) }
+    }
+
+    pub fn capacity(self) -> i64 {
+        return self.max_len
+    }
+
+    pub fn remaining(self) -> i64 {
+        return self.max_len - self.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.len() == 0
+    }
+
+    pub fn is_full(self) -> bool {
+        return self.len() >= self.max_len
+    }
+
+    pub fn try_push(self, value: T) -> bool {
+        let length = self.len()
+        if length >= self.max_len {
+            return false
+        }
+        unsafe { ptr_store[T](keel_typed_buf_data(self.handle), length, value) }
+        unsafe { keel_typed_buf_set_len(self.handle, length + 1) }
+        return true
+    }
+
+    pub fn pop(self) -> Option[T] {
+        let length = self.len()
+        if length == 0 {
+            return None
+        }
+        let value = unsafe { ptr_load[T](keel_typed_buf_data(self.handle), length - 1) }
+        unsafe { keel_typed_buf_set_len(self.handle, length - 1) }
+        return Some(value)
+    }
+
+    pub fn get(self, index: i64) -> Option[T] {
+        if index < 0 || index >= self.len() {
+            return None
+        }
+        return Some(unsafe { ptr_load[T](keel_typed_buf_data(self.handle), index) })
+    }
+
+    pub fn clear(self) -> void {
+        unsafe { keel_typed_buf_clear(self.handle) }
+    }
+
+    pub fn iter_len(self) -> i64 { return self.len() }
+
+    pub fn iter_get(self, index: i64) -> T {
+        if index < 0 || index >= self.len() {
+            assert_msg(false, "BoundedVec index out of bounds")
+        }
+        return unsafe { ptr_load[T](keel_typed_buf_data(self.handle), index) }
+    }
+
+    pub fn destroy(self) -> void {
+        unsafe { keel_typed_buf_destroy(self.handle) }
+    }
+}
