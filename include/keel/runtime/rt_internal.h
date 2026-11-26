@@ -238,7 +238,7 @@ typedef struct {
 } keel_deadline_queue_t;
 
 void keel_deadline_insert(keel_deadline_queue_t* queue, keel_wake_target_t* target, uint64_t deadline_ns);
-void keel_deadline_remove(keel_deadline_queue_t* queue, keel_wake_target_t* target);
+bool keel_deadline_remove(keel_deadline_queue_t* queue, keel_wake_target_t* target);
 uint64_t keel_deadline_next(const keel_deadline_queue_t* queue);
 keel_wake_target_t* keel_deadline_pop(keel_deadline_queue_t* queue, uint64_t now_ns);
 void keel_deadline_deliver(keel_wake_target_t* target);

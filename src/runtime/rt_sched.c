@@ -27,6 +27,7 @@ typedef struct {
     keel_os_mutex_t gate;
     keel_os_cond_t drained;
     keel_task_stats_t stats;
+    _Atomic uint64_t steal_count;
     size_t max_tasks;
     bool closing;
 } admission_t;
@@ -41,6 +42,7 @@ typedef struct {
     keel_os_thread_t thread;
     ready_queue_t deque;
     keel_ws_worker_stats_t stats;
+    _Atomic uint64_t dispatch_count;
     uint32_t pops;
 #if defined(_MSC_VER) && !defined(__clang__)
 } ws_worker_t;
@@ -53,6 +55,7 @@ struct ready_sched {
     keel_os_cond_t work_changed;
     _Atomic uint64_t work_epoch;
     atomic_int sleeping_workers;
+    atomic_size_t deadline_count;
     ready_queue_t injection;
     keel_deadline_queue_t deadlines;
     keel_stack_pool_t stacks;
@@ -80,6 +83,7 @@ int64_t keel_vthread_worker_index(void) {
 
 static bool admission_init(admission_t* admission, size_t max_tasks) {
     admission->max_tasks = max_tasks;
+    atomic_init(&admission->steal_count, 0);
     if (!keel_os_mutex_init(&admission->gate)) return false;
     if (keel_os_cond_init(&admission->drained)) return true;
     keel_os_mutex_destroy(&admission->gate);
@@ -131,6 +135,7 @@ static void admission_close(admission_t* admission) {
 static keel_task_stats_t admission_stats(admission_t* admission) {
     keel_os_mutex_lock(&admission->gate);
     keel_task_stats_t result = admission->stats;
+    result.steal_count = atomic_load_explicit(&admission->steal_count, memory_order_relaxed);
     keel_os_mutex_unlock(&admission->gate);
     return result;
 }
@@ -173,6 +178,7 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     if (!keel_os_mutex_init(&sched->injection.gate)) goto fail_work;
     atomic_init(&sched->work_epoch, 0);
     atomic_init(&sched->sleeping_workers, 0);
+    atomic_init(&sched->deadline_count, 0);
     if (!keel_stack_pool_init(&sched->stacks, 64, 8)) goto fail_queue;
     return true;
 
@@ -235,6 +241,7 @@ static void ready_deadline_add(void* owner, keel_wake_target_t* target, uint64_t
     keel_os_mutex_lock(&sched->admission.gate);
     uint64_t previous = keel_deadline_next(&sched->deadlines);
     keel_deadline_insert(&sched->deadlines, target, deadline_ns);
+    atomic_fetch_add_explicit(&sched->deadline_count, 1, memory_order_relaxed);
     if (!previous || deadline_ns < previous) publish_work_locked(sched);
     keel_os_mutex_unlock(&sched->admission.gate);
 }
@@ -242,8 +249,16 @@ static void ready_deadline_add(void* owner, keel_wake_target_t* target, uint64_t
 static void ready_deadline_remove(void* owner, keel_wake_target_t* target) {
     ready_sched_t* sched = ((ready_task_t*)owner)->sched;
     keel_os_mutex_lock(&sched->admission.gate);
-    keel_deadline_remove(&sched->deadlines, target);
+    if (keel_deadline_remove(&sched->deadlines, target)) {
+        atomic_fetch_sub_explicit(&sched->deadline_count, 1, memory_order_relaxed);
+    }
     keel_os_mutex_unlock(&sched->admission.gate);
+}
+
+static keel_wake_target_t* ready_deadline_pop_locked(ready_sched_t* sched, uint64_t now_ns) {
+    keel_wake_target_t* target = keel_deadline_pop(&sched->deadlines, now_ns);
+    if (target) atomic_fetch_sub_explicit(&sched->deadline_count, 1, memory_order_relaxed);
+    return target;
 }
 
 static const keel_exec_scheduler_ops_t ready_ops = {
@@ -304,15 +319,23 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker, keel_wake_target_
     ready_sched_t* sched = worker->sched;
     bool stolen = false;
     *expired = NULL;
+    if ((worker->pops & 15) == 0 &&
+        atomic_load_explicit(&sched->deadline_count, memory_order_relaxed) > 0) {
+        keel_os_mutex_lock(&sched->admission.gate);
+        *expired = ready_deadline_pop_locked(sched, keel_monotonic_now_ns());
+        keel_os_mutex_unlock(&sched->admission.gate);
+    }
     ready_task_t* task = worker_take(worker, &stolen);
     if (task) {
-        ++worker->stats.dispatch_count;
-        if (stolen) ++sched->admission.stats.steal_count;
+        atomic_fetch_add_explicit(&worker->dispatch_count, 1, memory_order_relaxed);
+        if (stolen) atomic_fetch_add_explicit(&sched->admission.steal_count, 1,
+                                              memory_order_relaxed);
         return task;
     }
+    if (*expired) return NULL;
     keel_os_mutex_lock(&sched->admission.gate);
     for (;;) {
-        *expired = keel_deadline_pop(&sched->deadlines, keel_monotonic_now_ns());
+        *expired = ready_deadline_pop_locked(sched, keel_monotonic_now_ns());
         if (*expired || task || sched->stopped) break;
         /* Close the gap between the optimistic poll and the sleep commit. */
         task = worker_take(worker, &stolen);
@@ -338,8 +361,9 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker, keel_wake_target_
         worker->stats.sleeping = false;
     }
     if (task) {
-        ++worker->stats.dispatch_count;
-        if (stolen) ++sched->admission.stats.steal_count;
+        atomic_fetch_add_explicit(&worker->dispatch_count, 1, memory_order_relaxed);
+        if (stolen) atomic_fetch_add_explicit(&sched->admission.steal_count, 1,
+                                              memory_order_relaxed);
     }
     keel_os_mutex_unlock(&sched->admission.gate);
     return task;
@@ -468,6 +492,8 @@ bool keel_ws_sched_worker_stats(keel_ws_sched_t* sched, size_t index, keel_ws_wo
     if (!sched || !out || index >= sched->ready.num_workers) return false;
     keel_os_mutex_lock(&sched->ready.admission.gate);
     *out = sched->ready.workers[index].stats;
+    out->dispatch_count = atomic_load_explicit(&sched->ready.workers[index].dispatch_count,
+                                               memory_order_relaxed);
     keel_os_mutex_unlock(&sched->ready.admission.gate);
     return true;
 }
@@ -498,7 +524,7 @@ bool keel_local_sched_wait_idle(keel_local_sched_t* manager, uint64_t deadline_n
     while (sched->admission.stats.active_tasks) {
         uint64_t now = keel_monotonic_now_ns();
         if (deadline_ns && now >= deadline_ns) break;
-        keel_wake_target_t* expired = keel_deadline_pop(&sched->deadlines, now);
+        keel_wake_target_t* expired = ready_deadline_pop_locked(sched, now);
         if (expired) {
             keel_os_mutex_unlock(&sched->admission.gate);
             keel_deadline_deliver(expired);

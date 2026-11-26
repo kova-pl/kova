@@ -182,6 +182,58 @@ void test_scheduler_deadlines() {
     keel_os_sched_destroy(os);
 }
 
+struct DeadlineStarvation {
+    std::binary_semaphore parking{0};
+    std::atomic<bool> waiter_done{false};
+    std::atomic<bool> stop{false};
+    bool notified = true;
+};
+
+void signal_park(void* arg, keel_switch_stage_t stage) {
+    if (stage == KEEL_SWITCH_BEFORE_PARK)
+        static_cast<std::binary_semaphore*>(arg)->release();
+}
+
+void deadline_waiter(void* arg) {
+    auto& test = *static_cast<DeadlineStarvation*>(arg);
+    keel_carrier_set_switch_observer(signal_park, &test.parking);
+    auto waker = keel_coro_arm_waker();
+    require(waker.target, "deadline waiter failed to arm");
+    test.notified = keel_coro_park_with_waker(waker, keel_monotonic_now_ns() + 100'000'000);
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+    keel_coro_disarm_waker(waker);
+    keel_waker_release(waker);
+    test.waiter_done.store(true, std::memory_order_release);
+}
+
+void yielding_worker(void* arg) {
+    auto& test = *static_cast<DeadlineStarvation*>(arg);
+    while (!test.stop.load(std::memory_order_acquire) &&
+           !test.waiter_done.load(std::memory_order_acquire)) {
+        keel_coro_yield();
+    }
+}
+
+void test_deadline_not_starved_by_yield() {
+    DeadlineStarvation test;
+    auto* ws = keel_ws_sched_create(1, 0);
+    require(ws && keel_ws_sched_spawn(ws, deadline_waiter, &test) == KEEL_SPAWN_OK,
+            "could not start deadline starvation waiter");
+    require(test.parking.try_acquire_for(2s), "deadline waiter did not park");
+    require(keel_ws_sched_spawn(ws, yielding_worker, &test) == KEEL_SPAWN_OK,
+            "could not start yielding worker");
+    bool idle = keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 750'000'000);
+    test.stop.store(true, std::memory_order_release);
+    if (!idle) {
+        require(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 2 * second_ns),
+                "yielding worker did not stop after the starvation check");
+    }
+    require(idle && test.waiter_done.load(std::memory_order_acquire) && !test.notified,
+            "a yielding task starved an expired scheduler deadline");
+    check_drained(keel_ws_sched_stats(ws), 2);
+    keel_ws_sched_destroy(ws);
+}
+
 void test_recycled_stack_fp_state() {
     const int original = std::fegetround();
     auto* local = keel_local_sched_create(1);
@@ -624,6 +676,7 @@ int main() {
     test_raw_carrier_smoke();
     test_wait_arbitration();
     test_scheduler_deadlines();
+    test_deadline_not_starved_by_yield();
     test_recycled_stack_fp_state();
     test_park_stress();
     test_work_stealing_and_stack_churn();

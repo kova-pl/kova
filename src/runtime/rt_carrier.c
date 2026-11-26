@@ -323,10 +323,11 @@ static void deadline_unlink(keel_deadline_queue_t* queue, keel_wake_target_t* ta
     target->timer_queue = NULL;
 }
 
-void keel_deadline_remove(keel_deadline_queue_t* queue, keel_wake_target_t* target) {
-    if (target->timer_queue != queue) return;
+bool keel_deadline_remove(keel_deadline_queue_t* queue, keel_wake_target_t* target) {
+    if (target->timer_queue != queue) return false;
     deadline_unlink(queue, target);
     target_release(target);
+    return true;
 }
 
 uint64_t keel_deadline_next(const keel_deadline_queue_t* queue) {
