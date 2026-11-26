@@ -60,7 +60,7 @@ pub struct UpdateProfileReq {
 
 ## 8.5 综合实战案例：零第三方依赖构建生产级 HTTP 订单网关
 
-下面这段完整示例展示了如何仅用 Keel 标准库将上述所有特性自然编织为一个高并发、防注入、带并发扇出与事务回滚保护的微服务：
+下面的设计示例展示了路由、请求校验、并发查询与事务回滚如何配合。其中的路由和数据库连接池接口依赖标准库设计稿。
 
 ```keel
 package gateway.orders
@@ -90,11 +90,16 @@ pub struct OrderService {
     checkout_ms: Histogram,
 }
 
+struct OrderPricing {
+    unit_price: i64,
+    discount: i64,
+}
+
 impl OrderService {
 
     pub fn handle_create(self, req: HttpRequest) -> Result[HttpResponse, HttpErr] {
         // 1. 内建 Span 作用域守卫：离开该 with 块时编译器自动闭合 Span 记录耗时与异常
-        with (trace: context.trace.span("orders.create", (method: "POST"))) {
+        with (trace: context.trace.span("orders.create", method: "POST")) {
             let t0 = context.clock.monotonic_now()
             defer {
                 self.checkout_ms.observe_ms((context.clock.monotonic_now() - t0).as_f64_ms())
@@ -112,12 +117,12 @@ impl OrderService {
             let order_id = Uuid.new_v7()
 
             // 4. 200ms 超时结构化并发扇出：任一 RPC 报错立即异步取消另一分支
-            let (unit_price, discount) = try task.scope(timeout: 200.ms) |s| {
+            let pricing = try task.scope(timeout: 200.ms) |s| {
                 let p = s.spawn(|| self.fetch_sku_price(body.sku_id))
                 let d = s.spawn(|| self.eval_coupon(body.coupon))
-                (try p.join(), try d.join())
+                OrderPricing { unit_price: try p.join(), discount: try d.join() }
             }
-            let paid_cents = (unit_price * i64.from(body.qty)).saturating_sub(discount)
+            let paid_cents = (pricing.unit_price * i64.from(body.qty)).saturating_sub(pricing.discount)
 
             // 5. 显式数据库事务 + 块级幂等 defer 回滚保护（异常断连自动 Tainted 逐出）
             let mut tx = try self.db.begin_tx()
@@ -142,25 +147,26 @@ impl OrderService {
     fn fetch_sku_price(self, sku: String) -> Result[i64, HttpErr] { return Ok(99_00) }
 
     fn eval_coupon(self, code: Option[String]) -> Result[i64, HttpErr] {
-        let _c = code orelse return Ok(0)
+        let _c = code orelse { return Ok(0) }
         return Ok(10_00)
     }
 }
 
+@domain_entry
 pub fn main() -> Result[void, ExitErr] {
     let root_mem = GlobalSlabMgr.create(budget: 2.gb)
     let root_sup = Supervisor.create(max_tasks: 65536)
 
     // 进程运行域根装配：退出时自动按严格逆序排空协程、刷写追踪并释放连接与内存池
-    Runtime.boot with (mem: root_mem, task: root_sup, err: root_sup) {
-        let mut metrics = Registry.new()
+    with (mem: root_mem, task: root_sup, err: root_sup) {
+        let mut metrics = Registry.create()
         let svc: ref OrderService = new OrderService {
             db: try Pool.connect(driver: pg_driver(), dsn: "postgres://localhost/shop", max_conns: 64),
             orders_created: metrics.counter("orders_created_total"),
             checkout_ms: metrics.histogram("order_checkout_duration_ms"),
         }
 
-        let mut router = Router.new()
+        let mut router = Router.create()
         router.post("/v1/orders", |req| svc.handle_create(req))
         router.get("/metrics", metrics.openmetrics_handler())
 

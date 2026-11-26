@@ -105,8 +105,8 @@ pub fn parse_request_line(buf: []u8, max_len: usize) -> Option[RawHeaderView] {
 
 // 规则 B（多源显式 @borrow 消歧）：当函数同时接收 haystack 与 prefix 两个切片，
 // 但返回切片只借用自 haystack 时，用 `@borrow(haystack)` 精确告知编译器，避免 prefix 被连带锁死！
-@pure @no_alloc
-pub fn strip_prefix(haystack: []u8, prefix: []u8) @borrow(haystack) -> []u8 {
+@pure @no_alloc @borrow(haystack)
+pub fn strip_prefix(haystack: []u8, prefix: []u8) -> []u8 {
     if haystack.starts_with(prefix) {
         return haystack[prefix.len..haystack.len]
     }

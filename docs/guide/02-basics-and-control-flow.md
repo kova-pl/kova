@@ -36,7 +36,7 @@ let final_amount = base_price
     .saturating_sub(coupon_discount)
 
 // 推荐跨行写法 2：下一行以 `.`、`orelse` 或 `catch` 开头，自动衔接上一行表达式
-let host = env_ lookup("DB_HOST")
+let host = env_lookup("DB_HOST")
     orelse "127.0.0.1"
 ```
 
@@ -60,7 +60,7 @@ pub fn accumulate_scores() -> i64 {
 }
 ```
 
-> **公开边界显式类型原则**：为了最大化局部可读性与增量编译并行度（`.bmeta` Early Cutoff），**所有顶层函数签名、方法参数/返回值与结构体字段均强制显式写出类型**；函数体内部则充分享受双向类型推导（如 `let items = Vec.new()` 可由后续 `items.push(42_u64)` 推导）。
+> **公开边界显式类型原则**：为了最大化局部可读性与增量编译并行度（`.bmeta` Early Cutoff），**所有顶层函数签名、方法参数/返回值与结构体字段均强制显式写出类型**；函数体内部则充分享受双向类型推导（如 `let items = Vec.create()` 可由后续 `items.push(42_u64)` 推导）。
 
 ## 2.3 标量类型与“全模式一致”安全算术
 

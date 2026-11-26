@@ -108,7 +108,7 @@ Keel 无需像 Rust 那样用大写的 `Fn` / `FnMut` / `FnOnce` 三套 Trait �
 ```keel
 pub fn make_tax_adder(base_tax: i64) -> @pure fn(i64) -> i64 {
     // 编译器静态识别闭包作为返回值逃逸：base_tax 为纯值，自动安全打包返回
-    return move |price: i64| { return price + base_tax }
+    return move |price| { price + base_tax }
 }
 ```
 
@@ -117,26 +117,31 @@ pub fn make_tax_adder(base_tax: i64) -> @pure fn(i64) -> i64 {
 在分页扫描数据库或流式解析大文件时，用回调闭包很难顺畅混用 `try` 早退和 `defer` 清理；而引入 `AsyncIterator` 又会分裂同步与异步两套标准库。Keel 直接提供**无染色的栈绑定生成器**：
 
 ```keel
-// 返回 Result[yield OrderRow, DbErr]：调用方用 `for row in try scan_unpaid_orders(...)` 消费！
+pub enum ScanErr { InvalidId }
 
-pub gen fn scan_unpaid_orders(mut db: Pool, batch: u32) -> Result[yield OrderRow, DbErr] {
-    let mut last_id: u64 = 0
-    while true {
-        let rows = try db.query_as[OrderRow](
-            sql"SELECT id, uid, cents FROM orders WHERE id > {last_id} AND paid = false ORDER BY id LIMIT {batch}"
-        )
-        if rows.is_empty() {
-            return Ok(void)
-        }
-        for row in rows {
-            last_id = row.id
-            yield row
-        }
+fn validate_id(id: i64) -> Result[void, ScanErr] {
+    if id <= 0 { return Err(ScanErr.InvalidId) }
+    return Ok(void)
+}
+
+pub gen fn scan_order_ids(ids: [4]i64) -> Result[yield i64, ScanErr] {
+    for index in 0..4 {
+        let id = ids[index]
+        try validate_id(id)
+        yield id
     }
+}
+
+pub fn count_order_ids(ids: [4]i64) -> Result[i64, ScanErr] {
+    let mut count = 0
+    for _id in try scan_order_ids(ids) {
+        count += 1
+    }
+    return Ok(count)
 }
 ```
 
-对于封闭非递归且状态帧 ≤ 4KB 的 `gen fn`，编译器直接将其展开为调用方栈上的 `@view` 状态机（**零堆分配**）；递归或大状态帧则自动落入 `context.mem` 固定堆槽位。
+生成器用 `yield` 逐项产出。遍历可失败的生成器时，`for ... in try ...` 会把生成器的错误传给调用方。
 
 ## 6.6 大一统 `@annotation` 体系与受控 `comptime` 结构化反射
 
@@ -161,18 +166,20 @@ pub trait TableModel {
     comptime fn build_select_by_pk_sql() -> String {
         let mut cols = ""
         let mut pk = "id"
-        comptime for idx, field in std.meta.fields[Self]() {
+        let mut idx = 0
+        for field in std.meta.fields[Self]() {
             let meta = field.attr[col]() orelse col {}
             let col_name = meta.name orelse field.name
             if idx > 0 { cols = cols ++ ", " }
             cols = cols ++ col_name
             if meta.primary_key { pk = col_name }
+            idx += 1
         }
         return "SELECT " ++ cols ++ " FROM " ++ Self.table_name() ++ " WHERE " ++ pk ++ " = $1"
     }
 }
 
-pub struct UserRecord: TableModel {
+pub struct UserRecord {
     @col(primary_key: true)
     pub uid: u64,
 

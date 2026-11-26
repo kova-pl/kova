@@ -4,7 +4,7 @@
 
 ## 9.1 分级隔离测试与零泄漏审计（`keel test`）
 
-无需引入第三方断言库或 Mock 框架，直接在源文件中编写 `test`、`fuzz` 与 `bench` 块（生产 `keel build` 自动剥离所有测试代码）：
+在标准库测试体系的设计中，`test`、`fuzz` 与 `bench` 直接写在源文件中。以下示例包含需要测试运行器支持的接口。
 
 - **每个用例独占 `TestDomain`**：自动注入专属 `TestManager`、确定性随机种子、内存文件系统 `MemFs` 与默认拒绝外网拨号的 `DeniedNet`（再也不会单测误连线上库！）。
 - **退出自动资源泄漏审计**：用例返回后，运行时自动清点受管堆存活量、未释放读写借用、未汇合后台协程与未调用 `close()` 的文件/连接句柄——**哪怕漏写一行 `defer sess.close()`，单测也会立即判败并打印该句柄的创建调用栈**！
@@ -130,8 +130,7 @@ pub struct CBufferStats {
     pub compressed_len: usize,
 }
 
-@extern(abi: .c, symbol: "LZ4_compress_default")
-extern "c" fn lz4_compress(src: *const u8, dst: *mut u8, src_size: i32, dst_cap: i32) -> i32
+extern "c" fn LZ4_compress_default(src: *const u8, dst: *mut u8, src_size: i32, dst_cap: i32) -> i32
 
 pub fn compress_block(src: []u8, mut dst: []mut u8) -> Result[usize, CompressErr] {
     let src_i32 = try i32.try_from(src.len)
@@ -140,7 +139,7 @@ pub fn compress_block(src: []u8, mut dst: []mut u8) -> Result[usize, CompressErr
     // unsafe 作用域最小化：仅局部放行 extern "c" 裸指针调用，块外借用检查丝毫不减！
     // 调用期间编译器静态维持 src 与 dst 底层缓冲活跃借用保活。
     let written = unsafe {
-        lz4_compress(src.as_ptr(), dst.as_mut_ptr(), src_i32, dst_i32)
+        LZ4_compress_default(src.as_ptr(), dst.as_mut_ptr(), src_i32, dst_i32)
     }
     if written <= 0 {
         return Err(CompressErr.DstTooSmall)

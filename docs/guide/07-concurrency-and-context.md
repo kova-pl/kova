@@ -30,19 +30,20 @@ pub struct AuthPrincipal {
 
 const AUTH: Key[AuthPrincipal] = Key[AuthPrincipal] {}
 
+pub enum AuthErr { MissingPrincipal }
+
 // 用声明的键读取对应类型的载荷
-pub fn current_tenant_or_err() -> Result[AuthPrincipal, HttpErr] {
-    return Ok(context.get(AUTH) orelse { return Err(HttpErr.Unauthorized) })
+pub fn current_tenant_or_err() -> Result[AuthPrincipal, AuthErr] {
+    return Ok(context.get(AUTH) orelse { return Err(AuthErr.MissingPrincipal) })
 }
 
-pub fn run_with_authenticated_user() -> Result[u64, HttpErr] {
-    with (
-        deadline: 300.ms, // 入块一次性换算为 min(父截止时刻, 单调钟 now + 300ms)
-        AUTH: AuthPrincipal { tenant_id: 1001, user_id: 42, role: "admin" },
-    ) {
+pub fn run_with_authenticated_user() -> Result[u64, AuthErr] {
+    let mut tenant_id: u64 = 0
+    with (AUTH: AuthPrincipal { tenant_id: 1001, user_id: 42, role: "admin" }) {
         let auth = try current_tenant_or_err()
-        return Ok(auth.tenant_id)
-    } // 离开块后自动恢复调用方原有的 deadline 与身份视图
+        tenant_id = auth.tenant_id
+    }
+    return Ok(tenant_id)
 }
 ```
 
@@ -65,11 +66,11 @@ pub fn fetch_user_dashboard(uid: u64) -> Result[Dashboard, RpcErr | CancelErr] {
     //    - 子任务共享父任务的请求 ArenaMgr，且可直接只读借用父栈帧局部变量！
     //    - 即时异步 Fail-Fast：只要任一分支报错，运行时立即向同组其余在途分支广播取消信号（无需傻等顺序 join 到它），
     //      并在全部子任务完成 defer 清理终止后才退出 task.scope 屏障！
-    let (profile, orders, unread_cnt) = try task.scope(timeout: 200.ms) |s| {
+    let dashboard = try task.scope(timeout: 200.ms) |s| {
         let p = s.spawn(|| profile_rpc.get(uid))
         let o = s.spawn(|| order_rpc.list_recent(uid, limit: 10))
         let u = s.spawn(|| inbox_rpc.count_unread(uid))
-        (try p.join(), try o.join(), try u.join())
+        Dashboard { profile: try p.join(), orders: try o.join(), unread: try u.join() }
     }
 
     // 2. 脱离请求生命周期的后台异步任务（Supervisor.spawn_detached）：
@@ -83,7 +84,7 @@ pub fn fetch_user_dashboard(uid: u64) -> Result[Dashboard, RpcErr | CancelErr] {
         context.trace.warn(log"后台审计队列满，执行限流降级 err={e}")
     }
 
-    return Ok(Dashboard { profile: profile, orders: orders, unread: unread_cnt })
+    return Ok(dashboard)
 }
 ```
 
@@ -119,19 +120,28 @@ defer {
 4. **表达式级类型安全 `select`**：每个分支具备独立词法借用检查，所有分支合流为统一返回类型，并在 `test.sim` 中支持按确定性种子穷尽竞争序列：
 
 ```keel
-pub fn worker_next_event(
-    mut jobs: Channel[Job],
-    mut reload_watch: watch.Receiver[AppConfig],
-    mut flush_tick: Ticker,
-) -> WorkerEvent {
+import std.sync.{Channel}
+
+pub enum WorkerEvent {
+    RunJob(i64),
+    Reload(i64),
+    QueueClosed,
+    PeriodicFlush,
+    ShuttingDown,
+}
+
+pub fn worker_next_event(jobs: Channel[i64], reloads: Channel[i64]) -> WorkerEvent {
     return select {
         recv(jobs) => |res| match res {
             Ok(job) => WorkerEvent.RunJob(job),
             Err(_) => WorkerEvent.QueueClosed,
         },
-        recv(reload_watch) => |cfg| WorkerEvent.ConfigUpdated(cfg),
-        tick(flush_tick) => WorkerEvent.PeriodicFlush,
-        canceled => WorkerEvent.ShuttingDown, // 自动响应父作用域取消或 deadline 到期
+        recv(reloads) => |res| match res {
+            Ok(revision) => WorkerEvent.Reload(revision),
+            Err(_) => WorkerEvent.QueueClosed,
+        },
+        tick(1000) => WorkerEvent.PeriodicFlush,
+        canceled => WorkerEvent.ShuttingDown,
     }
 }
 ```

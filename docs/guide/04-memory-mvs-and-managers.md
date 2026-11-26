@@ -86,7 +86,7 @@ pub struct ConnSession {
 
 pub fn on_new_order(mut sess: ConnSession) -> void {
     // 1. 直接目标上下文：编译器识别 sess.last_order 属于连接级 conn_mgr，
-    //    直接在 conn_mgr 中原位构造 Order，无需手写 conn_mgr.new(...)！
+    //    直接在 conn_mgr 中原位构造 Order，无需手写 new(conn_mgr) Order { ... }！
     sess.last_order = Some(new Order { id: 1001, cents: 299_00 })
 
     // 2. 独立 let 绑定：100% 确定性分配在当前 context.mem（例如单次请求 ArenaMgr），
