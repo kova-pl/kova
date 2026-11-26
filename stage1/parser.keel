@@ -887,6 +887,9 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
     if type_args != 0 {
         report_error_at(st, pos, "E0202", "incorrect number of type arguments for `" ++ name ++ "`")
     }
+    if id < 0 && (str_eq(name, "assert") || str_eq(name, "assert_msg")) {
+        return parse_assertion(st, pos, name, operands)
+    }
     if id < 0 && is_integer_operation(name) {
         return parse_integer_operation(st, pos, name, operands)
     }
@@ -946,6 +949,17 @@ fn storage_operation(name: String) -> String {
     if str_eq(name, "ptr_load") || str_eq(name, "keel_typed_ptr_load") { return "PTR_LOAD" }
     if str_eq(name, "ptr_store") || str_eq(name, "keel_typed_ptr_store") { return "PTR_STORE" }
     return ""
+}
+
+fn parse_assertion(st: CompilerState, pos: i64, name: String, operands: i64) -> String {
+    let params: i64 = ivec_new()
+    let _cond: i64 = ivec_push(params, 2)
+    let has_message: bool = str_eq(name, "assert_msg")
+    if has_message { let _message: i64 = ivec_push(params, 1) }
+    let mut args: String = parse_arguments(st, pos, name, params, 0, operands)
+    if !has_message { args = args ++ " (str \"assertion failed\")" }
+    set_last_ty(st, 3)
+    return "(ASSERT" ++ args ++ ")"
 }
 
 fn parse_storage_intrinsic(st: CompilerState, pos: i64, name: String, op: String, types: i64) -> String {
@@ -1572,6 +1586,62 @@ fn emit_arguments(st: CompilerState, operands: i64) -> String {
     return buf_as_str(b)
 }
 
+fn try_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, binding: String) -> String {
+    let kind: i64 = aggregate_kind(st, target)
+    if kind < 1 || kind > 3 { return "" }
+    let from: String = method_name(st, target, "from")
+    let id: i64 = lookup_fn(st, from)
+    let params: i64 = fn_param_types(st, id)
+    let flags: i64 = ivec_get(st.fn_flags, id)
+    if id >= 0 && !has_receiver(st, id) && has_decl_flag(flags, 16) && fn_ret(st, id) == target &&
+        ivec_len(params) == 1 && ivec_get(params, 0) == source {
+        check_call_effects(st, pos, "from", effect_mask(flags))
+        return "(call " ++ from ++ " " ++ binding ++ ")"
+    }
+    if kind != 3 { return "" }
+    let variants: i64 = member_types(st, target)
+    let mut selected: i64 = -1
+    let mut i: i64 = 0
+    while i < ivec_len(variants) {
+        let types: i64 = ivec_get(variants, i)
+        if ivec_len(types) == 1 && ivec_get(types, 0) == source {
+            if selected >= 0 {
+                report_error_at(st, pos, "E0202", "ambiguous `try` conversion to `" ++ aggregate_name(st, target) ++ "`")
+                return ""
+            }
+            selected = i
+        }
+        i += 1
+    }
+    if selected < 0 { return "" }
+    let variant: String = svec_get(member_names(st, target), selected)
+    return "(enum " ++ aggregate_name(st, target) ++ " " ++ variant ++ " " ++ i64_text(selected) ++ " " ++ binding ++ ")"
+}
+
+fn convert_try_result(st: CompilerState, pos: i64, ty: i64, target: i64, operand: String) -> String {
+    let ok: i64 = type_component(st, ty, 0)
+    let err: i64 = type_component(st, ty, 1)
+    let err_name: String = new_temporary(st)
+    let conversion: String = try_error_conversion(st, pos, target, err, "(var " ++ err_name ++ ")")
+    if str_eq(conversion, "") {
+        let _ok: bool = require_type(st, pos, target, err, "`try` propagation")
+        set_last_ty(st, ty)
+        return operand
+    }
+    let converted: i64 = result_type(st, pos, ok, target)
+    let shape: String = ty_to_kir(st, converted)
+    let mut ok_name: String = "_"
+    let mut ok_value: String = "(void)"
+    if ok != 3 {
+        ok_name = new_temporary(st)
+        ok_value = "(var " ++ ok_name ++ ")"
+    }
+    set_last_ty(st, converted)
+    return "(match_expr " ++ shape ++ " " ++ operand ++
+        " (arm ok:" ++ ok_name ++ ":" ++ ty_to_kir(st, ok) ++ " (wrap ok " ++ shape ++ " " ++ ok_value ++ "))" ++
+        " (arm err:" ++ err_name ++ ":" ++ ty_to_kir(st, err) ++ " (wrap err " ++ shape ++ " " ++ conversion ++ ")))"
+}
+
 fn parse_unary(st: CompilerState) -> String {
     set_block_exit(st, false)
     let pos: i64 = cur_pos(st)
@@ -1597,6 +1667,8 @@ fn parse_unary(st: CompilerState) -> String {
         write_state_cell(st.expected_expr_ty, expected)
         let ty: i64 = get_last_ty(st)
         let ret: i64 = read_state_cell(st.return_ty)
+        let mut result: String = operand
+        let mut result_ty: i64 = ty
         if aggregate_kind(st, ty) != 5 || aggregate_kind(st, ret) != 5 {
             report_error_at(st, pos, "E0205", "`try` requires a Result operand and a Result return type")
             set_last_ty(st, -1)
@@ -1604,7 +1676,8 @@ fn parse_unary(st: CompilerState) -> String {
             let target: i64 = type_component(st, ret, 1)
             let err: i64 = type_component(st, ty, 1)
             if !can_widen_error(st, target, err) {
-                let _ok: bool = require_type(st, pos, target, err, "`try` propagation")
+                result = convert_try_result(st, pos, ty, target, operand)
+                result_ty = get_last_ty(st)
             }
             set_last_ty(st, type_component(st, ty, 0))
             flow_value_use(st, operand_pos, operand, ty, 9)
@@ -1615,9 +1688,9 @@ fn parse_unary(st: CompilerState) -> String {
         }
         if read_state_cell(st.current_generator) != 0 && aggregate_kind(st, ty) == 5 && aggregate_kind(st, ret) == 5 {
             return "(gen_try " ++ ty_to_kir(st, type_component(st, ty, 0)) ++ " " ++
-                ty_to_kir(st, type_component(st, ty, 1)) ++ " " ++ operand ++ ")"
+                ty_to_kir(st, type_component(st, result_ty, 1)) ++ " " ++ result ++ ")"
         }
-        return "(try " ++ operand ++ ")"
+        return "(try " ++ result ++ ")"
     }
     let kind: i64 = peek_kind(st)
     if kind == 45 && peek_kind_at(st, 1) == 2 && peek_kind_at(st, 2) != 46 && !str_eq(token_text(st, pos + 2), "as") {
@@ -2737,6 +2810,17 @@ fn branch_at(parts: i64, index: i64) -> String {
     return kir_branch(svec_get(ivec_get(parts, 1), index), svec_get(ivec_get(parts, 0), index))
 }
 
+fn coerce_dyn_branch(st: CompilerState, parts: i64, index: i64, pos: i64, expected: i64) {
+    let values: i64 = ivec_get(parts, 0)
+    let types: i64 = ivec_get(parts, 2)
+    let tail: String = svec_get(values, index)
+    if !str_eq(tail, "") {
+        set_last_ty(st, ivec_get(types, index))
+        svec_set(values, index, coerce_value(st, pos, expected, tail, "branch result"))
+        ivec_set(types, index, get_last_ty(st))
+    }
+}
+
 fn parse_block_expr(st: CompilerState) -> String {
     let parts: i64 = operand_list()
     parse_branch(st, parts)
@@ -3126,6 +3210,7 @@ fn effect_branch(parts: i64, index: i64) -> String {
 
 fn parse_if_branches(st: CompilerState, cond: String, mode: i64) -> String {
     let arms: i64 = operand_list()
+    let then_pos: i64 = cur_pos(st)
     if peek_kind(st) != 123 {
         report_error_at(st, cur_pos(st), "E0101", "expected a block after the if condition")
         set_last_ty(st, -1)
@@ -3165,6 +3250,11 @@ fn parse_if_branches(st: CompilerState, cond: String, mode: i64) -> String {
     let mut yes: String = ""
     let mut no: String = "(block)"
     if value_mode {
+        let expected: i64 = read_state_cell(st.expected_expr_ty)
+        if aggregate_kind(st, expected) == 8 {
+            coerce_dyn_branch(st, arms, 0, then_pos, expected)
+            coerce_dyn_branch(st, arms, 1, else_pos, expected)
+        }
         let types: i64 = ivec_get(arms, 2)
         let tails: i64 = ivec_get(arms, 0)
         let yes_tail: String = svec_get(tails, 0)
@@ -3174,7 +3264,6 @@ fn parse_if_branches(st: CompilerState, cond: String, mode: i64) -> String {
         if str_eq(yes_tail, "") {
             ty = other
         } else if !str_eq(no_tail, "") {
-            let expected: i64 = read_state_cell(st.expected_expr_ty)
             if expected >= 0 && assignable(st, expected, ty) && assignable(st, expected, other) {
                 ty = expected
             } else if is_integer_type(ty) && ty != other && integer_bit_width(ty) == integer_bit_width(other) {
@@ -3404,10 +3493,14 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
     let operand_types: i64 = ivec_get(arms, 2)
     let tails: i64 = ivec_get(arms, 0)
     let value_mode: bool = mode == 1 || (mode == 2 && uses_branch_value(st)) || (peek_kind(st) != 125 && uses_branch_value(st))
+    let expected: i64 = read_state_cell(st.expected_expr_ty)
     let mut result_ty: i64 = 3
     let mut inferred: bool = false
     let mut i: i64 = 0
     while value_mode && i < ivec_len(plans) {
+        if aggregate_kind(st, expected) == 8 {
+            coerce_dyn_branch(st, arms, i, ivec_get(arm_positions, i), expected)
+        }
         if !str_eq(svec_get(tails, i), "") {
             let arm_ty: i64 = ivec_get(operand_types, i)
             if inferred {

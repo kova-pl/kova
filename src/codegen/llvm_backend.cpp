@@ -1069,13 +1069,17 @@ private:
     }
 
     void emit_trap_branch(llvm::Value* trap_cond, const char* msg) {
+        emit_trap_branch(trap_cond, builder_.CreateGlobalString(msg));
+    }
+
+    void emit_trap_branch(llvm::Value* trap_cond, llvm::Value* msg) {
         auto* trap_bb = llvm::BasicBlock::Create(ctx_, "trap", cur_llvm_fn_);
         auto* ok_bb = llvm::BasicBlock::Create(ctx_, "trap.ok", cur_llvm_fn_);
         builder_.CreateCondBr(trap_cond, trap_bb, ok_bb,
                               llvm::MDBuilder(ctx_).createBranchWeights(1, 1024));
 
         builder_.SetInsertPoint(trap_bb);
-        builder_.CreateCall(fn_map_["keel_trap"], {builder_.CreateGlobalString(msg)});
+        builder_.CreateCall(fn_map_["keel_trap"], {msg});
         builder_.CreateUnreachable();
 
         builder_.SetInsertPoint(ok_bb);
@@ -2152,6 +2156,14 @@ private:
                     auto* call = builder_.CreateCall(signature, callee, args);
                     return signature->getReturnType()->isVoidTy() ? nullptr : call;
                 } else if constexpr (std::is_same_v<T, ir::IrCall>) {
+                    if (e.callee == "$kir.assert") {
+                        auto* cond = emit_expr(*e.args[0]);
+                        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                        auto* msg = emit_expr(*e.args[1]);
+                        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                        emit_trap_branch(builder_.CreateNot(cond), msg);
+                        return nullptr;
+                    }
                     if (e.callee == "$kir.array.sub" || e.callee == "$kir.string.sub") return emit_range(e, expr.type);
                     if (e.callee.starts_with("$kir.storage.")) return emit_typed_storage(e, expr.type);
                     if (e.callee == "__keel_likely" || e.callee == "__keel_unlikely") {
@@ -4696,6 +4708,13 @@ private:
         }
         if (!legacy_ && (head == "ALIGNOF" || head == "TYPED_ALLOC" || head == "PTR_LOAD" || head == "PTR_STORE")) {
             return typed_storage(head, line, scope);
+        }
+        if (!legacy_ && head == "ASSERT") {
+            std::vector<ir::IrExprPtr> args;
+            args.push_back(condition(line, scope));
+            args.push_back(parse_expr(line, scope));
+            check_type(tp_.string_type(), args[1]->type, line);
+            return expr(tp_.void_type(), ir::IrCall{"$kir.assert", std::move(args)});
         }
         if (!legacy_ && (head == "ARRAY_SUB" || head == "STRING_SUB")) {
             const bool string = head == "STRING_SUB";

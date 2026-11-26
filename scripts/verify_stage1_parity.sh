@@ -512,7 +512,7 @@ verify_stage1_v02_case() {
     if [[ $command == check && -n $expected ]]; then
         if ((status != 1)) || [[ $(primary_diagnostic v02.stderr) != "$expected" ]]; then failed=1; fi
     elif [[ -n $expected ]]; then
-        if ((status == 0)) || ! grep -Fq -- "$expected" v02.stderr; then failed=1; fi
+        if ((status != 101)) || ! grep -Fxq -- "keel runtime trap: $expected" v02.stderr; then failed=1; fi
     elif ((status != 0)); then
         failed=1
     elif [[ -f ${source%.keel}.stdout ]] && ! diff -u "${source%.keel}.stdout" v02.stdout; then
@@ -535,6 +535,10 @@ verify_stage1_v02() {
     verify_stage1_v02_case check v02_neg_array_slice_escape.keel E0707
     verify_stage1_v02_case check v02_neg_typed_access_unsafe.keel E0223
     verify_stage1_v02_case run v02_neg_typed_allocation_size.keel 'typed allocation size out of range'
+    verify_stage1_v02_case run lang3_closures_sugar.keel
+    verify_stage1_v02_case run v02_neg_assert.keel 'assertion failed'
+    verify_stage1_v02_case run v02_neg_assert_msg.keel 'invalid number: 42'
+    verify_stage1_v02_case check v02_neg_try_conversion.keel E0202
 }
 
 report_summary() {
