@@ -2,14 +2,12 @@
 
 package std.text
 
-import std.json
+import std.collections.{Vec}
+import std.internal.rt
 
-extern "c" fn strchr(s: String, byte: i32) -> i64
 extern "c" fn strstr(address: i64, needle: String) -> i64
-extern "c" fn strndup(address: i64, count: i64) -> String
 extern "c" fn calloc(count: i64, size: i64) -> i64
 extern "c" fn free(address: i64) -> void
-extern "c" fn memcpy(dest: i64, source: i64, count: i64) -> i64
 extern "c" fn keel_atomic_i64_load(address: i64, order: i32) -> i64
 extern "c" fn keel_atomic_i64_store(address: i64, value: i64, order: i32) -> void
 
@@ -27,13 +25,27 @@ fn text_address(s: String, size: i64) -> i64 {
     return unsafe { strchr(s, 0) } - size
 }
 
+fn slice_from(base: i64, start: i64, end: i64) -> String {
+    if start >= end {
+        return ""
+    }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut index = start
+    while index < end {
+        unsafe { keel_buf_push_byte(buffer, ptr_load[u8](base, index) as i64) }
+        index += 1
+    }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
 // A byte slice may cut through a UTF-8 sequence.
 pub fn byte_slice(s: String, start: i64, end: i64) -> String {
     let size = byte_len(s)
     if start < 0 || end > size || start >= end {
         return ""
     }
-    return unsafe { strndup(text_address(s, size) + start, end - start) }
+    return slice_from(text_address(s, size), start, end)
 }
 
 pub fn starts_with(s: String, prefix: String) -> bool {
@@ -93,32 +105,27 @@ impl TextWords {
     }
 }
 
-// The bootstrap string byte-at primitive scans for the terminator on every
-// call. Read a byte at the checked offset through one aligned scratch word.
+// Cache the String payload address once, then read bytes without re-scanning
+// for the terminator on every access.
 struct TextBytes {
     address: i64,
-    scratch: TextWords,
     size: i64,
 }
 
 impl TextBytes {
     fn open(s: String) -> TextBytes {
         let size = byte_len(s)
-        return TextBytes { address: text_address(s, size), scratch: TextWords.create(1), size: size }
+        return TextBytes { address: text_address(s, size), size: size }
     }
 
     fn byte(self, index: i64) -> i64 {
         if index >= self.size {
             return -1
         }
-        let _copied = unsafe { memcpy(self.scratch.address, self.address + index, 1) }
-        let word = self.scratch.load(0)
-        // Only the first byte of the zero-initialized word is written.
-        return (word & 255) | ((word >> 56) & 255)
+        return unsafe { ptr_load[u8](self.address, index) } as i64
     }
 
     fn close(self) -> void {
-        self.scratch.close()
     }
 }
 
@@ -217,6 +224,156 @@ pub fn trim(s: String) -> String {
     return trim_spaces(s, true)
 }
 
+pub fn trim_start(s: String) -> String {
+    let bytes = TextBytes.open(s)
+    defer bytes.close()
+    let mut pos = 0
+    while pos < bytes.size {
+        let scalar = decode_scalar(bytes, pos)
+        if !unicode_space(scalar.code) {
+            return byte_slice(s, pos, bytes.size)
+        }
+        pos += scalar.width
+    }
+    return ""
+}
+
+pub fn trim_end(s: String) -> String {
+    let bytes = TextBytes.open(s)
+    defer bytes.close()
+    let mut pos = 0
+    let mut last = 0
+    while pos < bytes.size {
+        let scalar = decode_scalar(bytes, pos)
+        if !unicode_space(scalar.code) {
+            last = pos + scalar.width
+        }
+        pos += scalar.width
+    }
+    return byte_slice(s, 0, last)
+}
+
+fn ascii_lower_byte(ch: i64) -> i64 {
+    return if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+}
+
+fn ascii_upper_byte(ch: i64) -> i64 {
+    return if ch >= 97 && ch <= 122 { ch - 32 } else { ch }
+}
+
+pub fn to_lower(s: String) -> String {
+    let bytes = TextBytes.open(s)
+    defer bytes.close()
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut pos = 0
+    while pos < bytes.size {
+        unsafe { keel_buf_push_byte(buffer, ascii_lower_byte(bytes.byte(pos))) }
+        pos += 1
+    }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+pub fn to_upper(s: String) -> String {
+    let bytes = TextBytes.open(s)
+    defer bytes.close()
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut pos = 0
+    while pos < bytes.size {
+        unsafe { keel_buf_push_byte(buffer, ascii_upper_byte(bytes.byte(pos))) }
+        pos += 1
+    }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+pub fn join(items: Vec[String], sep: String) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut index = 0
+    while index < items.len() {
+        if index > 0 {
+            unsafe { keel_buf_push_str(buffer, sep) }
+        }
+        let item = items.get(index) orelse ""
+        unsafe { keel_buf_push_str(buffer, item) }
+        index += 1
+    }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+pub fn strip_prefix(s: String, prefix: String) -> Option[String] {
+    if !starts_with(s, prefix) {
+        return None
+    }
+    return Some(byte_slice(s, byte_len(prefix), byte_len(s)))
+}
+
+pub fn strip_suffix(s: String, suffix: String) -> Option[String] {
+    if !ends_with(s, suffix) {
+        return None
+    }
+    return Some(byte_slice(s, 0, byte_len(s) - byte_len(suffix)))
+}
+
+pub fn split_once(s: String, sep: String) -> Option[(String, String)] {
+    let found = find_byte_offset(s, sep, 0) orelse { return None }
+    let after = found + byte_len(sep)
+    return Some((byte_slice(s, 0, found), byte_slice(s, after, byte_len(s))))
+}
+
+pub fn repeat(s: String, count: i64) -> String {
+    if count <= 0 || s == "" {
+        return ""
+    }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut index = 0
+    while index < count {
+        unsafe { keel_buf_push_str(buffer, s) }
+        index += 1
+    }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+pub fn parse_i64(s: String) -> Option[i64] {
+    let bytes = TextBytes.open(s)
+    defer bytes.close()
+    if bytes.size == 0 {
+        return None
+    }
+    let mut pos = 0
+    let first = bytes.byte(0)
+    let negative = first == 45
+    if negative || first == 43 {
+        pos = 1
+    }
+    if pos == bytes.size {
+        return None
+    }
+    let limit: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
+    let mut magnitude: u64 = 0
+    while pos < bytes.size {
+        let ch = bytes.byte(pos)
+        if ch < 48 || ch > 57 {
+            return None
+        }
+        let digit = (ch - 48) as u64
+        if magnitude > (limit - digit) / 10 {
+            return None
+        }
+        magnitude = magnitude * 10 + digit
+        pos += 1
+    }
+    if !negative {
+        return Some(magnitude as i64)
+    }
+    if magnitude == 9223372036854775808 {
+        return Some(-9223372036854775807 - 1)
+    }
+    return Some(-(magnitude as i64))
+}
+
 pub struct Split {
     input: String,
     address: i64,
@@ -252,7 +409,7 @@ impl Split {
             if start == self.size {
                 return None
             }
-            let bytes = TextBytes { address: self.address, scratch: TextWords.create(1), size: self.size }
+            let bytes = TextBytes { address: self.address, size: self.size }
             defer bytes.close()
             end = start + decode_scalar(bytes, start).width
             self.pos = end
@@ -263,9 +420,51 @@ impl Split {
             }
             self.pos = if found == 0 { self.size + 1 } else { end + self.delimiter_size }
         }
-        let value = unsafe { strndup(self.address + start, end - start) }
+        let value = slice_from(self.address, start, end)
         return Some(SplitPart { value: value, rest: self })
     }
+}
+
+pub fn split_vec(s: String, sep: String) -> Vec[String] {
+    let items = Vec[String].create()
+    let mut cursor = split(s, sep)
+    while true {
+        match cursor.next() {
+            Some(part) => {
+                items.push(part.value)
+                cursor = part.rest
+            },
+            None => { break },
+        }
+    }
+    return items
+}
+
+pub fn lines(s: String) -> Vec[String] {
+    let items = Vec[String].create()
+    if s == "" {
+        return items
+    }
+    let mut cursor = split(s, "\n")
+    while true {
+        match cursor.next() {
+            Some(part) => {
+                let value = if ends_with(part.value, "\r") {
+                    byte_slice(part.value, 0, byte_len(part.value) - 1)
+                } else {
+                    part.value
+                }
+                // A trailing newline terminates the last line instead of
+                // creating an extra empty record.
+                if part.rest.pos <= part.rest.size || value != "" {
+                    items.push(value)
+                }
+                cursor = part.rest
+            },
+            None => { break },
+        }
+    }
+    return items
 }
 
 pub fn replace_all(s: String, old: String, replacement: String) -> String {
