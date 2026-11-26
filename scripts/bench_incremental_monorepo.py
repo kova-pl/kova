@@ -517,6 +517,58 @@ def run_build_option(keelc: str, workspace: Path, output: Path, cache_dir: Path)
     return run_build(keelc, workspace, output, cache_dir, extra_args=["-O2"])
 
 
+def stdlib_invalidation_test(keelc: str, packages: int = 4) -> list[str]:
+    """Prove bundled stdlib changes invalidate the frontend cache.
+
+    The compiler resolves ``std/*`` from its installed (or source) root, which
+    is outside the project tree, so the project scan cannot see those files.
+    Run a relocated copy of keelc from a synthetic install prefix and edit the
+    ``std`` directory it serves.
+    """
+    prefix = Path(tempfile.mkdtemp(prefix="keel-cache-prefix-"))
+    workspace = Path(tempfile.mkdtemp(prefix="keel-cache-stdlib-"))
+    cache = Path(tempfile.mkdtemp(prefix="keel-cache-stdlib-shared-"))
+    notes: list[str] = []
+    try:
+        binary = prefix / "bin" / Path(keelc).name
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(keelc, binary)
+        binary.chmod(binary.stat().st_mode | 0o111)
+        std = prefix / "std"
+        std.mkdir()
+        placeholder = std / "dummy.keel"
+        placeholder.write_text("// bundled stdlib placeholder\n", encoding="utf-8")
+        probe = subprocess.run([str(binary), "--version"], capture_output=True, text=True)
+        if probe.returncode != 0 or not probe.stdout.startswith("keelc "):
+            return ["stdlib edit: skipped (relocated compiler copy cannot run here)"]
+
+        write_workspace(workspace, packages)
+        output = workspace / "bin" / "app"
+        output.parent.mkdir(parents=True, exist_ok=True)
+
+        def build() -> dict[str, int]:
+            _, timings = run_build(str(binary), workspace, output, cache)
+            return timings
+
+        build()
+        unchanged = build()
+        if unchanged["frontend_whole_hits"] != 1:
+            raise SystemExit(
+                "stdlib edit: unchanged sources did not hit the whole-program cache"
+            )
+        placeholder.write_text("// bundled stdlib placeholder, edited\n", encoding="utf-8")
+        edited = build()
+        if edited["frontend_whole_hits"] != 0 or edited["frontend_patch_hits"] != 0:
+            raise SystemExit("stdlib edit: editing std/* reused a stale frontend entry")
+        if build()["frontend_whole_hits"] != 1:
+            raise SystemExit("stdlib edit: the rebuilt entry was not reusable")
+        notes.append("stdlib edit: std/*.keel changes invalidate the frontend cache")
+        return notes
+    finally:
+        for directory in (prefix, workspace, cache):
+            shutil.rmtree(directory, ignore_errors=True)
+
+
 def mutate_compiler(keelc: str) -> str | None:
     """Return a runnable copy of `keelc` with different bytes, or None."""
     installer = shutil.which("install_name_tool")
@@ -648,7 +700,9 @@ def main() -> int:
 
         if args.verify_cache:
             print()
-            for note in cache_self_test(keelc):
+            notes = cache_self_test(keelc)
+            notes += stdlib_invalidation_test(keelc)
+            for note in notes:
                 print(f"[cache-self-test] {note}")
             print("[cache-self-test] all scenarios passed")
     finally:
