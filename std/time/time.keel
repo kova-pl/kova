@@ -255,23 +255,102 @@ impl UtcDateTime {
         let days = floor_div(secs, 86400)
         let remainder = secs % 86400
         let day_secs = if remainder < 0 { remainder + 86400 } else { remainder }
-        let shifted = days + 719468
-        let era = floor_div(shifted, 146097)
-        let day_of_era = shifted - era * 146097
-        let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
-        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
-        let march_month = (5 * day_of_year + 2) / 153
-        let month = if march_month < 10 { march_month + 3 } else { march_month - 9 }
-        let day = day_of_year - (153 * march_month + 2) / 5 + 1
-        let year = era * 400 + year_of_era + (if month <= 2 { 1 } else { 0 })
-        return UtcDateTime {
-            year: year, month: month, day: day,
-            hour: day_secs / 3600, minute: day_secs / 60 % 60, second: day_secs % 60,
-            offset_minutes: 0, fraction: "", unknown_offset: false,
-        }
+        return civil_at_offset(days, day_secs, 0)
     }
 }
 
 pub fn from_unix_secs(secs: i64) -> UtcDateTime {
     return UtcDateTime.from_unix_secs(secs)
+}
+
+fn civil_at_offset(days: i64, day_secs: i64, offset: i64) -> UtcDateTime {
+    let shifted = days + 719468
+    let era = floor_div(shifted, 146097)
+    let day_of_era = shifted - era * 146097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let march_month = (5 * day_of_year + 2) / 153
+    let month = if march_month < 10 { march_month + 3 } else { march_month - 9 }
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1
+    let year = era * 400 + year_of_era + (if month <= 2 { 1 } else { 0 })
+    return UtcDateTime {
+        year: year, month: month, day: day,
+        hour: day_secs / 3600, minute: day_secs / 60 % 60, second: day_secs % 60,
+        offset_minutes: offset, fraction: "", unknown_offset: false,
+    }
+}
+
+// A civil timestamp with nanosecond precision at a fixed UTC offset.
+pub struct DateTime {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub nanosecond: i64,
+    pub offset_minutes: i64,
+}
+
+fn datetime_from_civil(civil: UtcDateTime, nanos: i64) -> DateTime {
+    return DateTime {
+        year: civil.year, month: civil.month, day: civil.day,
+        hour: civil.hour, minute: civil.minute, second: civil.second,
+        nanosecond: nanos, offset_minutes: civil.offset_minutes,
+    }
+}
+
+impl DateTime {
+    pub fn parse_rfc3339(text: String) -> Result[DateTime, TimeErr] {
+        let civil = try parse_rfc3339(text)
+        let width = unsafe { keel_str_byte_len(civil.fraction) }
+        if width > 10 || time_byte(text, 10) != 84 || time_byte(text, 19 + width) == 122 {
+            return Err(TimeErr.InvalidSyntax)
+        }
+        let mut nanos = if width == 0 { 0 } else { read_digits(civil.fraction, 1, width - 1) }
+        let mut digits = if width == 0 { 0 } else { width - 1 }
+        while digits < 9 {
+            nanos *= 10
+            digits += 1
+        }
+        return Ok(datetime_from_civil(civil, nanos))
+    }
+
+    fn civil(self, fraction: String) -> UtcDateTime {
+        return UtcDateTime {
+            year: self.year, month: self.month, day: self.day,
+            hour: self.hour, minute: self.minute, second: self.second,
+            offset_minutes: self.offset_minutes, fraction: fraction, unknown_offset: false,
+        }
+    }
+
+    pub fn format_rfc3339(self) -> String {
+        let mut fraction = ""
+        if self.nanosecond != 0 {
+            let digits = pad_time_number(self.nanosecond, 9)
+            let mut end = 9
+            while time_byte(digits, end - 1) == 48 { end -= 1 }
+            fraction = "." ++ unsafe { keel_str_slice_cstr(digits, 0, end) }
+        }
+        return self.civil(fraction).format_rfc3339()
+    }
+
+    pub fn to_unix_secs(self) -> i64 {
+        return self.civil("").to_unix_secs()
+    }
+
+    // Split the Unix second before adding the offset to preserve the i64 endpoints.
+    pub fn from_unix_secs(secs: i64, offset_minutes: i64) -> Result[DateTime, TimeErr] {
+        if offset_minutes < -1439 || offset_minutes > 1439 { return Err(TimeErr.InvalidOffset) }
+        let days = floor_div(secs, 86400)
+        let remainder = secs % 86400
+        let day_secs = if remainder < 0 { remainder + 86400 } else { remainder }
+        let local_secs = day_secs + offset_minutes * 60
+        let carry = floor_div(local_secs, 86400)
+        return Ok(datetime_from_civil(civil_at_offset(days + carry, local_secs - carry * 86400, offset_minutes), 0))
+    }
+
+    pub fn to_utc(self) -> DateTime {
+        return datetime_from_civil(UtcDateTime.from_unix_secs(self.to_unix_secs()), self.nanosecond)
+    }
 }
