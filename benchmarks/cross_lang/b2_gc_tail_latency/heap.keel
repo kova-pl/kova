@@ -1,0 +1,98 @@
+package heap
+
+import order.{parse_order, format_order, order_fixture, bcopy}
+import std.fmt.{fmt_i64}
+import std.mem.{ArenaMgr}
+import std.task.{monotonic_now_ns}
+import std.json.{keel_str_byte_len}
+
+extern "c" fn malloc(size: i64) -> i64
+pub extern "c" fn calloc(count: i64, size: i64) -> i64
+pub extern "c" fn free(address: i64) -> void
+pub extern "c" fn keel_atomic_i64_load(address: i64, order: i32) -> i64
+pub extern "c" fn keel_atomic_i64_store(address: i64, value: i64, order: i32) -> void
+
+// The retained graph has an explicit 1 KiB record layout: link, id, 126 words.
+fn load(address: i64) -> i64 {
+    return unsafe { keel_atomic_i64_load(address, 0) }
+}
+
+fn store(address: i64, value: i64) -> void {
+    unsafe { keel_atomic_i64_store(address, value, 0) }
+}
+
+fn exercise(fixtures: [32]String, request: i64) -> i64 {
+    let scratch = ArenaMgr.create(65536)
+    defer scratch.destroy()
+    let mut checksum = 0
+    with (mem: scratch) {
+        for line in 0..32 {
+            let parsed = parse_order(fixtures[(request + line) % 32]) orelse { return -1 }
+            let body = format_order(parsed)
+            let size = unsafe { keel_str_byte_len(body) }
+            let mut hash: u32 = 0
+            for i in 0..size {
+                hash = hash.wrapping_mul(31).wrapping_add(body[i] as u32)
+            }
+            checksum += hash as i64
+        }
+    }
+    return checksum
+}
+
+pub fn run_heap() -> i64 {
+    // Allocate the long-lived graph with the system allocator. This keeps it
+    // independent of each request ArenaMgr, including on the single-chunk runtime.
+    let payload = unsafe { malloc(1008) }
+    if payload == 0 { return 1 }
+    for i in 0..126 { store(payload + 8 * i, i + 1) }
+    let mut head = 0
+    for id in 0..262144 {
+        let node = unsafe { malloc(1024) }
+        if node == 0 { return 1 }
+        store(node, head)
+        store(node + 8, id)
+        unsafe { bcopy(payload, node + 16, 1008) }
+        head = node
+    }
+    unsafe { free(payload) }
+
+    let mut fixtures: [32]String = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""]
+    let mut sku = "sku-"
+    for _repeat in 0..21 { sku = sku ++ "abcdefghijkl" }
+    for i in 0..32 {
+        fixtures[i] = order_fixture(100000 + i, sku, 10 + i % 9, 10000 + i)
+    }
+    let latencies = unsafe { calloc(50000, 8) }
+    if latencies == 0 { return 1 }
+    defer { unsafe { free(latencies) } }
+    let mut checksum = 0
+    let start = monotonic_now_ns()
+    for request in 0..50000 {
+        let before = monotonic_now_ns()
+        let result = exercise(fixtures, request)
+        let latency = monotonic_now_ns() - before
+        if result < 0 { return 1 }
+        checksum += result
+        unsafe { keel_atomic_i64_store(latencies + 8 * request, latency, 0) }
+    }
+    let elapsed = monotonic_now_ns() - start
+
+    let mut graph_checksum = 0
+    let mut nodes = 0
+    while head != 0 {
+        let node = head
+        let id = load(node + 8)
+        graph_checksum += id + load(node + 16 + 8 * (id % 126))
+        nodes += 1
+        head = load(node)
+        unsafe { free(node) }
+    }
+    if nodes != 262144 { return 1 }
+    println("heap " ++ fmt_i64(elapsed) ++ " " ++ fmt_i64(graph_checksum) ++ " " ++ fmt_i64(checksum) ++ " -1")
+    // Use libc's decimal conversion to avoid benchmark-owned string allocations during reporting.
+    for i in 0..50000 {
+        print_i64(unsafe { keel_atomic_i64_load(latencies + 8 * i, 0) })
+    }
+    return 0
+}

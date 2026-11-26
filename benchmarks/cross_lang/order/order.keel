@@ -1,0 +1,81 @@
+package order
+
+import std.fmt.{fmt_i64}
+import std.json.{
+    keel_str_byte_len, keel_buf_new, keel_buf_free, keel_buf_as_str,
+    keel_buf_push_str, keel_buf_push_byte, keel_buf_push_i64,
+}
+
+pub extern "c" fn index(s: String, byte: i32) -> i64
+pub extern "c" fn strncmp(address: i64, literal: String, count: i64) -> i32
+pub extern "c" fn keel_arena_alloc(manager: i64, size: i64) -> i64
+pub extern "c" fn bcopy(src: i64, dst: i64, size: i64) -> void
+pub extern "c" fn memset(dst: i64, byte: i32, size: i64) -> String
+
+pub struct Order {
+    id: i64,
+    qty: i64,
+    unit: i64,
+    sku: String,
+}
+
+fn decimal(s: String, offset: i64, count: i64) -> i64 {
+    if s[offset] == 48 { return -1 }
+    let mut n = 0
+    for i in offset..offset + count {
+        let digit = s[i] as i64 - 48
+        if digit < 0 || digit > 9 { return -1 }
+        n = n * 10 + digit
+    }
+    return n
+}
+
+// Call with a request ArenaMgr installed. The returned SKU borrows that arena.
+pub fn parse_order(s: String) -> Option[Order] {
+    let n = unsafe { keel_str_byte_len(s) }
+    if n < 49 || n > 300 { return None }
+    let address = unsafe { index(s, 0) } - n
+    let punctuation = unsafe {
+        strncmp(address, "{\"id\":", 6) == 0 &&
+        strncmp(address + 12, ",\"sku\":\"", 8) == 0 &&
+        strncmp(address + n - 24, "\",\"qty\":", 8) == 0 &&
+        strncmp(address + n - 14, ",\"unit\":", 8) == 0 &&
+        strncmp(address + 20, "sku-", 4) == 0
+    }
+    if !punctuation || s[n - 1] != 125 { return None }
+    let id = decimal(s, 6, 6)
+    let qty = decimal(s, n - 16, 2)
+    let unit = decimal(s, n - 6, 5)
+    if id < 0 || qty < 0 || unit < 0 { return None }
+    for i in 24..n - 24 {
+        let ch = s[i]
+        if !((ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 45) { return None }
+    }
+    let length = n - 44
+    let sku = unsafe {
+        let dst = keel_arena_alloc(0, length + 1)
+        let text = memset(dst, 0, length + 1)
+        bcopy(address + 20, dst, length)
+        text
+    }
+    return Some(Order { id: id, qty: qty, unit: unit, sku: sku })
+}
+
+pub fn format_order(o: Order) -> String {
+    return unsafe {
+        let buffer = keel_buf_new()
+        defer keel_buf_free(buffer)
+        keel_buf_push_str(buffer, "{\"id\":")
+        keel_buf_push_i64(buffer, o.id)
+        keel_buf_push_str(buffer, ",\"sku\":\"")
+        keel_buf_push_str(buffer, o.sku)
+        keel_buf_push_str(buffer, "\",\"total\":")
+        keel_buf_push_i64(buffer, o.qty * o.unit)
+        keel_buf_push_byte(buffer, 125)
+        keel_buf_as_str(buffer) ++ ""
+    }
+}
+
+pub fn order_fixture(id: i64, sku: String, qty: i64, unit: i64) -> String {
+    return "{\"id\":" ++ fmt_i64(id) ++ ",\"sku\":\"" ++ sku ++ "\",\"qty\":" ++ fmt_i64(qty) ++ ",\"unit\":" ++ fmt_i64(unit) ++ "}"
+}
