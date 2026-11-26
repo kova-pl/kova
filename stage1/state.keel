@@ -72,6 +72,7 @@ struct CompilerState {
     unsafe_depth: StateCell,
     template_depth: StateCell,
 
+    fn_index: i64,
     fn_names: i64,
     fn_rets: i64,
     fn_param_types: i64,
@@ -90,6 +91,12 @@ struct CompilerState {
     var_managers: i64,
     var_arena_depths: i64,
 
+    aggregate_index: i64,
+    trait_index: i64,
+    type_alias_index: i64,
+    aggregate_template_index: i64,
+    function_template_index: i64,
+    trait_impl_index: i64,
     aggregates: i64,
     aggregate_templates: i64,
     type_aliases: i64,
@@ -157,6 +164,218 @@ fn write_state_cell(cell: StateCell, value: i64) {
     ivec_set(cell.storage, 0, value)
 }
 
+extern "c" fn keel_collection_hash_string(s: String) -> i64
+extern "c" fn keel_collection_mix_hash(hash: i64) -> i64
+
+// Deterministic open-addressed indexes. Header layout:
+// [capacity, used, indexed_source_count, slots, keys, values, pattern_count].
+// Slots store key_number + 1 so zero remains the empty marker.
+fn sym_index_fill(index: i64, count: i64) {
+    let slots: i64 = ivec_get(index, 3)
+    let mut i: i64 = ivec_len(slots)
+    while i < count {
+        let _slot: i64 = ivec_push(slots, 0)
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(slots) {
+        ivec_set(slots, i, 0)
+        i += 1
+    }
+}
+
+fn sym_index_new() -> i64 {
+    let index: i64 = ivec_new()
+    let slots: i64 = ivec_new()
+    let _capacity: i64 = ivec_push(index, 16)
+    let _used: i64 = ivec_push(index, 0)
+    let _indexed: i64 = ivec_push(index, 0)
+    let _slots: i64 = ivec_push(index, slots)
+    let _keys: i64 = ivec_push(index, svec_new())
+    let _values: i64 = ivec_push(index, ivec_new())
+    let _patterns: i64 = ivec_push(index, 0)
+    sym_index_fill(index, 16)
+    return index
+}
+
+fn sym_index_rehash(index: i64, capacity: i64) {
+    let slots: i64 = ivec_get(index, 3)
+    let keys: i64 = ivec_get(index, 4)
+    let mut i: i64 = ivec_len(slots)
+    while i < capacity {
+        let _slot: i64 = ivec_push(slots, 0)
+        i += 1
+    }
+    i = 0
+    while i < capacity {
+        ivec_set(slots, i, 0)
+        i += 1
+    }
+    let mask: i64 = capacity - 1
+    i = 0
+    while i < svec_len(keys) {
+        let hash: i64 = unsafe { keel_collection_hash_string(svec_get(keys, i)) }
+        let mut slot: i64 = hash & mask
+        while ivec_get(slots, slot) != 0 {
+            slot = (slot + 1) & mask
+        }
+        ivec_set(slots, slot, i + 1)
+        i += 1
+    }
+    ivec_set(index, 0, capacity)
+}
+
+fn sym_index_insert(index: i64, key: String, value: i64) {
+    let capacity: i64 = ivec_get(index, 0)
+    let used: i64 = ivec_get(index, 1)
+    if (used + 1) * 100 >= capacity * 65 {
+        sym_index_rehash(index, capacity * 2)
+    }
+    let cap: i64 = ivec_get(index, 0)
+    let mask: i64 = cap - 1
+    let slots: i64 = ivec_get(index, 3)
+    let keys: i64 = ivec_get(index, 4)
+    let values: i64 = ivec_get(index, 5)
+    let hash: i64 = unsafe { keel_collection_hash_string(key) }
+    let mut slot: i64 = hash & mask
+    while true {
+        let dense: i64 = ivec_get(slots, slot)
+        if dense == 0 {
+            let next: i64 = svec_len(keys)
+            let _key: i64 = svec_push(keys, key)
+            let _value: i64 = ivec_push(values, value)
+            ivec_set(slots, slot, next + 1)
+            ivec_set(index, 1, used + 1)
+            return
+        }
+        if str_eq(svec_get(keys, dense - 1), key) {
+            return
+        }
+        slot = (slot + 1) & mask
+    }
+}
+
+fn sym_index_find(index: i64, key: String) -> i64 {
+    let capacity: i64 = ivec_get(index, 0)
+    let mask: i64 = capacity - 1
+    let slots: i64 = ivec_get(index, 3)
+    let keys: i64 = ivec_get(index, 4)
+    let values: i64 = ivec_get(index, 5)
+    let hash: i64 = unsafe { keel_collection_hash_string(key) }
+    let mut slot: i64 = hash & mask
+    while true {
+        let dense: i64 = ivec_get(slots, slot)
+        if dense == 0 {
+            return -1
+        }
+        if str_eq(svec_get(keys, dense - 1), key) {
+            return ivec_get(values, dense - 1)
+        }
+        slot = (slot + 1) & mask
+    }
+    return -1
+}
+
+fn pair_index_new() -> i64 {
+    let index: i64 = ivec_new()
+    let slots: i64 = ivec_new()
+    let _capacity: i64 = ivec_push(index, 16)
+    let _used: i64 = ivec_push(index, 0)
+    let _indexed: i64 = ivec_push(index, 0)
+    let _slots: i64 = ivec_push(index, slots)
+    let _keys: i64 = ivec_push(index, ivec_new())
+    let _values: i64 = ivec_push(index, ivec_new())
+    let _patterns: i64 = ivec_push(index, 0)
+    sym_index_fill(index, 16)
+    return index
+}
+
+fn pair_index_hash(first: i64, second: i64) -> i64 {
+    let combined: i64 = unsafe { keel_collection_mix_hash(first * 1000003 + second) }
+    return combined
+}
+
+fn pair_index_rehash(index: i64, capacity: i64) {
+    let slots: i64 = ivec_get(index, 3)
+    let keys: i64 = ivec_get(index, 4)
+    let mut i: i64 = ivec_len(slots)
+    while i < capacity {
+        let _slot: i64 = ivec_push(slots, 0)
+        i += 1
+    }
+    i = 0
+    while i < capacity {
+        ivec_set(slots, i, 0)
+        i += 1
+    }
+    let mask: i64 = capacity - 1
+    i = 0
+    while i < ivec_len(keys) {
+        let hash: i64 = pair_index_hash(ivec_get(keys, i), ivec_get(keys, i + 1))
+        let mut slot: i64 = hash & mask
+        while ivec_get(slots, slot) != 0 {
+            slot = (slot + 1) & mask
+        }
+        ivec_set(slots, slot, i / 2 + 1)
+        i += 2
+    }
+    ivec_set(index, 0, capacity)
+}
+
+fn pair_index_insert(index: i64, first: i64, second: i64, value: i64) {
+    let capacity: i64 = ivec_get(index, 0)
+    let used: i64 = ivec_get(index, 1)
+    if (used + 1) * 100 >= capacity * 65 {
+        pair_index_rehash(index, capacity * 2)
+    }
+    let cap: i64 = ivec_get(index, 0)
+    let mask: i64 = cap - 1
+    let slots: i64 = ivec_get(index, 3)
+    let keys: i64 = ivec_get(index, 4)
+    let values: i64 = ivec_get(index, 5)
+    let hash: i64 = pair_index_hash(first, second)
+    let mut slot: i64 = hash & mask
+    while true {
+        let dense: i64 = ivec_get(slots, slot)
+        if dense == 0 {
+            let next: i64 = ivec_len(keys) / 2
+            let _first: i64 = ivec_push(keys, first)
+            let _second: i64 = ivec_push(keys, second)
+            let _value: i64 = ivec_push(values, value)
+            ivec_set(slots, slot, next + 1)
+            ivec_set(index, 1, used + 1)
+            return
+        }
+        if ivec_get(keys, (dense - 1) * 2) == first &&
+            ivec_get(keys, (dense - 1) * 2 + 1) == second {
+            return
+        }
+        slot = (slot + 1) & mask
+    }
+}
+
+fn pair_index_find(index: i64, first: i64, second: i64) -> i64 {
+    let capacity: i64 = ivec_get(index, 0)
+    let mask: i64 = capacity - 1
+    let slots: i64 = ivec_get(index, 3)
+    let keys: i64 = ivec_get(index, 4)
+    let values: i64 = ivec_get(index, 5)
+    let hash: i64 = pair_index_hash(first, second)
+    let mut slot: i64 = hash & mask
+    while true {
+        let dense: i64 = ivec_get(slots, slot)
+        if dense == 0 {
+            return 0
+        }
+        if ivec_get(keys, (dense - 1) * 2) == first &&
+            ivec_get(keys, (dense - 1) * 2 + 1) == second {
+            return ivec_get(values, dense - 1)
+        }
+        slot = (slot + 1) & mask
+    }
+    return 0
+}
+
 fn st_new(running_tests: bool) -> CompilerState {
     let mut kir_locs: i64 = 0
     if str_eq(unsafe { keel_env_get("KEEL_KIR_LOCS") }, "1") { kir_locs = 1 }
@@ -222,6 +441,7 @@ fn st_new(running_tests: bool) -> CompilerState {
         guard_depth: new_state_cell(0),
         unsafe_depth: new_state_cell(0),
         template_depth: new_state_cell(0),
+        fn_index: sym_index_new(),
         fn_names: svec_new(),
         fn_rets: ivec_new(),
         fn_param_types: ivec_new(),
@@ -239,6 +459,12 @@ fn st_new(running_tests: bool) -> CompilerState {
         var_depths: ivec_new(),
         var_managers: ivec_new(),
         var_arena_depths: ivec_new(),
+        aggregate_index: sym_index_new(),
+        trait_index: sym_index_new(),
+        type_alias_index: sym_index_new(),
+        aggregate_template_index: sym_index_new(),
+        function_template_index: sym_index_new(),
+        trait_impl_index: pair_index_new(),
         aggregates: ivec_new(),
         aggregate_templates: ivec_new(),
         type_aliases: ivec_new(),
@@ -811,16 +1037,15 @@ fn fn_param_types(st: CompilerState, id: i64) -> i64 {
 }
 
 fn lookup_fn(st: CompilerState, name: String) -> i64 {
+    let index: i64 = st.fn_index
+    let mut i: i64 = ivec_get(index, 2)
     let names: i64 = st.fn_names
-    let n: i64 = svec_len(names)
-    let mut i: i64 = 0
-    while i < n {
-        if str_eq(svec_get(names, i), name) {
-            return i
-        }
+    while i < svec_len(names) {
+        sym_index_insert(index, svec_get(names, i), i)
         i += 1
     }
-    return -1
+    ivec_set(index, 2, i)
+    return sym_index_find(index, name)
 }
 
 fn test_mode(st: CompilerState) -> bool {
@@ -1264,19 +1489,39 @@ fn type_reaches(st: CompilerState, ty: i64, property: i64, visited: i64) -> bool
 }
 
 fn lookup_trait(st: CompilerState, name: String) -> i64 {
-    let mut ty: i64 = first_aggregate_type()
-    while ty < ivec_len(aggregate_table(st)) + first_aggregate_type() {
-        if aggregate_kind(st, ty) == 7 && str_eq(aggregate_name(st, ty), name) {
-            return ty
+    let index: i64 = st.trait_index
+    let mut i: i64 = ivec_get(index, 2)
+    let table: i64 = aggregate_table(st)
+    while i < ivec_len(table) {
+        let ty: i64 = i + first_aggregate_type()
+        if aggregate_kind(st, ty) == 7 {
+            sym_index_insert(index, aggregate_name(st, ty), ty)
         }
-        ty += 1
+        i += 1
     }
-    return -1
+    ivec_set(index, 2, i)
+    return sym_index_find(index, name)
 }
 
 fn lookup_trait_impl(st: CompilerState, trait_ty: i64, owner: i64) -> i64 {
     let implementations: i64 = st.trait_implementations
-    let mut i: i64 = 0
+    let index: i64 = st.trait_impl_index
+    let mut i: i64 = ivec_get(index, 2)
+    let mut patterns: i64 = ivec_get(index, 6)
+    while i < ivec_len(implementations) {
+        let entry: i64 = ivec_get(implementations, i)
+        pair_index_insert(index, ivec_get(entry, 1), ivec_get(entry, 2), entry)
+        if ivec_get(entry, 5) != 0 {
+            patterns += 1
+        }
+        i += 1
+    }
+    ivec_set(index, 2, i)
+    ivec_set(index, 6, patterns)
+    if patterns == 0 {
+        return pair_index_find(index, trait_ty, owner)
+    }
+    i = 0
     while i < ivec_len(implementations) {
         let entry: i64 = ivec_get(implementations, i)
         if ivec_get(entry, 1) == trait_ty &&
