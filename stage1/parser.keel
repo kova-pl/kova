@@ -4473,7 +4473,24 @@ fn context_dispatch_name(payload: i64) -> String {
     return "$context.get." ++ i64_text(payload)
 }
 
+// The manager callbacks are C function pointers, which the bootstrap compiler
+// cannot express in shared std source. Stage-1 emits the extern declarations
+// directly into KIR instead, after all std modules have been parsed.
+fn emit_manager_ffi_externs(st: CompilerState) {
+    emit_line(st, "EXT keel_custom_mem_mgr_create i64 i64" ++
+        " (fnptr:((i64),(i64),(i64)):(i64))" ++
+        " (fnptr:((i64)):(void))" ++
+        " (fnptr:((i64)):(i64))")
+    emit_line(st, "EXT keel_custom_mem_mgr_destroy void i64")
+    emit_line(st, "EXT keel_custom_mem_mgr_used i64 i64")
+    emit_line(st, "EXT keel_err_mgr_push void (fnptr:((i64),(str),(str),(i64)):(i64)) i64")
+    emit_line(st, "EXT keel_err_mgr_pop void")
+    emit_line(st, "EXT keel_rt_trap_try_call i64 (fnptr:((i64)):(i64)) i64" ++
+        " (fnptr:((i64),(str),(str),(i64)):(i64)) i64 i64")
+}
+
 fn emit_context_dispatchers(st: CompilerState) {
+    emit_manager_ffi_externs(st)
     let mut next: i64 = 0
     while next < ivec_len(st.context_dispatch_types) {
         let payload: i64 = ivec_get(st.context_dispatch_types, next)
@@ -4549,16 +4566,21 @@ fn with_binding_length(st: CompilerState) -> i64 {
 }
 
 fn wrap_with_clause(clause: String, inner: String, result: String) -> String {
+    let mut prefix: String = ""
+    if str_starts_with(clause, "(ctx ") {
+        prefix = "none "
+    }
     if str_starts_with(inner, "(block ") {
-        return "(with_expr " ++ result ++ " " ++ clause ++ " " ++ inner ++ ")"
+        return "(with_expr " ++ result ++ " " ++ prefix ++ clause ++ " " ++ inner ++ ")"
     }
     if str_eq(result, "void") {
-        return "(with_expr void " ++ clause ++ " " ++ kir_block(" (expr " ++ inner ++ ")", "") ++ ")"
+        return "(with_expr void " ++ prefix ++ clause ++ " " ++ kir_block(" (expr " ++ inner ++ ")", "") ++ ")"
     }
-    return "(with_expr " ++ result ++ " " ++ clause ++ " " ++ kir_block("", inner) ++ ")"
+    return "(with_expr " ++ result ++ " " ++ prefix ++ clause ++ " " ++ kir_block("", inner) ++ ")"
 }
 
 fn wrap_custom_mem_scope(st: CompilerState, manager: String, inner: String, result: String) -> String {
+    let state: String = new_temporary(st)
     let handle: String = new_temporary(st)
     let clause: String = "(mem (field (struct ArenaMgr handle=(var " ++ handle ++ ")) handle 0))"
     let scoped_body: String = if str_starts_with(inner, "(block ") {
@@ -4571,13 +4593,21 @@ fn wrap_custom_mem_scope(st: CompilerState, manager: String, inner: String, resu
     let scoped: String = "(with_expr " ++ result ++ " " ++ clause ++ " " ++ scoped_body ++ ")"
     let body: String = if str_eq(result, "void") {
         "(block" ++
-            " (let " ++ handle ++ " i64 (call __open_custom_mem " ++ manager ++ "))" ++
-            " (defer (block (expr (call __close_custom_mem (var " ++ handle ++ ")))))" ++
+            " (let " ++ state ++ " i64 (BOX_ALLOC " ++ manager ++ "))" ++
+            " (let " ++ handle ++ " i64 (call keel_custom_mem_mgr_create (var " ++ state ++ ")" ++
+            " (FN_ADDR (fnptr:((i64),(i64),(i64)):(i64)) custom_mem_alloc)" ++
+            " (FN_ADDR (fnptr:((i64)):(void)) custom_mem_destroy)" ++
+            " (FN_ADDR (fnptr:((i64)):(i64)) custom_mem_used)))" ++
+            " (defer (block (expr (call keel_custom_mem_mgr_destroy (var " ++ handle ++ ")))))" ++
             " (expr " ++ scoped ++ "))"
     } else {
         "(block" ++
-            " (let " ++ handle ++ " i64 (call __open_custom_mem " ++ manager ++ "))" ++
-            " (defer (block (expr (call __close_custom_mem (var " ++ handle ++ ")))))" ++
+            " (let " ++ state ++ " i64 (BOX_ALLOC " ++ manager ++ "))" ++
+            " (let " ++ handle ++ " i64 (call keel_custom_mem_mgr_create (var " ++ state ++ ")" ++
+            " (FN_ADDR (fnptr:((i64),(i64),(i64)):(i64)) custom_mem_alloc)" ++
+            " (FN_ADDR (fnptr:((i64)):(void)) custom_mem_destroy)" ++
+            " (FN_ADDR (fnptr:((i64)):(i64)) custom_mem_used)))" ++
+            " (defer (block (expr (call keel_custom_mem_mgr_destroy (var " ++ handle ++ ")))))" ++
             " (tail " ++ scoped ++ "))"
     }
     return "(with_expr " ++ result ++ " none " ++ body ++ ")"
@@ -5505,6 +5535,20 @@ fn register_signature(st: CompilerState, name_pos: i64, name: String, signature:
         report_error_at(st, name_pos, "E0202", "`main` must be defined with no parameters")
     }
     if lookup_fn(st, name) >= 0 || lookup_function_template(st, name) != 0 {
+        let existing: i64 = lookup_fn(st, name)
+        // C headers routinely repeat identical prototypes. Accept a repeated
+        // `extern "c"` declaration when the return and parameter types match and
+        // resolve it to the first registration instead of failing the whole
+        // program at the module merge boundary.
+        if existing >= 0 && is_extern_c(flags) &&
+            is_extern_c(ivec_get(st.fn_flags, existing)) &&
+            same_declared_signature(st, existing, signature) {
+            if has_decl_flag(flags, 16) {
+                ivec_set(st.fn_flags, existing,
+                    add_decl_flag(ivec_get(st.fn_flags, existing), 16))
+            }
+            return existing
+        }
         report_error_at(st, name_pos, "E0200", "duplicate function definition `" ++ name ++ "`")
         return -1
     }
@@ -5529,6 +5573,19 @@ fn register_signature(st: CompilerState, name_pos: i64, name: String, signature:
         let _member: i64 = ivec_push(ivec_get(implementation, 3), declaration)
     }
     return id
+}
+
+fn same_declared_signature(st: CompilerState, existing: i64, signature: i64) -> bool {
+    if fn_ret(st, existing) != ivec_get(signature, 6) { return false }
+    let current: i64 = fn_param_types(st, existing)
+    let incoming: i64 = ivec_get(signature, 0)
+    if ivec_len(current) != ivec_len(incoming) { return false }
+    let mut i: i64 = 0
+    while i < ivec_len(current) {
+        if ivec_get(current, i) != ivec_get(incoming, i) { return false }
+        i += 1
+    }
+    return true
 }
 
 fn specialize_function(st: CompilerState, pos: i64, name: String, template: i64, args: i64, owner: i64) -> i64 {

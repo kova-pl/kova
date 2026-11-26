@@ -94,6 +94,7 @@ struct CompilerState {
 
     aggregate_index: i64,
     trait_index: i64,
+    trait_shadow_names: i64,
     type_alias_index: i64,
     aggregate_template_index: i64,
     function_template_index: i64,
@@ -463,6 +464,7 @@ fn st_new(running_tests: bool) -> CompilerState {
         var_arena_depths: ivec_new(),
         aggregate_index: sym_index_new(),
         trait_index: sym_index_new(),
+        trait_shadow_names: svec_new(),
         type_alias_index: sym_index_new(),
         aggregate_template_index: sym_index_new(),
         function_template_index: sym_index_new(),
@@ -1508,12 +1510,48 @@ fn lookup_trait(st: CompilerState, name: String) -> i64 {
     while i < ivec_len(table) {
         let ty: i64 = i + first_aggregate_type()
         if aggregate_kind(st, ty) == 7 {
-            sym_index_insert(index, aggregate_name(st, ty), ty)
+            sym_index_insert(index, aggregate_base_name(st, ty), ty)
         }
         i += 1
     }
     ivec_set(index, 2, i)
-    return sym_index_find(index, name)
+    let found: i64 = sym_index_find(index, name)
+    if found < 0 { return -1 }
+    // A package-local trait may intentionally shadow an imported trait with the
+    // same public name (for example a bespoke `TaskManager` next to `std.task`).
+    // Resolve the name from the package that is currently being checked so each
+    // module keeps its own trait instead of the flat table hiding one of them.
+    if shadow_name_registered(st, name) {
+        let current: i64 = token_package(st, cur_pos(st))
+        if !same_package(st, token_package(st, ivec_get(aggregate_entry(st, found), 0)), current) {
+            let local: i64 = trait_in_package(st, name, current)
+            if local >= 0 { return local }
+        }
+    }
+    return found
+}
+
+fn shadow_name_registered(st: CompilerState, name: String) -> bool {
+    let mut i: i64 = 0
+    while i < svec_len(st.trait_shadow_names) {
+        if str_eq(svec_get(st.trait_shadow_names, i), name) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn trait_in_package(st: CompilerState, name: String, owner_pkg: i64) -> i64 {
+    let table: i64 = aggregate_table(st)
+    let mut i: i64 = 0
+    while i < ivec_len(table) {
+        let ty: i64 = i + first_aggregate_type()
+        if aggregate_kind(st, ty) == 7 && str_eq(aggregate_base_name(st, ty), name) &&
+            same_package(st, token_package(st, ivec_get(aggregate_entry(st, ty), 0)), owner_pkg) {
+            return ty
+        }
+        i += 1
+    }
+    return -1
 }
 
 fn lookup_trait_impl(st: CompilerState, trait_ty: i64, owner: i64) -> i64 {
@@ -1567,7 +1605,7 @@ fn dyn_manager_of(st: CompilerState, ty: i64, trait_name: String) -> bool {
         return false
     }
     let trait_ty: i64 = type_component(st, target, 0)
-    return trait_ty >= 0 && str_eq(aggregate_name(st, trait_ty), trait_name)
+    return trait_ty >= 0 && str_eq(aggregate_base_name(st, trait_ty), trait_name)
 }
 
 fn manager_implements(st: CompilerState, ty: i64, trait_name: String) -> bool {

@@ -6,15 +6,24 @@ extern "c" fn keel_arena_used(handle: i64) -> i64
 extern "c" fn keel_arena_live(handle: i64) -> i64
 extern "c" fn keel_arena_alloc(handle: i64, size: i64) -> i64
 
-extern "c" fn keel_custom_mem_mgr_create(state: i64,
-    alloc_fn: extern "c" fn(i64, i64, i64) -> i64,
-    destroy_fn: extern "c" fn(i64) -> void,
-    used_fn: extern "c" fn(i64) -> i64) -> i64
-extern "c" fn keel_custom_mem_mgr_destroy(handle: i64) -> void
-extern "c" fn keel_custom_mem_mgr_used(handle: i64) -> i64
+pub extern "c" fn malloc(size: i64) -> i64
+pub extern "c" fn free(address: i64) -> void
 
-extern "c" fn malloc(size: i64) -> i64
-extern "c" fn free(address: i64) -> void
+// Zero-length `strncpy` returns its destination without touching memory, which
+// lets state-plane code recover a typed pointer from a byte address. This is
+// the same declaration std.json uses, so keeping it byte-identical lets both
+// the bootstrap and Stage-1 compilers share this module.
+pub extern "c" fn strncpy(dst: i64, src: String, size: usize) -> *mut void
+
+fn mem_state_store(address: i64, value: i64) -> void {
+    let pointer = unsafe { strncpy(address, "", 0) as *mut i64 }
+    unsafe { *pointer = value }
+}
+
+fn mem_state_load(address: i64) -> i64 {
+    let pointer = unsafe { strncpy(address, "", 0) as *mut i64 }
+    return unsafe { *pointer }
+}
 
 // State-plane allocation helpers shared by the other standard managers. The
 // C symbols themselves may only be declared once per program, so packages that
@@ -72,11 +81,13 @@ struct QuotaState {
 }
 
 fn quota_state(address: i64) -> QuotaState {
-    return unsafe { ptr_load[QuotaState](address, 0) }
+    let pointer = unsafe { strncpy(address, "", 0) as *mut QuotaState }
+    return unsafe { *pointer }
 }
 
 fn quota_store(address: i64, state: QuotaState) -> void {
-    unsafe { ptr_store[QuotaState](address, 0, state) }
+    let pointer = unsafe { strncpy(address, "", 0) as *mut QuotaState }
+    unsafe { *pointer = state }
 }
 
 fn quota_round_up(value: i64, align: i64) -> i64 {
@@ -175,11 +186,13 @@ struct PoolState {
 }
 
 fn pool_state(address: i64) -> PoolState {
-    return unsafe { ptr_load[PoolState](address, 0) }
+    let pointer = unsafe { strncpy(address, "", 0) as *mut PoolState }
+    return unsafe { *pointer }
 }
 
 fn pool_store(address: i64, state: PoolState) -> void {
-    unsafe { ptr_store[PoolState](address, 0, state) }
+    let pointer = unsafe { strncpy(address, "", 0) as *mut PoolState }
+    unsafe { *pointer = state }
 }
 
 fn pool_slot_address(state: PoolState, index: i64) -> i64 {
@@ -191,7 +204,7 @@ fn pool_rebuild_free_list(address: i64) -> void {
     let mut index: i64 = 0
     while index < state.slot_count {
         let next = if index + 1 < state.slot_count { index + 1 } else { -1 }
-        unsafe { ptr_store[i64](pool_slot_address(state, index), 0, next) }
+        mem_state_store(pool_slot_address(state, index), next)
         index += 1
     }
     pool_store(address, PoolState {
@@ -237,7 +250,7 @@ impl PoolMgr {
         let state = pool_state(self.state)
         if state.free_head < 0 { return 0 }
         let pointer = pool_slot_address(state, state.free_head)
-        let next = unsafe { ptr_load[i64](pointer, 0) }
+        let next = mem_state_load(pointer)
         pool_store(self.state, PoolState {
             base: state.base,
             slot_size: state.slot_size,
@@ -257,7 +270,7 @@ impl PoolMgr {
             return false
         }
         let index = (pointer - state.base) / state.slot_size
-        unsafe { ptr_store[i64](pointer, 0, state.free_head) }
+        mem_state_store(pointer, state.free_head)
         pool_store(self.state, PoolState {
             base: state.base,
             slot_size: state.slot_size,
@@ -309,36 +322,18 @@ struct CustomMemState {
     manager: dyn MemManager,
 }
 
-fn custom_mem_alloc(state: i64, size: i64, align: i64) -> i64 {
-    let bridge = unsafe { ptr_load[CustomMemState](state, 0) }
+pub fn custom_mem_alloc(state: i64, size: i64, align: i64) -> i64 {
+    let pointer = unsafe { strncpy(state, "", 0) as *mut CustomMemState }
+    let bridge = unsafe { *pointer }
     return bridge.manager.alloc_bytes(size, align)
 }
 
-fn custom_mem_destroy(state: i64) -> void {
+pub fn custom_mem_destroy(state: i64) -> void {
     unsafe { free(state) }
 }
 
-fn custom_mem_used(state: i64) -> i64 {
-    let bridge = unsafe { ptr_load[CustomMemState](state, 0) }
+pub fn custom_mem_used(state: i64) -> i64 {
+    let pointer = unsafe { strncpy(state, "", 0) as *mut CustomMemState }
+    let bridge = unsafe { *pointer }
     return bridge.manager.used_bytes()
-}
-
-// Compiler bridge for `with (mem: custom_mgr)`. The wrapper state is control
-// plane storage owned by the runtime descriptor and freed exactly once by
-// `keel_custom_mem_mgr_destroy`.
-pub fn __open_custom_mem(manager: dyn MemManager) -> i64 {
-    let address = unsafe { malloc(sizeof[CustomMemState]()) }
-    assert_eq(if address != 0 { 1 } else { 0 }, 1)
-    unsafe { ptr_store[CustomMemState](address, 0, CustomMemState { manager: manager }) }
-    return unsafe {
-        keel_custom_mem_mgr_create(address, custom_mem_alloc, custom_mem_destroy, custom_mem_used)
-    }
-}
-
-pub fn __close_custom_mem(handle: i64) -> void {
-    unsafe { keel_custom_mem_mgr_destroy(handle) }
-}
-
-pub fn __custom_mem_used(handle: i64) -> i64 {
-    return unsafe { keel_custom_mem_mgr_used(handle) }
 }

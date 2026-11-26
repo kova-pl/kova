@@ -783,9 +783,24 @@ fn instantiate_aggregate(st: CompilerState, pos: i64, name: String, args: i64) -
     return ty
 }
 
-fn unique_type_name(st: CompilerState, pos: i64) -> bool {
+fn unique_type_name(st: CompilerState, pos: i64, kind: i64) -> bool {
     let name: String = token_text(st, pos)
-    if scalar_type(name) >= 0 || str_eq(name, "Option") || str_eq(name, "Result") || str_eq(name, "Key") || lookup_aggregate(st, name) >= 0 || lookup_aggregate_template(st, name) != 0 || lookup_trait(st, name) >= 0 || lookup_type_alias(st, name) != 0 {
+    if scalar_type(name) >= 0 || str_eq(name, "Option") || str_eq(name, "Result") || str_eq(name, "Key") ||
+        lookup_aggregate(st, name) >= 0 || lookup_aggregate_template(st, name) != 0 ||
+        lookup_type_alias(st, name) != 0 {
+        report_error_at(st, pos, "E0200", "duplicate type definition `" ++ name ++ "`")
+        return false
+    }
+    let trait_ty: i64 = lookup_trait(st, name)
+    // A package-local trait shadows an imported trait with the same name, which
+    // keeps pre-existing user traits (for example a bespoke `TaskManager`)
+    // compiling after `std.task` grows its own standard trait. The shadow gets
+    // a private KIR identity below so both traits can coexist.
+    if trait_ty >= 0 {
+        if kind == 7 && !same_package(st, token_package(st, pos),
+            token_package(st, ivec_get(aggregate_entry(st, trait_ty), 0))) {
+            return true
+        }
         report_error_at(st, pos, "E0200", "duplicate type definition `" ++ name ++ "`")
         return false
     }
@@ -793,7 +808,7 @@ fn unique_type_name(st: CompilerState, pos: i64) -> bool {
 }
 
 fn declare_aggregate(st: CompilerState, pos: i64, kind: i64, annotations: i64) {
-    if !unique_type_name(st, pos) {
+    if !unique_type_name(st, pos, kind) {
         return
     }
     if has_decl_flag(annotations, 8) {
@@ -820,14 +835,24 @@ fn declare_aggregate(st: CompilerState, pos: i64, kind: i64, annotations: i64) {
         let _members: i64 = ivec_push(template, new_aggregate_entry(pos, name, kind, 0, annotations, 0))
         let _entry: i64 = ivec_push(st.aggregate_templates, template)
     } else {
-        let _type: i64 = new_aggregate(st, pos, name, kind, 0, annotations)
+        let imported: i64 = if kind == 7 { lookup_trait(st, name) } else { -1 }
+        let type_id: i64 = new_aggregate(st, pos, name, kind, 0, annotations)
+        if kind == 7 && imported >= 0 {
+            if !shadow_name_registered(st, name) {
+                let _name: i64 = svec_push(st.trait_shadow_names, name)
+            }
+            // Give the package-local trait its own KIR identity so both traits,
+            // their vtables, and their mangled impl methods can coexist.
+            svec_set(ivec_get(aggregate_entry(st, type_id), 4), 0,
+                name ++ "$local" ++ i64_text(type_id))
+        }
     }
     set_pos(st, saved)
 }
 
 fn declare_type_alias(st: CompilerState, flags: i64) -> bool {
     let pos: i64 = cur_pos(st)
-    if !expect_kind(st, 1, "a type alias name") || !unique_type_name(st, pos) {
+    if !expect_kind(st, 1, "a type alias name") || !unique_type_name(st, pos, -1) {
         return false
     }
     let parameters: i64 = parse_type_parameters(st, false)
@@ -1100,7 +1125,8 @@ fn save_aggregate_declaration(st: CompilerState, ty: i64, line: String) {
 fn emit_aggregate_declarations(st: CompilerState) {
     let mut ty: i64 = first_aggregate_type()
     while ty < ivec_len(aggregate_table(st)) + first_aggregate_type() {
-        if aggregate_kind(st, ty) <= 3 || aggregate_kind(st, ty) == 7 {
+        let kind: i64 = aggregate_kind(st, ty)
+        if kind <= 3 || kind == 7 {
             let declaration: String = svec_get(ivec_get(aggregate_entry(st, ty), 4), 1)
             if !str_eq(declaration, "") {
                 emit_line(st, declaration)
