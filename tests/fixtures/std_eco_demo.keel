@@ -1,0 +1,273 @@
+import std.bytes.{ByteBuffer, Bytes, BytesErr}
+import std.collections.{HashKey, HashMap, Vec}
+import std.net.{NetErr, TcpListener, TcpStream, UdpSocket, dns_resolve, dns_resolve_all}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.tls.{TlsClientConfig, TlsErr, TlsServerConfig, TlsStream, backend_available}
+
+extern "c" fn keel_env_get(name: String) -> String
+
+struct Order {
+    id: i64,
+    label: String,
+}
+
+pub struct CollisionKey {
+    value: i64,
+}
+
+impl HashKey for CollisionKey {
+    pub fn hash(self) -> i64 { return 7 }
+    pub fn equal(self, other: CollisionKey) -> bool { return self.value == other.value }
+}
+
+fn require(ok: bool, message: String) -> void {
+    if !ok {
+        println(message)
+        assert_eq(0, 1)
+    }
+}
+
+fn payload() -> Result[ByteBuffer, BytesErr] {
+    let data = try Bytes.with_capacity(1)
+    try data.push_byte(0)
+    try data.push_byte(1)
+    try data.push_byte(0)
+    try data.append_str("KEEL")
+    try data.push_byte(0)
+    return Ok(data)
+}
+
+fn test_bytes() -> Result[void, BytesErr] {
+    let data = try payload()
+    defer data.destroy()
+    assert_eq(data.len(), 8)
+    require(data.capacity() >= 8 && data.at(0) == Some(0 as u8), "binary byte buffer")
+    match data.to_str() {
+        Ok(_) => { require(false, "accepted embedded NUL") },
+        Err(err) => { require(err == BytesErr.InvalidText, "wrong embedded NUL error") },
+    }
+
+    let text = try data.slice(3, 7)
+    defer text.destroy()
+    require(try text.to_str() == "KEEL", "UTF-8 slice")
+    try text.set(0, 255)
+    match text.to_str() {
+        Ok(_) => { require(false, "accepted invalid UTF-8") },
+        Err(err) => { require(err == BytesErr.InvalidText, "wrong invalid UTF-8 error") },
+    }
+    let copy = try Bytes.from_str("KEEL")
+    defer copy.destroy()
+    let accumulated = try Bytes.create()
+    defer accumulated.destroy()
+    require(accumulated.is_empty(), "empty Bytes")
+    try accumulated.append_bytes(copy)
+    require(accumulated.eq(copy), "copied byte buffer")
+    return Ok(void)
+}
+
+fn test_collections() -> void {
+    let ints = Vec[i64].create()
+    defer ints.destroy()
+    let orders = Vec[Order].with_capacity(24)
+    defer orders.destroy()
+    require(orders.capacity() >= 24, "vector capacity")
+    let mut index = 0
+    while index < 100 {
+        ints.push(index)
+        orders.push(Order { id: index, label: "original" })
+        index += 1
+    }
+    assert_eq((ints.get(73) orelse -1), 73)
+    assert_eq((ints.pop() orelse -1), 99)
+    require(orders.set(60, Order { id: 600, label: "updated" }), "vector set")
+    let order = orders.get(60) orelse Order { id: -1, label: "" }
+    require(order.id == 600 && order.label == "updated", "typed vector get")
+    require(!orders.set(-1, order), "vector bound check")
+    orders.clear()
+    require(orders.is_empty(), "vector clear")
+    orders.push(order)
+    assert_eq(orders.len(), 1)
+
+    let octets = Vec[u8].create()
+    defer octets.destroy()
+    octets.push(255)
+    assert_eq((octets.pop() orelse 0) as i64, 255)
+    let labels = Vec[String].create()
+    defer labels.destroy()
+    labels.push("ke" ++ "el")
+    require((labels.get(0) orelse "") == "keel", "String vector")
+
+    let counts = HashMap[String, i64].create()
+    defer counts.destroy()
+    let _ = counts.insert("orders", 42)
+    assert_eq(counts.insert("or" ++ "ders", 43) orelse 0, 42)
+    assert_eq(counts.get("orders") orelse 0, 43)
+    assert_eq(counts.len(), 1)
+
+    let by_id = HashMap[i64, Order].create()
+    defer by_id.destroy()
+    index = 0
+    while index < 100 {
+        let _ = by_id.insert(-index, Order { id: index, label: "stored" })
+        index += 1
+    }
+    assert_eq(by_id.len(), 100)
+    let mapped = by_id.remove(-83) orelse Order { id: -1, label: "" }
+    require(mapped.id == 83 && mapped.label == "stored", "typed map remove")
+    require(!by_id.contains(-83) && by_id.contains(-82), "map search after delete")
+
+    let strings = HashMap[String, String].create()
+    defer strings.destroy()
+    let _ = strings.insert("case", "value")
+    require((strings.get("case") orelse "") == "value", "String map")
+
+    let collisions = HashMap[CollisionKey, i64].create()
+    defer collisions.destroy()
+    let _ = collisions.insert(CollisionKey { value: 1 }, 11)
+    let _ = collisions.insert(CollisionKey { value: 2 }, 22)
+    assert_eq(collisions.remove(CollisionKey { value: 1 }) orelse 0, 11)
+    assert_eq(collisions.get(CollisionKey { value: 2 }) orelse 0, 22)
+    let _ = collisions.insert(CollisionKey { value: 3 }, 33)
+    assert_eq(collisions.get(CollisionKey { value: 3 }) orelse 0, 33)
+    assert_eq(collisions.len(), 2)
+}
+
+fn test_tcp(host: String) -> Result[void, NetErr] {
+    let listener = try TcpListener.bind(host, 0)
+    defer listener.close()
+    let client = try TcpStream.connect(host, listener.port)
+    defer client.close()
+    let server = try listener.accept()
+    defer server.close()
+    let outgoing = payload() catch |_| { return Err(NetErr.IoFailed) }
+    defer outgoing.destroy()
+    assert_eq(try client.send_bytes(outgoing), outgoing.len())
+    let incoming = Bytes.create() catch |_| { return Err(NetErr.IoFailed) }
+    defer incoming.destroy()
+    while incoming.len() < outgoing.len() {
+        let chunk = try server.recv_bytes(outgoing.len())
+        defer chunk.destroy()
+        require(!chunk.is_empty(), "TCP unexpectedly reached EOF")
+        incoming.append_bytes(chunk) catch |_| { return Err(NetErr.IoFailed) }
+    }
+    require(incoming.eq(outgoing), "TCP binary payload")
+    return Ok(void)
+}
+
+fn test_udp_and_dns() -> Result[void, NetErr] {
+    let first = try dns_resolve("localhost")
+    let addresses = try dns_resolve_all("localhost")
+    require(first != "" && addresses != "", "DNS localhost")
+    let sender = try UdpSocket.bind("::1", 0)
+    defer sender.close()
+    let receiver = try UdpSocket.bind("::1", 0)
+    defer receiver.close()
+    assert_eq(try sender.send_to("::1", receiver.local_port(), "UDP"), 3)
+    require(receiver.recv_from(8) == "UDP", "UDP payload")
+    return Ok(void)
+}
+
+fn close_tls(stream: TlsStream) -> void {
+    // Socket ownership ends even if the peer has already gone away.
+    match stream.close() { Ok(_) => {}, Err(_) => {} }
+}
+
+fn accept_tls(listener: TcpListener, config: TlsServerConfig) -> Result[void, TlsErr] {
+    let tcp = listener.accept() catch |_| { return Err(TlsErr.IoFailed) }
+    let stream = TlsStream.accept(tcp, config) catch |err| {
+        tcp.close()
+        return Err(err)
+    }
+    defer close_tls(stream)
+    let data = try stream.recv_bytes(8)
+    defer data.destroy()
+    let expected = payload() catch |_| { return Err(TlsErr.IoFailed) }
+    defer expected.destroy()
+    require(data.eq(expected), "TLS server binary payload")
+    assert_eq(try stream.send("ok"), 2)
+    return Ok(void)
+}
+
+fn dial_tls(tcp: TcpStream, config: TlsClientConfig) -> Result[void, TlsErr] {
+    let stream = TlsStream.connect(tcp, config) catch |err| {
+        tcp.close()
+        return Err(err)
+    }
+    defer close_tls(stream)
+    let data = payload() catch |_| { return Err(TlsErr.IoFailed) }
+    defer data.destroy()
+    assert_eq(try stream.send_bytes(data), data.len())
+    let echo = try stream.recv_bytes(2)
+    defer echo.destroy()
+    require((echo.to_str() catch |_| { return Err(TlsErr.IoFailed) }) == "ok", "TLS client reply")
+    return Ok(void)
+}
+
+fn test_tls() -> void {
+    let client_config = TlsClientConfig.create("localhost")
+    let invalid = TcpStream { fd: -1 }
+    match TlsStream.connect(invalid, client_config) {
+        Ok(stream) => {
+            close_tls(stream)
+            require(false, "accepted invalid TLS socket")
+        },
+        Err(err) => {
+            let expected = if backend_available() { TlsErr.BadConfig } else { TlsErr.BackendUnavailable }
+            require(err == expected, "typed TLS backend status")
+        },
+    }
+    if !backend_available() { return }
+
+    // Supply short-lived PEM files to exercise the full handshake.
+    let ca = unsafe { keel_env_get("KEEL_ECO_TLS_CA") }
+    let cert = unsafe { keel_env_get("KEEL_ECO_TLS_CERT") }
+    let key = unsafe { keel_env_get("KEEL_ECO_TLS_KEY") }
+    if ca == "" && cert == "" && key == "" { return }
+    require(ca != "" && cert != "" && key != "", "set all TLS fixture paths")
+
+    let listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        require(false, "bind TLS listener")
+        return
+    }
+    defer listener.close()
+    let tcp = TcpStream.connect("127.0.0.1", listener.port) catch |_| {
+        require(false, "connect TLS transport")
+        return
+    }
+    let deadline = monotonic_now_ns() + 8000000000
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, deadline)
+    defer scope.destroy()
+    let server_config = TlsServerConfig { cert_file: cert, key_file: key, deadline_ns: deadline as u64 }
+    match scope.spawn(move || {
+        match accept_tls(listener, server_config) {
+            Ok(_) => {},
+            Err(_) => { require(false, "TLS server exchange") },
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => {
+            tcp.close()
+            require(false, "spawn TLS server")
+        },
+    }
+    let config = TlsClientConfig { hostname: "localhost", ca_file: ca, deadline_ns: deadline as u64 }
+    match dial_tls(tcp, config) {
+        Ok(_) => {},
+        Err(_) => { require(false, "TLS client exchange") },
+    }
+    assert_eq(scope.join(), 0)
+    println("TLS handshake and binary exchange passed")
+}
+
+fn main() -> i64 {
+    test_bytes() catch |_| { return 1 }
+    test_collections()
+    test_tcp("127.0.0.1") catch |_| { return 2 }
+    test_tcp("::1") catch |_| { return 3 }
+    test_udp_and_dns() catch |_| { return 4 }
+    test_tls()
+    println("Bytes, Vec, HashMap, TCP, UDP, DNS, and TLS APIs passed")
+    return 0
+}
