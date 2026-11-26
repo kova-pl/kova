@@ -19,6 +19,7 @@ import native_select
 import generators
 import const_generics
 import dyn_traits
+import sema_json
 
 fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, second: i64) {
     let param_types: i64 = ivec_new()
@@ -167,6 +168,8 @@ struct CliOptions {
     args_start: i64,
     emit_bmeta: bool,
     emit_llvm: bool,
+    emit_sema_json: bool,
+    json_diagnostics: bool,
     dump_ir: bool,
     self_link: bool,
     system_libs: bool,
@@ -177,7 +180,7 @@ struct CliOptions {
 
 fn print_usage() {
     println("Usage: keelc <command> [options]")
-    println("  check [file|project] [--emit-bmeta] [--emit-llvm] [--emit-mgr-graph=<mermaid|dot|json>]")
+    println("  check [file|project] [--format=json] [--emit-sema-json] [--emit-bmeta] [--emit-llvm] [--emit-mgr-graph=<mermaid|dot|json>]")
     println("  build [file|project] [-o <out>] [--emit-kir=<path>] [--keep-obj=<path>] [--self-link]")
     println("  run   [file|project] [-- <args...>]")
     println("  test  [file|project]")
@@ -221,6 +224,7 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
         input: "", output: "", kir_path: "", object_path: "", header_path: "",
         graph: "", target: "", definitions: buf_new(), libraries: buf_new(),
         opt_level: -1, args_start: argc, emit_bmeta: false, emit_llvm: false,
+        emit_sema_json: false, json_diagnostics: false,
         dump_ir: false, self_link: false, system_libs: false, eject: false,
         help: false, valid: true,
     }
@@ -266,6 +270,10 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
             opts.emit_bmeta = true
         } else if str_eq(arg, "--emit-llvm") {
             opts.emit_llvm = true
+        } else if str_eq(arg, "--emit-sema-json") {
+            opts.emit_sema_json = true
+        } else if str_eq(arg, "--format=json") || str_eq(arg, "--json") {
+            opts.json_diagnostics = true
         } else if str_eq(arg, "--dump-ir") {
             opts.dump_ir = true
         } else if str_eq(arg, "--emit-mgr-graph") {
@@ -304,8 +312,14 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
 fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions) -> String {
     let st: CompilerState = st_new(testing)
     let starts: i64 = ivec_new()
-    if !load_program(st, in_path, starts, project) { return "" }
-    let kir: String = compile_program_to_kir(st, starts)
+    if opts.json_diagnostics || opts.emit_sema_json { write_state_cell(st.structured_output, 1) }
+    let mut kir: String = ""
+    if load_program(st, in_path, starts, project) { kir = compile_program_to_kir(st, starts) }
+    if opts.emit_sema_json {
+        println(semantic_snapshot(st))
+    } else if opts.json_diagnostics {
+        println(diagnostic_json(st, in_path))
+    }
     if error_count(st) != 0 { return "" }
     if opts.emit_bmeta { println(canonical_bmeta(st)) }
     return kir
@@ -359,7 +373,19 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
     }
     if project == 0 {
         if opts.help { return 0 }
-        cli_error(unsafe { keel_host_project_error() })
+        let error: String = unsafe { keel_host_project_error() }
+        if opts.emit_sema_json || opts.json_diagnostics {
+            let st: CompilerState = st_new(false)
+            write_state_cell(st.structured_output, 1)
+            save_error(st, "E0151", opts.input, 1, 1, 0, error)
+            if opts.emit_sema_json {
+                println(semantic_snapshot(st))
+            } else {
+                println(diagnostic_json(st, opts.input))
+            }
+        } else {
+            cli_error(error)
+        }
         return 1
     }
     let count: i64 = unsafe { keel_host_project_input_count(project) }

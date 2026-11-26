@@ -1,0 +1,302 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+import loader
+import bmeta
+import comptime_vm
+
+fn snapshot_record(st: CompilerState, file: String) -> i64 {
+    return ivec_get(st.snapshot_file_records, find_loaded_path(st.snapshot_files, file))
+}
+
+fn snapshot_location(st: CompilerState, file: String, line: i64, col: i64, length: i64) -> String {
+    let record: i64 = snapshot_record(st, file)
+    let offset: i64 = ivec_get(ivec_get(record, 2), line - 1) + col - 1
+    return ",\"file\":" ++ bmeta_quote(file) ++ ",\"offset\":" ++ i64_text(offset) ++
+        ",\"length\":" ++ i64_text(length) ++ ",\"line\":" ++ i64_text(line) ++ ",\"col\":" ++ i64_text(col)
+}
+
+fn snapshot_diagnostics(st: CompilerState, legacy: bool) -> String {
+    let output: i64 = svec_new()
+    let mut i: i64 = 0
+    while i < ivec_len(st.diagnostic_spans) {
+        let file: String = svec_get(st.diagnostic_strings, i)
+        let code: String = svec_get(st.diagnostic_strings, i + 1)
+        let message: String = svec_get(st.diagnostic_strings, i + 2)
+        let line: i64 = ivec_get(st.diagnostic_spans, i)
+        let col: i64 = ivec_get(st.diagnostic_spans, i + 1)
+        let length: i64 = ivec_get(st.diagnostic_spans, i + 2)
+        let mut location: String = snapshot_location(st, file, line, col, length)
+        if legacy {
+            location = location ++ ",\"end_line\":" ++ i64_text(line) ++ ",\"end_col\":" ++ i64_text(col + length)
+        }
+        let _diag: i64 = svec_push(output, "{\"code\":" ++ bmeta_quote(code) ++ ",\"severity\":\"error\",\"message\":" ++
+            bmeta_quote(message) ++ location ++ "}")
+        i += 3
+    }
+    return "[" ++ bmeta_join(output, ",") ++ "]"
+}
+
+fn snapshot_files_json(st: CompilerState) -> String {
+    let output: i64 = svec_new()
+    let mut i: i64 = 0
+    while i < svec_len(st.snapshot_files) {
+        let record: i64 = ivec_get(st.snapshot_file_records, i)
+        let imports: i64 = ivec_get(record, 1)
+        let names: i64 = svec_new()
+        let mut j: i64 = 0
+        while j < svec_len(imports) {
+            let _import: i64 = svec_push(names, bmeta_quote(svec_get(imports, j)))
+            j += 1
+        }
+        let _file: i64 = svec_push(output, "{\"path\":" ++ bmeta_quote(svec_get(st.snapshot_files, i)) ++
+            ",\"package\":" ++ bmeta_quote(svec_get(ivec_get(record, 0), 1)) ++
+            ",\"imports\":[" ++ bmeta_join(names, ",") ++ "]}")
+        i += 1
+    }
+    return "[" ++ bmeta_join(output, ",") ++ "]"
+}
+
+fn snapshot_doc(record: i64, line: i64) -> String {
+    let source: String = svec_get(ivec_get(record, 0), 0)
+    let lines: i64 = ivec_get(record, 2)
+    let comments: i64 = svec_new()
+    let mut prior: i64 = line - 2
+    while prior >= 0 {
+        let mut start: i64 = ivec_get(lines, prior)
+        let mut end: i64 = ivec_get(lines, prior + 1)
+        while str_at(source, start) == 32 || str_at(source, start) == 9 { start += 1 }
+        while end > start && is_newline(str_at(source, end - 1)) { end -= 1 }
+        let text: String = str_slice(source, start, end)
+        if svec_len(comments) == 0 && str_starts_with(text, "@") {
+            prior -= 1
+            continue
+        }
+        if !str_starts_with(text, "///") && !str_starts_with(text, "//!") { break }
+        start += 3
+        if str_at(source, start) == 32 { start += 1 }
+        let _comment: i64 = svec_push(comments, str_slice(source, start, end))
+        prior -= 1
+    }
+    let out: i64 = buf_new()
+    let mut i: i64 = svec_len(comments)
+    while i > 0 {
+        i -= 1
+        buf_push_str(out, svec_get(comments, i))
+        if i > 0 { buf_push_byte(out, 10) }
+    }
+    return buf_as_str(out)
+}
+
+fn snapshot_symbol(st: CompilerState, output: i64, pos: i64, kind: String, name: String, owner: String,
+                   signature: String, ty: String, is_pub: bool, has_doc: bool) {
+    if pos < 0 { return }
+    let file: String = svec_get(st.tok_files, pos)
+    let record: i64 = snapshot_record(st, file)
+    if record == 0 { return }
+    let line: i64 = token_line(st, pos)
+    let col: i64 = ivec_get(st.tok_cols, pos)
+    let mut doc: String = ""
+    if has_doc { doc = snapshot_doc(record, line) }
+    let qualified: String = qualified_name(qualified_name(package_name(st, pos), owner), name)
+    let _symbol: i64 = svec_push(output, "{\"kind\":" ++ bmeta_quote(kind) ++ ",\"name\":" ++ bmeta_quote(name) ++
+        ",\"qualified_name\":" ++ bmeta_quote(qualified) ++ ",\"signature\":" ++ bmeta_quote(signature) ++
+        ",\"type\":" ++ bmeta_quote(ty) ++ ",\"doc\":" ++ bmeta_quote(doc) ++ ",\"is_pub\":" ++ bmeta_bool(is_pub) ++
+        snapshot_location(st, file, line, col, str_len(token_text(st, pos))) ++ "}")
+}
+
+fn snapshot_type(st: CompilerState, ty: i64, start: i64, end: i64) -> String {
+    if ty >= 0 { return bmeta_type(st, ty) }
+    if start >= 0 && start < end { return bmeta_type_tokens(st, start, end) }
+    return ""
+}
+
+fn snapshot_impl_head(st: CompilerState, start: i64, end: i64) -> String {
+    let mut i: i64 = start + 1
+    while i < end && ivec_get(st.tok_kinds, i) != 123 { i += 1 }
+    return bmeta_type_tokens(st, start + 1, i)
+}
+
+fn snapshot_impl_owner(st: CompilerState, pos: i64) -> String {
+    let mut i: i64 = 0
+    while i < ivec_len(st.snapshot_impls) {
+        let first: i64 = ivec_get(st.snapshot_impls, i)
+        let end: i64 = ivec_get(st.snapshot_impls, i + 1)
+        if pos > first && pos < end { return snapshot_impl_head(st, first, end) }
+        i += 3
+    }
+    return ""
+}
+
+fn snapshot_fn(st: CompilerState, output: i64, pos: i64, owner: String, sig: i64, flags: i64) {
+    if pos < 0 || sig == 0 { return }
+    let name: String = token_text(st, pos)
+    let params: i64 = ivec_get(sig, 1)
+    let types: i64 = svec_new()
+    let declarations: i64 = svec_new()
+    let mut i: i64 = 0
+    while i < ivec_len(params) {
+        let param: i64 = ivec_get(params, i)
+        let param_name: String = token_text(st, param)
+        let mut ty: String = snapshot_type(st, ivec_get(ivec_get(sig, 0), i),
+            ivec_get(ivec_get(sig, 4), i), ivec_get(ivec_get(sig, 8), i))
+        if str_eq(ty, "") && str_eq(param_name, "self") { ty = "Self" }
+        let declaration: String = param_name ++ ": " ++ ty
+        let _type: i64 = svec_push(types, ty)
+        let _decl: i64 = svec_push(declarations, declaration)
+        snapshot_symbol(st, output, param, "param", param_name, qualified_name(owner, name), declaration, ty, false, false)
+        i += 1
+    }
+    let result: String = snapshot_type(st, ivec_get(sig, 6), ivec_get(sig, 5), ivec_get(sig, 9))
+    let mut end_name: i64 = pos + 1
+    while end_name < ivec_get(sig, 9) && ivec_get(st.tok_kinds, end_name) != 40 { end_name += 1 }
+    let display_name: String = bmeta_type_tokens(st, pos, end_name)
+    let signature: String = "fn " ++ display_name ++ "(" ++ bmeta_join(declarations, ", ") ++ ") -> " ++ result
+    snapshot_symbol(st, output, pos, "fn", name, owner, signature,
+        "fn(" ++ bmeta_join(types, ", ") ++ ") -> " ++ result, has_decl_flag(flags, 16), true)
+}
+
+fn snapshot_fields(st: CompilerState, output: i64, owner: String, entry: i64) {
+    let fields: i64 = ivec_get(entry, 12)
+    let types: i64 = ivec_get(entry, 3)
+    let flags: i64 = ivec_get(entry, 8)
+    let spans: i64 = ivec_get(entry, 9)
+    let mut i: i64 = 0
+    while i < ivec_len(fields) {
+        let pos: i64 = ivec_get(ivec_get(fields, i), 0)
+        let name: String = token_text(st, pos)
+        let ty: String = snapshot_type(st, ivec_get(types, i), ivec_get(spans, i * 2), ivec_get(spans, i * 2 + 1))
+        snapshot_symbol(st, output, pos, "field", name, owner, name ++ ": " ++ ty, ty, has_decl_flag(ivec_get(flags, i), 16), true)
+        i += 1
+    }
+}
+
+fn snapshot_nominal(st: CompilerState, output: i64, entry: i64) {
+    let pos: i64 = ivec_get(entry, 0)
+    if entry == 0 || pos < 0 { return }
+    let name: String = token_text(st, pos)
+    let category: i64 = ivec_get(entry, 1)
+    let mut kind: String = "struct"
+    if category == 3 { kind = "enum" }
+    if category == 7 { kind = "trait" }
+    let public: bool = has_decl_flag(ivec_get(entry, 7), 16)
+    snapshot_symbol(st, output, pos, kind, name, "", kind ++ " " ++ name, name, public, true)
+    if category < 3 {
+        snapshot_fields(st, output, name, entry)
+    } else if category == 7 {
+        let methods: i64 = ivec_get(entry, 3)
+        let mut i: i64 = 0
+        while i < ivec_len(methods) {
+            let sig: i64 = ivec_get(methods, i)
+            snapshot_fn(st, output, ivec_get(sig, 14), name, sig, ivec_get(ivec_get(entry, 8), i))
+            i += 1
+        }
+    }
+}
+
+fn snapshot_fns(st: CompilerState, output: i64) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.declarations) {
+        let declaration: i64 = ivec_get(st.declarations, i)
+        if ivec_get(declaration, 4) == 0 {
+            let id: i64 = ivec_get(declaration, 0)
+            let pos: i64 = ivec_get(st.fn_positions, id)
+            snapshot_fn(st, output, pos, snapshot_impl_owner(st, pos), ivec_get(declaration, 1), ivec_get(st.fn_flags, id))
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.fn_templates) {
+        let template: i64 = ivec_get(st.fn_templates, i)
+        let pos: i64 = ivec_get(template, 0)
+        snapshot_fn(st, output, pos, snapshot_impl_owner(st, pos), ivec_get(template, 3), ivec_get(template, 6))
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.trait_implementations) {
+        let entry: i64 = ivec_get(st.trait_implementations, i)
+        let methods: i64 = ivec_get(entry, 6)
+        let mut j: i64 = 0
+        while ivec_get(entry, 8) == 0 && j < ivec_len(methods) {
+            let method: i64 = ivec_get(methods, j)
+            let pos: i64 = ivec_get(method, 0)
+            snapshot_fn(st, output, pos, snapshot_impl_owner(st, pos), ivec_get(method, 2), ivec_get(method, 1))
+            j += 1
+        }
+        i += 1
+    }
+}
+
+fn snapshot_symbols(st: CompilerState) -> String {
+    let output: i64 = svec_new()
+    let table: i64 = aggregate_table(st)
+    let mut i: i64 = 0
+    while i < ivec_len(table) {
+        let entry: i64 = ivec_get(table, i)
+        let kind: i64 = ivec_get(entry, 1)
+        if ((kind >= 1 && kind <= 3) || kind == 7) && ivec_get(entry, 5) == 0 {
+            snapshot_nominal(st, output, entry)
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.aggregate_templates) {
+        snapshot_nominal(st, output, ivec_get(ivec_get(st.aggregate_templates, i), 5))
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.type_aliases) {
+        let alias: i64 = ivec_get(st.type_aliases, i)
+        let pos: i64 = ivec_get(alias, 0)
+        let name: String = token_text(st, pos)
+        let ty: String = snapshot_type(st, ivec_get(alias, 5), ivec_get(alias, 2), ivec_get(alias, 6))
+        snapshot_symbol(st, output, pos, "type", name, "", "type " ++ name ++ " = " ++ ty, ty,
+            has_decl_flag(ivec_get(alias, 3), 16), true)
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.comptime_constants) {
+        let entry: i64 = ivec_get(st.comptime_constants, i)
+        let pos: i64 = ivec_get(entry, 0)
+        let name: String = token_text(st, pos)
+        let mut ty: i64 = ivec_get(entry, 3)
+        if ty < 0 && ivec_get(entry, 4) == 2 { ty = comptime_load(ivec_get(entry, 5)).ty }
+        let type_text: String = snapshot_type(st, ty, -1, -1)
+        snapshot_symbol(st, output, pos, "const", name, "", "const " ++ name ++ ": " ++ type_text, type_text,
+            has_decl_flag(ivec_get(entry, 6), 16), true)
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.context_keys) {
+        let entry: i64 = ivec_get(st.context_keys, i)
+        let pos: i64 = ivec_get(entry, 0)
+        let name: String = token_text(st, pos)
+        let ty: String = bmeta_type(st, ivec_get(entry, 2))
+        snapshot_symbol(st, output, pos, "const", name, "", "const " ++ name ++ ": " ++ ty, ty,
+            has_decl_flag(ivec_get(entry, 1), 16), true)
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.snapshot_impls) {
+        let pos: i64 = ivec_get(st.snapshot_impls, i)
+        let name: String = snapshot_impl_head(st, pos, ivec_get(st.snapshot_impls, i + 1))
+        snapshot_symbol(st, output, pos, "impl", name, "", "impl " ++ name, name,
+            has_decl_flag(ivec_get(st.snapshot_impls, i + 2), 16), true)
+        i += 3
+    }
+    snapshot_fns(st, output)
+    return "[" ++ bmeta_join(output, ",") ++ "]"
+}
+
+fn semantic_snapshot(st: CompilerState) -> String {
+    return "{\"schema_version\":1,\"files\":" ++ snapshot_files_json(st) ++
+        ",\"symbols\":" ++ snapshot_symbols(st) ++ ",\"diagnostics\":" ++ snapshot_diagnostics(st, false) ++ "}"
+}
+
+fn diagnostic_json(st: CompilerState, path: String) -> String {
+    let mut file: String = path
+    if svec_len(st.snapshot_files) > 0 { file = svec_get(st.snapshot_files, 0) }
+    return "{\"file\":" ++ bmeta_quote(file) ++ ",\"error_count\":" ++ i64_text(error_count(st)) ++
+        ",\"diagnostics\":" ++ snapshot_diagnostics(st, true) ++ "}"
+}

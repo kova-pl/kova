@@ -17,6 +17,12 @@ struct CompilerState {
     module_starts: i64,
     module_packages: i64,
     module_package_attributes: i64,
+    structured_output: StateCell,
+    snapshot_files: i64,
+    snapshot_file_records: i64,
+    snapshot_impls: i64,
+    diagnostic_strings: i64,
+    diagnostic_spans: i64,
 
     annotations: i64,
     schema_applications: i64,
@@ -142,6 +148,12 @@ fn st_new(running_tests: bool) -> CompilerState {
         module_starts: ivec_new(),
         module_packages: svec_new(),
         module_package_attributes: ivec_new(),
+        structured_output: new_state_cell(0),
+        snapshot_files: svec_new(),
+        snapshot_file_records: ivec_new(),
+        snapshot_impls: ivec_new(),
+        diagnostic_strings: svec_new(),
+        diagnostic_spans: ivec_new(),
         annotations: ivec_new(),
         schema_applications: ivec_new(),
         checked_applications: new_state_cell(0),
@@ -435,13 +447,20 @@ fn error_count(st: CompilerState) -> i64 {
 }
 
 fn report_error(st: CompilerState, code: String, file: String, line: i64, col: i64, msg: String) {
-    let b: i64 = buf_new()
-    buf_push_str(b, file ++ ":")
-    buf_push_i64(b, line)
-    buf_push_byte(b, 58)
-    buf_push_i64(b, col)
-    buf_push_str(b, ": error[" ++ code ++ "]: " ++ msg)
-    unsafe { keel_eprintln(buf_as_str(b)) }
+    save_error(st, code, file, line, col, 1, msg)
+}
+
+fn save_error(st: CompilerState, code: String, file: String, line: i64, col: i64, length: i64, msg: String) {
+    if read_state_cell(st.structured_output) == 0 {
+        unsafe { keel_eprintln(file ++ ":" ++ i64_text(line) ++ ":" ++ i64_text(col) ++ ": error[" ++ code ++ "]: " ++ msg) }
+    } else {
+        let _file: i64 = svec_push(st.diagnostic_strings, file)
+        let _code: i64 = svec_push(st.diagnostic_strings, code)
+        let _message: i64 = svec_push(st.diagnostic_strings, msg)
+        let _line: i64 = ivec_push(st.diagnostic_spans, line)
+        let _col: i64 = ivec_push(st.diagnostic_spans, col)
+        let _length: i64 = ivec_push(st.diagnostic_spans, length)
+    }
     write_state_cell(st.err_count, error_count(st) + 1)
 }
 
@@ -455,7 +474,9 @@ fn report_error_at(st: CompilerState, pos: i64, code: String, msg: String) {
     if diagnostic_kind == 3 && !str_eq(code, "E0810") { diagnostic = "E0803" }
     if diagnostic_kind == 4 { diagnostic = "E0844" }
     if diagnostic_kind != 0 && origin >= 0 { location = origin }
-    report_error(st, diagnostic, svec_get(st.tok_files, location), token_line(st, location), ivec_get(st.tok_cols, location), msg)
+    let mut length: i64 = str_len(token_text(st, location))
+    if ivec_get(st.tok_kinds, location) == 3 { length += 2 }
+    save_error(st, diagnostic, svec_get(st.tok_files, location), token_line(st, location), ivec_get(st.tok_cols, location), length, msg)
 }
 
 fn skip_braced_body(st: CompilerState) -> bool {
