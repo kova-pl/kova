@@ -280,6 +280,7 @@ pub struct JsonBuilder {
     field_count: i64,
     state_buffer: i64,
     state_address: i64,
+    legacy_state: i64,
 }
 
 @repr(.c)
@@ -299,7 +300,9 @@ impl JsonBuilder {
         // its address the scratch buffer is used only as state until freed.
         unsafe { keel_buf_push_str(state_buffer, "                        ") }
         let address = JsonInput.open(unsafe { keel_buf_as_str(state_buffer) }).address
-        let builder = JsonBuilder { buf: buffer, field_count: 0, state_buffer: state_buffer, state_address: address }
+        let builder = JsonBuilder {
+            buf: buffer, field_count: 0, state_buffer: state_buffer, state_address: address, legacy_state: 0,
+        }
         let state = builder.state()
         unsafe { *state = JsonBuilderState { depth: -1, objects: 0, nonempty: 0 } }
         return builder
@@ -365,9 +368,12 @@ impl JsonBuilder {
 
     fn write_key(mut self, key: String) -> void {
         if self.state_address == 0 {
-            if self.field_count > 0 {
+            json_builder_require(self.legacy_state != 0, "legacy JSON builder state is missing")
+            let count = unsafe { strncpy(self.legacy_state, "", 0) as *mut i64 }
+            if unsafe { *count } > 0 {
                 unsafe { keel_buf_push_byte(self.buf, 44) }
             }
+            unsafe { *count = *count + 1 }
             unsafe {
                 keel_buf_push_byte(self.buf, 34)
                 keel_buf_push_str(self.buf, key)
@@ -475,8 +481,17 @@ impl JsonBuilder {
 // the buffer until the next write or close().
 pub fn json_builder_new() -> JsonBuilder {
     let h = unsafe { keel_buf_new() }
+    let state_buffer = unsafe { keel_buf_new() }
+    json_builder_require(h != 0 && state_buffer != 0, "out of memory creating JSON builder")
     unsafe { keel_buf_push_str(h, "{") }
-    return JsonBuilder { buf: h, field_count: 0, state_buffer: 0, state_address: 0 }
+    unsafe { keel_buf_push_str(state_buffer, "        ") }
+    let address = JsonInput.open(unsafe { keel_buf_as_str(state_buffer) }).address
+    let builder = JsonBuilder {
+        buf: h, field_count: 0, state_buffer: state_buffer, state_address: 0, legacy_state: address,
+    }
+    let count = unsafe { strncpy(address, "", 0) as *mut i64 }
+    unsafe { *count = 0 }
+    return builder
 }
 
 // Structured diagnostics for the document APIs. Offsets are zero-based bytes
