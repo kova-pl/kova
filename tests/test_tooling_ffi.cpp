@@ -283,6 +283,24 @@ pub trait Contract { type Item }
     check({"check", bindings.string()});
     require(check({"check", source.string(), "--emit-llvm", "-O3"}).find("@double_value") != std::string::npos,
             "Stage-1 KIR must emit LLVM IR");
+    const auto string_index = fixtures.write("string_index.keel", R"(
+extern "c" fn keel_str_byte_len(text: String) -> i64
+fn sum_bytes(text: String) -> i64 {
+    let length = unsafe { keel_str_byte_len(text) }
+    let mut sum = 0
+    for i in 0..length { sum += text[i] as i64 }
+    return sum
+}
+fn main() -> i64 { return sum_bytes("abc") }
+)");
+    const auto index_ir = check({"check", string_index.string(), "--emit-llvm", "-O0"});
+    require(index_ir.find("@keel_str_byte_at") == std::string::npos &&
+                index_ir.find("@keel_str_byte_len") != std::string::npos,
+            "String indexing must lower to native slice access, not keel_str_byte_at");
+    require(index_ir.find("memory(argmem: read)") != std::string::npos &&
+                index_ir.find("nounwind") != std::string::npos &&
+                index_ir.find("willreturn") != std::string::npos,
+            "keel_str_byte_len must be declared read-only, non-throwing and total");
     const auto graph = check({"check", source.string(), "--emit-mgr-graph=json"});
     (void)keel::sema::JsonReader(graph).read();
 
