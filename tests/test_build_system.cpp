@@ -4,6 +4,7 @@
 #include "keel/build/resolver.hpp"
 #include "keel/build/registry.hpp"
 #include "keel/build/step_dag.hpp"
+#include "keel/build/tidy.hpp"
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
 
@@ -725,6 +726,185 @@ void test_action_cache() {
     check(parallel.run(consumer, spec, app_compile, ignored, err), "failed action can be retried");
 }
 
+void test_keelc_tidy() {
+    TempDir tmp;
+    const auto app = tmp.path / "app";
+    const auto helper = tmp.path / "deps" / "helper";
+    const auto used = tmp.path / "deps" / "used";
+    const auto unused = tmp.path / "deps" / "unused";
+
+    write_file(tmp.path / "keel.work", R"({
+        members: ["app", "deps/helper", "deps/used", "deps/unused"],
+    })");
+    write_file(app / "keel.mod", R"(.{name: "app", version: "0.1.0", paths: ["src", "keel.mod"], deps: .{
+        unused: .{package: "unused", path: "../deps/unused"},
+        used: .{package: "used", path: "../deps/used"},
+    }})");
+    write_file(app / "src/main.keel", R"(package app
+import std.math
+import used.{Thing}
+import helper.util
+import cached_pkg
+import app.local
+pub fn main() -> i64 { 0 }
+)");
+    write_file(app / "src/local.keel", "package app.local\n");
+    write_file(app / "tests/checker.keel", "package app.tests\nimport used\n");
+    write_file(helper / "keel.mod", R"({name: "helper", version: "0.3.0", paths: ["src"]})");
+    write_file(helper / "src/lib.keel", "package helper\npub fn help() -> i64 { 1 }\n");
+    write_file(used / "keel.mod", R"({name: "used", version: "0.1.0", paths: ["src"]})");
+    write_file(used / "src/lib.keel", "package used\npub struct Thing {}\n");
+    write_file(unused / "keel.mod", R"({name: "unused", version: "0.1.0", paths: ["src"]})");
+    write_file(unused / "src/lib.keel", "package unused\n");
+
+    std::string err;
+    check(fetch_dependencies(app, {}, err), err);
+    Lockfile initial_lock;
+    check(read_fetch_lock(app / "keel.lock", initial_lock, err) && initial_lock.entries.size() == 2,
+          "tidy fixture starts with both declared path dependencies locked");
+
+    write_file(app / ".keel-cache/build_cfg.keel", "package build_cfg\n");
+    write_file(app / ".keel-cache/graph.key", "graph\n");
+    write_file(app / ".keel-cache/files/1/generated.keel", "package generated\n");
+    write_file(app / ".keel-cache/orphan-old/keel.mod", R"({name: "orphan", version: "0.1.0"})");
+    write_file(app / ".keel-cache/orphan-old/src/lib.keel", "package orphan\n");
+    write_file(app / ".keel-cache/used-deadbeef1234/keel.mod", R"({name: "used", version: "0.1.0"})");
+    write_file(app / ".keel-cache/used-deadbeef1234/src/lib.keel", "package used\n");
+    write_file(app / ".keel-cache/cached_pkg-abcdef123456/keel.mod",
+               R"({name: "cached_pkg", version: "0.2.0", paths: ["src"]})");
+    write_file(app / ".keel-cache/cached_pkg-abcdef123456/src/lib.keel", "package cached_pkg\n");
+
+    const auto before_manifest = read_file(app / "keel.mod");
+    const auto before_lock = read_file(app / "keel.lock");
+    const auto dry = tidy_project(app, {.check_only = true}, err);
+    check(err.empty(), err);
+    check(std::ranges::find(dry.added_deps, "helper") != dry.added_deps.end() &&
+          std::ranges::find(dry.added_deps, "cached_pkg") != dry.added_deps.end(),
+          "--check discovers workspace and cached imports");
+    check(std::ranges::find(dry.removed_deps, "unused") != dry.removed_deps.end(),
+          "--check reports the unused dependency");
+    check(std::ranges::find(dry.pruned_cache, ".keel-cache/orphan-old") != dry.pruned_cache.end(),
+          "--check reports the orphan cache entry");
+    check(dry.unresolved_imports.empty() && dry.manifest_changed && dry.lockfile_changed && dry.changed(),
+          "--check computes the complete dry-run diff");
+    check(read_file(app / "keel.mod") == before_manifest && read_file(app / "keel.lock") == before_lock,
+          "--check never modifies the manifest or lockfile");
+    check(fs::is_directory(app / ".keel-cache/orphan-old"), "--check never prunes cache directories");
+
+    const auto invoke = [](std::initializer_list<std::string> args) {
+        std::vector<std::string> owned{"keelc"};
+        owned.insert(owned.end(), args.begin(), args.end());
+        std::vector<char*> argv;
+        for (auto& value : owned) argv.push_back(value.data());
+        std::ostringstream out;
+        std::ostringstream output_error;
+        auto* prior_out = std::cout.rdbuf(out.rdbuf());
+        auto* prior_error = std::cerr.rdbuf(output_error.rdbuf());
+        const int code = keel::build::run_tidy_cli(static_cast<int>(argv.size()), argv.data());
+        std::cout.rdbuf(prior_out);
+        std::cerr.rdbuf(prior_error);
+        return std::tuple{code, std::move(out).str(), std::move(output_error).str()};
+    };
+
+    {
+        const auto [code, output, cli_error] = invoke({"tidy", app.string(), "--check", "--json"});
+        check(code == 1 && cli_error.empty(), "--check exits 1 before tidy");
+        check(output.find("\"changed\":true") != std::string::npos &&
+              output.find("\"unresolved_imports\":[]") != std::string::npos &&
+              output.find("orphan-old") != std::string::npos,
+              "JSON dry-run report is structured: " + output);
+    }
+
+    const auto report = tidy_project(app, {}, err);
+    check(err.empty(), err);
+    check(report.added_deps.size() == 2 && report.removed_deps.size() == 1 &&
+          report.pruned_cache.size() == 1, "tidy applies the dry-run diff");
+    check(report.manifest_changed && report.lockfile_changed && report.changed(), "tidy reports its changes");
+
+    const auto manifest_text = read_file(app / "keel.mod");
+    Manifest manifest;
+    check(parse_keel_mod(manifest_text, manifest, err), err);
+    check(manifest.deps.contains("used") && manifest.deps.contains("helper") &&
+          manifest.deps.contains("cached_pkg") && !manifest.deps.contains("unused"),
+          "tidy removes unused and adds discovered dependencies");
+    check(manifest.deps.at("helper").path == "../deps/helper" &&
+          manifest.deps.at("cached_pkg").path == ".keel-cache/cached_pkg-abcdef123456",
+          "workspace and cache dependencies use relative paths");
+    check(keel::build::tidy_detail::render_manifest(manifest) == manifest_text,
+          "canonical keel.mod formatting round-trips through parse_keel_mod");
+    check(manifest_text.find("    deps: {") != std::string::npos &&
+          manifest_text.find("        cached_pkg: {") != std::string::npos &&
+          manifest_text.find("        helper: {") != std::string::npos &&
+          manifest_text.find("        used: {") != std::string::npos,
+          "dependencies are sorted with four-space indentation");
+
+    Lockfile lock;
+    check(read_fetch_lock(app / "keel.lock", lock, err), err);
+    check(lock.entries.size() == 3, "lockfile contains exactly the tidied direct dependencies");
+    for (const auto& entry : lock.entries) {
+        check(entry.name != "unused", "unused dependency removed from keel.lock");
+        check(entry.hash.starts_with("blake3-"), "synced lock entries carry fetch-compatible digests");
+    }
+    check(read_file(app / "keel.lock") == serialize_keel_lock(lock), "keel.lock remains canonical");
+
+    check(fs::is_regular_file(app / ".keel-cache/build_cfg.keel") &&
+          fs::is_regular_file(app / ".keel-cache/graph.key") &&
+          fs::is_regular_file(app / ".keel-cache/files/1/generated.keel"),
+          "cache pruning strictly preserves build artifacts");
+    check(fs::is_directory(app / ".keel-cache/used-deadbeef1234") &&
+          fs::is_directory(app / ".keel-cache/cached_pkg-abcdef123456"),
+          "cache pruning preserves active dependencies");
+    check(!fs::exists(app / ".keel-cache/orphan-old"), "cache pruning removes orphan package directories");
+
+    const auto clean = tidy_project(app, {.check_only = true}, err);
+    check(err.empty() && !clean.changed() && clean.added_deps.empty() && clean.removed_deps.empty() &&
+          clean.pruned_cache.empty() && clean.unresolved_imports.empty() &&
+          !clean.manifest_changed && !clean.lockfile_changed,
+          "--check is strictly idempotent after tidy");
+    {
+        const auto [code, output, cli_error] = invoke({"tidy", app.string(), "--check", "--format=json"});
+        check(code == 0 && cli_error.empty(), "--check exits 0 after tidy");
+        check(output.find("\"changed\":false") != std::string::npos, "clean JSON report has no changes");
+    }
+    const auto second = tidy_project(app, {}, err);
+    check(err.empty() && !second.changed() && read_file(app / "keel.mod") == manifest_text,
+          "a second tidy write is a no-op");
+
+    const auto broken = tmp.path / "broken";
+    write_file(broken / "keel.mod", R"({
+    name: "broken",
+    version: "0.1.0",
+    keel: "0.1.0",
+    paths: ["src"],
+    capabilities: [],
+}
+)");
+    write_file(broken / "src/main.keel", "package broken\nimport ghost\n");
+    const auto unresolved = tidy_project(broken, {}, err);
+    check(err.empty() && unresolved.unresolved_imports.size() == 1 &&
+          unresolved.unresolved_imports.front() == "ghost" && !unresolved.changed(),
+          "unresolved imports are reported without inventing dependencies");
+    {
+        const auto [code, output, cli_error] = invoke({"tidy", broken.string(), "--json"});
+        check(code == 1 && cli_error.empty(), "unresolved imports exit 1");
+        check(output.find("\"unresolved_imports\":[\"ghost\"]") != std::string::npos,
+              "unresolved imports appear in the JSON report");
+    }
+
+    {
+        const auto [missing_code, missing_output, missing_error] =
+            invoke({"tidy", (tmp.path / "no-project").string()});
+        check(missing_code == 2 && missing_output.empty() &&
+              missing_error.find("cannot find keel.mod") != std::string::npos,
+              "missing keel.mod exits 2 with a clear error");
+    }
+    {
+        const auto [code, output, cli_error] = invoke({"tidy", "--bogus"});
+        check(code == 2 && output.empty() && cli_error.find("invalid argument") != std::string::npos,
+              "invalid tidy arguments exit 2");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -737,6 +917,7 @@ int main() {
         test_fetch_git_dependencies();
         test_build_graph();
         test_action_cache();
+        test_keelc_tidy();
         std::cout << "Build system tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
