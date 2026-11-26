@@ -582,6 +582,19 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     if (auto subject = size->second.find(id.index); subject != size->second.end())
                         return std::make_unique<IrExpr>(IrExpr{ty, IrSizeOf{subject->second}});
                 }
+                if (const auto instance = sema_.channel_slots.find(current_mono_fn_);
+                    instance != sema_.channel_slots.end()) {
+                    if (const auto slot = instance->second.find(id.index); slot != instance->second.end()) {
+                        using Op = IrChannelSlot::Operation;
+                        using SemOp = sema::ChannelSlotInfo::Operation;
+                        const auto& [operation, element] = slot->second;
+                        auto operand = lower_expr(e.args.front());
+                        if (operation == SemOp::Pack) operand = maybe_coerce_dyn(std::move(operand), element);
+                        const auto op = operation == SemOp::Pack ? Op::Pack :
+                            operation == SemOp::Unpack ? Op::Unpack : Op::Discard;
+                        return std::make_unique<IrExpr>(IrExpr{ty, IrChannelSlot{op, element, std::move(operand)}});
+                    }
+                }
                 if (auto it = sema_.context_get_types.find(id.index); it != sema_.context_get_types.end()) {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrContextGet{0, it->second, lower_expr(e.args.front())}});
                 }
@@ -750,7 +763,6 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(ie)});
             } else if constexpr (std::is_same_v<T, SelectExpr>) {
                 IrSelect select;
-                select.recv_type = sema_.select_recv_type;
                 for (const auto& arm : e.arms) {
                     auto operand = arm.operand.valid() ? lower_expr(arm.operand) : nullptr;
                     auto payload = arm.payload.valid() ? lower_expr(arm.payload) : nullptr;
@@ -762,17 +774,28 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                         case SelectArmKind::Tick: kind = Kind::Tick; break;
                         case SelectArmKind::Canceled: break;
                     }
+                    auto element = sema::kInvalidType;
                     if (kind == Kind::Recv || kind == Kind::Send) {
                         const auto& types = sema_.types;
-                        const auto channel = types.is_heap_ref(operand->type)
+                        element = *sema_.channel_payload(operand->type);
+                        auto channel = types.is_heap_ref(operand->type)
                             ? std::get<sema::HeapRefSem>(types.get(operand->type).kind).inner : operand->type;
+                        const auto& structure = std::get<sema::StructTypeSem>(types.get(channel).kind);
+                        if (structure.generic_name == "ChannelOf") {
+                            const auto raw = std::ranges::find(structure.fields, "raw", &sema::StructFieldSem::name);
+                            channel = raw->type;
+                            operand = std::make_unique<IrExpr>(IrExpr{channel, IrField{
+                                std::move(operand), "raw", static_cast<uint32_t>(raw - structure.fields.begin())}});
+                        }
                         const auto& fields = std::get<sema::StructTypeSem>(types.get(channel).kind).fields;
                         const auto handle = std::ranges::find(fields, "handle", &sema::StructFieldSem::name);
                         operand = std::make_unique<IrExpr>(IrExpr{types.i64_type(), IrField{
                             std::move(operand), "handle", static_cast<uint32_t>(handle - fields.begin())}});
                     }
+                    if (payload) payload = maybe_coerce_dyn(std::move(payload), element);
                     select.arms.push_back({kind, std::move(operand), std::move(payload), arm.binder,
-                        maybe_coerce_dyn(maybe_widen_result(lower_expr(arm.body), ty), ty)});
+                        maybe_coerce_dyn(maybe_widen_result(lower_expr(arm.body), ty), ty), element,
+                        sema_.select_recv_type(arm.operand, current_mono_fn_)});
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(select)});
             } else if constexpr (std::is_same_v<T, MatchExpr>) {

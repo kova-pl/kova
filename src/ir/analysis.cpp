@@ -108,7 +108,7 @@ struct TirVisitor {
                 exprs(e.args);
             } else if constexpr (std::is_same_v<T, IrSpawnClosure>) {
                 expr(e.handle); exprs(e.captures); expr(e.environment);
-            } else if constexpr (std::is_same_v<T, IrHeapBox>) {
+            } else if constexpr (std::is_same_v<T, IrHeapBox> || std::is_same_v<T, IrChannelSlot>) {
                 expr(e.operand);
             } else if constexpr (std::is_same_v<T, IrField> || std::is_same_v<T, IrSliceLen>) {
                 expr(e.base);

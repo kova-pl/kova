@@ -1653,6 +1653,64 @@ private:
         return result;
     }
 
+    bool channel_boxed(llvm::Type* layout) const {
+        return llvm_mod_->getDataLayout().getTypeAllocSize(layout).getFixedValue() > 8;
+    }
+
+    llvm::Value* pack_channel_slot(llvm::Value* value) {
+        auto* layout = value->getType();
+        if (channel_boxed(layout)) {
+            auto* box = heap_allocate(layout);
+            emit_trap_branch(builder_.CreateIsNull(box), "cannot allocate channel payload");
+            builder_.CreateAlignedStore(value, box, llvm::Align(1));
+            return builder_.CreatePtrToInt(box, i64_ty());
+        }
+        if (layout->isPointerTy()) return builder_.CreatePtrToInt(value, i64_ty());
+        if (layout->isIntegerTy()) return builder_.CreateZExtOrTrunc(value, i64_ty());
+        if (layout->isFloatingPointTy()) {
+            auto* bits = llvm::IntegerType::get(ctx_, layout->getPrimitiveSizeInBits().getFixedValue());
+            return builder_.CreateZExtOrTrunc(builder_.CreateBitCast(value, bits), i64_ty());
+        }
+        auto* slot = create_entry_alloca(i64_ty(), "channel.direct");
+        builder_.CreateStore(builder_.getInt64(0), slot);
+        builder_.CreateAlignedStore(value, slot, llvm::Align(1));
+        return builder_.CreateLoad(i64_ty(), slot);
+    }
+
+    llvm::Value* unpack_channel_slot(llvm::Value* slot, llvm::Type* layout) {
+        if (channel_boxed(layout)) {
+            auto* box = builder_.CreateIntToPtr(slot, ptr_ty());
+            auto* value = builder_.CreateAlignedLoad(layout, box, llvm::Align(1));
+            builder_.CreateCall(heap_deallocator(), {box});
+            return value;
+        }
+        if (layout->isPointerTy()) return builder_.CreateIntToPtr(slot, ptr_ty());
+        if (layout->isIntegerTy()) return builder_.CreateTruncOrBitCast(slot, layout);
+        if (layout->isFloatingPointTy()) {
+            auto* bits = llvm::IntegerType::get(ctx_, layout->getPrimitiveSizeInBits().getFixedValue());
+            return builder_.CreateBitCast(builder_.CreateTruncOrBitCast(slot, bits), layout);
+        }
+        auto* storage = create_entry_alloca(i64_ty(), "channel.direct");
+        builder_.CreateStore(slot, storage);
+        return builder_.CreateAlignedLoad(layout, storage, llvm::Align(1));
+    }
+
+    void discard_channel_box(llvm::Value* slot) {
+        builder_.CreateCall(heap_deallocator(), {builder_.CreateIntToPtr(slot, ptr_ty())});
+    }
+
+    llvm::Value* emit_channel_slot(const ir::IrChannelSlot& slot) {
+        using Operation = ir::IrChannelSlot::Operation;
+        auto* value = emit_expr(*slot.operand);
+        if (!value || builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        if (slot.operation == Operation::Pack)
+            return pack_channel_slot(coerce_value(value, slot.operand->type, slot.element));
+        auto* layout = llvm_type(slot.element);
+        if (slot.operation == Operation::Unpack) return unpack_channel_slot(value, layout);
+        if (channel_boxed(layout)) discard_channel_box(value);
+        return nullptr;
+    }
+
     llvm::Value* select_delay_ns(llvm::Value* delay, sema::SemTypeId type) {
         constexpr int64_t ns_per_ms = 1'000'000;
         auto* wide = llvm::Type::getInt128Ty(ctx_);
@@ -1667,14 +1725,14 @@ private:
         return builder_.CreateMul(builder_.CreateTrunc(delay, i64_ty()), builder_.getInt64(ns_per_ms));
     }
 
-    void emit_select_recv(llvm::Value* selection, const std::string& name, sema::SemTypeId type) {
-        const auto error_type = std::get<sema::ResultTypeSem>(tp_.get(type).kind).err;
+    void emit_select_recv(llvm::Value* selection, llvm::Value* status, const std::string& name, sema::SemTypeId type) {
+        const auto& result = std::get<sema::ResultTypeSem>(tp_.get(type).kind);
+        const auto error_type = result.err;
         auto* result_layout = llvm_type(type);
         auto* error_layout = llvm::cast<llvm::StructType>(llvm_type(error_type));
         auto* slot = create_entry_alloca(result_layout, name);
         scopes_.back()[name] = {slot, type};
 
-        auto* status = builder_.CreateCall(fn_map_.at("keel_abi_select_status"), {selection});
         auto* ok = builder_.CreateICmpEQ(status, builder_.getInt64(1));
         builder_.CreateStore(llvm::Constant::getNullValue(result_layout), slot);
         builder_.CreateStore(ok, builder_.CreateStructGEP(result_layout, slot, 0));
@@ -1685,7 +1743,8 @@ private:
 
         builder_.SetInsertPoint(success);
         auto* value = builder_.CreateCall(fn_map_.at("keel_abi_select_value"), {selection});
-        builder_.CreateStore(value, builder_.CreateStructGEP(result_layout, slot, 1));
+        builder_.CreateStore(unpack_channel_slot(value, llvm_type(result.ok)),
+                             builder_.CreateStructGEP(result_layout, slot, 1));
         builder_.CreateBr(done);
 
         builder_.SetInsertPoint(failure);
@@ -1729,17 +1788,31 @@ private:
 
         auto* selection = call("keel_abi_select_create", {builder_.getInt64(select.arms.size())});
         emit_trap_branch(builder_.CreateICmpEQ(selection, builder_.getInt64(0)), "cannot allocate select");
+        std::vector<std::pair<size_t, llvm::Value*>> boxed_sends;
         for (size_t i = 0; i < select.arms.size(); ++i) {
+            const auto& arm = select.arms[i];
             std::vector<llvm::Value*> args{selection, builder_.getInt64(i)};
             args.insert(args.end(), operands[i].begin(), operands[i].end());
-            switch (select.arms[i].kind) {
+            switch (arm.kind) {
                 case Kind::Recv: call("keel_abi_select_set_recv", args); break;
-                case Kind::Send: call("keel_abi_select_set_send", args); break;
+                case Kind::Send: {
+                    auto* payload = coerce_value(args.back(), arm.payload->type, arm.element);
+                    args.back() = pack_channel_slot(payload);
+                    if (channel_boxed(payload->getType())) boxed_sends.emplace_back(i, args.back());
+                    call("keel_abi_select_set_send", args);
+                    break;
+                }
                 case Kind::Tick: call("keel_abi_select_set_tick", args); break;
                 case Kind::Canceled: call("keel_abi_select_set_canceled", args); break;
             }
         }
         auto* winner = call("keel_abi_select_wait", {selection});
+        auto* status = call("keel_abi_select_status", {selection});
+        auto* success = builder_.CreateICmpEQ(status, builder_.getInt64(1));
+        for (const auto& [index, payload] : boxed_sends) {
+            auto* sent = builder_.CreateAnd(success, builder_.CreateICmpEQ(winner, builder_.getInt64(index)));
+            discard_channel_box(builder_.CreateSelect(sent, builder_.getInt64(0), payload));
+        }
         auto* layout = llvm_type(type);
         auto* slot = layout->isVoidTy() ? nullptr : create_entry_alloca(layout, "select.result");
         auto* failure = llvm::BasicBlock::Create(ctx_, "select.failed", cur_llvm_fn_);
@@ -1755,8 +1828,14 @@ private:
             dispatch->addCase(builder_.getInt64(i), entry);
             builder_.SetInsertPoint(entry);
             push_scope();
-            if (!arm.binder.empty() && arm.binder != "_")
-                emit_select_recv(selection, arm.binder, select.recv_type);
+            if (arm.kind == Kind::Recv) {
+                if (!arm.binder.empty() && arm.binder != "_") {
+                    emit_select_recv(selection, status, arm.binder, arm.recv_type);
+                } else if (channel_boxed(llvm_type(arm.element))) {
+                    auto* value = call("keel_abi_select_value", {selection});
+                    discard_channel_box(builder_.CreateSelect(success, value, builder_.getInt64(0)));
+                }
+            }
             call("keel_abi_select_destroy", {selection});
             auto* value = emit_expr(*arm.body);
             if (!builder_.GetInsertBlock()->hasTerminator()) {
@@ -1874,6 +1953,8 @@ private:
                     return emit_spawn(e);
                 } else if constexpr (std::is_same_v<T, ir::IrHeapBox>) {
                     return emit_heap_box(e, expr.type);
+                } else if constexpr (std::is_same_v<T, ir::IrChannelSlot>) {
+                    return emit_channel_slot(e);
                 } else if constexpr (std::is_same_v<T, ir::IrIndirectCall>) {
                     auto* callee = emit_expr(*e.callee);
                     const auto& fn = *tp_.function(e.callee->type);
@@ -3800,6 +3881,20 @@ private:
             if (head == "BOX_LOAD") require_value(type, line);
             check_type(tp_.i64_type(), operand->type, line);
             return expr(type, ir::IrHeapBox{head == "BOX_LOAD" ? Operation::Load : Operation::Free, std::move(operand)});
+        }
+        if (!legacy_ && (head == "CHANNEL_PACK" || head == "CHANNEL_UNPACK" || head == "CHANNEL_DISCARD")) {
+            using Operation = ir::IrChannelSlot::Operation;
+            const auto element = parse_ty(line);
+            require_value(element, line);
+            if (tp_.contains_view(element)) line.fail("channel payload cannot contain an escaping view");
+            auto operand = parse_expr(line, scope);
+            const auto i64 = tp_.i64_type();
+            const auto operation = head == "CHANNEL_PACK" ? Operation::Pack :
+                head == "CHANNEL_UNPACK" ? Operation::Unpack : Operation::Discard;
+            check_type(operation == Operation::Pack ? element : i64, operand->type, line);
+            const auto result = operation == Operation::Pack ? i64 :
+                operation == Operation::Unpack ? element : tp_.void_type();
+            return expr(result, ir::IrChannelSlot{operation, element, std::move(operand)});
         }
         if (!legacy_ && (head == "FMT_SPEC" || head == "fmt_spec" || head == "LOG_TEMPLATE" || head == "log_template")) {
             const bool log = head == "LOG_TEMPLATE" || head == "log_template";

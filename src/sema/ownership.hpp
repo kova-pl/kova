@@ -542,7 +542,7 @@ private:
                     cursor_ = entry;
                     enter_scope();
                     if (!arm.binder.empty() && arm.binder != "_")
-                        bind(arm.binder, sema_.select_recv_type, arm.span, true);
+                        bind(arm.binder, sema_.select_recv_type(arm.operand, fn_), arm.span, true);
                     expr(arm.body, use);
                     if (carries_view_closure(arm.body)) view_closures_.insert(id.index);
                     leave_scope(arm.span);

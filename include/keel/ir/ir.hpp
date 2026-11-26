@@ -58,6 +58,12 @@ struct IrHeapBox {
     Operation operation;
     IrExprPtr operand;
 };
+struct IrChannelSlot {
+    enum class Operation { Pack, Unpack, Discard };
+    Operation operation;
+    sema::SemTypeId element;
+    IrExprPtr operand;
+};
 struct IrField { IrExprPtr base; std::string field; uint32_t field_index = 0; };
 struct IrStructLit {
     std::string struct_name;
@@ -125,10 +131,11 @@ struct IrSelectArm {
     IrExprPtr payload;
     std::string binder;
     IrExprPtr body;
+    sema::SemTypeId element = sema::kInvalidType;
+    sema::SemTypeId recv_type = sema::kInvalidType;
 };
 struct IrSelect {
     std::vector<IrSelectArm> arms;
-    sema::SemTypeId recv_type = sema::kInvalidType;
 };
 struct IrContextGet {
     uint64_t context_type_id = 0;
@@ -163,7 +170,7 @@ struct IrExpr {
     std::variant<
         IrIntLit, IrFloatLit, IrStringLit, IrBoolLit, IrVoidLit, IrSizeOf,
         IrVar, IrEnumLit, IrWidenError, IrUnary, IrBinary, IrIntOp, IrCast, IrCall, IrFnAddr, IrIndirectCall,
-        IrSpawnClosure, IrHeapBox, IrField,
+        IrSpawnClosure, IrHeapBox, IrChannelSlot, IrField,
         IrStructLit, IrSliceLit, IrSliceLen, IrSliceByte, IrSliceSub, IrTemplate, IrNew, IrWrap, IrTry, IrOrelse, IrCatch, IrIfExpr, IrMatch, IrSelect, IrContextGet, IrWithExpr, IrMakeDyn, IrDynCall>
         kind;
 };

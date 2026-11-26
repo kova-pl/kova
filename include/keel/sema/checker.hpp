@@ -70,6 +70,12 @@ struct SpawnClosureInfo {
     std::vector<VarSymbol> captures;
 };
 
+struct ChannelSlotInfo {
+    enum class Operation { Pack, Unpack, Discard };
+    Operation operation;
+    SemTypeId element;
+};
+
 struct SemaResult {
     std::unordered_map<std::string, GeneratorSignature> generators;
     std::unordered_map<std::string, std::unordered_map<uint32_t, SemTypeId>> generator_bindings;
@@ -112,7 +118,30 @@ struct SemaResult {
         const auto found = ordinary->second.find(id.index);
         return found == ordinary->second.end() ? nullptr : &found->second;
     }
-    SemTypeId select_recv_type = kInvalidType;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, SemTypeId>> select_recv_types;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, ChannelSlotInfo>> channel_slots;
+    [[nodiscard]] SemTypeId select_recv_type(ExprId channel, const std::string& function) const {
+        const auto instance = select_recv_types.find(function);
+        if (instance != select_recv_types.end()) {
+            if (auto found = instance->second.find(channel.index); found != instance->second.end())
+                return found->second;
+        }
+        const auto ordinary = select_recv_types.find("");
+        if (ordinary == select_recv_types.end()) return kInvalidType;
+        const auto found = ordinary->second.find(channel.index);
+        return found == ordinary->second.end() ? kInvalidType : found->second;
+    }
+
+    [[nodiscard]] std::optional<SemTypeId> channel_payload(SemTypeId type) const {
+        if (types.is_heap_ref(type)) type = std::get<HeapRefSem>(types.get(type).kind).inner;
+        if (type >= types.size()) return std::nullopt;
+        const auto* structure = std::get_if<StructTypeSem>(&types.get(type).kind);
+        if (!structure || structure->defining_pkg != "std.sync") return std::nullopt;
+        if (structure->name == "Channel") return types.i64_type();
+        if (structure->generic_name == "ChannelOf" && structure->type_arguments.size() == 1)
+            return structure->type_arguments.front();
+        return std::nullopt;
+    }
     std::unordered_map<std::string, std::unordered_map<uint32_t, SemTypeId>> sizeof_types;
     std::unordered_map<std::string, std::vector<TraitMethodSig>> traits;
     std::vector<VtableInfo> vtables;
@@ -245,6 +274,7 @@ private:
     std::vector<CaptureScope> spawn_captures_;
     void record_spawn_capture(const VarSymbol& var, Span use);
     SemTypeId check_spawn_closure(ExprId id, const CallExpr& call, bool scoped);
+    bool validate_channel_element(SemTypeId element, Span span);
     size_t ambient_manager_scope_ = 0;
     std::unordered_set<uint64_t> used_key_ids_;
     std::unordered_set<std::string> private_keys_;

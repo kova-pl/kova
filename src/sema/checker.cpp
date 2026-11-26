@@ -415,6 +415,23 @@ SemTypeId Checker::instantiate_enum(const EnumDecl& decl, const std::vector<SemT
 
 std::optional<SemTypeId> Checker::instantiate_named_type(std::string_view name, const std::vector<TypeId>& args, Span span) {
     if (args.empty()) return {};
+    const auto legacy_channel = res_.symbols.lookup_type("std.sync.Channel");
+    const bool std_channel = legacy_channel && (name == "std.sync.Channel" ||
+        (name == "Channel" && !generic_structs_.contains("Channel") && lookup_type(name) == legacy_channel));
+    if (std_channel) {
+        if (args.size() != 1) {
+            diag_.error("E0202", span, "`Channel` requires one payload type");
+            return res_.types.error_type();
+        }
+        const auto element = resolve_type(args.front());
+        if (!validate_channel_element(element, span)) return res_.types.error_type();
+        if (element == res_.types.i64_type()) return *legacy_channel;
+        if (auto generic = generic_structs_.find("ChannelOf");
+            generic != generic_structs_.end() && struct_owners_.at("ChannelOf") == "std.sync")
+            return instantiate_struct(generic->second, {element}, span);
+        diag_.error("E0201", span, "generic channel implementation is missing from std.sync");
+        return res_.types.error_type();
+    }
     auto structure = generic_structs_.find(std::string(name));
     auto enumeration = generic_enums_.find(canonical_name(name));
     if (enumeration == generic_enums_.end()) enumeration = generic_enums_.find(std::string(name));
@@ -429,6 +446,19 @@ std::optional<SemTypeId> Checker::instantiate_named_type(std::string_view name, 
     if (std::ranges::any_of(types, [&](auto type) { return res_.types.is_error(type); }))
         return res_.types.error_type();
     return instantiate_enum(*enumeration->second, types, span);
+}
+
+bool Checker::validate_channel_element(SemTypeId element, Span span) {
+    if (res_.types.is_error(element)) return false;
+    if (element == res_.types.void_type()) {
+        diag_.error("E0202", span, "`Channel` requires a payload value type");
+        return false;
+    }
+    if (res_.types.contains_view(element)) {
+        diag_.error("E0712", span, "a channel payload cannot contain an escaping `@view`");
+        return false;
+    }
+    return true;
 }
 
 std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTypeId>& targs, Span span) {
@@ -2384,6 +2414,9 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             if (sym) {
                                 check_call_effects(sym->effects, fe->field, node.span);
                                 check_call_args(e, sym->param_types, receiver, fe->field, node.span);
+                                if (fe->field == "send" && res_.channel_payload(method_self) &&
+                                    e.args.size() == 1 && local_ref_scopes_[e.args.front().index])
+                                    diag_.error("E0707", node.span, "a channel cannot transfer a local arena allocation");
                             }
                             return sym ? sym->ret_type : res_.types.void_type();
                         }
@@ -2393,7 +2426,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 std::optional<IdentExpr> specialized;
                 if (const auto* suffix = std::get_if<IndexExpr>(&callee_node.kind)) {
                     const auto* base = generic_bracket_base(*suffix, callee_node.span);
-                    if (base && generic_fns_.contains(base->path.front())) {
+                    if (base && (generic_fns_.contains(base->path.front()) || base->path.front() == "sizeof" ||
+                                 (current_pkg_ == "std.sync" && base->path.front().starts_with("__keel_channel_")))) {
                         specialized = IdentExpr{base->path, suffix->type_args};
                         id_e = &*specialized;
                     }
@@ -2401,6 +2435,25 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 if (id_e) {
                     if (id_e->path.size() == 1) {
                         const auto& name = id_e->path[0];
+                        if (current_pkg_ == "std.sync" &&
+                            (name == "__keel_channel_pack" || name == "__keel_channel_unpack" ||
+                             name == "__keel_channel_discard")) {
+                            if (id_e->type_args.size() != 1 || e.args.size() != 1) {
+                                diag_.error("E0202", node.span, "channel slot conversion expects one type and one operand");
+                                return res_.types.error_type();
+                            }
+                            const auto element = resolve_type(id_e->type_args.front());
+                            if (!validate_channel_element(element, node.span)) return res_.types.error_type();
+                            using Operation = ChannelSlotInfo::Operation;
+                            const auto op = name == "__keel_channel_pack" ? Operation::Pack :
+                                name == "__keel_channel_unpack" ? Operation::Unpack : Operation::Discard;
+                            const auto i64 = res_.types.i64_type();
+                            const auto input = op == Operation::Pack ? element : i64;
+                            check_call_args(e, {input}, 0, name, node.span);
+                            res_.channel_slots[current_mono_fn_][id.index] = {op, element};
+                            return op == Operation::Pack ? i64 :
+                                op == Operation::Unpack ? element : res_.types.void_type();
+                        }
                         if (name == "arena_create" || name == "arena_destroy" || name == "arena_used" || name == "arena_live") {
                             diag_.error("E0703", node.span, "`" + name + "` is retired; use `std.mem.ArenaMgr." +
                                         name.substr(6) + "`");
@@ -2766,31 +2819,31 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             diag_.error("E0853", arm.span, "select tick duration must be an integer");
                         continue;
                     }
-                    auto channel = check_expr(arm.operand);
-                    if (res_.types.is_heap_ref(channel))
-                        channel = std::get<HeapRefSem>(res_.types.get(channel).kind).inner;
-                    const auto* type = channel < res_.types.size()
-                        ? std::get_if<StructTypeSem>(&res_.types.get(channel).kind) : nullptr;
-                    if (!type || type->name != "Channel" || type->defining_pkg != "std.sync" ||
-                        !std::ranges::any_of(type->fields, [i64](const auto& field) {
-                            return field.name == "handle" && field.type == i64;
-                        })) {
+                    const auto channel = check_expr(arm.operand);
+                    const auto element = res_.channel_payload(channel);
+                    if (!element)
                         diag_.error("E0851", arm.span, "select recv and send require a std.sync.Channel");
+                    const auto payload_type = element.value_or(i64);
+                    if (arm.kind == SelectArmKind::Send) {
+                        const auto payload = check_expr(arm.payload, payload_type);
+                        if (!value_compatible(payload_type, payload, arm.span)) {
+                            diag_.error("E0852", arm.span,
+                                "select send payload must have type " + res_.types.to_string(payload_type));
+                        }
+                        if (local_ref_scopes_[arm.payload.index])
+                            diag_.error("E0707", arm.span, "a channel cannot transfer a local arena allocation");
                     }
-                    if (arm.kind == SelectArmKind::Send &&
-                        !res_.types.compatible(i64, check_expr(arm.payload, i64))) {
-                        diag_.error("E0852", arm.span, "select send payload must have type i64");
-                    }
-                    if (!arm.binder.empty() && arm.binder != "_" && res_.select_recv_type == kInvalidType) {
-                        const auto error = res_.symbols.lookup_type("std.sync.SyncErr");
-                        if (error) res_.select_recv_type = res_.types.make_result(i64, *error);
+                    if (arm.kind == SelectArmKind::Recv && !arm.binder.empty() && arm.binder != "_") {
+                        if (const auto error = res_.symbols.lookup_type("std.sync.SyncErr"))
+                            res_.select_recv_types[current_mono_fn_][arm.operand.index] =
+                                res_.types.make_result(payload_type, *error);
                     }
                 }
                 auto result = kInvalidType;
                 for (const auto& arm : e.arms) {
                     res_.symbols.push_scope();
                     if (!arm.binder.empty() && arm.binder != "_") {
-                        define_local({arm.binder, res_.select_recv_type, false, arm.span});
+                        define_local({arm.binder, res_.select_recv_type(arm.operand, current_mono_fn_), false, arm.span});
                     }
                     const auto value = check_expr(arm.body, result == kInvalidType ? expected : result);
                     if (result == kInvalidType) {

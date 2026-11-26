@@ -1931,6 +1931,149 @@ ENDFN
 )", "42\n43\n");
 }
 
+void test_generic_channels() {
+    TestSources sources("generic_channels");
+    const auto direct = sources.put("direct.keel", R"(
+import std.sync
+
+struct Small { first: i32, second: u16 }
+struct Data { value: i64 }
+
+fn main() {
+    let legacy: Channel = Channel[i64].create(2)
+    defer legacy.destroy()
+    legacy.send(-42) catch |_| { assert_eq(0, 1) }
+    assert_eq(legacy.try_recv() orelse 0, -42)
+
+    let words: std.sync.Channel[String] = Channel[String].create(2)
+    defer words.destroy()
+    words.send("hello") catch |_| { assert_eq(0, 1) }
+    assert_eq(if (words.recv() catch |_| { "" }) == "hello" { 1 } else { 0 }, 1)
+    assert_eq(if (words.try_recv() orelse "") == "" { 1 } else { 0 }, 1)
+
+    let bits = Channel[bool].create(1)
+    defer bits.destroy()
+    bits.send(true) catch |_| { assert_eq(0, 1) }
+    assert_eq(if bits.try_recv() orelse false { 1 } else { 0 }, 1)
+
+    let numbers = Channel[f64].create(1)
+    defer numbers.destroy()
+    numbers.send(-1.5) catch |_| { assert_eq(0, 1) }
+    assert_eq(if (numbers.try_recv() orelse 0.0) == -1.5 { 1 } else { 0 }, 1)
+
+    let small = Channel[Small].create(1)
+    defer small.destroy()
+    small.send(Small { first: -7, second: 49 }) catch |_| { assert_eq(0, 1) }
+    let item = small.try_recv() orelse Small { first: 0, second: 0 }
+    assert_eq((item.first as i64) + (item.second as i64), 42)
+
+    let references = Channel[ref Data].create(1)
+    defer references.destroy()
+    let data = new Data { value: 42 }
+    references.send(data) catch |_| { assert_eq(0, 1) }
+    let received = references.try_recv() orelse data
+    assert_eq(received.value, 42)
+}
+)");
+    int status = -1;
+    (void)compile_and_run_keel(direct, "channel_direct", status);
+    check(status == 0, "direct channels round-trip scalar, pointer and small aggregate payloads");
+    keel::DiagEngine diagnostics;
+    keel::driver::LoadedProgram program;
+    keel::driver::ModuleLoader loader(diagnostics);
+    check(loader.load(direct, program), "direct channel program loads");
+    const auto checked = keel::sema::Checker(program.ast, diagnostics).check(program.merged_file);
+    if (!diagnostics.has_errors()) {
+        const auto ir = keel::ir::Lowerer(program.ast, checked).lower(program.merged_file);
+        keel::codegen::LlvmBackend backend;
+        std::string llvm, error;
+        const auto emitted = backend.emit_llvm_ir(ir, llvm, error);
+        check(emitted && llvm.find("call ptr @malloc(") == std::string::npos,
+              "direct channel payloads must not allocate a box");
+    }
+
+    const auto boxed = sources.put("boxed.keel", R"(
+import std.sync
+import std.task
+
+struct Large { first: i64, second: i64, name: String }
+
+fn value(item: Large) -> i64 { return item.first + item.second }
+
+fn receive[T](channel: Channel[T]) -> Result[T, SyncErr] {
+    return channel.recv()
+}
+
+fn main() {
+    let fallback = Large { first: 0, second: 0, name: "" }
+    let queue = Channel[Large].create(2)
+    let spare = Channel[Large].create(1)
+    let text = Channel[String].create(1)
+    let manager = TaskMgr.isolated(1, 1)
+    defer queue.destroy()
+    defer spare.destroy()
+    defer text.destroy()
+    defer manager.destroy()
+
+    let record = Large { first: 20, second: 22, name: "boxed" }
+    manager.spawn(move || {
+        queue.send(record) catch |_| { assert_eq(0, 1) }
+    }) catch |_| { assert_eq(0, 1) }
+    let first = receive[Large](queue) catch |_| { fallback }
+    assert_eq(value(first), 42)
+    assert_eq(if first.name == "boxed" { 1 } else { 0 }, 1)
+    assert_eq(if manager.join(0) { 1 } else { 0 }, 1)
+
+    text.send("select") catch |_| { assert_eq(0, 1) }
+    assert_eq(select {
+        recv(queue) => |received| { value(received catch |_| { fallback }) },
+        recv(text) => |received| { if (received catch |_| { "" }) == "select" { 7 } else { -1 } },
+        send(spare, record) => -2,
+    }, 7)
+    assert_eq(match spare.try_recv() { .None => 1, _ => 0 }, 1)
+    assert_eq(select { send(queue, record) => 9 }, 9)
+    assert_eq(value(queue.try_recv() orelse fallback), 42)
+    queue.send(record) catch |_| { assert_eq(0, 1) }
+    select { recv(queue) => |_| {} }
+
+    queue.send(record) catch |_| { assert_eq(0, 1) }
+    queue.close()
+    assert_eq(match queue.send(record) { .Err(SyncErr.Closed) => 1, _ => 0 }, 1)
+    assert_eq(value(queue.recv() catch |_| { fallback }), 42)
+    assert_eq(select { recv(queue) => |out| {
+        match out { .Err(SyncErr.Closed) => 1, _ => 0 }
+    } }, 1)
+    spare.send(record) catch |_| { assert_eq(0, 1) }
+}
+)");
+    status = -1;
+    (void)compile_and_run_keel(boxed, "channel_boxed", status);
+    check(status == 0, "boxed channels transfer across tasks and clean up failed and unselected sends");
+}
+
+void test_kir_channel_slots() {
+    run_kir_v2("channel_slots", R"(KIR 2
+STRUCT Small first:i32 second:i32
+STRUCT Large first:i64 second:i64
+FN main i64
+LET small Small (struct Small first=(scalar i32 -7) second=(scalar i32 49))
+LET direct i64 (CHANNEL_PACK Small (var small))
+LET decoded Small (CHANNEL_UNPACK Small (var direct))
+EXPR (call assert_eq (cast i64 (field (var decoded) first 0)) (int -7))
+EXPR (call assert_eq (cast i64 (field (var decoded) second 1)) (int 49))
+LET large Large (struct Large first=(int 20) second=(int 22))
+LET boxed i64 (CHANNEL_PACK Large (var large))
+LET unboxed Large (CHANNEL_UNPACK Large (var boxed))
+EXPR (call assert_eq (bin + (field (var unboxed) first 0) (field (var unboxed) second 1)) (int 42))
+EXPR (CHANNEL_DISCARD Large (CHANNEL_PACK Large (var large)))
+EXPR (CHANNEL_DISCARD Small (var direct))
+LET text i64 (CHANNEL_PACK String (str "direct pointer"))
+EXPR (call println (CHANNEL_UNPACK String (var text)))
+RET (int 0)
+ENDFN
+)", "direct pointer\n", true);
+}
+
 void test_stack_generators() {
     expect_compile_error("E0860", "fn f() { yield 1 }");
     expect_compile_error("E0861", "gen fn f() -> i64 { yield 1 }");
@@ -3451,6 +3594,8 @@ int main() {
     test_native_select();
     test_capturing_spawn();
     test_kir_spawn_closure();
+    test_generic_channels();
+    test_kir_channel_slots();
     test_stack_generators();
     test_restricted_const_generics();
     test_dynamic_trait_contract();
