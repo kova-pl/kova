@@ -834,6 +834,13 @@ verify_mgr() {
     verify_stage1 check "$fixtures/wg2_mgr_neg_err_not_manager.keel" 1 E0202
 }
 
+verify_wfix_d() {
+    verify_stage1_v02_case run wfixd_pos_short_circuit_rhs.keel
+    verify_stage1_v02_case check wfixd_neg_with_err_return.keel E0202
+    verify_stage1_v02_case run wfixd_pos_with_err_nested_capture.keel
+    verify_stage1_v02_case check wfixd_neg_annotation_option_err.keel E0803
+}
+
 report_summary() {
     printf '%d/%d cases passed\n' "$((total - failures))" "$total"
     ((failures == 0))
@@ -906,6 +913,7 @@ if [[ $gate == all ]]; then
         verify_we57
         verify_wf
         verify_mgr
+        verify_wfix_d
     fi
     verify check "$root_dir/tests/fail/bad_syntax.keel" 1 E0120
     verify check "$root_dir/tests/fail/move_and_pure.keel" 1 E0209

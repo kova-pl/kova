@@ -456,7 +456,10 @@ fn parse_typed_operand(st: CompilerState, list: i64, expected: i64) {
 }
 
 fn group_is_tuple_literal(st: CompilerState) -> bool {
-    let mut depth: i64 = 0
+    // `parse_parenthesized` has already consumed the opening `(`. Start at
+    // depth one so a comma directly inside this group is the tuple separator,
+    // while commas in nested groups are ignored.
+    let mut depth: i64 = 1
     let mut offset: i64 = 0
     while peek_kind_at(st, offset) != 0 {
         let kind: i64 = peek_kind_at(st, offset)
@@ -3013,7 +3016,11 @@ fn parse_binary_tail(st: CompilerState, min_prec: i64, initial: String) -> Strin
             if left_ty >= 0 && !str_eq(lhs, "(wrap none opt:i64)") {
                 write_state_cell(st.expected_expr_ty, left_ty)
             }
+            let short_circuit: bool = kind == 15 || kind == 16
+            let previous_inline: i64 = read_state_cell(st.inline_mode)
+            if short_circuit { write_state_cell(st.inline_mode, 1) }
             let rhs: String = parse_binary(st, prec + 1)
+            if short_circuit { write_state_cell(st.inline_mode, previous_inline) }
             write_state_cell(st.expected_expr_ty, expected)
             let prelude: String = end_capture(st, previous)
             lhs = combine_binary(st, pos, kind, lhs, left_ty, rhs, prelude)
@@ -3033,7 +3040,7 @@ fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: 
             return defer_numeric(st, fallback, kind, pos, left_ty, right_ty)
         }
     }
-    let right: String = resolve_numeric(st, rhs, left_ty)
+    let mut right: String = resolve_numeric(st, rhs, left_ty)
     let right_type: i64 = get_last_ty(st)
     set_last_ty(st, left_ty)
     let mut left: String = resolve_numeric(st, lhs, right_type)
@@ -3044,8 +3051,15 @@ fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: 
         left_type = right_type
     }
     if !str_eq(prelude, "") {
-        left = temporary_value(st, left_type, left)
-        emit_statements(st, prelude)
+        if kind == 15 || kind == 16 {
+            // `&&` and `||` short-circuit the right operand. Keep any
+            // temporaries needed to evaluate it inside a block on the RHS
+            // edge instead of hoisting them ahead of the logical operator.
+            right = "(with_expr bool none (block " ++ prelude ++ " (tail " ++ right ++ ")))"
+        } else {
+            left = temporary_value(st, left_type, left)
+            emit_statements(st, prelude)
+        }
     }
     let result: i64 = binary_result_type(st, pos, kind, left_type, right_type)
     set_last_ty(st, result)
@@ -4010,6 +4024,14 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         let pos: i64 = cur_pos(st)
         let keyword: String = peek_text(st)
         advance(st)
+        if read_state_cell(st.loop_depth) == 0 &&
+            has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_BOUNDARY_FLAG) {
+            report_error_at(st, pos, "E0202",
+                "`" ++ keyword ++ "` cannot exit a `with (err: ...)` body")
+            flow_select(st, -1)
+            set_block_exit(st, true)
+            return ""
+        }
         if read_state_cell(st.loop_depth) == 0 {
             report_error_at(st, pos, "E0206", "`" ++ keyword ++ "` requires an enclosing loop")
         }
@@ -4027,6 +4049,19 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
     if at_kw(st, "return") {
         let pos: i64 = cur_pos(st)
         advance(st)
+        if has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_BOUNDARY_FLAG) {
+            report_error_at(st, pos, "E0202",
+                "`return` cannot exit a `with (err: ...)` body")
+            let value_pos: i64 = cur_pos(st)
+            let kind: i64 = peek_kind(st)
+            if kind != 125 && kind != 59 && kind != 0 && token_line(st, value_pos) == token_line(st, pos) {
+                let declared: i64 = read_state_cell(st.return_ty)
+                let expected: i64 = if declared >= 0 { declared } else { -1 }
+                let _value: String = parse_expected(st, expected)
+            }
+            set_block_exit(st, true)
+            return ""
+        }
         let ret_ty: i64 = read_state_cell(st.return_ty)
         let inferring: bool = ret_ty == -3
         let must_tail: i64 = annotation_named(st, pos, "must_tail")
@@ -4579,10 +4614,19 @@ fn wrap_with_clause(clause: String, inner: String, result: String) -> String {
     return "(with_expr " ++ result ++ " " ++ prefix ++ clause ++ " " ++ kir_block("", inner) ++ ")"
 }
 
+// Sentinel bit carried in `current_fn_flags` while parsing the body of a
+// `with (err: ...)` scope. The body is lowered into a separate helper, so
+// control flow may not escape it. Closures replace the flag set entirely,
+// which lets a `return` inside a nested closure still target that closure.
+const WITH_ERR_BOUNDARY_FLAG: i64 = 1073741824
+
 fn wrap_custom_mem_scope(st: CompilerState, manager: String, inner: String, result: String) -> String {
     let state: String = new_temporary(st)
     let handle: String = new_temporary(st)
     let clause: String = "(mem (field (struct ArenaMgr handle=(var " ++ handle ++ ")) handle 0))"
+    let created: String = " (if (bin == (var " ++ handle ++ ") (int 0)) (block" ++
+        " (expr (call free (var " ++ state ++ ")))" ++
+        " (expr (call keel_trap (str \"custom MemManager creation failed\")))))"
     let scoped_body: String = if str_starts_with(inner, "(block ") {
         inner
     } else if str_eq(result, "void") {
@@ -4597,7 +4641,7 @@ fn wrap_custom_mem_scope(st: CompilerState, manager: String, inner: String, resu
             " (let " ++ handle ++ " i64 (call keel_custom_mem_mgr_create (var " ++ state ++ ")" ++
             " (FN_ADDR (fnptr:((i64),(i64),(i64)):(i64)) custom_mem_alloc)" ++
             " (FN_ADDR (fnptr:((i64)):(void)) custom_mem_destroy)" ++
-            " (FN_ADDR (fnptr:((i64)):(i64)) custom_mem_used)))" ++
+            " (FN_ADDR (fnptr:((i64)):(i64)) custom_mem_used)))" ++ created ++
             " (defer (block (expr (call keel_custom_mem_mgr_destroy (var " ++ handle ++ ")))))" ++
             " (expr " ++ scoped ++ "))"
     } else {
@@ -4606,7 +4650,7 @@ fn wrap_custom_mem_scope(st: CompilerState, manager: String, inner: String, resu
             " (let " ++ handle ++ " i64 (call keel_custom_mem_mgr_create (var " ++ state ++ ")" ++
             " (FN_ADDR (fnptr:((i64),(i64),(i64)):(i64)) custom_mem_alloc)" ++
             " (FN_ADDR (fnptr:((i64)):(void)) custom_mem_destroy)" ++
-            " (FN_ADDR (fnptr:((i64)):(i64)) custom_mem_used)))" ++
+            " (FN_ADDR (fnptr:((i64)):(i64)) custom_mem_used)))" ++ created ++
             " (defer (block (expr (call keel_custom_mem_mgr_destroy (var " ++ handle ++ ")))))" ++
             " (tail " ++ scoped ++ "))"
     }
@@ -4688,6 +4732,7 @@ fn parse_with(st: CompilerState) -> String {
         set_last_ty(st, -1)
         return "(void)"
     }
+    let with_pos: i64 = cur_pos(st)
     let ambient: i64 = read_state_cell(st.ambient_manager_depth)
     let kinds: i64 = ivec_new()
     let values: i64 = svec_new()
@@ -4695,6 +4740,7 @@ fn parse_with(st: CompilerState) -> String {
     let seen: i64 = ivec_new()
     let prelude: i64 = svec_new()
     let mut has_err: bool = false
+    let mut has_custom_mem: bool = false
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
         let pos: i64 = cur_pos(st)
         let mut slot: i64 = 0
@@ -4765,34 +4811,35 @@ fn parse_with(st: CompilerState) -> String {
                         ty_to_kir(st, ty) ++ " " ++ raw ++ ")")
                     raw = "(var " ++ temporary ++ ")"
                 }
-                let mut identity: i64 = 0
                 if custom_mem {
-                    identity = 9
+                    if contains_number(seen, 9) {
+                        report_error_at(st, pos, "E0732", "duplicate context binding `mem`")
+                    }
+                    let _seen: i64 = ivec_push(seen, 9)
+                    has_custom_mem = true
+                    write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
                     let _kind: i64 = ivec_push(kinds, 3)
                     let _value: i64 = svec_push(values, manager_dyn_value(st, ty, raw, "MemManager"))
                     let _id: i64 = ivec_push(ids, 0)
                 }
                 if task_mgr {
-                    if identity != 0 && contains_number(seen, identity) {
-                        report_error_at(st, pos, "E0732", "duplicate context binding `" ++ name ++ "`")
+                    if contains_number(seen, 10) {
+                        report_error_at(st, pos, "E0732", "duplicate context binding `task`")
                     }
-                    identity = 10
+                    let _seen: i64 = ivec_push(seen, 10)
                     let _kind: i64 = ivec_push(kinds, 4)
                     let _value: i64 = svec_push(values, raw)
                     let _id: i64 = ivec_push(ids, 0)
                 }
                 if err_mgr {
-                    if identity != 0 && contains_number(seen, identity) {
-                        report_error_at(st, pos, "E0732", "duplicate context binding `" ++ name ++ "`")
+                    if contains_number(seen, 11) {
+                        report_error_at(st, pos, "E0732", "duplicate context binding `err`")
                     }
-                    identity = 11
+                    let _seen: i64 = ivec_push(seen, 11)
                     has_err = true
                     let _kind: i64 = ivec_push(kinds, 5)
                     let _value: i64 = svec_push(values, manager_dyn_value(st, ty, raw, "ErrorManager"))
                     let _id: i64 = ivec_push(ids, 0)
-                }
-                if identity != 0 {
-                    let _seen: i64 = ivec_push(seen, identity)
                 }
                 slot = -1
             } else {
@@ -4810,6 +4857,7 @@ fn parse_with(st: CompilerState) -> String {
                 let _kind: i64 = ivec_push(kinds, 3)
                 let _value: i64 = svec_push(values, manager_dyn_value(st, ty, raw, "MemManager"))
                 let _id: i64 = ivec_push(ids, 0)
+                has_custom_mem = true
                 write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
             } else {
                 report_error_at(st, pos, "E0202", "`with (mem: ...)` requires an ArenaMgr or MemManager")
@@ -4821,6 +4869,9 @@ fn parse_with(st: CompilerState) -> String {
             let _kind: i64 = ivec_push(kinds, 4)
             let _value: i64 = svec_push(values, raw)
             let _id: i64 = ivec_push(ids, 0)
+            // Stage-1 has no KIR form for an ambient TaskManager yet. Evaluate
+            // the binding exactly once so a constructor operand is not dropped.
+            let _eval: i64 = svec_push(prelude, " (expr " ++ raw ++ ")")
         } else if slot == 11 {
             if !is_error_manager(st, ty) {
                 report_error_at(st, pos, "E0202", "`with (err: ...)` requires an ErrorManager")
@@ -4860,18 +4911,44 @@ fn parse_with(st: CompilerState) -> String {
         set_last_ty(st, -1)
         return "(void)"
     }
+    if has_custom_mem {
+        check_no_alloc(st, with_pos, "lower `with (mem: ...)` through a custom MemManager bridge")
+    }
+    if has_err {
+        check_no_alloc(st, with_pos, "lower `with (err: ...)` trap isolation")
+        if has_decl_flag(read_state_cell(st.current_fn_flags), 128) {
+            report_error_at(st, with_pos, "E0220",
+                "`@no_suspend` function cannot use `with (err: ...)` because trap dispatch may call `ErrorManager.on_trap`")
+        }
+    }
     let parts: i64 = operand_list()
     let old_captures: i64 = read_state_cell(st.closure_captures)
     let old_base: i64 = read_state_cell(st.closure_base)
+    let old_loop: i64 = read_state_cell(st.loop_depth)
+    let old_flags: i64 = read_state_cell(st.current_fn_flags)
     let captures: i64 = ivec_new()
     if has_err {
         write_state_cell(st.closure_captures, captures)
         write_state_cell(st.closure_base, var_count(st))
+        write_state_cell(st.loop_depth, 0)
+        write_state_cell(st.current_fn_flags, add_decl_flag(old_flags, WITH_ERR_BOUNDARY_FLAG))
     }
     parse_branch(st, parts)
     write_state_cell(st.closure_captures, old_captures)
     write_state_cell(st.closure_base, old_base)
+    write_state_cell(st.loop_depth, old_loop)
+    write_state_cell(st.current_fn_flags, old_flags)
     write_state_cell(st.ambient_manager_depth, ambient)
+    if has_err {
+        // A nested `with (err: ...)` may capture variables that the outer
+        // helper must also receive. Replay the inner captures into the
+        // enclosing capture set now that its boundary is restored.
+        let mut capture_index: i64 = 0
+        while capture_index < ivec_len(captures) {
+            record_closure_capture(st, ivec_get(captures, capture_index))
+            capture_index += 1
+        }
+    }
     let body: String = svec_get(ivec_get(parts, 1), 0)
     let tail: String = svec_get(ivec_get(parts, 0), 0)
     let result: String = ty_to_kir(st, get_last_ty(st))

@@ -495,10 +495,18 @@ fn frontend_cache_eligible(command: String, opts: CliOptions) -> bool {
         str_eq(opts.graph, "") && str_eq(opts.header_path, "")
 }
 
-fn frontend_cache_options_key(command: String, opts: CliOptions) -> String {
+fn frontend_cache_options_key(command: String, opts: CliOptions, project: i64, input: String) -> String {
+    let root: String = unsafe { keel_host_project_root(project) }
+    let entry: String = canonical_file(input)
+    let mut relative_entry: String = entry
+    if !str_eq(root, "") && !str_eq(entry, "") {
+        relative_entry = path_relative(root, entry)
+    }
     return command ++ "\n" ++ opts.target ++ "\n" ++ buf_as_str(opts.definitions) ++
         "\n" ++ i64_text(flag(opts.system_libs)) ++ "\n" ++ i64_text(opts.opt_level) ++
-        "\n" ++ unsafe { keel_env_get("KEEL_KIR_LOCS") }
+        "\n" ++ unsafe { keel_env_get("KEEL_KIR_LOCS") } ++
+        "\n" ++ unsafe { keel_env_get("KEEL_PREVIEWS") } ++
+        "\n" ++ relative_entry
 }
 
 fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions, timings: i64,
@@ -521,6 +529,13 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
             if opts.syntax_only { kir = "syntax checked" }
             else { kir = compile_program_to_kir(st, starts, timings) }
         }
+    }
+    if error_count(st) != 0 && cache_open != 0 && unsafe { keel_host_frontend_mode() } == 2 {
+        // Patch-mode metadata can omit imports that the full program needs.
+        // Discard the patch attempt (including its diagnostics), disable patch
+        // mode, and retry from the original entry before reporting anything.
+        unsafe { keel_host_frontend_disable_patch() }
+        return compile_input(in_path, project, testing, opts, timings, cache_open)
     }
     if opts.emit_sema_json {
         println(semantic_snapshot(st))
@@ -584,7 +599,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
     let mut cache_open: i64 = 0
     if frontend_cache_eligible(command, opts) {
         cache_open = unsafe {
-            keel_host_frontend_begin(project, frontend_cache_options_key(command, opts))
+            keel_host_frontend_begin(project, frontend_cache_options_key(command, opts, project, input))
         }
     }
     let mut kir: String = ""
