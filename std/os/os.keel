@@ -2,6 +2,8 @@
 
 package std.os
 
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
 import std.encoding
 import std.fmt
 import std.text
@@ -93,6 +95,22 @@ impl Command {
             cursor = node.previous
         }
         return None
+    }
+
+    pub fn run_capture(self, max_bytes: i64, timeout_ns: i64) -> Result[ProcessOutput, OsErr] {
+        let handle = unsafe { keel_process_capture_create(self.count) }
+        if handle == 0 { return Err(OsErr.System) }
+        defer { unsafe { keel_process_capture_destroy(handle) } }
+        try process_set_arg(handle, 0, self.program)
+        let mut index = self.count - 1
+        let mut cursor = self.last
+        while index > 0 {
+            let arg = cursor orelse { return Err(OsErr.InvalidArgument) }
+            try process_set_arg(handle, index, arg.value)
+            cursor = arg.previous
+            index -= 1
+        }
+        return process_capture(handle, max_bytes, timeout_ns)
     }
 
     // Display form with POSIX single quoting. Use argv_at to read the actual
@@ -227,4 +245,84 @@ impl SignalWatcher {
     pub fn close(self) -> void {
         unsafe { keel_signal_close(self.handle) }
     }
+}
+
+extern "c" fn keel_process_capture_create(argc: i64) -> i64
+extern "c" fn keel_process_capture_arg(handle: i64, index: i64, arg: String, length: i64) -> i32
+extern "c" fn keel_process_capture_run(handle: i64, max_bytes: i64, timeout_ns: i64) -> i32
+extern "c" fn keel_process_capture_length(handle: i64, stream: i32) -> i64
+extern "c" fn keel_process_capture_copy(handle: i64, stream: i32, buffer: i64) -> i64
+extern "c" fn keel_process_capture_exit_code(handle: i64) -> i64
+extern "c" fn keel_process_capture_signal(handle: i64) -> i32
+extern "c" fn keel_process_capture_timed_out(handle: i64) -> i32
+extern "c" fn keel_process_capture_destroy(handle: i64) -> void
+
+pub struct ProcessOutput {
+    pub exit_code: i64,
+    pub signaled: bool,
+    pub signal_num: i64,
+    pub timed_out: bool,
+    pub stdout: ByteBuffer,
+    pub stderr: ByteBuffer,
+}
+
+impl ProcessOutput {
+    // Releases both captured byte buffers. Copies alias the same buffers.
+    pub fn destroy(self) -> void {
+        let stdout = self.stdout
+        let stderr = self.stderr
+        stdout.destroy()
+        stderr.destroy()
+    }
+}
+
+fn process_set_arg(handle: i64, index: i64, value: String) -> Result[void, OsErr] {
+    let status = unsafe { keel_process_capture_arg(handle, index, value, value.len) }
+    if status == -2 { return Err(OsErr.NulByte) }
+    if status != 0 { return Err(os_runtime_error(status as i64)) }
+    return Ok(void)
+}
+
+fn process_take_bytes(handle: i64, stream: i32) -> Result[ByteBuffer, OsErr] {
+    let size = unsafe { keel_process_capture_length(handle, stream) }
+    let bytes = Bytes.with_capacity(size) catch |_| { return Err(OsErr.System) }
+    if unsafe { keel_process_capture_copy(handle, stream, bytes.runtime_handle()) } < 0 {
+        bytes.destroy()
+        return Err(OsErr.System)
+    }
+    return Ok(bytes)
+}
+
+fn process_capture(handle: i64, max_bytes: i64, timeout_ns: i64) -> Result[ProcessOutput, OsErr] {
+    let status = unsafe { keel_process_capture_run(handle, max_bytes, timeout_ns) }
+    if status != 0 { return Err(os_runtime_error(status as i64)) }
+    let stdout = try process_take_bytes(handle, 0)
+    let stderr = process_take_bytes(handle, 1) catch |err| {
+        stdout.destroy()
+        return Err(err)
+    }
+    let sig = unsafe { keel_process_capture_signal(handle) } as i64
+    return Ok(ProcessOutput {
+        exit_code: unsafe { keel_process_capture_exit_code(handle) },
+        signaled: sig != 0, signal_num: sig,
+        timed_out: unsafe { keel_process_capture_timed_out(handle) } != 0,
+        stdout: stdout, stderr: stderr,
+    })
+}
+
+// The byte limit applies to stdout and stderr together. Excess output is
+// drained and discarded. A zero timeout waits until exit or cancellation.
+pub fn run_process(program: String, args: Vec[String], max_output_bytes: i64, timeout_ns: i64) -> Result[ProcessOutput, OsErr] {
+    if program == "" { return Err(OsErr.EmptyProgram) }
+    let handle = unsafe { keel_process_capture_create(args.len() + 1) }
+    if handle == 0 { return Err(OsErr.System) }
+    defer { unsafe { keel_process_capture_destroy(handle) } }
+    try process_set_arg(handle, 0, program)
+    let mut index = 0
+    while index < args.len() {
+        let arg = args.get(index) orelse { return Err(OsErr.InvalidArgument) }
+        try process_set_arg(handle, index + 1, arg)
+        index += 1
+    }
+    return process_capture(handle, max_output_bytes, timeout_ns)
 }
