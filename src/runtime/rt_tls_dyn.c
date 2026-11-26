@@ -1,0 +1,584 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+
+#include "keel/runtime/rt_tls_dyn.h"
+#include "keel/runtime/rt_collections.h"
+#include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_io.h"
+
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#include <wincrypt.h>
+#include <ws2tcpip.h>
+typedef HMODULE tls_module_t;
+typedef FARPROC tls_symbol_t;
+typedef SOCKET tls_socket_t;
+#else
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+typedef void* tls_module_t;
+typedef void* tls_symbol_t;
+typedef int tls_socket_t;
+#endif
+
+/* Explicit OpenSSL 3 ABI. Keep the opaque declarations and macro values here
+ * so builds require neither OpenSSL headers nor link libraries. */
+typedef struct ssl_st SSL;
+typedef struct ssl_ctx_st SSL_CTX;
+typedef struct ssl_method_st SSL_METHOD;
+typedef struct x509_st X509;
+typedef struct x509_store_st X509_STORE;
+typedef struct x509_store_ctx_st X509_STORE_CTX;
+typedef struct X509_VERIFY_PARAM_st X509_VERIFY_PARAM;
+typedef struct bio_st BIO;
+typedef struct bio_method_st BIO_METHOD;
+
+enum {
+    TLS1_2_VERSION = 0x0303,
+    SSL_VERIFY_PEER = 1,
+    SSL_ERROR_WANT_READ = 2,
+    SSL_ERROR_WANT_WRITE = 3,
+    SSL_ERROR_ZERO_RETURN = 6,
+    SSL_FILETYPE_PEM = 1,
+    SSL_CTRL_MODE = 33,
+    SSL_CTRL_SET_TLSEXT_HOSTNAME = 55,
+    SSL_CTRL_SET_MIN_PROTO_VERSION = 123,
+    SSL_MODE_ENABLE_PARTIAL_WRITE = 1,
+    X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS = 4,
+    BIO_TYPE_SOURCE_SINK = 0x0400,
+    BIO_CTRL_FLUSH = 11,
+    BIO_FLAGS_READ = 1,
+    BIO_FLAGS_WRITE = 2,
+    BIO_FLAGS_SHOULD_RETRY = 8,
+    BIO_RETRY_MASK = 15,
+};
+
+#define TLS_SSL_SYMBOLS(X) \
+    X(int, OPENSSL_init_ssl, (uint64_t, const void*)) \
+    X(const SSL_METHOD*, TLS_client_method, (void)) \
+    X(const SSL_METHOD*, TLS_server_method, (void)) \
+    X(SSL_CTX*, SSL_CTX_new, (const SSL_METHOD*)) \
+    X(void, SSL_CTX_free, (SSL_CTX*)) \
+    X(long, SSL_CTX_ctrl, (SSL_CTX*, int, long, void*)) \
+    X(void, SSL_CTX_set_verify, (SSL_CTX*, int, int (*)(int, X509_STORE_CTX*))) \
+    X(int, SSL_CTX_set_default_verify_paths, (SSL_CTX*)) \
+    X(int, SSL_CTX_load_verify_locations, (SSL_CTX*, const char*, const char*)) \
+    X(int, SSL_CTX_use_certificate_chain_file, (SSL_CTX*, const char*)) \
+    X(int, SSL_CTX_use_PrivateKey_file, (SSL_CTX*, const char*, int)) \
+    X(int, SSL_CTX_check_private_key, (const SSL_CTX*)) \
+    X(void, SSL_CTX_set_default_passwd_cb, (SSL_CTX*, int (*)(char*, int, int, void*))) \
+    X(X509_STORE*, SSL_CTX_get_cert_store, (const SSL_CTX*)) \
+    X(SSL*, SSL_new, (SSL_CTX*)) \
+    X(void, SSL_free, (SSL*)) \
+    X(void, SSL_set_bio, (SSL*, BIO*, BIO*)) \
+    X(long, SSL_ctrl, (SSL*, int, long, void*)) \
+    X(X509_VERIFY_PARAM*, SSL_get0_param, (SSL*)) \
+    X(long, SSL_get_verify_result, (const SSL*)) \
+    X(int, SSL_connect, (SSL*)) \
+    X(int, SSL_accept, (SSL*)) \
+    X(int, SSL_read_ex, (SSL*, void*, size_t, size_t*)) \
+    X(int, SSL_write_ex, (SSL*, const void*, size_t, size_t*)) \
+    X(int, SSL_shutdown, (SSL*)) \
+    X(int, SSL_get_error, (const SSL*, int))
+
+#define TLS_CRYPTO_SYMBOLS(X) \
+    X(unsigned int, OPENSSL_version_major, (void)) \
+    X(void, ERR_clear_error, (void)) \
+    X(int, X509_VERIFY_PARAM_set1_host, (X509_VERIFY_PARAM*, const char*, size_t)) \
+    X(int, X509_VERIFY_PARAM_set1_ip_asc, (X509_VERIFY_PARAM*, const char*)) \
+    X(void, X509_VERIFY_PARAM_set_hostflags, (X509_VERIFY_PARAM*, unsigned int)) \
+    X(X509*, d2i_X509, (X509**, const unsigned char**, long)) \
+    X(void, X509_free, (X509*)) \
+    X(int, X509_STORE_add_cert, (X509_STORE*, X509*)) \
+    X(int, BIO_get_new_index, (void)) \
+    X(BIO_METHOD*, BIO_meth_new, (int, const char*)) \
+    X(void, BIO_meth_free, (BIO_METHOD*)) \
+    X(int, BIO_meth_set_read, (BIO_METHOD*, int (*)(BIO*, char*, int))) \
+    X(int, BIO_meth_set_write, (BIO_METHOD*, int (*)(BIO*, const char*, int))) \
+    X(int, BIO_meth_set_ctrl, (BIO_METHOD*, long (*)(BIO*, int, long, void*))) \
+    X(BIO*, BIO_new, (const BIO_METHOD*)) \
+    X(void, BIO_set_init, (BIO*, int)) \
+    X(void, BIO_set_data, (BIO*, void*)) \
+    X(void*, BIO_get_data, (BIO*)) \
+    X(void, BIO_clear_flags, (BIO*, int)) \
+    X(void, BIO_set_flags, (BIO*, int))
+
+static struct {
+#define DECLARE(result, name, args) result (*name) args;
+    TLS_SSL_SYMBOLS(DECLARE)
+    TLS_CRYPTO_SYMBOLS(DECLARE)
+#undef DECLARE
+    BIO_METHOD* socket_method;
+} tls;
+
+typedef struct {
+    int64_t fd;
+    SSL* ssl;
+    bool failed;
+} tls_stream_t;
+
+static tls_module_t tls_open(const char* path) {
+#if defined(_WIN32)
+    return LoadLibraryExA(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+#else
+    return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+static tls_symbol_t tls_symbol(tls_module_t module, const char* name) {
+#if defined(_WIN32)
+    return GetProcAddress(module, name);
+#else
+    return dlsym(module, name);
+#endif
+}
+
+static void tls_unload(tls_module_t module) {
+#if defined(_WIN32)
+    FreeLibrary(module);
+#else
+    dlclose(module);
+#endif
+}
+
+static int tls_socket_error(void) {
+#if defined(_WIN32)
+    return WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+
+static bool tls_interrupted(int error) {
+#if defined(_WIN32)
+    return error == WSAEINTR;
+#else
+    return error == EINTR;
+#endif
+}
+
+static bool tls_would_block(int error) {
+#if defined(_WIN32)
+    return error == WSAEWOULDBLOCK;
+#else
+    return error == EAGAIN || error == EWOULDBLOCK;
+#endif
+}
+
+static bool tls_prepare_socket(tls_socket_t socket) {
+#if defined(_WIN32)
+    u_long enabled = 1;
+    return ioctlsocket(socket, FIONBIO, &enabled) == 0;
+#else
+    int flags = fcntl(socket, F_GETFL);
+    if (flags < 0 || fcntl(socket, F_SETFL, flags | O_NONBLOCK) != 0) return false;
+#if defined(SO_NOSIGPIPE)
+    const int enabled = 1;
+    if (setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) != 0) return false;
+#endif
+    return true;
+#endif
+}
+
+/* A custom BIO keeps Winsock SOCKET width and suppresses SIGPIPE on POSIX. */
+static int tls_bio_read(BIO* bio, char* data, int length) {
+    const tls_stream_t* stream = tls.BIO_get_data(bio);
+    tls.BIO_clear_flags(bio, BIO_RETRY_MASK);
+    for (;;) {
+        int count = (int)recv((tls_socket_t)stream->fd, data, length, 0);
+        if (count >= 0) return count;
+        int error = tls_socket_error();
+        if (tls_interrupted(error)) continue;
+        if (tls_would_block(error)) tls.BIO_set_flags(bio, BIO_FLAGS_READ | BIO_FLAGS_SHOULD_RETRY);
+        return -1;
+    }
+}
+
+static int tls_bio_write(BIO* bio, const char* data, int length) {
+    const tls_stream_t* stream = tls.BIO_get_data(bio);
+    tls.BIO_clear_flags(bio, BIO_RETRY_MASK);
+#ifdef MSG_NOSIGNAL
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+#endif
+    for (;;) {
+        int count = (int)send((tls_socket_t)stream->fd, data, length, flags);
+        if (count >= 0) return count;
+        int error = tls_socket_error();
+        if (tls_interrupted(error)) continue;
+        if (tls_would_block(error)) tls.BIO_set_flags(bio, BIO_FLAGS_WRITE | BIO_FLAGS_SHOULD_RETRY);
+        return -1;
+    }
+}
+
+static long tls_bio_ctrl(BIO* bio, int command, long arg, void* ptr) {
+    (void)bio; (void)arg; (void)ptr;
+    return command == BIO_CTRL_FLUSH;
+}
+
+static bool tls_load_pair(const char* directory, const char* crypto_name, const char* ssl_name) {
+    char path[1024];
+    int length = snprintf(path, sizeof(path), "%s/%s", directory, crypto_name);
+    if (length < 0 || (size_t)length >= sizeof(path)) return false;
+    tls_module_t crypto = tls_open(path);
+    if (!crypto) return false;
+    length = snprintf(path, sizeof(path), "%s/%s", directory, ssl_name);
+    tls_module_t ssl = length > 0 && (size_t)length < sizeof(path) ? tls_open(path) : NULL;
+    if (!ssl) goto fail;
+
+#define LOAD_FROM(module, name) do { \
+    tls_symbol_t symbol = tls_symbol(module, #name); \
+    if (!symbol) goto fail; \
+    _Static_assert(sizeof(tls.name) == sizeof(symbol), "dynamic symbol ABI"); \
+    memcpy(&tls.name, &symbol, sizeof(symbol)); \
+} while (0);
+#define LOAD_SSL(result, name, args) LOAD_FROM(ssl, name)
+#define LOAD_CRYPTO(result, name, args) LOAD_FROM(crypto, name)
+    TLS_SSL_SYMBOLS(LOAD_SSL)
+    TLS_CRYPTO_SYMBOLS(LOAD_CRYPTO)
+#undef LOAD_CRYPTO
+#undef LOAD_SSL
+#undef LOAD_FROM
+
+    if (tls.OPENSSL_version_major() != 3 || tls.OPENSSL_init_ssl(0, NULL) != 1) goto fail;
+    int bio_index = tls.BIO_get_new_index();
+    if (bio_index < 0) goto fail;
+    tls.socket_method = tls.BIO_meth_new(bio_index | BIO_TYPE_SOURCE_SINK, "Keel TCP socket");
+    if (tls.socket_method &&
+        tls.BIO_meth_set_read(tls.socket_method, tls_bio_read) &&
+        tls.BIO_meth_set_write(tls.socket_method, tls_bio_write) &&
+        tls.BIO_meth_set_ctrl(tls.socket_method, tls_bio_ctrl)) return true;
+    if (tls.socket_method) tls.BIO_meth_free(tls.socket_method);
+fail:
+    memset(&tls, 0, sizeof(tls));
+    if (ssl) tls_unload(ssl);
+    tls_unload(crypto);
+    return false;
+}
+
+static void tls_initialize(void) {
+#if defined(_WIN32)
+#if defined(_M_ARM64) || defined(__aarch64__)
+#define TLS_WINDOWS_ARCH "-arm64"
+#elif defined(_WIN64)
+#define TLS_WINDOWS_ARCH "-x64"
+#else
+#define TLS_WINDOWS_ARCH ""
+#endif
+    char app[MAX_PATH];
+    char system[MAX_PATH];
+    const char* dirs[] = { NULL, NULL, "C:/Program Files/OpenSSL-Win64/bin",
+                           "C:/Program Files/OpenSSL-Win32/bin" };
+    DWORD length = GetModuleFileNameA(NULL, app, sizeof(app));
+    if (length && length < sizeof(app)) {
+        char* end = strrchr(app, '\\');
+        if (end) {
+            *end = '\0';
+            dirs[0] = app;
+        }
+    }
+    UINT system_length = GetSystemDirectoryA(system, sizeof(system));
+    if (system_length && system_length < sizeof(system)) dirs[1] = system;
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        if (dirs[i] &&
+            (tls_load_pair(dirs[i], "libcrypto-3" TLS_WINDOWS_ARCH ".dll", "libssl-3" TLS_WINDOWS_ARCH ".dll") ||
+             tls_load_pair(dirs[i], "libcrypto-3.dll", "libssl-3.dll"))) return;
+    }
+#undef TLS_WINDOWS_ARCH
+#else
+#if defined(__APPLE__)
+    const char* dirs[] = { "/opt/homebrew/opt/openssl@3/lib", "/usr/local/opt/openssl@3/lib",
+                           "/opt/local/libexec/openssl3/lib", "/usr/lib", "/usr/local/lib" };
+    const char* crypto = "libcrypto.3.dylib";
+    const char* ssl = "libssl.3.dylib";
+#else
+    const char* dirs[] = {
+#if defined(__x86_64__)
+        "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu",
+#elif defined(__aarch64__)
+        "/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu",
+#endif
+        "/usr/lib64", "/lib64", "/usr/lib", "/lib", "/usr/local/lib", "/usr/local/lib64",
+    };
+    const char* crypto = "libcrypto.so.3";
+    const char* ssl = "libssl.so.3";
+#endif
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        if (tls_load_pair(dirs[i], crypto, ssl)) return;
+    }
+#if defined(__APPLE__)
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        if (tls_load_pair(dirs[i], "libcrypto.dylib", "libssl.dylib")) return;
+    }
+#endif
+#endif
+}
+
+#if defined(_WIN32)
+static INIT_ONCE tls_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK tls_init_once(PINIT_ONCE once, PVOID arg, PVOID* ctx) {
+    (void)once; (void)arg; (void)ctx;
+    tls_initialize();
+    return TRUE;
+}
+#else
+static pthread_once_t tls_once = PTHREAD_ONCE_INIT;
+#endif
+
+int32_t keel_tls_backend_status(void) {
+    const char* disabled = getenv("KEEL_TLS_DISABLE");
+    if (disabled && strcmp(disabled, "1") == 0) return KEEL_TLS_BACKEND_UNAVAILABLE;
+#if defined(_WIN32)
+    if (!InitOnceExecuteOnce(&tls_once, tls_init_once, NULL, NULL)) return KEEL_TLS_BACKEND_UNAVAILABLE;
+#else
+    if (pthread_once(&tls_once, tls_initialize) != 0) return KEEL_TLS_BACKEND_UNAVAILABLE;
+#endif
+    return tls.socket_method ? KEEL_TLS_OK : KEEL_TLS_BACKEND_UNAVAILABLE;
+}
+
+#if defined(_WIN32)
+/* OpenSSL's file defaults do not consult the Windows ROOT store. */
+static bool tls_windows_roots(SSL_CTX* ctx) {
+    HMODULE crypto_api = LoadLibraryExA("crypt32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!crypto_api) return false;
+    HCERTSTORE (WINAPI *open_store)(HCRYPTPROV_LEGACY, LPCSTR);
+    PCCERT_CONTEXT (WINAPI *next_cert)(HCERTSTORE, PCCERT_CONTEXT);
+    BOOL (WINAPI *close_store)(HCERTSTORE, DWORD);
+    FARPROC open_fn = GetProcAddress(crypto_api, "CertOpenSystemStoreA");
+    FARPROC next_fn = GetProcAddress(crypto_api, "CertEnumCertificatesInStore");
+    FARPROC close_fn = GetProcAddress(crypto_api, "CertCloseStore");
+    bool loaded = false;
+    if (open_fn && next_fn && close_fn) {
+        memcpy(&open_store, &open_fn, sizeof(open_store));
+        memcpy(&next_cert, &next_fn, sizeof(next_cert));
+        memcpy(&close_store, &close_fn, sizeof(close_store));
+        HCERTSTORE store = open_store(0, "ROOT");
+        if (store) {
+            PCCERT_CONTEXT cert = NULL;
+            X509_STORE* roots = tls.SSL_CTX_get_cert_store(ctx);
+            while ((cert = next_cert(store, cert)) != NULL) {
+                if (cert->cbCertEncoded > LONG_MAX) continue;
+                const unsigned char* der = cert->pbCertEncoded;
+                X509* root = tls.d2i_X509(NULL, &der, (long)cert->cbCertEncoded);
+                if (!root) continue;
+                if (tls.X509_STORE_add_cert(roots, root) == 1) loaded = true;
+                tls.X509_free(root);
+            }
+            close_store(store, 0);
+        }
+    }
+    FreeLibrary(crypto_api);
+    return loaded;
+}
+#endif
+
+static bool tls_trust(SSL_CTX* ctx, const char* ca_file) {
+    bool loaded = tls.SSL_CTX_set_default_verify_paths(ctx) == 1;
+#if defined(__APPLE__)
+    if (tls.SSL_CTX_load_verify_locations(ctx, "/etc/ssl/cert.pem", NULL) == 1) loaded = true;
+#elif defined(_WIN32)
+    if (tls_windows_roots(ctx)) loaded = true;
+#endif
+    if (ca_file && ca_file[0]) {
+        loaded = tls.SSL_CTX_load_verify_locations(ctx, ca_file, NULL) == 1;
+    }
+    return loaded;
+}
+
+static bool tls_peer(SSL* ssl, const char* hostname) {
+    unsigned char address[16];
+    X509_VERIFY_PARAM* param = tls.SSL_get0_param(ssl);
+    if (inet_pton(AF_INET, hostname, address) == 1 || inet_pton(AF_INET6, hostname, address) == 1) {
+        return tls.X509_VERIFY_PARAM_set1_ip_asc(param, hostname) == 1;
+    }
+    tls.X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    return tls.X509_VERIFY_PARAM_set1_host(param, hostname, 0) == 1 &&
+        tls.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, (void*)hostname) == 1;
+}
+
+static int tls_no_password(char* buffer, int size, int writing, void* userdata) {
+    (void)buffer; (void)size; (void)writing; (void)userdata;
+    return 0; /* Server keys are unencrypted PEM; never prompt on a carrier. */
+}
+
+static keel_tls_status_t tls_ready(uint64_t deadline) {
+    keel_cancel_state_t* cancel = keel_cancel_current();
+    if (keel_cancel_is_canceled(cancel)) return KEEL_TLS_CANCELED;
+    if (cancel && cancel->deadline_ns > 0 &&
+        (!deadline || (uint64_t)cancel->deadline_ns < deadline)) {
+        deadline = (uint64_t)cancel->deadline_ns;
+    }
+    return deadline && keel_monotonic_now_ns() >= deadline ? KEEL_TLS_TIMED_OUT : KEEL_TLS_OK;
+}
+
+static keel_tls_status_t tls_wait(const tls_stream_t* stream, int ssl_error, uint64_t deadline) {
+    unsigned events;
+    if (ssl_error == SSL_ERROR_WANT_READ) events = KEEL_REACTOR_READ;
+    else if (ssl_error == SSL_ERROR_WANT_WRITE) events = KEEL_REACTOR_WRITE;
+    else return KEEL_TLS_IO_FAILED;
+    keel_io_err_t status = keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)stream->fd, events,
+                                                keel_cancel_current(), deadline);
+    if (status == KEEL_IO_OK) return KEEL_TLS_OK;
+    if (status == KEEL_IO_CANCELED) return KEEL_TLS_CANCELED;
+    if (status == KEEL_IO_WOULD_BLOCK) return KEEL_TLS_TIMED_OUT;
+    return KEEL_TLS_IO_FAILED;
+}
+
+static int64_t tls_handshake(int64_t fd, const char* name_or_cert, const char* ca_or_key,
+                              uint64_t deadline, bool server) {
+    keel_tls_status_t status = keel_tls_backend_status();
+    if (status != KEEL_TLS_OK) return status;
+    if (fd < 0 || !name_or_cert || !name_or_cert[0] || (server && (!ca_or_key || !ca_or_key[0]))) {
+        return KEEL_TLS_BAD_CONFIG;
+    }
+    status = tls_ready(deadline);
+    if (status != KEEL_TLS_OK) return status;
+    if (!keel_default_reactor() || !tls_prepare_socket((tls_socket_t)fd)) return KEEL_TLS_IO_FAILED;
+
+    tls_stream_t* stream = calloc(1, sizeof(*stream));
+    if (!stream) return KEEL_TLS_IO_FAILED;
+    stream->fd = fd;
+    tls.ERR_clear_error();
+    SSL_CTX* ctx = tls.SSL_CTX_new(server ? tls.TLS_server_method() : tls.TLS_client_method());
+    status = KEEL_TLS_BAD_CONFIG;
+    if (!ctx || tls.SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, NULL) != 1) goto fail;
+    tls.SSL_CTX_ctrl(ctx, SSL_CTRL_MODE, SSL_MODE_ENABLE_PARTIAL_WRITE, NULL);
+    if (server) {
+        tls.SSL_CTX_set_default_passwd_cb(ctx, tls_no_password);
+        if (tls.SSL_CTX_use_certificate_chain_file(ctx, name_or_cert) != 1 ||
+            tls.SSL_CTX_use_PrivateKey_file(ctx, ca_or_key, SSL_FILETYPE_PEM) != 1 ||
+            tls.SSL_CTX_check_private_key(ctx) != 1) goto fail;
+    } else {
+        if (!tls_trust(ctx, ca_or_key)) goto fail;
+        tls.SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    }
+    stream->ssl = tls.SSL_new(ctx);
+    if (!stream->ssl || (!server && !tls_peer(stream->ssl, name_or_cert))) goto fail;
+    BIO* bio = tls.BIO_new(tls.socket_method);
+    if (!bio) goto fail;
+    tls.BIO_set_data(bio, stream);
+    tls.BIO_set_init(bio, 1);
+    tls.SSL_set_bio(stream->ssl, bio, bio);
+
+    for (;;) {
+        status = tls_ready(deadline);
+        if (status != KEEL_TLS_OK) break;
+        tls.ERR_clear_error();
+        int result = server ? tls.SSL_accept(stream->ssl) : tls.SSL_connect(stream->ssl);
+        if (result == 1) {
+            tls.SSL_CTX_free(ctx);
+            return (int64_t)(intptr_t)stream;
+        }
+        int error = tls.SSL_get_error(stream->ssl, result);
+        if (!server && tls.SSL_get_verify_result(stream->ssl) != 0) {
+            status = KEEL_TLS_VERIFICATION_FAILED;
+            break;
+        }
+        if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) {
+            status = KEEL_TLS_HANDSHAKE_FAILED;
+            break;
+        }
+        status = tls_wait(stream, error, deadline);
+        if (status != KEEL_TLS_OK) break;
+    }
+fail:
+    if (stream->ssl) tls.SSL_free(stream->ssl);
+    if (ctx) tls.SSL_CTX_free(ctx);
+    free(stream);
+    tls.ERR_clear_error();
+    return status;
+}
+
+int64_t keel_tls_connect_fd(int64_t fd, const char* hostname, const char* ca_file, uint64_t deadline_ns) {
+    return tls_handshake(fd, hostname, ca_file, deadline_ns, false);
+}
+
+int64_t keel_tls_accept_fd(int64_t fd, const char* cert_file, const char* key_file, uint64_t deadline_ns) {
+    return tls_handshake(fd, cert_file, key_file, deadline_ns, true);
+}
+
+static int64_t tls_transfer(int64_t handle, char* output, const char* input, int64_t length, uint64_t deadline) {
+    if (handle <= 0 || length < 0 || (uint64_t)length > SIZE_MAX || (!input && !output && length)) {
+        return KEEL_TLS_IO_FAILED;
+    }
+    tls_stream_t* stream = (tls_stream_t*)(intptr_t)handle;
+    if (stream->failed) return KEEL_TLS_IO_FAILED;
+    if (!length) return 0;
+    /* Keep one operation's arguments unchanged across WANT_READ/WANT_WRITE.
+     * A successful write may consume just one TLS record. */
+    keel_tls_status_t status;
+    for (;;) {
+        status = tls_ready(deadline);
+        if (status != KEEL_TLS_OK) break;
+        tls.ERR_clear_error();
+        size_t count = 0;
+        int result = input ? tls.SSL_write_ex(stream->ssl, input, (size_t)length, &count)
+                           : tls.SSL_read_ex(stream->ssl, output, (size_t)length, &count);
+        if (result == 1) return (int64_t)count;
+        int error = tls.SSL_get_error(stream->ssl, result);
+        if (!input && error == SSL_ERROR_ZERO_RETURN) return 0;
+        status = tls_wait(stream, error, deadline);
+        if (status != KEEL_TLS_OK) break;
+    }
+    stream->failed = true;
+    return status;
+}
+
+int64_t keel_tls_write(int64_t handle, const char* data, int64_t length, uint64_t deadline) {
+    return tls_transfer(handle, NULL, data, length, deadline);
+}
+
+int64_t keel_tls_read(int64_t handle, char* data, int64_t length, uint64_t deadline) {
+    return tls_transfer(handle, data, NULL, length, deadline);
+}
+
+int64_t keel_tls_send_str(int64_t handle, const char* text, uint64_t deadline) {
+    if (!text || strlen(text) > INT64_MAX) return KEEL_TLS_IO_FAILED;
+    return keel_tls_write(handle, text, (int64_t)strlen(text), deadline);
+}
+
+int64_t keel_tls_send_buffer(int64_t handle, int64_t buffer, uint64_t deadline) {
+    if (!buffer) return KEEL_TLS_IO_FAILED;
+    return keel_tls_write(handle, keel_bytes_data(buffer), keel_bytes_len(buffer), deadline);
+}
+
+int64_t keel_tls_recv_buffer(int64_t handle, int64_t buffer, uint64_t deadline) {
+    if (!buffer) return KEEL_TLS_IO_FAILED;
+    int64_t count = keel_tls_read(handle, keel_bytes_data(buffer), keel_bytes_capacity(buffer), deadline);
+    if (count >= 0) keel_bytes_commit(buffer, count);
+    return count;
+}
+
+int32_t keel_tls_close(int64_t handle, uint64_t deadline) {
+    if (handle <= 0) return KEEL_TLS_IO_FAILED;
+    tls_stream_t* stream = (tls_stream_t*)(intptr_t)handle;
+    keel_tls_status_t status = KEEL_TLS_OK;
+    while (!stream->failed) {
+        status = tls_ready(deadline);
+        if (status != KEEL_TLS_OK) break;
+        tls.ERR_clear_error();
+        int result = tls.SSL_shutdown(stream->ssl);
+        /* Zero means our close_notify was sent. The peer need not send one
+         * back before we release the owned socket. */
+        if (result >= 0) break;
+        status = tls_wait(stream, tls.SSL_get_error(stream->ssl, result), deadline);
+        if (status != KEEL_TLS_OK) break;
+    }
+    tls.SSL_free(stream->ssl);
+    keel_tcp_close(stream->fd);
+    free(stream);
+    tls.ERR_clear_error();
+    return status;
+}
