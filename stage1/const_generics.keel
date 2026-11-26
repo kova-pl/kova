@@ -312,19 +312,9 @@ fn fixed_array_type(st: CompilerState, pos: i64, count: i64, element: i64) -> i6
     let types: i64 = ivec_new()
     let _element: i64 = ivec_push(types, element)
     let _count: i64 = ivec_push(types, count)
-    let mut fields: String = ""
-    if count > 1 {
-        let left: i64 = fixed_array_type(st, pos, count / 2, element)
-        let right: i64 = fixed_array_type(st, pos, count - count / 2, element)
-        let _left: i64 = ivec_push(types, left)
-        let _right: i64 = ivec_push(types, right)
-        fields = " left:" ++ ty_to_kir(st, left) ++ " right:" ++ ty_to_kir(st, right)
-    } else if count == 1 {
-        fields = " value:" ++ ty_to_kir(st, element)
-    }
     ty = intern_type(st, pos, 20, types)
     let name: String = fixed_array_name(st, ty)
-    let _decl: i64 = svec_push(st.closure_structs, "STRUCT " ++ name ++ fields)
+    let _decl: i64 = svec_push(st.closure_structs, "STRUCT " ++ name)
     let _shape: i64 = svec_push(st.closure_structs,
         "ATTR struct " ++ name ++ " c_array " ++ i64_text(count) ++ " (" ++ ty_to_kir(st, element) ++ ")")
     return ty
@@ -332,27 +322,23 @@ fn fixed_array_type(st: CompilerState, pos: i64, count: i64, element: i64) -> i6
 
 fn fixed_array_literal(st: CompilerState, ty: i64, values: i64, start: i64) -> String {
     let count: i64 = type_component(st, ty, 1)
-    let base: String = "(struct " ++ fixed_array_name(st, ty)
-    if count == 1 { return base ++ " value=" ++ svec_get(values, start) ++ ")" }
-    if count == 0 { return base ++ ")" }
-    return base ++ " left=" ++ fixed_array_literal(st, type_component(st, ty, 2), values, start) ++
-        " right=" ++ fixed_array_literal(st, type_component(st, ty, 3), values, start + count / 2) ++ ")"
+    let out: i64 = buf_new()
+    buf_push_str(out, "(ARRAY_LIT " ++ fixed_array_name(st, ty))
+    let mut i: i64 = 0
+    while i < count {
+        buf_push_str(out, " " ++ svec_get(values, start + i))
+        i += 1
+    }
+    buf_push_str(out, ")")
+    return buf_as_str(out)
 }
 
-fn fixed_array_place(st: CompilerState, ty: i64, base: String, index: i64) -> String {
-    let count: i64 = type_component(st, ty, 1)
-    if count == 1 { return "(field " ++ base ++ " value 0)" }
-    if index < count / 2 {
-        return fixed_array_place(st, type_component(st, ty, 2), "(field " ++ base ++ " left 0)", index)
-    }
-    return fixed_array_place(st, type_component(st, ty, 3), "(field " ++ base ++ " right 1)", index - count / 2)
+fn fixed_array_repeat(st: CompilerState, ty: i64, value: String) -> String {
+    return "(ARRAY_REPEAT " ++ fixed_array_name(st, ty) ++ " " ++ value ++ ")"
 }
 
 fn fixed_array_get(st: CompilerState, ty: i64, value: String, index: String) -> String {
-    if !contains_number(st.array_accessors, ty) {
-        let _require: i64 = ivec_push(st.array_accessors, ty)
-    }
-    return "(call " ++ fixed_array_name(st, ty) ++ ".get " ++ value ++ " " ++ index ++ ")"
+    return "(ARRAY_GET " ++ value ++ " " ++ index ++ ")"
 }
 
 fn fixed_array_index(st: CompilerState, pos: i64, ty: i64, base: String, index: String) -> String {
@@ -363,7 +349,7 @@ fn fixed_array_index(st: CompilerState, pos: i64, ty: i64, base: String, index: 
         if !str_starts_with(digits, "-") {
             let offset: i64 = const_decimal_bits(digits)
             if offset < type_component(st, ty, 1) {
-                return fixed_array_place(st, ty, base, offset)
+                return fixed_array_get(st, ty, base, index)
             }
         }
         report_error_at(st, pos, "E0202", "fixed array index is out of bounds")
@@ -372,7 +358,17 @@ fn fixed_array_index(st: CompilerState, pos: i64, ty: i64, base: String, index: 
     return fixed_array_get(st, ty, base, index)
 }
 
+fn fixed_array_index_in_bounds(st: CompilerState, ty: i64, index: String) -> bool {
+    if !str_starts_with(index, "(scalar i64 ") && !str_starts_with(index, "(int ") { return true }
+    let mut first: i64 = 12
+    if str_starts_with(index, "(int ") { first = 5 }
+    let digits: String = str_slice(index, first, str_len(index) - 1)
+    if str_starts_with(digits, "-") { return false }
+    return const_decimal_bits(digits) < type_component(st, ty, 1)
+}
+
 fn emit_fixed_array_accessors(st: CompilerState) {
+    return
     let mut i: i64 = 0
     while i < ivec_len(st.array_accessors) {
         let ty: i64 = ivec_get(st.array_accessors, i)
@@ -400,31 +396,44 @@ fn emit_fixed_array_accessors(st: CompilerState) {
 }
 
 fn fixed_array_set(st: CompilerState, ty: i64, array: String, index: String, item: String) -> String {
-    if !contains_number(st.array_writers, ty) {
-        let _require: i64 = ivec_push(st.array_writers, ty)
-    }
-    return "(call " ++ fixed_array_name(st, ty) ++ ".set " ++ array ++ " " ++ index ++ " " ++ item ++ ")"
+    return array ++ " " ++ index ++ " " ++ item
 }
 
 fn save_fixed_array_place(st: CompilerState, pos: i64, places: i64, ty: i64, array: String, index: String) -> String {
-    let place: String = fixed_array_index(st, pos, ty, array, index)
-    if !str_starts_with(place, "(call ") { return place }
-    let offset: String = temporary_value(st, 0, index)
-    let value: String = temporary_value(st, type_component(st, ty, 0), fixed_array_get(st, ty, array, offset))
-    let assignment: String = " " ++ array ++ " " ++ fixed_array_set(st, ty, array, offset, value)
-    let _assignment: i64 = svec_push(places, assignment)
+    if !fixed_array_index_in_bounds(st, ty, index) {
+        report_error_at(st, pos, "E0202", "fixed array index is out of bounds")
+        return "(void)"
+    }
+    let offset_name: String = new_temporary(st)
+    emit_stmt(st, "LET", "let", " " ++ offset_name ++ " i64 " ++ index)
+    let offset: String = "(var " ++ offset_name ++ ")"
+    let value_name: String = new_temporary(st)
+    emit_stmt(st, "LET", "let", " " ++ value_name ++ " " ++ ty_to_kir(st, type_component(st, ty, 0)) ++
+        " " ++ fixed_array_get(st, ty, array, offset))
+    let value: String = "(var " ++ value_name ++ ")"
+    let _array: i64 = svec_push(places, array)
+    let _index: i64 = svec_push(places, offset)
+    let _value: i64 = svec_push(places, value)
     return value
 }
 
 fn write_fixed_array_places(st: CompilerState, places: i64) {
-    let mut i: i64 = svec_len(places)
+    let mut i: i64 = svec_len(places) / 3
     while i > 0 {
         i -= 1
-        emit_stmt(st, "SET", "set", svec_get(places, i))
+        let array: String = svec_get(places, i * 3)
+        let index: String = svec_get(places, i * 3 + 1)
+        let value: String = svec_get(places, i * 3 + 2)
+        if inline_statements(st) {
+            emit_stmt(st, "SET", "set", " " ++ array ++ " (ARRAY_WITH " ++ array ++ " " ++ index ++ " " ++ value ++ ")")
+        } else {
+            emit_stmt(st, "ARRAY_SET", "array_set", " " ++ fixed_array_set(st, 0, array, index, value))
+        }
     }
 }
 
 fn emit_fixed_array_writers(st: CompilerState) {
+    return
     let mut i: i64 = 0
     while i < ivec_len(st.array_writers) {
         let ty: i64 = ivec_get(st.array_writers, i)

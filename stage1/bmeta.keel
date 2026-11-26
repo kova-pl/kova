@@ -914,6 +914,93 @@ fn bmeta_consts_extension(consts: i64) -> String {
     return ",\"consts\":[" ++ bmeta_join(consts, ",") ++ "]"
 }
 
+// Reflection provenance. Any `meta.fields`/`meta.variants`/`meta.attr` use
+// records the reflected concrete type. Downstream consumers depend on the
+// recorded field/variant shape and annotation arguments, so changing a
+// reflected declaration invalidates the metadata fingerprint even when the
+// declaration itself is private.
+fn bmeta_reflection_annotations(st: CompilerState, subject: i64) -> String {
+    let records: i64 = annotations_at(st, subject)
+    if ivec_len(records) == 0 { return "[]" }
+    let items: i64 = svec_new()
+    let mut i: i64 = 0
+    while i < ivec_len(records) {
+        let entry: i64 = ivec_get(records, i)
+        let args: String = source_tokens(st, ivec_get(entry, 1), ivec_get(entry, 2))
+        let _item: i64 = svec_push(items, "{\"name\":" ++ bmeta_quote(annotation_name(entry)) ++
+            ",\"args\":" ++ bmeta_quote(args) ++ "}")
+        i += 1
+    }
+    return "[" ++ bmeta_join(items, ",") ++ "]"
+}
+
+fn bmeta_reflection_members(st: CompilerState, ty: i64) -> String {
+    let entry: i64 = aggregate_entry(st, ty)
+    let kind: i64 = aggregate_kind(st, ty)
+    let names: i64 = ivec_get(entry, 2)
+    let types: i64 = ivec_get(entry, 3)
+    let flags: i64 = ivec_get(entry, 8)
+    let members: i64 = ivec_get(entry, 12)
+    let fields: i64 = svec_new()
+    let mut i: i64 = 0
+    while i < svec_len(names) {
+        let info: i64 = ivec_get(members, i)
+        let subject: i64 = ivec_get(info, 0)
+        let public: bool = has_decl_flag(ivec_get(flags, i), 16)
+        let out: i64 = buf_new()
+        buf_push_str(out, "{\"name\":" ++ bmeta_quote(svec_get(names, i)) ++
+            ",\"index\":" ++ i64_text(i))
+        if kind == 3 {
+            let payloads: i64 = svec_new()
+            let payload_types: i64 = ivec_get(types, i)
+            let mut j: i64 = 0
+            while j < ivec_len(payload_types) {
+                let _payload: i64 = svec_push(payloads, bmeta_quote(bmeta_type(st, ivec_get(payload_types, j))))
+                j += 1
+            }
+            buf_push_str(out, ",\"payloads\":[" ++ bmeta_join(payloads, ",") ++ "]")
+        } else {
+            buf_push_str(out, ",\"type\":" ++ bmeta_quote(bmeta_type(st, ivec_get(types, i))) ++
+                ",\"public\":" ++ bmeta_bool(public))
+        }
+        buf_push_str(out, ",\"annotations\":" ++ bmeta_reflection_annotations(st, subject) ++ "}")
+        let _field: i64 = svec_push(fields, buf_as_str(out))
+        i += 1
+    }
+    return "[" ++ bmeta_join(fields, ",") ++ "]"
+}
+
+fn bmeta_reflection_record(st: CompilerState, ty: i64) -> String {
+    let kind: i64 = aggregate_kind(st, ty)
+    if kind < 1 || kind > 3 { return "" }
+    let entry: i64 = aggregate_entry(st, ty)
+    let mut label: String = "struct"
+    if kind == 3 { label = "enum" }
+    let subject: i64 = ivec_get(entry, 0) - 1
+    return "{\"type\":" ++ bmeta_quote(aggregate_name(st, ty)) ++
+        ",\"kind\":" ++ bmeta_quote(label) ++
+        ",\"annotations\":" ++ bmeta_reflection_annotations(st, subject) ++
+        ",\"members\":" ++ bmeta_reflection_members(st, ty) ++ "}"
+}
+
+fn bmeta_reflection_extension(st: CompilerState) -> String {
+    let records: i64 = svec_new()
+    let limit: i64 = first_aggregate_type() + ivec_len(aggregate_table(st))
+    let mut i: i64 = 0
+    while i < ivec_len(st.array_writers) {
+        let ty: i64 = ivec_get(st.array_writers, i)
+        if ty >= first_aggregate_type() {
+            if ty < limit {
+                let record: String = bmeta_reflection_record(st, ty)
+                if !str_eq(record, "") { bmeta_insert(records, record) }
+            }
+        }
+        i += 1
+    }
+    if svec_len(records) == 0 { return "" }
+    return ",\"reflections\":[" ++ bmeta_join(records, ",") ++ "]"
+}
+
 fn canonical_bmeta(st: CompilerState) -> String {
     let aliases: i64 = svec_new()
     let structs: i64 = svec_new()
@@ -962,7 +1049,8 @@ fn canonical_bmeta(st: CompilerState) -> String {
         "],\"fns\":[" ++ bmeta_join(functions, ",") ++
         "],\"impls\":[" ++ bmeta_join(impls, ",") ++
         "],\"keys\":[" ++ bmeta_join(keys, ",") ++ "]" ++
-        bmeta_consts_extension(consts) ++ private_closure ++ bmeta_target_extension(st) ++ "}"
+        bmeta_consts_extension(consts) ++ private_closure ++ bmeta_reflection_extension(st) ++
+        bmeta_target_extension(st) ++ "}"
     let fingerprint: String = bmeta_quote(bmeta_fingerprint(body))
     return "{\"version\":1,\"fingerprint\":" ++ fingerprint ++ ",\"semantic_fingerprint\":" ++ fingerprint ++ ",\"summary\":" ++ body ++ "}"
 }

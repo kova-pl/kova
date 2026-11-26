@@ -215,6 +215,13 @@ fn parse_primary(st: CompilerState) -> String {
         let pos: i64 = cur_pos(st)
         let name: String = peek_text(st)
         advance(st)
+        if str_eq(name, "meta") && peek_kind(st) == 46 {
+            return parse_meta_primary(st, pos)
+        }
+        let meta_binding: i64 = meta_binding_find(st, name)
+        if meta_binding >= 0 && lookup_var(st, name) < 0 {
+            return parse_meta_binding_expr(st, pos, meta_binding)
+        }
         if str_eq(name, "None") {
             let mut ty: i64 = read_state_cell(st.expected_expr_ty)
             if ty != 5 && aggregate_kind(st, ty) != 4 {
@@ -589,14 +596,8 @@ fn parse_slice_literal(st: CompilerState) -> String {
         coerce_operand(st, items, 0, pos, element, "array repeat")
         emit_operand_preludes(st, items, -1)
         let repeated: String = temporary_value(st, element, svec_get(ivec_get(items, 0), 0))
-        let values: i64 = svec_new()
-        let mut i: i64 = 0
-        while i < count {
-            let _value: i64 = svec_push(values, repeated)
-            i += 1
-        }
         set_last_ty(st, expected)
-        return fixed_array_literal(st, expected, values, 0)
+        return fixed_array_repeat(st, expected, repeated)
     }
     let _close: bool = expect_kind(st, 93, "`]` after slice elements")
     if element < 0 { element = 9 }
@@ -3170,6 +3171,10 @@ fn parse_for_stmt(st: CompilerState) {
         report_error_at(st, cur_pos(st), "E0101", "expected `in` after the range binding")
         return
     }
+    if peek_kind(st) == 1 && str_eq(peek_text(st), "meta") && peek_kind_at(st, 1) == 46 {
+        parse_meta_for_body(st, binding_pos, second)
+        return
+    }
     if !pair && parse_generator_for(st, binding_pos) { return }
     let bounds: i64 = operand_list()
     let start_pos: i64 = cur_pos(st)
@@ -3388,6 +3393,11 @@ fn parse_let(st: CompilerState) {
         type_parameter = bare_type_parameter(st, type_pos, cur_pos(st))
     }
     if !expect_kind(st, 61, "`=` in a variable declaration") {
+        return
+    }
+    if peek_kind(st) == 1 && str_eq(peek_text(st), "meta") && peek_kind_at(st, 1) == 46 &&
+        str_eq(token_text(st, cur_pos(st) + 2), "builder") {
+        parse_builder_decl(st, name_pos, ty)
         return
     }
     let init_pos: i64 = cur_pos(st)
@@ -3677,6 +3687,18 @@ fn parse_stmt(st: CompilerState, allow_tail: bool) -> String {
 fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
     set_block_exit(st, false)
     if consume_kind(st, 59) {
+        return ""
+    }
+    if at_kw(st, "comptime") && str_eq(token_text(st, cur_pos(st) + 1), "for") {
+        let pos: i64 = cur_pos(st)
+        advance(st)
+        parse_comptime_for(st, pos)
+        return ""
+    }
+    if at_kw(st, "comptime") && str_eq(token_text(st, cur_pos(st) + 1), "if") {
+        let pos: i64 = cur_pos(st)
+        advance(st)
+        parse_comptime_if(st, pos)
         return ""
     }
     if consume_kw(st, "let") {
@@ -6398,4 +6420,616 @@ fn parse_invariant_check(st: CompilerState, pos: i64) -> String {
     write_state_cell(st.diagnostic_origin, previous_origin)
     set_last_ty(st, 2)
     return value
+}
+
+// ── std.meta / comptime for / meta.builder lowering ─────────────────────────
+
+fn parse_meta_type_arguments(st: CompilerState) -> i64 {
+    let types: i64 = ivec_new()
+    if !expect_kind(st, 91, "`[` before a meta type argument") { return types }
+    while peek_kind(st) != 93 && peek_kind(st) != 0 {
+        let type_pos: i64 = cur_pos(st)
+        let ty: i64 = parse_type(st)
+        record_type_reference_span(st, type_pos, cur_pos(st))
+        let _ty: i64 = ivec_push(types, ty)
+        if !consume_kind(st, 44) { break }
+    }
+    let _close: bool = expect_kind(st, 93, "`]` after meta type arguments")
+    return types
+}
+
+fn parse_meta_string_argument(st: CompilerState) -> String {
+    let pos: i64 = cur_pos(st)
+    if !expect_kind(st, 3, "a string metacompute argument") { return "" }
+    return token_text(st, pos)
+}
+
+fn parse_meta_primary(st: CompilerState, pos: i64) -> String {
+    advance(st)
+    let member_pos: i64 = cur_pos(st)
+    if !expect_kind(st, 1, "a meta member after `meta.`") {
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let member: String = token_text(st, member_pos)
+    let types: i64 = parse_meta_type_arguments(st)
+    if str_eq(member, "type_name") {
+        if ivec_len(types) != 1 {
+            report_error_at(st, pos, "E0815", "meta.type_name requires exactly one type argument")
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        let _close: bool = expect_kind(st, 40, "`(` after meta.type_name") &&
+            expect_kind(st, 41, "`)` after meta.type_name")
+        let ty: i64 = ivec_get(types, 0)
+        if ty < 0 {
+            report_error_at(st, pos, "E0815", "meta.type_name requires a concrete type")
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        if !meta_require_concrete(st, pos, ty, "type_name") {
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        meta_record_reflection(st, ty)
+        set_last_ty(st, 1)
+        return kir_string(type_name(st, ty))
+    }
+    if str_eq(member, "attr") {
+        if ivec_len(types) != 2 {
+            report_error_at(st, pos, "E0815", "meta.attr requires a type and an annotation type")
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        let _close: bool = expect_kind(st, 40, "`(` after meta.attr") &&
+            expect_kind(st, 41, "`)` after meta.attr")
+        let owner: i64 = ivec_get(types, 0)
+        let attribute: i64 = ivec_get(types, 1)
+        if !meta_require_struct(st, pos, owner, "attr") || attribute < 0 {
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        meta_record_reflection(st, owner)
+        let subject: i64 = ivec_get(aggregate_entry(st, owner), 0) - 1
+        let option: i64 = option_type(st, pos, attribute)
+        set_last_ty(st, option)
+        return meta_attribute_value(st, pos, attribute, subject)
+    }
+    if str_eq(member, "fields") || str_eq(member, "variants") {
+        report_error_at(st, pos, "E0813", "meta." ++ member ++ " is only valid in a `comptime for` source")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    if str_eq(member, "builder") {
+        report_error_at(st, pos, "E0813", "meta.builder must be bound with `let mut b = meta.builder[T]()`")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    report_error_at(st, pos, "E0815", "unknown meta member `" ++ member ++ "`")
+    set_last_ty(st, -1)
+    return "(void)"
+}
+
+fn parse_meta_descriptor_member(st: CompilerState, pos: i64, index: i64, member: String) -> String {
+    let kind: i64 = meta_binding_index(st, index, 1)
+    let owner: i64 = meta_binding_index(st, index, 2)
+    let item: i64 = meta_binding_index(st, index, 3)
+    if kind == META_FIELD {
+        if str_eq(member, "name") {
+            set_last_ty(st, 1)
+            return kir_string(svec_get(member_names(st, owner), item))
+        }
+        if str_eq(member, "index") {
+            set_last_ty(st, 0)
+            return "(int " ++ i64_text(item) ++ ")"
+        }
+        if str_eq(member, "is_pub") {
+            let mut is_pub: i64 = 0
+            if meta_field_is_pub(st, owner, item) { is_pub = 1 }
+            set_last_ty(st, 2)
+            return "(bool " ++ i64_text(is_pub) ++ ")"
+        }
+        if str_eq(member, "type_name") {
+            set_last_ty(st, 1)
+            return kir_string(type_name(st, meta_field_type(st, owner, item)))
+        }
+        if str_eq(member, "attr") {
+            let types: i64 = parse_meta_type_arguments(st)
+            let _close: bool = expect_kind(st, 40, "`(` after field attr") &&
+                expect_kind(st, 41, "`)` after field attr")
+            if ivec_len(types) != 1 {
+                report_error_at(st, pos, "E0815", "field attr requires one annotation type")
+                set_last_ty(st, -1)
+                return "(void)"
+            }
+            let attribute: i64 = ivec_get(types, 0)
+            if attribute < 0 {
+                set_last_ty(st, -1)
+                return "(void)"
+            }
+            let subject: i64 = meta_field_position(st, owner, item)
+            let option: i64 = option_type(st, pos, attribute)
+            set_last_ty(st, option)
+            return meta_attribute_value(st, pos, attribute, subject)
+        }
+        if str_eq(member, "has_attr") {
+            let _open: bool = expect_kind(st, 40, "`(` after has_attr")
+            let name: String = parse_meta_string_argument(st)
+            let _close: bool = expect_kind(st, 41, "`)` after has_attr")
+            let mut present: i64 = 0
+            if meta_attribute_present(st, meta_field_position(st, owner, item), name) { present = 1 }
+            set_last_ty(st, 2)
+            return "(bool " ++ i64_text(present) ++ ")"
+        }
+        report_error_at(st, pos, "E0815", "unknown field descriptor member `" ++ member ++ "`")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    if kind == META_VARIANT {
+        if str_eq(member, "name") {
+            set_last_ty(st, 1)
+            return kir_string(svec_get(member_names(st, owner), item))
+        }
+        if str_eq(member, "index") {
+            set_last_ty(st, 0)
+            return "(int " ++ i64_text(item) ++ ")"
+        }
+        if str_eq(member, "arity") {
+            set_last_ty(st, 0)
+            return "(int " ++ i64_text(meta_variant_arity(st, owner, item)) ++ ")"
+        }
+        if str_eq(member, "has_attr") {
+            let _open: bool = expect_kind(st, 40, "`(` after has_attr")
+            let name: String = parse_meta_string_argument(st)
+            let _close: bool = expect_kind(st, 41, "`)` after has_attr")
+            let mut present: i64 = 0
+            if meta_attribute_present(st, meta_variant_position(st, owner, item), name) { present = 1 }
+            set_last_ty(st, 2)
+            return "(bool " ++ i64_text(present) ++ ")"
+        }
+        report_error_at(st, pos, "E0815", "unknown variant descriptor member `" ++ member ++ "`")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    report_error_at(st, pos, "E0813", "meta descriptors are only valid in a comptime for body")
+    set_last_ty(st, -1)
+    return "(void)"
+}
+
+fn parse_meta_binding_expr(st: CompilerState, pos: i64, index: i64) -> String {
+    let kind: i64 = meta_binding_index(st, index, 1)
+    if kind == META_INT {
+        set_last_ty(st, 0)
+        return "(int " ++ i64_text(meta_binding_index(st, index, 2)) ++ ")"
+    }
+    if kind == META_BUILDER {
+        return parse_builder_method(st, pos, index)
+    }
+    if peek_kind(st) != 46 {
+        report_error_at(st, pos, "E0813", "a meta descriptor is only valid in a comptime for body")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    advance(st)
+    let member_pos: i64 = cur_pos(st)
+    if !expect_kind(st, 1, "a descriptor member after `.`") {
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    return parse_meta_descriptor_member(st, pos, index, token_text(st, member_pos))
+}
+
+fn parse_builder_method(st: CompilerState, pos: i64, index: i64) -> String {
+    let builder: i64 = meta_binding_index(st, index, 2)
+    let owner: i64 = meta_binding_index(st, index, 3)
+    let depth: i64 = meta_binding_index(st, index, 4)
+    if !expect_kind(st, 46, "`.` before a builder method") {
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let method_pos: i64 = cur_pos(st)
+    if !expect_kind(st, 1, "a builder method") {
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let method: String = token_text(st, method_pos)
+    if str_eq(method, "finish") {
+        let _open: bool = expect_kind(st, 40, "`(` after builder.finish")
+        let _close: bool = expect_kind(st, 41, "`)` after builder.finish")
+        return builder_finish(st, pos, builder, owner)
+    }
+    if !str_eq(method, "set") && !str_eq(method, "init") && !str_eq(method, "set_field") {
+        report_error_at(st, pos, "E0815", "unknown builder method `" ++ method ++ "`")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let _open: bool = expect_kind(st, 40, "`(` after a builder field")
+    let mut field: i64 = -1
+    if str_eq(method, "set_field") {
+        let name: String = parse_meta_string_argument(st)
+        field = lookup_member(st, owner, name)
+        if field < 0 {
+            report_error_at(st, pos, "E0816", "builder has no field `" ++ name ++ "`")
+        }
+    } else {
+        let field_pos: i64 = cur_pos(st)
+        let name: String = peek_text(st)
+        if !expect_kind(st, 1, "a field descriptor") {
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        let descriptor: i64 = meta_binding_find(st, name)
+        let mut valid: bool = false
+        if descriptor >= 0 {
+            if meta_binding_index(st, descriptor, 1) == META_FIELD {
+                if meta_binding_index(st, descriptor, 2) == owner { valid = true }
+            }
+        }
+        if !valid {
+            report_error_at(st, field_pos, "E0816", "builder.set requires a field descriptor of `" ++
+                aggregate_name(st, owner) ++ "`")
+        } else {
+            field = meta_binding_index(st, descriptor, 3)
+        }
+    }
+    let _comma: bool = expect_kind(st, 44, "`,` before the builder field value")
+    let value_pos: i64 = cur_pos(st)
+    let mut value: String = "(void)"
+    let mut field_ty: i64 = -1
+    if field >= 0 {
+        field_ty = meta_field_type(st, owner, field)
+        value = parse_expected(st, field_ty)
+        value = coerce_value(st, value_pos, field_ty, value, "builder field")
+    } else {
+        let _skip: String = parse_expected(st, -1)
+    }
+    let _close: bool = expect_kind(st, 41, "`)` after the builder field value")
+    if field >= 0 {
+        builder_assign(st, pos, builder, owner, depth, field, value)
+    }
+    set_last_ty(st, 3)
+    return "(void)"
+}
+
+fn builder_assign(st: CompilerState, pos: i64, builder: i64, owner: i64, depth: i64, field: i64, value: String) {
+    let slot: i64 = meta_builder_local_find(st, builder, field)
+    if slot >= 0 {
+        let id: i64 = meta_binding_index(st, slot, 4)
+        emit_stmt(st, "SET", "set", " (var " ++ var_kir_name(st, id) ++ ") " ++ value)
+        ivec_set(st.array_accessors, meta_binding_slot(st, slot, 5), 1)
+        return
+    }
+    if read_state_cell(st.scope_depth) != depth {
+        report_error_at(st, pos, "E0816",
+            "builder field `" ++ svec_get(member_names(st, owner), field) ++
+            "` must be initialized in the builder's enclosing block")
+        return
+    }
+    let name: String = "__keel_bld_" ++ i64_text(builder) ++ "_f" ++ i64_text(field)
+    emit_stmt(st, "LET", "let", " " ++ name ++ " " ++ ty_to_kir(st, meta_field_type(st, owner, field)) ++ " " ++ value)
+    let id: i64 = meta_reg_local(st, pos, name, meta_field_type(st, owner, field), 1)
+    meta_binding_push(st, 0, META_BUILDER_LOCAL, builder, field, id, 1)
+}
+
+fn builder_finish(st: CompilerState, pos: i64, builder: i64, owner: i64) -> String {
+    let names: i64 = member_names(st, owner)
+    let out: i64 = buf_new()
+    buf_push_str(out, "(struct " ++ aggregate_name(st, owner))
+    let missing: i64 = svec_new()
+    let mut i: i64 = 0
+    while i < svec_len(names) {
+        let slot: i64 = meta_builder_local_find(st, builder, i)
+        let mut initialized: bool = false
+        if slot >= 0 {
+            if meta_binding_index(st, slot, 5) != 0 { initialized = true }
+        }
+        if !initialized {
+            let _name: i64 = svec_push(missing, svec_get(names, i))
+        } else {
+            let id: i64 = meta_binding_index(st, slot, 4)
+            buf_push_str(out, " " ++ svec_get(names, i) ++ "=(var " ++ var_kir_name(st, id) ++ ")")
+        }
+        i += 1
+    }
+    buf_push_str(out, ")")
+    if svec_len(missing) > 0 {
+        let mut detail: String = ""
+        let mut j: i64 = 0
+        while j < svec_len(missing) {
+            if j > 0 { detail = detail ++ ", " }
+            detail = detail ++ svec_get(missing, j)
+            j += 1
+        }
+        report_error_at(st, pos, "E0816", "builder.finish is missing field(s): " ++ detail)
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    set_last_ty(st, owner)
+    return buf_as_str(out)
+}
+
+fn parse_builder_decl(st: CompilerState, name_pos: i64, annotated: i64) {
+    advance(st)
+    if !expect_kind(st, 46, "`.` after meta") {
+        return
+    }
+    let member_pos: i64 = cur_pos(st)
+    if !expect_kind(st, 1, "builder after `meta.`") {
+        return
+    }
+    if !str_eq(token_text(st, member_pos), "builder") {
+        report_error_at(st, name_pos, "E0813", "unknown meta constructor")
+        return
+    }
+    let types: i64 = parse_meta_type_arguments(st)
+    let _open: bool = expect_kind(st, 40, "`(` after meta.builder")
+    let _close: bool = expect_kind(st, 41, "`)` after meta.builder")
+    if ivec_len(types) != 1 {
+        report_error_at(st, name_pos, "E0813", "meta.builder requires exactly one struct type")
+        return
+    }
+    let ty: i64 = ivec_get(types, 0)
+    if !meta_require_struct(st, name_pos, ty, "builder") { return }
+    if annotated >= 0 && annotated != ty {
+        report_error_at(st, name_pos, "E0202", "builder binding type does not match meta.builder")
+    }
+    meta_record_reflection(st, ty)
+    meta_binding_push(st, name_pos, META_BUILDER, name_pos, ty, read_state_cell(st.scope_depth), 0)
+    let names: i64 = member_names(st, ty)
+    let types: i64 = member_types(st, ty)
+    let mut i: i64 = 0
+    while i < svec_len(names) {
+        let zero: String = meta_zero_value(st, ivec_get(types, i), 0)
+        if !str_eq(zero, "") {
+            let local: String = "__keel_bld_" ++ i64_text(name_pos) ++ "_f" ++ i64_text(i)
+            emit_stmt(st, "LET", "let", " " ++ local ++ " " ++ ty_to_kir(st, ivec_get(types, i)) ++ " " ++ zero)
+            let id: i64 = meta_reg_local(st, name_pos, local, ivec_get(types, i), 1)
+            meta_binding_push(st, 0, META_BUILDER_LOCAL, name_pos, i, id, 0)
+        }
+        i += 1
+    }
+    set_last_ty(st, ty)
+}
+
+fn parse_unrolled_body(st: CompilerState) {
+    if !expect_kind(st, 123, "`{` after a comptime for binding") { return }
+    let base: i64 = var_count(st)
+    let cleanup: i64 = flow_defer_count(st)
+    while peek_kind(st) != 125 && peek_kind(st) != 0 {
+        let _tail: String = parse_stmt(st, false)
+    }
+    let _close: bool = expect_kind(st, 125, "`}` after an unrolled loop body")
+    flow_scope_exit(st, cleanup)
+    flow_exit_bindings(st, base, cur_pos(st) - 1)
+    restore_vars(st, base)
+}
+
+fn unroll_meta_descriptors(st: CompilerState, owner: i64, kind: i64, first: i64, second: i64) {
+    let count: i64 = meta_field_count(st, owner)
+    let body: i64 = cur_pos(st)
+    let scope: i64 = meta_binding_count(st)
+    let mut exits: bool = false
+    let mut i: i64 = 0
+    while i < count {
+        meta_binding_restore(st, scope)
+        if second >= 0 {
+            let _index: i64 = meta_binding_push(st, first, META_INT, i, 0, 0, 0)
+            let _item: i64 = meta_binding_push(st, second, kind, owner, i, 0, 0)
+        } else {
+            let _item: i64 = meta_binding_push(st, first, kind, owner, i, 0, 0)
+        }
+        set_pos(st, body)
+        parse_unrolled_body(st)
+        exits = exits || block_exits(st)
+        i += 1
+    }
+    meta_binding_restore(st, scope)
+    set_block_exit(st, exits)
+}
+
+fn parse_meta_for_body(st: CompilerState, first: i64, second: i64) {
+    let pos: i64 = cur_pos(st)
+    advance(st)
+    if !expect_kind(st, 46, "`.` after meta") { return }
+    let member_pos: i64 = cur_pos(st)
+    if !expect_kind(st, 1, "fields or variants after `meta.`") { return }
+    let member: String = token_text(st, member_pos)
+    let types: i64 = parse_meta_type_arguments(st)
+    let _open: bool = expect_kind(st, 40, "`(` after a meta source") &&
+        expect_kind(st, 41, "`)` after a meta source")
+    if ivec_len(types) != 1 {
+        report_error_at(st, pos, "E0815", "meta." ++ member ++ " requires exactly one type argument")
+        return
+    }
+    let owner: i64 = ivec_get(types, 0)
+    if str_eq(member, "fields") {
+        if !meta_require_struct(st, pos, owner, "fields") { return }
+        meta_record_reflection(st, owner)
+        unroll_meta_descriptors(st, owner, META_FIELD, first, second)
+        return
+    }
+    if str_eq(member, "variants") {
+        if !meta_require_enum(st, pos, owner, "variants") { return }
+        meta_record_reflection(st, owner)
+        let count: i64 = meta_variant_count(st, owner)
+        let body: i64 = cur_pos(st)
+        let scope: i64 = meta_binding_count(st)
+        let mut exits: bool = false
+        let mut i: i64 = 0
+        while i < count {
+            meta_binding_restore(st, scope)
+            if second >= 0 {
+                let _index: i64 = meta_binding_push(st, first, META_INT, i, 0, 0, 0)
+                let _item: i64 = meta_binding_push(st, second, META_VARIANT, owner, i, 0, 0)
+            } else {
+                let _item: i64 = meta_binding_push(st, first, META_VARIANT, owner, i, 0, 0)
+            }
+            set_pos(st, body)
+            parse_unrolled_body(st)
+            exits = exits || block_exits(st)
+            i += 1
+        }
+        meta_binding_restore(st, scope)
+        set_block_exit(st, exits)
+        return
+    }
+    report_error_at(st, pos, "E0813", "a comptime for source must be meta.fields or meta.variants")
+}
+
+fn parse_ct_int_atom(st: CompilerState) -> i64 {
+    let pos: i64 = cur_pos(st)
+    if consume_kind(st, 45) {
+        return -parse_ct_int_atom(st)
+    }
+    if consume_kind(st, 40) {
+        let value: i64 = parse_ct_int_expression(st)
+        let _close: bool = expect_kind(st, 41, "`)` after a constant bound")
+        return value
+    }
+    if peek_kind(st) == 2 {
+        advance(st)
+        let _checked: String = checked_integer_literal_text(st, pos, 14, false, "E0813")
+        return const_decimal_bits(token_text(st, pos))
+    }
+    if peek_kind(st) == 1 {
+        let name: String = peek_text(st)
+        advance(st)
+        let meta_index: i64 = meta_binding_find(st, name)
+        if meta_index >= 0 {
+            if meta_binding_index(st, meta_index, 1) == META_INT {
+                return meta_binding_index(st, meta_index, 2)
+            }
+        }
+        let params: i64 = read_state_cell(st.active_type_params)
+        let parameter: i64 = type_parameter_index(st, params, name)
+        if parameter >= 0 {
+            let argument: i64 = ivec_get(read_state_cell(st.active_type_args), parameter)
+            if type_component(st, argument, 0) >= 0 { return type_component(st, argument, 1) }
+        }
+        let constant: i64 = comptime_constant_named(st, name)
+        if constant != 0 {
+            let value: ComptimeValue = comptime_load(ivec_get(constant, 5))
+            if is_integer_type(value.ty) { return value.bits }
+        }
+    }
+    report_error_at(st, pos, "E0813", "comptime for range bounds must be compile-time integers")
+    return 0
+}
+
+fn parse_ct_int_expression(st: CompilerState) -> i64 {
+    let mut value: i64 = parse_ct_int_atom(st)
+    while true {
+        let op: i64 = peek_kind(st)
+        if op != 43 && op != 45 && op != 42 && op != 47 && op != 37 { break }
+        advance(st)
+        let right: i64 = parse_ct_int_atom(st)
+        if op == 43 { value = value + right }
+        else if op == 45 { value = value - right }
+        else if op == 42 { value = value * right }
+        else if op == 47 && right != 0 { value = value / right }
+        else if op == 37 && right != 0 { value = value % right }
+        else { report_error_at(st, cur_pos(st), "E0813", "invalid comptime for range arithmetic") }
+    }
+    return value
+}
+
+fn parse_ct_range_for(st: CompilerState, first: i64, second: i64) {
+    let start: i64 = parse_ct_int_expression(st)
+    if !expect_kind(st, 20, "`..` in a comptime for range") { return }
+    let mut inclusive: bool = false
+    if consume_kind(st, 61) { inclusive = true }
+    let end: i64 = parse_ct_int_expression(st)
+    if second >= 0 {
+        report_error_at(st, first, "E0813", "a comptime range loop has a single binding")
+    }
+    let body: i64 = cur_pos(st)
+    let scope: i64 = meta_binding_count(st)
+    let mut count: i64 = end - start
+    if inclusive { count += 1 }
+    if count < 0 { count = 0 }
+    if count > 1048576 {
+        report_error_at(st, first, "E0813", "comptime for range is too large to unroll")
+        count = 0
+    }
+    let mut exits: bool = false
+    let mut i: i64 = 0
+    while i < count {
+        meta_binding_restore(st, scope)
+        let _binding: i64 = meta_binding_push(st, first, META_INT, start + i, 0, 0, 0)
+        set_pos(st, body)
+        parse_unrolled_body(st)
+        exits = exits || block_exits(st)
+        i += 1
+    }
+    meta_binding_restore(st, scope)
+    set_block_exit(st, exits)
+}
+
+fn parse_comptime_for(st: CompilerState, pos: i64) {
+    let _for_kw: bool = consume_kw(st, "for")
+    let pair: bool = consume_kind(st, 40)
+    let first: i64 = cur_pos(st)
+    if !expect_kind(st, 1, "a comptime for binding") { return }
+    let mut second: i64 = -1
+    if pair {
+        if !expect_kind(st, 44, "`,` between comptime for bindings") { return }
+        second = cur_pos(st)
+        if !expect_kind(st, 1, "a second comptime for binding") ||
+            !expect_kind(st, 41, "`)` after comptime for bindings") { return }
+    }
+    if !consume_kw(st, "in") {
+        report_error_at(st, pos, "E0101", "expected `in` after a comptime for binding")
+        return
+    }
+    if peek_kind(st) == 1 && str_eq(peek_text(st), "meta") && peek_kind_at(st, 1) == 46 {
+        parse_meta_for_body(st, first, second)
+        return
+    }
+    parse_ct_range_for(st, first, second)
+}
+
+// Fold `comptime if <int> == <int> { ... }` while unrolling a comptime loop.
+// Only equality/inequality over compile-time integers is needed to select a
+// field descriptor's matching value expression; anything else is rejected so
+// the branch is never silently emitted at runtime.
+fn parse_comptime_if(st: CompilerState, pos: i64) {
+    parse_comptime_branch(st, pos, false)
+}
+
+fn parse_comptime_branch(st: CompilerState, pos: i64, already_taken: bool) {
+    if !consume_kw(st, "if") {
+        report_error_at(st, pos, "E0101", "expected `if` after `comptime`")
+        return
+    }
+    let left: i64 = parse_ct_int_expression(st)
+    let mut equal: bool = true
+    if consume_kind(st, 11) {
+        equal = true
+    } else if consume_kind(st, 12) {
+        equal = false
+    } else {
+        report_error_at(st, pos, "E0813", "comptime if requires an integer `==` or `!=` condition")
+        return
+    }
+    let right: i64 = parse_ct_int_expression(st)
+    let mut take: bool = left == right
+    if !equal { take = left != right }
+    let selected: bool = !already_taken && take
+    if selected {
+        parse_unrolled_body(st)
+    } else {
+        let _skip: bool = skip_braced_body(st)
+    }
+    if consume_kw(st, "else") {
+        if at_kw(st, "comptime") { advance(st) }
+        if at_kw(st, "if") {
+            parse_comptime_branch(st, pos, already_taken || take)
+            return
+        }
+        if already_taken || take {
+            let _skip: bool = skip_braced_body(st)
+        } else {
+            parse_unrolled_body(st)
+        }
+    }
 }

@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|stage1-v02|s1-sound-ergo|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|generators|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|stage1-v02|s1-sound-ergo|we57|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|generators|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=generators|--gate=fmt|--gate=stdlib-batteries)
+        --gate=step12|--gate=all|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=we57|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=generators|--gate=fmt|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -60,7 +60,7 @@ require_compiler() {
 
 case "$gate" in
     fmt) require_compiler "$formatter" ;;
-    stage1-v02|s1-sound-ergo|stdlib-batteries)
+    stage1-v02|s1-sound-ergo|we57|stdlib-batteries)
         if $stage0_only; then
             printf '%s requires Stage-1 and cannot be combined with --stage0-only\n' "--gate=$gate" >&2
             exit 2
@@ -627,7 +627,7 @@ verify_wb56_static_kir() (
     local source="$fixtures/wb56_pos_comptime_static_kir.keel"
     "$stage1" check "$source" --emit-kir=wb56-static.kir || exit 1
     grep -Fq '(struct IpPrefix addr=(scalar u32 3232235520) prefix=(scalar u8 8))' wb56-static.kir || exit 1
-    grep -Fq '(struct $array' wb56-static.kir || exit 1
+    grep -Fq 'ARRAY_LIT $array' wb56-static.kir || exit 1
     grep -Fq '(enum Mode Slow 1 (scalar u8 7))' wb56-static.kir || exit 1
     "$stage1" run "$source" >/dev/null || exit 1
 )
@@ -748,6 +748,40 @@ verify_stage1_v02() {
     fi
 }
 
+verify_we57_native_kir() (
+    local source="$fixtures/we57_pos_native_arrays.keel"
+    local kir=we57-native.kir
+    "$stage1" check "$source" --emit-kir="$kir" >/dev/null 2>&1 || exit 1
+    grep -q 'ARRAY_LIT ' "$kir" || exit 1
+    grep -q 'ARRAY_REPEAT ' "$kir" || exit 1
+    grep -q 'ARRAY_GET ' "$kir" || exit 1
+    grep -q 'ARRAY_SET ' "$kir" || exit 1
+    if grep -q '\$array\..*\.get' "$kir"; then exit 1; fi
+    if grep -q '\$array\..*\.set' "$kir"; then exit 1; fi
+    if grep -q 'STRUCT \$array[^ ]* left:' "$kir"; then exit 1; fi
+)
+
+verify_we57() {
+    verify_stage1_v02_case run we57_pos_native_arrays.keel
+    verify_stage1_v02_case check we57_neg_array_const_oob.keel E0202
+    verify_stage1_v02_case run we57_neg_array_dynamic_oob.keel 'fixed array index is out of bounds'
+
+    verify_stage1_v02_case run we57_pos_meta_fields_variants.keel
+    verify_stage1_v02_case run we57_pos_meta_builder.keel
+    verify_stage1_v02_case check we57_neg_builder_missing_field.keel E0816
+    verify_stage1_v02_case check we57_neg_meta_non_struct.keel E0815
+
+    verify_stage1 run "$root_dir/tests/fixtures/table_row_meta_demo.keel" 0
+
+    ((total += 1))
+    if verify_we57_native_kir; then
+        printf 'PASS Stage-1 we57_native_kir\n'
+    else
+        printf 'FAIL Stage-1 we57_native_kir (native array ops or binary-tree helpers)\n' >&2
+        ((failures += 1))
+    fi
+}
+
 report_summary() {
     printf '%d/%d cases passed\n' "$((total - failures))" "$total"
     ((failures == 0))
@@ -770,6 +804,7 @@ case "$gate" in
     stdlib-batteries) verify_stdlib_batteries ;;
     stage1-v02) verify_stage1_v02 ;;
     s1-sound-ergo) verify_s1_sound_ergo ;;
+    we57) verify_we57 ;;
     stage1-core) verify_core ;;
 esac
 if [[ $gate != step12 && $gate != all ]]; then
@@ -814,6 +849,7 @@ if [[ $gate == all ]]; then
         verify_core
         verify_stage1_v02
         verify_s1_sound_ergo
+        verify_we57
     fi
     verify check "$root_dir/tests/fail/bad_syntax.keel" 1 E0120
     verify check "$root_dir/tests/fail/move_and_pure.keel" 1 E0209

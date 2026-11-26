@@ -534,6 +534,10 @@ fn comptime_integer_equal(left: ComptimeValue, right: ComptimeValue) -> bool {
 fn comptime_binary(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right: ComptimeValue) -> ComptimeValue {
     if left.result == 2 { return left }
     if right.result == 2 { return right }
+    if op == 22 {
+        if left.result == 3 { return right }
+        return comptime_node_value(vm.st, left)
+    }
     if is_numeric_type(left.ty) && is_numeric_type(right.ty) && (is_float_type(left.ty) || is_float_type(right.ty)) {
         return comptime_float_binary(vm, pos, op, left, right)
     }
@@ -828,8 +832,88 @@ fn comptime_call(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, name: String, e
     return result
 }
 
+fn comptime_call_generic(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, name: String,
+                         types: i64, enabled: bool, depth: i64) -> ComptimeValue {
+    let st: CompilerState = vm.st
+    let arguments: ComptimeFrame = comptime_frame()
+    let mut count: i64 = 0
+    while peek_kind(st) != 41 && peek_kind(st) != 0 {
+        let first: i64 = cur_pos(st)
+        let arg: ComptimeValue = comptime_expression(vm, frame, 1, enabled, depth + 1)
+        if cur_pos(st) == first { break }
+        if enabled { comptime_bind(vm, pos, arguments, "", arg, false) }
+        count += 1
+        if !consume_kind(st, 44) { break }
+    }
+    let _close: bool = expect_kind(st, 41, "`)` after comptime arguments")
+    if !enabled || read_state_cell(vm.failed) != 0 { return comptime_void() }
+    let template: i64 = lookup_function_template(st, name)
+    let mut comptime_template: bool = false
+    if template != 0 {
+        if has_decl_flag(ivec_get(template, 6), 1024) { comptime_template = true }
+    }
+    if !comptime_template {
+        return comptime_not_allowed(vm, pos, "call `" ++ name ++ "`")
+    }
+    let parameters: i64 = ivec_get(template, 1)
+    if ivec_len(parameters) != ivec_len(types) {
+        comptime_fail(vm, pos, "E0202", "incorrect number of type arguments for `" ++ name ++ "`")
+        return comptime_void()
+    }
+    let signature: i64 = ivec_get(template, 3)
+    let first: i64 = ivec_get(signature, 7)
+    if first < 0 {
+        return comptime_not_allowed(vm, pos, "call `" ++ name ++ "`")
+    }
+    let callee: ComptimeFrame = comptime_frame()
+    let parameter_types: i64 = ivec_get(signature, 0)
+    if count != ivec_len(parameter_types) {
+        comptime_fail(vm, pos, "E0202", "incorrect number of arguments for `" ++ name ++ "`")
+        return comptime_void()
+    }
+    let mut i: i64 = 0
+    while i < count {
+        let token: i64 = ivec_get(ivec_get(signature, 1), i)
+        let argument: ComptimeValue = comptime_load(ivec_get(arguments.values, i))
+        let mut coerced: ComptimeValue = argument
+        if ivec_get(parameter_types, i) >= 0 {
+            coerced = comptime_coerce(vm, pos, ivec_get(parameter_types, i), argument)
+        }
+        comptime_bind(vm, pos, callee, token_text(st, token), coerced, ivec_get(ivec_get(signature, 2), i) != 0)
+        i += 1
+    }
+    let saved: i64 = cur_pos(st)
+    let old_parameters: i64 = read_state_cell(st.active_type_params)
+    let old_args: i64 = read_state_cell(st.active_type_args)
+    write_state_cell(st.active_type_params, parameters)
+    write_state_cell(st.active_type_args, types)
+    set_pos(st, first)
+    let result: ComptimeValue = comptime_block(vm, callee, true, depth + 1)
+    set_pos(st, saved)
+    write_state_cell(st.active_type_params, old_parameters)
+    write_state_cell(st.active_type_args, old_args)
+    return result
+}
+
 fn comptime_field(vm: ComptimeVM, pos: i64, value: ComptimeValue, field: String) -> ComptimeValue {
     let st: CompilerState = vm.st
+    if value.ty == META_FIELD_VALUE {
+        let owner: i64 = value.payload
+        let index: i64 = value.bits
+        if str_eq(field, "name") { return comptime_value(1, 0, svec_get(member_names(st, owner), index)) }
+        if str_eq(field, "type_name") { return comptime_value(1, 0, type_name(st, meta_field_type(st, owner, index))) }
+        if str_eq(field, "index") { return comptime_value(0, index, "") }
+        if str_eq(field, "is_pub") { return comptime_bool(meta_field_is_pub(st, owner, index)) }
+        return comptime_not_allowed(vm, pos, "read this field descriptor member")
+    }
+    if value.ty == META_VARIANT_VALUE {
+        let owner: i64 = value.payload
+        let index: i64 = value.bits
+        if str_eq(field, "name") { return comptime_value(1, 0, svec_get(member_names(st, owner), index)) }
+        if str_eq(field, "index") { return comptime_value(0, index, "") }
+        if str_eq(field, "arity") { return comptime_value(0, meta_variant_arity(st, owner, index), "") }
+        return comptime_not_allowed(vm, pos, "read this variant descriptor member")
+    }
     if value.ty == 1 && str_eq(field, "len") {
         return comptime_value(0, str_len(value.text), "")
     }
@@ -880,6 +964,130 @@ fn comptime_index(vm: ComptimeVM, pos: i64, value: ComptimeValue, index: Comptim
         return comptime_void()
     }
     return comptime_elem_get(st, value.node, index.bits)
+}
+
+fn comptime_descriptor_method(vm: ComptimeVM, pos: i64, value: ComptimeValue,
+                              method: String, types: i64, depth: i64) -> ComptimeValue {
+    let st: CompilerState = vm.st
+    if str_eq(method, "attr") && value.ty == META_FIELD_VALUE && ivec_len(types) == 1 {
+        let owner: i64 = value.payload
+        let index: i64 = value.bits
+        return comptime_meta_attribute(vm, pos, ivec_get(types, 0), meta_field_position(st, owner, index), depth)
+    }
+    if str_eq(method, "attr") && value.ty == META_VARIANT_VALUE && ivec_len(types) == 1 {
+        let owner: i64 = value.payload
+        let index: i64 = value.bits
+        return comptime_meta_attribute(vm, pos, ivec_get(types, 0), meta_variant_position(st, owner, index), depth)
+    }
+    return comptime_not_allowed(vm, pos, "call this descriptor method")
+}
+
+fn comptime_descriptor_has_attr(vm: ComptimeVM, pos: i64, value: ComptimeValue, name: String) -> ComptimeValue {
+    let st: CompilerState = vm.st
+    if value.ty == META_FIELD_VALUE {
+        return comptime_bool(meta_attribute_present(st, meta_field_position(st, value.payload, value.bits), name))
+    }
+    if value.ty == META_VARIANT_VALUE {
+        return comptime_bool(meta_attribute_present(st, meta_variant_position(st, value.payload, value.bits), name))
+    }
+    return comptime_not_allowed(vm, pos, "query an attribute of this value")
+}
+
+fn comptime_attribute_field(vm: ComptimeVM, pos: i64, ty: i64, start: i64, depth: i64) -> ComptimeValue {
+    let st: CompilerState = vm.st
+    if start < 0 { return comptime_void() }
+    let saved: i64 = cur_pos(st)
+    set_pos(st, start)
+    let value: ComptimeValue = comptime_expression(vm, comptime_frame(), 1, true, depth + 1)
+    let coerced: ComptimeValue = comptime_coerce(vm, pos, ty, value)
+    set_pos(st, saved)
+    return coerced
+}
+
+fn comptime_meta_attribute(vm: ComptimeVM, pos: i64, ty: i64, subject: i64, depth: i64) -> ComptimeValue {
+    let st: CompilerState = vm.st
+    let option: i64 = option_type(st, pos, ty)
+    let entry: i64 = meta_annotation_entry(st, subject, ty)
+    if entry == 0 { return comptime_tagged(option, ty, 0, "", -1, 3) }
+    let names: i64 = member_names(st, ty)
+    let types: i64 = member_types(st, ty)
+    let infos: i64 = ivec_get(aggregate_entry(st, ty), 12)
+    let node: i64 = comptime_alloc(vm, pos, COMPTIME_NODE_STRUCT, ty, 0, svec_len(names))
+    if node < 0 { return comptime_void() }
+    let mut i: i64 = 0
+    while i < svec_len(names) {
+        let field: String = svec_get(names, i)
+        let mut start: i64 = annotation_arg(st, entry, field)
+        if start < 0 { start = ivec_get(ivec_get(infos, i), 1) }
+        let field_ty: i64 = ivec_get(types, i)
+        let value: ComptimeValue = comptime_attribute_field(vm, pos, field_ty, start, depth)
+        if value.ty == 3 && value.node < 0 && value.result == 0 {
+            comptime_fail(vm, pos, "E0815", "annotation `" ++ aggregate_name(st, ty) ++
+                "` is missing field `" ++ field ++ "`")
+            return comptime_void()
+        }
+        comptime_elem_set(st, node, i, value)
+        if read_state_cell(vm.failed) != 0 { return comptime_void() }
+        i += 1
+    }
+    return ComptimeValue { ty: option, bits: 0, text: "", result: 1, node: node, payload: ty }
+}
+
+fn comptime_meta_primary(vm: ComptimeVM, frame: ComptimeFrame, pos: i64,
+                         enabled: bool, depth: i64) -> ComptimeValue {
+    let st: CompilerState = vm.st
+    let member_pos: i64 = cur_pos(st)
+    if !expect_kind(st, 1, "a meta member") { return comptime_void() }
+    let member: String = token_text(st, member_pos)
+    let types: i64 = parse_meta_type_arguments(st)
+    if !enabled { return comptime_void() }
+    if str_eq(member, "type_name") {
+        if ivec_len(types) != 1 {
+            comptime_fail(vm, pos, "E0815", "meta.type_name requires exactly one type argument")
+            return comptime_void()
+        }
+        if !meta_require_concrete(st, pos, ivec_get(types, 0), "type_name") {
+            return comptime_void()
+        }
+        let _open: bool = expect_kind(st, 40, "`(` after meta.type_name")
+        let _close: bool = expect_kind(st, 41, "`)` after meta.type_name")
+        let ty: i64 = ivec_get(types, 0)
+        meta_record_reflection(st, ty)
+        return comptime_value(1, 0, type_name(st, ty))
+    }
+    if str_eq(member, "fields") || str_eq(member, "variants") {
+        if ivec_len(types) != 1 {
+            comptime_fail(vm, pos, "E0815", "meta." ++ member ++ " requires exactly one type argument")
+            return comptime_void()
+        }
+        let owner: i64 = ivec_get(types, 0)
+        if str_eq(member, "fields") {
+            if !meta_require_struct(st, pos, owner, "fields") { return comptime_void() }
+        } else if !meta_require_enum(st, pos, owner, "variants") {
+            return comptime_void()
+        }
+        let _open: bool = expect_kind(st, 40, "`(` after a meta source")
+        let _close: bool = expect_kind(st, 41, "`)` after a meta source")
+        meta_record_reflection(st, owner)
+        let count: i64 = meta_field_count(st, owner)
+        let mut ty: i64 = META_FIELDS_LIST
+        if str_eq(member, "variants") { ty = META_VARIANTS_LIST }
+        return ComptimeValue { ty: ty, bits: count, text: "", result: 0, node: -1, payload: owner }
+    }
+    if str_eq(member, "attr") {
+        if ivec_len(types) != 2 {
+            comptime_fail(vm, pos, "E0815", "meta.attr requires a type and an annotation type")
+            return comptime_void()
+        }
+        let owner: i64 = ivec_get(types, 0)
+        if !meta_require_struct(st, pos, owner, "attr") { return comptime_void() }
+        let _open: bool = expect_kind(st, 40, "`(` after meta.attr")
+        let _close: bool = expect_kind(st, 41, "`)` after meta.attr")
+        meta_record_reflection(st, owner)
+        let subject: i64 = ivec_get(aggregate_entry(st, owner), 0) - 1
+        return comptime_meta_attribute(vm, pos, ivec_get(types, 1), subject, depth)
+    }
+    return comptime_not_allowed(vm, pos, "evaluate this meta member")
 }
 
 fn comptime_enum_literal(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, ty: i64, tag: i64, enabled: bool, depth: i64) -> ComptimeValue {
@@ -1414,6 +1622,11 @@ fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: 
     if kind == 1 {
         let first: String = peek_text(st)
         advance(st)
+        if str_eq(first, "meta") {
+            if consume_kind(st, 46) {
+                return comptime_meta_primary(vm, frame, pos, enabled, depth)
+            }
+        }
         if str_eq(first, "true") || str_eq(first, "false") {
             return comptime_bool(str_eq(first, "true"))
         }
@@ -1450,6 +1663,12 @@ fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: 
                 return comptime_struct_literal(vm, frame, pos, ty, enabled, depth + 1)
             }
         }
+        if peek_kind(st) == 91 && lookup_function_template(st, name) != 0 {
+            let types: i64 = parse_meta_type_arguments(st)
+            if consume_kind(st, 40) {
+                return comptime_call_generic(vm, frame, pos, name, types, enabled, depth)
+            }
+        }
         if consume_kind(st, 40) { return comptime_call(vm, frame, pos, name, enabled, depth) }
         if !enabled { return comptime_void() }
         let local: i64 = comptime_local(frame, name)
@@ -1479,7 +1698,22 @@ fn comptime_expression(vm: ComptimeVM, frame: ComptimeFrame, precedence: i64, en
         if consume_kind(st, 46) {
             let field: String = peek_text(st)
             let _field: bool = expect_kind(st, 1, "a field name after `.` in comptime")
-            if enabled { left = comptime_field(vm, pos, left, field) }
+            if enabled {
+                if peek_kind(st) == 91 {
+                    let types: i64 = parse_meta_type_arguments(st)
+                    let _open: bool = expect_kind(st, 40, "`(` after a comptime descriptor method")
+                    let _close: bool = expect_kind(st, 41, "`)` after a comptime descriptor method")
+                    left = comptime_descriptor_method(vm, pos, left, field, types, depth)
+                } else if str_eq(field, "has_attr") && peek_kind(st) == 40 {
+                    let _open: bool = expect_kind(st, 40, "`(` after a descriptor attribute")
+                    let name: String = peek_text(st)
+                    let _string: bool = expect_kind(st, 3, "an annotation name")
+                    let _close: bool = expect_kind(st, 41, "`)` after a descriptor attribute")
+                    left = comptime_descriptor_has_attr(vm, pos, left, name)
+                } else {
+                    left = comptime_field(vm, pos, left, field)
+                }
+            }
             continue
         }
         if consume_kw(st, "as") {
@@ -1519,6 +1753,148 @@ fn comptime_loop(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, depth: i64) -> 
     return comptime_void()
 }
 
+fn comptime_for_loop(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, depth: i64) -> ComptimeValue {
+    let st: CompilerState = vm.st
+    let pair: bool = consume_kind(st, 40)
+    let first_pos: i64 = cur_pos(st)
+    if !expect_kind(st, 1, "a comptime for binding") { return comptime_void() }
+    let first: String = token_text(st, first_pos)
+    let mut second: String = ""
+    if pair {
+        let _comma: bool = expect_kind(st, 44, "`,` between comptime for bindings")
+        let second_pos: i64 = cur_pos(st)
+        if !expect_kind(st, 1, "a second comptime for binding") ||
+            !expect_kind(st, 41, "`)` after comptime for bindings") { return comptime_void() }
+        second = token_text(st, second_pos)
+    } else if consume_kind(st, 44) {
+        let second_pos: i64 = cur_pos(st)
+        if !expect_kind(st, 1, "a second comptime for binding") { return comptime_void() }
+        second = token_text(st, second_pos)
+    }
+    if !consume_kw(st, "in") {
+        comptime_fail(vm, pos, "E0101", "expected `in` after a comptime for binding")
+        return comptime_void()
+    }
+    let source_pos: i64 = cur_pos(st)
+    let left: ComptimeValue = comptime_expression(vm, frame, 1, true, depth + 1)
+    if read_state_cell(vm.failed) != 0 { return comptime_void() }
+    let mut is_range: bool = false
+    let mut range_end: i64 = 0
+    let mut inclusive: bool = false
+    if consume_kind(st, 20) {
+        is_range = true
+        if consume_kind(st, 61) { inclusive = true }
+        let right: ComptimeValue = comptime_expression(vm, frame, 1, true, depth + 1)
+        if !is_integer_type(left.ty) || !is_integer_type(right.ty) {
+            comptime_fail(vm, pos, "E0813", "a comptime for range requires integer bounds")
+            return comptime_void()
+        }
+        range_end = right.bits
+    }
+    let body: i64 = cur_pos(st)
+    let base: i64 = read_state_cell(frame.count)
+    let mut count: i64 = 0
+    if is_range {
+        count = range_end - left.bits
+        if inclusive { count += 1 }
+        if count < 0 { count = 0 }
+    } else if left.ty == META_FIELDS_LIST || left.ty == META_VARIANTS_LIST {
+        count = left.bits
+    } else if left.node >= 0 {
+        if comptime_node_kind(st, left.node) != COMPTIME_NODE_ARRAY {
+            comptime_fail(vm, pos, "E0813", "comptime for requires a range, array, or meta descriptor list")
+            return comptime_void()
+        }
+        count = comptime_node_len(st, left.node)
+    } else {
+        comptime_fail(vm, pos, "E0813", "comptime for requires a range, array, or meta descriptor list")
+        return comptime_void()
+    }
+    if count > 1048576 {
+        comptime_fail(vm, pos, "E0813", "comptime for iterable is too large to unroll")
+        return comptime_void()
+    }
+    let mut i: i64 = 0
+    while i < count {
+        write_state_cell(frame.count, base)
+        if is_range {
+            comptime_bind(vm, pos, frame, first,
+                comptime_value(0, left.bits + i, ""), false)
+        } else if left.ty == META_FIELDS_LIST {
+            if !str_eq(second, "") {
+                comptime_bind(vm, pos, frame, first, comptime_value(0, i, ""), false)
+                comptime_bind(vm, pos, frame, second,
+                    ComptimeValue { ty: META_FIELD_VALUE, bits: i, text: "", result: 0, node: -1, payload: left.payload }, false)
+            } else {
+                comptime_bind(vm, pos, frame, first,
+                    ComptimeValue { ty: META_FIELD_VALUE, bits: i, text: "", result: 0, node: -1, payload: left.payload }, false)
+            }
+        } else if left.ty == META_VARIANTS_LIST {
+            if !str_eq(second, "") {
+                comptime_bind(vm, pos, frame, first, comptime_value(0, i, ""), false)
+                comptime_bind(vm, pos, frame, second,
+                    ComptimeValue { ty: META_VARIANT_VALUE, bits: i, text: "", result: 0, node: -1, payload: left.payload }, false)
+            } else {
+                comptime_bind(vm, pos, frame, first,
+                    ComptimeValue { ty: META_VARIANT_VALUE, bits: i, text: "", result: 0, node: -1, payload: left.payload }, false)
+            }
+        } else {
+            let item: ComptimeValue = comptime_elem_get(st, left.node, i)
+            if !str_eq(second, "") {
+                comptime_bind(vm, pos, frame, first, comptime_value(0, i, ""), false)
+                comptime_bind(vm, pos, frame, second, item, false)
+            } else {
+                comptime_bind(vm, pos, frame, first, item, false)
+            }
+        }
+        set_pos(st, body)
+        let value: ComptimeValue = comptime_block(vm, frame, true, depth + 1)
+        let transfer: i64 = read_state_cell(frame.transfer)
+        if transfer == 1 { return value }
+        write_state_cell(frame.transfer, 0)
+        if transfer == 2 { break }
+        i += 1
+    }
+    write_state_cell(frame.count, base)
+    return comptime_void()
+}
+
+fn comptime_is_assign_op(kind: i64) -> bool {
+    if kind == 61 || kind == 18 || kind == 19 { return true }
+    return kind == 261 || kind == 262 || kind == 263 || kind == 264 || kind == 265
+}
+
+// Decide whether the tokens after the leading identifier of a statement form
+// an assignment target (`x.f = ...` or `x[i] = ...`). Keel evaluates `&&`
+// eagerly, so the caller must not enter the assignment path for a plain
+// member read such as `tag.col`.
+fn comptime_statement_assigns(st: CompilerState, offset: i64) -> bool {
+    let mut i: i64 = offset
+    let first: i64 = peek_kind_at(st, i)
+    if first == 46 {
+        i += 1
+        if peek_kind_at(st, i) != 1 { return false }
+        i += 1
+        return comptime_is_assign_op(peek_kind_at(st, i))
+    }
+    if first != 91 { return false }
+    let mut depth: i64 = 0
+    while true {
+        let kind: i64 = peek_kind_at(st, i)
+        if kind == 0 { return false }
+        if kind == 91 { depth += 1 }
+        if kind == 93 {
+            depth -= 1
+            if depth == 0 {
+                i += 1
+                return comptime_is_assign_op(peek_kind_at(st, i))
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
 fn comptime_statement(vm: ComptimeVM, frame: ComptimeFrame, depth: i64) -> ComptimeValue {
     let st: CompilerState = vm.st
     let pos: i64 = cur_pos(st)
@@ -1537,6 +1913,7 @@ fn comptime_statement(vm: ComptimeVM, frame: ComptimeFrame, depth: i64) -> Compt
         write_state_cell(frame.transfer, transfer)
         return comptime_void()
     }
+    if consume_kw(st, "for") { return comptime_for_loop(vm, frame, pos, depth) }
     if consume_kw(st, "while") { return comptime_loop(vm, frame, pos, depth) }
     if consume_kw(st, "let") {
         let writable: bool = consume_kw(st, "mut")
@@ -1555,7 +1932,7 @@ fn comptime_statement(vm: ComptimeVM, frame: ComptimeFrame, depth: i64) -> Compt
         comptime_bind(vm, pos, frame, name, comptime_coerce(vm, pos, ty, value), writable)
         return comptime_void()
     }
-    if peek_kind(st) == 1 && (peek_kind_at(st, 1) == 46 || peek_kind_at(st, 1) == 91) {
+    if peek_kind(st) == 1 && comptime_statement_assigns(st, 1) {
         let index: i64 = comptime_local(frame, peek_text(st))
         if index < 0 {
             return comptime_not_allowed(vm, pos, "assign to a non-local value")
@@ -1577,7 +1954,13 @@ fn comptime_statement(vm: ComptimeVM, frame: ComptimeFrame, depth: i64) -> Compt
             let value: ComptimeValue = comptime_expression(vm, frame, 1, true, depth + 1)
             let owner: i64 = target.ty
             let member: i64 = lookup_member(st, owner, field)
-            if member < 0 || target.node < 0 || comptime_node_kind(st, target.node) != COMPTIME_NODE_STRUCT {
+            let mut structured: bool = false
+            if member >= 0 {
+                if target.node >= 0 {
+                    if comptime_node_kind(st, target.node) == COMPTIME_NODE_STRUCT { structured = true }
+                }
+            }
+            if !structured {
                 comptime_fail(vm, field_pos, "E0811", "comptime field assignment requires a struct value")
                 return comptime_void()
             }
@@ -1612,8 +1995,11 @@ fn comptime_statement(vm: ComptimeVM, frame: ComptimeFrame, depth: i64) -> Compt
     if peek_kind(st) == 1 && (op == 61 || op == 18 || op == 19 ||
         op == 261 || op == 262 || op == 263 || op == 264 || op == 265) {
         let index: i64 = comptime_local(frame, peek_text(st))
+        if index < 0 {
+            return comptime_not_allowed(vm, pos, "assign to a non-local value")
+        }
         let slot: i64 = ivec_get(frame.values, index)
-        if index < 0 || ivec_get(slot, 4) == 0 {
+        if ivec_get(slot, 4) == 0 {
             return comptime_not_allowed(vm, pos, "assign to a non-mutable local")
         }
         advance(st)
@@ -1799,4 +2185,305 @@ fn fold_comptime_constants(st: CompilerState) {
         let _value: ComptimeValue = comptime_constant(comptime_vm(st), entry, ivec_get(entry, 0), 0)
         i += 1
     }
+}
+
+// ── std.meta reflection descriptors ─────────────────────────────────────────
+//
+// Compile-time bindings introduced by `comptime for` and `meta.builder[T]`
+// live in the otherwise unused array scratch table so the parser can resolve
+// them lexically without extending CompilerState. Slot 0 holds the logical
+// stack cursor; each binding occupies eight slots.
+
+const META_BINDING_WIDTH: i64 = 8
+const META_FIELD: i64 = 1
+const META_VARIANT: i64 = 2
+const META_INT: i64 = 3
+const META_BUILDER: i64 = 4
+const META_BUILDER_LOCAL: i64 = 5
+const META_FIELD_VALUE: i64 = -1001
+const META_VARIANT_VALUE: i64 = -1002
+const META_FIELDS_LIST: i64 = -1003
+const META_VARIANTS_LIST: i64 = -1004
+
+fn meta_stack_cursor(st: CompilerState) -> i64 {
+    if ivec_len(st.array_accessors) == 0 {
+        let _cursor: i64 = ivec_push(st.array_accessors, 0)
+    }
+    return ivec_get(st.array_accessors, 0)
+}
+
+fn meta_stack_set_cursor(st: CompilerState, value: i64) {
+    let _cursor: i64 = meta_stack_cursor(st)
+    ivec_set(st.array_accessors, 0, value)
+}
+
+fn meta_binding_count(st: CompilerState) -> i64 {
+    return meta_stack_cursor(st)
+}
+
+fn meta_binding_slot(st: CompilerState, index: i64, offset: i64) -> i64 {
+    return 1 + index * META_BINDING_WIDTH + offset
+}
+
+fn meta_binding_push(st: CompilerState, name_pos: i64, kind: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    let index: i64 = meta_stack_cursor(st)
+    let mut slot: i64 = meta_binding_slot(st, index, 0)
+    while ivec_len(st.array_accessors) <= slot + META_BINDING_WIDTH - 1 {
+        let _grow: i64 = ivec_push(st.array_accessors, 0)
+    }
+    ivec_set(st.array_accessors, slot, name_pos)
+    ivec_set(st.array_accessors, slot + 1, kind)
+    ivec_set(st.array_accessors, slot + 2, a)
+    ivec_set(st.array_accessors, slot + 3, b)
+    ivec_set(st.array_accessors, slot + 4, c)
+    ivec_set(st.array_accessors, slot + 5, d)
+    ivec_set(st.array_accessors, slot + 6, 0)
+    ivec_set(st.array_accessors, slot + 7, 0)
+    meta_stack_set_cursor(st, index + 1)
+    return index
+}
+
+fn meta_binding_restore(st: CompilerState, scope: i64) {
+    let mut value: i64 = scope
+    if value < 0 || value > meta_stack_cursor(st) { value = 0 }
+    meta_stack_set_cursor(st, value)
+}
+
+fn meta_binding_index(st: CompilerState, index: i64, offset: i64) -> i64 {
+    return ivec_get(st.array_accessors, meta_binding_slot(st, index, offset))
+}
+
+fn meta_binding_find(st: CompilerState, name: String) -> i64 {
+    let mut i: i64 = meta_stack_cursor(st) - 1
+    while i >= 0 {
+        let kind: i64 = meta_binding_index(st, i, 1)
+        if kind >= META_FIELD && kind <= META_BUILDER &&
+            str_eq(token_text(st, meta_binding_index(st, i, 0)), name) {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn meta_builder_local_find(st: CompilerState, builder: i64, field: i64) -> i64 {
+    let mut i: i64 = meta_stack_cursor(st) - 1
+    while i >= 0 {
+        if meta_binding_index(st, i, 1) == META_BUILDER_LOCAL &&
+            meta_binding_index(st, i, 2) == builder &&
+            meta_binding_index(st, i, 3) == field {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn meta_record_reflection(st: CompilerState, ty: i64) {
+    if ty < 0 { return }
+    if contains_number(st.array_writers, ty) { return }
+    let _record: i64 = ivec_push(st.array_writers, ty)
+}
+
+fn meta_require_concrete(st: CompilerState, pos: i64, ty: i64, noun: String) -> bool {
+    if ty < 0 {
+        report_error_at(st, pos, "E0815", "meta." ++ noun ++ " requires a concrete declared type")
+        return false
+    }
+    if ty < first_aggregate_type() {
+        return true
+    }
+    if ty >= first_aggregate_type() + ivec_len(aggregate_table(st)) {
+        report_error_at(st, pos, "E0815", "meta." ++ noun ++ " requires a concrete declared type")
+        return false
+    }
+    let arguments: i64 = aggregate_arguments(st, ty)
+    if arguments != 0 && has_unresolved_type_arguments(arguments) {
+        report_error_at(st, pos, "E0815", "meta." ++ noun ++ " requires a concrete type, not an erased or open generic")
+        return false
+    }
+    return true
+}
+
+fn meta_require_struct(st: CompilerState, pos: i64, ty: i64, noun: String) -> bool {
+    if !meta_require_concrete(st, pos, ty, noun) { return false }
+    let kind: i64 = aggregate_kind(st, ty)
+    if kind != 1 && kind != 2 {
+        report_error_at(st, pos, "E0815", "meta." ++ noun ++ " requires a struct type")
+        return false
+    }
+    return true
+}
+
+fn meta_require_enum(st: CompilerState, pos: i64, ty: i64, noun: String) -> bool {
+    if !meta_require_concrete(st, pos, ty, noun) { return false }
+    if aggregate_kind(st, ty) != 3 {
+        report_error_at(st, pos, "E0815", "meta." ++ noun ++ " requires an enum type")
+        return false
+    }
+    return true
+}
+
+fn meta_field_count(st: CompilerState, ty: i64) -> i64 {
+    return svec_len(member_names(st, ty))
+}
+
+fn meta_field_type(st: CompilerState, ty: i64, index: i64) -> i64 {
+    return ivec_get(member_types(st, ty), index)
+}
+
+fn meta_field_is_pub(st: CompilerState, ty: i64, index: i64) -> bool {
+    let flags: i64 = ivec_get(aggregate_entry(st, ty), 8)
+    return has_decl_flag(ivec_get(flags, index), 16)
+}
+
+fn meta_field_position(st: CompilerState, ty: i64, index: i64) -> i64 {
+    let info: i64 = ivec_get(ivec_get(aggregate_entry(st, ty), 12), index)
+    return ivec_get(info, 0)
+}
+
+fn meta_variant_count(st: CompilerState, ty: i64) -> i64 {
+    return svec_len(member_names(st, ty))
+}
+
+fn meta_variant_position(st: CompilerState, ty: i64, index: i64) -> i64 {
+    let info: i64 = ivec_get(ivec_get(aggregate_entry(st, ty), 12), index)
+    return ivec_get(info, 0)
+}
+
+fn meta_variant_arity(st: CompilerState, ty: i64, index: i64) -> i64 {
+    let payloads: i64 = ivec_get(member_types(st, ty), index)
+    return ivec_len(payloads)
+}
+
+fn meta_annotation_name_for(st: CompilerState, ty: i64) -> String {
+    if ty < 0 { return "" }
+    return aggregate_base_name(st, ty)
+}
+
+fn meta_annotation_entry(st: CompilerState, subject: i64, ty: i64) -> i64 {
+    let wanted: String = meta_annotation_name_for(st, ty)
+    let records: i64 = annotations_at(st, subject)
+    let mut i: i64 = 0
+    while i < ivec_len(records) {
+        let entry: i64 = ivec_get(records, i)
+        if str_eq(annotation_name(entry), wanted) { return entry }
+        i += 1
+    }
+    return 0
+}
+
+fn meta_eval_attribute_expr(st: CompilerState, pos: i64, ty: i64, start: i64) -> String {
+    if start < 0 { return "(void)" }
+    let saved: i64 = cur_pos(st)
+    let vm: ComptimeVM = comptime_vm(st)
+    set_pos(st, start)
+    let value: ComptimeValue = comptime_expression(vm, comptime_frame(), 1, true, 0)
+    let coerced: ComptimeValue = comptime_coerce(vm, pos, ty, value)
+    let text: String = comptime_kir_value(st, pos, ty, coerced, 0)
+    set_pos(st, saved)
+    return text
+}
+
+fn meta_attribute_struct(st: CompilerState, pos: i64, ty: i64, entry: i64) -> String {
+    let names: i64 = member_names(st, ty)
+    let types: i64 = member_types(st, ty)
+    let infos: i64 = ivec_get(aggregate_entry(st, ty), 12)
+    let out: i64 = buf_new()
+    buf_push_str(out, "(struct " ++ aggregate_name(st, ty))
+    let mut i: i64 = 0
+    while i < svec_len(names) {
+        let field: String = svec_get(names, i)
+        let field_ty: i64 = ivec_get(types, i)
+        let start: i64 = annotation_arg(st, entry, field)
+        let mut value: String = ""
+        if start >= 0 {
+            value = meta_eval_attribute_expr(st, pos, field_ty, start)
+        } else {
+            let default_start: i64 = ivec_get(ivec_get(infos, i), 1)
+            value = meta_eval_attribute_expr(st, pos, field_ty, default_start)
+        }
+        if str_eq(value, "(void)") {
+            report_error_at(st, pos, "E0815", "annotation `" ++ aggregate_name(st, ty) ++
+                "` is missing field `" ++ field ++ "`")
+        }
+        buf_push_str(out, " " ++ field ++ "=" ++ value)
+        i += 1
+    }
+    buf_push_str(out, ")")
+    return buf_as_str(out)
+}
+
+fn meta_attribute_value(st: CompilerState, pos: i64, ty: i64, subject: i64) -> String {
+    let option: i64 = option_type(st, pos, ty)
+    let entry: i64 = meta_annotation_entry(st, subject, ty)
+    if entry == 0 { return "(wrap none " ++ ty_to_kir(st, option) ++ ")" }
+    return "(wrap some " ++ ty_to_kir(st, option) ++ " " ++ meta_attribute_struct(st, pos, ty, entry) ++ ")"
+}
+
+fn meta_attribute_present(st: CompilerState, subject: i64, name: String) -> bool {
+    return annotation_named(st, subject, name) != 0
+}
+
+fn meta_reg_local(st: CompilerState, pos: i64, name: String, ty: i64, is_mut: i64) -> i64 {
+    let id: i64 = var_count(st)
+    let mut kir_name: String = name
+    while lookup_var(st, kir_name) >= 0 {
+        kir_name = kir_name ++ "$"
+    }
+    if id == svec_len(st.var_names) {
+        let _name: i64 = svec_push(st.var_names, name)
+        let _ty: i64 = ivec_push(st.var_types, ty)
+        let _mut: i64 = ivec_push(st.var_is_mut, is_mut)
+        let _kir: i64 = svec_push(st.var_kir_names, kir_name)
+        let _parameter: i64 = ivec_push(st.var_type_parameters, -1)
+        let _position: i64 = ivec_push(st.var_positions, pos)
+        let _depth: i64 = ivec_push(st.var_depths, read_state_cell(st.scope_depth))
+        let _manager: i64 = ivec_push(st.var_managers, 0)
+        let _arena: i64 = ivec_push(st.var_arena_depths, 0)
+    } else {
+        svec_set(st.var_names, id, name)
+        ivec_set(st.var_types, id, ty)
+        ivec_set(st.var_is_mut, id, is_mut)
+        svec_set(st.var_kir_names, id, kir_name)
+        ivec_set(st.var_type_parameters, id, -1)
+        ivec_set(st.var_positions, id, pos)
+        ivec_set(st.var_depths, id, read_state_cell(st.scope_depth))
+        ivec_set(st.var_managers, id, 0)
+        ivec_set(st.var_arena_depths, id, 0)
+    }
+    write_state_cell(st.var_count, id + 1)
+    return id
+}
+
+fn meta_zero_value(st: CompilerState, ty: i64, depth: i64) -> String {
+    if depth > 8 || ty < 0 { return "" }
+    if ty == 1 { return "(str \"\")" }
+    if ty == 2 { return "(bool 0)" }
+    if ty == 16 { return "(scalar char 0)" }
+    if is_integer_type(ty) { return "(scalar " ++ ty_to_kir(st, ty) ++ " 0)" }
+    if ty == 4 || ty == 15 { return "(scalar " ++ ty_to_kir(st, ty) ++ " 0.0)" }
+    let kind: i64 = aggregate_kind(st, ty)
+    if kind == 4 { return "(wrap none " ++ ty_to_kir(st, ty) ++ ")" }
+    if kind == 20 {
+        let element: String = meta_zero_value(st, type_component(st, ty, 0), depth + 1)
+        if str_eq(element, "") { return "" }
+        return fixed_array_repeat(st, ty, element)
+    }
+    if kind == 1 || kind == 2 {
+        let names: i64 = member_names(st, ty)
+        let types: i64 = member_types(st, ty)
+        let out: i64 = buf_new()
+        buf_push_str(out, "(struct " ++ aggregate_name(st, ty))
+        let mut i: i64 = 0
+        while i < svec_len(names) {
+            let value: String = meta_zero_value(st, ivec_get(types, i), depth + 1)
+            if str_eq(value, "") { return "" }
+            buf_push_str(out, " " ++ svec_get(names, i) ++ "=" ++ value)
+            i += 1
+        }
+        buf_push_str(out, ")")
+        return buf_as_str(out)
+    }
+    return ""
 }
