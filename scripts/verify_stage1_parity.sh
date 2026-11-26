@@ -507,6 +507,7 @@ verify_runtime() {
 }
 
 verify_stdlib_batteries() {
+    verify_stage1 check "$root_dir/std/alloc/alloc.keel" 0
     verify_stage1 check "$root_dir/std/bytes/bytes.keel" 0
     verify_stage1 check "$root_dir/std/collections/collections.keel" 0
     verify_stage1 check "$root_dir/std/http/http.keel" 0

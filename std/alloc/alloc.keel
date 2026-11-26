@@ -1,0 +1,235 @@
+//! Low-level byte allocators (`std.alloc`).
+//!
+//! `std.alloc` is the unsafe byte layer below `std.mem`: it knows about
+//! sizes, alignments, and raw addresses, but nothing about managed objects or
+//! `context.mem`. Every fallible operation returns `Result[..., AllocErr]`.
+//!
+//! The three built-in allocators map to the three roles described by the
+//! stdlib spec: `SystemAllocator` wraps the host allocator, `FixedBufferAllocator`
+//! serves `@no_alloc` code from a caller-owned fixed buffer, and
+//! `FaultInjectAllocator` makes out-of-memory recovery testable.
+
+package std.alloc
+
+extern "c" fn malloc(size: i64) -> i64
+extern "c" fn free(ptr: i64) -> void
+
+// Embedded buffer capacity. Keel has no const-generic trait impls yet, so the
+// in-struct buffer size is fixed and callers with a larger stack region wrap
+// that region explicitly (see `Layout`).
+const BUFFER_BYTES: i64 = 512
+// libc `malloc` already returns storage aligned for any scalar up to 16 bytes.
+const SYSTEM_MAX_ALIGN: i64 = 16
+// Slack reserved in front of an over-aligned system allocation for the raw
+// pointer we need to hand back to `free`.
+const ALIGN_HEADER_BYTES: i64 = 8
+
+pub struct Layout {
+    pub size: i64,
+    pub align: i64,
+}
+
+impl Layout {
+    @no_alloc @pure pub fn of(size: i64, align: i64) -> Layout {
+        return Layout { size: size, align: align }
+    }
+
+    // Power-of-two alignment, non-negative size, no overflow while rounding.
+    @no_alloc @pure pub fn is_valid(self) -> bool {
+        if self.size < 0 || self.align <= 0 || (self.align & (self.align - 1)) != 0 {
+            return false
+        }
+        return layout_round_up(self.size, self.align) >= 0
+    }
+
+    // Size rounded up to the requested alignment, or -1 for an invalid layout.
+    @no_alloc @pure pub fn aligned_size(self) -> i64 {
+        if !self.is_valid() { return -1 }
+        return layout_round_up(self.size, self.align)
+    }
+}
+
+pub enum AllocErr {
+    OutOfMemory,
+    BudgetExceeded,
+    InvalidLayout,
+}
+
+pub trait Allocator {
+    fn alloc(mut self, layout: Layout) -> Result[i64, AllocErr]
+    fn free(mut self, ptr: i64, layout: Layout) -> void
+}
+
+@no_alloc @pure fn layout_round_up(value: i64, align: i64) -> i64 {
+    let sum = value.checked_add(align - 1) orelse { return -1 }
+    if sum < 0 { return -1 }
+    return sum / align * align
+}
+
+// A bump allocator over a fixed buffer embedded in the value itself. Handles are
+// buffer-relative offsets, which keeps the allocator usable from `@no_alloc`
+// code: no heap, no raw pointer arithmetic, and `reset` is a single store.
+pub struct FixedBufferAllocator {
+    storage: [512]u8,
+    used: i64,
+    capacity: i64,
+}
+
+impl FixedBufferAllocator {
+    @no_alloc @pure pub fn create() -> FixedBufferAllocator {
+        return FixedBufferAllocator.over([0 as u8; 512], BUFFER_BYTES)
+    }
+
+    // Adopt a caller-owned buffer. `capacity` may be smaller than the buffer.
+    @no_alloc @pure pub fn over(buffer: [512]u8, capacity: i64) -> FixedBufferAllocator {
+        let mut limit: i64 = capacity
+        if limit < 0 { limit = 0 }
+        if limit > BUFFER_BYTES { limit = BUFFER_BYTES }
+        return FixedBufferAllocator { storage: buffer, used: 0, capacity: limit }
+    }
+
+    @no_alloc @pure pub fn used(self) -> i64 {
+        return self.used
+    }
+
+    @no_alloc @pure pub fn remaining(self) -> i64 {
+        return self.capacity - self.used
+    }
+
+    @no_alloc @pure pub fn capacity(self) -> i64 {
+        return self.capacity
+    }
+
+    @no_alloc pub fn reset(mut self) -> void {
+        self.used = 0
+    }
+
+    // Byte accessors keep the handle space demonstrable without raw pointers.
+    @no_alloc pub fn write_u8(mut self, offset: i64, value: u8) -> void {
+        if offset < 0 || offset >= self.used { return }
+        self.storage[offset] = value
+    }
+
+    @no_alloc @pure pub fn read_u8(self, offset: i64) -> u8 {
+        if offset < 0 || offset >= self.used { return 0 as u8 }
+        return self.storage[offset]
+    }
+}
+
+impl Allocator for FixedBufferAllocator {
+    @no_alloc pub fn alloc(mut self, layout: Layout) -> Result[i64, AllocErr] {
+        if !layout.is_valid() { return Err(AllocErr.InvalidLayout) }
+        let start = layout_round_up(self.used, layout.align)
+        let end = start.checked_add(layout.size) orelse { return Err(AllocErr.OutOfMemory) }
+        if end > self.capacity { return Err(AllocErr.OutOfMemory) }
+        self.used = end
+        return Ok(start)
+    }
+
+    // Bump allocation is reclaimed in bulk with `reset`; single frees are no-ops.
+    @no_alloc pub fn free(mut self, ptr: i64, layout: Layout) -> void {
+        if ptr == 0 { self.used = 0 }
+    }
+}
+
+// Host-backed byte allocator. Useful for ASan/TSan builds and for code that
+// cannot take a `context.mem` dependency.
+pub struct SystemAllocator {
+    live_bytes: i64,
+}
+
+impl SystemAllocator {
+    pub fn create() -> SystemAllocator {
+        return SystemAllocator { live_bytes: 0 }
+    }
+
+    @pure pub fn live_bytes(self) -> i64 {
+        return self.live_bytes
+    }
+}
+
+impl Allocator for SystemAllocator {
+    pub fn alloc(mut self, layout: Layout) -> Result[i64, AllocErr] {
+        if !layout.is_valid() { return Err(AllocErr.InvalidLayout) }
+        if layout.size == 0 { return Ok(0) }
+        if layout.align <= SYSTEM_MAX_ALIGN {
+            let ptr = unsafe { malloc(layout.size) }
+            if ptr == 0 { return Err(AllocErr.OutOfMemory) }
+            self.live_bytes += layout.size
+            return Ok(ptr)
+        }
+        // Over-aligned: reserve room for the header plus up to `align - 1`
+        // bytes of padding, then record the raw pointer just before the
+        // aligned block so `free` can recover it.
+        let slack = layout.align.checked_add(ALIGN_HEADER_BYTES) orelse { return Err(AllocErr.InvalidLayout) }
+        let total = layout.size.checked_add(slack) orelse { return Err(AllocErr.InvalidLayout) }
+        let raw = unsafe { malloc(total) }
+        if raw == 0 { return Err(AllocErr.OutOfMemory) }
+        let aligned = layout_round_up(raw + ALIGN_HEADER_BYTES, layout.align)
+        if aligned <= 0 || aligned + layout.size > raw + total {
+            unsafe { free(raw) }
+            return Err(AllocErr.InvalidLayout)
+        }
+        unsafe { ptr_store[i64](aligned - ALIGN_HEADER_BYTES, 0, raw) }
+        self.live_bytes += total
+        return Ok(aligned)
+    }
+
+    pub fn free(mut self, ptr: i64, layout: Layout) -> void {
+        if ptr == 0 { return }
+        if layout.align <= SYSTEM_MAX_ALIGN {
+            unsafe { free(ptr) }
+            self.live_bytes -= layout.size
+            return
+        }
+        let raw = unsafe { ptr_load[i64](ptr - ALIGN_HEADER_BYTES, 0) }
+        unsafe { free(raw) }
+        self.live_bytes -= layout.size + layout.align + ALIGN_HEADER_BYTES
+    }
+}
+
+// Deterministic fault injection for OOM-recovery tests. `fail_after` counts
+// successful allocations: with `fail_after == 0` every allocation fails, with
+// `fail_after == 2` the third allocation fails. A negative value never fails.
+pub struct FaultInjectAllocator {
+    inner: SystemAllocator,
+    fail_after: i64,
+    attempts: i64,
+    injected: i64,
+}
+
+impl FaultInjectAllocator {
+    pub fn over(inner: SystemAllocator, fail_after: i64) -> FaultInjectAllocator {
+        return FaultInjectAllocator {
+            inner: inner,
+            fail_after: fail_after,
+            attempts: 0,
+            injected: 0,
+        }
+    }
+
+    // A fresh injector over the system allocator that fails on allocation `n`.
+    pub fn failing_at(fail_after: i64) -> FaultInjectAllocator {
+        return FaultInjectAllocator.over(SystemAllocator.create(), fail_after)
+    }
+
+    @pure pub fn attempts(self) -> i64 { return self.attempts }
+    @pure pub fn injected(self) -> i64 { return self.injected }
+    @pure pub fn live_bytes(self) -> i64 { return self.inner.live_bytes() }
+}
+
+impl Allocator for FaultInjectAllocator {
+    pub fn alloc(mut self, layout: Layout) -> Result[i64, AllocErr] {
+        if self.fail_after >= 0 && self.attempts >= self.fail_after {
+            self.attempts += 1
+            self.injected += 1
+            return Err(AllocErr.OutOfMemory)
+        }
+        self.attempts += 1
+        return self.inner.alloc(layout)
+    }
+
+    pub fn free(mut self, ptr: i64, layout: Layout) -> void {
+        self.inner.free(ptr, layout)
+    }
+}
