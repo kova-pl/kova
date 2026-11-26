@@ -1,0 +1,372 @@
+#include "keel/runtime/rt_collections.h"
+#include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_io.h"
+#include "keel/runtime/rt_net_public.h"
+#include "keel/runtime/rt_tls_dyn.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <optional>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+
+namespace {
+
+namespace fs = std::filesystem;
+using namespace std::literals;
+constexpr char payload[]{0, 1, 0, 'K', 'E', 'E', 'L', 0};
+
+void require(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+struct Socket {
+    int64_t fd;
+    explicit Socket(int64_t descriptor) : fd(descriptor) { require(fd >= 0, "open socket"); }
+    ~Socket() { keel_tcp_close(fd); }
+    Socket(const Socket&) = delete;
+    Socket& operator=(const Socket&) = delete;
+    void release() { fd = -1; }
+};
+
+struct Buffer {
+    int64_t handle;
+    explicit Buffer(int64_t capacity) : handle(keel_bytes_create(capacity)) {
+        require(handle != 0, "allocate Bytes");
+    }
+    ~Buffer() { keel_bytes_destroy(handle); }
+    Buffer(const Buffer&) = delete;
+    Buffer& operator=(const Buffer&) = delete;
+};
+
+struct TlsConnection {
+    int64_t handle;
+    TlsConnection(int64_t connection, Socket& socket) : handle(connection) {
+        require(handle > 0, "TLS handshake");
+        socket.release();
+    }
+    ~TlsConnection() {
+        if (handle > 0) keel_tls_close(handle, 1);
+    }
+    TlsConnection(const TlsConnection&) = delete;
+    TlsConnection& operator=(const TlsConnection&) = delete;
+    int32_t close(uint64_t deadline) { return keel_tls_close(std::exchange(handle, 0), deadline); }
+};
+
+uint64_t deadline() { return keel_monotonic_now_ns() + 8000000000ULL; }
+
+void append(Buffer& buffer, std::string_view value) {
+    for (unsigned char byte : value) {
+        require(keel_bytes_push(buffer.handle, byte) == 1, "append byte");
+    }
+}
+
+void test_bytes() {
+    Buffer buffer(1);
+    append(buffer, std::string_view(payload, sizeof(payload)));
+    require(keel_bytes_len(buffer.handle) == sizeof(payload), "binary length");
+    require(keel_bytes_at(buffer.handle, 0) == 0, "binary NUL");
+    require(keel_bytes_at(buffer.handle, -1) == -1, "negative byte index");
+    require(keel_bytes_to_str(buffer.handle) == nullptr, "embedded NUL rejection");
+    require(keel_bytes_append(buffer.handle, buffer.handle) == 1, "self-append");
+    require(keel_bytes_len(buffer.handle) == 2 * sizeof(payload), "self-append length");
+    require(std::memcmp(keel_bytes_data(buffer.handle) + sizeof(payload), payload, sizeof(payload)) == 0,
+            "self-append bytes");
+    const auto slice = keel_bytes_slice(buffer.handle, 3, 7);
+    require(slice != 0 && std::strcmp(keel_bytes_to_str(slice), "KEEL") == 0, "slice makes text");
+    keel_bytes_destroy(slice);
+    require(keel_bytes_slice(buffer.handle, 7, 3) == 0, "invalid slice");
+    require(keel_bytes_create(-1) == 0, "negative capacity");
+
+    for (auto invalid : {"\xc0\x80"sv, "\xe2\x82"sv, "\xed\xa0\x80"sv, "\xf4\x90\x80\x80"sv}) {
+        Buffer text(0);
+        append(text, invalid);
+        require(keel_bytes_valid_text(text.handle) == 0, "invalid UTF-8 rejection");
+    }
+    Buffer utf8(0);
+    require(keel_bytes_append_str(utf8.handle, "Keel \xf0\x9f\x8c\x8a") == 1, "append UTF-8");
+    require(std::strcmp(keel_bytes_to_str(utf8.handle), "Keel \xf0\x9f\x8c\x8a") == 0, "UTF-8 round trip");
+}
+
+void test_network(std::string_view bind_host, std::string_view peer_host, std::string_view connect_host) {
+    Socket listener(keel_tcp_listen_addr(bind_host.data(), 0));
+    const auto port = keel_net_local_port(listener.fd);
+    require(port > 0, "TCP ephemeral port");
+    Socket client(keel_tcp_connect_addr(connect_host.data(), port));
+    Socket server(keel_tcp_accept(listener.fd));
+
+    Buffer output(1);
+    append(output, std::string_view(payload, sizeof(payload)));
+    require(keel_net_send_buffer(client.fd, output.handle) == sizeof(payload), "TCP binary write");
+    Buffer chunk(sizeof(payload));
+    Buffer input(0);
+    while (keel_bytes_len(input.handle) < static_cast<int64_t>(sizeof(payload))) {
+        require(keel_net_recv_buffer(server.fd, chunk.handle) > 0, "TCP binary read");
+        require(keel_bytes_append(input.handle, chunk.handle) == 1, "accumulate TCP chunks");
+    }
+    require(keel_bytes_eq(input.handle, output.handle) == 1, "TCP NUL payload round trip");
+    require(keel_tcp_send_str(server.fd, "x") == 1, "TCP reply");
+    require(keel_net_recv_buffer(client.fd, chunk.handle) == 1 && keel_bytes_at(chunk.handle, 0) == 'x',
+            "TCP reply received");
+
+    Socket sender(keel_udp_bind_addr(peer_host.data(), 0));
+    Socket receiver(keel_udp_bind_addr(bind_host.data(), 0));
+    const auto udp_port = keel_net_local_port(receiver.fd);
+    require(udp_port > 0, "UDP ephemeral port");
+    require(keel_udp_send_to_addr(sender.fd, connect_host.data(), udp_port, "hello", 5) == 5,
+            "UDP send to address");
+    require(std::strcmp(keel_udp_recv_from(receiver.fd, 16), "hello") == 0, "UDP received");
+    require(keel_udp_send_to_addr(receiver.fd, peer_host.data(), keel_net_local_port(sender.fd), "world", 5) == 5,
+            "UDP reply");
+    require(std::strcmp(keel_udp_recv_from(sender.fd, 16), "world") == 0, "UDP reply received");
+}
+
+void test_dns() {
+    const std::string_view addresses = keel_net_resolve_host("localhost", 443);
+    require(addresses.find("127.0.0.1") != std::string_view::npos ||
+            addresses.find("::1") != std::string_view::npos, "offloaded localhost resolution");
+    require(*keel_net_resolve_host("", 0) == '\0', "empty host rejected");
+    require(*keel_net_resolve_host("localhost", 65536) == '\0', "invalid port rejected");
+}
+
+void set_tls_disable(const std::optional<std::string>& value) {
+#if defined(_WIN32)
+    require(_putenv_s("KEEL_TLS_DISABLE", value ? value->c_str() : "") == 0, "set TLS backend override");
+#else
+    const int status = value ? setenv("KEEL_TLS_DISABLE", value->c_str(), 1) : unsetenv("KEEL_TLS_DISABLE");
+    require(status == 0, "set TLS backend override");
+#endif
+}
+
+void test_disabled() {
+    const char* previous = std::getenv("KEEL_TLS_DISABLE");
+    const std::optional<std::string> saved = previous ? std::optional<std::string>(previous) : std::nullopt;
+    set_tls_disable(std::string("1"));
+    require(keel_tls_backend_status() == KEEL_TLS_BACKEND_UNAVAILABLE, "TLS disabled status");
+    require(keel_tls_connect_fd(-1, "localhost", nullptr, 0) == KEEL_TLS_BACKEND_UNAVAILABLE,
+            "disabled TLS client reports typed status");
+    require(keel_tls_accept_fd(-1, "", "", 0) == KEEL_TLS_BACKEND_UNAVAILABLE,
+            "disabled TLS server reports typed status");
+    set_tls_disable(saved);
+}
+
+struct Scratch {
+    fs::path path;
+    Scratch() {
+        std::random_device random;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            path = fs::temp_directory_path() / ("keel-net-tls-" + std::to_string(random()));
+            if (fs::create_directory(path)) {
+#if !defined(_WIN32)
+                fs::permissions(path, fs::perms::owner_all);
+#endif
+                return;
+            }
+        }
+        throw std::runtime_error("create temporary certificate directory");
+    }
+    ~Scratch() {
+        std::error_code error;
+        fs::remove_all(path, error);
+    }
+};
+
+// Inputs are fixed arguments or paths in the private scratch directory.
+std::string quote(std::string_view text) {
+#if defined(_WIN32)
+    return "\"" + std::string(text) + "\"";
+#else
+    std::string result = "'";
+    for (char byte : text) {
+        if (byte == '\'') result += "'\\''";
+        else result += byte;
+    }
+    return result + "'";
+#endif
+}
+
+bool openssl_call(const std::string& program, const fs::path& log,
+                  std::initializer_list<std::string_view> arguments) {
+    // Start with a quoted executable. The leading command token on Windows
+    // also keeps cmd.exe from stripping a pair of quotes around later paths.
+#if defined(_WIN32)
+    std::string command = "call " + quote(program);
+#else
+    std::string command = quote(program);
+#endif
+    for (auto argument : arguments) command += " " + quote(argument);
+    command += " >> " + quote(log.string()) + " 2>&1";
+    return std::system(command.c_str()) == 0;
+}
+
+std::string openssl_cli(const fs::path& log) {
+    constexpr const char* candidates[]{
+#if defined(__APPLE__)
+        "/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl",
+#elif defined(_WIN32)
+        "C:/Program Files/OpenSSL-Win64/bin/openssl.exe",
+#endif
+        "openssl",
+    };
+    for (const char* binary : candidates) {
+        if (openssl_call(binary, log, {"version"})) return binary;
+    }
+    return {};
+}
+
+struct Certificates {
+    std::string ca;
+    std::string leaf;
+    std::string key;
+};
+
+Certificates create_certificates(const fs::path& directory, const fs::path& log, const std::string& openssl) {
+    const auto conf = (directory / "openssl.conf").string();
+    const auto ca = (directory / "ca.pem").string();
+    const auto ca_key = (directory / "ca-key.pem").string();
+    const auto leaf = (directory / "localhost.pem").string();
+    const auto key = (directory / "localhost-key.pem").string();
+    const auto csr = (directory / "localhost.csr").string();
+    std::ofstream script(conf);
+    script << "[req]\ndistinguished_name=dn\n[dn]\n[ca]\n"
+              "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
+              "subjectKeyIdentifier=hash\n"
+              "[server]\nbasicConstraints=critical,CA:FALSE\n"
+              "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n"
+              "subjectAltName=DNS:localhost,IP:127.0.0.1\n";
+    script.close();
+    require(script.good(), "write OpenSSL config");
+    require(openssl_call(openssl, log, {"req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                                       "-sha256", "-config", conf, "-extensions", "ca", "-subj", "/CN=Keel Test CA",
+                                       "-keyout", ca_key, "-out", ca}), "generate test CA");
+    require(openssl_call(openssl, log, {"req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256",
+                                       "-config", conf, "-subj", "/CN=localhost", "-keyout", key, "-out", csr}),
+            "create leaf CSR");
+    require(openssl_call(openssl, log, {"x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key,
+                                       "-set_serial", "2", "-days", "1", "-sha256", "-extfile", conf,
+                                       "-extensions", "server", "-out", leaf}), "sign leaf certificate");
+    return {ca, leaf, key};
+}
+
+void write_tls(int64_t stream, std::string_view bytes, uint64_t until) {
+    while (!bytes.empty()) {
+        const auto count = keel_tls_write(stream, bytes.data(), static_cast<int64_t>(bytes.size()), until);
+        require(count > 0 && static_cast<size_t>(count) <= bytes.size(), "TLS write progress");
+        bytes.remove_prefix(static_cast<size_t>(count));
+    }
+}
+
+std::string read_tls(int64_t stream, size_t size, uint64_t until) {
+    std::string bytes(size, '\0');
+    size_t position = 0;
+    while (position < bytes.size()) {
+        const auto count = keel_tls_read(stream, bytes.data() + position, static_cast<int64_t>(size - position), until);
+        require(count > 0 && static_cast<size_t>(count) <= size - position, "TLS read progress");
+        position += static_cast<size_t>(count);
+    }
+    return bytes;
+}
+
+void test_tls_case(const Certificates& certs, const char* host, const char* ca_file, bool trusted) {
+    Socket listener(keel_tcp_listen_addr("127.0.0.1", 0));
+    Socket client(keel_tcp_connect_addr("127.0.0.1", keel_net_local_port(listener.fd)));
+    const auto until = deadline();
+    std::string transfer;
+    for (int i = 0; i < 8192; ++i) transfer.append(payload, sizeof(payload));
+
+    std::exception_ptr server_failure;
+    std::jthread server([&] {
+        try {
+            Socket peer(keel_tcp_accept(listener.fd));
+            const auto result = keel_tls_accept_fd(peer.fd, certs.leaf.c_str(), certs.key.c_str(), until);
+            if (!trusted) {
+                require(result == KEEL_TLS_HANDSHAKE_FAILED, "server observed rejection alert");
+                return;
+            }
+            TlsConnection stream(result, peer);
+            require(read_tls(stream.handle, transfer.size(), until) == transfer, "server binary TLS payload");
+            write_tls(stream.handle, transfer, until);
+            require(stream.close(until) == KEEL_TLS_OK, "server close_notify");
+        } catch (...) {
+            server_failure = std::current_exception();
+        }
+    });
+
+    const auto result = keel_tls_connect_fd(client.fd, host, ca_file, until);
+    if (trusted) {
+        TlsConnection stream(result, client);
+        write_tls(stream.handle, transfer, until);
+        require(read_tls(stream.handle, transfer.size(), until) == transfer, "client binary TLS echo");
+        char byte = 0;
+        require(keel_tls_read(stream.handle, &byte, 1, until) == 0, "close_notify verified as EOF");
+        (void)stream.close(until);
+    } else {
+        require(result == KEEL_TLS_VERIFICATION_FAILED, "client certificate verification rejection");
+    }
+    server.join();
+    if (server_failure) std::rethrow_exception(server_failure);
+}
+
+void test_tls_timeout(const Certificates& certs) {
+    Socket listener(keel_tcp_listen_addr("127.0.0.1", 0));
+    Socket client(keel_tcp_connect_addr("127.0.0.1", keel_net_local_port(listener.fd)));
+    Socket peer(keel_tcp_accept(listener.fd));
+    const auto until = keel_monotonic_now_ns() + 150000000ULL;
+    require(keel_tls_connect_fd(client.fd, "localhost", certs.ca.c_str(), until) == KEEL_TLS_TIMED_OUT,
+            "handshake timed out waiting for peer");
+}
+
+void test_tls() {
+    if (keel_tls_backend_status() != KEEL_TLS_OK) {
+        std::puts("TLS exchange skipped: OpenSSL 3 backend unavailable");
+        return;
+    }
+    Scratch scratch;
+    const auto log = scratch.path / "openssl.log";
+    const auto openssl = openssl_cli(log);
+    if (openssl.empty()) {
+        std::puts("TLS exchange skipped: OpenSSL CLI unavailable");
+        return;
+    }
+    Certificates certs;
+    try {
+        certs = create_certificates(scratch.path, log, openssl);
+    } catch (const std::exception&) {
+        std::ifstream details(log);
+        std::string line;
+        while (std::getline(details, line)) std::fprintf(stderr, "%s\n", line.c_str());
+        throw;
+    }
+    test_tls_case(certs, "localhost", certs.ca.c_str(), true);
+    test_tls_case(certs, "127.0.0.1", certs.ca.c_str(), true);
+    test_tls_case(certs, "localhost", nullptr, false);
+    test_tls_case(certs, "wrong.localhost", certs.ca.c_str(), false);
+    test_tls_timeout(certs);
+}
+
+} // namespace
+
+int main() {
+    try {
+        test_bytes();
+        test_dns();
+        test_network("0.0.0.0", "127.0.0.1", "localhost");
+        test_network("::", "::1", "::1");
+        test_disabled();
+        test_tls();
+        std::puts("Bytes, public TCP/UDP, DNS, and dynamic TLS tests passed");
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "FAIL: %s\n", error.what());
+        return 1;
+    }
+    return 0;
+}
