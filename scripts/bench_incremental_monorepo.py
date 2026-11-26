@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import statistics
 import subprocess
@@ -34,6 +35,9 @@ PHASES = [
     "llvm_lower_us",
     "llvm_codegen_us",
     "lld_link_us",
+    "cgu_total",
+    "cgu_hits",
+    "cgu_misses",
     "total_us",
 ]
 
@@ -54,6 +58,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--packages", type=int, default=50, help="package count (default: 50)")
     parser.add_argument("--keep-dir", action="store_true", help="keep the generated workspace")
     parser.add_argument("--repeat", type=int, default=1, help="build repetitions (default: 1)")
+    parser.add_argument(
+        "--assert-sub-1s",
+        action="store_true",
+        help="fail unless the leaf-body edit builds in under 1 second",
+    )
     args = parser.parse_args()
     args.keelc = args.keelc or args.keelc_pos
     if not args.keelc:
@@ -235,7 +244,9 @@ def write_workspace(root: Path, package_count: int) -> tuple[list[Path], int]:
     return files, total_lines
 
 
-def run_build(keelc: str, workspace: Path, output: Path) -> tuple[float, dict[str, int]]:
+def run_build(
+    keelc: str, workspace: Path, output: Path, cache_dir: Path
+) -> tuple[float, dict[str, int]]:
     command = [
         keelc,
         "build",
@@ -246,7 +257,10 @@ def run_build(keelc: str, workspace: Path, output: Path) -> tuple[float, dict[st
         "--format=json",
     ]
     started = time.perf_counter()
-    completed = subprocess.run(command, capture_output=True, text=True)
+    environment = os.environ.copy()
+    environment["KEEL_CACHE_DIR"] = str(cache_dir)
+    environment.pop("KEEL_GLOBAL_CACHE_DIR", None)
+    completed = subprocess.run(command, capture_output=True, text=True, env=environment)
     wall_ms = (time.perf_counter() - started) * 1000.0
     if completed.returncode != 0:
         sys.stderr.write(completed.stdout)
@@ -269,8 +283,10 @@ def run_build(keelc: str, workspace: Path, output: Path) -> tuple[float, dict[st
     return wall_ms, timings
 
 
-def median_build(keelc: str, workspace: Path, output: Path, repeat: int) -> tuple[float, dict[str, int]]:
-    runs = [run_build(keelc, workspace, output) for _ in range(repeat)]
+def median_build(
+    keelc: str, workspace: Path, output: Path, cache_dir: Path, repeat: int
+) -> tuple[float, dict[str, int]]:
+    runs = [run_build(keelc, workspace, output, cache_dir) for _ in range(repeat)]
     if repeat == 1:
         return runs[0]
     walls = [wall for wall, _ in runs]
@@ -280,16 +296,18 @@ def median_build(keelc: str, workspace: Path, output: Path, repeat: int) -> tupl
     return statistics.median(walls), timings
 
 
-def markdown_table(cold, leaf, root) -> str:
+def markdown_table(cold, leaf, root, worktree2) -> str:
     rows = [
-        "| Phase | Cold build | Leaf body edit | Root interface edit |",
-        "| :--- | ---: | ---: | ---: |",
-        "| wall_ms | {:.1f} | {:.1f} | {:.1f} |".format(cold[0], leaf[0], root[0]),
+        "| Phase | Cold build | Leaf body edit | Root interface edit | Worktree 2 cold |",
+        "| :--- | ---: | ---: | ---: | ---: |",
+        "| wall_ms | {:.1f} | {:.1f} | {:.1f} | {:.1f} |".format(
+            cold[0], leaf[0], root[0], worktree2[0]
+        ),
     ]
     for phase in PHASES:
         rows.append(
-            "| {} | {} | {} | {} |".format(
-                phase, cold[1][phase], leaf[1][phase], root[1][phase]
+            "| {} | {} | {} | {} | {} |".format(
+                phase, cold[1][phase], leaf[1][phase], root[1][phase], worktree2[1][phase]
             )
         )
     return "\n".join(rows)
@@ -302,20 +320,21 @@ def main() -> int:
         raise SystemExit(f"keelc not found: {keelc}")
 
     workspace = Path(tempfile.mkdtemp(prefix="keel-monorepo-"))
+    workspace2 = Path(tempfile.mkdtemp(prefix="keel-monorepo-worktree2-"))
+    cache = Path(tempfile.mkdtemp(prefix="keel-bench-cache-"))
     try:
         files, total_lines = write_workspace(workspace, args.packages)
         output = workspace / "bin" / "app"
         output.parent.mkdir(parents=True, exist_ok=True)
-        cache = workspace / ".keel-cache"
 
-        cold = median_build(keelc, workspace, output, args.repeat)
+        cold = median_build(keelc, workspace, output, cache, args.repeat)
 
         leaf_file = files[0]
         leaf_text = leaf_file.read_text(encoding="utf-8")
         if "return 3" not in leaf_text:
             raise SystemExit("leaf private-body marker missing")
         leaf_file.write_text(leaf_text.replace("return 3", "return 4", 1), encoding="utf-8")
-        leaf_result = median_build(keelc, workspace, output, args.repeat)
+        leaf_result = median_build(keelc, workspace, output, cache, args.repeat)
 
         root_file = files[-1]
         root_text = root_file.read_text(encoding="utf-8")
@@ -328,14 +347,20 @@ def main() -> int:
             "}\n\n"
         )
         root_file.write_text(root_text.replace(marker, exported + marker, 1), encoding="utf-8")
-        root_result = median_build(keelc, workspace, output, args.repeat)
+        root_result = median_build(keelc, workspace, output, cache, args.repeat)
+
+        shutil.copytree(workspace / "src", workspace2 / "src")
+        shutil.copy2(workspace / "keel.mod", workspace2 / "keel.mod")
+        output2 = workspace2 / "bin" / "app"
+        output2.parent.mkdir(parents=True, exist_ok=True)
+        worktree2 = median_build(keelc, workspace2, output2, cache, args.repeat)
 
         print(
             f"Generated {args.packages} packages, {total_lines} source lines "
             f"({total_lines / args.packages:.0f} LOC/package)."
         )
         print()
-        print(markdown_table(cold, leaf_result, root_result))
+        print(markdown_table(cold, leaf_result, root_result, worktree2))
         print()
         summary = {
             "packages": args.packages,
@@ -344,16 +369,32 @@ def main() -> int:
             "cold": {"wall_ms": round(cold[0], 3), **cold[1]},
             "leaf_body_edit": {"wall_ms": round(leaf_result[0], 3), **leaf_result[1]},
             "root_interface_edit": {"wall_ms": round(root_result[0], 3), **root_result[1]},
+            "worktree2_cold": {"wall_ms": round(worktree2[0], 3), **worktree2[1]},
+            "cache_dir": str(cache),
         }
         print(json.dumps(summary, indent=2, sort_keys=True))
 
-        if cache.exists() and not args.keep_dir:
-            shutil.rmtree(cache, ignore_errors=True)
+        if args.assert_sub_1s:
+            if leaf_result[0] >= 1000.0:
+                raise SystemExit(
+                    f"leaf_body_edit wall {leaf_result[0]:.1f}ms is not under 1000ms"
+                )
+            if worktree2[1]["cgu_total"] <= 0:
+                raise SystemExit("worktree2_cold did not use the CGU cache")
+            if worktree2[1]["cgu_hits"] != worktree2[1]["cgu_total"]:
+                raise SystemExit(
+                    "worktree2_cold did not hit every CGU: "
+                    f"{worktree2[1]['cgu_hits']}/{worktree2[1]['cgu_total']}"
+                )
     finally:
         if args.keep_dir:
             print(f"Workspace kept at {workspace}", file=sys.stderr)
+            print(f"Worktree 2 kept at {workspace2}", file=sys.stderr)
+            print(f"Cache kept at {cache}", file=sys.stderr)
         else:
             shutil.rmtree(workspace, ignore_errors=True)
+            shutil.rmtree(workspace2, ignore_errors=True)
+            shutil.rmtree(cache, ignore_errors=True)
     return 0
 
 

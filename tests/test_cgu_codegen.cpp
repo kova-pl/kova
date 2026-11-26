@@ -12,6 +12,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #if defined(_WIN32)
 #include <process.h>
@@ -108,9 +109,10 @@ struct LinkResult {
 };
 
 LinkResult build_kir(const std::string& kir, const std::filesystem::path& executable,
-                     const char* keep_object, int level = 0) {
+                     const char* keep_object, int level = 0, bool retain_debug = false) {
     const int code = static_cast<int>(keel_backend_link_kir_ex(
-        kir.c_str(), executable.string().c_str(), keep_object, level, 0, nullptr, 0, 0));
+        kir.c_str(), executable.string().c_str(), keep_object, level, 0, nullptr, 0,
+        retain_debug ? 1 : 0));
     LinkResult result;
     result.code = code;
     result.timings = keel_backend_last_timings_json();
@@ -120,6 +122,31 @@ LinkResult build_kir(const std::string& kir, const std::filesystem::path& execut
     result.codegen_ms = static_cast<double>(json_integer(result.timings, "llvm_codegen_us")) / 1000.0;
     return result;
 }
+
+#if defined(__APPLE__)
+std::vector<std::string> debug_map_objects(const std::filesystem::path& executable) {
+    const auto capture = executable.string() + ".nm";
+    const auto command = "nm -ap \"" + executable.string() + "\" > \"" + capture + "\" 2>&1";
+    (void)std::system(command.c_str());
+    const auto text = read_text(capture);
+    std::error_code error;
+    std::filesystem::remove(capture, error);
+
+    std::vector<std::string> objects;
+    std::istringstream lines(text);
+    for (std::string line; std::getline(lines, line);) {
+        const auto marker = line.find(" OSO ");
+        if (marker == std::string::npos) continue;
+        auto path = line.substr(marker + 5);
+        while (!path.empty() && (path.back() == '\r' || path.back() == ' ' || path.back() == '\t'))
+            path.pop_back();
+        const auto start = path.find_first_not_of(" \t");
+        if (start == std::string::npos) continue;
+        objects.push_back(path.substr(start));
+    }
+    return objects;
+}
+#endif
 
 bool has_global_symbol(const std::filesystem::path& object, std::string_view suffix) {
     auto binary = llvm::object::createBinary(object.string());
@@ -215,6 +242,36 @@ ENDFN
           "Stage-1 analyzer probe keeps external linkage");
 }
 
+void test_default_debug_cache(const std::filesystem::path& work,
+                              const std::filesystem::path& cache,
+                              const std::string& kir) {
+    std::error_code error;
+    std::filesystem::remove_all(cache, error);
+
+    const auto executable = work / "debug-default";
+    const auto cold = build_kir(kir, executable, nullptr, 0, true);
+    check(cold.code == 0 && cold.total >= 8,
+          "default Debug build activates sharded CGUs with retained objects");
+    check(cold.hits == 0 && cold.misses == cold.total,
+          "default Debug cold build compiles every retained CGU");
+
+    const auto warm = build_kir(kir, executable, nullptr, 0, true);
+    check(warm.code == 0 && warm.hits == warm.total && warm.misses == 0,
+          "default Debug rebuild hits every retained CGU object");
+
+#if defined(__APPLE__)
+    const auto objects = debug_map_objects(executable);
+    check(objects.size() >= 2, "default Debug executable carries per-CGU N_OSO entries");
+    bool resolvable = !objects.empty();
+    for (const auto& path : objects) {
+        if (!std::filesystem::is_regular_file(path)) resolvable = false;
+    }
+    check(resolvable, "every default Debug N_OSO entry points at a persistent cached .o");
+#else
+    (void)executable;
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -290,6 +347,8 @@ int main() {
     check(changed_exit == changed_single_exit && changed_output == changed_single_output,
           "mutated sharded build matches its single-module build");
     check(changed_output != single_output, "the one-function mutation changes program output");
+
+    test_default_debug_cache(work, cache, original);
 
     std::cout << "CGU cold: total=" << cold.total << " hits=" << cold.hits
               << " misses=" << cold.misses << " codegen_ms=" << cold.codegen_ms << '\n';
