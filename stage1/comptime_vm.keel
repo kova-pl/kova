@@ -1160,8 +1160,10 @@ fn comptime_struct_literal(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, ty: i
             } else {
                 let mut k: i64 = 0
                 while k < count {
-                    comptime_elem_set(st, node, k, comptime_elem_get(st, base.node, k))
-                    ivec_set(seen, k, 1)
+                    if ivec_get(seen, k) != 2 {
+                        comptime_elem_set(st, node, k, comptime_elem_get(st, base.node, k))
+                        ivec_set(seen, k, 1)
+                    }
                     k += 1
                 }
             }
@@ -1183,7 +1185,7 @@ fn comptime_struct_literal(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, ty: i
         let value: ComptimeValue = comptime_expression(vm, frame, 1, true, depth + 1)
         let coerced: ComptimeValue = comptime_coerce(vm, field_pos, ivec_get(types, index), value)
         comptime_elem_set(st, node, index, coerced)
-        ivec_set(seen, index, 1)
+        ivec_set(seen, index, 2)
         if !consume_kind(st, 44) { break }
     }
     let _close: bool = expect_kind(st, 125, "`}` after comptime struct literal")
@@ -1483,6 +1485,16 @@ fn comptime_struct_pattern(vm: ComptimeVM, frame: ComptimeFrame, subject: Compti
     return matched
 }
 
+fn comptime_skip_match_tail(st: CompilerState) {
+    let mut depth: i64 = 1
+    while depth > 0 && peek_kind(st) != 0 {
+        let kind: i64 = peek_kind(st)
+        if kind == 123 { depth += 1 }
+        else if kind == 125 { depth -= 1 }
+        advance(st)
+    }
+}
+
 fn comptime_match(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: i64) -> ComptimeValue {
     let st: CompilerState = vm.st
     let pos: i64 = cur_pos(st)
@@ -1494,7 +1506,7 @@ fn comptime_match(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: i6
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         if consume_kind(st, 44) { continue }
         let base: i64 = read_state_cell(frame.count)
-        let matched: i64 = comptime_pattern(vm, frame, subject, enabled, depth + 1)
+        let matched: i64 = comptime_pattern(vm, frame, subject, enabled && !chosen, depth + 1)
         let mut guard_ok: bool = true
         if consume_kw(st, "if") {
             let guard: ComptimeValue = comptime_expression(vm, frame, 1, enabled && matched != 0 && !chosen, depth + 1)
@@ -1509,6 +1521,11 @@ fn comptime_match(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: i6
         }
         write_state_cell(frame.count, base)
         if read_state_cell(frame.transfer) != 0 {
+            comptime_skip_match_tail(st)
+            return result
+        }
+        if chosen {
+            comptime_skip_match_tail(st)
             return result
         }
         while consume_kind(st, 44) {}
