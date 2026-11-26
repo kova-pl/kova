@@ -588,6 +588,11 @@ verify_stage1_v02() {
     verify_stage1_v02_case check v02_neg_iter_destructure.keel E0202
     verify_stage1_v02_case check v02_neg_capturing_callback.keel E0729
     verify_stage1_v02_case check v02_neg_closure_arena_escape.keel E0707
+    verify_stage1_v02_case check v02_neg_indexed_vec_closure_escape.keel E0707
+    verify_stage1_v02_case check v02_neg_indexed_slice_closure_escape.keel E0707
+    verify_stage1_v02_case check v02_neg_method_receiver_closure_escape.keel E0707
+    verify_stage1_v02_case check v02_neg_method_push_closure_escape.keel E0707
+    verify_stage1_v02_case run v02_pos_closure_arena_placement.keel
     verify_stage1_v02_case run lang2_derive_macros.keel
     verify_stage1_v02_case check v02_neg_derive_display_trait.keel E0827
     verify_stage1_v02_case check v02_neg_derive_json_field.keel E0827

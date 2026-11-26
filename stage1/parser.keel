@@ -1390,6 +1390,23 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
         }
         args = emit_arguments(st, operands)
     }
+    if owner >= 0 {
+        let expressions: i64 = ivec_get(operands, 0)
+        let operand_types: i64 = ivec_get(operands, 2)
+        if svec_len(expressions) > 0 {
+            let receiver_depth: i64 = expression_arena_depth(st, svec_get(expressions, 0))
+            let mut argument: i64 = 1
+            while argument < svec_len(expressions) {
+                let argument_ty: i64 = ivec_get(operand_types, argument)
+                let kind: i64 = aggregate_kind(st, argument_ty)
+                if kind == 12 || kind == 17 {
+                    check_placement_escape(st, pos,
+                        placement_depth(st, argument_ty, svec_get(expressions, argument)), receiver_depth)
+                }
+                argument += 1
+            }
+        }
+    }
     set_last_ty(st, fn_ret(st, id))
     return "(call " ++ svec_get(st.fn_names, id) ++ args ++ ")"
 }
@@ -1537,6 +1554,21 @@ fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, inst
         flow_value_use(st, pos, receiver, receiver_ty, 2)
     }
     let args: String = parse_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands)
+    if instance {
+        let receiver_depth: i64 = expression_arena_depth(st, receiver)
+        let expressions: i64 = ivec_get(operands, 0)
+        let types: i64 = ivec_get(operands, 2)
+        let mut argument: i64 = 1
+        while argument < svec_len(expressions) {
+            let argument_ty: i64 = ivec_get(types, argument)
+            let kind: i64 = aggregate_kind(st, argument_ty)
+            if kind == 12 || kind == 17 {
+                check_placement_escape(st, pos,
+                    placement_depth(st, argument_ty, svec_get(expressions, argument)), receiver_depth)
+            }
+            argument += 1
+        }
+    }
     set_last_ty(st, ret_ty)
     return "(call " ++ target ++ args ++ ")"
 }
@@ -1674,6 +1706,7 @@ fn parse_container_set(st: CompilerState, receiver: String, ty: i64, writable: b
         report_error_at(st, pos, "E0203", "`index_set` requires a mutable receiver")
     }
     if receiver_moves(ivec_get(st.fn_moves, id), name) { flow_value_use(st, pos, receiver, ty, 2) }
+    check_placement_escape(st, pos, placement_depth(st, get_last_ty(st), value), expression_arena_depth(st, receiver))
     let call: String = container_call(st, id, receiver, " " ++ key ++ " " ++ value)
     check_discard(st, pos, call, fn_ret(st, id))
     emit_stmt(st, "EXPR", "expr", " " ++ call)
@@ -2008,6 +2041,32 @@ fn placement_depth(st: CompilerState, ty: i64, value: String) -> i64 {
     i = 0
     while i < var_count(st) {
         let origin: i64 = ivec_get(st.var_managers, i)
+        if origin > depth && contains_expression(value, "(var " ++ var_kir_name(st, i) ++ ")") {
+            depth = origin
+        }
+        i += 1
+    }
+    return depth
+}
+
+// Placement scopes are also recorded on bindings whose static type does not
+// mention a reference (containers keep their storage behind a handle). This
+// separates an outer receiver from one created inside the same arena block.
+fn expression_arena_depth(st: CompilerState, value: String) -> i64 {
+    let values: i64 = read_state_cell(st.placed_refs)
+    let depths: i64 = read_state_cell(st.placement_depths)
+    let mut depth: i64 = 0
+    let mut i: i64 = 0
+    while i < svec_len(values) {
+        let origin: i64 = ivec_get(depths, i)
+        if origin > depth && contains_expression(value, svec_get(values, i)) {
+            depth = origin
+        }
+        i += 1
+    }
+    i = 0
+    while i < var_count(st) {
+        let origin: i64 = ivec_get(st.var_arena_depths, i)
         if origin > depth && contains_expression(value, "(var " ++ var_kir_name(st, i) ++ ")") {
             depth = origin
         }
@@ -2617,6 +2676,9 @@ fn parse_let(st: CompilerState) {
     let name: String = flow_reg_var(st, name_pos, ty, is_mut)
     let manager_depth: i64 = placement_depth(st, ty, init)
     ivec_set(st.var_managers, var_count(st) - 1, manager_depth)
+    let ambient_depth: i64 = read_state_cell(st.ambient_manager_depth)
+    ivec_set(st.var_arena_depths, var_count(st) - 1,
+        if ambient_depth > manager_depth { ambient_depth } else { manager_depth })
     check_placement_escape(st, init_pos, manager_depth, read_state_cell(st.scope_depth))
     ivec_set(st.var_type_parameters, var_count(st) - 1, type_parameter)
     emit_stmt(st, "LET", "let", " " ++ name ++ " " ++ ty_to_kir(st, ty) ++ " " ++ init)
@@ -2780,6 +2842,10 @@ fn parse_assignment(st: CompilerState, op: i64) {
         emit_stmt(st, "UPDATE", "update", " " ++ token_text(st, op_pos) ++ " " ++ place ++ " " ++ value)
         write_fixed_array_places(st, array_places)
         return
+    }
+    if indexed && id >= 0 {
+        check_placement_escape(st, rhs_pos, placement_depth(st, get_last_ty(st), rhs),
+            ivec_get(st.var_arena_depths, id))
     }
     emit_stmt(st, "SET", "set", " " ++ place ++ " " ++ value)
     write_fixed_array_places(st, array_places)
