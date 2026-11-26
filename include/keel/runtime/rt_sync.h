@@ -52,6 +52,7 @@ enum {
  * supply an earlier deadline. Output parameters change only on success,
  * except for explicit lag reporting and the winning select index. */
 typedef struct keel_mpmc_chan keel_mpmc_chan_t;
+/* A zero-capacity channel transfers directly between a sender and receiver. */
 keel_mpmc_chan_t* keel_mpmc_chan_create(size_t capacity);
 /* Close wakes waiters. Destroy requires all callers to have returned. */
 void keel_mpmc_chan_close(keel_mpmc_chan_t* ch);
@@ -158,7 +159,7 @@ typedef struct {
 #define KEEL_SELECT_NO_ARM SIZE_MAX
 /* Explicit cancel/deadline arms report their index. The optional cancellation
  * and deadline arguments apply to the whole selection and report NO_ARM.
- * The first ready resource in array order wins during initial registration. */
+ * Ready resource arms are probed in randomized order. */
 keel_wait_status_t keel_select_wait(const keel_select_arm_t* arms, size_t count,
                                    keel_cancel_state_t* cancel, int64_t deadline_ns,
                                    size_t* winner);

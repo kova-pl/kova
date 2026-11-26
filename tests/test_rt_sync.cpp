@@ -138,18 +138,21 @@ static void test_select_arms() {
         {.kind = KEEL_SELECT_SEND, .as = {.send = {left, 11}}},
         {.kind = KEEL_SELECT_SEND, .as = {.send = {right, 12}}},
     };
-    check(keel_select_wait(both_sends, 2, nullptr, 0, &winner) == KEEL_WAIT_OK && winner == 0,
-          "first ready send wins");
-    check(!keel_mpmc_chan_try_recv(right, nullptr), "losing send enqueues nothing");
-    check(keel_mpmc_chan_try_send(right, 21), "prime second channel");
+    check(keel_select_wait(both_sends, 2, nullptr, 0, &winner) == KEEL_WAIT_OK && winner < 2,
+          "one ready send wins");
+    auto* chosen = both_sends[winner].as.send.channel;
+    auto* other = both_sends[1 - winner].as.send.channel;
+    check(!keel_mpmc_chan_try_recv(other, nullptr), "losing send enqueues nothing");
+    check(keel_mpmc_chan_try_recv(chosen, &value) && value == both_sends[winner].as.send.value,
+          "winning send transfers its payload");
+    check(keel_mpmc_chan_try_send(left, 11), "prime first channel");
     const keel_select_arm_t recv_or_done[]{
         {.kind = KEEL_SELECT_RECV, .as = {.recv = {left, &value}}},
         {.kind = KEEL_SELECT_RECV, .as = {.recv = {right, &value}}},
         {.kind = KEEL_SELECT_COMPLETION, .as = {.completion = &completion}},
     };
     check(keel_select_wait(recv_or_done, 3, nullptr, 0, &winner) == KEEL_WAIT_OK && winner == 0 && value == 11,
-          "first ready receive wins");
-    check(keel_mpmc_chan_try_recv(right, &value) && value == 21, "losing receive leaves message queued");
+          "only ready receive wins");
     std::thread signal([&] { keel_completion_signal(&completion); });
     check(keel_select_wait(recv_or_done, 3, nullptr, after(second), &winner) == KEEL_WAIT_OK && winner == 2,
           "completion arm wakes selection");
@@ -175,6 +178,169 @@ static void test_select_arms() {
           "closed channel wins with closed status");
     keel_mpmc_chan_destroy(left);
     keel_mpmc_chan_destroy(right);
+}
+
+static void test_select_fast_path() {
+    auto* left = keel_mpmc_chan_create(1);
+    auto* right = keel_mpmc_chan_create(1);
+    auto* empty = keel_mpmc_chan_create(1);
+    check(left && right && empty, "create select fairness channels");
+    check(keel_mpmc_chan_try_send(left, 1) && keel_mpmc_chan_try_send(right, 3), "prime ready channels");
+    int64_t value = -1;
+    keel_completion_t completed;
+    keel_completion_init(&completed);
+    keel_completion_signal(&completed);
+    const keel_select_arm_t arms[]{
+        {.kind = KEEL_SELECT_RECV, .as = {.recv = {left, &value}}},
+        {.kind = KEEL_SELECT_RECV, .as = {.recv = {empty, &value}}},
+        {.kind = KEEL_SELECT_RECV, .as = {.recv = {empty, &value}}},
+        {.kind = KEEL_SELECT_RECV, .as = {.recv = {right, &value}}},
+        {.kind = KEEL_SELECT_COMPLETION, .as = {.completion = &completed}},
+    };
+    std::array<int, 5> hits{};
+    size_t winner;
+    for (int i = 0; i < 6'000; ++i) {
+        check(keel_select_wait(arms, 5, nullptr, 0, &winner) == KEEL_WAIT_OK &&
+              (winner == 0 || winner == 3 || winner == 4), "only a ready arm wins");
+        ++hits[winner];
+        if (winner != 4) {
+            check(value == static_cast<int64_t>(winner == 0 ? 1 : 3) &&
+                  keel_mpmc_chan_try_send(arms[winner].as.recv.channel, value),
+                  "winning receive transfers exactly one message");
+        }
+    }
+    for (size_t index : {0, 3, 4}) {
+        check(hits[index] > 1'500 && hits[index] < 2'500, "ready arms win even with uneven spacing");
+    }
+
+    const auto expired = after(-1);
+    const keel_select_arm_t deadline_arms[]{
+        arms[0], arms[4], {.kind = KEEL_SELECT_DEADLINE, .as = {.deadline_ns = expired}},
+    };
+    value = -1;
+    check(keel_select_wait(deadline_arms, 3, nullptr, 0, &winner) == KEEL_SYNC_WAIT_TIMED_OUT &&
+          winner == 2 && value == -1, "expired arm wins before ready channel and completion");
+    keel_cancel_state_t canceled;
+    keel_cancel_init(&canceled, nullptr, 0);
+    keel_cancel_trigger(&canceled);
+    check(keel_select_wait(deadline_arms, 3, &canceled, expired, &winner) == KEEL_SYNC_WAIT_CANCELED &&
+          winner == KEEL_SELECT_NO_ARM && value == -1, "whole cancellation wins before expired deadline");
+    check(keel_mpmc_chan_recv_wait(left, &value, nullptr, expired) == KEEL_SYNC_WAIT_TIMED_OUT &&
+          value == -1, "standalone deadline preserves a ready buffer");
+    check(keel_mpmc_chan_try_recv(left, &value) && value == 1, "interrupted paths leave payload intact");
+    keel_mpmc_chan_destroy(left);
+    keel_mpmc_chan_destroy(right);
+    keel_mpmc_chan_destroy(empty);
+}
+
+static void test_select_rendezvous() {
+    auto* channel = keel_mpmc_chan_create(0);
+    check(channel, "create rendezvous channel");
+    int64_t value = -1;
+    size_t winner;
+    const keel_select_arm_t arms[]{
+        {.kind = KEEL_SELECT_SEND, .as = {.send = {channel, 42}}},
+        {.kind = KEEL_SELECT_RECV, .as = {.recv = {channel, &value}}},
+    };
+    check(!keel_mpmc_chan_try_send(channel, 1) && !keel_mpmc_chan_try_recv(channel, &value),
+          "rendezvous channels cannot buffer");
+    check(keel_select_wait(arms, 2, nullptr, after(2'000'000), &winner) == KEEL_SYNC_WAIT_TIMED_OUT &&
+          winner == KEEL_SELECT_NO_ARM && value == -1, "opposite arms cannot match themselves");
+
+    auto* ws = keel_ws_sched_create(4, 0);
+    check(ws, "create rendezvous scheduler");
+    struct Exchange {
+        const keel_select_arm_t* arms;
+        keel_completion_t parked;
+        keel_cancel_state_t cancel;
+        size_t winner;
+        keel_wait_status_t status;
+    };
+    for (bool receive : {false, true}) {
+        for (int i = 0; i < 16; ++i) {
+            Exchange exchange{arms, {}, {}, KEEL_SELECT_NO_ARM, 0};
+            keel_completion_init(&exchange.parked);
+            keel_cancel_init(&exchange.cancel, nullptr, 0);
+            value = -1;
+            check(keel_ws_sched_spawn(ws, [](void* arg) {
+                auto& ex = *static_cast<Exchange*>(arg);
+                keel_carrier_set_switch_observer(announce_park, &ex.parked);
+                ex.status = keel_select_wait(ex.arms, 2, &ex.cancel, after(second), &ex.winner);
+                keel_carrier_set_switch_observer(nullptr, nullptr);
+            }, &exchange) == KEEL_SPAWN_OK, "spawn rendezvous select");
+            check(keel_completion_wait(&exchange.parked, nullptr, after(second)) == KEEL_WAIT_OK,
+                  "opposite arms are registered before the external peer");
+            std::thread canceler;
+            if (i % 2 != 0) canceler = std::thread([&] { keel_cancel_trigger(&exchange.cancel); });
+            int64_t received = -1;
+            bool committed = receive ? keel_mpmc_chan_try_recv(channel, &received)
+                                     : keel_mpmc_chan_try_send(channel, 70);
+            if (canceler.joinable()) canceler.join();
+            check(keel_ws_sched_wait_idle(ws, after(second)), "rendezvous select exits");
+            if (committed) {
+                check(exchange.status == KEEL_WAIT_OK && exchange.winner == (receive ? 0U : 1U) &&
+                      (receive ? received == 42 && value == -1 : received == -1 && value == 70),
+                      "rendezvous commits both participants once");
+            } else {
+                check(i % 2 != 0 && exchange.status == KEEL_SYNC_WAIT_CANCELED &&
+                      exchange.winner == KEEL_SELECT_NO_ARM && received == -1 && value == -1,
+                      "cancellation leaves both participants untouched");
+            }
+        }
+    }
+    keel_mpmc_chan_close(channel);
+    check(keel_select_wait(arms, 2, nullptr, 0, &winner) == KEEL_SYNC_WAIT_CLOSED && winner < 2,
+          "both directions observe a closed rendezvous channel");
+    keel_ws_sched_destroy(ws);
+    keel_mpmc_chan_destroy(channel);
+}
+
+static void test_select_four_workers() {
+    constexpr int peers = 4;
+    constexpr int items_per_peer = 20'000;
+    constexpr int items = peers * items_per_peer;
+    struct {
+        keel_mpmc_chan_t* channels[2];
+        std::array<std::atomic<unsigned>, items> seen{};
+        int64_t deadline;
+    } stress{{keel_mpmc_chan_create(64), keel_mpmc_chan_create(64)}, {}, after(15 * second)};
+    using Stress = decltype(stress);
+    struct Sender { Stress* stress; int offset; };
+    std::array<Sender, peers> senders;
+    auto* ws = keel_ws_sched_create(4, 0);
+    check(ws && stress.channels[0] && stress.channels[1], "create four-worker select workload");
+    for (int i = 0; i < peers; ++i) {
+        senders[i] = {&stress, i * items_per_peer};
+        check(keel_ws_sched_spawn(ws, [](void* arg) {
+            auto& sender = *static_cast<Sender*>(arg);
+            auto& run = *sender.stress;
+            for (int j = 0; j < items_per_peer; ++j) {
+                const keel_select_arm_t arms[]{
+                    {.kind = KEEL_SELECT_SEND, .as = {.send = {run.channels[0], sender.offset + j}}},
+                    {.kind = KEEL_SELECT_SEND, .as = {.send = {run.channels[1], sender.offset + j}}},
+                };
+                check(keel_select_wait(arms, 2, nullptr, run.deadline, nullptr) == KEEL_WAIT_OK,
+                      "concurrent select sends once");
+            }
+        }, &senders[i]) == KEEL_SPAWN_OK, "spawn concurrent select sender");
+        check(keel_ws_sched_spawn(ws, [](void* arg) {
+            auto& run = *static_cast<Stress*>(arg);
+            int64_t value;
+            const keel_select_arm_t arms[]{
+                {.kind = KEEL_SELECT_RECV, .as = {.recv = {run.channels[0], &value}}},
+                {.kind = KEEL_SELECT_RECV, .as = {.recv = {run.channels[1], &value}}},
+            };
+            for (int j = 0; j < items_per_peer; ++j) {
+                check(keel_select_wait(arms, 2, nullptr, run.deadline, nullptr) == KEEL_WAIT_OK &&
+                      value >= 0 && value < items && run.seen[value].fetch_add(1) == 0,
+                      "concurrent select receives one unique item");
+            }
+        }, &stress) == KEEL_SPAWN_OK, "spawn concurrent select receiver");
+    }
+    check(keel_ws_sched_wait_idle(ws, stress.deadline), "four-worker select workload drains");
+    for (const auto& count : stress.seen) check(count == 1, "select receives every item");
+    keel_ws_sched_destroy(ws);
+    for (auto* channel : stress.channels) keel_mpmc_chan_destroy(channel);
 }
 
 struct SelectRace {
@@ -1138,6 +1304,9 @@ int main() {
     test_cancel_subscriptions();
     test_mpmc_cross_carrier();
     test_select_arms();
+    test_select_fast_path();
+    test_select_rendezvous();
+    test_select_four_workers();
     test_select_races(false);
     test_select_races(true);
     test_abi_select_pre_ready();
