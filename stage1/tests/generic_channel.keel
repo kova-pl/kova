@@ -1,0 +1,92 @@
+import std.sync
+
+struct Small {
+    left: i32,
+    right: u16,
+}
+
+struct Pair {
+    left: i64,
+    right: i64,
+}
+
+enum Message {
+    Payload(Pair),
+    Stop,
+}
+
+fn scalar_slots() {
+    let legacy: Channel = Channel[i64].create(2)
+    defer legacy.destroy()
+    legacy.send(-17) catch |_| { assert_eq(0, 1) }
+    assert_eq(legacy.try_recv() orelse 0, -17)
+
+    let bits = Channel[bool].create(2)
+    defer bits.destroy()
+    bits.send(true) catch |_| { assert_eq(0, 1) }
+    assert_eq(if bits.recv() catch |_| { false } { 1 } else { 0 }, 1)
+
+    let strings = Channel[String].create(2)
+    defer strings.destroy()
+    strings.send("hello") catch |_| { assert_eq(0, 1) }
+    assert_eq(if (strings.try_recv() orelse "") == "hello" { 1 } else { 0 }, 1)
+
+    let small = Channel[Small].create(2)
+    defer small.destroy()
+    small.send(Small { left: -7, right: 55 }) catch |_| { assert_eq(0, 1) }
+    let item = small.try_recv() orelse Small { left: 0, right: 0 }
+    assert_eq(item.left as i64, -7)
+    assert_eq(item.right as i64, 55)
+
+    let refs = Channel[ref Pair].create(2)
+    defer refs.destroy()
+    let original = new Pair { left: 18, right: 24 }
+    refs.send(original) catch |_| { assert_eq(0, 1) }
+    let value = refs.recv() catch |_| { new Pair { left: 0, right: 0 } }
+    assert_eq(value.left + value.right, 42)
+}
+
+fn boxed_slots() {
+    let first: Channel[Pair] = Channel[Pair].create(4)
+    defer first.destroy()
+    let second = Channel[Pair].create(4)
+    defer second.destroy()
+    first.send(Pair { left: 30, right: 12 }) catch |_| { assert_eq(0, 1) }
+
+    let received = select {
+        recv(first) => |out| {
+            let pair = out catch |_| { Pair { left: 0, right: 0 } }
+            pair.left + pair.right
+        },
+        send(second, Pair { left: 1, right: 2 }) => -1,
+    }
+    assert_eq(received, 42)
+    assert_eq(match second.try_recv() { None => 1, _ => 0 }, 1)
+
+    let sent = select { send(first, Pair { left: 22, right: 20 }) => 1 }
+    assert_eq(sent, 1)
+    select { recv(first) => |_| {} }
+
+    first.send(Pair { left: 33, right: 9 }) catch |_| { assert_eq(0, 1) }
+    first.close()
+    let failed = first.send(Pair { left: 0, right: 0 })
+    assert_eq(match failed { Err(SyncErr.Closed) => 1, _ => 0 }, 1)
+    let buffered = first.recv() catch |_| { Pair { left: 0, right: 0 } }
+    assert_eq(buffered.left + buffered.right, 42)
+    let closed = first.recv()
+    assert_eq(match closed { Err(SyncErr.Closed) => 1, _ => 0 }, 1)
+
+    // Destroying a nonempty channel also discards its buffered boxes.
+    second.send(Pair { left: 100, right: 200 }) catch |_| { assert_eq(0, 1) }
+
+    let messages = Channel[Message].create(2)
+    defer messages.destroy()
+    messages.send(Message.Payload(Pair { left: 3, right: 39 })) catch |_| { assert_eq(0, 1) }
+    let payload = messages.try_recv() orelse Message.Stop
+    assert_eq(match payload { Message.Payload(pair) => pair.left + pair.right, _ => 0 }, 42)
+}
+
+fn main() {
+    scalar_slots()
+    boxed_slots()
+}
