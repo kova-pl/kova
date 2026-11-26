@@ -550,6 +550,45 @@ fn parse_slice_literal(st: CompilerState) -> String {
         }
         if !consume_kind(st, 44) { break }
     }
+    if peek_kind(st) == 59 {
+        advance(st)
+        let count_pos: i64 = cur_pos(st)
+        let mut count: i64 = -1
+        if peek_kind(st) == 2 {
+            count = const_decimal_bits(checked_integer_literal_text(st, count_pos, 14, false, "E0202"))
+            advance(st)
+        } else {
+            report_error_at(st, count_pos, "E0202", "array repeat count must be an integer literal")
+        }
+        let _close: bool = expect_kind(st, 93, "`]` after the array repeat length")
+        if !fixed {
+            report_error_at(st, pos, "E0202", "array repeat literals require a fixed array type")
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        if count != type_component(st, expected, 1) {
+            report_error_at(st, pos, "E0202", "array repeat length does not match the array type")
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        if element < 0 { element = type_component(st, expected, 0) }
+        if svec_len(ivec_get(items, 0)) != 1 || count < 0 {
+            report_error_at(st, pos, "E0202", "malformed array repeat literal")
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        coerce_operand(st, items, 0, pos, element, "array repeat")
+        emit_operand_preludes(st, items, -1)
+        let repeated: String = temporary_value(st, element, svec_get(ivec_get(items, 0), 0))
+        let values: i64 = svec_new()
+        let mut i: i64 = 0
+        while i < count {
+            let _value: i64 = svec_push(values, repeated)
+            i += 1
+        }
+        set_last_ty(st, expected)
+        return fixed_array_literal(st, expected, values, 0)
+    }
     let _close: bool = expect_kind(st, 93, "`]` after slice elements")
     if element < 0 { element = 9 }
     if element == 3 {
@@ -680,6 +719,9 @@ fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         let field_pos: i64 = cur_pos(st)
         if consume_kind(st, 20) {
+            if spread >= 0 {
+                report_error_at(st, field_pos, "E0200", "duplicate struct spread")
+            }
             spread = svec_len(fields)
             // KIR evaluates the spread base before any field overrides.
             let after_fields: i64 = flow_current(st)
@@ -691,7 +733,7 @@ fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
             flow_select(st, after_fields)
             let _ok: bool = require_type(st, field_pos, ty, get_last_ty(st), "struct spread")
             let _comma: bool = consume_kind(st, 44)
-            break
+            continue
         }
         let field: String = peek_text(st)
         if !expect_kind(st, 1, "a field name") || !expect_kind(st, 58, "`:` after the field name") {
@@ -746,7 +788,9 @@ fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
     }
     let mut i: i64 = 0
     while i < svec_len(fields) {
-        buf_push_str(out, " " ++ svec_get(fields, i) ++ "=" ++ svec_get(exprs, i))
+        let mut operand: i64 = i
+        if spread >= 0 && i >= spread { operand = i + 1 }
+        buf_push_str(out, " " ++ svec_get(fields, i) ++ "=" ++ svec_get(exprs, operand))
         i += 1
     }
     buf_push_str(out, ")")
