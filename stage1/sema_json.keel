@@ -448,7 +448,8 @@ fn snapshot_locals(st: CompilerState, output: i64) {
         let ty: i64 = ivec_get(st.snapshot_locals, i + 1)
         let name: String = svec_get(st.snapshot_local_strings, i / 4 * 2)
         let owner: String = svec_get(st.snapshot_local_strings, i / 4 * 2 + 1)
-        let file: String = svec_get(st.tok_files, pos)
+        let mut file: String = ""
+        if pos >= 0 { file = svec_get(st.tok_files, pos) }
         let line: i64 = token_line(st, pos)
         let col: i64 = ivec_get(st.tok_cols, pos)
         let length: i64 = str_len(token_text(st, pos))
@@ -495,13 +496,486 @@ fn snapshot_references_json(st: CompilerState) -> String {
     return "[" ++ bmeta_join(output, ",") ++ "]"
 }
 
+// ── Semantic lints ───────────────────────────────────────────────────────────
+
+fn lint_source(st: CompilerState, file: String) -> String {
+    let record: i64 = snapshot_record(st, file)
+    if record == 0 { return "" }
+    return svec_get(ivec_get(record, 0), 0)
+}
+
+fn lint_file_tokens(st: CompilerState, file: String) -> i64 {
+    let bounds: i64 = ivec_new()
+    let mut start: i64 = -1
+    let mut end: i64 = -1
+    let mut i: i64 = 0
+    while i < svec_len(st.tok_files) {
+        if str_eq(svec_get(st.tok_files, i), file) {
+            if start < 0 { start = i }
+            end = i + 1
+        }
+        i += 1
+    }
+    let _start: i64 = ivec_push(bounds, start)
+    let _end: i64 = ivec_push(bounds, end)
+    return bounds
+}
+
+fn lint_line_bounds(st: CompilerState, file: String, line: i64) -> i64 {
+    let bounds: i64 = ivec_new()
+    let record: i64 = snapshot_record(st, file)
+    let lines: i64 = ivec_get(record, 2)
+    let mut start: i64 = 0
+    let mut end: i64 = 0
+    if line >= 1 && line <= ivec_len(lines) { start = ivec_get(lines, line - 1) }
+    if line < ivec_len(lines) {
+        end = ivec_get(lines, line)
+    } else {
+        end = str_len(lint_source(st, file))
+    }
+    let _start: i64 = ivec_push(bounds, start)
+    let _end: i64 = ivec_push(bounds, end)
+    return bounds
+}
+
+fn lint_push(st: CompilerState, output: i64, rule: String, code: String, message: String,
+             file: String, line: i64, col: i64, length: i64,
+             fix_title: String, fix_start: i64, fix_end: i64, fix_replacement: String) {
+    let record: i64 = snapshot_record(st, file)
+    if record == 0 || line < 1 { return }
+    let lines: i64 = ivec_get(record, 2)
+    if line > ivec_len(lines) { return }
+    let offset: i64 = ivec_get(lines, line - 1) + col - 1
+    let _lint: i64 = svec_push(output, "{\"rule\":" ++ bmeta_quote(rule) ++ ",\"code\":" ++ bmeta_quote(code) ++
+        ",\"severity\":\"warning\",\"message\":" ++ bmeta_quote(message) ++
+        ",\"file\":" ++ bmeta_quote(file) ++ ",\"offset\":" ++ i64_text(offset) ++
+        ",\"length\":" ++ i64_text(length) ++ ",\"line\":" ++ i64_text(line) ++
+        ",\"col\":" ++ i64_text(col) ++ ",\"end_line\":" ++ i64_text(line) ++
+        ",\"end_col\":" ++ i64_text(col + length) ++
+        ",\"fix_title\":" ++ bmeta_quote(fix_title) ++ ",\"fix_start\":" ++ i64_text(fix_start) ++
+        ",\"fix_end\":" ++ i64_text(fix_end) ++ ",\"fix_replacement\":" ++ bmeta_quote(fix_replacement) ++ "}")
+}
+
+fn lint_reference_target_count(st: CompilerState, target: i64) -> i64 {
+    let offset: i64 = token_offset(st, target)
+    let mut count: i64 = 0
+    let mut i: i64 = 0
+    while i < ivec_len(st.snapshot_references) {
+        if ivec_get(st.snapshot_references, i + 4) == offset { count += 1 }
+        i += 8
+    }
+    return count
+}
+
+fn lint_local_used(st: CompilerState, target: i64) -> bool {
+    let mut i: i64 = 0
+    while i < ivec_len(st.snapshot_references) {
+        if ivec_get(st.snapshot_references, i + 4) == target &&
+            str_eq(svec_get(st.snapshot_reference_strings, i / 8 * 5 + 4), "local") {
+            return true
+        }
+        i += 8
+    }
+    return false
+}
+
+fn lint_import_used(st: CompilerState, file: String, resolved: String) -> bool {
+    if str_eq(resolved, "") { return false }
+    let mut i: i64 = 0
+    while i < ivec_len(st.snapshot_references) {
+        let strings: i64 = i / 8 * 5
+        let target_file: String = svec_get(st.snapshot_reference_strings, strings + 2)
+        let mut suffix: String = target_file
+        while str_starts_with(suffix, "../") { suffix = str_slice(suffix, 3, str_len(suffix)) }
+        if str_len(suffix) > 0 && str_eq(svec_get(st.snapshot_reference_strings, strings + 1), file) &&
+            lint_ends_with(resolved, suffix) {
+            return true
+        }
+        i += 8
+    }
+    return false
+}
+
+fn lint_ends_with(s: String, suffix: String) -> bool {
+    if str_len(suffix) > str_len(s) { return false }
+    return str_eq(str_slice(s, str_len(s) - str_len(suffix), str_len(s)), suffix)
+}
+
+fn lint_std_file(file: String) -> bool {
+    return str_starts_with(file, "std/") || lint_contains(file, "/std/")
+}
+
+fn lint_contains(s: String, needle: String) -> bool {
+    if str_len(needle) == 0 { return true }
+    let mut i: i64 = 0
+    while i + str_len(needle) <= str_len(s) {
+        if str_eq(str_slice(s, i, i + str_len(needle)), needle) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn lint_assignment(kind: i64) -> bool {
+    return kind == 61 || (kind >= 18 && kind <= 19) || (kind >= 258 && kind <= 265)
+}
+
+fn lint_mutating_method(name: String) -> bool {
+    return str_eq(name, "push") || str_eq(name, "pop") || str_eq(name, "clear") ||
+        str_eq(name, "set") || str_eq(name, "remove") || str_eq(name, "insert") ||
+        str_eq(name, "resize") || str_eq(name, "append") || str_eq(name, "sort") ||
+        str_eq(name, "destroy") || str_eq(name, "close") || str_eq(name, "send") ||
+        str_eq(name, "write") || str_eq(name, "reset") || str_eq(name, "update")
+}
+
+fn lint_mutated(st: CompilerState, name: String, from: i64) -> bool {
+    let file: String = svec_get(st.tok_files, from)
+    let bounds: i64 = lint_file_tokens(st, file)
+    let end: i64 = ivec_get(bounds, 1)
+    let mut i: i64 = from + 1
+    while i < end {
+        if ivec_get(st.tok_kinds, i) == 1 && str_eq(token_text(st, i), name) {
+            let mut j: i64 = i + 1
+            while j + 1 < end && ivec_get(st.tok_kinds, j) == 46 && ivec_get(st.tok_kinds, j + 1) == 1 {
+                if lint_mutating_method(token_text(st, j + 1)) { return true }
+                j += 2
+            }
+            while j < end && ivec_get(st.tok_kinds, j) == 91 {
+                let mut depth: i64 = 1
+                j += 1
+                while j < end && depth > 0 {
+                    if ivec_get(st.tok_kinds, j) == 91 { depth += 1 }
+                    if ivec_get(st.tok_kinds, j) == 93 { depth -= 1 }
+                    j += 1
+                }
+            }
+            if j < end && lint_assignment(ivec_get(st.tok_kinds, j)) { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn lint_closed(st: CompilerState, name: String, from: i64) -> bool {
+    let file: String = svec_get(st.tok_files, from)
+    let bounds: i64 = lint_file_tokens(st, file)
+    let end: i64 = ivec_get(bounds, 1)
+    let mut i: i64 = from
+    while i < end {
+        if ivec_get(st.tok_kinds, i) == 1 && str_eq(token_text(st, i), "defer") {
+            let line: i64 = token_line(st, i)
+            let mut j: i64 = i + 1
+            while j < end && token_line(st, j) == line && j < i + 32 {
+                if ivec_get(st.tok_kinds, j) == 1 && str_eq(token_text(st, j), name) { return true }
+                j += 1
+            }
+        }
+        if ivec_get(st.tok_kinds, i) == 1 && str_eq(token_text(st, i), name) &&
+            i + 2 < end && ivec_get(st.tok_kinds, i + 1) == 46 {
+            let method: String = token_text(st, i + 2)
+            if str_eq(method, "destroy") || str_eq(method, "close") { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn lint_shadowed(st: CompilerState, index: i64) -> bool {
+    let pos: i64 = ivec_get(st.snapshot_locals, index)
+    let name: String = svec_get(st.snapshot_local_strings, index / 4 * 2)
+    let owner: String = svec_get(st.snapshot_local_strings, index / 4 * 2 + 1)
+    let depth: i64 = ivec_get(st.snapshot_locals, index + 3)
+    let mut i: i64 = 0
+    while i < index {
+        if str_eq(svec_get(st.snapshot_local_strings, i / 4 * 2), name) &&
+            str_eq(svec_get(st.snapshot_local_strings, i / 4 * 2 + 1), owner) &&
+            ivec_get(st.snapshot_locals, i + 3) < depth {
+            return true
+        }
+        i += 4
+    }
+    return false
+}
+
+fn lint_unused_imports(st: CompilerState, output: i64) {
+    let mut f: i64 = 0
+    while f < svec_len(st.snapshot_files) {
+        let file: String = svec_get(st.snapshot_files, f)
+        let record: i64 = ivec_get(st.snapshot_file_records, f)
+        let imports: i64 = ivec_get(record, 1)
+        let mut i: i64 = 0
+        while i < svec_len(imports) {
+            let positions: i64 = ivec_get(record, 3)
+            let resolved: String = svec_get(ivec_get(record, 4), i)
+            let alias: String = svec_get(ivec_get(record, 5), i)
+            let start: i64 = ivec_get(positions, i * 2)
+            let mut used: bool = lint_import_used(st, file, resolved)
+            if str_eq(resolved, "") && !str_eq(alias, "") {
+                let bounds: i64 = lint_file_tokens(st, file)
+                let mut t: i64 = ivec_get(bounds, 0)
+                while t < ivec_get(bounds, 1) {
+                    if ivec_get(st.tok_kinds, t) == 1 && str_eq(token_text(st, t), alias) && token_offset(st, t) > token_offset(st, start) {
+                        used = true
+                    }
+                    t += 1
+                }
+            }
+            if !used {
+                let path: String = svec_get(imports, i)
+                let line: i64 = token_line(st, start)
+                let col: i64 = ivec_get(st.tok_cols, start)
+                let length: i64 = str_len(token_text(st, start))
+                let line_bounds: i64 = lint_line_bounds(st, file, line)
+                lint_push(st, output, "unused_imports", "W0101", "unused import `" ++ path ++ "`",
+                    file, line, col, length, "Remove unused import `" ++ path ++ "`",
+                    ivec_get(line_bounds, 0), ivec_get(line_bounds, 1), "")
+            }
+            i += 1
+        }
+        f += 1
+    }
+}
+
+fn lint_unused_variables(st: CompilerState, output: i64) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.snapshot_locals) {
+        let pos: i64 = ivec_get(st.snapshot_locals, i)
+        let name: String = svec_get(st.snapshot_local_strings, i / 4 * 2)
+        let offset: i64 = token_offset(st, pos)
+        if !str_eq(name, "_") && !str_starts_with(name, "_") && !lint_local_used(st, offset) {
+            let mut file: String = ""
+            if pos >= 0 { file = svec_get(st.tok_files, pos) }
+            let line: i64 = token_line(st, pos)
+            let col: i64 = ivec_get(st.tok_cols, pos)
+            let length: i64 = str_len(name)
+            lint_push(st, output, "unused_variables", "W0102", "unused variable `" ++ name ++ "`",
+                file, line, col, length, "Prefix unused variable with `_`", offset, offset, "_")
+        }
+        i += 4
+    }
+}
+
+fn lint_unused_mut(st: CompilerState, output: i64) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.snapshot_locals) {
+        let pos: i64 = ivec_get(st.snapshot_locals, i)
+        let name: String = svec_get(st.snapshot_local_strings, i / 4 * 2)
+        if ivec_get(st.snapshot_locals, i + 2) != 0 && !str_eq(name, "_") && !str_starts_with(name, "_") &&
+            !lint_mutated(st, name, pos) {
+            let file: String = svec_get(st.tok_files, pos)
+            let line: i64 = token_line(st, pos)
+            let col: i64 = ivec_get(st.tok_cols, pos)
+            let mut start: i64 = token_offset(st, pos)
+            if pos > 0 && str_eq(token_text(st, pos - 1), "mut") { start = token_offset(st, pos - 1) }
+            lint_push(st, output, "unused_mut", "W0103", "variable `" ++ name ++ "` does not need to be mutable",
+                file, line, col, str_len(name), "Remove `mut`", start, token_offset(st, pos), "")
+        }
+        i += 4
+    }
+}
+
+fn lint_dead_code(st: CompilerState, output: i64) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.declarations) {
+        let declaration: i64 = ivec_get(st.declarations, i)
+        let id: i64 = ivec_get(declaration, 0)
+        let name: String = svec_get(st.fn_names, id)
+        let flags: i64 = ivec_get(st.fn_flags, id)
+        let pos: i64 = ivec_get(st.fn_positions, id)
+        let mut file: String = ""
+        if pos >= 0 { file = svec_get(st.tok_files, pos) }
+        if pos >= 0 && !lint_std_file(file) && !has_decl_flag(flags, 16) && !is_extern_c(flags) && !str_eq(name, "main") &&
+            !lint_contains(name, "$") && function_annotation(st, id, "export") == 0 &&
+            lint_reference_target_count(st, pos) == 0 {
+            lint_push(st, output, "dead_code", "W0104", "function `" ++ name ++ "` is never used",
+                file, token_line(st, pos), ivec_get(st.tok_cols, pos), str_len(name), "", 0, 0, "")
+        }
+        i += 1
+    }
+    i = 0
+    let table: i64 = aggregate_table(st)
+    while i < ivec_len(table) {
+        let entry: i64 = ivec_get(table, i)
+        let kind: i64 = ivec_get(entry, 1)
+        if kind >= 1 && kind <= 3 {
+            let pos: i64 = ivec_get(entry, 0)
+            let name: String = token_text(st, pos)
+            let file: String = svec_get(st.tok_files, pos)
+            if pos >= 0 && !lint_std_file(file) && !has_decl_flag(ivec_get(entry, 7), 16) && !lint_contains(name, "$") &&
+                lint_reference_target_count(st, pos) == 0 {
+                lint_push(st, output, "dead_code", "W0104", "type `" ++ name ++ "` is never used",
+                    file, token_line(st, pos), ivec_get(st.tok_cols, pos), str_len(name), "", 0, 0, "")
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.comptime_constants) {
+        let entry: i64 = ivec_get(st.comptime_constants, i)
+        let pos: i64 = ivec_get(entry, 0)
+        let name: String = token_text(st, pos)
+        let file: String = svec_get(st.tok_files, pos)
+        if !lint_std_file(file) && !has_decl_flag(ivec_get(entry, 6), 16) && lint_reference_target_count(st, pos) == 0 {
+            lint_push(st, output, "dead_code", "W0104", "constant `" ++ name ++ "` is never used",
+                file, token_line(st, pos), ivec_get(st.tok_cols, pos), str_len(name), "", 0, 0, "")
+        }
+        i += 1
+    }
+}
+
+fn lint_unreachable(st: CompilerState, output: i64) {
+    let mut f: i64 = 0
+    while f < svec_len(st.snapshot_files) {
+        let file: String = svec_get(st.snapshot_files, f)
+        let bounds: i64 = lint_file_tokens(st, file)
+        let start: i64 = ivec_get(bounds, 0)
+        let end: i64 = ivec_get(bounds, 1)
+        let mut depth: i64 = 0
+        let mut i: i64 = start
+        while i < end {
+            let kind: i64 = ivec_get(st.tok_kinds, i)
+            if kind == 123 { depth += 1 }
+            if kind == 125 { depth -= 1 }
+            if kind == 1 {
+                let keyword: String = token_text(st, i)
+                if str_eq(keyword, "return") || str_eq(keyword, "break") || str_eq(keyword, "continue") {
+                    let line: i64 = token_line(st, i)
+                    let mut j: i64 = i + 1
+                    let mut nested: i64 = depth
+                    while j < end {
+                        let next: i64 = ivec_get(st.tok_kinds, j)
+                        if next == 123 { nested += 1 }
+                        if next == 125 {
+                            if nested == depth { break }
+                            nested -= 1
+                        }
+                        let starts_statement: bool = next == 1 || next == 2 || next == 3 || next == 4 ||
+                            next == 5 || next == 40 || next == 64 || next == 91
+                        if nested == depth && token_line(st, j) > line && starts_statement {
+                            lint_push(st, output, "unreachable_code", "W0105", "unreachable statement",
+                                file, token_line(st, j), ivec_get(st.tok_cols, j),
+                                str_len(token_text(st, j)), "", 0, 0, "")
+                            break
+                        }
+                        j += 1
+                    }
+                }
+            }
+            i += 1
+        }
+        f += 1
+    }
+}
+
+fn lint_shadowed_bindings(st: CompilerState, output: i64) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.snapshot_locals) {
+        let name: String = svec_get(st.snapshot_local_strings, i / 4 * 2)
+        if !str_eq(name, "_") && !str_starts_with(name, "_") && lint_shadowed(st, i) {
+            let pos: i64 = ivec_get(st.snapshot_locals, i)
+            let file: String = svec_get(st.tok_files, pos)
+            lint_push(st, output, "shadowed_binding", "W0106", "binding `" ++ name ++ "` shadows an outer binding",
+                file, token_line(st, pos), ivec_get(st.tok_cols, pos), str_len(name), "", 0, 0, "")
+        }
+        i += 4
+    }
+}
+
+fn lint_redundant_concat(st: CompilerState, output: i64) {
+    let mut f: i64 = 0
+    while f < svec_len(st.snapshot_files) {
+        let file: String = svec_get(st.snapshot_files, f)
+        let bounds: i64 = lint_file_tokens(st, file)
+        let start: i64 = ivec_get(bounds, 0)
+        let end: i64 = ivec_get(bounds, 1)
+        let mut i: i64 = start
+        while i + 2 < end {
+            if ivec_get(st.tok_kinds, i) == 3 && str_eq(token_text(st, i), "") &&
+                str_eq(token_text(st, i + 1), "++") {
+                let fix_start: i64 = token_offset(st, i)
+                let fix_end: i64 = token_offset(st, i + 2)
+                lint_push(st, output, "redundant_concat", "W0107", "redundant concatenation with an empty string",
+                    file, token_line(st, i), ivec_get(st.tok_cols, i), 2,
+                    "Remove the empty string", fix_start, fix_end, "")
+            } else if str_eq(token_text(st, i), "++") && ivec_get(st.tok_kinds, i + 1) == 3 &&
+                str_eq(token_text(st, i + 1), "") {
+                let fix_start: i64 = token_offset(st, i)
+                let fix_end: i64 = token_offset(st, i + 1) + 2
+                lint_push(st, output, "redundant_concat", "W0107", "redundant concatenation with an empty string",
+                    file, token_line(st, i), ivec_get(st.tok_cols, i), 2,
+                    "Remove the empty string", fix_start, fix_end, "")
+            }
+            i += 1
+        }
+        f += 1
+    }
+}
+
+fn lint_unclosed_resources(st: CompilerState, output: i64) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.snapshot_locals) {
+        let pos: i64 = ivec_get(st.snapshot_locals, i)
+        let ty: i64 = ivec_get(st.snapshot_locals, i + 1)
+        let name: String = svec_get(st.snapshot_local_strings, i / 4 * 2)
+        let kind: i64 = aggregate_kind(st, ty)
+        if kind >= 1 && kind <= 3 && !str_eq(name, "_") && !str_starts_with(name, "_") &&
+            (lookup_fn(st, method_name(st, ty, "destroy")) >= 0 || lookup_fn(st, method_name(st, ty, "close")) >= 0) &&
+            !lint_closed(st, name, pos) {
+            let file: String = svec_get(st.tok_files, pos)
+            lint_push(st, output, "unclosed_resource", "W0108",
+                "resource `" ++ name ++ "` is not explicitly closed",
+                file, token_line(st, pos), ivec_get(st.tok_cols, pos), str_len(name), "", 0, 0, "")
+        }
+        i += 4
+    }
+}
+
+fn lint_must_use(st: CompilerState, output: i64) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.must_use_sites) {
+        let pos: i64 = ivec_get(st.must_use_sites, i)
+        let name: String = token_text(st, pos)
+        lint_push(st, output, "must_use", "W0109", "unused value produced by `" ++ name ++ "`",
+            svec_get(st.tok_files, pos), token_line(st, pos), ivec_get(st.tok_cols, pos),
+            str_len(name), "", 0, 0, "")
+        i += 1
+    }
+}
+
+fn lint_deprecated(st: CompilerState, output: i64) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.deprecated_sites) {
+        let pos: i64 = ivec_get(st.deprecated_sites, i)
+        let name: String = svec_get(st.deprecated_names, i)
+        lint_push(st, output, "deprecated", "W0110", "call to deprecated function `" ++ name ++ "`",
+            svec_get(st.tok_files, pos), token_line(st, pos), ivec_get(st.tok_cols, pos),
+            str_len(name), "", 0, 0, "")
+        i += 1
+    }
+}
+
+fn snapshot_lints(st: CompilerState) -> String {
+    let output: i64 = svec_new()
+    if read_state_cell(st.emit_lints) == 0 { return "[]" }
+    lint_unused_imports(st, output)
+    lint_unused_variables(st, output)
+    lint_unused_mut(st, output)
+    lint_dead_code(st, output)
+    lint_unreachable(st, output)
+    lint_shadowed_bindings(st, output)
+    lint_redundant_concat(st, output)
+    lint_unclosed_resources(st, output)
+    lint_must_use(st, output)
+    lint_deprecated(st, output)
+    return "[" ++ bmeta_join(output, ",") ++ "]"
+}
+
 fn semantic_snapshot(st: CompilerState) -> String {
     return "{\"schema_version\":" ++ i64_text(read_state_cell(st.snapshot_schema)) ++
         ",\"files\":" ++ snapshot_files_json(st) ++
         ",\"symbols\":" ++ snapshot_symbols(st) ++
         ",\"references\":" ++ snapshot_references_json(st) ++
         ",\"diagnostics\":" ++ snapshot_diagnostics(st, false) ++
-        ",\"lints\":[]}"
+        ",\"lints\":" ++ snapshot_lints(st) ++ "}"
 }
 
 fn diagnostic_json(st: CompilerState, path: String) -> String {
