@@ -254,131 +254,300 @@ void keel_conn_pool_release(keel_conn_pool_t* pool, int slot_idx, void (*destroy
     }
 }
 
-#if !defined(_WIN32)
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
+#if defined(_WIN32)
+typedef SOCKET keel_socket_t;
+typedef int keel_socklen_t;
+#define KEEL_INVALID_SOCKET INVALID_SOCKET
+static int socket_error(void) { return WSAGetLastError(); }
+static bool socket_interrupted(int error) { return error == WSAEINTR; }
+static bool socket_would_block(int error) { return error == WSAEWOULDBLOCK; }
+static bool socket_connecting(int error) { return error == WSAEINPROGRESS || error == WSAEALREADY; }
+static void socket_close_native(keel_socket_t fd) { closesocket(fd); }
+static bool socket_nonblocking(keel_socket_t fd) {
+    u_long enabled = 1;
+    return ioctlsocket(fd, FIONBIO, &enabled) == 0;
+}
 #else
-static void keel_wsa_ensure_init(void) {
-    static bool wsa_inited = false;
-    if (!wsa_inited) {
-        WSADATA wsa;
-        if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) wsa_inited = true;
-    }
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+typedef int keel_socket_t;
+typedef socklen_t keel_socklen_t;
+#define KEEL_INVALID_SOCKET (-1)
+static int socket_error(void) { return errno; }
+static bool socket_interrupted(int error) { return error == EINTR; }
+static bool socket_would_block(int error) { return error == EAGAIN || error == EWOULDBLOCK; }
+static bool socket_connecting(int error) { return error == EINPROGRESS || error == EALREADY; }
+static void socket_close_native(keel_socket_t fd) { close(fd); }
+static bool socket_nonblocking(keel_socket_t fd) {
+    int flags = fcntl(fd, F_GETFL);
+    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 #endif
 
-/* Thin OS TCP socket primitives for pure-Keel std.net */
-int64_t keel_tcp_listen_loopback(int64_t port_out_hint) {
-    (void)port_out_hint;
-#if defined(_WIN32)
-    keel_wsa_ensure_init();
-    SOCKET fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd == INVALID_SOCKET) return -1;
-    int opt = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+#if defined(MSG_NOSIGNAL)
+#define KEEL_SEND_FLAGS MSG_NOSIGNAL
 #else
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    int opt = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#define KEEL_SEND_FLAGS 0
 #endif
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
+
+#define KEEL_SOCKET_READ_LIMIT (16 * 1024 * 1024)
+#define KEEL_UDP_PAYLOAD_LIMIT 65507
+
+static keel_reactor_t* default_reactor;
+
+#if defined(_WIN32)
+static INIT_ONCE default_reactor_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK init_default_reactor(PINIT_ONCE once, PVOID arg, PVOID* context) {
+    (void)once; (void)arg; (void)context;
+    default_reactor = keel_reactor_create();
+    return TRUE;
+}
+keel_reactor_t* keel_default_reactor(void) {
+    return InitOnceExecuteOnce(&default_reactor_once, init_default_reactor, NULL, NULL)
+           ? default_reactor : NULL;
+}
+#else
+static pthread_once_t default_reactor_once = PTHREAD_ONCE_INIT;
+static void init_default_reactor(void) { default_reactor = keel_reactor_create(); }
+keel_reactor_t* keel_default_reactor(void) {
+    return pthread_once(&default_reactor_once, init_default_reactor) == 0 ? default_reactor : NULL;
+}
+#endif
+
+static bool socket_wait(keel_socket_t fd, unsigned events) {
+    // The reactor uses the current cancellation token's deadline when set.
+    return keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)fd, events,
+                                keel_cancel_current(), 0) == KEEL_IO_OK;
+}
+
+static bool socket_set_option(keel_socket_t fd, int level, int option) {
+    const int enabled = 1;
+    return setsockopt(fd, level, option, (const char*)&enabled, sizeof(enabled)) == 0;
+}
+
+static bool socket_configure_stream(keel_socket_t fd) {
+#if defined(SO_NOSIGPIPE)
+    if (!socket_set_option(fd, SOL_SOCKET, SO_NOSIGPIPE)) return false;
+#endif
+    return socket_set_option(fd, IPPROTO_TCP, TCP_NODELAY);
+}
+
+static struct sockaddr_in loopback_address(int64_t port) {
+    struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(0);  // ephemeral free port
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 8) != 0) {
-#if defined(_WIN32)
-        closesocket(fd);
-#else
-        close(fd);
-#endif
-        return -1;
+    addr.sin_port = htons((uint16_t)port);
+    return addr;
+}
+
+static keel_socket_t open_loopback_socket(int type) {
+    if (!keel_default_reactor()) return KEEL_INVALID_SOCKET;
+    keel_socket_t fd = socket(AF_INET, type, 0);
+    if (fd != KEEL_INVALID_SOCKET && !socket_nonblocking(fd)) {
+        socket_close_native(fd);
+        return KEEL_INVALID_SOCKET;
     }
-    return (int64_t)fd;
+    return fd;
+}
+
+int64_t keel_tcp_listen_loopback(int64_t port_hint) {
+    (void)port_hint;  // The legacy TCP listener always chooses an ephemeral port.
+    keel_socket_t fd = open_loopback_socket(SOCK_STREAM);
+    if (fd == KEEL_INVALID_SOCKET) return -1;
+    struct sockaddr_in addr = loopback_address(0);
+    if (socket_set_option(fd, SOL_SOCKET, SO_REUSEADDR) &&
+        bind(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0 && listen(fd, SOMAXCONN) == 0) {
+        return (int64_t)fd;
+    }
+    socket_close_native(fd);
+    return -1;
 }
 
 int64_t keel_tcp_local_port(int64_t fd) {
     struct sockaddr_in addr;
-    socklen_t len = sizeof(addr);
-#if defined(_WIN32)
-    if (getsockname((SOCKET)fd, (struct sockaddr*)&addr, &len) != 0) return -1;
-#else
-    if (getsockname((int)fd, (struct sockaddr*)&addr, &len) != 0) return -1;
-#endif
+    keel_socklen_t len = sizeof(addr);
+    if (fd < 0 || getsockname((keel_socket_t)fd, (struct sockaddr*)&addr, &len) != 0) return -1;
     return (int64_t)ntohs(addr.sin_port);
 }
 
 int64_t keel_tcp_connect_loopback(int64_t port) {
-#if defined(_WIN32)
-    keel_wsa_ensure_init();
-    SOCKET fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd == INVALID_SOCKET) return -1;
-#else
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-#endif
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons((uint16_t)port);
-    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-#if defined(_WIN32)
-        closesocket(fd);
-#else
-        close(fd);
-#endif
-        return -1;
+    if (port <= 0 || port > UINT16_MAX) return -1;
+    keel_socket_t fd = open_loopback_socket(SOCK_STREAM);
+    if (fd == KEEL_INVALID_SOCKET) return -1;
+    struct sockaddr_in addr = loopback_address(port);
+    if (!socket_configure_stream(fd)) goto failed;
+    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) return (int64_t)fd;
+    int error = socket_error();
+    if (socket_connecting(error) || socket_would_block(error) || socket_interrupted(error)) {
+        keel_socklen_t len = sizeof(error);
+        if (socket_wait(fd, KEEL_REACTOR_WRITE) &&
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&error, &len) == 0 && error == 0) {
+            return (int64_t)fd;
+        }
     }
-    return (int64_t)fd;
+failed:
+    keel_tcp_close((int64_t)fd);
+    return -1;
 }
 
 int64_t keel_tcp_accept(int64_t listen_fd) {
-#if defined(_WIN32)
-    SOCKET cfd = accept((SOCKET)listen_fd, NULL, NULL);
-    return cfd == INVALID_SOCKET ? -1 : (int64_t)cfd;
-#else
-    int cfd = accept((int)listen_fd, NULL, NULL);
-    return (int64_t)cfd;
-#endif
+    if (listen_fd < 0) return -1;
+    keel_socket_t fd = (keel_socket_t)listen_fd;
+    for (;;) {
+        keel_socket_t accepted = accept(fd, NULL, NULL);
+        if (accepted != KEEL_INVALID_SOCKET) {
+            if (socket_nonblocking(accepted) && socket_configure_stream(accepted)) {
+                return (int64_t)accepted;
+            }
+            socket_close_native(accepted);
+            return -1;
+        }
+        int error = socket_error();
+        if (socket_interrupted(error)) continue;
+        if (!socket_would_block(error) || !socket_wait(fd, KEEL_REACTOR_READ)) return -1;
+    }
 }
 
-int64_t keel_tcp_send_str(int64_t fd, const char* s) {
-    if (fd < 0 || !s) return -1;
-    size_t len = strlen(s);
+int64_t keel_tcp_send_bytes(int64_t fd, const char* data, int64_t len) {
+    if (fd < 0 || len < 0 || (uint64_t)len > SIZE_MAX || (!data && len > 0)) return -1;
+    int64_t sent = 0;
+    while (sent < len) {
+        int count = len - sent > INT_MAX ? INT_MAX : (int)(len - sent);
+        int64_t n = send((keel_socket_t)fd, data + sent, count, KEEL_SEND_FLAGS);
+        if (n > 0) {
+            sent += n;
+        } else {
+            if (n == 0) return -1;
+            int error = socket_error();
+            if (socket_interrupted(error)) continue;
+            if (!socket_would_block(error) || !socket_wait((keel_socket_t)fd, KEEL_REACTOR_WRITE)) {
+                return -1;
+            }
+        }
+    }
+    return sent;
+}
+
+int64_t keel_tcp_send_str(int64_t fd, const char* text) {
+    return text ? keel_tcp_send_bytes(fd, text, (int64_t)strlen(text)) : -1;
+}
+
+int64_t keel_tcp_recv_bytes(int64_t fd, char* data, int64_t len, int32_t peek) {
+    if (fd < 0 || len < 0 || (!data && len > 0)) return -1;
+    if (len == 0) return 0;
+    int count = len > INT_MAX ? INT_MAX : (int)len;
+    for (;;) {
+        int64_t n = recv((keel_socket_t)fd, data, count, peek ? MSG_PEEK : 0);
+        if (n >= 0) return n;
+        int error = socket_error();
+        if (socket_interrupted(error)) continue;
+        if (!socket_would_block(error) || !socket_wait((keel_socket_t)fd, KEEL_REACTOR_READ)) return -1;
+    }
+}
+
+static size_t socket_readable_size(keel_socket_t fd) {
 #if defined(_WIN32)
-    int n = send((SOCKET)fd, s, (int)len, 0);
-    return (int64_t)n;
+    u_long pending;
+    if (ioctlsocket(fd, FIONREAD, &pending) == 0 && pending > 0) return (size_t)pending;
 #else
-    ssize_t n = send((int)fd, s, len, 0);
-    return (int64_t)n;
+    int pending;
+    if (ioctl(fd, FIONREAD, &pending) == 0 && pending > 0) return (size_t)pending;
 #endif
+    return 1;
+}
+
+const char* keel_tcp_recv_chunk(int64_t fd, int64_t max_bytes) {
+    if (fd < 0 || max_bytes <= 0) return "";
+    if (max_bytes > KEEL_SOCKET_READ_LIMIT) max_bytes = KEEL_SOCKET_READ_LIMIT;
+    // Probe before allocating. This avoids a full budget charge for a small
+    // chunk or for EOF, even when the caller passes a large bound.
+    char first;
+    if (keel_tcp_recv_bytes(fd, &first, 1, 1) <= 0) return "";
+    size_t capacity = socket_readable_size((keel_socket_t)fd);
+    if (capacity > (size_t)max_bytes) capacity = (size_t)max_bytes;
+    char* out = keel_rt_alloc_cstr(capacity);
+    if (!out) return "";
+    int64_t n = keel_tcp_recv_bytes(fd, out, (int64_t)capacity, 0);
+    if (n <= 0) {
+        if (!keel_mem_has_scoped_arena()) free(out);
+        return "";
+    }
+    out[n] = '\0';
+    return out;
 }
 
 const char* keel_tcp_recv_str(int64_t fd, int64_t max_bytes) {
-    if (fd < 0 || max_bytes <= 0) return "";
-    if (max_bytes > 4096) max_bytes = 4096;
-    char* buf = (char*)malloc((size_t)max_bytes + 1);
-    if (!buf) return "";
-#if defined(_WIN32)
-    int n = recv((SOCKET)fd, buf, (int)max_bytes, 0);
-#else
-    ssize_t n = recv((int)fd, buf, (size_t)max_bytes, 0);
-#endif
-    if (n <= 0) { buf[0] = '\0'; return buf; }
-    buf[n] = '\0';
-    return buf;
+    return keel_tcp_recv_chunk(fd, max_bytes);
 }
 
 void keel_tcp_close(int64_t fd) {
     if (fd < 0) return;
+    keel_reactor_t* reactor = keel_default_reactor();
+    if (reactor) (void)keel_reactor_close_fd(reactor, (intptr_t)fd);
+    else socket_close_native((keel_socket_t)fd);
+}
+
+int64_t keel_udp_bind_loopback(int64_t port_hint) {
+    if (port_hint < 0 || port_hint > UINT16_MAX) return -1;
+    keel_socket_t fd = open_loopback_socket(SOCK_DGRAM);
+    if (fd == KEEL_INVALID_SOCKET) return -1;
+    struct sockaddr_in addr = loopback_address(port_hint);
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) return (int64_t)fd;
+    socket_close_native(fd);
+    return -1;
+}
+
+int64_t keel_udp_local_port(int64_t fd) {
+    return keel_tcp_local_port(fd);
+}
+
+int64_t keel_udp_send_to_loopback(int64_t fd, int64_t port, const char* data, int64_t len) {
+    if (fd < 0 || port <= 0 || port > UINT16_MAX || !data || len < 0 || len > KEEL_UDP_PAYLOAD_LIMIT) {
+        return -1;
+    }
+    struct sockaddr_in addr = loopback_address(port);
+    for (;;) {
+        int64_t n = sendto((keel_socket_t)fd, data, (int)len, KEEL_SEND_FLAGS,
+                           (struct sockaddr*)&addr, sizeof(addr));
+        if (n >= 0) return n;
+        int error = socket_error();
+        if (socket_interrupted(error)) continue;
+        if (!socket_would_block(error) || !socket_wait((keel_socket_t)fd, KEEL_REACTOR_WRITE)) return -1;
+    }
+}
+
+const char* keel_udp_recv_from(int64_t fd, int64_t max_bytes) {
+    if (fd < 0 || max_bytes <= 0) return "";
+    if (max_bytes > KEEL_UDP_PAYLOAD_LIMIT) max_bytes = KEEL_UDP_PAYLOAD_LIMIT;
+    char scratch[2048];
+    char* data = max_bytes <= (int64_t)sizeof(scratch) ? scratch : malloc((size_t)max_bytes);
+    if (!data) return "";
+    int64_t n;
+    for (;;) {
+        n = recvfrom((keel_socket_t)fd, data, (int)max_bytes, 0, NULL, NULL);
+        if (n >= 0) break;
+        int error = socket_error();
 #if defined(_WIN32)
-    closesocket((SOCKET)fd);
-#else
-    close((int)fd);
+        if (error == WSAEMSGSIZE) { n = max_bytes; break; }
 #endif
+        if (socket_interrupted(error)) continue;
+        if (!socket_would_block(error) || !socket_wait((keel_socket_t)fd, KEEL_REACTOR_READ)) break;
+    }
+    char* out = n > 0 ? keel_rt_alloc_cstr((size_t)n) : NULL;
+    if (out) {
+        memcpy(out, data, (size_t)n);
+        out[n] = '\0';
+    }
+    if (data != scratch) free(data);
+    return out ? out : "";
+}
+
+void keel_udp_close(int64_t fd) {
+    keel_tcp_close(fd);
 }
 
 /* The service gate protects the user count and the single destroyer's waker.

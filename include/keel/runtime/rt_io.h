@@ -73,6 +73,27 @@ keel_io_err_t keel_reactor_sleep_ns(keel_reactor_t* reactor, uint64_t ns,
  * fd against new waits and replacement (including dup2). */
 keel_io_err_t keel_reactor_close_fd(keel_reactor_t* reactor, intptr_t fd);
 
+/* Borrowed process-wide reactor used by the socket primitives. */
+keel_reactor_t* keel_default_reactor(void);
+
+int64_t keel_tcp_listen_loopback(int64_t port_hint);
+int64_t keel_tcp_local_port(int64_t fd);
+int64_t keel_tcp_connect_loopback(int64_t port);
+int64_t keel_tcp_accept(int64_t listen_fd);
+int64_t keel_tcp_send_str(int64_t fd, const char* text);
+int64_t keel_tcp_send_bytes(int64_t fd, const char* data, int64_t len);
+/* Read a single available chunk. Peek leaves the bytes in the receive queue. */
+int64_t keel_tcp_recv_bytes(int64_t fd, char* data, int64_t len, int32_t peek);
+const char* keel_tcp_recv_str(int64_t fd, int64_t max_bytes);
+const char* keel_tcp_recv_chunk(int64_t fd, int64_t max_bytes);
+void keel_tcp_close(int64_t fd);
+
+int64_t keel_udp_bind_loopback(int64_t port_hint);
+int64_t keel_udp_local_port(int64_t fd);
+int64_t keel_udp_send_to_loopback(int64_t fd, int64_t port, const char* data, int64_t len);
+const char* keel_udp_recv_from(int64_t fd, int64_t max_bytes);
+void keel_udp_close(int64_t fd);
+
 // Stream Reader / Writer vtable + bounded read + write_all with TransferErr
 typedef struct keel_reader {
     void* ctx;

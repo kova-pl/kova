@@ -1,4 +1,4 @@
-//! TCP streams, HTTP/1.1 helpers, and DNS wire codecs.
+//! Loopback TCP and UDP, HTTP/1.1 helpers, and DNS wire codecs.
 
 package std.net
 
@@ -14,6 +14,13 @@ pub extern "c" fn keel_tcp_accept(listen_fd: i64) -> i64
 pub extern "c" fn keel_tcp_send_str(fd: i64, s: String) -> i64
 pub extern "c" fn keel_tcp_recv_str(fd: i64, max_bytes: i64) -> String
 pub extern "c" fn keel_tcp_close(fd: i64) -> void
+extern "c" fn keel_tcp_send_bytes(fd: i64, address: i64, count: i64) -> i64
+extern "c" fn keel_tcp_recv_bytes(fd: i64, address: i64, count: i64, peek: i32) -> i64
+extern "c" fn keel_udp_bind_loopback(port_hint: i64) -> i64
+extern "c" fn keel_udp_local_port(fd: i64) -> i64
+extern "c" fn keel_udp_send_to_loopback(fd: i64, port: i64, data: String, len: i64) -> i64
+extern "c" fn keel_udp_recv_from(fd: i64, max_bytes: i64) -> String
+extern "c" fn keel_udp_close(fd: i64) -> void
 
 pub enum NetErr {
     BindFailed,
@@ -88,6 +95,53 @@ pub fn tcp_connect_loopback(port: i64) -> Result[TcpStream, NetErr] {
         return Err(NetErr.ConnectFailed)
     }
     return Ok(TcpStream { fd: fd })
+}
+
+pub struct UdpSocket {
+    pub fd: i64,
+    pub port: i64,
+}
+
+impl UdpSocket {
+    pub fn bind_loopback(port_hint: i64) -> Result[UdpSocket, NetErr] {
+        return udp_bind_loopback(port_hint)
+    }
+
+    pub fn local_port(self) -> i64 {
+        return self.port
+    }
+
+    pub fn send_to_loopback(self, port: i64, data: String) -> Result[i64, NetErr] {
+        let n = unsafe { keel_udp_send_to_loopback(self.fd, port, data, byte_len(data)) }
+        if n < 0 {
+            return Err(NetErr.IoFailed)
+        }
+        return Ok(n)
+    }
+
+    pub fn recv_from(self, max_bytes: i64) -> String {
+        return unsafe { keel_udp_recv_from(self.fd, max_bytes) }
+    }
+
+    pub fn close(mut self) -> void {
+        if self.fd >= 0 {
+            unsafe { keel_udp_close(self.fd) }
+            self.fd = -1
+        }
+    }
+}
+
+pub fn udp_bind_loopback(port_hint: i64) -> Result[UdpSocket, NetErr] {
+    let fd = unsafe { keel_udp_bind_loopback(port_hint) }
+    if fd < 0 {
+        return Err(NetErr.BindFailed)
+    }
+    let port = unsafe { keel_udp_local_port(fd) }
+    if port <= 0 {
+        unsafe { keel_udp_close(fd) }
+        return Err(NetErr.BindFailed)
+    }
+    return Ok(UdpSocket { fd: fd, port: port })
 }
 
 pub fn http_format_get(path: String, host: String) -> String {
@@ -369,10 +423,6 @@ pub fn dns_decode_response_bytes(packet: ByteString) -> Result[DnsResponse, NetE
 extern "c" fn strrchr(text: String, byte: i32) -> i64
 extern "c" fn memchr(address: i64, byte: i32, count: i64) -> i64
 extern "c" fn memmove(destination: i64, source: i64, count: i64) -> i64
-extern "c" fn send(fd: i64, address: i64, count: i64, flags: i32) -> i64
-extern "c" fn recv(fd: i64, address: i64, count: i64, flags: i32) -> i64
-extern "c" fn getsockopt(fd: i64, level: i32, option: i32, address: i64, size: i64) -> i32
-extern "c" fn setsockopt(fd: i64, level: i32, option: i32, address: i64, size: i32) -> i32
 
 fn net_frame_limit() -> i64 { return 16777216 }
 fn net_chunk_size() -> i64 { return 4096 }
@@ -381,37 +431,15 @@ fn net_text_address(text: String, size: i64) -> i64 {
     return unsafe { strrchr(text, 0) } - size
 }
 
-fn net_send_flags(fd: i64) -> i32 {
-    // Darwin exposes SO_NOSIGPIPE. Linux exposes MSG_NOSIGNAL and its
-    // SOL_SOCKET/SO_TYPE numbers let us distinguish it from Winsock.
-    let buffer = unsafe { keel_buf_new() }
-    if buffer == 0 { return -1 }
-    defer { unsafe { keel_buf_free(buffer) } }
-    let location = net_text_address(unsafe { keel_buf_as_str(buffer) }, 0)
-    let mut i = 0
-    while i < 16 {
-        // int option value and socklen_t, on the supported little-endian ABIs.
-        let byte = if i == 0 { 1 } else if i == 8 { 4 } else { 0 }
-        unsafe { keel_buf_push_byte(buffer, byte) }
-        i += 1
-    }
-    if unsafe { setsockopt(fd, 65535, 4130, location, 4) } == 0 { return 0 }
-    if unsafe { getsockopt(fd, 1, 3, location, location + 8) } == 0 { return 16384 }
-    return 0
-}
-
-fn net_send_all(fd: i64, address: i64, size: i64, flags: i32) -> Result[void, NetErr] {
-    let mut sent = 0
-    while sent < size {
-        let count = unsafe { send(fd, address + sent, size - sent, flags) }
-        if count <= 0 || count > size - sent { return Err(NetErr.IoFailed) }
-        sent += count
+fn net_send_all(fd: i64, address: i64, size: i64) -> Result[void, NetErr] {
+    if unsafe { keel_tcp_send_bytes(fd, address, size) } != size {
+        return Err(NetErr.IoFailed)
     }
     return Ok(void)
 }
 
-fn net_recv_into(fd: i64, address: i64, size: i64, flags: i32) -> Result[i64, NetErr] {
-    let count = unsafe { recv(fd, address, size, flags) }
+fn net_recv_into(fd: i64, address: i64, size: i64, peek: i32) -> Result[i64, NetErr] {
+    let count = unsafe { keel_tcp_recv_bytes(fd, address, size, peek) }
     if count <= 0 || count > size { return Err(NetErr.IoFailed) }
     return Ok(count)
 }
@@ -496,8 +524,6 @@ pub fn tcp_send_frame(stream: TcpStream, payload: String, max_frame_bytes: i64) 
         return Err(NetErr.FrameTooLarge)
     }
     if stream.fd < 0 { return Err(NetErr.IoFailed) }
-    let flags = net_send_flags(stream.fd)
-    if flags < 0 { return Err(NetErr.IoFailed) }
     let prefix = unsafe { keel_buf_new() }
     if prefix == 0 { return Err(NetErr.IoFailed) }
     defer { unsafe { keel_buf_free(prefix) } }
@@ -508,9 +534,9 @@ pub fn tcp_send_frame(stream: TcpStream, payload: String, max_frame_bytes: i64) 
         keel_buf_push_byte(prefix, (size >> 8) & 255)
         keel_buf_push_byte(prefix, size & 255)
     }
-    try net_send_all(stream.fd, address, 4, flags)
+    try net_send_all(stream.fd, address, 4)
     if size > 0 {
-        try net_send_all(stream.fd, net_text_address(payload, size), size, flags)
+        try net_send_all(stream.fd, net_text_address(payload, size), size)
     }
     return Ok(void)
 }
@@ -545,12 +571,10 @@ pub fn tcp_send_line(stream: TcpStream, line: String, max_line_bytes: i64) -> Re
         return Err(NetErr.BadFrame)
     }
     if stream.fd < 0 { return Err(NetErr.IoFailed) }
-    let flags = net_send_flags(stream.fd)
-    if flags < 0 { return Err(NetErr.IoFailed) }
     if size > 0 {
-        try net_send_all(stream.fd, net_text_address(line, size), size, flags)
+        try net_send_all(stream.fd, net_text_address(line, size), size)
     }
-    return net_send_all(stream.fd, net_text_address("\n", 1), 1, flags)
+    return net_send_all(stream.fd, net_text_address("\n", 1), 1)
 }
 
 // Read a single LF or CRLF line, leaving bytes from the next line queued.
@@ -566,8 +590,7 @@ pub fn tcp_recv_line(stream: TcpStream, max_line_bytes: i64) -> Result[String, N
     while true {
         let remaining = bound + 2 - size
         let peek_size = if remaining < net_chunk_size() { remaining } else { net_chunk_size() }
-        // MSG_PEEK has value 2 on the supported socket ABIs.
-        let peeked = try net_recv_into(stream.fd, scratch.address, peek_size, 2)
+        let peeked = try net_recv_into(stream.fd, scratch.address, peek_size, 1)
         let delimiter = unsafe { memchr(scratch.address, 10, peeked) }
         let payload = if delimiter != 0 { delimiter - scratch.address } else { peeked }
         if size + payload > bound + 1 { return Err(NetErr.FrameTooLarge) }

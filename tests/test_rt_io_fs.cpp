@@ -21,7 +21,10 @@
 #else
 #include <csignal>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #endif
 
@@ -125,6 +128,127 @@ void wait_for_read(void* arg) {
 
 void heartbeat(void* arg) {
     static_cast<std::binary_semaphore*>(arg)->release();
+}
+
+void signal_first_park(void* arg, keel_switch_stage_t stage) {
+    if (stage != KEEL_SWITCH_BEFORE_PARK) return;
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+    static_cast<std::binary_semaphore*>(arg)->release();
+}
+
+void test_socket_reactor(size_t workers) {
+    struct Transfer {
+        int64_t listener;
+        int64_t client = -1;
+        int64_t server = -1;
+        std::string payload{};
+        std::binary_semaphore accepting{0}, receiving{0}, sending{0};
+    } state{keel_tcp_listen_loopback(0)};
+    require(state.listener >= 0, "listen on loopback TCP");
+#if !defined(_WIN32)
+    require((fcntl(static_cast<int>(state.listener), F_GETFL) & O_NONBLOCK) != 0,
+            "listener is nonblocking");
+#endif
+    const auto port = keel_tcp_local_port(state.listener);
+    require(port > 0, "TCP listener has an ephemeral port");
+    for (size_t i = 0; i < 2 * 1024 * 1024; ++i) {
+        state.payload.push_back(static_cast<char>('a' + i % 26));
+    }
+    auto* sched = keel_ws_sched_create(workers, 8);
+    require(sched, "create TCP test scheduler");
+    auto wait_idle = [&] {
+        require(keel_ws_sched_wait_idle(sched, keel_monotonic_now_ns() + 5 * second_ns),
+                "socket test scheduler did not drain");
+    };
+    auto server = [](void* context) {
+        auto& test = *static_cast<Transfer*>(context);
+        keel_carrier_set_switch_observer(signal_first_park, &test.accepting);
+        test.server = keel_tcp_accept(test.listener);
+        require(test.server >= 0, "accept a TCP connection");
+        keel_carrier_set_switch_observer(signal_first_park, &test.receiving);
+        auto* text = keel_tcp_recv_str(test.server, 128);
+        require(std::string_view(text) == "ready", "read from the accepted stream");
+        std::free(const_cast<char*>(text));
+    };
+    require(keel_ws_sched_spawn(sched, server, &state) == KEEL_SPAWN_OK &&
+                state.accepting.try_acquire_for(2s), "TCP accept parks its virtual thread");
+    state.client = keel_tcp_connect_loopback(port);
+    require(state.client >= 0 && state.receiving.try_acquire_for(2s),
+            "TCP receive parks its virtual thread");
+    require(keel_tcp_send_str(state.client, "ready") == 5, "send initial TCP message");
+    wait_idle();
+
+    const int socket_buffer = 16 * 1024;
+#if defined(_WIN32)
+    auto client = static_cast<SOCKET>(state.client);
+#else
+    auto client = static_cast<int>(state.client);
+#endif
+    require(setsockopt(client, SOL_SOCKET, SO_SNDBUF,
+                       reinterpret_cast<const char*>(&socket_buffer), sizeof(socket_buffer)) == 0,
+            "constrain TCP send buffer for a parked writer");
+    auto writer = [](void* context) {
+        auto& test = *static_cast<Transfer*>(context);
+        keel_carrier_set_switch_observer(signal_first_park, &test.sending);
+        require(keel_tcp_send_str(test.client, test.payload.c_str()) ==
+                    static_cast<int64_t>(test.payload.size()),
+                "send loops over partial writes");
+    };
+    auto reader = [](void* context) {
+        auto& test = *static_cast<Transfer*>(context);
+        size_t received = 0, largest = 0;
+        while (received < test.payload.size()) {
+            auto* chunk = keel_tcp_recv_str(test.server, 256 * 1024);
+            const std::string_view data(chunk);
+            require(!data.empty() && std::string_view(test.payload).substr(received, data.size()) == data,
+                    "TCP receives the exact bytes in order");
+            if (data.size() > largest) largest = data.size();
+            received += data.size();
+            std::free(const_cast<char*>(chunk));
+        }
+        require(largest > 4096, "TCP receive has no legacy 4096-byte cap");
+    };
+    require(keel_ws_sched_spawn(sched, writer, &state) == KEEL_SPAWN_OK &&
+                state.sending.try_acquire_for(2s), "TCP send parks under backpressure");
+    require(keel_ws_sched_spawn(sched, reader, &state) == KEEL_SPAWN_OK,
+            "schedule receiver while TCP writer is parked");
+    wait_idle();
+    keel_tcp_close(state.server);
+    keel_tcp_close(state.client);
+    keel_tcp_close(state.listener);
+    keel_ws_sched_destroy(sched);
+}
+
+void test_udp_reactor() {
+    struct Receive {
+        int64_t fd;
+        std::binary_semaphore parking{0};
+    } receiver{keel_udp_bind_loopback(0)};
+    auto sender = keel_udp_bind_loopback(0);
+    const auto port = keel_udp_local_port(receiver.fd);
+    require(receiver.fd >= 0 && sender >= 0 && port > 0, "bind loopback UDP sockets");
+    auto* sched = keel_ws_sched_create(1, 4);
+    require(sched, "create UDP test scheduler");
+    auto read = [](void* arg) {
+        auto& receive = *static_cast<Receive*>(arg);
+        keel_carrier_set_switch_observer(signal_first_park, &receive.parking);
+        auto* first = keel_udp_recv_from(receive.fd, 2048);
+        auto* second = keel_udp_recv_from(receive.fd, 2048);
+        require(std::string_view(first) == "datagram" && std::string_view(second) == "second",
+                "UDP preserves loopback datagram boundaries");
+        std::free(const_cast<char*>(first));
+        std::free(const_cast<char*>(second));
+    };
+    require(keel_ws_sched_spawn(sched, read, &receiver) == KEEL_SPAWN_OK &&
+                receiver.parking.try_acquire_for(2s), "UDP receive parks its virtual thread");
+    require(keel_udp_send_to_loopback(sender, port, "datagram", 8) == 8 &&
+                keel_udp_send_to_loopback(sender, port, "second", 6) == 6,
+            "send two loopback UDP datagrams");
+    require(keel_ws_sched_wait_idle(sched, keel_monotonic_now_ns() + 5 * second_ns),
+            "UDP test scheduler did not drain");
+    keel_ws_sched_destroy(sched);
+    keel_udp_close(sender);
+    keel_udp_close(receiver.fd);
 }
 
 void test_read_interleaving(bool work_stealing) {
@@ -867,6 +991,9 @@ int main() {
 #endif
     test_read_interleaving(false);
     test_read_interleaving(true);
+    test_socket_reactor(1);
+    test_socket_reactor(4);
+    test_udp_reactor();
     test_reactor_deadlines_and_cancel();
 #if defined(_WIN32)
     test_reactor_socket_close_during_poll();
