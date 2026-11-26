@@ -169,6 +169,19 @@ keel_os_thread_id_t keel_os_thread_id(void) { return pthread_self(); }
 bool keel_os_thread_is_current(keel_os_thread_id_t thread) { return pthread_equal(thread, pthread_self()); }
 #endif
 
+struct keel_wake_target {
+    _Atomic size_t refs;
+    keel_exec_rec_t* carrier;
+    uint64_t episode_id;
+    /* Protected by the owning scheduler's timer lock while queued. */
+    keel_deadline_queue_t* timer_queue;
+    keel_wake_target_t* timer_prev;
+    keel_wake_target_t* timer_next;
+    uint64_t deadline_ns;
+    bool heap_allocated;
+    _Atomic bool available;
+};
+
 struct keel_exec_rec {
     keel_machine_ctx_t machine;
     _Atomic size_t refs;
@@ -190,17 +203,7 @@ struct keel_exec_rec {
     keel_switch_observer_t observer;
     void* observer_arg;
     keel_scope_stacks_t scopes;
-};
-
-struct keel_wake_target {
-    _Atomic size_t refs;
-    keel_exec_rec_t* carrier;
-    uint64_t episode_id;
-    /* Protected by the owning scheduler's timer lock while queued. */
-    keel_deadline_queue_t* timer_queue;
-    keel_wake_target_t* timer_prev;
-    keel_wake_target_t* timer_next;
-    uint64_t deadline_ns;
+    keel_wake_target_t park_target;
 };
 
 _Static_assert(sizeof(keel_carrier_waker_t) == 2 * sizeof(void*), "two-word waker");
@@ -222,6 +225,7 @@ static keel_exec_rec_t* exec_alloc(bool coroutine) {
         return NULL;
     }
     atomic_init(&rec->refs, 1);
+    atomic_init(&rec->park_target.available, true);
     rec->coroutine = coroutine;
     rec->phase = coroutine ? KEEL_CARRIER_READY : KEEL_CARRIER_RUNNING;
     rec->frame = &rec->root_frame;
@@ -244,8 +248,13 @@ static void target_retain(keel_wake_target_t* target) {
 
 static void target_release(keel_wake_target_t* target) {
     if (atomic_fetch_sub_explicit(&target->refs, 1, memory_order_acq_rel) != 1) return;
-    exec_release(target->carrier);
-    free(target);
+    keel_exec_rec_t* carrier = target->carrier;
+    if (target->heap_allocated) {
+        free(target);
+    } else {
+        atomic_store_explicit(&target->available, true, memory_order_release);
+    }
+    exec_release(carrier);
 }
 
 static bool episode_matches(const keel_exec_rec_t* rec, const keel_wake_target_t* target) {
@@ -335,15 +344,30 @@ void keel_deadline_deliver(keel_wake_target_t* target) {
 }
 
 static keel_carrier_waker_t carrier_arm(keel_exec_rec_t* rec) {
-    keel_wake_target_t* target = calloc(1, sizeof(*target));
-    if (!target) return (keel_carrier_waker_t){0};
     keel_os_mutex_lock(&rec->gate);
     if (rec->phase != KEEL_CARRIER_RUNNING || rec->episode) {
         keel_os_mutex_unlock(&rec->gate);
-        free(target);
         return (keel_carrier_waker_t){0};
     }
+    keel_wake_target_t* target;
+    if (atomic_exchange_explicit(&rec->park_target.available, false,
+                                 memory_order_acquire)) {
+        target = &rec->park_target;
+        target->heap_allocated = false;
+    } else {
+        target = calloc(1, sizeof(*target));
+        if (!target) {
+            keel_os_mutex_unlock(&rec->gate);
+            return (keel_carrier_waker_t){0};
+        }
+        target->heap_allocated = true;
+        atomic_init(&target->available, false);
+    }
     atomic_init(&target->refs, 2); /* Waiter and armed carrier. */
+    target->timer_queue = NULL;
+    target->timer_prev = NULL;
+    target->timer_next = NULL;
+    target->deadline_ns = 0;
     atomic_fetch_add_explicit(&rec->refs, 1, memory_order_relaxed);
     target->carrier = rec;
     target->episode_id = ++rec->episode_id;
