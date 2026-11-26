@@ -198,6 +198,22 @@ fn main() -> i64 {
                 clean_lint.out.find("\"warning_count\":0") != std::string::npos,
             "public keelc lint must be clean after --fix: " + clean_lint.out + clean_lint.err);
 
+    const auto cache_dir = fixtures.path / "global_cache";
+    const auto cache_info =
+        invoke({"cache", "info", "--format=json", "--global-cache-dir", cache_dir.string()});
+    require(cache_info.status == 0, "public keelc cache info failed: " + cache_info.err);
+    const auto cache_json = keel::sema::JsonReader(cache_info.out).read();
+    const auto reported_cache_root = fs::path(cache_json.at("global_cache").text());
+    require(cache_json.at("cache_source").text() == "explicit" &&
+                reported_cache_root == cache_dir.lexically_normal(),
+            "public keelc cache info must honor --global-cache-dir: " + cache_info.out);
+    require(cache_json.at("total_bytes").number<uint64_t>().has_value() &&
+                cache_json.at("cas_count").number<uint64_t>().has_value(),
+            "public keelc cache info must emit numeric JSON fields: " + cache_info.out);
+    const auto cache_verify = invoke({"cache", "verify", "--global-cache-dir", cache_dir.string()});
+    require(cache_verify.status == 0 && cache_verify.out.find("corrupted 0") != std::string::npos,
+            "public keelc cache verify failed: " + cache_verify.out + cache_verify.err);
+
     const auto all_targets = invoke({"check", "--all-targets", cli_project.string()});
     require(all_targets.status == 0 && all_targets.out.find("2 passed, 0 failed") != std::string::npos,
             "public keelc check --all-targets failed: " + all_targets.out + all_targets.err);
