@@ -726,6 +726,8 @@ verify_stage1_v02() {
     verify_stage1_v02_case check wg_neg_annotation_option_type.keel E0803
     verify_stage1_v02_case run wg_pos_no_alloc_clean.keel
     verify_stage1_v02_case check wg_neg_no_alloc_violation.keel E0219
+    verify_stage1_v02_case check wg_neg_no_alloc_new.keel E0219
+    verify_stage1_v02_case check wg_neg_no_alloc_concat.keel E0219
     verify_stage1_v02_case check wg_neg_no_alloc_typed_alloc.keel E0219
     verify_stage1_v02_case check wg_neg_no_suspend_violation.keel E0220
     verify_stage1_v02_case run wg_pos_unique_handle.keel
