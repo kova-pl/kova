@@ -188,9 +188,31 @@ void print_usage(std::ostream& out) {
 
 namespace fs = std::filesystem;
 
+class ScratchDirectory {
+public:
+    ScratchDirectory(const fs::path& parent, std::string_view prefix) {
+        std::random_device random;
+        for (int i = 0; i < 16; ++i) {
+            auto candidate = parent / (std::string(prefix) + std::to_string(random()));
+            if (fs::create_directory(candidate)) {
+                path = std::move(candidate);
+                return;
+            }
+        }
+        throw std::runtime_error("cannot create temporary directory under " + parent.string());
+    }
+
+    ScratchDirectory(const ScratchDirectory&) = delete;
+    ScratchDirectory& operator=(const ScratchDirectory&) = delete;
+    ~ScratchDirectory() { std::error_code ec; fs::remove_all(path, ec); }
+
+    fs::path path;
+};
+
 void init_project(const Options& options) {
     const auto root = options.input_path.empty() ? fs::current_path() : fs::absolute(options.input_path);
-    auto name = fs::weakly_canonical(root).filename().string();
+    const auto canonical = fs::weakly_canonical(root);
+    auto name = (canonical.has_filename() ? canonical.filename() : canonical.parent_path().filename()).string();
     for (auto& c : name) {
         if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
             !(c >= '0' && c <= '9')) c = '_';
@@ -206,12 +228,8 @@ void init_project(const Options& options) {
         }
     }
     fs::create_directories(root);
-    const auto staging = root / (".keel-init-" + std::to_string(std::random_device{}()));
-    if (!fs::create_directory(staging)) throw std::runtime_error("cannot create project staging directory");
-    struct Cleanup {
-        const fs::path& path;
-        ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); }
-    } cleanup{staging};
+    const ScratchDirectory scratch(root, ".keel-init-");
+    const auto& staging = scratch.path;
     std::string error;
     if (!build::init_package(staging.string(), name, options.init_mode, error))
         throw std::runtime_error(error);
@@ -680,8 +698,17 @@ int execute(const Options& opts) {
         return 0;
     }
 
-    const fs::path obj_path = eff.command == Options::Command::Build
-        ? fs::path(eff.output_path + ".stage0.o") : fs::current_path() / ".keelc_stage0.o";
+    const bool launch = eff.command == Options::Command::Run || eff.command == Options::Command::Test;
+    std::optional<ScratchDirectory> scratch;
+    if (launch) {
+        try {
+            scratch.emplace(fs::current_path(), ".keel-run-");
+        } catch (const std::exception& error) {
+            std::cerr << "error: " << error.what() << '\n';
+            return 1;
+        }
+    }
+    const fs::path obj_path = launch ? scratch->path / "program.o" : fs::path(eff.output_path + ".stage0.o");
     std::string err;
     if (!backend.compile_object(ir_mod, obj_path.string(), err, codegen_opts)) {
         std::cerr << "error[E0301]: " << err << "\n";
@@ -689,14 +716,12 @@ int execute(const Options& opts) {
     }
 
     std::string bin_path = eff.output_path;
-    bool temp_bin = false;
-    if (opts.command == Options::Command::Run || opts.command == Options::Command::Test) {
+    if (launch) {
 #if defined(_WIN32)
-        bin_path = (fs::current_path() / ".keelc_run_bin.exe").string();
+        bin_path = (scratch->path / "program.exe").string();
 #else
-        bin_path = (fs::current_path() / ".keelc_run_bin").string();
+        bin_path = (scratch->path / "program").string();
 #endif
-        temp_bin = true;
     }
 
     if (std::ranges::any_of(ir_mod.functions, [](const auto& fn) {
@@ -714,10 +739,9 @@ int execute(const Options& opts) {
         return 1;
     }
 
-    if (opts.command == Options::Command::Run || opts.command == Options::Command::Test) {
-        const std::string run_cmd = "\"" + bin_path + "\"";
-        const int rc = std::system(run_cmd.c_str());
-        if (temp_bin) fs::remove(bin_path, ec);
+    if (launch) {
+        const int rc = codegen::LlvmBackend::run_executable(bin_path, err);
+        if (rc < 0 && !err.empty()) std::cerr << "error: " << err << '\n';
         return rc == 0 ? 0 : 1;
     }
     return 0;

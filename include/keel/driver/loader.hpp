@@ -54,6 +54,7 @@ private:
     std::stop_token subscriber_;
     const Overlay* overlay_;
     std::string root_dir_;
+    std::string project_source_dir_;
     std::unordered_set<std::string> visiting_;
     std::unordered_set<std::string> visited_;
 

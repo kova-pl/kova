@@ -23,6 +23,7 @@
 #include <llvm/Support/CodeGen.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/TargetSelect.h>
+#include <llvm/Support/Program.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/Target/TargetOptions.h>
@@ -2602,6 +2603,10 @@ std::string LlvmBackend::executable_directory() {
     const auto executable = llvm::sys::fs::getMainExecutable(
         "keelc", reinterpret_cast<void*>(&LlvmBackend::executable_directory));
     return std::filesystem::path(executable).parent_path().string();
+}
+
+int LlvmBackend::run_executable(const std::string& path, std::string& error_out) {
+    return llvm::sys::ExecuteAndWait(path, {path}, std::nullopt, {}, 0, 0, &error_out);
 }
 
 static std::string runtime_library() {

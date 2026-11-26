@@ -26,6 +26,7 @@ public:
 
     [[nodiscard]] static std::vector<std::string> bootstrap_link_libraries();
     [[nodiscard]] static std::string executable_directory();
+    [[nodiscard]] static int run_executable(const std::string& path, std::string& error_out);
 
     [[nodiscard]] static bool link_executable(const std::string& obj_path,
                                               const std::string& exe_path,

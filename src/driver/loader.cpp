@@ -101,6 +101,13 @@ bool ModuleLoader::load(const std::string& entry_path, LoadedProgram& out) {
     fs::path abs_entry = fs::weakly_canonical(fs::path(entry_path), ec);
     if (ec) abs_entry = fs::path(entry_path);
     root_dir_ = abs_entry.parent_path().string();
+    for (auto dir = abs_entry.parent_path(); !dir.empty(); dir = dir.parent_path()) {
+        if (fs::is_regular_file(dir / "keel.mod", ec)) {
+            project_source_dir_ = (dir / "src").string();
+            break;
+        }
+        if (dir == dir.parent_path()) break;
+    }
     return load_file(abs_entry.string(), out);
 }
 
@@ -132,11 +139,15 @@ std::string ModuleLoader::resolve_import_path(const std::string& current_file,
         return {};
     }
 
-    const std::vector<fs::path> candidates{
+    std::vector<fs::path> candidates{
         fs::path(current_file).parent_path() / rel,
         fs::path(root_dir_) / rel,
         fs::path(root_dir_) / import_path.back(),
     };
+    if (!project_source_dir_.empty()) {
+        candidates.push_back(fs::path(project_source_dir_) / rel);
+        candidates.push_back(fs::path(project_source_dir_) / import_path.back());
+    }
     for (const auto* extension : {".keel", ".bmeta"}) {
         for (auto candidate : candidates) {
             candidate += extension;

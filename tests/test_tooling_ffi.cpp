@@ -105,7 +105,11 @@ void test_project_cli(const FixtureDirectory& fixtures) {
 #endif
     require(built.status == 0 && fs::is_regular_file(project / "keel-out/bin" / binary),
             "project build failed: " + built.err);
-    std::ofstream(project / "tests/extra_test.keel") << "test \"extra\" { assert_eq(9, 9) }\n";
+    std::ofstream(project / "src/helper.keel") << "package helper\npub fn answer() -> i64 { 42 }\n";
+    std::ofstream(project / "tests/extra_test.keel") <<
+        "import helper\ntest \"extra\" { assert_eq(answer(), 42) }\n";
+    std::ofstream(project / ".keelc_stage0.o") << "keep object";
+    std::ofstream(project / ".keelc_run_bin") << "keep binary";
     require(cli({"test", project.string()}).status == 0, "explicit project test failed");
     struct RestoreDirectory {
         fs::path path = fs::current_path();
@@ -114,6 +118,8 @@ void test_project_cli(const FixtureDirectory& fixtures) {
     fs::current_path(project / "src");
     require(cli({"run"}).status == 0, "run should find the ancestor manifest");
     require(cli({"test"}).status == 0, "test should find the ancestor manifest");
+    require(read(project / ".keelc_stage0.o") == "keep object" &&
+            read(project / ".keelc_run_bin") == "keep binary", "project commands must isolate temporary artifacts");
     std::ofstream(project / "tests/extra_test.keel") << "test \"extra\" { missing() }\n";
     const auto failed = cli({"test"});
     require(failed.status != 0 && failed.err.find("extra_test.keel") != std::string::npos,
