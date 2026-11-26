@@ -29,10 +29,13 @@
 // over this stub; the private Stage-0 bootstrap keeps the stub and uses the
 // legacy semantic query fallback below.
 #if defined(__GNUC__) || defined(__clang__)
+#if !defined(KEEL_STAGE1_ANALYZER_STUB)
+#define KEEL_STAGE1_ANALYZER_STUB
 extern "C" __attribute__((weak)) const char* keel_fn_stage1_analyze_snapshot(
     const char*, int64_t, int64_t) {
     return nullptr;
 }
+#endif
 #endif
 
 namespace keel::driver {

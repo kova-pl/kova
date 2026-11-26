@@ -2,6 +2,7 @@
 
 #include "keel/build/manifest.hpp"
 #include "keel/build/registry.hpp"
+#include "keel/build/resolver.hpp"
 #include "keel/build/fetch.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/frontend/lexer.hpp"
