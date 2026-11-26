@@ -737,13 +737,6 @@ static keel_managed_ref_t alloc_from_arena(keel_chunk_mgr_t* mgr, size_t size, s
     arena_mgr_t* impl = (arena_mgr_t*)mgr;
     arena_lease_t* lease = &impl->lease;
     bool needs_gate = false;
-    /* A private arena owned by this thread needs no admission CAS: no other
-     * thread can own it while it is published as ARENA_PRIVATE. */
-    if (atomic_load_explicit(&lease->state, memory_order_acquire) == ARENA_PRIVATE &&
-        impl->owner_id == owner_id) {
-        ref = arena_alloc(impl, size, alignment, false, false, &needs_gate);
-        if (!needs_gate) return ref;
-    }
     enum arena_state state = admit_manager(impl);
     if (state != ARENA_PRIVATE_BUSY && state != ARENA_SHARED_BUSY) return ref;
     ref = arena_alloc(impl, size, alignment, state == ARENA_SHARED_BUSY, false, &needs_gate);

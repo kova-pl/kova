@@ -428,3 +428,10 @@ keel_apply_rpath(keelc_lint_check_tests)
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/lint-check-tests")
 add_test(NAME keelc_lint_check_tests COMMAND keelc_lint_check_tests "${_keel_public_exe}"
          WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/lint-check-tests")
+
+add_executable(keelc_cgu_codegen_tests tests/test_cgu_codegen.cpp)
+target_link_libraries(keelc_cgu_codegen_tests PRIVATE keel_driver)
+target_compile_definitions(keelc_cgu_codegen_tests PRIVATE KEEL_VERIFY_LLVM_IR=1)
+keel_enable_warnings(keelc_cgu_codegen_tests)
+keel_apply_rpath(keelc_cgu_codegen_tests)
+add_test(NAME keelc_cgu_codegen_tests COMMAND keelc_cgu_codegen_tests)
