@@ -7,6 +7,7 @@
 
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -359,6 +360,231 @@ static void test_chunk_watermark_and_freeze() {
     check(keel_global_chunk_pool_stats().checked_out == baseline, "eviction leaves no checked-out arenas");
 }
 
+#if defined(__APPLE__)
+static mach_vm_size_t resident_bytes() {
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    check(task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info),
+                    &count) == KERN_SUCCESS, "read resident memory");
+    return info.resident_size;
+}
+#endif
+
+static void test_private_arena_reuse() {
+    auto* first = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    const auto old = keel_chunk_mgr_alloc(first, sizeof(int));
+    check(old.ptr, "allocate a warm private chunk");
+    auto* header = keel_chunk_from_ptr(old.ptr);
+    // Seed a slot to detect an eager page-wide clear, including on warm growth.
+    header->slot_borrows[KEEL_CHUNK_MAX_SLOTS - 1] = 12;
+    keel_chunk_mgr_destroy(first);
+    check(!keel_chunk_mgr_alloc(first, 1).ptr && keel_chunk_mgr_stats(first).live_objects == 0 &&
+              !keel_chunk_validate(old), "destroy retains a retired handle for ABI callers");
+    keel_chunk_mgr_dispose(first);
+
+    const auto baseline = keel_global_chunk_pool_stats();
+#if defined(__APPLE__)
+    const auto warmed_rss = resident_bytes();
+#endif
+    for (int cycle = 0; cycle < 100'000; ++cycle) {
+        auto* arena = static_cast<keel_chunk_mgr_t*>(keel_arena_create(KEEL_CHUNK_SIZE));
+        auto ref = keel_chunk_mgr_alloc(arena, sizeof(int));
+        check(arena == first && ref.ptr == old.ptr && ref.generation != old.generation &&
+                  reinterpret_cast<uintptr_t>(ref.ptr) % 64 == 0,
+              "warm private arenas recycle their aligned chunk and metadata with a new generation");
+        check(header->slot_borrows[KEEL_CHUNK_MAX_SLOTS - 1] == 12 &&
+                  header->active_borrows == 0 && !header->destroyed,
+              "warm creation resets the used header fields and postpones clearing slots");
+        *static_cast<int*>(ref.ptr) = cycle;
+        keel_arena_destroy(arena);
+    }
+    const auto after = keel_global_chunk_pool_stats();
+    check(after.total_allocated == baseline.total_allocated &&
+              after.total_reused == baseline.total_reused + 100'000 &&
+              after.checked_out == baseline.checked_out && after.cached_chunks == baseline.cached_chunks,
+          "100,000 private cycles reuse the same retained storage");
+#if defined(__APPLE__)
+    check(resident_bytes() <= warmed_rss + 2 * 1024 * 1024, "warm private arenas keep flat RSS");
+#endif
+}
+
+static void test_private_arena_promotion() {
+    for (int first_use = 0; first_use < 3; ++first_use) {
+        const auto baseline = keel_global_chunk_pool_stats().checked_out;
+        auto* arena = keel_chunk_mgr_create(3 * KEEL_CHUNK_SIZE);
+        auto first = keel_chunk_mgr_alloc(arena, 60 * 1024);
+        auto second = keel_chunk_mgr_alloc(arena, 60 * 1024);
+        check(first.ptr && second.ptr, "grow a private arena before promotion");
+        auto* first_hdr = keel_chunk_from_ptr(first.ptr);
+        auto* second_hdr = keel_chunk_from_ptr(second.ptr);
+        check(first_hdr != second_hdr, "growth uses a second regular chunk");
+        const size_t slot = (reinterpret_cast<uintptr_t>(second.ptr) -
+                             reinterpret_cast<uintptr_t>(second_hdr)) / 64;
+        second_hdr->slot_borrows[slot] = -1;
+        first_hdr->slot_borrows[KEEL_CHUNK_MAX_SLOTS - 1] = 12;
+        *static_cast<int*>(second.ptr) = 42;
+
+        if (first_use == 0) check(keel_chunk_validate(second), "validate promotes a private arena");
+        if (first_use == 1) check(keel_borrow_read_begin(second.ptr), "first read borrow promotes");
+        if (first_use == 2) check(keel_borrow_write_begin_ref(second), "first write borrow promotes");
+        check(first_hdr->slot_borrows[KEEL_CHUNK_MAX_SLOTS - 1] == 0,
+              "promotion clears slots across all private chunks");
+        if (first_use == 0) check(keel_borrow_read_begin_ref(second), "borrow promoted reference");
+        check(!keel_borrow_write_begin(second.ptr) &&
+                  keel_chunk_mgr_stats(arena).active_borrows == 1, "promotion preserves borrow conflicts");
+        keel_chunk_mgr_dispose(arena);
+        check(!keel_chunk_validate(first) && !keel_chunk_validate(second) &&
+                  !keel_borrow_read_begin_ref(second) &&
+                  keel_global_chunk_pool_stats().checked_out == baseline + 1 &&
+                  *static_cast<int*>(second.ptr) == 42, "only the borrowed chunk survives retirement");
+        if (first_use == 2) keel_borrow_write_end(second.ptr);
+        else keel_borrow_read_end(second.ptr);
+        check(keel_global_chunk_pool_stats().checked_out == baseline, "last guard returns the retired chunk");
+    }
+}
+
+static void test_private_arena_thread_caches() {
+    constexpr unsigned thread_count = 8;
+    constexpr unsigned chunks_per_thread = 3;
+    std::array<std::array<keel_chunk_hdr_t*, chunks_per_thread>, thread_count> chunks{};
+    std::array<std::thread, thread_count> threads;
+    std::barrier warm(static_cast<std::ptrdiff_t>(thread_count + 1));
+    const auto baseline = keel_global_chunk_pool_stats();
+    for (unsigned id = 0; id < thread_count; ++id) {
+        threads[id] = std::thread([&, id] {
+            for (unsigned cycle = 0; cycle < 4'000; ++cycle) {
+                auto* mgr = keel_chunk_mgr_create(chunks_per_thread * KEEL_CHUNK_SIZE);
+                std::array<unsigned*, chunks_per_thread> payloads{};
+                for (unsigned i = 0; i < chunks_per_thread; ++i) {
+                    auto ref = keel_chunk_mgr_alloc(mgr, 60 * 1024);
+                    check(ref.ptr, "private thread grows across multiple chunks");
+                    auto* header = keel_chunk_from_ptr(ref.ptr);
+                    if (!cycle) chunks[id][i] = header;
+                    else {
+                        const auto& owned = chunks[id];
+                        check(header == owned[0] || header == owned[1] || header == owned[2],
+                              "private growth reuses the owning thread's cache");
+                    }
+                    payloads[i] = static_cast<unsigned*>(ref.ptr);
+                    *payloads[i] = (id << 24) | (cycle << 8) | i;
+                }
+                for (unsigned i = 0; i < chunks_per_thread; ++i) {
+                    check(*payloads[i] == ((id << 24) | (cycle << 8) | i), "private payloads stay isolated");
+                }
+                keel_chunk_mgr_dispose(mgr);
+                if (cycle == 0 || cycle == 3'999) {
+                    warm.arrive_and_wait();
+                    warm.arrive_and_wait();
+                }
+            }
+        });
+    }
+    warm.arrive_and_wait();
+    std::unordered_set<keel_chunk_hdr_t*> unique;
+    for (const auto& per_thread : chunks) {
+        for (auto* chunk : per_thread) check(unique.insert(chunk).second, "TLS chunks are thread-exclusive");
+    }
+    const auto warmed = keel_global_chunk_pool_stats();
+    check(warmed.checked_out == baseline.checked_out && warmed.cached_chunks >= unique.size(),
+          "thread caches account for all returned chunks while workers are live");
+    warm.arrive_and_wait();
+    warm.arrive_and_wait();
+    const auto stable = keel_global_chunk_pool_stats();
+    check(stable.total_allocated == warmed.total_allocated &&
+              stable.total_reused == warmed.total_reused + thread_count * chunks_per_thread * 3'999,
+          "eight threads grow and recycle arenas with no new backing chunks");
+    warm.arrive_and_wait();
+    for (auto& thread : threads) thread.join();
+    const auto after = keel_global_chunk_pool_stats();
+    check(after.checked_out == baseline.checked_out && after.cached_chunks <= baseline.cached_chunks &&
+              after.total_reused == stable.total_reused, "thread exit drains TLS chunks and keeps reuse accounting");
+}
+
+static void test_cross_thread_arena_sharing() {
+    constexpr unsigned rounds = 1'000;
+    constexpr unsigned allocations = 48;
+    std::barrier phase(2);
+    keel_chunk_mgr_t* arena = nullptr;
+    keel_managed_ref_t seed{};
+    std::array<keel_managed_ref_t, allocations> local{}, foreign{};
+    std::thread other([&] {
+        for (unsigned round = 0; round < rounds; ++round) {
+            phase.arrive_and_wait();
+            for (auto& ref : foreign) {
+                ref = keel_chunk_mgr_alloc(arena, sizeof(unsigned));
+                check(ref.ptr, "foreign thread allocates from published arena");
+                *static_cast<unsigned*>(ref.ptr) = round + 1;
+            }
+            check(keel_chunk_validate(seed), "foreign thread validates published reference");
+            phase.arrive_and_wait();
+            phase.arrive_and_wait();
+            keel_chunk_mgr_destroy(arena);
+            phase.arrive_and_wait();
+        }
+    });
+    for (unsigned round = 0; round < rounds; ++round) {
+        arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+        seed = keel_chunk_mgr_alloc(arena, sizeof(unsigned));
+        phase.arrive_and_wait();
+        for (auto& ref : local) {
+            ref = keel_chunk_mgr_alloc(arena, sizeof(unsigned));
+            check(ref.ptr, "owner continues allocating during foreign promotion");
+            *static_cast<unsigned*>(ref.ptr) = 0;
+        }
+        phase.arrive_and_wait();
+        for (unsigned i = 0; i < allocations; ++i) {
+            check(keel_chunk_validate(local[i]) && keel_chunk_validate(foreign[i]) &&
+                      *static_cast<unsigned*>(local[i].ptr) == 0 &&
+                      *static_cast<unsigned*>(foreign[i].ptr) == round + 1,
+                  "shared allocation cursors never alias");
+        }
+        check(keel_chunk_mgr_stats(arena).live_objects == 2 * allocations + 1, "shared allocation count");
+        phase.arrive_and_wait();
+        keel_chunk_mgr_destroy(arena);
+        phase.arrive_and_wait();
+        check(!keel_chunk_validate(seed) && !keel_chunk_mgr_alloc(arena, 1).ptr,
+              "concurrent destruction retires a shared handle once");
+        keel_chunk_mgr_dispose(arena);
+    }
+    other.join();
+}
+
+static void test_private_retirement_race() {
+    constexpr int rounds = 10'000;
+    std::barrier phase(2);
+    keel_managed_ref_t ref{};
+    std::thread borrower([&] {
+        for (int round = 0; round < rounds; ++round) {
+            phase.arrive_and_wait();
+            bool borrowed = keel_borrow_read_begin_ref(ref);
+            phase.arrive_and_wait();
+            check(!keel_chunk_validate(ref) && !keel_borrow_write_begin_ref(ref),
+                  "retirement invalidates a reference even after immediate cache reuse");
+            if (borrowed) {
+                check(*static_cast<const int*>(ref.ptr) == round, "admitted guard pins the retired payload");
+                keel_borrow_read_end(ref.ptr);
+            }
+            phase.arrive_and_wait();
+        }
+    });
+    for (int round = 0; round < rounds; ++round) {
+        auto* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+        ref = keel_chunk_mgr_alloc(arena, sizeof(int));
+        check(ref.ptr, "allocate a reference for retirement race");
+        *static_cast<int*>(ref.ptr) = round;
+        phase.arrive_and_wait();
+        keel_chunk_mgr_dispose(arena);
+        auto* replacement = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+        auto fresh = keel_chunk_mgr_alloc(replacement, sizeof(int));
+        check(fresh.ptr, "allocate a replacement while a stale lookup may still run");
+        *static_cast<int*>(fresh.ptr) = -1;
+        phase.arrive_and_wait();
+        phase.arrive_and_wait();
+        keel_chunk_mgr_dispose(replacement);
+    }
+    borrower.join();
+}
+
 static void test_scoped_strings() {
     const auto baseline = keel_global_chunk_pool_stats();
     check(!keel_mem_has_scoped_arena(), "ambient carrier has no scoped arena");
@@ -367,14 +593,6 @@ static void test_scoped_strings() {
     std::free(heap);
 
 #if defined(__APPLE__)
-    auto rss = [] {
-        mach_task_basic_info_data_t info{};
-        mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
-        check(task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
-                        reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS,
-              "read scoped-string resident memory");
-        return info.resident_size;
-    };
     mach_vm_size_t warmed_rss = 0;
 #endif
     uint64_t warmed_chunks = 0;
@@ -418,7 +636,7 @@ static void test_scoped_strings() {
         if (iteration == 999) {
             warmed_chunks = after.total_allocated;
 #if defined(__APPLE__)
-            warmed_rss = rss();
+            warmed_rss = resident_bytes();
 #endif
         }
         if (iteration >= 1000) {
@@ -426,7 +644,7 @@ static void test_scoped_strings() {
         }
     }
 #if defined(__APPLE__)
-    check(rss() <= warmed_rss + 4 * 1024 * 1024, "scoped strings and direct blocks keep flat RSS");
+    check(resident_bytes() <= warmed_rss + 4 * 1024 * 1024, "scoped strings and direct blocks keep flat RSS");
 #endif
 }
 
@@ -859,6 +1077,11 @@ int main() {
     test_concurrent_allocator_audit();
     test_fatal_packet();
     test_fatal_emission();
+    test_private_arena_reuse();
+    test_private_arena_promotion();
+    test_private_arena_thread_caches();
+    test_cross_thread_arena_sharing();
+    test_private_retirement_race();
     test_chunk_and_budget_race();
     test_chunk_watermark_and_freeze();
     test_scoped_strings();

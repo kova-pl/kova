@@ -41,14 +41,18 @@ typedef struct {
 } keel_chunk_mgr_stats_t;
 
 keel_chunk_mgr_t* keel_chunk_mgr_create(int64_t budget_bytes);
+/* Destroy can race with other manager operations. Existing borrows keep their
+ * storage alive. Callers must stop using unborrowed allocations before destroy. */
 void keel_chunk_mgr_destroy(keel_chunk_mgr_t* mgr);
 /* Dispose the legacy handle once callers stop using it. Destroy alone keeps
- * the handle available for post-destroy checks. */
+ * the handle available for post-destroy checks. Ref validation and borrow
+ * operations can still overlap disposal. */
 void keel_chunk_mgr_dispose(keel_chunk_mgr_t* mgr);
 keel_chunk_mgr_stats_t keel_chunk_mgr_stats(const keel_chunk_mgr_t* mgr);
 keel_managed_ref_t keel_chunk_mgr_alloc(keel_chunk_mgr_t* mgr, size_t size);
 
-// O(1) bitmask chunk header lookup from any managed object virtual address
+/* O(1) address calculation. Dereferencing the header requires a live chunk
+ * and external synchronization with operations that change its fields. */
 keel_chunk_hdr_t* keel_chunk_from_ptr(const void* ptr);
 bool keel_chunk_validate(keel_managed_ref_t ref);
 
