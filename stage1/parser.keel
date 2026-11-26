@@ -5302,6 +5302,24 @@ fn parse_branch_hint(st: CompilerState) -> String {
     return "(" ++ name ++ " " ++ condition ++ ")"
 }
 
+fn format_template_operand(st: CompilerState, pos: i64, ty: i64, operands: i64) -> i64 {
+    let owner: i64 = pointee_type(st, ty)
+    let kind: i64 = aggregate_kind(st, owner)
+    if kind < 1 || kind > 3 { return ty }
+    let values: i64 = ivec_get(operands, 0)
+    let index: i64 = svec_len(values) - 1
+    let value: String = svec_get(values, index)
+    let method: i64 = container_method(st, pos, value, owner, "to_string")
+    if method < 0 || !has_receiver(st, method) || ivec_len(fn_param_types(st, method)) != 1 ||
+        fn_ret(st, method) != 1 || container_mut_receiver(st, method) || receiver_moves(ivec_get(st.fn_moves, method), "to_string") {
+        return ty
+    }
+    let _ok: bool = validate_container_method(st, pos, method, "to_string", owner, 1)
+    svec_set(values, index, container_call(st, method, value, ""))
+    ivec_set(ivec_get(operands, 2), index, 1)
+    return 1
+}
+
 fn parse_template(st: CompilerState) -> String {
     let pos: i64 = cur_pos(st)
     let tag: String = peek_text(st)
@@ -5331,14 +5349,18 @@ fn parse_template(st: CompilerState) -> String {
         } else {
             parse_operand(st, operands)
         }
-        write_state_cell(st.template_depth, depth)
-        let ty: i64 = get_last_ty(st)
+        let mut ty: i64 = get_last_ty(st)
         if peek_kind(st) != 27 {
+            write_state_cell(st.template_depth, depth)
             report_error_at(st, hole, "E0831", "malformed interpolation hole")
             set_last_ty(st, -1)
             return "(void)"
         }
         let spec: String = peek_text(st)
+        if str_eq(tag, "f") && str_eq(spec, "") && !template_accepts(ty, spec) {
+            ty = format_template_operand(st, hole, ty, operands)
+        }
+        write_state_cell(st.template_depth, depth)
         if ty >= 0 && (!template_accepts(ty, spec) || (str_eq(tag, "sql") && !str_eq(spec, ""))) {
             report_error_at(st, hole, "E0833", "invalid template parameter or format for " ++ type_name(st, ty))
         }
