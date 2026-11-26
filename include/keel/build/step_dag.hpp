@@ -1,5 +1,6 @@
 #pragma once
 
+#include "keel/build/bmeta_bin.hpp"
 #include "keel/build/global_cache.hpp"
 
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace keel::build {
@@ -128,16 +130,32 @@ struct BuildEvalDomain {
                                                BuildEvalResult& out, std::string& err);
 
 struct ActionSpec {
+    ActionSpec() = default;
+    ActionSpec(std::string toolchain, std::string target, std::string options_key,
+               std::map<std::string, std::string> inputs)
+        : toolchain(std::move(toolchain)),
+          target(std::move(target)),
+          options_key(std::move(options_key)),
+          inputs(std::move(inputs)) {}
+
     std::string toolchain;
     std::string target;
     std::string options_key;
     // The caller provides content digests for every declared input, keyed by logical path.
     std::map<std::string, std::string> inputs;
+    // Per-upstream public interface metadata, keyed by the logical `.bmeta`
+    // input path. When present, ActionCache can prove a consumer action is
+    // unaffected by an upstream rebuild even though the `.bmeta` blob digest
+    // changed. The matching path must also appear in `inputs`.
+    std::map<std::string, HostBmeta> upstreams;
 };
 
 struct ActionOutputs {
     std::map<std::string, std::string> artifacts;  // logical output path -> bytes
     std::optional<std::string> public_bmeta;
+    // Symbol-level usage the consumer observed in each upstream package. This
+    // is what makes the Level-2 per-symbol cutoff sound.
+    std::map<std::string, UsedSymbols> used_symbols;
 };
 
 struct CachedActionResult {
@@ -148,9 +166,20 @@ struct CachedActionResult {
     // existence check.
     std::map<std::string, uint64_t> artifact_sizes;
     std::optional<uint64_t> public_bmeta_size;
+    // v3 records additionally persist the consumer's symbol usage so a later
+    // upstream semantic change can be checked without recompiling the consumer.
+    std::map<std::string, UsedSymbols> used_symbols;
 
     [[nodiscard]] std::string artifact_digest() const;
     [[nodiscard]] std::string compile_digest() const;
+};
+
+struct EarlyCutoffStats {
+    uint64_t level1_hits = 0;   // link-only upstream rebuilds
+    uint64_t level2_hits = 0;   // per-symbol semantic rebuilds
+    uint64_t invalidations = 0; // upstream changes that forced a rebuild
+
+    [[nodiscard]] uint64_t hits() const noexcept { return level1_hits + level2_hits; }
 };
 
 struct CacheMetrics {
@@ -183,6 +212,7 @@ public:
     // Retain up to max_actions in descending key order and reclaim unreferenced blobs.
     [[nodiscard]] bool trim(size_t max_actions, std::string& err);
     [[nodiscard]] CacheMetrics metrics() const;
+    [[nodiscard]] EarlyCutoffStats early_cutoff_stats() const;
 
     void set_path_virtualizer(PathVirtualizer virtualizer);
     [[nodiscard]] PathVirtualizer path_virtualizer() const;
@@ -190,6 +220,11 @@ public:
     [[nodiscard]] const std::filesystem::path& local_root() const noexcept { return local_root_; }
 
 private:
+    [[nodiscard]] bool try_early_cutoff(const BuildStep& step, const ActionSpec& spec,
+                                        const std::filesystem::path& action_path,
+                                        const std::filesystem::path& early_path,
+                                        CachedActionResult& out);
+
     std::filesystem::path global_root_;
     std::filesystem::path local_root_;
     PathVirtualizer virtualizer_;
@@ -197,6 +232,7 @@ private:
     std::condition_variable completed_;
     std::set<std::string> in_flight_;
     CacheMetrics metrics_;
+    mutable EarlyCutoffStats early_stats_;
 };
 
 }  // namespace keel::build

@@ -1054,12 +1054,49 @@ constexpr size_t kActionRecordLimit = 1024 * 1024;
 constexpr size_t kCasBlobLimit = 256 * 1024 * 1024;
 constexpr std::string_view kRecordHeaderV1 = "keel.action.v1";
 constexpr std::string_view kRecordHeaderV2 = "keel.action.v2";
+constexpr std::string_view kRecordHeaderV3 = "keel.action.v3";
+constexpr std::string_view kEarlyRecordHeader = "keel.early.v1";
+constexpr std::string_view kUsedSymbolsMarker = "@used-symbols";
 constexpr std::string_view kStatIndexHeader = "stat-index.v1";
 constexpr std::string_view kStepDagSnapshot = "step_dag.v1";
 std::atomic<uint64_t> g_temp_counter{0};
 
 bool valid_digest(std::string_view key) {
     return key.size() == 64 && key.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
+
+std::string hex_encode(std::string_view bytes) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(bytes.size() * 2, '0');
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        out[i * 2] = kHex[static_cast<unsigned char>(bytes[i]) >> 4];
+        out[i * 2 + 1] = kHex[static_cast<unsigned char>(bytes[i]) & 0x0F];
+    }
+    return out;
+}
+
+std::optional<std::string> hex_decode(std::string_view text) {
+    if (text.size() % 2 != 0) return std::nullopt;
+    const auto digit = [](char ch) -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+        if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+        return -1;
+    };
+    std::string out(text.size() / 2, '\0');
+    for (size_t i = 0; i < out.size(); ++i) {
+        const int high = digit(text[i * 2]);
+        const int low = digit(text[i * 2 + 1]);
+        if (high < 0 || low < 0) return std::nullopt;
+        out[i] = static_cast<char>((high << 4) | low);
+    }
+    return out;
+}
+
+bool parse_unsigned(std::string_view text, uint64_t& out) {
+    if (text.empty()) return false;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), out);
+    return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
 }
 
 std::string shard_slot(std::string_view key) {
@@ -1307,10 +1344,11 @@ bool load_action(const fs::path& path, CachedActionResult& result) {
     std::istringstream input(std::move(record));
     std::string line;
     if (!std::getline(input, line)) return false;
+    const bool v3 = line == kRecordHeaderV3;
     const bool v2 = line == kRecordHeaderV2;
-    if (!v2 && line != kRecordHeaderV1) return false;
+    if (!v3 && !v2 && line != kRecordHeaderV1) return false;
     if (!std::getline(input, line) || line.empty()) return false;
-    if (v2) {
+    if (v2 || v3) {
         const auto split = line.find('\t');
         if (split == std::string::npos) return false;
         const auto digest = line.substr(0, split);
@@ -1329,12 +1367,17 @@ bool load_action(const fs::path& path, CachedActionResult& result) {
         if (!valid_digest(line)) return false;
         result.public_bmeta = line;
     }
+    bool used_section = false;
     while (std::getline(input, line)) {
+        if (v3 && line == kUsedSymbolsMarker) {
+            used_section = true;
+            break;
+        }
         if (line.size() < 66 || line[64] != '\t') return false;
         const auto digest = line.substr(0, 64);
         auto rest = line.substr(65);
         std::optional<uint64_t> size;
-        if (v2) {
+        if (v2 || v3) {
             const auto split = rest.rfind('\t');
             if (split == std::string::npos) return false;
             const auto size_text = rest.substr(split + 1);
@@ -1349,6 +1392,172 @@ bool load_action(const fs::path& path, CachedActionResult& result) {
             return false;
         }
         if (size) result.artifact_sizes.emplace(rest, *size);
+    }
+    if (!v3) return true;
+    if (!used_section) return false;
+    UsedSymbols* current = nullptr;
+    uint64_t expected_positive = 0;
+    uint64_t expected_negative = 0;
+    uint64_t seen_positive = 0;
+    uint64_t seen_negative = 0;
+    const auto finish = [&] {
+        return current == nullptr || (seen_positive == expected_positive && seen_negative == expected_negative);
+    };
+    while (std::getline(input, line)) {
+        if (line.empty()) return false;
+        const auto tab = line.find('\t');
+        if (tab == std::string::npos || tab == 0) return false;
+        const auto tag = line.substr(0, tab);
+        const auto rest = line.substr(tab + 1);
+        if (tag == "U") {
+            if (!finish()) return false;
+            const auto first = rest.find('\t');
+            const auto second = first == std::string::npos ? std::string::npos : rest.find('\t', first + 1);
+            if (first == std::string::npos || second == std::string::npos) return false;
+            const auto package = hex_decode(rest.substr(0, first));
+            const auto positive = rest.substr(first + 1, second - first - 1);
+            const auto negative = rest.substr(second + 1);
+            if (!package || !parse_unsigned(positive, expected_positive) ||
+                !parse_unsigned(negative, expected_negative) || package->empty() ||
+                result.used_symbols.contains(*package)) {
+                return false;
+            }
+            auto [it, inserted] = result.used_symbols.emplace(*package, UsedSymbols{});
+            if (!inserted) return false;
+            it->second.upstream_package = *package;
+            current = &it->second;
+            seen_positive = 0;
+            seen_negative = 0;
+        } else if (tag == "P") {
+            if (current == nullptr) return false;
+            const auto split = rest.rfind('\t');
+            if (split == std::string::npos) return false;
+            const auto name = hex_decode(rest.substr(0, split));
+            const auto digest = rest.substr(split + 1);
+            if (!name || name->empty() || !valid_digest(digest)) return false;
+            current->referenced.push_back({*name, digest});
+            ++seen_positive;
+        } else if (tag == "N") {
+            if (current == nullptr) return false;
+            const auto name = hex_decode(rest);
+            if (!name) return false;
+            current->negative.push_back(*name);
+            ++seen_negative;
+        } else {
+            return false;
+        }
+    }
+    if (!finish()) return false;
+    for (auto& [package, used] : result.used_symbols) {
+        (void)package;
+        used.normalize();
+    }
+    return true;
+}
+
+std::string render_action_record(const CachedActionResult& result) {
+    const bool v3 = !result.used_symbols.empty();
+    std::string record(v3 ? kRecordHeaderV3 : kRecordHeaderV2);
+    record += "\n" + result.public_bmeta.value_or("-") + "\t" +
+              (result.public_bmeta_size ? std::to_string(*result.public_bmeta_size) : "-") + "\n";
+    for (const auto& [name, digest] : result.artifacts) {
+        record += digest + "\t" + name;
+        if (const auto size = result.artifact_sizes.find(name); size != result.artifact_sizes.end())
+            record += "\t" + std::to_string(size->second);
+        else
+            record += "\t0";
+        record += "\n";
+    }
+    if (!v3) return record;
+    record += std::string(kUsedSymbolsMarker) + "\n";
+    for (const auto& [package, used] : result.used_symbols) {
+        record += "U\t" + hex_encode(package) + "\t" + std::to_string(used.referenced.size()) +
+                  "\t" + std::to_string(used.negative.size()) + "\n";
+        for (const auto& reference : used.referenced) {
+            record += "P\t" + hex_encode(reference.name) + "\t" + reference.symbol_digest + "\n";
+        }
+        for (const auto& name : used.negative) record += "N\t" + hex_encode(name) + "\n";
+    }
+    return record;
+}
+
+std::string render_early_record(const std::string& previous_action_key,
+                                const std::map<std::string, HostBmeta>& upstreams) {
+    std::string record(kEarlyRecordHeader);
+    record += "\n" + previous_action_key + "\n" + std::to_string(upstreams.size()) + "\n";
+    for (const auto& [path, meta] : upstreams) {
+        record += "A\t" + hex_encode(path) + "\n";
+        record += "H\t" + hex_encode(meta.pkg_name) + "\t" + meta.semantic_fingerprint + "\t" +
+                  meta.link_fingerprint + "\t" + std::to_string(meta.symbols.size()) + "\n";
+        for (const auto& symbol : meta.symbols) {
+            record += "S\t" + std::to_string(static_cast<unsigned>(symbol.kind)) + "\t" +
+                      (symbol.is_template ? "1" : "0") + (symbol.is_comptime ? "1" : "0") + "\t" +
+                      hex_encode(symbol.name) + "\t" + hex_encode(symbol.signature) + "\t" +
+                      symbol.symbol_digest + "\n";
+        }
+    }
+    return record;
+}
+
+bool parse_early_record(const fs::path& path, std::string& previous_action_key,
+                        std::map<std::string, HostBmeta>& upstreams) {
+    std::string record;
+    if (!load_cache_file(path, kActionRecordLimit, record) || record.empty() || record.back() != '\n') return false;
+    std::istringstream input(std::move(record));
+    std::string line;
+    if (!std::getline(input, line) || line != kEarlyRecordHeader) return false;
+    if (!std::getline(input, previous_action_key) || !valid_digest(previous_action_key)) return false;
+    if (!std::getline(input, line)) return false;
+    uint64_t count = 0;
+    if (!parse_unsigned(line, count) || count > 4096) return false;
+    for (uint64_t index = 0; index < count; ++index) {
+        if (!std::getline(input, line) || !line.starts_with("A\t")) return false;
+        const auto path_bytes = hex_decode(line.substr(2));
+        if (!path_bytes || path_bytes->empty() || upstreams.contains(*path_bytes)) return false;
+        if (!std::getline(input, line) || !line.starts_with("H\t")) return false;
+        const auto first = line.find('\t', 2);
+        const auto second = first == std::string::npos ? std::string::npos : line.find('\t', first + 1);
+        const auto third = second == std::string::npos ? std::string::npos : line.find('\t', second + 1);
+        if (third == std::string::npos) return false;
+        const auto pkg = hex_decode(line.substr(2, first - 2));
+        const auto semantic = line.substr(first + 1, second - first - 1);
+        const auto link = line.substr(second + 1, third - second - 1);
+        const auto symbol_count_text = line.substr(third + 1);
+        if (!pkg || pkg->empty() || !valid_digest(semantic) || !valid_digest(link)) return false;
+        uint64_t symbol_count = 0;
+        if (!parse_unsigned(symbol_count_text, symbol_count) || symbol_count > 1'000'000) return false;
+        HostBmeta meta;
+        meta.pkg_name = *pkg;
+        meta.semantic_fingerprint = semantic;
+        meta.link_fingerprint = link;
+        for (uint64_t slot = 0; slot < symbol_count; ++slot) {
+            if (!std::getline(input, line) || !line.starts_with("S\t")) return false;
+            const auto f1 = line.find('\t', 2);
+            const auto f2 = f1 == std::string::npos ? std::string::npos : line.find('\t', f1 + 1);
+            const auto f3 = f2 == std::string::npos ? std::string::npos : line.find('\t', f2 + 1);
+            const auto f4 = f3 == std::string::npos ? std::string::npos : line.find('\t', f3 + 1);
+            if (f4 == std::string::npos) return false;
+            const auto kind_text = line.substr(2, f1 - 2);
+            const auto flags = line.substr(f1 + 1, f2 - f1 - 1);
+            const auto name = hex_decode(line.substr(f2 + 1, f3 - f2 - 1));
+            const auto signature = hex_decode(line.substr(f3 + 1, f4 - f3 - 1));
+            const auto digest = line.substr(f4 + 1);
+            uint64_t kind = 0;
+            if (!parse_unsigned(kind_text, kind) || kind > 7 || flags.size() != 2 ||
+                !name || !signature || !valid_digest(digest)) {
+                return false;
+            }
+            ExportedSymbol symbol;
+            symbol.kind = static_cast<ExportKind>(kind);
+            symbol.name = *name;
+            symbol.signature = *signature;
+            symbol.symbol_digest = digest;
+            symbol.is_template = flags[0] == '1';
+            symbol.is_comptime = flags[1] == '1';
+            if (symbol.name.empty()) return false;
+            meta.symbols.push_back(std::move(symbol));
+        }
+        upstreams.emplace(*path_bytes, std::move(meta));
     }
     return true;
 }
@@ -1368,16 +1577,14 @@ std::string CachedActionResult::compile_digest() const {
     return public_bmeta ? *public_bmeta : artifact_digest();
 }
 
-std::string ActionCache::action_key(const BuildStep& step, const ActionSpec& spec) {
-    return action_key(step, spec, PathVirtualizer{});
-}
+namespace {
 
-std::string ActionCache::action_key(const BuildStep& step, const ActionSpec& spec,
-                                    const PathVirtualizer& virtualizer) {
+std::string compose_action_key(const BuildStep& step, const ActionSpec& spec,
+                               const PathVirtualizer& virtualizer, bool early) {
     const auto path_key = [&](std::string_view path) {
         return virtualizer.empty() ? normalize_cache_path(path) : virtualizer.virtualize(path);
     };
-    std::string key = "keel.action.v1";
+    std::string key = early ? "keel.early.v1" : "keel.action.v1";
     pack(key, std::to_string(static_cast<unsigned>(step.kind)));
     pack(key, step.name);
     pack(key, spec.toolchain);
@@ -1413,9 +1620,36 @@ std::string ActionCache::action_key(const BuildStep& step, const ActionSpec& spe
     pack(key, std::to_string(spec.inputs.size()));
     for (const auto& [name, digest] : spec.inputs) {
         pack(key, path_key(name));
-        pack(key, digest);
+        if (early && spec.upstreams.contains(name)) {
+            // The early index is keyed by the consumer's own inputs and the
+            // identity of its upstreams, never by the volatile `.bmeta` bytes.
+            pack(key, "<upstream>");
+            pack(key, spec.upstreams.at(name).pkg_name);
+        } else {
+            pack(key, digest);
+        }
+    }
+    pack(key, std::to_string(spec.upstreams.size()));
+    for (const auto& [name, meta] : spec.upstreams) {
+        pack(key, path_key(name));
+        pack(key, meta.pkg_name);
     }
     return blake3_hex(key);
+}
+
+fs::path early_index_path(const fs::path& global_root, std::string_view key) {
+    return global_root / "early" / shard_slot(key) / std::string(key);
+}
+
+}  // namespace
+
+std::string ActionCache::action_key(const BuildStep& step, const ActionSpec& spec) {
+    return action_key(step, spec, PathVirtualizer{});
+}
+
+std::string ActionCache::action_key(const BuildStep& step, const ActionSpec& spec,
+                                    const PathVirtualizer& virtualizer) {
+    return compose_action_key(step, spec, virtualizer, false);
 }
 
 void ActionCache::set_path_virtualizer(PathVirtualizer virtualizer) {
@@ -1428,6 +1662,57 @@ PathVirtualizer ActionCache::path_virtualizer() const {
     return virtualizer_;
 }
 
+bool ActionCache::try_early_cutoff(const BuildStep& step, const ActionSpec& spec,
+                                   const fs::path& action_path, const fs::path& early_path,
+                                   CachedActionResult& out) {
+    if (spec.upstreams.empty()) return false;
+    std::string previous_key;
+    std::map<std::string, HostBmeta> previous_upstreams;
+    if (!parse_early_record(early_path, previous_key, previous_upstreams)) return false;
+    if (previous_key == action_path.filename().string()) return false;
+    CachedActionResult prior;
+    if (!load_action(GlobalCacheLayout(global_root_).action_path(previous_key), prior)) return false;
+    if (!declared_outputs(step, prior)) return false;
+    if (prior.used_symbols.size() != spec.upstreams.size()) return false;
+    std::string ignored;
+    if (!verify_cas(global_root_, prior, false, ignored)) return false;
+
+    bool level2 = false;
+    for (const auto& [path, current] : spec.upstreams) {
+        const auto previous = previous_upstreams.find(path);
+        if (previous == previous_upstreams.end()) return false;
+        const auto used = prior.used_symbols.find(current.pkg_name);
+        if (used == prior.used_symbols.end()) return false;
+        const auto verdict = evaluate_early_cutoff(previous->second, current, used->second, true);
+        if (!verdict.hit()) {
+            std::lock_guard guard(mutex_);
+            ++early_stats_.invalidations;
+            return false;
+        }
+        if (verdict.kind == EarlyCutoffVerdictKind::Level2) level2 = true;
+    }
+
+    // Reuse the consumer's cached artifacts under the new action key and chain
+    // the early index forward so later runs hit the exact record directly.
+    CachedActionResult result = prior;
+    try {
+        publish_cache_file(action_path, render_action_record(result));
+        publish_cache_file(
+            early_path,
+            render_early_record(action_path.filename().string(), spec.upstreams));
+    } catch (const std::exception&) {
+        return false;
+    }
+    {
+        std::lock_guard guard(mutex_);
+        ++metrics_.hits;
+        if (level2) ++early_stats_.level2_hits;
+        else ++early_stats_.level1_hits;
+    }
+    out = std::move(result);
+    return true;
+}
+
 bool ActionCache::run(const BuildStep& step, const ActionSpec& spec, const Executor& execute,
                        CachedActionResult& out, std::string& err) {
     err.clear();
@@ -1436,6 +1721,8 @@ bool ActionCache::run(const BuildStep& step, const ActionSpec& spec, const Execu
             return valid_digest(item.second);
         }) || !std::ranges::all_of(step.inputs, [&](const auto& input) {
             return spec.inputs.contains(input.rel_path);
+        }) || !std::ranges::all_of(spec.upstreams, [&](const auto& upstream) {
+            return spec.inputs.contains(upstream.first);
         }))) {
         err = "cacheable action requires a toolchain identity and a BLAKE3 digest for every input";
         return false;
@@ -1494,7 +1781,13 @@ bool ActionCache::run(const BuildStep& step, const ActionSpec& spec, const Execu
         }
     }
 
+    const auto early = early_index_path(global_root_,
+        compose_action_key(step, spec, virtualizer, true));
     const auto publish = [&] {
+        if (cacheable && !spec.upstreams.empty() &&
+            try_early_cutoff(step, spec, action, early, out)) {
+            return true;
+        }
         ActionOutputs outputs;
         if (!execute(outputs, err)) {
             if (err.empty()) err = "action failed: " + step.name;
@@ -1517,16 +1810,16 @@ bool ActionCache::run(const BuildStep& step, const ActionSpec& spec, const Execu
             result.public_bmeta = blake3_hex(*outputs.public_bmeta);
             result.public_bmeta_size = static_cast<uint64_t>(outputs.public_bmeta->size());
         }
+        result.used_symbols = outputs.used_symbols;
+        for (auto& [package, used] : result.used_symbols) {
+            if (used.upstream_package.empty()) used.upstream_package = package;
+            used.normalize();
+        }
         if (!declared_outputs(step, result)) {
             err = "action output does not match declared paths for `" + step.name + "`";
             return false;
         }
-        std::string record(kRecordHeaderV2);
-        record += "\n" + result.public_bmeta.value_or("-") + "\t" +
-                  (result.public_bmeta_size ? std::to_string(*result.public_bmeta_size) : "-") + "\n";
-        for (const auto& [name, digest] : result.artifacts) {
-            record += digest + "\t" + name + "\t" + std::to_string(result.artifact_sizes.at(name)) + "\n";
-        }
+        const auto record = render_action_record(result);
         if (record.size() > kActionRecordLimit) {
             err = "action output manifest exceeds cache limit";
             return false;
@@ -1539,7 +1832,11 @@ bool ActionCache::run(const BuildStep& step, const ActionSpec& spec, const Execu
         };
         for (const auto& [name, digest] : result.artifacts) save_blob(digest, outputs.artifacts.at(name));
         if (result.public_bmeta) save_blob(*result.public_bmeta, *outputs.public_bmeta);
-        if (cacheable) publish_cache_file(action, record);
+        if (cacheable) {
+            publish_cache_file(action, record);
+            if (!spec.upstreams.empty())
+                publish_cache_file(early, render_early_record(key, spec.upstreams));
+        }
         out = std::move(result);
         return true;
     };
@@ -1632,6 +1929,11 @@ bool ActionCache::trim(size_t max_actions, std::string& err) {
 CacheMetrics ActionCache::metrics() const {
     std::lock_guard lock(mutex_);
     return metrics_;
+}
+
+EarlyCutoffStats ActionCache::early_cutoff_stats() const {
+    std::lock_guard lock(mutex_);
+    return early_stats_;
 }
 
 GlobalCacheLayout::GlobalCacheLayout(std::filesystem::path root)

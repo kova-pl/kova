@@ -1,3 +1,4 @@
+#include "keel/build/bmeta_bin.hpp"
 #include "keel/build/fetch.hpp"
 #include "keel/build/global_cache.hpp"
 #include "keel/build/manifest.hpp"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <future>
@@ -1365,6 +1367,317 @@ pub fn main() -> i64 { 0 }
     }
 }
 
+HostBmeta make_bmeta_fixture(std::string_view artifact,
+                             std::string_view map_body = "generic-body-v1",
+                             std::string_view crc_body = "comptime-closure-v1",
+                             bool change_rare = false,
+                             bool add_added = false,
+                             bool change_sum = false,
+                             bool add_secret = false) {
+    HostBmeta meta;
+    meta.pkg_name = "lib";
+    meta.symbols.push_back(make_exported_symbol(
+        ExportKind::Function, "sum", change_sum ? "pub fn sum(i64, i64) i64" : "pub fn sum(i64) i64",
+        false, false));
+    meta.symbols.push_back(make_exported_symbol(
+        ExportKind::Function, "rare", change_rare ? "pub fn rare(i64, i64) i64" : "pub fn rare(i64) i64",
+        false, false));
+    meta.symbols.push_back(make_exported_symbol(ExportKind::Function, "map",
+                                                "pub fn map[T](T) T", true, false, map_body));
+    meta.symbols.push_back(make_exported_symbol(ExportKind::Function, "crc",
+                                                "comptime fn crc([256]u32) u32", false, true,
+                                                crc_body));
+    if (add_added)
+        meta.symbols.push_back(
+            make_exported_symbol(ExportKind::Function, "added", "pub fn added(i64) i64", false, false));
+    if (add_secret)
+        meta.symbols.push_back(
+            make_exported_symbol(ExportKind::Function, "secret", "pub fn secret() i64", false, false));
+    return finalize_bmeta(std::move(meta), artifact);
+}
+
+void test_bmeta_binary_codec() {
+    const auto meta = make_bmeta_fixture("obj-archive-v1");
+    check(meta.semantic_fingerprint.size() == 64 && meta.link_fingerprint.size() == 64,
+          "level fingerprints are 64-hex BLAKE3 digests");
+    check(meta.find_symbol("map") && meta.find_symbol("map")->is_template &&
+              meta.find_symbol("crc") && meta.find_symbol("crc")->is_comptime,
+          "template and comptime flags survive finalization");
+    const auto map_digest = meta.find_symbol("map")->symbol_digest;
+    const auto changed_map = make_bmeta_fixture("obj-archive-v1", "generic-body-v2");
+    check(changed_map.semantic_fingerprint != meta.semantic_fingerprint &&
+              changed_map.find_symbol("map")->symbol_digest != map_digest,
+          "generic template body feeds the symbol digest and semantic fingerprint");
+    const auto changed_crc = make_bmeta_fixture("obj-archive-v1", "generic-body-v1", "closure-v2");
+    check(changed_crc.find_symbol("crc")->symbol_digest != meta.find_symbol("crc")->symbol_digest,
+          "private comptime closure body feeds the symbol digest");
+    const auto link_only = make_bmeta_fixture("obj-archive-v2");
+    check(link_only.semantic_fingerprint == meta.semantic_fingerprint &&
+              link_only.link_fingerprint != meta.link_fingerprint,
+          "private runtime body edits change only link_fingerprint");
+
+    std::string bytes;
+    std::string err;
+    check(encode_bmeta_bin(meta, bytes, err), err);
+    check(is_bmeta_bin(bytes) && bytes.size() > 84, "binary bmeta carries the KBM2 envelope");
+
+    HostBmeta decoded;
+    check(decode_bmeta_bin(bytes, decoded, err), err);
+    check(decoded.pkg_name == meta.pkg_name && decoded.semantic_fingerprint == meta.semantic_fingerprint &&
+              decoded.link_fingerprint == meta.link_fingerprint && decoded.symbols.size() == meta.symbols.size(),
+          "binary bmeta round-trips header fields");
+    for (size_t i = 0; i < meta.symbols.size(); ++i) {
+        check(decoded.symbols[i].name == meta.symbols[i].name &&
+                  decoded.symbols[i].signature == meta.symbols[i].signature &&
+                  decoded.symbols[i].symbol_digest == meta.symbols[i].symbol_digest &&
+                  decoded.symbols[i].is_template == meta.symbols[i].is_template &&
+                  decoded.symbols[i].is_comptime == meta.symbols[i].is_comptime,
+              "binary bmeta round-trips the sorted symbol table");
+    }
+    check(decoded.json_payload == meta.json_payload, "binary bmeta round-trips the canonical JSON payload");
+    std::string reencoded;
+    check(encode_bmeta_bin(decoded, reencoded, err) && reencoded == bytes,
+          "binary bmeta encoding is byte-stable across decode/encode");
+
+    BmetaEncoding encoding = BmetaEncoding::LegacyJson;
+    HostBmeta via_decode;
+    check(decode_bmeta(bytes, via_decode, &encoding, err) && encoding == BmetaEncoding::Binary,
+          "transparent reader detects KBM2 binaries");
+
+    auto corrupt = bytes;
+    corrupt[corrupt.size() / 2] ^= 0x40;
+    check(!decode_bmeta_bin(corrupt, decoded, err) && err.find("checksum") != std::string::npos,
+          "bit-flipped payload is rejected by the checksum");
+    check(!decode_bmeta_bin(bytes.substr(0, bytes.size() - 1), decoded, err), "truncated binary is rejected");
+    check(!decode_bmeta_bin(bytes.substr(0, 40), decoded, err), "short binary is rejected");
+    auto bad_magic = bytes;
+    bad_magic[0] = 'X';
+    check(!decode_bmeta_bin(bad_magic, decoded, err) && err.find("magic") != std::string::npos,
+          "bad magic is rejected");
+    auto bad_version = bytes;
+    bad_version[4] = 9;
+    bad_version[5] = 0;
+    check(!decode_bmeta_bin(bad_version, decoded, err) && err.find("version") != std::string::npos,
+          "unknown binary version is rejected");
+    auto bad_checksum = bytes;
+    bad_checksum.back() ^= 0x01;
+    check(!decode_bmeta_bin(bad_checksum, decoded, err), "corrupted checksum is rejected");
+
+    // Legacy stage-0 JSON envelope remains readable and convertible.
+    const std::string legacy =
+        R"({"version":1,"fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",)"
+        R"("semantic_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",)"
+        R"("summary":{"package":"legacy","fns":[{"name":"ping","pure":true,"params":["i64"],"ret":"i64"},)"
+        R"({"name":"table","comptime":true,"comptime_body":"fn table() [4]u32 { [1,2,3,4] }",)"
+        R"("params":[],"ret":"[4]u32","type_params":[]}],"structs":[],"enums":[],"traits":[],)"
+        R"("methods":[],"aliases":[],"keys":[],"impls":[]}})";
+    HostBmeta legacy_meta;
+    check(parse_bmeta_json(legacy, legacy_meta, err), err);
+    check(legacy_meta.pkg_name == "legacy" && legacy_meta.find_symbol("ping") &&
+              legacy_meta.find_symbol("table") && legacy_meta.find_symbol("table")->is_comptime,
+          "legacy JSON bmeta is converted into a symbol table");
+    const auto legacy_table_digest = legacy_meta.find_symbol("table")->symbol_digest;
+    std::string legacy_bin;
+    check(encode_bmeta_bin(legacy_meta, legacy_bin, err), err);
+    HostBmeta legacy_decoded;
+    check(decode_bmeta_bin(legacy_bin, legacy_decoded, err) &&
+              legacy_decoded.find_symbol("table")->symbol_digest == legacy_table_digest &&
+              legacy_decoded.json_payload.find("\"summary\"") != std::string::npos,
+          "legacy summary payload survives a binary round-trip losslessly");
+    HostBmeta legacy_via_reader;
+    check(decode_bmeta(legacy, legacy_via_reader, &encoding, err) &&
+              encoding == BmetaEncoding::LegacyJson,
+          "transparent reader accepts legacy JSON bmeta");
+
+    // Bulk C ABI: encode, decode to JSON, and fetch digests in a single call each.
+    size_t encoded_len = 0;
+    const char* encoded = keel_host_bmeta_encode_bin(meta.json_payload.data(), meta.json_payload.size(),
+                                                     &encoded_len);
+    check(encoded && encoded_len == bytes.size() && std::memcmp(encoded, bytes.data(), bytes.size()) == 0,
+          "C ABI encoder produces the same envelope");
+    size_t json_len = 0;
+    const char* json_out = keel_host_bmeta_decode_json(encoded, encoded_len, &json_len);
+    check(json_out && std::string_view(json_out, json_len) == meta.json_payload,
+          "C ABI decoder exposes the canonical JSON payload");
+    size_t digest_len = 0;
+    const char* digests = keel_host_bmeta_symbol_digests(encoded, encoded_len, &digest_len);
+    check(digests && std::string_view(digests, digest_len).find(meta.find_symbol("crc")->symbol_digest) !=
+                         std::string_view::npos,
+          "C ABI bulk symbol digest call reports per-symbol digests");
+    keel_host_bmeta_free(digests);
+    keel_host_bmeta_free(json_out);
+    keel_host_bmeta_free(encoded);
+    check(keel_host_bmeta_decode_json("XX", 2, &json_len) == nullptr &&
+              keel_host_bmeta_last_error_code() != 0,
+          "C ABI reports corrupt input without throwing");
+
+    // 50-package load: any real regression here is far below the 60ms budget.
+    TempDir tmp;
+    for (int package = 0; package < 50; ++package) {
+        HostBmeta bulk;
+        bulk.pkg_name = "pkg" + std::to_string(package);
+        for (int symbol = 0; symbol < 200; ++symbol) {
+            const auto name = "fn_" + std::to_string(package) + "_" + std::to_string(symbol);
+            bulk.symbols.push_back(make_exported_symbol(ExportKind::Function, name,
+                                                        "pub fn " + name + "(i64) i64", false, false));
+        }
+        const auto finalized = finalize_bmeta(std::move(bulk), "obj-" + std::to_string(package));
+        std::string encoded_package;
+        check(encode_bmeta_bin(finalized, encoded_package, err), err);
+        write_file(tmp.path / (finalized.pkg_name + ".bmeta"), encoded_package);
+    }
+    const auto started = std::chrono::steady_clock::now();
+    size_t loaded_symbols = 0;
+    for (int package = 0; package < 50; ++package) {
+        const auto raw = read_file(tmp.path / ("pkg" + std::to_string(package) + ".bmeta"));
+        HostBmeta loaded;
+        check(decode_bmeta_bin(raw, loaded, err), err);
+        loaded_symbols += loaded.symbols.size();
+    }
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+    check(loaded_symbols == 10'000, "50-package binary load decodes every symbol");
+    check(elapsed.count() < 60, "50-package binary .bmeta load stays below 60ms");
+}
+
+void test_per_symbol_early_cutoff() {
+    TempDir tmp;
+    ActionCache cache(tmp.path);
+    const std::string bmeta_path = "lib::lib.bmeta";
+    BuildStep consumer;
+    consumer.name = "compile:app";
+    consumer.output_path = "out/app.o";
+    consumer.inputs.push_back({kInvalidStep, "src/app.keel", false});
+    int consumer_compiles = 0;
+    const HostBmeta* active = nullptr;
+    bool probe_secret = false;
+
+    const auto usage = [&] {
+        UsedSymbols used;
+        used.upstream_package = "lib";
+        for (const std::string_view name : {"sum", "map", "crc"}) {
+            const auto* symbol = active->find_symbol(name);
+            check(symbol != nullptr, "fixture exposes a referenced symbol");
+            used.referenced.push_back({symbol->name, symbol->symbol_digest});
+        }
+        if (probe_secret) used.negative.push_back("secret");
+        used.normalize();
+        return used;
+    };
+    const auto compile = [&](ActionOutputs& out, std::string&) {
+        ++consumer_compiles;
+        out.artifacts[consumer.output_path] = "app-object-" + std::to_string(consumer_compiles);
+        out.used_symbols["lib"] = usage();
+        return true;
+    };
+    const auto run = [&](const HostBmeta& meta) {
+        std::string bytes;
+        std::string err;
+        check(encode_bmeta_bin(meta, bytes, err), err);
+        active = &meta;
+        ActionSpec spec{"keelc@1", "aarch64-macos-none", "debug",
+                        {{"src/app.keel", blake3_hex("app-source-v1")},
+                         {bmeta_path, blake3_hex(bytes)}}};
+        spec.upstreams[bmeta_path] = meta;
+        CachedActionResult result;
+        check(cache.run(consumer, spec, compile, result, err), err);
+        return result;
+    };
+
+    const auto v1 = make_bmeta_fixture("obj-v1");
+    probe_secret = true;
+    run(v1);
+    check(consumer_compiles == 1, "cold consumer compiles once");
+    const auto cold_hits = cache.early_cutoff_stats().hits();
+
+    // Level 1: private runtime body edit -> link fingerprint only.
+    const auto v2 = make_bmeta_fixture("obj-v2");
+    run(v2);
+    check(consumer_compiles == 1, "Level-1 link-only upstream rebuild does not recompile the consumer");
+    check(cache.early_cutoff_stats().level1_hits == cold_hits + 1,
+          "Level-1 cutoff is reported separately");
+    run(v2);
+    check(consumer_compiles == 1, "the published Level-1 mapping becomes an exact cache hit");
+
+    // Level 2: unreferenced signature change.
+    const auto v3 = make_bmeta_fixture("obj-v2", "generic-body-v1", "comptime-closure-v1", true);
+    check(v3.semantic_fingerprint != v2.semantic_fingerprint,
+          "unreferenced signature change moves the semantic fingerprint");
+    run(v3);
+    check(consumer_compiles == 1, "unreferenced pub fn change is cut off per symbol");
+    check(cache.early_cutoff_stats().level2_hits >= 1, "Level-2 cutoff is reported separately");
+
+    // Level 2: new non-conflicting export.
+    const auto v4 = make_bmeta_fixture("obj-v2", "generic-body-v1", "comptime-closure-v1", true, true);
+    run(v4);
+    check(consumer_compiles == 1, "non-conflicting pub fn addition is cut off");
+
+    // Referenced contract change -> rebuild.
+    const auto v5 = make_bmeta_fixture("obj-v2", "generic-body-v1", "comptime-closure-v1", true, true, true);
+    run(v5);
+    check(consumer_compiles == 2, "referenced pub fn change invalidates the consumer");
+    check(cache.early_cutoff_stats().invalidations >= 1, "invalidating change is counted");
+    const auto result_after_rebuild = run(v5);
+    check(consumer_compiles == 2, "rebuilt consumer is served from the exact cache afterwards");
+
+    // Referenced generic template body change -> rebuild.
+    const auto v6 = make_bmeta_fixture("obj-v2", "generic-body-v2", "comptime-closure-v1", true, true, true);
+    run(v6);
+    check(consumer_compiles == 3, "generic template body edit invalidates the consumer");
+
+    // Reachable private comptime closure change -> rebuild.
+    const auto v7 = make_bmeta_fixture("obj-v2", "generic-body-v2", "comptime-closure-v2", true, true, true);
+    run(v7);
+    check(consumer_compiles == 4, "comptime closure edit invalidates the consumer");
+
+    // Negative lookup shadowing -> rebuild even though used symbols are unchanged.
+    const auto v8 = make_bmeta_fixture("obj-v2", "generic-body-v2", "comptime-closure-v2", true, true, true, true);
+    run(v8);
+    check(consumer_compiles == 5, "shadowed negative lookup forces a rebuild");
+    run(v8);
+    check(consumer_compiles == 5, "post-shadowing rebuild is cached");
+    check(result_after_rebuild.artifacts.size() == 1, "cached consumer result exposes its artifact");
+
+    // Multi-worktree parity: identical interfaces yield identical envelopes,
+    // symbol digests, and virtualized action keys at two distinct paths.
+    TempDir worktree_a;
+    TempDir worktree_b;
+    std::string first_bytes, second_bytes, err;
+    check(encode_bmeta_bin(make_bmeta_fixture("obj-v1"), first_bytes, err), err);
+    check(encode_bmeta_bin(make_bmeta_fixture("obj-v1"), second_bytes, err), err);
+    write_file(worktree_a.path / "pkg/lib.bmeta", first_bytes);
+    write_file(worktree_b.path / "pkg/lib.bmeta", second_bytes);
+    HostBmeta loaded_a, loaded_b;
+    check(decode_bmeta_bin(read_file(worktree_a.path / "pkg/lib.bmeta"), loaded_a, err), err);
+    check(decode_bmeta_bin(read_file(worktree_b.path / "pkg/lib.bmeta"), loaded_b, err), err);
+    check(read_file(worktree_a.path / "pkg/lib.bmeta") ==
+              read_file(worktree_b.path / "pkg/lib.bmeta") &&
+              loaded_a.semantic_fingerprint == loaded_b.semantic_fingerprint &&
+              loaded_a.link_fingerprint == loaded_b.link_fingerprint,
+          "binary bmeta and fingerprints are identical across workspace roots");
+    for (const auto& symbol : loaded_a.symbols) {
+        const auto* mirror = loaded_b.find_symbol(symbol.name);
+        check(mirror && mirror->symbol_digest == symbol.symbol_digest,
+              "per-symbol digests are workspace-path independent");
+    }
+    PathVirtualizer virtual_a;
+    PathVirtualizer virtual_b;
+    virtual_a.add_mapping(worktree_a.path.generic_string(), "/keel-ws");
+    virtual_b.add_mapping(worktree_b.path.generic_string(), "/keel-ws");
+    const ActionSpec parity_a{"keelc@1", "aarch64-macos-none", "debug",
+                              {{(worktree_a.path / "src/app.keel").generic_string(),
+                                blake3_hex("same")}}};
+    const ActionSpec parity_b{"keelc@1", "aarch64-macos-none", "debug",
+                              {{(worktree_b.path / "src/app.keel").generic_string(),
+                                blake3_hex("same")}}};
+    check(ActionCache::action_key(consumer, parity_a, virtual_a) ==
+              ActionCache::action_key(consumer, parity_b, virtual_b),
+          "virtualized action keys match across two worktree roots");
+    check(ActionCache::action_key(consumer, parity_a, virtual_a) !=
+              ActionCache::action_key(consumer, parity_a, PathVirtualizer{}),
+          "parity check actually virtualizes the workspace path");
+}
+
 }  // namespace
 
 int main() {
@@ -1387,6 +1700,8 @@ int main() {
         test_singleflight_lock();
         test_cache_cli();
         test_keelc_tidy();
+        test_bmeta_binary_codec();
+        test_per_symbol_early_cutoff();
         std::cout << "Build system tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
