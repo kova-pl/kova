@@ -451,6 +451,8 @@ private:
 
     static std::optional<std::string> owner_base(std::string_view owner) {
         if (owner.empty()) return std::nullopt;
+        if (const auto separator = owner.find(" for "); separator != std::string_view::npos)
+            owner = trim(owner.substr(separator + 5));
         std::size_t i = 0;
         if (owner.front() == '[') {
             int depth = 0;
@@ -665,10 +667,14 @@ private:
 
     void fallback_diagnose() {
         for (const auto& [path, document] : documents_) {
-            const auto analysis = session_.analyze(path, options_, {}, &overlay_).value;
-            const auto& program = analysis->program;
+            const auto publication = session_.analyze(path, options_, {}, &overlay_);
+            if (!publication.value) {
+                publish(document, "");
+                continue;
+            }
+            const auto& program = publication.value->program;
             std::string diagnostics;
-            for (const auto& diagnostic : analysis->diagnostics.diagnostics()) {
+            for (const auto& diagnostic : publication.value->diagnostics.diagnostics()) {
                 const auto where = program.locate(diagnostic.span);
                 if (!where.source || where.source->path() != path) continue;
                 if (!diagnostics.empty()) diagnostics += ',';
@@ -683,8 +689,9 @@ private:
     }
 
     std::string fallback_hover(const std::string& path, const Json& point) {
-        const auto analysis = session_.analyze(path, options_, {}, &overlay_).value;
-        const auto& program = analysis->program;
+        const auto publication = session_.analyze(path, options_, {}, &overlay_);
+        if (!publication.value) return "null";
+        const auto& program = publication.value->program;
         if (program.sources.empty()) return "null";
         const auto& file = *program.sources.front();
         const auto at = legacy_offset(file, point);
@@ -697,7 +704,7 @@ private:
         while (end < file.text().size() && identifier(file.text()[end])) ++end;
         const Span span{begin, end - begin};
         const auto name = file.slice(span);
-        const auto* semantics = analysis->semantics ? &*analysis->semantics : nullptr;
+        const auto* semantics = publication.value->semantics ? &*publication.value->semantics : nullptr;
         auto symbol = SemanticTooling(program, semantics, file).hover_symbol(name);
         std::string signature;
         if (semantics) {
@@ -1241,7 +1248,6 @@ private:
             (parameters.front() == "self" || parameters.front().starts_with("self:")))
             parameters.erase(parameters.begin());
         auto active = active_parameter(text, open, *cursor);
-        if (method && active > 0) --active;
         if (!parameters.empty()) active = std::min<std::size_t>(active, parameters.size() - 1);
         std::string output = "{\"signatures\":[{\"label\":" + json_string(signature);
         if (!symbol->doc.empty()) output += ",\"documentation\":" + markdown_doc(symbol->doc);
@@ -1431,7 +1437,7 @@ private:
             "else", "enum", "extern", "false", "fn", "for", "gen", "if", "impl", "import", "in", "let",
             "match", "move", "mut", "new", "orelse", "own", "package", "pub", "ref", "return", "select",
             "sizeof", "alignof", "ptr_load", "ptr_store", "struct", "test", "trait", "true", "try", "type",
-            "unsafe", "while", "with", "yield"};
+            "unsafe", "while", "with", "yield", "self", "Self", "context", "fuzz", "bench"};
         if (name.empty() || !identifier_start(static_cast<unsigned char>(name.front()))) return false;
         for (const char ch : name)
             if (!identifier_char(static_cast<unsigned char>(ch))) return false;
@@ -1452,7 +1458,16 @@ private:
         auto occurrence = occurrence_at(*analysis, path, *offset);
         if (!occurrence) return std::nullopt;
         if (occurrence->target_file.empty() || occurrence->target_name.empty()) return std::nullopt;
+        if (occurrence->target_kind == "impl") return std::nullopt;
+        if (occurrence->target_name == "self" || occurrence->target_name == "Self") return std::nullopt;
         if (is_std_path(occurrence->target_file)) return std::nullopt;
+        const auto target_text = text_for(occurrence->target_file);
+        if (!target_text) return std::nullopt;
+        if (occurrence->target_offset < 0 ||
+            static_cast<std::size_t>(occurrence->target_offset) > target_text->size() ||
+            target_text->compare(static_cast<std::size_t>(occurrence->target_offset),
+                                 occurrence->target_name.size(), occurrence->target_name) != 0)
+            return std::nullopt;
         return occurrence;
     }
 
@@ -1487,9 +1502,9 @@ private:
         add_edit(target->target_file, target->target_offset, static_cast<int64_t>(target->target_name.size()));
 
         std::set<std::string> analyzed;
-        std::vector<std::string> paths{path};
-        for (const auto& entry : documents_)
-            if (entry.first != path) paths.push_back(entry.first);
+        std::vector<std::string> paths = workspace_files();
+        paths.push_back(path);
+        paths.push_back(target->target_file);
         for (const auto& entry : paths) {
             if (!analyzed.insert(entry).second) continue;
             const auto analysis = analyze(entry);
@@ -1546,7 +1561,8 @@ private:
             const auto lint_end = lint_begin + static_cast<std::size_t>(std::max<int64_t>(lint.length, 0));
             if (lint_begin > finish || lint_end < begin) continue;
             if (lint.fix_title.empty()) continue;
-            if (lint.fix_end < lint.fix_start) continue;
+            if (lint.fix_start < 0 || lint.fix_end < lint.fix_start ||
+                static_cast<std::size_t>(lint.fix_end) > text.data.size()) continue;
             if (lint.fix_end == lint.fix_start && lint.fix_replacement.empty()) continue;
             if (!first) output += ',';
             first = false;
@@ -1912,9 +1928,19 @@ private:
         const auto uri = params.at("textDocument").at("uri").text();
         const auto path = path_for(uri);
         if (path.empty()) {
-            reply(id, method == "textDocument/prepareRename" || method == "textDocument/hover" ||
-                      method == "textDocument/definition" || method == "textDocument/signatureHelp"
-                      ? "null" : "[]");
+            if (method == "textDocument/semanticTokens/full") {
+                reply(id, "{\"data\":[]}");
+            } else if (method == "textDocument/rename" || method == "textDocument/prepareRename" ||
+                       method == "textDocument/hover" || method == "textDocument/signatureHelp" ||
+                       method == "textDocument/definition") {
+                reply(id, "null");
+            } else if (method == "textDocument/references" || method == "textDocument/completion" ||
+                       method == "textDocument/documentSymbol" || method == "textDocument/codeAction" ||
+                       method == "textDocument/inlayHint" || method == "textDocument/formatting") {
+                reply(id, "[]");
+            } else {
+                error(id, -32601, "Method not found");
+            }
             return;
         }
         if (method == "textDocument/hover") {

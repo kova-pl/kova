@@ -41,6 +41,17 @@ impl Point {
     pub fn sum(self) -> i64 {
         return self.x + self.y
     }
+
+    /// Scale the point and shift it.
+    pub fn scaled(self, factor: i64, offset: i64) -> i64 {
+        return self.x * factor + offset
+    }
+}
+
+impl Named for Point {
+    pub fn name(self) -> String {
+        return "Point"
+    }
 }
 
 /// Adds two values.
@@ -55,6 +66,7 @@ pub fn total(p: Point) -> i64 {
 
 pub fn main() -> i64 {
     let p = Point { x: 1, y: 2 }
+    let scaled = p.scaled(2, 3)
     let untyped = total(p)
     let paired = pair(1, 2)
     let text = "héllo😀"
@@ -67,7 +79,7 @@ pub fn main() -> i64 {
         assert(key != "")
         assert_msg(value > 0, "positive")
     }
-    if part.len() > 0 { return untyped + paired + offset + bump(1) }
+    if part.len() > 0 { return untyped + paired + offset + bump(1) + scaled }
     return untyped
 }
 `;
@@ -185,6 +197,23 @@ try {
         'declaration', 'readonly', 'defaultLibrary', 'deprecated'
     ]);
 
+    const invalidUri = 'untitled:invalid';
+    assert.deepEqual(await client.request('textDocument/semanticTokens/full', {
+        textDocument: { uri: invalidUri }
+    }), { data: [] });
+    for (const method of ['textDocument/hover', 'textDocument/prepareRename',
+        'textDocument/signatureHelp', 'textDocument/definition', 'textDocument/rename']) {
+        assert.equal(await client.request(method, { textDocument: { uri: invalidUri } }), null, method);
+    }
+    for (const method of ['textDocument/references', 'textDocument/completion',
+        'textDocument/documentSymbol', 'textDocument/codeAction', 'textDocument/inlayHint',
+        'textDocument/formatting']) {
+        assert.deepEqual(await client.request(method, { textDocument: { uri: invalidUri } }), [], method);
+    }
+    await assert.rejects(client.request('textDocument/notReal', {
+        textDocument: { uri: invalidUri }
+    }), (error) => error.code === -32601);
+
     const openedHelper = diagnosticsFor(helperUri, 1);
     client.notify('textDocument/didOpen', {
         textDocument: { uri: helperUri, languageId: 'keel', version: 1, text: helperText }
@@ -279,6 +308,7 @@ try {
     });
     const memberLabels = members.map((item) => item.label);
     assert.ok(memberLabels.includes('sum'), JSON.stringify(memberLabels));
+    assert.ok(memberLabels.includes('scaled') && memberLabels.includes('name'), JSON.stringify(memberLabels));
     assert.ok(memberLabels.includes('x') && memberLabels.includes('y'));
     assert.equal(members.find((item) => item.label === 'sum').kind, 2);
 
@@ -304,6 +334,14 @@ try {
     assert.match(pairHelp.signatures[0].label, /fn pair\(a: i64, b: i64\) -> i64/);
     assert.deepEqual(pairHelp.signatures[0].parameters.map((item) => item.label), ['a: i64', 'b: i64']);
     assert.equal(pairHelp.activeParameter, 1);
+
+    const scaledHelp = await client.request('textDocument/signatureHelp', {
+        textDocument: { uri: mainUri },
+        position: locate(mainText, 'p.scaled(2, 3)', { offset: 12 }).position
+    });
+    assert.deepEqual(scaledHelp.signatures[0].parameters.map((item) => item.label),
+        ['factor: i64', 'offset: i64']);
+    assert.equal(scaledHelp.activeParameter, 1);
 
     const symbols = await client.request('textDocument/documentSymbol', { textDocument: { uri: mainUri } });
     for (const symbol of symbols) assertContained(symbol, symbol.name);
@@ -345,6 +383,16 @@ try {
         locate(mainText, 'pub fn total', { offset: 7 }).position,
         locate(mainText, 'total(p)').position
     ]);
+    await assert.rejects(client.request('textDocument/rename', {
+        textDocument: { uri: mainUri },
+        position: locate(mainText, 'impl Point', { offset: 1 }).position,
+        newName: 'RenamedPoint'
+    }), (error) => error.code === -32600);
+    await assert.rejects(client.request('textDocument/rename', {
+        textDocument: { uri: mainUri },
+        position: locate(mainText, 'pub fn sum(self)', { offset: 11 }).position,
+        newName: 'receiver'
+    }), (error) => error.code === -32600);
 
     const actions = await client.request('textDocument/codeAction', {
         textDocument: { uri: lintedUri },

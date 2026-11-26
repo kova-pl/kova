@@ -64,7 +64,8 @@ function workspaceEdit(edit) {
 }
 
 function codeAction(item) {
-    const action = new vscode.CodeAction(item.title, item.kind ?? vscode.CodeActionKind.QuickFix);
+    const kind = item.kind ? vscode.CodeActionKind.Empty.append(item.kind) : undefined;
+    const action = new vscode.CodeAction(item.title, kind ?? vscode.CodeActionKind.QuickFix);
     action.edit = workspaceEdit(item.edit);
     action.diagnostics = (item.diagnostics ?? []).map(diagnostic);
     action.isPreferred = item.isPreferred === true;
