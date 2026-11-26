@@ -550,6 +550,9 @@ static void test_cross_thread_arena_sharing() {
     for (unsigned round = 0; round < rounds; ++round) {
         arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
         seed = keel_chunk_mgr_alloc(arena, sizeof(unsigned));
+        check(seed.ptr, "allocate the reference published to the foreign thread");
+        auto* header = keel_chunk_from_ptr(seed.ptr);
+        header->slot_borrows[KEEL_CHUNK_MAX_SLOTS - 1] = 12;
         phase.arrive_and_wait();
         for (auto& ref : local) {
             ref = keel_chunk_mgr_alloc(arena, sizeof(unsigned));
@@ -563,7 +566,9 @@ static void test_cross_thread_arena_sharing() {
                       *static_cast<unsigned*>(foreign[i].ptr) == round + 1,
                   "shared allocation cursors never alias");
         }
-        check(keel_chunk_mgr_stats(arena).live_objects == 2 * allocations + 1, "shared allocation count");
+        check(keel_chunk_mgr_stats(arena).live_objects == 2 * allocations + 1 &&
+                  header->slot_borrows[KEEL_CHUNK_MAX_SLOTS - 1] == 0,
+              "foreign allocation promotes the arena and clears its borrow slots");
         phase.arrive_and_wait();
         keel_chunk_mgr_destroy(arena);
         phase.arrive_and_wait();
@@ -572,6 +577,14 @@ static void test_cross_thread_arena_sharing() {
         keel_chunk_mgr_dispose(arena);
     }
     other.join();
+
+    arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    seed = keel_chunk_mgr_alloc(arena, 1);
+    std::thread destroyer([&] { keel_chunk_mgr_destroy(arena); });
+    destroyer.join();
+    check(seed.ptr && !keel_chunk_validate(seed) && !keel_chunk_mgr_alloc(arena, 1).ptr,
+          "a foreign thread can retire a private arena on its first access");
+    keel_chunk_mgr_dispose(arena);
 }
 
 static void test_private_retirement_race() {

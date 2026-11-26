@@ -489,7 +489,7 @@ static chunk_chain_t* arena_chain(chunk_record_t* entry) {
 }
 
 /* A caller holding admission must release it before taking chunk_gate. */
-static enum arena_state admit_arena(arena_lease_t* lease, bool allow_private) {
+static enum arena_state admit_arena(arena_lease_t* lease) {
     int state = atomic_load_explicit(&lease->state, memory_order_acquire);
     for (;;) {
         if (state == ARENA_PRIVATE_BUSY || state == ARENA_SHARED_BUSY) {
@@ -497,7 +497,7 @@ static enum arena_state admit_arena(arena_lease_t* lease, bool allow_private) {
             continue;
         }
         int busy;
-        if (state == ARENA_PRIVATE && allow_private) busy = ARENA_PRIVATE_BUSY;
+        if (state == ARENA_PRIVATE) busy = ARENA_PRIVATE_BUSY;
         else if (state == ARENA_SHARED) busy = ARENA_SHARED_BUSY;
         else return state;
         if (atomic_compare_exchange_strong_explicit(&lease->state, &state, busy,
@@ -516,8 +516,8 @@ static void leave_arena(arena_lease_t* lease, enum arena_state state) {
     if (state == ARENA_SHARED_BUSY) publish_arena(lease, ARENA_SHARED);
 }
 
-/* Requires both private admission and chunk_gate. No borrow can change the
- * chains until this transition completes. Return with shared admission held. */
+/* Chunks are indexed before binding. Exclusive admission is enough to clear
+ * the borrow slots and publish the transition on this arena alone. */
 static enum arena_state share_arena(arena_lease_t* lease) {
     const chunk_chain_t* chains[] = {&lease->available, &lease->oversized};
     for (size_t i = 0; i < sizeof(chains) / sizeof(chains[0]); ++i) {
@@ -529,6 +529,12 @@ static enum arena_state share_arena(arena_lease_t* lease) {
     }
     publish_arena(lease, ARENA_SHARED_BUSY);
     return ARENA_SHARED_BUSY;
+}
+
+static enum arena_state admit_manager(arena_mgr_t* mgr) {
+    enum arena_state state = admit_arena(&mgr->lease);
+    if (state == ARENA_PRIVATE_BUSY && mgr->owner_id != owner_id) return share_arena(&mgr->lease);
+    return state;
 }
 
 static chunk_record_t* acquire_arena_chunk(enum chunk_kind kind, size_t size) {
@@ -635,7 +641,7 @@ static void retire_shared(arena_mgr_t* mgr) {
 
 static bool try_retire_cached(arena_mgr_t* mgr) {
     arena_lease_t* lease = &mgr->lease;
-    enum arena_state state = admit_arena(lease, mgr->owner_id == owner_id);
+    enum arena_state state = admit_manager(mgr);
     if (state != ARENA_PRIVATE_BUSY && state != ARENA_SHARED_BUSY) return state == ARENA_RETIRED_CACHED;
     arena_cache_t* cache = current_cache();
     if (cache && !lease->oversized.count && !lease->stats.active_borrows) {
@@ -665,7 +671,7 @@ static void finish_arena(keel_chunk_mgr_t* mgr, bool dispose) {
         return;
     }
     lock_chunks();
-    enum arena_state state = admit_arena(lease, true);
+    enum arena_state state = admit_arena(lease);
     if (state == ARENA_PRIVATE_BUSY) state = share_arena(lease);
     if (state == ARENA_SHARED_BUSY) retire_shared(impl);
     /* A locally retired handle has already closed its bindings.
@@ -682,13 +688,7 @@ keel_chunk_mgr_stats_t keel_chunk_mgr_stats(const keel_chunk_mgr_t* mgr) {
     if (!mgr) return stats;
     arena_mgr_t* impl = (arena_mgr_t*)mgr;
     arena_lease_t* lease = &impl->lease;
-    enum arena_state state = admit_arena(lease, impl->owner_id == owner_id);
-    if (state == ARENA_PRIVATE) {
-        lock_chunks();
-        state = admit_arena(lease, true);
-        if (state == ARENA_PRIVATE_BUSY) state = share_arena(lease);
-        unlock_chunks();
-    }
+    enum arena_state state = admit_manager(impl);
     if (state == ARENA_PRIVATE_BUSY || state == ARENA_SHARED_BUSY) stats = lease->stats;
     leave_arena(lease, state);
     return stats;
@@ -707,7 +707,7 @@ static keel_managed_ref_t arena_alloc(arena_mgr_t* mgr, size_t size, size_t alig
     int64_t charge = aligned + (grow ? (int64_t)ARENA_START : start - hdr->used_bytes);
     if (charge > mgr->public.budget_bytes - lease->stats.used_bytes) return ref;
     if (grow) {
-        entry = !shared && !oversized ? take_cached_chunk(current_cache()) : NULL;
+        entry = !oversized ? take_cached_chunk(current_cache()) : NULL;
         if (!entry) {
             if (!locked) { *needs_gate = true; return ref; }
             size_t block = oversized ? ALIGN_TO(aligned + ARENA_START, KEEL_CHUNK_SIZE) : KEEL_CHUNK_SIZE;
@@ -732,19 +732,14 @@ static keel_managed_ref_t alloc_from_arena(keel_chunk_mgr_t* mgr, size_t size, s
         size > INT64_MAX - KEEL_CHUNK_SIZE) return ref;
     arena_mgr_t* impl = (arena_mgr_t*)mgr;
     arena_lease_t* lease = &impl->lease;
-    bool owner = impl->owner_id == owner_id;
     bool needs_gate = false;
-    enum arena_state state = admit_arena(lease, owner);
-    if (state == ARENA_PRIVATE_BUSY || state == ARENA_SHARED_BUSY) {
-        ref = arena_alloc(impl, size, alignment, state == ARENA_SHARED_BUSY, false, &needs_gate);
-        leave_arena(lease, state);
-        if (!needs_gate) return ref;
-    } else if (state != ARENA_PRIVATE) {
-        return ref;
-    }
+    enum arena_state state = admit_manager(impl);
+    if (state != ARENA_PRIVATE_BUSY && state != ARENA_SHARED_BUSY) return ref;
+    ref = arena_alloc(impl, size, alignment, state == ARENA_SHARED_BUSY, false, &needs_gate);
+    leave_arena(lease, state);
+    if (!needs_gate) return ref;
     lock_chunks();
-    state = admit_arena(lease, true);
-    if (!owner && state == ARENA_PRIVATE_BUSY) state = share_arena(lease);
+    state = admit_manager(impl);
     if (state == ARENA_PRIVATE_BUSY || state == ARENA_SHARED_BUSY) {
         ref = arena_alloc(impl, size, alignment, state == ARENA_SHARED_BUSY, true, &needs_gate);
         leave_arena(lease, state);
@@ -775,7 +770,7 @@ static bool admit_arena_ref(chunk_record_t* entry, const void* ptr, const uint64
     if (!atomic_compare_exchange_strong_explicit(&entry->binding, &expected, ARENA_BOUND | ARENA_PINNED,
                                                 memory_order_acquire, memory_order_relaxed)) return false;
     arena_lease_t* lease = entry->arena;
-    enum arena_state state = admit_arena(lease, true);
+    enum arena_state state = admit_arena(lease);
     const keel_chunk_hdr_t* hdr = entry->base;
     bool valid = (state == ARENA_SHARED_BUSY || (ending ? state == ARENA_RETIRED_SHARED
                                                        : state == ARENA_PRIVATE_BUSY)) &&
