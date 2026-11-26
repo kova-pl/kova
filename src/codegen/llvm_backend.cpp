@@ -154,7 +154,9 @@ void ensure_native_target_initialized() {
     (void)init;
 }
 
-std::unique_ptr<llvm::TargetMachine> create_native_target_machine(llvm::OptimizationLevel level, std::string& error_out) {
+std::unique_ptr<llvm::TargetMachine> create_native_target_machine(llvm::OptimizationLevel level,
+                                                                  std::string& error_out,
+                                                                  std::string split_dwarf_file = {}) {
     ensure_native_target_initialized();
     llvm::Triple triple(llvm::sys::getDefaultTargetTriple());
 #if defined(__APPLE__)
@@ -170,8 +172,13 @@ std::unique_ptr<llvm::TargetMachine> create_native_target_machine(llvm::Optimiza
                            : level == llvm::OptimizationLevel::O2 ? llvm::CodeGenOptLevel::Default
                                                                   : llvm::CodeGenOptLevel::None;
     const std::string cpu = triple.isAArch64() && triple.isOSDarwin() ? "apple-m1" : "generic";
+    llvm::TargetOptions options;
+    if (!split_dwarf_file.empty()) {
+        options.MCOptions.SplitDwarfFile = std::move(split_dwarf_file);
+        options.MCOptions.DwarfVersion = 5;
+    }
     std::unique_ptr<llvm::TargetMachine> tm(
-        target->createTargetMachine(triple, cpu, "", llvm::TargetOptions{}, llvm::Reloc::PIC_,
+        target->createTargetMachine(triple, cpu, "", options, llvm::Reloc::PIC_,
                                     std::nullopt, opt_level));
     if (!tm) error_out = "LLVM failed to create TargetMachine";
     return tm;
@@ -201,10 +208,12 @@ void declare_select_abi(Type i64, Type void_type, Ptr ptr, Declare declare) {
 class LlvmLowerer {
 public:
     LlvmLowerer(const ir::IrModule& mod, llvm::LLVMContext& ctx, const llvm::TargetMachine& tm, bool release_opt,
-                bool verify_llvm, bool internalize, int shard_index = -1, int shard_count = 1)
+                bool verify_llvm, bool internalize, int shard_index = -1, int shard_count = 1,
+                const KirSourceLocationTable* locations = nullptr,
+                std::string split_dwarf_file = {})
         : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx), release_opt_(release_opt),
           internalize_(internalize), verify_llvm_(verify_llvm), shard_index_(shard_index),
-          shard_count_(shard_count) {
+          shard_count_(shard_count), locations_(locations) {
         if (release_opt) devirt_ = ir::analyze_context_devirt(mod_);
         llvm_mod_ = std::make_unique<llvm::Module>(
             mod.package_name.empty() ? "keel_module" : mod.package_name, ctx_);
@@ -213,6 +222,7 @@ public:
         const auto target = describe_target(llvm_mod_->getTargetTriple(), llvm_mod_->getDataLayout());
         llvm_mod_->addModuleFlag(llvm::Module::Error, "keel.abi.fingerprint",
                                  llvm::ConstantInt::get(i64_ty(), target_abi_fingerprint(target)));
+        if (!release_opt_) init_debug_info(std::move(split_dwarf_file));
     }
 
     std::unique_ptr<llvm::Module> build(std::string& error_out) {
@@ -238,6 +248,7 @@ public:
             emit_c_main_wrapper(main_ret);
         }
         promote_read_only_arrays();
+        if (dib_) dib_->finalize();
 
         if (verify_llvm_) {
             std::string verify_err;
@@ -260,7 +271,16 @@ private:
     bool verify_llvm_;
     int shard_index_;
     int shard_count_;
+    const KirSourceLocationTable* locations_ = nullptr;
     std::unique_ptr<llvm::Module> llvm_mod_;
+    std::unique_ptr<llvm::DIBuilder> dib_;
+    llvm::DICompileUnit* di_cu_ = nullptr;
+    llvm::DIFile* di_main_file_ = nullptr;
+    std::unordered_map<std::string, llvm::DIFile*> di_files_;
+    std::unordered_map<std::string, llvm::DISubprogram*> di_subprograms_;
+    llvm::DISubprogram* cur_di_subprogram_ = nullptr;
+    const KirFunctionSourceLocations* cur_di_locations_ = nullptr;
+    size_t di_location_cursor_ = 0;
     std::unordered_map<llvm::Constant*, llvm::GlobalVariable*> constant_arrays_;
 
     struct ArrayInitialization {
@@ -324,6 +344,128 @@ private:
     llvm::IntegerType* i64_ty() { return llvm::Type::getInt64Ty(ctx_); }
     llvm::Type* f64_ty() { return llvm::Type::getDoubleTy(ctx_); }
     llvm::Type* void_ty() { return llvm::Type::getVoidTy(ctx_); }
+
+    // Debug builds carry DWARF 5 with one compile unit per LLVM module/CGU.
+    // Source paths are virtualized to workspace-relative names so cached CGU
+    // objects stay reusable across checkouts.
+    void init_debug_info(std::string split_dwarf_file) {
+        llvm_mod_->addModuleFlag(llvm::Module::Warning, "Dwarf Version", 5);
+        llvm_mod_->addModuleFlag(llvm::Module::Warning, "Debug Info Version",
+                                 llvm::DEBUG_METADATA_VERSION);
+        if (!split_dwarf_file.empty())
+            llvm_mod_->addModuleFlag(llvm::Module::Error, "Split DWARF", 1);
+        dib_ = std::make_unique<llvm::DIBuilder>(*llvm_mod_);
+        std::string source = "module.keel";
+        if (locations_) {
+            for (const auto& file : locations_->files) {
+                if (!file.empty()) {
+                    source = file;
+                    break;
+                }
+            }
+            if (source == "module.keel") {
+                for (const auto& [name, function] : locations_->functions) {
+                    if (!function.file.empty()) {
+                        source = function.file;
+                        break;
+                    }
+                }
+            }
+        }
+        di_main_file_ = debug_file(source);
+        di_cu_ = dib_->createCompileUnit(llvm::dwarf::DW_LANG_C11, di_main_file_,
+                                         "keelc 0.1 (LLVM 23)", false, "", 0,
+                                         std::move(split_dwarf_file));
+    }
+
+    llvm::DIFile* debug_file(std::string_view raw) {
+        std::string key = raw.empty() ? std::string("module.keel") : std::string(raw);
+        if (const auto found = di_files_.find(key); found != di_files_.end()) return found->second;
+
+        std::filesystem::path path(key);
+        std::string filename = path.filename().string();
+        if (filename.empty()) filename = key;
+        std::string directory = path.parent_path().string();
+        if (path.is_absolute()) {
+            // Keep cached CGU objects byte-identical across checkouts: name
+            // absolute sources with their final two path components only.
+            directory = path.parent_path().filename().string();
+        }
+        if (directory.empty()) directory = ".";
+        auto* file = dib_->createFile(filename, directory);
+        di_files_.emplace(std::move(key), file);
+        return file;
+    }
+
+    llvm::DIType* debug_type(sema::SemTypeId type) {
+        if (!dib_ || type == sema::kInvalidType) return nullptr;
+        auto* llvm_type_id = llvm_type(type);
+        if (!llvm_type_id || llvm_type_id->isVoidTy()) return nullptr;
+        if (!llvm_type_id->isIntegerTy() && !llvm_type_id->isFloatingPointTy()) return nullptr;
+        const auto bits = llvm_mod_->getDataLayout().getTypeSizeInBits(llvm_type_id);
+        if (!bits.isFixed() || bits.getFixedValue() == 0) return nullptr;
+        const unsigned encoding = llvm_type_id->isFloatingPointTy()
+                                      ? llvm::dwarf::DW_ATE_float
+                                      : llvm::dwarf::DW_ATE_signed;
+        return dib_->createBasicType(tp_.to_string(type), bits.getFixedValue(), encoding);
+    }
+
+    llvm::DISubprogram* debug_subprogram(const ir::IrFunction& fn) {
+        if (!dib_ || !di_cu_) return nullptr;
+        if (const auto found = di_subprograms_.find(fn.name); found != di_subprograms_.end())
+            return found->second;
+
+        std::string file;
+        unsigned line = 1;
+        if (locations_) {
+            if (const auto found = locations_->functions.find(fn.name);
+                found != locations_->functions.end()) {
+                file = found->second.file;
+                if (found->second.first.line) line = found->second.first.line;
+            }
+        }
+        auto* scope_file = file.empty() ? di_cu_->getFile() : debug_file(file);
+        std::vector<llvm::Metadata*> parameters{debug_type(fn.ret_type)};
+        parameters.reserve(fn.params.size() + 1);
+        for (const auto& param : fn.params) parameters.push_back(debug_type(param.type));
+        auto* type = dib_->createSubroutineType(dib_->getOrCreateTypeArray(parameters));
+        auto* subprogram = dib_->createFunction(
+            di_cu_, fn.name, fn.name, scope_file, line, type, line,
+            llvm::DINode::FlagZero, llvm::DISubprogram::SPFlagDefinition);
+        di_subprograms_.emplace(fn.name, subprogram);
+        return subprogram;
+    }
+
+    // Statement locations are consumed in emission order. KIR emits `; @loc`
+    // lines before the corresponding statement, so this keeps the line table
+    // monotonic without attaching locations to structural bookkeeping code.
+    void begin_statement_debug_location() {
+        if (!dib_ || !cur_di_subprogram_) return;
+        unsigned line = 1;
+        unsigned column = 1;
+        if (cur_di_locations_) {
+            const auto& locations = cur_di_locations_->instructions;
+            if (!locations.empty()) {
+                const auto index = std::min(di_location_cursor_, locations.size() - 1);
+                const auto& location = locations[index];
+                if (di_location_cursor_ < locations.size()) ++di_location_cursor_;
+                if (location.line) line = location.line;
+                if (location.column) column = location.column;
+            } else if (cur_di_locations_->first.line) {
+                line = cur_di_locations_->first.line;
+                if (cur_di_locations_->first.column) column = cur_di_locations_->first.column;
+            }
+        }
+        builder_.SetCurrentDebugLocation(
+            llvm::DILocation::get(ctx_, line, column, cur_di_subprogram_));
+    }
+
+    void clear_debug_location() {
+        builder_.SetCurrentDebugLocation(llvm::DebugLoc());
+        cur_di_subprogram_ = nullptr;
+        cur_di_locations_ = nullptr;
+        di_location_cursor_ = 0;
+    }
 
     void push_scope() { scopes_.emplace_back(); }
     void pop_scope() { if (!scopes_.empty()) scopes_.pop_back(); }
@@ -1021,8 +1163,22 @@ private:
         borrowed_array_slots_.clear();
         cur_llvm_fn_ = fn_map_[fn.name];
         cur_fn_ret_ = fn.ret_type;
+        cur_di_subprogram_ = debug_subprogram(fn);
+        cur_di_locations_ = nullptr;
+        di_location_cursor_ = 0;
+        if (locations_) {
+            if (const auto found = locations_->functions.find(fn.name);
+                found != locations_->functions.end()) {
+                cur_di_locations_ = &found->second;
+            }
+        }
         auto* entry = llvm::BasicBlock::Create(ctx_, "entry", cur_llvm_fn_);
         builder_.SetInsertPoint(entry);
+        if (cur_di_subprogram_) {
+            cur_llvm_fn_->setSubprogram(cur_di_subprogram_);
+            builder_.SetCurrentDebugLocation(llvm::DILocation::get(
+                ctx_, cur_di_subprogram_->getLine(), 1, cur_di_subprogram_));
+        }
 
         push_scope();
         size_t idx = 0;
@@ -1048,6 +1204,7 @@ private:
             }
         }
         pop_scope();
+        clear_debug_location();
     }
 
     void emit_stmts(const std::vector<ir::IrStmtPtr>& stmts) {
@@ -1161,6 +1318,7 @@ private:
     }
 
     void emit_stmt(const ir::IrStmt& stmt) {
+        begin_statement_debug_location();
         std::visit(
             [&](const auto& s) {
                 using T = std::decay_t<decltype(s)>;
@@ -3630,11 +3788,14 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
                                                std::string& error_out, bool verify_llvm,
                                                CodegenTimings* timings, bool internalize,
                                                int shard_index = -1,
-                                               int shard_count = 1) {
+                                               int shard_count = 1,
+                                               const KirSourceLocationTable* locations = nullptr,
+                                               std::string split_dwarf_file = {}) {
     const bool optimized = level != llvm::OptimizationLevel::O0;
     const int64_t lower_start = monotonic_now_ns();
     auto module = LlvmLowerer(mod, ctx, tm, optimized, verify_llvm, internalize,
-                              shard_index, shard_count).build(error_out);
+                              shard_index, shard_count, locations,
+                              std::move(split_dwarf_file)).build(error_out);
     if (timings) timings->llvm_lower_us = elapsed_us(lower_start);
     if (!module) return nullptr;
     // String indexing and explicit byte-length calls share this runtime
@@ -3646,15 +3807,6 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
         length->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
         length->addFnAttr(llvm::Attribute::NoUnwind);
         length->addFnAttr(llvm::Attribute::WillReturn);
-    }
-    if (!optimized) {
-        module->addModuleFlag(llvm::Module::Warning, "Dwarf Version", 5);
-        module->addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);
-        llvm::DIBuilder dib(*module);
-        const auto& source = module->getSourceFileName();
-        auto* file = dib.createFile(source.empty() ? "module.keel" : source, ".");
-        (void)dib.createCompileUnit(llvm::dwarf::DW_LANG_C11, file, "keelc 0.1 (LLVM 23)", false, "", 0);
-        dib.finalize();
     }
 
     llvm::LoopAnalysisManager lam;
@@ -3712,7 +3864,8 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
 bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
                                std::string& ir_out,
                                std::string& error_out,
-                               const CodegenOptions& opts) {
+                               const CodegenOptions& opts,
+                               const KirSourceLocationTable* locations) {
     const auto level = optimization_level(opts, error_out);
     if (!level) return false;
     const auto tm = create_native_target_machine(*level, error_out);
@@ -3720,7 +3873,7 @@ bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
 
     llvm::LLVMContext ctx;
     auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_,
-                                      /*internalize=*/false);
+                                      /*internalize=*/false, -1, 1, locations);
     if (!llvm_mod) return false;
     llvm::raw_string_ostream os(ir_out);
     llvm_mod->print(os, nullptr);
@@ -3730,8 +3883,9 @@ bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
 bool LlvmBackend::compile_object(const ir::IrModule& mod,
                                  const std::string& obj_path,
                                  std::string& error_out,
-                                 const CodegenOptions& opts) {
-    return compile_object_shard(mod, obj_path, error_out, opts, -1, 1);
+                                 const CodegenOptions& opts,
+                                 const KirSourceLocationTable* locations) {
+    return compile_object_shard(mod, obj_path, error_out, opts, -1, 1, locations);
 }
 
 bool LlvmBackend::compile_object_shard(const ir::IrModule& mod,
@@ -3739,15 +3893,25 @@ bool LlvmBackend::compile_object_shard(const ir::IrModule& mod,
                                        std::string& error_out,
                                        const CodegenOptions& opts,
                                        int shard_index,
-                                       int shard_count) {
+                                       int shard_count,
+                                       const KirSourceLocationTable* locations,
+                                       const std::string& split_dwarf_file) {
     const auto level = optimization_level(opts, error_out);
     if (!level) return false;
-    const auto tm = create_native_target_machine(*level, error_out);
+    std::string split = split_dwarf_file;
+#if defined(__linux__)
+    // Split DWARF is ELF-only. The sidecar must survive the link, so cached
+    // shards name it after the published object rather than the temp file.
+    if (split.empty() && *level == llvm::OptimizationLevel::O0) split = obj_path + ".dwo";
+#else
+    (void)split_dwarf_file;
+#endif
+    const auto tm = create_native_target_machine(*level, error_out, std::move(split));
     if (!tm) return false;
 
     llvm::LLVMContext ctx;
     auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_,
-                                      /*internalize=*/true, shard_index, shard_count);
+                                      /*internalize=*/true, shard_index, shard_count, locations);
     if (!llvm_mod) return false;
 
     std::error_code ec;
@@ -6933,8 +7097,14 @@ bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
                     continue;
                 }
                 LlvmBackend backend;
+                std::string split_dwarf_file;
+#if defined(__linux__)
+                if (cache.enabled())
+                    split_dwarf_file = cache.path_for(keys[index]).string() + ".dwo";
+#endif
                 if (!backend.compile_object_shard(shards[index].module, temp.string(), error, opts,
-                                                  shards[index].index, shard_count)) {
+                                                  shards[index].index, shard_count,
+                                                  &source.locations, split_dwarf_file)) {
                     std::error_code ec;
                     std::filesystem::remove(temp, ec);
                     std::lock_guard lock(error_mutex);
@@ -7138,6 +7308,9 @@ extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* ou
         const bool ok = LlvmBackend::link_executable(objects, out_exe_path, err, extra_libs);
         g_last_kir_link_timings.lld_link_us = round_us(elapsed_us(link_start));
         for (const auto& path : cgu.scratch) {
+            // Mach-O debug maps (and ELF split-DWARF sidecars) reference these
+            // objects after the link; a Debug build must keep them resolvable.
+            if (opt_level == 0) continue;
             std::error_code ec;
             std::filesystem::remove(path, ec);
         }
@@ -7172,7 +7345,7 @@ extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* ou
         }
     };
     LlvmBackend backend;
-    if (!backend.compile_object(mod, obj_path, err, opts)) {
+    if (!backend.compile_object(mod, obj_path, err, opts, &source.locations)) {
         fprintf(stderr, "kir compile_object error: %s\n", err.c_str());
         remove_scratch();
         return 3;
@@ -7204,9 +7377,10 @@ extern "C" int64_t keel_backend_inspect_kir(const char* kir_text, int64_t opt_le
     std::optional<sema::TypePool> c_types;
     if (header_path && *header_path) c_types.emplace();
     ir::IrModule module;
+    KirModuleSource source;
     std::string error;
     if (!kir_text || !deserialize_kir_module_impl(kir_text, types, module, error,
-                                                   c_types ? &*c_types : nullptr, nullptr)) {
+                                                   c_types ? &*c_types : nullptr, &source)) {
         std::cerr << "kir deserialize error: " << error << '\n';
         return 2;
     }
@@ -7225,7 +7399,8 @@ extern "C" int64_t keel_backend_inspect_kir(const char* kir_text, int64_t opt_le
     }
     if (emit_llvm) {
         std::string llvm_ir;
-        if (!LlvmBackend().emit_llvm_ir(module, llvm_ir, error, {.opt_level = static_cast<int>(opt_level)})) {
+        if (!LlvmBackend().emit_llvm_ir(module, llvm_ir, error, {.opt_level = static_cast<int>(opt_level)},
+                                        &source.locations)) {
             std::cerr << "error[E0300]: " << error << '\n';
             return 1;
         }

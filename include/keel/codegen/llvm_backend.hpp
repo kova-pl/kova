@@ -70,19 +70,23 @@ public:
     [[nodiscard]] bool emit_llvm_ir(const ir::IrModule& mod,
                                     std::string& ir_out,
                                     std::string& error_out,
-                                    const CodegenOptions& opts = {});
+                                    const CodegenOptions& opts = {},
+                                    const KirSourceLocationTable* locations = nullptr);
 
     [[nodiscard]] bool compile_object(const ir::IrModule& mod,
                                       const std::string& obj_path,
                                       std::string& error_out,
-                                      const CodegenOptions& opts = {});
+                                      const CodegenOptions& opts = {},
+                                      const KirSourceLocationTable* locations = nullptr);
 
     [[nodiscard]] bool compile_object_shard(const ir::IrModule& mod,
                                             const std::string& obj_path,
                                             std::string& error_out,
                                             const CodegenOptions& opts,
                                             int shard_index,
-                                            int shard_count);
+                                            int shard_count,
+                                            const KirSourceLocationTable* locations = nullptr,
+                                            const std::string& split_dwarf_file = {});
 
     [[nodiscard]] static std::vector<std::string> bootstrap_link_libraries();
     [[nodiscard]] static std::string executable_directory();
