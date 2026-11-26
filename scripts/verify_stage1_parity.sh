@@ -573,6 +573,7 @@ verify_stage1_v02_case() {
 verify_stage1_v02() {
     verify_stage1_v02_case run lang1_slicing_intrinsics.keel
     verify_stage1_v02_case run v02_neg_string_slice_bounds.keel 'slice range out of bounds'
+    verify_stage1_v02_case run v02_neg_string_slice_utf8.keel 'slice range is not on UTF-8 character boundary'
     verify_stage1_v02_case run v02_neg_array_slice_bounds.keel 'slice range out of bounds'
     verify_stage1_v02_case run v02_neg_slice_reversed.keel 'slice range out of bounds'
     verify_stage1_v02_case run v02_neg_vec_iter_get_bounds.keel 'Vec index out of bounds'

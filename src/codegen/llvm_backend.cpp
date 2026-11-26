@@ -1673,6 +1673,17 @@ private:
         return builder_.CreateSub(end, start);
     }
 
+    void require_utf8_boundary(llvm::Value* data, llvm::Value* index, llvm::Value* limit) {
+        auto* zero = builder_.getInt64(0);
+        auto* inside = builder_.CreateICmpULT(index, limit);
+        auto* safe = builder_.CreateSelect(inside, index, zero);
+        auto* byte = builder_.CreateLoad(i8_ty(), builder_.CreateGEP(i8_ty(), data, safe));
+        auto* continuation = builder_.CreateICmpEQ(
+            builder_.CreateAnd(byte, builder_.getInt8(0xC0)), builder_.getInt8(0x80));
+        emit_trap_branch(builder_.CreateAnd(inside, continuation),
+                         "slice range is not on UTF-8 character boundary");
+    }
+
     llvm::Value* emit_typed_storage(const ir::IrCall& call, sema::SemTypeId result) {
         const auto& layout = llvm_mod_->getDataLayout();
         if (call.callee == "$kir.storage.align" || call.callee == "$kir.storage.alloc") {
@@ -1774,7 +1785,10 @@ private:
             auto* first = builder_.CreateGEP(slice_element(result), data, start);
             return slice_pair(llvm_type(result), first, length);
         }
-        auto* length = checked_slice_length(start, end, slice_value(data, result).length);
+        auto* limit = slice_value(data, result).length;
+        auto* length = checked_slice_length(start, end, limit);
+        require_utf8_boundary(data, start, limit);
+        require_utf8_boundary(data, end, limit);
         auto* dest = builder_.CreateCall(platform_function("keel_rt_alloc_cstr", ptr_ty(), {i64_ty()}), {length});
         emit_trap_branch(builder_.CreateIsNull(dest), "out of memory slicing String");
         auto* first = builder_.CreateGEP(i8_ty(), data, start);
