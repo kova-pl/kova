@@ -2271,6 +2271,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         diag_.error("E0223", node.span, "raw pointer cast requires an `unsafe { ... }` block");
                 }
                 if (res_.types.is_dyn_trait(target)) (void)value_compatible(target, actual, node.span);
+                inherit_ref_scope(id, e.expr);
                 return target;
             } else if constexpr (std::is_same_v<T, CallExpr>) {
                 const auto& callee_node = ast_.exprs.get(e.callee.index);
@@ -2944,14 +2945,15 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
             }
         }
     }
+    const auto carries_ref = res_.types.contains_ref(out);
     const auto carries_string = res_.types.contains_string(out);
-    if (ambient_manager_scope_ && carries_string) {
+    if (ambient_manager_scope_ && (carries_ref || carries_string)) {
         const auto* binary = std::get_if<BinaryExpr>(&node.kind);
         if (std::holds_alternative<CallExpr>(node.kind) || std::holds_alternative<TemplateExpr>(node.kind) ||
             (binary && binary->op == TokenKind::PlusPlus))
             local_ref_scopes_[id.index] = std::max(local_ref_scopes_[id.index], ambient_manager_scope_);
     }
-    if (res_.types.contains_ref(out) || carries_string) {
+    if (carries_ref || carries_string) {
         if (const auto* call = std::get_if<CallExpr>(&node.kind)) {
             const auto* callee = std::get_if<IdentExpr>(&ast_.exprs.get(call->callee.index).kind);
             if (callee && call->args.size() == 1 && (callee->path.back() == "Some" ||

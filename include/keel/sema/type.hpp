@@ -767,7 +767,10 @@ private:
             } else if constexpr (std::is_same_v<T, FixedArraySem>) {
                 return property == Property::NoEquality || has(type.element);
             } else if constexpr (std::is_same_v<T, HeapRefSem>) {
-                return property == Property::Reference && !type.is_ffi_pointer;
+                return !type.is_ffi_pointer && (property == Property::Reference ||
+                    (property == Property::ArenaHandle && has(type.inner)));
+            } else if constexpr (std::is_same_v<T, DynTraitSem>) {
+                return property == Property::Reference || property == Property::NoEquality;
             } else {
                 return property == Property::NoEquality;
             }

@@ -1791,8 +1791,10 @@ void test_capturing_spawn() {
     const auto source = sources.put("spawn.keel", R"(
 import std.task
 import std.sync
+import std.mem
 
 struct Report { base: i64, extra: i64 }
+extern "c" fn keel_mem_has_scoped_arena() -> bool
 
 fn report(ch: Channel, value: i64) {
     match ch.send(value) { .Ok(_) => void, .Err(_) => assert_eq(0, 1) }
@@ -1856,6 +1858,17 @@ fn main() {
     assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
     match mgr.spawn(7, 8) { .Ok(_) => void, .Err(_) => assert_eq(0, 1) }
     assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
+    let temporary = ArenaMgr.create(65536)
+    with (mem: temporary) {
+        match mgr.spawn(|| {
+            assert_eq(if unsafe { keel_mem_has_scoped_arena() } { 1 } else { 0 }, 0)
+            let heap = new Report { base: 29, extra: 13 }
+            assert_eq(heap.base + heap.extra, 42)
+        }) { .Ok(_) => void, .Err(_) => assert_eq(0, 1) }
+        assert_eq(if unsafe { keel_mem_has_scoped_arena() } { 1 } else { 0 }, 1)
+    }
+    temporary.destroy()
+    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
     ch.destroy()
     mgr.destroy()
 }
@@ -1870,15 +1883,21 @@ import std.task
 import std.mem
 @view struct View { n: i64 }
 struct Data { n: i64 }
+struct ManagerHolder { arena: ArenaMgr }
+fn allocate() -> ref Data { new Data { n: 1 } }
 fn bad(mgr: TaskMgr, view: View) {
     let arena = ArenaMgr.create(65536)
     let data = new (arena) Data { n: 1 }
+    let holder = new ManagerHolder { arena: arena }
     match mgr.spawn(move || { print_i64(view.n) }) { .Ok(_) => void, .Err(_) => void }
     match mgr.spawn(move || { print_i64(data.n) }) { .Ok(_) => void, .Err(_) => void }
     match mgr.spawn(move || { arena.destroy() }) { .Ok(_) => void, .Err(_) => void }
+    match mgr.spawn(move || { holder.arena.destroy() }) { .Ok(_) => void, .Err(_) => void }
     with (mem: arena) {
         let message = "request" ++ " arena"
+        let indirect = allocate()
         match mgr.spawn(move || { println(message) }) { .Ok(_) => void, .Err(_) => void }
+        match mgr.spawn(move || { print_i64(indirect.n) }) { .Ok(_) => void, .Err(_) => void }
     }
     let n = 42
     match mgr.spawn(|| { print_i64(n) }) { .Ok(_) => void, .Err(_) => void }
@@ -1894,7 +1913,7 @@ fn bad(mgr: TaskMgr, view: View) {
     const auto count = [&](std::string_view code) {
         return std::ranges::count(diagnostics.diagnostics(), code, &keel::Diagnostic::code);
     };
-    check(count("E0712") == 1 && count("E0707") == 3 && count("E0202") == 1,
+    check(count("E0712") == 1 && count("E0707") == 5 && count("E0202") == 1,
           "spawn rejects borrowed views, arenas and their allocations, and capturing without move");
 }
 
