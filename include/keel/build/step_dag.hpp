@@ -1,5 +1,7 @@
 #pragma once
 
+#include "keel/build/global_cache.hpp"
+
 #include <cstdint>
 #include <condition_variable>
 #include <filesystem>
@@ -141,6 +143,11 @@ struct ActionOutputs {
 struct CachedActionResult {
     std::map<std::string, std::string> artifacts;  // logical output path -> CAS digest
     std::optional<std::string> public_bmeta;       // CAS digest of the public interface
+    // Optional byte sizes let the hot path validate blobs with `stat` only.
+    // Records written by older Keel versions omit these and fall back to an
+    // existence check.
+    std::map<std::string, uint64_t> artifact_sizes;
+    std::optional<uint64_t> public_bmeta_size;
 
     [[nodiscard]] std::string artifact_digest() const;
     [[nodiscard]] std::string compile_digest() const;
@@ -160,9 +167,16 @@ class ActionCache {
 public:
     using Executor = std::function<bool(ActionOutputs&, std::string&)>;
 
-    explicit ActionCache(std::filesystem::path root) : root_(std::move(root)) {}
+    // Backwards-compatible single-root form: the same directory hosts both the
+    // global CAS/AC layout and the thin local metadata.
+    explicit ActionCache(std::filesystem::path root)
+        : global_root_(std::move(root)), local_root_(global_root_) {}
+    ActionCache(std::filesystem::path global_root, std::filesystem::path local_root)
+        : global_root_(std::move(global_root)), local_root_(std::move(local_root)) {}
 
     [[nodiscard]] static std::string action_key(const BuildStep& step, const ActionSpec& spec);
+    [[nodiscard]] static std::string action_key(const BuildStep& step, const ActionSpec& spec,
+                                                const PathVirtualizer& virtualizer);
     [[nodiscard]] bool run(const BuildStep& step, const ActionSpec& spec, const Executor& execute,
                            CachedActionResult& out, std::string& err);
     [[nodiscard]] bool read_blob(std::string_view digest, std::string& out) const;
@@ -170,8 +184,15 @@ public:
     [[nodiscard]] bool trim(size_t max_actions, std::string& err);
     [[nodiscard]] CacheMetrics metrics() const;
 
+    void set_path_virtualizer(PathVirtualizer virtualizer);
+    [[nodiscard]] PathVirtualizer path_virtualizer() const;
+    [[nodiscard]] const std::filesystem::path& global_root() const noexcept { return global_root_; }
+    [[nodiscard]] const std::filesystem::path& local_root() const noexcept { return local_root_; }
+
 private:
-    std::filesystem::path root_;
+    std::filesystem::path global_root_;
+    std::filesystem::path local_root_;
+    PathVirtualizer virtualizer_;
     mutable std::mutex mutex_;
     std::condition_variable completed_;
     std::set<std::string> in_flight_;

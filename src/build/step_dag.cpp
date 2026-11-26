@@ -1,5 +1,6 @@
 #include "keel/build/step_dag.hpp"
 
+#include "keel/build/global_cache.hpp"
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
 #include "keel/build/registry.hpp"
@@ -9,15 +10,37 @@
 #include "keel/frontend/parser.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
+#include <chrono>
+#include <cctype>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <optional>
 #include <random>
 #include <sstream>
+#include <thread>
 #include <unordered_set>
+#include <utility>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace keel::build {
 namespace {
@@ -1029,10 +1052,29 @@ namespace {
 
 constexpr size_t kActionRecordLimit = 1024 * 1024;
 constexpr size_t kCasBlobLimit = 256 * 1024 * 1024;
-constexpr std::string_view kRecordHeader = "keel.action.v1";
+constexpr std::string_view kRecordHeaderV1 = "keel.action.v1";
+constexpr std::string_view kRecordHeaderV2 = "keel.action.v2";
+constexpr std::string_view kStatIndexHeader = "stat-index.v1";
+constexpr std::string_view kStepDagSnapshot = "step_dag.v1";
+std::atomic<uint64_t> g_temp_counter{0};
 
 bool valid_digest(std::string_view key) {
     return key.size() == 64 && key.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
+
+std::string shard_slot(std::string_view key) {
+    if (key.size() < 2) return "00";
+    return std::string(key.substr(0, 2));
+}
+
+const char* env_value(const char* name) {
+    const auto* value = std::getenv(name);
+    return value && *value ? value : nullptr;
+}
+
+std::string strip_blake3_prefix(std::string_view hash) {
+    if (hash.starts_with("blake3-")) hash.remove_prefix(7);
+    return std::string(hash);
 }
 
 bool load_cache_file(const fs::path& path, size_t limit, std::string& out) {
@@ -1049,33 +1091,202 @@ bool load_cache_file(const fs::path& path, size_t limit, std::string& out) {
     return true;
 }
 
-bool read_cas(const fs::path& root, std::string_view digest, std::string& out) {
+bool read_cas(const GlobalCacheLayout& layout, std::string_view digest, std::string& out) {
     if (!valid_digest(digest)) return false;
     std::string bytes;
-    if (!load_cache_file(root / "cas" / digest, kCasBlobLimit, bytes) || blake3_hex(bytes) != digest) return false;
+    if (!load_cache_file(layout.cas_path(digest), kCasBlobLimit, bytes) || blake3_hex(bytes) != digest) {
+        return false;
+    }
     out = std::move(bytes);
     return true;
 }
 
-void publish_cache_file(const fs::path& path, std::string_view bytes) {
-    fs::create_directories(path.parent_path());
-    fs::path staging;
-    do {
-        staging = path.parent_path() / (".staging-" + std::to_string(std::random_device{}()));
-    } while (!fs::create_directory(staging));
+void set_read_only(const fs::path& path) {
+#ifdef _WIN32
+    const auto attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES ||
+        !SetFileAttributesW(path.c_str(), attributes | FILE_ATTRIBUTE_READONLY)) {
+        throw std::runtime_error("cannot seal cache file " + path.string());
+    }
+#else
+    if (::chmod(path.c_str(), 0444) != 0) {
+        throw std::runtime_error("cannot seal cache file " + path.string());
+    }
+#endif
+}
+
+void make_writable(const fs::path& path) noexcept {
     std::error_code ignored;
+#ifdef _WIN32
+    const auto attributes = GetFileAttributesW(path.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES) {
+        (void)SetFileAttributesW(path.c_str(), attributes & ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY));
+    }
+#else
+    (void)::chmod(path.c_str(), 0644);
+#endif
+    (void)ignored;
+}
+
+uint64_t process_id() {
+#ifdef _WIN32
+    return static_cast<uint64_t>(_getpid());
+#else
+    return static_cast<uint64_t>(::getpid());
+#endif
+}
+
+// Write to a unique same-directory temp file, seal it read-only, then atomically
+// rename it into place. Any failure removes the temp file.
+void publish_cache_file(const fs::path& path, std::string_view bytes) {
+    std::error_code error;
+    fs::create_directories(path.parent_path(), error);
+    if (error) throw std::runtime_error("cannot create cache directory " + path.parent_path().string());
+
+    const auto temp = path.parent_path() /
+        (path.filename().string() + "." + std::to_string(process_id()) + "." +
+         std::to_string(g_temp_counter.fetch_add(1)) + ".tmp");
     try {
-        const auto temp = staging / "data";
-        std::ofstream output(temp, std::ios::binary);
-        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        output.close();
-        if (!output) throw std::runtime_error("cannot write " + path.string());
-        fs::rename(temp, path);
+        {
+            std::ofstream output(temp, std::ios::binary | std::ios::trunc);
+            output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            output.flush();
+            if (!output) throw std::runtime_error("cannot write " + temp.string());
+        }
+        set_read_only(temp);
+        fs::rename(temp, path, error);
+        if (error) {
+            std::error_code ignored;
+            make_writable(path);
+            fs::remove(path, ignored);
+            error.clear();
+            fs::rename(temp, path, error);
+            if (error) throw std::runtime_error("cannot publish " + path.string());
+        }
     } catch (...) {
-        fs::remove_all(staging, ignored);
+        std::error_code ignored;
+        fs::remove(temp, ignored);
         throw;
     }
-    fs::remove(staging, ignored);
+}
+
+std::string read_whole_file(const fs::path& path, std::string& error) {
+    std::error_code status_error;
+    if (!fs::is_regular_file(fs::symlink_status(path, status_error)) || status_error) {
+        error = "not a regular file: " + path.string();
+        return {};
+    }
+    const auto size = fs::file_size(path, status_error);
+    if (status_error || size > std::numeric_limits<size_t>::max()) {
+        error = "cannot stat file: " + path.string();
+        return {};
+    }
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        error = "cannot open file: " + path.string();
+        return {};
+    }
+    std::string bytes(static_cast<size_t>(size), '\0');
+    if (!bytes.empty() &&
+        !input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) {
+        error = "cannot read file: " + path.string();
+        return {};
+    }
+    if (input.peek() != std::ifstream::traits_type::eof() || input.bad()) {
+        error = "unstable file read: " + path.string();
+        return {};
+    }
+    return bytes;
+}
+
+bool stat_file_key(const fs::path& file, FileStatKey& key, std::string& error) {
+#ifdef _WIN32
+    struct _stat64 info {};
+    if (_wstat64(file.c_str(), &info) != 0) {
+        error = "cannot stat " + file.string();
+        return false;
+    }
+    key.device = static_cast<uint64_t>(info.st_dev);
+    key.inode = static_cast<uint64_t>(info.st_ino);
+    key.size = static_cast<uint64_t>(info.st_size);
+    key.mtime_ns = static_cast<uint64_t>(info.st_mtime) * 1'000'000'000ull;
+#else
+    struct stat info {};
+    if (::stat(file.c_str(), &info) != 0) {
+        error = "cannot stat " + file.string();
+        return false;
+    }
+    key.device = static_cast<uint64_t>(info.st_dev);
+    key.inode = static_cast<uint64_t>(info.st_ino);
+    key.size = static_cast<uint64_t>(info.st_size);
+#if defined(__APPLE__)
+    key.mtime_ns = static_cast<uint64_t>(info.st_mtimespec.tv_sec) * 1'000'000'000ull +
+                   static_cast<uint64_t>(info.st_mtimespec.tv_nsec);
+#else
+    key.mtime_ns = static_cast<uint64_t>(info.st_mtim.tv_sec) * 1'000'000'000ull +
+                   static_cast<uint64_t>(info.st_mtim.tv_nsec);
+#endif
+#endif
+    return true;
+}
+
+bool stat_size_matches(const fs::path& path, std::optional<uint64_t> expected, std::string& error) {
+    std::error_code status_error;
+    const auto status = fs::symlink_status(path, status_error);
+    if (status_error || !fs::is_regular_file(status)) {
+        error = "missing cache blob " + path.string();
+        return false;
+    }
+    if (!expected) return true;
+    const auto size = fs::file_size(path, status_error);
+    if (status_error || static_cast<uint64_t>(size) != *expected) {
+        error = "cache blob size mismatch " + path.string();
+        return false;
+    }
+    return true;
+}
+
+bool write_atomic_file(const fs::path& path, std::string_view bytes) {
+    std::error_code error;
+    fs::create_directories(path.parent_path(), error);
+    if (error) return false;
+    const auto temp = path.parent_path() /
+        (path.filename().string() + "." + std::to_string(process_id()) + "." +
+         std::to_string(g_temp_counter.fetch_add(1)) + ".tmp");
+    {
+        std::ofstream output(temp, std::ios::binary | std::ios::trunc);
+        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        output.flush();
+        if (!output) {
+            std::error_code ignored;
+            fs::remove(temp, ignored);
+            return false;
+        }
+    }
+    fs::rename(temp, path, error);
+    if (error) {
+        std::error_code ignored;
+        fs::remove(temp, ignored);
+        return false;
+    }
+    return true;
+}
+
+void remove_file_safe(const fs::path& path) {
+    std::error_code ignored;
+    make_writable(path);
+    (void)fs::remove(path, ignored);
+}
+
+void remove_tree_safe(const fs::path& path) {
+    std::error_code ignored;
+    if (!fs::exists(fs::symlink_status(path, ignored))) return;
+    for (auto it = fs::recursive_directory_iterator(path, ignored);
+         !ignored && it != fs::recursive_directory_iterator(); ++it) {
+        if (fs::is_regular_file(it->symlink_status(ignored))) make_writable(it->path());
+    }
+    ignored.clear();
+    (void)fs::remove_all(path, ignored);
 }
 
 std::set<std::string> output_paths(const BuildStep& step) {
@@ -1095,26 +1306,51 @@ bool load_action(const fs::path& path, CachedActionResult& result) {
     if (!load_cache_file(path, kActionRecordLimit, record) || record.empty() || record.back() != '\n') return false;
     std::istringstream input(std::move(record));
     std::string line;
-    if (!std::getline(input, line) || line != kRecordHeader || !std::getline(input, line)) return false;
-    if (line != "-") {
+    if (!std::getline(input, line)) return false;
+    const bool v2 = line == kRecordHeaderV2;
+    if (!v2 && line != kRecordHeaderV1) return false;
+    if (!std::getline(input, line) || line.empty()) return false;
+    if (v2) {
+        const auto split = line.find('\t');
+        if (split == std::string::npos) return false;
+        const auto digest = line.substr(0, split);
+        const auto size = line.substr(split + 1);
+        if (digest != "-") {
+            if (!valid_digest(digest)) return false;
+            result.public_bmeta = digest;
+        }
+        if (size != "-") {
+            uint64_t value = 0;
+            const auto parsed = std::from_chars(size.data(), size.data() + size.size(), value);
+            if (parsed.ec != std::errc() || parsed.ptr != size.data() + size.size()) return false;
+            result.public_bmeta_size = value;
+        }
+    } else if (line != "-") {
         if (!valid_digest(line)) return false;
         result.public_bmeta = line;
     }
     while (std::getline(input, line)) {
         if (line.size() < 66 || line[64] != '\t') return false;
         const auto digest = line.substr(0, 64);
-        const auto name = line.substr(65);
-        if (!valid_digest(digest) || build_path(name) != name || !result.artifacts.emplace(name, digest).second) {
+        auto rest = line.substr(65);
+        std::optional<uint64_t> size;
+        if (v2) {
+            const auto split = rest.rfind('\t');
+            if (split == std::string::npos) return false;
+            const auto size_text = rest.substr(split + 1);
+            rest.resize(split);
+            uint64_t value = 0;
+            const auto parsed = std::from_chars(size_text.data(), size_text.data() + size_text.size(), value);
+            if (parsed.ec != std::errc() || parsed.ptr != size_text.data() + size_text.size()) return false;
+            size = value;
+        }
+        if (!valid_digest(digest) || build_path(rest) != rest ||
+            !result.artifacts.emplace(rest, digest).second) {
             return false;
         }
+        if (size) result.artifact_sizes.emplace(rest, *size);
     }
     return true;
-}
-
-bool verify_cas(const fs::path& root, const CachedActionResult& result) {
-    std::string ignored;
-    if (result.public_bmeta && !read_cas(root, *result.public_bmeta, ignored)) return false;
-    return std::ranges::all_of(result.artifacts, [&](const auto& item) { return read_cas(root, item.second, ignored); });
 }
 
 }  // namespace
@@ -1133,6 +1369,14 @@ std::string CachedActionResult::compile_digest() const {
 }
 
 std::string ActionCache::action_key(const BuildStep& step, const ActionSpec& spec) {
+    return action_key(step, spec, PathVirtualizer{});
+}
+
+std::string ActionCache::action_key(const BuildStep& step, const ActionSpec& spec,
+                                    const PathVirtualizer& virtualizer) {
+    const auto path_key = [&](std::string_view path) {
+        return virtualizer.empty() ? normalize_cache_path(path) : virtualizer.virtualize(path);
+    };
     std::string key = "keel.action.v1";
     pack(key, std::to_string(static_cast<unsigned>(step.kind)));
     pack(key, step.name);
@@ -1148,7 +1392,7 @@ std::string ActionCache::action_key(const BuildStep& step, const ActionSpec& spe
     for (const auto& arg : step.args) pack(key, arg);
     pack(key, std::to_string(step.inputs.size()));
     for (const auto& input : step.inputs) {
-        pack(key, input.rel_path);
+        pack(key, path_key(input.rel_path));
         pack(key, input.is_generated ? "generated" : "source");
     }
     pack(key, std::to_string(step.generated_files.size()));
@@ -1164,14 +1408,24 @@ std::string ActionCache::action_key(const BuildStep& step, const ActionSpec& spe
     pack(key, std::to_string(step.modules.size()));
     for (const auto& [name, mount] : step.modules) {
         pack(key, name);
-        pack(key, mount.rel_path);
+        pack(key, path_key(mount.rel_path));
     }
     pack(key, std::to_string(spec.inputs.size()));
     for (const auto& [name, digest] : spec.inputs) {
-        pack(key, name);
+        pack(key, path_key(name));
         pack(key, digest);
     }
     return blake3_hex(key);
+}
+
+void ActionCache::set_path_virtualizer(PathVirtualizer virtualizer) {
+    std::lock_guard lock(mutex_);
+    virtualizer_ = std::move(virtualizer);
+}
+
+PathVirtualizer ActionCache::path_virtualizer() const {
+    std::lock_guard lock(mutex_);
+    return virtualizer_;
 }
 
 bool ActionCache::run(const BuildStep& step, const ActionSpec& spec, const Executor& execute,
@@ -1187,13 +1441,17 @@ bool ActionCache::run(const BuildStep& step, const ActionSpec& spec, const Execu
         return false;
     }
 
-    const auto key = action_key(step, spec);
-    const auto action = root_ / "actions" / key;
+    const GlobalCacheLayout layout(global_root_);
+    const auto virtualizer = path_virtualizer();
+    const auto key = action_key(step, spec, virtualizer);
+    const auto action = layout.action_path(key);
     std::unique_lock lock(mutex_);
     if (cacheable) {
         completed_.wait(lock, [&] { return !in_flight_.contains(key); });
         CachedActionResult cached;
-        if (load_action(action, cached) && declared_outputs(step, cached) && verify_cas(root_, cached)) {
+        std::string ignored;
+        if (load_action(action, cached) && declared_outputs(step, cached) &&
+            verify_cas(global_root_, cached, false, ignored)) {
             ++metrics_.hits;
             out = std::move(cached);
             return true;
@@ -1204,6 +1462,37 @@ bool ActionCache::run(const BuildStep& step, const ActionSpec& spec, const Execu
         ++metrics_.bypasses;
     }
     lock.unlock();
+
+    // Cross-process singleflight: the first process publishes, everyone else
+    // waits here and then re-checks the action cache for free.
+    std::optional<SingleflightLock> flight;
+    if (cacheable) {
+        try {
+            flight.emplace(layout.lock_path(key));
+        } catch (const std::exception& error) {
+            err = "cannot acquire cache lock for `" + step.name + "`: " + error.what();
+            lock.lock();
+            in_flight_.erase(key);
+            lock.unlock();
+            completed_.notify_all();
+            return false;
+        }
+        CachedActionResult cached;
+        std::string ignored;
+        if (load_action(action, cached) && declared_outputs(step, cached) &&
+            verify_cas(global_root_, cached, false, ignored)) {
+            {
+                std::lock_guard guard(mutex_);
+                ++metrics_.hits;
+            }
+            out = std::move(cached);
+            lock.lock();
+            in_flight_.erase(key);
+            lock.unlock();
+            completed_.notify_all();
+            return true;
+        }
+    }
 
     const auto publish = [&] {
         ActionOutputs outputs;
@@ -1218,6 +1507,7 @@ bool ActionCache::run(const BuildStep& step, const ActionSpec& spec, const Execu
                 return false;
             }
             result.artifacts.emplace(name, blake3_hex(bytes));
+            result.artifact_sizes.emplace(name, static_cast<uint64_t>(bytes.size()));
         }
         if (outputs.public_bmeta) {
             if (outputs.public_bmeta->size() > kCasBlobLimit) {
@@ -1225,14 +1515,18 @@ bool ActionCache::run(const BuildStep& step, const ActionSpec& spec, const Execu
                 return false;
             }
             result.public_bmeta = blake3_hex(*outputs.public_bmeta);
+            result.public_bmeta_size = static_cast<uint64_t>(outputs.public_bmeta->size());
         }
         if (!declared_outputs(step, result)) {
             err = "action output does not match declared paths for `" + step.name + "`";
             return false;
         }
-        std::string record(kRecordHeader);
-        record += "\n" + result.public_bmeta.value_or("-") + "\n";
-        for (const auto& [name, digest] : result.artifacts) record += digest + "\t" + name + "\n";
+        std::string record(kRecordHeaderV2);
+        record += "\n" + result.public_bmeta.value_or("-") + "\t" +
+                  (result.public_bmeta_size ? std::to_string(*result.public_bmeta_size) : "-") + "\n";
+        for (const auto& [name, digest] : result.artifacts) {
+            record += digest + "\t" + name + "\t" + std::to_string(result.artifact_sizes.at(name)) + "\n";
+        }
         if (record.size() > kActionRecordLimit) {
             err = "action output manifest exceeds cache limit";
             return false;
@@ -1241,7 +1535,7 @@ bool ActionCache::run(const BuildStep& step, const ActionSpec& spec, const Execu
         lock.lock();
         const auto save_blob = [&](const std::string& digest, std::string_view bytes) {
             std::string previous;
-            if (!read_cas(root_, digest, previous)) publish_cache_file(root_ / "cas" / digest, bytes);
+            if (!read_cas(layout, digest, previous)) publish_cache_file(layout.cas_path(digest), bytes);
         };
         for (const auto& [name, digest] : result.artifacts) save_blob(digest, outputs.artifacts.at(name));
         if (result.public_bmeta) save_blob(*result.public_bmeta, *outputs.public_bmeta);
@@ -1269,39 +1563,65 @@ bool ActionCache::run(const BuildStep& step, const ActionSpec& spec, const Execu
 
 bool ActionCache::read_blob(std::string_view digest, std::string& out) const {
     std::lock_guard lock(mutex_);
-    return read_cas(root_, digest, out);
+    return read_cas(GlobalCacheLayout(global_root_), digest, out);
 }
 
 bool ActionCache::trim(size_t max_actions, std::string& err) {
     std::lock_guard lock(mutex_);
     err.clear();
     try {
-        const auto scan = [&](std::string_view directory) {
+        const GlobalCacheLayout layout(global_root_);
+        const auto scan_shard = [&](std::string_view directory) {
             std::vector<fs::path> paths;
-            const auto path = root_ / directory;
-            if (!fs::exists(path)) return paths;
-            for (const auto& entry : fs::directory_iterator(path)) {
-                if (valid_digest(entry.path().filename().string())) paths.push_back(entry.path());
+            const auto root = layout.root() / directory;
+            if (!fs::is_directory(fs::symlink_status(root))) return paths;
+            for (const auto& shard : fs::directory_iterator(root)) {
+                if (!fs::is_directory(shard.symlink_status())) continue;
+                for (const auto& entry : fs::directory_iterator(shard.path())) {
+                    if (valid_digest(entry.path().filename().string())) paths.push_back(entry.path());
+                }
             }
             std::ranges::sort(paths);
             return paths;
         };
-        auto actions = scan("actions");
+        auto actions = scan_shard("ac");
         std::set<std::string> referenced;
         size_t retained = 0;
         for (auto action = actions.rbegin(); action != actions.rend(); ++action) {
             CachedActionResult result;
-            if (retained >= max_actions || !load_action(*action, result) || !verify_cas(root_, result)) {
-                if (fs::remove(*action)) ++metrics_.action_evictions;
+            std::string ignored;
+            if (retained >= max_actions || !load_action(*action, result) ||
+                !verify_cas(global_root_, result, false, ignored)) {
+                remove_file_safe(*action);
+                ++metrics_.action_evictions;
                 continue;
             }
             ++retained;
             if (result.public_bmeta) referenced.insert(*result.public_bmeta);
             for (const auto& [name, digest] : result.artifacts) referenced.insert(digest);
         }
-        for (const auto& blob : scan("cas")) {
-            if (!referenced.contains(blob.filename().string()) && fs::remove(blob)) ++metrics_.blob_evictions;
+        for (const auto& blob : scan_shard("cas")) {
+            if (!referenced.contains(blob.filename().string())) {
+                remove_file_safe(blob);
+                ++metrics_.blob_evictions;
+            }
         }
+        const auto prune_shards = [&](std::string_view directory) {
+            std::error_code ignored;
+            const auto root = layout.root() / directory;
+            if (!fs::is_directory(fs::symlink_status(root, ignored))) return;
+            std::vector<fs::path> empty;
+            for (const auto& shard : fs::directory_iterator(root, ignored)) {
+                std::error_code empty_error;
+                if (shard.is_directory(empty_error) && !empty_error && fs::is_empty(shard.path(), empty_error) &&
+                    !empty_error) {
+                    empty.push_back(shard.path());
+                }
+            }
+            for (const auto& shard : empty) fs::remove(shard, ignored);
+        };
+        prune_shards("ac");
+        prune_shards("cas");
         return true;
     } catch (const fs::filesystem_error& error) {
         err = "cache eviction failed: " + std::string(error.what());
@@ -1312,6 +1632,838 @@ bool ActionCache::trim(size_t max_actions, std::string& err) {
 CacheMetrics ActionCache::metrics() const {
     std::lock_guard lock(mutex_);
     return metrics_;
+}
+
+GlobalCacheLayout::GlobalCacheLayout(std::filesystem::path root)
+    : root_(std::move(root).lexically_normal()) {}
+
+std::filesystem::path GlobalCacheLayout::cas_path(std::string_view digest) const {
+    return root_ / "cas" / shard_slot(digest) / std::string(digest);
+}
+
+std::filesystem::path GlobalCacheLayout::action_path(std::string_view key) const {
+    return root_ / "ac" / shard_slot(key) / std::string(key);
+}
+
+std::filesystem::path GlobalCacheLayout::package_shard(std::string_view hash) const {
+    return root_ / "p" / shard_slot(hash);
+}
+
+std::filesystem::path GlobalCacheLayout::package_path(std::string_view hash) const {
+    return package_shard(hash) / std::string(hash);
+}
+
+std::filesystem::path GlobalCacheLayout::runtime_path(std::string_view target) const {
+    return root_ / "rt" / std::string(target);
+}
+
+std::filesystem::path GlobalCacheLayout::lock_path(std::string_view key) const {
+    return root_ / "locks" / shard_slot(key) / (std::string(key) + ".lock");
+}
+
+std::filesystem::path resolve_global_cache_root(std::optional<std::filesystem::path> override) {
+    if (override) return override->lexically_normal();
+    if (const auto* env = env_value("KEEL_GLOBAL_CACHE_DIR")) return fs::path(env).lexically_normal();
+#ifdef _WIN32
+    if (const auto* local = env_value("LOCALAPPDATA")) {
+        return (fs::path(local) / "keel" / "cache").lexically_normal();
+    }
+#else
+#if defined(__linux__)
+    if (const auto* xdg = env_value("XDG_CACHE_HOME")) return (fs::path(xdg) / "keel").lexically_normal();
+#endif
+    if (const auto* home = env_value("HOME")) return (fs::path(home) / ".cache" / "keel").lexically_normal();
+#endif
+    return (fs::temp_directory_path() / "keel-cache").lexically_normal();
+}
+
+std::filesystem::path resolve_local_cache_root(const std::filesystem::path& project,
+                                               std::optional<std::filesystem::path> override) {
+    if (override) return override->lexically_normal();
+    if (const auto* env = env_value("KEEL_LOCAL_CACHE_DIR")) return fs::path(env).lexically_normal();
+    return (project / ".keel-cache").lexically_normal();
+}
+
+bool global_package_cache_enabled() {
+    if (env_value("KEEL_GLOBAL_CACHE_DIR")) return true;
+    const auto* opt_in = env_value("KEEL_GLOBAL_CACHE");
+    return opt_in && std::string_view(opt_in) != "0" && std::string_view(opt_in) != "false";
+}
+
+CacheRoots resolve_cache_roots(const std::filesystem::path& project,
+                               std::optional<std::filesystem::path> global_override,
+                               std::optional<std::filesystem::path> local_override) {
+    CacheRoots roots;
+    roots.local = resolve_local_cache_root(project, local_override);
+    if (global_override) {
+        roots.global = global_override->lexically_normal();
+        roots.global_source = "explicit";
+    } else if (env_value("KEEL_GLOBAL_CACHE_DIR")) {
+        roots.global = resolve_global_cache_root();
+        roots.global_source = "KEEL_GLOBAL_CACHE_DIR";
+    } else {
+        roots.global = resolve_global_cache_root();
+#ifdef _WIN32
+        roots.global_source = env_value("LOCALAPPDATA") ? "LOCALAPPDATA" : "fallback";
+#elif defined(__linux__)
+        roots.global_source = env_value("XDG_CACHE_HOME") ? "XDG_CACHE_HOME" : "HOME";
+#else
+        roots.global_source = "HOME";
+#endif
+    }
+    roots.global_packages_enabled = global_package_cache_enabled();
+    return roots;
+}
+
+std::string normalize_cache_path(std::string_view path) {
+    if (path.empty()) return {};
+    auto normalized = fs::path(std::string(path)).lexically_normal().generic_string();
+    while (normalized.size() > 1 && normalized.ends_with('/')) normalized.pop_back();
+    return normalized;
+}
+
+namespace {
+
+std::string strip_slashes(std::string value) {
+    while (value.size() > 1 && value.ends_with('/')) value.pop_back();
+    if (!value.empty() && value.front() != '/') value.insert(value.begin(), '/');
+    return value;
+}
+
+}  // namespace
+
+void PathVirtualizer::add_mapping(std::string real_prefix, std::string virtual_prefix) {
+    auto normalized_real = normalize_cache_path(real_prefix);
+    auto normalized_virtual = strip_slashes(normalize_cache_path(virtual_prefix));
+    if (normalized_real.empty() || normalized_virtual.empty()) return;
+    std::erase_if(mappings_, [&](const PathMapping& mapping) {
+        return mapping.real_prefix == normalized_real || mapping.virtual_prefix == normalized_virtual;
+    });
+    mappings_.push_back({std::move(normalized_real), std::move(normalized_virtual)});
+    std::ranges::sort(mappings_, [](const PathMapping& a, const PathMapping& b) {
+        return a.real_prefix.size() > b.real_prefix.size();
+    });
+}
+
+std::string PathVirtualizer::virtualize(std::string_view path) const {
+    const auto normalized = normalize_cache_path(path);
+    for (const auto& mapping : mappings_) {
+        if (normalized == mapping.real_prefix) return mapping.virtual_prefix;
+        if (mapping.real_prefix == "/") {
+            if (normalized.starts_with('/') && normalized.size() > 1) {
+                return mapping.virtual_prefix + normalized.substr(1);
+            }
+            continue;
+        }
+        if (normalized.size() > mapping.real_prefix.size() &&
+            normalized.starts_with(mapping.real_prefix) &&
+            normalized[mapping.real_prefix.size()] == '/') {
+            return mapping.virtual_prefix + normalized.substr(mapping.real_prefix.size());
+        }
+    }
+    return normalized;
+}
+
+std::string PathVirtualizer::devirtualize(std::string_view path) const {
+    const auto normalized = normalize_cache_path(path);
+    for (const auto& mapping : mappings_) {
+        if (normalized == mapping.virtual_prefix) return mapping.real_prefix;
+        if (normalized.size() > mapping.virtual_prefix.size() &&
+            normalized.starts_with(mapping.virtual_prefix) &&
+            normalized[mapping.virtual_prefix.size()] == '/') {
+            return mapping.real_prefix + normalized.substr(mapping.virtual_prefix.size());
+        }
+    }
+    return normalized;
+}
+
+std::string package_virtual_prefix(std::string_view name, std::string_view version,
+                                   std::string_view hash) {
+    auto digest = strip_blake3_prefix(hash);
+    if (digest.size() > 8) digest.resize(8);
+    std::string result = "/keel-pkg/" + std::string(name);
+    if (!version.empty()) result += "@" + std::string(version);
+    if (!digest.empty()) result += "-" + digest;
+    return result;
+}
+
+std::string workspace_virtual_prefix(std::string_view package) {
+    return "/keel-ws/" + std::string(package);
+}
+
+std::string virtualize_path(std::string_view path, const PathVirtualizer& virtualizer) {
+    return virtualizer.virtualize(path);
+}
+
+std::string devirtualize_path(std::string_view path, const PathVirtualizer& virtualizer) {
+    return virtualizer.devirtualize(path);
+}
+
+WorkspaceHashIndex::WorkspaceHashIndex(std::filesystem::path index_path)
+    : index_path_(std::move(index_path)) {}
+
+WorkspaceHashIndex WorkspaceHashIndex::for_local_cache(const std::filesystem::path& local_root) {
+    return WorkspaceHashIndex(local_root / kStatIndexHeader);
+}
+
+void WorkspaceHashIndex::clear() {
+    std::lock_guard lock(mutex_);
+    entries_.clear();
+}
+
+uint64_t WorkspaceHashIndex::hits() const noexcept {
+    std::lock_guard lock(mutex_);
+    return hits_;
+}
+
+uint64_t WorkspaceHashIndex::full_reads() const noexcept {
+    std::lock_guard lock(mutex_);
+    return full_reads_;
+}
+
+std::optional<std::string> WorkspaceHashIndex::lookup(const std::filesystem::path& file) const {
+    std::string error;
+    FileStatKey key;
+    if (!stat_file_key(file, key, error)) return std::nullopt;
+    std::lock_guard lock(mutex_);
+    const auto found = entries_.find(key);
+    if (found == entries_.end() || found->second.path != normalize_cache_path(file.string())) {
+        return std::nullopt;
+    }
+    return found->second.digest;
+}
+
+std::optional<std::string> WorkspaceHashIndex::hash_file(const std::filesystem::path& file,
+                                                         std::string& error) {
+    error.clear();
+    FileStatKey key;
+    if (!stat_file_key(file, key, error)) return std::nullopt;
+    {
+        std::lock_guard lock(mutex_);
+        const auto found = entries_.find(key);
+        if (found != entries_.end()) {
+            ++hits_;
+            return found->second.digest;
+        }
+    }
+    const auto bytes = read_whole_file(file, error);
+    if (!error.empty()) return std::nullopt;
+    auto digest = blake3_hex(bytes);
+    {
+        std::lock_guard lock(mutex_);
+        ++full_reads_;
+        entries_[key] = {key, digest, normalize_cache_path(file.string())};
+    }
+    return digest;
+}
+
+std::optional<std::string> WorkspaceHashIndex::hash_file(const std::filesystem::path& file) {
+    std::string error;
+    return hash_file(file, error);
+}
+
+std::string WorkspaceHashIndex::hash_file_or_throw(const std::filesystem::path& file) {
+    std::string error;
+    const auto digest = hash_file(file, error);
+    if (!digest) throw std::runtime_error(error);
+    return *digest;
+}
+
+void WorkspaceHashIndex::remember(const std::filesystem::path& file, std::string digest) {
+    FileStatKey key;
+    std::string error;
+    if (!stat_file_key(file, key, error)) return;
+    std::lock_guard lock(mutex_);
+    entries_[key] = {key, std::move(digest), normalize_cache_path(file.string())};
+}
+
+bool WorkspaceHashIndex::load(std::string& error) {
+    error.clear();
+    if (!fs::exists(fs::symlink_status(index_path_))) return true;
+    std::string contents;
+    if (!load_cache_file(index_path_, 64ull * 1024 * 1024, contents)) {
+        error = "cannot read " + index_path_.string();
+        return false;
+    }
+    std::istringstream input(contents);
+    std::string line;
+    if (!std::getline(input, line) || line != kStatIndexHeader) {
+        error = "invalid stat index header";
+        return false;
+    }
+    std::map<FileStatKey, Entry> entries;
+    while (std::getline(input, line)) {
+        if (line.empty()) continue;
+        std::istringstream fields(line);
+        Entry entry;
+        std::string digest;
+        if (!(fields >> entry.key.device >> entry.key.inode >> entry.key.size >> entry.key.mtime_ns >>
+              digest >> std::ws) || !valid_digest(digest)) {
+            error = "invalid stat index entry";
+            return false;
+        }
+        std::getline(fields, entry.path);
+        entry.digest = digest;
+        entries[entry.key] = std::move(entry);
+    }
+    {
+        std::lock_guard lock(mutex_);
+        entries_ = std::move(entries);
+    }
+    return true;
+}
+
+bool WorkspaceHashIndex::save(std::string& error) const {
+    error.clear();
+    std::ostringstream output;
+    output << kStatIndexHeader << '\n';
+    {
+        std::lock_guard lock(mutex_);
+        for (const auto& [key, entry] : entries_) {
+            output << key.device << ' ' << key.inode << ' ' << key.size << ' ' << key.mtime_ns << ' '
+                   << entry.digest << ' ' << entry.path << '\n';
+        }
+    }
+    if (!write_atomic_file(index_path_, output.str())) {
+        error = "cannot write " + index_path_.string();
+        return false;
+    }
+    return true;
+}
+
+SingleflightLock::SingleflightLock(std::filesystem::path lock_path)
+    : path_(std::move(lock_path)) {
+    std::error_code error;
+    fs::create_directories(path_.parent_path(), error);
+    if (error) throw std::runtime_error("cannot create lock directory " + path_.parent_path().string());
+#ifdef _WIN32
+    handle_ = CreateFileW(path_.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle_ == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open lock " + path_.string());
+    OVERLAPPED overlapped{};
+    if (!LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &overlapped)) {
+        CloseHandle(handle_);
+        handle_ = nullptr;
+        throw std::runtime_error("cannot acquire lock " + path_.string());
+    }
+#else
+    fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd_ < 0) throw std::runtime_error("cannot open lock " + path_.string());
+    while (::flock(fd_, LOCK_EX) != 0) {
+        if (errno == EINTR) continue;
+        const auto saved = errno;
+        ::close(fd_);
+        fd_ = -1;
+        throw std::runtime_error("cannot acquire lock " + path_.string() + ": " + std::strerror(saved));
+    }
+#endif
+    locked_ = true;
+}
+
+SingleflightLock::~SingleflightLock() {
+    unlock();
+}
+
+SingleflightLock::SingleflightLock(SingleflightLock&& other) noexcept
+    : path_(std::move(other.path_)) {
+#ifdef _WIN32
+    handle_ = std::exchange(other.handle_, nullptr);
+#else
+    fd_ = std::exchange(other.fd_, -1);
+#endif
+    locked_ = std::exchange(other.locked_, false);
+}
+
+SingleflightLock& SingleflightLock::operator=(SingleflightLock&& other) noexcept {
+    if (this == &other) return *this;
+    unlock();
+    path_ = std::move(other.path_);
+#ifdef _WIN32
+    handle_ = std::exchange(other.handle_, nullptr);
+#else
+    fd_ = std::exchange(other.fd_, -1);
+#endif
+    locked_ = std::exchange(other.locked_, false);
+    return *this;
+}
+
+void SingleflightLock::unlock() {
+    if (!locked_) return;
+#ifdef _WIN32
+    OVERLAPPED overlapped{};
+    (void)UnlockFileEx(handle_, 0, MAXDWORD, MAXDWORD, &overlapped);
+    if (handle_) CloseHandle(handle_);
+    handle_ = nullptr;
+#else
+    (void)::flock(fd_, LOCK_UN);
+    if (fd_ >= 0) ::close(fd_);
+    fd_ = -1;
+#endif
+    locked_ = false;
+}
+
+namespace {
+
+uint64_t path_bytes(const fs::path& path) {
+    std::error_code error;
+    if (!fs::exists(fs::symlink_status(path, error)) || error) return 0;
+    if (fs::is_regular_file(fs::symlink_status(path, error))) {
+        const auto size = fs::file_size(path, error);
+        return error ? 0 : static_cast<uint64_t>(size);
+    }
+    uint64_t total = 0;
+    for (auto it = fs::recursive_directory_iterator(path, error);
+         !error && it != fs::recursive_directory_iterator(); ++it) {
+        std::error_code entry_error;
+        if (it->is_regular_file(entry_error) && !entry_error) {
+            const auto size = it->file_size(entry_error);
+            if (!entry_error) total += static_cast<uint64_t>(size);
+        }
+    }
+    return total;
+}
+
+std::vector<fs::path> shard_files(const fs::path& root, std::string_view directory,
+                                  bool (*accept)(std::string_view)) {
+    std::vector<fs::path> files;
+    std::error_code error;
+    const auto base = root / directory;
+    if (!fs::is_directory(fs::symlink_status(base, error)) || error) return files;
+    for (const auto& shard : fs::directory_iterator(base, error)) {
+        if (error) break;
+        if (!shard.is_directory(error) || error) continue;
+        for (const auto& entry : fs::directory_iterator(shard.path(), error)) {
+            if (error) break;
+            if (!entry.is_regular_file(error) || error) continue;
+            const auto name = entry.path().filename().string();
+            if (accept(name)) files.push_back(entry.path());
+        }
+    }
+    return files;
+}
+
+std::string json_escape(std::string_view text) {
+    std::string out;
+    for (const char c : text) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default: out += c; break;
+        }
+    }
+    return out;
+}
+
+std::string human_bytes(uint64_t bytes) {
+    static constexpr std::string_view units[] = {"B", "KiB", "MiB", "GiB", "TiB"};
+    double value = static_cast<double>(bytes);
+    size_t unit = 0;
+    while (value >= 1024.0 && unit + 1 < std::size(units)) {
+        value /= 1024.0;
+        ++unit;
+    }
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(unit == 0 ? 0 : 1) << value << ' ' << units[unit];
+    return out.str();
+}
+
+bool is_older_than(const fs::path& path, fs::file_time_type cutoff) {
+    std::error_code error;
+    const auto stamp = fs::last_write_time(path, error);
+    return !error && stamp < cutoff;
+}
+
+}  // namespace
+
+CacheInfo inspect_global_cache(const std::filesystem::path& global_root,
+                               const std::filesystem::path& local_root) {
+    CacheInfo info;
+    info.global_root = global_root.lexically_normal();
+    info.local_root = local_root.lexically_normal();
+    const GlobalCacheLayout layout(info.global_root);
+    const auto cas = shard_files(layout.root(), "cas", valid_digest);
+    const auto actions = shard_files(layout.root(), "ac", valid_digest);
+    info.cas_count = static_cast<uint64_t>(cas.size());
+    info.ac_count = static_cast<uint64_t>(actions.size());
+    for (const auto& file : cas) info.cas_bytes += static_cast<uint64_t>(fs::file_size(file));
+    for (const auto& file : actions) info.ac_bytes += static_cast<uint64_t>(fs::file_size(file));
+
+    std::error_code error;
+    const auto packages = layout.root() / "p";
+    if (fs::is_directory(packages, error)) {
+        for (const auto& shard : fs::directory_iterator(packages, error)) {
+            if (!shard.is_directory(error)) continue;
+            for (const auto& pkg : fs::directory_iterator(shard.path(), error)) {
+                if (!pkg.is_directory(error) || error) continue;
+                ++info.package_count;
+                info.package_bytes += path_bytes(pkg.path());
+            }
+        }
+    }
+    info.runtime_bytes = path_bytes(layout.root() / "rt");
+    info.lock_bytes = path_bytes(layout.root() / "locks");
+    info.total_bytes = path_bytes(info.global_root);
+    if (!info.local_root.empty()) info.local_bytes = path_bytes(info.local_root);
+    return info;
+}
+
+bool verify_cas(const std::filesystem::path& global_root, const CachedActionResult& result,
+                bool full_integrity, std::string& error) {
+    error.clear();
+    const GlobalCacheLayout layout(global_root);
+    const auto check = [&](const std::string& digest, std::optional<uint64_t> size) {
+        if (!valid_digest(digest)) {
+            error = "invalid CAS digest";
+            return false;
+        }
+        if (full_integrity) {
+            std::string bytes;
+            if (!read_cas(layout, digest, bytes)) {
+                error = "integrity failure for blob " + digest;
+                return false;
+            }
+            return true;
+        }
+        return stat_size_matches(layout.cas_path(digest), size, error);
+    };
+    if (result.public_bmeta && !check(*result.public_bmeta, result.public_bmeta_size)) return false;
+    for (const auto& [name, digest] : result.artifacts) {
+        std::optional<uint64_t> size;
+        if (const auto found = result.artifact_sizes.find(name); found != result.artifact_sizes.end()) {
+            size = found->second;
+        }
+        if (!check(digest, size)) return false;
+    }
+    return true;
+}
+
+bool verify_cas(const std::filesystem::path& global_root, const CachedActionResult& result,
+                std::string& error) {
+    return verify_cas(global_root, result, false, error);
+}
+
+CacheIntegrityReport verify_integrity(const std::filesystem::path& global_root) {
+    CacheIntegrityReport report;
+    const GlobalCacheLayout layout(global_root);
+    for (const auto& blob : shard_files(layout.root(), "cas", valid_digest)) {
+        ++report.checked;
+        std::string bytes;
+        if (!read_cas(layout, blob.filename().string(), bytes)) {
+            ++report.corrupted;
+            report.corrupt_digests.push_back(blob.filename().string());
+        }
+    }
+    return report;
+}
+
+bool verify_integrity(const std::filesystem::path& global_root, const CachedActionResult& result,
+                      std::string& error) {
+    return verify_cas(global_root, result, true, error);
+}
+
+bool save_step_dag_snapshot(const std::filesystem::path& local_root, std::string_view bytes,
+                            std::string& error) {
+    error.clear();
+    if (!write_atomic_file(local_root / kStepDagSnapshot, bytes)) {
+        error = "cannot write step DAG snapshot";
+        return false;
+    }
+    return true;
+}
+
+bool load_step_dag_snapshot(const std::filesystem::path& local_root, std::string& bytes,
+                            std::string& error) {
+    error.clear();
+    if (!load_cache_file(local_root / kStepDagSnapshot, 64ull * 1024 * 1024, bytes)) {
+        error = "cannot read step DAG snapshot";
+        return false;
+    }
+    return true;
+}
+
+std::optional<uint64_t> parse_human_size(std::string_view text) {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) text.remove_suffix(1);
+    if (text.empty()) return std::nullopt;
+    uint64_t value = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (parsed.ec != std::errc() || parsed.ptr == text.data()) return std::nullopt;
+    std::string_view suffix(parsed.ptr, static_cast<size_t>(text.data() + text.size() - parsed.ptr));
+    const auto lower = [&] {
+        std::string out(suffix);
+        std::ranges::transform(out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return out;
+    }();
+    uint64_t multiplier = 1;
+    if (lower.empty() || lower == "b") multiplier = 1;
+    else if (lower == "k" || lower == "kb" || lower == "kib") multiplier = 1024ull;
+    else if (lower == "m" || lower == "mb" || lower == "mib") multiplier = 1024ull * 1024;
+    else if (lower == "g" || lower == "gb" || lower == "gib") multiplier = 1024ull * 1024 * 1024;
+    else if (lower == "t" || lower == "tb" || lower == "tib") multiplier = 1024ull * 1024 * 1024 * 1024;
+    else return std::nullopt;
+    if (value > std::numeric_limits<uint64_t>::max() / multiplier) return std::nullopt;
+    return value * multiplier;
+}
+
+std::optional<uint64_t> parse_human_duration_seconds(std::string_view text) {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) text.remove_suffix(1);
+    if (text.empty()) return std::nullopt;
+    uint64_t value = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (parsed.ec != std::errc() || parsed.ptr == text.data()) return std::nullopt;
+    std::string_view suffix(parsed.ptr, static_cast<size_t>(text.data() + text.size() - parsed.ptr));
+    uint64_t multiplier = 1;
+    if (suffix.empty() || suffix == "s") multiplier = 1;
+    else if (suffix == "m") multiplier = 60;
+    else if (suffix == "h") multiplier = 3600;
+    else if (suffix == "d") multiplier = 86400;
+    else if (suffix == "w") multiplier = 7 * 86400;
+    else return std::nullopt;
+    if (value > std::numeric_limits<uint64_t>::max() / multiplier) return std::nullopt;
+    return value * multiplier;
+}
+
+namespace {
+
+struct CacheCliArguments {
+    std::string command;
+    bool json = false;
+    std::optional<fs::path> global;
+    std::optional<fs::path> local;
+    fs::path project{"."};
+    std::optional<uint64_t> max_size;
+    std::optional<uint64_t> max_age;
+};
+
+bool take_value(std::string_view arg, std::string_view prefix, int& index, int argc, char** argv,
+                std::string& value) {
+    if (arg.starts_with(prefix) && arg.size() > prefix.size()) {
+        if (arg[prefix.size()] == '=') value = std::string(arg.substr(prefix.size() + 1));
+        else return false;
+        return true;
+    }
+    if (arg == prefix) {
+        if (index + 1 < argc) {
+            value = argv[++index];
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool parse_cache_cli(int argc, char** argv, CacheCliArguments& out, std::string& error) {
+    error.clear();
+    for (int i = 0; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "cache") continue;
+        std::string value;
+        if (arg == "info" || arg == "gc" || arg == "verify" || arg == "clean") {
+            if (!out.command.empty() && out.command != arg) {
+                error = "conflicting cache subcommands";
+                return false;
+            }
+            out.command = std::string(arg);
+        } else if (arg == "--json" || arg == "--format=json") {
+            out.json = true;
+        } else if (arg == "--format") {
+            if (i + 1 < argc && std::string_view(argv[i + 1]) == "json") out.json = true;
+            ++i;
+        } else if (take_value(arg, "--global-cache-dir", i, argc, argv, value)) {
+            out.global = fs::path(value);
+        } else if (take_value(arg, "--local-cache-dir", i, argc, argv, value)) {
+            out.local = fs::path(value);
+        } else if (take_value(arg, "--project", i, argc, argv, value)) {
+            out.project = fs::path(value);
+        } else if (take_value(arg, "--max-size", i, argc, argv, value)) {
+            out.max_size = parse_human_size(value);
+            if (!out.max_size) {
+                error = "invalid --max-size";
+                return false;
+            }
+        } else if (take_value(arg, "--max-age", i, argc, argv, value)) {
+            out.max_age = parse_human_duration_seconds(value);
+            if (!out.max_age) {
+                error = "invalid --max-age";
+                return false;
+            }
+        } else if (!arg.empty() && arg.front() == '-') {
+            error = "unknown cache option " + std::string(arg);
+            return false;
+        }
+    }
+    if (out.command.empty()) out.command = "info";
+    return true;
+}
+
+}  // namespace
+
+int run_cache_cli(int argc, char** argv) {
+    CacheCliArguments args;
+    std::string error;
+    if (!parse_cache_cli(argc, argv, args, error)) {
+        std::cerr << "keelc cache: " << error << '\n';
+        return 2;
+    }
+    const auto roots = resolve_cache_roots(args.project, args.global, args.local);
+    const GlobalCacheLayout layout(roots.global);
+
+    if (args.command == "info") {
+        const auto info = inspect_global_cache(roots.global, roots.local);
+        if (args.json) {
+            std::cout << "{\"global_cache\":\"" << json_escape(info.global_root.string())
+                      << "\",\"local_cache\":\"" << json_escape(info.local_root.string())
+                      << "\",\"cache_source\":\"" << json_escape(roots.global_source)
+                      << "\",\"total_bytes\":" << info.total_bytes
+                      << ",\"local_bytes\":" << info.local_bytes
+                      << ",\"cas_bytes\":" << info.cas_bytes
+                      << ",\"ac_bytes\":" << info.ac_bytes
+                      << ",\"pkg_bytes\":" << info.package_bytes
+                      << ",\"runtime_bytes\":" << info.runtime_bytes
+                      << ",\"cas_count\":" << info.cas_count
+                      << ",\"ac_count\":" << info.ac_count
+                      << ",\"pkg_count\":" << info.package_count << "}\n";
+        } else {
+            std::cout << "global cache: " << info.global_root << " (" << human_bytes(info.total_bytes) << ")\n"
+                      << "local cache:  " << info.local_root << " (" << human_bytes(info.local_bytes) << ")\n"
+                      << "CAS blobs:    " << info.cas_count << " (" << human_bytes(info.cas_bytes) << ")\n"
+                      << "AC records:   " << info.ac_count << " (" << human_bytes(info.ac_bytes) << ")\n"
+                      << "packages:     " << info.package_count << " (" << human_bytes(info.package_bytes) << ")\n";
+        }
+        return 0;
+    }
+
+    if (args.command == "verify") {
+        const auto report = verify_integrity(roots.global);
+        std::cout << "checked " << report.checked << " CAS blobs, corrupted " << report.corrupted << '\n';
+        for (const auto& digest : report.corrupt_digests) std::cerr << "corrupted: " << digest << '\n';
+        return report.corrupted == 0 ? 0 : 1;
+    }
+
+    if (args.command == "clean") {
+        for (const auto* directory : {"cas", "ac", "p", "rt", "locks"}) {
+            const auto path = layout.root() / directory;
+            std::error_code ignored;
+            if (!fs::is_directory(fs::symlink_status(path, ignored))) continue;
+            std::vector<fs::path> children;
+            for (const auto& shard : fs::directory_iterator(path, ignored)) children.push_back(shard.path());
+            for (const auto& shard : children) remove_tree_safe(shard);
+        }
+        std::cout << "cleaned global cache " << layout.root() << '\n';
+        return 0;
+    }
+
+    if (args.command == "gc") {
+        const auto now = fs::file_time_type::clock::now();
+        const auto cutoff = args.max_age
+            ? now - std::chrono::seconds(static_cast<int64_t>(*args.max_age))
+            : fs::file_time_type::time_point::min();
+        std::set<std::string> referenced;
+        std::vector<fs::path> actions = shard_files(layout.root(), "ac", valid_digest);
+        std::vector<fs::path> retained_actions;
+        for (const auto& action : actions) {
+            CachedActionResult result;
+            std::string ignored;
+            if (!load_action(action, result) || !verify_cas(roots.global, result, false, ignored) ||
+                is_older_than(action, cutoff)) {
+                remove_file_safe(action);
+                continue;
+            }
+            retained_actions.push_back(action);
+            if (result.public_bmeta) referenced.insert(*result.public_bmeta);
+            for (const auto& [name, digest] : result.artifacts) referenced.insert(digest);
+        }
+
+        std::vector<fs::path> blobs = shard_files(layout.root(), "cas", valid_digest);
+        for (const auto& blob : blobs) {
+            if (!referenced.contains(blob.filename().string()) && is_older_than(blob, cutoff)) {
+                remove_file_safe(blob);
+            }
+        }
+
+        const auto remove_old_children = [&](std::string_view directory) {
+            std::error_code ignored;
+            const auto base = layout.root() / directory;
+            if (!fs::is_directory(fs::symlink_status(base, ignored))) return;
+            std::vector<fs::path> old;
+            for (const auto& shard : fs::directory_iterator(base, ignored)) {
+                if (!shard.is_directory(ignored)) continue;
+                for (const auto& child : fs::directory_iterator(shard.path(), ignored)) {
+                    if (is_older_than(child.path(), cutoff)) old.push_back(child.path());
+                }
+            }
+            for (const auto& child : old) remove_tree_safe(child);
+        };
+        remove_old_children("p");
+        remove_old_children("rt");
+
+        if (args.max_size) {
+            struct Candidate {
+                fs::path path;
+                fs::file_time_type stamp;
+                bool action = false;
+                bool tree = false;
+            };
+            std::vector<Candidate> candidates;
+            for (const auto& action : retained_actions) {
+                std::error_code ignored;
+                candidates.push_back({action, fs::last_write_time(action, ignored), true});
+            }
+            for (const auto& blob : shard_files(layout.root(), "cas", valid_digest)) {
+                if (referenced.contains(blob.filename().string())) continue;
+                std::error_code ignored;
+                candidates.push_back({blob, fs::last_write_time(blob, ignored), false});
+            }
+            for (const auto* directory : {"p", "rt"}) {
+                std::error_code ignored;
+                const auto base = layout.root() / directory;
+                if (!fs::is_directory(fs::symlink_status(base, ignored))) continue;
+                for (const auto& shard : fs::directory_iterator(base, ignored)) {
+                    if (!shard.is_directory(ignored)) continue;
+                    for (const auto& child : fs::directory_iterator(shard.path(), ignored)) {
+                        std::error_code stamp_error;
+                        candidates.push_back(
+                            {child.path(), fs::last_write_time(child.path(), stamp_error), false, true});
+                    }
+                }
+            }
+            std::ranges::sort(candidates, [](const Candidate& a, const Candidate& b) {
+                return a.stamp < b.stamp;
+            });
+            for (const auto& candidate : candidates) {
+                if (inspect_global_cache(roots.global).total_bytes <= *args.max_size) break;
+                if (candidate.action) {
+                    remove_file_safe(candidate.path);
+                    referenced.clear();
+                    for (const auto& action : retained_actions) {
+                        if (!fs::exists(fs::symlink_status(action))) continue;
+                        CachedActionResult result;
+                        if (!load_action(action, result)) continue;
+                        if (result.public_bmeta) referenced.insert(*result.public_bmeta);
+                        for (const auto& [name, digest] : result.artifacts) referenced.insert(digest);
+                    }
+                } else if (candidate.tree) {
+                    remove_tree_safe(candidate.path);
+                } else {
+                    remove_file_safe(candidate.path);
+                }
+            }
+            for (const auto& blob : shard_files(layout.root(), "cas", valid_digest)) {
+                if (!referenced.contains(blob.filename().string())) remove_file_safe(blob);
+            }
+        }
+        const auto info = inspect_global_cache(roots.global, roots.local);
+        std::cout << "gc complete: " << human_bytes(info.total_bytes) << ", " << info.cas_count
+                  << " CAS blobs, " << info.ac_count << " AC records\n";
+        return 0;
+    }
+
+    std::cerr << "keelc cache: unknown subcommand\n";
+    return 2;
 }
 
 }  // namespace keel::build

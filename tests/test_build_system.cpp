@@ -1,4 +1,5 @@
 #include "keel/build/fetch.hpp"
+#include "keel/build/global_cache.hpp"
 #include "keel/build/manifest.hpp"
 #include "keel/build/options.hpp"
 #include "keel/build/resolver.hpp"
@@ -10,17 +11,20 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <future>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 
 namespace {
 namespace fs = std::filesystem;
@@ -61,6 +65,57 @@ std::string read_file(const fs::path& path) {
     contents << input.rdbuf();
     return std::move(contents).str();
 }
+
+bool is_read_only(const fs::path& path) {
+    std::error_code error;
+    const auto permissions = fs::status(path, error).permissions();
+    if (error) return false;
+    return (permissions & fs::perms::owner_write) == fs::perms::none &&
+           (permissions & fs::perms::group_write) == fs::perms::none &&
+           (permissions & fs::perms::others_write) == fs::perms::none;
+}
+
+void set_writable(const fs::path& path) {
+    std::error_code error;
+    fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace, error);
+    check(!error, "make cache file writable");
+}
+
+class EnvGuard {
+public:
+    EnvGuard(const char* name, const char* value) : name_(name) {
+        if (const auto* previous = std::getenv(name)) previous_ = previous;
+#ifdef _WIN32
+        _putenv_s(name, value ? value : "");
+#else
+        if (value) setenv(name, value, 1);
+        else unsetenv(name);
+#endif
+    }
+
+    ~EnvGuard() {
+        if (previous_) {
+#ifdef _WIN32
+            _putenv_s(name_.c_str(), previous_->c_str());
+#else
+            setenv(name_.c_str(), previous_->c_str(), 1);
+#endif
+        } else {
+#ifdef _WIN32
+            _putenv_s(name_.c_str(), "");
+#else
+            unsetenv(name_.c_str());
+#endif
+        }
+    }
+
+    EnvGuard(const EnvGuard&) = delete;
+    EnvGuard& operator=(const EnvGuard&) = delete;
+
+private:
+    std::string name_;
+    std::optional<std::string> previous_;
+};
 
 void test_fetch_path_dependencies() {
     TempDir tmp;
@@ -752,12 +807,14 @@ void test_action_cache() {
     std::string bytes;
     const auto blob = lib.artifacts.at(library.output_path);
     check(reopened.read_blob(blob, bytes) && bytes == "lib-object-3", "CAS returns verified artifact bytes");
-    write_file(tmp.path / "cas" / blob, "corrupt blob");
+    const auto blob_path = GlobalCacheLayout(tmp.path).cas_path(blob);
+    set_writable(blob_path);
+    write_file(blob_path, "corrupt");
     check(!reopened.read_blob(blob, bytes) && reopened.run(library, lib_spec, lib_compile, ignored, err) &&
           lib_compiles == 4 && reopened.metrics().misses == 1, "a corrupt blob triggers a rebuild");
     check(reopened.trim(0, err) && reopened.metrics().action_evictions == 8 &&
           reopened.metrics().blob_evictions == 11, err);
-    check(fs::is_empty(tmp.path / "actions") && fs::is_empty(tmp.path / "cas"), "trim reclaims unreferenced CAS");
+    check(fs::is_empty(tmp.path / "ac") && fs::is_empty(tmp.path / "cas"), "trim reclaims unreferenced CAS");
 
     ActionCache parallel(tmp.path);
     ActionSpec spec{"keelc@123", "aarch64-macos-none", "debug", {}};
@@ -780,6 +837,313 @@ void test_action_cache() {
         throw std::runtime_error("compiler failed");
     }, ignored, err) && err.find("compiler failed") != std::string::npos, "failed action produces diagnostics");
     check(parallel.run(consumer, spec, app_compile, ignored, err), "failed action can be retried");
+}
+
+void test_global_cache_layout_and_sealing() {
+    TempDir tmp;
+    const auto global = tmp.path / "global";
+    const auto local = tmp.path / "local";
+    ActionCache cache(global, local);
+    BuildStep step;
+    step.name = "compile:lib";
+    step.kind = StepKind::CompileLib;
+    step.output_path = "out/lib.o";
+    const ActionSpec spec{"keelc@1", "aarch64-macos-none", "debug", {}};
+    CachedActionResult result;
+    std::string error;
+    check(cache.run(step, spec, [](ActionOutputs& out, std::string&) {
+        out.artifacts["out/lib.o"] = "sealed-object";
+        out.public_bmeta = "pub fn sum(i64) i64";
+        return true;
+    }, result, error), error);
+
+    const GlobalCacheLayout layout(global);
+    const auto key = ActionCache::action_key(step, spec);
+    const auto action = layout.action_path(key);
+    check(fs::is_regular_file(action), "action cache record published");
+    check(action.parent_path().filename().string() == key.substr(0, 2), "2-char action shard");
+    check(is_read_only(action), "action cache record sealed read-only");
+
+    const auto artifact = result.artifacts.at("out/lib.o");
+    const auto blob = layout.cas_path(artifact);
+    check(fs::is_regular_file(blob), "CAS blob published");
+    check(blob.parent_path().filename().string() == artifact.substr(0, 2), "2-char CAS shard");
+    check(is_read_only(blob), "CAS blob sealed 0444");
+    check(result.artifact_sizes.at("out/lib.o") == std::string_view("sealed-object").size(),
+          "artifact size recorded for stat-only hits");
+    check(result.public_bmeta && result.public_bmeta_size == std::string_view("pub fn sum(i64) i64").size(),
+          "public bmeta size recorded");
+    check(is_read_only(layout.cas_path(*result.public_bmeta)), "public bmeta sealed 0444");
+    check(!fs::exists(local / "cas") && !fs::exists(local / "ac"), "local project cache stays thin");
+}
+
+void test_cache_root_resolution() {
+    TempDir tmp;
+    const auto env_global = (tmp.path / "env-global").string();
+    const auto env_local = (tmp.path / "env-local").string();
+    EnvGuard global_env("KEEL_GLOBAL_CACHE_DIR", env_global.c_str());
+    EnvGuard local_env("KEEL_LOCAL_CACHE_DIR", env_local.c_str());
+    const auto project = tmp.path / "project";
+    check(resolve_global_cache_root() == fs::path(env_global).lexically_normal(),
+          "KEEL_GLOBAL_CACHE_DIR is honored");
+    check(resolve_global_cache_root(tmp.path / "explicit") ==
+          (tmp.path / "explicit").lexically_normal(), "explicit global override wins");
+    check(resolve_local_cache_root(project) == fs::path(env_local).lexically_normal(),
+          "KEEL_LOCAL_CACHE_DIR is honored");
+    check(resolve_local_cache_root(project, tmp.path / "explicit-local") ==
+          (tmp.path / "explicit-local").lexically_normal(), "explicit local override wins");
+    const auto roots = resolve_cache_roots(project);
+    check(roots.global == fs::path(env_global).lexically_normal() &&
+          roots.local == fs::path(env_local).lexically_normal() && roots.global_packages_enabled,
+          "resolved roots use environment overrides");
+    EnvGuard explicit_env("KEEL_GLOBAL_CACHE_DIR", nullptr);
+    EnvGuard explicit_local("KEEL_LOCAL_CACHE_DIR", nullptr);
+    const auto defaults = resolve_cache_roots(project);
+    check(defaults.local == (project / ".keel-cache").lexically_normal(),
+          "project-local cache is the default");
+}
+
+void test_stat_only_hit_and_integrity_audit() {
+    TempDir tmp;
+    const auto global = tmp.path / "global";
+    ActionCache cache(global, tmp.path / "local");
+    BuildStep step;
+    step.name = "compile:app";
+    step.kind = StepKind::CompileExe;
+    step.output_path = "out/app.o";
+    const ActionSpec spec{"keelc@1", "aarch64-macos-none", "debug", {}};
+    CachedActionResult result;
+    std::string error;
+    check(cache.run(step, spec, [](ActionOutputs& out, std::string&) {
+        out.artifacts["out/app.o"] = "abcdefgh";
+        return true;
+    }, result, error), error);
+
+    const GlobalCacheLayout layout(global);
+    const auto blob = layout.cas_path(result.artifacts.at("out/app.o"));
+    check(verify_cas(global, result, false, error), error);
+    set_writable(blob);
+    write_file(blob, "xxxxxxxx");
+    check(verify_cas(global, result, false, error), "stat-only hot path trusts same-size metadata");
+    check(!verify_integrity(global, result, error), "full integrity audit catches same-size tampering");
+    const auto report = verify_integrity(global);
+    check(report.checked == 1 && report.corrupted == 1 && report.corrupt_digests.front() ==
+          result.artifacts.at("out/app.o"), "whole-cache verify reports the corrupted blob");
+    write_file(blob, "short");
+    check(!verify_cas(global, result, false, error), "stat-only hot path catches size mismatch");
+}
+
+void test_workspace_hash_index() {
+    TempDir tmp;
+    const auto local = tmp.path / "local";
+    const auto source = tmp.path / "src/lib.keel";
+    write_file(source, "package lib\npub fn answer() -> i64 { 42 }\n");
+    WorkspaceHashIndex index = WorkspaceHashIndex::for_local_cache(local);
+    std::string error;
+    const auto first = index.hash_file(source, error);
+    check(first && *first == blake3_hex("package lib\npub fn answer() -> i64 { 42 }\n"), error);
+    check(index.full_reads() == 1 && index.hits() == 0, "first hash reads the file");
+    const auto second = index.hash_file(source, error);
+    check(second == first && index.hits() == 1 && index.full_reads() == 1,
+          "unchanged file hits the stat index without a read");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    write_file(source, "package lib\npub fn answer() -> i64 { 43 }\n");
+    const auto third = index.hash_file(source, error);
+    check(third && *third != *first && index.full_reads() == 2,
+          "same-size content edit invalidates via mtime");
+    check(index.save(error), error);
+
+    WorkspaceHashIndex reopened = WorkspaceHashIndex::for_local_cache(local);
+    check(reopened.load(error), error);
+    const auto fourth = reopened.hash_file(source, error);
+    check(fourth == third && reopened.hits() == 1 && reopened.full_reads() == 0,
+          "persistent stat index survives reopening");
+    check(fs::is_regular_file(local / "stat-index.v1"), "stat index persisted in the local cache");
+    check(save_step_dag_snapshot(local, "dag-snapshot-bytes", error), error);
+    std::string snapshot;
+    check(load_step_dag_snapshot(local, snapshot, error) && snapshot == "dag-snapshot-bytes",
+          "local step DAG snapshot round-trips");
+}
+
+void test_cross_project_virtualized_cache() {
+    TempDir tmp;
+    const auto global = tmp.path / "global";
+    const auto proj_a = tmp.path / "proj_a";
+    const auto proj_b = tmp.path / "proj_b";
+    const auto dep_a = tmp.path / "deps_a/pkg_x";
+    const auto dep_b = tmp.path / "deps_b/pkg_x";
+    const std::string workspace_source = "package app\npub fn run() -> i64 { 1 }\n";
+    const std::string package_source = "package pkg_x\npub fn shared() -> i64 { 7 }\n";
+    write_file(proj_a / "src/lib.keel", workspace_source);
+    write_file(proj_b / "src/lib.keel", workspace_source);
+    write_file(dep_a / "src/lib.keel", package_source);
+    write_file(dep_b / "src/lib.keel", package_source);
+
+    const auto package_prefix = package_virtual_prefix("pkg_x", "1.0.0", blake3_hex("pkg_x-1.0.0"));
+    const auto make_virtualizer = [&](const fs::path& project, const fs::path& dep) {
+        PathVirtualizer virtualizer;
+        virtualizer.add_mapping(project.string(), workspace_virtual_prefix("app"));
+        virtualizer.add_mapping(dep.string(), package_prefix);
+        return virtualizer;
+    };
+    const auto virtualizer_a = make_virtualizer(proj_a, dep_a);
+    const auto virtualizer_b = make_virtualizer(proj_b, dep_b);
+
+    BuildStep step;
+    step.name = "compile:app";
+    step.kind = StepKind::CompileExe;
+    step.output_path = "out/app.o";
+    const auto make_spec = [&](const fs::path& project, const fs::path& dep) {
+        ActionSpec spec{"keelc@1", "aarch64-macos-none", "debug", {}};
+        spec.inputs[normalize_cache_path((project / "src/lib.keel").string())] = blake3_hex(workspace_source);
+        spec.inputs[normalize_cache_path((dep / "src/lib.keel").string())] = blake3_hex(package_source);
+        return spec;
+    };
+    const auto spec_a = make_spec(proj_a, dep_a);
+    const auto spec_b = make_spec(proj_b, dep_b);
+    const auto step_a = [&] {
+        auto copy = step;
+        copy.inputs.push_back({kInvalidStep, normalize_cache_path((proj_a / "src/lib.keel").string()), false});
+        copy.inputs.push_back({kInvalidStep, normalize_cache_path((dep_a / "src/lib.keel").string()), false});
+        return copy;
+    }();
+    const auto step_b = [&] {
+        auto copy = step;
+        copy.inputs.push_back({kInvalidStep, normalize_cache_path((proj_b / "src/lib.keel").string()), false});
+        copy.inputs.push_back({kInvalidStep, normalize_cache_path((dep_b / "src/lib.keel").string()), false});
+        return copy;
+    }();
+    check(ActionCache::action_key(step_a, spec_a, virtualizer_a) ==
+          ActionCache::action_key(step_b, spec_b, virtualizer_b),
+          "virtualized paths produce identical action keys");
+    check(devirtualize_path(workspace_virtual_prefix("app") + "/src/lib.keel", virtualizer_a) ==
+          normalize_cache_path((proj_a / "src/lib.keel").string()), "workspace path round-trips");
+    check(devirtualize_path(package_prefix + "/src/lib.keel", virtualizer_b) ==
+          normalize_cache_path((dep_b / "src/lib.keel").string()), "package path round-trips");
+
+    int executions = 0;
+    const auto execute = [&](ActionOutputs& out, std::string&) {
+        ++executions;
+        out.artifacts["out/app.o"] = "cross-project-object";
+        return true;
+    };
+    std::string error;
+    CachedActionResult first, second;
+    ActionCache cache_a(global, proj_a / ".keel-cache");
+    cache_a.set_path_virtualizer(virtualizer_a);
+    check(cache_a.run(step_a, spec_a, execute, first, error), error);
+    check(executions == 1, "project A executes once");
+
+    ActionCache cache_b(global, proj_b / ".keel-cache");
+    cache_b.set_path_virtualizer(virtualizer_b);
+    check(cache_b.run(step_b, spec_b, execute, second, error), error);
+    check(executions == 1, "project B reuses the global action cache with zero executions");
+    check(second.artifacts == first.artifacts && cache_b.metrics().hits == 1,
+          "project B records a global cache hit");
+}
+
+void test_singleflight_lock() {
+    TempDir tmp;
+    const auto lock_path = GlobalCacheLayout(tmp.path / "global").lock_path(blake3_hex("shared-action"));
+    std::atomic<int> active{0};
+    std::atomic<int> max_active{0};
+    std::atomic<int> acquisitions{0};
+    const auto worker = [&] {
+        SingleflightLock lock(lock_path);
+        ++acquisitions;
+        const auto now = ++active;
+        auto observed = max_active.load();
+        while (now > observed && !max_active.compare_exchange_weak(observed, now)) {}
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        --active;
+    };
+    auto first = std::async(std::launch::async, worker);
+    auto second = std::async(std::launch::async, worker);
+    first.get();
+    second.get();
+    check(acquisitions == 2 && max_active == 1, "flock serializes separate descriptors");
+
+    const auto global = tmp.path / "global";
+    BuildStep step;
+    step.name = "compile:shared";
+    step.kind = StepKind::CompileExe;
+    step.output_path = "out/shared.o";
+    const ActionSpec spec{"keelc@1", "aarch64-macos-none", "debug", {}};
+    std::atomic<int> executions{0};
+    const auto invoke = [&](ActionCache& cache, std::string& error) {
+        CachedActionResult result;
+        return cache.run(step, spec, [&](ActionOutputs& out, std::string&) {
+            ++executions;
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            out.artifacts["out/shared.o"] = "singleflight";
+            return true;
+        }, result, error);
+    };
+    ActionCache cache_a(global, tmp.path / "local_a");
+    ActionCache cache_b(global, tmp.path / "local_b");
+    std::string error_a, error_b;
+    auto build_a = std::async(std::launch::async, [&] { return invoke(cache_a, error_a); });
+    auto build_b = std::async(std::launch::async, [&] { return invoke(cache_b, error_b); });
+    const bool ok_a = build_a.get();
+    const bool ok_b = build_b.get();
+    check(ok_a && ok_b, error_a + error_b);
+    check(executions == 1, "dual-process singleflight executes the action exactly once");
+}
+
+void test_cache_cli() {
+    TempDir tmp;
+    const auto global = tmp.path / "global";
+    const auto local = tmp.path / "local";
+    ActionCache cache(global, local);
+    BuildStep step;
+    step.name = "compile:cli";
+    step.kind = StepKind::CompileExe;
+    step.output_path = "out/cli.o";
+    const ActionSpec spec{"keelc@1", "aarch64-macos-none", "debug", {}};
+    CachedActionResult result;
+    std::string error;
+    check(cache.run(step, spec, [](ActionOutputs& out, std::string&) {
+        out.artifacts["out/cli.o"] = "cli-blob";
+        return true;
+    }, result, error), error);
+
+    const auto global_arg = "--global-cache-dir=" + global.string();
+    const auto local_arg = "--local-cache-dir=" + local.string();
+    const auto capture = [](std::vector<std::string> args) {
+        std::vector<char*> argv;
+        argv.reserve(args.size());
+        for (auto& arg : args) argv.push_back(arg.data());
+        std::ostringstream output;
+        auto* previous = std::cout.rdbuf(output.rdbuf());
+        const auto code = run_cache_cli(static_cast<int>(argv.size()), argv.data());
+        std::cout.rdbuf(previous);
+        return std::pair{code, output.str()};
+    };
+
+    const auto info = capture({"cache", "info", "--format=json", global_arg, local_arg});
+    check(info.first == 0 && info.second.find("\"global_cache\"") != std::string::npos &&
+          info.second.find("\"cas_count\":1") != std::string::npos &&
+          info.second.find("\"ac_count\":1") != std::string::npos, info.second);
+    const auto clean_verify = capture({"cache", "verify", global_arg});
+    check(clean_verify.first == 0 && clean_verify.second.find("corrupted 0") != std::string::npos,
+          clean_verify.second);
+
+    const auto blob = GlobalCacheLayout(global).cas_path(result.artifacts.at("out/cli.o"));
+    set_writable(blob);
+    write_file(blob, "zzzzzzzz");
+    const auto corrupt_verify = capture({"cache", "verify", global_arg});
+    check(corrupt_verify.first == 1 && corrupt_verify.second.find("corrupted 1") != std::string::npos,
+          corrupt_verify.second);
+
+    const auto gc = capture({"cache", "gc", "--max-size=1", global_arg});
+    check(gc.first == 0, gc.second);
+    check(inspect_global_cache(global).total_bytes <= 1, "gc enforces the byte cap");
+    const auto cleaned = capture({"cache", "clean", global_arg});
+    check(cleaned.first == 0, cleaned.second);
+    const auto after = inspect_global_cache(global);
+    check(after.cas_count == 0 && after.ac_count == 0 && after.total_bytes <= 1,
+          "clean removes entries after clearing read-only bits");
 }
 
 void test_keelc_tidy() {
@@ -974,6 +1338,13 @@ int main() {
         test_tidy_transitive_lock_hygiene();
         test_build_graph();
         test_action_cache();
+        test_global_cache_layout_and_sealing();
+        test_cache_root_resolution();
+        test_stat_only_hit_and_integrity_audit();
+        test_workspace_hash_index();
+        test_cross_project_virtualized_cache();
+        test_singleflight_lock();
+        test_cache_cli();
         test_keelc_tidy();
         std::cout << "Build system tests passed\n";
     } catch (const std::exception& error) {
