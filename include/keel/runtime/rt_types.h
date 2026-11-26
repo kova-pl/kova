@@ -45,8 +45,14 @@ void keel_buf_push_byte(int64_t h, int64_t ch);
 void keel_buf_push_str(int64_t h, const char* s);
 void keel_buf_push_i64(int64_t h, int64_t v);
 const char* keel_buf_as_str(int64_t h);
+/* Copy the buffer's current contents into an arena-aware NUL-terminated
+ * string. Outside a scoped arena the caller owns the returned bytes. */
+const char* keel_buf_take_str(int64_t h);
 void keel_buf_free(int64_t h);
 int64_t keel_buf_clear(int64_t h);
+
+/* O(1) bounds-checked byte load without an implicit strlen. */
+int64_t keel_str_byte_at_known(const char* s, int64_t len, int64_t idx);
 
 // Managed Vec[i64] with iterator read-borrow guard
 typedef struct {

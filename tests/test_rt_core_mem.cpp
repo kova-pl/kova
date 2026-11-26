@@ -1,6 +1,7 @@
 #include "keel/runtime/rt_alloc.h"
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_sim.h"
 #include "keel/runtime/rt_test.h"
 #include "keel/runtime/rt_types.h"
@@ -28,6 +29,7 @@
 extern "C" void* keel_arena_create(int64_t capacity);
 extern "C" void keel_arena_destroy(void* arena);
 extern "C" const char* keel_str_concat(const char* a, const char* b);
+extern "C" const char* keel_str_slice_cstr(const char* s, int64_t start, int64_t end);
 
 static void check(bool ok, const char* message) {
     if (!ok) {
@@ -767,6 +769,34 @@ static void test_coroutine_scoped_arena_churn() {
           "50,000 coroutine scope cycles leak no chunk leases");
 }
 
+static void test_scoped_string_scalar_helpers() {
+    auto* arena = static_cast<keel_chunk_mgr_t*>(keel_arena_create(KEEL_CHUNK_SIZE));
+    keel_mem_push(arena);
+    const char* slice = keel_str_slice_cstr("abcdef", 1, 4);
+    check(std::strcmp(slice, "bcd") == 0 &&
+              keel_chunk_validate({const_cast<char*>(slice), arena->generation}),
+          "string slices use the active scoped arena");
+    check(keel_str_byte_at_known("abcdef", 6, 2) == 'c' &&
+              keel_str_byte_at_known("abcdef", 6, 6) == -1 &&
+              keel_str_byte_at_known("abcdef", -1, 0) == -1,
+          "known-length byte loads bounds-check without strlen");
+    int64_t buffer = keel_buf_new();
+    check(buffer != 0, "create scoped helper buffer");
+    keel_buf_push_str(buffer, "taken");
+    const char* taken = keel_buf_take_str(buffer);
+    check(std::strcmp(taken, "taken") == 0 && taken != keel_buf_as_str(buffer) &&
+              keel_chunk_validate({const_cast<char*>(taken), arena->generation}),
+          "buffer take copies into the active arena");
+    keel_buf_free(buffer);
+    keel_mem_pop();
+    keel_arena_destroy(arena);
+    check(!keel_chunk_validate({const_cast<char*>(slice), arena->generation}) &&
+              !keel_chunk_validate({const_cast<char*>(taken), arena->generation}),
+          "scoped string helper results retire with the arena");
+    const int64_t wall = keel_wall_now_ns();
+    check(wall > 1'700'000'000'000'000'000LL, "wall clock reports Unix epoch nanoseconds");
+}
+
 static void test_scoped_byte_alignment() {
     auto* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
     keel_mem_push(arena);
@@ -1291,6 +1321,7 @@ int main() {
     test_chunk_watermark_and_freeze();
     test_scoped_strings();
     test_coroutine_scoped_arena_churn();
+    test_scoped_string_scalar_helpers();
     test_scoped_byte_alignment();
     test_scoped_string_buffers();
     test_slab_generations_and_borrows();

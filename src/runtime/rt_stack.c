@@ -254,8 +254,16 @@ static void load_fp_env(const keel_machine_ctx_t* ctx) {
     __asm__ volatile("fldcw %0" : : "m"(control));
     __asm__ volatile("ldmxcsr %0" : : "m"(ctx->fp_status));
 #else
-    __asm__ volatile("msr fpcr, %0" : : "r"(ctx->fp_control));
-    __asm__ volatile("msr fpsr, %0" : : "r"((uint64_t)ctx->fp_status));
+    uint64_t current_fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(current_fpcr));
+    if (current_fpcr != ctx->fp_control) {
+        __asm__ volatile("msr fpcr, %0" : : "r"(ctx->fp_control));
+    }
+    uint64_t current_fpsr;
+    __asm__ volatile("mrs %0, fpsr" : "=r"(current_fpsr));
+    if ((uint32_t)current_fpsr != ctx->fp_status) {
+        __asm__ volatile("msr fpsr, %0" : : "r"((uint64_t)ctx->fp_status));
+    }
 #endif
 }
 #endif

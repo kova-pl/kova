@@ -6,6 +6,15 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#if defined(_WIN32)
+#include <direct.h>
+#else
+#include <unistd.h>
+#endif
+
+extern int64_t keel_argc(void);
+extern const char* keel_argv(int64_t idx);
 
 typedef struct {
     bool isolated;
@@ -17,6 +26,54 @@ typedef struct {
 
 static bool fits_size(int64_t value) {
     return value >= 0 && (uint64_t)value <= SIZE_MAX;
+}
+
+int64_t keel_os_args_count(void) { return keel_argc(); }
+
+const char* keel_os_arg(int64_t index) { return keel_argv(index); }
+
+const char* keel_os_cwd(void) {
+#if defined(_WIN32)
+    char* cwd = _getcwd(NULL, 0);
+#else
+    char* cwd = getcwd(NULL, 0);
+#endif
+    if (!cwd) return "";
+    size_t len = strlen(cwd);
+    char* out = keel_rt_alloc_cstr(len);
+    if (out) memcpy(out, cwd, len + 1);
+    free(cwd);
+    return out ? out : "";
+}
+
+int64_t keel_os_pid(void) {
+#if defined(_WIN32)
+    return (int64_t)GetCurrentProcessId();
+#else
+    return (int64_t)getpid();
+#endif
+}
+
+void keel_os_exit(int64_t code) {
+    keel_rt_domain_shutdown();
+    exit((int)code);
+}
+
+int64_t keel_wall_now_ns(void) {
+#if defined(_WIN32)
+    FILETIME file_time;
+    GetSystemTimeAsFileTime(&file_time);
+    uint64_t ticks = ((uint64_t)file_time.dwHighDateTime << 32) | file_time.dwLowDateTime;
+    const uint64_t unix_epoch_100ns = UINT64_C(116444736000000000);
+    if (ticks < unix_epoch_100ns) return 0;
+    uint64_t ns = (ticks - unix_epoch_100ns) * UINT64_C(100);
+    return ns > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)ns;
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    if (ts.tv_sec < 0 || ts.tv_sec > (time_t)(INT64_MAX / 1000000000)) return INT64_MAX;
+    return (int64_t)ts.tv_sec * INT64_C(1000000000) + (int64_t)ts.tv_nsec;
+#endif
 }
 
 int64_t keel_vthread_isolated_create(int64_t workers, int64_t max_tasks) {
@@ -546,14 +603,13 @@ int64_t keel_fs_os_mkdir_all(int64_t fs, const char* path) {
 
 const char* keel_fs_os_temp_dir(int64_t fs) {
     const size_t capacity = 64;
-    char* name = malloc(capacity);
+    char* name = keel_rt_alloc_cstr(capacity - 1);
     if (!name) {
         fs_os_error = KEEL_IO_OTHER;
         return "";
     }
     fs_os_error = keel_osfs_temp_dir((keel_osfs_t*)(intptr_t)fs, name, capacity);
     if (fs_os_error == KEEL_IO_OK) return name;
-    free(name);
     return "";
 }
 
@@ -595,7 +651,7 @@ const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_byt
     /* A file can grow after the size probe. Retry within the caller's bound,
      * keeping each actual read on a single open file. */
     for (;;) {
-        char* data = malloc(capacity + 1);
+        char* data = keel_rt_alloc_cstr(capacity);
         if (!data) {
             fs_os_error = KEEL_IO_OTHER;
             return "";
@@ -610,7 +666,7 @@ const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_byt
                 return data;
             }
         }
-        free(data);
+        if (!keel_mem_has_scoped_arena()) free(data);
         if (fs_os_error != KEEL_IO_LIMIT_EXCEEDED || capacity == limit) return "";
         size_t growth = capacity ? capacity : 1;
         capacity += growth < limit - capacity ? growth : limit - capacity;

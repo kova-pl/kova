@@ -127,11 +127,27 @@ const char* keel_fs_os_temp_dir(int64_t fs);
 int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* content);
 int64_t keel_fs_os_write_bytes_atomic(int64_t fs, const char* path, int64_t bytes_handle);
 const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_bytes);
+int64_t keel_fs_os_exists(int64_t fs, const char* path);
+int64_t keel_fs_os_is_dir(int64_t fs, const char* path);
+int64_t keel_fs_os_is_file(int64_t fs, const char* path);
+/* Rename within the capability root. Returns a KEEL_IO_* status. */
+int64_t keel_fs_os_rename(int64_t fs, const char* from, const char* to);
+/* Sorted direct entry names, newline separated, in the active arena when one
+ * is scoped; otherwise the caller owns the returned bytes. */
+const char* keel_fs_os_read_dir(int64_t fs, const char* path);
 int64_t keel_fs_os_remove(int64_t fs, const char* path);
 void keel_fs_os_destroy(int64_t fs);
 /* Read immediately after open/read/temp_dir without an intervening suspension.
  * Empty files return "" with KEEL_IO_OK. Strings outlive the Fs handle. */
 int64_t keel_fs_os_last_err(void);
+
+int64_t keel_os_args_count(void);
+const char* keel_os_arg(int64_t index);
+const char* keel_os_cwd(void);
+int64_t keel_os_pid(void);
+void keel_os_exit(int64_t code);
+/* POSIX CLOCK_REALTIME / Windows FILETIME converted to Unix epoch ns. */
+int64_t keel_wall_now_ns(void);
 
 #ifdef __cplusplus
 }

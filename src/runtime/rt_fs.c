@@ -12,6 +12,7 @@
 #include <winternl.h>
 #include <wchar.h>
 #else
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -1141,6 +1142,168 @@ keel_io_err_t keel_osfs_temp_dir(keel_osfs_t* fs, char* out_path, size_t capacit
         return result;
     }
     return KEEL_IO_WOULD_BLOCK;
+}
+
+/* 0 = missing, 1 = regular file, 2 = directory. Symlinks are rejected. */
+static keel_io_err_t osfs_entry_kind(keel_osfs_root_t* root, osfs_handle_t parent,
+                                     char* relative, const char* name, int* kind) {
+#if defined(_WIN32)
+    (void)relative;
+    osfs_handle_t handle;
+    bool is_dir;
+    keel_io_err_t result = osfs_nt_child(root, parent, name, FILE_READ_ATTRIBUTES,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       OSFS_NT_OPEN, OSFS_NT_OPEN_REPARSE, &handle, &is_dir);
+    if (result != KEEL_IO_OK) return result;
+    osfs_close(handle);
+    *kind = is_dir ? 2 : 1;
+    return KEEL_IO_OK;
+#else
+    keel_io_err_t result = osfs_check_parent(root, parent, relative, name);
+    if (result != KEEL_IO_OK) return result;
+    struct stat stat;
+    if (fstatat(parent, name, &stat, AT_SYMLINK_NOFOLLOW) != 0) return osfs_error(errno);
+    if (S_ISLNK(stat.st_mode)) return KEEL_IO_PERMISSION_DENIED;
+    if (S_ISDIR(stat.st_mode)) *kind = 2;
+    else if (S_ISREG(stat.st_mode)) *kind = 1;
+    else *kind = 0;
+    return KEEL_IO_OK;
+#endif
+}
+
+static keel_io_err_t osfs_kind(keel_osfs_t* fs, keel_path_view_t path, int* kind) {
+    *kind = 0;
+    osfs_walk_t walk = {0};
+    keel_io_err_t result = osfs_walk(fs, path, false, &walk);
+    if (result == KEEL_IO_OK)
+        result = osfs_entry_kind(walk.root, walk.parent, walk.storage, walk.leaf, kind);
+    osfs_walk_close(&walk);
+    if (result == KEEL_IO_NOT_FOUND) result = KEEL_IO_OK;
+    return result;
+}
+
+int64_t keel_fs_os_exists(int64_t fs, const char* path) {
+    if (!fs || !path) return 0;
+    int kind;
+    keel_path_view_t view = {.ptr = path, .len = strlen(path)};
+    return osfs_kind((keel_osfs_t*)(intptr_t)fs, view, &kind) == KEEL_IO_OK && kind != 0;
+}
+
+int64_t keel_fs_os_is_dir(int64_t fs, const char* path) {
+    if (!fs || !path) return 0;
+    int kind;
+    keel_path_view_t view = {.ptr = path, .len = strlen(path)};
+    return osfs_kind((keel_osfs_t*)(intptr_t)fs, view, &kind) == KEEL_IO_OK && kind == 2;
+}
+
+int64_t keel_fs_os_is_file(int64_t fs, const char* path) {
+    if (!fs || !path) return 0;
+    int kind;
+    keel_path_view_t view = {.ptr = path, .len = strlen(path)};
+    return osfs_kind((keel_osfs_t*)(intptr_t)fs, view, &kind) == KEEL_IO_OK && kind == 1;
+}
+
+int64_t keel_fs_os_rename(int64_t fs, const char* from, const char* to) {
+    if (!fs || !from || !to) return KEEL_IO_OTHER;
+    keel_osfs_t* handle = (keel_osfs_t*)(intptr_t)fs;
+    keel_path_view_t source = {.ptr = from, .len = strlen(from)};
+    keel_path_view_t target = {.ptr = to, .len = strlen(to)};
+    osfs_walk_t source_walk = {0}, target_walk = {0};
+    keel_io_err_t result = osfs_walk(handle, source, false, &source_walk);
+    if (result == KEEL_IO_OK) result = osfs_walk(handle, target, false, &target_walk);
+    if (result == KEEL_IO_OK) {
+#if defined(_WIN32)
+        osfs_handle_t file;
+        bool is_dir;
+        result = osfs_nt_child(source_walk.root, source_walk.parent, source_walk.leaf, DELETE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              OSFS_NT_OPEN, OSFS_NT_OPEN_REPARSE, &file, &is_dir);
+        if (result == KEEL_IO_OK) {
+            result = osfs_replace(source_walk.root, file, target_walk.parent, target_walk.leaf,
+                                  NULL, NULL);
+            osfs_close(file);
+        }
+#else
+        result = osfs_check_parent(source_walk.root, source_walk.parent, source_walk.storage,
+                                   source_walk.leaf);
+        if (result == KEEL_IO_OK)
+            result = osfs_check_parent(target_walk.root, target_walk.parent, target_walk.storage,
+                                       target_walk.leaf);
+        if (result == KEEL_IO_OK &&
+            renameat(source_walk.parent, source_walk.leaf, target_walk.parent, target_walk.leaf) != 0)
+            result = osfs_error(errno);
+#endif
+    }
+    osfs_walk_close(&source_walk);
+    osfs_walk_close(&target_walk);
+    return result;
+}
+
+#if !defined(_WIN32)
+static int osfs_name_compare(const void* left, const void* right) {
+    return strcmp(*(const char* const*)left, *(const char* const*)right);
+}
+#endif
+
+const char* keel_fs_os_read_dir(int64_t fs, const char* path) {
+    if (!fs || !path) return "";
+#if defined(_WIN32)
+    (void)path;
+    return "";
+#else
+    keel_path_view_t view = {.ptr = path, .len = strlen(path)};
+    osfs_walk_t walk = {0};
+    keel_io_err_t result = osfs_walk((keel_osfs_t*)(intptr_t)fs, view, false, &walk);
+    if (result != KEEL_IO_OK) {
+        osfs_walk_close(&walk);
+        return "";
+    }
+    osfs_handle_t dir;
+    result = osfs_open_dir(walk.root, walk.parent, walk.leaf, walk.storage, &dir);
+    osfs_walk_close(&walk);
+    if (result != KEEL_IO_OK) return "";
+    DIR* stream = fdopendir(dir);
+    if (!stream) {
+        osfs_close(dir);
+        return "";
+    }
+    char** names = NULL;
+    size_t count = 0, capacity = 0, total = 0;
+    for (;;) {
+        struct dirent* entry = readdir(stream);
+        if (!entry) break;
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        size_t len = strlen(entry->d_name);
+        if (count == capacity) {
+            size_t next = capacity ? capacity * 2 : 16;
+            char** grown = realloc(names, next * sizeof(*grown));
+            if (!grown) break;
+            names = grown;
+            capacity = next;
+        }
+        names[count] = malloc(len + 1);
+        if (!names[count]) break;
+        memcpy(names[count], entry->d_name, len + 1);
+        ++count;
+        total += len + 1;
+    }
+    closedir(stream);
+    if (count) qsort(names, count, sizeof(*names), osfs_name_compare);
+    char* out = keel_rt_alloc_cstr(total);
+    if (out) {
+        char* dest = out;
+        for (size_t i = 0; i < count; ++i) {
+            size_t len = strlen(names[i]);
+            memcpy(dest, names[i], len);
+            dest += len;
+            *dest++ = '\n';
+        }
+        *dest = '\0';
+    }
+    for (size_t i = 0; i < count; ++i) free(names[i]);
+    free(names);
+    return out ? out : "";
+#endif
 }
 
 static keel_io_err_t osfs_read_bounded(void* ctx, keel_path_view_t path, uint8_t* data,

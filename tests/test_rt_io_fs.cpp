@@ -1,6 +1,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_io.h"
+#include "keel/runtime/rt_keel_abi.h"
 
 #include <array>
 #include <atomic>
@@ -27,6 +28,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
+
+extern "C" void* keel_arena_create(int64_t capacity);
+extern "C" void keel_arena_destroy(void* arena);
 
 namespace {
 
@@ -1035,6 +1039,48 @@ std::string bounded_read(keel_fs_t fs, std::string_view path) {
     return {reinterpret_cast<const char*>(buffer.data()), n};
 }
 
+void test_fs_os_scalars_and_scoped_strings() {
+    FsFixture fixture;
+    int64_t fs = keel_fs_os_open(path_utf8(fixture.root).c_str());
+    require(fs != 0, "open scalar filesystem capability");
+    require(keel_fs_os_exists(fs, "missing") == 0 && keel_fs_os_is_file(fs, "missing") == 0,
+            "missing entries are absent");
+    require(keel_fs_os_mkdir_all(fs, "nested") == KEEL_IO_OK &&
+                keel_fs_os_write_atomic(fs, "nested/a.txt", "hello") == KEEL_IO_OK,
+            "create scalar filesystem entries");
+    require(keel_fs_os_exists(fs, "nested") == 1 && keel_fs_os_is_dir(fs, "nested") == 1 &&
+                keel_fs_os_exists(fs, "nested/a.txt") == 1 &&
+                keel_fs_os_is_file(fs, "nested/a.txt") == 1 &&
+                keel_fs_os_is_dir(fs, "nested/a.txt") == 0,
+            "scalar existence and type probes agree");
+    require(keel_fs_os_rename(fs, "nested/a.txt", "nested/b.txt") == KEEL_IO_OK &&
+                !keel_fs_os_exists(fs, "nested/a.txt") && keel_fs_os_is_file(fs, "nested/b.txt"),
+            "scalar rename moves the entry");
+
+    auto* arena = static_cast<keel_chunk_mgr_t*>(keel_arena_create(KEEL_CHUNK_SIZE));
+    keel_mem_push(arena);
+    const char* text = keel_fs_os_read_string(fs, "nested/b.txt", 64);
+    require(std::strcmp(text, "hello") == 0 &&
+                keel_chunk_validate({const_cast<char*>(text), arena->generation}),
+            "scoped read_string uses the active arena");
+    const char* entries = keel_fs_os_read_dir(fs, "nested");
+    require(std::strcmp(entries, "b.txt\n") == 0 &&
+                keel_chunk_validate({const_cast<char*>(entries), arena->generation}),
+            "scoped read_dir is sorted and arena-allocated");
+    keel_mem_pop();
+    keel_arena_destroy(arena);
+    require(!keel_chunk_validate({const_cast<char*>(entries), arena->generation}),
+            "scoped fs strings retire with the arena");
+
+    const char* cwd = keel_os_cwd();
+    require(cwd && *cwd && std::strlen(cwd) > 1, "report the current working directory");
+    std::free(const_cast<char*>(cwd));
+    require(keel_os_pid() > 0 && keel_wall_now_ns() > 1'700'000'000'000'000'000LL,
+            "report pid and wall-clock nanoseconds");
+    require(keel_os_args_count() >= 0, "argument count is always available");
+    keel_fs_os_destroy(fs);
+}
+
 void test_osfs_and_mounts() {
     FsFixture fixture;
     auto* os = &fixture.os;
@@ -1378,6 +1424,7 @@ int main() {
     test_offload_deadlines();
     test_single_carrier_destroy();
     test_legacy_offload();
+    test_fs_os_scalars_and_scoped_strings();
     test_osfs_and_mounts();
     test_osfs_confinement();
 #if defined(__APPLE__) || defined(__linux__)

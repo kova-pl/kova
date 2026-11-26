@@ -297,14 +297,9 @@ static int64_t wire_open(int64_t fd, int64_t tls, const char* host, http_peer_t*
     if (host_size > HTTP_HEAD_LIMIT - sizeof("Host: []:")) goto failed;
     http_wire_t* wire = malloc(sizeof(*wire) + (host ? host_size + sizeof("Host: []:") : sizeof("Host: 127.0.0.1:")));
     if (!wire) goto failed;
+    /* The wire keeps its own frame buffer and reads/writes the fd directly;
+     * allocating the legacy HTTP writer here wasted ~48 KiB per connection. */
     wire->tcp_writer = 0;
-    if (!tls && !peer) {
-        wire->tcp_writer = keel_http_conn_create(fd);
-        if (!wire->tcp_writer) {
-            free(wire);
-            return 0; /* The legacy writer closed fd on failure. */
-        }
-    }
     wire->fd = fd;
     wire->tls = tls;
     wire->peer = peer;
