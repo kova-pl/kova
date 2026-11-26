@@ -11,6 +11,12 @@ pub enum SqlErr {
     Runtime(SqlRuntimeErr),
 }
 
+impl SqlErr {
+    pub fn from(err: SqlRuntimeErr) -> SqlErr {
+        return SqlErr.Runtime(err)
+    }
+}
+
 fn is_ident_start(ch: i64) -> bool {
     return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
 }
@@ -44,6 +50,7 @@ pub fn sql_build_select_eq_i64(table: String, col: String, filter_col: String, v
     let _c = try sql_validate_ident(col)
     let _f = try sql_validate_ident(filter_col)
     let h = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(h) } }
     unsafe {
         keel_buf_push_str(h, "SELECT ")
         keel_buf_push_str(h, col)
@@ -54,7 +61,7 @@ pub fn sql_build_select_eq_i64(table: String, col: String, filter_col: String, v
         keel_buf_push_str(h, " = ")
         keel_buf_push_i64(h, val)
     }
-    return Ok(unsafe { keel_buf_as_str(h) })
+    return Ok(unsafe { keel_buf_as_str(h) } ++ "")
 }
 
 // Polymorphic SQL driver interface (`dyn SqlDriver`)
@@ -285,9 +292,9 @@ pub fn db_pool_open(driver: dyn DbDriver, max_connections: i64) -> Result[DbPool
 
 impl DbPool {
     pub fn acquire(self) -> Result[DbConn, DbErr] {
-        if self.state[0].closed { return Err(DbErr.PoolClosed) }
         self.gate.lock()
         defer self.gate.unlock()
+        if self.state[0].closed { return Err(DbErr.PoolClosed) }
         return self.acquire_locked()
     }
 
@@ -344,20 +351,20 @@ impl DbPool {
     }
 
     pub fn release(self, lease: DbConn) -> Result[void, DbErr] {
-        if self.state[0].closed { return Err(DbErr.PoolClosed) }
         self.gate.lock()
         defer self.gate.unlock()
+        if self.state[0].closed { return Err(DbErr.PoolClosed) }
         if !self.valid_lease(lease, DbSlotState.Leased) { return Err(DbErr.InvalidLease) }
         self.release_locked(lease.slot)
         return Ok(void)
     }
 
     pub fn stats(self) -> DbPoolStats {
+        self.gate.lock()
+        defer self.gate.unlock()
         if self.state[0].closed {
             return DbPoolStats { active: 0, idle: 0, max_connections: self.max_connections }
         }
-        self.gate.lock()
-        defer self.gate.unlock()
         return DbPoolStats {
             active: self.state[0].active, idle: self.state[0].idle, max_connections: self.max_connections,
         }
@@ -371,9 +378,9 @@ impl DbPool {
     }
 
     fn exec_lease(self, lease: DbConn, query: SqlQuery, state: DbSlotState, invalid: DbErr) -> Result[i64, DbErr] {
-        if self.state[0].closed { return Err(DbErr.PoolClosed) }
         self.gate.lock()
         defer self.gate.unlock()
+        if self.state[0].closed { return Err(DbErr.PoolClosed) }
         if !self.valid_lease(lease, state) { return Err(invalid) }
         let _count = try sql_validate_query(query)
         let driver = self.driver
@@ -387,6 +394,10 @@ impl DbPool {
     pub fn close(self) -> Result[void, DbErr] {
         if self.state[0].closed { return Ok(void) }
         self.gate.lock()
+        if self.state[0].closed {
+            self.gate.unlock()
+            return Ok(void)
+        }
         if self.state[0].active != 0 {
             self.gate.unlock()
             return Err(DbErr.PoolBusy)
@@ -414,9 +425,9 @@ pub struct DbTx {
 
 impl DbTx {
     pub fn begin(pool: DbPool) -> Result[DbTx, DbErr] {
-        if pool.state[0].closed { return Err(DbErr.PoolClosed) }
         pool.gate.lock()
         defer pool.gate.unlock()
+        if pool.state[0].closed { return Err(DbErr.PoolClosed) }
         let lease = try pool.acquire_locked()
         let driver = pool.driver
         driver.begin(lease.slot[0].handle) catch |error| {
@@ -442,9 +453,9 @@ impl DbTx {
     fn finish(self, commit: bool) -> Result[void, DbErr] {
         let pool = self.pool
         let lease = self.lease
-        if pool.state[0].closed { return Err(DbErr.TransactionClosed) }
         pool.gate.lock()
         defer pool.gate.unlock()
+        if pool.state[0].closed { return Err(DbErr.TransactionClosed) }
         if !pool.valid_lease(lease, DbSlotState.Transaction) { return Err(DbErr.TransactionClosed) }
         let driver = pool.driver
         let handle = lease.slot[0].handle
@@ -611,6 +622,12 @@ impl SqlStmt {
     pub fn bind_text(self, idx: i64, value: String) -> Result[void, SqlRuntimeErr] {
         unsafe { keel_sql_stmt_bind_text(self.handle, idx, value) }
         return sql_runtime_result()
+    }
+
+    // The embedded runtime stores BOOL values as i64 0/1 and coerces them at
+    // execution time.
+    pub fn bind_bool(self, idx: i64, value: bool) -> Result[void, SqlRuntimeErr] {
+        return self.bind_i64(idx, if value { 1 } else { 0 })
     }
 
     pub fn exec(self) -> Result[i64, SqlRuntimeErr] {
