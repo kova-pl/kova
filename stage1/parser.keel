@@ -6692,17 +6692,23 @@ fn parse_builder_method(st: CompilerState, pos: i64, index: i64) -> String {
 }
 
 fn builder_assign(st: CompilerState, pos: i64, builder: i64, owner: i64, depth: i64, field: i64, value: String) {
-    let slot: i64 = meta_builder_local_find(st, builder, field)
-    if slot >= 0 {
-        let id: i64 = meta_binding_index(st, slot, 4)
-        emit_stmt(st, "SET", "set", " (var " ++ var_kir_name(st, id) ++ ") " ++ value)
-        ivec_set(st.array_accessors, meta_binding_slot(st, slot, 5), 1)
-        return
-    }
     if read_state_cell(st.scope_depth) != depth {
         report_error_at(st, pos, "E0816",
             "builder field `" ++ svec_get(member_names(st, owner), field) ++
             "` must be initialized in the builder's enclosing block")
+        return
+    }
+    let slot: i64 = meta_builder_local_find(st, builder, field)
+    if slot >= 0 {
+        let id: i64 = meta_binding_index(st, slot, 4)
+        let name: String = var_kir_name(st, id)
+        if meta_binding_index(st, slot, 6) == 0 {
+            emit_stmt(st, "LET", "let", " " ++ name ++ " " ++ ty_to_kir(st, meta_field_type(st, owner, field)) ++ " " ++ value)
+            ivec_set(st.array_accessors, meta_binding_slot(st, slot, 6), 1)
+        } else {
+            emit_stmt(st, "SET", "set", " (var " ++ name ++ ") " ++ value)
+        }
+        ivec_set(st.array_accessors, meta_binding_slot(st, slot, 5), 1)
         return
     }
     let name: String = "__keel_bld_" ++ i64_text(builder) ++ "_f" ++ i64_text(field)
@@ -6780,12 +6786,15 @@ fn parse_builder_decl(st: CompilerState, name_pos: i64, annotated: i64) {
     let mut i: i64 = 0
     while i < svec_len(names) {
         let zero: String = meta_zero_value(st, ivec_get(types, i), 0)
+        let local: String = "__keel_bld_" ++ i64_text(name_pos) ++ "_f" ++ i64_text(i)
+        let mut emitted: i64 = 0
         if !str_eq(zero, "") {
-            let local: String = "__keel_bld_" ++ i64_text(name_pos) ++ "_f" ++ i64_text(i)
             emit_stmt(st, "LET", "let", " " ++ local ++ " " ++ ty_to_kir(st, ivec_get(types, i)) ++ " " ++ zero)
-            let id: i64 = meta_reg_local(st, name_pos, local, ivec_get(types, i), 1)
-            meta_binding_push(st, 0, META_BUILDER_LOCAL, name_pos, i, id, 0)
+            emitted = 1
         }
+        let id: i64 = meta_reg_local(st, name_pos, local, ivec_get(types, i), 1)
+        let slot: i64 = meta_binding_push(st, 0, META_BUILDER_LOCAL, name_pos, i, id, 0)
+        ivec_set(st.array_accessors, meta_binding_slot(st, slot, 6), emitted)
         i += 1
     }
     set_last_ty(st, ty)
