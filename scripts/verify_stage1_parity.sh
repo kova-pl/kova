@@ -607,6 +607,22 @@ verify_wa55_kir_locs() (
     grep -q '^; @loc 0 ' locs1.kir || exit 1
 )
 
+verify_wb56_bmeta_composites() (
+    local fixture="$fixtures/wb56_bmeta_composites"
+    local package_dir=wb56-bmeta
+    mkdir -- "$package_dir" || exit 1
+    cp -- "$fixture/upstream.keel" "$package_dir/producer.keel" || exit 1
+    "$stage1" check "$package_dir/producer.keel" --emit-bmeta > "$package_dir/wb56_producer.bmeta" || exit 1
+    "$stage1" check "$package_dir/producer.keel" --emit-bmeta > "$package_dir/wb56_producer_again.bmeta" || exit 1
+    cmp -s "$package_dir/wb56_producer.bmeta" "$package_dir/wb56_producer_again.bmeta" || exit 1
+    grep -q '"consts":\[' "$package_dir/wb56_producer.bmeta" || exit 1
+    grep -q '"name":"WINDOWS"' "$package_dir/wb56_producer.bmeta" || exit 1
+    grep -q '"name":"TABLE"' "$package_dir/wb56_producer.bmeta" || exit 1
+    cp -- "$fixture/downstream.keel" "$package_dir/" || exit 1
+    cd -- "$package_dir" || exit 1
+    "$stage1" run downstream.keel >/dev/null 2>&1 || exit 1
+)
+
 verify_stage1_v02() {
     verify_stage1_v02_case run lang1_slicing_intrinsics.keel
     verify_stage1_v02_case run v02_neg_string_slice_bounds.keel 'slice range out of bounds'
@@ -642,6 +658,16 @@ verify_stage1_v02() {
     verify_stage1_v02_case check wa55_neg_comptime_shift_u32.keel E0813
     verify_stage1_v02_case check wa55_neg_comptime_depth.keel E0813
     verify_stage1_v02_case check wa55_neg_comptime_private_noncomptime.keel E0811
+    verify_stage1_v02_case run wb56_pos_comptime_result_struct.keel
+    verify_stage1_v02_case run wb56_pos_comptime_crc_table.keel
+    verify_stage1_v02_case run wb56_pos_comptime_composites.keel
+    verify_stage1_v02_case check wb56_neg_comptime_unique.keel E0811
+    verify_stage1_v02_case check wb56_neg_comptime_view.keel E0811
+    verify_stage1_v02_case check wb56_neg_comptime_new.keel E0812
+    verify_stage1_v02_case check wb56_neg_comptime_ref.keel E0812
+    verify_stage1_v02_case check wb56_neg_comptime_quota.keel E0813
+    verify_stage1_v02_case check wb56_neg_comptime_index_bounds.keel E0813
+    verify_stage1_v02_case check wb56_neg_comptime_err.keel E0814
 
     ((total += 1))
     if verify_wa55_bmeta_closure; then
@@ -655,6 +681,13 @@ verify_stage1_v02() {
         printf 'PASS Stage-1 wa55_kir_locs\n'
     else
         printf 'FAIL Stage-1 wa55_kir_locs\n' >&2
+        ((failures += 1))
+    fi
+    ((total += 1))
+    if verify_wb56_bmeta_composites; then
+        printf 'PASS Stage-1 wb56_bmeta_composites\n'
+    else
+        printf 'FAIL Stage-1 wb56_bmeta_composites\n' >&2
         ((failures += 1))
     fi
 }
