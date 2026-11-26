@@ -267,8 +267,9 @@ struct BaselineLedger {
     }
     std::ostringstream text;
     text << input.rdbuf();
+    const auto contents = text.str();
     try {
-        const auto root = sema::JsonReader(text.str()).read();
+        const auto root = sema::JsonReader(contents).read();
         if (!std::holds_alternative<sema::Json::Object>(root.value)) {
             error = path.string() + ": baseline root must be a JSON object";
             return false;
