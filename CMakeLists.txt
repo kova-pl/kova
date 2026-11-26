@@ -107,6 +107,7 @@ add_library(keel_rt STATIC
     src/runtime/rt_io.c
     src/runtime/rt_fs.c
     src/runtime/rt_debug.c
+    src/runtime/rt_sql.c
 )
 target_include_directories(keel_rt PUBLIC include)
 set_target_properties(keel_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -342,6 +343,7 @@ keel_add_runtime_test(sync)
 keel_add_runtime_test(io_fs)
 keel_add_runtime_test(core_mem)
 keel_add_runtime_test(debug)
+keel_add_runtime_test(sql)
 
 add_executable(keelc_tooling_ffi_tests tests/test_tooling_ffi.cpp)
 target_link_libraries(keelc_tooling_ffi_tests PRIVATE keel_driver)
