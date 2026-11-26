@@ -43,6 +43,30 @@ impl LogFields {
         return LogFields { head: Some(field), size: self.size + 1 }
     }
 
+    pub fn str(self, key: String, val: String) -> LogFields {
+        return self.field(key, LogValue.Text(val))
+    }
+
+    pub fn int(self, key: String, val: i64) -> LogFields {
+        return self.field(key, LogValue.Int(val))
+    }
+
+    pub fn bool_val(self, key: String, val: bool) -> LogFields {
+        return self.field(key, LogValue.Bool(val))
+    }
+
+    // Extra fields override matching keys without mutating either input.
+    pub fn merge(self, extra: LogFields) -> LogFields {
+        let mut merged = self
+        let mut cursor = obs_reverse_fields(extra.head)
+        while true {
+            let node = cursor orelse { return merged }
+            merged = merged.field(node.key, node.value)
+            cursor = node.next
+        }
+        return merged
+    }
+
     fn is_latest(self, key: String, sequence: i64) -> bool {
         let mut cursor = self.head
         while true {
@@ -54,6 +78,18 @@ impl LogFields {
         }
         return false
     }
+}
+
+fn obs_reverse_fields(mut cursor: Option[ref LogFieldNode]) -> Option[ref LogFieldNode] {
+    let mut reversed: Option[ref LogFieldNode] = None
+    while true {
+        let node = cursor orelse { return reversed }
+        reversed = Some(new LogFieldNode {
+            key: node.key, value: node.value, sequence: node.sequence, next: reversed,
+        })
+        cursor = node.next
+    }
+    return reversed
 }
 
 fn level_rank(level: LogLevel) -> i64 {
@@ -113,15 +149,25 @@ fn write_json_value(buffer: i64, value: LogValue) -> void {
 
 pub struct Logger {
     minimum: LogLevel,
+    base_fields: LogFields,
 }
 
 impl Logger {
     pub fn create(minimum: LogLevel) -> Logger {
-        return Logger { minimum: minimum }
+        return Logger { minimum: minimum, base_fields: LogFields.empty() }
     }
 
     pub fn enabled(self, level: LogLevel) -> bool {
         return level_rank(level) >= level_rank(self.minimum)
+    }
+
+    // Bind fields once, like slog.With or zap.With.
+    pub fn with_fields(self, fields: LogFields) -> Logger {
+        return Logger { minimum: self.minimum, base_fields: self.base_fields.merge(fields) }
+    }
+
+    pub fn with_span(self, span: Span) -> Logger {
+        return self.with_fields(span.log_fields())
     }
 
     // Returns a single newline-terminated JSON record, or "" below the
@@ -130,6 +176,7 @@ impl Logger {
         if !self.enabled(level) {
             return ""
         }
+        let merged_fields = self.base_fields.merge(fields)
         let buffer = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buffer) } }
         unsafe { keel_buf_push_str(buffer, "{\"level\":") }
@@ -137,11 +184,11 @@ impl Logger {
         unsafe { keel_buf_push_str(buffer, ",\"msg\":") }
         write_json_string(buffer, msg)
         unsafe { keel_buf_push_str(buffer, ",\"fields\":{") }
-        let mut cursor = fields.head
+        let mut cursor = merged_fields.head
         let mut first = true
         while true {
             let node = cursor orelse { break }
-            if fields.is_latest(node.key, node.sequence) {
+            if merged_fields.is_latest(node.key, node.sequence) {
                 if !first {
                     unsafe { keel_buf_push_byte(buffer, 44) }
                 }
@@ -155,22 +202,96 @@ impl Logger {
         unsafe { keel_buf_push_str(buffer, "}}\n") }
         return unsafe { keel_buf_as_str(buffer) } ++ ""
     }
+
+    pub fn debug_line(self, msg: String, fields: LogFields) -> String {
+        return self.log_line(LogLevel.Debug, msg, fields)
+    }
+
+    pub fn info_line(self, msg: String, fields: LogFields) -> String {
+        return self.log_line(LogLevel.Info, msg, fields)
+    }
+
+    pub fn warn_line(self, msg: String, fields: LogFields) -> String {
+        return self.log_line(LogLevel.Warn, msg, fields)
+    }
+
+    pub fn error_line(self, msg: String, fields: LogFields) -> String {
+        return self.log_line(LogLevel.Error, msg, fields)
+    }
+
+    pub fn debug(self, msg: String, fields: LogFields) -> void {
+        if !self.enabled(LogLevel.Debug) { return }
+        print_str(self.log_line(LogLevel.Debug, msg, fields))
+    }
+
+    pub fn info(self, msg: String, fields: LogFields) -> void {
+        if !self.enabled(LogLevel.Info) { return }
+        print_str(self.log_line(LogLevel.Info, msg, fields))
+    }
+
+    pub fn warn(self, msg: String, fields: LogFields) -> void {
+        if !self.enabled(LogLevel.Warn) { return }
+        print_str(self.log_line(LogLevel.Warn, msg, fields))
+    }
+
+    pub fn error(self, msg: String, fields: LogFields) -> void {
+        if !self.enabled(LogLevel.Error) { return }
+        print_str(self.log_line(LogLevel.Error, msg, fields))
+    }
+
+    pub fn debug_msg(self, msg: String) -> void {
+        self.debug(msg, LogFields.empty())
+    }
+
+    pub fn info_msg(self, msg: String) -> void {
+        self.info(msg, LogFields.empty())
+    }
+
+    pub fn warn_msg(self, msg: String) -> void {
+        self.warn(msg, LogFields.empty())
+    }
+
+    pub fn error_msg(self, msg: String) -> void {
+        self.error(msg, LogFields.empty())
+    }
 }
 
 pub struct Span {
     pub name: String,
     pub trace_id: String,
     pub span_id: String,
+    pub parent_span_id: String,
     started_ns: i64,
 }
 
 impl Span {
     pub fn start(name: String, trace_id: String, span_id: String) -> Span {
-        return Span { name: name, trace_id: trace_id, span_id: span_id, started_ns: monotonic_now_ns() }
+        return Span {
+            name: name, trace_id: trace_id, span_id: span_id, parent_span_id: "",
+            started_ns: monotonic_now_ns(),
+        }
+    }
+
+    pub fn child(self, name: String, span_id: String) -> Span {
+        return Span {
+            name: name, trace_id: self.trace_id, span_id: span_id, parent_span_id: self.span_id,
+            started_ns: monotonic_now_ns(),
+        }
+    }
+
+    pub fn elapsed_ns(self) -> i64 {
+        return monotonic_now_ns() - self.started_ns
     }
 
     pub fn finish(self) -> i64 {
-        return monotonic_now_ns() - self.started_ns
+        return self.elapsed_ns()
+    }
+
+    pub fn log_fields(self) -> LogFields {
+        return LogFields.empty()
+            .str("trace_id", self.trace_id)
+            .str("span_id", self.span_id)
+            .str("span", self.name)
     }
 }
 
