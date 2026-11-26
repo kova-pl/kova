@@ -143,6 +143,7 @@ std::set<std::string> warning_rules(std::string_view json) {
 constexpr std::string_view kLintMain = R"(package lintdemo.main
 
 import std.math
+import std.io
 import helper
 
 @deprecated(since: "0.1", note: "use fresh")
@@ -202,6 +203,11 @@ void test_lint_detection_and_exit_codes(const std::string& compiler) {
         require(rules.contains(std::string(expected)),
                 "JSON lint output is missing rule " + std::string(expected));
     }
+    for (const auto& warning : document.at("warnings").items()) {
+        if (warning.at("rule").text() == "unused_imports")
+            require(warning.at("message").text().find("std.io") == std::string::npos,
+                    "virtual std.io import must not be reported as unused");
+    }
 
     {
         ScopedDirectory cwd(fixture.path);
@@ -246,6 +252,8 @@ void test_lint_fix(const std::string& compiler) {
     const auto rewritten = read_file(main);
     require(rewritten.find("import std.math") == std::string::npos,
             "unused imports must be removed from disk");
+    require(rewritten.find("import std.io") != std::string::npos,
+            "virtual std.io import must survive lint --fix");
     require(rewritten.find("let mut counter") == std::string::npos,
             "unnecessary mut must be removed from disk");
     require(rewritten.find("\"\" ++") == std::string::npos,
@@ -295,6 +303,17 @@ void test_check_recursive_targets(const std::string& compiler) {
                 document.at("passed").number<int>().value_or(0) == 1 &&
                 document.at("failed").number<int>().value_or(0) == 1,
             "recursive JSON summary is inconsistent");
+
+    const auto routed = keel::driver::detail::run_process(compiler, {"check", "src/..."});
+    require(routed.status == 1 && routed.out.find("checked 2 target(s): 1 passed, 1 failed") !=
+                std::string::npos,
+            "keelc check src/... must route through the multi-target check tool: " + routed.out + routed.err);
+    const auto after_separator = keel::driver::detail::run_process(
+        compiler, {"check", "--", "src/main.keel", "src/nested/bad.keel"});
+    require(after_separator.status == 1 &&
+                after_separator.out.find("checked 2 target(s): 1 passed, 1 failed") != std::string::npos,
+            "check must keep routing multiple positionals after --: " +
+                after_separator.out + after_separator.err);
 }
 
 void test_check_all_targets(const std::string& compiler) {
@@ -361,6 +380,7 @@ void test_check_raw_modes(const std::string& compiler) {
 void test_check_watch(const std::string& compiler) {
     FixtureDirectory fixture;
     const auto source = fixture.path / "main.keel";
+    const auto added = fixture.path / "added.keel";
     fixture.write("main.keel",
         "package watch.main\n"
         "pub fn main() -> i64 {\n"
@@ -368,8 +388,13 @@ void test_check_watch(const std::string& compiler) {
         "    return value\n"
         "}\n");
 
-    std::thread writer([source] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+    std::thread writer([source, added] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(700));
+        std::ofstream added_file(added, std::ios::binary | std::ios::trunc);
+        added_file << "package watch.added\n"
+                      "pub fn added() -> i64 { return 1 }\n";
+        added_file.close();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1300));
         std::ofstream output(source, std::ios::binary | std::ios::trunc);
         output << "package watch.main\n"
                   "pub fn main() -> i64 {\n"
@@ -378,7 +403,7 @@ void test_check_watch(const std::string& compiler) {
                   "}\n";
     });
     const auto watched = run_check(compiler,
-        {source.string(), "--watch", "--watch-cycles=2"});
+        {source.string(), "--watch", "--watch-cycles=3"});
     writer.join();
 
     require(watched.code == 0, "watch must exit 0 after the edited target becomes clean: " +
@@ -388,8 +413,26 @@ void test_check_watch(const std::string& compiler) {
             "watch must delimit changed-file re-checks with a timestamp");
     require(watched.out.find("0 passed, 1 failed") != std::string::npos,
             "watch must report the initial failing check: " + watched.out);
-    require(watched.out.find("1 passed, 0 failed") != std::string::npos,
-            "watch must report the transition to a passing check: " + watched.out);
+    require(watched.out.find(canonical_path(added)) != std::string::npos,
+            "watch must discover a newly created .keel file: " + watched.out);
+    require(watched.out.find("checked 2 target(s): 1 passed, 1 failed") != std::string::npos &&
+                watched.out.find("1 passed, 0 failed") != std::string::npos,
+            "watch must re-check the discovered target and its repaired sibling: " + watched.out);
+}
+
+void test_lint_symlink_dispatch(const std::string& compiler) {
+#if !defined(_WIN32)
+    FixtureDirectory fixture;
+    write_lint_project(fixture);
+    const auto alias = fixture.path / "keel";
+    std::error_code error;
+    fs::create_symlink(compiler, alias, error);
+    if (error) return;
+    const auto result = keel::driver::detail::run_process(
+        alias.string(), {"lint", (fixture.path / "src/main.keel").string()});
+    require(result.status == 0, "symlinked keel binary must still dispatch lint: " +
+            result.out + result.err);
+#endif
 }
 
 }  // namespace
@@ -407,6 +450,7 @@ int main(int argc, char** argv) {
         test_check_all_targets(compiler);
         test_check_raw_modes(compiler);
         test_check_watch(compiler);
+        test_lint_symlink_dispatch(compiler);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

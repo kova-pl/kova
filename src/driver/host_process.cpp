@@ -7,6 +7,18 @@
 extern "C" const char* keel_argv(int64_t index);
 extern "C" int64_t keel_argc();
 
+namespace keel::driver {
+bool check_uses_host_tool_cli(int argc, char** argv);
+}
+
+extern "C" int64_t keel_host_check_uses_tool(int64_t argc) {
+    std::vector<char*> argv;
+    argv.reserve(static_cast<size_t>(argc) + 1);
+    for (int64_t i = 0; i < argc; ++i) argv.push_back(const_cast<char*>(keel_argv(i)));
+    argv.push_back(nullptr);
+    return keel::driver::check_uses_host_tool_cli(static_cast<int>(argc), argv.data()) ? 1 : 0;
+}
+
 extern "C" int64_t keel_host_dispatch_current_tool(int64_t argc) {
     std::vector<char*> argv;
     argv.reserve(static_cast<size_t>(argc) + 1);

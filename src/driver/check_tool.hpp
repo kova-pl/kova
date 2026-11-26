@@ -7,6 +7,8 @@
 
 namespace keel::driver::detail {
 
+inline volatile std::sig_atomic_t watch_stop_requested = 0;
+
 struct CheckOutcome {
     std::string target;
     bool pass = false;
@@ -166,6 +168,16 @@ inline std::map<std::string, FileStamp> collect_stamps(const std::set<std::strin
     std::map<std::string, FileStamp> result;
     for (const auto& path : paths) result.emplace(path, file_stamp(path));
     return result;
+}
+
+inline std::set<std::string> discover_watch_files(const std::set<std::string>& directories) {
+    std::set<std::string> paths;
+    for (const auto& directory : directories) {
+        std::vector<fs::path> found;
+        collect_keel_files(directory, found);
+        for (const auto& path : found) paths.insert(canonical_string(path));
+    }
+    return paths;
 }
 
 inline std::vector<std::string> changed_paths(const std::map<std::string, FileStamp>& previous,
@@ -440,11 +452,33 @@ inline int run_check_cli(int argc, char** argv, const std::string& compiler_exe)
     };
 
     auto watch_paths = detail::initial_watch_paths(discovery.files, discovery.project_root);
+    std::set<std::string> watch_directories;
+    if (!discovery.project_root.empty()) {
+        watch_directories.insert(discovery.project_root);
+    } else {
+        for (const auto& file : discovery.files)
+            watch_directories.insert(std::filesystem::path(file).parent_path().generic_string());
+    }
+    const auto refresh_watch_files = [&] {
+        std::vector<std::string> added;
+        for (auto& path : detail::discover_watch_files(watch_directories)) {
+            if (watch_paths.insert(path).second) added.push_back(path);
+        }
+        for (const auto& path : added) {
+            if (std::filesystem::path(path).extension() == ".keel" &&
+                std::ranges::find(discovery.files, path) == discovery.files.end())
+                discovery.files.push_back(path);
+        }
+        return added;
+    };
+    refresh_watch_files();
     auto stamps = detail::collect_stamps(watch_paths);
 
     auto outcomes = run_cycle(discovery.files, true);
     if (!watch) return detail::count_passed(outcomes) == outcomes.size() ? 0 : 1;
 
+    std::signal(SIGINT, [](int) { detail::watch_stop_requested = 1; });
+    std::signal(SIGTERM, [](int) { detail::watch_stop_requested = 1; });
     detail::WatchDependencies dependencies;
     dependencies.update(outcomes);
     watch_paths = detail::snapshot_watch_paths(outcomes, watch_paths);
@@ -458,15 +492,25 @@ inline int run_check_cli(int argc, char** argv, const std::string& compiler_exe)
     const int limit = watch_once ? 1 : watch_cycles;
     int cycle = 1;
     while (limit == 0 || cycle < limit) {
+        if (detail::watch_stop_requested) return 0;
         std::vector<std::string> changed;
+        std::vector<std::string> new_files;
         while (changed.empty()) {
+            if (detail::watch_stop_requested) return 0;
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            new_files = refresh_watch_files();
             const auto current = detail::collect_stamps(watch_paths);
             changed = detail::changed_paths(stamps, current);
             if (!changed.empty()) stamps = current;
         }
 
         auto affected = dependencies.affected(changed);
+        for (const auto& path : new_files) {
+            if (std::ranges::find(changed, path) != changed.end())
+                affected.push_back(path);
+        }
+        std::ranges::sort(affected);
+        affected.erase(std::unique(affected.begin(), affected.end()), affected.end());
         if (affected.empty()) affected = discovery.files;
         auto updated = run_cycle(affected, true, detail::format_timestamp(), &changed);
         for (const auto& outcome : updated) {

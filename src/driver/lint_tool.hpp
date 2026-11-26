@@ -25,8 +25,12 @@
 #include <utility>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <process.h>
+#include <windows.h>
+#else
 #include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 namespace keel::driver::detail {
@@ -520,8 +524,17 @@ inline bool validate_candidate(const std::string& entry,
 }
 
 inline bool atomic_write_file(const fs::path& path, std::string_view content) {
+    static std::atomic<std::uint64_t> sequence{0};
+    const auto id = sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+#if defined(_WIN32)
+    const auto process = static_cast<long long>(_getpid());
+#else
+    const auto process = static_cast<long long>(getpid());
+#endif
     auto temporary = path;
-    temporary += ".keel-lint-tmp-" + std::to_string(next_temp_id());
+    temporary += ".keel-lint-" + std::to_string(process) + "-" +
+        std::to_string(static_cast<unsigned long long>(stamp)) + "-" + std::to_string(id) + ".tmp";
     {
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
         output.write(content.data(), static_cast<std::streamsize>(content.size()));
@@ -534,15 +547,20 @@ inline bool atomic_write_file(const fs::path& path, std::string_view content) {
     }
     std::error_code error;
 #if defined(_WIN32)
-    fs::remove(path, error);
-    error.clear();
-#endif
+    if (!MoveFileExW(temporary.c_str(), path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::error_code ignored;
+        fs::remove(temporary, ignored);
+        return false;
+    }
+#else
     fs::rename(temporary, path, error);
     if (error) {
         std::error_code ignored;
         fs::remove(temporary, ignored);
         return false;
     }
+#endif
     return true;
 }
 
@@ -817,7 +835,7 @@ inline int run_lint_cli(int argc, char** argv) {
     const std::set<std::string> targets(discovery.files.begin(), discovery.files.end());
 
     std::string compiler;
-    if (argc > 0 && detail::is_keel_compiler(argv[0] ? argv[0] : ""))
+    if (argc > 0 && (has_stage1_analyzer() || detail::is_keel_compiler(argv[0] ? argv[0] : "")))
         compiler = argv[0];
 
     std::size_t applied = 0;

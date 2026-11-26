@@ -27,6 +27,7 @@ int64_t keel_backend_run(const char* executable, const char* const* args, int64_
 
 int64_t keel_host_dispatch_tool(int argc, char** argv);
 int64_t keel_host_dispatch_current_tool(int64_t argc);
+int64_t keel_host_check_uses_tool(int64_t argc);
 int64_t keel_host_run(const char* executable, int64_t args_start, const char* working_directory);
 const char* keel_host_executable_suffix(void);
 int64_t keel_host_create_output_directory(const char* path);

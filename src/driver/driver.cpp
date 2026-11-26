@@ -102,14 +102,28 @@ bool check_uses_host_tool(int argc, char** argv) {
     int positionals = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string_view argument = argv[i] ? argv[i] : "";
+        if (argument == "--") {
+            for (++i; i < argc; ++i) {
+                const std::string_view input = argv[i] ? argv[i] : "";
+                if (is_check_positional(input)) ++positionals;
+            }
+            break;
+        }
         if (argument == "--all-targets" || argument == "--watch" || argument == "--watch-once" ||
-            argument.starts_with("--watch-cycles=") || argument == "./...")
+            argument.starts_with("--watch-cycles=") || argument == "..." ||
+            argument.ends_with("/..."))
             watch_or_all = true;
         if (argument == "-o" || argument == "--format") {
             ++i;
             continue;
         }
-        if (is_check_positional(argument)) ++positionals;
+        if (is_check_positional(argument)) {
+            ++positionals;
+            std::error_code error;
+            if (std::filesystem::is_directory(argument, error) &&
+                !std::filesystem::is_regular_file(std::filesystem::path(argument) / "keel.mod", error))
+                watch_or_all = true;
+        }
     }
     return watch_or_all || positionals > 1;
 }
@@ -118,12 +132,6 @@ std::string dispatch_executable_path(int argc, char** argv) {
     const char* invoked = argc > 0 ? argv[0] : nullptr;
     const auto actual = current_executable_path(invoked);
     if (actual.empty()) return {};
-    if (invoked && *invoked) {
-        const std::string_view name(invoked);
-        if (name.find('/') == std::string_view::npos && name.find('\\') == std::string_view::npos &&
-            std::filesystem::path(actual).stem() != std::filesystem::path(name).stem())
-            return {};
-    }
     return actual;
 }
 
@@ -514,6 +522,10 @@ int execute_project(Options options, const fs::path& root) {
 
 }  // namespace
 
+bool check_uses_host_tool_cli(int argc, char** argv) {
+    return check_uses_host_tool(argc, argv);
+}
+
 const sema::BmetaSummary* SemanticAnalysis::bmeta() const {
     if (!semantics || diagnostics.has_errors()) return nullptr;
     std::call_once(bmeta_once_, [&] {
@@ -589,10 +601,17 @@ int run_cli(int argc, char** argv) {
             return run_lint_cli(argc, argv);
     }
     if (sub == "test") {
+        bool doc_test = false;
         for (int i = 2; i < argc; ++i) {
-            if (std::string_view(argv[i] ? argv[i] : "") == "--doc")
-                return run_doctest_cli(argc, argv, current_executable_path(argc > 0 ? argv[0] : nullptr));
+            const std::string_view argument = argv[i] ? argv[i] : "";
+            if (argument == "--") break;
+            if (argument == "--doc") {
+                doc_test = true;
+                break;
+            }
         }
+        if (doc_test)
+            return run_doctest_cli(argc, argv, current_executable_path(argc > 0 ? argv[0] : nullptr));
     }
     if (sub == "check" && check_uses_host_tool(argc, argv))
         return run_check_cli(argc, argv, current_executable_path(argc > 0 ? argv[0] : nullptr));
