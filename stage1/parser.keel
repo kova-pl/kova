@@ -4522,6 +4522,8 @@ fn builtin_scope_slot(name: String) -> i64 {
     if str_eq(name, "budget") { return 7 }
     if str_eq(name, "trace") { return 8 }
     if str_eq(name, "mem") { return 9 }
+    if str_eq(name, "task") { return 10 }
+    if str_eq(name, "err") { return 11 }
     return 0
 }
 
@@ -4546,14 +4548,123 @@ fn with_binding_length(st: CompilerState) -> i64 {
     return 0
 }
 
+fn wrap_with_clause(clause: String, inner: String, result: String) -> String {
+    if str_starts_with(inner, "(block ") {
+        return "(with_expr " ++ result ++ " " ++ clause ++ " " ++ inner ++ ")"
+    }
+    if str_eq(result, "void") {
+        return "(with_expr void " ++ clause ++ " " ++ kir_block(" (expr " ++ inner ++ ")", "") ++ ")"
+    }
+    return "(with_expr " ++ result ++ " " ++ clause ++ " " ++ kir_block("", inner) ++ ")"
+}
+
+fn wrap_custom_mem_scope(st: CompilerState, manager: String, inner: String, result: String) -> String {
+    let handle: String = new_temporary(st)
+    let clause: String = "(mem (field (struct ArenaMgr handle=(var " ++ handle ++ ")) handle 0))"
+    let scoped_body: String = if str_starts_with(inner, "(block ") {
+        inner
+    } else if str_eq(result, "void") {
+        "(block (expr " ++ inner ++ "))"
+    } else {
+        "(block (tail " ++ inner ++ "))"
+    }
+    let scoped: String = "(with_expr " ++ result ++ " " ++ clause ++ " " ++ scoped_body ++ ")"
+    let body: String = if str_eq(result, "void") {
+        "(block" ++
+            " (let " ++ handle ++ " i64 (call __open_custom_mem " ++ manager ++ "))" ++
+            " (defer (block (expr (call __close_custom_mem (var " ++ handle ++ ")))))" ++
+            " (expr " ++ scoped ++ "))"
+    } else {
+        "(block" ++
+            " (let " ++ handle ++ " i64 (call __open_custom_mem " ++ manager ++ "))" ++
+            " (defer (block (expr (call __close_custom_mem (var " ++ handle ++ ")))))" ++
+            " (tail " ++ scoped ++ "))"
+    }
+    return "(with_expr " ++ result ++ " none " ++ body ++ ")"
+}
+
+fn with_err_expression(st: CompilerState, manager: String, body: String, tail: String,
+    captures: i64) -> String {
+    let id: i64 = read_state_cell(st.next_closure)
+    write_state_cell(st.next_closure, id + 1)
+    let function_name: String = "$trap." ++ i64_text(id)
+    let environment_name: String = "__keel_trap_env_" ++ i64_text(id)
+    let environment_var: String = "__keel_trap_env_var_" ++ i64_text(id)
+    let environment_type: String = "struct:" ++ environment_name
+    let mut fields: String = ""
+    let mut loads: String = ""
+    let mut initializers: String = ""
+    let mut i: i64 = 0
+    while i < ivec_len(captures) {
+        let binding: i64 = ivec_get(captures, i)
+        let ty: i64 = var_type(st, binding)
+        let field: String = "capture" ++ i64_text(i)
+        let name: String = var_kir_name(st, binding)
+        fields = fields ++ " " ++ field ++ ":" ++ ty_to_kir(st, ty)
+        initializers = initializers ++ " " ++ field ++ "=(var " ++ name ++ ")"
+        loads = loads ++ " (let " ++ name ++ " " ++ ty_to_kir(st, ty) ++
+            " (field (var " ++ environment_var ++ ") " ++ field ++ " " ++ i64_text(i) ++ "))"
+        i += 1
+    }
+    let mut helper: String = "FN " ++ function_name ++ " i64 $arg:i64\n"
+    if ivec_len(captures) > 0 {
+        let _struct: i64 = svec_push(st.closure_structs,
+            "STRUCT " ++ environment_name ++ fields)
+        helper = helper ++ "LET " ++ environment_var ++ " " ++ environment_type ++
+            " (PTR_LOAD " ++ environment_type ++ " (var $arg) (scalar i64 0))\n"
+        let mut capture_index: i64 = 0
+        while capture_index < ivec_len(captures) {
+            let binding: i64 = ivec_get(captures, capture_index)
+            let ty: i64 = var_type(st, binding)
+            let field: String = "capture" ++ i64_text(capture_index)
+            helper = helper ++ "LET " ++ var_kir_name(st, binding) ++ " " ++
+                ty_to_kir(st, ty) ++ " (field (var " ++ environment_var ++ ") " ++ field ++ " " ++
+                i64_text(capture_index) ++ ")\n"
+            capture_index += 1
+        }
+    }
+    helper = helper ++ "EXPR (with_expr void none " ++ kir_block(body, tail) ++ ")\n" ++
+        "RET (int 0)\nENDFN"
+    let _function: i64 = svec_push(st.closure_functions, helper)
+
+    let trap_ctx: String = new_temporary(st)
+    let mut setup: String = " (let " ++ trap_ctx ++ " i64 (call __open_error_manager " ++ manager ++ "))"
+    let mut argument: String = "(int 0)"
+    if ivec_len(captures) > 0 {
+        let environment: String = new_temporary(st)
+        argument = "(var " ++ environment ++ ")"
+        setup = setup ++ " (let " ++ environment ++ " i64 (call malloc (sizeof " ++ environment_type ++ ")))" ++
+            " (expr (PTR_STORE " ++ environment_type ++ " (var " ++ environment ++ ") (scalar i64 0) (struct " ++
+            environment_name ++ initializers ++ ")))"
+    }
+    return "(with_expr void none (block" ++ setup ++
+        " (expr (call keel_err_mgr_push (FN_ADDR (fnptr:((i64),(str),(str),(i64)):(i64)) __trap_dispatch) (var " ++
+        trap_ctx ++ ")))" ++
+        " (expr (call keel_rt_trap_try_call (FN_ADDR (fnptr:((i64)):(i64)) " ++ function_name ++ ") " ++
+        argument ++ " (FN_ADDR (fnptr:((i64),(str),(str),(i64)):(i64)) __trap_dispatch) (var " ++
+        trap_ctx ++ ") (int 0)))" ++
+        " (expr (call keel_err_mgr_pop))" ++
+        (if ivec_len(captures) > 0 {
+            " (expr (call free " ++ argument ++ "))"
+        } else {
+            ""
+        }) ++
+        " (expr (call __close_error_manager (var " ++ trap_ctx ++ ")))" ++
+        "))"
+}
+
 fn parse_with(st: CompilerState) -> String {
     if !expect_kind(st, 40, "`(` before with bindings") {
         set_last_ty(st, -1)
         return "(void)"
     }
     let ambient: i64 = read_state_cell(st.ambient_manager_depth)
-    let scopes: i64 = svec_new()
+    let kinds: i64 = ivec_new()
+    let values: i64 = svec_new()
+    let ids: i64 = ivec_new()
     let seen: i64 = ivec_new()
+    let prelude: i64 = svec_new()
+    let mut has_err: bool = false
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
         let pos: i64 = cur_pos(st)
         let mut slot: i64 = 0
@@ -4606,18 +4717,89 @@ fn parse_with(st: CompilerState) -> String {
         if str_eq(name, "") {
             if is_memory_manager(st, ty) {
                 slot = 9
+            } else if is_custom_mem_manager(st, ty) || is_task_manager(st, ty) || is_error_manager(st, ty) {
+                let custom_mem: bool = is_custom_mem_manager(st, ty)
+                let task_mgr: bool = is_task_manager(st, ty)
+                let err_mgr: bool = is_error_manager(st, ty)
+                let mut manager_count: i64 = 0
+                if custom_mem { manager_count += 1 }
+                if task_mgr { manager_count += 1 }
+                if err_mgr { manager_count += 1 }
+                // Evaluate a positional manager expression exactly once. A
+                // composite value used by several slots and a task-only value
+                // would otherwise be dropped or evaluated more than once.
+                if (manager_count > 1 || (manager_count == 1 && task_mgr)) &&
+                    !str_starts_with(raw, "(var ") {
+                    let temporary: String = new_temporary(st)
+                    let _binding: i64 = svec_push(prelude, " (let " ++ temporary ++ " " ++
+                        ty_to_kir(st, ty) ++ " " ++ raw ++ ")")
+                    raw = "(var " ++ temporary ++ ")"
+                }
+                let mut identity: i64 = 0
+                if custom_mem {
+                    identity = 9
+                    let _kind: i64 = ivec_push(kinds, 3)
+                    let _value: i64 = svec_push(values, manager_dyn_value(st, ty, raw, "MemManager"))
+                    let _id: i64 = ivec_push(ids, 0)
+                }
+                if task_mgr {
+                    if identity != 0 && contains_number(seen, identity) {
+                        report_error_at(st, pos, "E0732", "duplicate context binding `" ++ name ++ "`")
+                    }
+                    identity = 10
+                    let _kind: i64 = ivec_push(kinds, 4)
+                    let _value: i64 = svec_push(values, raw)
+                    let _id: i64 = ivec_push(ids, 0)
+                }
+                if err_mgr {
+                    if identity != 0 && contains_number(seen, identity) {
+                        report_error_at(st, pos, "E0732", "duplicate context binding `" ++ name ++ "`")
+                    }
+                    identity = 11
+                    has_err = true
+                    let _kind: i64 = ivec_push(kinds, 5)
+                    let _value: i64 = svec_push(values, manager_dyn_value(st, ty, raw, "ErrorManager"))
+                    let _id: i64 = ivec_push(ids, 0)
+                }
+                if identity != 0 {
+                    let _seen: i64 = ivec_push(seen, identity)
+                }
+                slot = -1
             } else {
-                report_error_at(st, pos, "E0733", "`with` requires a key binding or a `std.mem.ArenaMgr` handle")
+                report_error_at(st, pos, "E0733",
+                    "`with` requires a key binding or a struct implementing MemManager, TaskManager, or ErrorManager")
             }
         }
         if slot == 9 {
             if is_memory_manager(st, ty) {
-                let _scope: i64 = svec_push(scopes, "(mem " ++ memory_manager_handle(st, ty, raw) ++ ")")
+                let _kind: i64 = ivec_push(kinds, 1)
+                let _value: i64 = svec_push(values, memory_manager_handle(st, ty, raw))
+                let _id: i64 = ivec_push(ids, 0)
+                write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
+            } else if is_custom_mem_manager(st, ty) {
+                let _kind: i64 = ivec_push(kinds, 3)
+                let _value: i64 = svec_push(values, manager_dyn_value(st, ty, raw, "MemManager"))
+                let _id: i64 = ivec_push(ids, 0)
                 write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
             } else {
                 report_error_at(st, pos, "E0202", "`with (mem: ...)` requires an ArenaMgr or MemManager")
             }
-        } else if slot != 0 || key != 0 {
+        } else if slot == 10 {
+            if !is_task_manager(st, ty) {
+                report_error_at(st, pos, "E0202", "`with (task: ...)` requires a TaskManager")
+            }
+            let _kind: i64 = ivec_push(kinds, 4)
+            let _value: i64 = svec_push(values, raw)
+            let _id: i64 = ivec_push(ids, 0)
+        } else if slot == 11 {
+            if !is_error_manager(st, ty) {
+                report_error_at(st, pos, "E0202", "`with (err: ...)` requires an ErrorManager")
+            }
+            has_err = true
+            let _kind: i64 = ivec_push(kinds, 5)
+            let _value: i64 = svec_push(values, manager_dyn_value(st, ty, raw, "ErrorManager"))
+            let _id: i64 = ivec_push(ids, 0)
+        } else if slot > 0 || key != 0 {
             let mut id: i64 = key
             let mut value: String = raw
             if key == 0 {
@@ -4627,10 +4809,12 @@ fn parse_with(st: CompilerState) -> String {
             } else {
                 value = coerce_value(st, value_pos, expected, value, "context key")
             }
-            let _scope: i64 = svec_push(scopes, "none (ctx " ++ i64_text(id) ++ " " ++ value ++ ")")
+            let _kind: i64 = ivec_push(kinds, 2)
+            let _value: i64 = svec_push(values, value)
+            let _id: i64 = ivec_push(ids, id)
         }
         let identity: i64 = key + slot
-        if identity != 0 {
+        if identity != 0 && slot != -1 {
             if contains_number(seen, identity) {
                 report_error_at(st, pos, "E0732", "duplicate context binding `" ++ name ++ "`")
             }
@@ -4647,26 +4831,71 @@ fn parse_with(st: CompilerState) -> String {
         return "(void)"
     }
     let parts: i64 = operand_list()
+    let old_captures: i64 = read_state_cell(st.closure_captures)
+    let old_base: i64 = read_state_cell(st.closure_base)
+    let captures: i64 = ivec_new()
+    if has_err {
+        write_state_cell(st.closure_captures, captures)
+        write_state_cell(st.closure_base, var_count(st))
+    }
     parse_branch(st, parts)
+    write_state_cell(st.closure_captures, old_captures)
+    write_state_cell(st.closure_base, old_base)
     write_state_cell(st.ambient_manager_depth, ambient)
     let body: String = svec_get(ivec_get(parts, 1), 0)
     let tail: String = svec_get(ivec_get(parts, 0), 0)
     let result: String = ty_to_kir(st, get_last_ty(st))
-    let mut i: i64 = svec_len(scopes)
-    let mut block: String = kir_block(body, tail)
-    while i > 0 {
-        i -= 1
-        let scoped: String = "(with_expr " ++ result ++ " " ++ svec_get(scopes, i) ++ " " ++ block ++ ")"
-        if i == 0 {
-            return scoped
+    let mut expression: String = kir_block(body, tail)
+    if has_err {
+        if !str_eq(result, "void") {
+            report_error_at(st, cur_pos(st), "E0202",
+                "a `with (err: ...)` expression currently requires a `void` body")
+            set_last_ty(st, 3)
         }
-        if get_last_ty(st) == 3 {
-            block = kir_block(" (expr " ++ scoped ++ ")", "")
-        } else {
-            block = kir_block("", scoped)
+        let mut err_index: i64 = ivec_len(kinds)
+        while err_index > 0 {
+            err_index -= 1
+            if ivec_get(kinds, err_index) == 5 {
+                expression = with_err_expression(st, svec_get(values, err_index), body, tail, captures)
+                break
+            }
         }
     }
-    return "(with_expr " ++ result ++ " none " ++ block ++ ")"
+    let mut i: i64 = ivec_len(kinds)
+    while i > 0 {
+        i -= 1
+        let kind: i64 = ivec_get(kinds, i)
+        if kind == 1 {
+            expression = wrap_with_clause("(mem " ++ svec_get(values, i) ++ ")", expression, result)
+        } else if kind == 2 {
+            expression = wrap_with_clause("(ctx " ++ i64_text(ivec_get(ids, i)) ++ " " ++
+                svec_get(values, i) ++ ")", expression, result)
+        } else if kind == 3 {
+            expression = wrap_custom_mem_scope(st, svec_get(values, i), expression, result)
+        }
+    }
+    if svec_len(prelude) > 0 {
+        let mut bindings: String = ""
+        let mut prelude_index: i64 = 0
+        while prelude_index < svec_len(prelude) {
+            bindings = bindings ++ svec_get(prelude, prelude_index)
+            prelude_index += 1
+        }
+        if str_starts_with(expression, "(block ") {
+            expression = "(block" ++ bindings ++ " " ++
+                str_slice(expression, 7, str_len(expression))
+        } else if str_eq(result, "void") {
+            expression = "(with_expr void none (block" ++ bindings ++
+                " (expr " ++ expression ++ ")))"
+        } else {
+            expression = "(with_expr " ++ result ++ " none (block" ++ bindings ++
+                " (tail " ++ expression ++ ")))"
+        }
+    }
+    if str_starts_with(expression, "(block ") {
+        return "(with_expr " ++ result ++ " none " ++ expression ++ ")"
+    }
+    return expression
 }
 
 fn effect_branch(parts: i64, index: i64) -> String {
