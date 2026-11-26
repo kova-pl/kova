@@ -702,6 +702,21 @@ fn parse_named_variant_arguments(st: CompilerState, pos: i64, target: String, na
     return buf_as_str(out)
 }
 
+fn parse_struct_field_shorthand(st: CompilerState, pos: i64, field: String, field_ty: i64) -> String {
+    let id: i64 = lookup_var(st, field)
+    if id < 0 {
+        report_error_at(st, pos, "E0202", "cannot use field shorthand `" ++ field ++
+            "` without a variable named `" ++ field ++ "`; write `" ++ field ++ ": value` instead")
+        set_last_ty(st, field_ty)
+        return "(int 0)"
+    }
+    record_closure_capture(st, id)
+    flow_binding_event(st, id, 1, pos)
+    record_reference(st, pos, field, ivec_get(st.var_positions, id), field, "local", var_type(st, id))
+    set_last_ty(st, var_type(st, id))
+    return "(var " ++ var_kir_name(st, id) ++ ")"
+}
+
 fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
     advance(st)
     let name: String = aggregate_name(st, ty)
@@ -745,10 +760,9 @@ fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
             continue
         }
         let field: String = peek_text(st)
-        if !expect_kind(st, 1, "a field name") || !expect_kind(st, 58, "`:` after the field name") {
+        if !expect_kind(st, 1, "a field name") {
             break
         }
-        let value_pos: i64 = cur_pos(st)
         let index: i64 = lookup_member(st, ty, field)
         let mut field_ty: i64 = -1
         if index >= 0 {
@@ -756,10 +770,19 @@ fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
             let info: i64 = ivec_get(ivec_get(aggregate_entry(st, ty), 12), index)
             record_reference(st, field_pos, field, ivec_get(info, 0), field, "field", field_ty)
         }
-        let previous: i64 = begin_capture(st)
-        let value: String = parse_expected(st, field_ty)
-        flow_value_use(st, value_pos, value, get_last_ty(st), 8)
-        let prelude: String = end_capture(st, previous)
+        let mut value_pos: i64 = cur_pos(st)
+        let mut prelude: String = ""
+        let mut value: String = ""
+        if peek_kind(st) == 58 {
+            advance(st)
+            value_pos = cur_pos(st)
+            let previous: i64 = begin_capture(st)
+            value = parse_expected(st, field_ty)
+            flow_value_use(st, value_pos, value, get_last_ty(st), 8)
+            prelude = end_capture(st, previous)
+        } else {
+            value = parse_struct_field_shorthand(st, field_pos, field, field_ty)
+        }
         let mut coerced: String = value
         if index < 0 {
             report_error_at(st, field_pos, "E0201", "unknown field `" ++ field ++ "` on `" ++ name ++ "`")
