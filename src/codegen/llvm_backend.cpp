@@ -4057,9 +4057,13 @@ private:
                 if (fn.hot || fn.cold) line.fail("conflicting temperature attributes");
                 fn.hot = attribute == "hot";
                 fn.cold = !fn.hot;
+            } else if (attribute == "borrow_mut_self") {
+                if (fn.is_extern || fn.borrow_mut_self || !fn.export_symbol.empty() || fn.params.empty() ||
+                    !as<sema::StructTypeSem>(fn.params[0].type)) line.fail("invalid borrowed receiver ABI");
+                fn.borrow_mut_self = true;
             } else if (attribute == "export") {
                 auto symbol = line.quoted();
-                if (symbol.empty() || symbol == "main" || symbol.starts_with("keel_fn_") || fn.is_extern ||
+                if (symbol.empty() || symbol == "main" || symbol.starts_with("keel_fn_") || fn.is_extern || fn.borrow_mut_self ||
                     !fn.export_symbol.empty() || std::ranges::any_of(mod_.functions, [&](const auto& other) {
                         return other.export_symbol == symbol || (other.is_extern && other.name == symbol);
                     })) line.fail("invalid or duplicate export symbol");

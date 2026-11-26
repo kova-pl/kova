@@ -673,6 +673,9 @@ fn parse_slice_range(st: CompilerState, pos: i64, base_ty: i64, operands: i64, p
 fn parse_index_place(st: CompilerState, base: String, places: i64) -> String {
     let pos: i64 = cur_pos(st)
     let base_ty: i64 = get_last_ty(st)
+    if is_struct_type(st, pointee_type(st, base_ty)) {
+        return parse_container_index(st, pos, base, base_ty)
+    }
     advance(st)
     let pair: i64 = operand_list()
     add_operand(pair, base, "", base_ty)
@@ -1526,6 +1529,109 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
     return "(dyn_call " ++ dyn_contract_name(st, dyn_ty) ++ " " ++ i64_text(index) ++ " " ++ ty_to_kir(st, ret) ++ args ++ ")"
 }
 
+fn container_method(st: CompilerState, pos: i64, receiver: String, owner: i64, name: String) -> i64 {
+    let bound: i64 = method_trait_bound(st, receiver, owner, name)
+    if bound >= 0 { return lookup_trait_method_function(st, pos, owner, name, bound) }
+    let target: String = method_name(st, owner, name)
+    let id: i64 = lookup_fn(st, target)
+    if id >= 0 { return id }
+    if aggregate_arguments(st, owner) != 0 {
+        let template: i64 = lookup_function_template(st, impl_template_name(aggregate_base_name(st, owner), name))
+        let parameters: i64 = ivec_get(template, 1)
+        if template != 0 && ivec_len(parameters) == ivec_get(template, 5) {
+            let args: i64 = empty_type_arguments(parameters)
+            let impl_type: i64 = ivec_get(template, 4)
+            infer_signature_type(st, impl_type, parameters, args, owner)
+            if resolve_signature_type(st, impl_type, parameters, args) == owner {
+                return specialize_function(st, pos, target, template, args, owner)
+            }
+        }
+    }
+    return lookup_trait_method_function(st, pos, owner, name, -1)
+}
+
+fn validate_container_method(st: CompilerState, pos: i64, id: i64, name: String, owner: i64, arity: i64) -> bool {
+    if id < 0 || !has_receiver(st, id) || ivec_len(fn_param_types(st, id)) != arity {
+        report_error_at(st, pos, "E0202", type_name(st, owner) ++ " requires `" ++ name ++ "` with " ++
+            i64_text(arity - 1) ++ " argument(s) and a self receiver")
+        return false
+    }
+    let flags: i64 = ivec_get(st.fn_flags, id)
+    check_named_type_access(st, pos, owner)
+    check_decl_access(st, pos, ivec_get(st.fn_positions, id), flags, "method", "call")
+    check_call_effects(st, pos, name, effect_mask(flags))
+    warn_deprecated_call(st, pos, id, name)
+    return true
+}
+
+fn container_mut_receiver(st: CompilerState, id: i64) -> bool {
+    return ivec_get(ivec_get(st.fn_param_mut, id), 0) != 0
+}
+
+fn container_call(st: CompilerState, id: i64, receiver: String, args: String) -> String {
+    let mut name: String = svec_get(st.fn_names, id)
+    if container_mut_receiver(st, id) { name = name ++ ".$place" }
+    return "(call " ++ name ++ " " ++ receiver ++ args ++ ")"
+}
+
+fn parse_container_operand(st: CompilerState, id: i64, index: i64, site: String) -> String {
+    let pos: i64 = cur_pos(st)
+    let mut expected: i64 = -1
+    if id >= 0 { expected = ivec_get(fn_param_types(st, id), index) }
+    let mode: i64 = read_state_cell(st.inline_mode)
+    write_state_cell(st.inline_mode, 1)
+    let previous: i64 = begin_capture(st)
+    let value: String = parse_expected(st, expected)
+    flow_value_use(st, pos, value, get_last_ty(st), parameter_use(ivec_get(st.fn_moves, id), index))
+    let coerced: String = coerce_value(st, pos, expected, value, site)
+    let prelude: String = end_capture(st, previous)
+    write_state_cell(st.inline_mode, mode)
+    if str_eq(prelude, "") { return coerced }
+    return "(with_expr " ++ ty_to_kir(st, get_last_ty(st)) ++ " (mem none) " ++ kir_block(prelude, coerced) ++ ")"
+}
+
+fn parse_container_index(st: CompilerState, pos: i64, receiver: String, ty: i64) -> String {
+    let owner: i64 = pointee_type(st, ty)
+    let name: String = "index_get"
+    let id: i64 = container_method(st, pos, receiver, owner, name)
+    let valid: bool = validate_container_method(st, pos, id, name, owner, 2)
+    advance(st)
+    let key: String = parse_container_operand(st, id, 1, "container key")
+    let _close: bool = expect_kind(st, 93, "`]` after container key")
+    if !valid {
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    if container_mut_receiver(st, id) && (!dyn_receiver_mutable(st, receiver) || read_state_cell(st.guard_depth) > 0) {
+        report_error_at(st, pos, "E0203", "`index_get` requires a mutable receiver outside guards")
+    }
+    if receiver_moves(ivec_get(st.fn_moves, id), name) { flow_value_use(st, pos, receiver, ty, 2) }
+    set_last_ty(st, fn_ret(st, id))
+    return track_string_allocation(st, container_call(st, id, receiver, " " ++ key))
+}
+
+fn parse_container_set(st: CompilerState, receiver: String, ty: i64, writable: bool, op: i64) {
+    let pos: i64 = cur_pos(st)
+    let owner: i64 = pointee_type(st, ty)
+    let name: String = "index_set"
+    let id: i64 = container_method(st, pos, receiver, owner, name)
+    let valid: bool = validate_container_method(st, pos, id, name, owner, 3)
+    advance(st)
+    let key: String = parse_container_operand(st, id, 1, "container key")
+    let _close: bool = expect_kind(st, 93, "`]` after container key")
+    if op != 61 { report_error_at(st, pos, "E0203", "container assignment requires `=`") }
+    advance(st)
+    let value: String = parse_container_operand(st, id, 2, "container value")
+    if !valid { return }
+    if container_mut_receiver(st, id) && (!writable || ty != owner) {
+        report_error_at(st, pos, "E0203", "`index_set` requires a mutable receiver")
+    }
+    if receiver_moves(ivec_get(st.fn_moves, id), name) { flow_value_use(st, pos, receiver, ty, 2) }
+    let call: String = container_call(st, id, receiver, " " ++ key ++ " " ++ value)
+    check_discard(st, pos, call, fn_ret(st, id))
+    emit_stmt(st, "EXPR", "expr", " " ++ call)
+}
+
 fn parse_arguments(st: CompilerState, pos: i64, name: String, params: i64, moves: i64, operands: i64) -> String {
     let argc: i64 = collect_arguments(st, name, params, moves, operands, false)
     if params != 0 {
@@ -2358,6 +2464,19 @@ fn assignment_operator(kind: i64) -> i64 {
     return 0
 }
 
+fn after_subscript(st: CompilerState, open: i64) -> i64 {
+    let mut depth: i64 = 1
+    let mut offset: i64 = open + 1
+    while depth > 0 {
+        let kind: i64 = peek_kind_at(st, offset)
+        if kind == 0 { return offset }
+        if kind == 91 { depth += 1 }
+        if kind == 93 { depth -= 1 }
+        offset += 1
+    }
+    return offset
+}
+
 fn assignment_kind(st: CompilerState) -> i64 {
     let mut offset: i64 = 0
     while peek_kind_at(st, offset) == 42 { offset += 1 }
@@ -2369,15 +2488,7 @@ fn assignment_kind(st: CompilerState) -> i64 {
         if peek_kind_at(st, offset) == 46 && peek_kind_at(st, offset + 1) == 1 {
             offset += 2
         } else if peek_kind_at(st, offset) == 91 {
-            let mut depth: i64 = 1
-            offset += 1
-            while depth > 0 {
-                let kind: i64 = peek_kind_at(st, offset)
-                if kind == 0 { return 0 }
-                if kind == 91 { depth += 1 }
-                if kind == 93 { depth -= 1 }
-                offset += 1
-            }
+            offset = after_subscript(st, offset)
         } else { break }
     }
     let op: i64 = peek_kind_at(st, offset)
@@ -2450,6 +2561,11 @@ fn parse_assignment(st: CompilerState, op: i64) {
             through_heap = through_heap || aggregate_kind(st, base_ty) == 9
             place = parse_field(st, place)
         } else if peek_kind(st) == 91 {
+            if is_struct_type(st, pointee_type(st, base_ty)) && peek_kind_at(st, after_subscript(st, 0)) == op {
+                parse_container_set(st, place, base_ty, writable && !through_heap, op)
+                write_fixed_array_places(st, array_places)
+                return
+            }
             indexed = true
             if aggregate_kind(st, base_ty) != 20 {
                 through_heap = false
@@ -4761,6 +4877,10 @@ fn collect_type_alias(st: CompilerState) -> bool {
     return error_count(st) == errors
 }
 
+fn protocol_place_method(name: String) -> bool {
+    return str_eq(name, "index_get") || str_eq(name, "index_set")
+}
+
 fn emit_declaration(st: CompilerState, declaration: i64) {
     let id: i64 = ivec_get(declaration, 0)
     let generator: i64 = generator_for_function(st, id)
@@ -4788,7 +4908,8 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         buf_push_str(signature, "FN ")
     }
     let name: String = svec_get(st.fn_names, id)
-    buf_push_str(signature, kir_function_name(st, name) ++ " " ++ ty_to_kir(st, ret_ty))
+    let kir_name: String = kir_function_name(st, name)
+    buf_push_str(signature, kir_name ++ " " ++ ty_to_kir(st, ret_ty))
     restore_vars(st, 0)
     if start >= 0 {
         move_flow_start(st)
@@ -4842,9 +4963,11 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         let subject: i64 = function_subject(st, ivec_get(st.fn_positions, id))
         write_state_cell(st.policy_scope, annotation_scope(st, subject, ivec_get(declaration, 6)))
         let mutable_receiver: bool = implementation != 0 && mutable_dyn_method(declaration_signature)
+        let place_receiver: bool = has_receiver(st, id) && is_struct_type(st, ivec_get(param_types, 0)) &&
+            container_mut_receiver(st, id) && protocol_place_method(token_text(st, ivec_get(st.fn_positions, id)))
         let mode: i64 = read_state_cell(st.inline_mode)
         let mut previous: i64 = 0
-        if mutable_receiver {
+        if mutable_receiver || place_receiver {
             write_state_cell(st.inline_mode, 1)
             previous = begin_capture(st)
         }
@@ -4858,12 +4981,22 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
             let value: String = coerce_value(st, cur_pos(st) - 1, ret_ty, tail, "function body")
             emit_stmt(st, "RET", "ret", " " ++ value)
         }
-        if mutable_receiver {
+        if mutable_receiver || place_receiver {
             let body: String = end_capture(st, previous)
             write_state_cell(st.inline_mode, mode)
-            emit_line(st, "EXPR (with_expr void none " ++ kir_block(body, "") ++ ")")
+            let block: String = "EXPR (with_expr void none " ++ kir_block(body, "") ++ ")"
+            emit_line(st, block)
             emit_line(st, "ENDFN")
-            emit_dyn_mut_method(st, name, ivec_get(implementation, 2), param_types, ret_ty, body)
+            if mutable_receiver {
+                emit_dyn_mut_method(st, name, ivec_get(implementation, 2), param_types, ret_ty, body)
+            }
+            if place_receiver {
+                let header: String = buf_as_str(signature)
+                emit_line(st, "ATTR fn " ++ kir_name ++ ".$place borrow_mut_self")
+                emit_line(st, "FN " ++ kir_name ++ ".$place" ++ str_slice(header, 3 + str_len(kir_name), str_len(header)))
+                emit_line(st, block)
+                emit_line(st, "ENDFN")
+            }
         } else {
             emit_line(st, "ENDFN")
         }

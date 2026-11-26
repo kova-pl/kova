@@ -539,6 +539,7 @@ verify_stage1_v02() {
     verify_stage1_v02_case run v02_neg_assert.keel 'assertion failed'
     verify_stage1_v02_case run v02_neg_assert_msg.keel 'invalid number: 42'
     verify_stage1_v02_case check v02_neg_try_conversion.keel E0202
+    verify_stage1_v02_case check v02_neg_index_immutable.keel E0203
 }
 
 report_summary() {
