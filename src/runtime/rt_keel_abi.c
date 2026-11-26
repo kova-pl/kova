@@ -344,7 +344,6 @@ int64_t keel_abi_select_wait(int64_t sel) {
         ? local : malloc(count * sizeof(*arms));
     if (!arms) return -1;
     arms[0] = (keel_select_arm_t){.kind = KEEL_SELECT_ABI_ORDERED, .as.deadline_ns = origin};
-    int64_t earliest = 0;
     for (size_t i = 1; i < count; ++i) {
         arms[i] = select->arms[i - 1];
         if (arms[i].kind == KEEL_SELECT_RECV) {
@@ -353,14 +352,13 @@ int64_t keel_abi_select_wait(int64_t sel) {
             int64_t delay = arms[i].as.deadline_ns;
             if (delay < 0) delay = 0;
             if (delay > INT64_MAX - origin) delay = INT64_MAX - origin;
-            int64_t deadline = origin + delay;
-            arms[i].as.deadline_ns = deadline;
-            if (!earliest || deadline < earliest) earliest = deadline;
+            arms[i].as.deadline_ns = origin + delay;
         }
     }
 
     size_t winner;
-    select->status = keel_select_wait(arms, count, keel_cancel_current(), earliest, &winner);
+    // Tick arms already carry their deadlines and compete by source order.
+    select->status = keel_select_wait(arms, count, keel_cancel_current(), 0, &winner);
     if (arms != local) free(arms);
     if (winner == KEEL_SELECT_NO_ARM) {
         if (select->status == KEEL_SYNC_WAIT_CLOSED) select->status = KEEL_SYNC_WAIT_INIT_FAILED;

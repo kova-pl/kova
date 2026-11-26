@@ -429,6 +429,31 @@ static void check_abi_select(int64_t sel, int64_t winner, keel_wait_status_t sta
     check(keel_abi_select_wait(sel) == winner && keel_abi_select_status(sel) == status, message);
 }
 
+static void test_ordered_select_explicit_deadline() {
+    auto* channel = keel_mpmc_chan_create(1);
+    check(channel && keel_mpmc_chan_try_send(channel, 41), "prime ordered receive");
+    const auto origin = after(0);
+    int64_t value = -1;
+    size_t winner = 0;
+    const keel_select_arm_t arms[]{
+        {.kind = KEEL_SELECT_ABI_ORDERED, .as = {.deadline_ns = origin}},
+        {.kind = KEEL_SELECT_RECV, .as = {.recv = {channel, &value}}},
+        {.kind = KEEL_SELECT_DEADLINE, .as = {.deadline_ns = origin}},
+        {.kind = KEEL_SELECT_CANCEL, .as = {.cancel = nullptr}},
+    };
+    check(keel_select_wait(arms, 4, nullptr, origin, &winner) == KEEL_SYNC_WAIT_TIMED_OUT &&
+              winner == KEEL_SELECT_NO_ARM && value == -1,
+          "expired explicit deadline takes precedence over ready ordered arms");
+    keel_cancel_state_t canceled;
+    keel_cancel_init(&canceled, nullptr, 0);
+    keel_cancel_trigger(&canceled);
+    check(keel_select_wait(arms, 4, &canceled, origin, &winner) == KEEL_SYNC_WAIT_CANCELED &&
+              winner == 2 && value == -1, "cancellation takes precedence over the explicit deadline");
+    check(keel_select_wait(arms, 4, nullptr, 0, &winner) == KEEL_WAIT_OK && winner == 0 && value == 41,
+          "ordered receive retains its item and takes precedence over a later tick arm");
+    keel_mpmc_chan_destroy(channel);
+}
+
 static void test_abi_select_pre_ready() {
     keel_cancel_state_t cancel;
     keel_cancel_init(&cancel, nullptr, 0);
@@ -1309,6 +1334,7 @@ int main() {
     test_select_four_workers();
     test_select_races(false);
     test_select_races(true);
+    test_ordered_select_explicit_deadline();
     test_abi_select_pre_ready();
     test_abi_select_closed();
     test_abi_select_ticks();

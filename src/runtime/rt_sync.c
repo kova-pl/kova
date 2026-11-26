@@ -964,7 +964,7 @@ static keel_wait_outcome_t select_probe(const keel_select_arm_t* arm, size_t ind
 /* The language ABI resolves entry-ready arms by source ordinal, including
  * zero ticks and the explicit arm for an already interrupted scope. */
 static keel_wait_outcome_t select_ordered_probe(const keel_select_arm_t* arms, size_t count,
-                                                  int64_t origin, const sync_limits_t* limits,
+                                                  int64_t origin, int64_t deadline_ns, const sync_limits_t* limits,
                                                   size_t* winner) {
     bool canceled = keel_cancel_is_canceled(limits->cancel);
     int64_t deadline = limits->cancel ? limits->cancel->deadline_ns : 0;
@@ -972,6 +972,10 @@ static keel_wait_outcome_t select_ordered_probe(const keel_select_arm_t* arms, s
         : deadline > 0 && deadline <= origin ? KEEL_WAIT_TIMED_OUT : KEEL_WAIT_PENDING;
     if (interruption != KEEL_WAIT_PENDING && limits->cancel_arm == KEEL_WAIT_NO_ARM) {
         return interruption;
+    }
+    if (deadline_ns > 0 && keel_monotonic_now_ns() >= (uint64_t)deadline_ns) {
+        if (canceled) *winner = limits->cancel_arm;
+        return canceled ? KEEL_WAIT_CANCELED : KEEL_WAIT_TIMED_OUT;
     }
     for (size_t i = 0; i < count; ++i) {
         if (i == limits->cancel_arm && interruption != KEEL_WAIT_PENDING) {
@@ -1079,7 +1083,7 @@ keel_wait_status_t keel_select_wait(const keel_select_arm_t* arms, size_t count,
         }
     }
     keel_wait_outcome_t outcome = ordered
-        ? select_ordered_probe(arms, count, origin, &limits, &winning_arm)
+        ? select_ordered_probe(arms, count, origin, deadline_ns, &limits, &winning_arm)
         : select_random_probe(arms, count, &limits, &winning_arm);
     if (outcome != KEEL_WAIT_PENDING) {
         if (winner) *winner = winning_arm;
