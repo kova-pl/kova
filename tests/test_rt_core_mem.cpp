@@ -19,6 +19,14 @@
 #include <utility>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
+
+extern "C" void* keel_arena_create(int64_t capacity);
+extern "C" void keel_arena_destroy(void* arena);
+extern "C" const char* keel_str_concat(const char* a, const char* b);
+
 static void check(bool ok, const char* message) {
     if (!ok) {
         std::fprintf(stderr, "%s\n", message);
@@ -349,6 +357,77 @@ static void test_chunk_watermark_and_freeze() {
     for (auto* mgr : arenas) keel_chunk_mgr_dispose(mgr);
     for (auto old_ref : retired) check(!keel_chunk_validate(old_ref), "evicted arenas invalidate without reading their pages");
     check(keel_global_chunk_pool_stats().checked_out == baseline, "eviction leaves no checked-out arenas");
+}
+
+static void test_scoped_strings() {
+    const auto baseline = keel_global_chunk_pool_stats();
+    check(!keel_mem_has_scoped_arena(), "ambient carrier has no scoped arena");
+    auto* heap = keel_rt_alloc_cstr(8);
+    check(heap && !keel_rt_alloc_cstr(SIZE_MAX), "heap string allocation checks overflow");
+    std::free(heap);
+
+#if defined(__APPLE__)
+    auto rss = [] {
+        mach_task_basic_info_data_t info{};
+        mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+        check(task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                        reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS,
+              "read scoped-string resident memory");
+        return info.resident_size;
+    };
+    mach_vm_size_t warmed_rss = 0;
+#endif
+    uint64_t warmed_chunks = 0;
+    for (int iteration = 0; iteration < 20'000; ++iteration) {
+        auto* arena = static_cast<keel_chunk_mgr_t*>(keel_arena_create(400 * 1024));
+        keel_mem_push(arena);
+        check(keel_mem_has_scoped_arena(), "pushed arena receives string allocations");
+        auto* joined = keel_str_concat("scoped", " string");
+        check(std::strcmp(joined, "scoped string") == 0 &&
+                  keel_chunk_validate({const_cast<char*>(joined), arena->generation}),
+              "concatenation uses the scoped arena");
+        for (int i = 0; i < 3; ++i) {
+            auto ref = keel_chunk_mgr_alloc(arena, 60 * 1024);
+            check(keel_chunk_validate(ref) && ref.generation == arena->generation,
+                  "arena grows across regular chunks");
+            std::memset(ref.ptr, i, 60 * 1024);
+        }
+        auto direct = keel_chunk_mgr_alloc(arena, 96 * 1024);
+        check(keel_chunk_validate(direct), "arena validates direct oversized allocations");
+        std::memset(direct.ptr, 'x', 96 * 1024);
+        check(!keel_rt_alloc_cstr(256 * 1024) && keel_chunk_mgr_stats(arena).live_objects == 5,
+              "exceeding the scoped budget does not fall back to the heap");
+        const bool hold_borrow = iteration == 0;
+        if (hold_borrow) {
+            check(keel_borrow_read_begin_ref(direct) &&
+                      keel_chunk_mgr_stats(arena).active_borrows == 1,
+                  "borrow a direct allocation");
+        }
+        keel_mem_pop();
+        keel_arena_destroy(arena);
+        check(!keel_chunk_validate(direct) && !keel_mem_has_scoped_arena(),
+              "retirement invalidates direct references and restores the ambient scope");
+        if (hold_borrow) {
+            check(static_cast<const char*>(direct.ptr)[96 * 1024 - 1] == 'x' &&
+                      keel_global_chunk_pool_stats().checked_out == baseline.checked_out + 1,
+                  "a borrowed direct block stays alive through retirement");
+            keel_borrow_read_end(direct.ptr);
+        }
+        auto after = keel_global_chunk_pool_stats();
+        check(after.checked_out == baseline.checked_out, "each request returns all chunk leases");
+        if (iteration == 999) {
+            warmed_chunks = after.total_allocated;
+#if defined(__APPLE__)
+            warmed_rss = rss();
+#endif
+        }
+        if (iteration >= 1000) {
+            check(after.total_allocated == warmed_chunks, "steady state reuses the same regular chunks");
+        }
+    }
+#if defined(__APPLE__)
+    check(rss() <= warmed_rss + 4 * 1024 * 1024, "scoped strings and direct blocks keep flat RSS");
+#endif
 }
 
 static void test_slab_generations_and_borrows() {
@@ -783,6 +862,7 @@ int main() {
     test_fatal_emission();
     test_chunk_and_budget_race();
     test_chunk_watermark_and_freeze();
+    test_scoped_strings();
     test_slab_generations_and_borrows();
     test_os_task_inherited_arena();
     test_migrating_context();

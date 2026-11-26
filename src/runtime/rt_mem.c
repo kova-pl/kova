@@ -27,9 +27,10 @@ static void keel_aligned_free(void* ptr) {
 }
 
 enum chunk_state { CHUNK_LEASED, CHUNK_CACHED, CHUNK_FROZEN, CHUNK_FROZEN_RETURNED };
-enum chunk_kind { CHUNK_RAW, CHUNK_ARENA, CHUNK_SLAB };
+enum chunk_kind { CHUNK_RAW, CHUNK_ARENA, CHUNK_ARENA_LARGE, CHUNK_SLAB };
 
 typedef struct keel_pool_slab keel_pool_slab_t;
+typedef struct arena_lease arena_lease_t;
 typedef struct keel_chunk_record {
     void* base;
     keel_chunk_pool_t* pool;
@@ -37,13 +38,41 @@ typedef struct keel_chunk_record {
     enum chunk_kind kind;
     keel_pool_slab_t* slab;
     struct keel_chunk_record* hash_next;
+    struct keel_chunk_record** hash_link;
     struct keel_chunk_record* pool_next;
     struct keel_chunk_record** pool_link;
+    struct keel_chunk_record* arena_next;
+    struct keel_chunk_record* arena_prev;
+    arena_lease_t* arena;
 } chunk_record_t;
+
+typedef struct {
+    chunk_record_t* first;
+    chunk_record_t* last;
+    size_t count;
+} chunk_chain_t;
+
+/* Returned records keep a reference to the lease until reuse. One retired
+ * bit invalidates every reference, including chunks with outstanding borrows. */
+struct arena_lease {
+    chunk_chain_t available;
+    chunk_chain_t oversized;
+    keel_chunk_mgr_stats_t stats;
+    size_t refs;
+    bool retired;
+};
+
+typedef struct {
+    keel_chunk_mgr_t public;
+    arena_lease_t* lease;
+    chunk_record_t* current;
+} arena_mgr_t;
 
 #define CHUNK_BUCKETS 1024
 static chunk_record_t* chunk_index[CHUNK_BUCKETS];
 static keel_chunk_pool_t global_chunks;
+static chunk_chain_t cached_arena_chunks;
+static chunk_chain_t retired_oversized_chunks;
 static uint64_t next_mgr_id = 1;
 static uint64_t next_generation = 1;
 
@@ -70,6 +99,43 @@ static void lock_chunks(void) { keel_os_mutex_lock(&chunk_gate); }
 
 static void unlock_chunks(void) { keel_os_mutex_unlock(&chunk_gate); }
 
+static void chain_append(chunk_chain_t* chain, chunk_record_t* entry) {
+    entry->arena_prev = chain->last;
+    entry->arena_next = NULL;
+    if (chain->last) chain->last->arena_next = entry;
+    else chain->first = entry;
+    chain->last = entry;
+    ++chain->count;
+}
+
+static void chain_remove(chunk_chain_t* chain, chunk_record_t* entry) {
+    if (entry->arena_prev) entry->arena_prev->arena_next = entry->arena_next;
+    else chain->first = entry->arena_next;
+    if (entry->arena_next) entry->arena_next->arena_prev = entry->arena_prev;
+    else chain->last = entry->arena_prev;
+    entry->arena_next = entry->arena_prev = NULL;
+    --chain->count;
+}
+
+static void chain_splice(chunk_chain_t* dst, chunk_chain_t* src) {
+    if (!src->first) return;
+    src->first->arena_prev = dst->last;
+    if (dst->last) dst->last->arena_next = src->first;
+    else dst->first = src->first;
+    dst->last = src->last;
+    dst->count += src->count;
+    *src = (chunk_chain_t){0};
+}
+
+static void release_arena_lease(arena_lease_t* lease) {
+    if (lease && --lease->refs == 0) free(lease);
+}
+
+static void detach_arena(chunk_record_t* entry) {
+    release_arena_lease(entry->arena);
+    entry->arena = NULL;
+}
+
 keel_chunk_hdr_t* keel_chunk_from_ptr(const void* ptr) {
     return (keel_chunk_hdr_t*)((uintptr_t)ptr & KEEL_CHUNK_MASK);
 }
@@ -86,11 +152,11 @@ static chunk_record_t* find_chunk(const void* base) {
 }
 
 static void detach_chunk(chunk_record_t* entry) {
-    chunk_record_t** link = &chunk_index[chunk_bucket(entry->base)];
-    while (*link != entry) link = &(*link)->hash_next;
-    *link = entry->hash_next;
+    *entry->hash_link = entry->hash_next;
+    if (entry->hash_next) entry->hash_next->hash_link = entry->hash_link;
     *entry->pool_link = entry->pool_next;
     if (entry->pool_next) entry->pool_next->pool_link = entry->pool_link;
+    detach_arena(entry);
     free(entry);
 }
 
@@ -100,31 +166,69 @@ static void delete_chunk(chunk_record_t* entry) {
     keel_aligned_free(base);
 }
 
+static chunk_record_t* allocate_chunk(keel_chunk_pool_t* pool, size_t size) {
+    chunk_record_t* entry = calloc(1, sizeof(*entry));
+    if (!entry) return NULL;
+    entry->base = keel_aligned_alloc(KEEL_CHUNK_SIZE, size);
+    if (!entry->base) {
+        free(entry);
+        return NULL;
+    }
+    entry->pool = pool;
+    entry->pool_link = &pool->owned_chunks;
+    entry->pool_next = pool->owned_chunks;
+    if (entry->pool_next) entry->pool_next->pool_link = &entry->pool_next;
+    pool->owned_chunks = entry;
+    size_t bucket = chunk_bucket(entry->base);
+    entry->hash_next = chunk_index[bucket];
+    entry->hash_link = &chunk_index[bucket];
+    if (entry->hash_next) entry->hash_next->hash_link = &entry->hash_next;
+    chunk_index[bucket] = entry;
+    return entry;
+}
+
+/* The destroy path transfers both chains in constant time. Direct blocks
+ * and cache overflow are reclaimed incrementally, without a teardown walk. */
+static void reclaim_retired_chunk(chunk_chain_t* chain) {
+    chunk_record_t* entry = chain->first;
+    if (entry) {
+        chain_remove(chain, entry);
+        delete_chunk(entry);
+    }
+}
+
+static void reclaim_arena_cache_overflow(void) {
+    if (cached_arena_chunks.count > KEEL_CHUNK_POOL_CAP) {
+        reclaim_retired_chunk(&cached_arena_chunks);
+    }
+}
+
+static void drain_arena_cache(void) {
+    lock_chunks();
+    while (retired_oversized_chunks.first) reclaim_retired_chunk(&retired_oversized_chunks);
+    while (cached_arena_chunks.first) reclaim_retired_chunk(&cached_arena_chunks);
+    unlock_chunks();
+}
+
 static chunk_record_t* acquire_chunk(keel_chunk_pool_t* pool) {
     if (pool->closed) return NULL;
     chunk_record_t* entry;
-    if (pool->free_count) {
+    if (pool == &global_chunks && cached_arena_chunks.first) {
+        entry = cached_arena_chunks.last;
+        chain_remove(&cached_arena_chunks, entry);
+        detach_arena(entry);
+        reclaim_arena_cache_overflow();
+        ++pool->total_reused;
+    } else if (pool->free_count) {
         entry = find_chunk(pool->free_chunks[--pool->free_count]);
         pool->free_chunks[pool->free_count] = NULL;
         ++pool->total_reused;
     } else {
-        entry = calloc(1, sizeof(*entry));
+        entry = allocate_chunk(pool, KEEL_CHUNK_SIZE);
         if (!entry) return NULL;
-        entry->base = keel_aligned_alloc(KEEL_CHUNK_SIZE, KEEL_CHUNK_SIZE);
-        if (!entry->base) {
-            free(entry);
-            return NULL;
-        }
-        entry->pool = pool;
-        entry->pool_link = &pool->owned_chunks;
-        entry->pool_next = pool->owned_chunks;
-        if (entry->pool_next) entry->pool_next->pool_link = &entry->pool_next;
-        pool->owned_chunks = entry;
-        size_t bucket = chunk_bucket(entry->base);
-        entry->hash_next = chunk_index[bucket];
-        chunk_index[bucket] = entry;
         ++pool->total_allocated;
     }
+    entry->kind = CHUNK_RAW;
     entry->state = CHUNK_LEASED;
     ++pool->checked_out;
     return entry;
@@ -209,6 +313,7 @@ keel_chunk_pool_stats_t keel_chunk_pool_stats(const keel_chunk_pool_t* pool) {
         pool->checked_out, pool->free_count, pool->closed ? 0 : pool->total_frozen,
         pool->total_allocated, pool->total_reused, pool->lazy_reclaims,
     };
+    if (pool == &global_chunks) stats.cached_chunks += cached_arena_chunks.count;
     unlock_chunks();
     return stats;
 }
@@ -249,38 +354,81 @@ static void init_managed_chunk(chunk_record_t* entry, enum chunk_kind kind, uint
     memset(hdr, 0, sizeof(*hdr));
     hdr->generation = next_generation++;
     hdr->mgr_id = mgr_id;
-    hdr->used_bytes = kind == CHUNK_ARENA ? ARENA_START : SLAB_START;
+    hdr->used_bytes = kind == CHUNK_SLAB ? SLAB_START : ARENA_START;
     entry->kind = kind;
 }
 
+#define ARENA_LARGE_THRESHOLD (60 * 1024)
+
+static bool is_arena_chunk(const chunk_record_t* entry) {
+    return entry->kind == CHUNK_ARENA || entry->kind == CHUNK_ARENA_LARGE;
+}
+
+static chunk_chain_t* arena_chain(chunk_record_t* entry) {
+    return entry->kind == CHUNK_ARENA ? &entry->arena->available : &entry->arena->oversized;
+}
+
+static chunk_record_t* add_arena_chunk(arena_mgr_t* mgr, enum chunk_kind kind, size_t size) {
+    chunk_record_t* entry;
+    if (kind == CHUNK_ARENA) {
+        entry = acquire_chunk(&global_chunks);
+    } else {
+        reclaim_retired_chunk(&retired_oversized_chunks);
+        entry = allocate_chunk(&global_chunks, size);
+        if (entry) ++global_chunks.checked_out;
+    }
+    if (!entry) return NULL;
+    init_managed_chunk(entry, kind, mgr->public.mgr_id);
+    if (mgr->public.generation) {
+        ((keel_chunk_hdr_t*)entry->base)->generation = mgr->public.generation;
+    }
+    entry->arena = mgr->lease;
+    ++mgr->lease->refs;
+    chain_append(arena_chain(entry), entry);
+    if (kind == CHUNK_ARENA) mgr->current = entry;
+    return entry;
+}
+
 keel_chunk_mgr_t* keel_chunk_mgr_create(int64_t budget_bytes) {
-    keel_chunk_mgr_t* mgr = calloc(1, sizeof(*mgr));
+    arena_mgr_t* mgr = calloc(1, sizeof(*mgr));
     if (!mgr) return NULL;
+    mgr->lease = calloc(1, sizeof(*mgr->lease));
+    if (!mgr->lease) { free(mgr); return NULL; }
+    mgr->lease->refs = 1;
+    mgr->lease->stats.used_bytes = ARENA_START;
+    mgr->public.budget_bytes = budget_bytes > 0 ? budget_bytes : (int64_t)KEEL_CHUNK_SIZE;
     lock_chunks();
-    chunk_record_t* entry = acquire_chunk(&global_chunks);
+    static bool cleanup_registered;
+    if (!cleanup_registered) cleanup_registered = atexit(drain_arena_cache) == 0;
+    mgr->public.mgr_id = next_mgr_id++;
+    chunk_record_t* entry = add_arena_chunk(mgr, CHUNK_ARENA, KEEL_CHUNK_SIZE);
     if (entry) {
-        init_managed_chunk(entry, CHUNK_ARENA, next_mgr_id++);
-        mgr->chunk = entry->base;
-        mgr->mgr_id = mgr->chunk->mgr_id;
-        mgr->generation = mgr->chunk->generation;
-        mgr->budget_bytes = budget_bytes > 0 ? budget_bytes : (int64_t)KEEL_CHUNK_SIZE;
+        mgr->public.chunk = entry->base;
+        mgr->public.generation = mgr->public.chunk->generation;
     }
     unlock_chunks();
-    if (!entry) { free(mgr); return NULL; }
-    return mgr;
+    if (!entry) { free(mgr->lease); free(mgr); return NULL; }
+    return &mgr->public;
 }
 
 void keel_chunk_mgr_destroy(keel_chunk_mgr_t* mgr) {
     if (!mgr) return;
+    arena_mgr_t* impl = (arena_mgr_t*)mgr;
     lock_chunks();
-    keel_chunk_hdr_t* hdr = mgr->chunk;
-    if (hdr) {
+    arena_lease_t* lease = impl->lease;
+    if (lease) {
+        mgr->chunk->destroyed = true;
+        mgr->chunk->live_objects = 0;
         mgr->chunk = NULL;
-        hdr->destroyed = true;
-        hdr->live_objects = 0;
-        if (hdr->active_borrows == 0) {
-            release_chunk(find_chunk(hdr), false);
-        }
+        impl->current = NULL;
+        impl->lease = NULL;
+        lease->retired = true;
+        global_chunks.checked_out -= lease->available.count + lease->oversized.count;
+        chain_splice(&cached_arena_chunks, &lease->available);
+        chain_splice(&retired_oversized_chunks, &lease->oversized);
+        release_arena_lease(lease);
+        reclaim_arena_cache_overflow();
+        reclaim_retired_chunk(&retired_oversized_chunks);
     }
     unlock_chunks();
 }
@@ -294,26 +442,41 @@ keel_chunk_mgr_stats_t keel_chunk_mgr_stats(const keel_chunk_mgr_t* mgr) {
     keel_chunk_mgr_stats_t stats = {0};
     if (!mgr) return stats;
     lock_chunks();
-    keel_chunk_hdr_t* hdr = mgr->chunk;
-    if (hdr) {
-        stats = (keel_chunk_mgr_stats_t){hdr->used_bytes, hdr->live_objects,
-            hdr->active_borrows};
-    }
+    const arena_lease_t* lease = ((const arena_mgr_t*)mgr)->lease;
+    if (lease) stats = lease->stats;
     unlock_chunks();
     return stats;
 }
 
 keel_managed_ref_t keel_chunk_mgr_alloc(keel_chunk_mgr_t* mgr, size_t size) {
     keel_managed_ref_t ref = {NULL, 0};
-    if (!mgr || size > KEEL_CHUNK_SIZE - ARENA_START) return ref;
-    size_t aligned = ALIGN_TO(size ? size : 1, ARENA_ALIGNMENT);
+    if (!mgr || size > SIZE_MAX - KEEL_CHUNK_SIZE - ARENA_START ||
+        size > INT64_MAX - KEEL_CHUNK_SIZE) return ref;
+    int64_t aligned = (int64_t)ALIGN_TO(size ? size : 1, ARENA_ALIGNMENT);
+    arena_mgr_t* impl = (arena_mgr_t*)mgr;
     lock_chunks();
-    keel_chunk_hdr_t* hdr = mgr->chunk;
-    if (hdr && hdr->used_bytes + (int64_t)aligned <= mgr->budget_bytes &&
-        hdr->used_bytes + (int64_t)aligned <= (int64_t)KEEL_CHUNK_SIZE) {
-        ref = (keel_managed_ref_t){(uint8_t*)hdr + hdr->used_bytes, mgr->generation};
-        hdr->used_bytes += (int64_t)aligned;
-        ++hdr->live_objects;
+    arena_lease_t* lease = impl->lease;
+    if (lease) {
+        chunk_record_t* entry = impl->current;
+        keel_chunk_hdr_t* hdr = entry->base;
+        bool oversized = size > ARENA_LARGE_THRESHOLD;
+        bool grow = oversized || hdr->used_bytes > (int64_t)KEEL_CHUNK_SIZE - aligned;
+        int64_t charge = aligned + (grow ? (int64_t)ARENA_START : 0);
+        if (charge <= mgr->budget_bytes - lease->stats.used_bytes) {
+            if (grow) {
+                size_t block = oversized ? ALIGN_TO(aligned + ARENA_START, KEEL_CHUNK_SIZE) : KEEL_CHUNK_SIZE;
+                enum chunk_kind kind = oversized ? CHUNK_ARENA_LARGE : CHUNK_ARENA;
+                entry = add_arena_chunk(impl, kind, block);
+            }
+            if (entry) {
+                hdr = entry->base;
+                ref = (keel_managed_ref_t){(uint8_t*)hdr + hdr->used_bytes, hdr->generation};
+                hdr->used_bytes += aligned;
+                ++hdr->live_objects;
+                lease->stats.used_bytes += charge;
+                ++lease->stats.live_objects;
+            }
+        }
     }
     unlock_chunks();
     return ref;
@@ -329,7 +492,7 @@ bool keel_chunk_validate(keel_managed_ref_t ref) {
     lock_chunks();
     keel_chunk_hdr_t* hdr = keel_chunk_from_ptr(ref.ptr);
     chunk_record_t* entry = find_chunk(hdr);
-    bool valid = entry && entry->kind == CHUNK_ARENA && !hdr->destroyed &&
+    bool valid = entry && is_arena_chunk(entry) && !entry->arena->retired &&
                  hdr->generation == ref.generation && arena_contains(hdr, ref.ptr);
     unlock_chunks();
     return valid;
@@ -482,7 +645,7 @@ bool keel_pool_mgr_destroy(keel_pool_mgr_t* mgr) {
 static bool borrow_slot(chunk_record_t* entry, const void* ptr, const uint64_t* generation,
                         bool ending, size_t* index) {
     keel_chunk_hdr_t* hdr = entry->base;
-    if (entry->kind == CHUNK_ARENA && (ending || !hdr->destroyed) &&
+    if (is_arena_chunk(entry) && (ending || !entry->arena->retired) &&
         (!generation || hdr->generation == *generation) && arena_contains(hdr, ptr)) {
         *index = ((uintptr_t)ptr - (uintptr_t)hdr) / ARENA_ALIGNMENT;
         return true;
@@ -515,8 +678,24 @@ static bool adjust_borrow(const void* ptr, const uint64_t* generation, bool writ
             if (entry->kind == CHUNK_SLAB) {
                 if (ending) --entry->slab->mgr->stats.active_borrows;
                 else ++entry->slab->mgr->stats.active_borrows;
-            } else if (ending && hdr->active_borrows == 0 && hdr->destroyed) {
-                release_chunk(entry, false);
+            } else {
+                arena_lease_t* lease = entry->arena;
+                lease->stats.active_borrows += delta;
+                if (!ending && hdr->active_borrows == 1) {
+                    chain_remove(arena_chain(entry), entry);
+                } else if (ending && hdr->active_borrows == 0) {
+                    if (!lease->retired) {
+                        chain_append(arena_chain(entry), entry);
+                    } else {
+                        --global_chunks.checked_out;
+                        if (entry->kind == CHUNK_ARENA) {
+                            chain_append(&cached_arena_chunks, entry);
+                            reclaim_arena_cache_overflow();
+                        } else {
+                            delete_chunk(entry);
+                        }
+                    }
+                }
             }
         }
     }

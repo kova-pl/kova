@@ -86,6 +86,10 @@ bool keel_pool_mgr_destroy(keel_pool_mgr_t* mgr);
 void* keel_mem_current(void);
 void keel_mem_push(void* mgr);
 void keel_mem_pop(void);
+bool keel_mem_has_scoped_arena(void);
+/* Allocate len bytes plus room for a terminator. Outside a scope the caller
+ * owns the heap allocation. Inside a scope the arena owns it. */
+char* keel_rt_alloc_cstr(size_t len);
 
 #ifdef __cplusplus
 }

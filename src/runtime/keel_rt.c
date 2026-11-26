@@ -243,8 +243,7 @@ void* keel_arena_create(int64_t capacity) {
 }
 
 void keel_arena_destroy(void* mgr) {
-    if (!mgr) return;
-    keel_chunk_mgr_destroy((keel_chunk_mgr_t*)mgr);
+    keel_chunk_mgr_dispose(mgr);
 }
 
 int64_t keel_arena_used(void* mgr) {
@@ -301,18 +300,27 @@ void* keel_arena_alloc(void* mgr, int64_t size) {
     return ref.ptr;
 }
 
+static keel_chunk_mgr_t* scoped_arena(void) {
+    keel_current_carrier_t carrier = keel_current_carrier();
+    if (!carrier.hooks->is_coro && !g_tls_scopes.mem_depth) return NULL;
+    return keel_current_frame()->mem_mgr;
+}
+
+bool keel_mem_has_scoped_arena(void) {
+    return scoped_arena() != NULL;
+}
+
+char* keel_rt_alloc_cstr(size_t len) {
+    if (len == SIZE_MAX) return NULL;
+    keel_chunk_mgr_t* arena = scoped_arena();
+    return arena ? keel_chunk_mgr_alloc(arena, len + 1).ptr : malloc(len + 1);
+}
+
 const char* keel_str_concat(const char* a, const char* b) {
     const size_t la = a ? strlen(a) : 0;
     const size_t lb = b ? strlen(b) : 0;
-    keel_current_carrier_t carrier = keel_current_carrier();
-    bool scoped = g_tls_scopes.mem_depth > 0;
-    if (carrier.hooks->is_coro) {
-        keel_context_frame_t** slot = keel_current_frame_slot();
-        keel_scoped_frame_t* frame = scoped_frame(slot, false);
-        scoped = (*slot)->mem_mgr || (frame && frame->stacks.mem_depth);
-    }
-    char* out = scoped ? (char*)keel_arena_alloc(NULL, (int64_t)(la + lb + 1))
-                       : (char*)malloc(la + lb + 1);
+    if (la > SIZE_MAX - lb) keel_trap("out of memory concatenating string");
+    char* out = keel_rt_alloc_cstr(la + lb);
     if (!out) keel_trap("out of memory concatenating string");
     if (la > 0) memcpy(out, a, la);
     if (lb > 0) memcpy(out + la, b, lb);
