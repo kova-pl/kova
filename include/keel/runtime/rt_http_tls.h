@@ -27,10 +27,12 @@ int64_t keel_http_wire_flags(int64_t handle);
 void keel_http_wire_set_flags(int64_t handle, int64_t flags);
 int32_t keel_http_wire_error(int64_t handle);
 int32_t keel_http_wire_opened(int64_t handle);
+int32_t keel_http_wire_empty(const char* frame);
 
 /* Durations in monotonic nanoseconds. Zero disables a timeout. Idle bounds
- * the first byte and waits for body progress. The header budget starts with
- * the first byte and is never refreshed while reading that header. */
+ * the wait for keep-alive traffic and body progress.
+ * The header budget starts with the initial read or the first byte of a later
+ * request. It is never refreshed while reading that header. */
 void keel_http_wire_timeouts(int64_t handle, uint64_t header_ns, uint64_t idle_ns);
 
 /* Reads one complete wire frame, including any chunk metadata, into the
@@ -40,6 +42,29 @@ void keel_http_wire_timeouts(int64_t handle, uint64_t header_ns, uint64_t idle_n
 const char* keel_http_wire_recv(int64_t handle, int64_t max_bytes, int32_t response);
 const char* keel_http_wire_recv_tail(int64_t handle, int64_t max_bytes);
 int64_t keel_http_wire_send(int64_t handle, const char* wire, int64_t bytes);
+
+/* One owner of the controller; concurrent signal and queries are allowed.
+ * Close the controller after accept/wait callers have returned. Outstanding
+ * connections retain their own reference until their transport closes. */
+int64_t keel_http_shutdown_open(void);
+void keel_http_shutdown_close(int64_t shutdown);
+void keel_http_shutdown_signal(int64_t shutdown, int64_t deadline_ns);
+int64_t keel_http_shutdown_active(int64_t shutdown);
+int32_t keel_http_shutdown_wait(int64_t shutdown);
+
+/* On success returns the accepted peer token (0 means admission is closed).
+ * The peer owns the socket until passed to wire_open_peer, which consumes it,
+ * or peer_close. Only this API may accept from the managed listener. */
+int64_t keel_http_shutdown_accept(int64_t shutdown, int64_t listener);
+int64_t keel_http_peer_fd(int64_t peer);
+void keel_http_peer_close(int64_t peer);
+int64_t keel_http_wire_open_peer(int64_t peer, int64_t tls);
+
+/* Claim a fully read request. Returns zero when shutdown won the race.
+ * End the claim after the final response or by closing the transport. */
+int32_t keel_http_wire_claim(int64_t wire);
+int32_t keel_http_wire_can_keep_alive(int64_t wire);
+int32_t keel_http_wire_complete(int64_t wire);
 
 /* Decode exactly one complete counted chunked body. Input and output must
  * be disjoint. An empty decoded body returns zero. */

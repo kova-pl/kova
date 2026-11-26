@@ -1,6 +1,8 @@
-import std.http.{HttpClientConn, HttpErr, HttpKeepAliveConn, HttpResponse, HttpServer, HttpTimeouts, HttpsServer,
+import std.http.{HttpClientConn, HttpErr, HttpKeepAliveConn, HttpRequest, HttpResponse, HttpServer,
+    HttpTimeouts, HttpsServer, ServerShutdown,
     HttpMiddleware, HttpRoute, HttpRouter, MiddlewareChain, MiddlewareContext, MiddlewareStep, RouteMatch,
     decode_http_chunks, encode_http_chunks, header_value, parse_cookie, parse_http_request, parse_query_param}
+import std.sync.{Channel}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.tls.{TlsErr, TlsClientConfig, TlsServerConfig, backend_available}
 
@@ -171,11 +173,111 @@ fn test_https_exchange() -> Result[void, HttpErr] {
     return Ok(void)
 }
 
+enum DemoListener {
+    Plain(HttpServer),
+    Secure(HttpsServer),
+}
+
+fn demo_drain_reply(request: HttpRequest, token: i64) -> Result[HttpResponse, HttpErr] {
+    if request.path == "/warm" { return Ok(HttpResponse.ok("ready")) }
+    let exchange = Channel.from_task_arg(token) orelse { return Err(HttpErr.Incomplete) }
+    exchange.send(1) catch |_| { return Err(HttpErr.Incomplete) }
+    exchange.recv() catch |_| { return Err(HttpErr.Incomplete) }
+    return Ok(HttpResponse.ok("request completed during drain"))
+}
+
+fn demo_connect(port: i64, config: Option[TlsClientConfig]) -> Result[HttpClientConn, HttpErr] {
+    let client = try match config {
+        Some(tls) => HttpClientConn.connect_tls("127.0.0.1", port, tls),
+        None => HttpClientConn.connect_loopback(port),
+    }
+    client.set_timeouts(HttpTimeouts { read_header_ns: 1000000000, idle_ns: 1000000000 })
+    return Ok(client)
+}
+
+fn test_drain(listener: DemoListener, config: Option[TlsClientConfig]) -> Result[void, HttpErr] {
+    let port = match listener {
+        DemoListener.Plain(server) => server.port(),
+        DemoListener.Secure(server) => server.port(),
+    }
+    let shutdown = try ServerShutdown.create()
+    defer shutdown.close()
+    let manager = TaskMgr.isolated(2, 8)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 8000000000)
+    defer scope.destroy()
+    let exchange = Channel.create(0)
+    defer exchange.destroy()
+    let token = exchange.task_arg()
+    let timeouts = HttpTimeouts { read_header_ns: 2000000000, idle_ns: 2000000000 }
+    scope.spawn(move || {
+        match listener {
+            DemoListener.Plain(server) => server.serve_with_shutdown(shutdown, manager, timeouts, demo_drain_reply, token),
+            DemoListener.Secure(server) => server.serve_with_shutdown(shutdown, manager, timeouts, demo_drain_reply, token),
+        } catch |_| { require(false, "serve and drain") }
+    }) catch |_| { return Err(HttpErr.Incomplete) }
+
+    let idle = try demo_connect(port, config)
+    defer idle.close()
+    let warm = try idle.get("/warm")
+    require(warm.body == "ready", "establish an idle keep-alive connection")
+
+    scope.spawn(move || {
+        let client = demo_connect(port, config) catch |_| { require(false, "drain client"); return }
+        defer client.close()
+        let response = client.get("/drain") catch |_| { require(false, "draining response"); return }
+        require(response.body == "request completed during drain", "active exchange finishes after signal")
+    }) catch |_| { return Err(HttpErr.Incomplete) }
+
+    let started = exchange.recv() catch |_| { return Err(HttpErr.Incomplete) }
+    assert_eq(started, 1)
+    assert_eq(shutdown.active(), 1)
+    shutdown.signal(monotonic_now_ns() + 2000000000)
+    assert_eq(shutdown.active(), 1)
+    exchange.send(1) catch |_| { return Err(HttpErr.Incomplete) }
+    assert_eq(scope.join(), 0)
+    assert_eq(shutdown.active(), 0)
+    require(match idle.get("/late") { Err(_) => true, Ok(_) => false }, "idle keep-alive was closed")
+    require(match HttpClientConn.connect_loopback(port) {
+        Err(_) => true,
+        Ok(conn) => { conn.close(); false },
+    }, "listener stops accepting")
+    return Ok(void)
+}
+
+fn check_draining() -> Result[void, HttpErr] {
+    try test_drain(DemoListener.Plain(try HttpServer.bind_loopback()), None)
+    let ca = unsafe { keel_env_get("KEEL_HTTP_TLS_CA") }
+    let cert = unsafe { keel_env_get("KEEL_HTTP_TLS_CERT") }
+    let key = unsafe { keel_env_get("KEEL_HTTP_TLS_KEY") }
+    if ca == "" || cert == "" || key == "" { return Ok(void) }
+    let server = try HttpsServer.bind("127.0.0.1", 0, TlsServerConfig.create(cert, key))
+    let client = TlsClientConfig.create("localhost").with_ca(ca)
+    return test_drain(DemoListener.Secure(server), Some(client))
+}
+
+fn check_read_timeout() -> Result[void, HttpErr] {
+    let server = try HttpServer.bind_loopback()
+    defer server.close()
+    let client = try HttpClientConn.connect_loopback(server.port())
+    defer client.close()
+    let conn = try server.accept_conn()
+    defer conn.close()
+    conn.set_timeouts(HttpTimeouts { read_header_ns: 50000000, idle_ns: 1000000000 })
+    require(match conn.next_request() {
+        Err(HttpErr.TimedOut) => true,
+        _ => false,
+    }, "silent first request returns HttpErr.TimedOut")
+    return Ok(void)
+}
+
 fn main() -> i64 {
     test_router() catch |_| { require(false, "router and middleware") }
     check_chunks() catch |_| { require(false, "chunk helpers") }
     test_http_exchange() catch |_| { require(false, "HTTP exchange") }
     test_https_exchange() catch |_| { require(false, "HTTPS exchange") }
+    check_read_timeout() catch |_| { require(false, "read deadline") }
+    check_draining() catch |_| { require(false, "graceful shutdown") }
     unsafe { puts("HTTP production demo passed") }
     return 0
 }

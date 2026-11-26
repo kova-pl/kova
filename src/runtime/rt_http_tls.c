@@ -12,9 +12,14 @@
 
 #ifdef _WIN32
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #else
 #include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 #define HTTP_HEAD_LIMIT 32768
@@ -22,15 +27,40 @@
 #define HTTP_BUFFER_SIZE 16384
 #define HTTP_WIRE_LIMIT (HTTP_HEAD_LIMIT + HTTP_BODY_LIMIT)
 #define HTTP_CLOSE_NS 100000000
+#define HTTP_TLS_RECORD_SIZE 16384
+
+typedef struct http_shutdown http_shutdown_t;
+
+typedef struct http_peer {
+    http_shutdown_t* owner;
+    struct http_peer* next;
+    struct http_peer** link;
+    int64_t fd;
+    bool reading;
+    bool active;
+} http_peer_t;
+
+struct http_shutdown {
+    keel_os_mutex_t mutex;
+    keel_cancel_source_t stop_waiters;
+    keel_completion_t drained;
+    http_peer_t* peers;
+    size_t references;
+    int64_t active;
+    int64_t deadline_ns;
+    bool stopping;
+};
 
 typedef struct {
     int64_t fd;
     int64_t tls;
     int64_t tcp_writer;
+    http_peer_t* peer;
     int64_t flags;
     uint64_t header_ns;
     uint64_t idle_ns;
     int32_t error;
+    bool received;
     size_t start;
     size_t end;
     size_t capacity;
@@ -45,17 +75,229 @@ static uint64_t deadline_after(uint64_t ns) {
     return ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
 }
 
+static uint64_t earlier_deadline(uint64_t first, uint64_t second) {
+    return !first || (second && second < first) ? second : first;
+}
+
+static void interrupt_socket(int64_t fd, bool both) {
+#ifdef _WIN32
+    shutdown((SOCKET)fd, both ? SD_BOTH : SD_RECEIVE);
+#else
+    shutdown((int)fd, both ? SHUT_RDWR : SHUT_RD);
+#endif
+}
+
+static http_shutdown_t* shutdown_handle(int64_t handle) {
+    return (http_shutdown_t*)(intptr_t)handle;
+}
+
+static void shutdown_free(http_shutdown_t* shutdown) {
+    keel_os_mutex_destroy(&shutdown->mutex);
+    free(shutdown);
+}
+
+int64_t keel_http_shutdown_open(void) {
+    http_shutdown_t* shutdown = calloc(1, sizeof(*shutdown));
+    if (!shutdown) return 0;
+    if (!keel_os_mutex_init(&shutdown->mutex)) {
+        free(shutdown);
+        return 0;
+    }
+    shutdown->references = 1;
+    keel_cancel_source_init(&shutdown->stop_waiters);
+    keel_completion_init(&shutdown->drained);
+    return (int64_t)(intptr_t)shutdown;
+}
+
+void keel_http_shutdown_signal(int64_t handle, int64_t deadline_ns) {
+    http_shutdown_t* shutdown = shutdown_handle(handle);
+    if (!shutdown) return;
+    keel_os_mutex_lock(&shutdown->mutex);
+    if (shutdown->stopping) {
+        keel_os_mutex_unlock(&shutdown->mutex);
+        return;
+    }
+    shutdown->stopping = true;
+    shutdown->deadline_ns = deadline_ns;
+    for (http_peer_t* peer = shutdown->peers; peer; peer = peer->next) {
+        if (peer->fd >= 0 && peer->reading && !peer->active) interrupt_socket(peer->fd, false);
+    }
+    if (!shutdown->peers) keel_completion_complete(&shutdown->drained);
+    keel_os_mutex_unlock(&shutdown->mutex);
+    keel_cancel_source_cancel(&shutdown->stop_waiters);
+}
+
+int64_t keel_http_shutdown_active(int64_t handle) {
+    http_shutdown_t* shutdown = shutdown_handle(handle);
+    if (!shutdown) return 0;
+    keel_os_mutex_lock(&shutdown->mutex);
+    int64_t active = shutdown->active;
+    keel_os_mutex_unlock(&shutdown->mutex);
+    return active;
+}
+
+int32_t keel_http_shutdown_wait(int64_t handle) {
+    http_shutdown_t* shutdown = shutdown_handle(handle);
+    if (!shutdown) return KEEL_HTTP_IO_FAILED;
+    keel_os_mutex_lock(&shutdown->mutex);
+    bool stopping = shutdown->stopping;
+    int64_t deadline = shutdown->deadline_ns;
+    keel_os_mutex_unlock(&shutdown->mutex);
+    if (!stopping) return KEEL_HTTP_IO_FAILED;
+    int32_t status = keel_completion_wait(&shutdown->drained, keel_cancel_current(), deadline);
+    if (status == KEEL_WAIT_OK) return 0;
+
+    keel_os_mutex_lock(&shutdown->mutex);
+    for (http_peer_t* peer = shutdown->peers; peer; peer = peer->next) {
+        if (peer->fd >= 0) interrupt_socket(peer->fd, true);
+    }
+    keel_os_mutex_unlock(&shutdown->mutex);
+    return status == KEEL_SYNC_WAIT_TIMED_OUT ? KEEL_HTTP_TIMED_OUT : KEEL_HTTP_IO_FAILED;
+}
+
+void keel_http_shutdown_close(int64_t handle) {
+    http_shutdown_t* shutdown = shutdown_handle(handle);
+    if (!shutdown) return;
+    keel_http_shutdown_signal(handle, (int64_t)keel_monotonic_now_ns());
+    keel_os_mutex_lock(&shutdown->mutex);
+    bool last = --shutdown->references == 0;
+    keel_os_mutex_unlock(&shutdown->mutex);
+    if (last) shutdown_free(shutdown);
+}
+
+static void forward_cancel(void* context) {
+    keel_cancel_source_cancel(context);
+}
+
+static keel_io_err_t wait_until_stopped(http_shutdown_t* server, int64_t fd, uint64_t deadline) {
+    keel_cancel_state_t* stop = keel_cancel_source_token(&server->stop_waiters);
+    keel_cancel_state_t* current = keel_cancel_current();
+    if (!current) return keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)fd, KEEL_REACTOR_READ, stop, deadline);
+
+    keel_cancel_source_t either;
+    keel_cancel_source_init(&either);
+    keel_cancel_subscription_t* stop_watch = keel_cancel_subscribe(stop, forward_cancel, &either);
+    keel_cancel_subscription_t* task_watch = keel_cancel_subscribe(current, forward_cancel, &either);
+    if (current->deadline_ns > 0) deadline = earlier_deadline(deadline, (uint64_t)current->deadline_ns);
+    keel_io_err_t result = keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)fd, KEEL_REACTOR_READ,
+                                                keel_cancel_source_token(&either), deadline);
+    keel_cancel_unsubscribe(task_watch);
+    keel_cancel_unsubscribe(stop_watch);
+    return result;
+}
+
+/* The listener is nonblocking. This critical section contains no reactor
+ * wait, so a ready/stop race cannot accept after the stop transition. */
+static int64_t accept_ready(int64_t listener) {
+#ifdef _WIN32
+    SOCKET fd = accept((SOCKET)listener, NULL, NULL);
+    if (fd == INVALID_SOCKET) {
+        int error = WSAGetLastError();
+        return error == WSAEWOULDBLOCK || error == WSAEINTR || error == WSAECONNRESET ? -1 : KEEL_HTTP_IO_FAILED;
+    }
+    u_long nonblocking = 1;
+    bool configured = ioctlsocket(fd, FIONBIO, &nonblocking) == 0;
+#else
+    int fd = accept((int)listener, NULL, NULL);
+    if (fd < 0) return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ||
+                       errno == ECONNABORTED ? -1 : KEEL_HTTP_IO_FAILED;
+    int flags = fcntl(fd, F_GETFL);
+    bool configured = flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
+    int enabled = 1;
+    if (configured) configured = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&enabled, sizeof(enabled)) == 0;
+#ifdef SO_NOSIGPIPE
+    if (configured) configured = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, (const char*)&enabled, sizeof(enabled)) == 0;
+#endif
+    if (configured) return (int64_t)fd;
+    /* This descriptor has not been published or registered with the reactor. */
+#ifdef _WIN32
+    closesocket(fd);
+#else
+    close(fd);
+#endif
+    return KEEL_HTTP_IO_FAILED;
+}
+
+int64_t keel_http_shutdown_accept(int64_t handle, int64_t listener) {
+    http_shutdown_t* shutdown = shutdown_handle(handle);
+    if (!shutdown || listener < 0) return KEEL_HTTP_IO_FAILED;
+    http_peer_t* peer = malloc(sizeof(*peer));
+    if (!peer) return KEEL_HTTP_IO_FAILED;
+    for (;;) {
+        keel_io_err_t ready = wait_until_stopped(shutdown, listener, 0);
+        keel_os_mutex_lock(&shutdown->mutex);
+        int64_t fd = KEEL_HTTP_IO_FAILED;
+        if (!shutdown->stopping && ready == KEEL_IO_OK) fd = accept_ready(listener);
+        bool stopping = shutdown->stopping;
+        if (fd >= 0) {
+            *peer = (http_peer_t){.owner = shutdown, .fd = fd, .reading = true,
+                                  .next = shutdown->peers, .link = &shutdown->peers};
+            if (peer->next) peer->next->link = &peer->next;
+            shutdown->peers = peer;
+            ++shutdown->references;
+        }
+        keel_os_mutex_unlock(&shutdown->mutex);
+        if (fd >= 0) return (int64_t)(intptr_t)peer;
+        if (fd == -1) continue;
+        free(peer);
+        return stopping ? 0 : fd;
+    }
+}
+
+static http_peer_t* peer_handle(int64_t handle) {
+    return (http_peer_t*)(intptr_t)handle;
+}
+
+int64_t keel_http_peer_fd(int64_t handle) {
+    http_peer_t* peer = peer_handle(handle);
+    return peer ? peer->fd : -1;
+}
+
+/* Retire the descriptor before its owner calls a runtime close that can
+ * relinquish it to the OS, so shutdown never hits a reused descriptor. */
+static uint64_t retire_peer(http_peer_t* peer) {
+    http_shutdown_t* shutdown = peer->owner;
+    keel_os_mutex_lock(&shutdown->mutex);
+    peer->fd = -1;
+    uint64_t deadline = shutdown->stopping && shutdown->deadline_ns > 0 ? (uint64_t)shutdown->deadline_ns : 0;
+    keel_os_mutex_unlock(&shutdown->mutex);
+    return deadline;
+}
+
+static void release_peer(http_peer_t* peer) {
+    http_shutdown_t* shutdown = peer->owner;
+    keel_os_mutex_lock(&shutdown->mutex);
+    if (peer->active) --shutdown->active;
+    *peer->link = peer->next;
+    if (peer->next) peer->next->link = peer->link;
+    if (shutdown->stopping && !shutdown->peers) keel_completion_complete(&shutdown->drained);
+    bool last = --shutdown->references == 0;
+    keel_os_mutex_unlock(&shutdown->mutex);
+    free(peer);
+    if (last) shutdown_free(shutdown);
+}
+
+void keel_http_peer_close(int64_t handle) {
+    http_peer_t* peer = peer_handle(handle);
+    if (!peer) return;
+    int64_t fd = peer->fd;
+    retire_peer(peer);
+    keel_tcp_close(fd);
+    release_peer(peer);
+}
+
 static http_wire_t* wire_handle(int64_t handle) {
     return (http_wire_t*)(intptr_t)handle;
 }
 
-int64_t keel_http_wire_open(int64_t fd, int64_t tls, const char* host) {
+static int64_t wire_open(int64_t fd, int64_t tls, const char* host, http_peer_t* peer) {
     size_t host_size = host ? strlen(host) : 0;
     if (host_size > HTTP_HEAD_LIMIT - sizeof("Host: []:")) goto failed;
     http_wire_t* wire = malloc(sizeof(*wire) + (host ? host_size + sizeof("Host: []:") : sizeof("Host: 127.0.0.1:")));
     if (!wire) goto failed;
     wire->tcp_writer = 0;
-    if (!tls) {
+    if (!tls && !peer) {
         wire->tcp_writer = keel_http_conn_create(fd);
         if (!wire->tcp_writer) {
             free(wire);
@@ -64,9 +306,16 @@ int64_t keel_http_wire_open(int64_t fd, int64_t tls, const char* host) {
     }
     wire->fd = fd;
     wire->tls = tls;
+    wire->peer = peer;
+    if (peer) {
+        keel_os_mutex_lock(&peer->owner->mutex);
+        peer->reading = false;
+        keel_os_mutex_unlock(&peer->owner->mutex);
+    }
     wire->flags = 1;
     wire->header_ns = wire->idle_ns = 0;
     wire->error = 0;
+    wire->received = false;
     wire->start = wire->end = 0;
     wire->capacity = sizeof(wire->inline_data);
     wire->data = wire->inline_data;
@@ -79,17 +328,35 @@ int64_t keel_http_wire_open(int64_t fd, int64_t tls, const char* host) {
     return (int64_t)(intptr_t)wire;
 
 failed:
+    if (peer) retire_peer(peer);
     if (tls) keel_tls_close(tls, deadline_after(HTTP_CLOSE_NS));
     else keel_tcp_close(fd);
+    if (peer) release_peer(peer);
     return 0;
+}
+
+int64_t keel_http_wire_open(int64_t fd, int64_t tls, const char* host) {
+    return wire_open(fd, tls, host, NULL);
+}
+
+int64_t keel_http_wire_open_peer(int64_t handle, int64_t tls) {
+    http_peer_t* peer = peer_handle(handle);
+    return peer ? wire_open(peer->fd, tls, NULL, peer) : 0;
 }
 
 void keel_http_wire_disconnect(int64_t handle) {
     http_wire_t* wire = wire_handle(handle);
     if (!wire || wire->fd < 0) return;
-    if (wire->tls) keel_tls_close(wire->tls, deadline_after(HTTP_CLOSE_NS));
-    else keel_http_conn_disconnect(wire->tcp_writer);
+    uint64_t deadline = deadline_after(HTTP_CLOSE_NS);
+    if (wire->peer) deadline = earlier_deadline(deadline, retire_peer(wire->peer));
+    if (wire->tls) keel_tls_close(wire->tls, deadline);
+    else if (wire->tcp_writer) keel_http_conn_disconnect(wire->tcp_writer);
+    else keel_tcp_close(wire->fd);
     wire->fd = -1;
+    if (wire->peer) {
+        release_peer(wire->peer);
+        wire->peer = NULL;
+    }
 }
 
 void keel_http_wire_destroy(int64_t handle) {
@@ -132,11 +399,78 @@ int32_t keel_http_wire_opened(int64_t handle) {
     return wire && wire->fd >= 0;
 }
 
+int32_t keel_http_wire_empty(const char* frame) {
+    return !frame || !*frame;
+}
+
 void keel_http_wire_timeouts(int64_t handle, uint64_t header_ns, uint64_t idle_ns) {
     http_wire_t* wire = wire_handle(handle);
     if (!wire) return;
     wire->header_ns = header_ns;
     wire->idle_ns = idle_ns;
+}
+
+int32_t keel_http_wire_claim(int64_t handle) {
+    http_wire_t* wire = wire_handle(handle);
+    http_peer_t* peer = wire->peer;
+    if (!peer) return 1;
+    http_shutdown_t* shutdown = peer->owner;
+    keel_os_mutex_lock(&shutdown->mutex);
+    peer->reading = false;
+    bool admitted = !shutdown->stopping && !peer->active;
+    if (admitted) {
+        peer->active = true;
+        ++shutdown->active;
+    }
+    keel_os_mutex_unlock(&shutdown->mutex);
+    return admitted;
+}
+
+int32_t keel_http_wire_can_keep_alive(int64_t handle) {
+    http_wire_t* wire = wire_handle(handle);
+    http_peer_t* peer = wire->peer;
+    if (!peer) return 1;
+    http_shutdown_t* shutdown = peer->owner;
+    keel_os_mutex_lock(&shutdown->mutex);
+    bool keep = !shutdown->stopping;
+    keel_os_mutex_unlock(&shutdown->mutex);
+    return keep;
+}
+
+int32_t keel_http_wire_complete(int64_t handle) {
+    http_wire_t* wire = wire_handle(handle);
+    http_peer_t* peer = wire->peer;
+    if (!peer) return 1;
+    http_shutdown_t* shutdown = peer->owner;
+    keel_os_mutex_lock(&shutdown->mutex);
+    bool keep = !shutdown->stopping;
+    /* A draining request remains active until the owner releases the socket. */
+    if (keep && peer->active) {
+        peer->active = false;
+        --shutdown->active;
+    }
+    keel_os_mutex_unlock(&shutdown->mutex);
+    return keep;
+}
+
+/* Before entering an OpenSSL read, wait for the first bytes outside TLS.
+ * Stopping here leaves the TLS stream usable for close_notify. Stop races
+ * with the transition into transport I/O under the admission lock. */
+static int32_t prepare_managed_read(http_wire_t* wire, uint64_t deadline) {
+    http_peer_t* peer = wire->peer;
+    http_shutdown_t* shutdown = peer->owner;
+    bool buffered = wire->start < wire->end;
+    keel_io_err_t ready = buffered ? KEEL_IO_OK : wait_until_stopped(shutdown, wire->fd, deadline);
+    keel_os_mutex_lock(&shutdown->mutex);
+    int32_t status = KEEL_HTTP_IO_FAILED;
+    if (shutdown->stopping) status = KEEL_HTTP_EOF;
+    else if (ready == KEEL_IO_WOULD_BLOCK) status = KEEL_HTTP_TIMED_OUT;
+    else if (ready == KEEL_IO_OK && !peer->active) {
+        peer->reading = true;
+        status = 1;
+    }
+    keel_os_mutex_unlock(&shutdown->mutex);
+    return status;
 }
 
 static bool token_byte(unsigned char c) {
@@ -165,11 +499,12 @@ static bool field_is(const char* name, size_t size, const char* lower) {
 static bool ows(char c) { return c == ' ' || c == '\t'; }
 
 static const char* field_colon(const char* line, const char* end) {
-    const char* colon = memchr(line, ':', (size_t)(end - line));
-    if (!colon || colon == line) return NULL;
-    size_t name_size = strspn(line, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                                   "0123456789!#$%&'*+-.^`|~");
-    return name_size == (size_t)(colon - line) && field_value(colon + 1, end) ? colon : NULL;
+    /* strspn stops at the colon or the CR terminating this counted line. */
+    size_t name = strspn(line, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                              "0123456789!#$%&'*+-.^`|~");
+    if (!name || name >= (size_t)(end - line) || line[name] != ':') return NULL;
+    const char* colon = line + name;
+    return field_value(colon + 1, end) ? colon : NULL;
 }
 
 static bool end_to_end_trailer(const char* line, size_t n) {
@@ -397,14 +732,19 @@ static int64_t read_transport(http_wire_t* wire, char* data, size_t size, uint64
 static int64_t fill(http_wire_t* wire, size_t limit, uint64_t deadline) {
     size_t used = wire->end - wire->start;
     if (used >= limit) return KEEL_HTTP_TOO_LARGE;
-    if (wire->end == wire->capacity && wire->start) {
+    /* OpenSSL's socket BIO has read-ahead off. A full record-sized read
+     * leaves no decrypted suffix hidden from the managed idle readiness gate. */
+    size_t wanted = wire->peer && wire->tls ? HTTP_TLS_RECORD_SIZE : 1;
+    if (wire->capacity - wire->end < wanted && wire->start) {
         memmove(wire->data, wire->data + wire->start, used);
         wire->start = 0;
         wire->end = used;
     }
-    if (wire->end == wire->capacity) {
+    if (wire->capacity - wire->end < wanted) {
         size_t capacity = wire->capacity * 2;
-        if (capacity > limit) capacity = limit;
+        size_t ceiling = limit + wanted - 1;
+        if (capacity > ceiling) capacity = ceiling;
+        if (capacity < used + wanted) capacity = used + wanted;
         char* data;
         if (wire->data == wire->inline_data) {
             data = malloc(capacity);
@@ -418,6 +758,7 @@ static int64_t fill(http_wire_t* wire, size_t limit, uint64_t deadline) {
     }
     size_t available = wire->capacity - wire->end;
     if (available > limit - used) available = limit - used;
+    if (available < wanted) available = wanted;
     int64_t n = read_transport(wire, wire->data + wire->end, available, deadline);
     if (n > 0) wire->end += (size_t)n;
     return n;
@@ -433,6 +774,7 @@ static const char* take(http_wire_t* wire, size_t bytes) {
     if (!text) return frame_error(wire, KEEL_HTTP_IO_FAILED);
     memcpy(text, wire->data + wire->start, bytes);
     text[bytes] = '\0';
+    wire->received = true;
     wire->start += bytes;
     if (wire->start == wire->end) wire->start = wire->end = 0;
     return text;
@@ -445,12 +787,18 @@ const char* keel_http_wire_recv(int64_t handle, int64_t max_bytes, int32_t respo
     if (max_bytes <= 0) return frame_error(wire, KEEL_HTTP_TOO_LARGE);
     size_t limit = max_bytes < HTTP_WIRE_LIMIT ? (size_t)max_bytes : HTTP_WIRE_LIMIT;
     size_t head_limit = limit < HTTP_HEAD_LIMIT ? limit : HTTP_HEAD_LIMIT;
+    uint64_t deadline = wire->received ? 0 : deadline_after(wire->header_ns);
+    uint64_t first_wait = earlier_deadline(deadline, deadline_after(wire->idle_ns));
+    if (wire->peer) {
+        int status = prepare_managed_read(wire, first_wait);
+        if (status <= 0) return status ? frame_error(wire, status) : "";
+    }
     if (wire->start == wire->end) {
-        int64_t n = fill(wire, head_limit, deadline_after(wire->idle_ns));
+        int64_t n = fill(wire, head_limit, first_wait);
         if (!n) return "";
         if (n < 0) return frame_error(wire, n);
     }
-    uint64_t deadline = deadline_after(wire->header_ns);
+    if (wire->received) deadline = deadline_after(wire->header_ns);
     http_head_t head = {0};
     for (;;) {
         size_t used = wire->end - wire->start;

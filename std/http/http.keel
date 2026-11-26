@@ -6,7 +6,8 @@ import std.net
 import std.text
 import std.fmt
 import std.bytes.{Bytes}
-import std.task.{monotonic_now_ns}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.mem.{ArenaMgr}
 import std.json
 import std.tls.{TlsClientConfig, TlsServerConfig, TlsStream, TlsErr}
 
@@ -24,10 +25,24 @@ extern "c" fn keel_http_wire_send(handle: i64, wire: String, bytes: i64) -> i64
 extern "c" fn keel_http_wire_flags(handle: i64) -> i64
 extern "c" fn keel_http_wire_set_flags(handle: i64, flags: i64) -> void
 extern "c" fn keel_http_wire_opened(handle: i64) -> i32
+extern "c" fn keel_http_wire_empty(frame: String) -> i32
 extern "c" fn keel_http_wire_error(handle: i64) -> i32
 extern "c" fn keel_http_wire_timeouts(handle: i64, header_ns: u64, idle_ns: u64) -> void
 extern "c" fn keel_http_wire_disconnect(handle: i64) -> void
 extern "c" fn keel_http_wire_destroy(handle: i64) -> void
+
+extern "c" fn keel_http_shutdown_open() -> i64
+extern "c" fn keel_http_shutdown_close(handle: i64) -> void
+extern "c" fn keel_http_shutdown_signal(handle: i64, deadline_ns: i64) -> void
+extern "c" fn keel_http_shutdown_active(handle: i64) -> i64
+extern "c" fn keel_http_shutdown_wait(handle: i64) -> i32
+extern "c" fn keel_http_shutdown_accept(handle: i64, listener: i64) -> i64
+extern "c" fn keel_http_peer_fd(peer: i64) -> i64
+extern "c" fn keel_http_peer_close(peer: i64) -> void
+extern "c" fn keel_http_wire_open_peer(peer: i64, tls: i64) -> i64
+extern "c" fn keel_http_wire_claim(handle: i64) -> i32
+extern "c" fn keel_http_wire_can_keep_alive(handle: i64) -> i32
+extern "c" fn keel_http_wire_complete(handle: i64) -> i32
 
 pub enum HttpErr {
     Malformed,
@@ -731,8 +746,8 @@ fn http_wire_error(status: i64) -> HttpErr {
 }
 
 // Monotonic durations. Zero disables the relevant deadline. The header
-// deadline is measured from the first byte and covers the entire head.
-// The idle deadline is used before a head and between reads of its body.
+// deadline starts when reading the initial request or once the first byte
+// arrives on a reused connection. Idle bounds waits for traffic and body progress.
 pub struct HttpTimeouts {
     pub read_header_ns: u64,
     pub idle_ns: u64,
@@ -741,12 +756,20 @@ pub struct HttpTimeouts {
 struct HttpSocket {
     handle: i64,
     tcp_writer: i64,
+    managed: bool,
 }
 
 impl HttpSocket {
     fn open(stream: TcpStream, tls: i64, host: String) -> HttpSocket {
         let handle = unsafe { keel_http_wire_open(stream.fd, tls, host) }
-        return HttpSocket { handle: handle, tcp_writer: unsafe { keel_http_wire_tcp_writer(handle) } }
+        return HttpSocket { handle: handle, tcp_writer: unsafe { keel_http_wire_tcp_writer(handle) }, managed: false }
+    }
+
+    fn open_peer(peer: i64, tls: i64) -> Result[HttpKeepAliveConn, HttpErr] {
+        let handle = unsafe { keel_http_wire_open_peer(peer, tls) }
+        let socket = HttpSocket { handle: handle, tcp_writer: 0, managed: true }
+        try socket.check()
+        return Ok(HttpKeepAliveConn { socket: socket })
     }
 
     fn is_open(self) -> bool {
@@ -767,6 +790,22 @@ impl HttpSocket {
         unsafe { keel_http_wire_set_flags(self.handle, flags) }
     }
 
+    fn admit(self) -> bool {
+        return !self.managed || unsafe { keel_http_wire_claim(self.handle) } != 0
+    }
+
+    fn can_keep_alive(self) -> bool {
+        return !self.managed || unsafe { keel_http_wire_can_keep_alive(self.handle) } != 0
+    }
+
+    fn finish_response(self, keep: bool, status: i64) -> void {
+        if !keep {
+            self.disconnect()
+        } else if self.managed && (status >= 200 || status == 101) {
+            if unsafe { keel_http_wire_complete(self.handle) } == 0 { self.disconnect() }
+        }
+    }
+
     fn request_flags(self) -> i64 {
         return unsafe { keel_http_wire_flags(self.handle) }
     }
@@ -781,9 +820,10 @@ impl HttpSocket {
 
     fn receive(self, mode: i32) -> Result[String, HttpErr] {
         let raw = unsafe { keel_http_wire_recv(self.handle, max_message_bytes(), mode) }
-        if raw == "" {
+        if unsafe { keel_http_wire_empty(raw) } != 0 {
             let status = unsafe { keel_http_wire_error(self.handle) } as i64
             if status < 0 { return Err(http_wire_error(status)) }
+            return Ok("")
         }
         return Ok(raw)
     }
@@ -804,7 +844,7 @@ impl HttpSocket {
         let mut size = 0
         while true {
             let raw = unsafe { keel_http_wire_recv_tail(self.handle, tcp_chunk_bytes()) }
-            if raw == "" {
+            if unsafe { keel_http_wire_empty(raw) } != 0 {
                 let status = unsafe { keel_http_wire_error(self.handle) } as i64
                 if status < 0 { return Err(http_wire_error(status)) }
                 return Ok(writer.finish())
@@ -836,6 +876,7 @@ impl HttpKeepAliveConn {
         if raw == "" { return Ok(None) }
         let head = try split_head(raw)
         let request = try parse_request_body(raw, head)
+        if !self.socket.admit() { return Ok(None) }
         self.socket.set_request(!head.fields.close_connection, request.method == "HEAD")
         return Ok(Some(request))
     }
@@ -853,7 +894,7 @@ impl HttpKeepAliveConn {
     pub fn respond(self, resp: HttpResponse, keep_alive: bool) -> Result[void, HttpErr] {
         try self.socket.check()
         let flags = self.socket.request_flags()
-        let keep = keep_alive && (flags & 1) != 0
+        let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
         let writer = self.socket.tcp_writer
         if writer != 0 {
             try validate_response(resp, byte_len(resp.body))
@@ -867,25 +908,25 @@ impl HttpKeepAliveConn {
         } else {
             try self.socket.send(try format_response_wire(resp, keep, (flags & 2) != 0, ""))
         }
-        if !keep { self.socket.disconnect() }
+        self.socket.finish_response(keep, resp.status)
         return Ok(void)
     }
 
     pub fn respond_routed(self, result: RoutedResponse, keep_alive: bool) -> Result[void, HttpErr] {
         if result.allow == "" { return self.respond(result.response, keep_alive) }
         let flags = self.socket.request_flags()
-        let keep = keep_alive && (flags & 1) != 0
+        let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
         try self.socket.send(try format_response_wire(result.response, keep, (flags & 2) != 0, result.allow))
-        if !keep { self.socket.disconnect() }
+        self.socket.finish_response(keep, result.response.status)
         return Ok(void)
     }
 
     pub fn respond_chunked(self, status: i64, content_type: String, chunks: []String, keep_alive: bool) -> Result[void, HttpErr] {
         let flags = self.socket.request_flags()
-        let keep = keep_alive && (flags & 1) != 0
+        let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
         let raw = try chunked_response_wire(status, content_type, chunks, keep, (flags & 2) != 0)
         try self.socket.send(raw)
-        if !keep { self.socket.disconnect() }
+        self.socket.finish_response(keep, status)
         return Ok(void)
     }
 
@@ -1082,6 +1123,20 @@ impl HttpServer {
         return Ok(conn)
     }
 
+    // Use one accept loop on this listener while shutdown controls admission.
+    pub fn accept_until(self, shutdown: ServerShutdown) -> Result[Option[HttpKeepAliveConn], HttpErr] {
+        let peer = try shutdown.accept_peer(self.listener.fd)
+        if peer == 0 { return Ok(None) }
+        return Ok(Some(try HttpSocket.open_peer(peer, 0)))
+    }
+
+    // Owns and closes the listener. Use an isolated manager. The manager and
+    // handler state must live until the connection workers have returned.
+    pub fn serve_with_shutdown(self, shutdown: ServerShutdown, manager: TaskMgr,
+        timeouts: HttpTimeouts, handler: HttpServeHandler, state: i64) -> Result[void, HttpErr] {
+        return http_serve_listener(self, None, shutdown, manager, timeouts, handler, state)
+    }
+
     pub fn accept_request(self) -> Result[HttpConn, HttpErr] {
         let conn = try self.accept_conn()
         let next = conn.next_request() catch |error| {
@@ -1126,9 +1181,134 @@ impl HttpsServer {
         return Ok(HttpKeepAliveConn { socket: socket })
     }
 
+    pub fn accept_until(self, shutdown: ServerShutdown) -> Result[Option[HttpKeepAliveConn], HttpErr] {
+        let peer = try shutdown.accept_peer(self.server.listener.fd)
+        if peer == 0 { return Ok(None) }
+        return Ok(Some(try http_accept_tls_peer(peer, self.config)))
+    }
+
+    // TLS handshakes run on connection workers. This closes the listener.
+    // Keep the TLS config and handler state alive through worker completion.
+    pub fn serve_with_shutdown(self, shutdown: ServerShutdown, manager: TaskMgr,
+        timeouts: HttpTimeouts, handler: HttpServeHandler, state: i64) -> Result[void, HttpErr] {
+        return http_serve_listener(self.server, Some(self.config), shutdown, manager, timeouts, handler, state)
+    }
+
     pub fn close(self) -> void {
         self.server.close()
     }
+}
+
+// The controller can be shared with a signaling task. The owner closes it
+// once, after the accept and drain callers have returned.
+pub struct ServerShutdown {
+    handle: i64,
+}
+
+impl ServerShutdown {
+    pub fn create() -> Result[ServerShutdown, HttpErr] {
+        let handle = unsafe { keel_http_shutdown_open() }
+        if handle == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
+        return Ok(ServerShutdown { handle: handle })
+    }
+
+    // The first signal closes admission and supplies the absolute monotonic
+    // drain deadline. Zero waits indefinitely for admitted handlers.
+    pub fn signal(self, drain_deadline_ns: i64) -> void {
+        unsafe { keel_http_shutdown_signal(self.handle, drain_deadline_ns) }
+    }
+
+    pub fn active(self) -> i64 {
+        return unsafe { keel_http_shutdown_active(self.handle) }
+    }
+
+    // Call after signaling. On deadline, outstanding transport I/O is
+    // interrupted and TimedOut is returned. User handlers must cooperate
+    // with shutdown if they spend time outside the HTTP transport.
+    pub fn wait_drained(self) -> Result[void, HttpErr] {
+        let status = unsafe { keel_http_shutdown_wait(self.handle) }
+        if status < 0 { return Err(http_wire_error(status as i64)) }
+        return Ok(void)
+    }
+
+    pub fn close(self) -> void {
+        unsafe { keel_http_shutdown_close(self.handle) }
+    }
+
+    fn accept_peer(self, listener: i64) -> Result[i64, HttpErr] {
+        let peer = unsafe { keel_http_shutdown_accept(self.handle, listener) }
+        if peer < 0 { return Err(http_wire_error(peer)) }
+        return Ok(peer)
+    }
+}
+
+pub type HttpServeHandler = fn(HttpRequest, i64) -> Result[HttpResponse, HttpErr]
+
+fn http_accept_tls_peer(peer: i64, config: TlsServerConfig) -> Result[HttpKeepAliveConn, HttpErr] {
+    let stream = TcpStream { fd: unsafe { keel_http_peer_fd(peer) } }
+    let tls = TlsStream.accept(stream, config) catch |error| {
+        unsafe { keel_http_peer_close(peer) }
+        return Err(http_tls_error(error))
+    }
+    return HttpSocket.open_peer(peer, tls.runtime_handle())
+}
+
+fn http_handshake_config(mut config: TlsServerConfig, timeout_ns: u64) -> TlsServerConfig {
+    if timeout_ns == 0 { return config }
+    let now = monotonic_now_ns() as u64
+    let until = if timeout_ns > ~now { ~(0 as u64) } else { now + timeout_ns }
+    if config.deadline_ns == 0 || until < config.deadline_ns { config.deadline_ns = until }
+    return config
+}
+
+fn http_serve_exchange(conn: HttpKeepAliveConn, handler: HttpServeHandler, state: i64) -> bool {
+    // The request arena holds the wire frame, parsed fields and response.
+    let arena = ArenaMgr.create(8 * max_message_bytes())
+    defer arena.destroy()
+    with (mem: arena) {
+        let next = conn.next_request() catch |_| { return false }
+        let request = next orelse { return false }
+        let response = handler(request, state) catch |_| {
+            HttpResponse { status: 500, content_type: "text/plain; charset=utf-8", body: "Internal Server Error" }
+        }
+        conn.respond(response, true) catch |_| { return false }
+    }
+    return true
+}
+
+fn http_serve_peer(peer: i64, tls: Option[TlsServerConfig], timeouts: HttpTimeouts, handler: HttpServeHandler, state: i64) -> void {
+    let conn = match tls {
+        Some(config) => http_accept_tls_peer(peer, http_handshake_config(config, timeouts.read_header_ns)),
+        None => HttpSocket.open_peer(peer, 0),
+    } catch |_| { return }
+    defer conn.close()
+    conn.set_timeouts(timeouts)
+    while http_serve_exchange(conn, handler, state) {}
+}
+
+fn http_admit_peers(server: HttpServer, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
+    timeouts: HttpTimeouts, handler: HttpServeHandler, state: i64) -> Result[void, HttpErr] {
+    while true {
+        let peer = try shutdown.accept_peer(server.listener.fd)
+        if peer == 0 { return Ok(void) }
+        manager.spawn(move || { http_serve_peer(peer, tls, timeouts, handler, state) }) catch |_| {
+            unsafe { keel_http_peer_close(peer) }
+            return Err(HttpErr.Network(NetErr.IoFailed))
+        }
+    }
+    return Ok(void)
+}
+
+fn http_serve_listener(server: HttpServer, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
+    timeouts: HttpTimeouts, handler: HttpServeHandler, state: i64) -> Result[void, HttpErr] {
+    let admission = http_admit_peers(server, tls, shutdown, manager, timeouts, handler, state)
+    server.close()
+    admission catch |error| {
+        shutdown.signal(monotonic_now_ns())
+        shutdown.wait_drained() catch |_| {}
+        return Err(error)
+    }
+    return shutdown.wait_drained()
 }
 
 fn http_query_decode(text: String) -> Option[String] {
