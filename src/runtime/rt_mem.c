@@ -251,7 +251,11 @@ static void drain_arena_cache(void);
 #if defined(_WIN32)
 static INIT_ONCE cache_once = INIT_ONCE_STATIC_INIT;
 static DWORD cache_key;
-static void CALLBACK exit_thread_cache(void* arg) { destroy_thread_cache(arg); }
+static void CALLBACK exit_thread_cache(void* arg) {
+    /* A later FLS callback can still dispose the thread's root arena. */
+    FlsSetValue(cache_key, NULL);
+    destroy_thread_cache(arg);
+}
 static BOOL CALLBACK create_cache_key(PINIT_ONCE once, PVOID arg, PVOID* context) {
     (void)once; (void)arg; (void)context;
     cache_key = FlsAlloc(exit_thread_cache);

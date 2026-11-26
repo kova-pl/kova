@@ -468,6 +468,22 @@ static void test_private_arena_promotion() {
     }
 }
 
+static void test_thread_exit_with_cached_and_live_arenas() {
+    const auto baseline = keel_global_chunk_pool_stats().checked_out;
+    std::thread worker([] {
+        // Initialize the cache slot before the root-arena slot.
+        auto* arena = keel_chunk_mgr_create(2 * KEEL_CHUNK_SIZE);
+        check(arena && keel_chunk_mgr_alloc(arena, 60 * 1024).ptr &&
+                  keel_chunk_mgr_alloc(arena, 60 * 1024).ptr, "warm two thread-local chunks");
+        keel_chunk_mgr_dispose(arena);
+        auto* root = static_cast<keel_chunk_mgr_t*>(keel_mem_current());
+        check(root && keel_chunk_mgr_alloc(root, 64).ptr, "leave a live root arena at thread exit");
+    });
+    worker.join();
+    check(keel_global_chunk_pool_stats().checked_out == baseline,
+          "thread exit releases a live root arena alongside its cache");
+}
+
 static void test_private_arena_thread_caches() {
     constexpr unsigned thread_count = 8;
     constexpr unsigned chunks_per_thread = 3;
@@ -1194,6 +1210,7 @@ static void test_deterministic_sim_replay() {
 }
 
 int main() {
+    test_thread_exit_with_cached_and_live_arenas();
     test_atomic_budget();
     test_exhausted_scopes_leave_domain_capacity();
     test_domain_shutdown();
