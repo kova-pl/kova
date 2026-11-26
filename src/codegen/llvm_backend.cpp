@@ -11,6 +11,7 @@
 
 #include <llvm/ADT/APFloat.h>
 #include <llvm/Analysis/AssumptionCache.h>
+#include <llvm/Analysis/InlineCost.h>
 #include <llvm/Analysis/LazyValueInfo.h>
 #include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/Analysis/LoopInfo.h>
@@ -2596,6 +2597,70 @@ private:
 
 namespace {
 
+class LoopCallInlineBudgetPass : public llvm::OptionalPassInfoMixin<LoopCallInlineBudgetPass> {
+public:
+    llvm::PreservedAnalyses run(llvm::Module& module, llvm::ModuleAnalysisManager& am) {
+        auto& fam = am.getResult<llvm::FunctionAnalysisManagerModuleProxy>(module).getManager();
+        bool changed = false;
+        for (auto& caller : module) {
+            if (caller.isDeclaration() || caller.hasOptSize()) continue;
+            const auto& loops = fam.getResult<llvm::LoopAnalysis>(caller);
+            // LLVM still decides profitability and legality. Limit how many
+            // callsites can exceed its ordinary O3 budget in any one caller.
+            int remaining = 400;
+            for (auto& block : caller) {
+                for (auto& inst : block) {
+                    auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
+                    if (!call || call->isMustTailCall() || call->isNoInline() ||
+                        call->hasFnAttr(llvm::Attribute::Cold)) continue;
+                    auto* callee = call->getCalledFunction();
+                    if (!callee || callee == &caller || !callee->hasExactDefinition() ||
+                        callee->hasOptSize() || callee->isInterposable()) continue;
+                    int bonus = 0;
+                    if (loops.getLoopFor(&block)) {
+                        // Large by-value arguments can require register and
+                        // stack shuffling for every iteration of the caller.
+                        uint64_t bytes = 0;
+                        for (const auto& arg : call->args()) {
+                            auto* type = arg->getType();
+                            if (type->isAggregateType())
+                                bytes += std::min<uint64_t>(160, module.getDataLayout().getTypeAllocSize(type));
+                        }
+                        if (bytes > 64) bonus = static_cast<int>(std::min<uint64_t>(200, (bytes - 64) / 8 * 20));
+                    }
+                    if (bonus < 100 && passes_constant_loop_bound(*call, *callee, fam)) bonus = 100;
+                    if (!bonus || bonus > remaining) continue;
+                    call->addFnAttr(llvm::Attribute::get(module.getContext(), "function-inline-threshold",
+                        std::to_string(llvm::InlineConstants::OptAggressiveThreshold + bonus)));
+                    remaining -= bonus;
+                    changed = true;
+                }
+            }
+        }
+        return changed ? llvm::PreservedAnalyses::none() : llvm::PreservedAnalyses::all();
+    }
+
+private:
+    static bool passes_constant_loop_bound(const llvm::CallInst& call, llvm::Function& callee,
+                                           llvm::FunctionAnalysisManager& am) {
+        for (auto& parameter : callee.args()) {
+            if (!llvm::isa<llvm::ConstantInt>(call.getArgOperand(parameter.getArgNo()))) continue;
+            for (auto* use : parameter.users()) {
+                const auto* comparison = llvm::dyn_cast<llvm::ICmpInst>(use);
+                if (!comparison) continue;
+                for (auto* decision : comparison->users()) {
+                    const auto* branch = llvm::dyn_cast<llvm::CondBrInst>(decision);
+                    if (!branch) continue;
+                    const auto* block = branch->getParent();
+                    const auto* loop = am.getResult<llvm::LoopAnalysis>(callee).getLoopFor(block);
+                    if (loop && loop->isLoopExiting(block)) return true;
+                }
+            }
+        }
+        return false;
+    }
+};
+
 // Work on the SSA shared by native and KIR lowering. Meet independent facts
 // at the use, and join PHI inputs at their own program points. A cyclic input
 // without an independently established bound contributes the full range.
@@ -2955,6 +3020,10 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     llvm::CGSCCAnalysisManager cgam;
     llvm::ModuleAnalysisManager mam;
     llvm::PassBuilder pb(&tm);
+    pb.registerPipelineEarlySimplificationEPCallback([](llvm::ModulePassManager& mpm,
+                                                       llvm::OptimizationLevel opt, llvm::ThinOrFullLTOPhase) {
+        if (opt == llvm::OptimizationLevel::O3) mpm.addPass(LoopCallInlineBudgetPass());
+    });
     pb.registerScalarOptimizerLateEPCallback([](llvm::FunctionPassManager& fpm,
                                                 llvm::OptimizationLevel opt) {
         if (opt != llvm::OptimizationLevel::O3) return;
