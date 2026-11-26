@@ -79,6 +79,43 @@ std::string read(const fs::path& path) {
     return text.str();
 }
 
+void test_project_cli(const FixtureDirectory& fixtures) {
+    const auto project = fixtures.path / "my-project";
+    const auto initialized = cli({"init", project.string()});
+    require(initialized.status == 0, "project init failed: " + initialized.err);
+    const auto main = read(project / "src/main.keel");
+    require(main.find("package my_project") != std::string::npos, "expected a valid package name");
+    require(cli({"init", project.string()}).status != 0 && read(project / "src/main.keel") == main,
+            "init must preserve existing sources");
+    const auto occupied = fixtures.path / "occupied";
+    fs::create_directories(occupied / "tests");
+    std::ofstream(occupied / "tests/main_test.keel") << "existing";
+    require(cli({"init", occupied.string()}).status != 0 && !fs::exists(occupied / "keel.mod") &&
+            read(occupied / "tests/main_test.keel") == "existing", "init must preflight the test file");
+
+    const auto built = cli({"build", project.string()});
+#if defined(_WIN32)
+    const auto binary = "my_project.exe";
+#else
+    const auto binary = "my_project";
+#endif
+    require(built.status == 0 && fs::is_regular_file(project / "keel-out/bin" / binary),
+            "project build failed: " + built.err);
+    std::ofstream(project / "tests/extra_test.keel") << "test \"extra\" { assert_eq(9, 9) }\n";
+    require(cli({"test", project.string()}).status == 0, "explicit project test failed");
+    struct RestoreDirectory {
+        fs::path path = fs::current_path();
+        ~RestoreDirectory() { fs::current_path(path); }
+    } restore;
+    fs::current_path(project / "src");
+    require(cli({"run"}).status == 0, "run should find the ancestor manifest");
+    require(cli({"test"}).status == 0, "test should find the ancestor manifest");
+    std::ofstream(project / "tests/extra_test.keel") << "test \"extra\" { missing() }\n";
+    const auto failed = cli({"test"});
+    require(failed.status != 0 && failed.err.find("extra_test.keel") != std::string::npos,
+            "project test must discover additional test files");
+}
+
 void test_cli_optimization(const FixtureDirectory& fixtures) {
     const auto source = fixtures.write("optimization.keel", R"(
 fn square(n: i64) -> i64 { return n * n }
@@ -459,6 +496,7 @@ void test_semantic_query_session(const FixtureDirectory& fixtures) {
 int main() {
     try {
         const FixtureDirectory fixtures;
+        test_project_cli(fixtures);
         test_cli_optimization(fixtures);
         test_ffi_safety(fixtures);
         test_c_interop(fixtures);

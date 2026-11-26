@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <sstream>
 #include <string_view>
 
@@ -163,17 +164,148 @@ sema::InputHashes semantic_inputs(const SemanticAnalysis& analysis, const Semant
 void print_usage(std::ostream& out) {
     out << "Usage:\n"
         << "  keelc check <file.keel> [--syntax-only] [--format=json] [--dump-ast] [--dump-ir] [--emit-llvm]\n"
-        << "  keelc build <file.keel> [-o <output>] [--emit-llvm] [--dump-ir] [optimization]\n"
+        << "  keelc init  [dir]\n"
+        << "  keelc build [dir_or_file] [-o <output>] [--emit-llvm] [--dump-ir] [optimization]\n"
         << "  keelc build --emit-c-header <out.h> <file.keel>\n"
         << "  keelc emit-header <file.keel> -o <out.h>\n"
         << "  keelc bindgen <file.h> [-o <out.keel>]\n"
         << "  keelc doc     <file.keel> [--json] [-o <output>]\n"
         << "  keelc lint    <file.keel> [--format=json]\n"
         << "  keelc inspect <file.keel>\n"
-        << "  keelc run   <file.keel> [--emit-llvm] [--dump-ir] [optimization]\n"
+        << "  keelc run   [dir_or_file] [--emit-llvm] [--dump-ir] [optimization]\n"
+        << "  keelc test  [dir_or_file]\n"
         << "  keelc fmt   <file.keel> [--check]\n"
         << "Optimization: -O0 (default), -O2, -O3, or --opt=0/2/3.\n"
         << "  --release selects -O3 unless an explicit level is supplied.\n";
+}
+
+namespace fs = std::filesystem;
+
+void init_project(const Options& options) {
+    const auto root = options.input_path.empty() ? fs::current_path() : fs::absolute(options.input_path);
+    auto name = fs::weakly_canonical(root).filename().string();
+    for (auto& c : name) {
+        if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+            !(c >= '0' && c <= '9')) c = '_';
+    }
+    if (!build::valid_package_name(name)) name = "keel_app";
+    const auto source = options.init_mode == "lib" ? "src/lib.keel" : "src/main.keel";
+    std::vector<fs::path> files;
+    if (options.init_mode == "work") files = {"keel.work"};
+    else files = {"keel.mod", source, "tests/main_test.keel"};
+    for (const auto& file : files) {
+        if (fs::exists(fs::symlink_status(root / file))) {
+            throw std::runtime_error("package initialization would overwrite " + (root / file).string());
+        }
+    }
+    fs::create_directories(root);
+    const auto staging = root / (".keel-init-" + std::to_string(std::random_device{}()));
+    if (!fs::create_directory(staging)) throw std::runtime_error("cannot create project staging directory");
+    struct Cleanup {
+        const fs::path& path;
+        ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); }
+    } cleanup{staging};
+    std::string error;
+    if (!build::init_package(staging.string(), name, options.init_mode, error))
+        throw std::runtime_error(error);
+    if (options.init_mode != "work") {
+        std::ifstream input(staging / source);
+        std::ostringstream contents;
+        contents << input.rdbuf();
+        input.close();
+        write_interop_output((staging / source).string(),
+            Formatter::insert_return_arrows(SourceFile(source, contents.str())));
+        fs::create_directory(staging / "tests");
+        write_interop_output((staging / "tests/main_test.keel").string(),
+            "test \"arithmetic\" {\n    assert_eq(2 + 2, 4)\n}\n");
+    }
+    for (const auto& file : files) fs::create_directories((root / file).parent_path());
+    std::size_t published = 0;
+    try {
+        for (const auto& file : files) {
+            fs::copy_file(staging / file, root / file);
+            ++published;
+        }
+    } catch (...) {
+        std::error_code ec;
+        for (std::size_t i = 0; i < published; ++i) fs::remove(root / files[i], ec);
+        throw;
+    }
+}
+
+int execute_project(Options options, const fs::path& root) {
+    std::ifstream manifest(root / "keel.mod");
+    std::ostringstream contents;
+    contents << manifest.rdbuf();
+    build::Manifest mod;
+    std::string error;
+    if (!build::parse_keel_mod(contents.str(), mod, error) ||
+        !build::validate_links_native_unique({mod}, error)) {
+        throw std::runtime_error(error);
+    }
+    build::TargetTriple triple;
+    if (!build::TargetTriple::parse(options.target_triple, triple))
+        throw std::runtime_error("invalid target triple `" + options.target_triple + "`");
+    triple.system_libs = options.system_libs;
+
+    // Build scripts and applications use paths relative to the project root.
+    struct RestoreDirectory {
+        fs::path path = fs::current_path();
+        ~RestoreDirectory() { std::error_code ec; fs::current_path(path, ec); }
+    } restore;
+    if (options.output_specified || options.output_path != "a.out")
+        options.output_path = fs::absolute(options.output_path).string();
+    if (!options.c_header_path.empty()) options.c_header_path = fs::absolute(options.c_header_path).string();
+    fs::current_path(root);
+    const auto layout = build::synthesize_default_dag(".", mod);
+    if (options.command == Options::Command::Test) {
+        if (layout.test_files.empty()) throw std::runtime_error("no tests/*_test.keel files found");
+        int result = 0;
+        for (const auto& test : layout.test_files) {
+            options.input_path = test;
+            if (const auto status = execute(options); status != 0) result = status;
+        }
+        return result;
+    }
+    if (fs::exists("build.keel") && !options.eject_build) {
+        std::ifstream input("build.keel");
+        std::ostringstream source;
+        source << input.rdbuf();
+        build::StepDag dag;
+        build::BuildOptions build_options;
+        build::BuildEvalResult evaluation;
+        if (!build::evaluate_build_keel(source.str(), mod, triple.str(), dag, build_options, evaluation, error))
+            throw std::runtime_error(error);
+        if (options.build_help) {
+            std::cout << build_options.render_help();
+            return 0;
+        }
+        for (const auto& [key, value] : options.define_opts) {
+            if (!build_options.apply_flag(key, value, error)) throw std::runtime_error(error);
+        }
+        fs::create_directories(".keel-cache");
+        write_interop_output(".keel-cache/build_cfg.keel", Formatter::insert_return_arrows(
+            SourceFile("build_cfg.keel", build_options.emit_build_cfg_keel())));
+        write_interop_output(".keel-cache/graph.key", evaluation.graph_key.to_hex() + "\n");
+        options.input_path = evaluation.entry_source;
+    } else {
+        if (options.eject_build) {
+            write_interop_output("build.keel", Formatter::insert_return_arrows(
+                SourceFile("build.keel", build::eject_build_keel(mod, layout))));
+            return 0;
+        }
+        options.input_path = layout.entry_bin.empty() ? layout.entry_lib : layout.entry_bin;
+    }
+    if (options.input_path.empty()) throw std::runtime_error("project has no entry source");
+    if (options.command == Options::Command::Build && options.output_path == "a.out" &&
+        !options.output_specified) {
+        fs::create_directories("keel-out/bin");
+        options.output_path = "keel-out/bin/" + mod.name;
+#if defined(_WIN32)
+        options.output_path += ".exe";
+#endif
+    }
+    return execute(options);
 }
 
 }  // namespace
@@ -353,95 +485,27 @@ int execute(const Options& opts) {
         print_usage(std::cerr);
         return 2;
     }
-    if (opts.command == Options::Command::Init) {
-        std::string name = opts.input_path.empty() ? "keel_app" : opts.input_path;
-        std::string err;
-        if (!build::init_package(".", name, opts.init_mode, err)) {
-            std::cerr << "error: " << err << "\n";
-            return 1;
+    try {
+        if (opts.command == Options::Command::Init) {
+            init_project(opts);
+            return 0;
         }
-        if (opts.init_mode != "work") {
-            const auto path = opts.init_mode == "lib" ? "src/lib.keel" : "src/main.keel";
-            std::ostringstream source;
-            {
-                std::ifstream input(path);
-                source << input.rdbuf();
+        const bool project_command = opts.command == Options::Command::Build ||
+            opts.command == Options::Command::Run || opts.command == Options::Command::Test;
+        if (project_command && (opts.input_path.empty() || fs::is_directory(opts.input_path))) {
+            auto root = opts.input_path.empty() ? fs::current_path() : fs::weakly_canonical(opts.input_path);
+            for (;;) {
+                if (fs::is_regular_file(root / "keel.mod")) return execute_project(opts, root);
+                if (root == root.parent_path()) break;
+                root = root.parent_path();
             }
-            std::ofstream output(path);
-            output << Formatter::insert_return_arrows(SourceFile(path, source.str()));
-            if (!output) {
-                std::cerr << "error: cannot write " << path << "\n";
-                return 1;
-            }
+            throw std::runtime_error("no keel.mod found");
         }
-        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        return 1;
     }
     Options eff = opts;
-    if (eff.command != Options::Command::Fmt && eff.input_path.empty() && std::filesystem::exists("keel.mod")) {
-        std::ifstream mf("keel.mod");
-        std::ostringstream mb;
-        mb << mf.rdbuf();
-        build::Manifest mod;
-        std::string err;
-        if (!build::parse_keel_mod(mb.str(), mod, err)) {
-            std::cerr << "error: " << err << "\n";
-            return 1;
-        }
-        build::TargetTriple triple;
-        if (!build::TargetTriple::parse(eff.target_triple, triple)) {
-            std::cerr << "error: invalid target triple `" << eff.target_triple << "`\n";
-            return 1;
-        }
-        triple.system_libs = eff.system_libs;
-        if (!build::validate_links_native_unique({mod}, err)) {
-            std::cerr << "error: " << err << "\n";
-            return 1;
-        }
-        if (std::filesystem::exists("build.keel") && !eff.eject_build) {
-            std::ifstream bf("build.keel");
-            std::ostringstream bbuf;
-            bbuf << bf.rdbuf();
-            build::StepDag step_dag;
-            build::BuildOptions bopts;
-            build::BuildEvalResult eval_res;
-            if (!build::evaluate_build_keel(bbuf.str(), mod, triple.str(), step_dag, bopts, eval_res, err)) {
-                std::cerr << "error: " << err << "\n";
-                return 1;
-            }
-            if (eff.build_help) {
-                std::cout << bopts.render_help();
-                return 0;
-            }
-            for (const auto& [k, v] : eff.define_opts) {
-                if (!bopts.apply_flag(k, v, err)) {
-                    std::cerr << "error: " << err << "\n";
-                    return 1;
-                }
-            }
-            std::filesystem::create_directories(".keel-cache");
-            {
-                std::ofstream cfg_out(".keel-cache/build_cfg.keel");
-                cfg_out << Formatter::insert_return_arrows(SourceFile("build_cfg.keel", bopts.emit_build_cfg_keel()));
-            }
-            {
-                std::ofstream key_out(".keel-cache/graph.key");
-                key_out << eval_res.graph_key.to_hex() << "\n";
-            }
-            eff.input_path = eval_res.entry_source;
-        } else {
-            auto dag = build::synthesize_default_dag(".", mod);
-            if (eff.eject_build) {
-                std::ofstream bf("build.keel");
-                bf << Formatter::insert_return_arrows(SourceFile("build.keel", build::eject_build_keel(mod, dag)));
-                return 0;
-            }
-            eff.input_path = !dag.entry_bin.empty() ? dag.entry_bin : dag.entry_lib;
-        }
-        if (eff.output_path == "a.out" && !mod.name.empty()) {
-            std::filesystem::create_directories("keel-out/bin");
-            eff.output_path = "keel-out/bin/" + mod.name;
-        }
-    }
     if (eff.command == Options::Command::Fmt) {
         std::error_code error;
         if (!std::filesystem::is_regular_file(eff.input_path, error)) {
@@ -592,7 +656,6 @@ int execute(const Options& opts) {
         return 0;
     }
 
-    namespace fs = std::filesystem;
     const fs::path obj_path = eff.command == Options::Command::Build
         ? fs::path(eff.output_path + ".stage0.o") : fs::current_path() / ".keelc_stage0.o";
     std::string err;
