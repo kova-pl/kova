@@ -1,0 +1,374 @@
+//! RFC 9562 UUIDs and Crockford Base32 ULIDs.
+
+package std.uuid
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.rand.{Csprng, Rng, RandErr}
+import std.time.{unix_now_ms}
+
+pub enum UuidErr {
+    InvalidLength,
+    InvalidHex,
+    InvalidFormat,
+    EntropyFailed,
+}
+
+fn entropy_err(err: RandErr) -> UuidErr {
+    return match err {
+        RandErr.InvalidRange => UuidErr.InvalidFormat,
+        RandErr.EmptyCollection => UuidErr.InvalidFormat,
+        RandErr.SystemEntropy => UuidErr.EntropyFailed,
+    }
+}
+
+fn hex_digit(value: i64) -> i64 {
+    return if value < 10 { value + 48 } else { value + 87 }
+}
+
+fn hex_value(byte: i64) -> i64 {
+    if byte >= 48 && byte <= 57 {
+        return byte - 48
+    }
+    if byte >= 97 && byte <= 102 {
+        return byte - 87
+    }
+    if byte >= 65 && byte <= 70 {
+        return byte - 55
+    }
+    return -1
+}
+
+fn push_hex(out: ByteBuffer, value: u64, digits: i64) -> Result[void, UuidErr] {
+    let mut index = 0
+    while index < digits {
+        let shift = ((digits - 1 - index) * 4) as u64
+        let digit = ((value >> shift) & 15) as i64
+        out.push_byte(hex_digit(digit) as u8) catch |_| { return Err(UuidErr.InvalidFormat) }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn uuid_string(hi: u64, lo: u64, simple: bool) -> String {
+    let out = Bytes.with_capacity(if simple { 32 } else { 36 }) catch |_| { return "" }
+    defer out.destroy()
+    push_hex(out, hi >> 32, 8) catch |_| { return "" }
+    if !simple {
+        out.push_byte(45) catch |_| { return "" }
+    }
+    push_hex(out, (hi >> 16) & 65535, 4) catch |_| { return "" }
+    if !simple {
+        out.push_byte(45) catch |_| { return "" }
+    }
+    push_hex(out, hi & 65535, 4) catch |_| { return "" }
+    if !simple {
+        out.push_byte(45) catch |_| { return "" }
+    }
+    push_hex(out, lo >> 48, 4) catch |_| { return "" }
+    if !simple {
+        out.push_byte(45) catch |_| { return "" }
+    }
+    push_hex(out, lo, 12) catch |_| { return "" }
+    return out.to_str() catch |_| { "" }
+}
+
+pub struct Uuid {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+impl Uuid {
+    pub fn nil() -> Uuid {
+        return Uuid { hi: 0, lo: 0 }
+    }
+
+    pub fn max() -> Uuid {
+        return Uuid { hi: 0xffffffffffffffff, lo: 0xffffffffffffffff }
+    }
+
+    pub fn v4_from_u64s(hi: u64, lo: u64) -> Uuid {
+        let versioned = (hi & 0xffffffffffff0fff) | 0x0000000000004000
+        let varied = (lo & 0x3fffffffffffffff) | 0x8000000000000000
+        return Uuid { hi: versioned, lo: varied }
+    }
+
+    pub fn v4() -> Result[Uuid, UuidErr] {
+        let high = Csprng.next_u64() catch |err| { return Err(entropy_err(err)) }
+        let low = Csprng.next_u64() catch |err| { return Err(entropy_err(err)) }
+        return Ok(Uuid.v4_from_u64s(high, low))
+    }
+
+    pub fn v4_seeded(seed: u64) -> Uuid {
+        let mut rng = Rng.seeded(seed)
+        return Uuid.v4_from_u64s(rng.next_u64(), rng.next_u64())
+    }
+
+    pub fn v4_with_rng(mut rng: Rng) -> (Uuid, Rng) {
+        let high = rng.next_u64()
+        let low = rng.next_u64()
+        return (Uuid.v4_from_u64s(high, low), rng)
+    }
+
+    pub fn v7_at(unix_ms: i64, rand_a: u64, rand_b: u64) -> Uuid {
+        let millis = (unix_ms as u64) & 0xffffffffffff
+        let high = (millis << 16) | 0x7000 | (rand_a & 4095)
+        let low = (rand_b & 0x3fffffffffffffff) | 0x8000000000000000
+        return Uuid { hi: high, lo: low }
+    }
+
+    pub fn v7() -> Result[Uuid, UuidErr] {
+        let millis = unix_now_ms()
+        let rand_a = Csprng.next_u64() catch |err| { return Err(entropy_err(err)) }
+        let rand_b = Csprng.next_u64() catch |err| { return Err(entropy_err(err)) }
+        return Ok(Uuid.v7_at(millis, rand_a, rand_b))
+    }
+
+    pub fn parse(text: String) -> Result[Uuid, UuidErr] {
+        let size = text.len
+        let canonical = size == 36
+        if size != 36 && size != 32 {
+            return Err(UuidErr.InvalidLength)
+        }
+        if canonical {
+            if unsafe { keel_str_byte_at(text, 8) } != 45 ||
+                unsafe { keel_str_byte_at(text, 13) } != 45 ||
+                unsafe { keel_str_byte_at(text, 18) } != 45 ||
+                unsafe { keel_str_byte_at(text, 23) } != 45 {
+                return Err(UuidErr.InvalidFormat)
+            }
+        }
+
+        let mut high: u64 = 0
+        let mut low: u64 = 0
+        let mut digits = 0
+        let mut index = 0
+        while index < size {
+            let byte = unsafe { keel_str_byte_at(text, index) }
+            if canonical && (index == 8 || index == 13 || index == 18 || index == 23) {
+                index += 1
+                continue
+            }
+            let value = hex_value(byte)
+            if value < 0 {
+                return Err(UuidErr.InvalidHex)
+            }
+            if digits < 16 {
+                high = (high << 4) | (value as u64)
+            } else {
+                low = (low << 4) | (value as u64)
+            }
+            digits += 1
+            index += 1
+        }
+        if digits != 32 {
+            return Err(UuidErr.InvalidFormat)
+        }
+        return Ok(Uuid { hi: high, lo: low })
+    }
+
+    pub fn to_string(self) -> String {
+        return uuid_string(self.hi, self.lo, false)
+    }
+
+    pub fn to_simple(self) -> String {
+        return uuid_string(self.hi, self.lo, true)
+    }
+
+    pub fn version(self) -> i64 {
+        return ((self.hi >> 12) & 15) as i64
+    }
+
+    pub fn variant(self) -> i64 {
+        let prefix = ((self.lo >> 61) & 7) as i64
+        if prefix < 4 {
+            return 0
+        }
+        if prefix < 6 {
+            return 2
+        }
+        return if prefix == 6 { 6 } else { 7 }
+    }
+
+    pub fn is_nil(self) -> bool {
+        return self.hi == 0 && self.lo == 0
+    }
+
+    pub fn eq(self, other: Uuid) -> bool {
+        return self.hi == other.hi && self.lo == other.lo
+    }
+
+    pub fn cmp(self, other: Uuid) -> i64 {
+        if self.hi < other.hi {
+            return -1
+        }
+        if self.hi > other.hi {
+            return 1
+        }
+        if self.lo < other.lo {
+            return -1
+        }
+        if self.lo > other.lo {
+            return 1
+        }
+        return 0
+    }
+
+    pub fn timestamp_ms(self) -> Option[i64] {
+        if self.version() != 7 {
+            return None
+        }
+        return Some((self.hi >> 16) as i64)
+    }
+}
+
+fn ulid_decode(byte: i64) -> i64 {
+    let upper = if byte >= 97 && byte <= 122 { byte - 32 } else { byte }
+    if upper >= 48 && upper <= 57 {
+        return upper - 48
+    }
+    if upper == 73 || upper == 76 {
+        return 1
+    }
+    if upper == 79 {
+        return 0
+    }
+    if upper >= 65 && upper <= 90 && upper != 85 {
+        return match upper {
+            65 => 10,
+            66 => 11,
+            67 => 12,
+            68 => 13,
+            69 => 14,
+            70 => 15,
+            71 => 16,
+            72 => 17,
+            74 => 18,
+            75 => 19,
+            77 => 20,
+            78 => 21,
+            80 => 22,
+            81 => 23,
+            82 => 24,
+            83 => 25,
+            84 => 26,
+            86 => 27,
+            87 => 28,
+            88 => 29,
+            89 => 30,
+            _ => 31,
+        }
+    }
+    return -1
+}
+
+fn ulid_char(value: u64) -> i64 {
+    let alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    return unsafe { keel_str_byte_at(alphabet, value as i64) }
+}
+
+fn ulid_bit(hi: u64, lo: u64, source: i64) -> u64 {
+    if source < 64 {
+        return (hi >> ((63 - source) as u64)) & 1
+    }
+    return (lo >> ((127 - source) as u64)) & 1
+}
+
+fn ulid_group(hi: u64, lo: u64, group: i64) -> u64 {
+    let mut value: u64 = 0
+    let mut offset = 0
+    while offset < 5 {
+        let position = group * 5 + offset
+        let bit: u64 = if position < 2 { 0 } else { ulid_bit(hi, lo, position - 2) }
+        value = (value << 1) | bit
+        offset += 1
+    }
+    return value
+}
+
+pub struct Ulid {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+impl Ulid {
+    pub fn from_parts(unix_ms: i64, rand_hi: u64, rand_lo: u64) -> Ulid {
+        let millis = (unix_ms as u64) & 0xffffffffffff
+        return Ulid { hi: (millis << 16) | (rand_hi & 65535), lo: rand_lo }
+    }
+
+    pub fn generate() -> Result[Ulid, UuidErr] {
+        let random = Csprng.bytes(10) catch |err| { return Err(entropy_err(err)) }
+        defer random.destroy()
+        let mut rand_hi: u64 = 0
+        let mut rand_lo: u64 = 0
+        let mut index = 0
+        while index < 10 {
+            let byte = (random.at(index) orelse { return Err(UuidErr.EntropyFailed) }) as u64
+            if index < 2 {
+                rand_hi = (rand_hi << 8) | byte
+            } else {
+                rand_lo = (rand_lo << 8) | byte
+            }
+            index += 1
+        }
+        return Ok(Ulid.from_parts(unix_now_ms(), rand_hi, rand_lo))
+    }
+
+    pub fn parse(text: String) -> Result[Ulid, UuidErr] {
+        if text.len != 26 {
+            return Err(UuidErr.InvalidLength)
+        }
+        let mut high: u64 = 0
+        let mut low: u64 = 0
+        let mut index = 0
+        while index < 26 {
+            let value = ulid_decode(unsafe { keel_str_byte_at(text, index) })
+            if value < 0 {
+                return Err(UuidErr.InvalidHex)
+            }
+            if index == 0 && value > 7 {
+                return Err(UuidErr.InvalidFormat)
+            }
+            high = (high << 5) | (low >> 59)
+            low = (low << 5) | (value as u64)
+            index += 1
+        }
+        return Ok(Ulid { hi: high, lo: low })
+    }
+
+    pub fn to_string(self) -> String {
+        let out = Bytes.with_capacity(26) catch |_| { return "" }
+        defer out.destroy()
+        let mut group = 0
+        while group < 26 {
+            let value = ulid_group(self.hi, self.lo, group)
+            out.push_byte(ulid_char(value) as u8) catch |_| { return "" }
+            group += 1
+        }
+        return out.to_str() catch |_| { "" }
+    }
+
+    pub fn timestamp_ms(self) -> i64 {
+        return (self.hi >> 16) as i64
+    }
+
+    pub fn eq(self, other: Ulid) -> bool {
+        return self.hi == other.hi && self.lo == other.lo
+    }
+
+    pub fn cmp(self, other: Ulid) -> i64 {
+        if self.hi < other.hi {
+            return -1
+        }
+        if self.hi > other.hi {
+            return 1
+        }
+        if self.lo < other.lo {
+            return -1
+        }
+        if self.lo > other.lo {
+            return 1
+        }
+        return 0
+    }
+}
