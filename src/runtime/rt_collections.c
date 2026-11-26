@@ -1,5 +1,6 @@
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_mem.h"
+#include "keel/runtime/rt_coro.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -183,6 +184,23 @@ const char* keel_bytes_to_str(int64_t handle) {
 }
 
 int32_t keel_bytes_has_text(const char* text) { return text != NULL; }
+
+int64_t keel_collection_words_create(int64_t count) {
+    if (count < 0 || (uint64_t)count > SIZE_MAX / sizeof(keel_atomic_i64_t)) return 0;
+    return (int64_t)(intptr_t)calloc((size_t)count, sizeof(keel_atomic_i64_t));
+}
+
+void keel_collection_words_destroy(int64_t address) {
+    free((void*)(intptr_t)address);
+}
+
+int64_t keel_collection_word_load(int64_t address, int64_t index) {
+    return keel_atomic_i64_load((const keel_atomic_i64_t*)(intptr_t)address + index, KEEL_MEM_RELAXED);
+}
+
+void keel_collection_word_store(int64_t address, int64_t index, int64_t value) {
+    keel_atomic_i64_store((keel_atomic_i64_t*)(intptr_t)address + index, value, KEEL_MEM_RELAXED);
+}
 
 int64_t keel_map_control_create(int64_t capacity) {
     if (capacity <= 0 || (uint64_t)capacity > SIZE_MAX) return 0;

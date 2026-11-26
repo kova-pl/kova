@@ -28,6 +28,12 @@ int32_t keel_bytes_valid_text(int64_t handle);
 const char* keel_bytes_to_str(int64_t handle);
 int32_t keel_bytes_has_text(const char* text);
 
+/* Relaxed, word-sized backing storage for the legacy integer collections. */
+int64_t keel_collection_words_create(int64_t count);
+void keel_collection_words_destroy(int64_t address);
+int64_t keel_collection_word_load(int64_t address, int64_t index);
+void keel_collection_word_store(int64_t address, int64_t index, int64_t value);
+
 /* Map control bytes contain only slot state. Keys and values stay in Keel. */
 int64_t keel_map_control_create(int64_t capacity);
 void keel_map_control_destroy(int64_t control);
