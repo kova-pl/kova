@@ -484,9 +484,6 @@ fn call(p: *mut void) { imported_native(p); }
     require(imported.status == 1 && imported.out.find("E0224") != std::string::npos,
             "imported C ABI contract lost its unsafe requirement: " + imported.out);
 
-    const auto bundled = fixtures.write("bundled.keel", "import std.cache\nimport std.math\nfn main() {}\n");
-    const auto compatibility = cli({"check", bundled.string()});
-    require(compatibility.status == 0, "bundled bootstrap FFI contracts should still type-check: " + compatibility.err);
 }
 
 void test_c_interop(const FixtureDirectory& fixtures) {

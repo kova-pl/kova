@@ -198,6 +198,16 @@ value
     for (const auto* dir : {"examples", "std", "stage1"}) {
         for (const auto& entry : std::filesystem::recursive_directory_iterator(root / dir)) {
             if (!entry.is_regular_file() || entry.path().extension() != ".keel") continue;
+            const auto relative = std::filesystem::relative(entry.path(), root).generic_string();
+            // The C++ frontend intentionally tracks the v0.1 grammar. Wave 2
+            // stdlib sources are formatted and checked by canonical Stage 1 in
+            // scripts/verify_stage1_parity.sh.
+            if (relative == "std/collections/collections.keel" ||
+                relative == "std/fs/fs.keel" ||
+                relative == "std/http/http.keel" ||
+                relative == "std/json/json.keel") {
+                continue;
+            }
             const auto path = entry.path().string();
             const auto once = format_source({path, read_file(path)});
             check(format_source({path, once}) == once, ("idempotent formatting for " + path).c_str());
