@@ -1,0 +1,85 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+import aggregates
+
+fn is_std_channel(st: CompilerState, ty: i64, name: String) -> bool {
+    return aggregate_kind(st, ty) == 1 && str_eq(aggregate_base_name(st, ty), name) &&
+        str_eq(package_name(st, ivec_get(aggregate_entry(st, ty), 0)), "std.sync")
+}
+
+fn instantiate_channel(st: CompilerState, pos: i64, legacy: i64, args: i64) -> i64 {
+    if ivec_len(args) != 1 {
+        report_error_at(st, pos, "E0202", "`Channel` requires one payload type")
+        return -1
+    }
+    let element: i64 = ivec_get(args, 0)
+    if element < 0 { return -1 }
+    if element == 0 {
+        return legacy
+    }
+    if !validate_channel_element(st, pos, element) { return -1 }
+    return instantiate_aggregate(st, pos, "ChannelOf", args)
+}
+
+fn validate_channel_element(st: CompilerState, pos: i64, element: i64) -> bool {
+    if element == 3 || aggregate_kind(st, element) == 7 {
+        report_error_at(st, pos, "E0202", "`Channel` requires a payload value type")
+        return false
+    }
+    if type_contains_view(st, element) {
+        report_error_at(st, pos, "E0712", "a channel payload cannot contain an escaping `@view`")
+        return false
+    }
+    return true
+}
+
+fn channel_element(st: CompilerState, ty: i64) -> i64 {
+    let owner: i64 = pointee_type(st, ty)
+    if is_std_channel(st, owner, "Channel") { return 0 }
+    if is_std_channel(st, owner, "ChannelOf") { return ivec_get(aggregate_arguments(st, owner), 0) }
+    return -1
+}
+
+fn channel_slot_pack(st: CompilerState, element: i64, value: String) -> String {
+    if element == 0 { return value }
+    return "(CHANNEL_PACK " ++ ty_to_kir(st, element) ++ " " ++ value ++ ")"
+}
+
+fn channel_slot_unpack(st: CompilerState, element: i64, slot: String) -> String {
+    if element == 0 { return slot }
+    return "(CHANNEL_UNPACK " ++ ty_to_kir(st, element) ++ " " ++ slot ++ ")"
+}
+
+fn channel_slot_discard(st: CompilerState, element: i64, slot: String) -> String {
+    return "(CHANNEL_DISCARD " ++ ty_to_kir(st, element) ++ " " ++ slot ++ ")"
+}
+
+fn parse_channel_slot_call(st: CompilerState, pos: i64, name: String, args: i64) -> String {
+    let element: i64 = ivec_get(args, 0)
+    let pack: bool = str_eq(name, "__keel_channel_pack")
+    let mut expected: i64 = 0
+    if pack { expected = element }
+    let value: String = parse_expected(st, expected)
+    let operand: String = coerce_value(st, pos, expected, value, "channel slot conversion")
+    let _close: bool = expect_kind(st, 41, "`)` after the channel slot operand")
+    if ivec_len(args) != 1 || element < 0 {
+        report_error_at(st, pos, "E0202", "channel slot conversion requires one payload type")
+    } else {
+        let _valid: bool = validate_channel_element(st, pos, element)
+    }
+    if pack {
+        set_last_ty(st, 0)
+        return channel_slot_pack(st, element, operand)
+    }
+    if str_eq(name, "__keel_channel_unpack") {
+        set_last_ty(st, element)
+        return channel_slot_unpack(st, element, operand)
+    }
+    if !str_eq(name, "__keel_channel_discard") {
+        report_error_at(st, pos, "E0201", "unknown channel slot operation")
+    }
+    set_last_ty(st, 3)
+    return channel_slot_discard(st, element, operand)
+}

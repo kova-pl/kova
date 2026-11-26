@@ -121,6 +121,62 @@ impl Channel {
     }
 }
 
+// Backing declaration for Channel[T]. The plain Channel and Channel[i64]
+// share the scalar API above, including its task argument methods.
+pub struct ChannelOf[T] {
+    raw: Channel,
+}
+
+impl [T] ChannelOf[T] {
+    pub fn create(capacity: i64) -> ChannelOf[T] {
+        return ChannelOf[T] { raw: Channel.create(capacity) }
+    }
+
+    pub fn send(self, value: T) -> Result[void, SyncErr] {
+        let slot = __keel_channel_pack[T](value)
+        let status = unsafe { keel_sync_chan_send(self.raw.handle, slot) }
+        if status != 1 {
+            __keel_channel_discard[T](slot)
+        }
+        return wait_result(status)
+    }
+
+    pub fn recv(self) -> Result[T, SyncErr] {
+        let slot = unsafe { keel_vthread_slot_create() }
+        defer { unsafe { keel_vthread_slot_destroy(slot) } }
+        let status = unsafe { keel_sync_chan_recv(self.raw.handle, slot) }
+        if status == 1 {
+            return Ok(__keel_channel_unpack[T](unsafe { keel_vthread_slot_value(slot) }))
+        }
+        return Err(wait_error(status))
+    }
+
+    pub fn try_recv(self) -> Option[T] {
+        let slot = unsafe { keel_vthread_slot_create() }
+        defer { unsafe { keel_vthread_slot_destroy(slot) } }
+        if unsafe { keel_vthread_chan_try_recv(self.raw.handle, slot) } == 1 {
+            return Some(__keel_channel_unpack[T](unsafe { keel_vthread_slot_value(slot) }))
+        }
+        return None
+    }
+
+    pub fn close(self) -> void {
+        self.raw.close()
+    }
+
+    pub fn destroy(self) -> void {
+        if sizeof[T]() > 8 {
+            self.raw.close()
+            let slot = unsafe { keel_vthread_slot_create() }
+            defer { unsafe { keel_vthread_slot_destroy(slot) } }
+            while unsafe { keel_vthread_chan_try_recv(self.raw.handle, slot) } == 1 {
+                __keel_channel_discard[T](unsafe { keel_vthread_slot_value(slot) })
+            }
+        }
+        self.raw.destroy()
+    }
+}
+
 pub struct CoMutex {
     handle: i64,
     owned: bool,

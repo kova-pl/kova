@@ -5,6 +5,7 @@ import state
 import aggregates
 import move_flow
 import scalar_literals
+import native_channel
 
 fn emit_select_runtime(st: CompilerState) {
     if read_state_cell(st.select_runtime) == 0 { return }
@@ -19,21 +20,23 @@ fn emit_select_runtime(st: CompilerState) {
     emit_line(st, "EXT keel_abi_select_destroy void i64")
 }
 
-fn select_channel(st: CompilerState, pos: i64, value: String, ty: i64) -> String {
+fn select_channel(st: CompilerState, value: String, ty: i64) -> String {
     let channel: i64 = pointee_type(st, ty)
-    let handle: i64 = lookup_member(st, channel, "handle")
-    if aggregate_kind(st, channel) != 1 || !str_eq(aggregate_base_name(st, channel), "Channel") ||
-        !str_eq(package_name(st, ivec_get(aggregate_entry(st, channel), 0)), "std.sync") ||
-        handle < 0 || ivec_get(member_types(st, channel), handle) != 0 {
-        report_error_at(st, pos, "E0851", "select requires a std.sync.Channel operand")
-        return "(int 0)"
+    let mut raw: String = value
+    let mut raw_ty: i64 = channel
+    if is_std_channel(st, channel, "ChannelOf") {
+        let field: i64 = lookup_member(st, channel, "raw")
+        raw = "(field " ++ value ++ " raw " ++ i64_text(field) ++ ")"
+        raw_ty = ivec_get(member_types(st, channel), field)
     }
-    return "(field " ++ value ++ " handle " ++ i64_text(handle) ++ ")"
+    return "(field " ++ raw ++ " handle " ++ i64_text(lookup_member(st, raw_ty, "handle")) ++ ")"
 }
 
-fn select_arm_setup(st: CompilerState, pos: i64, scratch: String, index: i64) -> String {
+fn select_arm_setup(st: CompilerState, pos: i64, scratch: String, index: i64, elements: i64, slots: i64) -> String {
     let operation: String = token_text(st, pos)
     let args: String = " " ++ scratch ++ " (int " ++ i64_text(index) ++ ")"
+    let _element: i64 = ivec_push(elements, -1)
+    let _slot: i64 = svec_push(slots, "")
     if str_eq(operation, "canceled") {
         return " (expr (call keel_abi_select_set_canceled" ++ args ++ "))"
     }
@@ -50,16 +53,36 @@ fn select_arm_setup(st: CompilerState, pos: i64, scratch: String, index: i64) ->
     let operand: String = parse_expected(st, -1)
     let ty: i64 = get_last_ty(st)
     let mut call: String = "keel_abi_select_set_" ++ operation ++ args
+    let mut prepare: String = ""
     if recv || send {
-        call = call ++ " " ++ temporary_value(st, 0, select_channel(st, operand_pos, operand, ty))
+        let mut element: i64 = channel_element(st, ty)
+        if element < 0 {
+            report_error_at(st, operand_pos, "E0851", "select requires a std.sync.Channel operand")
+            element = 0
+            call = call ++ " (int 0)"
+        } else {
+            call = call ++ " " ++ temporary_value(st, 0, select_channel(st, operand, ty))
+        }
+        ivec_set(elements, index, element)
         if send {
             let _comma: bool = expect_kind(st, 44, "`,` before the send payload")
             let payload_pos: i64 = cur_pos(st)
-            let payload: String = parse_expected(st, 0)
-            if get_last_ty(st) != 0 {
+            let mut payload: String = parse_expected(st, element)
+            if element != 0 {
+                payload = coerce_value(st, payload_pos, element, payload, "select send payload")
+            } else if get_last_ty(st) != 0 {
                 report_error_at(st, payload_pos, "E0852", "select send payload must have type i64")
             }
-            call = call ++ " " ++ temporary_value(st, get_last_ty(st), payload)
+            let value: String = temporary_value(st, element, payload)
+            if element == 0 {
+                call = call ++ " " ++ value
+            } else {
+                let name: String = new_temporary(st)
+                prepare = " (let " ++ name ++ " i64 " ++ channel_slot_pack(st, element, value) ++ ")"
+                let slot: String = "(var " ++ name ++ ")"
+                svec_set(slots, index, slot)
+                call = call ++ " " ++ slot
+            }
         }
     } else {
         if !is_integer_type(ty) {
@@ -81,7 +104,7 @@ fn select_arm_setup(st: CompilerState, pos: i64, scratch: String, index: i64) ->
         call = "keel_abi_select_set_tick" ++ args ++ " " ++ nanos
     }
     let _close: bool = expect_kind(st, 41, "`)` after select operands")
-    return " (expr (call " ++ call ++ "))"
+    return prepare ++ " (expr (call " ++ call ++ "))"
 }
 
 fn select_sync_error(st: CompilerState, ty: i64, name: String) -> String {
@@ -97,7 +120,22 @@ fn select_received(st: CompilerState, ty: i64, status: String, value: String) ->
         select_sync_error(st, err, "TimedOut") ++ " " ++ select_sync_error(st, err, "Other") ++ ")))"
     let kir: String = ty_to_kir(st, ty)
     return "(ifexpr " ++ kir ++ " (bin == " ++ status ++ " (int 1)) (wrap ok " ++ kir ++ " " ++
-        value ++ ") (wrap err " ++ kir ++ " " ++ sync_error ++ "))"
+        channel_slot_unpack(st, type_component(st, ty, 0), value) ++ ") (wrap err " ++ kir ++ " " ++ sync_error ++ "))"
+}
+
+fn select_slot_cleanup(st: CompilerState, element: i64, sent: String, received: String,
+    winner: String, status: String, index: i64, has_binding: bool) -> String {
+    if element <= 0 { return "" }
+    let chosen: String = "(bin == " ++ winner ++ " (int " ++ i64_text(index) ++ "))"
+    let succeeded: String = "(bin == " ++ status ++ " (int 1))"
+    let transferred: String = "(ifexpr bool " ++ chosen ++ " " ++ succeeded ++ " (bool 0))"
+    if !str_eq(sent, "") {
+        return " (if (un ! " ++ transferred ++ ") (block (expr " ++ channel_slot_discard(st, element, sent) ++ ")))"
+    }
+    if !has_binding {
+        return " (if " ++ transferred ++ " (block (expr " ++ channel_slot_discard(st, element, received) ++ ")))"
+    }
+    return ""
 }
 
 fn parse_select(st: CompilerState, mode: i64) -> String {
@@ -120,6 +158,8 @@ fn parse_select(st: CompilerState, mode: i64) -> String {
     let ends: i64 = ivec_new()
     let positions: i64 = ivec_new()
     let bindings: i64 = svec_new()
+    let elements: i64 = ivec_new()
+    let send_slots: i64 = svec_new()
     let setup: i64 = buf_new()
     let scratch_name: String = new_temporary(st)
     let scratch: String = "(var " ++ scratch_name ++ ")"
@@ -128,13 +168,14 @@ fn parse_select(st: CompilerState, mode: i64) -> String {
     let old_inline: i64 = read_state_cell(st.inline_mode)
     write_state_cell(st.inline_mode, 1)
     let previous: i64 = begin_capture(st)
-    let mut binder_ty: i64 = -1
+    let mut needs_value: bool = false
+    let mut needs_status: bool = false
     let mut exits: bool = true
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         let arm_pos: i64 = cur_pos(st)
         let index: i64 = ivec_push(positions, arm_pos)
         advance(st)
-        buf_push_str(setup, select_arm_setup(st, arm_pos, scratch, index))
+        buf_push_str(setup, select_arm_setup(st, arm_pos, scratch, index, elements, send_slots))
         if !expect_kind(st, 21, "`=>` after the select operation") { break }
         let header: i64 = flow_current(st)
         let entry: i64 = flow_label(st)
@@ -142,20 +183,24 @@ fn parse_select(st: CompilerState, mode: i64) -> String {
         flow_select(st, entry)
         let base: i64 = var_count(st)
         let mut init: String = ""
+        let receive: bool = str_eq(token_text(st, arm_pos), "recv")
+        let element: i64 = ivec_get(elements, index)
         if consume_kind(st, 124) {
             let binder: i64 = cur_pos(st)
             let _name: bool = expect_kind(st, 1, "a receive binder")
             let _bar: bool = expect_kind(st, 124, "`|` after the receive binder")
-            if !str_eq(token_text(st, arm_pos), "recv") {
+            if !receive {
                 report_error_at(st, binder, "E0101", "only a recv arm can bind a value")
             } else if !str_eq(token_text(st, binder), "_") {
                 let err: i64 = lookup_aggregate(st, "SyncErr")
-                binder_ty = result_type(st, binder, 0, err)
+                let binder_ty: i64 = result_type(st, binder, element, err)
                 let name: String = flow_reg_var(st, binder, binder_ty, 0)
                 init = " (let " ++ name ++ " " ++ ty_to_kir(st, binder_ty) ++ " " ++
                     select_received(st, binder_ty, "(var " ++ status_name ++ ")", "(var " ++ value_name ++ ")") ++ ")"
             }
         }
+        if receive && (element > 0 || !str_eq(init, "")) { needs_value = true }
+        if element > 0 { needs_status = true }
         set_block_exit(st, false)
         parse_branch(st, arms)
         let _binding: i64 = svec_push(bindings, init)
@@ -206,25 +251,24 @@ fn parse_select(st: CompilerState, mode: i64) -> String {
     let kir: String = ty_to_kir(st, result)
     let winner: String = new_temporary(st)
     let winner_value: String = "(var " ++ winner ++ ")"
+    let status: String = "(var " ++ status_name ++ ")"
+    let slot: String = "(var " ++ value_name ++ ")"
     let mut body: String = headers ++ " (let " ++ scratch_name ++ " i64 (call keel_abi_select_create (int " ++
         i64_text(count) ++ ")))" ++ buf_as_str(setup) ++ " (let " ++ winner ++ " i64 (call keel_abi_select_wait " ++ scratch ++ "))"
-    if binder_ty >= 0 {
-        let mut receive_won: String = "(bool 0)"
-        i = count
-        while i > 0 {
-            i -= 1
-            if !str_eq(svec_get(bindings, i), "") {
-                receive_won = "(ifexpr bool (bin == " ++ winner_value ++ " (int " ++ i64_text(i) ++
-                    ")) (bool 1) " ++ receive_won ++ ")"
-            }
-        }
-        let status: String = "(var " ++ status_name ++ ")"
-        body = body ++ " (let " ++ status_name ++ " i64 (ifexpr i64 " ++ receive_won ++
-            " (call keel_abi_select_status " ++ scratch ++ ") (int 0)))" ++
-            " (let " ++ value_name ++ " i64 (ifexpr i64 (bin == " ++ status ++ " (int 1))" ++
-            " (call keel_abi_select_value " ++ scratch ++ ") (int 0)))"
+    if needs_status || needs_value {
+        body = body ++ " (let " ++ status_name ++ " i64 (call keel_abi_select_status " ++ scratch ++ "))"
     }
-    body = body ++ " (expr (call keel_abi_select_destroy " ++ scratch ++ "))" ++
+    if needs_value {
+        body = body ++ " (let " ++ value_name ++ " i64 (call keel_abi_select_value " ++ scratch ++ "))"
+    }
+    body = body ++ " (expr (call keel_abi_select_destroy " ++ scratch ++ "))"
+    i = 0
+    while i < count {
+        body = body ++ select_slot_cleanup(st, ivec_get(elements, i), svec_get(send_slots, i), slot,
+            winner_value, status, i, !str_eq(svec_get(bindings, i), ""))
+        i += 1
+    }
+    body = body ++
         " (if (bin < " ++ winner_value ++ " (int 0)) (block (expr (call keel_trap (str \"select wait failed\")))))"
     i = count - 1
     let mut value: String = pattern_match_branch(arms, i, svec_get(bindings, i), kir, value_mode)
