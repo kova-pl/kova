@@ -119,6 +119,24 @@ void rt_debug_capture_site(keel_crash_packet_t* packet, const char* kind, const 
 #endif
 }
 
+extern "C"
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void rt_debug_capture_site_v2(keel_crash_packet_v2_t* packet) {
+#if defined(__APPLE__) || defined(__GLIBC__)
+    AllocationWatch watch;
+#endif
+    keel_debug_capture_packet_v2(packet, "VirtualTrap", "v2 crash");
+    const volatile uint32_t* magic = &packet->magic;
+    require(*magic == KEEL_CRASH_PACKET_MAGIC, "v2 capture did not fill the packet");
+#if defined(__APPLE__) || defined(__GLIBC__)
+    require(allocations.load(std::memory_order_relaxed) == 0, "v2 capture allocated heap memory");
+#endif
+}
+
 namespace {
 void capture_virtual(void* arg) {
     auto* packet = static_cast<keel_crash_packet_t*>(arg);
@@ -175,6 +193,89 @@ void test_wire(const keel_crash_packet_t& packet) {
                 "invalid header accepted with a valid checksum");
     }
     require(std::memcmp(&packet, &decoded, sizeof(packet)) == 0, "failed decode changed output");
+}
+
+using WireV2 = std::array<uint8_t, KEEL_CRASH_PACKET_V2_WIRE_SIZE>;
+
+void test_images_and_v2() {
+    constexpr uint64_t kAlphaBase = UINT64_C(0x700000000000);
+    constexpr uint64_t kBetaBase = UINT64_C(0x700010000000);
+    require(keel_debug_register_image("libalpha.dylib", kAlphaBase, UINT64_C(0x10000),
+                                      "ALPHA-BUILD-ID"),
+            "could not register the first image");
+    require(keel_debug_register_image("libbeta.dylib", kBetaBase, UINT64_C(0x8000), "BETA-BUILD-ID"),
+            "could not register the second image");
+    require(keel_debug_register_image("libalpha.dylib", kAlphaBase, UINT64_C(0x10000),
+                                      "ALPHA-BUILD-ID"),
+            "re-registering an identical image failed");
+
+    std::array<keel_debug_image_record_t, KEEL_CRASH_MAX_IMAGES> images{};
+    const size_t count = keel_debug_snapshot_images(images.data(), images.size());
+    require(count >= 2 && count <= KEEL_CRASH_MAX_IMAGES, "image snapshot count is wrong");
+    uint32_t alpha_id = 0;
+    uint32_t beta_id = 0;
+    uint32_t main_id = 0;
+    bool found_main = false;
+    for (size_t index = 0; index < count; ++index) {
+        if (std::strcmp(images[index].name, "libalpha.dylib") == 0) {
+            alpha_id = images[index].image_id;
+            require(images[index].base_addr == kAlphaBase &&
+                        std::strcmp(images[index].build_id, "ALPHA-BUILD-ID") == 0,
+                    "first image snapshot lost its identity");
+        } else if (std::strcmp(images[index].name, "libbeta.dylib") == 0) {
+            beta_id = images[index].image_id;
+        } else if (images[index].flags & KEEL_DEBUG_IMAGE_MAIN) {
+            main_id = images[index].image_id;
+            found_main = true;
+        }
+    }
+    require(alpha_id && beta_id && alpha_id != beta_id, "registered image ids are missing");
+    require(found_main && main_id, "loader discovery did not register the main executable");
+
+    keel_crash_packet_v2_t packet{};
+    rt_debug_capture_site_v2(&packet);
+    require(packet.magic == KEEL_CRASH_PACKET_MAGIC &&
+                packet.version == KEEL_CRASH_PACKET_V2_VERSION,
+            "wrong v2 packet header");
+    require(packet.image_count >= 3 && packet.image_count <= KEEL_CRASH_MAX_IMAGES,
+            "v2 packet lost registered images");
+    require(packet.frame_count > 0, "v2 packet captured no frames");
+    require(packet.frames[0].image_id == main_id && packet.frames[0].rel_addr > 0 &&
+                packet.frames[0].pc == packet.module_base + packet.frames[0].rel_addr,
+            "v2 frame was not resolved against the main image");
+
+    char report[32768];
+    const size_t report_size = keel_debug_format_packet_v2(&packet, report, sizeof(report));
+    require(report_size > 0 && std::strstr(report, "VirtualTrap: v2 crash") &&
+                std::strstr(report, "libalpha.dylib") && std::strstr(report, "libbeta.dylib") &&
+                std::strstr(report, "+0x"),
+            "v2 formatted report is incomplete");
+    require(keel_debug_format_packet_v2(&packet, nullptr, 0) == report_size,
+            "v2 truncated formatting returned the wrong length");
+
+    // Resolve a synthetic PC in the second image independently of the loader.
+    packet.frames[0].pc = kAlphaBase + UINT64_C(0x1234);
+    packet.frames[0].rel_addr = UINT64_C(0x1234);
+    packet.frames[0].image_id = alpha_id;
+    require(keel_debug_format_packet_v2(&packet, report, sizeof(report)) > 0 &&
+                std::strstr(report, "libalpha.dylib+0x1234"),
+            "v2 did not format a module-relative frame");
+
+    WireV2 wire{};
+    require(keel_debug_packet_v2_encode(&packet, wire.data(), wire.size()), "v2 encode failed");
+    require(std::memcmp(wire.data(), "KEEL\2\0\0\0", 8) == 0, "wrong v2 wire magic or version");
+    keel_crash_packet_v2_t decoded{};
+    require(keel_debug_packet_v2_decode(&decoded, wire.data(), wire.size()), "v2 decode failed");
+    require(std::memcmp(&packet, &decoded, sizeof(packet)) == 0, "v2 packet round trip changed fields");
+    WireV2 again{};
+    require(keel_debug_packet_v2_encode(&decoded, again.data(), again.size()) && again == wire,
+            "v2 wire round trip changed bytes");
+    require(!keel_debug_packet_v2_decode(&decoded, wire.data(), wire.size() - 1),
+            "short v2 input accepted");
+    WireV2 damaged = wire;
+    damaged[96] ^= 1;
+    require(!keel_debug_packet_v2_decode(&decoded, damaged.data(), damaged.size()),
+            "damaged v2 checksum accepted");
 }
 
 void test_symbols(keel_crash_packet_t packet, const char* debug_object, const char* stripped_object) {
@@ -271,6 +372,7 @@ int main(int argc, char** argv) {
             virtual_packet.task_id != 0, "wrong virtual-thread identity");
     test_wire(native);
     test_wire(virtual_packet);
+    test_images_and_v2();
     test_symbols(virtual_packet, argc > 1 ? argv[1] : nullptr, argc > 2 ? argv[2] : nullptr);
     std::puts("rt_debug PASS");
 }

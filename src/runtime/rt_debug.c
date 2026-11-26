@@ -21,8 +21,11 @@ extern char** environ;
 #endif
 
 #if defined(__APPLE__)
+#include <mach-o/dyld.h>
 #include <mach-o/ldsyms.h>
+#include <mach-o/loader.h>
 #elif defined(__linux__)
+#include <link.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 extern const unsigned char __ehdr_start[];
@@ -31,6 +34,8 @@ extern const unsigned char __ehdr_start[];
 _Static_assert(sizeof(keel_crash_packet_t) == 632, "fixed in-memory crash packet");
 _Static_assert(KEEL_CRASH_PACKET_WIRE_SIZE == sizeof(keel_crash_packet_t) + 4,
                "crash packet wire layout");
+_Static_assert(KEEL_CRASH_PACKET_V2_WIRE_SIZE == sizeof(keel_crash_packet_v2_t) + 4,
+               "crash packet v2 wire layout");
 
 /* The runtime's native root is initialized lazily. Only consult it after
  * explicit preparation, or when a virtual stack proves a carrier is bound. */
@@ -84,6 +89,229 @@ static void copy_text(char* dst, size_t size, const char* src) {
     if (!src) return;
     for (size_t i = 0; i + 1 < size && src[i]; ++i) dst[i] = src[i];
 }
+
+/* Pre-registered loaded images. Writers reserve a slot once; the crash path
+ * only copies already-published slots, so it never locks or consults the
+ * loader. The per-slot sequence makes concurrent snapshots tear-free. */
+typedef struct {
+    _Atomic uint32_t version; /* 0 empty, odd writing, even published. */
+    keel_debug_image_record_t record;
+} image_slot_t;
+
+static image_slot_t image_slots[KEEL_CRASH_MAX_IMAGES];
+static atomic_uint image_reserved;
+static atomic_uint image_published;
+
+/* Leave room for runtime/manual registrations after loader discovery. */
+#define KEEL_DEBUG_DISCOVERY_IMAGES (KEEL_CRASH_MAX_IMAGES - 8)
+
+static bool copy_image_record(keel_debug_image_record_t* out, const image_slot_t* slot) {
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        const uint32_t before = atomic_load_explicit(&slot->version, memory_order_acquire);
+        if (before == 0 || (before & 1u)) continue;
+        memcpy(out, &slot->record, sizeof(*out));
+        atomic_thread_fence(memory_order_acquire);
+        const uint32_t after = atomic_load_explicit(&slot->version, memory_order_acquire);
+        if (before == after) return true;
+    }
+    return false;
+}
+
+static uint32_t find_image(const char* name, uint64_t base_addr) {
+    if (!name) return 0;
+    uint32_t count = atomic_load_explicit(&image_published, memory_order_acquire);
+    if (count > KEEL_CRASH_MAX_IMAGES) count = KEEL_CRASH_MAX_IMAGES;
+    for (uint32_t index = 0; index < count; ++index) {
+        keel_debug_image_record_t record;
+        if (!copy_image_record(&record, &image_slots[index])) continue;
+        if (record.image_id && record.base_addr == base_addr && strcmp(record.name, name) == 0)
+            return record.image_id;
+    }
+    return 0;
+}
+
+static uint32_t publish_image(const char* name, uint64_t base_addr, uint64_t size, uint64_t slide,
+                              const char* build_id, uint32_t flags) {
+    const uint32_t slot = atomic_fetch_add_explicit(&image_reserved, 1, memory_order_relaxed);
+    if (slot >= KEEL_CRASH_MAX_IMAGES) return 0;
+    image_slot_t* entry = &image_slots[slot];
+    atomic_store_explicit(&entry->version, 1, memory_order_release);
+    memset(&entry->record, 0, sizeof(entry->record));
+    entry->record.image_id = slot + 1;
+    entry->record.flags = flags;
+    entry->record.base_addr = base_addr;
+    entry->record.size = size;
+    entry->record.slide = slide;
+    copy_text(entry->record.name, sizeof(entry->record.name), name);
+    copy_text(entry->record.build_id, sizeof(entry->record.build_id), build_id);
+    atomic_store_explicit(&entry->version, 2, memory_order_release);
+
+    uint32_t published = atomic_load_explicit(&image_published, memory_order_acquire);
+    while (slot + 1 > published &&
+           !atomic_compare_exchange_weak_explicit(&image_published, &published, slot + 1,
+                                                  memory_order_release, memory_order_acquire)) {
+    }
+    return entry->record.image_id;
+}
+
+bool keel_debug_register_image(const char* name, uint64_t base_addr, uint64_t size,
+                               const char* build_id) {
+    if (!name || !*name || !base_addr) return false;
+    if (find_image(name, base_addr)) return true;
+    return publish_image(name, base_addr, size, 0, build_id, 0) != 0;
+}
+
+#if defined(__APPLE__)
+static void hex_bytes(char* out, size_t size, const uint8_t* bytes, size_t count) {
+    static const char digits[] = "0123456789abcdef";
+    if (size == 0) return;
+    size_t used = 0;
+    for (size_t index = 0; index < count && used + 2 < size; ++index) {
+        out[used++] = digits[bytes[index] >> 4];
+        out[used++] = digits[bytes[index] & 0x0f];
+    }
+    out[used] = '\0';
+}
+
+static void scan_macho_image(const struct mach_header* header, const char* path, uint32_t flags) {
+    if (!header) return;
+    const bool is64 = header->magic == MH_MAGIC_64;
+    const size_t command_bytes = is64 ? sizeof(struct mach_header_64) : sizeof(struct mach_header);
+    const uint8_t* base = (const uint8_t*)header;
+    uint64_t text_vmaddr = 0;
+    uint64_t high = 0;
+    char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE] = {0};
+    const uint32_t count = header->ncmds;
+    const uint8_t* cursor = base + command_bytes;
+    for (uint32_t index = 0; index < count; ++index) {
+        const struct load_command* command = (const struct load_command*)cursor;
+        if (!command->cmdsize) break;
+        if (is64 && command->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64* segment = (const struct segment_command_64*)command;
+            if (strncmp(segment->segname, "__TEXT", sizeof(segment->segname)) == 0)
+                text_vmaddr = segment->vmaddr;
+            if (segment->vmaddr + segment->vmsize > high) high = segment->vmaddr + segment->vmsize;
+        } else if (!is64 && command->cmd == LC_SEGMENT) {
+            const struct segment_command* segment = (const struct segment_command*)command;
+            if (strncmp(segment->segname, "__TEXT", sizeof(segment->segname)) == 0)
+                text_vmaddr = segment->vmaddr;
+            if (segment->vmaddr + segment->vmsize > high) high = segment->vmaddr + segment->vmsize;
+        } else if (command->cmd == LC_UUID) {
+            const struct uuid_command* uuid = (const struct uuid_command*)command;
+            hex_bytes(build_id, sizeof(build_id), uuid->uuid, sizeof(uuid->uuid));
+        }
+        cursor += command->cmdsize;
+    }
+    const uintptr_t runtime_base = (uintptr_t)header;
+    const uint64_t slide = text_vmaddr < runtime_base ? runtime_base - text_vmaddr : 0;
+    const uint64_t size = high > text_vmaddr ? high - text_vmaddr : 0;
+    (void)publish_image(path && *path ? path : "<image>", runtime_base, size, slide, build_id, flags);
+}
+
+static void discover_images(void) {
+    uint32_t count = _dyld_image_count();
+    if (count > KEEL_DEBUG_DISCOVERY_IMAGES) count = KEEL_DEBUG_DISCOVERY_IMAGES;
+    for (uint32_t index = 0; index < count; ++index) {
+        scan_macho_image(_dyld_get_image_header(index), _dyld_get_image_name(index),
+                         index == 0 ? KEEL_DEBUG_IMAGE_MAIN : 0);
+    }
+}
+#elif defined(__linux__)
+static void hex_bytes(char* out, size_t size, const uint8_t* bytes, size_t count) {
+    static const char digits[] = "0123456789abcdef";
+    if (size == 0) return;
+    size_t used = 0;
+    for (size_t index = 0; index < count && used + 2 < size; ++index) {
+        out[used++] = digits[bytes[index] >> 4];
+        out[used++] = digits[bytes[index] & 0x0f];
+    }
+    out[used] = '\0';
+}
+
+static uint32_t linux_discovered;
+
+static int discover_phdr(struct dl_phdr_info* info, size_t info_size, void* data) {
+    (void)info_size;
+    (void)data;
+    if (linux_discovered >= KEEL_DEBUG_DISCOVERY_IMAGES) return 1;
+    uint64_t low = UINT64_MAX;
+    uint64_t high = 0;
+    char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE] = {0};
+    for (unsigned index = 0; index < info->dlpi_phnum; ++index) {
+        const ElfW(Phdr)* header = &info->dlpi_phdr[index];
+        if (header->p_type == PT_LOAD) {
+            const uint64_t start = (uint64_t)info->dlpi_addr + header->p_vaddr;
+            const uint64_t end = start + header->p_memsz;
+            if (start < low) low = start;
+            if (end > high) high = end;
+        } else if (header->p_type == PT_NOTE) {
+            const uint8_t* note = (const uint8_t*)info->dlpi_addr + header->p_vaddr;
+            const uint8_t* end = note + header->p_memsz;
+            while (note + sizeof(ElfW(Nhdr)) <= end) {
+                const ElfW(Nhdr)* header_note = (const ElfW(Nhdr)*)note;
+                const size_t name_size = ((size_t)header_note->n_namesz + 3u) & ~3u;
+                const size_t desc_size = ((size_t)header_note->n_descsz + 3u) & ~3u;
+                const uint8_t* name = note + sizeof(*header_note);
+                const uint8_t* desc = name + name_size;
+                if (name + name_size + desc_size > end) break;
+                if (header_note->n_type == 3 /* NT_GNU_BUILD_ID */ && header_note->n_namesz == 4 &&
+                    memcmp(name, "GNU", 3) == 0 && header_note->n_descsz <= 32) {
+                    hex_bytes(build_id, sizeof(build_id), desc, header_note->n_descsz);
+                }
+                note = desc + desc_size;
+            }
+        }
+    }
+    if (low == UINT64_MAX || high <= low) return 0;
+    char path[KEEL_DEBUG_IMAGE_NAME_SIZE] = {0};
+    const char* name = info->dlpi_name;
+    if (!name || !*name) {
+        const ssize_t length = readlink("/proc/self/exe", path, sizeof(path) - 1);
+        if (length > 0) path[length] = '\0';
+        name = path;
+    }
+    (void)publish_image(name && *name ? name : "<main>", low, high - low, info->dlpi_addr, build_id,
+                        info->dlpi_name && *info->dlpi_name ? 0 : KEEL_DEBUG_IMAGE_MAIN);
+    ++linux_discovered;
+    return 0;
+}
+
+static void discover_images(void) { (void)dl_iterate_phdr(discover_phdr, NULL); }
+#else
+static void discover_images(void) {}
+#endif
+
+#if !defined(_WIN32)
+static pthread_once_t image_discovery_once = PTHREAD_ONCE_INIT;
+#endif
+
+static void ensure_images_discovered(void) {
+#if !defined(_WIN32)
+    (void)pthread_once(&image_discovery_once, discover_images);
+#endif
+}
+
+size_t keel_debug_snapshot_images(keel_debug_image_record_t* out, size_t capacity) {
+    ensure_images_discovered();
+    const uint32_t published = atomic_load_explicit(&image_published, memory_order_acquire);
+    const uint32_t available = published > KEEL_CRASH_MAX_IMAGES ? KEEL_CRASH_MAX_IMAGES : published;
+    if (!out) return available;
+    const size_t limit = capacity < available ? capacity : available;
+    size_t copied = 0;
+    for (uint32_t index = 0; index < available; ++index) {
+        keel_debug_image_record_t record;
+        if (!copy_image_record(&record, &image_slots[index])) continue;
+        if (copied < limit) out[copied] = record;
+        ++copied;
+    }
+    return copied;
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+__attribute__((constructor)) static void keel_debug_discover_images_at_init(void) {
+    ensure_images_discovered();
+}
+#endif
 
 static uint64_t thread_id(void) {
 #if defined(__APPLE__)
@@ -225,6 +453,56 @@ void keel_debug_capture_packet(keel_crash_packet_t* out, const char* kind, const
     }
 }
 
+void keel_debug_capture_packet_v2(keel_crash_packet_v2_t* out, const char* kind,
+                                  const char* message) {
+    if (!out) return;
+
+    /* Reuse the v1 capture so both formats share one frame-pointer walk. The
+     * image table is copied from published slots only; discovery, dladdr and
+     * heap allocation are deliberately absent from this path. */
+    keel_crash_packet_t base;
+    keel_debug_capture_packet(&base, kind, message);
+
+    memset(out, 0, sizeof(*out));
+    out->magic = KEEL_CRASH_PACKET_MAGIC;
+    out->version = KEEL_CRASH_PACKET_V2_VERSION;
+    out->domain_id = base.domain_id;
+    out->task_id = base.task_id;
+    out->thread_id = base.thread_id;
+    out->carrier_kind = base.carrier_kind;
+    out->timestamp_ns = base.timestamp_ns;
+    out->module_base = base.module_base;
+    copy_text(out->kind, sizeof(out->kind), base.kind);
+    copy_text(out->message, sizeof(out->message), base.message);
+
+    uint32_t published = atomic_load_explicit(&image_published, memory_order_acquire);
+    if (published > KEEL_CRASH_MAX_IMAGES) published = KEEL_CRASH_MAX_IMAGES;
+    uint32_t images = 0;
+    for (uint32_t index = 0; index < published; ++index) {
+        keel_debug_image_record_t record;
+        if (!copy_image_record(&record, &image_slots[index])) continue;
+        out->images[images++] = record;
+    }
+    out->image_count = images;
+
+    out->frame_count = base.frame_count > KEEL_CRASH_MAX_FRAMES ? KEEL_CRASH_MAX_FRAMES
+                                                               : base.frame_count;
+    for (uint32_t frame = 0; frame < out->frame_count; ++frame) {
+        const uint64_t pc = base.frames[frame];
+        out->frames[frame].pc = pc;
+        out->frames[frame].image_id = 0;
+        out->frames[frame].rel_addr = 0;
+        for (uint32_t image = 0; image < images; ++image) {
+            const keel_debug_image_record_t* record = &out->images[image];
+            if (!record->size || pc < record->base_addr) continue;
+            if (pc - record->base_addr >= record->size) continue;
+            out->frames[frame].image_id = record->image_id;
+            out->frames[frame].rel_addr = pc - record->base_addr;
+            break;
+        }
+    }
+}
+
 static bool valid_packet(const keel_crash_packet_t* packet) {
     return packet && packet->magic == KEEL_CRASH_PACKET_MAGIC &&
            packet->version == KEEL_CRASH_PACKET_VERSION &&
@@ -302,6 +580,113 @@ bool keel_debug_packet_decode(keel_crash_packet_t* out, const uint8_t* wire, siz
     for (size_t i = 0; i < KEEL_CRASH_MAX_FRAMES; ++i) {
         uint64_t pc = read_le(&cursor, 8);
         if (i < packet.frame_count) packet.frames[i] = pc;
+    }
+    packet.module_base = read_le(&cursor, 8);
+    *out = packet;
+    return true;
+}
+
+static bool valid_packet_v2(const keel_crash_packet_v2_t* packet) {
+    return packet && packet->magic == KEEL_CRASH_PACKET_MAGIC &&
+           packet->version == KEEL_CRASH_PACKET_V2_VERSION &&
+           packet->carrier_kind <= KEEL_CRASH_CARRIER_VTHREAD &&
+           packet->frame_count <= KEEL_CRASH_MAX_FRAMES &&
+           packet->image_count <= KEEL_CRASH_MAX_IMAGES;
+}
+
+static void copy_wire_text(char* dst, size_t size, const uint8_t* src) {
+    if (!size) return;
+    memcpy(dst, src, size);
+    dst[size - 1] = '\0';
+}
+
+bool keel_debug_packet_v2_encode(const keel_crash_packet_v2_t* packet, uint8_t* wire, size_t size) {
+    if (!valid_packet_v2(packet) || !wire || size < KEEL_CRASH_PACKET_V2_WIRE_SIZE) return false;
+    memset(wire, 0, KEEL_CRASH_PACKET_V2_WIRE_SIZE);
+    uint8_t* cursor = wire;
+    write_le(&cursor, packet->magic, 4);
+    write_le(&cursor, packet->version, 4);
+    write_le(&cursor, packet->domain_id, 8);
+    write_le(&cursor, packet->task_id, 8);
+    write_le(&cursor, packet->thread_id, 8);
+    write_le(&cursor, packet->carrier_kind, 4);
+    write_le(&cursor, packet->frame_count, 4);
+    write_le(&cursor, packet->timestamp_ns, 8);
+    copy_text((char*)cursor, sizeof(packet->kind), packet->kind);
+    cursor += sizeof(packet->kind);
+    copy_text((char*)cursor, sizeof(packet->message), packet->message);
+    cursor += sizeof(packet->message);
+    write_le(&cursor, packet->image_count, 4);
+    write_le(&cursor, packet->reserved, 4);
+    for (size_t index = 0; index < KEEL_CRASH_MAX_IMAGES; ++index) {
+        const keel_debug_image_record_t* image =
+            index < packet->image_count ? &packet->images[index] : NULL;
+        write_le(&cursor, image ? image->image_id : 0, 4);
+        write_le(&cursor, image ? image->flags : 0, 4);
+        write_le(&cursor, image ? image->base_addr : 0, 8);
+        write_le(&cursor, image ? image->size : 0, 8);
+        write_le(&cursor, image ? image->slide : 0, 8);
+        if (image) copy_text((char*)cursor, sizeof(image->name), image->name);
+        cursor += sizeof(packet->images[index].name);
+        if (image) copy_text((char*)cursor, sizeof(image->build_id), image->build_id);
+        cursor += sizeof(packet->images[index].build_id);
+    }
+    for (size_t index = 0; index < KEEL_CRASH_MAX_FRAMES; ++index) {
+        const keel_crash_frame_v2_t* frame =
+            index < packet->frame_count ? &packet->frames[index] : NULL;
+        write_le(&cursor, frame ? frame->pc : 0, 8);
+        write_le(&cursor, frame ? frame->rel_addr : 0, 8);
+        write_le(&cursor, frame ? frame->image_id : 0, 4);
+        write_le(&cursor, frame ? frame->reserved : 0, 4);
+    }
+    write_le(&cursor, packet->module_base, 8);
+    write_le(&cursor, checksum(wire, (size_t)(cursor - wire)), 4);
+    return true;
+}
+
+bool keel_debug_packet_v2_decode(keel_crash_packet_v2_t* out, const uint8_t* wire, size_t size) {
+    if (!out || !wire || size != KEEL_CRASH_PACKET_V2_WIRE_SIZE) return false;
+    const uint8_t* check = wire + size - 4;
+    if (read_le(&check, 4) != checksum(wire, size - 4)) return false;
+    const uint8_t* cursor = wire;
+    keel_crash_packet_v2_t packet;
+    memset(&packet, 0, sizeof(packet));
+    packet.magic = (uint32_t)read_le(&cursor, 4);
+    packet.version = (uint32_t)read_le(&cursor, 4);
+    packet.domain_id = read_le(&cursor, 8);
+    packet.task_id = read_le(&cursor, 8);
+    packet.thread_id = read_le(&cursor, 8);
+    packet.carrier_kind = (uint32_t)read_le(&cursor, 4);
+    packet.frame_count = (uint32_t)read_le(&cursor, 4);
+    packet.timestamp_ns = read_le(&cursor, 8);
+    copy_wire_text(packet.kind, sizeof(packet.kind), cursor);
+    cursor += sizeof(packet.kind);
+    copy_wire_text(packet.message, sizeof(packet.message), cursor);
+    cursor += sizeof(packet.message);
+    packet.image_count = (uint32_t)read_le(&cursor, 4);
+    packet.reserved = (uint32_t)read_le(&cursor, 4);
+    if (!valid_packet_v2(&packet)) return false;
+    for (size_t index = 0; index < KEEL_CRASH_MAX_IMAGES; ++index) {
+        keel_debug_image_record_t image;
+        memset(&image, 0, sizeof(image));
+        image.image_id = (uint32_t)read_le(&cursor, 4);
+        image.flags = (uint32_t)read_le(&cursor, 4);
+        image.base_addr = read_le(&cursor, 8);
+        image.size = read_le(&cursor, 8);
+        image.slide = read_le(&cursor, 8);
+        copy_wire_text(image.name, sizeof(image.name), cursor);
+        cursor += sizeof(image.name);
+        copy_wire_text(image.build_id, sizeof(image.build_id), cursor);
+        cursor += sizeof(image.build_id);
+        if (index < packet.image_count) packet.images[index] = image;
+    }
+    for (size_t index = 0; index < KEEL_CRASH_MAX_FRAMES; ++index) {
+        keel_crash_frame_v2_t frame;
+        frame.pc = read_le(&cursor, 8);
+        frame.rel_addr = read_le(&cursor, 8);
+        frame.image_id = (uint32_t)read_le(&cursor, 4);
+        frame.reserved = (uint32_t)read_le(&cursor, 4);
+        if (index < packet.frame_count) packet.frames[index] = frame;
     }
     packet.module_base = read_le(&cursor, 8);
     *out = packet;
@@ -459,6 +844,49 @@ size_t keel_debug_format_packet(const keel_crash_packet_t* packet, const keel_de
         char symbol[768];
         keel_debug_symbolize_frame(packet, i, image, symbol, sizeof(symbol));
         append(out, size, &used, "#%zu 0x%" PRIx64 " %s\n", i, packet->frames[i], symbol);
+    }
+    return used;
+}
+
+size_t keel_debug_format_packet_v2(const keel_crash_packet_v2_t* packet, char* out, size_t size) {
+    if (size && !out) return 0;
+    if (size) out[0] = '\0';
+    if (!valid_packet_v2(packet)) return 0;
+
+    size_t used = 0;
+    append(out, size, &used,
+           "%.64s: %.256s\ncarrier=%s domain=%" PRIu64 " task=%" PRIu64
+           " thread=%" PRIu64 " timestamp_ns=%" PRIu64 " images=%u\n",
+           packet->kind, packet->message,
+           packet->carrier_kind == KEEL_CRASH_CARRIER_VTHREAD ? "vthread" : "os",
+           packet->domain_id, packet->task_id, packet->thread_id, packet->timestamp_ns,
+           packet->image_count);
+    for (uint32_t index = 0; index < packet->image_count; ++index) {
+        const keel_debug_image_record_t* image = &packet->images[index];
+        append(out, size, &used,
+               "image[%u] name=%s base=0x%" PRIx64 " size=0x%" PRIx64 " slide=0x%" PRIx64
+               " build_id=%s%s\n",
+               image->image_id, image->name, image->base_addr, image->size, image->slide,
+               image->build_id, (image->flags & KEEL_DEBUG_IMAGE_MAIN) ? " main" : "");
+    }
+    for (uint32_t frame = 0; frame < packet->frame_count; ++frame) {
+        const keel_crash_frame_v2_t* record = &packet->frames[frame];
+        const keel_debug_image_record_t* image = NULL;
+        for (uint32_t index = 0; index < packet->image_count; ++index) {
+            if (packet->images[index].image_id == record->image_id) {
+                image = &packet->images[index];
+                break;
+            }
+        }
+        if (image) {
+            append(out, size, &used,
+                   "#%u pc=0x%" PRIx64 " %s+0x%" PRIx64 " rel=0x%" PRIx64 " image=%u\n", frame,
+                   record->pc, module_name(image->name), record->rel_addr, record->rel_addr,
+                   record->image_id);
+        } else {
+            append(out, size, &used, "#%u pc=0x%" PRIx64 " <unknown>+0x%" PRIx64 "\n", frame,
+                   record->pc, record->pc);
+        }
     }
     return used;
 }

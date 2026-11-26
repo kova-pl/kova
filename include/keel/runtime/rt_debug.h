@@ -10,8 +10,12 @@ extern "C" {
 
 #define KEEL_CRASH_PACKET_MAGIC UINT32_C(0x4c45454b) /* KEEL on the wire */
 #define KEEL_CRASH_PACKET_VERSION 1
+#define KEEL_CRASH_PACKET_V2_VERSION 2
 #define KEEL_CRASH_MAX_FRAMES 32
 #define KEEL_CRASH_PACKET_WIRE_SIZE 636
+#define KEEL_CRASH_MAX_IMAGES 16
+#define KEEL_DEBUG_IMAGE_NAME_SIZE 128
+#define KEEL_DEBUG_IMAGE_BUILD_ID_SIZE 64
 
 typedef enum {
     KEEL_CRASH_CARRIER_OS = 0,
@@ -35,6 +39,50 @@ typedef struct {
 
 typedef keel_crash_packet_t keel_fatal_crash_packet_t;
 
+/* Pre-registered loaded-image records. Addresses are runtime addresses; the
+ * slide is the difference between the mapped image and its link-time base.
+ * The table is written without a lock and only copied by the crash path. */
+typedef struct {
+    uint32_t image_id; /* Non-zero. Stable for the process lifetime. */
+    uint32_t flags;    /* KEEL_DEBUG_IMAGE_MAIN for the main executable. */
+    uint64_t base_addr;
+    uint64_t size; /* Zero when the mapped extent is unknown. */
+    uint64_t slide;
+    char name[KEEL_DEBUG_IMAGE_NAME_SIZE];
+    char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE];
+} keel_debug_image_record_t;
+
+#define KEEL_DEBUG_IMAGE_MAIN UINT32_C(1)
+
+typedef struct {
+    uint64_t pc;
+    uint64_t rel_addr; /* pc - image base, or 0 when no image matched. */
+    uint32_t image_id;
+    uint32_t reserved;
+} keel_crash_frame_v2_t;
+
+/* Crash packet v2 carries the pre-registered image table alongside raw PCs.
+ * It is a separate type so the v1 in-memory and wire formats stay frozen. */
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t domain_id;
+    uint64_t task_id;
+    uint64_t thread_id;
+    uint32_t carrier_kind;
+    uint32_t frame_count;
+    uint64_t timestamp_ns;
+    char kind[64];
+    char message[256];
+    uint32_t image_count;
+    uint32_t reserved;
+    keel_debug_image_record_t images[KEEL_CRASH_MAX_IMAGES];
+    keel_crash_frame_v2_t frames[KEEL_CRASH_MAX_FRAMES];
+    uint64_t module_base;
+} keel_crash_packet_v2_t;
+
+#define KEEL_CRASH_PACKET_V2_WIRE_SIZE (sizeof(keel_crash_packet_v2_t) + 4)
+
 /* Optional, potentially allocating setup on an unmanaged native thread before
  * it enters Keel. This enables live context lookup on that thread. A cold
  * native thread can capture a packet directly with native identity and PCs. */
@@ -50,6 +98,25 @@ void keel_debug_capture_packet(keel_crash_packet_t* out, const char* kind, const
  * length and leaves out untouched on failure. Use distinct packet/wire buffers. */
 bool keel_debug_packet_encode(const keel_crash_packet_t* packet, uint8_t* wire, size_t size);
 bool keel_debug_packet_decode(keel_crash_packet_t* out, const uint8_t* wire, size_t size);
+
+/* Registers (or returns the identity of) a loaded image. Safe to call from
+ * normal runtime setup at any time; never from a signal handler. */
+bool keel_debug_register_image(const char* name, uint64_t base_addr, uint64_t size,
+                               const char* build_id);
+
+/* Copies the pre-registered image table. Returns the number of images in the
+ * table (which may exceed capacity). Lazily performs loader discovery once. */
+size_t keel_debug_snapshot_images(keel_debug_image_record_t* out, size_t capacity);
+
+/* Captures a v2 packet with the calling execution's frames and the currently
+ * pre-registered images. Performs no allocation, locking, symbol lookup, or
+ * loader discovery; only loader state prepared earlier is copied. */
+void keel_debug_capture_packet_v2(keel_crash_packet_v2_t* out, const char* kind,
+                                  const char* message);
+
+/* Fixed-size little-endian wire encoding with CRC-32 (IEEE), mirroring v1. */
+bool keel_debug_packet_v2_encode(const keel_crash_packet_v2_t* packet, uint8_t* wire, size_t size);
+bool keel_debug_packet_v2_decode(keel_crash_packet_v2_t* out, const uint8_t* wire, size_t size);
 
 /* For offline formatting, supply the matching executable (or its DWARF
  * object) and the captured main image's mapped extent from module_base.
@@ -67,6 +134,11 @@ size_t keel_debug_symbolize_frame(const keel_crash_packet_t* packet, size_t fram
                                   const keel_debug_image_t* image, char* out, size_t size);
 size_t keel_debug_format_packet(const keel_crash_packet_t* packet, const keel_debug_image_t* image,
                                 char* out, size_t size);
+
+/* Offline, async-signal-safe formatting for v2. Frames are written as
+ * `module+0xOFFSET` with the raw PC and image id alongside, which is directly
+ * usable with `atos -l <base> <pc>` or `llvm-symbolizer --relative-address`. */
+size_t keel_debug_format_packet_v2(const keel_crash_packet_v2_t* packet, char* out, size_t size);
 
 #ifdef __cplusplus
 }
