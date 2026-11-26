@@ -1,9 +1,16 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200112L
+#endif
+
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_coro.h"
 
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 
 typedef struct {
     char* ptr;
@@ -196,6 +203,118 @@ const char* keel_bytes_to_str(int64_t handle) {
 }
 
 int32_t keel_bytes_has_text(const char* text) { return text != NULL; }
+
+typedef struct {
+    void* ptr;
+    size_t len;
+    size_t cap;
+    size_t elem_size;
+    size_t elem_align;
+    void* owner_arena;
+} typed_buf_t;
+
+static typed_buf_t* typed_buf(int64_t handle) {
+    return (typed_buf_t*)(intptr_t)handle;
+}
+
+static void* typed_heap_alloc(size_t size, size_t alignment) {
+    if (alignment < sizeof(void*)) alignment = sizeof(void*);
+#if defined(_WIN32)
+    return _aligned_malloc(size, alignment);
+#else
+    void* data;
+    return posix_memalign(&data, alignment, size) == 0 ? data : NULL;
+#endif
+}
+
+static void typed_heap_free(void* data) {
+#if defined(_WIN32)
+    _aligned_free(data);
+#else
+    free(data);
+#endif
+}
+
+int64_t keel_typed_buf_create(int64_t elem_size, int64_t elem_align, int64_t initial_cap) {
+    if (elem_size <= 0 || (uint64_t)elem_size > byte_limit() || elem_align <= 0 ||
+        (elem_align & (elem_align - 1)) != 0 || elem_size % elem_align != 0 || initial_cap < 0) {
+        return 0;
+    }
+
+    void* arena = scoped_arena();
+    typed_buf_t* buffer = arena ? keel_chunk_mgr_alloc(arena, sizeof(*buffer)).ptr
+                               : malloc(sizeof(*buffer));
+    if (!buffer) return 0;
+    *buffer = (typed_buf_t){.elem_size = (size_t)elem_size, .elem_align = (size_t)elem_align,
+                            .owner_arena = arena};
+    int64_t handle = (int64_t)(intptr_t)buffer;
+    if (!keel_typed_buf_reserve(handle, initial_cap)) {
+        keel_typed_buf_destroy(handle);
+        return 0;
+    }
+    return handle;
+}
+
+int64_t keel_typed_buf_data(int64_t handle) {
+    return handle ? (int64_t)(intptr_t)typed_buf(handle)->ptr : 0;
+}
+
+int64_t keel_typed_buf_len(int64_t handle) {
+    return handle ? (int64_t)typed_buf(handle)->len : 0;
+}
+
+int64_t keel_typed_buf_cap(int64_t handle) {
+    return handle ? (int64_t)typed_buf(handle)->cap : 0;
+}
+
+int64_t keel_typed_buf_reserve(int64_t handle, int64_t needed_cap) {
+    typed_buf_t* buffer = typed_buf(handle);
+    if (!buffer || needed_cap < 0) return 0;
+    if ((uint64_t)needed_cap <= buffer->cap) return 1;
+
+    void* arena = buffer->owner_arena;
+    const size_t alignment = buffer->elem_align;
+    /* Arena byte allocations start on a 16-byte boundary. */
+    const size_t padding = arena && alignment > 16 ? alignment - 16 : 0;
+    const size_t max_cap = (byte_limit() - padding) / buffer->elem_size;
+    if ((uint64_t)needed_cap > max_cap) return 0;
+    size_t capacity = (size_t)needed_cap;
+    if (buffer->cap <= max_cap / 2 && capacity < buffer->cap * 2) capacity = buffer->cap * 2;
+    const size_t size = capacity * buffer->elem_size;
+
+    void* data;
+    if (arena) {
+        unsigned char* base = keel_chunk_mgr_alloc_bytes(arena, size + padding);
+        if (!base) return 0;
+        data = base + ((-(uintptr_t)base) & (alignment - 1));
+    } else {
+        data = typed_heap_alloc(size, alignment);
+        if (!data) return 0;
+    }
+    if (buffer->len) memcpy(data, buffer->ptr, buffer->len * buffer->elem_size);
+    if (!arena) typed_heap_free(buffer->ptr);
+    buffer->ptr = data;
+    buffer->cap = capacity;
+    return 1;
+}
+
+void keel_typed_buf_set_len(int64_t handle, int64_t new_len) {
+    typed_buf_t* buffer = typed_buf(handle);
+    if (buffer && new_len >= 0 && (uint64_t)new_len <= buffer->cap) buffer->len = (size_t)new_len;
+}
+
+void keel_typed_buf_clear(int64_t handle) { keel_typed_buf_set_len(handle, 0); }
+
+void keel_typed_buf_destroy(int64_t handle) {
+    typed_buf_t* buffer = typed_buf(handle);
+    if (!buffer || buffer->owner_arena) return;
+    typed_heap_free(buffer->ptr);
+    free(buffer);
+}
+
+int32_t keel_typed_buf_is_arena_backed(int64_t handle) {
+    return handle && typed_buf(handle)->owner_arena != NULL;
+}
 
 int64_t keel_collection_words_create(int64_t count) {
     if (count < 0 || (uint64_t)count > SIZE_MAX / sizeof(keel_atomic_i64_t)) return 0;

@@ -30,6 +30,23 @@ int32_t keel_bytes_valid_text(int64_t handle);
 const char* keel_bytes_to_str(int64_t handle);
 int32_t keel_bytes_has_text(const char* text);
 
+/* Raw storage for contiguous elements. Size must be a multiple of the positive
+ * power-of-two alignment. Headers and data use the scoped arena at creation,
+ * or the heap. A zero handle represents failure or absence. */
+int64_t keel_typed_buf_create(int64_t elem_size, int64_t elem_align, int64_t initial_cap);
+/* Returns the storage base when capacity is positive, including at length 0. */
+int64_t keel_typed_buf_data(int64_t handle);
+int64_t keel_typed_buf_len(int64_t handle);
+int64_t keel_typed_buf_cap(int64_t handle);
+/* Returns 1 on success, 0 on failure. Growth invalidates the old base pointer
+ * and preserves the initialized prefix. The original buffer survives failure. */
+int64_t keel_typed_buf_reserve(int64_t handle, int64_t needed_cap);
+/* Publish initialized elements. Lengths outside [0, capacity] are ignored. */
+void keel_typed_buf_set_len(int64_t handle, int64_t new_len);
+void keel_typed_buf_clear(int64_t handle);
+void keel_typed_buf_destroy(int64_t handle);
+int32_t keel_typed_buf_is_arena_backed(int64_t handle);
+
 /* Relaxed, word-sized backing storage for the legacy integer collections. */
 int64_t keel_collection_words_create(int64_t count);
 void keel_collection_words_destroy(int64_t address);
