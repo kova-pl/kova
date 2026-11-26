@@ -474,6 +474,10 @@ verify_stdlib_batteries() {
     verify run "$root_dir/tests/fixtures/std_resilience_demo.keel" 0
     verify run "$root_dir/tests/fixtures/std_sql_real_demo.keel" 0
     verify run "$root_dir/tests/fixtures/std_eco_demo.keel" 0
+    verify run "$root_dir/tests/fixtures/std_http_prod_demo.keel" 0
+    verify run "$root_dir/tests/fixtures/std_redis_demo.keel" 0
+    verify run "$root_dir/tests/fixtures/std_pg_demo.keel" 0
+    verify run "$root_dir/tests/fixtures/std_os_crypto_time_demo.keel" 0
 }
 
 verify_core() {
