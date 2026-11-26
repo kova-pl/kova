@@ -1,0 +1,307 @@
+import std.bytes.{Bytes}
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64}
+import std.fs.{FsErr, OsFs, ScopedTempFile}
+import std.http.{HttpErr, HttpRequest, HttpResponse, HttpRouter, RouteParams, parse_http_request}
+import std.mem.{ArenaMgr}
+
+@align(64)
+struct Slot {
+    marker: u8,
+    value: i64,
+}
+
+@derive(Display, Debug, Json)
+struct Order {
+    id: i64,
+    label: String,
+    quantity: i64,
+    active: bool,
+}
+
+fn require(label: String, passed: bool) -> void {
+    if !passed { println("FAIL: " ++ label) }
+    assert_eq(if passed { 1 } else { 0 }, 1)
+}
+
+fn verify_contiguous_vec() -> void {
+    assert_eq(sizeof[Slot](), 64)
+    assert_eq(alignof[Slot](), 64)
+
+    let mut values = Vec[Slot].with_capacity(4)
+    defer values.destroy()
+    require("aligned vector starts empty", values.is_empty() && values.capacity() >= 4)
+    let mut index = 0
+    while index < 130 {
+        values.push(Slot { marker: (index % 251) as u8, value: index * 3 })
+        index += 1
+    }
+    require("aligned vector keeps contiguous order", values.len() == 130)
+    assert_eq(values[0].value, 0)
+    assert_eq(values[97].value, 291)
+    values[97] = Slot { marker: 7, value: 4242 }
+    assert_eq(values[97].marker as i64, 7)
+    assert_eq(values[97].value, 4242)
+    let mut sum = 0
+    for item in values {
+        sum += item.value
+    }
+    assert_eq(sum, 29106)
+
+    let capacity = values.capacity()
+    values.clear()
+    require("vector clear retains capacity", values.is_empty() && values.capacity() == capacity)
+    values.push(Slot { marker: 9, value: 9 })
+    assert_eq(values.len(), 1)
+
+    let before = vec_arena_bytes()
+    let after = vec_arena_bytes()
+    require("vector arena footprint is flat", before == after && before > 0)
+}
+
+fn vec_arena_bytes() -> i64 {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    let before = arena.used()
+    with (mem: arena) {
+        let mut values = Vec[Slot].with_capacity(2)
+        let mut index = 0
+        while index < 80 {
+            values.push(Slot { marker: (index % 255) as u8, value: index })
+            index += 1
+        }
+        require("scoped vector is arena backed", values.is_arena_backed())
+        assert_eq(values[79].value, 79)
+    }
+    return arena.used() - before
+}
+
+fn verify_hash_map() {
+    let mut counts = HashMap[String, i64].create()
+    defer counts.destroy()
+    counts["alpha"] = 1
+    counts["beta"] = 2
+    counts["alpha"] = 7
+    assert_eq(counts.len(), 2)
+    assert_eq(counts["alpha"], 7)
+    assert_eq(counts.get("beta") orelse 0, 2)
+
+    let mut index = 0
+    while index < 96 {
+        let key = "key-" ++ fmt_i64(index)
+        counts[key] = index * 2
+        index += 1
+    }
+    require("map rehashes beyond 32 keys", counts.len() == 98)
+    index = 0
+    while index < 96 {
+        let key = "key-" ++ fmt_i64(index)
+        assert_eq(counts[key], index * 2)
+        index += 1
+    }
+
+    index = 0
+    while index < 96 {
+        if index % 3 == 0 {
+            let key = "key-" ++ fmt_i64(index)
+            assert_eq(counts.remove(key) orelse -1, index * 2)
+        }
+        index += 1
+    }
+    index = 0
+    while index < 96 {
+        let key = "key-" ++ fmt_i64(index)
+        if index % 3 == 0 {
+            require("removed map key stays absent", !counts.contains(key))
+        } else {
+            assert_eq(counts[key], index * 2)
+        }
+        index += 1
+    }
+    index = 0
+    while index < 96 {
+        if index % 3 == 0 {
+            let key = "key-" ++ fmt_i64(index)
+            counts[key] = index * 2 + 1
+        }
+        index += 1
+    }
+    assert_eq(counts.len(), 98)
+
+    let mut total = 0
+    let mut iterated = 0
+    for (key, value) in counts {
+        require("map iteration returns its key", key.len() > 0)
+        total += value
+        iterated += 1
+    }
+    require("map iteration covers every dense entry", iterated == counts.len())
+    assert_eq(total, 9161)
+
+    let mut labels = HashMap[i64, String].create()
+    defer labels.destroy()
+    labels[42] = "answer"
+    labels[7] = "week"
+    require("integer map subscript reads a string", labels[42] == "answer")
+    labels[42] = "updated"
+    require("integer map subscript updates a string", labels[42] == "updated")
+    labels.clear()
+    require("map clear retains an empty table", labels.is_empty() && labels.get(42) == None)
+
+    let before = map_arena_bytes()
+    let after = map_arena_bytes()
+    require("map arena footprint is flat", before == after && before > 0)
+}
+
+fn map_arena_bytes() -> i64 {
+    let arena = ArenaMgr.create(131072)
+    defer arena.destroy()
+    let before = arena.used()
+    with (mem: arena) {
+        let mut values = HashMap[String, i64].create()
+        let mut index = 0
+        while index < 70 {
+            values["arena-" ++ fmt_i64(index)] = index
+            index += 1
+        }
+        require("scoped map is arena backed", values.is_arena_backed())
+        assert_eq(values["arena-69"], 69)
+    }
+    return arena.used() - before
+}
+
+fn verify_closure_router() -> Result[void, HttpErr] {
+    let router = HttpRouter.new()
+    defer router.destroy()
+    let prefix = "captured"
+    router.get("/orders/:id", move |_request, params| -> Result[HttpResponse, HttpErr] {
+        let id = params.param("id") orelse { return Err(HttpErr.Malformed) }
+        return Ok(HttpResponse.ok(prefix ++ ":" ++ id))
+    })
+    router.post("/orders", move |request, _params| -> Result[HttpResponse, HttpErr] {
+        return Ok(HttpResponse.created("body:" ++ request.body))
+    })
+
+    let get_request = try parse_http_request(
+        "GET /orders/42 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let found = router.handle(get_request)
+    assert_eq(found.response.status, 200)
+    require("closure route captures its prefix", found.response.body == "captured:42")
+
+    let post_request = try parse_http_request(
+        "POST /orders HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nopen")
+    let created = router.handle(post_request)
+    assert_eq(created.response.status, 201)
+    require("closure route receives the request body", created.response.body == "body:open")
+
+    let mismatch_request = try parse_http_request(
+        "PATCH /orders/42 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let mismatch = router.handle(mismatch_request)
+    assert_eq(mismatch.response.status, 405)
+    require("closure route reports Allow", mismatch.allow == "GET")
+
+    let missing_request = try parse_http_request(
+        "GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert_eq(router.handle(missing_request).response.status, 404)
+    return Ok(void)
+}
+
+fn binary_payload() -> Option[Bytes] {
+    let payload = Bytes.create() catch |_| { return None }
+    let bytes: []u8 = [0, 75, 0, 255, 0]
+    let mut index = 0
+    while index < bytes.len {
+        payload.push_byte(bytes[index]) catch |_| {
+            payload.destroy()
+            return None
+        }
+        index += 1
+    }
+    return Some(payload)
+}
+
+fn verify_binary_bytes(payload: Bytes, actual: Bytes, label: String) -> bool {
+    if actual.len() != payload.len() { return false }
+    let mut index = 0
+    while index < payload.len() {
+        let expected = payload.at(index) orelse { return false }
+        let found = actual.at(index) orelse { return false }
+        if expected != found { return false }
+        index += 1
+    }
+    return true
+}
+
+fn verify_atomic_bytes() -> Result[void, FsErr] {
+    let payload = binary_payload() orelse { return Err(FsErr.Other) }
+    defer payload.destroy()
+
+    let fs = try OsFs.open(".")
+    defer fs.destroy()
+    let directory = try fs.temp_dir()
+    let path = directory ++ "/binary.dat"
+    defer {
+        fs.remove(path) catch |_| {}
+        fs.remove(directory) catch |_| {}
+    }
+    try fs.write_bytes_atomic(path, payload)
+    let from_os = try fs.read_bytes(path, payload.len())
+    defer from_os.destroy()
+    require("OsFs preserves embedded NUL bytes", verify_binary_bytes(payload, from_os, "OsFs"))
+
+    let created = try ScopedTempFile.create(".")
+    let file = move created
+    defer file.close()
+    try file.write_bytes_atomic(payload)
+    let from_temp = try file.read_bytes(payload.len())
+    defer from_temp.destroy()
+    require("ScopedTempFile preserves embedded NUL bytes",
+        verify_binary_bytes(payload, from_temp, "ScopedTempFile"))
+    return Ok(void)
+}
+
+fn verify_derived_json() -> Result[void, String] {
+    let order = Order { id: 42, label: "line\n\"slash\\", quantity: 3, active: true }
+    let encoded = order.to_json()
+    let decoded = try Order.from_json(encoded)
+    require("derived fields round trip",
+        decoded.id == order.id && decoded.label == order.label &&
+        decoded.quantity == order.quantity && decoded.active)
+    require("derived Display is available", order.to_str() == order.to_string())
+    require("derived Debug is available", order.debug_str() ==
+        "Order { id: 42, label: \"line\\n\\\"slash\\\\\", quantity: 3, active: true }")
+
+    let mut orders = Vec[Order].create()
+    defer orders.destroy()
+    orders.push(order)
+    orders.push(Order { id: 7, label: "second", quantity: 1, active: false })
+    assert_eq(orders[0].id, 42)
+    assert_eq(orders[1].quantity, 1)
+
+    let mut by_label = HashMap[String, Order].create()
+    defer by_label.destroy()
+    by_label[order.label] = order
+    by_label["second"] = orders[1]
+    assert_eq(by_label[order.label].id, 42)
+    require("derived map subscript returns the stored value", by_label["second"].label == "second")
+    let mut seen = 0
+    for (label, value) in by_label {
+        require("derived map value keeps its key", label == value.label)
+        seen += 1
+    }
+    assert_eq(seen, 2)
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    verify_contiguous_vec()
+    verify_hash_map()
+    verify_closure_router() catch |_| { return 1 }
+    verify_atomic_bytes() catch |_| { return 2 }
+    verify_derived_json() catch |error| {
+        println(error)
+        return 3
+    }
+    println("Wave 2.5 stdlib integration PASS")
+    return 0
+}

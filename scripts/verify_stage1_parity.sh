@@ -60,7 +60,7 @@ require_compiler() {
 
 case "$gate" in
     fmt) require_compiler "$formatter" ;;
-    stage1-v02)
+    stage1-v02|stdlib-batteries)
         if $stage0_only; then
             printf '%s requires Stage-1 and cannot be combined with --stage0-only\n' "--gate=$gate" >&2
             exit 2
@@ -173,6 +173,42 @@ verify() {
         ((failures += 1))
     else
         printf 'PASS %s %s\n' "$command" "$label"
+    fi
+}
+
+verify_stage1() {
+    local command=$1 source=$2 expected=$3 expected_stdout=${4:-}
+    local label="${source#"$root_dir"/}" status=0 failed=0
+    if [[ -z $expected_stdout && -f ${source%.keel}.stdout ]]; then
+        expected_stdout="${source%.keel}.stdout"
+    fi
+    ((total += 1))
+
+    if [[ ! -f $source ]]; then
+        printf 'FAIL Stage-1 %s %s (source missing)\n' "$command" "$label" >&2
+        ((failures += 1))
+        return
+    fi
+
+    "$stage1" "$command" "$source" >stage1.stdout 2>stage1.stderr || status=$?
+    if ((status != expected)); then
+        printf '  Stage-1 exit %d, expected %d\n' "$status" "$expected" >&2
+        failed=1
+    elif [[ $command == run && -n $expected_stdout ]] && ! cmp -s "$expected_stdout" stage1.stdout; then
+        printf '  Stage-1 stdout differs from the fixture\n' >&2
+        diff -u -L Expected -L Stage-1 "$expected_stdout" stage1.stdout >&2 || true
+        failed=1
+    fi
+
+    if ((failed)); then
+        printf 'FAIL Stage-1 %s %s\n' "$command" "$label" >&2
+        if [[ -s stage1.stderr ]]; then
+            printf '  stage1.stderr\n' >&2
+            cat -- stage1.stderr >&2
+        fi
+        ((failures += 1))
+    else
+        printf 'PASS Stage-1 %s %s\n' "$command" "$label"
     fi
 }
 
@@ -470,21 +506,26 @@ verify_runtime() {
 }
 
 verify_stdlib_batteries() {
-    verify check "$root_dir/std/bytes/bytes.keel" 0
-    verify check "$root_dir/std/tls/tls.keel" 0
+    verify_stage1 check "$root_dir/std/bytes/bytes.keel" 0
+    verify_stage1 check "$root_dir/std/collections/collections.keel" 0
+    verify_stage1 check "$root_dir/std/http/http.keel" 0
+    verify_stage1 check "$root_dir/std/tls/tls.keel" 0
     local demo fixture
     for demo in std_ergonomics_demo std_core_backend_demo std_services_demo \
         std_data_demo std_net_demo; do
         fixture="$root_dir/tests/fixtures/$demo"
-        verify run "$fixture.keel" 0 '' "$fixture.stdout"
+        verify_stage1 run "$fixture.keel" 0 "$fixture.stdout"
     done
-    verify run "$root_dir/tests/fixtures/std_resilience_demo.keel" 0
-    verify run "$root_dir/tests/fixtures/std_sql_real_demo.keel" 0
-    verify run "$root_dir/tests/fixtures/std_eco_demo.keel" 0
-    verify run "$root_dir/tests/fixtures/std_http_prod_demo.keel" 0
-    verify run "$root_dir/tests/fixtures/std_redis_demo.keel" 0
-    verify run "$root_dir/tests/fixtures/std_pg_demo.keel" 0
-    verify run "$root_dir/tests/fixtures/std_os_crypto_time_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_resilience_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_sql_real_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_eco_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_http_prod_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_redis_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_pg_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_os_crypto_time_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_json_typed_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_unique_resources_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_v02_integration_demo.keel" 0
 }
 
 verify_core() {
@@ -582,7 +623,6 @@ if $stage0_only || [[ $gate == all ]]; then
         "$fixtures"/pos_*/main.keel
         "$examples"/*.keel
         "$examples/multifile_app/main.keel"
-        "$examples/backend_service/main.keel"
         "$root_dir/std/std_test.keel"
         "$root_dir"/tests/pass/*.keel
     )
@@ -603,6 +643,9 @@ for source in "${positives[@]}"; do
         *) verify run "$source" 0 ;;
     esac
 done
+if ! $stage0_only; then
+    verify_stage1 run "$examples/backend_service/main.keel" 0
+fi
 
 if [[ $gate == all ]]; then
     if $stage0_only; then
