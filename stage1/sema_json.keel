@@ -21,9 +21,11 @@ fn snapshot_diagnostics(st: CompilerState, legacy: bool) -> String {
     let output: i64 = svec_new()
     let mut i: i64 = 0
     while i < ivec_len(st.diagnostic_spans) {
-        let file: String = svec_get(st.diagnostic_strings, i)
-        let code: String = svec_get(st.diagnostic_strings, i + 1)
-        let message: String = svec_get(st.diagnostic_strings, i + 2)
+        let text: i64 = i / 3 * 4
+        let file: String = svec_get(st.diagnostic_strings, text)
+        let code: String = svec_get(st.diagnostic_strings, text + 1)
+        let message: String = svec_get(st.diagnostic_strings, text + 2)
+        let severity: String = svec_get(st.diagnostic_strings, text + 3)
         let line: i64 = ivec_get(st.diagnostic_spans, i)
         let col: i64 = ivec_get(st.diagnostic_spans, i + 1)
         let length: i64 = ivec_get(st.diagnostic_spans, i + 2)
@@ -31,7 +33,7 @@ fn snapshot_diagnostics(st: CompilerState, legacy: bool) -> String {
         if legacy {
             location = location ++ ",\"end_line\":" ++ i64_text(line) ++ ",\"end_col\":" ++ i64_text(col + length)
         }
-        let _diag: i64 = svec_push(output, "{\"code\":" ++ bmeta_quote(code) ++ ",\"severity\":\"error\",\"message\":" ++
+        let _diag: i64 = svec_push(output, "{\"code\":" ++ bmeta_quote(code) ++ ",\"severity\":" ++ bmeta_quote(severity) ++ ",\"message\":" ++
             bmeta_quote(message) ++ location ++ "}")
         i += 3
     }
@@ -145,7 +147,8 @@ fn snapshot_fn(st: CompilerState, output: i64, pos: i64, owner: String, sig: i64
         let declaration: String = param_name ++ ": " ++ ty
         let _type: i64 = svec_push(types, ty)
         let _decl: i64 = svec_push(declarations, declaration)
-        snapshot_symbol(st, output, param, "param", param_name, qualified_name(owner, name), declaration, ty, false, false)
+        snapshot_symbol(st, output, param, "param", param_name, qualified_name(owner, name), declaration, ty, false,
+            token_line(st, param) != token_line(st, pos))
         i += 1
     }
     let result: String = snapshot_type(st, ivec_get(sig, 6), ivec_get(sig, 5), ivec_get(sig, 9))
@@ -162,12 +165,39 @@ fn snapshot_fields(st: CompilerState, output: i64, owner: String, entry: i64) {
     let types: i64 = ivec_get(entry, 3)
     let flags: i64 = ivec_get(entry, 8)
     let spans: i64 = ivec_get(entry, 9)
+    let line: i64 = token_line(st, ivec_get(entry, 0))
     let mut i: i64 = 0
     while i < ivec_len(fields) {
         let pos: i64 = ivec_get(ivec_get(fields, i), 0)
         let name: String = token_text(st, pos)
         let ty: String = snapshot_type(st, ivec_get(types, i), ivec_get(spans, i * 2), ivec_get(spans, i * 2 + 1))
-        snapshot_symbol(st, output, pos, "field", name, owner, name ++ ": " ++ ty, ty, has_decl_flag(ivec_get(flags, i), 16), true)
+        snapshot_symbol(st, output, pos, "field", name, owner, name ++ ": " ++ ty, ty,
+            has_decl_flag(ivec_get(flags, i), 16), token_line(st, pos) != line)
+        i += 1
+    }
+}
+
+fn snapshot_enum_fields(st: CompilerState, output: i64, owner: String, entry: i64, public: bool) {
+    let variants: i64 = ivec_get(entry, 12)
+    let mut i: i64 = 0
+    while i < ivec_len(variants) {
+        let variant: i64 = ivec_get(variants, i)
+        let parent: i64 = ivec_get(variant, 0)
+        let qualifier: String = qualified_name(owner, token_text(st, parent))
+        let names: i64 = ivec_get(variant, 3)
+        let types: i64 = ivec_get(ivec_get(entry, 3), i)
+        let spans: i64 = ivec_get(ivec_get(entry, 9), i)
+        let mut j: i64 = 0
+        while j < svec_len(names) {
+            let name: String = svec_get(names, j)
+            if !str_eq(name, "") {
+                let pos: i64 = ivec_get(ivec_get(variant, 4), j)
+                let ty: String = snapshot_type(st, ivec_get(types, j), ivec_get(spans, j * 2), ivec_get(spans, j * 2 + 1))
+                snapshot_symbol(st, output, pos, "field", name, qualifier, name ++ ": " ++ ty, ty, public,
+                    token_line(st, pos) != token_line(st, parent))
+            }
+            j += 1
+        }
         i += 1
     }
 }
@@ -184,12 +214,28 @@ fn snapshot_nominal(st: CompilerState, output: i64, entry: i64) {
     snapshot_symbol(st, output, pos, kind, name, "", kind ++ " " ++ name, name, public, true)
     if category < 3 {
         snapshot_fields(st, output, name, entry)
+    } else if category == 3 {
+        snapshot_enum_fields(st, output, name, entry, public)
     } else if category == 7 {
         let methods: i64 = ivec_get(entry, 3)
         let mut i: i64 = 0
         while i < ivec_len(methods) {
             let sig: i64 = ivec_get(methods, i)
             snapshot_fn(st, output, ivec_get(sig, 14), name, sig, ivec_get(ivec_get(entry, 8), i))
+            i += 1
+        }
+        let associated: i64 = ivec_get(entry, 14)
+        i = 0
+        while i < ivec_len(associated) {
+            let binding: i64 = ivec_get(associated, i)
+            let member: String = token_text(st, binding)
+            let bound: i64 = ivec_get(ivec_get(entry, 11), i)
+            let mut ty: String = ""
+            if bound >= 0 { ty = aggregate_name(st, bound) }
+            let mut signature: String = "type " ++ member
+            if !str_eq(ty, "") { signature = signature ++ ": " ++ ty }
+            snapshot_symbol(st, output, binding, "type", member, name, signature, ty, public,
+                token_line(st, binding) != token_line(st, pos))
             i += 1
         }
     }

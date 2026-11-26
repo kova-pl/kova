@@ -118,6 +118,8 @@ void test_public_cli(const FixtureDirectory& fixtures, const std::string& compil
 pub fn twice(value: i64) -> i64 { return value * 2 }
 @repr(.c) pub struct Packet { lanes: [2][3]u64; data: *mut void }
 @export fn read_packet(packet: *Packet) -> *Packet { return packet }
+pub enum Sample { Box { words: i64 } }
+pub trait Contract { type Item }
 )");
     const auto snapshot = check({"check", source.string(), "--emit-sema-json"});
     require(snapshot == check({"check", source.string(), "--emit-sema-json"}),
@@ -128,6 +130,8 @@ pub fn twice(value: i64) -> i64 { return value * 2 }
             semantic.at("diagnostics").items().empty(), "invalid Stage-1 semantic snapshot");
     bool function = false;
     bool parameter = false;
+    bool payload = false;
+    bool associated = false;
     for (const auto& symbol : semantic.at("symbols").items()) {
         if (symbol.at("qualified_name").text() == "analysis.twice") {
             function = symbol.at("kind").text() == "fn" &&
@@ -139,8 +143,21 @@ pub fn twice(value: i64) -> i64 { return value * 2 }
         if (symbol.at("qualified_name").text() == "analysis.twice.value") {
             parameter = symbol.at("kind").text() == "param" && symbol.at("type").text() == "i64";
         }
+        if (symbol.at("qualified_name").text() == "analysis.Sample.Box.words") {
+            payload = symbol.at("kind").text() == "field" && symbol.at("type").text() == "i64";
+        }
+        if (symbol.at("qualified_name").text() == "analysis.Contract.Item") {
+            associated = symbol.at("kind").text() == "type";
+        }
     }
-    require(function && parameter, "semantic snapshot must contain typed declarations and docs");
+    require(function && parameter && payload && associated, "semantic snapshot must contain typed declarations and docs");
+    const auto warnings = fixtures.write("warning.keel",
+        "@deprecated(since: \"0.1\") fn legacy() -> i64 { 1 }\n"
+        "fn use_legacy() -> i64 { legacy() }\n");
+    const auto warned = invoke({"check", warnings.string(), "--emit-sema-json"});
+    const auto warning = keel::sema::JsonReader(warned.out).read().at("diagnostics").items().at(0);
+    require(warned.status == 0 && warning.at("severity").text() == "warning" && warned.err.empty(),
+            "the semantic snapshot must retain warnings and keep stdout machine-readable");
     const auto header = fixtures.path / "public.h";
     check({"build", source.string(), "--emit-c-header", header.string()});
     const auto declarations = read(header);
