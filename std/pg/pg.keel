@@ -4,8 +4,9 @@ package std.pg
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec, HashMap}
-import std.crypto.{sha256_hex_bytes, hmac_sha256_hex_bytes, ct_eq}
+import std.crypto.{sha256_hex_bytes, hmac_sha256_hex_bytes, ct_eq, random_bytes}
 import std.encoding.{ByteString, base64_decode, base64_encode_bytes, hex_decode}
+import std.json.{JsonCursor}
 import std.net.{TcpStream, NetErr}
 import std.tls.{TlsStream, TlsClientConfig, TlsErr}
 
@@ -47,6 +48,16 @@ pub struct PgConfig {
     pub entropy: Option[PgEntropy],
 }
 
+fn pg_system_entropy(out: ByteBuffer) -> bool {
+    let bytes = random_bytes(32) catch |_| { return false }
+    defer bytes.destroy()
+    if bytes.len() != 32 {
+        return false
+    }
+    out.append_bytes(bytes) catch |_| { return false }
+    return true
+}
+
 impl PgConfig {
     pub fn create(user: String, database: String, password: String) -> PgConfig {
         return PgConfig {
@@ -54,8 +65,22 @@ impl PgConfig {
         }
     }
 
+    // Installs the runtime CSPRNG as the SCRAM entropy source. This is the
+    // out-of-the-box constructor for PostgreSQL 14+ SCRAM-SHA-256 servers.
+    pub fn create_with_system_entropy(user: String, database: String, password: String) -> PgConfig {
+        return PgConfig {
+            user: user, database: database, application_name: "keel", password: password,
+            entropy: Some(pg_system_entropy),
+        }
+    }
+
     pub fn with_entropy(mut self, source: PgEntropy) -> PgConfig {
         self.entropy = Some(source)
+        return self
+    }
+
+    pub fn with_system_entropy(mut self) -> PgConfig {
+        self.entropy = Some(pg_system_entropy)
         return self
     }
 }
@@ -733,9 +758,30 @@ impl PgRows {
     pub fn col_name(self, index: i64) -> Option[String] { return self.names.get(index) }
     pub fn command_tag(self) -> String { return self.tag }
 
+    fn col_index(self, name: String) -> Option[i64] {
+        let mut i = 0
+        while i < self.names.len() {
+            if self.names.get(i) == Some(name) {
+                return Some(i)
+            }
+            i += 1
+        }
+        return None
+    }
+
     pub fn row(self, index: i64) -> Option[PgRow] {
         if index < 0 || index >= self.count { return None }
         return Some(PgRow { rows: self, index: index })
+    }
+
+    pub fn iter_len(self) -> i64 { return self.count }
+
+    pub fn iter_get(self, index: i64) -> PgRow {
+        if index < 0 || index >= self.count {
+            assert_msg(false, "PgRows index out of bounds")
+            return PgRow { rows: self, index: 0 }
+        }
+        return PgRow { rows: self, index: index }
     }
 
     fn cell(self, row: i64, col: i64) -> Option[Option[String]] {
@@ -750,6 +796,16 @@ impl PgRows {
     pub fn get_i64(self, row: i64, col: i64) -> Option[i64] {
         let text = self.get_str(row, col) orelse { return None }
         return pg_parse_i64(text)
+    }
+
+    pub fn get_f64(self, row: i64, col: i64) -> Option[f64] {
+        let text = self.get_str(row, col) orelse { return None }
+        return pg_parse_f64(text)
+    }
+
+    pub fn get_bool(self, row: i64, col: i64) -> Option[bool] {
+        let text = self.get_str(row, col) orelse { return None }
+        return pg_parse_bool(text)
     }
 
     pub fn is_null(self, row: i64, col: i64) -> bool {
@@ -771,6 +827,24 @@ impl PgRows {
 impl PgRow {
     pub fn get_str(self, col: i64) -> Option[String] { return self.rows.get_str(self.index, col) }
     pub fn get_i64(self, col: i64) -> Option[i64] { return self.rows.get_i64(self.index, col) }
+    pub fn get_f64(self, col: i64) -> Option[f64] { return self.rows.get_f64(self.index, col) }
+    pub fn get_bool(self, col: i64) -> Option[bool] { return self.rows.get_bool(self.index, col) }
+    pub fn get_str_by_name(self, col_name: String) -> Option[String] {
+        let col = self.rows.col_index(col_name) orelse { return None }
+        return self.get_str(col)
+    }
+    pub fn get_i64_by_name(self, col_name: String) -> Option[i64] {
+        let col = self.rows.col_index(col_name) orelse { return None }
+        return self.get_i64(col)
+    }
+    pub fn get_f64_by_name(self, col_name: String) -> Option[f64] {
+        let col = self.rows.col_index(col_name) orelse { return None }
+        return self.get_f64(col)
+    }
+    pub fn get_bool_by_name(self, col_name: String) -> Option[bool] {
+        let col = self.rows.col_index(col_name) orelse { return None }
+        return self.get_bool(col)
+    }
     pub fn is_null(self, col: i64) -> bool { return self.rows.is_null(self.index, col) }
 }
 
@@ -790,6 +864,69 @@ fn pg_parse_i64(text: String) -> Option[i64] {
     }
     if first == 45 && value > 0 { return Some(-((value - 1) as i64) - 1) }
     return Some(value as i64)
+}
+
+fn pg_fold_ascii(ch: i64) -> i64 {
+    return if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+}
+
+fn pg_text_eq_ci(text: String, lower: String) -> bool {
+    if ByteString.from_str(text).len() != ByteString.from_str(lower).len() {
+        return false
+    }
+    let bytes = ByteString.from_str(text)
+    let expected = ByteString.from_str(lower)
+    let mut i = 0
+    while i < bytes.len() {
+        if pg_fold_ascii((bytes.at(i) orelse 0) as i64) != (expected.at(i) orelse 0) as i64 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn pg_parse_bool(text: String) -> Option[bool] {
+    if pg_text_eq_ci(text, "t") || pg_text_eq_ci(text, "true") || pg_text_eq_ci(text, "1") ||
+        pg_text_eq_ci(text, "yes") || pg_text_eq_ci(text, "on") {
+        return Some(true)
+    }
+    if pg_text_eq_ci(text, "f") || pg_text_eq_ci(text, "false") || pg_text_eq_ci(text, "0") ||
+        pg_text_eq_ci(text, "no") || pg_text_eq_ci(text, "off") {
+        return Some(false)
+    }
+    return None
+}
+
+fn pg_f64_glyph(ch: i64) -> bool {
+    return (ch >= 48 && ch <= 57) || ch == 43 || ch == 45 || ch == 46 || ch == 101 || ch == 69
+}
+
+fn pg_parse_f64(text: String) -> Option[f64] {
+    if text == "NaN" || text == "nan" {
+        return None
+    }
+    if text == "Infinity" || text == "inf" {
+        return None
+    }
+    if text == "-Infinity" || text == "-inf" {
+        return None
+    }
+    let bytes = ByteString.from_str(text)
+    if bytes.len() == 0 || bytes.len() > 64 {
+        return None
+    }
+    let mut i = 0
+    while i < bytes.len() {
+        if !pg_f64_glyph((bytes.at(i) orelse 0) as i64) {
+            return None
+        }
+        i += 1
+    }
+    let cursor = JsonCursor.create(text)
+    let value = cursor.read_f64() catch |_| { return None }
+    cursor.expect_eof() catch |_| { return None }
+    return Some(value)
 }
 
 fn pg_describe(input: ByteBuffer, names: Vec[String]) -> Result[void, PgError] {
