@@ -3,6 +3,7 @@
 package std.fs
 
 import std.bytes.{Bytes}
+import std.internal.rt
 
 extern "c" fn keel_fs_os_open(root: String) -> i64
 extern "c" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
@@ -14,8 +15,8 @@ extern "c" fn keel_fs_os_remove(fs: i64, path: String) -> i64
 extern "c" fn keel_fs_os_destroy(fs: i64) -> void
 extern "c" fn keel_fs_os_last_err() -> i64
 extern "c" fn keel_osfs_read_at(fs: i64, path: FsPathView, offset: u64, data: *mut u8, len: usize, count: *mut usize) -> i32
-extern "c" fn keel_bytes_data(handle: i64) -> *mut u8
-extern "c" fn keel_bytes_commit(handle: i64, length: i64) -> void
+extern "c" fn opendir(path: String) -> i64
+extern "c" fn closedir(directory: i64) -> i32
 
 // Mirrors keel_path_view_t from the runtime.
 @repr(.c)
@@ -54,6 +55,7 @@ fn fs_result(status: i64) -> Result[void, FsErr] {
 
 pub struct OsFs {
     handle: i64,
+    root: String,
 }
 
 impl OsFs {
@@ -62,7 +64,7 @@ impl OsFs {
         if handle == 0 {
             return Err(fs_error(unsafe { keel_fs_os_last_err() }))
         }
-        return Ok(OsFs { handle: handle })
+        return Ok(OsFs { handle: handle, root: root })
     }
 
     pub fn mkdir_all(self, path: String) -> Result[void, FsErr] {
@@ -81,6 +83,10 @@ impl OsFs {
 
     pub fn write_atomic(self, path: String, content: String) -> Result[void, FsErr] {
         return fs_result(unsafe { keel_fs_os_write_atomic(self.handle, path, content) })
+    }
+
+    pub fn write_all(self, path: String, content: String) -> Result[void, FsErr] {
+        return self.write_atomic(path, content)
     }
 
     // Preserves every byte, including embedded NUL bytes.
@@ -137,9 +143,119 @@ impl OsFs {
         return fs_result(unsafe { keel_fs_os_remove(self.handle, path) })
     }
 
+    pub fn exists(self, path: String) -> bool {
+        if !self.valid_relative(path) { return false }
+        return unsafe { keel_path_realpath(path_join(self.root, path)) } != ""
+    }
+
+    pub fn is_file(self, path: String) -> bool {
+        if !self.valid_relative(path) { return false }
+        let full = path_join(self.root, path)
+        if unsafe { keel_path_realpath(full) } == "" { return false }
+        let directory = unsafe { opendir(full) }
+        if directory == 0 { return true }
+        let _ = unsafe { closedir(directory) }
+        return false
+    }
+
+    pub fn is_dir(self, path: String) -> bool {
+        if !self.valid_relative(path) { return false }
+        let directory = unsafe { opendir(path_join(self.root, path)) }
+        if directory == 0 { return false }
+        let _ = unsafe { closedir(directory) }
+        return true
+    }
+
+    pub fn copy(self, src_path: String, dst_path: String, max_bytes: i64) -> Result[void, FsErr] {
+        let data = try self.read_bytes(src_path, max_bytes)
+        defer data.destroy()
+        return self.write_bytes_atomic(dst_path, data)
+    }
+
+    fn valid_relative(self, path: String) -> bool {
+        if path == "" {
+            return false
+        }
+        if unsafe { keel_str_byte_at(path, 0) } == 47 {
+            return false
+        }
+        // These helpers resolve through libc instead of the sandboxed handle,
+        // so reject any parent-directory component before escaping the root.
+        let size = path.len
+        let mut index = 0
+        while index < size {
+            if unsafe { keel_str_byte_at(path, index) } == 46 {
+                let end = index + 2
+                if end <= size &&
+                    unsafe { keel_str_byte_at(path, index + 1) } == 46 &&
+                    (index == 0 || unsafe { keel_str_byte_at(path, index - 1) } == 47) &&
+                    (end == size || unsafe { keel_str_byte_at(path, end) } == 47) {
+                    return false
+                }
+            }
+            index += 1
+        }
+        return true
+    }
+
     pub fn destroy(self) -> void {
         unsafe { keel_fs_os_destroy(self.handle) }
     }
+}
+
+pub fn path_join(a: String, b: String) -> String {
+    if a == "" { return b }
+    if b == "" { return a }
+    if unsafe { keel_str_byte_at(b, 0) } == 47 { return b }
+    if unsafe { keel_str_byte_at(a, a.len - 1) } == 47 { return a ++ b }
+    return a ++ "/" ++ b
+}
+
+pub fn path_basename(path: String) -> String {
+    if path == "" { return "" }
+    if path == "/" { return "/" }
+    let mut end = path.len
+    while end > 1 && unsafe { keel_str_byte_at(path, end - 1) } == 47 {
+        end -= 1
+    }
+    let mut start = end
+    while start > 0 && unsafe { keel_str_byte_at(path, start - 1) } != 47 {
+        start -= 1
+    }
+    return byte_slice_raw(path, start, end)
+}
+
+pub fn path_dirname(path: String) -> String {
+    if path == "" { return "." }
+    let mut end = path.len
+    while end > 1 && unsafe { keel_str_byte_at(path, end - 1) } == 47 {
+        end -= 1
+    }
+    let mut slash = end
+    while slash > 0 && unsafe { keel_str_byte_at(path, slash - 1) } != 47 {
+        slash -= 1
+    }
+    if slash == 0 { return "." }
+    while slash > 1 && unsafe { keel_str_byte_at(path, slash - 1) } == 47 {
+        slash -= 1
+    }
+    return byte_slice_raw(path, 0, slash)
+}
+
+pub fn path_ext(path: String) -> String {
+    let name = path_basename(path)
+    let mut dot = -1
+    let mut index = 0
+    while index < name.len {
+        if unsafe { keel_str_byte_at(name, index) } == 46 {
+            dot = index
+        }
+        index += 1
+    }
+    if dot <= 0 || dot + 1 == name.len {
+        return ""
+    }
+    return byte_slice_raw(name, dot + 1, name.len)
 }
 
 // Owns a file in a private temporary directory and an independent OsFs handle.
