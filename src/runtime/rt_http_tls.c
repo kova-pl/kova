@@ -165,9 +165,11 @@ static bool field_is(const char* name, size_t size, const char* lower) {
 static bool ows(char c) { return c == ' ' || c == '\t'; }
 
 static const char* field_colon(const char* line, const char* end) {
-    const char* p = line;
-    while (p < end && token_byte((unsigned char)*p)) ++p;
-    return p > line && p < end && *p == ':' && field_value(p + 1, end) ? p : NULL;
+    const char* colon = memchr(line, ':', (size_t)(end - line));
+    if (!colon || colon == line) return NULL;
+    size_t name_size = strspn(line, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                   "0123456789!#$%&'*+-.^`|~");
+    return name_size == (size_t)(colon - line) && field_value(colon + 1, end) ? colon : NULL;
 }
 
 static bool end_to_end_trailer(const char* line, size_t n) {

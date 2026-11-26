@@ -1,0 +1,99 @@
+import std.http.{HttpClientConn, HttpErr, HttpKeepAliveConn, HttpResponse, HttpServer, HttpTimeouts, HttpsServer,
+    decode_http_chunks, encode_http_chunks, parse_http_request}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.tls.{TlsErr, TlsClientConfig, TlsServerConfig, backend_available}
+
+extern "c" fn keel_env_get(name: String) -> String
+extern "c" fn puts(line: String) -> i32
+
+
+fn require(condition: bool, label: String) -> void {
+    if !condition { unsafe { puts("FAIL " ++ label) } }
+    assert_eq(if condition { 1 } else { 0 }, 1)
+}
+
+fn check_chunks() -> Result[void, HttpErr] {
+    let chunks: []String = ["one", "", "two"]
+    let wire = try encode_http_chunks(chunks)
+    require(wire == "3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n", "chunk encoding")
+    require((try decode_http_chunks("3;tag=\"a b\"\r\none\r\n0\r\nChecksum: demo\r\n\r\n", 0)) ==
+        "one", "trailer and extension decoding")
+    let conflict = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    require(match parse_http_request(conflict) {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    }, "reject conflicting framing")
+    return Ok(void)
+}
+
+fn http_demo_serve_pair(conn: HttpKeepAliveConn) -> Result[void, HttpErr] {
+    defer conn.close()
+    conn.set_timeouts(HttpTimeouts { read_header_ns: 1000000000, idle_ns: 1000000000 })
+    let request = (try conn.next_request()) orelse { return Err(HttpErr.Incomplete) }
+    require(request.path == "/orders/42" && request.body == "first second", "receive chunked request")
+    let chunks: []String = ["reply", " chunks"]
+    try conn.respond_chunked(200, "text/plain", chunks, true)
+    let next = (try conn.next_request()) orelse { return Err(HttpErr.Incomplete) }
+    require(next.method == "HEAD" && next.path == "/orders/43", "reuse connection for HEAD")
+    try conn.respond(HttpResponse.ok("head body is omitted"), false)
+    return Ok(void)
+}
+
+fn http_demo_client_pair(client: HttpClientConn) -> Result[void, HttpErr] {
+    defer client.close()
+    client.set_timeouts(HttpTimeouts { read_header_ns: 1000000000, idle_ns: 1000000000 })
+    let chunks: []String = ["first", " second"]
+    let first = try client.request_chunked("POST", "/orders/42", "text/plain", chunks)
+    require(first.status == 200 && first.body == "reply chunks", "receive chunked response")
+    let head = try client.request("HEAD", "/orders/43", "", "")
+    require(head.status == 200 && head.body == "", "HEAD response has no body")
+    return Ok(void)
+}
+
+fn test_http_exchange() -> Result[void, HttpErr] {
+    let server = try HttpServer.bind_loopback()
+    defer server.close()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    scope.spawn(move || {
+        let conn = server.accept_conn() catch |_| { require(false, "accept HTTP"); return }
+        http_demo_serve_pair(conn) catch |_| { require(false, "HTTP server exchange") }
+    }) catch |_| { return Err(HttpErr.Incomplete) }
+    try http_demo_client_pair(try HttpClientConn.connect_loopback(server.port()))
+    assert_eq(scope.join(), 0)
+    return Ok(void)
+}
+
+fn test_https_exchange() -> Result[void, HttpErr] {
+    let ca = unsafe { keel_env_get("KEEL_HTTP_TLS_CA") }
+    let cert = unsafe { keel_env_get("KEEL_HTTP_TLS_CERT") }
+    let key = unsafe { keel_env_get("KEEL_HTTP_TLS_KEY") }
+    if ca == "" || cert == "" || key == "" { return Ok(void) }
+    if !backend_available() { return Err(HttpErr.Tls(TlsErr.BackendUnavailable)) }
+    let deadline = (monotonic_now_ns() + 5000000000) as u64
+    let config = TlsServerConfig { cert_file: cert, key_file: key, deadline_ns: deadline }
+    let server = try HttpsServer.bind("127.0.0.1", 0, config)
+    defer server.close()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, deadline as i64)
+    defer scope.destroy()
+    scope.spawn(move || {
+        let conn = server.accept_conn() catch |_| { require(false, "accept HTTPS"); return }
+        http_demo_serve_pair(conn) catch |_| { require(false, "HTTPS server exchange") }
+    }) catch |_| { return Err(HttpErr.Incomplete) }
+    let client = TlsClientConfig { hostname: "localhost", ca_file: ca, deadline_ns: deadline }
+    try http_demo_client_pair(try HttpClientConn.connect_tls("127.0.0.1", server.port(), client))
+    assert_eq(scope.join(), 0)
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    check_chunks() catch |_| { require(false, "chunk helpers") }
+    test_http_exchange() catch |_| { require(false, "HTTP exchange") }
+    test_https_exchange() catch |_| { require(false, "HTTPS exchange") }
+    unsafe { puts("HTTP production demo passed") }
+    return 0
+}
