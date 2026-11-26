@@ -785,6 +785,7 @@ verify_we57() {
 verify_wf() {
     verify_stage1_v02_case check wf_neg_mut_self_nested_immut.keel E0203
     verify_stage1_v02_case run wf_pos_mut_self_nested.keel
+    verify_stage1_v02_case run wf_pos_comptime_for_zero_trip.keel
 }
 
 report_summary() {
