@@ -942,10 +942,10 @@ fn closure_function_name(id: i64) -> String {
 }
 
 fn parse_closure(st: CompilerState) -> String {
-    return parse_closure_with_policy(st, false)
+    return parse_closure_with_policy(st, false, false)
 }
 
-fn parse_closure_with_policy(st: CompilerState, require_no_captures: bool) -> String {
+fn parse_closure_with_policy(st: CompilerState, spawning: bool, require_no_captures: bool) -> String {
     let pos: i64 = cur_pos(st)
     let expected: i64 = read_state_cell(st.expected_expr_ty)
     let mut ret: i64 = -1
@@ -969,7 +969,9 @@ fn parse_closure_with_policy(st: CompilerState, require_no_captures: bool) -> St
     let old_flow: i64 = read_state_cell(st.move_flow)
     let old_exit: bool = block_exits(st)
     let old_loop: i64 = read_state_cell(st.loop_depth)
+    let old_ambient: i64 = read_state_cell(st.ambient_manager_depth)
     let generator: i64 = read_state_cell(st.current_generator)
+    if spawning { write_state_cell(st.ambient_manager_depth, 0) }
     write_state_cell(st.current_generator, 0)
     write_state_cell(st.closure_captures, captures)
     write_state_cell(st.closure_base, base)
@@ -988,6 +990,9 @@ fn parse_closure_with_policy(st: CompilerState, require_no_captures: bool) -> St
     let mut body: String = parse_scoped_expr(st, ret)
     if ret < 0 {
         ret = get_last_ty(st)
+    } else if spawning && get_last_ty(st) != 3 {
+        check_discard(st, pos, body, get_last_ty(st))
+        body = "(with_expr void none (block (expr " ++ body ++ ")))"
     } else {
         body = coerce_value(st, pos, ret, body, "closure body")
     }
@@ -1001,10 +1006,11 @@ fn parse_closure_with_policy(st: CompilerState, require_no_captures: bool) -> St
     write_state_cell(st.current_fn_flags, old_flags)
     write_state_cell(st.move_flow, old_flow)
     write_state_cell(st.loop_depth, old_loop)
+    write_state_cell(st.ambient_manager_depth, old_ambient)
     write_state_cell(st.current_generator, generator)
     set_block_exit(st, old_exit)
     if require_no_captures && ivec_len(captures) != 0 {
-        report_error_at(st, pos, "E0712", "spawn closure with captures requires `move`")
+        report_error_at(st, pos, "E0202", "spawn closure with captures requires `move`")
     }
     let signature: i64 = function_type(st, pos, params, ret, effects)
     let target: String = closure_function_name(id)
