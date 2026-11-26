@@ -1,0 +1,329 @@
+name: Release
+
+'on':
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version to package
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+env:
+  RELEASE_VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
+  BUILD_DIR: build/wave-eco-release
+  KEEL_DIST_DIR: ${{ github.workspace }}/build/wave-eco-release/dist
+
+jobs:
+  linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CC: clang-23
+      CXX: clang++-23
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install build tools and LLVM 23
+        run: |
+          set -o pipefail
+          curl --fail --silent --show-error --location --retry 3 \
+            https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo tee /usr/share/keyrings/apt.llvm.org.asc > /dev/null
+          echo 'deb [signed-by=/usr/share/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' \
+            | sudo tee /etc/apt/sources.list.d/llvm-23.list > /dev/null
+          sudo apt-get update
+          # The bootstrap response-file generator uses GCC 12's libstdc++ path.
+          sudo apt-get install -y --no-install-recommends cmake ninja-build python3 g++-12 \
+            clang-23 lld-23 llvm-23-dev liblld-23-dev libpolly-23-dev
+
+      - name: Configure and build
+        env:
+          # driver.hpp uses uint64_t without including <cstdint> on libstdc++.
+          CXXFLAGS: -include cstdint
+        run: |
+          cmake --preset linux-x64-release -B "$BUILD_DIR" \
+            -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
+            -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
+          cmake --build "$BUILD_DIR"
+
+      - name: Run CTest
+        run: ctest --test-dir "$BUILD_DIR" --output-on-failure
+
+      - name: Verify bootstrap fixed point
+        run: bash scripts/verify_bootstrap.sh "$BUILD_DIR"
+
+      - name: Verify Stage-1 parity
+        run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=all
+
+      - name: Verify Stage-1 core conformance
+        run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=stage1-core
+
+      - name: Package and smoke test the release
+        run: |
+          bash scripts/package_release.sh "$BUILD_DIR" "$RELEASE_VERSION"
+          package="keel-v${RELEASE_VERSION#v}-linux-x86_64"
+          mkdir -p "$BUILD_DIR/release-smoke"
+          tar -xzf "$KEEL_DIST_DIR/$package.tar.gz" -C "$BUILD_DIR/release-smoke"
+          node editors/vscode/test_lsp_stdio.mjs "$BUILD_DIR/release-smoke/$package/bin/keelc"
+
+      - name: Upload release archive and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          if-no-files-found: error
+          path: |
+            ${{ env.KEEL_DIST_DIR }}/keel-v*-linux-x86_64.tar.gz
+            ${{ env.KEEL_DIST_DIR }}/SHA256SUMS.txt
+
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install build tools and LLVM
+        run: |
+          test "$(uname -m)" = arm64
+          brew install cmake ninja llvm lld
+          llvm_version=$("$(brew --prefix llvm)/bin/llvm-config" --version)
+          echo "LLVM $llvm_version"
+          if (( ${llvm_version%%.*} < 23 )); then
+            echo '::error::LLVM 23 or newer is required.'
+            exit 1
+          fi
+
+      - name: Configure and build
+        run: |
+          cmake --preset macos-arm64-release -B "$BUILD_DIR"
+          cmake --build "$BUILD_DIR"
+
+      - name: Run CTest
+        run: ctest --test-dir "$BUILD_DIR" --output-on-failure
+
+      - name: Verify bootstrap fixed point
+        run: bash scripts/verify_bootstrap.sh "$BUILD_DIR"
+
+      - name: Verify Stage-1 parity
+        run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=all
+
+      - name: Verify Stage-1 core conformance
+        run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=stage1-core
+
+      - name: Package and smoke test the release
+        run: |
+          bash scripts/package_release.sh "$BUILD_DIR" "$RELEASE_VERSION"
+          package="keel-v${RELEASE_VERSION#v}-macos-arm64"
+          mkdir -p "$BUILD_DIR/release-smoke"
+          tar -xzf "$KEEL_DIST_DIR/$package.tar.gz" -C "$BUILD_DIR/release-smoke"
+          node editors/vscode/test_lsp_stdio.mjs "$BUILD_DIR/release-smoke/$package/bin/keelc"
+
+      - name: Upload release archive and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          if-no-files-found: error
+          path: |
+            ${{ env.KEEL_DIST_DIR }}/keel-v*-macos-arm64.tar.gz
+            ${{ env.KEEL_DIST_DIR }}/SHA256SUMS.txt
+
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      LLVM_VERSION: '23.1.6'
+      LLVM_SOURCE_SHA256: d3b86ab29cfb4445a6652e5c2642ccc75e04e38084dde3701d323320f35a31da
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Restore the LLVM and LLD SDK
+        id: llvm-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/keel-llvm-sdk
+          key: windows-2022-x64-llvm-${{ env.LLVM_VERSION }}-msvc-md-v1
+
+      - name: Set up Ninja and LLVM 23 with embedded LLD libraries
+        id: llvm
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake --version
+          ninja --version
+          python --version
+
+          $sdkDir = Join-Path $env:RUNNER_TEMP 'keel-llvm-sdk'
+          $llvmRoot = $null
+          foreach ($prefix in @($env:LLVM_ROOT, $sdkDir)) {
+            if (-not $prefix) { continue }
+            $config = Join-Path $prefix 'lib/cmake/llvm/LLVMConfig.cmake'
+            if ((Test-Path -LiteralPath $config -PathType Leaf) -and
+                (Test-Path -LiteralPath (Join-Path $prefix 'lib/cmake/lld/LLDConfig.cmake') -PathType Leaf) -and
+                (Test-Path -LiteralPath (Join-Path $prefix 'lib/lldCOFF.lib') -PathType Leaf) -and
+                (Test-Path -LiteralPath (Join-Path $prefix 'lib/lldCommon.lib') -PathType Leaf)) {
+              $settings = Get-Content -LiteralPath $config -Raw
+              if ($settings -match 'set\(LLVM_VERSION_MAJOR 23\)' -and
+                  $settings -match 'set\(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL\)') {
+                $llvmRoot = $prefix
+                break
+              }
+            }
+          }
+
+          if (-not $llvmRoot) {
+            # Build static LLVM/LLD with the same dynamic MSVC CRT used by the bootstrap linker.
+            Write-Host '::notice::No compatible LLVM_ROOT or cached SDK found. Building LLVM and LLD from the official source release.'
+            $release = "llvm-project-$env:LLVM_VERSION.src"
+            $archive = Join-Path $env:RUNNER_TEMP "$release.tar.xz"
+            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/$release.tar.xz"
+            curl.exe --fail --silent --show-error --location --retry 3 --output $archive $url
+            if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $env:LLVM_SOURCE_SHA256) {
+              throw 'LLVM source archive SHA-256 mismatch.'
+            }
+            tar.exe -xf $archive -C $env:RUNNER_TEMP
+            $sourceDir = Join-Path $env:RUNNER_TEMP $release
+            $buildDir = Join-Path $env:RUNNER_TEMP 'keel-llvm-build'
+            cmake -S "$sourceDir/llvm" -B $buildDir -G Ninja `
+              -DCMAKE_BUILD_TYPE=Release "-DCMAKE_INSTALL_PREFIX=$sdkDir" `
+              -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+              -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL `
+              -DLLVM_ENABLE_PROJECTS=lld -DLLVM_TARGETS_TO_BUILD=X86 `
+              -DLLVM_BUILD_LLVM_C_DYLIB=OFF -DLLVM_BUILD_TOOLS=OFF -DLLVM_BUILD_UTILS=OFF `
+              -DLLD_BUILD_TOOLS=ON -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF `
+              -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF
+            cmake --build $buildDir --target install
+            $llvmRoot = $sdkDir
+            'built=true' >> $env:GITHUB_OUTPUT
+          }
+
+          $llvmRoot = (Resolve-Path -LiteralPath $llvmRoot).ProviderPath -replace '\\', '/'
+          Write-Host "Using LLVM and LLD SDK at $llvmRoot"
+          "LLVM_ROOT=$llvmRoot" >> $env:GITHUB_ENV
+
+      - name: Save the LLVM and LLD SDK
+        if: steps.llvm.outputs.built == 'true' && steps.llvm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/keel-llvm-sdk
+          key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
+
+      - name: Configure and build
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          # Use the imported lldCOFF target to keep its transitive LLVM dependencies.
+          cmake --preset windows-x64-release -B $env:BUILD_DIR `
+            "-DLLVM_DIR=$env:LLVM_ROOT/lib/cmake/llvm" `
+            "-DLLD_DIR=$env:LLVM_ROOT/lib/cmake/lld" `
+            -DKEEL_LLD_DRIVER_STATIC=OFF
+          cmake --build $env:BUILD_DIR
+
+      - name: Run CTest
+        run: ctest --test-dir $env:BUILD_DIR --output-on-failure
+
+      - name: Verify bootstrap fixed point
+        run: pwsh -File scripts/verify_bootstrap.ps1 -BuildDir $env:BUILD_DIR
+
+      - name: Package and smoke test the release
+        run: |
+          & scripts/package_release.ps1 $env:BUILD_DIR $env:RELEASE_VERSION
+          $version = $env:RELEASE_VERSION -creplace '^v', ''
+          $package = "keel-v$version-windows-x86_64"
+          $unpacked = Join-Path $env:BUILD_DIR 'release-smoke'
+          Expand-Archive -LiteralPath (Join-Path $env:KEEL_DIST_DIR "$package.zip") -DestinationPath $unpacked
+          node editors/vscode/test_lsp_stdio.mjs (Join-Path $unpacked "$package/bin/keelc.exe")
+
+      - name: Upload release archive and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          if-no-files-found: error
+          path: |
+            ${{ env.KEEL_DIST_DIR }}/keel-v*-windows-x86_64.zip
+            ${{ env.KEEL_DIST_DIR }}/SHA256SUMS.txt
+
+  publish:
+    runs-on: ubuntu-24.04
+    needs: [linux-x64, macos-arm64, windows-x64]
+    permissions:
+      contents: write
+    steps:
+      - name: Download platform packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-artifacts
+
+      - name: Merge and verify checksums
+        shell: bash
+        run: |
+          version=${RELEASE_VERSION#v}
+          mkdir release
+          for platform in linux-x64 macos-arm64 windows-x64; do
+            case "$platform" in
+              linux-x64) suffix=linux-x86_64.tar.gz ;;
+              macos-arm64) suffix=macos-arm64.tar.gz ;;
+              windows-x64) suffix=windows-x86_64.zip ;;
+            esac
+            archive="keel-v$version-$suffix"
+            directory="release-artifacts/release-$platform"
+            read -r hash filename extra < "$directory/SHA256SUMS.txt"
+            if [[ ! "$hash" =~ ^[a-fA-F0-9]{64}$ || "$filename" != "$archive" || -n "$extra" ]]; then
+              echo "::error::Invalid checksum record for $platform"
+              exit 1
+            fi
+            cp -- "$directory/$archive" "release/$archive"
+            printf '%s  %s\n' "$hash" "$archive" >> release/SHA256SUMS.txt
+          done
+          cd release
+          sha256sum --check --strict SHA256SUMS.txt
+
+      - name: Upload unified checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          if-no-files-found: error
+          path: release/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          assets=(release/keel-v*.tar.gz release/keel-v*.zip release/SHA256SUMS.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" --verify-tag --generate-notes
+          fi
