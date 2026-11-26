@@ -75,6 +75,7 @@ pub trait MemManager {
 
 struct QuotaState {
     arena_handle: i64,
+    blocks: i64,
     used: i64,
     limit: i64,
     exceeded: i64,
@@ -92,7 +93,18 @@ fn quota_store(address: i64, state: QuotaState) -> void {
 
 fn quota_round_up(value: i64, align: i64) -> i64 {
     if align <= 1 { return value }
-    return (value + align - 1) / align * align
+    let padded = value.checked_add(align - 1) orelse { return -1 }
+    if padded < 0 { return -1 }
+    return padded / align * align
+}
+
+fn quota_blocks_free(head: i64) -> void {
+    let mut block = head
+    while block != 0 {
+        let next = mem_state_load(block)
+        unsafe { free(block) }
+        block = next
+    }
 }
 
 // A real quota-enforcing arena: every allocation is admitted by the byte
@@ -106,11 +118,11 @@ impl QuotaArenaMgr {
     pub fn create(limit_bytes: i64) -> QuotaArenaMgr {
         let mut limit = limit_bytes
         if limit < 0 { limit = 0 }
-        let arena_handle = unsafe { keel_arena_create(limit + 4096) }
         let address = unsafe { malloc(sizeof[QuotaState]()) }
         assert_eq(if address != 0 { 1 } else { 0 }, 1)
         quota_store(address, QuotaState {
-            arena_handle: arena_handle,
+            arena_handle: 0,
+            blocks: 0,
             used: 0,
             limit: limit,
             exceeded: 0,
@@ -120,7 +132,7 @@ impl QuotaArenaMgr {
 
     pub fn destroy(self) -> void {
         let state = quota_state(self.state)
-        unsafe { keel_arena_destroy(state.arena_handle) }
+        quota_blocks_free(state.blocks)
         unsafe { free(self.state) }
     }
 
@@ -139,19 +151,49 @@ impl MemManager for QuotaArenaMgr {
         let alignment = if align > 0 { align } else { 1 }
         let state = quota_state(self.state)
         let start = quota_round_up(state.used, alignment)
-        let end = start + request
-        if end < start || end > state.limit {
+        let end = start.checked_add(request) orelse {
             quota_store(self.state, QuotaState {
                 arena_handle: state.arena_handle,
+                blocks: state.blocks,
                 used: state.used,
                 limit: state.limit,
                 exceeded: state.exceeded + 1,
             })
             return 0
         }
-        let pointer = unsafe { keel_arena_alloc(state.arena_handle, request) }
+        if start < 0 || end < start || end > state.limit {
+            quota_store(self.state, QuotaState {
+                arena_handle: state.arena_handle,
+                blocks: state.blocks,
+                used: state.used,
+                limit: state.limit,
+                exceeded: state.exceeded + 1,
+            })
+            return 0
+        }
+        let total = request.checked_add(alignment) orelse { return 0 }
+        let total = total.checked_add(16) orelse { return 0 }
+        let raw = unsafe { malloc(total) }
+        if raw == 0 {
+            quota_store(self.state, QuotaState {
+                arena_handle: state.arena_handle,
+                blocks: state.blocks,
+                used: state.used,
+                limit: state.limit,
+                exceeded: state.exceeded + 1,
+            })
+            return 0
+        }
+        let data_start = raw + 16
+        let pointer = quota_round_up(data_start, alignment)
+        if pointer < data_start {
+            unsafe { free(raw) }
+            return 0
+        }
+        mem_state_store(raw, state.blocks)
         quota_store(self.state, QuotaState {
             arena_handle: state.arena_handle,
+            blocks: raw,
             used: end,
             limit: state.limit,
             exceeded: state.exceeded,
@@ -161,10 +203,10 @@ impl MemManager for QuotaArenaMgr {
 
     pub fn reset(self) -> void {
         let state = quota_state(self.state)
-        unsafe { keel_arena_destroy(state.arena_handle) }
-        let arena_handle = unsafe { keel_arena_create(state.limit + 4096) }
+        quota_blocks_free(state.blocks)
         quota_store(self.state, QuotaState {
-            arena_handle: arena_handle,
+            arena_handle: 0,
+            blocks: 0,
             used: 0,
             limit: state.limit,
             exceeded: 0,
@@ -180,6 +222,7 @@ struct PoolState {
     base: i64,
     slot_size: i64,
     slot_count: i64,
+    occupancy: i64,
     free_head: i64,
     used_slots: i64,
     used_bytes: i64,
@@ -205,12 +248,14 @@ fn pool_rebuild_free_list(address: i64) -> void {
     while index < state.slot_count {
         let next = if index + 1 < state.slot_count { index + 1 } else { -1 }
         mem_state_store(pool_slot_address(state, index), next)
+        mem_state_store(state.occupancy + index * 8, 0)
         index += 1
     }
     pool_store(address, PoolState {
         base: state.base,
         slot_size: state.slot_size,
         slot_count: state.slot_count,
+        occupancy: state.occupancy,
         free_head: if state.slot_count > 0 { 0 } else { -1 },
         used_slots: 0,
         used_bytes: 0,
@@ -227,17 +272,22 @@ impl PoolMgr {
     pub fn create(slot_size: i64, slot_count: i64) -> PoolMgr {
         let mut stride = slot_size
         if stride < 16 { stride = 16 }
-        stride = (stride + 15) / 16 * 16
         let mut count = slot_count
         if count < 0 { count = 0 }
-        let base = unsafe { malloc(stride * count) }
+        let padded = stride.checked_add(15) orelse { assert_eq(0, 1); 0 }
+        stride = padded / 16 * 16
+        let total = stride.checked_mul(count) orelse { assert_eq(0, 1); 0 }
+        let base = if count == 0 { 0 } else { unsafe { malloc(total) } }
         assert_eq(if count == 0 || base != 0 { 1 } else { 0 }, 1)
+        let occupancy = if count == 0 { 0 } else { unsafe { malloc(count * 8) } }
+        assert_eq(if count == 0 || occupancy != 0 { 1 } else { 0 }, 1)
         let address = unsafe { malloc(sizeof[PoolState]()) }
         assert_eq(if address != 0 { 1 } else { 0 }, 1)
         pool_store(address, PoolState {
             base: base,
             slot_size: stride,
             slot_count: count,
+            occupancy: occupancy,
             free_head: if count > 0 { 0 } else { -1 },
             used_slots: 0,
             used_bytes: 0,
@@ -249,12 +299,16 @@ impl PoolMgr {
     pub fn alloc_slot(self) -> i64 {
         let state = pool_state(self.state)
         if state.free_head < 0 { return 0 }
+        let index = state.free_head
+        if mem_state_load(state.occupancy + index * 8) != 0 { return 0 }
         let pointer = pool_slot_address(state, state.free_head)
         let next = mem_state_load(pointer)
+        mem_state_store(state.occupancy + index * 8, 1)
         pool_store(self.state, PoolState {
             base: state.base,
             slot_size: state.slot_size,
             slot_count: state.slot_count,
+            occupancy: state.occupancy,
             free_head: next,
             used_slots: state.used_slots + 1,
             used_bytes: state.used_bytes + state.slot_size,
@@ -270,11 +324,16 @@ impl PoolMgr {
             return false
         }
         let index = (pointer - state.base) / state.slot_size
+        if mem_state_load(state.occupancy + index * 8) == 0 {
+            return false
+        }
+        mem_state_store(state.occupancy + index * 8, 0)
         mem_state_store(pointer, state.free_head)
         pool_store(self.state, PoolState {
             base: state.base,
             slot_size: state.slot_size,
             slot_count: state.slot_count,
+            occupancy: state.occupancy,
             free_head: index,
             used_slots: state.used_slots - 1,
             used_bytes: state.used_bytes - state.slot_size,
@@ -297,6 +356,7 @@ impl PoolMgr {
     pub fn destroy(self) -> void {
         let state = pool_state(self.state)
         unsafe { free(state.base) }
+        unsafe { free(state.occupancy) }
         unsafe { free(self.state) }
     }
 }

@@ -128,7 +128,7 @@ impl Allocator for FixedBufferAllocator {
 
     // Bump allocation is reclaimed in bulk with `reset`; single frees are no-ops.
     @no_alloc pub fn free(mut self, ptr: i64, layout: Layout) -> void {
-        if ptr == 0 { self.used = 0 }
+        return
     }
 }
 
@@ -195,6 +195,7 @@ pub struct FaultInjectAllocator {
     inner: SystemAllocator,
     fail_after: i64,
     attempts: i64,
+    successes: i64,
     injected: i64,
 }
 
@@ -204,6 +205,7 @@ impl FaultInjectAllocator {
             inner: inner,
             fail_after: fail_after,
             attempts: 0,
+            successes: 0,
             injected: 0,
         }
     }
@@ -214,19 +216,24 @@ impl FaultInjectAllocator {
     }
 
     @pure pub fn attempts(self) -> i64 { return self.attempts }
+    @pure pub fn successes(self) -> i64 { return self.successes }
     @pure pub fn injected(self) -> i64 { return self.injected }
     @pure pub fn live_bytes(self) -> i64 { return self.inner.live_bytes() }
 }
 
 impl Allocator for FaultInjectAllocator {
     pub fn alloc(mut self, layout: Layout) -> Result[i64, AllocErr] {
-        if self.fail_after >= 0 && self.attempts >= self.fail_after {
+        if self.fail_after >= 0 && self.successes >= self.fail_after {
             self.attempts += 1
             self.injected += 1
             return Err(AllocErr.OutOfMemory)
         }
         self.attempts += 1
-        return self.inner.alloc(layout)
+        let result = self.inner.alloc(layout)
+        if match result { Ok(_) => true, Err(_) => false } {
+            self.successes += 1
+        }
+        return result
     }
 
     pub fn free(mut self, ptr: i64, layout: Layout) -> void {

@@ -9,8 +9,9 @@
 package custom_managers_demo
 
 import std.mem.{MemManager, PoolMgr, QuotaArenaMgr}
-import std.task.{LimitMgr, SpawnErr, TaskManager, TaskMgr}
-import std.err.{ErrorManager, ServiceErrMgr, TrapAction}
+import std.task.{LimitMgr, SpawnErr, TaskManager, TaskMgr, monotonic_now_ns}
+import std.err.{AnyError, ErrorManager, ServiceErrMgr, TrapAction, err_new}
+import std.sync.{Completion}
 
 struct QuotaItem {
     value: i64,
@@ -94,7 +95,18 @@ impl ErrorManager for HttpMgr {
 }
 
 fn keel_vthread_entry(entry: i64, arg: i64) -> void {
-    return
+    if arg == 0 {
+        return
+    }
+    match Completion.from_task_arg(arg) {
+        Some(done) => {
+            match done.wait() {
+                Ok(_) => {},
+                Err(_) => {},
+            }
+        },
+        None => {},
+    }
 }
 
 fn main() -> i64 {
@@ -111,6 +123,19 @@ fn main() -> i64 {
     assert_eq(quota.quota_exceeded_count(), 1)
     println("quota ok")
 
+    let aligned_quota = QuotaArenaMgr.create(4096)
+    let aligned_first = aligned_quota.alloc_bytes(1, 128)
+    let aligned_second = aligned_quota.alloc_bytes(1, 128)
+    assert_eq(aligned_first % 128, 0)
+    assert_eq(aligned_second % 128, 0)
+    assert_eq(aligned_second - aligned_first >= 128, true)
+    assert_eq(aligned_quota.used_bytes() <= 256, true)
+    aligned_quota.reset()
+    assert_eq(aligned_quota.used_bytes(), 0)
+    let aligned_third = aligned_quota.alloc_bytes(16, 128)
+    assert_eq(aligned_third % 128, 0)
+    aligned_quota.destroy()
+
     let pool = PoolMgr.create(64, 4)
     defer pool.destroy()
     with (mem: pool) {
@@ -124,6 +149,17 @@ fn main() -> i64 {
     pool.reset()
     assert_eq(pool.used_bytes(), 0)
     println("pool ok")
+
+    let guarded_pool = PoolMgr.create(32, 2)
+    let guarded_first = guarded_pool.alloc_slot()
+    let guarded_second = guarded_pool.alloc_slot()
+    assert_eq(guarded_first != 0 && guarded_second != 0 && guarded_first != guarded_second, true)
+    assert_eq(guarded_pool.free_slot(guarded_first), true)
+    assert_eq(guarded_pool.free_slot(guarded_first), false)
+    assert_eq(guarded_pool.live_slots(), 1)
+    assert_eq(guarded_pool.alloc_slot(), guarded_first)
+    assert_eq(guarded_pool.alloc_slot(), 0)
+    guarded_pool.destroy()
 
     let inner = TaskMgr.local(2)
     let limiter = LimitMgr.create(inner, 1)
@@ -143,6 +179,23 @@ fn main() -> i64 {
     assert_eq(limiter.rejected_count(), 1)
     println("task ok")
 
+    let gate = Completion.create()
+    let timeout_inner = TaskMgr.isolated(1, 4)
+    let timeout_limiter = LimitMgr.create(timeout_inner, 1)
+    assert_eq(match timeout_limiter.spawn_entry(1, gate.task_arg()) {
+        Ok(_) => 1,
+        Err(_) => 0,
+    }, 1)
+    assert_eq(timeout_limiter.active_count(), 1)
+    let drained = timeout_limiter.join_all(monotonic_now_ns() + 20000000)
+    assert_eq(if drained { 0 } else { 1 }, 1)
+    assert_eq(timeout_limiter.active_count(), 1)
+    gate.complete()
+    assert_eq(if timeout_limiter.join_all(0) { 1 } else { 0 }, 1)
+    assert_eq(timeout_limiter.active_count(), 0)
+    timeout_limiter.destroy()
+    gate.destroy()
+
     let err_mgr = ServiceErrMgr.create()
     defer err_mgr.destroy()
     with (err: err_mgr) {
@@ -152,6 +205,12 @@ fn main() -> i64 {
     assert_eq(err_mgr.trap_count(), 1)
     assert_eq(err_mgr.last_trap() == "simulated handler panic", true)
     println("err ok: " ++ err_mgr.last_trap())
+
+    let adapted = AnyError.from_report(err_new("CONFIG", "cannot load")
+        .with_ctx("note", "a, b")
+        .with_ctx("phase", "startup"))
+    assert_eq(adapted.code() == "CONFIG", true)
+    assert_eq(adapted.format_chain() == "[ROOT] cannot load (note=a, b, phase=startup)", true)
 
     let http_mgr = HttpMgr.create()
     defer http_mgr.destroy()

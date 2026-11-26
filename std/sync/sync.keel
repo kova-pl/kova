@@ -424,20 +424,27 @@ impl WaitGroup {
         }
     }
 
-    pub fn add(self, delta: i64) -> void {
+    fn add_checked(self, delta: i64) -> bool {
         self.gate.lock()
+        defer self.gate.unlock()
         let current = sync_cell_get[i64](self.count_cell)
-        let next = current + delta
-        if next <= 0 {
+        let next = current.checked_add(delta) orelse { return false }
+        if next < 0 {
+            return false
+        }
+        if next == 0 {
             sync_cell_set[i64](self.count_cell, 0)
             if current > 0 {
                 self.finished.complete()
             }
-            self.gate.unlock()
-            return
+            return true
         }
         sync_cell_set[i64](self.count_cell, next)
-        self.gate.unlock()
+        return true
+    }
+
+    pub fn add(self, delta: i64) -> void {
+        assert_eq(if self.add_checked(delta) { 1 } else { 0 }, 1)
     }
 
     pub fn done(self) -> void {
@@ -470,38 +477,97 @@ impl WaitGroup {
     }
 }
 
-// A one-slot channel closed after the first successful send.
+// A one-slot channel that admits exactly one successful send. The gate also
+// protects teardown, so a sender never publishes into a channel that a
+// receiver has already closed or destroyed.
 pub struct Oneshot[T] {
+    gate: CoMutex,
+    state: Vec[i64],
     channel: ChannelOf[T],
 }
 
+fn oneshot_sent_word() -> i64 { return 0 }
+fn oneshot_closed_word() -> i64 { return 1 }
+
 impl[T] Oneshot[T] {
     pub fn create() -> Oneshot[T] {
-        return Oneshot[T] { channel: ChannelOf[T].create(1) }
+        let state = Vec[i64].with_capacity(2)
+        state.push(0)
+        state.push(0)
+        return Oneshot[T] {
+            gate: CoMutex.create(),
+            state: state,
+            channel: ChannelOf[T].create(1),
+        }
     }
 
     pub fn send(self, value: T) -> Result[void, SyncErr] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.state.index_get(oneshot_sent_word()) != 0 ||
+            self.state.index_get(oneshot_closed_word()) != 0 {
+            return Err(SyncErr.Closed)
+        }
+        let _ = self.state.set(oneshot_sent_word(), 1)
         let status = self.channel.send(value)
-        if match status { Ok(_) => true, Err(_) => false } {
-            self.channel.close()
+        if match status { Ok(_) => false, Err(_) => true } {
+            let _ = self.state.set(oneshot_sent_word(), 0)
         }
         return status
     }
 
     pub fn recv(self) -> Result[T, SyncErr] {
-        return self.channel.recv()
+        self.gate.lock()
+        if self.state.index_get(oneshot_closed_word()) != 0 {
+            self.gate.unlock()
+            return Err(SyncErr.Closed)
+        }
+        self.gate.unlock()
+        let result = self.channel.recv()
+        if match result { Ok(_) => true, Err(_) => false } {
+            self.gate.lock()
+            let _ = self.state.set(oneshot_closed_word(), 1)
+            self.channel.close()
+            self.gate.unlock()
+        }
+        return result
     }
 
     pub fn try_recv(self) -> Option[T] {
-        return self.channel.try_recv()
+        self.gate.lock()
+        if self.state.index_get(oneshot_closed_word()) != 0 {
+            self.gate.unlock()
+            return None
+        }
+        self.gate.unlock()
+        let value = self.channel.try_recv()
+        if match value { Some(_) => true, None => false } {
+            self.gate.lock()
+            let _ = self.state.set(oneshot_closed_word(), 1)
+            self.channel.close()
+            self.gate.unlock()
+        }
+        return value
     }
 
     pub fn close(self) -> void {
+        self.gate.lock()
+        let _ = self.state.set(oneshot_closed_word(), 1)
         self.channel.close()
+        self.gate.unlock()
     }
 
     pub fn destroy(self) -> void {
-        self.channel.destroy()
+        let gate = self.gate
+        let state = self.state
+        let channel = self.channel
+        gate.lock()
+        let _ = state.set(oneshot_closed_word(), 1)
+        channel.close()
+        channel.destroy()
+        gate.unlock()
+        gate.destroy()
+        state.destroy()
     }
 }
 
@@ -580,13 +646,16 @@ pub struct FlightResult[V] {
     pub shared: bool,
 }
 
-// Entry layout: completion, value index, waiter count, in-flight flag, done.
-fn flight_completion_word() -> i64 { return 0 }
+// Entry layout: signal, value index, waiter count, in-flight flag, done, failed.
+// The signal is a zero-permit Semaphore because semaphore acquisition is
+// uncancellable; followers must always observe completion (or failure).
+fn flight_signal_word() -> i64 { return 0 }
 fn flight_value_word() -> i64 { return 1 }
 fn flight_waiters_word() -> i64 { return 2 }
 fn flight_active_word() -> i64 { return 3 }
 fn flight_done_word() -> i64 { return 4 }
-fn flight_words_per_entry() -> i64 { return 5 }
+fn flight_failed_word() -> i64 { return 5 }
+fn flight_words_per_entry() -> i64 { return 6 }
 
 // Concurrent callers with the same key share one execution. Completed
 // entries are retained until their waiters have read the result, then reused.
@@ -631,36 +700,53 @@ impl[V] SingleFlight[V] {
             self.entries.push(0)
             self.entries.push(0)
             self.entries.push(0)
+            self.entries.push(0)
+            self.entries.push(0)
             return base
         }
         return slot
     }
 
     fn start_entry(self, slot: i64) -> i64 {
-        let completion = Completion.create()
-        self.set_entry_word(slot, flight_completion_word(), completion.handle)
+        let signal = Semaphore.create(0)
+        self.set_entry_word(slot, flight_signal_word(), signal.handle)
         self.set_entry_word(slot, flight_value_word(), -1)
         self.set_entry_word(slot, flight_waiters_word(), 0)
         self.set_entry_word(slot, flight_active_word(), 1)
         self.set_entry_word(slot, flight_done_word(), 0)
-        return completion.handle
+        self.set_entry_word(slot, flight_failed_word(), 0)
+        return signal.handle
     }
 
     fn release_entry(self, slot: i64) -> void {
-        let completion = self.entry_word(slot, flight_completion_word())
-        if completion != 0 {
-            Completion { handle: completion, owned: true }.destroy()
+        let signal = self.entry_word(slot, flight_signal_word())
+        if signal != 0 {
+            Semaphore { handle: signal, owned: true }.destroy()
         }
         let value_index = self.entry_word(slot, flight_value_word())
         if value_index >= 0 {
             self.value_free.push(value_index)
         }
-        self.set_entry_word(slot, flight_completion_word(), 0)
+        self.set_entry_word(slot, flight_signal_word(), 0)
         self.set_entry_word(slot, flight_value_word(), -1)
         self.set_entry_word(slot, flight_waiters_word(), 0)
         self.set_entry_word(slot, flight_active_word(), 0)
         self.set_entry_word(slot, flight_done_word(), 0)
+        self.set_entry_word(slot, flight_failed_word(), 0)
         self.free.push(slot)
+    }
+
+    fn signal_waiters(self, slot: i64, count: i64) -> void {
+        let handle = self.entry_word(slot, flight_signal_word())
+        if handle == 0 {
+            return
+        }
+        let signal = Semaphore { handle: handle, owned: false }
+        let mut released = 0
+        while released < count {
+            signal.release()
+            released += 1
+        }
     }
 
     fn store_value(self, slot: i64, value: V) -> void {
@@ -684,24 +770,39 @@ impl[V] SingleFlight[V] {
 
     pub fn do_call(self, key: String, work: fn() -> V) -> FlightResult[V] {
         let mut slot = 0
-        let mut completion_handle = 0
         let mut leader = false
 
         self.gate.lock()
         if let Some(existing) = self.calls.get(key) {
             slot = existing
-            completion_handle = self.entry_word(slot, flight_completion_word())
             let waiters = self.entry_word(slot, flight_waiters_word()) + 1
             self.set_entry_word(slot, flight_waiters_word(), waiters)
         } else {
             slot = self.alloc_entry()
-            completion_handle = self.start_entry(slot)
+            let _ = self.start_entry(slot)
             let _ = self.calls.insert(key, slot)
             leader = true
         }
         self.gate.unlock()
 
         if leader {
+            let mut finished = false
+            defer {
+                if !finished {
+                    self.gate.lock()
+                    self.set_entry_word(slot, flight_failed_word(), 1)
+                    self.set_entry_word(slot, flight_done_word(), 1)
+                    self.set_entry_word(slot, flight_active_word(), 0)
+                    let _ = self.calls.remove(key)
+                    let waiters = self.entry_word(slot, flight_waiters_word())
+                    if waiters == 0 {
+                        self.release_entry(slot)
+                    } else {
+                        self.signal_waiters(slot, waiters)
+                    }
+                    self.gate.unlock()
+                }
+            }
             let value = work()
             self.gate.lock()
             self.store_value(slot, value)
@@ -709,20 +810,21 @@ impl[V] SingleFlight[V] {
             self.set_entry_word(slot, flight_active_word(), 0)
             let _ = self.calls.remove(key)
             let waiters = self.entry_word(slot, flight_waiters_word())
-            Completion { handle: completion_handle, owned: false }.complete()
             if waiters == 0 {
                 self.release_entry(slot)
+            } else {
+                self.signal_waiters(slot, waiters)
             }
             self.gate.unlock()
+            finished = true
             return FlightResult[V] { value: value, shared: false }
         }
 
-        match (Completion { handle: completion_handle, owned: false }).wait() {
-            Ok(_) => {},
-            Err(_) => {},
-        }
+        let signal_handle = self.entry_word(slot, flight_signal_word())
+        Semaphore { handle: signal_handle, owned: false }.acquire()
         self.gate.lock()
-        let value = self.load_value(slot)
+        let failed = self.entry_word(slot, flight_failed_word()) != 0
+        let value_index = self.entry_word(slot, flight_value_word())
         let waiters = self.entry_word(slot, flight_waiters_word()) - 1
         self.set_entry_word(slot, flight_waiters_word(), waiters)
         let done = self.entry_word(slot, flight_done_word()) != 0
@@ -731,7 +833,10 @@ impl[V] SingleFlight[V] {
             self.release_entry(slot)
         }
         self.gate.unlock()
-        return FlightResult[V] { value: value, shared: true }
+        if failed || value_index < 0 {
+            return self.do_call(key, work)
+        }
+        return FlightResult[V] { value: self.values.index_get(value_index), shared: true }
     }
 
     pub fn in_flight_count(self) -> i64 {
@@ -772,10 +877,10 @@ impl[V] SingleFlight[V] {
         let mut index = 0
         while index < total {
             let base = index * flight_words_per_entry()
-            let completion = entries.index_get(base + flight_completion_word())
+            let completion = entries.index_get(base + flight_signal_word())
             let value_index = entries.index_get(base + flight_value_word())
             if completion != 0 {
-                Completion { handle: completion, owned: true }.destroy()
+                Semaphore { handle: completion, owned: true }.destroy()
             }
             if value_index >= 0 {
                 value_free.push(value_index)
