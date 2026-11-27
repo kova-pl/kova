@@ -985,7 +985,7 @@ void assign_wasm_mono_homes(WasmProgramPlan& program_plan, const LoadedProgram& 
 
 WasmProgramPlan plan_wasm_chunks(const LoadedProgram& program, const sema::SemaResult& sema,
                                       std::string_view triple, int opt_level) {
-    auto material = "keel-wasm-abi.v4\n" + std::string(triple);
+    auto material = "keel-wasm-abi.v5\n" + std::string(triple);
     if (auto runtime = codegen::wasm_runtime_library(triple); !runtime.empty())
         material += build::blake3_hex(read_wasm_input(runtime));
     const auto abi = build::blake3_hex(material);
@@ -1109,6 +1109,7 @@ void build_wasm_chunks(const WasmProgramPlan& program_plan, const ir::IrModule& 
         owners.emplace(fn.name, owner.empty() ? plan.entry : owner);
     }
     std::unordered_set<std::string> mono_exports;
+    std::map<std::string, std::set<std::string>> relocated_definitions;
     for (const auto& [name, home] : program_plan.specializations) {
         for (const auto& symbol : {name, name + ".$place"}) {
             const auto owner = owners.find(symbol);
@@ -1116,6 +1117,8 @@ void build_wasm_chunks(const WasmProgramPlan& program_plan, const ir::IrModule& 
             if (home.internal) {
                 owners.erase(owner);
             } else {
+                if (home.package != owner->second)
+                    relocated_definitions[home.package].insert(owner->second);
                 owner->second = home.package;
                 mono_exports.insert(symbol);
             }
@@ -1185,22 +1188,20 @@ void build_wasm_chunks(const WasmProgramPlan& program_plan, const ir::IrModule& 
                 objects.push_back(specializations);
             }
         } else {
+            const auto relocated = relocated_definitions.find(chunk.package.name);
             for (const auto& [name, owner] : owners) {
+                const auto base = std::string_view(name).ends_with(".$place")
+                    ? std::string_view(name).substr(0, name.size() - 7) : std::string_view(name);
+                const auto* symbol = sema.symbols.lookup_fn(base);
+                const bool published = mono_exports.contains(name) || (symbol && symbol->is_pub);
                 if (owner == chunk.package.name) {
-                    const auto base = std::string_view(name).ends_with(".$place")
-                        ? std::string_view(name).substr(0, name.size() - 7) : std::string_view(name);
-                    const auto* symbol = sema.symbols.lookup_fn(base);
-                    if (name == "main" || mono_exports.contains(name) || (symbol && symbol->is_pub))
-                        linkage.exports.insert(name);
+                    if (name == "main" || published) linkage.exports.insert(name);
                 } else if (const auto it = plan.chunks.find(owner); it != plan.chunks.end()) {
-                    const auto base = std::string_view(name).ends_with(".$place")
-                        ? std::string_view(name).substr(0, name.size() - 7) : std::string_view(name);
-                    const auto* symbol = sema.symbols.lookup_fn(base);
-                    if (!mono_exports.contains(name) && !(symbol && symbol->is_pub)) continue;
+                    // Relocated bodies may call private helpers in their definition package.
+                    if (!published && relocated != relocated_definitions.end() && relocated->second.contains(owner))
+                        continue;
                     const auto& id = it->second.logical_id;
-                    const auto& lazy = chunk.package.lazy_imports;
-                    linkage.imports.emplace(name, std::ranges::find(lazy, owner) != lazy.end()
-                        ? "keel:lazy/" + id : id);
+                    linkage.imports.emplace(name, routes.contains(owner) ? "keel:lazy/" + id : id);
                 }
             }
             codegen::LlvmBackend backend;
@@ -1376,7 +1377,7 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
 
     if (layered && eff.command == Options::Command::Check && !opts.emit_bmeta) {
         try {
-            const auto plan = plan_wasm_chunks(prog, sema_res, target.str(),
+            const auto plan = plan_wasm_chunks(prog, sema_res, eff.target_triple,
                 opts.opt_level >= 0 ? opts.opt_level : opts.release_opt ? 3 : 0);
             std::cout << plan.chunks.importmap_json();
             return 0;

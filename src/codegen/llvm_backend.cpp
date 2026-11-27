@@ -4286,21 +4286,20 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     if (const auto* chunk = contracts ? contracts->wasm_chunk : nullptr) {
         for (auto& fn : *module) {
             auto name = fn.getName();
-            if (!name.consume_front("keel_sl_fn_") && !name.consume_front("keel_fn_")) continue;
+            const bool poll = name.consume_front("keel_sl_fn_");
+            if (!poll && !name.consume_front("keel_fn_")) continue;
             if (fn.isDeclaration()) {
                 if (const auto it = chunk->imports.find(name.str()); it != chunk->imports.end()) {
                     fn.addFnAttr("wasm-import-module", it->second);
                     fn.addFnAttr("wasm-import-name", fn.getName());
                 }
+            } else if (poll && (name == "main" || !chunk->exports.contains(name.str()))) {
+                // Keep private poll entries local. The entry point itself is
+                // reached via the shared table by keel_wasm_start.
+                fn.setLinkage(llvm::GlobalValue::InternalLinkage);
+                fn.setDSOLocal(true);
             } else if (chunk->exports.contains(name.str())) {
-                if (fn.getName() == "keel_sl_fn_main") {
-                    // The root is passed to the runtime as a table index.
-                    // Internal linkage places it in this chunk's element segment.
-                    fn.setLinkage(llvm::GlobalValue::InternalLinkage);
-                    fn.setDSOLocal(true);
-                } else {
-                    fn.addFnAttr("wasm-export-name", fn.getName());
-                }
+                fn.addFnAttr("wasm-export-name", fn.getName());
             }
         }
     }

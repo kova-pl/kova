@@ -351,7 +351,7 @@ async function nestedSuspension(compiler, work) {
 async function selectiveLazyType(compiler, work) {
   const input = join(work, "selective.keel")
   await writeFile(join(work, "widgets.keel"), `package widgets
-pub struct Widget { value: i64 }
+pub struct Widget { pub value: i64 }
 impl Widget {
     @no_suspend
     pub fn make() -> Widget { return Widget { value: 42 } }
@@ -398,7 +398,7 @@ pub fn identity[T](value: T) -> T { return value }
 `)
   await writeFile(join(work, "orders.keel"), `package orders
 import generic.{identity}
-pub struct Order { value: i64 }
+pub struct Order { pub value: i64 }
 pub fn make() -> Order { return identity[Order](Order { value: 23 }) }
 `)
   await writeFile(input, `package homes
