@@ -9,6 +9,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -21,9 +22,19 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
 namespace {
 
 namespace fs = std::filesystem;
+
+#ifndef KEELC_FIXTURE_DIR
+#define KEELC_FIXTURE_DIR "tests/fixtures"
+#endif
 
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
@@ -59,6 +70,54 @@ struct CommandResult {
     std::string out;
     std::string err;
 };
+
+#if defined(_WIN32)
+using SharedLibraryHandle = HMODULE;
+
+SharedLibraryHandle open_shared_library(const fs::path& path, std::string& error) {
+    const auto handle = LoadLibraryA(path.string().c_str());
+    if (!handle) error = "LoadLibrary failed with error " + std::to_string(GetLastError());
+    return handle;
+}
+
+void close_shared_library(SharedLibraryHandle handle) {
+    if (handle) FreeLibrary(handle);
+}
+
+void* shared_symbol(SharedLibraryHandle handle, const char* name) {
+    return reinterpret_cast<void*>(GetProcAddress(handle, name));
+}
+#else
+using SharedLibraryHandle = void*;
+
+SharedLibraryHandle open_shared_library(const fs::path& path, std::string& error) {
+    dlerror();
+    const auto handle = dlopen(path.string().c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        const auto* detail = dlerror();
+        error = detail ? detail : "dlopen failed";
+    }
+    return handle;
+}
+
+void close_shared_library(SharedLibraryHandle handle) {
+    if (handle) dlclose(handle);
+}
+
+void* shared_symbol(SharedLibraryHandle handle, const char* name) {
+    return dlsym(handle, name);
+}
+#endif
+
+template <typename Function>
+Function shared_function(SharedLibraryHandle handle, const char* name) {
+    const auto symbol = shared_symbol(handle, name);
+    require(symbol != nullptr, std::string("missing shared symbol `") + name + "`");
+    Function function{};
+    static_assert(sizeof(function) == sizeof(symbol));
+    std::memcpy(&function, &symbol, sizeof(function));
+    return function;
+}
 
 class ScopedCurrentPath {
 public:
@@ -278,6 +337,253 @@ pub trait Contract { type Item }
         require(declarations.find(declaration) != std::string::npos,
                 "Stage-1 C header is missing " + std::string(declaration));
     }
+
+    {
+        const auto shared_fixture = fs::path(KEELC_FIXTURE_DIR) / "c_abi_shared_lib.keel";
+        const auto library = fixtures.path /
+#if defined(_WIN32)
+            "keel_demo.dll";
+#elif defined(__APPLE__)
+            "libkeel_demo.dylib";
+#else
+            "libkeel_demo.so";
+#endif
+        const auto shared_header = fixtures.path / "keel_demo.h";
+        check({"build", "--shared", shared_fixture.string(), "-o", library.string(),
+               "--emit-c-header=" + shared_header.string()});
+        require(fs::is_regular_file(library) && fs::is_regular_file(shared_header),
+                "build --shared must emit both the native library and C header");
+
+        const auto default_output_dir = fixtures.path / "shared_default";
+        fs::create_directories(default_output_dir);
+        const auto default_library = default_output_dir /
+#if defined(_WIN32)
+            "c_abi_shared_lib.dll";
+#elif defined(__APPLE__)
+            "libc_abi_shared_lib.dylib";
+#else
+            "libc_abi_shared_lib.so";
+#endif
+        {
+            const ScopedCurrentPath guard(default_output_dir);
+            check({"build", "--shared", shared_fixture.string()});
+        }
+        require(fs::is_regular_file(default_library),
+                "build --shared must use the platform default library name");
+
+        const auto stage0_library = fixtures.path /
+#if defined(_WIN32)
+            "keel_demo_stage0.dll";
+#elif defined(__APPLE__)
+            "libkeel_demo_stage0.dylib";
+#else
+            "libkeel_demo_stage0.so";
+#endif
+        const auto stage0_header = fixtures.path / "keel_demo_stage0.h";
+        const auto stage0_source = fixtures.write(
+            "stage0_shared.keel",
+            "@repr(c) pub struct CPoint { x: i64, y: i64 }\n"
+            "@export(\"stage0_alias\") fn stage0_alias(value: i64) -> i64 { value + 1 }\n"
+            "@export fn stage0_point(p: CPoint) -> CPoint { p }\n");
+        const auto stage0 = cli({"build", "--shared", stage0_source.string(), "-o",
+                                 stage0_library.string(), "--emit-c-header", stage0_header.string()});
+        require(stage0.status == 0 && fs::is_regular_file(stage0_library) &&
+                    fs::is_regular_file(stage0_header),
+                "the C++ driver --shared path must emit both outputs: " + stage0.err);
+
+        const auto shared_declarations = read(shared_header);
+        for (const auto declaration : {
+                 "struct CPoint {",
+                 "int64_t keel_mul(int64_t a, int64_t b);",
+                 "CPoint keel_point_add(CPoint a, CPoint b);",
+                 "int64_t keel_fib_runtime(int64_t n);",
+                 "void keel_scale_ptr(CPoint *p, int64_t factor);",
+             }) {
+            require(shared_declarations.find(declaration) != std::string::npos,
+                    "shared C header is missing " + std::string(declaration));
+        }
+
+        const auto run_process = [&](const std::string& program,
+                                     const std::vector<std::string>& arguments) {
+            const auto stdout_path = (fixtures.path / "process.stdout").string();
+            const auto stderr_path = (fixtures.path / "process.stderr").string();
+            fs::remove(stdout_path);
+            fs::remove(stderr_path);
+            std::vector<llvm::StringRef> argv{program};
+            for (const auto& argument : arguments) argv.emplace_back(argument);
+            const std::array<std::optional<llvm::StringRef>, 3> streams{
+                std::nullopt, stdout_path, stderr_path};
+            std::string error;
+            const auto status =
+                llvm::sys::ExecuteAndWait(program, argv, std::nullopt, streams, 60, 0, &error);
+            return CommandResult{status, read(stdout_path), read(stderr_path)};
+        };
+        const auto find_program = [&](const std::string& name) {
+            const auto path = llvm::sys::findProgramByName(name);
+            require(static_cast<bool>(path), "cannot find `" + name + "` on PATH");
+            return *path;
+        };
+
+#if defined(_WIN32)
+        const auto nm = run_process(find_program("dumpbin"), {"/exports", library.string()});
+        require(nm.status == 0, "dumpbin could not inspect the shared library: " + nm.err);
+        for (const auto* symbol : {"keel_mul", "keel_point_add", "keel_fib_runtime", "keel_scale_ptr"})
+            require(nm.out.find(symbol) != std::string::npos,
+                    std::string("shared library is missing export ") + symbol);
+        require(nm.out.find(" main") == std::string::npos,
+                "shared library must not export main");
+#elif defined(__APPLE__)
+        const auto nm = run_process(find_program("nm"), {"-gU", library.string()});
+        require(nm.status == 0, "nm could not inspect the shared library: " + nm.err);
+        for (const auto* symbol : {
+                 "_keel_mul", "_keel_point_add", "_keel_fib_runtime", "_keel_scale_ptr"}) {
+            require(nm.out.find(symbol) != std::string::npos,
+                    std::string("shared library is missing export ") + symbol);
+        }
+        require(nm.out.find("_main") == std::string::npos,
+                "shared library must not export main");
+#else
+        const auto nm = run_process(find_program("nm"), {"-D", "--defined-only", library.string()});
+        require(nm.status == 0, "nm could not inspect the shared library: " + nm.err);
+        for (const auto* symbol : {
+                 "keel_mul", "keel_point_add", "keel_fib_runtime", "keel_scale_ptr"}) {
+            require(nm.out.find(symbol) != std::string::npos,
+                    std::string("shared library is missing export ") + symbol);
+        }
+        require(nm.out.find(" main") == std::string::npos,
+                "shared library must not export main");
+#endif
+
+        struct CPoint {
+            int64_t x;
+            int64_t y;
+        };
+        std::string load_error;
+        const auto handle = open_shared_library(library, load_error);
+        require(handle != nullptr, "dynamic load failed: " + load_error);
+        const auto multiply =
+            shared_function<int64_t (*)(int64_t, int64_t)>(handle, "keel_mul");
+        const auto point_add =
+            shared_function<CPoint (*)(CPoint, CPoint)>(handle, "keel_point_add");
+        const auto fibonacci =
+            shared_function<int64_t (*)(int64_t)>(handle, "keel_fib_runtime");
+        const auto scale =
+            shared_function<void (*)(CPoint*, int64_t)>(handle, "keel_scale_ptr");
+        require(multiply(6, 7) == 42, "shared primitive export returned the wrong value");
+        const auto sum = point_add(CPoint{1, 2}, CPoint{3, 4});
+        require(sum.x == 4 && sum.y == 6,
+                "shared @repr(c) aggregate export returned the wrong value");
+        require(fibonacci(10) == 89,
+                "shared runtime export failed without a generated main");
+        CPoint scaled{5, -3};
+        scale(&scaled, 4);
+        require(scaled.x == 20 && scaled.y == -12,
+                "shared raw-pointer export did not mutate the host aggregate");
+        close_shared_library(handle);
+
+#if !defined(_WIN32)
+        const auto c_host = fixtures.write("shared_host.c", R"(
+#include "keel_demo.h"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef int64_t (*mul_fn)(int64_t, int64_t);
+typedef CPoint (*point_add_fn)(CPoint, CPoint);
+typedef int64_t (*fib_fn)(int64_t);
+typedef void (*scale_fn)(CPoint*, int64_t);
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 10;
+    void* library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!library) {
+        fprintf(stderr, "%s\n", dlerror());
+        return 11;
+    }
+    mul_fn multiply = (mul_fn)dlsym(library, "keel_mul");
+    point_add_fn point_add = (point_add_fn)dlsym(library, "keel_point_add");
+    fib_fn fibonacci = (fib_fn)dlsym(library, "keel_fib_runtime");
+    scale_fn scale = (scale_fn)dlsym(library, "keel_scale_ptr");
+    if (!multiply || !point_add || !fibonacci || !scale) return 12;
+    if (multiply(6, 7) != 42) return 13;
+    CPoint sum = point_add((CPoint){1, 2}, (CPoint){3, 4});
+    if (sum.x != 4 || sum.y != 6) return 14;
+    if (fibonacci(10) != 89) return 15;
+    CPoint scaled = {5, -3};
+    scale(&scaled, 4);
+    if (scaled.x != 20 || scaled.y != -12) return 16;
+    return 0;
+}
+)");
+        const auto c_executable = fixtures.path / "shared_host";
+        std::vector<std::string> cc_arguments{
+            "-std=c11", "-I", fixtures.path.string(), c_host.string(), "-o", c_executable.string()};
+#if !defined(_WIN32) && !defined(__APPLE__)
+        cc_arguments.push_back("-ldl");
+#endif
+        const auto compiled_c = run_process(find_program("cc"), cc_arguments);
+        require(compiled_c.status == 0,
+                "cc could not compile the dlopen host: " + compiled_c.err);
+        const auto c_result = run_process(c_executable.string(), {library.string()});
+        require(c_result.status == 0,
+                "C dlopen host rejected the shared library: " + c_result.err);
+#endif
+
+        const auto python = fixtures.write("shared_ctypes.py", R"(
+import ctypes
+import sys
+
+library = ctypes.CDLL(sys.argv[1])
+
+class CPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int64), ("y", ctypes.c_int64)]
+
+library.keel_mul.argtypes = [ctypes.c_int64, ctypes.c_int64]
+library.keel_mul.restype = ctypes.c_int64
+assert library.keel_mul(6, 7) == 42
+
+library.keel_point_add.argtypes = [CPoint, CPoint]
+library.keel_point_add.restype = CPoint
+point = library.keel_point_add(CPoint(1, 2), CPoint(3, 4))
+assert (point.x, point.y) == (4, 6)
+
+library.keel_fib_runtime.argtypes = [ctypes.c_int64]
+library.keel_fib_runtime.restype = ctypes.c_int64
+assert library.keel_fib_runtime(10) == 89
+
+library.keel_scale_ptr.argtypes = [ctypes.POINTER(CPoint), ctypes.c_int64]
+library.keel_scale_ptr.restype = None
+scaled = CPoint(5, -3)
+library.keel_scale_ptr(ctypes.byref(scaled), 4)
+assert (scaled.x, scaled.y) == (20, -12)
+)");
+        const auto python_result =
+            run_process(find_program("python3"), {python.string(), library.string()});
+        require(python_result.status == 0,
+                "Python ctypes rejected the shared library: " + python_result.err);
+    }
+
+    const auto invalid_alias = fixtures.write(
+        "invalid_export_alias.keel",
+        "@export(name: \"a\", symbol: \"b\") fn f() -> i64 { 1 }\n");
+    const auto alias_result = invoke({"check", invalid_alias.string()});
+    require(alias_result.status == 1 && alias_result.err.find("E0817") != std::string::npos,
+            "duplicate export name/symbol aliases must report E0817");
+    const auto duplicate_export = fixtures.write(
+        "duplicate_export.keel",
+        "@export(\"dup\") fn f() -> i64 { 1 }\n@export(\"dup\") fn g() -> i64 { 2 }\n");
+    const auto duplicate_result = invoke({"check", duplicate_export.string()});
+    require(duplicate_result.status == 1 &&
+                duplicate_result.err.find("E0818") != std::string::npos,
+            "duplicate positional exports must report E0818");
+    const auto invalid_signature = fixtures.write(
+        "invalid_export_signature.keel",
+        "@export(name: \"keel_alias\") fn f(value: Option[i64]) -> i64 { 1 }\n");
+    const auto signature_result = invoke({"check", invalid_signature.string()});
+    require(signature_result.status == 1 &&
+                signature_result.err.find("E0817") != std::string::npos,
+            "non-C-ABI export parameters must report E0817");
+
     const auto bindings = fixtures.path / "bindings.keel";
     check({"bindgen", header.string(), "-o", bindings.string()});
     check({"check", bindings.string()});

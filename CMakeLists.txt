@@ -426,7 +426,10 @@ keel_add_runtime_test(collections)
 add_executable(keelc_tooling_ffi_tests tests/test_tooling_ffi.cpp)
 target_link_libraries(keelc_tooling_ffi_tests PRIVATE keel_driver)
 target_include_directories(keelc_tooling_ffi_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
-target_compile_definitions(keelc_tooling_ffi_tests PRIVATE KEEL_VERIFY_LLVM_IR=1)
+target_compile_definitions(keelc_tooling_ffi_tests PRIVATE
+    KEEL_VERIFY_LLVM_IR=1
+    KEELC_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+target_link_libraries(keelc_tooling_ffi_tests PRIVATE ${CMAKE_DL_LIBS})
 add_dependencies(keelc_tooling_ffi_tests keelc)
 keel_enable_warnings(keelc_tooling_ffi_tests)
 keel_apply_rpath(keelc_tooling_ffi_tests)
