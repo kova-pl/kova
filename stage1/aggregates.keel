@@ -981,25 +981,29 @@ fn validate_struct_field_default(st: CompilerState, pos: i64, field_ty: i64,
                                  start: i64, end: i64) -> bool {
     if start < 0 { return true }
     let saved = cur_pos(st)
+    let saved_diagnostics = read_state_cell(st.suppress_diagnostics)
+    write_state_cell(st.suppress_diagnostics, 1)
     set_pos(st, start)
     let vm = comptime_vm(st)
     let value = comptime_expression(vm, comptime_frame(), 1, true, 0)
-    let mut valid = read_state_cell(vm.failed) == 0
-    if valid && cur_pos(st) != end {
-        report_error_at(st, pos, "E0804", "struct field default must be a single pure compile-time constant")
-        valid = false
+    let mut pure = read_state_cell(vm.failed) == 0 && cur_pos(st) == end
+    let mut coerced = pure
+    if pure {
+        let _value = comptime_coerce(vm, pos, field_ty, value)
+        coerced = read_state_cell(vm.failed) == 0
     }
-    if valid && !struct_default_type_ok(st, field_ty, value.ty) {
+    write_state_cell(st.suppress_diagnostics, saved_diagnostics)
+    set_pos(st, saved)
+    if !pure {
+        report_error_at(st, pos, "E0804", "struct field default must be a pure compile-time constant")
+        return false
+    }
+    if !struct_default_type_ok(st, field_ty, value.ty) || !coerced {
         report_error_at(st, pos, "E0202", "struct field default type mismatch: expected " ++
             type_name(st, field_ty) ++ ", found " ++ type_name(st, value.ty))
-        valid = false
+        return false
     }
-    if valid {
-        let _coerced = comptime_coerce(vm, pos, field_ty, value)
-        valid = read_state_cell(vm.failed) == 0
-    }
-    set_pos(st, saved)
-    return valid
+    return true
 }
 
 fn parse_struct_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
