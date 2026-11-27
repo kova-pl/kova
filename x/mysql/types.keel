@@ -1,0 +1,287 @@
+//! Configuration, diagnostics, and owned result sets.
+
+package x.mysql
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.internal.rt.{keel_bytes_data, keel_bytes_commit, string_base}
+import std.net.{NetErr}
+import std.tls.{TlsErr}
+
+pub struct MysqlConfig {
+    pub user: String,
+    pub password: String,
+    pub database: String,
+    pub client_found_rows: bool,
+    pub multi_statements: bool,
+    pub max_packet_bytes: i64,
+}
+
+impl MysqlConfig {
+    pub fn create(user: String, database: String, password: String) -> MysqlConfig {
+        return MysqlConfig {
+            user: user, password: password, database: database, client_found_rows: false,
+            multi_statements: false, max_packet_bytes: 67108864,
+        }
+    }
+}
+
+pub enum MysqlErrorKind {
+    Network(NetErr),
+    Tls(TlsErr),
+    TlsRefused,
+    Authentication,
+    Protocol,
+    Server,
+    FrameTooLarge,
+    OutOfMemory,
+    Closed,
+    Busy,
+}
+
+// Server diagnostics own their backing bytes. The fields borrow those bytes
+// until the caller destroys the error. Copies borrow from the same owner.
+pub struct MysqlError {
+    pub kind: MysqlErrorKind,
+    pub code: u16,
+    pub sqlstate: String,
+    pub message: String,
+    diagnostic: Option[MysqlDiagnostic],
+}
+
+struct MysqlDiagnostic {
+    state: Option[ByteBuffer],
+    message: Option[ByteBuffer],
+}
+
+impl MysqlError {
+    pub fn create(kind: MysqlErrorKind, message: String) -> MysqlError {
+        return MysqlError { kind: kind, code: 0, sqlstate: "", message: message, diagnostic: None }
+    }
+
+    pub fn destroy(self) -> void {
+        if let Some(diagnostic) = self.diagnostic {
+            if let Some(state) = diagnostic.state { state.destroy() }
+            if let Some(message) = diagnostic.message { message.destroy() }
+        }
+    }
+}
+
+pub enum MysqlParam {
+    Null,
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    Text(String),
+    Blob(ByteBuffer),
+}
+
+pub struct MysqlExecResult {
+    pub affected_rows: u64,
+    pub last_insert_id: u64,
+}
+
+pub enum MysqlTxStatus {
+    Idle,
+    InTransaction,
+    Unknown,
+    Closed,
+}
+
+fn mysql_error(kind: MysqlErrorKind, message: String) -> MysqlError {
+    return MysqlError.create(kind, message)
+}
+
+fn mysql_protocol(message: String) -> MysqlError { return mysql_error(MysqlErrorKind.Protocol, message) }
+fn mysql_limit() -> MysqlError { return mysql_error(MysqlErrorKind.FrameTooLarge, "MySQL packet or result exceeds its limit") }
+fn mysql_memory() -> MysqlError { return mysql_error(MysqlErrorKind.OutOfMemory, "MySQL allocation failed") }
+fn mysql_busy() -> MysqlError { return mysql_error(MysqlErrorKind.Busy, "MySQL connection has an operation in progress") }
+fn mysql_closed() -> MysqlError { return mysql_error(MysqlErrorKind.Closed, "MySQL handle is closed") }
+
+fn mysql_bytes(capacity: i64) -> Result[ByteBuffer, MysqlError] {
+    let bytes = Bytes.owned_with_capacity(capacity) catch |_| { return Err(mysql_memory()) }
+    return Ok(bytes)
+}
+
+// The native typed load/store intrinsics take integer addresses. A leading
+// NUL provides an empty C string at the aligned base of the backing buffer.
+extern "c" fn strchr(text: *mut u8, byte: i32) -> String
+pub extern "c" fn keel_bytes_valid_text(handle: i64) -> i32
+
+// Add a terminator outside the logical byte range. The returned view borrows
+// the buffer, which must remain alive and unchanged while the view is used.
+fn mysql_text_view(bytes: ByteBuffer) -> Result[Option[String], MysqlError] {
+    let first = bytes.at(0) orelse { return Ok(Some("")) }
+    let handle = bytes.runtime_handle()
+    if unsafe { keel_bytes_valid_text(handle) } == 0 { return Ok(None) }
+    let length = bytes.len()
+    bytes.push_byte(0) catch |_| { return Err(mysql_memory()) }
+    unsafe { keel_bytes_commit(handle, length) }
+    let text = unsafe { strchr(keel_bytes_data(handle), first as i32) }
+    return Ok(Some(text))
+}
+
+const MYSQL_STORAGE_PREFIX: i64 = 16
+
+fn mysql_storage_data(bytes: ByteBuffer) -> i64 {
+    let data = unsafe { keel_bytes_data(bytes.runtime_handle()) }
+    return string_base(unsafe { strchr(data, 0) }) + MYSQL_STORAGE_PREFIX
+}
+
+struct MysqlList[T] {
+    bytes: ByteBuffer,
+}
+
+impl[T] MysqlList[T] {
+    fn create(capacity: i64) -> Result[MysqlList[T], MysqlError] {
+        let bytes = try mysql_bytes(MYSQL_STORAGE_PREFIX + capacity * sizeof[T]())
+        // This cannot grow: the allocation above includes the prefix.
+        bytes.push_byte(0) catch |_| {
+            bytes.destroy()
+            return Err(mysql_memory())
+        }
+        unsafe { keel_bytes_commit(bytes.runtime_handle(), MYSQL_STORAGE_PREFIX) }
+        return Ok(MysqlList[T] { bytes: bytes })
+    }
+
+    fn len(self) -> i64 { return (self.bytes.len() - MYSQL_STORAGE_PREFIX) / sizeof[T]() }
+
+    fn get(self, index: i64) -> Option[T] {
+        if index < 0 || index >= self.len() { return None }
+        return Some(unsafe { ptr_load[T](mysql_storage_data(self.bytes), index) })
+    }
+
+    fn push(self, value: T) -> Result[void, MysqlError] {
+        let stride = sizeof[T]()
+        self.bytes.reserve(stride) catch |_| { return Err(mysql_memory()) }
+        let index = self.len()
+        unsafe {
+            ptr_store[T](mysql_storage_data(self.bytes), index, value)
+            keel_bytes_commit(self.bytes.runtime_handle(), MYSQL_STORAGE_PREFIX + (index + 1) * stride)
+        }
+        return Ok(void)
+    }
+
+    fn destroy(self) -> void { self.bytes.destroy() }
+}
+
+struct MysqlValue {
+    bytes: ByteBuffer,
+    text: Option[String],
+}
+
+fn mysql_value(bytes: ByteBuffer) -> Result[MysqlValue, MysqlError] {
+    let text = mysql_text_view(bytes) catch |error| {
+        bytes.destroy()
+        return Err(error)
+    }
+    return Ok(MysqlValue { bytes: bytes, text: text })
+}
+
+struct MysqlColumn {
+    name: MysqlValue,
+    field_type: u8,
+    flags: u16,
+    charset: u16,
+    decimals: u8,
+}
+
+// Destroy the owner once, after the last use of borrowed strings or buffers.
+pub struct MysqlRows {
+    columns: MysqlList[MysqlColumn],
+    cells: MysqlList[Option[MysqlValue]],
+    count: i64,
+    result: MysqlExecResult,
+}
+
+impl MysqlRows {
+    fn create(count: i64) -> Result[MysqlRows, MysqlError] {
+        let columns = try MysqlList[MysqlColumn].create(count)
+        let cells = MysqlList[Option[MysqlValue]].create(0) catch |error| {
+            columns.destroy()
+            return Err(error)
+        }
+        return Ok(MysqlRows {
+            columns: columns, cells: cells, count: 0,
+            result: MysqlExecResult { affected_rows: 0, last_insert_id: 0 },
+        })
+    }
+
+    pub fn row_count(self) -> i64 { return self.count }
+    pub fn col_count(self) -> i64 { return self.columns.len() }
+
+    pub fn col_name(self, index: i64) -> Option[String] {
+        let column = self.columns.get(index) orelse { return None }
+        return column.name.text
+    }
+
+    pub fn affected_rows(self) -> u64 { return self.result.affected_rows }
+    pub fn last_insert_id(self) -> u64 { return self.result.last_insert_id }
+
+    fn cell(self, row: i64, col: i64) -> Option[MysqlValue] {
+        if row < 0 || row >= self.count || col < 0 || col >= self.col_count() { return None }
+        return self.cells.get(row * self.col_count() + col) orelse None
+    }
+
+    // Borrows a cell until its containing result set is destroyed.
+    pub fn get_bytes(self, row: i64, col: i64) -> Option[ByteBuffer] {
+        let value = self.cell(row, col) orelse { return None }
+        return Some(value.bytes)
+    }
+
+    pub fn get_str(self, row: i64, col: i64) -> Option[String] {
+        let value = self.cell(row, col) orelse { return None }
+        return value.text
+    }
+
+    pub fn is_null(self, row: i64, col: i64) -> bool {
+        if row < 0 || row >= self.count || col < 0 || col >= self.col_count() { return false }
+        return self.cell(row, col) == None
+    }
+
+    pub fn col_type(self, index: i64) -> Option[u8] {
+        let column = self.columns.get(index) orelse { return None }
+        return Some(column.field_type)
+    }
+
+    pub fn col_charset(self, index: i64) -> Option[u16] {
+        let column = self.columns.get(index) orelse { return None }
+        return Some(column.charset)
+    }
+
+    pub fn destroy(self) -> void {
+        let mut index = 0
+        while index < self.cells.len() {
+            if let Some(value) = self.cells.get(index) orelse None { value.bytes.destroy() }
+            index += 1
+        }
+        index = 0
+        while index < self.columns.len() {
+            if let Some(column) = self.columns.get(index) { column.name.bytes.destroy() }
+            index += 1
+        }
+        let cells = self.cells
+        let columns = self.columns
+        cells.destroy()
+        columns.destroy()
+    }
+}
+
+pub struct MysqlMultiResult {
+    sets: MysqlList[MysqlRows],
+}
+
+impl MysqlMultiResult {
+    pub fn set_count(self) -> i64 { return self.sets.len() }
+
+    // Borrows the set until the owning multi-result is destroyed.
+    pub fn set(self, index: i64) -> Option[MysqlRows] { return self.sets.get(index) }
+
+    pub fn destroy(self) -> void {
+        let mut index = 0
+        while index < self.set_count() {
+            if let Some(rows) = self.set(index) { rows.destroy() }
+            index += 1
+        }
+        self.sets.destroy()
+    }
+}

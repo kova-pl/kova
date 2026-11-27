@@ -1,0 +1,1308 @@
+//! Scripted loopback and optional external MySQL verification.
+//! Pass tls-abort followed by the CA file, server certificate, and server key
+//! to exercise TLS shutdown with a peer that withholds reads.
+
+import x.mysql
+import std.bytes.{ByteBuffer, Bytes}
+import std.collections.{Vec}
+import std.encoding.{hex_decode}
+import std.fmt.{fmt_i64}
+import std.internal.rt.{keel_argc, keel_argv, keel_bytes_data, keel_bytes_commit, keel_str_byte_at}
+import std.mem.{ArenaMgr, UnsafeCell}
+import std.net.{NetErr, TcpListener, TcpStream}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.tls.{TlsClientConfig, TlsErr, TlsServerConfig, TlsStream}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn keel_rt_audit_oom_hits() -> i64
+extern "c" fn keel_mem_set_sanitize(enabled: bool) -> void
+extern "c" fn memset(data: *mut u8, value: i32, size: usize) -> *mut u8
+
+const MAX_PACKET: i64 = 0xffffff
+const SELECT_ONE: String = "SELECT 1 AS n"
+const SENTINEL: String = "SELECT 'keel_sync_ok' AS sentinel"
+const MULTI_SQL: String = "SELECT 1 AS first; SELECT 2 AS second"
+const ROTATION_SQL: String = "SELECT ? AS first, ? AS second, ? AS payload, ? AS unsigned_value"
+const INSERT_SQL: String = "INSERT INTO tck_keys VALUES (?)"
+
+fn require(label: String, ok: bool) -> void {
+    assert_msg(ok, label)
+}
+
+fn fixture_fail(label: String) -> void {
+    require(label, false)
+}
+
+fn test_error(message: String) -> MysqlError {
+    return MysqlError.create(MysqlErrorKind.Protocol, message)
+}
+
+fn from_hex(text: String) -> ByteBuffer {
+    let decoded = hex_decode(text) catch |_| {
+        fixture_fail("invalid fixture hex")
+        return bytes(0)
+    }
+    return decoded.to_bytes() catch |_| {
+        fixture_fail("fixture hex allocation")
+        bytes(0)
+    }
+}
+
+fn bytes(capacity: i64) -> ByteBuffer {
+    return Bytes.with_capacity(capacity) catch |_| {
+        fixture_fail("fixture allocation")
+        return bytes(0)
+    }
+}
+
+fn put(out: ByteBuffer, value: u8) -> void {
+    out.push_byte(value) catch |_| { fixture_fail("fixture byte append") }
+}
+
+fn integer(out: ByteBuffer, value: u64, width: i64) -> void {
+    let mut i = 0
+    while i < width {
+        put(out, (value >> (8 * i) as u64) as u8)
+        i += 1
+    }
+}
+
+fn append(out: ByteBuffer, data: ByteBuffer) -> void {
+    out.append_bytes(data) catch |_| { fixture_fail("fixture buffer append") }
+}
+
+fn text(out: ByteBuffer, value: String) -> void {
+    out.append_str(value) catch |_| { fixture_fail("fixture text append") }
+}
+
+fn nul(out: ByteBuffer, value: String) -> void {
+    text(out, value)
+    put(out, 0)
+}
+
+fn fill(out: ByteBuffer, value: u8, count: i64) -> void {
+    let start = out.len()
+    out.reserve(count) catch |_| { fixture_fail("fixture reserve") }
+    let handle = out.runtime_handle()
+    if start == 0 {
+        let _data = unsafe { memset(keel_bytes_data(handle), value as i32, count as usize) }
+        unsafe { keel_bytes_commit(handle, count) }
+    } else {
+        let suffix = bytes(count)
+        defer suffix.destroy()
+        fill(suffix, value, count)
+        append(out, suffix)
+    }
+}
+
+fn read_exact(stream: TcpStream, size: i64) -> Result[ByteBuffer, NetErr] {
+    let out = bytes(size)
+    while out.len() < size {
+        let remaining = size - out.len()
+        let part = stream.recv_bytes(if remaining > 65536 { 65536 } else { remaining }) catch |error| {
+            out.destroy()
+            return Err(error)
+        }
+        defer part.destroy()
+        if part.is_empty() {
+            out.destroy()
+            return Err(NetErr.IoFailed)
+        }
+        append(out, part)
+    }
+    return Ok(out)
+}
+
+fn number(input: ByteBuffer, offset: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    let mut i = 0
+    while i < width {
+        let byte = input.at(offset + i) orelse {
+            fixture_fail("missing fixture byte")
+            return 0
+        }
+        value |= (byte as u64) << (8 * i) as u64
+        i += 1
+    }
+    return value
+}
+
+fn receive(stream: TcpStream, sequence: i64) -> Result[ByteBuffer, NetErr] {
+    let header = try read_exact(stream, 4)
+    defer header.destroy()
+    require("client packet sequence", number(header, 3, 1) == (sequence % 256) as u64)
+    return read_exact(stream, number(header, 0, 3) as i64)
+}
+
+fn write_range(stream: TcpStream, data: ByteBuffer, mut start: i64, end: i64) -> Result[void, NetErr] {
+    while start < end {
+        let rest = data.slice(start, end) catch |_| {
+            fixture_fail("fixture slice")
+            return Err(NetErr.IoFailed)
+        }
+        defer rest.destroy()
+        let count = try stream.send_bytes(rest)
+        if count == 0 { return Err(NetErr.IoFailed) }
+        start += count
+    }
+    return Ok(void)
+}
+
+fn fragmented(stream: TcpStream, data: ByteBuffer) -> Result[void, NetErr] {
+    let mut start = 0
+    let mut width = 1
+    while start < data.len() {
+        let end = if start + width < data.len() { start + width } else { data.len() }
+        try write_range(stream, data, start, end)
+        start = end
+        width = width % 3 + 1
+    }
+    return Ok(void)
+}
+
+fn frame_header(out: ByteBuffer, size: i64, sequence: i64) -> void {
+    integer(out, size as u64, 3)
+    put(out, (sequence % 256) as u8)
+}
+
+fn send(stream: TcpStream, body: ByteBuffer, mut sequence: i64) -> Result[i64, NetErr] {
+    let header = bytes(4)
+    defer header.destroy()
+    let mut index = 0
+    while true {
+        let remaining = body.len() - index
+        let count = if remaining < MAX_PACKET { remaining } else { MAX_PACKET }
+        header.clear()
+        frame_header(header, count, sequence)
+        try fragmented(stream, header)
+        if count > 0 && count <= 64 {
+            let part = body.slice(index, index + count) catch |_| {
+                fixture_fail("fixture packet slice")
+                return Err(NetErr.IoFailed)
+            }
+            defer part.destroy()
+            try fragmented(stream, part)
+        } else if count != 0 {
+            try write_range(stream, body, index, index + count)
+        }
+        sequence += 1
+        index += count
+        if count < MAX_PACKET { return Ok(sequence) }
+    }
+    return Ok(sequence)
+}
+
+fn send_hex(stream: TcpStream, hex: String, sequence: i64) -> Result[i64, NetErr] {
+    let body = from_hex(hex)
+    defer body.destroy()
+    return send(stream, body, sequence)
+}
+
+fn expected_close(stream: TcpStream) -> Result[void, NetErr] {
+    let next = try stream.recv_bytes(1)
+    defer next.destroy()
+    require("client closed without sending credentials or more commands", next.is_empty())
+    return Ok(void)
+}
+
+fn login_greeting(sha2: bool, tls: bool) -> ByteBuffer {
+    let greeting = bytes(96)
+    put(greeting, 10)
+    nul(greeting, "8.4.0-keel-fixture")
+    integer(greeting, 1, 4)
+    nul(greeting, "tck-seed")
+    integer(greeting, if tls { 0x8a0b } else { 0x820b }, 2)
+    put(greeting, 45)
+    integer(greeting, 2, 2)
+    integer(greeting, 0x2b, 2)
+    put(greeting, 21)
+    let mut i = 0
+    while i < 10 {
+        put(greeting, 0)
+        i += 1
+    }
+    nul(greeting, "abcdefghijkl")
+    let plugin = if sha2 { "caching_sha2_password" } else { "mysql_native_password" }
+    nul(greeting, plugin)
+    return greeting
+}
+
+fn login(stream: TcpStream, sha2: bool, full: bool, tls_refused: bool) -> Result[void, NetErr] {
+    let greeting = login_greeting(sha2, false)
+    defer greeting.destroy()
+    let seq = try send(stream, greeting, 0)
+    if tls_refused { return expected_close(stream) }
+    let response = try receive(stream, seq)
+    defer response.destroy()
+    require("login capability negotiation", number(response, 0, 4) == 0x2b820b && number(response, 8, 1) == 45)
+    let expected = bytes(96)
+    defer expected.destroy()
+    let mut i = 0
+    while i < 23 {
+        put(expected, 0)
+        i += 1
+    }
+    nul(expected, "tck")
+    let scramble = from_hex(if sha2 { "48fc11ca5834a2d9f699f97e119a82eb5c7a99c89a79c0c0b765ffe746867fad" }
+        else { "327aa4683fe5f9cd2676c89ea247ecb4b5417ae3" })
+    defer scramble.destroy()
+    put(expected, scramble.len() as u8)
+    append(expected, scramble)
+    nul(expected, "tck")
+    nul(expected, if sha2 { "caching_sha2_password" } else { "mysql_native_password" })
+    let tail = response.slice(9, response.len()) catch |_| {
+        fixture_fail("fixture login slice")
+        return Err(NetErr.IoFailed)
+    }
+    defer tail.destroy()
+    require("login scramble and fields", tail.eq(expected))
+    let mut next = seq + 1
+    if sha2 {
+        next = try send_hex(stream, if full { "0104" } else { "0103" }, next)
+        if full { return expected_close(stream) }
+    }
+    let _end = try send_hex(stream, "00000002000000", next)
+    return Ok(void)
+}
+
+fn command(stream: TcpStream, kind: u8, sql: String) -> Result[void, NetErr] {
+    let actual = try receive(stream, 0)
+    defer actual.destroy()
+    let expected = bytes(sql.len + 1)
+    defer expected.destroy()
+    put(expected, kind)
+    text(expected, sql)
+    require("client command payload", actual.eq(expected))
+    return Ok(void)
+}
+
+fn length(out: ByteBuffer, size: i64) -> void {
+    if size < 251 {
+        put(out, size as u8)
+    } else {
+        put(out, 253)
+        integer(out, size as u64, 3)
+    }
+}
+
+fn definition(name: String, kind: u8, flags: u16, charset: u16) -> ByteBuffer {
+    let out = from_hex("03646566000000")
+    length(out, name.len)
+    text(out, name)
+    put(out, 0)
+    put(out, 12)
+    integer(out, charset as u64, 2)
+    integer(out, MAX_PACKET as u64, 4)
+    put(out, kind)
+    integer(out, flags as u64, 2)
+    integer(out, 0, 3)
+    return out
+}
+
+fn single_column(stream: TcpStream, name: String, kind: u8, charset: u16, sequence: i64) -> Result[i64, NetErr] {
+    let count = try send_hex(stream, "01", sequence)
+    let col = definition(name, kind, 0, charset)
+    defer col.destroy()
+    let def = try send(stream, col, count)
+    return send_hex(stream, "fe00000200", def)
+}
+
+fn one_row(stream: TcpStream, name: String, value: String, kind: u8, sequence: i64, more: bool) -> Result[i64, NetErr] {
+    let start = try single_column(stream, name, kind, 45, sequence)
+    let row = bytes(value.len + 1)
+    defer row.destroy()
+    length(row, value.len)
+    text(row, value)
+    let next = try send(stream, row, start)
+    return send_hex(stream, if more { "fe00000a00" } else { "fe00000200" }, next)
+}
+
+fn sentinel_peer(stream: TcpStream) -> Result[void, NetErr] {
+    try command(stream, 3, SENTINEL)
+    let _end = try one_row(stream, "sentinel", "keel_sync_ok", 253, 1, false)
+    return Ok(void)
+}
+
+fn multi_peer(stream: TcpStream) -> Result[void, NetErr] {
+    try command(stream, 3, MULTI_SQL)
+    let next = try one_row(stream, "first", "1", 3, 1, true)
+    let _end = try one_row(stream, "second", "2", 3, next, false)
+    return Ok(void)
+}
+
+fn rotation_definitions(stream: TcpStream, sequence: i64) -> Result[i64, NetErr] {
+    let first = definition("first", 253, 0, 45)
+    let second = definition("second", 253, 0, 45)
+    let blob = definition("payload", 252, 0, 63)
+    let unsigned = definition("unsigned_value", 8, 0x20, 63)
+    defer first.destroy()
+    defer second.destroy()
+    defer blob.destroy()
+    defer unsigned.destroy()
+    let p2 = try send(stream, first, sequence)
+    let p3 = try send(stream, second, p2)
+    let p4 = try send(stream, blob, p3)
+    let eof = try send(stream, unsigned, p4)
+    return send_hex(stream, "fe00000200", eof)
+}
+
+fn rotation_peer(stream: TcpStream) -> Result[void, NetErr] {
+    try command(stream, 22, ROTATION_SQL)
+    let start = try send_hex(stream, "000100000004000400000000", 1)
+    let columns = try rotation_definitions(stream, start)
+    let _end = try rotation_definitions(stream, columns)
+    let mut position = 0
+    while position < 2 {
+        let exec = try receive(stream, 0)
+        defer exec.destroy()
+        let expected = from_hex(if position == 0 { "1701000000000100000001010600fd00fc00088000066100620d0a63ffffffffffffffff" }
+            else { "170100000000010000000201fd000600fc00088000066100620d0a63ffffffffffffffff" })
+        defer expected.destroy()
+        require("prepared bitmap, types and values", exec.eq(expected))
+        let start_rows = try send_hex(stream, "04", 1)
+        let row = try rotation_definitions(stream, start_rows)
+        let eof = try send_hex(stream, if position == 0 { "000400066100620d0a63ffffffffffffffff" }
+            else { "000800066100620d0a63ffffffffffffffff" }, row)
+        let _next = try send_hex(stream, "fe00000200", eof)
+        position += 1
+    }
+    let close = try receive(stream, 0)
+    defer close.destroy()
+    require("COM_STMT_CLOSE", close.len() == 5 && number(close, 0, 1) == 25 && number(close, 1, 4) == 1)
+    return Ok(void)
+}
+
+fn error_peer(stream: TcpStream) -> Result[void, NetErr] {
+    try command(stream, 3, "INSERT INTO tck_keys VALUES (1)")
+    let err = from_hex("ff2604233233303030")
+    defer err.destroy()
+    text(err, "Duplicate entry '1' for key 'PRIMARY'")
+    let _end = try send(stream, err, 1)
+    return Ok(void)
+}
+
+fn boundary_peer(stream: TcpStream) -> Result[void, NetErr] {
+    let query = try receive(stream, 0)
+    defer query.destroy()
+    let end = try receive(stream, 1)
+    defer end.destroy()
+    require("outbound exact packet plus zero terminator", query.len() == MAX_PACKET && end.is_empty() &&
+        query.at(0) == Some(3 as u8) && query.at(MAX_PACKET - 1) == Some(113 as u8))
+    let sequence = try single_column(stream, "payload", 251, 63, 2)
+    let row = bytes(MAX_PACKET + 1)
+    defer row.destroy()
+    length(row, MAX_PACKET - 4)
+    fill(row, 97, MAX_PACKET - 4)
+    let next = try send(stream, row, sequence)
+    row.clear()
+    length(row, MAX_PACKET - 3)
+    fill(row, 98, MAX_PACKET - 3)
+    let eof = try send(stream, row, next)
+    let _end = try send_hex(stream, "fe00000200", eof)
+    return Ok(void)
+}
+
+fn wrap_peer(stream: TcpStream) -> Result[void, NetErr] {
+    try command(stream, 3, "SELECT wrap")
+    let first = try single_column(stream, "n", 3, 45, 1)
+    let many = bytes(260 * 6)
+    defer many.destroy()
+    let mut i = 0
+    while i < 260 {
+        frame_header(many, 2, first + i)
+        put(many, 1)
+        put(many, 55)
+        i += 1
+    }
+    try write_range(stream, many, 0, many.len())
+    let _end = try send_hex(stream, "fe00000200", first + i)
+    return Ok(void)
+}
+
+fn native_peer(stream: TcpStream) -> Result[void, NetErr] {
+    try login(stream, false, false, false)
+    try command(stream, 14, "")
+    let _ping = try send_hex(stream, "00000002000000", 1)
+    try command(stream, 3, "BEGIN")
+    let _begin = try send_hex(stream, "00000003000000", 1)
+    try command(stream, 3, "INSERT INTO tck_keys VALUES (42)")
+    let _insert = try send_hex(stream, "00072a03000000", 1)
+    try error_peer(stream)
+    try command(stream, 14, "")
+    let _refresh = try send_hex(stream, "00000003000000", 1)
+    try command(stream, 3, "ROLLBACK")
+    let _rollback = try send_hex(stream, "00000002000000", 1)
+    try multi_peer(stream)
+    try rotation_peer(stream)
+    try boundary_peer(stream)
+    try wrap_peer(stream)
+    return sentinel_peer(stream)
+}
+
+fn sweep_peer(stream: TcpStream) -> Result[void, NetErr] {
+    try login(stream, true, false, false)
+    try multi_peer(stream)
+    try rotation_peer(stream)
+    try error_peer(stream)
+    return sentinel_peer(stream)
+}
+
+fn stale_statement_peer(stream: TcpStream) -> Result[void, NetErr] {
+    try login(stream, false, false, false)
+    try command(stream, 22, SELECT_ONE)
+    let _prepared = try send_hex(stream, "000100000000000000000000", 1)
+    return expected_close(stream)
+}
+
+fn invalid_diagnostic_peer(stream: TcpStream) -> Result[void, NetErr] {
+    try login(stream, false, false, false)
+    try command(stream, 3, "INSERT INTO tck_keys VALUES (1)")
+    let _error = try send_hex(stream, "ff26042332333030304475706c696361746520e9", 1)
+    return sentinel_peer(stream)
+}
+
+fn terminal_call_error_peer(stream: TcpStream, refresh_ok: bool) -> Result[void, NetErr] {
+    try login(stream, false, false, false)
+    try command(stream, 3, "BEGIN")
+    let _begin = try send_hex(stream, "00000003000000", 1)
+    try command(stream, 3, "CALL commit_then_signal()")
+    let _error = try send_hex(stream, "ff6c0623343530303070726f636564757265207369676e616c6564", 1)
+    try command(stream, 14, "")
+    if !refresh_ok { return Ok(void) }
+    let _refresh = try send_hex(stream, "00000002000000", 1)
+    return sentinel_peer(stream)
+}
+
+fn dispatch_peer(stream: TcpStream, mode: i64) -> Result[void, NetErr] {
+    if mode == 1 { return native_peer(stream) }
+    if mode == 2 {
+        try login(stream, true, false, false)
+        try command(stream, 3, SELECT_ONE)
+        let _end = try one_row(stream, "n", "1", 3, 1, false)
+        return sentinel_peer(stream)
+    }
+    if mode == 3 { return login(stream, true, true, false) }
+    if mode == 4 { return login(stream, false, false, true) }
+    if mode == 6 { return stale_statement_peer(stream) }
+    if mode == 7 { return invalid_diagnostic_peer(stream) }
+    if mode == 8 || mode == 9 { return terminal_call_error_peer(stream, mode == 8) }
+    return sweep_peer(stream)
+}
+
+fn tls_read_exact(stream: TlsStream, size: i64) -> Result[ByteBuffer, TlsErr] {
+    let result = bytes(size)
+    while result.len() < size {
+        let chunk = stream.recv_bytes(size - result.len()) catch |error| {
+            result.destroy()
+            return Err(error)
+        }
+        defer chunk.destroy()
+        if chunk.is_empty() {
+            result.destroy()
+            return Err(TlsErr.IoFailed)
+        }
+        append(result, chunk)
+    }
+    return Ok(result)
+}
+
+fn tls_check_abort(stream: TlsStream) -> Result[void, TlsErr] {
+    let header = try tls_read_exact(stream, 4)
+    defer header.destroy()
+    let size = number(header, 0, 3)
+    require("TLS command header was written before the failure", size == 131073 && number(header, 3, 1) == 0)
+    let mut received: u64 = 0
+    while received < size {
+        let chunk = stream.recv_bytes(65536) catch |error| {
+            require("TLS abort delivered a partial command and no close_notify", error == TlsErr.IoFailed && received > 0)
+            return Ok(void)
+        }
+        defer chunk.destroy()
+        require("a fatal close skips close_notify", !chunk.is_empty())
+        if received == 0 { require("partial TLS command contains COM_QUERY", chunk.at(0) == Some(3 as u8)) }
+        received += chunk.len() as u64
+    }
+    fixture_fail("OOM must interrupt the TLS command body")
+    return Ok(void)
+}
+
+fn tls_peer_exchange(stream: TlsStream, release: Channel, aborting: bool) -> Result[void, TlsErr] {
+    let header = try tls_read_exact(stream, 4)
+    defer header.destroy()
+    require("TLS login uses the continued packet sequence", number(header, 3, 1) == 2)
+    let response = try tls_read_exact(stream, number(header, 0, 3) as i64)
+    defer response.destroy()
+    require("TLS login keeps SSL capability", number(response, 0, 4) == 0x2b8a0b)
+    let ok = from_hex("0700000300000002000000")
+    defer ok.destroy()
+    require("TLS auth OK written", (try stream.send_bytes(ok)) == ok.len())
+
+    // The server reads no command bytes until the client proves close returned.
+    let _release = release.recv() catch |_| { return Err(TlsErr.IoFailed) }
+    if aborting { return tls_check_abort(stream) }
+    let eof = try stream.recv_bytes(1)
+    defer eof.destroy()
+    require("graceful TLS close sends close_notify", eof.is_empty())
+    return Ok(void)
+}
+
+fn tls_peer(mut tcp: TcpStream, release: Channel, aborting: bool) -> Result[void, NetErr] {
+    let mut upgraded = false
+    defer { if !upgraded { tcp.close() } }
+    let greeting = login_greeting(false, true)
+    defer greeting.destroy()
+    let next = try send(tcp, greeting, 0)
+    let request = try receive(tcp, next)
+    defer request.destroy()
+    require("SSLRequest negotiated before TLS upgrade", request.len() == 32 && number(request, 0, 4) == 0x2b8a0b)
+    let cert = unsafe { keel_argv(3) }
+    let key = unsafe { keel_argv(4) }
+    let stream = TlsStream.accept(tcp, TlsServerConfig.create(cert, key)) catch |_| { return Err(NetErr.IoFailed) }
+    upgraded = true
+    defer stream.abort()
+    tls_peer_exchange(stream, release, aborting) catch |_| { return Err(NetErr.IoFailed) }
+    return Ok(void)
+}
+
+fn serve_peer(ready: Channel, mode: i64) -> Result[void, NetErr] {
+    let mut listener = try TcpListener.bind("127.0.0.1", 0)
+    defer { listener.close() }
+    ready.send(listener.port) catch |_| { fixture_fail("publish mock port") }
+    let mut stream = try listener.accept()
+    // The audit injection is process-wide. The peer uses its own arena so
+    // only allocations made by the driver consume the injected countdown.
+    let arena = ArenaMgr.create(if mode == 1 { 268435456 } else { 2097152 })
+    defer arena.destroy()
+    with (mem: arena) {
+        if mode == 10 || mode == 11 { return tls_peer(stream, ready, mode == 10) }
+        defer { stream.close() }
+        dispatch_peer(stream, mode) catch |error| {
+            if mode != 5 { return Err(error) }
+        }
+    }
+    return Ok(void)
+}
+
+fn keel_vthread_entry(mode: i64, arg: i64) -> void {
+    let ready = Channel.from_task_arg(arg) orelse {
+        fixture_fail("borrow peer channel")
+        return
+    }
+    serve_peer(ready, mode) catch |_| { fixture_fail("mock MySQL I/O") }
+}
+
+fn launch(mgr: TaskMgr, ready: Channel, mode: i64) -> i64 {
+    mgr.spawn(mode, ready.task_arg()) catch |_| { fixture_fail("spawn mock MySQL") }
+    return ready.recv() catch |_| {
+        fixture_fail("receive mock port")
+        0
+    }
+}
+
+fn join_peer(mgr: TaskMgr) -> void {
+    require("mock MySQL joined", mgr.join(monotonic_now_ns() + 10000000000))
+}
+
+struct Audit {
+    bytes: i64,
+    handles: i64,
+}
+
+fn audit() -> Audit {
+    return unsafe { Audit { bytes: keel_rt_audit_live_bytes(), handles: keel_rt_audit_live_handles() } }
+}
+
+fn balanced(before: Audit) -> void {
+    let after = audit()
+    require("zero audited byte delta", before.bytes == after.bytes)
+    require("zero audited handle delta", before.handles == after.handles)
+}
+
+fn config(multi: bool, found: bool) -> MysqlConfig {
+    let mut settings = MysqlConfig.create("tck", "tck", "tck")
+    settings.multi_statements = multi
+    settings.client_found_rows = found
+    return settings
+}
+
+fn sentinel(client: MysqlClient) -> Result[void, MysqlError] {
+    let rows = try client.query(SENTINEL)
+    defer rows.destroy()
+    // Avoid allocating Strings here so an OOM sweep includes only operations
+    // with a fallible allocation contract.
+    let cell = rows.get_bytes(0, 0) orelse { return Err(test_error("missing sentinel")) }
+    let expected = "keel_sync_ok"
+    require("same-socket sentinel length", cell.len() == expected.len)
+    let mut i = 0
+    while i < expected.len {
+        require("same-socket sentinel byte", cell.at(i) == Some(unsafe { keel_str_byte_at(expected, i) } as u8))
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn select_one(client: MysqlClient) -> Result[void, MysqlError] {
+    let rows = try client.query(SELECT_ONE)
+    defer rows.destroy()
+    require("SELECT 1", rows.col_name(0) == Some("n") && rows.get_str(0, 0) == Some("1"))
+    return Ok(void)
+}
+
+fn repeated_text_reads(rows: MysqlRows) -> void {
+    let before = audit()
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    with (mem: arena) {
+        let used = arena.used()
+        let mut i = 0
+        while i < 6000 {
+            require("cached column text", rows.col_name(0) == Some("first"))
+            require("cached cell text", rows.get_str(0, 0) == Some("1"))
+            i += 1
+        }
+        require("reading cached text never grows the arena", arena.used() == used)
+    }
+    balanced(before)
+}
+
+fn check_multi(client: MysqlClient, validate: bool) -> Result[void, MysqlError] {
+    let results = try client.multi_query(MULTI_SQL)
+    defer results.destroy()
+    require("two result sets", results.set_count() == 2)
+    if validate {
+        let first = results.set(0) orelse {
+            fixture_fail("missing first result set")
+            return Ok(void)
+        }
+        let second = results.set(1) orelse {
+            fixture_fail("missing second result set")
+            return Ok(void)
+        }
+        require("first multi result", first.col_name(0) == Some("first") && first.get_str(0, 0) == Some("1"))
+        require("second multi result", second.col_name(0) == Some("second") && second.get_str(0, 0) == Some("2"))
+        repeated_text_reads(first)
+    }
+    return Ok(void)
+}
+
+fn check_rotation(client: MysqlClient, params: Vec[MysqlParam], blob: ByteBuffer, validate: bool) -> Result[void, MysqlError] {
+    let mut statement = try client.prepare(ROTATION_SQL)
+    defer { statement.close() catch |_| {} }
+    let max: u64 = 18446744073709551615
+    let mut position = 0
+    while position < 2 {
+        params.clear()
+        params.push(if position == 0 { MysqlParam.Null } else { MysqlParam.Text("") })
+        params.push(if position == 1 { MysqlParam.Null } else { MysqlParam.Text("") })
+        params.push(MysqlParam.Blob(blob))
+        params.push(MysqlParam.Uint(max))
+        let rows = try statement.query(params)
+        defer rows.destroy()
+        require("prepared rotation NULL and empty", rows.is_null(0, position) &&
+            !rows.is_null(0, 1 - position) && rows.col_count() == 4)
+        let empty = rows.get_bytes(0, 1 - position) orelse {
+            fixture_fail("missing empty cell")
+            return Ok(void)
+        }
+        let binary = rows.get_bytes(0, 2) orelse {
+            fixture_fail("missing binary cell")
+            return Ok(void)
+        }
+        let unsigned = rows.get_bytes(0, 3) orelse {
+            fixture_fail("missing unsigned cell")
+            return Ok(void)
+        }
+        require("prepared rotation blob", empty.is_empty() && binary.eq(blob))
+        require("prepared rotation u64", unsigned.len() == 20)
+        if validate {
+            require("unsigned bigint decimal", rows.get_str(0, 3) == Some("18446744073709551615"))
+        }
+        position += 1
+    }
+    try statement.close()
+    return Ok(void)
+}
+
+fn check_duplicate(error: MysqlError) -> Result[void, MysqlError] {
+    if error.kind != MysqlErrorKind.Server { return Err(error) }
+    defer error.destroy()
+    require("ERR 1062 details", error.code == 1062 && error.sqlstate == "23000" &&
+        error.message == "Duplicate entry '1' for key 'PRIMARY'")
+    return Ok(void)
+}
+
+fn duplicate_text(client: MysqlClient) -> Result[void, MysqlError] {
+    let _unexpected = client.exec("INSERT INTO tck_keys VALUES (1)") catch |error| {
+        return check_duplicate(error)
+    }
+    fixture_fail("expected duplicate key rejection")
+    return Ok(void)
+}
+
+fn check_oversized_rows(rows: MysqlRows, both: bool) -> void {
+    require("packet boundary result count", rows.row_count() == (if both { 2 } else { 1 }))
+    let a = rows.get_bytes(0, 0) orelse {
+        fixture_fail("missing full packet cell")
+        return
+    }
+    require("exact packet with terminator", a.len() == MAX_PACKET - 4 && a.at(a.len() - 1) == Some(97 as u8))
+    if both {
+        let b = rows.get_bytes(1, 0) orelse {
+            fixture_fail("missing continued packet cell")
+            return
+        }
+        require("continued row", b.len() == MAX_PACKET - 3 && b.at(b.len() - 1) == Some(98 as u8))
+    }
+}
+
+fn exact_boundary(client: MysqlClient) -> Result[MysqlRows, MysqlError] {
+    let arena = ArenaMgr.create(67108864)
+    defer arena.destroy()
+    let rows = UnsafeCell[Option[MysqlRows]].create(None)
+    with (mem: arena) {
+        let sql = bytes(MAX_PACKET - 1)
+        defer sql.destroy()
+        fill(sql, 113, MAX_PACKET - 1)
+        let large = sql.to_str() catch |_| {
+            fixture_fail("create boundary SQL")
+            ""
+        }
+        rows.set(Some(try client.query(large)))
+    }
+    return Ok(rows.get() orelse { return Err(test_error("missing boundary rows")) })
+}
+
+fn scoped_connect(port: i64) -> Result[MysqlClient, MysqlError] {
+    let arena = ArenaMgr.create(262144)
+    defer arena.destroy()
+    let client = UnsafeCell[Option[MysqlClient]].create(None)
+    with (mem: arena) {
+        client.set(Some(try MysqlClient.connect("127.0.0.1", port, config(true, true))))
+    }
+    return Ok(client.get() orelse { return Err(test_error("missing scoped client")) })
+}
+
+fn native_client(port: i64) -> Result[void, MysqlError] {
+    let mut client = try scoped_connect(port)
+    defer { client.close() catch |_| {} }
+    try client.ping()
+    try client.begin()
+    require("transaction started", client.transaction_status() == MysqlTxStatus.InTransaction)
+    let write = try client.exec("INSERT INTO tck_keys VALUES (42)")
+    require("affected rows and insert ID", write.affected_rows == 7 && write.last_insert_id == 42)
+    try duplicate_text(client)
+    require("duplicate keeps open transaction", client.is_open() && client.transaction_status() == MysqlTxStatus.InTransaction)
+    try client.rollback()
+    require("rollback to idle", client.transaction_status() == MysqlTxStatus.Idle)
+    try check_multi(client, true)
+    let params = Vec[MysqlParam].with_capacity(4)
+    defer params.destroy()
+    let blob = from_hex("6100620d0a63")
+    defer blob.destroy()
+    try check_rotation(client, params, blob, true)
+    let large = try exact_boundary(client)
+    defer large.destroy()
+    check_oversized_rows(large, true)
+    let wrap = try client.query("SELECT wrap")
+    defer wrap.destroy()
+    require("packet sequence wrapped", wrap.row_count() == 260 && wrap.get_str(259, 0) == Some("7"))
+    try sentinel(client)
+    try client.close()
+    require("closed client", !client.is_open() && client.transaction_status() == MysqlTxStatus.Closed)
+    return Ok(void)
+}
+
+fn rejected_login(port: i64, tls: bool) -> Result[void, MysqlError] {
+    let settings = config(true, true)
+    let mut client = (if tls {
+        MysqlClient.connect_tls("127.0.0.1", port, settings, TlsClientConfig.create("localhost"))
+    } else {
+        MysqlClient.connect("127.0.0.1", port, settings)
+    }) catch |error| {
+        require("TLS refusal or plaintext full authentication rejected", error.kind ==
+            (if tls { MysqlErrorKind.TlsRefused } else { MysqlErrorKind.Authentication }))
+        return Ok(void)
+    }
+    client.close() catch |_| {}
+    fixture_fail("login should have failed")
+    return Ok(void)
+}
+
+fn sweep_operations(port: i64, params: Vec[MysqlParam], blob: ByteBuffer) -> Result[void, MysqlError] {
+    let mut client = try MysqlClient.connect("127.0.0.1", port, config(true, true))
+    defer { client.close() catch |_| {} }
+    sweep_commands(client, params, blob) catch |error| {
+        require("OOM disconnects immediately", !client.is_open())
+        return Err(error)
+    }
+    return Ok(void)
+}
+
+fn sweep_commands(client: MysqlClient, params: Vec[MysqlParam], blob: ByteBuffer) -> Result[void, MysqlError] {
+    try check_multi(client, false)
+    try check_rotation(client, params, blob, false)
+    try duplicate_text(client)
+    return sentinel(client)
+}
+
+fn sweep(mgr: TaskMgr, ready: Channel) -> void {
+    let params = Vec[MysqlParam].with_capacity(4)
+    defer params.destroy()
+    let blob = from_hex("6100620d0a63")
+    defer blob.destroy()
+    let mut point = 0
+    while point < 2048 {
+        let port = launch(mgr, ready, 5)
+        let before = audit()
+        unsafe { keel_rt_audit_oom_arm(point) }
+        let outcome = sweep_operations(port, params, blob)
+        unsafe { keel_rt_audit_oom_disarm() }
+        let hit = unsafe { keel_rt_audit_oom_hits() }
+        join_peer(mgr)
+        balanced(before)
+        outcome catch |error| {
+            require("sweep reported the injected allocation failure", hit == 1 && error.kind == MysqlErrorKind.OutOfMemory)
+            point += 1
+            continue
+        }
+        require("sweep ended past the last fallible allocation", point > 100 && hit == 0)
+        println("MySQL OOM sweep passed at " ++ fmt_i64(point) ++ " allocation points")
+        return
+    }
+    fixture_fail("MySQL OOM sweep did not finish")
+}
+
+fn require_closed[T](outcome: Result[T, MysqlError], label: String) -> void {
+    outcome catch |error| {
+        require(label, error.kind == MysqlErrorKind.Closed)
+        return
+    }
+    fixture_fail(label)
+}
+
+fn stale_statement(mgr: TaskMgr, ready: Channel) -> Result[void, MysqlError] {
+    unsafe { keel_mem_set_sanitize(true) }
+    defer { unsafe { keel_mem_set_sanitize(false) } }
+    let first_port = launch(mgr, ready, 6)
+    let mut first = try MysqlClient.connect("127.0.0.1", first_port, config(true, true))
+    defer { first.close() catch |_| {} }
+    let first_alias = first
+    let mut stmt = try first.prepare(SELECT_ONE)
+    defer { stmt.close() catch |_| {} }
+    try first.close()
+    join_peer(mgr)
+    require("closed client aliases are invalid", !first_alias.is_open())
+
+    let replacement_port = launch(mgr, ready, 2)
+    let mut replacement = try MysqlClient.connect("127.0.0.1", replacement_port, config(true, true))
+    defer { replacement.close() catch |_| {} }
+    let params = Vec[MysqlParam].create()
+    defer params.destroy()
+    require_closed(stmt.query(params), "stale statement query returns Closed")
+    require_closed(stmt.exec(params), "stale statement exec returns Closed")
+    require_closed(stmt.close(), "stale statement close returns Closed")
+    try select_one(replacement)
+    try sentinel(replacement)
+    try replacement.close()
+    join_peer(mgr)
+    return Ok(void)
+}
+
+fn invalid_diagnostic(port: i64) -> Result[void, MysqlError] {
+    let mut client = try MysqlClient.connect("127.0.0.1", port, config(true, true))
+    defer { client.close() catch |_| {} }
+    let _unexpected = client.exec("INSERT INTO tck_keys VALUES (1)") catch |error| {
+        defer error.destroy()
+        require("invalid UTF-8 keeps the ERR classification", error.kind == MysqlErrorKind.Server &&
+            error.code == 1062 && error.sqlstate == "23000")
+        require("invalid diagnostic leaves session open", client.is_open())
+        try sentinel(client)
+        try client.close()
+        require("diagnostic message uses a safe fallback", error.message == "MySQL server returned an invalid diagnostic message")
+        require("diagnostic remains readable after close", error.sqlstate == "23000")
+        return Ok(void)
+    }
+    return Err(test_error("expected invalid UTF-8 diagnostic"))
+}
+
+fn terminal_call_error(port: i64, refresh_ok: bool) -> Result[void, MysqlError] {
+    let mut client = try MysqlClient.connect("127.0.0.1", port, config(true, true))
+    defer { client.close() catch |_| {} }
+    try client.begin()
+    require("CALL starts inside a transaction", client.transaction_status() == MysqlTxStatus.InTransaction)
+    let _unexpected = client.exec("CALL commit_then_signal()") catch |error| {
+        defer error.destroy()
+        require("CALL returns its original SIGNAL", error.kind == MysqlErrorKind.Server &&
+            error.code == 1644 && error.sqlstate == "45000")
+        if refresh_ok {
+            require("transaction status reflects the CALL commit", client.transaction_status() == MysqlTxStatus.Idle)
+            return sentinel(client)
+        }
+        require("failed status refresh closes the session", !client.is_open() &&
+            client.transaction_status() == MysqlTxStatus.Closed)
+        return Ok(void)
+    }
+    return Err(test_error("expected a terminal CALL error"))
+}
+
+fn run_loopback() -> Result[void, MysqlError] {
+    let ready = Channel.create(1)
+    defer ready.destroy()
+    let mgr = TaskMgr.isolated(1, 1)
+    defer mgr.destroy()
+    let before = audit()
+    let native = launch(mgr, ready, 1)
+    try native_client(native)
+    join_peer(mgr)
+    balanced(before)
+    let caching = launch(mgr, ready, 2)
+    {
+        let mut client = try MysqlClient.connect("127.0.0.1", caching, config(true, true))
+        defer { client.close() catch |_| {} }
+        try select_one(client)
+        try sentinel(client)
+    }
+    join_peer(mgr)
+    balanced(before)
+    try rejected_login(launch(mgr, ready, 3), false)
+    join_peer(mgr)
+    try rejected_login(launch(mgr, ready, 4), true)
+    join_peer(mgr)
+    balanced(before)
+    try stale_statement(mgr, ready)
+    balanced(before)
+    try invalid_diagnostic(launch(mgr, ready, 7))
+    join_peer(mgr)
+    balanced(before)
+    try terminal_call_error(launch(mgr, ready, 8), true)
+    join_peer(mgr)
+    try terminal_call_error(launch(mgr, ready, 9), false)
+    join_peer(mgr)
+    balanced(before)
+    sweep(mgr, ready)
+    balanced(before)
+    return Ok(void)
+}
+
+fn twin_duplicate(client: MysqlClient) -> Result[void, MysqlError] {
+    let mut stmt = try client.prepare(INSERT_SQL)
+    defer { stmt.close() catch |_| {} }
+    let params = Vec[MysqlParam].with_capacity(1)
+    defer params.destroy()
+    params.push(MysqlParam.Int(1))
+    let _write = stmt.exec(params) catch |error| {
+        try check_duplicate(error)
+        require("prepared duplicate keeps session open", client.is_open())
+        try stmt.close()
+        return Ok(void)
+    }
+    fixture_fail("expected prepared statement error")
+    return Ok(void)
+}
+
+fn twin_commit(client: MysqlClient) -> Result[void, MysqlError] {
+    try client.begin()
+    require("commit exchange starts in a transaction", client.transaction_status() == MysqlTxStatus.InTransaction)
+    let write = try client.exec("INSERT INTO tck_keys VALUES (1)")
+    require("transactional insert affected one row", write.affected_rows == 1)
+    client.commit() catch |error| {
+        require("lost COMMIT reply closes session", !client.is_open() && client.transaction_status() == MysqlTxStatus.Closed)
+        require("COMMIT error is a transport error", error.kind == MysqlErrorKind.Network(NetErr.IoFailed))
+        return Ok(void)
+    }
+    fixture_fail("expected lost COMMIT reply")
+    return Ok(void)
+}
+
+fn twin_prepared_pair(client: MysqlClient) -> Result[void, MysqlError] {
+    let params = Vec[MysqlParam].with_capacity(2)
+    defer params.destroy()
+    let blob = from_hex("6100620d0a63")
+    defer blob.destroy()
+    let mut position = 0
+    while position < 2 {
+        let mut stmt = try client.prepare("SELECT ? AS first, ? AS second")
+        defer { stmt.close() catch |_| {} }
+        params.clear()
+        params.push(if position == 0 { MysqlParam.Null } else { MysqlParam.Blob(blob) })
+        params.push(if position == 1 { MysqlParam.Null } else { MysqlParam.Blob(blob) })
+        let rows = try stmt.query(params)
+        defer rows.destroy()
+        let cell = rows.get_bytes(0, 1 - position) orelse {
+            fixture_fail("missing prepared binary cell")
+            return Ok(void)
+        }
+        require("prepared NULL and blob", rows.is_null(0, position) && cell.eq(blob))
+        try stmt.close()
+        position += 1
+    }
+    return Ok(void)
+}
+
+fn truncated(port: i64) -> Result[void, MysqlError] {
+    let mut client = MysqlClient.connect("127.0.0.1", port, config(false, false)) catch |error| {
+        require("truncated login failed at transport", error.kind == MysqlErrorKind.Network(NetErr.IoFailed))
+        return Ok(void)
+    }
+    defer { client.close() catch |_| {} }
+    truncation_commands(client) catch |error| {
+        require("truncated result failed at transport", error.kind == MysqlErrorKind.Network(NetErr.IoFailed))
+        require("truncation disconnected the client", !client.is_open())
+        return Ok(void)
+    }
+    fixture_fail("expected a truncated reply")
+    return Ok(void)
+}
+
+fn truncation_commands(client: MysqlClient) -> Result[void, MysqlError] {
+    try select_one(client)
+    return sentinel(client)
+}
+
+fn external_twin(name: String, port: i64) -> Result[void, MysqlError] {
+    if name == "truncate" { return truncated(port) }
+    let mut client = try MysqlClient.connect("127.0.0.1", port, config(name == "mysql.multi_result_set", false))
+    defer { client.close() catch |_| {} }
+    if name == "mysql.handshake_and_query" || name == "mysql.caching_sha2_auth" {
+        try select_one(client)
+    } else if name == "mysql.multi_result_set" {
+        try check_multi(client, true)
+    } else if name == "mysql.prepared_null_binary_rotation" {
+        let params = Vec[MysqlParam].with_capacity(4)
+        defer params.destroy()
+        let blob = from_hex("6100620d0a63")
+        defer blob.destroy()
+        try check_rotation(client, params, blob, true)
+    } else if name == "mysql.prepared_null_binary" {
+        try twin_prepared_pair(client)
+    } else if name == "mysql.packet_16mb_boundary" {
+        let rows = try client.query("SELECT payload")
+        defer rows.destroy()
+        check_oversized_rows(rows, true)
+    } else if name == "mysql.duplicate_key_recovery" {
+        try twin_duplicate(client)
+    } else if name == "mysql.commit_disconnect_ambiguity" {
+        return twin_commit(client)
+    } else {
+        return Err(test_error("unknown MySQL twin"))
+    }
+    return sentinel(client)
+}
+
+fn cli_port(text: String) -> i64 {
+    require("expected MySQL port", text.len > 0 && text.len <= 5)
+    let mut port = 0
+    let mut i = 0
+    while i < text.len {
+        let digit = unsafe { keel_str_byte_at(text, i) } - 48
+        require("numeric MySQL port", digit >= 0 && digit <= 9)
+        port = port * 10 + digit
+        i += 1
+    }
+    require("valid MySQL port", port > 0 && port <= 65535)
+    return port
+}
+
+fn real_check(port: i64, ca: String) -> Result[void, MysqlError] {
+    let tls = TlsClientConfig.create("localhost").with_ca(ca)
+    let mut client = try MysqlClient.connect_tls("127.0.0.1", port, config(true, true), tls)
+    defer { client.close() catch |_| {} }
+    try select_one(client)
+    try check_multi(client, true)
+    try twin_prepared_pair(client)
+    try real_matrix(client)
+    try real_statement_loop(client)
+    try real_transactions(client)
+    let rows = try client.query("SELECT CAST(REPEAT('a', 16777211) AS BINARY) AS payload")
+    defer rows.destroy()
+    check_oversized_rows(rows, false)
+    try sentinel(client)
+    return Ok(void)
+}
+
+fn real_matrix(client: MysqlClient) -> Result[void, MysqlError] {
+    let _charset = try client.exec("SET NAMES utf8mb4")
+    let _create = try client.exec("CREATE TEMPORARY TABLE tck_types (utf8 VARCHAR(32), u64 BIGINT UNSIGNED, exact_value DECIMAL(30,10), recorded_at DATETIME(6), document JSON, payload BLOB)")
+    let _insert = try client.exec("INSERT INTO tck_types VALUES ('MySQL 🐬', 18446744073709551615, 12345678901234567890.1234567890, '2026-01-02 03:04:05.123456', JSON_OBJECT('city', '東京'), X'610062ff')")
+    let sql = "SELECT utf8,u64,exact_value,recorded_at,document,payload FROM tck_types"
+    let rows = try client.query(sql)
+    defer rows.destroy()
+    try real_matrix_cells(rows)
+    let mut statement = try client.prepare(sql)
+    defer { statement.close() catch |_| {} }
+    let params = Vec[MysqlParam].create()
+    defer params.destroy()
+    let binary = try statement.query(params)
+    defer binary.destroy()
+    try real_matrix_cells(binary)
+    return Ok(void)
+}
+
+fn real_matrix_cells(rows: MysqlRows) -> Result[void, MysqlError] {
+    require("type matrix columns", rows.col_count() == 6 && rows.row_count() == 1)
+    require("utf8mb4", rows.get_str(0, 0) == Some("MySQL 🐬"))
+    require("unsigned bigint", rows.get_str(0, 1) == Some("18446744073709551615"))
+    require("exact decimal", rows.get_str(0, 2) == Some("12345678901234567890.1234567890"))
+    require("datetime microseconds", rows.get_str(0, 3) == Some("2026-01-02 03:04:05.123456"))
+    require("JSON UTF-8", rows.get_str(0, 4) == Some("{\"city\": \"東京\"}"))
+    let expected = from_hex("610062ff")
+    defer expected.destroy()
+    let blob = rows.get_bytes(0, 5) orelse { return Err(test_error("missing type-matrix blob")) }
+    require("native binary cell", blob.eq(expected))
+    return Ok(void)
+}
+
+fn real_statement_loop(client: MysqlClient) -> Result[void, MysqlError] {
+    let params = Vec[MysqlParam].with_capacity(1)
+    defer params.destroy()
+    params.push(MysqlParam.Text("prepared 東京"))
+    let mut iteration = 0
+    while iteration < 50 {
+        let mut stmt = try client.prepare("SELECT ? AS value")
+        defer { stmt.close() catch |_| {} }
+        let rows = try stmt.query(params)
+        defer rows.destroy()
+        require("prepared loop utf8", rows.get_str(0, 0) == Some("prepared 東京"))
+        try stmt.close()
+        iteration += 1
+    }
+    params.clear()
+    params.push(MysqlParam.Float(1.25))
+    let mut stmt = try client.prepare("SELECT ?, CAST(1.125 AS FLOAT), CAST('-34:05:06.120000' AS TIME(6)), DATE '2026-01-02'")
+    defer { stmt.close() catch |_| {} }
+    let rows = try stmt.query(params)
+    defer rows.destroy()
+    require("double and float binary decode", rows.get_str(0, 0) == Some("1.25") && rows.get_str(0, 1) == Some("1.125"))
+    require("binary TIME and DATE", rows.get_str(0, 2) == Some("-34:05:06.120000") && rows.get_str(0, 3) == Some("2026-01-02"))
+    return Ok(void)
+}
+
+fn real_transactions(client: MysqlClient) -> Result[void, MysqlError] {
+    let _create = try client.exec("CREATE TEMPORARY TABLE tck_keys(id INT PRIMARY KEY)")
+    let mut stmt = try client.prepare(INSERT_SQL)
+    defer { stmt.close() catch |_| {} }
+    let params = Vec[MysqlParam].with_capacity(1)
+    defer params.destroy()
+    params.push(MysqlParam.Int(1))
+    try client.begin()
+    let inserted = try stmt.exec(params)
+    require("prepared write affected_rows", inserted.affected_rows == 1)
+    try client.commit()
+    require("committed transaction became idle", client.transaction_status() == MysqlTxStatus.Idle)
+    let _duplicate = stmt.exec(params) catch |error| {
+        if error.kind != MysqlErrorKind.Server { return Err(error) }
+        defer error.destroy()
+        require("real duplicate server error", error.code == 1062 && error.sqlstate == "23000" && client.is_open())
+        try stmt.close()
+        let matched = try client.exec("UPDATE tck_keys SET id = 1 WHERE id = 1")
+        require("CLIENT_FOUND_ROWS reports matched rows", matched.affected_rows == 1)
+        return sentinel(client)
+    }
+    return Err(test_error("expected a real duplicate key error"))
+}
+
+fn real_full_auth(port: i64, ca: String) -> Result[void, MysqlError] {
+    let mut settings = config(false, false)
+    settings.user = "tck_full"
+    let muted = MysqlClient.connect("127.0.0.1", port, settings)
+    let mut unexpected = muted catch |error| {
+        require("uncached user requires TLS", error.kind == MysqlErrorKind.Authentication)
+        let tls = TlsClientConfig.create("localhost").with_ca(ca)
+        let mut client = try MysqlClient.connect_tls("127.0.0.1", port, settings, tls)
+        defer { client.close() catch |_| {} }
+        try select_one(client)
+        try sentinel(client)
+        return Ok(void)
+    }
+    unexpected.close() catch |_| {}
+    return Err(test_error("expected full authentication on a fresh user"))
+}
+
+fn external_check(name: String, port: i64) -> Result[void, MysqlError] {
+    if name == "real" { return real_check(port, unsafe { keel_argv(3) }) }
+    if name == "real-full-auth" { return real_full_auth(port, unsafe { keel_argv(3) }) }
+    return external_twin(name, port)
+}
+
+fn tls_abort_command(client: MysqlClient) -> Result[void, MysqlError] {
+    let arena = ArenaMgr.create(524288)
+    defer arena.destroy()
+    with (mem: arena) {
+        let data = bytes(131072)
+        defer data.destroy()
+        fill(data, 113, 131072)
+        let sql = data.to_str() catch |_| {
+            fixture_fail("allocate TLS test command")
+            ""
+        }
+        let start = monotonic_now_ns()
+        // Allocate the query, packet header, and first chunk. Fail when the
+        // sender tries to allocate the next chunk after making wire progress.
+        unsafe { keel_rt_audit_oom_arm(6) }
+        let outcome = client.exec(sql)
+        unsafe { keel_rt_audit_oom_disarm() }
+        let elapsed = monotonic_now_ns() - start
+        outcome catch |error| {
+            defer error.destroy()
+            require("mid-command TLS OOM is reported", error.kind == MysqlErrorKind.OutOfMemory &&
+                (unsafe { keel_rt_audit_oom_hits() }) == 1)
+            require("fatal TLS cleanup is immediate", elapsed < 1000000000 && !client.is_open())
+            return Ok(void)
+        }
+    }
+    return Err(test_error("expected a TLS command allocation failure"))
+}
+
+fn tls_close_trial(port: i64, ca: String, aborting: bool) -> Result[void, MysqlError] {
+    let settings = TlsClientConfig.create("localhost").with_ca(ca)
+    let mut client = try MysqlClient.connect_tls("127.0.0.1", port, config(true, true), settings)
+    defer { client.close() catch |_| {} }
+    if aborting { try tls_abort_command(client) }
+    return client.close()
+}
+
+fn run_tls_close(ca: String) -> Result[void, MysqlError] {
+    let ready = Channel.create(1)
+    defer ready.destroy()
+    let mgr = TaskMgr.isolated(1, 1)
+    defer mgr.destroy()
+    let before = audit()
+    let mut mode = 10
+    while mode <= 11 {
+        let port = launch(mgr, ready, mode)
+        let result = tls_close_trial(port, ca, mode == 10)
+        ready.send(1) catch |_| { fixture_fail("release non-reading TLS peer") }
+        join_peer(mgr)
+        try result
+        balanced(before)
+        mode += 1
+    }
+    return Ok(void)
+}
+
+fn run_cli() -> Result[void, MysqlError] {
+    let count = unsafe { keel_argc() }
+    if count == 1 { return run_loopback() }
+    let name = unsafe { keel_argv(1) }
+    if name == "tls-abort" {
+        require("provide TLS CA, certificate, and key paths", count == 5)
+        return run_tls_close(unsafe { keel_argv(2) })
+    }
+    return external_check(name, cli_port(unsafe { keel_argv(2) }))
+}
+
+fn main() -> i64 {
+    let before = audit()
+    run_cli() catch |error| {
+        defer error.destroy()
+        println(error.message)
+        return 1
+    }
+    balanced(before)
+    println("x.mysql PASS")
+    return 0
+}
