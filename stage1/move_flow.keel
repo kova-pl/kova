@@ -3,6 +3,7 @@ package keelc_stage1
 import runtime_abi
 import state
 import native_cleanup
+import hir_cfg
 
 fn move_flow_start(st: CompilerState) {
     let graph: i64 = ivec_new()
@@ -185,6 +186,7 @@ fn flow_pattern_match_end(st: CompilerState, match_graph: i64, routes: i64) {
 }
 
 const FLOW_USING: i64 = 4
+const FLOW_EXIT_UNKNOWN: i64 = -1
 
 fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
     let graph: i64 = read_state_cell(st.move_flow)
@@ -423,6 +425,7 @@ fn flow_defer_start(st: CompilerState) -> i64 {
     let _parent: i64 = ivec_push(cleanup, ivec_get(graph, 7))
     let _current: i64 = ivec_push(cleanup, flow_current(st))
     let _loop: i64 = ivec_push(cleanup, ivec_get(graph, 4))
+    let _on_error = ivec_push(cleanup, 0)
     ivec_set(graph, 7, cleanup)
     ivec_set(graph, 4, 0)
     flow_select(st, entry)
@@ -451,21 +454,45 @@ fn flow_defer_finish(st: CompilerState, cleanup: i64) {
     ivec_set(graph, 6, count + 1)
 }
 
-fn flow_run_defers(st: CompilerState, base: i64) {
-    let graph: i64 = read_state_cell(st.move_flow)
-    let cleanups: i64 = ivec_get(graph, 5)
-    let mut i: i64 = flow_defer_count(st)
+fn flow_defer_is_error_only(cleanup: i64) -> bool {
+    return ivec_get(cleanup, 8) != 0
+}
+
+fn flow_capture_assignment(st: CompilerState, id: i64) {
+    let graph = read_state_cell(st.move_flow)
+    if graph != 0 && id >= 0 {
+        flow_capture_read(graph, id, ivec_get(st.var_positions, id))
+    }
+}
+
+fn flow_run_defers_for(st: CompilerState, base: i64, reason: i64) {
+    let graph = read_state_cell(st.move_flow)
+    let cleanups = ivec_get(graph, 5)
+    let mut i = flow_defer_count(st)
     while i > base {
         i -= 1
-        flow_step(st, flow_node(graph, 5, ivec_get(cleanups, i), -1))
+        let cleanup = ivec_get(cleanups, i)
+        let on_error = flow_defer_is_error_only(cleanup)
+        if !on_error || reason != HIR_EXIT_NORMAL {
+            let op = if on_error && reason == FLOW_EXIT_UNKNOWN { 12 } else { 5 }
+            flow_step(st, flow_node(graph, op, cleanup, -1))
+        }
+    }
+}
+
+fn flow_run_defers(st: CompilerState, base: i64) {
+    flow_run_defers_for(st, base, HIR_EXIT_NORMAL)
+}
+
+fn flow_scope_exit_for(st: CompilerState, base: i64, reason: i64) {
+    if flow_defer_count(st) > base {
+        flow_run_defers_for(st, base, reason)
+        ivec_set(read_state_cell(st.move_flow), 6, base)
     }
 }
 
 fn flow_scope_exit(st: CompilerState, base: i64) {
-    if flow_defer_count(st) > base {
-        flow_run_defers(st, base)
-        ivec_set(read_state_cell(st.move_flow), 6, base)
-    }
+    flow_scope_exit_for(st, base, HIR_EXIT_NORMAL)
 }
 
 struct MoveAnalysis {
@@ -532,8 +559,9 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
         } else if moved == 2 {
             states = 4
         }
-        if op == 5 {
-            states = defer_move_states(st, analysis, ivec_get(node, 1), moved)
+        if op == 5 || op == 12 {
+            let deferred = defer_move_states(st, analysis, ivec_get(node, 1), moved)
+            states = if op == 12 { states | deferred } else { deferred }
         } else if ivec_get(node, 1) == analysis.binding {
             if op == 1 && moved == 1 {
                 let code = if analysis.obligation == FLOW_USING { "E0910" } else { "E0208" }

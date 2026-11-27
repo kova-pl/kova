@@ -1,0 +1,55 @@
+import std.task.{TaskMgr}
+
+extern "c" fn keel_task_cancel_current()
+extern "c" fn keel_task_is_canceled() -> bool
+
+fn fail() -> Result[i64, i64] { return Err(9) }
+
+fn explicit(should_fail: bool) -> Result[i64, i64] {
+    let prefix = "explicit"
+    defer println(prefix)
+    errdefer { println("rollback explicit") }
+    if should_fail { return Err(3) }
+    return Ok(1)
+}
+
+fn forwarded() -> Result[i64, i64] {
+    errdefer println("rollback try")
+    return Ok(try fail())
+}
+
+fn tail() -> Result[i64, i64] {
+    errdefer println("rollback tail")
+    fail()
+}
+
+fn ordinary() {
+    errdefer println("unexpected success rollback")
+    println("normal exit")
+}
+
+fn worker() {
+    errdefer println("rollback cancel")
+    unsafe { keel_task_cancel_current() }
+    assert(unsafe { keel_task_is_canceled() })
+}
+
+fn main() {
+    assert_eq(match explicit(false) { Ok(value) => value, Err(_) => 0 }, 1)
+    assert_eq(match explicit(true) { Ok(_) => 0, Err(value) => value }, 3)
+    assert_eq(match forwarded() { Ok(_) => 0, Err(value) => value }, 9)
+    assert_eq(match tail() { Ok(_) => 0, Err(value) => value }, 9)
+    ordinary()
+    let trapped = isolate(|| -> void {
+        defer println("outer trap cleanup")
+        errdefer println("rollback trap")
+        defer println("inner trap cleanup")
+        assert_msg(false, "abort body")
+    })
+    assert(match trapped { Err(_) => true, Ok(_) => false })
+    let tasks = TaskMgr.local(2)
+    defer tasks.destroy()
+    let spawned = tasks.spawn(|| { worker() })
+    assert(match spawned { Ok(_) => true, Err(_) => false })
+    assert(tasks.join(0))
+}

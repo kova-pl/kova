@@ -1703,7 +1703,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     if peek_kind(st) == 123 {
         let prior: i64 = read_state_cell(st.expected_expr_ty)
         write_state_cell(st.expected_expr_ty, ret)
-        tail = parse_block(st, true)
+        tail = parse_block_body(st, true, true)
         write_state_cell(st.expected_expr_ty, prior)
     } else {
         tail = parse_expected(st, ret)
@@ -2929,10 +2929,11 @@ fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: Stri
         if !can_widen_error(st, target, err) {
             result = convert_try_result(st, pos, ty, target, operand)
         }
+        result = cleanup_exit_value(st, 0, get_last_ty(st), result)
         set_last_ty(st, type_component(st, ty, 0))
         flow_value_use(st, operand_pos, operand, ty, 9)
         let success: i64 = flow_split(st, "")
-        flow_run_defers(st, 0)
+        flow_run_defers_for(st, 0, HIR_EXIT_ERROR)
         flow_exit_bindings(st, 0, pos)
         flow_select(st, success)
     }
@@ -2968,7 +2969,11 @@ fn lower_try_option(st: CompilerState, pos: i64, operand: String) -> String {
         " (bool 1)) (default (bool 0)))"
     let success: i64 = flow_split(st, present)
     emit_control(st, "IF (un ! " ++ present ++ ")", " (if (un ! " ++ present ++ ") (block")
-    flow_run_defers(st, 0)
+    flow_run_defers_for(st, 0, HIR_EXIT_ERROR)
+    let flags = errdefer_statements(st, 0, "(bool 1)")
+    if !str_eq(flags, "") {
+        emit_stmt(st, "EXPR", "expr", " (with_expr void none (block" ++ flags ++ "))")
+    }
     flow_exit_bindings(st, 0, pos)
     emit_stmt(st, "RET", "ret", " (wrap none " ++ ty_to_kir(st, ret) ++ ")")
     emit_control(st, "ENDIF", "))")
@@ -4174,6 +4179,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let name: String = peek_text(st)
     advance(st)
     let id: i64 = lookup_var(st, name)
+    flow_capture_assignment(st, id)
     record_closure_capture(st, id)
     if id >= 0 && read_state_cell(st.closure_base) != 0 && id < read_state_cell(st.closure_base) {
         report_error_at(st, pos, "E0203", "cannot mutate `" ++ name ++
@@ -4295,25 +4301,40 @@ fn parse_assignment(st: CompilerState, op: i64) {
     }
 }
 
-fn parse_defer_stmt(st: CompilerState) {
-    let depth: i64 = read_state_cell(st.loop_depth)
-    let return_ty: i64 = read_state_cell(st.return_ty)
-    let cleanup: i64 = flow_defer_start(st)
+fn parse_defer_stmt(st: CompilerState, on_error: bool) {
+    let depth = read_state_cell(st.loop_depth)
+    let return_ty = read_state_cell(st.return_ty)
+    let cleanup = flow_defer_start(st)
+    let native = on_error || read_state_cell(st.unwind_defers) != 0
+    let mode = read_state_cell(st.inline_mode)
+    let mut previous = 0
     write_state_cell(st.loop_depth, 0)
     write_state_cell(st.return_ty, -2)
-    emit_control(st, "DEFER", " (defer (block")
+    if native {
+        write_state_cell(st.inline_mode, 1)
+        previous = begin_capture(st)
+    } else {
+        emit_control(st, "DEFER", " (defer (block")
+    }
     if peek_kind(st) == 123 {
         let _body: String = parse_block(st, false)
     } else {
-        let pos: i64 = cur_pos(st)
-        let value: String = parse_expected(st, -1)
+        let pos = cur_pos(st)
+        let value = parse_expected(st, -1)
         check_discard(st, pos, value, get_last_ty(st))
         emit_stmt(st, "EXPR", "expr", " " ++ value)
     }
-    emit_control(st, "ENDDEFER", "))")
+    if on_error { ivec_set(cleanup, 8, 1) }
     flow_defer_finish(st, cleanup)
     write_state_cell(st.return_ty, return_ty)
     write_state_cell(st.loop_depth, depth)
+    if native {
+        let body = end_capture(st, previous)
+        write_state_cell(st.inline_mode, mode)
+        emit_captured_defer(st, cleanup, body, on_error)
+    } else {
+        emit_control(st, "ENDDEFER", "))")
+    }
 }
 
 // A nonempty return value is the last expression of a value block.
@@ -4363,8 +4384,10 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         parse_let(st, using_slot)
         return ""
     }
-    if consume_kw(st, "defer") {
-        parse_defer_stmt(st)
+    if at_kw(st, "defer") || at_kw(st, "errdefer") {
+        let on_error = consume_kw(st, "errdefer")
+        if !on_error { advance(st) }
+        parse_defer_stmt(st, on_error)
         set_block_exit(st, false)
         return ""
     }
@@ -4460,6 +4483,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
             set_block_exit(st, true)
             return ""
         }
+        let mut cleanup_reason = HIR_EXIT_NORMAL
         let ret_ty: i64 = read_state_cell(st.return_ty)
         let inferring: bool = ret_ty == -3
         let must_tail: i64 = annotation_named(st, pos, "must_tail")
@@ -4491,7 +4515,9 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
                 let coerced: String = if inferring { value } else {
                     coerce_value(st, value_pos, ret_ty, value, "return")
                 }
-                emit_stmt(st, "RET", "ret", " " ++ coerced)
+                let result = if inferring { actual } else { ret_ty }
+                cleanup_reason = cleanup_result_reason(st, result, coerced)
+                emit_stmt(st, "RET", "ret", " " ++ cleanup_exit_value(st, 0, result, coerced))
             } else if ret_ty == -2 || actual != ret_ty || !must_tail_valid(st, value) {
                 report_error_at(st, pos, "E0819", "`@must_tail` requires a direct call with matching ABI and zero pending defers")
             } else {
@@ -4499,7 +4525,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
             }
         }
         if ret_ty != -2 {
-            flow_run_defers(st, 0)
+            flow_run_defers_for(st, 0, cleanup_reason)
             flow_exit_bindings(st, 0, pos)
         }
         flow_select(st, -1)
@@ -4638,6 +4664,10 @@ fn flow_transfer_return(st: CompilerState, pos: i64, value: String, ty: i64) {
 }
 
 fn parse_block(st: CompilerState, allow_tail: bool) -> String {
+    return parse_block_body(st, allow_tail, false)
+}
+
+fn parse_block_body(st: CompilerState, allow_tail: bool, returning: bool) -> String {
     if !expect_kind(st, 123, "`{` to open a block") {
         set_last_ty(st, -1)
         return ""
@@ -4658,7 +4688,13 @@ fn parse_block(st: CompilerState, allow_tail: bool) -> String {
         check_placement_escape(st, cur_pos(st) - 1, origin, depth)
         remember_placement(st, tail, origin)
     }
-    flow_scope_exit(st, cleanup_base)
+    let mut reason = HIR_EXIT_NORMAL
+    if returning && !str_eq(tail, "") {
+        let ty = get_last_ty(st)
+        reason = cleanup_result_reason(st, ty, tail)
+        tail = cleanup_exit_value(st, cleanup_base, ty, tail)
+    }
+    flow_scope_exit_for(st, cleanup_base, reason)
     flow_exit_bindings(st, base, cur_pos(st) - 1)
     restore_vars(st, base)
     write_state_cell(st.scope_depth, depth)
@@ -7277,7 +7313,7 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         }
         let old_suspend_scope: i64 = read_state_cell(st.suspend_scope)
         write_state_cell(st.suspend_scope, id)
-        let tail: String = parse_block(st, ret_ty != 3)
+        let tail: String = parse_block_body(st, ret_ty != 3, true)
         write_state_cell(st.suspend_scope, old_suspend_scope)
         write_state_cell(st.policy_scope, saved_policy)
         flow_exit_bindings(st, 0, cur_pos(st) - 1)
@@ -8294,7 +8330,9 @@ fn parse_activation_return(st: CompilerState, state: i64, pos: i64) {
     } else {
         let _unit = require_type(st, pos, result.ty, TY_VOID, "activation return")
     }
-    flow_activation_exit(st, state, result, pos)
+    let reason = cleanup_result_reason(st, result.ty, value)
+    value = cleanup_exit_value(st, result.defers, result.ty, value)
+    flow_activation_exit(st, state, result, pos, reason)
     if result.ty == TY_VOID && !empty {
         emit_stmt(st, "EXPR", "expr", " " ++ value)
     }
@@ -8308,8 +8346,8 @@ fn activation_result_assignment(result: IslandReturn, value: String) -> String {
     return " (var " ++ result.slot ++ ") (wrap some " ++ result.storage ++ " " ++ value ++ ")"
 }
 
-fn flow_activation_exit(st: CompilerState, state: i64, result: IslandReturn, pos: i64) {
-    flow_run_defers(st, result.defers)
+fn flow_activation_exit(st: CompilerState, state: i64, result: IslandReturn, pos: i64, reason: i64) {
+    flow_run_defers_for(st, result.defers, reason)
     flow_exit_bindings(st, ivec_get(result.frame, 2), pos)
     flow_link(st, flow_current(st), result.join)
     flow_select(st, -1)
@@ -8365,12 +8403,13 @@ fn lower_activation_try(st: CompilerState, state: i64, pos: i64, operand_pos: i6
     let ok_value = if ok == TY_VOID { "(void)" } else { "(var " ++ ok_name ++ ")" }
     let tag = if is_result { "ok" } else { "some" }
     let success = flow_split(st, "")
-    flow_activation_exit(st, state, activation, pos)
+    flow_activation_exit(st, state, activation, pos, HIR_EXIT_ERROR)
     flow_select(st, success)
     set_last_ty(st, ok)
     return "(match_expr " ++ ty_to_kir(st, ok) ++ " " ++ input ++
         " (arm " ++ tag ++ ":" ++ ok_name ++ ":" ++ ty_to_kir(st, ok) ++ " " ++ ok_value ++ ")" ++
-        " (arm " ++ failure ++ " (block (set" ++ activation_result_assignment(activation, returned) ++ ") (break))))"
+        " (arm " ++ failure ++ " (block" ++ errdefer_statements(st, activation.defers, "(bool 1)") ++
+        " (set" ++ activation_result_assignment(activation, returned) ++ ") (break))))"
 }
 
 fn activation_buffer_crosses(st: CompilerState, facts: i64) -> bool {
@@ -8467,7 +8506,7 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     write_state_cell(st.expected_expr_ty, result_ty)
     write_state_cell(st.inline_mode, 1)
     let previous = begin_capture(st)
-    let mut tail = parse_block(st, result_ty != TY_VOID)
+    let mut tail = parse_block_body(st, result_ty != TY_VOID, true)
     let exits = block_exits(st)
     if !str_eq(tail, "") {
         check_activation_result(st, cur_pos(st) - 2, get_last_ty(st))

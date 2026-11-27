@@ -1,6 +1,7 @@
 package keelc_stage1
 
 import kinds
+import hir_cfg
 import runtime_abi
 import state
 
@@ -11,6 +12,9 @@ const CLEANUP_ARMED_WORD: i64 = 5
 const CLEANUP_RECORD_BYTES: i64 = 48
 
 fn emit_cleanup_runtime(st: CompilerState) {
+    if read_state_cell(st.error_cleanup_used) != 0 && lookup_fn(st, "keel_task_is_canceled") < 0 {
+        emit_line(st, "EXT keel_task_is_canceled bool")
+    }
     if read_state_cell(st.cleanup_runtime) == 0 { return }
     emit_line(st, "EXT keel_cleanup_top i64")
     emit_line(st, "EXT keel_cleanup_push void i64 i32 (fnptr:((i64),(i32)):(void)) i64")
@@ -95,4 +99,168 @@ fn emit_using_cleanup(st: CompilerState, pos: i64, binding: i64) {
     emit_control(st, "ENDDEFER", "))")
     svec_set(st.var_using_records, binding, record)
     flow_defer_finish(st, flow_defer_start(st))
+}
+
+fn cleanup_error_name(cleanup: i64) -> String {
+    return "$cleanup.error." ++ i64_text(ivec_get(cleanup, 0))
+}
+
+fn errdefer_statements(st: CompilerState, base: i64, condition: String) -> String {
+    let cleanups = ivec_get(read_state_cell(st.move_flow), 5)
+    let out = buf_new()
+    let mut i = base
+    while i < flow_defer_count(st) {
+        let cleanup = ivec_get(cleanups, i)
+        if flow_defer_is_error_only(cleanup) {
+            buf_push_str(out, " (set (var " ++ cleanup_error_name(cleanup) ++ ") " ++ condition ++ ")")
+        }
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn cleanup_result_reason(st: CompilerState, ty: i64, value: String) -> i64 {
+    if aggregate_kind(st, ty) != AGG_RESULT || str_starts_with(value, "(wrap ok ") { return HIR_EXIT_NORMAL }
+    if str_starts_with(value, "(wrap err ") { return HIR_EXIT_ERROR }
+    return FLOW_EXIT_UNKNOWN
+}
+
+fn cleanup_exit_value(st: CompilerState, base: i64, ty: i64, value: String) -> String {
+    if read_state_cell(st.error_cleanup_used) == 0 || aggregate_kind(st, ty) != AGG_RESULT { return value }
+    let name = new_temporary(st)
+    let local = "(var " ++ name ++ ")"
+    let condition = "(match_expr bool " ++ local ++ " (arm err:_:" ++
+        ty_to_kir(st, type_component(st, ty, 1)) ++ " (bool 1)) (default (bool 0)))"
+    let flags = errdefer_statements(st, base, condition)
+    if str_eq(flags, "") { return value }
+    let kir = ty_to_kir(st, ty)
+    return "(with_expr " ++ kir ++ " none (block (let " ++ name ++ " " ++ kir ++ " " ++ value ++ ")" ++
+        flags ++ " (tail " ++ local ++ ")))"
+}
+
+fn cleanup_cancel_condition(st: CompilerState, error_flag: String) -> String {
+    write_state_cell(st.error_cleanup_used, 1)
+    return "(bin || (var " ++ error_flag ++ ") (call keel_task_is_canceled))"
+}
+
+fn cleanup_capture_bindings(st: CompilerState, cleanup: i64) -> i64 {
+    let bindings = ivec_new()
+    let references = ivec_get(cleanup, 3)
+    let mut i = 0
+    while i < ivec_get(cleanup, 4) {
+        if contains_number(references, ivec_get(st.var_positions, i)) {
+            // A normal KIR defer can read or update the original mutable local.
+            // A detached runtime callback can only retain a value snapshot.
+            if var_mutable(st, i) || !str_eq(using_record(st, i), "") { return 0 }
+            let _binding = ivec_push(bindings, i)
+        }
+        i += 1
+    }
+    return bindings
+}
+
+fn emit_defer_callback(st: CompilerState, captures: i64, body: String, on_error: bool) -> String {
+    let callback = "$unwind.cleanup." ++ new_temporary(st)
+    let env = "$unwind.env." ++ new_temporary(st)
+    let env_kir = "struct:" ++ env
+    let fields = buf_new()
+    let initializers = buf_new()
+    let locals = buf_new()
+    let mut i = 0
+    while i < ivec_len(captures) {
+        let binding = ivec_get(captures, i)
+        let field = "capture" ++ i64_text(i)
+        let kir = ty_to_kir(st, var_type(st, binding))
+        let name = var_kir_name(st, binding)
+        buf_push_str(fields, " " ++ field ++ ":" ++ kir)
+        buf_push_str(initializers, " " ++ field ++ "=(var " ++ name ++ ")")
+        buf_push_str(locals, "LET " ++ name ++ " " ++ kir ++ " (field (var $env) " ++ field ++ " " ++ i64_text(i) ++ ")\n")
+        i += 1
+    }
+    let mut entry = "FN " ++ callback ++ " void $record:i64 $reason:i32\n"
+    let mut snapshot = "(int 0)"
+    if ivec_len(captures) > 0 {
+        let _layout = svec_push(st.closure_structs, "STRUCT " ++ env ++ buf_as_str(fields))
+        snapshot = "(BOX_ALLOC (struct " ++ env ++ buf_as_str(initializers) ++ "))"
+        entry = entry ++ "LET $snapshot i64 (PTR_LOAD i64 (var $record)" ++ cleanup_field(CLEANUP_RESOURCE_WORD) ++ ")\n" ++
+            "LET $env " ++ env_kir ++ " (BOX_LOAD " ++ env_kir ++ " (var $snapshot))\n"
+    }
+    entry = entry ++ "EXPR (BOX_FREE (var $record))\n"
+    if ivec_len(captures) > 0 {
+        entry = entry ++ "EXPR (BOX_FREE (var $snapshot))\n" ++ buf_as_str(locals)
+    }
+    if on_error { entry = entry ++ "IF (bin != (var $reason) (scalar i32 0))\n" }
+    entry = entry ++ "EXPR (with_expr void none " ++ kir_block(body, "") ++ ")\n"
+    if on_error { entry = entry ++ "ENDIF\n" }
+    let _callback = svec_push(st.closure_functions, entry ++ "ENDFN")
+
+    write_state_cell(st.cleanup_runtime, 1)
+    let mark = new_temporary(st)
+    let record = new_temporary(st)
+    let data = new_temporary(st)
+    emit_stmt(st, "LET", "let", " " ++ mark ++ " i64 (call keel_cleanup_top)")
+    emit_stmt(st, "LET", "let", " " ++ record ++ " i64 (call malloc (int " ++ i64_text(CLEANUP_RECORD_BYTES) ++ "))")
+    emit_stmt(st, "LET", "let", " " ++ data ++ " i64 " ++ snapshot)
+    let missing_data = if ivec_len(captures) > 0 { " (bin == (var " ++ data ++ ") (int 0))" } else { " (bool 0)" }
+    let missing = "(bin || (bin == (var " ++ record ++ ") (int 0))" ++ missing_data ++ ")"
+    emit_control(st, "IF " ++ missing, " (if " ++ missing ++ " (block")
+    emit_stmt(st, "EXPR", "expr", " (BOX_FREE (var " ++ record ++ "))")
+    emit_stmt(st, "EXPR", "expr", " (BOX_FREE (var " ++ data ++ "))")
+    emit_stmt(st, "EXPR", "expr", " (call keel_trap (str \"cannot allocate defer cleanup record\"))")
+    emit_control(st, "ENDIF", "))")
+    emit_stmt(st, "EXPR", "expr", " (PTR_STORE i64 (var " ++ record ++ ")" ++ cleanup_field(CLEANUP_RESOURCE_WORD) ++
+        " (var " ++ data ++ "))")
+    // The callback owns the record, including when its error-only body is
+    // skipped. Register it as a defer and test the reason inside the callback.
+    emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_push (var " ++ record ++ ") (scalar i32 0)" ++
+        " (FN_ADDR (fnptr:((i64),(i32)):(void)) " ++ callback ++ ") (var " ++ record ++ "))")
+    return mark
+}
+
+fn emit_captured_defer(st: CompilerState, cleanup: i64, body: String, on_error: bool) {
+    let flag = cleanup_error_name(cleanup)
+    if on_error { emit_stmt(st, "LET", "let", " " ++ flag ++ " bool (bool 0)") }
+    let captures = cleanup_capture_bindings(st, cleanup)
+    let mark = if captures != 0 && !has_decl_flag(read_state_cell(st.current_fn_flags), 64) {
+        emit_defer_callback(st, captures, body, on_error)
+    } else {
+        ""
+    }
+    emit_control(st, "DEFER", " (defer (block")
+    if !str_eq(mark, "") {
+        let reason = if on_error {
+            "(ifexpr i32 (call keel_task_is_canceled) (scalar i32 3)" ++
+                " (ifexpr i32 (var " ++ flag ++ ") (scalar i32 1) (scalar i32 0)))"
+        } else {
+            "(scalar i32 0)"
+        }
+        if on_error { write_state_cell(st.error_cleanup_used, 1) }
+        emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_unwind_to (var " ++ mark ++ ") " ++ reason ++ ")")
+    } else {
+        let work = "(with_expr void none " ++ kir_block(body, "") ++ ")"
+        if on_error {
+            let condition = cleanup_cancel_condition(st, flag)
+            emit_control(st, "IF " ++ condition, " (if " ++ condition ++ " (block")
+            emit_stmt(st, "EXPR", "expr", " " ++ work)
+            emit_control(st, "ENDIF", "))")
+        } else {
+            emit_stmt(st, "EXPR", "expr", " " ++ work)
+        }
+    }
+    emit_control(st, "ENDDEFER", "))")
+}
+
+fn enable_unwind_defers(st: CompilerState) {
+    let mut pos = 0
+    while pos < ivec_len(st.tok_kinds) {
+        if ivec_get(st.tok_kinds, pos) == TOK_IDENT {
+            let word = token_text(st, pos)
+            if str_eq(word, "errdefer") || (str_eq(word, "using") && str_eq(token_text(st, pos + 1), "let")) ||
+                isolate_call_prefix(st, pos) > 0 {
+                write_state_cell(st.unwind_defers, 1)
+                return
+            }
+        }
+        pos += 1
+    }
 }
