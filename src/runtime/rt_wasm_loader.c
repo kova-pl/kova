@@ -18,6 +18,13 @@ typedef struct {
 } wasm_call_t;
 
 static wasm_call_t* active_call;
+static void* trap_slot;
+
+void* keel_wasm_take_trap_slot(void) {
+    void* slot = trap_slot;
+    trap_slot = NULL;
+    return slot;
+}
 
 int32_t keel_wasm_request_chunk(const char* id) {
     if (host_chunk_ready(id)) return 0;
@@ -29,6 +36,7 @@ int32_t keel_wasm_request_chunk(const char* id) {
 static void destroy_call(void* raw, keel_cleanup_reason_t reason) {
     wasm_call_t* call = raw;
     if (active_call == call) active_call = NULL;
+    if (reason == KEEL_CLEANUP_TRAP) trap_slot = call->slot;
     if (reason != KEEL_CLEANUP_NORMAL) keel_sl_coro_destroy(*(void**)call->slot);
     free(call);
 }

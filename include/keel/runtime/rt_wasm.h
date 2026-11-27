@@ -21,7 +21,8 @@ uint32_t keel_wasm_register_waker(void* async_frame, void (*resume_fn)(void*));
 /* Enqueue a live ID once. Duplicate, invalid, and consumed IDs are ignored. */
 void keel_wasm_wake(uint32_t waker_id);
 /* Resume the frames ready at entry, in wake order. Wakes from a callback
- * are queued for the next step. A recursive step returns 0. */
+ * are queued for the next step. A recursive step returns 0. A runtime trap
+ * aborts the current step, leaving unconsumed wakers queued for the next. */
 uint32_t keel_wasm_step(void);
 
 /* Returns NULL on exhaustion. Release storage through the same module. */

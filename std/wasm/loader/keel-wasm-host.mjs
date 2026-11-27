@@ -53,14 +53,29 @@ export function bindHost(memory, stack, live, loadChunk, runtime) {
     finally { stack.value = sp }
   }
 
+  let scheduled
+  function wake(waker) {
+    const rt = runtime()
+    rt.keel_wasm_wake(waker)
+    return scheduled ??= Promise.resolve().then(() => {
+      scheduled = undefined
+      for (;;) {
+        try {
+          if (!enter(rt.keel_wasm_step)) return
+        } catch (error) {
+          const slot = rt.keel_wasm_take_trap_slot() >>> 0
+          if (!slot) throw error
+          pending.get(slot)?.reject(error)
+        }
+      }
+    })
+  }
+
   const host = {
     chunk_ready(address) { return Number(Boolean(live[idAt(address)])) },
     chunk_wait(address, waker, slot) {
       const task = pending.get(slot >>> 0)
-      loadChunk(idAt(address)).then(() => enter(() => {
-        runtime().keel_wasm_wake(waker)
-        runtime().keel_wasm_step()
-      }), error => {
+      loadChunk(idAt(address)).then(() => wake(waker), error => {
         enter(() => runtime().keel_wasm_cancel(waker))
         throw error
       }).catch(error => task?.reject(error))
@@ -88,7 +103,11 @@ export function bindHost(memory, stack, live, loadChunk, runtime) {
       try {
         return await new Promise((resolve, reject) => {
           pending.set(slot, {done: () => resolve(resultAt(entry, memory, slot)), reject})
-          enter(() => entry.keel_wasm_start(slot))
+          try { enter(() => entry.keel_wasm_start(slot)) }
+          catch (error) {
+            runtime().keel_wasm_take_trap_slot()
+            reject(error)
+          }
         })
       } finally {
         pending.delete(slot)

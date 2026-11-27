@@ -367,8 +367,12 @@ static _Noreturn void wasm_trap(keel_trap_kind_t kind, const char* msg) {
         wasm_trap_message[len] = '\0';
         wasm_trap_info = (keel_trap_info_t){.kind = kind, .message = wasm_trap_message};
         keel_cleanup_unwind_to(NULL, KEEL_CLEANUP_TRAP);
-        wasm_unwinding = false;
     }
+    // A cleanup can trap while unwinding. Drop the remaining links before
+    // returning to a host that may drive other, detached coroutines.
+    wasm_cleanup_top = NULL;
+    keel_wasm_swap_frame_head(NULL);
+    wasm_unwinding = false;
     wasm_canceling = false;
     wasm_stepping = false;
     __builtin_trap();

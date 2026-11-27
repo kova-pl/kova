@@ -397,6 +397,44 @@ fn main() -> ${type} { ${body} }
   }
 }
 
+async function trappedWaker(compiler, work) {
+  const source = join(work, "waker.keel")
+  const output = join(work, "waker-output")
+  await writeFile(source, `package waker_app
+lazy import waker_dep
+extern "c" fn keel_async_test_first_run() -> bool
+
+fn main() -> i64 {
+    let first = unsafe { keel_async_test_first_run() }
+    let value = waker_dep.value()
+    assert_msg(!first, "first waker trapped")
+    return value
+}
+`)
+  await writeFile(join(work, "waker_dep.keel"),
+    "package waker_dep\npub fn value() -> i64 { return 42 }\n")
+  build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
+  const bundle = await readBundle(output)
+  const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
+  let calls = 0
+  const loader = await createLoader(bundle.map, {
+    env: {keel_async_test_first_run: () => Number(calls++ === 0)},
+    fetch: name => Promise.resolve(new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}})),
+  })
+  const [first, second] = await Promise.allSettled([loader.run(), loader.run()])
+  assert.equal(first.status, "rejected")
+  assert.ok(first.reason instanceof WebAssembly.RuntimeError, first.reason)
+  assert.deepEqual(second, {status: "fulfilled", value: 42n})
+  const rt = loader.ensureLoaded(logicalId(bundle, "keel_rt_core"))
+  const message = rt.keel_wasm_last_trap_message() >>> 0
+  const bytes = new Uint8Array(loader.memory.buffer)
+  assert.equal(decoder.decode(bytes.subarray(message, bytes.indexOf(0, message))), "first waker trapped")
+  const backtrace = rt.keel_wasm_alloc_bytes(128)
+  assert.equal(rt.keel_async_backtrace_format(backtrace, 128), 0)
+  rt.keel_wasm_free_bytes(backtrace)
+  assert.equal(rt.keel_wasm_step(), 0, "no ready wakers are stranded after the trap")
+}
+
 for (const compiler of compilers) {
   test(`${basename(compiler)} ${target}`, async t => {
     const memory64 = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1)
@@ -410,6 +448,7 @@ for (const compiler of compilers) {
         await layered(compiler, work, t)
         await nestedSuspension(compiler, work)
         await entryResultLayouts(compiler, work)
+        await trappedWaker(compiler, work)
       } else {
         await standaloneBridge(compiler, work)
         await standalone(compiler, work)
