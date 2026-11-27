@@ -34,9 +34,13 @@ mkdir -p "$package/bin" "$package/lib"
 suffix=
 [[ "$os" != windows ]] || suffix=.exe
 install -m 755 "$build/keelc$suffix" "$package/bin/keelc$suffix"
+if [[ -f "$build/keel-obsd$suffix" ]]; then
+    install -m 755 "$build/keel-obsd$suffix" "$package/bin/keel-obsd$suffix"
+fi
 runtime="$build/libkeel_rt.a"
 if [[ "$os" == windows && ! -f "$runtime" ]]; then runtime="$build/keel_rt.lib"; fi
 install -m 644 "$runtime" "$package/lib/libkeel_rt.a"
+# Include all WASM packs, including the standalone and PIC math archives.
 for archive in "$build"/libkeel_rt_{compact,obs_stub}.a "$build"/libkeel_rt_*_wasm*.a "$build"/libkeel_rt_wasip2.a; do
     if [[ -f "$archive" ]]; then
         install -m 644 "$archive" "$package/lib/${archive##*/}"
@@ -87,6 +91,9 @@ bundle_macho() {
 
 if [[ "$os" == macos ]]; then
     bundle_macho "$package/bin/keelc" "$package/bin/keelc" '@loader_path/../lib'
+    if [[ -f "$package/bin/keel-obsd" ]]; then
+        bundle_macho "$package/bin/keel-obsd" "$package/bin/keel-obsd" '@loader_path/../lib'
+    fi
 fi
 install -m 755 "$package/bin/keelc$suffix" "$package/bin/keelc-stage1$suffix"
 

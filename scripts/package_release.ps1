@@ -32,6 +32,10 @@ try {
 
     Copy-Item -LiteralPath (Join-Path $build 'keelc.exe') -Destination $bin
     Copy-Item -LiteralPath (Join-Path $bin 'keelc.exe') -Destination (Join-Path $bin 'keelc-stage1.exe')
+    $obsd = Join-Path $build 'keel-obsd.exe'
+    if (Test-Path -LiteralPath $obsd -PathType Leaf) {
+        Copy-Item -LiteralPath $obsd -Destination $bin
+    }
 
     $runtime = Join-Path $build 'keel_rt.lib'
     if (-not (Test-Path -LiteralPath $runtime -PathType Leaf)) {
@@ -48,6 +52,7 @@ try {
             Copy-Item -LiteralPath $runtimeArchive -Destination (Join-Path $lib "lib$runtimeName.a")
         }
     }
+    # Include all WASM packs, including the standalone and PIC math archives.
     foreach ($wasmArchive in Get-ChildItem -LiteralPath $build -Filter 'libkeel_rt_*_wasm*.a' -File) {
         Copy-Item -LiteralPath $wasmArchive.FullName -Destination $lib
     }
