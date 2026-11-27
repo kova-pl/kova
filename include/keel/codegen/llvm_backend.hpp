@@ -36,6 +36,7 @@ struct WasmChunkLinkage {
     // A declaration in this chunk and its provider's logical import name.
     std::unordered_map<std::string, std::string> imports;
     std::unordered_set<std::string> exports;
+    const std::unordered_map<std::string, std::string>* lazy_modules = nullptr;
 };
 
 // Contracts supplied by separately compiled KIR packages.
@@ -76,6 +77,8 @@ struct CodegenTimings {
 
 // Resolves the target-built archive in an installed or source build.
 [[nodiscard]] std::string wasm_runtime_library(std::string_view target_triple);
+[[nodiscard]] bool infer_wasm_chunk_effects(const ir::IrModule& program, std::string_view target,
+                                          KirModuleContracts& contracts, std::string& error);
 
 // Source metadata carried by the optional Wave B KIR comment lines:
 //   ; @file <id> "<path>"

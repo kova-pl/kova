@@ -123,6 +123,7 @@ void free(void* ptr);
 void* keel_wasm_aligned_alloc(size_t alignment, size_t size);
 void* keel_wasm_acquire_pages(size_t pages);
 void keel_wasm_release_pages(void* base, size_t pages);
+void keel_wasm_cancel_waker(uint32_t id, void (*resume)(void*));
 
 _Noreturn void keel_trap(const char* msg);
 _Noreturn void keel_rt_fatal_trap(const char* msg);

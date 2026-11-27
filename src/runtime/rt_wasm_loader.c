@@ -1,0 +1,65 @@
+#define KEEL_RT_WASM_INTERNAL
+#include "keel/runtime/rt_wasm.h"
+#include "keel/runtime/rt_stackless.h"
+
+#define WASM_HOST(name) __attribute__((import_module("keel:host"), import_name(#name)))
+
+WASM_HOST(chunk_ready) int32_t host_chunk_ready(const char* id);
+WASM_HOST(chunk_wait) void host_chunk_wait(const char* id, uint32_t waker, void* slot);
+WASM_HOST(call_done) void host_call_done(void* slot);
+
+typedef uint32_t (*wasm_poll_fn)(void* slab, void* context, void* slot);
+
+typedef struct {
+    wasm_poll_fn poll;
+    void* slot;
+    const char* waiting;
+    keel_cleanup_node_t cleanup;
+} wasm_call_t;
+
+static wasm_call_t* active_call;
+
+int32_t keel_wasm_request_chunk(const char* id) {
+    if (host_chunk_ready(id)) return 0;
+    if (!active_call) keel_trap("lazy Wasm call requires a host poll");
+    active_call->waiting = id;
+    return 1;
+}
+
+static void destroy_call(void* raw, keel_cleanup_reason_t reason) {
+    wasm_call_t* call = raw;
+    if (active_call == call) active_call = NULL;
+    if (reason != KEEL_CLEANUP_NORMAL) keel_sl_coro_destroy(*(void**)call->slot);
+    free(call);
+}
+
+static void resume_call(void* raw) {
+    wasm_call_t* call = raw;
+    void* slot = call->slot;
+    call->waiting = NULL;
+    active_call = call;
+    const uint32_t status = call->poll(NULL, NULL, slot);
+    active_call = NULL;
+    if (status == 0) {
+        keel_cleanup_pop(&call->cleanup);
+        destroy_call(call, KEEL_CLEANUP_NORMAL);
+        host_call_done(slot);
+        return;
+    }
+    if (!call->waiting) keel_trap("Wasm coroutine suspended without a host event");
+    const uint32_t waker = keel_wasm_register_waker(call, resume_call);
+    if (!waker) keel_trap("Wasm waker table exhausted");
+    host_chunk_wait(call->waiting, waker, slot);
+}
+
+void keel_wasm_run(wasm_poll_fn poll, void* slot) {
+    wasm_call_t* call = malloc(sizeof(*call));
+    if (!call) keel_trap("Wasm call allocation failed");
+    *call = (wasm_call_t){.poll = poll, .slot = slot};
+    keel_cleanup_push(&call->cleanup, KEEL_CLEANUP_KIND_DEFER, destroy_call, call);
+    resume_call(call);
+}
+
+void keel_wasm_cancel(uint32_t waker) {
+    keel_wasm_cancel_waker(waker, resume_call);
+}

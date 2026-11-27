@@ -3184,6 +3184,12 @@ private:
                         }
                         args.push_back(av);
                     }
+                    if (const auto* chunk = wasm_chunk(); e.lazy_import && chunk && chunk->lazy_modules) {
+                        if (const auto it = chunk->lazy_modules->find(target); it != chunk->lazy_modules->end()) {
+                            const auto require = llvm_mod_->getOrInsertFunction(kWasmRequireChunk, void_ty(), ptr_ty());
+                            builder_.CreateCall(require, {builder_.CreateGlobalString(it->second)});
+                        }
+                    }
                     llvm::CallInst* ci = builder_.CreateCall(callee, args);
                     if (e.must_tail) ci->setTailCallKind(llvm::CallInst::TCK_MustTail);
                     if (arena_ffi_name(target) && ci->getType()->isPointerTy() && expr.type == tp_.i64_type()) {
@@ -4273,8 +4279,28 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
                     fn.addFnAttr("wasm-import-name", fn.getName());
                 }
             } else if (chunk->exports.contains(name.str())) {
-                fn.addFnAttr("wasm-export-name", fn.getName());
+                if (fn.getName() == "keel_sl_fn_main") {
+                    // The root is passed to the runtime as a table index.
+                    // Internal linkage places it in this chunk's element segment.
+                    fn.setLinkage(llvm::GlobalValue::InternalLinkage);
+                    fn.setDSOLocal(true);
+                } else {
+                    fn.addFnAttr("wasm-export-name", fn.getName());
+                }
             }
+        }
+        if (auto* poll = module->getFunction("keel_sl_fn_main"); poll && !poll->isDeclaration() &&
+            chunk->exports.contains("main")) {
+            auto* ptr = llvm::PointerType::get(ctx, 0);
+            auto* void_type = llvm::Type::getVoidTy(ctx);
+            auto* type = llvm::FunctionType::get(void_type, {ptr}, false);
+            auto* start = llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage,
+                                                 "keel_wasm_start", module.get());
+            start->addFnAttr("wasm-export-name", "keel_wasm_start");
+            llvm::IRBuilder<> builder(llvm::BasicBlock::Create(ctx, "entry", start));
+            const auto run = module->getOrInsertFunction("keel_wasm_run", void_type, ptr, ptr);
+            builder.CreateCall(run, {poll, start->getArg(0)});
+            builder.CreateRetVoid();
         }
     }
     auto pipeline = optimized ? pb.buildPerModuleDefaultPipeline(level) : pb.buildO0DefaultPipeline(level);
@@ -4292,6 +4318,20 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     return module;
 }
 }  // namespace
+
+bool infer_wasm_chunk_effects(const ir::IrModule& program, std::string_view target,
+                              KirModuleContracts& contracts, std::string& error) {
+    const auto tm = create_target_machine(target, llvm::OptimizationLevel::O2, error);
+    if (!tm) return false;
+    llvm::LLVMContext ctx;
+    auto module = LlvmLowerer(program, ctx, *tm, true, true, false, true, &contracts).build(error);
+    if (!module) return false;
+    const auto suspends = infer_stackless_functions(*module);
+    for (const auto& fn : program.functions) {
+        if (!fn.is_extern) contracts.may_suspend[fn.name] = suspends.contains("keel_fn_" + fn.name);
+    }
+    return true;
+}
 
 std::string_view coro_mode_name(CoroMode mode) noexcept {
     switch (mode) {
@@ -7364,7 +7404,7 @@ ir::IrExprPtr clone_ir_expr(const ir::IrExpr& source) {
                 copy.expr = clone_ir_expr_optional(value.expr);
                 result->kind = std::move(copy);
             } else if constexpr (std::is_same_v<T, ir::IrCall>) {
-                ir::IrCall copy{value.callee, {}, value.must_tail, value.borrow_args};
+                ir::IrCall copy{value.callee, {}, value.must_tail, value.borrow_args, value.lazy_import};
                 copy.args = clone_exprs(value.args);
                 result->kind = std::move(copy);
             } else if constexpr (std::is_same_v<T, ir::IrIndirectCall>) {

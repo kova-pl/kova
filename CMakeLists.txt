@@ -102,7 +102,8 @@ set(_keel_rt_core_sources
 add_library(keel_rt_core_objects OBJECT ${_keel_rt_core_sources})
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm(32|64)$" AND
    EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/rt_wasm_core.c")
-    target_sources(keel_rt_core_objects PRIVATE src/runtime/rt_wasm_core.c src/runtime/rt_wasm_json.c)
+    target_sources(keel_rt_core_objects PRIVATE
+        src/runtime/rt_wasm_core.c src/runtime/rt_wasm_json.c src/runtime/rt_wasm_loader.c)
 endif()
 
 # Use a target-capable Clang independently of the host C/C++ compiler.
@@ -124,7 +125,8 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             continue()
         endif()
         set(objects "")
-        foreach(source IN ITEMS src/runtime/rt_wasm_core.c src/runtime/rt_wasm_json.c ${_keel_rt_core_sources})
+        foreach(source IN ITEMS src/runtime/rt_wasm_core.c src/runtime/rt_wasm_json.c
+                src/runtime/rt_wasm_loader.c ${_keel_rt_core_sources})
             get_filename_component(stem "${source}" NAME_WE)
             set(object "${CMAKE_CURRENT_BINARY_DIR}/${arch}/${stem}.o")
             add_custom_command(OUTPUT "${object}"

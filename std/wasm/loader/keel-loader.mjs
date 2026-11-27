@@ -1,25 +1,6 @@
-const wasm = WebAssembly, page = 65536
+import {bindHost, layout} from "./keel-wasm-host.mjs"
 
-function layout(module) {
-  const bytes = new Uint8Array(wasm.Module.customSections(module, "dylink.0")[0])
-  let at = 0
-  function uint(end) {
-    let value = 0
-    for (let shift = 0; shift <= 28 && at < end; shift += 7) {
-      const byte = bytes[at++]
-      value += (byte & 127) * 2 ** shift
-      if (byte < 128 && value <= 0xffffffff) return value
-    }
-    throw Error("bad dylink.0")
-  }
-  while (at < bytes.length) {
-    const type = bytes[at++], size = uint(bytes.length), end = at + size
-    if (end > bytes.length) throw Error("bad dylink.0")
-    if (type === 1) return [uint(end), uint(end), uint(end), uint(end)]
-    at = end
-  }
-  return [0, 0, 0, 0]
-}
+const wasm = WebAssembly, page = 65536
 
 const align = (offset, bits) => Math.ceil(offset / 2 ** bits) * 2 ** bits
 
@@ -35,6 +16,8 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
   const live = Object.create(null), compiling = new Map()
   let next = page, limit = page, runtime
 
+  const host = bindHost(memory, stack, live, loadChunk, () => runtime)
+
   function install(id, module) {
     const [size, ma, slots, ta] = layout(module)
     if (ma > 31 || ta > 31) throw Error("bad dylink.0")
@@ -48,7 +31,7 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
     next = base + size
     const slot = align(table.length, ta)
     table.grow(slot + slots - table.length)
-    const ex = new wasm.Instance(module, {...live, env: {...runtime, ...env, memory,
+    const ex = new wasm.Instance(module, {...live, ...host.imports(module), env: {...runtime, ...env, memory,
       __indirect_function_table: table, __stack_pointer: stack,
       __memory_base: base, __table_base: slot}}).exports
     ex.__wasm_apply_data_relocs?.()
@@ -78,5 +61,5 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
     if (wakerId !== undefined) runtime.keel_wasm_wake(wakerId)
     return live[id]
   }
-  return {memory, table, loadChunk, ensureLoaded: id => live[id] ?? loadChunk(id)}
+  return {memory, table, loadChunk, run: host.run, ensureLoaded: id => live[id] ?? loadChunk(id)}
 }

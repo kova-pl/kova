@@ -49,6 +49,7 @@ struct IrCall {
     std::vector<IrExprPtr> args;
     bool must_tail = false;
     std::vector<bool> borrow_args{};
+    bool lazy_import = false;
 };
 struct IrFnAddr { std::string target; };
 struct IrIndirectCall { IrExprPtr callee; std::vector<IrExprPtr> args; };

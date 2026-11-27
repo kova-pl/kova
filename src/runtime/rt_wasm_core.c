@@ -3,6 +3,8 @@
 #endif
 #include "keel/runtime/rt_wasm.h"
 
+static bool wasm_stepping;
+
 #if defined(__wasm__)
 #include "keel/runtime/rt_stackless.h"
 #define KEEL_WASM_EXPORT(name) __attribute__((export_name(#name)))
@@ -335,6 +337,7 @@ static _Noreturn void wasm_trap(keel_trap_kind_t kind, const char* msg) {
         keel_cleanup_unwind_to(NULL, KEEL_CLEANUP_TRAP);
         wasm_unwinding = false;
     }
+    wasm_stepping = false;
     __builtin_trap();
 }
 
@@ -488,7 +491,6 @@ static unsigned wasm_next_waker;
 static uint8_t wasm_ready[WASM_WAKER_CAP];
 static unsigned wasm_ready_head;
 static unsigned wasm_ready_count;
-static bool wasm_stepping;
 
 KEEL_WASM_EXPORT(keel_wasm_register_waker)
 uint32_t keel_wasm_register_waker(void* async_frame, void (*resume_fn)(void*)) {
@@ -521,6 +523,21 @@ void keel_wasm_wake(uint32_t waker_id) {
     wasm_ready[(wasm_ready_head + wasm_ready_count) & WASM_WAKER_MASK] = (uint8_t)index;
     ++wasm_ready_count;
 }
+
+#if defined(__wasm__)
+void keel_wasm_cancel_waker(uint32_t id, void (*resume)(void*)) {
+    wasm_waker_t* entry = &wasm_wakers[id & WASM_WAKER_MASK];
+    if (entry->id != id || entry->resume != resume || entry->ready) return;
+    const wasm_waker_t waker = *entry;
+    *entry = (wasm_waker_t){.id = id};
+    keel_cleanup_node_t* host_cleanup = wasm_cleanup_top;
+    keel_async_frame_hdr_t* host_frame = keel_wasm_swap_frame_head(waker.frame_head);
+    wasm_cleanup_top = waker.cleanup;
+    keel_cleanup_unwind_to(NULL, KEEL_CLEANUP_CANCEL);
+    keel_wasm_swap_frame_head(host_frame);
+    wasm_cleanup_top = host_cleanup;
+}
+#endif
 
 KEEL_WASM_EXPORT(keel_wasm_step)
 uint32_t keel_wasm_step(void) {

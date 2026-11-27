@@ -45,11 +45,14 @@ Function* direct_callee(const CallBase* call) {
 
 bool is_primitive_name(StringRef name) {
     return name == "keel_coro_yield" || name == "keel_io_reactor_sleep_ns" ||
-           name == "keel_sync_chan_recv" || name == "keel_sync_chan_send";
+           name == "keel_sync_chan_recv" || name == "keel_sync_chan_send" || name == kWasmRequireChunk;
 }
 
 bool is_unsupported_callee(const Function& callee) {
     const StringRef name = callee.getName();
+    if (callee.getParent()->getTargetTriple().isWasm() &&
+        (name.starts_with("keel_cleanup_") || name.starts_with("keel_evidence_mem_") ||
+         name == "keel_mem_push" || name == "keel_mem_pop")) return false;
     static constexpr StringLiteral prefixes[] = {
         "keel_rt_trap_try_call",
         "keel_rt_isolate_call",
@@ -323,8 +326,13 @@ bool collect_root_subgraph(Function* root, const Analysis& analysis,
                 reason = "blocking callee `" + callee->getName().str() + "` requires stackful fallback";
                 return false;
             }
+            const auto name = callee->getName();
+            const bool wasm_core = fn->getParent()->getTargetTriple().isWasm() &&
+                (name.starts_with("keel_arena_") || name.starts_with("keel_cleanup_") ||
+                 name.starts_with("keel_evidence_mem_") || name.starts_with("keel_json_") ||
+                 name == "keel_mem_push" || name == "keel_mem_pop" || name == "keel_assert_eq");
             if (callee->isDeclaration() && !callee->hasFnAttribute(kMaySuspend) &&
-                !callee->hasFnAttribute(kNoSuspend) && !is_allowed_external(callee->getName())) {
+                !callee->hasFnAttribute(kNoSuspend) && !wasm_core && !is_allowed_external(name)) {
                 reason = "external callee `" + callee->getName().str() +
                          "` has no proven non-blocking contract";
                 return false;
@@ -383,6 +391,18 @@ void rewrite_primitive(CallInst* call, CloneContext& ctx) {
     const std::string prefix = "sl." + name.str();
     auto [try_block, cont_block] = split_around_call(call, prefix);
     IRBuilder<> builder(try_block);
+
+    if (name == kWasmRequireChunk) {
+        const auto request = sink.module.getOrInsertFunction("keel_wasm_request_chunk", sink.i32_ty, sink.ptr_ty);
+        auto* pending = builder.CreateCall(request, {call->getArgOperand(0)});
+        auto* wait = BasicBlock::Create(ctx_llvm, "sl.chunk.wait", ctx.clone);
+        builder.CreateCondBr(builder.CreateIsNull(pending), cont_block, wait);
+        IRBuilder<> suspend(wait);
+        suspend.CreateCall(sink.set_point, {ctx.header, suspend.getInt32(ctx.next_point())});
+        emit_suspend_switch(suspend, sink.coro_suspend, ctx.suspend, ctx.cleanup, try_block);
+        call->eraseFromParent();
+        return;
+    }
 
     if (name == "keel_coro_yield") {
         builder.CreateCall(sink.yield_arm, {});
@@ -768,6 +788,14 @@ void rewrite_spawn_calls(Module& module, const DenseMap<Function*, Function*>& c
 }
 
 }  // namespace
+
+std::unordered_set<std::string> infer_stackless_functions(llvm::Module& module) {
+    Analysis analysis;
+    analyze_module(module, analysis);
+    std::unordered_set<std::string> names;
+    for (const auto* fn : analysis.may_suspend) names.insert(fn->getName().str());
+    return names;
+}
 
 bool run_stackless_coro_lowering(llvm::Module& module, bool legacy_spawn, std::string& error_out) {
     Analysis analysis;

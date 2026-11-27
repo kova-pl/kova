@@ -305,6 +305,7 @@ IrFunction Lowerer::lower_fn(const FnDecl& fn, const std::string& mangled_name,
 IrExprPtr Lowerer::lower_direct_call(ExprId id, sema::SemTypeId type, std::string target,
                                      std::vector<IrExprPtr> args) {
     IrCall call{std::move(target), std::move(args)};
+    call.lazy_import = sema_.lazy_calls.contains(id.index);
     if (const auto* places = sema_.borrowed_places(id, current_mono_fn_);
         places && sema_.place_functions.contains(call.callee)) {
         call.callee += ".$place";

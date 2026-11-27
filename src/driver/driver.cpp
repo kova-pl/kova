@@ -853,7 +853,7 @@ std::string read_wasm_input(const fs::path& path) {
 
 build::WasmChunkPlan plan_wasm_chunks(const LoadedProgram& program, const sema::SemaResult& sema,
                                       std::string_view triple, int opt_level) {
-    auto material = "keel-wasm-abi.v2\n" + std::string(triple);
+    auto material = "keel-wasm-abi.v3\n" + std::string(triple);
     if (auto runtime = codegen::wasm_runtime_library(triple); !runtime.empty())
         material += build::blake3_hex(read_wasm_input(runtime));
     const auto abi = build::blake3_hex(material);
@@ -944,9 +944,11 @@ void emit_wasm_chunks(const build::WasmChunkPlan& plan, const fs::path& destinat
         if (!cache.read_blob(digest, bytes) || !write_atomic(destination / chunk.url, bytes))
             throw std::runtime_error("cannot materialize WASM chunk `" + chunk.url + "`");
     }
-    const auto loader = fs::path(keel_backend_source_root()) / "std/wasm/loader/keel-loader.mjs";
-    if (!write_atomic(destination / loader.filename(), read_wasm_input(loader)))
-        throw std::runtime_error("cannot write WASM loader");
+    const auto loader = fs::path(keel_backend_source_root()) / "std/wasm/loader";
+    for (const auto* file : {"keel-loader.mjs", "keel-wasm-host.mjs"}) {
+        if (!write_atomic(destination / file, read_wasm_input(loader / file)))
+            throw std::runtime_error("cannot write WASM loader file `" + std::string(file) + "`");
+    }
     if (!write_atomic(destination / "importmap.json", plan.importmap_json()))
         throw std::runtime_error("cannot write WASM importmap.json");
 }
@@ -968,10 +970,23 @@ void build_wasm_chunks(const build::WasmChunkPlan& plan, const ir::IrModule& pro
         owners.erase(mono.mangled_name);
         owners.erase(mono.mangled_name + ".$place");
     }
+    std::unordered_map<std::string, std::string> lazy_modules;
+    std::unordered_set<std::string> routes;
+    for (const auto& [_, chunk] : plan.chunks)
+        routes.insert(chunk.package.lazy_imports.begin(), chunk.package.lazy_imports.end());
+    for (const auto& [name, owner] : owners) {
+        if (routes.contains(owner)) lazy_modules.emplace(name, plan.chunks.at(owner).logical_id);
+    }
+    const codegen::WasmChunkLinkage whole{.package = plan.entry, .lazy_modules = &lazy_modules};
+    codegen::KirModuleContracts effects{.wasm_chunk = &whole};
+    std::string error;
+    if (!routes.empty() && !codegen::infer_wasm_chunk_effects(program, wasm32_target_triple, effects, error))
+        throw std::runtime_error(error);
     emit_wasm_chunks(plan, destination, root, [&](const build::WasmChunk& chunk,
                                                   std::string& bytes, std::string& error) {
-        codegen::WasmChunkLinkage linkage{.package = chunk.package.name};
-        codegen::KirModuleContracts contracts{.wasm_chunk = &linkage};
+        codegen::WasmChunkLinkage linkage{.package = chunk.package.name, .lazy_modules = &lazy_modules};
+        auto contracts = effects;
+        contracts.wasm_chunk = &linkage;
         const codegen::CodegenOptions options{
             .opt_level = chunk.layer == build::WasmLayer::L0 ? 3 : plan.opt_level,
             .verify_llvm = true,
@@ -994,7 +1009,10 @@ void build_wasm_chunks(const build::WasmChunkPlan& plan, const ir::IrModule& pro
                     const auto* symbol = sema.symbols.lookup_fn(base);
                     if (name == "main" || (symbol && symbol->is_pub)) linkage.exports.insert(name);
                 } else if (const auto it = plan.chunks.find(owner); it != plan.chunks.end()) {
-                    linkage.imports.emplace(name, it->second.logical_id);
+                    const auto& id = it->second.logical_id;
+                    const auto& lazy = chunk.package.lazy_imports;
+                    linkage.imports.emplace(name, std::ranges::find(lazy, owner) != lazy.end()
+                        ? "keel:lazy/" + id : id);
                 }
             }
             ir::IrModule base;
