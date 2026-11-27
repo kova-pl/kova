@@ -4482,6 +4482,15 @@ bool LlvmBackend::link_wasm(const std::vector<std::string>& obj_paths,
         args.insert(args.end(), {"--experimental-pic", "-shared", "--allow-undefined"});
     } else {
         args.insert(args.end(), {"--no-entry", "--export-dynamic", "--export-if-defined=keel_fn_main"});
+        // The runtime archive is optional for raw object links. A standalone
+        // compiler build includes it and must expose the full host bridge.
+        const auto core = wasm_runtime_library(opts.target_triple);
+        if (!core.empty() && std::ranges::find(extra_libs, core) != extra_libs.end()) {
+            args.insert(args.end(), {"--undefined=keel_wasm_wake", "--export=keel_wasm_wake",
+                                     "--undefined=keel_wasm_step", "--export=keel_wasm_step",
+                                     "--undefined=keel_wasm_alloc_bytes", "--export=keel_wasm_alloc_bytes",
+                                     "--undefined=keel_wasm_free_bytes", "--export=keel_wasm_free_bytes"});
+        }
     }
     args.insert(args.end(), {"-o", out_path.c_str()});
     for (const auto& object : obj_paths) args.push_back(object.c_str());

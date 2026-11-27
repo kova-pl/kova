@@ -63,6 +63,21 @@ async function standalone(compiler, work) {
   exports.keel_wasm_free_bytes(pointer)
 }
 
+async function standaloneBridge(compiler, work) {
+  const source = join(work, "pure.keel")
+  const output = join(work, "pure.wasm")
+  await writeFile(source, "fn main() -> i64 { return 42 }")
+  build(compiler, source, output, work, [`--target=${target}`])
+  const {instance: {exports}} = await WebAssembly.instantiate(await readFile(output))
+  assert.equal(exports.keel_fn_main(), 42n)
+  exports.keel_wasm_wake(0)
+  assert.equal(exports.keel_wasm_step(), 0)
+  const size = target.startsWith("wasm64-") ? 8n : 8
+  const ptr = exports.keel_wasm_alloc_bytes(size)
+  assert.ok(ptr)
+  exports.keel_wasm_free_bytes(ptr)
+}
+
 async function mutableIsland(compiler, work) {
   const source = join(work, "island.keel")
   const output = join(work, "island.wasm")
@@ -334,6 +349,7 @@ for (const compiler of compilers) {
         await layered(compiler, work, t)
         await nestedSuspension(compiler, work)
       } else {
+        await standaloneBridge(compiler, work)
         await standalone(compiler, work)
         if (target === browserTarget) await mutableIsland(compiler, work)
         if (target === "wasm32-wasip2") await wasip2Stdout(compiler, work)
