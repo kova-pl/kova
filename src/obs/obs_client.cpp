@@ -1019,33 +1019,53 @@ std::optional<Slice> Client::Impl::ring_slice(std::uint64_t lease_id, Status& st
     slice.status = Status::partial;
     slice.missing = "scheduler_snapshot";
     std::uint32_t pages = 0;
+    bool accepted_page = false;
     for (std::uint32_t worker = 0; worker < worker_count && pages < max_ring_pages; ++worker) {
         store_le(MutableBytes(args), auth_size + 8, worker);
         store_le(MutableBytes(args), auth_size + 12, ring_page_limit);
         std::uint32_t dropped = 0;
+        std::optional<Status> poll_error;
         do {
             ++pages;
             auto reply = call(Opcode::poll_ring, args);
             if (reply.status != Status::ok && reply.status != Status::partial) {
-                status = reply.status;
-                return std::nullopt;
+                poll_error = reply.status;
+                break;
             }
             if (reply.payload.empty() && reply.status == Status::partial) break;
-            if (reply.payload.size() < 8) return std::nullopt;
+            if (reply.payload.size() < 8) {
+                poll_error = Status::unavailable;
+                break;
+            }
             Reader reader{reply.payload};
             const auto count = reader.get<std::uint32_t>();
-            dropped = std::max(dropped, reader.get<std::uint32_t>());
+            const auto page_dropped = reader.get<std::uint32_t>();
             if (count > ring_page_limit || reply.payload.size() != 8 + count * event_size) {
-                return std::nullopt;
+                poll_error = Status::unavailable;
+                break;
             }
-            for (std::uint32_t i = 0; i < count; ++i) {
-                const auto event = read_event(reader);
-                if (event.worker_id != worker) return std::nullopt;
-                slice.evidence.events.push_back(event);
+            std::array<Event, ring_page_limit> records;
+            auto page = std::span(records).first(count);
+            for (auto& event : page) event = read_event(reader);
+            if (std::any_of(page.begin(), page.end(), [worker](const auto& event) { return event.worker_id != worker; })) {
+                poll_error = Status::unavailable;
+                break;
             }
+            slice.evidence.events.insert(slice.evidence.events.end(), page.begin(), page.end());
+            dropped = std::max(dropped, page_dropped);
+            accepted_page = true;
             if (reply.status == Status::ok || !count) break;
         } while (pages < max_ring_pages);
         slice.evidence.dropped += dropped;
+        if (poll_error) {
+            if (!accepted_page) {
+                status = *poll_error;
+                return std::nullopt;
+            }
+            // Validated pages have already advanced the runtime ring tail.
+            slice.missing = "event_history";
+            break;
+        }
     }
     const auto [first, last] = std::minmax_element(
         slice.evidence.events.begin(), slice.evidence.events.end(),

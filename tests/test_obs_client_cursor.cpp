@@ -379,6 +379,8 @@ public:
     bool raw_stub = false;
     bool wrong_request_id = false;
     std::uint32_t poll_count = 0;
+    std::uint32_t fail_poll_at = 0;
+    std::uint32_t corrupt_poll_at = 0;
 
     std::optional<std::size_t> exchange(Bytes request, std::span<std::byte> reply) override {
         ++calls;
@@ -453,16 +455,22 @@ public:
                       le<std::uint32_t>(args, 72) == 0 && le<std::uint32_t>(args, 76) == 16,
                       "bad runtime ring poll");
                 ++poll_count;
+                if (poll_count == fail_poll_at) return std::nullopt;
                 put(std::span(payload), 4, std::uint32_t(3));
                 size = 8;
                 status = Status::partial;
-                if (poll_count == 1) {
-                    put(std::span(payload), 0, std::uint32_t(1));
+                if (poll_count == 1 || poll_count == corrupt_poll_at) {
+                    put(std::span(payload), 0, std::uint32_t(2));
                     put(std::span(payload), 8, std::uint64_t(100));
                     put(std::span(payload), 16, std::uint64_t(202));
                     put(std::span(payload), 24, tag);
                     put(std::span(payload), 32, std::uint32_t(1));
-                    size += 64;
+                    put(std::span(payload), 72, std::uint64_t(101));
+                    put(std::span(payload), 80, std::uint64_t(203));
+                    put(std::span(payload), 88, tag + 1);
+                    put(std::span(payload), 96, std::uint32_t(1));
+                    if (poll_count == corrupt_poll_at) put(std::span(payload), 104, std::uint32_t(1));
+                    size += 2 * 64;
                 }
                 break;
             case Opcode::close_lease:
@@ -681,6 +689,30 @@ void test_stub_ring_fallback() {
           "client accepted an unrelated response");
 }
 
+void test_stub_ring_poll_failure() {
+    for (const bool malformed : {false, true}) {
+        TempDirectory temp;
+        const auto audit = temp.path / "audit.jsonl";
+        Peer peer(audit);
+        peer.raw_stub = true;
+        if (malformed) peer.corrupt_poll_at = 2;
+        else peer.fail_poll_at = 2;
+        Client client(peer, fixture_credentials(), audit);
+        check(client.open_lease({10, instructions}, 20'000, key).status == Status::ok, "stub lease failed");
+        const auto slice = client.causal_slice(lease_id, tag, 2048);
+        const auto json = inspect(slice, 2048);
+        const auto& coverage = json.at("coverage");
+        const auto& samples = json.at("data").at("correlated").items();
+        check(slice.status == Status::partial && peer.poll_count == 2 &&
+              coverage.at("missing").items().front().text() == "event_history" &&
+              coverage.at("dropped").number<unsigned>() == 3 &&
+              coverage.at("window").at("start_mono_ns").number<unsigned>() == 100 &&
+              coverage.at("window").at("end_mono_ns").number<unsigned>() == 101 &&
+              samples.size() == 1 && samples.front().at("entity_id").number<unsigned>() == 203,
+              "ring poll failure lost a validated page or exposed corrupt evidence");
+    }
+}
+
 #ifndef _WIN32
 void test_half_open_lease() {
     TempDirectory temp;
@@ -871,6 +903,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         {"fail-closed audit", test_audit_denial},
         {"expired lease reply and replay", test_expired_lease_reply},
         {"runtime ring poll fallback", test_stub_ring_fallback},
+        {"runtime ring poll failure preserves evidence", test_stub_ring_poll_failure},
 #ifndef _WIN32
         {"half-open lease deadline over UDS", test_half_open_lease},
         {"local UDS framing", test_uds},
