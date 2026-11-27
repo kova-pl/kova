@@ -121,9 +121,12 @@ bool keel_debug_packet_v2_decode(keel_crash_packet_v2_t* out, const uint8_t* wir
 #if !defined(KEEL_WASM_MINIMAL)
 /* Configures one process-wide output file and prepares the calling thread's
  * alternate signal stack on POSIX. A null path uses KEEL_CRASH_OUT. The
- * first configured path wins. Call on each native thread that needs an
- * alternate stack. Windows supports controlled traps through the same file. */
+ * first configured path wins. Runtime workers prepare their own alternate
+ * stacks on entry. Windows supports controlled traps through the same file. */
 bool keel_debug_install_crash_handlers(const char* out_path);
+/* Prepare the calling thread's alternate stack when capture is configured.
+ * Safe to repeat. Leaves carrier bindings alone and has no effect on Windows. */
+void keel_debug_prepare_thread_stack(void);
 #endif
 
 #define KEEL_FATAL_TRAP_MAGIC UINT32_C(0x50415254) /* TRAP on the wire */

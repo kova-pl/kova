@@ -7,6 +7,9 @@
 
 #if !defined(__wasm__)
 #include "keel/runtime/rt_internal.h"
+#if !defined(KEEL_WASM_MINIMAL)
+#include "keel/runtime/rt_debug.h"
+#endif
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_sync.h"
@@ -500,6 +503,9 @@ static void task_run(keel_sl_task_t* task) {
 
 #if !defined(_WIN32)
 static void* sl_worker_main(void* arg) {
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_debug_prepare_thread_stack();
+#endif
     keel_sl_sched_t* sched = (keel_sl_sched_t*)arg;
     for (;;) {
         sl_lock(sched);
@@ -521,6 +527,9 @@ static void* sl_worker_main(void* arg) {
 }
 #else
 static DWORD WINAPI sl_worker_main(LPVOID arg) {
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_debug_prepare_thread_stack();
+#endif
     keel_sl_sched_t* sched = (keel_sl_sched_t*)arg;
     for (;;) {
         sl_lock(sched);

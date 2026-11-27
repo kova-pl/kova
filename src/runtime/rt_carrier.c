@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_conc.h"
+#if !defined(KEEL_WASM_MINIMAL)
+#include "keel/runtime/rt_debug.h"
+#endif
 
 #include <errno.h>
 #include <stdatomic.h>
@@ -61,6 +64,9 @@ bool keel_os_cond_wait(keel_os_cond_t* cond, keel_os_mutex_t* mutex, uint64_t de
 }
 
 static DWORD WINAPI thread_entry(void* arg) {
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_debug_prepare_thread_stack();
+#endif
     thread_start_t start = *(thread_start_t*)arg;
     free(arg);
     start.fn(start.arg);
@@ -152,6 +158,9 @@ bool keel_os_cond_wait(keel_os_cond_t* cond, keel_os_mutex_t* mutex, uint64_t de
 }
 
 static void* thread_entry(void* arg) {
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_debug_prepare_thread_stack();
+#endif
     thread_start_t start = *(thread_start_t*)arg;
     free(arg);
     start.fn(start.arg);

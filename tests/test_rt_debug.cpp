@@ -481,12 +481,20 @@ void* signal_in_active_async_frame(void*) {
     return nullptr;
 }
 
-void signal_on_carrier(void* arg) {
-    require(keel_debug_install_crash_handlers(static_cast<const char*>(arg)),
-            "could not install crash handlers on worker");
+void check_worker_altstack() {
     stack_t stack{};
     require(sigaltstack(nullptr, &stack) == 0 && !(stack.ss_flags & SS_DISABLE),
             "crash worker has no alternate stack");
+    auto* carrier = keel_carrier_bound();
+    keel_debug_prepare_thread_stack();
+    stack_t repeat{};
+    require(sigaltstack(nullptr, &repeat) == 0 && repeat.ss_sp == stack.ss_sp &&
+            repeat.ss_size == stack.ss_size && keel_carrier_bound() == carrier,
+            "repeated stack preparation changed the worker stack or carrier");
+}
+
+void signal_on_carrier(void*) {
+    check_worker_altstack();
     auto* scheduler = keel_sl_sched_create_local(1);
     require(scheduler &&
             keel_sl_sched_spawn(scheduler, signal_in_active_async_frame, nullptr) == KEEL_SPAWN_OK,
@@ -495,11 +503,25 @@ void signal_on_carrier(void* arg) {
 }
 
 void run_signal_fixture(const char* path) {
+    require(keel_debug_install_crash_handlers(path), "could not install carrier crash handlers");
     auto* workers = keel_ws_sched_create(1, 1);
     require(workers &&
-            keel_ws_sched_spawn(workers, signal_on_carrier, const_cast<char*>(path)) == KEEL_SPAWN_OK,
+            keel_ws_sched_spawn(workers, signal_on_carrier, nullptr) == KEEL_SPAWN_OK,
             "could not start crash worker");
     keel_ws_sched_wait_idle(workers, keel_monotonic_now_ns() + UINT64_C(5000000000));
+}
+
+void run_stackless_signal_fixture(const char* path) {
+    require(keel_debug_install_crash_handlers(path), "could not install stackless crash handlers");
+    auto* scheduler = keel_sl_sched_create(1, 1);
+    auto fault = +[](void*) -> void* {
+        check_worker_altstack();
+        require(raise(SIGSEGV) == 0, "stackless worker raise failed");
+        return nullptr;
+    };
+    require(scheduler && keel_sl_sched_spawn(scheduler, fault, nullptr) == KEEL_SPAWN_OK,
+            "could not spawn threaded stackless fault fixture");
+    keel_sl_sched_wait_idle(scheduler, 0);
 }
 
 void* trap_in_active_async_frame(void*) {
@@ -569,15 +591,17 @@ void test_competing_crashes() {
 
 void test_crash_handlers() {
     WireV2 signal{};
-    int status = run_crash_child(run_signal_fixture, signal);
-    require(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV, "original signal status was lost");
-    keel_crash_packet_v2_t crash{};
-    require(keel_debug_packet_v2_decode(&crash, signal.data(), signal.size()) &&
-            std::strcmp(crash.kind, "SIGSEGV") == 0 && crash.frame_count == 1 &&
-            crash.frames[0].pc && crash.image_count, "signal packet is invalid or incomplete");
+    for (auto fixture : {run_signal_fixture, run_stackless_signal_fixture}) {
+        int status = run_crash_child(fixture, signal);
+        require(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV, "original signal status was lost");
+        keel_crash_packet_v2_t crash{};
+        require(keel_debug_packet_v2_decode(&crash, signal.data(), signal.size()) &&
+                std::strcmp(crash.kind, "SIGSEGV") == 0 && crash.frame_count == 1 &&
+                crash.frames[0].pc && crash.image_count, "signal packet is invalid or incomplete");
+    }
 
     std::array<uint8_t, KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE> trap{};
-    status = run_crash_child(run_trap_fixture, trap);
+    int status = run_crash_child(run_trap_fixture, trap);
     require(WIFEXITED(status) && WEXITSTATUS(status) == 101, "controlled trap exit status was lost");
     auto reference = trap;
     replace_checksum(reference);

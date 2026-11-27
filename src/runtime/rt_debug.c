@@ -152,6 +152,15 @@ bool keel_debug_prepare_thread(void) {
 #endif
 }
 
+#if !defined(KEEL_WASM_MINIMAL)
+void keel_debug_prepare_thread_stack(void) {
+#if !defined(_WIN32)
+    if (atomic_load_explicit(&crash_fd, memory_order_acquire) >= 0)
+        (void)prepare_crash_altstack();
+#endif
+}
+#endif
+
 static bool native_is_prepared(void) {
     if (!atomic_load_explicit(&native_key_ready, memory_order_acquire)) return false;
 #if defined(_WIN32)
