@@ -264,8 +264,8 @@ public:
             devirt_ = ir::analyze_context_devirt(mod_, shared_library_,
                                                 contracts ? contracts->private_traits : no_private_traits);
         }
-        llvm_mod_ = std::make_unique<llvm::Module>(
-            mod.package_name.empty() ? "keel_module" : mod.package_name, ctx_);
+        const auto& package = wasm_chunk() ? wasm_chunk()->package : mod.package_name;
+        llvm_mod_ = std::make_unique<llvm::Module>(package.empty() ? "keel_module" : package, ctx_);
         llvm_mod_->setTargetTriple(tm.getTargetTriple());
         llvm_mod_->setDataLayout(tm.createDataLayout());
         const auto target = describe_target(llvm_mod_->getTargetTriple(), llvm_mod_->getDataLayout());
@@ -286,7 +286,7 @@ public:
                 has_main = true;
                 main_ret = fn.ret_type;
             }
-            if (!fn.is_extern) emit_function(fn);
+            if (!function_is_external(fn)) emit_function(fn);
         }
 
         if (has_main && !shared_library_ && !llvm_mod_->getTargetTriple().isWasm()) {
@@ -307,6 +307,14 @@ public:
     }
 
 private:
+    const WasmChunkLinkage* wasm_chunk() const {
+        return contracts_ ? contracts_->wasm_chunk : nullptr;
+    }
+
+    bool function_is_external(const ir::IrFunction& fn) const {
+        return fn.is_extern || (wasm_chunk() && wasm_chunk()->imports.contains(fn.name));
+    }
+
     const ir::IrModule& mod_;
     const sema::TypePool& tp_;
     llvm::LLVMContext& ctx_;
@@ -1248,7 +1256,9 @@ private:
                 fn.name == "stage1_analyze_snapshot" || fn.name == "stage1_analyzer_available" ||
                 fn.name == "stage1_format_source" || fn.name == "stage1_format_available");
             const bool shared_runtime_entry = shared_library_ && fn.name == "keel_vthread_entry";
-            const bool internal = internalize_ && !fn.is_extern &&
+            const bool external = function_is_external(fn);
+            const bool chunk_export = wasm_chunk() && wasm_chunk()->exports.contains(fn.name);
+            const bool internal = internalize_ && !external && !chunk_export &&
                 ((shared_library_ && shard_count_ <= 1 && !shared_runtime_entry) ||
                  (!shared_library_ && fn.export_symbol.empty() && shard_count_ <= 1 && !host_entry));
             auto* lfn = llvm::Function::Create(ft,
@@ -1260,9 +1270,9 @@ private:
                 if (tp_.is_heap_ref(fn.params[i].type))
                     lfn->addParamAttr(static_cast<unsigned>(i), llvm::Attribute::NonNull);
             }
-            const bool hide_definition = !internal && (shared_library_
-                ? !fn.is_extern
-                : shard_count_ > 1 && fn.export_symbol.empty() && (!fn.is_extern || fn.from_metadata));
+            const bool hide_definition = !internal && !chunk_export && (shared_library_
+                ? !external
+                : shard_count_ > 1 && fn.export_symbol.empty() && (!external || fn.from_metadata));
             if (hide_definition) {
                 // Shared libraries publish only their @export C wrappers.
                 // Keel-internal definitions also stay hidden between CGUs.
@@ -1278,7 +1288,7 @@ private:
                 }
             }
             fn_map_[fn.name] = lfn;
-            if (!fn.export_symbol.empty()) emit_c_export(fn, lfn);
+            if (!fn.export_symbol.empty() && !external) emit_c_export(fn, lfn);
         }
     }
 
@@ -4253,6 +4263,20 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
         if (!run_stackless_coro_lowering(*module, legacy_stackless, error_out)) return nullptr;
         run_coroutine_passes(*module, mam);
     }
+    if (const auto* chunk = contracts ? contracts->wasm_chunk : nullptr) {
+        for (auto& fn : *module) {
+            auto name = fn.getName();
+            if (!name.consume_front("keel_sl_fn_") && !name.consume_front("keel_fn_")) continue;
+            if (fn.isDeclaration()) {
+                if (const auto it = chunk->imports.find(name.str()); it != chunk->imports.end()) {
+                    fn.addFnAttr("wasm-import-module", it->second);
+                    fn.addFnAttr("wasm-import-name", fn.getName());
+                }
+            } else if (chunk->exports.contains(name.str())) {
+                fn.addFnAttr("wasm-export-name", fn.getName());
+            }
+        }
+    }
     auto pipeline = optimized ? pb.buildPerModuleDefaultPipeline(level) : pb.buildO0DefaultPipeline(level);
     const int64_t codegen_start = monotonic_now_ns();
     pipeline.run(*module, mam);
@@ -4394,8 +4418,8 @@ bool LlvmBackend::link_wasm(const std::vector<std::string>& obj_paths,
                             const CodegenOptions& opts,
                             const std::vector<std::string>& extra_libs) {
     const auto triple = normalized_target(opts.target_triple);
-    if (!triple.isWasm() || obj_paths.empty()) {
-        error_out = "Wasm linking requires a WebAssembly target and at least one object";
+    if (!triple.isWasm() || (obj_paths.empty() && extra_libs.empty())) {
+        error_out = "Wasm linking requires a WebAssembly target and at least one linker input";
         return false;
     }
 

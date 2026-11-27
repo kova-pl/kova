@@ -100,6 +100,10 @@
             append_template_text(buffer, builder_.CreateSelect(value, template_text("true"), template_text("false")));
         } else if (expr.type == tp_.char_type()) {
             emit_template_char(buffer, value, spec == "?");
+        } else if (llvm_mod_->getTargetTriple().isWasm() && tp_.is_signed_int(expr.type) &&
+                   spec != "x" && spec != "X") {
+            builder_.CreateCall(platform_function("keel_buf_push_i64", void_ty(), {i64_ty(), i64_ty()}),
+                                {buffer, builder_.CreateSExtOrTrunc(value, i64_ty())});
         } else {
             std::string format;
             if (tp_.is_float_type(expr.type)) {

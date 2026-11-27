@@ -14,6 +14,7 @@
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/build/tidy.hpp"
 #include "keel/common/diag.hpp"
+#include "keel/common/target.hpp"
 #include "keel/build/fetch.hpp"
 #include "keel/build/global_cache.hpp"
 #include "keel/build/manifest.hpp"
@@ -841,9 +842,21 @@ std::string wasm_import_package(const SourceImports& source, const ImportDecl& i
     throw std::runtime_error("no chunk owner for import `" + name + "`");
 }
 
+std::string read_wasm_input(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("cannot read `" + path.string() + "`");
+    std::ostringstream bytes;
+    bytes << input.rdbuf();
+    if (input.bad()) throw std::runtime_error("cannot read `" + path.string() + "`");
+    return std::move(bytes).str();
+}
+
 build::WasmChunkPlan plan_wasm_chunks(const LoadedProgram& program, const sema::SemaResult& sema,
-                                     std::string_view triple, int opt_level) {
-    const auto abi = build::blake3_hex("keel-wasm-abi.v1\n" + std::string(triple));
+                                      std::string_view triple, int opt_level) {
+    auto material = "keel-wasm-abi.v2\n" + std::string(triple);
+    if (auto runtime = codegen::wasm_runtime_library(triple); !runtime.empty())
+        material += build::blake3_hex(read_wasm_input(runtime));
+    const auto abi = build::blake3_hex(material);
     std::map<std::string, WasmPackageInput> packages;
     std::map<fs::path, std::string> owners;
     std::map<std::string_view, const SourceImports*> source_imports;
@@ -863,7 +876,13 @@ build::WasmChunkPlan plan_wasm_chunks(const LoadedProgram& program, const sema::
             for (std::string part; std::getline(parts, part, '.');) metadata_ast.package_path.push_back(part);
         }
         auto name = package_name(metadata_ast);
-        if (name.empty()) name = path.stem().string();
+        if (name.empty()) {
+            name = path.stem().string();
+            std::ranges::replace_if(name, [](char c) {
+                return !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9');
+            }, '_');
+            metadata_ast.package_path = {name};
+        }
         owners.emplace(path, name);
         auto& input = packages[name];
         input.package.name = name;
@@ -902,8 +921,6 @@ build::WasmChunkPlan plan_wasm_chunks(const LoadedProgram& program, const sema::
         }
         inputs.push_back(std::move(input.package));
     }
-    // The linker integration provides the toolchain's sealed L0 bytes. A
-    // planning-only invocation can still name these pinned contracts.
     if (!packages.contains(std::string(build::WasmChunkPlan::runtime)))
         inputs.push_back({std::string(build::WasmChunkPlan::runtime), abi, {{"abi", abi}}, {}, {}});
     if (!packages.contains(std::string(build::WasmChunkPlan::std_core))) {
@@ -915,11 +932,10 @@ build::WasmChunkPlan plan_wasm_chunks(const LoadedProgram& program, const sema::
 }
 
 void emit_wasm_chunks(const build::WasmChunkPlan& plan, const fs::path& destination,
+                      const fs::path& project_root,
                       const build::WasmChunkCompiler& compile) {
-    if (!compile)
-        throw std::runtime_error("layered WASM builds require a chunk code generator (use check to inspect the plan)");
     build::ActionCache global(build::resolve_global_cache_root());
-    build::ActionCache local(build::resolve_local_cache_root(fs::current_path()) / "wasm");
+    build::ActionCache local(build::resolve_local_cache_root(project_root) / "wasm");
     for (const auto& package : plan.order) {
         const auto& chunk = plan.chunks.at(package);
         auto& cache = chunk.layer == build::WasmLayer::L2 ? local : global;
@@ -928,8 +944,70 @@ void emit_wasm_chunks(const build::WasmChunkPlan& plan, const fs::path& destinat
         if (!cache.read_blob(digest, bytes) || !write_atomic(destination / chunk.url, bytes))
             throw std::runtime_error("cannot materialize WASM chunk `" + chunk.url + "`");
     }
+    const auto loader = fs::path(keel_backend_source_root()) / "std/wasm/loader/keel-loader.mjs";
+    if (!write_atomic(destination / loader.filename(), read_wasm_input(loader)))
+        throw std::runtime_error("cannot write WASM loader");
     if (!write_atomic(destination / "importmap.json", plan.importmap_json()))
         throw std::runtime_error("cannot write WASM importmap.json");
+}
+
+void build_wasm_chunks(const build::WasmChunkPlan& plan, const ir::IrModule& program,
+                       const sema::SemaResult& sema, const fs::path& destination, const fs::path& root) {
+    const auto runtime = codegen::wasm_runtime_library(wasm32_target_triple);
+    if (runtime.empty()) throw std::runtime_error("missing libkeel_rt_core_wasm32.a");
+    const ScratchDirectory scratch(fs::temp_directory_path(), "keel-wasm-");
+    std::unordered_map<std::string, std::string> owners;
+    for (const auto& fn : program.functions) {
+        if (!fn.is_extern) owners.emplace(fn.name, fn.package_name.empty() ? plan.entry : fn.package_name);
+    }
+    for (const auto& mono : sema.mono_fns) {
+        if (std::ranges::none_of(mono.type_subst, [](const auto& item) { return item.first != "Self"; }))
+            continue;
+        // Generic bodies are available to each chunk. They have private
+        // linkage so the linker retains only the locally used instantiations.
+        owners.erase(mono.mangled_name);
+        owners.erase(mono.mangled_name + ".$place");
+    }
+    emit_wasm_chunks(plan, destination, root, [&](const build::WasmChunk& chunk,
+                                                  std::string& bytes, std::string& error) {
+        codegen::WasmChunkLinkage linkage{.package = chunk.package.name};
+        codegen::KirModuleContracts contracts{.wasm_chunk = &linkage};
+        const codegen::CodegenOptions options{
+            .opt_level = chunk.layer == build::WasmLayer::L0 ? 3 : plan.opt_level,
+            .verify_llvm = true,
+            .coro_mode = codegen::CoroMode::Stackless,
+            .shared_library = true,
+            .target_triple = std::string(wasm32_target_triple),
+            .contracts = &contracts,
+        };
+        const auto object = (scratch.path / "chunk.o").string();
+        const auto output = (scratch.path / "chunk.wasm").string();
+        std::vector<std::string> objects;
+        std::vector<std::string> libraries{"--strip-all"};
+        if (chunk.package.name == build::WasmChunkPlan::runtime) {
+            libraries.insert(libraries.end(), {"--export-all", "--whole-archive", runtime});
+        } else {
+            for (const auto& [name, owner] : owners) {
+                if (owner == chunk.package.name) {
+                    const auto base = std::string_view(name).ends_with(".$place")
+                        ? std::string_view(name).substr(0, name.size() - 7) : std::string_view(name);
+                    const auto* symbol = sema.symbols.lookup_fn(base);
+                    if (name == "main" || (symbol && symbol->is_pub)) linkage.exports.insert(name);
+                } else if (const auto it = plan.chunks.find(owner); it != plan.chunks.end()) {
+                    linkage.imports.emplace(name, it->second.logical_id);
+                }
+            }
+            ir::IrModule base;
+            base.types = program.types;
+            const auto& module = chunk.package.name == build::WasmChunkPlan::std_core ? base : program;
+            codegen::LlvmBackend backend;
+            if (!backend.compile_object(module, object, error, options)) return false;
+            objects.push_back(object);
+        }
+        if (!codegen::LlvmBackend::link_wasm(objects, output, error, options, libraries)) return false;
+        bytes = read_wasm_input(output);
+        return true;
+    });
 }
 
 int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
@@ -1093,12 +1171,11 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
 
     if (!diag.diagnostics().empty() && !opts.json_diag) report_diagnostics();
 
-    if (layered && !(opts.emit_bmeta && eff.command == Options::Command::Check)) {
+    if (layered && eff.command == Options::Command::Check && !opts.emit_bmeta) {
         try {
             const auto plan = plan_wasm_chunks(prog, sema_res, target.str(),
                 opts.opt_level >= 0 ? opts.opt_level : opts.release_opt ? 3 : 0);
-            if (eff.command == Options::Command::Check) std::cout << plan.importmap_json();
-            else emit_wasm_chunks(plan, has_output ? fs::path(eff.output_path) : fs::path("keel-out/wasm"), {});
+            std::cout << plan.importmap_json();
             return 0;
         } catch (const std::exception& error) {
             std::cerr << "error: " << error.what() << '\n';
@@ -1194,6 +1271,22 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
     if (opts.command == Options::Command::Check || opts.command == Options::Command::Lint) {
         if (opts.json_diag) report_diagnostics();
         return 0;
+    }
+
+    if (layered) {
+        try {
+            if (eff.target_triple != wasm32_target_triple)
+                throw std::runtime_error("layered linking requires wasm32-unknown-unknown");
+            const auto root = project.root.empty() ? fs::current_path() : fs::path(project.root);
+            const auto plan = plan_wasm_chunks(prog, sema_res, eff.target_triple,
+                opts.opt_level >= 0 ? opts.opt_level : opts.release_opt ? 3 : 0);
+            const auto destination = has_output ? fs::path(eff.output_path) : root / "keel-out/wasm";
+            build_wasm_chunks(plan, ir_mod, sema_res, destination, root);
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "error: " << error.what() << '\n';
+            return 1;
+        }
     }
 
     const bool launch = eff.command == Options::Command::Run || eff.command == Options::Command::Test;

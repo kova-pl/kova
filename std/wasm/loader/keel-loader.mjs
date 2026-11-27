@@ -33,7 +33,7 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
   const memory = new wasm.Memory({initial: 1}), table = new wasm.Table({element: "anyfunc", initial: 1})
   const stack = new wasm.Global({value: "i32", mutable: true}, page)
   const live = Object.create(null), compiling = new Map()
-  let next = page, limit = page, wake
+  let next = page, limit = page, runtime
 
   function install(id, module) {
     const [size, ma, slots, ta] = layout(module)
@@ -48,13 +48,13 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
     next = base + size
     const slot = align(table.length, ta)
     table.grow(slot + slots - table.length)
-    const ex = new wasm.Instance(module, {...live, env: {...env, memory,
+    const ex = new wasm.Instance(module, {...live, env: {...runtime, ...env, memory,
       __indirect_function_table: table, __stack_pointer: stack,
       __memory_base: base, __table_base: slot}}).exports
     ex.__wasm_apply_data_relocs?.()
     ex.__wasm_call_ctors?.()
     live[id] = ex
-    if (id.startsWith("keel:keel_rt_core@")) wake = ex.keel_wasm_wake
+    if (id.startsWith("keel:keel_rt_core@")) runtime = ex
   }
 
   async function compile(id) {
@@ -75,7 +75,7 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
         compiling.delete(dep)
       })
     }
-    if (wakerId !== undefined) wake(wakerId)
+    if (wakerId !== undefined) runtime.keel_wasm_wake(wakerId)
     return live[id]
   }
   return {memory, table, loadChunk, ensureLoaded: id => live[id] ?? loadChunk(id)}

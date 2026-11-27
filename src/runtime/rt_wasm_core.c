@@ -70,6 +70,20 @@ int strcmp(const char* lhs, const char* rhs) {
     return (unsigned char)*lhs - (unsigned char)*rhs;
 }
 
+#if defined(__SIZEOF_INT128__)
+/* LLVM lowers checked i64 multiplication to a wide multiply on Wasm.
+ * Compute the low 128 bits with four 32x32 products and two cross terms. */
+__uint128_t __multi3(__uint128_t lhs, __uint128_t rhs) {
+    const uint64_t a = (uint64_t)lhs, b = (uint64_t)rhs;
+    const uint64_t low = (uint64_t)(uint32_t)a * (uint32_t)b;
+    const uint64_t middle = (a >> 32) * (uint32_t)b + (low >> 32);
+    const uint64_t carry = (uint64_t)(uint32_t)a * (b >> 32) + (uint32_t)middle;
+    const uint64_t high = (a >> 32) * (b >> 32) + (middle >> 32) + (carry >> 32) +
+        (uint64_t)(lhs >> 64) * b + a * (uint64_t)(rhs >> 64);
+    return ((__uint128_t)high << 64) | (carry << 32) | (uint32_t)low;
+}
+#endif
+
 enum { WASM_PAGE_SIZE = 65536 };
 _Static_assert(WASM_PAGE_SIZE == KEEL_CHUNK_SIZE, "a chunk must fit one WASM page");
 

@@ -31,11 +31,19 @@ enum class CoroMode { Auto, Stackful, Stackless };
 // switched-resume coroutines instead of 512 KiB carrier stacks.
 [[nodiscard]] bool coro_mode_enables_stackless(CoroMode mode, int opt_level, bool release_opt) noexcept;
 
+struct WasmChunkLinkage {
+    std::string package;
+    // A declaration in this chunk and its provider's logical import name.
+    std::unordered_map<std::string, std::string> imports;
+    std::unordered_set<std::string> exports;
+};
+
 // Contracts supplied by separately compiled KIR packages.
 struct KirModuleContracts {
     std::unordered_set<std::string> private_traits;
     // KIR uses ATTR fn <name> may_suspend or no_suspend for both definitions and imports.
     std::unordered_map<std::string, bool> may_suspend;
+    const WasmChunkLinkage* wasm_chunk = nullptr;
 };
 
 struct CodegenOptions {
