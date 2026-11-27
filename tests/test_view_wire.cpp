@@ -4,6 +4,7 @@
 #include <array>
 #include <bit>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <source_location>
 
@@ -639,9 +640,35 @@ void test_depth() {
     rejects(encode_kview_module(hir), sample.registry, "nesting depth exceeds 1024");
 }
 
+void test_stage1_round_trip(const char* path) {
+    std::ifstream input(path);
+    check(input.is_open(), "could not open emitted ViewHIR");
+    size_t count = 0;
+    std::string line;
+    while (std::getline(input, line)) {
+        const auto unit = parse_view_hir_json(line);
+        check(parse_view_hir_json(serialize_view_hir_json(unit)) == unit);
+        const auto bytes = encode_kview_module(unit);
+        if (unit.field_imports.empty() && unit.callback_imports.empty()) {
+            ViewHostRegistry registry;
+            registry.target_abi_id = unit.target_abi_id;
+            registry.state_layout_fingerprint = unit.state_layout_fingerprint;
+            registry.child_imports = unit.child_imports;
+            accepts(bytes, registry);
+        }
+        ++count;
+    }
+    check(count > 0 && input.eof(), "expected emitted ViewHIR records");
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--round-trip") {
+        test_stage1_round_trip(argv[2]);
+        return EXIT_SUCCESS;
+    }
+    check(argc == 1, "expected --round-trip <file>");
     test_round_trip();
     test_json_and_digests();
     test_header_and_directory();

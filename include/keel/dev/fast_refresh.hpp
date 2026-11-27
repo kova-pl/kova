@@ -199,7 +199,7 @@ public:
     };
 
     // The controller must outlive this coordinator. Serialize any external
-    // controller calls with refresh() on the dev host.
+    // controller calls with refresh() and rollback_active_trap() on the dev host.
     FastRefreshCoordinator(DevIsolationController& isolation, RefreshGeneration initial,
                            bool sandbox_mode = false);
     FastRefreshCoordinator(const FastRefreshCoordinator&) = delete;
@@ -217,6 +217,11 @@ public:
     // The renderer reads the entire published tuple through a Frame. Native
     // cursor/scroll state remains in the resident host across publications.
     [[nodiscard]] RefreshResult refresh(RefreshRequest request);
+
+    // Report a trap after releasing its frame. Returns false if the host is
+    // busy, the failing generation is no longer active, or there is no checkpoint.
+    [[nodiscard]] bool rollback_active_trap(uint64_t failing_generation, const TrapRecord& trap,
+                                            const KviewSourceMap* source_map = nullptr);
 
 private:
     [[nodiscard]] std::optional<Frame> acquire_frame(std::optional<uint64_t> generation) const;

@@ -581,6 +581,10 @@ if(KEEL_ENABLE_VIEW_BACKEND)
     target_link_libraries(keel_view_wire_tests PRIVATE keel_view_backend)
     keel_enable_warnings(keel_view_wire_tests)
     add_test(NAME keel_view_wire_tests COMMAND keel_view_wire_tests)
+    add_test(NAME keel_stage1_ui_views
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_ui_views.py"
+                "${_keel_public_exe}" "$<TARGET_FILE:keel_view_wire_tests>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance")
 
     add_executable(keel_view_ssr_html_tests tests/test_view_ssr_html.cpp)
     target_link_libraries(keel_view_ssr_html_tests PRIVATE keel_view_backend)
@@ -617,6 +621,19 @@ if(KEEL_ENABLE_UI_SIM)
     target_link_libraries(keel_ui_host_gtk4_tests PRIVATE keel_ui_host_gtk4)
     keel_enable_warnings(keel_ui_host_gtk4_tests)
     add_test(NAME keel_ui_host_gtk4_tests COMMAND keel_ui_host_gtk4_tests)
+
+    add_library(keel_ui_host_win32 STATIC src/ui_host/win32/win32_host.cpp)
+    target_link_libraries(keel_ui_host_win32 PUBLIC keel_ui)
+    target_compile_features(keel_ui_host_win32 PUBLIC cxx_std_20)
+    if(WIN32)
+        target_link_libraries(keel_ui_host_win32 PRIVATE d2d1 dwrite dcomp dwmapi ole32)
+    endif()
+    keel_enable_warnings(keel_ui_host_win32)
+
+    add_executable(keel_ui_host_win32_tests tests/test_ui_host_win32.cpp)
+    target_link_libraries(keel_ui_host_win32_tests PRIVATE keel_ui_host_win32)
+    keel_enable_warnings(keel_ui_host_win32_tests)
+    add_test(NAME keel_ui_host_win32_tests COMMAND keel_ui_host_win32_tests)
 endif()
 
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)

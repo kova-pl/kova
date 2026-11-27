@@ -1,0 +1,241 @@
+import json
+import os
+import struct
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+COMPILER, WIRE_TEST, FIXTURES = map(Path, sys.argv[1:])
+
+
+def compile_source(*args, expected=0, env=None):
+    result = subprocess.run([COMPILER, *args], capture_output=True, text=True, env=env)
+    assert result.returncode == expected, (args, result.stdout, result.stderr)
+    return result.stdout
+
+
+def emit_view(source, output, env=None):
+    compile_source("check", source, f"--emit-view-hir={output}", env=env)
+    subprocess.run([WIRE_TEST, "--round-trip", output], check=True)
+    return [json.loads(line) for line in output.read_text().splitlines()]
+
+
+def check_basic(temp):
+    fixture = FIXTURES / "ui_view_basic.keel"
+    snapshot = json.loads(compile_source("check", fixture, "--emit-sema-json"))
+    assert not snapshot["diagnostics"], snapshot["diagnostics"]
+    assert snapshot["ui_views"] == [{
+        "name": "panel",
+        "module": "conformance.ui_view_basic",
+        "props_struct": "PanelProps",
+        "fields": [
+            {"name": "title", "type": "Rx[String]", "has_default": False, "is_rx": True, "dirty_tier": 2},
+            {"name": "opacity", "type": "f32", "has_default": True, "is_rx": False, "dirty_tier": 0},
+            {"name": "bg", "type": "ColorToken", "has_default": True, "is_rx": False, "dirty_tier": 1},
+            {"name": "items", "type": "i32", "has_default": True, "is_rx": False, "dirty_tier": 3},
+        ],
+    }]
+    assert "ui_views" not in json.loads(compile_source(
+        "check", FIXTURES / "core_i5_pos_view_local.keel", "--emit-sema-json"
+    ))
+    assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
+
+    unit, = emit_view(fixture, temp / "panel.jsonl")
+    debug, = emit_view(fixture, temp / "panel-debug.jsonl", env={**os.environ, "KEEL_KIR_LOCS": "1"})
+    assert unit == debug
+    assert unit["schema"] == "keel.view_hir.v1"
+    assert unit["module"] == "conformance.ui_view_basic" and unit["fn_name"] == "panel"
+    assert unit["target_abi_id"] in (65540, 65544)
+    entry, then, otherwise = unit["templates"]
+    assert [node["primitive"] for node in entry["nodes"]] == [0, 3, 7, 6]
+    assert [node["boundary_flags"] for node in entry["nodes"]] == [1, 3, 1, 0]
+    root = entry["nodes"][0]
+    assert root["dirty_tier"] == 3
+    assert root["source_span"]["line"] == 20
+    props = {p["property_id"]: p["value"]["bits"] for p in unit["style_constants"][root["style_idx"]]["props"]}
+
+    def f32_bits(value):
+        return struct.unpack("<I", struct.pack("<f", value))[0]
+
+    assert props[7] == 2 and props[10] == f32_bits(120)
+    assert props[16] == f32_bits(8) and props[18] == f32_bits(12)
+    assert [bag["platform_mask"] for bag in root["platform_bags"]] == [1, 23]
+    assert [(edge["kind"], edge["index"]) for edge in root["children"]] == [(1, 1), (0, 1)]
+    assert root["children"][0]["else_template"] == 2
+    assert root["children"][0]["expression"][0]["value"]["bits"] == 1
+    for branch, text in [(then, "Hello from ViewHIR"), (otherwise, "Hidden")]:
+        leaf, = branch["nodes"]
+        assert leaf["primitive"] == 1
+        label, = [p["value"]["text"] for p in leaf["props"] if p["property_id"] == 9]
+        assert label == text
+
+
+def check_diagnostics():
+    cases = {
+        "effect_alias": ("E_UI_EFFECT_COMPUTE_WRITE", 8, 9, "`create_effect` compute closure cannot write a signal"),
+        "effect_compute": ("E_UI_EFFECT_COMPUTE_WRITE", 16, 16, "`create_effect` compute closure cannot write a signal"),
+        "effect_polymorphism": ("E0802", 1, 8, "`@view` requires unconditional `@no_suspend`"),
+        "extern": ("E_UI_VIEW_SUBSET", 4, 5, "`@view` function cannot contain a call to extern C function `foreign`"),
+        "external_write": ("E_UI_VIEW_SUBSET", 2, 5, "`@view` function cannot contain a write to external mutable state"),
+        "kind": ("E0801", 1, 2, "`@view` cannot target enum"),
+        "suspend": ("E_UI_SUSPENDING_VIEW", 4, 5, "`@view` function cannot call suspendable function `wait`"),
+        "unsafe": ("E_UI_VIEW_SUBSET", 2, 12, "`@view` function cannot contain an unsafe block"),
+        "untracked": ("E_UI_UNTRACKED_RX", 10, 19, "untracked reactive read in `@view`; use `memo`, `Rx.bind`, or `.peek_once()`"),
+        "while": ("E_UI_VIEW_SUBSET", 2, 5, "`@view` function cannot contain a while loop"),
+    }
+    for name, expected in cases.items():
+        diagnostics = json.loads(compile_source(
+            "check", FIXTURES / f"ui_view_{name}_neg.keel", "--format=json", expected=1
+        ))["diagnostics"]
+        actual = [(d["code"], d["line"], d["col"], d["message"]) for d in diagnostics]
+        assert actual == [expected], (name, actual)
+
+    for name in ("core_i5_pos_view_local", "ui_view_tracked"):
+        fixture = FIXTURES / f"{name}.keel"
+        assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
+    assert compile_source("run", FIXTURES / "lang3_closures_sugar.keel") == ""
+
+    for name, code in [
+        ("core_i5_neg_view_new", "E0712"),
+        ("core_i5_neg_view_escape", "E0712"),
+        ("core_i37_neg_view_storage", "E0712"),
+        ("enum_dyn_trait_neg", "E0712"),
+        ("wb56_neg_comptime_view", "E0811"),
+    ]:
+        diagnostics = json.loads(compile_source(
+            "check", FIXTURES / f"{name}.keel", "--format=json", expected=1
+        ))["diagnostics"]
+        assert any(d["code"] == code for d in diagnostics), (name, diagnostics)
+
+
+def check_child_contract(temp):
+    child = temp / "child.keel"
+    child_source = """package child
+import std.ui
+pub @view fn title() -> UiNode {
+    return Text(TextProps { text: Rx.const("first") })
+}
+"""
+    child.write_text(child_source)
+    parent = temp / "parent.keel"
+    parent.write_text("""package parent
+import child
+import std.ui
+@view fn page() -> UiNode {
+    return Column(ColumnProps { children: [title()] })
+}
+""")
+    output = temp / "package.jsonl"
+    exports = compile_source("check", child, "--emit-bmeta")
+    contract = json.loads(exports)
+    assert contract["summary"]["fns"][0]["view"] is True
+
+    def read_units():
+        return {record["fn_name"]: record for record in emit_view(parent, output)}
+
+    before = read_units()
+    imported, = before["page"]["child_imports"]
+    assert imported == {
+        "name": "child.title",
+        "child_view_id": before["title"]["view_id"],
+        "bmeta_contract_hash": int(contract["fingerprint"], 16),
+    }
+    root, = before["page"]["templates"][0]["nodes"]
+    assert [(child["kind"], child["index"]) for child in root["children"]] == [(3, 0)]
+    child.write_text(child_source.replace("first", "second"))
+    after = read_units()
+    assert after["title"] != before["title"]
+    assert after["page"] == before["page"]
+
+    child.unlink()
+    child.with_suffix(".bmeta").write_text(exports)
+    assert read_units() == {"page": before["page"]}
+
+
+def check_reactive_fields(temp):
+    source = temp / "reactive.keel"
+    source.write_text("""package reactive
+import std.ui
+
+struct State {
+    enabled: bool,
+    label: SignalHandle,
+    branch: SignalHandle,
+}
+
+@view fn reactive(state: ref State) -> UiNode {
+    return Column(ColumnProps { children: [
+        Text(TextProps { text: Rx[String].from_signal(state.label, "") }),
+        When(WhenProps {
+            cond: Rx[bool].from_signal(state.branch, true),
+            then_view: || Canvas(CanvasProps {}),
+            else_view: || Canvas(CanvasProps {}),
+        }),
+        Text(TextProps { text: Rx.const(Rx[String].from_signal(state.label, "initial").peek_once()) }),
+    ] })
+}
+""")
+    unit, = emit_view(source, temp / "reactive.jsonl")
+    assert [(f["codec_id"], f["field_id"], f["offset"], f["width"], f["align"]) for f in unit["field_imports"]] == [
+        (9, 1, 4, 8, 4),
+        (9, 2, 12, 8, 4),
+    ]
+    root, label, snapshot = unit["templates"][0]["nodes"]
+    assert not snapshot["rx_bindings"]
+    initial, = [p["value"]["text"] for p in snapshot["props"] if p["property_id"] == 9]
+    assert initial == "initial"
+    read, = label["rx_bindings"][0]["expression"]
+    assert read["op"] == 2 and read["import_idx"] == 0
+    branch, = [edge for edge in root["children"] if edge["kind"] == 1]
+    assert branch["expression"][0]["op"] == 2 and branch["expression"][0]["import_idx"] == 1
+
+
+def check_each(temp):
+    source = temp / "items.keel"
+    source.write_text("""package items
+import std.ui
+@view fn rows() -> UiNode {
+    let items = ListItems[i64].from_array[2]([1, 2])
+    return Each(EachProps[i64, i64] {
+        items: Rx.const(items),
+        key: |item| item,
+        render: |item| Text(TextProps { text: Rx.const("row") }),
+    })
+}
+""")
+    unit, = emit_view(source, temp / "items.jsonl")
+    entry, repeated = unit["templates"]
+    edge, = entry["nodes"][0]["children"]
+    assert edge["kind"] == 2 and edge["index"] == repeated["template_id"]
+    assert edge["expression"][0]["value"] == {"codec_id": 4, "bits": 2, "text": ""}
+    assert repeated["nodes"][0]["primitive"] == 1
+
+
+def check_unrepresentable(temp):
+    source = temp / "image.keel"
+    source.write_text("""import std.ui
+@view fn image() -> UiNode {
+    return Image(ImageProps { src: Rx.const("image.png") })
+}
+""")
+    compile_source("check", source)
+    output = temp / "absent.jsonl"
+    diagnostics = json.loads(compile_source(
+        "check", source, f"--emit-view-hir={output}", "--format=json", expected=1
+    ))["diagnostics"]
+    assert [(d["code"], d["line"], d["message"]) for d in diagnostics] == [
+        ("E_UI_VIEW_HIR", 3, "Image property `src` cannot be represented in ViewHIR v1")
+    ]
+    assert not output.exists()
+
+
+with TemporaryDirectory(prefix="keel-ui-views-") as work:
+    temp = Path(work)
+    check_basic(temp)
+    check_diagnostics()
+    check_child_contract(temp)
+    check_reactive_fields(temp)
+    check_each(temp)
+    check_unrepresentable(temp)
