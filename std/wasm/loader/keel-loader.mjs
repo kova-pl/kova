@@ -58,6 +58,7 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
 
   async function loadChunk(id, wakerId) {
     if (!live[id]) {
+      if (source.prefetch?.[id]) prefetch(id).catch(() => {})
       const batch = [...(preload?.[id] ?? []), id].filter(dep => !live[dep])
       const modules = await Promise.all(batch.map(compile))
       batch.forEach((dep, i) => {
@@ -68,6 +69,7 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
     if (wakerId !== undefined) runtime.keel_wasm_wake(wakerId)
     return live[id]
   }
-  return {memory, table, loadChunk, run: (id = source.entry) => host.run(id),
+  const prefetch = phase => Promise.all((source.prefetch?.[phase] ?? []).filter(id => !live[id]).map(compile))
+  return {memory, table, loadChunk, prefetch, run: (id = source.entry) => host.run(id),
     ensureLoaded: id => live[id] ?? loadChunk(id)}
 }

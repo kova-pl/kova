@@ -19,6 +19,7 @@
 | **[RFC-0004](0004-agent-first-ui-architecture.md)** | 基于模态 `MemManager` 的 Agent-First 双端 UI 核心架构与 Headless 确定性仿真 | `ui.core` · `ui.layout` · `ui.render` · `ui.sim` | **Planned**（远期规划 · 目前不做） | [`v1-modal-kernel.md`](../design/v1-modal-kernel.md) R1–R7 · RFC-0001 · RFC-0003 |
 | **[RFC-0005](0005-stateful-fast-refresh.md)** | 亚百毫秒级保状态快速刷新（Stateful Fast Refresh）与 `isolate` 崩溃不闪退恢复协议 | `keel_driver` · `std.meta` · Dev Host | **Planned**（远期规划 · 目前不做） | RFC-0002 · RFC-0004 · Issue #63 |
 | **[RFC-0006](0006-agent-first-debug-perf-observability.md)** | 面向 AI Agent 的全栈 Debug、Perf 与线上动态交互观测架构 | `stage1` · `keel_codegen` · `keel_driver` · `keel_rt` · `keel-obsd` | **Active Draft**（近期推进） | [`DESIGN_GOALS.md`](../DESIGN_GOALS.md) · [`v1-modal-kernel.md`](../design/v1-modal-kernel.md) R1–R7 · [`keel_v0.1_compiler_abi_spec.md`](../keel_v0.1_compiler_abi_spec.md) |
+| **[RFC-0007](0007-ai-guided-wasm-code-splitting.md)** | 基于真实交互轨迹的 AI 辅助 WASM 分块与源码改写 | `stage1` · `keel_codegen` · `keel_driver` · WASM loader | **Active Draft**（近期推进） | RFC-0002 |
 
 ---
 
@@ -28,6 +29,7 @@
 flowchart LR
     V1["v1.0 模态内核 P0/P1<br/>(Typed HIR + 清除 handle:i64)"] --> RFC1["RFC-0001 [近期]<br/>WASM 后端 + keel_rt_core<br/>+ 跨包 Stackless ABI"]
     RFC1 --> RFC2["RFC-0002 [近期]<br/>确定性可复用 WASM 分块<br/>(CAS 复用 + importmap)"]
+    RFC2 --> RFC7["RFC-0007 [近期]<br/>交互轨迹与 AI 辅助分块"]
     V02["v0.2 现状基线 (cc223b8)<br/>Crash v2 · rt_sim · C stats"] --> RFC6["RFC-0006 [近期]<br/>Agent-First Debug/Perf<br/>与线上动态交互观测"]
     V1 --> RFC6
 

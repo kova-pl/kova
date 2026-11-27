@@ -320,6 +320,7 @@ void print_usage(std::ostream& out) {
         << "  keelc lsp\n"
         << "  keelc build [dir_or_file] [-o <output>] [optimization] [--release-symbols=none|line-tables]\n"
         << "              [--emit-llvm] [--dump-ir] [--wasm-chunks=single|layered] [--wasm-trace]\n"
+        << "              [--wasm-split-plan=<path> [--apply-plan] [--dry-run]]\n"
         << "  keelc build --shared <file.keel> [-o <lib>] [--emit-c-header <out.h>]\n"
         << "  keelc build --emit-c-header <out.h> <file.keel>\n"
         << "  keelc emit-header <file.keel> -o <out.h>\n"
@@ -349,9 +350,11 @@ void print_usage(std::ostream& out) {
 
 namespace fs = std::filesystem;
 
+struct WasmSplitBuild;
 int execute_impl(const Options& options, const ModuleLoader::Overlay* overlay,
                  build::WasmChunkMode wasm_chunks = build::WasmChunkMode::Single,
-                 const ProjectImportContext& project = {}, std::string_view stage1_kir = {});
+                 const ProjectImportContext& project = {}, std::string_view stage1_kir = {},
+                 const WasmSplitBuild* split = nullptr);
 bool write_atomic(const fs::path& path, std::string_view bytes);
 int run_wasm_cli(int argc, char** argv);
 int run_bench(const Options& opts, const std::string& compiler);
@@ -682,6 +685,7 @@ int execute_project(Options options, const fs::path& root, build::WasmChunkMode 
     if (options.output_specified || options.output_path != "a.out")
         options.output_path = fs::absolute(options.output_path).string();
     if (!options.c_header_path.empty()) options.c_header_path = fs::absolute(options.c_header_path).string();
+    if (!options.wasm_split_plan.empty()) options.wasm_split_plan = fs::absolute(options.wasm_split_plan).string();
     fs::current_path(root);
     const auto layout = build::synthesize_default_dag(".", mod);
     if (options.command == Options::Command::Test) {
@@ -924,6 +928,12 @@ int run_cli(int argc, char** argv) {
             opts.target_triple = std::string(arg.substr(9));
         } else if (arg == "--wasm-trace") {
             opts.wasm_trace = true;
+        } else if (arg.starts_with("--wasm-split-plan=") && arg.size() > 18) {
+            opts.wasm_split_plan = arg.substr(18);
+        } else if (arg == "--apply-plan") {
+            opts.apply_plan = true;
+        } else if (arg == "--dry-run") {
+            opts.dry_run = true;
         } else if (arg.starts_with("--wasm-chunks=")) {
             const auto mode = arg.substr(14);
             if (mode == "layered") wasm_chunks = build::WasmChunkMode::Layered;
@@ -1122,6 +1132,133 @@ fs::path wasm_project_root(std::string_view input, const ProjectImportContext& p
 std::string trace_source_path(const fs::path& path, const fs::path& root) {
     const auto relative = fs::weakly_canonical(path).lexically_relative(root).generic_string();
     return build::wasm_split_detail::project_source(relative) ? relative : std::string{};
+}
+
+struct WasmSplitBuild {
+    fs::path root;
+    build::WasmSplitPlan plan;
+    build::WasmTraceSymbols symbols;
+    build::WasmSplitValidation validation;
+    bool apply = false;
+};
+
+std::optional<WasmSplitBuild> prepare_wasm_split(const fs::path& path, const fs::path& root,
+                                                  bool apply, bool dry_run, ModuleLoader::Overlay& overlay) {
+    try {
+        WasmSplitBuild split{.root = root, .plan = build::WasmSplitPlan::parse(read_wasm_input(path)), .apply = apply};
+        const auto bundled = fs::path(path.string() + ".symbols.json");
+        if (fs::is_regular_file(bundled)) {
+            split.symbols = build::WasmTraceSymbols::parse(read_wasm_input(bundled));
+        } else {
+            const auto directory = path.has_parent_path() ? path.parent_path() : fs::path(".");
+            for (const auto& file : fs::directory_iterator(directory)) {
+                if (!file.is_regular_file() || !file.path().filename().string().ends_with(".symbols.json")) continue;
+                try {
+                    auto symbols = build::WasmTraceSymbols::parse(read_wasm_input(file.path()));
+                    if (symbols.build_id == split.plan.build_id) {
+                        split.symbols = std::move(symbols);
+                        break;
+                    }
+                } catch (const std::exception&) {
+                    // Adjacent symbol files can belong to other compiler tools.
+                }
+            }
+        }
+        if (split.symbols.build_id.empty()) throw std::runtime_error("missing build-matched WASM trace symbols");
+        if (!split.symbols.target.empty() && split.symbols.target != wasm32_target_triple)
+            throw std::runtime_error("split plan requires wasm32 trace symbols");
+        split.validation = build::validate_wasm_split_plan(split.plan, split.symbols);
+        if (!split.validation.ok) {
+            std::cout << split.validation.json();
+            return {};
+        }
+        std::map<std::string, std::string> preview;
+        const auto edits = build::apply_wasm_split_plan(split.plan, split.symbols, root, true, &preview);
+        if (dry_run || !edits.ok) std::cout << edits.json();
+        if (!edits.ok) return {};
+        for (auto& [file, source] : preview) overlay.insert_or_assign((root / file).string(), std::move(source));
+        return split;
+    } catch (const std::exception& error) {
+        build::WasmSplitValidation result;
+        result.errors.push_back({"E_SPLIT_INPUT", {}, path.string(), 0, error.what(),
+            "Provide the plan and its matching trace symbols."});
+        std::cout << result.json();
+        return {};
+    }
+}
+
+void apply_wasm_split_layout(build::WasmChunkPlan& chunks, const WasmSplitBuild& split) {
+    const auto& plan = split.plan;
+    if (chunks.entry != plan.entry) throw std::runtime_error("E_SPLIT_ENTRY: entry changed since profiling");
+    for (const auto& name : plan.lazy_packages)
+        if (!chunks.chunks.contains(name) || chunks.chunks.at(name).layer != build::WasmLayer::L2)
+            throw std::runtime_error("E_SPLIT_IMPORT: projected source does not produce lazy package " + name);
+
+    std::map<std::string, std::vector<std::string>> peers;
+    for (const auto& [_, group] : plan.package_groups)
+        for (const auto& name : group) peers.emplace(name, group);
+
+    const auto expand = [&](std::vector<std::string> names, std::string_view requester) {
+        std::set<std::string> selected;
+        while (!names.empty()) {
+            auto name = std::move(names.back());
+            names.pop_back();
+            if (!selected.insert(name).second) continue;
+            const auto& dependencies = chunks.chunks.at(name).dependencies;
+            names.insert(names.end(), dependencies.begin(), dependencies.end());
+            if (const auto group = peers.find(name); group != peers.end())
+                names.insert(names.end(), group->second.begin(), group->second.end());
+        }
+        std::vector<std::string> ids;
+        for (const auto& name : chunks.order)
+            if (name != requester && selected.contains(name)) ids.push_back(chunks.chunks.at(name).logical_id);
+        return ids;
+    };
+
+    std::vector startup{chunks.entry};
+    startup.insert(startup.end(), plan.eager_packages.begin(), plan.eager_packages.end());
+    if (const auto hints = plan.prefetch_hints.find(chunks.entry); hints != plan.prefetch_hints.end())
+        startup.insert(startup.end(), hints->second.begin(), hints->second.end());
+    for (const auto& [name, chunk] : chunks.chunks)
+        if (chunk.layer == build::WasmLayer::L0) startup.push_back(name);
+    chunks.chunks.at(chunks.entry).preload = expand(std::move(startup), chunks.entry);
+
+    for (const auto& [name, group] : peers) {
+        if (name == chunks.entry) continue;
+        auto roots = group;
+        if (const auto hints = plan.prefetch_hints.find(name); hints != plan.prefetch_hints.end())
+            roots.insert(roots.end(), hints->second.begin(), hints->second.end());
+        chunks.prefetch[chunks.chunks.at(name).logical_id] = expand(std::move(roots), name);
+    }
+    for (const auto& [route, names] : plan.prefetch_hints) {
+        if (route == chunks.entry) continue;
+        chunks.prefetch[route] = expand(names, {});
+        if (chunks.chunks.contains(route)) chunks.prefetch.try_emplace(chunks.chunks.at(route).logical_id, chunks.prefetch.at(route));
+    }
+}
+
+int finish_wasm_split(const build::WasmChunkPlan& chunks, const fs::path& destination, const WasmSplitBuild& split) {
+    auto report = split.validation;
+    report.after_first_load_bytes = 0;
+    const auto& entry = chunks.chunks.at(chunks.entry);
+    for (const auto& [name, chunk] : chunks.chunks) {
+        if (name != chunks.entry && std::ranges::find(entry.preload, chunk.logical_id) == entry.preload.end()) continue;
+        const auto profiled = std::ranges::find(split.symbols.packages, name, &build::WasmTracePackage::name);
+        if (chunk.external && profiled == split.symbols.packages.end())
+            throw std::runtime_error("missing profiled size for external WASM chunk " + name);
+        report.after_first_load_bytes += chunk.external ? profiled->raw_bytes : fs::file_size(destination / chunk.url);
+    }
+    report.saved_bytes = static_cast<int64_t>(report.before_first_load_bytes) - static_cast<int64_t>(report.after_first_load_bytes);
+    report.saved_pct = build::wasm_split_detail::percent(static_cast<double>(report.saved_bytes), report.before_first_load_bytes);
+    if (split.apply) {
+        const auto edits = build::apply_wasm_split_plan(split.plan, split.symbols, split.root, false);
+        std::cout << edits.json();
+        if (!edits.ok) return 1;
+    }
+    std::cout << report.json();
+    std::cerr << "WASM first load: " << report.before_first_load_bytes << " B before, "
+              << report.after_first_load_bytes << " B after (" << report.saved_bytes << " B saved)\n";
+    return 0;
 }
 
 void populate_trace_layout(build::WasmTraceSymbols& symbols, const build::WasmChunkPlan& plan) {
@@ -1604,11 +1741,14 @@ int analyze_wasm_trace_cli(int argc, char** argv) {
         return 2;
     }
     try {
-        const auto report = build::analyze_wasm_trace(build::WasmTraceSymbols::parse(read_wasm_input(symbols)),
-                                                     build::WasmRuntimeTrace::parse(read_wasm_input(trace)));
-        if (!plan_output.empty() && !write_atomic(plan_output, report.recommended_plan.json()))
-            throw std::runtime_error("cannot write split plan `" + plan_output.string() + "`");
-        if (output.empty()) std::cout << report.json() << '\n';
+        const auto metadata = build::WasmTraceSymbols::parse(read_wasm_input(symbols));
+        const auto report = build::analyze_wasm_trace(metadata, build::WasmRuntimeTrace::parse(read_wasm_input(trace)));
+        if (!plan_output.empty()) {
+            if (!write_atomic(plan_output.string() + ".symbols.json", metadata.json()) ||
+                !write_atomic(plan_output, report.recommended_plan.json()))
+                throw std::runtime_error("cannot write split plan and symbol snapshot `" + plan_output.string() + "`");
+        }
+        if (output.empty()) std::cout << report.json();
         else if (!write_atomic(output, report.json()))
             throw std::runtime_error("cannot write trace report `" + output.string() + "`");
         return 0;
@@ -1836,7 +1976,8 @@ void build_wasm_chunks(const WasmProgramPlan& program_plan, const ir::IrModule& 
 
 // The Stage-1 snapshot describes the same inputs as KIR, including the resolved import paths.
 int execute_wasm_stage1(const Options& opts, const ModuleLoader::Overlay* overlay,
-                        const ProjectImportContext& project, std::string_view kir) {
+                        const ProjectImportContext& project, std::string_view kir,
+                        const WasmSplitBuild* split = nullptr) {
     if (kir.empty()) {
         const auto compiler = wasm_stage1_compiler();
         const auto opt = opts.opt_level == build::opt_size ? "s" : opts.opt_level == build::opt_min_size ? "z" :
@@ -1985,6 +2126,7 @@ int execute_wasm_stage1(const Options& opts, const ModuleLoader::Overlay* overla
         const auto manifest = build::WasmStaticManifest::parse(read_wasm_input(opts.wasm_static_manifest));
         plan.apply_static_manifest(manifest, base.target, opts.wasm_base_url);
     }
+    if (split) apply_wasm_split_layout(plan, *split);
     if (opts.command == Options::Command::Check) {
         std::cout << plan.importmap_json();
         return 0;
@@ -1992,18 +2134,23 @@ int execute_wasm_stage1(const Options& opts, const ModuleLoader::Overlay* overla
     const auto root = project.root.empty() ? fs::current_path() : fs::path(project.root);
     const auto destination = opts.output_specified ? fs::path(opts.output_path) : root / "keel-out/wasm";
     build_wasm_program(plan, program, symbols, destination, root, base, opts, std::move(effects));
-    return 0;
+    return split ? finish_wasm_split(plan, destination, *split) : 0;
 }
 
 int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
                  build::WasmChunkMode wasm_chunks,
-                 const ProjectImportContext& project, std::string_view stage1_kir) {
+                 const ProjectImportContext& project, std::string_view stage1_kir, const WasmSplitBuild* split) {
     const bool layered = wasm_chunks == build::WasmChunkMode::Layered;
     build::TargetTriple target;
     const bool is_wasm = build::TargetTriple::parse(opts.target_triple, target) && is_wasm_target(target);
     if (opts.wasm_trace && (layered || opts.command != Options::Command::Build ||
         (opts.target_triple != wasm32_target_triple && opts.target_triple != "wasm64-unknown-unknown"))) {
         std::cerr << "--wasm-trace requires a monolithic wasm32 or wasm64 unknown-unknown build\n";
+        return 2;
+    }
+    if ((!opts.wasm_split_plan.empty() && (!layered || opts.command != Options::Command::Build)) ||
+        ((opts.apply_plan || opts.dry_run) && opts.wasm_split_plan.empty())) {
+        std::cerr << "--wasm-split-plan requires a layered WASM build and is required by --apply-plan and --dry-run\n";
         return 2;
     }
     if (is_wasm && (opts.command == Options::Command::Run || opts.command == Options::Command::Test ||
@@ -2086,6 +2233,24 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
         std::cerr << "error: " << error.what() << '\n';
         return 1;
     }
+    std::optional<WasmSplitBuild> requested_split;
+    ModuleLoader::Overlay split_overlay;
+    if (!opts.wasm_split_plan.empty() && !split) {
+        if (overlay) split_overlay = *overlay;
+        requested_split = prepare_wasm_split(opts.wasm_split_plan, wasm_project_root(opts.input_path, project),
+                                             opts.apply_plan, opts.dry_run, split_overlay);
+        if (!requested_split || opts.dry_run) return requested_split ? 0 : 1;
+        split = &*requested_split;
+        overlay = &split_overlay;
+    }
+    if (split && !stage1_kir.empty()) {
+        try {
+            return execute_wasm_stage1(opts, overlay, project, stage1_kir, split);
+        } catch (const std::exception& error) {
+            std::cerr << "error: " << error.what() << '\n';
+            return 1;
+        }
+    }
     Options eff = opts;
     if (is_wasm && eff.command == Options::Command::Build && !eff.output_specified && eff.output_path == "a.out") {
         eff.output_path = "a.wasm";
@@ -2159,7 +2324,7 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
         return diag.has_errors() ? 1 : 0;
     }
     if (!analysis->semantics || diag.has_errors()) {
-        if (layered && !opts.emit_bmeta && (!stage1_kir.empty() || std::ranges::any_of(prog.sources, [](const auto& source) {
+        if (layered && !split && !opts.emit_bmeta && (!stage1_kir.empty() || std::ranges::any_of(prog.sources, [](const auto& source) {
                 const auto directory = fs::path(source->path()).parent_path();
                 return std::ranges::any_of(build::wasm_standard_packages, [&](std::string_view name) {
                     return needs_stage1_wasm_frontend(name) && directory == wasm_standard_source(name).parent_path();
@@ -2337,10 +2502,11 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
                 throw std::runtime_error("layered linking requires wasm32-unknown-unknown");
             const auto root = project.root.empty() ? fs::current_path() : fs::path(project.root);
             WasmBaseInputs base(eff.target_triple);
-            const auto plan = plan_wasm_chunks(prog, sema_res, base, opts);
+            auto plan = plan_wasm_chunks(prog, sema_res, base, opts);
             const auto destination = has_output ? fs::path(eff.output_path) : root / "keel-out/wasm";
+            if (split) apply_wasm_split_layout(plan.chunks, *split);
             build_wasm_chunks(plan, ir_mod, sema_res, destination, root, base, opts);
-            return 0;
+            return split ? finish_wasm_split(plan.chunks, destination, *split) : 0;
         } catch (const std::exception& error) {
             std::cerr << "error: " << error.what() << '\n';
             return 1;
@@ -2416,6 +2582,7 @@ struct HostProject {
     std::string cwd;
     std::string output;
     ModuleLoader::Overlay overlay;
+    std::optional<WasmSplitBuild> wasm_split;
     bool x_dependency = false;
 };
 
@@ -2999,8 +3166,11 @@ bool write_atomic(const std::filesystem::path& path, std::string_view bytes) {
         const auto existing = read_binary_file(path, bytes.size());
         if (existing == bytes) return true;
     }
-    std::filesystem::create_directories(path.parent_path(), error);
-    if (error) return false;
+    error.clear();
+    if (!path.parent_path().empty()) {
+        std::filesystem::create_directories(path.parent_path(), error);
+        if (error) return false;
+    }
     const auto temporary = path.string() + ".tmp." +
         std::to_string(current_process_id()) + "." + random_hex_suffix();
     {
@@ -4548,6 +4718,17 @@ extern "C" const char* keel_host_project_error() { return host_project_error.c_s
 
 extern "C" void keel_host_close_project(int64_t handle) { delete &host_project(handle); }
 
+extern "C" int64_t keel_host_prepare_wasm_split(int64_t handle, const char* plan, int64_t apply, int64_t dry_run) {
+    auto& project = host_project(handle);
+    if (project.inputs.size() != 1) {
+        std::cerr << "error: WASM split plan requires exactly one application entry\n";
+        return 1;
+    }
+    const auto root = wasm_project_root(project.inputs.front(), {project.root, project.x_dependency});
+    project.wasm_split = prepare_wasm_split(plan, root, apply != 0, dry_run != 0, project.overlay);
+    return !project.wasm_split ? 1 : dry_run ? -1 : 0;
+}
+
 extern "C" int64_t keel_host_wasm_chunks(int64_t handle, const char* input, const char* target,
                                          int64_t opt_level, const char* output, int64_t emit,
                                          const char* manifest, const char* base_url, int64_t wasm_debug,
@@ -4566,7 +4747,7 @@ extern "C" int64_t keel_host_wasm_chunks(int64_t handle, const char* input, cons
     }
     const auto& project = host_project(handle);
     return execute_impl(options, &project.overlay, build::WasmChunkMode::Layered,
-                        {project.root, project.x_dependency}, stage1_kir);
+                        {project.root, project.x_dependency}, stage1_kir, project.wasm_split ? &*project.wasm_split : nullptr);
 }
 
 extern "C" int64_t keel_host_wasm_trace(int64_t handle, const char* input, const char* target,

@@ -1010,7 +1010,8 @@ inline bool parses(const SourceFile& source) {
 [[nodiscard]] inline WasmApplyPlanResult apply_wasm_split_plan(const WasmSplitPlan& plan,
                                                                const WasmTraceSymbols& symbols,
                                                                const std::filesystem::path& project_root,
-                                                               bool dry_run) {
+                                                               bool dry_run,
+                                                               std::map<std::string, std::string>* preview_sources = nullptr) {
     using namespace wasm_split_detail;
     const auto validation = validate_wasm_split_plan(plan, symbols);
     WasmApplyPlanResult result{validation.ok, dry_run, {}};
@@ -1121,6 +1122,8 @@ inline bool parses(const SourceFile& source) {
             if (edit.blocked_reason.empty()) edit.blocked_reason = "another edit or plan precondition failed";
         return result;
     }
+    if (preview_sources)
+        for (const auto& [file, source] : staged) preview_sources->emplace(file, source.after);
     if (dry_run) return result;
     auto next = staged.cbegin();
     for (; next != staged.cend(); ++next) {

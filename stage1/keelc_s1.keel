@@ -33,6 +33,7 @@ extern "c" fn keel_host_wasm_chunks(project: i64, input: String, target: String,
                                   wasm_debug: i64, kir: String) -> i64
 extern "c" fn keel_host_wasm_trace(project: i64, input: String, target: String, opt: i64,
                                  output: String, object: String, wasm_debug: i64, libraries: String, kir: String) -> i64
+extern "c" fn keel_host_prepare_wasm_split(project: i64, plan: String, apply: i64, dry_run: i64) -> i64
 extern "c" fn keel_host_set_pointer_width(width: i64) -> i64
 extern "c" fn keel_rt_set_env(name: String, value: String)
 extern "c" fn keel_host_frontend_begin(project: i64, options_key: String) -> i64
@@ -310,6 +311,9 @@ struct CliOptions {
     wasm_chunks: String,
     wasm_debug: bool,
     wasm_trace: bool,
+    wasm_split_plan: String,
+    apply_plan: bool,
+    dry_run: bool,
     wasm_static_manifest: String,
     wasm_base_url: String,
     definitions: i64,
@@ -358,6 +362,7 @@ fn print_usage() {
     println("  emit-header <file> -o <header>")
     println("Use keelc wasm pack-base --target=wasm32-unknown-unknown --out <dir> [--base-url=<url>] [--include=all|core,...].")
     println("Layered WASM options: --wasm-static-manifest=<path>, --wasm-base-url=<url>, --wasm-debug.")
+    println("WASM profiling: --wasm-trace, wasm analyze-trace, --wasm-split-plan=<path> [--apply-plan] [--dry-run].")
     println("Optimization: -O0 (default), -O2, -O3, -Os, -Oz, or --release.")
     println("Telemetry: --timings (or --time-report); add --format=json for JSON.")
 }
@@ -438,6 +443,7 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
         input: "", output: "", kir_path: "", object_path: "", header_path: "",
         global_cache_dir: "",
         graph: "", target: "", wasm_chunks: "single", wasm_debug: false, wasm_trace: false, wasm_static_manifest: "", wasm_base_url: "", definitions: buf_new(), libraries: buf_new(),
+        wasm_split_plan: "", apply_plan: false, dry_run: false,
         opt_level: -1, coro_mode: "", release_symbols: "", sanitize_mem: false, sanitize_quarantine: false,
         test_sim: false, test_seed: "", test_shrink: false, track_alloc: "",
         args_start: argc, emit_bmeta: false, emit_llvm: false,
@@ -512,6 +518,12 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
             opts.wasm_debug = true
         } else if str_eq(arg, "--wasm-trace") {
             opts.wasm_trace = true
+        } else if str_starts_with(arg, "--wasm-split-plan=") && str_len(arg) > 18 {
+            opts.wasm_split_plan = option_value(arg, 18)
+        } else if str_eq(arg, "--apply-plan") {
+            opts.apply_plan = true
+        } else if str_eq(arg, "--dry-run") {
+            opts.dry_run = true
         } else if str_starts_with(arg, "--wasm-static-manifest=") && str_len(arg) > 23 {
             opts.wasm_static_manifest = option_value(arg, 23)
         } else if str_starts_with(arg, "--wasm-base-url=") && str_len(arg) > 16 {
@@ -856,6 +868,11 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
         cli_error("--wasm-trace requires a monolithic wasm32 or wasm64 unknown-unknown build")
         return 2
     }
+    if (!str_eq(opts.wasm_split_plan, "") && (!str_eq(command, "build") || !str_eq(opts.wasm_chunks, "layered"))) ||
+        ((opts.apply_plan || opts.dry_run) && str_eq(opts.wasm_split_plan, "")) {
+        cli_error("--wasm-split-plan requires a layered WASM build and is required by --apply-plan and --dry-run")
+        return 2
+    }
     if (!str_eq(opts.wasm_static_manifest, "") && !str_eq(opts.wasm_chunks, "layered")) ||
         (!str_eq(opts.wasm_base_url, "") && str_eq(opts.wasm_static_manifest, "")) {
         cli_error("--wasm-static-manifest requires layered WASM and --wasm-base-url requires a manifest")
@@ -901,6 +918,14 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
         return 1
     }
     if timings != 0 { timing_mark(timings, 1) }
+    if !str_eq(opts.wasm_split_plan, "") {
+        let status: i64 = unsafe { keel_host_prepare_wasm_split(project, opts.wasm_split_plan, flag(opts.apply_plan), flag(opts.dry_run)) }
+        if status != 0 {
+            unsafe { keel_host_close_project(project) }
+            if status < 0 { return 0 }
+            return status
+        }
+    }
     let count: i64 = unsafe { keel_host_project_input_count(project) }
     let mut result: i64 = 0
     let mut i: i64 = 0

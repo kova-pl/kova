@@ -31,6 +31,9 @@ struct Options {
     int opt_level = -1;  // Defaults to O0 or O3 according to release_opt.
     bool wasm_debug = false;
     bool wasm_trace = false;
+    std::string wasm_split_plan;
+    bool apply_plan = false;
+    bool dry_run = false;
     std::string keep_object;
     std::string wasm_static_manifest;
     std::string wasm_base_url;

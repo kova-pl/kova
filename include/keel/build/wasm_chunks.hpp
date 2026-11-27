@@ -94,6 +94,7 @@ struct WasmChunkPlan {
     int opt_level;
     std::map<std::string, WasmChunk> chunks;
     std::vector<std::string> order;
+    std::map<std::string, std::vector<std::string>> prefetch;
 
     void apply_static_manifest(const WasmStaticManifest& manifest, std::string_view target,
                                std::string_view base_url_override = {});
@@ -156,6 +157,22 @@ struct WasmChunkPlan {
             quote(chunk.integrity);
         }
         if (comma) json += '}';
+        if (!prefetch.empty()) {
+            json += ",\"prefetch\":{";
+            bool first = true;
+            for (const auto& [route, ids] : prefetch) {
+                if (!first) json += ',';
+                first = false;
+                quote(route);
+                json += ":[";
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    if (i) json += ',';
+                    quote(ids[i]);
+                }
+                json += ']';
+            }
+            json += '}';
+        }
         return json + "}\n";
     }
 };
@@ -189,7 +206,7 @@ public:
                                            int opt_level, std::vector<WasmPackage> packages) {
         if (!valid_fingerprint(target_abi_fingerprint) || !valid_opt_level(opt_level))
             throw std::invalid_argument("invalid WASM target ABI fingerprint or optimization level");
-        WasmChunkPlan result{std::move(entry), std::move(target_abi_fingerprint), opt_level, {}, {}};
+        WasmChunkPlan result{std::move(entry), std::move(target_abi_fingerprint), opt_level, {}, {}, {}};
         std::set<std::string> routes;
         for (auto& package : packages) {
             const auto name = package.name;
