@@ -68,6 +68,15 @@ Decouple waiting for socket readability from allocating the per-request arena:
 
 ---
 
+### Native runtime defaults
+
+The HTTP server waits for readability before borrowing a wire buffer and allocating a request arena. Optimized native builds use the Tier 4 stackless ABI where the compiler can lower a task. Other tasks use regular guarded stacks.
+
+- Set `KEEL_STACK_RECLAIM_WATERMARK` to a nonnegative decimal integer to enable below-SP reclaim when a private stack parks and cached-stack reclaim at that watermark. `0` advises every stack returned to the cache. With the setting absent, idle stacks can still be reclaimed through the explicit pool API.
+- Set `KEEL_CORO_FREEZE=1` to enable Tier 3 on supported non-ASan POSIX targets. If Tier 2 is also enabled, Tier 3 handles shared execution stacks and Tier 2 can still reclaim private stacks.
+- Set `KEEL_STACK_SLAB=1` to opt into slab stacks on POSIX. An explicit nonzero stack-size override takes precedence, followed by `KEEL_STACK_SLAB`, then the legacy `KEEL_CORO_SLAB_STACKS` alias. Slab selection takes precedence over Tier 2 and Tier 3 and reports conflicting requests. Use the explicit idle reclaim API to reclaim whole idle slabs.
+- Set `KEEL_IO_URING=1` to request Linux io_uring for positional file I/O. The runtime uses epoll by default and falls back to it when the kernel or sandbox lacks the required support. Socket readiness uses the separate reactor.
+
 ## 3. Tier 2 (方案二) — Below-SP & Idle Physical-Page Reclaim (`madvise`)
 
 Tier 2 targets the resident physical pages of parked stackful coroutines without changing the 512 KiB virtual address model or breaking any C FFI pointers.
@@ -79,10 +88,10 @@ When a stackful coroutine parks (or returns from a deep call stack to a shallow 
 High Address  +-------------------------------+ <- stack->base + stack->bytes (top)
               |  Active / Live Stack Frames   |   [sp .. top]  (PRESERVED)
               +-------------------------------+ <- sp (stack pointer at park)
-              |  ABI Redzone / Partial Page   |   [page_floor(sp) .. sp] (PRESERVED)
-              +-------------------------------+ <- page_floor(sp)
+              |  ABI Redzone / Partial Page   |   [reclaim_end .. sp] (PRESERVED)
+              +-------------------------------+ <- reclaim_end = page_floor(sp - redzone)
               |  Dead Stack Pages             |
-              |  (reclaimed via madvise)      |   [base + guard .. page_floor(sp))
+              |  (reclaimed via madvise)      |   [base + guard .. reclaim_end)
               +-------------------------------+ <- stack->base + stack->guard
 Low Address   |  Guard Page (PROT_NONE)       |   [stack->base .. base + guard)
               +-------------------------------+ <- stack->base

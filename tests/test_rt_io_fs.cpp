@@ -1253,7 +1253,22 @@ void test_linear_io_native() {
     require(fd >= 0, "create positional I/O file");
     auto page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
 #endif
+#if defined(__linux__)
+    const char* uring_env = std::getenv("KEEL_IO_URING");
+    const bool was_set = uring_env != nullptr;
+    const std::string previous = was_set ? uring_env : "";
+    require(unsetenv("KEEL_IO_URING") == 0, "clear io_uring option");
+    auto* default_loop = keel_io_loop_create();
+    require(default_loop && keel_io_loop_backend(default_loop) == KEEL_IO_BACKEND_EPOLL,
+            "use epoll by default for positional file I/O");
+    keel_io_loop_destroy(default_loop);
+    require(setenv("KEEL_IO_URING", "1", 1) == 0, "request io_uring");
+#endif
     auto* loop = keel_io_loop_create();
+#if defined(__linux__)
+    require((was_set ? setenv("KEEL_IO_URING", previous.c_str(), 1) : unsetenv("KEEL_IO_URING")) == 0,
+            "restore io_uring option");
+#endif
     require(loop, "create native linear I/O loop");
 #if defined(_WIN32)
     require(keel_io_loop_backend(loop) == KEEL_IO_BACKEND_IOCP, "use IOCP for overlapped file");

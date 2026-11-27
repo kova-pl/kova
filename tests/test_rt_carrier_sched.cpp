@@ -440,16 +440,6 @@ void eventually(Predicate predicate, const char* message) {
     }
 }
 
-#ifdef _MSC_VER
-__declspec(noinline)
-#else
-[[gnu::noinline]]
-#endif
-std::thread::id os_thread_id() {
-    // Fetch the OS identity in a new call after a potentially migrating yield.
-    return std::this_thread::get_id();
-}
-
 enum class WakePoint { before_park, before_block, after_switch, stale_while_parked };
 
 struct ParkStress {
@@ -565,12 +555,12 @@ void test_park_stress() {
 struct BlockWorker {
     std::binary_semaphore entered{0};
     std::binary_semaphore leave{0};
-    std::thread::id id;
+    keel_os_thread_id_t id{};
 };
 
 void hold_worker(void* arg) {
     auto& worker = *static_cast<BlockWorker*>(arg);
-    worker.id = os_thread_id();
+    worker.id = keel_os_thread_id();
     worker.entered.release();
     acquire(worker.leave, "test did not release a blocked worker");
 }
@@ -578,8 +568,8 @@ void hold_worker(void* arg) {
 struct Migration {
     keel_ws_sched_t* scheduler;
     BlockWorker owner_blocker;
-    std::thread::id original;
-    std::thread::id resumed;
+    keel_os_thread_id_t original{};
+    keel_os_thread_id_t resumed{};
     keel_context_frame_t* task_frame{};
     std::atomic<unsigned> restored_roots{0};
     keel_domain_t domain{};
@@ -610,7 +600,9 @@ void migrating_task(void* arg) {
     frame.deadline_ns = UINT64_C(0x123456789);
     *keel_current_frame_slot() = &frame;
     migration.task_frame = &frame;
-    migration.original = os_thread_id();
+    // Fetch the carrier ID out of line. The compiler can reuse a direct
+    // pthread_self() result across a call that actually migrates the task.
+    migration.original = keel_os_thread_id();
     keel_rt_enter_shared_write_lock();
     keel_carrier_set_switch_observer(check_worker_root, arg);
     require(std::fesetround(FE_DOWNWARD) == 0, "could not set task rounding mode");
@@ -619,7 +611,7 @@ void migrating_task(void* arg) {
 
     keel_coro_yield();
 
-    migration.resumed = os_thread_id();
+    migration.resumed = keel_os_thread_id();
     require(migration.original != migration.resumed, "yielded task did not migrate");
     require(keel_current_frame() == &frame && frame.domain == &migration.domain &&
             frame.mem_mgr == &migration.mem_mgr && frame.cancel_state == &migration.cancel &&
@@ -661,7 +653,7 @@ struct IsolatedMigration {
     keel_ws_sched_t* scheduler;
     keel_mpmc_chan_t* channel;
     BlockWorker owner_blocker;
-    std::thread::id before, after;
+    keel_os_thread_id_t before{}, after{};
     std::array<int, 4> order{};
     size_t count{};
     uintptr_t stack_limit{};
@@ -678,7 +670,7 @@ void record_migration_cleanup(void* arg, keel_cleanup_reason_t reason) {
     require(test.count < test.order.size(), "cleanup ran more than once");
     require(reason == (cleanup.id == 0 ? KEEL_CLEANUP_NORMAL : KEEL_CLEANUP_TRAP),
             "cleanup received the wrong reason");
-    require(os_thread_id() == test.after, "cleanup ran outside the resumed worker");
+    require(keel_os_thread_is_current(test.after), "cleanup ran outside the resumed worker");
     test.order[test.count++] = cleanup.id;
 }
 
@@ -697,7 +689,7 @@ int64_t migrating_isolate_body(void* arg) {
     int64_t value = 0;
     require(keel_mpmc_chan_recv_wait(test.channel, &value, nullptr, 0) == KEEL_WAIT_OK && value == 42,
             "isolation task did not receive after parking");
-    test.after = os_thread_id();
+    test.after = keel_os_thread_id();
     require(test.after != test.before && std::fegetround() == FE_UPWARD,
             "isolate did not migrate with its floating-point environment");
     require(keel_coro_current_stack_limit() == test.stack_limit,
@@ -712,7 +704,7 @@ int64_t migrating_isolate_body(void* arg) {
 
 void migrating_isolate(void* arg) {
     auto& test = *static_cast<IsolatedMigration*>(arg);
-    test.before = os_thread_id();
+    test.before = keel_os_thread_id();
     test.stack_limit = keel_coro_current_stack_limit();
     keel_cleanup_node_t outer;
     MigrationCleanup outer_callback{&test, 0};
@@ -726,7 +718,7 @@ void migrating_isolate(void* arg) {
                 std::string_view(info.message) == "trap after migration",
             "isolate did not return TrapInfo after migration");
     require(keel_cleanup_top() == &outer && test.count == 3 &&
-                std::fegetround() == FE_DOWNWARD && os_thread_id() == test.after,
+                std::fegetround() == FE_DOWNWARD && keel_os_thread_is_current(test.after),
             "isolate failed to restore the outer cleanup chain and registers");
     keel_cleanup_unwind_to(nullptr, KEEL_CLEANUP_NORMAL);
     require(test.order == std::array<int, 4>{3, 2, 1, 0}, "cleanup order or disarm was incorrect");
@@ -826,15 +818,15 @@ void test_work_stealing_and_stack_churn() {
 struct RemoteWait {
     explicit RemoteWait(bool coroutine) : coroutine(coroutine) {}
     bool coroutine;
-    std::thread::id entered_on;
-    std::thread::id resumed_on;
+    keel_os_thread_id_t entered_on{};
+    keel_os_thread_id_t resumed_on{};
     std::binary_semaphore armed{0};
     keel_carrier_waker_t waker{};
 };
 
 void remote_wait(void* arg) {
     auto& wait = *static_cast<RemoteWait*>(arg);
-    wait.entered_on = os_thread_id();
+    wait.entered_on = keel_os_thread_id();
     require(keel_current_carrier().hooks->is_coro == wait.coroutine, "blocking task used the wrong carrier");
     auto* frame = keel_current_frame();
     auto waker = keel_coro_arm_waker();
@@ -846,7 +838,7 @@ void remote_wait(void* arg) {
             "remote wake timed out");
     keel_coro_disarm_waker(waker);
     keel_waker_release(waker);
-    wait.resumed_on = os_thread_id();
+    wait.resumed_on = keel_os_thread_id();
     require(wait.entered_on == wait.resumed_on && keel_current_frame() == frame,
             "a pinned execution moved to another OS thread");
 }
@@ -877,7 +869,7 @@ void test_local_affinity() {
     require(keel_local_sched_wait_idle(local, keel_monotonic_now_ns() + 10 * second_ns),
             "remote wake failed to drain local task");
     notifier.join();
-    require(wait.resumed_on == os_thread_id(), "local task did not resume on the creating thread");
+    require(keel_os_thread_is_current(wait.resumed_on), "local task did not resume on the creating thread");
     check_drained(keel_local_sched_stats(local), 1);
     require(keel_local_sched_stack_stats(local).live_stacks == 0, "local stack remained checked out");
     keel_local_sched_destroy(local);
@@ -894,8 +886,8 @@ void test_os_manager() {
             "OS manager failed to spawn two threads");
     acquire(first.armed, "first OS task did not arm");
     acquire(second.armed, "second OS task did not arm");
-    require(first.entered_on != second.entered_on && first.entered_on != os_thread_id() &&
-            second.entered_on != os_thread_id(), "OS manager did not use one OS thread per task");
+    require(first.entered_on != second.entered_on && !keel_os_thread_is_current(first.entered_on) &&
+            !keel_os_thread_is_current(second.entered_on), "OS manager did not use one OS thread per task");
     eventually([&] {
         return keel_carrier_waker_phase(first.waker) == KEEL_CARRIER_PARKED &&
                keel_carrier_waker_phase(second.waker) == KEEL_CARRIER_PARKED;
@@ -1158,6 +1150,33 @@ void test_run_next_fairness() {
 }
 
 #if !defined(_WIN32)
+void test_below_sp_redzone_boundary() {
+    if (!freeze_supported) return;
+    auto* stack = keel_stack_acquire(nullptr);
+    require(stack, "could not allocate redzone test stack");
+    const auto page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    auto* low = static_cast<char*>(keel_stack_usable_low(stack));
+    auto* page_start = low + 2 * page;
+    volatile char* redzone_byte = page_start - 1;
+    *redzone_byte = 42;
+    for (size_t offset : {0, 16, 112, 127}) {
+        keel_machine_ctx_t saved{};
+#if defined(__aarch64__) || defined(__arm64__)
+        saved.coro.ctx.sp = page_start + offset;
+#else
+        saved.coro.ctx.rsp = page_start + offset;
+#endif
+        require(keel_stack_reclaim_below_sp(stack, keel_stack_sp(&saved)) == 1,
+                "reclaimed the page containing the saved SP redzone");
+        require(*redzone_byte == 42, "modified the saved SP redzone");
+    }
+    require(keel_stack_reclaim_below_sp(stack, low + 1) == 0,
+            "redzone crossed the stack's usable low bound");
+    require(keel_stack_reclaim_below_sp(stack, page_start + 128) == 2,
+            "retained a full page below the saved SP redzone");
+    keel_stack_release(nullptr, stack);
+}
+
 struct ReclaimProbe {
     uint64_t magic = UINT64_C(0x9e3779b97f4a7c15);
     size_t reclaimed = 0;
@@ -1196,6 +1215,60 @@ void test_below_sp_reclaim() {
     }
     check_drained(keel_ws_sched_stats(ws), 1);
     keel_ws_sched_destroy(ws);
+}
+
+void test_runtime_stack_profiles() {
+    if (!freeze_supported) return;
+    constexpr std::array options{"KEEL_STACK_RECLAIM_WATERMARK", "KEEL_CORO_FREEZE",
+                                 "KEEL_STACK_SLAB", "KEEL_CORO_SLAB_STACKS"};
+    std::array<std::string, options.size()> previous;
+    std::array<bool, options.size()> present{};
+    for (size_t i = 0; i < options.size(); ++i) {
+        if (const char* value = std::getenv(options[i])) {
+            present[i] = true;
+            previous[i] = value;
+        }
+        require(unsetenv(options[i]) == 0, "could not clear stack profile option");
+    }
+    auto run = [](bool reclaim, bool freeze, bool slab) {
+        auto* sched = keel_local_sched_create(0);
+        require(sched, "could not create stack profile scheduler");
+        require((keel_local_sched_slab_stats(sched).stack_size != 0) == slab,
+                "scheduler selected unexpected stack allocator");
+        keel_completion_t gate;
+        keel_completion_init(&gate);
+        require(keel_local_sched_spawn(sched, [](void* arg) {
+                    require(keel_completion_wait(static_cast<keel_completion_t*>(arg), nullptr, 0)
+                                == KEEL_WAIT_OK, "profile task failed to resume");
+                }, &gate) == KEEL_SPAWN_OK, "could not spawn stack profile task");
+        require(!keel_local_sched_wait_idle(sched, keel_monotonic_now_ns() + 5'000'000),
+                "expected profile task to park");
+        const auto stats = keel_local_sched_stack_stats(sched);
+        require((stats.reclaimed_pages > 0) == reclaim, "unexpected automatic stack reclaim");
+        require((stats.freeze_count > 0) == freeze, "unexpected stack freeze");
+        require(stats.live_stacks == 1, "stackful task did not have a live execution stack");
+        keel_completion_signal(&gate);
+        require(keel_local_sched_wait_idle(sched, keel_monotonic_now_ns() + second_ns),
+                "stack profile task did not drain");
+        keel_local_sched_destroy(sched);
+    };
+    run(false, false, false);
+    require(setenv(options[0], "8junk", 1) == 0, "could not set invalid watermark");
+    run(false, false, false);
+    require(setenv(options[0], "0", 1) == 0, "could not opt into stack reclaim");
+    run(true, false, false);
+    require(setenv(options[1], "1", 1) == 0, "could not opt into stack freeze");
+    run(false, true, false);
+    require(setenv(options[3], "1", 1) == 0, "could not select the legacy slab option");
+    run(false, false, true);
+    require(setenv(options[2], "0", 1) == 0, "could not override the legacy slab option");
+    run(false, true, false);
+    require(setenv(options[2], "1", 1) == 0, "could not opt into slab stacks");
+    run(false, false, true);
+    for (size_t i = 0; i < options.size(); ++i) {
+        require((present[i] ? setenv(options[i], previous[i].c_str(), 1) : unsetenv(options[i])) == 0,
+                "could not restore stack profile option");
+    }
 }
 #endif
 
@@ -2141,7 +2214,9 @@ int main() {
     test_wake_vs_destroy();
     test_run_next_fairness();
 #if !defined(_WIN32)
+    test_below_sp_redzone_boundary();
     test_below_sp_reclaim();
+    test_runtime_stack_profiles();
 #endif
     if (freeze_supported) {
         test_ws_freeze_scale();

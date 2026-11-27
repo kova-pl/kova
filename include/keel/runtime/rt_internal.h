@@ -408,6 +408,7 @@ bool keel_carrier_wait_queue_remove(keel_carrier_wait_queue_t* queue, keel_carri
 
 /* Engine-private stack leases. The pool can be destroyed after all live
  * leases have returned. A null pool requests an uncached lease. */
+#define KEEL_STACK_RECLAIM_DISABLED SIZE_MAX
 typedef struct keel_stack keel_stack_t;
 typedef struct keel_stack_pool {
     keel_os_mutex_t gate;

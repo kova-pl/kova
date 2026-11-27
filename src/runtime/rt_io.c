@@ -2641,7 +2641,10 @@ static bool linear_backend_init(keel_io_loop_t* loop) {
         return false;
     }
     loop->backend = KEEL_IO_BACKEND_EPOLL;
-    if (linear_uring_init(&loop->ring)) {
+    /* io_uring is opt-in for positional file I/O. Keep epoll if the
+     * kernel, sandbox, or required operations are unavailable. */
+    const char* uring = getenv("KEEL_IO_URING");
+    if (uring && strcmp(uring, "1") == 0 && linear_uring_init(&loop->ring)) {
         if (keel_io_engine_watch_read(&loop->poll, loop->ring.fd, &loop->ring)) {
             loop->backend = KEEL_IO_BACKEND_IO_URING;
         } else {
