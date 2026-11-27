@@ -427,7 +427,11 @@ private:
             const auto builtin = std::ranges::find(annotation_registry, a.name, &AnnotationSpec::name);
             const auto* schema = lookup_schema(a.name, package);
             if (builtin == std::end(annotation_registry) && !schema) {
-                diag_.error("E0800", a.span, "unknown annotation @" + a.name);
+                const bool suspended = a.name == "unroll" || a.name == "simd" ||
+                    a.name == "prefetch" || a.name == "multiversion";
+                diag_.error("E0800", a.span, suspended
+                    ? "annotation @" + a.name + " is suspended in the v1.0 kernel"
+                    : "unknown annotation @" + a.name);
                 continue;
             }
             const bool intrinsic = builtin != std::end(annotation_registry);

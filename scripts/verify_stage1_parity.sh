@@ -115,7 +115,7 @@ failures=0
 verify() {
     local command=$1 source=$2 expected=$3 code=${4:-}
     local label="${source#"$root_dir"/}" status0=0 status1=0 failed=0 stderr primary0 primary1
-    local expected_stdout=${5:-}
+    local expected_stdout=${5:-} diagnostic_text=${6:-}
     if [[ -z $expected_stdout && -f ${source%.keel}.stdout ]]; then
         expected_stdout="${source%.keel}.stdout"
     fi
@@ -158,6 +158,14 @@ verify() {
         if ! cmp -s stage0.stdout stage1.stdout; then
             printf '  Stdout mismatch\n' >&2
             diff -u -L Stage-0 -L Stage-1 stage0.stdout stage1.stdout >&2 || true
+            failed=1
+        fi
+    fi
+
+    if [[ -n $diagnostic_text ]]; then
+        if ! grep -Fq -- "$diagnostic_text" stage0.stderr ||
+            { ! $stage0_only && ! grep -Fq -- "$diagnostic_text" stage1.stderr; }; then
+            printf '  Expected diagnostic text: %s\n' "$diagnostic_text" >&2
             failed=1
         fi
     fi
@@ -1135,6 +1143,8 @@ for source in "$fixtures"/neg_*.keel; do
         neg_v1_derive_copy_from.keel) verify check "$source" 1 E0827 ;;
         neg_v1_derive_cli.keel) verify check "$source" 1 E0827 ;;
         neg_v1_arg.keel|neg_v1_cli.keel|neg_v1_config.keel) verify check "$source" 1 E0800 ;;
+        neg_v1_unroll.keel|neg_v1_simd.keel|neg_v1_prefetch.keel|neg_v1_multiversion.keel)
+            verify check "$source" 1 E0800 '' "suspended in the v1.0 kernel" ;;
         neg_v1_legacy_error_union.keel) verify check "$source" 1 E0121 ;;
         neg_sema_immut.keel) verify check "$source" 1 E0203 ;;
         neg_sema_undef.keel) verify check "$source" 1 E0201 ;;
