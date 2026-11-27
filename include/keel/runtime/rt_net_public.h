@@ -31,6 +31,8 @@ bool keel_net_egress_check(const char* host, int64_t port);
 const char* keel_net_resolve_host(const char* host, int64_t port);
 
 /* Bind accepts port zero and creates an IPv6-only socket for IPv6 addresses.
+ * Numeric binds need listen authority. Hostname lookup also needs egress
+ * authority for the name and port.
  * Close with keel_tcp_close or keel_udp_close, including after reactor waits. */
 int64_t keel_tcp_listen_addr(const char* host, int64_t port);
 int64_t keel_tcp_connect_addr(const char* host, int64_t port);

@@ -19,6 +19,23 @@
 #include <thread>
 #include <utility>
 
+#if defined(__APPLE__) || defined(__linux__)
+#include <atomic>
+#include <dlfcn.h>
+#include <netdb.h>
+
+static std::atomic<unsigned> hostname_lookups{0};
+
+// Observe resolver calls from the statically linked runtime, including its DNS workers.
+extern "C" int getaddrinfo(const char* host, const char* service, const addrinfo* hints,
+                           addrinfo** addresses) {
+    static const auto lookup = reinterpret_cast<decltype(&getaddrinfo)>(dlsym(RTLD_NEXT, "getaddrinfo"));
+    if (!lookup) std::abort();
+    if (!hints || !(hints->ai_flags & AI_NUMERICHOST)) ++hostname_lookups;
+    return lookup(host, service, hints, addresses);
+}
+#endif
+
 namespace {
 
 namespace fs = std::filesystem;
@@ -241,6 +258,45 @@ void test_dns() {
             addresses.find("::1") != std::string_view::npos, "offloaded localhost resolution");
     require(*keel_net_resolve_host("", 0) == '\0', "empty host rejected");
     require(*keel_net_resolve_host("localhost", 65536) == '\0', "invalid port rejected");
+}
+
+void test_bind_dns_authority() {
+    const auto check_denied = [] {
+        require(keel_tcp_listen_addr("localhost", 0) < 0 && keel_udp_bind_addr("localhost", 0) < 0,
+                "hostname listen and bind require egress authority");
+        Socket listener(keel_tcp_listen_addr("127.0.0.1", 0));
+        Socket receiver(keel_udp_bind_addr("127.0.0.1", 0));
+        require(keel_net_local_port(listener.fd) > 0 && keel_net_local_port(receiver.fd) > 0,
+                "numeric listen and bind need only listen authority");
+    };
+#if defined(__APPLE__) || defined(__linux__)
+    const auto before = hostname_lookups.load();
+#endif
+    auto previous = keel_cap_push_attenuated({KEEL_CAP_NET_LISTEN});
+    check_denied();
+    keel_cap_pop(previous);
+
+    keel_net_egress_policy_t policy;
+    require(keel_net_egress_push_allowlist(&policy, nullptr, 0), "push empty egress allowlist");
+    check_denied();
+    keel_net_egress_pop(&policy);
+
+    const char* addresses[]{"127.0.0.0/8", "::1"};
+    require(keel_net_egress_push_allowlist(&policy, addresses, 2), "push IP-only egress allowlist");
+    check_denied();
+    keel_net_egress_pop(&policy);
+#if defined(__APPLE__) || defined(__linux__)
+    require(hostname_lookups.load() == before, "denied hostname binds never invoke the DNS resolver");
+#endif
+
+    const char* names[]{"localhost"};
+    require(keel_net_egress_push_allowlist(&policy, names, 1), "allow localhost lookups");
+    Socket listener(keel_tcp_listen_addr("localhost", 0));
+    Socket receiver(keel_udp_bind_addr("localhost", 0));
+    keel_net_egress_pop(&policy);
+#if defined(__APPLE__) || defined(__linux__)
+    require(hostname_lookups.load() == before + 2, "allowed hostname binds invoke the DNS resolver");
+#endif
 }
 
 void set_test_env(const char* name, const std::optional<std::string>& value) {
@@ -485,6 +541,7 @@ int main() {
         test_bytes();
         test_egress_allowlist();
         test_deny_all_egress();
+        test_bind_dns_authority();
         test_dns();
         test_network("0.0.0.0", "127.0.0.1", "localhost");
         test_network("::", "::1", "::1");

@@ -391,7 +391,13 @@ static bool dns_ready(void) {
 }
 #endif
 
-static struct addrinfo* resolve(const char* host, int64_t port, int type, bool force_offload) {
+typedef enum {
+    RESOLVE_DESTINATION,
+    RESOLVE_BIND,
+    RESOLVE_OFFLOAD,
+} resolve_mode_t;
+
+static struct addrinfo* resolve(const char* host, int64_t port, int type, resolve_mode_t mode) {
     if (!host || !host[0] || port < 0 || port > UINT16_MAX || !keel_default_reactor()) return NULL;
     size_t host_length = 0;
     while (host_length < DNS_HOST_CAPACITY && host[host_length]) ++host_length;
@@ -401,10 +407,12 @@ static struct addrinfo* resolve(const char* host, int64_t port, int type, bool f
     if (keel_cancel_is_canceled(cancel)) return NULL;
     char service[6];
     snprintf(service, sizeof(service), "%u", (unsigned)port);
-    if (!force_offload) {
+    if (mode != RESOLVE_OFFLOAD) {
         struct addrinfo* numeric = lookup(host, service, type, AI_NUMERICHOST);
         if (numeric) return numeric;
     }
+    /* Bind DNS needs hostname authority. An IP rule cannot authorize a lookup. */
+    if (mode == RESOLVE_BIND && !keel_net_egress_check(host, port)) return NULL;
     if (!dns_ready()) return NULL;
 
     dns_job_t* job = calloc(1, sizeof(*job));
@@ -446,7 +454,7 @@ static bool numeric_address(const struct addrinfo* address, char* text, net_sock
 
 const char* keel_net_resolve_host(const char* host, int64_t port) {
     if (!egress_check(host, port, NULL, true)) return "";
-    struct addrinfo* addresses = resolve(host, port, SOCK_STREAM, true);
+    struct addrinfo* addresses = resolve(host, port, SOCK_STREAM, RESOLVE_OFFLOAD);
     if (!addresses) return "";
     size_t capacity = 0;
     char text[DNS_HOST_CAPACITY];
@@ -500,7 +508,7 @@ fail:
 
 static int64_t bind_socket(const char* host, int64_t port, int type) {
     if (!keel_cap_require(KEEL_CAP_NET_LISTEN)) return -1;
-    struct addrinfo* addresses = resolve(host, port, type, false);
+    struct addrinfo* addresses = resolve(host, port, type, RESOLVE_BIND);
     if (!addresses) return -1;
     int64_t result = -1;
     for (const struct addrinfo* addr = addresses; addr; addr = addr->ai_next) {
@@ -552,7 +560,7 @@ static bool connect_socket(net_socket_t fd, const struct addrinfo* addr) {
 
 int64_t keel_tcp_connect_addr(const char* host, int64_t port) {
     if (port <= 0 || !egress_check(host, port, NULL, true)) return -1;
-    struct addrinfo* addresses = resolve(host, port, SOCK_STREAM, false);
+    struct addrinfo* addresses = resolve(host, port, SOCK_STREAM, RESOLVE_DESTINATION);
     if (!addresses) return -1;
     int64_t result = -1;
     for (const struct addrinfo* addr = addresses; addr; addr = addr->ai_next) {
@@ -601,7 +609,7 @@ int64_t keel_udp_send_to_addr(int64_t fd, const char* host, int64_t port,
         !egress_check(host, port, NULL, true)) return -1;
     struct sockaddr_storage local;
     if (!local_address(fd, &local)) return -1;
-    struct addrinfo* addresses = resolve(host, port, SOCK_DGRAM, false);
+    struct addrinfo* addresses = resolve(host, port, SOCK_DGRAM, RESOLVE_DESTINATION);
     if (!addresses) return -1;
     int64_t count = -1;
     for (const struct addrinfo* addr = addresses; addr; addr = addr->ai_next) {
