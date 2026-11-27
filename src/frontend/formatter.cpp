@@ -51,6 +51,7 @@ bool wants_space(Kind left, Kind right, bool prefix) {
     if (right == Kind::RBrace) return left != Kind::LBrace;
     if (right == Kind::LParen) {
         return left != Kind::Ident && left != Kind::KwNew && left != Kind::KwFn &&
+               left != Kind::KwContext &&
                left != Kind::RParen && left != Kind::RBracket;
     }
     if (right == Kind::LBracket &&
@@ -292,7 +293,11 @@ Rendered render_layout(const std::vector<Piece>& pieces, const std::vector<bool>
             } else if (!gap_no_space[i]) {
                 const bool prefix = have_previous && is_prefix(previous, before_previous);
                 space = wants_space(previous, piece.kind, prefix);
-                if (piece.kind == Kind::Ident && previous_index != kNoMatch &&
+                if (piece.kind == Kind::LBracket && before_previous == Kind::KwRef &&
+                    pieces[previous_index].text == "frozen" &&
+                    piece.offset > pieces[previous_index].end_offset()) {
+                    space = true;
+                } else if (piece.kind == Kind::Ident && previous_index != kNoMatch &&
                     pieces[previous_index].kind == Kind::RBracket) {
                     space = !hints.tight_after_rbracket[previous_index];
                 } else if (have_previous && previous == Kind::RBracket &&

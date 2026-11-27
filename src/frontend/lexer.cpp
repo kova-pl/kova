@@ -219,6 +219,7 @@ TokenKind lookup_keyword(std::string_view ident) noexcept {
         {"let", TokenKind::KwLet},
         {"const", TokenKind::KwConst},
         {"ref", TokenKind::KwRef},
+        // The parser recognizes `frozen` only in a reference type prefix.
         {"mut", TokenKind::KwMut},
         {"move", TokenKind::KwMove},
         {"new", TokenKind::KwNew},

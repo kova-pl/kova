@@ -69,8 +69,19 @@ struct DynType {
     TypeId trait_type{};
     bool is_own = false;
 };
+enum class RefCap : uint8_t { Any, Mut, Frozen, TempRo };
+
+inline std::string_view ref_prefix(RefCap cap) {
+    switch (cap) {
+        case RefCap::Mut: return "ref mut ";
+        case RefCap::Frozen: return "ref frozen ";
+        default: return "ref ";
+    }
+}
+
 struct RefType {
     TypeId inner{};
+    RefCap cap = RefCap::Any;
 };
 
 enum Effect : uint8_t {
@@ -214,6 +225,8 @@ struct ArrayLitExpr {
 struct ClosureExpr {
     std::vector<std::string> params;
     ExprId body{};
+    std::vector<TypeId> param_types;
+    TypeId ret{};
 };
 struct CatchExpr {
     ExprId lhs{};

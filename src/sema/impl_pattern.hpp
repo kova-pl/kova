@@ -18,7 +18,10 @@ inline ImplPattern parse_impl_pattern(std::string_view text, char side, size_t d
     while (text.ends_with(' ')) text.remove_suffix(1);
     if (text.starts_with('$')) return {side + std::string(text), {}, true};
     if (depth >= 128) return {std::string(text), {}};
-    if (text.starts_with("ref ")) return {"ref", {parse_impl_pattern(text.substr(4), side, depth + 1)}};
+    for (const std::string_view prefix : {"ref mut", "ref frozen", "ref"}) {
+        if (text.starts_with(std::string(prefix) + " "))
+            return {std::string(prefix), {parse_impl_pattern(text.substr(prefix.size() + 1), side, depth + 1)}};
+    }
     const auto bracket = text.find('[');
     if (bracket == std::string_view::npos || !text.ends_with(']')) return {std::string(text), {}};
     ImplPattern root{std::string(text.substr(0, bracket)), {}};

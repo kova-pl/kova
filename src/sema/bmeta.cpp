@@ -202,7 +202,7 @@ std::string source_type(const AstContext& ast, TypeId id) {
             for (const auto arg : type.type_args) args.push_back(source_type(ast, arg));
             return join(type.path, ".") + (args.empty() ? "" : "[" + join(args) + "]");
         } else if constexpr (std::is_same_v<T, RefType>) {
-            return "ref " + source_type(ast, type.inner);
+            return std::string(ref_prefix(type.cap)) + source_type(ast, type.inner);
         } else if constexpr (std::is_same_v<T, DynType>) {
             return std::string(type.is_own ? "own dyn " : "dyn ") + source_type(ast, type.trait_type);
         } else if constexpr (std::is_same_v<T, AssociatedArgumentType>) {
@@ -243,7 +243,7 @@ std::string semantic_type(const TypePool& types, SemTypeId id) {
         } else if constexpr (std::is_same_v<T, FixedArraySem>) {
             return "[" + std::to_string(type.length) + "]" + inner(type.element);
         } else if constexpr (std::is_same_v<T, HeapRefSem>) {
-            return "ref " + inner(type.inner);
+            return std::string(ref_prefix(type.cap)) + inner(type.inner);
         } else if constexpr (std::is_same_v<T, RawPointerSem>) {
             return std::string(type.is_mut ? "*mut " : "*") + inner(type.pointee);
         } else if constexpr (std::is_same_v<T, DynTraitSem>) {

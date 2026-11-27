@@ -705,7 +705,7 @@ SemTypeId Checker::resolve_type(TypeId id) {
             } else if constexpr (std::is_same_v<T, SliceType>) {
                 return res_.types.make_slice(resolve_type(v.elem), v.is_mut);
             } else if constexpr (std::is_same_v<T, RefType>) {
-                return res_.types.make_heap_ref(resolve_type(v.inner));
+                return res_.types.make_heap_ref(resolve_type(v.inner), v.cap);
             } else if constexpr (std::is_same_v<T, DynType>) {
                 return resolve_dynamic_type(v, node.span);
             } else if constexpr (std::is_same_v<T, UnionType>) {

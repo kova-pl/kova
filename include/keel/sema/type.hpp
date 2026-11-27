@@ -14,6 +14,7 @@
 
 namespace keel::sema {
 
+using keel::RefCap;
 using SemTypeId = uint32_t;
 inline constexpr SemTypeId kInvalidType = 0xFFFF'FFFFu;
 
@@ -54,6 +55,7 @@ struct SliceTypeSem { SemTypeId element; bool is_mut = false; };
 struct HeapRefSem {
     SemTypeId inner = kInvalidType;
     bool is_ffi_pointer = false;
+    RefCap cap = RefCap::Any;
 };
 struct RawPointerSem { SemTypeId pointee; bool is_mut; };
 
@@ -204,13 +206,13 @@ public:
         return id;
     }
 
-    SemTypeId make_heap_ref(SemTypeId inner) {
+    SemTypeId make_heap_ref(SemTypeId inner, RefCap cap = RefCap::Any) {
         for (SemTypeId i = 0; i < types_.size(); ++i) {
             if (auto* h = std::get_if<HeapRefSem>(&types_[i].kind)) {
-                if (h->inner == inner && !h->is_ffi_pointer) return i;
+                if (h->inner == inner && !h->is_ffi_pointer && h->cap == cap) return i;
             }
         }
-        return add(SemType{HeapRefSem{inner}});
+        return add(SemType{HeapRefSem{inner, false, cap}});
     }
 
     [[nodiscard]] const RawPointerSem* raw_pointer(SemTypeId id) const noexcept {
@@ -294,7 +296,7 @@ public:
                     return name + "]";
                 }
             } else if constexpr (std::is_same_v<T, HeapRefSem>) {
-                return "ref " + generic_spelling(type.inner);
+                return std::string(ref_prefix(type.cap)) + generic_spelling(type.inner);
             } else if constexpr (std::is_same_v<T, OptionTypeSem>) {
                 return "Option[" + generic_spelling(type.inner) + "]";
             } else if constexpr (std::is_same_v<T, KeyTypeSem>) {
@@ -383,10 +385,11 @@ public:
 
     [[nodiscard]] bool is_error(SemTypeId id) const noexcept { return id == error_id_ || id == kInvalidType; }
     [[nodiscard]] bool is_unknown(SemTypeId id) const noexcept { return id == unknown_id_; }
-    [[nodiscard]] bool is_heap_ref(SemTypeId id) const noexcept {
+    [[nodiscard]] const HeapRefSem* heap_ref(SemTypeId id) const noexcept {
         const auto* ref = id < types_.size() ? std::get_if<HeapRefSem>(&types_[id].kind) : nullptr;
-        return ref && !ref->is_ffi_pointer;
+        return ref && !ref->is_ffi_pointer ? ref : nullptr;
     }
+    [[nodiscard]] bool is_heap_ref(SemTypeId id) const noexcept { return heap_ref(id) != nullptr; }
     [[nodiscard]] bool is_result(SemTypeId id) const noexcept {
         return id < types_.size() && std::holds_alternative<ResultTypeSem>(types_[id].kind);
     }
@@ -532,7 +535,8 @@ public:
         }
         if (auto* ha = std::get_if<HeapRefSem>(&types_[expected].kind)) {
             if (auto* hb = std::get_if<HeapRefSem>(&types_[actual].kind)) {
-                return compatible(ha->inner, hb->inner);
+                return ha->inner == hb->inner && ha->is_ffi_pointer == hb->is_ffi_pointer &&
+                    (ha->cap == hb->cap || ha->cap == RefCap::Any);
             }
         }
         if (auto* oa = std::get_if<OptionTypeSem>(&types_[expected].kind)) {
@@ -605,7 +609,9 @@ public:
                 } else if constexpr (std::is_same_v<T, FixedArraySem>) {
                     return "Array_" + std::to_string(v.length) + "_" + mangle(v.element);
                 } else if constexpr (std::is_same_v<T, HeapRefSem>) {
-                    std::string s = "Ref_";
+                    std::string s = v.cap == RefCap::Mut ? "MutRef_" :
+                        v.cap == RefCap::Frozen ? "FrozenRef_" :
+                        v.cap == RefCap::TempRo ? "TempRoRef_" : "Ref_";
                     s += mangle(v.inner);
                     return s;
                 } else if constexpr (std::is_same_v<T, RawPointerSem>) {
@@ -678,7 +684,7 @@ public:
                 } else if constexpr (std::is_same_v<T, StructTypeSem>) {
                     return v.name;
                 } else if constexpr (std::is_same_v<T, HeapRefSem>) {
-                    return "ref " + to_string(v.inner);
+                    return std::string(ref_prefix(v.cap)) + to_string(v.inner);
                 } else if constexpr (std::is_same_v<T, RawPointerSem>) {
                     return std::string(v.is_mut ? "*mut " : "*") + to_string(v.pointee);
                 } else if constexpr (std::is_same_v<T, SliceTypeSem>) {

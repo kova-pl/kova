@@ -383,7 +383,7 @@ DeclId Parser::parse_struct(bool is_pub, std::vector<Annotation> annos, uint32_t
             FieldDecl f;
             f.annotations = parse_annotations();
             f.is_pub = match(TokenKind::KwPub);
-            if (at(TokenKind::Ident)) {
+            if (at(TokenKind::Ident) || at(TokenKind::KwContext)) {
                 f.name = std::string(text_of(advance()));
             } else {
                 diag_.error("E0108", cur().span(), "expected field name");
@@ -563,7 +563,7 @@ DeclId Parser::parse_fn(bool is_pub, bool is_comptime, std::vector<Annotation> a
     f.is_comptime = is_comptime;
     f.annotations = std::move(annos);
 
-    if (at(TokenKind::Ident) || at(TokenKind::KwNew)) {
+    if (at(TokenKind::Ident) || at(TokenKind::KwNew) || at(TokenKind::KwContext)) {
         f.name = std::string(text_of(advance()));
     } else {
         diag_.error("E0114", cur().span(), "expected function name");
@@ -712,8 +712,22 @@ TypeId Parser::parse_primary_type() {
         return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, SliceType{is_mut, elem}});
     }
     if (match(TokenKind::KwRef)) {
+        RefCap cap = RefCap::Any;
+        if (match(TokenKind::KwMut)) {
+            cap = RefCap::Mut;
+        } else if (at(TokenKind::Ident) && text_of(cur()) == "frozen") {
+            const auto& next = peek();
+            if (next.kind == TokenKind::Ident || next.kind == TokenKind::KwVoid ||
+                next.kind == TokenKind::KwRef || next.kind == TokenKind::KwDyn ||
+                next.kind == TokenKind::KwOwn || next.kind == TokenKind::KwFn ||
+                next.kind == TokenKind::At || next.kind == TokenKind::LParen ||
+                (next.kind == TokenKind::LBracket && next.offset > cur().offset + cur().length)) {
+                advance();
+                cap = RefCap::Frozen;
+            }
+        }
         TypeId inner = parse_primary_type();
-        return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, RefType{inner}});
+        return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, RefType{inner, cap}});
     }
     const bool owning_dyn = at(TokenKind::KwOwn) && peek().kind == TokenKind::KwDyn;
     if (owning_dyn) advance();
@@ -1002,7 +1016,8 @@ ExprId Parser::parse_expr(uint8_t min_bp, bool allow_struct_lit) {
                 advance();
                 const uint32_t start = ctx_.exprs.get(lhs.index).span.offset;
                 std::string field;
-                if (at(TokenKind::Ident) || at(TokenKind::IntLit) || at(TokenKind::KwNew)) {
+                if (at(TokenKind::Ident) || at(TokenKind::IntLit) || at(TokenKind::KwNew) ||
+                    at(TokenKind::KwContext)) {
                     field = std::string(text_of(advance()));
                 } else {
                     diag_.error("E0140", cur().span(), qualified
@@ -1147,6 +1162,7 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
         case TokenKind::Minus:
         case TokenKind::Bang:
         case TokenKind::Tilde:
+        case TokenKind::Amp:
         case TokenKind::KwTry:
         case TokenKind::KwMove: {
             const TokenKind op = advance().kind;
@@ -1247,7 +1263,7 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
                         continue;
                     }
                     StructLitField f;
-                    if (at(TokenKind::Ident)) {
+                    if (at(TokenKind::Ident) || at(TokenKind::KwContext)) {
                         f.name = std::string(text_of(advance()));
                     } else {
                         diag_.error("E0141", cur().span(), "expected field name in struct literal");
@@ -1481,7 +1497,7 @@ PatternId Parser::parse_pattern_atom() {
                 if (match(TokenKind::DotDot)) {
                     if (structure.has_rest) diag_.error("E0841", cur().span(), "duplicate struct rest pattern");
                     structure.has_rest = true;
-                } else if (at(TokenKind::Ident)) {
+                } else if (at(TokenKind::Ident) || at(TokenKind::KwContext)) {
                     const auto field = advance();
                     const auto key = std::string(text_of(field));
                     const auto child = match(TokenKind::Colon) ? parse_pattern() :
@@ -1558,13 +1574,14 @@ ExprId Parser::parse_closure_expr() {
                 diag_.error("E0143", cur().span(), "expected closure parameter");
                 break;
             }
-            if (match(TokenKind::Colon)) {
-                (void)parse_type();
-            }
+            // The closing pipe delimits the parameter list. A union parameter
+            // type can still be written in parentheses.
+            c.param_types.push_back(match(TokenKind::Colon) ? parse_primary_type() : TypeId{});
             if (!match(TokenKind::Comma)) break;
         }
         expect(TokenKind::Pipe, "`|`");
     }
+    if (match(TokenKind::Arrow)) c.ret = parse_type();
     c.body = at(TokenKind::LBrace) ? parse_block() : parse_expr(0, true);
     return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, std::move(c)});
 }
@@ -1630,7 +1647,7 @@ std::string fmt_type(const AstContext& ctx, TypeId id) {
             } else if constexpr (std::is_same_v<T, ConstArgumentType>) {
                 return "<const>";
             } else if constexpr (std::is_same_v<T, RefType>) {
-                return "ref " + fmt_type(ctx, v.inner);
+                return std::string(ref_prefix(v.cap)) + fmt_type(ctx, v.inner);
             } else if constexpr (std::is_same_v<T, DynType>) {
                 return std::string(v.is_own ? "own dyn " : "dyn ") + fmt_type(ctx, v.trait_type);
             } else if constexpr (std::is_same_v<T, AssociatedArgumentType>) {

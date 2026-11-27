@@ -43,6 +43,37 @@ std::string read_file(const std::string& path) {
     return ss.str();
 }
 
+void test_modal_reference_syntax() {
+    const keel::SourceFile source("modal.keel", R"(
+struct frozen { context: i64 }
+fn context(frozen: ref frozen, write: ref mut frozen, read: ref frozen frozen) -> i64 {
+    return frozen.context + write.context + read.context
+}
+fn activation(island: MutIsland[frozen]) -> i64 {
+    return island.with_mut(|root:ref mut frozen|-> i64 { root.context })
+}
+fn member(error: AnyError) -> AnyError { error.context("detail") }
+)");
+    keel::DiagEngine diagnostics;
+    keel::AstContext ast;
+    auto tokens = keel::Lexer(source, diagnostics).tokenize();
+    auto file = keel::Parser(source, tokens, ast, diagnostics).parse_file();
+    check(!diagnostics.has_errors() && file.decls.size() == 4, "modal syntax parses");
+    if (file.decls.size() != 4) return;
+    const auto& fn = std::get<keel::FnDecl>(ast.decls.get(file.decls[1].index).kind);
+    const auto cap = [&](size_t index) {
+        return std::get<keel::RefType>(ast.types.get(fn.params[index].type.index).kind).cap;
+    };
+    check(cap(0) == keel::RefCap::Any && cap(1) == keel::RefCap::Mut && cap(2) == keel::RefCap::Frozen,
+          "reference capabilities preserve the contextual use of frozen");
+    const auto formatted = format_source(source);
+    check(formatted.find("read: ref frozen frozen") != std::string::npos &&
+          formatted.find("error.context(\"detail\")") != std::string::npos,
+          "modal reference and context member formatting");
+    check(format_source(keel::SourceFile("modal.keel", formatted)) == formatted,
+          "modal reference formatting is idempotent");
+}
+
 void test_lexer_asi_and_comments() {
     const std::string code =
         "/* outer /* nested */ still comment */\n"
@@ -797,6 +828,7 @@ void test_fmt_cli_stdin() {
 }
 
 int main() {
+    test_modal_reference_syntax();
     test_lexer_asi_and_comments();
     test_template_scanner();
     test_v01_grammar_and_fmt();
