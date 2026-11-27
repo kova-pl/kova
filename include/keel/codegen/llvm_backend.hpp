@@ -3,6 +3,7 @@
 #include "keel/ir/ir.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -16,6 +17,19 @@ inline constexpr bool kDefaultVerifyLlvm = true;
 inline constexpr bool kDefaultVerifyLlvm = false;
 #endif
 
+// Tier 4 coroutine lowering selection. `Auto` keeps debug (-O0) builds on the
+// stackful carrier and enables stackless lowering for -O2/-O3/--release.
+enum class CoroMode { Auto, Stackful, Stackless };
+
+[[nodiscard]] std::string_view coro_mode_name(CoroMode mode) noexcept;
+[[nodiscard]] std::optional<CoroMode> parse_coro_mode(std::string_view text) noexcept;
+// Reads KEEL_CORO_MODE for `Auto` selection. Explicit CLI modes always win, so
+// an inherited environment value can never silently override `--coro-mode`.
+[[nodiscard]] CoroMode effective_coro_mode(CoroMode requested) noexcept;
+// True when the effective mode lowers eligible spawn roots with LLVM
+// switched-resume coroutines instead of 512 KiB carrier stacks.
+[[nodiscard]] bool coro_mode_enables_stackless(CoroMode mode, int opt_level, bool release_opt) noexcept;
+
 struct CodegenOptions {
     bool release_opt = false;  // Default track: fast debug O0 or release AOT O3.
     int opt_level = -1;        // Explicit O0, O2 or O3, or -1 to select the track above.
@@ -28,6 +42,9 @@ struct CodegenOptions {
     // -O0 incremental builds. Callers opt in via --verify-llvm; test targets
     // opt in by defining KEEL_VERIFY_LLVM_IR.
     bool verify_llvm = kDefaultVerifyLlvm;
+    // Tier 4 coroutine lowering. Debug builds stay stackful under `Auto` so
+    // incremental -O0 builds pay nothing for stackless analysis.
+    CoroMode coro_mode = CoroMode::Auto;
 };
 
 struct CodegenTimings {

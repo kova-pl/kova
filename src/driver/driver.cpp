@@ -309,12 +309,30 @@ void print_usage(std::ostream& out) {
         << "  keelc test  [dir_or_file] [--doc]\n"
         << "  keelc fmt   <file.keel> [--check] [--stdin] [--diff]\n"
         << "Optimization: -O0 (default), -O2, -O3, or --opt=0/2/3.\n"
+        << "Coroutines: --coro-mode=auto|stackful|stackless (default auto: stackful at -O0,\n"
+        << "            stackless at -O2/-O3/--release; KEEL_CORO_MODE is the env fallback).\n"
         << "  --release selects -O3 unless an explicit level is supplied.\n";
 }
 
 namespace fs = std::filesystem;
 
 int execute_impl(const Options& options, const ModuleLoader::Overlay* overlay);
+
+// Tier 4 coroutine mode selected on the command line. The driver's Options
+// struct is shared with the build system, so the value is mirrored into the
+// environment before any backend entry point runs (including project builds
+// that forward work to nested compiler passes).
+std::string g_coro_mode_flag;
+
+codegen::CoroMode selected_coro_mode() {
+    if (!g_coro_mode_flag.empty()) {
+        if (const auto parsed = codegen::parse_coro_mode(g_coro_mode_flag)) return *parsed;
+    }
+    if (const char* env = std::getenv("KEEL_CORO_MODE")) {
+        if (const auto parsed = codegen::parse_coro_mode(env)) return *parsed;
+    }
+    return codegen::CoroMode::Auto;
+}
 
 int fetch_cli(int argc, char** argv) {
     fs::path project;
@@ -691,6 +709,15 @@ int run_cli(int argc, char** argv) {
             opts.eject_build = true;
         } else if (arg == "--release") {
             opts.release_opt = true;
+        } else if (arg.starts_with("--coro-mode=")) {
+            const std::string_view value = arg.substr(12);
+            if (!codegen::parse_coro_mode(value)) {
+                std::cerr << "invalid --coro-mode `" << value
+                          << "` (expected auto|stackful|stackless)\n";
+                return 2;
+            }
+            g_coro_mode_flag = std::string(value);
+            ::setenv("KEEL_CORO_MODE", g_coro_mode_flag.c_str(), 1);
         } else if (arg == "-O0" || arg == "-O2" || arg == "-O3" ||
                    arg == "--opt=0" || arg == "--opt=2" || arg == "--opt=3") {
             opts.opt_level = arg.back() - '0';
@@ -932,7 +959,9 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay) {
 
     // 4. Static LLVM 23 + Embedded LLD 23 Backend
     codegen::LlvmBackend backend;
-    const codegen::CodegenOptions codegen_opts{.release_opt = opts.release_opt, .opt_level = opts.opt_level};
+    const codegen::CodegenOptions codegen_opts{.release_opt = opts.release_opt,
+                                               .opt_level = opts.opt_level,
+                                               .coro_mode = selected_coro_mode()};
     if (opts.emit_llvm) {
         std::string llvm_ir;
         std::string err;

@@ -22,7 +22,31 @@ typedef struct {
         keel_ws_sched_t* ws;
         keel_local_sched_t* local;
     } sched;
+    keel_sl_sched_t* stackless;
 } vthread_manager_t;
+
+static atomic_flag stackless_gate = ATOMIC_FLAG_INIT;
+
+static void lock_stackless(void) {
+    while (atomic_flag_test_and_set_explicit(&stackless_gate, memory_order_acquire)) {}
+}
+
+static void unlock_stackless(void) {
+    atomic_flag_clear_explicit(&stackless_gate, memory_order_release);
+}
+
+static keel_sl_sched_t* manager_stackless(vthread_manager_t* manager) {
+    if (!manager) return NULL;
+    if (manager->stackless) return manager->stackless;
+    lock_stackless();
+    if (!manager->stackless) {
+        manager->stackless = manager->isolated ? keel_sl_sched_create(2, 0)
+                                               : keel_sl_sched_create_local(0);
+    }
+    keel_sl_sched_t* sched = manager->stackless;
+    unlock_stackless();
+    return sched;
+}
 
 static bool fits_size(int64_t value) {
     return value >= 0 && (uint64_t)value <= SIZE_MAX;
@@ -81,6 +105,7 @@ int64_t keel_vthread_isolated_create(int64_t workers, int64_t max_tasks) {
     vthread_manager_t* manager = malloc(sizeof(*manager));
     if (!manager) return 0;
     manager->isolated = true;
+    manager->stackless = NULL;
     manager->sched.ws = keel_ws_sched_create((size_t)workers, (size_t)max_tasks);
     if (!manager->sched.ws) {
         free(manager);
@@ -94,6 +119,7 @@ int64_t keel_vthread_local_create(int64_t max_tasks) {
     vthread_manager_t* manager = malloc(sizeof(*manager));
     if (!manager) return 0;
     manager->isolated = false;
+    manager->stackless = NULL;
     manager->sched.local = keel_local_sched_create((size_t)max_tasks);
     if (!manager->sched.local) {
         free(manager);
@@ -105,6 +131,10 @@ int64_t keel_vthread_local_create(int64_t max_tasks) {
 void keel_vthread_destroy(int64_t handle) {
     vthread_manager_t* manager = (vthread_manager_t*)(intptr_t)handle;
     if (!manager) return;
+    if (manager->stackless) {
+        keel_sl_sched_destroy(manager->stackless);
+        manager->stackless = NULL;
+    }
     if (manager->isolated) keel_ws_sched_destroy(manager->sched.ws);
     else keel_local_sched_destroy(manager->sched.local);
     free(manager);
@@ -113,22 +143,56 @@ void keel_vthread_destroy(int64_t handle) {
 int64_t keel_vthread_spawn_native(int64_t handle, keel_coro_fn_t fn, void* arg) {
     vthread_manager_t* manager = (vthread_manager_t*)(intptr_t)handle;
     if (!manager || !fn) return KEEL_SPAWN_SHUTTING_DOWN;
+    if (manager->stackless) keel_sl_record_stackful_fallback();
     return manager->isolated ? keel_ws_sched_spawn(manager->sched.ws, fn, arg)
                              : keel_local_sched_spawn(manager->sched.local, fn, arg);
+}
+
+int64_t keel_vthread_spawn_stackless(int64_t handle, keel_sl_entry_fn_t entry, void* arg) {
+    vthread_manager_t* manager = (vthread_manager_t*)(intptr_t)handle;
+    if (!manager || !entry) return KEEL_SPAWN_SHUTTING_DOWN;
+    keel_sl_sched_t* sched = manager_stackless(manager);
+    if (!sched) return KEEL_SPAWN_OVERLOADED;
+    int32_t status = keel_sl_sched_spawn(sched, entry, arg);
+    return status == KEEL_SPAWN_OK ? KEEL_SPAWN_OK : status;
 }
 
 int64_t keel_vthread_join(int64_t handle, int64_t deadline_ns) {
     vthread_manager_t* manager = (vthread_manager_t*)(intptr_t)handle;
     if (!manager || deadline_ns < 0) return 0;
-    return manager->isolated ? keel_ws_sched_wait_idle(manager->sched.ws, (uint64_t)deadline_ns)
-                             : keel_local_sched_wait_idle(manager->sched.local, (uint64_t)deadline_ns);
+    if (!manager->stackless) {
+        return manager->isolated ? keel_ws_sched_wait_idle(manager->sched.ws, (uint64_t)deadline_ns)
+                                 : keel_local_sched_wait_idle(manager->sched.local, (uint64_t)deadline_ns);
+    }
+    if (manager->isolated) {
+        int64_t ws_idle = keel_ws_sched_wait_idle(manager->sched.ws, (uint64_t)deadline_ns);
+        int64_t sl_idle = keel_sl_sched_wait_idle(manager->stackless, deadline_ns);
+        return ws_idle && sl_idle;
+    }
+    for (;;) {
+        int64_t now = (int64_t)(keel_monotonic_now_ns() & (uint64_t)INT64_MAX);
+        int64_t slice = now + INT64_C(1000000);
+        if (deadline_ns > 0 && deadline_ns < slice) slice = deadline_ns;
+        int64_t ws_idle = keel_local_sched_wait_idle(manager->sched.local, (uint64_t)slice);
+        int64_t sl_idle = keel_sl_sched_wait_idle(manager->stackless, slice);
+        if (ws_idle && sl_idle) return 1;
+        if (deadline_ns > 0 && (int64_t)(keel_monotonic_now_ns() & (uint64_t)INT64_MAX) >= deadline_ns) return 0;
+        if (slice == deadline_ns) return 0;
+    }
 }
 
 static keel_task_stats_t vthread_stats(int64_t handle) {
     vthread_manager_t* manager = (vthread_manager_t*)(intptr_t)handle;
     if (!manager) return (keel_task_stats_t){0};
-    return manager->isolated ? keel_ws_sched_stats(manager->sched.ws)
-                             : keel_local_sched_stats(manager->sched.local);
+    keel_task_stats_t stats = manager->isolated ? keel_ws_sched_stats(manager->sched.ws)
+                                                : keel_local_sched_stats(manager->sched.local);
+    if (manager->stackless) {
+        keel_sl_stats_t sl = keel_sl_sched_stats(manager->stackless);
+        stats.spawned_total += (uint64_t)sl.spawned;
+        stats.completed_total += (uint64_t)sl.completed;
+        stats.active_tasks += (size_t)sl.active;
+    }
+    return stats;
 }
 
 int64_t keel_vthread_spawned(int64_t handle) {
@@ -143,6 +207,18 @@ int64_t keel_vthread_active(int64_t handle) {
     return (int64_t)vthread_stats(handle).active_tasks;
 }
 
+int64_t keel_sl_stats_spawned(void) {
+    return keel_sl_global_stats().spawned;
+}
+
+int64_t keel_sl_stats_suspends(void) {
+    return keel_sl_global_stats().suspends;
+}
+
+int64_t keel_sl_stats_frame_bytes_peak(void) {
+    return keel_sl_global_stats().frame_bytes_peak;
+}
+
 int64_t keel_vthread_chan_create(int64_t capacity) {
     if (!fits_size(capacity)) return 0;
     return (int64_t)(intptr_t)keel_mpmc_chan_create((size_t)capacity);
@@ -150,9 +226,11 @@ int64_t keel_vthread_chan_create(int64_t capacity) {
 
 void keel_vthread_chan_close(int64_t channel) {
     if (channel) keel_mpmc_chan_close((keel_mpmc_chan_t*)(intptr_t)channel);
+    if (channel) keel_sl_notify_channel_closed(channel);
 }
 
 void keel_vthread_chan_destroy(int64_t channel) {
+    if (channel) keel_sl_forget_channel(channel);
     keel_mpmc_chan_destroy((keel_mpmc_chan_t*)(intptr_t)channel);
 }
 
@@ -738,4 +816,13 @@ void keel_fs_os_destroy(int64_t fs) {
 
 int64_t keel_fs_os_last_err(void) {
     return fs_os_error;
+}
+
+void keel_rt_set_env(const char* name, const char* value) {
+    if (!name) return;
+#if defined(_WIN32)
+    SetEnvironmentVariableA(name, value ? value : "");
+#else
+    setenv(name, value ? value : "", 1);
+#endif
 }

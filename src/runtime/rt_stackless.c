@@ -1,0 +1,900 @@
+#include "keel/runtime/rt_stackless.h"
+
+#include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_sync.h"
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+#endif
+
+#define KEEL_SL_READY 0
+#define KEEL_SL_RUNNING 1
+#define KEEL_SL_PARKED 2
+#define KEEL_SL_HEAP_NONE ((size_t)-1)
+
+typedef struct keel_sl_task keel_sl_task_t;
+
+struct keel_sl_sched {
+#if defined(_WIN32)
+    CRITICAL_SECTION lock;
+    CONDITION_VARIABLE cond;
+#else
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+#endif
+    keel_sl_task_t* ready_head;
+    keel_sl_task_t* ready_tail;
+    keel_sl_task_t** timers;
+    size_t timer_len;
+    size_t timer_cap;
+    size_t active;
+    size_t spawned;
+    size_t completed;
+    size_t max_tasks;
+    size_t worker_count;
+    bool local;
+    bool shutting_down;
+#if !defined(_WIN32)
+    pthread_t* workers;
+#else
+    HANDLE* workers;
+#endif
+};
+
+struct keel_sl_task {
+    keel_sl_sched_t* sched;
+    keel_sl_entry_fn_t entry;
+    void* arg;
+    void* handle;
+    keel_async_slab_t slab;
+    keel_async_frame_hdr_t* frame_head;
+    int64_t sleep_deadline;
+    int64_t wake_ns;
+    size_t heap_index;
+    int32_t state;
+    int rearm_ready;
+    int parked;
+    keel_sl_task_t* next_ready;
+};
+
+static KEEL_THREAD_LOCAL keel_sl_task_t* sl_current_task;
+static KEEL_THREAD_LOCAL int64_t sl_last_status;
+
+static _Atomic int64_t g_sl_spawned;
+static _Atomic int64_t g_sl_completed;
+static _Atomic int64_t g_sl_active;
+static _Atomic int64_t g_sl_suspends;
+static _Atomic int64_t g_sl_fallbacks;
+static _Atomic int64_t g_frame_live;
+static _Atomic int64_t g_frame_peak;
+
+static int64_t sl_now_ns(void) {
+#if defined(_WIN32)
+    static LARGE_INTEGER frequency;
+    static volatile LONG initialized = 0;
+    if (InterlockedCompareExchange(&initialized, 1, 0) == 0) {
+        QueryPerformanceFrequency(&frequency);
+    }
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    if (frequency.QuadPart <= 0) return 0;
+    return (int64_t)((double)counter.QuadPart * 1000000000.0 / (double)frequency.QuadPart);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * INT64_C(1000000000) + (int64_t)ts.tv_nsec;
+#endif
+}
+
+static void sl_global_frame_add(size_t bytes) {
+    int64_t live = atomic_fetch_add_explicit(&g_frame_live, (int64_t)bytes, memory_order_acq_rel) +
+                   (int64_t)bytes;
+    int64_t peak = atomic_load_explicit(&g_frame_peak, memory_order_relaxed);
+    while (live > peak &&
+           !atomic_compare_exchange_weak_explicit(&g_frame_peak, &peak, live,
+                                                  memory_order_acq_rel, memory_order_relaxed)) {
+    }
+}
+
+static void sl_global_frame_sub(size_t bytes) {
+    atomic_fetch_sub_explicit(&g_frame_live, (int64_t)bytes, memory_order_acq_rel);
+}
+
+static size_t sl_align16(size_t value) {
+    if (value == 0) return 16;
+    return (value + 15u) & ~(size_t)15u;
+}
+
+#define SLAB_HEADER_SIZE ((sizeof(keel_async_slab_chunk_t) + 15u) & ~(size_t)15u)
+
+static void sl_budget_trap(void) {
+    char backtrace[512];
+    char message[640];
+    size_t written = keel_async_backtrace_format(backtrace, sizeof(backtrace));
+    if (written > 0) {
+        snprintf(message, sizeof(message), "async frame budget exceeded: %s", backtrace);
+        keel_rt_fatal_trap(message);
+    }
+    keel_rt_fatal_trap("async frame budget exceeded");
+}
+
+static uint8_t* slab_chunk_data(keel_async_slab_chunk_t* chunk) {
+    return (uint8_t*)chunk + SLAB_HEADER_SIZE;
+}
+
+static keel_async_slab_chunk_t* slab_new_chunk(size_t capacity) {
+    const size_t header = SLAB_HEADER_SIZE;
+    keel_async_slab_chunk_t* chunk = (keel_async_slab_chunk_t*)malloc(header + capacity);
+    if (!chunk) keel_rt_fatal_trap("async frame alloc failed");
+    chunk->prev = NULL;
+    chunk->capacity = capacity;
+    chunk->used = 0;
+    return chunk;
+}
+
+void keel_async_slab_init(keel_async_slab_t* slab, size_t limit) {
+    if (!slab) return;
+    slab->current = NULL;
+    slab->limit = limit ? limit : KEEL_ASYNC_FRAME_LIMIT;
+    slab->live = 0;
+    slab->peak = 0;
+}
+
+void keel_async_slab_destroy(keel_async_slab_t* slab) {
+    if (!slab) return;
+    keel_async_slab_chunk_t* chunk = slab->current;
+    while (chunk) {
+        keel_async_slab_chunk_t* prev = chunk->prev;
+        sl_global_frame_sub(chunk->capacity);
+        free(chunk);
+        chunk = prev;
+    }
+    slab->current = NULL;
+    slab->live = 0;
+}
+
+void* keel_async_slab_alloc(keel_async_slab_t* slab, size_t bytes) {
+    if (!slab) return malloc(bytes ? bytes : 1);
+    const size_t need = sl_align16(bytes);
+    keel_async_slab_chunk_t* chunk = slab->current;
+    if (chunk && chunk->capacity - chunk->used >= need) {
+        void* result = slab_chunk_data(chunk) + chunk->used;
+        chunk->used += need;
+        return result;
+    }
+
+    size_t capacity = chunk ? chunk->capacity * 2u : (size_t)KEEL_ASYNC_FRAME_INITIAL;
+    if (capacity < need) capacity = sl_align16(need);
+    if (slab->live > slab->limit || capacity > slab->limit - slab->live) sl_budget_trap();
+
+    keel_async_slab_chunk_t* next = slab_new_chunk(capacity);
+    next->prev = chunk;
+    slab->current = next;
+    slab->live += capacity;
+    if (slab->live > slab->peak) slab->peak = slab->live;
+    sl_global_frame_add(capacity);
+    void* result = slab_chunk_data(next) + next->used;
+    next->used += need;
+    return result;
+}
+
+void keel_async_slab_free(keel_async_slab_t* slab, void* ptr, size_t bytes) {
+    if (!slab || !ptr) return;
+    const size_t need = sl_align16(bytes);
+    keel_async_slab_chunk_t* chunk = slab->current;
+    if (!chunk || chunk->used < need) return;
+    if ((uint8_t*)ptr != slab_chunk_data(chunk) + (chunk->used - need)) return;
+    chunk->used -= need;
+    while (chunk->used == 0 && chunk->prev) {
+        keel_async_slab_chunk_t* prev = chunk->prev;
+        slab->current = prev;
+        slab->live -= chunk->capacity;
+        sl_global_frame_sub(chunk->capacity);
+        free(chunk);
+        chunk = prev;
+    }
+}
+
+void* keel_async_frame_alloc(size_t bytes) {
+    if (sl_current_task) return keel_async_slab_alloc(&sl_current_task->slab, bytes);
+    return malloc(bytes ? bytes : 1);
+}
+
+void keel_async_frame_free(void* ptr, size_t bytes) {
+    if (!ptr) return;
+    if (sl_current_task) {
+        keel_async_slab_free(&sl_current_task->slab, ptr, bytes);
+        return;
+    }
+    free(ptr);
+}
+
+void keel_async_frame_push(keel_async_frame_hdr_t* hdr, const char* fn_name, uint32_t frame_size) {
+    if (!hdr) return;
+    hdr->parent = sl_current_task ? sl_current_task->frame_head : NULL;
+    hdr->fn_name = fn_name ? fn_name : "?";
+    hdr->suspend_point = 0;
+    hdr->frame_size = frame_size;
+    if (sl_current_task) sl_current_task->frame_head = hdr;
+}
+
+void keel_async_frame_set_point(keel_async_frame_hdr_t* hdr, uint32_t point) {
+    if (hdr) hdr->suspend_point = point;
+}
+
+void keel_async_frame_pop(keel_async_frame_hdr_t* hdr) {
+    if (!hdr || !sl_current_task) return;
+    keel_async_frame_hdr_t** link = &sl_current_task->frame_head;
+    while (*link && *link != hdr) link = &(*link)->parent;
+    if (*link == hdr) *link = hdr->parent;
+}
+
+size_t keel_async_backtrace_format(char* out, size_t capacity) {
+    if (!out || capacity == 0) return 0;
+    out[0] = '\0';
+    keel_async_frame_hdr_t* hdr = sl_current_task ? sl_current_task->frame_head : NULL;
+    size_t used = 0;
+    while (hdr) {
+        char part[192];
+        int written;
+        if (hdr->parent) {
+            written = snprintf(part, sizeof(part), "%s@suspend#%u", hdr->fn_name,
+                               (unsigned)hdr->suspend_point);
+        } else {
+            written = snprintf(part, sizeof(part), "%s", hdr->fn_name);
+        }
+        if (written < 0) break;
+        const char* separator = used ? " -> " : "";
+        const size_t separator_len = used ? 4u : 0u;
+        const size_t part_len = (size_t)written;
+        if (used + separator_len + part_len + 1u > capacity) break;
+        if (separator_len) {
+            memcpy(out + used, separator, separator_len);
+            used += separator_len;
+        }
+        memcpy(out + used, part, part_len);
+        used += part_len;
+        out[used] = '\0';
+        hdr = hdr->parent;
+    }
+    return used;
+}
+
+static void sl_lock(keel_sl_sched_t* sched) {
+#if defined(_WIN32)
+    EnterCriticalSection(&sched->lock);
+#else
+    pthread_mutex_lock(&sched->lock);
+#endif
+}
+
+static void sl_unlock(keel_sl_sched_t* sched) {
+#if defined(_WIN32)
+    LeaveCriticalSection(&sched->lock);
+#else
+    pthread_mutex_unlock(&sched->lock);
+#endif
+}
+
+static void sl_signal(keel_sl_sched_t* sched) {
+#if defined(_WIN32)
+    WakeAllConditionVariable(&sched->cond);
+#else
+    pthread_cond_broadcast(&sched->cond);
+#endif
+}
+
+static void sl_wait_until(keel_sl_sched_t* sched, int64_t deadline_ns) {
+#if defined(_WIN32)
+    DWORD timeout = INFINITE;
+    if (deadline_ns > 0) {
+        int64_t delta = deadline_ns - sl_now_ns();
+        if (delta <= 0) delta = 0;
+        uint64_t ms = (uint64_t)(delta / 1000000);
+        if (ms > 0x7fffffffULL) ms = 0x7fffffffULL;
+        timeout = (DWORD)ms;
+    }
+    SleepConditionVariableCS(&sched->cond, &sched->lock, timeout);
+#else
+    if (deadline_ns <= 0) {
+        pthread_cond_wait(&sched->cond, &sched->lock);
+        return;
+    }
+    struct timespec rt;
+    clock_gettime(CLOCK_REALTIME, &rt);
+    int64_t delta = deadline_ns - sl_now_ns();
+    if (delta <= 0) {
+        return;
+    }
+    rt.tv_sec += (time_t)(delta / 1000000000);
+    rt.tv_nsec += (long)(delta % 1000000000);
+    if (rt.tv_nsec >= 1000000000L) {
+        rt.tv_sec += 1;
+        rt.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(&sched->cond, &sched->lock, &rt);
+#endif
+}
+
+static void heap_swap(keel_sl_sched_t* sched, size_t a, size_t b) {
+    keel_sl_task_t* left = sched->timers[a];
+    keel_sl_task_t* right = sched->timers[b];
+    sched->timers[a] = right;
+    sched->timers[b] = left;
+    right->heap_index = a;
+    left->heap_index = b;
+}
+
+static void heap_sift_up(keel_sl_sched_t* sched, size_t index) {
+    while (index > 0) {
+        size_t parent = (index - 1u) / 2u;
+        if (sched->timers[parent]->wake_ns <= sched->timers[index]->wake_ns) break;
+        heap_swap(sched, parent, index);
+        index = parent;
+    }
+}
+
+static void heap_sift_down(keel_sl_sched_t* sched, size_t index) {
+    for (;;) {
+        size_t left = index * 2u + 1u;
+        size_t right = left + 1u;
+        size_t smallest = index;
+        if (left < sched->timer_len &&
+            sched->timers[left]->wake_ns < sched->timers[smallest]->wake_ns) {
+            smallest = left;
+        }
+        if (right < sched->timer_len &&
+            sched->timers[right]->wake_ns < sched->timers[smallest]->wake_ns) {
+            smallest = right;
+        }
+        if (smallest == index) break;
+        heap_swap(sched, index, smallest);
+        index = smallest;
+    }
+}
+
+static void timer_push(keel_sl_sched_t* sched, keel_sl_task_t* task) {
+    if (sched->timer_len == sched->timer_cap) {
+        size_t next_cap = sched->timer_cap ? sched->timer_cap * 2u : 64u;
+        keel_sl_task_t** next = (keel_sl_task_t**)realloc(sched->timers, next_cap * sizeof(*next));
+        if (!next) keel_rt_fatal_trap("stackless timer table allocation failed");
+        sched->timers = next;
+        sched->timer_cap = next_cap;
+    }
+    size_t index = sched->timer_len++;
+    sched->timers[index] = task;
+    task->heap_index = index;
+    heap_sift_up(sched, index);
+}
+
+static keel_sl_task_t* timer_pop(keel_sl_sched_t* sched) {
+    if (sched->timer_len == 0) return NULL;
+    keel_sl_task_t* task = sched->timers[0];
+    task->heap_index = KEEL_SL_HEAP_NONE;
+    size_t last = --sched->timer_len;
+    if (last > 0) {
+        sched->timers[0] = sched->timers[last];
+        sched->timers[0]->heap_index = 0;
+        heap_sift_down(sched, 0);
+    }
+    return task;
+}
+
+static void ready_push(keel_sl_sched_t* sched, keel_sl_task_t* task) {
+    task->next_ready = NULL;
+    task->state = KEEL_SL_READY;
+    if (sched->ready_tail) sched->ready_tail->next_ready = task;
+    else sched->ready_head = task;
+    sched->ready_tail = task;
+}
+
+static keel_sl_task_t* ready_pop(keel_sl_sched_t* sched) {
+    keel_sl_task_t* task = sched->ready_head;
+    if (!task) return NULL;
+    sched->ready_head = task->next_ready;
+    if (!sched->ready_head) sched->ready_tail = NULL;
+    task->next_ready = NULL;
+    return task;
+}
+
+static void move_due_timers(keel_sl_sched_t* sched, int64_t now) {
+    while (sched->timer_len > 0 && sched->timers[0]->wake_ns <= now) {
+        keel_sl_task_t* task = timer_pop(sched);
+        if (task && task->state == KEEL_SL_PARKED) ready_push(sched, task);
+    }
+}
+
+static int64_t next_timer_deadline(keel_sl_sched_t* sched) {
+    return sched->timer_len ? sched->timers[0]->wake_ns : 0;
+}
+
+static void task_complete(keel_sl_task_t* task) {
+    keel_sl_sched_t* sched = task->sched;
+    keel_async_slab_destroy(&task->slab);
+    atomic_fetch_add_explicit(&g_sl_completed, 1, memory_order_acq_rel);
+    atomic_fetch_sub_explicit(&g_sl_active, 1, memory_order_acq_rel);
+    sl_lock(sched);
+    if (sched->completed < SIZE_MAX) sched->completed += 1;
+    if (sched->active > 0) sched->active -= 1;
+    if (sched->active == 0) sl_signal(sched);
+    sl_unlock(sched);
+    free(task);
+}
+
+static void task_run(keel_sl_task_t* task) {
+    keel_sl_sched_t* sched = task->sched;
+    sl_current_task = task;
+    task->state = KEEL_SL_RUNNING;
+
+    bool done = false;
+    if (!task->handle) {
+        task->handle = task->entry(task->arg);
+        if (!task->handle) done = true;
+    }
+    if (!done) done = keel_sl_coro_step(task->handle) == 0;
+
+    if (done) {
+        if (task->handle) {
+            keel_sl_coro_destroy(task->handle);
+            task->handle = NULL;
+        }
+        sl_current_task = NULL;
+        task_complete(task);
+        return;
+    }
+
+    sl_lock(sched);
+    if (task->rearm_ready) {
+        task->rearm_ready = 0;
+        ready_push(sched, task);
+    } else if (task->parked) {
+        task->parked = 0;
+        task->state = KEEL_SL_PARKED;
+        timer_push(sched, task);
+    } else {
+        /* Defensive: an updated lowering that suspends without arming must
+         * not strand the task forever. */
+        ready_push(sched, task);
+    }
+    sl_signal(sched);
+    sl_unlock(sched);
+    sl_current_task = NULL;
+}
+
+#if !defined(_WIN32)
+static void* sl_worker_main(void* arg) {
+    keel_sl_sched_t* sched = (keel_sl_sched_t*)arg;
+    for (;;) {
+        sl_lock(sched);
+        for (;;) {
+            int64_t now = sl_now_ns();
+            move_due_timers(sched, now);
+            if (sched->ready_head) break;
+            if (sched->shutting_down && sched->active == 0) {
+                sl_unlock(sched);
+                return NULL;
+            }
+            int64_t deadline = next_timer_deadline(sched);
+            sl_wait_until(sched, deadline);
+        }
+        keel_sl_task_t* task = ready_pop(sched);
+        sl_unlock(sched);
+        if (task) task_run(task);
+    }
+}
+#else
+static DWORD WINAPI sl_worker_main(LPVOID arg) {
+    keel_sl_sched_t* sched = (keel_sl_sched_t*)arg;
+    for (;;) {
+        sl_lock(sched);
+        for (;;) {
+            int64_t now = sl_now_ns();
+            move_due_timers(sched, now);
+            if (sched->ready_head) break;
+            if (sched->shutting_down && sched->active == 0) {
+                sl_unlock(sched);
+                return 0;
+            }
+            int64_t deadline = next_timer_deadline(sched);
+            sl_wait_until(sched, deadline);
+        }
+        keel_sl_task_t* task = ready_pop(sched);
+        sl_unlock(sched);
+        if (task) task_run(task);
+    }
+}
+#endif
+
+static keel_sl_sched_t* sched_create_common(size_t max_tasks, bool local) {
+    keel_sl_sched_t* sched = (keel_sl_sched_t*)calloc(1, sizeof(*sched));
+    if (!sched) return NULL;
+#if defined(_WIN32)
+    InitializeCriticalSection(&sched->lock);
+    InitializeConditionVariable(&sched->cond);
+#else
+    if (pthread_mutex_init(&sched->lock, NULL) != 0) {
+        free(sched);
+        return NULL;
+    }
+    if (pthread_cond_init(&sched->cond, NULL) != 0) {
+        pthread_mutex_destroy(&sched->lock);
+        free(sched);
+        return NULL;
+    }
+#endif
+    sched->max_tasks = max_tasks;
+    sched->local = local;
+    return sched;
+}
+
+keel_sl_sched_t* keel_sl_sched_create(size_t num_workers, size_t max_tasks) {
+    keel_sl_sched_t* sched = sched_create_common(max_tasks, false);
+    if (!sched) return NULL;
+    if (num_workers == 0) num_workers = 2;
+    sched->worker_count = num_workers;
+#if defined(_WIN32)
+    sched->workers = (HANDLE*)calloc(num_workers, sizeof(HANDLE));
+#else
+    sched->workers = (pthread_t*)calloc(num_workers, sizeof(pthread_t));
+#endif
+    if (!sched->workers) {
+        keel_sl_sched_destroy(sched);
+        return NULL;
+    }
+    for (size_t i = 0; i < num_workers; ++i) {
+#if defined(_WIN32)
+        sched->workers[i] = CreateThread(NULL, 0, sl_worker_main, sched, 0, NULL);
+        if (!sched->workers[i]) {
+            sched->worker_count = i;
+            keel_sl_sched_destroy(sched);
+            return NULL;
+        }
+#else
+        if (pthread_create(&sched->workers[i], NULL, sl_worker_main, sched) != 0) {
+            sched->worker_count = i;
+            keel_sl_sched_destroy(sched);
+            return NULL;
+        }
+#endif
+    }
+    return sched;
+}
+
+keel_sl_sched_t* keel_sl_sched_create_local(size_t max_tasks) {
+    return sched_create_common(max_tasks, true);
+}
+
+static void task_destroy_idle(keel_sl_task_t* task) {
+    if (!task) return;
+    sl_current_task = task;
+    if (task->handle) {
+        keel_sl_coro_destroy(task->handle);
+        task->handle = NULL;
+    }
+    sl_current_task = NULL;
+    keel_async_slab_destroy(&task->slab);
+    free(task);
+}
+
+void keel_sl_sched_destroy(keel_sl_sched_t* sched) {
+    if (!sched) return;
+#if defined(_WIN32)
+    if (sched->workers) {
+        sl_lock(sched);
+        sched->shutting_down = true;
+        sl_signal(sched);
+        sl_unlock(sched);
+        for (size_t i = 0; i < sched->worker_count; ++i) {
+            if (sched->workers[i]) {
+                WaitForSingleObject(sched->workers[i], INFINITE);
+                CloseHandle(sched->workers[i]);
+            }
+        }
+        free(sched->workers);
+    }
+    DeleteCriticalSection(&sched->lock);
+#else
+    if (sched->workers) {
+        sl_lock(sched);
+        sched->shutting_down = true;
+        sl_signal(sched);
+        sl_unlock(sched);
+        for (size_t i = 0; i < sched->worker_count; ++i) {
+            pthread_join(sched->workers[i], NULL);
+        }
+        free(sched->workers);
+    }
+    pthread_cond_destroy(&sched->cond);
+    pthread_mutex_destroy(&sched->lock);
+#endif
+    while (sched->ready_head) task_destroy_idle(ready_pop(sched));
+    while (sched->timer_len > 0) task_destroy_idle(timer_pop(sched));
+    free(sched->timers);
+    free(sched);
+}
+
+int32_t keel_sl_sched_spawn(keel_sl_sched_t* sched, keel_sl_entry_fn_t entry, void* arg) {
+    if (!sched || !entry) return KEEL_SPAWN_SHUTTING_DOWN;
+    keel_sl_task_t* task = (keel_sl_task_t*)calloc(1, sizeof(*task));
+    if (!task) return KEEL_SPAWN_OVERLOADED;
+    task->sched = sched;
+    task->entry = entry;
+    task->arg = arg;
+    task->heap_index = KEEL_SL_HEAP_NONE;
+    task->state = KEEL_SL_READY;
+    keel_async_slab_init(&task->slab, KEEL_ASYNC_FRAME_LIMIT);
+
+    sl_lock(sched);
+    if (sched->shutting_down) {
+        sl_unlock(sched);
+        free(task);
+        return KEEL_SPAWN_SHUTTING_DOWN;
+    }
+    if (sched->max_tasks && sched->active >= sched->max_tasks) {
+        sl_unlock(sched);
+        free(task);
+        return KEEL_SPAWN_OVERLOADED;
+    }
+    sched->active += 1;
+    sched->spawned += 1;
+    ready_push(sched, task);
+    sl_signal(sched);
+    sl_unlock(sched);
+    atomic_fetch_add_explicit(&g_sl_spawned, 1, memory_order_acq_rel);
+    atomic_fetch_add_explicit(&g_sl_active, 1, memory_order_acq_rel);
+    return KEEL_SPAWN_OK;
+}
+
+int32_t keel_sl_sched_wait_idle(keel_sl_sched_t* sched, int64_t deadline_ns) {
+    if (!sched) return 0;
+    if (sched->local) {
+        for (;;) {
+            sl_lock(sched);
+            int64_t now = sl_now_ns();
+            move_due_timers(sched, now);
+            if (sched->active == 0) {
+                sl_unlock(sched);
+                return 1;
+            }
+            if (sched->ready_head) {
+                keel_sl_task_t* task = ready_pop(sched);
+                sl_unlock(sched);
+                task_run(task);
+                continue;
+            }
+            int64_t next = next_timer_deadline(sched);
+            int64_t wake = next;
+            if (deadline_ns > 0 && (wake == 0 || deadline_ns < wake)) wake = deadline_ns;
+            if (wake == 0) {
+                sl_unlock(sched);
+                return sched->active == 0;
+            }
+            sl_wait_until(sched, wake);
+            sl_unlock(sched);
+            if (deadline_ns > 0 && sl_now_ns() >= deadline_ns) {
+                sl_lock(sched);
+                int32_t idle = sched->active == 0;
+                sl_unlock(sched);
+                return idle;
+            }
+        }
+    }
+
+    sl_lock(sched);
+    while (sched->active > 0) {
+        if (deadline_ns > 0 && sl_now_ns() >= deadline_ns) break;
+        sl_wait_until(sched, deadline_ns);
+    }
+    int32_t idle = sched->active == 0;
+    sl_unlock(sched);
+    return idle;
+}
+
+keel_sl_stats_t keel_sl_sched_stats(keel_sl_sched_t* sched) {
+    keel_sl_stats_t stats = {0};
+    if (!sched) return stats;
+    sl_lock(sched);
+    stats.spawned = (int64_t)sched->spawned;
+    stats.completed = (int64_t)sched->completed;
+    stats.active = (int64_t)sched->active;
+    sl_unlock(sched);
+    stats.suspends = atomic_load_explicit(&g_sl_suspends, memory_order_relaxed);
+    stats.frame_bytes_live = atomic_load_explicit(&g_frame_live, memory_order_relaxed);
+    stats.frame_bytes_peak = atomic_load_explicit(&g_frame_peak, memory_order_relaxed);
+    stats.stackful_fallbacks = atomic_load_explicit(&g_sl_fallbacks, memory_order_relaxed);
+    return stats;
+}
+
+keel_sl_stats_t keel_sl_global_stats(void) {
+    keel_sl_stats_t stats = {0};
+    stats.spawned = atomic_load_explicit(&g_sl_spawned, memory_order_relaxed);
+    stats.completed = atomic_load_explicit(&g_sl_completed, memory_order_relaxed);
+    stats.active = atomic_load_explicit(&g_sl_active, memory_order_relaxed);
+    stats.suspends = atomic_load_explicit(&g_sl_suspends, memory_order_relaxed);
+    stats.frame_bytes_live = atomic_load_explicit(&g_frame_live, memory_order_relaxed);
+    stats.frame_bytes_peak = atomic_load_explicit(&g_frame_peak, memory_order_relaxed);
+    stats.stackful_fallbacks = atomic_load_explicit(&g_sl_fallbacks, memory_order_relaxed);
+    return stats;
+}
+
+void keel_sl_record_stackful_fallback(void) {
+    atomic_fetch_add_explicit(&g_sl_fallbacks, 1, memory_order_relaxed);
+}
+
+int32_t keel_sl_yield_arm(void) {
+    keel_sl_task_t* task = sl_current_task;
+    if (!task) return 0;
+    task->rearm_ready = 1;
+    atomic_fetch_add_explicit(&g_sl_suspends, 1, memory_order_relaxed);
+    return 1;
+}
+
+int32_t keel_sl_sleep_try(int64_t ns) {
+    if (ns <= 0) return 0;
+    keel_sl_task_t* task = sl_current_task;
+    if (!task) return 0;
+    if (task->sleep_deadline != 0 && sl_now_ns() >= task->sleep_deadline) {
+        task->sleep_deadline = 0;
+        return 0;
+    }
+    return KEEL_SL_PENDING;
+}
+
+int32_t keel_sl_sleep_arm(int64_t ns) {
+    keel_sl_task_t* task = sl_current_task;
+    if (!task) return 0;
+    task->sleep_deadline = sl_now_ns() + (ns > 0 ? ns : 0);
+    task->wake_ns = task->sleep_deadline;
+    task->parked = 1;
+    atomic_fetch_add_explicit(&g_sl_suspends, 1, memory_order_relaxed);
+    return 0;
+}
+
+/* ── channel-close registry ─────────────────────────────────────────────── */
+
+typedef struct sl_closed_channel {
+    struct sl_closed_channel* next;
+    int64_t channel;
+} sl_closed_channel_t;
+
+static atomic_flag sl_closed_gate = ATOMIC_FLAG_INIT;
+static sl_closed_channel_t* sl_closed_channels;
+
+static void sl_closed_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&sl_closed_gate, memory_order_acquire)) {
+    }
+}
+
+static void sl_closed_unlock(void) {
+    atomic_flag_clear_explicit(&sl_closed_gate, memory_order_release);
+}
+
+void keel_sl_notify_channel_closed(int64_t channel) {
+    if (!channel) return;
+    sl_closed_lock();
+    for (sl_closed_channel_t* entry = sl_closed_channels; entry; entry = entry->next) {
+        if (entry->channel == channel) {
+            sl_closed_unlock();
+            return;
+        }
+    }
+    sl_closed_channel_t* entry = (sl_closed_channel_t*)malloc(sizeof(*entry));
+    if (entry) {
+        entry->channel = channel;
+        entry->next = sl_closed_channels;
+        sl_closed_channels = entry;
+    }
+    sl_closed_unlock();
+}
+
+void keel_sl_forget_channel(int64_t channel) {
+    if (!channel) return;
+    sl_closed_lock();
+    sl_closed_channel_t** link = &sl_closed_channels;
+    while (*link && (*link)->channel != channel) link = &(*link)->next;
+    sl_closed_channel_t* entry = *link;
+    if (entry) *link = entry->next;
+    sl_closed_unlock();
+    free(entry);
+}
+
+static bool sl_channel_closed(int64_t channel) {
+    bool closed = false;
+    sl_closed_lock();
+    for (sl_closed_channel_t* entry = sl_closed_channels; entry; entry = entry->next) {
+        if (entry->channel == channel) {
+            closed = true;
+            break;
+        }
+    }
+    sl_closed_unlock();
+    return closed;
+}
+
+int32_t keel_sl_chan_recv_try(int64_t channel, int64_t slot) {
+    if (!channel || !slot) {
+        sl_last_status = KEEL_SYNC_WAIT_INIT_FAILED;
+        return 4;
+    }
+    if (keel_vthread_chan_try_recv(channel, slot) == 1) {
+        sl_last_status = KEEL_WAIT_OK;
+        return 0;
+    }
+    if (sl_channel_closed(channel)) {
+        sl_last_status = KEEL_SYNC_WAIT_CLOSED;
+        return 4;
+    }
+    sl_last_status = 0;
+    return KEEL_SL_PENDING;
+}
+
+int32_t keel_sl_chan_recv_arm(int64_t channel, int64_t slot) {
+    (void)channel;
+    (void)slot;
+    keel_sl_task_t* task = sl_current_task;
+    if (!task) return 0;
+    task->wake_ns = sl_now_ns() + INT64_C(100000);
+    task->parked = 1;
+    atomic_fetch_add_explicit(&g_sl_suspends, 1, memory_order_relaxed);
+    return 0;
+}
+
+int32_t keel_sl_chan_send_try(int64_t channel, int64_t value) {
+    if (!channel) {
+        sl_last_status = KEEL_SYNC_WAIT_INIT_FAILED;
+        return 4;
+    }
+    if (keel_mpmc_chan_try_send((keel_mpmc_chan_t*)(intptr_t)channel, value)) {
+        sl_last_status = KEEL_WAIT_OK;
+        return 0;
+    }
+    if (sl_channel_closed(channel)) {
+        sl_last_status = KEEL_SYNC_WAIT_CLOSED;
+        return 4;
+    }
+    sl_last_status = 0;
+    return KEEL_SL_PENDING;
+}
+
+int32_t keel_sl_chan_send_arm(int64_t channel, int64_t value) {
+    (void)channel;
+    (void)value;
+    keel_sl_task_t* task = sl_current_task;
+    if (!task) return 0;
+    task->wake_ns = sl_now_ns() + INT64_C(100000);
+    task->parked = 1;
+    atomic_fetch_add_explicit(&g_sl_suspends, 1, memory_order_relaxed);
+    return 0;
+}
+
+int64_t keel_sl_last_status(void) {
+    return sl_last_status ? sl_last_status : KEEL_WAIT_OK;
+}
+
+int32_t keel_sl_coro_step(void* handle) {
+    if (!handle) return 0;
+    void** words = (void**)handle;
+    keel_sl_resume_fn_t resume = (keel_sl_resume_fn_t)words[0];
+    if (!resume) return 0;
+    resume(handle);
+    return words[0] != NULL;
+}
+
+void keel_sl_coro_destroy(void* handle) {
+    if (!handle) return;
+    void** words = (void**)handle;
+    keel_sl_destroy_fn_t destroy = (keel_sl_destroy_fn_t)words[1];
+    if (destroy) destroy(handle);
+}

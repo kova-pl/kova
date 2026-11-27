@@ -1,6 +1,7 @@
 #pragma once
 
 #include "keel/runtime/rt_coro.h"
+#include "keel/runtime/rt_stackless.h"
 #include "keel/runtime/rt_sync.h"
 
 #ifdef __cplusplus
@@ -21,6 +22,9 @@ void keel_vthread_destroy(int64_t manager);
  * caller must keep any resources referenced by arg alive until tasks drain. */
 int64_t keel_vthread_spawn_dispatch(int64_t manager, int64_t entry, int64_t arg);
 int64_t keel_vthread_spawn_native(int64_t manager, keel_coro_fn_t fn, void* arg);
+/* Tier 4 spawn: drives an LLVM switched-resume coroutine on the
+ * manager's stackless scheduler. Returns a KEEL_SPAWN_* status. */
+int64_t keel_vthread_spawn_stackless(int64_t manager, keel_sl_entry_fn_t entry, void* arg);
 
 /* Join waits for the manager to drain, returning 1 on success and 0 on
  * timeout or an invalid caller. The deadline is absolute monotonic time in
@@ -33,6 +37,9 @@ int64_t keel_vthread_active(int64_t manager);
 /* Reports the current isolated worker index, or -1 outside isolated workers.
  * A virtual thread can observe a different index after a blocking call. */
 int64_t keel_vthread_worker_index(void);
+int64_t keel_sl_stats_spawned(void);
+int64_t keel_sl_stats_suspends(void);
+int64_t keel_sl_stats_frame_bytes_peak(void);
 
 int64_t keel_vthread_chan_create(int64_t capacity);
 void keel_vthread_chan_close(int64_t channel);
@@ -163,6 +170,9 @@ int64_t keel_os_pid(void);
 void keel_os_exit(int64_t code);
 /* POSIX CLOCK_REALTIME / Windows FILETIME converted to Unix epoch ns. */
 int64_t keel_wall_now_ns(void);
+/* Runtime-internal environment override used by the self-hosted CLI
+ * to forward --coro-mode to the embedded backend. */
+void keel_rt_set_env(const char* name, const char* value);
 
 #ifdef __cplusplus
 }

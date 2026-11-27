@@ -1,0 +1,591 @@
+#include "llvm_stackless.hpp"
+
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/IR/Attributes.h>
+#include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/DebugInfo.h>
+#include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/Support/raw_ostream.h>
+#include <llvm/Transforms/Utils/Cloning.h>
+
+#include <functional>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace keel::codegen {
+namespace {
+
+using namespace llvm;
+
+constexpr const char* kSpawnNative = "keel_vthread_spawn_native";
+constexpr const char* kSpawnStackless = "keel_vthread_spawn_stackless";
+
+// Keel ABI declarations occasionally reach the backend through a bitcast
+// (e.g. `free`), which `getCalledFunction` reports as an indirect callee.
+Function* direct_callee(const CallBase* call) {
+    if (Function* callee = call->getCalledFunction()) return callee;
+    if (!call->getCalledOperand()) return nullptr;
+    return dyn_cast<Function>(call->getCalledOperand()->stripPointerCasts());
+}
+
+bool is_primitive_name(StringRef name) {
+    return name == "keel_coro_yield" || name == "keel_io_reactor_sleep_ns" ||
+           name == "keel_sync_chan_recv" || name == "keel_sync_chan_send";
+}
+
+bool is_unsupported_callee(const Function& callee) {
+    const StringRef name = callee.getName();
+    static constexpr StringLiteral prefixes[] = {
+        "keel_rt_trap_try_call",
+        "keel_sync_mutex_lock",
+        "keel_sync_sem_acquire",
+        "keel_sync_completion_wait",
+        "keel_tcp_",
+        "keel_http_",
+        "keel_vthread_select",
+        "keel_select_",
+        "keel_abi_select_wait",
+        "keel_vthread_join",
+        "keel_vthread_destroy",
+        "keel_ws_sched_",
+        "keel_local_sched_",
+        "keel_os_sched_",
+        "keel_io_offload_",
+        "setjmp",
+        "longjmp",
+        "_setjmp",
+        "sigsetjmp",
+    };
+    for (StringLiteral prefix : prefixes) {
+        if (name.starts_with(prefix)) return true;
+    }
+    return false;
+}
+
+struct Sink {
+    Module& module;
+    LLVMContext& ctx;
+    PointerType* ptr_ty;
+    IntegerType* i64_ty;
+    IntegerType* i32_ty;
+    IntegerType* i8_ty;
+    Type* token_ty;
+    StructType* header_ty;
+    Function* coro_id = nullptr;
+    Function* coro_size = nullptr;
+    Function* coro_begin = nullptr;
+    Function* coro_suspend = nullptr;
+    Function* coro_end = nullptr;
+    FunctionCallee frame_alloc;
+    FunctionCallee frame_free;
+    FunctionCallee frame_push;
+    FunctionCallee frame_pop;
+    FunctionCallee set_point;
+    FunctionCallee yield_arm;
+    FunctionCallee sleep_try;
+    FunctionCallee sleep_arm;
+    FunctionCallee recv_try;
+    FunctionCallee recv_arm;
+    FunctionCallee send_try;
+    FunctionCallee send_arm;
+    FunctionCallee last_status;
+    FunctionCallee coro_step;
+    FunctionCallee coro_destroy;
+    FunctionCallee spawn_stackless;
+    unsigned name_sequence = 0;
+    DenseMap<Function*, GlobalVariable*> name_globals;
+
+    explicit Sink(Module& mod)
+        : module(mod),
+          ctx(mod.getContext()),
+          ptr_ty(PointerType::get(mod.getContext(), 0)),
+          i64_ty(Type::getInt64Ty(mod.getContext())),
+          i32_ty(Type::getInt32Ty(mod.getContext())),
+          i8_ty(Type::getInt8Ty(mod.getContext())),
+          token_ty(Type::getTokenTy(mod.getContext())),
+          header_ty(StructType::get(mod.getContext(), {ptr_ty, ptr_ty, i32_ty, i32_ty})) {
+        coro_id = Intrinsic::getOrInsertDeclaration(&module, Intrinsic::coro_id);
+        coro_size = Intrinsic::getOrInsertDeclaration(&module, Intrinsic::coro_size, {i64_ty});
+        coro_begin = Intrinsic::getOrInsertDeclaration(&module, Intrinsic::coro_begin);
+        coro_suspend = Intrinsic::getOrInsertDeclaration(&module, Intrinsic::coro_suspend);
+        coro_end = Intrinsic::getOrInsertDeclaration(&module, Intrinsic::coro_end);
+        frame_alloc = module.getOrInsertFunction("keel_async_frame_alloc", ptr_ty, i64_ty);
+        frame_free = module.getOrInsertFunction("keel_async_frame_free", Type::getVoidTy(ctx),
+                                                ptr_ty, i64_ty);
+        frame_push = module.getOrInsertFunction("keel_async_frame_push", Type::getVoidTy(ctx),
+                                                ptr_ty, ptr_ty, i32_ty);
+        frame_pop = module.getOrInsertFunction("keel_async_frame_pop", Type::getVoidTy(ctx), ptr_ty);
+        set_point = module.getOrInsertFunction("keel_async_frame_set_point", Type::getVoidTy(ctx),
+                                               ptr_ty, i32_ty);
+        yield_arm = module.getOrInsertFunction("keel_sl_yield_arm", i32_ty);
+        sleep_try = module.getOrInsertFunction("keel_sl_sleep_try", i32_ty, i64_ty);
+        sleep_arm = module.getOrInsertFunction("keel_sl_sleep_arm", i32_ty, i64_ty);
+        recv_try = module.getOrInsertFunction("keel_sl_chan_recv_try", i32_ty, i64_ty, i64_ty);
+        recv_arm = module.getOrInsertFunction("keel_sl_chan_recv_arm", i32_ty, i64_ty, i64_ty);
+        send_try = module.getOrInsertFunction("keel_sl_chan_send_try", i32_ty, i64_ty, i64_ty);
+        send_arm = module.getOrInsertFunction("keel_sl_chan_send_arm", i32_ty, i64_ty, i64_ty);
+        last_status = module.getOrInsertFunction("keel_sl_last_status", i64_ty);
+        coro_step = module.getOrInsertFunction("keel_sl_coro_step", i32_ty, ptr_ty);
+        coro_destroy = module.getOrInsertFunction("keel_sl_coro_destroy", Type::getVoidTy(ctx), ptr_ty);
+        spawn_stackless = module.getOrInsertFunction(kSpawnStackless, i64_ty, i64_ty, ptr_ty, ptr_ty);
+    }
+
+    GlobalVariable* function_name(StringRef name) {
+        const std::string key = name.str();
+        for (auto& [fn, global] : name_globals) {
+            (void)fn;
+            if (global->getName().starts_with("__keel_sl_name_")) {
+                auto* data = dyn_cast<ConstantDataArray>(global->getInitializer());
+                if (data && data->isString() && data->getAsCString() == key) return global;
+            }
+        }
+        const std::string global_name = "__keel_sl_name_" + std::to_string(name_sequence++);
+        auto* data = ConstantDataArray::getString(ctx, name, true);
+        auto* global = new GlobalVariable(module, data->getType(), true,
+                                          GlobalValue::PrivateLinkage, data, global_name);
+        global->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+        global->setDSOLocal(true);
+        global->setVisibility(GlobalValue::DefaultVisibility);
+        return global;
+    }
+};
+
+struct Analysis {
+    DenseSet<Function*> may_suspend;
+    DenseMap<Function*, SmallVector<Function*, 16>> direct_callees;
+};
+
+void analyze_module(Module& module, Analysis& analysis) {
+    for (Function& fn : module) {
+        if (fn.isDeclaration()) continue;
+        for (Instruction& inst : instructions(fn)) {
+            auto* call = dyn_cast<CallBase>(&inst);
+            if (!call) continue;
+            Function* callee = direct_callee(call);
+            if (callee) analysis.direct_callees[&fn].push_back(callee);
+        }
+    }
+
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (Function& fn : module) {
+            if (fn.isDeclaration() || analysis.may_suspend.contains(&fn)) continue;
+            for (Function* callee : analysis.direct_callees.lookup(&fn)) {
+                if (is_primitive_name(callee->getName()) || analysis.may_suspend.contains(callee)) {
+                    analysis.may_suspend.insert(&fn);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+bool collect_root_subgraph(Function* root, const Analysis& analysis,
+                           SmallPtrSetImpl<Function*>& reachable, std::string& reason) {
+    if (!root || root->isDeclaration()) {
+        reason = "spawn trampoline is not a defined function";
+        return false;
+    }
+    const std::function<void(Function*)> walk = [&](Function* fn) {
+        if (!reachable.insert(fn).second) return;
+        for (Instruction& inst : instructions(*fn)) {
+            auto* call = dyn_cast<CallBase>(&inst);
+            if (!call) continue;
+            Function* callee = direct_callee(call);
+            if (!callee || callee->isDeclaration()) continue;
+            walk(callee);
+        }
+    };
+    walk(root);
+
+    // Only functions that can actually reach a suspend primitive are cloned
+    // into switched-resume coroutines. A non-suspending helper may contain an
+    // indirect call (e.g. formatting) without risking a suspension inside the
+    // frame, so indirect calls are only rejected on the suspending subset.
+    // Blocking runtime calls are rejected for every reachable function: they
+    // would park an OS worker thread instead of a cooperatively scheduled
+    // stackless task, so such roots must stay on the hybrid stackful path.
+    for (Function* fn : reachable) {
+        const bool suspends = fn == root || analysis.may_suspend.contains(fn);
+        if (suspends && fn->isVarArg()) {
+            reason = "vararg function `" + fn->getName().str() + "` cannot be lowered";
+            return false;
+        }
+        for (Instruction& inst : instructions(*fn)) {
+            auto* call = dyn_cast<CallBase>(&inst);
+            if (!call) continue;
+            Function* callee = direct_callee(call);
+            if (!callee) {
+                if (suspends) {
+                    reason = "indirect call in `" + fn->getName().str() + "` has unknown suspension";
+                    return false;
+                }
+                continue;
+            }
+            if (callee->isDeclaration() && is_unsupported_callee(*callee)) {
+                reason = "blocking callee `" + callee->getName().str() + "` requires stackful fallback";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+std::pair<BasicBlock*, BasicBlock*> split_around_call(CallInst* call, StringRef prefix) {
+    BasicBlock* block = call->getParent();
+    BasicBlock* try_block = block;
+    BasicBlock* cont_block = try_block->splitBasicBlock(call, prefix.str() + ".cont");
+    try_block->getTerminator()->eraseFromParent();
+    return {try_block, cont_block};
+}
+
+void emit_suspend_switch(IRBuilder<>& builder, Function* coro_suspend, BasicBlock* suspend,
+                         BasicBlock* cleanup, BasicBlock* resume_target) {
+    Value* suspended = builder.CreateCall(
+        coro_suspend, {ConstantTokenNone::get(builder.getContext()), builder.getFalse()});
+    // `-1` (the default) means this is the first time the coroutine reaches
+    // this suspend point, so the ramp/resume function must return the handle
+    // instead of unwinding the frame through the destroy path.
+    auto* sw = builder.CreateSwitch(suspended, suspend, 2);
+    sw->addCase(builder.getInt8(0), resume_target);
+    sw->addCase(builder.getInt8(1), cleanup);
+}
+
+struct CloneContext {
+    Sink& sink;
+    Function* original;
+    Function* clone;
+    Value* handle;
+    Value* memory;
+    Value* size;
+    AllocaInst* header;
+    Instruction* prologue;
+    BasicBlock* body;
+    BasicBlock* cleanup;
+    BasicBlock* suspend;
+    unsigned suspend_id = 0;
+    bool has_out;
+    Argument* out_arg;
+
+    unsigned next_point() { return ++suspend_id; }
+};
+
+void rewrite_primitive(CallInst* call, CloneContext& ctx) {
+    Sink& sink = ctx.sink;
+    LLVMContext& ctx_llvm = sink.ctx;
+    Function* callee = direct_callee(call);
+    const StringRef name = callee ? callee->getName() : StringRef();
+    const std::string prefix = "sl." + name.str();
+    auto [try_block, cont_block] = split_around_call(call, prefix);
+    IRBuilder<> builder(try_block);
+
+    if (name == "keel_coro_yield") {
+        builder.CreateCall(sink.yield_arm, {});
+        builder.CreateCall(sink.set_point,
+                           {ctx.header, builder.getInt32(ctx.next_point())});
+        emit_suspend_switch(builder, sink.coro_suspend, ctx.suspend, ctx.cleanup, cont_block);
+        call->eraseFromParent();
+        return;
+    }
+
+    if (name == "keel_io_reactor_sleep_ns") {
+        Value* ns = call->getArgOperand(1);
+        Value* status = builder.CreateCall(sink.sleep_try, {ns});
+        Value* pending = builder.CreateICmpEQ(status, builder.getInt32(1));
+        auto* arm_block = BasicBlock::Create(ctx_llvm, prefix + ".arm", ctx.clone);
+        builder.CreateCondBr(pending, arm_block, cont_block);
+
+        IRBuilder<> arm(arm_block);
+        arm.CreateCall(sink.sleep_arm, {ns});
+        arm.CreateCall(sink.set_point, {ctx.header, arm.getInt32(ctx.next_point())});
+        emit_suspend_switch(arm, sink.coro_suspend, ctx.suspend, ctx.cleanup, try_block);
+        call->replaceAllUsesWith(builder.getInt64(0));
+        call->eraseFromParent();
+        return;
+    }
+
+    const bool is_recv = name == "keel_sync_chan_recv";
+    Value* channel = call->getArgOperand(0);
+    Value* slot_or_value = call->getArgOperand(1);
+    FunctionCallee try_fn = is_recv ? sink.recv_try : sink.send_try;
+    FunctionCallee arm_fn = is_recv ? sink.recv_arm : sink.send_arm;
+
+    Value* status = builder.CreateCall(try_fn, {channel, slot_or_value});
+    Value* pending = builder.CreateICmpEQ(status, builder.getInt32(1));
+    auto* arm_block = BasicBlock::Create(ctx_llvm, prefix + ".arm", ctx.clone);
+    builder.CreateCondBr(pending, arm_block, cont_block);
+
+    IRBuilder<> arm(arm_block);
+    arm.CreateCall(arm_fn, {channel, slot_or_value});
+    arm.CreateCall(sink.set_point, {ctx.header, arm.getInt32(ctx.next_point())});
+    emit_suspend_switch(arm, sink.coro_suspend, ctx.suspend, ctx.cleanup, try_block);
+
+    IRBuilder<> cont(&*cont_block->getFirstInsertionPt());
+    Value* final_status = cont.CreateCall(sink.last_status, {});
+    call->replaceAllUsesWith(final_status);
+    call->eraseFromParent();
+}
+
+void rewrite_nested_call(CallInst* call, Function* original_callee, Function* child,
+                         CloneContext& ctx) {
+    Sink& sink = ctx.sink;
+    LLVMContext& ctx_llvm = sink.ctx;
+    const std::string prefix = "sl.await." + original_callee->getName().str();
+    auto [try_block, cont_block] = split_around_call(call, prefix);
+
+    Type* return_type = original_callee->getReturnType();
+    AllocaInst* return_slot = nullptr;
+    // These slots must live in the coroutine frame: allocas anywhere but the
+    // prologue (before coro.begin) become dynamic stack allocas that would not
+    // survive a suspension.
+    IRBuilder<> slot_builder(ctx.prologue->getParent(), ctx.prologue->getIterator());
+    if (!return_type->isVoidTy()) return_slot = slot_builder.CreateAlloca(return_type, nullptr, "sl.ret");
+    AllocaInst* child_slot = slot_builder.CreateAlloca(sink.ptr_ty, nullptr, "sl.child");
+
+    IRBuilder<> builder(try_block);
+    SmallVector<Value*, 8> args;
+    for (unsigned i = 0; i < call->arg_size(); ++i) args.push_back(call->getArgOperand(i));
+    if (return_slot) args.push_back(return_slot);
+    Value* child_handle = builder.CreateCall(child, args);
+    builder.CreateStore(child_handle, child_slot);
+    auto* step_block = BasicBlock::Create(ctx_llvm, prefix + ".step", ctx.clone);
+    auto* arm_block = BasicBlock::Create(ctx_llvm, prefix + ".arm", ctx.clone);
+    builder.CreateBr(step_block);
+
+    IRBuilder<> step(step_block);
+    Value* current = step.CreateLoad(sink.ptr_ty, child_slot, "sl.child.cur");
+    Value* running = step.CreateCall(sink.coro_step, {current});
+    Value* not_done = step.CreateICmpNE(running, step.getInt32(0));
+    step.CreateCondBr(not_done, arm_block, cont_block);
+
+    IRBuilder<> arm(arm_block);
+    arm.CreateCall(sink.set_point, {ctx.header, arm.getInt32(ctx.next_point())});
+    // Resume re-checks the child; the child itself is created exactly once.
+    emit_suspend_switch(arm, sink.coro_suspend, ctx.suspend, ctx.cleanup, step_block);
+
+    IRBuilder<> cont(&*cont_block->getFirstInsertionPt());
+    Value* finished = cont.CreateLoad(sink.ptr_ty, child_slot, "sl.child.done");
+    cont.CreateCall(sink.coro_destroy, {finished});
+    if (return_slot) {
+        Value* result = cont.CreateLoad(return_type, return_slot, "sl.result");
+        call->replaceAllUsesWith(result);
+    }
+    call->eraseFromParent();
+}
+
+CloneContext create_clone(Function* original, Sink& sink) {
+    LLVMContext& ctx = sink.ctx;
+    SmallVector<Type*, 8> params(original->getFunctionType()->params().begin(),
+                                 original->getFunctionType()->params().end());
+    const bool has_out = !original->getReturnType()->isVoidTy();
+    if (has_out) params.push_back(sink.ptr_ty);
+    FunctionType* type = FunctionType::get(sink.ptr_ty, params, false);
+    Function* clone = Function::Create(type, GlobalValue::InternalLinkage,
+                                       original->getName() + ".sl", &sink.module);
+    clone->copyAttributesFrom(original);
+    clone->setCallingConv(original->getCallingConv());
+
+    ValueToValueMapTy vmap;
+    for (unsigned i = 0; i < original->arg_size(); ++i) vmap[original->getArg(i)] = clone->getArg(i);
+    SmallVector<ReturnInst*, 8> returns;
+    CloneFunctionInto(clone, original, vmap, CloneFunctionChangeType::LocalChangesOnly, returns);
+    // CloneFunctionInto re-applies the source attributes, linkage and
+    // visibility. Re-assert everything that makes this a presplit coroutine
+    // and a local Mach-O/COFF symbol.
+    clone->setLinkage(GlobalValue::InternalLinkage);
+    clone->setDSOLocal(true);
+    clone->setVisibility(GlobalValue::DefaultVisibility);
+    clone->removeFnAttr(Attribute::OptimizeNone);
+    clone->removeFnAttr(Attribute::NoInline);
+    clone->addFnAttr(Attribute::PresplitCoroutine);
+    stripDebugInfo(*clone);
+
+    BasicBlock* entry = &clone->getEntryBlock();
+    BasicBlock* body = entry->splitBasicBlock(entry->begin(), clone->getName() + ".body");
+    entry->getTerminator()->eraseFromParent();
+    BasicBlock* cleanup = BasicBlock::Create(ctx, clone->getName() + ".cleanup", clone);
+    BasicBlock* suspend = BasicBlock::Create(ctx, clone->getName() + ".suspend", clone);
+    // LLVM requires exactly one final suspend per coroutine, so every return
+    // funnels through this block.
+    BasicBlock* final_suspend = BasicBlock::Create(ctx, clone->getName() + ".final", clone);
+
+    // Keel lowers locals to entry-block allocas. They must be placed before
+    // coro.begin so CoroSplit materializes them in the coroutine frame.
+    SmallVector<AllocaInst*, 16> hoisted;
+    for (Instruction& inst : *body) {
+        if (auto* alloca = dyn_cast<AllocaInst>(&inst)) hoisted.push_back(alloca);
+        else if (!isa<PHINode>(inst)) break;
+    }
+    for (auto it = hoisted.rbegin(); it != hoisted.rend(); ++it) (*it)->moveBefore(*entry, entry->begin());
+
+    IRBuilder<> builder(entry);
+    Value* null_ptr = ConstantPointerNull::get(sink.ptr_ty);
+    AllocaInst* header = builder.CreateAlloca(sink.header_ty, nullptr, "sl.hdr");
+    Value* id = builder.CreateCall(sink.coro_id, {builder.getInt32(0), null_ptr, null_ptr, null_ptr});
+    Value* size = builder.CreateCall(sink.coro_size, {});
+    Value* memory = builder.CreateCall(sink.frame_alloc, {size});
+    Value* handle = builder.CreateCall(sink.coro_begin, {id, memory});
+    GlobalVariable* name_global = sink.function_name(original->getName());
+    builder.CreateCall(sink.frame_push,
+                       {header, name_global, builder.CreateTrunc(size, sink.i32_ty)});
+    Value* initial = builder.CreateCall(
+        sink.coro_suspend, {ConstantTokenNone::get(ctx), builder.getFalse()});
+    // The ramp function branches on `-1` for the initial suspend; that path
+    // must return the handle to the scheduler without freeing the frame.
+    auto* initial_switch = builder.CreateSwitch(initial, suspend, 2);
+    initial_switch->addCase(builder.getInt8(0), body);
+    initial_switch->addCase(builder.getInt8(1), cleanup);
+
+    IRBuilder<> cleanup_builder(cleanup);
+    cleanup_builder.CreateCall(sink.frame_pop, {header});
+    cleanup_builder.CreateCall(sink.frame_free, {memory, size});
+    cleanup_builder.CreateBr(suspend);
+
+    IRBuilder<> suspend_builder(suspend);
+    suspend_builder.CreateCall(sink.coro_end,
+                               {handle, suspend_builder.getFalse(), ConstantTokenNone::get(ctx)});
+    suspend_builder.CreateRet(handle);
+
+    Argument* out_arg = has_out ? clone->getArg(clone->arg_size() - 1) : nullptr;
+    for (ReturnInst* ret : returns) {
+        IRBuilder<> ret_builder(ret);
+        if (out_arg && ret->getReturnValue()) ret_builder.CreateStore(ret->getReturnValue(), out_arg);
+        ret_builder.CreateBr(final_suspend);
+        ret->eraseFromParent();
+    }
+    IRBuilder<> final_builder(final_suspend);
+    final_builder.CreateCall(sink.coro_suspend,
+                             {ConstantTokenNone::get(ctx), final_builder.getTrue()});
+    final_builder.CreateBr(cleanup);
+
+    auto* prologue = cast<Instruction>(id);
+    return CloneContext{sink, original, clone, handle, memory, size, header, prologue, body,
+                        cleanup, suspend, 0, has_out, out_arg};
+}
+
+void rewrite_spawn_calls(Module& module, const DenseMap<Function*, Function*>& clones, Sink& sink) {
+    SmallVector<CallInst*, 16> spawns;
+    for (Function& fn : module) {
+        if (fn.isDeclaration()) continue;
+        for (Instruction& inst : instructions(fn)) {
+            auto* call = dyn_cast<CallInst>(&inst);
+            if (!call) continue;
+            Function* callee = direct_callee(call);
+            if (!callee || callee->getName() != kSpawnNative) continue;
+            spawns.push_back(call);
+        }
+    }
+    for (CallInst* call : spawns) {
+        if (call->arg_size() != 3) continue;
+        Value* trampoline = call->getArgOperand(1)->stripPointerCasts();
+        auto* function = dyn_cast<Function>(trampoline);
+        if (!function) continue;
+        auto replacement = clones.find(function);
+        if (replacement == clones.end()) continue;
+        IRBuilder<> builder(call);
+        Value* rewritten = builder.CreateCall(
+            sink.spawn_stackless,
+            {call->getArgOperand(0), replacement->second, call->getArgOperand(2)});
+        call->replaceAllUsesWith(rewritten);
+        call->eraseFromParent();
+    }
+}
+
+}  // namespace
+
+bool run_stackless_coro_lowering(Module& module, std::string& error_out) {
+    Analysis analysis;
+    analyze_module(module, analysis);
+
+    SmallVector<Function*, 16> spawn_roots;
+    DenseSet<Function*> planned;
+    for (Function& fn : module) {
+        if (fn.isDeclaration()) continue;
+        for (Instruction& inst : instructions(fn)) {
+            auto* call = dyn_cast<CallInst>(&inst);
+            if (!call) continue;
+            Function* callee = direct_callee(call);
+            if (!callee || callee->getName() != kSpawnNative || call->arg_size() != 3) continue;
+            Value* trampoline = call->getArgOperand(1)->stripPointerCasts();
+            auto* root = dyn_cast<Function>(trampoline);
+            if (root && planned.insert(root).second) spawn_roots.push_back(root);
+        }
+    }
+    if (spawn_roots.empty()) return true;
+
+    Sink sink(module);
+    DenseMap<Function*, Function*> clones;
+    SmallVector<Function*, 32> ordered;
+    for (Function* root : spawn_roots) {
+        SmallPtrSet<Function*, 32> reachable;
+        std::string reason;
+        if (!collect_root_subgraph(root, analysis, reachable, reason)) {
+            continue;
+        }
+        for (Function* fn : reachable) {
+            if (fn == root || analysis.may_suspend.contains(fn)) {
+                if (clones.find(fn) == clones.end()) {
+                    clones[fn] = nullptr;
+                    ordered.push_back(fn);
+                }
+            }
+        }
+    }
+    if (ordered.empty()) return true;
+
+    std::vector<CloneContext> contexts;
+    contexts.reserve(ordered.size());
+    for (Function* original : ordered) {
+        CloneContext context = create_clone(original, sink);
+        clones[original] = context.clone;
+        contexts.push_back(context);
+    }
+
+    for (CloneContext& context : contexts) {
+        SmallVector<CallInst*, 32> calls;
+        for (Instruction& inst : instructions(*context.clone)) {
+            if (auto* call = dyn_cast<CallInst>(&inst)) calls.push_back(call);
+        }
+        for (CallInst* call : calls) {
+            Function* callee = direct_callee(call);
+            if (!callee) continue;
+            if (is_primitive_name(callee->getName())) {
+                rewrite_primitive(call, context);
+                continue;
+            }
+            auto child = clones.find(callee);
+            if (child != clones.end() && child->second) {
+                rewrite_nested_call(call, callee, child->second, context);
+            }
+        }
+    }
+
+    rewrite_spawn_calls(module, clones, sink);
+
+    std::string diagnostics;
+    raw_string_ostream stream(diagnostics);
+    if (verifyModule(module, &stream)) {
+        error_out = "LLVM IR verification failed after stackless lowering:\n" + diagnostics;
+        return false;
+    }
+    return true;
+}
+
+}  // namespace keel::codegen

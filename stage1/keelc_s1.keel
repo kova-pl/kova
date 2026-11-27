@@ -24,6 +24,7 @@ import sema_json
 import syntax
 
 extern "c" fn keel_backend_set_global_cache_dir(path: String)
+extern "c" fn keel_rt_set_env(name: String, value: String)
 extern "c" fn keel_host_frontend_begin(project: i64, options_key: String) -> i64
 extern "c" fn keel_host_frontend_end()
 extern "c" fn keel_host_frontend_mode() -> i64
@@ -268,6 +269,7 @@ struct CliOptions {
     definitions: i64,
     libraries: i64,
     opt_level: i64,
+    coro_mode: String,
     args_start: i64,
     emit_bmeta: bool,
     emit_llvm: bool,
@@ -388,7 +390,7 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
         input: "", output: "", kir_path: "", object_path: "", header_path: "",
         global_cache_dir: "",
         graph: "", target: "", definitions: buf_new(), libraries: buf_new(),
-        opt_level: -1, args_start: argc, emit_bmeta: false, emit_llvm: false,
+        opt_level: -1, coro_mode: "", args_start: argc, emit_bmeta: false, emit_llvm: false,
         emit_sema_json: false, json_diagnostics: false, timings: false, verify_llvm: false,
         syntax_only: false, dump_ast: false,
         dump_ir: false, self_link: false, system_libs: false, eject: false,
@@ -436,6 +438,12 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
             opts.opt_level = 2
         } else if str_eq(arg, "-O3") || str_eq(arg, "--opt=3") {
             opts.opt_level = 3
+        } else if str_starts_with(arg, "--coro-mode=") {
+            opts.coro_mode = option_value(arg, 12)
+            if !str_eq(opts.coro_mode, "auto") && !str_eq(opts.coro_mode, "stackful") &&
+                !str_eq(opts.coro_mode, "stackless") {
+                opts.valid = false
+            }
         } else if str_eq(arg, "--self-link") {
             opts.self_link = true
         } else if str_eq(arg, "--emit-bmeta") {
@@ -482,6 +490,12 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
         opts.opt_level = 0
         if release { opts.opt_level = 3 }
     }
+    if str_eq(opts.coro_mode, "") {
+        opts.coro_mode = unsafe { keel_env_get("KEEL_CORO_MODE") }
+    }
+    if !str_eq(opts.coro_mode, "stackful") && !str_eq(opts.coro_mode, "stackless") {
+        opts.coro_mode = "auto"
+    }
     if str_eq(command, "emit-header") {
         opts.header_path = opts.output
         opts.valid = !str_eq(opts.header_path, "") && !str_eq(opts.input, "")
@@ -504,6 +518,7 @@ fn frontend_cache_options_key(command: String, opts: CliOptions, project: i64, i
     }
     return command ++ "\n" ++ opts.target ++ "\n" ++ buf_as_str(opts.definitions) ++
         "\n" ++ i64_text(flag(opts.system_libs)) ++ "\n" ++ i64_text(opts.opt_level) ++
+        "\ncoro-mode=" ++ opts.coro_mode ++
         "\n" ++ unsafe { keel_env_get("KEEL_KIR_LOCS") } ++
         "\n" ++ unsafe { keel_env_get("KEEL_PREVIEWS") } ++
         "\n" ++ relative_entry
@@ -596,6 +611,9 @@ fn debug_object_path(project: i64, output: String) -> String {
 
 fn compile_target(command: String, opts: CliOptions, project: i64, input: String, timings: i64) -> i64 {
     let testing: bool = str_eq(command, "test")
+    // Forward the Tier 4 coroutine mode to the embedded LLVM backend. The
+    // backend resolves `auto` from the optimization level.
+    unsafe { keel_rt_set_env("KEEL_CORO_MODE", opts.coro_mode) }
     let mut cache_open: i64 = 0
     if frontend_cache_eligible(command, opts) {
         cache_open = unsafe {

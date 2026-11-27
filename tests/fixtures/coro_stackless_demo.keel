@@ -1,0 +1,115 @@
+//! Tier 4 end-to-end demo.
+//!
+//! One program exercises every stackless path in the same binary:
+//! - multi-level helper calls that each sleep,
+//! - a recursive async function,
+//! - channel fan-in with blocking send/recv primitives,
+//! - and a CoMutex task that must stay on the hybrid stackful fallback.
+package coro_stackless_demo
+
+import std.io.{Reactor, IoErr}
+import std.sync.{Channel, CoMutex, SyncErr}
+import std.task.{TaskMgr, SpawnErr}
+import std.fmt.{fmt_i64}
+
+extern "c" fn keel_sl_stats_spawned() -> i64
+extern "c" fn keel_sl_stats_suspends() -> i64
+extern "c" fn keel_sl_stats_frame_bytes_peak() -> i64
+
+fn leaf(reactor: Reactor, i: i64) -> i64 {
+    match reactor.sleep_ns(1000) {
+        Ok(_) => {},
+        Err(_) => {},
+    }
+    return i * 2
+}
+
+fn mid(reactor: Reactor, i: i64) -> i64 {
+    return leaf(reactor, i) + 1
+}
+
+fn emit(ch: Channel, value: i64) {
+    match ch.send(value) {
+        Ok(_) => {},
+        Err(_) => {},
+    }
+}
+
+fn countdown(n: i64, ch: Channel) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    emit(ch, n)
+    return countdown(n - 1, ch) + 1
+}
+
+fn worker(reactor: Reactor, ch: Channel, base: i64) -> i64 {
+    let mut sum = 0
+    let mut i = 0
+    while i < 3 {
+        sum += mid(reactor, base + i)
+        emit(ch, base + i)
+        i += 1
+    }
+    return sum
+}
+
+fn collect(ch: Channel, count: i64) -> i64 {
+    let mut sum = 0
+    let mut i = 0
+    while i < count {
+        match ch.recv() {
+            Ok(value) => { sum += value },
+            Err(_) => {},
+        }
+        i += 1
+    }
+    return sum
+}
+
+fn guarded(mutex: CoMutex, expected: i64) -> i64 {
+    mutex.lock()
+    let ok = if expected == 7 { 1 } else { 0 }
+    mutex.unlock()
+    return ok
+}
+
+fn main() -> i64 {
+    let mgr = TaskMgr.isolated(4, 0)
+    defer mgr.destroy()
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let fan = Channel.create(16)
+    defer fan.destroy()
+    let total = Channel.create(4)
+    defer total.destroy()
+    let mutex = CoMutex.create()
+    defer mutex.destroy()
+
+    mgr.spawn(move || {
+        let mut sum = 0
+        sum += countdown(4, fan)
+        sum += worker(reactor, fan, 100)
+        sum += collect(fan, 7)
+        emit(total, sum)
+    }) catch |_| { assert_eq(0, 1) }
+
+    // `mutex.lock` is a blocking runtime call, so this root must stay on the
+    // stackful carrier even when stackless lowering is enabled.
+    mgr.spawn(move || {
+        let ok = guarded(mutex, 7)
+        emit(total, 1000 + ok)
+    }) catch |_| { assert_eq(0, 1) }
+
+    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
+    let mut result = 0
+    result += match total.recv() { Ok(value) => value, Err(_) => 0 }
+    result += match total.recv() { Ok(value) => value, Err(_) => 0 }
+    println("result=" ++ fmt_i64(result))
+    let spawned = unsafe { keel_sl_stats_spawned() }
+    let suspends = unsafe { keel_sl_stats_suspends() }
+    let peak = unsafe { keel_sl_stats_frame_bytes_peak() }
+    eprintln("stackless spawned=" ++ fmt_i64(spawned) ++ " suspends=" ++ fmt_i64(suspends) ++
+        " peak=" ++ fmt_i64(peak))
+    return 0
+}

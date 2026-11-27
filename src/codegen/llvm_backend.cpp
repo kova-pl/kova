@@ -1,4 +1,5 @@
 #include "keel/codegen/llvm_backend.hpp"
+#include "llvm_stackless.hpp"
 #include "keel/build/global_cache.hpp"
 #include "keel/build/registry.hpp"
 #include "keel/codegen/kir_backend.h"
@@ -46,6 +47,10 @@
 #include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/IPO/DeadArgumentElimination.h>
+#include <llvm/Transforms/Coroutines/CoroCleanup.h>
+#include <llvm/Transforms/Coroutines/CoroEarly.h>
+#include <llvm/Transforms/Coroutines/CoroElide.h>
+#include <llvm/Transforms/Coroutines/CoroSplit.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Cloning.h>
@@ -3836,6 +3841,17 @@ std::optional<llvm::OptimizationLevel> optimization_level(const CodegenOptions& 
     }
 }
 
+// LLVM 23 switched-resume coroutines need these passes even at -O0 so CI can
+// exercise stackless parity with fast debug builds.
+void run_coroutine_passes(llvm::Module& module, llvm::ModuleAnalysisManager& mam) {
+    llvm::ModulePassManager coro;
+    coro.addPass(llvm::CoroEarlyPass());
+    coro.addPass(llvm::createModuleToPostOrderCGSCCPassAdaptor(llvm::CoroSplitPass()));
+    coro.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::CoroElidePass()));
+    coro.addPass(llvm::CoroCleanupPass());
+    coro.run(module, mam);
+}
+
 std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::LLVMContext& ctx,
                                                llvm::TargetMachine& tm, llvm::OptimizationLevel level,
                                                std::string& error_out, bool verify_llvm,
@@ -3843,6 +3859,9 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
                                                int shard_index = -1,
                                                int shard_count = 1,
                                                const KirSourceLocationTable* locations = nullptr,
+                                               CoroMode coro_mode = CoroMode::Auto,
+                                               int opt_level = -1,
+                                               bool release_opt = false,
                                                std::string split_dwarf_file = {}) {
     const bool optimized = level != llvm::OptimizationLevel::O0;
     const int64_t lower_start = monotonic_now_ns();
@@ -3898,6 +3917,13 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     pb.registerFunctionAnalyses(fam);
     pb.registerLoopAnalyses(lam);
     pb.crossRegisterProxies(lam, fam, cgam, mam);
+    if (coro_mode_enables_stackless(coro_mode, opt_level, release_opt) &&
+        !run_stackless_coro_lowering(*module, error_out)) {
+        return nullptr;
+    }
+    if (coro_mode_enables_stackless(coro_mode, opt_level, release_opt)) {
+        run_coroutine_passes(*module, mam);
+    }
     auto pipeline = optimized ? pb.buildPerModuleDefaultPipeline(level) : pb.buildO0DefaultPipeline(level);
     const int64_t codegen_start = monotonic_now_ns();
     pipeline.run(*module, mam);
@@ -3914,6 +3940,40 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
 }
 }  // namespace
 
+std::string_view coro_mode_name(CoroMode mode) noexcept {
+    switch (mode) {
+        case CoroMode::Stackful: return "stackful";
+        case CoroMode::Stackless: return "stackless";
+        case CoroMode::Auto: break;
+    }
+    return "auto";
+}
+
+std::optional<CoroMode> parse_coro_mode(std::string_view text) noexcept {
+    if (text == "auto") return CoroMode::Auto;
+    if (text == "stackful") return CoroMode::Stackful;
+    if (text == "stackless") return CoroMode::Stackless;
+    return std::nullopt;
+}
+
+CoroMode effective_coro_mode(CoroMode requested) noexcept {
+    if (requested != CoroMode::Auto) return requested;
+    if (const char* env = std::getenv("KEEL_CORO_MODE")) {
+        if (const auto parsed = parse_coro_mode(env)) return *parsed;
+    }
+    return CoroMode::Auto;
+}
+
+bool coro_mode_enables_stackless(CoroMode mode, int opt_level, bool release_opt) noexcept {
+    switch (effective_coro_mode(mode)) {
+        case CoroMode::Stackful: return false;
+        case CoroMode::Stackless: return true;
+        case CoroMode::Auto: break;
+    }
+    const int level = opt_level < 0 ? (release_opt ? 3 : 0) : opt_level;
+    return level >= 2;
+}
+
 bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
                                std::string& ir_out,
                                std::string& error_out,
@@ -3926,7 +3986,8 @@ bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
 
     llvm::LLVMContext ctx;
     auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_,
-                                      /*internalize=*/false, -1, 1, locations);
+                                      /*internalize=*/false, -1, 1, locations, opts.coro_mode,
+                                      opts.opt_level, opts.release_opt);
     if (!llvm_mod) return false;
     llvm::raw_string_ostream os(ir_out);
     llvm_mod->print(os, nullptr);
@@ -3964,7 +4025,8 @@ bool LlvmBackend::compile_object_shard(const ir::IrModule& mod,
 
     llvm::LLVMContext ctx;
     auto llvm_mod = build_llvm_module(mod, ctx, *tm, *level, error_out, opts.verify_llvm, &timings_,
-                                      /*internalize=*/true, shard_index, shard_count, locations, split);
+                                      /*internalize=*/true, shard_index, shard_count, locations,
+                                      opts.coro_mode, opts.opt_level, opts.release_opt, split);
     if (!llvm_mod) return false;
 
     std::error_code ec;
@@ -7017,7 +7079,8 @@ std::vector<CguShard> partition_ir_module(const ir::IrModule& module, const KirM
     return shards;
 }
 
-std::string cgu_key_material(const CguShard& shard, int opt_level, bool has_locations) {
+std::string cgu_key_material(const CguShard& shard, int opt_level, bool has_locations,
+                             CoroMode coro_mode) {
     std::string target = llvm::sys::getDefaultTargetTriple();
 #if defined(__APPLE__)
     target += ";macosx-min=" KEEL_MACOS_PROGRAM_MIN_VERSION;
@@ -7027,6 +7090,7 @@ std::string cgu_key_material(const CguShard& shard, int opt_level, bool has_loca
     material += std::string("llvm=") + LLVM_VERSION_STRING + "\n";
     material += "triple=" + target + "\n";
     material += "opt=" + std::to_string(opt_level) + "\n";
+    material += std::string("coro=") + std::string(coro_mode_name(coro_mode)) + "\n";
     material += "debug=1\n";
     material += std::string("locs=") + (has_locations ? "1" : "0") + "\n";
     material += shard.key_source;
@@ -7218,8 +7282,9 @@ bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
     std::vector<std::string> keys(shards.size());
     std::vector<bool> misses(shards.size(), false);
     for (size_t index = 0; index < shards.size(); ++index) {
-        shards[index].key = keel::build::blake3_hex(cgu_key_material(
-            shards[index], opts.opt_level >= 0 ? opts.opt_level : 0, !source.locations.functions.empty()));
+        shards[index].key = keel::build::blake3_hex(
+            cgu_key_material(shards[index], opts.opt_level >= 0 ? opts.opt_level : 0,
+                             !source.locations.functions.empty(), effective_coro_mode(opts.coro_mode)));
         keys[index] = shards[index].key;
         if (const auto hit = cache.lookup(keys[index], split_dwarf)) {
             result.objects[index] = *hit;
@@ -7448,6 +7513,12 @@ extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* ou
         const std::string_view mode(value);
         opts.enable_cgu_cache = mode != "0" && mode != "false" && mode != "off";
     }
+    // Stackless lowering is a whole-program analysis: spawn roots and their
+    // suspendable helper subgraphs must be visible in the same module. Shards
+    // would split a trampoline from its helpers and silently leave the spawn on
+    // the stackful path, so disable sharding whenever stackless is enabled.
+    const bool stackless_enabled =
+        coro_mode_enables_stackless(opts.coro_mode, opts.opt_level, opts.release_opt);
 
     int defined_functions = 0;
     bool has_generator = false;
@@ -7457,7 +7528,7 @@ extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* ou
         has_generator = has_generator || fn.generator.has_value();
     }
     int shard_count = 0;
-    if (opt_level == 0 && !keep_object && !has_generator &&
+    if (opt_level == 0 && !keep_object && !has_generator && !stackless_enabled &&
         !cgu_explicitly_disabled) {
         if (requested_cgu >= 2) shard_count = requested_cgu;
         else if (defined_functions >= 16) shard_count = std::clamp(defined_functions / 8, 2, 16);

@@ -1312,6 +1312,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
         validate_extern_call(st, pos, flags, name)
         check_decl_access(st, pos, ivec_get(st.fn_positions, id), flags, "function", "call")
         check_call_effects(st, pos, name, effect_mask(flags))
+        check_err_boundary_suspend(st, pos, name)
         warn_deprecated_call(st, pos, id, name)
         record_deprecated_site(st, pos, name, id)
         params = fn_param_types(st, id)
@@ -4620,6 +4621,29 @@ fn wrap_with_clause(clause: String, inner: String, result: String) -> String {
 // which lets a `return` inside a nested closure still target that closure.
 const WITH_ERR_BOUNDARY_FLAG: i64 = 1073741824
 
+// Extra sentinel bit for the `with (err: ...)` body. Trap dispatch runs under
+// setjmp/longjmp, so a suspension point inside the body could never be
+// recovered; the parser rejects the raw stackless suspend primitives with
+// E0220. Closures reset `current_fn_flags`, so a spawned task may still
+// suspend while the boundary itself stays trap-only.
+const WITH_ERR_NO_SUSPEND_FLAG: i64 = 4096
+
+fn is_suspend_primitive(name: String) -> bool {
+    return str_eq(name, "keel_coro_yield") || str_eq(name, "keel_io_reactor_sleep_ns") ||
+        str_eq(name, "keel_sync_chan_recv") || str_eq(name, "keel_sync_chan_send")
+}
+
+fn check_err_boundary_suspend(st: CompilerState, pos: i64, name: String) {
+    if !is_suspend_primitive(name) {
+        return
+    }
+    if has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_NO_SUSPEND_FLAG) {
+        report_error_at(st, pos, "E0220",
+            "`with (err: ...)` body cannot call suspendable operation `" ++ name ++
+            "` because trap dispatch cannot cross a suspension point")
+    }
+}
+
 fn wrap_custom_mem_scope(st: CompilerState, manager: String, inner: String, result: String) -> String {
     let state: String = new_temporary(st)
     let handle: String = new_temporary(st)
@@ -4931,7 +4955,8 @@ fn parse_with(st: CompilerState) -> String {
         write_state_cell(st.closure_captures, captures)
         write_state_cell(st.closure_base, var_count(st))
         write_state_cell(st.loop_depth, 0)
-        write_state_cell(st.current_fn_flags, add_decl_flag(old_flags, WITH_ERR_BOUNDARY_FLAG))
+        write_state_cell(st.current_fn_flags,
+            add_decl_flag(add_decl_flag(old_flags, WITH_ERR_BOUNDARY_FLAG), WITH_ERR_NO_SUSPEND_FLAG))
     }
     parse_branch(st, parts)
     write_state_cell(st.closure_captures, old_captures)

@@ -99,6 +99,7 @@ add_library(keel_rt STATIC
     src/runtime/rt_types.c
     src/runtime/rt_coro.c
     src/runtime/rt_carrier.c
+    src/runtime/rt_stackless.c
     src/runtime/rt_stack.c
     src/runtime/rt_sched.c
     src/runtime/rt_sync.c
@@ -173,7 +174,7 @@ target_link_libraries(keel_ir PUBLIC keel_sema)
 keel_enable_warnings(keel_ir)
 
 # 5. codegen: LLVM 23 + Embedded LLD 23 Native Backend (ELF / Mach-O / COFF)
-add_library(keel_codegen STATIC src/codegen/llvm_backend.cpp)
+add_library(keel_codegen STATIC src/codegen/llvm_backend.cpp src/codegen/llvm_stackless.cpp)
 target_link_libraries(keel_codegen PUBLIC keel_ir)
 target_include_directories(keel_codegen SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
 separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
@@ -456,3 +457,14 @@ target_compile_definitions(keelc_llvm_perf_tests PRIVATE KEEL_VERIFY_LLVM_IR=1)
 keel_enable_warnings(keelc_llvm_perf_tests)
 keel_apply_rpath(keelc_llvm_perf_tests)
 add_test(NAME keelc_llvm_perf_tests COMMAND keelc_llvm_perf_tests)
+
+add_executable(keelc_stackless_coro_tests tests/test_stackless_coro.cpp)
+target_link_libraries(keelc_stackless_coro_tests PRIVATE keel_rt)
+add_dependencies(keelc_stackless_coro_tests keelc)
+keel_enable_warnings(keelc_stackless_coro_tests)
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/stackless-coro-tests")
+add_test(NAME keelc_stackless_coro_tests
+         COMMAND keelc_stackless_coro_tests "${_keel_public_exe}"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/coro_stackless_demo.keel"
+         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/stackless-coro-tests")
+set_tests_properties(keelc_stackless_coro_tests PROPERTIES TIMEOUT 180)
