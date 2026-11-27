@@ -5,6 +5,7 @@
 // end-to-end stackful/stackless parity run of the demo fixture.
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_stackless.h"
 
 #include <atomic>
@@ -139,7 +140,266 @@ void test_async_backtrace_chain() {
     keel_sl_sched_destroy(sched);
 }
 
-// ── 3. 10,000 concurrent sleeping tasks + switched-resume ABI ───────────────
+// ── 3. stackless channel waits ──────────────────────────────────────────────
+
+struct ChannelStep {
+    bool send;
+    bool expect_closed;
+    int64_t value;
+    int64_t expected;
+};
+
+struct ChannelCoro {
+    // Must stay first: keel_sl_coro_step/destroy read these as the LLVM
+    // switched-resume ABI words {resume, destroy}.
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
+    keel_mpmc_chan_t* channel;
+    const ChannelStep* steps;
+    size_t step_count;
+    size_t stage;
+    int64_t received;
+    bool waiting;
+    std::atomic<int>* completed;
+    std::atomic<int>* failed;
+};
+
+void channel_coro_finish(ChannelCoro* task, bool failed) {
+    if (failed) task->failed->fetch_add(1, std::memory_order_relaxed);
+    task->resume = nullptr;
+    task->completed->fetch_add(1, std::memory_order_relaxed);
+}
+
+bool channel_coro_accept(ChannelCoro* task, const ChannelStep& step) {
+    const std::int64_t wait_status = keel_sl_last_status();
+    if (step.expect_closed) return wait_status == KEEL_SYNC_WAIT_CLOSED;
+    return wait_status == KEEL_WAIT_OK &&
+           (step.send || task->received == step.expected);
+}
+
+void channel_coro_resume(void* handle) {
+    auto* task = static_cast<ChannelCoro*>(handle);
+    for (;;) {
+        if (task->stage >= task->step_count) {
+            channel_coro_finish(task, false);
+            return;
+        }
+        const ChannelStep& step = task->steps[task->stage];
+        if (task->waiting) {
+            task->waiting = false;
+            if (!channel_coro_accept(task, step)) {
+                channel_coro_finish(task, true);
+                return;
+            }
+            task->stage += 1;
+            continue;
+        }
+        const auto channel = reinterpret_cast<std::intptr_t>(task->channel);
+        const std::int32_t status =
+            step.send ? keel_sl_chan_send_try(channel, step.value)
+                      : keel_sl_chan_recv_try(
+                            channel, reinterpret_cast<std::intptr_t>(&task->received));
+        if (status == KEEL_SL_PENDING) {
+            const std::int32_t armed =
+                step.send ? keel_sl_chan_send_arm(channel, step.value)
+                          : keel_sl_chan_recv_arm(
+                                channel, reinterpret_cast<std::intptr_t>(&task->received));
+            if (armed == KEEL_SL_PENDING) {
+                task->waiting = true;
+                return;
+            }
+            if (armed != 0) {
+                channel_coro_finish(task, true);
+                return;
+            }
+        } else if (status != 0) {
+            channel_coro_finish(task, true);
+            return;
+        }
+
+        if (!channel_coro_accept(task, step)) {
+            channel_coro_finish(task, true);
+            return;
+        }
+        task->stage += 1;
+    }
+}
+
+void channel_coro_destroy(void* handle) {
+    delete static_cast<ChannelCoro*>(handle);
+}
+
+void* channel_coro_entry(void* arg) { return arg; }
+
+ChannelCoro* make_channel_coro(keel_mpmc_chan_t* channel, const ChannelStep* steps,
+                               size_t step_count, std::atomic<int>* completed,
+                               std::atomic<int>* failed) {
+    return new ChannelCoro{channel_coro_resume, channel_coro_destroy, channel, steps, step_count,
+                           0, 0, false, completed, failed};
+}
+
+void test_unbuffered_channel_ping_pong() {
+    for (int iteration = 0; iteration < 64; ++iteration) {
+        keel_mpmc_chan_t* channel = keel_mpmc_chan_create(0);
+        require(channel != nullptr, "unbuffered channel creation failed");
+        std::atomic<int> completed{0};
+        std::atomic<int> failed{0};
+        const ChannelStep receiver_steps[] = {
+            {false, false, 0, 11},
+            {true, false, 22, 0},
+        };
+        const ChannelStep sender_steps[] = {
+            {true, false, 11, 0},
+            {false, false, 0, 22},
+        };
+        ChannelCoro* receiver =
+            make_channel_coro(channel, receiver_steps, 2, &completed, &failed);
+        ChannelCoro* sender = make_channel_coro(channel, sender_steps, 2, &completed, &failed);
+
+        keel_sl_sched_t* sched = keel_sl_sched_create_local(0);
+        require(sched != nullptr, "local scheduler creation failed");
+        require(keel_sl_sched_spawn(sched, channel_coro_entry, receiver) == KEEL_SPAWN_OK,
+                "receiver spawn failed");
+        require(keel_sl_sched_spawn(sched, channel_coro_entry, sender) == KEEL_SPAWN_OK,
+                "sender spawn failed");
+        const std::int64_t deadline =
+            static_cast<std::int64_t>(keel_monotonic_now_ns()) + INT64_C(5'000'000'000);
+        require(keel_sl_sched_wait_idle(sched, deadline) == 1,
+                "unbuffered ping-pong tasks did not drain");
+        require(completed.load() == 2, "both ping-pong tasks must complete");
+        require(failed.load() == 0, "unbuffered channel transfer was lost or corrupted");
+        keel_sl_sched_destroy(sched);
+        keel_mpmc_chan_destroy(channel);
+    }
+}
+
+void test_buffered_close_drains_and_wakes() {
+    std::atomic<int> completed{0};
+    std::atomic<int> failed{0};
+    const ChannelStep drain_steps[] = {
+        {false, false, 0, 1},
+        {false, false, 0, 2},
+        {false, false, 0, 3},
+        {false, true, 0, 0},
+    };
+
+    keel_mpmc_chan_t* channel = keel_mpmc_chan_create(4);
+    require(channel != nullptr, "buffered channel creation failed");
+    for (int64_t value = 1; value <= 3; ++value) {
+        keel_wait_status_t status = KEEL_SYNC_WAIT_CLOSED;
+        require(keel_mpmc_chan_try_send_status(channel, value, &status) &&
+                    status == KEEL_WAIT_OK,
+                "pre-close send failed");
+    }
+    keel_mpmc_chan_close(channel);
+
+    ChannelCoro* drain =
+        make_channel_coro(channel, drain_steps, 4, &completed, &failed);
+    keel_sl_sched_t* sched = keel_sl_sched_create_local(0);
+    require(sched != nullptr, "local scheduler creation failed");
+    require(keel_sl_sched_spawn(sched, channel_coro_entry, drain) == KEEL_SPAWN_OK,
+            "draining receiver spawn failed");
+    const std::int64_t deadline =
+        static_cast<std::int64_t>(keel_monotonic_now_ns()) + INT64_C(5'000'000'000);
+    require(keel_sl_sched_wait_idle(sched, deadline) == 1,
+            "buffered close drain did not complete");
+    require(completed.load() == 1, "draining receiver must complete");
+    require(failed.load() == 0, "closed channel must drain all pre-close items");
+    keel_sl_sched_destroy(sched);
+    keel_mpmc_chan_destroy(channel);
+
+    completed.store(0);
+    const ChannelStep close_step[] = {{false, true, 0, 0}};
+    keel_mpmc_chan_t* waiting_channel = keel_mpmc_chan_create(1);
+    require(waiting_channel != nullptr, "waiting channel creation failed");
+    ChannelCoro* waiter =
+        make_channel_coro(waiting_channel, close_step, 1, &completed, &failed);
+    sched = keel_sl_sched_create_local(0);
+    require(sched != nullptr, "local scheduler creation failed");
+    require(keel_sl_sched_spawn(sched, channel_coro_entry, waiter) == KEEL_SPAWN_OK,
+            "closing receiver spawn failed");
+    const std::int64_t arm_deadline =
+        static_cast<std::int64_t>(keel_monotonic_now_ns()) + INT64_C(5'000'000);
+    require(keel_sl_sched_wait_idle(sched, arm_deadline) == 0,
+            "receiver must park before the direct close");
+    keel_mpmc_chan_close(waiting_channel);
+    require(keel_sl_sched_wait_idle(sched, deadline) == 1,
+            "direct channel close must wake a parked receiver");
+    require(completed.load() == 1, "close-woken receiver must complete");
+    require(failed.load() == 0, "direct close must report CLOSED");
+    keel_sl_sched_destroy(sched);
+    keel_mpmc_chan_destroy(waiting_channel);
+}
+
+// ── 4. parked-task destruction restores the active counter ──────────────────
+
+struct ParkedCoro {
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
+    std::atomic<int>* destroyed;
+};
+
+void parked_coro_resume(void* handle) {
+    (void)handle;
+    require(keel_sl_sleep_try(INT64_C(5'000'000'000)) == KEEL_SL_PENDING,
+            "parked task must observe a pending sleep");
+    require(keel_sl_sleep_arm(INT64_C(5'000'000'000)) == 0,
+            "parked task sleep arm failed");
+}
+
+void parked_coro_destroy(void* handle) {
+    auto* task = static_cast<ParkedCoro*>(handle);
+    task->destroyed->fetch_add(1, std::memory_order_relaxed);
+    delete task;
+}
+
+void* parked_coro_entry(void* arg) { return arg; }
+
+void test_scheduler_destroy_releases_parked_task() {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    std::atomic<int> destroyed{0};
+    auto* task = new ParkedCoro{parked_coro_resume, parked_coro_destroy, &destroyed};
+    keel_sl_sched_t* sched = keel_sl_sched_create_local(0);
+    require(sched != nullptr, "local scheduler creation failed");
+    require(keel_sl_sched_spawn(sched, parked_coro_entry, task) == KEEL_SPAWN_OK,
+            "parked task spawn failed");
+    const std::int64_t arm_deadline =
+        static_cast<std::int64_t>(keel_monotonic_now_ns()) + INT64_C(5'000'000);
+    require(keel_sl_sched_wait_idle(sched, arm_deadline) == 0,
+            "five-second sleep must still be parked");
+    keel_sl_sched_destroy(sched);
+    require(destroyed.load() == 1, "scheduler destroy must destroy the parked coroutine");
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active,
+            "destroying a parked task must restore the global active counter");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "destroying a parked task must release its frame slab");
+}
+
+void test_negative_sleep_status() {
+    require(keel_sl_sleep_try(-1) == KEEL_IO_OTHER,
+            "negative sleep try must return KEEL_IO_OTHER");
+    require(keel_sl_sleep_arm(-1) == KEEL_IO_OTHER,
+            "negative sleep arm must return KEEL_IO_OTHER");
+}
+
+// ── 5. manager shutdown drains unmanaged native work ────────────────────────
+
+void native_manager_task(void* arg) {
+    static_cast<std::atomic<int>*>(arg)->fetch_add(1, std::memory_order_relaxed);
+}
+
+void test_manager_destroy_drains_native_tasks() {
+    std::atomic<int> completed{0};
+    const int64_t manager = keel_vthread_local_create(0);
+    require(manager != 0, "local vthread manager creation failed");
+    require(keel_vthread_spawn_native(manager, native_manager_task, &completed) == KEEL_SPAWN_OK,
+            "native manager task spawn failed");
+    keel_vthread_destroy(manager);
+    require(completed.load() == 1, "manager destroy must drain native tasks first");
+}
+
+// ── 6. 10,000 concurrent sleeping tasks + switched-resume ABI ───────────────
 
 struct SleepTask {
     // Must stay first: keel_sl_coro_step/destroy read these as the LLVM
@@ -257,13 +517,41 @@ ProcessResult run_process(const fs::path& executable, const std::vector<std::str
     return result;
 }
 
+fs::path write_temp_source(const std::string& stem, const std::string& source) {
+    static std::atomic<unsigned> sequence{0};
+    const fs::path path =
+        fs::temp_directory_path() /
+        ("keel-stackless-" + stem + "-" + std::to_string(static_cast<long long>(::getpid())) +
+         "-" + std::to_string(sequence.fetch_add(1)) + ".keel");
+    std::ofstream output(path, std::ios::binary);
+    output << source;
+    output.close();
+    require(output.good(), "failed to write temporary Keel source");
+    return path;
+}
+
+ProcessResult run_source(const fs::path& compiler, const std::string& stem,
+                         const std::string& source) {
+    const fs::path path = write_temp_source(stem, source);
+    ProcessResult result =
+        run_process(compiler, {"run", "-O3", "--coro-mode=auto", path.string()});
+    std::error_code error;
+    fs::remove(path, error);
+    return result;
+}
+
 void require_stackless_stats(const ProcessResult& result) {
     require(result.err.find("stackless spawned=") != std::string::npos,
             "stackless run must report statistics");
     require(result.err.find("spawned=1 ") != std::string::npos,
             "exactly one root must be lowered; the CoMutex root stays stackful");
-    require(result.err.find("suspends=0") == std::string::npos,
-            "stackless run must record real suspension points");
+    require(result.err.find("suspends=4 ") != std::string::npos,
+            "spilled child and nested awaits must record four suspensions");
+    const std::size_t peak_pos = result.err.find("peak=");
+    require(peak_pos != std::string::npos, "stackless run must report frame peak bytes");
+    const std::int64_t peak = std::stoll(result.err.substr(peak_pos + 5));
+    require(peak > static_cast<std::int64_t>(KEEL_ASYNC_FRAME_INITIAL),
+            "the regression fixture must spill past the 512 B base slab chunk");
 }
 
 void test_end_to_end_parity(const fs::path& compiler, const fs::path& fixture) {
@@ -287,7 +575,7 @@ void test_end_to_end_parity(const fs::path& compiler, const fs::path& fixture) {
         const ProcessResult result = run_process(
             compiler, {"run", mode.opt, std::string("--coro-mode=") + mode.coro, fixture.string()});
         require(result.status == 0, label + " failed:\n" + result.err);
-        require(result.out.find("result=1927") != std::string::npos,
+        require(result.out.find("result=99655") != std::string::npos,
                 label + " produced the wrong logical result:\n" + result.out);
         if (expected_stdout.empty()) {
             expected_stdout = result.out;
@@ -298,6 +586,176 @@ void test_end_to_end_parity(const fs::path& compiler, const fs::path& fixture) {
         if (mode.stackless) require_stackless_stats(result);
     }
 }
+
+void test_conservative_fallback(const fs::path& compiler) {
+    struct FallbackCase {
+        const char* stem;
+        const char* marker;
+        const char* source;
+    };
+    const FallbackCase cases[] = {
+        {
+            "fallback-indirect",
+            "fallback indirect ok",
+            R"KEEL(package fallback_indirect
+import std.task.{TaskMgr, SpawnErr}
+extern "c" fn keel_sl_stats_spawned() -> i64
+fn plus_one(value: i64) -> i64 { return value + 1 }
+fn main() -> i64 {
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+    let callback: fn(i64) -> i64 = plus_one
+    let bias = 40
+    let closure = move || { return bias + 1 }
+    mgr.spawn(move || {
+        assert_eq(callback(0) + closure(), 42)
+    }) catch |_| { assert_eq(0, 1) }
+    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
+    assert_eq(unsafe { keel_sl_stats_spawned() }, 0)
+    eprintln("fallback indirect ok")
+    return 0
+}
+)KEEL",
+        },
+        {
+            "fallback-scopes",
+            "fallback scopes ok",
+            R"KEEL(package fallback_scopes
+import std.mem.{ArenaMgr}
+import std.task.{TaskMgr, SpawnErr}
+extern "c" fn keel_sl_stats_spawned() -> i64
+const REQUEST: Key[i64] = Key[i64] {}
+struct Box { value: i64 }
+fn scoped(arena: ArenaMgr) -> i64 {
+    let value = with (mem: arena) {
+        let item = new Box { value: 7 }
+        item.value
+    }
+    return value
+}
+fn main() -> i64 {
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+    mgr.spawn(move || {
+        let arena = ArenaMgr.create(4096)
+        defer arena.destroy()
+        let mem_value = scoped(arena)
+        let ctx_value = with (REQUEST: 5) {
+            context.get(REQUEST) orelse 0
+        }
+        assert_eq(mem_value + ctx_value, 12)
+    }) catch |_| { assert_eq(0, 1) }
+    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
+    assert_eq(unsafe { keel_sl_stats_spawned() }, 0)
+    eprintln("fallback scopes ok")
+    return 0
+}
+)KEEL",
+        },
+        {
+            "fallback-err",
+            "fallback err ok",
+            R"KEEL(package fallback_err
+import std.task.{TaskMgr, SpawnErr}
+import std.err.{ServiceErrMgr}
+extern "c" fn keel_sl_stats_spawned() -> i64
+fn main() -> i64 {
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+    mgr.spawn(move || {
+        let err_mgr = ServiceErrMgr.create()
+        defer err_mgr.destroy()
+        with (err: err_mgr) {
+            assert_msg(false, "handled")
+        }
+        assert_eq(err_mgr.trap_count(), 1)
+    }) catch |_| { assert_eq(0, 1) }
+    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
+    assert_eq(unsafe { keel_sl_stats_spawned() }, 0)
+    eprintln("fallback err ok")
+    return 0
+}
+)KEEL",
+        },
+        {
+            "fallback-blocking",
+            "fallback blocking ok",
+            R"KEEL(package fallback_blocking
+import std.task.{TaskMgr, SpawnErr}
+import std.sync.{CoMutex}
+extern "c" fn keel_sl_stats_spawned() -> i64
+fn main() -> i64 {
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+    let mutex = CoMutex.create()
+    defer mutex.destroy()
+    mgr.spawn(move || {
+        mutex.lock()
+        mutex.unlock()
+    }) catch |_| { assert_eq(0, 1) }
+    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
+    assert_eq(unsafe { keel_sl_stats_spawned() }, 0)
+    eprintln("fallback blocking ok")
+    return 0
+}
+)KEEL",
+        },
+    };
+
+    for (const FallbackCase& test : cases) {
+        const ProcessResult result = run_source(compiler, test.stem, test.source);
+        require(result.status == 0,
+                std::string(test.stem) + " must stay on the stackful fallback cleanly:\n" +
+                    result.err);
+        require(result.err.find(test.marker) != std::string::npos,
+                std::string(test.stem) + " did not run to completion");
+    }
+}
+
+void test_nested_child_cleanup_ir(const fs::path& compiler) {
+    const std::string source = R"KEEL(package nested_cleanup
+import std.io.{Reactor, IoErr}
+import std.task.{TaskMgr, SpawnErr}
+fn child(reactor: Reactor, value: i64) -> i64 {
+    match reactor.sleep_ns(5000000000) {
+        Ok(_) => {},
+        Err(_) => {},
+    }
+    return value + 1
+}
+fn parent(reactor: Reactor) -> i64 {
+    return child(reactor, 41)
+}
+fn main() -> i64 {
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    mgr.spawn(move || {
+        assert_eq(parent(reactor), 42)
+    }) catch |_| { assert_eq(0, 1) }
+    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)
+    return 0
+}
+)KEEL";
+    const fs::path path = write_temp_source("nested-cleanup", source);
+    const ProcessResult result =
+        run_process(compiler, {"check", path.string(), "--emit-llvm", "-O3",
+                               "--coro-mode=stackless"});
+    std::error_code error;
+    fs::remove(path, error);
+    require(result.status == 0, "nested cleanup IR emission failed:\n" + result.err);
+
+    const std::string label = "sl.await.keel_fn_child.cleanup:";
+    const std::size_t child_pos = result.out.find(label);
+    require(child_pos != std::string::npos, "nested child cleanup block is missing");
+    const std::size_t function_end = result.out.find("\n}", child_pos);
+    require(function_end != std::string::npos, "nested child cleanup function is truncated");
+    const std::string cleanup = result.out.substr(child_pos, function_end - child_pos);
+    require(cleanup.find("sl.child.abort") != std::string::npos &&
+                cleanup.find("keel_sl_coro_destroy") != std::string::npos,
+            "destroying a suspended parent must destroy its nested child first");
+}
 #endif
 
 }  // namespace
@@ -306,10 +764,17 @@ int main(int argc, char** argv) {
     test_slab_bump_growth_and_free();
     test_slab_budget_overflow_is_fatal();
     test_async_backtrace_chain();
+    test_unbuffered_channel_ping_pong();
+    test_buffered_close_drains_and_wakes();
+    test_scheduler_destroy_releases_parked_task();
+    test_negative_sleep_status();
+    test_manager_destroy_drains_native_tasks();
     test_ten_thousand_sleeping_tasks();
 #if !defined(_WIN32)
     if (argc >= 3) {
         test_end_to_end_parity(fs::path(argv[1]), fs::path(argv[2]));
+        test_conservative_fallback(fs::path(argv[1]));
+        test_nested_child_cleanup_ir(fs::path(argv[1]));
     } else {
         std::fprintf(stderr, "stackless e2e parity skipped: expected <keelc> <fixture>\n");
     }
