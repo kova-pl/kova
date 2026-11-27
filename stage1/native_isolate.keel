@@ -9,16 +9,35 @@ import kinds
 import runtime_abi
 import state
 
-fn isolate_call_prefix(st: CompilerState, pos: i64) -> i64 {
-    if str_eq(token_text(st, pos), "isolate") && ivec_get(st.tok_kinds, pos + 1) == TOK_LPAREN {
-        return 1
-    }
-    if str_eq(token_text(st, pos), "std") && ivec_get(st.tok_kinds, pos + 1) == TOK_DOT &&
+fn isolate_symbol_length(st: CompilerState, pos: i64) -> i64 {
+    let name = token_text(st, pos)
+    if str_eq(name, "std") && ivec_get(st.tok_kinds, pos + 1) == TOK_DOT &&
         str_eq(token_text(st, pos + 2), "err") && ivec_get(st.tok_kinds, pos + 3) == TOK_DOT &&
-        str_eq(token_text(st, pos + 4), "isolate") && ivec_get(st.tok_kinds, pos + 5) == TOK_LPAREN {
-        return 5
+        str_eq(token_text(st, pos + 4), "isolate") { return 5 }
+    if str_eq(name, "isolate") { return 1 }
+    let mut i = 0
+    while i < svec_len(st.isolate_alias_names) {
+        if str_eq(name, svec_get(st.isolate_alias_names, i)) &&
+            token_package(st, pos) == ivec_get(st.isolate_alias_modules, i) { return 1 }
+        i += 1
     }
     return 0
+}
+
+fn isolate_call_prefix(st: CompilerState, pos: i64) -> i64 {
+    let length = isolate_symbol_length(st, pos)
+    let suffix = ivec_get(st.tok_kinds, pos + length)
+    if suffix == TOK_LPAREN || suffix == TOK_LBRACKET { return length }
+    return 0
+}
+
+fn resolve_isolate_symbol(st: CompilerState, pos: i64, name: String) -> i64 {
+    let length = isolate_symbol_length(st, pos)
+    if length != 1 { return length }
+    if lookup_var(st, name) >= 0 || lookup_fn(st, name) >= 0 { return 0 }
+    let template = lookup_function_template(st, name)
+    if template != 0 && !str_eq(package_name(st, ivec_get(template, 0)), "std.err") { return 0 }
+    return length
 }
 
 fn install_trap_types(st: CompilerState, starts: i64) {
@@ -127,9 +146,26 @@ fn emit_isolate_entry(st: CompilerState, entry: String, env_type: String, body_t
 
 fn parse_isolate(st: CompilerState, pos: i64) -> String {
     let errors = error_count(st)
+    let mut explicit = -1
+    if peek_kind(st) == TOK_LBRACKET {
+        let arguments = parse_type_arguments(st)
+        if ivec_len(arguments) != 1 {
+            report_error_at(st, pos, "E0202", "isolate requires one result type argument")
+        } else {
+            explicit = ivec_get(arguments, 0)
+        }
+    }
+    if peek_kind(st) != TOK_LPAREN {
+        report_error_at(st, pos, "E0911", "isolate must be called directly")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
     let _open = expect_kind(st, TOK_LPAREN, "`(` before the isolated callback")
-    if peek_kind(st) != TOK_OROR && peek_kind(st) != TOK_PIPE {
-        report_error_at(st, pos, "E0911", "isolate requires a lexical zero-argument callback")
+    let closure = peek_kind(st) == TOK_OROR || peek_kind(st) == TOK_PIPE
+    let named = peek_kind(st) == TOK_IDENT && lookup_var(st, peek_text(st)) < 0 &&
+        lookup_fn(st, peek_text(st)) >= 0 && (peek_kind_at(st, 1) == TOK_RPAREN || peek_kind_at(st, 1) == TOK_COMMA)
+    if !closure && !named {
+        report_error_at(st, pos, "E0911", "isolate requires an inline closure or a named function")
         let _args = collect_arguments(st, "isolate", 0, 0, operand_list(), false)
         set_last_ty(st, -1)
         return "(void)"
@@ -137,21 +173,27 @@ fn parse_isolate(st: CompilerState, pos: i64) -> String {
     check_no_alloc(st, pos, "retain the message from a recovered trap")
     let expected = read_state_cell(st.expected_expr_ty)
     let trap_ty = lookup_aggregate(st, "TrapInfo")
-    let signature = if aggregate_kind(st, expected) == AGG_RESULT && type_component(st, expected, 1) == trap_ty {
+    let signature = if explicit >= 0 {
+        function_type(st, pos, ivec_new(), explicit, 0)
+    } else if aggregate_kind(st, expected) == AGG_RESULT && type_component(st, expected, 1) == trap_ty {
         function_type(st, pos, ivec_new(), type_component(st, expected, 0), 0)
     } else {
         -1
     }
     write_state_cell(st.expected_expr_ty, signature)
-    let body = parse_closure_with_policy(st, false, true)
+    let body = if closure { parse_closure_with_policy(st, false, true) } else { parse_expected(st, signature) }
     let body_ty = get_last_ty(st)
     write_state_cell(st.expected_expr_ty, expected)
     let _comma = consume_kind(st, TOK_COMMA)
     let _close = expect_kind(st, TOK_RPAREN, "`)` after the isolated callback")
     let body_signature = if aggregate_kind(st, body_ty) == AGG_CLOSURE { type_component(st, body_ty, 0) } else { body_ty }
     let output_ty = type_component(st, body_signature, 0)
-    if aggregate_kind(st, body_signature) == AGG_FN && ivec_len(member_types(st, body_signature)) != 2 {
+    if aggregate_kind(st, body_signature) != AGG_FN || ivec_len(member_types(st, body_signature)) != 2 ||
+        c_function_pointer(st, body_signature) {
         report_error_at(st, pos, "E0911", "isolate requires a zero-argument callback")
+    }
+    if explicit >= 0 && output_ty >= 0 {
+        let _matches = require_type(st, pos, explicit, output_ty, "isolate result")
     }
     if output_ty >= 0 && !hir_modal_type_can_cross(frontend_hir_type_facts(st, output_ty)) {
         report_error_at(st, pos, "E0911", "isolate result must satisfy ModeCrossing")
