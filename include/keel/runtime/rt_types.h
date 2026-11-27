@@ -59,6 +59,24 @@ keel_german_bytes_t keel_gbytes_evacuate(keel_german_bytes_t b, keel_chunk_mgr_t
 size_t keel_gbytes_len(keel_german_bytes_t b);
 const uint8_t* keel_gbytes_data(const keel_german_bytes_t* b);
 
+/* A cold error owns a packet independent of all memory scopes. Context and
+ * fields return immutable views of the same packet. Free the packet exactly
+ * once through any view after the last use of every view and borrowed string.
+ * Access and edits to a packet must be serialized by its owner. */
+typedef int64_t keel_cold_err_t;
+keel_cold_err_t keel_cold_err_new(const char* code, const char* msg);
+keel_cold_err_t keel_cold_err_context(keel_cold_err_t h, const char* code, const char* msg);
+keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const char* key, const char* val, bool opaque);
+const char* keel_cold_err_code(keel_cold_err_t h);
+const char* keel_cold_err_message(keel_cold_err_t h);
+const char* keel_cold_err_root_code(keel_cold_err_t h);
+const char* keel_cold_err_root_message(keel_cold_err_t h);
+int64_t keel_cold_err_depth(keel_cold_err_t h);
+bool keel_cold_err_has_code(keel_cold_err_t h, const char* code);
+const char* keel_cold_err_format_chain(keel_cold_err_t h);
+void keel_cold_err_free(keel_cold_err_t h);
+int64_t keel_cold_err_live_count(void);
+
 /* A scoped buffer and its string storage belong to the arena active at
  * creation. Outside a scope, release the buffer with keel_buf_free.
  * The string view is NUL-terminated and may change when the buffer is edited. */

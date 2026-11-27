@@ -170,6 +170,48 @@ void test_german_text_and_vec() {
 
 }
 
+void test_cold_error_packet() {
+    auto scratch = keel_chunk_mgr_create(65536);
+    keel_mem_push(scratch);
+    const char* message = "message materialized inside scratch";
+    char* temporary = keel_rt_alloc_cstr(std::strlen(message));
+    std::strcpy(temporary, message);
+    auto root = keel_cold_err_new("ROOT", temporary);
+    auto field = keel_cold_err_with_field(root, "phase", temporary, false);
+    auto error = keel_cold_err_context(field, "OUTER", "failed");
+    auto branch = keel_cold_err_with_field(root, "", "x=a, b", true);
+    const char* formatted = keel_cold_err_format_chain(error);
+    keel_mem_pop();
+    keel_chunk_mgr_dispose(scratch);
+
+    check(keel_cold_err_live_count() == 1, "error views share one cold packet");
+    check(std::strcmp(keel_cold_err_code(error), "OUTER") == 0 &&
+              std::strcmp(keel_cold_err_message(error), "failed") == 0 &&
+              std::strcmp(keel_cold_err_root_code(error), "ROOT") == 0 &&
+              std::strcmp(keel_cold_err_root_message(error), message) == 0,
+          "cold accessors survive scratch destruction");
+    check(keel_cold_err_depth(error) == 2 && keel_cold_err_has_code(error, "ROOT") &&
+              !keel_cold_err_has_code(error, "MISSING"), "cold chain preserves depth and codes");
+    check(std::strcmp(formatted, "failed: [ROOT] message materialized inside scratch "
+                                 "(phase=message materialized inside scratch)") == 0 &&
+              formatted == keel_cold_err_format_chain(error),
+          "a formatted cold string survives scratch and is reused");
+    check(std::strcmp(keel_cold_err_format_chain(branch),
+                      "[ROOT] message materialized inside scratch (x=a, b)") == 0 &&
+              keel_cold_err_depth(root) == 1, "cold views preserve independent branches");
+    keel_cold_err_free(error);
+    check(keel_cold_err_live_count() == 0, "free releases the whole cold packet");
+
+    std::vector<keel_cold_err_t> packets;
+    for (int i = 0; i < 150; ++i) packets.push_back(keel_cold_err_new("E", "short"));
+    const std::string long_field(2048, 'x');
+    auto large = keel_cold_err_with_field(packets.back(), "long", long_field.c_str(), false);
+    check(std::strlen(keel_cold_err_format_chain(large)) == long_field.size() + 20,
+          "cold packets support fields larger than a slab cell");
+    for (auto packet : packets) keel_cold_err_free(packet);
+    check(keel_cold_err_live_count() == 0, "slab rollover leaves no live packets");
+}
+
 void test_issue13_chunk_abi_and_borrow_guard() {
     keel_chunk_mgr_t* mgr = keel_chunk_mgr_create(65536);
     check(mgr != nullptr, "chunk mgr create should succeed");
@@ -757,6 +799,7 @@ int main() {
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();
     test_german_text_and_vec();
+    test_cold_error_packet();
     test_issue15_stackful_coro_and_task_mgr();
 
     test_rt_map_set_fixed_vec();

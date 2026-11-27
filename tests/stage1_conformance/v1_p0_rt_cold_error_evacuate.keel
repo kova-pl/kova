@@ -1,0 +1,62 @@
+import std.bytes.{ByteBuffer, Bytes}
+import std.err.{AnyError}
+import std.mem.{ArenaMgr}
+
+fn produce(destination: ArenaMgr, fail: bool) -> Result[String, AnyError] {
+    let scratch = ArenaMgr.create(65536)
+    defer scratch.destroy()
+    with (mem: scratch) {
+        let text = "scratch-allocated " ++ "text longer than 23 bytes"
+        if fail {
+            let err = AnyError.coded("SCRATCH", text).with_field("phase", "decode")
+            return Err(err.context_coded("OUTER", "operation failed"))
+        }
+        let bytes: ByteBuffer = match Bytes.from_str(text) {
+            Ok(value) => value,
+            Err(_) => { return Err(AnyError.msg("source bytes")) },
+        }
+        with (mem: destination) {
+            let copied: ByteBuffer = match bytes.evacuate() {
+                Ok(value) => value,
+                Err(_) => { return Err(AnyError.msg("evacuate bytes")) },
+            }
+            let output = match copied.to_str() {
+                Ok(value) => value,
+                Err(_) => { return Err(AnyError.msg("decode bytes")) },
+            }
+            return Ok(output)
+        }
+    }
+    return Err(AnyError.msg("unreachable"))
+}
+
+fn main() -> i64 {
+    let destination = ArenaMgr.create(65536)
+    defer destination.destroy()
+    assert_eq(AnyError.live_count(), 0)
+    match produce(destination, false) {
+        Ok(text) => {
+            assert_eq(text == "scratch-allocated text longer than 23 bytes", true)
+            println(text)
+        },
+        Err(error) => {
+            println(error.format_chain())
+            error.destroy()
+            return 1
+        },
+    }
+    match produce(destination, true) {
+        Ok(_) => { return 1 },
+        Err(error) => {
+            assert_eq(AnyError.live_count(), 1)
+            assert_eq(error.code() == "OUTER", true)
+            assert_eq(error.root_code() == "SCRATCH", true)
+            assert_eq(error.root_message() == "scratch-allocated text longer than 23 bytes", true)
+            assert_eq(error.depth(), 2)
+            println(error.format_chain())
+            error.destroy()
+        },
+    }
+    assert_eq(AnyError.live_count(), 0)
+    return 0
+}

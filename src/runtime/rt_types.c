@@ -172,6 +172,303 @@ keel_german_bytes_t keel_gbytes_evacuate(keel_german_bytes_t b, keel_chunk_mgr_t
 size_t keel_gbytes_len(keel_german_bytes_t b) { return keel_str_len(b); }
 const uint8_t* keel_gbytes_data(const keel_german_bytes_t* b) { return keel_str_data(b); }
 
+/* Short error packets and their small extensions share a process-wide slab.
+ * Larger records use dedicated blocks. The packet alone owns the block list. */
+enum { COLD_CELL_SIZE = 256, COLD_SLAB_CELLS = 64 };
+
+typedef struct cold_err_slab cold_err_slab_t;
+typedef struct cold_err_block {
+    struct cold_err_block* next;
+    cold_err_slab_t* slab;
+    _Alignas(max_align_t) unsigned char data[];
+} cold_err_block_t;
+
+struct cold_err_slab {
+    cold_err_slab_t* next;
+    cold_err_slab_t** link;
+    cold_err_block_t* available;
+    size_t used;
+    _Alignas(max_align_t) unsigned char cells[COLD_SLAB_CELLS][COLD_CELL_SIZE];
+};
+
+_Static_assert(COLD_CELL_SIZE % _Alignof(max_align_t) == 0, "cold slabs must align every cell");
+
+static keel_wait_gate_t cold_err_gate;
+static cold_err_slab_t* cold_err_available;
+static _Atomic int64_t cold_err_live;
+
+static void cold_err_link_slab(cold_err_slab_t* slab) {
+    slab->next = cold_err_available;
+    slab->link = &cold_err_available;
+    if (slab->next) slab->next->link = &slab->next;
+    cold_err_available = slab;
+}
+
+static void cold_err_unlink_slab(cold_err_slab_t* slab) {
+    *slab->link = slab->next;
+    if (slab->next) slab->next->link = slab->link;
+}
+
+static cold_err_block_t* cold_err_alloc_block(size_t size) {
+    if (size > COLD_CELL_SIZE - sizeof(cold_err_block_t)) {
+        if (size > SIZE_MAX - sizeof(cold_err_block_t)) return NULL;
+        cold_err_block_t* block = malloc(sizeof(*block) + size);
+        if (block) block->slab = NULL;
+        return block;
+    }
+
+    keel_wait_gate_lock(&cold_err_gate);
+    cold_err_slab_t* slab = cold_err_available;
+    if (!slab) {
+        slab = malloc(sizeof(*slab));
+        if (!slab) {
+            keel_wait_gate_unlock(&cold_err_gate);
+            return NULL;
+        }
+        slab->used = 0;
+        slab->available = NULL;
+        for (size_t i = 0; i < COLD_SLAB_CELLS; ++i) {
+            cold_err_block_t* block = (void*)slab->cells[i];
+            block->slab = slab;
+            block->next = slab->available;
+            slab->available = block;
+        }
+        cold_err_link_slab(slab);
+    }
+    cold_err_block_t* block = slab->available;
+    slab->available = block->next;
+    if (++slab->used == COLD_SLAB_CELLS) cold_err_unlink_slab(slab);
+    keel_wait_gate_unlock(&cold_err_gate);
+    return block;
+}
+
+static void cold_err_free_block(cold_err_block_t* block) {
+    cold_err_slab_t* slab = block->slab;
+    if (!slab) {
+        free(block);
+        return;
+    }
+
+    keel_wait_gate_lock(&cold_err_gate);
+    if (slab->used-- == COLD_SLAB_CELLS) cold_err_link_slab(slab);
+    block->next = slab->available;
+    slab->available = block;
+    if (!slab->used && (cold_err_available != slab || slab->next)) {
+        cold_err_unlink_slab(slab);
+        free(slab);
+    }
+    keel_wait_gate_unlock(&cold_err_gate);
+}
+
+typedef struct cold_err_field {
+    const struct cold_err_field* next;
+    const char* key;
+    const char* value;
+    bool opaque;
+} cold_err_field_t;
+
+typedef struct cold_err_frame {
+    const struct cold_err_frame* next;
+    const cold_err_field_t* fields;
+    const char* code;
+    const char* message;
+} cold_err_frame_t;
+
+typedef struct cold_err_packet cold_err_packet_t;
+typedef struct {
+    cold_err_packet_t* packet;
+    int64_t depth;
+    cold_err_frame_t frame;
+    const char* formatted;
+} cold_err_view_t;
+
+struct cold_err_packet {
+    cold_err_view_t root;
+    cold_err_block_t* blocks;
+};
+
+static cold_err_view_t* cold_err_view(keel_cold_err_t h) {
+    return (cold_err_view_t*)(intptr_t)h;
+}
+
+static void* cold_err_alloc(cold_err_packet_t* packet, size_t size) {
+    cold_err_block_t* block = cold_err_alloc_block(size);
+    if (!block) {
+        keel_trap("cold error allocation failed");
+        return NULL;
+    }
+    cold_err_block_t* next = packet ? packet->blocks : NULL;
+    if (!packet) packet = (void*)block->data;
+    block->next = next;
+    packet->blocks = block;
+    return block->data;
+}
+
+/* Include the two terminators in the same allocation as the owning record. */
+static size_t cold_err_record_size(size_t prefix, const char* first, const char* second) {
+    size_t first_size = strlen(first) + 1;
+    size_t second_size = strlen(second) + 1;
+    if (first_size > SIZE_MAX - prefix || second_size > SIZE_MAX - prefix - first_size) {
+        keel_trap("cold error size overflow");
+        return 0;
+    }
+    return prefix + first_size + second_size;
+}
+
+static void cold_err_copy_pair(char* dst, const char* first, const char* second,
+                               const char** out_first, const char** out_second) {
+    size_t count = strlen(first) + 1;
+    *out_first = memcpy(dst, first, count);
+    *out_second = memcpy(dst + count, second, strlen(second) + 1);
+}
+
+keel_cold_err_t keel_cold_err_new(const char* code, const char* msg) {
+    if (!code) code = "";
+    if (!msg) msg = "";
+    size_t size = cold_err_record_size(sizeof(cold_err_packet_t), code, msg);
+    if (!size) return 0;
+    cold_err_packet_t* packet = cold_err_alloc(NULL, size);
+    if (!packet) return 0;
+    packet->root = (cold_err_view_t){.packet = packet, .depth = 1};
+    cold_err_copy_pair((char*)(packet + 1), code, msg,
+                       &packet->root.frame.code, &packet->root.frame.message);
+    atomic_fetch_add_explicit(&cold_err_live, 1, memory_order_relaxed);
+    return (keel_cold_err_t)(intptr_t)&packet->root;
+}
+
+keel_cold_err_t keel_cold_err_context(keel_cold_err_t h, const char* code, const char* msg) {
+    if (!h) return keel_cold_err_new(code, msg);
+    if (!code) code = "";
+    if (!msg) msg = "";
+    cold_err_view_t* prior = cold_err_view(h);
+    size_t size = cold_err_record_size(sizeof(cold_err_view_t), code, msg);
+    if (!size) return 0;
+    if (prior->depth == INT64_MAX) {
+        keel_trap("cold error depth overflow");
+        return 0;
+    }
+    cold_err_view_t* view = cold_err_alloc(prior->packet, size);
+    if (!view) return 0;
+    *view = (cold_err_view_t){.packet = prior->packet, .depth = prior->depth + 1};
+    view->frame.next = &prior->frame;
+    cold_err_copy_pair((char*)(view + 1), code, msg, &view->frame.code, &view->frame.message);
+    return (keel_cold_err_t)(intptr_t)view;
+}
+
+keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const char* key, const char* val, bool opaque) {
+    if (!h) return h;
+    if (!key) key = "";
+    if (!val) val = "";
+    struct field_record {
+        cold_err_view_t view;
+        cold_err_field_t field;
+    };
+    size_t size = cold_err_record_size(sizeof(struct field_record), key, val);
+    if (!size) return 0;
+    cold_err_view_t* prior = cold_err_view(h);
+    struct field_record* record = cold_err_alloc(prior->packet, size);
+    if (!record) return 0;
+    record->view = *prior;
+    record->view.formatted = NULL;
+    record->field = (cold_err_field_t){.next = prior->frame.fields, .opaque = opaque};
+    cold_err_copy_pair((char*)(record + 1), key, val, &record->field.key, &record->field.value);
+    record->view.frame.fields = &record->field;
+    return (keel_cold_err_t)(intptr_t)&record->view;
+}
+
+const char* keel_cold_err_code(keel_cold_err_t h) {
+    return h ? cold_err_view(h)->frame.code : "";
+}
+
+const char* keel_cold_err_message(keel_cold_err_t h) {
+    return h ? cold_err_view(h)->frame.message : "";
+}
+
+const char* keel_cold_err_root_code(keel_cold_err_t h) {
+    return h ? cold_err_view(h)->packet->root.frame.code : "";
+}
+
+const char* keel_cold_err_root_message(keel_cold_err_t h) {
+    return h ? cold_err_view(h)->packet->root.frame.message : "";
+}
+
+int64_t keel_cold_err_depth(keel_cold_err_t h) { return h ? cold_err_view(h)->depth : 0; }
+
+bool keel_cold_err_has_code(keel_cold_err_t h, const char* code) {
+    if (!h || !code) return false;
+    for (const cold_err_frame_t* frame = &cold_err_view(h)->frame; frame; frame = frame->next) {
+        if (strcmp(frame->code, code) == 0) return true;
+    }
+    return false;
+}
+
+typedef struct {
+    char* data;
+    size_t len;
+    bool overflow;
+} cold_err_render_t;
+
+static void cold_err_append(cold_err_render_t* out, const char* text) {
+    size_t len = strlen(text);
+    if (len >= SIZE_MAX - out->len) {
+        out->overflow = true;
+        return;
+    }
+    if (out->data) memcpy(out->data + out->len, text, len);
+    out->len += len;
+}
+
+static void cold_err_render(const cold_err_frame_t* first, cold_err_render_t* out) {
+    for (const cold_err_frame_t* frame = first; frame; frame = frame->next) {
+        if (frame != first) cold_err_append(out, ": ");
+        if (!frame->next) cold_err_append(out, "[ROOT] ");
+        cold_err_append(out, frame->message);
+        for (const cold_err_field_t* field = frame->fields; field; field = field->next) {
+            cold_err_append(out, field == frame->fields ? " (" : ", ");
+            if (!field->opaque) {
+                cold_err_append(out, field->key);
+                cold_err_append(out, "=");
+            }
+            cold_err_append(out, field->value);
+        }
+        if (frame->fields) cold_err_append(out, ")");
+    }
+}
+
+const char* keel_cold_err_format_chain(keel_cold_err_t h) {
+    if (!h) return "";
+    cold_err_view_t* view = cold_err_view(h);
+    if (view->formatted) return view->formatted;
+    cold_err_render_t out = {0};
+    cold_err_render(&view->frame, &out);
+    if (out.overflow) {
+        keel_trap("cold error format overflow");
+        return "";
+    }
+    out.data = cold_err_alloc(view->packet, out.len + 1);
+    if (!out.data) return "";
+    out.len = 0;
+    cold_err_render(&view->frame, &out);
+    out.data[out.len] = '\0';
+    view->formatted = out.data;
+    return view->formatted;
+}
+
+void keel_cold_err_free(keel_cold_err_t h) {
+    if (!h) return;
+    cold_err_block_t* block = cold_err_view(h)->packet->blocks;
+    while (block) {
+        cold_err_block_t* next = block->next;
+        cold_err_free_block(block);
+        block = next;
+    }
+    atomic_fetch_sub_explicit(&cold_err_live, 1, memory_order_relaxed);
+}
+
+int64_t keel_cold_err_live_count(void) {
+    return atomic_load_explicit(&cold_err_live, memory_order_relaxed);
+}
+
 void keel_vec_i64_init(keel_vec_i64_t* v) { memset(v, 0, sizeof(*v)); }
 void keel_vec_i64_free(keel_vec_i64_t* v) { free(v->data); memset(v, 0, sizeof(*v)); }
 

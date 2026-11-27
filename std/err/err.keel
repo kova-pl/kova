@@ -61,45 +61,23 @@ impl ErrorDisplay for ErrReport {
     }
 }
 
-struct ErrorFieldNode {
-    key: String,
-    value: String,
-    opaque: bool,
-    next: Option[ref ErrorFieldNode],
-}
+extern "c" fn keel_cold_err_new(code: String, message: String) -> i64
+extern "c" fn keel_cold_err_context(handle: i64, code: String, message: String) -> i64
+extern "c" fn keel_cold_err_with_field(handle: i64, key: String, value: String, opaque: bool) -> i64
+extern "c" fn keel_cold_err_code(handle: i64) -> String
+extern "c" fn keel_cold_err_message(handle: i64) -> String
+extern "c" fn keel_cold_err_root_code(handle: i64) -> String
+extern "c" fn keel_cold_err_root_message(handle: i64) -> String
+extern "c" fn keel_cold_err_depth(handle: i64) -> i64
+extern "c" fn keel_cold_err_has_code(handle: i64, code: String) -> bool
+extern "c" fn keel_cold_err_format_chain(handle: i64) -> String
+extern "c" fn keel_cold_err_free(handle: i64) -> void
+extern "c" fn keel_cold_err_live_count() -> i64
 
-struct AnyErrorFrame {
-    code: String,
-    message: String,
-    fields: Option[ref ErrorFieldNode],
-    next: Option[ref AnyErrorFrame],
-}
-
-// A durable error has a linked outer-to-root cause chain. Each context()
-// prepends one frame, so walking next always moves toward the root cause.
+// Context and field views share one cold packet, including across memory scopes.
+// Destroy the packet once after all views and their strings have been used.
 pub struct AnyError {
-    head: Option[ref AnyErrorFrame],
-    depth: i64,
-}
-
-fn error_byte_len(text: String) -> i64 {
-    return unsafe { keel_str_byte_len(text) }
-}
-
-// ErrReport stores context as flattened "key=value, key=value" text. Values
-// may themselves contain ", ", so keep the whole legacy text as one opaque
-// field instead of guessing where fields begin and end.
-fn error_context_fields(text: String) -> Option[ref ErrorFieldNode] {
-    let size = error_byte_len(text)
-    if size == 0 {
-        return None
-    }
-    return Some(new ErrorFieldNode { key: "", value: text, opaque: true, next: None })
-}
-
-fn error_frame(code: String, message: String, fields: Option[ref ErrorFieldNode],
-    next: Option[ref AnyErrorFrame]) -> AnyErrorFrame {
-    return AnyErrorFrame { code: code, message: message, fields: fields, next: next }
+    handle: i64,
 }
 
 impl AnyError {
@@ -108,17 +86,18 @@ impl AnyError {
     }
 
     pub fn coded(code: String, message: String) -> AnyError {
-        let frame = error_frame(code, message, None, None)
-        return AnyError { head: Some(new AnyErrorFrame {
-            code: frame.code, message: frame.message, fields: frame.fields, next: frame.next,
-        }), depth: 1 }
+        return AnyError { handle: unsafe { keel_cold_err_new(code, message) } }
     }
 
     pub fn from_report(report: ErrReport) -> AnyError {
-        let frame = error_frame(report.code, report.message, error_context_fields(report.context_text), None)
-        return AnyError { head: Some(new AnyErrorFrame {
-            code: frame.code, message: frame.message, fields: frame.fields, next: frame.next,
-        }), depth: 1 }
+        let handle = unsafe { keel_cold_err_new(report.code, report.message) }
+        if report.context_text == "" {
+            return AnyError { handle: handle }
+        }
+        // Preserve flattened legacy fields verbatim, including embedded commas.
+        return AnyError {
+            handle: unsafe { keel_cold_err_with_field(handle, "", report.context_text, true) },
+        }
     }
 
     pub fn context(self, message: String) -> AnyError {
@@ -126,103 +105,26 @@ impl AnyError {
     }
 
     pub fn context_coded(self, code: String, message: String) -> AnyError {
-        let frame = error_frame(code, message, None, self.head)
-        return AnyError { head: Some(new AnyErrorFrame {
-            code: frame.code, message: frame.message, fields: frame.fields, next: frame.next,
-        }), depth: self.depth + 1 }
+        return AnyError { handle: unsafe { keel_cold_err_context(self.handle, code, message) } }
     }
 
     pub fn with_field(self, key: String, val: String) -> AnyError {
-        let top = self.head orelse { return self }
-        let field = new ErrorFieldNode { key: key, value: val, opaque: false, next: top.fields }
-        let frame = error_frame(top.code, top.message, Some(field), top.next)
-        return AnyError { head: Some(new AnyErrorFrame {
-            code: frame.code, message: frame.message, fields: frame.fields, next: frame.next,
-        }), depth: self.depth }
+        return AnyError { handle: unsafe { keel_cold_err_with_field(self.handle, key, val, false) } }
     }
 
-    pub fn code(self) -> String {
-        let frame = self.head orelse { return "" }
-        return frame.code
-    }
-
-    pub fn message(self) -> String {
-        let frame = self.head orelse { return "" }
-        return frame.message
-    }
-
-    pub fn root_message(self) -> String {
-        let mut cursor = self.head
-        let mut message = ""
-        while true {
-            let frame = cursor orelse { return message }
-            message = frame.message
-            cursor = frame.next
-        }
-        return message
-    }
-
-    pub fn root_code(self) -> String {
-        let mut cursor = self.head
-        let mut code = ""
-        while true {
-            let frame = cursor orelse { return code }
-            code = frame.code
-            cursor = frame.next
-        }
-        return code
-    }
-
-    pub fn depth(self) -> i64 {
-        return self.depth
-    }
-
+    pub fn code(self) -> String { return unsafe { keel_cold_err_code(self.handle) } }
+    pub fn message(self) -> String { return unsafe { keel_cold_err_message(self.handle) } }
+    pub fn root_message(self) -> String { return unsafe { keel_cold_err_root_message(self.handle) } }
+    pub fn root_code(self) -> String { return unsafe { keel_cold_err_root_code(self.handle) } }
+    pub fn depth(self) -> i64 { return unsafe { keel_cold_err_depth(self.handle) } }
     pub fn has_code(self, code: String) -> bool {
-        let mut cursor = self.head
-        while true {
-            let frame = cursor orelse { return false }
-            if frame.code == code {
-                return true
-            }
-            cursor = frame.next
-        }
-        return false
+        return unsafe { keel_cold_err_has_code(self.handle, code) }
     }
-
     pub fn format_chain(self) -> String {
-        let mut rendered = ""
-        let mut cursor = self.head
-        let mut first = true
-        while true {
-            let frame = cursor orelse { return rendered }
-            if !first {
-                rendered = rendered ++ ": "
-            }
-            first = false
-            if frame.next == None {
-                rendered = rendered ++ "[ROOT] "
-            }
-            rendered = rendered ++ frame.message
-            let mut field = frame.fields
-            let mut field_first = true
-            while true {
-                let node = field orelse { break }
-                rendered = rendered ++ (if field_first { " (" } else { ", " })
-                if node.opaque {
-                    rendered = rendered ++ node.value
-                } else {
-                    rendered = rendered ++ node.key ++ "=" ++ node.value
-                }
-                field_first = false
-                field = node.next
-            }
-            if !field_first {
-                rendered = rendered ++ ")"
-            }
-            cursor = frame.next
-        }
-        return rendered
+        return unsafe { keel_cold_err_format_chain(self.handle) }
     }
+    pub fn destroy(move self) -> void { unsafe { keel_cold_err_free(self.handle) } }
+    pub fn live_count() -> i64 { return unsafe { keel_cold_err_live_count() } }
 }
 
 impl ErrorDisplay for AnyError {
