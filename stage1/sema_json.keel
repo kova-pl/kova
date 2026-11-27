@@ -10,6 +10,7 @@ import annotation_effects
 import evacuation
 import kinds
 import hir_modal
+import ui_view
 
 import snapshot_body
 
@@ -1336,6 +1337,55 @@ fn hir_modal_check_trap_decisions(st: CompilerState) {
     }
 }
 
+fn snapshot_ui_view(st: CompilerState, pos: i64, params: i64) -> String {
+    let ty = ui_props_type(st, params)
+    let fields = svec_new()
+    let mut props = "null"
+    if ty >= 0 {
+        props = bmeta_quote(bmeta_type(st, ty))
+        let names = member_names(st, ty)
+        let types = member_types(st, ty)
+        let infos = ivec_get(aggregate_entry(st, ty), 12)
+        let mut i = 0
+        while i < svec_len(names) {
+            let name = svec_get(names, i)
+            let field_ty = ivec_get(types, i)
+            let _field = svec_push(fields, "{\"name\":" ++ bmeta_quote(name) ++
+                ",\"type\":" ++ bmeta_quote(bmeta_type(st, field_ty)) ++
+                ",\"has_default\":" ++ bmeta_bool(ivec_get(ivec_get(infos, i), 1) >= 0) ++
+                ",\"is_rx\":" ++ bmeta_bool(ui_is_rx(st, field_ty)) ++
+                ",\"dirty_tier\":" ++ i64_text(ui_field_tier(name)) ++ "}")
+            i += 1
+        }
+    }
+    return "{\"name\":" ++ bmeta_quote(token_text(st, pos)) ++
+        ",\"module\":" ++ bmeta_quote(package_name(st, pos)) ++
+        ",\"props_struct\":" ++ props ++ ",\"fields\":[" ++ bmeta_join(fields, ",") ++ "]}"
+}
+
+fn snapshot_ui_views(st: CompilerState) -> String {
+    if read_state_cell(st.has_ui_views) == 0 { return "" }
+    let views = svec_new()
+    let mut i = 0
+    while i < ivec_len(st.declarations) {
+        let decl = ivec_get(st.declarations, i)
+        let id = ivec_get(decl, 0)
+        if fn_is_view(st, id) && ivec_get(decl, 3) == 0 {
+            let _view = svec_push(views, snapshot_ui_view(st, ivec_get(st.fn_positions, id), fn_param_types(st, id)))
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.fn_templates) {
+        let template = ivec_get(st.fn_templates, i)
+        if has_decl_flag(ivec_get(template, 6), 8) {
+            let _view = svec_push(views, snapshot_ui_view(st, ivec_get(template, 0), ivec_get(ivec_get(template, 3), 0)))
+        }
+        i += 1
+    }
+    return ",\"ui_views\":[" ++ bmeta_join(views, ",") ++ "]"
+}
+
 fn semantic_snapshot(st: CompilerState, syntax_only: bool) -> String {
     hir_modal_check_trap_decisions(st)
     let anchors = SnapshotObsAnchors { records: svec_new(), seen: pair_index_new() }
@@ -1350,7 +1400,7 @@ fn semantic_snapshot(st: CompilerState, syntax_only: bool) -> String {
         ",\"evacuate_sites\":" ++ snapshot_evacuate_sites(st) ++
         ",\"references\":" ++ snapshot_references_json(st) ++
         ",\"diagnostics\":" ++ snapshot_diagnostics(st, false) ++
-        ",\"lints\":" ++ snapshot_lints(st) ++ body_facts ++ "}"
+        ",\"lints\":" ++ snapshot_lints(st) ++ body_facts ++ snapshot_ui_views(st) ++ "}"
 }
 
 fn diagnostic_json(st: CompilerState, path: String) -> String {

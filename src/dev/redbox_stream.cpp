@@ -8,6 +8,8 @@
 #if defined(_WIN32)
 #include <io.h>
 #else
+#include <pthread.h>
+#include <signal.h>
 #include <unistd.h>
 #endif
 
@@ -84,6 +86,30 @@ void append_escaped_utf8(std::string& out, std::string_view text) {
 }
 
 bool write_all(int fd, std::string_view bytes) noexcept {
+#if !defined(_WIN32)
+    sigset_t sigpipe;
+    sigemptyset(&sigpipe);
+    sigaddset(&sigpipe, SIGPIPE);
+    struct RestoreSignalMask {
+        sigset_t previous;
+
+        ~RestoreSignalMask() {
+            const int saved_errno = errno;
+            pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+            errno = saved_errno;
+        }
+    };
+    sigset_t previous;
+    if (const int error = pthread_sigmask(SIG_BLOCK, &sigpipe, &previous)) {
+        errno = error;
+        return false;
+    }
+    const RestoreSignalMask restore{previous};
+    sigset_t pending;
+    if (sigpending(&pending) != 0) return false;
+    const bool sigpipe_was_pending = sigismember(&pending, SIGPIPE) == 1;
+#endif
+
     size_t offset = 0;
     while (offset < bytes.size()) {
 #if defined(_WIN32)
@@ -94,6 +120,19 @@ bool write_all(int fd, std::string_view bytes) noexcept {
         do {
             written = ::write(fd, bytes.data() + offset, bytes.size() - offset);
         } while (written < 0 && errno == EINTR);
+        if (written < 0 && errno == EPIPE && !sigpipe_was_pending) {
+#if defined(__APPLE__)
+            // Darwin only provides sigwait. Check first in case SIGPIPE is ignored.
+            if (sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1) {
+                int signal = 0;
+                (void)sigwait(&sigpipe, &signal);
+            }
+#else
+            const timespec timeout{};
+            while (sigtimedwait(&sigpipe, nullptr, &timeout) < 0 && errno == EINTR) {}
+#endif
+            errno = EPIPE;
+        }
 #endif
         if (written <= 0) return false;
         offset += static_cast<size_t>(written);
@@ -372,7 +411,7 @@ std::string redbox_title(TrapKind kind) {
     return "Keel Redbox: " + std::string(to_string(kind));
 }
 
-JsonValue trap_event_json(const RedboxDiagnostic& diagnostic, uint64_t generation,
+JsonValue trap_event_json(const RedboxDiagnostic& diagnostic, uint64_t failing_generation,
                           uint64_t last_good_generation) {
     return JsonValue::object({
         {"title", JsonValue::string(diagnostic.title)},
@@ -386,7 +425,7 @@ JsonValue trap_event_json(const RedboxDiagnostic& diagnostic, uint64_t generatio
         {"kview_pc", diagnostic.kview_pc
              ? JsonValue::integer(*diagnostic.kview_pc)
              : JsonValue::null()},
-        {"generation", JsonValue::integer(generation)},
+        {"generation", JsonValue::integer(failing_generation)},
         {"last_good_generation", JsonValue::integer(last_good_generation)},
         {"rollback_generation", JsonValue::integer(diagnostic.rollback_generation)},
         {"component_stack", component_stack_json(diagnostic.component_stack)},
@@ -417,11 +456,21 @@ DevIsolationController::DevIsolationController(uint64_t active_generation,
 
 void DevIsolationController::on_isolated_trap(const TrapRecord& trap,
                                               const KviewSourceMap* source_map) {
-    const auto resolved = resolve_view_trap(trap, source_map);
+    const auto failing_generation = active_generation_;
+    on_isolated_trap(failing_generation, last_good_generation_, trap, source_map);
+}
 
-    active_generation_ = last_good_generation_;
+void DevIsolationController::on_isolated_trap(uint64_t failing_generation,
+                                              uint64_t rollback_generation,
+                                              const TrapRecord& trap,
+                                              const KviewSourceMap* source_map) {
+    active_generation_ = rollback_generation;
+    last_good_generation_ = rollback_generation;
     state_ = DevHostState::RedboxIsolated;
     redbox_warning_.reset();
+    active_redbox_.reset();
+
+    const auto resolved = resolve_view_trap(trap, source_map);
     active_redbox_ = RedboxDiagnostic{
         .title = redbox_title(trap.trap_kind),
         .trap_kind = trap.trap_kind,
@@ -432,11 +481,11 @@ void DevIsolationController::on_isolated_trap(const TrapRecord& trap,
         .kview_pc = resolved.kview_pc,
         .component_stack = trap.component_stack,
         .trigger_events = trap.trigger_events,
-        .rollback_generation = last_good_generation_,
+        .rollback_generation = rollback_generation,
     };
     if (sink_)
-        (void)sink_->emit("trap", trap_event_json(*active_redbox_, active_generation_,
-                                                  last_good_generation_));
+        (void)sink_->emit("trap", trap_event_json(*active_redbox_, failing_generation,
+                                                  rollback_generation));
 }
 
 void DevIsolationController::on_generation_published(uint64_t generation,
@@ -471,23 +520,36 @@ void DevIsolationController::on_generation_published(uint64_t generation,
     }
 }
 
-void DevIsolationController::on_migration_failed(uint64_t attempted_generation,
-                                                 std::string_view reason) {
+void DevIsolationController::on_refresh_rejected(uint64_t attempted_generation,
+                                                  FastRefreshPath path, std::string_view reason) {
     active_generation_ = last_good_generation_;
-    redbox_warning_ = "Path B migration failed for generation " +
+    std::string_view warning = "Path 0 refresh rejected";
+    switch (path) {
+        case FastRefreshPath::Path0: break;
+        case FastRefreshPath::PathA: warning = "Path A refresh rejected"; break;
+        case FastRefreshPath::PathB: warning = "Path B migration failed"; break;
+    }
+    redbox_warning_ = std::string(warning) + " for generation " +
                       std::to_string(attempted_generation) + ": " + std::string(reason);
 
     if (sink_) {
+        const auto path_name = path == FastRefreshPath::Path0 ? "path_0" : to_string(path);
         (void)sink_->emit("rollback", JsonValue::object({
             {"attempted_generation", JsonValue::integer(attempted_generation)},
             {"generation", JsonValue::integer(active_generation_)},
             {"last_good_generation", JsonValue::integer(last_good_generation_)},
             {"rollback_generation", JsonValue::integer(last_good_generation_)},
+            {"path", JsonValue::string(std::string(path_name))},
             {"reason", JsonValue::string(std::string(reason))},
             {"warning", JsonValue::string(*redbox_warning_)},
             {"severity", JsonValue::string("warning")},
         }));
     }
+}
+
+void DevIsolationController::on_migration_failed(uint64_t attempted_generation,
+                                                 std::string_view reason) {
+    on_refresh_rejected(attempted_generation, FastRefreshPath::PathB, reason);
 }
 
 } // namespace keel::dev
