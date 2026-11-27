@@ -1,0 +1,429 @@
+package keelc_stage1
+
+import runtime_abi
+import kinds
+import fmt_rules
+
+struct FmtPieces {
+    kinds: i64,
+    texts: i64,
+    offsets: i64,
+    comments: i64,
+}
+
+struct FmtScan {
+    ok: bool,
+    reason: String,
+    pieces: FmtPieces,
+}
+
+fn fmt_new_pieces() -> FmtPieces {
+    return FmtPieces {
+        kinds: ivec_new(), texts: svec_new(), offsets: ivec_new(), comments: ivec_new(),
+    }
+}
+
+fn fmt_add_piece(pieces: FmtPieces, kind: i64, text: String, offset: i64, comment: bool) {
+    let _kind: i64 = ivec_push(pieces.kinds, kind)
+    let _text: i64 = svec_push(pieces.texts, text)
+    let _offset: i64 = ivec_push(pieces.offsets, offset)
+    let _comment: i64 = ivec_push(pieces.comments, fmt_flag(comment))
+}
+
+fn fmt_zeros(count: i64) -> i64 {
+    let values: i64 = ivec_new()
+    let mut i: i64 = 0
+    while i < count {
+        let _value: i64 = ivec_push(values, 0)
+        i += 1
+    }
+    return values
+}
+
+fn fmt_previous_kind(pieces: FmtPieces, at: i64) -> i64 {
+    let mut i: i64 = at
+    while i > 0 {
+        if ivec_get(pieces.comments, i - 1) == 0 {
+            return ivec_get(pieces.kinds, i - 1)
+        }
+        i -= 1
+    }
+    return TOK_EOF
+}
+
+fn fmt_has_newline(text: String) -> bool {
+    let mut i: i64 = 0
+    while i < str_len(text) {
+        if str_at(text, i) == BYTE_LF { return true }
+        i += 1
+    }
+    return false
+}
+
+fn fmt_last_newline(text: String) -> i64 {
+    let mut at: i64 = -1
+    let mut i: i64 = 0
+    while i < str_len(text) {
+        if str_at(text, i) == BYTE_LF { at = i }
+        i += 1
+    }
+    return at
+}
+
+fn fmt_utf8_width(byte: i64) -> i64 {
+    if byte >= 0 && byte < UTF8_ASCII_LIMIT { return 1 }
+    if byte >= UTF8_2BYTE_MIN && byte <= UTF8_2BYTE_MAX { return 2 }
+    if byte >= UTF8_3BYTE_MIN && byte <= UTF8_3BYTE_MAX { return 3 }
+    if byte >= UTF8_4BYTE_MIN && byte <= UTF8_4BYTE_MAX { return 4 }
+    return 0
+}
+
+fn fmt_char_end(src: String, start: i64) -> i64 {
+    let len: i64 = str_len(src)
+    let mut i: i64 = start + 1
+    if i >= len || str_at(src, i) == BYTE_QUOTE || fmt_is_newline(str_at(src, i)) {
+        return -1
+    }
+    if str_at(src, i) == BYTE_BACKSLASH {
+        let escaped: i64 = str_at(src, i + 1)
+        if escaped != BYTE_LOWER_N && escaped != BYTE_LOWER_R && escaped != BYTE_LOWER_T &&
+            escaped != BYTE_0 && escaped != BYTE_QUOTE && escaped != BYTE_DQUOTE &&
+            escaped != BYTE_BACKSLASH {
+            return -1
+        }
+        if str_at(src, i + 2) != BYTE_QUOTE { return -1 }
+        return i + 3
+    }
+    let width: i64 = fmt_utf8_width(str_at(src, i))
+    if width <= 0 { return -1 }
+    i += width
+    if str_at(src, i) != BYTE_QUOTE { return -1 }
+    return i + 1
+}
+
+fn fmt_string_end(src: String, start: i64) -> i64 {
+    let len: i64 = str_len(src)
+    let mut i: i64 = start + 1
+    while i < len {
+        let c: i64 = str_at(src, i)
+        if c == BYTE_DQUOTE { return i + 1 }
+        if c == BYTE_BACKSLASH {
+            if i + 1 >= len || fmt_is_newline(str_at(src, i + 1)) { return -1 }
+            i += 2
+        } else if fmt_is_newline(c) {
+            return -1
+        } else {
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn fmt_block_comment_end(src: String, start: i64) -> i64 {
+    let len: i64 = str_len(src)
+    let mut depth: i64 = 1
+    let mut i: i64 = start + 2
+    while i < len {
+        if str_at(src, i) == BYTE_SLASH && str_at(src, i + 1) == TOK_STAR {
+            depth += 1
+            i += 2
+        } else if str_at(src, i) == TOK_STAR && str_at(src, i + 1) == BYTE_SLASH {
+            depth -= 1
+            i += 2
+            if depth == 0 { return i }
+        } else {
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn fmt_line_comment_end(src: String, start: i64) -> i64 {
+    let mut i: i64 = start + 2
+    while i < str_len(src) && !fmt_is_newline(str_at(src, i)) { i += 1 }
+    return i
+}
+
+fn fmt_valid_format_spec(spec: String) -> bool {
+    if str_eq(spec, "?") || str_eq(spec, "x") || str_eq(spec, "X") { return true }
+    let size: i64 = str_len(spec)
+    if size < 3 || str_at(spec, 0) != BYTE_DOT || str_at(spec, size - 1) != BYTE_LOWER_F {
+        return false
+    }
+    let mut precision: i64 = 0
+    let mut i: i64 = 1
+    while i < size - 1 {
+        if !fmt_is_digit(str_at(spec, i)) { return false }
+        precision = precision * 10 + str_at(spec, i) - BYTE_0
+        if precision > 18 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn fmt_template_end(src: String, quote: i64) -> i64 {
+    let len: i64 = str_len(src)
+    let mut i: i64 = quote + 1
+    while i < len {
+        let c: i64 = str_at(src, i)
+        let next: i64 = str_at(src, i + 1)
+        if c == BYTE_DQUOTE { return i + 1 }
+        if c == BYTE_BACKSLASH && next != BYTE_LBRACE && next != BYTE_RBRACE &&
+            i + 1 < len {
+            i += 2
+        } else if (c == BYTE_LBRACE || c == BYTE_RBRACE) && c == next {
+            i += 2
+        } else if c == BYTE_LBRACE {
+            i = fmt_template_hole_end(src, i + 1)
+            if i < 0 { return -1 }
+        } else if c == BYTE_RBRACE || fmt_is_newline(c) {
+            return -1
+        } else {
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn fmt_template_hole_end(src: String, start: i64) -> i64 {
+    let len: i64 = str_len(src)
+    let closes: i64 = ivec_new()
+    let mut depth: i64 = 0
+    let mut seen: bool = false
+    let mut i: i64 = start
+    while i < len {
+        let c: i64 = str_at(src, i)
+        if depth == 0 && c == BYTE_RBRACE {
+            if !seen { return -1 }
+            return i + 1
+        }
+        if depth == 0 && c == BYTE_COLON {
+            if !seen { return -1 }
+            let spec_start: i64 = i + 1
+            i = spec_start
+            while i < len && str_at(src, i) != BYTE_RBRACE &&
+                str_at(src, i) != BYTE_DQUOTE && !fmt_is_newline(str_at(src, i)) {
+                i += 1
+            }
+            if str_at(src, i) != BYTE_RBRACE ||
+                !fmt_valid_format_spec(str_slice(src, spec_start, i)) {
+                return -1
+            }
+            return i + 1
+        }
+        if c == TOK_LPAREN || c == TOK_LBRACKET || c == TOK_LBRACE {
+            let close: i64 = c + 2
+            if depth == ivec_len(closes) {
+                let _close: i64 = ivec_push(closes, close)
+            } else {
+                ivec_set(closes, depth, close)
+            }
+            depth += 1
+            seen = true
+            i += 1
+        } else if c == TOK_RPAREN || c == TOK_RBRACKET || c == TOK_RBRACE {
+            if depth == 0 || ivec_get(closes, depth - 1) != c { return -1 }
+            depth -= 1
+            seen = true
+            i += 1
+        } else if c == BYTE_DQUOTE {
+            i = fmt_string_end(src, i)
+            if i < 0 { return -1 }
+            seen = true
+        } else if c == BYTE_QUOTE {
+            i = fmt_char_end(src, i)
+            if i < 0 { return -1 }
+            seen = true
+        } else if fmt_is_alpha(c) {
+            let word_start: i64 = i
+            while fmt_is_alnum(str_at(src, i)) { i += 1 }
+            let word: String = str_slice(src, word_start, i)
+            if str_at(src, i) == BYTE_DQUOTE && fmt_template_tag(word) {
+                i = fmt_template_end(src, i)
+                if i < 0 { return -1 }
+            }
+            seen = true
+        } else if c == BYTE_SLASH && str_at(src, i + 1) == BYTE_SLASH {
+            i = fmt_line_comment_end(src, i)
+        } else if c == BYTE_SLASH && str_at(src, i + 1) == TOK_STAR {
+            i = fmt_block_comment_end(src, i)
+            if i < 0 { return -1 }
+        } else if !fmt_is_space(c) && !fmt_is_newline(c) {
+            seen = true
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn fmt_number_end(src: String, start: i64) -> i64 {
+    let mut i: i64 = start + 1
+    if str_at(src, start) == BYTE_0 {
+        let prefix: i64 = str_at(src, start + 1)
+        if prefix == BYTE_LOWER_X || prefix == BYTE_UPPER_X || prefix == BYTE_LOWER_B ||
+            prefix == BYTE_UPPER_B || prefix == BYTE_LOWER_O || prefix == BYTE_UPPER_O {
+            i = start + 2
+            while fmt_is_digit(str_at(src, i)) ||
+                (str_at(src, i) >= BYTE_LOWER_A && str_at(src, i) <= BYTE_LOWER_F) ||
+                (str_at(src, i) >= BYTE_UPPER_A && str_at(src, i) <= BYTE_UPPER_F) ||
+                str_at(src, i) == BYTE_UNDERSCORE {
+                i += 1
+            }
+            return i
+        }
+    }
+    while fmt_is_digit(str_at(src, i)) || str_at(src, i) == BYTE_UNDERSCORE { i += 1 }
+    if str_at(src, i) == BYTE_DOT && fmt_is_digit(str_at(src, i + 1)) {
+        i += 1
+        while fmt_is_digit(str_at(src, i)) || str_at(src, i) == BYTE_UNDERSCORE { i += 1 }
+    }
+    if str_at(src, i) == BYTE_LOWER_E || str_at(src, i) == BYTE_UPPER_E {
+        i += 1
+        if str_at(src, i) == BYTE_PLUS || str_at(src, i) == BYTE_MINUS { i += 1 }
+        while fmt_is_digit(str_at(src, i)) || str_at(src, i) == BYTE_UNDERSCORE { i += 1 }
+    }
+    return i
+}
+
+fn fmt_single_punct(c: i64) -> bool {
+    return c == TOK_LPAREN || c == TOK_RPAREN || c == TOK_LBRACKET ||
+        c == TOK_RBRACKET || c == TOK_LBRACE || c == TOK_RBRACE || c == TOK_COMMA ||
+        c == TOK_SEMI || c == TOK_AT || c == TOK_TILDE || c == TOK_DOT ||
+        c == TOK_PLUS || c == TOK_MINUS || c == TOK_STAR || c == BYTE_SLASH ||
+        c == BYTE_PERCENT || c == TOK_BANG || c == TOK_AMP || c == TOK_PIPE ||
+        c == BYTE_CARET || c == BYTE_LT || c == BYTE_GT || c == TOK_EQ || c == TOK_COLON
+}
+
+fn fmt_compound(src: String, at: i64) -> i64 {
+    let a: i64 = str_at(src, at)
+    let b: i64 = str_at(src, at + 1)
+    let c: i64 = str_at(src, at + 2)
+    if a == BYTE_LT && b == BYTE_LT {
+        if c == TOK_EQ { return TOK_SHL_EQ }
+        return TOK_SHL
+    }
+    if a == BYTE_GT && b == BYTE_GT {
+        if c == TOK_EQ { return TOK_SHR_EQ }
+        return TOK_SHR
+    }
+    if a == TOK_MINUS && b == BYTE_GT { return TOK_ARROW }
+    if a == TOK_EQ && b == TOK_EQ { return TOK_EQEQ }
+    if a == TOK_BANG && b == TOK_EQ { return TOK_NE }
+    if a == BYTE_LT && b == TOK_EQ { return TOK_LE }
+    if a == BYTE_GT && b == TOK_EQ { return TOK_GE }
+    if a == TOK_AMP && b == TOK_AMP { return TOK_ANDAND }
+    if a == TOK_PIPE && b == TOK_PIPE { return TOK_OROR }
+    if a == TOK_PLUS && b == TOK_PLUS { return TOK_INC }
+    if a == TOK_PLUS && b == TOK_EQ { return TOK_PLUS_EQ }
+    if a == TOK_MINUS && b == TOK_EQ { return TOK_MINUS_EQ }
+    if a == TOK_DOT && b == TOK_DOT {
+        if c == TOK_EQ { return TOK_DOTDOT_EQ }
+        return TOK_DOTDOT
+    }
+    if a == TOK_EQ && b == BYTE_GT { return TOK_FAT_ARROW }
+    if a == TOK_COLON && b == TOK_COLON { return TOK_COLON_COLON }
+    if b == TOK_EQ {
+        if a == TOK_STAR { return TOK_MUL_EQ }
+        if a == BYTE_SLASH { return TOK_DIV_EQ }
+        if a == BYTE_PERCENT { return TOK_MOD_EQ }
+        if a == TOK_AMP { return TOK_AND_EQ }
+        if a == TOK_PIPE { return TOK_OR_EQ }
+        if a == BYTE_CARET { return TOK_XOR_EQ }
+    }
+    return TOK_EOF
+}
+
+fn fmt_scan(content: String) -> FmtScan {
+    let pieces: FmtPieces = fmt_new_pieces()
+    let len: i64 = str_len(content)
+    let mut i: i64 = 0
+    while i < len {
+        let c: i64 = str_at(content, i)
+        if fmt_is_space(c) || fmt_is_newline(c) {
+            i += 1
+        } else if c == BYTE_SLASH && str_at(content, i + 1) == BYTE_SLASH {
+            let end: i64 = fmt_line_comment_end(content, i)
+            fmt_add_piece(pieces, TOK_COMMENT, str_slice(content, i, end), i, true)
+            i = end
+        } else if c == BYTE_SLASH && str_at(content, i + 1) == TOK_STAR {
+            let end: i64 = fmt_block_comment_end(content, i)
+            if end < 0 {
+                return FmtScan {
+                    ok: false, reason: "unterminated block comment", pieces: pieces,
+                }
+            }
+            fmt_add_piece(pieces, TOK_COMMENT, str_slice(content, i, end), i, true)
+            i = end
+        } else if fmt_is_alpha(c) {
+            let start: i64 = i
+            while fmt_is_alnum(str_at(content, i)) { i += 1 }
+            let word: String = str_slice(content, start, i)
+            if str_at(content, i) == BYTE_DQUOTE && fmt_template_tag(word) {
+                let end: i64 = fmt_template_end(content, i)
+                if end < 0 {
+                    return FmtScan {
+                        ok: false, reason: "invalid template string", pieces: pieces,
+                    }
+                }
+                fmt_add_piece(pieces, TOK_TEMPLATE_START,
+                    str_slice(content, start, end), start, false)
+                i = end
+            } else {
+                fmt_add_piece(pieces, fmt_keyword_kind(word), word, start, false)
+            }
+        } else if fmt_is_digit(c) {
+            let end: i64 = fmt_number_end(content, i)
+            let text: String = str_slice(content, i, end)
+            let mut kind: i64 = TOK_INT
+            let mut j: i64 = 0
+            while j < str_len(text) {
+                let byte: i64 = str_at(text, j)
+                if byte == BYTE_DOT || byte == BYTE_LOWER_E || byte == BYTE_UPPER_E {
+                    kind = TOK_FLOAT
+                }
+                j += 1
+            }
+            fmt_add_piece(pieces, kind, text, i, false)
+            i = end
+        } else if c == BYTE_DQUOTE {
+            let end: i64 = fmt_string_end(content, i)
+            if end < 0 {
+                return FmtScan {
+                    ok: false, reason: "unterminated string literal", pieces: pieces,
+                }
+            }
+            fmt_add_piece(pieces, TOK_STR, str_slice(content, i, end), i, false)
+            i = end
+        } else if c == BYTE_QUOTE {
+            let end: i64 = fmt_char_end(content, i)
+            if end < 0 {
+                return FmtScan {
+                    ok: false, reason: "invalid character literal", pieces: pieces,
+                }
+            }
+            fmt_add_piece(pieces, TOK_CHAR, str_slice(content, i, end), i, false)
+            i = end
+        } else {
+            let compound: i64 = fmt_compound(content, i)
+            if compound != TOK_EOF {
+                let mut width: i64 = 2
+                if compound == TOK_SHL_EQ || compound == TOK_SHR_EQ ||
+                    compound == TOK_DOTDOT_EQ {
+                    width = 3
+                }
+                fmt_add_piece(pieces, compound, str_slice(content, i, i + width), i, false)
+                i += width
+            } else if fmt_single_punct(c) {
+                fmt_add_piece(pieces, c, str_slice(content, i, i + 1), i, false)
+                i += 1
+            } else {
+                return FmtScan {
+                    ok: false, reason: "unexpected source character", pieces: pieces,
+                }
+            }
+        }
+    }
+    return FmtScan { ok: true, reason: "", pieces: pieces }
+}

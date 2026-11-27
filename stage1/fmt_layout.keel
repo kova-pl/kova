@@ -1,0 +1,494 @@
+package keelc_stage1
+
+import runtime_abi
+import kinds
+import fmt_rules
+import fmt
+
+const FMT_COLUMN_LIMIT: i64 = 100
+const FMT_INDENT_WIDTH: i64 = 4
+const FMT_PIPE_SCAN_LIMIT: i64 = 64
+const FMT_OK_PREFIX: String = "KEELFMT1\n"
+const FMT_ERR_PREFIX: String = "KEELFMTE1\n"
+
+struct FmtHints {
+    tight_after_rbracket: i64,
+    compact_brace: i64,
+    gap_no_space: i64,
+}
+
+struct FmtLayout {
+    breaks: i64,
+    trailing_comma: i64,
+}
+
+struct FmtRendered {
+    text: String,
+    begins: i64,
+    ends: i64,
+    indents: i64,
+    widths: i64,
+    complex: i64,
+}
+
+fn fmt_validate(pieces: FmtPieces, matches: i64) -> bool {
+    let stack: i64 = ivec_new()
+    let mut depth: i64 = 0
+    let mut i: i64 = 0
+    while i < ivec_len(pieces.kinds) {
+        if ivec_get(pieces.comments, i) != 0 {
+            i += 1
+            continue
+        }
+        let kind: i64 = ivec_get(pieces.kinds, i)
+        if fmt_is_open(kind) {
+            if depth == ivec_len(stack) {
+                let _open: i64 = ivec_push(stack, i)
+            } else {
+                ivec_set(stack, depth, i)
+            }
+            depth += 1
+        } else if fmt_is_close(kind) {
+            if depth == 0 { return false }
+            depth -= 1
+            let open: i64 = ivec_get(stack, depth)
+            if !fmt_closes(ivec_get(pieces.kinds, open), kind) { return false }
+            ivec_set(matches, open, i)
+            ivec_set(matches, i, open)
+        }
+        i += 1
+    }
+    return depth == 0
+}
+
+fn fmt_compute_hints(pieces: FmtPieces, matches: i64) -> FmtHints {
+    let count: i64 = ivec_len(pieces.kinds)
+    let tight: i64 = fmt_zeros(count)
+    let compact: i64 = fmt_zeros(count)
+    let mut open: i64 = 0
+    while open < count {
+        if ivec_get(pieces.comments, open) != 0 {
+            open += 1
+            continue
+        }
+        let kind: i64 = ivec_get(pieces.kinds, open)
+        let close: i64 = ivec_get(matches, open)
+        if (kind == TOK_LBRACKET || kind == TOK_LBRACE) && close >= 0 {
+            let before: i64 = fmt_previous_kind(pieces, open)
+            if kind == TOK_LBRACKET {
+                let generic: bool = before == TOK_IDENT || before == TOK_RBRACKET ||
+                    before == TOK_RPAREN || before == TOK_KW_IMPL
+                ivec_set(tight, close, fmt_flag(!generic))
+            } else if before == TOK_DOT {
+                ivec_set(compact, open, 1)
+                ivec_set(compact, close, 1)
+            }
+        }
+        open += 1
+    }
+    return FmtHints {
+        tight_after_rbracket: tight, compact_brace: compact, gap_no_space: fmt_zeros(count),
+    }
+}
+
+fn fmt_scan_pipe_binders(pieces: FmtPieces, hints: FmtHints) {
+    let count: i64 = ivec_len(pieces.kinds)
+    let mut i: i64 = 0
+    while i < count {
+        if ivec_get(pieces.comments, i) == 0 && ivec_get(pieces.kinds, i) == TOK_PIPE {
+            let mut binder: bool = i == 0
+            if !binder { binder = fmt_pipe_binder_previous(fmt_previous_kind(pieces, i)) }
+            if binder {
+                let mut depth: i64 = 0
+                let mut close: i64 = i + 1
+                while close < count && close <= i + FMT_PIPE_SCAN_LIMIT {
+                    if ivec_get(pieces.comments, close) == 0 {
+                        let kind: i64 = ivec_get(pieces.kinds, close)
+                        if fmt_is_open(kind) {
+                            depth += 1
+                        } else if fmt_is_close(kind) {
+                            if depth == 0 { break }
+                            depth -= 1
+                        } else if kind == TOK_SEMI {
+                            break
+                        } else if depth == 0 && kind == TOK_PIPE {
+                            if close > i + 1 {
+                                ivec_set(hints.gap_no_space, i + 1, 1)
+                            }
+                            ivec_set(hints.gap_no_space, close, 1)
+                            break
+                        }
+                    }
+                    close += 1
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+fn fmt_finish_line(rendered: FmtRendered, begin: i64, end: i64, indent: i64,
+                   width: i64, complex: bool) {
+    let _begin: i64 = ivec_push(rendered.begins, begin)
+    let _end: i64 = ivec_push(rendered.ends, end)
+    let _indent: i64 = ivec_push(rendered.indents, indent)
+    let _width: i64 = ivec_push(rendered.widths, width)
+    let _complex: i64 = ivec_push(rendered.complex, fmt_flag(complex))
+}
+
+fn fmt_render(pieces: FmtPieces, hints: FmtHints, layout: FmtLayout) -> FmtRendered {
+    let out: i64 = buf_new()
+    let mut rendered: FmtRendered = FmtRendered {
+        text: "", begins: ivec_new(), ends: ivec_new(), indents: ivec_new(),
+        widths: ivec_new(), complex: ivec_new(),
+    }
+    let delimiter_indent: i64 = ivec_new()
+    let mut delimiter_depth: i64 = 0
+    let count: i64 = ivec_len(pieces.kinds)
+    let mut current_indent: i64 = 0
+    let mut previous: i64 = TOK_EOF
+    let mut before_previous: i64 = TOK_EOF
+    let mut previous_index: i64 = -1
+    let mut have_previous: bool = false
+    let mut previous_comment: bool = false
+    let mut line_begin: i64 = 0
+    let mut line_indent: i64 = 0
+    let mut line_complex: bool = false
+    let mut have_text: bool = false
+    let mut column: i64 = 0
+    let mut i: i64 = 0
+    while i < count {
+        let kind: i64 = ivec_get(pieces.kinds, i)
+        let text: String = svec_get(pieces.texts, i)
+        let comment: bool = ivec_get(pieces.comments, i) != 0
+        let requested: i64 = ivec_get(layout.breaks, i)
+        let new_line: bool = i == 0 || requested > 0
+        if new_line {
+            if have_text {
+                buf_push_byte(out, BYTE_LF)
+                if requested > 1 { buf_push_byte(out, BYTE_LF) }
+                fmt_finish_line(rendered, line_begin, i, line_indent, column, line_complex)
+            }
+            let mut indent: i64 = 0
+            if delimiter_depth > 0 {
+                indent = ivec_get(delimiter_indent, delimiter_depth - 1)
+                if !fmt_is_close(kind) { indent += FMT_INDENT_WIDTH }
+            }
+            line_begin = i
+            line_indent = indent
+            line_complex = false
+            have_text = true
+            let mut spaces: i64 = 0
+            while spaces < indent {
+                buf_push_byte(out, BYTE_SPACE)
+                spaces += 1
+            }
+            column = indent
+            current_indent = indent
+        } else if have_text {
+            let mut space: bool = false
+            if comment || previous_comment {
+                space = true
+            } else if ivec_get(hints.gap_no_space, i) == 0 {
+                let prefix: bool = have_previous &&
+                    fmt_is_prefix(previous, before_previous)
+                space = fmt_wants_space(previous, kind, prefix)
+                if kind == TOK_IDENT && previous_index >= 0 &&
+                    ivec_get(pieces.kinds, previous_index) == TOK_RBRACKET {
+                    space = ivec_get(hints.tight_after_rbracket, previous_index) == 0
+                } else if have_previous && previous == TOK_RBRACKET &&
+                    fmt_is_prefix(kind, previous) {
+                    space = false
+                } else if kind == TOK_IDENT && previous_index >= 0 &&
+                    ivec_get(hints.compact_brace, previous_index) == 1 {
+                    space = false
+                } else if kind == TOK_RBRACE &&
+                    ivec_get(hints.compact_brace, i) == 1 {
+                    space = false
+                }
+            }
+            if space {
+                buf_push_byte(out, BYTE_SPACE)
+                column += 1
+            }
+        }
+        buf_push_str(out, text)
+        if fmt_has_newline(text) {
+            line_complex = true
+            column = str_len(text) - fmt_last_newline(text) - 1
+        } else {
+            column += str_len(text)
+        }
+        if ivec_get(layout.trailing_comma, i) != 0 {
+            buf_push_byte(out, TOK_COMMA)
+            column += 1
+        }
+        if fmt_is_open(kind) {
+            if delimiter_depth == ivec_len(delimiter_indent) {
+                let _indent: i64 = ivec_push(delimiter_indent, current_indent)
+            } else {
+                ivec_set(delimiter_indent, delimiter_depth, current_indent)
+            }
+            delimiter_depth += 1
+        } else if fmt_is_close(kind) && delimiter_depth > 0 {
+            delimiter_depth -= 1
+        }
+        before_previous = previous
+        previous = kind
+        if !comment { previous_index = i }
+        have_previous = true
+        previous_comment = comment
+        i += 1
+    }
+    if have_text {
+        fmt_finish_line(rendered, line_begin, count, line_indent, column, line_complex)
+        buf_push_byte(out, BYTE_LF)
+    }
+    rendered.text = buf_as_str(out)
+    return rendered
+}
+
+fn fmt_top_level_commas(pieces: FmtPieces, open: i64, close: i64, commas: i64) -> i64 {
+    let mut depth: i64 = 0
+    let mut count: i64 = 0
+    let mut i: i64 = open + 1
+    while i < close {
+        if ivec_get(pieces.comments, i) == 0 {
+            let kind: i64 = ivec_get(pieces.kinds, i)
+            if fmt_is_open(kind) {
+                depth += 1
+            } else if fmt_is_close(kind) {
+                if depth > 0 { depth -= 1 }
+            } else if depth == 0 && kind == TOK_COMMA {
+                count += 1
+                if commas >= 0 { let _comma: i64 = ivec_push(commas, i) }
+            }
+        }
+        i += 1
+    }
+    return count
+}
+
+fn fmt_mark_continuation(pieces: FmtPieces, matches: i64, begin: i64, end: i64,
+                         layout: FmtLayout) -> bool {
+    let count: i64 = ivec_len(pieces.kinds)
+    let mut enclosing: i64 = -1
+    let mut open: i64 = 0
+    while open < count {
+        if ivec_get(pieces.comments, open) == 0 && fmt_is_open(ivec_get(pieces.kinds, open)) {
+            let close: i64 = ivec_get(matches, open)
+            if close >= 0 && open < end && close >= end &&
+                (enclosing < 0 || open > enclosing) {
+                enclosing = open
+            }
+        }
+        open += 1
+    }
+    if enclosing < 0 { return false }
+    let close: i64 = ivec_get(matches, enclosing)
+    let commas: i64 = ivec_new()
+    let mut depth: i64 = 0
+    let mut i: i64 = enclosing + 1
+    while i < close {
+        if ivec_get(pieces.comments, i) == 0 {
+            let kind: i64 = ivec_get(pieces.kinds, i)
+            if fmt_is_open(kind) {
+                depth += 1
+            } else if fmt_is_close(kind) {
+                if depth > 0 { depth -= 1 }
+            } else if depth == 0 && kind == TOK_COMMA && i >= begin && i < end {
+                let _comma: i64 = ivec_push(commas, i)
+            }
+        }
+        i += 1
+    }
+    let mut changed: bool = false
+    let mut c: i64 = 0
+    while c < ivec_len(commas) {
+        let mut next: i64 = ivec_get(commas, c) + 1
+        while next < end && ivec_get(pieces.comments, next) != 0 { next += 1 }
+        if next < end && ivec_get(layout.breaks, next) == 0 {
+            ivec_set(layout.breaks, next, 1)
+            changed = true
+        }
+        c += 1
+    }
+    return changed
+}
+
+fn fmt_mark_split(pieces: FmtPieces, open: i64, close: i64, layout: FmtLayout) {
+    if open + 1 < close { ivec_set(layout.breaks, open + 1, 1) }
+    let commas: i64 = ivec_new()
+    let _count: i64 = fmt_top_level_commas(pieces, open, close, commas)
+    let mut c: i64 = 0
+    while c < ivec_len(commas) {
+        let mut next: i64 = ivec_get(commas, c) + 1
+        while next < close && ivec_get(pieces.comments, next) != 0 { next += 1 }
+        if next < close { ivec_set(layout.breaks, next, 1) }
+        c += 1
+    }
+    ivec_set(layout.breaks, close, 1)
+    let mut last: i64 = close
+    while last > open + 1 {
+        last -= 1
+        if ivec_get(pieces.comments, last) == 0 { break }
+    }
+    if last > open && ivec_get(pieces.comments, last) == 0 &&
+        ivec_get(pieces.kinds, last) != TOK_COMMA {
+        ivec_set(layout.trailing_comma, last, 1)
+    }
+}
+
+fn fmt_find_split(pieces: FmtPieces, matches: i64, depth_at: i64, begin: i64, end: i64) -> i64 {
+    let mut best_open: i64 = -1
+    let mut best_depth: i64 = 0
+    let mut open: i64 = begin
+    while open < end {
+        if ivec_get(pieces.comments, open) == 0 &&
+            fmt_is_open(ivec_get(pieces.kinds, open)) {
+            let close: i64 = ivec_get(matches, open)
+            if close >= 0 && close < end && close > open + 1 &&
+                fmt_top_level_commas(pieces, open, close, -1) > 0 {
+                let depth: i64 = ivec_get(depth_at, open)
+                if best_open < 0 || depth < best_depth ||
+                    (depth == best_depth && open < best_open) {
+                    best_open = open
+                    best_depth = depth
+                }
+            }
+        }
+        open += 1
+    }
+    return best_open
+}
+
+fn fmt_compute_layout(src: String, pieces: FmtPieces, matches: i64, hints: FmtHints) -> FmtLayout {
+    let count: i64 = ivec_len(pieces.kinds)
+    let layout: FmtLayout = FmtLayout {
+        breaks: fmt_zeros(count), trailing_comma: fmt_zeros(count),
+    }
+    let mut previous_end: i64 = 0
+    let mut i: i64 = 0
+    while i < count {
+        let offset: i64 = ivec_get(pieces.offsets, i)
+        let mut newlines: i64 = 0
+        let mut at: i64 = previous_end
+        while at < offset {
+            if str_at(src, at) == BYTE_LF { newlines += 1 }
+            at += 1
+        }
+        if newlines > 1 { ivec_set(layout.breaks, i, 2) }
+        if newlines == 1 { ivec_set(layout.breaks, i, 1) }
+        previous_end = offset + str_len(svec_get(pieces.texts, i))
+        i += 1
+    }
+    fmt_scan_pipe_binders(pieces, hints)
+    let depth_at: i64 = fmt_zeros(count)
+    let mut depth: i64 = 0
+    i = 0
+    while i < count {
+        if fmt_is_close(ivec_get(pieces.kinds, i)) && depth > 0 { depth -= 1 }
+        ivec_set(depth_at, i, depth)
+        if fmt_is_open(ivec_get(pieces.kinds, i)) { depth += 1 }
+        i += 1
+    }
+    let limit: i64 = count * 4 + 64
+    let mut iteration: i64 = 0
+    while iteration < limit {
+        let rendered: FmtRendered = fmt_render(pieces, hints, layout)
+        let mut changed: bool = false
+        let mut line: i64 = 0
+        while line < ivec_len(rendered.widths) {
+            let begin: i64 = ivec_get(rendered.begins, line)
+            let end: i64 = ivec_get(rendered.ends, line)
+            let width: i64 = ivec_get(rendered.widths, line)
+            if ivec_get(rendered.complex, line) == 0 && width > FMT_COLUMN_LIMIT {
+                if fmt_mark_continuation(pieces, matches, begin, end, layout) {
+                    changed = true
+                } else {
+                    let split: i64 = fmt_find_split(pieces, matches, depth_at, begin, end)
+                    if split >= 0 {
+                        fmt_mark_split(pieces, split, ivec_get(matches, split), layout)
+                        changed = true
+                    }
+                }
+            }
+            line += 1
+        }
+        if changed {
+            iteration += 1
+            continue
+        }
+        let line_of: i64 = fmt_zeros(count)
+        line = 0
+        while line < ivec_len(rendered.begins) {
+            let mut piece: i64 = ivec_get(rendered.begins, line)
+            while piece < ivec_get(rendered.ends, line) {
+                ivec_set(line_of, piece, line)
+                piece += 1
+            }
+            line += 1
+        }
+        let mut added: bool = false
+        let mut open: i64 = 0
+        while open < count {
+            let close: i64 = ivec_get(matches, open)
+            if ivec_get(pieces.comments, open) == 0 &&
+                fmt_is_open(ivec_get(pieces.kinds, open)) && close >= 0 &&
+                ivec_get(line_of, open) != ivec_get(line_of, close) &&
+                fmt_top_level_commas(pieces, open, close, -1) > 0 {
+                let mut last: i64 = close
+                while last > open + 1 {
+                    last -= 1
+                    if ivec_get(pieces.comments, last) == 0 { break }
+                }
+                if last > open && ivec_get(pieces.comments, last) == 0 &&
+                    ivec_get(pieces.kinds, last) != TOK_COMMA &&
+                    ivec_get(layout.trailing_comma, last) == 0 {
+                    ivec_set(layout.trailing_comma, last, 1)
+                    ivec_set(layout.breaks, close, 1)
+                    added = true
+                }
+            }
+            open += 1
+        }
+        if added {
+            iteration += 1
+            continue
+        }
+        break
+    }
+    return layout
+}
+
+fn fmt_format_source(content: String) -> String {
+    let scan: FmtScan = fmt_scan(content)
+    if !scan.ok { return FMT_ERR_PREFIX ++ scan.reason }
+    let count: i64 = ivec_len(scan.pieces.kinds)
+    let matches: i64 = fmt_zeros(count)
+    let mut i: i64 = 0
+    while i < count {
+        ivec_set(matches, i, -1)
+        i += 1
+    }
+    if !fmt_validate(scan.pieces, matches) {
+        return FMT_ERR_PREFIX ++ "unbalanced delimiters"
+    }
+    let hints: FmtHints = fmt_compute_hints(scan.pieces, matches)
+    let layout: FmtLayout = fmt_compute_layout(content, scan.pieces, matches, hints)
+    let rendered: FmtRendered = fmt_render(scan.pieces, hints, layout)
+    let sorted: String = fmt_sort_imports(rendered.text)
+    let check: FmtScan = fmt_scan(sorted)
+    if !check.ok { return FMT_ERR_PREFIX ++ "formatted output is not lexically valid" }
+    let check_count: i64 = ivec_len(check.pieces.kinds)
+    let check_match: i64 = fmt_zeros(check_count)
+    i = 0
+    while i < check_count {
+        ivec_set(check_match, i, -1)
+        i += 1
+    }
+    if !fmt_validate(check.pieces, check_match) {
+        return FMT_ERR_PREFIX ++ "formatted output has unbalanced delimiters"
+    }
+    return FMT_OK_PREFIX ++ sorted
+}
