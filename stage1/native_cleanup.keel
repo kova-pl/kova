@@ -15,7 +15,9 @@ fn emit_cleanup_runtime(st: CompilerState) {
     }
     if read_state_cell(st.cleanup_runtime) == 0 { return }
     if lookup_fn(st, "keel_cleanup_top") < 0 { emit_line(st, "EXT keel_cleanup_top i64") }
-    emit_line(st, "EXT keel_cleanup_push void i64 i32 (fnptr:((i64),(i32)):(void)) i64")
+    if lookup_fn(st, "keel_cleanup_push") < 0 {
+        emit_line(st, "EXT keel_cleanup_push void i64 i32 (fnptr:((i64),(i32)):(void)) i64")
+    }
     emit_line(st, "EXT keel_cleanup_unwind_to void i64 i32")
     emit_line(st, "EXT keel_cleanup_disarm void i64")
     if read_state_cell(st.island_pin_cleanup) != 0 {
@@ -24,6 +26,15 @@ fn emit_cleanup_runtime(st: CompilerState) {
             " (cast u64 (PTR_LOAD i64 (var $node) (int 5))))")
         emit_line(st, "ENDFN")
     }
+}
+
+fn cleanup_callback(st: CompilerState, pos: i64, callback: String) -> String {
+    let address = "(FN_ADDR (fnptr:((i64),(i32)):(void)) " ++ callback ++ ")"
+    let runtime = lookup_fn(st, "keel_cleanup_push")
+    if runtime >= 0 && ivec_get(fn_param_types(st, runtime), 2) == 0 {
+        return "(PTR_LOAD i64 " ++ stack_slot(st, pos, "cleanup_callback", address) ++ " (int 0))"
+    }
+    return address
 }
 
 fn cleanup_field(word: i64) -> String {
@@ -124,7 +135,7 @@ fn emit_using_cleanup(st: CompilerState, pos: i64, binding: i64) {
     emit_stmt(st, "EXPR", "expr", " (PTR_STORE i64 (var " ++ record ++ ")" ++ cleanup_field(CLEANUP_PAYLOAD_WORD) ++
         " (var " ++ snapshot ++ "))")
     emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_push (var " ++ record ++ ") (scalar i32 2)" ++
-        " (FN_ADDR (fnptr:((i64),(i32)):(void)) " ++ callback ++ ") (var " ++ record ++ "))")
+        " " ++ cleanup_callback(st, pos, callback) ++ " (var " ++ record ++ "))")
     emit_control(st, "DEFER", " (defer (block")
     emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_unwind_to (var " ++ mark ++ ") (scalar i32 0))")
     emit_control(st, "ENDDEFER", "))")
@@ -241,7 +252,7 @@ fn emit_defer_callback(st: CompilerState, pos: i64, captures: i64, body: String,
             " " ++ payload ++ ")")
     }
     emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_push (var " ++ record ++ ") (scalar i32 " ++ kind ++ ")" ++
-        " (FN_ADDR (fnptr:((i64),(i32)):(void)) " ++ callback ++ ") (var " ++ record ++ "))")
+        " " ++ cleanup_callback(st, pos, callback) ++ " (var " ++ record ++ "))")
     return mark
 }
 
@@ -284,7 +295,9 @@ fn enable_unwind_defers(st: CompilerState) {
         if ivec_get(st.tok_kinds, pos) == TOK_IDENT {
             let word = token_text(st, pos)
             if str_eq(word, "errdefer") || (str_eq(word, "using") && str_eq(token_text(st, pos + 1), "let")) ||
-                isolate_call_prefix(st, pos) > 0 {
+                isolate_call_prefix(st, pos) > 0 ||
+                (str_eq(word, "with") && ivec_get(st.tok_kinds, pos + 1) == TOK_LPAREN &&
+                 str_eq(token_text(st, pos + 2), "err") && ivec_get(st.tok_kinds, pos + 3) == TOK_COLON) {
                 write_state_cell(st.unwind_defers, 1)
                 return
             }
@@ -307,6 +320,6 @@ fn island_pin_statements(st: CompilerState, pos: i64, handle: String, ticket: St
         " (expr (PTR_STORE ptr_mut:void " ++ address ++ " (int 4) " ++ target ++ "))" ++
         " (expr (PTR_STORE i64 " ++ address ++ " (int 5) " ++ token ++ "))" ++
         " (expr (call keel_cleanup_push " ++ address ++ " (scalar i32 5)" ++
-        " (FN_ADDR (fnptr:((i64),(i32)):(void)) $cleanup.island.unpin) " ++ address ++ "))" ++
+        " " ++ cleanup_callback(st, pos, "$cleanup.island.unpin") ++ " " ++ address ++ "))" ++
         " (defer (block (expr (call keel_cleanup_unwind_to (var " ++ mark ++ ") (scalar i32 0)))))"
 }
