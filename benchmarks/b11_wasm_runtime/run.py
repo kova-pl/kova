@@ -678,7 +678,7 @@ def render_markdown(report: dict, json_sha256: str) -> str:
             "## Provenance",
             "",
             "```json",
-            json.dumps(meta, indent=2),
+            json.dumps(meta, indent=2, sort_keys=True),
             "```",
             "",
             f"Report JSON SHA-256 `{json_sha256}`",
@@ -722,7 +722,11 @@ def verify_sync(directory: Path) -> None:
     require(json_path.is_file(), f"missing {json_path}")
     require(markdown_path.is_file(), f"missing {markdown_path}")
     json_data = json_path.read_bytes()
-    markdown = markdown_path.read_text(encoding="utf-8")
+    markdown_data = markdown_path.read_bytes()
+    try:
+        markdown_data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"results.md is not valid UTF-8: {error}") from error
     try:
         report = json.loads(json_data)
     except json.JSONDecodeError as error:
@@ -730,15 +734,11 @@ def verify_sync(directory: Path) -> None:
     require(isinstance(report, dict), "results.json must contain an object")
     require(report.get("schema_version") == "1.0", "results.json has an unsupported schema_version")
     require(report.get("suite") == "b11_wasm_runtime", "results.json belongs to another suite")
-    match = re.search(
-        r"^## Provenance\n\n```json\n(.*?)\n```\n\nReport JSON SHA-256 `([0-9a-f]{64})`\n\Z",
-        markdown,
-        re.M | re.S,
+    expected_markdown = render_markdown(report, sha256_bytes(json_data)).encode("utf-8")
+    require(
+        markdown_data == expected_markdown,
+        "results.md does not match the deterministic render of results.json",
     )
-    require(match is not None, "results.md lacks the shared provenance trailer")
-    embedded = json.loads(match.group(1))
-    require(embedded == report.get("provenance"), "results.md provenance differs from results.json")
-    require(match.group(2) == sha256_bytes(json_data), "results.md embeds a different JSON digest")
 
 
 def execution_report(

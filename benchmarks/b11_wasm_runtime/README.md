@@ -39,8 +39,9 @@ python3 -m unittest benchmarks/b11_wasm_runtime/test_run.py
 ```
 
 Without `--smoke`, the driver uses the default `--rounds 3` and one warmup
-round. `--out-dir` defaults to this folder. `--verify-sync` checks that the JSON
-digest embedded in `results.md` matches the exact bytes of `results.json`.
+round. `--out-dir` defaults to this folder. `--verify-sync` re-renders the
+complete Markdown report from `results.json` and requires byte-exact equality
+with `results.md`.
 
 `wasmtime` and `tinygo` are detected in `PATH`. Missing tools are recorded as
 `skipped` and do not fail the run; optional Wasmtime checks are included when

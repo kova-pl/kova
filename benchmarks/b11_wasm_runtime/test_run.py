@@ -150,6 +150,7 @@ class ProvenanceTest(unittest.TestCase):
         report = sample_report()
         digest = "a" * 64
         markdown = RUN.render_markdown(report, digest)
+        self.assertEqual(RUN.render_markdown(report, digest), markdown)
         self.assertIn("# B11 · WASM runtime execution and cold instantiation", markdown)
         match = re.search(
             r"^## Provenance\n\n```json\n(.*?)\n```\n\nReport JSON SHA-256 `([0-9a-f]{64})`\n\Z",
@@ -184,6 +185,20 @@ class ProvenanceTest(unittest.TestCase):
             _, markdown_path = RUN.publish(report, directory)
             markdown_path.write_text(
                 markdown_path.read_text(encoding="utf-8") + "\nextra\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                RUN.verify_sync(directory)
+
+    def test_verify_sync_rejects_single_timing_cell_edit(self):
+        report = sample_report()
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            _, markdown_path = RUN.publish(report, directory)
+            markdown = markdown_path.read_text(encoding="utf-8")
+            self.assertIn("| 0.300 |", markdown)
+            markdown_path.write_text(
+                markdown.replace("| 0.300 |", "| 9.999 |", 1),
                 encoding="utf-8",
             )
             with self.assertRaises(ValueError):
