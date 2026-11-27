@@ -7,6 +7,8 @@
 
 namespace keel::view_backend {
 
+struct ViewHostRegistry;
+
 // A sink borrows either fixed storage or a callback. The callback must accept
 // the whole chunk or return false. Bytes already written survive a failure.
 class SsrBuffer {
@@ -55,10 +57,38 @@ struct SsrStyleVariantBinding {
 
 // Web-only metadata keyed by the slots in ViewHIR v1.
 struct SsrCompileOptions {
-    std::span<const SsrAttributeBinding> web_attributes;
-    std::span<const SsrStyleVariantBinding> style_variants;
+    std::span<const SsrAttributeBinding> web_attributes = {};
+    std::span<const SsrStyleVariantBinding> style_variants = {};
+    // Reuse the native host's type contracts for ReadSignal and DispatchThunk.
+    const ViewHostRegistry* host_registry = nullptr;
     bool inline_critical_css = false;
 };
+
+struct SsrValue {
+    CodecId codec = CodecId::Bool;
+    uint64_t bits = 0;
+    std::string_view text = {};
+};
+
+struct SsrRowScope;
+
+struct SsrDataSource {
+    // Default field reads use the HIR byte offset in this native-layout state.
+    // A host may supply read_field for multiple owners or per-row state. It
+    // returns the bytes of the requested field, starting at that field.
+    std::span<const std::byte> state = {};
+    void* context = nullptr;
+    std::span<const std::byte> (*read_field)(void*, const FieldImport&,
+                                            const SsrRowScope*) noexcept = nullptr;
+    bool (*read_signal)(void*, uint64_t handle, const SsrRowScope*, SsrValue&) noexcept = nullptr;
+    bool (*dispatch_thunk)(void*, const CallbackImport&, const SsrRowScope*,
+                           std::span<const SsrValue>, SsrValue&) noexcept = nullptr;
+    // Optional request arena for expression strings. Host callbacks borrow
+    // their inputs and return values that stay valid until consumed.
+    std::span<char> scratch = {};
+};
+
+enum class SsrRenderResult { Ok, OutputRejected, InvalidData, ScratchExhausted };
 
 namespace detail { struct HtmlProgram; }
 
@@ -80,6 +110,8 @@ private:
 
     friend SsrCompiledView compile_view_hir_to_ssr(const ViewHirUnit&, const SsrCompileOptions&);
     friend std::optional<SsgAssets> render_ssg(const SsrCompiledView&);
+    friend SsrRenderResult render_ssr_stream(const SsrCompiledView&, const SsrDataSource&,
+                                              SsrBuffer&) noexcept;
 };
 
 // Throws std::runtime_error for invalid input.
@@ -89,5 +121,9 @@ private:
 
 // Returns build-time assets if the view has no runtime imports.
 [[nodiscard]] std::optional<SsgAssets> render_ssg(const SsrCompiledView& view);
+
+// Renders once, appending to out. Scratch and output must not overlap.
+[[nodiscard]] SsrRenderResult render_ssr_stream(const SsrCompiledView& view,
+                                                const SsrDataSource& data, SsrBuffer& out) noexcept;
 
 } // namespace keel::view_backend

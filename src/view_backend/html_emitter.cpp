@@ -1,6 +1,8 @@
 #include "keel/view_backend/html_emitter.hpp"
 
 #include "keel/common/sha256.hpp"
+#include "keel/runtime/rt_types.h"
+#include "keel/view_backend/kview_verifier.hpp"
 #include "utf8.hpp"
 
 #include <algorithm>
@@ -11,18 +13,44 @@
 #include <cstring>
 #include <map>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 
 namespace keel::view_backend {
 namespace detail {
 
-struct HtmlInstruction {
-    enum Kind { STATIC_HTML_CHUNK };
-    Kind kind = STATIC_HTML_CHUNK;
-    std::string html;
+enum class HoleContext { Text, Attribute, Url };
+
+struct ExpressionOp {
+    ExprOp op;
+    CodecId codec;
+    uint32_t index;
+    uint64_t bits;
+    std::string text;
+    uint32_t arity = 0;
 };
 
+struct HtmlExpression {
+    std::vector<ExpressionOp> code;
+    CodecId result;
+};
+
+struct HtmlInstruction {
+    enum Kind { STATIC_HTML_CHUNK, VALUE, CSS_VALUE };
+    Kind kind = STATIC_HTML_CHUNK;
+    std::string html;
+    uint32_t expression = kNoIndex;
+    HoleContext context = HoleContext::Text;
+    PropertyId property = PropertyId::Text;
+};
+
+using HtmlCode = std::vector<HtmlInstruction>;
+
 struct HtmlProgram {
-    std::vector<std::vector<HtmlInstruction>> templates;
+    std::vector<HtmlCode> templates;
+    std::vector<HtmlExpression> expressions;
+    std::vector<FieldImport> fields;
+    std::vector<CallbackImport> callbacks;
     std::string css;
     std::string css_filename;
     bool ssg = false;
@@ -33,6 +61,7 @@ namespace {
 
 using detail::HtmlInstruction;
 using detail::HtmlProgram;
+using detail::HoleContext;
 using namespace std::string_view_literals;
 
 void require(bool condition, const char* message) {
@@ -98,8 +127,6 @@ bool allowed_url(std::string_view url) noexcept {
            url.starts_with("./") || url.starts_with('#');
 }
 
-enum class HoleContext { Text, Attribute, Url };
-
 template<class Write>
 bool write_html_string(HoleContext context, std::string_view value, Write write) {
     switch (context) {
@@ -108,6 +135,44 @@ bool write_html_string(HoleContext context, std::string_view value, Write write)
         case HoleContext::Url: return !allowed_url(value) || escape_html_attr(value, write);
     }
     return false;
+}
+
+constexpr bool scalar_codec(CodecId codec) noexcept {
+    using enum CodecId;
+    return (codec >= Bool && codec <= F64) || codec == EnumTag32;
+}
+
+constexpr bool numeric_codec(CodecId codec) noexcept {
+    return codec >= CodecId::I32 && codec <= CodecId::F64;
+}
+
+constexpr bool value_codec(CodecId codec) noexcept {
+    return scalar_codec(codec) || codec == CodecId::GermanString24;
+}
+
+std::string_view format_scalar(char (&buffer)[64], SsrValue value) noexcept {
+    using enum CodecId;
+    switch (value.codec) {
+        case Bool: {
+            constexpr std::array names{"false"sv, "true"sv};
+            return names[value.bits != 0];
+        }
+        case I32: return format_number(buffer, std::bit_cast<int32_t>(static_cast<uint32_t>(value.bits)));
+        case I64: return format_number(buffer, std::bit_cast<int64_t>(value.bits));
+        case U32: case EnumTag32: return format_number(buffer, static_cast<uint32_t>(value.bits));
+        case U64: return format_number(buffer, value.bits);
+        case F32: return format_number(buffer, std::bit_cast<float>(static_cast<uint32_t>(value.bits)));
+        case F64: return format_number(buffer, std::bit_cast<double>(value.bits));
+        case GermanString24: case SignalHandle8: return {};
+    }
+    return {};
+}
+
+template<class Write>
+bool write_html_value(HoleContext context, SsrValue value, Write write) {
+    if (value.codec == CodecId::GermanString24) return write_html_string(context, value.text, write);
+    char buffer[64];
+    return write(format_scalar(buffer, value));
 }
 
 std::string_view attribute_name(SsrWebAttribute attribute) {
@@ -212,10 +277,136 @@ auto append_to(std::string& string) {
     };
 }
 
+detail::HtmlExpression compile_expression(const ViewHirUnit& unit, const ViewHostRegistry* registry,
+                                          const std::vector<ExprInstruction>& expression) {
+    using enum ExprOp;
+    using enum CodecId;
+    std::vector<CodecId> stack;
+    detail::HtmlExpression compiled{{}, Bool};
+    auto pop = [&] {
+        require(!stack.empty(), "SSR expression stack underflow");
+        const auto value = stack.back();
+        stack.pop_back();
+        return value;
+    };
+    for (const auto& instruction : expression) {
+        const auto index = instruction.import_idx;
+        detail::ExpressionOp op{instruction.op, Bool, index, 0, {}};
+        CodecId result = Bool;
+        switch (instruction.op) {
+            case Literal: {
+                const auto& literal = instruction.value;
+                result = literal.codec_id;
+                require(value_codec(result), "invalid SSR literal type");
+                if (result == GermanString24) {
+                    require(literal.bits == 0 && detail::valid_utf8(literal.text),
+                            "invalid SSR string literal");
+                    op.text = literal.text;
+                } else {
+                    require(literal.text.empty(), "invalid SSR scalar literal");
+                    op.bits = literal.bits;
+                }
+                break;
+            }
+            case ReadField: case ReadSignal: {
+                require(index < unit.field_imports.size(), "invalid SSR field import");
+                const auto& field = unit.field_imports[index];
+                require(field.width == codec_width(field.codec_id) && std::has_single_bit(field.align) &&
+                        field.offset % field.align == 0, "invalid SSR field layout");
+                result = field.codec_id;
+                if (instruction.op == ReadSignal) {
+                    require(result == SignalHandle8 && registry, "missing SSR signal type contract");
+                    const auto it = registry->signal_value_codecs.find({field.owner_type_id, field.field_id});
+                    require(it != registry->signal_value_codecs.end(), "missing SSR signal value type");
+                    result = it->second;
+                }
+                require(value_codec(result), "invalid SSR field value type");
+                break;
+            }
+            case DispatchThunk: {
+                require(index < unit.callback_imports.size() && registry, "missing SSR thunk contract");
+                const auto& imported = unit.callback_imports[index];
+                const auto contract = std::ranges::find_if(registry->callback_imports, [&](const auto& entry) {
+                    return entry.import.callback_id == imported.callback_id &&
+                           entry.import.signature_id == imported.signature_id &&
+                           entry.import.role == imported.role;
+                });
+                require(contract != registry->callback_imports.end() && imported.role != CallbackRole::EventVoid &&
+                        contract->result && value_codec(*contract->result), "invalid SSR thunk contract");
+                for (auto it = contract->parameters.rbegin(); it != contract->parameters.rend(); ++it)
+                    require(pop() == *it, "SSR thunk argument type mismatch");
+                result = *contract->result;
+                op.arity = static_cast<uint32_t>(contract->parameters.size());
+                break;
+            }
+            case Add: case Subtract: case Multiply: case Divide: case Less: case Equal: {
+                const auto rhs = pop();
+                require(pop() == rhs && (instruction.op == Equal || numeric_codec(rhs)),
+                        "SSR binary expression type mismatch");
+                op.codec = rhs;
+                result = instruction.op == Equal || instruction.op == Less ? Bool : rhs;
+                break;
+            }
+            case Not:
+                require(pop() == Bool, "SSR logical expression type mismatch");
+                break;
+            case And: case Or:
+                require(pop() == Bool && pop() == Bool, "SSR logical expression type mismatch");
+                break;
+            case ToString:
+                (void)pop();
+                result = GermanString24;
+                break;
+            case Concat:
+                require(pop() == GermanString24 && pop() == GermanString24, "SSR concat requires strings");
+                result = GermanString24;
+                break;
+            default:
+                throw std::runtime_error("unknown SSR expression opcode");
+        }
+        if (instruction.op != Equal && instruction.op != Less) op.codec = result;
+        compiled.code.push_back(std::move(op));
+        require(stack.size() < kMaxViewDepth, "SSR expression depth exceeded");
+        stack.push_back(result);
+    }
+    require(stack.size() == 1, "unbalanced SSR expression");
+    compiled.result = stack.back();
+    return compiled;
+}
+
 using PropertySet = std::map<PropertyId, const Literal*>;
 using SlotKey = std::pair<uint32_t, uint32_t>;
 
 SlotKey slot_key(SsrSlot slot) { return {slot.template_id, slot.structural_slot_id}; }
+
+using Expression = std::vector<ExprInstruction>;
+
+bool is_literal(const Expression& expression) {
+    return expression.size() == 1 && expression.front().op == ExprOp::Literal;
+}
+
+class HtmlBuilder {
+public:
+    explicit HtmlBuilder(detail::HtmlCode& code) : code_(code) {}
+
+    std::string html;
+
+    void flush() {
+        if (!html.empty()) code_.push_back({HtmlInstruction::STATIC_HTML_CHUNK, std::exchange(html, {})});
+    }
+
+    void emit(HtmlInstruction instruction) {
+        flush();
+        code_.push_back(std::move(instruction));
+    }
+
+private:
+    detail::HtmlCode& code_;
+};
+
+std::string anchor(uint32_t slot, bool closing = false) {
+    return (closing ? "<!--/k:" : "<!--k:") + number(slot) + "-->";
+}
 
 class HtmlCompiler {
 public:
@@ -230,6 +421,8 @@ public:
         for (const auto& variant : options_.style_variants)
             variants_[slot_key(variant.node)].push_back(&variant);
 
+        program_->fields = unit_.field_imports;
+        program_->callbacks = unit_.callback_imports;
         program_->templates.resize(1);
         compile_template(unit_.templates.front(), program_->templates.front());
         require(attributes_.empty() && variants_.empty(), "SSR metadata refers to an unknown slot");
@@ -239,7 +432,11 @@ public:
                         unit_.child_imports.empty();
         if (options_.inline_critical_css && !program_->css.empty()) {
             auto& entry = program_->templates.front();
-            entry.front().html.insert(0, "<style>" + program_->css + "</style>");
+            auto critical = "<style>" + program_->css + "</style>";
+            if (!entry.empty() && entry.front().kind == HtmlInstruction::STATIC_HTML_CHUNK)
+                entry.front().html.insert(0, critical);
+            else
+                entry.insert(entry.begin(), {HtmlInstruction::STATIC_HTML_CHUNK, std::move(critical)});
         }
         return std::move(program_);
     }
@@ -254,6 +451,25 @@ private:
     std::map<SlotKey, std::vector<const SsrStyleVariantBinding*>> variants_;
     std::map<CssRule, std::string> css_classes_;
     std::map<std::string, const CssRule*> css_hashes_;
+
+    uint32_t add_expression(detail::HtmlExpression expression) {
+        require(program_->expressions.size() < kNoIndex, "too many SSR expressions");
+        const auto index = static_cast<uint32_t>(program_->expressions.size());
+        program_->expressions.push_back(std::move(expression));
+        return index;
+    }
+
+    void emit_value(HtmlBuilder& builder, HoleContext context, const Expression& expression) {
+        auto compiled = compile_expression(unit_, options_.host_registry, expression);
+        require(context != HoleContext::Url || compiled.result == CodecId::GermanString24,
+                "SSR URL attributes require strings");
+        if (is_literal(expression)) {
+            const auto& literal = compiled.code.front();
+            write_html_value(context, {literal.codec, literal.bits, literal.text}, append_to(builder.html));
+        } else {
+            builder.emit({HtmlInstruction::VALUE, {}, add_expression(std::move(compiled)), context});
+        }
+    }
 
     void emit_css_rule(const CssRule& rule, std::string_view css_class) {
         const auto& [variant, declaration] = rule;
@@ -304,10 +520,10 @@ private:
     }
 
     void emit_classes(std::string& html, const ViewNode& node, SlotKey slot,
-                      const PropertySet& properties) {
+                      const PropertySet& properties, bool has_direction, bool has_border_width) {
         std::string classes;
         const auto primitive = node.primitive;
-        if (primitive == PrimitiveKind::View || properties.contains(PropertyId::Direction))
+        if (primitive == PrimitiveKind::View || has_direction)
             add_class(classes, "display:flex");
         if (primitive == PrimitiveKind::Scroll || primitive == PrimitiveKind::VirtualList)
             add_class(classes, "overflow:auto");
@@ -318,7 +534,7 @@ private:
         } else if (node.boundary_flags & BOUNDARY_REPAINT_LAYER) {
             add_class(classes, "contain:paint");
         }
-        if (properties.contains(PropertyId::BorderWidth)) add_class(classes, "border-style:solid");
+        if (has_border_width) add_class(classes, "border-style:solid");
         add_style(classes, properties);
         if (const auto binding = variants_.extract(slot); !binding.empty()) {
             std::array<const SsrStyleVariantBinding*, 4> ordered{};
@@ -340,12 +556,11 @@ private:
     }
 
     void compile_node(const ViewTemplate& view, uint32_t index, uint32_t depth,
-                      std::string& html, size_t& visited) {
+                      HtmlBuilder& builder, size_t& visited) {
         require(depth <= kMaxViewDepth, "SSR node depth exceeded");
         ++visited;
         const auto& node = view.nodes[index];
-        require(node.rx_bindings.empty() && node.event_bindings.empty(),
-                "static SSR compilation requires constant nodes");
+        require(node.event_bindings.empty(), "SSR event bindings require event lowering");
         const auto slot = slot_key({view.template_id, node.structural_slot_id});
         PropertySet properties;
         if (node.style_idx != kNoIndex) merge_props(properties, style(node.style_idx).props);
@@ -353,14 +568,27 @@ private:
         for (const auto& bag : node.platform_bags)
             if (bag.platform_mask & PLATFORM_WEB) merge_props(properties, bag.props);
 
+        const Expression* text_binding = nullptr;
+        std::map<PropertyId, const Expression*> reactive_styles;
+        for (const auto& binding : node.rx_bindings) {
+            const auto id = binding.property_id;
+            require(property_schema(id), "unknown SSR reactive property");
+            if (id == PropertyId::Text) {
+                require(!text_binding, "duplicate SSR reactive text binding");
+                text_binding = &binding.expression;
+            } else if (!css_property(id).name.empty()) {
+                require(reactive_styles.emplace(id, &binding.expression).second,
+                        "duplicate SSR reactive CSS binding");
+                if (is_literal(binding.expression)) properties[id] = &binding.expression.front().value;
+            }
+        }
+        std::erase_if(reactive_styles, [](const auto& entry) { return is_literal(*entry.second); });
+
         const auto explicit_attrs = attributes_.extract(slot);
-        std::map<SsrWebAttribute, const Literal*> attrs;
+        std::map<SsrWebAttribute, const Expression*> attrs;
         if (!explicit_attrs.empty()) {
             for (const auto* binding : explicit_attrs.mapped()) {
-                const auto& expr = binding->expression;
-                require(expr.size() == 1 && expr.front().op == ExprOp::Literal,
-                        "static SSR attribute requires a literal");
-                require(attrs.emplace(binding->attribute, &expr.front().value).second,
+                require(attrs.emplace(binding->attribute, &binding->expression).second,
                         "duplicate SSR web attribute");
             }
         }
@@ -369,41 +597,72 @@ private:
         constexpr std::array tags{"div"sv, "span"sv, "img"sv, "div"sv, "div"sv,
                                   "input"sv, "canvas"sv, "div"sv};
         require(primitive < tags.size(), "unknown SSR primitive");
-        const auto tag = attrs.contains(SsrWebAttribute::Href) && node.primitive == PrimitiveKind::View
-                         ? "a"sv : tags[primitive];
+        const bool link = attrs.contains(SsrWebAttribute::Href);
+        require(!link || node.primitive == PrimitiveKind::View || node.primitive == PrimitiveKind::Text,
+                "SSR href requires a view or text node");
+        require(!attrs.contains(SsrWebAttribute::Rel) || link, "SSR rel requires href");
+        require(!attrs.contains(SsrWebAttribute::Src) || node.primitive == PrimitiveKind::Image,
+                "SSR src requires an image node");
+        const auto tag = link ? "a"sv : tags[primitive];
         const bool void_element = tag == "img" || tag == "input";
         require(!void_element || node.children.empty(), "SSR void element has children");
 
+        const bool dynamic_text = text_binding && !is_literal(*text_binding);
+        const bool anchor_node = (void_element && dynamic_text) || !reactive_styles.empty() ||
+            std::ranges::any_of(attrs, [](const auto& entry) { return !is_literal(*entry.second); });
+        auto& html = builder.html;
+        if (anchor_node) html += anchor(node.structural_slot_id);
         html += '<';
         html += tag;
-        emit_classes(html, node, slot, properties);
-        for (const auto& [attribute, literal] : attrs) {
-            require(literal->codec_id == CodecId::GermanString24 && detail::valid_utf8(literal->text),
-                    "invalid SSR web attribute literal");
+        emit_classes(html, node, slot, properties,
+                     properties.contains(PropertyId::Direction) || reactive_styles.contains(PropertyId::Direction),
+                     properties.contains(PropertyId::BorderWidth) || reactive_styles.contains(PropertyId::BorderWidth));
+        if (anchor_node || dynamic_text)
+            html += " data-keel-node=\"" + number(node.structural_slot_id) + '"';
+        for (const auto& [attribute, expression] : attrs) {
             html += ' ';
             html += attribute_name(attribute);
             html += "=\"";
-            write_html_string(attribute_context(attribute), literal->text, append_to(html));
+            emit_value(builder, attribute_context(attribute), *expression);
+            html += '"';
+        }
+        if (!reactive_styles.empty()) {
+            html += " style=\"";
+            for (const auto& [id, expression] : reactive_styles) {
+                auto compiled = compile_expression(unit_, options_.host_registry, *expression);
+                require(compiled.result == property_schema(id)->codec_id, "invalid SSR reactive CSS type");
+                builder.emit({HtmlInstruction::CSS_VALUE, {}, add_expression(std::move(compiled)),
+                              HoleContext::Attribute, id});
+            }
             html += '"';
         }
         if (!void_element) html += '>';
-        if (const auto text = properties.find(PropertyId::Text); text != properties.end()) {
-            const auto& literal = *text->second;
-            require(literal.codec_id == CodecId::GermanString24 && detail::valid_utf8(literal.text),
-                    "invalid SSR text literal");
+        const auto text = properties.find(PropertyId::Text);
+        if (text_binding || text != properties.end()) {
+            const bool anchor_text = dynamic_text && !anchor_node;
+            const auto context = void_element ? HoleContext::Attribute : HoleContext::Text;
             if (void_element) html += tag == "img" ? " alt=\"" : " value=\"";
-            write_html_string(void_element ? HoleContext::Attribute : HoleContext::Text,
-                              literal.text, append_to(html));
+            if (anchor_text) html += anchor(node.structural_slot_id);
+            if (text_binding) {
+                emit_value(builder, context, *text_binding);
+            } else {
+                const auto& literal = *text->second;
+                require(literal.codec_id == CodecId::GermanString24 && detail::valid_utf8(literal.text),
+                        "invalid SSR text literal");
+                write_html_string(context, literal.text, append_to(html));
+            }
+            if (anchor_text) html += anchor(node.structural_slot_id, true);
             if (void_element) html += '"';
         }
         if (void_element) html += '>';
         for (const auto& child : node.children)
-            compile_node(view, child.index, depth + 1, html, visited);
+            compile_node(view, child.index, depth + 1, builder, visited);
         if (!void_element) {
             html += "</";
             html += tag;
             html += '>';
         }
+        if (anchor_node) html += anchor(node.structural_slot_id, true);
     }
 
     void compile_template(const ViewTemplate& view, std::vector<HtmlInstruction>& code) {
@@ -416,12 +675,270 @@ private:
                 has_parent[child.index] = true;
             }
         }
-        std::string html;
+        HtmlBuilder builder(code);
         size_t visited = 0;
         for (size_t i = 0; i < view.nodes.size(); ++i)
-            if (!has_parent[i]) compile_node(view, static_cast<uint32_t>(i), 1, html, visited);
+            if (!has_parent[i]) compile_node(view, static_cast<uint32_t>(i), 1, builder, visited);
         require(visited == view.nodes.size(), "cyclic SSR node tree");
-        if (!html.empty()) code.push_back({HtmlInstruction::STATIC_HTML_CHUNK, std::move(html)});
+        builder.flush();
+    }
+};
+
+template<class T>
+T load(const std::byte* data) noexcept {
+    T value;
+    std::memcpy(&value, data, sizeof(value));
+    return value;
+}
+
+bool read_field(const FieldImport& field, const SsrDataSource& data, const SsrRowScope* row,
+                SsrValue& result) noexcept {
+    std::span<const std::byte> bytes;
+    if (data.read_field) {
+        bytes = data.read_field(data.context, field, row);
+        if (bytes.size() < field.width) return false;
+    } else {
+        if (field.offset > data.state.size() || field.width > data.state.size() - field.offset) return false;
+        bytes = data.state.subspan(field.offset, field.width);
+    }
+    const auto* ptr = bytes.data();
+    result = {field.codec_id, 0, {}};
+    switch (field.width) {
+        case 1: result.bits = load<uint8_t>(ptr) != 0; return true;
+        case 4: result.bits = load<uint32_t>(ptr); return true;
+        case 8: result.bits = load<uint64_t>(ptr); return true;
+        case 24: {
+            static_assert(sizeof(keel_str_t) == 24);
+            const auto meta = load<uint8_t>(ptr + offsetof(keel_str_t, u.sso.meta));
+            switch (meta & KEEL_STR_TAG_MASK) {
+                case KEEL_STR_TAG_SSO:
+                    if (meta > KEEL_STR_INLINE_CAP) return false;
+                    result.text = {reinterpret_cast<const char*>(ptr), meta};
+                    return true;
+                case KEEL_STR_TAG_STATIC: case KEEL_STR_TAG_ISLAND: {
+                    const auto len = load<uint32_t>(ptr + offsetof(keel_str_t, u.view.len));
+                    const auto* text = load<const char*>(ptr + offsetof(keel_str_t, u.view.ptr));
+                    if (len && !text) return false;
+                    if (len) result.text = {text, len};
+                    return true;
+                }
+                default: return false;
+            }
+        }
+        default: return false;
+    }
+}
+
+template<class T>
+bool binary_numeric(ExprOp op, uint64_t& lhs_bits, uint64_t rhs_bits) noexcept {
+    using Bits = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
+    auto a = static_cast<Bits>(lhs_bits);
+    const auto b = static_cast<Bits>(rhs_bits);
+    const T lhs = std::bit_cast<T>(a);
+    const T rhs = std::bit_cast<T>(b);
+    using enum ExprOp;
+    switch (op) {
+        case Equal: lhs_bits = lhs == rhs; return true;
+        case Less: lhs_bits = lhs < rhs; return true;
+        default: break;
+    }
+    if constexpr (std::is_integral_v<T>) {
+        // Keel integer arithmetic uses the low bits of the result.
+        switch (op) {
+            case Add: a += b; break;
+            case Subtract: a -= b; break;
+            case Multiply: a *= b; break;
+            case Divide:
+                if (rhs == 0) return false;
+                if constexpr (std::is_signed_v<T>)
+                    if (lhs == std::numeric_limits<T>::min() && rhs == -1) return false;
+                a = std::bit_cast<Bits>(static_cast<T>(lhs / rhs));
+                break;
+            default: return false;
+        }
+    } else {
+        switch (op) {
+            case Add: a = std::bit_cast<Bits>(lhs + rhs); break;
+            case Subtract: a = std::bit_cast<Bits>(lhs - rhs); break;
+            case Multiply: a = std::bit_cast<Bits>(lhs * rhs); break;
+            case Divide: a = std::bit_cast<Bits>(lhs / rhs); break;
+            default: return false;
+        }
+    }
+    lhs_bits = a;
+    return true;
+}
+
+bool binary_value(ExprOp op, CodecId codec, SsrValue& lhs, SsrValue rhs) noexcept {
+    using enum CodecId;
+    bool ok = true;
+    switch (codec) {
+        case I32: ok = binary_numeric<int32_t>(op, lhs.bits, rhs.bits); break;
+        case I64: ok = binary_numeric<int64_t>(op, lhs.bits, rhs.bits); break;
+        case U32: case EnumTag32: ok = binary_numeric<uint32_t>(op, lhs.bits, rhs.bits); break;
+        case U64: ok = binary_numeric<uint64_t>(op, lhs.bits, rhs.bits); break;
+        case F32: ok = binary_numeric<float>(op, lhs.bits, rhs.bits); break;
+        case F64: ok = binary_numeric<double>(op, lhs.bits, rhs.bits); break;
+        case Bool: lhs.bits = (lhs.bits != 0) == (rhs.bits != 0); break;
+        case GermanString24: lhs.bits = lhs.text == rhs.text; break;
+        case SignalHandle8: return false;
+    }
+    if (op == ExprOp::Equal || op == ExprOp::Less) lhs = {Bool, lhs.bits, {}};
+    return ok;
+}
+
+class HtmlRenderer {
+public:
+    HtmlRenderer(const HtmlProgram& program, const SsrDataSource& data, SsrBuffer& out,
+                 std::span<char> scratch) noexcept
+        : program_(program), data_(data), out_(out), scratch_(scratch) {}
+
+    SsrRenderResult render() noexcept {
+        if (render_template(0, nullptr)) return SsrRenderResult::Ok;
+        return result_;
+    }
+
+private:
+    const HtmlProgram& program_;
+    const SsrDataSource& data_;
+    SsrBuffer& out_;
+    std::span<char> scratch_;
+    size_t used_ = 0;
+    SsrRenderResult result_ = SsrRenderResult::InvalidData;
+
+    bool write(std::string_view bytes) noexcept {
+        if (out_.write(bytes)) return true;
+        result_ = SsrRenderResult::OutputRejected;
+        return false;
+    }
+
+    char* allocate(size_t size) noexcept {
+        if (size > scratch_.size() - used_) {
+            result_ = SsrRenderResult::ScratchExhausted;
+            return nullptr;
+        }
+        auto* result = scratch_.data() + used_;
+        used_ += size;
+        return result;
+    }
+
+    bool join(std::string_view left, std::string_view right, SsrValue& result) noexcept {
+        if (left.empty() || right.empty()) {
+            result = {CodecId::GermanString24, 0, left.empty() ? right : left};
+            return true;
+        }
+        if (right.size() > std::numeric_limits<size_t>::max() - left.size()) return false;
+        const auto size = left.size() + right.size();
+        auto* bytes = allocate(size);
+        if (!bytes) return false;
+        std::memcpy(bytes, left.data(), left.size());
+        std::memcpy(bytes + left.size(), right.data(), right.size());
+        result = {CodecId::GermanString24, 0, {bytes, size}};
+        return true;
+    }
+
+    bool evaluate_leaf(const detail::ExpressionOp& op, const SsrRowScope* row,
+                       SsrValue& result) const noexcept {
+        switch (op.op) {
+            case ExprOp::Literal: result = {op.codec, op.bits, op.text}; return true;
+            case ExprOp::ReadField: return read_field(program_.fields[op.index], data_, row, result);
+            case ExprOp::ReadSignal: {
+                SsrValue handle;
+                return data_.read_signal && read_field(program_.fields[op.index], data_, row, handle) &&
+                       data_.read_signal(data_.context, handle.bits, row, result) && result.codec == op.codec;
+            }
+            default: return false;
+        }
+    }
+
+    bool evaluate(const detail::HtmlExpression& expression, const SsrRowScope* row,
+                  SsrValue& result) noexcept {
+        if (expression.code.size() == 1 && expression.code.front().op != ExprOp::DispatchThunk)
+            return evaluate_leaf(expression.code.front(), row, result);
+        std::array<SsrValue, kMaxViewDepth> stack;
+        size_t size = 0;
+        using enum ExprOp;
+        for (const auto& op : expression.code) {
+            switch (op.op) {
+                case Literal: case ReadField: case ReadSignal:
+                    if (!evaluate_leaf(op, row, stack[size++])) return false;
+                    break;
+                case DispatchThunk: {
+                    if (!data_.dispatch_thunk) return false;
+                    SsrValue value;
+                    size -= op.arity;
+                    if (!data_.dispatch_thunk(data_.context, program_.callbacks[op.index], row,
+                                              {stack.data() + size, op.arity}, value) || value.codec != op.codec)
+                        return false;
+                    stack[size++] = value;
+                    break;
+                }
+                case Add: case Subtract: case Multiply: case Divide: case Equal: case Less:
+                    --size;
+                    if (!binary_value(op.op, op.codec, stack[size - 1], stack[size])) return false;
+                    break;
+                case Not:
+                    stack[size - 1].bits = !stack[size - 1].bits;
+                    break;
+                case And: case Or: {
+                    const bool rhs = stack[--size].bits != 0;
+                    auto& lhs = stack[size - 1].bits;
+                    lhs = op.op == And ? lhs && rhs : lhs || rhs;
+                    break;
+                }
+                case ToString: {
+                    auto& value = stack[size - 1];
+                    if (value.codec == CodecId::GermanString24) break;
+                    char buffer[64];
+                    const auto text = format_scalar(buffer, value);
+                    auto* bytes = allocate(text.size());
+                    if (!bytes) return false;
+                    std::memcpy(bytes, text.data(), text.size());
+                    value = {CodecId::GermanString24, 0, {bytes, text.size()}};
+                    break;
+                }
+                case Concat: {
+                    const auto right = stack[--size].text;
+                    auto& left = stack[size - 1];
+                    if (!join(left.text, right, left)) return false;
+                    break;
+                }
+            }
+        }
+        result = stack[0];
+        return true;
+    }
+
+    bool render_value(const HtmlInstruction& instruction, SsrValue value) noexcept {
+        auto sink = [this](std::string_view bytes) { return write(bytes); };
+        if (instruction.kind == HtmlInstruction::VALUE)
+            return write_html_value(instruction.context, value, sink);
+        const auto css = css_property(instruction.property);
+        bool began = false;
+        const bool valid_or_written = write_css_value(css, value.bits, value.text, [&](std::string_view part) {
+            if (!began) {
+                began = true;
+                if (!write(css.name) || !write(":")) return false;
+            }
+            return write(part);
+        });
+        // Unrepresentable CSS values leave the base atomic declaration active.
+        return !began || (valid_or_written && write(";"));
+    }
+
+    bool render_template(uint32_t index, const SsrRowScope* row) noexcept {
+        for (const auto& instruction : program_.templates[index]) {
+            if (instruction.kind == HtmlInstruction::STATIC_HTML_CHUNK) {
+                if (!write(instruction.html)) return false;
+                continue;
+            }
+            SsrValue value;
+            const auto mark = used_;
+            if (!evaluate(program_.expressions[instruction.expression], row, value) ||
+                !render_value(instruction, value)) return false;
+            used_ = mark;
+        }
+        return true;
     }
 };
 
@@ -444,7 +961,10 @@ SsrCompiledView::SsrCompiledView(std::shared_ptr<const HtmlProgram> program)
     : program_(std::move(program)) {}
 
 size_t SsrCompiledView::static_html_chunk_count() const noexcept {
-    return program_->templates.front().size();
+    size_t count = 0;
+    for (const auto& code : program_->templates)
+        count += std::ranges::count(code, HtmlInstruction::STATIC_HTML_CHUNK, &HtmlInstruction::kind);
+    return count;
 }
 
 std::string_view SsrCompiledView::css() const noexcept { return program_->css; }
@@ -462,7 +982,43 @@ std::optional<SsgAssets> render_ssg(const SsrCompiledView& view) {
     const auto& program = *view.program_;
     if (!program.ssg) return std::nullopt;
     const auto& entry = program.templates.front();
-    return SsgAssets{entry.empty() ? std::string{} : entry.front().html, program.css, program.css_filename};
+    SsgAssets assets{{}, program.css, program.css_filename};
+    if (entry.empty()) return assets;
+    if (entry.size() == 1 && entry.front().kind == HtmlInstruction::STATIC_HTML_CHUNK) {
+        assets.html = entry.front().html;
+        return assets;
+    }
+    SsrBuffer out([](void* context, std::string_view bytes) noexcept {
+        try {
+            *static_cast<std::string*>(context) += bytes;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }, &assets.html);
+    SsrDataSource source;
+    std::vector<char> scratch;
+    for (;;) {
+        switch (render_ssr_stream(view, source, out)) {
+            case SsrRenderResult::Ok: return assets;
+            case SsrRenderResult::InvalidData: throw std::runtime_error("invalid SSG expression");
+            case SsrRenderResult::OutputRejected: throw std::runtime_error("SSG output allocation failed");
+            case SsrRenderResult::ScratchExhausted:
+                require(scratch.size() <= scratch.max_size() / 2, "SSG scratch allocation failed");
+                scratch.resize(scratch.empty() ? 8192 : scratch.size() * 2);
+                source.scratch = scratch;
+                assets.html.clear();
+                out.reset();
+                break;
+        }
+    }
+}
+
+SsrRenderResult render_ssr_stream(const SsrCompiledView& view, const SsrDataSource& data,
+                                  SsrBuffer& out) noexcept {
+    char local_scratch[4096];
+    auto scratch = data.scratch.empty() ? std::span(local_scratch).subspan(0) : data.scratch;
+    return HtmlRenderer(*view.program_, data, out, scratch).render();
 }
 
 } // namespace keel::view_backend
