@@ -668,15 +668,19 @@ TypeId Parser::parse_type_fragment() {
 
 TypeId Parser::parse_type() {
     const uint32_t start = cur().offset;
-    TypeId first = parse_primary_type();
-    if (!at(TokenKind::Pipe)) return first;
-
-    UnionType u;
-    u.members.push_back(first);
-    while (match(TokenKind::Pipe)) {
-        u.members.push_back(parse_primary_type());
+    TypeId type = parse_primary_type();
+    if (at(TokenKind::Pipe)) {
+        UnionType union_type;
+        union_type.members.push_back(type);
+        while (match(TokenKind::Pipe)) union_type.members.push_back(parse_primary_type());
+        type = ctx_.add_type({{start, cur().offset - start}, std::move(union_type)});
     }
-    return ctx_.add_type(TypeNode{Span{start, cur().offset - start}, std::move(u)});
+    if (!at(TokenKind::Bang)) return type;
+    diag_.error("E0121", cur().span(), "legacy error-union syntax `T ! E` was removed; use `Result[T, E]`");
+    advance();
+    (void)parse_primary_type();
+    while (match(TokenKind::Pipe)) (void)parse_primary_type();
+    return ctx_.add_type({{start, cur().offset - start}, ErrorType{}});
 }
 
 TypeId Parser::parse_return_type() {

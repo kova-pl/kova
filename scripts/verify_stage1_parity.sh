@@ -520,7 +520,19 @@ verify_format_roundtrip() {
 }
 
 verify_fmt() {
-    local source label
+    local source label compiler
+    local retired="$fixtures/neg_v1_legacy_error_union.keel"
+    for compiler in "$stage0" "$stage1"; do
+        if $stage0_only && [[ $compiler == "$stage1" ]]; then continue; fi
+        ((total += 1))
+        if ! "$compiler" fmt --check "$retired" >fmt.stdout 2>fmt.stderr &&
+            grep -Fq 'use `Result[T, E]`' fmt.stderr; then
+            printf 'PASS fmt retired error-union syntax (%s)\n' "${compiler##*/}"
+        else
+            printf 'FAIL fmt retired error-union syntax (%s)\n' "${compiler##*/}" >&2
+            ((failures += 1))
+        fi
+    done
     mkdir -- formatter
     for source in "$fixtures"/core_{m2,i39,i40}_*.keel \
         "$fixtures/core_i7_pos_annotations_comptime.keel" \
@@ -1132,6 +1144,7 @@ fi
 verify check "$fixtures/neg_import_cycle/a.keel" 1 E0150
 for source in "$fixtures"/neg_*.keel; do
     case "${source##*/}" in
+        neg_v1_legacy_error_union.keel) verify check "$source" 1 E0121 ;;
         neg_sema_immut.keel) verify check "$source" 1 E0203 ;;
         neg_sema_undef.keel) verify check "$source" 1 E0201 ;;
         neg_sema_type.keel) verify check "$source" 1 E0202 ;;

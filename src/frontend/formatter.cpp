@@ -815,6 +815,18 @@ std::optional<std::string> Formatter::format(const SourceFile& src, DiagEngine& 
     const auto tokens = Lexer(src, diagnostics).tokenize(&comments);
     if (diagnostics.has_errors()) return std::nullopt;
 
+    // A bang can start an expression, but cannot follow a type on the same
+    // logical line. Use the parser to recognize the retired type spelling.
+    if (std::ranges::any_of(tokens, [](const auto& token) { return token.kind == Kind::Bang; })) {
+        AstContext ast;
+        DiagEngine syntax;
+        (void)Parser(src, tokens, ast, syntax).parse_file();
+        for (const auto& diagnostic : syntax.diagnostics()) {
+            if (diagnostic.code != "E0121") continue;
+            diagnostics.error(diagnostic.code, diagnostic.span, diagnostic.message);
+            return std::nullopt;
+        }
+    }
     const auto pieces = build_pieces(src, tokens, comments);
     std::vector<size_t> matches;
     if (!validate_delimiters(pieces, diagnostics, &matches)) return std::nullopt;
