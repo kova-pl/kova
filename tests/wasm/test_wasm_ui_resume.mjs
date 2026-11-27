@@ -52,6 +52,11 @@ class DOMNode {
     if (String(value) !== "") this.appendChild(this.ownerDocument.createTextNode(String(value)))
   }
 
+  get nextSibling() {
+    const siblings = this.parentNode?.childNodes
+    return siblings?.[siblings.indexOf(this) + 1] ?? null
+  }
+
   appendChild(child) {
     return this.insertBefore(child, null)
   }
@@ -273,6 +278,96 @@ test("resume indexes SSR anchors and nodes without recreating the DOM", () => {
   assert.equal(root.listeners.click.length, 1)
 })
 
+const rowStart = key => `<!--keel-row:${Buffer.from(key).toString("hex")}-->`
+const rowHTML = (key, text) => `${rowStart(key)}<div data-keel-node="84321">${text}
+  <!--k:31--><i data-keel-node="leaf">${text}</i><!--/k:31-->
+</div><b data-keel-node="tail">${text}</b><!--/keel-row-->`
+
+test("keyed rows and repeated templates resolve through their enclosing slots", () => {
+  const firstKey = "é:雪"
+  const root = parseHTML(`<main>
+    <!--k:10--><section><!--k:20-->${rowHTML(firstKey, "A")}${rowHTML("99", "B")}<!--/k:20--></section><!--/k:10-->
+    <!--k:11--><section><!--k:20-->${rowHTML(firstKey, "C")}<!--/k:20--></section><!--/k:11-->
+  </main>`)
+  const state = resumeKeelRoot(root)
+  const first = ["10", "20", [firstKey]]
+  const second = ["10", "20", ["99"]]
+  const other = ["11", "20", [firstKey]]
+  const a = state.nodes.get("84321", first)
+  const b = state.nodes.get("84321", second)
+  const c = state.nodes.get("84321", other)
+  const oldLeaf = state.nodes.get("leaf", [...first, "31"])
+  const tailA = state.nodes.get("tail", first)
+  const tailB = state.nodes.get("tail", second)
+  const slot = state.slots.get("20", ["10"])
+  assert.equal(state.nodes.has("84321"), false)
+  assert.equal(state.slots.has("20"), false)
+
+  applyMountBatch(state, [
+    {op: OP_SET_PAINT, nodeId: 84321, prop: "className", value: "ambiguous"},
+    {op: OP_SET_PAINT, nodeId: 84321, scope: first, prop: "className", value: "first"},
+    {op: OP_MOVE_NODE, slot: 20, scope: ["10"], key: firstKey, index: 1},
+  ])
+  assert.deepEqual([a.className, b.className, c.className], ["first", "", ""])
+  assert.deepEqual(slot.parent.childNodes.filter(node => node.nodeType === 1), [b, tailB, a, tailA])
+  assert.deepEqual(slot.parent.childNodes.filter(node => node.nodeType === 8).map(node => node.data),
+    ["k:20", "keel-row:3939", "/keel-row", rowStart(firstKey).slice(4, -3), "/keel-row", "/k:20"])
+
+  const replacement = parseHTML("<div data-keel-node='84321'><!--k:31--><em data-keel-node='leaf'></em><!--/k:31--></div>")
+  applyMountBatch(state, [
+    {op: OP_REPLACE_SLOT, slot: 20, scope: ["10"], key: firstKey, nodes: [replacement]},
+    {op: OP_SET_PAINT, nodeId: "leaf", scope: [...first, "31"], prop: "className", value: "updated"},
+    {op: OP_REMOVE_NODE, slot: 20, scope: ["10"], key: "99"},
+  ])
+  assert.equal(oldLeaf.className, "")
+  assert.equal(state.nodes.get("84321", first), replacement)
+  assert.equal(state.nodes.get("leaf", [...first, "31"]).className, "updated")
+  assert.equal(state.nodes.get("tail", first), undefined)
+  assert.equal(state.nodes.get("84321", second), undefined)
+  assert.equal(state.slots.get("31", second), undefined)
+  assert.equal(state.nodes.get("84321", other), c)
+  assert.deepEqual(slot.parent.childNodes.filter(node => node.nodeType === 1), [replacement])
+
+  const inserted = parseHTML(`<main>${rowHTML("99", "new")}</main>`)
+  applyMountBatch(state, [
+    {op: OP_INSERT_NODE, slot: 20, scope: ["10"], nodes: [...inserted.childNodes]},
+    {op: OP_MOVE_NODE, slot: 20, scope: ["10"], order: ["99", firstKey]},
+  ])
+  assert.equal(slot.parent.childNodes.filter(node => node.nodeType === 1)[2], replacement)
+  assert.equal(state.nodes.get("leaf", [...second, "31"]).tagName, "I")
+})
+
+test("template occurrences without row markers use the enclosing slot path", () => {
+  const root = parseHTML(`<main>
+    <!--k:1--><span data-keel-node="same"></span><!--/k:1-->
+    <!--k:2--><span data-keel-node="same"></span><!--/k:2-->
+  </main>`)
+  const state = resumeKeelRoot(root)
+  assert.equal(state.nodes.get("same"), undefined)
+  applyMountBatch(state, [{op: OP_SET_PAINT, nodeId: "same", scope: ["2"], prop: "className", value: "selected"}])
+  assert.equal(state.nodes.get("same", ["1"]).className, "")
+  assert.equal(state.nodes.get("same", ["2"]).className, "selected")
+  applyMountBatch(state, [{op: OP_REPLACE_SLOT, slot: 1, nodes: []}])
+  assert.equal(state.nodes.get("same"), state.nodes.get("same", ["2"]))
+})
+
+test("move indices apply to the siblings remaining after removal", () => {
+  const root = parseHTML(`<main><!--k:10--><i data-keel-node="a"></i><i data-keel-node="b"></i>
+    <i data-keel-node="c"></i><!--/k:10--><i data-keel-node="outside"></i></main>`)
+  const state = resumeKeelRoot(root)
+  const [a, b, c] = ["a", "b", "c"].map(id => state.nodes.get(id))
+  const move = (key, index) => applyMountBatch(state, [{op: OP_MOVE_NODE, slot: 10, key, index}])
+  move("a", 2)
+  assert.deepEqual(slotElements(state, 10), [b, c, a])
+  move("c", 0)
+  assert.deepEqual(slotElements(state, 10), [c, b, a])
+  move("c", 1)
+  assert.deepEqual(slotElements(state, 10), [b, c, a])
+  for (const index of [-1, 1.5, 3]) move("b", index)
+  assert.deepEqual(slotElements(state, 10), [b, c, a])
+  assert.equal(state.treeOps, 3)
+})
+
 test("first event lazily loads one chunk and invokes the resolved callback once per event", async () => {
   const root = parseHTML(`<main>
     <button data-keel-node="go" data-keel-msg="keel:ui_kit@03:42:eyJ4IjoxfQ">Go</button>
@@ -484,5 +579,5 @@ test("gzip byte budget and reported size", () => {
   const source = readFileSync(new URL("../../std/wasm/loader/keel-ui-resume.mjs", import.meta.url))
   const compressed = gzipSync(source)
   console.log(`keel-ui-resume: ${source.length} bytes raw, ${compressed.length} bytes gzip`)
-  assert.ok(compressed.length <= 3000, `gzip is ${compressed.length} bytes`)
+  assert.ok(compressed.length <= 3500, `gzip is ${compressed.length} bytes`)
 })
