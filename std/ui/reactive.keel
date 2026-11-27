@@ -9,7 +9,11 @@ const NO_LINK: i32 = -1
 const NO_OWNER: u32 = 4294967295
 
 const NODE_SIGNAL: u8 = 0
+const NODE_MEMO: u8 = 1
 const CLEAN: u8 = 0
+const MAYBE_DIRTY: u8 = 1
+const DIRTY: u8 = 2
+const DISPOSED: u8 = 3
 
 enum ValueType {
     Int,
@@ -31,6 +35,28 @@ struct NodeHeader {
     next_owned: i32 = NO_LINK,
     value_type: ValueType,
     value_generation: u32,
+    computation: SlotKey = SlotKey { index: -1, generation: 0 },
+    checking: bool = false,
+    tracking_edge: i32 = NO_LINK,
+    prev_lost: i32 = NO_LINK,
+    next_lost: i32 = NO_LINK,
+}
+
+struct Edge {
+    src_node: i32,
+    dst_node: i32,
+    prev_sub: i32 = NO_LINK,
+    next_sub: i32 = NO_LINK,
+    prev_dep: i32 = NO_LINK,
+    next_dep: i32 = NO_LINK,
+    alive: bool = true,
+    seen_version: u64,
+    prev_tracking: i32,
+}
+
+struct Computation[T] {
+    compute: @no_suspend fn(ReactiveGraph, i64) -> T,
+    ctx: i64,
 }
 
 struct OwnerScope {
@@ -46,6 +72,7 @@ struct OwnerScope {
 struct GraphState {
     owner: i32 = NO_LINK,
     tracking: i32 = NO_LINK,
+    first_lost: i32 = NO_LINK,
 }
 
 trait ReactiveEq {
@@ -95,10 +122,16 @@ impl NodeHeader {
 pub struct ReactiveGraph {
     nodes: SlotMap[NodeHeader],
     owners: SlotMap[OwnerScope],
+    edges: SlotMap[Edge],
+    push_stack: Vec[i32],
     i64_slab: SlotMap[i64],
+    i64_computations: SlotMap[Computation[i64]],
     f64_slab: SlotMap[f64],
+    f64_computations: SlotMap[Computation[f64]],
     bool_slab: SlotMap[bool],
+    bool_computations: SlotMap[Computation[bool]],
     str_slab: SlotMap[String],
+    str_computations: SlotMap[Computation[String]],
     state: Vec[GraphState],
 }
 
@@ -109,10 +142,16 @@ impl ReactiveGraph {
         return ReactiveGraph {
             nodes: SlotMap[NodeHeader].create(),
             owners: SlotMap[OwnerScope].create(),
+            edges: SlotMap[Edge].create(),
+            push_stack: Vec[i32].create(),
             i64_slab: SlotMap[i64].create(),
+            i64_computations: SlotMap[Computation[i64]].create(),
             f64_slab: SlotMap[f64].create(),
+            f64_computations: SlotMap[Computation[f64]].create(),
             bool_slab: SlotMap[bool].create(),
+            bool_computations: SlotMap[Computation[bool]].create(),
             str_slab: SlotMap[String].create(),
+            str_computations: SlotMap[Computation[String]].create(),
             state: state,
         }
     }
@@ -121,18 +160,28 @@ impl ReactiveGraph {
     pub fn destroy(self) -> void {
         assert_msg(!self.is_in_compute_phase(), "cannot destroy a graph during compute")
         let ReactiveGraph {
-            nodes: nodes, owners: owners, i64_slab: i64_slab, f64_slab: f64_slab,
-            bool_slab: bool_slab, str_slab: str_slab, state: state,
+            nodes: nodes, owners: owners, edges: edges, push_stack: push_stack, state: state,
+            i64_slab: i64_slab, i64_computations: i64_computations,
+            f64_slab: f64_slab, f64_computations: f64_computations,
+            bool_slab: bool_slab, bool_computations: bool_computations,
+            str_slab: str_slab, str_computations: str_computations,
         } = self
         nodes.destroy()
         owners.destroy()
+        edges.destroy()
+        push_stack.destroy()
         i64_slab.destroy()
+        i64_computations.destroy()
         f64_slab.destroy()
+        f64_computations.destroy()
         bool_slab.destroy()
+        bool_computations.destroy()
         str_slab.destroy()
+        str_computations.destroy()
         state.destroy()
     }
 
+    @no_suspend pub fn active_edges(self) -> i64 { return self.edges.len() }
     @no_suspend pub fn active_nodes(self) -> i64 { return self.nodes.len() }
     @no_suspend pub fn active_owners(self) -> i64 { return self.owners.len() }
     @no_suspend pub fn is_in_compute_phase(self) -> bool {
@@ -207,7 +256,6 @@ impl ReactiveGraph {
         if !self.owners.contains_key(key) { return false }
         let root = link_index(key)
         let mut index = root
-        let mut state = self.state.index_get(0)
         // Postorder using the tree's own links for the traversal stack.
         while true {
             let mut owner = self.owner_at(index)
@@ -219,7 +267,11 @@ impl ReactiveGraph {
             while node_index != NO_LINK {
                 node_index = self.dispose_node(node_index)
             }
-            if state.owner == index { state.owner = owner.parent }
+            let mut state = self.state.index_get(0)
+            if state.owner == index {
+                state.owner = owner.parent
+                let _ = self.state.set(0, state)
+            }
             self.unlink_owner(owner)
             owner.disposed = true
             self.save_owner(index, owner)
@@ -227,31 +279,48 @@ impl ReactiveGraph {
             if index == root { break }
             index = owner.parent
         }
-        let _ = self.state.set(0, state)
         return true
     }
 
     @no_suspend fn release_value(self, node: NodeHeader) -> void {
         let key = node.value_key()
         match node.value_type {
-            .Int => { let _ = self.i64_slab.remove(key) },
-            .Float => { let _ = self.f64_slab.remove(key) },
-            .Bool => { let _ = self.bool_slab.remove(key) },
+            .Int => {
+                let _ = self.i64_slab.remove(key)
+                if node.kind == NODE_MEMO { let _ = self.i64_computations.remove(node.computation) }
+            },
+            .Float => {
+                let _ = self.f64_slab.remove(key)
+                if node.kind == NODE_MEMO { let _ = self.f64_computations.remove(node.computation) }
+            },
+            .Bool => {
+                let _ = self.bool_slab.remove(key)
+                if node.kind == NODE_MEMO { let _ = self.bool_computations.remove(node.computation) }
+            },
             .Str => {
                 let _ = self.str_slab.set(key, "")
                 let _ = self.str_slab.remove(key)
+                if node.kind == NODE_MEMO { let _ = self.str_computations.remove(node.computation) }
             },
         }
     }
 
     @no_suspend fn dispose_node(self, index: i32) -> i32 {
-        let key = linked_slot(self.nodes, index)
-        let node = self.nodes.get(key) orelse {
-            assert_msg(false, "missing owned reactive node")
-            return NO_LINK
+        let node = self.node_at(index)
+        self.unlink_lost(index)
+        self.clear_dependencies(index)
+        let mut edge_index = self.node_at(index).first_sub_edge
+        while edge_index != NO_LINK {
+            let edge = self.edge_at(edge_index)
+            self.unlink_edge(edge_index)
+            self.defer_lost_dependency(edge.dst_node)
+            edge_index = edge.next_sub
         }
+        let mut disposed = self.node_at(index)
+        disposed.state = DISPOSED
+        self.save_node(index, disposed)
         self.release_value(node)
-        let _ = self.nodes.remove(key)
+        let _ = self.nodes.remove(graph_slot(index as u32, node.generation))
         return node.next_owned
     }
 
@@ -289,6 +358,7 @@ impl ReactiveGraph {
     @no_suspend fn read_signal[T](self, handle: SignalHandle, slab: SlotMap[T], value_type: ValueType) -> Option[T] {
         let node = self.nodes.get(graph_slot(handle.idx, handle.generation)) orelse { return None }
         if node.kind != NODE_SIGNAL || node.value_type != value_type { return None }
+        self.track_read(handle.idx as i32, node)
         return slab.get(node.value_key())
     }
 
@@ -306,6 +376,7 @@ impl ReactiveGraph {
         let _ = slab.set(node.value_key(), value)
         node.version += 1
         let _ = self.nodes.set(key, node)
+        self.invalidate_subscribers(handle.idx as i32)
         return true
     }
 
@@ -356,4 +427,354 @@ impl ReactiveGraph {
     @no_suspend pub fn set_str(self, handle: SignalHandle, value: String) -> bool {
         return self.write_signal(handle, self.str_slab, ValueType.Str, value)
     }
+}
+
+impl ReactiveGraph {
+    @no_suspend fn node_at(self, index: i32) -> NodeHeader {
+        return self.nodes.get(linked_slot(self.nodes, index)) orelse {
+            assert_msg(false, "missing reactive node")
+            NodeHeader { kind: NODE_SIGNAL, value_type: ValueType.Int, value_slot: 0, value_generation: 0 }
+        }
+    }
+
+    @no_suspend fn save_node(self, index: i32, node: NodeHeader) -> void {
+        let _ = self.nodes.set(graph_slot(index as u32, node.generation), node)
+    }
+
+    @no_suspend fn edge_at(self, index: i32) -> Edge {
+        return self.edges.get(linked_slot(self.edges, index)) orelse {
+            assert_msg(false, "missing reactive edge")
+            Edge { src_node: NO_LINK, dst_node: NO_LINK, seen_version: 0, prev_tracking: NO_LINK }
+        }
+    }
+
+    @no_suspend fn save_edge(self, index: i32, edge: Edge) -> void {
+        let _ = self.edges.set(linked_slot(self.edges, index), edge)
+    }
+
+    @no_suspend fn link_edge(self, src_index: i32, dst_index: i32) -> i32 {
+        let mut src = self.node_at(src_index)
+        let mut dst = self.node_at(dst_index)
+        let edge = Edge {
+            src_node: src_index,
+            dst_node: dst_index,
+            next_sub: src.first_sub_edge,
+            next_dep: dst.first_dep_edge,
+            seen_version: src.version,
+            prev_tracking: src.tracking_edge,
+        }
+        let index = link_index(self.edges.insert(edge))
+        if edge.next_sub != NO_LINK {
+            let mut next = self.edge_at(edge.next_sub)
+            next.prev_sub = index
+            self.save_edge(edge.next_sub, next)
+        }
+        if edge.next_dep != NO_LINK {
+            let mut next = self.edge_at(edge.next_dep)
+            next.prev_dep = index
+            self.save_edge(edge.next_dep, next)
+        }
+        src.first_sub_edge = index
+        dst.first_dep_edge = index
+        self.save_node(src_index, src)
+        self.save_node(dst_index, dst)
+        return index
+    }
+
+    @no_suspend fn unlink_edge(self, index: i32) -> void {
+        let mut edge = self.edge_at(index)
+        if edge.prev_sub == NO_LINK {
+            let mut src = self.node_at(edge.src_node)
+            src.first_sub_edge = edge.next_sub
+            self.save_node(edge.src_node, src)
+        } else {
+            let mut prev = self.edge_at(edge.prev_sub)
+            prev.next_sub = edge.next_sub
+            self.save_edge(edge.prev_sub, prev)
+        }
+        if edge.next_sub != NO_LINK {
+            let mut next = self.edge_at(edge.next_sub)
+            next.prev_sub = edge.prev_sub
+            self.save_edge(edge.next_sub, next)
+        }
+        if edge.prev_dep == NO_LINK {
+            let mut dst = self.node_at(edge.dst_node)
+            dst.first_dep_edge = edge.next_dep
+            self.save_node(edge.dst_node, dst)
+        } else {
+            let mut prev = self.edge_at(edge.prev_dep)
+            prev.next_dep = edge.next_dep
+            self.save_edge(edge.prev_dep, prev)
+        }
+        if edge.next_dep != NO_LINK {
+            let mut next = self.edge_at(edge.next_dep)
+            next.prev_dep = edge.prev_dep
+            self.save_edge(edge.next_dep, next)
+        }
+        let key = linked_slot(self.edges, index)
+        edge.alive = false
+        let _ = self.edges.set(key, edge)
+        let _ = self.edges.remove(key)
+    }
+
+    @no_suspend fn clear_dependencies(self, index: i32) -> void {
+        let mut edge_index = self.node_at(index).first_dep_edge
+        while edge_index != NO_LINK {
+            let next = self.edge_at(edge_index).next_dep
+            self.unlink_edge(edge_index)
+            edge_index = next
+        }
+    }
+
+    @no_suspend fn track_read(self, index: i32, node: NodeHeader) -> void {
+        let tracking = self.state.index_get(0).tracking
+        if tracking == NO_LINK { return }
+        if node.tracking_edge != NO_LINK && self.edge_at(node.tracking_edge).dst_node == tracking {
+            return
+        }
+        let edge = self.link_edge(index, tracking)
+        let mut src = self.node_at(index)
+        src.tracking_edge = edge
+        self.save_node(index, src)
+    }
+
+    // Nested pulls restore the outer compute's per-source read markers.
+    @no_suspend fn finish_tracking(self, index: i32, previous: i32) -> void {
+        let mut edge_index = self.node_at(index).first_dep_edge
+        while edge_index != NO_LINK {
+            let edge = self.edge_at(edge_index)
+            let mut src = self.node_at(edge.src_node)
+            src.tracking_edge = edge.prev_tracking
+            self.save_node(edge.src_node, src)
+            edge_index = edge.next_dep
+        }
+        let mut state = self.state.index_get(0)
+        state.tracking = previous
+        let _ = self.state.set(0, state)
+    }
+
+    @no_suspend fn mark_dirty(self, index: i32, state: u8) -> void {
+        let mut node = self.node_at(index)
+        if node.state >= state { return }
+        if node.state == CLEAN { self.push_stack.push(index) }
+        node.state = state
+        self.save_node(index, node)
+    }
+
+    @no_suspend fn mark_subscribers(self, index: i32, state: u8) -> void {
+        let mut edge_index = self.node_at(index).first_sub_edge
+        while edge_index != NO_LINK {
+            let edge = self.edge_at(edge_index)
+            self.mark_dirty(edge.dst_node, state)
+            edge_index = edge.next_sub
+        }
+    }
+
+    @no_suspend fn propagate_dirty(self) -> void {
+        while !self.push_stack.is_empty() {
+            let index = self.push_stack.pop() orelse NO_LINK
+            self.mark_subscribers(index, MAYBE_DIRTY)
+        }
+    }
+
+    @no_suspend fn invalidate_subscribers(self, index: i32) -> void {
+        self.mark_subscribers(index, DIRTY)
+        self.propagate_dirty()
+    }
+
+    // Removing an owner only visits its scopes, nodes, and incident edges.
+    // Propagation from surviving subscribers is deferred until the next pull.
+    @no_suspend fn defer_lost_dependency(self, index: i32) -> void {
+        let mut state = self.state.index_get(0)
+        let mut node = self.node_at(index)
+        if state.first_lost == index || node.prev_lost != NO_LINK { return }
+        node.next_lost = state.first_lost
+        if state.first_lost != NO_LINK {
+            let mut first = self.node_at(state.first_lost)
+            first.prev_lost = index
+            self.save_node(state.first_lost, first)
+        }
+        state.first_lost = index
+        self.save_node(index, node)
+        let _ = self.state.set(0, state)
+    }
+
+    @no_suspend fn unlink_lost(self, index: i32) -> void {
+        let mut state = self.state.index_get(0)
+        let mut node = self.node_at(index)
+        if node.prev_lost != NO_LINK {
+            let mut prev = self.node_at(node.prev_lost)
+            prev.next_lost = node.next_lost
+            self.save_node(node.prev_lost, prev)
+        } else {
+            if state.first_lost != index { return }
+            state.first_lost = node.next_lost
+            let _ = self.state.set(0, state)
+        }
+        if node.next_lost != NO_LINK {
+            let mut next = self.node_at(node.next_lost)
+            next.prev_lost = node.prev_lost
+            self.save_node(node.next_lost, next)
+        }
+        node.prev_lost = NO_LINK
+        node.next_lost = NO_LINK
+        self.save_node(index, node)
+    }
+
+    @no_suspend fn propagate_lost_dependencies(self) -> void {
+        let mut index = self.state.index_get(0).first_lost
+        while index != NO_LINK {
+            self.unlink_lost(index)
+            self.mark_dirty(index, DIRTY)
+            index = self.state.index_get(0).first_lost
+        }
+        self.propagate_dirty()
+    }
+
+    @no_suspend fn dependencies_changed(self, first_edge: i32) -> bool {
+        let mut edge_index = first_edge
+        while edge_index != NO_LINK {
+            let edge = self.edge_at(edge_index)
+            self.refresh_memo(edge.src_node)
+            if self.node_at(edge.src_node).version != edge.seen_version { return true }
+            edge_index = edge.next_dep
+        }
+        return false
+    }
+
+    @no_suspend fn refresh_memo(self, index: i32) -> void {
+        let mut node = self.node_at(index)
+        if node.kind != NODE_MEMO || node.state == CLEAN { return }
+        assert_msg(!node.checking, "cycle in reactive memo dependencies")
+        node.checking = true
+        self.save_node(index, node)
+        if node.state == DIRTY || self.dependencies_changed(node.first_dep_edge) {
+            self.recompute(index, node)
+        }
+        node = self.node_at(index)
+        node.state = CLEAN
+        node.checking = false
+        self.save_node(index, node)
+    }
+
+    @no_suspend fn recompute(self, index: i32, node: NodeHeader) -> void {
+        self.clear_dependencies(index)
+        let mut state = self.state.index_get(0)
+        let previous = state.tracking
+        state.tracking = index
+        let _ = self.state.set(0, state)
+        let changed = match node.value_type {
+            .Int => self.compute_value(node, self.i64_slab, self.i64_computations),
+            .Float => self.compute_value(node, self.f64_slab, self.f64_computations),
+            .Bool => self.compute_value(node, self.bool_slab, self.bool_computations),
+            .Str => self.compute_value(node, self.str_slab, self.str_computations),
+        }
+        self.finish_tracking(index, previous)
+        if changed {
+            let mut current = self.node_at(index)
+            current.version += 1
+            self.save_node(index, current)
+            self.invalidate_subscribers(index)
+        }
+    }
+
+    @no_suspend fn compute_value[T: ReactiveEq](
+        self, node: NodeHeader, slab: SlotMap[T], computations: SlotMap[Computation[T]],
+    ) -> bool {
+        let op = computations.get(node.computation) orelse { return false }
+        let key = node.value_key()
+        let old = slab.get(key) orelse { return false }
+        let compute = op.compute
+        let value = compute(self, op.ctx)
+        if node.version != 0 && old.reactive_equal(value) { return false }
+        let _ = slab.set(key, value)
+        return true
+    }
+
+    @no_suspend fn create_memo_value[T](
+        self, slab: SlotMap[T], value_type: ValueType, initial: T,
+        computations: SlotMap[Computation[T]], op: Computation[T],
+    ) -> MemoHandle {
+        assert_msg(!self.is_in_compute_phase(), "cannot create a memo during compute")
+        let slot = slab.insert(initial)
+        let key = self.insert_node(NodeHeader {
+            kind: NODE_MEMO,
+            state: DIRTY,
+            version: 0,
+            value_type: value_type,
+            value_slot: slot.index as u32,
+            value_generation: slot.generation as u32,
+            computation: computations.insert(op),
+        })
+        return MemoHandle { idx: key.index as u32, generation: key.generation as u32 }
+    }
+
+    @no_suspend fn read_memo[T](self, handle: MemoHandle, slab: SlotMap[T], value_type: ValueType) -> Option[T] {
+        let key = graph_slot(handle.idx, handle.generation)
+        let node = self.nodes.get(key) orelse { return None }
+        if node.kind != NODE_MEMO || node.value_type != value_type { return None }
+        if !self.is_in_compute_phase() { self.propagate_lost_dependencies() }
+        let index = handle.idx as i32
+        self.refresh_memo(index)
+        self.track_read(index, self.node_at(index))
+        return slab.get(node.value_key())
+    }
+}
+
+
+// Use named compute functions with explicit context to keep the update path
+// free of closure allocation. Reads of signals and memos track automatically.
+impl ReactiveGraph {
+    @no_suspend pub fn create_memo(
+        self, compute: @no_suspend fn(ReactiveGraph, i64) -> i64, ctx: i64,
+    ) -> MemoHandle {
+        return self.create_memo_value(
+            self.i64_slab, ValueType.Int, 0, self.i64_computations,
+            Computation[i64] { compute: compute, ctx: ctx },
+        )
+    }
+
+    @no_suspend pub fn create_memo_f64(
+        self, compute: @no_suspend fn(ReactiveGraph, i64) -> f64, ctx: i64,
+    ) -> MemoHandle {
+        return self.create_memo_value(
+            self.f64_slab, ValueType.Float, 0.0, self.f64_computations,
+            Computation[f64] { compute: compute, ctx: ctx },
+        )
+    }
+
+    @no_suspend pub fn create_memo_bool(
+        self, compute: @no_suspend fn(ReactiveGraph, i64) -> bool, ctx: i64,
+    ) -> MemoHandle {
+        return self.create_memo_value(
+            self.bool_slab, ValueType.Bool, false, self.bool_computations,
+            Computation[bool] { compute: compute, ctx: ctx },
+        )
+    }
+
+    @no_suspend pub fn create_memo_str(
+        self, compute: @no_suspend fn(ReactiveGraph, i64) -> String, ctx: i64,
+    ) -> MemoHandle {
+        return self.create_memo_value(
+            self.str_slab, ValueType.Str, "", self.str_computations,
+            Computation[String] { compute: compute, ctx: ctx },
+        )
+    }
+
+    @no_suspend pub fn pull_memo(self, handle: MemoHandle) -> Option[i64] {
+        return self.read_memo(handle, self.i64_slab, ValueType.Int)
+    }
+
+    @no_suspend pub fn pull_memo_f64(self, handle: MemoHandle) -> Option[f64] {
+        return self.read_memo(handle, self.f64_slab, ValueType.Float)
+    }
+
+    @no_suspend pub fn pull_memo_bool(self, handle: MemoHandle) -> Option[bool] {
+        return self.read_memo(handle, self.bool_slab, ValueType.Bool)
+    }
+
+    @no_suspend pub fn pull_memo_str(self, handle: MemoHandle) -> Option[String] {
+        return self.read_memo(handle, self.str_slab, ValueType.Str)
+    }
+
 }
