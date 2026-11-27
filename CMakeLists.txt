@@ -467,9 +467,21 @@ target_link_libraries(keel_codegen PRIVATE keel_build)
 keel_enable_warnings(keel_build)
 
 # 6. driver: CLI pipeline orchestration (check / build / run / fmt / init)
-add_library(keel_obs STATIC src/obs/obs_client.cpp)
+add_library(keel_obs STATIC
+    src/obs/obs_client.cpp
+    src/obs/mtls_transport.cpp
+    src/obs/obsd_server.cpp
+)
 target_include_directories(keel_obs PUBLIC include)
+if(WIN32)
+    target_link_libraries(keel_obs PRIVATE ws2_32)
+else()
+    target_link_libraries(keel_obs PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+endif()
 keel_enable_warnings(keel_obs)
+add_executable(keel-obsd src/obs/obsd_main.cpp)
+target_link_libraries(keel-obsd PRIVATE keel_obs ${CMAKE_DL_LIBS})
+keel_enable_warnings(keel-obsd)
 add_library(keel_driver STATIC src/driver/driver.cpp src/driver/loader.cpp src/driver/host_process.cpp
     src/driver/stage1_bridge.cpp src/driver/obs_tool.cpp src/driver/governance_tool.cpp)
 target_link_libraries(keel_driver PUBLIC keel_codegen keel_build keel_comptime PRIVATE keel_obs)
@@ -549,6 +561,7 @@ add_custom_target(keelc ALL
     VERBATIM
 )
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
+install(TARGETS keel-obsd RUNTIME DESTINATION bin)
 install(FILES "$<TARGET_FILE:keel_rt>" DESTINATION lib RENAME libkeel_rt.a)
 install(FILES "$<TARGET_FILE:keel_rt_compact>" DESTINATION lib RENAME libkeel_rt_compact.a)
 install(FILES "$<TARGET_FILE:keel_rt_obs_stub>" DESTINATION lib RENAME libkeel_rt_obs_stub.a)
@@ -756,6 +769,13 @@ add_test(NAME keelc_ephemeral_probe_tests COMMAND keelc_ephemeral_probe_tests
     "${CMAKE_CURRENT_BINARY_DIR}/ephemeral-probe-tests" "${_keel_public_exe}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/rfc6_p1_sensitive_anchors.keel")
 add_test(NAME keelc_obs_client_cursor_tests COMMAND keelc_obs_client_cursor_tests "${_keel_public_exe}")
+
+if(UNIX)
+    add_executable(keelc_obsd_mtls_tests tests/test_obsd_mtls.cpp)
+    target_link_libraries(keelc_obsd_mtls_tests PRIVATE keel_obs keel_rt_obs_stub Threads::Threads)
+    keel_enable_warnings(keelc_obsd_mtls_tests)
+    add_test(NAME keelc_obsd_mtls_tests COMMAND keelc_obsd_mtls_tests)
+endif()
 
 add_executable(keelc_runtime_tests tests/test_runtime.cpp)
 target_link_libraries(keelc_runtime_tests PRIVATE keel_rt)
