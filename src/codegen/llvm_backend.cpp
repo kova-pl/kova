@@ -26,6 +26,9 @@
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DIBuilder.h>
+#include <llvm/Object/Archive.h>
+#include <llvm/Object/Wasm.h>
+#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
@@ -4550,6 +4553,44 @@ std::string wasm_runtime_pack(std::string_view target_triple, std::string_view p
     if (!triple.isWasm()) return {};
     return find_wasm_archive("libkeel_rt_" + std::string(pack) + (triple.isArch64Bit() ? "_wasm64" : "_wasm32")
                              + (pic ? "_pic.a" : ".a"));
+}
+
+bool append_wasm_archive_exports(const std::string& path, std::vector<std::string>& libraries,
+                                 std::string& error) {
+    auto buffer = llvm::MemoryBuffer::getFile(path);
+    if (!buffer) {
+        error = path + ": " + buffer.getError().message();
+        return false;
+    }
+    auto archive = llvm::object::Archive::create((*buffer)->getMemBufferRef());
+    if (!archive) {
+        error = llvm::toString(archive.takeError());
+        return false;
+    }
+    std::set<std::string> exports;
+    llvm::Error children_error = llvm::Error::success();
+    for (const auto& child : (*archive)->children(children_error)) {
+        auto binary = child.getAsBinary();
+        if (!binary) {
+            error = llvm::toString(binary.takeError());
+            llvm::consumeError(std::move(children_error));
+            return false;
+        }
+        const auto* object = llvm::dyn_cast<llvm::object::WasmObjectFile>(binary->get());
+        if (!object) continue;
+        for (const auto& symbol : object->symbols()) {
+            const auto& wasm = object->getWasmSymbol(symbol);
+            if (!wasm.isDefined() || wasm.isBindingLocal() || wasm.isHidden()) continue;
+            exports.insert(wasm.Info.Name.str());
+        }
+    }
+    if (children_error) {
+        error = llvm::toString(std::move(children_error));
+        return false;
+    }
+    for (const auto& name : exports) libraries.push_back("--export-if-defined=" + name);
+    libraries.push_back(path);
+    return true;
 }
 
 void append_wasm_runtime_libraries(std::string_view target_triple, std::vector<std::string>& libraries) {

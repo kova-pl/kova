@@ -80,6 +80,9 @@ struct CodegenTimings {
 [[nodiscard]] std::string wasm_runtime_library(std::string_view target_triple);
 [[nodiscard]] std::string wasm_runtime_pack(std::string_view target_triple,
                                             std::string_view pack, bool pic);
+// Archive members are lazy. Explicitly root only the default-visibility runtime ABI.
+[[nodiscard]] bool append_wasm_archive_exports(const std::string& path, std::vector<std::string>& libraries,
+                                               std::string& error);
 void append_wasm_runtime_libraries(std::string_view target_triple, std::vector<std::string>& libraries);
 [[nodiscard]] bool infer_wasm_chunk_effects(const ir::IrModule& program, std::string_view target,
                                           KirModuleContracts& contracts, std::string& error);

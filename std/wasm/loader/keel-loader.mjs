@@ -38,6 +38,8 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
     ex.__wasm_call_ctors?.()
     live[id] = ex
     if (id.startsWith("keel:keel_rt_")) Object.assign(rtEnv, ex)
+    if (id.startsWith("keel:std.")) for (const name in ex)
+      if (/^keel_(bytes|collection|typed_buf|cold_err|json)_/.test(name)) rtEnv[name] = ex[name]
     if (id.startsWith("keel:keel_rt_core@")) runtime = ex
   }
 

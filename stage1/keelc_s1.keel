@@ -29,7 +29,8 @@ import fmt_layout
 
 extern "c" fn keel_backend_set_global_cache_dir(path: String)
 extern "c" fn keel_host_wasm_chunks(project: i64, input: String, target: String, opt: i64,
-                                  output: String, emit: i64) -> i64
+                                  output: String, emit: i64, manifest: String, base_url: String,
+                                  wasm_debug: i64) -> i64
 extern "c" fn keel_host_set_pointer_width(width: i64) -> i64
 extern "c" fn keel_rt_set_env(name: String, value: String)
 extern "c" fn keel_host_frontend_begin(project: i64, options_key: String) -> i64
@@ -306,6 +307,8 @@ struct CliOptions {
     target: String,
     wasm_chunks: String,
     wasm_debug: bool,
+    wasm_static_manifest: String,
+    wasm_base_url: String,
     definitions: i64,
     libraries: i64,
     opt_level: i64,
@@ -342,6 +345,8 @@ fn print_usage() {
     println("  cache [info|gc|verify|clean] [--global-cache-dir <dir>] [--format=json]")
     println("  lsp, inspect, init, fetch, bindgen")
     println("  emit-header <file> -o <header>")
+    println("Use keelc wasm pack-base --target=wasm32-unknown-unknown --out <dir> [--base-url=<url>] [--include=all|core,...].")
+    println("Layered WASM options: --wasm-static-manifest=<path>, --wasm-base-url=<url>, --wasm-debug.")
     println("Optimization: -O0 (default), -O2, -O3, -Os, -Oz, or --release.")
     println("Telemetry: --timings (or --time-report); add --format=json for JSON.")
 }
@@ -431,7 +436,7 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
     let mut opts: CliOptions = CliOptions {
         input: "", output: "", kir_path: "", object_path: "", header_path: "",
         global_cache_dir: "",
-        graph: "", target: "", wasm_chunks: "single", wasm_debug: false, definitions: buf_new(), libraries: buf_new(),
+        graph: "", target: "", wasm_chunks: "single", wasm_debug: false, wasm_static_manifest: "", wasm_base_url: "", definitions: buf_new(), libraries: buf_new(),
         opt_level: -1, coro_mode: "", sanitize_mem: false, args_start: argc, emit_bmeta: false, emit_llvm: false,
         emit_sema_json: false, json_diagnostics: false, timings: false, verify_llvm: false,
         syntax_only: false, dump_ast: false,
@@ -491,6 +496,10 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
             opts.opt_level = 5
         } else if str_eq(arg, "--wasm-debug") {
             opts.wasm_debug = true
+        } else if str_starts_with(arg, "--wasm-static-manifest=") && str_len(arg) > 23 {
+            opts.wasm_static_manifest = option_value(arg, 23)
+        } else if str_starts_with(arg, "--wasm-base-url=") && str_len(arg) > 16 {
+            opts.wasm_base_url = option_value(arg, 16)
         } else if str_eq(arg, "--sanitize=mem") && (str_eq(command, "run") || str_eq(command, "test")) {
             opts.sanitize_mem = true
         } else if str_starts_with(arg, "--coro-mode=") {
@@ -689,6 +698,9 @@ fn debug_object_path(project: i64, output: String) -> String {
 
 fn compile_target(command: String, opts: CliOptions, project: i64, input: String, timings: i64) -> i64 {
     let testing: bool = str_eq(command, "test")
+    if wasm_target(opts.target) && !str_eq(opts.kir_path, "") {
+        unsafe { keel_rt_set_env("KEEL_KIR_LOCS", "1") }
+    }
     // Forward the Tier 4 coroutine mode to the embedded LLVM backend. The
     // backend resolves `auto` from the optimization level.
     unsafe { keel_rt_set_env("KEEL_CORO_MODE", opts.coro_mode) }
@@ -708,7 +720,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
     if opts.syntax_only { return 0 }
     if str_eq(opts.wasm_chunks, "layered") && !(opts.emit_bmeta && str_eq(command, "check")) {
         return unsafe { keel_host_wasm_chunks(project, input, opts.target, opts.opt_level,
-            opts.output, flag(str_eq(command, "build"))) }
+            opts.output, flag(str_eq(command, "build")), opts.wasm_static_manifest, opts.wasm_base_url, flag(opts.wasm_debug)) }
     }
 
     if !str_eq(opts.kir_path, "") && unsafe { keel_write_file(opts.kir_path, kir) } != 0 {
@@ -807,6 +819,11 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
         print_usage()
         return 2
     }
+    if (!str_eq(opts.wasm_static_manifest, "") && !str_eq(opts.wasm_chunks, "layered")) ||
+        (!str_eq(opts.wasm_base_url, "") && str_eq(opts.wasm_static_manifest, "")) {
+        cli_error("--wasm-static-manifest requires layered WASM and --wasm-base-url requires a manifest")
+        return 2
+    }
     if wasm_target(opts.target) && (opts.shared || str_eq(command, "run") || str_eq(command, "test")) {
         cli_error("use keelc build with a WebAssembly target and run the output in a WebAssembly host")
         return 2
@@ -893,7 +910,7 @@ fn main() -> i64 {
     if str_eq(command, "init") || str_eq(command, "fetch") || str_eq(command, "bindgen") ||
         str_eq(command, "fmt") || str_eq(command, "lint") || str_eq(command, "doc") ||
         str_eq(command, "inspect") || str_eq(command, "lsp") || str_eq(command, "tidy") ||
-        str_eq(command, "cache") {
+        str_eq(command, "cache") || str_eq(command, "wasm") {
         return unsafe { keel_host_dispatch_current_tool(argc) }
     }
     print_usage()
