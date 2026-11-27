@@ -1606,6 +1606,23 @@ SemaResult Checker::check(const FileAst& file) {
 bool Checker::pure_field_default(ExprId id) const {
     if (!id.valid()) return true;
     const auto& node = ast_.exprs.get(id.index);
+    const auto integer_zero = [&](const auto& self, ExprId value) -> bool {
+        if (!value.valid()) return false;
+        const auto& kind = ast_.exprs.get(value.index).kind;
+        if (const auto* literal = std::get_if<IntExpr>(&kind)) {
+            const auto parsed = parse_integer_magnitude(literal->text);
+            return parsed.error == std::errc{} && parsed.magnitude == 0;
+        }
+        if (const auto* constant = std::get_if<ConstantExpr>(&kind)) {
+            const auto* number = std::get_if<int64_t>(&constant->value);
+            return number && *number == 0;
+        }
+        if (const auto* unary = std::get_if<UnaryExpr>(&kind);
+            unary && (unary->op == TokenKind::Minus || unary->op == TokenKind::Plus)) {
+            return self(self, unary->operand);
+        }
+        return false;
+    };
     return std::visit(
         [&](const auto& e) -> bool {
             using T = std::decay_t<decltype(e)>;
@@ -1625,10 +1642,16 @@ bool Checker::pure_field_default(ExprId id) const {
                 const auto path = join_path(e.path);
                 return constants_.contains(path) || lookup_type(path).has_value();
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+                if (e.op == TokenKind::KwTry) return false;
                 return pure_field_default(e.operand);
             } else if constexpr (std::is_same_v<T, CastExpr>) {
                 return pure_field_default(e.expr);
             } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+                if (e.op == TokenKind::PlusPlus) return false;
+                if ((e.op == TokenKind::Slash || e.op == TokenKind::Percent) &&
+                    integer_zero(integer_zero, e.rhs)) {
+                    return false;
+                }
                 return pure_field_default(e.lhs) && pure_field_default(e.rhs);
             } else if constexpr (std::is_same_v<T, IndexExpr>) {
                 return pure_field_default(e.base) && pure_field_default(e.index);
@@ -1674,6 +1697,10 @@ bool Checker::pure_field_default(ExprId id) const {
                     std::ranges::all_of(e.fields, [&](const auto& field) {
                         return pure_field_default(field.value);
                     });
+            } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
+                return std::ranges::all_of(e.elems, [&](auto element) {
+                    return pure_field_default(element);
+                });
             }
             return false;
         },

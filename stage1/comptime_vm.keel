@@ -1284,9 +1284,23 @@ fn comptime_struct_literal(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, ty: i
     }
     let _close: bool = expect_kind(st, 125, "`}` after comptime struct literal")
     let mut j: i64 = 0
+    let infos: i64 = ivec_get(aggregate_entry(st, ty), 12)
     while j < count {
         if ivec_get(seen, j) == 0 {
-            comptime_fail(vm, pos, "E0811", "missing comptime field `" ++ svec_get(names, j) ++ "` on `" ++ aggregate_name(st, ty) ++ "`")
+            let info: i64 = ivec_get(infos, j)
+            if info != 0 && ivec_get(info, 1) >= 0 {
+                let saved: i64 = cur_pos(st)
+                set_pos(st, ivec_get(info, 1))
+                let default: ComptimeValue = comptime_expression(vm, frame, 1, true, depth + 1)
+                set_pos(st, saved)
+                if read_state_cell(vm.failed) == 0 {
+                    let coerced: ComptimeValue = comptime_coerce(vm, pos, ivec_get(types, j), default)
+                    comptime_elem_set(st, node, j, coerced)
+                    ivec_set(seen, j, 2)
+                }
+            } else {
+                comptime_fail(vm, pos, "E0811", "missing comptime field `" ++ svec_get(names, j) ++ "` on `" ++ aggregate_name(st, ty) ++ "`")
+            }
         }
         j += 1
     }
@@ -1726,6 +1740,10 @@ fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: 
     }
     if consume_kw(st, "try") {
         let value: ComptimeValue = comptime_primary(vm, frame, enabled, depth + 1)
+        if enabled && aggregate_kind(st, value.ty) != 5 {
+            comptime_fail(vm, pos, "E0814", "`try` requires a `Result` operand")
+            return comptime_void()
+        }
         if enabled && value.result == 2 { write_state_cell(frame.transfer, 1) }
         if value.result == 1 { return comptime_node_value(st, value) }
         return value
