@@ -1061,7 +1061,8 @@ void Checker::specialize_trait_impls(SemTypeId receiver) {
             for (auto bound : param.bounds) {
                 const auto trait = resolve_trait(bound);
                 const auto name = res_.types.nominal_name(found->second);
-                if (!std::ranges::any_of(res_.impl_heads, [&](const auto& head) {
+                if (!has_definition_bound(found->second, trait) &&
+                    !std::ranges::any_of(res_.impl_heads, [&](const auto& head) {
                         return head.trait == trait && impl_heads_overlap(head.receiver, name);
                     }) && !std::ranges::any_of(external_impls_, [&](const auto& head) {
                         return head.trait == trait && impl_heads_overlap(head.receiver, name);

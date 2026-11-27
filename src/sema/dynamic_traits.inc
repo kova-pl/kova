@@ -1,5 +1,6 @@
 bool Checker::implements_bound(SemTypeId type, const std::string& trait) const {
     if (trait.empty()) return false;
+    if (has_definition_bound(type, trait)) return true;
     const auto nominal = res_.types.nominal_name(type);
     if (const auto found = trait_impls_.find(trait);
         found != trait_impls_.end() && found->second.contains(res_.types.mangle(type))) return true;
@@ -149,6 +150,8 @@ bool Checker::check_dynamic_coercion(SemTypeId destination, SemTypeId operand, S
     const auto dynamic = std::get<DynTraitSem>(res_.types.get(destination).kind);
     auto concrete = operand;
     if (res_.types.is_heap_ref(concrete)) concrete = std::get<HeapRefSem>(res_.types.get(concrete).kind).inner;
+    if (checking_generic_definition_ && res_.types.is_symbolic(concrete))
+        specialize_trait_impls(concrete);
     const auto nominal = res_.types.nominal_name(concrete);
     const auto& trait = *trait_sources_.at(dynamic.trait_name).declaration;
 
