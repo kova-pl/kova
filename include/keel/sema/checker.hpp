@@ -368,6 +368,7 @@ private:
     };
     std::vector<MemoryScope> memory_scopes_;
     std::unordered_set<uint32_t> downgraded_places_;
+    std::unordered_map<uint32_t, RefCap> reference_views_;
     size_t loop_depth_ = 0;
     const VarSymbol* binding_of(ExprId expression) const;
     const Activation* activation_of(ExprId expression) const;
@@ -492,6 +493,7 @@ private:
     SemTypeId name_key(SemTypeId type, ExprId init, std::string_view canonical_name, bool local, uint64_t imported = 0);
     std::optional<SemTypeId> lookup_key(std::string_view name, Span span);
     void inherit_ref_scope(ExprId target, ExprId source);
+    void check_viewpoint_value(ExprId value, SemTypeId type, Span span);
     void check_ref_return(ExprId value, Span span);
     std::string canonical_name(std::string_view name) const;
     void collect_decls(const FileAst& file);

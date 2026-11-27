@@ -38,6 +38,7 @@ bool Checker::mode_crossing(SemTypeId type) const {
 }
 
 void Checker::check_activation_result(ExprId value, SemTypeId type, Span span) {
+    check_viewpoint_value(value, type, span);
     const auto& scope = activations_.back();
     if (!mode_crossing(type) || (value.valid() && local_ref_scopes_[value.index] >= scope.depth))
         diag_.error(scope.kind == IslandCall::Kind::Isolate ? "E0911" : "E0905",
@@ -231,7 +232,10 @@ void Checker::check_modal_store(ExprId target, ExprId value, SemTypeId type, Spa
     const bool temp = res_.types.contains_temp_ref(type) || downgraded_places_.contains(value.index);
     const auto source = local_ref_scopes_[value.index];
     const auto destination = local_ref_scopes_[target.index];
-    if (temp) {
+    if (destination && source && source != destination && res_.types.contains_ref(type)) {
+        diag_.error("E0908", span, "cross-island or parallel-pool reference write",
+                    "import frozen references into the destination or adopt the source island");
+    } else if (temp && (res_.types.contains_ref(type) || res_.types.contains_unsafe_cell(type))) {
         diag_.error("E0903", span, "cannot store a downgraded outer reference",
                     "the inner `with_mut` activation suspends the outer capability");
     } else if (destination && res_.types.contains_universal_ref(type)) {

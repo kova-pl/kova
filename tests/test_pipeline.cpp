@@ -3233,6 +3233,39 @@ struct Node { n: i64 }
 struct Root { next: ref mut Node }
 fn bad(root: ref Node) { root.next.n = 42 }
 )");
+    const std::string viewpoints = R"(
+struct Leaf { value: i64 }
+struct Inner { child: Option[ref mut Leaf] }
+enum Item { Item(Inner) }
+struct Root { inner: Inner, arr: [1]Inner, item: Item }
+fn consume(i: Inner) {}
+fn read(r: ref frozen Root) -> ref frozen Root { r }
+)";
+    expect_compile_error("E0902", viewpoints + R"(
+fn bad(cfg: ref frozen Root) {
+    let i = { cfg.inner }
+    match i.child { Some(leaf) => { leaf.value = 99 }, None => void }
+}
+)");
+    expect_compile_error("E0902", viewpoints + R"(
+fn bad(cfg: ref frozen Root, first: bool) -> Inner {
+    if first { read(cfg).arr[0] } else { match cfg.item { Item.Item(i) => i } }
+}
+)");
+    expect_compile_error("E0902", viewpoints + R"(
+fn bad(cfg: ref frozen Root) { let boxed = new cfg.inner }
+)");
+    for (const auto& [fixture, code] : std::vector<std::pair<std::string, std::string>>{
+             {"frozen_view", "E0902"}, {"outer_view", "E0903"}, {"index_store", "E0908"}}) {
+        keel::DiagEngine diagnostics;
+        keel::driver::LoadedProgram program;
+        const auto source = std::filesystem::path(KEELC_FIXTURE_DIR) / "stage1_conformance" /
+            ("v1_hardening_s0_" + fixture + ".keel");
+        if (keel::driver::ModuleLoader(diagnostics).load(source.string(), program))
+            (void)keel::sema::Checker(program.ast, diagnostics).check(program.merged_file);
+        check(std::ranges::any_of(diagnostics.diagnostics(), [&](const auto& item) { return item.code == code; }),
+              (fixture + " diagnoses " + code).c_str());
+    }
     const TestSources sources("modal_reference_storage");
     const auto path = sources.put("ref.keel", R"(
 struct Node { n: i64 }

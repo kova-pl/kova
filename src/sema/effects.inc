@@ -90,6 +90,7 @@ SemTypeId Checker::check_lambda(ExprId id, const ClosureExpr& lambda, SemTypeId 
     }
 
     const auto body = check_expr(lambda.body, result_type);
+    check_ref_return(lambda.body, span);
     const auto result = current_fn_ret_ == kInvalidType ? body : current_fn_ret_;
     if ((body != res_.types.void_type() && !value_compatible(result, body, span)) ||
         (body == res_.types.void_type() && result != body && !lambda_scopes_.back().has_return)) {

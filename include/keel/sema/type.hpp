@@ -429,6 +429,11 @@ public:
         return has_property(id, Property::Reference, active);
     }
 
+    [[nodiscard]] bool contains_mut_ref(SemTypeId id) const {
+        std::unordered_set<SemTypeId> active;
+        return has_property(id, Property::MutableRef, active);
+    }
+
     [[nodiscard]] bool contains_arena_handle(SemTypeId id) const {
         std::unordered_set<SemTypeId> active;
         return has_property(id, Property::ArenaHandle, active);
@@ -801,7 +806,7 @@ public:
 private:
     enum class Property {
         Unique, View, NoEquality, Reference, ArenaHandle, String, UniversalRef, Slice, AnyError,
-        TempRef, IslandBuffer, OpaqueStorage, UnsafeCell
+        TempRef, IslandBuffer, OpaqueStorage, UnsafeCell, MutableRef
     };
 
     bool has_property(SemTypeId id, Property property, std::unordered_set<SemTypeId>& active) const {
@@ -854,6 +859,7 @@ private:
                 return property == Property::NoEquality || has(type.element);
             } else if constexpr (std::is_same_v<T, HeapRefSem>) {
                 return !type.is_ffi_pointer && (property == Property::Reference ||
+                    (property == Property::MutableRef && type.cap == RefCap::Mut) ||
                     (property == Property::TempRef && type.cap == RefCap::TempRo) ||
                     (property == Property::UniversalRef && (type.cap == RefCap::Any || type.cap == RefCap::TempRo)) ||
                     (property == Property::UnsafeCell && type.cap == RefCap::Mut && has(type.inner)) ||

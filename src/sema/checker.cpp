@@ -245,6 +245,7 @@ void Checker::check_call_args(const CallExpr& call, const std::vector<SemTypeId>
     for (size_t i = 0; i < call.args.size(); ++i) {
         const auto expected = i + receiver < params.size() ? params[i + receiver] : kInvalidType;
         const auto actual = check_expr(call.args[i], expected);
+        check_viewpoint_value(call.args[i], actual, ast_.exprs.get(call.args[i].index).span);
         if (std::ranges::find(forwarded, i + receiver) != forwarded.end() && !res_.types.is_error(actual)) {
             const auto* function = res_.types.function(actual);
             const uint8_t guarantees = function ? function->effects : 0;
@@ -908,10 +909,29 @@ void Checker::inherit_ref_scope(ExprId target, ExprId source) {
             auto& depth = local_ref_scopes_[target.index];
             depth = std::max(depth, scope->second);
         }
+        if (const auto cap = reference_access(source)) {
+            if (*cap == RefCap::TempRo) downgraded_places_.insert(target.index);
+            else if (*cap == RefCap::Any) reference_views_.insert_or_assign(target.index, *cap);
+            else {
+                const auto [view, inserted] = reference_views_.try_emplace(target.index, *cap);
+                if (!inserted && view->second == RefCap::Mut) view->second = *cap;
+            }
+        }
+    }
+}
+
+void Checker::check_viewpoint_value(ExprId value, SemTypeId type, Span span) {
+    const auto cap = reference_access(value);
+    if (cap && *cap != RefCap::Mut &&
+        (res_.types.contains_mut_ref(type) || res_.types.contains_unsafe_cell(type))) {
+        diag_.error(*cap == RefCap::TempRo ? "E0903" : "E0902", span,
+                    "cannot copy mutable storage out of a read-only view",
+                    "project a read-only reference or copy plain data instead");
     }
 }
 
 void Checker::check_ref_return(ExprId value, Span span) {
+    check_viewpoint_value(value, res_.type_of(value, current_mono_fn_), span);
     if (value.valid() && local_ref_scopes_[value.index] != 0) {
         diag_.error("E0707", span, "cannot return a managed reference allocated in a local memory manager");
     }
@@ -1852,6 +1872,7 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     auto saved_activations = std::exchange(activations_, {});
     auto saved_memory_scopes = std::exchange(memory_scopes_, {});
     auto saved_downgrades = std::exchange(downgraded_places_, {});
+    auto saved_views = std::exchange(reference_views_, {});
     const auto saved_loops = std::exchange(loop_depth_, 0);
     const auto saved_policy = policy_;
     const auto saved_ref_write = std::exchange(legacy_ref_write_, legacy_ref_writes_.contains(&fn));
@@ -1909,6 +1930,7 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     activations_ = std::move(saved_activations);
     memory_scopes_ = std::move(saved_memory_scopes);
     downgraded_places_ = std::move(saved_downgrades);
+    reference_views_ = std::move(saved_views);
     loop_depth_ = saved_loops;
     policy_ = saved_policy;
     legacy_ref_write_ = saved_ref_write;
@@ -2005,13 +2027,10 @@ SemTypeId Checker::check_spawn_closure(ExprId id, const CallExpr& call, bool sco
 std::optional<RefCap> Checker::reference_access(ExprId id) const {
     if (!id.valid()) return std::nullopt;
     if (downgraded_places_.contains(id.index)) return RefCap::TempRo;
-    if (const auto* ref = res_.types.heap_ref(res_.type_of(id, current_mono_fn_))) return ref->cap;
-    if (const auto* binding = binding_of(id); binding && binding->borrowed_view) return binding->borrowed_view;
-    const auto& node = ast_.exprs.get(id.index).kind;
-    if (const auto* field = std::get_if<FieldExpr>(&node)) return reference_access(field->base);
-    if (const auto* index = std::get_if<IndexExpr>(&node)) return reference_access(index->base);
-    if (const auto* unary = std::get_if<UnaryExpr>(&node); unary && unary->op == TokenKind::Star)
-        return reference_access(unary->operand);
+    const auto* ref = res_.types.heap_ref(res_.type_of(id, current_mono_fn_));
+    if (ref && ref->cap != RefCap::Mut) return ref->cap;
+    if (const auto view = reference_views_.find(id.index); view != reference_views_.end()) return view->second;
+    if (ref) return ref->cap;
     return std::nullopt;
 }
 
@@ -2028,6 +2047,10 @@ SemTypeId Checker::adapt_field_type(SemTypeId field, RefCap receiver) {
         const auto [ok, err] = *result;
         const auto adapted_ok = adapt_field_type(ok, receiver);
         return res_.types.make_result(adapted_ok, adapt_field_type(err, receiver));
+    }
+    if (const auto* array = res_.types.fixed_array(field)) {
+        const auto [element, length] = *array;
+        return res_.types.make_fixed_array(adapt_field_type(element, receiver), length);
     }
     return field;
 }
@@ -2153,6 +2176,7 @@ void Checker::check_stmt(StmtId id) {
                 SemTypeId declared = s.type.valid() ? resolve_type(s.type) : kInvalidType;
                 if (declared != kInvalidType) res_.let_declared_types[id.index] = declared;
                 SemTypeId init_t = check_expr(s.init, declared);
+                check_viewpoint_value(s.init, init_t, node.span);
                 SemTypeId final_t = (declared != kInvalidType) ? declared : init_t;
                 if (res_.types.contains_temp_ref(init_t) &&
                     res_.types.compatible(final_t, init_t)) final_t = init_t;
@@ -2235,6 +2259,7 @@ void Checker::check_stmt(StmtId id) {
                 SemTypeId rhs_t = check_expr(s.value, lhs_t);
                 if (!std::holds_alternative<IdentExpr>(ast_.exprs.get(s.target.index).kind))
                     check_modal_store(s.target, s.value, rhs_t, node.span);
+                check_viewpoint_value(s.value, rhs_t, node.span);
                 ExprId base = s.target;
                 while (const auto* field = std::get_if<FieldExpr>(&ast_.exprs.get(base.index).kind)) base = field->base;
                 if (const auto* target = std::get_if<IdentExpr>(&ast_.exprs.get(base.index).kind)) {
@@ -2340,6 +2365,8 @@ void Checker::check_stmt(StmtId id) {
 SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
     if (!id.valid()) return res_.types.void_type();
     downgraded_places_.erase(id.index);
+    reference_views_.erase(id.index);
+    local_ref_scopes_.erase(id.index);
     const auto& node = ast_.exprs.get(id.index);
     const auto check_integer = [&](const IntExpr& literal, Span span, bool negative) {
         const auto type = res_.types.is_int(expected) ? expected : res_.types.i64_type();
@@ -2419,6 +2446,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 SemTypeId element = fixed ? fixed->element : slice ? slice->element : kInvalidType;
                 for (auto item : e.elems) {
                     const auto type = check_expr(item, element);
+                    check_viewpoint_value(item, type, ast_.exprs.get(item.index).span);
+                    inherit_ref_scope(id, item);
                     if (element == kInvalidType) element = type;
                     else if (!value_compatible(element, type, node.span))
                         diag_.error("E0202", node.span, "slice elements must have the same type");
@@ -2456,8 +2485,13 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 const auto index = check_expr(e.index, res_.types.i64_type());
                 if (index != res_.types.i64_type()) diag_.error("E0202", node.span, "slice index requires i64");
                 if (base == res_.types.string_type()) return res_.types.u8_type();
-                if (const auto* slice = res_.types.slice(base)) return slice->element;
-                if (const auto* array = res_.types.fixed_array(base)) return array->element;
+                if (res_.types.slice(base) || res_.types.fixed_array(base)) {
+                    const auto element = res_.types.slice(base) ? res_.types.slice(base)->element :
+                        res_.types.fixed_array(base)->element;
+                    inherit_ref_scope(id, e.base);
+                    if (const auto cap = reference_access(e.base)) return adapt_field_type(element, *cap);
+                    return element;
+                }
                 diag_.error("E0202", node.span, "indexing requires an array, slice or String");
                 return res_.types.error_type();
             } else if constexpr (std::is_same_v<T, ConstantExpr>) {
@@ -2497,6 +2531,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             diag_.error("E0914", node.span, "a Stage-0 function value cannot capture the local `" + name + "`");
                         if (var->lint_binding && id != write_only_) local_lints_[var->lint_binding - 1].used = true;
                         if (var->ref_scope) local_ref_scopes_[id.index] = var->ref_scope;
+                        if (var->borrowed_view) reference_views_.insert_or_assign(id.index, *var->borrowed_view);
                         const auto* active = active_mut_island();
                         const bool isolate_outer = !isolate_captures_.empty() &&
                             var->scope_depth <= isolate_captures_.back().depth;
@@ -2578,6 +2613,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     diag_.error("E0219", node.span, "`@no_alloc` function cannot allocate with `new`");
                 }
                 const auto inner = check_expr(e.operand);
+                check_viewpoint_value(e.operand, inner, node.span);
                 const auto destination = local_ref_scopes_[id.index];
                 const auto source = local_ref_scopes_[e.operand.index];
                 if (!activations_.empty() && source && source != destination) {
@@ -2761,6 +2797,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 }
             } else if constexpr (std::is_same_v<T, CastExpr>) {
                 const auto actual = check_expr(e.expr);
+                check_viewpoint_value(e.expr, actual, node.span);
                 const auto target = resolve_type(e.target);
                 if (const auto* fn = res_.types.function(actual); fn && fn->requires_unsafe && target != actual) {
                     diag_.error("E0224", node.span, "cannot remove the unsafe requirement from an extern C function value");
@@ -2959,6 +2996,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             const size_t receiver = sym && !sym->param_names.empty() && sym->param_names.front() == "self" ? 1 : 0;
                             if (sym) {
                                 check_call_effects(sym->effects, fe->field, node.span);
+                                if (receiver && !(res_.types.unsafe_cell(method_self) && fe->field == "get"))
+                                    check_viewpoint_value(fe->base, method_self, node.span);
                                 check_call_args(e, sym->param_types, receiver, fe->field, node.span, sym->effect_parameters);
                                 if (fe->field == "create" && res_.types.island(method_self) && e.args.size() == 2) {
                                     const auto value = e.args[1];
@@ -3098,6 +3137,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                                   ? std::get<ResultTypeSem>(res_.types.get(expected).kind).err
                                                   : res_.types.unknown_type();
                             SemTypeId vt = check_expr(e.args[0], ok_exp);
+                            check_viewpoint_value(e.args[0], vt, node.span);
                             if (res_.types.is_dyn_trait(ok_exp) && value_compatible(ok_exp, vt, node.span)) vt = ok_exp;
                             return res_.types.make_result(vt, err_t);
                         }
@@ -3109,6 +3149,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                                     ? std::get<ResultTypeSem>(res_.types.get(expected).kind).err
                                                     : kInvalidType;
                             SemTypeId et = check_expr(e.args[0], err_exp);
+                            check_viewpoint_value(e.args[0], et, node.span);
                             if (res_.types.is_dyn_trait(err_exp) && value_compatible(err_exp, et, node.span)) et = err_exp;
                             SemTypeId final_err = (err_exp != kInvalidType && res_.types.is_error_union(err_exp) &&
                                                    res_.types.error_union_member_index(err_exp, et) >= 0)
@@ -3121,6 +3162,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                                    ? std::get<OptionTypeSem>(res_.types.get(expected).kind).inner
                                                    : kInvalidType;
                             SemTypeId vt = check_expr(e.args[0], in_exp);
+                            check_viewpoint_value(e.args[0], vt, node.span);
                             if (res_.types.is_dyn_trait(in_exp) && value_compatible(in_exp, vt, node.span))
                                 return res_.types.make_option(in_exp);
                             return res_.types.make_option(vt);
@@ -3274,6 +3316,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 }
                 if (e.spread_base.valid()) {
                     SemTypeId bt = check_expr(e.spread_base, tid);
+                    check_viewpoint_value(e.spread_base, bt, node.span);
                     inherit_ref_scope(id, e.spread_base);
                     if (!res_.types.compatible(tid, bt)) {
                         diag_.error("E0202", node.span,
@@ -3309,6 +3352,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                     "unknown field `" + f.name + "` on `" + (st ? st->name : name) + "`");
                     }
                     SemTypeId vt = check_expr(f.value, fexp);
+                    check_viewpoint_value(f.value, vt, ast_.exprs.get(f.value.index).span);
                     inherit_ref_scope(id, f.value);
                     if (fexp != kInvalidType && !value_compatible(fexp, vt, ast_.exprs.get(f.value.index).span)) {
                         diag_.error("E0202", node.span,
@@ -3685,8 +3729,13 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
     if (carries_ref || carries_buffer) {
         if (call) {
             if (wraps_payload) inherit_ref_scope(id, call->args.front());
-            if (carries_ref && !activations_.empty() && !res_.island_call(id, current_mono_fn_)) {
-                for (auto arg : call->args) inherit_ref_scope(id, arg);
+            if ((carries_ref || res_.types.contains_unsafe_cell(out)) &&
+                !res_.island_call(id, current_mono_fn_)) {
+                for (auto arg : call->args) {
+                    const auto type = res_.type_of(arg, current_mono_fn_);
+                    if (res_.types.contains_ref(type) || res_.types.contains_unsafe_cell(type))
+                        inherit_ref_scope(id, arg);
+                }
                 if (const auto* member = std::get_if<FieldExpr>(&ast_.exprs.get(call->callee.index).kind))
                     inherit_ref_scope(id, member->base);
             }
