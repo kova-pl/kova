@@ -827,7 +827,25 @@ void test_fmt_cli_stdin() {
     }
 }
 
+void test_cleanup_syntax() {
+    const keel::SourceFile source("cleanup.keel", R"(
+fn cleanup() {
+    using let mut resource: Handle=acquire()
+    errdefer { release_error(resource) }
+    errdefer release_other(resource)
+}
+)");
+    const auto formatted = format_source(source);
+    check(formatted.find("using let mut resource: Handle = acquire()") != std::string::npos,
+          "using binding formats with its type and initializer");
+    check(formatted.find("errdefer { release_error(resource) }") != std::string::npos &&
+          formatted.find("errdefer release_other(resource)") != std::string::npos,
+          "both errdefer forms format correctly");
+    check(format_source({source.path(), formatted}) == formatted, "cleanup formatting is idempotent");
+}
+
 int main() {
+    test_cleanup_syntax();
     test_modal_reference_syntax();
     test_lexer_asi_and_comments();
     test_template_scanner();

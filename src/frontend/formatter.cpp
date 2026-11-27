@@ -32,7 +32,8 @@ bool is_prefix(Kind kind, Kind before) {
     return (kind == Kind::Minus || kind == Kind::Plus || kind == Kind::Star || kind == Kind::Amp) &&
            (is_operator(before) || before == Kind::LParen || before == Kind::LBracket ||
             before == Kind::Comma || before == Kind::Colon || before == Kind::KwAs ||
-            before == Kind::KwReturn || before == Kind::LBrace || before == Kind::RBracket ||
+            before == Kind::KwReturn || before == Kind::KwDefer || before == Kind::KwErrdefer ||
+            before == Kind::LBrace || before == Kind::RBracket ||
             before == Kind::DotDot || before == Kind::DotDotEq || before == Kind::Semi ||
             before == Kind::KwIf || before == Kind::KwWhile ||
             before == Kind::KwMatch || before == Kind::KwIn || before == Kind::Eof);
@@ -47,7 +48,8 @@ bool wants_space(Kind left, Kind right, bool prefix) {
         left == Kind::ColonColon ||
         left == Kind::At || left == Kind::DotDot || left == Kind::DotDotEq) return false;
     if (right == Kind::Dot) return left == Kind::Comma || left == Kind::Colon ||
-                                    left == Kind::LBrace || is_operator(left);
+                                    left == Kind::LBrace || left == Kind::KwDefer ||
+                                    left == Kind::KwErrdefer || is_operator(left);
     if (right == Kind::RBrace) return left != Kind::LBrace;
     if (right == Kind::LParen) {
         return left != Kind::Ident && left != Kind::KwNew && left != Kind::KwFn &&

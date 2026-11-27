@@ -55,6 +55,8 @@ void Parser::sync_to_stmt_boundary() noexcept {
             case TokenKind::KwLet:
             case TokenKind::KwReturn:
             case TokenKind::KwDefer:
+            case TokenKind::KwErrdefer:
+            case TokenKind::KwUsing:
             case TokenKind::KwIf:
             case TokenKind::KwWhile:
             case TokenKind::KwFor:
@@ -841,9 +843,9 @@ StmtId Parser::parse_stmt() {
         return stmt;
     }
     switch (cur().kind) {
-        case TokenKind::KwLet: case TokenKind::KwConst: return parse_let_stmt();
+        case TokenKind::KwLet: case TokenKind::KwConst: case TokenKind::KwUsing: return parse_let_stmt();
         case TokenKind::KwReturn: return parse_return_stmt();
-        case TokenKind::KwDefer: return parse_defer_stmt();
+        case TokenKind::KwDefer: case TokenKind::KwErrdefer: return parse_defer_stmt();
         case TokenKind::KwWhile: return parse_while_stmt();
         case TokenKind::KwFor: return parse_for_stmt();
         case TokenKind::KwBreak: {
@@ -868,8 +870,12 @@ StmtId Parser::parse_stmt() {
 }
 
 StmtId Parser::parse_let_stmt() {
-    const uint32_t start = advance().offset;  // let
     LetStmt s;
+    s.is_using = at(TokenKind::KwUsing);
+    const uint32_t start = advance().offset;
+    if (s.is_using && !expect(TokenKind::KwLet, "`let` after `using`")) {
+        return ctx_.add_stmt(StmtNode{Span{start, cur().offset - start}, std::move(s)});
+    }
     s.is_mut = match(TokenKind::KwMut);
     if (at(TokenKind::LBracket) || at(TokenKind::Dot) || at(TokenKind::KwMove) ||
         (at(TokenKind::Ident) && (peek(1).kind == TokenKind::LBrace || peek(1).kind == TokenKind::LParen ||
@@ -888,6 +894,9 @@ StmtId Parser::parse_let_stmt() {
         s.name = std::string(text_of(advance()));
     } else {
         diag_.error("E0130", cur().span(), "expected variable name after `let`");
+    }
+    if (s.is_using && (s.name.empty() || s.name == "_" || !s.tuple_bindings.empty())) {
+        diag_.error("E0130", Span{start, cur().offset - start}, "`using let` requires a named binding");
     }
     if (match(TokenKind::Colon)) {
         s.type = parse_type();
@@ -908,9 +917,10 @@ StmtId Parser::parse_return_stmt() {
 }
 
 StmtId Parser::parse_defer_stmt() {
-    const uint32_t start = advance().offset;  // defer
+    const bool error_only = at(TokenKind::KwErrdefer);
+    const uint32_t start = advance().offset;
     ExprId e = at(TokenKind::LBrace) ? parse_block() : parse_expr(0, true);
-    return ctx_.add_stmt(StmtNode{Span{start, cur().offset - start}, DeferStmt{e}});
+    return ctx_.add_stmt(StmtNode{Span{start, cur().offset - start}, DeferStmt{e, error_only}});
 }
 
 StmtId Parser::parse_while_stmt() {
@@ -1688,7 +1698,7 @@ void dump_stmt(const AstContext& ctx, StmtId id, std::ostream& out, int depth) {
         [&](const auto& v) {
             using T = std::decay_t<decltype(v)>;
             if constexpr (std::is_same_v<T, LetStmt>) {
-                out << "(let " << (v.is_mut ? "mut " : "") << v.name;
+                out << (v.is_using ? "(using let " : "(let ") << (v.is_mut ? "mut " : "") << v.name;
                 if (v.type.valid()) out << " : " << fmt_type(ctx, v.type);
                 out << "\n";
                 dump_expr(ctx, v.init, out, depth + 1);
@@ -1709,7 +1719,7 @@ void dump_stmt(const AstContext& ctx, StmtId id, std::ostream& out, int depth) {
                 }
                 out << ")\n";
             } else if constexpr (std::is_same_v<T, DeferStmt>) {
-                out << "(defer\n";
+                out << (v.error_only ? "(errdefer\n" : "(defer\n");
                 dump_expr(ctx, v.expr, out, depth + 1);
                 indent(out, depth);
                 out << ")\n";

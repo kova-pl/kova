@@ -49,6 +49,8 @@ enum class TokenKind : uint16_t {
     KwBreak,
     KwContinue,
     KwDefer,
+    KwErrdefer,
+    KwUsing,
     KwWith,
     KwTry,
     KwCatch,

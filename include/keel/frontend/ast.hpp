@@ -293,6 +293,7 @@ struct LetStmt {
     TypeId type{};
     ExprId init{};
     PatternId pattern{};
+    bool is_using = false;
 };
 struct AssignStmt {
     TokenKind op = TokenKind::Eq;
@@ -304,6 +305,7 @@ struct ReturnStmt {
 };
 struct DeferStmt {
     ExprId expr{};
+    bool error_only = false;
 };
 struct WhileStmt {
     ExprId cond{};

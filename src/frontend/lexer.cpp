@@ -136,6 +136,8 @@ std::string_view token_kind_name(TokenKind kind) noexcept {
         case TokenKind::KwBreak: return "break";
         case TokenKind::KwContinue: return "continue";
         case TokenKind::KwDefer: return "defer";
+        case TokenKind::KwErrdefer: return "errdefer";
+        case TokenKind::KwUsing: return "using";
         case TokenKind::KwWith: return "with";
         case TokenKind::KwTry: return "try";
         case TokenKind::KwCatch: return "catch";
@@ -234,6 +236,8 @@ TokenKind lookup_keyword(std::string_view ident) noexcept {
         {"break", TokenKind::KwBreak},
         {"continue", TokenKind::KwContinue},
         {"defer", TokenKind::KwDefer},
+        {"errdefer", TokenKind::KwErrdefer},
+        {"using", TokenKind::KwUsing},
         {"with", TokenKind::KwWith},
         {"try", TokenKind::KwTry},
         {"catch", TokenKind::KwCatch},
