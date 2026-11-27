@@ -27,7 +27,7 @@ static void keel_aligned_free(void* ptr) {
 }
 
 enum chunk_state { CHUNK_LEASED, CHUNK_CACHED, CHUNK_FROZEN, CHUNK_FROZEN_RETURNED };
-enum chunk_kind { CHUNK_RAW, CHUNK_ARENA, CHUNK_ARENA_LARGE, CHUNK_SLAB };
+enum chunk_kind { CHUNK_RAW, CHUNK_ARENA, CHUNK_ARENA_LARGE, CHUNK_SLAB, CHUNK_LOCAL_GC };
 enum arena_state {
     ARENA_PRIVATE, ARENA_PRIVATE_BUSY, ARENA_SHARED, ARENA_SHARED_BUSY,
     ARENA_RETIRED_CACHED, ARENA_RETIRED_SHARED
@@ -1163,33 +1163,45 @@ static bool island_require_frozen(const keel_island_t* island) {
     return false;
 }
 
-static bool island_require_unpinned(const keel_island_t* island) {
-    if (!island->pin_depth) return true;
+static bool island_require_unpinned(uint32_t pin_depth) {
+    if (!pin_depth) return true;
     keel_trap("operation requires an unpinned island");
+    return false;
+}
+
+static void island_pin_mut(uint32_t* depth, uint64_t* pinned_fiber, uint64_t fiber_id) {
+    if (*depth && *pinned_fiber != fiber_id) {
+        keel_trap("mutable island is pinned by another fiber");
+        return;
+    }
+    if (*depth == UINT32_MAX) {
+        keel_trap("mutable island pin overflow");
+        return;
+    }
+    *pinned_fiber = fiber_id;
+    ++*depth;
+}
+
+static bool island_unpin_mut(uint32_t* depth, uint64_t* pinned_fiber, uint64_t fiber_id) {
+    if (!*depth || *pinned_fiber != fiber_id) {
+        keel_trap("invalid mutable island unpin");
+        return false;
+    }
+    if (--*depth == 0) {
+        *pinned_fiber = 0;
+        return true;
+    }
     return false;
 }
 
 void keel_island_pin_mut(keel_island_t* island, uint64_t fiber_id) {
     if (!island_require_mut(island)) return;
-    if (island->pin_depth && island->pinned_fiber != fiber_id) {
-        keel_trap("mutable island is pinned by another fiber");
-        return;
-    }
-    if (island->pin_depth == UINT32_MAX) {
-        keel_trap("mutable island pin overflow");
-        return;
-    }
-    island->pinned_fiber = fiber_id;
-    ++island->pin_depth;
+    island_pin_mut(&island->pin_depth, &island->pinned_fiber, fiber_id);
 }
 
 void keel_island_unpin_mut(keel_island_t* island, uint64_t fiber_id) {
     if (!island_require_mut(island)) return;
-    if (!island->pin_depth || island->pinned_fiber != fiber_id) {
-        keel_trap("invalid mutable island unpin");
-        return;
-    }
-    if (!--island->pin_depth) island->pinned_fiber = 0;
+    island_unpin_mut(&island->pin_depth, &island->pinned_fiber, fiber_id);
 }
 
 bool keel_island_is_pinned(const keel_island_t* island) { return island && island->pin_depth != 0; }
@@ -1224,7 +1236,7 @@ void keel_island_set_root(keel_island_t* island, void* root) {
 }
 
 keel_island_t* keel_island_freeze(keel_island_t* island) {
-    if (!island_require_mut(island) || !island_require_unpinned(island)) return NULL;
+    if (!island_require_mut(island) || !island_require_unpinned(island->pin_depth)) return NULL;
     arena_mgr_t* mgr = (arena_mgr_t*)island->chunk_mgr;
     enum arena_state state = admit_arena(&mgr->lease);
     mgr->island_flags = KEEL_CHUNK_FROZEN;
@@ -1247,46 +1259,51 @@ keel_island_t* keel_island_retain_frozen(keel_island_t* island) {
     return island;
 }
 
-static size_t island_import_index(const keel_island_t* dst, uint64_t id) {
+static size_t island_import_index(keel_island_t* const* imports, size_t count, uint64_t id) {
     size_t lo = 0;
-    size_t hi = dst->import_count;
+    size_t hi = count;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        if (dst->imports[mid]->mgr_id < id) lo = mid + 1;
+        if (imports[mid]->mgr_id < id) lo = mid + 1;
         else hi = mid;
     }
     return lo;
 }
 
-static bool island_reserve_imports(keel_island_t* island, size_t extra) {
-    const size_t limit = SIZE_MAX / sizeof(*island->imports);
-    if (extra > limit - island->import_count) return false;
-    size_t need = island->import_count + extra;
-    if (need <= island->import_capacity) return true;
-    size_t cap = island->import_capacity < 4 ? 4 : island->import_capacity;
+static bool island_reserve_imports(keel_island_t*** imports, size_t count, size_t* capacity, size_t extra) {
+    const size_t limit = SIZE_MAX / sizeof(**imports);
+    if (extra > limit - count) return false;
+    size_t need = count + extra;
+    if (need <= *capacity) return true;
+    size_t cap = *capacity < 4 ? 4 : *capacity;
     while (cap < need) cap = cap > limit / 2 ? need : cap * 2;
-    keel_island_t** imports = realloc(island->imports, cap * sizeof(*imports));
-    if (!imports) return false;
-    island->imports = imports;
-    island->import_capacity = cap;
+    keel_island_t** resized = realloc(*imports, cap * sizeof(*resized));
+    if (!resized) return false;
+    *imports = resized;
+    *capacity = cap;
     return true;
 }
 
-const void* keel_island_import_frozen(keel_island_t* dst, keel_island_t* src) {
-    if (!island_require_mut(dst) || !island_require_frozen(src)) return NULL;
-    size_t pos = island_import_index(dst, src->mgr_id);
-    if (pos == dst->import_count || dst->imports[pos] != src) {
-        if (!island_reserve_imports(dst, 1)) {
+static const void* island_import_frozen(keel_island_t*** imports, size_t* count, size_t* capacity,
+                                        keel_island_t* src) {
+    if (!island_require_frozen(src)) return NULL;
+    size_t pos = island_import_index(*imports, *count, src->mgr_id);
+    if (pos == *count || (*imports)[pos] != src) {
+        if (!island_reserve_imports(imports, *count, capacity, 1)) {
             keel_trap("island import allocation failed");
             return NULL;
         }
         if (!keel_island_retain_frozen(src)) return NULL;
-        memmove(dst->imports + pos + 1, dst->imports + pos,
-                (dst->import_count - pos) * sizeof(*dst->imports));
-        dst->imports[pos] = src;
-        ++dst->import_count;
+        memmove(*imports + pos + 1, *imports + pos, (*count - pos) * sizeof(**imports));
+        (*imports)[pos] = src;
+        ++*count;
     }
     return src->root;
+}
+
+const void* keel_island_import_frozen(keel_island_t* dst, keel_island_t* src) {
+    if (!island_require_mut(dst)) return NULL;
+    return island_import_frozen(&dst->imports, &dst->import_count, &dst->import_capacity, src);
 }
 
 static void island_move_chunks(arena_mgr_t* parent, arena_mgr_t* child,
@@ -1336,7 +1353,7 @@ static void island_merge_imports(keel_island_t* parent, const keel_island_t* chi
 
 void* keel_island_adopt(keel_island_t* parent, keel_island_t* child) {
     if (!island_require_mut(parent) || !island_require_mut(child) ||
-        !island_require_unpinned(child)) return NULL;
+        !island_require_unpinned(child->pin_depth)) return NULL;
     if (parent == child) {
         keel_trap("an island cannot adopt itself");
         return NULL;
@@ -1349,7 +1366,8 @@ void* keel_island_adopt(keel_island_t* parent, keel_island_t* child) {
         keel_trap("island adoption exceeds the destination budget");
         return NULL;
     }
-    if (!island_reserve_imports(parent, child->import_count)) {
+    if (!island_reserve_imports(&parent->imports, parent->import_count, &parent->import_capacity,
+                                child->import_count)) {
         keel_trap("island import allocation failed");
         return NULL;
     }
@@ -1406,7 +1424,7 @@ void keel_island_release_frozen(keel_island_t* island) {
 }
 
 void keel_island_destroy(keel_island_t* island) {
-    if (!island || !island_require_unpinned(island)) return;
+    if (!island || !island_require_unpinned(island->pin_depth)) return;
     if (keel_island_is_frozen(island)) keel_island_release_frozen(island);
     else island_reclaim(island);
 }
@@ -1432,6 +1450,304 @@ void* keel_mem_cell_alloc(int64_t size, int64_t align) {
 }
 
 static bool is_pow2(size_t x) { return x > 0 && (x & (x - 1)) == 0; }
+
+enum {
+    LOCAL_GC_SMALL_MAX = 128,
+    LOCAL_GC_SMALL_CLASSES = LOCAL_GC_SMALL_MAX / 8,
+    LOCAL_GC_LARGE_CLASS = LOCAL_GC_SMALL_CLASSES + 8, /* 64 KiB, one slot */
+    LOCAL_GC_CLASS_COUNT = LOCAL_GC_LARGE_CLASS + 1,
+};
+
+typedef struct {
+    const keel_type_trace_info_t* trace;
+    uint32_t size_class;
+    uint32_t mark_epoch;
+} local_gc_object_t;
+
+typedef struct local_gc_slot {
+    /* Freelist link when free, intrusive mark stack link during collection. */
+    struct local_gc_slot* next;
+    local_gc_object_t object;
+} local_gc_slot_t;
+
+typedef struct local_gc_chunk {
+    keel_chunk_hdr_t header;
+    struct local_gc_chunk* next;
+    chunk_record_t* entry;
+    uint32_t size_class;
+    uint32_t stride;
+    uint32_t first_payload;
+    uint32_t slot_capacity;
+    uint32_t slot_count;
+} local_gc_chunk_t;
+
+struct keel_local_gc {
+    uint64_t mgr_id;
+    uint64_t budget_bytes;
+    local_gc_chunk_t* chunks;
+    local_gc_chunk_t* current[LOCAL_GC_CLASS_COUNT];
+    local_gc_slot_t* free_slots[LOCAL_GC_CLASS_COUNT];
+    uint64_t pinned_fiber;
+    uint32_t pin_depth;
+    uint32_t mark_epoch;
+    void* root;
+    const keel_type_trace_info_t* root_trace;
+    keel_island_t** imports;
+    size_t import_count;
+    size_t import_capacity;
+    keel_local_gc_stats_t stats;
+};
+
+keel_local_gc_t* keel_local_gc_create(int64_t budget_bytes) {
+    keel_local_gc_t* gc = calloc(1, sizeof(*gc));
+    if (!gc) return NULL;
+    gc->mgr_id = new_arena_id(NULL);
+    gc->budget_bytes = budget_bytes > 0 ? (uint64_t)budget_bytes : KEEL_CHUNK_SIZE;
+    return gc;
+}
+
+static void local_gc_return_chunk(local_gc_chunk_t* chunk) {
+    chunk->header.mgr_id = 0;
+    lock_chunks();
+    release_chunk(chunk->entry, false);
+    unlock_chunks();
+}
+
+void keel_local_gc_destroy(keel_local_gc_t* gc) {
+    if (!gc || !island_require_unpinned(gc->pin_depth)) return;
+    while (gc->chunks) {
+        local_gc_chunk_t* chunk = gc->chunks;
+        gc->chunks = chunk->next;
+        local_gc_return_chunk(chunk);
+    }
+    keel_island_t* pending = NULL;
+    for (size_t i = 0; i < gc->import_count; ++i) island_drop_ref(gc->imports[i], &pending);
+    island_reclaim(pending);
+    free(gc->imports);
+    free(gc);
+}
+
+void keel_local_gc_pin_mut(keel_local_gc_t* gc, uint64_t fiber_id) {
+    if (gc) island_pin_mut(&gc->pin_depth, &gc->pinned_fiber, fiber_id);
+}
+
+void keel_local_gc_unpin_mut(keel_local_gc_t* gc, uint64_t fiber_id) {
+    if (gc && island_unpin_mut(&gc->pin_depth, &gc->pinned_fiber, fiber_id)) {
+        keel_local_gc_maybe_collect(gc);
+    }
+}
+
+static local_gc_chunk_t* local_gc_add_chunk(keel_local_gc_t* gc, uint32_t size_class,
+                                            size_t stride, size_t start, size_t capacity) {
+    lock_chunks();
+    chunk_record_t* entry = acquire_chunk(&global_chunks);
+    if (entry) entry->kind = CHUNK_LOCAL_GC;
+    unlock_chunks();
+    if (!entry) return NULL;
+    local_gc_chunk_t* chunk = entry->base;
+    *chunk = (local_gc_chunk_t){
+        .header = {.mgr_id = gc->mgr_id, .generation = gc->mgr_id},
+        .next = gc->chunks,
+        .entry = entry,
+        .size_class = size_class,
+        .stride = (uint32_t)stride,
+        .first_payload = (uint32_t)start,
+        .slot_capacity = (uint32_t)capacity,
+    };
+    gc->chunks = chunk;
+    gc->current[size_class] = chunk;
+    return chunk;
+}
+
+static local_gc_slot_t* local_gc_slot_at(local_gc_chunk_t* chunk, uint32_t index) {
+    size_t offset = chunk->first_payload + index * chunk->stride;
+    return (local_gc_slot_t*)((unsigned char*)chunk + offset - sizeof(local_gc_slot_t));
+}
+
+void* keel_local_gc_alloc(keel_local_gc_t* gc, const keel_type_trace_info_t* trace) {
+    if (!gc || !trace || !is_pow2(trace->align) || trace->align >= KEEL_CHUNK_SIZE ||
+        trace->size >= KEEL_CHUNK_SIZE || (trace->ref_mut_count && !trace->ref_mut_offsets)) return NULL;
+    size_t size = trace->size ? trace->size : 1;
+    if (size > gc->budget_bytes - gc->stats.live_bytes) return NULL;
+
+    size_t align = trace->align < 8 ? 8 : trace->align;
+    size_t needed = ALIGN_TO(sizeof(local_gc_slot_t) + size, align);
+    size_t stride = needed;
+    uint32_t size_class;
+    if (needed <= LOCAL_GC_SMALL_MAX) {
+        size_class = (uint32_t)(stride / 8 - 1);
+    } else {
+        stride = LOCAL_GC_SMALL_MAX;
+        size_class = LOCAL_GC_SMALL_CLASSES - 1;
+        do {
+            stride *= 2;
+            ++size_class;
+        } while (stride < needed && size_class < LOCAL_GC_LARGE_CLASS);
+    }
+
+    local_gc_slot_t* slot = gc->free_slots[size_class];
+    local_gc_chunk_t* chunk;
+    if (slot) {
+        gc->free_slots[size_class] = slot->next;
+        chunk = (local_gc_chunk_t*)keel_chunk_from_ptr(slot);
+    } else {
+        chunk = gc->current[size_class];
+        if (!chunk || chunk->slot_count == chunk->slot_capacity) {
+            /* The low bit of a regular stride gives the alignment shared by
+             * every payload in the class. The largest class uses one slot. */
+            bool large = size_class == LOCAL_GC_LARGE_CLASS;
+            size_t payload_align = large ? align : stride & (0 - stride);
+            size_t start = ALIGN_TO(sizeof(local_gc_chunk_t) + sizeof(local_gc_slot_t), payload_align);
+            if (start + size > KEEL_CHUNK_SIZE) return NULL;
+            size_t capacity = large ? 1 : (KEEL_CHUNK_SIZE - start + sizeof(local_gc_slot_t)) / stride;
+            chunk = local_gc_add_chunk(gc, size_class, stride, start, capacity);
+            if (!chunk) return NULL;
+        }
+        slot = local_gc_slot_at(chunk, chunk->slot_count++);
+    }
+    slot->object = (local_gc_object_t){.trace = trace, .size_class = size_class};
+    void* payload = slot + 1;
+    memset(payload, 0, size);
+    ++chunk->header.live_objects;
+    chunk->header.used_bytes += (int64_t)size;
+    ++gc->stats.live_objects;
+    gc->stats.live_bytes += size;
+    return payload;
+}
+
+static local_gc_slot_t* local_gc_find_slot(const keel_local_gc_t* gc, const void* ptr) {
+    keel_chunk_hdr_t* header = keel_chunk_from_ptr(ptr);
+    if (header->mgr_id != gc->mgr_id) return NULL;
+    local_gc_chunk_t* chunk = (local_gc_chunk_t*)header;
+    uintptr_t offset = (uintptr_t)ptr - (uintptr_t)chunk;
+    if (offset < chunk->first_payload) return NULL;
+    offset -= chunk->first_payload;
+    if (offset % chunk->stride || offset / chunk->stride >= chunk->slot_count) return NULL;
+    local_gc_slot_t* slot = (local_gc_slot_t*)((unsigned char*)chunk + chunk->first_payload +
+                                              offset - sizeof(local_gc_slot_t));
+    return slot->object.trace && slot->object.size_class == chunk->size_class ? slot : NULL;
+}
+
+void keel_local_gc_set_root(keel_local_gc_t* gc, void* root, const keel_type_trace_info_t* root_trace) {
+    if (!gc) return;
+    bool valid = !root && !root_trace;
+    if (root && root_trace) {
+        lock_chunks();
+        chunk_record_t* entry = find_chunk(keel_chunk_from_ptr(root));
+        local_gc_slot_t* slot = entry && entry->kind == CHUNK_LOCAL_GC ? local_gc_find_slot(gc, root) : NULL;
+        valid = slot && slot->object.trace == root_trace;
+        unlock_chunks();
+    }
+    if (!valid) {
+        keel_trap("local GC root must be a live object with its exact trace descriptor");
+        return;
+    }
+    gc->root = root;
+    gc->root_trace = root_trace;
+}
+
+void* keel_local_gc_get_root(const keel_local_gc_t* gc) { return gc ? gc->root : NULL; }
+uint64_t keel_local_gc_mgr_id(const keel_local_gc_t* gc) { return gc ? gc->mgr_id : 0; }
+
+const void* keel_local_gc_import_frozen(keel_local_gc_t* gc, keel_island_t* src) {
+    if (!gc) return NULL;
+    return island_import_frozen(&gc->imports, &gc->import_count, &gc->import_capacity, src);
+}
+
+static void local_gc_push(local_gc_slot_t** work, local_gc_slot_t* slot, uint32_t epoch) {
+    slot->object.mark_epoch = epoch;
+    slot->next = *work;
+    *work = slot;
+}
+
+static bool local_gc_mark(keel_local_gc_t* gc, uint32_t epoch) {
+    if (!gc->root) return true;
+    local_gc_slot_t* work = NULL;
+    local_gc_push(&work, (local_gc_slot_t*)gc->root - 1, epoch);
+    const keel_type_trace_info_t* trace = gc->root_trace;
+    while (work) {
+        local_gc_slot_t* slot = work;
+        work = slot->next;
+        const unsigned char* payload = (const unsigned char*)(slot + 1);
+        for (uint32_t i = 0; i < trace->ref_mut_count; ++i) {
+            uint32_t offset = trace->ref_mut_offsets[i];
+            if (offset > trace->size || trace->size - offset < sizeof(void*)) {
+                keel_trap("local GC trace offset exceeds object size");
+                return false;
+            }
+            void* child;
+            memcpy(&child, payload + offset, sizeof(child));
+            if (!child) continue;
+            local_gc_slot_t* next = local_gc_find_slot(gc, child);
+            if (next && next->object.mark_epoch != epoch) local_gc_push(&work, next, epoch);
+        }
+        if (work) trace = work->object.trace;
+    }
+    return true;
+}
+
+static void local_gc_sweep(keel_local_gc_t* gc, uint32_t epoch) {
+    memset(gc->free_slots, 0, sizeof(gc->free_slots));
+    bool poison = sanitize_enabled();
+    for (local_gc_chunk_t** link = &gc->chunks; *link;) {
+        local_gc_chunk_t* chunk = *link;
+        uint32_t size_class = chunk->size_class;
+        local_gc_slot_t* free_slots = gc->free_slots[size_class];
+        for (uint32_t i = 0; i < chunk->slot_count; ++i) {
+            local_gc_slot_t* slot = local_gc_slot_at(chunk, i);
+            const keel_type_trace_info_t* trace = slot->object.trace;
+            if (trace) {
+                if (slot->object.mark_epoch == epoch) continue;
+                size_t size = trace->size ? trace->size : 1;
+                if (poison) memset(slot + 1, KEEL_MEM_POISON_BYTE, size);
+                slot->object.trace = NULL;
+                --chunk->header.live_objects;
+                chunk->header.used_bytes -= (int64_t)size;
+                --gc->stats.live_objects;
+                gc->stats.live_bytes -= size;
+                ++gc->stats.total_reclaimed_objects;
+                gc->stats.total_reclaimed_bytes += size;
+            }
+            slot->next = free_slots;
+            free_slots = slot;
+        }
+        if (chunk->header.live_objects) {
+            gc->free_slots[size_class] = free_slots;
+            link = &chunk->next;
+        } else {
+            *link = chunk->next;
+            if (gc->current[size_class] == chunk) gc->current[size_class] = NULL;
+            local_gc_return_chunk(chunk);
+            ++gc->stats.empty_chunks_returned;
+        }
+    }
+}
+
+void keel_local_gc_collect(keel_local_gc_t* gc) {
+    if (!gc || !island_require_unpinned(gc->pin_depth)) return;
+    if (++gc->mark_epoch == 0) {
+        /* Clear old marks before reusing the first nonzero epoch. */
+        for (local_gc_chunk_t* chunk = gc->chunks; chunk; chunk = chunk->next) {
+            for (uint32_t i = 0; i < chunk->slot_count; ++i) {
+                local_gc_slot_at(chunk, i)->object.mark_epoch = 0;
+            }
+        }
+        gc->mark_epoch = 1;
+    }
+    if (!local_gc_mark(gc, gc->mark_epoch)) return;
+    local_gc_sweep(gc, gc->mark_epoch);
+    ++gc->stats.total_collections;
+}
+
+void keel_local_gc_maybe_collect(keel_local_gc_t* gc) {
+    if (gc && !gc->pin_depth && gc->stats.live_bytes > gc->budget_bytes - gc->budget_bytes / 4) {
+        keel_local_gc_collect(gc);
+    }
+}
+
+keel_local_gc_stats_t keel_local_gc_stats(const keel_local_gc_t* gc) {
+    return gc ? gc->stats : (keel_local_gc_stats_t){0};
+}
 
 static void* sys_alloc_fn(void* ctx, keel_layout_t layout, keel_alloc_err_t* err) {
     (void)ctx;

@@ -121,6 +121,49 @@ keel_island_t* keel_island_retain_frozen(keel_island_t* island);
 void keel_island_release_frozen(keel_island_t* island);
 void keel_island_destroy(keel_island_t* island);
 
+/* Static descriptors and their offset arrays must outlive every allocation
+ * that uses them. Only ref mut fields belong in ref_mut_offsets. */
+typedef struct {
+    const char* type_name;
+    uint32_t size;
+    uint32_t align;
+    uint32_t ref_mut_count;
+    const uint32_t* ref_mut_offsets;
+    uint32_t ref_frozen_count;
+} keel_type_trace_info_t;
+
+typedef struct keel_local_gc keel_local_gc_t;
+typedef struct {
+    uint64_t live_objects;
+    uint64_t live_bytes;
+    uint64_t total_collections;
+    uint64_t total_reclaimed_objects;
+    uint64_t total_reclaimed_bytes;
+    uint64_t empty_chunks_returned;
+} keel_local_gc_stats_t;
+
+/* LocalMut ownership follows the logical fiber. At quiescence, root is the
+ * sole entry into the graph. Traced pointers must refer to live island chunks.
+ * Collect and destroy require an unpinned manager. The last unpin collects
+ * when live bytes exceed the budget's three-quarter threshold (rounded up). */
+keel_local_gc_t* keel_local_gc_create(int64_t budget_bytes);
+void keel_local_gc_destroy(keel_local_gc_t* gc);
+void keel_local_gc_pin_mut(keel_local_gc_t* gc, uint64_t fiber_id);
+void keel_local_gc_unpin_mut(keel_local_gc_t* gc, uint64_t fiber_id);
+/* The budget counts payload bytes (at least one per object). A nonpositive
+ * budget defaults to 64 KiB. Allocations are zeroed and must fit one chunk.
+ * Returns NULL on an invalid layout, exhausted budget or allocation failure. */
+void* keel_local_gc_alloc(keel_local_gc_t* gc, const keel_type_trace_info_t* trace);
+/* A non-null root must be a live allocation with this exact descriptor.
+ * Pass NULL for both arguments of the root pair to clear it. */
+void keel_local_gc_set_root(keel_local_gc_t* gc, void* root, const keel_type_trace_info_t* root_trace);
+void* keel_local_gc_get_root(const keel_local_gc_t* gc);
+uint64_t keel_local_gc_mgr_id(const keel_local_gc_t* gc);
+const void* keel_local_gc_import_frozen(keel_local_gc_t* gc, keel_island_t* src_frozen);
+void keel_local_gc_collect(keel_local_gc_t* gc);
+void keel_local_gc_maybe_collect(keel_local_gc_t* gc);
+keel_local_gc_stats_t keel_local_gc_stats(const keel_local_gc_t* gc);
+
 typedef struct keel_pool_mgr keel_pool_mgr_t;
 typedef struct {
     size_t slab_count;

@@ -431,6 +431,17 @@ static mach_vm_size_t resident_bytes() {
                     &count) == KERN_SUCCESS, "read resident memory");
     return info.resident_size;
 }
+#elif defined(__linux__)
+static uint64_t resident_bytes() {
+    auto* statm = std::fopen("/proc/self/statm", "r");
+    check(statm, "open resident memory stats");
+    unsigned long long total = 0, resident = 0;
+    const int fields = std::fscanf(statm, "%llu %llu", &total, &resident);
+    std::fclose(statm);
+    const long page_size = sysconf(_SC_PAGESIZE);
+    check(fields == 2 && page_size > 0, "read resident memory stats");
+    return resident * static_cast<uint64_t>(page_size);
+}
 #endif
 
 static void test_private_arena_reuse() {
@@ -1739,6 +1750,12 @@ static void test_custom_mem_descriptor_reuse() {
           "destroying all nested custom managers restores the baseline");
 }
 
+static void check_island_trap(keel_isolated_fn fn, void* arg, const char* message) {
+    int64_t trapped = 0;
+    keel_rt_trap_try_call(fn, arg, nullptr, nullptr, &trapped);
+    check(trapped == 1 && std::strcmp(keel_rt_last_trap_message(), message) == 0, message);
+}
+
 static void test_modal_islands() {
     static_assert(sizeof(keel_chunk_hdr_t) <= 64);
     keel_mem_set_sanitize(true);
@@ -1747,16 +1764,10 @@ static void test_modal_islands() {
     auto* source = keel_island_create(4 * KEEL_CHUNK_SIZE);
     check(parent && child && source, "allocate modal islands");
 
-    auto check_trap = [](keel_isolated_fn fn, void* arg, const char* message) {
-        int64_t trapped = 0;
-        keel_rt_trap_try_call(fn, arg, nullptr, nullptr, &trapped);
-        check(trapped == 1 && std::strcmp(keel_rt_last_trap_message(), message) == 0, message);
-    };
-
     struct RootUpdate { keel_island_t* island; void* root; } foreign{
         source, keel_chunk_mgr_alloc(child->chunk_mgr, sizeof(int)).ptr,
     };
-    check_trap([](void* arg) -> int64_t {
+    check_island_trap([](void* arg) -> int64_t {
         const auto* update = static_cast<const RootUpdate*>(arg);
         keel_island_set_root(update->island, update->root);
         return 0;
@@ -1772,19 +1783,19 @@ static void test_modal_islands() {
     *source_later = 12;
     keel_island_set_root(source, source_root);
     check(keel_island_is_pinned(source) && source->pin_depth == 2, "same fiber can pin twice");
-    check_trap([](void* arg) -> int64_t {
+    check_island_trap([](void* arg) -> int64_t {
         keel_island_pin_mut(static_cast<keel_island_t*>(arg), 18);
         return 0;
     }, source, "mutable island is pinned by another fiber");
-    check_trap([](void* arg) -> int64_t {
+    check_island_trap([](void* arg) -> int64_t {
         keel_island_unpin_mut(static_cast<keel_island_t*>(arg), 18);
         return 0;
     }, source, "invalid mutable island unpin");
-    check_trap([](void* arg) -> int64_t {
+    check_island_trap([](void* arg) -> int64_t {
         keel_island_freeze(static_cast<keel_island_t*>(arg));
         return 0;
     }, source, "operation requires an unpinned island");
-    check_trap([](void* arg) -> int64_t {
+    check_island_trap([](void* arg) -> int64_t {
         keel_island_destroy(static_cast<keel_island_t*>(arg));
         return 0;
     }, source, "operation requires an unpinned island");
@@ -1820,7 +1831,7 @@ static void test_modal_islands() {
     const auto child_used = keel_chunk_mgr_stats(child->chunk_mgr).used_bytes;
     keel_island_pin_mut(child, 22);
     struct Adoption { keel_island_t* parent; keel_island_t* child; } adoption{parent, child};
-    check_trap([](void* arg) -> int64_t {
+    check_island_trap([](void* arg) -> int64_t {
         const auto* state = static_cast<const Adoption*>(arg);
         keel_island_adopt(state->parent, state->child);
         return 0;
@@ -1855,6 +1866,247 @@ static void test_modal_islands() {
           "debug sanitization poisons recycled slots");
     keel_pool_mgr_destroy(pool);
     keel_mem_set_sanitize(false);
+}
+
+struct GcNode {
+    GcNode* next;
+    uint64_t value;
+};
+
+static constexpr uint32_t gc_node_edges[] = {offsetof(GcNode, next)};
+static constexpr keel_type_trace_info_t gc_node_trace = {
+    "GcNode", sizeof(GcNode), alignof(GcNode), 1, gc_node_edges, 0,
+};
+
+static GcNode* alloc_gc_node(keel_local_gc_t* gc) {
+    auto* node = static_cast<GcNode*>(keel_local_gc_alloc(gc, &gc_node_trace));
+    check(node && !node->next && !node->value, "GC allocates zeroed nodes");
+    check(keel_chunk_from_ptr(node)->mgr_id == keel_local_gc_mgr_id(gc),
+          "the node's chunk belongs to its manager");
+    return node;
+}
+
+static void test_local_gc_cycles_and_poisoning() {
+    constexpr unsigned cycles = 10'000;
+    const auto before = keel_global_chunk_pool_stats().checked_out;
+    auto* gc = keel_local_gc_create(KEEL_CHUNK_SIZE);
+    check(gc, "create a local GC manager");
+    auto* a = alloc_gc_node(gc);
+    auto* b = alloc_gc_node(gc);
+    a->next = b;
+    b->next = a;
+    a->value = 17;
+    b->value = 23;
+    keel_local_gc_set_root(gc, a, &gc_node_trace);
+    keel_mem_set_sanitize(true);
+
+    auto* c = alloc_gc_node(gc);
+    auto* d = alloc_gc_node(gc);
+    check(keel_chunk_from_ptr(a) == keel_chunk_from_ptr(d), "live and dead cycles share a chunk");
+    const auto warmed = keel_global_chunk_pool_stats();
+#if defined(__APPLE__) || defined(__linux__)
+    const auto warmed_rss = resident_bytes();
+#endif
+    for (unsigned i = 0; i < cycles; ++i) {
+        c->next = d;
+        d->next = c;
+        keel_local_gc_collect(gc);
+        check(keel_local_gc_get_root(gc) == a && a->next == b && b->next == a &&
+                  a->value == 17 && b->value == 23,
+              "reachable cycle stays at the same addresses");
+        if (i == 0) {
+            const auto* retired = reinterpret_cast<const unsigned char*>(c);
+            for (size_t byte = 0; byte < sizeof(GcNode); ++byte) {
+                check(retired[byte] == KEEL_MEM_POISON_BYTE, "sweep poisons the entire payload");
+            }
+        }
+        if (i + 1 < cycles) {
+            auto* first = alloc_gc_node(gc);
+            auto* second = alloc_gc_node(gc);
+            check((first == c && second == d) || (first == d && second == c),
+                  "the dead cycle's slots are reused within the chunk");
+            c = first;
+            d = second;
+        }
+    }
+    auto stats = keel_local_gc_stats(gc);
+    const auto after = keel_global_chunk_pool_stats();
+    check(stats.live_objects == 2 && stats.live_bytes == 2 * sizeof(GcNode) &&
+              stats.total_collections == cycles && stats.total_reclaimed_objects == 2 * cycles &&
+              stats.total_reclaimed_bytes == 2 * cycles * sizeof(GcNode) && stats.empty_chunks_returned == 0,
+          "GC stats account for every reclaimed cycle");
+    check(after.checked_out == before + 1 && after.total_allocated == warmed.total_allocated,
+          "10,000 collections require no additional chunks");
+#if defined(__APPLE__) || defined(__linux__)
+    check(resident_bytes() <= warmed_rss + 2 * 1024 * 1024, "10,000 collections keep flat RSS");
+#endif
+    keel_local_gc_set_root(gc, nullptr, nullptr);
+    keel_local_gc_collect(gc);
+    stats = keel_local_gc_stats(gc);
+    check(stats.live_objects == 0 && stats.empty_chunks_returned == 1 &&
+              keel_global_chunk_pool_stats().checked_out == before,
+          "clearing the sole root returns the empty chunk to the pool");
+    check(alloc_gc_node(gc), "allocate again after returning an empty chunk");
+    keel_local_gc_destroy(gc);
+    keel_mem_set_sanitize(false);
+    check(keel_global_chunk_pool_stats().checked_out == before, "destroy returns remaining chunks");
+}
+
+static void test_local_gc_deep_graph() {
+    constexpr unsigned nodes = 50'000;
+    const auto before = keel_global_chunk_pool_stats().checked_out;
+    auto* gc = keel_local_gc_create(2 * nodes * sizeof(GcNode));
+    check(gc, "create a local GC for a deep graph");
+    GcNode* head = nullptr;
+    for (unsigned i = 1; i <= nodes; ++i) {
+        auto* node = alloc_gc_node(gc);
+        node->next = head;
+        node->value = i;
+        head = node;
+    }
+    keel_local_gc_set_root(gc, head, &gc_node_trace);
+    keel_local_gc_collect(gc);
+    auto stats = keel_local_gc_stats(gc);
+    check(stats.live_objects == nodes && stats.total_reclaimed_objects == 0 &&
+              keel_local_gc_get_root(gc) == head, "iterative mark reaches all 50,000 nodes");
+    for (unsigned i = nodes; i != 0; --i) {
+        check(head && head->value == i, "each node remains in the deep list");
+        head = head->next;
+    }
+    check(!head, "deep list retains its null tail");
+    const auto leased = keel_global_chunk_pool_stats().checked_out - before;
+    keel_local_gc_set_root(gc, nullptr, nullptr);
+    keel_local_gc_collect(gc);
+    stats = keel_local_gc_stats(gc);
+    check(stats.live_objects == 0 && stats.total_reclaimed_objects == nodes &&
+              leased > 1 && stats.empty_chunks_returned == leased,
+          "sweep reclaims every node and returns every empty chunk");
+    keel_local_gc_destroy(gc);
+    check(keel_global_chunk_pool_stats().checked_out == before, "deep graph returns all leases");
+}
+
+static void test_local_gc_exact_island_edges() {
+    struct Edges {
+        const void* foreign_mut;
+        const void* foreign_frozen;
+        const void* interior;
+        const void* declared_frozen;
+    };
+    static constexpr uint32_t offsets[] = {
+        offsetof(Edges, foreign_mut), offsetof(Edges, foreign_frozen), offsetof(Edges, interior),
+    };
+    static constexpr keel_type_trace_info_t trace = {
+        "Edges", sizeof(Edges), alignof(Edges), 3, offsets, 1,
+    };
+    const auto before = keel_global_chunk_pool_stats().checked_out;
+    auto* gc = keel_local_gc_create(KEEL_CHUNK_SIZE);
+    auto* foreign = keel_local_gc_create(KEEL_CHUNK_SIZE);
+    auto* source = keel_island_create(KEEL_CHUNK_SIZE);
+    auto* leaf = keel_island_create(KEEL_CHUNK_SIZE);
+    check(gc && foreign && source && leaf, "allocate GC managers and frozen DAG");
+    auto* frozen = static_cast<uint64_t*>(keel_chunk_mgr_alloc(source->chunk_mgr, sizeof(uint64_t)).ptr);
+    check(frozen, "allocate a frozen root");
+    *frozen = 42;
+    keel_island_set_root(source, frozen);
+    keel_island_freeze(leaf);
+    keel_island_import_frozen(source, leaf);
+    keel_island_freeze(source);
+    check(keel_local_gc_import_frozen(gc, source) == frozen &&
+              keel_local_gc_import_frozen(gc, source) == frozen && source->island_refs.load() == 2,
+          "GC imports retain each frozen island once");
+    keel_island_release_frozen(source);
+
+    auto* root = static_cast<Edges*>(keel_local_gc_alloc(gc, &trace));
+    check(root, "allocate a GC root with exact edges");
+    keel_local_gc_set_root(gc, root, &trace);
+    auto* foreign_node = alloc_gc_node(foreign);
+    keel_local_gc_set_root(foreign, foreign_node, &gc_node_trace);
+    foreign_node->value = 21;
+    foreign_node->next = alloc_gc_node(gc);
+    root->foreign_mut = foreign_node;
+    root->foreign_frozen = frozen;
+    root->interior = reinterpret_cast<unsigned char*>(alloc_gc_node(gc)) + 1;
+    // Use a local address here to distinguish descriptor skipping from the ID filter.
+    root->declared_frozen = alloc_gc_node(gc);
+    keel_local_gc_collect(gc);
+    const auto stats = keel_local_gc_stats(gc);
+    check(stats.live_objects == 1 && stats.total_reclaimed_objects == 3 &&
+              keel_local_gc_stats(foreign).live_objects == 1 && foreign_node->value == 21 &&
+              *frozen == 42 && leaf->island_refs.load() == 2,
+          "mark follows exact local slots and preserves foreign and frozen islands");
+    keel_local_gc_destroy(gc);
+    check(leaf->island_refs.load() == 1, "destroy releases frozen imports through the DAG");
+    keel_local_gc_destroy(foreign);
+    keel_island_release_frozen(leaf);
+    check(keel_global_chunk_pool_stats().checked_out == before, "destroy returns all imported chunks");
+}
+
+static void test_local_gc_quiescence() {
+    auto* gc = keel_local_gc_create(4 * sizeof(GcNode));
+    check(gc, "create a GC manager with a small allocation budget");
+    keel_local_gc_pin_mut(gc, 17);
+    keel_local_gc_pin_mut(gc, 17);
+    auto* root = alloc_gc_node(gc);
+    keel_local_gc_set_root(gc, root, &gc_node_trace);
+    for (unsigned i = 0; i < 3; ++i) alloc_gc_node(gc);
+    check(!keel_local_gc_alloc(gc, &gc_node_trace), "allocation enforces the live-byte budget");
+    keel_local_gc_maybe_collect(gc);
+    check_island_trap([](void* arg) -> int64_t {
+        keel_local_gc_collect(static_cast<keel_local_gc_t*>(arg));
+        return 0;
+    }, gc, "operation requires an unpinned island");
+    check_island_trap([](void* arg) -> int64_t {
+        keel_local_gc_destroy(static_cast<keel_local_gc_t*>(arg));
+        return 0;
+    }, gc, "operation requires an unpinned island");
+    check_island_trap([](void* arg) -> int64_t {
+        keel_local_gc_pin_mut(static_cast<keel_local_gc_t*>(arg), 18);
+        return 0;
+    }, gc, "mutable island is pinned by another fiber");
+    check_island_trap([](void* arg) -> int64_t {
+        keel_local_gc_unpin_mut(static_cast<keel_local_gc_t*>(arg), 18);
+        return 0;
+    }, gc, "invalid mutable island unpin");
+    keel_local_gc_unpin_mut(gc, 17);
+    check(keel_local_gc_stats(gc).total_collections == 0 && keel_local_gc_stats(gc).live_objects == 4,
+          "a nested unpin leaves the manager pinned");
+    std::thread resumed([&] { keel_local_gc_unpin_mut(gc, 17); });
+    resumed.join();
+    keel_local_gc_maybe_collect(gc);
+    const auto stats = keel_local_gc_stats(gc);
+    check(stats.total_collections == 1 && stats.live_objects == 1 &&
+              stats.total_reclaimed_objects == 3 && keel_local_gc_get_root(gc) == root,
+          "final unpin by the same logical fiber collects above the soft threshold");
+    keel_local_gc_destroy(gc);
+}
+
+static void test_local_gc_layouts() {
+    static constexpr keel_type_trace_info_t large = {"Large", 48 * 1024, 4096, 0, nullptr, 0};
+    static constexpr keel_type_trace_info_t aligned = {"Aligned", 16, 256, 0, nullptr, 0};
+    static constexpr keel_type_trace_info_t empty = {"Empty", 0, 1, 0, nullptr, 0};
+    static constexpr keel_type_trace_info_t too_big = {"TooBig", KEEL_CHUNK_SIZE, 8, 0, nullptr, 0};
+    auto* gc = keel_local_gc_create(2 * KEEL_CHUNK_SIZE);
+    check(gc, "create a GC manager for mixed sizes and alignments");
+    void* root = keel_local_gc_alloc(gc, &large);
+    void* a = keel_local_gc_alloc(gc, &aligned);
+    void* b = keel_local_gc_alloc(gc, &aligned);
+    void* zero = keel_local_gc_alloc(gc, &empty);
+    check(root && reinterpret_cast<uintptr_t>(root) % large.align == 0 &&
+              a && reinterpret_cast<uintptr_t>(a) % aligned.align == 0 &&
+              b && reinterpret_cast<uintptr_t>(b) % aligned.align == 0 && a != b && zero &&
+              !keel_local_gc_alloc(gc, &too_big), "GC handles alignment, zero size and the chunk size limit");
+    keel_local_gc_set_root(gc, root, &large);
+    check_island_trap([](void* arg) -> int64_t {
+        auto* gc = static_cast<keel_local_gc_t*>(arg);
+        keel_local_gc_set_root(gc, keel_local_gc_get_root(gc), &gc_node_trace);
+        return 0;
+    }, gc, "local GC root must be a live object with its exact trace descriptor");
+    keel_local_gc_collect(gc);
+    const auto stats = keel_local_gc_stats(gc);
+    check(keel_local_gc_get_root(gc) == root && stats.live_bytes == large.size &&
+              stats.total_reclaimed_objects == 3 && stats.total_reclaimed_bytes == 2 * aligned.size + 1 &&
+              stats.empty_chunks_returned == 2, "GC keeps the large object and frees other size classes");
+    keel_local_gc_destroy(gc);
 }
 
 int main() {
@@ -1897,4 +2149,9 @@ int main() {
     test_custom_mem_collection_routing();
     test_custom_mem_descriptor_reuse();
     test_modal_islands();
+    test_local_gc_cycles_and_poisoning();
+    test_local_gc_deep_graph();
+    test_local_gc_exact_island_edges();
+    test_local_gc_quiescence();
+    test_local_gc_layouts();
 }
