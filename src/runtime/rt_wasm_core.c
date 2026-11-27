@@ -296,6 +296,11 @@ static KEEL_WASM_TLS bool wasm_canceling;
 static KEEL_WASM_TLS keel_trap_info_t wasm_trap_info;
 static KEEL_WASM_TLS char wasm_trap_message[256];
 
+/* A stable execution identity for mutable island pins on the host thread. */
+static KEEL_WASM_TLS struct keel_context_frame* wasm_context_frame;
+
+struct keel_context_frame** keel_current_frame_slot(void) { return &wasm_context_frame; }
+
 keel_cleanup_node_t* keel_cleanup_top(void) { return wasm_cleanup_top; }
 
 void keel_cleanup_push(keel_cleanup_node_t* node, keel_cleanup_kind_t kind,

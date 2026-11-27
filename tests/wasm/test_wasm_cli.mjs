@@ -61,6 +61,28 @@ async function standalone(compiler, work) {
   exports.keel_wasm_free_bytes(pointer)
 }
 
+async function mutableIsland(compiler, work) {
+  const source = join(work, "island.keel")
+  const output = join(work, "island.wasm")
+  await writeFile(source, `import std.mem.{MutIsland}
+struct Box { value: i64 }
+
+fn main() -> i64 {
+    let island = MutIsland[Box].create(65536, Box { value: 19 })
+    let result = island.with_mut(|box: ref mut Box| -> i64 {
+        box.value += 23
+        box.value
+    })
+    assert_eq(island.with_mut(|box: ref mut Box| -> i64 { box.value }), 42)
+    island.destroy()
+    return result
+}
+`)
+  build(compiler, source, output, work, [`--target=${browserTarget}`])
+  const {instance} = await WebAssembly.instantiate(await readFile(output))
+  assert.equal(instance.exports.keel_fn_main(), 42n)
+}
+
 async function wasip2Stdout(compiler, work) {
   const source = join(work, "stdout.keel")
   const output = join(work, "stdout.wasm")
@@ -302,6 +324,7 @@ for (const compiler of compilers) {
         await nestedSuspension(compiler, work)
       } else {
         await standalone(compiler, work)
+        if (target === browserTarget) await mutableIsland(compiler, work)
         if (target === "wasm32-wasip2") await wasip2Stdout(compiler, work)
       }
     } finally {
