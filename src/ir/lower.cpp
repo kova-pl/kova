@@ -129,6 +129,8 @@ IrModule Lowerer::lower(const FileAst& file) {
         } else if (inst.ast_fn && inst.ast_fn->body.valid() && !inst.ast_fn->from_metadata) {
             current_mono_fn_ = inst.mangled_name;
             mod.functions.push_back(lower_fn(*inst.ast_fn, inst.mangled_name, inst.param_types, inst.ret_type));
+            if (sema_.place_functions.contains(inst.mangled_name))
+                mod.functions.push_back(lower_fn(*inst.ast_fn, inst.mangled_name, inst.param_types, inst.ret_type, true));
             current_mono_fn_.clear();
         }
     }
@@ -144,6 +146,8 @@ IrModule Lowerer::lower(const FileAst& file) {
                     mod.functions.push_back(lower_external(*fn, fn->name, pts, rt));
                 } else {
                     mod.functions.push_back(lower_fn(*fn, fn->name, pts, rt));
+                    if (sema_.place_functions.contains(fn->name))
+                        mod.functions.push_back(lower_fn(*fn, fn->name, pts, rt, true));
                 }
             }
         }
@@ -245,11 +249,12 @@ IrExprPtr Lowerer::lower_island_call(ExprId id, const sema::IslandCall& call, se
 }
 
 IrFunction Lowerer::lower_fn(const FnDecl& fn, const std::string& mangled_name,
-                             const std::vector<sema::SemTypeId>& param_types, sema::SemTypeId ret_type) {
+                             const std::vector<sema::SemTypeId>& param_types, sema::SemTypeId ret_type,
+                             bool place_entry) {
     IrFunction out;
-    out.name = mangled_name;
+    out.name = place_entry ? mangled_name + ".$place" : mangled_name;
     out.borrow_mut_self = sema_.trait_mut_receivers.contains(mangled_name);
-    out.export_symbol = sema::export_name(ast_, fn);
+    if (!place_entry) out.export_symbol = sema::export_name(ast_, fn);
     out.cold = sema::find_annotation(fn.annotations, "cold");
     out.hot = sema::find_annotation(fn.annotations, "hot");
     if (const auto* hint = sema::find_annotation(fn.annotations, "inline")) {
@@ -264,7 +269,8 @@ IrFunction Lowerer::lower_fn(const FnDecl& fn, const std::string& mangled_name,
     out.package_name = current_pkg_;
     for (size_t i = 0; i < fn.params.size(); ++i) {
         sema::SemTypeId pt = i < param_types.size() ? param_types[i] : sema_.types.i64_type();
-        out.params.push_back(IrParam{fn.params[i].name, pt});
+        const auto& param = fn.params[i];
+        out.params.push_back(IrParam{param.name, pt, place_entry && param.is_mut && !param.is_move && !param.is_own});
     }
 
     cleanup_scopes_.clear();
@@ -272,6 +278,17 @@ IrFunction Lowerer::lower_fn(const FnDecl& fn, const std::string& mangled_name,
         out.body = lower_block_stmts(*blk, true);
     }
     return out;
+}
+
+IrExprPtr Lowerer::lower_direct_call(ExprId id, sema::SemTypeId type, std::string target,
+                                     std::vector<IrExprPtr> args) {
+    IrCall call{std::move(target), std::move(args)};
+    if (const auto* places = sema_.borrowed_places(id, current_mono_fn_);
+        places && sema_.place_functions.contains(call.callee)) {
+        call.callee += ".$place";
+        for (const auto place : *places) call.borrow_args.push_back(place.valid());
+    }
+    return std::make_unique<IrExpr>(IrExpr{type, std::move(call)});
 }
 
 IrExprPtr Lowerer::maybe_widen_result(IrExprPtr expr, sema::SemTypeId target_type) {
@@ -700,7 +717,7 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                                 }
                                 args.push_back(std::move(arg));
                             }
-                            return std::make_unique<IrExpr>(IrExpr{ty, IrCall{std::move(target), std::move(args)}});
+                            return lower_direct_call(id, ty, std::move(target), std::move(args));
                         }
                     }
                 }
@@ -767,7 +784,7 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                         }
                         args.push_back(std::move(arg_ir));
                     }
-                    return std::make_unique<IrExpr>(IrExpr{ty, IrCall{std::move(target), std::move(args)}});
+                    return lower_direct_call(id, ty, std::move(target), std::move(args));
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, IrVoidLit{}});
             } else if constexpr (std::is_same_v<T, FieldExpr>) {

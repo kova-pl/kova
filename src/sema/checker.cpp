@@ -1909,6 +1909,7 @@ std::optional<RefCap> Checker::reference_access(ExprId id) const {
     if (!id.valid()) return std::nullopt;
     if (downgraded_places_.contains(id.index)) return RefCap::TempRo;
     if (const auto* ref = res_.types.heap_ref(res_.type_of(id, current_mono_fn_))) return ref->cap;
+    if (const auto* binding = binding_of(id); binding && binding->borrowed_view) return binding->borrowed_view;
     const auto& node = ast_.exprs.get(id.index).kind;
     if (const auto* field = std::get_if<FieldExpr>(&node)) return reference_access(field->base);
     if (const auto* index = std::get_if<IndexExpr>(&node)) return reference_access(index->base);
@@ -1986,6 +1987,59 @@ bool Checker::is_lvalue_mutable(ExprId id, Span span) {
     return true;
 }
 
+void Checker::check_mutable_borrows(ExprId id, const CallExpr& call, const FnSymbol* signature) {
+    const auto span = ast_.exprs.get(id.index).span;
+    const auto* method = std::get_if<FieldExpr>(&ast_.exprs.get(call.callee.index).kind);
+    const bool has_self = signature && method && !signature->param_names.empty() &&
+        signature->param_names.front() == "self";
+    const auto is_place = [&](auto&& self, ExprId expression) -> bool {
+        const auto& kind = ast_.exprs.get(expression.index).kind;
+        if (const auto* field = std::get_if<FieldExpr>(&kind)) return self(self, field->base);
+        if (const auto* index = std::get_if<IndexExpr>(&kind)) return self(self, index->base);
+        const auto* unary = std::get_if<UnaryExpr>(&kind);
+        return binding_of(expression) || (unary && unary->op == TokenKind::Star);
+    };
+    const auto mutable_param = [&](size_t index) {
+        return signature && index < signature->param_mut.size() && signature->param_mut[index] &&
+            (index >= signature->param_moves.size() || !signature->param_moves[index]);
+    };
+    std::vector<ExprId> places(call.args.size() + has_self);
+    const bool trait_receiver = signature && res_.trait_mut_receivers.contains(signature->name);
+    if (has_self && mutable_param(0) && is_place(is_place, method->base)) {
+        const auto reference = res_.types.heap_ref(res_.type_of(method->base, current_mono_fn_));
+        const auto access = reference_access(method->base);
+        if (access && *access != RefCap::Mut) check_reference_write(*access, span);
+        else if ((reference && access == RefCap::Mut) || dynamic_receiver_mutable(method->base)) {
+            places.front() = method->base;
+        } else if (!trait_receiver && signature->ret_type != signature->param_types.front() &&
+                   !signature->defining_pkg.starts_with("std.")) {
+            (void)is_lvalue_mutable(method->base, span);
+        }
+    }
+    bool needs_place_entry = places.size() && places.front().valid() && !trait_receiver;
+    for (size_t i = 0; i < call.mut_args.size(); ++i) {
+        if (!call.mut_args[i]) continue;
+        const auto arg = call.args[i];
+        const auto index = i + has_self;
+        const auto where = ast_.exprs.get(arg.index).span;
+        if (!mutable_param(index) || signature->is_extern || signature->from_metadata) {
+            diag_.error("E0203", where, "`mut` argument requires a direct mutable Keel parameter");
+        } else if (!is_place(is_place, arg)) {
+            diag_.error("E0203", where, "`mut` argument must be a mutable place");
+        } else if (index < signature->param_types.size() &&
+                   signature->param_types[index] != res_.type_of(arg, current_mono_fn_)) {
+            diag_.error("E0902", where, "a mutable borrow requires the exact parameter type");
+        } else if (is_lvalue_mutable(arg, where)) {
+            places[index] = arg;
+            needs_place_entry = true;
+        }
+    }
+    if (signature && !signature->is_extern && !signature->from_metadata && needs_place_entry)
+        res_.place_functions.insert(signature->name);
+    if (std::ranges::any_of(places, [](ExprId place) { return place.valid(); }))
+        res_.mutable_borrows[current_mono_fn_][id.index] = std::move(places);
+}
+
 void Checker::check_stmt(StmtId id) {
     if (!id.valid()) return;
     const auto& node = ast_.stmts.get(id.index);
@@ -2034,7 +2088,13 @@ void Checker::check_stmt(StmtId id) {
                     if (ref_scope > res_.symbols.scope_depth()) {
                         diag_.error("E0707", node.span, "managed reference outlives its local memory manager");
                     }
-                    define_local({s.name, final_t, s.is_mut, node.span, 0, ref_scope});
+                    VarSymbol binding{s.name, final_t, s.is_mut, node.span, 0, ref_scope};
+                    if (!res_.types.heap_ref(final_t) &&
+                        (res_.types.contains_ref(final_t) || res_.types.contains_unsafe_cell(final_t))) {
+                        if (const auto access = reference_access(s.init); access && *access != RefCap::Mut)
+                            binding.borrowed_view = access;
+                    }
+                    define_local(std::move(binding));
                 }
             } else if constexpr (std::is_same_v<T, AssignStmt>) {
                 const auto old_write_only = std::exchange(write_only_, s.op == TokenKind::Eq ? s.target : ExprId{});
@@ -2073,8 +2133,12 @@ void Checker::check_stmt(StmtId id) {
                     const auto* caller = res_.symbols.lookup_fn(current_mono_fn_.empty() ? current_fn_name_ : current_mono_fn_);
                     const bool direct_call = s.value.valid() &&
                         std::holds_alternative<CallExpr>(ast_.exprs.get(s.value.index).kind);
+                    const auto has_mut_params = [](const FnSymbol* fn) {
+                        return fn && std::ranges::any_of(fn->param_mut, [](bool mut) { return mut; });
+                    };
                     if (!direct_call || !callee || !caller || callee->is_builtin || pending_cleanups_ || in_defer_ ||
-                        val_t != current_fn_ret_ || callee->param_types != caller->param_types) {
+                        val_t != current_fn_ret_ || callee->param_types != caller->param_types ||
+                        has_mut_params(callee) || has_mut_params(caller)) {
                         diag_.error("E0819", annotation->span,
                             "must_tail requires a direct return call with a matching ABI and no pending cleanups");
                     }
@@ -2284,7 +2348,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         if (var->lint_binding && id != write_only_) local_lints_[var->lint_binding - 1].used = true;
                         if (var->ref_scope) local_ref_scopes_[id.index] = var->ref_scope;
                         if (const auto* active = active_mut_island(); active && var->scope_depth < active->depth &&
-                            res_.types.contains_ref(var->type)) {
+                            (res_.types.contains_ref(var->type) || res_.types.contains_unsafe_cell(var->type))) {
                             const auto* ref = res_.types.heap_ref(var->type);
                             if (!ref || ref->cap != RefCap::Any) {
                                 downgraded_places_.insert(id.index);
@@ -2668,6 +2732,18 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         SemTypeId method_self = res_.types.is_heap_ref(base_t)
                                                     ? std::get<HeapRefSem>(res_.types.get(base_t).kind).inner
                                                     : base_t;
+                        if (const auto* cell = res_.types.unsafe_cell(method_self);
+                            cell && (fe->field == "create" || fe->field == "set")) {
+                            const auto element = cell->type_arguments.front();
+                            if (res_.types.contains_universal_ref(element))
+                                diag_.error("E0901", node.span, "read-only universal reference cannot be stored in an UnsafeCell");
+                            if (res_.types.contains_any_error(element))
+                                diag_.error("E0907", node.span, "AnyError cannot be stored in an arena allocation");
+                            if (fe->field == "set") {
+                                if (const auto access = reference_access(fe->base))
+                                    check_reference_write(*access, node.span);
+                            }
+                        }
                         std::string tname = res_.types.mangle(method_self);
                         std::string mangled;
                         if (auto im = impl_methods_.find(tname); im != impl_methods_.end()) {
@@ -2691,6 +2767,10 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             if (sym) {
                                 check_call_effects(sym->effects, fe->field, node.span);
                                 check_call_args(e, sym->param_types, receiver, fe->field, node.span);
+                                if (res_.types.unsafe_cell(method_self) && fe->field == "get") {
+                                    if (const auto access = reference_access(fe->base))
+                                        return adapt_field_type(sym->ret_type, *access);
+                                }
                                 if (fe->field == "send" && res_.channel_payload(method_self) &&
                                     e.args.size() == 1 && local_ref_scopes_[e.args.front().index])
                                     diag_.error("E0707", node.span, "a channel cannot transfer a local arena allocation");
@@ -3287,19 +3367,18 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
 
     if (const auto* call = std::get_if<CallExpr>(&node.kind)) {
         const auto target = res_.call_target(id, current_mono_fn_);
+        check_mutable_borrows(id, *call, res_.symbols.lookup_fn(target));
         if (const auto* signature = res_.symbols.lookup_fn(target)) {
             size_t receiver = 0;
             if (const auto* field = std::get_if<FieldExpr>(&ast_.exprs.get(call->callee.index).kind);
                 field && !signature->param_names.empty() && signature->param_names.front() == "self") {
                 receiver = 1;
                 if (!signature->param_mut.empty() && signature->param_mut.front()) {
-                    if (const auto access = reference_access(field->base)) check_reference_write(*access, node.span);
                     note_mutation(field->base);
                 }
             }
             for (size_t i = 0; i < call->args.size() && i + receiver < signature->param_mut.size(); ++i) {
                 if (signature->param_mut[i + receiver]) {
-                    if (const auto access = reference_access(call->args[i])) check_reference_write(*access, node.span);
                     note_mutation(call->args[i]);
                 }
             }

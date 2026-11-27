@@ -43,7 +43,12 @@ struct IrIntOp {
     IrExprPtr rhs;
 };
 struct IrCast { IrExprPtr expr; sema::SemTypeId target = sema::kInvalidType; };
-struct IrCall { std::string callee; std::vector<IrExprPtr> args; bool must_tail = false; };
+struct IrCall {
+    std::string callee;
+    std::vector<IrExprPtr> args;
+    bool must_tail = false;
+    std::vector<bool> borrow_args{};
+};
 struct IrFnAddr { std::string target; };
 struct IrIndirectCall { IrExprPtr callee; std::vector<IrExprPtr> args; };
 struct IrSpawnClosure {
@@ -242,6 +247,7 @@ struct IrStmt {
 struct IrParam {
     std::string name;
     sema::SemTypeId type = sema::kInvalidType;
+    bool borrowed = false;
 };
 
 struct IrFunction {

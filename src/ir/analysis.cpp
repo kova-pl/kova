@@ -164,7 +164,10 @@ struct TirVisitor {
 class LastUseVisitor : public TirVisitor {
 public:
     TirLastUses analyze(const IrFunction& fn) {
-        for (const auto& param : fn.params) bind(param.name);
+        for (const auto& param : fn.params) {
+            bind(param.name);
+            if (param.borrowed) deferred_.insert(param.name);
+        }
         if (fn.borrow_mut_self && !fn.params.empty()) deferred_.insert(fn.params.front().name);
         for (const auto& stmt : fn.body) {
             reads_.clear();

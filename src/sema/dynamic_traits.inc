@@ -259,6 +259,7 @@ void Checker::validate_imported_dynamic_contracts(const FileAst& file) {
 }
 
 bool Checker::dynamic_receiver_mutable(ExprId id) const {
+    if (const auto access = reference_access(id)) return *access == RefCap::Mut;
     const auto& kind = ast_.exprs.get(id.index).kind;
     if (const auto* ident = std::get_if<IdentExpr>(&kind)) {
         const auto* variable = res_.symbols.lookup_var(ident->path.front());
@@ -271,6 +272,10 @@ bool Checker::dynamic_receiver_mutable(ExprId id) const {
         const auto type = res_.type_of(index->base, current_mono_fn_);
         if (const auto* slice = res_.types.slice(type)) return slice->is_mut;
         return dynamic_receiver_mutable(index->base);
+    }
+    if (const auto* unary = std::get_if<UnaryExpr>(&kind); unary && unary->op == TokenKind::Star) {
+        const auto* pointer = res_.types.raw_pointer(res_.type_of(unary->operand, current_mono_fn_));
+        return pointer && pointer->is_mut;
     }
     return false;
 }

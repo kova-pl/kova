@@ -20,6 +20,7 @@ struct VarSymbol {
     size_t scope_depth = 0;
     size_t ref_scope = 0;
     size_t lint_binding = 0;
+    std::optional<RefCap> borrowed_view{};
 };
 
 struct FnSymbol {

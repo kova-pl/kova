@@ -109,6 +109,11 @@ SemTypeId Checker::check_freeze(ExprId id, ExprId operand) {
         diag_.error("E0713", span, "`freeze` requires `move` of a mutable island");
         return res_.types.error_type();
     }
+    if (res_.types.contains_unsafe_cell(island->type_arguments.front())) {
+        diag_.error("E0908", span, "cannot freeze an island containing an UnsafeCell",
+                    "freezing requires permanently read-only storage");
+        return res_.types.error_type();
+    }
     const auto frozen = generic_structs_.find("FrozenIsland");
     if (frozen == generic_structs_.end()) return res_.types.error_type();
     const auto arguments = island->type_arguments;
@@ -176,6 +181,10 @@ std::optional<SemTypeId> Checker::check_island_method(ExprId id, const CallExpr&
     }
     if (field.field == "destroy" || field.field == "collect" || field.field == "freeze") {
         if (check_pinned(field.base, span)) return error;
+    }
+    if (field.field == "freeze" && res_.types.contains_unsafe_cell(root)) {
+        diag_.error("E0908", span, "cannot freeze an island containing an UnsafeCell");
+        return error;
     }
     if (field.field != "import" && field.field != "adopt") return std::nullopt;
     if (field.field == "adopt" && legacy_island_snapshot_ && !activation_of(field.base)) return std::nullopt;

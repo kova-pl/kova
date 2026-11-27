@@ -1051,9 +1051,8 @@ ExprId Parser::parse_expr(uint8_t min_bp, bool allow_struct_lit) {
                         IdentExpr{{"sizeof"}, {subject}}});
                     lhs = ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, CallExpr{lhs, {}}});
                 } else {
-                    auto args = parse_call_args();
-                    lhs = ctx_.add_expr(ExprNode{Span{start, cur().offset - start},
-                                                 CallExpr{lhs, std::move(args)}});
+                    auto call = parse_call(lhs);
+                    lhs = ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, std::move(call)});
                 }
                 continue;
             }
@@ -1587,20 +1586,20 @@ ExprId Parser::parse_closure_expr() {
     return ctx_.add_expr(ExprNode{Span{start, cur().offset - start}, std::move(c)});
 }
 
-std::vector<ExprId> Parser::parse_call_args() {
-    std::vector<ExprId> args;
+CallExpr Parser::parse_call(ExprId callee) {
+    CallExpr call{callee, {}};
     expect(TokenKind::LParen, "`(`");
     while (!at_end() && !at(TokenKind::RParen)) {
         if (at(TokenKind::Ident) && peek().kind == TokenKind::Colon) {
             advance();
             advance();
         }
-        match(TokenKind::KwMut);
-        args.push_back(parse_expr(0, true));
+        call.mut_args.push_back(match(TokenKind::KwMut));
+        call.args.push_back(parse_expr(0, true));
         if (!match(TokenKind::Comma)) break;
     }
     expect(TokenKind::RParen, "`)`");
-    return args;
+    return call;
 }
 
 // ---------------- AST Dumper ----------------

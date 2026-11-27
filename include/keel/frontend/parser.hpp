@@ -78,7 +78,7 @@ private:
     PatternId parse_pattern_atom();
     ExprId parse_with_expr();
     ExprId parse_closure_expr();
-    std::vector<ExprId> parse_call_args();
+    CallExpr parse_call(ExprId callee);
     TokenKind after_bracket_suffix() const noexcept;
 
     [[nodiscard]] static bool is_assign_op(TokenKind k) noexcept;

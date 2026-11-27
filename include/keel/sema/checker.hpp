@@ -95,6 +95,16 @@ struct SemaResult {
     std::unordered_map<std::string, std::unordered_map<uint32_t, SpawnClosureInfo>> spawn_closures;
     std::unordered_map<std::string, std::unordered_map<uint32_t, IslandCall>> island_calls;
     std::unordered_map<std::string, std::unordered_set<uint32_t>> evacuation_scopes;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, std::vector<ExprId>>> mutable_borrows;
+    std::unordered_set<std::string> place_functions;
+
+    [[nodiscard]] const std::vector<ExprId>* borrowed_places(ExprId id, const std::string& function) const {
+        auto instance = mutable_borrows.find(function);
+        if (instance == mutable_borrows.end()) instance = mutable_borrows.find("");
+        if (instance == mutable_borrows.end()) return nullptr;
+        const auto call = instance->second.find(id.index);
+        return call == instance->second.end() ? nullptr : &call->second;
+    }
 
     [[nodiscard]] bool saves_evacuation_destination(ExprId id, const std::string& function) const {
         const auto scope = evacuation_scopes.find(function);
@@ -412,6 +422,7 @@ private:
     SemTypeId check_indirect_call(ExprId id, const CallExpr& call, FnTypeSem signature, Span span);
     void check_call_args(const CallExpr& call, const std::vector<SemTypeId>& params,
                          size_t receiver, std::string_view name, Span span);
+    void check_mutable_borrows(ExprId id, const CallExpr& call, const FnSymbol* signature);
     void collect_key(const GlobalDecl& global, Span span);
     SemTypeId name_key(SemTypeId type, ExprId init, std::string_view canonical_name, bool local, uint64_t imported = 0);
     std::optional<SemTypeId> lookup_key(std::string_view name, Span span);

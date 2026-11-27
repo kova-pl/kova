@@ -465,6 +465,17 @@ public:
         return has_property(id, Property::OpaqueStorage, active);
     }
 
+    [[nodiscard]] bool contains_unsafe_cell(SemTypeId id) const {
+        std::unordered_set<SemTypeId> active;
+        return has_property(id, Property::UnsafeCell, active);
+    }
+
+    [[nodiscard]] const StructTypeSem* unsafe_cell(SemTypeId id) const noexcept {
+        const auto* type = id < types_.size() ? std::get_if<StructTypeSem>(&types_[id].kind) : nullptr;
+        return type && type->defining_pkg == "std.mem" && type->generic_name == "UnsafeCell" &&
+            type->type_arguments.size() == 1 ? type : nullptr;
+    }
+
     [[nodiscard]] const StructTypeSem* island(SemTypeId id) const noexcept {
         const auto* type = id < types_.size() ? std::get_if<StructTypeSem>(&types_[id].kind) : nullptr;
         if (!type || type->defining_pkg != "std.mem" || !type->is_unique || type->type_arguments.size() != 1 ||
@@ -786,7 +797,7 @@ public:
 private:
     enum class Property {
         Unique, View, NoEquality, Reference, ArenaHandle, String, UniversalRef, Slice, AnyError,
-        TempRef, IslandBuffer, OpaqueStorage
+        TempRef, IslandBuffer, OpaqueStorage, UnsafeCell
     };
 
     bool has_property(SemTypeId id, Property property, std::unordered_set<SemTypeId>& active) const {
@@ -808,8 +819,12 @@ private:
                 }
                 if (property == Property::IslandBuffer && type.defining_pkg == "std.bytes" &&
                     type.name == "Bytes") return true;
-                if (property == Property::OpaqueStorage && type.defining_pkg == "std.mem" &&
-                    type.generic_name == "UnsafeCell") return true;
+                if (unsafe_cell(id)) {
+                    if (property == Property::OpaqueStorage || property == Property::UnsafeCell ||
+                        property == Property::IslandBuffer) return true;
+                    if ((property == Property::UniversalRef || property == Property::Reference) &&
+                        has(type.type_arguments.front())) return true;
+                }
                 if (property == Property::AnyError && type.defining_pkg == "std.err" &&
                     type.name == "AnyError") return true;
                 if ((type.is_unique && (property == Property::Unique || property == Property::NoEquality)) ||
@@ -837,6 +852,7 @@ private:
                 return !type.is_ffi_pointer && (property == Property::Reference ||
                     (property == Property::TempRef && type.cap == RefCap::TempRo) ||
                     (property == Property::UniversalRef && (type.cap == RefCap::Any || type.cap == RefCap::TempRo)) ||
+                    (property == Property::UnsafeCell && type.cap == RefCap::Mut && has(type.inner)) ||
                     (property == Property::ArenaHandle && has(type.inner)));
             } else if constexpr (std::is_same_v<T, DynTraitSem>) {
                 return property == Property::Reference || property == Property::NoEquality;

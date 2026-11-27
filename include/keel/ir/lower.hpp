@@ -35,7 +35,10 @@ private:
 
     std::string fresh_tmp(std::string_view prefix);
     IrFunction lower_fn(const FnDecl& fn, const std::string& mangled_name,
-                        const std::vector<sema::SemTypeId>& param_types, sema::SemTypeId ret_type);
+                        const std::vector<sema::SemTypeId>& param_types, sema::SemTypeId ret_type,
+                        bool place_entry = false);
+    IrExprPtr lower_direct_call(ExprId id, sema::SemTypeId type, std::string target,
+                                std::vector<IrExprPtr> args);
     std::vector<IrStmtPtr> lower_block_stmts(const BlockExpr& blk, bool is_fn_root);
     void lower_stmt(StmtId id, std::vector<IrStmtPtr>& out);
     sema::SemTypeId type_of(ExprId id) const;

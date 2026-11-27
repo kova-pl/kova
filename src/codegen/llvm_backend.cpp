@@ -307,7 +307,7 @@ private:
     std::unordered_map<llvm::Type*, std::vector<std::vector<unsigned>>> field_paths_;
     std::unordered_map<std::string, llvm::Function*> fn_map_;
     std::unordered_map<llvm::Function*, llvm::Function*> spawn_trampolines_;
-    std::unordered_set<llvm::Function*> mut_receiver_functions_;
+    std::unordered_map<llvm::Function*, std::vector<sema::SemTypeId>> borrowed_functions_;
     std::unordered_map<llvm::Function*, llvm::Function*> closure_entries_;
     std::unordered_map<std::string, llvm::GlobalVariable*> vtable_map_;
     llvm::StructType* dyn_trait_ty_ = nullptr;
@@ -805,8 +805,16 @@ private:
     void declare_functions() {
         for (const auto& fn : mod_.functions) {
             std::vector<llvm::Type*> params;
-            for (const auto& p : fn.params) params.push_back(llvm_type(p.type));
-            if (fn.borrow_mut_self) params.front() = ptr_ty();
+            std::vector<sema::SemTypeId> borrowed(fn.params.size(), sema::kInvalidType);
+            for (size_t i = 0; i < fn.params.size(); ++i) {
+                const auto& p = fn.params[i];
+                if (p.borrowed || (i == 0 && fn.borrow_mut_self)) {
+                    borrowed[i] = p.type;
+                    params.push_back(ptr_ty());
+                } else {
+                    params.push_back(llvm_type(p.type));
+                }
+            }
             if (fn.is_extern && (arena_ffi_name(fn.name) || fn.name == "keel_str_eq_cstr")) continue;
             if (fn.is_extern && !fn.from_metadata && fn.name.starts_with("keel_abi_select_") &&
                 fn_map_.contains(fn.name)) continue;
@@ -839,7 +847,8 @@ private:
                 // Keel-internal definitions also stay hidden between CGUs.
                 lfn->setVisibility(llvm::GlobalValue::HiddenVisibility);
             }
-            if (fn.borrow_mut_self) mut_receiver_functions_.insert(lfn);
+            if (std::ranges::any_of(borrowed, [](auto type) { return type != sema::kInvalidType; }))
+                borrowed_functions_.emplace(lfn, std::move(borrowed));
             function_annotations(*lfn, fn);
             fn_map_[fn.name] = lfn;
             if (!fn.export_symbol.empty()) emit_c_export(fn, lfn);
@@ -976,7 +985,7 @@ private:
         for (auto& arg : cur_llvm_fn_->args()) {
             const auto& p = fn.params[idx++];
             arg.setName(p.name);
-            if (idx == 1 && fn.borrow_mut_self) {
+            if (p.borrowed || (idx == 1 && fn.borrow_mut_self)) {
                 scopes_.back()[p.name] = {&arg, p.type};
                 continue;
             }
@@ -2655,15 +2664,26 @@ private:
                     }
                     if (!callee) return nullptr;
                     std::vector<llvm::Value*> args;
+                    const auto borrowed = borrowed_functions_.find(callee);
                     for (size_t i = 0; i < e.args.size(); ++i) {
                         const auto& operand = *e.args[i];
-                        if (i == 0 && mut_receiver_functions_.contains(callee) && !tp_.is_heap_ref(operand.type)) {
-                            auto* address = emit_lvalue_ptr(operand);
+                        if (borrowed != borrowed_functions_.end() && i < borrowed->second.size() &&
+                            borrowed->second[i] != sema::kInvalidType) {
+                            const auto parameter = borrowed->second[i];
+                            const bool borrow = e.borrow_args.empty() || (i < e.borrow_args.size() && e.borrow_args[i]);
+                            const auto* ref = tp_.heap_ref(operand.type);
+                            if (borrow && ref && ref->inner == parameter) {
+                                args.push_back(emit_expr(operand));
+                                if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                                continue;
+                            }
+                            auto* address = borrow ? emit_lvalue_ptr(operand) : nullptr;
+                            if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
                             if (!address) {
                                 auto* value = emit_expr(operand);
                                 if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
-                                address = create_entry_alloca(llvm_type(operand.type), "self");
-                                builder_.CreateStore(value, address);
+                                address = create_entry_alloca(llvm_type(parameter), "mut.argument");
+                                builder_.CreateStore(coerce_value(value, operand.type, parameter), address);
                             }
                             args.push_back(address);
                             continue;
@@ -6696,7 +6716,7 @@ ir::IrExprPtr clone_ir_expr(const ir::IrExpr& source) {
                 copy.expr = clone_ir_expr_optional(value.expr);
                 result->kind = std::move(copy);
             } else if constexpr (std::is_same_v<T, ir::IrCall>) {
-                ir::IrCall copy{value.callee, {}, value.must_tail};
+                ir::IrCall copy{value.callee, {}, value.must_tail, value.borrow_args};
                 copy.args = clone_exprs(value.args);
                 result->kind = std::move(copy);
             } else if constexpr (std::is_same_v<T, ir::IrIndirectCall>) {
@@ -6927,6 +6947,7 @@ std::string function_abi_signature(const ir::IrFunction& fn, const sema::TypePoo
     text.push_back('(');
     for (size_t index = 0; index < fn.params.size(); ++index) {
         if (index) text.push_back(',');
+        if (fn.params[index].borrowed) text += "mut ";
         text += types.to_string(fn.params[index].type);
     }
     text.push_back(')');

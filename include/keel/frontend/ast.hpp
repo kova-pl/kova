@@ -198,6 +198,7 @@ struct CastExpr {
 struct CallExpr {
     ExprId callee{};
     std::vector<ExprId> args;
+    std::vector<bool> mut_args{};
 };
 struct IndexExpr {
     ExprId base{};

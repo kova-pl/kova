@@ -121,6 +121,47 @@ private:
         return {};
     }
 
+    std::optional<std::pair<BindingId, std::string>> borrow_projection(ExprId id) const {
+        if (!id.valid()) return std::nullopt;
+        const auto& kind = ast_.exprs.get(id.index).kind;
+        if (const auto* field = std::get_if<FieldExpr>(&kind)) {
+            auto base = borrow_projection(field->base);
+            if (base) base->second += "." + field->field;
+            return base;
+        }
+        if (const auto* index = std::get_if<IndexExpr>(&kind)) {
+            auto base = borrow_projection(index->base);
+            if (base) base->second += ".[]";
+            return base;
+        }
+        if (const auto* unary = std::get_if<UnaryExpr>(&kind); unary && unary->op == TokenKind::Star) {
+            auto base = borrow_projection(unary->operand);
+            if (base) base->second += ".*";
+            return base;
+        }
+        if (const auto root = place(id)) return std::pair{*root, std::string{}};
+        return std::nullopt;
+    }
+
+    void check_borrow_projections(ExprId call) {
+        const auto* places = sema_.borrowed_places(call, fn_);
+        if (!places) return;
+        std::vector<std::pair<BindingId, std::string>> borrowed;
+        for (const auto operand : *places) {
+            auto place = borrow_projection(operand);
+            if (!place) continue;
+            for (const auto& [binding, path] : borrowed) {
+                if (binding == place->first && (covers(path, place->second) || covers(place->second, path))) {
+                    const auto& name = bindings_[binding].name;
+                    error("E0909", ast_.exprs.get(operand.index).span,
+                          "overlapping mutable projections `" + name + path + "` and `" + name + place->second + "`");
+                    break;
+                }
+            }
+            borrowed.push_back(std::move(*place));
+        }
+    }
+
     SemTypeId type(ExprId id) const { return sema_.type_of(id, fn_); }
 
     Obligation obligation(SemTypeId type) const {
@@ -453,6 +494,7 @@ private:
             } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
                 for (auto item : e.elems) expr(item, Use::Escape);
             } else if constexpr (std::is_same_v<T, CallExpr>) {
+                check_borrow_projections(id);
                 const auto& callee = ast_.exprs.get(e.callee.index).kind;
                 if (const auto* island = sema_.island_call(id, fn_)) {
                     expr(island->receiver, Use::Read);
