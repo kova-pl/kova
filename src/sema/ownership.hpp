@@ -78,6 +78,7 @@ private:
     bool captures_view_ = false;
     bool replaying_defer_ = false;
     size_t function_base_ = 0;
+    size_t trap_base_ = 0;
 
     void error(const char* code, Span span, const std::string& message) {
         if (diagnostics_.emplace(code, span.offset).second) diag_.error(code, span, message);
@@ -190,7 +191,7 @@ private:
 
     void enter_scope() { scopes_.emplace_back(); }
 
-    enum class Exit { Normal, Error, Result };
+    enum class Exit { Normal, Error, Result, Trap };
 
     Exit result_exit(ExprId id) const {
         if (!id.valid() || !sema_.types.is_result(type(id))) return Exit::Normal;
@@ -225,8 +226,20 @@ private:
                     cursor_ = join;
                 }
             }
-            for (auto binding : scopes_[i - 1].locals) event(Op::Drop, binding, span);
+            if (reason != Exit::Trap) {
+                for (auto binding : scopes_[i - 1].locals) event(Op::Drop, binding, span);
+            }
         }
+    }
+
+    void trap_edge(Span span) {
+        if (!cursor_ || replaying_defer_ ||
+            std::none_of(scopes_.begin() + trap_base_, scopes_.end(), [](const auto& scope) {
+                return std::ranges::any_of(scope.defers, &Deferred::error_only);
+            })) return;
+        const auto normal = cursor_;
+        exit_scopes(trap_base_, span, Exit::Trap);
+        cursor_ = normal;
     }
 
     void leave_scope(Span span, Exit reason = Exit::Normal) {
@@ -443,6 +456,7 @@ private:
                     for (const auto& [name, binding] : scope.names) item.captures[name] = binding;
                 }
                 scopes_.back().defers.push_back(std::move(item));
+                if (s.error_only) trap_edge(node.span);
             } else if constexpr (std::is_same_v<T, WhileStmt>) {
                 loop(s.cond, s.body, node.span);
             } else if constexpr (std::is_same_v<T, ForStmt>) {
@@ -577,6 +591,7 @@ private:
                     edge(caller, body);
                     cursor_ = body;
                     const auto base = std::exchange(function_base_, scopes_.size());
+                    const auto trap_base = std::exchange(trap_base_, scopes_.size());
                     const auto previous_exit = std::exchange(activation_exit_, {});
                     auto loops = std::exchange(loops_, {});
                     const auto replay = std::exchange(replaying_defer_, false);
@@ -592,6 +607,7 @@ private:
                     replaying_defer_ = replay;
                     loops_ = std::move(loops);
                     function_base_ = base;
+                    trap_base_ = trap_base;
                     activation_exit_ = previous_exit;
                     cursor_ = caller;
                     if (use == Use::Discard) discarded(ty, node.span);
@@ -611,6 +627,7 @@ private:
                         edge(caller, body);
                         cursor_ = body;
                         const auto base = std::exchange(function_base_, scopes_.size());
+                        const auto trap_base = std::exchange(trap_base_, scopes_.size());
                         const auto previous_exit = std::exchange(activation_exit_, {});
                         auto loops = std::exchange(loops_, {});
                         const auto replay = std::exchange(replaying_defer_, false);
@@ -622,6 +639,7 @@ private:
                         replaying_defer_ = replay;
                         loops_ = std::move(loops);
                         function_base_ = base;
+                        trap_base_ = trap_base;
                         activation_exit_ = previous_exit;
                         cursor_ = caller;
                     } else {
@@ -742,21 +760,46 @@ private:
                 if (carries_view_closure(e.body)) view_closures_.insert(id.index);
             } else if constexpr (std::is_same_v<T, ClosureExpr>) {
                 const auto start = cursor_;
-                const auto outer_capture = capture_base_;
-                const bool outer_view = captures_view_;
-                capture_base_ = bindings_.size();
-                captures_view_ = false;
-                cursor_.reset();
+                const auto outer_capture = std::exchange(capture_base_, bindings_.size());
+                const auto outer_view = std::exchange(captures_view_, false);
+                const auto* signature = sema_.types.function(ty);
+                const auto base = std::exchange(function_base_, scopes_.size());
+                const auto trap_base = std::exchange(trap_base_, scopes_.size());
+                const auto previous_exit = std::exchange(activation_exit_, {});
+                auto loops = std::exchange(loops_, {});
+                if (start && signature) {
+                    cursor_ = this->node();
+                    edge(start, *cursor_);
+                } else {
+                    cursor_.reset();
+                }
                 enter_scope();
-                for (const auto& name : e.params) bind(name, kInvalidType, node.span, false);
-                expr(e.body, Use::Read);
-                scopes_.pop_back();
+                for (size_t i = 0; i < e.params.size(); ++i)
+                    bind(e.params[i], signature ? signature->params[i] : kInvalidType, node.span, false);
+                expr(e.body, signature && signature->ret != sema_.types.void_type() ? Use::Return : Use::Read);
+                leave_scope(node.span);
                 cursor_ = start;
                 if (captures_view_) view_closures_.insert(id.index);
                 captures_view_ = outer_view || captures_view_;
                 capture_base_ = outer_capture;
+                loops_ = std::move(loops);
+                function_base_ = base;
+                trap_base_ = trap_base;
+                activation_exit_ = previous_exit;
             }
         }, node.kind);
+        const auto* binary = std::get_if<BinaryExpr>(&node.kind);
+        const auto* unary = std::get_if<UnaryExpr>(&node.kind);
+        if (std::holds_alternative<CallExpr>(node.kind) || std::holds_alternative<NewExpr>(node.kind) ||
+            std::holds_alternative<IndexExpr>(node.kind) || std::holds_alternative<CastExpr>(node.kind) ||
+            std::holds_alternative<SelectExpr>(node.kind) ||
+            (unary && (unary->op == TokenKind::Minus || unary->op == TokenKind::Star)) ||
+            (binary && (binary->op == TokenKind::Plus || binary->op == TokenKind::Minus ||
+                        binary->op == TokenKind::Star || binary->op == TokenKind::Slash ||
+                        binary->op == TokenKind::Percent || binary->op == TokenKind::PlusPlus ||
+                        binary->op == TokenKind::Shl || binary->op == TokenKind::Shr))) {
+            trap_edge(node.span);
+        }
         if ((use == Use::Return || use == Use::Escape) && carries_view_closure(id)) {
             error("E0712", node.span, "an escaping closure cannot capture an `@view` value");
         }
