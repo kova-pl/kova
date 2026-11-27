@@ -71,6 +71,7 @@ def check_basic(temp):
 
 def check_diagnostics():
     cases = {
+        "effect_alias": ("E_UI_EFFECT_COMPUTE_WRITE", 8, 9, "`create_effect` compute closure cannot write a signal"),
         "effect_compute": ("E_UI_EFFECT_COMPUTE_WRITE", 16, 16, "`create_effect` compute closure cannot write a signal"),
         "extern": ("E_UI_VIEW_SUBSET", 4, 5, "`@view` function cannot contain a call to extern C function `foreign`"),
         "external_write": ("E_UI_VIEW_SUBSET", 2, 5, "`@view` function cannot contain a write to external mutable state"),
@@ -87,12 +88,16 @@ def check_diagnostics():
         actual = [(d["code"], d["line"], d["col"], d["message"]) for d in diagnostics]
         assert actual == [expected], (name, actual)
 
-    fixture = FIXTURES / "core_i5_pos_view_local.keel"
-    assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
+    for name in ("core_i5_pos_view_local", "ui_view_tracked"):
+        fixture = FIXTURES / f"{name}.keel"
+        assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
+    assert compile_source("run", FIXTURES / "lang3_closures_sugar.keel") == ""
+
     for name, code in [
         ("core_i5_neg_view_new", "E0712"),
         ("core_i5_neg_view_escape", "E0712"),
         ("core_i37_neg_view_storage", "E0712"),
+        ("enum_dyn_trait_neg", "E0712"),
         ("wb56_neg_comptime_view", "E0811"),
     ]:
         diagnostics = json.loads(compile_source(

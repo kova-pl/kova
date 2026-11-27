@@ -1655,7 +1655,9 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         let flags: i64 = ivec_get(st.fn_flags, id)
         validate_extern_call(st, pos, flags, name)
         check_function_access(st, pos, id, "call")
-        check_lazy_call_effects(st, pos, ivec_get(st.fn_positions, id), name, declared_effect_mask(flags), -1)
+        if !is_extern_c(flags) || !ui_in_view(st) {
+            check_lazy_call_effects(st, pos, ivec_get(st.fn_positions, id), name, declared_effect_mask(flags), -1)
+        }
         if is_suspend_primitive(name) {
             check_err_boundary_suspend(st, pos, name)
         } else {
@@ -1769,10 +1771,15 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
                 "`with (err: ...)` body cannot call an indirect function value without `@no_suspend`")
         }
     }
-    if has_decl_flag(effects, 8) && read_state_cell(st.unsafe_depth) == 0 {
-        report_error_at(st, pos, "E0224", "calling an extern C function value requires an unsafe block")
+    let foreign = has_decl_flag(effects, 8)
+    if foreign && ui_in_view(st) {
+        ui_subset_error(st, pos, "a call to an extern C function value")
+    } else {
+        if foreign && read_state_cell(st.unsafe_depth) == 0 {
+            report_error_at(st, pos, "E0224", "calling an extern C function value requires an unsafe block")
+        }
+        check_call_effects(st, pos, "function value", effects)
     }
-    check_call_effects(st, pos, "function value", effects)
     let params: i64 = ivec_new()
     let _handle: i64 = ivec_push(params, ty)
     add_operand(operands, value, "", ty)
@@ -4552,6 +4559,9 @@ fn parse_let(st: CompilerState, using_slot: bool) {
     record_local(st, name_pos, ty, is_mut, snapshot_owner(st))
     flow_value_use(st, init_pos, init, get_last_ty(st), 8)
     let origin = island_value_origin(st, ty, init)
+    if read_state_cell(st.has_ui_views) != 0 && is_mut == 0 && callable_type(st, ty) {
+        ui_record_closure_binding(st, name_pos, init)
+    }
     let name = reg_var(st, name_pos, ty, is_mut)
     let binding = var_count(st) - 1
     ivec_set(st.var_island_origins, binding, origin)
@@ -4660,7 +4670,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     flow_capture_assignment(st, id)
     record_closure_capture(st, id)
     let whole_binding: bool = peek_kind(st) != 46 && peek_kind(st) != 91
-    if id >= 0 && ui_view_run_once(st) && ui_external_place(st, id, !whole_binding) {
+    if id >= 0 && ui_view_constructing(st) && ui_external_place(st, id, !whole_binding) {
         ui_subset_error(st, pos, "a write to external mutable state")
     }
     let modal_projection = id >= 0 && !whole_binding && modal_binding_downgraded(st, id) &&

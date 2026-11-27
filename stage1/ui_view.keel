@@ -5,6 +5,8 @@ import state
 import aggregates
 import move_flow
 import hir_frontend
+import snapshot_forms
+import const_generics
 
 const UI_TRACKED: i64 = 1
 const UI_COMPUTE: i64 = 2
@@ -15,8 +17,10 @@ fn ui_in_view(st: CompilerState) -> bool {
     return id >= 0 && fn_is_view(st, id)
 }
 
-fn ui_view_run_once(st: CompilerState) -> bool {
-    return ui_in_view(st) && read_state_cell(st.closure_captures) == 0
+fn ui_view_constructing(st: CompilerState) -> bool {
+    if !ui_in_view(st) { return false }
+    let mode = read_state_cell(st.ui_closure_mode)
+    return read_state_cell(st.closure_captures) == 0 || has_decl_flag(mode, UI_TRACKED) || has_decl_flag(mode, UI_RENDER)
 }
 
 fn ui_subset_error(st: CompilerState, pos: i64, operation: String) {
@@ -46,9 +50,8 @@ fn ui_check_rx_method(st: CompilerState, pos: i64, owner: i64) {
         report_error_at(st, pos, "E_UI_UNTRACKED_RX", "untracked reactive read in `@view`; use `memo`, `Rx.bind`, or `.peek_once()`")
     }
     if str_eq(name, "set") {
-        if has_decl_flag(mode, UI_COMPUTE) {
-            ui_effect_write_error(st, pos)
-        } else if ui_view_run_once(st) {
+        ui_note_signal_write(st, pos)
+        if !has_decl_flag(mode, UI_COMPUTE) && ui_view_constructing(st) {
             ui_subset_error(st, pos, "a write to external mutable state")
         }
     }
@@ -64,19 +67,23 @@ fn ui_check_write_call(st: CompilerState, pos: i64, id: i64, operands: i64) {
     let name = token_text(st, pos)
     let setter = str_eq(name, "set_i64") || str_eq(name, "set_str") ||
         str_eq(name, "set_bool") || str_eq(name, "set_f64")
-    if setter && has_decl_flag(read_state_cell(st.ui_closure_mode), UI_COMPUTE) {
-        ui_effect_write_error(st, pos)
+    if setter { ui_note_signal_write(st, pos) }
+    if str_eq(name, "create_effect") && !has_receiver(st, id) {
+        ui_check_compute_argument(st, svec_get(ivec_get(operands, 0), 0))
     }
-    if !ui_view_run_once(st) { return }
+    if !ui_view_constructing(st) || (setter && has_decl_flag(read_state_cell(st.ui_closure_mode), UI_COMPUTE)) {
+        return
+    }
     if setter {
         ui_subset_error(st, pos, "a write to external mutable state")
         return
     }
     let values = ivec_get(operands, 0)
     let mutations = ivec_get(st.fn_param_mut, id)
+    let params = fn_param_types(st, id)
     let mut i = 0
     while i < svec_len(values) && i < ivec_len(mutations) {
-        if ivec_get(mutations, i) != 0 {
+        if ivec_get(mutations, i) != 0 || managed_ref_kind(st, ivec_get(params, i)) == HIR_REF_MUT {
             let binding = operand_binding(st, svec_get(values, i), true)
             if binding >= 0 && ui_external_place(st, binding, true) {
                 ui_subset_error(st, pos, "a write to external mutable state")
@@ -122,18 +129,79 @@ fn ui_mark_closure(st: CompilerState, start: i64, mode: i64) {
     while ivec_get(st.tok_kinds, pos) == 40 { pos += 1 }
     let kind = ivec_get(st.tok_kinds, pos)
     if kind == 16 || kind == 124 {
-        let _site = ivec_push(st.ui_closure_sites, pos)
-        let _mode = ivec_push(st.ui_closure_sites, mode)
+        let mut sites = read_state_cell(st.ui_closure_sites)
+        if sites == 0 {
+            sites = ivec_new()
+            write_state_cell(st.ui_closure_sites, sites)
+        }
+        let _site = ivec_push(sites, pos)
+        let _mode = ivec_push(sites, mode)
     }
 }
 
 fn ui_closure_at(st: CompilerState, pos: i64) -> i64 {
-    let mut i = ivec_len(st.ui_closure_sites)
+    let sites = read_state_cell(st.ui_closure_sites)
+    let mut i = ivec_len(sites)
     while i >= 2 {
         i -= 2
-        if ivec_get(st.ui_closure_sites, i) == pos { return ivec_get(st.ui_closure_sites, i + 1) }
+        if ivec_get(sites, i) == pos { return ivec_get(sites, i + 1) }
     }
     return 0
+}
+
+fn ui_note_signal_write(st: CompilerState, pos: i64) {
+    if has_decl_flag(read_state_cell(st.ui_closure_mode), UI_COMPUTE) {
+        ui_effect_write_error(st, pos)
+        return
+    }
+    let scope = read_state_cell(st.suspend_scope)
+    if scope > -2 { return }
+    let mut writes = read_state_cell(st.ui_signal_writes)
+    if writes == 0 {
+        writes = ivec_new()
+        write_state_cell(st.ui_signal_writes, writes)
+    }
+    let _closure = ivec_push(writes, -2 - scope)
+    let _site = ivec_push(writes, pos)
+}
+
+fn ui_closure_value(st: CompilerState, value: String) -> i64 {
+    if str_starts_with(value, "(CLOSURE ") {
+        let form = snapshot_form(value)
+        if !form.valid { return -1 }
+        let symbol = body_token(form, body_next(form, 2))
+        if str_starts_with(symbol, "$closure.") {
+            return const_decimal_bits(str_slice(symbol, 9, str_len(symbol)))
+        }
+        return -1
+    }
+    let id = operand_binding(st, value, false)
+    let index = read_state_cell(st.ui_closure_bindings)
+    if id < 0 || index == 0 || var_mutable(st, id) { return -1 }
+    return pair_index_find(index, read_state_cell(st.current_fn_id), ivec_get(st.var_positions, id))
+}
+
+fn ui_record_closure_binding(st: CompilerState, pos: i64, init: String) {
+    let closure = ui_closure_value(st, init)
+    if closure < 0 { return }
+    let mut index = read_state_cell(st.ui_closure_bindings)
+    if index == 0 {
+        index = pair_index_new()
+        write_state_cell(st.ui_closure_bindings, index)
+    }
+    pair_index_insert(index, read_state_cell(st.current_fn_id), pos, closure)
+}
+
+fn ui_check_compute_argument(st: CompilerState, value: String) {
+    let writes = read_state_cell(st.ui_signal_writes)
+    if writes == 0 { return }
+    let closure = ui_closure_value(st, value)
+    if closure < 0 { return }
+    let mut i = 0
+    while i < ivec_len(writes) {
+        if ivec_get(writes, i) == closure { ui_effect_write_error(st, ivec_get(writes, i + 1)) }
+        i += 2
+    }
 }
 
 // The order and codecs mirror PropertyId and property_schemas in ViewHIR v1.
