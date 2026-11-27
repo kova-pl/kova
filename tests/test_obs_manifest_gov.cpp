@@ -476,6 +476,28 @@ fn place() -> i64 {
             edge.from == "manager:Unknown" && edge.to == "manager:Global";
     }));
 
+    write("by_value.keel", R"(package by_value
+
+struct Node { value: i64 }
+struct Held { interior: Option[ref frozen Node] }
+struct Holder { interior: Option[ref frozen Node] }
+
+fn read_held(value: Held) -> i64 {
+    let holder = new Holder { interior: value.interior }
+    return if holder.interior.is_some() { 1 } else { 0 }
+}
+)");
+    const auto by_value_json = driver::run_process(compiler.string(),
+        {"check", "by_value.keel", "--emit-sema-json"}, root.string());
+    if (by_value_json.status != 0) std::cerr << by_value_json.out << by_value_json.err;
+    check(by_value_json.status == 0);
+    const auto by_value_snapshot = keel::driver::parse_stage1_snapshot(by_value_json.out);
+    check(by_value_snapshot && by_value_snapshot->has_body_facts);
+    check(std::ranges::any_of(by_value_snapshot->mgr_graph.edges, [](const auto& edge) {
+        return edge.function == "by_value.read_held" && edge.field == "interior" &&
+            edge.from == "manager:Global" && edge.to == "manager:Unknown" && edge.kind == "unknown";
+    }));
+
     write("keel.mod", ".{name: \"app\"}\n");
     write("src/main.keel", R"(package app.main
 
