@@ -890,6 +890,18 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     sl.spread_base = lower_expr(e.spread_base);
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(sl)});
+            } else if constexpr (std::is_same_v<T, ClosureExpr>) {
+                const auto& signature = sema_.lambdas.at(current_mono_fn_).at(id.index);
+                IrFunction body;
+                body.name = fresh_tmp("__keel_lambda");
+                body.package_name = current_pkg_;
+                body.ret_type = signature.result;
+                for (size_t i = 0; i < e.params.size(); ++i)
+                    body.params.push_back({e.params[i], signature.params[i]});
+                body.body = lower_outlined_body(e.body, signature.result);
+                auto target = body.name;
+                outlined_functions_.push_back(std::move(body));
+                return std::make_unique<IrExpr>(IrExpr{ty, IrFnAddr{std::move(target)}});
             } else if constexpr (std::is_same_v<T, CatchExpr>) {
                 IrCatch c{lower_expr(e.lhs), e.err_binding, {}, lower_expr(e.handler)};
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(c)});

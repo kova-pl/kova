@@ -21,6 +21,7 @@ struct VarSymbol {
     size_t ref_scope = 0;
     size_t lint_binding = 0;
     std::optional<RefCap> borrowed_view{};
+    bool effect_parameter = false;
 };
 
 struct FnSymbol {
@@ -39,6 +40,7 @@ struct FnSymbol {
     bool from_metadata = false;
     std::vector<bool> param_mut{};
     LifecycleAnnotations lifecycle{};
+    std::vector<size_t> effect_parameters{};
 };
 
 class SymbolTable {

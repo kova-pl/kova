@@ -90,13 +90,16 @@ enum Effect : uint8_t {
     Pure = 0x04,
 };
 
+inline uint8_t effect_annotation(std::string_view name) {
+    if (name == "no_suspend") return NoSuspend;
+    if (name == "no_alloc") return NoAlloc;
+    if (name == "pure") return Pure;
+    return 0;
+}
+
 inline uint8_t effect_mask(const std::vector<Annotation>& annotations) {
     uint8_t mask = 0;
-    for (const auto& annotation : annotations) {
-        if (annotation.name == "no_suspend") mask |= NoSuspend;
-        if (annotation.name == "no_alloc") mask |= NoAlloc;
-        if (annotation.name == "pure") mask |= Pure;
-    }
+    for (const auto& annotation : annotations) mask |= effect_annotation(annotation.name);
     return mask;
 }
 
@@ -228,6 +231,7 @@ struct ClosureExpr {
     ExprId body{};
     std::vector<TypeId> param_types;
     TypeId ret{};
+    uint8_t effects = 0;
 };
 struct CatchExpr {
     ExprId lhs{};

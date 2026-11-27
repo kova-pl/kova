@@ -3384,6 +3384,39 @@ impl ErrorManager for Policy {
 )");
 }
 
+void test_p1_effect_forwarding() {
+    const auto directory = std::filesystem::path(KEELC_FIXTURE_DIR) / "stage1_conformance";
+    int status = -1;
+    const auto output = compile_and_run_keel((directory / "v1_p1_s0_effects.keel").string(), "p1_effects", status);
+    std::ifstream expected(directory / "v1_p1_s0_effects.stdout");
+    check(status == 0 && output == std::string(std::istreambuf_iterator<char>(expected), {}),
+          "effects_of admits a checked pure closure and forwards its contract through aliases");
+    std::ifstream invalid(directory / "v1_p1_s0_neg_effects.keel");
+    expect_compile_error("E0914", std::string(std::istreambuf_iterator<char>(invalid), {}));
+    expect_compile_error("E0914", "@effects_of(value) fn invalid(value: i64) {}");
+    expect_compile_error("E0914", "@effects_of(no_such_parameter) fn invalid[T](f: fn(T)) {}");
+    expect_compile_error("E0914", "@effects_of(f) fn invalid(mut f: fn()) {}");
+    expect_compile_error("E0914", R"(
+        @no_alloc @effects_of(callback) fn run(callback: fn()) { callback() }
+        @no_alloc fn f() { run(|| { let r = new 42 }) }
+    )");
+    expect_compile_error("E0914", R"(
+        fn work() {}
+        @no_suspend @effects_of(callback) fn run(callback: fn()) { callback() }
+        @no_suspend fn f() { run(work) }
+    )");
+    expect_compile_error("E0209", R"(
+        @pure @effects_of(callback) fn run(callback: fn()) { println("independent"); callback() }
+    )");
+    expect_compile_error("E0209", R"(
+        @pure @effects_of(callback) fn run(callback: fn()) { callback() }
+        @pure fn f() { let alias = run; alias(|| {}) }
+    )");
+    expect_compile_error("E0914", R"(
+        fn f() -> fn() -> i64 { let captured = 1; return || { captured } }
+    )");
+}
+
 void test_p1_stack_evidence() {
     TestSources sources("p1_stack_evidence");
     const auto path = sources.put("evidence.keel", R"(
@@ -4208,6 +4241,7 @@ int main() {
     test_p1_cleanup();
     test_p1_isolation();
     test_p1_definition_bounds();
+    test_p1_effect_forwarding();
     test_kir_v2_wave1_reference_extensions();
 
     test_issue3_scalars_and_canonical_error_unions();

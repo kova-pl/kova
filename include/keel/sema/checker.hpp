@@ -40,6 +40,7 @@ struct TraitMethodSig {
     SemTypeId ret_type = kInvalidType;
     uint8_t effects = 0;
     bool mut_receiver = false;
+    std::vector<size_t> effect_parameters{};
 };
 
 struct TraitImplHead {
@@ -66,6 +67,11 @@ struct SpawnClosureInfo {
     ExprId callable;
     ExprId body;
     std::vector<VarSymbol> captures;
+};
+
+struct LambdaInfo {
+    std::vector<SemTypeId> params;
+    SemTypeId result;
 };
 
 struct IsolateInfo {
@@ -105,6 +111,7 @@ struct SemaResult {
     std::unordered_map<std::string, std::unordered_map<uint32_t, SpawnClosureInfo>> spawn_closures;
     std::unordered_map<std::string, std::unordered_map<uint32_t, IslandCall>> island_calls;
     std::unordered_map<std::string, std::unordered_map<uint32_t, IsolateInfo>> isolates;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, LambdaInfo>> lambdas;
     [[nodiscard]] const IsolateInfo* isolate(ExprId id, const std::string& function) const {
         auto instance = isolates.find(function);
         if (instance == isolates.end()) instance = isolates.find("");
@@ -459,11 +466,24 @@ private:
     std::unordered_map<std::string, std::pair<std::string, std::vector<SemTypeId>>> mono_struct_origin_;
 
     void register_builtins();
-    void check_call_effects(uint8_t callee, std::string_view name, Span span);
+    std::optional<uint8_t> inferred_effects_;
+    struct LambdaScope {
+        size_t capture_depth;
+        bool has_return = false;
+    };
+    std::vector<LambdaScope> lambda_scopes_;
+    std::vector<size_t> effect_parameters(const FnDecl& fn, const std::vector<SemTypeId>* types = nullptr);
+    std::unordered_map<const FnDecl*, std::vector<size_t>> declared_effect_parameters_;
+    void check_call_effects(uint8_t callee, std::string_view name, Span span, bool forwarded = false);
+    bool requires_effect(uint8_t unavailable);
+    bool forwarded_effects(ExprId callable) const;
+    uint8_t function_value_effects(const FnSymbol& function, uint8_t guarantees) const;
+    SemTypeId check_lambda(ExprId id, const ClosureExpr& lambda, SemTypeId expected);
     [[nodiscard]] bool value_compatible(SemTypeId expected, SemTypeId actual, Span span);
     SemTypeId check_indirect_call(ExprId id, const CallExpr& call, FnTypeSem signature, Span span);
     void check_call_args(const CallExpr& call, const std::vector<SemTypeId>& params,
-                         size_t receiver, std::string_view name, Span span);
+                         size_t receiver, std::string_view name, Span span,
+                         const std::vector<size_t>& forwarded = {});
     void check_mutable_borrows(ExprId id, const CallExpr& call, const FnSymbol* signature);
     void collect_key(const GlobalDecl& global, Span span);
     SemTypeId name_key(SemTypeId type, ExprId init, std::string_view canonical_name, bool local, uint64_t imported = 0);

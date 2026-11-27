@@ -836,7 +836,8 @@ ExprId Parser::parse_block() {
 }
 
 StmtId Parser::parse_stmt() {
-    if (at(TokenKind::At) && text_of(peek(1)) != "likely" && text_of(peek(1)) != "unlikely") {
+    if (at(TokenKind::At) && text_of(peek(1)) != "likely" && text_of(peek(1)) != "unlikely" &&
+        !effect_annotation(text_of(peek(1)))) {
         auto annotations = parse_annotations();
         auto stmt = parse_stmt();
         if (stmt.valid()) ctx_.stmts.get(stmt.index).annotations = std::move(annotations);
@@ -1118,7 +1119,23 @@ ExprId Parser::parse_prefix(bool allow_struct_lit) {
         case TokenKind::At: {
             advance();
             const auto name = text_of(cur());
-            expect(TokenKind::Ident, "branch hint name");
+            expect(TokenKind::Ident, "expression annotation name");
+            if (auto effects = effect_annotation(name)) {
+                while (at(TokenKind::At) && effect_annotation(text_of(peek(1)))) {
+                    advance();
+                    effects |= effect_annotation(text_of(advance()));
+                }
+                if (at(TokenKind::Pipe) || at(TokenKind::PipePipe)) {
+                    const auto closure = parse_closure_expr();
+                    auto& node = ctx_.exprs.get(closure.index);
+                    std::get<ClosureExpr>(node.kind).effects = effects;
+                    node.span.length += node.span.offset - start;
+                    node.span.offset = start;
+                    return closure;
+                }
+                diag_.error("E0143", cur().span(), "effect annotation requires a closure expression");
+                return ctx_.add_expr({{start, cur().offset - start}, ErrorExpr{}});
+            }
             if (name != "likely" && name != "unlikely") {
                 diag_.error("E0801", {start, cur().offset - start}, "invalid annotation on expression");
             }

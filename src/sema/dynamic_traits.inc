@@ -119,6 +119,8 @@ SemTypeId Checker::resolve_dynamic_type(const DynType& syntax, Span span) {
         if (diag_.error_count() != errors) continue;
         TraitMethodSig signature{method.name, {}, resolve_type(method.ret_type), effect_mask(method.annotations),
             method.params.front().is_mut};
+        for (const auto index : effect_parameters(method))
+            if (index != 0) signature.effect_parameters.push_back(index - 1);
         for (const auto& param : method.params | std::views::drop(1))
             signature.param_types.push_back(resolve_type(param.type));
         if (diag_.error_count() != errors) {

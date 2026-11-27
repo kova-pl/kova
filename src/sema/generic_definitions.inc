@@ -54,6 +54,7 @@ void Checker::check_generic_definitions(const FileAst& file) {
                     ? receiver : definition.resolve_type(param.type));
             }
             signature.ret_type = definition.resolve_type(fn.ret_type);
+            signature.effect_parameters = definition.effect_parameters(fn, &signature.param_types);
             definition.res_.symbols.define_fn(std::move(signature));
             definition.check_fn_body(fn, receiver, name);
         }
@@ -180,6 +181,9 @@ SemTypeId Checker::check_bound_method(const CallExpr& call, const FieldExpr& fie
     const auto result = resolve_type(method->ret_type);
     current_pkg_ = saved_pkg;
     active_type_subst_ = saved;
-    check_call_args(call, params, 0, field.field, span);
+    std::vector<size_t> forwarded;
+    for (const auto index : effect_parameters(*method))
+        if (index >= offset) forwarded.push_back(index - offset);
+    check_call_args(call, params, 0, field.field, span, forwarded);
     return result;
 }

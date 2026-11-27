@@ -308,6 +308,9 @@ private:
                 diag_.error("E0809", a.span, "preview feature is not enabled" +
                     (feature ? ": " + std::string(*feature) : std::string{}));
             }
+        } else if (a.name == "effects_of") {
+            if (effects_of_parameter(ast_, a).empty())
+                diag_.error("E0914", a.span, "`@effects_of` requires one callable parameter name");
         } else if (a.name == "repr") {
             const std::string_view mode = a.arguments.empty() && a.args.size() == 1 ? a.args.front() : word;
             if ((target == StructTarget && mode != "c" && mode != "packed" && mode != "transparent") ||

@@ -185,8 +185,9 @@ void Checker::check_discard(ExprId expr, SemTypeId type, Span span) {
     if (reason && type != res_.types.void_type()) lint(LintRule::MustUse, span, "unused value: " + *reason);
 }
 
-void Checker::check_call_effects(uint8_t callee, std::string_view name, Span span) {
-    const auto missing = current_effects_ & ~callee;
+void Checker::check_call_effects(uint8_t callee, std::string_view name, Span span, bool forwarded) {
+    if (inferred_effects_) *inferred_effects_ &= callee;
+    const auto missing = forwarded ? 0 : current_effects_ & ~callee;
     if (in_match_guard_ && !(callee & NoSuspend))
         diag_.error("E0845", span, "match guard cannot call suspendable function `" + std::string(name) + "`");
     if (in_template_ && (missing & (Pure | NoAlloc)))
@@ -235,13 +236,25 @@ bool Checker::value_compatible(SemTypeId expected, SemTypeId actual, Span span) 
 }
 
 void Checker::check_call_args(const CallExpr& call, const std::vector<SemTypeId>& params,
-                              size_t receiver, std::string_view name, Span span) {
+                              size_t receiver, std::string_view name, Span span,
+                              const std::vector<size_t>& forwarded) {
     if (call.args.size() + receiver != params.size()) {
         diag_.error("E0202", span, "wrong number of arguments to `" + std::string(name) + "`");
     }
     for (size_t i = 0; i < call.args.size(); ++i) {
         const auto expected = i + receiver < params.size() ? params[i + receiver] : kInvalidType;
         const auto actual = check_expr(call.args[i], expected);
+        if (std::ranges::find(forwarded, i + receiver) != forwarded.end() && !res_.types.is_error(actual)) {
+            const auto* function = res_.types.function(actual);
+            const uint8_t guarantees = function ? function->effects : 0;
+            if (inferred_effects_) *inferred_effects_ &= guarantees;
+            if ((current_effects_ & ~guarantees) && !forwarded_effects(call.args[i]))
+                diag_.error("E0914", ast_.exprs.get(call.args[i].index).span,
+                            "callback effects exceed the enclosing contract at `" + std::string(name) + "`");
+            if (in_match_guard_ && !(guarantees & NoSuspend))
+                diag_.error("E0845", ast_.exprs.get(call.args[i].index).span,
+                            "match guard cannot call a possibly suspending callback");
+        }
         if (expected != kInvalidType && !value_compatible(expected, actual, ast_.exprs.get(call.args[i].index).span)) {
             diag_.error("E0202", ast_.exprs.get(call.args[i].index).span,
                         "argument " + std::to_string(i + 1) + " of `" + std::string(name) +
@@ -254,7 +267,7 @@ SemTypeId Checker::check_indirect_call(ExprId id, const CallExpr& call, FnTypeSe
     if (signature.requires_unsafe && !in_unsafe_) {
         diag_.error("E0224", span, "calling an extern C function value requires an `unsafe { ... }` block");
     }
-    check_call_effects(signature.effects, "function value", span);
+    check_call_effects(signature.effects, "function value", span, forwarded_effects(call.callee));
     check_call_args(call, signature.params, 0, "function value", span);
     record_call_target(id, "__indirect");
     return signature.ret;
@@ -624,6 +637,7 @@ std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTyp
         inst.param_types.push_back(pt);
     }
     sym.ret_type = resolve_type(decl->ret_type);
+    sym.effect_parameters = effect_parameters(*decl, &sym.param_types);
     inst.ret_type = sym.ret_type;
 
     res_.symbols.define_fn(std::move(sym));
@@ -693,6 +707,7 @@ std::string Checker::instantiate_generic_impl_method(SemTypeId self_type, const 
                     inst.param_types.push_back(pt);
                 }
                 sym.ret_type = mfn->ret_type.valid() ? resolve_type(mfn->ret_type) : res_.types.void_type();
+                sym.effect_parameters = effect_parameters(*mfn, &sym.param_types);
                 inst.ret_type = sym.ret_type;
 
                 res_.symbols.define_fn(std::move(sym));
@@ -719,6 +734,7 @@ std::string Checker::instantiate_generic_impl_method(SemTypeId self_type, const 
 
 #include "const_generics.inc"
 #include "generic_definitions.inc"
+#include "effects.inc"
 #include "dynamic_traits.inc"
 
 SemTypeId Checker::resolve_type(TypeId id) {
@@ -1168,6 +1184,7 @@ void Checker::collect_impl(const ImplDecl& declaration, Span span, SemTypeId spe
             inst.param_types.push_back(type);
         }
         symbol.ret_type = resolve_type(method->ret_type);
+        symbol.effect_parameters = effect_parameters(*method, &symbol.param_types);
         inst.ret_type = symbol.ret_type;
         res_.symbols.define_fn(std::move(symbol));
         if (!symbolic) {
@@ -1235,6 +1252,8 @@ void Checker::collect_dynamic_traits() {
                     return mentions_abstract(mentions_abstract, param.type);
                 })) continue;
             TraitMethodSig signature{method.name, {}, resolve_type(method.ret_type), effect_mask(method.annotations)};
+            for (const auto index : effect_parameters(method))
+                if (index != 0) signature.effect_parameters.push_back(index - 1);
             for (const auto& param : method.params | std::views::drop(1)) signature.param_types.push_back(resolve_type(param.type));
             res_.traits[name].push_back(std::move(signature));
         }
@@ -1295,7 +1314,10 @@ void Checker::validate_impl(ConcreteImpl& impl) {
         const auto* signature = res_.symbols.lookup_fn(target->second);
         const auto guarantees = effect_mask(required.annotations);
         for (const auto& param : required.type_params) active_type_subst_[param.name] = res_.types.unknown_type();
-        bool matches = actual.params.size() == required.params.size() &&
+        const auto forwarded = effect_parameters(required);
+        bool matches = std::ranges::all_of(signature->effect_parameters, [&](size_t index) {
+                return std::ranges::find(forwarded, index) != forwarded.end();
+            }) && actual.params.size() == required.params.size() &&
             actual.type_params.size() == required.type_params.size() &&
             (signature->effects & guarantees) == guarantees && signature->ret_type == resolve_type(required.ret_type);
         for (size_t i = 0; matches && i < required.params.size(); ++i) {
@@ -1414,7 +1436,10 @@ void Checker::collect_decls(const FileAst& file) {
         } else if (auto* ta = std::get_if<TypeAliasDecl>(&d.kind)) {
             (void)resolve_alias(ta->name, d.span);
         } else if (auto* fn = std::get_if<FnDecl>(&d.kind)) {
-            if (!fn->type_params.empty()) continue;
+            if (!fn->type_params.empty()) {
+                (void)effect_parameters(*fn);
+                continue;
+            }
             FnSymbol sym;
             sym.name = fn->name;
             sym.is_pub = fn->is_pub;
@@ -1433,6 +1458,7 @@ void Checker::collect_decls(const FileAst& file) {
                 sym.param_types.push_back(resolve_type(p.type));
             }
             sym.ret_type = resolve_type(fn->ret_type);
+            sym.effect_parameters = effect_parameters(*fn, &sym.param_types);
             if (fn->is_extern && (!fn->from_metadata || fn->extern_abi == "c"))
                 foreign_signatures.emplace(fn, sym);
             res_.symbols.define_fn(std::move(sym));
@@ -1809,6 +1835,8 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
         ambient_manager_scope_, std::move(local_ref_scopes_), std::move(current_fn_name_),
         std::move(current_mono_fn_), std::move(current_pkg_)};
     const auto saved_cleanups = std::exchange(pending_cleanups_, 0);
+    const auto saved_inference = std::exchange(inferred_effects_, {});
+    auto saved_lambdas = std::exchange(lambda_scopes_, {});
     const auto saved_guard = std::exchange(in_match_guard_, false);
     const auto saved_template = std::exchange(in_template_, false);
     const auto saved_write_only = std::exchange(write_only_, {});
@@ -1841,7 +1869,9 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     for (size_t i = 0; i < fn.params.size(); ++i) {
         SemTypeId pt = (sym && i < sym->param_types.size()) ? sym->param_types[i]
                      : (fn.params[i].name == "self" ? self_type : res_.types.unknown_type());
-        res_.symbols.define_var(VarSymbol{fn.params[i].name, pt, fn.params[i].is_mut, fn.params[i].span});
+        VarSymbol parameter{fn.params[i].name, pt, fn.params[i].is_mut, fn.params[i].span};
+        parameter.effect_parameter = sym && std::ranges::find(sym->effect_parameters, i) != sym->effect_parameters.end();
+        res_.symbols.define_var(std::move(parameter));
     }
 
     SemTypeId body_t = check_expr(fn.body, current_fn_ret_);
@@ -1862,6 +1892,8 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     }
     res_.symbols.pop_scope();
     pending_cleanups_ = saved_cleanups;
+    inferred_effects_ = saved_inference;
+    lambda_scopes_ = std::move(saved_lambdas);
     in_match_guard_ = saved_guard;
     in_template_ = saved_template;
     write_only_ = saved_write_only;
@@ -2174,6 +2206,7 @@ void Checker::check_stmt(StmtId id) {
                         diag_.error("E0707", node.span, "managed reference outlives its local memory manager");
                     }
                     VarSymbol binding{s.name, final_t, s.is_mut, node.span, 0, ref_scope};
+                    binding.effect_parameter = !s.is_mut && forwarded_effects(s.init);
                     if (!res_.types.heap_ref(final_t) &&
                         (res_.types.contains_ref(final_t) || res_.types.contains_unsafe_cell(final_t))) {
                         if (const auto access = reference_access(s.init); access && *access != RefCap::Mut)
@@ -2241,6 +2274,10 @@ void Checker::check_stmt(StmtId id) {
                     return;
                 }
                 if (activations_.empty()) {
+                    if (!lambda_scopes_.empty()) {
+                        lambda_scopes_.back().has_return = true;
+                        if (current_fn_ret_ == kInvalidType) current_fn_ret_ = val_t;
+                    }
                     check_ref_return(s.value, node.span);
                 } else {
                     check_activation_result(s.value, val_t, node.span);
@@ -2342,7 +2379,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
             } else if constexpr (std::is_same_v<T, BoolExpr>) {
                 return res_.types.bool_type();
             } else if constexpr (std::is_same_v<T, TemplateExpr>) {
-                if ((current_effects_ & NoAlloc) || ((current_effects_ & Pure) && e.tag == TemplateTag::Log)) {
+                if (requires_effect(NoAlloc | (e.tag == TemplateTag::Log ? Pure : 0))) {
                     diag_.error("E0834", node.span, "template violates the enclosing function effects");
                 }
                 const auto previous = std::exchange(in_template_, true);
@@ -2388,7 +2425,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     if (e.elems.size() != *length) diag_.error("E0202", node.span, "fixed array literal length mismatch");
                     return expected;
                 }
-                if (current_effects_ & NoAlloc) diag_.error("E0219", node.span, "@no_alloc function cannot construct an owned slice");
+                if (requires_effect(NoAlloc)) diag_.error("E0219", node.span, "@no_alloc function cannot construct an owned slice");
                 return res_.types.make_slice(element, is_mut);
             } else if constexpr (std::is_same_v<T, IndexExpr>) {
                 if (const auto* name = generic_bracket_base(e, node.span)) {
@@ -2401,7 +2438,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         const auto target = instantiate_fn(generic, args, node.span);
                         if (const auto* signature = res_.symbols.lookup_fn(target)) {
                             record_call_target(id, target);
-                            return res_.types.make_function(signature->param_types, signature->ret_type, signature->effects);
+                            return res_.types.make_function(signature->param_types, signature->ret_type,
+                                function_value_effects(*signature, signature->effects));
                         }
                         return res_.types.error_type();
                     }
@@ -2446,6 +2484,9 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     if (const auto* var = lookup_variable(name)) {
                         record_spawn_capture(*var, node.span);
                         record_isolate_capture(*var, node.span);
+                        if (!lambda_scopes_.empty() && var->scope_depth &&
+                            var->scope_depth <= lambda_scopes_.back().capture_depth)
+                            diag_.error("E0914", node.span, "a Stage-0 function value cannot capture the local `" + name + "`");
                         if (var->lint_binding && id != write_only_) local_lints_[var->lint_binding - 1].used = true;
                         if (var->ref_scope) local_ref_scopes_[id.index] = var->ref_scope;
                         const auto* active = active_mut_island();
@@ -2481,7 +2522,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         const auto qualified = fn->defining_pkg.empty() ? name : fn->defining_pkg + "." + name;
                         const auto imported = external_effects_.find(qualified);
                         return res_.types.make_function(fn->param_types, fn->ret_type,
-                            imported != external_effects_.end() ? imported->second : fn->effects,
+                            function_value_effects(*fn, imported != external_effects_.end() ? imported->second : fn->effects),
                             fn->is_extern && fn->extern_abi == "c");
                     }
                     if (auto type = instantiate_named_type(name, e.type_args, node.span)) return *type;
@@ -2525,7 +2566,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 } else if (ambient_manager_scope_) {
                     local_ref_scopes_[id.index] = ambient_manager_scope_;
                 }
-                if (current_effects_ & NoAlloc) {
+                if (requires_effect(NoAlloc)) {
                     diag_.error("E0219", node.span, "`@no_alloc` function cannot allocate with `new`");
                 }
                 const auto inner = check_expr(e.operand);
@@ -2682,7 +2723,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         }
                     }
                 }
-                if (e.op == TokenKind::PlusPlus) { if (current_effects_ & NoAlloc) diag_.error("E0219", node.span, "`@no_alloc` function cannot concatenate strings"); return res_.types.string_type(); }
+                if (e.op == TokenKind::PlusPlus) { if (requires_effect(NoAlloc)) diag_.error("E0219", node.span, "`@no_alloc` function cannot concatenate strings"); return res_.types.string_type(); }
                 switch (e.op) {
                     case TokenKind::EqEq:
                     case TokenKind::BangEq:
@@ -2717,6 +2758,11 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     diag_.error("E0224", node.span, "cannot remove the unsafe requirement from an extern C function value");
                     return res_.types.error_type();
                 }
+                if (res_.types.function(actual) && res_.types.function(target) &&
+                    !res_.types.compatible(target, actual)) {
+                    diag_.error("E0729", node.span, "cast cannot strengthen the effects of a function value");
+                    return res_.types.error_type();
+                }
                 if (res_.types.raw_pointer(actual) || res_.types.raw_pointer(target)) {
                     if (!res_.types.raw_pointer(actual) || !res_.types.raw_pointer(target))
                         diag_.error("E0202", node.span, "raw pointer casts require two raw pointer types");
@@ -2743,7 +2789,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 if (auto* fe = std::get_if<FieldExpr>(&callee_node.kind)) {
                     if (std::holds_alternative<ContextExpr>(ast_.exprs.get(fe->base.index).kind) &&
                         fe->field == "get") {
-                        if (current_effects_ & Pure) {
+                        if (requires_effect(Pure)) {
                             diag_.error("E0209", node.span, "`@pure` function cannot read `context.get`");
                         }
                         const auto arg = e.args.size() == 1 ? check_expr(e.args.front()) : kInvalidType;
@@ -2834,6 +2880,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                     const auto signature = *found;
                                     if (error_decisions_.contains(current_mono_fn_) && !(signature.effects & NoSuspend))
                                         diag_.error("E0912", node.span, "ErrorManager.decide cannot call a suspendable method");
+                                    if (inferred_effects_) *inferred_effects_ &= signature.effects;
                                     if ((current_effects_ & ~signature.effects) ||
                                         (signature.mut_receiver && !dynamic_receiver_mutable(fe->base))) {
                                         diag_.error("E0886", node.span, "dynamic call has incompatible effects or receiver mutability");
@@ -2841,7 +2888,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                     if (signature.mut_receiver) note_mutation(fe->base);
                                     if (in_match_guard_ && !(signature.effects & NoSuspend))
                                         diag_.error("E0845", node.span, "match guard cannot call a suspendable dynamic method");
-                                    check_call_args(e, signature.param_types, 0, signature.name, node.span);
+                                    check_call_args(e, signature.param_types, 0, signature.name, node.span,
+                                                    signature.effect_parameters);
                                     res_.dyn_calls[current_mono_fn_][id.index] = DynCallInfo{
                                         res_.types.dyn_dispatch_key(base_t), slot, signature.param_types, signature.ret_type};
                                     return signature.ret_type;
@@ -2902,7 +2950,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             const size_t receiver = sym && !sym->param_names.empty() && sym->param_names.front() == "self" ? 1 : 0;
                             if (sym) {
                                 check_call_effects(sym->effects, fe->field, node.span);
-                                check_call_args(e, sym->param_types, receiver, fe->field, node.span);
+                                check_call_args(e, sym->param_types, receiver, fe->field, node.span, sym->effect_parameters);
                                 if (fe->field == "create" && res_.types.island(method_self) && e.args.size() == 2) {
                                     const auto value = e.args[1];
                                     const auto initial = res_.type_of(value, current_mono_fn_);
@@ -3075,7 +3123,21 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                 targs = resolve_generic_arguments(gdecl->type_params, id_e->type_args);
                             } else {
                                 std::vector<SemTypeId> arg_types;
-                                for (auto a : e.args) arg_types.push_back(check_expr(a));
+                                for (auto a : e.args) {
+                                    if (const auto* lambda = std::get_if<ClosureExpr>(&ast_.exprs.get(a.index).kind)) {
+                                        if (lambda->ret.valid() && std::ranges::all_of(lambda->param_types,
+                                                [](TypeId param) { return param.valid(); })) {
+                                            std::vector<SemTypeId> parameters;
+                                            for (auto param : lambda->param_types) parameters.push_back(resolve_type(param));
+                                            arg_types.push_back(res_.types.make_function(std::move(parameters),
+                                                resolve_type(lambda->ret), lambda->effects));
+                                        } else {
+                                            arg_types.push_back(kInvalidType);
+                                        }
+                                    } else {
+                                        arg_types.push_back(check_expr(a));
+                                    }
+                                }
                                 targs = deduce_generic_arguments(*gdecl, arg_types, expected, node.span);
                             }
                             if (std::ranges::any_of(targs, [&](auto arg) { return res_.types.is_error(arg); }))
@@ -3086,7 +3148,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             const auto* sym = res_.symbols.lookup_fn(mangled);
                             if (sym) {
                                 check_call_effects(sym->effects, name, node.span);
-                                check_call_args(e, sym->param_types, 0, name, node.span);
+                                check_call_args(e, sym->param_types, 0, name, node.span, sym->effect_parameters);
                             }
                             return sym ? sym->ret_type : res_.types.void_type();
                         }
@@ -3105,7 +3167,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                 diag_.error("E0211", node.span,
                                             "cannot call private function `" + name + "` from package `" + fn->defining_pkg + "`");
                             }
-                            check_call_args(e, fn->param_types, 0, name, node.span);
+                            check_call_args(e, fn->param_types, 0, name, node.span, fn->effect_parameters);
                             record_call_target(id, name);
                             return fn->ret_type;
                         }
@@ -3121,7 +3183,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 if (std::holds_alternative<ContextExpr>(ast_.exprs.get(e.base.index).kind)) {
                     const auto slot = builtin_context_id(e.field);
                     if (slot) {
-                        if ((current_effects_ & Pure) && slot <= 5) {
+                        if (slot <= 5 && requires_effect(Pure)) {
                             diag_.error("E0209", node.span, "`@pure` function cannot read `context." + e.field + "`");
                         }
                         res_.builtin_context_get[id.index] = slot;
@@ -3268,6 +3330,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     }
                 }
                 return tid;
+            } else if constexpr (std::is_same_v<T, ClosureExpr>) {
+                return check_lambda(id, e, expected);
             } else if constexpr (std::is_same_v<T, CatchExpr>) {
                 SemTypeId lt = check_expr(e.lhs);
                 if (!res_.types.is_result(lt)) {

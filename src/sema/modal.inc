@@ -144,7 +144,7 @@ SemTypeId Checker::check_evacuate(ExprId id, ExprId receiver, ExprId operand, Se
         return res_.types.error_type();
     }
     if (res_.types.contains_island_buffer(type)) {
-        if (current_effects_ & NoAlloc) diag_.error("E0219", span, "`evacuate` may allocate in the destination");
+        if (requires_effect(NoAlloc)) diag_.error("E0219", span, "`evacuate` may allocate in the destination");
         if (outer) {
             res_.evacuation_scopes[current_mono_fn_].insert(memory->expression.index);
             local_ref_scopes_[id.index] = memory->destination_depth;
@@ -346,7 +346,7 @@ SemTypeId Checker::check_isolate(ExprId id, const CallExpr& call, SemTypeId expe
     }
     const auto& trap_fields = std::get<StructTypeSem>(res_.types.get(trap_info_).kind).fields;
     if (std::ranges::find(trap_fields, "message", &StructFieldSem::name) != trap_fields.end()) {
-        if (current_effects_ & NoAlloc)
+        if (requires_effect(NoAlloc))
             diag_.error("E0219", span, "`isolate` with an owned trap message can allocate on recovery");
         local_ref_scopes_[id.index] = ambient_manager_scope_;
     }

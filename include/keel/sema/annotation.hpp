@@ -46,6 +46,7 @@ inline constexpr AnnotationSpec annotation_registry[] = {
     {"no_suspend", AnnotationTier::Hint, FunctionTarget},
     {"no_alloc", AnnotationTier::Hint, FunctionTarget},
     {"pure", AnnotationTier::Hint, FunctionTarget},
+    {"effects_of", AnnotationTier::Hint, FunctionTarget, true},
     {"domain_entry", AnnotationTier::Hint, FunctionTarget},
     {"must_use", AnnotationTier::Policy, FunctionTarget | StructTarget | EnumTarget},
     {"deprecated", AnnotationTier::Policy, DeclarationTargets | FieldTarget | VariantTarget},
@@ -80,6 +81,13 @@ inline std::string_view annotation_word(const ExprNode* argument) {
     if (const auto* ident = std::get_if<IdentExpr>(&argument->kind); ident && ident->path.size() == 1 &&
         ident->type_args.empty()) return ident->path.front();
     return {};
+}
+
+inline std::string_view effects_of_parameter(const AstContext& ast, const Annotation& annotation) {
+    if (annotation.arguments.size() != 1 || !annotation.arguments.front().name.empty()) return {};
+    const auto* argument = annotation_argument(ast, annotation);
+    const auto* name = argument ? std::get_if<IdentExpr>(&argument->kind) : nullptr;
+    return name && name->path.size() == 1 && name->type_args.empty() ? name->path.front() : std::string_view{};
 }
 
 inline std::optional<std::string_view> annotation_string(const ExprNode* argument) {
