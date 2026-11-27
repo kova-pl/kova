@@ -228,6 +228,14 @@ async function layered(compiler, work, t) {
   assert.deepEqual(renamed, changed)
   await runBundle(edited, 44n)
 
+  const coldOutput = join(app, "cold-output")
+  build(compiler, app, coldOutput, work, args, {
+    KEEL_GLOBAL_CACHE_DIR: join(work, "empty-cas"), KEEL_LOCAL_CACHE_DIR: join(work, "empty-local"),
+  })
+  const rebuilt = await readBundle(coldOutput)
+  for (const [id, chunk] of Object.entries(edited.modules))
+    assert.equal(rebuilt.modules[id].sha256, chunk.sha256, `cold rebuild of ${id}`)
+
   const other = join(work, "other")
   await cp(join(fixtures, "layered"), other, {recursive: true})
   const otherManifest = join(other, "keel.mod")
@@ -247,6 +255,39 @@ async function layered(compiler, work, t) {
   t.diagnostic(`private edit changed 1 of ${Object.keys(edited.modules).length} chunks, cross-project CAS reused 3 L1 chunks`)
 }
 
+async function nestedSuspension(compiler, work) {
+  const input = join(work, "main.keel")
+  await writeFile(input, [
+    "package nested_app",
+    "lazy import first",
+    "fn main() -> i64 { return first.mount() + 1 }",
+  ].join("\n"))
+  await writeFile(join(work, "first.keel"), [
+    "package first",
+    "lazy import second",
+    "pub fn mount() -> i64 { return second.resolve() + 1 }",
+  ].join("\n"))
+  await writeFile(join(work, "second.keel"), "package second\npub fn resolve() -> i64 { return 40 }\n")
+
+  const output = join(work, "nested-output")
+  build(compiler, input, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
+  const bundle = await readBundle(output)
+  const provider = logicalId(bundle, "first")
+  assert.ok(WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
+    .some(({module, name}) => module === `keel:lazy/${provider}` && name === "keel_sl_fn_mount"))
+  assert.ok(WebAssembly.Module.exports(bundle.modules[provider].module)
+    .some(({name}) => name === "keel_sl_fn_mount"))
+  const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
+  const loader = await createLoader("https://keel.test/importmap.json", {
+    async fetch(url) {
+      const name = new URL(url).pathname.slice(1)
+      if (name === "importmap.json") return Response.json(bundle.map)
+      return new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}})
+    },
+  })
+  assert.equal(await loader.run(), 42n)
+}
+
 for (const compiler of compilers) {
   test(`${basename(compiler)} ${target}`, async t => {
     const memory64 = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1)
@@ -256,8 +297,10 @@ for (const compiler of compilers) {
     }
     const work = await mkdtemp(join(process.cwd(), "wasm-cli-"))
     try {
-      if (target === "layered") await layered(compiler, work, t)
-      else {
+      if (target === "layered") {
+        await layered(compiler, work, t)
+        await nestedSuspension(compiler, work)
+      } else {
         await standalone(compiler, work)
         if (target === "wasm32-wasip2") await wasip2Stdout(compiler, work)
       }
