@@ -32,6 +32,7 @@ bool Checker::check_pinned(ExprId expression, Span span) {
 
 bool Checker::mode_crossing(SemTypeId type) const {
     const auto& types = res_.types;
+    if (definition_bounds_.contains(type)) return has_definition_bound(type, "ModeCrossing");
     return !types.contains_ref(type) && !types.contains_slice(type) && !types.contains_view(type) &&
         !types.contains_opaque_storage(type) && !types.contains_arena_handle(type);
 }

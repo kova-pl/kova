@@ -381,6 +381,19 @@ private:
     std::string current_pkg_;
     std::unordered_map<std::string, SemTypeId> active_type_subst_;
 
+    struct DefinitionBound {
+        std::string trait;
+        std::vector<SemTypeId> arguments;
+    };
+    bool checking_generic_definition_ = false;
+    std::unordered_map<SemTypeId, std::vector<DefinitionBound>> definition_bounds_;
+    std::unordered_map<SemTypeId, std::unordered_map<std::string, SemTypeId>> definition_associated_;
+    void check_generic_definitions(const FileAst& file);
+    void define_generic_bound(SemTypeId type, TypeId bound, Span span);
+    bool has_definition_bound(SemTypeId type, std::string_view trait) const;
+    SemTypeId check_bound_method(const CallExpr& call, const FieldExpr& field, SemTypeId receiver,
+                                 bool static_call, Span span);
+
     // Generic templates, generic impls, trait impls, and caches
     std::unordered_map<std::string, const StructDecl*> generic_structs_;
     std::unordered_set<const StructDecl*> legacy_storage_;

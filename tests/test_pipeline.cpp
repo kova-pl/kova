@@ -3321,6 +3321,22 @@ fn use() {
 )");
 }
 
+void test_p1_definition_bounds() {
+    const auto directory = std::filesystem::path(KEELC_FIXTURE_DIR) / "stage1_conformance";
+    const auto source = (directory / "v1_p1_s0_bounds.keel").string();
+    int status = -1;
+    const auto output = compile_and_run_keel(source, "p1_bounds", status);
+    check(status == 0 && output == "42\n", "bounded definitions can forward symbolic arguments");
+    std::ifstream invalid(directory / "v1_p1_s0_neg_bounds.keel");
+    expect_compile_error("E0913", std::string(std::istreambuf_iterator<char>(invalid), {}));
+    expect_compile_error("E0913", R"(
+trait Readable { fn read(self) -> i64 }
+trait Writable { fn write(self) -> i64 }
+fn write[T: Writable](value: T) -> i64 { value.write() }
+fn unused[T: Readable](value: T) -> i64 { write(value) }
+)");
+}
+
 void test_p1_isolation() {
     const auto directory = std::filesystem::path(KEELC_FIXTURE_DIR) / "stage1_conformance";
     int status = -1;
@@ -4191,6 +4207,7 @@ int main() {
     test_p1_stack_evidence();
     test_p1_cleanup();
     test_p1_isolation();
+    test_p1_definition_bounds();
     test_kir_v2_wave1_reference_extensions();
 
     test_issue3_scalars_and_canonical_error_unions();

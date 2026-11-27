@@ -534,25 +534,31 @@ std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTyp
         return decl->name;
     }
     for (size_t i = 0; i < targs.size(); ++i) {
-        if (!concrete_generic_argument(targs[i])) {
+        if (!concrete_generic_argument(targs[i]) && (!checking_generic_definition_ ||
+            targs[i] >= res_.types.size() || res_.types.is_unknown(targs[i]) || res_.types.is_error(targs[i]))) {
             diag_.error("E0202", span, "unresolved generic type parameter `" + decl->type_params[i].name + "`");
             return {};
         }
     }
-    // Check trait bounds on generic type parameters (e.g. `fn show[T: Printable](x: T)`)
+    const auto saved_pkg = std::exchange(current_pkg_, fn_owners_.at(decl));
+    // Resolve bounds in the declaration's package.
     for (size_t i = 0; i < decl->type_params.size(); ++i) {
         const auto& tp = decl->type_params[i];
         std::string concrete_name = res_.types.mangle(targs[i]);
         for (auto bound_tid : tp.bounds) {
             if (auto* nt = std::get_if<NamedType>(&ast_.types.get(bound_tid.index).kind)) {
                 if (!nt->path.empty()) {
-                    const auto trait_name = resolve_trait(bound_tid);
+                    const auto resolved = resolve_trait(bound_tid);
+                    const auto& trait_name = resolved.empty() ? nt->path.back() : resolved;
                     const auto canonical = res_.types.nominal_name(targs[i]);
                     const auto is_imported = std::ranges::any_of(external_impls_, [&](const auto& head) {
                         return head.trait == trait_name && impl_heads_overlap(head.receiver, canonical);
                     });
-                    if (!trait_impls_[trait_name.empty() ? nt->path.back() : trait_name].contains(concrete_name) && !is_imported) {
-                        diag_.error("E0210", span,
+                    const bool implemented = trait_name == "ModeCrossing" ? mode_crossing(targs[i]) :
+                        has_definition_bound(targs[i], trait_name) ||
+                        trait_impls_[trait_name].contains(concrete_name) || is_imported;
+                    if (!implemented) {
+                        diag_.error(checking_generic_definition_ ? "E0913" : "E0210", span,
                                     "type `" + res_.types.to_string(targs[i]) +
                                         "` does not implement required trait `" + trait_name + "`");
                     }
@@ -566,7 +572,9 @@ std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTyp
         mangled += "__";
         mangled += res_.types.mangle(t);
     }
-    if (mono_fn_cache_.contains(mangled)) {
+    if (mono_fn_cache_.contains(mangled) ||
+        (checking_generic_definition_ && res_.symbols.lookup_fn(mangled))) {
+        current_pkg_ = saved_pkg;
         return mangled;
     }
 
@@ -574,7 +582,11 @@ std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTyp
 
     std::unordered_map<std::string, SemTypeId> subst;
     for (size_t i = 0; i < decl->type_params.size(); ++i) {
-        subst[decl->type_params[i].name] = targs[i];
+        const auto& name = decl->type_params[i].name;
+        subst[name] = targs[i];
+        if (const auto found = definition_associated_.find(targs[i]); found != definition_associated_.end()) {
+            for (const auto& [member, type] : found->second) subst[name + "." + member] = type;
+        }
     }
     active_type_subst_ = subst;
 
@@ -600,6 +612,11 @@ std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTyp
     inst.ret_type = sym.ret_type;
 
     res_.symbols.define_fn(std::move(sym));
+    if (checking_generic_definition_) {
+        active_type_subst_ = std::move(saved_subst);
+        current_pkg_ = saved_pkg;
+        return mangled;
+    }
     const size_t idx = res_.mono_fns.size();
     mono_fn_cache_[mangled] = idx;
     res_.mono_fns.push_back(std::move(inst));
@@ -609,6 +626,7 @@ std::string Checker::instantiate_fn(const FnDecl* decl, const std::vector<SemTyp
     }
 
     active_type_subst_ = std::move(saved_subst);
+    current_pkg_ = saved_pkg;
     return mangled;
 }
 
@@ -628,9 +646,11 @@ std::string Checker::instantiate_generic_impl_method(SemTypeId self_type, const 
             if (auto* mfn = std::get_if<FnDecl>(&md.kind)) {
                 if (mfn->name != method_name) continue;
                 std::string mangled = mangled_self + "__" + method_name;
-                if (mono_fn_cache_.contains(mangled)) return mangled;
+                if (mono_fn_cache_.contains(mangled) ||
+                    (checking_generic_definition_ && res_.symbols.lookup_fn(mangled))) return mangled;
 
                 auto saved_subst = active_type_subst_;
+                const auto saved_pkg = std::exchange(current_pkg_, fn_owners_.at(mfn));
 
                 std::unordered_map<std::string, SemTypeId> subst;
                 for (size_t i = 0; i < imp->type_params.size() && i < targs.size(); ++i) {
@@ -661,6 +681,11 @@ std::string Checker::instantiate_generic_impl_method(SemTypeId self_type, const 
                 inst.ret_type = sym.ret_type;
 
                 res_.symbols.define_fn(std::move(sym));
+                if (checking_generic_definition_) {
+                    active_type_subst_ = std::move(saved_subst);
+                    current_pkg_ = saved_pkg;
+                    return mangled;
+                }
                 mono_fn_cache_[mangled] = res_.mono_fns.size();
                 res_.mono_fns.push_back(std::move(inst));
 
@@ -669,6 +694,7 @@ std::string Checker::instantiate_generic_impl_method(SemTypeId self_type, const 
                 }
 
                 active_type_subst_ = std::move(saved_subst);
+                current_pkg_ = saved_pkg;
                 return mangled;
             }
         }
@@ -677,6 +703,7 @@ std::string Checker::instantiate_generic_impl_method(SemTypeId self_type, const 
 }
 
 #include "const_generics.inc"
+#include "generic_definitions.inc"
 #include "dynamic_traits.inc"
 
 SemTypeId Checker::resolve_type(TypeId id) {
@@ -1588,6 +1615,7 @@ SemaResult Checker::check(const FileAst& file) {
     }
     current_pkg_.clear();
 
+    check_generic_definitions(file);
     checking_bodies_ = true;
     const size_t initial_mono = res_.mono_fns.size();
     for (size_t i = 0; i < initial_mono; ++i) {
@@ -2620,6 +2648,12 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 }
                 SemTypeId lt = check_expr(e.lhs);
                 SemTypeId rt = check_expr(e.rhs, lt);
+                const bool symbolic = definition_bounds_.contains(lt) || definition_bounds_.contains(rt);
+                const bool equality = e.op == TokenKind::EqEq || e.op == TokenKind::BangEq;
+                if (symbolic && (!equality || !has_definition_bound(lt, "Eq"))) {
+                    diag_.error("E0913", node.span, "operator requires a guarantee from the declared trait bounds");
+                    return res_.types.error_type();
+                }
                 if (checking_field_default_ && (e.op == TokenKind::Slash || e.op == TokenKind::Percent)) {
                     DiagEngine scratch;
                     const comptime::ComptimeConfig config;
@@ -2639,7 +2673,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     case TokenKind::BangEq:
                         if (!res_.types.compatible(lt, rt) || !res_.types.compatible(rt, lt)) {
                             diag_.error("E0202", node.span, "equality operands must have the same type");
-                        } else if (!res_.types.is_float(lt) &&
+                        } else if (!symbolic && !res_.types.is_float(lt) &&
                                    (!res_.types.supports_equality(lt) || !res_.types.supports_equality(rt))) {
                             diag_.error("E0715", node.span, "structural equality is unavailable for `" +
                                         res_.types.to_string(lt) + "`");
@@ -2707,7 +2741,18 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         res_.context_get_types[id.index] = target;
                         return res_.types.make_option(target);
                     }
-                    SemTypeId base_t = check_expr(fe->base);
+                    const auto* base_name = std::get_if<IdentExpr>(&ast_.exprs.get(fe->base.index).kind);
+                    const auto substitution = base_name && base_name->path.size() == 1 &&
+                        !lookup_variable(base_name->path.front()) ? active_type_subst_.find(base_name->path.front()) :
+                        active_type_subst_.end();
+                    const bool static_parameter = substitution != active_type_subst_.end() &&
+                        !res_.types.constant(substitution->second);
+                    const auto base_t = static_parameter ? substitution->second : check_expr(fe->base);
+                    if (static_parameter) record_expr_type(fe->base, base_t);
+                    const auto* ref = res_.types.heap_ref(base_t);
+                    const auto receiver_type = ref ? ref->inner : base_t;
+                    if (checking_generic_definition_ && definition_bounds_.contains(receiver_type))
+                        return check_bound_method(e, *fe, receiver_type, static_parameter, node.span);
                     if (auto island_op = check_island_method(id, e, *fe, base_t, expected)) return *island_op;
                     if (fe->field == "evacuate" && e.args.size() == 1 && res_.types.is_mem_manager(base_t))
                         return check_evacuate(id, fe->base, e.args.front(), expected);

@@ -187,7 +187,8 @@ std::vector<SemTypeId> Checker::deduce_generic_arguments(const FnDecl& fn, const
         return fn.type_params.size();
     };
     const auto bind = [&](size_t index, SemTypeId type) {
-        if (index == result.size() || !concrete_generic_argument(type)) return;
+        if (index == result.size() ||
+            (!concrete_generic_argument(type) && !(checking_generic_definition_ && res_.types.is_symbolic(type)))) return;
         if (result[index] == kInvalidType) result[index] = type;
         else if (result[index] != type && fn.type_params[index].const_type.valid()) {
             diag_.error("E0874", span, "conflicting deduction for const parameter " + fn.type_params[index].name);
