@@ -3,9 +3,12 @@ import io
 import json
 from pathlib import Path
 import re
+import signal
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 SUITE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("b13_compiler_lsp_run", SUITE / "run.py")
@@ -250,6 +253,24 @@ class WorkloadGenerationTest(unittest.TestCase):
             36097,
         )
 
+    def test_full_compile_closure_excludes_unimported_probes(self):
+        files = RUN.reachable_source_files(RUN.FULL_STAGE1_ENTRY)
+        relative = {str(path.relative_to(RUN.ROOT)) for path in files}
+        self.assertIn("stage1/keelc_s1.keel", relative)
+        self.assertIn("std/collections/collections.keel", relative)
+        for probe in (
+            "stage1/tests/generic_channel.keel",
+            "stage1/tests/native_spawn.keel",
+            "stage1/tests/struct_handle_mutation.keel",
+        ):
+            self.assertNotIn(probe, relative)
+        stage1_files = [
+            path for path in files
+            if path.is_relative_to(RUN.ROOT / "stage1")
+        ]
+        self.assertEqual(RUN.source_sloc(stage1_files), 35947)
+        self.assertGreater(RUN.source_sloc(files), RUN.source_sloc(stage1_files))
+
 
 class ParsingTest(unittest.TestCase):
     def test_peak_rss(self):
@@ -305,6 +326,116 @@ class ParsingTest(unittest.TestCase):
         self.assertEqual(rows[-1]["latency_ms"]["median"], 2.0)
 
 
+class ProcessGroupTest(unittest.TestCase):
+    def test_timeout_terminates_the_whole_process_group(self):
+        class FakeProcess:
+            pid = 4242
+            returncode = None
+
+            def __init__(self):
+                self.communicate_calls = 0
+
+            def communicate(self, timeout=None):
+                self.communicate_calls += 1
+                if self.communicate_calls == 1:
+                    raise subprocess.TimeoutExpired(["fake"], timeout)
+                return "", ""
+
+            def poll(self):
+                return self.returncode
+
+        process = FakeProcess()
+        group_alive = True
+        signals = []
+
+        def killpg(pid, sig):
+            nonlocal group_alive
+            signals.append((pid, sig))
+            if sig == 0:
+                if not group_alive:
+                    raise ProcessLookupError
+                return
+            group_alive = False
+            process.returncode = -int(sig)
+
+        with (
+            mock.patch.object(RUN.subprocess, "Popen", return_value=process) as popen,
+            mock.patch.object(RUN.os, "killpg", side_effect=killpg),
+            self.assertRaisesRegex(ValueError, "timed out"),
+        ):
+            RUN.run_process_group(
+                ["fake"],
+                cwd=Path("."),
+                env={},
+                timeout=1,
+                failure_label="fake benchmark",
+            )
+
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        self.assertIn((process.pid, signal.SIGTERM), signals)
+
+
+class BackendPreflightTest(unittest.TestCase):
+    def test_runtime_lookup_prefers_compiler_installed_layout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            build = Path(temporary) / "build"
+            compiler = build / "keelc"
+            compiler.parent.mkdir(parents=True)
+            compiler.write_bytes(b"compiler")
+            installed = build / "lib" / "libkeel_rt.a"
+            installed.parent.mkdir()
+            installed.write_bytes(b"installed")
+            adjacent = build / "libkeel_rt.a"
+            adjacent.write_bytes(b"adjacent")
+
+            self.assertEqual(RUN.runtime_archive(compiler), installed.resolve())
+            installed.unlink()
+            self.assertEqual(RUN.runtime_archive(compiler), adjacent.resolve())
+
+    def test_backend_rsp_accepts_env_override(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            compiler = directory / "bin" / "keelc"
+            compiler.parent.mkdir(parents=True)
+            compiler.write_bytes(b"compiler")
+            runtime = directory / "lib" / "libkeel_rt.a"
+            runtime.parent.mkdir()
+            runtime.write_bytes(b"runtime")
+            response = directory / "keel_backend_libs.rsp"
+            response.write_text("-lc++\n", encoding="utf-8")
+
+            with mock.patch.dict(
+                RUN.os.environ,
+                {"KEEL_BACKEND_RSP": str(response)},
+            ):
+                self.assertEqual(
+                    RUN.backend_response_file(compiler, runtime),
+                    response.resolve(),
+                )
+
+    def test_backend_rsp_missing_names_standalone_tarball_requirement(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            root = directory / "repo"
+            root.mkdir()
+            compiler = directory / "build" / "keelc"
+            compiler.parent.mkdir(parents=True)
+            compiler.write_bytes(b"compiler")
+            runtime = directory / "runtime" / "libkeel_rt.a"
+            runtime.parent.mkdir()
+            runtime.write_bytes(b"runtime")
+
+            with (
+                mock.patch.object(RUN, "ROOT", root),
+                mock.patch.dict(RUN.os.environ, {"KEEL_BACKEND_RSP": ""}),
+                self.assertRaisesRegex(
+                    FileNotFoundError,
+                    "standalone release tarballs omit the self-link inputs",
+                ),
+            ):
+                RUN.backend_response_file(compiler, runtime)
+
+
 class ProvenanceTest(unittest.TestCase):
     def test_render_embeds_exact_provenance_and_digest(self):
         report = sample_report()
@@ -317,6 +448,10 @@ class ProvenanceTest(unittest.TestCase):
         match = re.search(RUN.PROVENANCE_TRAILER, markdown, re.M | re.S)
         self.assertIsNotNone(match)
         self.assertEqual(json.loads(match.group(1)), report["provenance"])
+        self.assertEqual(
+            match.group(1),
+            json.dumps(report["provenance"], indent=2, sort_keys=True),
+        )
         self.assertEqual(match.group(2), digest)
 
     def test_publish_is_atomic_and_verifies(self):
@@ -333,8 +468,34 @@ class ProvenanceTest(unittest.TestCase):
             RUN.verify_sync(directory)
             self.assertEqual(
                 [path.name for path in directory.iterdir() if path.name.startswith(".")],
-                [],
+                [RUN.REPORT_LOCK_NAME],
             )
+
+    def test_publish_rolls_back_prior_pair_on_interruption(self):
+        report = sample_report()
+        changed = sample_report()
+        changed["provenance"]["timestamp_utc"] = "2026-01-02T00:00:00.000000+00:00"
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            json_path, markdown_path = RUN.publish(report, directory)
+            previous_json = json_path.read_bytes()
+            previous_markdown = markdown_path.read_bytes()
+            real_atomic_write = RUN.atomic_write
+            interrupted = False
+
+            def interrupt_markdown(path, data):
+                nonlocal interrupted
+                if path == markdown_path and not interrupted:
+                    interrupted = True
+                    raise KeyboardInterrupt
+                return real_atomic_write(path, data)
+
+            with mock.patch.object(RUN, "atomic_write", side_effect=interrupt_markdown):
+                with self.assertRaises(KeyboardInterrupt):
+                    RUN.publish(changed, directory)
+
+            self.assertEqual(json_path.read_bytes(), previous_json)
+            self.assertEqual(markdown_path.read_bytes(), previous_markdown)
 
     def test_verify_sync_rejects_tampering(self):
         report = sample_report()
@@ -346,6 +507,24 @@ class ProvenanceTest(unittest.TestCase):
                 encoding="utf-8",
             )
             with self.assertRaises(ValueError):
+                RUN.verify_sync(directory)
+
+    def test_verify_sync_rejects_edited_table_cell(self):
+        report = sample_report()
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            _, markdown_path = RUN.publish(report, directory)
+            markdown = markdown_path.read_text(encoding="utf-8")
+            self.assertIn("| Compile wall ms | 50.000 |", markdown)
+            markdown_path.write_text(
+                markdown.replace(
+                    "| Compile wall ms | 50.000 |",
+                    "| Compile wall ms | 51.000 |",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "deterministic render"):
                 RUN.verify_sync(directory)
 
     def test_verify_sync_rejects_provenance_change(self):
