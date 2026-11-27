@@ -855,7 +855,7 @@ private:
                 fn.name == "stage1_format_source" || fn.name == "stage1_format_available");
             const bool shared_runtime_entry = shared_library_ && fn.name == "keel_vthread_entry";
             const bool internal = internalize_ && !fn.is_extern &&
-                ((shared_library_ && !shared_runtime_entry) ||
+                ((shared_library_ && shard_count_ <= 1 && !shared_runtime_entry) ||
                  (!shared_library_ && fn.export_symbol.empty() && shard_count_ <= 1 && !host_entry));
             auto* lfn = llvm::Function::Create(ft,
                                                internal ? llvm::GlobalValue::InternalLinkage
@@ -864,9 +864,10 @@ private:
             if (fn.is_extern) {
                 lfn->addFnAttr(llvm::Attribute::NoUnwind);
             }
-            if ((shared_runtime_entry || (!shared_library_ && shard_count_ > 1)) &&
-                fn.export_symbol.empty() &&
-                (!fn.is_extern || fn.from_metadata)) {
+            const bool hide_definition = shared_library_
+                ? !fn.is_extern
+                : shard_count_ > 1 && fn.export_symbol.empty() && (!fn.is_extern || fn.from_metadata);
+            if (hide_definition) {
                 // Shared libraries publish only their @export C wrappers.
                 // Keel-internal definitions also stay hidden between CGUs.
                 lfn->setVisibility(llvm::GlobalValue::HiddenVisibility);
@@ -7725,8 +7726,8 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
         has_generator = has_generator || fn.generator.has_value();
     }
     int shard_count = 0;
-    if (opt_level == 0 && !keep_object && !has_generator && !stackless_enabled && !shared_library &&
-        !cgu_explicitly_disabled) {
+    if (opt_level == 0 && !keep_object && !has_generator && !stackless_enabled &&
+        (!shared_library || requested_cgu >= 2) && !cgu_explicitly_disabled) {
         if (requested_cgu >= 2) shard_count = requested_cgu;
         else if (defined_functions >= 16) shard_count = std::clamp(defined_functions / 8, 2, 16);
         shard_count = std::min(shard_count, defined_functions);
