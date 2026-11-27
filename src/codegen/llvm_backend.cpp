@@ -5032,7 +5032,10 @@ bool LlvmBackend::link_wasm(const std::vector<std::string>& obj_paths,
         }
     }
     const bool optimized = opts.opt_level < 0 ? opts.release_opt : opts.opt_level > 0;
-    if (!opts.wasm_debug && (opts.shared_library || optimized)) args.push_back("--strip-all");
+    if (!opts.wasm_debug && (opts.shared_library || optimized)) {
+        args.push_back("--strip-all");
+        if (opts.instrument_wasm_trace) args.push_back("--keep-section=name");
+    }
     args.insert(args.end(), {"-o", out_path.c_str()});
     for (const auto& object : obj_paths) args.push_back(object.c_str());
     for (const auto& library : extra_libs) args.push_back(library.c_str());
