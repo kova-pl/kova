@@ -79,13 +79,13 @@ int32_t keel_crypto_random_buffer(int64_t out) {
     wasi_byte_list_t random;
     wasi_get_random_bytes(count, &random);
     void* result = (void*)(uintptr_t)random.address;
-    if (!result || random.length != count) {
-        if (random.length) free(result);
-        return KEEL_CRYPTO_SYSTEM;
+    const bool complete = result && random.length == count;
+    if (result && random.length) {
+        if (complete) memcpy(bytes, result, count);
+        wipe_bytes(result, random.length);
+        free(result);
     }
-    memcpy(bytes, result, count);
-    wipe_bytes(result, count);
-    free(result);
+    if (!complete) return KEEL_CRYPTO_SYSTEM;
     keel_bytes_commit(out, (int64_t)count);
     return 0;
 }
@@ -156,8 +156,8 @@ void keel_print_f64(double value) {
     else keel_println(keel_json_format_f64(value, (int64_t)(uintptr_t)buffer));
 }
 
-/* The WASIp2 runtime archive is built from this translation unit. Bare wasm
- * builds can compile the same libm implementation as a separate object. */
-#if defined(__wasip2__)
+/* The minimal WASIp2 runtime archive is built from this translation unit.
+ * Standalone builds can compile libm as a separate object. */
+#if defined(__wasip2__) && defined(KEEL_WASM_MINIMAL)
 #include "rt_wasm_math.c"
 #endif
