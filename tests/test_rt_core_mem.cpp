@@ -1541,34 +1541,49 @@ static void test_recursive_trap_handler_aborts() {
     check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 101,
           "a trap raised by an ErrorManager handler forces PoisonAndAbort");
 }
+#endif
 
 static int64_t yield_inside_isolation(void*) {
     keel_coro_yield();
-    return 0;
+    return 42;
 }
 
-static void suspend_inside_isolation_task(void*) {
+static void suspend_inside_isolation_task(void* arg) {
     TrapProbe probe;
-    int64_t trapped = 0;
-    keel_rt_trap_try_call(yield_inside_isolation, nullptr, isolate_handler, &probe, &trapped);
+    int64_t trapped = -1;
+    check(keel_rt_trap_try_call(yield_inside_isolation, nullptr, isolate_handler, &probe, &trapped) == 42 &&
+              trapped == 0 && probe.handler_calls == 0,
+          "the isolation body resumes and returns without a trap");
+    static_cast<std::atomic<bool>*>(arg)->store(true);
 }
 
-static void test_suspend_inside_isolation_aborts() {
+static void run_suspend_inside_isolation() {
+    std::atomic<bool> completed{false};
+    keel_local_sched_t* scheduler = keel_local_sched_create(1);
+    check(scheduler, "create scheduler for isolation suspension");
+    check(keel_local_sched_spawn(scheduler, suspend_inside_isolation_task, &completed) == KEEL_SPAWN_OK,
+          "spawn isolation suspension task");
+    check(keel_local_sched_wait_idle(scheduler, keel_monotonic_now_ns() + 5'000'000'000),
+          "isolation suspension scheduler reaches idle");
+    keel_local_sched_destroy(scheduler);
+    check(completed.load(), "isolation suspension task completes");
+}
+
+static void test_suspend_inside_isolation_succeeds() {
+#if !defined(_WIN32)
     const pid_t pid = fork();
     check(pid >= 0, "fork isolation suspension child");
     if (pid == 0) {
-        keel_local_sched_t* scheduler = keel_local_sched_create(1);
-        check(scheduler, "create scheduler for isolation suspension");
-        check(keel_local_sched_spawn(scheduler, suspend_inside_isolation_task, nullptr) == KEEL_SPAWN_OK,
-              "spawn isolation suspension task");
-        (void)keel_local_sched_wait_idle(scheduler, keel_monotonic_now_ns() + 5'000'000'000);
+        run_suspend_inside_isolation();
         _exit(0);
     }
     int status = 0;
-    check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 101,
-          "a coroutine cannot suspend inside an active trap isolation boundary");
-}
+    check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "a coroutine can suspend inside an active trap isolation boundary");
+#else
+    run_suspend_inside_isolation();
 #endif
+}
 
 struct BumpState {
     alignas(64) unsigned char storage[4096]{};
@@ -1876,8 +1891,8 @@ int main() {
 #if !defined(_WIN32)
     test_shared_write_lock_forces_abort();
     test_recursive_trap_handler_aborts();
-    test_suspend_inside_isolation_aborts();
 #endif
+    test_suspend_inside_isolation_succeeds();
     test_custom_mem_manager();
     test_custom_mem_collection_routing();
     test_custom_mem_descriptor_reuse();
