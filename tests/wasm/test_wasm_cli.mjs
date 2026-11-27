@@ -449,8 +449,17 @@ async function nestedSuspension(compiler, work) {
   const input = join(work, "main.keel")
   await writeFile(input, [
     "package nested_app",
+    "import std.mem.{LocalGcMgr, MutIsland}",
     "lazy import first",
-    "fn main() -> i64 { return first.mount() + 1 }",
+    "struct Box { value: i64 }",
+    "fn main() -> i64 {",
+    "    let mut gc = LocalGcMgr.create(65536)",
+    "    defer gc.destroy()",
+    "    gc.collect()",
+    "    let island = MutIsland[Box].create(65536, Box { value: 1 })",
+    "    island.destroy()",
+    "    return first.mount() + 1",
+    "}",
   ].join("\n"))
   await writeFile(join(work, "first.keel"), [
     "package first",
@@ -460,7 +469,7 @@ async function nestedSuspension(compiler, work) {
   await writeFile(join(work, "second.keel"), "package second\npub fn resolve() -> i64 { return 40 }\n")
 
   const output = join(work, "nested-output")
-  build(compiler, input, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
+  build(compiler, input, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered", "-Oz"])
   const bundle = await readBundle(output)
   const provider = logicalId(bundle, "first")
   assert.ok(WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)

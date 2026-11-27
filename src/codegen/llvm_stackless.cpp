@@ -332,7 +332,10 @@ bool collect_root_subgraph(Function* root, const Analysis& analysis,
             const bool wasm_core = fn->getParent()->getTargetTriple().isWasm() &&
                 (name.starts_with("keel_arena_") || name.starts_with("keel_cleanup_") ||
                  name.starts_with("keel_evidence_mem_") || name.starts_with("keel_json_") ||
-                 name == "keel_mem_push" || name == "keel_mem_pop" || name == "keel_assert_eq");
+                 name.starts_with("keel_local_gc_") || name.starts_with("keel_island_") ||
+                 name.starts_with("keel_cold_err_") || name.starts_with("keel_rt_audit_") ||
+                 name == "keel_mem_push" || name == "keel_mem_pop" || name == "keel_mem_cell_alloc" ||
+                 name == "keel_wasm_alloc_bytes" || name == "keel_wasm_free_bytes" || name == "keel_assert_eq");
             if (callee->isDeclaration() && !callee->hasFnAttribute(kMaySuspend) &&
                 !callee->hasFnAttribute(kNoSuspend) && !wasm_core && !is_allowed_external(name)) {
                 reason = "external callee `" + callee->getName().str() +
