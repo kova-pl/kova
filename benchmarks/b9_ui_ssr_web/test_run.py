@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -15,6 +16,11 @@ from unittest.mock import patch
 SPEC = importlib.util.spec_from_file_location("b9_run", Path(__file__).with_name("run.py"))
 run = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(run)
+
+FR_SPEC = importlib.util.spec_from_file_location(
+    "b9_fr_bench", Path(__file__).with_name("fast_refresh") / "fr_bench.py")
+fr_bench = importlib.util.module_from_spec(FR_SPEC)
+FR_SPEC.loader.exec_module(fr_bench)
 
 
 def fixture():
@@ -77,7 +83,7 @@ class ReportTest(unittest.TestCase):
         markdown = run.report_markdown(report, "d" * 64)
         self.assertIn("## Provenance\n\n```json\n" + json.dumps(report["provenance"], indent=2), markdown)
         self.assertIn("Report JSON SHA-256 `" + "d" * 64 + "`", markdown)
-        self.assertIn("| keyed | keel | 8.00 | 125,000 | 4.00 | 0.00 |", markdown)
+        self.assertIn("| keyed | keel | reused | 8.00 | 125,000 | 4.00 | 0.00 |", markdown)
         self.assertIn("| 20 | keel_path0 | 3.00 | 7.00 | 7.00 |", markdown)
 
     def test_verify_sync_cli_accepts_pair_without_toolchains(self):
@@ -121,6 +127,75 @@ class ReportTest(unittest.TestCase):
                     run.publish_reports(updated, out)
             self.assertEqual((out / "results.json").read_bytes(), original)
             run.verify_sync(out)
+
+    def test_publish_restores_prior_json_when_second_rename_is_interrupted(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            report = fixture()
+            run.publish_reports(report, out)
+            original = (out / "results.json").read_bytes()
+            updated = deepcopy(report)
+            updated["provenance"]["git_dirty"] = True
+            replace = os.replace
+
+            def interrupt_markdown(source, destination):
+                if destination.name == "results.md":
+                    raise KeyboardInterrupt
+                replace(source, destination)
+
+            with patch.object(run.os, "replace", side_effect=interrupt_markdown):
+                with self.assertRaises(KeyboardInterrupt):
+                    run.publish_reports(updated, out)
+            self.assertEqual((out / "results.json").read_bytes(), original)
+            run.verify_sync(out)
+
+
+class _FakeSocket:
+    def settimeout(self, timeout):
+        self.timeout = timeout
+
+
+class _FakeResponse:
+    def __init__(self, lines):
+        self.lines = iter(lines)
+
+    def readline(self):
+        return next(self.lines, b"")
+
+
+class FastRefreshTest(unittest.TestCase):
+    def test_read_sse_frame_skips_heartbeats_and_comments(self):
+        response = _FakeResponse([
+            b":heartbeat\n", b"\n",
+            b": another comment\n", b"\n",
+            b"id: 7\n", b":comment between fields\n",
+            b"event: fast_refresh_path0\n", b'data: {"generation": 7}\n', b"\n",
+        ])
+        frame = fr_bench.read_sse_frame(
+            response, _FakeSocket(), time.monotonic() + 1, require_event=True)
+        self.assertEqual(frame[b"id"], b"7")
+        self.assertEqual(frame[b"event"], b"fast_refresh_path0")
+        self.assertEqual(frame[b"data"], b'{"generation": 7}')
+
+    def test_read_sse_frame_consumes_initial_comment_frame(self):
+        response = _FakeResponse([b": connected\n", b"\n"])
+        frame = fr_bench.read_sse_frame(response, _FakeSocket(), time.monotonic() + 1)
+        self.assertNotIn(b"event", frame)
+        self.assertNotIn(b"data", frame)
+
+    def test_saves_times_delivery_not_producer_notification(self):
+        with tempfile.TemporaryDirectory() as temp:
+            leaf = Path(temp) / "p001.keel"
+            leaf.write_text("initial")
+
+            def verify(event, edit):
+                return fr_bench.view_data(1, edit), 5_000_000_000
+
+            with patch.object(fr_bench.time, "perf_counter_ns", return_value=1_000_000_000):
+                measurements, _ = fr_bench.saves(
+                    lambda: (1, {}), leaf, lambda package, edit: "next",
+                    verify, packages=2, rounds=1, warmup=0, iterations=1)
+        self.assertEqual(measurements, [[4000.0]])
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import os
 import queue
 import re
 import signal
+import socket
 import struct
 import subprocess
 import tempfile
@@ -22,6 +23,72 @@ TIMEOUT = 30
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def read_sse_frame(response, sock, deadline, *, require_event=False):
+    """Read one SSE frame, skipping comments and continuing past heartbeats."""
+    fields = {}
+    data = []
+
+    def read_line():
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "timed out waiting for preview SSE event")
+        sock.settimeout(remaining)
+        line = response.readline()
+        require(line and time.monotonic() <= deadline,
+                "timed out waiting for preview SSE event")
+        return line.rstrip(b"\r\n")
+
+    while True:
+        line = read_line()
+        if not line:
+            if data or b"event" in fields or b"id" in fields:
+                if data:
+                    fields[b"data"] = b"\n".join(data)
+                return fields
+            if require_event:
+                continue
+            return fields
+        if line.startswith(b":"):
+            continue
+        name, separator, value = line.partition(b":")
+        if separator and value.startswith(b" "):
+            value = value[1:]
+        if name == b"data":
+            data.append(value)
+        elif name in (b"event", b"id"):
+            require(name not in fields, f"duplicate preview SSE {name.decode()} field")
+            fields[name] = value
+
+
+@contextmanager
+def preview_events(port):
+    sock = socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT)
+    response = None
+    try:
+        sock.sendall(
+            b"GET /events?generation=0 HTTP/1.1\r\n"
+            + f"Host: 127.0.0.1:{port}\r\n".encode()
+            + b"Accept: text/event-stream\r\nConnection: close\r\n\r\n")
+        response = sock.makefile("rb")
+        require(response.readline().startswith(b"HTTP/1.1 200 "),
+                "could not subscribe to Keel preview SSE")
+        headers = {}
+        while True:
+            line = response.readline()
+            require(line, "preview SSE closed during response headers")
+            line = line.rstrip(b"\r\n")
+            if not line:
+                break
+            name, _, value = line.partition(b":")
+            headers[name.lower()] = value.strip().lower()
+        require(headers.get(b"content-type", b"").startswith(b"text/event-stream"),
+                "preview SSE returned the wrong content type")
+        yield sock, response
+    finally:
+        if response is not None:
+            response.close()
+        sock.close()
 
 
 def view_data(package, edit=0):
@@ -104,8 +171,8 @@ def agent(args, work, env):
             process.stdout.close()
 
 
-def request(port, path):
-    connection = HTTPConnection("127.0.0.1", port, timeout=TIMEOUT)
+def request(port, path, *, timeout=TIMEOUT):
+    connection = HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         connection.request("GET", path)
         response = connection.getresponse()
@@ -155,30 +222,36 @@ def kview_payload(wire):
     return {"text": text, "padding": padding[0][1]}
 
 
-def verify_keel_event(response, port, event, edit):
+def verify_keel_event(response, sock, port, event, edit):
     require(event.get("event") == "fast_refresh_path0" and event.get("path") == "path0"
             and event.get("generation") == edit and event.get("last_good_generation") == edit,
             f"expected Keel Path 0 generation {edit}, received {event}")
-    require(response.readline().strip() == f"id: {edit}".encode()
-            and response.readline().strip() == b"event: fast_refresh_path0",
+    deadline = time.monotonic() + TIMEOUT
+    frame = read_sse_frame(response, sock, deadline, require_event=True)
+    require(frame.get(b"id") == str(edit).encode()
+            and frame.get(b"event") == b"fast_refresh_path0",
             "preview SSE did not publish the expected Path 0 event")
-    payload = response.readline()
-    require(payload.startswith(b"data: ") and response.readline() == b"\n", "invalid preview SSE payload")
-    record = json.loads(payload[6:])
+    require(b"data" in frame, "preview SSE event has no payload")
+    record = json.loads(frame[b"data"])
     ids = record.get("dirty_views", [])
     require(record.get("generation") == edit and record.get("kview_url") == "/patch.kview"
             and len(ids) == 1 and ids[0].isdigit(), "expected one dirty view in the latest Keel patch")
-    generation, wire = request(port, f"/patch.kview?view_id={ids[0]}")
+    remaining = deadline - time.monotonic()
+    require(remaining > 0, "timed out waiting for Keel patch")
+    generation, wire = request(port, f"/patch.kview?view_id={ids[0]}", timeout=remaining)
     require(generation == str(edit), "Keel patch has the wrong HTTP generation")
-    return kview_payload(wire)
+    received = time.perf_counter_ns()
+    return kview_payload(wire), received
 
 
 def node_views(node, bundle, event, edit, work, env):
     expected = "hmr_patch" if edit else "hmr_ready"
     require(event.get("event") == expected and event.get("generation") == edit,
             f"expected Node HMR generation {edit}, received {event}")
-    require(hashlib.sha256(bundle.read_bytes()).hexdigest() == event.get("sha256"),
+    bundle_data = bundle.read_bytes()
+    require(hashlib.sha256(bundle_data).hexdigest() == event.get("sha256"),
             "Node bundle does not match its published digest")
+    received = time.perf_counter_ns()
     output = subprocess.run(
         [node, "--input-type=module", "-e",
          'import {pathToFileURL} from "node:url";'
@@ -186,7 +259,7 @@ def node_views(node, bundle, event, edit, work, env):
          'console.log(JSON.stringify(views.map(view => view())))', bundle],
         cwd=work, env=env, check=True, capture_output=True, timeout=TIMEOUT,
     )
-    return json.loads(output.stdout)
+    return json.loads(output.stdout), received
 
 
 def saves(next_message, leaf, source, verify, packages, rounds, warmup, iterations):
@@ -205,10 +278,10 @@ def saves(next_message, leaf, source, verify, packages, rounds, warmup, iteratio
             start = time.perf_counter_ns()
             staging.write_text(data)
             staging.replace(leaf)
-            emitted, event = next_message()
-            actual = verify(event, edit)
+            _, event = next_message()
+            actual, received = verify(event, edit)
             require(actual == view_data(packages - 1, edit), f"wrong rendered payload for save {edit}")
-            times.append((emitted - start) / 1e6)
+            times.append((received - start) / 1e6)
             values.append(actual)
         if round_index >= 0:
             measurements.append(times)
@@ -235,31 +308,28 @@ def run_refresh(keelc, node, work, env, rounds, warmup, smoke):
             generation, css = request(port, "/app.css")
             require(generation == "0" and sorted(map(int, re.findall(rb"\{padding:(\d+)px\}", css)))
                     == list(range(1, packages + 1)), "Keel did not load all workspace packages")
-            connection = HTTPConnection("127.0.0.1", port, timeout=TIMEOUT)
-            try:
-                connection.request("GET", "/events?generation=0")
-                response = connection.getresponse()
-                require(response.status == 200 and response.readline() == b": connected\n"
-                        and response.readline() == b"\n", "could not subscribe to Keel preview SSE")
-                verify = lambda event, edit: verify_keel_event(response, port, event, edit)
+            with preview_events(port) as (sse_socket, response):
+                initial = read_sse_frame(response, sse_socket, time.monotonic() + TIMEOUT)
+                require(b"event" not in initial and b"data" not in initial,
+                        "unexpected initial preview SSE event")
+                verify = lambda event, edit: verify_keel_event(response, sse_socket, port, event, edit)
                 keel, keel_hashes = saves(next_message, keel_src / f"p{packages - 1:03}.keel",
                                          keel_source, verify, packages, rounds, warmup, iterations)
-            finally:
-                connection.close()
 
         bundle = root / "patch.mjs"
         with agent([node, os.path.join(HERE, "node_hmr_baseline.mjs"), node_src / "main.mjs", bundle],
                    root, env) as next_message:
             expected = [view_data(i) for i in range(packages)]
             _, ready = next_message()
-            require(node_views(node, bundle, ready, 0, root, env) == expected,
+            ready_views, _ = node_views(node, bundle, ready, 0, root, env)
+            require(ready_views == expected,
                     "Node did not load all workspace packages")
 
             def verify_node(event, edit):
-                views = node_views(node, bundle, event, edit, root, env)
+                views, received = node_views(node, bundle, event, edit, root, env)
                 require(len(views) == packages and views[:-1] == expected[:-1],
                         "Node rebundle changed an untouched package")
-                return views[-1]
+                return views[-1], received
 
             baseline, baseline_hashes = saves(next_message, node_src / f"p{packages - 1:03}.mjs",
                                               node_source, verify_node, packages, rounds, warmup, iterations)
