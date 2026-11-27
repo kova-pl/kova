@@ -87,8 +87,8 @@ void test_wait_arbitration() {
     require(keel_wait_op_init(&op), "wait operation failed to arm");
     keel_carrier_wait_queue_t queue;
     keel_carrier_wait_queue_init(&queue);
-    keel_carrier_wait_node_t first{nullptr, nullptr, nullptr, &op, 0, nullptr};
-    keel_carrier_wait_node_t second{nullptr, nullptr, nullptr, &op, 1, nullptr};
+    keel_carrier_wait_node_t first{nullptr, nullptr, nullptr, &op, 0, nullptr, 0};
+    keel_carrier_wait_node_t second{nullptr, nullptr, nullptr, &op, 1, nullptr, 0};
     keel_carrier_wait_queue_push(&queue, &first);
     keel_carrier_wait_queue_push(&queue, &second);
     require(queue.head == &first && queue.tail == &second && queue.count == 2,

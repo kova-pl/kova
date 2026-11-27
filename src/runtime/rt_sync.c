@@ -377,6 +377,13 @@ static keel_wait_outcome_t sync_try_commit(sync_waiter_t* waiter,
     return outcome;
 }
 
+static keel_wait_outcome_t sync_try_apply(sync_waiter_t* waiter, size_t* arm) {
+    keel_wait_outcome_t outcome = KEEL_WAIT_COMPLETED;
+    if (!waiter->apply(waiter, &outcome)) return KEEL_WAIT_PENDING;
+    *arm = waiter->arm;
+    return outcome;
+}
+
 static void sync_notify(keel_carrier_waker_t notification) {
     keel_waker_wake(notification);
     keel_waker_release(notification);
@@ -403,19 +410,20 @@ static void sync_waiter_bind_node(sync_waiter_t* w, keel_wait_op_t* op) {
 static keel_carrier_waker_t sync_claim_ready(sync_waiter_t* waiter, bool* retired) {
     keel_wait_op_t* op = waiter->node->op;
     keel_carrier_waker_t notification = {0};
-    keel_os_mutex_lock(&op->gate);
+    static const sync_limits_t no_limits;
+    sync_request_t* request = op->user;
+    const sync_limits_t* limits = request ? &request->limits : &no_limits;
+    size_t arm = KEEL_WAIT_NO_ARM;
+    keel_wait_outcome_t outcome = sync_interrupted(limits, &arm);
+    keel_wait_gate_lock(&op->gate);
     if (op->outcome == KEEL_WAIT_PENDING) {
-        static const sync_limits_t no_limits;
-        sync_request_t* request = op->user;
-        const sync_limits_t* limits = request ? &request->limits : &no_limits;
-        size_t arm;
-        keel_wait_outcome_t outcome = sync_try_commit(waiter, limits, &arm);
+        if (outcome == KEEL_WAIT_PENDING) outcome = sync_try_apply(waiter, &arm);
         if (outcome != KEEL_WAIT_PENDING) {
             notification = keel_wait_op_claim_locked(op, outcome, arm, 0);
         }
     }
     *retired = op->outcome != KEEL_WAIT_PENDING;
-    keel_os_mutex_unlock(&op->gate);
+    keel_wait_gate_unlock(&op->gate);
     return notification;
 }
 
@@ -818,47 +826,49 @@ static bool channel_pair_locked(sync_waiter_t* waiter, sync_waiter_t* peer,
     keel_wait_op_t* actor = waiter->node->op;
     keel_wait_op_t* other = peer->node->op;
     if (actor == other) return false;
+
+    static const sync_limits_t no_limits;
+    sync_request_t* peer_request = other->user;
+    const sync_limits_t* peer_limits = peer_request ? &peer_request->limits : &no_limits;
+    bool check_cancel = sync_has_cancel(limits) || sync_has_cancel(peer_limits);
+    size_t interrupted_arm = KEEL_WAIT_NO_ARM;
+    if (check_cancel) {
+        sync_ensure_init();
+        keel_os_mutex_lock(&cancel_gate);
+        bool interrupted = sync_interrupted_locked(limits, &interrupted_arm) != KEEL_WAIT_PENDING ||
+                           sync_interrupted_locked(peer_limits, &interrupted_arm) != KEEL_WAIT_PENDING;
+        keel_os_mutex_unlock(&cancel_gate);
+        if (interrupted) return false;
+    }
+
     keel_wait_op_t* first = other;
     keel_wait_op_t* second = actor;
     if (actor && (uintptr_t)actor < (uintptr_t)other) {
         first = actor;
         second = other;
     }
-    keel_os_mutex_lock(&first->gate);
-    if (second) keel_os_mutex_lock(&second->gate);
+    keel_wait_gate_lock(&first->gate);
+    if (second) keel_wait_gate_lock(&second->gate);
 
     bool matched = false;
     if (other->outcome == KEEL_WAIT_PENDING && (!actor || actor->outcome == KEEL_WAIT_PENDING)) {
-        static const sync_limits_t no_limits;
-        sync_request_t* peer_request = other->user;
-        const sync_limits_t* peer_limits = peer_request ? &peer_request->limits : &no_limits;
-        bool check_cancel = sync_has_cancel(limits) || sync_has_cancel(peer_limits);
-        if (check_cancel) {
-            sync_ensure_init();
-            keel_os_mutex_lock(&cancel_gate);
+        channel_transfer_t* send = waiter->data;
+        channel_transfer_t* recv = peer->data;
+        if (!send->send) {
+            send = peer->data;
+            recv = waiter->data;
         }
-        size_t arm;
-        if (sync_interrupted_locked(limits, &arm) == KEEL_WAIT_PENDING &&
-            sync_interrupted_locked(peer_limits, &arm) == KEEL_WAIT_PENDING) {
-            channel_transfer_t* send = waiter->data;
-            channel_transfer_t* recv = peer->data;
-            if (!send->send) {
-                send = peer->data;
-                recv = waiter->data;
-            }
-            if (recv->out) *recv->out = send->value;
-            if (actor) {
-                wakes[0] = keel_wait_op_claim_locked(actor, KEEL_WAIT_COMPLETED,
-                                                      waiter->arm, 0);
-            }
-            wakes[1] = keel_wait_op_claim_locked(other, KEEL_WAIT_COMPLETED, peer->arm, 0);
-            keel_carrier_wait_queue_remove(&waiter->source->queue, peer->node);
-            matched = true;
+        if (recv->out) *recv->out = send->value;
+        if (actor) {
+            wakes[0] = keel_wait_op_claim_locked(actor, KEEL_WAIT_COMPLETED,
+                                                  waiter->arm, 0);
         }
-        if (check_cancel) keel_os_mutex_unlock(&cancel_gate);
+        wakes[1] = keel_wait_op_claim_locked(other, KEEL_WAIT_COMPLETED, peer->arm, 0);
+        keel_carrier_wait_queue_remove(&waiter->source->queue, peer->node);
+        matched = true;
     }
-    if (second) keel_os_mutex_unlock(&second->gate);
-    keel_os_mutex_unlock(&first->gate);
+    if (second) keel_wait_gate_unlock(&second->gate);
+    keel_wait_gate_unlock(&first->gate);
     return matched;
 }
 

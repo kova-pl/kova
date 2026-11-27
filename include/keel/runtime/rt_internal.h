@@ -6,12 +6,19 @@
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_mem.h"
 
+#if defined(__cplusplus)
+#include <atomic>
+#else
+#include <stdatomic.h>
+#endif
+
 #if defined(_WIN32)
 #include <winsock2.h>
 #include <windows.h>
 #include <fenv.h>
 #else
 #include <pthread.h>
+#include <sched.h>
 #endif
 
 #ifdef __cplusplus
@@ -29,6 +36,94 @@ typedef pthread_cond_t keel_os_cond_t;
 typedef pthread_t keel_os_thread_t;
 typedef pthread_t keel_os_thread_id_t;
 #endif
+
+/* Wait-operation gates are held only for short, non-blocking state changes.
+ * A TTAS spin gate avoids a per-wait mutex lifecycle while preserving the
+ * single-winner transition from PENDING to a terminal outcome. */
+#if defined(__cplusplus)
+typedef struct {
+    std::atomic<uint32_t> state;
+} keel_wait_gate_t;
+typedef std::atomic<uint8_t> keel_wait_done_t;
+#else
+typedef struct {
+    _Atomic uint32_t state;
+} keel_wait_gate_t;
+typedef _Atomic uint8_t keel_wait_done_t;
+#endif
+
+static inline void keel_wait_spin_pause(void) {
+#if defined(_WIN32)
+    YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
+static inline void keel_wait_spin_yield(void) {
+#if defined(_WIN32)
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
+
+static inline void keel_wait_gate_init(keel_wait_gate_t* gate) {
+#if defined(__cplusplus)
+    gate->state.store(0, std::memory_order_relaxed);
+#else
+    atomic_store_explicit(&gate->state, 0, memory_order_relaxed);
+#endif
+}
+
+static inline void keel_wait_gate_destroy(keel_wait_gate_t* gate) {
+#if defined(__cplusplus)
+    gate->state.store(0, std::memory_order_relaxed);
+#else
+    atomic_store_explicit(&gate->state, 0, memory_order_relaxed);
+#endif
+}
+
+static inline bool keel_wait_gate_trylock(keel_wait_gate_t* gate) {
+#if defined(__cplusplus)
+    uint32_t expected = 0;
+    return gate->state.compare_exchange_strong(expected, 1, std::memory_order_acquire,
+                                               std::memory_order_relaxed);
+#else
+    uint32_t expected = 0;
+    return atomic_compare_exchange_strong_explicit(&gate->state, &expected, 1,
+                                                   memory_order_acquire, memory_order_relaxed);
+#endif
+}
+
+static inline void keel_wait_gate_lock(keel_wait_gate_t* gate) {
+    unsigned spins = 0;
+    while (!keel_wait_gate_trylock(gate)) {
+#if defined(__cplusplus)
+        while (gate->state.load(std::memory_order_relaxed)) {
+#else
+        while (atomic_load_explicit(&gate->state, memory_order_relaxed)) {
+#endif
+            if (spins < 64) {
+                keel_wait_spin_pause();
+                ++spins;
+            } else {
+                keel_wait_spin_yield();
+                spins = 0;
+            }
+        }
+    }
+}
+
+static inline void keel_wait_gate_unlock(keel_wait_gate_t* gate) {
+#if defined(__cplusplus)
+    gate->state.store(0, std::memory_order_release);
+#else
+    atomic_store_explicit(&gate->state, 0, memory_order_release);
+#endif
+}
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #define KEEL_THREAD_LOCAL __declspec(thread)
@@ -204,7 +299,7 @@ typedef enum {
 #define KEEL_WAIT_NO_ARM SIZE_MAX
 
 typedef struct keel_wait_op {
-    keel_os_mutex_t gate;
+    keel_wait_gate_t gate;
     keel_wait_outcome_t outcome;
     size_t winning_arm;
     uintptr_t result;
@@ -224,6 +319,9 @@ typedef struct keel_carrier_wait_node {
     /* Engine-private owner of the node. Queues only carry nodes, so this
      * recovers the enclosing waiter from a foreign thread. */
     void* owner_ctx;
+    /* Published by the thread that unlinks the node, after it has finished
+     * accessing every field of the node and its waiter. */
+    keel_wait_done_t done;
 } keel_carrier_wait_node_t;
 
 struct keel_carrier_wait_queue {

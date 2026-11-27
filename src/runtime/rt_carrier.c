@@ -541,38 +541,38 @@ void keel_coro_disarm_waker(keel_carrier_waker_t waker) {
 }
 
 bool keel_wait_op_init(keel_wait_op_t* op) {
-    if (!keel_os_mutex_init(&op->gate)) return false;
+    keel_wait_gate_init(&op->gate);
     op->outcome = KEEL_WAIT_PENDING;
     op->winning_arm = KEEL_WAIT_NO_ARM;
     op->result = 0;
     op->user = NULL;
     op->waker = keel_coro_arm_waker();
     if (op->waker.target) return true;
-    keel_os_mutex_destroy(&op->gate);
+    keel_wait_gate_destroy(&op->gate);
     return false;
 }
 
 void keel_wait_op_destroy(keel_wait_op_t* op) {
     keel_coro_disarm_waker(op->waker);
     keel_waker_release(op->waker);
-    keel_os_mutex_destroy(&op->gate);
+    keel_wait_gate_destroy(&op->gate);
 }
 
 keel_wait_outcome_t keel_wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns) {
     bool pending;
-    if (keel_os_mutex_trylock(&op->gate)) {
+    if (keel_wait_gate_trylock(&op->gate)) {
         pending = op->outcome == KEEL_WAIT_PENDING;
-        keel_os_mutex_unlock(&op->gate);
+        keel_wait_gate_unlock(&op->gate);
     } else {
-        keel_os_mutex_lock(&op->gate);
+        keel_wait_gate_lock(&op->gate);
         pending = op->outcome == KEEL_WAIT_PENDING;
-        keel_os_mutex_unlock(&op->gate);
+        keel_wait_gate_unlock(&op->gate);
     }
     bool timed_out = pending && !keel_coro_park_with_waker(op->waker, deadline_ns);
-    keel_os_mutex_lock(&op->gate);
+    keel_wait_gate_lock(&op->gate);
     if (timed_out && op->outcome == KEEL_WAIT_PENDING) op->outcome = KEEL_WAIT_TIMED_OUT;
     keel_wait_outcome_t outcome = op->outcome;
-    keel_os_mutex_unlock(&op->gate);
+    keel_wait_gate_unlock(&op->gate);
     return outcome;
 }
 
@@ -590,9 +590,9 @@ keel_carrier_waker_t keel_wait_op_claim_locked(keel_wait_op_t* op, keel_wait_out
 
 bool keel_wait_op_try_complete(keel_wait_op_t* op, keel_wait_outcome_t outcome,
                                size_t arm_index, uintptr_t result) {
-    if (!keel_os_mutex_trylock(&op->gate)) keel_os_mutex_lock(&op->gate);
+    if (!keel_wait_gate_trylock(&op->gate)) keel_wait_gate_lock(&op->gate);
     keel_carrier_waker_t notification = keel_wait_op_claim_locked(op, outcome, arm_index, result);
-    keel_os_mutex_unlock(&op->gate);
+    keel_wait_gate_unlock(&op->gate);
     bool won = notification.target != NULL;
     keel_waker_wake(notification);
     keel_waker_release(notification);
@@ -605,6 +605,7 @@ void keel_carrier_wait_queue_init(keel_carrier_wait_queue_t* queue) {
 
 void keel_carrier_wait_queue_push(keel_carrier_wait_queue_t* queue, keel_carrier_wait_node_t* node) {
     if (node->queue) abort();
+    atomic_store_explicit(&node->done, 0, memory_order_relaxed);
     node->queue = queue;
     node->prev = queue->tail;
     node->next = NULL;

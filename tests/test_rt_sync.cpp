@@ -1780,6 +1780,31 @@ static void test_mpmc_wait_op_arm() {
     keel_mpmc_chan_destroy(channel);
 }
 
+static void test_wait_gate_contention() {
+    keel_wait_gate_t gate;
+    keel_wait_gate_init(&gate);
+    check(keel_wait_gate_trylock(&gate), "an idle wait gate is immediately available");
+    check(!keel_wait_gate_trylock(&gate), "a held wait gate rejects a second owner");
+    keel_wait_gate_unlock(&gate);
+
+    std::atomic<int> owned{0};
+    std::atomic<bool> overlap{false};
+    std::vector<std::thread> workers;
+    for (int i = 0; i < 8; ++i) {
+        workers.emplace_back([&] {
+            for (int j = 0; j < 20'000; ++j) {
+                keel_wait_gate_lock(&gate);
+                if (owned.fetch_add(1) != 0) overlap = true;
+                owned.fetch_sub(1);
+                keel_wait_gate_unlock(&gate);
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    check(!overlap, "the wait gate never admits two owners");
+    keel_wait_gate_destroy(&gate);
+}
+
 int main() {
     test_cancel_subscriptions();
     test_mpmc_cross_carrier();
@@ -1815,5 +1840,6 @@ int main() {
     test_scope_exit_races();
     test_supervisor_drain();
     test_mpmc_wait_op_arm();
+    test_wait_gate_contention();
     return 0;
 }
