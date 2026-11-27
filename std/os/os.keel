@@ -6,6 +6,7 @@ import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.encoding
 import std.fmt
+import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
 import std.text
 
@@ -164,7 +165,8 @@ impl Command {
     pub fn run_capture(self, max_bytes: i64, timeout_ns: i64) -> Result[ProcessOutput, OsErr] {
         let handle = unsafe { keel_process_capture_create(self.count) }
         if handle == 0 { return Err(OsErr.System) }
-        defer { unsafe { keel_process_capture_destroy(handle) } }
+        let handle = OpaqueHandle[OsProcessCaptureTag].from_raw(handle)
+    defer { unsafe { keel_process_capture_destroy(handle.raw()) } }
         try process_set_arg(handle, 0, self.program)
         let mut index = self.count - 1
         let mut cursor = self.last
@@ -279,20 +281,22 @@ fn os_runtime_error(status: i64) -> OsErr {
 }
 
 // The process owns at most one active shutdown watcher. Copies share it.
+struct OsSignalWatcherTag {}
+
 pub struct SignalWatcher {
-    handle: i64,
+    handle: OpaqueHandle[OsSignalWatcherTag],
 }
 
 impl SignalWatcher {
     pub fn watch_shutdown() -> Result[SignalWatcher, OsErr] {
         let handle = unsafe { keel_signal_watch_shutdown() }
         if handle < 0 { return Err(os_runtime_error(handle)) }
-        return Ok(SignalWatcher { handle: handle })
+        return Ok(SignalWatcher { handle: OpaqueHandle[OsSignalWatcherTag].from_raw(handle) })
     }
 
     // Absolute monotonic deadline in ns. Zero waits until a signal or cancellation.
     pub fn wait(self, deadline_ns: i64) -> Result[Option[i64], OsErr] {
-        let signal_num = unsafe { keel_signal_wait_current(self.handle, deadline_ns) }
+        let signal_num = unsafe { keel_signal_wait_current(self.handle.raw(), deadline_ns) }
         if signal_num < 0 { return Err(os_runtime_error(signal_num)) }
         if signal_num == 0 { return Ok(None) }
         return Ok(Some(signal_num))
@@ -300,13 +304,13 @@ impl SignalWatcher {
 
     pub fn trigger_for_test(self, sig: i64) -> Result[void, OsErr] {
         if sig < 1 || sig > 255 { return Err(OsErr.InvalidArgument) }
-        let status = unsafe { keel_signal_trigger_for_test(self.handle, sig as i32) }
+        let status = unsafe { keel_signal_trigger_for_test(self.handle.raw(), sig as i32) }
         if status < 0 { return Err(os_runtime_error(status as i64)) }
         return Ok(void)
     }
 
     pub fn close(self) -> void {
-        unsafe { keel_signal_close(self.handle) }
+        unsafe { keel_signal_close(self.handle.raw()) }
     }
 }
 
@@ -339,36 +343,38 @@ impl ProcessOutput {
     }
 }
 
-fn process_set_arg(handle: i64, index: i64, value: String) -> Result[void, OsErr] {
-    let status = unsafe { keel_process_capture_arg(handle, index, value, value.len) }
+struct OsProcessCaptureTag {}
+
+fn process_set_arg(handle: OpaqueHandle[OsProcessCaptureTag], index: i64, value: String) -> Result[void, OsErr] {
+    let status = unsafe { keel_process_capture_arg(handle.raw(), index, value, value.len) }
     if status == -2 { return Err(OsErr.NulByte) }
     if status != 0 { return Err(os_runtime_error(status as i64)) }
     return Ok(void)
 }
 
-fn process_take_bytes(handle: i64, stream: i32) -> Result[ByteBuffer, OsErr] {
-    let size = unsafe { keel_process_capture_length(handle, stream) }
+fn process_take_bytes(handle: OpaqueHandle[OsProcessCaptureTag], stream: i32) -> Result[ByteBuffer, OsErr] {
+    let size = unsafe { keel_process_capture_length(handle.raw(), stream) }
     let bytes = Bytes.with_capacity(size) catch |_| { return Err(OsErr.System) }
-    if unsafe { keel_process_capture_copy(handle, stream, bytes.runtime_handle()) } < 0 {
+    if unsafe { keel_process_capture_copy(handle.raw(), stream, bytes.runtime_handle()) } < 0 {
         bytes.destroy()
         return Err(OsErr.System)
     }
     return Ok(bytes)
 }
 
-fn process_capture(handle: i64, max_bytes: i64, timeout_ns: i64) -> Result[ProcessOutput, OsErr] {
-    let status = unsafe { keel_process_capture_run(handle, max_bytes, timeout_ns) }
+fn process_capture(handle: OpaqueHandle[OsProcessCaptureTag], max_bytes: i64, timeout_ns: i64) -> Result[ProcessOutput, OsErr] {
+    let status = unsafe { keel_process_capture_run(handle.raw(), max_bytes, timeout_ns) }
     if status != 0 { return Err(os_runtime_error(status as i64)) }
     let stdout = try process_take_bytes(handle, 0)
     let stderr = process_take_bytes(handle, 1) catch |err| {
         stdout.destroy()
         return Err(err)
     }
-    let sig = unsafe { keel_process_capture_signal(handle) } as i64
+    let sig = unsafe { keel_process_capture_signal(handle.raw()) } as i64
     return Ok(ProcessOutput {
-        exit_code: unsafe { keel_process_capture_exit_code(handle) },
+        exit_code: unsafe { keel_process_capture_exit_code(handle.raw()) },
         signaled: sig != 0, signal_num: sig,
-        timed_out: unsafe { keel_process_capture_timed_out(handle) } != 0,
+        timed_out: unsafe { keel_process_capture_timed_out(handle.raw()) } != 0,
         stdout: stdout, stderr: stderr,
     })
 }
@@ -379,7 +385,8 @@ pub fn run_process(program: String, args: Vec[String], max_output_bytes: i64, ti
     if program == "" { return Err(OsErr.EmptyProgram) }
     let handle = unsafe { keel_process_capture_create(args.len() + 1) }
     if handle == 0 { return Err(OsErr.System) }
-    defer { unsafe { keel_process_capture_destroy(handle) } }
+    let handle = OpaqueHandle[OsProcessCaptureTag].from_raw(handle)
+    defer { unsafe { keel_process_capture_destroy(handle.raw()) } }
     try process_set_arg(handle, 0, program)
     let mut index = 0
     while index < args.len() {

@@ -10,6 +10,7 @@ package std.process
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
+import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
 
 extern "c" fn getenv(name: String) -> i64
@@ -68,8 +69,10 @@ impl ProcessOutput {
     }
 }
 
-fn process_set_arg(handle: i64, index: i64, value: String) -> Result[void, ProcessErr] {
-    let status = unsafe { keel_process_capture_arg(handle, index, value, value.len) }
+struct ProcessCaptureTag {}
+
+fn process_set_arg(handle: OpaqueHandle[ProcessCaptureTag], index: i64, value: String) -> Result[void, ProcessErr] {
+    let status = unsafe { keel_process_capture_arg(handle.raw(), index, value, value.len) }
     if status == -2 {
         return Err(ProcessErr.NulByte)
     }
@@ -79,20 +82,20 @@ fn process_set_arg(handle: i64, index: i64, value: String) -> Result[void, Proce
     return Ok(void)
 }
 
-fn process_take_bytes(handle: i64, stream: i32) -> Result[ByteBuffer, ProcessErr] {
-    let size = unsafe { keel_process_capture_length(handle, stream) }
+fn process_take_bytes(handle: OpaqueHandle[ProcessCaptureTag], stream: i32) -> Result[ByteBuffer, ProcessErr] {
+    let size = unsafe { keel_process_capture_length(handle.raw(), stream) }
     let bytes = Bytes.with_capacity(size) catch |_| {
         return Err(ProcessErr.System)
     }
-    if unsafe { keel_process_capture_copy(handle, stream, bytes.runtime_handle()) } < 0 {
+    if unsafe { keel_process_capture_copy(handle.raw(), stream, bytes.runtime_handle()) } < 0 {
         bytes.destroy()
         return Err(ProcessErr.System)
     }
     return Ok(bytes)
 }
 
-fn process_capture(handle: i64, max_bytes: i64, timeout_ns: i64) -> Result[ProcessOutput, ProcessErr] {
-    let status = unsafe { keel_process_capture_run(handle, max_bytes, timeout_ns) }
+fn process_capture(handle: OpaqueHandle[ProcessCaptureTag], max_bytes: i64, timeout_ns: i64) -> Result[ProcessOutput, ProcessErr] {
+    let status = unsafe { keel_process_capture_run(handle.raw(), max_bytes, timeout_ns) }
     if status != 0 {
         return Err(process_status_error(status as i64))
     }
@@ -101,12 +104,12 @@ fn process_capture(handle: i64, max_bytes: i64, timeout_ns: i64) -> Result[Proce
         stdout.destroy()
         return Err(error)
     }
-    let signal_num = unsafe { keel_process_capture_signal(handle) } as i64
+    let signal_num = unsafe { keel_process_capture_signal(handle.raw()) } as i64
     return Ok(ProcessOutput {
-        exit_code: unsafe { keel_process_capture_exit_code(handle) },
+        exit_code: unsafe { keel_process_capture_exit_code(handle.raw()) },
         signaled: signal_num != 0,
         signal_num: signal_num,
-        timed_out: unsafe { keel_process_capture_timed_out(handle) } != 0,
+        timed_out: unsafe { keel_process_capture_timed_out(handle.raw()) } != 0,
         stdout: stdout,
         stderr: stderr,
     })
@@ -121,7 +124,8 @@ fn run_process(program: String, arguments: Vec[String], max_output_bytes: i64,
     if handle == 0 {
         return Err(ProcessErr.System)
     }
-    defer { unsafe { keel_process_capture_destroy(handle) } }
+    let handle = OpaqueHandle[ProcessCaptureTag].from_raw(handle)
+    defer { unsafe { keel_process_capture_destroy(handle.raw()) } }
     try process_set_arg(handle, 0, program)
     let mut index = 0
     while index < arguments.len() {

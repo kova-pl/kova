@@ -8,6 +8,7 @@ import std.tls
 import std.mem.{ArenaMgr}
 import std.bytes.{Bytes}
 import std.text
+import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
 import types
 import parse
@@ -151,42 +152,44 @@ impl HttpsServer {
 
 // The controller can be shared with a signaling task. The owner closes it
 // once, after the accept and drain callers have returned.
+struct ServerShutdownTag {}
+
 pub struct ServerShutdown {
-    handle: i64,
+    handle: OpaqueHandle[ServerShutdownTag],
 }
 
 impl ServerShutdown {
     pub fn create() -> Result[ServerShutdown, HttpErr] {
         let handle = unsafe { keel_http_shutdown_open() }
         if handle == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
-        return Ok(ServerShutdown { handle: handle })
+        return Ok(ServerShutdown { handle: OpaqueHandle[ServerShutdownTag].from_raw(handle) })
     }
 
     // The first signal closes admission and supplies the absolute monotonic
     // drain deadline. Zero waits indefinitely for admitted handlers.
     pub fn signal(self, drain_deadline_ns: i64) -> void {
-        unsafe { keel_http_shutdown_signal(self.handle, drain_deadline_ns) }
+        unsafe { keel_http_shutdown_signal(self.handle.raw(), drain_deadline_ns) }
     }
 
     pub fn active(self) -> i64 {
-        return unsafe { keel_http_shutdown_active(self.handle) }
+        return unsafe { keel_http_shutdown_active(self.handle.raw()) }
     }
 
     // Call after signaling. On deadline, outstanding transport I/O is
     // interrupted and TimedOut is returned. User handlers must cooperate
     // with shutdown if they spend time outside the HTTP transport.
     pub fn wait_drained(self) -> Result[void, HttpErr] {
-        let status = unsafe { keel_http_shutdown_wait(self.handle) }
+        let status = unsafe { keel_http_shutdown_wait(self.handle.raw()) }
         if status < 0 { return Err(http_wire_error(status as i64)) }
         return Ok(void)
     }
 
     pub fn close(self) -> void {
-        unsafe { keel_http_shutdown_close(self.handle) }
+        unsafe { keel_http_shutdown_close(self.handle.raw()) }
     }
 
     fn accept_peer(self, listener: i64) -> Result[i64, HttpErr] {
-        let peer = unsafe { keel_http_shutdown_accept(self.handle, listener) }
+        let peer = unsafe { keel_http_shutdown_accept(self.handle.raw(), listener) }
         if peer < 0 { return Err(http_wire_error(peer)) }
         return Ok(peer)
     }

@@ -2,6 +2,8 @@
 
 package std.tls
 
+import std.internal.opaque.{OpaqueHandle}
+
 import std.bytes.{Bytes}
 import std.net.{TcpStream}
 
@@ -68,8 +70,10 @@ impl TlsServerConfig {
 
 // Owns its TCP socket after a successful upgrade. Serialize operations and
 // close once. An I/O error requires closing the connection.
+struct TlsStreamTag {}
+
 pub struct TlsStream {
-    handle: i64,
+    handle: OpaqueHandle[TlsStreamTag],
 }
 
 impl TlsStream {
@@ -77,31 +81,31 @@ impl TlsStream {
     pub fn connect(stream: TcpStream, config: TlsClientConfig) -> Result[TlsStream, TlsErr] {
         let handle = unsafe { keel_tls_connect_fd(stream.fd, config.hostname, config.ca_file, config.deadline_ns) }
         if handle < 0 { return Err(tls_error(handle)) }
-        return Ok(TlsStream { handle: handle })
+        return Ok(TlsStream { handle: OpaqueHandle[TlsStreamTag].from_raw(handle) })
     }
 
     pub fn accept(stream: TcpStream, config: TlsServerConfig) -> Result[TlsStream, TlsErr] {
         let handle = unsafe { keel_tls_accept_fd(stream.fd, config.cert_file, config.key_file, config.deadline_ns) }
         if handle < 0 { return Err(tls_error(handle)) }
-        return Ok(TlsStream { handle: handle })
+        return Ok(TlsStream { handle: OpaqueHandle[TlsStreamTag].from_raw(handle) })
     }
 
     // Borrows the native handle. Native adapters that take ownership must
     // become the sole owner and close it in place of this TlsStream.
     pub fn runtime_handle(self) -> i64 {
-        return self.handle
+        return self.handle.raw()
     }
 
     // Writes return actual progress, in bytes. The current task deadline and
     // cancellation scope apply to reads, writes and shutdown.
     pub fn send(self, text: String) -> Result[i64, TlsErr] {
-        let count = unsafe { keel_tls_send_str(self.handle, text, 0) }
+        let count = unsafe { keel_tls_send_str(self.handle.raw(), text, 0) }
         if count < 0 { return Err(tls_error(count)) }
         return Ok(count)
     }
 
     pub fn send_bytes(self, data: Bytes) -> Result[i64, TlsErr] {
-        let count = unsafe { keel_tls_send_buffer(self.handle, data.runtime_handle(), 0) }
+        let count = unsafe { keel_tls_send_buffer(self.handle.raw(), data.runtime_handle(), 0) }
         if count < 0 { return Err(tls_error(count)) }
         return Ok(count)
     }
@@ -109,7 +113,7 @@ impl TlsStream {
     pub fn recv_bytes(self, max_bytes: i64) -> Result[Bytes, TlsErr] {
         if max_bytes < 0 || max_bytes > 16777216 { return Err(TlsErr.IoFailed) }
         let data = Bytes.with_capacity(max_bytes) catch |_| { return Err(TlsErr.IoFailed) }
-        let count = unsafe { keel_tls_recv_buffer(self.handle, data.runtime_handle(), 0) }
+        let count = unsafe { keel_tls_recv_buffer(self.handle.raw(), data.runtime_handle(), 0) }
         if count < 0 {
             data.destroy()
             return Err(tls_error(count))
@@ -119,7 +123,7 @@ impl TlsStream {
 
     // Releases the socket even when sending close_notify fails.
     pub fn close(self) -> Result[void, TlsErr] {
-        let status = unsafe { keel_tls_close(self.handle, 0) }
+        let status = unsafe { keel_tls_close(self.handle.raw(), 0) }
         if status < 0 { return Err(tls_error(status as i64)) }
         return Ok(void)
     }

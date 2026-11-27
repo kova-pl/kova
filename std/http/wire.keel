@@ -34,8 +34,10 @@ fn http_wire_error(status: i64) -> HttpErr {
 }
 
 
+struct HttpSocketTag {}
+
 struct HttpSocket {
-    handle: i64,
+    handle: OpaqueHandle[HttpSocketTag],
     tcp_writer: i64,
     managed: bool,
 }
@@ -43,18 +45,18 @@ struct HttpSocket {
 impl HttpSocket {
     fn open(stream: TcpStream, tls: i64, host: String) -> HttpSocket {
         let handle = unsafe { keel_http_wire_open(stream.fd, tls, host) }
-        return HttpSocket { handle: handle, tcp_writer: unsafe { keel_http_wire_tcp_writer(handle) }, managed: false }
+        return HttpSocket { handle: OpaqueHandle[HttpSocketTag].from_raw(handle), tcp_writer: unsafe { keel_http_wire_tcp_writer(handle) }, managed: false }
     }
 
     fn open_peer(peer: i64, tls: i64) -> Result[HttpKeepAliveConn, HttpErr] {
         let handle = unsafe { keel_http_wire_open_peer(peer, tls) }
-        let socket = HttpSocket { handle: handle, tcp_writer: 0, managed: true }
+        let socket = HttpSocket { handle: OpaqueHandle[HttpSocketTag].from_raw(handle), tcp_writer: 0, managed: true }
         try socket.check()
         return Ok(HttpKeepAliveConn { socket: socket })
     }
 
     fn is_open(self) -> bool {
-        return unsafe { keel_http_wire_opened(self.handle) } != 0
+        return unsafe { keel_http_wire_opened(self.handle.raw()) } != 0
     }
 
     fn check(self) -> Result[void, HttpErr] {
@@ -63,46 +65,46 @@ impl HttpSocket {
     }
 
     fn set_timeouts(self, timeouts: HttpTimeouts) -> void {
-        unsafe { keel_http_wire_timeouts(self.handle, timeouts.read_header_ns, timeouts.idle_ns) }
+        unsafe { keel_http_wire_timeouts(self.handle.raw(), timeouts.read_header_ns, timeouts.idle_ns) }
     }
 
     fn set_request(self, keep_alive: bool, head_only: bool) -> void {
         let flags = (if keep_alive { 1 } else { 0 }) + (if head_only { 2 } else { 0 })
-        unsafe { keel_http_wire_set_flags(self.handle, flags) }
+        unsafe { keel_http_wire_set_flags(self.handle.raw(), flags) }
     }
 
     fn admit(self) -> bool {
-        return !self.managed || unsafe { keel_http_wire_claim(self.handle) } != 0
+        return !self.managed || unsafe { keel_http_wire_claim(self.handle.raw()) } != 0
     }
 
     fn can_keep_alive(self) -> bool {
-        return !self.managed || unsafe { keel_http_wire_can_keep_alive(self.handle) } != 0
+        return !self.managed || unsafe { keel_http_wire_can_keep_alive(self.handle.raw()) } != 0
     }
 
     fn finish_response(self, keep: bool, status: i64) -> void {
         if !keep {
             self.disconnect()
         } else if self.managed && (status >= 200 || status == 101) {
-            if unsafe { keel_http_wire_complete(self.handle) } == 0 { self.disconnect() }
+            if unsafe { keel_http_wire_complete(self.handle.raw()) } == 0 { self.disconnect() }
         }
     }
 
     fn request_flags(self) -> i64 {
-        return unsafe { keel_http_wire_flags(self.handle) }
+        return unsafe { keel_http_wire_flags(self.handle.raw()) }
     }
 
     fn disconnect(self) -> void {
-        unsafe { keel_http_wire_disconnect(self.handle) }
+        unsafe { keel_http_wire_disconnect(self.handle.raw()) }
     }
 
     fn close(self) -> void {
-        unsafe { keel_http_wire_destroy(self.handle) }
+        unsafe { keel_http_wire_destroy(self.handle.raw()) }
     }
 
     fn receive(self, mode: i32) -> Result[String, HttpErr] {
-        let raw = unsafe { keel_http_wire_recv(self.handle, max_message_bytes(), mode) }
+        let raw = unsafe { keel_http_wire_recv(self.handle.raw(), max_message_bytes(), mode) }
         if unsafe { keel_http_wire_empty(raw) } != 0 {
-            let status = unsafe { keel_http_wire_error(self.handle) } as i64
+            let status = unsafe { keel_http_wire_error(self.handle.raw()) } as i64
             if status < 0 { return Err(http_wire_error(status)) }
             return Ok("")
         }
@@ -111,7 +113,7 @@ impl HttpSocket {
 
     fn send(self, raw: String) -> Result[void, HttpErr] {
         let size = byte_len(raw)
-        let sent = unsafe { keel_http_wire_send(self.handle, raw, size) }
+        let sent = unsafe { keel_http_wire_send(self.handle.raw(), raw, size) }
         if sent != size {
             self.disconnect()
             return Err(http_wire_error(sent))
@@ -124,9 +126,9 @@ impl HttpSocket {
         defer writer.close()
         let mut size = 0
         while true {
-            let raw = unsafe { keel_http_wire_recv_tail(self.handle, tcp_chunk_bytes()) }
+            let raw = unsafe { keel_http_wire_recv_tail(self.handle.raw(), tcp_chunk_bytes()) }
             if unsafe { keel_http_wire_empty(raw) } != 0 {
-                let status = unsafe { keel_http_wire_error(self.handle) } as i64
+                let status = unsafe { keel_http_wire_error(self.handle.raw()) } as i64
                 if status < 0 { return Err(http_wire_error(status)) }
                 return Ok(writer.finish())
             }
@@ -153,7 +155,7 @@ impl HttpKeepAliveConn {
     }
 
     pub fn next_request(self) -> Result[Option[HttpRequest], HttpErr] {
-        let handle = self.socket.handle
+        let handle = self.socket.handle.raw()
         if handle == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
         let raw = unsafe { keel_http_wire_recv(handle, max_message_bytes(), 0) }
         if unsafe { keel_http_wire_empty(raw) } != 0 {
@@ -179,7 +181,7 @@ impl HttpKeepAliveConn {
     }
 
     pub fn wait_readable(self) -> Result[bool, HttpErr] {
-        let handle = self.socket.handle
+        let handle = self.socket.handle.raw()
         if handle == 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
         let status = unsafe { keel_http_wire_wait_readable(handle) }
         if status > 0 { return Ok(true) }
@@ -208,7 +210,7 @@ impl HttpKeepAliveConn {
             }
         } else {
             try validate_response(resp, byte_len(resp.body))
-            let sent = unsafe { keel_http_wire_send_response(self.socket.handle, resp.status,
+            let sent = unsafe { keel_http_wire_send_response(self.socket.handle.raw(), resp.status,
                 reason_phrase(resp.status), resp.content_type, resp.body,
                 if keep { 1 } else { 0 }, if (flags & 2) != 0 { 1 } else { 0 }, "", "") }
             if sent < 0 {
@@ -226,7 +228,7 @@ impl HttpKeepAliveConn {
         let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
         try validate_response(resp.response, byte_len(resp.response.body))
         try validate_response_extra_headers(resp.extra_headers)
-        let sent = unsafe { keel_http_wire_send_response(self.socket.handle, resp.response.status,
+        let sent = unsafe { keel_http_wire_send_response(self.socket.handle.raw(), resp.response.status,
             reason_phrase(resp.response.status), resp.response.content_type, resp.response.body,
             if keep { 1 } else { 0 }, if (flags & 2) != 0 { 1 } else { 0 }, resp.extra_headers, "") }
         if sent < 0 {
@@ -243,7 +245,7 @@ impl HttpKeepAliveConn {
         if flags < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
         let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
         try validate_response(result.response, byte_len(result.response.body))
-        let sent = unsafe { keel_http_wire_send_response(self.socket.handle, result.response.status,
+        let sent = unsafe { keel_http_wire_send_response(self.socket.handle.raw(), result.response.status,
             reason_phrase(result.response.status), result.response.content_type, result.response.body,
             if keep { 1 } else { 0 }, if (flags & 2) != 0 { 1 } else { 0 }, "", result.allow) }
         if sent < 0 {
