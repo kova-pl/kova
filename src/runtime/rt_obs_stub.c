@@ -1,0 +1,653 @@
+#if defined(__linux__)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#elif defined(__APPLE__)
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
+#endif
+
+#include "keel/runtime/rt_obs_stub.h"
+
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
+
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "KeelObsWire requires a little-endian target"
+#endif
+
+_Static_assert(sizeof(keel_obs_wire_hdr_t) == 32, "wire header layout");
+_Static_assert(offsetof(keel_obs_wire_hdr_t, crc32) == 28, "wire CRC offset");
+_Static_assert(sizeof(keel_obs_pred_insn_t) == 16, "predicate layout");
+_Static_assert(sizeof(keel_obs_event_rec_t) == 64, "event record layout");
+_Static_assert(offsetof(keel_obs_entity_snap_t, async_sites) == 52,
+               "entity snapshot field offsets");
+
+static uint32_t crc_bytes(uint32_t crc, const unsigned char *bytes, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= bytes[i];
+        for (unsigned bit = 0; bit < 8; ++bit)
+            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+    }
+    return crc;
+}
+
+uint32_t keel_obs_wire_crc32(const keel_obs_wire_hdr_t *header, const void *payload) {
+    const uint32_t zero = 0;
+    uint32_t crc = crc_bytes(UINT32_MAX, (const unsigned char *)header,
+                             offsetof(keel_obs_wire_hdr_t, crc32));
+    crc = crc_bytes(crc, (const unsigned char *)&zero, sizeof(zero));
+    return ~crc_bytes(crc, payload, header->payload_len);
+}
+
+bool keel_obs_pred_verify(const keel_obs_pred_insn_t *plan, uint32_t count,
+                          uint64_t allowed_field_mask, uint64_t sensitive_mask) {
+    if (!plan || !count || count > KEEL_OBS_PRED_MAX)
+        return false;
+
+    const uint64_t readable = allowed_field_mask & ~sensitive_mask;
+    unsigned initialized = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const keel_obs_pred_insn_t p = plan[i];
+        if ((p.dst | p.src0 | p.src1) >= 16 || p.op > KEEL_OBS_PRED_RET)
+            return false;
+        if (p.op == KEEL_OBS_PRED_NOP)
+            continue;
+        if (p.op == KEEL_OBS_PRED_LOAD_FIELD &&
+            (p.field_idx >= KEEL_OBS_FIELD_COUNT || !(readable & (UINT64_C(1) << p.field_idx))))
+            return false;
+        if (p.op >= KEEL_OBS_PRED_EQ && !(initialized & (1u << p.src0)))
+            return false;
+        if (p.op >= KEEL_OBS_PRED_EQ && p.op <= KEEL_OBS_PRED_BITAND &&
+            p.op != KEEL_OBS_PRED_NOT && !(initialized & (1u << p.src1)))
+            return false;
+        if (p.op == KEEL_OBS_PRED_RET)
+            return i + 1 == count;
+        initialized |= 1u << p.dst;
+    }
+    return false;
+}
+
+bool keel_obs_pred_eval(const keel_obs_pred_insn_t *plan, uint32_t count,
+                        keel_obs_scalars_t scalars) {
+    int64_t regs[16] = {0};
+    for (uint32_t i = 0; i < count; ++i) {
+        const keel_obs_pred_insn_t p = plan[i];
+        const int64_t a = regs[p.src0], b = regs[p.src1];
+        int64_t value;
+        switch (p.op) {
+        case KEEL_OBS_PRED_NOP: continue;
+        case KEEL_OBS_PRED_LOAD_FIELD: value = scalars.values[p.field_idx]; break;
+        case KEEL_OBS_PRED_CONST_I64: value = p.imm; break;
+        case KEEL_OBS_PRED_EQ: value = a == b; break;
+        case KEEL_OBS_PRED_NE: value = a != b; break;
+        case KEEL_OBS_PRED_LT: value = a < b; break;
+        case KEEL_OBS_PRED_LE: value = a <= b; break;
+        case KEEL_OBS_PRED_GT: value = a > b; break;
+        case KEEL_OBS_PRED_GE: value = a >= b; break;
+        case KEEL_OBS_PRED_AND: value = a && b; break;
+        case KEEL_OBS_PRED_OR: value = a || b; break;
+        case KEEL_OBS_PRED_NOT: value = !a; break;
+        case KEEL_OBS_PRED_BITAND: value = a & b; break;
+        case KEEL_OBS_PRED_RET: return a != 0;
+        default: return false;
+        }
+        regs[p.dst] = value;
+    }
+    return false;
+}
+
+/* Slot 2 is reserved for sensitive data. Isolate sites also mask slot 1.
+ * All other allowed inputs are numeric runtime metadata. */
+#define SITE(id, sensitive) {id, id, 7, sensitive}
+const keel_obs_tier0_site_t keel_obs_tier0_sites[KEEL_OBS_TIER0_COUNT] = {
+    SITE(KEEL_OBS_ISLAND_CREATE, 4), SITE(KEEL_OBS_ISLAND_FREEZE, 4),
+    SITE(KEEL_OBS_ISLAND_ADOPT, 4), SITE(KEEL_OBS_ISLAND_EVACUATE, 4),
+    SITE(KEEL_OBS_ISLAND_CHUNK_SLOW, 4), SITE(KEEL_OBS_ISLAND_RELEASE, 4),
+    SITE(KEEL_OBS_GC_SWEEP_BEGIN, 4), SITE(KEEL_OBS_GC_SWEEP_END, 4),
+    SITE(KEEL_OBS_GC_PIN_DELAY, 4), SITE(KEEL_OBS_TASK_SPAWN, 4),
+    SITE(KEEL_OBS_TASK_PARK, 4), SITE(KEEL_OBS_TASK_YIELD, 4),
+    SITE(KEEL_OBS_TASK_SUSPEND, 4), SITE(KEEL_OBS_TASK_RESUME, 4),
+    SITE(KEEL_OBS_TASK_STACKFUL_FALLBACK, 4), SITE(KEEL_OBS_TASK_COMPLETE, 4),
+    SITE(KEEL_OBS_ISOLATE_FAULT, 6), SITE(KEEL_OBS_ISOLATE_DECISION, 6),
+    SITE(KEEL_OBS_SCOPE_CANCEL, 4), SITE(KEEL_OBS_SCOPE_CANCEL_DELIVER, 4),
+    SITE(KEEL_OBS_LOCK_CONTENDED, 4), SITE(KEEL_OBS_LOCK_ACQUIRE, 4),
+    SITE(KEEL_OBS_LOCK_RELEASE, 4), SITE(KEEL_OBS_IO_SUBMIT, 4),
+    SITE(KEEL_OBS_IO_CANCEL, 4), SITE(KEEL_OBS_IO_CANCEL_COMPLETE, 4),
+    SITE(KEEL_OBS_IO_COMPLETE, 4), SITE(KEEL_OBS_IO_ORPHAN_CQE, 4),
+};
+#undef SITE
+
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_BOOL_LOCK_FREE == 2,
+               "worker publication and ring indexes must be lock-free");
+_Static_assert(sizeof(keel_obs_tier0_site_t) == 8, "manifest site layout");
+_Static_assert(offsetof(keel_obs_open_req_t, plan) == 96, "open lease prefix layout");
+_Static_assert(offsetof(keel_obs_page_t, records) == 8, "ring page prefix layout");
+
+typedef struct {
+    _Alignas(64) _Atomic bool reading_plan;
+    _Atomic bool exhausted;
+    _Atomic uint32_t dropped;
+    _Atomic uint32_t head;
+    _Atomic uint32_t tail;
+    uint32_t attempts;
+    uint32_t page_units;
+} obs_worker_t;
+
+typedef struct {
+    uint8_t key[16];
+    uint64_t expires;
+} obs_key_t;
+
+struct keel_obs_stub {
+    keel_obs_config_t config;
+    _Atomic uint32_t active_site;
+    _Atomic uint64_t disabled_gen;
+    uint64_t expires;
+    uint64_t next_admit;
+    uint64_t cooldown_until;
+    uint64_t probe_until;
+    keel_obs_breaker_state_t state;
+    uint32_t used_keys;
+    uint32_t count;
+    uint32_t projection;
+    keel_obs_pred_insn_t plan[KEEL_OBS_PRED_MAX];
+    obs_key_t keys[KEEL_OBS_MAX_LEASE_KEYS];
+    keel_obs_event_rec_t *rings;
+    obs_worker_t *workers;
+#if !defined(_WIN32)
+    int listener;
+    uid_t peer_uid;
+    char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+#endif
+};
+
+static uint64_t obs_now(const keel_obs_stub_t *stub) {
+    if (stub->config.clock)
+        return stub->config.clock(stub->config.clock_ctx);
+#if !defined(_WIN32)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+#endif
+    return UINT64_MAX;
+}
+
+static uint64_t deadline(uint64_t now, uint64_t duration) {
+    return duration > UINT64_MAX - now ? UINT64_MAX : now + duration;
+}
+
+keel_obs_stub_t *keel_obs_init(const keel_obs_config_t *config) {
+    if (!config)
+        return NULL;
+    const uint32_t cap = config->ring_capacity;
+    const uint32_t workers = config->worker_count;
+    size_t pool = config->pool_bytes ? config->pool_bytes : KEEL_OBS_MAX_POOL_BYTES;
+    const keel_obs_auth_t zero_auth = {0};
+    if (!workers || !cap || (cap & (cap - 1)) || !config->attempts_per_worker ||
+        !config->page_units_per_worker || config->probe_units < 2 ||
+        config->probe_units / 2 > config->attempts_per_worker ||
+        config->probe_units - config->probe_units / 2 > config->page_units_per_worker ||
+        !config->soft_pressure || config->hard_pressure <= config->soft_pressure ||
+        !config->budget_window_ns || !config->cooldown_ns || !config->probe_window_ns ||
+        config->max_ttl_ns < config->probe_window_ns ||
+        memcmp(config->auth.token, zero_auth.token, KEEL_OBS_TOKEN_BYTES) == 0 ||
+        memcmp(config->auth.build_id, zero_auth.build_id, KEEL_OBS_BUILD_ID_BYTES) == 0 ||
+        pool > KEEL_OBS_MAX_POOL_BYTES || pool < sizeof(keel_obs_stub_t))
+        return NULL;
+#if defined(_WIN32)
+    if (!config->clock)
+        return NULL;
+#endif
+    const size_t overhead = sizeof(keel_obs_stub_t) + _Alignof(obs_worker_t) - 1;
+    if (pool < overhead || cap > pool / sizeof(keel_obs_event_rec_t))
+        return NULL;
+    const size_t slice = sizeof(obs_worker_t) + cap * sizeof(keel_obs_event_rec_t);
+    if (workers > (pool - overhead) / slice)
+        return NULL;
+    const size_t bytes = overhead + workers * slice;
+    keel_obs_stub_t *stub = calloc(1, bytes);
+    if (!stub)
+        return NULL;
+    /* Fault in the reserved pages before a worker can publish an event. */
+    for (size_t i = 0; i < bytes; i += 4096)
+        ((volatile unsigned char *)stub)[i] = 0;
+
+    stub->config = *config;
+#if !defined(_WIN32)
+    stub->listener = -1;
+    stub->peer_uid = config->peer_uid_configured ? (uid_t)config->peer_uid : geteuid();
+#endif
+    const uintptr_t mask = _Alignof(obs_worker_t) - 1;
+    const size_t padding = (-(uintptr_t)(stub + 1)) & mask;
+    stub->workers = (void *)((unsigned char *)(stub + 1) + padding);
+    stub->rings = (void *)(stub->workers + workers);
+    atomic_init(&stub->active_site, 0);
+    atomic_init(&stub->disabled_gen, 0);
+    for (uint32_t i = 0; i < workers; ++i) {
+        obs_worker_t *w = &stub->workers[i];
+        atomic_init(&w->reading_plan, false);
+        atomic_init(&w->exhausted, false);
+        atomic_init(&w->dropped, 0);
+        atomic_init(&w->head, 0);
+        atomic_init(&w->tail, 0);
+    }
+    return stub;
+}
+
+void keel_obs_destroy(keel_obs_stub_t *stub) {
+#if !defined(_WIN32)
+    if (stub && stub->listener >= 0) {
+        close(stub->listener);
+        unlink(stub->socket_path);
+    }
+#endif
+    free(stub);
+}
+
+static void retire(keel_obs_stub_t *stub) {
+    atomic_store(&stub->active_site, 0);
+}
+
+/* Once the gate is zero, the controller can reuse the plan and slices after
+ * observing each reader quiescent. The worker announces before rechecking the
+ * gate. Sequential consistency prevents both sides from missing each other. */
+static uint32_t enter_plan(keel_obs_stub_t *stub, obs_worker_t *worker) {
+    atomic_store(&worker->reading_plan, true);
+    return atomic_load(&stub->active_site);
+}
+
+void keel_obs_worker_tick(keel_obs_stub_t *stub, uint32_t worker_id) {
+    if (worker_id >= stub->config.worker_count || !atomic_load(&stub->active_site))
+        return;
+    obs_worker_t *worker = &stub->workers[worker_id];
+    if (enter_plan(stub, worker) && obs_now(stub) >= stub->expires)
+        retire(stub);
+    atomic_store(&worker->reading_plan, false);
+}
+
+static keel_obs_event_rec_t *ring_slot(keel_obs_stub_t *stub, uint32_t worker,
+                                       uint32_t offset) {
+    uint32_t cap = stub->config.ring_capacity;
+    return &stub->rings[worker * cap + (offset & (cap - 1))];
+}
+
+keel_obs_emit_result_t keel_obs_emit(keel_obs_stub_t *stub, uint32_t worker_id,
+                                     keel_obs_event_rec_t event) {
+    if (worker_id >= stub->config.worker_count || !event.site_id ||
+        atomic_load(&stub->active_site) != event.site_id)
+        return KEEL_OBS_EMIT_INACTIVE;
+    obs_worker_t *worker = &stub->workers[worker_id];
+    if (atomic_load_explicit(&worker->exhausted, memory_order_relaxed))
+        return KEEL_OBS_EMIT_THROTTLED;
+
+    keel_obs_emit_result_t result = KEEL_OBS_EMIT_INACTIVE;
+    if (enter_plan(stub, worker) == event.site_id && worker->attempts) {
+        event.mono_ns = obs_now(stub);
+        if (event.mono_ns >= stub->expires) {
+            retire(stub);
+        } else {
+            if (--worker->attempts == 0)
+                atomic_store_explicit(&worker->exhausted, true, memory_order_relaxed);
+            keel_obs_scalars_t scalars;
+            for (uint32_t i = 0; i < KEEL_OBS_FIELD_COUNT; ++i)
+                scalars.values[i] = event.fields[i] =
+                    (stub->projection & (1u << i)) ? event.fields[i] : 0;
+            result = KEEL_OBS_EMIT_FILTERED;
+            if (keel_obs_pred_eval(stub->plan, stub->count, scalars)) {
+                uint32_t head = atomic_load_explicit(&worker->head, memory_order_relaxed);
+                uint32_t tail = atomic_load_explicit(&worker->tail, memory_order_acquire);
+                if (head - tail == stub->config.ring_capacity) {
+                    uint32_t dropped = atomic_load_explicit(&worker->dropped, memory_order_relaxed);
+                    atomic_store_explicit(&worker->dropped, dropped + 1, memory_order_relaxed);
+                    result = KEEL_OBS_EMIT_DROPPED;
+                } else {
+                    event.worker_id = worker_id;
+                    event.event_kind = (uint16_t)event.site_id;
+                    *ring_slot(stub, worker_id, head) = event;
+                    atomic_store_explicit(&worker->head, head + 1, memory_order_release);
+                    result = KEEL_OBS_EMIT_RECORDED;
+                }
+            }
+        }
+    }
+    atomic_store(&worker->reading_plan, false);
+    return result;
+}
+
+static void trip(keel_obs_stub_t *stub, uint64_t now) {
+    retire(stub);
+    atomic_fetch_add_explicit(&stub->disabled_gen, 1, memory_order_relaxed);
+    stub->state = KEEL_OBS_OPEN;
+    stub->cooldown_until = deadline(now, stub->config.cooldown_ns);
+    stub->probe_until = 0;
+}
+
+keel_obs_breaker_state_t keel_obs_health(keel_obs_stub_t *stub, uint32_t pressure) {
+    const uint64_t now = obs_now(stub);
+    const uint32_t soft = stub->config.soft_pressure;
+    const uint32_t hard = stub->config.hard_pressure;
+    const bool probe_exhausted = stub->probe_until &&
+        atomic_load_explicit(&stub->workers[0].exhausted, memory_order_relaxed);
+    if (!stub->probe_until && atomic_load(&stub->active_site)) {
+        for (uint32_t i = 0; i < stub->config.worker_count && pressure < hard; ++i)
+            pressure += atomic_load_explicit(&stub->workers[i].exhausted, memory_order_relaxed);
+    }
+    if (now == UINT64_MAX)
+        pressure = UINT32_MAX;
+    if (stub->state == KEEL_OBS_OPEN) {
+        if (now >= stub->cooldown_until && pressure < soft)
+            stub->state = KEEL_OBS_HALF_OPEN;
+    } else if (probe_exhausted || pressure >= hard ||
+               (pressure >= soft && stub->state != KEEL_OBS_CLOSED)) {
+        trip(stub, now);
+    } else if (pressure >= soft) {
+        retire(stub);
+        stub->state = KEEL_OBS_DEGRADED;
+    } else if (stub->state == KEEL_OBS_DEGRADED ||
+               (stub->probe_until && now >= stub->probe_until)) {
+        retire(stub);
+        stub->probe_until = 0;
+        stub->state = KEEL_OBS_CLOSED;
+    }
+    return stub->state;
+}
+
+static keel_obs_status_t open_lease(keel_obs_stub_t *stub, keel_obs_payload_t *body,
+                                    uint32_t len, uint32_t *out, uint64_t now) {
+    keel_obs_open_req_t *req = &body->open;
+    const uint32_t prefix = offsetof(keel_obs_open_req_t, plan);
+    if (stub->state == KEEL_OBS_OPEN)
+        return KEEL_OBS_BREAKER_OPEN;
+    if (now == UINT64_MAX)
+        return KEEL_OBS_UNAVAILABLE;
+    if (len < prefix || req->count > KEEL_OBS_PRED_MAX ||
+        len != prefix + req->count * sizeof(req->plan[0]))
+        return KEEL_OBS_BAD_REQUEST;
+
+    const uint32_t active = atomic_load(&stub->active_site);
+    for (uint32_t i = 0; i < stub->used_keys; ++i) {
+        if (memcmp(stub->keys[i].key, req->idempotency_key, sizeof(req->idempotency_key)) == 0) {
+            body->lease = (keel_obs_lease_t){i + 1, stub->keys[i].expires};
+            *out = sizeof(body->lease);
+            return active && i + 1 == stub->used_keys ? KEEL_OBS_OK : KEEL_OBS_EXPIRED;
+        }
+    }
+
+    const bool probe = stub->state == KEEL_OBS_HALF_OPEN;
+    if (active || stub->state == KEEL_OBS_DEGRADED || stub->probe_until ||
+        (!probe && now < stub->next_admit) || stub->used_keys == KEEL_OBS_MAX_LEASE_KEYS)
+        return KEEL_OBS_DENIED;
+
+    const uint32_t site = req->site_id;
+    uint64_t ttl = req->ttl_ns;
+    if (!site || site > KEEL_OBS_TIER0_COUNT || !ttl || ttl > stub->config.max_ttl_ns ||
+        (probe && ttl < stub->config.probe_window_ns))
+        return KEEL_OBS_BAD_REQUEST;
+    const keel_obs_tier0_site_t *anchor = &keel_obs_tier0_sites[site - 1];
+    if (!keel_obs_pred_verify(req->plan, req->count, anchor->allowed_field_mask,
+                              anchor->sensitive_mask))
+        return KEEL_OBS_BAD_REQUEST;
+
+    for (uint32_t i = 0; i < stub->config.worker_count; ++i) {
+        if (atomic_load(&stub->workers[i].reading_plan))
+            return KEEL_OBS_UNAVAILABLE;
+    }
+
+    for (uint32_t i = 0; i < stub->config.worker_count; ++i) {
+        obs_worker_t *w = &stub->workers[i];
+        w->attempts = probe ? (i == 0 ? stub->config.probe_units / 2 : 0)
+                            : stub->config.attempts_per_worker;
+        w->page_units = probe ? (i == 0 ? stub->config.probe_units - w->attempts : 0)
+                              : stub->config.page_units_per_worker;
+        atomic_store_explicit(&w->head, 0, memory_order_relaxed);
+        atomic_store_explicit(&w->tail, 0, memory_order_relaxed);
+        atomic_store_explicit(&w->dropped, 0, memory_order_relaxed);
+        atomic_store_explicit(&w->exhausted, false, memory_order_relaxed);
+    }
+
+    stub->projection = anchor->allowed_field_mask & ~anchor->sensitive_mask;
+    stub->count = req->count;
+    memcpy(stub->plan, req->plan, req->count * sizeof(req->plan[0]));
+    if (probe)
+        ttl = stub->config.probe_window_ns;
+    stub->expires = deadline(now, ttl);
+    stub->next_admit = deadline(now, stub->config.budget_window_ns);
+    stub->probe_until = probe ? stub->expires : 0;
+    obs_key_t *entry = &stub->keys[stub->used_keys++];
+    memcpy(entry->key, req->idempotency_key, sizeof(entry->key));
+    entry->expires = stub->expires;
+    atomic_store(&stub->active_site, site);
+
+    body->lease = (keel_obs_lease_t){stub->used_keys, stub->expires};
+    *out = sizeof(body->lease);
+    return KEEL_OBS_OK;
+}
+
+static keel_obs_status_t poll_ring(keel_obs_stub_t *stub, keel_obs_payload_t *body,
+                                   uint32_t *out) {
+    const uint32_t i = body->poll.worker_id;
+    const uint32_t limit = body->poll.limit;
+    if (i >= stub->config.worker_count || !limit || limit > KEEL_OBS_PAGE_MAX)
+        return KEEL_OBS_BAD_REQUEST;
+    obs_worker_t *w = &stub->workers[i];
+    if (!w->page_units)
+        return KEEL_OBS_PARTIAL;
+    --w->page_units;
+    uint32_t tail = atomic_load_explicit(&w->tail, memory_order_relaxed);
+    uint32_t head = atomic_load_explicit(&w->head, memory_order_acquire);
+    uint32_t count = head - tail;
+    if (count > limit)
+        count = limit;
+    if (count > w->page_units)
+        count = w->page_units;
+    w->page_units -= count;
+    for (uint32_t j = 0; j < count; ++j)
+        body->page.records[j] = *ring_slot(stub, i, tail + j);
+    atomic_store_explicit(&w->tail, tail + count, memory_order_release);
+    body->page.count = count;
+    body->page.dropped = atomic_load_explicit(&w->dropped, memory_order_relaxed);
+    *out = offsetof(keel_obs_page_t, records) + count * sizeof(body->page.records[0]);
+    return body->page.dropped || count < head - tail ? KEEL_OBS_PARTIAL : KEEL_OBS_OK;
+}
+
+static bool auth_matches(const keel_obs_auth_t *actual, const keel_obs_auth_t *expected) {
+    unsigned diff = 0;
+    for (uint32_t i = 0; i < KEEL_OBS_TOKEN_BYTES; ++i)
+        diff |= actual->token[i] ^ expected->token[i];
+    return !diff && memcmp(actual->build_id, expected->build_id, KEEL_OBS_BUILD_ID_BYTES) == 0;
+}
+
+keel_obs_status_t keel_obs_request(keel_obs_stub_t *stub, uint16_t opcode,
+                                    keel_obs_payload_t *body, uint32_t *len) {
+    const uint32_t input = *len;
+    *len = 0;
+    if (opcode == KEEL_OBS_OP_GET_MANIFEST) {
+        if (input)
+            return KEEL_OBS_BAD_REQUEST;
+        memcpy(body->manifest.build_id, stub->config.auth.build_id, KEEL_OBS_BUILD_ID_BYTES);
+        memcpy(body->manifest.sites, keel_obs_tier0_sites, sizeof(keel_obs_tier0_sites));
+        *len = sizeof(body->manifest);
+        return KEEL_OBS_OK;
+    }
+    if (opcode < KEEL_OBS_OP_OVERVIEW || opcode > KEEL_OBS_OP_POLL_RING ||
+        input < sizeof(body->auth) || input > sizeof(*body))
+        return KEEL_OBS_BAD_REQUEST;
+    if (!auth_matches(&body->auth, &stub->config.auth))
+        return KEEL_OBS_DENIED;
+    const uint64_t now = obs_now(stub);
+    if (now >= stub->expires && atomic_load(&stub->active_site))
+        retire(stub);
+
+    switch (opcode) {
+    case KEEL_OBS_OP_OVERVIEW:
+        if (input != sizeof(body->auth))
+            return KEEL_OBS_BAD_REQUEST;
+        body->overview = (keel_obs_overview_t){
+            stub->cooldown_until,
+            atomic_load_explicit(&stub->disabled_gen, memory_order_relaxed),
+            stub->state,
+            stub->config.worker_count
+        };
+        *len = sizeof(body->overview);
+        return KEEL_OBS_OK;
+    case KEEL_OBS_OP_OPEN_LEASE:
+        return open_lease(stub, body, input, len, now);
+    case KEEL_OBS_OP_CLOSE_LEASE:
+    case KEEL_OBS_OP_POLL_RING: {
+        const bool close = opcode == KEEL_OBS_OP_CLOSE_LEASE;
+        if (input != (close ? sizeof(body->close) : sizeof(body->poll)))
+            return KEEL_OBS_BAD_REQUEST;
+        uint64_t id = close ? body->close.lease_id : body->poll.lease_id;
+        if (!atomic_load(&stub->active_site) || id != stub->used_keys)
+            return KEEL_OBS_EXPIRED;
+        if (!close)
+            return poll_ring(stub, body, len);
+        if (stub->state == KEEL_OBS_HALF_OPEN)
+            trip(stub, now);
+        else
+            retire(stub);
+        return KEEL_OBS_OK;
+    }
+    default:
+        return KEEL_OBS_UNAVAILABLE;
+    }
+}
+
+#if !defined(_WIN32)
+static bool peer_matches(int fd, uid_t expected) {
+#if defined(__linux__)
+    struct ucred peer;
+    socklen_t len = sizeof(peer);
+    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 &&
+           len == sizeof(peer) && peer.uid == expected;
+#else
+    uid_t uid;
+    gid_t gid;
+    return getpeereid(fd, &uid, &gid) == 0 && uid == expected;
+#endif
+}
+
+int keel_obs_listen(keel_obs_stub_t *stub, const char *path) {
+    struct sockaddr_un addr = {0};
+    size_t len = strlen(path);
+    if (stub->listener >= 0 || !len || len >= sizeof(addr.sun_path))
+        return -1;
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, len + 1);
+#if defined(__linux__)
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0)
+        return -1;
+#else
+    addr.sun_len = sizeof(addr);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+        close(fd);
+        return -1;
+    }
+#endif
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+        if (chmod(path, 0600) == 0 && listen(fd, 16) == 0) {
+            memcpy(stub->socket_path, path, len + 1);
+            stub->listener = fd;
+            return fd;
+        }
+        unlink(path);
+    }
+    close(fd);
+    return -1;
+}
+
+typedef struct {
+    keel_obs_wire_hdr_t hdr;
+    keel_obs_payload_t body;
+} obs_frame_t;
+
+_Static_assert(offsetof(obs_frame_t, body) == sizeof(keel_obs_wire_hdr_t),
+               "contiguous frame");
+
+static int serve_peer(keel_obs_stub_t *stub, int fd) {
+    const struct timeval timeout = {0, 100000};
+    if (!peer_matches(fd, stub->peer_uid) ||
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0)
+        return -1;
+#if defined(SO_NOSIGPIPE)
+    const int no_sigpipe = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe)) < 0)
+        return -1;
+#endif
+
+    obs_frame_t msg;
+    keel_obs_wire_hdr_t *hdr = &msg.hdr;
+    if (recv(fd, hdr, sizeof(*hdr), MSG_WAITALL) != (ssize_t)sizeof(*hdr) ||
+        hdr->magic != KEEL_OBS_WIRE_MAGIC || hdr->version != KEEL_OBS_WIRE_VERSION)
+        return -1;
+
+    uint32_t len = hdr->payload_len;
+    uint32_t status = KEEL_OBS_BAD_REQUEST;
+    if (len <= KEEL_OBS_WIRE_MAX_PAYLOAD && len <= sizeof(msg.body) &&
+        !hdr->flags && !hdr->status &&
+        (!len || recv(fd, &msg.body, len, MSG_WAITALL) == (ssize_t)len) &&
+        hdr->crc32 == keel_obs_wire_crc32(hdr, &msg.body)) {
+        status = keel_obs_request(stub, hdr->opcode, &msg.body, &len);
+    } else {
+        len = 0;
+    }
+
+    hdr->flags = 0;
+    hdr->status = status;
+    hdr->payload_len = len;
+    hdr->crc32 = keel_obs_wire_crc32(hdr, &msg.body);
+    const size_t reply_len = sizeof(*hdr) + len;
+#if defined(MSG_NOSIGNAL)
+    const int send_flags = MSG_NOSIGNAL;
+#else
+    const int send_flags = 0;
+#endif
+    return send(fd, &msg, reply_len, send_flags) == (ssize_t)reply_len ? 0 : -1;
+}
+
+int keel_obs_serve_once(keel_obs_stub_t *stub) {
+#if defined(__linux__)
+    int fd = accept4(stub->listener, NULL, NULL, SOCK_CLOEXEC);
+#else
+    int fd = accept(stub->listener, NULL, NULL);
+#endif
+    if (fd < 0)
+        return -1;
+    int result = -1;
+#if !defined(__linux__)
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && fcntl(fd, F_SETFL, 0) == 0)
+#endif
+        result = serve_peer(stub, fd);
+    close(fd);
+    return result;
+}
+#else
+int keel_obs_listen(keel_obs_stub_t *stub, const char *path) {
+    (void)stub;
+    (void)path;
+    return -1;
+}
+
+int keel_obs_serve_once(keel_obs_stub_t *stub) {
+    (void)stub;
+    return -1;
+}
+#endif
