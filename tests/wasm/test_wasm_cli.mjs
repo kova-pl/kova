@@ -58,6 +58,8 @@ async function standalone(compiler, work) {
   assert.equal(exports.keel_wasm_last_trap_kind(), 8)
   const message = Number(exports.keel_wasm_last_trap_message())
   assert.equal(decoder.decode(memory.subarray(message, memory.indexOf(0, message))), "wasm cleanup fixture")
+  assert.throws(() => exports.trap_with_mutable_cleanup(pointer), WebAssembly.RuntimeError)
+  assert.deepEqual([...memory.subarray(address, address + 2)], [42, 37])
   exports.keel_wasm_free_bytes(pointer)
 }
 

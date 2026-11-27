@@ -2143,6 +2143,8 @@ private:
         const auto source = cast.expr->type;
         if (!v || source == cast.target) return v;
         auto* target = llvm_type(cast.target);
+        if (tp_.raw_pointer(cast.target) && v->getType()->isIntegerTy())
+            return builder_.CreateIntToPtr(v, target);
         const bool signed_source = tp_.is_signed_int(source);
         if (tp_.is_char_type(cast.target) && v->getType()->isIntegerTy()) {
             const auto width = std::max(32u, v->getType()->getIntegerBitWidth());
@@ -6590,7 +6592,9 @@ private:
             const auto source = val->type;
             const bool integral = tp_.is_int_type(source) || tp_.is_char_type(source) || source == tp_.bool_type();
             const bool numeric_target = tp_.is_int_type(type) || tp_.is_float_type(type);
-            const bool pointer_cast = tp_.raw_pointer(type) && tp_.raw_pointer(source);
+            // Stage-1 materializes stack storage through the legacy i64 address ABI.
+            const bool pointer_cast = tp_.raw_pointer(type) &&
+                                      (tp_.raw_pointer(source) || source == tp_.i64_type());
             const bool ref_cast = tp_.is_heap_ref(type) && tp_.is_heap_ref(source);
             if (type != source && !(numeric_target && (integral || tp_.is_float_type(source))) &&
                 !(tp_.is_char_type(type) && integral) && !pointer_cast && !ref_cast) {
