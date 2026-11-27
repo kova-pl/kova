@@ -282,118 +282,8 @@ inline std::string shell_join(const std::vector<std::string>& argv) {
     return command;
 }
 
-inline int64_t json_integer(const sema::Json& value, std::string_view key, int64_t fallback = 0) {
-    return value.at(key).number<int64_t>().value_or(fallback);
-}
-
-inline int json_int(const sema::Json& value, std::string_view key, int fallback = 0) {
-    return static_cast<int>(json_integer(value, key, fallback));
-}
-
-inline std::vector<std::string> json_strings(const sema::Json& value, std::string_view key) {
-    std::vector<std::string> result;
-    for (const auto& item : value.at(key).items()) result.push_back(item.text());
-    return result;
-}
-
-inline Stage1Import parse_import(const sema::Json& value) {
-    Stage1Import result;
-    result.path = value.at("path").text();
-    result.alias = value.at("alias").text();
-    result.file = value.at("file").text();
-    result.resolved_path = value.at("resolved_path").text();
-    result.offset = json_integer(value, "offset");
-    result.length = json_integer(value, "length");
-    result.line = json_int(value, "line");
-    result.col = json_int(value, "col");
-    return result;
-}
-
-inline Stage1File parse_file(const sema::Json& value) {
-    Stage1File result;
-    result.path = value.at("path").text();
-    result.package = value.at("package").text();
-    result.module_doc = value.at("module_doc").text();
-    result.import_names = json_strings(value, "imports");
-    for (const auto& item : value.at("import_decls").items()) result.imports.push_back(parse_import(item));
-    return result;
-}
-
-inline Stage1Symbol parse_symbol(const sema::Json& value) {
-    Stage1Symbol result;
-    result.kind = value.at("kind").text();
-    result.name = value.at("name").text();
-    result.qualified_name = value.at("qualified_name").text();
-    result.owner = value.at("owner").text();
-    result.signature = value.at("signature").text();
-    result.type = value.at("type").text();
-    result.doc = value.at("doc").text();
-    result.deprecated = value.at("deprecated").text();
-    result.is_pub = value.at("is_pub").flag();
-    result.effects = json_strings(value, "effects");
-    result.file = value.at("file").text();
-    result.offset = json_integer(value, "offset");
-    result.length = json_integer(value, "length");
-    result.line = json_int(value, "line");
-    result.col = json_int(value, "col");
-    result.end_line = json_int(value, "end_line", result.line);
-    result.end_col = json_int(value, "end_col", result.col);
-    return result;
-}
-
-inline Stage1Diagnostic parse_diagnostic(const sema::Json& value) {
-    Stage1Diagnostic result;
-    result.code = value.at("code").text();
-    result.severity = value.at("severity").text("error");
-    result.message = value.at("message").text();
-    result.hint = value.at("hint").text();
-    result.file = value.at("file").text();
-    result.offset = json_integer(value, "offset");
-    result.length = json_integer(value, "length");
-    result.line = json_int(value, "line", 1);
-    result.col = json_int(value, "col", 1);
-    result.end_line = json_int(value, "end_line", result.line);
-    result.end_col = json_int(value, "end_col", result.col);
-    return result;
-}
-
-inline Stage1Lint parse_lint(const sema::Json& value) {
-    Stage1Lint result;
-    result.rule = value.at("rule").text();
-    result.code = value.at("code").text();
-    result.severity = value.at("severity").text("warning");
-    result.message = value.at("message").text();
-    result.file = value.at("file").text();
-    result.offset = json_integer(value, "offset");
-    result.length = json_integer(value, "length");
-    result.line = json_int(value, "line", 1);
-    result.col = json_int(value, "col", 1);
-    result.end_line = json_int(value, "end_line", result.line);
-    result.end_col = json_int(value, "end_col", result.col);
-    result.fix_title = value.at("fix_title").text();
-    result.fix_start = json_integer(value, "fix_start");
-    result.fix_end = json_integer(value, "fix_end");
-    result.fix_replacement = value.at("fix_replacement").text();
-    return result;
-}
-
 inline std::optional<Stage1Snapshot> parse_snapshot_json(std::string_view text) {
-    if (text.empty()) return std::nullopt;
-    try {
-        const auto root = sema::JsonReader(text).read();
-        if (!std::holds_alternative<sema::Json::Object>(root.value)) return std::nullopt;
-        Stage1Snapshot snapshot;
-        snapshot.schema_version = json_integer(root, "schema_version", 1);
-        for (const auto& item : root.at("files").items()) snapshot.files.push_back(parse_file(item));
-        for (const auto& item : root.at("symbols").items())
-            snapshot.symbols.push_back(parse_symbol(item));
-        for (const auto& item : root.at("diagnostics").items())
-            snapshot.diagnostics.push_back(parse_diagnostic(item));
-        for (const auto& item : root.at("lints").items()) snapshot.lints.push_back(parse_lint(item));
-        return snapshot;
-    } catch (const std::exception&) {
-        return std::nullopt;
-    }
+    return parse_stage1_snapshot(text);
 }
 
 inline std::string resolve_reported_path(const std::string& entry, std::string_view reported) {
@@ -410,9 +300,17 @@ inline void remap_snapshot_paths(Stage1Snapshot& snapshot,
     const auto target = canonical_string(to);
     const auto remap = [&](std::string& file) {
         if (file.empty()) return;
-        if (canonical_string(file) == source) file = target;
+        if (resolve_reported_path(source, file) == source) file = target;
     };
-    for (auto& file : snapshot.files) remap(file.path);
+    for (auto& file : snapshot.files) {
+        remap(file.path);
+        for (auto& import : file.imports) remap(import.file);
+    }
+    for (auto& symbol : snapshot.symbols) remap(symbol.file);
+    for (auto& reference : snapshot.references) {
+        remap(reference.file);
+        remap(reference.target_file);
+    }
     for (auto& diagnostic : snapshot.diagnostics) remap(diagnostic.file);
     for (auto& lint : snapshot.lints) remap(lint.file);
 }
@@ -514,9 +412,7 @@ inline std::optional<Stage1Snapshot> snapshot_from_stage0(
 inline std::optional<Stage1Snapshot> analyze_snapshot_for(const std::string& entry,
                                                           const std::string& compiler) {
     const auto path = canonical_string(entry);
-    if (has_stage1_analyzer()) {
-        if (auto snapshot = analyze_with_stage1(path, nullptr, true)) return snapshot;
-    }
+    if (has_stage1_analyzer()) return analyze_with_stage1(path, nullptr, true);
     if (!compiler.empty()) {
         if (auto snapshot = snapshot_from_compiler(compiler, path)) return snapshot;
     }
@@ -1255,9 +1151,7 @@ inline std::optional<Stage1Snapshot> analyze_snapshot_for_lint(
 
     ModuleLoader::Overlay overlay;
     overlay.emplace(path, source);
-    if (has_stage1_analyzer()) {
-        if (auto snapshot = analyze_with_stage1(path, &overlay, true)) return snapshot;
-    }
+    if (has_stage1_analyzer()) return analyze_with_stage1(path, &overlay, true);
 
     if (!compiler.empty()) {
         std::error_code error;
@@ -1831,25 +1725,97 @@ inline bool has_any_allocation(const SourceFileModel& model,
     return false;
 }
 
+inline const Stage1Symbol* resolved_function(const Stage1Snapshot& snapshot,
+                                             const SourceFileModel& model,
+                                             const SourceSymbol& symbol) {
+    for (const auto& declaration : snapshot.symbols) {
+        if (declaration.kind == "fn" && declaration.name == symbol.name &&
+            declaration.line == symbol.start_line &&
+            resolve_reported_path(model.path, declaration.file) == model.path) return &declaration;
+    }
+    return nullptr;
+}
+
+inline bool has_effect(const Stage1Symbol& declaration, std::string_view effect) {
+    return std::ranges::find(declaration.effects, effect) != declaration.effects.end();
+}
+
+inline void semantic_body_lints(const SourceFileModel& model, const Stage1Snapshot& snapshot,
+                                bool ai_hints, std::vector<Stage1Lint>& lints) {
+    for (const auto& source : model.symbols) {
+        const auto* declaration = resolved_function(snapshot, model, source);
+        if (!declaration) continue;
+        const auto& name = declaration->qualified_name;
+        const bool no_alloc = has_effect(*declaration, "no_alloc");
+        const bool pure = has_effect(*declaration, "pure");
+        const bool no_suspend = has_effect(*declaration, "no_suspend");
+        const auto emit = [&](std::string_view rule, std::string_view code,
+                              std::string message, int line) {
+            lints.push_back(make_source_lint(model, std::string(rule), std::string(code), std::move(message),
+                line > 0 ? line : declaration->line, 1));
+        };
+        if (!snapshot.has_body_facts) {
+            // An effect error may prevent the compiler from producing a KIR
+            // body. Attribute the compiler's diagnostic to the relevant lint.
+            for (const auto& diagnostic : snapshot.diagnostics) {
+                if (resolve_reported_path(model.path, diagnostic.file) != model.path ||
+                    diagnostic.line < declaration->line || diagnostic.line > declaration->end_line) continue;
+                if (no_alloc && diagnostic.code == "E0219")
+                    emit("W_ALLOC_IN_NO_ALLOC", "W1208", diagnostic.message, diagnostic.line);
+                if (no_suspend && diagnostic.code == "E0220")
+                    emit("W_SUSPEND_IN_NO_SUSPEND", "W1209", diagnostic.message, diagnostic.line);
+            }
+            continue;
+        }
+        bool found = false;
+        bool may_allocate = false;
+        bool may_suspend = false;
+        bool impure = false;
+        for (const auto& effect : snapshot.inferred_effects) {
+            if (effect.function != name) continue;
+            found = true;
+            may_allocate |= effect.may_allocate;
+            may_suspend |= effect.may_suspend;
+            impure |= effect.has_side_effects;
+            for (const auto& site : effect.allocations) {
+                if (site.in_loop && !site.managed) {
+                    emit("W_TAIL_ALLOC_IN_LOOP", "W1201",
+                        "allocation inside a loop can destabilize tail latency; hoist the "
+                        "buffer/arena outside the loop or bind `with (mem: arena)`", site.line);
+                }
+                if (no_alloc) {
+                    emit("W_ALLOC_IN_NO_ALLOC", "W1208",
+                        "`@no_alloc` function allocates with `" + site.kind + "`", site.line);
+                }
+            }
+        }
+        if (found && no_suspend && may_suspend)
+            emit("W_SUSPEND_IN_NO_SUSPEND", "W1209",
+                "`@no_suspend` body reaches a potentially suspending operation", declaration->line);
+        if (!ai_hints || !found || declaration->name == "main") continue;
+        const bool leaf = std::ranges::none_of(snapshot.call_graph, [&](const Stage1Call& call) {
+            return call.caller == name;
+        });
+        const bool context = std::ranges::any_of(snapshot.context_uses, [&](const Stage1ContextUse& use) {
+            return use.function == name;
+        });
+        if (leaf && !context && !impure && !source.has_mut_params && !pure)
+            emit("W_MISSING_PURE_CANDIDATE", "W1203",
+                "leaf function is a `@pure` candidate; adding `@pure` unlocks comptime folding "
+                "and common-subexpression elimination", declaration->line);
+        if (leaf && !context && !may_allocate && !impure && !no_alloc)
+            emit("W_MISSING_NO_ALLOC_CANDIDATE", "W1204",
+                "leaf function is a `@no_alloc` candidate; adding `@no_alloc` locks the "
+                "deterministic zero-allocation hot path", declaration->line);
+    }
+}
+
 inline std::vector<Stage1Lint> progressive_lints_for(const SourceFileModel& model,
                                                      bool ai_hints,
                                                      const Stage1Snapshot* snapshot = nullptr) {
     std::vector<Stage1Lint> lints;
-    std::map<std::string, bool> callee_no_suspend;
-    if (snapshot) {
-        for (const auto& symbol : snapshot->symbols) {
-            if (symbol.kind != "fn") continue;
-            const bool no_suspend =
-                std::ranges::find(symbol.effects, "no_suspend") != symbol.effects.end();
-            const auto record = [&](const std::string& name) {
-                if (name.empty()) return;
-                const auto [found, inserted] = callee_no_suspend.emplace(name, no_suspend);
-                if (!inserted) found->second = found->second && no_suspend;
-            };
-            record(symbol.name);
-            record(symbol.qualified_name);
-        }
-    }
+    const bool semantic = snapshot && (snapshot->schema_version >= 2 || !snapshot->body_json_fields.empty());
+    if (semantic) semantic_body_lints(model, *snapshot, ai_hints, lints);
 
     for (const auto& annotation : model.allows) {
         if (annotation.has_reason) continue;
@@ -1871,7 +1837,7 @@ inline std::vector<Stage1Lint> progressive_lints_for(const SourceFileModel& mode
             continue;
         }
 
-        for (const auto& [open, close] : source_loops(model, symbol)) {
+        if (!semantic) for (const auto& [open, close] : source_loops(model, symbol)) {
             if (source_uses_memory_manager(model, symbol)) continue;
             const auto allocation = loop_allocation_line(model, open, close);
             if (!allocation) continue;
@@ -1910,7 +1876,7 @@ inline std::vector<Stage1Lint> progressive_lints_for(const SourceFileModel& mode
             }
         }
 
-        if (model.symbol_has_annotation(symbol, "no_alloc")) {
+        if (!semantic && model.symbol_has_annotation(symbol, "no_alloc")) {
             const auto begin = std::min(symbol.body_first_token + 1, model.tokens.size());
             const auto end = std::min(symbol.body_last_token, model.tokens.size());
             for (std::size_t i = begin; i < end; ++i) {
@@ -1939,7 +1905,7 @@ inline std::vector<Stage1Lint> progressive_lints_for(const SourceFileModel& mode
         const bool holds_lock_guard = body_text.find("Mutex") != std::string::npos ||
             body_text.find("RwLock") != std::string::npos ||
             body_text.find(".lock(") != std::string::npos;
-        if (annotated_no_suspend || holds_lock_guard) {
+        if (!semantic && (annotated_no_suspend || holds_lock_guard)) {
             static const std::set<std::string> suspendable{
                 "recv", "send", "sleep", "select", "accept", "connect",
                 "query", "exec",
@@ -1950,10 +1916,6 @@ inline std::vector<Stage1Lint> progressive_lints_for(const SourceFileModel& mode
                 const auto& token = model.tokens[i];
                 if (token.kind != SourceToken::Kind::Identifier ||
                     !suspendable.contains(token.text)) {
-                    continue;
-                }
-                if (const auto effects = callee_no_suspend.find(token.text);
-                    effects != callee_no_suspend.end() && effects->second) {
                     continue;
                 }
                 const bool call = i + 1 < end && model.tokens[i + 1].text == "(";
@@ -1984,6 +1946,7 @@ inline std::vector<Stage1Lint> progressive_lints_for(const SourceFileModel& mode
                 symbol.start_line, 1));
         }
 
+        if (semantic) continue;
         const bool annotated_pure = model.symbol_has_annotation(symbol, "pure");
         const bool annotated_no_alloc = model.symbol_has_annotation(symbol, "no_alloc");
         const bool leaf = !function_has_call(model, symbol) &&
@@ -2208,7 +2171,8 @@ inline LintFindingInfo make_finding_info(const SourceFileModel& model,
 inline LintRunReport lint_targets(const std::vector<std::string>& targets,
                                   const std::string& compiler,
                                   const std::string& project_root = {},
-                                  bool ai_hints = false) {
+                                  bool ai_hints = false,
+                                  const Stage1Snapshot* prepared = nullptr) {
     LintRunReport report;
     std::set<std::string> error_keys;
     std::set<std::string> warning_keys;
@@ -2229,10 +2193,14 @@ inline LintRunReport lint_targets(const std::vector<std::string>& targets,
         target_report.target = target;
         const auto canonical_target = canonical_string(target);
         const SourceFileModel* model = model_for(canonical_target);
-        const auto snapshot = model
-            ? analyze_snapshot_for_lint(target, compiler,
-                                        blank_allow_annotations(model->content))
-            : analyze_snapshot_for(target, compiler);
+        std::optional<Stage1Snapshot> analyzed;
+        const Stage1Snapshot* snapshot = prepared;
+        if (!snapshot) {
+            analyzed = model
+                ? analyze_snapshot_for_lint(target, compiler, blank_allow_annotations(model->content))
+                : analyze_snapshot_for(target, compiler);
+            if (analyzed) snapshot = &*analyzed;
+        }
         if (!snapshot) {
             Stage1Diagnostic diagnostic;
             diagnostic.code = "E0000";

@@ -238,6 +238,110 @@ inline std::string parse_source_package(const SourceFileModel& model) {
     return {};
 }
 
+struct InspectSymbol {
+    std::string name;
+    std::string qualified_name;
+    std::string kind;
+    std::string signature;
+    int line = 0;
+    std::uint64_t bytes = 0;
+    std::vector<std::string> annotations;
+    std::set<std::string> calls;
+    std::set<std::string> callers;
+    std::set<std::string> slots;
+    std::vector<AllocationSite> allocations;
+};
+
+inline std::vector<InspectSymbol> semantic_symbols(const Stage1Snapshot& snapshot,
+                                                  const SourceFileModel& model) {
+    std::vector<InspectSymbol> result;
+    const auto in_file = [&](const std::string& path) {
+        return detail::resolve_reported_path(model.path, path) == model.path;
+    };
+    std::map<std::string, std::string, std::less<>> names;
+    std::map<std::string, std::vector<const Stage1Symbol*>, std::less<>> functions;
+    for (const auto& symbol : snapshot.symbols) {
+        if (in_file(symbol.file)) names.emplace(symbol.qualified_name, symbol.name);
+        if (symbol.kind == "fn")
+            functions[detail::resolve_reported_path(model.path, symbol.file)].push_back(&symbol);
+    }
+    const auto display = [&](const std::string& name) {
+        const auto found = names.find(name);
+        return found == names.end() ? name : found->second;
+    };
+    for (const auto& declaration : snapshot.symbols) {
+        if (!in_file(declaration.file) || declaration.kind == "param" ||
+            declaration.kind == "local" || declaration.kind == "field" ||
+            declaration.kind == "variant") continue;
+        InspectSymbol symbol;
+        symbol.name = declaration.name;
+        symbol.qualified_name = declaration.qualified_name;
+        symbol.kind = declaration.kind;
+        symbol.signature = declaration.signature;
+        symbol.line = declaration.line;
+        if (symbol.kind == "struct") symbol.bytes = detail::estimate_struct_bytes(model, symbol.name);
+        for (const auto& effect : declaration.effects) symbol.annotations.push_back("@" + effect);
+        for (const auto& call : snapshot.call_graph) {
+            if (call.caller == symbol.qualified_name) symbol.calls.insert(display(call.callee));
+            if (call.callee == symbol.qualified_name) symbol.callers.insert(display(call.caller));
+        }
+        if (symbol.kind != "fn") {
+            for (const auto& reference : snapshot.references) {
+                if (reference.target_file.empty() || reference.target_offset != declaration.offset ||
+                    !in_file(reference.target_file)) continue;
+                const auto found = functions.find(detail::resolve_reported_path(model.path, reference.file));
+                if (found == functions.end()) continue;
+                const Stage1Symbol* owner = nullptr;
+                for (const auto* candidate : found->second) {
+                    if (candidate->line > reference.line || reference.line > candidate->end_line) continue;
+                    if (!owner || candidate->offset > owner->offset) owner = candidate;
+                }
+                if (owner) symbol.callers.insert(display(owner->qualified_name));
+            }
+        }
+        for (const auto& use : snapshot.context_uses) {
+            if (use.function != symbol.qualified_name) continue;
+            if (use.operation == "read") {
+                symbol.slots.insert("context." + use.slot);
+            } else {
+                auto manager = use.manager;
+                if (use.slot == "mem" && manager.ends_with(".handle")) manager.resize(manager.size() - 7);
+                symbol.slots.insert("with(" + use.slot + (manager.empty() ? "" : ": " + manager) + ")");
+            }
+        }
+        for (const auto& facts : snapshot.inferred_effects) {
+            if (facts.function != symbol.qualified_name) continue;
+            for (const auto& allocation : facts.allocations)
+                symbol.allocations.push_back({allocation.line, allocation.kind});
+        }
+        result.push_back(std::move(symbol));
+    }
+    return result;
+}
+
+inline std::vector<InspectSymbol> bootstrap_symbols(const SourceFileModel& model) {
+    const auto callers = caller_map(model);
+    std::vector<InspectSymbol> result;
+    for (const auto& source : model.symbols) {
+        InspectSymbol symbol;
+        symbol.name = source.name;
+        symbol.qualified_name = source.name;
+        symbol.kind = source.kind;
+        symbol.signature = symbol_signature(model, source);
+        symbol.line = source.start_line;
+        if (source.kind == "struct") symbol.bytes = detail::estimate_struct_bytes(model, source.name);
+        symbol.annotations = symbol_annotations(model, source);
+        const auto calls = symbol_calls(model, source);
+        symbol.calls.insert(calls.begin(), calls.end());
+        if (const auto found = callers.find(source.name); found != callers.end()) symbol.callers = found->second;
+        const auto slots = context_slots(model, source);
+        symbol.slots.insert(slots.begin(), slots.end());
+        symbol.allocations = allocation_sites(model, source);
+        result.push_back(std::move(symbol));
+    }
+    return result;
+}
+
 inline void write_string_array(std::ostream& out,
                                const std::vector<std::string>& values) {
     out << '[';
@@ -312,28 +416,29 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
         if (has_stage1_analyzer() || detail::is_keel_compiler(executable)) compiler = executable;
     }
 
-    std::string package = parse_source_package(model);
-    std::vector<std::string> imports = parse_source_imports(model);
-    if (const auto snapshot = detail::analyze_snapshot_for(canonical_file, compiler)) {
-        const Stage1File* primary = nullptr;
-        for (const auto& candidate : snapshot->files) {
-            if (detail::resolve_reported_path(canonical_file, candidate.path) == canonical_file) {
-                primary = &candidate;
-                break;
-            }
+    const auto snapshot = detail::analyze_snapshot_for_lint(
+        canonical_file, compiler, detail::blank_allow_annotations(model.content));
+    if (!snapshot && has_stage1_analyzer()) {
+        std::cerr << "error: Stage-1 analysis did not return a semantic snapshot\n";
+        return 1;
+    }
+    const bool semantic = snapshot && (snapshot->schema_version >= 2 || !snapshot->body_json_fields.empty());
+    std::string package;
+    std::vector<std::string> imports;
+    if (semantic) {
+        for (const auto& primary : snapshot->files) {
+            if (detail::resolve_reported_path(canonical_file, primary.path) != canonical_file) continue;
+            package = primary.package;
+            imports = primary.import_names;
+            break;
         }
-        if (!primary && !snapshot->files.empty()) primary = &snapshot->files.front();
-        if (primary) {
-            if (!primary->package.empty()) package = primary->package;
-            imports.clear();
-            for (const auto& import : primary->imports) {
-                if (!import.path.empty()) imports.push_back(import.path);
-            }
-            if (imports.empty()) imports = primary->import_names;
-        }
+    } else {
+        package = parse_source_package(model);
+        imports = parse_source_imports(model);
     }
 
-    auto report = detail::lint_targets({canonical_file}, compiler, root_text, true);
+    auto report = detail::lint_targets({canonical_file}, compiler, root_text, true,
+                                      snapshot ? &*snapshot : nullptr);
     BaselineLedger ledger;
     if (!project_root.empty()) {
         const auto baseline_path =
@@ -345,17 +450,11 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
     }
     detail::apply_baseline_statuses(report, ledger);
 
-    const auto callers = caller_map(model);
-    std::vector<const SourceSymbol*> selected;
-    for (const auto& symbol : model.symbols) {
-        if (!symbol_filter.empty()) {
-            const auto qualified = symbol_filter.find('.');
-            const auto short_name = qualified == std::string::npos
-                ? std::string_view(symbol_filter)
-                : std::string_view(symbol_filter).substr(qualified + 1);
-            if (symbol.name != symbol_filter && symbol.name != short_name) continue;
-        }
-        selected.push_back(&symbol);
+    auto selected = semantic ? semantic_symbols(*snapshot, model) : bootstrap_symbols(model);
+    if (!symbol_filter.empty()) {
+        std::erase_if(selected, [&](const InspectSymbol& symbol) {
+            return symbol.name != symbol_filter && symbol.qualified_name != symbol_filter;
+        });
     }
 
     std::vector<std::string> optimization_opportunities;
@@ -388,33 +487,24 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
         std::cout << "package: " << (package.empty() ? "<unknown>" : package) << '\n';
         std::cout << "imports: " << (imports.empty() ? "(none)" : joined_imports(imports)) << '\n';
         std::cout << "symbols (" << selected.size() << "):\n";
-        for (const auto* symbol : selected) {
-            std::cout << "  " << symbol->kind << ' ' << symbol->name << " @ line "
-                      << symbol->start_line;
-            const auto annotations = symbol_annotations(model, *symbol);
-            if (!annotations.empty()) {
-                std::cout << " [";
-                for (std::size_t i = 0; i < annotations.size(); ++i) {
-                    if (i != 0) std::cout << ", ";
-                    std::cout << annotations[i];
-                }
-                std::cout << ']';
-            }
-            if (symbol->kind == "struct") {
-                std::cout << " estimated_bytes=" << detail::estimate_struct_bytes(model,
-                                                                                  symbol->name);
-            }
+        for (const auto& symbol : selected) {
+            std::cout << "  " << symbol.kind << ' ' << symbol.name << " @ line " << symbol.line;
+            if (!symbol.annotations.empty()) std::cout << " [" << joined_imports(symbol.annotations) << ']';
+            if (symbol.kind == "struct") std::cout << " estimated_bytes=" << symbol.bytes;
             std::cout << '\n';
-            const auto calls = symbol_calls(model, *symbol);
-            if (!calls.empty()) std::cout << "    calls: " << joined_imports(calls) << '\n';
-            const auto slots = context_slots(model, *symbol);
-            if (!slots.empty()) std::cout << "    context: " << joined_imports(slots) << '\n';
-            const auto sites = allocation_sites(model, *symbol);
-            if (!sites.empty()) {
+            if (!symbol.calls.empty())
+                std::cout << "    calls: " << joined_imports({symbol.calls.begin(), symbol.calls.end()}) << '\n';
+            if (!symbol.slots.empty())
+                std::cout << "    context: " << joined_imports({symbol.slots.begin(), symbol.slots.end()}) << '\n';
+            if (!symbol.allocations.empty()) {
                 std::cout << "    allocation_sites:";
-                for (const auto& site : sites)
+                for (const auto& site : symbol.allocations)
                     std::cout << " line " << site.line << ' ' << site.kind;
                 std::cout << '\n';
+            }
+            if (semantic) for (const auto& node : snapshot->mgr_graph.nodes) {
+                if (node.function == symbol.qualified_name && node.kind != "function")
+                    std::cout << "    " << node.kind << ": " << node.name << '\n';
             }
         }
         std::size_t unacked = 0;
@@ -454,38 +544,27 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
     out << ",\"symbols\":[";
     for (std::size_t index = 0; index < selected.size(); ++index) {
         if (index != 0) out << ',';
-        const auto& symbol = *selected[index];
-        const auto annotations = symbol_annotations(model, symbol);
-        const auto calls = symbol_calls(model, symbol);
-        const auto slots = context_slots(model, symbol);
-        const auto sites = allocation_sites(model, symbol);
+        const auto& symbol = selected[index];
         out << "{\"name\":" << detail::json_string(symbol.name)
+            << ",\"qualified_name\":" << detail::json_string(symbol.qualified_name)
             << ",\"kind\":" << detail::json_string(symbol.kind)
-            << ",\"signature\":" << detail::json_string(symbol_signature(model, symbol))
-            << ",\"line\":" << symbol.start_line
+            << ",\"signature\":" << detail::json_string(symbol.signature)
+            << ",\"line\":" << symbol.line
             << ",\"annotations\":";
-        write_string_array(out, annotations);
-        out << ",\"estimated_bytes\":"
-            << (symbol.kind == "struct"
-                    ? detail::estimate_struct_bytes(model, symbol.name)
-                    : 0);
+        write_string_array(out, symbol.annotations);
+        out << ",\"estimated_bytes\":" << symbol.bytes;
         out << ",\"context_slots_touched\":";
-        write_string_array(out, slots);
+        write_string_array(out, {symbol.slots.begin(), symbol.slots.end()});
         out << ",\"calls\":";
-        write_string_array(out, calls);
+        write_string_array(out, {symbol.calls.begin(), symbol.calls.end()});
         out << ",\"callers\":";
-        const auto found_callers = callers.find(symbol.name);
-        if (found_callers == callers.end()) {
-            write_string_array(out, {});
-        } else {
-            write_string_array(out, {found_callers->second.begin(),
-                                     found_callers->second.end()});
-        }
+        write_string_array(out, {symbol.callers.begin(), symbol.callers.end()});
         out << ",\"allocation_sites\":[";
-        for (std::size_t site_index = 0; site_index < sites.size(); ++site_index) {
+        for (std::size_t site_index = 0; site_index < symbol.allocations.size(); ++site_index) {
             if (site_index != 0) out << ',';
-            out << "{\"line\":" << sites[site_index].line
-                << ",\"kind\":" << detail::json_string(sites[site_index].kind) << '}';
+            const auto& site = symbol.allocations[site_index];
+            out << "{\"line\":" << site.line
+                << ",\"kind\":" << detail::json_string(site.kind) << '}';
         }
         out << "]}";
     }
@@ -504,7 +583,9 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
     write_string_array(out, module_boundaries);
     out << ",\"tail_latency_risks\":";
     write_string_array(out, tail_latency_risks);
-    out << "}}";
+    out << '}';
+    if (semantic) out << snapshot->body_json_fields;
+    out << '}';
     std::cout << out.str() << '\n';
     return 0;
 }

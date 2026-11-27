@@ -873,6 +873,7 @@ void test_ai_hints_and_hard_error_immunity(const std::string& compiler) {
 constexpr std::string_view kAiContextMain = R"(package demo.ai
 
 import std.math
+import std.mem
 
 const REQUEST: Key[i64] = Key[i64] {}
 
@@ -892,16 +893,18 @@ struct BigPayload {
     i: i64,
 }
 
-@pure
 pub fn compute(input: BigPayload) -> i64 {
-    let slot = context.REQUEST
+    let slot = context.get(REQUEST) orelse 0
+    let arena = ArenaMgr.create(4096)
+    defer arena.destroy()
     with (mem: arena) {
-        let values = Vec[i64].new()
+        let item = new Small { x: slot }
+        assert_eq(item.x, slot)
     }
     return helper(input)
 }
 
-fn helper(payload: BigPayload) -> i64 {
+@pure fn helper(payload: BigPayload) -> i64 {
     return payload.a
 }
 
@@ -939,7 +942,7 @@ void test_inspect_ai_context_json(const std::string& compiler) {
     require(big->at("kind").text() == "struct", "BigPayload must stay a struct symbol");
     require(big->at("estimated_bytes").number<int>().value_or(0) == 72,
             "ai-context must estimate BigPayload at 72 bytes");
-    require(string_array_contains(compute->at("annotations"), "@pure"),
+    require(string_array_contains(helper->at("annotations"), "@pure"),
             "ai-context must expose function annotations");
     require(string_array_contains(compute->at("context_slots_touched"), "context.REQUEST"),
             "ai-context must detect context slots");
@@ -947,11 +950,15 @@ void test_inspect_ai_context_json(const std::string& compiler) {
             "ai-context must detect with(...) slots");
     require(string_array_contains(compute->at("calls"), "helper"),
             "ai-context must expose direct callees");
-    bool saw_vec_allocation = false;
+    bool saw_managed_allocation = false;
     for (const auto& site : compute->at("allocation_sites").items()) {
-        if (site.at("kind").text() == "Vec.new") saw_vec_allocation = true;
+        if (site.at("kind").text() == "new") saw_managed_allocation = true;
     }
-    require(saw_vec_allocation, "ai-context must detect Vec.new allocation sites");
+    require(saw_managed_allocation, "ai-context must report managed allocation sites");
+    require(!document.at("call_graph").items().empty() &&
+                !document.at("context_uses").items().empty() &&
+                !document.at("mgr_graph").at("nodes").items().empty(),
+            "ai-context must forward Stage-1 call, context and manager records");
     require(string_array_contains(big->at("callers"), "compute") &&
                 string_array_contains(big->at("callers"), "helper"),
             "ai-context must expose in-file callers");
@@ -1314,6 +1321,41 @@ void test_stage1_body_snapshot(const std::string& compiler) {
             std::ranges::any_of(graph.at("edges").items(), [&](const auto& edge) {
                 return edge.at("from").text() == mem && edge.at("to").text() == request;
             }), "mgr_graph must preserve nested scope hierarchy");
+
+    FixtureDirectory updated;
+    auto source = read_file(fixture);
+    const auto first = source.find("pub fn process()");
+    const auto end = source.find("fn main()", first);
+    require(first != std::string::npos && end != std::string::npos, "missing body-cutoff fixture function");
+    source.replace(first, end - first,
+        "fn additional_helper() -> i64 { return 43 }\n"
+        "pub fn process() -> i64 { return additional_helper() }\n\n");
+    const auto modified = updated.write("snapshot.keel", source);
+    const auto invoke = [&](const fs::path& path, std::string_view flag) {
+        const auto output = keel::driver::detail::run_process(
+            compiler, {"check", path.string(), std::string(flag)});
+        require(output.status == 0, output.out + output.err);
+        return output.out;
+    };
+    require(invoke(fixture, "--emit-bmeta") == invoke(modified, "--emit-bmeta"),
+            "removing the nested manager scope and adding a private helper must preserve .bmeta");
+    const auto updated_json = invoke(modified, "--emit-sema-json");
+    const auto changed = keel::driver::parse_stage1_snapshot(updated_json);
+    require(changed && changed->has_body_facts &&
+            std::ranges::any_of(changed->call_graph, [&](const auto& call) {
+                return call.caller == process && call.callee.ends_with(".additional_helper");
+            }) &&
+            std::ranges::none_of(changed->mgr_graph.nodes, [&](const auto& node) {
+                return node.function == process && node.kind == "scope";
+            }), "a private implementation change must refresh the sidecar call and manager graphs");
+    const auto lint = keel::driver::detail::run_process(
+        compiler, {"lint", modified.string(), "--ai-hints", "--format=json"});
+    require(lint.status == 0, lint.out + lint.err);
+    const auto lint_json = JsonReader(lint.out).read();
+    require(std::ranges::any_of(lint_json.at("warnings").items(), [&](const auto& warning) {
+        return warning.at("rule").text() == "W_MISSING_PURE_CANDIDATE" &&
+            warning.at("symbol").text() == "additional_helper";
+    }), "lint must use Stage-1 inferred effects for a newly introduced pure leaf");
 }
 
 void test_bmeta_body_cutoff(const std::string& compiler) {

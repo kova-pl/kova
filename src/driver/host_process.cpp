@@ -1,6 +1,8 @@
 #include "keel/codegen/kir_backend.h"
 
+#include <cstdlib>
 #include <filesystem>
+#include <string_view>
 #include <iostream>
 #include <vector>
 
@@ -11,15 +13,34 @@ namespace keel::driver {
 bool check_uses_host_tool_cli(int argc, char** argv);
 }
 
+namespace {
+
+void enable_semantic_locations() {
+#if defined(_WIN32)
+    _putenv_s("KEEL_KIR_LOCS", "1");
+#else
+    ::setenv("KEEL_KIR_LOCS", "1", 1);
+#endif
+}
+
+}  // namespace
+
 extern "C" int64_t keel_host_check_uses_tool(int64_t argc) {
     std::vector<char*> argv;
     argv.reserve(static_cast<size_t>(argc) + 1);
-    for (int64_t i = 0; i < argc; ++i) argv.push_back(const_cast<char*>(keel_argv(i)));
+    for (int64_t i = 0; i < argc; ++i) {
+        auto* argument = const_cast<char*>(keel_argv(i));
+        if (i >= 2 && std::string_view(argument) == "--emit-sema-json") enable_semantic_locations();
+        argv.push_back(argument);
+    }
     argv.push_back(nullptr);
     return keel::driver::check_uses_host_tool_cli(static_cast<int>(argc), argv.data()) ? 1 : 0;
 }
 
 extern "C" int64_t keel_host_dispatch_current_tool(int64_t argc) {
+    const std::string_view command = keel_argv(1);
+    if (command == "lint" || command == "inspect" || command == "check")
+        enable_semantic_locations();
     std::vector<char*> argv;
     argv.reserve(static_cast<size_t>(argc) + 1);
     for (int64_t i = 0; i < argc; ++i) argv.push_back(const_cast<char*>(keel_argv(i)));

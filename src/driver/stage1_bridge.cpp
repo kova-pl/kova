@@ -336,6 +336,12 @@ private:
             indirect(value.args.front());
             return;
         }
+        if (name.starts_with("$kir.")) {
+            if (name == "$kir.storage.alloc") allocation("new", false);
+            if (name == "$kir.storage.store" || name == "$kir.array.set" || name == "$kir.assert")
+                facts_.at(function_).impure = true;
+            return;
+        }
         const auto* declaration = lookup(name);
         call(name, declaration && boolean(*declaration, "method") ? "method" : "direct");
         if (!definitions_.contains(name)) {
