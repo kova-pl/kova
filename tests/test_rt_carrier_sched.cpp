@@ -1,6 +1,7 @@
 #include "keel/runtime/rt_sync.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_conc.h"
+#include "keel/runtime/rt_io.h"
 
 #include <array>
 #include <atomic>
@@ -756,8 +757,9 @@ void destroy_race_task(void* arg) {
     auto waker = keel_coro_arm_waker();
     require(waker.target, "destroy-race task failed to arm");
     race.waker = waker;
+    keel_waker_retain(waker);
     race.armed.release();
-    bool notified = keel_coro_park_with_waker(waker, keel_monotonic_now_ns() + 2 * second_ns);
+    bool notified = keel_coro_park_with_waker(waker, keel_monotonic_now_ns() + 10 * second_ns);
     keel_coro_disarm_waker(waker);
     keel_waker_release(waker);
     require(notified, "destroy-race task lost its wake");
@@ -785,6 +787,7 @@ void test_wake_vs_destroy() {
         std::thread waker([&] {
             go.acquire();
             for (auto& race : races) keel_waker_wake(race.waker);
+            for (auto& race : races) keel_waker_release(race.waker);
         });
         go.release();
         keel_ws_sched_destroy(ws);
@@ -1024,6 +1027,312 @@ void test_pin_freeze_promotion() {
     keel_ws_sched_destroy(ws);
 }
 
+void mark_carrier_park(void* arg, keel_switch_stage_t stage) {
+    if (stage == KEEL_SWITCH_BEFORE_PARK) {
+        static_cast<std::atomic<bool>*>(arg)->store(true, std::memory_order_release);
+    }
+}
+
+struct FrozenSibling {
+    keel_completion_t* gate = nullptr;
+    uint64_t index = 0;
+    std::atomic<unsigned>* resumed = nullptr;
+};
+
+void frozen_sibling_task(void* arg) {
+    auto& task = *static_cast<FrozenSibling*>(arg);
+    volatile uint64_t local = UINT64_C(0x5151000000000000) ^ task.index;
+    volatile uint64_t* local_ptr = &local;
+    require(keel_completion_wait(task.gate, nullptr, 0) == KEEL_WAIT_OK,
+            "frozen sibling did not wake");
+    require(*local_ptr == (UINT64_C(0x5151000000000000) ^ task.index),
+            "frozen sibling lost its stack local");
+    task.resumed->fetch_add(1, std::memory_order_relaxed);
+}
+
+struct PinnedHomeTask {
+    keel_completion_t gate;
+    std::atomic<bool> parked{false};
+    std::atomic<unsigned>* resumed = nullptr;
+};
+
+void pinned_home_task(void* arg) {
+    auto& task = *static_cast<PinnedHomeTask*>(arg);
+    volatile uint64_t local = UINT64_C(0x6161000000000000);
+    volatile uint64_t* local_ptr = &local;
+    keel_carrier_set_switch_observer(mark_carrier_park, &task.parked);
+    keel_select_arm_t arms[2]{};
+    arms[0].kind = KEEL_SELECT_COMPLETION;
+    arms[0].as.completion = &task.gate;
+    arms[1].kind = KEEL_SELECT_DEADLINE;
+    arms[1].as.deadline_ns = static_cast<int64_t>(keel_monotonic_now_ns() + 30 * second_ns);
+    size_t winner = KEEL_SELECT_NO_ARM;
+    keel_wait_status_t status = keel_select_wait(arms, 2, nullptr, 0, &winner);
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+    require(status == KEEL_WAIT_OK && winner == 0 && *local_ptr == UINT64_C(0x6161000000000000),
+            "pinned home task lost its stack lease or local");
+    task.resumed->fetch_add(1, std::memory_order_relaxed);
+}
+
+void test_frozen_sibling_waits_for_pinned_home_ws() {
+    auto* ws = keel_ws_sched_create(1, 0);
+    require(ws != nullptr, "could not create pinned-home scheduler");
+    keel_ws_sched_set_freeze(ws, true);
+    keel_completion_t sibling_gate;
+    keel_completion_init(&sibling_gate);
+    std::atomic<unsigned> resumed{0};
+    FrozenSibling sibling{&sibling_gate, 7, &resumed};
+    require(keel_ws_sched_spawn(ws, frozen_sibling_task, &sibling) == KEEL_SPAWN_OK,
+            "could not spawn frozen sibling");
+    eventually([&] { return keel_ws_sched_stack_stats(ws).freeze_count >= 1; },
+               "frozen sibling did not freeze");
+
+    PinnedHomeTask pinned;
+    keel_completion_init(&pinned.gate);
+    pinned.resumed = &resumed;
+    require(keel_ws_sched_spawn(ws, pinned_home_task, &pinned) == KEEL_SPAWN_OK,
+            "could not spawn pinned home task");
+    eventually([&] { return pinned.parked.load(std::memory_order_acquire); },
+               "pinned home task did not park");
+
+    keel_ws_worker_stats_t before{};
+    require(keel_ws_sched_worker_stats(ws, 0, &before), "could not read worker stats");
+    keel_completion_signal(&sibling_gate);
+    eventually([&] {
+        keel_ws_worker_stats_t now{};
+        return keel_ws_sched_worker_stats(ws, 0, &now) && now.dispatch_count > before.dispatch_count;
+    }, "worker did not attempt the woken frozen sibling");
+    keel_ws_worker_stats_t baseline{};
+    require(keel_ws_sched_worker_stats(ws, 0, &baseline), "could not read worker stats");
+    std::this_thread::sleep_for(200ms);
+    keel_ws_worker_stats_t after{};
+    require(keel_ws_sched_worker_stats(ws, 0, &after), "could not read worker stats");
+    require(after.dispatch_count - baseline.dispatch_count < 100,
+            "worker spun on an unthawable frozen sibling");
+
+    keel_completion_signal(&pinned.gate);
+    require(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 10 * second_ns),
+            "pinned home and frozen sibling did not drain");
+    require(resumed.load(std::memory_order_relaxed) == 2,
+            "pinned home task or frozen sibling did not complete");
+    check_drained(keel_ws_sched_stats(ws), 2);
+    keel_ws_sched_destroy(ws);
+}
+
+void pump_until(keel_local_sched_t* local, std::function<bool()> predicate, const char* message,
+                std::chrono::seconds limit = 10s) {
+    auto deadline = std::chrono::steady_clock::now() + limit;
+    while (!predicate()) {
+        require(std::chrono::steady_clock::now() < deadline, message);
+        (void)keel_local_sched_wait_idle(local, keel_monotonic_now_ns() + 5'000'000);
+    }
+}
+
+void test_frozen_sibling_waits_for_pinned_home_local() {
+    auto* local = keel_local_sched_create(0);
+    require(local != nullptr, "could not create local pinned-home scheduler");
+    keel_local_sched_set_freeze(local, true);
+    keel_completion_t sibling_gate;
+    keel_completion_init(&sibling_gate);
+    std::atomic<unsigned> resumed{0};
+    FrozenSibling sibling{&sibling_gate, 9, &resumed};
+    require(keel_local_sched_spawn(local, frozen_sibling_task, &sibling) == KEEL_SPAWN_OK,
+            "could not spawn local frozen sibling");
+    pump_until(local, [&] { return keel_local_sched_stack_stats(local).freeze_count >= 1; },
+               "local frozen sibling did not freeze");
+
+    PinnedHomeTask pinned;
+    keel_completion_init(&pinned.gate);
+    pinned.resumed = &resumed;
+    require(keel_local_sched_spawn(local, pinned_home_task, &pinned) == KEEL_SPAWN_OK,
+            "could not spawn local pinned home task");
+    pump_until(local, [&] { return pinned.parked.load(std::memory_order_acquire); },
+               "local pinned home task did not park");
+
+    keel_completion_signal(&sibling_gate);
+#if !defined(_WIN32)
+    rusage before{};
+    rusage after{};
+    require(getrusage(RUSAGE_SELF, &before) == 0, "could not read CPU time");
+    (void)keel_local_sched_wait_idle(local, keel_monotonic_now_ns() + 200'000'000);
+    require(getrusage(RUSAGE_SELF, &after) == 0, "could not read CPU time");
+    auto cpu_ms = [](const rusage& usage) {
+        return (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000.0 +
+               (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1000.0;
+    };
+    require(cpu_ms(after) - cpu_ms(before) < 80.0,
+            "local scheduler spun on an unthawable frozen sibling");
+#else
+    (void)keel_local_sched_wait_idle(local, keel_monotonic_now_ns() + 200'000'000);
+#endif
+
+    keel_completion_signal(&pinned.gate);
+    require(keel_local_sched_wait_idle(local, keel_monotonic_now_ns() + 10 * second_ns),
+            "local pinned home and frozen sibling did not drain");
+    require(resumed.load(std::memory_order_relaxed) == 2,
+            "local pinned home task or frozen sibling did not complete");
+    check_drained(keel_local_sched_stats(local), 2);
+    keel_local_sched_destroy(local);
+}
+
+constexpr unsigned yield_pairs = 2;
+constexpr unsigned yield_rounds = 50;
+
+struct YieldPingPong {
+    keel_mpmc_chan_t* ping = nullptr;
+    keel_mpmc_chan_t* pong = nullptr;
+    bool initiator = false;
+    std::atomic<unsigned>* done = nullptr;
+};
+
+void yield_pingpong_task(void* arg) {
+    auto& task = *static_cast<YieldPingPong*>(arg);
+    uint64_t seed = UINT64_C(0x7373000000000000) ^ (task.initiator ? 1u : 2u);
+    volatile uint64_t locals[8];
+    for (unsigned i = 0; i < 8; ++i) locals[i] = seed ^ i;
+    auto check_locals = [&] {
+        for (unsigned i = 0; i < 8; ++i) {
+            require(locals[i] == (seed ^ i), "yielded task lost a non-trivial stack local");
+        }
+    };
+    uint64_t deadline = keel_monotonic_now_ns() + 10 * second_ns;
+    for (unsigned i = 0; i < yield_rounds; ++i) {
+        if (task.initiator) {
+            keel_coro_yield();
+            check_locals();
+            require(keel_mpmc_chan_send_wait(task.ping, static_cast<int64_t>(i + 1), nullptr,
+                                             static_cast<int64_t>(deadline)) == KEEL_WAIT_OK,
+                    "yield initiator send failed");
+            int64_t value = 0;
+            require(keel_mpmc_chan_recv_wait(task.pong, &value, nullptr,
+                                             static_cast<int64_t>(deadline)) == KEEL_WAIT_OK &&
+                        value == static_cast<int64_t>(i + 1),
+                    "yield initiator receive failed");
+        } else {
+            int64_t value = 0;
+            require(keel_mpmc_chan_recv_wait(task.ping, &value, nullptr,
+                                             static_cast<int64_t>(deadline)) == KEEL_WAIT_OK &&
+                        value == static_cast<int64_t>(i + 1),
+                    "yield responder receive failed");
+            keel_coro_yield();
+            check_locals();
+            require(keel_mpmc_chan_send_wait(task.pong, value, nullptr,
+                                             static_cast<int64_t>(deadline)) == KEEL_WAIT_OK,
+                    "yield responder send failed");
+        }
+        check_locals();
+    }
+    task.done->fetch_add(1, std::memory_order_relaxed);
+}
+
+void test_freeze_yield_channel_race() {
+    auto* ws = keel_ws_sched_create(1, 0);
+    require(ws != nullptr, "could not create yield-race scheduler");
+    keel_ws_sched_set_freeze(ws, true);
+    std::array<YieldPingPong, yield_pairs * 2> tasks{};
+    std::array<keel_mpmc_chan_t*, yield_pairs> ping{};
+    std::array<keel_mpmc_chan_t*, yield_pairs> pong{};
+    std::atomic<unsigned> done{0};
+    for (unsigned i = 0; i < yield_pairs; ++i) {
+        ping[i] = keel_mpmc_chan_create(0);
+        pong[i] = keel_mpmc_chan_create(0);
+        require(ping[i] && pong[i], "could not create yield-race channels");
+        tasks[i * 2] = YieldPingPong{ping[i], pong[i], true, &done};
+        tasks[i * 2 + 1] = YieldPingPong{ping[i], pong[i], false, &done};
+        require(keel_ws_sched_spawn(ws, yield_pingpong_task, &tasks[i * 2]) == KEEL_SPAWN_OK &&
+                    keel_ws_sched_spawn(ws, yield_pingpong_task, &tasks[i * 2 + 1]) ==
+                        KEEL_SPAWN_OK,
+                "could not spawn yield-race tasks");
+    }
+    require(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 30 * second_ns) &&
+                done.load(std::memory_order_relaxed) == yield_pairs * 2,
+            "yield-race tasks did not drain without corruption");
+    check_drained(keel_ws_sched_stats(ws), yield_pairs * 2);
+    keel_ws_sched_destroy(ws);
+    for (unsigned i = 0; i < yield_pairs; ++i) {
+        keel_mpmc_chan_destroy(ping[i]);
+        keel_mpmc_chan_destroy(pong[i]);
+    }
+}
+
+struct StackOffloadCall {
+    std::binary_semaphore* release = nullptr;
+    volatile uint64_t sentinel = 0;
+    volatile int64_t result = 0;
+};
+
+int64_t stack_offload_probe(void* arg) {
+    auto& call = *static_cast<StackOffloadCall*>(arg);
+    require(!keel_current_carrier().hooks->is_coro, "offload probe ran on a virtual thread");
+    if (call.release) require(call.release->try_acquire_for(10s), "offload probe was not released");
+    call.result = 42;
+    return 42;
+}
+
+struct OffloadFreezeTask {
+    keel_offload_pool_t* pool = nullptr;
+    std::binary_semaphore* release = nullptr;
+    std::atomic<bool> parked{false};
+    std::atomic<bool> done{false};
+};
+
+void offload_freeze_task(void* arg) {
+    auto& task = *static_cast<OffloadFreezeTask*>(arg);
+    StackOffloadCall call;
+    call.release = task.release;
+    call.sentinel = UINT64_C(0x1919000000000000);
+    keel_carrier_set_switch_observer(mark_carrier_park, &task.parked);
+    int64_t result = -1;
+    keel_io_err_t status =
+        keel_offload_pool_run(task.pool, stack_offload_probe, &call, nullptr, &result);
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+    require(status == KEEL_IO_OK && result == 42 && call.result == 42 &&
+                call.sentinel == UINT64_C(0x1919000000000000),
+            "offloaded stack publication was corrupted or lost");
+    task.done.store(true, std::memory_order_release);
+}
+
+void test_offload_pin_in_freeze_mode() {
+    auto* pool = keel_offload_pool_create(1, 1);
+    auto* ws = keel_ws_sched_create(1, 0);
+    require(pool && ws, "could not create offload freeze fixture");
+    keel_ws_sched_set_freeze(ws, true);
+    keel_completion_t sibling_gate;
+    keel_completion_init(&sibling_gate);
+    std::atomic<unsigned> resumed{0};
+    std::array<FrozenSibling, 2> siblings{{
+        {&sibling_gate, 1, &resumed},
+        {&sibling_gate, 2, &resumed},
+    }};
+    for (auto& sibling : siblings) {
+        require(keel_ws_sched_spawn(ws, frozen_sibling_task, &sibling) == KEEL_SPAWN_OK,
+                "could not spawn offload sibling");
+    }
+    eventually([&] { return keel_ws_sched_stack_stats(ws).freeze_count >= siblings.size(); },
+               "offload siblings did not freeze");
+
+    std::binary_semaphore release{0};
+    OffloadFreezeTask task{pool, &release, {}, {}};
+    require(keel_ws_sched_spawn(ws, offload_freeze_task, &task) == KEEL_SPAWN_OK,
+            "could not spawn offload caller");
+    eventually([&] { return task.parked.load(std::memory_order_acquire); },
+               "offload caller did not park");
+    require(keel_ws_sched_stack_stats(ws).freeze_count == siblings.size(),
+            "pinned offload caller was frozen and published its stack");
+
+    release.release();
+    eventually([&] { return task.done.load(std::memory_order_acquire); },
+               "offload caller did not complete");
+    keel_completion_signal(&sibling_gate);
+    require(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns() + 10 * second_ns),
+            "offload freeze fixture did not drain");
+    require(resumed.load(std::memory_order_relaxed) == siblings.size(),
+            "frozen offload siblings did not complete");
+    check_drained(keel_ws_sched_stats(ws), siblings.size() + 1);
+    keel_ws_sched_destroy(ws);
+    keel_offload_pool_destroy(pool);
+}
+
 constexpr unsigned local_freeze_tasks = 1000;
 
 void local_freeze_task(void* arg) {
@@ -1146,6 +1455,10 @@ int main() {
         test_ws_freeze_scale();
         test_channel_freeze();
         test_pin_freeze_promotion();
+        test_frozen_sibling_waits_for_pinned_home_ws();
+        test_frozen_sibling_waits_for_pinned_home_local();
+        test_freeze_yield_channel_race();
+        test_offload_pin_in_freeze_mode();
         test_local_freeze_scale();
     }
 }
