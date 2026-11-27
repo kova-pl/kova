@@ -2480,11 +2480,22 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         set_last_ty(st, -1)
         return "(void)"
     }
-    if instance {
-        let mut_island = declaration_in_package(st, receiver_ty, "std.mem", "MutIsland")
-        let frozen_island = declaration_in_package(st, receiver_ty, "std.mem", "FrozenIsland")
-        if (mut_island || frozen_island) && explicit == 0 {
-            if str_eq(name, "with_mut") || str_eq(name, "with_ref") {
+    let mut_island = declaration_in_package(st, owner, "std.mem", "MutIsland")
+    let frozen_island = declaration_in_package(st, owner, "std.mem", "FrozenIsland")
+    let cell = declaration_in_package(st, owner, "std.mem", "UnsafeCell")
+    let collection = frontend_collection_type(st, owner)
+    if mut_island || frozen_island || cell || collection {
+        let facts = if collection { frontend_hir_type_facts(st, owner) }
+                    else { frontend_hir_type_facts(st, ivec_get(aggregate_arguments(st, owner), 0)) }
+        let activation = str_eq(name, "with_mut") || str_eq(name, "with_ref")
+        if (facts & HIR_MODAL_ERROR) != 0 &&
+            ((mut_island && (str_eq(name, "create") || activation)) ||
+             (cell && (str_eq(name, "create") || str_eq(name, "set"))) ||
+             (collection && read_state_cell(st.arena_context) != 0)) {
+            report_error_at(st, pos, "E0907", "AnyError cannot be stored in an arena allocation")
+        }
+        if instance && (mut_island || frozen_island) && explicit == 0 {
+            if activation {
                 return parse_island_activation(st, pos, receiver_ty, receiver, mut_island, str_eq(name, "with_mut"))
             }
             if mut_island && str_eq(name, "evacuate") {
@@ -2493,13 +2504,20 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
             if str_eq(name, "import") || (str_eq(name, "adopt") && modal_package(st, pos)) {
                 return parse_island_transfer(st, pos, receiver_ty, receiver, str_eq(name, "adopt"))
             }
-            if str_eq(name, "collect") {
-                let owner = operand_binding(st, receiver, false)
-                if active_island_pin(st, owner) >= 0 {
+            if str_eq(name, "root") || (mut_island && (str_eq(name, "set_root") || str_eq(name, "import_frozen"))) {
+                if !hir_modal_type_can_cross(facts) || (facts & HIR_MODAL_BUFFER) != 0 {
+                    report_error_at(st, pos, "E0905", "island root snapshots require ModeCrossing without island-owned buffers")
+                }
+            }
+            if str_eq(name, "collect") || str_eq(name, "pin_mut") || str_eq(name, "unpin_mut") {
+                let binding = operand_binding(st, receiver, false)
+                if active_island_pin(st, binding) >= 0 {
                     report_error_at(st, pos, "E0904", "cannot " ++ name ++ " a pinned island")
                 }
             }
         }
+    }
+    if instance {
         let builtin: String = parse_builtin_method(st, pos, receiver_ty, receiver, name, explicit)
         if !str_eq(builtin, "") { return builtin }
         if aggregate_kind(st, receiver_ty) == 8 {

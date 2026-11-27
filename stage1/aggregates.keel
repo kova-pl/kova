@@ -760,6 +760,22 @@ fn instantiate_aggregate(st: CompilerState, pos: i64, name: String, args: i64) -
     if has_unresolved_type_arguments(args) {
         return -1
     }
+    if str_eq(package_name(st, ivec_get(template, 0)), "std.collections") &&
+        collection_storage_name(name) && !str_starts_with(package_name(st, pos), "std.") {
+        let mut i = 0
+        while i < ivec_len(args) {
+            let facts = frontend_hir_type_facts(st, ivec_get(args, i))
+            if (facts & HIR_MODAL_RO_REF) != 0 {
+                report_error_at(st, pos, "E0901", "cannot store a universal reference in " ++ name)
+                return -1
+            }
+            if (facts & HIR_MODAL_SLICE) != 0 {
+                report_error_at(st, pos, "E0906", "cannot store a raw slice in " ++ name)
+                return -1
+            }
+            i += 1
+        }
+    }
     let mangled = specialized_name(st, name, args)
     let existing = lookup_aggregate(st, mangled)
     if existing >= 0 {
@@ -1319,7 +1335,6 @@ fn validate_layout(st: CompilerState, ty: i64, marks: i64) {
 }
 
 fn validate_modal_aggregate_layouts(st: CompilerState) {
-    if ivec_len(st.modal_packages) == 0 { return }
     let diagnostics = Vec[HirDiagnostic].new()
     let types = frontend_hir_types()
     let declarations = Vec[HirTypeId].new()
@@ -1327,8 +1342,11 @@ fn validate_modal_aggregate_layouts(st: CompilerState) {
     while i < ivec_len(aggregate_table(st)) {
         let ty = i + first_aggregate_type()
         let kind = aggregate_kind(st, ty)
-        if kind >= AGG_STRUCT && kind <= AGG_ENUM && modal_package(st, ivec_get(aggregate_entry(st, ty), 0)) {
-            declarations.push(frontend_hir_type(st, types, ty))
+        if kind >= AGG_STRUCT && kind <= AGG_ENUM {
+            let pos = ivec_get(aggregate_entry(st, ty), 0)
+            if !str_starts_with(package_name(st, pos), "std.") {
+                declarations.push(frontend_hir_type(st, types, ty))
+            }
         }
         i += 1
     }
