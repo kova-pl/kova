@@ -1886,7 +1886,7 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
     let mut target: String = svec_get(st.fn_names, id)
     if owner >= 0 && container_mut_receiver(st, id) && is_struct_type(st, owner) {
         let receiver_expr: String = svec_get(ivec_get(operands, 0), 0)
-        check_mut_self_receiver(st, pos, name, receiver_expr)
+        check_mut_self_receiver(st, pos, name, receiver_expr, ivec_get(ivec_get(operands, 2), 0))
         target = target ++ ".$place"
     }
     let params: i64 = fn_param_types(st, id)
@@ -2436,7 +2436,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     let mut place_call: bool = false
     if instance && id >= 0 && container_mut_receiver(st, id) && is_struct_type(st, pointee_type(st, receiver_ty)) {
         let receiver_expr: String = svec_get(ivec_get(operands, 0), 0)
-        check_mut_self_receiver(st, pos, name, receiver_expr)
+        check_mut_self_receiver(st, pos, name, receiver_expr, receiver_ty)
         place_call = true
     }
     if instance && id >= 0 && receiver_moves(ivec_get(st.fn_moves, id), name) {
@@ -2596,8 +2596,20 @@ fn receiver_binding_name(value: String) -> String {
     return str_slice(value, 5, end)
 }
 
-fn check_mut_self_receiver(st: CompilerState, pos: i64, name: String, value: String) {
-    if !receiver_starts_with_binding(value) { return }
+fn check_mut_self_receiver(st: CompilerState, pos: i64, name: String, value: String, receiver: i64) {
+    let binding = operand_binding(st, value, true)
+    let qualifier = managed_ref_kind(st, receiver)
+    let root = if binding < 0 { HIR_REF_NONE } else { managed_ref_kind(st, modal_var_type(st, pos, binding)) }
+    if qualifier == HIR_REF_TEMP_RO || root == HIR_REF_TEMP_RO {
+        report_error_at(st, pos, "E0903", "cannot call a mut self method through a downgraded reference")
+        return
+    }
+    if qualifier == HIR_REF_FROZEN || root == HIR_REF_FROZEN ||
+        ((qualifier == HIR_REF_ANY || root == HIR_REF_ANY) && modal_package(st, pos)) {
+        report_error_at(st, pos, "E0902", "cannot call a mut self method through a read-only reference")
+        return
+    }
+    if qualifier == HIR_REF_MUT || root == HIR_REF_MUT || !receiver_starts_with_binding(value) { return }
     if !receiver_place_mutable(st, value) {
         report_error_at(st, pos, "E0203", "`mut self` method `" ++ name ++
             "` requires a mutable receiver; declare the binding with `let mut` or use a mutable field place")
@@ -2927,6 +2939,17 @@ fn parse_unary(st: CompilerState) -> String {
 fn raw_dereference(st: CompilerState, pos: i64, operand: String, writing: bool) -> String {
     let pointer: i64 = get_last_ty(st)
     let element: i64 = type_component(st, pointer, 0)
+    let qualifier = managed_ref_kind(st, pointer)
+    if qualifier != HIR_REF_NONE && element != TY_VOID {
+        if writing && qualifier != HIR_REF_MUT {
+            let code = if qualifier == HIR_REF_TEMP_RO { "E0903" } else { "E0902" }
+            report_error_at(st, pos, code, "cannot write through a read-only reference")
+        }
+        let raw = raw_pointer_type(st, pos, element, qualifier == HIR_REF_MUT)
+        let place = hir_kir_reinterpret_pointer(new_temporary(st), new_temporary(st), operand, ty_to_kir(st, raw))
+        set_last_ty(st, element)
+        return "(un * " ++ place ++ ")"
+    }
     if aggregate_kind(st, pointer) != 21 || element == 3 {
         report_error_at(st, pos, "E0202", "dereference requires a raw pointer to a sized value")
         set_last_ty(st, -1)
@@ -3884,6 +3907,10 @@ fn parse_let(st: CompilerState) {
         function_compatible(st, ty, type_component(st, get_last_ty(st), 0)) {
         // A local function binding can keep the closure environment on
         // the stack. Transfers across an interface still require coercion.
+        ty = get_last_ty(st)
+    }
+    if managed_ref_kind(st, ty) == HIR_REF_ANY && managed_ref_kind(st, get_last_ty(st)) == HIR_REF_TEMP_RO &&
+        pointee_type(st, ty) == pointee_type(st, get_last_ty(st)) {
         ty = get_last_ty(st)
     }
     if ty == 3 {
