@@ -1020,7 +1020,9 @@ pub comptime fn answer(n: i64) -> i64 { return n + 2 }
     check(keel::sema::BmetaReader::parse(metadata.canonical_json, imported, error), error.c_str());
     if (imported.pub_fns.empty()) return;
     check(imported.pub_fns[0].is_comptime && imported.pub_fns[0].lifecycle.must_use == "preserve answer" &&
-          imported.pub_fns[0].lifecycle.deprecated && imported.pub_fns[0].lifecycle.deprecated->note == "old API", "function contracts survive metadata serialization");
+          imported.pub_fns[0].lifecycle.deprecated && imported.pub_fns[0].lifecycle.deprecated->note == "old API",
+          "function contracts survive metadata serialization");
+    check(imported.pub_fns[0].comptime_body.empty(), "metadata header omits the executable comptime body");
 
     const TestSources files("annotation_bmeta");
     (void)files.put("producer.bmeta", metadata.canonical_json);
@@ -1029,14 +1031,11 @@ package consumer
 import producer
 @Marker(name: "imported")
 @producer.Marker(name: "qualified", retries: 2)
-fn main() -> i64 {
-    assert_eq(comptime answer(40), 42)
-    return 0
-}
+fn main() -> i64 { return 0 }
 )");
     int rc = -1;
     (void)compile_and_run_keel(path, "annotation_bmeta", rc);
-    check(rc == 0, "imported annotation defaults and comptime function execute");
+    check(rc == 0, "annotation defaults import from header-only metadata");
 
     for (const auto& [extension, code] : std::vector<std::pair<std::string, std::string>>{
              {R"(,"required_features":["unknown_layout"])", "E0890"},
