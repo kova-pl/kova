@@ -962,6 +962,11 @@ void test_lazy_imports(const std::filesystem::path& compiler_directory) {
         check(stage0_ir.contains(constant) && stage1_ir.contains(constant),
               "both stages use the defining package fingerprint for semantic IDs");
     }
+    const auto identity_kir = (directory.path / "identity.kir").string();
+    check(run_stage1(identity_args + " --emit-kir=\"" + identity_kir + "\"") == 0 &&
+              read_file(identity_kir).contains("CTX_SLOT $ctx." + std::to_string(key_id)) &&
+              read_file(identity_kir).contains("ATTR struct Item package_fingerprint \"" + fingerprint + "\""),
+          "Stage-1 KIR records the origin of the context slot and type IDs");
     check(run_compiler("keelc-bootstrap", identity_args + " --emit-bmeta") == 0,
           "Stage-0 emits public context metadata");
     const auto stage0_bmeta = read_file(output);

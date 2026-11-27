@@ -1332,6 +1332,9 @@ if [[ $gate == all ]]; then
         verify_wfix_d
         verify_v1
     fi
+    verify check "$fixtures/rfc2_pos_lazy_type.keel" 0
+    verify check "$fixtures/rfc2_neg_lazy_type.keel" 1 E0920
+    verify run "$fixtures/rfc2_context_identity.keel" 0
     verify check "$root_dir/tests/fail/bad_syntax.keel" 1 E0120
     verify check "$root_dir/tests/fail/move_and_pure.keel" 1 E0209
     verify check "$root_dir/tests/fail/unhandled_result.keel" 1 E0203
