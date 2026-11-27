@@ -114,9 +114,18 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
     file(GLOB _keel_runtime_headers CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/runtime/*.h")
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/keel-wasm-probe.c" "int keel_wasm_probe;\n")
-    foreach(arch IN ITEMS wasm32 wasm64)
+    foreach(arch IN ITEMS wasm32 wasm64 wasip2)
+        set(triple "${arch}-unknown-unknown")
+        set(sources src/runtime/rt_wasm_core.c src/runtime/rt_wasm_json.c
+            src/runtime/rt_wasm_loader.c ${_keel_rt_core_sources})
+        set(archive_name "libkeel_rt_core_${arch}.a")
+        if(arch STREQUAL "wasip2")
+            set(triple "wasm32-unknown-wasip2")
+            set(sources src/runtime/rt_wasip2.c)
+            set(archive_name "libkeel_rt_wasip2.a")
+        endif()
         execute_process(
-            COMMAND "${KEEL_WASM_CLANG}" "--target=${arch}-unknown-unknown" -c
+            COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}" -c
                 "${CMAKE_CURRENT_BINARY_DIR}/keel-wasm-probe.c"
                 -o "${CMAKE_CURRENT_BINARY_DIR}/keel-${arch}-probe.o"
             RESULT_VARIABLE _keel_wasm_probe ERROR_QUIET)
@@ -125,20 +134,19 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             continue()
         endif()
         set(objects "")
-        foreach(source IN ITEMS src/runtime/rt_wasm_core.c src/runtime/rt_wasm_json.c
-                src/runtime/rt_wasm_loader.c ${_keel_rt_core_sources})
+        foreach(source IN LISTS sources)
             get_filename_component(stem "${source}" NAME_WE)
             set(object "${CMAKE_CURRENT_BINARY_DIR}/${arch}/${stem}.o")
             add_custom_command(OUTPUT "${object}"
                 COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/${arch}"
-                COMMAND "${KEEL_WASM_CLANG}" "--target=${arch}-unknown-unknown"
+                COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}"
                     -std=c11 -ffreestanding -fno-builtin -fPIC -Oz
                     "-I${CMAKE_CURRENT_SOURCE_DIR}/include" -c
                     "${CMAKE_CURRENT_SOURCE_DIR}/${source}" -o "${object}"
                 DEPENDS "${source}" ${_keel_runtime_headers} VERBATIM)
             list(APPEND objects "${object}")
         endforeach()
-        set(archive "${CMAKE_CURRENT_BINARY_DIR}/libkeel_rt_core_${arch}.a")
+        set(archive "${CMAKE_CURRENT_BINARY_DIR}/${archive_name}")
         add_custom_command(OUTPUT "${archive}"
             COMMAND "${KEEL_WASM_AR}" rcsD "${archive}" ${objects}
             DEPENDS ${objects} VERBATIM)
@@ -477,8 +485,10 @@ if(KEEL_NODE_EXECUTABLE)
         endfunction()
         if(KEEL_HAS_RUNTIME_wasm32)
             keel_add_wasm_node_test(keelc_wasm32_node_tests wasm32-unknown-unknown)
-            keel_add_wasm_node_test(keelc_wasip2_node_tests wasm32-wasip2)
             keel_add_wasm_node_test(keelc_wasm_layered_node_tests layered)
+            if(KEEL_HAS_RUNTIME_wasip2)
+                keel_add_wasm_node_test(keelc_wasip2_node_tests wasm32-wasip2)
+            endif()
         endif()
         if(KEEL_HAS_RUNTIME_wasm64)
             keel_add_wasm_node_test(keelc_wasm64_node_tests wasm64-unknown-unknown)

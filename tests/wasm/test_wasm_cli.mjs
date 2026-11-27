@@ -61,6 +61,53 @@ async function standalone(compiler, work) {
   exports.keel_wasm_free_bytes(pointer)
 }
 
+async function wasip2Stdout(compiler, work) {
+  const source = join(work, "stdout.keel")
+  const output = join(work, "stdout.wasm")
+  await writeFile(source, 'fn main() -> i64 {\n    println("WASI stdout")\n    return 42\n}\n')
+  build(compiler, source, output, work, ["--target=wasm32-wasip2"])
+  const bytes = await readFile(output)
+  assert.ok(WebAssembly.validate(bytes))
+  const module = await WebAssembly.compile(bytes)
+  const stdout = "wasi:cli/stdout@0.2.0"
+  const streams = "wasi:io/streams@0.2.0"
+  const error = "wasi:io/error@0.2.0"
+  const write = "[method]output-stream.blocking-write-and-flush"
+  const dropStream = "[resource-drop]output-stream"
+  const dropError = "[resource-drop]error"
+  assert.deepEqual(WebAssembly.Module.imports(module).map(({module, name}) => `${module}/${name}`).sort(),
+    [`${stdout}/get-stdout`, `${streams}/${write}`, `${streams}/${dropStream}`, `${error}/${dropError}`].sort())
+
+  let memory, text = "", fail = false
+  const closed = [], droppedErrors = []
+  const {exports} = await WebAssembly.instantiate(module, {
+    [stdout]: {"get-stdout": () => 7},
+    [streams]: {
+      [write](handle, address, length, result) {
+        assert.equal(handle, 7)
+        const view = new DataView(memory.buffer, result, 12)
+        view.setUint8(0, Number(fail))
+        if (fail) {
+          view.setUint8(4, 0)
+          view.setUint32(8, 19, true)
+        } else {
+          text += decoder.decode(new Uint8Array(memory.buffer, address, length))
+        }
+      },
+      [dropStream]: handle => closed.push(handle),
+    },
+    [error]: {[dropError]: handle => droppedErrors.push(handle)},
+  })
+  memory = exports.memory
+  assert.equal(exports.keel_fn_main(), 42n)
+  assert.equal(text, "WASI stdout\n")
+  assert.deepEqual(closed, [7])
+  fail = true
+  assert.throws(exports.keel_fn_main, WebAssembly.RuntimeError)
+  assert.deepEqual(closed, [7, 7])
+  assert.deepEqual(droppedErrors, [19])
+}
+
 async function readBundle(dir) {
   const map = JSON.parse(await readFile(join(dir, "importmap.json")))
   const modules = {}
@@ -210,7 +257,10 @@ for (const compiler of compilers) {
     const work = await mkdtemp(join(process.cwd(), "wasm-cli-"))
     try {
       if (target === "layered") await layered(compiler, work, t)
-      else await standalone(compiler, work)
+      else {
+        await standalone(compiler, work)
+        if (target === "wasm32-wasip2") await wasip2Stdout(compiler, work)
+      }
     } finally {
       await rm(work, {recursive: true, force: true})
     }

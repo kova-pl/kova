@@ -1356,10 +1356,7 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
     }
     const fs::path obj_path = launch ? scratch->path / "program.o" : fs::path(eff.output_path + ".stage0.o");
     std::string err;
-    if (is_wasm) {
-        if (auto runtime = codegen::wasm_runtime_library(eff.target_triple); !runtime.empty())
-            eff.extra_libs.push_back(std::move(runtime));
-    }
+    if (is_wasm) codegen::append_wasm_runtime_libraries(eff.target_triple, eff.extra_libs);
     if (!backend.compile_object(ir_mod, obj_path.string(), err, codegen_opts)) {
         std::cerr << "error[E0301]: " << err << "\n";
         return 1;

@@ -77,6 +77,7 @@ struct CodegenTimings {
 
 // Resolves the target-built archive in an installed or source build.
 [[nodiscard]] std::string wasm_runtime_library(std::string_view target_triple);
+void append_wasm_runtime_libraries(std::string_view target_triple, std::vector<std::string>& libraries);
 [[nodiscard]] bool infer_wasm_chunk_effects(const ir::IrModule& program, std::string_view target,
                                           KirModuleContracts& contracts, std::string& error);
 

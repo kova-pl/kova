@@ -4505,11 +4505,8 @@ static std::string runtime_library() {
     return KEEL_RT_LIB_PATH;
 }
 
-std::string wasm_runtime_library(std::string_view target_triple) {
+static std::string find_wasm_archive(std::string_view name) {
     namespace fs = std::filesystem;
-    const auto triple = normalized_target(target_triple);
-    if (!triple.isWasm()) return {};
-    const auto name = triple.isArch64Bit() ? "libkeel_rt_core_wasm64.a" : "libkeel_rt_core_wasm32.a";
     const auto executable = LlvmBackend::executable_directory();
     const auto build_dir = fs::path(KEEL_RT_LIB_PATH).parent_path();
     for (const auto& dir : {fs::path(executable), fs::path(executable).parent_path() / "lib",
@@ -4518,6 +4515,21 @@ std::string wasm_runtime_library(std::string_view target_triple) {
         if (!dir.empty() && fs::is_regular_file(dir / name, error)) return (dir / name).string();
     }
     return {};
+}
+
+std::string wasm_runtime_library(std::string_view target_triple) {
+    const auto triple = normalized_target(target_triple);
+    if (!triple.isWasm()) return {};
+    return find_wasm_archive(triple.isArch64Bit() ? "libkeel_rt_core_wasm64.a" : "libkeel_rt_core_wasm32.a");
+}
+
+void append_wasm_runtime_libraries(std::string_view target_triple, std::vector<std::string>& libraries) {
+    if (normalized_target(target_triple).getOS() == llvm::Triple::WASIp2) {
+        if (auto wasi = find_wasm_archive("libkeel_rt_wasip2.a"); !wasi.empty())
+            libraries.push_back(std::move(wasi));
+    }
+    if (auto core = wasm_runtime_library(target_triple); !core.empty())
+        libraries.push_back(std::move(core));
 }
 
 std::vector<std::string> LlvmBackend::bootstrap_link_libraries() {
@@ -8238,10 +8250,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     opts.target_triple = target_triple;
     opts.contracts = &source.contracts;
     const bool wasm = normalized_target(target_triple).isWasm();
-    if (wasm && !shared_library) {
-        if (auto runtime = wasm_runtime_library(target_triple); !runtime.empty())
-            extra_libs.push_back(std::move(runtime));
-    }
+    if (wasm && !shared_library) append_wasm_runtime_libraries(target_triple, extra_libs);
     const auto link = [&](const std::vector<std::string>& objects) {
         if (wasm) return LlvmBackend::link_wasm(objects, out_exe_path, err, opts, extra_libs);
         return shared_library
