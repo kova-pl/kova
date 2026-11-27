@@ -175,9 +175,7 @@ struct Node {
     NodeId parent = kNoNode;
     std::vector<NodeId> children;
     PrimitiveKind kind = PrimitiveKind::View;
-    NSViewLayerContentsRedrawPolicy redraw_policy = NSViewLayerContentsRedrawDuringViewResize;
     uint32_t text_color = 0;
-    bool repaint_boundary = false;
     float spring_frequency = 0;
     Composite target = identity;
     std::array<double, std::size(spring_fields)> displacement{};
@@ -186,13 +184,14 @@ struct Node {
     NSView* child_container() const { return scroll ? scroll.documentView : view; }
 
     void set_repaint_boundary(bool enabled) {
-        if (repaint_boundary == enabled) return;
-        repaint_boundary = enabled;
         // Keep the backing layer available for direct paint/composite writes.
         // A boundary redraws its view contents on explicit display requests.
-        view.layerContentsRedrawPolicy = enabled ? NSViewLayerContentsRedrawOnSetNeedsDisplay
-                                                 : redraw_policy;
-        view.needsDisplay = YES;
+        const auto policy = enabled ? NSViewLayerContentsRedrawOnSetNeedsDisplay
+                                    : NSViewLayerContentsRedrawDuringViewResize;
+        if (view.layerContentsRedrawPolicy != policy) {
+            view.layerContentsRedrawPolicy = policy;
+            view.needsDisplay = YES;
+        }
     }
 
     void set_bounds(const KeelMountBounds& bounds) {
@@ -203,7 +202,9 @@ struct Node {
             view.frame = frame;
             // AppKit resets the backing layer transform when it moves the view.
             apply_transform();
-            if (repaint_boundary && resized) view.needsDisplay = YES;
+            if (resized && view.layerContentsRedrawPolicy == NSViewLayerContentsRedrawOnSetNeedsDisplay) {
+                view.needsDisplay = YES;
+            }
         }
         view.layer.borderWidth = bounds.border_width;
     }
@@ -335,7 +336,6 @@ struct MacOsNativeHost::State {
         node.parent = create.placement.parent;
         node.view.autoresizingMask = NSViewNotSizable;
         node.view.wantsLayer = YES;
-        node.redraw_policy = node.view.layerContentsRedrawPolicy;
         node.set_repaint_boundary((create.boundary_flags & ui::BOUNDARY_REPAINT_LAYER) != 0);
         node.view.accessibilityElement = native_role != nil;
         node.view.accessibilityRole = native_role;
