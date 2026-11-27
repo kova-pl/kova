@@ -926,12 +926,12 @@ bool external_dyn_signature(const IrFunction& fn, const sema::TypePool& types) {
 
 }  // namespace
 
-ContextDevirtSummary analyze_context_devirt(const IrModule& mod) {
+ContextDevirtSummary analyze_context_devirt(const IrModule& mod, bool open_world,
+                                            const std::unordered_set<std::string>& private_traits) {
     ContextDevirtSummary out;
     if (!mod.types) return out;
     std::unordered_map<std::string, ContextFacts> functions;
     bool has_main = false;
-    bool open_world = false;
     for (const auto& fn : mod.functions) {
         if (fn.name == "main" && !fn.is_extern) has_main = true;
         open_world |= fn.from_metadata || !fn.export_symbol.empty() ||
@@ -998,12 +998,15 @@ ContextDevirtSummary analyze_context_devirt(const IrModule& mod) {
     for (const auto& [slot, sources] : slots) out.slot_bound_types.emplace(slot, sources.types);
 
     out.closed_world = has_main && !open_world;
-    if (!out.closed_world) return out;
+    out.open_world = open_world;
     for (const auto& [trait, types] : out.trait_bound_types) {
-        if (types.size() == 1) out.monomorphic_targets.emplace(trait, *types.begin());
+        if (types.size() == 1 && (out.closed_world || private_traits.contains(trait)))
+            out.monomorphic_targets.emplace(trait, *types.begin());
     }
+    if (!out.closed_world && out.monomorphic_targets.empty()) return out;
     std::unordered_set<std::string> reachable;
-    std::vector<std::string> pending{"main"};
+    std::vector<std::string> pending;
+    if (out.closed_world) pending.emplace_back("main");
     while (!pending.empty()) {
         auto name = std::move(pending.back());
         pending.pop_back();
@@ -1011,22 +1014,26 @@ ContextDevirtSummary analyze_context_devirt(const IrModule& mod) {
         if (const auto facts = functions.find(name); facts != functions.end())
             pending.insert(pending.end(), facts->second.callees.begin(), facts->second.callees.end());
     }
-    const auto& reachable_overrides = out.override_masks.at("main");
+
     for (const auto& [name, facts] : functions) {
         // The current context ABI supplies None for an unbound key. Runtime
         // pushes are the sole source of key values in a closed-world module.
-        for (const auto& read : facts.reads) {
-            if (!slots.contains(read.slot) ||
-                (reachable.contains(name) && !reachable_overrides.contains(read.slot)))
-                out.absent_reads.insert(read.expr);
-            // Error and early-exit cleanup can pop the binding before an
-            // outer defer reads the slot. Leave those paths to the runtime.
-            if (!facts.cleanup_pops.contains(read.slot)) out.lexical_load_reads.insert(read.expr);
+        if (out.closed_world) {
+            const auto& reachable_overrides = out.override_masks.at("main");
+            for (const auto& read : facts.reads) {
+                if (!slots.contains(read.slot) ||
+                    (reachable.contains(name) && !reachable_overrides.contains(read.slot)))
+                    out.absent_reads.insert(read.expr);
+                // Error and early-exit cleanup can pop the binding before an
+                // outer defer reads the slot. Leave those paths to the runtime.
+                if (!facts.cleanup_pops.contains(read.slot)) out.lexical_load_reads.insert(read.expr);
+            }
         }
         for (const auto* site : facts.dyn_calls) {
             const auto& call = std::get<IrDynCall>(site->kind);
+            if (!out.closed_world && !private_traits.contains(call.trait_name)) continue;
             auto sources = trace_dyn_sources(call.receiver.get(), facts);
-            if (sources.slots.empty()) {
+            if (sources.slots.empty() || !out.closed_world) {
                 if (const auto target = out.monomorphic_targets.find(call.trait_name);
                     target != out.monomorphic_targets.end())
                     out.direct_call_targets.emplace(site, target->second);

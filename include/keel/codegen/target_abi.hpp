@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace keel::codegen {
 
@@ -24,6 +25,9 @@ struct TargetDescriptor {
 
 // Stable FNV-1a over the length-prefixed strings and fixed-width little-endian fields.
 [[nodiscard]] uint64_t target_abi_fingerprint(const TargetDescriptor& target) noexcept;
+// Stable FNV-1a over the package fingerprint, "::", and the canonical mangled name.
+[[nodiscard]] uint64_t keel_semantic_type_id_64(std::string_view package_fingerprint,
+                                              std::string_view canonical_name) noexcept;
 [[nodiscard]] bool is_abi_compatible(const TargetDescriptor& a, const TargetDescriptor& b) noexcept;
 
 }  // namespace keel::codegen

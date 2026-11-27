@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace keel::codegen {
@@ -30,6 +31,11 @@ enum class CoroMode { Auto, Stackful, Stackless };
 // switched-resume coroutines instead of 512 KiB carrier stacks.
 [[nodiscard]] bool coro_mode_enables_stackless(CoroMode mode, int opt_level, bool release_opt) noexcept;
 
+// Contracts supplied by separately compiled KIR packages.
+struct KirModuleContracts {
+    std::unordered_set<std::string> private_traits;
+};
+
 struct CodegenOptions {
     bool release_opt = false;  // Default track: fast debug O0 or release AOT O3.
     int opt_level = -1;        // Explicit O0, O2 or O3, or -1 to select the track above.
@@ -50,6 +56,7 @@ struct CodegenOptions {
     bool shared_library = false;
     // An empty triple selects the native program target.
     std::string target_triple;
+    const KirModuleContracts* contracts = nullptr;
 };
 
 struct CodegenTimings {
@@ -85,7 +92,8 @@ struct KirSourceLocationTable {
 // metadata emitted by Stage-1 under KEEL_KIR_LOCS=1.
 [[nodiscard]] bool deserialize_kir_module(std::string_view text, sema::TypePool& types,
                                           ir::IrModule& module, std::string& error,
-                                          KirSourceLocationTable* locations = nullptr);
+                                          KirSourceLocationTable* locations = nullptr,
+                                          KirModuleContracts* contracts = nullptr);
 
 class LlvmBackend {
 public:

@@ -1,5 +1,7 @@
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/llvm_backend.hpp"
+#include "keel/codegen/target_abi.hpp"
+#include "keel/ir/analysis.hpp"
 #include "keel/common/target.hpp"
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
@@ -8,6 +10,7 @@
 #include <llvm/Object/ObjectFile.h>
 #include <llvm/Support/Error.h>
 
+#include <bit>
 #include <cstdlib>
 #include <charconv>
 #include <filesystem>
@@ -334,6 +337,78 @@ bool has_global_symbol(const std::filesystem::path& object, std::string_view suf
     return false;
 }
 
+void test_semantic_ids_and_open_world() {
+    using keel::codegen::keel_semantic_type_id_64;
+    const auto emit = [](const std::string& kir) {
+        keel::sema::TypePool types;
+        keel::ir::IrModule module;
+        std::string llvm, error;
+        const bool ok = keel::codegen::deserialize_kir_module(kir, types, module, error) &&
+            keel::codegen::LlvmBackend().emit_llvm_ir(module, llvm, error,
+                {.target_triple = std::string(keel::wasm32_target_triple)});
+        check(ok, "semantic identity fixture emits LLVM " + error);
+        return llvm;
+    };
+    const std::string widget = "STRUCT widget.Item value:i64\n"
+                               "ATTR struct widget.Item package_fingerprint \"widget-fp\"\n";
+    const std::string spare = "STRUCT spare.Other value:i32\n";
+    const auto first = emit("KIR 2\nPACKAGE \"caller\"\n" + widget + spare + R"KIR(
+CTX_SLOT first "widget-fp" "widget.slot"
+CTX_KEY first i64
+FN value i64
+RET (CTX_ID first)
+ENDFN
+)KIR");
+    const auto second = emit("KIR 2\nPACKAGE \"callee\"\n" + spare + widget + R"KIR(
+FN value i64
+RET (CTX_ID other)
+ENDFN
+CTX_KEY other i64
+CTX_SLOT other "widget-fp" "widget.slot"
+)KIR");
+    const auto signed_id = [](uint64_t id) { return std::to_string(std::bit_cast<int64_t>(id)); };
+    const auto type_id = keel_semantic_type_id_64("widget-fp", "widget.Item");
+    const auto metadata = "i64 8, i64 8, i64 " + signed_id(type_id);
+    const auto slot = "ret i64 " + signed_id(keel_semantic_type_id_64("widget-fp", "widget.slot"));
+    check(type_id > UINT32_MAX && first.contains(metadata) && second.contains(metadata) &&
+          first.contains(slot) && second.contains(slot) &&
+          type_id != keel_semantic_type_id_64("other-fp", "widget.Item"),
+          "type metadata and context slot IDs are independent of package and declaration order");
+
+    const std::string kir = R"KIR(KIR 2
+STRUCT Widget n:i64
+TRAIT Hidden get()->i64
+TRAIT Published get()->i64
+ATTR trait Hidden private
+ATTR trait Published public
+VTABLE widget_hidden Hidden Widget get
+VTABLE widget_pub Published Widget get
+FN get i64 self:heap:Widget
+RET (int 42)
+ENDFN
+FN private_call i64 value:dyn:Hidden
+RET (dyn_call Hidden 0 i64 (var value))
+ENDFN
+FN public_call i64 value:dyn:Published
+RET (dyn_call Published 0 i64 (var value))
+ENDFN
+)KIR";
+    keel::sema::TypePool types;
+    keel::ir::IrModule module;
+    keel::codegen::KirModuleContracts contracts;
+    std::string error;
+    const bool ok = keel::codegen::deserialize_kir_module(kir, types, module, error, nullptr, &contracts);
+    check(ok, "private and public trait KIR parses " + error);
+    if (!ok) return;
+    const auto summary = keel::ir::analyze_context_devirt(module, true, contracts.private_traits);
+    check(summary.open_world && !summary.closed_world && summary.direct_call_targets.size() == 1 &&
+          summary.monomorphic_targets.contains("Hidden") &&
+          !summary.monomorphic_targets.contains("Published"),
+          "chunk analysis devirtualizes its private trait and preserves public dispatch");
+    const auto legacy = keel::ir::analyze_context_devirt(module, true);
+    check(legacy.direct_call_targets.empty(), "unclassified traits remain open across chunk boundaries");
+}
+
 void test_wasm_cgu_cache(const std::filesystem::path& work) {
     std::string kir = "KIR 2\nFN main i64\nRET (call part0)\nENDFN\n";
     for (int i = 0; i < 16; ++i)
@@ -503,6 +578,7 @@ int main() {
     test_host_entry_symbols(work);
     test_cgu_locations_key(work);
     test_wasm_cgu_cache(work);
+    test_semantic_ids_and_open_world();
 
     const auto original = build_synthetic_kir(false);
     const auto mutated = build_synthetic_kir(true);
