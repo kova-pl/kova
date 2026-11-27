@@ -1,9 +1,14 @@
 #pragma once
 
+#include "keel/dev/redbox_stream.hpp"
+#include "keel/view_backend/html_emitter.hpp"
+
 #include <compare>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -47,6 +52,99 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+};
+
+enum class DevRefreshPath { Path0, PathA_LogicHotSwap, PathB_StateMigration };
+
+struct DevRefreshStats {
+    // These count calls made by the daemon. The downstream compiler handles
+    // Path A and B work outside this API.
+    size_t llvm_invocations = 0;
+    size_t lld_invocations = 0;
+    size_t views_rebuilt = 0;
+    size_t view_cache_hits = 0;
+};
+
+struct DevCachedView {
+    std::string unit_digest;
+    std::vector<uint8_t> kview_bytes;
+    std::string ssr_html;
+    std::string atomic_css;
+};
+
+struct DevViewPatch {
+    uint64_t view_id;
+    // Replacement HTML and CSS for this view. The buffers share cache storage.
+    std::shared_ptr<const DevCachedView> output;
+
+    [[nodiscard]] std::span<const uint8_t> kview_bytes() const noexcept { return output->kview_bytes; }
+    [[nodiscard]] std::string_view css_patch() const noexcept { return output->atomic_css; }
+    [[nodiscard]] std::string_view html_patch() const noexcept { return output->ssr_html; }
+};
+
+struct DevHotPatch {
+    uint64_t generation = 0;
+    DevRefreshPath path = DevRefreshPath::Path0;
+    std::vector<DevViewPatch> dirty_views;
+    double elapsed_ms = 0;
+};
+
+struct DevRefreshResult {
+    std::optional<DevRefreshPath> path;
+    std::vector<DevCompileTarget> affected_targets;
+    std::shared_ptr<const DevHotPatch> patch;
+    DevRefreshStats stats;
+};
+
+struct DevViewInput {
+    view_backend::ViewHirUnit unit;
+    DevCompileTarget target;
+};
+
+struct DevSsrContext {
+    view_backend::SsrCompileOptions options;
+    view_backend::SsrDataSource data;
+};
+
+struct DevPatchOptions {
+    // The typed frontend supplies the affected units for this edit, including
+    // users of changed Style presets. Inputs are the exact bytes from the scan.
+    // This callback must perform ViewHIR lowering only.
+    std::function<std::vector<DevViewInput>(const WorkspaceEdit&)> lower_views;
+    // Optional runtime data and metadata used to render reactive SSR fragments.
+    // The returned context borrows storage until the current refresh returns.
+    // Child views use daemon-managed references to independently cached fragments.
+    std::function<DevSsrContext(const view_backend::ViewHirUnit&)> ssr_context;
+    DevIsolationController* isolation = nullptr;
+};
+
+class DevPatchEngine {
+public:
+    explicit DevPatchEngine(WorkspaceWatcher watcher, DevPatchOptions options = {});
+    ~DevPatchEngine();
+    DevPatchEngine(const DevPatchEngine&) = delete;
+    DevPatchEngine& operator=(const DevPatchEngine&) = delete;
+
+    // Seed from watched .view_hir.json files and any caller-supplied units.
+    void initialize(std::span<const DevViewInput> initial_views = {});
+
+    // Call initialization and refresh methods from one thread.
+    // Poll once. Path 0 publishes atomically. A failed refresh can be retried
+    // with the same files. Paths A and B return the exact downstream targets.
+    [[nodiscard]] DevRefreshResult refresh();
+
+    // Call after a successful downstream compile/link (and migration for B).
+    // Pass the complete running host's ViewHIR set. Accepts the scan that
+    // produced the plan, so saves made during compilation remain visible.
+    void complete_compiled_refresh(std::span<const DevViewInput> host_views);
+
+    // Readers may retain the immutable buffers across subsequent refreshes.
+    [[nodiscard]] std::shared_ptr<const DevCachedView> cached_view(uint64_t view_id) const;
+    [[nodiscard]] uint64_t generation() const;
+
+private:
+    struct Impl;
+    std::shared_ptr<Impl> impl_;
 };
 
 } // namespace keel::dev

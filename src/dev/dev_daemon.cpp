@@ -3,9 +3,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <chrono>
 #include <fstream>
 #include <limits>
 #include <map>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -393,6 +397,329 @@ void WorkspaceWatcher::accept() noexcept {
         state.observed.clear();
         state.pending = false;
     }
+}
+
+namespace {
+
+using namespace view_backend;
+using Clock = std::chrono::steady_clock;
+using ArtifactIds = std::map<fs::path, uint64_t>;
+
+constexpr std::string_view child_marker = "<!--keel-dev-child:";
+
+SsrRenderResult mark_child(void*, const ChildViewImport& child, const SsrRowScope*,
+                           SsrBuffer& out) noexcept {
+    char digits[20];
+    const auto end = std::to_chars(std::begin(digits), std::end(digits), child.child_view_id).ptr;
+    return out.write(child_marker) && out.write({digits, static_cast<size_t>(end - digits)}) &&
+           out.write("-->") ? SsrRenderResult::Ok : SsrRenderResult::OutputRejected;
+}
+
+std::shared_ptr<const DevCachedView> compile_view(const ViewHirUnit& unit, std::string digest,
+                                                  const DevPatchOptions& options) {
+    auto context = options.ssr_context ? options.ssr_context(unit) : DevSsrContext{};
+    context.options.inline_critical_css = false;
+    context.data.render_child = mark_child;
+    const auto ssr = compile_view_hir_to_ssr(unit, context.options);
+    auto view = std::make_shared<DevCachedView>();
+    view->unit_digest = std::move(digest);
+    view->atomic_css = ssr.css();
+    SsrBuffer out([](void* target, std::string_view chunk) noexcept {
+        try {
+            *static_cast<std::string*>(target) += chunk;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }, &view->ssr_html);
+
+    std::vector<char> scratch;
+    for (;;) {
+        const auto rendered = render_ssr_stream(ssr, context.data, out);
+        if (rendered == SsrRenderResult::Ok) break;
+        if (rendered != SsrRenderResult::ScratchExhausted || context.data.scratch.size() > scratch.max_size() / 2)
+            throw std::runtime_error("cannot render SSR for ViewHIR unit " + std::to_string(unit.view_id));
+        scratch.resize(std::max<size_t>(8192, context.data.scratch.size() * 2));
+        context.data.scratch = scratch;
+        view->ssr_html.clear();
+        out.reset();
+    }
+
+    KviewEncodeOptions wire_options;
+    wire_options.include_source_map = true;
+    wire_options.html = KviewHtml{{view->ssr_html}, {view->atomic_css}};
+    view->kview_bytes = encode_kview_module(unit, wire_options);
+    return view;
+}
+
+struct ViewEntry {
+    DevViewInput input;
+    std::shared_ptr<const DevCachedView> output;
+};
+
+using ViewCache = std::map<uint64_t, ViewEntry>;
+
+struct Candidate {
+    DevViewInput input;
+    std::string digest;
+    std::string origin;
+};
+
+using Candidates = std::map<uint64_t, Candidate>;
+
+void add_candidate(Candidates& candidates, DevViewInput input, std::string origin) {
+    const auto id = input.unit.view_id;
+    if (input.target.package.empty() || input.target.cgu.empty())
+        throw std::runtime_error("missing package or CGU for ViewHIR unit " + std::to_string(id) + ": " + origin);
+    auto digest = compute_view_hir_digest(input.unit);
+    if (const auto old = candidates.find(id); old != candidates.end()) {
+        if (old->second.digest != digest || old->second.input.target != input.target)
+            throw std::runtime_error("conflicting ViewHIR unit " + std::to_string(id) + " from " +
+                                     old->second.origin + " and " + origin);
+        return;
+    }
+    candidates.emplace(id, Candidate{std::move(input), std::move(digest), std::move(origin)});
+}
+
+void read_artifact(Candidates& candidates, ArtifactIds& artifacts, const WorkspaceEdit& edit) {
+    try {
+        if (!edit.contents) {
+            artifacts.erase(edit.path);
+            return;
+        }
+        auto unit = parse_view_hir_json(*edit.contents);
+        artifacts.insert_or_assign(edit.path, unit.view_id);
+        add_candidate(candidates, {std::move(unit), edit.target}, edit.path.string());
+    } catch (const std::runtime_error& e) {
+        throw std::runtime_error(edit.path.string() + ": " + e.what());
+    }
+}
+
+void validate_artifacts(const ArtifactIds& artifacts) {
+    std::map<uint64_t, fs::path> paths;
+    for (const auto& [path, id] : artifacts) {
+        auto [previous, inserted] = paths.try_emplace(id, path);
+        if (!inserted)
+            throw std::runtime_error("duplicate ViewHIR unit " + std::to_string(id) + " in " +
+                                     previous->second.string() + " and " + path.string());
+    }
+}
+
+ViewCache build_views(Candidates& candidates, const ViewCache& existing, const DevPatchOptions& options) {
+    ViewCache built;
+    for (auto& [id, candidate] : candidates) {
+        const auto cached = existing.find(id);
+        const bool hit = cached != existing.end() && cached->second.output->unit_digest == candidate.digest;
+        if (hit) continue;
+        try {
+            auto output = compile_view(candidate.input.unit, std::move(candidate.digest), options);
+            built.emplace(id, ViewEntry{std::move(candidate.input), std::move(output)});
+        } catch (const std::runtime_error& e) {
+            throw std::runtime_error(candidate.origin + ": " + e.what());
+        }
+    }
+    return built;
+}
+
+bool compiled_imports_match(const ViewHirUnit& before, const ViewHirUnit& after) {
+    return before.callback_imports == after.callback_imports &&
+           before.field_imports == after.field_imports &&
+           before.child_imports == after.child_imports;
+}
+
+bool layout_matches(const ViewHirUnit& before, const ViewHirUnit& after) {
+    return before.target_abi_id == after.target_abi_id &&
+           before.state_layout_fingerprint == after.state_layout_fingerprint;
+}
+
+uint32_t telemetry_ms(double elapsed) {
+    return static_cast<uint32_t>(std::min(elapsed, double{std::numeric_limits<uint32_t>::max()}));
+}
+
+} // namespace
+
+struct DevPatchEngine::Impl {
+    Impl(WorkspaceWatcher watcher, DevPatchOptions options)
+        : watcher(std::move(watcher)), options(std::move(options)) {
+        if (this->options.isolation) generation = this->options.isolation->active_generation();
+    }
+
+    WorkspaceWatcher watcher;
+    DevPatchOptions options;
+    bool initialized = false;
+    ArtifactIds artifacts;
+    std::optional<ArtifactIds> planned_artifacts;
+    std::optional<DevRefreshPath> compiled_path;
+    Clock::time_point compiled_start;
+
+    // One writer runs poll/compile and readers borrow published outputs.
+    mutable std::mutex publication;
+    ViewCache views;
+    uint64_t generation = 0;
+    std::shared_ptr<const DevHotPatch> latest_patch;
+};
+
+DevPatchEngine::DevPatchEngine(WorkspaceWatcher watcher, DevPatchOptions options)
+    : impl_(std::make_shared<Impl>(std::move(watcher), std::move(options))) {}
+
+DevPatchEngine::~DevPatchEngine() = default;
+
+void DevPatchEngine::initialize(std::span<const DevViewInput> initial_views) {
+    auto& state = *impl_;
+    if (state.initialized) throw std::logic_error("dev patch engine already initialized");
+    ArtifactIds artifacts;
+    Candidates candidates;
+    for (const auto& edit : state.watcher.scan()) {
+        if (edit.kind == WorkspaceEditKind::ViewHir) read_artifact(candidates, artifacts, edit);
+    }
+    validate_artifacts(artifacts);
+    for (const auto& input : initial_views) add_candidate(candidates, input, input.unit.module);
+    auto views = build_views(candidates, {}, state.options);
+    const std::lock_guard lock(state.publication);
+    state.views.swap(views);
+    state.artifacts.swap(artifacts);
+    state.watcher.accept();
+    state.initialized = true;
+}
+
+DevRefreshResult DevPatchEngine::refresh() {
+    const auto start = Clock::now();
+    auto& state = *impl_;
+    if (!state.initialized) throw std::logic_error("dev patch engine needs an initial generation");
+    state.compiled_path.reset();
+
+    DevRefreshResult result;
+    Candidates candidates;
+    std::set<DevCompileTarget> affected;
+    const auto route = [&](DevRefreshPath path, const DevCompileTarget& target) {
+        if (!result.path || path == DevRefreshPath::PathB_StateMigration) result.path = path;
+        affected.insert(target);
+    };
+
+    std::optional<ArtifactIds> artifacts;
+    for (const auto& edit : state.watcher.scan()) {
+        switch (edit.kind) {
+            case WorkspaceEditKind::Unchanged: break;
+            case WorkspaceEditKind::Logic:
+                route(DevRefreshPath::PathA_LogicHotSwap, edit.target);
+                break;
+            case WorkspaceEditKind::StateLayout:
+                route(DevRefreshPath::PathB_StateMigration, edit.target);
+                break;
+            case WorkspaceEditKind::ViewHir: {
+                if (!artifacts) artifacts = state.artifacts;
+                read_artifact(candidates, *artifacts, edit);
+                const auto old = state.artifacts.find(edit.path);
+                const auto observed = artifacts->find(edit.path);
+                if (old != state.artifacts.end() &&
+                    (observed == artifacts->end() || observed->second != old->second))
+                    route(DevRefreshPath::PathA_LogicHotSwap, edit.target);
+                break;
+            }
+            case WorkspaceEditKind::View:
+                if (!state.options.lower_views)
+                    throw std::runtime_error("no ViewHIR lowerer configured for " + edit.path.string());
+                try {
+                    for (auto& input : state.options.lower_views(edit))
+                        add_candidate(candidates, std::move(input), edit.path.string());
+                } catch (const std::runtime_error& e) {
+                    throw std::runtime_error(edit.path.string() + ": " + e.what());
+                }
+                break;
+        }
+    }
+    if (artifacts) validate_artifacts(*artifacts);
+    for (const auto& [id, candidate] : candidates) {
+        const auto old = state.views.find(id);
+        if (old == state.views.end()) {
+            route(DevRefreshPath::PathA_LogicHotSwap, candidate.input.target);
+            continue;
+        }
+        const auto& previous = old->second.input;
+        if (!layout_matches(previous.unit, candidate.input.unit)) {
+            route(DevRefreshPath::PathB_StateMigration, previous.target);
+            route(DevRefreshPath::PathB_StateMigration, candidate.input.target);
+        } else if (previous.target != candidate.input.target ||
+                   !compiled_imports_match(previous.unit, candidate.input.unit)) {
+            route(DevRefreshPath::PathA_LogicHotSwap, previous.target);
+            route(DevRefreshPath::PathA_LogicHotSwap, candidate.input.target);
+        }
+    }
+    result.affected_targets.assign(affected.begin(), affected.end());
+    if (result.path) {
+        state.compiled_path = result.path;
+        state.planned_artifacts = std::move(artifacts);
+        state.compiled_start = start;
+        return result;
+    }
+
+    auto changed = build_views(candidates, state.views, state.options);
+    result.stats.views_rebuilt = changed.size();
+    result.stats.view_cache_hits = state.views.size() - changed.size();
+    if (changed.empty()) {
+        if (artifacts) state.artifacts.swap(*artifacts);
+        state.watcher.accept();
+        return result;
+    }
+
+    auto patch = std::make_shared<DevHotPatch>();
+    patch->dirty_views.reserve(changed.size());
+    for (const auto& [id, entry] : changed) patch->dirty_views.push_back({id, entry.output});
+    {
+        const std::lock_guard lock(state.publication);
+        for (auto& [id, entry] : changed) state.views.find(id)->second = std::move(entry);
+        if (artifacts) state.artifacts.swap(*artifacts);
+        state.watcher.accept();
+        patch->generation = ++state.generation;
+        patch->elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        state.latest_patch = patch;
+    }
+
+    if (state.options.isolation)
+        state.options.isolation->on_generation_published(patch->generation, FastRefreshPath::Path0,
+                                                         telemetry_ms(patch->elapsed_ms));
+    result.path = DevRefreshPath::Path0;
+    result.patch = std::move(patch);
+    return result;
+}
+
+void DevPatchEngine::complete_compiled_refresh(std::span<const DevViewInput> host_views) {
+    auto& state = *impl_;
+    if (!state.compiled_path) throw std::logic_error("no pending compiled refresh");
+    const auto path = *state.compiled_path;
+    Candidates candidates;
+    for (const auto& input : host_views) add_candidate(candidates, input, input.unit.module);
+    auto views = build_views(candidates, {}, state.options);
+    uint64_t generation;
+    {
+        const std::lock_guard lock(state.publication);
+        state.views.swap(views);
+        if (state.planned_artifacts) state.artifacts.swap(*state.planned_artifacts);
+        state.watcher.accept();
+        state.latest_patch.reset();
+        generation = ++state.generation;
+        state.compiled_path.reset();
+        state.planned_artifacts.reset();
+    }
+    if (state.options.isolation) {
+        const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - state.compiled_start).count();
+        state.options.isolation->on_generation_published(generation,
+            path == DevRefreshPath::PathA_LogicHotSwap ? FastRefreshPath::PathA : FastRefreshPath::PathB,
+            telemetry_ms(elapsed));
+    }
+}
+
+std::shared_ptr<const DevCachedView> DevPatchEngine::cached_view(uint64_t view_id) const {
+    const auto& state = *impl_;
+    const std::lock_guard lock(state.publication);
+    const auto view = state.views.find(view_id);
+    return view == state.views.end() ? nullptr : view->second.output;
+}
+
+uint64_t DevPatchEngine::generation() const {
+    const auto& state = *impl_;
+    const std::lock_guard lock(state.publication);
+    return state.generation;
 }
 
 } // namespace keel::dev
