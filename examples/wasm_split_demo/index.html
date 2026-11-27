@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Keel WASM split demo</title>
+<style>
+  :root {
+    color-scheme: light;
+    --paper: #f1f3ec;
+    --surface: #fff;
+    --ink: #172b27;
+    --muted: #465954;
+    --edge: #dbe2d9;
+    --teal: #0f6353;
+    --lime: #d5ec95;
+    font: 16px/1.5 system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink); }
+  header { background: #172b27; color: #fff; border-bottom: 4px solid var(--lime); }
+  .wrap { width: min(100% - 2rem, 72rem); margin-inline: auto; }
+  header .wrap { padding-block: 2.8rem 2.4rem; }
+  header p { color: #dbe9de; margin: .5rem 0 0; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: clamp(2rem, 5vw, 3.6rem); font-weight: 670; line-height: 1.08; letter-spacing: -.045em; }
+  h2 { font-size: 1.15rem; line-height: 1.3; }
+  main.wrap { display: grid; gap: 1rem; padding-block: 1.25rem 2rem; }
+  .panel { min-width: 0; background: var(--surface); border: 1px solid var(--edge); border-radius: .8rem; padding: 1.2rem; }
+  .dashboard { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 1rem; align-items: start; }
+  .row, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
+  .row { justify-content: space-between; }
+  .actions { margin-top: .9rem; }
+  button { font: inherit; font-size: .88rem; font-weight: 650; min-height: 2.65rem; padding: .48rem .85rem;
+    color: var(--teal); background: #fff; border: 1px solid #869d91; border-radius: .45rem; cursor: pointer; }
+  button.primary { color: #fff; background: var(--teal); border-color: var(--teal); }
+  button:hover:enabled { box-shadow: inset 0 0 0 1px currentColor; }
+  button:disabled { opacity: .54; cursor: default; }
+  :focus-visible { outline: 3px solid #186fd3; outline-offset: 3px; }
+  .muted, #action-status, #size-status { color: var(--muted); font-size: .88rem; }
+  #action-status { margin-top: .75rem; min-height: 1.4em; overflow-wrap: anywhere; }
+  [data-error="true"] { color: #9e2c23 !important; }
+  .metrics { display: grid; grid-template-columns: 1fr 1fr; margin: 1rem 0; gap: .75rem; }
+  .metric { background: #eef5e9; padding: .7rem .85rem; border-radius: .5rem; }
+  .metric strong { display: block; font-size: 1.7rem; line-height: 1.2; font-variant-numeric: tabular-nums; }
+  .table-wrap { overflow: auto; max-height: 26rem; }
+  table { width: 100%; border-collapse: collapse; text-align: left; font-size: .84rem; }
+  th { position: sticky; top: 0; background: #f6f8f3; color: var(--muted); font-weight: 650; }
+  td, th { padding: .5rem; border-bottom: 1px solid var(--edge); }
+  td:first-child { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+  td.empty { font-family: inherit; color: var(--muted); }
+  .time { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .bars { display: grid; gap: .8rem; margin-block: .9rem; }
+  .bar-row { font-size: .87rem; }
+  .track { margin-top: .28rem; height: .85rem; background: #edf1ea; border-radius: 1rem; overflow: hidden; }
+  .fill { display: block; width: 0; height: 100%; border-radius: inherit; background: #728b80; }
+  .bar-row + .bar-row .fill { background: var(--teal); }
+  .bytes { font-variant-numeric: tabular-nums; }
+  details { margin-top: .85rem; font-size: .86rem; }
+  summary { color: var(--teal); font-weight: 650; cursor: pointer; }
+  #chunk-list { margin: .45rem 0 0; padding: 0; list-style: none; }
+  #chunk-list li { padding: .25rem 0; border-top: 1px solid var(--edge); }
+  @media (max-width: 50rem) { .dashboard { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 29rem) {
+    .wrap { width: min(100% - 1rem, 72rem); }
+    header .wrap { padding-block: 1.8rem 1.4rem; }
+    .panel { padding: .8rem; }
+    td, th { padding: .4rem .3rem; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1>Keel WASM split demo</h1>
+    <p>Capture a report workspace session and see which chunks can wait.</p>
+  </div>
+</header>
+<main class="wrap">
+  <section class="panel" aria-labelledby="actions-title">
+    <div class="row">
+      <h2 id="actions-title">Report workspace</h2>
+      <button type="button" id="reset" disabled>Reset trace</button>
+    </div>
+    <div class="actions">
+      <button type="button" id="boot" class="primary" disabled>Boot</button>
+      <button type="button" id="open-editor" disabled>Open Editor</button>
+      <button type="button" id="run-export" disabled>Run Export</button>
+    </div>
+    <p id="action-status" role="status">Loading the traced WASM module…</p>
+  </section>
+
+  <div class="dashboard">
+    <section class="panel" aria-labelledby="trace-title">
+      <div class="row">
+        <h2 id="trace-title">First-touch trace</h2>
+        <button type="button" id="download" disabled>Export keel-wasm-trace.json</button>
+      </div>
+      <div class="metrics">
+        <div class="metric"><strong id="hits">—</strong><span class="muted">Functions called</span></div>
+        <div class="metric"><strong id="cold">—</strong><span class="muted">Cold code by function bytes</span></div>
+      </div>
+      <div class="table-wrap">
+        <table aria-labelledby="trace-title">
+          <thead>
+            <tr><th scope="col">Function</th><th scope="col">Package</th><th scope="col">Phase</th><th scope="col" class="time">Time</th></tr>
+          </thead>
+          <tbody id="hit-list"><tr><td colspan="4" class="empty">Run Boot to record the first call.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="sizes-title">
+      <div class="row">
+        <h2 id="sizes-title">Chunk size comparison</h2>
+        <button type="button" id="refresh-sizes">Refresh sizes</button>
+      </div>
+      <p class="muted">Raw WASM bytes required at startup</p>
+      <div class="bars">
+        <div class="bar-row">
+          <div class="row"><span>Eager layered</span><strong id="eager-size" class="bytes">—</strong></div>
+          <div class="track" aria-hidden="true"><span id="eager-bar" class="fill"></span></div>
+        </div>
+        <div class="bar-row">
+          <div class="row"><span>Profile-guided split</span><strong id="split-size" class="bytes">—</strong></div>
+          <div class="track" aria-hidden="true"><span id="split-bar" class="fill"></span></div>
+        </div>
+      </div>
+      <p id="size-status" role="status">Measuring artifacts…</p>
+      <details id="chunks" hidden>
+        <summary>Profile-guided chunk sizes</summary>
+        <ul id="chunk-list"></ul>
+      </details>
+    </section>
+  </div>
+</main>
+<script type="module">
+  import {createTraceRecorder} from "./std/wasm/loader/keel-trace-recorder.mjs"
+
+  const byId = id => document.getElementById(id)
+  const count = new Intl.NumberFormat()
+  const bytes = value => `${count.format(value)} B`
+  const phaseLabels = {boot: "Boot", open_editor: "Open Editor", export_report: "Run Export"}
+  const status = byId("action-status")
+  const boot = byId("boot")
+  const editor = byId("open-editor")
+  const exporter = byId("run-export")
+  const download = byId("download")
+  const reset = byId("reset")
+  const hitList = byId("hit-list")
+  let symbols, functions, wasm, trace, browserTrace, totalCodeBytes
+  let booted = false
+
+  async function read(url) {
+    const response = await fetch(url)
+    if (!response.ok) throw Error(`${url} returned HTTP ${response.status}`)
+    return response
+  }
+
+  function renderTrace() {
+    const {hits} = JSON.parse(trace.exportTrace())
+    let touchedBytes = 0
+    const rows = hits.map(hit => {
+      const symbol = functions.get(hit.fn_id)
+      touchedBytes += symbol?.raw_bytes ?? 0
+      const row = document.createElement("tr")
+      row.insertCell().textContent = symbol?.name ?? `Function ${hit.fn_id}`
+      row.insertCell().textContent = symbol?.package ?? "—"
+      row.insertCell().textContent = phaseLabels[hit.phase] ?? hit.phase
+      const time = row.insertCell()
+      time.className = "time"
+      time.textContent = `${hit.first_call_ms.toFixed(2)} ms`
+      return row
+    })
+    hitList.replaceChildren(...rows)
+    if (!rows.length) {
+      const cell = hitList.insertRow().insertCell()
+      cell.colSpan = 4
+      cell.className = "empty"
+      cell.textContent = "Run Boot to record the first call."
+    }
+    byId("hits").textContent = `${count.format(hits.length)} / ${count.format(functions.size)}`
+    byId("cold").textContent = totalCodeBytes
+      ? `${(100 * (totalCodeBytes - touchedBytes) / totalCodeBytes).toFixed(1)}%` : "—"
+    download.disabled = !booted
+  }
+
+  function setReady() {
+    booted = false
+    boot.disabled = false
+    editor.disabled = exporter.disabled = true
+    status.dataset.error = "false"
+    status.textContent = "The traced module is ready. Start with Boot."
+    renderTrace()
+  }
+
+  function dispatch(phase, action, argument, describe) {
+    try {
+      const memory = new DataView(wasm.memory.buffer)
+      memory.setBigInt64(32, action, true)
+      memory.setBigInt64(40, argument, true)
+      trace.markPhase(phase)
+      const result = wasm.keel_fn_main()
+      if (wasm.keel_wasm_trace_overflowed()) throw Error("The trace runtime ran out of function IDs.")
+      booted = true
+      boot.disabled = true
+      editor.disabled = exporter.disabled = false
+      status.dataset.error = "false"
+      status.textContent = describe(result)
+      renderTrace()
+    } catch (error) {
+      status.dataset.error = "true"
+      status.textContent = error.message
+      download.disabled = true
+    }
+  }
+
+  function newRecorder() {
+    trace = createTraceRecorder({symbols})
+    browserTrace = trace.installBrowserGlobal()
+  }
+
+  async function start() {
+    try {
+      const [metadata, module] = await Promise.all([
+        read("./dist/trace.wasm.symbols.json").then(response => response.json()),
+        WebAssembly.compileStreaming(read("./dist/trace.wasm")),
+      ])
+      symbols = metadata
+      functions = new Map(symbols.functions.map(fn => [fn.fn_id, fn]))
+      totalCodeBytes = symbols.functions.reduce((sum, fn) => sum + fn.raw_bytes, 0)
+      newRecorder()
+      // Resolve imports through the current recorder so a reset starts a new session.
+      wasm = (await WebAssembly.instantiate(module, {
+        "keel:trace": {hit: (...args) => trace.imports()["keel:trace"].hit(...args)},
+      })).exports
+      reset.disabled = false
+      setReady()
+    } catch (error) {
+      status.dataset.error = "true"
+      status.textContent = `Unable to load the trace build. ${error.message}`
+    }
+  }
+
+  boot.addEventListener("click", () => dispatch("boot", 0n, 0n, value => `Loaded ${value} report sections.`))
+  editor.addEventListener("click", () => dispatch("open_editor", 1n, 72n, value => `Editor preview uses ${value} wrapped lines.`))
+  exporter.addEventListener("click", () => dispatch("export_report", 2n, 0n,
+    value => `CSV report checksum 0x${value.toString(16).padStart(8, "0")}.`))
+  reset.addEventListener("click", () => {
+    wasm.keel_wasm_trace_reset()
+    newRecorder()
+    setReady()
+    boot.focus()
+  })
+  download.addEventListener("click", () => browserTrace.downloadTrace())
+
+  async function readLayout(path) {
+    const response = await fetch(path)
+    if (response.status === 404) return null
+    if (!response.ok) throw Error(`${path} returned HTTP ${response.status}`)
+    const map = await response.json()
+    const firstLoad = new Set([map.entry, ...(map.preload[map.entry] ?? [])])
+    const chunks = await Promise.all(Object.entries(map.imports).map(async ([id, file]) => {
+      const result = await fetch(new URL(file, response.url), {method: "HEAD"})
+      const length = result.headers.get("Content-Length")
+      const size = Number(length)
+      if (!result.ok || length === null || !Number.isSafeInteger(size) || size < 0) {
+        throw Error(`Cannot measure ${file}.`)
+      }
+      return {name: id.slice(5, id.lastIndexOf("@")), size, initial: firstLoad.has(id)}
+    }))
+    return {chunks, initial: chunks.reduce((sum, chunk) => sum + (chunk.initial ? chunk.size : 0), 0)}
+  }
+
+  async function refreshSizes() {
+    const button = byId("refresh-sizes")
+    const message = byId("size-status")
+    button.disabled = true
+    message.dataset.error = "false"
+    message.textContent = "Measuring artifacts…"
+    try {
+      const [eager, split] = await Promise.all([
+        readLayout("./dist/eager/importmap.json"),
+        readLayout("./dist/split/importmap.json"),
+      ])
+      const max = Math.max(1, eager?.initial ?? 0, split?.initial ?? 0)
+      for (const [label, layout] of [["eager", eager], ["split", split]]) {
+        byId(`${label}-size`).textContent = layout ? bytes(layout.initial) : "—"
+        byId(`${label}-bar`).style.width = `${layout ? layout.initial / max * 100 : 0}%`
+      }
+      byId("chunks").hidden = !split
+      if (eager && split) {
+        const change = eager.initial - split.initial
+        message.textContent = change === 0 ? "The two builds have the same startup size."
+          : `${bytes(Math.abs(change))} ${change > 0 ? "fewer" : "more"} at startup after splitting.`
+      } else {
+        message.textContent = eager
+          ? "Apply the split plan, then refresh sizes to measure it."
+          : "Build the eager layered artifacts to establish the baseline."
+      }
+      const rows = (split?.chunks ?? []).map(chunk => {
+        const row = document.createElement("li")
+        row.textContent = `${chunk.name} · ${bytes(chunk.size)} · ${chunk.initial ? "Startup" : "Deferred"}`
+        return row
+      })
+      byId("chunk-list").replaceChildren(...rows)
+    } catch (error) {
+      message.dataset.error = "true"
+      message.textContent = error.message
+    } finally {
+      button.disabled = false
+    }
+  }
+
+  byId("refresh-sizes").addEventListener("click", refreshSizes)
+  start()
+  refreshSizes()
+</script>
+</body>
+</html>
