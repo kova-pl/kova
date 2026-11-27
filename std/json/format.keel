@@ -1,0 +1,116 @@
+//! JSON validation, minification, and pretty printing.
+
+package std.json
+
+import std.internal.rt
+import builder
+import cursor
+import document
+
+fn json_write_compact(buffer: i64, source: String, data: JsonData) -> void {
+    if data.kind == JsonKind.Object || data.kind == JsonKind.Array {
+        let object = data.kind == JsonKind.Object
+        unsafe { keel_buf_push_byte(buffer, if object { 123 } else { 91 }) }
+        let mut cursor = data.children
+        let mut first = true
+        while cursor.len > 0 {
+            let member = cursor[0]
+            if !first {
+                unsafe { keel_buf_push_byte(buffer, 44) }
+            }
+            first = false
+            if object {
+                json_write_span(buffer, source, member.key)
+                unsafe { keel_buf_push_byte(buffer, 58) }
+            }
+            json_write_compact(buffer, source, member.value)
+            cursor = member.next
+        }
+        unsafe { keel_buf_push_byte(buffer, if object { 125 } else { 93 }) }
+        return
+    }
+    json_write_span(buffer, source, data.span)
+}
+
+fn json_write_indent(buffer: i64, depth: i64, indent_spaces: i64) -> void {
+    let spaces = if indent_spaces < 0 { 0 } else { indent_spaces }
+    let mut remaining = depth * spaces
+    while remaining > 0 {
+        unsafe { keel_buf_push_byte(buffer, 32) }
+        remaining -= 1
+    }
+}
+
+fn json_write_pretty_value(buffer: i64, source: String, data: JsonData, depth: i64, indent_spaces: i64) -> void {
+    if data.kind != JsonKind.Object && data.kind != JsonKind.Array {
+        json_write_span(buffer, source, data.span)
+        return
+    }
+    let object = data.kind == JsonKind.Object
+    unsafe { keel_buf_push_byte(buffer, if object { 123 } else { 91 }) }
+    if data.children.len == 0 {
+        unsafe { keel_buf_push_byte(buffer, if object { 125 } else { 93 }) }
+        return
+    }
+    unsafe { keel_buf_push_byte(buffer, 10) }
+    let mut cursor = data.children
+    let mut first = true
+    while cursor.len > 0 {
+        let member = cursor[0]
+        if !first {
+            unsafe {
+                keel_buf_push_byte(buffer, 44)
+                keel_buf_push_byte(buffer, 10)
+            }
+        }
+        first = false
+        json_write_indent(buffer, depth + 1, indent_spaces)
+        if object {
+            json_write_span(buffer, source, member.key)
+            unsafe {
+                keel_buf_push_byte(buffer, 58)
+                keel_buf_push_byte(buffer, 32)
+            }
+        }
+        json_write_pretty_value(buffer, source, member.value, depth + 1, indent_spaces)
+        cursor = member.next
+    }
+    unsafe { keel_buf_push_byte(buffer, 10) }
+    json_write_indent(buffer, depth, indent_spaces)
+    unsafe { keel_buf_push_byte(buffer, if object { 125 } else { 93 }) }
+}
+
+pub fn json_valid(text: String) -> bool {
+    return match json_document(text) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+pub fn json_minify(text: String) -> Result[String, JsonDecodeErr] {
+    let root = json_document(text) catch |error| {
+        return Err(json_decode_from_path(error))
+    }
+    let buffer = unsafe { keel_buf_new() }
+    json_builder_require(buffer != 0, "out of memory minifying JSON")
+    defer { unsafe { keel_buf_free(buffer) } }
+    json_write_compact(buffer, text, root)
+    return Ok(unsafe { keel_buf_as_str(buffer) } ++ "")
+}
+
+pub fn json_pretty(text: String, indent_spaces: i64) -> Result[String, JsonDecodeErr] {
+    // The parser caps nesting at 64 levels, so bounding the per-level indent
+    // also bounds total whitespace expansion.
+    if indent_spaces > 64 {
+        return Err(JsonDecodeErr.InvalidSyntax)
+    }
+    let root = json_document(text) catch |error| {
+        return Err(json_decode_from_path(error))
+    }
+    let buffer = unsafe { keel_buf_new() }
+    json_builder_require(buffer != 0, "out of memory formatting JSON")
+    defer { unsafe { keel_buf_free(buffer) } }
+    json_write_pretty_value(buffer, text, root, 0, indent_spaces)
+    unsafe { keel_buf_push_byte(buffer, 10) }
+    return Ok(unsafe { keel_buf_as_str(buffer) } ++ "")
+}

@@ -1,0 +1,419 @@
+//! JSON document scanning and reusable merge-patch documents.
+
+package std.json
+
+import std.internal.rt
+import builder
+
+// Structured diagnostics for the document APIs. Offsets are zero-based bytes
+// in the document, except for malformed path expressions.
+pub struct JsonPathError {
+    pub path: String,
+    pub offset: i64,
+    pub reason: String,
+}
+
+impl JsonPathError {
+    pub fn message(self) -> String {
+        return self.path ++ ": " ++ self.reason
+    }
+}
+
+enum JsonKind {
+    Null,
+    Bool,
+    Integer,
+    Number,
+    String,
+    Object,
+    Array,
+}
+
+struct JsonSpan {
+    start: i64,
+    end: i64,
+}
+
+struct JsonData {
+    span: JsonSpan,
+    kind: JsonKind,
+    children: []mut JsonMember,
+}
+
+struct JsonMember {
+    key: JsonSpan,
+    value: JsonData,
+    next: []mut JsonMember,
+}
+
+struct JsonPathStep {
+    source: String,
+    key: JsonSpan,
+    index: i64,
+    parent: []JsonPathStep,
+}
+
+fn json_byte(source: String, pos: i64) -> i64 {
+    return unsafe { keel_str_byte_at(source, pos) }
+}
+
+fn json_name_start(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+}
+
+fn json_name_char(ch: i64) -> bool {
+    return json_name_start(ch) || is_digit(ch)
+}
+
+fn json_span_text(source: String, span: JsonSpan) -> String {
+    return unsafe { keel_str_slice_cstr(source, span.start, span.end) }
+}
+
+fn json_path_text(path: []JsonPathStep) -> String {
+    if path.len == 0 { return "$" }
+    let step = path[0]
+    let parent = json_path_text(step.parent)
+    if step.index >= 0 { return f"{parent}[{step.index}]" }
+    let start = step.key.start + 1
+    let end = step.key.end - 1
+    if start < end && json_name_start(json_byte(step.source, start)) {
+        let mut pos = start + 1
+        while pos < end && json_name_char(json_byte(step.source, pos)) { pos += 1 }
+        if pos == end {
+            return parent ++ "." ++ json_span_text(step.source, JsonSpan { start: start, end: end })
+        }
+    }
+    return parent ++ "[" ++ json_span_text(step.source, step.key) ++ "]"
+}
+
+fn json_error(path: []JsonPathStep, offset: i64, reason: String) -> JsonPathError {
+    return JsonPathError { path: json_path_text(path), offset: offset, reason: reason }
+}
+
+struct JsonChar {
+    code: i64,
+    end: i64,
+}
+
+fn json_hex_quad(source: JsonInput, start: i64) -> i64 {
+    let mut code = 0
+    let mut pos = start
+    while pos < start + 4 {
+        let ch = source.byte(pos)
+        let digit = if is_digit(ch) { ch - 48 }
+            else if ch >= 65 && ch <= 70 { ch - 55 }
+            else if ch >= 97 && ch <= 102 { ch - 87 }
+            else { -1 }
+        if digit < 0 { return -1 }
+        code = code * 16 + digit
+        pos += 1
+    }
+    return code
+}
+
+// Decode one JSON string scalar. A negative code marks invalid input.
+fn json_string_char(source: JsonInput, pos: i64) -> JsonChar {
+    let first = source.byte(pos)
+    let invalid = JsonChar { code: -1, end: pos }
+    if first < 32 { return invalid }
+    if first == 92 {
+        let escaped = source.byte(pos + 1)
+        if escaped == 117 {
+            let code = json_hex_quad(source, pos + 2)
+            if code < 0 || (code >= 56320 && code <= 57343) { return invalid }
+            if code < 55296 || code > 56319 { return JsonChar { code: code, end: pos + 6 } }
+            if source.byte(pos + 6) != 92 || source.byte(pos + 7) != 117 { return invalid }
+            let low = json_hex_quad(source, pos + 8)
+            if low < 56320 || low > 57343 { return invalid }
+            return JsonChar { code: 65536 + (code - 55296) * 1024 + low - 56320, end: pos + 12 }
+        }
+        let code = match escaped {
+            34 | 47 | 92 => escaped,
+            98 => 8,
+            102 => 12,
+            110 => 10,
+            114 => 13,
+            116 => 9,
+            _ => -1,
+        }
+        return JsonChar { code: code, end: pos + 2 }
+    }
+    if first < 128 { return JsonChar { code: first, end: pos + 1 } }
+    if first < 194 || first > 244 { return invalid }
+    let width = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+    let mut code = first & (127 >> width)
+    let mut i = 1
+    while i < width {
+        let byte = source.byte(pos + i)
+        if byte < 128 || byte > 191 { return invalid }
+        code = code * 64 + byte - 128
+        i += 1
+    }
+    if (width == 3 && code < 2048) || (width == 4 && code < 65536) ||
+        (code >= 55296 && code <= 57343) || code > 1114111 { return invalid }
+    return JsonChar { code: code, end: pos + width }
+}
+
+fn json_read_quoted(source: String, start: i64, path: []JsonPathStep) -> Result[JsonSpan, JsonPathError] {
+    let input = JsonInput.open(source)
+    let mut pos = start + 1
+    while true {
+        let byte = input.byte(pos)
+        if byte == 34 { return Ok(JsonSpan { start: start, end: pos + 1 }) }
+        if byte < 0 { return Err(json_error(path, pos, "unterminated string")) }
+        let scalar = json_string_char(input, pos)
+        if scalar.code < 0 { return Err(json_error(path, pos, "invalid string character or escape")) }
+        pos = scalar.end
+    }
+    return Err(json_error(path, pos, "unterminated string"))
+}
+
+// Names are compared as decoded scalars so different escape spellings agree.
+fn json_key_equal(left: String, a: JsonSpan, right: String, b: JsonSpan) -> bool {
+    let left_input = JsonInput.open(left)
+    let right_input = JsonInput.open(right)
+    let mut i = a.start + 1
+    let mut j = b.start + 1
+    while i < a.end - 1 && j < b.end - 1 {
+        let x = json_string_char(left_input, i)
+        let y = json_string_char(right_input, j)
+        if x.code != y.code { return false }
+        i = x.end
+        j = y.end
+    }
+    return i == a.end - 1 && j == b.end - 1
+}
+
+fn json_member(source: String, list: []mut JsonMember, name: String, key: JsonSpan) -> []mut JsonMember {
+    let mut entry = list
+    while entry.len > 0 {
+        let member = entry[0]
+        if json_key_equal(source, member.key, name, key) { return entry }
+        entry = member.next
+    }
+    return entry
+}
+
+fn json_atom(kind: JsonKind, start: i64, end: i64) -> JsonData {
+    return JsonData { span: JsonSpan { start: start, end: end }, kind: kind, children: [] }
+}
+
+struct JsonNumber {
+    end: i64,
+    integer: bool,
+    error: String,
+}
+
+fn json_scan_number(source: JsonInput, start: i64) -> JsonNumber {
+    let mut pos = start
+    if source.byte(pos) == 45 { pos += 1 }
+    if !is_digit(source.byte(pos)) {
+        return JsonNumber { end: pos, integer: false, error: "expected digit" }
+    }
+    if source.byte(pos) == 48 {
+        pos += 1
+        if is_digit(source.byte(pos)) {
+            return JsonNumber { end: pos, integer: false, error: "leading zero in number" }
+        }
+    } else {
+        while is_digit(source.byte(pos)) { pos += 1 }
+    }
+    let mut integer = true
+    if source.byte(pos) == 46 {
+        integer = false
+        pos += 1
+        if !is_digit(source.byte(pos)) {
+            return JsonNumber { end: pos, integer: false, error: "expected fractional digit" }
+        }
+        while is_digit(source.byte(pos)) { pos += 1 }
+    }
+    let ch = source.byte(pos)
+    if ch == 101 || ch == 69 {
+        integer = false
+        pos += 1
+        let sign = source.byte(pos)
+        if sign == 43 || sign == 45 { pos += 1 }
+        if !is_digit(source.byte(pos)) {
+            return JsonNumber { end: pos, integer: false, error: "expected exponent digit" }
+        }
+        while is_digit(source.byte(pos)) { pos += 1 }
+    }
+    return JsonNumber { end: pos, integer: integer, error: "" }
+}
+
+// Accumulate in the negative range so INT64_MIN never needs negating.
+fn json_integer(source: JsonInput, start: i64, end: i64) -> Result[i64, i64] {
+    let mut pos = start
+    let negative = source.byte(pos) == 45
+    if negative { pos += 1 }
+    let limit = if negative { -9223372036854775808 } else { -9223372036854775807 }
+    let mut value = 0
+    while pos < end {
+        let digit = source.byte(pos) - 48
+        if value < (limit + digit) / 10 { return Err(pos) }
+        value = value * 10 - digit
+        pos += 1
+    }
+    return Ok(if negative { value } else { -value })
+}
+
+fn json_read_number(source: String, start: i64, path: []JsonPathStep) -> Result[JsonData, JsonPathError] {
+    let number = json_scan_number(JsonInput.open(source), start)
+    if number.error != "" { return Err(json_error(path, number.end, number.error)) }
+    let kind = if number.integer { JsonKind.Integer } else { JsonKind.Number }
+    return Ok(json_atom(kind, start, number.end))
+}
+
+fn json_read_literal(source: String, start: i64, path: []JsonPathStep, literal: String, kind: JsonKind) -> Result[JsonData, JsonPathError] {
+    let mut i = 0
+    while i < literal.len {
+        if json_byte(source, start + i) != json_byte(literal, i) {
+            return Err(json_error(path, start + i, "invalid literal"))
+        }
+        i += 1
+    }
+    return Ok(json_atom(kind, start, start + i))
+}
+
+fn json_read_data(source: String, start: i64, path: []JsonPathStep, depth: i64) -> Result[JsonData, JsonPathError] {
+    let pos = json_skip_ws(source, start)
+    let ch = json_byte(source, pos)
+    if ch == 123 || ch == 91 {
+        if depth >= 64 { return Err(json_error(path, pos, "maximum nesting depth exceeded")) }
+        return json_read_children(source, pos, path, depth, ch == 123)
+    }
+    if ch == 34 {
+        let span = try json_read_quoted(source, pos, path)
+        return Ok(json_atom(JsonKind.String, span.start, span.end))
+    }
+    if ch == 45 || is_digit(ch) { return json_read_number(source, pos, path) }
+    if ch == 116 { return json_read_literal(source, pos, path, "true", JsonKind.Bool) }
+    if ch == 102 { return json_read_literal(source, pos, path, "false", JsonKind.Bool) }
+    if ch == 110 { return json_read_literal(source, pos, path, "null", JsonKind.Null) }
+    return Err(json_error(path, pos, "expected JSON value"))
+}
+
+fn json_read_children(source: String, start: i64, path: []JsonPathStep, depth: i64, object: bool) -> Result[JsonData, JsonPathError] {
+    let close = if object { 125 } else { 93 }
+    let kind = if object { JsonKind.Object } else { JsonKind.Array }
+    let mut pos = json_skip_ws(source, start + 1)
+    let mut children: []mut JsonMember = []
+    let mut tail: []mut JsonMember = []
+    let mut index = 0
+    if json_byte(source, pos) == close { return Ok(json_atom(kind, start, pos + 1)) }
+    while true {
+        let mut key = JsonSpan { start: 0, end: 0 }
+        let mut step = JsonPathStep { source: source, key: key, index: index, parent: path }
+        if object {
+            if json_byte(source, pos) != 34 { return Err(json_error(path, pos, "expected object key")) }
+            key = try json_read_quoted(source, pos, path)
+            step.key = key
+            step.index = -1
+            if json_member(source, children, source, key).len > 0 {
+                return Err(json_error([step], pos, "duplicate object key"))
+            }
+            pos = json_skip_ws(source, key.end)
+            if json_byte(source, pos) != 58 { return Err(json_error([step], pos, "expected ':'")) }
+            pos += 1
+        }
+        let child_path: []JsonPathStep = [step]
+        let value = try json_read_data(source, pos, child_path, depth + 1)
+        let entry: []mut JsonMember = [JsonMember { key: key, value: value, next: [] }]
+        if tail.len == 0 { children = entry } else { tail[0].next = entry }
+        tail = entry
+        index += 1
+        pos = json_skip_ws(source, value.span.end)
+        let delimiter = json_byte(source, pos)
+        if delimiter == close {
+            return Ok(JsonData { span: JsonSpan { start: start, end: pos + 1 }, kind: kind, children: children })
+        }
+        if delimiter != 44 { return Err(json_error(child_path, pos, "expected ',' or end of container")) }
+        pos = json_skip_ws(source, pos + 1)
+    }
+    return Err(json_error(path, pos, "expected end of container"))
+}
+
+fn json_document(source: String) -> Result[JsonData, JsonPathError] {
+    let root = try json_read_data(source, 0, [], 0)
+    let end = json_skip_ws(source, root.span.end)
+    if end != source.len { return Err(json_error([], end, "trailing data")) }
+    return Ok(root)
+}
+
+pub struct JsonPatch {
+    source: String,
+    data: JsonData,
+}
+
+impl JsonPatch {
+    pub fn parse(source: String) -> Result[JsonPatch, JsonPathError] {
+        return Ok(JsonPatch { source: source, data: try json_document(source) })
+    }
+
+    pub fn apply(self, doc: String) -> Result[String, JsonPathError] {
+        let target = try json_document(doc)
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        json_write_patch(buffer, doc, target, self.source, self.data)
+        return Ok(unsafe { keel_buf_as_str(buffer) } ++ "")
+    }
+}
+
+fn json_write_span(buffer: i64, source: String, span: JsonSpan) -> void {
+    let base = string_base(source)
+    let size = unsafe { keel_str_byte_len(source) }
+    if span.start < 0 || span.start >= size {
+        return
+    }
+    let end = if span.end < size { span.end } else { size }
+    let mut pos = span.start
+    while pos < end {
+        unsafe { keel_buf_push_byte(buffer, ptr_load[u8](base, pos) as i64) }
+        pos += 1
+    }
+}
+
+fn json_write_key(buffer: i64, source: String, key: JsonSpan, comma: bool) -> void {
+    if comma { unsafe { keel_buf_push_byte(buffer, 44) } }
+    json_write_span(buffer, source, key)
+    unsafe { keel_buf_push_byte(buffer, 58) }
+}
+
+fn json_write_patch(buffer: i64, doc: String, target: JsonData, source: String, patch: JsonData) -> void {
+    if patch.kind != JsonKind.Object {
+        json_write_span(buffer, source, patch.span)
+        return
+    }
+    unsafe { keel_buf_push_byte(buffer, 123) }
+    let original = if target.kind == JsonKind.Object { target.children } else { json_atom(JsonKind.Null, 0, 0).children }
+    let mut cursor = original
+    let mut comma = false
+    while cursor.len > 0 {
+        let member = cursor[0]
+        let change = json_member(source, patch.children, doc, member.key)
+        if change.len == 0 {
+            json_write_key(buffer, doc, member.key, comma)
+            json_write_span(buffer, doc, member.value.span)
+            comma = true
+        } else {
+            let value = change[0].value
+            if value.kind != JsonKind.Null {
+                json_write_key(buffer, doc, member.key, comma)
+                json_write_patch(buffer, doc, member.value, source, value)
+                comma = true
+            }
+        }
+        cursor = member.next
+    }
+    cursor = patch.children
+    while cursor.len > 0 {
+        let member = cursor[0]
+        if member.value.kind != JsonKind.Null && json_member(doc, original, source, member.key).len == 0 {
+            json_write_key(buffer, source, member.key, comma)
+            json_write_patch(buffer, doc, json_atom(JsonKind.Null, 0, 0), source, member.value)
+            comma = true
+        }
+        cursor = member.next
+    }
+    unsafe { keel_buf_push_byte(buffer, 125) }
+}

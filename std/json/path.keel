@@ -1,0 +1,350 @@
+//! JSON path lookup and typed value access.
+
+package std.json
+
+import std.internal.rt
+import builder
+import document
+import cursor
+
+// The looked-up value keeps its source spelling and location.
+pub struct JsonNode {
+    source: String,
+    data: JsonData,
+    path: String,
+}
+
+impl JsonNode {
+    pub fn raw(self) -> String {
+        return json_span_text(self.source, self.data.span)
+    }
+
+    pub fn is_null(self) -> bool {
+        return self.data.kind == JsonKind.Null
+    }
+
+    pub fn as_i64(self) -> Result[i64, JsonPathError] {
+        let pos = self.data.span.start
+        if self.data.kind != JsonKind.Integer {
+            return Err(JsonPathError { path: self.path, offset: pos, reason: "expected integer" })
+        }
+        let value = json_integer(JsonInput.open(self.source), pos, self.data.span.end) catch |offset| {
+            return Err(JsonPathError { path: self.path, offset: offset, reason: "integer out of range" })
+        }
+        return Ok(value)
+    }
+
+    pub fn as_bool(self) -> Result[bool, JsonPathError] {
+        let pos = self.data.span.start
+        if self.data.kind != JsonKind.Bool {
+            return Err(JsonPathError { path: self.path, offset: pos, reason: "expected boolean" })
+        }
+        return Ok(json_byte(self.source, pos) == 116)
+    }
+
+    pub fn as_string(self) -> Result[String, JsonPathError] {
+        let start = self.data.span.start
+        if self.data.kind != JsonKind.String {
+            return Err(JsonPathError { path: self.path, offset: start, reason: "expected string" })
+        }
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        let input = JsonInput.open(self.source)
+        let mut pos = start + 1
+        while pos < self.data.span.end - 1 {
+            let scalar = json_string_char(input, pos)
+            if scalar.code == 0 {
+                return Err(JsonPathError { path: self.path, offset: pos, reason: "string contains NUL" })
+            }
+            json_push_scalar(buffer, scalar.code)
+            pos = scalar.end
+        }
+        return Ok(unsafe { keel_buf_as_str(buffer) } ++ "")
+    }
+}
+
+
+fn json_lookup_error(path: String, end: i64, offset: i64, reason: String) -> JsonPathError {
+    let prefix = json_span_text(path, JsonSpan { start: 0, end: end })
+    return JsonPathError { path: prefix, offset: offset, reason: reason }
+}
+
+// Supports root $, .identifier, [zero-based index], and ["quoted keys"].
+pub fn json_get_path(doc: String, path: String) -> Result[JsonNode, JsonPathError] {
+    let mut data = try json_document(doc)
+    if json_byte(path, 0) != 36 { return Err(json_lookup_error(path, path.len, 0, "expected '$'")) }
+    let mut pos = 1
+    while pos < path.len {
+        let start = pos
+        let marker = json_byte(path, pos)
+        pos += 1
+        let mut key = JsonSpan { start: 0, end: 0 }
+        let mut name = path
+        let mut index = -1
+        if marker == 46 {
+            let first = pos
+            if !json_name_start(json_byte(path, pos)) {
+                return Err(json_lookup_error(path, path.len, pos, "expected field name"))
+            }
+            while json_name_char(json_byte(path, pos)) { pos += 1 }
+            name = "\"" ++ json_span_text(path, JsonSpan { start: first, end: pos }) ++ "\""
+            key = JsonSpan { start: 0, end: name.len }
+        } else if marker == 91 {
+            if json_byte(path, pos) == 34 {
+                key = json_read_quoted(path, pos, []) catch |error| {
+                    return Err(json_lookup_error(path, path.len, error.offset, error.reason))
+                }
+                pos = key.end
+            } else {
+                if !is_digit(json_byte(path, pos)) {
+                    return Err(json_lookup_error(path, path.len, pos, "expected array index or quoted key"))
+                }
+                index = 0
+                while is_digit(json_byte(path, pos)) {
+                    let digit = json_byte(path, pos) - 48
+                    if index > (9223372036854775807 - digit) / 10 {
+                        return Err(json_lookup_error(path, path.len, pos, "array index out of range"))
+                    }
+                    index = index * 10 + digit
+                    pos += 1
+                }
+            }
+            if json_byte(path, pos) != 93 { return Err(json_lookup_error(path, path.len, pos, "expected ']'")) }
+            pos += 1
+        } else {
+            return Err(json_lookup_error(path, path.len, start, "expected '.' or '['"))
+        }
+        let offset = data.span.start
+        if index < 0 {
+            if data.kind != JsonKind.Object { return Err(json_lookup_error(path, start, offset, "expected object")) }
+            let member = json_member(doc, data.children, name, key)
+            if member.len == 0 { return Err(json_lookup_error(path, pos, offset, "field not found")) }
+            data = member[0].value
+        } else {
+            if data.kind != JsonKind.Array { return Err(json_lookup_error(path, start, offset, "expected array")) }
+            let mut member = data.children
+            while member.len > 0 && index > 0 {
+                member = member[0].next
+                index -= 1
+            }
+            if member.len == 0 { return Err(json_lookup_error(path, pos, offset, "array index out of range")) }
+            data = member[0].value
+        }
+    }
+    return Ok(JsonNode { source: doc, data: data, path: path })
+}
+
+// A parsed RFC 7396 merge patch, reusable across documents.
+
+fn json_path_index(segment: String) -> Option[i64] {
+    let size = unsafe { keel_str_byte_len(segment) }
+    if size == 0 {
+        return None
+    }
+    let mut value = 0
+    let mut index = 0
+    while index < size {
+        let ch = unsafe { keel_str_byte_at(segment, index) }
+        if !is_digit(ch) {
+            return None
+        }
+        let digit = ch - 48
+        if value > (9223372036854775807 - digit) / 10 {
+            return None
+        }
+        value = value * 10 + digit
+        index += 1
+    }
+    return Some(value)
+}
+
+fn json_object_path_member(source: String, data: JsonData, name: String) -> []mut JsonMember {
+    let buffer = unsafe { keel_buf_new() }
+    json_builder_require(buffer != 0, "out of memory looking up a JSON path")
+    defer { unsafe { keel_buf_free(buffer) } }
+    json_push_escaped(buffer, name)
+    let key = unsafe { keel_buf_as_str(buffer) }
+    return json_member(source, data.children, key, JsonSpan { start: 0, end: unsafe { keel_str_byte_len(key) } })
+}
+
+fn json_array_path_member(data: JsonData, index: i64) -> []mut JsonMember {
+    let mut member = data.children
+    let mut remaining = index
+    while member.len > 0 && remaining > 0 {
+        member = member[0].next
+        remaining -= 1
+    }
+    return member
+}
+
+fn json_path_step(source: String, data: JsonData, name: String) -> Result[Option[JsonData], JsonDecodeErr] {
+    if data.kind == JsonKind.Object {
+        let member = json_object_path_member(source, data, name)
+        if member.len == 0 {
+            return Ok(None)
+        }
+        return Ok(Some(member[0].value))
+    }
+    if data.kind == JsonKind.Array {
+        let index = json_path_index(name) orelse { return Err(JsonDecodeErr.InvalidSyntax) }
+        let member = json_array_path_member(data, index)
+        if member.len == 0 {
+            return Ok(None)
+        }
+        return Ok(Some(member[0].value))
+    }
+    return Ok(None)
+}
+
+fn json_lookup_dot(source: String, root: JsonData, path: String) -> Result[Option[JsonData], JsonDecodeErr] {
+    let size = unsafe { keel_str_byte_len(path) }
+    if size == 0 {
+        return Ok(Some(root))
+    }
+    let mut data = root
+    let mut pos = 0
+    if unsafe { keel_str_byte_at(path, 0) } == 36 {
+        pos = 1
+        if pos < size && unsafe { keel_str_byte_at(path, pos) } == 46 {
+            pos += 1
+        }
+        if pos == size {
+            return Ok(Some(root))
+        }
+    }
+    while pos < size {
+        let start = pos
+        while pos < size && unsafe { keel_str_byte_at(path, pos) } != 46 {
+            pos += 1
+        }
+        if pos == start {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+        let segment = unsafe { keel_str_slice_cstr(path, start, pos) }
+        let next = try json_path_step(source, data, segment)
+        data = next orelse { return Ok(None) }
+        if pos < size {
+            pos += 1
+            if pos == size {
+                return Err(JsonDecodeErr.InvalidSyntax)
+            }
+        }
+    }
+    return Ok(Some(data))
+}
+
+fn json_pointer_segment(path: String, start: i64, end: i64) -> Result[String, JsonDecodeErr] {
+    let buffer = unsafe { keel_buf_new() }
+    json_builder_require(buffer != 0, "out of memory decoding a JSON pointer")
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut pos = start
+    while pos < end {
+        let ch = unsafe { keel_str_byte_at(path, pos) }
+        if ch == 126 {
+            if pos + 1 >= end {
+                return Err(JsonDecodeErr.InvalidSyntax)
+            }
+            let escaped = unsafe { keel_str_byte_at(path, pos + 1) }
+            if escaped == 48 {
+                unsafe { keel_buf_push_byte(buffer, 126) }
+            } else if escaped == 49 {
+                unsafe { keel_buf_push_byte(buffer, 47) }
+            } else {
+                return Err(JsonDecodeErr.InvalidSyntax)
+            }
+            pos += 2
+        } else {
+            unsafe { keel_buf_push_byte(buffer, ch) }
+            pos += 1
+        }
+    }
+    return Ok(unsafe { keel_buf_as_str(buffer) } ++ "")
+}
+
+fn json_lookup_pointer(source: String, root: JsonData, path: String) -> Result[Option[JsonData], JsonDecodeErr] {
+    let size = unsafe { keel_str_byte_len(path) }
+    if size == 0 {
+        return Ok(Some(root))
+    }
+    if unsafe { keel_str_byte_at(path, 0) } != 47 {
+        return Err(JsonDecodeErr.InvalidSyntax)
+    }
+    let mut data = root
+    let mut pos = 1
+    while true {
+        let start = pos
+        while pos < size && unsafe { keel_str_byte_at(path, pos) } != 47 {
+            pos += 1
+        }
+        let segment = try json_pointer_segment(path, start, pos)
+        let next = try json_path_step(source, data, segment)
+        data = next orelse { return Ok(None) }
+        if pos == size {
+            return Ok(Some(data))
+        }
+        pos += 1
+    }
+    return Ok(None)
+}
+
+fn json_get_data(text: String, path: String) -> Result[Option[JsonData], JsonDecodeErr] {
+    let root = json_document(text) catch |error| {
+        return Err(json_decode_from_path(error))
+    }
+    let size = unsafe { keel_str_byte_len(path) }
+    if size == 0 || path == "$" {
+        return Ok(Some(root))
+    }
+    if unsafe { keel_str_byte_at(path, 0) } == 47 {
+        return json_lookup_pointer(text, root, path)
+    }
+    return json_lookup_dot(text, root, path)
+}
+
+pub fn json_get_raw(text: String, path: String) -> Result[Option[String], JsonDecodeErr] {
+    let found = try json_get_data(text, path)
+    let data = found orelse { return Ok(None) }
+    return Ok(Some(json_span_text(text, data.span)))
+}
+
+fn json_get_node(text: String, path: String) -> Result[Option[JsonNode], JsonDecodeErr] {
+    let found = try json_get_data(text, path)
+    let data = found orelse { return Ok(None) }
+    return Ok(Some(JsonNode { source: text, data: data, path: path }))
+}
+
+pub fn json_get_string(text: String, path: String) -> Result[Option[String], JsonDecodeErr] {
+    let found = try json_get_node(text, path)
+    let node = found orelse { return Ok(None) }
+    if node.is_null() {
+        return Ok(None)
+    }
+    let value = node.as_string() catch |_| {
+        return Err(JsonDecodeErr.TypeMismatch)
+    }
+    return Ok(Some(value))
+}
+
+pub fn json_get_i64(text: String, path: String) -> Result[Option[i64], JsonDecodeErr] {
+    let found = try json_get_node(text, path)
+    let node = found orelse { return Ok(None) }
+    if node.is_null() {
+        return Ok(None)
+    }
+    let value = node.as_i64() catch |_| {
+        return Err(JsonDecodeErr.TypeMismatch)
+    }
+    return Ok(Some(value))
+}
+
+pub fn json_get_bool(text: String, path: String) -> Result[Option[bool], JsonDecodeErr] {
+    let found = try json_get_node(text, path)
+    let node = found orelse { return Ok(None) }
+    if node.is_null() {
+        return Ok(None)
+    }
+    let value = node.as_bool() catch |_| {
+        return Err(JsonDecodeErr.TypeMismatch)
+    }
+    return Ok(Some(value))
+}
