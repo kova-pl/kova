@@ -226,10 +226,20 @@ void test_all_primitives_and_parity() {
               "GTK accessible heading role mismatch");
         check(host.native_accessible_role(overlay) == GTK_ACCESSIBLE_ROLE_DIALOG,
               "GTK accessible dialog role mismatch");
+        check(gtk_accessible_get_accessible_role(GTK_ACCESSIBLE(host.native_widget(text))) ==
+                  GTK_ACCESSIBLE_ROLE_HEADING,
+              "GTK widget accessible role was not applied");
         check(host.native_render_node(canvas) != nullptr,
               "repaint boundary has no retained GSK render node");
         check(host.native_text_measurement(text).width > 0,
               "Pango native text measurement is empty");
+        check(gtk_widget_has_css_class(host.native_widget(view), "order-toolbar"),
+              "LinuxProps CSS class was not applied");
+        host.set_linux_props(view, {"secondary-panel"});
+        check(!gtk_widget_has_css_class(host.native_widget(view), "order-toolbar") &&
+                  gtk_widget_has_css_class(host.native_widget(view), "secondary-panel"),
+              "LinuxProps CSS replacement did not update the GTK widget");
+        host.set_linux_props(view, {"order-toolbar"});
         host.shutdown_native();
     } else {
         std::cout << "GTK4 native widgets skipped: " << native_error << '\n';
