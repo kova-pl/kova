@@ -1989,23 +1989,31 @@ static void test_local_gc_exact_island_edges() {
     struct Edges {
         const void* foreign_mut;
         const void* foreign_frozen;
+        const void* boundary_frozen;
         const void* interior;
         const void* declared_frozen;
     };
     static constexpr uint32_t offsets[] = {
-        offsetof(Edges, foreign_mut), offsetof(Edges, foreign_frozen), offsetof(Edges, interior),
+        offsetof(Edges, foreign_mut), offsetof(Edges, foreign_frozen),
+        offsetof(Edges, boundary_frozen), offsetof(Edges, interior),
     };
     static constexpr keel_type_trace_info_t trace = {
-        "Edges", sizeof(Edges), alignof(Edges), 3, offsets, 1,
+        "Edges", sizeof(Edges), alignof(Edges), 4, offsets, 1,
     };
     const auto before = keel_global_chunk_pool_stats().checked_out;
     auto* gc = keel_local_gc_create(KEEL_CHUNK_SIZE);
     auto* foreign = keel_local_gc_create(KEEL_CHUNK_SIZE);
-    auto* source = keel_island_create(KEEL_CHUNK_SIZE);
+    auto* source = keel_island_create(4 * KEEL_CHUNK_SIZE);
     auto* leaf = keel_island_create(KEEL_CHUNK_SIZE);
     check(gc && foreign && source && leaf, "allocate GC managers and frozen DAG");
     auto* frozen = static_cast<uint64_t*>(keel_chunk_mgr_alloc(source->chunk_mgr, sizeof(uint64_t)).ptr);
-    check(frozen, "allocate a frozen root");
+    constexpr size_t aligned_size = 256;
+    auto* boundary = static_cast<uint64_t*>(keel_chunk_mgr_alloc_aligned(source->chunk_mgr, aligned_size,
+                                                                       KEEL_CHUNK_SIZE));
+    check(frozen && boundary && reinterpret_cast<uintptr_t>(boundary) % KEEL_CHUNK_SIZE == 0,
+          "allocate frozen objects including one at an interior chunk boundary");
+    std::memset(boundary, 0, aligned_size);
+    *boundary = keel_local_gc_mgr_id(gc);
     *frozen = 42;
     keel_island_set_root(source, frozen);
     keel_island_freeze(leaf);
@@ -2025,6 +2033,7 @@ static void test_local_gc_exact_island_edges() {
     foreign_node->next = alloc_gc_node(gc);
     root->foreign_mut = foreign_node;
     root->foreign_frozen = frozen;
+    root->boundary_frozen = boundary;
     root->interior = reinterpret_cast<unsigned char*>(alloc_gc_node(gc)) + 1;
     // Use a local address here to distinguish descriptor skipping from the ID filter.
     root->declared_frozen = alloc_gc_node(gc);
@@ -2032,7 +2041,7 @@ static void test_local_gc_exact_island_edges() {
     const auto stats = keel_local_gc_stats(gc);
     check(stats.live_objects == 1 && stats.total_reclaimed_objects == 3 &&
               keel_local_gc_stats(foreign).live_objects == 1 && foreign_node->value == 21 &&
-              *frozen == 42 && leaf->island_refs.load() == 2,
+              *frozen == 42 && *boundary == keel_local_gc_mgr_id(gc) && leaf->island_refs.load() == 2,
           "mark follows exact local slots and preserves foreign and frozen islands");
     keel_local_gc_destroy(gc);
     check(leaf->island_refs.load() == 1, "destroy releases frozen imports through the DAG");

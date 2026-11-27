@@ -1617,9 +1617,12 @@ void* keel_local_gc_alloc(keel_local_gc_t* gc, const keel_type_trace_info_t* tra
 
 static local_gc_slot_t* local_gc_find_slot(const keel_local_gc_t* gc, const void* ptr) {
     keel_chunk_hdr_t* header = keel_chunk_from_ptr(ptr);
+    uintptr_t offset = (uintptr_t)ptr - (uintptr_t)header;
+    /* An over-aligned arena object can start at an interior 64 KiB boundary
+     * of a large allocation, where masking lands on payload bytes. */
+    if (offset < sizeof(local_gc_chunk_t) + sizeof(local_gc_slot_t)) return NULL;
     if (header->mgr_id != gc->mgr_id) return NULL;
     local_gc_chunk_t* chunk = (local_gc_chunk_t*)header;
-    uintptr_t offset = (uintptr_t)ptr - (uintptr_t)chunk;
     if (offset < chunk->first_payload) return NULL;
     offset -= chunk->first_payload;
     if (offset % chunk->stride || offset / chunk->stride >= chunk->slot_count) return NULL;

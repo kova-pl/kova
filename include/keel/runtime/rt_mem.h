@@ -143,7 +143,7 @@ typedef struct {
 } keel_local_gc_stats_t;
 
 /* LocalMut ownership follows the logical fiber. At quiescence, root is the
- * sole entry into the graph. Traced pointers must refer to live island chunks.
+ * sole entry into the graph. Traced pointers name object bases in live islands.
  * Collect and destroy require an unpinned manager. The last unpin collects
  * when live bytes exceed the budget's three-quarter threshold (rounded up). */
 keel_local_gc_t* keel_local_gc_create(int64_t budget_bytes);
