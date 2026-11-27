@@ -40,8 +40,8 @@ std::string frame(std::initializer_list<std::string_view> parts) {
     return out;
 }
 
-bool valid_hex_digest(std::string_view value) {
-    if (value.size() != kBmetaDigestHexLength) return false;
+bool valid_hex_digest(std::string_view value, size_t size = kBmetaDigestHexLength) {
+    if (value.size() != size) return false;
     for (const char ch : value) {
         const bool digit = ch >= '0' && ch <= '9';
         const bool lower = ch >= 'a' && ch <= 'f';
@@ -287,9 +287,9 @@ void add_synthesized_symbols(const sema::Json& summary, std::vector<ExportedSymb
             }
             const bool is_template =
                 !item.at("type_params").items().empty() || (kind == ExportKind::Impl && name.find('<') != std::string::npos);
-            // The whole entry (including `comptime_body`) feeds the digest, so a
-            // template body or private comptime closure edit changes it.
-            const std::string_view body = is_template || is_comptime ? item.source : std::string_view{};
+            // The rendered signature is for display. Hash the canonical
+            // record so defaults, receiver modes, and effect annotations
+            // also invalidate consumers that used this symbol.
             const std::string layout = (key == "structs" || key == "enums")
                 ? type_layout_metadata(key, item)
                 : std::string{};
@@ -300,7 +300,7 @@ void add_synthesized_symbols(const sema::Json& summary, std::vector<ExportedSymb
             symbol.is_template = is_template;
             symbol.is_comptime = is_comptime;
             symbol.symbol_digest = compute_symbol_digest_with_layout(
-                kind, name, signature, is_template, is_comptime, body, layout);
+                kind, name, signature, is_template, is_comptime, item.source, layout);
             out.push_back(std::move(symbol));
         }
     };
@@ -311,6 +311,7 @@ void add_synthesized_symbols(const sema::Json& summary, std::vector<ExportedSymb
     add("traits", ExportKind::Trait, "trait");
     add("aliases", ExportKind::Alias, "type");
     add("keys", ExportKind::Const, "const");
+    add("consts", ExportKind::Const, "const");
     add("impls", ExportKind::Impl, "impl");
 }
 
@@ -483,6 +484,11 @@ bool parse_bmeta_json(std::string_view json, HostBmeta& out, std::string& err) {
         meta.semantic_fingerprint = json_text(root, "semantic_fingerprint");
         if (meta.semantic_fingerprint.empty()) meta.semantic_fingerprint = json_text(root, "fingerprint");
         meta.link_fingerprint = json_text(root, "link_fingerprint");
+        if (valid_hex_digest(meta.semantic_fingerprint, 16) &&
+            root.at("version").number<unsigned>() == 1 &&
+            std::holds_alternative<sema::Json::Object>(summary.value)) {
+            meta.semantic_fingerprint = blake3_hex(summary.source);
+        }
         if (!meta.semantic_fingerprint.empty() && !valid_hex_digest(meta.semantic_fingerprint)) {
             err = "bmeta semantic fingerprint is not 64 lowercase hex characters";
             return false;

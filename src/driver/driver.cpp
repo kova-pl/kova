@@ -54,7 +54,10 @@
 #include <io.h>
 #include <windows.h>
 #elif defined(__APPLE__)
+#include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <sys/param.h>
+#include <unistd.h>
 #else
 #include <unistd.h>
 #endif
@@ -2365,6 +2368,35 @@ extern "C" int64_t keel_host_dispatch_tool(int argc, char** argv) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;
     }
+}
+
+// The Stage-1 metadata CLI writes its header to stdout. A regular .bmeta
+// destination can also carry an adjacent executable comptime payload.
+extern "C" const char* keel_host_bmeta_companion_path() {
+    thread_local std::string result;
+    result.clear();
+    std::filesystem::path path;
+#if defined(_WIN32)
+    wchar_t buffer[32768];
+    const auto length = GetFinalPathNameByHandleW(GetStdHandle(STD_OUTPUT_HANDLE),
+                                                 buffer, std::size(buffer), FILE_NAME_NORMALIZED);
+    if (length > 0 && length < std::size(buffer)) path.assign(buffer, buffer + length);
+#elif defined(__APPLE__)
+    char buffer[MAXPATHLEN];
+    if (::fcntl(STDOUT_FILENO, F_GETPATH, buffer) == 0) path = buffer;
+#elif defined(__linux__)
+    std::error_code error;
+    path = std::filesystem::read_symlink("/proc/self/fd/1", error);
+#endif
+    if (path.extension() == ".bmeta") result = path.replace_extension(".comptime").string();
+    return result.c_str();
+}
+
+extern "C" void keel_host_bmeta_write_companion(const char* path, const char* header,
+                                                 const char* payload) {
+    if (!path || !header || !payload) return;
+    if (!write_atomic(path, build::blake3_hex(header) + "\n" + payload))
+        std::cerr << "error: cannot write comptime metadata companion `" << path << "`\n";
 }
 
 extern "C" int64_t keel_host_frontend_begin(int64_t handle, const char* options_key) {

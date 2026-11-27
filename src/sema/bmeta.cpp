@@ -300,8 +300,15 @@ BmetaFnContract signature(const AstContext& ast, const TypePool& types, const Fn
     result.lifecycle = lifecycle_annotations(ast, fn.annotations);
     if (fn.is_extern) result.extern_abi = fn.extern_abi;
     result.is_comptime = fn.is_comptime;
-    result.comptime_body = fn.comptime_source;
-    if (result.is_comptime) for (const auto& param : fn.params) result.param_names.push_back(param.name);
+    for (const auto& annotation : fn.annotations) {
+        if (annotation.name != "effects_of") continue;
+        for (const auto& arg : annotation.arguments) {
+            if (arg.value.valid()) result.effects_of.push_back(source_scalar(ast, arg.value));
+        }
+    }
+    if (!result.effects_of.empty()) {
+        for (const auto& param : fn.params) result.param_names.push_back(param.name);
+    }
     result.receiver = !fn.params.empty() && fn.params.front().name == "self";
     const auto effects = effect_mask(fn.annotations);
     set_effects(result, effects, !(effects & NoSuspend));
@@ -357,12 +364,6 @@ std::string render_layout(const BmetaNominal& nominal) {
 }
 
 std::string render(const BmetaFnContract& fn, bool trait_member = false) {
-    std::string comptime;
-    if (fn.is_comptime) {
-        comptime = ",\"comptime\":true";
-        if (!fn.comptime_body.empty()) comptime += ",\"comptime_body\":" + quote(fn.comptime_body) +
-            ",\"param_names\":" + strings(fn.param_names);
-    }
     return "{\"name\":" + quote(fn.name) +
         ",\"pure\":" + boolean(fn.is_pure) + ",\"no_alloc\":" + boolean(fn.is_no_alloc) +
         ",\"no_suspend\":" + boolean(fn.effect_mask & NoSuspend) + ",\"may_suspend\":" + boolean(fn.is_may_suspend) +
@@ -370,8 +371,11 @@ std::string render(const BmetaFnContract& fn, bool trait_member = false) {
         ",\"type_params\":" + strings(fn.type_params) + ",\"params\":" + strings(fn.param_types) +
         ",\"param_mut\":" + flags(fn.param_mut) + ",\"param_move\":" + flags(fn.param_move) +
         ",\"ret\":" + quote(fn.ret_type) + (trait_member ? ",\"slot\":" + std::to_string(fn.slot) : "") +
-        render(fn.lifecycle) + comptime +
-        (fn.extern_abi.empty() ? "" : ",\"extern_abi\":" + quote(fn.extern_abi)) + "}";
+        (fn.extern_abi.empty() ? "" : ",\"extern_abi\":" + quote(fn.extern_abi)) +
+        render(fn.lifecycle) +
+        (fn.effects_of.empty() ? "" : ",\"effects_of\":" + strings(fn.effects_of) +
+            ",\"param_names\":" + strings(fn.param_names)) +
+        (fn.is_comptime ? ",\"comptime\":true" : "") + "}";
 }
 
 std::string render(const BmetaNominal& type) {
@@ -463,14 +467,23 @@ std::string float_source(double value) {
     return negative ? "-" + digits : digits;
 }
 
+std::string scalar_literal(const ConstantValue& value, std::string_view type = {}) {
+    if (const auto* number = std::get_if<int64_t>(&value)) {
+        if (type == "char") return char_scalar(static_cast<uint64_t>(*number));
+        if (type.starts_with('u')) return std::to_string(static_cast<uint64_t>(*number));
+        return std::to_string(*number);
+    }
+    if (const auto* number = std::get_if<double>(&value)) return float_source(*number);
+    if (const auto* boolean = std::get_if<bool>(&value)) return *boolean ? "true" : "false";
+    if (const auto* text = std::get_if<std::string>(&value)) return string_source(*text);
+    return {};
+}
+
 std::string default_source(const SemaResult& sema, const FieldDecl& field) {
     const auto folded = sema.folded_field_defaults.find(field.default_value.index);
     if (folded == sema.folded_field_defaults.end()) return field.default_source;
-    if (const auto* number = std::get_if<int64_t>(&folded->second)) return std::to_string(*number);
-    if (const auto* number = std::get_if<double>(&folded->second)) return float_source(*number);
-    if (const auto* boolean = std::get_if<bool>(&folded->second)) return *boolean ? "true" : "false";
-    if (const auto* text = std::get_if<std::string>(&folded->second)) return string_source(*text);
-    return field.default_source;
+    const auto literal = scalar_literal(folded->second);
+    return literal.empty() ? field.default_source : literal;
 }
 
 std::vector<std::string> string_array(const Json& json) {
@@ -572,6 +585,7 @@ BmetaFnContract parse_signature(const Json& item) {
     result.lifecycle = parse_lifecycle(item);
     result.is_comptime = item.at("comptime").flag();
     result.comptime_body = item.at("comptime_body").text();
+    result.effects_of = string_array(item.at("effects_of"));
     result.param_names = string_array(item.at("param_names"));
     result.extern_abi = item.at("extern_abi").text();
     return result;
@@ -794,6 +808,13 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
                 const auto& key = *sema.types.key(type->second);
                 out.keys.push_back({decl->binding.name, node.package_name, key.nominal_id,
                     semantic_type(sema.types, key.payload)});
+            } else if (decl->is_const && decl->binding.init.valid()) {
+                const auto& initializer = ast.exprs.get(decl->binding.init.index).kind;
+                if (const auto* folded = std::get_if<ConstantExpr>(&initializer)) {
+                    const auto type = semantic_type(sema.types, sema.type_of(decl->binding.init));
+                    const auto value = scalar_literal(folded->value, type);
+                    if (!value.empty()) out.constants.push_back({decl->binding.name, type, value});
+                }
             }
         }
     }
@@ -804,6 +825,7 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
     std::ranges::sort(out.pub_fns, {}, &BmetaFnContract::name);
     std::ranges::sort(out.methods, {}, &BmetaFnContract::name);
     std::ranges::sort(out.keys, {}, &BmetaKey::name);
+    std::ranges::sort(out.constants, {}, &BmetaConstant::name);
     std::ranges::sort(out.impls, [](const auto& left, const auto& right) {
         return std::tie(left.trait, left.receiver) < std::tie(right.trait, right.receiver);
     });
@@ -824,6 +846,15 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
     for (const auto& key : out.keys) {
         keys.push_back("{\"name\":" + quote(key.name) + ",\"owner\":" + quote(key.owner) +
             ",\"id\":" + std::to_string(key.nominal_id) + ",\"payload\":" + quote(key.payload) + "}");
+    }
+    std::string constants_extension;
+    if (!out.constants.empty()) {
+        std::vector<std::string> constants;
+        for (const auto& item : out.constants) {
+            constants.push_back("{\"name\":" + quote(item.name) + ",\"type\":" + quote(item.type) +
+                                ",\"value\":" + quote(item.value) + "}");
+        }
+        constants_extension = ",\"consts\":" + array(constants);
     }
     std::string target_extension;
     if (uses_const_generics) out.required_features.push_back("const_generics");
@@ -854,7 +885,7 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
     const std::string body = "{\"package\":" + quote(out.package_name) + ",\"aliases\":" + array(aliases) +
         ",\"structs\":" + array(structs) + ",\"enums\":" + array(enums) + ",\"traits\":" + array(traits) +
         ",\"methods\":" + array(methods) + ",\"fns\":" + array(functions) +
-        ",\"impls\":" + array(impls) + ",\"keys\":" + array(keys) + target_extension + "}";
+        ",\"impls\":" + array(impls) + ",\"keys\":" + array(keys) + constants_extension + target_extension + "}";
     out.semantic_fingerprint = fingerprint(body);
     out.semantic_hash_hex = content_hash(body);
     const auto digest = quote(hex64(out.semantic_fingerprint));
@@ -901,6 +932,9 @@ bool BmetaReader::parse(std::string_view json, BmetaSummary& out, std::string& e
             auto& layout = *result.target_layout;
             layout.malformed |= (!os.source.empty() && !layout.os) || (!arch.source.empty() && !layout.arch) ||
                 (!width.source.empty() && !layout.pointer_width);
+        }
+        for (const auto& item : summary.at("consts").items()) {
+            result.constants.push_back({item.at("name").text(), item.at("type").text(), item.at("value").text()});
         }
         for (const auto& item : summary.at("aliases").items()) {
             result.aliases.push_back({item.at("name").text(), item.at("target").text(), parameter_array(item.at("type_params"))});
@@ -1107,6 +1141,11 @@ bool BmetaReader::import(const BmetaSummary& summary, AstContext& ast, FileAst& 
         if (contract.effect_mask & Pure) fn.annotations.push_back({{}, "pure", {}});
         if (contract.effect_mask & NoAlloc) fn.annotations.push_back({{}, "no_alloc", {}});
         if (contract.effect_mask & NoSuspend) fn.annotations.push_back({{}, "no_suspend", {}});
+        for (const auto& effect_param : contract.effects_of) {
+            Annotation annotation{{}, "effects_of", {effect_param}};
+            annotation.arguments.push_back({{}, parse_expression(effect_param)});
+            fn.annotations.push_back(std::move(annotation));
+        }
         fn.type_params = params(contract.type_params);
         fn.ret_type = parse_type(contract.ret_type);
         for (size_t i = 0; i < contract.param_types.size(); ++i) {
@@ -1233,6 +1272,15 @@ bool BmetaReader::import(const BmetaSummary& summary, AstContext& ast, FileAst& 
         impl.methods.push_back(ast.add_decl(DeclNode{{}, std::move(fn), {}, summary.package_name}));
     }
     for (auto& [owner, impl] : methods) append(std::move(impl), summary.package_name);
+    for (const auto& constant : summary.constants) {
+        GlobalDecl decl;
+        decl.is_pub = true;
+        decl.is_const = true;
+        decl.binding.name = constant.name;
+        decl.binding.type = parse_type(constant.type);
+        decl.binding.init = parse_expression(constant.value);
+        append(std::move(decl), summary.package_name);
+    }
     for (const auto& key : summary.keys) {
         GlobalDecl decl;
         decl.is_pub = true;

@@ -1276,6 +1276,42 @@ void test_check_all_targets(const std::string& compiler) {
             "--all-targets JSON summary is inconsistent");
 }
 
+void test_bmeta_body_cutoff(const std::string& compiler) {
+    FixtureDirectory fixture;
+    const auto run = [&](const std::string& executable) {
+        const auto file = (fixture.path / "api.keel").string();
+        const auto result = keel::driver::detail::run_process(executable, {"check", file, "--emit-bmeta"});
+        require(result.status == 0, result.out + result.err);
+        return result.out;
+    };
+    const auto seed = (fs::path(compiler).parent_path() /
+        (std::string("keelc-bootstrap") + fs::path(compiler).extension().string())).string();
+    fixture.write("api.keel",
+        "package api\n"
+        "pub const LIMIT: i64 = 4 + 5\n"
+        "fn helper(n: i64) -> i64 { return n + 1 }\n"
+        "pub fn process(n: i64) -> i64 { return helper(n) }\n");
+    const auto header = run(compiler);
+    require(header == run(seed), "Stage-0 and Stage-1 must agree on header bytes");
+    fixture.write("api.keel",
+        "package api\n"
+        "pub const LIMIT: i64 = 4 + 5\n"
+        "fn extra(n: i64) -> i64 { return n + 2 }\n"
+        "fn helper(n: i64) -> i64 { return extra(n) }\n"
+        "pub fn process(n: i64) -> i64 { print_i64(n); return n }\n");
+    require(run(compiler) == header && run(seed) == header,
+            "private functions and body-derived calls and effects must leave metadata byte-identical");
+    fixture.write("api.keel",
+        "package api\n"
+        "pub const LIMIT: i64 = 4 + 5\n"
+        "@no_suspend pub fn process(n: i64) -> i64 { return n }\n");
+    const auto changed = run(compiler);
+    require(changed == run(seed), "Stage-0 and Stage-1 must agree on explicit effects");
+    require(JsonReader(changed).read().at("semantic_fingerprint").text() !=
+                JsonReader(header).read().at("semantic_fingerprint").text(),
+            "an explicit effect annotation must invalidate the package fingerprint");
+}
+
 void test_check_raw_modes(const std::string& compiler) {
     FixtureDirectory fixture;
     const auto source = fixture.write("raw.keel",
@@ -1377,6 +1413,7 @@ int main(int argc, char** argv) {
         test_annotation_driven_lints(compiler);
         test_check_recursive_targets(compiler);
         test_check_all_targets(compiler);
+        test_bmeta_body_cutoff(compiler);
         test_check_raw_modes(compiler);
         test_check_watch(compiler);
         test_lint_symlink_dispatch(compiler);

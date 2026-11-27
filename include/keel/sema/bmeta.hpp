@@ -27,6 +27,7 @@ struct BmetaFnContract {
     std::vector<bool> param_move;
     std::string ret_type = "void";
     LifecycleAnnotations lifecycle{};
+    std::vector<std::string> effects_of{};
     bool is_comptime = false;
     std::string comptime_body{};
     std::vector<std::string> param_names{};
@@ -98,6 +99,12 @@ struct BmetaKey {
     std::string payload;
 };
 
+struct BmetaConstant {
+    std::string name;
+    std::string type;
+    std::string value;
+};
+
 struct BmetaTargetLayout {
     std::optional<std::string> os;
     std::optional<std::string> arch;
@@ -116,6 +123,7 @@ struct BmetaSummary {
     std::vector<BmetaFnContract> methods;
     std::vector<TraitImplHead> impls;
     std::vector<BmetaKey> keys;
+    std::vector<BmetaConstant> constants;
     std::string canonical_json;
     std::vector<std::string> required_features{};
     bool invalid_features = false;
