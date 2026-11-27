@@ -196,7 +196,7 @@ namespace {
 using MonoClock = std::chrono::steady_clock;
 constexpr std::size_t evidence_header_size = 32;
 constexpr std::size_t shard_size = 24;
-constexpr std::size_t entity_size = 68;
+constexpr std::size_t entity_size = KEEL_OBS_ENTITY_WIRE_BYTES;
 constexpr std::size_t event_size = 64;
 constexpr std::size_t max_build_id = 128;
 constexpr std::size_t lease_reply_budget = 2048;
