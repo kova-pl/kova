@@ -240,3 +240,48 @@ fn frontend_verify_island_transfer(st: CompilerState, pos: i64, kind: i64, targe
     hir_verify_modal(hir, func, cfg, reachable, issues)
     report_hir_diagnostics(st, issues)
 }
+
+// Parser places contain a binding slot, followed by field token/type pairs.
+// The solver compares the projection tree while both receiver loans are live.
+fn frontend_projection(st: CompilerState, hir: HirModule, types: FrontendHirTypes, func: HirFn,
+                       root: HirBindingId, place: i64, pos: i64) -> HirExprId {
+    let mut subject = hir_var(hir, func, root, pos)
+    let mut i = 1
+    while i < ivec_len(place) {
+        let field = ivec_get(place, i)
+        let ty = frontend_hir_type(st, types, ivec_get(place, i + 1))
+        let mut projected = hir_expr(HIR_EXPR_FIELD, ty, field)
+        projected.operand = subject
+        projected.text = token_text(st, field)
+        subject = hir_add_expr(hir, projected)
+        i += 2
+    }
+    let mut expr = hir.exprs.index_get(subject.slot)
+    expr.projection = HIR_PROJECTION_MUT
+    let _updated = hir.exprs.set(subject.slot, expr)
+    return subject
+}
+
+fn verify_receiver_projections(st: CompilerState, prior: i64, current: i64, pos: i64) {
+    let binding = ivec_get(current, 0)
+    if binding != ivec_get(prior, 0) { return }
+    let hir = hir_module("mut self projections")
+    let types = FrontendHirTypes { table: hir.types, slots: ivec_new() }
+    let unit = frontend_hir_type(st, types, TY_VOID)
+    let id = hir_add_fn(hir, "mut self projections", unit)
+    let func = hir.functions.index_get(id.slot)
+    let root = hir_add_binding(func, HirBinding {
+        name: "self", type_id: frontend_hir_type(st, types, var_type(st, binding)), span_pos: pos,
+        is_param: true, is_mut: true, is_mut_self: true, is_borrowed: true,
+    })
+    let mut call = hir_expr(HIR_EXPR_METHOD_CALL, unit, pos)
+    call.operand = frontend_projection(st, hir, types, func, root, prior, pos)
+    call.args.push(frontend_projection(st, hir, types, func, root, current, pos))
+    let mut use = hir_stmt(HIR_STMT_EXPR, pos)
+    use.value = hir_add_expr(hir, call)
+    let _call = hir_add_stmt(hir, func.body, use)
+    let issues = Vec[HirDiagnostic].new()
+    let cfg = hir_build_cfg(hir, func, issues)
+    let _reachable = hir_verify_cfg(hir, func, cfg, issues)
+    report_hir_diagnostics(st, issues)
+}

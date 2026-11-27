@@ -416,6 +416,11 @@ fn parse_primary(st: CompilerState) -> String {
         flow_binding_event(st, var_id, 1, pos)
         record_reference(st, pos, name, ivec_get(st.var_positions, var_id), name, "local", var_type(st, var_id))
         set_last_ty(st, modal_var_type(st, pos, var_id))
+        if str_eq(name, "self") && var_mutable(st, var_id) && is_struct_type(st, get_last_ty(st)) {
+            let place = ivec_new()
+            let _root = ivec_push(place, var_id)
+            write_state_cell(st.projection_place, place)
+        }
         return "(var " ++ var_kir_name(st, var_id) ++ ")"
     }
     if read_state_cell(st.template_depth) > 0 {
@@ -978,6 +983,7 @@ fn tuple_index_segments(field: String) -> i64 {
 
 fn parse_field(st: CompilerState, base: String) -> String {
     let receiver = get_last_ty(st)
+    let projection = read_state_cell(st.projection_place)
     let ty: i64 = pointee_type(st, receiver)
     let pos: i64 = cur_pos(st)
     let field: String = peek_text(st)
@@ -1061,6 +1067,11 @@ fn parse_field(st: CompilerState, base: String) -> String {
         set_last_ty(st, member)
     } else {
         set_last_ty(st, managed_ref_type(st, pos, pointee_type(st, member), adapted))
+    }
+    if projection != 0 && qualifier == HIR_REF_NONE {
+        let _field = ivec_push(projection, pos)
+        let _type = ivec_push(projection, member)
+        write_state_cell(st.projection_place, projection)
     }
     return "(field " ++ base ++ " " ++ field ++ " " ++ i64_text(index) ++ ")"
 }
@@ -1632,6 +1643,8 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     let old_flags: i64 = read_state_cell(st.current_fn_flags)
     let old_flow: i64 = read_state_cell(st.move_flow)
     let old_activation_return = read_state_cell(st.island_return)
+    let old_loans = read_state_cell(st.receiver_loans)
+    write_state_cell(st.receiver_loans, 0)
     let old_arena = read_state_cell(st.arena_context)
     write_state_cell(st.island_return, 0)
     write_state_cell(st.arena_context, 0)
@@ -1707,6 +1720,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     write_state_cell(st.parameter_count, old_parameters)
     write_state_cell(st.move_flow, old_flow)
     write_state_cell(st.island_return, old_activation_return)
+    write_state_cell(st.receiver_loans, old_loans)
     write_state_cell(st.arena_context, old_arena)
     write_state_cell(st.loop_depth, old_loop)
     write_state_cell(st.ambient_manager_depth, old_ambient)
@@ -2277,6 +2291,7 @@ fn parse_static_method_call(st: CompilerState, receiver_ty: i64, type_parameter:
 fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, receiver: String,
                                          instance: bool, type_parameter: i64) -> String {
     let pos: i64 = cur_pos(st)
+    let projection = if instance { read_state_cell(st.projection_place) } else { 0 }
     let name: String = peek_text(st)
     if !expect_kind(st, 1, "a method name") {
         set_last_ty(st, -1)
@@ -2397,7 +2412,11 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
                 let flags: i64 = trait_method_flags(st, bound, lookup_member(st, bound, name))
                 check_call_effects(st, pos, name, effect_mask(flags))
             }
-            return parse_specialized_call(st, pos, template_name, template, explicit, owner, operands, through_bound)
+            let mutable = instance && ivec_get(ivec_get(ivec_get(template, 3), 2), 0) != 0
+            let previous = open_receiver_loan(st, if mutable { projection } else { 0 }, pos)
+            let call = parse_specialized_call(st, pos, template_name, template, explicit, owner, operands, through_bound)
+            write_state_cell(st.receiver_loans, previous)
+            return call
         }
         report_error_at(st, pos, "E0202", "incorrect receiver for method `" ++ name ++ "`")
         let _args: String = parse_arguments(st, pos, name, 0, 0, operands)
@@ -2442,7 +2461,9 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     if instance && id >= 0 && receiver_moves(ivec_get(st.fn_moves, id), name) {
         flow_value_use(st, pos, receiver, receiver_ty, 2)
     }
+    let previous = open_receiver_loan(st, if place_call { projection } else { 0 }, pos)
     let args: String = parse_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands)
+    write_state_cell(st.receiver_loans, previous)
     if instance {
         let receiver_depth: i64 = expression_arena_depth(st, receiver)
         let expressions: i64 = ivec_get(operands, 0)
@@ -2544,6 +2565,21 @@ fn validate_container_method(st: CompilerState, pos: i64, id: i64, name: String,
 
 fn container_mut_receiver(st: CompilerState, id: i64) -> bool {
     return ivec_get(ivec_get(st.fn_param_mut, id), 0) != 0
+}
+
+fn open_receiver_loan(st: CompilerState, projection: i64, pos: i64) -> i64 {
+    let previous = read_state_cell(st.receiver_loans)
+    if projection == 0 { return previous }
+    let mut loan = previous
+    while loan != 0 {
+        verify_receiver_projections(st, ivec_get(loan, 1), projection, pos)
+        loan = ivec_get(loan, 0)
+    }
+    let live = ivec_new()
+    let _parent = ivec_push(live, previous)
+    let _place = ivec_push(live, projection)
+    write_state_cell(st.receiver_loans, live)
+    return previous
 }
 
 fn receiver_starts_with_binding(value: String) -> bool {
