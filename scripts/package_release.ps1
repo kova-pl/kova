@@ -39,11 +39,12 @@ try {
     }
     # The compiler's relocatable runtime lookup uses this name on every platform.
     Copy-Item -LiteralPath $runtime -Destination (Join-Path $lib 'libkeel_rt.a')
-    foreach ($wasmArchive in @('libkeel_rt_core_wasm32.a', 'libkeel_rt_core_wasm64.a', 'libkeel_rt_wasip2.a')) {
-        $candidate = Join-Path $build $wasmArchive
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-            Copy-Item -LiteralPath $candidate -Destination $lib
-        }
+    foreach ($wasmArchive in Get-ChildItem -LiteralPath $build -Filter 'libkeel_rt_*_wasm*.a' -File) {
+        Copy-Item -LiteralPath $wasmArchive.FullName -Destination $lib
+    }
+    $wasiArchive = Join-Path $build 'libkeel_rt_wasip2.a'
+    if (Test-Path -LiteralPath $wasiArchive -PathType Leaf) {
+        Copy-Item -LiteralPath $wasiArchive -Destination $lib
     }
     foreach ($asset in @('std', 'x', 'include', 'README.md')) {
         Copy-Item -LiteralPath (Join-Path $root $asset) -Destination $package -Recurse

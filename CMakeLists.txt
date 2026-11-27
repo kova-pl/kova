@@ -91,48 +91,83 @@ function(keel_enable_warnings target)
     endif()
 endfunction()
 
-# 0. runtime: Build the core and system objects once, and preserve the
-# self-contained native archive consumed by generated programs.
-set(_keel_rt_core_sources
-    src/runtime/rt_mem_arena.c
-    src/runtime/rt_mem_island.c
-    src/runtime/rt_mem_gc.c
-    src/runtime/rt_mem_legacy.c
-    src/runtime/rt_types_core.c
-    src/runtime/rt_types_legacy.c
-    src/runtime/rt_err_cold.c
-    src/runtime/rt_bytes.c
-    src/runtime/rt_collections.c
-    src/runtime/rt_stackless.c
+# 0. runtime: Share source lists between the native core and WASM packs.
+set(_keel_wasm_micro_sources
     src/runtime/rt_wasm_core.c
     src/runtime/rt_wasm_waker.c
-    src/runtime/rt_wasm_debug.c
+    src/runtime/rt_mem_arena.c
+    src/runtime/rt_mem_island.c
+    src/runtime/rt_types_core.c
+    src/runtime/rt_stackless.c
 )
-add_library(keel_rt_core_objects OBJECT ${_keel_rt_core_sources})
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm(32|64)$" AND
-   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/rt_wasm_core.c")
+set(_keel_wasm_gc_sources src/runtime/rt_mem_gc.c)
+set(_keel_wasm_collections_sources src/runtime/rt_collections.c)
+set(_keel_wasm_bytes_sources src/runtime/rt_bytes.c)
+set(_keel_wasm_err_sources src/runtime/rt_err_cold.c)
+set(_keel_wasm_json_sources src/runtime/rt_wasm_json.c)
+set(_keel_wasm_debug_sources src/runtime/rt_wasm_debug.c)
+set(_keel_wasm_loader_source src/runtime/rt_wasm_loader.c)
+
+add_library(keel_rt_core_objects OBJECT
+    ${_keel_wasm_micro_sources}
+    ${_keel_wasm_gc_sources}
+    ${_keel_wasm_collections_sources}
+    ${_keel_wasm_bytes_sources}
+    ${_keel_wasm_err_sources}
+    ${_keel_wasm_debug_sources}
+    src/runtime/rt_mem_legacy.c
+    src/runtime/rt_types_legacy.c
+)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm(32|64)$")
     target_sources(keel_rt_core_objects PRIVATE
-        src/runtime/rt_wasm_json.c src/runtime/rt_wasm_loader.c)
+        ${_keel_wasm_json_sources} ${_keel_wasm_loader_source})
 endif()
 
 # Use a target-capable Clang independently of the host C/C++ compiler.
 find_program(KEEL_WASM_CLANG NAMES clang clang-23 HINTS "${LLVM_TOOLS_BINARY_DIR}")
 find_program(KEEL_WASM_AR NAMES llvm-ar llvm-ar-23 HINTS "${LLVM_TOOLS_BINARY_DIR}")
 set(_keel_wasm_archives "")
+
+function(keel_compile_wasm_objects result triple directory)
+    cmake_parse_arguments(PARSE_ARGV 3 pack "" "" "SOURCES;FLAGS")
+    set(objects "")
+    foreach(source IN LISTS pack_SOURCES)
+        get_filename_component(stem "${source}" NAME_WE)
+        set(object "${directory}/${stem}.o")
+        add_custom_command(OUTPUT "${object}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
+            COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}"
+                -std=c11 -ffreestanding -fno-builtin -Oz
+                -ffunction-sections -fdata-sections -fvisibility=hidden -DKEEL_WASM_MINIMAL=1
+                -mbulk-memory -msign-ext -mnontrapping-fptoint ${pack_FLAGS}
+                "-I${CMAKE_CURRENT_SOURCE_DIR}/include" -c "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
+                -o "${object}"
+            DEPENDS "${source}" ${_keel_runtime_headers} VERBATIM)
+        list(APPEND objects "${object}")
+    endforeach()
+    set(${result} "${objects}" PARENT_SCOPE)
+endfunction()
+
+function(keel_add_wasm_archive name)
+    set(archive "${CMAKE_CURRENT_BINARY_DIR}/libkeel_rt_${name}.a")
+    # Recreate the archive so members removed from a pack cannot linger.
+    add_custom_command(OUTPUT "${archive}"
+        COMMAND "${CMAKE_COMMAND}" -E rm -f "${archive}"
+        COMMAND "${KEEL_WASM_AR}" rcsD "${archive}" ${ARGN}
+        DEPENDS ${ARGN} VERBATIM)
+    set(_keel_wasm_archives "${_keel_wasm_archives};${archive}" PARENT_SCOPE)
+endfunction()
+
 if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
     file(GLOB _keel_runtime_headers CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/runtime/*.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/*.h")
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/keel-wasm-probe.c" "int keel_wasm_probe;\n")
+    set(pic_flags -fPIC -DKEEL_WASM_LAYERED=1)
     foreach(arch IN ITEMS wasm32 wasm64 wasip2)
         set(triple "${arch}-unknown-unknown")
-        set(sources src/runtime/rt_wasm_json.c
-            src/runtime/rt_wasm_loader.c ${_keel_rt_core_sources})
-        set(archive_name "libkeel_rt_core_${arch}.a")
         if(arch STREQUAL "wasip2")
             set(triple "wasm32-unknown-wasip2")
-            set(sources src/runtime/rt_wasip2.c)
-            set(archive_name "libkeel_rt_wasip2.a")
         endif()
         execute_process(
             COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}" -c
@@ -140,28 +175,37 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                 -o "${CMAKE_CURRENT_BINARY_DIR}/keel-${arch}-probe.o"
             RESULT_VARIABLE _keel_wasm_probe ERROR_QUIET)
         if(NOT _keel_wasm_probe STREQUAL "0")
-            message(STATUS "Clang does not support ${arch}. Skipping its Keel runtime archive.")
+            message(STATUS "Clang does not support ${arch}. Skipping its Keel runtime archives.")
             continue()
         endif()
-        set(objects "")
-        foreach(source IN LISTS sources)
-            get_filename_component(stem "${source}" NAME_WE)
-            set(object "${CMAKE_CURRENT_BINARY_DIR}/${arch}/${stem}.o")
-            add_custom_command(OUTPUT "${object}"
-                COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/${arch}"
-                COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}"
-                    -std=c11 -ffreestanding -fno-builtin -fPIC -Oz
-                    "-I${CMAKE_CURRENT_SOURCE_DIR}/include" -c
-                    "${CMAKE_CURRENT_SOURCE_DIR}/${source}" -o "${object}"
-                DEPENDS "${source}" ${_keel_runtime_headers} VERBATIM)
-            list(APPEND objects "${object}")
-        endforeach()
-        set(archive "${CMAKE_CURRENT_BINARY_DIR}/${archive_name}")
-        add_custom_command(OUTPUT "${archive}"
-            COMMAND "${KEEL_WASM_AR}" rcsD "${archive}" ${objects}
-            DEPENDS ${objects} VERBATIM)
-        list(APPEND _keel_wasm_archives "${archive}")
         set(KEEL_HAS_RUNTIME_${arch} TRUE)
+        set(directory "${CMAKE_CURRENT_BINARY_DIR}/${arch}")
+        if(arch STREQUAL "wasip2")
+            keel_compile_wasm_objects(objects "${triple}" "${directory}" SOURCES src/runtime/rt_wasip2.c)
+            keel_add_wasm_archive(wasip2 ${objects})
+            continue()
+        endif()
+
+        set(compat_objects "")
+        foreach(pack IN ITEMS micro gc collections bytes err json debug)
+            set(sources ${_keel_wasm_${pack}_sources})
+            keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone" SOURCES ${sources})
+            keel_add_wasm_archive("${pack}_${arch}" ${objects})
+            if(pack STREQUAL "micro")
+                list(APPEND sources "${_keel_wasm_loader_source}")
+            endif()
+            keel_compile_wasm_objects(objects "${triple}" "${directory}/pic" SOURCES ${sources} FLAGS ${pic_flags})
+            keel_add_wasm_archive("${pack}_${arch}_pic" ${objects})
+            if(NOT pack STREQUAL "debug")
+                list(APPEND compat_objects ${objects})
+            endif()
+        endforeach()
+
+        # The existing layered compiler loads this single archive and expects
+        # the backtrace entry point. Keep those callers working during migration.
+        keel_compile_wasm_objects(backtrace "${triple}" "${directory}/compat"
+            SOURCES ${_keel_wasm_debug_sources} FLAGS ${pic_flags} -DKEEL_WASM_BACKTRACE_ONLY=1)
+        keel_add_wasm_archive("core_${arch}" ${compat_objects} ${backtrace})
     endforeach()
 endif()
 add_custom_target(keel_rt_wasm DEPENDS ${_keel_wasm_archives})

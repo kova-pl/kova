@@ -10,19 +10,17 @@
 #endif
 
 #if defined(KEEL_WASM_MINIMAL)
-static inline bool keel_rt_audit_allow_alloc(void) { return true; }
-
-static inline void keel_rt_audit_resize(size_t old_size, size_t new_size) {
-    (void)old_size;
-    (void)new_size;
-}
-
-static inline void keel_rt_audit_change_handles(int delta) { (void)delta; }
+#define keel_rt_audit_allow_alloc() true
+#define keel_rt_audit_resize(old_size, new_size) ((void)(old_size), (void)(new_size))
+#define keel_rt_audit_change_handles(delta) ((void)(delta))
+#define keel_rt_audit_malloc(size) malloc(size)
+#define keel_rt_audit_calloc(size) calloc(1, (size))
+#define keel_rt_audit_realloc(ptr, old_size, new_size) ((void)(old_size), realloc((ptr), (new_size)))
+#define keel_rt_audit_free(ptr, size) ((void)(size), free(ptr))
 #else
 bool keel_rt_audit_allow_alloc(void);
 void keel_rt_audit_resize(size_t old_size, size_t new_size);
 void keel_rt_audit_change_handles(int delta);
-#endif
 
 static inline void* keel_rt_audit_malloc(size_t size) {
     if (!keel_rt_audit_allow_alloc()) return NULL;
@@ -51,3 +49,4 @@ static inline void keel_rt_audit_free(void* ptr, size_t size) {
     free(ptr);
     keel_rt_audit_resize(size, 0);
 }
+#endif

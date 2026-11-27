@@ -138,8 +138,8 @@ void keel_async_slab_read_stats(keel_sl_stats_t* stats) {
 #endif
 
 #if defined(KEEL_WASM_MINIMAL) && !defined(KEEL_WASM_BACKTRACE_ONLY)
-/* Override the micro-core's weak frame hooks when linked into the same module.
- * In a separate module the shared frame head still belongs to the micro-core. */
+/* Standalone debug links override the weak frame hooks. In shared modules,
+ * the debug hooks access the frame head owned by the micro-core. */
 KEEL_WASM_ABI void keel_async_frame_push(keel_async_frame_hdr_t* hdr, const char* fn_name, uint32_t frame_size) {
     if (!hdr) return;
     hdr->fn_name = fn_name ? fn_name : "?";

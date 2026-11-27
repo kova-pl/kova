@@ -162,24 +162,33 @@ KEEL_WASM_ABI void keel_async_frame_free(void* ptr, size_t bytes) {
 }
 
 #if defined(KEEL_WASM_MINIMAL)
-KEEL_WASM_ABI __attribute__((weak))
+/* A standalone link can replace the stubs with the debug pack. Shared
+ * modules need strong definitions so LLD resolves local calls directly. */
+#if defined(KEEL_WASM_LAYERED)
+#define KEEL_WASM_DEBUG_STUB KEEL_WASM_ABI
+#else
+#define KEEL_WASM_DEBUG_STUB __attribute__((weak))
+#endif
+
+KEEL_WASM_DEBUG_STUB
 void* keel_async_slab_alloc(keel_async_slab_t* slab, size_t bytes) { (void)slab; return keel_async_frame_alloc(bytes); }
 
-KEEL_WASM_ABI __attribute__((weak))
+KEEL_WASM_DEBUG_STUB
 void keel_async_slab_free(keel_async_slab_t* slab, void* ptr, size_t bytes) { (void)slab; keel_async_frame_free(ptr, bytes); }
 
-KEEL_WASM_ABI __attribute__((weak))
+KEEL_WASM_DEBUG_STUB
 void keel_async_frame_push(keel_async_frame_hdr_t* hdr, const char* fn_name, uint32_t frame_size) {
     (void)hdr;
     (void)fn_name;
     (void)frame_size;
 }
 
-KEEL_WASM_ABI __attribute__((weak))
+KEEL_WASM_DEBUG_STUB
 void keel_async_frame_set_point(keel_async_frame_hdr_t* hdr, uint32_t point) { (void)hdr; (void)point; }
 
-KEEL_WASM_ABI __attribute__((weak))
+KEEL_WASM_DEBUG_STUB
 void keel_async_frame_pop(keel_async_frame_hdr_t* hdr) { (void)hdr; }
+#undef KEEL_WASM_DEBUG_STUB
 #else
 void keel_async_frame_push(keel_async_frame_hdr_t* hdr, const char* fn_name, uint32_t frame_size) {
     if (!hdr) return;
