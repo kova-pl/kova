@@ -3186,6 +3186,26 @@ fn main() -> i64 {
     check(status == 0 && output == "values and ownership\n", "structural equality and linear ownership run natively");
 }
 
+void test_modal_activations() {
+    const auto fixture_dir = std::filesystem::path(KEELC_FIXTURE_DIR) / "stage1_conformance";
+    int status = -1;
+    const auto output = compile_and_run_keel((fixture_dir / "v1_p0_s0_modal.keel").string(), "modal", status);
+    check(status == 0 && output == "modal islands PASS\n", "modal activations, transfers and early returns execute");
+
+    for (const auto& [fixture, code] : std::vector<std::pair<std::string, std::string>>{
+             {"e0901", "E0901"}, {"e0902", "E0902"}, {"e0903", "E0903"},
+             {"e0904", "E0904"}, {"e0905", "E0905"}, {"e0906", "E0906"},
+             {"e0907", "E0907"}, {"e0908_pool", "E0908"}, {"e0908_transfer", "E0908"}}) {
+        keel::DiagEngine diagnostics;
+        keel::driver::LoadedProgram program;
+        const auto source = fixture_dir / ("v1_p0_s0_neg_" + fixture + ".keel");
+        if (keel::driver::ModuleLoader(diagnostics).load(source.string(), program))
+            (void)keel::sema::Checker(program.ast, diagnostics).check(program.merged_file);
+        const auto found = std::ranges::find(diagnostics.diagnostics(), code, &keel::Diagnostic::code);
+        check(found != diagnostics.diagnostics().end(), ("modal fixture diagnoses " + code).c_str());
+    }
+}
+
 void test_modal_reference_storage() {
     expect_compile_error("E0901", "struct Node { next: Option[ref Node] }");
     expect_compile_error("E0901", "struct Node { next: [2]ref Node }");
@@ -3991,6 +4011,7 @@ ENDFN
 }
 
 int main() {
+    test_modal_activations();
     test_modal_reference_storage();
     test_formatter_cli_exit_codes();
     test_native_select();

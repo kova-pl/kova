@@ -149,6 +149,7 @@ struct TirVisitor {
             } else if constexpr (std::is_same_v<T, IrContextGet>) {
                 expr(e.key);
             } else if constexpr (std::is_same_v<T, IrWithExpr>) {
+                expr(e.island_handle);
                 for (size_t i = 0; i <= e.pushes.size(); ++i) {
                     if (e.mem_position == i) expr(e.mem_push);
                     if (i < e.pushes.size()) expr(e.pushes[i].value);
@@ -224,6 +225,8 @@ private:
             }
         } else if (const auto* select = std::get_if<IrSelect>(&node.kind)) {
             for (const auto& arm : select->arms) bind(arm.binder);
+        } else if (const auto* with = std::get_if<IrWithExpr>(&node.kind); with && with->island_handle) {
+            bind(with->island.binder);
         }
         TirVisitor::expression(node);
     }
@@ -565,6 +568,12 @@ private:
                 return result;
             } else if constexpr (std::is_same_v<T, IrWithExpr>) {
                 auto outer = ambient_;
+                if (e.island_handle) {
+                    auto manager = value(e.island_handle);
+                    if (e.island.push_manager) ambient_ = manager.managers;
+                    scopes_.emplace_back();
+                    bind(e.island.binder, manager);
+                }
                 for (size_t i = 0; i <= e.pushes.size(); ++i) {
                     if (e.mem_push && e.mem_position == i) {
                         ambient_ = value(e.mem_push).managers;
@@ -573,6 +582,7 @@ private:
                     if (i < e.pushes.size()) expr(e.pushes[i].value);
                 }
                 auto result = block(e.body_stmts, e.body_tail);
+                if (e.island_handle) scopes_.pop_back();
                 ambient_ = std::move(outer);
                 return result;
             } else {

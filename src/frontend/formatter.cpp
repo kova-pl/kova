@@ -51,7 +51,7 @@ bool wants_space(Kind left, Kind right, bool prefix) {
     if (right == Kind::RBrace) return left != Kind::LBrace;
     if (right == Kind::LParen) {
         return left != Kind::Ident && left != Kind::KwNew && left != Kind::KwFn &&
-               left != Kind::KwContext &&
+               left != Kind::KwContext && left != Kind::KwImport &&
                left != Kind::RParen && left != Kind::RBracket;
     }
     if (right == Kind::LBracket &&

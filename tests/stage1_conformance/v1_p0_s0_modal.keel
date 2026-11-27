@@ -1,0 +1,53 @@
+import std.mem
+
+struct Leaf { value: i64 }
+struct Config { leaf: Option[ref mut Leaf] }
+struct Root {
+    value: i64,
+    child: Option[ref mut Leaf],
+    config: Option[ref frozen Config],
+}
+
+fn read_leaf(leaf: ref Leaf) -> i64 { leaf.value }
+
+fn main() -> i64 {
+    let config = MutIsland[Config].create(65536, Config { leaf: None })
+    config.with_mut(|root: ref mut Config| -> void {
+        root.leaf = Some(new Leaf { value: 16 })
+    })
+    let frozen = freeze(move config)
+    let child = MutIsland[Leaf].create(65536, Leaf { value: 20 })
+    let scratch = MutIsland[Leaf].create(65536, Leaf { value: 2 })
+    let parent = MutIsland[Root].create(65536, Root { value: 0, child: None, config: None })
+
+    let answer = parent.with_mut(|root: ref mut Root| -> i64 {
+        let cfg = parent.import(&frozen)
+        root.config = Some(cfg)
+        root.child = Some(parent.adopt(move child))
+        root.value = scratch.with_mut(|tmp: ref mut Leaf| -> i64 {
+            tmp.value += root.value
+            return read_leaf(tmp)
+        })
+        let copied = scratch.with_ref(|tmp: ref Leaf| -> i64 {
+            root.value += tmp.value
+            root.value
+        })
+        let leaf_read = match cfg.leaf { Some(leaf) => read_leaf(leaf), None => 0 }
+        let child_read = match root.child { Some(leaf) => read_leaf(leaf), None => 0 }
+        return copied + leaf_read + child_read + 2
+    })
+
+    frozen.destroy()
+    scratch.destroy()
+    let published = freeze(move parent)
+    assert_eq(published.with_ref(|root: ref Root| -> i64 {
+        match root.config {
+            Some(cfg) => match cfg.leaf { Some(leaf) => read_leaf(leaf), None => 0 },
+            None => 0,
+        }
+    }), 16)
+    published.destroy()
+    assert_eq(answer, 42)
+    println("modal islands PASS")
+    return 0
+}

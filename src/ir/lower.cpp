@@ -175,6 +175,7 @@ IrExprPtr Lowerer::lower_spawn(ExprId receiver, const sema::SpawnClosureInfo& in
             spawn.captures.push_back(std::make_unique<IrExpr>(IrExpr{capture.type, IrVar{capture.name}}));
         }
         auto saved_cleanups = std::exchange(cleanup_scopes_, {});
+        const auto previous_scope_base = std::exchange(return_scope_base_, 0);
         const auto previous_ret = std::exchange(current_fn_ret_, void_type);
         const auto& expression = ast_.exprs.get(info.body.index).kind;
         if (const auto* block = std::get_if<BlockExpr>(&expression)) {
@@ -184,6 +185,7 @@ IrExprPtr Lowerer::lower_spawn(ExprId receiver, const sema::SpawnClosureInfo& in
         }
         current_fn_ret_ = previous_ret;
         cleanup_scopes_ = std::move(saved_cleanups);
+        return_scope_base_ = previous_scope_base;
     } else {
         auto callable = lower_expr(info.callable);
         const auto signature = callable->type;
@@ -197,6 +199,46 @@ IrExprPtr Lowerer::lower_spawn(ExprId receiver, const sema::SpawnClosureInfo& in
     IrCall result{"spawn_result", {}};
     result.args.push_back(std::make_unique<IrExpr>(IrExpr{i64, std::move(spawn)}));
     return std::make_unique<IrExpr>(IrExpr{type, std::move(result)});
+}
+
+IrExprPtr Lowerer::island_handle(ExprId island) {
+    auto value = lower_expr(island);
+    const auto type = sema_.types.island(value->type)->fields.front().type;
+    return std::make_unique<IrExpr>(IrExpr{type, IrField{std::move(value), "handle", 0}});
+}
+
+IrExprPtr Lowerer::lower_island_call(const sema::IslandCall& call, sema::SemTypeId type) {
+    using Kind = sema::IslandCall::Kind;
+    if (call.kind == Kind::Freeze) {
+        auto handle = island_handle(call.operand);
+        const auto pointer = handle->type;
+        IrCall freeze{"keel_island_freeze", {}};
+        freeze.args.push_back(std::move(handle));
+        IrStructLit value{sema_.types.mangle(type), {}, {}};
+        value.fields.emplace_back("handle", std::make_unique<IrExpr>(IrExpr{pointer, std::move(freeze)}));
+        return std::make_unique<IrExpr>(IrExpr{type, std::move(value)});
+    }
+    if (call.kind == Kind::Import || call.kind == Kind::Adopt) {
+        IrCall operation{call.kind == Kind::Import ? "keel_island_import_frozen" : "keel_island_adopt", {}};
+        operation.args.push_back(island_handle(call.receiver));
+        operation.args.push_back(island_handle(call.operand));
+        return std::make_unique<IrExpr>(IrExpr{type, std::move(operation)});
+    }
+    IrWithExpr activation;
+    activation.island_handle = island_handle(call.receiver);
+    activation.island = IrWithExpr::Island{call.root_binding, call.root_ref,
+        call.kind != Kind::WithFrozen, call.kind == Kind::WithMut};
+    const auto previous_base = std::exchange(return_scope_base_, cleanup_scopes_.size());
+    const auto previous_ret = std::exchange(current_fn_ret_, type);
+    const auto& body = ast_.exprs.get(call.operand.index).kind;
+    if (const auto* block = std::get_if<BlockExpr>(&body)) {
+        activation.body_stmts = lower_block_stmts(*block, true);
+    } else {
+        activation.body_tail = maybe_coerce_dyn(maybe_widen_result(lower_expr(call.operand), type), type);
+    }
+    current_fn_ret_ = previous_ret;
+    return_scope_base_ = previous_base;
+    return std::make_unique<IrExpr>(IrExpr{type, std::move(activation)});
 }
 
 IrFunction Lowerer::lower_fn(const FnDecl& fn, const std::string& mangled_name,
@@ -265,7 +307,7 @@ std::vector<IrStmtPtr> Lowerer::lower_block_stmts(const BlockExpr& blk, bool is_
                 const std::string tmp = fresh_tmp("_ret");
                 const auto rt = val->type;
                 stmts.push_back(std::make_unique<IrStmt>(IrStmt{IrLet{tmp, rt, false, std::move(val)}}));
-                emit_cleanups(0, stmts);
+                emit_cleanups(return_scope_base_, stmts);
                 stmts.push_back(std::make_unique<IrStmt>(
                     IrStmt{IrReturn{std::make_unique<IrExpr>(IrExpr{rt, IrVar{tmp}})}}));
             } else {
@@ -326,7 +368,8 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
                 }
             } else if constexpr (std::is_same_v<T, ReturnStmt>) {
                 bool any_cleanup = false;
-                for (const auto& sc : cleanup_scopes_) {
+                for (size_t i = return_scope_base_; i < cleanup_scopes_.size(); ++i) {
+                    const auto& sc = cleanup_scopes_[i];
                     if (sc.size() > static_cast<size_t>(is_loop_boundary(sc))) { any_cleanup = true; break; }
                 }
                 if (s.value.valid() && any_cleanup) {
@@ -334,11 +377,11 @@ void Lowerer::lower_stmt(StmtId id, std::vector<IrStmtPtr>& out) {
                     const std::string tmp = fresh_tmp("_ret");
                     const auto rt = val->type;
                     out.push_back(std::make_unique<IrStmt>(IrStmt{IrLet{tmp, rt, false, std::move(val)}}));
-                    emit_cleanups(0, out);
+                    emit_cleanups(return_scope_base_, out);
                     out.push_back(std::make_unique<IrStmt>(
                         IrStmt{IrReturn{std::make_unique<IrExpr>(IrExpr{rt, IrVar{tmp}})}}));
                 } else {
-                    emit_cleanups(0, out);
+                    emit_cleanups(return_scope_base_, out);
                     auto value = s.value.valid() ? maybe_coerce_dyn(
                         maybe_widen_result(lower_expr(s.value), current_fn_ret_), current_fn_ret_) : nullptr;
                     if (value && sema::find_annotation(node.annotations, "must_tail")) {
@@ -538,7 +581,7 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
             } else if constexpr (std::is_same_v<T, NewExpr>) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrNew{lower_expr(e.operand), e.manager.valid() ? lower_expr(e.manager) : nullptr}});
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
-                if (e.op == TokenKind::KwMove) {
+                if (e.op == TokenKind::KwMove || e.op == TokenKind::Amp) {
                     return lower_expr(e.operand);
                 }
                 if (e.op == TokenKind::Minus) {
@@ -552,7 +595,7 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 }
                 if (e.op == TokenKind::KwTry) {
                     return std::make_unique<IrExpr>(
-                        IrExpr{ty, IrTry{lower_expr(e.operand), snapshot_cleanups(0)}});
+                        IrExpr{ty, IrTry{lower_expr(e.operand), snapshot_cleanups(return_scope_base_)}});
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, IrUnary{e.op, lower_expr(e.operand)}});
             } else if constexpr (std::is_same_v<T, BinaryExpr>) {
@@ -566,6 +609,8 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 if (sema_.types.is_dyn_trait(ty)) return maybe_coerce_dyn(std::move(operand), ty);
                 return std::make_unique<IrExpr>(IrExpr{ty, IrCast{std::move(operand), ty}});
             } else if constexpr (std::is_same_v<T, CallExpr>) {
+                if (const auto* island = sema_.island_call(id, current_mono_fn_))
+                    return lower_island_call(*island, ty);
                 if (const auto* spawn = sema_.spawn_closure(id, current_mono_fn_)) {
                     const auto& field = std::get<FieldExpr>(ast_.exprs.get(e.callee.index).kind);
                     return lower_spawn(field.base, *spawn, ty);
@@ -723,6 +768,11 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 }
                 return std::make_unique<IrExpr>(IrExpr{ty, IrVoidLit{}});
             } else if constexpr (std::is_same_v<T, FieldExpr>) {
+                if (e.field == "value") {
+                    const auto* view = std::get_if<CastExpr>(&ast_.exprs.get(e.base.index).kind);
+                    if (view && !view->target.valid() && sema_.types.is_heap_ref(type_of(view->expr)))
+                        return std::make_unique<IrExpr>(IrExpr{ty, IrUnary{TokenKind::Star, lower_expr(view->expr)}});
+                }
                 if (auto slot = sema_.builtin_context_get.find(id.index); slot != sema_.builtin_context_get.end()) {
                     return std::make_unique<IrExpr>(
                         IrExpr{ty, IrContextGet{slot->second, sema_.types.i64_type(), nullptr}});

@@ -64,6 +64,15 @@ struct SpawnClosureInfo {
     std::vector<VarSymbol> captures;
 };
 
+struct IslandCall {
+    enum class Kind { WithMut, WithRef, WithFrozen, Freeze, Import, Adopt, Evacuate };
+    Kind kind;
+    ExprId receiver{};
+    ExprId operand{};
+    std::string root_binding{};
+    SemTypeId root_ref = kInvalidType;
+};
+
 struct ChannelSlotInfo {
     enum class Operation { Pack, Unpack, Discard };
     Operation operation;
@@ -83,6 +92,19 @@ struct SemaResult {
     std::unordered_map<uint32_t, SemTypeId> expr_types;
     std::unordered_map<uint32_t, std::string> resolved_calls;
     std::unordered_map<std::string, std::unordered_map<uint32_t, SpawnClosureInfo>> spawn_closures;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, IslandCall>> island_calls;
+
+    [[nodiscard]] const IslandCall* island_call(ExprId id, const std::string& function) const {
+        const auto instance = island_calls.find(function);
+        if (instance != island_calls.end()) {
+            const auto found = instance->second.find(id.index);
+            if (found != instance->second.end()) return &found->second;
+        }
+        const auto ordinary = island_calls.find("");
+        if (ordinary == island_calls.end()) return nullptr;
+        const auto found = ordinary->second.find(id.index);
+        return found == ordinary->second.end() ? nullptr : &found->second;
+    }
 
     [[nodiscard]] const SpawnClosureInfo* spawn_closure(ExprId id, const std::string& function) const {
         const auto find = [&](const std::string& name) -> const SpawnClosureInfo* {
@@ -275,6 +297,28 @@ private:
     SemTypeId check_spawn_closure(ExprId id, const CallExpr& call, bool scoped);
     bool validate_channel_element(SemTypeId element, Span span);
     size_t ambient_manager_scope_ = 0;
+    struct Activation {
+        IslandCall::Kind kind;
+        std::string handle;
+        size_t handle_depth;
+        size_t depth;
+        SemTypeId inferred_ret = kInvalidType;
+    };
+    std::vector<Activation> activations_;
+    std::unordered_set<uint32_t> downgraded_places_;
+    size_t loop_depth_ = 0;
+    const VarSymbol* binding_of(ExprId expression) const;
+    const Activation* activation_of(ExprId expression) const;
+    const Activation* active_mut_island() const;
+    bool check_pinned(ExprId expression, Span span);
+    bool mode_crossing(SemTypeId type) const;
+    void check_activation_result(ExprId value, SemTypeId type, Span span);
+    std::optional<SemTypeId> check_island_method(ExprId id, const CallExpr& call,
+        const FieldExpr& field, SemTypeId receiver, SemTypeId expected);
+    SemTypeId check_activation(ExprId id, ExprId receiver, ExprId callable,
+        SemTypeId root, IslandCall::Kind kind, SemTypeId expected);
+    SemTypeId check_freeze(ExprId id, ExprId operand);
+    void check_modal_store(ExprId target, ExprId value, SemTypeId type, Span span);
     std::unordered_set<uint64_t> used_key_ids_;
     std::unordered_set<std::string> private_keys_;
     std::string current_fn_name_;
@@ -286,7 +330,9 @@ private:
     std::unordered_map<std::string, const StructDecl*> generic_structs_;
     std::unordered_set<const StructDecl*> legacy_storage_;
     std::unordered_set<const FnDecl*> legacy_ref_writes_;
+    std::unordered_set<const FnDecl*> legacy_island_snapshots_;
     bool legacy_ref_write_ = false;
+    bool legacy_island_snapshot_ = false;
     void check_field_storage(const StructDecl& declaration, const StructTypeSem& layout);
     std::optional<RefCap> reference_access(ExprId place) const;
     SemTypeId adapt_field_type(SemTypeId field, RefCap receiver);

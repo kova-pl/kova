@@ -163,6 +163,14 @@ struct IrWithExpr {
     std::vector<PushItem> pushes;
     std::vector<IrStmtPtr> body_stmts;
     IrExprPtr body_tail;
+    struct Island {
+        std::string binder;
+        sema::SemTypeId root_type = sema::kInvalidType;
+        bool pin = false;
+        bool push_manager = false;
+    };
+    Island island{};
+    IrExprPtr island_handle{};
 };
 
 struct IrExpr {

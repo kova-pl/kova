@@ -1018,7 +1018,7 @@ ExprId Parser::parse_expr(uint8_t min_bp, bool allow_struct_lit) {
                 const uint32_t start = ctx_.exprs.get(lhs.index).span.offset;
                 std::string field;
                 if (at(TokenKind::Ident) || at(TokenKind::IntLit) || at(TokenKind::KwNew) ||
-                    at(TokenKind::KwContext)) {
+                    at(TokenKind::KwContext) || at(TokenKind::KwImport)) {
                     field = std::string(text_of(advance()));
                 } else {
                     diag_.error("E0140", cur().span(), qualified

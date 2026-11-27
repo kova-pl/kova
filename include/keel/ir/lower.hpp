@@ -21,6 +21,7 @@ private:
     std::string current_mono_fn_;
     std::string current_pkg_;
     sema::SemTypeId current_fn_ret_ = sema::kInvalidType;
+    size_t return_scope_base_ = 0;
     std::vector<IrFunction> spawn_bodies_;
 
     struct DeferCleanup { ExprId expr; std::string capture{}; };
@@ -40,6 +41,8 @@ private:
     sema::SemTypeId type_of(ExprId id) const;
     IrExprPtr lower_expr(ExprId id);
     IrExprPtr lower_spawn(ExprId receiver, const sema::SpawnClosureInfo& info, sema::SemTypeId type);
+    IrExprPtr lower_island_call(const sema::IslandCall& call, sema::SemTypeId type);
+    IrExprPtr island_handle(ExprId island);
     IrExprPtr maybe_widen_result(IrExprPtr expr, sema::SemTypeId target_type);
     IrExprPtr maybe_coerce_dyn(IrExprPtr expr, sema::SemTypeId target_type);
     void emit_cleanups(size_t from_scope_idx, std::vector<IrStmtPtr>& out);

@@ -67,6 +67,7 @@ private:
     std::vector<Node> graph_{{}};
     std::optional<NodeId> cursor_ = 0;
     std::vector<Loop> loops_;
+    std::optional<NodeId> activation_exit_;
     std::set<std::pair<std::string, uint32_t>> diagnostics_;
     std::unordered_set<uint32_t> view_closures_;
     std::optional<size_t> capture_base_;
@@ -203,6 +204,7 @@ private:
 
     void exit_function(Span span) {
         if (!replaying_defer_) exit_scopes(function_base_, span);
+        if (activation_exit_) edge(cursor_, *activation_exit_);
         cursor_.reset();
     }
 
@@ -452,12 +454,39 @@ private:
                 for (auto item : e.elems) expr(item, Use::Escape);
             } else if constexpr (std::is_same_v<T, CallExpr>) {
                 const auto& callee = ast_.exprs.get(e.callee.index).kind;
+                if (const auto* island = sema_.island_call(id, fn_)) {
+                    expr(island->receiver, Use::Read);
+                    using Kind = IslandCall::Kind;
+                    if (island->kind == Kind::WithMut || island->kind == Kind::WithRef ||
+                        island->kind == Kind::WithFrozen) {
+                        const auto start = cursor_;
+                        const auto join = this->node();
+                        const auto previous_exit = std::exchange(activation_exit_, join);
+                        const auto base = std::exchange(function_base_, scopes_.size());
+                        auto loops = std::exchange(loops_, {});
+                        enter_scope();
+                        if (island->root_binding != "_")
+                            bind(island->root_binding, island->root_ref, node.span);
+                        expr(island->operand, ty == sema_.types.void_type() ? Use::Discard : Use::Return);
+                        leave_scope(node.span);
+                        edge(cursor_, join);
+                        cursor_ = start ? std::optional<NodeId>{join} : std::nullopt;
+                        loops_ = std::move(loops);
+                        function_base_ = base;
+                        activation_exit_ = previous_exit;
+                    } else {
+                        expr(island->operand, Use::Read);
+                    }
+                    if (use == Use::Discard) discarded(ty, node.span);
+                    return;
+                }
                 if (const auto* spawn = sema_.spawn_closure(id, fn_)) {
                     expr(std::get<FieldExpr>(callee).base, Use::Read);
                     if (spawn->body.valid()) {
                         for (const auto& capture : spawn->captures) {
                             if (const auto binding = lookup(capture.name))
-                                use_place(*binding, sema_.types.is_result(capture.type) ? Use::Move : Use::Read,
+                                use_place(*binding, sema_.types.is_result(capture.type) ||
+                                          sema_.types.is_unique(capture.type) ? Use::Move : Use::Read,
                                           capture.type, node.span);
                         }
                         const auto caller = cursor_;
@@ -465,6 +494,7 @@ private:
                         edge(caller, body);
                         cursor_ = body;
                         const auto base = std::exchange(function_base_, scopes_.size());
+                        const auto previous_exit = std::exchange(activation_exit_, {});
                         auto loops = std::exchange(loops_, {});
                         const auto replay = std::exchange(replaying_defer_, false);
                         enter_scope();
@@ -475,6 +505,7 @@ private:
                         replaying_defer_ = replay;
                         loops_ = std::move(loops);
                         function_base_ = base;
+                        activation_exit_ = previous_exit;
                         cursor_ = caller;
                     } else {
                         expr(spawn->callable, Use::Read);

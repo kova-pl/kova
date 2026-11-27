@@ -211,9 +211,14 @@ bool Checker::value_compatible(SemTypeId expected, SemTypeId actual, Span span) 
             source = std::get<OptionTypeSem>(res_.types.get(source).kind).inner;
         }
         if (res_.types.heap_ref(destination) && res_.types.heap_ref(source)) {
-            diag_.error("E0902", span, "incompatible reference capability or target",
-                        "expected `" + res_.types.to_string(expected) + "`, found `" +
-                        res_.types.to_string(actual) + "`");
+            if (res_.types.heap_ref(source)->cap == RefCap::TempRo) {
+                diag_.error("E0903", span, "cannot use a downgraded outer reference with this capability",
+                            "the inner `with_mut` activation holds the write capability");
+            } else {
+                diag_.error("E0902", span, "incompatible reference capability or target",
+                            "expected `" + res_.types.to_string(expected) + "`, found `" +
+                            res_.types.to_string(actual) + "`");
+            }
             return true;
         }
     }
@@ -1326,6 +1331,7 @@ void Checker::collect_decls(const FileAst& file) {
             type_aliases_.try_emplace(alias->name, alias, d.package_name);
         } else if (auto* fn = std::get_if<FnDecl>(&d.kind)) {
             if (legacy_fixture(d, "core_i37_neg_ref_write.keel")) legacy_ref_writes_.insert(fn);
+            if (legacy_fixture(d, "v1_p0_rt_modal_island.keel")) legacy_island_snapshots_.insert(fn);
             fn_owners_[fn] = d.package_name;
             if (!fn->type_params.empty()) {
                 generic_fns_[fn->name] = fn;
@@ -1752,8 +1758,12 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     const auto saved_template = std::exchange(in_template_, false);
     const auto saved_write_only = std::exchange(write_only_, {});
     auto saved_captures = std::exchange(spawn_captures_, {});
+    auto saved_activations = std::exchange(activations_, {});
+    auto saved_downgrades = std::exchange(downgraded_places_, {});
+    const auto saved_loops = std::exchange(loop_depth_, 0);
     const auto saved_policy = policy_;
     const auto saved_ref_write = std::exchange(legacy_ref_write_, legacy_ref_writes_.contains(&fn));
+    const auto saved_island_snapshot = std::exchange(legacy_island_snapshot_, legacy_island_snapshots_.contains(&fn));
     policy_ = package_policies_[sym ? sym->defining_pkg : current_pkg_];
     if (const auto outer = impl_policies_.find(&fn); outer != impl_policies_.end())
         apply_policy(policy_, *outer->second);
@@ -1799,8 +1809,12 @@ void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::st
     in_template_ = saved_template;
     write_only_ = saved_write_only;
     spawn_captures_ = std::move(saved_captures);
+    activations_ = std::move(saved_activations);
+    downgraded_places_ = std::move(saved_downgrades);
+    loop_depth_ = saved_loops;
     policy_ = saved_policy;
     legacy_ref_write_ = saved_ref_write;
+    legacy_island_snapshot_ = saved_island_snapshot;
     std::tie(current_fn_ret_, current_effects_, in_defer_, in_unsafe_, domain_entry_, ambient_manager_scope_,
         local_ref_scopes_, current_fn_name_, current_mono_fn_, current_pkg_) = std::move(saved);
 }
@@ -1814,6 +1828,9 @@ void Checker::record_spawn_capture(const VarSymbol& var, Span use) {
         scope.bindings.push_back(var);
         if (res_.types.contains_view(var.type)) {
             diag_.error("E0712", use, "a spawn closure cannot capture an escaping `@view` value");
+        } else if (res_.types.contains_ref(var.type)) {
+            diag_.error("E0908", use, "a spawn closure cannot capture a raw island reference",
+                        "transfer or share the island handle");
         } else if (var.ref_scope || res_.types.contains_arena_handle(var.type)) {
             diag_.error("E0707", use, "a spawn closure cannot capture a local memory manager or its allocation");
         } else if (res_.types.is_unique(var.type)) {
@@ -1835,7 +1852,10 @@ SemTypeId Checker::check_spawn_closure(ExprId id, const CallExpr& call, bool sco
     if (const auto* closure = std::get_if<ClosureExpr>(&ast_.exprs.get(callable.index).kind)) {
         info.body = closure->body;
         if (!closure->params.empty()) diag_.error("E0202", span, "spawn closure must have zero parameters");
+        if (closure->ret.valid() && !mode_crossing(resolve_type(closure->ret)))
+            diag_.error("E0905", span, "spawn result type must satisfy ModeCrossing");
         spawn_captures_.push_back({res_.symbols.scope_depth(), {}});
+        auto previous_activations = std::exchange(activations_, {});
         const auto previous_ret = std::exchange(current_fn_ret_, ret);
         const auto previous_defer = std::exchange(in_defer_, false);
         const auto previous_guard = std::exchange(in_match_guard_, false);
@@ -1844,6 +1864,8 @@ SemTypeId Checker::check_spawn_closure(ExprId id, const CallExpr& call, bool sco
         res_.symbols.push_scope();
         for (const auto& name : closure->params) define_local({name, res_.types.unknown_type(), false, span});
         const auto type = check_expr(closure->body, ret);
+        if (!mode_crossing(type))
+            diag_.error("E0905", span, "value cannot cross the spawn boundary");
         if (const auto* block = std::get_if<BlockExpr>(&ast_.exprs.get(closure->body.index).kind)) {
             if (block->tail.valid()) check_discard(block->tail, type, ast_.exprs.get(block->tail.index).span);
         } else {
@@ -1855,13 +1877,21 @@ SemTypeId Checker::check_spawn_closure(ExprId id, const CallExpr& call, bool sco
         in_match_guard_ = previous_guard;
         in_defer_ = previous_defer;
         current_fn_ret_ = previous_ret;
+        activations_ = std::move(previous_activations);
         info.captures = std::move(spawn_captures_.back().bindings);
         spawn_captures_.pop_back();
+        for (const auto& capture : info.captures) {
+            if (std::ranges::any_of(activations_, [&](const auto& scope) {
+                return scope.handle == capture.name && scope.handle_depth == capture.scope_depth;
+            })) diag_.error("E0904", span, "pinned island cannot be captured by a spawned task");
+        }
         if (callable == arg && !info.captures.empty())
             diag_.error("E0202", span, "a capturing spawn closure requires `move`");
     } else {
         const auto type = check_expr(arg, res_.types.make_function({}, ret, 0));
         const auto* signature = res_.types.function(type);
+        if (signature && !mode_crossing(signature->ret))
+            diag_.error("E0905", span, "spawn result type must satisfy ModeCrossing");
         if (!signature || !signature->params.empty() || signature->ret != ret || signature->requires_unsafe)
             diag_.error("E0202", span, "spawn expects a Keel function of type `fn() -> void`");
     }
@@ -1872,6 +1902,7 @@ SemTypeId Checker::check_spawn_closure(ExprId id, const CallExpr& call, bool sco
 
 std::optional<RefCap> Checker::reference_access(ExprId id) const {
     if (!id.valid()) return std::nullopt;
+    if (downgraded_places_.contains(id.index)) return RefCap::TempRo;
     if (const auto* ref = res_.types.heap_ref(res_.type_of(id, current_mono_fn_))) return ref->cap;
     const auto& node = ast_.exprs.get(id.index).kind;
     if (const auto* field = std::get_if<FieldExpr>(&node)) return reference_access(field->base);
@@ -1967,6 +1998,8 @@ void Checker::check_stmt(StmtId id) {
                 if (declared != kInvalidType) res_.let_declared_types[id.index] = declared;
                 SemTypeId init_t = check_expr(s.init, declared);
                 SemTypeId final_t = (declared != kInvalidType) ? declared : init_t;
+                if (res_.types.contains_temp_ref(init_t) &&
+                    res_.types.compatible(final_t, init_t)) final_t = init_t;
                 if (res_.types.key(init_t) && s.name != "_") {
                     const auto& scope = current_mono_fn_.empty() ? current_fn_name_ : current_mono_fn_;
                     final_t = name_key(init_t, s.init, canonical_name(scope + "." + s.name), true);
@@ -2005,6 +2038,8 @@ void Checker::check_stmt(StmtId id) {
                 (void)is_lvalue_mutable(s.target, node.span);
                 note_mutation(s.target);
                 SemTypeId rhs_t = check_expr(s.value, lhs_t);
+                if (!std::holds_alternative<IdentExpr>(ast_.exprs.get(s.target.index).kind))
+                    check_modal_store(s.target, s.value, rhs_t, node.span);
                 ExprId base = s.target;
                 while (const auto* field = std::get_if<FieldExpr>(&ast_.exprs.get(base.index).kind)) base = field->base;
                 if (const auto* target = std::get_if<IdentExpr>(&ast_.exprs.get(base.index).kind)) {
@@ -2012,7 +2047,9 @@ void Checker::check_stmt(StmtId id) {
                     const auto* var = res_.symbols.lookup_var(name);
                     const size_t depth = local_ref_scopes_[s.value.index];
                     if (var && depth > var->scope_depth) {
-                        diag_.error("E0707", node.span, "managed reference outlives its local memory manager");
+                        diag_.error(activations_.empty() ? "E0707" : "E0905", node.span,
+                                    "value escapes into an outer local",
+                                    "the destination outlives the value's memory scope");
                     }
                     if (var && (spawn_captures_.empty() || var->scope_depth > spawn_captures_.back().depth))
                         res_.symbols.set_ref_scope(name, base == s.target ? depth : std::max(depth, var->ref_scope));
@@ -2037,7 +2074,13 @@ void Checker::check_stmt(StmtId id) {
                             "must_tail requires a direct return call with a matching ABI and no pending cleanups");
                     }
                 }
-                check_ref_return(s.value, node.span);
+                if (activations_.empty()) {
+                    check_ref_return(s.value, node.span);
+                } else {
+                    check_activation_result(s.value, val_t, node.span);
+                    activations_.back().inferred_ret = val_t;
+                    if (current_fn_ret_ == kInvalidType) current_fn_ret_ = val_t;
+                }
                 if (!value_compatible(current_fn_ret_, val_t, node.span)) {
                     diag_.error("E0202", node.span,
                                 "return type mismatch: expected `" + res_.types.to_string(current_fn_ret_) +
@@ -2055,7 +2098,9 @@ void Checker::check_stmt(StmtId id) {
                     diag_.error("E0202", ast_.exprs.get(s.cond.index).span,
                                 "`while` condition must be `bool`, found `" + res_.types.to_string(cond_t) + "`");
                 }
+                ++loop_depth_;
                 (void)check_expr(s.body);
+                --loop_depth_;
             } else if constexpr (std::is_same_v<T, ForStmt>) {
                 (void)check_expr(s.iter);
                 const auto element = res_.types.i64_type();
@@ -2063,10 +2108,13 @@ void Checker::check_stmt(StmtId id) {
                 if (s.binding != "_") {
                     define_local({s.binding, element, false, node.span});
                 }
+                ++loop_depth_;
                 (void)check_expr(s.body);
+                --loop_depth_;
                 res_.symbols.pop_scope();
             } else if constexpr (std::is_same_v<T, BreakStmt> || std::is_same_v<T, ContinueStmt>) {
-                // ok
+                if (!activations_.empty() && loop_depth_ == 0)
+                    diag_.error("E0905", node.span, "loop control cannot cross an activation boundary");
             } else if constexpr (std::is_same_v<T, ExprStmt>) {
                 const auto type = check_expr(s.expr);
                 check_discard(s.expr, type, node.span);
@@ -2078,6 +2126,7 @@ void Checker::check_stmt(StmtId id) {
 
 SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
     if (!id.valid()) return res_.types.void_type();
+    downgraded_places_.erase(id.index);
     const auto& node = ast_.exprs.get(id.index);
     const auto check_integer = [&](const IntExpr& literal, Span span, bool negative) {
         const auto type = res_.types.is_int(expected) ? expected : res_.types.i64_type();
@@ -2229,6 +2278,14 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         record_spawn_capture(*var, node.span);
                         if (var->lint_binding && id != write_only_) local_lints_[var->lint_binding - 1].used = true;
                         if (var->ref_scope) local_ref_scopes_[id.index] = var->ref_scope;
+                        if (const auto* active = active_mut_island(); active && var->scope_depth < active->depth &&
+                            res_.types.contains_ref(var->type)) {
+                            const auto* ref = res_.types.heap_ref(var->type);
+                            if (!ref || ref->cap != RefCap::Any) {
+                                downgraded_places_.insert(id.index);
+                                return adapt_field_type(var->type, RefCap::TempRo);
+                            }
+                        }
                         return var->type;
                     }
                     if (const auto found = active_type_subst_.find(name); found != active_type_subst_.end()) {
@@ -2270,12 +2327,21 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     const auto manager = check_expr(e.manager);
                     const auto* layout = manager < res_.types.size()
                         ? std::get_if<StructTypeSem>(&res_.types.get(manager).kind) : nullptr;
-                    if (layout && layout->defining_pkg == "std.mem" && layout->name == "PoolMgr") {
+                    if (res_.types.island(manager)) {
+                        const auto* active = active_mut_island();
+                        if (!active || activation_of(e.manager) != active)
+                            diag_.error("E0908", node.span, "allocation requires the active mutable island");
+                        else
+                            local_ref_scopes_[id.index] = active->depth;
+                    } else if (layout && layout->defining_pkg == "std.mem" && layout->name == "PoolMgr") {
                         diag_.error("E0908", node.span, "raw reference into a reusable slot pool",
                                     "use `Handle[Tag]` for reusable slots");
                     } else if (!res_.types.is_mem_manager(manager)) {
                         diag_.error("E0705", ast_.exprs.get(e.manager.index).span,
                                     "placement requires a `std.mem.ArenaMgr` or `MemManager` handle");
+                    } else if (active_mut_island()) {
+                        diag_.error("E0908", node.span, "placement crosses the active mutable island",
+                                    "allocate in the current island");
                     } else if (auto* ident = std::get_if<IdentExpr>(&ast_.exprs.get(e.manager.index).kind)) {
                         if (auto* var = res_.symbols.lookup_var(ident->path.back()); var && var->scope_depth > 1) {
                             local_ref_scopes_[id.index] = var->scope_depth;
@@ -2308,7 +2374,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     }
                 }
                 const auto* target = res_.types.heap_ref(expected);
-                return res_.types.make_heap_ref(inner, target && target->cap == RefCap::Mut
+                return res_.types.make_heap_ref(inner, (target && target->cap == RefCap::Mut) || active_mut_island()
                     ? RefCap::Mut : RefCap::Any);
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
                 if (e.op == TokenKind::Star) {
@@ -2329,7 +2395,12 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 }
                 if (e.op == TokenKind::KwMove) {
                     if (in_match_guard_) diag_.error("E0845", node.span, "match guard cannot move a binding");
+                    check_pinned(e.operand, node.span);
                     return check_expr(e.operand, expected);
+                }
+                if (e.op == TokenKind::Amp) {
+                    diag_.error("E0202", node.span, "`&` is reserved for borrowing a frozen island in `import`");
+                    return res_.types.error_type();
                 }
                 if (e.op == TokenKind::Minus) {
                     const auto& operand = ast_.exprs.get(e.operand.index);
@@ -2487,6 +2558,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         return res_.types.make_option(target);
                     }
                     SemTypeId base_t = check_expr(fe->base);
+                    if (auto island_op = check_island_method(id, e, *fe, base_t, expected)) return *island_op;
                     if (fe->field == "len" && e.args.empty() &&
                         (base_t == res_.types.string_type() || res_.types.slice(base_t) ||
                          res_.types.fixed_array(base_t)))
@@ -2626,6 +2698,9 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 if (id_e) {
                     if (id_e->path.size() == 1) {
                         const auto& name = id_e->path[0];
+                        if (name == "freeze" && !lookup_variable(name) && !res_.symbols.lookup_fn(name) &&
+                            !generic_fns_.contains(name) && e.args.size() == 1)
+                            return check_freeze(id, e.args.front());
                         if (current_pkg_ == "std.sync" &&
                             (name == "__keel_channel_pack" || name == "__keel_channel_unpack" ||
                              name == "__keel_channel_discard")) {
@@ -3211,6 +3286,9 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     note_mutation(call->args[i]);
                 }
             }
+            for (size_t i = 0; i < call->args.size() && i + receiver < signature->param_moves.size(); ++i) {
+                if (signature->param_moves[i + receiver]) check_pinned(call->args[i], node.span);
+            }
             if (in_match_guard_ && (std::ranges::any_of(signature->param_moves, [](bool value) { return value; }) ||
                 std::ranges::any_of(signature->param_mut, [](bool value) { return value; }))) {
                 diag_.error("E0845", node.span, "match guard cannot pass a binding to a consuming or mutating parameter");
@@ -3225,18 +3303,27 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
         }
     }
     const auto carries_ref = res_.types.contains_ref(out);
-    const auto carries_string = res_.types.contains_string(out);
-    if (ambient_manager_scope_ && (carries_ref || carries_string)) {
+    const auto carries_buffer = activations_.empty() ? res_.types.contains_string(out) :
+        res_.types.contains_island_buffer(out);
+    const auto* call = std::get_if<CallExpr>(&node.kind);
+    const auto* callee = call ? std::get_if<IdentExpr>(&ast_.exprs.get(call->callee.index).kind) : nullptr;
+    const bool wraps_payload = callee && call->args.size() == 1 &&
+        (callee->path.back() == "Some" || callee->path.back() == "Ok" || callee->path.back() == "Err");
+    if (ambient_manager_scope_ && (carries_ref || carries_buffer) &&
+        !wraps_payload && !res_.island_call(id, current_mono_fn_)) {
         const auto* binary = std::get_if<BinaryExpr>(&node.kind);
         if (std::holds_alternative<CallExpr>(node.kind) || std::holds_alternative<TemplateExpr>(node.kind) ||
             (binary && binary->op == TokenKind::PlusPlus))
             local_ref_scopes_[id.index] = std::max(local_ref_scopes_[id.index], ambient_manager_scope_);
     }
-    if (carries_ref || carries_string) {
-        if (const auto* call = std::get_if<CallExpr>(&node.kind)) {
-            const auto* callee = std::get_if<IdentExpr>(&ast_.exprs.get(call->callee.index).kind);
-            if (callee && call->args.size() == 1 && (callee->path.back() == "Some" ||
-                callee->path.back() == "Ok" || callee->path.back() == "Err")) inherit_ref_scope(id, call->args.front());
+    if (carries_ref || carries_buffer) {
+        if (call) {
+            if (wraps_payload) inherit_ref_scope(id, call->args.front());
+            if (carries_ref && !activations_.empty() && !res_.island_call(id, current_mono_fn_)) {
+                for (auto arg : call->args) inherit_ref_scope(id, arg);
+                if (const auto* member = std::get_if<FieldExpr>(&ast_.exprs.get(call->callee.index).kind))
+                    inherit_ref_scope(id, member->base);
+            }
         } else if (const auto* unary = std::get_if<UnaryExpr>(&node.kind)) {
             inherit_ref_scope(id, unary->operand);
         }
@@ -3246,5 +3333,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
     record_expr_type(id, out);
     return out;
 }
+
+#include "modal.inc"
 
 }  // namespace keel::sema

@@ -324,6 +324,11 @@ private:
 
     llvm::Function* cur_llvm_fn_ = nullptr;
     sema::SemTypeId cur_fn_ret_ = sema::kInvalidType;
+    struct ActivationReturn {
+        llvm::BasicBlock* exit;
+        llvm::Value* value;
+    };
+    std::optional<ActivationReturn> activation_return_;
 
     llvm::PointerType* ptr_ty() { return llvm::PointerType::get(ctx_, 0); }
     llvm::IntegerType* i1_ty() { return llvm::Type::getInt1Ty(ctx_); }
@@ -752,10 +757,25 @@ private:
         if (!value || builder_.GetInsertBlock()->hasTerminator()) return nullptr;
         if (expr.type == tp_.arena_mgr_type()) return value;
         if (expr.type == tp_.i64_type()) return builder_.CreateIntToPtr(value, ptr_ty());
+        if (tp_.island(expr.type)) return island_manager(extract_field(value, 0));
         const auto& fields = std::get<sema::StructTypeSem>(tp_.get(expr.type).kind).fields;
         const auto handle = std::ranges::find(fields, "handle", &sema::StructFieldSem::name);
         return builder_.CreateIntToPtr(
             extract_field(value, static_cast<unsigned>(handle - fields.begin())), ptr_ty());
+    }
+
+    llvm::Value* island_manager(llvm::Value* handle) {
+        // Public keel_island_t C layout through chunk_mgr.
+        auto* prefix = llvm::StructType::get(ctx_, {i32_ty(), i64_ty(), ptr_ty()});
+        return builder_.CreateLoad(ptr_ty(), builder_.CreateStructGEP(prefix, handle, 2), "island.manager");
+    }
+
+    llvm::CallInst* island_runtime(llvm::StringRef name, llvm::Type* result,
+                                   llvm::ArrayRef<llvm::Value*> args) {
+        llvm::SmallVector<llvm::Type*> params;
+        for (auto* arg : args) params.push_back(arg->getType());
+        const auto callee = llvm_mod_->getOrInsertFunction(name, llvm::FunctionType::get(result, params, false));
+        return builder_.CreateCall(callee, args);
     }
 
     static std::string runtime_symbol(const std::string& target) {
@@ -908,12 +928,23 @@ private:
         }
     }
 
+    void emit_return(llvm::Value* value) {
+        if (activation_return_) {
+            if (value) builder_.CreateStore(value, activation_return_->value);
+            builder_.CreateBr(activation_return_->exit);
+        } else if (value) {
+            builder_.CreateRet(value);
+        } else {
+            builder_.CreateRetVoid();
+        }
+    }
+
     void emit_function_error(llvm::Value* error, sema::SemTypeId type) {
         const auto target = std::get<sema::ResultTypeSem>(tp_.get(cur_fn_ret_).kind).err;
         auto* widened = coerce_value(error, type, target);
         auto* layout = llvm_type(cur_fn_ret_);
         auto* result = llvm::Constant::getNullValue(layout);
-        builder_.CreateRet(builder_.CreateInsertValue(result, widened, 2));
+        emit_return(builder_.CreateInsertValue(result, widened, 2));
     }
 
     void emit_function(const ir::IrFunction& fn) {
@@ -1135,12 +1166,12 @@ private:
                     if (s.value && cur_fn_ret_ != tp_.void_type()) {
                         llvm::Value* v = emit_expr(*s.value);
                         if (!builder_.GetInsertBlock()->hasTerminator()) {
-                            builder_.CreateRet(coerce_value(v, s.value->type, cur_fn_ret_));
+                            emit_return(coerce_value(v, s.value->type, cur_fn_ret_));
                         }
                     } else {
                         if (s.value) (void)emit_expr(*s.value);
                         if (!builder_.GetInsertBlock()->hasTerminator()) {
-                            builder_.CreateRetVoid();
+                            emit_return(nullptr);
                         }
                     }
                 } else if constexpr (std::is_same_v<T, ir::IrExprStmt>) {
@@ -2399,6 +2430,52 @@ private:
         return slot ? builder_.CreateLoad(layout, slot) : nullptr;
     }
 
+    llvm::Value* emit_island_activation(const ir::IrWithExpr& expression, sema::SemTypeId type) {
+        const auto& island = expression.island;
+        auto* handle = emit_expr(*expression.island_handle);
+        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+        llvm::Value* fiber = nullptr;
+        if (island.pin) {
+            // The slot belongs to the logical execution record across migration.
+            fiber = builder_.CreatePtrToInt(island_runtime("keel_current_frame_slot", ptr_ty(), {}), i64_ty());
+            island_runtime("keel_island_pin_mut", void_ty(), {handle, fiber});
+        }
+        if (island.push_manager)
+            builder_.CreateCall(fn_map_.at("keel_mem_push"), {island_manager(handle)});
+
+        auto* exit = llvm::BasicBlock::Create(ctx_, "activation.exit", cur_llvm_fn_);
+        auto* result = type == tp_.void_type() ? nullptr : create_entry_alloca(llvm_type(type), "activation.result");
+        const auto previous = std::exchange(activation_return_, ActivationReturn{exit, result});
+        const auto previous_type = std::exchange(cur_fn_ret_, type);
+        push_scope();
+        if (island.binder != "_") {
+            auto* root = island_runtime("keel_island_get_root", ptr_ty(), {handle});
+            root->addRetAttr(llvm::Attribute::NonNull);
+            auto* slot = create_entry_alloca(ptr_ty(), island.binder);
+            builder_.CreateStore(root, slot);
+            scopes_.back()[island.binder] = {slot, island.root_type};
+        }
+        emit_stmts(expression.body_stmts);
+        if (!builder_.GetInsertBlock()->hasTerminator()) {
+            auto* tail = expression.body_tail ? emit_expr(*expression.body_tail) : nullptr;
+            if (!builder_.GetInsertBlock()->hasTerminator()) {
+                if (result) {
+                    tail = tail ? coerce_value(tail, expression.body_tail->type, type)
+                                : llvm::Constant::getNullValue(llvm_type(type));
+                }
+                emit_return(tail);
+            }
+        }
+        pop_scope();
+        activation_return_ = previous;
+        cur_fn_ret_ = previous_type;
+
+        builder_.SetInsertPoint(exit);
+        if (island.push_manager) builder_.CreateCall(fn_map_.at("keel_mem_pop"), {});
+        if (island.pin) island_runtime("keel_island_unpin_mut", void_ty(), {handle, fiber});
+        return result ? builder_.CreateLoad(llvm_type(type), result) : nullptr;
+    }
+
     llvm::Value* emit_expr(const ir::IrExpr& expr) {
         return std::visit(
             [&](const auto& e) -> llvm::Value* {
@@ -2558,6 +2635,15 @@ private:
                     }
                     const auto target = runtime_symbol(e.callee);
                     llvm::Function* callee = fn_map_[target];
+                    if (!callee && (target == "keel_island_freeze" || target == "keel_island_import_frozen" ||
+                                    target == "keel_island_adopt")) {
+                        llvm::SmallVector<llvm::Value*> args;
+                        for (const auto& operand : e.args) {
+                            args.push_back(emit_expr(*operand));
+                            if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                        }
+                        return island_runtime(target, ptr_ty(), args);
+                    }
                     if (!callee) return nullptr;
                     std::vector<llvm::Value*> args;
                     for (size_t i = 0; i < e.args.size(); ++i) {
@@ -3029,6 +3115,7 @@ private:
                 auto* ft = llvm::FunctionType::get(ret_ty, arg_tys, false);
                 return builder_.CreateCall(ft, fn_ptr, call_args);
             } else if constexpr (std::is_same_v<T, ir::IrWithExpr>) {
+                    if (e.island_handle) return emit_island_activation(e, expr.type);
                     const auto saved_lexical = lexical_context_.size();
                     for (size_t i = 0; i <= e.pushes.size(); ++i) {
                         if (e.mem_push && i == e.mem_position) {
@@ -6717,6 +6804,8 @@ ir::IrExprPtr clone_ir_expr(const ir::IrExpr& source) {
                     copy.pushes.push_back({item.context_type_id, clone_ir_expr(*item.value)});
                 copy.body_stmts = clone_stmts(value.body_stmts);
                 copy.body_tail = clone_ir_expr_optional(value.body_tail);
+                copy.island = value.island;
+                copy.island_handle = clone_ir_expr_optional(value.island_handle);
                 result->kind = std::move(copy);
             } else {
                 result->kind = value;

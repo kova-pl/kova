@@ -450,6 +450,33 @@ public:
         return has_property(id, Property::AnyError, active);
     }
 
+    [[nodiscard]] bool contains_temp_ref(SemTypeId id) const {
+        std::unordered_set<SemTypeId> active;
+        return has_property(id, Property::TempRef, active);
+    }
+
+    [[nodiscard]] bool contains_island_buffer(SemTypeId id) const {
+        std::unordered_set<SemTypeId> active;
+        return has_property(id, Property::IslandBuffer, active);
+    }
+
+    [[nodiscard]] bool contains_opaque_storage(SemTypeId id) const {
+        std::unordered_set<SemTypeId> active;
+        return has_property(id, Property::OpaqueStorage, active);
+    }
+
+    [[nodiscard]] const StructTypeSem* island(SemTypeId id) const noexcept {
+        const auto* type = id < types_.size() ? std::get_if<StructTypeSem>(&types_[id].kind) : nullptr;
+        if (!type || type->defining_pkg != "std.mem" || !type->is_unique || type->type_arguments.size() != 1 ||
+            (type->generic_name != "MutIsland" && type->generic_name != "FrozenIsland") ||
+            type->fields.size() != 1 || type->fields.front().name != "handle") return nullptr;
+        const auto handle = type->fields.front().type;
+        if (const auto* pointer = raw_pointer(handle); pointer && pointer->pointee == void_id_) return type;
+        // The Stage-0 driver normalizes C pointers before IR lowering.
+        const auto* ffi = handle < types_.size() ? std::get_if<HeapRefSem>(&types_[handle].kind) : nullptr;
+        return ffi && ffi->is_ffi_pointer && ffi->inner == void_id_ ? type : nullptr;
+    }
+
     [[nodiscard]] bool supports_equality(SemTypeId id) const {
         std::unordered_set<SemTypeId> active;
         return !has_property(id, Property::NoEquality, active);
@@ -758,19 +785,31 @@ public:
 
 private:
     enum class Property {
-        Unique, View, NoEquality, Reference, ArenaHandle, String, UniversalRef, Slice, AnyError
+        Unique, View, NoEquality, Reference, ArenaHandle, String, UniversalRef, Slice, AnyError,
+        TempRef, IslandBuffer, OpaqueStorage
     };
 
     bool has_property(SemTypeId id, Property property, std::unordered_set<SemTypeId>& active) const {
         if (is_unknown(id) || is_error(id)) return false;
         if (property == Property::ArenaHandle && is_mem_manager(id)) return true;
         if (property == Property::String && id == string_id_) return true;
+        if (property == Property::IslandBuffer && (id == string_id_ || id == bytes_id_)) return true;
         if (id >= types_.size()) return property == Property::NoEquality;
         if (!active.insert(id).second) return property == Property::NoEquality;
         const auto has = [&](SemTypeId nested) { return has_property(nested, property, active); };
         const bool result = std::visit([&](const auto& type) {
             using T = std::decay_t<decltype(type)>;
             if constexpr (std::is_same_v<T, StructTypeSem>) {
+                if (island(id)) return property == Property::Unique || property == Property::NoEquality;
+                if (type.defining_pkg == "std.collections" && type.generic_name == "Vec") {
+                    if (property == Property::IslandBuffer) return true;
+                    if (property != Property::NoEquality && property != Property::Unique &&
+                        std::ranges::any_of(type.type_arguments, has)) return true;
+                }
+                if (property == Property::IslandBuffer && type.defining_pkg == "std.bytes" &&
+                    type.name == "Bytes") return true;
+                if (property == Property::OpaqueStorage && type.defining_pkg == "std.mem" &&
+                    type.generic_name == "UnsafeCell") return true;
                 if (property == Property::AnyError && type.defining_pkg == "std.err" &&
                     type.name == "AnyError") return true;
                 if ((type.is_unique && (property == Property::Unique || property == Property::NoEquality)) ||
@@ -796,10 +835,13 @@ private:
                 return property == Property::NoEquality || has(type.element);
             } else if constexpr (std::is_same_v<T, HeapRefSem>) {
                 return !type.is_ffi_pointer && (property == Property::Reference ||
+                    (property == Property::TempRef && type.cap == RefCap::TempRo) ||
                     (property == Property::UniversalRef && (type.cap == RefCap::Any || type.cap == RefCap::TempRo)) ||
                     (property == Property::ArenaHandle && has(type.inner)));
             } else if constexpr (std::is_same_v<T, DynTraitSem>) {
                 return property == Property::Reference || property == Property::NoEquality;
+            } else if constexpr (std::is_same_v<T, RawPointerSem> || std::is_same_v<T, FnTypeSem>) {
+                return property == Property::OpaqueStorage || property == Property::NoEquality;
             } else {
                 return property == Property::NoEquality;
             }
