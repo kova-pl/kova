@@ -170,7 +170,7 @@ function verifyMath(wasm) {
 
 async function instantiateWasi(module) {
   let wasm
-  const state = {ticks: 0n, seconds: 4_294_967_300n, nanoseconds: 123_456_789, shortList: false, lengths: []}
+  const state = {ticks: 0n, seconds: 4_294_967_300n, nanoseconds: 123_456_789, lengths: []}
   const imports = {
     [monotonic]: {now() {
       state.ticks += 10n
@@ -187,8 +187,10 @@ async function instantiateWasi(module) {
       assert.equal(result % 4, 0)
       const count = Number(length)
       state.lengths.push(count)
-      const returned = state.shortList ? count - 1 : count
+      if (state.lengths.length === state.missingListAt) return
+      const returned = state.lengths.length === state.shortListAt ? 31 : count
       const ptr = wasm.cabi_realloc(0, 0, 1, returned)
+      state.lastList = {ptr, returned}
       const bytes = new Uint8Array(wasm.memory.buffer, ptr, returned)
       for (let i = 0; i < returned; ++i) bytes[i] = (i + 1) % 256
       const list = new DataView(wasm.memory.buffer, result, 8)
@@ -237,21 +239,52 @@ async function verifyWasiShim(path) {
   assert.equal(wasm.keel_crypto_random_buffer(emptyBuffer), 0)
   assert.equal(wasm.keel_bytes_len(emptyBuffer), 0n)
   wasm.keel_bytes_destroy(emptyBuffer)
+}
 
+async function verifyBoundedWasiRandom(module) {
+  const {wasm, state} = await instantiateWasi(module)
   const count = 70_001
   const buffer = wasm.keel_bytes_create_owned(BigInt(count))
   assert.notEqual(buffer, 0n)
   const data = wasm.keel_bytes_data(buffer)
   assert.equal(wasm.keel_crypto_random_buffer(buffer), 0)
   assert.equal(wasm.keel_bytes_len(buffer), BigInt(count))
+  const chunks = state.lengths.slice()
+  assert.ok(chunks.length > 1 && chunks.every(length => length > 0 && length <= 4096))
+  assert.equal(chunks.reduce((sum, length) => sum + length, 0), count)
   assert.deepEqual(new Uint8Array(wasm.memory.buffer, data, count),
-    Uint8Array.from({length: count}, (_, i) => (i + 1) % 256))
-  state.shortList = true
-  assert.equal(wasm.keel_crypto_random_buffer(buffer), -2)
-  assert.equal(wasm.keel_bytes_len(buffer), 0n)
-  assert.deepEqual(new Uint8Array(wasm.memory.buffer, data, count), new Uint8Array(count))
+    Uint8Array.from(chunks.flatMap(length => Array.from({length}, (_, i) => (i + 1) % 256))))
+
+  for (const failure of ["shortListAt", "missingListAt"]) {
+    state[failure] = state.lengths.length + 2
+    new Uint8Array(wasm.memory.buffer, data, count).fill(0xa5)
+    assert.equal(wasm.keel_crypto_random_buffer(buffer), -2)
+    assert.equal(state.lengths.length, state[failure])
+    assert.equal(wasm.keel_bytes_len(buffer), 0n)
+    assert.deepEqual(new Uint8Array(wasm.memory.buffer, data, count), new Uint8Array(count))
+    const {ptr, returned} = state.lastList
+    assert.deepEqual(new Uint8Array(wasm.memory.buffer, ptr, returned), new Uint8Array(returned))
+  }
   wasm.keel_bytes_destroy(buffer)
-  assert.deepEqual(state.lengths, [count, count])
+}
+
+async function verifyExhaustedWasiRandom(module) {
+  const {wasm, state} = await instantiateWasi(module)
+  const count = 70_001
+  const buffer = wasm.keel_bytes_create_owned(BigInt(count))
+  assert.notEqual(buffer, 0n)
+  const blocks = []
+  for (let ptr; (ptr = wasm.keel_wasm_aligned_alloc(1, 4096));) blocks.push(ptr)
+  assert.equal(wasm.memory.buffer.byteLength, 393_216)
+  const data = new Uint8Array(wasm.memory.buffer, wasm.keel_bytes_data(buffer), count)
+  wasm.keel_bytes_commit(buffer, 10n)
+  data.fill(0xa5)
+  assert.doesNotThrow(() => assert.equal(wasm.keel_crypto_random_buffer(buffer), -2))
+  assert.equal(wasm.keel_bytes_len(buffer), 0n)
+  assert.deepEqual(data, new Uint8Array(count))
+  assert.deepEqual(state.lengths, [])
+  for (const ptr of blocks) wasm.cabi_realloc(ptr, 4096, 1, 0)
+  wasm.keel_bytes_destroy(buffer)
 }
 
 const pureFixture = `
@@ -375,9 +408,16 @@ test("Tier 2 WebAssembly stdlib", async t => {
       join(root, "src/runtime/rt_wasip2.c"), "-o", wasiObject], work)
     const exports = ["keel_monotonic_now_ns", "keel_wall_now_ns", "keel_crypto_random_buffer",
       "keel_bytes_create_owned", "keel_bytes_destroy", "keel_bytes_len", "keel_bytes_data"]
-    run(linker, ["--no-entry", ...exports.map(name => `--export=${name}`), wasiObject,
-      ...["bytes", "micro"].map(pack => join(buildDir, `libkeel_rt_${pack}_wasm32.a`)), "-o", wasmPath], work)
+    const linkArgs = ["--no-entry", ...exports.map(name => `--export=${name}`), wasiObject,
+      ...["bytes", "micro"].map(pack => join(buildDir, `libkeel_rt_${pack}_wasm32.a`))]
+    run(linker, [...linkArgs, "-o", wasmPath], work)
     await verifyWasiShim(wasmPath)
+    const cappedPath = join(work, "wasi-shim-capped.wasm")
+    run(linker, [...linkArgs, "--max-memory=393216", "--export=keel_wasm_aligned_alloc",
+      "--export=keel_bytes_commit", "-o", cappedPath], work)
+    const capped = await loadModule(cappedPath, [monotonicImport, wallImport, randomImport])
+    await verifyBoundedWasiRandom(capped)
+    await verifyExhaustedWasiRandom(capped)
   })
 
   const stage0 = join(buildDir, "keelc-bootstrap" + suffix)
