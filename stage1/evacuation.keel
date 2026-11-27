@@ -65,8 +65,8 @@ fn evacuation_copy(st: CompilerState, pos: i64, ty: i64, value: String) -> Strin
             " (if (bin == (var " ++ copied ++ ") (int 0)) (block (expr (call keel_trap (str \"byte evacuation failed\")))))" ++
             " (tail (struct " ++ name ++ " handle=(var " ++ copied ++ ")))))"
     }
-    if declaration_in_package(st, ty, "std.collections", "Vec") {
-        return evacuate_vec(st, pos, ty, value)
+    if frontend_hir_kind(st, ty) == HIR_TY_VEC {
+        return evacuate_collection(st, pos, ty, value)
     }
     let kind = aggregate_kind(st, ty)
     if kind == AGG_OPTION || kind == AGG_RESULT {
@@ -159,7 +159,7 @@ fn evacuate_enum(st: CompilerState, pos: i64, ty: i64, value: String) -> String 
     return buf_as_str(out)
 }
 
-fn evacuate_vec(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
+fn evacuate_collection(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
     let source = new_temporary(st)
     let target = new_temporary(st)
     let cursor = new_temporary(st)
@@ -167,20 +167,38 @@ fn evacuate_vec(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
     let output = "(var " ++ target ++ ")"
     let index = "(var " ++ cursor ++ ")"
     let result = ty_to_kir(st, ty)
-    let elem = ivec_get(aggregate_arguments(st, ty), 0)
+    let args = aggregate_arguments(st, ty)
+    let elem = ivec_get(args, 0)
+    let map = declaration_in_package(st, ty, "std.collections", "HashMap")
+    let mut operation = "insert"
+    if declaration_in_package(st, ty, "std.collections", "Vec") { operation = "push" }
+    if declaration_in_package(st, ty, "std.collections", "Deque") { operation = "push_back" }
     let create = container_method(st, pos, input, ty, "with_capacity")
-    let length = container_method(st, pos, input, ty, "len")
-    let get = container_method(st, pos, input, ty, "index_get")
-    let push = container_method(st, pos, output, ty, "push")
+    let length = container_method(st, pos, input, ty, "iter_len")
+    let get = container_method(st, pos, input, ty, "iter_get")
+    let push = container_method(st, pos, output, ty, operation)
     if create < 0 || length < 0 || get < 0 || push < 0 {
-        report_error_at(st, pos, "E0905", "could not resolve the Vec evacuation operations")
+        report_error_at(st, pos, "E0905", "could not resolve collection evacuation operations for " ++ type_name(st, ty))
         return value
     }
     let size = container_call(st, length, input, "")
-    let item = evacuation_copy(st, pos, elem, container_call(st, get, input, " " ++ index))
+    let item = container_call(st, get, input, " " ++ index)
+    let mut loop = ""
+    let mut copied = ""
+    if map {
+        let pair = new_temporary(st)
+        let pair_ty = fn_ret(st, get)
+        let key = lookup_member(st, pair_ty, "key")
+        let element = lookup_member(st, pair_ty, "value")
+        loop = " (let " ++ pair ++ " " ++ ty_to_kir(st, pair_ty) ++ " " ++ item ++ ")"
+        copied = " " ++ evacuation_copy(st, pos, elem, "(field (var " ++ pair ++ ") key " ++ i64_text(key) ++ ")") ++
+            " " ++ evacuation_copy(st, pos, ivec_get(args, 1), "(field (var " ++ pair ++ ") value " ++ i64_text(element) ++ ")")
+    } else {
+        copied = " " ++ evacuation_copy(st, pos, elem, item)
+    }
     return "(with_expr " ++ result ++ " (mem none) (block (let " ++ source ++ " " ++ result ++ " " ++ value ++ ")" ++
         " (let " ++ target ++ " " ++ result ++ " (call " ++ svec_get(st.fn_names, create) ++ " " ++ size ++ "))" ++
-        " (let " ++ cursor ++ " i64 (int 0)) (while (bin < " ++ index ++ " " ++ size ++ ") (block" ++
-        " (expr " ++ container_call(st, push, output, " " ++ item) ++ ") (update += " ++ index ++ " (int 1))))" ++
+        " (let " ++ cursor ++ " i64 (int 0)) (while (bin < " ++ index ++ " " ++ size ++ ") (block" ++ loop ++
+        " (expr " ++ container_call(st, push, output, copied) ++ ") (update += " ++ index ++ " (int 1))))" ++
         " (tail " ++ output ++ ")))"
 }
