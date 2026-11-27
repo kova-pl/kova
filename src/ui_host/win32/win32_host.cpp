@@ -324,7 +324,7 @@ struct Win32NativeHost::Impl {
     IDCompositionDevice* composition_device = nullptr;
     IDCompositionTarget* composition_target = nullptr;
     IDCompositionVisual* composition_root = nullptr;
-    std::unordered_map<uint32_t, IDCompositionVisual*> native_visuals;
+    std::unordered_map<uint32_t, IDCompositionVisual3*> native_visuals;
 #endif
 
     Win32ContractNode& require_node(NodeId id) {
@@ -685,7 +685,7 @@ struct Win32NativeHost::Impl {
                 reinterpret_cast<IUnknown**>(&dwrite_factory));
         }
         if (composition_device == nullptr) {
-            (void)DCompositionCreateDevice(
+            (void)DCompositionCreateDevice3(
                 nullptr, __uuidof(IDCompositionDevice),
                 reinterpret_cast<void**>(&composition_device));
         }
@@ -757,11 +757,18 @@ struct Win32NativeHost::Impl {
         }
 
         for (const auto& visual : visuals) {
-            IDCompositionVisual*& native = native_visuals[visual.id];
-            if (native == nullptr) {
-                (void)composition_device->CreateVisual(&native);
+            const auto found = native_visuals.find(visual.id);
+            IDCompositionVisual3* native = nullptr;
+            if (found == native_visuals.end()) {
+                IDCompositionVisual* base = nullptr;
+                if (FAILED(composition_device->CreateVisual(&base))) continue;
+                const HRESULT result = base->QueryInterface(IID_PPV_ARGS(&native));
+                base->Release();
+                if (FAILED(result)) continue;
+                native_visuals.emplace(visual.id, native);
+            } else {
+                native = found->second;
             }
-            if (native == nullptr) continue;
             (void)native->SetOffsetX(visual.local_bounds.x);
             (void)native->SetOffsetY(visual.local_bounds.y);
             (void)native->SetOpacity(std::clamp(visual.opacity, 0.0f, 1.0f));
@@ -773,15 +780,15 @@ struct Win32NativeHost::Impl {
         (void)composition_root->RemoveAllVisuals();
         for (auto& [id, native] : native_visuals) {
             (void)id;
-            if (native != nullptr) (void)native->RemoveAllVisuals();
+            (void)native->RemoveAllVisuals();
         }
         for (const auto& visual : visuals) {
             const auto found = native_visuals.find(visual.id);
-            if (found == native_visuals.end() || found->second == nullptr) continue;
+            if (found == native_visuals.end()) continue;
             IDCompositionVisual* parent = composition_root;
             if (visual.parent_visual_id != 0) {
                 const auto parent_visual = native_visuals.find(visual.parent_visual_id);
-                if (parent_visual != native_visuals.end() && parent_visual->second != nullptr) {
+                if (parent_visual != native_visuals.end()) {
                     parent = parent_visual->second;
                 }
             }
