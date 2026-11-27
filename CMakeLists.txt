@@ -94,7 +94,10 @@ endfunction()
 # 0. runtime: Build the core and system objects once, and preserve the
 # self-contained native archive consumed by generated programs.
 set(_keel_rt_core_sources
-    src/runtime/rt_mem.c
+    src/runtime/rt_mem_arena.c
+    src/runtime/rt_mem_island.c
+    src/runtime/rt_mem_gc.c
+    src/runtime/rt_mem_legacy.c
     src/runtime/rt_types_core.c
     src/runtime/rt_types_legacy.c
     src/runtime/rt_err_cold.c

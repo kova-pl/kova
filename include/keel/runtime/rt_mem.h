@@ -20,22 +20,30 @@ extern "C" {
 #define KEEL_CHUNK_MASK (~(KEEL_CHUNK_SIZE - 1ULL))
 enum { KEEL_CHUNK_FROZEN = 1, KEEL_MEM_POISON_BYTE = 0xdd };
 
-typedef struct {
+typedef struct keel_chunk_mgr keel_chunk_mgr_t;
+typedef struct keel_chunk_hdr {
     uint64_t mgr_id;
     uint64_t generation;
     int64_t used_bytes;
     int64_t live_objects;
+#if !defined(KEEL_WASM_MINIMAL) || defined(__wasm_atomics__)
     int32_t active_borrows;
     bool destroyed;
+#endif
     const uint32_t* island_flags;  // modal flags are shared across all chunks
+#if defined(KEEL_WASM_MINIMAL) && !defined(__wasm_atomics__)
+    struct keel_chunk_hdr* next;
+    size_t pages;
+    keel_chunk_mgr_t* origin;
+#endif
 } keel_chunk_hdr_t;
 
-typedef struct {
+struct keel_chunk_mgr {
     keel_chunk_hdr_t* chunk;
     uint64_t mgr_id;
     uint64_t generation;
     int64_t budget_bytes;
-} keel_chunk_mgr_t;
+};
 
 /* Legacy allocator token. Ordinary language refs are bare pointers. */
 typedef struct {
