@@ -186,6 +186,7 @@ struct Stage1FormatResult {
     std::string error;
 };
 
+// Throws std::runtime_error for malformed snapshots or missing required body facts.
 [[nodiscard]] std::optional<Stage1Snapshot> parse_stage1_snapshot(std::string_view text);
 
 [[nodiscard]] bool has_stage1_analyzer();

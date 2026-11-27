@@ -11,40 +11,35 @@ import evacuation
 import kinds
 import hir_modal
 
-extern "c" fn keel_host_snapshot_body(kir: String, functions: String, keys: String) -> String
+import snapshot_body
 
-fn snapshot_body_functions(st: CompilerState) -> String {
-    let records = svec_new()
+fn snapshot_body_declarations(st: CompilerState, body: SnapshotBody) {
     let mut id = 0
     while id < svec_len(st.fn_names) {
         let pos = ivec_get(st.fn_positions, id)
         let link = kir_function_name(st, svec_get(st.fn_names, id))
         let flags = ivec_get(st.fn_flags, id)
         let mut name = link
-        let mut location = ""
+        let mut line = 0
         let mut method = has_receiver(st, id)
         if pos >= 0 {
             let owner = snapshot_impl_owner(st, pos)
             method = method || !str_eq(owner, "")
             name = qualified_name(package_name(st, pos), qualified_name(owner, token_text(st, pos)))
-            let file = svec_get(st.tok_files, pos)
-            location = snapshot_location(st, file, token_line(st, pos),
-                ivec_get(st.tok_cols, pos), str_len(token_text(st, pos)))
+            line = token_line(st, pos)
         }
-        let _record = svec_push(records, "{\"link\":" ++ bmeta_quote(link) ++
-            ",\"name\":" ++ bmeta_quote(name) ++
-            ",\"method\":" ++ bmeta_bool(method) ++
-            ",\"suspends\":" ++ bmeta_bool(contains_number(st.suspend_roots, id) || is_suspend_primitive(link)) ++
-            ",\"evacuates\":" ++ bmeta_bool(contains_number(st.evacuate_roots, id)) ++
-            ",\"effects\":" ++ snapshot_effects(flags) ++ location ++ "}")
+        let mut roots = 0
+        if contains_number(st.suspend_roots, id) || is_suspend_primitive(link) { roots = BODY_SUSPENDS }
+        if contains_number(st.evacuate_roots, id) { roots = roots | BODY_EVACUATES }
+        body_declaration(body, link, name, method, declared_effect_mask(flags), roots, line)
         id += 1
     }
     let mut effect = 0
     while effect < ivec_len(st.evacuate_roots) {
         let scope = ivec_get(st.evacuate_roots, effect)
         if scope <= -2 {
-            let link = bmeta_quote(closure_function_name(-2 - scope))
-            let _closure = svec_push(records, "{\"link\":" ++ link ++ ",\"name\":" ++ link ++ ",\"evacuates\":true}")
+            let link = closure_function_name(-2 - scope)
+            body_declaration(body, link, link, false, 0, BODY_EVACUATES, 0)
         }
         effect += 1
     }
@@ -60,33 +55,56 @@ fn snapshot_body_functions(st: CompilerState) -> String {
             let slot = dyn_contract_slot(st, ty, index)
             let link = "dyn " ++ dyn_contract_name(st, ty) ++ "#" ++ i64_text(slot)
             let name = qualified_name(owner, svec_get(names, index))
-            let _method = svec_push(records, "{\"link\":" ++ bmeta_quote(link) ++
-                ",\"name\":" ++ bmeta_quote(name) ++
-                ",\"effects\":" ++ snapshot_effects(trait_method_flags(st, trait_ty, index)) ++ "}")
+            let flags = trait_method_flags(st, trait_ty, index)
+            body_declaration(body, link, name, false, declared_effect_mask(flags), 0, 0)
             index += 1
         }
         entry += 1
     }
-    return "[" ++ bmeta_join(records, ",") ++ "]"
 }
 
-fn snapshot_body_keys(st: CompilerState) -> String {
-    let records = svec_new()
+fn snapshot_body_keys(st: CompilerState, body: SnapshotBody) {
+    let builtins = ["ctx", "io", "clock", "rng", "fs", "net", "deadline", "budget", "trace", "mem", "task", "err"]
     let mut i = 0
+    while i < 12 {
+        let key = i64_text(i)
+        sym_index_insert(body.slots, key, i)
+        let _name = svec_push(body.slot_names, builtins[i])
+        i += 1
+    }
+    i = 0
     while i < ivec_len(st.context_keys) {
         let entry = ivec_get(st.context_keys, i)
         let id = context_key_id(st, ivec_get(entry, 2))
         let pos = ivec_get(entry, 0)
-        let _record = svec_push(records, "{\"id\":" ++ bmeta_quote(unsigned_text(id as u64)) ++
-            ",\"name\":" ++ bmeta_quote(token_text(st, pos)) ++ "}")
+        let name = svec_push(body.slot_names, token_text(st, pos))
+        sym_index_insert(body.slots, unsigned_text(id as u64), name)
         i += 1
     }
-    return "[" ++ bmeta_join(records, ",") ++ "]"
 }
 
-fn snapshot_body_facts(st: CompilerState) -> String {
-    let kir = buf_as_str(read_state_cell(st.kir_buf))
-    return unsafe { keel_host_snapshot_body(kir, snapshot_body_functions(st), snapshot_body_keys(st)) }
+fn snapshot_body_facts(st: CompilerState, syntax_only: bool) -> String {
+    let unavailable = ",\"body_facts_available\":false,\"call_graph\":[],\"context_uses\":[]," ++
+        "\"mgr_graph\":{\"nodes\":[],\"edges\":[]},\"inferred_effects\":[]"
+    if error_count(st) != 0 { return unavailable }
+    if syntax_only { return unavailable ++ ",\"body_facts_unavailable_reason\":\"syntax-only\"" }
+    if read_state_cell(st.snapshot_body_complete) == 0 {
+        save_error(st, "E0916", svec_get(st.snapshot_files, 0), 1, 1, 0, "Stage-1 body facts are missing")
+        return unavailable
+    }
+    let body = body_new()
+    snapshot_body_declarations(st, body)
+    snapshot_body_keys(st, body)
+    body_collect(body, st.snapshot_body_forms)
+    if svec_len(body.problem) != 0 {
+        save_error(st, "E0916", svec_get(st.snapshot_files, 0), 1, 1, 0,
+            "Malformed Stage-1 body facts: " ++ svec_get(body.problem, 0))
+        return unavailable
+    }
+    return ",\"body_facts_available\":true,\"call_graph\":[" ++ bmeta_join(body.calls, ",") ++
+        "],\"context_uses\":[" ++ bmeta_join(body.context, ",") ++ "],\"mgr_graph\":{\"nodes\":[" ++
+        bmeta_join(body.nodes, ",") ++ "],\"edges\":[" ++ bmeta_join(body.edges, ",") ++
+        "]},\"inferred_effects\":" ++ body_effect_records(body)
 }
 
 fn snapshot_record(st: CompilerState, file: String) -> i64 {
@@ -1318,11 +1336,12 @@ fn hir_modal_check_trap_decisions(st: CompilerState) {
     }
 }
 
-fn semantic_snapshot(st: CompilerState) -> String {
+fn semantic_snapshot(st: CompilerState, syntax_only: bool) -> String {
     hir_modal_check_trap_decisions(st)
     let anchors = SnapshotObsAnchors { records: svec_new(), seen: pair_index_new() }
     let sensitive = svec_new()
     let symbols = snapshot_symbols(st, anchors, sensitive)
+    let body_facts = snapshot_body_facts(st, syntax_only)
     return "{\"schema_version\":" ++ i64_text(read_state_cell(st.snapshot_schema)) ++
         ",\"files\":" ++ snapshot_files_json(st) ++
         ",\"symbols\":" ++ symbols ++
@@ -1331,7 +1350,7 @@ fn semantic_snapshot(st: CompilerState) -> String {
         ",\"evacuate_sites\":" ++ snapshot_evacuate_sites(st) ++
         ",\"references\":" ++ snapshot_references_json(st) ++
         ",\"diagnostics\":" ++ snapshot_diagnostics(st, false) ++
-        ",\"lints\":" ++ snapshot_lints(st) ++ snapshot_body_facts(st) ++ "}"
+        ",\"lints\":" ++ snapshot_lints(st) ++ body_facts ++ "}"
 }
 
 fn diagnostic_json(st: CompilerState, path: String) -> String {

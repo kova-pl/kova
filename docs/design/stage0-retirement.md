@@ -1,9 +1,48 @@
 # Stage-0 C++ Frontend Retirement
 
-> **Status**: Active migration roadmap
+> **Status**: Checkpoint 1 complete. Checkpoint 2 is the next migration gate.
 > **Scope**: `stage1/`, `src/frontend/`, `src/sema/`, `src/ir/`, `keel_build`, and the Stage-0 bootstrap path
-> **Rule**: Until every deletion gate below is green, `keelc-bootstrap` and
-> `keelc_frontend_tests` keep the C++ frontend and formatter unchanged.
+
+---
+
+## Checkpoint 1 — Stage-0 C++ Frontend Frozen as Bootstrap Seed Only
+
+The freeze starts at the Architecture Ablation Report §6 baseline, `8cb2111`.
+All new language and UI features target Stage-1 exclusively, including syntax,
+type checking, lowering, diagnostics, formatting, and tooling support.
+
+- Preserve the seed language and formatter in `src/{frontend,sema,ir}/` and
+  the corresponding headers. Limit changes there to fixes that keep the
+  frozen seed able to compile Stage-1.
+- Use `keelc-bootstrap` for a source cold start and seed verification.
+  Configure `-DKEELC_BOOTSTRAP=/absolute/path/to/keelc` to build Stage-1 with a
+  prebuilt compiler. Verify the Stage-2/Stage-3 fixed point when replacing a seed.
+- Use Stage-1 snapshots as the source of semantic body facts. Stage-1 emits
+  calls, context uses, manager scopes and retention edges, allocation sites,
+  and inferred effects, including `may_evacuate` and `may_cold_err`. The
+  C++ bridge validates and decodes the JSON. Missing required facts or invalid
+  records fail with a diagnostic. Syntax-only checks and source errors
+  explicitly mark body facts unavailable.
+
+### Seed migration sentinels
+
+At `8cb2111`, the **228 dual-compiler seed cases** are the expanded calls to
+`verify` in `scripts/verify_stage1_parity.sh <build-dir> --gate=all`. Each case
+runs `keelc-bootstrap` and public `keelc` on the same input and compares exit
+status and stdout. Negative cases also compare the primary diagnostic code
+and check source spans where the fixture specifies them.
+
+| Script entry point | Seed cases to preserve |
+| :--- | :--- |
+| `verify_core` | The `verify` calls for scalar and error types, package visibility, ownership, effects, context, annotations, comptime, templates, const generics, dyn traits, patterns, select, runtime access, and project/import resolution |
+| `verify_struct_field_defaults` | Defaults, diagnostics, package visibility, and generated metadata consumers that enter through `verify` |
+| `verify_v1` | Bounded-container success and marked-diagnostic fixtures routed through `verify` |
+| `--gate=all` fixture loops | Positive and negative cases from `tests/stage1_conformance/`, examples, `tests/pass/`, and `tests/fail/`, plus the RFC 2 import/context and path-with-spaces cases |
+
+Keep these cases as a migration sentinel while the source seed is supported.
+The report's static count of 503 covers the broader gate, which includes
+Stage-1 conformance, formatter checks, and dedicated metadata checks.
+Put new frontend feature coverage in the Stage-1 conformance or tooling suites.
 
 ---
 
@@ -45,20 +84,36 @@ Stage-1 formatter is linked, which is the `keelc-bootstrap` case.
 
 ---
 
-## 2. Remaining C++ Dependency Inventory
+## 2. Checkpoint 2 — Decouple the Public Compiler Link Graph
 
 Current target graph:
 
 ```text
 keel_frontend -> keel_common
 keel_comptime -> keel_frontend
-keel_sema -> keel_frontend
+keel_sema -> keel_frontend keel_build
 keel_ir -> keel_sema
-keel_codegen -> keel_ir
+keel_codegen -> keel_ir keel_build keel_rt
 keel_build -> keel_frontend
 keel_driver -> keel_codegen keel_build keel_comptime
 keelc-bootstrap -> keel_driver
 ```
+
+The public `keelc` self-link path obtains `keel_backend_libs.rsp` from the
+`keelc-bootstrap` link line via `scripts/gen_backend_rsp.py`. Give the public
+compiler its own host/backend response file and remove these paths from its
+link closure.
+
+| Current link path | Checkpoint 2 target |
+| :--- | :--- |
+| `keel_build -> keel_frontend` | Route manifest, dependency, import discovery, and `build_cfg` readers through Stage-1 |
+| `keel_driver -> keel_comptime -> keel_frontend` and driver/tool fallbacks | Keep the C++ evaluator, loader, and lexer/parser/checker/lowerer entry points in the private seed link closure |
+| `keel_codegen -> keel_ir -> keel_sema` | Give codegen a backend-owned KIR and type model, and link only that model from public `keelc` |
+| JSON and C ABI readers in the shared host libraries | Extract the JSON reader and the KIR/ABI metadata they need into neutral targets |
+
+Exit when public `keelc` built via `-DKEELC_BOOTSTRAP` links without
+`keel_frontend`, `keel_sema`, `keel_ir`, or `keel_comptime`, and the private
+source seed still passes the sentinel corpus and bootstrap fixed point.
 
 Audit commands:
 
