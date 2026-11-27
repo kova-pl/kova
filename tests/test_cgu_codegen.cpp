@@ -135,7 +135,7 @@ fn normal() { errdefer print_i64(9) }
     check(llvm.find("alloca { ptr, ptr, ptr, i32, i32 }") != std::string::npos &&
           llvm.find("call void @keel_cleanup_push") != std::string::npos &&
           llvm.find("call void @keel_cleanup_disarm") != std::string::npos &&
-          llvm.find("call void @keel_cleanup_pop") != std::string::npos &&
+          llvm.find("call zeroext i1 @keel_task_is_canceled") != std::string::npos &&
           llvm.find("call void @keel_cleanup_unwind_to") != std::string::npos,
           "using and errdefer use intrusive runtime cleanup nodes");
     check(llvm.find("landingpad") == std::string::npos && llvm.find("@malloc(") == std::string::npos &&
