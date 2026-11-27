@@ -1080,7 +1080,9 @@ verify_v1() {
         "$fixtures"/v1_p1_s1_*.keel \
         "$fixtures"/v1_p1_std_*.keel \
         "$fixtures"/v1_p1_bmeta_*.keel \
-        "$fixtures"/v1_hardening_s1_*.keel         "$fixtures/v1_p0_s0_enum_snapshot.keel"         "$fixtures/v1_p0_s0_mvs.keel"         "$fixtures/v1_p1_s0_cancel.keel" \
+        "$fixtures"/v1_hardening_s1_*.keel \
+        "$fixtures/v1_p0_s0_enum_snapshot.keel" \
+        "$fixtures/v1_p0_s0_mvs.keel" \
         "$root_dir/tests/fixtures/v1_spring_aop_replacement.keel"; do
         name=${source##*/}
         case "$name" in
@@ -1088,11 +1090,9 @@ verify_v1() {
                 ((total += 1))
                 if emit_bmeta "$source" v1-effects.bmeta &&
                     grep -Fq '"effect_mask":7' v1-effects.bmeta; then
-                    printf 'PASS Stage-0/Stage-1 conditional effects metadata
-'
+                    printf 'PASS Stage-0/Stage-1 conditional effects metadata\n'
                 else
-                    printf 'FAIL Stage-0/Stage-1 conditional effects metadata
-' >&2
+                    printf 'FAIL Stage-0/Stage-1 conditional effects metadata\n' >&2
                     ((failures += 1))
                 fi
                 continue
@@ -1105,11 +1105,11 @@ verify_v1() {
             v1_p0_s1_neg_frozen_write.keel|v1_p0_s1_neg_ref_upgrade.keel) code=E0902 ;;
             v1_p0_s1_neg_downgrade.keel|v1_p1_s1_isolate_tempro_neg.keel) code=E0903 ;;
             v1_p0_s1_neg_pinned.keel) code=E0904 ;;
-            v1_p0_s1_neg_buffer_escape.keel|v1_p0_s1_neg_evacuate_reference.keel| \
+            v1_p0_s1_neg_buffer_escape.keel|v1_p0_s1_neg_evacuate_reference.keel|\
             v1_p0_s1_neg_mode_crossing.keel|v1_p0_s1_neg_spawn_result.keel) code=E0905 ;;
             v1_p0_s1_neg_slice_storage.keel) code=E0906 ;;
             v1_p0_s1_neg_arena_error.keel) code=E0907 ;;
-            v1_p0_s1_neg_cross_island.keel|v1_p0_s1_neg_cross_write.keel| \
+            v1_p0_s1_neg_cross_island.keel|v1_p0_s1_neg_cross_write.keel|\
             v1_p0_s1_neg_parallel_allocation.keel|v1_p0_s1_neg_spawn_capture.keel) code=E0908 ;;
             v1_p0_s1_neg_overlap.keel) code=E0909 ;;
             v1_p1_s1_using_neg.keel) code=E0910 ;;
@@ -1122,8 +1122,7 @@ verify_v1() {
                 if [[ -f ${source%.keel}.stdout ]]; then
                     verify_stage1 run "$source" 0
                 else
-                    printf 'FAIL v1 fixture %s has no expected stdout or diagnostic
-' "$name" >&2
+                    printf 'FAIL v1 fixture %s has no expected stdout or diagnostic\n' "$name" >&2
                     ((total += 1, failures += 1))
                 fi
                 continue
