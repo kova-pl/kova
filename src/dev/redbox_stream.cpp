@@ -124,6 +124,27 @@ std::string_view to_string(SourceOrigin origin) noexcept {
     return "unresolved";
 }
 
+std::string_view trap_code(TrapKind kind) noexcept {
+    switch (kind) {
+        case TrapKind::BoundsCheck: return "keel.trap.bounds_check";
+        case TrapKind::DivZero: return "keel.trap.div_zero";
+        case TrapKind::IntOverflow: return "keel.trap.int_overflow";
+        case TrapKind::Panic: return "keel.trap.panic";
+        case TrapKind::ViewBudget: return "keel.trap.view_budget";
+        case TrapKind::Runtime: return "keel.trap.runtime";
+    }
+    return "keel.trap.runtime";
+}
+
+std::string_view to_string(FastRefreshPath path) noexcept {
+    switch (path) {
+        case FastRefreshPath::Path0: return "path0";
+        case FastRefreshPath::PathA: return "path_a";
+        case FastRefreshPath::PathB: return "path_b";
+    }
+    return "path0";
+}
+
 const KviewSourceMapEntry* KviewSourceMap::find(uint32_t pc) const noexcept {
     const auto it = std::lower_bound(entries_.begin(), entries_.end(), pc,
         [](const KviewSourceMapEntry& entry, uint32_t value) { return entry.pc < value; });
@@ -321,6 +342,150 @@ bool AgentStreamSink::emit(std::string_view event, const JsonValue& fields) {
 
 bool AgentStreamSink::emit(std::string_view event) {
     return emit(event, JsonValue::object());
+}
+
+namespace {
+
+JsonValue trigger_events_json(const std::vector<TriggerEvent>& events) {
+    JsonValue::Array result;
+    result.reserve(events.size());
+    for (const auto& event : events) {
+        result.push_back(JsonValue::object({
+            {"name", JsonValue::string(event.name)},
+            {"event_id", JsonValue::integer(event.event_id)},
+            {"sequence", JsonValue::integer(event.sequence)},
+        }));
+    }
+    return JsonValue::array(std::move(result));
+}
+
+JsonValue component_stack_json(const std::vector<std::string>& stack) {
+    JsonValue::Array result;
+    result.reserve(stack.size());
+    for (const auto& component : stack) result.push_back(JsonValue::string(component));
+    return JsonValue::array(std::move(result));
+}
+
+std::string redbox_title(TrapKind kind) {
+    return "Keel Redbox: " + std::string(to_string(kind));
+}
+
+JsonValue trap_event_json(const RedboxDiagnostic& diagnostic, uint64_t generation,
+                          uint64_t last_good_generation) {
+    return JsonValue::object({
+        {"title", JsonValue::string(diagnostic.title)},
+        {"trap_kind", JsonValue::string(std::string(to_string(diagnostic.trap_kind)))},
+        {"code", JsonValue::string(diagnostic.code)},
+        {"message", JsonValue::string(diagnostic.message)},
+        {"file", JsonValue::string(diagnostic.source.file)},
+        {"line", JsonValue::integer(diagnostic.source.line)},
+        {"col", JsonValue::integer(diagnostic.source.col)},
+        {"source", JsonValue::string(std::string(to_string(diagnostic.source_origin)))},
+        {"kview_pc", diagnostic.kview_pc
+             ? JsonValue::integer(*diagnostic.kview_pc)
+             : JsonValue::null()},
+        {"generation", JsonValue::integer(generation)},
+        {"last_good_generation", JsonValue::integer(last_good_generation)},
+        {"rollback_generation", JsonValue::integer(diagnostic.rollback_generation)},
+        {"component_stack", component_stack_json(diagnostic.component_stack)},
+        {"trigger_events", trigger_events_json(diagnostic.trigger_events)},
+    });
+}
+
+std::string_view fast_refresh_event_name(FastRefreshPath path) noexcept {
+    switch (path) {
+        case FastRefreshPath::Path0: return "fast_refresh_path0";
+        case FastRefreshPath::PathA: return "fast_refresh_path_a";
+        case FastRefreshPath::PathB: return "fast_refresh_path_b";
+    }
+    return "fast_refresh_path0";
+}
+
+} // namespace
+
+DevIsolationController::DevIsolationController(uint64_t generation, AgentStreamSink& sink)
+    : DevIsolationController(generation, generation, sink) {}
+
+DevIsolationController::DevIsolationController(uint64_t active_generation,
+                                               uint64_t last_good_generation,
+                                               AgentStreamSink& sink)
+    : sink_(&sink),
+      active_generation_(active_generation),
+      last_good_generation_(last_good_generation) {}
+
+void DevIsolationController::on_isolated_trap(const TrapRecord& trap,
+                                              const KviewSourceMap* source_map) {
+    const auto resolved = resolve_view_trap(trap, source_map);
+
+    active_generation_ = last_good_generation_;
+    state_ = DevHostState::RedboxIsolated;
+    redbox_warning_.reset();
+    active_redbox_ = RedboxDiagnostic{
+        .title = redbox_title(trap.trap_kind),
+        .trap_kind = trap.trap_kind,
+        .code = std::string(trap_code(trap.trap_kind)),
+        .message = trap.message,
+        .source = resolved.location,
+        .source_origin = resolved.origin,
+        .kview_pc = resolved.kview_pc,
+        .component_stack = trap.component_stack,
+        .trigger_events = trap.trigger_events,
+        .rollback_generation = last_good_generation_,
+    };
+    if (sink_)
+        (void)sink_->emit("trap", trap_event_json(*active_redbox_, active_generation_,
+                                                  last_good_generation_));
+}
+
+void DevIsolationController::on_generation_published(uint64_t generation,
+                                                     FastRefreshPath path,
+                                                     uint32_t latency_ms) {
+    const bool recovered_from_redbox = state_ == DevHostState::RedboxIsolated;
+    const auto previous_good_generation = last_good_generation_;
+
+    active_generation_ = generation;
+    last_good_generation_ = generation;
+    state_ = DevHostState::Active;
+    active_redbox_.reset();
+    redbox_warning_.reset();
+
+    if (sink_) {
+        (void)sink_->emit(fast_refresh_event_name(path), JsonValue::object({
+            {"generation", JsonValue::integer(generation)},
+            {"last_good_generation", JsonValue::integer(last_good_generation_)},
+            {"path", JsonValue::string(std::string(to_string(path)))},
+            {"latency_ms", JsonValue::integer(latency_ms)},
+        }));
+        if (recovered_from_redbox) {
+            (void)sink_->emit("recovered", JsonValue::object({
+                {"generation", JsonValue::integer(generation)},
+                {"last_good_generation", JsonValue::integer(last_good_generation_)},
+                {"previous_good_generation", JsonValue::integer(previous_good_generation)},
+                {"path", JsonValue::string(std::string(to_string(path)))},
+                {"latency_ms", JsonValue::integer(latency_ms)},
+                {"recovered_from_redbox", JsonValue::boolean(true)},
+            }));
+        }
+    }
+}
+
+void DevIsolationController::on_migration_failed(uint64_t attempted_generation,
+                                                 std::string_view reason) {
+    active_generation_ = last_good_generation_;
+    redbox_warning_ = "Path B migration failed for generation " +
+                      std::to_string(attempted_generation) + ": " + std::string(reason);
+
+    if (sink_) {
+        (void)sink_->emit("rollback", JsonValue::object({
+            {"attempted_generation", JsonValue::integer(attempted_generation)},
+            {"generation", JsonValue::integer(active_generation_)},
+            {"last_good_generation", JsonValue::integer(last_good_generation_)},
+            {"rollback_generation", JsonValue::integer(last_good_generation_)},
+            {"reason", JsonValue::string(std::string(reason))},
+            {"warning", JsonValue::string(*redbox_warning_)},
+            {"severity", JsonValue::string("warning")},
+        }));
+    }
 }
 
 } // namespace keel::dev

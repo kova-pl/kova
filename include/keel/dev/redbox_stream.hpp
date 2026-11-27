@@ -14,6 +14,8 @@
 
 namespace keel::dev {
 
+class AgentStreamSink;
+
 enum class TrapKind : uint8_t {
     BoundsCheck,
     DivZero,
@@ -24,6 +26,7 @@ enum class TrapKind : uint8_t {
 };
 
 [[nodiscard]] std::string_view to_string(TrapKind kind) noexcept;
+[[nodiscard]] std::string_view trap_code(TrapKind kind) noexcept;
 
 struct TriggerEvent {
     std::string name;
@@ -93,6 +96,71 @@ struct ResolvedTrapSource {
 // used when the kview PC is absent or has no SMAP entry.
 [[nodiscard]] ResolvedTrapSource resolve_view_trap(
     const TrapRecord& trap, const KviewSourceMap* source_map = nullptr);
+
+struct RedboxOverlayModel {
+    std::string title;
+    TrapKind trap_kind = TrapKind::Runtime;
+    std::string code;
+    std::string message;
+    SourceLocation source;
+    SourceOrigin source_origin = SourceOrigin::Unresolved;
+    std::optional<uint32_t> kview_pc;
+    std::vector<std::string> component_stack;
+    std::vector<TriggerEvent> trigger_events;
+    uint64_t rollback_generation = 0;
+};
+
+using RedboxDiagnostic = RedboxOverlayModel;
+
+enum class DevHostState : uint8_t {
+    Active,
+    RedboxIsolated,
+};
+
+enum class FastRefreshPath : uint8_t {
+    Path0,
+    PathA,
+    PathB,
+};
+
+[[nodiscard]] std::string_view to_string(FastRefreshPath path) noexcept;
+
+// Host-side self-healing boundary for isolated business traps. It never
+// invalidates the host window: an isolated trap rolls the presented generation
+// back to last_good_generation while keeping the Redbox model available for
+// the overlay. Publishing a repaired generation clears the Redbox.
+class DevIsolationController {
+public:
+    DevIsolationController(uint64_t generation, AgentStreamSink& sink);
+    DevIsolationController(uint64_t active_generation, uint64_t last_good_generation,
+                           AgentStreamSink& sink);
+
+    void on_isolated_trap(const TrapRecord& trap,
+                          const KviewSourceMap* source_map = nullptr);
+    void on_generation_published(uint64_t generation, FastRefreshPath path,
+                                 uint32_t latency_ms);
+    void on_migration_failed(uint64_t attempted_generation, std::string_view reason);
+
+    [[nodiscard]] uint64_t active_generation() const noexcept { return active_generation_; }
+    [[nodiscard]] uint64_t last_good_generation() const noexcept {
+        return last_good_generation_;
+    }
+    [[nodiscard]] DevHostState state() const noexcept { return state_; }
+    [[nodiscard]] const std::optional<RedboxDiagnostic>& active_redbox() const noexcept {
+        return active_redbox_;
+    }
+    [[nodiscard]] const std::optional<std::string>& redbox_warning() const noexcept {
+        return redbox_warning_;
+    }
+
+private:
+    AgentStreamSink* sink_;
+    uint64_t active_generation_ = 0;
+    uint64_t last_good_generation_ = 0;
+    DevHostState state_ = DevHostState::Active;
+    std::optional<RedboxDiagnostic> active_redbox_;
+    std::optional<std::string> redbox_warning_;
+};
 
 // The escaped body of a JSON string (without surrounding quotes) and the
 // complete quoted literal. Valid UTF-8 passes through; invalid bytes are
