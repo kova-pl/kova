@@ -55,11 +55,34 @@ bool is_unsupported_callee(const Function& callee) {
         "keel_sync_mutex_lock",
         "keel_sync_sem_acquire",
         "keel_sync_completion_wait",
-        "keel_tcp_",
-        "keel_http_",
+        "keel_vthread_chan_recv",
+        "keel_vthread_chan_send",
+        "keel_vthread_scope_",
         "keel_vthread_select",
+        "keel_mpmc_chan_send_wait",
+        "keel_mpmc_chan_recv_wait",
+        "keel_mpmc_chan_wait_op_",
+        "keel_reactor_",
+        "keel_comutex_",
+        "keel_semaphore_",
+        "keel_completion_",
+        "keel_once_",
+        "keel_singleflight_",
+        "keel_ffi_offload_blocking",
+        "keel_coro_park_with_waker",
         "keel_select_",
-        "keel_abi_select_wait",
+        "keel_abi_select_",
+        "keel_mem_push",
+        "keel_mem_pop",
+        "keel_ctx_push",
+        "keel_ctx_pop",
+        "keel_err_mgr_push",
+        "keel_err_mgr_pop",
+        "keel_arena_push",
+        "keel_arena_pop",
+        "keel_tcp_",
+        "keel_net_",
+        "keel_http_",
         "keel_vthread_join",
         "keel_vthread_destroy",
         "keel_ws_sched_",
@@ -73,6 +96,54 @@ bool is_unsupported_callee(const Function& callee) {
     };
     for (StringLiteral prefix : prefixes) {
         if (name.starts_with(prefix)) return true;
+    }
+    return false;
+}
+
+bool is_allowed_external(StringRef name) {
+    if (name.starts_with("llvm.") || is_primitive_name(name)) return true;
+
+    static constexpr StringLiteral runtime_prefixes[] = {
+        "keel_async_",
+        "keel_sl_",
+        "keel_alloc_",
+        "keel_rt_alloc",
+        "keel_rt_free",
+        "keel_mem_scoped_alloc",
+        "keel_chunk_mgr_",
+        "keel_str_",
+        "keel_string_",
+        "keel_bytes_",
+        "keel_buf_",
+        "keel_collection_",
+        "keel_typed_buf_",
+        "keel_array_",
+        "keel_vec_",
+        "keel_math_",
+        "keel_atomic_",
+        "keel_print",
+        "keel_fmt_",
+        "keel_panic",
+        "keel_trap",
+        "keel_vthread_slot_",
+        "keel_vthread_chan_try_",
+    };
+    for (StringLiteral prefix : runtime_prefixes) {
+        if (name.starts_with(prefix)) return true;
+    }
+
+    static constexpr StringLiteral exact[] = {
+        "abort",   "calloc",  "free",    "malloc",  "realloc", "memchr",
+        "memcmp",  "memcpy",  "memmove", "memset",  "strlen",  "strnlen",
+        "strcmp",  "strncmp", "strcpy",  "strncpy", "strchr",  "strrchr",
+        "strcat",  "strncat", "fabs",    "fabsf",   "floor",   "floorf",
+        "ceil",    "ceilf",   "round",   "roundf",  "trunc",   "truncf",
+        "sqrt",    "sqrtf",   "pow",     "powf",    "fmod",    "fmodf",
+        "sin",     "sinf",    "cos",     "cosf",    "tan",     "tanf",
+        "exp",     "expf",    "log",     "logf",    "log10",   "log10f",
+    };
+    for (StringLiteral candidate : exact) {
+        if (name == candidate) return true;
     }
     return false;
 }
@@ -215,13 +286,11 @@ bool collect_root_subgraph(Function* root, const Analysis& analysis,
     };
     walk(root);
 
-    // Only functions that can actually reach a suspend primitive are cloned
-    // into switched-resume coroutines. A non-suspending helper may contain an
-    // indirect call (e.g. formatting) without risking a suspension inside the
-    // frame, so indirect calls are only rejected on the suspending subset.
-    // Blocking runtime calls are rejected for every reachable function: they
-    // would park an OS worker thread instead of a cooperatively scheduled
-    // stackless task, so such roots must stay on the hybrid stackful path.
+    // Tier 4 is enabled by default at -O2/-O3, so eligibility must be sound for
+    // every reachable function. An indirect call can hide either a suspension
+    // point or a blocking runtime call, and an unknown C declaration has no
+    // proven non-blocking contract. Either one keeps the whole spawn root on
+    // the stackful fallback.
     for (Function* fn : reachable) {
         const bool suspends = fn == root || analysis.may_suspend.contains(fn);
         if (suspends && fn->isVarArg()) {
@@ -233,14 +302,16 @@ bool collect_root_subgraph(Function* root, const Analysis& analysis,
             if (!call) continue;
             Function* callee = direct_callee(call);
             if (!callee) {
-                if (suspends) {
-                    reason = "indirect call in `" + fn->getName().str() + "` has unknown suspension";
-                    return false;
-                }
-                continue;
+                reason = "indirect call in `" + fn->getName().str() + "` has unknown suspension";
+                return false;
             }
-            if (callee->isDeclaration() && is_unsupported_callee(*callee)) {
+            if (is_unsupported_callee(*callee)) {
                 reason = "blocking callee `" + callee->getName().str() + "` requires stackful fallback";
+                return false;
+            }
+            if (callee->isDeclaration() && !is_allowed_external(callee->getName())) {
+                reason = "external callee `" + callee->getName().str() +
+                         "` has no proven non-blocking contract";
                 return false;
             }
         }
