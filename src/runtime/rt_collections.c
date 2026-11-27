@@ -226,6 +226,8 @@ typedef struct {
     size_t elem_size;
     size_t elem_align;
     void* owner_arena;
+    uint32_t version;
+    uint32_t iter_pin;
 } typed_buf_t;
 
 static typed_buf_t* typed_buf(int64_t handle) {
@@ -284,7 +286,7 @@ int64_t keel_typed_buf_cap(int64_t handle) {
 
 int64_t keel_typed_buf_reserve(int64_t handle, int64_t needed_cap) {
     typed_buf_t* buffer = typed_buf(handle);
-    if (!buffer || needed_cap < 0) return 0;
+    if (!buffer || needed_cap < 0 || !keel_collection_check_unpinned(buffer->iter_pin)) return 0;
     if ((uint64_t)needed_cap <= buffer->cap) return 1;
 
     void* arena = buffer->owner_arena;
@@ -307,21 +309,42 @@ int64_t keel_typed_buf_reserve(int64_t handle, int64_t needed_cap) {
     if (!arena) typed_heap_free(buffer->ptr);
     buffer->ptr = data;
     buffer->cap = capacity;
+    ++buffer->version;
     return 1;
 }
 
 void keel_typed_buf_set_len(int64_t handle, int64_t new_len) {
     typed_buf_t* buffer = typed_buf(handle);
-    if (buffer && new_len >= 0 && (uint64_t)new_len <= buffer->cap) buffer->len = (size_t)new_len;
+    if (!buffer || new_len < 0 || (uint64_t)new_len > buffer->cap ||
+        (size_t)new_len == buffer->len || !keel_collection_check_unpinned(buffer->iter_pin)) return;
+    buffer->len = (size_t)new_len;
+    ++buffer->version;
 }
 
 void keel_typed_buf_clear(int64_t handle) { keel_typed_buf_set_len(handle, 0); }
 
 void keel_typed_buf_destroy(int64_t handle) {
     typed_buf_t* buffer = typed_buf(handle);
-    if (!buffer || buffer->owner_arena) return;
+    if (!buffer || !keel_collection_check_unpinned(buffer->iter_pin)) return;
+    if (buffer->owner_arena) return;
     typed_heap_free(buffer->ptr);
     free(buffer);
+}
+
+uint32_t keel_typed_buf_version(int64_t handle) {
+    return handle ? typed_buf(handle)->version : 0;
+}
+
+void keel_typed_buf_check_version(int64_t handle, uint32_t expected) {
+    keel_collection_check_version(keel_typed_buf_version(handle), expected);
+}
+
+void keel_typed_buf_iter_begin(int64_t handle) {
+    if (handle) keel_collection_begin_pin(&typed_buf(handle)->iter_pin);
+}
+
+void keel_typed_buf_iter_end(int64_t handle) {
+    if (handle) keel_collection_end_pin(&typed_buf(handle)->iter_pin);
 }
 
 int32_t keel_typed_buf_is_arena_backed(int64_t handle) {

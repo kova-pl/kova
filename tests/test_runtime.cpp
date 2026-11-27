@@ -15,6 +15,7 @@
 #include "keel/runtime/rt_sim.h"
 #include "keel/runtime/rt_test.h"
 #include "keel/runtime/rt_core.h"
+#include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_types.h"
 #include "keel/runtime/rt_coro.h"
@@ -97,7 +98,7 @@ void test_issue15_stackful_coro_and_task_mgr() {
     keel_chan_i64_free(&ch);
 }
 
-void test_german_text_and_vec() {
+void test_german_text() {
     static_assert(sizeof(keel_str_t) == 24);
     static_assert(sizeof(keel_german_bytes_t) == 24);
     bool ok = false;
@@ -157,17 +158,117 @@ void test_german_text_and_vec() {
           "literal and inline evacuation are value copies");
     keel_chunk_mgr_dispose(dst);
 
-    // 2. Managed Vec iterator borrow guard
+}
+
+void check_collection_trap(keel_isolated_fn action, void* arg, const char* message) {
+    int64_t trapped = 0;
+    keel_rt_trap_try_call(action, arg, nullptr, nullptr, &trapped);
+    check(trapped == 1 && std::strcmp(keel_rt_last_trap_message(), message) == 0, message);
+}
+
+void test_collection_versions_and_pins() {
+    const char* reentry = "collection mutation while iterator is pinned";
+    const char* overflow = "collection iterator pin overflow";
+    const char* changed = "collection changed during iteration";
     keel_vec_i64_t vec;
+    keel_map_i64_t map;
+    static_assert(sizeof(vec.version) == 4 && sizeof(vec.iter_pin) == 4);
+    static_assert(sizeof(map.version) == 4 && sizeof(map.iter_pin) == 4);
     keel_vec_i64_init(&vec);
-    check(keel_vec_i64_push(&vec, 10) && keel_vec_i64_push(&vec, 20), "vec push should succeed");
+    check(keel_vec_i64_push(&vec, 10) && keel_vec_i64_push(&vec, 20) && vec.version == 2,
+          "each Vec push advances the version");
     keel_vec_i64_iter_begin(&vec);
-    check(!keel_vec_i64_push(&vec, 30), "vec mutation during iteration must be blocked");
+    keel_vec_i64_iter_begin(&vec);
     keel_vec_i64_iter_end(&vec);
-    check(keel_vec_i64_push(&vec, 30) && vec.len == 3, "vec push after iteration should succeed");
+    check_collection_trap([](void* arg) -> int64_t {
+        return keel_vec_i64_push(static_cast<keel_vec_i64_t*>(arg), 30);
+    }, &vec, reentry);
+    check_collection_trap([](void* arg) -> int64_t {
+        keel_vec_i64_free(static_cast<keel_vec_i64_t*>(arg));
+        return 0;
+    }, &vec, reentry);
+    check(vec.len == 2 && vec.version == 2 && vec.iter_pin == 1,
+          "trapped Vec mutations preserve storage, version, and the outer pin");
+    keel_vec_i64_iter_end(&vec);
+    check(keel_vec_i64_try_reserve(&vec, 64) && vec.version == 3 &&
+              keel_vec_i64_try_reserve(&vec, 1) && vec.version == 3,
+          "reserve versions actual Vec growth");
+    check_collection_trap([](void* arg) -> int64_t {
+        keel_vec_i64_check_version(static_cast<keel_vec_i64_t*>(arg), 2);
+        return 0;
+    }, &vec, changed);
+    vec.iter_pin = UINT32_MAX;
+    check_collection_trap([](void* arg) -> int64_t {
+        keel_vec_i64_iter_begin(static_cast<keel_vec_i64_t*>(arg));
+        return 0;
+    }, &vec, overflow);
+    check(vec.iter_pin == UINT32_MAX, "overflow leaves the Vec pin unchanged");
+    vec.iter_pin = 0;
     keel_vec_i64_free(&vec);
 
+    keel_map_i64_init(&map, 123);
+    check(keel_map_i64_put(&map, 1, 41) && map.version == 1 &&
+              keel_map_i64_put(&map, 1, 42) && map.version == 1,
+          "Map versions new keys and permits in-place value updates when unpinned");
+    keel_map_i64_iter_begin(&map);
+    check_collection_trap([](void* arg) -> int64_t {
+        return keel_map_i64_remove(static_cast<keel_map_i64_t*>(arg), 1);
+    }, &map, reentry);
+    check_collection_trap([](void* arg) -> int64_t {
+        return keel_map_i64_put(static_cast<keel_map_i64_t*>(arg), 1, 100);
+    }, &map, reentry);
+    check_collection_trap([](void* arg) -> int64_t {
+        keel_map_i64_free(static_cast<keel_map_i64_t*>(arg));
+        return 0;
+    }, &map, reentry);
+    int64_t value = 0;
+    check(keel_map_i64_get(&map, 1, &value) && value == 42 && map.version == 1,
+          "Map remains readable and unchanged while pinned");
+    keel_map_i64_iter_end(&map);
+    for (int i = 2; i <= 512; ++i) {
+        check(keel_map_i64_put(&map, i, i) && keel_map_i64_remove(&map, i),
+              "Map reuses tombstones after sustained churn");
+    }
+    check(keel_map_i64_remove(&map, 1) && !keel_map_i64_remove(&map, 1) &&
+              map.version == 1024, "only successful structural Map edits advance the version");
+    check_collection_trap([](void* arg) -> int64_t {
+        keel_map_i64_check_version(static_cast<keel_map_i64_t*>(arg), 1);
+        return 0;
+    }, &map, changed);
+    map.iter_pin = UINT32_MAX;
+    check_collection_trap([](void* arg) -> int64_t {
+        keel_map_i64_iter_begin(static_cast<keel_map_i64_t*>(arg));
+        return 0;
+    }, &map, overflow);
+    map.iter_pin = 0;
+    keel_map_i64_free(&map);
 
+    int64_t buffer = keel_typed_buf_create(sizeof(int64_t), alignof(int64_t), 0);
+    check(buffer && keel_typed_buf_version(buffer) == 0 && keel_typed_buf_reserve(buffer, 4),
+          "typed buffer starts unversioned and supports growth");
+    const auto original = keel_typed_buf_version(buffer);
+    keel_typed_buf_set_len(buffer, 1);
+    keel_typed_buf_set_len(buffer, 1);
+    check(keel_typed_buf_version(buffer) == original + 1, "typed lengths version real edits");
+    keel_typed_buf_iter_begin(buffer);
+    check_collection_trap([](void* arg) -> int64_t {
+        return keel_typed_buf_reserve(*static_cast<int64_t*>(arg), 16);
+    }, &buffer, reentry);
+    check_collection_trap([](void* arg) -> int64_t {
+        keel_typed_buf_clear(*static_cast<int64_t*>(arg));
+        return 0;
+    }, &buffer, reentry);
+    check_collection_trap([](void* arg) -> int64_t {
+        keel_typed_buf_destroy(*static_cast<int64_t*>(arg));
+        return 0;
+    }, &buffer, reentry);
+    check(keel_typed_buf_len(buffer) == 1 && keel_typed_buf_cap(buffer) == 4 &&
+              keel_typed_buf_version(buffer) == original + 1,
+          "typed buffer traps leave its shape unchanged");
+    keel_typed_buf_iter_end(buffer);
+    keel_typed_buf_clear(buffer);
+    check(keel_typed_buf_version(buffer) == original + 2, "typed buffer clear advances its version");
+    keel_typed_buf_destroy(buffer);
 }
 
 void test_cold_error_packet() {
@@ -798,7 +899,8 @@ static void test_stage1_path_realpath_and_temp_dir() {
 int main() {
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();
-    test_german_text_and_vec();
+    test_german_text();
+    test_collection_versions_and_pins();
     test_cold_error_packet();
     test_issue15_stackful_coro_and_task_mgr();
 

@@ -469,31 +469,75 @@ int64_t keel_cold_err_live_count(void) {
     return atomic_load_explicit(&cold_err_live, memory_order_relaxed);
 }
 
-void keel_vec_i64_init(keel_vec_i64_t* v) { memset(v, 0, sizeof(*v)); }
-void keel_vec_i64_free(keel_vec_i64_t* v) { free(v->data); memset(v, 0, sizeof(*v)); }
+bool keel_collection_check_unpinned(uint32_t pin) {
+    if (!pin) return true;
+    keel_trap("collection mutation while iterator is pinned");
+    return false;
+}
+
+void keel_collection_begin_pin(uint32_t* pin) {
+    if (*pin == UINT32_MAX) {
+        keel_trap("collection iterator pin overflow");
+        return;
+    }
+    ++*pin;
+}
+
+void keel_collection_end_pin(uint32_t* pin) {
+    if (!*pin) {
+        keel_trap("collection iterator is not pinned");
+        return;
+    }
+    --*pin;
+}
+
+void keel_collection_check_version(uint32_t version, uint32_t expected) {
+    if (version != expected) keel_trap("collection changed during iteration");
+}
+
+void keel_vec_i64_init(keel_vec_i64_t* v) { *v = (keel_vec_i64_t){0}; }
+
+void keel_vec_i64_free(keel_vec_i64_t* v) {
+    if (!keel_collection_check_unpinned(v->iter_pin)) return;
+    uint32_t version = v->version + (v->cap != 0);
+    free(v->data);
+    *v = (keel_vec_i64_t){.version = version};
+}
+
+static bool vec_i64_grow(keel_vec_i64_t* v, size_t need) {
+    const size_t limit = SIZE_MAX / sizeof(*v->data);
+    if (need > limit) return false;
+    size_t cap = v->cap ? v->cap : 8;
+    while (cap < need) cap = cap > limit / 2 ? need : cap * 2;
+    int64_t* data = realloc(v->data, cap * sizeof(*data));
+    if (!data) return false;
+    v->data = data;
+    v->cap = cap;
+    return true;
+}
 
 bool keel_vec_i64_try_reserve(keel_vec_i64_t* v, size_t extra) {
-    if (v->iter_borrows > 0) return false;
+    if (!keel_collection_check_unpinned(v->iter_pin) || extra > SIZE_MAX - v->len) return false;
     size_t need = v->len + extra;
     if (need <= v->cap) return true;
-    size_t new_cap = v->cap ? v->cap * 2 : 8;
-    while (new_cap < need) new_cap *= 2;
-    int64_t* next = (int64_t*)realloc(v->data, new_cap * sizeof(int64_t));
-    if (!next) return false;
-    v->data = next;
-    v->cap = new_cap;
+    if (!vec_i64_grow(v, need)) return false;
+    ++v->version;
     return true;
 }
 
 bool keel_vec_i64_push(keel_vec_i64_t* v, int64_t val) {
-    if (v->iter_borrows > 0) return false;  // Prevent mutation during active iteration!
-    if (!keel_vec_i64_try_reserve(v, 1)) return false;
+    if (!keel_collection_check_unpinned(v->iter_pin)) return false;
+    if (v->len == v->cap && !vec_i64_grow(v, v->len + 1)) return false;
     v->data[v->len++] = val;
+    ++v->version;
     return true;
 }
 
-void keel_vec_i64_iter_begin(keel_vec_i64_t* v) { ++v->iter_borrows; }
-void keel_vec_i64_iter_end(keel_vec_i64_t* v) { if (v->iter_borrows > 0) --v->iter_borrows; }
+void keel_vec_i64_iter_begin(keel_vec_i64_t* v) { keel_collection_begin_pin(&v->iter_pin); }
+void keel_vec_i64_iter_end(keel_vec_i64_t* v) { keel_collection_end_pin(&v->iter_pin); }
+void keel_vec_i64_check_version(const keel_vec_i64_t* v, uint32_t expected) {
+    keel_collection_check_version(v->version, expected);
+}
 
 static uint64_t keel_hash_i64(int64_t key, uint64_t seed) {
     uint64_t x = (uint64_t)key ^ seed;
@@ -511,10 +555,12 @@ void keel_map_i64_init(keel_map_i64_t* m, uint64_t rng_seed) {
 }
 
 void keel_map_i64_free(keel_map_i64_t* m) {
+    if (!keel_collection_check_unpinned(m->iter_pin)) return;
+    uint32_t version = m->version + (m->cap != 0);
     free(m->keys);
     free(m->vals);
     free(m->states);
-    memset(m, 0, sizeof(*m));
+    *m = (keel_map_i64_t){.version = version};
 }
 
 static bool keel_map_i64_rehash(keel_map_i64_t* m, size_t new_cap) {
@@ -537,62 +583,72 @@ static bool keel_map_i64_rehash(keel_map_i64_t* m, size_t new_cap) {
     return true;
 }
 
-bool keel_map_i64_put(keel_map_i64_t* m, int64_t key, int64_t val) {
-    if (m->iter_borrows > 0) return false;
-    if (m->cap == 0 || (m->len + 1) * 10 >= m->cap * 7) {
-        size_t next = m->cap == 0 ? 16 : m->cap * 2;
-        if (!keel_map_i64_rehash(m, next)) return false;
-    }
+/* An unsuccessful lookup returns the preferred insertion slot. Probing
+ * must terminate even if churn has left every empty bucket a tombstone. */
+static size_t map_i64_find(const keel_map_i64_t* m, int64_t key, bool* found) {
+    *found = false;
+    if (!m->cap) return SIZE_MAX;
     size_t mask = m->cap - 1;
     size_t idx = (size_t)(keel_hash_i64(key, m->seed) & mask);
-    size_t first_tomb = (size_t)-1;
-    for (;;) {
-        if (m->states[idx] == 0) {
-            size_t dst = (first_tomb != (size_t)-1) ? first_tomb : idx;
-            m->keys[dst] = key;
-            m->vals[dst] = val;
-            m->states[dst] = 1;
-            m->len++;
-            return true;
-        }
+    size_t tombstone = SIZE_MAX;
+    for (size_t probe = 0; probe < m->cap; ++probe) {
+        if (!m->states[idx]) return tombstone == SIZE_MAX ? idx : tombstone;
         if (m->states[idx] == 1 && m->keys[idx] == key) {
-            m->vals[idx] = val;
-            return true;
+            *found = true;
+            return idx;
         }
-        if (m->states[idx] == 2 && first_tomb == (size_t)-1) first_tomb = idx;
+        if (m->states[idx] == 2 && tombstone == SIZE_MAX) tombstone = idx;
         idx = (idx + 1) & mask;
     }
+    return tombstone;
+}
+
+bool keel_map_i64_put(keel_map_i64_t* m, int64_t key, int64_t val) {
+    if (!keel_collection_check_unpinned(m->iter_pin)) return false;
+    bool found;
+    size_t idx = map_i64_find(m, key, &found);
+    if (found) {
+        m->vals[idx] = val;
+        return true;
+    }
+
+    size_t threshold = m->cap / 10 * 7 + (m->cap % 10 * 7 + 9) / 10;
+    if (!m->cap || m->len + 1 >= threshold) {
+        if (m->cap > SIZE_MAX / sizeof(*m->keys) / 2) return false;
+        size_t next = m->cap ? m->cap * 2 : 16;
+        if (!keel_map_i64_rehash(m, next)) return false;
+        idx = map_i64_find(m, key, &found);
+    }
+    m->keys[idx] = key;
+    m->vals[idx] = val;
+    m->states[idx] = 1;
+    ++m->len;
+    ++m->version;
+    return true;
 }
 
 bool keel_map_i64_get(const keel_map_i64_t* m, int64_t key, int64_t* out) {
-    if (m->cap == 0) return false;
-    size_t mask = m->cap - 1;
-    size_t idx = (size_t)(keel_hash_i64(key, m->seed) & mask);
-    for (size_t probe = 0; probe < m->cap; ++probe) {
-        if (m->states[idx] == 0) return false;
-        if (m->states[idx] == 1 && m->keys[idx] == key) {
-            if (out) *out = m->vals[idx];
-            return true;
-        }
-        idx = (idx + 1) & mask;
-    }
-    return false;
+    bool found;
+    size_t idx = map_i64_find(m, key, &found);
+    if (found && out) *out = m->vals[idx];
+    return found;
 }
 
 bool keel_map_i64_remove(keel_map_i64_t* m, int64_t key) {
-    if (m->iter_borrows > 0 || m->cap == 0) return false;
-    size_t mask = m->cap - 1;
-    size_t idx = (size_t)(keel_hash_i64(key, m->seed) & mask);
-    for (size_t probe = 0; probe < m->cap; ++probe) {
-        if (m->states[idx] == 0) return false;
-        if (m->states[idx] == 1 && m->keys[idx] == key) {
-            m->states[idx] = 2;
-            m->len--;
-            return true;
-        }
-        idx = (idx + 1) & mask;
-    }
-    return false;
+    if (!keel_collection_check_unpinned(m->iter_pin)) return false;
+    bool found;
+    size_t idx = map_i64_find(m, key, &found);
+    if (!found) return false;
+    m->states[idx] = 2;
+    --m->len;
+    ++m->version;
+    return true;
+}
+
+void keel_map_i64_iter_begin(keel_map_i64_t* m) { keel_collection_begin_pin(&m->iter_pin); }
+void keel_map_i64_iter_end(keel_map_i64_t* m) { keel_collection_end_pin(&m->iter_pin); }
+void keel_map_i64_check_version(const keel_map_i64_t* m, uint32_t expected) {
+    keel_collection_check_version(m->version, expected);
 }
 
 void keel_set_i64_init(keel_set_i64_t* s, uint64_t rng_seed) { keel_map_i64_init(&s->inner, rng_seed); }
