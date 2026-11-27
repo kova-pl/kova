@@ -335,6 +335,64 @@ void test_nested_bytes() {
     keel_bytes_destroy(heap);
 }
 
+void test_owned_bytes_in_scoped_arena() {
+    const AuditBaseline baseline;
+    std::array<int64_t, 3> survivors{};
+    {
+        ScopedArena scope;
+        const auto source = keel_bytes_from_str("scoped");
+        check(source && scope.owns(keel_bytes_data(source)), "source bytes belong to the scoped arena");
+        const char* text = keel_bytes_to_str(source);
+        check(text && scope.owns(text), "source text belongs to the scoped arena");
+        const auto scoped_used = keel_chunk_mgr_stats(scope.arena).used_bytes;
+        const std::array create = {
+            +[](int64_t, const char*) { return keel_bytes_create_owned(1); },
+            +[](int64_t input, const char*) { return keel_bytes_slice_owned(input, 1, 4); },
+            +[](int64_t, const char* input) { return keel_bytes_from_str_owned(input); },
+        };
+
+        for (const auto make : create) {
+            for (int64_t fail_after : {0, 1}) {
+                const AuditBaseline before;
+                keel_rt_audit_oom_arm(fail_after);
+                check(!make(source, text) && keel_rt_audit_oom_hits() == 1 &&
+                          keel_rt_audit_alloc_total() == before.attempts + fail_after + 1,
+                      "owned Bytes allocation reports header and payload OOM inside an arena");
+                keel_rt_audit_oom_disarm();
+                before.check_live("owned Bytes OOM leaves no audited storage");
+            }
+            const auto handle = make(source, text);
+            check(handle && !keel_bytes_is_arena_backed(handle) && !scope.owns(address(handle)) &&
+                      !scope.owns(keel_bytes_data(handle)) &&
+                      keel_rt_audit_live_handles() == baseline.handles + 1 && keel_rt_audit_live_bytes() > baseline.bytes,
+                  "owned Bytes header and data use audited heap storage inside an arena");
+            keel_bytes_destroy(handle);
+            baseline.check_live("destroy releases owned Bytes while the arena is active");
+        }
+
+        for (size_t i = 0; i < survivors.size(); ++i) survivors[i] = create[i](source, text);
+        check(survivors[0] && survivors[1] && survivors[2], "allocate buffers to retain across arena teardown");
+        check(keel_bytes_append_str(survivors[0], "grown") && !keel_bytes_is_arena_backed(survivors[0]) &&
+                  !scope.owns(keel_bytes_data(survivors[0])), "owned Bytes grow on the heap inside an arena");
+        check(keel_bytes_set(source, 1, 'X'), "mutate the arena source after taking owned copies");
+        const auto empty = keel_bytes_slice_owned(source, 6, 6);
+        check(empty && !keel_bytes_is_arena_backed(empty) && keel_bytes_len(empty) == 0 &&
+                  !keel_bytes_slice_owned(source, 3, 7), "owned slice handles empty and out-of-bounds ranges");
+        keel_bytes_destroy(empty);
+        check(keel_chunk_mgr_stats(scope.arena).used_bytes == scoped_used,
+              "owned Bytes operations leave arena storage untouched");
+    }
+    const std::array expected = {"grown", "cop", "scoped"};
+    for (size_t i = 0; i < survivors.size(); ++i) {
+        const auto length = std::strlen(expected[i]);
+        check(keel_bytes_len(survivors[i]) == static_cast<int64_t>(length) &&
+                  std::memcmp(keel_bytes_data(survivors[i]), expected[i], length) == 0,
+              "owned Bytes remain valid after arena destruction");
+        keel_bytes_destroy(survivors[i]);
+    }
+    baseline.check_live("owned Bytes surviving arena teardown are released by destroy");
+}
+
 struct Element {
     int64_t size;
     int64_t align;
@@ -507,6 +565,7 @@ int main() {
 #endif
     test_nested_typed_buffer();
     test_nested_bytes();
+    test_owned_bytes_in_scoped_arena();
     test_scoped_requests();
     test_audit_live_heap();
     test_audit_oom();

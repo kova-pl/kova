@@ -113,9 +113,9 @@ KEEL_WASM_ABI int32_t keel_bytes_reserve(int64_t handle, int64_t extra) {
            bytes_reserve(bytes(handle), (size_t)extra);
 }
 
-static int64_t bytes_copy(const char* data, size_t length) {
+static int64_t bytes_copy(const char* data, size_t length, void* arena) {
     if (length > byte_limit()) return 0;
-    int64_t handle = keel_bytes_create((int64_t)length);
+    int64_t handle = bytes_create((int64_t)length, arena);
     if (handle && length) {
         memcpy(bytes(handle)->ptr, data, length);
         bytes(handle)->len = length;
@@ -124,13 +124,17 @@ static int64_t bytes_copy(const char* data, size_t length) {
 }
 
 KEEL_WASM_ABI int64_t keel_bytes_from_str(const char* text) {
-    return text ? bytes_copy(text, strlen(text)) : 0;
+    return text ? bytes_copy(text, strlen(text), scoped_arena()) : 0;
+}
+
+KEEL_WASM_ABI int64_t keel_bytes_from_str_owned(const char* text) {
+    return text ? bytes_copy(text, strlen(text), NULL) : 0;
 }
 
 /* Keep the mutable buffer ABI while copying into the destination scope. */
 KEEL_WASM_ABI int64_t keel_bytes_evacuate(int64_t handle) {
     const bytes_t* source = bytes(handle);
-    return bytes_copy(source->ptr, source->len);
+    return bytes_copy(source->ptr, source->len, scoped_arena());
 }
 
 KEEL_WASM_ABI int32_t keel_bytes_push(int64_t handle, int64_t byte) {
@@ -176,11 +180,19 @@ KEEL_WASM_ABI int32_t keel_bytes_set(int64_t handle, int64_t index, int64_t byte
     return 1;
 }
 
-KEEL_WASM_ABI int64_t keel_bytes_slice(int64_t handle, int64_t start, int64_t end) {
+static int64_t bytes_slice(int64_t handle, int64_t start, int64_t end, void* arena) {
     const bytes_t* buffer = bytes(handle);
     if (start < 0 || end < start || (uint64_t)end > buffer->len) return 0;
-    if (start == end) return keel_bytes_create(0);
-    return bytes_copy(buffer->ptr + start, (size_t)(end - start));
+    if (start == end) return bytes_create(0, arena);
+    return bytes_copy(buffer->ptr + start, (size_t)(end - start), arena);
+}
+
+KEEL_WASM_ABI int64_t keel_bytes_slice(int64_t handle, int64_t start, int64_t end) {
+    return bytes_slice(handle, start, end, scoped_arena());
+}
+
+KEEL_WASM_ABI int64_t keel_bytes_slice_owned(int64_t handle, int64_t start, int64_t end) {
+    return bytes_slice(handle, start, end, NULL);
 }
 
 KEEL_WASM_ABI int32_t keel_bytes_eq(int64_t left, int64_t right) {

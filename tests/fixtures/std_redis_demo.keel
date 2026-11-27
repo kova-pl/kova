@@ -3,10 +3,14 @@
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
+import std.mem.{ArenaMgr}
 import std.net.{TcpListener, TcpStream, NetErr}
 import x.redis
 import std.sync.{Channel}
 import std.task.{TaskMgr, worker_index, monotonic_now_ns}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
 
 fn require(label: String, ok: bool) -> void {
     if !ok { println("FAIL: " ++ label) }
@@ -105,8 +109,9 @@ fn serve_session(stream: TcpStream) -> Result[void, NetErr] {
     bulk.append_bytes(data) catch |_| { fail("mock binary GET") }
     bulk.append_str("\r\n") catch |_| { fail("mock binary GET terminator") }
     let mut reads = 0
-    while reads < 2 {
+    while reads < 3 {
         try expect(stream, "*2\r\n$3\r\nGET\r\n$3\r\nbin\r\n", "GET binary")
+        if reads == 1 { try reply(stream, "|1\r\n+source\r\n+mock\r\n") }
         try fragmented(stream, bulk)
         reads += 1
     }
@@ -263,6 +268,17 @@ fn pipeline_test(client: RedisClient) -> Result[void, RedisErr] {
     return Ok(void)
 }
 
+fn scoped_get_bytes(client: RedisClient) -> Option[ByteBuffer] {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    return with (mem: arena) {
+        client.get_bytes("bin") catch |_| {
+            fail("scoped binary GET")
+            None
+        }
+    }
+}
+
 fn client_test(port: i64) -> Result[void, RedisErr] {
     let client = try RedisClient.connect("127.0.0.1", port)
     defer { client.close() }
@@ -282,12 +298,17 @@ fn client_test(port: i64) -> Result[void, RedisErr] {
     let data = binary_value()
     defer data.destroy()
     try client.set_bytes("bin", data)
-    let received = (try client.get_bytes("bin")) orelse {
-        fail("missing binary GET")
-        return Err(RedisErr.Protocol)
+    let mut reads = 0
+    while reads < 2 {
+        let received = scoped_get_bytes(client) orelse {
+            fail("missing binary GET")
+            return Err(RedisErr.Protocol)
+        }
+        require("binary reply is heap-owned", !received.is_arena_backed())
+        require("binary round trip after arena teardown", received.eq(data))
+        received.destroy()
+        reads += 1
     }
-    require("binary round trip", received.eq(data))
-    received.destroy()
     require("binary value rejected as text", match client.get("bin") {
         Err(error) => error == RedisErr.InvalidUtf8,
         Ok(_) => false,
@@ -324,7 +345,7 @@ fn client_test(port: i64) -> Result[void, RedisErr] {
     return Ok(void)
 }
 
-fn main() -> i64 {
+fn run_demo() -> i64 {
     let ready = Channel.create(1)
     defer ready.destroy()
     let mgr = TaskMgr.isolated(1, 2)
@@ -348,6 +369,16 @@ fn main() -> i64 {
         fail("Redis client fixture")
     }
     require("Redis mock joined", mgr.join(monotonic_now_ns() + 5000000000) && mgr.completed() == 1)
-    println("x.redis PASS")
     return 0
+}
+
+fn main() -> i64 {
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let status = run_demo()
+    require("Redis releases audited bytes and handles", unsafe {
+        keel_rt_audit_live_bytes() == bytes && keel_rt_audit_live_handles() == handles
+    })
+    println("x.redis PASS")
+    return status
 }
