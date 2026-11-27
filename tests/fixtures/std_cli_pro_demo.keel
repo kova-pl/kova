@@ -382,6 +382,50 @@ fn test_leaf_completion_positional() -> void {
     require("leaf accepts completion as a positional", matches.get_arg("action") == Some("completion"))
 }
 
+fn test_completion_escaping() -> void {
+    let sub = Command.new("sub'cmd")
+        .about("sub's about")
+        .opt(Opt.str("o'pt").help("o'pt help"))
+    let root = Command.new("weird'app")
+        .about("It's a 'quoted' helper")
+        .alias("w'alias")
+        .global_opt(Opt.str("global-opt").help("global's 'help'"))
+        .global_opt(Opt.flag("color").short("c").help("color"))
+        .opt(Opt.str("secret").hidden().help("hidden 'help'"))
+        .opt(Opt.choice("mode", ["fast's", "safe:now"]).help("choose 'one'"))
+        .opt(Opt.str("path").help("path's help\nsecond line"))
+        .subcommand(sub)
+
+    let bash = root.completion_script(Shell.Bash)
+    require("bash escapes single quotes", contains(bash, "weird'\\''app"))
+    require("bash sanitizes function identifier", contains(bash, "_weird_app_completions"))
+    require("bash includes global options", contains(bash, "--global-opt") && contains(bash, "-c"))
+    require("bash includes nested options", contains(bash, "--o'\\''pt"))
+    require("bash keeps colon choice values", contains(bash, "safe:now"))
+    require("bash drops hidden options", !contains(bash, "--secret") && !contains(bash, "hidden 'help'"))
+
+    let zsh = root.completion_script(Shell.Zsh)
+    require("zsh escapes single quotes", contains(zsh, "#compdef weird'app") &&
+        contains(zsh, "sub'\\''cmd"))
+    require("zsh includes global options", contains(zsh, "--global-opt") && contains(zsh, "--color"))
+    require("zsh escaped help", contains(zsh, "global'\\''s '\\''help'\\''"))
+    require("zsh drops hidden options", !contains(zsh, "--secret") && !contains(zsh, "hidden 'help'"))
+
+    let fish = root.completion_script(Shell.Fish)
+    require("fish escapes single quotes", contains(fish, "weird\\'app") &&
+        contains(fish, "sub\\'cmd"))
+    require("fish includes global options", contains(fish, "-l global-opt") &&
+        contains(fish, "-s c"))
+    require("fish escapes choice values", contains(fish, "fast\\'s") && contains(fish, "safe:now"))
+    require("fish drops hidden options", !contains(fish, "-l secret") && !contains(fish, "hidden \\'help\\'"))
+
+    let pwsh = root.completion_script(Shell.PowerShell)
+    require("pwsh escapes single quotes", contains(pwsh, "CommandName 'weird''app'") &&
+        contains(pwsh, "'--o''pt'"))
+    require("pwsh includes global options", contains(pwsh, "'--global-opt'") && contains(pwsh, "'-c'"))
+    require("pwsh drops hidden options", !contains(pwsh, "--secret") && !contains(pwsh, "hidden 'help'"))
+}
+
 fn test_env_defaults(root: Command) -> void {
     match root.parse(vec_args(["-q", "serve"])) {
         Ok(ParseResult.Matched(matches)) => {
@@ -615,6 +659,7 @@ fn run_demo() -> i64 {
     test_argument_registration_order()
     test_subcommand_entry_order()
     test_leaf_completion_positional()
+    test_completion_escaping()
     test_env_defaults(root)
     test_errors(root)
     test_help_and_completion(root)
@@ -624,7 +669,7 @@ fn run_demo() -> i64 {
 }
 
 fn main() -> i64 {
-    let arena = ArenaMgr.create(1024 * 1024)
+    let arena = ArenaMgr.create(8 * 1024 * 1024)
     defer arena.destroy()
     return with (mem: arena) { run_demo() }
 }
