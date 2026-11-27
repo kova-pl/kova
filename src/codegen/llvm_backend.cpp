@@ -1442,7 +1442,9 @@ private:
         const bool text_param = std::ranges::any_of(fn.params, [&](const auto& param) {
             return german_text(param.type) && !param.borrowed;
         });
-        if (!wasm && !text_result && !text_param) return nullptr;
+        const bool path_view = fn.name == "keel_osfs_read_at" && fn.params.size() == 6 &&
+            std::holds_alternative<sema::StructTypeSem>(tp_.get(fn.params[1].type).kind);
+        if (!wasm && !text_result && !text_param && !path_view) return nullptr;
         auto* word = intptr_ty();
         auto* ptr = ptr_ty();
         llvm::FunctionType* c_type = nullptr;
@@ -1467,10 +1469,11 @@ private:
                 c_type = llvm::FunctionType::get(void_ty(), {ptr, i32_ty(), ptr, i64_ty()}, false);
             }
         }
-        if (!c_type && (text_param || text_result)) {
+        if (!c_type && (text_param || text_result || path_view)) {
             std::vector<llvm::Type*> params(kir_type->params().begin(), kir_type->params().end());
             for (auto*& param : params)
                 if (param == german_text_type()) param = ptr;
+            if (path_view) params[1] = llvm::StructType::get(ctx_, {ptr, word});
             c_type = llvm::FunctionType::get(text_result ? ptr : kir_type->getReturnType(), params, false);
         }
         if (!c_type || c_type->getNumParams() != kir_type->getNumParams()) return nullptr;
@@ -1483,6 +1486,7 @@ private:
         };
         if (!convertible(c_type->getReturnType(), kir_type->getReturnType())) return nullptr;
         for (unsigned i = 0; i < c_type->getNumParams(); ++i) {
+            if (path_view && i == 1) continue;
             if (!convertible(kir_type->getParamType(i), c_type->getParamType(i))) return nullptr;
         }
 
@@ -1520,7 +1524,11 @@ private:
             llvm::SmallVector<llvm::Value*> args, scratch;
             for (auto& arg : adapter->args()) {
                 auto* param = c_type->getParamType(arg.getArgNo());
-                if (text_result && arg.getType() == german_text_type()) {
+                if (path_view && arg.getArgNo() == 1) {
+                    // keel_path_view_t borrows a byte span for the duration of
+                    // the read. FsPathView's Keel field is a full String.
+                    args.push_back(slice_pair(param, string_data(extract_field(&arg, 0)), extract_field(&arg, 1)));
+                } else if (text_result && arg.getType() == german_text_type()) {
                     llvm::Value* buffer = nullptr;
                     args.push_back(string_to_c(&arg, &buffer));
                     if (buffer) scratch.push_back(buffer);
@@ -8498,7 +8506,7 @@ std::vector<CguShard> partition_ir_module(const ir::IrModule& module, const KirM
 
 std::string cgu_key_material(const CguShard& shard, bool has_locations,
                              const CodegenOptions& opts) {
-    std::string material = "keel-cgu-v8\n";
+    std::string material = "keel-cgu-v9\n";
     material += "compiler=keelc-0.1\n";
     material += std::string("llvm=") + LLVM_VERSION_STRING + "\n";
     material += "triple=" + normalized_target(opts.target_triple).str() + "\n";
