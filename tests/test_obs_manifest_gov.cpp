@@ -394,7 +394,7 @@ fn invoke_opaque() -> i64 { return unsafe { opaque() } }
     }
 
     write("retention.keel", R"(package retention
-import std.mem.{MutIsland}
+import std.mem.{ArenaMgr, MutIsland}
 
 struct Node { value: i64 }
 struct Entry { child: Option[ref mut Node] }
@@ -409,6 +409,36 @@ fn update(arena: MutIsland[i64], link: bool) -> i64 {
         if holder.interior.is_some() { 1 } else { 0 }
     })
 }
+
+trait Read { fn read(self) -> i64 }
+impl Read for Node { fn read(self) -> i64 { self.value } }
+struct RetainedEntry { child: Option[dyn Read], tag: i64 }
+struct RetainedWrapper { interior: Option[dyn Read] }
+struct LinkedNode { child: Option[ref mut LinkedNode] }
+struct LinkedWrapper { interior: Option[ref mut LinkedNode] }
+
+fn reassign(arena: ArenaMgr, tag_first: bool) -> i64 {
+    let mut entry = new RetainedEntry { child: Some(new Node { value: 1 }), tag: 0 }
+    if tag_first { entry = new RetainedEntry { child: None, tag: 1 } }
+    else { entry = new RetainedEntry { child: None, tag: 2 } }
+    return with (mem: arena) {
+        let holder = new RetainedWrapper { interior: entry.child }
+        if holder.interior.is_some() { entry.tag } else { 0 }
+    }
+}
+
+fn reassign_cycle(arena: MutIsland[i64], replace: bool) -> bool {
+    return arena.with_mut(|root: ref mut i64| -> bool {
+        let mut first = new LinkedNode { child: None }
+        let second = new LinkedNode { child: None }
+        first.child = Some(first)
+        second.child = Some(second)
+        if replace { first = second }
+        let holder = new LinkedWrapper { interior: first.child }
+        holder.interior.is_some()
+    })
+}
+
 )");
     const auto managed_json = driver::run_process(compiler.string(),
         {"check", "retention.keel", "--emit-sema-json"}, root.string());
@@ -422,6 +452,14 @@ fn update(arena: MutIsland[i64], link: bool) -> i64 {
                 edge.from == "manager:Unknown" && edge.to == "manager:Unknown" && edge.kind == "unknown";
         }));
     }
+    check(std::ranges::any_of(managed_snapshot->mgr_graph.edges, [](const auto& edge) {
+        return edge.function == "retention.reassign" && edge.field == "interior" &&
+            edge.from == "manager:Unknown" && edge.to == "manager:Global" && edge.kind == "unknown";
+    }));
+    check(std::ranges::any_of(managed_snapshot->mgr_graph.edges, [](const auto& edge) {
+        return edge.function == "retention.reassign_cycle" && edge.field == "interior" &&
+            edge.from == "manager:Unknown" && edge.to == "manager:Unknown" && edge.kind == "unknown";
+    }));
 
     write("keel.mod", ".{name: \"app\"}\n");
     write("src/main.keel", R"(package app.main
