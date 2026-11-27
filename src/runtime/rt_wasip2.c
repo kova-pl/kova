@@ -155,3 +155,9 @@ void keel_print_f64(double value) {
     else if (value < -DBL_MAX) keel_println("-inf");
     else keel_println(keel_json_format_f64(value, (int64_t)(uintptr_t)buffer));
 }
+
+/* The WASIp2 runtime archive is built from this translation unit. Bare wasm
+ * builds can compile the same libm implementation as a separate object. */
+#if defined(__wasip2__)
+#include "rt_wasm_math.c"
+#endif
