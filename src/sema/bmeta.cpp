@@ -390,8 +390,10 @@ std::string render(const BmetaNominal& type) {
         return prefix + ",\"variants\":" + strings(names) + ",\"variant_payloads\":{" + join(payloads) + "}" + render_layout(type) + "}";
     }
     const auto render_field = [](const BmetaField& field) {
-        return "{" + (field.name.empty() ? "" : "\"name\":" + quote(field.name) + ",") +
-            "\"type\":" + quote(field.type) + "}";
+        std::string text = "{" + (field.name.empty() ? "" : "\"name\":" + quote(field.name) + ",") +
+            "\"type\":" + quote(field.type);
+        if (!field.default_source.empty()) text += ",\"default\":" + quote(field.default_source);
+        return text + "}";
     };
     std::vector<std::string> fields;
     for (const auto& field : type.fields) fields.push_back(render_field(field));
@@ -638,9 +640,10 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
                 if (type.annotation_schema) {
                     type.annotation_schema->fields.push_back({field.name, field_type, field.is_pub, field.default_source, alignment});
                 } else if (emit_layout) {
-                    type.layout.push_back({field.is_pub ? field.name : "", field_type, field.is_pub, {}, alignment});
+                    type.layout.push_back({field.is_pub ? field.name : "", field_type, field.is_pub,
+                                           field.is_pub ? field.default_source : std::string{}, alignment});
                 }
-                if (field.is_pub) type.fields.push_back({field.name, std::move(field_type)});
+                if (field.is_pub) type.fields.push_back({field.name, std::move(field_type), true, field.default_source, 0});
                 else type.has_private_fields = true;
             }
             type.layout_fingerprint = hex64(fingerprint(strings(layout)));
@@ -867,7 +870,8 @@ bool BmetaReader::parse(std::string_view json, BmetaSummary& out, std::string& e
                 }
                 type.type_params = parameter_array(item.at("type_params"));
                 for (const auto& field : item.at("pub_fields").items()) {
-                    type.fields.push_back({field.at("name").text(), field.at("type").text()});
+                    type.fields.push_back({field.at("name").text(), field.at("type").text(), true,
+                                           field.at("default").text(), 0});
                 }
                 for (const auto& field : item.at("layout").items()) {
                     type.layout.push_back(parse_layout_field(field));

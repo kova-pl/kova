@@ -1,5 +1,7 @@
 #pragma once
 
+#include "keel/frontend/ast.hpp"
+
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -25,6 +27,7 @@ struct StructFieldSem {
     SemTypeId type = kInvalidType;
     bool is_pub = true;
     uint32_t alignment = 0;
+    ExprId default_value{};
 };
 
 struct StructTypeSem {

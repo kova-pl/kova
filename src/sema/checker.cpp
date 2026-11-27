@@ -353,7 +353,8 @@ SemTypeId Checker::instantiate_struct(const StructDecl* decl, const std::vector<
     }
     std::vector<StructFieldSem> fields;
     for (const auto& f : decl->fields) {
-        fields.push_back(StructFieldSem{f.name, resolve_type(f.type), f.is_pub, explicit_alignment(ast_, f.annotations)});
+        fields.push_back(StructFieldSem{f.name, resolve_type(f.type), f.is_pub,
+                                        explicit_alignment(ast_, f.annotations), f.default_value});
     }
     auto& layout = std::get<StructTypeSem>(res_.types.get(tid).kind);
     layout.fields = std::move(fields);
@@ -1330,7 +1331,8 @@ void Checker::collect_decls(const FileAst& file) {
             if (auto tid = lookup_type(s->name)) {
                 for (const auto& f : s->fields) {
                     const auto type = resolve_type(f.type);
-                    std::get<StructTypeSem>(res_.types.get(*tid).kind).fields.push_back({f.name, type, f.is_pub, explicit_alignment(ast_, f.annotations)});
+                    std::get<StructTypeSem>(res_.types.get(*tid).kind).fields.push_back(
+                        {f.name, type, f.is_pub, explicit_alignment(ast_, f.annotations), f.default_value});
                 }
             }
         } else if (auto* e = std::get_if<EnumDecl>(&d.kind)) {
@@ -1536,6 +1538,23 @@ SemaResult Checker::check(const FileAst& file) {
     }
     current_pkg_.clear();
 
+    for (auto did : file.decls) {
+        const auto& d = ast_.decls.get(did.index);
+        const auto* structure = std::get_if<StructDecl>(&d.kind);
+        if (!structure) continue;
+        current_pkg_ = d.package_name;
+        const auto saved_subst = active_type_subst_;
+        for (const auto& param : structure->type_params) {
+            active_type_subst_[param.name] = res_.types.unknown_type();
+        }
+        for (const auto& field : structure->fields) {
+            if (!field.default_value.valid()) continue;
+            validate_field_default(field.default_value, resolve_type(field.type), field.span);
+        }
+        active_type_subst_ = saved_subst;
+    }
+    current_pkg_.clear();
+
     checking_bodies_ = true;
     const size_t initial_mono = res_.mono_fns.size();
     for (size_t i = 0; i < initial_mono; ++i) {
@@ -1571,6 +1590,70 @@ SemaResult Checker::check(const FileAst& file) {
     check_generator_frames();
     finish_local_lints();
     return std::move(res_);
+}
+
+bool Checker::pure_field_default(ExprId id) const {
+    if (!id.valid()) return true;
+    const auto& node = ast_.exprs.get(id.index);
+    return std::visit(
+        [&](const auto& e) -> bool {
+            using T = std::decay_t<decltype(e)>;
+            if constexpr (std::is_same_v<T, IntExpr> || std::is_same_v<T, FloatExpr> ||
+                          std::is_same_v<T, StringExpr> || std::is_same_v<T, CharExpr> ||
+                          std::is_same_v<T, BoolExpr> || std::is_same_v<T, VoidExpr> ||
+                          std::is_same_v<T, ConstantExpr> || std::is_same_v<T, InferredVariantExpr>) {
+                return true;
+            } else if constexpr (std::is_same_v<T, IdentExpr>) {
+                if (e.path.size() == 1) {
+                    const auto& name = e.path.front();
+                    if (name == "None") return true;
+                    if (constants_.contains(canonical_name(name)) || constants_.contains(name)) return true;
+                    if (active_type_subst_.contains(name)) return true;
+                    return lookup_type(name).has_value();
+                }
+                const auto path = join_path(e.path);
+                return constants_.contains(path) || lookup_type(path).has_value();
+            } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+                return pure_field_default(e.operand);
+            } else if constexpr (std::is_same_v<T, CastExpr>) {
+                return pure_field_default(e.expr);
+            } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+                return pure_field_default(e.lhs) && pure_field_default(e.rhs);
+            } else if constexpr (std::is_same_v<T, IndexExpr>) {
+                return pure_field_default(e.base) && pure_field_default(e.index);
+            } else if constexpr (std::is_same_v<T, FieldExpr>) {
+                const auto& base = ast_.exprs.get(e.base.index).kind;
+                if (const auto* ident = std::get_if<IdentExpr>(&base)) {
+                    return lookup_type(join_path(ident->path)).has_value() ||
+                        constants_.contains(join_path(ident->path));
+                }
+                return false;
+            } else if constexpr (std::is_same_v<T, ComptimeExpr>) {
+                return pure_field_default(e.operand);
+            } else if constexpr (std::is_same_v<T, StructLitExpr>) {
+                return !e.spread_base.valid() &&
+                    std::ranges::all_of(e.fields, [&](const auto& field) {
+                        return pure_field_default(field.value);
+                    });
+            }
+            return false;
+        },
+        node.kind);
+}
+
+void Checker::validate_field_default(ExprId id, SemTypeId expected, Span span) {
+    if (!id.valid()) return;
+    if (!pure_field_default(id)) {
+        diag_.error("E0804", span, "struct field default must be a pure compile-time constant");
+        return;
+    }
+    const auto actual = check_expr(id, expected);
+    if (expected != kInvalidType && !res_.types.is_error(actual) &&
+        !value_compatible(expected, actual, ast_.exprs.get(id.index).span)) {
+        diag_.error("E0202", span,
+                    "struct field default expects `" + res_.types.to_string(expected) +
+                        "`, got `" + res_.types.to_string(actual) + "`");
+    }
 }
 
 void Checker::check_fn_body(const FnDecl& fn, SemTypeId self_type, const std::string& mangled_name) {
@@ -2722,10 +2805,19 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     }
                 }
                 const auto fields = st ? st->fields : std::vector<StructFieldSem>{};
+                std::unordered_set<std::string> provided;
+                provided.reserve(e.fields.size());
                 for (const auto& f : e.fields) {
                     SemTypeId fexp = kInvalidType;
                     for (const auto& sf : fields) {
                         if (sf.name == f.name) fexp = sf.type;
+                    }
+                    if (!provided.insert(f.name).second) {
+                        diag_.error("E0200", node.span, "duplicate field `" + f.name + "`");
+                    }
+                    if (fexp == kInvalidType) {
+                        diag_.error("E0201", node.span,
+                                    "unknown field `" + f.name + "` on `" + (st ? st->name : name) + "`");
                     }
                     SemTypeId vt = check_expr(f.value, fexp);
                     inherit_ref_scope(id, f.value);
@@ -2733,6 +2825,20 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         diag_.error("E0202", node.span,
                                     "field `" + f.name + "` expects `" + res_.types.to_string(fexp) +
                                         "`, got `" + res_.types.to_string(vt) + "`");
+                    }
+                }
+                if (!e.spread_base.valid()) {
+                    for (const auto& sf : fields) {
+                        if (provided.contains(sf.name)) continue;
+                        if (!sf.default_value.valid()) {
+                            diag_.error("E0202", node.span,
+                                        "missing required field `" + sf.name + "` on `" +
+                                            (st ? st->name : name) + "`");
+                            continue;
+                        }
+                        (void)check_expr(sf.default_value, sf.type);
+                        res_.struct_literal_defaults[id.index].push_back(
+                            StructLitField{sf.name, sf.default_value});
                     }
                 }
                 return tid;

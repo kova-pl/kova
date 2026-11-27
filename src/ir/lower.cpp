@@ -771,6 +771,15 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     if (field != fields.end()) value = maybe_coerce_dyn(std::move(value), field->type);
                     sl.fields.emplace_back(f.name, std::move(value));
                 }
+                if (const auto defaults = sema_.struct_literal_defaults.find(id.index);
+                    defaults != sema_.struct_literal_defaults.end()) {
+                    for (const auto& f : defaults->second) {
+                        auto value = lower_expr(f.value);
+                        const auto field = std::ranges::find(fields, f.name, &sema::StructFieldSem::name);
+                        if (field != fields.end()) value = maybe_coerce_dyn(std::move(value), field->type);
+                        sl.fields.emplace_back(f.name, std::move(value));
+                    }
+                }
                 if (e.spread_base.valid()) {
                     sl.spread_base = lower_expr(e.spread_base);
                 }
