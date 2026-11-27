@@ -384,16 +384,42 @@ static int64_t sample(const int64_t *values, const Payload *payload, size_t inde
     return values[index] + (int64_t)s->size + s->text[s->size - 1];
 }
 
-static int64_t fork_write(const int64_t *values, const Payload *payload, size_t index, int64_t delta) {
+static int64_t *copy_values(const int64_t *values) {
     size_t size = VALUES * sizeof(*values);
     int64_t *snapshot = allocate(size);
     memcpy(snapshot, values, size);
+    return snapshot;
+}
+
+static int64_t fork_write(const int64_t *values, const Payload *payload, size_t index, int64_t delta) {
+    int64_t *snapshot = copy_values(values);
     snapshot[index] += delta;
     // Make the full snapshot observable to the compiler.
     __asm__ volatile("" : : "r"(snapshot) : "memory");
     int64_t result = sample(snapshot, payload, index) + snapshot[(index + 1) % VALUES];
     free(snapshot);
     return result;
+}
+
+static void validate_fork_snapshot(const int64_t *values) {
+    size_t size = VALUES * sizeof(*values);
+    int64_t *expected = malloc(size);
+    require(expected != NULL, "out of memory");
+    memcpy(expected, values, size);
+    int64_t *snapshot = copy_values(values);
+    const size_t changed = 17;
+    const int64_t delta = 7;
+    snapshot[changed] += delta;
+    __asm__ volatile("" : : "r"(snapshot) : "memory");
+    for (size_t i = 0; i < VALUES; i++) {
+        int64_t want = expected[i] + (i == changed ? delta : 0);
+        require(snapshot[i] == want, "fork snapshot did not copy every element");
+    }
+    for (size_t i = 0; i < VALUES; i++) {
+        require(values[i] == expected[i], "fork changed the original");
+    }
+    free(snapshot);
+    free(expected);
 }
 
 static void cow_work(const char *phase, int64_t count) {
@@ -411,6 +437,10 @@ static void cow_work(const char *phase, int64_t count) {
         require(size > 0 && (size_t)size < sizeof(payload[i].text), "payload too long");
         payload[i].size = (size_t)size;
     }
+    if (!unique && !shared) {
+        validate_fork_snapshot(values);
+    }
+    allocations = 0;
 
     int64_t sum = 0;
     uint64_t start = now_ns();

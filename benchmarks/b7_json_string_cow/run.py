@@ -110,7 +110,12 @@ def compiler_paths(requested):
     candidates = (compiler.parent.parent / "lib/libkeel_rt.a", compiler.with_name("libkeel_rt.a"))
     archive = next((path for path in candidates if path.is_file()), None)
     require(archive is not None, f"cannot find companion libkeel_rt.a for {compiler}")
-    return compiler, archive
+    compact_candidates = (
+        compiler.parent.parent / "lib/libkeel_rt_compact.a",
+        compiler.with_name("libkeel_rt_compact.a"),
+    )
+    compact_archive = next((path for path in compact_candidates if path.is_file()), None)
+    return compiler, archive, compact_archive
 
 
 def environment(work):
@@ -138,14 +143,17 @@ def environment(work):
     }
 
 
-def provenance(args, compiler, archive, env):
+def provenance(args, compiler, archive, compact_archive, env):
     clang = value("clang", "--version", env=env)
     require(clang.startswith("Apple clang version"), "B7 requires Apple Clang")
+    compact_selected = (compact_archive is not None and not env.get("KEEL_CRASH_OUT")
+                        and env.get("KEEL_BENCH_BUILD") != "1")
     return {
         "git_head_sha": value("git", "rev-parse", "HEAD"),
         "git_dirty": bool(value("git", "status", "--porcelain", "--untracked-files=normal")),
         "keelc_sha256": sha256(compiler),
         "libkeel_rt_sha256": sha256(archive),
+        "libkeel_rt_compact_sha256": sha256(compact_archive) if compact_archive else None,
         "platform": platform.platform(),
         "cpu": value("sysctl", "-n", "machdep.cpu.brand_string"),
         "logical_cpus": int(value("sysctl", "-n", "hw.logicalcpu")),
@@ -159,6 +167,12 @@ def provenance(args, compiler, archive, env):
                 "version": value(compiler, "--version", env=env),
                 "path": str(compiler),
                 "runtime_path": str(archive),
+                "runtime_compact_path": str(compact_archive) if compact_archive else None,
+                "runtime_selection": "compact+full" if compact_selected else "full",
+                "runtime_selection_env": {
+                    "KEEL_CRASH_OUT": env.get("KEEL_CRASH_OUT"),
+                    "KEEL_BENCH_BUILD": env.get("KEEL_BENCH_BUILD"),
+                },
                 "stdlib_tree_at_head": value("git", "rev-parse", "HEAD:std"),
             },
             "go": value("go", "version", env=env),
@@ -299,8 +313,13 @@ def measure(binary, workload, count, fixture, env, expected):
     require(checksums == expected, f"{binary.name}/{workload}: got {checksums}, expected {expected}")
     if workload in ("unique_inplace", "shared_read") and binary.name in ("c", "rust-release"):
         require(metrics["alloc_count"] == 0, f"{binary.name}/{workload}: unexpected allocation")
-    if workload == "fork_write" and binary.name in ("c", "rust-release"):
-        require(metrics["alloc_count"] == count, f"{binary.name}/{workload}: expected one copy per write")
+    if workload == "fork_write":
+        if binary.name in ("c", "rust-release"):
+            require(metrics["alloc_count"] == count,
+                    f"{binary.name}/{workload}: expected one copy per write")
+        elif binary.name == "go":
+            require(metrics["alloc_count"] is not None and metrics["alloc_count"] >= count,
+                    f"{binary.name}/{workload}: expected at least one allocation per copy")
     return metrics
 
 
@@ -320,6 +339,22 @@ def report_markdown(report, digest):
         "",
         "Values are medians. Wall time includes process startup and teardown.",
         "Throughput uses the workload timer. Peak RSS comes from Darwin time(1).",
+        "",
+        "## Method notes and caveats",
+        "",
+        "- Keel's fork path uses `Vec.try_owned_with_capacity(1024)` followed by `extend(values)`.",
+        "  `std.collections.Vec` has no public owned bulk-copy API: `clone()` is arena-backed,",
+        "  copies element by element, and cannot be released once per fork iteration. The owned",
+        "  path therefore performs one header allocation, one backing-store allocation, and one",
+        "  `push` per element. C uses one `memcpy`, Go clones one slice, and Rust uses",
+        "  `Rc::make_mut`. The Keel fork row includes container bookkeeping and an extra allocation;",
+        "  it is not a matched raw-copy measurement.",
+        "- JSON is an end-to-end workload, not a short-string optimization (SSO) microbenchmark.",
+        "  The profiles use different parsers, serializers, and allocation strategies, so their",
+        "  timings measure complete JSON implementations and cannot isolate SSO. Keel serialization",
+        "  takes the address of decoded short fields, which materializes backing storage for inline",
+        "  strings, and it builds intermediate JSON fragments. Allocation-counter scope and overhead",
+        "  also vary by profile.",
         "",
     ]
     for workload, profiles in report["metrics"].items():
@@ -383,14 +418,19 @@ def publish_reports(report, directory):
         backup = stage / "previous.json"
         if json_path.exists():
             os.link(json_path, backup)
-        os.replace(stage / json_path.name, json_path)
         try:
+            os.replace(stage / json_path.name, json_path)
             os.replace(stage / md_path.name, md_path)
-        except OSError:
-            if backup.exists():
-                os.replace(backup, json_path)
-            else:
-                json_path.unlink()
+        except BaseException:
+            try:
+                markdown_published = md_path.read_bytes() == markdown
+            except BaseException:
+                markdown_published = False
+            if not markdown_published:
+                if backup.exists():
+                    os.replace(backup, json_path)
+                elif json_path.exists():
+                    json_path.unlink()
             raise
 
 
@@ -402,20 +442,22 @@ def verify_sync(directory):
     require(isinstance(report, dict) and report.get("schema_version") == "1.0"
             and report.get("suite") == SUITE.name and isinstance(report.get("provenance"), dict),
             "invalid B7 report")
-    expected = report_markdown(report, hashlib.sha256(raw).hexdigest()).encode()
+    canonical = (json.dumps(report, indent=2, allow_nan=False) + "\n").encode()
+    require(raw == canonical, "results.json is not in canonical deterministic form")
+    expected = report_markdown(report, hashlib.sha256(canonical).hexdigest()).encode()
     require(markdown == expected, "results.json and results.md are out of sync")
 
 
 def run(args):
     require(platform.system() == "Darwin" and platform.machine() == "arm64",
             "B7 requires native macOS arm64 and Darwin time(1)")
-    compiler, archive = compiler_paths(args.keelc)
+    compiler, archive, compact_archive = compiler_paths(args.keelc)
     records, operations = (2000, 50000) if args.smoke else (50000, 1000000)
     sizes = {"json": records, **dict.fromkeys(PHASES, operations)}
     with tempfile.TemporaryDirectory(prefix="b7-bench-") as name:
         work = Path(name)
         env = environment(work)
-        meta = provenance(args, compiler, archive, env)
+        meta = provenance(args, compiler, archive, compact_archive, env)
         fixture = work / "orders.ndjson"
         write_fixture(fixture, records)
         meta["fixture_sha256"] = sha256(fixture)

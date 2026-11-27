@@ -336,6 +336,28 @@ fn sample(values: &[i64], payload: &[String], index: usize) -> i64 {
     values[index] + s.len() as i64 + i64::from(*s.as_bytes().last().unwrap())
 }
 
+fn clone_fork_values(values: &Rc<[i64]>) -> Rc<[i64]> {
+    let mut snapshot = Rc::clone(values);
+    let _copy = Rc::make_mut(&mut snapshot);
+    snapshot
+}
+
+fn validate_fork_snapshot(values: &Rc<[i64]>) {
+    let expected = values.to_vec();
+    let mut snapshot = clone_fork_values(values);
+    const CHANGED: usize = 17;
+    const DELTA: i64 = 7;
+    Rc::make_mut(&mut snapshot)[CHANGED] += DELTA;
+    black_box(&snapshot[..]);
+    for (index, value) in snapshot.iter().enumerate() {
+        let want = expected[index] + if index == CHANGED { DELTA } else { 0 };
+        assert_eq!(*value, want, "fork snapshot did not copy every element");
+    }
+    for (index, value) in values.iter().enumerate() {
+        assert_eq!(*value, expected[index], "fork changed the original");
+    }
+}
+
 fn cow_work(phase: &str, count: usize) {
     assert!(matches!(
         phase,
@@ -351,6 +373,9 @@ fn cow_work(phase: &str, count: usize) {
             }
         })
         .collect();
+    if phase == "fork_write" {
+        validate_fork_snapshot(&values);
+    }
     let before = ALLOCATIONS.with(Cell::get);
     let start = Instant::now();
     let mut sum = 0;
@@ -369,7 +394,7 @@ fn cow_work(phase: &str, count: usize) {
             }
             _ => {
                 let original = values[index];
-                let mut snapshot = Rc::clone(&values);
+                let mut snapshot = clone_fork_values(&values);
                 Rc::make_mut(&mut snapshot)[index] += delta;
                 let fork = black_box(snapshot.as_ref());
                 sum += sample(fork, &payload, index) + fork[(index + 1) % VALUES] + values[index];
