@@ -19,8 +19,24 @@ export function layout(module) {
   return [0, 0, 0, 0]
 }
 
-// The poll slot begins with the continuation pointer. The i64 result, if
-// present, is aligned at byte 8 under the wasm32 Keel stackless ABI.
+// Aggregate results are copied out before the poll slot is released.
+function resultAt(entry, memory, slot) {
+  const size = entry.keel_wasm_result_size() >>> 0
+  if (!size) return
+  const offset = slot + (entry.keel_wasm_result_offset() >>> 0)
+  const view = new DataView(memory.buffer, offset, size)
+  switch (entry.keel_wasm_result_kind()) {
+    case 1: return Boolean(view.getUint8(0))
+    case 8: return view.getInt8(0)
+    case 16: return view.getInt16(0, true)
+    case 32: return view.getInt32(0, true)
+    case 64: return view.getBigInt64(0, true)
+    case 132: return view.getFloat32(0, true)
+    case 164: return view.getFloat64(0, true)
+    default: return new Uint8Array(memory.buffer, offset, size).slice()
+  }
+}
+
 export function bindHost(memory, stack, live, loadChunk, runtime) {
   const pending = new Map(), decoder = new TextDecoder()
   const idAt = address => {
@@ -49,7 +65,7 @@ export function bindHost(memory, stack, live, loadChunk, runtime) {
         throw error
       }).catch(error => task?.reject(error))
     },
-    call_done(slot) { slot >>>= 0; pending.get(slot).resolve(new DataView(memory.buffer).getBigInt64(slot + 8, true)) },
+    call_done(slot) { pending.get(slot >>> 0).done() },
   }
 
   return {
@@ -67,12 +83,11 @@ export function bindHost(memory, stack, live, loadChunk, runtime) {
     async run(id) {
       const entry = await loadChunk(id)
       if (!entry.keel_wasm_start) return enter(entry.keel_fn_main)
-      const slot = runtime().keel_wasm_alloc_bytes(16) >>> 0
+      const slot = entry.keel_wasm_slot_alloc() >>> 0
       if (!slot) throw Error("Wasm call slot allocation failed")
-      new Uint8Array(memory.buffer, slot, 16).fill(0)
       try {
         return await new Promise((resolve, reject) => {
-          pending.set(slot, {resolve, reject})
+          pending.set(slot, {done: () => resolve(resultAt(entry, memory, slot)), reject})
           enter(() => entry.keel_wasm_start(slot))
         })
       } finally {

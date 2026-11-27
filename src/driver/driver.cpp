@@ -860,7 +860,7 @@ std::string read_wasm_input(const fs::path& path) {
 
 build::WasmChunkPlan plan_wasm_chunks(const LoadedProgram& program, const sema::SemaResult& sema,
                                       std::string_view triple, int opt_level) {
-    auto material = "keel-wasm-abi.v3\n" + std::string(triple);
+    auto material = "keel-wasm-abi.v4\n" + std::string(triple);
     if (auto runtime = codegen::wasm_runtime_library(triple); !runtime.empty())
         material += build::blake3_hex(read_wasm_input(runtime));
     const auto abi = build::blake3_hex(material);

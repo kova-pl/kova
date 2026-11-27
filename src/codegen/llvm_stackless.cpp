@@ -718,6 +718,56 @@ void define_poll(Function& poll, CloneContext& lowered) {
     builder.CreateRet(builder.getInt32(1));
 }
 
+void emit_wasm_poll_entry(Function& original, Function& poll, Sink& sink) {
+    auto* slot = poll_slot_type(original, sink);
+    const auto& layout = sink.module.getDataLayout();
+    const auto size = layout.getTypeAllocSize(slot).getFixedValue();
+    const auto alignment = layout.getABITypeAlign(slot);
+    auto* word = layout.getIntPtrType(sink.ctx);
+    const auto exported = [&](StringRef name, Type* result, ArrayRef<Type*> args) {
+        auto* fn = Function::Create(FunctionType::get(result, args, false),
+                                    GlobalValue::ExternalLinkage, name, sink.module);
+        fn->addFnAttr("wasm-export-name", name);
+        return fn;
+    };
+    const auto constant_export = [&](StringRef name, uint64_t value) {
+        auto* fn = exported(name, sink.i32_ty, {});
+        IRBuilder<> builder(BasicBlock::Create(sink.ctx, "entry", fn));
+        builder.CreateRet(builder.getInt32(value));
+    };
+
+    auto* alloc = exported("keel_wasm_slot_alloc", sink.ptr_ty, {});
+    IRBuilder<> builder(BasicBlock::Create(sink.ctx, "entry", alloc));
+    auto allocator = sink.module.getOrInsertFunction("keel_wasm_aligned_alloc", sink.ptr_ty, word, word);
+    auto* address = builder.CreateCall(allocator, {ConstantInt::get(word, alignment.value()),
+                                                   ConstantInt::get(word, size)});
+    auto* zero = BasicBlock::Create(sink.ctx, "zero", alloc);
+    auto* done = BasicBlock::Create(sink.ctx, "done", alloc);
+    builder.CreateCondBr(builder.CreateIsNull(address), done, zero);
+    builder.SetInsertPoint(zero);
+    builder.CreateMemSet(address, builder.getInt8(0), size, alignment);
+    builder.CreateBr(done);
+    builder.SetInsertPoint(done);
+    builder.CreateRet(address);
+
+    auto* result = original.getReturnType();
+    const bool has_result = !result->isVoidTy();
+    uint32_t kind = 0; // Other values are exposed as a copy of their ABI bytes.
+    if (result->isIntegerTy()) kind = result->getIntegerBitWidth();
+    else if (result->isFloatTy()) kind = 132;
+    else if (result->isDoubleTy()) kind = 164;
+    constant_export("keel_wasm_result_kind", kind);
+    constant_export("keel_wasm_result_offset", has_result ? layout.getStructLayout(slot)->getElementOffset(1) : 0);
+    constant_export("keel_wasm_result_size", has_result ? layout.getTypeAllocSize(result).getFixedValue() : 0);
+
+    auto* void_type = Type::getVoidTy(sink.ctx);
+    auto* start = exported("keel_wasm_start", void_type, {sink.ptr_ty});
+    builder.SetInsertPoint(BasicBlock::Create(sink.ctx, "entry", start));
+    const auto run = sink.module.getOrInsertFunction("keel_wasm_run", void_type, sink.ptr_ty, sink.ptr_ty);
+    builder.CreateCall(run, {&poll, start->getArg(0)});
+    builder.CreateRetVoid();
+}
+
 void rewrite_poll_call(CallInst* call, Function& original, Function* poll, CloneContext& ctx) {
     auto& sink = ctx.sink;
     const auto prefix = "sl.poll." + original.getName().str();
@@ -797,7 +847,7 @@ std::unordered_set<std::string> infer_stackless_functions(llvm::Module& module) 
     return names;
 }
 
-bool run_stackless_coro_lowering(llvm::Module& module, bool legacy_spawn, std::string& error_out) {
+bool run_stackless_coro_lowering(llvm::Module& module, bool legacy_spawn, std::string& error_out, bool wasm_entry) {
     Analysis analysis;
     analyze_module(module, analysis);
     SmallVector<Function*, 16> annotated, spawn_roots;
@@ -880,8 +930,11 @@ bool run_stackless_coro_lowering(llvm::Module& module, bool legacy_spawn, std::s
                 rewrite_nested_call(call, callee, child->second, explicit_slab.contains(callee), context);
             }
         }
-        if (const auto poll = polls.find(context.original); poll != polls.end())
+        if (const auto poll = polls.find(context.original); poll != polls.end()) {
             define_poll(*poll->second, context);
+            if (wasm_entry && poll->second->getName() == "keel_sl_fn_main")
+                emit_wasm_poll_entry(*context.original, *poll->second, sink);
+        }
     }
 
     rewrite_spawn_calls(module, clones, sink);

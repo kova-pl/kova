@@ -4280,7 +4280,9 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
         return nullptr;
     }
     if (legacy_stackless || has_effect_contracts) {
-        if (!run_stackless_coro_lowering(*module, legacy_stackless, error_out)) return nullptr;
+        const auto* chunk = contracts ? contracts->wasm_chunk : nullptr;
+        if (!run_stackless_coro_lowering(*module, legacy_stackless, error_out,
+                                        chunk && chunk->exports.contains("main"))) return nullptr;
         run_coroutine_passes(*module, mam);
     }
     if (const auto* chunk = contracts ? contracts->wasm_chunk : nullptr) {
@@ -4302,19 +4304,6 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
                     fn.addFnAttr("wasm-export-name", fn.getName());
                 }
             }
-        }
-        if (auto* poll = module->getFunction("keel_sl_fn_main"); poll && !poll->isDeclaration() &&
-            chunk->exports.contains("main")) {
-            auto* ptr = llvm::PointerType::get(ctx, 0);
-            auto* void_type = llvm::Type::getVoidTy(ctx);
-            auto* type = llvm::FunctionType::get(void_type, {ptr}, false);
-            auto* start = llvm::Function::Create(type, llvm::GlobalValue::ExternalLinkage,
-                                                 "keel_wasm_start", module.get());
-            start->addFnAttr("wasm-export-name", "keel_wasm_start");
-            llvm::IRBuilder<> builder(llvm::BasicBlock::Create(ctx, "entry", start));
-            const auto run = module->getOrInsertFunction("keel_wasm_run", void_type, ptr, ptr);
-            builder.CreateCall(run, {poll, start->getArg(0)});
-            builder.CreateRetVoid();
         }
     }
     auto pipeline = optimized ? pb.buildPerModuleDefaultPipeline(level) : pb.buildO0DefaultPipeline(level);

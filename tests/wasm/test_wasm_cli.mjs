@@ -336,6 +336,55 @@ async function nestedSuspension(compiler, work) {
   assert.equal(await loader.run(), 42n)
 }
 
+async function entryResultLayouts(compiler, work) {
+  const source = join(work, "layout.keel")
+  await writeFile(join(work, "layout_dep.keel"),
+    "package layout_dep\npub fn value() -> i64 { return 42 }\n")
+  const cases = [
+    ["void", "let _value = layout_dep.value()", undefined],
+    ["bool", "return layout_dep.value() == 42", true],
+    ["i32", "return (0 - layout_dep.value()) as i32", -42],
+    ["Big", "return Big { a: layout_dep.value(), b: -7, c: 85 }", [42n, -7n, 85n]],
+  ]
+  for (const [type, body, expected] of cases) {
+    await writeFile(source, `package layout_app
+lazy import layout_dep
+struct Big { a: i64, b: i64, c: i64 }
+fn main() -> ${type} { ${body} }
+`)
+    const output = join(work, `layout-${type}`)
+    build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
+    const bundle = await readBundle(output)
+    const dep = bundle.map.imports[logicalId(bundle, "layout_dep")]
+    const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
+    let runtime, guard, snapshot
+    const loader = await createLoader(bundle.map, {
+      fetch(name) {
+        if (name === dep && type === "Big") {
+          // Create a neighbouring allocation while the entry slot is live.
+          guard = runtime.keel_wasm_alloc_bytes(16) >>> 0
+          new Uint8Array(loader.memory.buffer, guard, 16).fill(0x5a)
+          snapshot = new Uint8Array(loader.memory.buffer, guard - 16, 32).slice()
+        }
+        return Promise.resolve(new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}}))
+      },
+    })
+    const entry = await loader.loadChunk(bundle.map.entry)
+    runtime = loader.ensureLoaded(logicalId(bundle, "keel_rt_core"))
+    const result = await loader.run()
+    if (type === "Big") {
+      assert.equal(entry.keel_wasm_result_offset(), 8)
+      assert.equal(result.byteLength, 24)
+      const view = new DataView(result.buffer, result.byteOffset, result.byteLength)
+      assert.deepEqual([0, 8, 16].map(offset => view.getBigInt64(offset, true)), expected)
+      assert.deepEqual(new Uint8Array(loader.memory.buffer, guard - 16, 32), snapshot)
+      runtime.keel_wasm_free_bytes(guard)
+    } else {
+      assert.equal(result, expected)
+    }
+  }
+}
+
 for (const compiler of compilers) {
   test(`${basename(compiler)} ${target}`, async t => {
     const memory64 = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1)
@@ -348,6 +397,7 @@ for (const compiler of compilers) {
       if (target === "layered") {
         await layered(compiler, work, t)
         await nestedSuspension(compiler, work)
+        await entryResultLayouts(compiler, work)
       } else {
         await standaloneBridge(compiler, work)
         await standalone(compiler, work)
