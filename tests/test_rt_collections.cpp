@@ -1,11 +1,16 @@
 #include "keel/runtime/rt_alloc.h"
 #include "keel/runtime/rt_collections.h"
+#include "keel/runtime/rt_http_tls.h"
+#include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_mem.h"
+#include "keel/runtime/rt_types.h"
 
 #include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <thread>
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -70,6 +75,187 @@ public:
 
     keel_chunk_mgr_t* const arena;
 };
+
+struct AuditBaseline {
+    int64_t bytes = keel_rt_audit_live_bytes();
+    int64_t handles = keel_rt_audit_live_handles();
+    int64_t attempts = keel_rt_audit_alloc_total();
+
+    void check_live(const char* message) const {
+        check(keel_rt_audit_live_bytes() == bytes && keel_rt_audit_live_handles() == handles, message);
+    }
+};
+
+void test_audit_live_heap() {
+    const AuditBaseline baseline;
+    const auto bytes = keel_bytes_create(0);
+    check(bytes && keel_rt_audit_live_handles() == baseline.handles + 1 &&
+              keel_rt_audit_live_bytes() > baseline.bytes, "an undestroyed empty Bytes owns a heap handle");
+    const AuditBaseline bytes_header;
+    check(keel_bytes_reserve(bytes, 128) &&
+              keel_rt_audit_live_bytes() == bytes_header.bytes + keel_bytes_capacity(bytes) &&
+              keel_rt_audit_live_handles() == bytes_header.handles, "Bytes reserve charges its exact capacity");
+
+    const AuditBaseline before_vec;
+    const auto vec = keel_typed_buf_create(64, 64, 0);
+    check(vec && keel_rt_audit_live_handles() == before_vec.handles + 1 &&
+              keel_rt_audit_live_bytes() > before_vec.bytes, "an undestroyed empty Vec owns a heap handle");
+    const AuditBaseline vec_header;
+    check(keel_typed_buf_reserve(vec, 2) && keel_typed_buf_reserve(vec, 3) &&
+              keel_rt_audit_live_bytes() == vec_header.bytes + 64 * keel_typed_buf_cap(vec) &&
+              keel_rt_audit_live_handles() == vec_header.handles, "Vec growth charges only its current capacity");
+    keel_typed_buf_destroy(vec);
+    before_vec.check_live("destroying Vec leaves only the deliberately live Bytes");
+    keel_bytes_destroy(bytes);
+    baseline.check_live("destroying Bytes and Vec restores both counters");
+
+    keel_map_i64_t map;
+    keel_map_i64_init(&map, 0);
+    for (int64_t i = 0; i < 40; ++i) check(keel_map_i64_put(&map, i, i), "grow heap hash map");
+    check(keel_rt_audit_live_handles() == baseline.handles + 1 &&
+              keel_rt_audit_live_bytes() - baseline.bytes == static_cast<int64_t>(map.cap) * 17,
+          "a live hash map owns one handle, two word arrays, and one state array");
+    keel_map_i64_free(&map);
+    baseline.check_live("destroying the hash map restores both counters");
+
+    const auto buf = keel_buf_new();
+    check(buf && keel_rt_audit_live_handles() == baseline.handles + 1 &&
+              keel_rt_audit_live_bytes() > baseline.bytes, "string buffer owns header and text storage");
+    const AuditBaseline before_growth;
+    const std::string text(128, 'k');
+    check(keel_buf_push_str_r(buf, text.c_str()) == 0 && keel_rt_audit_live_bytes() > before_growth.bytes,
+          "growing a string buffer increases live bytes");
+    keel_buf_free(buf);
+    baseline.check_live("destroying the grown string buffer restores both counters");
+}
+
+void test_audit_oom() {
+    const AuditBaseline baseline;
+    keel_rt_audit_oom_arm(0);
+    check(!keel_bytes_create(32) && keel_rt_audit_oom_hits() == 1 &&
+              keel_rt_audit_alloc_total() == baseline.attempts + 1, "arm(0) fails the Bytes header");
+    baseline.check_live("an injected header failure owns no heap storage");
+
+    for (const auto create : {keel_bytes_create, +[](int64_t cap) { return keel_typed_buf_create(8, 8, cap); }}) {
+        const AuditBaseline before;
+        keel_rt_audit_oom_arm(1);
+        check(keel_rt_audit_oom_hits() == 0 && !create(8) && keel_rt_audit_oom_hits() == 1 &&
+                  keel_rt_audit_alloc_total() == before.attempts + 2, "the second attempt fails payload allocation");
+        before.check_live("payload allocation failure rolls back the header");
+    }
+
+    keel_map_i64_t map;
+    keel_map_i64_init(&map, 0);
+    const AuditBaseline before_map;
+    keel_rt_audit_oom_arm(2);
+    check(!keel_map_i64_put(&map, 1, 2) && keel_rt_audit_oom_hits() == 1 &&
+              keel_rt_audit_alloc_total() == before_map.attempts + 3, "arm(2) fails the third map allocation");
+    check(!map.cap && !map.len, "the failed map stays empty");
+    before_map.check_live("map allocation failure rolls back both word arrays");
+    check(keel_map_i64_put(&map, 1, 2) && keel_rt_audit_oom_hits() == 1, "the injected failure is one-shot");
+    keel_map_i64_free(&map);
+
+    const auto bytes = keel_bytes_from_str("k");
+    const auto buf = keel_buf_new();
+    check(bytes && buf, "create buffers before injecting OOM into growth");
+    const AuditBaseline before_reserve;
+    const auto bytes_data = keel_bytes_data(bytes);
+    keel_rt_audit_oom_arm(0);
+    check(keel_bytes_reserve(bytes, 0) && !keel_bytes_reserve(bytes, 128) &&
+              keel_rt_audit_oom_hits() == 1 && keel_rt_audit_alloc_total() == before_reserve.attempts + 1 &&
+              keel_bytes_data(bytes) == bytes_data && keel_bytes_capacity(bytes) == 1 && keel_bytes_at(bytes, 0) == 'k',
+          "no-op reserve consumes no attempt and failed growth preserves the Bytes");
+    before_reserve.check_live("failed realloc preserves the exact live footprint");
+
+    const std::string text(128, 'k');
+    keel_buf_push_str(buf, "prefix");
+    keel_rt_audit_oom_arm(0);
+    check(keel_buf_push_str_r(buf, text.c_str()) == -1 && keel_rt_audit_oom_hits() == 1 &&
+              std::strcmp(keel_buf_as_str(buf), "prefix") == 0, "failed string growth preserves its contents");
+    before_reserve.check_live("failed string growth keeps both counters");
+
+    keel_rt_audit_oom_arm(0);
+    {
+        ScopedArena arena;
+        const AuditBaseline scoped;
+        check(keel_bytes_create(80) && keel_typed_buf_create(64, 64, 8) && keel_buf_new() &&
+                  keel_rt_audit_alloc_total() == scoped.attempts && keel_rt_audit_oom_hits() == 0,
+              "arena allocation bypasses heap accounting and injection");
+        scoped.check_live("arena storage leaves both live heap counters unchanged");
+    }
+    keel_rt_audit_oom_disarm();
+    check(keel_bytes_reserve(bytes, 128) && keel_buf_push_str_r(buf, text.c_str()) == 0 &&
+              keel_rt_audit_oom_hits() == 0, "disarm cancels a pending failure");
+    keel_bytes_destroy(bytes);
+    keel_buf_free(buf);
+    baseline.check_live("all OOM and recovery paths restore the original heap baseline");
+}
+
+void test_audit_concurrent_oom() {
+    const AuditBaseline baseline;
+    std::array<int64_t, 8> handles{};
+    std::array<std::thread, handles.size()> threads;
+    keel_rt_audit_oom_arm(2);
+    for (size_t i = 0; i < handles.size(); ++i) {
+        threads[i] = std::thread([&handles, i] { handles[i] = keel_bytes_create(0); });
+    }
+    for (auto& thread : threads) thread.join();
+    int64_t successes = 0;
+    for (auto handle : handles) successes += handle != 0;
+    check(successes == 7 && keel_rt_audit_oom_hits() == 1 &&
+              keel_rt_audit_alloc_total() == baseline.attempts + 8 &&
+              keel_rt_audit_live_handles() == baseline.handles + successes,
+          "concurrent allocations share one countdown and exactly one failure");
+    keel_rt_audit_oom_disarm();
+    check(keel_rt_audit_oom_hits() == 1, "disarm preserves the recorded hit");
+    for (auto handle : handles) keel_bytes_destroy(handle);
+    baseline.check_live("concurrent allocations restore the baseline when released");
+}
+
+void test_audit_http_wire() {
+    const AuditBaseline baseline;
+    keel_rt_audit_oom_arm(0);
+    check(!keel_http_wire_open(-1, 0, nullptr) && keel_rt_audit_oom_hits() == 1, "wire open can fail cleanly");
+    baseline.check_live("failed wire open leaves no live storage");
+    keel_rt_audit_oom_arm(0);
+    check(keel_http_wire_try_open(-1, 0, nullptr) == KEEL_HTTP_OUT_OF_MEMORY &&
+              keel_rt_audit_oom_hits() == 1, "checked open preserves the allocation error");
+    baseline.check_live("failed checked wire open leaves no live storage");
+
+    const std::string request = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 24576\r\n\r\n" +
+                                std::string(24576, 'k');
+    const auto listener = keel_tcp_listen_loopback(0);
+    check(listener >= 0, "listen for the wire allocation test");
+    for (const int64_t fail_after : {0, 1, 0, -1}) {
+        const auto client = keel_tcp_connect_loopback(keel_tcp_local_port(listener));
+        check(client >= 0, "connect to the wire test listener");
+        const auto server = keel_tcp_accept(listener);
+        check(server >= 0, "accept the wire test connection");
+        const auto wire = keel_http_wire_open(server, 0, nullptr);
+        check(wire && keel_rt_audit_live_handles() == baseline.handles + 1 &&
+                  keel_rt_audit_live_bytes() > baseline.bytes, "wire owns its header and host bytes");
+        const AuditBaseline before_read;
+        keel_http_wire_timeouts(wire, 1'000'000'000, 1'000'000'000);
+        check(keel_tcp_send_bytes(client, request.data(), request.size()) == static_cast<int64_t>(request.size()),
+              "send a request large enough to grow the read buffer");
+        if (fail_after >= 0) keel_rt_audit_oom_arm(fail_after);
+        const char* frame = keel_http_wire_recv(wire, request.size(), 0);
+        if (fail_after >= 0) {
+            check(!frame && keel_http_wire_error(wire) == KEEL_HTTP_OUT_OF_MEMORY && keel_rt_audit_oom_hits() == 1 &&
+                      keel_rt_audit_alloc_total() == before_read.attempts + fail_after + 1,
+                  "cold pool allocation and cold or warm read growth fail at the selected attempt");
+        } else {
+            check(frame && frame == request, "wire reads the full request after disarming");
+            std::free(const_cast<char*>(frame));
+        }
+        before_read.check_live("frame completion or failure releases the entire read buffer");
+        keel_rt_audit_oom_disarm();
+        keel_http_wire_destroy(wire);
+        keel_tcp_close(client);
+        baseline.check_live("wire destroy returns both live counters exactly to baseline");
+    }
+    keel_tcp_close(listener);
+}
 
 void test_heap_bytes() {
     keel_bytes_destroy(0);
@@ -322,5 +508,9 @@ int main() {
     test_nested_typed_buffer();
     test_nested_bytes();
     test_scoped_requests();
+    test_audit_live_heap();
+    test_audit_oom();
+    test_audit_concurrent_oom();
+    test_audit_http_wire();
     std::puts("runtime collections passed (100,000 Bytes and 100,000 typed-buffer requests)");
 }

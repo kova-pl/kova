@@ -1,5 +1,6 @@
 #include "keel/runtime/rt_http_tls.h"
 
+#include "keel/runtime/rt_audit_internal.h"
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_io.h"
@@ -83,6 +84,7 @@ typedef struct {
     char head_inline[HTTP_HEAD_INLINE];
     char* head_data;
     size_t head_capacity;
+    size_t allocation_size;
     char host[];
 } http_wire_t;
 
@@ -192,6 +194,7 @@ static char* http_buf_pool_acquire(void) {
         return buffer;
     }
     keel_os_mutex_unlock(&http_buf_gate);
+    if (!keel_rt_audit_allow_alloc()) return NULL;
     char* buffer = malloc(HTTP_BUFFER_SIZE);
     if (!buffer) return NULL;
     atomic_fetch_add_explicit(&http_buf_checked_out, 1, memory_order_relaxed);
@@ -457,9 +460,15 @@ static http_wire_t* wire_handle(int64_t handle) {
 
 static int64_t wire_open(int64_t fd, int64_t tls, const char* host, http_peer_t* peer) {
     size_t host_size = host ? strlen(host) : 0;
+    int64_t error = KEEL_HTTP_TOO_LARGE;
     if (host_size > HTTP_HEAD_LIMIT - sizeof("Host: []:")) goto failed;
-    http_wire_t* wire = malloc(sizeof(*wire) + (host ? host_size + sizeof("Host: []:") : sizeof("Host: 127.0.0.1:")));
-    if (!wire) goto failed;
+    const size_t host_capacity = host ? host_size + sizeof("Host: []:") : sizeof("Host: 127.0.0.1:");
+    const size_t allocation_size = sizeof(http_wire_t) + host_capacity;
+    http_wire_t* wire = keel_rt_audit_malloc(allocation_size);
+    if (!wire) {
+        error = KEEL_HTTP_OUT_OF_MEMORY;
+        goto failed;
+    }
     /* The wire keeps its own frame buffer and reads/writes the fd directly;
      * allocating the legacy HTTP writer here wasted ~48 KiB per connection. */
     wire->tcp_writer = 0;
@@ -481,12 +490,14 @@ static int64_t wire_open(int64_t fd, int64_t tls, const char* host, http_peer_t*
     wire->pooled = false;
     wire->head_data = NULL;
     wire->head_capacity = 0;
+    wire->allocation_size = allocation_size;
     if (host) {
-        snprintf(wire->host, host_size + sizeof("Host: []:"),
+        snprintf(wire->host, host_capacity,
                  strchr(host, ':') ? "Host: [%s]:" : "Host: %s:", host);
     } else {
         memcpy(wire->host, "Host: 127.0.0.1:", sizeof("Host: 127.0.0.1:"));
     }
+    keel_rt_audit_change_handles(1);
     return (int64_t)(intptr_t)wire;
 
 failed:
@@ -494,22 +505,32 @@ failed:
     if (tls) keel_tls_close(tls, deadline_after(HTTP_CLOSE_NS));
     else keel_tcp_close(fd);
     if (peer) release_peer(peer);
-    return 0;
+    return error;
 }
 
 int64_t keel_http_wire_open(int64_t fd, int64_t tls, const char* host) {
+    int64_t result = keel_http_wire_try_open(fd, tls, host);
+    return result < 0 ? 0 : result;
+}
+
+int64_t keel_http_wire_try_open(int64_t fd, int64_t tls, const char* host) {
     return wire_open(fd, tls, host, NULL);
 }
 
 int64_t keel_http_wire_open_peer(int64_t handle, int64_t tls) {
     http_peer_t* peer = peer_handle(handle);
-    return peer ? wire_open(peer->fd, tls, NULL, peer) : 0;
+    int64_t result = peer ? wire_open(peer->fd, tls, NULL, peer) : 0;
+    return result < 0 ? 0 : result;
 }
 
 static void wire_release_data(http_wire_t* wire) {
     if (wire->data) {
-        if (wire->pooled) http_buf_pool_release(wire->data);
-        else free(wire->data);
+        if (wire->pooled) {
+            keel_rt_audit_resize(wire->capacity, 0);
+            http_buf_pool_release(wire->data);
+        } else {
+            keel_rt_audit_free(wire->data, wire->capacity);
+        }
     }
     wire->data = NULL;
     wire->capacity = 0;
@@ -544,8 +565,9 @@ void keel_http_wire_destroy(int64_t handle) {
     keel_http_wire_disconnect(handle);
     keel_http_conn_destroy(wire->tcp_writer);
     wire_release_data(wire);
-    free(wire->head_data);
-    free(wire);
+    keel_rt_audit_free(wire->head_data, wire->head_capacity);
+    keel_rt_audit_free(wire, wire->allocation_size);
+    keel_rt_audit_change_handles(-1);
 }
 
 int64_t keel_http_wire_tcp_writer(int64_t handle) {
@@ -950,7 +972,9 @@ static int64_t fill(http_wire_t* wire, size_t limit, uint64_t deadline) {
     if (used >= limit) return KEEL_HTTP_TOO_LARGE;
     if (!wire->data) {
         char* data = http_buf_pool_acquire();
-        if (!data) return KEEL_HTTP_IO_FAILED;
+        if (!data) return KEEL_HTTP_OUT_OF_MEMORY;
+        /* A pooled buffer belongs to the wire for the duration of its lease. */
+        keel_rt_audit_resize(0, HTTP_BUFFER_SIZE);
         wire->data = data;
         wire->capacity = HTTP_BUFFER_SIZE;
         wire->pooled = true;
@@ -970,22 +994,15 @@ static int64_t fill(http_wire_t* wire, size_t limit, uint64_t deadline) {
         if (capacity < used + wanted) capacity = used + wanted;
         char* data;
         if (wire->pooled) {
-            data = malloc(capacity);
-            if (data) memcpy(data, wire->data, used);
+            data = keel_rt_audit_malloc(capacity);
+            if (!data) return KEEL_HTTP_OUT_OF_MEMORY;
+            memcpy(data, wire->data, used);
+            keel_rt_audit_resize(wire->capacity, 0);
+            http_buf_pool_release(wire->data);
         } else {
-            data = realloc(wire->data, capacity);
+            data = keel_rt_audit_realloc(wire->data, wire->capacity, capacity);
+            if (!data) return KEEL_HTTP_OUT_OF_MEMORY;
         }
-        if (!data) {
-            if (wire->pooled) {
-                http_buf_pool_release(wire->data);
-                wire->data = NULL;
-                wire->capacity = 0;
-                wire->pooled = false;
-                wire->start = wire->end = 0;
-            }
-            return KEEL_HTTP_IO_FAILED;
-        }
-        if (wire->pooled) http_buf_pool_release(wire->data);
         wire->data = data;
         wire->capacity = capacity;
         wire->pooled = false;
@@ -1005,8 +1022,10 @@ static const char* frame_error(http_wire_t* wire, int64_t error) {
 }
 
 static const char* take(http_wire_t* wire, size_t bytes) {
+    if (!keel_mem_has_scoped_arena() && !keel_rt_audit_allow_alloc())
+        return frame_error(wire, KEEL_HTTP_OUT_OF_MEMORY);
     char* text = keel_rt_alloc_cstr(bytes);
-    if (!text) return frame_error(wire, KEEL_HTTP_IO_FAILED);
+    if (!text) return frame_error(wire, KEEL_HTTP_OUT_OF_MEMORY);
     memcpy(text, wire->data + wire->start, bytes);
     text[bytes] = '\0';
     wire->received = true;
@@ -1213,7 +1232,7 @@ static char* wire_head_reserve(http_wire_t* wire, size_t needed, size_t* capacit
     }
     size_t next = wire->head_capacity ? wire->head_capacity : 512;
     if (next < needed) next = needed;
-    char* data = realloc(wire->head_data, next);
+    char* data = keel_rt_audit_realloc(wire->head_data, wire->head_capacity, next);
     if (!data) return NULL;
     wire->head_data = data;
     wire->head_capacity = next;
@@ -1223,7 +1242,7 @@ static char* wire_head_reserve(http_wire_t* wire, size_t needed, size_t* capacit
 
 static void wire_head_trim(http_wire_t* wire) {
     if (wire->head_capacity > sizeof(wire->head_inline)) {
-        free(wire->head_data);
+        keel_rt_audit_free(wire->head_data, wire->head_capacity);
         wire->head_data = NULL;
         wire->head_capacity = 0;
     }
@@ -1359,7 +1378,7 @@ int64_t keel_http_wire_send_response(int64_t handle, int64_t status, const char*
 
     size_t head_capacity = 0;
     char* data = wire_head_reserve(wire, sizeof(wire->head_inline), &head_capacity);
-    if (!data) return KEEL_HTTP_IO_FAILED;
+    if (!data) return KEEL_HTTP_OUT_OF_MEMORY;
     size_t head_size = build_response_head(data, head_capacity, status, reason, content_type,
                                            (int64_t)body_size, include_length, extra_headers, allow,
                                            keep_alive != 0);
@@ -1369,7 +1388,7 @@ int64_t keel_http_wire_send_response(int64_t handle, int64_t status, const char*
             return KEEL_HTTP_TOO_LARGE;
         }
         data = wire_head_reserve(wire, HTTP_HEAD_LIMIT + 1, &head_capacity);
-        if (!data) return KEEL_HTTP_IO_FAILED;
+        if (!data) return KEEL_HTTP_OUT_OF_MEMORY;
         head_size = build_response_head(data, head_capacity, status, reason, content_type,
                                         (int64_t)body_size, include_length, extra_headers, allow,
                                         keep_alive != 0);
@@ -1400,6 +1419,7 @@ const char* keel_http_wire_tail(const char* text, int64_t start) {
 
 const char* keel_http_wire_slice(const char* text, int64_t start, int64_t end) {
     size_t size = (size_t)(end - start);
+    if (size == SIZE_MAX || (!keel_mem_has_scoped_arena() && !keel_rt_audit_allow_alloc())) return NULL;
     char* result = keel_rt_alloc_cstr(size);
     if (!result) return NULL;
     memcpy(result, text + start, size);

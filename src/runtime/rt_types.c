@@ -2,6 +2,7 @@
 #include "keel/runtime/rt_types.h"
 #define KEEL_RT_WASM_INTERNAL
 #include "keel/runtime/rt_wasm.h"
+#include "keel/runtime/rt_audit_internal.h"
 
 #if !defined(__wasm__)
 #include "keel/runtime/rt_internal.h"
@@ -547,7 +548,8 @@ void keel_vec_i64_init(keel_vec_i64_t* v) { *v = (keel_vec_i64_t){0}; }
 void keel_vec_i64_free(keel_vec_i64_t* v) {
     if (!keel_collection_check_unpinned(v->iter_pin)) return;
     uint32_t version = v->version + (v->cap != 0);
-    free(v->data);
+    if (v->cap) keel_rt_audit_change_handles(-1);
+    keel_rt_audit_free(v->data, v->cap * sizeof(*v->data));
     *v = (keel_vec_i64_t){.version = version};
 }
 
@@ -556,8 +558,9 @@ static bool vec_i64_grow(keel_vec_i64_t* v, size_t need) {
     if (need > limit) return false;
     size_t cap = v->cap ? v->cap : 8;
     while (cap < need) cap = cap > limit / 2 ? need : cap * 2;
-    int64_t* data = realloc(v->data, cap * sizeof(*data));
+    int64_t* data = keel_rt_audit_realloc(v->data, v->cap * sizeof(*data), cap * sizeof(*data));
     if (!data) return false;
+    if (!v->cap) keel_rt_audit_change_handles(1);
     v->data = data;
     v->cap = cap;
     return true;
@@ -604,17 +607,23 @@ void keel_map_i64_init(keel_map_i64_t* m, uint64_t rng_seed) {
 void keel_map_i64_free(keel_map_i64_t* m) {
     if (!keel_collection_check_unpinned(m->iter_pin)) return;
     uint32_t version = m->version + (m->cap != 0);
-    free(m->keys);
-    free(m->vals);
-    free(m->states);
+    if (m->cap) keel_rt_audit_change_handles(-1);
+    keel_rt_audit_free(m->keys, m->cap * sizeof(*m->keys));
+    keel_rt_audit_free(m->vals, m->cap * sizeof(*m->vals));
+    keel_rt_audit_free(m->states, m->cap * sizeof(*m->states));
     *m = (keel_map_i64_t){.version = version};
 }
 
 static bool keel_map_i64_rehash(keel_map_i64_t* m, size_t new_cap) {
-    int64_t* nk = (int64_t*)calloc(new_cap, sizeof(int64_t));
-    int64_t* nv = (int64_t*)calloc(new_cap, sizeof(int64_t));
-    uint8_t* ns = (uint8_t*)calloc(new_cap, sizeof(uint8_t));
-    if (!nk || !nv || !ns) { free(nk); free(nv); free(ns); return false; }
+    const size_t word_bytes = new_cap * sizeof(int64_t);
+    int64_t* nk = keel_rt_audit_calloc(word_bytes);
+    int64_t* nv = nk ? keel_rt_audit_calloc(word_bytes) : NULL;
+    uint8_t* ns = nv ? keel_rt_audit_calloc(new_cap) : NULL;
+    if (!ns) {
+        keel_rt_audit_free(nk, word_bytes);
+        keel_rt_audit_free(nv, word_bytes);
+        return false;
+    }
     size_t mask = new_cap - 1;
     for (size_t i = 0; i < m->cap; ++i) {
         if (m->states[i] == 1) {
@@ -625,7 +634,10 @@ static bool keel_map_i64_rehash(keel_map_i64_t* m, size_t new_cap) {
             ns[idx] = 1;
         }
     }
-    free(m->keys); free(m->vals); free(m->states);
+    if (!m->cap) keel_rt_audit_change_handles(1);
+    keel_rt_audit_free(m->keys, m->cap * sizeof(*m->keys));
+    keel_rt_audit_free(m->vals, m->cap * sizeof(*m->vals));
+    keel_rt_audit_free(m->states, m->cap * sizeof(*m->states));
     m->keys = nk; m->vals = nv; m->states = ns; m->cap = new_cap;
     return true;
 }
@@ -787,11 +799,15 @@ int64_t keel_buf_new(void) {
         }
         *b = (keel_c_strbuf_t){.data = (char*)(b + 1), .cap = cap, .arena = arena};
     } else {
-        b = calloc(1, sizeof(*b));
+        b = keel_rt_audit_calloc(sizeof(*b));
         if (!b) return 0;
         b->cap = 64;
-        b->data = malloc(b->cap);
-        if (!b->data) { free(b); return 0; }
+        b->data = keel_rt_audit_malloc(b->cap);
+        if (!b->data) {
+            keel_rt_audit_free(b, sizeof(*b));
+            return 0;
+        }
+        keel_rt_audit_change_handles(1);
     }
     b->data[0] = '\0';
     return (int64_t)(uintptr_t)b;
@@ -799,18 +815,22 @@ int64_t keel_buf_new(void) {
 
 static bool keel_buf_ensure(keel_c_strbuf_t* b, size_t extra) {
     if (extra < b->cap - b->len) return true;
-    if (extra >= SIZE_MAX - b->len) return false;
+    if (extra >= SIZE_MAX - b->len) keel_trap("out of memory growing string buffer");
     size_t need = b->len + extra + 1;
     size_t cap = b->cap;
     while (cap < need) cap = cap > SIZE_MAX / 2 ? need : cap * 2;
     char* data;
     if (b->arena) {
         data = keel_mem_scoped_alloc(b->arena, cap, 16);
-        if (!data) return false;
+        if (!data) keel_trap("out of memory growing string buffer");
         memcpy(data, b->data, b->len + 1);
     } else {
+        /* The void ABI traps on real OOM. An injected failure leaves the
+         * buffer intact and is observable through the audit or the _r ABI. */
+        if (!keel_rt_audit_allow_alloc()) return false;
         data = realloc(b->data, cap);
-        if (!data) return false;
+        if (!data) keel_trap("out of memory growing string buffer");
+        keel_rt_audit_resize(b->cap, cap);
     }
     b->data = data;
     b->cap = cap;
@@ -818,48 +838,27 @@ static bool keel_buf_ensure(keel_c_strbuf_t* b, size_t extra) {
 }
 
 void keel_buf_push_byte(int64_t h, int64_t ch) {
-    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
-    if (!b) return;
-    if (!keel_buf_ensure(b, 1)) {
-        keel_trap("out of memory growing string buffer");
-        return;
-    }
-    b->data[b->len++] = (char)(ch & 0xFF);
-    b->data[b->len] = '\0';
+    (void)keel_buf_push_byte_r(h, ch);
 }
 
-static void keel_buf_append(keel_c_strbuf_t* b, const char* s, size_t n) {
+static int64_t keel_buf_append(keel_c_strbuf_t* b, const char* s, size_t n) {
     if (n >= b->cap - b->len) {
         uintptr_t offset = (uintptr_t)s - (uintptr_t)b->data;
-        if (!keel_buf_ensure(b, n)) {
-            keel_trap("out of memory growing string buffer");
-            return;
-        }
+        if (!keel_buf_ensure(b, n)) return -1;
         if (offset < b->len) s = b->data + offset;
     }
     memcpy(b->data + b->len, s, n);
     b->len += n;
     b->data[b->len] = '\0';
+    return 0;
 }
 
 void keel_buf_push_str(int64_t h, const char* s) {
-    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
-    if (b && s) keel_buf_append(b, s, strlen(s));
+    (void)keel_buf_push_str_r(h, s);
 }
 
 void keel_buf_push_i64(int64_t h, int64_t v) {
-    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
-    if (!b) return;
-    char digits[20];
-    char* end = digits + sizeof(digits);
-    char* start = end;
-    uint64_t magnitude = v < 0 ? 0 - (uint64_t)v : (uint64_t)v;
-    do {
-        *--start = (char)('0' + magnitude % 10);
-        magnitude /= 10;
-    } while (magnitude);
-    if (v < 0) *--start = '-';
-    keel_buf_append(b, start, (size_t)(end - start));
+    (void)keel_buf_push_i64_r(h, v);
 }
 
 const char* keel_buf_as_str(int64_t h) {
@@ -870,6 +869,7 @@ const char* keel_buf_as_str(int64_t h) {
 const char* keel_buf_take_str(int64_t h) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     if (!b || !b->data) return "";
+    if (!keel_mem_has_scoped_arena() && !keel_rt_audit_allow_alloc()) return "";
     char* out = keel_rt_alloc_cstr(b->len);
     if (!out) return "";
     memcpy(out, b->data, b->len);
@@ -880,8 +880,9 @@ const char* keel_buf_take_str(int64_t h) {
 void keel_buf_free(int64_t h) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     if (!b || b->arena) return;
-    free(b->data);
-    free(b);
+    keel_rt_audit_free(b->data, b->cap);
+    keel_rt_audit_free(b, sizeof(*b));
+    keel_rt_audit_change_handles(-1);
 }
 
 // ── Bootstrap-friendly handle-based Vec<i64> / Vec<str> & i64-returning buf ops ──
@@ -899,7 +900,8 @@ typedef struct {
 } keel_c_svec_t;
 
 int64_t keel_ivec_new(void) {
-    keel_c_ivec_t* v = (keel_c_ivec_t*)calloc(1, sizeof(keel_c_ivec_t));
+    keel_c_ivec_t* v = keel_rt_audit_calloc(sizeof(*v));
+    if (v) keel_rt_audit_change_handles(1);
     return (int64_t)(uintptr_t)v;
 }
 
@@ -907,8 +909,9 @@ int64_t keel_ivec_push(int64_t h, int64_t val) {
     keel_c_ivec_t* v = (keel_c_ivec_t*)(uintptr_t)h;
     if (!v) return -1;
     if (v->len == v->cap) {
+        if (v->cap > SIZE_MAX / sizeof(*v->data) / 2) return -1;
         size_t nc = v->cap ? v->cap * 2 : 64;
-        int64_t* nd = (int64_t*)realloc(v->data, nc * sizeof(int64_t));
+        int64_t* nd = keel_rt_audit_realloc(v->data, v->cap * sizeof(*nd), nc * sizeof(*nd));
         if (!nd) return -1;
         v->data = nd;
         v->cap = nc;
@@ -936,25 +939,30 @@ int64_t keel_ivec_len(int64_t h) {
 }
 
 int64_t keel_svec_new(void) {
-    keel_c_svec_t* v = (keel_c_svec_t*)calloc(1, sizeof(keel_c_svec_t));
+    keel_c_svec_t* v = keel_rt_audit_calloc(sizeof(*v));
+    if (v) keel_rt_audit_change_handles(1);
     return (int64_t)(uintptr_t)v;
 }
 
 int64_t keel_svec_push(int64_t h, const char* s) {
     keel_c_svec_t* v = (keel_c_svec_t*)(uintptr_t)h;
     if (!v) return -1;
-    if (v->len == v->cap) {
-        size_t nc = v->cap ? v->cap * 2 : 64;
-        char** nd = (char**)realloc(v->data, nc * sizeof(char*));
-        if (!nd) return -1;
-        v->data = nd;
-        v->cap = nc;
-    }
+    if (v->cap > SIZE_MAX / sizeof(*v->data) / 2 && v->len == v->cap) return -1;
     size_t n = s ? strlen(s) : 0;
-    char* copy = (char*)malloc(n + 1);
+    char* copy = keel_rt_audit_malloc(n + 1);
     if (!copy) return -1;
     if (n) memcpy(copy, s, n);
     copy[n] = '\0';
+    if (v->len == v->cap) {
+        size_t nc = v->cap ? v->cap * 2 : 64;
+        char** nd = keel_rt_audit_realloc(v->data, v->cap * sizeof(*nd), nc * sizeof(*nd));
+        if (!nd) {
+            keel_rt_audit_free(copy, n + 1);
+            return -1;
+        }
+        v->data = nd;
+        v->cap = nc;
+    }
     v->data[v->len] = copy;
     return (int64_t)(v->len++);
 }
@@ -968,12 +976,12 @@ const char* keel_svec_get(int64_t h, int64_t idx) {
 int64_t keel_svec_set(int64_t h, int64_t idx, const char* s) {
     keel_c_svec_t* v = (keel_c_svec_t*)(uintptr_t)h;
     if (!v || idx < 0 || (size_t)idx >= v->len) return -1;
-    free(v->data[idx]);
     size_t n = s ? strlen(s) : 0;
-    char* copy = (char*)malloc(n + 1);
+    char* copy = keel_rt_audit_malloc(n + 1);
     if (!copy) return -1;
     if (n) memcpy(copy, s, n);
     copy[n] = '\0';
+    keel_rt_audit_free(v->data[idx], strlen(v->data[idx]) + 1);
     v->data[idx] = copy;
     return 0;
 }
@@ -984,18 +992,32 @@ int64_t keel_svec_len(int64_t h) {
 }
 
 int64_t keel_buf_push_byte_r(int64_t h, int64_t ch) {
-    keel_buf_push_byte(h, ch);
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    if (!b) return 0;
+    if (!keel_buf_ensure(b, 1)) return -1;
+    b->data[b->len++] = (char)(ch & 0xFF);
+    b->data[b->len] = '\0';
     return 0;
 }
 
 int64_t keel_buf_push_str_r(int64_t h, const char* s) {
-    keel_buf_push_str(h, s);
-    return 0;
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    return b && s ? keel_buf_append(b, s, strlen(s)) : 0;
 }
 
 int64_t keel_buf_push_i64_r(int64_t h, int64_t v) {
-    keel_buf_push_i64(h, v);
-    return 0;
+    keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
+    if (!b) return 0;
+    char digits[20];
+    char* end = digits + sizeof(digits);
+    char* start = end;
+    uint64_t magnitude = v < 0 ? 0 - (uint64_t)v : (uint64_t)v;
+    do {
+        *--start = (char)('0' + magnitude % 10);
+        magnitude /= 10;
+    } while (magnitude);
+    if (v < 0) *--start = '-';
+    return keel_buf_append(b, start, (size_t)(end - start));
 }
 
 int64_t keel_buf_clear(int64_t h) {
