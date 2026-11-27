@@ -145,7 +145,9 @@ std::vector<fs::path> symbol_candidates(const fs::path& store, llvm::StringRef m
     if (store.empty()) return {};
     std::error_code error;
     if (!fs::is_directory(store, error)) return {store};
-    if (store.extension() == ".dSYM") return {dsym_object(store, store.stem())};
+    auto bundle = store;
+    while (bundle.has_relative_path() && !bundle.has_filename()) bundle = bundle.parent_path();
+    if (bundle.extension() == ".dSYM") return {dsym_object(bundle, bundle.stem())};
 
     const auto id = llvm::toHex(build_id, /*LowerCase=*/true);
     std::vector<fs::path> paths;

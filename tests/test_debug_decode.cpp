@@ -333,6 +333,17 @@ void test_symbolization(const fs::path& executable) {
             "controlled traps and v2 disagree on the captured inline chain");
     require(decode_crash_packet_json(crash_path.string(), release_sidecar_path(executable).string()) == good,
             "decoding against a direct sidecar did not match directory lookup");
+    const auto bundle = executable.string() + ".dSYM";
+#if !defined(__APPLE__)
+    // The bundle lookup is format-agnostic and should also work with ELF.
+    const auto bundle_object = fs::path(bundle) / "Contents" / "Resources" / "DWARF" / executable.filename();
+    fs::create_directories(bundle_object.parent_path());
+    fs::copy_file(release_sidecar_path(executable), bundle_object);
+#endif
+    require(decode_crash_packet_json(crash_path.string(), bundle) == good &&
+            decode_crash_packet_json(crash_path.string(), bundle + "/") == good &&
+            decode_crash_packet_json(crash_path.string(), bundle + "///") == good,
+            "trailing separators changed decoding against the symbol bundle");
 
     const auto assert_partial = [&](const fs::path& symbols, const char* reason) {
         const auto text = decode_crash_packet_json(crash_path.string(), symbols.string());
