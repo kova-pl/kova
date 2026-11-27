@@ -348,6 +348,49 @@ async function nestedSuspension(compiler, work) {
   runtime.keel_wasm_free_bytes(slot)
 }
 
+async function selectiveLazyType(compiler, work) {
+  const input = join(work, "selective.keel")
+  await writeFile(join(work, "widgets.keel"), `package widgets
+pub struct Widget { value: i64 }
+impl Widget {
+    @no_suspend
+    pub fn make() -> Widget { return Widget { value: 42 } }
+    @no_suspend
+    pub fn draw(self) -> i64 { return self.value }
+}
+`)
+  for (const [method, body] of [
+    ["make", "let _widget = Widget.make()\n    return 42"],
+    ["draw", "let widget = Widget { value: 42 }\n    return widget.draw()"],
+  ]) {
+    const output = join(work, `selective-${method}`)
+    await writeFile(input, `package selective
+lazy import widgets.{Widget}
+fn main() -> i64 {
+    ${body}
+}
+`)
+    build(compiler, input, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
+    const bundle = await readBundle(output)
+    const provider = logicalId(bundle, "widgets")
+    assert.ok(WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
+      .some(({module, name}) => module === `keel:lazy/${provider}` && name.endsWith(`__${method}`)))
+    const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
+    const requests = []
+    const loader = await createLoader(bundle.map, {
+      fetch(name) {
+        requests.push(name)
+        return Promise.resolve(new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}}))
+      },
+    })
+    await loader.loadChunk(bundle.map.entry)
+    const route = bundle.map.imports[provider]
+    assert.ok(!requests.includes(route), "the widget chunk is deferred until its method is called")
+    assert.equal(await loader.run(), 42n)
+    assert.equal(requests.filter(name => name === route).length, 1)
+  }
+}
+
 async function entryResultLayouts(compiler, work) {
   const source = join(work, "layout.keel")
   await writeFile(join(work, "layout_dep.keel"),
@@ -447,6 +490,7 @@ for (const compiler of compilers) {
       if (target === "layered") {
         await layered(compiler, work, t)
         await nestedSuspension(compiler, work)
+        await selectiveLazyType(compiler, work)
         await entryResultLayouts(compiler, work)
         await trappedWaker(compiler, work)
       } else {

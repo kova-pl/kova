@@ -932,6 +932,19 @@ void test_lazy_imports(const std::filesystem::path& compiler_directory) {
     check(run_stage1(plan_args) == 0 && read_file(output) == map,
           "Stage-1 CLI emits the same layered import map");
 
+    const auto positive_type = (fixtures / "rfc2_pos_lazy_type.keel").string();
+    const auto negative_type = (fixtures / "rfc2_neg_lazy_type.keel").string();
+    for (const auto* stage : {"keelc-bootstrap", "keelc-stage1"}) {
+        check(run_compiler(stage, "check \"" + positive_type + "\"") == 0,
+              std::string(stage) + " accepts associated and instance calls on a lazy imported type");
+        const auto status = run_compiler(stage, "check \"" + negative_type + "\"");
+        const auto errors = read_file(output);
+        const auto first_type_error = errors.find("E0920");
+        check(status != 0 && first_type_error != std::string::npos &&
+                  errors.find("E0920", first_type_error + 5) != std::string::npos,
+              std::string(stage) + " rejects both lazy imported type calls in @no_suspend");
+    }
+
     const auto width = (fixtures / "rfc2_width.keel").string();
     const auto width_args = "check \"" + width + "\" --wasm-chunks=single --emit-bmeta --target=";
     check(run_stage1(width_args + "wasm32-unknown-unknown") == 0 &&

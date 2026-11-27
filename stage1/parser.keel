@@ -460,7 +460,7 @@ fn function_reference(st: CompilerState, pos: i64, name: String, id: i64) -> Str
     check_function_access(st, pos, id, "reference")
     let declaration: i64 = ivec_get(st.fn_positions, id)
     let mut ty: i64 = function_value_type(st, id)
-    if ty >= 0 && is_lazy_import_call(st, pos, declaration, name) {
+    if ty >= 0 && is_lazy_import_call(st, pos, declaration, name, -1) {
         let effects = function_effects(st, ty)
         ty = function_type(st, declaration, fn_param_types(st, id), fn_ret(st, id), effects - effects % 2)
     }
@@ -1548,16 +1548,22 @@ fn lazy_call_binding(st: CompilerState, pos: i64, root: String) -> String {
     return ""
 }
 
-fn is_lazy_import_call(st: CompilerState, pos: i64, declaration: i64, name: String) -> bool {
+fn is_lazy_import_call(st: CompilerState, pos: i64, declaration: i64, name: String, receiver: i64) -> bool {
     if st.lazy_imports.len() == 0 || declaration < 0 { return false }
     let module = token_package(st, pos)
     let owner = package_name(st, declaration)
     if str_eq(owner, package_name(st, pos)) { return false }
+    let mut type_name = ""
+    let kind = aggregate_kind(st, receiver)
+    if kind >= AGG_STRUCT && kind <= AGG_ENUM &&
+        str_eq(package_name(st, ivec_get(aggregate_entry(st, receiver), 0)), owner) {
+        type_name = aggregate_base_name(st, receiver)
+    }
     let mut i = 0
     while i < st.lazy_imports.len() {
         let record = st.lazy_imports.index_get(i)
         if record.module == module && str_eq(record.path, owner) &&
-            (str_eq(record.item, "") || str_eq(record.item, name)) {
+            (str_eq(record.item, "") || str_eq(record.item, name) || str_eq(record.item, type_name)) {
             return true
         }
         i += 1
@@ -1565,8 +1571,8 @@ fn is_lazy_import_call(st: CompilerState, pos: i64, declaration: i64, name: Stri
     return false
 }
 
-fn check_lazy_call_effects(st: CompilerState, pos: i64, declaration: i64, name: String, effects: i64) {
-    if !is_lazy_import_call(st, pos, declaration, name) {
+fn check_lazy_call_effects(st: CompilerState, pos: i64, declaration: i64, name: String, effects: i64, receiver: i64) {
+    if !is_lazy_import_call(st, pos, declaration, name, receiver) {
         check_call_effects(st, pos, name, effects)
         return
     }
@@ -1638,7 +1644,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         let flags: i64 = ivec_get(st.fn_flags, id)
         validate_extern_call(st, pos, flags, name)
         check_function_access(st, pos, id, "call")
-        check_lazy_call_effects(st, pos, ivec_get(st.fn_positions, id), name, declared_effect_mask(flags))
+        check_lazy_call_effects(st, pos, ivec_get(st.fn_positions, id), name, declared_effect_mask(flags), -1)
         if is_suspend_primitive(name) {
             check_err_boundary_suspend(st, pos, name)
         } else {
@@ -2089,7 +2095,7 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
     let flags: i64 = ivec_get(template, 6)
     if !through_bound {
         check_decl_access(st, pos, ivec_get(template, 0), flags, noun, "call")
-        check_lazy_call_effects(st, pos, ivec_get(template, 0), name, declared_effect_mask(flags))
+        check_lazy_call_effects(st, pos, ivec_get(template, 0), name, declared_effect_mask(flags), owner)
     }
     let parameters: i64 = ivec_get(template, 1)
     let type_args: i64 = empty_type_arguments(parameters)
@@ -2711,7 +2717,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         } else {
             check_decl_access(st, pos, ivec_get(st.fn_positions, id), flags, "method", "call")
         }
-        check_lazy_call_effects(st, pos, ivec_get(st.fn_positions, id), name, declared_effect_mask(flags))
+        check_lazy_call_effects(st, pos, ivec_get(st.fn_positions, id), name, declared_effect_mask(flags), owner)
         check_err_boundary_callee(st, pos, name, id)
         warn_deprecated_call(st, pos, id, name)
         record_reference(st, pos, name, ivec_get(st.fn_positions, id), name, "fn", function_value_type(st, id))

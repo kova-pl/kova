@@ -111,6 +111,7 @@ struct SemaResult {
     std::unordered_map<uint32_t, std::string> resolved_calls;
     // The load itself may suspend, independently of the callee's ABI.
     std::unordered_set<uint32_t> lazy_calls;
+    std::unordered_map<std::string, std::unordered_set<uint32_t>> mono_lazy_calls;
     std::unordered_map<std::string, std::unordered_map<uint32_t, SpawnClosureInfo>> spawn_closures;
     std::unordered_map<std::string, std::unordered_map<uint32_t, IslandCall>> island_calls;
     std::unordered_map<std::string, std::unordered_map<uint32_t, IsolateInfo>> isolates;
@@ -493,7 +494,7 @@ private:
     void check_call_effects(uint8_t callee, std::string_view name, Span span, bool forwarded = false);
     [[nodiscard]] bool is_lazy_import(ExprId use, std::string_view package, std::string_view name) const;
     void check_import_call_effects(ExprId call, uint8_t effects, std::string_view package,
-                                   std::string_view name);
+                                   std::string_view name, SemTypeId receiver = kInvalidType);
     bool requires_effect(uint8_t unavailable);
     bool forwarded_effects(ExprId callable) const;
     uint8_t function_value_effects(const FnSymbol& function, uint8_t guarantees) const;

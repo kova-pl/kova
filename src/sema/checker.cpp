@@ -214,10 +214,20 @@ bool Checker::is_lazy_import(ExprId use, std::string_view package, std::string_v
 }
 
 void Checker::check_import_call_effects(ExprId call, uint8_t effects, std::string_view package,
-                                        std::string_view name) {
+                                        std::string_view name, SemTypeId receiver) {
     const auto span = ast_.exprs.get(call.index).span;
-    if (is_lazy_import(call, package, name)) {
-        res_.lazy_calls.insert(call.index);
+    std::string_view imported_type;
+    if (res_.types.nominal_owner(receiver) == package) {
+        const auto& kind = res_.types.get(receiver).kind;
+        if (const auto* st = std::get_if<StructTypeSem>(&kind))
+            imported_type = st->generic_name.empty() ? st->name : st->generic_name;
+        if (const auto* en = std::get_if<EnumTypeSem>(&kind))
+            imported_type = en->generic_name.empty() ? en->name : en->generic_name;
+    }
+    if (is_lazy_import(call, package, name) ||
+        (!imported_type.empty() && is_lazy_import(call, package, imported_type))) {
+        auto& calls = current_mono_fn_.empty() ? res_.lazy_calls : res_.mono_lazy_calls[current_mono_fn_];
+        calls.insert(call.index);
         effects &= ~NoSuspend;
         if (requires_effect(NoSuspend)) {
             diag_.error("E0920", span, "cannot call lazy-imported module inside @no_suspend function");
@@ -3101,7 +3111,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             const auto* sym = res_.symbols.lookup_fn(mangled);
                             const size_t receiver = sym && !sym->param_names.empty() && sym->param_names.front() == "self" ? 1 : 0;
                             if (sym) {
-                                check_import_call_effects(id, sym->effects, sym->defining_pkg, fe->field);
+                                check_import_call_effects(id, sym->effects, sym->defining_pkg, fe->field, method_self);
                                 if (receiver && !(res_.types.unsafe_cell(method_self) && fe->field == "get"))
                                     check_viewpoint_value(fe->base, method_self, node.span);
                                 check_call_args(e, sym->param_types, receiver, fe->field, node.span, sym->effect_parameters);
