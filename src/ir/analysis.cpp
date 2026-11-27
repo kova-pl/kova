@@ -121,7 +121,8 @@ struct TirVisitor {
                 exprs(e.payload);
             } else if constexpr (std::is_same_v<T, IrWidenError>) {
                 expr(e.inner);
-            } else if constexpr (std::is_same_v<T, IrWrap> || std::is_same_v<T, IrMakeDyn>) {
+            } else if constexpr (std::is_same_v<T, IrWrap> || std::is_same_v<T, IrMakeDyn> ||
+                                 std::is_same_v<T, IrEvacuate>) {
                 expr(e.value);
             } else if constexpr (std::is_same_v<T, IrNew>) {
                 expr(e.manager); expr(e.init);
@@ -523,6 +524,9 @@ private:
                 return result;
             } else if constexpr (std::is_same_v<T, IrWrap> || std::is_same_v<T, IrMakeDyn>) {
                 return value(e.value);
+            } else if constexpr (std::is_same_v<T, IrEvacuate>) {
+                expr(e.value);
+                return {};
             } else if constexpr (std::is_same_v<T, IrWidenError>) {
                 return value(e.inner);
             } else if constexpr (std::is_same_v<T, IrTry>) {

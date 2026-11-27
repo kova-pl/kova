@@ -475,7 +475,7 @@ private:
                         function_base_ = base;
                         activation_exit_ = previous_exit;
                     } else {
-                        expr(island->operand, Use::Read);
+                        expr(island->operand, island->kind == Kind::Evacuate ? Use::Observe : Use::Read);
                     }
                     if (use == Use::Discard) discarded(ty, node.span);
                     return;

@@ -70,7 +70,10 @@ SemTypeId Checker::check_activation(ExprId id, ExprId receiver, ExprId callable,
     res_.symbols.push_scope();
     const auto depth = res_.symbols.scope_depth();
     activations_.push_back({kind, handle->name, handle->scope_depth, depth});
-    if (kind == IslandCall::Kind::WithMut) ambient_manager_scope_ = depth;
+    if (kind == IslandCall::Kind::WithMut) {
+        memory_scopes_.push_back({id, handle->name, handle->scope_depth, previous_ambient});
+        ambient_manager_scope_ = depth;
+    }
     const auto& binder = closure->params.front();
     if (binder != "_") define_local({binder, root_ref, false, span, 0, depth});
     const auto body_type = check_expr(closure->body, declared);
@@ -87,6 +90,7 @@ SemTypeId Checker::check_activation(ExprId id, ExprId receiver, ExprId callable,
         diag_.error("E0202", body_span, "activation must produce a value of type `" + res_.types.to_string(result) + "`");
     }
     activations_.pop_back();
+    if (kind == IslandCall::Kind::WithMut) memory_scopes_.pop_back();
     res_.symbols.pop_scope();
     ambient_manager_scope_ = previous_ambient;
     loop_depth_ = previous_loops;
@@ -113,6 +117,38 @@ SemTypeId Checker::check_freeze(ExprId id, ExprId operand) {
     return out;
 }
 
+SemTypeId Checker::check_evacuate(ExprId id, ExprId receiver, ExprId operand, SemTypeId expected) {
+    const auto span = ast_.exprs.get(id.index).span;
+    const auto type = check_expr(operand, expected);
+    const auto* binding = binding_of(receiver);
+    const auto* memory = memory_scopes_.empty() ? nullptr : &memory_scopes_.back();
+    const bool outer = binding && memory && memory->handle == binding->name &&
+        memory->handle_depth == binding->scope_depth;
+    const auto* read = activation_of(receiver);
+    if (!outer && (!read || read->kind != IslandCall::Kind::WithRef)) {
+        diag_.error("E0905", span, "evacuation requires an active source island",
+                    "call `evacuate` while the source memory is live and activated");
+        return res_.types.error_type();
+    }
+    if (!mode_crossing(type) || res_.types.is_unique(type) || res_.types.contains_any_error(type)) {
+        diag_.error("E0905", span, "evacuate requires an Evacuable value",
+                    "the value tree must contain copyable data with no references or opaque storage");
+        return res_.types.error_type();
+    }
+    if (res_.types.contains_island_buffer(type)) {
+        if (current_effects_ & NoAlloc) diag_.error("E0219", span, "`evacuate` may allocate in the destination");
+        if (outer) {
+            res_.evacuation_scopes[current_mono_fn_].insert(memory->expression.index);
+            local_ref_scopes_[id.index] = memory->destination_depth;
+        } else {
+            local_ref_scopes_[id.index] = ambient_manager_scope_;
+        }
+    }
+    res_.island_calls[current_mono_fn_][id.index] = {IslandCall::Kind::Evacuate, receiver, operand,
+        {}, kInvalidType, outer && res_.types.contains_island_buffer(type)};
+    return type;
+}
+
 std::optional<SemTypeId> Checker::check_island_method(ExprId id, const CallExpr& call,
         const FieldExpr& field, SemTypeId receiver, SemTypeId expected) {
     const auto* island = res_.types.island(receiver);
@@ -122,6 +158,8 @@ std::optional<SemTypeId> Checker::check_island_method(ExprId id, const CallExpr&
     const bool frozen = island->generic_name == "FrozenIsland";
     const auto error = res_.types.error_type();
     using Kind = IslandCall::Kind;
+    if (field.field == "evacuate" && call.args.size() == 1 && !frozen)
+        return check_evacuate(id, field.base, call.args.front(), expected);
     if (field.field == "create" && res_.types.contains_any_error(root))
         diag_.error("E0907", span, "AnyError cannot be stored in an arena allocation");
     if (field.field == "with_mut" || field.field == "with_ref") {

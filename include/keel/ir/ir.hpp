@@ -84,6 +84,10 @@ struct IrNew {
     IrExprPtr init;
     IrExprPtr manager;  // absent for the current context manager
 };
+struct IrEvacuate {
+    IrExprPtr value;
+    bool use_outer_manager;
+};
 struct IrWrap {
     enum class Kind : uint8_t { Ok, Err, Some, None };
     Kind kind = Kind::Ok;
@@ -171,6 +175,7 @@ struct IrWithExpr {
     };
     Island island{};
     IrExprPtr island_handle{};
+    bool save_evacuation_destination = false;
 };
 
 struct IrExpr {
@@ -179,7 +184,7 @@ struct IrExpr {
         IrIntLit, IrFloatLit, IrStringLit, IrBoolLit, IrVoidLit, IrSizeOf,
         IrVar, IrEnumLit, IrWidenError, IrUnary, IrBinary, IrIntOp, IrCast, IrCall, IrFnAddr, IrIndirectCall,
         IrSpawnClosure, IrHeapBox, IrChannelSlot, IrField,
-        IrStructLit, IrSliceLit, IrSliceLen, IrSliceByte, IrSliceSub, IrTemplate, IrNew, IrWrap, IrTry, IrOrelse, IrCatch, IrIfExpr, IrMatch, IrSelect, IrContextGet, IrWithExpr, IrMakeDyn, IrDynCall>
+        IrStructLit, IrSliceLit, IrSliceLen, IrSliceByte, IrSliceSub, IrTemplate, IrNew, IrEvacuate, IrWrap, IrTry, IrOrelse, IrCatch, IrIfExpr, IrMatch, IrSelect, IrContextGet, IrWithExpr, IrMakeDyn, IrDynCall>
         kind;
 };
 

@@ -71,6 +71,7 @@ struct IslandCall {
     ExprId operand{};
     std::string root_binding{};
     SemTypeId root_ref = kInvalidType;
+    bool use_outer_manager = false;
 };
 
 struct ChannelSlotInfo {
@@ -93,6 +94,12 @@ struct SemaResult {
     std::unordered_map<uint32_t, std::string> resolved_calls;
     std::unordered_map<std::string, std::unordered_map<uint32_t, SpawnClosureInfo>> spawn_closures;
     std::unordered_map<std::string, std::unordered_map<uint32_t, IslandCall>> island_calls;
+    std::unordered_map<std::string, std::unordered_set<uint32_t>> evacuation_scopes;
+
+    [[nodiscard]] bool saves_evacuation_destination(ExprId id, const std::string& function) const {
+        const auto scope = evacuation_scopes.find(function);
+        return scope != evacuation_scopes.end() && scope->second.contains(id.index);
+    }
 
     [[nodiscard]] const IslandCall* island_call(ExprId id, const std::string& function) const {
         const auto instance = island_calls.find(function);
@@ -291,6 +298,7 @@ private:
     struct CaptureScope {
         size_t depth;
         std::vector<VarSymbol> bindings;
+        bool modal = false;
     };
     std::vector<CaptureScope> spawn_captures_;
     void record_spawn_capture(const VarSymbol& var, Span use);
@@ -305,6 +313,13 @@ private:
         SemTypeId inferred_ret = kInvalidType;
     };
     std::vector<Activation> activations_;
+    struct MemoryScope {
+        ExprId expression;
+        std::string handle;
+        size_t handle_depth;
+        size_t destination_depth;
+    };
+    std::vector<MemoryScope> memory_scopes_;
     std::unordered_set<uint32_t> downgraded_places_;
     size_t loop_depth_ = 0;
     const VarSymbol* binding_of(ExprId expression) const;
@@ -318,6 +333,7 @@ private:
     SemTypeId check_activation(ExprId id, ExprId receiver, ExprId callable,
         SemTypeId root, IslandCall::Kind kind, SemTypeId expected);
     SemTypeId check_freeze(ExprId id, ExprId operand);
+    SemTypeId check_evacuate(ExprId id, ExprId receiver, ExprId operand, SemTypeId expected);
     void check_modal_store(ExprId target, ExprId value, SemTypeId type, Span span);
     std::unordered_set<uint64_t> used_key_ids_;
     std::unordered_set<std::string> private_keys_;

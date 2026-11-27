@@ -329,6 +329,8 @@ private:
         llvm::Value* value;
     };
     std::optional<ActivationReturn> activation_return_;
+    std::vector<llvm::Value*> evacuation_destinations_;
+    std::unordered_map<sema::SemTypeId, llvm::Function*> evacuation_helpers_;
 
     llvm::PointerType* ptr_ty() { return llvm::PointerType::get(ctx_, 0); }
     llvm::IntegerType* i1_ty() { return llvm::Type::getInt1Ty(ctx_); }
@@ -2430,6 +2432,8 @@ private:
         return slot ? builder_.CreateLoad(layout, slot) : nullptr;
     }
 
+#include "llvm_evacuate.inc"
+
     llvm::Value* emit_island_activation(const ir::IrWithExpr& expression, sema::SemTypeId type) {
         const auto& island = expression.island;
         auto* handle = emit_expr(*expression.island_handle);
@@ -2440,6 +2444,8 @@ private:
             fiber = builder_.CreatePtrToInt(island_runtime("keel_current_frame_slot", ptr_ty(), {}), i64_ty());
             island_runtime("keel_island_pin_mut", void_ty(), {handle, fiber});
         }
+        if (expression.save_evacuation_destination)
+            evacuation_destinations_.push_back(island_runtime("keel_mem_current", ptr_ty(), {}));
         if (island.push_manager)
             builder_.CreateCall(fn_map_.at("keel_mem_push"), {island_manager(handle)});
 
@@ -2467,6 +2473,7 @@ private:
             }
         }
         pop_scope();
+        if (expression.save_evacuation_destination) evacuation_destinations_.pop_back();
         activation_return_ = previous;
         cur_fn_ret_ = previous_type;
 
@@ -2534,6 +2541,8 @@ private:
                     llvm::Value* heap_ptr = allocate_storage(inner_ty, manager);
                     builder_.CreateStore(init_val, heap_ptr);
                     return heap_ptr;
+                } else if constexpr (std::is_same_v<T, ir::IrEvacuate>) {
+                    return emit_evacuate(e);
                 } else if constexpr (std::is_same_v<T, ir::IrIntOp>) {
                     return emit_intop(e, expr.type);
                 } else if constexpr (std::is_same_v<T, ir::IrEnumLit>) {
@@ -3117,13 +3126,17 @@ private:
             } else if constexpr (std::is_same_v<T, ir::IrWithExpr>) {
                     if (e.island_handle) return emit_island_activation(e, expr.type);
                     const auto saved_lexical = lexical_context_.size();
+                    const auto saved_destinations = evacuation_destinations_.size();
                     for (size_t i = 0; i <= e.pushes.size(); ++i) {
                         if (e.mem_push && i == e.mem_position) {
                             auto* manager = manager_handle(*e.mem_push);
                             if (builder_.GetInsertBlock()->hasTerminator()) {
                                 lexical_context_.resize(saved_lexical);
+                                evacuation_destinations_.resize(saved_destinations);
                                 return nullptr;
                             }
+                            if (e.save_evacuation_destination)
+                                evacuation_destinations_.push_back(island_runtime("keel_mem_current", ptr_ty(), {}));
                             builder_.CreateCall(fn_map_["keel_mem_push"], {manager});
                         }
                         if (i == e.pushes.size()) break;
@@ -3131,6 +3144,7 @@ private:
                         auto* value = emit_expr(*item.value);
                         if (builder_.GetInsertBlock()->hasTerminator()) {
                             lexical_context_.resize(saved_lexical);
+                            evacuation_destinations_.resize(saved_destinations);
                             return nullptr;
                             }
                         auto* slot = create_entry_alloca(value ? value->getType() : i8_ty(), "with.ctx");
@@ -3157,6 +3171,7 @@ private:
                         }
                     }
                     lexical_context_.resize(saved_lexical);
+                    evacuation_destinations_.resize(saved_destinations);
                     return tail_val;
                 }
                 return nullptr;
@@ -6743,6 +6758,8 @@ ir::IrExprPtr clone_ir_expr(const ir::IrExpr& source) {
                 copy.init = clone_ir_expr_optional(value.init);
                 copy.manager = clone_ir_expr_optional(value.manager);
                 result->kind = std::move(copy);
+            } else if constexpr (std::is_same_v<T, ir::IrEvacuate>) {
+                result->kind = ir::IrEvacuate{clone_ir_expr_optional(value.value), value.use_outer_manager};
             } else if constexpr (std::is_same_v<T, ir::IrWrap>) {
                 ir::IrWrap copy{value.kind, nullptr};
                 copy.value = clone_ir_expr_optional(value.value);
@@ -6806,6 +6823,7 @@ ir::IrExprPtr clone_ir_expr(const ir::IrExpr& source) {
                 copy.body_tail = clone_ir_expr_optional(value.body_tail);
                 copy.island = value.island;
                 copy.island_handle = clone_ir_expr_optional(value.island_handle);
+                copy.save_evacuation_destination = value.save_evacuation_destination;
                 result->kind = std::move(copy);
             } else {
                 result->kind = value;

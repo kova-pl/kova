@@ -41,7 +41,7 @@ private:
     sema::SemTypeId type_of(ExprId id) const;
     IrExprPtr lower_expr(ExprId id);
     IrExprPtr lower_spawn(ExprId receiver, const sema::SpawnClosureInfo& info, sema::SemTypeId type);
-    IrExprPtr lower_island_call(const sema::IslandCall& call, sema::SemTypeId type);
+    IrExprPtr lower_island_call(ExprId id, const sema::IslandCall& call, sema::SemTypeId type);
     IrExprPtr island_handle(ExprId island);
     IrExprPtr maybe_widen_result(IrExprPtr expr, sema::SemTypeId target_type);
     IrExprPtr maybe_coerce_dyn(IrExprPtr expr, sema::SemTypeId target_type);

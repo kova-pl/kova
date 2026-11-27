@@ -1,0 +1,81 @@
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections
+import std.err.{AnyError}
+import std.mem
+
+enum Payload {
+    Records(Vec[String], ByteBuffer),
+    Empty,
+}
+
+struct Dto {
+    data: Payload,
+    title: Option[String],
+}
+
+fn read_bytes(buffer: ByteBuffer) -> Result[String, AnyError] {
+    match buffer.to_str() {
+        Ok(text) => Ok(text),
+        Err(_) => Err(AnyError.msg("byte buffer is invalid")),
+    }
+}
+
+fn fail(message: String) -> Result[void, AnyError] {
+    return Err(AnyError.msg(message).context("decode failed"))
+}
+
+fn main() -> i64 {
+    let scratch = MutIsland[i64].create(65536, 0)
+    let parent = MutIsland[i64].create(65536, 0)
+    let answer = parent.with_mut(|root: ref mut i64| -> i64 {
+        let result = scratch.with_mut(|_: ref mut i64| -> Result[Dto, AnyError] {
+            let long = "allocated in scratch: " ++ "a second long fragment"
+            let values = Vec[String].new()
+            values.push(long)
+            let buffer: ByteBuffer = match Bytes.from_str(long) {
+                Ok(bytes) => bytes,
+                Err(_) => { return Err(AnyError.msg("could not allocate byte buffer")) },
+            }
+            let source = Dto { data: Payload.Records(values, buffer), title: Some(long) }
+            let copied = scratch.evacuate(source)
+            values.push("mutation after evacuation")
+            buffer.clear()
+            return Ok(copied)
+        })
+        let dto = match result {
+            Ok(value) => value,
+            Err(error) => { error.destroy(); scratch.destroy(); return 1 },
+        }
+        let error = scratch.with_mut(|tmp: ref mut i64| -> Result[void, AnyError] {
+            let message = "cold error message from " ++ "the short-lived arena"
+            try fail(message)
+            return Ok(void)
+        })
+        scratch.destroy()
+        match error {
+            Ok(_) => { return 1 },
+            Err(value) => {
+                assert_msg(value.root_message() == "cold error message from the short-lived arena", "cold error survives")
+                value.destroy()
+            },
+        }
+        let expected = "allocated in scratch: a second long fragment"
+        assert_msg((dto.title orelse "") == expected, "copied title")
+        match dto.data {
+            Payload.Records(values, buffer) => {
+                assert_eq(values.len(), 1)
+                assert_msg(values.index_get(0) == expected, "deep copied Vec[String]")
+                match read_bytes(buffer) {
+                    Ok(text) => { assert_msg(text == expected, "copied binary buffer") },
+                    Err(value) => { value.destroy(); return 2 },
+                }
+            },
+            Payload.Empty => { return 3 },
+        }
+        return 42
+    })
+    parent.destroy()
+    assert_eq(answer, 42)
+    println("modal evacuation PASS")
+    return 0
+}

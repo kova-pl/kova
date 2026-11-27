@@ -207,8 +207,10 @@ IrExprPtr Lowerer::island_handle(ExprId island) {
     return std::make_unique<IrExpr>(IrExpr{type, IrField{std::move(value), "handle", 0}});
 }
 
-IrExprPtr Lowerer::lower_island_call(const sema::IslandCall& call, sema::SemTypeId type) {
+IrExprPtr Lowerer::lower_island_call(ExprId id, const sema::IslandCall& call, sema::SemTypeId type) {
     using Kind = sema::IslandCall::Kind;
+    if (call.kind == Kind::Evacuate)
+        return std::make_unique<IrExpr>(IrExpr{type, IrEvacuate{lower_expr(call.operand), call.use_outer_manager}});
     if (call.kind == Kind::Freeze) {
         auto handle = island_handle(call.operand);
         const auto pointer = handle->type;
@@ -225,6 +227,7 @@ IrExprPtr Lowerer::lower_island_call(const sema::IslandCall& call, sema::SemType
         return std::make_unique<IrExpr>(IrExpr{type, std::move(operation)});
     }
     IrWithExpr activation;
+    activation.save_evacuation_destination = sema_.saves_evacuation_destination(id, current_mono_fn_);
     activation.island_handle = island_handle(call.receiver);
     activation.island = IrWithExpr::Island{call.root_binding, call.root_ref,
         call.kind != Kind::WithFrozen, call.kind == Kind::WithMut};
@@ -610,7 +613,7 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrCast{std::move(operand), ty}});
             } else if constexpr (std::is_same_v<T, CallExpr>) {
                 if (const auto* island = sema_.island_call(id, current_mono_fn_))
-                    return lower_island_call(*island, ty);
+                    return lower_island_call(id, *island, ty);
                 if (const auto* spawn = sema_.spawn_closure(id, current_mono_fn_)) {
                     const auto& field = std::get<FieldExpr>(ast_.exprs.get(e.callee.index).kind);
                     return lower_spawn(field.base, *spawn, ty);
@@ -904,6 +907,7 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 return std::make_unique<IrExpr>(IrExpr{ty, std::move(match)});
             } else if constexpr (std::is_same_v<T, WithExpr>) {
                 IrWithExpr w;
+                w.save_evacuation_destination = sema_.saves_evacuation_destination(id, current_mono_fn_);
                 cleanup_scopes_.emplace_back();
                 const auto& slots = sema_.with_slots.at(id.index);
                 for (size_t i = 0; i < slots.size(); ++i) {

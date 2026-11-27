@@ -3191,10 +3191,13 @@ void test_modal_activations() {
     int status = -1;
     const auto output = compile_and_run_keel((fixture_dir / "v1_p0_s0_modal.keel").string(), "modal", status);
     check(status == 0 && output == "modal islands PASS\n", "modal activations, transfers and early returns execute");
+    const auto evacuated = compile_and_run_keel((fixture_dir / "v1_p0_s0_evacuate.keel").string(), "evacuate", status);
+    check(status == 0 && evacuated == "modal evacuation PASS\n",
+          "nested evacuation preserves data and cold errors after destroying scratch");
 
     for (const auto& [fixture, code] : std::vector<std::pair<std::string, std::string>>{
              {"e0901", "E0901"}, {"e0902", "E0902"}, {"e0903", "E0903"},
-             {"e0904", "E0904"}, {"e0905", "E0905"}, {"e0906", "E0906"},
+             {"e0904", "E0904"}, {"e0905", "E0905"}, {"e0905_evacuate", "E0905"}, {"e0906", "E0906"},
              {"e0907", "E0907"}, {"e0908_pool", "E0908"}, {"e0908_transfer", "E0908"}}) {
         keel::DiagEngine diagnostics;
         keel::driver::LoadedProgram program;
