@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -562,7 +563,7 @@ private:
     std::vector<uint32_t> depths_;
     std::vector<bool> active_;
     std::map<CssRule, std::string> css_classes_;
-    std::map<std::string, const CssRule*> css_hashes_;
+    std::set<std::string> css_hashes_;
 
     struct TemplateBuild {
         const ViewTemplate& view;
@@ -641,8 +642,10 @@ private:
         const auto [it, inserted] = css_classes_.try_emplace(CssRule{variant, std::move(declaration)});
         auto& [rule, css_class] = *it;
         if (inserted) {
-            css_class = "k_" + common::sha256_hex(number(variant) + ":" + rule.second).substr(0, 8);
-            require(css_hashes_.emplace(css_class, &rule).second, "SSR atomic CSS hash collision");
+            const auto seed = number(variant) + ":" + rule.second;
+            css_class = "k_" + common::sha256_hex(seed).substr(0, 8);
+            for (uint64_t salt = 1; !css_hashes_.insert(css_class).second; ++salt)
+                css_class = "k_" + common::sha256_hex(seed + ":" + number(salt)).substr(0, 8);
         }
         if (!classes.empty()) classes += ' ';
         classes += css_class;

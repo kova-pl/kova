@@ -322,6 +322,26 @@ void test_xss() {
     rejects([&] { (void)compile_view_hir_to_ssr(hir, {.web_attributes = std::span(&scalar_url, 1)}); });
 }
 
+void test_atomic_class_collision() {
+    auto a = node(1, PrimitiveKind::Text);
+    auto b = node(2, PrimitiveKind::Text);
+    // Both canonical declarations have the initial SHA-256 prefix 90a96610.
+    a.props = {prop(Color, literal(U32, 0x00b1ebff))};
+    b.props = {prop(Color, literal(U32, 0x017fbeff))};
+    auto same = a;
+    same.structural_slot_id = 3;
+    ViewHirUnit hir;
+    hir.templates = {{0, {a, b, same}}};
+    const auto compiled = compile_view_hir_to_ssr(hir);
+    const auto first = class_for(compiled.css(), "color:#00b1ebff");
+    const auto second = class_for(compiled.css(), "color:#017fbeff");
+    check(first != second);
+    const auto html = render(compiled);
+    check(occurrences(html, first) == 2 && occurrences(html, second) == 1);
+    const auto repeated = compile_view_hir_to_ssr(hir);
+    check(compiled.css_filename() == repeated.css_filename() && html == render(repeated));
+}
+
 void test_scalar_codecs_and_output() {
     struct State {
         bool flag = true;
@@ -637,6 +657,7 @@ void test_streaming_budget() {
 
 int main() {
     test_static_css_and_ssg();
+    test_atomic_class_collision();
     test_xss();
     test_scalar_codecs_and_output();
     test_expression_contracts_and_ssg();
