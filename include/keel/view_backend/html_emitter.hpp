@@ -55,10 +55,27 @@ struct SsrStyleVariantBinding {
     uint32_t style_idx = kNoIndex;
 };
 
+struct SsrEachKeyBinding {
+    SsrSlot list;
+    // Evaluated in the current row. String and integer keys are supported.
+    std::vector<ExprInstruction> expression;
+};
+
+struct SsrEventBinding {
+    SsrSlot node;
+    uint32_t event_id = 0;
+    uint32_t chunk = 0;
+    // A value serialized as UTF-8 or a canonical scalar, then percent-encoded.
+    // An empty expression denotes an empty capture.
+    std::vector<ExprInstruction> capture;
+};
+
 // Web-only metadata keyed by the slots in ViewHIR v1.
 struct SsrCompileOptions {
     std::span<const SsrAttributeBinding> web_attributes = {};
     std::span<const SsrStyleVariantBinding> style_variants = {};
+    std::span<const SsrEachKeyBinding> each_keys = {};
+    std::span<const SsrEventBinding> events = {};
     // Reuse the native host's type contracts for ReadSignal and DispatchThunk.
     const ViewHostRegistry* host_registry = nullptr;
     bool inline_critical_css = false;
@@ -70,7 +87,16 @@ struct SsrValue {
     std::string_view text = {};
 };
 
-struct SsrRowScope;
+struct SsrRowScope {
+    const SsrRowScope* parent;
+    SsrSlot list;
+    uint32_t index;
+    // The current row's key is absent during key evaluation. Keyed rows are
+    // delimited in the enclosing slot by <!--keel-row:HEX--> and <!--/keel-row-->.
+    std::optional<std::string_view> key;
+};
+
+enum class SsrRenderResult { Ok, OutputRejected, InvalidData, ScratchExhausted };
 
 struct SsrDataSource {
     // Default field reads use the HIR byte offset in this native-layout state.
@@ -83,12 +109,13 @@ struct SsrDataSource {
     bool (*read_signal)(void*, uint64_t handle, const SsrRowScope*, SsrValue&) noexcept = nullptr;
     bool (*dispatch_thunk)(void*, const CallbackImport&, const SsrRowScope*,
                            std::span<const SsrValue>, SsrValue&) noexcept = nullptr;
-    // Optional request arena for expression strings. Host callbacks borrow
-    // their inputs and return values that stay valid until consumed.
+    SsrRenderResult (*render_child)(void*, const ChildViewImport&, const SsrRowScope*,
+                                    SsrBuffer&) noexcept = nullptr;
+    // Optional request arena for expression strings and keyed lists.
+    // Host callbacks run synchronously and must preserve the allocation
+    // contract. Returned field bytes and values remain valid until consumed.
     std::span<char> scratch = {};
 };
-
-enum class SsrRenderResult { Ok, OutputRejected, InvalidData, ScratchExhausted };
 
 namespace detail { struct HtmlProgram; }
 

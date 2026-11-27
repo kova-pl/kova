@@ -19,7 +19,7 @@
 namespace keel::view_backend {
 namespace detail {
 
-enum class HoleContext { Text, Attribute, Url };
+enum class HoleContext { Text, Attribute, Url, Capture };
 
 struct ExpressionOp {
     ExprOp op;
@@ -36,21 +36,32 @@ struct HtmlExpression {
 };
 
 struct HtmlInstruction {
-    enum Kind { STATIC_HTML_CHUNK, VALUE, CSS_VALUE };
+    enum Kind { STATIC_HTML_CHUNK, VALUE, CSS_VALUE, CHILD };
     Kind kind = STATIC_HTML_CHUNK;
     std::string html;
-    uint32_t expression = kNoIndex;
+    uint32_t operand = kNoIndex; // Expression or child operation index.
     HoleContext context = HoleContext::Text;
     PropertyId property = PropertyId::Text;
 };
 
 using HtmlCode = std::vector<HtmlInstruction>;
 
+struct HtmlChild {
+    ChildKind kind;
+    SsrSlot slot;
+    uint32_t target;
+    uint32_t alternate = kNoIndex;
+    uint32_t expression = kNoIndex;
+    uint32_t key = kNoIndex;
+};
+
 struct HtmlProgram {
     std::vector<HtmlCode> templates;
     std::vector<HtmlExpression> expressions;
     std::vector<FieldImport> fields;
     std::vector<CallbackImport> callbacks;
+    std::vector<ChildViewImport> child_imports;
+    std::vector<HtmlChild> children;
     std::string css;
     std::string css_filename;
     bool ssg = false;
@@ -127,12 +138,37 @@ bool allowed_url(std::string_view url) noexcept {
            url.starts_with("./") || url.starts_with('#');
 }
 
+template<bool Percent, class Write>
+bool encode_bytes(std::string_view value, Write write) {
+    constexpr char hex[] = "0123456789abcdef";
+    char buffer[192];
+    size_t size = 0;
+    for (const unsigned char ch : value) {
+        if (size > sizeof(buffer) - 3) {
+            if (!write(std::string_view(buffer, size))) return false;
+            size = 0;
+        }
+        if constexpr (Percent) {
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+                buffer[size++] = static_cast<char>(ch);
+                continue;
+            }
+            buffer[size++] = '%';
+        }
+        buffer[size++] = hex[ch >> 4];
+        buffer[size++] = hex[ch & 15];
+    }
+    return size == 0 || write(std::string_view(buffer, size));
+}
+
 template<class Write>
 bool write_html_string(HoleContext context, std::string_view value, Write write) {
     switch (context) {
         case HoleContext::Text: return escape_html_text(value, write);
         case HoleContext::Attribute: return escape_html_attr(value, write);
         case HoleContext::Url: return !allowed_url(value) || escape_html_attr(value, write);
+        case HoleContext::Capture: return encode_bytes<true>(value, write);
     }
     return false;
 }
@@ -172,7 +208,8 @@ template<class Write>
 bool write_html_value(HoleContext context, SsrValue value, Write write) {
     if (value.codec == CodecId::GermanString24) return write_html_string(context, value.text, write);
     char buffer[64];
-    return write(format_scalar(buffer, value));
+    const auto text = format_scalar(buffer, value);
+    return context == HoleContext::Capture ? encode_bytes<true>(text, write) : write(text);
 }
 
 std::string_view attribute_name(SsrWebAttribute attribute) {
@@ -420,12 +457,24 @@ public:
             attributes_[slot_key(attribute.node)].push_back(&attribute);
         for (const auto& variant : options_.style_variants)
             variants_[slot_key(variant.node)].push_back(&variant);
+        for (const auto& each : options_.each_keys)
+            require(keys_.emplace(slot_key(each.list), &each).second, "duplicate SSR each key binding");
+        for (const auto& event : options_.events)
+            events_[slot_key(event.node)].push_back(&event);
 
         program_->fields = unit_.field_imports;
         program_->callbacks = unit_.callback_imports;
-        program_->templates.resize(1);
-        compile_template(unit_.templates.front(), program_->templates.front());
-        require(attributes_.empty() && variants_.empty(), "SSR metadata refers to an unknown slot");
+        program_->child_imports = unit_.child_imports;
+        require(unit_.templates.size() < kNoIndex, "too many SSR templates");
+        for (uint32_t i = 0; i < unit_.templates.size(); ++i)
+            require(template_indices_.emplace(unit_.templates[i].template_id, i).second,
+                    "duplicate SSR template ID");
+        program_->templates.resize(unit_.templates.size());
+        depths_.resize(unit_.templates.size());
+        active_.resize(unit_.templates.size());
+        compile_template(0, 0);
+        require(attributes_.empty() && variants_.empty() && keys_.empty() && events_.empty(),
+                "SSR metadata refers to an unknown or unreachable slot");
         for (const auto& [rule, css_class] : css_classes_) emit_css_rule(rule, css_class);
         program_->css_filename = "view-" + common::sha256_hex(program_->css) + ".css";
         program_->ssg = unit_.field_imports.empty() && unit_.callback_imports.empty() &&
@@ -449,8 +498,21 @@ private:
     std::shared_ptr<HtmlProgram> program_ = std::make_shared<HtmlProgram>();
     std::map<SlotKey, std::vector<const SsrAttributeBinding*>> attributes_;
     std::map<SlotKey, std::vector<const SsrStyleVariantBinding*>> variants_;
+    std::map<SlotKey, const SsrEachKeyBinding*> keys_;
+    std::map<SlotKey, std::vector<const SsrEventBinding*>> events_;
+    std::map<uint32_t, uint32_t> template_indices_;
+    std::vector<uint32_t> depths_;
+    std::vector<bool> active_;
     std::map<CssRule, std::string> css_classes_;
     std::map<std::string, const CssRule*> css_hashes_;
+
+    struct TemplateBuild {
+        const ViewTemplate& view;
+        HtmlBuilder builder;
+        uint32_t base_depth;
+        uint32_t longest = 1;
+        size_t visited = 0;
+    };
 
     uint32_t add_expression(detail::HtmlExpression expression) {
         require(program_->expressions.size() < kNoIndex, "too many SSR expressions");
@@ -469,6 +531,38 @@ private:
         } else {
             builder.emit({HtmlInstruction::VALUE, {}, add_expression(std::move(compiled)), context});
         }
+    }
+
+    void emit_events(HtmlBuilder& builder, const ViewNode& node, SlotKey slot) {
+        std::map<uint32_t, const SsrEventBinding*> descriptors;
+        if (auto entries = events_.extract(slot); !entries.empty()) {
+            for (const auto* entry : entries.mapped())
+                require(descriptors.emplace(entry->event_id, entry).second,
+                        "duplicate SSR event metadata");
+        }
+        std::map<uint32_t, const CallbackImport*> events;
+        for (const auto& event : node.event_bindings) {
+            require(event.callback_idx < unit_.callback_imports.size(), "invalid SSR event callback index");
+            const auto& callback = unit_.callback_imports[event.callback_idx];
+            require(callback.role == CallbackRole::EventVoid, "invalid SSR event callback role");
+            require(events.emplace(event.event_id, &callback).second, "duplicate SSR event ID");
+        }
+        auto& html = builder.html;
+        for (const auto& [id, callback] : events) {
+            const auto metadata = descriptors.extract(id);
+            const auto* descriptor = metadata.empty() ? nullptr : metadata.mapped();
+            if (id == events.begin()->first) {
+                html += " data-keel-event=\"" + number(id) + "\" data-keel-msg";
+            } else {
+                html += " data-keel-msg-" + number(id);
+            }
+            html += "=\"" + number(descriptor ? descriptor->chunk : 0) + ':' +
+                    number(callback->callback_id) + ':';
+            if (descriptor && !descriptor->capture.empty())
+                emit_value(builder, HoleContext::Capture, descriptor->capture);
+            html += '"';
+        }
+        require(descriptors.empty(), "SSR event metadata refers to an unknown event");
     }
 
     void emit_css_rule(const CssRule& rule, std::string_view css_class) {
@@ -555,13 +649,13 @@ private:
         if (!classes.empty()) html += " class=\"" + classes + '"';
     }
 
-    void compile_node(const ViewTemplate& view, uint32_t index, uint32_t depth,
-                      HtmlBuilder& builder, size_t& visited) {
-        require(depth <= kMaxViewDepth, "SSR node depth exceeded");
-        ++visited;
-        const auto& node = view.nodes[index];
-        require(node.event_bindings.empty(), "SSR event bindings require event lowering");
-        const auto slot = slot_key({view.template_id, node.structural_slot_id});
+    void compile_node(TemplateBuild& build, uint32_t index, uint32_t depth) {
+        require(build.base_depth + depth <= kMaxViewDepth, "SSR node depth exceeded");
+        build.longest = std::max(build.longest, depth);
+        ++build.visited;
+        auto& builder = build.builder;
+        const auto& node = build.view.nodes[index];
+        const auto slot = slot_key({build.view.template_id, node.structural_slot_id});
         PropertySet properties;
         if (node.style_idx != kNoIndex) merge_props(properties, style(node.style_idx).props);
         merge_props(properties, node.props);
@@ -608,7 +702,12 @@ private:
         require(!void_element || node.children.empty(), "SSR void element has children");
 
         const bool dynamic_text = text_binding && !is_literal(*text_binding);
-        const bool anchor_node = (void_element && dynamic_text) || !reactive_styles.empty() ||
+        const auto event_metadata = events_.find(slot);
+        const bool dynamic_capture = event_metadata != events_.end() &&
+            std::ranges::any_of(event_metadata->second, [](const auto* event) {
+                return !event->capture.empty() && !is_literal(event->capture);
+            });
+        const bool anchor_node = (void_element && dynamic_text) || dynamic_capture || !reactive_styles.empty() ||
             std::ranges::any_of(attrs, [](const auto& entry) { return !is_literal(*entry.second); });
         auto& html = builder.html;
         if (anchor_node) html += anchor(node.structural_slot_id);
@@ -617,8 +716,9 @@ private:
         emit_classes(html, node, slot, properties,
                      properties.contains(PropertyId::Direction) || reactive_styles.contains(PropertyId::Direction),
                      properties.contains(PropertyId::BorderWidth) || reactive_styles.contains(PropertyId::BorderWidth));
-        if (anchor_node || dynamic_text)
+        if (anchor_node || dynamic_text || !node.event_bindings.empty())
             html += " data-keel-node=\"" + number(node.structural_slot_id) + '"';
+        emit_events(builder, node, slot);
         for (const auto& [attribute, expression] : attrs) {
             html += ' ';
             html += attribute_name(attribute);
@@ -655,8 +755,12 @@ private:
             if (void_element) html += '"';
         }
         if (void_element) html += '>';
-        for (const auto& child : node.children)
-            compile_node(view, child.index, depth + 1, builder, visited);
+        for (const auto& child : node.children) {
+            if (child.kind == ChildKind::Node)
+                compile_node(build, child.index, depth + 1);
+            else
+                compile_child(build, child, depth);
+        }
         if (!void_element) {
             html += "</";
             html += tag;
@@ -665,22 +769,82 @@ private:
         if (anchor_node) html += anchor(node.structural_slot_id, true);
     }
 
-    void compile_template(const ViewTemplate& view, std::vector<HtmlInstruction>& code) {
+    void compile_child(TemplateBuild& build, const ChildBinding& child, uint32_t depth) {
+        auto target = [&](uint32_t id) {
+            const auto found = template_indices_.find(id);
+            require(found != template_indices_.end(), "unknown SSR child template");
+            const auto index = found->second;
+            compile_template(index, build.base_depth + depth);
+            build.longest = std::max(build.longest, depth + depths_[index]);
+            return index;
+        };
+
+        const SsrSlot slot{build.view.template_id, child.structural_slot_id};
+        detail::HtmlChild compiled{child.kind, slot, child.index};
+        switch (child.kind) {
+            case ChildKind::View:
+                require(child.index < unit_.child_imports.size() && child.expression.empty(),
+                        "invalid SSR child view import");
+                require(build.base_depth + depth < kMaxViewDepth, "SSR child view depth exceeded");
+                build.longest = std::max(build.longest, depth + 1);
+                break;
+            case ChildKind::When: case ChildKind::Each: {
+                const bool each = child.kind == ChildKind::Each;
+                auto expression = compile_expression(unit_, options_.host_registry, child.expression);
+                require(expression.result == (each ? CodecId::U32 : CodecId::Bool),
+                        "invalid SSR structural expression type");
+                compiled.expression = add_expression(std::move(expression));
+                compiled.target = target(child.index);
+                if (each) {
+                    if (const auto key = keys_.extract(slot_key(slot)); !key.empty()) {
+                        auto key_expression = compile_expression(unit_, options_.host_registry,
+                                                                 key.mapped()->expression);
+                        const auto codec = key_expression.result;
+                        require(codec == CodecId::GermanString24 || (codec >= CodecId::I32 && codec <= CodecId::U64),
+                                "SSR each keys require strings or integers");
+                        compiled.key = add_expression(std::move(key_expression));
+                    }
+                } else if (child.else_template != kNoIndex) {
+                    compiled.alternate = target(child.else_template);
+                }
+                break;
+            }
+            default:
+                throw std::runtime_error("unknown SSR child kind");
+        }
+        require(program_->children.size() < kNoIndex, "too many SSR child operations");
+        const auto index = static_cast<uint32_t>(program_->children.size());
+        program_->children.push_back(compiled);
+        build.builder.html += anchor(child.structural_slot_id);
+        build.builder.emit({HtmlInstruction::CHILD, {}, index});
+        build.builder.html += anchor(child.structural_slot_id, true);
+    }
+
+    void compile_template(uint32_t index, uint32_t base_depth) {
+        require(!active_[index], "cyclic SSR template graph");
+        require(base_depth < kMaxViewDepth, "SSR template depth exceeded");
+        if (depths_[index]) {
+            require(base_depth + depths_[index] <= kMaxViewDepth, "SSR template depth exceeded");
+            return;
+        }
+        active_[index] = true;
+        const auto& view = unit_.templates[index];
         std::vector<bool> has_parent(view.nodes.size());
         for (const auto& node : view.nodes) {
             for (const auto& child : node.children) {
-                require(child.kind == ChildKind::Node, "static SSR compilation requires constant children");
+                if (child.kind != ChildKind::Node) continue;
                 require(child.index < view.nodes.size() && !has_parent[child.index],
                         "invalid SSR child node");
                 has_parent[child.index] = true;
             }
         }
-        HtmlBuilder builder(code);
-        size_t visited = 0;
+        TemplateBuild build{view, HtmlBuilder(program_->templates[index]), base_depth};
         for (size_t i = 0; i < view.nodes.size(); ++i)
-            if (!has_parent[i]) compile_node(view, static_cast<uint32_t>(i), 1, builder, visited);
-        require(visited == view.nodes.size(), "cyclic SSR node tree");
-        builder.flush();
+            if (!has_parent[i]) compile_node(build, static_cast<uint32_t>(i), 1);
+        require(build.visited == view.nodes.size(), "cyclic SSR node tree");
+        build.builder.flush();
+        active_[index] = false;
+        depths_[index] = build.longest;
     }
 };
 
@@ -806,6 +970,12 @@ private:
     size_t used_ = 0;
     SsrRenderResult result_ = SsrRenderResult::InvalidData;
 
+    struct KeyEntry {
+        uint64_t hash;
+        size_t offset;
+        size_t length;
+    };
+
     bool write(std::string_view bytes) noexcept {
         if (out_.write(bytes)) return true;
         result_ = SsrRenderResult::OutputRejected;
@@ -820,6 +990,47 @@ private:
         auto* result = scratch_.data() + used_;
         used_ += size;
         return result;
+    }
+
+    std::span<char> key_table(uint32_t count) noexcept {
+        const size_t space = scratch_.size() - used_;
+        if (count > space / sizeof(KeyEntry) / 2) {
+            result_ = SsrRenderResult::ScratchExhausted;
+            return {};
+        }
+        const size_t entries = std::bit_ceil(size_t{count} * 2);
+        if (entries > space / sizeof(KeyEntry)) {
+            result_ = SsrRenderResult::ScratchExhausted;
+            return {};
+        }
+        const size_t size = entries * sizeof(KeyEntry);
+        auto* table = allocate(size);
+        std::memset(table, 0, size);
+        return {table, size};
+    }
+
+    bool remember_key(std::span<char> table, std::string_view key, SsrRowScope& row) noexcept {
+        uint64_t hash = UINT64_C(14695981039346656037);
+        for (const unsigned char ch : key) hash = (hash ^ ch) * UINT64_C(1099511628211);
+        if (hash == 0) hash = 1;
+        const auto mask = table.size() / sizeof(KeyEntry) - 1;
+        auto index = static_cast<size_t>(hash) & mask;
+        char* cell = nullptr;
+        for (;;) {
+            cell = table.data() + index * sizeof(KeyEntry);
+            const auto entry = load<KeyEntry>(reinterpret_cast<const std::byte*>(cell));
+            if (entry.hash == 0) break;
+            if (entry.hash == hash &&
+                std::string_view(scratch_.data() + entry.offset, entry.length) == key) return false;
+            index = (index + 1) & mask;
+        }
+        const KeyEntry entry{hash, used_, key.size()};
+        auto* saved = allocate(key.size());
+        if (!saved) return false;
+        if (!key.empty()) std::memmove(saved, key.data(), key.size());
+        row.key = std::string_view(saved, key.size());
+        std::memcpy(cell, &entry, sizeof(entry));
+        return true;
     }
 
     bool join(std::string_view left, std::string_view right, SsrValue& result) noexcept {
@@ -926,16 +1137,67 @@ private:
         return !began || (valid_or_written && write(";"));
     }
 
+    bool render_each(const detail::HtmlChild& child, uint32_t count, const SsrRowScope* parent) noexcept {
+        if (!count) return true;
+        SsrRowScope row{parent, child.slot, 0, std::nullopt};
+        if (child.key == kNoIndex) {
+            if (program_.templates[child.target].empty()) return true;
+            for (; row.index < count; ++row.index)
+                if (!render_template(child.target, &row)) return false;
+            return true;
+        }
+
+        auto keys = key_table(count);
+        if (keys.empty()) return false;
+        for (; row.index < count; ++row.index) {
+            row.key.reset();
+            SsrValue key;
+            const auto mark = used_;
+            if (!evaluate(program_.expressions[child.key], &row, key)) return false;
+            char buffer[64];
+            const auto text = key.codec == CodecId::GermanString24 ? key.text : format_scalar(buffer, key);
+            used_ = mark;
+            if (!remember_key(keys, text, row)) return false;
+            auto sink = [this](std::string_view bytes) { return write(bytes); };
+            if (!write("<!--keel-row:") || !encode_bytes<false>(*row.key, sink) || !write("-->") ||
+                !render_template(child.target, &row) || !write("<!--/keel-row-->")) return false;
+        }
+        return true;
+    }
+
+    bool render_child(const detail::HtmlChild& child, const SsrRowScope* row) noexcept {
+        if (child.kind == ChildKind::View) {
+            if (!data_.render_child) return false;
+            const auto result = data_.render_child(data_.context, program_.child_imports[child.target], row, out_);
+            if (result == SsrRenderResult::Ok) return true;
+            result_ = result;
+            return false;
+        }
+
+        const auto mark = used_;
+        SsrValue value;
+        if (!evaluate(program_.expressions[child.expression], row, value)) return false;
+        used_ = mark;
+        if (child.kind == ChildKind::Each)
+            return render_each(child, static_cast<uint32_t>(value.bits), row);
+        const auto selected = value.bits ? child.target : child.alternate;
+        return selected == kNoIndex || render_template(selected, row);
+    }
+
     bool render_template(uint32_t index, const SsrRowScope* row) noexcept {
         for (const auto& instruction : program_.templates[index]) {
             if (instruction.kind == HtmlInstruction::STATIC_HTML_CHUNK) {
                 if (!write(instruction.html)) return false;
                 continue;
             }
-            SsrValue value;
             const auto mark = used_;
-            if (!evaluate(program_.expressions[instruction.expression], row, value) ||
-                !render_value(instruction, value)) return false;
+            if (instruction.kind == HtmlInstruction::CHILD) {
+                if (!render_child(program_.children[instruction.operand], row)) return false;
+            } else {
+                SsrValue value;
+                if (!evaluate(program_.expressions[instruction.operand], row, value) ||
+                    !render_value(instruction, value)) return false;
+            }
             used_ = mark;
         }
         return true;
@@ -1017,7 +1279,7 @@ std::optional<SsgAssets> render_ssg(const SsrCompiledView& view) {
 SsrRenderResult render_ssr_stream(const SsrCompiledView& view, const SsrDataSource& data,
                                   SsrBuffer& out) noexcept {
     char local_scratch[4096];
-    auto scratch = data.scratch.empty() ? std::span(local_scratch).subspan(0) : data.scratch;
+    auto scratch = data.scratch.empty() ? std::span<char>(local_scratch) : data.scratch;
     return HtmlRenderer(*view.program_, data, out, scratch).render();
 }
 
