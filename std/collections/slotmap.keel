@@ -33,6 +33,7 @@ impl[T] SlotMap[T] {
     }
 
     pub fn with_capacity(cap: i64) -> SlotMap[T] {
+        assert_msg(cap >= 0 && cap <= 4294967296, "SlotMap capacity exceeds handle range")
         return SlotMap[T] {
             values: Vec[T].with_capacity(cap),
             generations: Vec[i64].with_capacity(cap),
@@ -64,10 +65,13 @@ impl[T] SlotMap[T] {
         return (self.generations.index_get(key.index) as u64) == key.generation
     }
 
-    fn bump(self, index: i64) -> void {
-        let current = self.generations.index_get(index) as u64
-        let next = current.wrapping_add(2)
-        let _ = self.generations.set(index, next as i64)
+    // Generation zero marks a permanently retired slot. Never wrap a
+    // generation back to a value that a stale handle could still carry.
+    fn bump(self, index: i64) -> bool {
+        let current = self.generations.index_get(index)
+        let next = if current == 4294967295 { 0 } else { current + 1 }
+        let _ = self.generations.set(index, next)
+        return next != 0
     }
 
     pub fn insert(self, value: T) -> SlotKey {
@@ -79,6 +83,11 @@ impl[T] SlotMap[T] {
                 let _ = self.occupied.set(index, 1)
             },
             None => {
+                assert_msg(index < 4294967296, "SlotMap exhausted its handle indices")
+                let capacity = if index == 0 && self.values.capacity() == 0 { 8 } else { index + 1 }
+                self.values.reserve(capacity)
+                self.generations.reserve(capacity)
+                self.occupied.reserve(capacity)
                 self.values.push(value)
                 self.generations.push(1)
                 self.occupied.push(1)
@@ -114,23 +123,28 @@ impl[T] SlotMap[T] {
             return None
         }
         let value = self.values.index_get(key.index)
+        self.free.reserve(self.free.len() + 1)
         let _ = self.occupied.set(key.index, 0)
-        self.bump(key.index)
-        self.free.push(key.index)
+        if self.bump(key.index) {
+            self.free.push(key.index)
+        }
         store_word(self.state, 0, self.len() - 1)
         return Some(value)
     }
 
     pub fn clear(self) -> void {
         let count = self.values.len()
+        self.free.reserve(count)
         self.free.clear()
         let mut index = 0
         while index < count {
             if self.occupied.index_get(index) != 0 {
-                self.bump(index)
+                let _ = self.bump(index)
+                let _ = self.occupied.set(index, 0)
             }
-            let _ = self.occupied.set(index, 0)
-            self.free.push(index)
+            if self.generations.index_get(index) != 0 {
+                self.free.push(index)
+            }
             index += 1
         }
         store_word(self.state, 0, 0)
@@ -148,4 +162,57 @@ impl[T] SlotMap[T] {
         free.destroy()
         unsafe { keel_collection_words_destroy(state) }
     }
+}
+
+
+// Tag distinguishes maps that use different handle domains without occupying
+// storage in the handle. Use a distinct tag type for each domain.
+pub struct Handle[Tag] {
+    pub idx: u32,
+    pub generation: u32,
+}
+
+impl[Tag] Handle[Tag] {
+    pub fn eq(self, other: Handle[Tag]) -> bool {
+        return self.idx == other.idx && self.generation == other.generation
+    }
+
+    pub fn is_null(self) -> bool {
+        return self.generation == 0
+    }
+
+    fn slot_key(self) -> SlotKey {
+        return SlotKey { index: self.idx as i64, generation: self.generation as u64 }
+    }
+}
+
+// SlotMap[T] remains available for callers of the legacy SlotKey API.
+pub struct TaggedSlotMap[Tag, T] {
+    slots: SlotMap[T],
+}
+
+impl[Tag, T] TaggedSlotMap[Tag, T] {
+    pub fn create() -> TaggedSlotMap[Tag, T] {
+        return TaggedSlotMap[Tag, T] { slots: SlotMap[T].create() }
+    }
+
+    pub fn with_capacity(cap: i64) -> TaggedSlotMap[Tag, T] {
+        return TaggedSlotMap[Tag, T] { slots: SlotMap[T].with_capacity(cap) }
+    }
+
+    pub fn len(self) -> i64 { return self.slots.len() }
+    pub fn is_empty(self) -> bool { return self.slots.is_empty() }
+    pub fn capacity(self) -> i64 { return self.slots.capacity() }
+
+    pub fn insert(self, value: T) -> Handle[Tag] {
+        let key = self.slots.insert(value)
+        return Handle[Tag] { idx: key.index as u32, generation: key.generation as u32 }
+    }
+
+    pub fn contains_key(self, key: Handle[Tag]) -> bool { return self.slots.contains_key(key.slot_key()) }
+    pub fn get(self, key: Handle[Tag]) -> Option[T] { return self.slots.get(key.slot_key()) }
+    pub fn set(self, key: Handle[Tag], value: T) -> bool { return self.slots.set(key.slot_key(), value) }
+    pub fn remove(self, key: Handle[Tag]) -> Option[T] { return self.slots.remove(key.slot_key()) }
+    pub fn clear(self) -> void { self.slots.clear() }
+    pub fn destroy(self) -> void { self.slots.destroy() }
 }
