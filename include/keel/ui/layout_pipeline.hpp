@@ -73,8 +73,37 @@ struct Hitbox {
 
 struct ShapedText {
     float w = 0, h = 0;
-    uint32_t lines = 0;
+    size_t lines = 0;
     bool operator==(const ShapedText&) const = default;
+};
+
+struct ShapedGlyph {
+    uint32_t scalar; // Unicode scalar ID used by the deterministic fallback.
+    size_t byte_offset;
+    uint8_t byte_length;
+    float x, y, advance;
+    bool operator==(const ShapedGlyph&) const = default;
+};
+
+// A cursor over a shaped run. It borrows the supplied UTF-8 bytes and stays
+// valid across cache evictions. Reads use scratch storage supplied by the caller.
+class ShapedTextRun {
+public:
+    [[nodiscard]] ShapedText bounds() const noexcept { return bounds_; }
+    [[nodiscard]] bool done() const noexcept { return offset_ == text_.size(); }
+    size_t read(std::span<ShapedGlyph> output) noexcept;
+
+private:
+    friend class ShapedTextCache;
+    ShapedTextRun(std::string_view text, float advance, float line_height, float width) noexcept
+        : text_(text), advance_(advance), line_height_(line_height), width_(width) {}
+    bool next(ShapedGlyph& glyph) noexcept;
+
+    std::string_view text_;
+    ShapedText bounds_{};
+    float advance_, line_height_, width_;
+    size_t offset_ = 0, line_ = 0;
+    float x_ = 0;
 };
 
 // Hash the UTF-8 content of a GermanString24 after decoding it, independent of
@@ -92,6 +121,8 @@ public:
     [[nodiscard]] ShapedText measure(std::string_view text, uint32_t font_token,
                                      float font_size, float width);
     [[nodiscard]] ShapedText measure(std::string_view text, TextFingerprint content,
+                                     uint32_t font_token, float font_size, float width);
+    [[nodiscard]] ShapedTextRun shape(std::string_view text, TextFingerprint content,
                                      uint32_t font_token, float font_size, float width);
     [[nodiscard]] size_t size() const noexcept { return size_; }
     [[nodiscard]] size_t capacity() const noexcept { return entries_.size(); }

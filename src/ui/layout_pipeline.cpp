@@ -123,34 +123,67 @@ uint32_t width_bucket(float width) {
     return static_cast<uint32_t>(std::clamp(double{width} * 4, 0.0, double{unbounded - 1}));
 }
 
-ShapedText shape_text(std::string_view text, uint32_t font_token, float font_size, float width) {
-    if (text.empty()) return {};
-    // Deterministic fallback metrics, independent of platform font installation.
-    ShapedText shape{0, 0, 1};
-    float line = 0;
-    const float advance = font_size * (font_token == 4 ? 0.6f : 0.5f);
-    for (const unsigned char ch : text) {
-        if ((ch & 0xc0) == 0x80) continue; // UTF-8 continuation byte
-        if (ch == '\n') {
-            shape.w = std::max(shape.w, line);
-            line = 0;
-            ++shape.lines;
-            continue;
-        }
-        const float glyph = ch == '\t' ? 4 * advance : advance;
-        if (line > 0 && line + glyph > width) {
-            shape.w = std::max(shape.w, line);
-            line = 0;
-            ++shape.lines;
-        }
-        line += glyph;
+float bucket_width(uint32_t bucket) {
+    return bucket == UINT32_MAX ? infinity : bucket / 4.0f;
+}
+
+float glyph_advance(uint32_t font_token, float font_size) {
+    return font_size * (font_token == 4 ? 0.6f : 0.5f);
+}
+
+struct Utf8Scalar {
+    uint32_t value;
+    uint8_t bytes;
+};
+
+Utf8Scalar decode_scalar(std::string_view input) {
+    const auto lead = static_cast<uint8_t>(input.front());
+    if (lead < 0x80) return {lead, 1};
+    constexpr Utf8Scalar replacement{0xfffd, 1};
+    if (lead < 0xc2 || lead > 0xf4) return replacement;
+    const uint8_t length = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+    if (input.size() < length) return replacement;
+    uint32_t scalar = lead & (0x7fu >> length);
+    for (uint8_t i = 1; i < length; ++i) {
+        const auto byte = static_cast<uint8_t>(input[i]);
+        if ((byte & 0xc0) != 0x80) return replacement;
+        scalar = (scalar << 6) | (byte & 0x3f);
     }
-    shape.w = std::max(shape.w, line);
-    shape.h = static_cast<float>(shape.lines) * (font_size * 1.2f);
-    return shape;
+    constexpr uint32_t minimum[] = {0, 0x80, 0x800, 0x10000};
+    if (scalar < minimum[length - 1] || scalar > 0x10ffff ||
+        (scalar >= 0xd800 && scalar <= 0xdfff)) return replacement;
+    return {scalar, length};
 }
 
 } // namespace
+
+bool ShapedTextRun::next(ShapedGlyph& glyph) noexcept {
+    while (!done()) {
+        const size_t origin = offset_;
+        const auto scalar = decode_scalar(text_.substr(offset_));
+        offset_ += scalar.bytes;
+        if (scalar.value == '\n') {
+            ++line_;
+            x_ = 0;
+            continue;
+        }
+        const float advance = scalar.value == '\t' ? 4 * advance_ : advance_;
+        if (x_ > 0 && x_ + advance > width_) {
+            ++line_;
+            x_ = 0;
+        }
+        glyph = {scalar.value, origin, scalar.bytes, x_, static_cast<float>(line_) * line_height_, advance};
+        x_ += advance;
+        return true;
+    }
+    return false;
+}
+
+size_t ShapedTextRun::read(std::span<ShapedGlyph> output) noexcept {
+    size_t count = 0;
+    while (count < output.size() && next(output[count])) ++count;
+    return count;
+}
 
 void LayoutPipeline::validate_style(const Style& s) {
     const float numbers[] = {
@@ -217,8 +250,14 @@ ShapedText ShapedTextCache::measure(std::string_view text, TextFingerprint conte
         }
     }
     ++misses_;
-    const float constraint = key.width_bucket == UINT32_MAX ? infinity : key.width_bucket / 4.0f;
-    const auto shape = shape_text(text, font, size, constraint);
+    ShapedTextRun run(text, glyph_advance(font, size), size * 1.2f, bucket_width(key.width_bucket));
+    ShapedText shape{};
+    ShapedGlyph glyph{};
+    while (run.next(glyph)) shape.w = std::max(shape.w, glyph.x + glyph.advance);
+    if (!text.empty()) {
+        shape.lines = run.line_ + 1;
+        shape.h = static_cast<float>(shape.lines) * run.line_height_;
+    }
     if (entries_.empty()) return shape;
 
     size_t index = size_;
@@ -237,6 +276,13 @@ ShapedText ShapedTextCache::measure(std::string_view text, TextFingerprint conte
     buckets_[bucket_id] = index;
     promote(index);
     return shape;
+}
+
+ShapedTextRun ShapedTextCache::shape(std::string_view text, TextFingerprint content,
+                                    uint32_t font, float size, float width) {
+    ShapedTextRun run(text, glyph_advance(font, size), size * 1.2f, bucket_width(width_bucket(width)));
+    run.bounds_ = measure(text, content, font, size, width);
+    return run;
 }
 
 void* LayoutPipeline::FrameMemory::do_allocate(size_t bytes, size_t alignment) {

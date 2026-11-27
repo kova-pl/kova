@@ -273,6 +273,36 @@ void test_text_cache() {
     check(pipeline.text_cache().cache_misses() == misses, "stable width bucket must hit on every layout");
 }
 
+void test_text_run() {
+    ShapedTextCache cache(1);
+    std::string source;
+    for (size_t i = 0; i < 400; ++i) source += "a漢é𐐀b\n";
+    const auto content = TextFingerprint::of(source);
+    auto small = cache.shape(source, content, 0, 10, 20.01f);
+    auto large = cache.shape(source, content, 0, 10, 20.24f);
+    check(cache.cache_misses() == 1 && cache.cache_hits() == 1);
+    (void)cache.measure("eviction", 0, 10, 20);
+    check(small.bounds() == large.bounds() && small.bounds() == ShapedText{20, 9612, 801});
+
+    const auto read = [](ShapedTextRun& run, std::span<ShapedGlyph> buffer) {
+        std::vector<ShapedGlyph> output;
+        while (!run.done()) {
+            const auto count = run.read(buffer);
+            output.insert(output.end(), buffer.begin(), buffer.begin() + count);
+        }
+        return output;
+    };
+    std::array<ShapedGlyph, 3> small_buffer{};
+    std::array<ShapedGlyph, 41> large_buffer{};
+    const auto glyphs = read(small, small_buffer);
+    check(glyphs == read(large, large_buffer) && glyphs.size() == 2000);
+    check(glyphs[1] == ShapedGlyph{0x6f22, 1, 3, 5, 0, 5});
+    check(glyphs[3] == ShapedGlyph{0x10400, 6, 4, 15, 0, 5});
+    check(glyphs[4] == ShapedGlyph{'b', 10, 1, 0, 12, 5});
+    check(glyphs[5] == ShapedGlyph{'a', 12, 1, 0, 24, 5});
+    check(glyphs.back().byte_offset + glyphs.back().byte_length == source.size() - 1);
+}
+
 void test_sim_events_and_invariants() {
     SimWindow sim({320, 240});
     const auto root = sim.create_node(kNoNode, {});
@@ -536,6 +566,7 @@ int main() {
     test_dirty_tiers();
     test_flex_layout();
     test_text_cache();
+    test_text_run();
     test_sim_events_and_invariants();
     test_view_hir_and_trace();
     test_release_gate();
