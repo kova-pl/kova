@@ -1,5 +1,7 @@
 #include "keel/ui_host/win32_host.hpp"
 
+#include "keel/ui/paint_color.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -317,12 +319,11 @@ struct Win32NativeHost::Impl {
     bool backdrop_applied = false;
     ID2D1Factory* d2d_factory = nullptr;
     ID2D1HwndRenderTarget* render_target = nullptr;
-    ID2D1SolidColorBrush* brush = nullptr;
     IDWriteFactory* dwrite_factory = nullptr;
     IDCompositionDevice* composition_device = nullptr;
     IDCompositionTarget* composition_target = nullptr;
     IDCompositionVisual* composition_root = nullptr;
-    std::unordered_map<uint32_t, IDCompositionVisual*> native_visuals;
+    std::unordered_map<uint32_t, IDCompositionVisual3*> native_visuals;
 #endif
 
     Win32ContractNode& require_node(NodeId id) {
@@ -555,7 +556,7 @@ struct Win32NativeHost::Impl {
             window_class.style = CS_HREDRAW | CS_VREDRAW;
             window_class.lpfnWndProc = &Impl::window_proc;
             window_class.hInstance = GetModuleHandleW(nullptr);
-            window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            window_class.hCursor = LoadCursor(nullptr, IDC_ARROW);
             window_class.lpszClassName = kWindowClassName;
             const ATOM atom = RegisterClassExW(&window_class);
             registered = atom != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
@@ -573,6 +574,9 @@ struct Win32NativeHost::Impl {
             EndPaint(window, &paint);
             return 0;
         }
+        case WM_PRINTCLIENT:
+            paint_client(reinterpret_cast<HDC>(wparam));
+            return 0;
         case WM_SIZE:
             release_render_target();
             InvalidateRect(window, nullptr, FALSE);
@@ -683,7 +687,7 @@ struct Win32NativeHost::Impl {
                 reinterpret_cast<IUnknown**>(&dwrite_factory));
         }
         if (composition_device == nullptr) {
-            (void)DCompositionCreateDevice(
+            (void)DCompositionCreateDevice3(
                 nullptr, __uuidof(IDCompositionDevice),
                 reinterpret_cast<void**>(&composition_device));
         }
@@ -703,7 +707,6 @@ struct Win32NativeHost::Impl {
     }
 
     void release_render_target() noexcept {
-        release_com(brush);
         release_com(render_target);
     }
 
@@ -755,11 +758,18 @@ struct Win32NativeHost::Impl {
         }
 
         for (const auto& visual : visuals) {
-            IDCompositionVisual*& native = native_visuals[visual.id];
-            if (native == nullptr) {
-                (void)composition_device->CreateVisual(&native);
+            const auto found = native_visuals.find(visual.id);
+            IDCompositionVisual3* native = nullptr;
+            if (found == native_visuals.end()) {
+                IDCompositionVisual* base = nullptr;
+                if (FAILED(composition_device->CreateVisual(&base))) continue;
+                const HRESULT result = base->QueryInterface(IID_PPV_ARGS(&native));
+                base->Release();
+                if (FAILED(result)) continue;
+                native_visuals.emplace(visual.id, native);
+            } else {
+                native = found->second;
             }
-            if (native == nullptr) continue;
             (void)native->SetOffsetX(visual.local_bounds.x);
             (void)native->SetOffsetY(visual.local_bounds.y);
             (void)native->SetOpacity(std::clamp(visual.opacity, 0.0f, 1.0f));
@@ -771,15 +781,15 @@ struct Win32NativeHost::Impl {
         (void)composition_root->RemoveAllVisuals();
         for (auto& [id, native] : native_visuals) {
             (void)id;
-            if (native != nullptr) (void)native->RemoveAllVisuals();
+            (void)native->RemoveAllVisuals();
         }
         for (const auto& visual : visuals) {
             const auto found = native_visuals.find(visual.id);
-            if (found == native_visuals.end() || found->second == nullptr) continue;
+            if (found == native_visuals.end()) continue;
             IDCompositionVisual* parent = composition_root;
             if (visual.parent_visual_id != 0) {
                 const auto parent_visual = native_visuals.find(visual.parent_visual_id);
-                if (parent_visual != native_visuals.end() && parent_visual->second != nullptr) {
+                if (parent_visual != native_visuals.end()) {
                     parent = parent_visual->second;
                 }
             }
@@ -788,12 +798,10 @@ struct Win32NativeHost::Impl {
         (void)composition_device->Commit();
     }
 
-    static D2D1_COLOR_F d2d_color(uint32_t argb) noexcept {
-        const float alpha = static_cast<float>((argb >> 24) & 0xff) / 255.0f;
-        const float red = static_cast<float>((argb >> 16) & 0xff) / 255.0f;
-        const float green = static_cast<float>((argb >> 8) & 0xff) / 255.0f;
-        const float blue = static_cast<float>(argb & 0xff) / 255.0f;
-        return {red, green, blue, alpha};
+    static D2D1_COLOR_F d2d_color(uint32_t bits) noexcept {
+        const auto rgba = ui::rgba8_from_rrggbbaa(bits);
+        constexpr float byte = 1.0f / 255.0f;
+        return {rgba.r * byte, rgba.g * byte, rgba.b * byte, rgba.a * byte};
     }
 
     bool ensure_render_target() noexcept {
@@ -830,29 +838,15 @@ struct Win32NativeHost::Impl {
         return true;
     }
 
-    bool ensure_brush() noexcept {
-        if (brush != nullptr) return true;
-        if (render_target == nullptr) return false;
-        if (FAILED(render_target->CreateSolidColorBrush(
-                D2D1_COLOR_F{1, 1, 1, 1}, &brush))) {
-            brush = nullptr;
-            return false;
-        }
-        return true;
-    }
-
-    void draw_text(const Win32ContractNode& node) noexcept {
-        if (dwrite_factory == nullptr || render_target == nullptr ||
-            node.text_utf16.empty() || node.world_bounds.w <= 0 ||
-            node.world_bounds.h <= 0) {
-            return;
-        }
+    void draw_text(ID2D1RenderTarget& target, ID2D1SolidColorBrush& brush,
+                   const Win32ContractNode& node) noexcept {
+        if (dwrite_factory == nullptr || node.text_utf16.empty()) return;
         IDWriteTextFormat* format = nullptr;
         HRESULT result = dwrite_factory->CreateTextFormat(
             L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
             node.font_size, L"", &format);
-        if (FAILED(result) || format == nullptr) return;
+        if (FAILED(result)) return;
         (void)format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
         (void)format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         (void)format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
@@ -860,68 +854,113 @@ struct Win32NativeHost::Impl {
         result = dwrite_factory->CreateTextLayout(
             reinterpret_cast<const WCHAR*>(node.text_utf16.data()),
             static_cast<UINT32>(node.text_utf16.size()), format,
-            node.world_bounds.w, node.world_bounds.h, &layout);
-        if (SUCCEEDED(result) && layout != nullptr && ensure_brush()) {
-            const uint32_t color = node.paint.color == 0 ? 0xfff5f5f5 : node.paint.color;
-            (void)brush->SetColor(d2d_color(color));
-            const D2D1_POINT_2F origin{node.world_bounds.x, node.world_bounds.y};
-            render_target->DrawTextLayout(
-                origin, layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            node.bounds.w, node.bounds.h, &layout);
+        if (SUCCEEDED(result)) {
+            const uint32_t color = node.paint.color == 0 ? 0xf5f5f5ff : node.paint.color;
+            brush.SetColor(d2d_color(color));
+            target.DrawTextLayout({0, 0}, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
-        if (layout != nullptr) layout->Release();
+        release_com(layout);
         format->Release();
     }
 
-    void draw_node(const Win32ContractNode& node) noexcept {
-        if (node.world_bounds.w <= 0 || node.world_bounds.h <= 0) return;
-        if (!ensure_brush()) return;
-        const auto& bounds = node.world_bounds;
-        const D2D1_RECT_F rect{bounds.x, bounds.y, bounds.x + bounds.w,
-                               bounds.y + bounds.h};
+    void draw_node(ID2D1RenderTarget& target, ID2D1SolidColorBrush& brush,
+                   const Win32ContractNode& node,
+                   const D2D1::Matrix3x2F& parent_transform) noexcept {
+        const auto& bounds = node.bounds;
+        const auto& composite = node.composite;
+        const float opacity = std::clamp(composite.opacity, 0.0f, 1.0f);
+        if (bounds.w <= 0 || bounds.h <= 0 || opacity == 0) return;
+
+        const D2D1::Matrix3x2F local_transform(
+            composite.a, composite.b, composite.c, composite.d,
+            bounds.x + composite.tx, bounds.y + composite.ty);
+        const auto transform = local_transform * parent_transform;
+        target.SetTransform(transform);
+
+        // Composite the whole subtree together so overlapping children blend
+        // before group opacity is applied.
+        ID2D1Layer* layer = nullptr;
+        if (opacity < 1) {
+            if (FAILED(target.CreateLayer(nullptr, &layer))) return;
+            auto params = D2D1::LayerParameters();
+            params.opacity = opacity;
+            target.PushLayer(params, layer);
+        }
+
+        const D2D1_RECT_F rect{0, 0, bounds.w, bounds.h};
         const float maximum_radius = std::min(bounds.w, bounds.h) / 2;
         const float radius = std::clamp(node.paint.radius, 0.0f, maximum_radius);
-        if ((node.paint.bg >> 24) != 0) {
-            (void)brush->SetColor(d2d_color(node.paint.bg));
+        if (ui::rgba8_from_rrggbbaa(node.paint.bg).a != 0) {
+            brush.SetColor(d2d_color(node.paint.bg));
             if (radius > 0) {
                 const D2D1_ROUNDED_RECT rounded{rect, radius, radius};
-                render_target->FillRoundedRectangle(rounded, brush);
+                target.FillRoundedRectangle(rounded, &brush);
             } else {
-                render_target->FillRectangle(rect, brush);
+                target.FillRectangle(rect, &brush);
             }
         }
-        if (node.border_width > 0 && (node.paint.border_color >> 24) != 0) {
-            (void)brush->SetColor(d2d_color(node.paint.border_color));
+        if (node.border_width > 0 && ui::rgba8_from_rrggbbaa(node.paint.border_color).a != 0) {
+            brush.SetColor(d2d_color(node.paint.border_color));
             if (radius > 0) {
                 const D2D1_ROUNDED_RECT rounded{rect, radius, radius};
-                render_target->DrawRoundedRectangle(
-                    rounded, brush, node.border_width);
+                target.DrawRoundedRectangle(rounded, &brush, node.border_width);
             } else {
-                render_target->DrawRectangle(rect, brush, node.border_width);
+                target.DrawRectangle(rect, &brush, node.border_width);
             }
         }
         if (node.surface == Win32Surface::Text || node.surface == Win32Surface::Input) {
-            draw_text(node);
+            draw_text(target, brush, node);
         }
         for (const auto child : node.children) {
             const auto found = nodes.find(child);
-            if (found != nodes.end()) draw_node(found->second);
+            if (found != nodes.end()) draw_node(target, brush, found->second, transform);
+        }
+        if (layer != nullptr) {
+            target.SetTransform(transform);
+            target.PopLayer();
+            layer->Release();
         }
     }
 
-    void paint_frame() noexcept {
-        if (!ensure_render_target()) return;
-        render_target->BeginDraw();
+    HRESULT draw_frame(ID2D1RenderTarget& target) noexcept {
+        ID2D1SolidColorBrush* brush = nullptr;
+        const HRESULT result = target.CreateSolidColorBrush(D2D1_COLOR_F{1, 1, 1, 1}, &brush);
+        if (FAILED(result)) return result;
+
+        target.BeginDraw();
         const bool transparent = backdrop != WinBackdrop::None &&
                                  backdrop != WinBackdrop::Automatic;
-        render_target->Clear(transparent ? D2D1_COLOR_F{0, 0, 0, 0}
-                                         : D2D1_COLOR_F{0.08f, 0.08f, 0.09f, 1});
+        target.Clear(transparent ? D2D1_COLOR_F{0, 0, 0, 0}
+                                 : D2D1_COLOR_F{0.08f, 0.08f, 0.09f, 1});
         for (const auto root_id : roots) {
             const auto found = nodes.find(root_id);
-            if (found != nodes.end()) draw_node(found->second);
+            if (found != nodes.end()) {
+                draw_node(target, *brush, found->second, D2D1::Matrix3x2F::Identity());
+            }
         }
-        if (render_target->EndDraw() == D2DERR_RECREATE_TARGET) {
+        const HRESULT end_result = target.EndDraw();
+        brush->Release();
+        return end_result;
+    }
+
+    void paint_frame() noexcept {
+        if (ensure_render_target() && draw_frame(*render_target) == D2DERR_RECREATE_TARGET) {
             release_render_target();
         }
+    }
+
+    void paint_client(HDC dc) noexcept {
+        RECT bounds{};
+        if (dc == nullptr || d2d_factory == nullptr || !GetClientRect(hwnd, &bounds)) return;
+        const auto properties = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+            static_cast<float>(dpi), static_cast<float>(dpi));
+        ID2D1DCRenderTarget* target = nullptr;
+        if (FAILED(d2d_factory->CreateDCRenderTarget(&properties, &target))) return;
+        if (SUCCEEDED(target->BindDC(dc, &bounds))) (void)draw_frame(*target);
+        target->Release();
     }
 #endif
 

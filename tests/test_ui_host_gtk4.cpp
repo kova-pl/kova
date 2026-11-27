@@ -1,3 +1,4 @@
+#include "keel/ui/paint_color.hpp"
 #include "keel/ui/sim_window.hpp"
 #include "keel/ui_host/gtk4_host.hpp"
 
@@ -89,6 +90,120 @@ constexpr std::array<Role, 13> all_roles{
     Role::Image, Role::List, Role::ListItem, Role::Option, Role::TextBox, Role::Dialog,
     Role::Status,
 };
+
+#if defined(KEEL_HAVE_GTK4)
+template <class Predicate>
+bool render_tree_contains(GskRenderNode* node, const Predicate& matches) {
+    if (!node) return false;
+    if (matches(node)) return true;
+    switch (gsk_render_node_get_node_type(node)) {
+    case GSK_CONTAINER_NODE:
+        for (guint i = 0; i < gsk_container_node_get_n_children(node); ++i) {
+            if (render_tree_contains(gsk_container_node_get_child(node, i), matches)) return true;
+        }
+        return false;
+    case GSK_TRANSFORM_NODE:
+        return render_tree_contains(gsk_transform_node_get_child(node), matches);
+    case GSK_ROUNDED_CLIP_NODE:
+        return render_tree_contains(gsk_rounded_clip_node_get_child(node), matches);
+    case GSK_CLIP_NODE:
+        return render_tree_contains(gsk_clip_node_get_child(node), matches);
+    case GSK_OPACITY_NODE:
+        return render_tree_contains(gsk_opacity_node_get_child(node), matches);
+    default:
+        return false;
+    }
+}
+
+void check_native_paint_and_repaint_layer(Gtk4NativeHost& host, NodeId view) {
+    host.present_native();
+    GtkWidget* widget = host.native_widget(view);
+    GtkWidget* mount = gtk_widget_get_parent(widget);
+    const auto snapshot_view = [&] {
+        gtk_test_widget_wait_for_draw(mount);
+        GtkSnapshot* snapshot = gtk_snapshot_new();
+        gtk_widget_snapshot_child(gtk_widget_get_parent(mount), mount, snapshot);
+        return gtk_snapshot_free_to_node(snapshot);
+    };
+    const auto has_color = [](GskRenderNode* contents, const GdkRGBA& expected) {
+        return render_tree_contains(contents, [&](GskRenderNode* node) {
+            if (gsk_render_node_get_node_type(node) != GSK_COLOR_NODE) return false;
+            const auto& color = *gsk_color_node_get_color(node);
+            return close(color.red, expected.red) && close(color.green, expected.green) &&
+                   close(color.blue, expected.blue) && close(color.alpha, expected.alpha);
+        });
+    };
+    const auto set_paint = [&](uint32_t bg, bool set_bounds) {
+        FrameArena batch(1024);
+        if (set_bounds) {
+            KeelMountOp bounds{};
+            bounds.opcode = KEEL_MOUNT_SET_BOUNDS;
+            bounds.node_id = view;
+            bounds.payload.bounds = {host.node(view).bounds, 2};
+            batch.push(bounds);
+        }
+        KeelMountOp paint{};
+        paint.opcode = KEEL_MOUNT_SET_PAINT;
+        paint.node_id = view;
+        paint.payload.paint = {.bg = bg, .color = 0, .border_color = 0xe7c44bff,
+                               .shadow = 2, .backdrop = 0, .radius = 9};
+        batch.push(paint);
+        host.apply(batch.seal());
+    };
+    const auto set_boundary = [&](bool enabled) {
+        FrameArena batch(1024);
+        KeelMountOp op{};
+        op.opcode = KEEL_MOUNT_SET_REPAINT_LAYER;
+        op.node_id = view;
+        op.payload.repaint_layer = enabled;
+        batch.push(op);
+        host.apply(batch.seal());
+    };
+
+    const GdkRGBA initial_color{0x12 / 255.0f, 0x58 / 255.0f, 0xb9 / 255.0f, 0x80 / 255.0f};
+    const GdkRGBA updated_color{0xd2 / 255.0f, 0x5c / 255.0f, 0x16 / 255.0f, 1};
+    auto* before = snapshot_view();
+    check(!has_color(before, updated_color), "view already had the updated background");
+    if (before) gsk_render_node_unref(before);
+
+    set_paint(0xd25c16ff, true);
+    auto* painted = snapshot_view();
+    check(has_color(painted, updated_color), "GTK CSS did not render the updated background");
+    check(render_tree_contains(painted, [](GskRenderNode* node) {
+        return gsk_render_node_get_node_type(node) == GSK_BORDER_NODE &&
+               close(gsk_border_node_get_widths(node)[0], 2) &&
+               close(gsk_border_node_get_outline(node)->corner[0].width, 9);
+    }), "GTK CSS did not render the requested border and radius");
+    check(render_tree_contains(painted, [](GskRenderNode* node) {
+        return gsk_render_node_get_node_type(node) == GSK_OUTSET_SHADOW_NODE;
+    }), "GTK CSS did not render the box shadow");
+    gsk_render_node_unref(painted);
+
+    set_boundary(true);
+    auto* snapshot = snapshot_view();
+    auto* retained = host.native_render_node(view);
+    check(retained && render_tree_contains(snapshot, [&](GskRenderNode* node) {
+        return node == retained;
+    }), "the retained repaint node was absent from the emitted GTK snapshot");
+    gsk_render_node_unref(snapshot);
+
+    set_paint(0x1258b980, false);
+    snapshot = snapshot_view();
+    retained = host.native_render_node(view);
+    check(retained && has_color(retained, initial_color) && !has_color(retained, updated_color) &&
+              render_tree_contains(snapshot, [&](GskRenderNode* node) { return node == retained; }),
+          "SetPaint did not update the attached repaint snapshot");
+    gsk_render_node_unref(snapshot);
+
+    set_boundary(false);
+    check(host.native_render_node(view) == nullptr &&
+              gtk_widget_get_parent(widget) == mount && host.native_widget(view) == widget,
+          "disabling the layer did not clear its snapshot while preserving the widget");
+    snapshot = snapshot_view();
+    check(has_color(snapshot, initial_color), "paint disappeared when disabling the layer");
+    gsk_render_node_unref(snapshot);
+}
+#endif
 
 void test_all_primitives_and_parity() {
     SimWindow sim({800, 1200});
@@ -235,8 +350,6 @@ void test_all_primitives_and_parity() {
         check(gtk_accessible_get_accessible_role(GTK_ACCESSIBLE(host.native_widget(canvas))) ==
                   GTK_ACCESSIBLE_ROLE_NONE,
               "GTK widget role-none parity");
-        check(host.native_render_node(canvas) != nullptr,
-              "repaint boundary has no retained GSK render node");
         check(host.native_text_measurement(text).width > 0,
               "Pango native text measurement is empty");
         check(gtk_widget_has_css_class(host.native_widget(view), "order-toolbar"),
@@ -246,6 +359,99 @@ void test_all_primitives_and_parity() {
                   gtk_widget_has_css_class(host.native_widget(view), "secondary-panel"),
               "LinuxProps CSS replacement did not update the GTK widget");
         host.set_linux_props(view, {"order-toolbar"});
+        auto* entry = GTK_EDITABLE(host.native_widget(input));
+        gtk_editable_set_text(entry, "live user input");
+        gtk_editable_set_position(entry, 5);
+        int parent_changes = 0;
+        auto* entry_mount = gtk_widget_get_parent(GTK_WIDGET(entry));
+        const auto handler = g_signal_connect(entry_mount, "notify::parent", G_CALLBACK(+[](
+            GObject*, GParamSpec*, gpointer count) { ++*static_cast<int*>(count); }),
+            &parent_changes);
+
+        FrameArena paint_batch(1024);
+        KeelMountOp paint{};
+        paint.opcode = KEEL_MOUNT_SET_PAINT;
+        paint.node_id = view;
+        paint.payload.paint.bg = 0x1258b980;
+        paint_batch.push(paint);
+        host.apply(paint_batch.seal());
+
+        FrameArena bounds_batch(1024);
+        KeelMountOp bounds{};
+        bounds.opcode = KEEL_MOUNT_SET_BOUNDS;
+        bounds.node_id = input;
+        bounds.payload.bounds = {{12, 26, 260, 36}, 0};
+        bounds_batch.push(bounds);
+        host.apply(bounds_batch.seal());
+
+        auto* parent = GTK_FIXED(gtk_widget_get_parent(entry_mount));
+        auto* placement = gtk_fixed_get_child_transform(parent, entry_mount);
+        float x = 0, y = 0;
+        gsk_transform_to_translate(placement, &x, &y);
+        check(close(x, 12) && close(y, 26), "bounds update did not move the GtkEntry");
+        check(std::string_view(gtk_editable_get_text(entry)) == "live user input" &&
+                  gtk_editable_get_position(entry) == 5 && parent_changes == 0,
+              "paint or bounds update disturbed the live GtkEntry");
+        g_signal_handler_disconnect(entry_mount, handler);
+
+        FrameArena text_batch(1024);
+        KeelMountOp set_text{};
+        set_text.opcode = KEEL_MOUNT_SET_TEXT;
+        set_text.node_id = input;
+        set_text.payload.text = {text_batch.copy_string("from model"), 0, 14};
+        text_batch.push(set_text);
+        host.apply(text_batch.seal());
+        check(std::string_view(gtk_editable_get_text(entry)) == "from model",
+              "SetText did not update the GtkEntry");
+        const auto update_composite = [&](NodeId id, const Composite& composite) {
+            FrameArena batch(1024);
+            KeelMountOp op{};
+            op.opcode = KEEL_MOUNT_SET_COMPOSITE;
+            op.node_id = id;
+            op.payload.composite = composite;
+            batch.push(op);
+            host.apply(batch.seal());
+        };
+
+        const auto check_transform = [&](const Composite& expected) {
+            graphene_matrix_t matrix;
+            auto* transform = gtk_fixed_get_child_transform(parent, entry_mount);
+            gsk_transform_to_matrix(transform, &matrix);
+            double a = 0, b = 0, c = 0, d = 0, tx = 0, ty = 0;
+            check(graphene_matrix_to_2d(&matrix, &a, &b, &c, &d, &tx, &ty),
+                  "GtkEntry child transform was not affine");
+            check(close(a, expected.a) && close(b, expected.b) &&
+                      close(c, expected.c) && close(d, expected.d) &&
+                      close(tx, 12 + expected.tx) && close(ty, 26 + expected.ty),
+                  "GtkEntry child transform did not match the presented composite");
+        };
+        const auto initial = host.presented_composite(input);
+        check_transform(initial);
+        const Composite target{1.5f, 0.25f, -0.5f, 0.75f, 30, 15, 1, 0, 0};
+        update_composite(input, target);
+        check_transform(host.presented_composite(input));
+        host.advance_frame_clock(std::chrono::milliseconds(100));
+        const auto animated = host.presented_composite(input);
+        check(animated.tx > initial.tx && animated.tx < target.tx,
+              "GtkEntry translation spring did not advance");
+        check_transform(animated);
+        host.step_frame_clock();
+        check_transform(host.presented_composite(input));
+
+        const Composite identity{1, 0, 0, 1, 0, 0, 1, 0, 0};
+        update_composite(input, identity);
+        host.advance_frame_clock(std::chrono::seconds(3));
+        check_transform(identity);
+        auto* root_mount = gtk_widget_get_parent(host.native_widget(root));
+        update_composite(root, target);
+        host.advance_frame_clock(std::chrono::seconds(3));
+        check(gtk_fixed_get_child_transform(GTK_FIXED(host.native_root()), root_mount) != nullptr,
+              "root transform was not applied");
+        update_composite(root, identity);
+        host.advance_frame_clock(std::chrono::seconds(3));
+        check(gtk_fixed_get_child_transform(GTK_FIXED(host.native_root()), root_mount) == nullptr,
+              "identity transform was not cleared");
+        check_native_paint_and_repaint_layer(host, view);
         host.shutdown_native();
     } else {
         std::cout << "GTK4 native widgets skipped: " << native_error << '\n';
@@ -563,6 +769,9 @@ void test_invalid_operations() {
 } // namespace
 
 int main() {
+    constexpr auto color = keel::ui::rgba8_from_rrggbbaa(0x1258b980);
+    static_assert(color.r == 0x12 && color.g == 0x58 &&
+                  color.b == 0xb9 && color.a == 0x80);
     constexpr size_t test_count = 6;
     test_all_primitives_and_parity();
     test_owned_batch_memory();

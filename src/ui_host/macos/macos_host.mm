@@ -1,5 +1,7 @@
 #include "keel/ui_host/macos_host.hpp"
 
+#include "keel/ui/paint_color.hpp"
+
 #import <Cocoa/Cocoa.h>
 #import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
@@ -91,10 +93,11 @@ CTFontRef create_font(uint32_t token, CGFloat size) {
 
 NSColor* rgba(uint32_t color) {
     constexpr CGFloat byte = 1.0 / 255;
-    return [NSColor colorWithSRGBRed:(color >> 24) * byte
-                               green:((color >> 16) & 0xff) * byte
-                                blue:((color >> 8) & 0xff) * byte
-                               alpha:(color & 0xff) * byte];
+    const auto rgba = ui::rgba8_from_rrggbbaa(color);
+    return [NSColor colorWithSRGBRed:rgba.r * byte
+                               green:rgba.g * byte
+                                blue:rgba.b * byte
+                               alpha:rgba.a * byte];
 }
 
 NSAccessibilityRole accessibility_role(Role role) {

@@ -1,3 +1,4 @@
+#include "keel/ui/paint_color.hpp"
 #include "keel/ui/sim_window.hpp"
 #include "keel/ui_host/win32_host.hpp"
 
@@ -11,6 +12,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -26,13 +31,13 @@ void check(bool condition, std::string_view message = "check failed",
     std::exit(EXIT_FAILURE);
 }
 
-bool near(float left, float right, float epsilon = 1e-4f) {
+bool approximately(float left, float right, float epsilon = 1e-4f) {
     return std::abs(left - right) <= epsilon;
 }
 
 bool same_rect(Rect left, Rect right) {
-    return near(left.x, right.x) && near(left.y, right.y) &&
-           near(left.w, right.w) && near(left.h, right.h);
+    return approximately(left.x, right.x) && approximately(left.y, right.y) &&
+           approximately(left.w, right.w) && approximately(left.h, right.h);
 }
 
 Rect scaled_rect(Rect logical, uint32_t dpi) {
@@ -241,7 +246,7 @@ void test_dispatch_all_ops_and_owned_text() {
     check(text_node->font_token == 7 && text_node->font_size == 18);
     check(text_node->bounds == Rect{10, 20, 100, 50});
     check(text_node->border_width == 2);
-    check(near(text_node->composite.opacity, 0.8f));
+    check(approximately(text_node->composite.opacity, 0.8f));
     check(text_node->paint.bg == 0xff112233);
     check(text_node->repaint_layer && text_node->visual_id != 0);
     check(host.backdrop() == WinBackdrop::Mica);
@@ -374,9 +379,9 @@ void test_all_primitives_dpi_and_accessibility() {
     }
 
     host.set_dpi(144);
-    check(host.dpi() == 144 && near(host.dpi_scale(), 1.5f));
-    check(near(host.logical_to_physical(3.5f), 5.0f));
-    check(near(host.physical_to_logical(150.0f), 100.0f));
+    check(host.dpi() == 144 && approximately(host.dpi_scale(), 1.5f));
+    check(approximately(host.logical_to_physical(3.5f), 5.0f));
+    check(approximately(host.physical_to_logical(150.0f), 100.0f));
     check(host.node(root)->bounds == sim.layout().node(root).bounds);
     check(host.node(root)->physical_bounds == Rect{0, 0, 1200, 900});
     for (const auto id : ids) {
@@ -390,11 +395,11 @@ void test_all_primitives_dpi_and_accessibility() {
     }
 
     host.set_dpi(192);
-    check(host.dpi() == 192 && near(host.dpi_scale(), 2.0f));
+    check(host.dpi() == 192 && approximately(host.dpi_scale(), 2.0f));
     check(host.node(root)->physical_bounds == Rect{0, 0, 1600, 1200});
     check(host.node(ids[0])->physical_bounds ==
           scaled_rect(host.node(ids[0])->world_bounds, 192));
-    check(near(host.logical_to_physical(3.5f), 7.0f));
+    check(approximately(host.logical_to_physical(3.5f), 7.0f));
 
     auto root_style = sim.layout().node(root).style;
     root_style.paint.backdrop = static_cast<uint32_t>(WinBackdrop::Mica);
@@ -548,7 +553,7 @@ void test_spring_and_host_animation() {
     Win32NativeHost host;
     host.apply(sim.commit());
     check(host.node(panel_id)->visual_id != 0);
-    check(near(host.node(panel_id)->composite.opacity, 1.0f));
+    check(approximately(host.node(panel_id)->composite.opacity, 1.0f));
 
     host.animate(panel_id, PropertyId::Opacity, 0.25f);
     check(host.transitions().size() == 1);
@@ -556,17 +561,93 @@ void test_spring_and_host_animation() {
     check(host.transitions()[0].spring.target == 0.25f);
     const size_t active = host.step_animations(120);
     check(active == 0, "host spring remained active after one second");
-    check(near(host.node(panel_id)->composite.opacity, 0.25f));
+    check(approximately(host.node(panel_id)->composite.opacity, 0.25f));
     check(host.transitions()[0].spring.settled());
-    check(near(host.visuals()[0].opacity, 0.25f));
+    check(approximately(host.visuals()[0].opacity, 0.25f));
 
     host.animate(panel_id, PropertyId::Opacity, 1.0f);
     check(host.transitions()[0].spring.value == 0.25f);
     check(host.step_animations(120) == 0);
-    check(near(host.node(panel_id)->composite.opacity, 1.0f));
+    check(approximately(host.node(panel_id)->composite.opacity, 1.0f));
     host.clear_animations();
     check(host.transitions().empty());
 }
+
+#ifdef _WIN32
+void test_repaint_layer_pixels() {
+    Win32NativeHost host({.width = 100, .height = 80});
+    check(host.create_window(), "could not create Win32 render test window");
+    host.set_dpi(kWin32BaseDpi);
+    HWND window = static_cast<HWND>(host.native_window_handle());
+
+    RECT client{};
+    check(GetClientRect(window, &client) != 0);
+    check(client.right >= 96 && client.bottom >= 72);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = client.right;
+    info.bmiHeader.biHeight = -client.bottom;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bitmap_data = nullptr;
+    HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bitmap_data, nullptr, 0);
+    HDC dc = CreateCompatibleDC(nullptr);
+    check(bitmap != nullptr && bitmap_data != nullptr && dc != nullptr);
+    HGDIOBJ previous = SelectObject(dc, bitmap);
+    check(previous != nullptr && previous != HGDI_ERROR);
+
+    FrameArena arena(4096);
+    const auto add_view = [&](NodeId id, NodeId parent, Rect bounds, uint32_t color,
+                              uint8_t flags = 0) {
+        arena.push(make_create(arena, id, parent, kNoNode, id,
+                               PrimitiveKind::View, Role::Group, flags, ""));
+        arena.push(make_bounds(id, bounds));
+        auto paint = make_paint(id, color);
+        paint.payload.paint.radius = 0;
+        arena.push(paint);
+    };
+    add_view(1, kNoNode, {0, 0, 100, 80}, 0x0000ffff);
+    add_view(2, 1, {10, 10, 20, 20}, 0xff0000ff, BOUNDARY_REPAINT_LAYER);
+    add_view(3, 2, {0, 0, 10, 10}, 0x00ff00ff);
+    add_view(4, 1, {72, 36, 12, 12}, 0x00ff0080);
+    host.apply(arena.seal());
+
+    const auto render = [&] {
+        SendMessageW(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
+        GdiFlush();
+    };
+    const auto pixel = [&](int x, int y) {
+        return static_cast<const uint32_t*>(bitmap_data)[y * client.right + x] & 0x00ffffffu;
+    };
+    const auto composite = [&](float opacity) {
+        FrameArena update(1024);
+        auto op = make_composite(2, opacity);
+        op.payload.composite.tx = 32;
+        op.payload.composite.ty = 24;
+        update.push(op);
+        host.apply(update.seal());
+        render();
+    };
+
+    render();
+    check(pixel(14, 14) == 0x00ff00, "child was not rendered at its original position");
+    composite(0);
+    check(host.visuals()[0].opacity == 0);
+    check(pixel(14, 14) == 0x0000ff && pixel(46, 38) == 0x0000ff,
+          "zero opacity left pixels at the original or translated position");
+    composite(1);
+    check(pixel(14, 14) == 0x0000ff && pixel(46, 38) == 0x00ff00,
+          "translation did not move the repaint subtree");
+    composite(128.0f / 255.0f);
+    check(pixel(46, 38) == pixel(76, 40),
+          "overlapping primitives did not blend as one group");
+
+    SelectObject(dc, previous);
+    DeleteDC(dc);
+    DeleteObject(bitmap);
+}
+#endif
 
 void test_empty_frames() {
     Win32NativeHost host;
@@ -580,6 +661,9 @@ void test_empty_frames() {
 } // namespace
 
 int main() {
+    constexpr auto color = keel::ui::rgba8_from_rrggbbaa(0x1258b980);
+    static_assert(color.r == 0x12 && color.g == 0x58 &&
+                  color.b == 0xb9 && color.a == 0x80);
     test_role_and_primitive_mapping();
     test_utf8_to_utf16();
     test_dispatch_all_ops_and_owned_text();
@@ -588,6 +672,9 @@ int main() {
     test_keyed_reorder_and_removal();
     test_spring_and_host_animation();
     test_empty_frames();
+#ifdef _WIN32
+    test_repaint_layer_pixels();
+#endif
     std::cout << "test_ui_host_win32: PASS\n";
     return EXIT_SUCCESS;
 }
