@@ -106,6 +106,10 @@ function powReference(x, y) {
 }
 
 function verifyMath(wasm) {
+  assert.equal(floatBits(wasm.pow(0.6191169779940017, -1480.3761849972511)), 0x7feffffffffffffen)
+  assert.equal(floatBits(wasm.pow(0.6708813931222591, 1866.7395783264942)), 0x0000000000000001n)
+  assert.equal(floatBits(wasm.pow(32, -215)), 0x0000000000000000n)
+
   const unary = {
     sin: Math.sin, cos: Math.cos, tan: Math.tan,
     asin: Math.asin, acos: Math.acos, atan: Math.atan,

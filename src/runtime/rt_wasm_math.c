@@ -2,13 +2,12 @@
 #include <float.h>
 #include <stdint.h>
 
+#pragma STDC FP_CONTRACT OFF
+
 _Static_assert(FLT_RADIX == 2 && DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024 &&
                sizeof(double) == sizeof(uint64_t), "binary64 required");
 
 #define PI 0x1.921fb54442d18p+1
-#define LN2_HI 0x1.62e42fefa0000p-1
-#define LN2_LO 0x1.cf79abc9e3b3ap-40
-#define INV_LN2 0x1.71547652b82fep+0
 #define INF __builtin_inf()
 #define NAN_VALUE __builtin_nan("")
 #define HIDDEN_BIT (UINT64_C(1) << 52)
@@ -214,18 +213,6 @@ static double exp_minus_one_small(double x) {
     return x * p;
 }
 
-static double exp_parts(double hi, double lo) {
-    const double x = hi + lo;
-    if (x > 710.0) return INF;
-    if (x < -746.0) return 0.0;
-    if (x != x) return x;
-    const int k = (int)round(x * INV_LN2);
-    const double reduced = (hi - k * LN2_HI) + (lo - k * LN2_LO);
-    return scale_by_power_of_two(1.0 + exp_minus_one_small(reduced), k);
-}
-
-double exp(double x) { return exp_parts(x, 0.0); }
-
 typedef struct {
     double hi;
     double lo;
@@ -239,50 +226,115 @@ static double product_error(double x, double y, double product) {
     return ((xh * yh - product) + xh * yl + xl * yh) + xl * yl;
 }
 
-/* Evaluate log using 2*atanh((m-1)/(m+1)). Keeping the correction separate
- * lets pow multiply the logarithm without magnifying its rounding error. */
-static double_parts log_parts(double x) {
+static double_parts sum_parts(double a, double b) {
+    const double hi = a + b;
+    const double rounded_b = hi - a;
+    return (double_parts){hi, (a - (hi - rounded_b)) + (b - rounded_b)};
+}
+
+/* FastTwoSum for a high part and its smaller correction. */
+static double_parts renormalize(double a, double b) {
+    const double hi = a + b;
+    return (double_parts){hi, b - (hi - a)};
+}
+
+static double_parts add_parts(double_parts a, double_parts b) {
+    const double_parts sum = sum_parts(a.hi, b.hi);
+    return renormalize(sum.hi, sum.lo + (a.lo + b.lo));
+}
+
+static double_parts multiply_parts(double_parts a, double_parts b) {
+    const double hi = a.hi * b.hi;
+    return renormalize(hi, product_error(a.hi, b.hi, hi) + (a.hi * b.lo + a.lo * b.hi));
+}
+
+static double_parts divide_parts(double_parts a, double_parts b) {
+    const double hi = a.hi / b.hi;
+    const double product = hi * b.hi;
+    const double remainder = (a.hi - product) - product_error(hi, b.hi, product);
+    return renormalize(hi, (remainder + (a.lo - hi * b.lo)) / b.hi);
+}
+
+static const double_parts ln2 = {0x1.62e42fefa39efp-1, 0x1.abc9e3b39803fp-56};
+static const double_parts inv_ln2 = {0x1.71547652b82fep+0, 0x1.777d0ffda0d24p-56};
+
+/* ln(m) = 2*atanh((m-1)/(m+1)). Reduce m to [1/sqrt(2), sqrt(2)]
+ * so |t| <= 0.172 and the odd terms past t^39 are below double-double precision. */
+static double_parts log2_parts(double x) {
     normalized_double n = normalize(x);
     if (n.mantissa > 0x1.6a09e667f3bcdp+0) {
         n.mantissa *= 0.5;
         ++n.exponent;
     }
-    const double numerator = n.mantissa - 1.0;
-    const double denominator = n.mantissa + 1.0;
-    const double denominator_lo = (1.0 - denominator) + n.mantissa;
-    const double t = numerator / denominator;
-    const double product = t * denominator;
-    const double correction =
-        ((numerator - product) - product_error(t, denominator, product) - t * denominator_lo)
-        / denominator;
-    const double z = t * t;
-    double p = 0.0;
-    for (int k = 23; k >= 3; k -= 2) p = 1.0 / k + z * p;
-
-    const double scale = n.exponent * LN2_HI;
-    const double hi = scale + 2.0 * t;
-    return (double_parts){
-        hi, ((scale - hi) + 2.0 * t) + n.exponent * LN2_LO + 2.0 * (correction + t * z * p),
-    };
-}
-
-double log(double x) {
-    if (x == 0.0) return -INF;
-    if (x < 0.0 || x != x) return NAN_VALUE;
-    if (x == INF) return x;
-    const double_parts value = log_parts(x);
-    return value.hi + value.lo;
+    const double_parts exponent = {n.exponent, 0.0};
+    if (n.mantissa == 1.0) return exponent;
+    const double_parts t = divide_parts((double_parts){n.mantissa - 1.0, 0.0},
+                                        sum_parts(n.mantissa, 1.0));
+    const double_parts z = multiply_parts(t, t);
+    double_parts term = t, series = t;
+    for (int k = 3; k <= 39; k += 2) {
+        term = multiply_parts(term, z);
+        series = add_parts(series, divide_parts(term, (double_parts){k, 0.0}));
+    }
+    const double_parts log_mantissa = {2.0 * series.hi, 2.0 * series.lo};
+    return add_parts(exponent, multiply_parts(log_mantissa, inv_ln2));
 }
 
 double log2(double x) {
-    if (x > 0.0 && x < INF) {
-        const normalized_double n = normalize(x);
-        if (n.mantissa == 1.0) return n.exponent;
-    }
-    return log(x) * INV_LN2;
+    if (x == 0.0) return -INF;
+    if (x < 0.0 || x != x) return NAN_VALUE;
+    if (x == INF) return x;
+    return log2_parts(x).hi;
 }
 
+double log(double x) { return log2(x) * ln2.hi; }
+
 double log10(double x) { return log(x) * 0x1.bcb7b1526e50ep-2; }
+
+static double exp2_parts(double hi, double lo) {
+    if (hi > 1024.0) return INF;
+    if (hi < -1075.0) return 0.0;
+    const int k = (int)__builtin_roundeven(hi);
+    const double_parts r = multiply_parts(sum_parts(hi - k, lo), ln2);
+
+    /* Horner recurrence 1 + r*value/n for exp(r), with |r| <= ln(2)/2. */
+    double_parts value = {1.0, 0.0};
+    for (int n = 23; n >= 1; --n) {
+        const double product = r.hi * value.hi;
+        const double correction = product_error(r.hi, value.hi, product) +
+                                  (r.hi * value.lo + r.lo * value.hi);
+        const double quotient = product / n;
+        const double rounded_product = quotient * n;
+        const double remainder = (product - rounded_product) -
+                                 product_error(quotient, n, rounded_product);
+        const double head = 1.0 + quotient;
+        value = renormalize(head, ((1.0 - head) + quotient) + (remainder + correction) / n);
+    }
+    if (k > -1022 || (k == -1022 && value.hi >= 1.0)) {
+        return scale_by_power_of_two(value.hi, k);
+    }
+
+    /* Round directly in units of the minimum subnormal. At a halfway
+     * point the low part still determines which way to round. */
+    const double units = power_of_two(k + 1074);
+    const double scaled = value.hi * units;
+    double rounded = __builtin_roundeven(scaled);
+    const double delta = scaled - rounded;
+    if (fabs(delta) == 0.5 && delta * value.lo > 0.0) rounded += 2.0 * delta;
+    return rounded * 0x1p-1074;
+}
+
+static double exp_scaled(double x, double shift) {
+    if (x != x) return x;
+    if (x > 711.0) return INF;
+    if (x < -746.0) return 0.0;
+    const double hi = x * inv_ln2.hi;
+    const double lo = product_error(x, inv_ln2.hi, hi) + x * inv_ln2.lo;
+    /* The hyperbolic callers shift by -1 only when x > 22, so hi + shift is exact. */
+    return exp2_parts(hi + shift, lo);
+}
+
+double exp(double x) { return exp_scaled(x, 0.0); }
 
 double pow(double x, double y) {
     if (y == 0.0 || x == 1.0) return 1.0;
@@ -294,15 +346,14 @@ double pow(double x, double y) {
     }
     const int negative_base = (int)(as_bits(x) >> 63);
     const int integer = trunc(y) == y;
-    const int odd = negative_base && integer && b < 0x1p53 && ((uint64_t)b & 1);
+    const int odd = negative_base && integer && trunc(0.5 * b) != 0.5 * b;
     const double sign = odd ? -1.0 : 1.0;
     if (a == 0.0 || a == INF) return sign * ((a == INF) == (y > 0.0) ? INF : 0.0);
     if (negative_base && !integer) return NAN_VALUE;
     if (a == 1.0 || y == 1.0) return sign * a;
     if (b > 0x1p64) return (a > 1.0) == (y > 0.0) ? INF : 0.0;
-    const double_parts value = log_parts(a);
-    const double hi = value.hi * y;
-    return sign * exp_parts(hi, product_error(value.hi, y, hi) + value.lo * y);
+    const double_parts exponent = multiply_parts(log2_parts(a), (double_parts){y, 0.0});
+    return sign * exp2_parts(exponent.hi, exponent.lo);
 }
 
 double cbrt(double x) {
@@ -331,14 +382,14 @@ double hypot(double x, double y) {
 
 double sinh(double x) {
     const double a = fabs(x);
-    if (a > 22.0) return copysign(exp_parts(a, -LN2_HI - LN2_LO), x);
+    if (a > 22.0) return copysign(exp_scaled(a, -1.0), x);
     const double t = a <= 0.5 ? exp_minus_one_small(a) : exp(a) - 1.0;
     return copysign(0.5 * (t + t / (1.0 + t)), x);
 }
 
 double cosh(double x) {
     const double a = fabs(x);
-    if (a > 22.0) return exp_parts(a, -LN2_HI - LN2_LO);
+    if (a > 22.0) return exp_scaled(a, -1.0);
     const double t = exp(a);
     return 0.5 * (t + 1.0 / t);
 }
