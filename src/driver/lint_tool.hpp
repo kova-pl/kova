@@ -1574,6 +1574,36 @@ inline ProgressiveRuleMeta progressive_rule_meta(std::string_view rule) {
                 "`keelc lint --update-baseline`.",
                 ""};
     }
+    if (rule == "ui-max-nesting-depth") {
+        return {"ui",
+                "Extract the nested subtree into a named private `@view` helper so "
+                "each function stays shallow and reviewable.",
+                "@view"};
+    }
+    if (rule == "ui-inline-complex-compute") {
+        return {"ui",
+                "Hoist the match or loop into a `let xxx = memo(|| ...)` binding at "
+                "the top of the `@view` function.",
+                "memo"};
+    }
+    if (rule == "ui-non-void-handler") {
+        return {"ui",
+                "Event handlers must return `void`; move blocking guards into a "
+                "reactive `Rx[bool]` property.",
+                "Rx[bool]"};
+    }
+    if (rule == "ui-missing-list-key") {
+        return {"ui",
+                "Render dynamic collections through `Each` or `VirtualList` and "
+                "provide a stable `key:` field.",
+                "key"};
+    }
+    if (rule == "ui-suspending-view") {
+        return {"ui",
+                "`@view` functions must stay synchronous; move suspending or I/O "
+                "work into a non-view task and publish results through a signal.",
+                "@view"};
+    }
     return {"correctness", "", ""};
 }
 
@@ -1723,6 +1753,490 @@ inline bool has_any_allocation(const SourceFileModel& model,
         if (body_has_token(model, symbol, token)) return true;
     }
     return false;
+}
+
+// ── RFC-0003 UI static gates ────────────────────────────────────────────────
+//
+// The UI pass is entirely source-driven so it behaves identically with or
+// without a semantic snapshot. The snapshot only enriches `ui-suspending-view`
+// with `may_suspend` facts inferred by Stage-1. Files that declare no
+// `@view` function and no `*Props` struct return before tokenization.
+
+struct UiToken {
+    std::string text;
+    std::size_t offset = 0;
+    int line = 1;
+    int col = 1;
+};
+
+struct UiLiteral {
+    std::size_t open = 0;
+    std::size_t close = 0;
+    std::size_t name_index = 0;
+    std::string name;
+    int depth = 0;
+};
+
+struct UiField {
+    std::size_t name_index = 0;
+    std::size_t value_begin = 0;
+    std::size_t value_end = 0;
+    std::string name;
+};
+
+inline bool ui_ident_start(char ch) {
+    const auto byte = static_cast<unsigned char>(ch);
+    return std::isalpha(byte) || ch == '_';
+}
+
+inline bool ui_ident_char(char ch) {
+    const auto byte = static_cast<unsigned char>(ch);
+    return std::isalnum(byte) || ch == '_';
+}
+
+inline bool ui_identifier(const UiToken& token) {
+    return !token.text.empty() && ui_ident_start(token.text.front());
+}
+
+inline bool ui_ends_with(std::string_view value, std::string_view suffix) {
+    return value.size() >= suffix.size() &&
+        value.substr(value.size() - suffix.size()) == suffix;
+}
+
+inline std::vector<UiToken> ui_tokenize(const SourceFileModel& model) {
+    std::vector<UiToken> tokens;
+    const auto& text = model.sanitized;
+    int line = 1;
+    std::size_t line_start = 0;
+    for (std::size_t i = 0; i < text.size();) {
+        const char ch = text[i];
+        if (ch == '\n') {
+            ++line;
+            ++i;
+            line_start = i;
+            continue;
+        }
+        if (std::isspace(static_cast<unsigned char>(ch))) {
+            ++i;
+            continue;
+        }
+        const int col = static_cast<int>(i - line_start) + 1;
+        if (ui_ident_start(ch)) {
+            const auto begin = i;
+            while (i < text.size() && ui_ident_char(text[i])) ++i;
+            tokens.push_back(UiToken{text.substr(begin, i - begin), begin, line, col});
+            continue;
+        }
+        if (std::isdigit(static_cast<unsigned char>(ch))) {
+            const auto begin = i;
+            while (i < text.size() &&
+                   (ui_ident_char(text[i]) || text[i] == '.')) {
+                ++i;
+            }
+            tokens.push_back(UiToken{text.substr(begin, i - begin), begin, line, col});
+            continue;
+        }
+        static constexpr std::string_view multi[] = {
+            "->", "..", "||", "&&", "=>", "::", "==", "!=", "<=", ">=",
+        };
+        bool matched = false;
+        for (const auto candidate : multi) {
+            if (text.compare(i, candidate.size(), candidate) != 0) continue;
+            tokens.push_back(UiToken{std::string(candidate), i, line, col});
+            i += candidate.size();
+            matched = true;
+            break;
+        }
+        if (matched) continue;
+        tokens.push_back(UiToken{std::string(1, ch), i, line, col});
+        ++i;
+    }
+    return tokens;
+}
+
+inline std::size_t ui_match_delimiter(const std::vector<UiToken>& tokens,
+                                      std::size_t open) {
+    int depth = 0;
+    for (std::size_t i = open; i < tokens.size(); ++i) {
+        const auto& text = tokens[i].text;
+        if (text == "{" || text == "[" || text == "(") {
+            ++depth;
+        } else if (text == "}" || text == "]" || text == ")") {
+            if (depth > 0) --depth;
+            if (depth == 0) return i;
+        }
+    }
+    return tokens.size();
+}
+
+inline std::size_t ui_match_delimiter_backward(const std::vector<UiToken>& tokens,
+                                               std::size_t close) {
+    int depth = 0;
+    for (std::size_t i = close + 1; i > 0; --i) {
+        const auto& text = tokens[i - 1].text;
+        if (text == "}" || text == "]" || text == ")") {
+            ++depth;
+        } else if (text == "{" || text == "[" || text == "(") {
+            --depth;
+            if (depth == 0) return i - 1;
+        }
+    }
+    return tokens.size();
+}
+
+inline bool ui_is_props_literal(const std::vector<UiToken>& tokens,
+                                std::size_t open) {
+    if (open >= tokens.size() || tokens[open].text != "{") return false;
+    if (open == 0) return false;
+    std::size_t name = open - 1;
+    if (tokens[name].text == "]") {
+        int depth = 0;
+        while (true) {
+            if (tokens[name].text == "]") {
+                ++depth;
+            } else if (tokens[name].text == "[") {
+                --depth;
+                if (depth == 0) break;
+            }
+            if (name == 0) return false;
+            --name;
+        }
+        if (name == 0) return false;
+        --name;
+    }
+    if (!ui_identifier(tokens[name])) return false;
+    if (!ui_ends_with(tokens[name].text, "Props")) return false;
+    if (name == 0) return false;
+    const auto& previous = tokens[name - 1].text;
+    return previous == "(" || previous == "[" || previous == "," ||
+        previous == "=" || previous == ":" || previous == "{" ||
+        previous == "return" || previous == "=>";
+}
+
+inline std::vector<UiLiteral> ui_props_literals(const std::vector<UiToken>& tokens,
+                                                std::size_t begin,
+                                                std::size_t end) {
+    std::vector<UiLiteral> literals;
+    for (std::size_t i = begin; i < end && i < tokens.size(); ++i) {
+        if (!ui_is_props_literal(tokens, i)) continue;
+        const auto close = ui_match_delimiter(tokens, i);
+        if (close >= tokens.size() || close > end) continue;
+        std::size_t name_index = i - 1;
+        if (tokens[name_index].text == "]") {
+            const auto bracket = ui_match_delimiter_backward(tokens, name_index);
+            if (bracket >= tokens.size() || bracket == 0) continue;
+            name_index = bracket - 1;
+        }
+        if (name_index == 0) continue;
+        UiLiteral literal;
+        literal.open = i;
+        literal.close = close;
+        literal.name_index = name_index;
+        literal.name = tokens[literal.name_index].text;
+        literals.push_back(std::move(literal));
+    }
+    std::vector<UiLiteral> stack;
+    for (auto& literal : literals) {
+        while (!stack.empty() && stack.back().close < literal.open) stack.pop_back();
+        literal.depth = static_cast<int>(stack.size()) + 1;
+        stack.push_back(literal);
+    }
+    return literals;
+}
+
+inline void ui_collect_fields(const std::vector<UiToken>& tokens,
+                              const UiLiteral& literal,
+                              std::vector<UiField>& fields) {
+    const auto add = [&](std::size_t start, std::size_t end) {
+        if (start > end || start >= tokens.size()) return;
+        while (start <= end &&
+               (tokens[start].text == "pub" || tokens[start].text == "mut" ||
+                tokens[start].text == "own")) {
+            ++start;
+        }
+        if (start > end || start >= tokens.size()) return;
+        if (tokens[start].text == "..") return;
+        if (!ui_identifier(tokens[start])) return;
+        UiField field;
+        field.name_index = start;
+        field.name = tokens[start].text;
+        if (start + 1 <= end && tokens[start + 1].text == ":") {
+            field.value_begin = start + 2;
+            field.value_end = end;
+        } else {
+            field.value_begin = start;
+            field.value_end = start;
+        }
+        fields.push_back(std::move(field));
+    };
+    int depth = 0;
+    std::size_t segment = literal.open + 1;
+    for (std::size_t i = literal.open + 1; i < literal.close; ++i) {
+        const auto& text = tokens[i].text;
+        if (depth == 0 && text == ",") {
+            add(segment, i - 1);
+            segment = i + 1;
+            continue;
+        }
+        if (text == "{" || text == "[" || text == "(") {
+            ++depth;
+        } else if (text == "}" || text == "]" || text == ")") {
+            if (depth > 0) --depth;
+        }
+    }
+    add(segment, literal.close - 1);
+}
+
+inline bool ui_field_named(const std::vector<UiField>& fields,
+                           std::string_view name) {
+    return std::ranges::any_of(fields, [&](const UiField& field) {
+        return field.name == name;
+    });
+}
+
+inline std::optional<std::size_t> ui_find_top_level(
+    const std::vector<UiToken>& tokens, std::size_t begin, std::size_t end,
+    std::string_view text) {
+    if (begin > end || end >= tokens.size()) return std::nullopt;
+    int depth = 0;
+    for (std::size_t i = begin; i <= end; ++i) {
+        if (depth == 0 && tokens[i].text == text) return i;
+        const auto& token = tokens[i].text;
+        if (token == "{" || token == "[" || token == "(") {
+            ++depth;
+        } else if (token == "}" || token == "]" || token == ")") {
+            if (depth > 0) --depth;
+        }
+    }
+    return std::nullopt;
+}
+
+inline std::optional<std::size_t> ui_find_any(
+    const std::vector<UiToken>& tokens, std::size_t begin, std::size_t end,
+    std::string_view text) {
+    if (begin > end || end >= tokens.size()) return std::nullopt;
+    for (std::size_t i = begin; i <= end; ++i) {
+        if (tokens[i].text == text) return i;
+    }
+    return std::nullopt;
+}
+
+inline Stage1Lint make_ui_lint(const SourceFileModel& model,
+                               std::string rule,
+                               std::string code,
+                               std::string message,
+                               const UiToken& token,
+                               std::size_t length) {
+    Stage1Lint lint;
+    lint.rule = std::move(rule);
+    lint.code = std::move(code);
+    lint.severity = "warning";
+    lint.message = std::move(message);
+    lint.file = model.path;
+    lint.offset = static_cast<int64_t>(token.offset);
+    lint.length = static_cast<int64_t>(std::max<std::size_t>(1, length));
+    lint.line = token.line;
+    lint.col = token.col;
+    lint.end_line = token.line;
+    lint.end_col = token.col + static_cast<int>(lint.length);
+    return lint;
+}
+
+inline bool ui_keyed_list_literal(std::string_view name) {
+    return name == "EachProps" || name == "VirtualListProps";
+}
+
+inline const UiLiteral* ui_innermost_literal(const std::vector<UiLiteral>& literals,
+                                             std::size_t token) {
+    const UiLiteral* best = nullptr;
+    for (const auto& literal : literals) {
+        if (token <= literal.open || token >= literal.close) continue;
+        if (!best || literal.close - literal.open < best->close - best->open) {
+            best = &literal;
+        }
+    }
+    return best;
+}
+
+inline void ui_check_handler_fields(const SourceFileModel& model,
+                                    const std::vector<UiToken>& tokens,
+                                    const UiLiteral& literal,
+                                    std::vector<Stage1Lint>& lints) {
+    std::vector<UiField> fields;
+    ui_collect_fields(tokens, literal, fields);
+    for (const auto& field : fields) {
+        if (!field.name.starts_with("on_")) continue;
+        const auto arrow = ui_find_top_level(tokens, field.value_begin,
+                                             field.value_end, "->");
+        if (!arrow || *arrow + 1 > field.value_end) continue;
+        const auto& result = tokens[*arrow + 1].text;
+        if (result == "void") continue;
+        lints.push_back(make_ui_lint(
+            model, "ui-non-void-handler", "W1222",
+            "`" + field.name + "` returns `" + result +
+                "`; event handlers must return `void`. Move blocking guards into a "
+                "reactive `Rx[bool]` property such as `can_pop`.",
+            tokens[field.name_index], field.name.size()));
+    }
+}
+
+inline void ui_lints_for(const SourceFileModel& model,
+                         const Stage1Snapshot* snapshot,
+                         std::vector<Stage1Lint>& lints) {
+    bool has_view = false;
+    bool has_props_struct = false;
+    for (const auto& symbol : model.symbols) {
+        if (symbol.kind == "fn" && model.symbol_has_annotation(symbol, "view")) {
+            has_view = true;
+        } else if (symbol.kind == "struct" && ui_ends_with(symbol.name, "Props")) {
+            has_props_struct = true;
+        }
+    }
+    if (!has_view && !has_props_struct) return;
+
+    const auto tokens = ui_tokenize(model);
+    if (tokens.empty()) return;
+    const auto index_of = [&](std::size_t offset) {
+        return static_cast<std::size_t>(
+            std::lower_bound(tokens.begin(), tokens.end(), offset,
+                             [](const UiToken& token, std::size_t value) {
+                                 return token.offset < value;
+                             }) - tokens.begin());
+    };
+
+    // Handler contracts apply to the struct declaration itself as well as to
+    // call-site literals, so inspect `*Props` declarations before bailing out
+    // for files that only declare the contract.
+    for (const auto& symbol : model.symbols) {
+        if (symbol.kind != "struct" || !ui_ends_with(symbol.name, "Props")) continue;
+        const auto begin = index_of(symbol.start_offset);
+        const auto end = index_of(symbol.end_offset);
+        for (std::size_t i = begin; i < end && i < tokens.size(); ++i) {
+            if (tokens[i].text != "{") continue;
+            const auto close = ui_match_delimiter(tokens, i);
+            if (close >= tokens.size() || close > end) continue;
+            UiLiteral declaration;
+            declaration.open = i;
+            declaration.close = close;
+            declaration.name = symbol.name;
+            ui_check_handler_fields(model, tokens, declaration, lints);
+            break;
+        }
+    }
+    if (!has_view) return;
+
+    std::set<std::string> suspending;
+    if (snapshot) {
+        for (const auto& effect : snapshot->inferred_effects) {
+            if (!effect.may_suspend) continue;
+            auto name = effect.function;
+            const auto separator = name.find_last_of(".:");
+            if (separator != std::string::npos) name = name.substr(separator + 1);
+            suspending.insert(std::move(name));
+        }
+    }
+    for (const auto& symbol : model.symbols) {
+        if (symbol.kind == "fn" && model.symbol_has_annotation(symbol, "may_suspend")) {
+            suspending.insert(symbol.name);
+        }
+    }
+
+    for (const auto& symbol : model.symbols) {
+        if (symbol.kind != "fn" || !model.symbol_has_annotation(symbol, "view")) continue;
+        const auto begin = index_of(symbol.start_offset);
+        const auto end = index_of(symbol.end_offset);
+        if (begin >= end) continue;
+        const auto literals = ui_props_literals(tokens, begin, end);
+
+        for (const auto& literal : literals) {
+            if (literal.depth > 4) {
+                lints.push_back(make_ui_lint(
+                    model, "ui-max-nesting-depth", "W1220",
+                    "View nesting depth " + std::to_string(literal.depth) +
+                        " exceeds 4; extract a named private `@view` helper function.",
+                    tokens[literal.name_index], literal.name.size()));
+            }
+            std::vector<UiField> fields;
+            ui_collect_fields(tokens, literal, fields);
+            if (ui_keyed_list_literal(literal.name) &&
+                !ui_field_named(fields, "key")) {
+                lints.push_back(make_ui_lint(
+                    model, "ui-missing-list-key", "W1223",
+                    "`" + literal.name + "` requires a stable `key:` field so "
+                        "dynamic lists rebuild by identity.",
+                    tokens[literal.name_index], literal.name.size()));
+            }
+            for (const auto& field : fields) {
+                if (field.name == "children" && field.value_begin <= field.value_end) {
+                    for (const std::string_view loop : {"for", "while"}) {
+                        const auto found = ui_find_any(tokens, field.value_begin,
+                                                      field.value_end, loop);
+                        if (!found || ui_keyed_list_literal(literal.name)) continue;
+                        lints.push_back(make_ui_lint(
+                            model, "ui-missing-list-key", "W1223",
+                            "Loop-built `children` has no stable key; use `Each` or "
+                            "`VirtualList` with a `key:` field.",
+                            tokens[*found], loop.size()));
+                        break;
+                    }
+                }
+                if (field.value_begin > field.value_end) continue;
+                if (!field.name.starts_with("on_")) {
+                    for (const std::string_view compute : {"match", "for", "while"}) {
+                        const auto found = ui_find_top_level(
+                            tokens, field.value_begin, field.value_end, compute);
+                        if (!found) continue;
+                        lints.push_back(make_ui_lint(
+                            model, "ui-inline-complex-compute", "W1221",
+                            "Inline `" + std::string(compute) +
+                                "` in a Props field; hoist it to "
+                                "`let xxx = memo(|| ...)` at the top of the `@view` function.",
+                            tokens[*found], compute.size()));
+                        break;
+                    }
+                }
+            }
+            ui_check_handler_fields(model, tokens, literal, lints);
+        }
+
+        for (std::size_t i = begin; i < end && i < tokens.size(); ++i) {
+            if (tokens[i].text != "." || i + 2 >= end) continue;
+            if (tokens[i + 1].text != "map" || tokens[i + 2].text != "(") continue;
+            const auto* literal = ui_innermost_literal(literals, i);
+            bool keyed = false;
+            if (literal && ui_keyed_list_literal(literal->name)) {
+                std::vector<UiField> fields;
+                ui_collect_fields(tokens, *literal, fields);
+                keyed = ui_field_named(fields, "key");
+            }
+            if (keyed) continue;
+            lints.push_back(make_ui_lint(
+                model, "ui-missing-list-key", "W1223",
+                "Dynamic `.map(...)` inside `@view` has no stable identity; use "
+                "`Each` or `VirtualList` with a `key:` field.",
+                tokens[i + 1], 3));
+        }
+
+        std::set<std::size_t> suspending_reported;
+        for (std::size_t i = begin; i < end && i < tokens.size(); ++i) {
+            const auto& token = tokens[i];
+            const auto next_is_call = i + 1 < end && tokens[i + 1].text == "(";
+            const bool known = next_is_call &&
+                (suspending.contains(token.text) || token.text == "sleep");
+            const bool io_call = i + 1 < end && tokens[i + 1].text == "." &&
+                (token.text == "http" || token.text == "fs" || token.text == "sql");
+            const bool await = token.text == "await";
+            const bool annotated = token.text == "@" && i + 1 < end &&
+                tokens[i + 1].text == "may_suspend";
+            if (!known && !io_call && !await && !annotated) continue;
+            if (!suspending_reported.insert(token.offset).second) continue;
+            lints.push_back(make_ui_lint(
+                model, "ui-suspending-view", "W1224",
+                "`@view` functions must not suspend or block; move `" + token.text +
+                    "` into a non-view task and update the view through a signal.",
+                token, token.text.size()));
+        }
+    }
 }
 
 inline const Stage1Symbol* resolved_function(const Stage1Snapshot& snapshot,
@@ -1970,6 +2484,7 @@ inline std::vector<Stage1Lint> progressive_lints_for(const SourceFileModel& mode
                 symbol.start_line, 1));
         }
     }
+    ui_lints_for(model, snapshot, lints);
     return lints;
 }
 
