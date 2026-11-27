@@ -205,6 +205,7 @@ struct keel_exec_rec {
     const keel_exec_scheduler_ops_t* scheduler_ops;
     keel_switch_observer_t observer;
     void* observer_arg;
+    keel_cleanup_node_t* cleanup_top;
     keel_scope_stacks_t scopes;
     keel_isolation_state_t isolation;
     keel_wake_target_t park_target;
@@ -231,6 +232,14 @@ _Static_assert(offsetof(keel_exec_rec_t, machine) == 0, "legacy coroutine view")
 _Static_assert(offsetof(keel_machine_ctx_t, coro) == 0, "legacy coroutine view");
 
 static KEEL_THREAD_LOCAL keel_exec_rec_t* bound_rec;
+static KEEL_THREAD_LOCAL keel_context_frame_t thread_frame;
+static KEEL_THREAD_LOCAL keel_context_frame_t* thread_frame_current;
+
+keel_exec_rec_t* keel_carrier_bound(void) { return bound_rec; }
+
+keel_cleanup_node_t** keel_carrier_cleanup_slot(keel_exec_rec_t* rec) {
+    return &rec->cleanup_top;
+}
 
 static keel_exec_rec_t* exec_alloc(bool coroutine) {
     keel_exec_rec_t* rec = calloc(1, sizeof(*rec));
@@ -403,9 +412,7 @@ static keel_carrier_waker_t carrier_arm(keel_exec_rec_t* rec) {
 
 static bool carrier_park(keel_exec_rec_t* rec, keel_carrier_waker_t waker, uint64_t deadline_ns) {
     if (waker.ops != &episode_ops || waker.target->carrier != rec) return false;
-    if (rec->coroutine && rec->isolation.isolation_top) {
-        keel_rt_fatal_trap("cannot suspend a carrier inside an active trap isolation boundary");
-    }
+    if (rec->isolation.in_trap_handler) keel_rt_fatal_trap("ErrorManager.decide cannot suspend");
     keel_os_mutex_lock(&rec->gate);
     if (!episode_matches(rec, waker.target) || rec->phase != KEEL_CARRIER_PARKING) {
         keel_os_mutex_unlock(&rec->gate);
@@ -445,7 +452,11 @@ static void carrier_disarm(keel_exec_rec_t* rec, keel_carrier_waker_t waker) {
     if (armed) target_release(waker.target);
 }
 
-static keel_context_frame_t** carrier_frame_slot(keel_exec_rec_t* rec) { return &rec->frame; }
+static keel_context_frame_t** carrier_frame_slot(keel_exec_rec_t* rec) {
+    if (bound_rec) return &rec->frame;
+    if (!thread_frame_current) thread_frame_current = &thread_frame;
+    return &thread_frame_current;
+}
 
 static const keel_carrier_hooks_t thread_hooks = {
     carrier_arm, carrier_park, carrier_disarm, carrier_frame_slot, false,
@@ -517,8 +528,7 @@ keel_current_carrier_t keel_current_carrier(void) {
 }
 
 keel_context_frame_t** keel_current_frame_slot(void) {
-    keel_current_carrier_t current = keel_current_carrier();
-    return current.hooks->current_frame_slot(current.carrier);
+    return carrier_frame_slot(bound_rec);
 }
 
 keel_context_frame_t* keel_current_frame(void) { return *keel_current_frame_slot(); }
@@ -825,8 +835,7 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
     bool ready = true;
     if (rec->phase == KEEL_CARRIER_PARKING && !rec->pending_wake) {
         if (!rec->deadline_ns || keel_monotonic_now_ns() < rec->deadline_ns) {
-            if (rec->freeze_eligible && rec->on_shared_stack && rec->freeze_pin_depth == 0 &&
-                !rec->isolation.isolation_top) {
+            if (rec->freeze_eligible && rec->on_shared_stack && rec->freeze_pin_depth == 0) {
                 (void)freeze_record(rec);
             } else if (rec->stack && !rec->on_shared_stack && reclaim_on_park_enabled()) {
                 void* sp = keel_stack_sp(&rec->machine);
@@ -846,8 +855,7 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
          * the shared fixed-VA stack while another task can be dispatched over
          * it. Freeze inline before publishing READY; if the copy is impossible
          * the scheduler promotes it off *shared instead. */
-        if (rec->freeze_eligible && rec->on_shared_stack && rec->freeze_pin_depth == 0 &&
-            !rec->isolation.isolation_top) {
+        if (rec->freeze_eligible && rec->on_shared_stack && rec->freeze_pin_depth == 0) {
             (void)freeze_record(rec);
         }
         rec->phase = KEEL_CARRIER_READY;
@@ -860,9 +868,7 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
 void keel_carrier_yield(void) {
     keel_exec_rec_t* rec = bound_rec;
     if (!rec || !rec->coroutine) return;
-    if (rec->isolation.isolation_top) {
-        keel_rt_fatal_trap("cannot suspend a carrier inside an active trap isolation boundary");
-    }
+    if (rec->isolation.in_trap_handler) keel_rt_fatal_trap("ErrorManager.decide cannot suspend");
     keel_os_mutex_lock(&rec->gate);
     bool running = rec->phase == KEEL_CARRIER_RUNNING;
     keel_os_mutex_unlock(&rec->gate);

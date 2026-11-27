@@ -7,6 +7,10 @@
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#endif
 #endif
 
 #if defined(__has_feature)
@@ -459,4 +463,161 @@ void keel_stack_switch(keel_machine_ctx_t* from, keel_machine_ctx_t* to, bool ex
     keel_ctx_switch(&from->coro.ctx, &to->coro.ctx);
     keel_stack_first_entry(from);
 #endif
+}
+
+/* A trap resumes the live isolation caller at the instruction after its save.
+ * Keep the return address out of the x86 stack slot that later calls reuse. */
+#if defined(_WIN32)
+_Noreturn void keel_trap_restore_regs(keel_trap_regs_t* regs) {
+    RtlRestoreContext(regs, NULL);
+    abort();
+}
+#elif defined(__x86_64__)
+_Static_assert(offsetof(keel_trap_regs_t, pc) == 56, "SysV trap PC offset");
+_Static_assert(offsetof(keel_trap_regs_t, mxcsr) == 64, "SysV trap MXCSR offset");
+_Static_assert(offsetof(keel_trap_regs_t, x87_control) == 68, "SysV trap x87 offset");
+
+__attribute__((noinline, naked))
+int keel_trap_save_regs(keel_trap_regs_t* regs __attribute__((unused))) {
+    __asm__ volatile(
+        "leaq 8(%rsp), %rax\n\t"
+        "movq %rax, 0(%rdi)\n\t"
+        "movq %rbx, 8(%rdi)\n\t"
+        "movq %rbp, 16(%rdi)\n\t"
+        "movq %r12, 24(%rdi)\n\t"
+        "movq %r13, 32(%rdi)\n\t"
+        "movq %r14, 40(%rdi)\n\t"
+        "movq %r15, 48(%rdi)\n\t"
+        "movq (%rsp), %rax\n\t"
+        "movq %rax, 56(%rdi)\n\t"
+        "stmxcsr 64(%rdi)\n\t"
+        "fnstcw 68(%rdi)\n\t"
+        "xorl %eax, %eax\n\t"
+        "ret\n\t");
+}
+
+__attribute__((noinline, naked))
+_Noreturn void keel_trap_restore_regs(keel_trap_regs_t* regs __attribute__((unused))) {
+    __asm__ volatile(
+        "ldmxcsr 64(%rdi)\n\t"
+        "fldcw 68(%rdi)\n\t"
+        "movq 0(%rdi), %rsp\n\t"
+        "movq 8(%rdi), %rbx\n\t"
+        "movq 16(%rdi), %rbp\n\t"
+        "movq 24(%rdi), %r12\n\t"
+        "movq 32(%rdi), %r13\n\t"
+        "movq 40(%rdi), %r14\n\t"
+        "movq 48(%rdi), %r15\n\t"
+        "movl $1, %eax\n\t"
+        "jmp *56(%rdi)\n\t");
+}
+#else
+_Static_assert(offsetof(keel_trap_regs_t, fpcr) == 168, "AAPCS64 trap FPCR offset");
+_Static_assert(offsetof(keel_trap_regs_t, fpsr) == 176, "AAPCS64 trap FPSR offset");
+
+__attribute__((noinline, naked))
+int keel_trap_save_regs(keel_trap_regs_t* regs __attribute__((unused))) {
+    __asm__ volatile(
+        "stp x19, x20, [x0, #0]\n\t"
+        "stp x21, x22, [x0, #16]\n\t"
+        "stp x23, x24, [x0, #32]\n\t"
+        "stp x25, x26, [x0, #48]\n\t"
+        "stp x27, x28, [x0, #64]\n\t"
+        "stp x29, x30, [x0, #80]\n\t"
+        "mov x9, sp\n\t"
+        "str x9, [x0, #96]\n\t"
+        "stp d8, d9, [x0, #104]\n\t"
+        "stp d10, d11, [x0, #120]\n\t"
+        "stp d12, d13, [x0, #136]\n\t"
+        "stp d14, d15, [x0, #152]\n\t"
+        "mrs x9, fpcr\n\t"
+        "mrs x10, fpsr\n\t"
+        "stp x9, x10, [x0, #168]\n\t"
+        "mov w0, #0\n\t"
+        "ret\n\t");
+}
+
+__attribute__((noinline, naked))
+_Noreturn void keel_trap_restore_regs(keel_trap_regs_t* regs __attribute__((unused))) {
+    __asm__ volatile(
+        "ldp x9, x10, [x0, #168]\n\t"
+        "msr fpcr, x9\n\t"
+        "msr fpsr, x10\n\t"
+        "ldp x19, x20, [x0, #0]\n\t"
+        "ldp x21, x22, [x0, #16]\n\t"
+        "ldp x23, x24, [x0, #32]\n\t"
+        "ldp x25, x26, [x0, #48]\n\t"
+        "ldp x27, x28, [x0, #64]\n\t"
+        "ldp x29, x30, [x0, #80]\n\t"
+        "ldr x9, [x0, #96]\n\t"
+        "mov sp, x9\n\t"
+        "ldp d8, d9, [x0, #104]\n\t"
+        "ldp d10, d11, [x0, #120]\n\t"
+        "ldp d12, d13, [x0, #136]\n\t"
+        "ldp d14, d15, [x0, #152]\n\t"
+        "mov w0, #1\n\t"
+        "ret\n\t");
+}
+#endif
+
+typedef struct {
+    uintptr_t prev;
+    uintptr_t pc;
+} keel_trap_fp_record_t;
+
+static uintptr_t trap_raw_pc(uintptr_t pc) {
+#if defined(__arm64e__)
+    return (uintptr_t)__builtin_ptrauth_strip((void*)pc, 0);
+#else
+    return pc;
+#endif
+}
+
+static bool trap_read_frame(uintptr_t fp, uintptr_t low, uintptr_t high,
+                            keel_trap_fp_record_t* record) {
+    if (!fp || fp % _Alignof(keel_trap_fp_record_t)) return false;
+    if (high) {
+        if (fp < low || fp > high || high - fp < sizeof(*record)) return false;
+        memcpy(record, (const void*)fp, sizeof(*record));
+        return true;
+    }
+#if defined(__linux__)
+    /* The raw OS thread may never have registered its stack. A bounded
+     * kernel copy validates readability without allocating stack metadata. */
+    struct iovec local = {record, sizeof(*record)};
+    struct iovec remote = {(void*)fp, sizeof(*record)};
+    return syscall(SYS_process_vm_readv, getpid(), &local, 1UL, &remote, 1UL, 0UL) ==
+           (ssize_t)sizeof(*record);
+#else
+    return false;
+#endif
+}
+
+void keel_trap_capture_pcs(keel_trap_info_t* info, uintptr_t fp, uintptr_t pc) {
+    if (pc) info->pcs[info->pc_count++] = trap_raw_pc(pc);
+    if (!fp) return;
+
+    keel_machine_ctx_t stack = {0};
+    keel_carrier_copy_stack_bounds(&stack);
+    uintptr_t low = (uintptr_t)stack.stack_bottom;
+    uintptr_t high = low + stack.stack_bytes;
+#if defined(__APPLE__)
+    if (!high) {
+        high = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+        low = high - pthread_get_stacksize_np(pthread_self());
+    }
+#elif defined(_WIN32)
+    const NT_TIB* tib = (const NT_TIB*)NtCurrentTeb();
+    low = (uintptr_t)tib->StackLimit;
+    high = (uintptr_t)tib->StackBase;
+#endif
+    keel_trap_fp_record_t record;
+    if (!trap_read_frame(fp, low, high, &record)) return;
+    while (info->pc_count < sizeof(info->pcs) / sizeof(info->pcs[0])) {
+        uintptr_t next = record.prev;
+        if (next <= fp || next - fp > KEEL_CORO_STACK_SIZE) break;
+        if (!trap_read_frame(next, low, high, &record) || !record.pc) break;
+        info->pcs[info->pc_count++] = trap_raw_pc(record.pc);
+        fp = next;
+    }
 }

@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <functional>
 #include <semaphore>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -495,6 +496,99 @@ void test_forced_migration(keel_ws_sched_t* ws) {
     require(migration.resumed == other_workers[0].id && keel_ws_sched_stats(ws).steal_count > 0,
             "no task moved from the original deque to the thief");
     check_drained(keel_ws_sched_stats(ws), 5);
+}
+
+struct IsolatedMigration {
+    keel_ws_sched_t* scheduler;
+    keel_mpmc_chan_t* channel;
+    BlockWorker owner_blocker;
+    std::thread::id before, after;
+    std::array<int, 4> order{};
+    size_t count{};
+};
+
+struct MigrationCleanup {
+    IsolatedMigration* test;
+    int id;
+};
+
+void record_migration_cleanup(void* arg, keel_cleanup_reason_t reason) {
+    auto& cleanup = *static_cast<MigrationCleanup*>(arg);
+    auto& test = *cleanup.test;
+    require(test.count < test.order.size(), "cleanup ran more than once");
+    require(reason == (cleanup.id == 0 ? KEEL_CLEANUP_NORMAL : KEEL_CLEANUP_TRAP),
+            "cleanup received the wrong reason");
+    require(os_thread_id() == test.after, "cleanup ran outside the resumed worker");
+    test.order[test.count++] = cleanup.id;
+}
+
+int64_t migrating_isolate_body(void* arg) {
+    auto& test = *static_cast<IsolatedMigration*>(arg);
+    keel_cleanup_node_t nodes[4];
+    MigrationCleanup callbacks[] = {{&test, 1}, {&test, 2}, {&test, 3}, {&test, 4}};
+    keel_cleanup_push(&nodes[0], KEEL_CLEANUP_KIND_DEFER, record_migration_cleanup, &callbacks[0]);
+    keel_cleanup_push(&nodes[1], KEEL_CLEANUP_KIND_ERRDEFER, record_migration_cleanup, &callbacks[1]);
+    keel_cleanup_push(&nodes[2], KEEL_CLEANUP_KIND_USING, record_migration_cleanup, &callbacks[2]);
+    keel_cleanup_push(&nodes[3], KEEL_CLEANUP_KIND_USING, record_migration_cleanup, &callbacks[3]);
+    keel_cleanup_disarm(&nodes[3]);
+    require(std::fesetround(FE_UPWARD) == 0, "could not set isolated rounding mode");
+    require(keel_ws_sched_spawn(test.scheduler, hold_worker, &test.owner_blocker) == KEEL_SPAWN_OK,
+            "could not occupy the isolation task's original worker");
+    int64_t value = 0;
+    require(keel_mpmc_chan_recv_wait(test.channel, &value, nullptr, 0) == KEEL_WAIT_OK && value == 42,
+            "isolation task did not receive after parking");
+    test.after = os_thread_id();
+    require(test.after != test.before && std::fegetround() == FE_UPWARD,
+            "isolate did not migrate with its floating-point environment");
+    keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "trap after migration");
+    return 1;
+}
+
+void migrating_isolate(void* arg) {
+    auto& test = *static_cast<IsolatedMigration*>(arg);
+    test.before = os_thread_id();
+    keel_cleanup_node_t outer;
+    MigrationCleanup outer_callback{&test, 0};
+    keel_cleanup_push(&outer, KEEL_CLEANUP_KIND_DEFER, record_migration_cleanup, &outer_callback);
+    auto original_round = std::fegetround();
+    require(std::fesetround(FE_DOWNWARD) == 0, "could not set outer rounding mode");
+    keel_trap_info_t info{};
+    int64_t result = -1;
+    require(!keel_rt_isolate_call(migrating_isolate_body, arg, nullptr, nullptr, &result, &info) &&
+                info.kind == KEEL_TRAP_KIND_EXPLICIT_PANIC && result == 0 && info.pc_count > 0 &&
+                std::string_view(info.message) == "trap after migration",
+            "isolate did not return TrapInfo after migration");
+    require(keel_cleanup_top() == &outer && test.count == 3 &&
+                std::fegetround() == FE_DOWNWARD && os_thread_id() == test.after,
+            "isolate failed to restore the outer cleanup chain and registers");
+    keel_cleanup_unwind_to(nullptr, KEEL_CLEANUP_NORMAL);
+    require(test.order == std::array<int, 4>{3, 2, 1, 0}, "cleanup order or disarm was incorrect");
+    require(std::fesetround(original_round) == 0, "could not restore rounding mode");
+}
+
+void test_isolate_migrates_after_park() {
+    IsolatedMigration test{};
+    test.scheduler = keel_ws_sched_create(2, 0);
+    test.channel = keel_mpmc_chan_create(1);
+    require(test.scheduler && test.channel, "could not create isolation migration resources");
+    BlockWorker receiver_worker;
+    require(keel_ws_sched_spawn(test.scheduler, hold_worker, &receiver_worker) == KEEL_SPAWN_OK,
+            "could not reserve the second worker");
+    acquire(receiver_worker.entered, "second worker did not start");
+    require(keel_ws_sched_spawn(test.scheduler, migrating_isolate, &test) == KEEL_SPAWN_OK,
+            "could not spawn the isolation task");
+    acquire(test.owner_blocker.entered, "isolation did not park on the channel");
+    require(keel_mpmc_chan_try_send(test.channel, 42), "could not wake parked isolation");
+    receiver_worker.leave.release();
+    eventually([&] { return keel_ws_sched_stats(test.scheduler).completed_total >= 2; },
+               "isolation did not finish on the second worker");
+    test.owner_blocker.leave.release();
+    require(keel_ws_sched_wait_idle(test.scheduler, keel_monotonic_now_ns() + 5 * second_ns),
+            "isolation migration scheduler did not drain");
+    require(test.before == test.owner_blocker.id && test.after == receiver_worker.id && test.count == 4,
+            "isolate did not park and recover on distinct workers");
+    keel_ws_sched_destroy(test.scheduler);
+    keel_mpmc_chan_destroy(test.channel);
 }
 
 constexpr unsigned work_slices = 32;
@@ -1442,6 +1536,7 @@ int main() {
     test_recycled_stack_fp_state();
     test_park_stress();
     test_work_stealing_and_stack_churn();
+    test_isolate_migrates_after_park();
     test_local_affinity();
     test_os_manager();
     test_worker_idle_sleep();

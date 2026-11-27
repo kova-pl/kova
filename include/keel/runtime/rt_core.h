@@ -14,6 +14,72 @@ typedef enum {
 } keel_trap_action_t;
 
 typedef enum {
+    KEEL_CLEANUP_NORMAL = 0,
+    KEEL_CLEANUP_ERROR = 1,
+    KEEL_CLEANUP_TRAP = 2,
+    KEEL_CLEANUP_CANCEL = 3,
+} keel_cleanup_reason_t;
+
+typedef enum {
+    KEEL_CLEANUP_KIND_DEFER = 0,
+    KEEL_CLEANUP_KIND_ERRDEFER = 1,
+    KEEL_CLEANUP_KIND_USING = 2,
+    KEEL_CLEANUP_KIND_TASK_SCOPE = 3,
+    KEEL_CLEANUP_KIND_LOCK_POISON = 4,
+    KEEL_CLEANUP_KIND_ISLAND_UNPIN = 5,
+    KEEL_CLEANUP_KIND_EVIDENCE = 6,
+} keel_cleanup_kind_t;
+
+typedef void (*keel_cleanup_fn_t)(void* ctx, keel_cleanup_reason_t reason);
+
+typedef struct keel_cleanup_node {
+    struct keel_cleanup_node* prev;
+    keel_cleanup_fn_t fn;
+    void* ctx;
+    uint32_t kind;
+    uint32_t armed;
+} keel_cleanup_node_t;
+
+/* Nodes belong to the current execution and must stay live until detached.
+ * Pop detaches the top node without running it. Unwind runs and detaches every
+ * node above the saved mark, including nodes registered by a cleanup. */
+void keel_cleanup_push(keel_cleanup_node_t* node, keel_cleanup_kind_t kind,
+                       keel_cleanup_fn_t fn, void* ctx);
+void keel_cleanup_pop(keel_cleanup_node_t* node);
+void keel_cleanup_disarm(keel_cleanup_node_t* node);
+keel_cleanup_node_t* keel_cleanup_top(void);
+void keel_cleanup_unwind_to(keel_cleanup_node_t* target_top, keel_cleanup_reason_t reason);
+
+typedef enum {
+    KEEL_TRAP_KIND_RUNTIME = 0,
+    KEEL_TRAP_KIND_QUOTA_EXCEEDED,
+    KEEL_TRAP_KIND_BOUNDS_OUT_OF_RANGE,
+    KEEL_TRAP_KIND_ARITHMETIC_OVERFLOW,
+    KEEL_TRAP_KIND_DIV_BY_ZERO,
+    KEEL_TRAP_KIND_POISONED_LOCK,
+    KEEL_TRAP_KIND_REENTRANT_ITER,
+    KEEL_TRAP_KIND_ISLAND_VIOLATION,
+    KEEL_TRAP_KIND_EXPLICIT_PANIC,
+} keel_trap_kind_t;
+
+typedef struct {
+    keel_trap_kind_t kind;
+    const char* message;
+    uintptr_t pcs[8];
+    uint32_t pc_count;
+    bool holding_shared_lock;
+} keel_trap_info_t;
+
+typedef enum {
+    KEEL_TRAP_DECISION_ISOLATE_TASK = 0,
+    KEEL_TRAP_DECISION_ABORT_PROCESS = 1,
+    KEEL_TRAP_DECISION_POISON_AND_ABORT = 2,
+} keel_trap_decision_t;
+
+typedef keel_trap_decision_t (*keel_trap_decide_fn)(void* ctx, const keel_trap_info_t* info,
+                                                   bool holding_shared_lock);
+
+typedef enum {
     KEEL_SHUTDOWN_CLOSE_ADMISSION = 1,
     KEEL_SHUTDOWN_CANCEL_DRAIN,
     KEEL_SHUTDOWN_FLUSH_TRACE,
@@ -109,6 +175,15 @@ keel_trap_action_t keel_rt_evaluate_trap(const char* kind, const char* msg);
 typedef int64_t (*keel_trap_handler_fn)(void* ctx, const char* kind, const char* msg,
                                         int64_t holding_shared_lock);
 typedef int64_t (*keel_isolated_fn)(void* arg);
+
+/* Returns true and initializes result_out on success. On a recovered trap,
+ * returns false and writes trap_out. Its message belongs to this execution
+ * until the next trap or execution teardown. An active evidence policy takes
+ * precedence over decide, which must not suspend. Outputs may be NULL. */
+bool keel_rt_isolate_call(keel_isolated_fn fn, void* arg,
+                          keel_trap_decide_fn decide, void* decide_ctx,
+                          int64_t* result_out, keel_trap_info_t* trap_out);
+void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg);
 
 /* Runs fn(arg) under an active ErrorManager trap boundary. If fn traps:
  * - on_trap (or the innermost keel_err_mgr_push handler) decides the action.

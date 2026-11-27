@@ -8,10 +8,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <setjmp.h>
 #if defined(_WIN32)
 #include <direct.h>
 #include <windows.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #else
 #include <sys/wait.h>
 #include <unistd.h>
@@ -71,33 +73,67 @@ static void keel_trap_write(const char* text, size_t len) {
 
 static KEEL_THREAD_LOCAL keel_scope_stacks_t g_tls_scopes;
 
-/* An isolation boundary keeps the trap target on the native stack of the
- * task that entered it. Nested boundaries form a per-execution chain; a trap
- * always unwinds to the innermost live boundary. The frame is fully written
- * before setjmp and is read-only afterwards, so its saved state stays valid
- * across longjmp. Suspend points reject an active native jump frame, so the
- * chain can never migrate to a different worker. */
+static KEEL_THREAD_LOCAL keel_cleanup_node_t* g_tls_cleanup_top;
+static KEEL_THREAD_LOCAL keel_isolation_state_t g_tls_isolation;
+
+static keel_cleanup_node_t** cleanup_slot(void) {
+    keel_exec_rec_t* exec = keel_carrier_bound();
+    return exec ? keel_carrier_cleanup_slot(exec) : &g_tls_cleanup_top;
+}
+
+keel_cleanup_node_t* keel_cleanup_top(void) { return *cleanup_slot(); }
+
+void keel_cleanup_push(keel_cleanup_node_t* node, keel_cleanup_kind_t kind,
+                       keel_cleanup_fn_t fn, void* ctx) {
+    keel_cleanup_node_t** slot = cleanup_slot();
+    *node = (keel_cleanup_node_t){*slot, fn, ctx, kind, 1};
+    *slot = node;
+}
+
+void keel_cleanup_pop(keel_cleanup_node_t* node) {
+    keel_cleanup_node_t** slot = cleanup_slot();
+    if (!node || *slot != node) keel_rt_fatal_trap("cleanup pop out of order");
+    *slot = node->prev;
+    node->armed = 0;
+}
+
+void keel_cleanup_disarm(keel_cleanup_node_t* node) { node->armed = 0; }
+
+void keel_cleanup_unwind_to(keel_cleanup_node_t* target_top, keel_cleanup_reason_t reason) {
+    keel_cleanup_node_t** slot = cleanup_slot();
+    while (*slot != target_top) {
+        keel_cleanup_node_t* node = *slot;
+        if (!node) keel_rt_fatal_trap("cleanup mark is outside the current chain");
+        *slot = node->prev;
+        bool armed = node->armed;
+        node->armed = 0;
+        if (armed && node->fn &&
+            (node->kind != KEEL_CLEANUP_KIND_ERRDEFER || reason != KEEL_CLEANUP_NORMAL)) {
+            node->fn(node->ctx, reason);
+        }
+    }
+}
+
 typedef struct keel_isolation_frame {
     struct keel_isolation_frame* prev;
-    keel_isolation_state_t* state;
+    keel_cleanup_node_t* cleanup_mark;
     keel_trap_handler_fn on_trap;
+    keel_trap_decide_fn decide;
     void* handler_ctx;
+    keel_trap_info_t* trap_out;
     keel_chunk_mgr_t* mem_mgr;
     size_t mem_depth;
     size_t ctx_depth;
     size_t err_depth;
+    keel_trap_regs_t regs;
 #if defined(_WIN32)
-    jmp_buf env;
-#else
-    sigjmp_buf env;
+    volatile bool recovering;
 #endif
 } keel_isolation_frame_t;
 
-static KEEL_THREAD_LOCAL keel_isolation_state_t g_tls_isolation;
-
 static keel_isolation_state_t* current_isolation_state(void) {
-    keel_current_carrier_t carrier = keel_current_carrier();
-    return carrier.hooks->is_coro ? keel_carrier_isolation(carrier.carrier) : &g_tls_isolation;
+    keel_exec_rec_t* exec = keel_carrier_bound();
+    return exec ? keel_carrier_isolation(exec) : &g_tls_isolation;
 }
 
 const char* keel_rt_last_trap_message(void) {
@@ -112,24 +148,21 @@ static void remember_trap_message(keel_isolation_state_t* state, const char* msg
 }
 
 static void capture_isolation_scopes(keel_isolation_frame_t* frame) {
-    keel_current_carrier_t carrier = keel_current_carrier();
-    keel_scope_stacks_t* stacks = carrier.hooks->is_coro
-        ? keel_carrier_scopes(carrier.carrier) : &g_tls_scopes;
-    frame->state = current_isolation_state();
+    keel_exec_rec_t* exec = keel_carrier_bound();
+    keel_scope_stacks_t* stacks = exec ? keel_carrier_scopes(exec) : &g_tls_scopes;
     frame->mem_depth = stacks->mem_depth;
     frame->ctx_depth = stacks->ctx_depth;
-    frame->err_depth = frame->state->err_depth;
-    frame->mem_mgr = (*carrier.hooks->current_frame_slot(carrier.carrier))->mem_mgr;
+    frame->err_depth = current_isolation_state()->err_depth;
+    frame->mem_mgr = keel_current_frame()->mem_mgr;
 }
 
 static void restore_isolation_scopes(const keel_isolation_frame_t* frame) {
-    keel_current_carrier_t carrier = keel_current_carrier();
-    keel_scope_stacks_t* stacks = carrier.hooks->is_coro
-        ? keel_carrier_scopes(carrier.carrier) : &g_tls_scopes;
+    keel_exec_rec_t* exec = keel_carrier_bound();
+    keel_scope_stacks_t* stacks = exec ? keel_carrier_scopes(exec) : &g_tls_scopes;
     stacks->mem_depth = frame->mem_depth;
     stacks->ctx_depth = frame->ctx_depth;
-    (*carrier.hooks->current_frame_slot(carrier.carrier))->mem_mgr = frame->mem_mgr;
-    keel_isolation_state_t* state = frame->state;
+    keel_current_frame()->mem_mgr = frame->mem_mgr;
+    keel_isolation_state_t* state = current_isolation_state();
     if (state->err_depth > frame->err_depth) {
         memset(&state->err_mgrs[frame->err_depth], 0,
                (state->err_depth - frame->err_depth) * sizeof(state->err_mgrs[0]));
@@ -151,38 +184,56 @@ void keel_err_mgr_pop(void) {
     }
 }
 
-int64_t keel_rt_trap_try_call(keel_isolated_fn fn, void* arg,
-                              keel_trap_handler_fn on_trap, void* handler_ctx,
-                              int64_t* trapped_out) {
-    if (trapped_out) *trapped_out = 0;
-    if (!fn) return 0;
+static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn legacy,
+                         keel_trap_decide_fn decide, void* ctx, int64_t* result_out,
+                         keel_trap_info_t* trap_out) {
+    if (result_out) *result_out = 0;
+    if (trap_out) *trap_out = (keel_trap_info_t){0};
+    if (!fn) return true;
+    keel_isolation_state_t* state = current_isolation_state();
     keel_isolation_frame_t frame;
-    frame.on_trap = on_trap;
-    frame.handler_ctx = handler_ctx;
-    capture_isolation_scopes(&frame);
-    keel_isolation_state_t* state = frame.state;
     frame.prev = state->isolation_top;
+    frame.cleanup_mark = keel_cleanup_top();
+    frame.on_trap = legacy;
+    frame.decide = decide;
+    frame.handler_ctx = ctx;
+    frame.trap_out = trap_out;
+    capture_isolation_scopes(&frame);
 #if defined(_WIN32)
-    if (setjmp(frame.env) == 0) {
+    frame.recovering = false;
+    keel_trap_save_regs(&frame.regs);
+    if (frame.recovering) return false;
 #else
-    if (sigsetjmp(frame.env, 0) == 0) {
+    if (keel_trap_save_regs(&frame.regs)) return false;
 #endif
-        state->isolation_top = &frame;
-        int64_t result = fn(arg);
-        state->isolation_top = frame.prev;
-        return result;
-    }
-    /* keel_trap already unlinked this frame and restored the saved scopes. */
-    if (trapped_out) *trapped_out = 1;
-    return 0;
+    state->isolation_top = &frame;
+    int64_t result = fn(arg);
+    state->isolation_top = frame.prev;
+    if (result_out) *result_out = result;
+    return true;
 }
 
-void keel_rt_fatal_trap(const char* msg) {
+bool keel_rt_isolate_call(keel_isolated_fn fn, void* arg,
+                          keel_trap_decide_fn decide, void* decide_ctx,
+                          int64_t* result_out, keel_trap_info_t* trap_out) {
+    return isolate_call(fn, arg, NULL, decide, decide_ctx, result_out, trap_out);
+}
+
+int64_t keel_rt_trap_try_call(keel_isolated_fn fn, void* arg,
+                             keel_trap_handler_fn on_trap, void* handler_ctx,
+                             int64_t* trapped_out) {
+    int64_t result;
+    bool ok = isolate_call(fn, arg, on_trap, NULL, handler_ctx, &result, NULL);
+    if (trapped_out) *trapped_out = !ok;
+    return result;
+}
+
+static _Noreturn void fatal_trap(const char* kind, const char* msg) {
     /* The legacy ABI has no frame argument, and resolving a frame can allocate
      * on a previously unseen OS thread. Capture the identity already available. */
     const char* text = msg ? msg : "unknown trap";
     uint64_t domain_id = atomic_load_explicit(&g_default_domain_booted, memory_order_acquire) ? 1 : 0;
-    if (keel_rt_record_fatal_packet("RuntimeTrap", text, domain_id, 0)) {
+    if (keel_rt_record_fatal_packet(kind, text, domain_id, 0)) {
         static const char prefix[] = "keel runtime trap: ";
         const keel_fatal_packet_t* packet = keel_rt_get_fatal_packet();
         keel_trap_write(prefix, sizeof(prefix) - 1);
@@ -195,52 +246,85 @@ void keel_rt_fatal_trap(const char* msg) {
     _Exit(101);
 }
 
-void keel_trap(const char* msg) {
+void keel_rt_fatal_trap(const char* msg) { fatal_trap("RuntimeTrap", msg); }
+
+static const char* trap_kind_name(keel_trap_kind_t kind) {
+    switch (kind) {
+        case KEEL_TRAP_KIND_RUNTIME: return "RuntimeTrap";
+        case KEEL_TRAP_KIND_QUOTA_EXCEEDED: return "QuotaExceeded";
+        case KEEL_TRAP_KIND_BOUNDS_OUT_OF_RANGE: return "BoundsOutOfRange";
+        case KEEL_TRAP_KIND_ARITHMETIC_OVERFLOW: return "ArithmeticOverflow";
+        case KEEL_TRAP_KIND_DIV_BY_ZERO: return "DivByZero";
+        case KEEL_TRAP_KIND_POISONED_LOCK: return "PoisonedLock";
+        case KEEL_TRAP_KIND_REENTRANT_ITER: return "ReentrantIter";
+        case KEEL_TRAP_KIND_ISLAND_VIOLATION: return "IslandViolation";
+        case KEEL_TRAP_KIND_EXPLICIT_PANIC: return "ExplicitPanic";
+    }
+    return "RuntimeTrap";
+}
+
+static keel_trap_decision_t decide_trap(keel_isolation_state_t* state,
+                                       const keel_trap_info_t* info) {
+    keel_isolation_frame_t* target = state->isolation_top;
+    keel_trap_handler_fn legacy = target ? target->on_trap : NULL;
+    keel_trap_decide_fn decide = target ? target->decide : NULL;
+    void* ctx = target ? target->handler_ctx : NULL;
+    if (state->err_depth) {
+        keel_err_mgr_entry_t* entry = &state->err_mgrs[state->err_depth - 1];
+        legacy = entry->on_trap;
+        decide = NULL;
+        ctx = entry->ctx;
+    }
+    keel_trap_decision_t decision = KEEL_TRAP_DECISION_ISOLATE_TASK;
+    state->in_trap_handler = true;
+    if (decide) {
+        decision = decide(ctx, info, info->holding_shared_lock);
+    } else if (legacy) {
+        int64_t action = legacy(ctx, trap_kind_name(info->kind), info->message,
+                                info->holding_shared_lock);
+        if (action != KEEL_TRAP_ISOLATE_TASK) decision = KEEL_TRAP_DECISION_POISON_AND_ABORT;
+    }
+    state->in_trap_handler = false;
+    return info->holding_shared_lock ? KEEL_TRAP_DECISION_POISON_AND_ABORT : decision;
+}
+
+void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
     const char* text = msg ? msg : "unknown trap";
     keel_isolation_state_t* state = current_isolation_state();
-    /* Resolve the context frame only when a boundary or manager can observe
-     * it; an unisolated trap remains unconditionally fatal. */
-    if (state->isolation_top || state->err_depth) {
-        /* A fault inside an ErrorManager callback means that callback cannot
-         * be trusted to isolate the original fault too. Never recurse into a
-         * handler; poison the task instead. */
-        if (state->in_trap_handler) {
-            state->in_trap_handler = 0;
-            keel_rt_fatal_trap(text);
-        }
-        keel_context_frame_t* frame = keel_current_frame();
-        const int64_t holding_lock = frame && frame->shared_write_lock_depth > 0 ? 1 : 0;
-        keel_trap_action_t action = KEEL_TRAP_ISOLATE_TASK;
-        keel_trap_handler_fn handler = state->err_depth
-            ? state->err_mgrs[state->err_depth - 1].on_trap
-            : (state->isolation_top ? state->isolation_top->on_trap : NULL);
-        void* handler_ctx = state->err_depth
-            ? state->err_mgrs[state->err_depth - 1].ctx
-            : (state->isolation_top ? state->isolation_top->handler_ctx : NULL);
-        if (handler) {
-            state->in_trap_handler = 1;
-            action = (keel_trap_action_t)handler(handler_ctx, "RuntimeTrap", text, holding_lock);
-            state->in_trap_handler = 0;
-        }
-        /* The handler is observed for diagnostics, but a held shared write lock
-         * always poisons the task, whatever action it requested. */
-        if (holding_lock) action = KEEL_TRAP_POISON_AND_ABORT;
-        if (action == KEEL_TRAP_ISOLATE_TASK && !holding_lock && state->isolation_top) {
-            keel_isolation_frame_t* target = state->isolation_top;
-            state->isolation_top = target->prev;
-            state->in_trap_handler = 0;
-            remember_trap_message(state, text);
-            restore_isolation_scopes(target);
-#if defined(_WIN32)
-            longjmp(target->env, 1);
-#else
-            siglongjmp(target->env, 1);
+    if (state->in_trap_handler || state->unwinding_trap) fatal_trap(trap_kind_name(kind), text);
+
+    keel_trap_info_t info = {
+        .kind = kind, .message = text,
+        .holding_shared_lock = keel_current_frame()->shared_write_lock_depth > 0,
+    };
+#if defined(__GNUC__) || defined(__clang__)
+    keel_trap_capture_pcs(&info, (uintptr_t)__builtin_frame_address(0),
+                          (uintptr_t)__builtin_return_address(0));
+#elif defined(_MSC_VER)
+    keel_trap_capture_pcs(&info, 0, (uintptr_t)_ReturnAddress());
 #endif
-        }
+    keel_trap_decision_t decision = decide_trap(state, &info);
+    keel_isolation_frame_t* target = state->isolation_top;
+    bool recover = target && decision == KEEL_TRAP_DECISION_ISOLATE_TASK;
+    remember_trap_message(state, text);
+    info.message = state->last_trap;
+
+    state->unwinding_trap = true;
+    keel_cleanup_unwind_to(recover ? target->cleanup_mark : NULL, KEEL_CLEANUP_TRAP);
+    state->unwinding_trap = false;
+    if (recover) {
+        state->isolation_top = target->prev;
+        restore_isolation_scopes(target);
+        if (target->trap_out) *target->trap_out = info;
+#if defined(_WIN32)
+        target->recovering = true;
+#endif
+        keel_trap_restore_regs(&target->regs);
     }
-    state->in_trap_handler = 0;
-    keel_rt_fatal_trap(text);
+    fatal_trap(trap_kind_name(kind), info.message);
 }
+
+void keel_trap(const char* msg) { keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, msg); }
 
 void keel_println(const char* s) {
     puts(s ? s : "");

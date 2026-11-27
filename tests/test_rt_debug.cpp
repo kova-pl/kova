@@ -89,6 +89,64 @@ void verify_allocation_watch() {
 }
 #endif
 
+struct TrapPolicyProbe {
+    unsigned calls{};
+    keel_trap_kind_t kind{};
+};
+
+keel_trap_decision_t inspect_trap(void* arg, const keel_trap_info_t* info, bool holding_lock) {
+    auto& probe = *static_cast<TrapPolicyProbe*>(arg);
+    require(!holding_lock && !info->holding_shared_lock, "unexpected write lock in TrapInfo");
+    require(info->pc_count > 0 && info->pc_count <= 8, "missing or oversized TrapInfo PC snapshot");
+    ++probe.calls;
+    probe.kind = info->kind;
+    return KEEL_TRAP_DECISION_ISOLATE_TASK;
+}
+
+int64_t trap_from_local_message(void*) {
+    char msg[] = "typed quota trap";
+    keel_trap_with_kind(KEEL_TRAP_KIND_QUOTA_EXCEEDED, msg);
+    return -1;
+}
+
+void test_trap_info() {
+    TrapPolicyProbe probe{};
+    keel_trap_info_t info{};
+#if defined(__APPLE__) || defined(__GLIBC__)
+    AllocationWatch watch;
+#endif
+    require(!keel_rt_isolate_call(trap_from_local_message, nullptr, inspect_trap, &probe, nullptr, &info),
+            "typed trap was not isolated");
+    require(probe.calls == 1 && probe.kind == KEEL_TRAP_KIND_QUOTA_EXCEEDED &&
+            info.kind == probe.kind && std::strcmp(info.message, "typed quota trap") == 0,
+            "typed trap packet did not survive recovery");
+
+    // A synthetic frame chain on this thread's actual stack exercises the
+    // capacity limit even when the optimizer omits callers' frame pointers.
+    struct Frame { uintptr_t prev, pc; };
+    Frame chain[12]{};
+    for (size_t i = 0; i < 11; ++i) {
+        chain[i].prev = reinterpret_cast<uintptr_t>(&chain[i + 1]);
+        chain[i].pc = 0x100 + i;
+    }
+    keel_trap_info_t bounded{};
+    keel_trap_capture_pcs(&bounded, reinterpret_cast<uintptr_t>(chain), 0xff);
+    require(bounded.pc_count == 8 && bounded.pcs[0] == 0xff && bounded.pcs[7] == 0x107,
+            "frame-pointer capture did not stop at eight PCs");
+    chain[0].prev = UINTPTR_MAX;
+    bounded = {};
+    keel_trap_capture_pcs(&bounded, reinterpret_cast<uintptr_t>(chain), 0xff);
+    require(bounded.pc_count == 1, "frame-pointer capture followed a corrupt link");
+    for (uintptr_t fp : {uintptr_t{0}, uintptr_t{8}, UINTPTR_MAX}) {
+        bounded = {};
+        keel_trap_capture_pcs(&bounded, fp, 0xff);
+        require(bounded.pc_count == 1, "frame-pointer capture did not handle an invalid frame");
+    }
+#if defined(__APPLE__) || defined(__GLIBC__)
+    require(allocations.load(std::memory_order_relaxed) == 0, "TrapInfo capture allocated memory");
+#endif
+}
+
 void check_packet(const keel_crash_packet_t& packet, keel_crash_carrier_kind_t carrier) {
     require(packet.magic == KEEL_CRASH_PACKET_MAGIC &&
             packet.version == KEEL_CRASH_PACKET_VERSION, "wrong packet header");
@@ -339,6 +397,7 @@ int main(int argc, char** argv) {
             "cold native capture has unexpected runtime context");
 
     require(keel_debug_prepare_thread(), "could not prepare native thread");
+    test_trap_info();
     keel_domain_t domain{};
     keel_domain_boot(&domain, 42, 1 << 20, 1);
     auto* frame = keel_current_frame();

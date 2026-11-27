@@ -229,7 +229,8 @@ typedef struct {
     keel_err_mgr_entry_t err_mgrs[KEEL_ERR_MGR_MAX];
     size_t err_depth;
     char last_trap[256];
-    int in_trap_handler;
+    bool in_trap_handler;
+    bool unwinding_trap;
 } keel_isolation_state_t;
 
 typedef enum {
@@ -264,6 +265,38 @@ struct keel_carrier_wake_ops {
 keel_current_carrier_t keel_current_carrier(void);
 keel_context_frame_t** keel_current_frame_slot(void);
 keel_context_frame_t* keel_current_frame(void);
+
+/* Returns NULL on an unbound OS thread without initializing its carrier. */
+keel_exec_rec_t* keel_carrier_bound(void);
+keel_cleanup_node_t** keel_carrier_cleanup_slot(keel_exec_rec_t* rec);
+
+#if defined(_WIN32)
+typedef CONTEXT keel_trap_regs_t;
+/* Capture in the boundary's own activation. Windows restores its PC, stack
+ * pointer, nonvolatile GPRs and XMM registers via RtlRestoreContext. */
+#define keel_trap_save_regs(regs) RtlCaptureContext(regs)
+#else
+typedef struct {
+    keel_coro_ctx_t ctx;
+#if defined(__x86_64__)
+    uintptr_t pc;
+    uint32_t mxcsr;
+    uint16_t x87_control;
+#else
+    uint64_t fpcr;
+    uint64_t fpsr;
+#endif
+} keel_trap_regs_t;
+
+__attribute__((returns_twice)) int keel_trap_save_regs(keel_trap_regs_t* regs);
+#endif
+#if defined(__cplusplus)
+[[noreturn]]
+#else
+_Noreturn
+#endif
+void keel_trap_restore_regs(keel_trap_regs_t* regs);
+void keel_trap_capture_pcs(keel_trap_info_t* info, uintptr_t fp, uintptr_t pc);
 
 /* The scope stacks are embedded in the execution record, so this is an O(1)
  * pointer derivation with no registry lookup or lock. */
