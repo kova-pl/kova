@@ -34,10 +34,6 @@
 #include "keel/sema/json.hpp"
 #include "keel/runtime/rt_perf_counters.h"
 
-#if __has_include("keel/codegen/debug_decode.hpp")
-#define KEEL_HAS_DEBUG_DECODE 1
-#endif
-
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -364,25 +360,6 @@ int run_test_json(int argc, char** argv);
 int run_test_program(const Options& opts, const std::string& executable);
 bool set_process_env(const char* key, const char* value);
 
-template<class BackendOptions>
-void set_release_symbols(BackendOptions& options, build::ReleaseSymbols mode) {
-    if constexpr (requires { typename BackendOptions::ReleaseSymbols; }) {
-        using Symbols = typename BackendOptions::ReleaseSymbols;
-        options.release_symbols = mode == build::ReleaseSymbols::LineTables ? Symbols::LineTables : Symbols::None;
-    }
-}
-
-template<class Backend>
-bool link_native_executable(const std::string& object, const std::string& executable,
-                            std::string& error, const std::vector<std::string>& libraries,
-                            const codegen::CodegenOptions& options) {
-    if constexpr (requires { Backend::link_executable(object, executable, error, libraries, options); }) {
-        return Backend::link_executable(object, executable, error, libraries, options);
-    } else {
-        return Backend::link_executable(object, executable, error, libraries);
-    }
-}
-
 void print_bench_usage(std::ostream& out) {
     out << "Usage: keelc bench <fixture> [-O0|-O2|-O3|-Os|-Oz] [--iterations=N] [--warmup=N]"
            " [--baseline <path>] [--pmu] [--json]\n";
@@ -454,20 +431,8 @@ int debug_cli(Options opts, int argc, char** argv) {
         std::cerr << usage;
         return 2;
     }
-#if defined(KEEL_HAS_DEBUG_DECODE)
     std::cout << keel_debug_decode_packet_json(opts.input_path.c_str(), opts.debug_symbols.c_str()) << '\n';
     return 0;
-#else
-    constexpr auto reason = "crash packet decoder is unavailable in this compiler build";
-    if (opts.json_diag) {
-        std::cout << "{\"schema_version\":1,\"build_id\":null,\"status\":\"unavailable\","
-                     "\"coverage\":{\"window\":null,\"dropped\":0,\"missing\":[\"decoder\"]},"
-                     "\"data\":{\"reason\":" << doc_detail::json_quote(reason) << "}}\n";
-    } else {
-        std::cerr << reason << '\n';
-    }
-    return 1;
-#endif
 }
 
 // Tier 4 coroutine mode selected on the command line. The driver's Options
@@ -2435,7 +2400,8 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
                                        .shared_library = eff.shared_library,
                                        .target_triple = is_wasm ? eff.target_triple : std::string{},
                                        .wasm_debug = opts.wasm_debug};
-    set_release_symbols(codegen_opts, opts.release_symbols);
+    if (opts.release_symbols == build::ReleaseSymbols::LineTables)
+        codegen_opts.release_symbols = codegen::CodegenOptions::ReleaseSymbols::LineTables;
     if (opts.emit_llvm) {
         std::string llvm_ir;
         std::string err;
@@ -2554,7 +2520,7 @@ int execute_impl(const Options& opts, const ModuleLoader::Overlay* overlay,
         ? codegen::LlvmBackend::link_wasm({obj_path.string()}, bin_path, err, codegen_opts, eff.extra_libs)
         : eff.shared_library
         ? codegen::LlvmBackend::link_shared_library(obj_path.string(), bin_path, err, eff.extra_libs)
-        : link_native_executable<codegen::LlvmBackend>(obj_path.string(), bin_path, err, eff.extra_libs, codegen_opts);
+        : codegen::LlvmBackend::link_executable(obj_path.string(), bin_path, err, eff.extra_libs, codegen_opts);
     std::error_code ec;
     fs::remove(obj_path, ec);
     if (!linked) {
@@ -2839,6 +2805,7 @@ int run_test_json(int argc, char** argv) {
     const auto start = now_ns();
     int status = 1;
     std::set<std::string> build_ids;
+    std::vector<std::string> evidence;
     std::string output;
     std::string error;
     bool output_truncated = false;
@@ -2846,6 +2813,7 @@ int run_test_json(int argc, char** argv) {
         ScratchDirectory scratch(fs::temp_directory_path(), "keel-test-json-");
         const auto stdout_path = (scratch.path / "stdout").string();
         const auto ids_path = (scratch.path / "build-ids").string();
+        const auto evidence_path = (scratch.path / "evidence.jsonl").string();
         std::vector<std::string> forwarded{"test"};
         bool options = true;
         for (int i = 2; i < argc; ++i) {
@@ -2856,6 +2824,7 @@ int run_test_json(int argc, char** argv) {
         ScopedEnvironment env;
         env.set("KEEL_TEST_CAPTURE_IDS", ids_path.c_str());
         env.set("KEEL_TEST_JSON", "1");
+        env.set("KEEL_TEST_EVIDENCE_OUT", evidence_path.c_str());
         {
             RedirectStdout redirect(stdout_path.c_str());
             status = run_child(dispatch_executable_path(argc, argv), forwarded);
@@ -2863,6 +2832,14 @@ int run_test_json(int argc, char** argv) {
         std::ifstream ids(ids_path);
         for (std::string id; std::getline(ids, id);) build_ids.insert(std::move(id));
         constexpr std::size_t output_limit = 1024 * 1024;
+        if (fs::is_regular_file(evidence_path)) {
+            std::istringstream records(read_binary_file(evidence_path, output_limit));
+            for (std::string line; std::getline(records, line);) {
+                if (!std::holds_alternative<sema::Json::Object>(sema::JsonReader(line).read().value))
+                    throw std::runtime_error("invalid test evidence record");
+                evidence.push_back(std::move(line));
+            }
+        }
         std::ifstream test_output(stdout_path, std::ios::binary);
         output.resize(output_limit);
         test_output.read(output.data(), output_limit);
@@ -2886,6 +2863,11 @@ int run_test_json(int argc, char** argv) {
     out << "},\"data\":{\"exit_code\":" << status << ",\"build_ids\":";
     write_json_strings(out, build_ids);
     out << ",\"output\":" << json_quote(output);
+    if (!evidence.empty()) {
+        out << ",\"evidence\":[";
+        for (size_t i = 0; i < evidence.size(); ++i) out << (i ? "," : "") << evidence[i];
+        out << ']';
+    }
     if (!error.empty()) out << ",\"reason\":" << json_quote(error);
     out << "}}\n";
     return status;
@@ -4440,20 +4422,8 @@ extern "C" int64_t keel_host_valid_test_seed(const char* seed) {
 extern "C" int64_t keel_host_link_release_kir(const char* kir, const char* output, const char* object,
                                               int64_t opt_level, int64_t self_link, const char* libraries,
                                               int64_t verify, int64_t retain) {
-    // The mode makes the lookup dependent so the same driver also builds
-    // with the bootstrap backend before Lane 0A's ABI is present.
-    const auto link = [&](auto line_tables) {
-        if constexpr (requires {
-            keel_backend_link_kir_with_symbols(kir, output, object, opt_level, self_link, libraries,
-                                              verify, retain, line_tables);
-        }) {
-            return keel_backend_link_kir_with_symbols(kir, output, object, opt_level, self_link, libraries,
-                                                      verify, retain, line_tables);
-        } else {
-            return keel_backend_link_kir_ex(kir, output, object, opt_level, self_link, libraries, verify, retain);
-        }
-    };
-    return link(int64_t{1});
+    return keel_backend_link_kir_with_symbols(kir, output, object, opt_level, self_link, libraries,
+                                              verify, retain, KEEL_RELEASE_SYMBOLS_LINE_TABLES);
 }
 
 extern "C" int64_t keel_host_run_test(const char* executable, const char* cwd,

@@ -2335,7 +2335,31 @@ static void test_local_gc_layouts() {
     keel_local_gc_destroy(gc);
 }
 
+#if !defined(_WIN32)
+static void test_chunk_quarantine() {
+    const pid_t child = fork();
+    check(child >= 0, "could not fork quarantine test");
+    if (child == 0) {
+        check(setenv("KEEL_SANITIZE_QUARANTINE", "1", 1) == 0, "cannot enable chunk quarantine");
+        keel_mem_set_sanitize(true);
+        auto* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+        check(arena != nullptr, "could not allocate quarantined arena");
+        auto* old = static_cast<volatile unsigned char*>(keel_chunk_mgr_alloc(arena, 16).ptr);
+        check(old != nullptr, "could not allocate in quarantined arena");
+        *old = 17;
+        keel_chunk_mgr_dispose(arena);
+        _exit(*old);
+    }
+    int status = 0;
+    check(waitpid(child, &status, 0) == child && WIFSIGNALED(status) &&
+          (WTERMSIG(status) == SIGSEGV || WTERMSIG(status) == SIGBUS), "retired chunk did not fault");
+}
+#endif
+
 int main() {
+#if !defined(_WIN32)
+    test_chunk_quarantine();
+#endif
     test_thread_exit_with_cached_and_live_arenas();
     test_atomic_budget();
     test_exhausted_scopes_leave_domain_capacity();

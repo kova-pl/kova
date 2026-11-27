@@ -387,6 +387,50 @@ bool keel_mem_sanitize_enabled(void) {
 #endif
     return state == 2;
 }
+
+#if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
+static KEEL_RT_ATOMIC(int) sanitize_quarantine;
+static bool keel_mem_quarantine_enabled(void) {
+    int state = keel_rt_atomic_load(&sanitize_quarantine, memory_order_relaxed);
+    if (!state) {
+        const char* value = getenv("KEEL_SANITIZE_QUARANTINE");
+        state = value && strcmp(value, "1") == 0 ? 2 : 1;
+        keel_rt_atomic_store(&sanitize_quarantine, state, memory_order_relaxed);
+    }
+    return state == 2;
+}
+
+#define KEEL_CHUNK_QUARANTINE_CAP 8u
+static void* quarantined_chunks[KEEL_CHUNK_QUARANTINE_CAP];
+static unsigned quarantine_next;
+
+static bool protect_quarantined_chunk(void* base, bool protect) {
+#if defined(_WIN32)
+    DWORD old;
+    return VirtualProtect(base, KEEL_CHUNK_SIZE, protect ? PAGE_NOACCESS : PAGE_READWRITE, &old) != 0;
+#else
+    return mprotect(base, KEEL_CHUNK_SIZE, protect ? PROT_NONE : PROT_READ | PROT_WRITE) == 0;
+#endif
+}
+
+/* Called under chunk_gate. Remove metadata before protecting the old payload. */
+static void quarantine_chunk(chunk_record_t* entry) {
+    void* base = entry->base;
+    keel_mem_detach_chunk(entry);
+    if (!protect_quarantined_chunk(base, true)) {
+        keel_aligned_free(base);
+        return;
+    }
+    void* evicted = quarantined_chunks[quarantine_next];
+    if (evicted) {
+        if (!protect_quarantined_chunk(evicted, false)) abort();
+        keel_aligned_free(evicted);
+    }
+    quarantined_chunks[quarantine_next] = base;
+    quarantine_next = (quarantine_next + 1) % KEEL_CHUNK_QUARANTINE_CAP;
+}
+#endif
+
 static KEEL_RT_ATOMIC(uint64_t) next_generation = 1;
 
 uint64_t keel_mem_next_id(void) {
@@ -720,7 +764,15 @@ void keel_mem_release_chunk(chunk_record_t* entry, bool advise_reclaim) {
         entry->state = CHUNK_FROZEN_RETURNED;
         return;
     }
-    if (keel_mem_sanitize_enabled()) memset(entry->base, KEEL_MEM_POISON_BYTE, KEEL_CHUNK_SIZE);
+    if (keel_mem_sanitize_enabled()) {
+        memset(entry->base, KEEL_MEM_POISON_BYTE, KEEL_CHUNK_SIZE);
+#if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
+        if (keel_mem_quarantine_enabled()) {
+            quarantine_chunk(entry);
+            return;
+        }
+#endif
+    }
     if (pool->closed || pool->free_count == KEEL_CHUNK_POOL_CAP) {
         keel_mem_delete_chunk(entry);
         return;
@@ -910,6 +962,12 @@ static void retire_shared(arena_mgr_t* mgr) {
     while (lease->available.first) {
         chunk_record_t* entry = lease->available.first;
         chain_remove(&lease->available, entry);
+#if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
+        if (poison && keel_mem_quarantine_enabled()) {
+            quarantine_chunk(entry);
+            continue;
+        }
+#endif
         if (keel_mem_cached_arena_chunks.count >= KEEL_CHUNK_POOL_CAP) {
             keel_mem_delete_chunk(entry);
             continue;
@@ -927,7 +985,11 @@ static bool try_retire_cached(arena_mgr_t* mgr) {
     enum arena_state state = admit_manager(mgr);
     if (state != ARENA_PRIVATE_BUSY && state != ARENA_SHARED_BUSY) return state == ARENA_RETIRED_CACHED;
     arena_cache_t* cache = keel_mem_current_cache();
-    if (!mgr->modal && cache && !lease->oversized.count && !lease->stats.active_borrows) {
+    if (!mgr->modal && cache && !lease->oversized.count && !lease->stats.active_borrows
+#if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
+        && !(keel_mem_sanitize_enabled() && keel_mem_quarantine_enabled())
+#endif
+    ) {
         unsigned cached = keel_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
         if (cached <= ARENA_CACHE_HOT_CHUNKS &&
             lease->available.count <= ARENA_CACHE_HOT_CHUNKS - cached) {
@@ -1073,9 +1135,16 @@ void keel_mem_adjust_arena_borrows(chunk_record_t* entry, int delta, enum arena_
         if (state == ARENA_SHARED_BUSY) {
             chain_append(arena_chain(entry), entry);
         } else {
-            if (keel_mem_sanitize_enabled()) poison_arena_chunk(entry);
+            const bool poison = keel_mem_sanitize_enabled();
+            if (poison) poison_arena_chunk(entry);
             --keel_mem_global_chunks.checked_out;
             if (entry->kind == CHUNK_ARENA) {
+#if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
+                if (poison && keel_mem_quarantine_enabled()) {
+                    quarantine_chunk(entry);
+                    return;
+                }
+#endif
                 chain_append(&keel_mem_cached_arena_chunks, entry);
                 reclaim_arena_cache_overflow();
             } else {

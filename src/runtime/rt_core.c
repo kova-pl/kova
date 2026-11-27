@@ -952,15 +952,44 @@ size_t keel_test_domain_audit_json(const keel_test_domain_t* td, char* out, size
     return w.len;
 }
 
+static uint64_t test_seed_from_environment(uint64_t seed) {
+    const char* value = getenv("KEEL_SIM_SEED");
+    if (!value || !*value) return seed;
+    uint64_t parsed = 0;
+    for (; *value; ++value) {
+        if (*value < '0' || *value > '9' || parsed > (UINT64_MAX - (unsigned)(*value - '0')) / 10)
+            return seed;
+        parsed = parsed * 10 + (unsigned)(*value - '0');
+    }
+    return parsed;
+}
+
+static FILE* open_test_evidence(void) {
+    const char* path = getenv("KEEL_TEST_EVIDENCE_OUT");
+    return path && *path ? fopen(path, "a") : NULL;
+}
+
 int64_t keel_std_test_domain_create(uint64_t seed) {
     keel_test_domain_t* td = malloc(sizeof(*td));
-    if (td) keel_test_domain_init(td, seed);
+    if (td) {
+        keel_test_domain_init(td, test_seed_from_environment(seed));
+        const char* category = getenv("KEEL_TRACK_ALLOC");
+        if (category && *category) (void)keel_alloc_track_enable(category);
+    }
     return (int64_t)(intptr_t)td;
 }
 
 void keel_std_test_domain_destroy(int64_t domain) {
     keel_test_domain_t* td = (keel_test_domain_t*)(intptr_t)domain;
     if (!td) return;
+    if (getenv("KEEL_TRACK_ALLOC")) {
+        FILE* evidence = open_test_evidence();
+        if (evidence) {
+            const char* report = keel_std_test_domain_audit_json(domain);
+            fprintf(evidence, "{\"kind\":\"domain_audit\",\"report\":%s}\n", *report ? report : "null");
+            fclose(evidence);
+        }
+    }
     keel_domain_shutdown(&td->domain);
     free(td);
 }
@@ -1601,7 +1630,7 @@ bool keel_sim_shrink_decisions(const keel_sim_decision_log_t* initial, keel_sim_
 int64_t keel_std_sim_create(uint64_t seed, int64_t max_drift_ns) {
     if (max_drift_ns < 0) return 0;
     keel_sim_universe_t* sim = malloc(sizeof(*sim));
-    if (sim) keel_sim_universe_init(sim, seed, max_drift_ns);
+    if (sim) keel_sim_universe_init(sim, test_seed_from_environment(seed), max_drift_ns);
     return (int64_t)(intptr_t)sim;
 }
 
@@ -1760,7 +1789,20 @@ int64_t keel_std_sim_shrink(int64_t log, keel_std_sim_replay_fn replay, int64_t 
     if (!result) return 0;
     std_sim_replay_t ctx = {replay, context};
     if (keel_sim_shrink_decisions((const keel_sim_decision_log_t*)(intptr_t)log, std_sim_replay, &ctx,
-                                  invariant_id, fail_site, result)) return (int64_t)(intptr_t)result;
+                                  invariant_id, fail_site, result)) {
+        if (getenv("KEEL_SIM_SHRINK")) {
+            FILE* evidence = open_test_evidence();
+            if (evidence) {
+                const char* replay_log = keel_std_decision_log_format_json((int64_t)(intptr_t)&result->log);
+                fprintf(evidence, "{\"kind\":\"schedule_shrink\",\"invariant_id\":%" PRIu64
+                    ",\"fail_site\":%" PRIu64 ",\"original_steps\":%zu,\"shrunk_steps\":%" PRIu32 ","
+                    "\"replay_verified\":true,\"log\":%s}\n", invariant_id, fail_site,
+                    result->original_steps, result->log.count, *replay_log ? replay_log : "null");
+                fclose(evidence);
+            }
+        }
+        return (int64_t)(intptr_t)result;
+    }
     free(result);
     return 0;
 }
