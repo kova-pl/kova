@@ -10,6 +10,7 @@ import scalar_literals
 import value_equality
 import move_flow
 import hir_frontend
+import hir_kir
 import patterns
 import templates
 import comptime_vm
@@ -414,7 +415,7 @@ fn parse_primary(st: CompilerState) -> String {
         record_closure_capture(st, var_id)
         flow_binding_event(st, var_id, 1, pos)
         record_reference(st, pos, name, ivec_get(st.var_positions, var_id), name, "local", var_type(st, var_id))
-        set_last_ty(st, var_type(st, var_id))
+        set_last_ty(st, modal_var_type(st, pos, var_id))
         return "(var " ++ var_kir_name(st, var_id) ++ ")"
     }
     if read_state_cell(st.template_depth) > 0 {
@@ -1626,6 +1627,10 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     let old_inferred: i64 = read_state_cell(st.closure_return_ty)
     let old_flags: i64 = read_state_cell(st.current_fn_flags)
     let old_flow: i64 = read_state_cell(st.move_flow)
+    let old_activation_return = read_state_cell(st.island_return)
+    let old_arena = read_state_cell(st.arena_context)
+    write_state_cell(st.island_return, 0)
+    write_state_cell(st.arena_context, 0)
     let old_placed: i64 = read_state_cell(st.placed_refs)
     let old_depths: i64 = read_state_cell(st.placement_depths)
     let old_parameters: i64 = read_state_cell(st.parameter_count)
@@ -1697,6 +1702,8 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     write_state_cell(st.placement_depths, old_depths)
     write_state_cell(st.parameter_count, old_parameters)
     write_state_cell(st.move_flow, old_flow)
+    write_state_cell(st.island_return, old_activation_return)
+    write_state_cell(st.arena_context, old_arena)
     write_state_cell(st.loop_depth, old_loop)
     write_state_cell(st.ambient_manager_depth, old_ambient)
     set_block_exit(st, old_exit)
@@ -1730,6 +1737,9 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
         flow_binding_event(st, binding, 1, pos)
         flow_binding_event(st, binding, 8, pos)
         if type_contains_view(st, ty) { stack_only = true }
+        if read_state_cell(st.island_frame) != 0 && managed_ref_kind(st, ty) != HIR_REF_NONE {
+            report_error_at(st, pos, "E0905", "closure cannot capture a reference from an activation")
+        }
         let scope: i64 = ivec_get(st.var_managers, binding)
         if scope > managed_depth { managed_depth = scope }
         buf_push_str(fields, " " ++ field ++ ":" ++ kir_type)
@@ -2329,6 +2339,19 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         return "(void)"
     }
     if instance {
+        let mut_island = declaration_in_package(st, receiver_ty, "std.mem", "MutIsland")
+        let frozen_island = declaration_in_package(st, receiver_ty, "std.mem", "FrozenIsland")
+        if (mut_island || frozen_island) && explicit == 0 {
+            if str_eq(name, "with_mut") || str_eq(name, "with_ref") {
+                return parse_island_activation(st, pos, receiver_ty, receiver, mut_island, str_eq(name, "with_mut"))
+            }
+            if str_eq(name, "collect") {
+                let owner = operand_binding(st, receiver, false)
+                if active_island_pin(st, owner) >= 0 {
+                    report_error_at(st, pos, "E0904", "cannot " ++ name ++ " a pinned island")
+                }
+            }
+        }
         let builtin: String = parse_builtin_method(st, pos, receiver_ty, receiver, name, explicit)
         if !str_eq(builtin, "") { return builtin }
         if aggregate_kind(st, receiver_ty) == 8 {
@@ -2756,6 +2779,9 @@ fn convert_try_result(st: CompilerState, pos: i64, ty: i64, target: i64, operand
 }
 
 fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: String, label: String) -> String {
+    if read_state_cell(st.island_return) != 0 {
+        report_error_at(st, pos, "E0905", "propagate the Result from the activation explicitly")
+    }
     let ty: i64 = get_last_ty(st)
     let ret: i64 = read_state_cell(st.return_ty)
     let mut result: String = operand
@@ -2789,6 +2815,9 @@ fn option_pattern(st: CompilerState, binding: String, payload: i64) -> String {
 }
 
 fn lower_try_option(st: CompilerState, pos: i64, operand: String) -> String {
+    if read_state_cell(st.island_return) != 0 {
+        report_error_at(st, pos, "E0905", "propagate the Option from the activation explicitly")
+    }
     let ty: i64 = get_last_ty(st)
     let ret: i64 = read_state_cell(st.return_ty)
     if ret != 5 && aggregate_kind(st, ret) != 4 {
@@ -3995,7 +4024,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
         report_error_at(st, pos, "E0201", "undefined variable `" ++ name ++ "`")
     } else {
         place = "(var " ++ var_kir_name(st, id) ++ ")"
-        set_last_ty(st, var_type(st, id))
+        set_last_ty(st, modal_var_type(st, pos, id))
     }
     let mut writable: bool = id >= 0 && var_mutable(st, id)
     let mut through_heap: bool = false
@@ -4048,6 +4077,15 @@ fn parse_assignment(st: CompilerState, op: i64) {
     flow_value_use(st, rhs_pos, rhs, get_last_ty(st), 8)
     let prelude: String = end_capture(st, previous)
     write_state_cell(st.inline_mode, mode)
+    let actual_qualifier = managed_ref_kind(st, get_last_ty(st))
+    let frame = read_state_cell(st.island_frame)
+    if !whole_binding && actual_qualifier == HIR_REF_TEMP_RO {
+        report_error_at(st, rhs_pos, "E0903", "cannot store a temporarily downgraded reference")
+    } else if !whole_binding && modal_package(st, pos) && actual_qualifier == HIR_REF_ANY {
+        report_error_at(st, rhs_pos, "E0901", "cannot store a universal reference in a field")
+    } else if frame != 0 && id >= 0 && id < ivec_get(frame, 2) && actual_qualifier != HIR_REF_NONE && writable {
+        report_error_at(st, rhs_pos, "E0908", "cannot write an activation reference into an outer binding")
+    }
     if through_heap && (type_contains_view(st, ty) || type_contains_view(st, get_last_ty(st))) {
         report_error_at(st, rhs_pos, "E0712", "cannot store a value containing an `@view` in a heap field")
     }
@@ -4198,6 +4236,11 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         let pos: i64 = cur_pos(st)
         let keyword: String = peek_text(st)
         advance(st)
+        let activation = read_state_cell(st.island_return)
+        if activation != 0 && read_state_cell(st.loop_depth) == ivec_get(activation, 4) {
+            report_error_at(st, pos, "E0206", "`" ++ keyword ++ "` requires a loop inside the activation")
+            return ""
+        }
         if read_state_cell(st.loop_depth) == 0 &&
             has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_BOUNDARY_FLAG) {
             report_error_at(st, pos, "E0202",
@@ -4223,6 +4266,11 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
     if at_kw(st, "return") {
         let pos: i64 = cur_pos(st)
         advance(st)
+        let activation = read_state_cell(st.island_return)
+        if activation != 0 && read_state_cell(st.return_ty) != -2 {
+            parse_activation_return(st, activation, pos)
+            return ""
+        }
         if has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_BOUNDARY_FLAG) {
             report_error_at(st, pos, "E0202",
                 "`return` cannot exit a `with (err: ...)` body")
@@ -8003,4 +8051,179 @@ fn parse_comptime_branch(st: CompilerState, pos: i64, already_taken: bool) {
             parse_unrolled_body(st)
         }
     }
+}
+
+struct IslandReturn {
+    frame: i64,
+    ty: i64,
+    slot: String,
+    storage: String,
+    join: i64,
+    loop_depth: i64,
+    defers: i64,
+}
+
+// The frame handle remains an integer for the existing parser state cells.
+// Strings needed for emission use the same indexed string storage as operands.
+fn island_return_state(state: i64) -> IslandReturn {
+    let names = ivec_get(state, 2)
+    return IslandReturn {
+        frame: ivec_get(state, 0), ty: ivec_get(state, 1),
+        slot: svec_get(names, 0), storage: svec_get(names, 1),
+        join: ivec_get(state, 3), loop_depth: ivec_get(state, 4), defers: ivec_get(state, 5),
+    }
+}
+
+fn parse_activation_return(st: CompilerState, state: i64, pos: i64) {
+    let result = island_return_state(state)
+    let next = cur_pos(st)
+    let kind = peek_kind(st)
+    let empty = kind == TOK_RBRACE || kind == TOK_SEMI || kind == TOK_EOF || token_line(st, next) != token_line(st, pos)
+    let mut value = "(void)"
+    if !empty {
+        value = parse_expected(st, result.ty)
+        check_activation_result(st, next, get_last_ty(st))
+        flow_transfer_return(st, next, value, get_last_ty(st))
+        value = coerce_value(st, next, result.ty, value, "activation return")
+    } else {
+        let _unit = require_type(st, pos, result.ty, TY_VOID, "activation return")
+    }
+    if read_state_cell(st.loop_depth) != result.loop_depth {
+        report_error_at(st, pos, "E0202", "activation return cannot cross a loop; use a break and return the block result")
+    }
+    if result.ty != TY_VOID {
+        emit_stmt(st, "SET", "set", " (var " ++ result.slot ++ ") (wrap some " ++ result.storage ++ " " ++ value ++ ")")
+    }
+    flow_run_defers(st, result.defers)
+    flow_exit_bindings(st, ivec_get(result.frame, 2), pos)
+    flow_link(st, flow_current(st), result.join)
+    flow_select(st, -1)
+    ivec_set(state, 6, 1)
+    emit_stmt(st, "BREAK", "break", "")
+    set_block_exit(st, true)
+}
+
+fn check_activation_result(st: CompilerState, pos: i64, ty: i64) {
+    if ty < 0 { return }
+    let facts = frontend_hir_type_facts(st, ty)
+    if !hir_modal_type_can_cross(facts) || ((facts & HIR_MODAL_BUFFER) != 0 && ivec_get(st.tok_kinds, pos) != TOK_STR) {
+        report_error_at(st, pos, "E0905", "activation result must be ModeCrossing; evacuate island-owned buffers")
+    }
+}
+
+fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiver: String,
+                           mutable_island: bool, writable: bool) -> String {
+    enable_modal_package(st, pos)
+    let start_errors = error_count(st)
+    let owner = operand_binding(st, receiver, false)
+    if owner < 0 {
+        report_error_at(st, pos, "E0908", "an activation requires a local island handle")
+    }
+    let already_pinned = active_island_pin(st, owner) >= 0
+    if writable && already_pinned { report_error_at(st, pos, "E0904", "island already has an active root borrow") }
+    let _pipe = expect_kind(st, TOK_PIPE, "a lexical island callback")
+    let root_pos = cur_pos(st)
+    let _name = expect_kind(st, TOK_IDENT, "an activation root binding")
+    let _colon = expect_kind(st, TOK_COLON, "a type for the activation root")
+    // A lambda's closing pipe is outside the root type.
+    let root_ty = parse_primary_type(st)
+    let _end_pipe = expect_kind(st, TOK_PIPE, "`|` after the activation root")
+    let _arrow = expect_kind(st, TOK_ARROW, "`->` before the activation result type")
+    let result_ty = parse_type(st)
+    if peek_kind(st) != TOK_LBRACE {
+        report_error_at(st, cur_pos(st), "E0101", "expected an activation callback body")
+    }
+    if root_ty < 0 || result_ty < 0 || peek_kind(st) != TOK_LBRACE {
+        let _body = skip_braced_body(st)
+        let _close = expect_kind(st, TOK_RPAREN, "`)` after the activation")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let activation = frontend_activation(st, pos, receiver_ty, root_pos, root_ty, result_ty, writable)
+    frontend_verify_activation(st, activation)
+    let frame = ivec_new()
+    let prior_frame = read_state_cell(st.island_frame)
+    let base = var_count(st)
+    let _parent = ivec_push(frame, prior_frame)
+    let _owner = ivec_push(frame, if owner >= 0 { ivec_get(st.var_positions, owner) } else { -1 })
+    let _base = ivec_push(frame, base)
+    let _position = ivec_push(frame, pos)
+    let _writable = ivec_push(frame, if writable { 1 } else { 0 })
+    let root = flow_reg_var(st, root_pos, root_ty, 0)
+    let handle = new_temporary(st)
+    let ticket = new_temporary(st)
+    let mut manager = "none"
+    if writable {
+        write_state_cell(st.island_header_used, 1)
+        let header = hir_kir_reinterpret_pointer(new_temporary(st), new_temporary(st), "(var " ++ handle ++ ")", "ref:struct:$island.header")
+        let arena = aggregate_name(st, lookup_aggregate(st, "ArenaMgr"))
+        manager = "(field (struct " ++ arena ++ " handle=(field " ++ header ++ " manager 2)) handle 0)"
+    }
+    let prior_loop = read_state_cell(st.loop_depth)
+    let prior_return = read_state_cell(st.island_return)
+    let old_expected = read_state_cell(st.expected_expr_ty)
+    let old_mode = read_state_cell(st.inline_mode)
+    let result_slot = new_temporary(st)
+    let result_storage = if result_ty == TY_VOID { "" } else { ty_to_kir(st, option_type(st, pos, result_ty)) }
+    let names = svec_new()
+    let _slot = svec_push(names, result_slot)
+    let _storage = svec_push(names, result_storage)
+    let state = ivec_new()
+    let _frame = ivec_push(state, frame)
+    let _type = ivec_push(state, result_ty)
+    let _names = ivec_push(state, names)
+    let join = flow_label(st)
+    let _join = ivec_push(state, join)
+    let _loop = ivec_push(state, prior_loop)
+    let _defers = ivec_push(state, flow_defer_count(st))
+    let _explicit = ivec_push(state, 0)
+    write_state_cell(st.island_frame, frame)
+    write_state_cell(st.island_return, state)
+    write_state_cell(st.expected_expr_ty, result_ty)
+    write_state_cell(st.inline_mode, 1)
+    let previous = begin_capture(st)
+    let mut tail = parse_block(st, result_ty != TY_VOID)
+    let exits = block_exits(st)
+    if !str_eq(tail, "") {
+        check_activation_result(st, cur_pos(st) - 2, get_last_ty(st))
+        flow_transfer_return(st, cur_pos(st) - 1, tail, get_last_ty(st))
+        tail = coerce_value(st, cur_pos(st) - 1, result_ty, tail, "activation body")
+    } else if result_ty != TY_VOID && !exits {
+        report_error_at(st, pos, "E0202", "activation must produce its declared result")
+    }
+    let captured = end_capture(st, previous)
+    write_state_cell(st.island_frame, prior_frame)
+    write_state_cell(st.island_return, prior_return)
+    write_state_cell(st.loop_depth, prior_loop)
+    write_state_cell(st.expected_expr_ty, old_expected)
+    write_state_cell(st.inline_mode, old_mode)
+    restore_vars(st, base)
+    flow_step(st, join)
+    let _close = expect_kind(st, TOK_RPAREN, "`)` after the activation")
+    set_block_exit(st, false)
+    if error_count(st) != start_errors {
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let mut body = kir_block(captured, tail)
+    if ivec_get(state, 6) != 0 {
+        let mut before = ""
+        let mut after = ""
+        let mut final_value = ""
+        if result_ty != TY_VOID {
+            before = " (let " ++ result_slot ++ " " ++ result_storage ++ " (wrap none " ++ result_storage ++ "))"
+            if !str_eq(tail, "") {
+                after = " (set (var " ++ result_slot ++ ") (wrap some " ++ result_storage ++ " " ++ tail ++ "))"
+            }
+            let value = new_temporary(st)
+            final_value = "(match_expr " ++ ty_to_kir(st, result_ty) ++ " (var " ++ result_slot ++ ")" ++
+                " (arm " ++ option_pattern(st, value, result_ty) ++ " (var " ++ value ++ "))" ++
+                " (default " ++ pattern_unreachable_value(st, result_ty) ++ "))"
+        }
+        body = kir_block(before ++ " (while (bool 1) " ++ kir_block(captured ++ after ++ " (break)", "") ++ ")", final_value)
+    }
+    set_last_ty(st, result_ty)
+    let root_id = activation.function.bindings.index_get(activation.scope.binding.slot).type_id
+    return hir_kir_activation(activation.hir, activation.scope, activation.diagnostics, root, root_id,
+        handle, ticket, receiver, lookup_member(st, receiver_ty, "handle"), mutable_island && !already_pinned, manager, body)
 }

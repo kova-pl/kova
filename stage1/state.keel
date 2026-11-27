@@ -13,6 +13,9 @@ struct CompilerState {
     tok_kinds: i64,
     modal_packages: i64,
     arena_context: StateCell,
+    island_frame: StateCell,
+    island_return: StateCell,
+    island_header_used: StateCell,
     tok_texts: i64,
     tok_files: i64,
     tok_lines: i64,
@@ -408,6 +411,9 @@ fn st_new(running_tests: bool) -> CompilerState {
         tok_kinds: ivec_new(),
         modal_packages: ivec_new(),
         arena_context: new_state_cell(0),
+        island_frame: new_state_cell(0),
+        island_return: new_state_cell(0),
+        island_header_used: new_state_cell(0),
         tok_texts: svec_new(),
         tok_files: svec_new(),
         tok_lines: ivec_new(),
@@ -1158,6 +1164,36 @@ fn lookup_var(st: CompilerState, name: String) -> i64 {
 
 fn var_type(st: CompilerState, id: i64) -> i64 {
     return ivec_get(st.var_types, id)
+}
+
+// Each activation stores its parent, the owner binding's token position,
+// the first local binding, the activation site and the write capability.
+fn active_island_pin(st: CompilerState, owner: i64) -> i64 {
+    if owner < 0 { return -1 }
+    let position = ivec_get(st.var_positions, owner)
+    let mut frame = read_state_cell(st.island_frame)
+    while frame != 0 {
+        if ivec_get(frame, 1) == position { return ivec_get(frame, 3) }
+        frame = ivec_get(frame, 0)
+    }
+    return -1
+}
+
+fn modal_var_type(st: CompilerState, pos: i64, binding: i64) -> i64 {
+    let ty = var_type(st, binding)
+    let kind = managed_ref_kind(st, ty)
+    if kind != HIR_REF_MUT && kind != HIR_REF_FROZEN { return ty }
+    let mut frame = read_state_cell(st.island_frame)
+    while frame != 0 {
+        if ivec_get(frame, 4) != 0 {
+            if binding < ivec_get(frame, 2) {
+                return managed_ref_type(st, pos, pointee_type(st, ty), HIR_REF_TEMP_RO)
+            }
+            return ty
+        }
+        frame = ivec_get(frame, 0)
+    }
+    return ty
 }
 
 fn var_mutable(st: CompilerState, id: i64) -> bool {

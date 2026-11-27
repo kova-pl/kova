@@ -144,3 +144,52 @@ fn report_hir_diagnostics(st: CompilerState, diagnostics: Vec[HirDiagnostic]) {
         i += 1
     }
 }
+
+struct FrontendActivation {
+    hir: HirModule,
+    types: FrontendHirTypes,
+    function: HirFn,
+    scope: HirStmt,
+    diagnostics: Vec[HirDiagnostic],
+}
+
+fn frontend_activation(st: CompilerState, pos: i64, receiver: i64, root_pos: i64,
+                       root: i64, result: i64, writable: bool) -> FrontendActivation {
+    let hir = hir_module("activation")
+    let types = FrontendHirTypes { table: hir.types, slots: ivec_new() }
+    let unit = frontend_hir_type(st, types, TY_VOID)
+    let receiver_ty = frontend_hir_type(st, types, receiver)
+    let root_ty = frontend_hir_type(st, types, root)
+    let world = hir_add_island(hir, HirIsland {
+        parent: HirIslandId { slot: -1 }, span_pos: pos,
+        mode: if frontend_hir_kind(st, receiver) == HIR_TY_FROZEN_ISLAND { HIR_WORLD_FROZEN_RO } else { HIR_WORLD_LOCAL_MUT },
+    })
+    let id = hir_add_fn(hir, "activation", unit)
+    let function = hir.functions.index_get(id.slot)
+    let handle = hir_add_binding(function, HirBinding {
+        name: "island", type_id: receiver_ty, span_pos: pos, island_id: world,
+        is_param: true, is_borrowed: true,
+    })
+    let binder = hir_add_binding(function, HirBinding {
+        name: token_text(st, root_pos), type_id: root_ty, span_pos: root_pos, island_id: world,
+    })
+    let mut scope = hir_stmt(if writable { HIR_STMT_WITH_MUT } else { HIR_STMT_WITH_REF }, pos)
+    scope.body = hir_add_body(hir)
+    scope.island_id = world
+    scope.value = hir_var(hir, function, handle, pos)
+    scope.binding = binder
+    scope.return_type = frontend_hir_type(st, types, result)
+    let _scope = hir_add_stmt(hir, function.body, scope)
+    return FrontendActivation {
+        hir: hir, types: types, function: function, scope: scope,
+        diagnostics: Vec[HirDiagnostic].new(),
+    }
+}
+
+fn frontend_verify_activation(st: CompilerState, activation: FrontendActivation) {
+    let diagnostics = activation.diagnostics
+    let cfg = hir_build_cfg(activation.hir, activation.function, diagnostics)
+    let reachable = hir_verify_cfg(activation.hir, activation.function, cfg, diagnostics)
+    hir_verify_modal(activation.hir, activation.function, cfg, reachable, diagnostics)
+    report_hir_diagnostics(st, diagnostics)
+}
