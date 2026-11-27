@@ -590,6 +590,7 @@ verify_struct_field_defaults_bmeta() {
 
 verify_struct_field_defaults() {
     verify run "$fixtures/struct_field_defaults.keel" 0
+    verify run "$fixtures/struct_field_defaults_generic.keel" 0
     verify check "$fixtures/struct_field_defaults_neg.keel" 1 E0202
     verify check "$fixtures/struct_field_defaults_neg_missing.keel" 1 E0202
     verify check "$fixtures/struct_field_defaults_neg_impure.keel" 1 E0804

@@ -29,7 +29,16 @@ std::string Lowerer::fresh_tmp(std::string_view prefix) {
 
 
 IrExprPtr Lowerer::maybe_coerce_dyn(IrExprPtr expr, sema::SemTypeId target_type) {
-    if (!expr || expr->type == sema_.types.void_type() || !sema_.types.is_dyn_trait(target_type)) return expr;
+    if (!expr || expr->type == sema_.types.void_type()) return expr;
+    if (!sema_.types.is_dyn_trait(target_type)) {
+        const auto numeric = [&](sema::SemTypeId type) {
+            return sema_.types.is_int(type) || sema_.types.is_float(type);
+        };
+        if (expr->type != target_type && numeric(expr->type) && numeric(target_type)) {
+            return std::make_unique<IrExpr>(IrExpr{target_type, IrCast{std::move(expr), target_type}});
+        }
+        return expr;
+    }
     if (expr->type == target_type) return expr;
     const auto dispatch = sema_.types.dyn_dispatch_key(target_type);
     sema::SemTypeId inner = sema_.types.is_heap_ref(expr->type)
@@ -438,9 +447,17 @@ static IrExprPtr lower_constant(const ConstantValue& value, sema::SemTypeId type
     }, value);
 }
 
+sema::SemTypeId Lowerer::type_of(ExprId id) const {
+    if (expr_type_overrides_) {
+        if (const auto found = expr_type_overrides_->find(id.index); found != expr_type_overrides_->end())
+            return found->second;
+    }
+    return sema_.type_of(id, current_mono_fn_);
+}
+
 IrExprPtr Lowerer::lower_expr(ExprId id) {
     const auto& node = ast_.exprs.get(id.index);
-    const auto ty = sema_.type_of(id, current_mono_fn_);
+    const auto ty = type_of(id);
     const auto lower_variant = [&](sema::SemTypeId owner, const std::string& variant, const std::vector<ExprId>& args) {
         const auto& en = std::get<sema::EnumTypeSem>(sema_.types.get(owner).kind);
         const auto found = sema_.types.find_enum_variant(owner, variant);
@@ -460,6 +477,8 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
             using T = std::decay_t<decltype(e)>;
             if constexpr (std::is_same_v<T, IntExpr>) {
                 const auto magnitude = parse_integer_magnitude(e.text).magnitude;
+                if (sema_.types.is_float(ty))
+                    return std::make_unique<IrExpr>(IrExpr{ty, IrFloatLit{static_cast<double>(magnitude)}});
                 return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{std::bit_cast<int64_t>(magnitude)}});
             } else if constexpr (std::is_same_v<T, FloatExpr>) {
                 return std::make_unique<IrExpr>(IrExpr{ty, IrFloatLit{std::strtod(e.text.c_str(), nullptr)}});
@@ -555,6 +574,9 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 if (e.op == TokenKind::Minus) {
                     if (const auto* literal = std::get_if<IntExpr>(&ast_.exprs.get(e.operand.index).kind)) {
                         const auto bits = uint64_t{0} - parse_integer_magnitude(literal->text).magnitude;
+                        if (sema_.types.is_float(ty))
+                            return std::make_unique<IrExpr>(
+                                IrExpr{ty, IrFloatLit{-static_cast<double>(parse_integer_magnitude(literal->text).magnitude)}});
                         return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{std::bit_cast<int64_t>(bits)}});
                     }
                 }
@@ -635,7 +657,7 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                         return std::make_unique<IrExpr>(
                             IrExpr{ty, IrIntOp{target.substr(6), lower_expr(fe->base), lower_expr(e.args[0])}});
                     }
-                    const auto base_ty = sema_.type_of(fe->base, current_mono_fn_);
+                    const auto base_ty = type_of(fe->base);
                     if (e.args.empty() && fe->field == "len" &&
                         (base_ty == sema_.types.string_type() || sema_.types.slice(base_ty) ||
                          sema_.types.fixed_array(base_ty)))
@@ -738,7 +760,7 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 if (const auto* key = sema_.types.key(ty); key && key->nominal_id) {
                     return std::make_unique<IrExpr>(IrExpr{ty, IrIntLit{static_cast<int64_t>(key->nominal_id)}});
                 }
-                const auto base_ty = sema_.type_of(e.base, current_mono_fn_);
+                const auto base_ty = type_of(e.base);
                 if (e.field == "len" && (base_ty == sema_.types.string_type() || sema_.types.slice(base_ty) ||
                                          sema_.types.fixed_array(base_ty)))
                     return std::make_unique<IrExpr>(IrExpr{ty, IrSliceLen{lower_expr(e.base)}});
@@ -774,7 +796,9 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                 if (const auto defaults = sema_.struct_literal_defaults.find(id.index);
                     defaults != sema_.struct_literal_defaults.end()) {
                     for (const auto& f : defaults->second) {
+                        const auto saved_overrides = std::exchange(expr_type_overrides_, &f.expr_types);
                         auto value = lower_expr(f.value);
+                        expr_type_overrides_ = saved_overrides;
                         const auto field = std::ranges::find(fields, f.name, &sema::StructFieldSem::name);
                         if (field != fields.end()) value = maybe_coerce_dyn(std::move(value), field->type);
                         sl.fields.emplace_back(f.name, std::move(value));

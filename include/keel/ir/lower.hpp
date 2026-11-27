@@ -31,12 +31,14 @@ private:
 
     std::vector<std::vector<CleanupItem>> cleanup_scopes_;
     int tmp_counter_ = 0;
+    const std::unordered_map<uint32_t, sema::SemTypeId>* expr_type_overrides_ = nullptr;
 
     std::string fresh_tmp(std::string_view prefix);
     IrFunction lower_fn(const FnDecl& fn, const std::string& mangled_name,
                         const std::vector<sema::SemTypeId>& param_types, sema::SemTypeId ret_type);
     std::vector<IrStmtPtr> lower_block_stmts(const BlockExpr& blk, bool is_fn_root);
     void lower_stmt(StmtId id, std::vector<IrStmtPtr>& out);
+    sema::SemTypeId type_of(ExprId id) const;
     IrExprPtr lower_expr(ExprId id);
     IrExprPtr lower_spawn(ExprId receiver, const sema::SpawnClosureInfo& info, sema::SemTypeId type);
     IrExprPtr maybe_widen_result(IrExprPtr expr, sema::SemTypeId target_type);

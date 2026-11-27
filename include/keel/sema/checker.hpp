@@ -76,6 +76,13 @@ struct ChannelSlotInfo {
     SemTypeId element;
 };
 
+struct ResolvedStructDefault {
+    std::string name;
+    ExprId value{};
+    SemTypeId type = kInvalidType;
+    std::unordered_map<uint32_t, SemTypeId> expr_types;
+};
+
 struct SemaResult {
     std::unordered_map<std::string, GeneratorSignature> generators;
     std::unordered_map<std::string, std::unordered_map<uint32_t, SemTypeId>> generator_bindings;
@@ -102,7 +109,7 @@ struct SemaResult {
     std::unordered_map<uint32_t, std::vector<WithSlot>> with_slots;
     std::unordered_map<std::string, SemTypeId> global_keys;
     std::unordered_map<uint32_t, ConstantValue> constant_uses;
-    std::unordered_map<uint32_t, std::vector<StructLitField>> struct_literal_defaults;
+    std::unordered_map<uint32_t, std::vector<ResolvedStructDefault>> struct_literal_defaults;
     std::unordered_map<std::string, std::unordered_map<uint32_t, uint64_t>> mono_const_uses;
     std::unordered_map<uint32_t, TemplatePlan> template_plans;
     TemplateTypes template_types{};
@@ -375,11 +382,13 @@ private:
     SemTypeId resolve_type(TypeId id);
     SemTypeId check_expr(ExprId id, SemTypeId expected = kInvalidType);
     bool pure_field_default(ExprId id) const;
-    void validate_field_default(ExprId id, SemTypeId expected, Span span);
+    void validate_field_default(ExprId id, SemTypeId expected, Span span,
+                                std::unordered_map<uint32_t, SemTypeId>* expr_types = nullptr);
     void check_stmt(StmtId id);
     bool is_lvalue_mutable(ExprId id, Span span);
     void record_expr_type(ExprId id, SemTypeId ty);
     void record_call_target(ExprId id, std::string target);
+    std::unordered_map<uint32_t, SemTypeId>* expr_type_sink_ = nullptr;
 };
 
 }  // namespace keel::sema
