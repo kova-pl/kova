@@ -740,6 +740,12 @@ keel_enable_warnings(keelc_cgu_codegen_tests)
 keel_apply_rpath(keelc_cgu_codegen_tests)
 add_test(NAME keelc_cgu_codegen_tests COMMAND keelc_cgu_codegen_tests)
 
+add_executable(keelc_global_cache_tests tests/test_global_cache.cpp)
+target_link_libraries(keelc_global_cache_tests PRIVATE keel_codegen)
+keel_enable_warnings(keelc_global_cache_tests)
+keel_apply_rpath(keelc_global_cache_tests)
+add_test(NAME keelc_global_cache_tests COMMAND keelc_global_cache_tests)
+
 add_executable(keelc_dwarf_debug_tests tests/test_dwarf_debug.cpp)
 target_link_libraries(keelc_dwarf_debug_tests PRIVATE keel_driver)
 target_compile_definitions(keelc_dwarf_debug_tests PRIVATE KEEL_VERIFY_LLVM_IR=1)

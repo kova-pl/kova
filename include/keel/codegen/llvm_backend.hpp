@@ -49,12 +49,15 @@ struct KirModuleContracts {
     // KIR uses ATTR fn <name> may_suspend or no_suspend for both definitions and imports.
     std::unordered_map<std::string, bool> may_suspend;
     const WasmChunkLinkage* wasm_chunk = nullptr;
+    // Compiler-emitted canonical specialization names keyed by KIR symbol.
+    std::unordered_map<std::string, std::string> generic_specializations;
 };
 
 struct CoroFrameEvidence {
     std::string symbol;
     std::optional<uint64_t> frame_bytes;
     bool stackful_fallback = false;
+    std::string generic_specialization;
 };
 
 struct ProbeArgument {
@@ -176,7 +179,8 @@ public:
                                             int shard_index,
                                             int shard_count,
                                             const KirSourceLocationTable* locations = nullptr,
-                                            const std::string& split_dwarf_file = {});
+                                            const std::string& split_dwarf_file = {},
+                                            const std::string& split_dwarf_output = {});
 
     [[nodiscard]] static std::vector<std::string> bootstrap_link_libraries();
     [[nodiscard]] static std::string executable_directory();

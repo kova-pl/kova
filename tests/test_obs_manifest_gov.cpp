@@ -507,8 +507,54 @@ pub fn build_batch(items: i64) -> String {
     const auto rejected = build_observed("--verify-perf-lock");
     check(rejected.status == 1 && rejected.err.find("exceeded") != std::string::npos);
 
+    auto generic_source = driver::read_text_file(root / "observed.keel");
+    const auto declaration = generic_source.find("fn spill_child(");
+    const auto call = generic_source.find("spill_child(reactor, 700)");
+    if (declaration != std::string::npos && call != std::string::npos) {
+        generic_source.insert(call + std::string_view("spill_child").size(), "[i64]");
+        generic_source.insert(declaration + std::string_view("fn spill_child").size(), "[T]");
+        write("observed.keel", generic_source);
+        const auto generic_build = build_observed("--obs-anchors=explicit");
+        if (generic_build.status) std::cerr << generic_build.err;
+        check(generic_build.status == 0);
+        const auto generic = ObsManifest::from_json(driver::read_text_file(root / "observed.obs-manifest.json"));
+        const auto specialization = std::ranges::find(generic.sites, "spill_child[i64]",
+                                                       &ObsSite::generic_specialization);
+        check(specialization != generic.sites.end() && specialization->symbol == "coro_stackless_demo.spill_child" &&
+              specialization->coro_frame_bytes.value_or(0) > 1024);
+    } else {
+        check(false);
+    }
+
     const auto governance = driver::run_process(compiler.string(), {"check", "--ci-governance", "--ack-all", "--json"}, root.string());
     check(governance.status == 1 && governance.out.find("E1901") != std::string::npos);
+
+    write("test-evidence.keel", R"keel(
+import std.os.{env_get}
+
+extern "c" fn keel_write_file(path: String, content: String) -> i64
+
+test "large evidence" {
+    let path = match env_get("KEEL_TEST_EVIDENCE_OUT") { Some(value) => value, None => "" }
+    let mut payload = "x"
+    let mut power = 0
+    while power < 20 {
+        payload = payload ++ payload
+        power += 1
+    }
+    let records = "{\"kind\":\"kept\"}\n{\"kind\":\"dropped\",\"data\":\"" ++ payload ++ "\"}\n"
+    assert_eq(unsafe { keel_write_file(path, records) }, 0)
+}
+)keel");
+    const auto test = driver::run_process(compiler.string(), {"test", "test-evidence.keel", "--json"}, root.string());
+    check(test.status == 0);
+    const auto report = keel::sema::JsonReader(test.out).read();
+    const auto& evidence = report.at("data").at("evidence").items();
+    const auto& coverage = report.at("coverage");
+    check(report.at("status").text() == "partial" && coverage.at("dropped").number<int>() == 1);
+    const auto& missing = coverage.at("missing").items();
+    check(missing.size() == 1 && missing.front().text() == "test_evidence_truncated");
+    check(evidence.size() == 1 && evidence.front().at("kind").text() == "kept");
 }
 
 }  // namespace

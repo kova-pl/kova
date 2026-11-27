@@ -6,6 +6,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -37,6 +38,8 @@ struct SpecializationSpec {
 
 // Canonical on-disk layout of the shared user cache:
 //   cas/<2>/<digest>          immutable content-addressed blobs
+//   cas/<2>/cgu-<key>.o      CGU objects and their digest/debug sidecars
+//   cas/<2>/kir-<key>.cgu    ordered module CGU keys
 //   ac/<2>/<key>              action cache records
 //   p/<2>/<pkg_hash>/         read-only unpacked third-party packages
 //   rt/<toolchain_target>/    shared runtime/std cache
@@ -47,6 +50,8 @@ public:
 
     [[nodiscard]] const std::filesystem::path& root() const noexcept { return root_; }
     [[nodiscard]] std::filesystem::path cas_path(std::string_view digest) const;
+    [[nodiscard]] std::filesystem::path cgu_object_path(std::string_view key) const;
+    [[nodiscard]] std::filesystem::path kir_manifest_path(std::string_view key) const;
     [[nodiscard]] std::filesystem::path action_path(std::string_view key) const;
     [[nodiscard]] std::filesystem::path package_shard(std::string_view hash) const;
     [[nodiscard]] std::filesystem::path package_path(std::string_view hash) const;
@@ -56,6 +61,11 @@ public:
 private:
     std::filesystem::path root_;
 };
+
+// Small, checksummed indexes for module CGU keys and per-CGU artifact digests.
+// Missing or invalid indexes are cache misses. Publication is atomic.
+[[nodiscard]] std::vector<std::string> read_cgu_cache_index(const std::filesystem::path& path);
+void write_cgu_cache_index(const std::filesystem::path& path, std::span<const std::string> digests);
 
 struct CacheRoots {
     std::filesystem::path global;
