@@ -401,6 +401,37 @@ void test_stage1_generic_type_parameter_escapes(const std::string& compiler) {
             "type-parameter escapes must not produce secondary parse errors: " + diagnostics);
 }
 
+void test_stage1_with_err_suspend_transitive(const std::string& compiler) {
+    const auto root = repository_root(compiler);
+
+    const auto transitive = run_check(
+        compiler, {(root / "tests/stage1_conformance/wfix_stage1_with_err_suspend_helpers.keel").string()});
+    const auto diagnostics = transitive.err + transitive.out;
+    require(transitive.code == 1,
+            "suspension reachable through helpers or methods must be rejected inside with (err: ...)");
+    for (const std::string_view callee : {"helper_yield", "helper_channel", "helper_reactor",
+                                          "helper_select", "send", "sleep_ns"}) {
+        require(diagnostics.find("suspendable function `" + std::string(callee) + "`") != std::string::npos,
+                std::string(callee) + " must be reported as reachable suspension: " + diagnostics);
+    }
+
+    const auto direct_select = run_check(
+        compiler, {(root / "tests/stage1_conformance/wfix_stage1_with_err_direct_select.keel").string()});
+    const auto select_diagnostics = direct_select.err + direct_select.out;
+    require(direct_select.code == 1 && select_diagnostics.find("cannot use `select`") != std::string::npos,
+            "a direct select inside with (err: ...) must report E0220: " + select_diagnostics);
+
+    const auto pure = run_check(
+        compiler, {(root / "tests/stage1_conformance/wfix_stage1_with_err_pure_helpers.keel").string()});
+    require(pure.code == 0,
+            "pure helpers and println must remain valid inside with (err: ...): " + pure.err + pure.out);
+
+    const auto managers = run_check(compiler, {(root / "tests/fixtures/custom_managers_demo.keel").string()});
+    require(managers.code == 0,
+            "manager calls used by custom_managers_demo must not be treated as coroutine suspension: " +
+                managers.err + managers.out);
+}
+
 void test_lint_fix(const std::string& compiler) {
     FixtureDirectory fixture;
     write_lint_project(fixture);
@@ -1332,6 +1363,7 @@ int main(int argc, char** argv) {
         test_stage1_cross_package_generic_static(compiler);
         test_stage1_private_static_type_access(compiler);
         test_stage1_generic_type_parameter_escapes(compiler);
+        test_stage1_with_err_suspend_transitive(compiler);
         test_lint_fix(compiler);
         test_finding_ids_and_inline_allow(compiler);
         test_baseline_ack_workflow(compiler);

@@ -1377,7 +1377,11 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64) -> Stri
         validate_extern_call(st, pos, flags, name)
         check_decl_access(st, pos, ivec_get(st.fn_positions, id), flags, "function", "call")
         check_call_effects(st, pos, name, effect_mask(flags))
-        check_err_boundary_suspend(st, pos, name)
+        if is_suspend_primitive(name) {
+            check_err_boundary_suspend(st, pos, name)
+        } else {
+            check_err_boundary_callee(st, pos, name, id)
+        }
         warn_deprecated_call(st, pos, id, name)
         record_deprecated_site(st, pos, name, id)
         params = fn_param_types(st, id)
@@ -1483,6 +1487,13 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
         return "(void)"
     }
     let effects: i64 = function_effects(st, ty)
+    if !has_decl_flag(effects, 1) {
+        mark_suspend_root(st)
+        if err_boundary_active(st) {
+            report_error_at(st, pos, "E0220",
+                "`with (err: ...)` body cannot call an indirect function value without `@no_suspend`")
+        }
+    }
     if has_decl_flag(effects, 8) && read_state_cell(st.unsafe_depth) == 0 {
         report_error_at(st, pos, "E0224", "calling an extern C function value requires an unsafe block")
     }
@@ -1620,6 +1631,8 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     let mode: i64 = read_state_cell(st.inline_mode)
     write_state_cell(st.inline_mode, 1)
     let previous: i64 = begin_capture(st)
+    let old_suspend_scope: i64 = read_state_cell(st.suspend_scope)
+    write_state_cell(st.suspend_scope, -2 - id)
     let mut tail: String = ""
     if peek_kind(st) == 123 {
         let prior: i64 = read_state_cell(st.expected_expr_ty)
@@ -1629,6 +1642,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     } else {
         tail = parse_expected(st, ret)
     }
+    write_state_cell(st.suspend_scope, old_suspend_scope)
     let actual: i64 = get_last_ty(st)
     if ret < 0 {
         let inferred: i64 = read_state_cell(st.closure_return_ty)
@@ -1743,7 +1757,15 @@ fn parse_captured_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     let sig_types: i64 = member_types(st, signature)
     let closure_types: i64 = member_types(st, ty)
     let name: String = closure_function_name(type_component(st, ty, 1))
-    check_call_effects(st, pos, "closure", function_effects(st, signature))
+    let effects: i64 = function_effects(st, signature)
+    if !has_decl_flag(effects, 1) {
+        mark_suspend_root(st)
+        if err_boundary_active(st) {
+            report_error_at(st, pos, "E0220",
+                "`with (err: ...)` body cannot call a closure without `@no_suspend`")
+        }
+    }
+    check_call_effects(st, pos, "closure", effects)
     let environment: String = temporary_value(st, ty, value)
     let args: i64 = operand_list()
     let params: i64 = ivec_new()
@@ -1830,6 +1852,7 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
         set_last_ty(st, -1)
         return "(void)"
     }
+    check_err_boundary_callee(st, pos, name, id)
     let mut target: String = svec_get(st.fn_names, id)
     if owner >= 0 && container_mut_receiver(st, id) && is_struct_type(st, owner) {
         let receiver_expr: String = svec_get(ivec_get(operands, 0), 0)
@@ -2348,6 +2371,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
             check_decl_access(st, pos, ivec_get(st.fn_positions, id), flags, "method", "call")
         }
         check_call_effects(st, pos, name, effect_mask(flags))
+        check_err_boundary_callee(st, pos, name, id)
         warn_deprecated_call(st, pos, id, name)
         record_reference(st, pos, name, ivec_get(st.fn_positions, id), name, "fn", function_value_type(st, id))
         record_deprecated_site(st, pos, name, id)
@@ -2410,6 +2434,13 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
     record_reference(st, pos, name, ivec_get(signature, 14), name, "fn", ivec_get(signature, 6))
     let guarantees: i64 = effect_mask(trait_method_flags(st, trait_ty, index))
     let caller: i64 = effect_mask(read_state_cell(st.current_fn_flags))
+    if !has_decl_flag(guarantees, 1) {
+        mark_suspend_root(st)
+        if err_boundary_active(st) {
+            report_error_at(st, pos, "E0220", "`with (err: ...)` body cannot call erased method `" ++
+                name ++ "` because its contract does not guarantee `@no_suspend`")
+        }
+    }
     if !effect_superset(guarantees, caller) || (read_state_cell(st.guard_depth) > 0 && !has_decl_flag(guarantees, 1)) {
         report_error_at(st, pos, "E0886", "erased method `" ++ name ++ "` does not provide the required effects")
     }
@@ -4644,6 +4675,9 @@ fn emit_manager_ffi_externs(st: CompilerState) {
 }
 
 fn emit_context_dispatchers(st: CompilerState) {
+    // Every function and closure body has been parsed by this point, so the
+    // deferred `with (err: ...)` suspension analysis can see transitive edges.
+    check_with_err_suspension(st)
     emit_manager_ffi_externs(st)
     let mut next: i64 = 0
     while next < ivec_len(st.context_dispatch_types) {
@@ -4741,24 +4775,120 @@ const WITH_ERR_BOUNDARY_FLAG: i64 = 1073741824
 
 // Extra sentinel bit for the `with (err: ...)` body. Trap dispatch runs under
 // setjmp/longjmp, so a suspension point inside the body could never be
-// recovered; the parser rejects the raw stackless suspend primitives with
-// E0220. Closures reset `current_fn_flags`, so a spawned task may still
-// suspend while the boundary itself stays trap-only.
+// recovered; the parser rejects raw primitives, direct calls whose callee
+// reaches one transitively, indirect/dyn calls without a `@no_suspend`
+// contract, and `select` with E0220. Closures reset `current_fn_flags`, so a
+// spawned task may still suspend while the boundary itself stays trap-only.
 const WITH_ERR_NO_SUSPEND_FLAG: i64 = 4096
 
+// `may_suspend` means "can switch the active Keel coroutine while the trap
+// frame is live". Blocking waits that park the native carrier in place
+// (`keel_sync_mutex_lock`, `keel_sync_sem_acquire`,
+// `keel_sync_completion_wait`) are not coroutine yields on that carrier and
+// are deliberately not listed here; the runtime still fatal-traps if a
+// coroutine suspends inside an active trap isolation boundary.
 fn is_suspend_primitive(name: String) -> bool {
     return str_eq(name, "keel_coro_yield") || str_eq(name, "keel_io_reactor_sleep_ns") ||
-        str_eq(name, "keel_sync_chan_recv") || str_eq(name, "keel_sync_chan_send")
+        str_eq(name, "keel_io_reactor_wait_fd") || str_eq(name, "keel_sync_chan_recv") ||
+        str_eq(name, "keel_sync_chan_send") || str_eq(name, "keel_vthread_chan_recv") ||
+        str_eq(name, "keel_vthread_chan_send") || str_eq(name, "keel_ffi_offload_blocking") ||
+        str_eq(name, "keel_vthread_select") || str_eq(name, "keel_select_wait") ||
+        str_starts_with(name, "keel_abi_select_wait") ||
+        (str_starts_with(name, "keel_mpmc_chan_") && suspend_ends_with(name, "_wait")) ||
+        (str_starts_with(name, "keel_reactor_") && suspend_contains(name, "_wait"))
+}
+
+fn suspend_ends_with(s: String, suffix: String) -> bool {
+    if str_len(suffix) > str_len(s) { return false }
+    return str_eq(str_slice(s, str_len(s) - str_len(suffix), str_len(s)), suffix)
+}
+
+fn suspend_contains(s: String, needle: String) -> bool {
+    if str_len(needle) == 0 { return true }
+    let mut i: i64 = 0
+    while i + str_len(needle) <= str_len(s) {
+        if str_eq(str_slice(s, i, i + str_len(needle)), needle) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn current_suspend_scope(st: CompilerState) -> i64 {
+    return read_state_cell(st.suspend_scope)
+}
+
+// Direct suspension points attribute to the function or closure currently
+// being parsed. Closures use distinct negative scope ids so a spawned task
+// may suspend without making the enclosing trap boundary look suspending.
+fn mark_suspend_root(st: CompilerState) {
+    let scope: i64 = current_suspend_scope(st)
+    if scope == -1 || contains_number(st.suspend_roots, scope) { return }
+    let _root: i64 = ivec_push(st.suspend_roots, scope)
+}
+
+fn record_suspend_edge(st: CompilerState, callee: i64) {
+    let scope: i64 = current_suspend_scope(st)
+    if scope == -1 || callee < 0 { return }
+    let _from: i64 = ivec_push(st.suspend_edges, scope)
+    let _to: i64 = ivec_push(st.suspend_edges, callee)
+}
+
+fn err_boundary_active(st: CompilerState) -> bool {
+    return has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_NO_SUSPEND_FLAG)
 }
 
 fn check_err_boundary_suspend(st: CompilerState, pos: i64, name: String) {
     if !is_suspend_primitive(name) {
         return
     }
-    if has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_NO_SUSPEND_FLAG) {
+    mark_suspend_root(st)
+    if err_boundary_active(st) {
         report_error_at(st, pos, "E0220",
             "`with (err: ...)` body cannot call suspendable operation `" ++ name ++
             "` because trap dispatch cannot cross a suspension point")
+    }
+}
+
+// Direct Keel calls are checked after every body has been parsed, so a helper
+// that reaches a suspension point transitively is still rejected.
+fn check_err_boundary_callee(st: CompilerState, pos: i64, name: String, callee: i64) {
+    record_suspend_edge(st, callee)
+    if callee < 0 || !err_boundary_active(st) { return }
+    let _pos: i64 = ivec_push(st.suspend_sites, pos)
+    let _callee: i64 = ivec_push(st.suspend_site_callees, callee)
+    let _name: i64 = svec_push(st.suspend_site_names, name)
+}
+
+fn propagate_may_suspend(st: CompilerState) {
+    let mut changed: bool = true
+    while changed {
+        changed = false
+        let mut i: i64 = 0
+        while i + 1 < ivec_len(st.suspend_edges) {
+            let caller: i64 = ivec_get(st.suspend_edges, i)
+            let callee: i64 = ivec_get(st.suspend_edges, i + 1)
+            if contains_number(st.suspend_roots, callee) &&
+                !contains_number(st.suspend_roots, caller) {
+                let _root: i64 = ivec_push(st.suspend_roots, caller)
+                changed = true
+            }
+            i += 2
+        }
+    }
+}
+
+fn check_with_err_suspension(st: CompilerState) {
+    propagate_may_suspend(st)
+    let mut i: i64 = 0
+    while i < ivec_len(st.suspend_sites) {
+        let callee: i64 = ivec_get(st.suspend_site_callees, i)
+        if contains_number(st.suspend_roots, callee) {
+            report_error_at(st, ivec_get(st.suspend_sites, i), "E0220",
+                "`with (err: ...)` body cannot call suspendable function `" ++
+                svec_get(st.suspend_site_names, i) ++
+                "` because trap dispatch cannot cross a suspension point")
+        }
+        i += 1
     }
 }
 
@@ -6898,7 +7028,10 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
             write_state_cell(st.inline_mode, 1)
             previous = begin_capture(st)
         }
+        let old_suspend_scope: i64 = read_state_cell(st.suspend_scope)
+        write_state_cell(st.suspend_scope, id)
         let tail: String = parse_block(st, ret_ty != 3)
+        write_state_cell(st.suspend_scope, old_suspend_scope)
         write_state_cell(st.policy_scope, saved_policy)
         flow_exit_bindings(st, 0, cur_pos(st) - 1)
         move_flow_finish(st)
