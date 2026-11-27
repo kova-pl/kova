@@ -4,6 +4,8 @@
 #include "patterns.hpp"
 #include "keel/frontend/literals.hpp"
 #include "ownership.hpp"
+#include "keel/comptime/eval.hpp"
+#include "../comptime/vm.hpp"
 #include "impl_pattern.hpp"
 
 #include <algorithm>
@@ -1606,23 +1608,6 @@ SemaResult Checker::check(const FileAst& file) {
 bool Checker::pure_field_default(ExprId id) const {
     if (!id.valid()) return true;
     const auto& node = ast_.exprs.get(id.index);
-    const auto integer_zero = [&](const auto& self, ExprId value) -> bool {
-        if (!value.valid()) return false;
-        const auto& kind = ast_.exprs.get(value.index).kind;
-        if (const auto* literal = std::get_if<IntExpr>(&kind)) {
-            const auto parsed = parse_integer_magnitude(literal->text);
-            return parsed.error == std::errc{} && parsed.magnitude == 0;
-        }
-        if (const auto* constant = std::get_if<ConstantExpr>(&kind)) {
-            const auto* number = std::get_if<int64_t>(&constant->value);
-            return number && *number == 0;
-        }
-        if (const auto* unary = std::get_if<UnaryExpr>(&kind);
-            unary && (unary->op == TokenKind::Minus || unary->op == TokenKind::Plus)) {
-            return self(self, unary->operand);
-        }
-        return false;
-    };
     return std::visit(
         [&](const auto& e) -> bool {
             using T = std::decay_t<decltype(e)>;
@@ -1648,10 +1633,6 @@ bool Checker::pure_field_default(ExprId id) const {
                 return pure_field_default(e.expr);
             } else if constexpr (std::is_same_v<T, BinaryExpr>) {
                 if (e.op == TokenKind::PlusPlus) return false;
-                if ((e.op == TokenKind::Slash || e.op == TokenKind::Percent) &&
-                    integer_zero(integer_zero, e.rhs)) {
-                    return false;
-                }
                 return pure_field_default(e.lhs) && pure_field_default(e.rhs);
             } else if constexpr (std::is_same_v<T, IndexExpr>) {
                 return pure_field_default(e.base) && pure_field_default(e.index);
@@ -1733,16 +1714,28 @@ bool Checker::validate_field_default(ExprId id, SemTypeId expected, Span span,
         return finish(false);
     }
     const auto saved_sink = std::exchange(expr_type_sink_, expr_types);
+    const auto errors_before = diag_.error_count();
     const auto actual = check_expr(id, expected);
     expr_type_sink_ = saved_sink;
+    if (diag_.error_count() != errors_before) return finish(false);
     const auto compatible = expected == kInvalidType || value_compatible(
         expected, actual, ast_.exprs.get(id.index).span) ||
-        ((res_.types.is_int(expected) || res_.types.is_float(expected)) &&
-         (res_.types.is_int(actual) || res_.types.is_float(actual)));
+        (res_.types.is_float(expected) && res_.types.is_int(actual));
     if (!res_.types.is_error(actual) && !compatible) {
         diag_.error("E0202", span, "struct field default expects `" + res_.types.to_string(expected) +
                         "`, got `" + res_.types.to_string(actual) + "`");
         return finish(false);
+    }
+    const auto& expression = ast_.exprs.get(id.index).kind;
+    if (std::holds_alternative<IdentExpr>(expression) ||
+        std::holds_alternative<UnaryExpr>(expression) ||
+        std::holds_alternative<BinaryExpr>(expression)) {
+        DiagEngine scratch;
+        const comptime::ComptimeConfig config;
+        comptime::Vm vm(ast_, scratch, config);
+        if (auto folded = vm.scalar_value(id, res_.constant_uses, true)) {
+            res_.folded_field_defaults.try_emplace(id.index, std::move(*folded));
+        }
     }
     return finish(true);
 }
@@ -2403,6 +2396,19 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 }
                 SemTypeId lt = check_expr(e.lhs);
                 SemTypeId rt = check_expr(e.rhs, lt);
+                if (checking_field_default_ && (e.op == TokenKind::Slash || e.op == TokenKind::Percent)) {
+                    DiagEngine scratch;
+                    const comptime::ComptimeConfig config;
+                    comptime::Vm vm(ast_, scratch, config);
+                    if (auto divisor = vm.scalar_value(e.rhs, res_.constant_uses, false)) {
+                        const auto* integer = std::get_if<int64_t>(&*divisor);
+                        const auto* number = std::get_if<double>(&*divisor);
+                        if ((integer && *integer == 0) || (number && *number == 0.0)) {
+                            diag_.error("E0804", node.span, "division by zero in struct field default");
+                            return res_.types.error_type();
+                        }
+                    }
+                }
                 if (e.op == TokenKind::PlusPlus) { if (current_effects_ & NoAlloc) diag_.error("E0219", node.span, "`@no_alloc` function cannot concatenate strings"); return res_.types.string_type(); }
                 switch (e.op) {
                     case TokenKind::EqEq:
@@ -2938,8 +2944,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             found != resolved.expr_types.end() &&
                             sf.type != kInvalidType && !res_.types.is_error(found->second) &&
                             (value_compatible(sf.type, found->second, node.span) ||
-                             ((res_.types.is_int(sf.type) || res_.types.is_float(sf.type)) &&
-                              (res_.types.is_int(found->second) || res_.types.is_float(found->second))))) {
+                             (res_.types.is_float(sf.type) && res_.types.is_int(found->second)))) {
                             found->second = sf.type;
                         }
                         res_.struct_literal_defaults[id.index].push_back(

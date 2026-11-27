@@ -248,22 +248,61 @@ fn bmeta_expr_tokens(st: CompilerState, start: i64, end: i64) -> String {
     return buf_as_str(out)
 }
 
-fn bmeta_scalar_const_source(st: CompilerState, entry: i64) -> String {
-    let vm = comptime_vm(st)
-    let value = comptime_constant(vm, entry, ivec_get(entry, 0), 0)
-    if read_state_cell(vm.failed) != 0 { return "" }
-    let mut ty = ivec_get(entry, 3)
-    if ty < 0 { ty = value.ty }
-    if ty != TY_STRING && ty != TY_BOOL && !is_integer_type(ty) { return "" }
-    return comptime_source_value(st, ty, value, 0)
+// The comptime String uses a C-string ABI. Follow literal aliases before
+// serialization so a source escape for NUL does not truncate the default.
+fn bmeta_string_const_source(st: CompilerState, start: i64, end: i64, depth: i64) -> String {
+    if end != start + 1 || depth >= MAX_COMPTIME_SOURCE_DEPTH { return "" }
+    let kind = ivec_get(st.tok_kinds, start)
+    if kind == TOK_IDENT {
+        let entry = comptime_constant_named_at(st, token_text(st, start), start)
+        if entry != 0 {
+            return bmeta_string_const_source(st, ivec_get(entry, 1), ivec_get(entry, 2), depth + 1)
+        }
+    }
+    if kind != TOK_STR { return "" }
+    let text = token_text(st, start)
+    let mut i = 0
+    while i + 1 < str_len(text) {
+        if str_at(text, i) == BYTE_BACKSLASH {
+            i += 1
+            if str_at(text, i) == BYTE_0 { return "\"" ++ text ++ "\"" }
+        }
+        i += 1
+    }
+    return ""
 }
 
 fn bmeta_default_tokens(st: CompilerState, start: i64, end: i64) -> String {
-    if start >= 0 && end - start == 1 && ivec_get(st.tok_kinds, start) == TOK_IDENT {
-        let entry = comptime_constant_named_at(st, token_text(st, start), start)
-        if entry != 0 {
-            let folded = bmeta_scalar_const_source(st, entry)
-            if !str_eq(folded, "") { return folded }
+    let mut constant = false
+    let mut i = start
+    while i >= 0 && i < end {
+        if ivec_get(st.tok_kinds, i) == TOK_IDENT {
+            let word = token_text(st, i)
+            if str_eq(word, "as") { return bmeta_expr_tokens(st, start, end) }
+            if comptime_constant_named_at(st, word, i) != 0 { constant = true }
+        }
+        i += 1
+    }
+    if constant {
+        let saved = cur_pos(st)
+        let diagnostics = read_state_cell(st.suppress_diagnostics)
+        write_state_cell(st.suppress_diagnostics, 1)
+        set_pos(st, start)
+        let vm = comptime_vm(st)
+        let value = comptime_expression(vm, comptime_frame(), 1, true, 0)
+        let folded = read_state_cell(vm.failed) == 0 && cur_pos(st) == end
+        set_pos(st, saved)
+        write_state_cell(st.suppress_diagnostics, diagnostics)
+        if folded && value.result == 0 {
+            if is_float_type(value.ty) { return bmeta_float_source(value) }
+            if value.ty == TY_STRING {
+                let literal = bmeta_string_const_source(st, start, end, 0)
+                if !str_eq(literal, "") { return literal }
+            }
+            if value.ty == TY_STRING || value.ty == TY_BOOL || is_integer_type(value.ty) {
+                let source = comptime_source_value(st, value.ty, value, 0)
+                if !str_eq(source, "") { return source }
+            }
         }
     }
     return bmeta_expr_tokens(st, start, end)
@@ -837,6 +876,53 @@ fn bmeta_collect_keys(st: CompilerState, owner: i64, keys: i64) {
         bmeta_collect_key(st, owner, ivec_get(st.context_keys, i), keys)
         i += 1
     }
+}
+
+// The exact decimal expansion of the binary significand matches Stage-0.
+fn bmeta_float_source(value: ComptimeValue) -> String {
+    let number = comptime_float_operand(value)
+    let mut sign = ""
+    if unsafe { copysign(1.0, number) } < 0.0 { sign = "-" }
+    let magnitude = unsafe { copysign(number, 1.0) }
+    if magnitude == 0.0 { return sign ++ "0.0" }
+    let mut exponent = (unsafe { ilogb(magnitude) }) as i64 - 52
+    let mut mantissa = (unsafe { scalbn(magnitude, (-exponent) as i32) }) as i64
+    while exponent < 0 && mantissa % 2 == 0 {
+        mantissa /= 2
+        exponent += 1
+    }
+    let digits = ivec_new()
+    while mantissa > 0 {
+        let _digit = ivec_push(digits, mantissa % 10)
+        mantissa /= 10
+    }
+    let factor = if exponent < 0 { 5 } else { 2 }
+    let fraction = if exponent < 0 { -exponent } else { 0 }
+    let mut n = if exponent < 0 { -exponent } else { exponent }
+    while n > 0 {
+        let mut carry = 0
+        let mut i = 0
+        while i < ivec_len(digits) {
+            let product = ivec_get(digits, i) * factor + carry
+            ivec_set(digits, i, product % 10)
+            carry = product / 10
+            i += 1
+        }
+        if carry > 0 { let _digit = ivec_push(digits, carry) }
+        n -= 1
+    }
+    let out = buf_new()
+    buf_push_str(out, sign)
+    let mut i = ivec_len(digits)
+    if i <= fraction { i = fraction + 1 }
+    while i > 0 {
+        if fraction > 0 && i == fraction { buf_push_str(out, ".") }
+        i -= 1
+        let digit = if i < ivec_len(digits) { ivec_get(digits, i) } else { 0 }
+        buf_push_byte(out, BYTE_0 + digit)
+    }
+    if fraction == 0 { buf_push_str(out, ".0") }
+    return buf_as_str(out)
 }
 
 // A folded composite constant is exported as the source literal that rebuilds

@@ -11,7 +11,7 @@ namespace {
 
 class Vm {
 public:
-    Vm(AstContext& ast, DiagEngine& diag, const ComptimeConfig& config)
+    Vm(const AstContext& ast, DiagEngine& diag, const ComptimeConfig& config)
         : ast_(ast), diag_(diag), config_(config) {}
 
     void index(const FileAst& file) {
@@ -40,29 +40,29 @@ public:
         return literal && literal->path == std::vector<std::string>{"Key"};
     }
 
-    void fold_constants() {
+    void fold_constants(AstContext& ast) {
         for (auto& [_, entry] : constants_) {
             if (!entry.init.valid()) continue;
             steps_ = depth_ = 0;
             try {
                 const auto result = constant(entry, ast_.exprs.get(entry.init.index).span);
-                materialize(entry.init, result);
+                materialize(ast, entry.init, result);
             } catch (const Failure&) {
-                ast_.exprs.get(entry.init.index).kind = ErrorExpr{};
+                ast.exprs.get(entry.init.index).kind = ErrorExpr{};
             }
         }
     }
 
-    bool fold(ExprId id, const std::string& package) {
+    bool fold(AstContext& ast, ExprId id, const std::string& package) {
         const auto* expression = std::get_if<ComptimeExpr>(&ast_.exprs.get(id.index).kind);
         if (!expression) return false;
         steps_ = depth_ = 0;
         try {
             Frame frame{package};
             const auto result = evaluate(expression->operand, frame);
-            materialize(id, frame.flow == Flow::Return ? frame.result : result);
+            materialize(ast, id, frame.flow == Flow::Return ? frame.result : result);
         } catch (const Failure&) {
-            ast_.exprs.get(id.index).kind = ErrorExpr{};
+            ast.exprs.get(id.index).kind = ErrorExpr{};
         }
         return true;
     }
@@ -80,6 +80,15 @@ public:
         }
         evaluating_annotation_ = previous;
         return output;
+    }
+
+    std::optional<ConstantValue> scalar_value(ExprId id,
+        const std::unordered_map<uint32_t, ConstantValue>& bindings, bool require_binding) {
+        scalar_bindings_ = &bindings;
+        read_scalar_binding_ = false;
+        const auto result = annotation_value(id, {});
+        scalar_bindings_ = nullptr;
+        return !require_binding || read_scalar_binding_ ? result : std::nullopt;
     }
 
     ConstantValue run_function(std::string_view name, const std::vector<ComptimeValue>& arguments) {
@@ -133,7 +142,9 @@ private:
         ~Depth() { --depth; }
     };
 
-    AstContext& ast_;
+    const AstContext& ast_;
+    const std::unordered_map<uint32_t, ConstantValue>* scalar_bindings_ = nullptr;
+    bool read_scalar_binding_ = false;
     DiagEngine& diag_;
     const ComptimeConfig& config_;
     uint64_t steps_ = 0;
@@ -168,8 +179,8 @@ private:
         }, value);
     }
 
-    void materialize(ExprId id, const Value& value) {
-        auto& expr = ast_.exprs.get(id.index);
+    void materialize(AstContext& ast, ExprId id, const Value& value) {
+        auto& expr = ast.exprs.get(id.index);
         if (value.failed) fail("E0814", expr.span, "comptime returned Err: " + display(value.value));
         expr.kind = ConstantExpr{value.value};
     }
@@ -341,6 +352,12 @@ private:
             } else if constexpr (std::is_same_v<T, VoidExpr>) {
                 return {};
             } else if constexpr (std::is_same_v<T, IdentExpr>) {
+                if (scalar_bindings_) {
+                    const auto found = scalar_bindings_->find(id.index);
+                    if (found == scalar_bindings_->end()) fail("E0811", expr.span, "expected a scalar constant");
+                    read_scalar_binding_ = true;
+                    return {found->second};
+                }
                 return name(e, frame, expr.span);
             } else if constexpr (std::is_same_v<T, ComptimeExpr>) {
                 return evaluate(e.operand, frame);

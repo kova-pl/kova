@@ -11,8 +11,8 @@ void ComptimeEngine::run_annotation_pipeline(FileAst& file) {
     Vm vm(ast_, diag_, cfg_);
     AnnotationPipeline(ast_, diag_, cfg_).run(file, [&](FileAst& active) {
         vm.index(active);
-        vm.fold_constants();
-    }, [&](ExprId id, const std::string& package) { return vm.fold(id, package); },
+        vm.fold_constants(ast_);
+    }, [&](ExprId id, const std::string& package) { return vm.fold(ast_, id, package); },
     [&](ExprId id, const std::string& package) { return vm.annotation_value(id, package); });
     if (!diag_.has_errors()) RecipeExpansion(ast_, diag_).run(file);
 }

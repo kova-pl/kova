@@ -109,6 +109,7 @@ struct SemaResult {
     std::unordered_map<uint32_t, std::vector<WithSlot>> with_slots;
     std::unordered_map<std::string, SemTypeId> global_keys;
     std::unordered_map<uint32_t, ConstantValue> constant_uses;
+    std::unordered_map<uint32_t, ConstantValue> folded_field_defaults;
     std::unordered_map<uint32_t, std::vector<ResolvedStructDefault>> struct_literal_defaults;
     std::unordered_map<std::string, std::unordered_map<uint32_t, uint64_t>> mono_const_uses;
     std::unordered_map<uint32_t, TemplatePlan> template_plans;

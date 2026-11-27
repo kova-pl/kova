@@ -20,6 +20,7 @@ std::string decode_string_literal(std::string_view text) {
             case 'n': decoded += '\n'; break;
             case 't': decoded += '\t'; break;
             case 'r': decoded += '\r'; break;
+            case '0': decoded += '\0'; break;
             default: decoded += text[index]; break;
         }
     }

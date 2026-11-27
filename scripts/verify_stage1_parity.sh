@@ -601,6 +601,10 @@ verify_struct_field_defaults_bmeta_forms() {
         cmp -s "$package_dir/lib.stage0.bmeta" "$package_dir/lib.stage1.bmeta" &&
         grep -Fq '"name":"port","type":"i64","default":"5432"' "$package_dir/lib.stage0.bmeta" &&
         grep -Fq '"name":"internal","type":"i64","default":"6543"' "$package_dir/lib.stage0.bmeta" &&
+        grep -Fq '"name":"computed_port","type":"i64","default":"5432"' "$package_dir/lib.stage0.bmeta" &&
+        grep -Fq '"name":"ratio","type":"f64","default":"2.5"' "$package_dir/lib.stage0.bmeta" &&
+        grep -Fq '"name":"zero","type":"f64","default":"-0.0"' "$package_dir/lib.stage0.bmeta" &&
+        grep -Fq '"name":"nul_label","type":"String","default":"\"a\\0b\""' "$package_dir/lib.stage0.bmeta" &&
         grep -Fq '"name":"mode","type":"Mode","default":"Mode.Fast"' "$package_dir/lib.stage0.bmeta" &&
         grep -Fq '"name":"alt","type":"Mode","default":".Slow"' "$package_dir/lib.stage0.bmeta" &&
         grep -Fq '"name":"mask","type":"u32","default":"0xF as u32"' "$package_dir/lib.stage0.bmeta" &&
@@ -649,6 +653,9 @@ verify_struct_field_defaults() {
     verify check "$fixtures/struct_field_defaults_neg_try.keel" 1 E0804
     verify check "$fixtures/struct_field_defaults_neg_concat.keel" 1 E0804
     verify check "$fixtures/struct_field_defaults_neg_divzero.keel" 1 E0804
+    verify check "$fixtures/struct_field_defaults_neg_divzero_const.keel" 1 E0804
+    verify check "$fixtures/struct_field_defaults_neg_divzero_expr.keel" 1 E0804
+    verify check "$fixtures/struct_field_defaults_neg_float_to_int.keel" 1 E0202
     verify check "$fixtures/struct_field_defaults_cycle.keel" 1 E0804
     verify check "$fixtures/struct_field_defaults_cycle_expr.keel" 1 E0804
 

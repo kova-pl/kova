@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <charconv>
 #include <cctype>
+#include <cmath>
 #include <map>
 #include <stdexcept>
 #include <tuple>
@@ -415,16 +416,62 @@ std::string render(const BmetaTrait& trait) {
         (trait.type_params.empty() ? "" : ",\"type_params\":" + strings(trait.type_params)) + "}";
 }
 
-std::string default_source(const SemaResult& sema, const AstContext& ast, const FieldDecl& field) {
-    if (field.default_source.empty() || !field.default_value.valid()) return field.default_source;
-    const auto& expression = ast.exprs.get(field.default_value.index).kind;
-    const auto* ident = std::get_if<IdentExpr>(&expression);
-    if (!ident || ident->path.size() != 1) return field.default_source;
-    const auto constant = sema.constant_uses.find(field.default_value.index);
-    if (constant == sema.constant_uses.end()) return field.default_source;
-    if (const auto* number = std::get_if<int64_t>(&constant->second)) return std::to_string(*number);
-    if (const auto* boolean = std::get_if<bool>(&constant->second)) return *boolean ? "true" : "false";
-    if (const auto* text = std::get_if<std::string>(&constant->second)) return quote(*text);
+std::string string_source(std::string_view text) {
+    std::string result = "\"";
+    for (const auto byte : text) {
+        switch (byte) {
+            case '\n': result += "\\n"; break;
+            case '\r': result += "\\r"; break;
+            case '\t': result += "\\t"; break;
+            case '"': result += "\\\""; break;
+            case '\\': result += "\\\\"; break;
+            case '\0': result += "\\0"; break;
+            default: result += byte; break;
+        }
+    }
+    return result + '"';
+}
+
+// Convert the binary significand to its exact decimal value. Both stages
+// use the same spelling, independent of libc formatting and locale.
+std::string float_source(double value) {
+    const bool negative = std::signbit(value);
+    if (value == 0.0) return negative ? "-0.0" : "0.0";
+    const double magnitude = std::abs(value);
+    int exponent = std::ilogb(magnitude) - 52;
+    auto mantissa = static_cast<uint64_t>(std::scalbn(magnitude, -exponent));
+    while (exponent < 0 && mantissa % 2 == 0) {
+        mantissa /= 2;
+        ++exponent;
+    }
+    std::string digits = std::to_string(mantissa);
+    const int factor = exponent < 0 ? 5 : 2;
+    for (int i = 0; i < std::abs(exponent); ++i) {
+        int carry = 0;
+        for (auto digit = digits.rbegin(); digit != digits.rend(); ++digit) {
+            const auto n = (*digit - '0') * factor + carry;
+            *digit = static_cast<char>('0' + n % 10);
+            carry = n / 10;
+        }
+        if (carry) digits.insert(digits.begin(), static_cast<char>('0' + carry));
+    }
+    const auto fraction = static_cast<size_t>(std::max(0, -exponent));
+    if (fraction == 0) {
+        digits += ".0";
+    } else {
+        if (digits.size() <= fraction) digits.insert(0, fraction + 1 - digits.size(), '0');
+        digits.insert(digits.size() - fraction, 1, '.');
+    }
+    return negative ? "-" + digits : digits;
+}
+
+std::string default_source(const SemaResult& sema, const FieldDecl& field) {
+    const auto folded = sema.folded_field_defaults.find(field.default_value.index);
+    if (folded == sema.folded_field_defaults.end()) return field.default_source;
+    if (const auto* number = std::get_if<int64_t>(&folded->second)) return std::to_string(*number);
+    if (const auto* number = std::get_if<double>(&folded->second)) return float_source(*number);
+    if (const auto* boolean = std::get_if<bool>(&folded->second)) return *boolean ? "true" : "false";
+    if (const auto* text = std::get_if<std::string>(&folded->second)) return string_source(*text);
     return field.default_source;
 }
 
@@ -650,7 +697,7 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
                                            : source_type(ast, field.type);
                 layout.push_back(field_type);
                 const auto alignment = explicit_alignment(ast, field.annotations);
-                const auto field_default = default_source(sema, ast, field);
+                const auto field_default = default_source(sema, field);
                 if (type.annotation_schema) {
                     type.annotation_schema->fields.push_back({field.name, field_type, field.is_pub, field_default, alignment});
                 } else if (emit_layout) {
