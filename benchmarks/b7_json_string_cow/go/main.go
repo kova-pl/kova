@@ -93,11 +93,46 @@ func sample(values []int64, payload []string, index int) int64 {
 	return values[index] + int64(len(s)) + int64(s[len(s)-1])
 }
 
+var forkSnapshotSink []int64
+
+//go:noinline
+func keepForkSnapshot(snapshot []int64) {
+	forkSnapshotSink = snapshot
+}
+
+func cloneForkValues(values []int64) []int64 {
+	return slices.Clone(values)
+}
+
 //go:noinline
 func forkWrite(values []int64, payload []string, index int, delta int64) int64 {
-	snapshot := slices.Clone(values)
+	snapshot := cloneForkValues(values)
 	snapshot[index] += delta
+	keepForkSnapshot(snapshot)
 	return sample(snapshot, payload, index) + snapshot[(index+1)%1024]
+}
+
+func validateForkSnapshot(values []int64) {
+	expected := slices.Clone(values)
+	snapshot := cloneForkValues(values)
+	const changed = 17
+	const delta = int64(7)
+	snapshot[changed] += delta
+	keepForkSnapshot(snapshot)
+	for i := range snapshot {
+		want := expected[i]
+		if i == changed {
+			want += delta
+		}
+		if snapshot[i] != want {
+			panic("fork snapshot did not copy every element")
+		}
+	}
+	for i := range values {
+		if values[i] != expected[i] {
+			panic("fork changed the original")
+		}
+	}
 }
 
 func cowWork(phase string, count int) {
@@ -114,6 +149,9 @@ func cowWork(phase string, count int) {
 		if i%2 != 0 {
 			payload[i] += "-retained warehouse payload for inventory reconciliation and carrier handoff"
 		}
+	}
+	if phase == "fork_write" {
+		validateForkSnapshot(values)
 	}
 
 	var before, after runtime.MemStats

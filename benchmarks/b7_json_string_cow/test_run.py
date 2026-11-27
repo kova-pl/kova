@@ -66,6 +66,26 @@ class CliTests(unittest.TestCase):
             run.parse_args(["--rounds", "0"])
         self.assertEqual(result.exception.code, 2)
 
+    def test_compiler_paths_find_packaged_compact_runtime(self):
+        with tempfile.TemporaryDirectory() as temp:
+            package = Path(temp)
+            compiler = package / "bin/keelc"
+            compiler.parent.mkdir()
+            compiler.write_bytes(b"compiler")
+            compiler.chmod(0o755)
+            runtime = package / "lib/libkeel_rt.a"
+            compact = package / "lib/libkeel_rt_compact.a"
+            runtime.parent.mkdir()
+            runtime.write_bytes(b"full")
+            compact.write_bytes(b"compact")
+            found, found_runtime, found_compact = run.compiler_paths(compiler)
+            expected_compiler = compiler.resolve()
+            expected_runtime = runtime.resolve()
+            expected_compact = compact.resolve()
+        self.assertEqual(found, expected_compiler)
+        self.assertEqual(found_runtime, expected_runtime)
+        self.assertEqual(found_compact, expected_compact)
+
 
 class VerificationTests(unittest.TestCase):
     def test_fixture_and_reference(self):
@@ -94,6 +114,16 @@ class VerificationTests(unittest.TestCase):
         })
         with self.assertRaisesRegex(ValueError, "Peak RSS"):
             run.parse_measurement("json", 10, b"json 42 7 10000000 19\n", b"", 12000000)
+
+    def test_go_fork_requires_visible_allocations(self):
+        expected = {"checksum": 7}
+        measurements = {"alloc_count": 0, "peak_rss_bytes": 1, "wall_ms": 1, "workload_ms": 1,
+                        "ops_per_second": 1}
+        with patch.object(run, "command", return_value=(b"", b"")), patch.object(
+            run, "parse_measurement", return_value=(expected, measurements)
+        ):
+            with self.assertRaisesRegex(ValueError, "at least one allocation"):
+                run.measure(Path("go"), "fork_write", 1024, Path("fixture"), None, expected)
 
 
 class ReportTests(unittest.TestCase):
@@ -125,8 +155,21 @@ class ReportTests(unittest.TestCase):
         self.json_path.write_bytes(raw + b" ")
         self.assertNotEqual(self.cli_verify().returncode, 0)
 
+    def test_markdown_documents_copy_and_sso_caveats(self):
+        rendered = run.report_markdown(report_fixture(), "f" * 64)
+        self.assertIn("no public owned bulk-copy API", rendered)
+        self.assertIn("not a short-string optimization (SSO) microbenchmark", rendered)
+
     def test_missing_report_fails(self):
         self.assertNotEqual(self.cli_verify().returncode, 0)
+
+    def test_verify_sync_requires_canonical_json(self):
+        report = report_fixture()
+        run.publish_reports(report, self.directory)
+        raw = self.json_path.read_bytes()
+        self.json_path.write_bytes(raw.replace(b"\n  ", b"\n    ", 1))
+        with self.assertRaisesRegex(ValueError, "canonical deterministic"):
+            run.verify_sync(self.directory)
 
     def test_failed_markdown_replace_restores_previous_pair(self):
         report = report_fixture()
@@ -146,6 +189,44 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(self.json_path.read_bytes(), old)
         run.verify_sync(self.directory)
         self.assertEqual(set(self.directory.iterdir()), {self.json_path, self.md_path})
+
+    def test_interrupted_markdown_replace_restores_previous_pair(self):
+        report = report_fixture()
+        run.publish_reports(report, self.directory)
+        old_json = self.json_path.read_bytes()
+        old_markdown = self.md_path.read_bytes()
+        report["provenance"]["git_dirty"] = True
+        replace = os.replace
+
+        def interrupt_markdown(src, dest):
+            if dest == self.md_path:
+                raise KeyboardInterrupt
+            replace(src, dest)
+
+        with patch.object(run.os, "replace", side_effect=interrupt_markdown):
+            with self.assertRaises(KeyboardInterrupt):
+                run.publish_reports(report, self.directory)
+        self.assertEqual(self.json_path.read_bytes(), old_json)
+        self.assertEqual(self.md_path.read_bytes(), old_markdown)
+        run.verify_sync(self.directory)
+
+    def test_interrupt_after_markdown_publish_keeps_new_pair(self):
+        report = report_fixture()
+        run.publish_reports(report, self.directory)
+        report["provenance"]["git_dirty"] = True
+        expected = (json.dumps(report, indent=2, allow_nan=False) + "\n").encode()
+        replace = os.replace
+
+        def interrupt_after_markdown(src, dest):
+            replace(src, dest)
+            if dest == self.md_path:
+                raise KeyboardInterrupt
+
+        with patch.object(run.os, "replace", side_effect=interrupt_after_markdown):
+            with self.assertRaises(KeyboardInterrupt):
+                run.publish_reports(report, self.directory)
+        self.assertEqual(self.json_path.read_bytes(), expected)
+        run.verify_sync(self.directory)
 
 
 if __name__ == "__main__":
