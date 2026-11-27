@@ -381,6 +381,7 @@ private:
         llvm::Value* cleanup;
     };
     std::vector<Evidence> evidence_;
+    std::vector<Evidence> legacy_error_evidence_;
     std::unordered_map<std::string, llvm::Value*> cleanup_nodes_;
     std::unordered_map<std::string, std::vector<llvm::Function*>> vtable_thunks_;
 
@@ -1129,6 +1130,37 @@ private:
         builder_.CreateStore(trap_decider(policy), builder_.CreateStructGEP(layout, manager, 0));
         builder_.CreateStore(state, builder_.CreateStructGEP(layout, manager, 1));
         return manager;
+    }
+
+    void push_legacy_error_evidence(llvm::Function* handler, llvm::Value* context) {
+        // The Stage-1 compatibility callback uses the message and ignores the
+        // legacy kind string. Keep the policy on cleanup_top while the runtime
+        // enters its stack-based isolation boundary.
+        auto* signature = llvm::FunctionType::get(i32_ty(), {ptr_ty(), ptr_ty(), i1_ty()}, false);
+        auto* decide = llvm::Function::Create(signature, llvm::Function::InternalLinkage,
+                                              handler->getName() + ".decide", llvm_mod_.get());
+        decide->addFnAttr(llvm::Attribute::NoUnwind);
+        decide->addParamAttr(2, llvm::Attribute::ZExt);
+        {
+            llvm::IRBuilderBase::InsertPointGuard saved(builder_);
+            builder_.SetInsertPoint(llvm::BasicBlock::Create(ctx_, "entry", decide));
+            builder_.SetCurrentDebugLocation({});
+            auto* raw = decide->getArg(1);
+            auto* message = builder_.CreateLoad(ptr_ty(), builder_.CreateStructGEP(trap_info_layout(), raw, 1));
+            auto* action = builder_.CreateCall(handler, {
+                builder_.CreatePtrToInt(decide->getArg(0), i64_ty()),
+                llvm::ConstantPointerNull::get(ptr_ty()), message,
+                builder_.CreateZExt(decide->getArg(2), i64_ty())});
+            builder_.CreateRet(builder_.CreateSelect(
+                builder_.CreateICmpEQ(action, builder_.getInt64(KEEL_TRAP_ISOLATE_TASK)),
+                builder_.getInt32(KEEL_TRAP_DECISION_ISOLATE_TASK),
+                builder_.getInt32(KEEL_TRAP_DECISION_POISON_AND_ABORT)));
+        }
+        auto* layout = llvm::StructType::get(ctx_, {ptr_ty(), ptr_ty()});
+        auto* manager = create_entry_alloca(layout, "err.manager");
+        builder_.CreateStore(decide, builder_.CreateStructGEP(layout, manager, 0));
+        builder_.CreateStore(builder_.CreateIntToPtr(context, ptr_ty()), builder_.CreateStructGEP(layout, manager, 1));
+        legacy_error_evidence_.push_back(push_evidence(0, "err", manager));
     }
 
     llvm::Value* emit_isolate(const ir::IrIsolate& isolate, sema::SemTypeId type) {
@@ -3266,6 +3298,18 @@ private:
                             av = builder_.CreatePtrToInt(av, i64_ty());
                         }
                         args.push_back(av);
+                    }
+                    if (target == "keel_err_mgr_push") {
+                        auto* handler = llvm::dyn_cast<llvm::Function>(args.front());
+                        if (handler && handler->getName().starts_with("keel_fn_$evidence.legacy.decide.")) {
+                            push_legacy_error_evidence(handler, args[1]);
+                            return nullptr;
+                        }
+                    }
+                    if (target == "keel_err_mgr_pop" && !legacy_error_evidence_.empty()) {
+                        pop_evidence(legacy_error_evidence_.back());
+                        legacy_error_evidence_.pop_back();
+                        return nullptr;
                     }
                     if (const auto* chunk = wasm_chunk(); chunk && chunk->lazy_modules) {
                         const auto it = chunk->lazy_modules->find(target);
