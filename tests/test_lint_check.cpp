@@ -1394,24 +1394,28 @@ void test_bmeta_body_cutoff(const std::string& compiler) {
     };
     const auto seed = (fs::path(compiler).parent_path() /
         (std::string("keelc-bootstrap") + fs::path(compiler).extension().string())).string();
-    fixture.write("api.keel",
+    const std::string contracts =
         "package api\n"
         "pub const LIMIT: i64 = 4 + 5\n"
+        "pub struct Entry { pub count: i64 = LIMIT }\n"
+        "pub enum Choice { Empty, Count(i64) }\n"
+        "pub trait Read { type Item; fn read(self) -> Self.Item; }\n"
+        "pub fn fixed[const N: i64](values: [N]i64) -> i64 { return N }\n"
+        "pub fn refs(a: ref Entry, b: ref mut Entry, c: ref frozen Entry) -> i64 { return a.count }\n";
+    fixture.write("api.keel", contracts +
         "fn helper(n: i64) -> i64 { return n + 1 }\n"
         "pub fn process(n: i64) -> i64 { return helper(n) }\n");
     const auto header = run(compiler);
     require(header == run(seed), "Stage-0 and Stage-1 must agree on header bytes");
-    fixture.write("api.keel",
-        "package api\n"
-        "pub const LIMIT: i64 = 4 + 5\n"
+    fixture.write("api.keel", contracts +
         "fn extra(n: i64) -> i64 { return n + 2 }\n"
+        "fn dynamic(input: dyn Read[Item = i64]) -> i64 { return input.read() }\n"
         "fn helper(n: i64) -> i64 { return extra(n) }\n"
         "pub fn process(n: i64) -> i64 { print_i64(n); return n }\n");
     require(run(compiler) == header && run(seed) == header,
-            "private functions and body-derived calls and effects must leave metadata byte-identical");
-    fixture.write("api.keel",
-        "package api\n"
-        "pub const LIMIT: i64 = 4 + 5\n"
+            "private helpers, dyn instantiations, and body effects must leave metadata byte-identical");
+    fixture.write("api.keel", contracts +
+        "pub fn read_dynamic(input: dyn Read[Item = i64]) -> i64 { return input.read() }\n"
         "@no_suspend pub fn process(n: i64) -> i64 { return n }\n");
     const auto changed = run(compiler);
     require(changed == run(seed), "Stage-0 and Stage-1 must agree on explicit effects");

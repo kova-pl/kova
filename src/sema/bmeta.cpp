@@ -227,9 +227,9 @@ std::string source_type(const AstContext& ast, TypeId id) {
     }, ast.types.get(id.index).kind);
 }
 
-std::string semantic_type(const TypePool& types, SemTypeId id) {
+std::string semantic_type(const TypePool& types, SemTypeId id, bool package_header = false) {
     if (id >= types.size()) return "void";
-    const auto inner = [&](auto type) { return semantic_type(types, type); };
+    const auto inner = [&](auto type) { return semantic_type(types, type, package_header); };
     return std::visit([&](const auto& type) -> std::string {
         using T = std::decay_t<decltype(type)>;
         if constexpr (std::is_same_v<T, StructTypeSem> || std::is_same_v<T, EnumTypeSem>) {
@@ -250,7 +250,10 @@ std::string semantic_type(const TypePool& types, SemTypeId id) {
             std::vector<std::string> args;
             for (auto arg : type.arguments) args.push_back(inner(arg));
             for (const auto& [name, binding] : type.associated) args.push_back(name + "=" + inner(binding));
-            return std::string(type.is_own ? "own dyn " : "dyn ") + type.trait_name +
+            const auto separator = type.trait_name.find_last_of('.');
+            const auto name = package_header && separator != std::string::npos
+                ? type.trait_name.substr(separator + 1) : type.trait_name;
+            return std::string(type.is_own ? "own dyn " : "dyn ") + name +
                 (args.empty() ? "" : "[" + join(args) + "]");
         } else if constexpr (std::is_same_v<T, OptionTypeSem>) {
             return "Option[" + inner(type.inner) + "]";
@@ -313,15 +316,53 @@ BmetaFnContract signature(const AstContext& ast, const TypePool& types, const Fn
     const auto effects = effect_mask(fn.annotations);
     set_effects(result, effects, !(effects & NoSuspend));
     result.type_params = type_params(ast, fn.type_params);
-    result.ret_type = symbol ? semantic_type(types, symbol->ret_type) : source_type(ast, fn.ret_type);
+    result.ret_type = symbol ? semantic_type(types, symbol->ret_type, true) : source_type(ast, fn.ret_type);
     for (size_t i = 0; i < fn.params.size(); ++i) {
         const auto& param = fn.params[i];
-        result.param_types.push_back(symbol ? semantic_type(types, symbol->param_types[i])
+        result.param_types.push_back(symbol ? semantic_type(types, symbol->param_types[i], true)
             : param.name == "self" && !param.type.valid() ? "Self" : source_type(ast, param.type));
         result.param_mut.push_back(param.is_mut);
         result.param_move.push_back(param.is_move || param.is_own);
     }
     return result;
+}
+
+// Trait slot order is a declaration property, including methods whose
+// associated types will be substituted when a dyn value is instantiated.
+bool contains_bare_self(const AstContext& ast, TypeId id) {
+    if (!id.valid()) return false;
+    const auto has_self = [&](TypeId child) { return contains_bare_self(ast, child); };
+    return std::visit([&](const auto& type) {
+        using T = std::decay_t<decltype(type)>;
+        if constexpr (std::is_same_v<T, NamedType>) {
+            return (type.path.size() == 1 && type.path.front() == "Self") ||
+                std::ranges::any_of(type.type_args, has_self);
+        } else if constexpr (std::is_same_v<T, RefType>) {
+            return has_self(type.inner);
+        } else if constexpr (std::is_same_v<T, DynType>) {
+            return has_self(type.trait_type);
+        } else if constexpr (std::is_same_v<T, SliceType>) {
+            return has_self(type.elem);
+        } else if constexpr (std::is_same_v<T, FixedArrayType>) {
+            return has_self(type.element);
+        } else if constexpr (std::is_same_v<T, AssociatedArgumentType>) {
+            return has_self(type.value);
+        } else if constexpr (std::is_same_v<T, UnionType>) {
+            return std::ranges::any_of(type.members, has_self);
+        } else if constexpr (std::is_same_v<T, FnType>) {
+            return has_self(type.ret) || std::ranges::any_of(type.params, has_self);
+        }
+        return false;
+    }, ast.types.get(id.index).kind);
+}
+
+bool has_trait_slot(const AstContext& ast, const FnDecl& method) {
+    if (!method.type_params.empty() || method.params.empty()) return false;
+    const auto& receiver = method.params.front();
+    if (receiver.name != "self" || receiver.is_move || receiver.is_own || receiver.type.valid()) return false;
+    return !contains_bare_self(ast, method.ret_type) &&
+        std::none_of(method.params.begin() + 1, method.params.end(),
+            [&](const Param& param) { return contains_bare_self(ast, param.type); });
 }
 
 std::string render(const LifecycleAnnotations& annotations) {
@@ -370,12 +411,13 @@ std::string render(const BmetaFnContract& fn, bool trait_member = false) {
         ",\"effect_mask\":" + std::to_string(fn.effect_mask) + ",\"receiver\":" + boolean(fn.receiver) +
         ",\"type_params\":" + strings(fn.type_params) + ",\"params\":" + strings(fn.param_types) +
         ",\"param_mut\":" + flags(fn.param_mut) + ",\"param_move\":" + flags(fn.param_move) +
-        ",\"ret\":" + quote(fn.ret_type) + (trait_member ? ",\"slot\":" + std::to_string(fn.slot) : "") +
+        ",\"ret\":" + quote(fn.ret_type) +
         (fn.extern_abi.empty() ? "" : ",\"extern_abi\":" + quote(fn.extern_abi)) +
         render(fn.lifecycle) +
         (fn.effects_of.empty() ? "" : ",\"effects_of\":" + strings(fn.effects_of) +
             ",\"param_names\":" + strings(fn.param_names)) +
-        (fn.is_comptime ? ",\"comptime\":true" : "") + "}";
+        (fn.is_comptime ? ",\"comptime\":true" : "") +
+        (trait_member ? ",\"slot\":" + std::to_string(fn.slot) : "") + "}";
 }
 
 std::string render(const BmetaNominal& type) {
@@ -602,73 +644,9 @@ std::string spell_type(const TypePool& types, SemTypeId type) { return semantic_
 BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, const SemaResult& sema) {
     BmetaSummary out;
     out.package_name = join(file.package_path, ".");
-    bool uses_const_generics = false;
-    std::unordered_set<SemTypeId> scanned;
-    const auto record_type = [&](auto&& record, SemTypeId id) -> void {
-        if (id >= sema.types.size() || !scanned.insert(id).second) return;
-        const auto nested = [&](SemTypeId type) { record(record, type); };
-        const auto& storage = sema.types.get(id).kind;
-        if (const auto* dyn = std::get_if<DynTraitSem>(&storage)) {
-            if (const auto methods = sema.dynamic_methods.find(id); methods != sema.dynamic_methods.end()) {
-                BmetaDynContract contract{semantic_type(sema.types, id), {}};
-                for (const auto& method : methods->second) {
-                    BmetaFnContract slot;
-                    slot.name = method.name;
-                    slot.slot = static_cast<int64_t>(contract.slots.size());
-                    slot.receiver = true;
-                    slot.param_types.push_back("Self");
-                    slot.param_move.push_back(false);
-                    slot.param_mut.push_back(method.mut_receiver);
-                    for (const auto param : method.param_types) {
-                        slot.param_types.push_back(semantic_type(sema.types, param));
-                        slot.param_move.push_back(false);
-                        slot.param_mut.push_back(false);
-                        nested(param);
-                    }
-                    slot.ret_type = semantic_type(sema.types, method.ret_type);
-                    nested(method.ret_type);
-                    set_effects(slot, method.effects, !(method.effects & NoSuspend));
-                    contract.slots.push_back(std::move(slot));
-                }
-                out.dynamic_contracts.push_back(std::move(contract));
-            }
-            for (const auto arg : dyn->arguments) nested(arg);
-            for (const auto& [name, binding] : dyn->associated) nested(binding);
-        } else if (const auto* fixed = std::get_if<FixedArraySem>(&storage)) {
-            uses_const_generics = true;
-            nested(fixed->element);
-        } else if (const auto* record = std::get_if<StructTypeSem>(&storage)) {
-            for (const auto arg : record->type_arguments) nested(arg);
-        } else if (const auto* enumeration = std::get_if<EnumTypeSem>(&storage)) {
-            for (const auto arg : enumeration->type_arguments) nested(arg);
-        } else if (const auto* slice = std::get_if<SliceTypeSem>(&storage)) {
-            nested(slice->element);
-        } else if (const auto* ref = std::get_if<HeapRefSem>(&storage)) {
-            nested(ref->inner);
-        } else if (const auto* option = std::get_if<OptionTypeSem>(&storage)) {
-            nested(option->inner);
-        } else if (const auto* result = std::get_if<ResultTypeSem>(&storage)) {
-            nested(result->ok);
-            nested(result->err);
-        } else if (const auto* function = std::get_if<FnTypeSem>(&storage)) {
-            for (const auto arg : function->params) nested(arg);
-            nested(function->ret);
-        } else if (const auto* errors = std::get_if<ErrorUnionTypeSem>(&storage)) {
-            for (const auto member : errors->members) nested(member);
-        } else if (std::holds_alternative<ConstScalarSem>(storage)) {
-            uses_const_generics = true;
-        }
-    };
-    const auto record = [&](SemTypeId id) { record_type(record_type, id); };
     for (const auto id : file.decls) {
         const auto& node = ast.decls.get(id.index);
         if (node.package_name != out.package_name) continue;
-        std::visit([&](const auto& decl) {
-            if constexpr (requires { decl.is_pub; decl.type_params; }) {
-                if (decl.is_pub && std::ranges::any_of(decl.type_params,
-                    [](const auto& parameter) { return parameter.const_type.valid(); })) uses_const_generics = true;
-            }
-        }, node.kind);
         if (const auto* decl = std::get_if<StructDecl>(&node.kind); decl && decl->is_pub) {
             BmetaNominal type;
             type.name = decl->name;
@@ -697,7 +675,6 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
             const auto tid = sema.symbols.lookup_type(qualified(type.owner, type.name));
             const auto* resolved = tid && decl->type_params.empty()
                 ? std::get_if<StructTypeSem>(&sema.types.get(*tid).kind) : nullptr;
-            if (resolved) for (const auto& field : resolved->fields) record(field.type);
             if (resolved) type.is_unique = sema.types.is_unique(*tid);
             std::vector<std::string> layout;
             const bool emit_layout = type.align || !type.repr.empty() || std::ranges::any_of(decl->fields, [](const auto& field) {
@@ -705,7 +682,7 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
             });
             for (size_t i = 0; i < decl->fields.size(); ++i) {
                 const auto& field = decl->fields[i];
-                auto field_type = resolved ? semantic_type(sema.types, resolved->fields[i].type)
+                auto field_type = resolved ? semantic_type(sema.types, resolved->fields[i].type, true)
                                            : source_type(ast, field.type);
                 layout.push_back(field_type);
                 const auto alignment = explicit_alignment(ast, field.annotations);
@@ -738,7 +715,7 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
                 const auto& variant = decl->variants[i];
                 BmetaVariant item{variant.name, {}};
                 if (resolved) {
-                    for (auto payload : resolved->variants[i].payload_types) item.payload.push_back(semantic_type(sema.types, payload));
+                    for (auto payload : resolved->variants[i].payload_types) item.payload.push_back(semantic_type(sema.types, payload, true));
                 } else {
                     for (auto payload : variant.tuple_fields) item.payload.push_back(source_type(ast, payload));
                     for (const auto& field : variant.struct_fields) item.payload.push_back(source_type(ast, field.type));
@@ -748,33 +725,21 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
             out.nominals.push_back(std::move(type));
         } else if (const auto* decl = std::get_if<TypeAliasDecl>(&node.kind); decl && decl->is_pub) {
             const auto tid = sema.symbols.lookup_type(qualified(node.package_name, decl->name));
-            if (tid) record(*tid);
-            out.aliases.push_back({decl->name, tid && decl->type_params.empty() ? semantic_type(sema.types, *tid)
+            out.aliases.push_back({decl->name, tid && decl->type_params.empty() ? semantic_type(sema.types, *tid, true)
                                                                             : source_type(ast, decl->target),
                                    type_params(ast, decl->type_params)});
         } else if (const auto* decl = std::get_if<TraitDecl>(&node.kind); decl && decl->is_pub) {
             BmetaTrait trait{decl->name, node.package_name, {}, {}};
             trait.type_params = type_params(ast, decl->type_params);
             for (auto bound : decl->supertraits) trait.supertraits.push_back(source_type(ast, bound));
-            const auto trait_name = qualified(node.package_name, decl->name);
-            const auto dynamic = sema.traits.find(trait_name);
-            const std::vector<TraitMethodSig>* slots = dynamic != sema.traits.end() ? &dynamic->second : nullptr;
-            for (const auto& [type, methods] : sema.dynamic_methods) {
-                if (std::get<DynTraitSem>(sema.types.get(type).kind).trait_name == trait_name) {
-                    slots = &methods;
-                    break;
-                }
-            }
+            int64_t next_slot = 0;
             for (const auto& assoc : decl->associated_types) {
                 trait.associated.push_back({assoc.name, assoc.bound.valid() ? source_type(ast, assoc.bound) : ""});
             }
             for (const auto method : decl->methods) {
                 const auto& fn = std::get<FnDecl>(ast.decls.get(method.index).kind);
                 auto contract = signature(ast, sema.types, fn, fn.name, nullptr);
-                if (slots) {
-                    if (const auto m = std::ranges::find(*slots, fn.name, &TraitMethodSig::name); m != slots->end())
-                        contract.slot = m - slots->begin();
-                }
+                if (has_trait_slot(ast, fn)) contract.slot = next_slot++;
                 trait.methods.push_back(std::move(contract));
             }
             std::ranges::sort(trait.associated, {}, &BmetaField::name);
@@ -782,10 +747,6 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
             out.traits.push_back(std::move(trait));
         } else if (const auto* decl = std::get_if<FnDecl>(&node.kind); decl && decl->is_pub && !decl->from_metadata) {
             const auto* symbol = decl->type_params.empty() ? sema.symbols.lookup_fn(decl->name) : nullptr;
-            if (symbol) {
-                for (const auto param : symbol->param_types) record(param);
-                record(symbol->ret_type);
-            }
             out.pub_fns.push_back(signature(ast, sema.types, *decl, decl->name, symbol));
         } else if (const auto* decl = std::get_if<ImplDecl>(&node.kind); decl && !decl->trait_type.valid()) {
             const auto owner = source_type(ast, decl->target_type);
@@ -794,10 +755,6 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
                 if (!fn.is_pub || fn.from_metadata) continue;
                 const auto* symbol = decl->type_params.empty() && fn.type_params.empty()
                     ? sema.symbols.lookup_fn(owner + "__" + fn.name) : nullptr;
-                if (symbol) {
-                    for (const auto param : symbol->param_types) record(param);
-                    record(symbol->ret_type);
-                }
                 auto method = signature(ast, sema.types, fn, owner + "." + fn.name, symbol);
                 if (!decl->type_params.empty()) method.type_params = type_params(ast, decl->type_params);
                 out.methods.push_back(std::move(method));
@@ -807,7 +764,7 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
             if (auto type = sema.global_keys.find(name); type != sema.global_keys.end()) {
                 const auto& key = *sema.types.key(type->second);
                 out.keys.push_back({decl->binding.name, node.package_name, key.nominal_id,
-                    semantic_type(sema.types, key.payload)});
+                    semantic_type(sema.types, key.payload, true)});
             } else if (decl->is_const && decl->binding.init.valid()) {
                 const auto& initializer = ast.exprs.get(decl->binding.init.index).kind;
                 if (const auto* folded = std::get_if<ConstantExpr>(&initializer)) {
@@ -857,8 +814,6 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
         constants_extension = ",\"consts\":" + array(constants);
     }
     std::string target_extension;
-    if (uses_const_generics) out.required_features.push_back("const_generics");
-    if (!out.dynamic_contracts.empty()) out.required_features.push_back("dyn_trait");
     if (std::ranges::any_of(out.nominals, [](const auto& nominal) {
         const auto aligned = [](const auto& field) { return field.align != 0; };
         return nominal.align != 0 || !nominal.repr.empty() || std::ranges::any_of(nominal.layout, aligned) ||
@@ -872,16 +827,6 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
     }
     if (!out.required_features.empty())
         target_extension = ",\"required_features\":" + strings(out.required_features) + target_extension;
-    if (!out.dynamic_contracts.empty()) {
-        std::ranges::sort(out.dynamic_contracts, {}, &BmetaDynContract::type);
-        std::vector<std::string> contracts;
-        for (const auto& contract : out.dynamic_contracts) {
-            std::vector<std::string> slots;
-            for (const auto& slot : contract.slots) slots.push_back(render(slot, true));
-            contracts.push_back("{\"type\":" + quote(contract.type) + ",\"slots\":" + array(slots) + "}");
-        }
-        target_extension += ",\"dyn_contracts\":" + array(contracts);
-    }
     const std::string body = "{\"package\":" + quote(out.package_name) + ",\"aliases\":" + array(aliases) +
         ",\"structs\":" + array(structs) + ",\"enums\":" + array(enums) + ",\"traits\":" + array(traits) +
         ",\"methods\":" + array(methods) + ",\"fns\":" + array(functions) +
