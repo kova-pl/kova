@@ -507,6 +507,25 @@ pub fn build_batch(items: i64) -> String {
     const auto rejected = build_observed("--verify-perf-lock");
     check(rejected.status == 1 && rejected.err.find("exceeded") != std::string::npos);
 
+    auto generic_source = driver::read_text_file(root / "observed.keel");
+    const auto declaration = generic_source.find("fn spill_child(");
+    const auto call = generic_source.find("spill_child(reactor, 700)");
+    if (declaration != std::string::npos && call != std::string::npos) {
+        generic_source.insert(call + std::string_view("spill_child").size(), "[i64]");
+        generic_source.insert(declaration + std::string_view("fn spill_child").size(), "[T]");
+        write("observed.keel", generic_source);
+        const auto generic_build = build_observed("--obs-anchors=explicit");
+        if (generic_build.status) std::cerr << generic_build.err;
+        check(generic_build.status == 0);
+        const auto generic = ObsManifest::from_json(driver::read_text_file(root / "observed.obs-manifest.json"));
+        const auto specialization = std::ranges::find(generic.sites, "spill_child[i64]",
+                                                       &ObsSite::generic_specialization);
+        check(specialization != generic.sites.end() && specialization->symbol == "coro_stackless_demo.spill_child" &&
+              specialization->coro_frame_bytes.value_or(0) > 1024);
+    } else {
+        check(false);
+    }
+
     const auto governance = driver::run_process(compiler.string(), {"check", "--ci-governance", "--ack-all", "--json"}, root.string());
     check(governance.status == 1 && governance.out.find("E1901") != std::string::npos);
 }

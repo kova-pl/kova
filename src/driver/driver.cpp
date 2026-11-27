@@ -2259,6 +2259,7 @@ int finish_observed_build(const Options& opts, const std::string& output, const 
     }
     for (const auto& frame : frames) {
         build::ObsSite site{.tier = 0, .symbol = frame.symbol, .virtual_file = virtual_file(opts.input_path),
+            .generic_specialization = frame.generic_specialization,
             .coro_frame_bytes = frame.frame_bytes, .stackful_fallback = frame.stackful_fallback};
         if (frame.frame_bytes) site.coro_frame_includes_header_align = true;
         if (locations) {
@@ -2269,10 +2270,16 @@ int finish_observed_build(const Options& opts, const std::string& output, const 
             }
         }
         const auto& symbols = sema.at("symbols").items();
-        const auto symbol = std::ranges::find_if(symbols, [&](const auto& row) {
-            return row.at("kind").text() == "fn" && (row.at("qualified_name").text() == frame.symbol ||
-                (row.at("name").text() == frame.symbol && (site.line == 0 ||
-                    virtual_file(row.at("file").text()) == site.virtual_file)));
+        const auto specialization = std::string_view(frame.generic_specialization);
+        const auto name = specialization.empty() ? std::string_view(frame.symbol)
+                                                 : specialization.substr(0, specialization.find('['));
+        const auto symbol = std::ranges::find_if(symbols, [&](const sema::Json& row) {
+            if (row.at("kind").text() != "fn") return false;
+            if (row.at("qualified_name").text() == frame.symbol) return true;
+            if (row.at("name").text() != name) return false;
+            if (site.line == 0) return specialization.empty();
+            return virtual_file(row.at("file").text()) == site.virtual_file &&
+                (specialization.empty() || row.at("line").number<uint32_t>() == site.line);
         });
         if (symbol != symbols.end()) {
             site.symbol = symbol->at("qualified_name").text();

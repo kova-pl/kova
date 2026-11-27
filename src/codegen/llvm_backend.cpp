@@ -4631,12 +4631,20 @@ void instrument_wasm_trace(llvm::Module& module) {
     }
 }
 
-void collect_coro_frame_evidence(llvm::Module& module, std::vector<CoroFrameEvidence>& output) {
+void collect_coro_frame_evidence(llvm::Module& module, const KirModuleContracts* contracts,
+                                 std::vector<CoroFrameEvidence>& output) {
     std::map<std::string, CoroFrameEvidence> records;
     const auto record = [&](llvm::StringRef linker_symbol) -> CoroFrameEvidence& {
         linker_symbol.consume_front("keel_fn_");
         auto [result, inserted] = records.try_emplace(linker_symbol.str());
-        if (inserted) result->second.symbol = result->first;
+        if (inserted) {
+            result->second.symbol = result->first;
+            if (contracts) {
+                const auto specialization = contracts->generic_specializations.find(result->first);
+                if (specialization != contracts->generic_specializations.end())
+                    result->second.generic_specialization = specialization->second;
+            }
+        }
         return result->second;
     };
     for (auto& fn : module) {
@@ -4807,7 +4815,7 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
                                         opts.coro_frame_evidence != nullptr)) return nullptr;
         run_coroutine_passes(*module, mam);
     }
-    if (opts.coro_frame_evidence) collect_coro_frame_evidence(*module, *opts.coro_frame_evidence);
+    if (opts.coro_frame_evidence) collect_coro_frame_evidence(*module, contracts, *opts.coro_frame_evidence);
     if (opts.ephemeral_probe && !instrument_ephemeral_probe(*module, *opts.ephemeral_probe, error_out)) return nullptr;
     if (opts.instrument_wasm_trace) instrument_wasm_trace(*module);
     if (const auto* chunk = contracts ? contracts->wasm_chunk : nullptr) {
@@ -5988,6 +5996,16 @@ private:
             trim_left(text);
             comment.is_pub = text == "pub";
             comments_.push_back(std::move(comment));
+        } else if (source_ && directive("@specialization")) {
+            text.remove_prefix(std::string_view("@specialization").size());
+            trim_left(text);
+            const auto space = text.find_first_of(" \t");
+            if (space == text.npos || space == 0) return;
+            const std::string symbol(text.substr(0, space));
+            text.remove_prefix(space);
+            std::string specialization;
+            if (parse_quoted(text, specialization) && !specialization.empty())
+                source_->contracts.generic_specializations.emplace(symbol, std::move(specialization));
         }
     }
 
