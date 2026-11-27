@@ -86,6 +86,15 @@ class CLITest(unittest.TestCase):
                     run.parse_args([flag, value])
 
 
+class EnvironmentTest(unittest.TestCase):
+    def test_go_cache_program_is_not_inherited(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(
+            os.environ, {"GOCACHEPROG": "/tmp/cache-helper"},
+        ):
+            env = run.build_environment(Path(temporary) / "tmp")
+        self.assertNotIn("GOCACHEPROG", env)
+
+
 class ReportTest(unittest.TestCase):
     def test_provenance_and_phases(self):
         report = sample_report()
@@ -97,6 +106,8 @@ class ReportTest(unittest.TestCase):
         for phase in (*run.KEEL_TIMINGS, "cgu_hits/total"):
             self.assertIn(f"| {phase} |", markdown)
         self.assertIn("| leaf_body_edit | 4646 | 4646 | 4646 | 4646 |", markdown)
+        self.assertIn("Go's default action IDs include the absolute package directory", markdown)
+        self.assertIn("standard-library artifacts", markdown)
 
     def test_verify_sync_cli(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -123,20 +134,44 @@ class ReportTest(unittest.TestCase):
         replace = os.replace
 
         def fail_markdown(source, destination):
-            if destination.name == "results.md":
+            if Path(source).name == "results.md" and Path(destination).name == "results.md":
                 raise OSError("test failure publishing Markdown")
             replace(source, destination)
 
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             run.publish(sample_report(), directory)
-            prior = (directory / "results.json").read_bytes()
+            prior_json = (directory / "results.json").read_bytes()
+            prior_md = (directory / "results.md").read_bytes()
             revised = sample_report()
             revised["provenance"]["git_dirty"] = True
             with patch.object(run.os, "replace", side_effect=fail_markdown):
                 with self.assertRaisesRegex(OSError, "test failure"):
                     run.publish(revised, directory)
-            self.assertEqual((directory / "results.json").read_bytes(), prior)
+            self.assertEqual((directory / "results.json").read_bytes(), prior_json)
+            self.assertEqual((directory / "results.md").read_bytes(), prior_md)
+            run.verify_sync(directory)
+
+    def test_publish_rolls_back_on_keyboard_interrupt(self):
+        replace = os.replace
+
+        def interrupt_markdown(source, destination):
+            if Path(source).name == "results.md" and Path(destination).name == "results.md":
+                raise KeyboardInterrupt
+            replace(source, destination)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            run.publish(sample_report(), directory)
+            prior_json = (directory / "results.json").read_bytes()
+            prior_md = (directory / "results.md").read_bytes()
+            revised = sample_report()
+            revised["provenance"]["git_dirty"] = True
+            with patch.object(run.os, "replace", side_effect=interrupt_markdown):
+                with self.assertRaises(KeyboardInterrupt):
+                    run.publish(revised, directory)
+            self.assertEqual((directory / "results.json").read_bytes(), prior_json)
+            self.assertEqual((directory / "results.md").read_bytes(), prior_md)
             run.verify_sync(directory)
 
 
