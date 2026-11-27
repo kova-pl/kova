@@ -32,6 +32,10 @@ The call chain is exactly three native frames:
 root -> middle -> leaf
 ```
 
+Every implementation marks all three functions as non-inlined. The C++
+profiles additionally use `[[clang::not_tail_called]]` so `-O3` cannot replace
+the middle or root frame with sibling calls.
+
 `leaf(index, fail)` returns `Err(Expected)` when `fail`, otherwise
 `Ok(index * 3 + 7)`. `middle` and `root` propagate the typed error without a
 heap allocation. The driver sets `fail = index % 100 < rate` for the target
@@ -105,10 +109,10 @@ The three server rows are:
 For `live_obsd`, ephemeral CA/server/client certificates are generated in the
 temporary directory with OpenSSL. `run.py` verifies that `keel-obsd` discovers
 the target socket and its 32-byte build ID, opens the active lease through the
-daemon's mTLS instance route, and polls the target's Unix socket. If mTLS
-control is unavailable, it records a clean fallback: a direct manifest probe
-validates the same build ID and a direct Unix-socket lease is opened. The
-daemon remains running in both cases.
+daemon's mTLS instance route, polls through that route while load runs, drains
+the ring through it, and closes the lease through it. The benchmark never opens
+or polls the target's Unix socket directly; an mTLS control failure fails the
+live row cleanly.
 
 The active lease covers every request, including the one invalid-order preflight
 and all warmup requests. The driver asserts the exact observed count:
@@ -187,5 +191,9 @@ python3 -m unittest benchmarks/b12_err_obs_overhead/test_run.py
   `obs=off`.
 
 `results.md` embeds the exact provenance JSON block and the SHA-256 of the JSON
-bytes. Both files are staged and renamed atomically under a shared lock.
-`--verify-sync` rejects stale or manually edited pairings.
+bytes. Both files are staged under the exclusive report lock, with the previous
+versions retained so either rename can be rolled back on any failure or
+interrupt.
+`--verify-sync` regenerates the complete Markdown from the parsed JSON and the
+original JSON byte digest, then requires an exact byte-for-byte match. It
+rejects stale or manually edited pairings, including edits to table cells.

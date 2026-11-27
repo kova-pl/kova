@@ -10,6 +10,7 @@ import (
 
 var errExpected = errors.New("expected")
 
+//go:noinline
 func leaf(index int64, fail bool) (int64, error) {
 	if fail {
 		return 0, errExpected
@@ -17,6 +18,7 @@ func leaf(index int64, fail bool) (int64, error) {
 	return index*3 + 7, nil
 }
 
+//go:noinline
 func middle(index int64, fail bool) (int64, error) {
 	value, err := leaf(index, fail)
 	if err != nil {
@@ -25,6 +27,7 @@ func middle(index int64, fail bool) (int64, error) {
 	return value, nil
 }
 
+//go:noinline
 func root(index int64, fail bool) (int64, error) {
 	value, err := middle(index, fail)
 	if err != nil {

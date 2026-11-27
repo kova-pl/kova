@@ -9,15 +9,18 @@ enum class ErrCode {
     expected,
 };
 
+[[clang::not_tail_called]] __attribute__((noinline))
 std::int64_t leaf(std::int64_t index, bool fail) {
     if (fail) throw ErrCode::expected;
     return index * 3 + 7;
 }
 
+[[clang::not_tail_called]] __attribute__((noinline))
 std::int64_t middle(std::int64_t index, bool fail) {
     return leaf(index, fail);
 }
 
+[[clang::not_tail_called]] __attribute__((noinline))
 std::int64_t root(std::int64_t index, bool fail) {
     return middle(index, fail);
 }

@@ -201,6 +201,23 @@ class DeterministicWorkloadTests(unittest.TestCase):
             run.decode_frame(bytes(damaged))
 
 
+class ArtifactTests(unittest.TestCase):
+    def test_runtime_archive_prefers_installed_lib(self):
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = Path(directory)
+            compiler_dir = prefix / "bin"
+            library_dir = prefix / "lib"
+            compiler_dir.mkdir()
+            library_dir.mkdir()
+            keelc = compiler_dir / "keelc"
+            keelc.write_bytes(b"compiler")
+            adjacent = compiler_dir / "libkeel_rt.a"
+            installed = library_dir / "libkeel_rt.a"
+            adjacent.write_bytes(b"adjacent")
+            installed.write_bytes(b"installed")
+            self.assertEqual(run.runtime_archive(keelc), installed.resolve())
+
+
 class DeltaTests(unittest.TestCase):
     def test_signed_percentage_delta(self):
         self.assertEqual(run.percent_delta(120, 100), 20.0)
@@ -295,6 +312,16 @@ class ReportTests(unittest.TestCase):
         self.write_json(changed)
         self.verify(1, "disagree on provenance")
 
+    def test_markdown_table_tamper_is_rejected(self):
+        run.publish_reports(self.report, self.directory)
+        markdown = self.md_path.read_text()
+        original_cell = "| Keel -O3 | 12.000 |"
+        self.assertIn(original_cell, markdown)
+        self.md_path.write_text(
+            markdown.replace(original_cell, "| Keel -O3 | 12.001 |", 1)
+        )
+        self.verify(1, "not the deterministic rendering")
+
     def test_missing_provenance_key_is_rejected(self):
         run.publish_reports(self.report, self.directory)
         changed = json.loads(json.dumps(self.report))
@@ -318,6 +345,34 @@ class ReportTests(unittest.TestCase):
         changed["configuration"]["measured_rounds"] = 3
         with patch.object(Path, "replace", fail_markdown), self.assertRaisesRegex(
             OSError, "injected"
+        ):
+            run.publish_reports(changed, self.directory)
+        self.assertEqual(
+            (self.json_path.read_bytes(), self.md_path.read_bytes()),
+            original,
+        )
+        self.assertEqual(
+            {path.name for path in self.directory.iterdir()},
+            {"results.json", "results.md"},
+        )
+        self.verify(0, "in sync")
+
+    def test_interrupted_markdown_rename_restores_previous_report(self):
+        run.publish_reports(self.report, self.directory)
+        original = self.json_path.read_bytes(), self.md_path.read_bytes()
+        replace = Path.replace
+
+        def interrupt_markdown(path, destination):
+            if destination == self.md_path:
+                self.assertTrue(path.is_file())
+                self.assertEqual(path.stat().st_dev, self.directory.stat().st_dev)
+                raise KeyboardInterrupt
+            return replace(path, destination)
+
+        changed = json.loads(json.dumps(self.report))
+        changed["configuration"]["measured_rounds"] = 3
+        with patch.object(Path, "replace", interrupt_markdown), self.assertRaises(
+            KeyboardInterrupt
         ):
             run.publish_reports(changed, self.directory)
         self.assertEqual(
