@@ -226,8 +226,15 @@ public:
             static_cast<uint32_t>((front_ - sizeof(KeelMountBatchHeader)) / sizeof(KeelMountOp)),
         };
         std::memcpy(storage_.data(), &header, sizeof(header));
+        sealed_size_ = header.byte_size;
         reset();
-        return MountBatch{{storage_.data(), header.byte_size}};
+        return last_batch();
+    }
+
+    // The view is rebased if reserve() has relocated the sealed bytes.
+    [[nodiscard]] MountBatch last_batch() const {
+        if (sealed_size_ == 0 || front_ != sizeof(KeelMountBatchHeader) || back_ != storage_.size()) return {};
+        return MountBatch{{storage_.data(), sealed_size_}};
     }
 
 private:
@@ -238,6 +245,7 @@ private:
     std::vector<std::byte> storage_;
     size_t front_ = sizeof(KeelMountBatchHeader);
     size_t back_ = 0;
+    uint32_t sealed_size_ = 0;
 };
 
 } // namespace keel::ui

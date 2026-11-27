@@ -45,21 +45,6 @@ void validate_viewport(Viewport v) {
     }
 }
 
-void validate_style(const Style& s) {
-    const float numbers[] = {
-        s.width, s.height, s.min_width, s.min_height, s.max_width, s.max_height, s.flex,
-        s.gap, s.border_width, s.padding.top, s.padding.right, s.padding.bottom,
-        s.padding.left, s.margin.top, s.margin.right, s.margin.bottom, s.margin.left,
-        s.overlay_x, s.overlay_y, s.font_size, s.composite.a, s.composite.b, s.composite.c,
-        s.composite.d, s.composite.tx, s.composite.ty, s.composite.opacity,
-        s.composite.scroll_x, s.composite.scroll_y, s.paint.radius,
-    };
-    if (!std::all_of(std::begin(numbers), std::end(numbers), [](float n) { return std::isfinite(n); }) ||
-        s.font_size <= 0 || s.flex < 0 || s.border_width < 0 ||
-        s.padding.top < 0 || s.padding.right < 0 || s.padding.bottom < 0 || s.padding.left < 0) {
-        throw std::invalid_argument("invalid UI style");
-    }
-}
 
 float limit(float size, float min, float max) {
     min = std::max(0.0f, min);
@@ -157,6 +142,22 @@ ShapedText shape_text(std::string_view text, uint32_t font_token, float font_siz
 }
 
 } // namespace
+
+void LayoutPipeline::validate_style(const Style& s) {
+    const float numbers[] = {
+        s.width, s.height, s.min_width, s.min_height, s.max_width, s.max_height, s.flex,
+        s.gap, s.border_width, s.padding.top, s.padding.right, s.padding.bottom,
+        s.padding.left, s.margin.top, s.margin.right, s.margin.bottom, s.margin.left,
+        s.overlay_x, s.overlay_y, s.font_size, s.composite.a, s.composite.b, s.composite.c,
+        s.composite.d, s.composite.tx, s.composite.ty, s.composite.opacity,
+        s.composite.scroll_x, s.composite.scroll_y, s.paint.radius,
+    };
+    if (!std::all_of(std::begin(numbers), std::end(numbers), [](float n) { return std::isfinite(n); }) ||
+        s.font_size <= 0 || s.flex < 0 || s.border_width < 0 ||
+        s.padding.top < 0 || s.padding.right < 0 || s.padding.bottom < 0 || s.padding.left < 0) {
+        throw std::invalid_argument("invalid UI style");
+    }
+}
 
 TextFingerprint TextFingerprint::of(std::string_view text) noexcept {
     uint64_t hash = 14695981039346656037ull;

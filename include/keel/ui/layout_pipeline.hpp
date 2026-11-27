@@ -142,6 +142,7 @@ public:
     LayoutPipeline(const LayoutPipeline&) = delete;
     LayoutPipeline& operator=(const LayoutPipeline&) = delete;
 
+    static void validate_style(const Style& style);
     NodeId create_node(NodeId parent, NodeSpec spec, NodeId before = kNoNode);
     void remove_node(NodeId id);
     // Reconcile the complete order of existing child IDs (stable keys).
@@ -153,6 +154,9 @@ public:
     void mark_dirty(NodeId id, DirtyTier tier);
 
     [[nodiscard]] MountBatch commit();
+    [[nodiscard]] MountBatch last_batch() const {
+        return trace_frame_ == 0 ? MountBatch{} : arena_.last_batch();
+    }
     [[nodiscard]] const FrameTrace& trace() const noexcept { return trace_; }
     void clear_trace() noexcept;
     [[nodiscard]] bool visited_in_last_layout(NodeId id) const;
