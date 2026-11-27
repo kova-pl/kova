@@ -761,7 +761,30 @@ fn comptime_coerce(vm: ComptimeVM, pos: i64, ty: i64, value: ComptimeValue) -> C
             comptime_fail(vm, pos, "E0811", "unknown comptime enum variant `." ++ variant ++ "`")
             return comptime_void()
         }
-        return comptime_composite(COMPTIME_NODE_ENUM, ty, tag, -1)
+        let payload_types: i64 = ivec_get(member_types(st, ty), tag)
+        if value.node < 0 {
+            if ivec_len(payload_types) != 0 {
+                comptime_fail(vm, pos, "E0811", "comptime variant requires a payload")
+                return comptime_void()
+            }
+            return comptime_composite(COMPTIME_NODE_ENUM, ty, tag, -1)
+        }
+        let count: i64 = comptime_node_len(st, value.node)
+        if count != ivec_len(payload_types) {
+            comptime_fail(vm, pos, "E0811", "comptime variant payload has the wrong number of fields")
+            return comptime_void()
+        }
+        let node: i64 = comptime_alloc(vm, pos, COMPTIME_NODE_ENUM, ty, tag, count)
+        if node < 0 { return comptime_void() }
+        let mut i: i64 = 0
+        while i < count {
+            let child: ComptimeValue = comptime_coerce(vm, pos, ivec_get(payload_types, i),
+                comptime_elem_get(st, value.node, i))
+            if read_state_cell(vm.failed) != 0 { return comptime_void() }
+            comptime_elem_set(st, node, i, child)
+            i += 1
+        }
+        return comptime_composite(COMPTIME_NODE_ENUM, ty, tag, node)
     }
     if is_numeric_type(value.ty) && is_float_type(ty) {
         let number: f64 = comptime_float_operand(value)
@@ -1164,6 +1187,37 @@ fn comptime_enum_literal(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, ty: i64
     }
     let _close: bool = expect_kind(st, 41, "`)` after comptime payload")
     return comptime_composite(COMPTIME_NODE_ENUM, ty, tag, node)
+}
+
+// Inferred `.Variant(payload)` syntax has no nominal type at parse time. Keep
+// the payload shape in a provisional enum node; coercion to the expected enum
+// resolves the tag and payload types.
+fn comptime_inferred_variant(vm: ComptimeVM, frame: ComptimeFrame, pos: i64,
+                             variant: String, enabled: bool, depth: i64) -> ComptimeValue {
+    let st: CompilerState = vm.st
+    if !consume_kind(st, 40) {
+        return comptime_value(-1, 0, "." ++ variant)
+    }
+    let arguments: ComptimeFrame = comptime_frame()
+    let mut count: i64 = 0
+    while peek_kind(st) != 41 && peek_kind(st) != 0 {
+        let first: i64 = cur_pos(st)
+        let argument: ComptimeValue = comptime_expression(vm, frame, 1, enabled, depth + 1)
+        if cur_pos(st) == first { break }
+        if enabled { comptime_bind(vm, pos, arguments, "", argument, false) }
+        count += 1
+        if !consume_kind(st, 44) { break }
+    }
+    let _close: bool = expect_kind(st, 41, "`)` after comptime payload")
+    if !enabled || read_state_cell(vm.failed) != 0 { return comptime_void() }
+    let node: i64 = comptime_alloc(vm, pos, COMPTIME_NODE_ENUM, -1, -1, count)
+    if node < 0 { return comptime_void() }
+    let mut i: i64 = 0
+    while i < count {
+        comptime_elem_set(st, node, i, comptime_load(ivec_get(arguments.values, i)))
+        i += 1
+    }
+    return ComptimeValue { ty: -1, bits: 0, text: "." ++ variant, result: 0, node: node, payload: -1 }
 }
 
 fn comptime_struct_literal(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, ty: i64, enabled: bool, depth: i64) -> ComptimeValue {
@@ -1668,7 +1722,7 @@ fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: 
     if consume_kind(st, 46) {
         let variant: String = peek_text(st)
         let _identity: bool = expect_kind(st, 1, "a comptime enum variant")
-        return comptime_value(-1, 0, "." ++ variant)
+        return comptime_inferred_variant(vm, frame, pos, variant, enabled, depth + 1)
     }
     if consume_kw(st, "try") {
         let value: ComptimeValue = comptime_primary(vm, frame, enabled, depth + 1)

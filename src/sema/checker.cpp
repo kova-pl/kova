@@ -1641,6 +1641,34 @@ bool Checker::pure_field_default(ExprId id) const {
                 return false;
             } else if constexpr (std::is_same_v<T, ComptimeExpr>) {
                 return pure_field_default(e.operand);
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                const auto& callee = ast_.exprs.get(e.callee.index).kind;
+                const auto pure_args = [&] {
+                    return std::ranges::all_of(e.args, [&](auto arg) { return pure_field_default(arg); });
+                };
+                if (const auto* ident = std::get_if<IdentExpr>(&callee)) {
+                    if (ident->path.size() == 1 &&
+                        (ident->path.front() == "Some" || ident->path.front() == "Ok" ||
+                         ident->path.front() == "Err")) {
+                        return e.args.size() == 1 && pure_field_default(e.args.front());
+                    }
+                    return false;
+                }
+                if (std::holds_alternative<InferredVariantExpr>(callee)) return pure_args();
+                if (const auto* field = std::get_if<FieldExpr>(&callee)) {
+                    const auto& base = ast_.exprs.get(field->base.index).kind;
+                    const auto* ident = std::get_if<IdentExpr>(&base);
+                    if (!ident) return false;
+                    const auto type = lookup_type(join_path(ident->path));
+                    if (!type) return false;
+                    const auto* enum_type = std::get_if<EnumTypeSem>(&res_.types.get(*type).kind);
+                    if (!enum_type || std::ranges::none_of(enum_type->variants,
+                            [&](const auto& variant) { return variant.name == field->field; })) {
+                        return false;
+                    }
+                    return pure_args();
+                }
+                return false;
             } else if constexpr (std::is_same_v<T, StructLitExpr>) {
                 return !e.spread_base.valid() &&
                     std::ranges::all_of(e.fields, [&](const auto& field) {
