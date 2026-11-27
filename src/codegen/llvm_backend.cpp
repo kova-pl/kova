@@ -1181,11 +1181,12 @@ private:
 
 #include "llvm_exports.inc"
 
-    llvm::Function* wasm_libc_adapter(const ir::IrFunction& fn, llvm::FunctionType* kir_type) {
+    llvm::Function* wasm_abi_adapter(const ir::IrFunction& fn, llvm::FunctionType* kir_type) {
         if (!fn.is_extern || fn.from_metadata || !llvm_mod_->getTargetTriple().isWasm()) return nullptr;
         auto* word = intptr_ty();
         auto* ptr = ptr_ty();
         llvm::FunctionType* c_type = nullptr;
+        llvm::StringRef symbol = fn.name;
         if (fn.name == "malloc") c_type = llvm::FunctionType::get(ptr, {word}, false);
         else if (fn.name == "calloc") c_type = llvm::FunctionType::get(ptr, {word, word}, false);
         else if (fn.name == "realloc") c_type = llvm::FunctionType::get(ptr, {ptr, word}, false);
@@ -1195,6 +1196,17 @@ private:
         else if (fn.name == "memset") c_type = llvm::FunctionType::get(ptr, {ptr, i32_ty(), word}, false);
         else if (fn.name == "memcmp") c_type = llvm::FunctionType::get(i32_ty(), {ptr, ptr, word}, false);
         else if (fn.name == "strlen") c_type = llvm::FunctionType::get(word, {ptr}, false);
+        else if (word->isIntegerTy(32)) {
+            if (fn.name == "keel_cleanup_top") c_type = llvm::FunctionType::get(ptr, {}, false);
+            else if (fn.name == "keel_cleanup_disarm") c_type = llvm::FunctionType::get(void_ty(), {ptr}, false);
+            else if (fn.name == "keel_cleanup_unwind_to")
+                c_type = llvm::FunctionType::get(void_ty(), {ptr, i32_ty()}, false);
+            else if (fn.name == "keel_cleanup_push" && kir_type->getNumParams() == 4 &&
+                     kir_type->getParamType(0)->isIntegerTy()) {
+                symbol = "keel_wasm_cleanup_push_legacy";
+                c_type = llvm::FunctionType::get(void_ty(), {ptr, i32_ty(), ptr, i64_ty()}, false);
+            }
+        }
         if (!c_type || c_type->getNumParams() != kir_type->getNumParams()) return nullptr;
 
         const auto convertible = [](llvm::Type* src, llvm::Type* dst) {
@@ -1206,10 +1218,10 @@ private:
             if (!convertible(kir_type->getParamType(i), c_type->getParamType(i))) return nullptr;
         }
 
-        auto callee = llvm_mod_->getOrInsertFunction(fn.name, c_type);
+        auto callee = llvm_mod_->getOrInsertFunction(symbol, c_type);
         if (kir_type == c_type) return llvm::cast<llvm::Function>(callee.getCallee());
         auto* adapter = llvm::Function::Create(kir_type, llvm::GlobalValue::InternalLinkage,
-                                               "keel.libc." + fn.name, llvm_mod_.get());
+                                               "keel.wasm.abi." + fn.name, llvm_mod_.get());
         llvm::IRBuilder<> entry(llvm::BasicBlock::Create(ctx_, "entry", adapter));
         const auto cast = [&](llvm::Value* value, llvm::Type* type, bool signed_integer = false) {
             if (value->getType() == type) return value;
@@ -1242,8 +1254,8 @@ private:
             if (fn.is_extern && !fn.from_metadata && fn.name.starts_with("keel_abi_select_") &&
                 fn_map_.contains(fn.name)) continue;
             auto* ft = llvm::FunctionType::get(llvm_type(fn.ret_type), params, false);
-            if (auto* libc = wasm_libc_adapter(fn, ft)) {
-                fn_map_[fn.name] = libc;
+            if (auto* adapter = wasm_abi_adapter(fn, ft)) {
+                fn_map_[fn.name] = adapter;
                 continue;
             }
             std::string sym_name = fn.is_extern && !fn.from_metadata ? fn.name : "keel_fn_" + fn.name;
