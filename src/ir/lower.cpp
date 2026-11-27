@@ -636,6 +636,10 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                             IrExpr{ty, IrIntOp{target.substr(6), lower_expr(fe->base), lower_expr(e.args[0])}});
                     }
                     const auto base_ty = sema_.type_of(fe->base, current_mono_fn_);
+                    if (e.args.empty() && fe->field == "len" &&
+                        (base_ty == sema_.types.string_type() || sema_.types.slice(base_ty) ||
+                         sema_.types.fixed_array(base_ty)))
+                        return std::make_unique<IrExpr>(IrExpr{ty, IrSliceLen{lower_expr(fe->base)}});
                     if (base_ty < sema_.types.size()) {
                         if (const auto* en = std::get_if<sema::EnumTypeSem>(&sema_.types.get(base_ty).kind);
                             en && target == en->name + "." + fe->field) {

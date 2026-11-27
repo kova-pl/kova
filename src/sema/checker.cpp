@@ -2300,6 +2300,10 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         return res_.types.make_option(target);
                     }
                     SemTypeId base_t = check_expr(fe->base);
+                    if (fe->field == "len" && e.args.empty() &&
+                        (base_t == res_.types.string_type() || res_.types.slice(base_t) ||
+                         res_.types.fixed_array(base_t)))
+                        return res_.types.i64_type();
                     if (fe->field == "spawn" && e.args.size() == 1) {
                         const auto owner = res_.types.is_heap_ref(base_t)
                             ? std::get<HeapRefSem>(res_.types.get(base_t).kind).inner : base_t;
