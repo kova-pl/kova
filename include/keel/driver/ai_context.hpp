@@ -1,10 +1,8 @@
 #pragma once
 
+#include "keel/build/lint_tool.hpp"
 #include "keel/driver/baseline.hpp"
 #include "keel/driver/stage1_bridge.hpp"
-
-// The source model and progressive lint catalogue live with the driver.
-#include "../../../src/driver/lint_tool.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -359,6 +357,7 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
 
     std::string file;
     std::string symbol_filter;
+    detail::ProfileOptions profile_options;
     bool json = false;
     bool help = false;
     for (int i = 3; i < argc; ++i) {
@@ -367,6 +366,12 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
             symbol_filter = argv[++i] ? argv[i] : "";
         } else if (argument.starts_with("--symbol=")) {
             symbol_filter = std::string(argument.substr(9));
+        } else if (detail::profile_option(argument, "--with-profile")) {
+            if (!detail::take_profile_option(argument, "--with-profile", i, argc, argv,
+                                             profile_options.report)) return 2;
+        } else if (detail::profile_option(argument, "--obs-manifest")) {
+            if (!detail::take_profile_option(argument, "--obs-manifest", i, argc, argv,
+                                             profile_options.manifest)) return 2;
         } else if (argument == "--format=json" || argument == "--json") {
             json = true;
         } else if (argument == "--format" && i + 1 < argc) {
@@ -391,8 +396,12 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
     }
     if (help) {
         std::cout << "Usage: keelc inspect ai-context <file.keel> [--symbol <name>] "
-                     "[--format=json]\n";
+                     "[--format=json] [--with-profile <file> [--obs-manifest <file>]]\n";
         return 0;
+    }
+    if (!profile_options.manifest.empty() && profile_options.report.empty()) {
+        std::cerr << "error: --obs-manifest requires --with-profile <file>\n";
+        return 2;
     }
     if (file.empty()) {
         std::cerr << "error: inspect ai-context requires a .keel source file\n";
@@ -457,10 +466,27 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
         });
     }
 
+    std::optional<detail::ProfileAttribution> attribution;
+    if (!profile_options.report.empty()) {
+        attribution = detail::load_profile_attribution(profile_options, {canonical_file});
+        if (!symbol_filter.empty()) {
+            std::erase_if(attribution->sites, [&](const detail::AttributedHotSite& site) {
+                return std::ranges::none_of(selected, [&](const InspectSymbol& symbol) {
+                    return semantic ? symbol.qualified_name == site.profile.symbol
+                                    : site.matches_symbol(symbol.name);
+                });
+            });
+        }
+    }
+
     std::vector<std::string> optimization_opportunities;
     std::vector<std::string> tail_latency_risks;
     for (const auto& warning : report.warnings) {
         if (warning.info.stale || warning.info.ack_status != "unacked") continue;
+        if (attribution && warning.lint.file == model.path) {
+            detail::merge_profile_hint(*attribution, model, warning.lint.line, warning.info.symbol,
+                {warning.info.finding_id, warning.lint.rule, warning.info.ai_hint});
+        }
         const auto label = warning.info.symbol.empty() ? std::string("<file>")
                                                        : warning.info.symbol;
         if (warning.info.category == "ai_optimization") {
@@ -532,6 +558,7 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
         for (const auto& item : module_boundaries) std::cout << "    - " << item << '\n';
         std::cout << "  tail_latency_risks:\n";
         for (const auto& item : tail_latency_risks) std::cout << "    - " << item << '\n';
+        if (attribution) detail::write_profile_text(std::cout, *attribution);
         return 0;
     }
 
@@ -585,6 +612,7 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
     write_string_array(out, tail_latency_risks);
     out << '}';
     if (semantic) out << snapshot->body_json_fields;
+    if (attribution) detail::write_profile_json_fields(out, *attribution);
     out << '}';
     std::cout << out.str() << '\n';
     return 0;

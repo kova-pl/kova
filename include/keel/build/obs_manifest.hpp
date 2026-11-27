@@ -6,6 +6,7 @@
 #include "keel/sema/query_engine.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <locale>
 #include <map>
@@ -369,6 +370,39 @@ struct KeelPerfLock {
                 results.push_back({rule.symbol, "missing_mapping", {}, {}, {}, false});
         }
         return results;
+    }
+};
+
+struct ObsHotSite {
+    std::uint32_t site_id = 0;
+    std::string symbol;
+    // Retain the JSON number's spelling so large counters keep their precision.
+    std::string cost;
+    std::vector<std::string> call_path;
+    std::string candidate_fix;
+    std::string verify_cmd;
+};
+
+struct ObsProfileReport {
+    std::string build_id;
+    std::string metric;
+    std::vector<ObsHotSite> hot_sites;
+
+    [[nodiscard]] static ObsProfileReport from_json(std::string_view text) {
+        using namespace obs_detail;
+        const auto root = JsonReader(text).read();
+        ObsProfileReport report{string(root, "build_id"), string(root, "metric"), {}};
+        std::set<std::uint32_t> ids;
+        for (const auto& item : array(root, "hot_sites")) {
+            const auto id = number<std::uint32_t>(item, "site_id");
+            if (!ids.insert(id).second) invalid("duplicate hot site_id");
+            const auto cost = number<double>(item, "cost");
+            if (!std::isfinite(cost) || cost < 0) invalid("cost");
+            report.hot_sites.push_back({id, string(item, "symbol"), std::string(item.at("cost").source),
+                strings(item, "call_path"), string(item, "candidate_fix", true),
+                string(item, "verify_cmd", true)});
+        }
+        return report;
     }
 };
 

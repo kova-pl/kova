@@ -1,4 +1,4 @@
-#include "keel/build/obs_manifest.hpp"
+#include "keel/build/lint_tool.hpp"
 
 #include <array>
 #include <cstdlib>
@@ -238,10 +238,125 @@ void test_governance() {
     check(count("E1901") == 2 && count("E1904") == 2);
 }
 
+void test_profile_cli(const std::filesystem::path& compiler) {
+    namespace fs = std::filesystem;
+    namespace driver = keel::driver::detail;
+    using keel::sema::JsonReader;
+
+    const auto root = compiler.parent_path() / ("obs-profile-tests-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    check(fs::create_directory(root));
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() {
+            std::error_code error;
+            fs::remove_all(path, error);
+        }
+    } cleanup{root};
+    check(fs::create_directory(root / "src"));
+    const auto write = [&](const fs::path& relative, std::string_view contents) {
+        std::ofstream output(root / relative, std::ios::binary);
+        output << contents;
+        output.close();
+        check(static_cast<bool>(output));
+    };
+    write("keel.mod", ".{name: \"app\"}\n");
+    write("src/main.keel", R"(package app.main
+
+pub fn build_batch(items: i64) -> String {
+    let mut text = ""
+    let mut i = 0
+    while i < items {
+        text = text ++ "x"
+        i = i + 1
+    }
+    return text
+}
+)");
+    const auto file = (root / "src/main.keel").string();
+    const auto profile_path = (root / "profile with spaces.json").string();
+    auto manifest = sample_manifest();
+    auto& site = manifest.sites.front();
+    site.symbol = "app.main.build_batch";
+    site.virtual_file = "/keel-ws/app/src/main.keel";
+    site.line = 7;
+    write("keel.obs-manifest.json", manifest.to_json());
+
+    const auto write_profile = [&](std::string_view build_id, std::uint32_t site_id) {
+        write("profile with spaces.json", "{\"build_id\":" + obs_detail::quote(build_id) +
+            ",\"metric\":\"alloc_bytes\",\"hot_sites\":[{\"site_id\":" + std::to_string(site_id) +
+            R"(,"symbol":"app.main.build_batch","cost":18446744073709551615,)"
+            R"("call_path":["app.main.main","app.main.build_batch"],)"
+            R"("candidate_fix":"reuse the per-request build buffer","verify_cmd":"keelc bench batch"}]})");
+    };
+    write_profile(manifest.build_id, site.site_id);
+
+    for (const bool inspect : {true, false}) {
+        const auto run = [&](std::vector<std::string> extra, bool profile = true) {
+            std::vector<std::string> args = inspect
+                ? std::vector<std::string>{"inspect", "ai-context", file}
+                : std::vector<std::string>{"lint", "--ai-hints", file};
+            if (profile) {
+                if (inspect) args.push_back("--with-profile=" + profile_path);
+                else args.insert(args.end(), {"--profile", profile_path});
+            }
+            args.insert(args.end(), extra.begin(), extra.end());
+            auto result = driver::run_process(compiler.string(), args, root.string());
+            if (result.status != 0) std::cerr << result.err << result.out;
+            check(result.status == 0);
+            return result.out;
+        };
+        const auto static_key = inspect ? "findings" : "warnings";
+        const auto unprofiled_text = run({"--format", "json"}, false);
+        const auto unprofiled = JsonReader(unprofiled_text).read();
+        check(unprofiled.at("status").source.empty() && unprofiled.at("profile").source.empty());
+        const auto matched_text = run({"--format", "json", "--obs-manifest",
+            (root / "keel.obs-manifest.json").string()});
+        const auto matched = JsonReader(matched_text).read();
+        check(matched.at("status").text() == "ok");
+        check(obs_detail::json_equal(matched.at(static_key), unprofiled.at(static_key)));
+        const auto& sites = matched.at("profile").at("hot_sites").items();
+        check(sites.size() == 1);
+        const auto& hot = sites.front();
+        check(hot.at("cost").number<std::uint64_t>() == UINT64_MAX);
+        check(hot.at("call_path").items().size() == 2);
+        check(hot.at("candidate_fix").text() == "reuse the per-request build buffer");
+        check(hot.at("verify_cmd").text() == "keelc bench batch");
+        check(std::ranges::any_of(hot.at("hir_hints").items(), [](const auto& hint) {
+            return hint.at("rule").text() == "W_TAIL_ALLOC_IN_LOOP" && !hint.at("ai_hint").text().empty();
+        }));
+        const auto human = run({});
+        for (const auto expected : {"profile [ok]", "18446744073709551615 alloc_bytes",
+                                    "W_TAIL_ALLOC_IN_LOOP", "reuse the per-request build buffer", "keelc bench batch"}) {
+            check(human.find(expected) != human.npos);
+        }
+
+        write_profile("other-build", site.site_id);
+        const auto mismatched_text = run({"--json"});
+        const auto mismatched = JsonReader(mismatched_text).read();
+        check(mismatched.at("status").text() == "partial");
+        check(mismatched.at("profile").at("hot_sites").items().empty());
+        check(obs_detail::json_equal(mismatched.at(static_key), unprofiled.at(static_key)));
+        const auto partial = run({});
+        check(partial.find("profile [partial]") != partial.npos);
+        check(partial.find("build_id mismatch") != partial.npos);
+        check(partial.find("reuse the per-request build buffer") == partial.npos);
+
+        write_profile(manifest.build_id, 999);
+        const auto unmapped_text = run({"--json"});
+        const auto unmapped = JsonReader(unmapped_text).read();
+        check(unmapped.at("status").text() == "partial");
+        check(unmapped.at("profile").at("hot_sites").items().empty());
+        write_profile(manifest.build_id, site.site_id);
+    }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    check(argc == 2);
     test_manifest();
     test_perf_lock();
     test_governance();
+    test_profile_cli(std::filesystem::absolute(argv[1]));
 }
