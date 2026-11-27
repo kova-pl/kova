@@ -683,6 +683,41 @@ BmetaFnContract parse_signature(const Json& item) {
     return result;
 }
 
+// The canonical header supplies the trait declarations and concrete type
+// uses. Reconstruct local normalized vtables for readers of the structured
+// API, which also accepts explicit vtable records in older archives.
+void derive_local_dyn_contracts(BmetaSummary& summary) {
+    if (summary.traits.empty() || !summary.dynamic_contracts.empty() ||
+        summary.canonical_json.find("dyn ") == std::string::npos) return;
+    AstContext ast;
+    FileAst file;
+    DiagEngine diagnostics;
+    if (!BmetaReader::import(summary, ast, file, diagnostics)) return;
+    const auto checked = Checker(ast, diagnostics).check(file);
+    if (diagnostics.has_errors()) return;
+
+    for (const auto& [type, methods] : checked.dynamic_methods) {
+        BmetaDynContract contract{semantic_type(checked.types, type), {}};
+        for (const auto& method : methods) {
+            BmetaFnContract slot;
+            slot.name = method.name;
+            slot.slot = static_cast<int64_t>(contract.slots.size());
+            slot.receiver = true;
+            slot.param_types.push_back("Self");
+            slot.param_mut.push_back(method.mut_receiver);
+            for (const auto param : method.param_types)
+                slot.param_types.push_back(semantic_type(checked.types, param));
+            slot.param_mut.resize(slot.param_types.size(), false);
+            slot.param_move.resize(slot.param_types.size(), false);
+            slot.ret_type = semantic_type(checked.types, method.ret_type);
+            set_effects(slot, method.effects, !(method.effects & NoSuspend));
+            contract.slots.push_back(std::move(slot));
+        }
+        summary.dynamic_contracts.push_back(std::move(contract));
+    }
+    std::ranges::sort(summary.dynamic_contracts, {}, &BmetaDynContract::type);
+}
+
 }  // namespace
 
 std::string content_hash(std::string_view bytes) { return sha256_hex(bytes); }
@@ -892,6 +927,7 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
     const auto digest = quote(hex64(out.semantic_fingerprint));
     out.canonical_json = "{\"version\":1,\"fingerprint\":" + digest +
         ",\"semantic_fingerprint\":" + digest + ",\"summary\":" + body + "}\n";
+    derive_local_dyn_contracts(out);
     return out;
 }
 
@@ -1034,6 +1070,7 @@ bool BmetaReader::parse(std::string_view json, BmetaSummary& out, std::string& e
             result.keys.push_back({item.at("name").text(), item.at("owner").text(result.package_name), id.value_or(0),
                 item.at("payload").text(item.at("payload_type").text())});
         }
+        if (dynamic.source.empty()) derive_local_dyn_contracts(result);
         err.clear();
         out = std::move(result);
         return true;
