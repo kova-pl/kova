@@ -291,16 +291,19 @@ ENDFN
 ATTR fn run may_suspend
 )KIR";
     const CodegenOptions opts{.opt_level = 0, .target_triple = std::string(keel::wasm32_target_triple)};
-    const auto compile = [&](std::string_view kir, const std::string& object, std::string& llvm) {
+    const auto compile = [&](std::string_view kir, const std::string& object, std::string& llvm,
+                             const WasmChunkLinkage* chunk = nullptr) {
         keel::sema::TypePool types;
         keel::ir::IrModule module;
         KirModuleContracts contracts;
         std::string error;
         auto options = opts;
+        options.shared_library = chunk != nullptr;
         options.contracts = &contracts;
         LlvmBackend backend;
-        const bool ok = deserialize_kir_module(kir, types, module, error, nullptr, &contracts) &&
-            backend.emit_llvm_ir(module, llvm, error, options) &&
+        const bool parsed = deserialize_kir_module(kir, types, module, error, nullptr, &contracts);
+        contracts.wasm_chunk = chunk;
+        const bool ok = parsed && backend.emit_llvm_ir(module, llvm, error, options) &&
             backend.compile_object(module, object, error, options);
         check(ok, "separate stackless object " + std::filesystem::path(object).filename().string() + " " + error);
         return ok;
@@ -321,15 +324,21 @@ ATTR fn run may_suspend
     std::string error;
     const auto binary = (work / "cross-stackless.wasm").string();
     const bool linked = LlvmBackend::link_wasm({consumer_object, provider_object}, binary, error, opts,
-        {"--import-undefined", "--export-table", "--export=__heap_base"});
+        {"--import-undefined", "--export-table", "--export=__heap_base", "--export=keel_sl_fn_run"});
     check(linked, "separately lowered stackless objects link with embedded wasm-ld " + error);
     if (!linked) return;
     auto layered = opts;
     layered.shared_library = true;
+    const WasmChunkLinkage provider_abi{.package = "provider", .exports = {"compute"}};
+    const WasmChunkLinkage consumer_abi{.package = "consumer", .exports = {"run"}};
+    const auto provider_pic = (work / "provider-pic.o").string();
+    const auto consumer_pic = (work / "consumer-pic.o").string();
+    if (!compile(provider, provider_pic, provider_ir, &provider_abi) ||
+        !compile(consumer, consumer_pic, consumer_ir, &consumer_abi)) return;
     const auto provider_chunk = (work / "provider.wasm").string();
     const auto consumer_chunk = (work / "consumer.wasm").string();
-    const bool chunks_linked = LlvmBackend::link_wasm({provider_object}, provider_chunk, error, layered) &&
-        LlvmBackend::link_wasm({consumer_object}, consumer_chunk, error, layered);
+    const bool chunks_linked = LlvmBackend::link_wasm({provider_pic}, provider_chunk, error, layered) &&
+        LlvmBackend::link_wasm({consumer_pic}, consumer_chunk, error, layered);
     check(chunks_linked, "the same stackless symbols link into independent shared Wasm chunks " + error);
     if (!chunks_linked) return;
 
