@@ -375,6 +375,7 @@ private:
     const Activation* active_mut_island() const;
     bool check_pinned(ExprId expression, Span span);
     bool mode_crossing(SemTypeId type) const;
+    void instantiate_evacuation_methods(SemTypeId type);
     void check_activation_result(ExprId value, SemTypeId type, Span span);
     std::optional<SemTypeId> check_island_method(ExprId id, const CallExpr& call,
         const FieldExpr& field, SemTypeId receiver, SemTypeId expected);

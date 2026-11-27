@@ -50,6 +50,13 @@ struct ConstScalarSem {
     uint64_t value;
 };
 struct FixedArraySem { SemTypeId element; uint64_t length; };
+
+inline std::string_view evacuation_insert_method(std::string_view collection) {
+    if (collection == "HashMap" || collection == "HashSet") return "insert";
+    if (collection == "Deque") return "push_back";
+    if (collection == "BoundedVec") return "try_push";
+    return {};
+}
 struct SliceTypeSem { SemTypeId element; bool is_mut = false; };
 
 struct HeapRefSem {
@@ -479,6 +486,18 @@ public:
         return has_property(id, Property::UnsafeCell, active);
     }
 
+    [[nodiscard]] const StructTypeSem* heap_collection(SemTypeId id) const noexcept {
+        const auto* type = id < types_.size() ? std::get_if<StructTypeSem>(&types_[id].kind) : nullptr;
+        if (type && type->defining_pkg == "std.collections") {
+            const auto& name = type->generic_name;
+            if (name == "Vec" || name == "HashMap" || name == "HashSet" || name == "Deque" ||
+                name == "BoundedVec" || name == "PriorityQueue" || name == "MinHeap" ||
+                name == "MaxHeap" || name == "SlotMap" || name == "TaggedSlotMap")
+                return type;
+        }
+        return nullptr;
+    }
+
     [[nodiscard]] const StructTypeSem* unsafe_cell(SemTypeId id) const noexcept {
         const auto* type = id < types_.size() ? std::get_if<StructTypeSem>(&types_[id].kind) : nullptr;
         return type && type->defining_pkg == "std.mem" && type->generic_name == "UnsafeCell" &&
@@ -821,10 +840,11 @@ private:
             using T = std::decay_t<decltype(type)>;
             if constexpr (std::is_same_v<T, StructTypeSem>) {
                 if (island(id)) return property == Property::Unique || property == Property::NoEquality;
-                if (type.defining_pkg == "std.collections" && type.generic_name == "Vec") {
+                if (heap_collection(id)) {
                     if (property == Property::IslandBuffer) return true;
-                    if (property != Property::NoEquality && property != Property::Unique &&
-                        std::ranges::any_of(type.type_arguments, has)) return true;
+                    if (property == Property::OpaqueStorage &&
+                        (type.generic_name == "SlotMap" || type.generic_name == "TaggedSlotMap")) return true;
+                    if (std::ranges::any_of(type.type_arguments, has)) return true;
                 }
                 if (property == Property::IslandBuffer && type.defining_pkg == "std.bytes" &&
                     type.name == "Bytes") return true;

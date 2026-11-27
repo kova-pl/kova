@@ -2166,6 +2166,19 @@ void expect_compile_error(const char* code, std::string source) {
     check(found, (std::string("expected diagnostic ") + code).c_str());
 }
 
+void expect_hardening_error(const std::string& fixture, std::string_view code) {
+    keel::DiagEngine diagnostics;
+    keel::driver::LoadedProgram program;
+    const auto source = std::filesystem::path(KEELC_FIXTURE_DIR) / "stage1_conformance" /
+        ("v1_hardening_s0_" + fixture + ".keel");
+    check(keel::driver::ModuleLoader(diagnostics).load(source.string(), program),
+          (fixture + " parses and loads").c_str());
+    if (!diagnostics.has_errors())
+        (void)keel::sema::Checker(program.ast, diagnostics).check(program.merged_file);
+    check(std::ranges::any_of(diagnostics.diagnostics(), [&](const auto& item) { return item.code == code; }),
+          (fixture + " diagnoses " + std::string(code)).c_str());
+}
+
 void test_native_select() {
     expect_compile_error("E0850", "fn f() { select {} }");
     expect_compile_error("E0851", "fn f() { select { recv(true) => void } }");
@@ -3193,6 +3206,12 @@ void test_modal_activations() {
     const auto evacuated = compile_and_run_keel((fixture_dir / "v1_p0_s0_evacuate.keel").string(), "evacuate", status);
     check(status == 0 && evacuated == "modal evacuation PASS\n",
           "nested evacuation preserves data and cold errors after destroying scratch");
+    const auto collections = fixture_dir / "v1_hardening_s0_evacuation";
+    const auto copied = compile_and_run_keel(collections.string() + ".keel", "collection_evacuation", status);
+    std::ifstream expected(collections.string() + ".stdout");
+    check(status == 0 && copied == std::string(std::istreambuf_iterator<char>(expected), {}),
+          "evacuated map keys and values, set elements and deque entries survive source destruction");
+    expect_hardening_error("opaque_evacuation", "E0905");
     const auto projected = compile_and_run_keel((fixture_dir / "v1_p0_s0_mvs.keel").string(), "mvs", status);
     check(status == 0 && projected == "mutable projections and UnsafeCell PASS\n",
           "disjoint borrowed projections write back and shared UnsafeCell aliases observe updates");
@@ -3255,17 +3274,9 @@ fn bad(cfg: ref frozen Root, first: bool) -> Inner {
     expect_compile_error("E0902", viewpoints + R"(
 fn bad(cfg: ref frozen Root) { let boxed = new { cfg.inner } }
 )");
-    for (const auto& [fixture, code] : std::vector<std::pair<std::string, std::string>>{
-             {"frozen_view", "E0902"}, {"outer_view", "E0903"}, {"index_store", "E0908"}}) {
-        keel::DiagEngine diagnostics;
-        keel::driver::LoadedProgram program;
-        const auto source = std::filesystem::path(KEELC_FIXTURE_DIR) / "stage1_conformance" /
-            ("v1_hardening_s0_" + fixture + ".keel");
-        if (keel::driver::ModuleLoader(diagnostics).load(source.string(), program))
-            (void)keel::sema::Checker(program.ast, diagnostics).check(program.merged_file);
-        check(std::ranges::any_of(diagnostics.diagnostics(), [&](const auto& item) { return item.code == code; }),
-              (fixture + " diagnoses " + code).c_str());
-    }
+    expect_hardening_error("frozen_view", "E0902");
+    expect_hardening_error("outer_view", "E0903");
+    expect_hardening_error("index_store", "E0908");
     const TestSources sources("modal_reference_storage");
     const auto path = sources.put("ref.keel", R"(
 struct Node { n: i64 }

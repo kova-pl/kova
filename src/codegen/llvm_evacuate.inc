@@ -71,6 +71,40 @@
         return builder_.CreateInsertValue(value, copied, {0});
     }
 
+    llvm::Value* evacuate_collection(llvm::Value* source, const sema::StructTypeSem& collection,
+                                      std::string_view insert) {
+        const auto method = [&](std::string_view name, llvm::ArrayRef<llvm::Value*> args) {
+            return builder_.CreateCall(fn_map_.at(collection.name + "__" + std::string(name)), args);
+        };
+        auto* length = method("iter_len", {source});
+        auto* capacity = collection.generic_name == "BoundedVec" ? extract_field(source, 1) : length;
+        auto* destination = method("with_capacity", {capacity});
+        auto* start = builder_.GetInsertBlock();
+        auto* test = llvm::BasicBlock::Create(ctx_, "copy.test", cur_llvm_fn_);
+        auto* body = llvm::BasicBlock::Create(ctx_, "copy.entry", cur_llvm_fn_);
+        auto* end = llvm::BasicBlock::Create(ctx_, "copy.end", cur_llvm_fn_);
+        builder_.CreateBr(test);
+        builder_.SetInsertPoint(test);
+        auto* index = builder_.CreatePHI(i64_ty(), 2);
+        index->addIncoming(builder_.getInt64(0), start);
+        builder_.CreateCondBr(builder_.CreateICmpULT(index, length), body, end);
+        builder_.SetInsertPoint(body);
+        auto* entry = method("iter_get", {source, index});
+        const auto element = collection.type_arguments.front();
+        if (collection.generic_name == "HashMap") {
+            auto* key = evacuate_value(extract_field(entry, 0), element);
+            auto* value = evacuate_value(extract_field(entry, 1), collection.type_arguments[1]);
+            method(insert, {destination, key, value});
+        } else {
+            auto* value = evacuate_value(entry, element);
+            method(insert, {destination, value});
+        }
+        index->addIncoming(builder_.CreateAdd(index, builder_.getInt64(1)), builder_.GetInsertBlock());
+        builder_.CreateBr(test);
+        builder_.SetInsertPoint(end);
+        return destination;
+    }
+
     llvm::Value* evacuate_wrapped(llvm::Value* value, sema::SemTypeId yes, sema::SemTypeId no) {
         auto* slot = create_entry_alloca(value->getType(), "copy.result");
         auto* yes_branch = llvm::BasicBlock::Create(ctx_, "copy.present", cur_llvm_fn_);
@@ -140,8 +174,12 @@
                 emit_trap_branch(builder_.CreateIsNull(copy), "byte buffer evacuation allocation failed");
                 return builder_.CreateInsertValue(value, copy, {0});
             }
-            if (structure->defining_pkg == "std.collections" && structure->generic_name == "Vec")
-                return evacuate_vec(value, structure->type_arguments.front());
+            if (tp_.heap_collection(type)) {
+                if (structure->generic_name == "Vec")
+                    return evacuate_vec(value, structure->type_arguments.front());
+                if (const auto insert = sema::evacuation_insert_method(structure->generic_name); !insert.empty())
+                    return evacuate_collection(value, *structure, insert);
+            }
             auto* layout = value->getType();
             auto* slot = create_entry_alloca(layout, "copy.record");
             builder_.CreateStore(value, slot);

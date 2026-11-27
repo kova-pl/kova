@@ -126,6 +126,39 @@ SemTypeId Checker::check_freeze(ExprId id, ExprId operand) {
     return out;
 }
 
+void Checker::instantiate_evacuation_methods(SemTypeId type) {
+    std::unordered_set<SemTypeId> visited;
+    const auto visit = [&](auto&& self, SemTypeId nested) -> void {
+        if (!res_.types.contains_island_buffer(nested) || !visited.insert(nested).second) return;
+        const auto layout = res_.types.get(nested).kind;
+        if (const auto* structure = std::get_if<StructTypeSem>(&layout)) {
+            if (res_.types.heap_collection(nested)) {
+                const auto insert = evacuation_insert_method(structure->generic_name);
+                if (!insert.empty()) {
+                    for (const auto method : {std::string_view("with_capacity"), std::string_view("iter_len"),
+                                              std::string_view("iter_get"), insert})
+                        (void)instantiate_generic_impl_method(nested, std::string(method));
+                }
+                for (const auto argument : structure->type_arguments) self(self, argument);
+            }
+            for (const auto& field : structure->fields) self(self, field.type);
+        } else if (const auto* array = std::get_if<FixedArraySem>(&layout)) {
+            self(self, array->element);
+        } else if (const auto* option = std::get_if<OptionTypeSem>(&layout)) {
+            self(self, option->inner);
+        } else if (const auto* result = std::get_if<ResultTypeSem>(&layout)) {
+            self(self, result->ok);
+            self(self, result->err);
+        } else if (const auto* enumeration = std::get_if<EnumTypeSem>(&layout)) {
+            for (const auto& variant : enumeration->variants)
+                for (const auto payload : variant.payload_types) self(self, payload);
+        } else if (const auto* errors = std::get_if<ErrorUnionTypeSem>(&layout)) {
+            for (const auto member : errors->members) self(self, member);
+        }
+    };
+    visit(visit, type);
+}
+
 SemTypeId Checker::check_evacuate(ExprId id, ExprId receiver, ExprId operand, SemTypeId expected) {
     const auto span = ast_.exprs.get(id.index).span;
     const auto type = check_expr(operand, expected);
@@ -152,6 +185,7 @@ SemTypeId Checker::check_evacuate(ExprId id, ExprId receiver, ExprId operand, Se
         } else {
             local_ref_scopes_[id.index] = ambient_manager_scope_;
         }
+        instantiate_evacuation_methods(type);
     }
     res_.island_calls[current_mono_fn_][id.index] = {IslandCall::Kind::Evacuate, receiver, operand,
         {}, kInvalidType, outer && res_.types.contains_island_buffer(type)};
