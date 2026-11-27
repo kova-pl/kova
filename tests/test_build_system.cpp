@@ -1964,6 +1964,70 @@ void test_wasm_chunks() {
     check(topmost.package == "ui_kit", "topmost public owner can see both type arguments");
 }
 
+void test_wasm_static_manifest() {
+    const auto abi = blake3_hex("wasm32 test runtime ABI");
+    const auto package = [&](std::string name) {
+        const auto fingerprint = blake3_hex(name);
+        return WasmPackage{name, fingerprint, {{"source", name}}, {}, {}};
+    };
+    auto app = package("app");
+    app.eager_imports = {"std.json", "keel_rt_gc"};
+    const std::vector packages{package("keel_rt_core"), package("keel_rt_gc"),
+        package("std_core"), package("std.json"), app};
+    auto plan = WasmChunkPlanner::plan("app", abi, 0, packages);
+    const auto release = WasmChunkPlanner::plan("app", abi, 3, packages);
+    check(plan.chunks.at("keel_rt_gc").layer == WasmLayer::L0 &&
+          plan.chunks.at("std_core").layer == WasmLayer::L0Std &&
+          plan.chunks.at("std.json").layer == WasmLayer::L0Std, "runtime and standard packages have distinct layers");
+
+    WasmStaticManifest manifest{"wasm32-unknown-unknown", abi, "https://static.example/keel", {}};
+    const std::string hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const auto sri = WasmStaticManifest::sri(hash);
+    check(sri == "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=", "standard SHA-256 SRI encoding");
+    for (const auto& [name, chunk] : plan.chunks) {
+        check((chunk.key == release.chunks.at(name).key) == chunk.is_base(),
+              "base keys ignore application optimization");
+        if (chunk.is_base()) manifest.packages.emplace(name, WasmStaticPackage{
+            chunk.logical_id, chunk.package.semantic_fingerprint, chunk.key, chunk.url, hash, sri, chunk.preload});
+    }
+    const auto text = manifest.json();
+    const auto round_trip = WasmStaticManifest::parse(text);
+    check(round_trip.json() == text, "WASM static manifest canonical round trip");
+    auto mismatched = manifest;
+    mismatched.abi_fingerprint = blake3_hex("different ABI");
+    bool rejected = false;
+    try {
+        plan.apply_static_manifest(mismatched, manifest.target);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "mismatched ABI is rejected before changing the plan");
+
+    const auto original_json = plan.importmap_json();
+    check(original_json.find("\"integrity\"") == std::string::npos, "import map omits empty integrity");
+    plan.apply_static_manifest(round_trip, manifest.target, "https://mirror.example/base/");
+    for (const auto& [name, chunk] : plan.chunks) {
+        check(chunk.external == chunk.is_base(), "only matching base chunks become external");
+        if (chunk.external) {
+            check(chunk.url == "https://mirror.example/base/" + manifest.packages.at(name).url &&
+                  chunk.integrity == sri, "external pack URL and integrity");
+        }
+    }
+    const auto json = plan.importmap_json();
+    check(json.find("\"integrity\":{") != std::string::npos &&
+          json.find("\"" + plan.chunks.at("std.json").logical_id + "\":\"" + sri + "\"") != std::string::npos,
+          "import map binds the SRI value to the logical ID");
+
+    TempDir output;
+    for (const auto& name : plan.materialized_order()) {
+        const auto& chunk = plan.chunks.at(name);
+        check(!chunk.external && name == "app", "external chunks never reach the compiler and file emitter");
+        write_file(output.path / chunk.url, "app bytes");
+    }
+    check(std::distance(fs::directory_iterator(output.path), fs::directory_iterator{}) == 1,
+          "only the application gets a materialized artifact");
+}
+
 }  // namespace
 
 int main() {
@@ -1990,6 +2054,7 @@ int main() {
         test_bmeta_binary_codec();
         test_specialization_cache();
         test_wasm_chunks();
+        test_wasm_static_manifest();
         test_struct_layout_early_cutoff();
         test_per_symbol_early_cutoff();
         std::cout << "Build system tests passed\n";

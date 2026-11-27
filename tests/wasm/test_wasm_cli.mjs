@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import {spawnSync} from "node:child_process"
 import {createHash} from "node:crypto"
-import {cp, mkdtemp, readFile, rm, writeFile} from "node:fs/promises"
+import {cp, mkdtemp, readFile, readdir, rm, writeFile} from "node:fs/promises"
 import {basename, join} from "node:path"
 import test from "node:test"
 import {fileURLToPath, pathToFileURL} from "node:url"
@@ -13,8 +13,7 @@ const browserTarget = "wasm32-unknown-unknown"
 const decoder = new TextDecoder()
 const hash = bytes => createHash("sha256").update(bytes).digest("hex")
 
-function build(compiler, input, output, cwd, extra, env = {}) {
-  const args = ["build", input, "--release", "-o", output, ...extra]
+function cli(compiler, args, cwd, env = {}) {
   const result = spawnSync(compiler, args, {
     cwd, encoding: "utf8",
     env: {...process.env, TMPDIR: cwd, TMP: cwd, TEMP: cwd,
@@ -22,7 +21,11 @@ function build(compiler, input, output, cwd, extra, env = {}) {
   })
   assert.ifError(result.error)
   assert.equal(result.status, 0, `${compiler} ${args.join(" ")}\n${result.stdout}${result.stderr}`)
-  return result.stderr
+  return result
+}
+
+function build(compiler, input, output, cwd, extra, env = {}) {
+  return cli(compiler, ["build", input, "--release", "-o", output, ...extra], cwd, env).stderr
 }
 
 async function standalone(compiler, work) {
@@ -76,6 +79,29 @@ async function standaloneBridge(compiler, work) {
   const ptr = exports.keel_wasm_alloc_bytes(size)
   assert.ok(ptr)
   exports.keel_wasm_free_bytes(ptr)
+}
+
+async function standalonePruning(compiler, work, t) {
+  const input = join(work, "pure.keel")
+  const targetArg = `--target=${browserTarget}`
+  const output = join(work, "min-size.wasm")
+  build(compiler, input, output, work, [targetArg, "-Oz"])
+  const bytes = await readFile(output)
+  const gzip = gzipSync(bytes).length
+  const module = await WebAssembly.compile(bytes)
+  assert.equal(WebAssembly.Module.customSections(module, "name").length, 0)
+  const {exports} = await WebAssembly.instantiate(module)
+  assert.equal(exports.keel_fn_main(), 42n)
+  for (const bridge of ["alloc_bytes", "free_bytes", "wake", "step"])
+    assert.equal(typeof exports[`keel_wasm_${bridge}`], "function")
+  assert.ok(gzip <= 2500, `minimal standalone WASM weighs ${gzip} bytes gzip`)
+  const debug = join(work, "min-size-debug.wasm")
+  build(compiler, input, debug, work, [targetArg, "--opt=z", "--wasm-debug"])
+  assert.equal(WebAssembly.Module.customSections(await WebAssembly.compile(await readFile(debug)), "name").length, 1)
+  const small = join(work, "size.wasm")
+  build(compiler, input, small, work, [targetArg, "--opt=s"])
+  assert.ok(WebAssembly.validate(await readFile(small)))
+  t.diagnostic(`-Oz standalone raw/gzip bytes: ${bytes.length}/${gzip}`)
 }
 
 async function mutableIsland(compiler, work) {
@@ -303,6 +329,98 @@ async function layered(compiler, work, t) {
   t.diagnostic(`private edit changed 1 of ${Object.keys(edited.modules).length} chunks, cross-project CAS reused 3 L1 chunks`)
 }
 
+async function externalBase(compiler, work, t) {
+  const base = join(work, "base")
+  const baseURL = "https://static.example/keel/v1"
+  const targetArg = `--target=${browserTarget}`
+  const buildEnv = {KEEL_DEBUG_WASM_CACHE: "1"}
+  cli(compiler, ["wasm", "pack-base", targetArg, "--out", base, `--base-url=${baseURL}`], work, buildEnv)
+  const manifestPath = join(base, "keel-base-manifest.json")
+  const manifest = JSON.parse(await readFile(manifestPath))
+  assert.equal(manifest.schema, "keel.wasm-static-manifest.v1")
+  assert.equal(manifest.target, browserTarget)
+  assert.equal(manifest.base_url, baseURL)
+  assert.match(manifest.abi_fingerprint, /^[0-9a-f]{64}$/)
+  for (const name of ["keel_rt_core", "std_core", ...[
+    "alloc", "mem", "bytes", "collections", "json", "err", "fmt", "iter", "encoding", "regex", "url",
+    "text", "compress", "cache",
+  ].map(name => `std.${name}`)]) assert.ok(manifest.packages[name], name)
+  const baseFiles = new Map()
+  const packages = Object.values(manifest.packages)
+  const sri = bytes => "sha256-" + createHash("sha256").update(bytes).digest("base64")
+  for (const pack of packages) {
+    assert.match(pack.url, /\.[0-9a-f]{16}\.wasm$/)
+    const bytes = await readFile(join(base, pack.url))
+    assert.ok(WebAssembly.validate(bytes), pack.url)
+    assert.equal(pack.sha256, hash(bytes))
+    assert.equal(pack.integrity, sri(bytes))
+    baseFiles.set(pack.url, bytes)
+  }
+  assert.deepEqual((await readdir(base)).sort(), [
+    ...baseFiles.keys(), "keel-base-manifest.json", "keel-loader.mjs", "keel-wasm-host.mjs",
+  ].sort())
+  const selective = join(work, "core-only")
+  cli(compiler, ["wasm", "pack-base", targetArg, "--out", selective, "--include=core"], work)
+  assert.deepEqual(Object.keys(JSON.parse(await readFile(join(selective, "keel-base-manifest.json"))).packages),
+    ["keel_rt_core", "std_core"])
+  const {createLoader} = await import(pathToFileURL(join(base, "keel-loader.mjs")).href)
+  const mapForBase = {
+    imports: Object.fromEntries(packages.map(pack => [pack.logical_id, pack.url])),
+    preload: Object.fromEntries(packages.map(pack => [pack.logical_id, pack.preload])),
+  }
+  const baseLoader = await createLoader(mapForBase, {
+    fetch: async file => new Response(baseFiles.get(file), {headers: {"Content-Type": "application/wasm"}}),
+  })
+  for (const pack of packages) await baseLoader.loadChunk(pack.logical_id)
+  const app = join(work, "external-app")
+  await cp(join(fixtures, "layered"), app, {recursive: true})
+  const flags = [targetArg, "--wasm-chunks=layered", `--wasm-static-manifest=${manifestPath}`]
+  const run = async (version, optimization, expected) => {
+    const out = join(work, version)
+    // Deliberately use an empty CAS so a cache hit cannot disguise a recompile.
+    const stderr = build(compiler, app, out, work, [...flags, optimization], {
+      ...buildEnv, KEEL_GLOBAL_CACHE_DIR: join(work, `app-cas-${version}`),
+    })
+    const outputFiles = await readdir(out)
+    assert.ok(outputFiles.includes("importmap.json"))
+    assert.ok(outputFiles.filter(file => file.endsWith(".wasm")).length >= 2)
+    assert.ok(outputFiles.every(file => file === "importmap.json" ||
+      (file.endsWith(".wasm") && !/^(keel_rt_|std_)/.test(file))), outputFiles.join(", "))
+    assert.doesNotMatch(stderr, /\[wasm-cache\] (hit|miss) (keel_rt_|std[._])/)
+    const map = JSON.parse(await readFile(join(out, "importmap.json")))
+    const external = Object.fromEntries(Object.entries(map.imports).filter(([, url]) => url.startsWith(baseURL)))
+    for (const pkg of ["keel_rt_core", "std_core", "std.json"])
+      assert.ok(external[manifest.packages[pkg].logical_id], pkg)
+    assert.deepEqual(Object.keys(external), Object.keys(map.integrity))
+    const requested = new Set()
+    const loader = await createLoader(map, {
+      baseURL: `https://app.example/${version}/importmap.json`,
+      async fetch(url, {integrity}) {
+        const file = url.pathname.split("/").at(-1)
+        const isStatic = url.origin === new URL(baseURL).origin
+        const bytes = isStatic ? baseFiles.get(file) : await readFile(join(out, file))
+        assert.ok(bytes, url.href)
+        assert.equal(integrity, isStatic ? sri(bytes) : undefined)
+        if (isStatic) requested.add(url.href)
+        return new Response(bytes, {headers: {"Content-Type": "application/wasm"}})
+      },
+    })
+    assert.equal(await loader.run(), expected)
+    assert.deepEqual([...requested].sort(), Object.values(external).sort())
+    return {external, integrity: map.integrity}
+  }
+  const v1 = await run("v1", "-Os", 42n)
+  const scores = join(app, "src", "scores.keel")
+  await writeFile(scores, (await readFile(scores, "utf8")).replace("return 20", "return 21"))
+  assert.deepEqual(await run("v2", "-Oz", 44n), v1)
+
+  const mirror = "https://mirror.example/base/"
+  const check = JSON.parse(cli(compiler, ["check", app, ...flags, `--wasm-base-url=${mirror}`], work).stdout)
+  assert.deepEqual(check.integrity, v1.integrity)
+  assert.ok(Object.keys(check.integrity).every(id => check.imports[id].startsWith(mirror)))
+  t.diagnostic(`immutable base: ${packages.length} packs, ${Object.keys(v1.external).length} external app imports, 0 base bytes emitted per version`)
+}
+
 async function nestedSuspension(compiler, work) {
   const input = join(work, "main.keel")
   await writeFile(input, [
@@ -496,7 +614,7 @@ fn main() -> i64 {
 `)
   await writeFile(join(work, "waker_dep.keel"),
     "package waker_dep\npub fn value() -> i64 { return 42 }\n")
-  build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
+  build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered", "--wasm-debug"])
   const bundle = await readBundle(output)
   const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
   let calls = 0, rt, frame, name
@@ -524,7 +642,9 @@ fn main() -> i64 {
   const bytes = new Uint8Array(loader.memory.buffer)
   assert.equal(decoder.decode(bytes.subarray(message, bytes.indexOf(0, message))), "first waker trapped")
   const backtrace = rt.keel_wasm_alloc_bytes(128)
-  assert.equal(rt.keel_async_backtrace_format(backtrace, 128), 0)
+  const debugId = Object.keys(bundle.modules).find(id => id.startsWith("keel:keel_rt_debug@"))
+  const debug = debugId ? loader.ensureLoaded(debugId) : rt
+  assert.equal(debug.keel_async_backtrace_format(backtrace, 128), 0)
   rt.keel_wasm_free_bytes(backtrace)
   rt.keel_wasm_free_bytes(name)
   rt.keel_wasm_free_bytes(frame)
@@ -542,6 +662,7 @@ for (const compiler of compilers) {
     try {
       if (target === "layered") {
         await layered(compiler, work, t)
+        await t.test("immutable base across live application revisions", async t => externalBase(compiler, work, t))
         await nestedSuspension(compiler, work)
         await selectiveLazyType(compiler, work)
         await genericHomes(compiler, work)
@@ -550,7 +671,10 @@ for (const compiler of compilers) {
       } else {
         await standaloneBridge(compiler, work)
         await standalone(compiler, work)
-        if (target === browserTarget) await mutableIsland(compiler, work)
+        if (target === browserTarget) {
+          await mutableIsland(compiler, work)
+          await t.test("size optimization and standalone bridge", async t => standalonePruning(compiler, work, t))
+        }
         if (target === "wasm32-wasip2") await wasip2Stdout(compiler, work)
       }
     } finally {
