@@ -1654,8 +1654,10 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     let old_loans = read_state_cell(st.receiver_loans)
     write_state_cell(st.receiver_loans, 0)
     let old_arena = read_state_cell(st.arena_context)
+    let old_island_memory = read_state_cell(st.island_memory)
     write_state_cell(st.island_return, 0)
     write_state_cell(st.arena_context, 0)
+    write_state_cell(st.island_memory, 0)
     let old_placed: i64 = read_state_cell(st.placed_refs)
     let old_depths: i64 = read_state_cell(st.placement_depths)
     let old_parameters: i64 = read_state_cell(st.parameter_count)
@@ -1730,6 +1732,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool) -> String {
     write_state_cell(st.island_return, old_activation_return)
     write_state_cell(st.receiver_loans, old_loans)
     write_state_cell(st.arena_context, old_arena)
+    write_state_cell(st.island_memory, old_island_memory)
     write_state_cell(st.loop_depth, old_loop)
     write_state_cell(st.ambient_manager_depth, old_ambient)
     set_block_exit(st, old_exit)
@@ -3043,9 +3046,14 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
     let mut value: String = resolve_numeric(st, parse_primary(st), inner_expected)
     write_state_cell(st.expected_expr_ty, expected)
     let inner: i64 = get_last_ty(st)
-    let qualifier = if managed_ref_kind(st, expected) == HIR_REF_MUT { HIR_REF_MUT } else { HIR_REF_ANY }
+    let requested_mutable = managed_ref_kind(st, expected) == HIR_REF_MUT
+    let active = active_mutable_frame(st)
+    let local_allocation = active != 0 && active == read_state_cell(st.island_memory) && str_eq(manager, "")
+    let qualifier = if requested_mutable || local_allocation { HIR_REF_MUT } else { HIR_REF_ANY }
     let ref_ty: i64 = managed_ref_type(st, pos, inner, qualifier)
-    if arena && (frontend_hir_type_facts(st, inner) & HIR_MODAL_ERROR) != 0 {
+    if requested_mutable && !local_allocation {
+        report_error_at(st, pos, "E0908", "a mutable reference allocation requires the active island's memory scope")
+    } else if arena && (frontend_hir_type_facts(st, inner) & HIR_MODAL_ERROR) != 0 {
         report_error_at(st, pos, "E0907", "AnyError cannot be stored in an arena allocation")
     } else if type_contains_view(st, inner) {
         report_error_at(st, pos, "E0712", "`" ++ type_name(st, inner) ++ "` contains an `@view` and cannot be allocated with `new`")
@@ -4167,8 +4175,11 @@ fn parse_assignment(st: CompilerState, op: i64) {
         report_error_at(st, rhs_pos, "E0903", "cannot store a temporarily downgraded reference")
     } else if !whole_binding && modal_package(st, pos) && actual_qualifier == HIR_REF_ANY {
         report_error_at(st, rhs_pos, "E0901", "cannot store a universal reference in a field")
-    } else if frame != 0 && id >= 0 && id < ivec_get(frame, 2) && actual_qualifier != HIR_REF_NONE && writable {
-        report_error_at(st, rhs_pos, "E0908", "cannot write an activation reference into an outer binding")
+    } else if frame != 0 && id >= 0 && id < ivec_get(frame, 2) && writable {
+        let facts = frontend_hir_type_facts(st, get_last_ty(st))
+        if (facts & HIR_MODAL_RAW_REF) != 0 || !activation_buffer_crosses(st, facts) {
+            report_error_at(st, rhs_pos, "E0908", "cannot write an island-bound value into an outer binding")
+        }
     }
     if through_heap && (type_contains_view(st, ty) || type_contains_view(st, get_last_ty(st))) {
         report_error_at(st, rhs_pos, "E0712", "cannot store a value containing an `@view` in a heap field")
@@ -5158,6 +5169,7 @@ fn parse_with(st: CompilerState) -> String {
     let with_pos: i64 = cur_pos(st)
     let ambient: i64 = read_state_cell(st.ambient_manager_depth)
     let outer_arena = read_state_cell(st.arena_context)
+    let outer_island_memory = read_state_cell(st.island_memory)
     let kinds: i64 = ivec_new()
     let values: i64 = svec_new()
     let ids: i64 = ivec_new()
@@ -5239,6 +5251,7 @@ fn parse_with(st: CompilerState) -> String {
                     let _seen: i64 = ivec_push(seen, 9)
                     has_custom_mem = true
                     write_state_cell(st.arena_context, 0)
+                    write_state_cell(st.island_memory, 0)
                     write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
                     let _kind: i64 = ivec_push(kinds, 3)
                     let _value: i64 = svec_push(values, manager_dyn_value(st, ty, raw, "MemManager"))
@@ -5276,12 +5289,14 @@ fn parse_with(st: CompilerState) -> String {
                 let _id: i64 = ivec_push(ids, 0)
                 write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
                 write_state_cell(st.arena_context, if is_arena_manager(st, ty) { 1 } else { 0 })
+                write_state_cell(st.island_memory, 0)
             } else if is_custom_mem_manager(st, ty) {
                 let _kind: i64 = ivec_push(kinds, 3)
                 let _value: i64 = svec_push(values, manager_dyn_value(st, ty, raw, "MemManager"))
                 let _id: i64 = ivec_push(ids, 0)
                 has_custom_mem = true
                 write_state_cell(st.arena_context, 0)
+                write_state_cell(st.island_memory, 0)
                 write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
             } else {
                 report_error_at(st, pos, "E0202", "`with (mem: ...)` requires an ArenaMgr or MemManager")
@@ -5333,6 +5348,7 @@ fn parse_with(st: CompilerState) -> String {
         report_error_at(st, cur_pos(st), "E0101", "expected a block after with bindings")
         write_state_cell(st.ambient_manager_depth, ambient)
         write_state_cell(st.arena_context, outer_arena)
+        write_state_cell(st.island_memory, outer_island_memory)
         set_last_ty(st, -1)
         return "(void)"
     }
@@ -5366,6 +5382,7 @@ fn parse_with(st: CompilerState) -> String {
     write_state_cell(st.current_fn_flags, old_flags)
     write_state_cell(st.ambient_manager_depth, ambient)
     write_state_cell(st.arena_context, outer_arena)
+    write_state_cell(st.island_memory, outer_island_memory)
     if has_err {
         // A nested `with (err: ...)` may capture variables that the outer
         // helper must also receive. Replay the inner captures into the
@@ -8310,6 +8327,7 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     let old_expected = read_state_cell(st.expected_expr_ty)
     let old_mode = read_state_cell(st.inline_mode)
     let old_arena = read_state_cell(st.arena_context)
+    let old_memory = read_state_cell(st.island_memory)
     let result_slot = new_temporary(st)
     let result_storage = if result_ty == TY_VOID { "" } else { ty_to_kir(st, option_type(st, pos, result_ty)) }
     let names = svec_new()
@@ -8325,7 +8343,10 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     let _defers = ivec_push(state, flow_defer_count(st))
     let _explicit = ivec_push(state, 0)
     write_state_cell(st.island_frame, frame)
-    if writable { write_state_cell(st.arena_context, 1) }
+    if writable {
+        write_state_cell(st.arena_context, 1)
+        write_state_cell(st.island_memory, frame)
+    }
     write_state_cell(st.island_return, state)
     write_state_cell(st.expected_expr_ty, result_ty)
     write_state_cell(st.inline_mode, 1)
@@ -8341,6 +8362,7 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     let captured = end_capture(st, previous)
     write_state_cell(st.island_frame, prior_frame)
     write_state_cell(st.arena_context, old_arena)
+    write_state_cell(st.island_memory, old_memory)
     write_state_cell(st.island_return, prior_return)
     write_state_cell(st.loop_depth, prior_loop)
     write_state_cell(st.expected_expr_ty, old_expected)
@@ -8427,7 +8449,7 @@ fn parse_island_transfer(st: CompilerState, pos: i64, destination: i64, receiver
     if !declaration_in_package(st, source, "std.mem", expected) {
         report_error_at(st, source_pos, "E0908", "island transfer requires a " ++ expected)
     }
-    if !adopt && operand_binding(st, source_value, false) < 0 {
+    if !adopt && (explicit_move(st, source_pos) || operand_binding(st, source_value, false) < 0) {
         report_error_at(st, source_pos, "E0908", "import requires a borrowed frozen island binding")
     }
     if error_count(st) != start_errors {
