@@ -13,41 +13,56 @@ fn island_arena_operand(st: CompilerState, manager: String) -> String {
     return "(field (struct " ++ arena ++ " handle=" ++ manager ++ ") handle 0)"
 }
 
-fn parse_island_evacuation(st: CompilerState, pos: i64, receiver: String) -> String {
-    let frame = active_mutable_frame(st)
+fn evacuation_destination() -> i64 {
+    let destination = ivec_new()
+    let names = svec_new()
+    let _name = svec_push(names, "")
+    let _names = ivec_push(destination, names)
+    return destination
+}
+
+fn capture_evacuation_destination(st: CompilerState, pos: i64, destination: i64) -> String {
+    let name = svec_get(ivec_get(destination, 0), 0)
+    if str_eq(name, "") { return "" }
+    let current = stack_reinterpret(st, pos, "evacuation_destination", "(call keel_mem_current)", "i64")
+    return " (let " ++ name ++ " i64 " ++ current ++ ")"
+}
+
+fn parse_evacuation(st: CompilerState, pos: i64, receiver: String, arena: bool) -> String {
+    let island = read_state_cell(st.island_frame)
+    let frame = if arena { read_state_cell(st.arena_evacuation_frame) } else { island }
     let owner = operand_binding(st, receiver, false)
     let argument_pos = cur_pos(st)
     let operand = parse_expected(st, -1)
     let ty = get_last_ty(st)
     let _close = expect_kind(st, TOK_RPAREN, "`)` after the evacuation value")
-    if ty < 0 {
-        return "(void)"
-    }
-    if owner < 0 || frame == 0 || frame != read_state_cell(st.island_memory) ||
-        ivec_get(st.var_positions, owner) != ivec_get(frame, 1) {
-        report_error_at(st, pos, "E0905", "evacuate requires the active source island")
+    if ty < 0 { return "(void)" }
+    if owner < 0 || frame == 0 || ivec_get(st.var_positions, owner) != ivec_get(frame, 1) ||
+        (!arena && ivec_get(frame, 4) != 0 && frame != read_state_cell(st.island_memory)) {
+        report_error_at(st, pos, "E0905", "evacuate requires the active source arena or island")
         set_last_ty(st, -1)
         return "(void)"
     }
     let facts = frontend_hir_type_facts(st, ty)
-    if !hir_modal_type_can_cross(facts) {
-        report_error_at(st, argument_pos, "E0905", "value is not Evacuable because it contains a reference, view, or opaque storage")
+    if !hir_modal_type_can_cross(facts) || type_is_unique(st, ty) || (facts & HIR_MODAL_ERROR) != 0 {
+        report_error_at(st, argument_pos, "E0905", "evacuate requires an Evacuable value")
         set_last_ty(st, -1)
         return "(void)"
     }
-    flow_value_use(st, argument_pos, operand, ty, 8)
-    if (facts & HIR_MODAL_BUFFER) == 0 {
-        return operand
-    }
+    flow_value_use(st, argument_pos, operand, ty, 9)
+    if (facts & HIR_MODAL_BUFFER) == 0 { return operand }
+
     check_no_alloc(st, pos, "copy island buffers during evacuation")
     let source = new_temporary(st)
     let result = ty_to_kir(st, ty)
     let copied = evacuation_copy(st, pos, ty, "(var " ++ source ++ ")")
-    let destination = "(var " ++ svec_get(ivec_get(frame, 5), 0) ++ ")"
-    ivec_set(frame, 6, 1)
+    let capture = ivec_get(frame, if arena { 0 } else { 5 })
+    let names = ivec_get(capture, 0)
+    if str_eq(svec_get(names, 0), "") { svec_set(names, 0, new_temporary(st)) }
+    let destination = "(var " ++ svec_get(names, 0) ++ ")"
     write_state_cell(st.island_evacuation_used, 1)
     set_last_ty(st, ty)
-    write_state_cell(st.evacuated_from, frame)
+    if !arena { write_state_cell(st.evacuated_from, frame) }
     return "(with_expr " ++ result ++ " (mem none) (block (let " ++ source ++ " " ++ result ++ " " ++ operand ++ ")" ++
         " (tail (with_expr " ++ result ++ " (mem " ++ island_arena_operand(st, destination) ++ ")" ++
         " (block (tail " ++ copied ++ "))))))"
