@@ -3301,6 +3301,11 @@ void test_p1_cleanup() {
     std::ifstream expected(path.substr(0, path.size() - 5) + ".stdout");
     check(status == 0 && output == std::string(std::istreambuf_iterator<char>(expected), {}),
           "using disarms on the moved branch and errdefer runs only on errors");
+    const auto cancel = std::string(KEELC_FIXTURE_DIR) + "/stage1_conformance/v1_p1_s0_cancel";
+    const auto canceled = compile_and_run_keel(cancel + ".keel", "p1_cancel", status);
+    std::ifstream canceled_output(cancel + ".stdout");
+    check(status == 0 && canceled == std::string(std::istreambuf_iterator<char>(canceled_output), {}),
+          "sticky cancellation propagates through try and runs each registered cleanup once");
     expect_compile_error("E0910", R"(
 struct Handle { value: i64 }
 impl Handle { fn destroy(self) {} }
