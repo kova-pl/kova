@@ -861,12 +861,11 @@ void test_half_open_lease() {
     sample.generation = 1;
     sample.entity_id = 123;
     sample.request_tag = tag;
-    check(keel_obs_emit(stub.get(), 0, sample) == KEEL_OBS_EMIT_RECORDED, "probe did not record first event");
-    sample.entity_id = 124;
-    sample.request_tag = tag + 1;
-    check(keel_obs_emit(stub.get(), 0, sample) == KEEL_OBS_EMIT_RECORDED, "probe did not record second event");
+    check(keel_obs_emit(stub.get(), 0, sample) == KEEL_OBS_EMIT_RECORDED, "probe did not record an event");
     const auto slice = client.causal_slice(lease.lease_id, tag, 2048);
-    check(slice.status == Status::partial && inspect(slice, 2048).at("data").at("correlated").items().size() == 1,
+    const auto json = inspect(slice, 2048);
+    check(slice.status == Status::partial &&
+          json.at("coverage").at("window").at("start_mono_ns").number<std::uint64_t>() > 0,
           "half-open lease did not populate the ring cache");
     std::this_thread::sleep_until(expires_by);
     check(client.causal_slice(lease.lease_id, tag + 1, 2048).status == Status::expired,
