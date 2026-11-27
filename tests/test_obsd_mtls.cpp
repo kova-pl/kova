@@ -304,6 +304,34 @@ void verify_retry_after_audit_failure(ObsdConfig config, const Certs& certs,
     CHECK(client.close_lease(lease.lease_id).status == Status::ok);
 }
 
+void verify_expired_translated_replay(ObsdConfig config, const Certs& certs, const Target& target) {
+    config.audit_log = certs.dir / "translated-replay.jsonl";
+    unsigned results = 0;
+    config.audit_write = [&](int fd, std::string_view line) -> std::ptrdiff_t {
+        if (line.contains("\"opcode\":\"OpenLease\"") && line.contains("\"status\":\"ok\"") &&
+            ++results == 2) {
+            // Leave real time on the target lease, but less than this round trip.
+            std::this_thread::sleep_for(2700ms);
+        }
+        return ::write(fd, line.data(), line.size());
+    };
+    const Daemon daemon(config);
+    MtlsClientTransport tls(daemon.endpoint, certs.credentials("trusted"), "alpha.sock", 6s);
+    Client client(tls, target.credentials, certs.dir / "translated-client.jsonl");
+    const std::array<std::byte, 16> key{std::byte{4}};
+    const auto lease = client.open_lease(plan, 4000, key);
+    CHECK(lease.status == Status::ok);
+    CHECK(client.open_lease(plan, 4000, key).status == Status::expired);
+    CHECK(target.emit(17) == KEEL_OBS_EMIT_RECORDED);
+
+    std::ifstream log(config.audit_log);
+    CHECK(log);
+    for (std::string line; std::getline(log, line);) {
+        CHECK(!line.contains("\"opcode\":\"CloseLease\""));
+    }
+    CHECK(client.close_lease(lease.lease_id).status == Status::ok);
+}
+
 void run_suite() {
     const TempDir temp;
     const Certs certs(temp.path);
@@ -390,6 +418,7 @@ void run_suite() {
     check_audit(config.audit_log);
 
     verify_retry_after_audit_failure(config, certs, alpha);
+    verify_expired_translated_replay(config, certs, alpha);
 
     config.audit_log = temp.path / "unwritable";
     CHECK(fs::create_directory(config.audit_log));

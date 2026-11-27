@@ -20,7 +20,7 @@ struct MtlsCredentials {
 // KeelObsWire v1 extensions used on the cluster connection.
 inline constexpr std::uint32_t obsd_instance_route = 1; // u8 name length, name, original request
 inline constexpr std::uint32_t obsd_cluster_overview = 2; // Overview request with u64 token budget
-inline constexpr std::uint32_t obsd_lease_duration = 4; // OpenLease reply with remaining ns in place of expiry
+inline constexpr std::uint32_t obsd_lease_duration = 4; // OpenLease success with admission flag and remaining ns
 
 class MtlsClientTransport final : public Transport {
 public:

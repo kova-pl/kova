@@ -720,6 +720,7 @@ struct RemoteReply {
     Status status;
     Bytes payload;
     bool framed;
+    bool fresh_admission = false;
 };
 
 struct Lease {
@@ -777,9 +778,14 @@ struct Client::Impl {
         const auto count = transport.exchange(Bytes(transmit).first(*size), receive);
         if (!count || *count > receive.size()) return {Status::unavailable, {}, false};
         auto response = decode_frame(Bytes(receive).first(*count));
-        if (!response || response->opcode != opcode || response->flags != 0 ||
-            response->request_id != id) return {Status::unavailable, {}, false};
-        return {response->status, response->payload, true};
+        if (!response || response->opcode != opcode || response->request_id != id) {
+            return {Status::unavailable, {}, false};
+        }
+        if (response->flags &&
+            (opcode != Opcode::open_lease || response->status != Status::ok ||
+             (response->flags != KEEL_OBS_WIRE_LEASE_FRESH &&
+              response->flags != KEEL_OBS_WIRE_LEASE_REPLAYED))) return {Status::unavailable, {}, false};
+        return {response->status, response->payload, true, response->flags == KEEL_OBS_WIRE_LEASE_FRESH};
     }
 
     std::optional<Evidence> evidence(RemoteReply reply) const {
@@ -942,10 +948,12 @@ Response Client::open_lease(LeasePlan plan, std::uint32_t ttl_ms,
     lease.expires = MonoClock::time_point(std::chrono::nanoseconds(
         std::min<std::uint64_t>(server_expires, max_deadline_ns)));
     if (lease.expires <= sent || expired(&lease)) {
-        std::array<std::byte, auth_size + 8> close_args;
-        self.authenticated(close_args).put(id);
-        self.call(Opcode::close_lease, close_args);
-        lease.closed = true;
+        if (remote.fresh_admission) {
+            std::array<std::byte, auth_size + 8> close_args;
+            self.authenticated(close_args).put(id);
+            self.call(Opcode::close_lease, close_args);
+            lease.closed = true;
+        }
         lease.slices.clear();
         lease.ring_capture.reset();
         return self.failure(Status::expired, lease_reply_budget, "lease");

@@ -422,7 +422,8 @@ struct ObsdServer::Impl {
         std::array<std::byte, sizeof(keel_obs_lease_t)> lease;
         write_u64(lease, read_u64(reply->payload));
         write_u64(Buffer(lease).subspan(8), remaining_ns(read_u64(reply->payload.subspan(8))));
-        return encode_frame({request.opcode, obsd_lease_duration, request.request_id, status, lease}, response);
+        return encode_frame({request.opcode, obsd_lease_duration | reply->flags,
+                             request.request_id, status, lease}, response);
     }
 };
 

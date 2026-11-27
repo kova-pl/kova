@@ -608,7 +608,10 @@ std::optional<std::size_t> MtlsClientTransport::exchange(Bytes request, Buffer r
     const auto reply = decode_frame(response.first(*count));
     if (!reply || reply->opcode != frame->opcode || reply->request_id != frame->request_id) return std::nullopt;
     if (reply->flags == 0) return count;
-    if (reply->flags != obsd_lease_duration || reply->opcode != Opcode::open_lease ||
+    const auto admission = reply->flags & ~obsd_lease_duration;
+    if (!(reply->flags & obsd_lease_duration) ||
+        (admission != KEEL_OBS_WIRE_LEASE_FRESH && admission != KEEL_OBS_WIRE_LEASE_REPLAYED) ||
+        reply->opcode != Opcode::open_lease ||
         reply->status != Status::ok || reply->payload.size() != 16 || !sent_ns) return std::nullopt;
 
     // Base the translated expiry on an instant before the server measured
@@ -622,7 +625,7 @@ std::optional<std::size_t> MtlsClientTransport::exchange(Bytes request, Buffer r
     for (std::size_t i = 0; i < expiry.size(); ++i) {
         expiry[i] = static_cast<std::byte>((expires >> (8 * i)) & 0xff);
     }
-    return encode_frame({reply->opcode, 0, reply->request_id, reply->status, reply->payload}, response);
+    return encode_frame({reply->opcode, admission, reply->request_id, reply->status, reply->payload}, response);
 }
 
 struct MtlsServerListener::Impl {
