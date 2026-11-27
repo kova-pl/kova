@@ -474,10 +474,12 @@ SlotKey slot_key(SsrSlot slot) { return {slot.template_id, slot.structural_slot_
 
 using Expression = std::vector<ExprInstruction>;
 
+bool reads_data(ExprOp op) {
+    return op == ExprOp::ReadField || op == ExprOp::ReadSignal || op == ExprOp::DispatchThunk;
+}
+
 bool is_constant(const Expression& expression) {
-    return std::ranges::none_of(expression, [](const auto& op) {
-        return op.op == ExprOp::ReadField || op.op == ExprOp::ReadSignal || op.op == ExprOp::DispatchThunk;
-    });
+    return std::ranges::none_of(expression, reads_data, &ExprInstruction::op);
 }
 
 Literal fold_expression(const detail::HtmlExpression& expression);
@@ -577,6 +579,13 @@ private:
     };
 
     uint32_t add_expression(detail::HtmlExpression expression) {
+        if (expression.code.size() > 1 &&
+            std::ranges::none_of(expression.code, reads_data, &detail::ExpressionOp::op)) {
+            auto literal = fold_expression(expression);
+            expression.code.clear();
+            expression.code.push_back({ExprOp::Literal, literal.codec_id, 0, literal.bits,
+                                       std::move(literal.text)});
+        }
         require(program_->expressions.size() < kNoIndex, "too many SSR expressions");
         const auto index = static_cast<uint32_t>(program_->expressions.size());
         program_->expressions.push_back(std::move(expression));
@@ -612,17 +621,24 @@ private:
             require(events.emplace(event.event_id, &callback).second, "duplicate SSR event ID");
         }
         auto& html = builder.html;
+        std::set<std::string_view> names;
         for (const auto& [id, callback] : events) {
             const auto metadata = descriptors.extract(id);
-            const auto* descriptor = metadata.empty() ? nullptr : metadata.mapped();
-            if (id == events.begin()->first) {
-                html += " data-keel-event=\"" + number(id) + "\" data-keel-msg";
-            } else {
-                html += " data-keel-msg-" + number(id);
-            }
-            html += "=\"" + number(descriptor ? descriptor->chunk : 0) + ':' +
-                    number(callback->callback_id) + ':';
-            if (descriptor && !descriptor->capture.empty())
+            if (metadata.empty())
+                throw std::runtime_error("missing SSR DOM event name for event " + number(id));
+            const auto* descriptor = metadata.mapped();
+            const auto name = descriptor->event_name;
+            const auto is_letter = [](char ch) { return ch >= 'a' && ch <= 'z'; };
+            if (name.empty() || !is_letter(name.front()) ||
+                !std::ranges::all_of(name, [&](char ch) {
+                    return is_letter(ch) || (ch >= '0' && ch <= '9') || ch == '-';
+                }))
+                throw std::runtime_error("invalid SSR DOM event name for event " + number(id));
+            require(names.insert(name).second, "duplicate SSR DOM event name");
+            html += " data-keel-on-";
+            html += name;
+            html += "=\"" + number(descriptor->chunk) + ':' + number(callback->callback_id) + ':';
+            if (!descriptor->capture.empty())
                 emit_value(builder, HoleContext::Capture, descriptor->capture);
             html += '"';
         }
@@ -810,7 +826,7 @@ private:
         if (!void_element) html += '>';
         const auto text = properties.find(PropertyId::Text);
         if (text_binding || text != properties.end()) {
-            const bool anchor_text = dynamic_text && !anchor_node;
+            const bool anchor_text = dynamic_text && !void_element;
             const auto context = void_element ? HoleContext::Attribute : HoleContext::Text;
             if (void_element) html += tag == "img" ? " alt=\"" : " value=\"";
             if (anchor_text) html += anchor(node.structural_slot_id);
@@ -967,40 +983,57 @@ bool read_field(const FieldImport& field, const SsrDataSource& data, const SsrRo
 template<class T>
 bool binary_numeric(ExprOp op, uint64_t& lhs_bits, uint64_t rhs_bits) noexcept {
     using Bits = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
-    auto a = static_cast<Bits>(lhs_bits);
-    const auto b = static_cast<Bits>(rhs_bits);
-    const T lhs = std::bit_cast<T>(a);
-    const T rhs = std::bit_cast<T>(b);
+    const T lhs = std::bit_cast<T>(static_cast<Bits>(lhs_bits));
+    const T rhs = std::bit_cast<T>(static_cast<Bits>(rhs_bits));
     using enum ExprOp;
     switch (op) {
         case Equal: lhs_bits = lhs == rhs; return true;
         case Less: lhs_bits = lhs < rhs; return true;
         default: break;
     }
+    T result;
     if constexpr (std::is_integral_v<T>) {
-        // Keel integer arithmetic uses the low bits of the result.
+        constexpr T min = std::numeric_limits<T>::min();
+        constexpr T max = std::numeric_limits<T>::max();
         switch (op) {
-            case Add: a += b; break;
-            case Subtract: a -= b; break;
-            case Multiply: a *= b; break;
+            case Add:
+                if constexpr (std::is_signed_v<T>) {
+                    if (rhs > 0 ? lhs > max - rhs : lhs < min - rhs) return false;
+                } else if (lhs > max - rhs) return false;
+                result = lhs + rhs;
+                break;
+            case Subtract:
+                if constexpr (std::is_signed_v<T>) {
+                    if (rhs > 0 ? lhs < min + rhs : lhs > max + rhs) return false;
+                } else if (lhs < rhs) return false;
+                result = lhs - rhs;
+                break;
+            case Multiply:
+                if constexpr (std::is_signed_v<T>) {
+                    if (lhs > 0 ? (rhs > max / lhs || rhs < min / lhs) :
+                        lhs < 0 && (rhs > 0 ? lhs < min / rhs : rhs < max / lhs))
+                        return false;
+                } else if (rhs && lhs > max / rhs) return false;
+                result = lhs * rhs;
+                break;
             case Divide:
                 if (rhs == 0) return false;
                 if constexpr (std::is_signed_v<T>)
                     if (lhs == std::numeric_limits<T>::min() && rhs == -1) return false;
-                a = std::bit_cast<Bits>(static_cast<T>(lhs / rhs));
+                result = lhs / rhs;
                 break;
             default: return false;
         }
     } else {
         switch (op) {
-            case Add: a = std::bit_cast<Bits>(lhs + rhs); break;
-            case Subtract: a = std::bit_cast<Bits>(lhs - rhs); break;
-            case Multiply: a = std::bit_cast<Bits>(lhs * rhs); break;
-            case Divide: a = std::bit_cast<Bits>(lhs / rhs); break;
+            case Add: result = lhs + rhs; break;
+            case Subtract: result = lhs - rhs; break;
+            case Multiply: result = lhs * rhs; break;
+            case Divide: result = lhs / rhs; break;
             default: return false;
         }
     }
-    lhs_bits = a;
+    lhs_bits = std::bit_cast<Bits>(result);
     return true;
 }
 
@@ -1085,14 +1118,13 @@ private:
         return {table, size};
     }
 
-    static bool remember_integer_key(std::span<char> table, uint64_t key, bool& seen_zero) noexcept {
+    static bool remember_integer_key(std::span<char> table, uint64_t key, bool& seen_zero,
+                                     unsigned bucket_shift) noexcept {
         if (key == 0) return !std::exchange(seen_zero, true);
         const auto mask = table.size() / sizeof(key) - 1;
-        // Mix the upper bits into the bucket index as keys can use the full
-        // 64-bit range, including IDs whose low bits are identical.
-        auto hash = (key ^ (key >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
-        hash = (hash ^ (hash >> 27)) * UINT64_C(0x94d049bb133111eb);
-        auto index = static_cast<size_t>(hash ^ (hash >> 31)) & mask;
+        // Fibonacci hashing uses the high product bits so keys with the same
+        // low bits still spread across the table.
+        auto index = static_cast<size_t>((key * UINT64_C(11400714819323198485)) >> bucket_shift);
         for (;;) {
             auto* cell = table.data() + index * sizeof(key);
             const auto entry = load<uint64_t>(reinterpret_cast<const std::byte*>(cell));
@@ -1187,7 +1219,10 @@ private:
                 }
                 case Add: case Subtract: case Multiply: case Divide: case Equal: case Less:
                     --size;
-                    if (!binary_value(op.op, op.codec, stack[size - 1], stack[size])) return false;
+                    if (!binary_value(op.op, op.codec, stack[size - 1], stack[size])) {
+                        result_ = SsrRenderResult::ArithmeticError;
+                        return false;
+                    }
                     break;
                 case Not:
                     stack[size - 1].bits = !stack[size - 1].bits;
@@ -1235,23 +1270,32 @@ private:
         return !began || (valid_or_written && write(";"));
     }
 
-    bool write_row_start(std::string_view key) noexcept {
-        constexpr auto prefix = "<!--keel-row:"sv;
-        constexpr auto suffix = "-->"sv;
-        if (key.size() > 32) {
-            auto sink = [this](std::string_view bytes) { return write(bytes); };
-            return write(prefix) && encode_bytes<false>(key, sink) && write(suffix);
-        }
-        constexpr char hex[] = "0123456789abcdef";
-        char buffer[prefix.size() + 64 + suffix.size()];
-        std::memcpy(buffer, prefix.data(), prefix.size());
-        char* next = buffer + prefix.size();
+    static constexpr auto row_prefix = "<!--keel-row:"sv;
+    static constexpr auto row_suffix = "-->"sv;
+    static constexpr size_t short_key_limit = 32;
+
+    KEEL_HTML_NOINLINE bool write_long_row_start(std::string_view key) noexcept {
+        auto sink = [this](std::string_view bytes) { return write(bytes); };
+        return write(row_prefix) && encode_bytes<false>(key, sink) && write(row_suffix);
+    }
+
+    template<bool StringKeys>
+    bool write_row_start(std::string_view key, char* buffer) noexcept {
+        if constexpr (StringKeys)
+            if (key.size() > short_key_limit) return write_long_row_start(key);
+        static constexpr auto pairs = [] {
+            constexpr auto hex = "0123456789abcdef"sv;
+            std::array<std::array<char, 2>, 256> result{};
+            for (size_t i = 0; i < result.size(); ++i) result[i] = {hex[i >> 4], hex[i & 15]};
+            return result;
+        }();
+        char* next = buffer + row_prefix.size();
         for (const unsigned char ch : key) {
-            *next++ = hex[ch >> 4];
-            *next++ = hex[ch & 15];
+            std::memcpy(next, pairs[ch].data(), 2);
+            next += 2;
         }
-        std::memcpy(next, suffix.data(), suffix.size());
-        return write({buffer, static_cast<size_t>(next - buffer) + suffix.size()});
+        std::memcpy(next, row_suffix.data(), row_suffix.size());
+        return write({buffer, static_cast<size_t>(next - buffer) + row_suffix.size()});
     }
 
     template<bool StringKeys>
@@ -1261,11 +1305,19 @@ private:
         auto keys = key_table<Key>(count);
         if (keys.empty()) return false;
         bool seen_zero = false;
+        const auto bucket_shift = 64u - std::countr_zero(keys.size() / sizeof(Key));
+        const auto format_key = scalar_formatter(expression.result);
+        const FieldImport* key_field = nullptr;
+        if (expression.code.size() == 1 && expression.code.front().op == ExprOp::ReadField)
+            key_field = &program_.fields[expression.code.front().index];
+        char row_start[row_prefix.size() + short_key_limit * 2 + row_suffix.size()];
+        std::memcpy(row_start, row_prefix.data(), row_prefix.size());
         for (; row.index < count; ++row.index) {
             row.key.reset();
             SsrValue key;
             const auto mark = used_;
-            if (!evaluate(expression, &row, key)) return false;
+            if (key_field ? !read_field(*key_field, data_, &row, key) : !evaluate(expression, &row, key))
+                return false;
             used_ = mark;
             char buffer[64];
             if constexpr (StringKeys) {
@@ -1273,10 +1325,10 @@ private:
             } else {
                 if (key.codec == CodecId::I32 || key.codec == CodecId::U32)
                     key.bits = static_cast<uint32_t>(key.bits);
-                if (!remember_integer_key(keys, key.bits, seen_zero)) return false;
-                row.key = format_scalar(buffer, key);
+                if (!remember_integer_key(keys, key.bits, seen_zero, bucket_shift)) return false;
+                row.key = format_key(buffer, key.bits);
             }
-            if (!write_row_start(*row.key) ||
+            if (!write_row_start<StringKeys>(*row.key, row_start) ||
                 !render_template(child.target, &row) || !write("<!--/keel-row-->")) return false;
         }
         return true;
@@ -1360,6 +1412,7 @@ Literal fold_expression(const detail::HtmlExpression& expression) {
         SsrValue value;
         const auto result = HtmlRenderer(program, source, unused, scratch).evaluate_constant(expression, value);
         if (result == SsrRenderResult::Ok) return {value.codec, value.bits, std::string(value.text)};
+        require(result != SsrRenderResult::ArithmeticError, "constant SSR arithmetic error");
         require(result == SsrRenderResult::ScratchExhausted, "invalid constant SSR expression");
         require(scratch.size() <= overflow.max_size() / 2, "SSR constant scratch allocation failed");
         overflow.resize(scratch.size() * 2);
@@ -1429,6 +1482,7 @@ std::optional<SsgAssets> render_ssg(const SsrCompiledView& view) {
         switch (render_ssr_stream(view, source, out)) {
             case SsrRenderResult::Ok: return assets;
             case SsrRenderResult::InvalidData: throw std::runtime_error("invalid SSG expression");
+            case SsrRenderResult::ArithmeticError: throw std::runtime_error("SSG arithmetic error");
             case SsrRenderResult::OutputRejected: throw std::runtime_error("SSG output allocation failed");
             case SsrRenderResult::ScratchExhausted:
                 require(scratch.size() <= scratch.max_size() / 2, "SSG scratch allocation failed");

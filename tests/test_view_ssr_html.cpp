@@ -269,12 +269,14 @@ void test_xss() {
     rx(hir.templates[0].nodes[3], Text, {field(0)});
     const std::array attrs{
         SsrAttributeBinding{{3, 92}, SsrWebAttribute::Href, {field(0)}},
+        SsrAttributeBinding{{3, 92}, SsrWebAttribute::Rel, {field(0)}},
+        SsrAttributeBinding{{3, 92}, SsrWebAttribute::AriaLabel, {field(0)}},
         SsrAttributeBinding{{3, 92}, SsrWebAttribute::DataTestId, {field(0)}},
         SsrAttributeBinding{{3, 93}, SsrWebAttribute::Src, {field(0)}}
     };
     const auto compiled = compile_view_hir_to_ssr(hir, {.web_attributes = attrs});
     check(!render_ssg(compiled), "view with field imports was eligible for SSG");
-    check(compiled.static_html_chunk_count() == 6, "expected one static run between adjacent holes");
+    check(compiled.static_html_chunk_count() == 8, "expected one static run between adjacent holes");
     auto for_value = [&](std::string_view value) {
         const auto state = german_string(value);
         return render(compiled, {.state = bytes(state)});
@@ -284,6 +286,8 @@ void test_xss() {
     check(html.find("<script>") == html.npos);
     html = for_value("\" onmouseover=\"alert(1)");
     check(html.find("data-testid=\"&quot; onmouseover=&quot;alert(1)\"") != html.npos);
+    check(html.find("rel=\"&quot; onmouseover=&quot;alert(1)\"") != html.npos);
+    check(html.find("aria-label=\"&quot; onmouseover=&quot;alert(1)\"") != html.npos);
     check(html.find("value=\"&quot; onmouseover=&quot;alert(1)\"") != html.npos);
     check(html.find("<!--k:91-->\" onmouseover=\"alert(1)<!--/k:91-->") != html.npos);
     check(occurrences(html, "\" onmouseover=\"") == 1);
@@ -378,7 +382,7 @@ void test_scalar_codecs_and_output() {
     const auto html = render(compiled, source);
     for (size_t i = 0; i < expected.size(); ++i) {
         const auto slot = std::to_string(10 + i);
-        const auto fragment = i == 4 ? "data-testid=\"18446744073709551615\">18446744073709551615</span><!--/k:14-->"
+        const auto fragment = i == 4 ? "data-testid=\"18446744073709551615\"><!--k:14-->18446744073709551615<!--/k:14--></span><!--/k:14-->"
                                      : "<!--k:" + slot + "-->" + std::string(expected[i]) + "<!--/k:" + slot + "-->";
         check(html.find(fragment) != html.npos, expected[i]);
     }
@@ -464,6 +468,59 @@ void test_expression_contracts_and_ssg() {
     rejects([&] { (void)compile_view_hir_to_ssr(pure); });
 }
 
+void test_checked_arithmetic_parity() {
+    struct Case {
+        CodecId codec;
+        ExprOp op;
+        uint64_t lhs, rhs;
+        uint64_t safe_lhs;
+        std::string_view safe_result;
+    };
+    const std::array cases{
+        Case{I64, ExprOp::Add, INT64_MAX, 1, INT64_MAX - 1, "9223372036854775807"},
+        Case{I32, ExprOp::Subtract, uint32_t(INT32_MIN), 1, uint32_t(INT32_MIN + 1), "-2147483648"},
+        Case{U32, ExprOp::Multiply, UINT32_MAX, 2, UINT32_MAX / 2, "4294967294"},
+        Case{U64, ExprOp::Subtract, 0, 1, 1, "0"},
+        Case{I64, ExprOp::Multiply, uint64_t(INT64_MIN), uint64_t(-1), uint64_t(-3), "3"},
+        Case{I32, ExprOp::Divide, uint32_t(INT32_MIN), uint32_t(-1), uint32_t(-1), "1"},
+    };
+    for (const auto& [codec, op, lhs, rhs, safe_lhs, safe_result] : cases) {
+        ViewHirUnit hir;
+        const auto width = codec_width(codec);
+        hir.field_imports = {{1, 1, codec, static_cast<uint16_t>(width), 0, width}};
+        auto text = node(1, PrimitiveKind::Text);
+        rx(text, Text, {literal(codec, lhs), literal(codec, rhs), {op, {}, 0}});
+        hir.templates = {{0, {text}}};
+        rejects([&] { (void)compile_view_hir_to_ssr(hir); });
+
+        hir.templates[0].nodes[0].rx_bindings[0].expression[0] = field(0);
+        const auto compiled = compile_view_hir_to_ssr(hir);
+        const auto render_field = [&](uint64_t bits, SsrBuffer& out) {
+            const auto narrow = static_cast<uint32_t>(bits);
+            return render_ssr_stream(compiled, {.state = width == 4 ? bytes(narrow) : bytes(bits)}, out);
+        };
+        std::array<char, 256> buffer;
+        SsrBuffer out(buffer);
+        check(render_field(lhs, out) == SsrRenderResult::ArithmeticError);
+        check(out.written().ends_with("<!--k:1-->"));
+        out.reset();
+        check(render_field(safe_lhs, out) == SsrRenderResult::Ok);
+        check(out.written().find("<!--k:1-->" + std::string(safe_result) + "<!--/k:1-->") != out.written().npos);
+    }
+
+    ViewHirUnit hir;
+    auto root = node(1);
+    root.children = {{ChildKind::Each, 2, kNoIndex, 3,
+                      {literal(U32, UINT32_MAX), literal(U32, 1), {ExprOp::Add, {}, 0}}}};
+    hir.templates = {{0, {root}}, {2, {node(4)}}};
+    rejects([&] { (void)compile_view_hir_to_ssr(hir); });
+
+    auto text = node(1, PrimitiveKind::Text);
+    rx(text, Text, {literal(F64, std::bit_cast<uint64_t>(1.0)), literal(F64, 0), {ExprOp::Divide, {}, 0}});
+    hir.templates = {{0, {text}}};
+    check(render(compile_view_hir_to_ssr(hir)) == "<span>inf</span>");
+}
+
 void test_css_string_safety() {
     ViewHirUnit hir;
     auto text = node(11, PrimitiveKind::Text);
@@ -488,7 +545,23 @@ void test_css_string_safety() {
     rejects([&] { (void)compile_view_hir_to_ssr(hir, {.inline_critical_css = true}); });
 }
 
-void test_resumability() {
+void test_reactive_css() {
+    ViewHirUnit hir;
+    hir.field_imports = {{8, 1, F32, 4, 0, 4}};
+    auto panel = node(11);
+    for (const auto property : {Width, Height, Padding, Margin, Gap, Radius, FontSize, BorderWidth, Opacity})
+        rx(panel, property, {field(0)});
+    hir.templates = {{0, {panel}}};
+    const auto compiled = compile_view_hir_to_ssr(hir);
+    const float value = 0.5f;
+    const auto html = render(compiled, {.state = bytes(value)});
+    for (const auto property : {"width", "height", "padding", "margin", "gap", "border-radius",
+                                "font-size", "border-width"})
+        check(html.find(std::string(property) + ":0.5px;") != html.npos, property);
+    check(html.find("opacity:0.5;") != html.npos);
+}
+
+void test_resumability(bool emit_fixture = false) {
     struct Item {
         keel_str_t key;
         keel_str_t label;
@@ -509,7 +582,8 @@ void test_resumability() {
         {55, 3, GermanString24, 8, offsetof(Item, key), 24},
         {55, 4, GermanString24, 8, offsetof(Item, label), 24}
     };
-    hir.callback_imports = {{UINT64_C(0x100000000), 450, CallbackRole::EventVoid, false, "open"}};
+    hir.callback_imports = {{UINT64_C(0x100000000), 450, CallbackRole::EventVoid, false, "open"},
+                            {UINT64_C(0x100000001), 451, CallbackRole::EventVoid, false, "change"}};
     hir.child_imports = {{700, 99, "package::child"}};
 
     auto root = node(10);
@@ -521,11 +595,11 @@ void test_resumability() {
     hidden.props = {prop(Text, literal("hidden"))};
     auto row = node(84321, PrimitiveKind::Text);
     rx(row, Text, {field(3)});
-    row.event_bindings = {{19, 0}, {20, 0}};
+    row.event_bindings = {{19, 0}, {20, 1}};
     hir.templates = {{500, {root}}, {501, {shown}}, {502, {hidden}}, {503, {row}}};
     const SsrEachKeyBinding key{{501, 74002}, {field(2)}};
-    const std::array messages{SsrEventBinding{{503, 84321}, 19, 31, {field(3)}},
-                              SsrEventBinding{{503, 84321}, 20, 32, {literal("static: capture")}}};
+    const std::array messages{SsrEventBinding{{503, 84321}, 19, 31, "click", {field(3)}},
+                              SsrEventBinding{{503, 84321}, 20, 32, "input", {literal("static: café")}}};
     const auto compiled = compile_view_hir_to_ssr(hir, {.each_keys = std::span(&key, 1), .events = messages});
     const SsrDataSource source{
         .read_field = [](void* context, const FieldImport& field, const SsrRowScope* row) noexcept
@@ -546,17 +620,22 @@ void test_resumability() {
     auto rows = source;
     rows.context = &context;
     auto html = render(compiled, rows);
+    if (emit_fixture) {
+        std::cout << html;
+        return;
+    }
     for (const auto id : {"74001", "74002", "74003", "84321"}) {
-        const auto expected = id == "84321"sv ? 2u : 1u;
+        const auto expected = id == "84321"sv ? 4u : 1u;
         check(occurrences(html, "<!--k:" + std::string(id) + "-->") == expected);
         check(occurrences(html, "<!--/k:" + std::string(id) + "-->") == expected);
     }
     const auto first_key = "<!--keel-row:69643a34322d2d213e-->"sv;
     const auto other_key = "<!--keel-row:69643a3939-->"sv;
-    const auto record = "data-keel-node=\"84321\" data-keel-event=\"19\" data-keel-msg=\"31:4294967296:%22%3c%3e%26%27%3a--%21%3e\""sv;
+    const auto record = "data-keel-node=\"84321\" data-keel-on-click=\"31:4294967296:%22%3c%3e%26%27%3a--%21%3e\""sv;
     check(html.find(first_key) < html.find(other_key));
     check(html.find(record) != html.npos);
-    check(html.find("data-keel-msg-20=\"32:4294967296:static%3a%20capture\"") != html.npos);
+    check(html.find("data-keel-on-input=\"32:4294967297:static%3a%20caf%c3%a9\"") != html.npos);
+    check(html.find("data-keel-msg") == html.npos);
     check(html.find("<!--k:74003--><em>linked child</em><!--/k:74003-->") != html.npos);
     check(html.find("--!>") == html.npos);
     std::swap(items[0], items[1]);
@@ -567,6 +646,17 @@ void test_resumability() {
     std::array<char, 4096> output;
     SsrBuffer out(output);
     check(render_ssr_stream(compiled, rows, out) == SsrRenderResult::InvalidData, "duplicate row key");
+    items[0].key = german_string("long canonical row key with --!> punctuation");
+    state.count = 3;
+    out.reset();
+    check(render_ssr_stream(compiled, rows, out) == SsrRenderResult::InvalidData, "missing row field");
+    check(occurrences(out.written(), "<!--/keel-row-->") == 2);
+    state.count = 2;
+    SsrBuffer rejecting([](void*, std::string_view chunk) noexcept {
+        return chunk != "-->"sv;
+    }, nullptr);
+    check(render_ssr_stream(compiled, rows, rejecting) == SsrRenderResult::OutputRejected,
+          "sink rejected a long row marker");
     state.show = false;
     html = render(compiled, rows);
     check(html.find("<!--k:74001--><span>hidden</span><!--/k:74001-->") != html.npos);
@@ -575,9 +665,12 @@ void test_resumability() {
     state.count = 0;
     html = render(compiled, rows);
     check(html.find("<!--k:74002--><!--/k:74002-->") != html.npos);
-    const auto default_event = compile_view_hir_to_ssr(hir);
-    state.count = 1;
-    check(render(default_event, rows).find("data-keel-msg=\"0:4294967296:\"") != html.npos);
+    rejects([&] { (void)compile_view_hir_to_ssr(hir, {.each_keys = std::span(&key, 1)}); });
+    for (const auto name : {""sv, "Input"sv, "input\" onclick=\"bad"sv, "click"sv}) {
+        auto invalid = messages;
+        invalid[1].event_name = name;
+        rejects([&] { (void)compile_view_hir_to_ssr(hir, {.events = invalid}); });
+    }
 }
 
 void test_streaming_budget() {
@@ -641,7 +734,7 @@ void test_streaming_budget() {
 #endif
         std::cout << '\n';
 #ifdef KEEL_SSR_BENCHMARK
-        if (!keys) check(median <= 50.0, "RFC-0008 latency budget exceeded");
+        check(median <= 50.0, "SSR latency budget exceeded");
 #endif
     };
     measure(unkeyed, false);
@@ -656,13 +749,19 @@ void test_streaming_budget() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--emit-resume-fixture") {
+        test_resumability(true);
+        return 0;
+    }
     test_static_css_and_ssg();
     test_atomic_class_collision();
     test_xss();
     test_scalar_codecs_and_output();
     test_expression_contracts_and_ssg();
+    test_checked_arithmetic_parity();
     test_css_string_safety();
+    test_reactive_css();
     test_resumability();
     test_streaming_budget();
     std::cout << "view SSR HTML tests passed\n";
