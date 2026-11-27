@@ -25,35 +25,10 @@ pub fn json_skip_ws(input: String, mut pos: i64) -> i64 {
     return pos
 }
 
-// These address arguments use the same 64-bit C ABI as std.text.
-extern "c" fn strpbrk(s: String, accept: String) -> i64
-@cfg(target_os: "windows")
-extern "c" fn _gcvt(value: f64, digits: i32, output: i64) -> String
-@cfg(target_os: "windows")
-fn json_format_f64(value: f64, address: i64) -> String {
-    return unsafe { _gcvt(value, 17, address) }
-}
-
-@cfg(target_os: "macos")
-extern "c" fn gcvt(value: f64, digits: i32, output: i64) -> String
-@cfg(target_os: "macos")
-fn json_format_f64(value: f64, address: i64) -> String {
-    return unsafe { gcvt(value, 17, address) }
-}
-
-@cfg(target_os: "linux")
-extern "c" fn gcvt(value: f64, digits: i32, output: i64) -> String
-@cfg(target_os: "linux")
-fn json_format_f64(value: f64, address: i64) -> String {
-    return unsafe { gcvt(value, 17, address) }
-}
-extern "c" fn localeconv() -> *JsonNumericLocale
-extern "c" fn strtod(text: String, end: usize) -> f64
-
-@repr(.c)
-struct JsonNumericLocale {
-    decimal_point: String,
-}
+extern "c" fn keel_str_address(text: String) -> i64
+extern "c" fn keel_json_format_f64(value: f64, output: i64) -> String
+extern "c" fn keel_json_decimal_point() -> String
+extern "c" fn keel_json_parse_f64(text: String) -> f64
 
 // Retain the input's address and length since keel_str_byte_at scans for the
 // C string terminator on every access. The C string must outlive this view.
@@ -67,7 +42,7 @@ impl JsonInput {
         let size = unsafe { keel_str_byte_len(text) }
         // With its own bytes as the search set, a nonempty string matches
         // at its first byte. Empty input never needs a byte load.
-        let address = if size == 0 { 0 } else { unsafe { strpbrk(text, text) } }
+        let address = if size == 0 { 0 } else { unsafe { keel_str_address(text) } }
         return JsonInput { address: address, size: size }
     }
 
@@ -78,14 +53,11 @@ impl JsonInput {
 }
 
 fn json_decimal_point() -> String {
-    return unsafe { (*localeconv()).decimal_point }
+    return unsafe { keel_json_decimal_point() }
 }
 
 fn json_builder_require(condition: bool, message: String) -> void {
-    if !condition {
-        println(message)
-        assert_eq(0, 1)
-    }
+    assert_msg(condition, message)
 }
 
 fn json_hex_digit(digit: i64) -> i64 {
@@ -140,7 +112,7 @@ fn json_push_f64(buffer: i64, value: f64) -> void {
         keel_buf_push_str(scratch, "                                ")
     }
     let address = JsonInput.open(unsafe { keel_buf_as_str(scratch) }).address
-    let input = JsonInput.open(json_format_f64(value, address))
+    let input = JsonInput.open(unsafe { keel_json_format_f64(value, address) })
     let mut pos = 0
     while pos < input.size {
         let ch = input.byte(pos)

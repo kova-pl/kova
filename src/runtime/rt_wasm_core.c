@@ -422,9 +422,15 @@ int64_t keel_arena_used(void* arena) { return keel_chunk_mgr_stats(arena).used_b
 int64_t keel_arena_live(void* arena) { return keel_chunk_mgr_stats(arena).live_objects; }
 
 void* keel_arena_alloc(void* arena, int64_t size) {
+    static keel_chunk_mgr_t* root;
     if (size <= 0) size = 8;
     if ((uint64_t)size > SIZE_MAX) keel_trap("MemManager allocation too large");
-    void* ptr = keel_chunk_mgr_alloc_bytes(arena ? arena : keel_mem_current(), (size_t)size);
+    if (!arena) arena = keel_mem_current();
+    if (!arena) {
+        if (!root) root = keel_arena_create(INT64_MAX);
+        arena = root;
+    }
+    void* ptr = keel_chunk_mgr_alloc_bytes(arena, (size_t)size);
     if (!ptr) keel_trap("MemManager allocation failed");
     return ptr;
 }

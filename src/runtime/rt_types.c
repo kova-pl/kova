@@ -5,9 +5,27 @@
 
 #if !defined(__wasm__)
 #include "keel/runtime/rt_internal.h"
+#include <locale.h>
 #include <stdlib.h>
 #include <string.h>
 #endif
+
+#if !defined(__wasm__)
+const char* keel_json_format_f64(double value, int64_t address) {
+    char* buffer = (char*)(uintptr_t)address;
+#if defined(_WIN32)
+    return _gcvt(value, 17, buffer);
+#else
+    return gcvt(value, 17, buffer);
+#endif
+}
+
+const char* keel_json_decimal_point(void) { return localeconv()->decimal_point; }
+
+double keel_json_parse_f64(const char* text) { return strtod(text, NULL); }
+#endif
+
+int64_t keel_str_address(const char* str) { return (int64_t)(uintptr_t)str; }
 
 _Static_assert(sizeof(keel_str_t) == 24, "keel_str_t must be exactly 24 bytes");
 _Static_assert(sizeof(keel_german_bytes_t) == 24, "German bytes must be exactly 24 bytes");
