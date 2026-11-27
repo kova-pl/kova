@@ -164,7 +164,7 @@ fn commit_bytes(bytes: ByteBuffer, count: i64) -> void {
 }
 
 pub fn kafka_compress(codec: KafkaCompression, input: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
-    if input.len() > max_frame() { return Err(limit()) }
+    if input.len() > kafka_max_frame() { return Err(limit()) }
     return match codec {
         KafkaCompression.None => copy_bytes(input, 0, input.len()),
         KafkaCompression.Gzip => gzip(input, false),
@@ -175,7 +175,7 @@ pub fn kafka_compress(codec: KafkaCompression, input: ByteBuffer) -> Result[Byte
 }
 
 pub fn kafka_decompress(codec: KafkaCompression, input: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
-    if input.len() > max_frame() { return Err(limit()) }
+    if input.len() > kafka_max_frame() { return Err(limit()) }
     return match codec {
         KafkaCompression.None => copy_bytes(input, 0, input.len()),
         KafkaCompression.Gzip => gzip(input, true),
@@ -260,7 +260,7 @@ fn snappy_read(out: ByteBuffer, input: ByteBuffer) -> Result[void, KafkaError] {
 fn snappy_block(out: ByteBuffer, r: Reader) -> Result[void, KafkaError] {
     let size = (try r.var(32)) as i64
     let start = out.len()
-    if size > max_frame() - start { return Err(limit()) }
+    if size > kafka_max_frame() - start { return Err(limit()) }
     out.reserve(size) catch |_| { return Err(memory()) }
     let end = start + size
     while r.remaining() > 0 {
@@ -312,7 +312,7 @@ fn zstd(input: ByteBuffer, read: bool) -> Result[ByteBuffer, KafkaError] {
     if bound == 18446744073709551615 || bound == 18446744073709551614 {
         return Err(protocol("invalid Zstandard frame"))
     }
-    if bound > max_frame() as u64 { return Err(limit()) }
+    if bound > kafka_max_frame() as u64 { return Err(limit()) }
     let out = try buffer(bound as i64)
     let count = zstd_run(module, slot, out, input, read) catch |error| {
         out.destroy()
@@ -424,7 +424,7 @@ fn lz4(input: ByteBuffer, read: bool) -> Result[ByteBuffer, KafkaError] {
     let bound = try symbol(module, "LZ4F_compressFrameBound")
     let encode = try symbol(module, "LZ4F_compressFrame")
     let cap = foreign2[usize, i64, usize](bound, slot, input.len() as usize, 0)
-    if cap > max_frame() as usize { return Err(limit()) }
+    if cap > kafka_max_frame() as usize { return Err(limit()) }
     let out = try buffer(cap as i64)
     let size = foreign5[BytePointer, usize, BytePointer, usize, i64, usize](
         encode, slot, data(out), cap, data(input), input.len() as usize, 0)
@@ -450,7 +450,7 @@ fn lz4_read(module: i64, slot: ByteBuffer, input: ByteBuffer, out: ByteBuffer) -
     defer { let _status = foreign1[i64, usize](release, slot, ctx) }
     let mut consumed = 0
     while true {
-        let chunk = if max_frame() - out.len() > 65536 { 65536 } else { max_frame() - out.len() }
+        let chunk = if kafka_max_frame() - out.len() > 65536 { 65536 } else { kafka_max_frame() - out.len() }
         out.reserve(chunk) catch |_| { return Err(memory()) }
         unsafe { *dest_len = chunk as usize }
         unsafe { *source_len = (input.len() - consumed) as usize }
@@ -458,7 +458,7 @@ fn lz4_read(module: i64, slot: ByteBuffer, input: ByteBuffer, out: ByteBuffer) -
         let src = advance(data(input), consumed, slot)
         let hint = foreign6[i64, BytePointer, SizePointer, BytePointer, SizePointer, i64, usize](
             decode, slot, ctx, dst, dest_len, src, source_len, 0)
-        if hint > max_frame() as usize { return Err(protocol("invalid LZ4 frame")) }
+        if hint > kafka_max_frame() as usize { return Err(protocol("invalid LZ4 frame")) }
         let written = unsafe { *dest_len } as i64
         let read = unsafe { *source_len } as i64
         consumed += read
