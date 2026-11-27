@@ -440,16 +440,6 @@ void eventually(Predicate predicate, const char* message) {
     }
 }
 
-#ifdef _MSC_VER
-__declspec(noinline)
-#else
-[[gnu::noinline]]
-#endif
-std::thread::id os_thread_id() {
-    // Fetch the OS identity in a new call after a potentially migrating yield.
-    return std::this_thread::get_id();
-}
-
 enum class WakePoint { before_park, before_block, after_switch, stale_while_parked };
 
 struct ParkStress {
@@ -565,12 +555,12 @@ void test_park_stress() {
 struct BlockWorker {
     std::binary_semaphore entered{0};
     std::binary_semaphore leave{0};
-    std::thread::id id;
+    keel_os_thread_id_t id{};
 };
 
 void hold_worker(void* arg) {
     auto& worker = *static_cast<BlockWorker*>(arg);
-    worker.id = os_thread_id();
+    worker.id = keel_os_thread_id();
     worker.entered.release();
     acquire(worker.leave, "test did not release a blocked worker");
 }
@@ -578,8 +568,8 @@ void hold_worker(void* arg) {
 struct Migration {
     keel_ws_sched_t* scheduler;
     BlockWorker owner_blocker;
-    std::thread::id original;
-    std::thread::id resumed;
+    keel_os_thread_id_t original{};
+    keel_os_thread_id_t resumed{};
     keel_context_frame_t* task_frame{};
     std::atomic<unsigned> restored_roots{0};
     keel_domain_t domain{};
@@ -610,7 +600,9 @@ void migrating_task(void* arg) {
     frame.deadline_ns = UINT64_C(0x123456789);
     *keel_current_frame_slot() = &frame;
     migration.task_frame = &frame;
-    migration.original = os_thread_id();
+    // Fetch the carrier ID out of line. The compiler can reuse a direct
+    // pthread_self() result across a call that actually migrates the task.
+    migration.original = keel_os_thread_id();
     keel_rt_enter_shared_write_lock();
     keel_carrier_set_switch_observer(check_worker_root, arg);
     require(std::fesetround(FE_DOWNWARD) == 0, "could not set task rounding mode");
@@ -619,7 +611,7 @@ void migrating_task(void* arg) {
 
     keel_coro_yield();
 
-    migration.resumed = os_thread_id();
+    migration.resumed = keel_os_thread_id();
     require(migration.original != migration.resumed, "yielded task did not migrate");
     require(keel_current_frame() == &frame && frame.domain == &migration.domain &&
             frame.mem_mgr == &migration.mem_mgr && frame.cancel_state == &migration.cancel &&
@@ -661,7 +653,7 @@ struct IsolatedMigration {
     keel_ws_sched_t* scheduler;
     keel_mpmc_chan_t* channel;
     BlockWorker owner_blocker;
-    std::thread::id before, after;
+    keel_os_thread_id_t before{}, after{};
     std::array<int, 4> order{};
     size_t count{};
     uintptr_t stack_limit{};
@@ -678,7 +670,7 @@ void record_migration_cleanup(void* arg, keel_cleanup_reason_t reason) {
     require(test.count < test.order.size(), "cleanup ran more than once");
     require(reason == (cleanup.id == 0 ? KEEL_CLEANUP_NORMAL : KEEL_CLEANUP_TRAP),
             "cleanup received the wrong reason");
-    require(os_thread_id() == test.after, "cleanup ran outside the resumed worker");
+    require(keel_os_thread_is_current(test.after), "cleanup ran outside the resumed worker");
     test.order[test.count++] = cleanup.id;
 }
 
@@ -697,7 +689,7 @@ int64_t migrating_isolate_body(void* arg) {
     int64_t value = 0;
     require(keel_mpmc_chan_recv_wait(test.channel, &value, nullptr, 0) == KEEL_WAIT_OK && value == 42,
             "isolation task did not receive after parking");
-    test.after = os_thread_id();
+    test.after = keel_os_thread_id();
     require(test.after != test.before && std::fegetround() == FE_UPWARD,
             "isolate did not migrate with its floating-point environment");
     require(keel_coro_current_stack_limit() == test.stack_limit,
@@ -712,7 +704,7 @@ int64_t migrating_isolate_body(void* arg) {
 
 void migrating_isolate(void* arg) {
     auto& test = *static_cast<IsolatedMigration*>(arg);
-    test.before = os_thread_id();
+    test.before = keel_os_thread_id();
     test.stack_limit = keel_coro_current_stack_limit();
     keel_cleanup_node_t outer;
     MigrationCleanup outer_callback{&test, 0};
@@ -726,7 +718,7 @@ void migrating_isolate(void* arg) {
                 std::string_view(info.message) == "trap after migration",
             "isolate did not return TrapInfo after migration");
     require(keel_cleanup_top() == &outer && test.count == 3 &&
-                std::fegetround() == FE_DOWNWARD && os_thread_id() == test.after,
+                std::fegetround() == FE_DOWNWARD && keel_os_thread_is_current(test.after),
             "isolate failed to restore the outer cleanup chain and registers");
     keel_cleanup_unwind_to(nullptr, KEEL_CLEANUP_NORMAL);
     require(test.order == std::array<int, 4>{3, 2, 1, 0}, "cleanup order or disarm was incorrect");
@@ -826,15 +818,15 @@ void test_work_stealing_and_stack_churn() {
 struct RemoteWait {
     explicit RemoteWait(bool coroutine) : coroutine(coroutine) {}
     bool coroutine;
-    std::thread::id entered_on;
-    std::thread::id resumed_on;
+    keel_os_thread_id_t entered_on{};
+    keel_os_thread_id_t resumed_on{};
     std::binary_semaphore armed{0};
     keel_carrier_waker_t waker{};
 };
 
 void remote_wait(void* arg) {
     auto& wait = *static_cast<RemoteWait*>(arg);
-    wait.entered_on = os_thread_id();
+    wait.entered_on = keel_os_thread_id();
     require(keel_current_carrier().hooks->is_coro == wait.coroutine, "blocking task used the wrong carrier");
     auto* frame = keel_current_frame();
     auto waker = keel_coro_arm_waker();
@@ -846,7 +838,7 @@ void remote_wait(void* arg) {
             "remote wake timed out");
     keel_coro_disarm_waker(waker);
     keel_waker_release(waker);
-    wait.resumed_on = os_thread_id();
+    wait.resumed_on = keel_os_thread_id();
     require(wait.entered_on == wait.resumed_on && keel_current_frame() == frame,
             "a pinned execution moved to another OS thread");
 }
@@ -877,7 +869,7 @@ void test_local_affinity() {
     require(keel_local_sched_wait_idle(local, keel_monotonic_now_ns() + 10 * second_ns),
             "remote wake failed to drain local task");
     notifier.join();
-    require(wait.resumed_on == os_thread_id(), "local task did not resume on the creating thread");
+    require(keel_os_thread_is_current(wait.resumed_on), "local task did not resume on the creating thread");
     check_drained(keel_local_sched_stats(local), 1);
     require(keel_local_sched_stack_stats(local).live_stacks == 0, "local stack remained checked out");
     keel_local_sched_destroy(local);
@@ -894,8 +886,8 @@ void test_os_manager() {
             "OS manager failed to spawn two threads");
     acquire(first.armed, "first OS task did not arm");
     acquire(second.armed, "second OS task did not arm");
-    require(first.entered_on != second.entered_on && first.entered_on != os_thread_id() &&
-            second.entered_on != os_thread_id(), "OS manager did not use one OS thread per task");
+    require(first.entered_on != second.entered_on && !keel_os_thread_is_current(first.entered_on) &&
+            !keel_os_thread_is_current(second.entered_on), "OS manager did not use one OS thread per task");
     eventually([&] {
         return keel_carrier_waker_phase(first.waker) == KEEL_CARRIER_PARKED &&
                keel_carrier_waker_phase(second.waker) == KEEL_CARRIER_PARKED;
