@@ -2849,7 +2849,8 @@ fn convert_try_result(st: CompilerState, pos: i64, ty: i64, target: i64, operand
 
 fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: String, label: String) -> String {
     let activation = read_state_cell(st.island_return)
-    if activation != 0 {
+    if activation != 0 && read_state_cell(st.return_ty) != -2 &&
+        !has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_BOUNDARY_FLAG) {
         return lower_activation_try(st, activation, pos, operand_pos, operand, true)
     }
     let ty: i64 = get_last_ty(st)
@@ -2886,7 +2887,8 @@ fn option_pattern(st: CompilerState, binding: String, payload: i64) -> String {
 
 fn lower_try_option(st: CompilerState, pos: i64, operand: String) -> String {
     let activation = read_state_cell(st.island_return)
-    if activation != 0 {
+    if activation != 0 && read_state_cell(st.return_ty) != -2 &&
+        !has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_BOUNDARY_FLAG) {
         return lower_activation_try(st, activation, pos, pos, operand, false)
     }
     let ty: i64 = get_last_ty(st)
@@ -3774,6 +3776,7 @@ fn parse_for_stmt(st: CompilerState) {
     write_state_cell(st.loop_depth, depth)
     restore_vars(st, base)
     emit_control(st, "ENDFOR", "))")
+    emit_activation_loop_exit(st)
 }
 
 // `for x in slice` and `for x in array` desugar to an index loop over the
@@ -3810,6 +3813,7 @@ fn parse_native_for(st: CompilerState, pos: i64, ty: i64, value: String, first: 
     write_state_cell(st.loop_depth, depth)
     restore_vars(st, base)
     emit_control(st, "ENDFOR", "))")
+    emit_activation_loop_exit(st)
 }
 
 fn native_index_item(st: CompilerState, pos: i64, ty: i64, receiver: String, index: String) -> String {
@@ -3925,6 +3929,7 @@ fn parse_container_for(st: CompilerState, pos: i64, ty: i64, value: String, firs
     restore_vars(st, base)
     if indexed { emit_control(st, "ENDFOR", "))") }
     else { emit_control(st, "ENDWHILE", "))") }
+    emit_activation_loop_exit(st)
 }
 
 fn parse_let(st: CompilerState) {
@@ -4319,6 +4324,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         flow_leave_loop(st, loop)
         write_state_cell(st.loop_depth, depth)
         emit_control(st, "ENDWHILE", "))")
+        emit_activation_loop_exit(st)
         set_block_exit(st, false)
         return ""
     }
@@ -4362,7 +4368,8 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         let pos: i64 = cur_pos(st)
         advance(st)
         let activation = read_state_cell(st.island_return)
-        if activation != 0 && read_state_cell(st.return_ty) != -2 {
+        if activation != 0 && read_state_cell(st.return_ty) != -2 &&
+            !has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_BOUNDARY_FLAG) {
             parse_activation_return(st, activation, pos)
             return ""
         }
@@ -4522,6 +4529,7 @@ fn parse_while_let(st: CompilerState) {
     write_state_cell(st.loop_depth, depth)
     restore_vars(st, base)
     emit_control(st, "ENDWHILE", "))")
+    emit_activation_loop_exit(st)
 }
 
 fn check_discard(st: CompilerState, pos: i64, value: String, ty: i64) {
@@ -8160,7 +8168,6 @@ struct IslandReturn {
     slot: String,
     storage: String,
     join: i64,
-    loop_depth: i64,
     defers: i64,
 }
 
@@ -8171,7 +8178,7 @@ fn island_return_state(state: i64) -> IslandReturn {
     return IslandReturn {
         frame: ivec_get(state, 0), ty: ivec_get(state, 1),
         slot: svec_get(names, 0), storage: svec_get(names, 1),
-        join: ivec_get(state, 3), loop_depth: ivec_get(state, 4), defers: ivec_get(state, 5),
+        join: ivec_get(state, 3), defers: ivec_get(state, 5),
     }
 }
 
@@ -8190,26 +8197,37 @@ fn parse_activation_return(st: CompilerState, state: i64, pos: i64) {
         let _unit = require_type(st, pos, result.ty, TY_VOID, "activation return")
     }
     flow_activation_exit(st, state, result, pos)
-    if result.ty != TY_VOID {
-        emit_stmt(st, "SET", "set", activation_result_assignment(result, value))
+    if result.ty == TY_VOID && !empty {
+        emit_stmt(st, "EXPR", "expr", " " ++ value)
     }
+    emit_stmt(st, "SET", "set", activation_result_assignment(result, value))
     emit_stmt(st, "BREAK", "break", "")
     set_block_exit(st, true)
 }
 
 fn activation_result_assignment(result: IslandReturn, value: String) -> String {
+    if result.ty == TY_VOID { return " (var " ++ result.slot ++ ") (bool 1)" }
     return " (var " ++ result.slot ++ ") (wrap some " ++ result.storage ++ " " ++ value ++ ")"
 }
 
 fn flow_activation_exit(st: CompilerState, state: i64, result: IslandReturn, pos: i64) {
-    if read_state_cell(st.loop_depth) != result.loop_depth {
-        report_error_at(st, pos, "E0202", "activation return cannot cross a loop; use a break and return the block result")
-    }
     flow_run_defers(st, result.defers)
     flow_exit_bindings(st, ivec_get(result.frame, 2), pos)
     flow_link(st, flow_current(st), result.join)
     flow_select(st, -1)
     ivec_set(state, 6, 1)
+}
+
+fn emit_activation_loop_exit(st: CompilerState) {
+    let state = read_state_cell(st.island_return)
+    if state == 0 || ivec_get(state, 6) == 0 { return }
+    let result = island_return_state(state)
+    let slot = "(var " ++ result.slot ++ ")"
+    let condition = if result.ty == TY_VOID { slot } else {
+        "(match_expr bool " ++ slot ++ " (arm " ++ option_pattern(st, "_", result.ty) ++
+            " (bool 1)) (default (bool 0)))"
+    }
+    emit_stmt(st, "IF", "if", " " ++ condition ++ " (block (break))")
 }
 
 fn lower_activation_try(st: CompilerState, state: i64, pos: i64, operand_pos: i64, operand: String,
@@ -8377,7 +8395,7 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     }
     let mut body = kir_block(captured, tail)
     if ivec_get(state, 6) != 0 {
-        let mut before = ""
+        let mut before = " (let " ++ result_slot ++ " bool (bool 0))"
         let mut after = ""
         let mut final_value = ""
         if result_ty != TY_VOID {
