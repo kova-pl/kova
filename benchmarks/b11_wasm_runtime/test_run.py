@@ -6,6 +6,7 @@ import re
 import tempfile
 import unittest
 from contextlib import redirect_stderr
+from unittest import mock
 
 SUITE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("b11_wasm_runtime_run", SUITE / "run.py")
@@ -173,6 +174,32 @@ class ProvenanceTest(unittest.TestCase):
                 "b11_wasm_runtime",
             )
             RUN.verify_sync(directory)
+            self.assertEqual(
+                [path.name for path in directory.iterdir() if path.name.startswith(".")],
+                [],
+            )
+
+    def test_publish_rolls_back_json_and_cleans_staging_on_error(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            json_path, markdown_path = RUN.publish(sample_report(), directory)
+            original_json = json_path.read_bytes()
+            original_markdown = markdown_path.read_bytes()
+            updated = sample_report()
+            updated["provenance"]["timestamp_utc"] = "2026-01-02T00:00:00.000000+00:00"
+            real_replace = RUN.os.replace
+
+            def fail_markdown_replace(source, destination):
+                if Path(destination).name == "results.md":
+                    raise OSError("simulated markdown publish failure")
+                return real_replace(source, destination)
+
+            with mock.patch.object(RUN.os, "replace", side_effect=fail_markdown_replace):
+                with self.assertRaises(OSError):
+                    RUN.publish(updated, directory)
+
+            self.assertEqual(json_path.read_bytes(), original_json)
+            self.assertEqual(markdown_path.read_bytes(), original_markdown)
             self.assertEqual(
                 [path.name for path in directory.iterdir() if path.name.startswith(".")],
                 [],

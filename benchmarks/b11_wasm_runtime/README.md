@@ -56,9 +56,10 @@ the CLI is available.
   are removed on exit. No WASM or object files are written into the repo.
 - Native JS has no WebAssembly artifact step, so it participates in execution
   workloads B and C but not the A compile/instantiate comparison.
-- Reports are written atomically. The suite intentionally does not commit
-  smoke or loaded `results.json` / `results.md`; canonical results are generated
-  unloaded by the coordinator.
+- Reports are staged and published under an advisory lock, then replaced
+  atomically. The suite intentionally does not commit smoke or loaded
+  `results.json` / `results.md`; canonical results are generated unloaded by the
+  coordinator.
 
 ## Files
 

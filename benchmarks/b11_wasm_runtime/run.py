@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import gzip
 import hashlib
 import json
@@ -705,14 +707,45 @@ def atomic_write(path: Path, data: bytes) -> None:
         raise
 
 
+@contextmanager
+def report_lock(directory: Path, mode: int):
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, mode)
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def publish(report: dict, out_dir: Path) -> tuple[Path, Path]:
     json_data = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode()
     json_sha256 = sha256_bytes(json_data)
     markdown = render_markdown(report, json_sha256).encode()
+    out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / "results.json"
     markdown_path = out_dir / "results.md"
-    atomic_write(json_path, json_data)
-    atomic_write(markdown_path, markdown)
+    with report_lock(out_dir, fcntl.LOCK_EX), tempfile.TemporaryDirectory(
+        dir=out_dir, prefix=".b11-results-"
+    ) as staging:
+        staged_json = Path(staging) / json_path.name
+        staged_markdown = Path(staging) / markdown_path.name
+        for path, data in ((staged_json, json_data), (staged_markdown, markdown)):
+            with path.open("wb") as file:
+                file.write(data)
+                file.flush()
+                os.fsync(file.fileno())
+        backup = Path(staging) / "previous.json"
+        if json_path.exists():
+            os.link(json_path, backup)
+        staged_json.replace(json_path)
+        try:
+            staged_markdown.replace(markdown_path)
+        except OSError:
+            if backup.exists():
+                backup.replace(json_path)
+            else:
+                json_path.unlink(missing_ok=True)
+            raise
     return json_path, markdown_path
 
 
@@ -721,8 +754,9 @@ def verify_sync(directory: Path) -> None:
     markdown_path = directory / "results.md"
     require(json_path.is_file(), f"missing {json_path}")
     require(markdown_path.is_file(), f"missing {markdown_path}")
-    json_data = json_path.read_bytes()
-    markdown_data = markdown_path.read_bytes()
+    with report_lock(directory, fcntl.LOCK_SH):
+        json_data = json_path.read_bytes()
+        markdown_data = markdown_path.read_bytes()
     try:
         markdown_data.decode("utf-8")
     except UnicodeDecodeError as error:
