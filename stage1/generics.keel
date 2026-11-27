@@ -3,6 +3,8 @@ package keelc_stage1
 import runtime_abi
 import state
 import aggregates
+import kinds
+import std.collections.{Vec}
 
 // Function templates hold a name, source signature, and type parameter tokens.
 // Their concrete declarations share the same emission queue as ordinary functions.
@@ -201,6 +203,109 @@ fn param_trait_bound(st: CompilerState, parameter: i64, owner: i64, method: Stri
 fn method_trait_bound(st: CompilerState, receiver: String, owner: i64, method: String) -> i64 {
     let parameter: i64 = receiver_type_parameter(st, receiver)
     return param_trait_bound(st, parameter, owner, method)
+}
+
+fn bounded_type_parameter(st: CompilerState, parameter: i64) -> bool {
+    return parameter >= 0 && const_parameter_type(st, parameter) < 0 &&
+        str_eq(token_text(st, parameter + 1), ":")
+}
+
+// The signature preserves symbolic parameter positions before monomorphization.
+// Check directly bound receivers here, including functions with no callers.
+struct GenericBodyBinding {
+    pos: i64,
+    parameter: i64,
+    depth: i64,
+}
+
+fn generic_definition_binding(st: CompilerState, locals: Vec[GenericBodyBinding], name: String) -> i64 {
+    let mut i = locals.len()
+    while i > 0 {
+        i -= 1
+        let binding = locals.index_get(i)
+        if str_eq(token_text(st, binding.pos), name) { return binding.parameter }
+    }
+    return -1
+}
+
+fn generic_definition_type(st: CompilerState, parameters: i64, pos: i64) -> i64 {
+    let index = type_parameter_index(st, parameters, token_text(st, pos))
+    return if index < 0 { -1 } else { ivec_get(parameters, index) }
+}
+
+fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, end: i64) {
+    let mut i = 0
+    let mut bounded = false
+    while i < ivec_len(parameters) && !bounded {
+        bounded = bounded_type_parameter(st, ivec_get(parameters, i))
+        i += 1
+    }
+    if !bounded { return }
+
+    let locals = Vec[GenericBodyBinding].new()
+    let positions = ivec_get(signature, 1)
+    let types = ivec_get(signature, 4)
+    let type_ends = ivec_get(signature, 8)
+    i = 0
+    while i < ivec_len(positions) {
+        let last = ivec_get(type_ends, i) - 1
+        let first = ivec_get(types, i)
+        let simple = first >= 0 && (first == last ||
+            (str_eq(token_text(st, first), "ref") && last - first <= 2))
+        let parameter = if simple { generic_definition_type(st, parameters, last) } else { -1 }
+        locals.push(GenericBodyBinding { pos: ivec_get(positions, i), parameter: parameter, depth: 0 })
+        i += 1
+    }
+
+    let mut depth = 0
+    i = ivec_get(signature, 7)
+    while i < end {
+        let kind = ivec_get(st.tok_kinds, i)
+        let name = token_text(st, i)
+        if kind == TOK_LBRACE {
+            depth += 1
+        } else if kind == TOK_RBRACE {
+            depth -= 1
+            while locals.len() > 0 && locals.index_get(locals.len() - 1).depth > depth {
+                let _binding = locals.pop()
+            }
+        } else if str_eq(name, "let") {
+            let binding = if str_eq(token_text(st, i + 1), "mut") { i + 2 } else { i + 1 }
+            if ivec_get(st.tok_kinds, binding) == TOK_IDENT {
+                let separator = ivec_get(st.tok_kinds, binding + 1)
+                let mut parameter = -1
+                if separator == TOK_COLON && ivec_get(st.tok_kinds, binding + 3) == TOK_EQ {
+                    parameter = generic_definition_type(st, parameters, binding + 2)
+                } else if separator == TOK_EQ {
+                    let source = if str_eq(token_text(st, binding + 2), "move") { binding + 3 } else { binding + 2 }
+                    let next = ivec_get(st.tok_kinds, source + 1)
+                    if next == TOK_SEMI || next == TOK_RBRACE || token_line(st, source + 1) > token_line(st, source) {
+                        parameter = generic_definition_binding(st, locals, token_text(st, source))
+                    }
+                }
+                locals.push(GenericBodyBinding { pos: binding, parameter: parameter, depth: depth })
+            }
+        } else if kind == TOK_IDENT {
+            let access = ivec_get(st.tok_kinds, i + 1)
+            let prior = ivec_get(st.tok_kinds, i - 1)
+            let args = ivec_get(st.tok_kinds, i + 3)
+            if (access == TOK_DOT || access == TOK_COLON_COLON) && prior != TOK_DOT && prior != TOK_COLON_COLON &&
+                (args == TOK_LPAREN || args == TOK_LBRACKET) && ivec_get(st.tok_kinds, i + 2) == TOK_IDENT {
+                let value = generic_definition_binding(st, locals, name)
+                let parameter = if value >= 0 || access == TOK_DOT {
+                    value
+                } else {
+                    generic_definition_type(st, parameters, i)
+                }
+                let method = token_text(st, i + 2)
+                if bounded_type_parameter(st, parameter) && param_trait_bound(st, parameter, -1, method) == -1 {
+                    report_error_at(st, i + 2, "E0913", "method `" ++ method ++
+                        "` is absent from the declared bounds of `" ++ token_text(st, parameter) ++ "`")
+                }
+            }
+        }
+        i += 1
+    }
 }
 
 // Unify type parameters with the concrete shape of an argument. The
