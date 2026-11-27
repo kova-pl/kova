@@ -102,6 +102,24 @@ int keel_vscope_join(keel_vscope_t* scope);
 /* Cancels and joins any remaining children. Serialize with other callers. */
 void keel_vscope_destroy(keel_vscope_t* scope);
 
+/* Lexical TaskScope. Keep the guard and child arguments live until leave or
+ * unwind. A guarded child observes scope cancellation via its sticky bit.
+ * Join may suspend and runs before unwinding to the enclosing scope. */
+typedef struct {
+    keel_cleanup_node_t cleanup;
+    keel_vscope_t* scope;
+    int result;
+    bool pinned;
+} keel_task_scope_guard_t;
+
+bool keel_task_scope_guard_enter_ws(keel_task_scope_guard_t* guard, keel_ws_sched_t* sched,
+                                    int64_t deadline_ns);
+bool keel_task_scope_guard_enter_local(keel_task_scope_guard_t* guard, keel_local_sched_t* sched,
+                                       int64_t deadline_ns);
+keel_spawn_err_t keel_task_scope_guard_spawn(keel_task_scope_guard_t* guard,
+                                             keel_scoped_task_fn fn, void* arg);
+int keel_task_scope_guard_leave(keel_task_scope_guard_t* guard, keel_cleanup_reason_t reason);
+
 // Supervisor: detached background task pool with backpressure & graceful shutdown
 typedef struct {
     keel_task_mgr_t mgr;

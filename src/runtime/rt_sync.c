@@ -2207,6 +2207,7 @@ typedef struct {
     size_t active;
     size_t limit;
     bool detached;
+    bool sticky_children;
     bool closing;
     bool canceled_child;
     int first_error;
@@ -2224,6 +2225,7 @@ typedef struct {
     task_group_t* group;
     keel_scoped_task_fn fn;
     void* arg;
+    keel_cancel_subscription_t task_cancellation;
 } group_child_t;
 
 static bool task_group_init(task_group_t* group, keel_ws_sched_t* ws, keel_local_sched_t* local,
@@ -2255,6 +2257,8 @@ static void group_child_exited(void* arg, keel_switch_stage_t stage) {
     task_group_release(group);
 }
 
+static void group_cancel_child(void* arg) { keel_task_cancel_exec(arg); }
+
 static void group_child_run(void* arg) {
     group_child_t* child = arg;
     task_group_t* group = child->group;
@@ -2267,8 +2271,13 @@ static void group_child_run(void* arg) {
         frame->domain = NULL;
     }
 
+    if (group->sticky_children) {
+        cancel_attach(&child->task_cancellation, &group->cancel, NULL, group_cancel_child,
+                      keel_task_current_exec());
+    }
     int64_t result = 0;
     int status = child->fn(&group->cancel, child->arg, &result);
+    if (group->sticky_children) cancel_detach(&child->task_cancellation);
     if (status && !group->detached) {
         keel_os_mutex_lock(&group->drain.gate);
         bool fail_fast = status > 0 && !group->first_error;
@@ -2390,6 +2399,50 @@ void keel_vscope_destroy(keel_vscope_t* scope) {
     task_group_wait(group);
     keel_os_mutex_destroy(&group->drain.gate);
     free(scope);
+}
+
+static void task_scope_guard_cleanup(void* ctx, keel_cleanup_reason_t reason) {
+    keel_task_scope_guard_t* guard = ctx;
+    keel_vscope_t* scope = guard->scope;
+    if (reason != KEEL_CLEANUP_NORMAL) keel_vscope_cancel(scope);
+    guard->result = keel_vscope_join(scope);
+    keel_os_mutex_destroy(&scope->group.drain.gate);
+    free(scope);
+    guard->scope = NULL;
+    if (guard->pinned) keel_coro_unpin_freeze();
+}
+
+static bool task_scope_guard_enter(keel_task_scope_guard_t* guard, keel_vscope_t* scope) {
+    *guard = (keel_task_scope_guard_t){.scope = scope};
+    if (!scope) return false;
+    scope->group.sticky_children = true;
+    /* Children may borrow addresses in the owner's stack until join. */
+    guard->pinned = keel_carrier_may_freeze();
+    if (guard->pinned) keel_coro_pin_freeze();
+    keel_cleanup_push(&guard->cleanup, KEEL_CLEANUP_KIND_TASK_SCOPE, task_scope_guard_cleanup, guard);
+    return true;
+}
+
+bool keel_task_scope_guard_enter_ws(keel_task_scope_guard_t* guard, keel_ws_sched_t* sched,
+                                    int64_t deadline_ns) {
+    return task_scope_guard_enter(guard, keel_vscope_create_ws(sched, NULL, deadline_ns));
+}
+
+bool keel_task_scope_guard_enter_local(keel_task_scope_guard_t* guard, keel_local_sched_t* sched,
+                                       int64_t deadline_ns) {
+    return task_scope_guard_enter(guard, keel_vscope_create_local(sched, NULL, deadline_ns));
+}
+
+keel_spawn_err_t keel_task_scope_guard_spawn(keel_task_scope_guard_t* guard,
+                                             keel_scoped_task_fn fn, void* arg) {
+    if (keel_task_is_canceled()) return KEEL_SPAWN_SHUTTING_DOWN;
+    return keel_vscope_spawn(guard->scope, fn, arg);
+}
+
+int keel_task_scope_guard_leave(keel_task_scope_guard_t* guard, keel_cleanup_reason_t reason) {
+    keel_cleanup_pop(&guard->cleanup);
+    task_scope_guard_cleanup(guard, reason);
+    return guard->result;
 }
 
 static keel_vsupervisor_t* vsupervisor_create(keel_ws_sched_t* ws, keel_local_sched_t* local,

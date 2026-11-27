@@ -2193,6 +2193,114 @@ static void test_sticky_cancel_and_shields() {
     keel_mpmc_chan_destroy(test.channel);
 }
 
+struct ScopeGuardTest {
+    keel_local_sched_t* scheduler;
+    keel_cleanup_reason_t reason;
+    keel_completion_t child_parked{}, parent_parked{}, cancel_observed{}, allow_exit{};
+    std::atomic<bool> child_done{false}, parent_done{false};
+    bool outer_defer = false;
+    bool outer_errdefer = false;
+};
+
+static int guard_child(keel_cancel_state_t*, void* arg, int64_t*) {
+    auto& test = *static_cast<ScopeGuardTest*>(arg);
+    keel_carrier_set_switch_observer(announce_park, &test.child_parked);
+    auto status = keel_completion_wait(&test.allow_exit, nullptr, 0);
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+    if (test.reason == KEEL_CLEANUP_NORMAL) {
+        check(status == KEEL_WAIT_OK && !keel_task_is_canceled(), "normal scope canceled its child");
+    } else {
+        check(status == KEEL_SYNC_WAIT_CANCELED && keel_task_is_canceled(), "scope did not cancel its child");
+        keel_completion_signal(&test.cancel_observed);
+        uint64_t shield = keel_cancel_shield_enter(5 * second);
+        check(keel_completion_wait(&test.allow_exit, nullptr, 0) == KEEL_WAIT_OK,
+              "scope child could not finish shielded cleanup");
+        keel_cancel_shield_leave(shield);
+        check(keel_task_is_canceled(), "scope child lost cancellation after cleanup");
+    }
+    test.child_done = true;
+    return 0;
+}
+
+static void check_guard_drained(void* arg, keel_cleanup_reason_t reason) {
+    auto& test = *static_cast<ScopeGuardTest*>(arg);
+    check(reason == test.reason && test.child_done && !test.parent_done,
+          "parent cleanup ran before TaskScope reached quiescence");
+    test.outer_defer = true;
+}
+
+static void record_scope_errdefer(void* arg, keel_cleanup_reason_t reason) {
+    auto& test = *static_cast<ScopeGuardTest*>(arg);
+    check(reason == test.reason && test.child_done, "errdefer ran before TaskScope joined");
+    test.outer_errdefer = true;
+}
+
+static int64_t run_scope_guard(void* arg) {
+    auto& test = *static_cast<ScopeGuardTest*>(arg);
+    auto* mark = keel_cleanup_top();
+    keel_cleanup_node_t defer, errdefer;
+    keel_cleanup_push(&defer, KEEL_CLEANUP_KIND_DEFER, check_guard_drained, &test);
+    keel_cleanup_push(&errdefer, KEEL_CLEANUP_KIND_ERRDEFER, record_scope_errdefer, &test);
+    keel_task_scope_guard_t guard;
+    check(keel_task_scope_guard_enter_local(&guard, test.scheduler, 0) &&
+          keel_task_scope_guard_spawn(&guard, guard_child, &test) == KEEL_SPAWN_OK,
+          "could not create guarded TaskScope and spawn a child");
+    check(keel_completion_wait(&test.child_parked, nullptr, after(5 * second)) == KEEL_WAIT_OK,
+          "guarded TaskScope child did not park");
+    keel_carrier_set_switch_observer(announce_park, &test.parent_parked);
+    if (test.reason == KEEL_CLEANUP_TRAP) {
+        keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "trap inside TaskScope");
+    }
+    if (test.reason == KEEL_CLEANUP_CANCEL) keel_task_cancel_current();
+    if (test.reason == KEEL_CLEANUP_NORMAL) {
+        check(keel_task_scope_guard_leave(&guard, test.reason) == 0, "normal TaskScope join failed");
+    }
+    keel_cleanup_unwind_to(mark, test.reason);
+    check(!guard.scope, "TaskScope guard retained ownership after join");
+    return 7;
+}
+
+static void scope_guard_parent(void* arg) {
+    auto& test = *static_cast<ScopeGuardTest*>(arg);
+    keel_trap_info_t trap{};
+    int64_t result = 0;
+    bool ok = keel_rt_isolate_call(run_scope_guard, &test, nullptr, nullptr, &result, &trap);
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+    check(test.reason == KEEL_CLEANUP_TRAP
+              ? !ok && trap.kind == KEEL_TRAP_KIND_EXPLICIT_PANIC && result == 0
+              : ok && result == 7,
+          "TaskScope did not preserve the parent outcome");
+    check(test.child_done && test.outer_defer && !keel_cleanup_top() &&
+          test.outer_errdefer == (test.reason != KEEL_CLEANUP_NORMAL) &&
+          keel_task_is_canceled() == (test.reason == KEEL_CLEANUP_CANCEL),
+          "TaskScope did not fully clean up before restoring the parent");
+    test.parent_done = true;
+}
+
+static void test_task_scope_guard() {
+    auto* scheduler = keel_local_sched_create(0);
+    check(scheduler, "could not create TaskScope guard scheduler");
+    for (auto reason : {KEEL_CLEANUP_NORMAL, KEEL_CLEANUP_ERROR, KEEL_CLEANUP_CANCEL, KEEL_CLEANUP_TRAP}) {
+        ScopeGuardTest test{scheduler, reason};
+        check(keel_local_sched_spawn(scheduler, scope_guard_parent, &test) == KEEL_SPAWN_OK,
+              "could not spawn TaskScope guard owner");
+        std::thread release([&] {
+            check(keel_completion_wait(&test.parent_parked, nullptr, after(5 * second)) == KEEL_WAIT_OK,
+                  "parent did not park to join its guarded child");
+            if (reason != KEEL_CLEANUP_NORMAL) {
+                check(keel_completion_wait(&test.cancel_observed, nullptr, after(5 * second)) == KEEL_WAIT_OK,
+                      "guard did not cancel its unfinished child");
+            }
+            check(!test.parent_done, "guard returned before its child could finish");
+            keel_completion_signal(&test.allow_exit);
+        });
+        check(keel_local_sched_wait_idle(scheduler, after(10 * second)) && test.parent_done,
+              "guarded TaskScope did not drain");
+        release.join();
+    }
+    keel_local_sched_destroy(scheduler);
+}
+
 #if !defined(_WIN32)
 struct PoisonScene {
     keel_mutex_t mutex;
@@ -2272,6 +2380,7 @@ int main() {
 #endif
     test_cancel_subscriptions();
     test_sticky_cancel_and_shields();
+    test_task_scope_guard();
     test_mpmc_cross_carrier();
     test_mpmc_vyukov_stress();
     test_mpmc_exact_capacity();
