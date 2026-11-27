@@ -611,6 +611,14 @@ if(KEEL_ENABLE_UI_SIM)
         target_link_libraries(keel_ui_host_macos PUBLIC keel_ui
             PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework CoreText")
         keel_enable_warnings(keel_ui_host_macos)
+
+        add_executable(keel_ui_host_macos_tests tests/test_ui_host_macos.mm)
+        set_target_properties(keel_ui_host_macos_tests PROPERTIES
+            OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON OBJCXX_EXTENSIONS OFF)
+        target_compile_options(keel_ui_host_macos_tests PRIVATE -fobjc-arc)
+        target_link_libraries(keel_ui_host_macos_tests PRIVATE keel_ui_host_macos)
+        keel_enable_warnings(keel_ui_host_macos_tests)
+        add_test(NAME keel_ui_host_macos_tests COMMAND keel_ui_host_macos_tests)
     endif()
 endif()
 
