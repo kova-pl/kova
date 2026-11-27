@@ -43,6 +43,9 @@ struct NodeHeader {
     lost_entry: i32 = NO_LINK,
     dirty_entry: i32 = NO_LINK,
     binding: SlotKey = SlotKey { index: -1, generation: 0 },
+    request_generation: u64 = 0,
+    request_open: bool = false,
+    pending_completion: SlotKey = SlotKey { index: -1, generation: 0 },
 }
 
 struct Edge {
@@ -75,6 +78,28 @@ pub struct BindingSlot {
     pub prop_id: u32,
     pub dirty_tier: u8,
     pub last_seen_version: u64 = 0,
+}
+
+// A request token can be passed to the producer and returned with its result.
+pub struct AsyncSignal {
+    pub signal: SignalHandle,
+    pub owner: OwnerHandle,
+    pub generation: u64,
+}
+
+// Only queued messages use this tagged payload. Published values live in the
+// same native typed slabs as synchronous signals.
+enum CompletionValue {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+}
+
+struct AsyncCompletion {
+    request: AsyncSignal,
+    value: CompletionValue,
+    queue_entry: i32 = NO_LINK,
 }
 
 struct QueueEntry {
@@ -164,6 +189,8 @@ pub struct ReactiveGraph {
     dirty: NodeQueue,
     ready: Vec[SlotKey],
     bindings: SlotMap[BindingSlot],
+    async_ready: NodeQueue,
+    completions: SlotMap[AsyncCompletion],
     i64_slab: SlotMap[i64],
     i64_computations: SlotMap[Computation[i64]],
     f64_slab: SlotMap[f64],
@@ -188,6 +215,8 @@ impl ReactiveGraph {
             dirty: NodeQueue.create(),
             ready: Vec[SlotKey].create(),
             bindings: SlotMap[BindingSlot].create(),
+            async_ready: NodeQueue.create(),
+            completions: SlotMap[AsyncCompletion].create(),
             i64_slab: SlotMap[i64].create(),
             i64_computations: SlotMap[Computation[i64]].create(),
             f64_slab: SlotMap[f64].create(),
@@ -207,6 +236,7 @@ impl ReactiveGraph {
         let ReactiveGraph {
             nodes: nodes, owners: owners, edges: edges, push_stack: push_stack, state: state,
             lost: lost, dirty: dirty, ready: ready, bindings: bindings,
+            async_ready: async_ready, completions: completions,
             i64_slab: i64_slab, i64_computations: i64_computations,
             f64_slab: f64_slab, f64_computations: f64_computations,
             bool_slab: bool_slab, bool_computations: bool_computations,
@@ -220,6 +250,8 @@ impl ReactiveGraph {
         dirty.destroy()
         ready.destroy()
         bindings.destroy()
+        async_ready.destroy()
+        completions.destroy()
         i64_slab.destroy()
         i64_computations.destroy()
         f64_slab.destroy()
@@ -361,6 +393,7 @@ impl ReactiveGraph {
         if node.lost_entry != NO_LINK { let _ = self.lost.remove(node.lost_entry) }
         if node.dirty_entry != NO_LINK { let _ = self.dirty.remove(node.dirty_entry) }
         if node.kind == NODE_BINDING { let _ = self.bindings.remove(node.binding) }
+        self.cancel_completion(node)
 
         self.clear_dependencies(index)
         let mut edge_index = self.node_at(index).first_sub_edge
@@ -1033,14 +1066,15 @@ impl ReactiveGraph {
         return self.flush_frame()
     }
 
-    // True if this commit processed any pending leaves. Apply writes become
+    // True if this commit processed pending completions or leaves. Apply writes become
     // inputs to the next commit, so every leaf runs at most once per frame.
     pub fn flush_frame(self) -> bool {
         let mut state = self.state.index_get(0)
         if state.tracking != NO_LINK || state.batch_depth != 0 || state.flushing { return false }
 
+        let completed = self.deliver_completions()
         self.propagate_lost_dependencies()
-        if self.dirty.first() == NO_LINK { return false }
+        if self.dirty.first() == NO_LINK { return completed }
         state.flushing = true
         let _ = self.state.set(0, state)
         self.prepare_leaves()
@@ -1149,4 +1183,116 @@ impl ReactiveGraph {
         )
     }
 
+}
+
+impl ReactiveGraph {
+    // Start or supersede a request for an owned signal. The previous value
+    // remains visible until a valid completion commits in flush_frame.
+    @no_suspend pub fn begin_async(self, signal: SignalHandle) -> Option[AsyncSignal] {
+        if self.is_in_compute_phase() { return None }
+        let key = graph_slot(signal.idx, signal.generation)
+        let mut node = self.nodes.get(key) orelse { return None }
+        if node.kind != NODE_SIGNAL || node.owner_idx == NO_OWNER { return None }
+        let owner = self.owner_at(node.owner_idx as i32)
+
+        self.cancel_completion(node)
+        node.pending_completion = SlotKey { index: -1, generation: 0 }
+        node.request_generation += 1
+        node.request_open = true
+        let _ = self.nodes.set(key, node)
+        return Some(AsyncSignal {
+            signal: signal,
+            owner: OwnerHandle { idx: node.owner_idx, generation: owner.generation },
+            generation: node.request_generation,
+        })
+    }
+
+    @no_suspend fn open_request(self, request: AsyncSignal) -> Option[NodeHeader] {
+        let node = self.nodes.get(graph_slot(request.signal.idx, request.signal.generation)) orelse { return None }
+        if node.kind != NODE_SIGNAL || !node.request_open || node.request_generation != request.generation {
+            return None
+        }
+        if node.owner_idx != request.owner.idx { return None }
+        if !self.owners.contains_key(graph_slot(request.owner.idx, request.owner.generation)) { return None }
+        return Some(node)
+    }
+
+    // Submit delivery on the graph's engine thread. The producer owns any
+    // cross-thread transport, and long strings use the graph's memory scope.
+    @no_suspend fn queue_completion(
+        self, request: AsyncSignal, value_type: ValueType, value: CompletionValue,
+    ) -> bool {
+        if self.is_in_compute_phase() { return false }
+        let mut node = self.open_request(request) orelse { return false }
+        if node.value_type != value_type || node.pending_completion.index >= 0 { return false }
+        let mut completion = AsyncCompletion { request: request, value: value }
+        let key = self.completions.insert(completion)
+        completion.queue_entry = self.async_ready.push(link_index(key))
+        let _ = self.completions.set(key, completion)
+        node.pending_completion = key
+        self.save_node(request.signal.idx as i32, node)
+        return true
+    }
+
+    @no_suspend fn remove_completion(self, key: SlotKey, mut completion: AsyncCompletion) -> void {
+        // Clear any long payload before returning the slot to the pool.
+        completion.value = CompletionValue.Int(0)
+        let _ = self.completions.set(key, completion)
+        let _ = self.completions.remove(key)
+    }
+
+    @no_suspend fn cancel_completion(self, node: NodeHeader) -> void {
+        let key = node.pending_completion
+        let completion = self.completions.get(key) orelse { return }
+        let _ = self.async_ready.remove(completion.queue_entry)
+        self.remove_completion(key, completion)
+    }
+
+    @no_suspend fn deliver_completions(self) -> bool {
+        let mut entry = self.async_ready.first()
+        let pending = entry != NO_LINK
+        while entry != NO_LINK {
+            let index = self.async_ready.remove(entry)
+            let key = linked_slot(self.completions, index)
+            let completion = self.completions.get(key) orelse {
+                assert_msg(false, "missing async completion")
+                return pending
+            }
+            self.remove_completion(key, completion)
+            let request = completion.request
+            match self.open_request(request) {
+                Some(open) => {
+                    let mut node = open
+                    node.request_open = false
+                    node.pending_completion = SlotKey { index: -1, generation: 0 }
+                    self.save_node(request.signal.idx as i32, node)
+                    match completion.value {
+                        .Int(value) => { let _ = self.set_i64(request.signal, value) },
+                        .Float(value) => { let _ = self.set_f64(request.signal, value) },
+                        .Bool(value) => { let _ = self.set_bool(request.signal, value) },
+                        .Str(value) => { let _ = self.set_str(request.signal, value) },
+                    }
+                },
+                None => {},
+            }
+            entry = self.async_ready.first()
+        }
+        return pending
+    }
+
+    @no_suspend pub fn complete_i64(self, request: AsyncSignal, value: i64) -> bool {
+        return self.queue_completion(request, ValueType.Int, CompletionValue.Int(value))
+    }
+
+    @no_suspend pub fn complete_f64(self, request: AsyncSignal, value: f64) -> bool {
+        return self.queue_completion(request, ValueType.Float, CompletionValue.Float(value))
+    }
+
+    @no_suspend pub fn complete_bool(self, request: AsyncSignal, value: bool) -> bool {
+        return self.queue_completion(request, ValueType.Bool, CompletionValue.Bool(value))
+    }
+
+    @no_suspend pub fn complete_str(self, request: AsyncSignal, value: String) -> bool {
+        return self.queue_completion(request, ValueType.Str, CompletionValue.Str(value))
+    }
 }
