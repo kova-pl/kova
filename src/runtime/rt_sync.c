@@ -717,14 +717,15 @@ static bool chan_push(keel_mpmc_chan_t* ch, int64_t value) {
 }
 
 static bool chan_pop(keel_mpmc_chan_t* ch, int64_t* out, size_t* empty_pos) {
-    size_t pos = atomic_load_explicit(&ch->dequeue_pos, memory_order_relaxed);
+    size_t pos = atomic_load_explicit(&ch->dequeue_pos, memory_order_seq_cst);
     for (;;) {
         keel_mpmc_slot_t* slot = &ch->buffer[pos & ch->mask];
         size_t seq = atomic_load_explicit(&slot->seq, memory_order_seq_cst);
         intptr_t diff = (intptr_t)(seq - (2 * pos + 1));
         if (diff == 0) {
             if (atomic_compare_exchange_weak_explicit(&ch->dequeue_pos, &pos, pos + 1,
-                                                      memory_order_acq_rel, memory_order_relaxed)) {
+                                                      memory_order_seq_cst,
+                                                      memory_order_relaxed)) {
                 if (out) *out = slot->value;
                 atomic_store_explicit(&slot->seq, 2 * (pos + ch->ring_size), memory_order_seq_cst);
                 return true;
@@ -733,7 +734,7 @@ static bool chan_pop(keel_mpmc_chan_t* ch, int64_t* out, size_t* empty_pos) {
             if (empty_pos) *empty_pos = pos;
             return false;
         } else {
-            pos = atomic_load_explicit(&ch->dequeue_pos, memory_order_relaxed);
+            pos = atomic_load_explicit(&ch->dequeue_pos, memory_order_seq_cst);
         }
     }
 }
@@ -876,6 +877,10 @@ static bool channel_pair_locked(sync_waiter_t* waiter, sync_waiter_t* peer,
         keel_carrier_wait_node_t* peer_node = peer->node;
         keel_carrier_wait_queue_remove(&waiter->source->queue, peer->node);
         atomic_store_explicit(&peer_node->done, 1, memory_order_release);
+        /* The queued peer owns a heap arm for stackless wait-op registration.
+         * Publish `done` first, then let it release the arm; the node itself
+         * is caller-owned and remains valid. */
+        if (peer->retire) peer->retire(peer);
         matched = true;
     }
     if (second) keel_wait_gate_unlock(&second->gate);
@@ -1040,9 +1045,15 @@ static void channel_register(sync_waiter_t* waiter) {
     sync_request_t* request = waiter->node->op->user;
     const sync_limits_t* limits = request ? &request->limits : &no_limits;
     keel_carrier_waker_t wakes[2];
-    keel_os_mutex_lock(&waiter->source->gate);
+    sync_source_t* source = waiter->source;
+    keel_os_mutex_lock(&source->gate);
     if (channel_rendezvous_locked(waiter, limits, wakes)) {
-        keel_os_mutex_unlock(&waiter->source->gate);
+        /* This waiter was never linked into the queue. Complete its arm now;
+         * otherwise an mpmc wait-op arm allocated by mpmc_arm() leaks. */
+        keel_carrier_wait_node_t* node = waiter->node;
+        atomic_store_explicit(&node->done, 1, memory_order_release);
+        if (waiter->retire) waiter->retire(waiter);
+        keel_os_mutex_unlock(&source->gate);
         sync_notify(wakes[0]);
         sync_notify(wakes[1]);
     } else {
