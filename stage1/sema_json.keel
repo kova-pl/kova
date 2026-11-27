@@ -9,6 +9,7 @@ import annotations
 import annotation_effects
 import evacuation
 import kinds
+import hir_modal
 
 extern "c" fn keel_host_snapshot_body(kir: String, functions: String, keys: String) -> String
 
@@ -1244,7 +1245,45 @@ fn snapshot_evacuate_sites(st: CompilerState) -> String {
     return "[" ++ bmeta_join(output, ",") ++ "]"
 }
 
+fn hir_modal_check_trap_decide(st: CompilerState, pos: i64, sig: i64) {
+    if !str_eq(token_text(st, pos), "decide") { return }
+    let params = ivec_get(sig, 0)
+    let result = ivec_get(sig, 6)
+    if ivec_len(params) == 3 && ivec_get(params, 2) == TY_BOOL &&
+        aggregate_kind(st, result) == AGG_ENUM && str_eq(aggregate_base_name(st, result), "TrapDecision") &&
+        hir_modal_unconditional_recovery(st.tok_kinds, st.tok_texts, ivec_get(sig, 7)) {
+        report_error_at(st, pos, "E1902", "ErrorManager.decide cannot unconditionally Continue or Recover while holding a shared lock")
+    }
+}
+
+fn hir_modal_check_trap_decisions(st: CompilerState) {
+    let mut i = 0
+    while i < ivec_len(st.trait_implementations) {
+        let impl_entry = ivec_get(st.trait_implementations, i)
+        let name = aggregate_base_name(st, ivec_get(impl_entry, 1))
+        if ivec_get(impl_entry, 8) == 0 && (str_eq(name, "ErrorManager") || str_eq(name, "ErrorManagerV1")) {
+            let methods = ivec_get(impl_entry, 3)
+            let mut j = 0
+            while j < ivec_len(methods) {
+                let declaration = ivec_get(methods, j)
+                let pos = ivec_get(st.fn_positions, ivec_get(declaration, 0))
+                hir_modal_check_trap_decide(st, pos, ivec_get(declaration, 1))
+                j += 1
+            }
+            let templates = ivec_get(impl_entry, 6)
+            j = 0
+            while j < ivec_len(templates) {
+                let method = ivec_get(templates, j)
+                hir_modal_check_trap_decide(st, ivec_get(method, 0), ivec_get(method, 2))
+                j += 1
+            }
+        }
+        i += 1
+    }
+}
+
 fn semantic_snapshot(st: CompilerState) -> String {
+    hir_modal_check_trap_decisions(st)
     let anchors = SnapshotObsAnchors { records: svec_new(), seen: pair_index_new() }
     let sensitive = svec_new()
     let symbols = snapshot_symbols(st, anchors, sensitive)
@@ -1260,6 +1299,7 @@ fn semantic_snapshot(st: CompilerState) -> String {
 }
 
 fn diagnostic_json(st: CompilerState, path: String) -> String {
+    hir_modal_check_trap_decisions(st)
     let mut file: String = path
     if svec_len(st.snapshot_files) > 0 { file = svec_get(st.snapshot_files, 0) }
     return "{\"file\":" ++ bmeta_quote(file) ++ ",\"error_count\":" ++ i64_text(error_count(st)) ++
