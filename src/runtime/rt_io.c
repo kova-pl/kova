@@ -2,6 +2,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winternl.h>
 #include <io.h>
 #endif
 
@@ -2386,6 +2387,11 @@ typedef struct {
 } linear_uring_t;
 #endif
 
+#if defined(_WIN32)
+typedef NTSTATUS (NTAPI *linear_query_object_t)(HANDLE, OBJECT_INFORMATION_CLASS,
+                                                PVOID, ULONG, PULONG);
+#endif
+
 struct keel_io_loop {
     keel_os_mutex_t gate;
     keel_os_thread_t driver;
@@ -2396,6 +2402,7 @@ struct keel_io_loop {
     keel_orphan_cqe_table_t orphans;
 #if defined(_WIN32)
     HANDLE port;
+    linear_query_object_t query_object;
 #else
     keel_io_engine_t poll;
 #if defined(__linux__)
@@ -2712,12 +2719,34 @@ static keel_io_err_t linear_win_error(DWORD error) {
 
 static bool linear_io_open_file(keel_inflight_io_t* io, intptr_t fd) {
     HANDLE file = (HANDLE)fd;
+    if (!file || file == INVALID_HANDLE_VALUE) return false;
     HANDLE process = GetCurrentProcess();
-    return file && file != INVALID_HANDLE_VALUE && GetFileType(file) == FILE_TYPE_DISK &&
-        DuplicateHandle(process, file, process, &io->file, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    HANDLE stable;
+    if (!DuplicateHandle(process, file, process, &stable, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
+    ACCESS_MASK access = io->write ? FILE_WRITE_DATA : FILE_READ_DATA;
+    PUBLIC_OBJECT_BASIC_INFORMATION object;
+    FILE_STANDARD_INFO standard;
+    io->file = INVALID_HANDLE_VALUE;
+    if (GetFileType(stable) == FILE_TYPE_DISK &&
+        io->loop->query_object(stable, ObjectBasicInformation, &object, sizeof(object), NULL) == 0 &&
+        (object.GrantedAccess & access) == access &&
+        GetFileInformationByHandleEx(stable, FileStandardInfo, &standard, sizeof(standard)) &&
+        !standard.Directory) {
+        /* A duplicate shares the original's IOCP association. Reopen the
+         * file by handle with access bounded by the caller's grant. */
+        io->file = ReOpenFile(stable, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              FILE_FLAG_OVERLAPPED);
+    }
+    CloseHandle(stable);
+    return io->file != INVALID_HANDLE_VALUE;
 }
 
 static bool linear_backend_init(keel_io_loop_t* loop) {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return false;
+    FARPROC symbol = GetProcAddress(ntdll, "NtQueryObject");
+    if (!symbol) return false;
+    memcpy(&loop->query_object, &symbol, sizeof(symbol));
     loop->port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
     loop->backend = KEEL_IO_BACKEND_IOCP;
     return loop->port != NULL;

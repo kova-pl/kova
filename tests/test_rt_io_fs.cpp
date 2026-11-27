@@ -1274,6 +1274,15 @@ void test_linear_io_native() {
     require(!keel_io_submit_write(loop, fd, &buf, 4) && buf == identity,
             "denied I/O leaves the buffer with its owner");
     keel_cap_pop(narrow);
+#if defined(_WIN32)
+    auto read_only = CreateFileW(path.c_str(), GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    require(read_only != INVALID_HANDLE_VALUE, "open read-only file for authority test");
+    require(!keel_io_submit_write(loop, reinterpret_cast<intptr_t>(read_only), &buf, 4) && buf == identity,
+            "reopen for IOCP preserves the supplied handle's data access");
+    CloseHandle(read_only);
+#endif
     auto* write = keel_io_submit_write(loop, fd, &buf, 4);
     require(write && !buf && keel_iobuf_state(identity) == KEEL_IOBUF_IN_FLIGHT_KERNEL &&
             !keel_iobuf_data(identity) && !keel_iobuf_free(identity), "submission consumes exclusive buffer ownership");

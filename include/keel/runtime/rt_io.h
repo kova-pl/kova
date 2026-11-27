@@ -64,10 +64,10 @@ keel_io_backend_t keel_io_loop_backend(const keel_io_loop_t* loop);
  * uncompleted simulated requests still exist. */
 bool keel_io_loop_destroy(keel_io_loop_t* loop);
 
-/* Positional I/O on a regular file. On Windows, fd is an overlapped HANDLE
- * with ordinary IOCP notification, used exclusively with this completion
- * port. The loop retains its own reference to the descriptor. Null return
- * leaves *buf owned by the caller. Success moves *buf and sets it to NULL.
+/* Positional I/O on a regular file. On Windows, fd is a file HANDLE opened
+ * with sharing for the requested access. The loop retains its own file
+ * reference. Null return leaves *buf owned by the caller. Success moves
+ * *buf and sets it to NULL.
  * The resulting handle belongs to this execution's cleanup chain. */
 keel_inflight_io_t* keel_io_submit_read(keel_io_loop_t* loop, intptr_t fd, keel_iobuf_t** buf, uint64_t offset);
 keel_inflight_io_t* keel_io_submit_write(keel_io_loop_t* loop, intptr_t fd, keel_iobuf_t** buf, uint64_t offset);
