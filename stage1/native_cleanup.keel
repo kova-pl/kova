@@ -1,0 +1,98 @@
+package keelc_stage1
+
+import kinds
+import runtime_abi
+import state
+
+// Storage follows keel_cleanup_node_t (32 bytes on the supported 64-bit
+// targets). The remaining words hold the resource snapshot and occupancy.
+const CLEANUP_RESOURCE_WORD: i64 = 4
+const CLEANUP_ARMED_WORD: i64 = 5
+const CLEANUP_RECORD_BYTES: i64 = 48
+
+fn emit_cleanup_runtime(st: CompilerState) {
+    if read_state_cell(st.cleanup_runtime) == 0 { return }
+    emit_line(st, "EXT keel_cleanup_top i64")
+    emit_line(st, "EXT keel_cleanup_push void i64 i32 (fnptr:((i64),(i32)):(void)) i64")
+    emit_line(st, "EXT keel_cleanup_unwind_to void i64 i32")
+    if lookup_fn(st, "malloc") < 0 && read_state_cell(st.isolate_trap_ty) < 0 {
+        emit_line(st, "EXT malloc i64 i64")
+    }
+}
+
+fn cleanup_field(word: i64) -> String {
+    return " (int " ++ i64_text(word) ++ ")"
+}
+
+fn using_record(st: CompilerState, binding: i64) -> String {
+    return svec_get(st.var_using_records, binding)
+}
+
+fn using_set_armed(st: CompilerState, record: String, armed: bool) {
+    if str_eq(record, "") { return }
+    let value = if armed { "1" } else { "0" }
+    emit_stmt(st, "EXPR", "expr", " (PTR_STORE i64 (var " ++ record ++ ")" ++
+        cleanup_field(CLEANUP_ARMED_WORD) ++ " (int " ++ value ++ "))")
+}
+
+fn using_update_snapshot(st: CompilerState, binding: i64) {
+    let record = using_record(st, binding)
+    let ty = ty_to_kir(st, var_type(st, binding))
+    let snapshot = "(PTR_LOAD i64 (var " ++ record ++ ")" ++ cleanup_field(CLEANUP_RESOURCE_WORD) ++ ")"
+    emit_stmt(st, "EXPR", "expr", " (PTR_STORE " ++ ty ++ " " ++ snapshot ++ " (int 0) (var " ++
+        var_kir_name(st, binding) ++ "))")
+}
+
+fn using_destructor(st: CompilerState, pos: i64, ty: i64, value: String) -> i64 {
+    let owner = pointee_type(st, ty)
+    let mut id = container_method(st, pos, value, owner, "destroy")
+    if id < 0 { id = container_method(st, pos, value, owner, "close") }
+    if id < 0 || !has_receiver(st, id) || ivec_len(fn_param_types(st, id)) != 1 || fn_ret(st, id) != TY_VOID {
+        report_error_at(st, pos, "E0910", "`using` requires a resource with a `destroy()` or `close()` method returning void")
+        return -1
+    }
+    let _valid = validate_container_method(st, pos, id, token_text(st, ivec_get(st.fn_positions, id)), owner, 1)
+    return id
+}
+
+fn emit_using_cleanup(st: CompilerState, pos: i64, binding: i64) {
+    let value = "(var " ++ var_kir_name(st, binding) ++ ")"
+    let ty = var_type(st, binding)
+    let id = using_destructor(st, pos, ty, value)
+    if id < 0 { return }
+    check_no_alloc(st, pos, "allocate a using cleanup record")
+    write_state_cell(st.cleanup_runtime, 1)
+    let kir = ty_to_kir(st, ty)
+    let callback = "$using.cleanup." ++ new_temporary(st)
+    let mark = new_temporary(st)
+    let record = new_temporary(st)
+    let snapshot = new_temporary(st)
+    let _callback = svec_push(st.closure_functions, "FN " ++ callback ++ " void $record:i64 $reason:i32\n" ++
+        "LET $snapshot i64 (PTR_LOAD i64 (var $record)" ++ cleanup_field(CLEANUP_RESOURCE_WORD) ++ ")\n" ++
+        "IF (bin != (PTR_LOAD i64 (var $record)" ++ cleanup_field(CLEANUP_ARMED_WORD) ++ ") (int 0))\n" ++
+        "LET $resource " ++ kir ++ " (BOX_LOAD " ++ kir ++ " (var $snapshot))\n" ++
+        "EXPR (BOX_FREE (var $snapshot))\nEXPR (BOX_FREE (var $record))\n" ++
+        "EXPR " ++ container_call(st, id, "(var $resource)", "") ++ "\nELSE\n" ++
+        "EXPR (BOX_FREE (var $snapshot))\nEXPR (BOX_FREE (var $record))\nENDIF\nENDFN")
+    emit_stmt(st, "LET", "let", " " ++ mark ++ " i64 (call keel_cleanup_top)")
+    emit_stmt(st, "LET", "let", " " ++ record ++ " i64 (call malloc (int " ++ i64_text(CLEANUP_RECORD_BYTES) ++ "))")
+    emit_stmt(st, "LET", "let", " " ++ snapshot ++ " i64 (BOX_ALLOC " ++ value ++ ")")
+    let missing = "(bin || (bin == (var " ++ record ++ ") (int 0))" ++
+        " (bin == (var " ++ snapshot ++ ") (int 0)))"
+    emit_control(st, "IF " ++ missing, " (if " ++ missing ++ " (block")
+    emit_stmt(st, "EXPR", "expr", " (BOX_FREE (var " ++ record ++ "))")
+    emit_stmt(st, "EXPR", "expr", " (BOX_FREE (var " ++ snapshot ++ "))")
+    emit_stmt(st, "EXPR", "expr", " " ++ container_call(st, id, value, ""))
+    emit_stmt(st, "EXPR", "expr", " (call keel_trap (str \"cannot allocate using cleanup record\"))")
+    emit_control(st, "ENDIF", "))")
+    emit_stmt(st, "EXPR", "expr", " (PTR_STORE i64 (var " ++ record ++ ")" ++ cleanup_field(CLEANUP_RESOURCE_WORD) ++
+        " (var " ++ snapshot ++ "))")
+    using_set_armed(st, record, true)
+    emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_push (var " ++ record ++ ") (scalar i32 2)" ++
+        " (FN_ADDR (fnptr:((i64),(i32)):(void)) " ++ callback ++ ") (var " ++ record ++ "))")
+    emit_control(st, "DEFER", " (defer (block")
+    emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_unwind_to (var " ++ mark ++ ") (scalar i32 0))")
+    emit_control(st, "ENDDEFER", "))")
+    svec_set(st.var_using_records, binding, record)
+    flow_defer_finish(st, flow_defer_start(st))
+}

@@ -16,6 +16,7 @@ import patterns
 import templates
 import comptime_vm
 import annotation_recipes
+import native_cleanup
 import native_isolate
 import native_select
 import native_spawn
@@ -2495,7 +2496,8 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         check_mut_self_receiver(st, pos, name, receiver_expr, receiver_ty)
         place_call = true
     }
-    if instance && id >= 0 && receiver_moves(ivec_get(st.fn_moves, id), name) {
+    if instance && id >= 0 && (receiver_moves(ivec_get(st.fn_moves, id), name) ||
+        (str_eq(name, "close") && !str_eq(using_record(st, operand_binding(st, receiver, false)), ""))) {
         flow_value_use(st, pos, receiver, receiver_ty, 2)
     }
     let previous = open_receiver_loan(st, if place_call { projection } else { 0 }, pos)
@@ -3994,8 +3996,8 @@ fn parse_container_for(st: CompilerState, pos: i64, ty: i64, value: String, firs
     emit_activation_loop_exit(st)
 }
 
-fn parse_let(st: CompilerState) {
-    if destructuring_start(st) {
+fn parse_let(st: CompilerState, using_slot: bool) {
+    if !using_slot && destructuring_start(st) {
         parse_destructuring_let(st)
         return
     }
@@ -4017,7 +4019,7 @@ fn parse_let(st: CompilerState) {
         return
     }
     if peek_kind(st) == 1 && str_eq(peek_text(st), "meta") && peek_kind_at(st, 1) == 46 &&
-        str_eq(token_text(st, cur_pos(st) + 2), "builder") {
+        str_eq(token_text(st, cur_pos(st) + 2), "builder") && !using_slot {
         parse_builder_decl(st, name_pos, ty)
         return
     }
@@ -4062,13 +4064,16 @@ fn parse_let(st: CompilerState) {
         }
     }
     if str_eq(token_text(st, name_pos), "_") {
+        if using_slot { report_error_at(st, name_pos, "E0910", "`using` requires a named resource binding") }
         check_discard(st, init_pos, init, ty)
         emit_stmt(st, "EXPR", "expr", " " ++ init)
         return
     }
     record_local(st, name_pos, ty, is_mut, snapshot_owner(st))
     flow_value_use(st, init_pos, init, get_last_ty(st), 8)
-    let name: String = flow_reg_var(st, name_pos, ty, is_mut)
+    let name = reg_var(st, name_pos, ty, is_mut)
+    let binding = var_count(st) - 1
+    flow_binding_event(st, binding, if using_slot { 11 } else { 3 }, name_pos)
     ivec_set(st.var_evacuation, var_count(st) - 1, evacuation)
     let manager_depth: i64 = placement_depth(st, ty, init)
     ivec_set(st.var_managers, var_count(st) - 1, manager_depth)
@@ -4078,6 +4083,7 @@ fn parse_let(st: CompilerState) {
     check_placement_escape(st, init_pos, manager_depth, read_state_cell(st.scope_depth))
     ivec_set(st.var_type_parameters, var_count(st) - 1, type_parameter)
     emit_stmt(st, "LET", "let", " " ++ name ++ " " ++ ty_to_kir(st, ty) ++ " " ++ init)
+    if using_slot && ty >= 0 { emit_using_cleanup(st, name_pos, binding) }
 }
 
 fn assignment_operator(kind: i64) -> i64 {
@@ -4264,6 +4270,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     if op != 61 {
         emit_stmt(st, "UPDATE", "update", " " ++ token_text(st, op_pos) ++ " " ++ place ++ " " ++ value)
         write_fixed_array_places(st, array_places)
+        if id >= 0 && !str_eq(using_record(st, id), "") { using_update_snapshot(st, id) }
         return
     }
     if indexed && id >= 0 {
@@ -4278,9 +4285,12 @@ fn parse_assignment(st: CompilerState, op: i64) {
             ivec_set(st.var_managers, id, depth)
         }
         check_placement_escape(st, rhs_pos, depth, ivec_get(st.var_depths, id))
-        flow_binding_event(st, id, 7, pos)
-        if whole_binding {
-            flow_binding_event(st, id, 3, pos)
+        let using_slot = using_record(st, id)
+        if whole_binding || str_eq(using_slot, "") { flow_binding_event(st, id, 7, pos) }
+        if whole_binding { flow_binding_event(st, id, 3, pos) }
+        if !str_eq(using_slot, "") {
+            using_update_snapshot(st, id)
+            if whole_binding { using_set_armed(st, using_slot, true) }
         }
     }
 }
@@ -4347,8 +4357,10 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         parse_comptime_if(st, pos)
         return ""
     }
+    let using_slot = using_let_start(st)
+    if using_slot { advance(st) }
     if consume_kw(st, "let") {
-        parse_let(st)
+        parse_let(st, using_slot)
         return ""
     }
     if consume_kw(st, "defer") {
