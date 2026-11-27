@@ -17,7 +17,14 @@
 #if !defined(_WIN32) && (__has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__))
 #define KVIEW_ASAN_HEAP_HOOKS 1
 #include <atomic>
+#if __has_include(<sanitizer/allocator_interface.h>)
 #include <sanitizer/allocator_interface.h>
+#else
+// GCC's libasan exports this hook even when its development headers omit it.
+extern "C" int __sanitizer_install_malloc_and_free_hooks(
+    void (*)(const volatile void*, size_t), void (*)(const volatile void*));
+#define SANITIZER_CDECL
+#endif
 #endif
 
 namespace {
