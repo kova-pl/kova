@@ -7,6 +7,7 @@
 #include "keel/runtime/rt_perf_counters.h"
 #include "rt_stackless_internal.h"
 bool keel_debug_crash_output_requested(void);
+void keel_debug_wait_crash_packet(void);
 void keel_debug_dump_fatal_trap(const keel_fatal_packet_t* fatal,
                                const keel_fatal_trap_summary_t* summary);
 #endif
@@ -283,6 +284,9 @@ static _Noreturn void fatal_trap(const char* kind, const char* text, const keel_
         keel_rt_mark_fatal_emitted();
     } else {
         keel_rt_wait_fatal_emitted();
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+        keel_debug_wait_crash_packet();
+#endif
     }
     _Exit(101);
 }

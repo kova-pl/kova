@@ -13,8 +13,35 @@
 #if !defined(_WIN32)
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+#endif
+
+#if !defined(_WIN32)
+static_assert(std::atomic<unsigned>::is_always_lock_free);
+static std::atomic<unsigned> split_crash_write{};
+
+// Force the runtime's packet write to make partial progress while a second
+// thread enters a crash path. writev and nanosleep are signal-safe.
+extern "C" ssize_t write(int fd, const void* bytes, size_t size) {
+    const bool packet = size == KEEL_CRASH_PACKET_V2_WIRE_SIZE ||
+                        size == KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE;
+    if (packet && split_crash_write.load(std::memory_order_acquire) == 1) {
+        iovec first{const_cast<void*>(bytes), size / 2};
+        const ssize_t written = writev(fd, &first, 1);
+        split_crash_write.store(2, std::memory_order_release);
+        const timespec pause{0, 1000000};
+        while (split_crash_write.load(std::memory_order_acquire) != 3)
+            nanosleep(&pause, nullptr);
+        const timespec deadline{0, 100000000};
+        nanosleep(&deadline, nullptr);
+        return written;
+    }
+    iovec whole{const_cast<void*>(bytes), size};
+    return writev(fd, &whole, 1);
+}
 #endif
 
 #if defined(__APPLE__) || defined(__GLIBC__)
@@ -497,6 +524,49 @@ void run_trap_fixture(const char* path) {
     keel_sl_sched_wait_idle(scheduler, 0);
 }
 
+template <bool TrapWriter, bool TrapContender>
+void run_competing_crashes(const char* path) {
+    alarm(5);
+    require(keel_debug_install_crash_handlers(path), "could not install competing crash handlers");
+    std::thread contender([] {
+        const timespec pause{0, 1000000};
+        while (split_crash_write.load(std::memory_order_acquire) != 2)
+            nanosleep(&pause, nullptr);
+        split_crash_write.store(3, std::memory_order_release);
+        if constexpr (TrapContender) keel_rt_fatal_trap("competing fatal trap");
+        raise(SIGBUS);
+    });
+    split_crash_write.store(1, std::memory_order_release);
+    if constexpr (TrapWriter) keel_rt_fatal_trap("first fatal trap");
+    raise(SIGABRT);
+    contender.join();
+}
+
+void test_competing_crashes() {
+    WireV2 signal{};
+    keel_crash_packet_v2_t crash{};
+    int status = run_crash_child(run_competing_crashes<false, false>, signal);
+    require(WIFSIGNALED(status) &&
+            (WTERMSIG(status) == SIGABRT || WTERMSIG(status) == SIGBUS) &&
+            keel_debug_packet_v2_decode(&crash, signal.data(), signal.size()) &&
+            std::strcmp(crash.kind, "SIGABRT") == 0, "concurrent signal truncated the first packet");
+
+    status = run_crash_child(run_competing_crashes<false, true>, signal);
+    require(((WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT) ||
+             (WIFEXITED(status) && WEXITSTATUS(status) == 101)) &&
+            keel_debug_packet_v2_decode(&crash, signal.data(), signal.size()) &&
+            std::strcmp(crash.kind, "SIGABRT") == 0, "concurrent fatal trap truncated the signal packet");
+
+    std::array<uint8_t, KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE> trap{};
+    keel_fatal_trap_packet_v1_t fatal{};
+    status = run_crash_child(run_competing_crashes<true, false>, trap);
+    require(((WIFSIGNALED(status) && WTERMSIG(status) == SIGBUS) ||
+             (WIFEXITED(status) && WEXITSTATUS(status) == 101)) &&
+            keel_debug_fatal_trap_packet_decode(&fatal, trap.data(), trap.size()) &&
+            std::strcmp(fatal.crash.message, "first fatal trap") == 0,
+            "concurrent signal truncated the fatal trap packet");
+}
+
 void test_crash_handlers() {
     WireV2 signal{};
     int status = run_crash_child(run_signal_fixture, signal);
@@ -706,6 +776,7 @@ int main(int argc, char** argv) {
     test_v2_golden_wire();
 #if !defined(_WIN32)
     test_crash_handlers();
+    test_competing_crashes();
 #endif
     test_symbols(virtual_packet, argc > 1 ? argv[1] : nullptr, argc > 2 ? argv[2] : nullptr);
     std::puts("rt_debug PASS");

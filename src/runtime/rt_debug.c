@@ -27,6 +27,7 @@ extern char** environ;
 
 #if !defined(KEEL_WASM_MINIMAL)
 #include <stdlib.h>
+#include <time.h>
 #if !defined(_WIN32)
 #include <signal.h>
 #include <sys/mman.h>
@@ -858,9 +859,32 @@ _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal capture requires lock-free int
 #if defined(_WIN32)
 static atomic_int crash_fd = -1;
 #endif
-static atomic_flag crash_claimed = ATOMIC_FLAG_INIT;
+enum { CRASH_IDLE = 0, CRASH_WRITING = 1, CRASH_DONE = 2 };
+static atomic_int crash_state = CRASH_IDLE;
 /* Setup is serialized on the normal execution path only. */
 static atomic_flag crash_setup = ATOMIC_FLAG_INIT;
+
+static bool claim_crash_packet(void) {
+    int expected = CRASH_IDLE;
+    return atomic_compare_exchange_strong_explicit(&crash_state, &expected, CRASH_WRITING,
+                                                    memory_order_acq_rel, memory_order_acquire);
+}
+
+static void finish_crash_packet(void) {
+    atomic_store_explicit(&crash_state, CRASH_DONE, memory_order_release);
+}
+
+void keel_debug_wait_crash_packet(void) {
+    /* A reentrant fault or a stuck write must still terminate the process. */
+    for (unsigned i = 0; i < 500; ++i) {
+        if (atomic_load_explicit(&crash_state, memory_order_acquire) != CRASH_WRITING) return;
+#if defined(_WIN32)
+        Sleep(1);
+#else
+        (void)nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+#endif
+    }
+}
 
 static void close_crash_file(int fd) {
 #if defined(_WIN32)
@@ -959,7 +983,7 @@ static uintptr_t interrupted_pc(const ucontext_t* context) {
 static void capture_signal(int sig, siginfo_t* info, void* context) {
     (void)info;
     int fd = atomic_load_explicit(&crash_fd, memory_order_acquire);
-    if (fd >= 0 && !atomic_flag_test_and_set_explicit(&crash_claimed, memory_order_relaxed)) {
+    if (fd >= 0 && claim_crash_packet()) {
         keel_crash_packet_t base = {0};
         base.module_base = executable_base();
         struct timespec time;
@@ -977,6 +1001,9 @@ static void capture_signal(int sig, siginfo_t* info, void* context) {
         make_packet_v2(&packet, &base);
         if (keel_debug_packet_v2_encode(&packet, wire, sizeof(wire)))
             write_crash_file(fd, wire, sizeof(wire));
+        finish_crash_packet();
+    } else {
+        keel_debug_wait_crash_packet();
     }
 
     struct sigaction action = {.sa_handler = SIG_DFL};
@@ -1035,17 +1062,21 @@ bool keel_debug_crash_output_requested(void) {
     return path && *path;
 }
 
-/* Called only by the first controlled fatal-trap writer. */
 void keel_debug_dump_fatal_trap(const keel_fatal_packet_t* fatal,
                                const keel_fatal_trap_summary_t* summary) {
     int fd = atomic_load_explicit(&crash_fd, memory_order_acquire);
     const char* path = fd < 0 ? getenv("KEEL_CRASH_OUT") : NULL;
-    if (fd < 0 && (!path || !*path)) return;
-    if (atomic_flag_test_and_set_explicit(&crash_claimed, memory_order_relaxed)) return;
+    if ((fd < 0 && (!path || !*path)) || !claim_crash_packet()) {
+        keel_debug_wait_crash_packet();
+        return;
+    }
     const bool local = fd < 0;
     if (local) {
         fd = open_crash_file(path);
-        if (fd < 0) return;
+        if (fd < 0) {
+            finish_crash_packet();
+            return;
+        }
     }
 
     keel_crash_packet_t base = {0};
@@ -1069,6 +1100,7 @@ void keel_debug_dump_fatal_trap(const keel_fatal_packet_t* fatal,
     if (keel_debug_fatal_trap_packet_encode(&packet, wire, sizeof(wire)))
         write_crash_file(fd, wire, sizeof(wire));
     if (local) close_crash_file(fd);
+    finish_crash_packet();
 }
 #endif
 
