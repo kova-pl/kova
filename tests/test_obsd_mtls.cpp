@@ -1,4 +1,5 @@
 #include "keel/obs/obsd_server.hpp"
+#include "keel/sema/json.hpp"
 
 #include <iostream>
 
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -27,6 +29,8 @@ extern char** environ;
 namespace {
 
 using namespace keel::obs;
+using keel::sema::Json;
+using keel::sema::JsonReader;
 using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 
@@ -403,6 +407,56 @@ void verify_pinned_socket_directory(ObsdConfig config, const Certs& certs) {
     }
 }
 
+std::string read_file(const fs::path& path) {
+    std::ifstream input(path);
+    CHECK(input);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+std::size_t count_json_records(const std::string& text) {
+    CHECK(text.ends_with('\n'));
+    std::istringstream log(text);
+    std::size_t count = 0;
+    for (std::string line; std::getline(log, line);) {
+        CHECK(std::holds_alternative<Json::Object>(JsonReader(line).read().value));
+        ++count;
+    }
+    return count;
+}
+
+void verify_audit_append_recovery(ObsdConfig config, const Certs& certs, const Target& target) {
+    config.audit_log = certs.dir / "recovery.jsonl";
+    const std::string complete = "{\"status\":\"existing\"}\n";
+    write_file(config.audit_log, complete + "{\"status\":\"" + std::string(5000, 'x'));
+    std::atomic<bool> short_write = false;
+    config.audit_write = [&](int fd, std::string_view line) -> std::ptrdiff_t {
+        if (line.contains("\"status\":\"pending\"") && short_write.exchange(false)) {
+            const auto half = line.size() / 2;
+            const auto written = ::write(fd, line.data(), half);
+            CHECK(written == static_cast<std::ptrdiff_t>(half));
+            return written;
+        }
+        return ::write(fd, line.data(), line.size());
+    };
+    const Daemon daemon(config);
+    MtlsClientTransport tls(daemon.endpoint, certs.credentials("trusted"), "alpha.sock");
+    CHECK(cluster_overview(tls, 8192).status == Status::ok);
+    const auto repaired = read_file(config.audit_log);
+    CHECK(repaired.starts_with(complete) && count_json_records(repaired) == 2);
+
+    Client client(tls, target.credentials, certs.dir / "recovery-client.jsonl");
+    const std::array<std::byte, 16> key{std::byte{5}};
+    short_write = true;
+    CHECK(client.open_lease(plan, 4000, key).status == Status::denied);
+    CHECK(!short_write && target.emit(17) == KEEL_OBS_EMIT_INACTIVE);
+    CHECK(read_file(config.audit_log) == repaired);
+
+    const auto lease = client.open_lease(plan, 4000, key);
+    CHECK(lease.status == Status::ok);
+    CHECK(client.close_lease(lease.lease_id).status == Status::ok);
+    CHECK(count_json_records(read_file(config.audit_log)) == 5);
+}
+
 void run_suite() {
     const TempDir temp;
     const Certs certs(temp.path);
@@ -491,6 +545,7 @@ void run_suite() {
     verify_retry_after_audit_failure(config, certs, alpha);
     verify_expired_translated_replay(config, certs, alpha);
     verify_pinned_socket_directory(config, certs);
+    verify_audit_append_recovery(config, certs, alpha);
 
     config.audit_log = temp.path / "unwritable";
     CHECK(fs::create_directory(config.audit_log));

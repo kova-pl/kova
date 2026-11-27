@@ -5,12 +5,9 @@
 #include <stdexcept>
 #include <utility>
 
-#ifdef _WIN32
+#ifndef _WIN32
 #include <fcntl.h>
-#include <io.h>
-#include <sys/stat.h>
-#else
-#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -115,34 +112,56 @@ std::string quote(std::string_view value) {
     return result + '"';
 }
 
+#ifndef _WIN32
+std::optional<off_t> complete_audit_length(int fd, off_t length) {
+    std::array<char, 4096> buffer;
+    while (length > 0) {
+        const auto count = std::min<off_t>(length, buffer.size());
+        const auto offset = length - count;
+        if (::pread(fd, buffer.data(), static_cast<std::size_t>(count), offset) != count) {
+            return std::nullopt;
+        }
+        const auto newline = std::string_view(buffer.data(), static_cast<std::size_t>(count)).rfind('\n');
+        if (newline != std::string_view::npos) return offset + static_cast<off_t>(newline) + 1;
+        length = offset;
+    }
+    return 0;
+}
+
+bool append_audit(int fd, const ObsdConfig& config, std::string_view line) {
+    struct stat info{};
+    if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || ::flock(fd, LOCK_EX) != 0 ||
+        ::fstat(fd, &info) != 0) return false;
+
+    const auto original_length = info.st_size;
+    const auto boundary = complete_audit_length(fd, original_length);
+    if (!boundary || (*boundary != original_length && ::ftruncate(fd, *boundary) != 0)) return false;
+
+    const auto written = config.audit_write ? config.audit_write(fd, line) : ::write(fd, line.data(), line.size());
+    if (written == static_cast<std::ptrdiff_t>(line.size()) && ::fsync(fd) == 0) return true;
+
+    // Roll back to the last complete record, preserving any tail repair.
+    if (::ftruncate(fd, *boundary) == 0) ::fsync(fd);
+    return false;
+}
+#endif
+
 bool audit(const ObsdConfig& config, std::string_view peer, std::string_view instance,
            const Frame& request, std::string_view status) {
-    const auto& path = config.audit_log;
+#ifdef _WIN32
+    (void)config; (void)peer; (void)instance; (void)request; (void)status;
+    return false;
+#else
     const auto timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     const std::string line = "{\"timestamp_ns\":" + std::to_string(timestamp) +
         ",\"peer_cn\":" + quote(peer) + ",\"instance_id\":" + quote(instance) +
         ",\"opcode\":" + quote(opcode_name(request.opcode)) +
         ",\"request_id\":" + std::to_string(request.request_id) + ",\"status\":" + quote(status) + "}\n";
-#ifdef _WIN32
-    const int fd = ::_wopen(path.c_str(), _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY | _O_NOINHERIT,
-                            _S_IREAD | _S_IWRITE);
+    const int fd = ::open(config.audit_log.c_str(),
+                          O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (fd < 0) return false;
-    struct _stat info{};
-    const bool written = ::_fstat(fd, &info) == 0 && (info.st_mode & _S_IFMT) == _S_IFREG &&
-                         (config.audit_write ? config.audit_write(fd, line) :
-                            ::_write(fd, line.data(), static_cast<unsigned>(line.size()))) ==
-                             static_cast<std::ptrdiff_t>(line.size()) && ::_commit(fd) == 0;
-    return ::_close(fd) == 0 && written;
-#else
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
-                          0600);
-    if (fd < 0) return false;
-    struct stat info{};
-    const bool written = ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
-                         (config.audit_write ? config.audit_write(fd, line) : ::write(fd, line.data(), line.size())) ==
-                             static_cast<std::ptrdiff_t>(line.size()) &&
-                         ::fsync(fd) == 0;
+    const bool written = append_audit(fd, config, line);
     return ::close(fd) == 0 && written;
 #endif
 }
