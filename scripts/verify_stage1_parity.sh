@@ -589,6 +589,7 @@ verify_stdlib_batteries() {
     verify_stage1 run "$root_dir/tests/fixtures/std_foundations_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_regex_url_os_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_t0_ergo_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_cli_pro_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_sync_col_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_http_sse_test_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_ux_core_demo.keel" 0
