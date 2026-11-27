@@ -142,12 +142,8 @@ uint64_t target_abi_fingerprint(const TargetDescriptor& target) noexcept {
 }
 
 uint64_t keel_semantic_type_id_64(std::string_view package_fingerprint,
-                                 std::string_view canonical_name) noexcept {
-    uint64_t hash = 14695981039346656037ULL;
-    for (auto field : {package_fingerprint, std::string_view("::"), canonical_name}) {
-        for (unsigned char byte : field) hash = (hash ^ byte) * 1099511628211ULL;
-    }
-    return hash;
+                                 std::string_view canonical_name) {
+    return build::semantic_id_64(package_fingerprint, canonical_name);
 }
 
 bool is_abi_compatible(const TargetDescriptor& a, const TargetDescriptor& b) noexcept {
@@ -788,8 +784,10 @@ private:
             llvm::Type* st = llvm_type(tid);
             const auto* sem = std::get_if<sema::StructTypeSem>(&tp_.get(tid).kind);
             if (!sem) continue;
-            const auto& owner = sem->defining_pkg.empty() ? mod_.package_name : sem->defining_pkg;
-            const uint64_t type_id = keel_semantic_type_id_64(owner, tp_.mangle(tid));
+            const auto fingerprint = sem->package_fingerprint.empty()
+                ? build::package_fingerprint(sem->defining_pkg.empty() ? mod_.package_name : sem->defining_pkg)
+                : sem->package_fingerprint;
+            const uint64_t type_id = keel_semantic_type_id_64(fingerprint, tp_.mangle(tid));
             uint64_t sz = st->isSized() ? dl.getTypeAllocSize(st).getFixedValue() : 8;
             uint64_t al = std::max<uint64_t>(sem->alignment, st->isSized() ? dl.getABITypeAlign(st).value() : 8);
             auto* init = llvm::ConstantStruct::get(
@@ -5739,9 +5737,9 @@ private:
                 lookup(enums_, name, line, "enum");
             if (attribute == "package_fingerprint" && subject == "struct") {
                 auto& structure = std::get<sema::StructTypeSem>(tp_.get(type).kind);
-                if (!structure.defining_pkg.empty()) line.fail("duplicate type package fingerprint");
-                structure.defining_pkg = line.quoted();
-                if (structure.defining_pkg.empty()) line.fail("empty type package fingerprint");
+                if (!structure.package_fingerprint.empty()) line.fail("duplicate type package fingerprint");
+                structure.package_fingerprint = line.quoted();
+                if (structure.package_fingerprint.empty()) line.fail("empty type package fingerprint");
             } else if (attribute == "c_array" && subject == "struct") {
                 const auto count = unsigned_int(line, line.word());
                 const auto element = parse_ty(line);

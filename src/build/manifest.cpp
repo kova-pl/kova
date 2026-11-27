@@ -908,6 +908,21 @@ std::string blake3_hex(std::string_view bytes) {
     return hash.hex();
 }
 
+std::string package_fingerprint(std::string_view canonical_package) {
+    return blake3_hex("keel.package.v1::" + std::string(canonical_package));
+}
+
+uint64_t semantic_id_64(std::string_view fingerprint, std::string_view canonical_name) {
+    Blake3 hash;
+    hash.update(fingerprint);
+    hash.update("::");
+    hash.update(canonical_name);
+    const auto digest = hash.hex();
+    uint64_t id = 0;
+    std::from_chars(digest.data(), digest.data() + 16, id, 16);
+    return id;
+}
+
 std::string sparse_index_rel_path(const std::string& pkg_name) {
     if (!valid_package_name(pkg_name)) return {};
     if (pkg_name.size() == 1) return "1/" + pkg_name;

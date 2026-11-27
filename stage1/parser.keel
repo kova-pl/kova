@@ -4499,8 +4499,10 @@ fn parse_let(st: CompilerState, using_slot: bool) {
             let owner: String = package_name(st, name_pos)
             let name: String = token_text(st, name_pos)
             let scope: String = svec_get(st.fn_names, read_state_cell(st.current_fn_id))
-            let canonical: String = qualified_name(owner, scope ++ "." ++ name)
-            let id: i64 = local_context_key_id(st, canonical)
+            let site = path_basename(svec_get(st.tok_files, init_pos)) ++ ":" ++
+                i64_text(ivec_get(st.tok_offsets, init_pos))
+            let canonical = qualified_name(owner, scope ++ "." ++ name ++ "@" ++ site)
+            let id = register_context_slot(st, name_pos, canonical, 0)
             ty = key_type(st, name_pos, type_component(st, ty, 0), id)
             init = "(int " ++ i64_text(id) ++ ")"
         }
@@ -5292,12 +5294,20 @@ fn known_context_key_id(st: CompilerState, id: i64) -> bool {
     return false
 }
 
-fn local_context_key_id(st: CompilerState, canonical: String) -> i64 {
-    let mut id: i64 = hash_context_key(canonical)
-    let mut ordinal: i64 = 1
-    while known_context_key_id(st, id) {
-        id = hash_context_key(canonical ++ "." ++ i64_text(ordinal))
-        ordinal += 1
+fn register_context_slot(st: CompilerState, pos: i64, canonical: String, imported: i64) -> i64 {
+    let fingerprint = package_fingerprint(st, pos)
+    let computed = unsafe { keel_host_semantic_id_64(fingerprint, canonical) } as i64
+    let id = if imported == 0 { computed } else { imported }
+    let mut i = 0
+    while i < st.context_slots.len() {
+        let slot = st.context_slots.index_get(i)
+        if slot.id == id && str_eq(slot.canonical, canonical) { return id }
+        i += 1
+    }
+    if known_context_key_id(st, id) {
+        report_error_at(st, pos, "E0200", "nominal context key ID collision for `" ++ canonical ++ "`")
+    } else if computed == id {
+        st.context_slots.push(ContextSlot { id: id, fingerprint: fingerprint, canonical: canonical })
     }
     return id
 }
@@ -5325,11 +5335,8 @@ fn collect_context_key(st: CompilerState, flags: i64) -> bool {
         report_error_at(st, pos, "E0200", "duplicate context key `" ++ name ++ "`")
         return false
     }
-    let id: i64 = imported_context_id(st, qualified_name(owner, name))
-    if known_context_key_id(st, id) {
-        report_error_at(st, pos, "E0200", "nominal context key ID collision for `" ++ name ++ "`")
-        return false
-    }
+    let canonical = qualified_name(owner, name)
+    let id = register_context_slot(st, pos, canonical, imported_context_id(st, canonical))
     let ty: i64 = key_type(st, pos, type_component(st, annotated, 0), id)
     let key: i64 = ivec_new()
     let _pos: i64 = ivec_push(key, pos)
@@ -5382,7 +5389,7 @@ fn parse_context_get(st: CompilerState) -> String {
     if id != 0 {
         emit_stmt(st, "EXPR", "expr", " " ++ key)
         set_last_ty(st, result)
-        return "(ctx_get " ++ i64_text(id) ++ " " ++ payload_kir ++ ")"
+        return "(ctx_get " ++ unsigned_text(id as u64) ++ " " ++ payload_kir ++ ")"
     }
     if !contains_number(st.context_dispatch_types, payload) {
         let _dispatch: i64 = ivec_push(st.context_dispatch_types, payload)
@@ -5429,7 +5436,7 @@ fn emit_context_dispatchers(st: CompilerState) {
             if type_component(st, candidate, 0) == payload {
                 let number: String = i64_text(context_key_id(st, candidate))
                 emit_line(st, "IF (bin == (var $key) (int " ++ number ++ "))")
-                emit_line(st, "RET (ctx_get " ++ number ++ " " ++ payload_kir ++ ")")
+                emit_line(st, "RET (ctx_get " ++ unsigned_text(context_key_id(st, candidate) as u64) ++ " " ++ payload_kir ++ ")")
                 emit_line(st, "ENDIF")
             }
             i += 1
@@ -5881,7 +5888,7 @@ fn parse_with(st: CompilerState) -> String {
         if kind == 1 {
             expression = wrap_with_clause("(mem " ++ svec_get(values, i) ++ ")", expression, result)
         } else if kind == 2 {
-            expression = wrap_with_clause("(ctx " ++ i64_text(ivec_get(ids, i)) ++ " " ++
+            expression = wrap_with_clause("(ctx " ++ unsigned_text(ivec_get(ids, i) as u64) ++ " " ++
                 svec_get(values, i) ++ ")", expression, result)
         } else if kind == 3 {
             expression = wrap_custom_mem_scope(st, with_pos, ivec_get(ids, i), svec_get(values, i), expression, result)

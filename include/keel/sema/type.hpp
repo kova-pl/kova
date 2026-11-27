@@ -43,6 +43,7 @@ struct StructTypeSem {
     uint32_t alignment = 0;
     bool packed = false;
     bool transparent = false;
+    std::string package_fingerprint{};
 };
 
 struct ConstScalarSem {

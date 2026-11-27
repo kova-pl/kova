@@ -3030,6 +3030,16 @@ extern "C" int64_t keel_host_frontend_patch(const char* kir, const char* bmeta_j
     return patch_frontend_session(kir, bmeta_json) ? 1 : 0;
 }
 
+extern "C" const char* keel_host_package_fingerprint(const char* package) {
+    static thread_local std::string result;
+    result = build::package_fingerprint(package);
+    return result.c_str();
+}
+
+extern "C" uint64_t keel_host_semantic_id_64(const char* fingerprint, const char* name) {
+    return build::semantic_id_64(fingerprint, name);
+}
+
 extern "C" const char* keel_host_frontend_digest(const char* text) {
     thread_local std::string result;
     result = build::blake3_hex(text ? std::string_view(text) : std::string_view{});

@@ -1,3 +1,4 @@
+#include "keel/build/registry.hpp"
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/codegen/target_abi.hpp"
@@ -370,6 +371,9 @@ CTX_SLOT other "widget-fp" "widget.slot"
     const auto type_id = keel_semantic_type_id_64("widget-fp", "widget.Item");
     const auto metadata = "i64 8, i64 8, i64 " + signed_id(type_id);
     const auto slot = "ret i64 " + signed_id(keel_semantic_type_id_64("widget-fp", "widget.slot"));
+    const auto digest = keel::build::blake3_hex("widget-fp::widget.Item");
+    check(type_id == std::stoull(digest.substr(0, 16), nullptr, 16),
+          "the semantic ID is the first eight BLAKE3 digest bytes");
     check(type_id > UINT32_MAX && first.contains(metadata) && second.contains(metadata) &&
           first.contains(slot) && second.contains(slot) &&
           type_id != keel_semantic_type_id_64("other-fp", "widget.Item"),

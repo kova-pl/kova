@@ -38,12 +38,13 @@ fn is_newline(c: i64) -> bool {
 // 256=<<, 257=>>, 258=*=, 259=/=, 260=%=, 261=&=, 262=|=, 263=^=, 264=<<=, 265=>>=, 266=::.
 // Single-character tokens use their ASCII byte code.
 
-fn push_tok(st: CompilerState, kind: i64, text: String, file: String, line: i64, col: i64) {
+fn push_tok(st: CompilerState, kind: i64, text: String, file: String, line: i64, col: i64, offset: i64) {
     let _kind = ivec_push(st.tok_kinds, kind)
     let _text = svec_push(st.tok_texts, text)
     let _file = svec_push(st.tok_files, file)
     let _line = ivec_push(st.tok_lines, line)
     let _col = ivec_push(st.tok_cols, col)
+    let _offset = ivec_push(st.tok_offsets, offset)
 }
 
 fn compound_kind(first: i64, second: i64, third: i64) -> i64 {
@@ -123,7 +124,7 @@ fn lex_number(st: CompilerState, src: String, len: i64, start: i64, file: String
         let suffix = scan_at(src, len, end)
         if suffix != BYTE_DOT && suffix != BYTE_LOWER_E && suffix != BYTE_UPPER_E &&
             !span_has_byte(src, len, start, end, BYTE_UNDERSCORE) {
-            push_tok(st, TOK_INT, str_slice(src, start, end), file, line, col)
+            push_tok(st, TOK_INT, str_slice(src, start, end), file, line, col, start)
             return end
         }
     }
@@ -138,7 +139,7 @@ fn lex_number(st: CompilerState, src: String, len: i64, start: i64, file: String
             }
             i += 1
         }
-        push_tok(st, TOK_INT, buf_as_str(number), file, line, col)
+        push_tok(st, TOK_INT, buf_as_str(number), file, line, col, start)
         return i
     }
     let mut i = scan_digits(src, len, start, number)
@@ -162,7 +163,7 @@ fn lex_number(st: CompilerState, src: String, len: i64, start: i64, file: String
         }
         i = scan_digits(src, len, i, number)
     }
-    push_tok(st, kind, buf_as_str(number), file, line, col)
+    push_tok(st, kind, buf_as_str(number), file, line, col, start)
     return i
 }
 
@@ -218,7 +219,7 @@ fn lex_char(st: CompilerState, src: String, len: i64, start: i64, file: String, 
         }
     }
     if value >= 0 && scan_at(src, len, end) == BYTE_QUOTE {
-        push_tok(st, TOK_CHAR, i64_text(value), file, line, col)
+        push_tok(st, TOK_CHAR, i64_text(value), file, line, col, start)
         return end + 1
     }
     report_error(st, "E0003", file, line, col, "expected a single character or a valid escape in character literal")
@@ -282,7 +283,7 @@ fn lex_template_hole(st: CompilerState, src: String, len: i64, start: i64, file:
                 }
             }
             if scan_at(src, len, i) == BYTE_RBRACE {
-                push_tok(st, TOK_TEMPLATE_HOLE_END, spec, file, line, col + i - start)
+                push_tok(st, TOK_TEMPLATE_HOLE_END, spec, file, line, col + i - start, i)
                 return i + 1
             }
             break
@@ -312,7 +313,7 @@ fn lex_template_hole(st: CompilerState, src: String, len: i64, start: i64, file:
 }
 
 fn lex_template(st: CompilerState, src: String, len: i64, quote: i64, tag: String, file: String, line: i64, col: i64) -> i64 {
-    push_tok(st, TOK_TEMPLATE_START, tag, file, line, col)
+    push_tok(st, TOK_TEMPLATE_START, tag, file, line, col, quote - str_len(tag))
     let mut i = quote + 1
     let mut part = buf_new()
     let mut part_start = i
@@ -321,8 +322,8 @@ fn lex_template(st: CompilerState, src: String, len: i64, quote: i64, tag: Strin
         let byte = scan_at(src, len, i)
         let next = scan_at(src, len, i + 1)
         if byte == BYTE_DQUOTE {
-            push_tok(st, TOK_TEMPLATE_TEXT, buf_as_str(part), file, line, col + part_start - quote)
-            push_tok(st, TOK_TEMPLATE_END, "", file, line, col + i - quote)
+            push_tok(st, TOK_TEMPLATE_TEXT, buf_as_str(part), file, line, col + part_start - quote, part_start)
+            push_tok(st, TOK_TEMPLATE_END, "", file, line, col + i - quote, i)
             return i + 1
         } else if byte == BYTE_BACKSLASH && next >= 0 && !is_newline(next) {
             buf_push_byte(part, byte)
@@ -332,8 +333,8 @@ fn lex_template(st: CompilerState, src: String, len: i64, quote: i64, tag: Strin
             buf_push_byte(part, byte)
             i += 2
         } else if byte == BYTE_LBRACE {
-            push_tok(st, TOK_TEMPLATE_TEXT, buf_as_str(part), file, line, col + part_start - quote)
-            push_tok(st, TOK_TEMPLATE_HOLE, "", file, line, col + i - quote)
+            push_tok(st, TOK_TEMPLATE_TEXT, buf_as_str(part), file, line, col + part_start - quote, part_start)
+            push_tok(st, TOK_TEMPLATE_HOLE, "", file, line, col + i - quote, i)
             i = lex_template_hole(st, src, len, i + 1, file, line, col + i - quote + 1)
             if error_count(st) != errors {
                 while scan_at(src, len, i) >= 0 && !is_newline(scan_at(src, len, i)) {
@@ -436,7 +437,7 @@ fn lex_token(st: CompilerState, src: String, len: i64, start: i64, file: String,
         } else if str_eq(word, "catch") {
             kind = TOK_CATCH
         }
-        push_tok(st, kind, word, file, line, col)
+        push_tok(st, kind, word, file, line, col, start)
     } else if is_digit(c) {
         i = lex_number(st, src, len, start, file, line, col)
     } else if c == BYTE_QUOTE {
@@ -448,7 +449,7 @@ fn lex_token(st: CompilerState, src: String, len: i64, start: i64, file: String,
             return -end
         }
         // Preserve escapes in the quoted text for KIR.
-        push_tok(st, TOK_STR, str_slice(src, start + 1, end), file, line, col)
+        push_tok(st, TOK_STR, str_slice(src, start + 1, end), file, line, col, start)
         return end + 1
     } else if c < BYTE_SPACE {
         report_error(st, "E0001", file, line, col, "invalid source character")
@@ -457,9 +458,9 @@ fn lex_token(st: CompilerState, src: String, len: i64, start: i64, file: String,
         if compound != TOK_EOF {
             i += 1
             if compound == TOK_SHL_EQ || compound == TOK_SHR_EQ { i += 1 }
-            push_tok(st, compound, str_slice(src, start, i), file, line, col)
+            push_tok(st, compound, str_slice(src, start, i), file, line, col, start)
         } else {
-            push_tok(st, c, str_slice(src, start, i), file, line, col)
+            push_tok(st, c, str_slice(src, start, i), file, line, col, start)
         }
     }
     return i
@@ -494,5 +495,5 @@ fn lex_source(st: CompilerState, src: String, file: String) {
             col += i - start
         }
     }
-    push_tok(st, TOK_EOF, "", file, line, col)
+    push_tok(st, TOK_EOF, "", file, line, col, n)
 }

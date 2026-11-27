@@ -394,7 +394,7 @@ private:
     SemTypeId check_freeze(ExprId id, ExprId operand);
     SemTypeId check_evacuate(ExprId id, ExprId receiver, ExprId operand, SemTypeId expected);
     void check_modal_store(ExprId target, ExprId value, SemTypeId type, Span span, bool heap_storage = false);
-    std::unordered_set<uint64_t> used_key_ids_;
+    std::unordered_map<uint64_t, std::string> used_key_ids_;
     std::unordered_set<std::string> private_keys_;
     std::string current_fn_name_;
     std::string current_mono_fn_;

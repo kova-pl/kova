@@ -1,3 +1,4 @@
+#include "keel/build/registry.hpp"
 #include "keel/sema/checker.hpp"
 #include "keel/comptime/reflection.hpp"
 #include "keel/sema/ffi_syntax.hpp"
@@ -903,19 +904,19 @@ SemTypeId Checker::name_key(SemTypeId type, ExprId init, std::string_view name, 
     const auto* key = res_.types.key(type);
     if (!key || key->nominal_id || !init.valid()) return type;
     if (!std::holds_alternative<StructLitExpr>(ast_.exprs.get(init.index).kind)) return type;
-    const auto hash = [](std::string_view text) {
-        uint64_t value = 1;
-        for (unsigned char ch : text) value = (value * 131 + ch) % 10000000000000007ULL;
-        return value + 1;
-    };
-    uint64_t id = imported ? imported : hash(name);
+    const auto& expression = ast_.exprs.get(init.index);
+    std::string identity(name);
     if (local) {
-        for (size_t ordinal = 1; used_key_ids_.contains(id); ++ordinal) {
-            id = hash(std::string(name) + "." + std::to_string(ordinal));
-        }
+        const auto source = expression.import_scope ? std::string_view(
+            ast_.source_imports[expression.import_scope - 1].source_path) : std::string_view{};
+        const auto slash = source.find_last_of("/\\");
+        identity += "@" + std::string(source.substr(slash == std::string_view::npos ? 0 : slash + 1)) +
+            ":" + std::to_string(expression.span.offset);
     }
-    if (!used_key_ids_.insert(id).second) {
-        diag_.error("E0200", ast_.exprs.get(init.index).span, "nominal context key ID collision for `" + std::string(name) + "`");
+    const uint64_t id = imported ? imported : build::semantic_id_64(build::package_fingerprint(current_pkg_), identity);
+    const auto [previous, inserted] = used_key_ids_.try_emplace(id, identity);
+    if (!inserted && previous->second != identity) {
+        diag_.error("E0200", expression.span, "nominal context key ID collision for `" + std::string(name) + "`");
     }
     const auto nominal_type = res_.types.make_key(key->payload, id);
     record_expr_type(init, nominal_type);

@@ -374,6 +374,8 @@ keel_enable_warnings(keel_codegen)
 add_library(keel_build STATIC src/build/manifest.cpp src/build/step_dag.cpp src/build/options.cpp
     src/build/bmeta_bin.cpp)
 target_link_libraries(keel_build PUBLIC keel_frontend)
+target_link_libraries(keel_sema PRIVATE keel_build)
+target_link_libraries(keel_codegen PRIVATE keel_build)
 keel_enable_warnings(keel_build)
 
 # 6. driver: CLI pipeline orchestration (check / build / run / fmt / init)

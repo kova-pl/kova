@@ -1,3 +1,4 @@
+#include "keel/build/registry.hpp"
 #include "keel/frontend/ast.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/frontend/lexer.hpp"
@@ -8,6 +9,7 @@
 #include "../src/driver/fmt_tool.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -944,6 +946,28 @@ void test_lazy_imports(const std::filesystem::path& compiler_directory) {
                   errors.find("E0920", first_type_error + 5) != std::string::npos,
               "both stages reject both lazy imported type calls in @no_suspend");
     }
+
+    const auto identities = (fixtures / "rfc2_context_identity.keel").string();
+    const auto identity_args = "check \"" + identities + "\"";
+    const auto fingerprint = keel::build::package_fingerprint("rfc2_context_identity");
+    const auto type_id = keel::build::semantic_id_64(fingerprint, "Item");
+    const auto key_id = keel::build::semantic_id_64(fingerprint, "rfc2_context_identity.REQUEST");
+    const auto emit_llvm = identity_args + " --emit-llvm";
+    check(run_compiler("keelc-bootstrap", emit_llvm) == 0, "Stage-0 emits semantic IDs");
+    const auto stage0_ir = read_file(output);
+    check(run_stage1(emit_llvm) == 0, "Stage-1 emits semantic IDs");
+    const auto stage1_ir = read_file(output);
+    for (const auto id : {type_id, key_id}) {
+        const auto constant = "i64 " + std::to_string(std::bit_cast<int64_t>(id));
+        check(stage0_ir.contains(constant) && stage1_ir.contains(constant),
+              "both stages use the defining package fingerprint for semantic IDs");
+    }
+    check(run_compiler("keelc-bootstrap", identity_args + " --emit-bmeta") == 0,
+          "Stage-0 emits public context metadata");
+    const auto stage0_bmeta = read_file(output);
+    check(run_stage1(identity_args + " --emit-bmeta") == 0 && read_file(output) == stage0_bmeta &&
+              stage0_bmeta.contains(std::to_string(key_id)),
+          "both stages serialize the same full-width context slot ID");
 
     const auto width = (fixtures / "rfc2_width.keel").string();
     const auto width_args = "check \"" + width + "\" --wasm-chunks=single --emit-bmeta --target=";
