@@ -561,6 +561,23 @@ install(DIRECTORY x/ DESTINATION x)
 # Tests
 enable_testing()
 
+option(KEEL_ENABLE_VIEW_BACKEND "Build the modular view backend and its wire tests" OFF)
+if(KEEL_ENABLE_VIEW_BACKEND)
+    add_library(keel_view_backend STATIC
+        src/view_backend/view_hir.cpp
+        src/view_backend/kview_wire.cpp
+        src/view_backend/kview_verifier.cpp
+    )
+    target_include_directories(keel_view_backend PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_features(keel_view_backend PUBLIC cxx_std_20)
+    keel_enable_warnings(keel_view_backend)
+
+    add_executable(keel_view_wire_tests tests/test_view_wire.cpp)
+    target_link_libraries(keel_view_wire_tests PRIVATE keel_view_backend)
+    keel_enable_warnings(keel_view_wire_tests)
+    add_test(NAME keel_view_wire_tests COMMAND keel_view_wire_tests)
+endif()
+
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
 if(KEEL_NODE_EXECUTABLE)
     execute_process(COMMAND "${KEEL_NODE_EXECUTABLE}" -e
