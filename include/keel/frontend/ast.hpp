@@ -436,6 +436,7 @@ struct DeclNode {
     std::string doc_comment{};
     std::string package_name{};
     std::optional<Span> generated_from{};
+    std::string source_path{};
 };
 
 struct ImportDecl {

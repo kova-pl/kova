@@ -465,9 +465,9 @@ void test_issue8_tir_mgr_graph_and_policy() {
 @mgr_policy(lifetime: Global > ConnPool > Request) package policy
 import std.mem
 struct Item { x: i64 }
-struct Cache { slot: Option[ref Item] }
-fn identity(item: ref Item) -> ref Item { return item }
-fn copy_from(target: ArenaMgr, item: ref Item) -> ref Item {
+struct Cache { slot: Option[ref mut Item] }
+fn identity(item: ref mut Item) -> ref mut Item { return item }
+fn copy_from(target: ArenaMgr, item: ref Item) -> ref mut Item {
     return new(target) Item { x: item.x }
 }
 fn cross_mgr() {
@@ -475,7 +475,7 @@ fn cross_mgr() {
     let req = ArenaMgr.create(1024)
     defer req.destroy()
     let mgr_alias = req
-    let tmp = new(mgr_alias) Item { x: 7 }
+    let tmp: ref mut Item = new(mgr_alias) Item { x: 7 }
     let alias = identity(tmp)
     global_cache.slot = Some(alias)
 }
@@ -3135,7 +3135,7 @@ void test_wave1_value_and_ownership_runtime() {
         std::ofstream source(path);
         source << R"(
 struct Leaf { name: String }
-struct Record { leaf: Leaf, ref_value: ref Leaf }
+struct Record { leaf: Leaf, ref_value: ref mut Leaf }
 enum Value[T] { Stored(T), Empty }
 
 @unique struct Ticket { n: i64 }
@@ -3152,8 +3152,8 @@ fn observe(move r: Result[i64, E]) -> i64 {
 }
 
 fn main() -> i64 {
-    let a = new Leaf { name: "keel" }
-    let b = new Leaf { name: "keel" }
+    let a: ref mut Leaf = new Leaf { name: "keel" }
+    let b: ref mut Leaf = new Leaf { name: "keel" }
     let mut initial = Leaf { name: "ke" ++ "el" }
     let copied = initial
     initial.name = "other"
@@ -3186,12 +3186,55 @@ fn main() -> i64 {
     check(status == 0 && output == "values and ownership\n", "structural equality and linear ownership run natively");
 }
 
+void test_modal_reference_storage() {
+    expect_compile_error("E0901", "struct Node { next: Option[ref Node] }");
+    expect_compile_error("E0901", "struct Node { next: [2]ref Node }");
+    expect_compile_error("E0906", "struct Window { elements: []i64 }");
+    expect_compile_error("E0906", "struct Window { elements: Option[[]mut i64] }");
+    expect_compile_error("E0902", R"(
+struct Node { n: i64 }
+fn bad(source: ref frozen Node) {
+    let dest: ref mut Node = source
+}
+)");
+    expect_compile_error("E0902", R"(
+struct Node { n: i64 }
+struct Root { next: ref mut Node }
+fn bad(root: ref Node) { root.next.n = 42 }
+)");
+    const TestSources sources("modal_reference_storage");
+    const auto path = sources.put("ref.keel", R"(
+struct Node { n: i64 }
+struct Root { next: Option[ref mut Node] }
+@view struct Window { elements: []mut i64 }
+fn query(node: ref Node) -> i64 { node.n }
+fn from_frozen(root: ref frozen Root) -> i64 {
+    match root.next { Some(node) => query(node), None => 0 }
+}
+fn check_frozen(root: ref frozen Root) -> i64 {
+    let next: Option[ref frozen Node] = root.next
+    from_frozen(root)
+}
+fn main() -> i64 {
+    let node: ref mut Node = new Node { n: 1 }
+    node.n = 42
+    assert_eq(query(node), 42)
+    assert_eq(sizeof(ref mut Node), 8)
+    assert_eq(sizeof(Option[ref frozen Node]), 8)
+    return 0
+}
+)");
+    int status = -1;
+    (void)compile_and_run_keel(path, "modal_ref_storage", status);
+    check(status == 0, "managed capabilities share the pointer ABI and adapt read-only projections");
+}
+
 void test_wave1_placement_and_context_errors() {
     for (const auto* call : {"arena_create(1)", "arena_destroy(1)", "arena_used(1)", "arena_live(1)"}) {
         expect_compile_error("E0703", std::string("fn f() { ") + call + " }");
     }
     expect_compile_error("E0705", "struct N { x: i64 }; fn f() { let r = new(42) N { x: 1 } }");
-    expect_compile_error("E0706", "struct N { x: i64 }; fn f(r: ref N) { r.x = 4 }");
+    expect_compile_error("E0902", "struct N { x: i64 }; fn f(r: ref N) { r.x = 4 }");
     expect_compile_error("E0707", R"(
 package std.mem
 struct ArenaMgr { handle: i64 }
@@ -3206,7 +3249,7 @@ fn escaped() -> Option[ref N] {
 package std.mem
 struct ArenaMgr { handle: i64 }
 struct N { x: i64 }
-struct Container { item: Option[ref N] }
+struct Container { item: Option[ref mut N] }
 fn escaped() -> Container {
     let mgr = ArenaMgr { handle: 0 }
     return Container { item: Some(new(mgr) N { x: 1 }) }
@@ -3948,6 +3991,7 @@ ENDFN
 }
 
 int main() {
+    test_modal_reference_storage();
     test_formatter_cli_exit_codes();
     test_native_select();
     test_capturing_spawn();

@@ -284,6 +284,13 @@ private:
 
     // Generic templates, generic impls, trait impls, and caches
     std::unordered_map<std::string, const StructDecl*> generic_structs_;
+    std::unordered_set<const StructDecl*> legacy_storage_;
+    std::unordered_set<const FnDecl*> legacy_ref_writes_;
+    bool legacy_ref_write_ = false;
+    void check_field_storage(const StructDecl& declaration, const StructTypeSem& layout);
+    std::optional<RefCap> reference_access(ExprId place) const;
+    SemTypeId adapt_field_type(SemTypeId field, RefCap receiver);
+    bool check_reference_write(RefCap cap, Span span);
     std::unordered_map<std::string, std::string> struct_owners_;
     std::unordered_map<std::string, const EnumDecl*> generic_enums_;
     std::unordered_map<const EnumDecl*, std::string> enum_owners_;

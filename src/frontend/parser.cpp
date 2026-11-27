@@ -288,6 +288,7 @@ FileAst Parser::parse_file() {
         DeclId d = parse_decl();
         if (d.valid()) {
             ctx_.decls.get(d.index).package_name = package;
+            ctx_.decls.get(d.index).source_path = src_.path();
             file.decls.push_back(d);
         }
         if (pos_ == before) {

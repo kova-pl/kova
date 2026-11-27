@@ -435,6 +435,21 @@ public:
         return has_property(id, Property::String, active);
     }
 
+    [[nodiscard]] bool contains_universal_ref(SemTypeId id) const {
+        std::unordered_set<SemTypeId> active;
+        return has_property(id, Property::UniversalRef, active);
+    }
+
+    [[nodiscard]] bool contains_slice(SemTypeId id) const {
+        std::unordered_set<SemTypeId> active;
+        return has_property(id, Property::Slice, active);
+    }
+
+    [[nodiscard]] bool contains_any_error(SemTypeId id) const {
+        std::unordered_set<SemTypeId> active;
+        return has_property(id, Property::AnyError, active);
+    }
+
     [[nodiscard]] bool supports_equality(SemTypeId id) const {
         std::unordered_set<SemTypeId> active;
         return !has_property(id, Property::NoEquality, active);
@@ -742,7 +757,9 @@ public:
     }
 
 private:
-    enum class Property { Unique, View, NoEquality, Reference, ArenaHandle, String };
+    enum class Property {
+        Unique, View, NoEquality, Reference, ArenaHandle, String, UniversalRef, Slice, AnyError
+    };
 
     bool has_property(SemTypeId id, Property property, std::unordered_set<SemTypeId>& active) const {
         if (is_unknown(id) || is_error(id)) return false;
@@ -754,6 +771,8 @@ private:
         const bool result = std::visit([&](const auto& type) {
             using T = std::decay_t<decltype(type)>;
             if constexpr (std::is_same_v<T, StructTypeSem>) {
+                if (property == Property::AnyError && type.defining_pkg == "std.err" &&
+                    type.name == "AnyError") return true;
                 if ((type.is_unique && (property == Property::Unique || property == Property::NoEquality)) ||
                     (type.is_view && (property == Property::View || property == Property::NoEquality))) return true;
                 return std::ranges::any_of(type.fields, [&](const auto& f) { return has(f.type); });
@@ -772,11 +791,12 @@ private:
                 return property == Property::NoEquality && !is_int(id) &&
                     id != bool_id_ && id != char_id_ && id != string_id_ && id != void_id_;
             } else if constexpr (std::is_same_v<T, SliceTypeSem>) {
-                return property == Property::NoEquality || has(type.element);
+                return property == Property::NoEquality || property == Property::Slice || has(type.element);
             } else if constexpr (std::is_same_v<T, FixedArraySem>) {
                 return property == Property::NoEquality || has(type.element);
             } else if constexpr (std::is_same_v<T, HeapRefSem>) {
                 return !type.is_ffi_pointer && (property == Property::Reference ||
+                    (property == Property::UniversalRef && (type.cap == RefCap::Any || type.cap == RefCap::TempRo)) ||
                     (property == Property::ArenaHandle && has(type.inner)));
             } else if constexpr (std::is_same_v<T, DynTraitSem>) {
                 return property == Property::Reference || property == Property::NoEquality;
