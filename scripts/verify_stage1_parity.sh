@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|struct-defaults|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|v1|stage1-core|stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|struct-defaults|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=fmt|--gate=stdlib-batteries)
+        --gate=step12|--gate=all|--gate=v1|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=fmt|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -1073,6 +1073,66 @@ verify_wfix_d() {
     verify_stage1_v02_case check wfixd_neg_annotation_option_err.keel E0803
 }
 
+verify_v1() {
+    local source name code
+    for source in \
+        "$fixtures"/v1_p0_s1_*.keel \
+        "$fixtures"/v1_p1_s1_*.keel \
+        "$fixtures"/v1_p1_std_*.keel \
+        "$fixtures"/v1_p1_bmeta_*.keel \
+        "$fixtures"/v1_hardening_s1_*.keel         "$fixtures/v1_p0_s0_enum_snapshot.keel"         "$fixtures/v1_p0_s0_mvs.keel"         "$fixtures/v1_p1_s0_cancel.keel" \
+        "$root_dir/tests/fixtures/v1_spring_aop_replacement.keel"; do
+        name=${source##*/}
+        case "$name" in
+            v1_hardening_s1_effects_bmeta.keel)
+                ((total += 1))
+                if emit_bmeta "$source" v1-effects.bmeta &&
+                    grep -Fq '"effect_mask":7' v1-effects.bmeta; then
+                    printf 'PASS Stage-0/Stage-1 conditional effects metadata
+'
+                else
+                    printf 'FAIL Stage-0/Stage-1 conditional effects metadata
+' >&2
+                    ((failures += 1))
+                fi
+                continue
+                ;;
+            v1_hardening_s1_*_e[0-9][0-9][0-9][0-9].keel)
+                code=${name%.keel}
+                code=$(printf '%s' "${code##*_}" | tr e E)
+                ;;
+            v1_p0_s1_neg_ref_storage.keel) code=E0901 ;;
+            v1_p0_s1_neg_frozen_write.keel|v1_p0_s1_neg_ref_upgrade.keel) code=E0902 ;;
+            v1_p0_s1_neg_downgrade.keel|v1_p1_s1_isolate_tempro_neg.keel) code=E0903 ;;
+            v1_p0_s1_neg_pinned.keel) code=E0904 ;;
+            v1_p0_s1_neg_buffer_escape.keel|v1_p0_s1_neg_evacuate_reference.keel| \
+            v1_p0_s1_neg_mode_crossing.keel|v1_p0_s1_neg_spawn_result.keel) code=E0905 ;;
+            v1_p0_s1_neg_slice_storage.keel) code=E0906 ;;
+            v1_p0_s1_neg_arena_error.keel) code=E0907 ;;
+            v1_p0_s1_neg_cross_island.keel|v1_p0_s1_neg_cross_write.keel| \
+            v1_p0_s1_neg_parallel_allocation.keel|v1_p0_s1_neg_spawn_capture.keel) code=E0908 ;;
+            v1_p0_s1_neg_overlap.keel) code=E0909 ;;
+            v1_p1_s1_using_neg.keel) code=E0910 ;;
+            v1_p1_s1_isolate_crossing_neg.keel|v1_p1_s1_isolate_mut_neg.keel) code=E0911 ;;
+            v1_p1_s1_error_manager_neg.keel) code=E0912 ;;
+            v1_p1_s1_generic_bound_neg.keel) code=E0913 ;;
+            v1_p1_s1_effects_header_neg.keel|v1_p1_s1_effects_of_neg.keel) code=E0914 ;;
+            v1_p1_s1_meta_fields_neg.keel) code=E0915 ;;
+            *)
+                if [[ -f ${source%.keel}.stdout ]]; then
+                    verify_stage1 run "$source" 0
+                else
+                    printf 'FAIL v1 fixture %s has no expected stdout or diagnostic
+' "$name" >&2
+                    ((total += 1, failures += 1))
+                fi
+                continue
+                ;;
+        esac
+        verify_stage1 check "$source" 1 '' "$code"
+    done
+}
+
 report_summary() {
     printf '%d/%d cases passed\n' "$((total - failures))" "$total"
     ((failures == 0))
@@ -1100,6 +1160,7 @@ case "$gate" in
     wf) verify_wf ;;
     mgr) verify_mgr ;;
     stage1-core) verify_core ;;
+    v1) verify_v1 ;;
 esac
 if [[ $gate != step12 && $gate != all ]]; then
     report_summary
@@ -1149,6 +1210,7 @@ if [[ $gate == all ]]; then
         verify_mgr
         verify_struct_field_defaults
         verify_wfix_d
+        verify_v1
     fi
     verify check "$root_dir/tests/fail/bad_syntax.keel" 1 E0120
     verify check "$root_dir/tests/fail/move_and_pure.keel" 1 E0209
