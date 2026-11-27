@@ -100,17 +100,19 @@ Utf8Scalar decode_scalar(std::string_view input) noexcept {
     constexpr Utf8Scalar replacement{0xfffd, 1};
     if (lead < 0xc2 || lead > 0xf4) return replacement;
     const size_t length = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
-    if (input.size() < length) return replacement;
     uint32_t scalar = lead & (0x7fu >> length);
+    size_t consumed = 1;
     for (size_t index = 1; index < length; ++index) {
+        if (index >= input.size()) return {0xfffd, consumed};
         const auto byte = static_cast<uint8_t>(input[index]);
-        if ((byte & 0xc0) != 0x80) return replacement;
+        if ((byte & 0xc0) != 0x80) return {0xfffd, consumed};
         scalar = (scalar << 6) | (byte & 0x3f);
+        ++consumed;
     }
     constexpr uint32_t minimum[] = {0, 0x80, 0x800, 0x10000};
     if (scalar < minimum[length - 1] || scalar > 0x10ffff ||
         (scalar >= 0xd800 && scalar <= 0xdfff)) {
-        return replacement;
+        return {0xfffd, length};
     }
     return {scalar, length};
 }
