@@ -73,7 +73,23 @@ int keel_perf_counters_format_json(const keel_perf_counters_t* snap, char* out, 
 }
 
 #if !defined(__wasm__)
+#include "keel/runtime/rt_debug.h"
+
 static const char* perf_pmu_reason;
+
+static bool perf_write_build_id(FILE* output) {
+    keel_debug_image_record_t images[KEEL_CRASH_MAX_IMAGES];
+    const size_t count = keel_debug_snapshot_images(images, KEEL_CRASH_MAX_IMAGES);
+    for (size_t i = 0; i < count; ++i) {
+        const char* id = images[i].build_id;
+        if ((images[i].flags & KEEL_DEBUG_IMAGE_MAIN) && *id &&
+            id[strspn(id, "0123456789abcdefABCDEF")] == '\0') {
+            return fprintf(output, ",\"build_id\":\"%s\"", id) >= 0;
+        }
+    }
+    return true;
+}
+
 #if defined(__linux__)
 static int perf_pmu_fd = -1;
 
@@ -140,6 +156,7 @@ int keel_perf_counters_dump_env(void) {
     FILE* output = fopen(path, "w");
     if (!output) return -1;
     bool ok = fprintf(output, "{\"logical_counters\":%s", json) >= 0;
+    ok &= perf_write_build_id(output);
 #if defined(__linux__)
     if (measured) {
         ok &= fprintf(output, ",\"pmu\":{\"status\":\"ok\",\"instructions_retired\":%" PRIu64

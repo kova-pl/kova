@@ -22,6 +22,15 @@ std::optional<int> parse_opt_flag(std::string_view flag) {
     return std::nullopt;
 }
 
+std::optional<uint64_t> parse_cli_uint(std::string_view value) {
+    if (value.empty()) return {};
+    uint64_t result;
+    const auto end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, result);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) return {};
+    return result;
+}
+
 bool TargetTriple::parse(const std::string& triple, TargetTriple& out) {
     size_t p1 = triple.find('-');
     if (p1 == std::string::npos) return false;

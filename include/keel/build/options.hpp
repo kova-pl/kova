@@ -20,6 +20,7 @@ inline constexpr int opt_min_size = 5;
 }
 
 [[nodiscard]] std::optional<int> parse_opt_flag(std::string_view flag);
+[[nodiscard]] std::optional<uint64_t> parse_cli_uint(std::string_view value);
 
 struct BuildOptionDef {
     std::string name;

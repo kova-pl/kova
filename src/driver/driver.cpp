@@ -30,11 +30,19 @@
 #include "keel/ir/lower.hpp"
 #include "keel/sema/bmeta.hpp"
 #include "keel/sema/checker.hpp"
+#include "keel/sema/json.hpp"
+#include "keel/runtime/rt_perf_counters.h"
+
+#if __has_include("keel/codegen/debug_decode.hpp")
+#include "keel/codegen/debug_decode.hpp"
+#define KEEL_HAS_DEBUG_DECODE 1
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <charconv>
+#include <cstdio>
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
@@ -65,6 +73,7 @@
 #include <sys/param.h>
 #include <unistd.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -325,6 +334,8 @@ void print_usage(std::ostream& out) {
         << "  keelc inspect ai-context <file.keel> [--symbol <name>] [--format=json]\n"
         << "  keelc run   [dir_or_file] [--sanitize=mem] [--emit-llvm] [--dump-ir] [optimization]\n"
         << "  keelc test  [dir_or_file] [--sanitize=mem] [--doc]\n"
+        << "  keelc bench <fixture> [--iterations=N] [--warmup=N] [--baseline <path>] [--pmu] [--json]\n"
+        << "  keelc debug decode <packet> --symbols <dir> [--json]\n"
         << "  keelc fmt   <file.keel> [--check] [--stdin] [--diff]\n"
         << "Use keelc wasm pack-base --target=wasm32-unknown-unknown --out <dir> [--base-url=<url>] [--include=all|core,...].\n"
         << "Layered WASM options: --wasm-static-manifest=<path>, --wasm-base-url=<url>, --wasm-debug.\n"
@@ -341,6 +352,94 @@ int execute_impl(const Options& options, const ModuleLoader::Overlay* overlay,
                  const ProjectImportContext& project = {}, std::string_view stage1_kir = {});
 bool write_atomic(const fs::path& path, std::string_view bytes);
 int run_wasm_cli(int argc, char** argv);
+int run_bench(const Options& opts, const std::string& compiler);
+
+void print_bench_usage(std::ostream& out) {
+    out << "Usage: keelc bench <fixture> [-O0|-O2|-O3|-Os|-Oz] [--iterations=N] [--warmup=N]"
+           " [--baseline <path>] [--pmu] [--json]\n";
+}
+
+int bench_cli(Options opts, int argc, char** argv) {
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            print_bench_usage(std::cout);
+            return 0;
+        }
+        if (arg == "--json") opts.json_diag = true;
+        else if (arg == "--pmu") opts.bench_pmu = true;
+        else if (const auto level = build::parse_opt_flag(arg)) opts.opt_level = *level;
+        else if (arg.starts_with("--iterations=") || arg.starts_with("--warmup=")) {
+            const bool warmup = arg.starts_with("--warmup=");
+            const auto count = build::parse_cli_uint(arg.substr(arg.find('=') + 1));
+            if (!count || (!warmup && *count == 0)) {
+                std::cerr << "invalid bench option " << arg << '\n';
+                return 2;
+            }
+            (warmup ? opts.bench_warmup : opts.bench_iterations) = *count;
+        } else if ((arg == "--baseline" && i + 1 < argc && argv[i + 1][0] != '-') ||
+                   (arg.starts_with("--baseline=") && arg.size() > 11)) {
+            opts.bench_baseline = arg == "--baseline" ? argv[++i] : arg.substr(11);
+        } else if (opts.input_path.empty() && !arg.empty() && !arg.starts_with('-')) {
+            opts.input_path = arg;
+        } else {
+            std::cerr << "invalid bench argument " << arg << '\n';
+            return 2;
+        }
+    }
+    if (opts.input_path.empty()) {
+        print_bench_usage(std::cerr);
+        return 2;
+    }
+    return run_bench(opts, dispatch_executable_path(argc, argv));
+}
+
+int debug_cli(Options opts, int argc, char** argv) {
+    constexpr std::string_view usage = "Usage: keelc debug decode <packet> --symbols <dir> [--json]\n";
+    if (argc == 3 && (std::string_view(argv[2]) == "--help" || std::string_view(argv[2]) == "-h")) {
+        std::cout << usage;
+        return 0;
+    }
+    if (argc < 4 || std::string_view(argv[2]) != "decode") {
+        std::cerr << usage;
+        return 2;
+    }
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            std::cout << usage;
+            return 0;
+        }
+        if (arg == "--json") opts.json_diag = true;
+        else if ((arg == "--symbols" && i + 1 < argc && argv[i + 1][0] != '-') ||
+                 (arg.starts_with("--symbols=") && arg.size() > 10)) {
+            opts.debug_symbols = arg == "--symbols" ? argv[++i] : arg.substr(10);
+        } else if (opts.input_path.empty() && !arg.empty() && !arg.starts_with('-')) {
+            opts.input_path = arg;
+        } else {
+            std::cerr << "invalid debug decode argument " << arg << '\n';
+            return 2;
+        }
+    }
+    if (opts.input_path.empty() || opts.debug_symbols.empty()) {
+        std::cerr << usage;
+        return 2;
+    }
+#if defined(KEEL_HAS_DEBUG_DECODE)
+    std::cout << keel_debug_decode_packet_json(opts.input_path.c_str(), opts.debug_symbols.c_str()) << '\n';
+    return 0;
+#else
+    constexpr auto reason = "crash packet decoder is unavailable in this compiler build";
+    if (opts.json_diag) {
+        std::cout << "{\"schema_version\":1,\"build_id\":null,\"status\":\"unavailable\","
+                     "\"coverage\":{\"window\":null,\"dropped\":0,\"missing\":[\"decoder\"]},"
+                     "\"data\":{\"reason\":" << doc_detail::json_quote(reason) << "}}\n";
+    } else {
+        std::cerr << reason << '\n';
+    }
+    return 1;
+#endif
+}
 
 // Tier 4 coroutine mode selected on the command line. The driver's Options
 // struct is shared with the build system, so the value is mirrored into the
@@ -690,6 +789,8 @@ int run_cli(int argc, char** argv) {
     else if (sub == "build") opts.command = Options::Command::Build;
     else if (sub == "run") opts.command = Options::Command::Run;
     else if (sub == "test") opts.command = Options::Command::Test;
+    else if (sub == "bench") opts.command = Options::Command::Bench;
+    else if (sub == "debug") opts.command = Options::Command::Debug;
     else if (sub == "fmt") opts.command = Options::Command::Fmt;
     else if (sub == "init") opts.command = Options::Command::Init;
     else if (sub == "emit-header") opts.command = Options::Command::EmitHeader;
@@ -703,6 +804,9 @@ int run_cli(int argc, char** argv) {
         print_usage(std::cerr);
         return 2;
     }
+
+    if (opts.command == Options::Command::Bench) return bench_cli(std::move(opts), argc, argv);
+    if (opts.command == Options::Command::Debug) return debug_cli(std::move(opts), argc, argv);
 
     auto wasm_chunks = build::WasmChunkMode::Single;
     int start_i = 2;
@@ -2161,6 +2265,370 @@ std::optional<std::string> hash_file_contents(const std::filesystem::path& path,
     return build::blake3_hex(bytes);
 }
 
+bool set_process_env(const char* key, const char* value) {
+#if defined(_WIN32)
+    return _putenv_s(key, value ? value : "") == 0;
+#else
+    return (value ? ::setenv(key, value, 1) : ::unsetenv(key)) == 0;
+#endif
+}
+
+class ScopedEnvironment {
+public:
+    ScopedEnvironment() = default;
+    ScopedEnvironment(const ScopedEnvironment&) = delete;
+    ScopedEnvironment& operator=(const ScopedEnvironment&) = delete;
+
+    void set(const char* key, const char* value) {
+        const char* previous = std::getenv(key);
+        saved_.emplace_back(key, previous ? std::optional<std::string>(previous) : std::nullopt);
+        if (!set_process_env(key, value))
+            throw std::runtime_error(std::string("cannot set ") + key);
+    }
+
+    ~ScopedEnvironment() {
+        for (auto it = saved_.rbegin(); it != saved_.rend(); ++it)
+            (void)set_process_env(it->first, it->second ? it->second->c_str() : nullptr);
+    }
+
+private:
+    std::vector<std::pair<const char*, std::optional<std::string>>> saved_;
+};
+
+class RedirectStdout {
+public:
+    explicit RedirectStdout(const char* path) {
+        std::cout.flush();
+        std::fflush(stdout);
+        FILE* file = std::fopen(path, "wb");
+        if (!file) throw std::runtime_error("cannot open process output");
+#if defined(_WIN32)
+        saved_ = _dup(_fileno(stdout));
+        const bool ok = saved_ >= 0 && _dup2(_fileno(file), _fileno(stdout)) == 0 &&
+            SetStdHandle(STD_OUTPUT_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stdout))));
+#else
+        saved_ = ::dup(STDOUT_FILENO);
+        if (saved_ >= 0) (void)::fcntl(saved_, F_SETFD, FD_CLOEXEC);
+        const bool ok = saved_ >= 0 && ::dup2(fileno(file), STDOUT_FILENO) >= 0;
+#endif
+        std::fclose(file);
+        if (!ok) {
+            restore();
+            throw std::runtime_error("cannot redirect process output");
+        }
+    }
+
+    RedirectStdout(const RedirectStdout&) = delete;
+    RedirectStdout& operator=(const RedirectStdout&) = delete;
+    ~RedirectStdout() { restore(); }
+
+private:
+    void restore() {
+        if (saved_ < 0) return;
+#if defined(_WIN32)
+        _dup2(saved_, _fileno(stdout));
+        SetStdHandle(STD_OUTPUT_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stdout))));
+        _close(saved_);
+#else
+        ::dup2(saved_, STDOUT_FILENO);
+        ::close(saved_);
+#endif
+    }
+
+    int saved_ = -1;
+};
+
+int run_child(const std::string& executable, const std::vector<std::string>& arguments = {}) {
+    std::vector<const char*> argv;
+    for (const auto& argument : arguments) argv.push_back(argument.c_str());
+    return static_cast<int>(keel_backend_run(executable.c_str(), argv.data(), argv.size()));
+}
+
+using BenchCounter = std::variant<uint64_t, int64_t>;
+using BenchCounters = std::map<std::string, BenchCounter, std::less<>>;
+
+BenchCounters read_bench_counters(const sema::Json& json) {
+    BenchCounters result;
+    const auto read = [&]<class T>(std::string_view name) {
+        const auto value = json.at(name).number<T>();
+        if (!value) throw std::runtime_error("missing or invalid counter " + std::string(name));
+        result.emplace(name, *value);
+    };
+#define KEEL_READ_TOTAL(name) read.operator()<uint64_t>(#name);
+    KEEL_PERF_TOTALS(KEEL_READ_TOTAL)
+    KEEL_PERF_PEAKS(KEEL_READ_TOTAL)
+#undef KEEL_READ_TOTAL
+#define KEEL_READ_FINAL(name) read.operator()<int64_t>(#name);
+    KEEL_PERF_FINAL_VALUES(KEEL_READ_FINAL)
+#undef KEEL_READ_FINAL
+    return result;
+}
+
+void write_bench_counter(std::ostream& out, const BenchCounter& counter) {
+    std::visit([&](auto value) { out << value; }, counter);
+}
+
+void write_json_strings(std::ostream& out, const auto& values) {
+    const char* separator = "";
+    out << '[';
+    for (const auto& value : values) {
+        out << separator << doc_detail::json_quote(value);
+        separator = ",";
+    }
+    out << ']';
+}
+
+struct BenchResult {
+    std::string build_id;
+    std::string fixture_digest;
+    std::string optimization;
+    std::string target = std::string(native_target_arch) + "-" + std::string(native_target_os);
+    std::string coro_mode;
+    std::vector<uint64_t> latency;
+    std::vector<std::string> missing;
+    std::size_t logical_samples = 0;
+    BenchCounters counters;
+    std::set<std::string> varying;
+    std::vector<uint64_t> instructions;
+    std::string pmu_reason;
+    std::string baseline_diff = "{\"status\":\"not_requested\"}";
+    int exit_code = 0;
+};
+
+std::string compare_bench_baseline(const Options& opts, BenchResult& result) {
+    const auto text = read_binary_file(opts.bench_baseline, 1024 * 1024);
+    const auto baseline = sema::JsonReader(text).read();
+    const auto& metadata = baseline.at("data");
+    const bool envelope = std::holds_alternative<sema::Json::Object>(metadata.value);
+    const auto& limits = envelope ? metadata.at("logical_counters") : baseline.at("logical_counters");
+    const auto* fields = std::get_if<sema::Json::Object>(&limits.value);
+    if (!fields || fields->empty()) throw std::runtime_error("baseline requires a logical_counters object");
+    if (envelope && (baseline.at("schema_version").number<int>() != 1 ||
+                     metadata.at("fixture_digest").text() != result.fixture_digest ||
+                     metadata.at("optimization").text() != result.optimization ||
+                     metadata.at("target").text() != result.target ||
+                     metadata.at("coro_mode").text() != result.coro_mode))
+        throw std::runtime_error("baseline fixture or execution mode differs");
+    if (result.logical_samples != opts.bench_iterations || !result.varying.empty())
+        throw std::runtime_error("baseline comparison requires complete, stable logical counters");
+
+    std::ostringstream differences;
+    const char* separator = "";
+    bool regressed = false;
+    for (const auto& [name, limit] : *fields) {
+        const auto actual = result.counters.find(name);
+        if (actual == result.counters.end()) throw std::runtime_error("unknown baseline counter " + name);
+        const auto expected = std::visit([&](auto value) -> BenchCounter {
+            const auto parsed = limit.number<decltype(value)>();
+            if (!parsed) throw std::runtime_error("invalid baseline limit for " + name);
+            return *parsed;
+        }, actual->second);
+        if (actual->second == expected) continue;
+        const bool exceeds = actual->second > expected;
+        regressed |= exceeds;
+        differences << separator << doc_detail::json_quote(name) << ":{\"baseline\":";
+        write_bench_counter(differences, expected);
+        differences << ",\"actual\":";
+        write_bench_counter(differences, actual->second);
+        differences << ",\"regression\":" << (exceeds ? "true" : "false") << '}';
+        separator = ",";
+    }
+    if (regressed) result.exit_code = 1;
+    return "{\"status\":\"" + std::string(regressed ? "regressed" : "passed") +
+        "\",\"differences\":{" + differences.str() + "}}";
+}
+
+void print_bench_json(const Options& opts, const BenchResult& result, uint64_t start, uint64_t end) {
+    using doc_detail::json_quote;
+    const char* status = result.latency.empty() ? "unavailable" : result.missing.empty() ? "ok" : "partial";
+    auto& out = std::cout;
+    out << "{\"schema_version\":1,\"build_id\":" << (result.build_id.empty() ? "null" : json_quote(result.build_id))
+        << ",\"status\":" << json_quote(status)
+        << ",\"coverage\":{\"window\":{\"start_mono_ns\":" << start << ",\"end_mono_ns\":" << end
+        << "},\"dropped\":" << (result.latency.size() - result.logical_samples) << ",\"missing\":";
+    write_json_strings(out, result.missing);
+    out << "},\"data\":{\"fixture\":" << json_quote(opts.input_path)
+        << ",\"fixture_digest\":" << json_quote(result.fixture_digest)
+        << ",\"target\":" << json_quote(result.target)
+        << ",\"optimization\":" << json_quote(result.optimization)
+        << ",\"coro_mode\":" << json_quote(result.coro_mode)
+        << ",\"iterations\":" << opts.bench_iterations << ",\"warmup\":" << opts.bench_warmup
+        << ",\"counter_coverage\":{\"string_cstr_ptr_boundary\":\"untracked\","
+           "\"bytes_handle_boundary\":\"untracked\",\"evacuation\":\"runtime_german_string_and_bytes\","
+           "\"stackless_frame_bytes_peak\":\"largest_frame_allocation\","
+           "\"heap_alloc_total\":\"runtime_audit_allocation_attempts\","
+           "\"aggregation\":\"maximum_per_process\",\"samples\":" << result.logical_samples
+        << ",\"varying_counters\":";
+    write_json_strings(out, result.varying);
+    out << ",\"pmu\":";
+    if (!opts.bench_pmu) {
+        out << "{\"status\":\"not_requested\"}";
+    } else if (result.instructions.empty()) {
+        out << "{\"status\":\"unavailable\",\"reason\":"
+            << json_quote(result.pmu_reason.empty() ? "no hardware counter samples" : result.pmu_reason) << '}';
+    } else {
+        out << "{\"status\":\"" << (result.instructions.size() == opts.bench_iterations ? "ok" : "partial")
+            << "\",\"scope\":\"main_thread_user_space\",\"window\":\"runtime_initialization_to_exit\","
+               "\"instructions_retired\":[";
+        const char* separator = "";
+        for (const auto sample : result.instructions) {
+            out << separator << sample;
+            separator = ",";
+        }
+        out << ']';
+        if (!result.pmu_reason.empty()) out << ",\"reason\":" << json_quote(result.pmu_reason);
+        out << '}';
+    }
+    out << "},\"logical_counters\":";
+    if (result.counters.empty()) out << "null";
+    else {
+        out << '{';
+        const char* separator = "";
+        for (const auto& [name, value] : result.counters) {
+            out << separator << json_quote(name) << ':';
+            write_bench_counter(out, value);
+            separator = ",";
+        }
+        out << '}';
+    }
+    out << ",\"latency_ns\":";
+    const auto n = result.latency.size();
+    if (n == 0) out << "null";
+    else out << "{\"scope\":\"process_wall_time\",\"samples\":" << n
+             << ",\"p50_ns\":" << result.latency[n - n / 2 - 1]
+             << ",\"p99_ns\":" << result.latency[n - n / 100 - 1]
+             << ",\"p999_ns\":" << result.latency[n - n / 1000 - 1] << '}';
+    out << ",\"baseline_diff\":" << result.baseline_diff << "}}\n";
+}
+
+int run_bench(const Options& opts, const std::string& compiler) {
+#if defined(_WIN32)
+    constexpr auto program_name = "program.exe";
+    constexpr auto discard = "NUL";
+#else
+    constexpr auto program_name = "program";
+    constexpr auto discard = "/dev/null";
+#endif
+    using Clock = std::chrono::steady_clock;
+    using std::chrono::nanoseconds;
+    const auto mono_ns = [](Clock::time_point point) {
+        return std::chrono::duration_cast<nanoseconds>(point.time_since_epoch()).count();
+    };
+    BenchResult result;
+    const int level = opts.opt_level < 0 ? 3 : opts.opt_level;
+    result.optimization = level == build::opt_size ? "-Os" : level == build::opt_min_size ? "-Oz" :
+        "-O" + std::to_string(level);
+    result.coro_mode = level == 0 ? "stackful" : "stackless";
+    if (selected_coro_mode() == codegen::CoroMode::Stackful) result.coro_mode = "stackful";
+    if (selected_coro_mode() == codegen::CoroMode::Stackless) result.coro_mode = "stackless";
+    auto start = Clock::now();
+    try {
+        const auto fixture = fs::absolute(opts.input_path);
+        if (!fs::is_regular_file(fixture)) throw std::runtime_error("benchmark fixture must be a source file");
+        std::string hash_error;
+        const auto fingerprint = hash_file_contents(fixture, hash_error);
+        if (!fingerprint) throw std::runtime_error(hash_error);
+        result.fixture_digest = *fingerprint;
+        ScratchDirectory scratch(fs::temp_directory_path(), "keel-bench-");
+        const auto program = (scratch.path / program_name).string();
+        const auto counters = (scratch.path / "counters.json").string();
+        const auto compile_output = (scratch.path / "compile.out").string();
+        std::vector<std::string> args{"build", fixture.string(), result.optimization, "-o", program};
+#if defined(__linux__)
+        args.push_back("--link-lib=--build-id");
+#endif
+        ScopedEnvironment env;
+        env.set("KEEL_BENCH_COUNTERS_OUT", nullptr);
+        env.set("KEEL_BENCH_PMU", nullptr);
+        int compile_status;
+        {
+            RedirectStdout redirect(compile_output.c_str());
+            compile_status = run_child(compiler, args);
+        }
+        if (compile_status != 0) {
+            std::cerr << read_binary_file(compile_output, 1024 * 1024);
+            throw std::runtime_error("benchmark compilation failed");
+        }
+        RedirectStdout redirect(discard);
+        for (uint64_t i = 0; i < opts.bench_warmup; ++i) {
+            if (run_child(program) != 0) throw std::runtime_error("benchmark warmup failed");
+        }
+        env.set("KEEL_BENCH_COUNTERS_OUT", counters.c_str());
+        env.set("KEEL_BENCH_PMU", opts.bench_pmu ? "1" : nullptr);
+        start = Clock::now();
+        for (uint64_t i = 0; i < opts.bench_iterations; ++i) {
+            fs::remove(counters);
+            const auto before = Clock::now();
+            const auto rc = run_child(program);
+            const auto elapsed = mono_ns(Clock::now()) - mono_ns(before);
+            if (rc != 0) throw std::runtime_error("benchmark iteration exited with status " + std::to_string(rc));
+            result.latency.push_back(static_cast<uint64_t>(elapsed));
+            try {
+                const auto snapshot = read_binary_file(counters, 64 * 1024);
+                const auto json = sema::JsonReader(snapshot).read();
+                auto sample = read_bench_counters(json.at("logical_counters"));
+                if (result.logical_samples++ == 0) result.counters = std::move(sample);
+                else {
+                    for (const auto& [name, value] : sample) {
+                        auto& maximum = result.counters.at(name);
+                        if (maximum != value) result.varying.insert(name);
+                        maximum = std::max(maximum, value);
+                    }
+                }
+                if (result.build_id.empty()) result.build_id = json.at("build_id").text();
+                const auto& pmu = json.at("pmu");
+                if (const auto count = pmu.at("instructions_retired").number<uint64_t>())
+                    result.instructions.push_back(*count);
+                else if (opts.bench_pmu)
+                    result.pmu_reason = pmu.at("reason").text("runtime did not report a hardware counter");
+            } catch (const std::runtime_error&) {
+                // Each iteration has its own complete sidecar or a coverage gap.
+            }
+        }
+        if (result.build_id.empty()) {
+            if (const auto digest = hash_file_contents(program, hash_error))
+                result.build_id = "blake3:" + *digest;
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << '\n';
+        result.missing.emplace_back("benchmark_execution");
+        result.exit_code = 1;
+    }
+    const auto end = Clock::now();
+    std::ranges::sort(result.latency);
+    if (result.logical_samples != opts.bench_iterations) {
+        result.missing.emplace_back("logical_counters");
+        result.exit_code = 1;
+    }
+    if (!result.varying.empty()) result.missing.emplace_back("stable_logical_counters");
+    if (opts.bench_pmu && result.instructions.size() != opts.bench_iterations) result.missing.emplace_back("pmu");
+    if (!opts.bench_baseline.empty()) {
+        try {
+            result.baseline_diff = compare_bench_baseline(opts, result);
+        } catch (const std::runtime_error& error) {
+            result.baseline_diff = "{\"status\":\"unavailable\",\"reason\":" + doc_detail::json_quote(error.what()) + "}";
+            result.missing.emplace_back("baseline_comparison");
+            result.exit_code = 1;
+        }
+    }
+    if (opts.json_diag) {
+        print_bench_json(opts, result, mono_ns(start), mono_ns(end));
+    } else {
+        std::cout << "bench " << opts.input_path << " (" << result.optimization << ", "
+                  << result.logical_samples << "/" << opts.bench_iterations << " counter samples)\n";
+        for (const auto& [name, value] : result.counters) {
+            std::cout << "  " << name << " = ";
+            write_bench_counter(std::cout, value);
+            std::cout << '\n';
+        }
+        if (!result.latency.empty())
+            std::cout << "  p50 process latency = " << result.latency[(result.latency.size() - 1) / 2] << " ns\n";
+        if (!opts.bench_baseline.empty()) std::cout << "  baseline " << result.baseline_diff << '\n';
+        if (opts.bench_pmu && !result.pmu_reason.empty()) std::cout << "  PMU " << result.pmu_reason << '\n';
+    }
+    return result.exit_code;
+}
+
 uint64_t current_process_id() {
 #if defined(_WIN32)
     return static_cast<uint64_t>(GetCurrentProcessId());
@@ -3425,7 +3893,7 @@ extern "C" int64_t keel_host_dispatch_tool(int argc, char** argv) {
     if (argc < 2) return 2;
     const std::string_view command = argv[1];
     constexpr std::string_view tools[] = {
-        "init", "fetch", "bindgen", "fmt", "lint", "doc", "inspect", "lsp", "tidy", "cache", "check", "test", "wasm",
+        "init", "fetch", "bindgen", "fmt", "lint", "doc", "inspect", "lsp", "tidy", "cache", "check", "test", "wasm", "bench", "debug",
     };
     if (std::ranges::find(tools, command) == std::end(tools)) return 2;
     try {

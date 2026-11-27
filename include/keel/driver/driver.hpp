@@ -8,7 +8,7 @@
 namespace keel::driver {
 
 struct Options {
-    enum class Command { Check, Build, Run, Test, Fmt, Init, EmitHeader, Bindgen, Doc, Lint, Inspect, Lsp };
+    enum class Command { Check, Build, Run, Test, Bench, Debug, Fmt, Init, EmitHeader, Bindgen, Doc, Lint, Inspect, Lsp };
     Command command = Command::Check;
     std::string input_path;
     std::string output_path = "a.out";
@@ -33,6 +33,11 @@ struct Options {
     bool system_libs = false;
     bool shared_library = false;
     bool build_help = false;
+    uint64_t bench_iterations = 10;
+    uint64_t bench_warmup = 1;
+    std::string bench_baseline;
+    bool bench_pmu = false;
+    std::string debug_symbols;
     std::uint64_t test_seed = 42;
     std::vector<std::pair<std::string, std::string>> define_opts;
     std::vector<std::string> extra_libs;
