@@ -556,8 +556,8 @@ def report_markdown(report, json_sha256):
         f"- {meta['go']} · {meta['rustc']} · {meta['clang'].splitlines()[0]}",
         "",
         "## Provenance", "", "```json",
-        json.dumps({**report["provenance"], "report_sha256": json_sha256}, indent=2),
-        "```", "",
+        json.dumps(report["provenance"], indent=2),
+        "```", "", f"Report JSON SHA-256 `{json_sha256}`", "",
     ]
 
     def table(title, columns):
@@ -707,14 +707,15 @@ def verify_sync(directory):
     report = json.loads(json_data)
     require(isinstance(report, dict), "invalid JSON report")
     meta = report.get("provenance")
-    match = re.search(r"^## Provenance\n\n```json\n(.*?)\n```$", markdown, re.M | re.S)
+    match = re.search(r"^## Provenance\n\n```json\n(.*?)\n```\n\nReport JSON SHA-256 `([0-9a-f]{64})`$",
+                      markdown, re.M | re.S)
     require(isinstance(meta, dict) and match, "reports lack shared provenance metadata")
     md_meta = json.loads(match[1])
     require(isinstance(md_meta, dict), "invalid Markdown provenance metadata")
     for key in ("git_head_sha", "keelc_sha256"):
         require(isinstance(meta.get(key), str) and meta[key] and meta[key] == md_meta.get(key),
                 f"reports disagree on {key}")
-    require(md_meta.pop("report_sha256", None) == hashlib.sha256(json_data).hexdigest(),
+    require(match[2] == hashlib.sha256(json_data).hexdigest(),
             "reports come from different measurement runs")
     require(meta == md_meta, "reports disagree on provenance")
 
