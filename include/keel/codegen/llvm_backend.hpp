@@ -176,7 +176,8 @@ public:
                                             int shard_index,
                                             int shard_count,
                                             const KirSourceLocationTable* locations = nullptr,
-                                            const std::string& split_dwarf_file = {});
+                                            const std::string& split_dwarf_file = {},
+                                            const std::string& split_dwarf_output = {});
 
     [[nodiscard]] static std::vector<std::string> bootstrap_link_libraries();
     [[nodiscard]] static std::string executable_directory();

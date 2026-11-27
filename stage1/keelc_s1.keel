@@ -72,7 +72,7 @@ fn timing_mark(timings: i64, index: i64) {
 fn timings_new() -> i64 {
     let timings: i64 = ivec_new()
     let mut i: i64 = 0
-    while i < 15 {
+    while i < 16 {
         let _value: i64 = ivec_push(timings, 0)
         i += 1
     }
@@ -91,6 +91,7 @@ fn capture_backend_timings(timings: i64) {
     ivec_set(timings, 12, ivec_get(timings, 12) + unsafe { keel_backend_last_timing_us(4) })
     ivec_set(timings, 13, ivec_get(timings, 13) + unsafe { keel_backend_last_timing_us(5) })
     ivec_set(timings, 14, ivec_get(timings, 14) + unsafe { keel_backend_last_timing_us(6) })
+    ivec_set(timings, 15, ivec_get(timings, 15) + unsafe { keel_backend_last_timing_us(7) })
 }
 
 fn timing_value(timings: i64, index: i64) -> String {
@@ -102,13 +103,20 @@ fn print_timing_row(name: String, value: String) {
 }
 
 fn print_timings(timings: i64, json: bool) {
+    let deserialize_us: i64 = ivec_get(timings, 6)
+    let skipped: String = if ivec_get(timings, 15) > 0 && deserialize_us == 0 { "true" } else { "false" }
     if json {
+        let millis: String = i64_text(deserialize_us / 1000) ++ "." ++
+            str_slice(i64_text(1000 + deserialize_us % 1000), 1, 4)
         println("{\"project_resolve_us\":" ++ timing_value(timings, 1) ++
             ",\"load_lex_us\":" ++ timing_value(timings, 2) ++
             ",\"parse_collect_us\":" ++ timing_value(timings, 3) ++
             ",\"comptime_us\":" ++ timing_value(timings, 4) ++
             ",\"sema_emit_kir_us\":" ++ timing_value(timings, 5) ++
             ",\"kir_deserialize_us\":" ++ timing_value(timings, 6) ++
+            ",\"kir_deserialize_ms\":" ++ millis ++
+            ",\"kir_materialization_skipped\":" ++ skipped ++
+            ",\"kir_materialization_skips\":" ++ timing_value(timings, 15) ++
             ",\"llvm_lower_us\":" ++ timing_value(timings, 7) ++
             ",\"llvm_codegen_us\":" ++ timing_value(timings, 8) ++
             ",\"lld_link_us\":" ++ timing_value(timings, 9) ++
@@ -130,6 +138,7 @@ fn print_timings(timings: i64, json: bool) {
     print_timing_row("comptime        ", timing_value(timings, 4))
     print_timing_row("sema_emit_kir   ", timing_value(timings, 5))
     print_timing_row("kir_deserialize ", timing_value(timings, 6))
+    print_timing_row("kir_materialization_skipped", skipped)
     print_timing_row("llvm_lower      ", timing_value(timings, 7))
     print_timing_row("llvm_codegen    ", timing_value(timings, 8))
     print_timing_row("lld_link        ", timing_value(timings, 9))
@@ -788,7 +797,8 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
         cli_error("failed to write KIR file " ++ opts.kir_path)
         return 2
     }
-    if opts.emit_llvm || opts.dump_ir || !str_eq(opts.graph, "") || !str_eq(opts.header_path, "") {
+    let inspect_ir: bool = opts.emit_llvm || opts.dump_ir || !str_eq(opts.graph, "") || !str_eq(opts.header_path, "")
+    if inspect_ir {
         let rc: i64 = unsafe {
             keel_backend_inspect_kir_target(kir, opts.opt_level, flag(opts.emit_llvm), opts.graph, opts.header_path,
                 flag(opts.dump_ir), opts.target, flag(opts.wasm_debug))
@@ -832,12 +842,16 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
             unsafe { keel_host_observed_build(project, input, kir, output, object_path, opts.opt_level, libraries,
                 flag(opts.self_link), opts.obs_anchors, flag(opts.verify_perf_lock), flag(str_eq(opts.release_symbols, "line-tables"))) }
         } else if wasm_target(opts.target) {
+            if inspect_ir { unsafe { keel_backend_require_kir_materialization() } }
             unsafe { keel_backend_link_wasm_kir_ex(kir, output, object_path, opts.opt_level, opts.target, 0, libraries, flag(opts.wasm_debug)) }
         } else {
+            if inspect_ir { unsafe { keel_backend_require_kir_materialization() } }
             backend_build(kir, output, object_path, opts.opt_level, flag(opts.self_link),
                 libraries, flag(opts.verify_llvm), retain, opts.shared, str_eq(opts.release_symbols, "line-tables"))
         }
-        if timings != 0 { capture_backend_timings(timings) }
+        if !opts.wasm_trace && !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") {
+            capture_backend_timings(timings)
+        }
         return rc
     }
     let directory: String = scratch_directory()
@@ -845,6 +859,7 @@ fn compile_target(command: String, opts: CliOptions, project: i64, input: String
     let executable: String = directory ++ "/program" ++ unsafe { keel_host_executable_suffix() }
     let mut retain: i64 = 0
     if !str_eq(opts.object_path, "") { retain = 1 }
+    if inspect_ir || opts.sanitize_mem { unsafe { keel_backend_require_kir_materialization() } }
     let mut rc: i64 = backend_build(kir, executable, opts.object_path, opts.opt_level, 0, libraries,
         flag(opts.verify_llvm), retain, false, false)
     if timings != 0 { capture_backend_timings(timings) }

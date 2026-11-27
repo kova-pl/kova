@@ -24,6 +24,11 @@ int64_t keel_backend_link_kir_ex(const char* kir_text, const char* out_exe_path,
                                  int64_t link_self_backend, const char* link_libraries,
                                  int64_t verify_llvm, int64_t retain_debug_obj);
 
+// Bypass the whole-module index for the next KIR link on this thread.
+void keel_backend_require_kir_materialization(void);
+int64_t keel_backend_last_timing_us(int64_t which);
+const char* keel_backend_last_timings_json(void);
+
 enum keel_release_symbols {
     KEEL_RELEASE_SYMBOLS_NONE = 0,
     KEEL_RELEASE_SYMBOLS_LINE_TABLES = 1,

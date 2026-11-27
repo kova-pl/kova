@@ -2033,6 +2033,44 @@ std::filesystem::path GlobalCacheLayout::cas_path(std::string_view digest) const
     return root_ / "cas" / shard_slot(digest) / std::string(digest);
 }
 
+std::filesystem::path GlobalCacheLayout::cgu_object_path(std::string_view key) const {
+    return root_ / "cas" / shard_slot(key) / ("cgu-" + std::string(key) + ".o");
+}
+
+std::filesystem::path GlobalCacheLayout::kir_manifest_path(std::string_view key) const {
+    return root_ / "cas" / shard_slot(key) / ("kir-" + std::string(key) + ".cgu");
+}
+
+std::vector<std::string> read_cgu_cache_index(const std::filesystem::path& path) {
+    constexpr size_t row_size = 65;  // 64 hex digits and a newline
+    std::string bytes;
+    if (!load_cache_file(path, kActionRecordLimit, bytes) ||
+        bytes.size() < 2 * row_size || bytes.size() % row_size != 0 ||
+        bytes[64] != '\n' ||
+        bytes.compare(0, 64, blake3_hex(path.filename().string() + bytes.substr(row_size))) != 0) {
+        return {};
+    }
+    std::vector<std::string> digests;
+    for (size_t offset = row_size; offset < bytes.size(); offset += row_size) {
+        const auto digest = std::string_view(bytes).substr(offset, 64);
+        if (!valid_digest(digest) || bytes[offset + 64] != '\n') return {};
+        digests.emplace_back(digest);
+    }
+    return digests;
+}
+
+void write_cgu_cache_index(const std::filesystem::path& path, std::span<const std::string> digests) {
+    if (digests.empty() || digests.size() >= kActionRecordLimit / 65) return;
+    std::string rows;
+    for (const auto& digest : digests) {
+        if (!valid_digest(digest)) return;
+        rows += digest;
+        rows.push_back('\n');
+    }
+    // An unwritable index is a cache miss on the next build.
+    (void)write_atomic_file(path, blake3_hex(path.filename().string() + rows) + "\n" + rows);
+}
+
 std::filesystem::path GlobalCacheLayout::action_path(std::string_view key) const {
     return root_ / "ac" / shard_slot(key) / std::string(key);
 }
