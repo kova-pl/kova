@@ -1287,7 +1287,7 @@ WasmStaticManifest WasmStaticManifest::parse(std::string_view json) {
                 return (has_preload && fingerprint(package.semantic_fingerprint) &&
                     package.logical_id == "keel:" + name + "@" + package.semantic_fingerprint.substr(0, 16) &&
                     package.key.size() == 64 && fingerprint(package.key) &&
-                    (valid_relative_path(package.url) || http_url(package.url, false)) &&
+                    valid_relative_path(package.url) &&
                     package.sha256.size() == 64 && fingerprint(package.sha256) &&
                     package.integrity == sri(package.sha256)) || reader.fail("invalid base package `" + name + "`");
             });
@@ -1306,17 +1306,23 @@ void WasmChunkPlan::apply_static_manifest(const WasmStaticManifest& manifest, st
     if (manifest.abi_fingerprint != target_abi_fingerprint)
         throw std::invalid_argument("WASM static manifest ABI fingerprint mismatch");
     const auto base = base_url_override.empty() ? std::string_view(manifest.base_url) : base_url_override;
+    std::vector<std::pair<WasmChunk*, const WasmStaticPackage*>> external;
     for (auto& [name, chunk] : chunks) {
         const auto found = manifest.packages.find(name);
         if (!chunk.is_base() || found == manifest.packages.end()) continue;
         const auto& package = found->second;
         if (chunk.key != package.key || chunk.logical_id != package.logical_id ||
             chunk.package.semantic_fingerprint != package.semantic_fingerprint || chunk.preload != package.preload)
-            continue;
-        chunk.external = true;
-        chunk.integrity = package.integrity;
-        chunk.url = base.empty() || package.url.find("://") != std::string::npos ? package.url :
-            std::string(base) + (base.ends_with('/') ? "" : "/") + package.url;
+            throw std::invalid_argument("WASM static manifest mismatch for `" + name + "`");
+        if (!valid_relative_path(package.url))
+            throw std::invalid_argument("invalid WASM static manifest URL for `" + name + "`");
+        external.emplace_back(&chunk, &package);
+    }
+    for (const auto& [chunk, package] : external) {
+        chunk->external = true;
+        chunk->integrity = package->integrity;
+        chunk->url = base.empty() ? package->url :
+            std::string(base) + (base.ends_with('/') ? "" : "/") + package->url;
     }
 }
 

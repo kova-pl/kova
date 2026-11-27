@@ -2005,6 +2005,44 @@ void test_wasm_static_manifest() {
 
     const auto original_json = plan.importmap_json();
     check(original_json.find("\"integrity\"") == std::string::npos, "import map omits empty integrity");
+    const auto reject_mismatch = [&] {
+        try {
+            plan.apply_static_manifest(mismatched, manifest.target);
+        } catch (const std::invalid_argument& error) {
+            check(std::string_view(error.what()) == "WASM static manifest mismatch for `std.json`",
+                  "mismatched package diagnostic identifies the package");
+            check(plan.importmap_json() == original_json, "mismatched package leaves the plan unchanged");
+            return;
+        }
+        check(false, "mismatched package is rejected");
+    };
+    for (const auto field : {&WasmStaticPackage::key, &WasmStaticPackage::logical_id,
+                             &WasmStaticPackage::semantic_fingerprint}) {
+        mismatched = manifest;
+        mismatched.packages.at("std.json").*field = blake3_hex("different package");
+        reject_mismatch();
+    }
+    mismatched = manifest;
+    mismatched.packages.at("std.json").preload.clear();
+    reject_mismatch();
+
+    auto absolute_url = manifest;
+    absolute_url.packages.at("std.json").url = "https://elsewhere.example/std_json.wasm";
+    rejected = false;
+    try {
+        (void)WasmStaticManifest::parse(absolute_url.json());
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "absolute package URL is rejected");
+
+    auto selective = round_trip;
+    selective.packages.erase("std.json");
+    auto selective_plan = plan;
+    selective_plan.apply_static_manifest(selective, manifest.target);
+    check(!selective_plan.chunks.at("std.json").external && selective_plan.chunks.at("std_core").external,
+          "selective manifests leave omitted chunks local");
+
     plan.apply_static_manifest(round_trip, manifest.target, "https://mirror.example/base/");
     for (const auto& [name, chunk] : plan.chunks) {
         check(chunk.external == chunk.is_base(), "only matching base chunks become external");
