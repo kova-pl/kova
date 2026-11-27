@@ -24,6 +24,7 @@ import native_select
 import const_generics
 import dyn_traits
 import sema_json
+import ui_view_hir
 import syntax
 import fmt_layout
 
@@ -324,6 +325,7 @@ struct CliOptions {
     input: String,
     output: String,
     kir_path: String,
+    view_hir_path: String,
     object_path: String,
     header_path: String,
     global_cache_dir: String,
@@ -371,7 +373,7 @@ struct CliOptions {
 
 fn print_usage() {
     println("Usage: keelc <command> [options]")
-    println("  check [file|project] [--syntax-only] [--format=json] [--emit-sema-json] [--emit-bmeta] [--emit-llvm] [--emit-mgr-graph=<mermaid|dot|json>] [--timings] [--verify-llvm]")
+    println("  check [file|project] [--syntax-only] [--format=json] [--emit-sema-json] [--emit-view-hir=<path>] [--emit-bmeta] [--emit-llvm] [--emit-mgr-graph=<mermaid|dot|json>] [--timings] [--verify-llvm]")
     println("  check [file|project] --ci-governance [--governance-base=<ref>] [--governance-evidence=<path>] [--json]")
     println("  build [file|project] [-o <out>] [--release-symbols=none|line-tables] [--shared] [--emit-c-header <out.h>|--emit-c-header=<out.h>] [--link-lib=<lib>] [--emit-kir=<path>] [--keep-obj=<path>] [--wasm-chunks=single|layered] [--global-cache-dir=<dir>] [--self-link] [--timings] [--verify-llvm]")
     println("  run   [file|project] [--sanitize=mem] [--timings] [--verify-llvm] [-- <args...>]")
@@ -383,6 +385,7 @@ fn print_usage() {
     println("  obs {overview|probe open|drill-down|causal-slice|probe close} --target <socket>")
     println("  fmt   [file|dir] [--check] [--stdin]")
     println("  doc   [file|dir] [--html] [-o <path|dir>] [--json]")
+    println("  --emit-view-hir writes one ViewHIR v1 JSON object per line")
     println("  lint  [file|dir|./...] [--fix] [--format=json]")
     println("  tidy  [project_dir] [--check] [--format=json]")
     println("  cache [info|gc|verify|clean] [--global-cache-dir <dir>] [--format=json]")
@@ -469,7 +472,7 @@ fn cli_record_option(buf: i64, value: String) -> bool {
 
 fn parse_cli(argc: i64, command: String) -> CliOptions {
     let mut opts: CliOptions = CliOptions {
-        input: "", output: "", kir_path: "", object_path: "", header_path: "",
+        input: "", output: "", kir_path: "", view_hir_path: "", object_path: "", header_path: "",
         global_cache_dir: "",
         graph: "", target: "", wasm_chunks: "single", wasm_debug: false, wasm_trace: false, wasm_static_manifest: "", wasm_base_url: "", definitions: buf_new(), libraries: buf_new(),
         wasm_split_plan: "", apply_plan: false, dry_run: false,
@@ -502,6 +505,9 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
             opts.header_path = option_value(arg, 16)
         } else if str_starts_with(arg, "--emit-kir=") && str_len(arg) > 11 {
             opts.kir_path = option_value(arg, 11)
+        } else if str_starts_with(arg, "--emit-view-hir=") {
+            opts.view_hir_path = option_value(arg, 16)
+            opts.valid = !str_eq(opts.view_hir_path, "")
         } else if str_starts_with(arg, "--keep-obj=") && str_len(arg) > 11 {
             opts.object_path = option_value(arg, 11)
         } else if str_starts_with(arg, "--global-cache-dir=") && str_len(arg) > 19 {
@@ -645,7 +651,7 @@ fn parse_cli(argc: i64, command: String) -> CliOptions {
 fn frontend_cache_eligible(command: String, opts: CliOptions) -> bool {
     return str_eq(command, "build") && str_eq(opts.wasm_chunks, "single") && !opts.wasm_trace && !opts.syntax_only && !opts.dump_ast &&
         !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") &&
-        !opts.emit_sema_json && !opts.emit_bmeta && !opts.dump_ir && !opts.emit_llvm &&
+        !opts.emit_sema_json && !opts.emit_bmeta && !opts.dump_ir && !opts.emit_llvm && str_eq(opts.view_hir_path, "") &&
         str_eq(opts.graph, "") && str_eq(opts.header_path, "")
 }
 
@@ -674,6 +680,10 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     let st: CompilerState = st_new(testing)
     configure_annotation_target_triple(st, opts.target)
     let starts: i64 = ivec_new()
+    if !str_eq(opts.view_hir_path, "") {
+        write_state_cell(st.ui_source_index, sym_index_new())
+        write_state_cell(st.ui_source_spans, ivec_new())
+    }
     if opts.emit_sema_json {
         write_state_cell(st.structured_output, 1)
         write_state_cell(st.json_diagnostics, 1)
@@ -691,6 +701,9 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
             if opts.syntax_only { kir = "syntax checked" }
             else { kir = compile_program_to_kir(st, starts, timings) }
         }
+    }
+    if error_count(st) == 0 && !str_eq(kir, "") && !str_eq(opts.view_hir_path, "") {
+        if !emit_ui_view_hir(st, kir, opts.view_hir_path) { kir = "" }
     }
     let _width: i64 = unsafe { keel_host_set_pointer_width(previous_width) }
     if error_count(st) != 0 && cache_open != 0 && unsafe { keel_host_frontend_mode() } == 2 {
@@ -1017,6 +1030,11 @@ fn dispatch_compiler(argc: i64, command: String) -> i64 {
         }
     }
     let count: i64 = unsafe { keel_host_project_input_count(project) }
+    if !str_eq(opts.view_hir_path, "") && (opts.syntax_only || count != 1) {
+        unsafe { keel_host_close_project(project) }
+        cli_error("--emit-view-hir requires one checked input")
+        return 2
+    }
     let mut result: i64 = 0
     let mut i: i64 = 0
     while i < count {
