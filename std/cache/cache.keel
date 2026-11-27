@@ -2,6 +2,7 @@
 
 package std.cache
 
+import std.internal.opaque.{OpaqueHandle}
 import std.json
 
 struct NativeCacheBlock {
@@ -28,11 +29,13 @@ fn write_cache_word(address: i64, value: i64) -> void {
     let _previous = unsafe { keel_atomic_i64_fetch_add(address, change as i64, 0) }
 }
 
+struct CachePageTag {}
+
 // Internal standard-library backing for the bootstrap value-handle ABI.
 // Cache and resilience share one set of native declarations. The owner
 // accesses the block serially and destroys it once.
 pub struct CacheWordStorage {
-    head: i64,
+    head: OpaqueHandle[CachePageTag],
     size: i64,
 }
 
@@ -61,12 +64,12 @@ impl CacheWordStorage {
             write_cache_word(raw.address + 8, head)
             head = raw.address
         }
-        return CacheWordStorage { head: head, size: count }
+        return CacheWordStorage { head: OpaqueHandle[CachePageTag].from_raw(head), size: count }
     }
 
     fn address_at(self, mut word: i64) -> i64 {
         assert_eq(if word >= 0 && word < self.size { 1 } else { 0 }, 1)
-        let mut page = self.head
+        let mut page = self.head.raw()
         while word >= cache_page_words() {
             page = read_cache_word(page + 8)
             word -= cache_page_words()
@@ -81,7 +84,7 @@ impl CacheWordStorage {
     }
 
     pub fn destroy(self) -> void {
-        let mut page = self.head
+        let mut page = self.head.raw()
         while page != 0 {
             let next = read_cache_word(page + 8)
             let chunk = read_cache_word(page)
