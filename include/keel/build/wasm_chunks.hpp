@@ -46,7 +46,7 @@ struct WasmChunkPlan {
     // The dependency order is part of the loader protocol. All requests can
     // start together, while imports must be instantiated before their callers.
     [[nodiscard]] std::string importmap_json() const {
-        std::string json = "{\"imports\":{";
+        std::string json = "{\"entry\":\"" + chunks.at(entry).logical_id + "\",\"imports\":{";
         bool comma = false;
         for (const auto& [name, chunk] : chunks) {
             if (comma) json += ',';

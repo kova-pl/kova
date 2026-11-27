@@ -61,5 +61,6 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
     if (wakerId !== undefined) runtime.keel_wasm_wake(wakerId)
     return live[id]
   }
-  return {memory, table, loadChunk, run: host.run, ensureLoaded: id => live[id] ?? loadChunk(id)}
+  return {memory, table, loadChunk, run: (id = source.entry) => host.run(id),
+    ensureLoaded: id => live[id] ?? loadChunk(id)}
 }
