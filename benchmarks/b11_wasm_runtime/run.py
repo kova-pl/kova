@@ -125,16 +125,17 @@ def default_keelc() -> Path:
 
 
 def wasm_runtime_archive(keelc: Path) -> Path:
-    directory = keelc.resolve().parent
-    candidates = (
-        directory / "libkeel_rt_wasip2.a",
-        directory / "libkeel_rt_math_wasm32.a",
-        directory / "libkeel_rt.a",
+    compiler_dir = keelc.resolve().parent
+    search_dirs = (compiler_dir, compiler_dir.parent / "lib")
+    for name in ("libkeel_rt_wasip2.a", "libkeel_rt.a"):
+        for directory in search_dirs:
+            candidate = directory / name
+            if candidate.is_file():
+                return candidate
+    raise FileNotFoundError(
+        f"no libkeel_rt_wasip2.a or libkeel_rt.a found beside {keelc} "
+        f"or in {compiler_dir.parent / 'lib'}"
     )
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    raise FileNotFoundError(f"no Keel runtime archive found beside {keelc}")
 
 
 def build_environment(work: Path) -> dict[str, str]:

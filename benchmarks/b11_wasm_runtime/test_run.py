@@ -237,6 +237,52 @@ class ProvenanceTest(unittest.TestCase):
                 RUN.verify_sync(Path(temporary))
 
 
+class RuntimeArchiveTest(unittest.TestCase):
+    def test_prefers_adjacent_wasip2_archive(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            compiler_dir = Path(temporary) / "build"
+            compiler_dir.mkdir()
+            keelc = compiler_dir / "keelc"
+            keelc.touch()
+            adjacent = compiler_dir / "libkeel_rt_wasip2.a"
+            adjacent.touch()
+            (compiler_dir.parent / "lib").mkdir()
+            (compiler_dir.parent / "lib" / "libkeel_rt_wasip2.a").touch()
+            self.assertEqual(RUN.wasm_runtime_archive(keelc), adjacent.resolve())
+
+    def test_finds_packaged_lib_wasip2_archive(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary) / "package"
+            compiler_dir = package / "bin"
+            compiler_dir.mkdir(parents=True)
+            keelc = compiler_dir / "keelc"
+            keelc.touch()
+            packaged = package / "lib" / "libkeel_rt_wasip2.a"
+            packaged.parent.mkdir()
+            packaged.touch()
+            self.assertEqual(RUN.wasm_runtime_archive(keelc), packaged.resolve())
+
+    def test_falls_back_to_native_runtime_archive(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            compiler_dir = Path(temporary) / "build"
+            compiler_dir.mkdir()
+            keelc = compiler_dir / "keelc"
+            keelc.touch()
+            adjacent = compiler_dir / "libkeel_rt.a"
+            adjacent.touch()
+            self.assertEqual(RUN.wasm_runtime_archive(keelc), adjacent.resolve())
+
+    def test_ignores_unrelated_math_archive(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            compiler_dir = Path(temporary) / "build"
+            compiler_dir.mkdir()
+            keelc = compiler_dir / "keelc"
+            keelc.touch()
+            (compiler_dir / "libkeel_rt_math_wasm32.a").touch()
+            with self.assertRaises(FileNotFoundError):
+                RUN.wasm_runtime_archive(keelc)
+
+
 class ParityTest(unittest.TestCase):
     def test_exact_checksum_and_tolerant_math(self):
         b_rows = [
