@@ -15,11 +15,14 @@ enum {
     KEEL_HTTP_TIMED_OUT = -4,
     KEEL_HTTP_IO_FAILED = -5,
     KEEL_HTTP_UNSUPPORTED_ENCODING = -6,
+    KEEL_HTTP_OUT_OF_MEMORY = -7,
 };
 
 /* Creates a serialized, owning connection. With tls > 0 the TLS stream
  * already owns fd. On allocation failure the input stream is closed. */
 int64_t keel_http_wire_open(int64_t fd, int64_t tls, const char* host);
+/* The checked form returns a negative KEEL_HTTP_* error code. */
+int64_t keel_http_wire_try_open(int64_t fd, int64_t tls, const char* host);
 void keel_http_wire_disconnect(int64_t handle);
 void keel_http_wire_destroy(int64_t handle);
 int64_t keel_http_wire_tcp_writer(int64_t handle);

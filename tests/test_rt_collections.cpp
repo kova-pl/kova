@@ -217,6 +217,10 @@ void test_audit_http_wire() {
     keel_rt_audit_oom_arm(0);
     check(!keel_http_wire_open(-1, 0, nullptr) && keel_rt_audit_oom_hits() == 1, "wire open can fail cleanly");
     baseline.check_live("failed wire open leaves no live storage");
+    keel_rt_audit_oom_arm(0);
+    check(keel_http_wire_try_open(-1, 0, nullptr) == KEEL_HTTP_OUT_OF_MEMORY &&
+              keel_rt_audit_oom_hits() == 1, "checked open preserves the allocation error");
+    baseline.check_live("failed checked wire open leaves no live storage");
 
     const std::string request = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 24576\r\n\r\n" +
                                 std::string(24576, 'k');
@@ -237,7 +241,7 @@ void test_audit_http_wire() {
         if (fail_after >= 0) keel_rt_audit_oom_arm(fail_after);
         const char* frame = keel_http_wire_recv(wire, request.size(), 0);
         if (fail_after >= 0) {
-            check(!frame && keel_http_wire_error(wire) == KEEL_HTTP_IO_FAILED && keel_rt_audit_oom_hits() == 1 &&
+            check(!frame && keel_http_wire_error(wire) == KEEL_HTTP_OUT_OF_MEMORY && keel_rt_audit_oom_hits() == 1 &&
                       keel_rt_audit_alloc_total() == before_read.attempts + fail_after + 1,
                   "cold pool allocation and cold or warm read growth fail at the selected attempt");
         } else {
