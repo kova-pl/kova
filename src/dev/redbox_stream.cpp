@@ -163,6 +163,8 @@ std::optional<KviewSourceMap> decode_kview_source_map(std::span<const uint8_t> k
 
     const auto strp = module.section(SectionTag::STRP);
     if (!strp) throw std::runtime_error("missing KVW1 string pool");
+    if (strp->count > strp->length / sizeof(uint32_t))
+        throw std::runtime_error("invalid KVW1 string pool record count");
     KviewCursor string_cursor(strp->bytes);
     std::vector<std::string> strings;
     strings.reserve(strp->count);
