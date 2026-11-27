@@ -69,6 +69,13 @@ const char* keel_json_format_f64(double value, int64_t address) {
     char* out = (char*)(uintptr_t)address;
     char* cursor = out;
     binary64_t input = {.value = value};
+    if (((input.bits >> 52) & 0x7ff) == 0x7ff) {
+        const bool nan = (input.bits & ((UINT64_C(1) << 52) - 1)) != 0;
+        if (!nan && (input.bits >> 63)) *cursor++ = '-';
+        const char* text = nan ? "nan" : "inf";
+        for (int i = 0; i < 4; ++i) cursor[i] = text[i];
+        return out;
+    }
     if (input.bits >> 63) *cursor++ = '-';
     input.bits &= UINT64_MAX >> 1;
     if (!input.bits) {

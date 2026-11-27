@@ -525,6 +525,11 @@ target_link_libraries(keelc_runtime_tests PRIVATE keel_rt)
 keel_enable_warnings(keelc_runtime_tests)
 add_test(NAME keelc_runtime_tests COMMAND keelc_runtime_tests)
 
+add_executable(keelc_rt_wasm_json_tests tests/test_rt_wasm_json.c src/runtime/rt_wasm_json.c)
+target_include_directories(keelc_rt_wasm_json_tests PRIVATE include)
+keel_enable_warnings(keelc_rt_wasm_json_tests)
+add_test(NAME keelc_rt_wasm_json_tests COMMAND keelc_rt_wasm_json_tests)
+
 function(keel_add_runtime_test module)
     set(target keelc_rt_${module}_tests)
     add_executable(${target} tests/test_rt_${module}.cpp)
