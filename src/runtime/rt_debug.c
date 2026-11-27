@@ -37,6 +37,54 @@ _Static_assert(KEEL_CRASH_PACKET_WIRE_SIZE == sizeof(keel_crash_packet_t) + 4,
 _Static_assert(KEEL_CRASH_PACKET_V2_WIRE_SIZE == sizeof(keel_crash_packet_v2_t) + 4,
                "crash packet v2 wire layout");
 
+void keel_sim_chaos_trace(keel_sim_chaos_t* chaos, uint64_t event, uint64_t subject, uint64_t detail) {
+    const uint64_t fields[] = {event, subject, detail};
+    uint64_t hash = chaos->transcript_hash;
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        for (unsigned shift = 0; shift < 64; shift += 8) {
+            hash ^= (fields[i] >> shift) & UINT64_C(0xff);
+            hash *= UINT64_C(1099511628211);
+        }
+    }
+    chaos->transcript_hash = hash;
+    if (chaos->on_event) chaos->on_event(chaos->on_event_arg, event, subject, detail);
+}
+
+void keel_sim_chaos_init(keel_sim_chaos_t* chaos, uint64_t seed) {
+    *chaos = (keel_sim_chaos_t){
+        .rng_state = seed ? seed : UINT64_C(0x517cc1b727220a95),
+        .transcript_hash = UINT64_C(14695981039346656037),
+    };
+    keel_sim_chaos_trace(chaos, KEEL_CHAOS_SEED, seed, 0);
+}
+
+bool keel_sim_chaos_chance(keel_sim_chaos_t* chaos, uint32_t ppm) {
+    if (!ppm) return false;
+    uint64_t x = chaos->rng_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    chaos->rng_state = x;
+    return (x * UINT64_C(0x2545f4914f6cdd1d)) % UINT64_C(1000000) < ppm;
+}
+
+uint64_t keel_sim_chaos_replay_hash(const keel_sim_chaos_t* chaos) {
+    return chaos->transcript_hash;
+}
+
+void keel_sim_chaos_observe(keel_sim_chaos_t* chaos, keel_sim_chaos_observation_t event,
+                           uint64_t subject, uint64_t detail) {
+    switch (event) {
+        case KEEL_SIM_CHAOS_DIRTY_LOCK: ++chaos->dirty_locks; break;
+        case KEEL_SIM_CHAOS_CLEANUP_MISMATCH: ++chaos->cleanup_mismatches; break;
+        case KEEL_SIM_CHAOS_DMA_OR_STACK_VIOLATION: ++chaos->dma_or_stack_violations; break;
+        case KEEL_SIM_CHAOS_TRAP_ISOLATED: ++chaos->traps_isolated; break;
+        case KEEL_SIM_CHAOS_CANCEL_DELIVERED: ++chaos->cancels_delivered; break;
+        case KEEL_SIM_CHAOS_TRACE: break;
+    }
+    keel_sim_chaos_trace(chaos, event, subject, detail);
+}
+
 /* The runtime's native root is initialized lazily. Only consult it after
  * explicit preparation, or when a virtual stack proves a carrier is bound. */
 static atomic_bool native_key_ready;

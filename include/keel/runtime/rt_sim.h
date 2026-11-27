@@ -104,6 +104,65 @@ size_t keel_sim_run_until_idle(keel_sim_universe_t* u);
  * storage is borrowed for the lifetime of the universe. */
 uint64_t keel_sim_trace_hash(const keel_sim_universe_t* u);
 
+typedef struct keel_local_sched keel_local_sched_t;
+typedef void (*keel_sim_chaos_event_fn)(void* arg, uint64_t event, uint64_t subject, uint64_t detail);
+
+typedef struct {
+    uint64_t rng_state;
+    uint64_t transcript_hash;
+    uint64_t dispatches;
+    uint32_t yield_jitter_ppm;
+    uint32_t cancel_ppm;
+    uint32_t quota_trap_ppm;
+    uint32_t budget_trap_ppm;
+    uint32_t lock_contention_ppm;
+    uint64_t leaked_tasks;  /* Admitted tasks that have yet to complete. */
+    uint64_t dirty_locks;
+    uint64_t cleanup_mismatches;
+    uint64_t dma_or_stack_violations;
+    uint64_t traps_isolated;
+    uint64_t cancels_delivered;
+    /* Optional transcript sink for events after initialization. */
+    keel_sim_chaos_event_fn on_event;
+    void* on_event_arg;
+} keel_sim_chaos_t;
+
+/* Probabilities are in parts per million. Initialization disables injection
+ * until the caller sets the knobs. A replay uses the same seed, knobs, and
+ * inputs, with no foreign producers or wall-clock-driven events. */
+void keel_sim_chaos_init(keel_sim_chaos_t* chaos, uint64_t seed);
+uint64_t keel_sim_chaos_replay_hash(const keel_sim_chaos_t* chaos);
+/* The controller is borrowed by one idle owner-thread scheduler. Passing
+ * NULL detaches it. While attached, submit work and deliver wakes on the
+ * owner thread. The controller must outlive the attachment. */
+bool keel_sim_chaos_attach(keel_local_sched_t* sched, keel_sim_chaos_t* chaos);
+
+typedef enum {
+    KEEL_SIM_CHAOS_YIELD_POINT = 1u << 0,
+    KEEL_SIM_CHAOS_CANCEL_POINT = 1u << 1,
+    KEEL_SIM_CHAOS_QUOTA_POINT = 1u << 2,
+    KEEL_SIM_CHAOS_LOCK_POINT = 1u << 3,
+} keel_sim_chaos_point_t;
+
+/* Specify where the running task can yield, receive sticky cancellation,
+ * or trap. Put QUOTA_POINT inside a trap isolation boundary, outside shared
+ * locks. LOCK_POINT lets a contender run while the current task holds a lock. */
+void keel_sim_chaos_checkpoint(unsigned points);
+
+typedef enum {
+    KEEL_SIM_CHAOS_TRACE,
+    KEEL_SIM_CHAOS_DIRTY_LOCK,
+    KEEL_SIM_CHAOS_CLEANUP_MISMATCH,
+    KEEL_SIM_CHAOS_DMA_OR_STACK_VIOLATION,
+    KEEL_SIM_CHAOS_TRAP_ISOLATED,
+    KEEL_SIM_CHAOS_CANCEL_DELIVERED,
+} keel_sim_chaos_observation_t;
+
+/* Record a workload observation using stable IDs and values. Report a
+ * cancellation when the task observes it and a trap after isolate returns. */
+void keel_sim_chaos_observe(keel_sim_chaos_t* chaos, keel_sim_chaos_observation_t event,
+                           uint64_t subject, uint64_t detail);
+
 #ifdef __cplusplus
 }
 #endif

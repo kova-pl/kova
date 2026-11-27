@@ -5,6 +5,7 @@
 #include "keel/runtime/rt_coro.h"
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_mem.h"
+#include "keel/runtime/rt_sim.h"
 
 #if defined(__cplusplus)
 #include <atomic>
@@ -518,6 +519,24 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler);
 keel_exec_rec_t* keel_exec_create_thread(keel_coro_fn_t fn, void* arg);
 void keel_exec_run_thread(keel_exec_rec_t* rec);
 void keel_exec_dispose(keel_exec_rec_t* rec);
+
+typedef enum {
+    KEEL_CHAOS_SEED = 16,
+    KEEL_CHAOS_SPAWN,
+    KEEL_CHAOS_READY,
+    KEEL_CHAOS_DISPATCH,
+    KEEL_CHAOS_SUSPEND,
+    KEEL_CHAOS_COMPLETE,
+    KEEL_CHAOS_QUEUE_JITTER,
+    KEEL_CHAOS_YIELD,
+    KEEL_CHAOS_CANCEL,
+    KEEL_CHAOS_QUOTA,
+    KEEL_CHAOS_BUDGET,
+    KEEL_CHAOS_LOCK,
+} keel_chaos_event_t;
+
+void keel_sim_chaos_trace(keel_sim_chaos_t* chaos, uint64_t event, uint64_t subject, uint64_t detail);
+bool keel_sim_chaos_chance(keel_sim_chaos_t* chaos, uint32_t ppm);
 
 /* Dispatch observations for deterministic race tests. Callbacks run with no
  * carrier locks held. AFTER_RETURN runs on the scheduler with its frame bound.

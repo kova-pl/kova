@@ -1663,12 +1663,277 @@ void test_channel_freeze() {
     keel_mpmc_chan_destroy(channel);
 }
 
+struct ChaosRun {
+    keel_sim_chaos_t control{};
+    keel_local_sched_t* scheduler{};
+    keel_mutex_t lock{};
+    size_t lock_acquisitions{};
+    size_t lock_contentions{};
+    size_t random_cancels{};
+    size_t quota_traps{};
+    size_t budget_traps{};
+    size_t children_done{};
+    bool scope_waiting{};
+};
+
+constexpr size_t chaos_children = 6;
+
+struct ChaosTask {
+    ChaosRun* run;
+    uint64_t id;
+    bool scope_waiter;
+};
+
+struct ChaosCleanup {
+    ChaosTask* task;
+    bool inject_fault;
+    std::array<unsigned, 4> order{};
+    size_t count{};
+};
+
+struct ChaosCleanupEntry {
+    ChaosCleanup* audit;
+    unsigned id;
+};
+
+void chaos_cleanup(void* arg, keel_cleanup_reason_t reason) {
+    auto& entry = *static_cast<ChaosCleanupEntry*>(arg);
+    auto& audit = *entry.audit;
+    auto& control = audit.task->run->control;
+    keel_sim_chaos_observe(&control, KEEL_SIM_CHAOS_TRACE, audit.task->id,
+                           (entry.id << 8) | static_cast<unsigned>(reason));
+    if (audit.count < audit.order.size()) {
+        audit.order[audit.count] = (entry.id << 8) | static_cast<unsigned>(reason);
+    }
+    ++audit.count;
+}
+
+int64_t chaos_isolated_body(void* arg) {
+    auto& audit = *static_cast<ChaosCleanup*>(arg);
+    auto* mark = keel_cleanup_top();
+    keel_cleanup_node_t nodes[4];
+    ChaosCleanupEntry entries[] = {{&audit, 1}, {&audit, 2}, {&audit, 3}, {&audit, 4}};
+    keel_cleanup_push(&nodes[0], KEEL_CLEANUP_KIND_DEFER, chaos_cleanup, &entries[0]);
+    keel_cleanup_push(&nodes[1], KEEL_CLEANUP_KIND_ERRDEFER, chaos_cleanup, &entries[1]);
+    keel_cleanup_push(&nodes[2], KEEL_CLEANUP_KIND_USING, chaos_cleanup, &entries[2]);
+    keel_cleanup_push(&nodes[3], KEEL_CLEANUP_KIND_USING, chaos_cleanup, &entries[3]);
+    keel_cleanup_disarm(&nodes[3]);
+    keel_sim_chaos_checkpoint(KEEL_SIM_CHAOS_YIELD_POINT);
+    if (audit.inject_fault) keel_sim_chaos_checkpoint(KEEL_SIM_CHAOS_QUOTA_POINT);
+    keel_cleanup_unwind_to(mark, KEEL_CLEANUP_NORMAL);
+    return 42;
+}
+
+void chaos_check_cleanup(ChaosTask& task, bool inject_fault) {
+    auto& run = *task.run;
+    ChaosCleanup audit{&task, inject_fault};
+    auto* mark = keel_cleanup_top();
+    keel_trap_info_t trap{};
+    int64_t result = 0;
+    const bool normal = keel_rt_isolate_call(chaos_isolated_body, &audit, nullptr, nullptr, &result, &trap);
+    const auto reason = static_cast<unsigned>(normal ? KEEL_CLEANUP_NORMAL : KEEL_CLEANUP_TRAP);
+    const std::array<unsigned, 4> expected{
+        (3u << 8) | reason, ((normal ? 1u : 2u) << 8) | reason,
+        normal ? 0u : (1u << 8) | reason, 0u,
+    };
+    if (audit.count != (normal ? 2u : 3u) || audit.order != expected || keel_cleanup_top() != mark) {
+        keel_sim_chaos_observe(&run.control, KEEL_SIM_CHAOS_CLEANUP_MISMATCH, task.id, audit.count);
+    }
+    if (normal) {
+        require(result == 42, "chaos normal isolate returned the wrong value");
+    } else {
+        require(inject_fault && trap.kind == KEEL_TRAP_KIND_QUOTA_EXCEEDED,
+                "chaos fault escaped its typed isolation boundary");
+        std::string_view message(trap.message);
+        if (message == "simulation quota exceeded") ++run.quota_traps;
+        else if (message == "simulation budget exhausted") ++run.budget_traps;
+        else require(false, "unexpected chaos trap diagnostic");
+        keel_sim_chaos_observe(&run.control, KEEL_SIM_CHAOS_TRAP_ISOLATED, task.id, trap.kind);
+    }
+}
+
+bool chaos_interruptible_wait(ChaosRun& run, bool prewake) {
+    auto waker = keel_coro_arm_waker();
+    require(waker.target, "chaos task could not arm a wait");
+    if (prewake) keel_waker_wake(waker);
+    else run.scope_waiting = true;
+    bool woke = keel_coro_park_interruptible(waker, 0);
+    keel_coro_disarm_waker(waker);
+    keel_waker_release(waker);
+    return woke;
+}
+
+void* chaos_native_call(void* arg) {
+    auto& task = *static_cast<ChaosTask*>(arg);
+    if (keel_coro_current_stack_limit() || keel_carrier_on_coro_stack()) {
+        keel_sim_chaos_observe(&task.run->control, KEEL_SIM_CHAOS_DMA_OR_STACK_VIOLATION, task.id, 0);
+    }
+    keel_sim_chaos_observe(&task.run->control, KEEL_SIM_CHAOS_TRACE, task.id, 0x400);
+    return arg;
+}
+
+int chaos_child(keel_cancel_state_t*, void* arg, int64_t*) {
+    auto& task = *static_cast<ChaosTask*>(arg);
+    auto& run = *task.run;
+    const auto limit = keel_coro_current_stack_limit();
+    const uint64_t expected_canary = UINT64_C(0x4aa5feedcc99) ^ task.id;
+    volatile uint64_t canary = expected_canary;
+    keel_coro_stack_check(512);
+    chaos_check_cleanup(task, false);
+    chaos_check_cleanup(task, true);
+
+    auto prev_shield = keel_cancel_shield_enter(2 * second_ns);
+    if (run.lock.locked.load()) {
+        ++run.lock_contentions;
+        keel_sim_chaos_observe(&run.control, KEEL_SIM_CHAOS_TRACE, task.id, 0x500);
+    }
+    require(keel_mutex_lock(&run.lock), "chaos task could not acquire cooperative lock");
+    ++run.lock_acquisitions;
+    keel_sim_chaos_checkpoint(KEEL_SIM_CHAOS_LOCK_POINT);
+    keel_mutex_unlock(&run.lock);
+    keel_cancel_shield_leave(prev_shield);
+    if (keel_current_frame()->shared_write_lock_depth) {
+        keel_sim_chaos_observe(&run.control, KEEL_SIM_CHAOS_DIRTY_LOCK, task.id, 0);
+    }
+
+    if (task.scope_waiter) {
+        require(!keel_task_is_canceled() && !chaos_interruptible_wait(run, false) && keel_task_is_canceled(),
+                "scope unwind did not wake its parked sticky-canceled child");
+    } else {
+        bool was_canceled = keel_task_is_canceled();
+        keel_sim_chaos_checkpoint(KEEL_SIM_CHAOS_CANCEL_POINT);
+        run.random_cancels += !was_canceled && keel_task_is_canceled();
+    }
+    if (keel_task_is_canceled()) {
+        require(!chaos_interruptible_wait(run, true), "canceled wait ignored sticky cancellation");
+        prev_shield = keel_cancel_shield_enter(2 * second_ns);
+        require(!keel_task_is_canceled() && chaos_interruptible_wait(run, true),
+                "cancel shield did not permit a prewoken wait");
+        keel_cancel_shield_leave(prev_shield);
+        require(keel_task_is_canceled() && !chaos_interruptible_wait(run, true),
+                "cancel shield erased sticky cancellation");
+        keel_sim_chaos_observe(&run.control, KEEL_SIM_CHAOS_CANCEL_DELIVERED, task.id, 0);
+    }
+
+    if (keel_systemstack_call(chaos_native_call, &task) != &task || canary != expected_canary ||
+        keel_coro_current_stack_limit() != limit) {
+        keel_sim_chaos_observe(&run.control, KEEL_SIM_CHAOS_DMA_OR_STACK_VIOLATION, task.id, 1);
+    }
+#if !defined(_WIN32)
+    if (!limit || reinterpret_cast<uintptr_t>(&canary) < limit) {
+        keel_sim_chaos_observe(&run.control, KEEL_SIM_CHAOS_DMA_OR_STACK_VIOLATION, task.id, 2);
+    }
+#endif
+    ++run.children_done;
+    return 0;
+}
+
+int64_t chaos_parent_body(void* arg) {
+    auto& run = *static_cast<ChaosRun*>(arg);
+    keel_task_scope_guard_t guard;
+    require(keel_task_scope_guard_enter_local(&guard, run.scheduler, 0), "chaos TaskScope enter failed");
+    ChaosTask children[chaos_children];
+    for (size_t i = 0; i < chaos_children; ++i) {
+        children[i] = {&run, i + 1, i == 0};
+        require(keel_task_scope_guard_spawn(&guard, chaos_child, &children[i]) == KEEL_SPAWN_OK,
+                "chaos TaskScope spawn failed");
+    }
+    while (!run.scope_waiting) keel_coro_yield();
+    keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "drain chaos TaskScope during unwind");
+    return 0;
+}
+
+void chaos_parent(void* arg) {
+    auto& run = *static_cast<ChaosRun*>(arg);
+    keel_trap_info_t trap{};
+    require(!keel_rt_isolate_call(chaos_parent_body, arg, nullptr, nullptr, nullptr, &trap) &&
+                trap.kind == KEEL_TRAP_KIND_EXPLICIT_PANIC,
+            "chaos TaskScope trap did not isolate");
+    if (run.children_done != chaos_children || keel_cleanup_top()) {
+        keel_sim_chaos_observe(&run.control, KEEL_SIM_CHAOS_CLEANUP_MISMATCH, 0, run.children_done);
+    }
+    keel_sim_chaos_observe(&run.control, KEEL_SIM_CHAOS_TRAP_ISOLATED, 0, trap.kind);
+}
+
+struct ChaosReplay {
+    std::vector<std::array<uint64_t, 3>> events;
+    std::array<uint64_t, 7> totals;
+};
+
+void save_chaos_event(void* arg, uint64_t event, uint64_t subject, uint64_t detail) {
+    auto& replay = *static_cast<ChaosReplay*>(arg);
+    replay.events.push_back({event, subject, detail});
+}
+
+ChaosReplay run_chaos_seed(uint64_t seed) {
+    ChaosRun run;
+    ChaosReplay replay{};
+    replay.events.reserve(256);
+    keel_mutex_init(&run.lock);
+    keel_sim_chaos_init(&run.control, seed);
+    run.control.on_event = save_chaos_event;
+    run.control.on_event_arg = &replay;
+    run.control.yield_jitter_ppm = 350'000;
+    run.control.cancel_ppm = 400'000;
+    run.control.quota_trap_ppm = 250'000;
+    run.control.budget_trap_ppm = 200'000;
+    run.control.lock_contention_ppm = 650'000;
+    run.scheduler = keel_local_sched_create(0);
+    require(keel_sim_chaos_attach(run.scheduler, &run.control) &&
+                keel_local_sched_spawn(run.scheduler, chaos_parent, &run) == KEEL_SPAWN_OK,
+            "could not start seeded scheduler");
+    require(keel_local_sched_wait_idle(run.scheduler, keel_monotonic_now_ns() + 5 * second_ns),
+            "seeded scheduler did not drain");
+    check_drained(keel_local_sched_stats(run.scheduler), 1 + chaos_children);
+    if (run.lock.locked.load() || run.lock.poisoned.load() || run.lock.cleanup.armed) {
+        keel_sim_chaos_observe(&run.control, KEEL_SIM_CHAOS_DIRTY_LOCK, 0, 0);
+    }
+#if !defined(_WIN32)
+    auto slabs = keel_local_sched_slab_stats(run.scheduler);
+    if (slabs.stack_size != KEEL_CORO_SLAB_SMALL_STACK_SIZE ||
+        !slabs.slab_count || slabs.active_stacks) {
+        keel_sim_chaos_observe(&run.control, KEEL_SIM_CHAOS_DMA_OR_STACK_VIOLATION, 0, 0);
+    }
+#endif
+    require(run.lock_acquisitions == chaos_children && !run.control.leaked_tasks &&
+                !run.control.dirty_locks && !run.control.cleanup_mismatches &&
+                !run.control.dma_or_stack_violations && run.control.cancels_delivered > 0 &&
+                run.control.traps_isolated == 1 + run.quota_traps + run.budget_traps,
+            "seeded scheduler reported an invariant violation");
+    keel_local_sched_destroy(run.scheduler);
+    replay.totals = {keel_sim_chaos_replay_hash(&run.control), run.control.dispatches,
+                     run.control.cancels_delivered, run.random_cancels,
+                     run.quota_traps, run.budget_traps, run.lock_contentions};
+    return replay;
+}
+
+void test_sim_chaos_replay() {
+#if !defined(_WIN32)
+    require(keel_coro_set_slab_stack_size(KEEL_CORO_SLAB_SMALL_STACK_SIZE),
+            "could not enable slab stacks for chaos");
+#endif
+    std::array<uint64_t, 4> coverage{};
+    for (uint64_t seed = 1; seed <= 1000; ++seed) {
+        const auto first = run_chaos_seed(seed);
+        const auto replay = run_chaos_seed(seed);
+        bool matched = first.totals == replay.totals && first.events == replay.events;
+        if (!matched) std::fprintf(stderr, "chaos replay diverged at seed %llu\n",
+                                   static_cast<unsigned long long>(seed));
+        require(matched, "chaos transcript or counters differed on replay");
+        for (size_t i = 0; i < coverage.size(); ++i) coverage[i] += first.totals[i + 3];
+    }
+    require(std::all_of(coverage.begin(), coverage.end(), [](auto count) { return count > 0; }),
+            "chaos seeds missed a cancellation, quota, budget, or lock interleaving");
+    require(keel_coro_set_slab_stack_size(0), "could not restore stack configuration");
+}
+
 } // namespace
 
 int main() {
     test_stack_pool();
     test_slab_stack_scale();
     test_systemstack();
+    test_sim_chaos_replay();
     test_raw_carrier_smoke();
     test_wait_arbitration();
     test_scheduler_deadlines();
