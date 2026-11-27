@@ -144,6 +144,13 @@ std::string canonical_path(const fs::path& path) {
     return result.generic_string();
 }
 
+fs::path repository_root(const std::string& compiler) {
+    auto root = fs::path(compiler).parent_path();
+    while (!fs::is_directory(root / "tests/fixtures") && root.has_parent_path()) root = root.parent_path();
+    require(fs::is_directory(root / "tests/fixtures"), "could not locate repository fixtures from " + compiler);
+    return root;
+}
+
 std::set<std::string> warning_rules(std::string_view json) {
     const auto document = JsonReader(json).read();
     std::set<std::string> rules;
@@ -327,9 +334,7 @@ void test_split_stdlib_import_usage(const std::string& compiler) {
     require(!warning_rules(result.out).contains("unused_imports"),
             "a member re-exported from a split stdlib module must count as a used import: " + result.out);
 
-    auto root = fs::path(compiler).parent_path();
-    while (!fs::is_directory(root / "tests/fixtures") && root.has_parent_path()) root = root.parent_path();
-    require(fs::is_directory(root / "tests/fixtures"), "could not locate repository fixtures from " + compiler);
+    const auto root = repository_root(compiler);
     for (const std::string_view name : {"std_http_sse_test_demo.keel", "std_sync_col_demo.keel",
                                         "std_ux_core_demo.keel"}) {
         const auto fixture = root / "tests/fixtures" / name;
@@ -351,6 +356,14 @@ void test_split_stdlib_import_usage(const std::string& compiler) {
                     "backend demo must not report used split imports as unused: " + backend.out);
         }
     }
+}
+
+void test_stage1_cross_package_generic_static(const std::string& compiler) {
+    const auto main = repository_root(compiler) /
+        "tests/stage1_conformance/wfix_stage1_cross_pkg_generic_static/main.keel";
+    const auto result = run_check(compiler, {main.string()});
+    require(result.code == 0,
+            "a cross-package T::combine[U](...) call must trust the trait contract: " + result.err + result.out);
 }
 
 void test_lint_fix(const std::string& compiler) {
@@ -1281,6 +1294,7 @@ int main(int argc, char** argv) {
     try {
         test_lint_detection_and_exit_codes(compiler);
         test_split_stdlib_import_usage(compiler);
+        test_stage1_cross_package_generic_static(compiler);
         test_lint_fix(compiler);
         test_finding_ids_and_inline_allow(compiler);
         test_baseline_ack_workflow(compiler);
