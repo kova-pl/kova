@@ -1065,6 +1065,8 @@ Response Client::Impl::page(Slice& slice, std::uint64_t lease_id, std::uint32_t 
     const Envelope envelope{build_id, slice.status, &slice.evidence, slice.missing, ttl,
                             "unknown", lease_id};
     std::string cursor;
+    std::optional<Response> terminal;
+    std::size_t terminal_count = 0;
     for (auto count = std::min(rows_per_page, pending);; --count) {
         const auto data = slice_json(slice, slice.offset, count);
         if (ttl && count && count < pending) {
@@ -1079,17 +1081,21 @@ Response Client::Impl::page(Slice& slice, std::uint64_t lease_id, std::uint32_t 
                 return paged;
             }
         }
-        auto result = render(envelope, data, {}, count < pending);
-        if (result.tokens_used <= limit) {
-            // A small continuation cap cannot consume the cursor without making
-            // progress. A first page may legitimately have room only for coverage.
-            if (!count && pending && !slice.cursor.empty()) break;
-            slice.offset = total;
-            slice.remaining -= result.tokens_used;
-            slice.cursor.clear();
-            return result;
+        if (!terminal && (count == pending || slice.cursor.empty())) {
+            auto result = render(envelope, data, {}, count < pending);
+            if (result.tokens_used <= limit) {
+                terminal = std::move(result);
+                terminal_count = count;
+                if (count == pending) break;
+            }
         }
         if (!count) break;
+    }
+    if (terminal) {
+        slice.offset += terminal_count;
+        slice.remaining -= terminal->tokens_used;
+        slice.cursor.clear();
+        return std::move(*terminal);
     }
     // A valid continuation that cannot fit emits zero bytes and leaves the
     // cursor usable with the original remaining balance.

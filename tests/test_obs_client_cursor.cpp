@@ -573,6 +573,10 @@ void test_budget() {
     std::size_t samples = inspect(page, budget).at("data").at("correlated").items().size();
     while (!page.cursor.empty()) {
         page = client.causal_slice(lease_id, tag, budget * 100, page.cursor);
+        if (page.status == Status::denied) {
+            check(page.json.empty(), "exhausted cumulative budget emitted a continuation");
+            break;
+        }
         const auto json = inspect(page, budget - total);
         check(json.at("coverage").at("window").at("start_mono_ns").number<unsigned>() == 100 &&
               json.at("coverage").at("window").at("end_mono_ns").number<unsigned>() == 10'000,
@@ -587,6 +591,44 @@ void test_budget() {
     check(client.causal_slice(lease_id, tag, budget * 100, first_cursor).status == Status::denied &&
           client.causal_slice(lease_id, tag, budget * 100).status == Status::denied,
           "replayed cursor or restarted slice reset the original budget");
+}
+
+void test_smaller_continuation_cap() {
+    TempDirectory temp;
+    const auto audit = temp.path / "audit.jsonl";
+    Peer peer(audit);
+    peer.evidence.shards.clear();
+    peer.evidence.dropped = 0;
+    peer.evidence.events = {event(100, 999, tag, static_cast<EventKind>(10), 0, 0)};
+    for (unsigned index = 0; index < 35; ++index) {
+        peer.evidence.events.push_back(event(101 + index, 900 + index, tag + 1,
+                                             static_cast<EventKind>(10), 0, 0));
+    }
+    Client client(peer, fixture_credentials(), audit);
+    check(client.open_lease({10, instructions}, 20'000, key).status == Status::ok, "lease setup failed");
+    constexpr std::size_t budget = 10'000;
+    const auto first = client.causal_slice(lease_id, tag, budget);
+    const auto first_json = inspect(first, budget);
+    const auto& rows = first_json.at("data").at("correlated");
+    check(rows.items().size() == 32 && !first.cursor.empty(), "fixture did not leave three rows pending");
+    const auto row_size = rows.items().front().source.size();
+    // Match a two-row terminal response but leave too little room for its cursor.
+    const auto two_row_cap = first.tokens_used - 30 * (row_size + 1) - 7;
+    const auto second = client.causal_slice(lease_id, tag, two_row_cap, first.cursor);
+    const auto second_json = inspect(second, two_row_cap);
+    const auto& resumed = second_json.at("data").at("correlated").items();
+    check(resumed.size() == 1 && resumed.front().at("entity_id").number<unsigned>() == 932 &&
+          !second.cursor.empty(), "smaller continuation cap discarded pending evidence");
+
+    const auto blocked = client.causal_slice(lease_id, tag, two_row_cap - row_size - 1, second.cursor);
+    check(blocked.status == Status::denied && blocked.json.empty(), "terminal truncation consumed the cursor");
+    const auto last = client.causal_slice(lease_id, tag, budget, second.cursor);
+    const auto last_json = inspect(last, budget - first.tokens_used - second.tokens_used);
+    const auto& remaining = last_json.at("data").at("correlated").items();
+    check(last.cursor.empty() && remaining.size() == 2 &&
+          remaining[0].at("entity_id").number<unsigned>() == 933 &&
+          remaining[1].at("entity_id").number<unsigned>() == 934,
+          "retry lost or repeated rows after an undersized continuation");
 }
 
 void test_audit_denial() {
@@ -825,6 +867,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         {"stalled worker summary", test_stale_worker},
         {"progressive disclosure and causal edges", test_funnel},
         {"complete and cumulative token budget", test_budget},
+        {"smaller continuation token cap", test_smaller_continuation_cap},
         {"fail-closed audit", test_audit_denial},
         {"expired lease reply and replay", test_expired_lease_reply},
         {"runtime ring poll fallback", test_stub_ring_fallback},
