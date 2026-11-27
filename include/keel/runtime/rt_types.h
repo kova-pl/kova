@@ -65,6 +65,7 @@ const uint8_t* keel_gbytes_data(const keel_german_bytes_t* b);
  * Access and edits to a packet must be serialized by its owner. */
 typedef int64_t keel_cold_err_t;
 keel_cold_err_t keel_cold_err_new(const char* code, const char* msg);
+keel_cold_err_t keel_cold_err_from_report(const char* code, const char* msg, const char* context);
 keel_cold_err_t keel_cold_err_context(keel_cold_err_t h, const char* code, const char* msg);
 keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const char* key, const char* val, bool opaque);
 const char* keel_cold_err_code(keel_cold_err_t h);

@@ -322,18 +322,37 @@ static void cold_err_copy_pair(char* dst, const char* first, const char* second,
     *out_second = memcpy(dst + count, second, strlen(second) + 1);
 }
 
-keel_cold_err_t keel_cold_err_new(const char* code, const char* msg) {
+keel_cold_err_t keel_cold_err_from_report(const char* code, const char* msg, const char* context) {
     if (!code) code = "";
     if (!msg) msg = "";
     size_t size = cold_err_record_size(sizeof(cold_err_packet_t), code, msg);
     if (!size) return 0;
-    cold_err_packet_t* packet = cold_err_alloc(NULL, size);
+    size_t context_size = context && *context ? strlen(context) + 1 : 0;
+    if (context_size && (size > SIZE_MAX - sizeof(cold_err_field_t) ||
+                         context_size > SIZE_MAX - size - sizeof(cold_err_field_t))) {
+        keel_trap("cold error size overflow");
+        return 0;
+    }
+    size_t extra = context_size ? sizeof(cold_err_field_t) + context_size : 0;
+    cold_err_packet_t* packet = cold_err_alloc(NULL, size + extra);
     if (!packet) return 0;
     packet->root = (cold_err_view_t){.packet = packet, .depth = 1};
-    cold_err_copy_pair((char*)(packet + 1), code, msg,
-                       &packet->root.frame.code, &packet->root.frame.message);
+    char* text = (char*)(packet + 1);
+    if (context_size) {
+        cold_err_field_t* field = (void*)text;
+        char* value = (char*)(field + 1);
+        memcpy(value, context, context_size);
+        *field = (cold_err_field_t){.key = "", .value = value, .opaque = true};
+        packet->root.frame.fields = field;
+        text = value + context_size;
+    }
+    cold_err_copy_pair(text, code, msg, &packet->root.frame.code, &packet->root.frame.message);
     atomic_fetch_add_explicit(&cold_err_live, 1, memory_order_relaxed);
     return (keel_cold_err_t)(intptr_t)&packet->root;
+}
+
+keel_cold_err_t keel_cold_err_new(const char* code, const char* msg) {
+    return keel_cold_err_from_report(code, msg, NULL);
 }
 
 keel_cold_err_t keel_cold_err_context(keel_cold_err_t h, const char* code, const char* msg) {

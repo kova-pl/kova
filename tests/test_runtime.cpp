@@ -278,6 +278,7 @@ void test_cold_error_packet() {
     char* temporary = keel_rt_alloc_cstr(std::strlen(message));
     std::strcpy(temporary, message);
     auto root = keel_cold_err_new("ROOT", temporary);
+    auto report = keel_cold_err_from_report("REPORT", "invalid input", temporary);
     auto field = keel_cold_err_with_field(root, "phase", temporary, false);
     auto error = keel_cold_err_context(field, "OUTER", "failed");
     auto branch = keel_cold_err_with_field(root, "", "x=a, b", true);
@@ -285,7 +286,11 @@ void test_cold_error_packet() {
     keel_mem_pop();
     keel_chunk_mgr_dispose(scratch);
 
-    check(keel_cold_err_live_count() == 1, "error views share one cold packet");
+    check(keel_cold_err_live_count() == 2, "error views share one cold packet per error");
+    check(std::strcmp(keel_cold_err_format_chain(report),
+                      "[ROOT] invalid input (message materialized inside scratch)") == 0,
+          "report payload is copied directly into the cold packet");
+    keel_cold_err_free(report);
     check(std::strcmp(keel_cold_err_code(error), "OUTER") == 0 &&
               std::strcmp(keel_cold_err_message(error), "failed") == 0 &&
               std::strcmp(keel_cold_err_root_code(error), "ROOT") == 0 &&
