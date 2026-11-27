@@ -580,6 +580,10 @@ if(KEEL_ENABLE_VIEW_BACKEND)
     target_link_libraries(keel_view_wire_tests PRIVATE keel_view_backend)
     keel_enable_warnings(keel_view_wire_tests)
     add_test(NAME keel_view_wire_tests COMMAND keel_view_wire_tests)
+    add_test(NAME keel_stage1_ui_views
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_ui_views.py"
+                "${_keel_public_exe}" "$<TARGET_FILE:keel_view_wire_tests>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance")
 
     add_executable(keel_view_ssr_html_tests tests/test_view_ssr_html.cpp)
     target_link_libraries(keel_view_ssr_html_tests PRIVATE keel_view_backend)
