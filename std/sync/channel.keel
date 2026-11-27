@@ -50,11 +50,12 @@ fn share_for_task(handle: i64, kind: i64) -> i64 {
     return token
 }
 
-// All task arguments below are borrowed tokens. The creator must destroy
-struct ChannelTag {}
+// Native select reads Channel.handle directly as an ABI word.
+type ChannelWord = i64
 
+// Task arguments are borrowed tokens. Only the owner destroys the channel.
 pub struct Channel {
-    handle: OpaqueHandle[ChannelTag],
+    handle: ChannelWord,
     owned: bool,
 }
 
@@ -62,11 +63,11 @@ impl Channel {
     pub fn create(capacity: i64) -> Channel {
         let handle = unsafe { keel_vthread_chan_create(capacity) }
         assert_eq(if handle != 0 { 1 } else { 0 }, 1)
-        return Channel { handle: OpaqueHandle[ChannelTag].from_raw(handle), owned: true }
+        return Channel { handle: handle, owned: true }
     }
 
     pub fn task_arg(self) -> i64 {
-        return share_for_task(self.handle.raw(), 1)
+        return share_for_task(self.handle, 1)
     }
 
     pub fn from_task_arg(token: i64) -> Option[Channel] {
@@ -74,17 +75,17 @@ impl Channel {
         if handle == 0 {
             return None
         }
-        return Some(Channel { handle: OpaqueHandle[ChannelTag].from_raw(handle), owned: false })
+        return Some(Channel { handle: handle, owned: false })
     }
 
     pub fn send(self, value: i64) -> Result[void, SyncErr] {
-        return wait_result(unsafe { keel_sync_chan_send(self.handle.raw(), value) })
+        return wait_result(unsafe { keel_sync_chan_send(self.handle, value) })
     }
 
     pub fn recv(self) -> Result[i64, SyncErr] {
         let slot = unsafe { keel_vthread_slot_create() }
         defer { unsafe { keel_vthread_slot_destroy(slot) } }
-        let status = unsafe { keel_sync_chan_recv(self.handle.raw(), slot) }
+        let status = unsafe { keel_sync_chan_recv(self.handle, slot) }
         if status == 1 {
             return Ok(unsafe { keel_vthread_slot_value(slot) })
         }
@@ -94,19 +95,19 @@ impl Channel {
     pub fn try_recv(self) -> Option[i64] {
         let slot = unsafe { keel_vthread_slot_create() }
         defer { unsafe { keel_vthread_slot_destroy(slot) } }
-        if unsafe { keel_vthread_chan_try_recv(self.handle.raw(), slot) } == 1 {
+        if unsafe { keel_vthread_chan_try_recv(self.handle, slot) } == 1 {
             return Some(unsafe { keel_vthread_slot_value(slot) })
         }
         return None
     }
 
     pub fn close(self) -> void {
-        unsafe { keel_vthread_chan_close(self.handle.raw()) }
+        unsafe { keel_vthread_chan_close(self.handle) }
     }
 
     pub fn destroy(self) -> void {
         assert_eq(if self.owned { 1 } else { 0 }, 1)
-        unsafe { keel_sync_chan_destroy(self.handle.raw()) }
+        unsafe { keel_sync_chan_destroy(self.handle) }
     }
 }
 
@@ -123,7 +124,7 @@ impl [T] ChannelOf[T] {
 
     pub fn send(self, value: T) -> Result[void, SyncErr] {
         let slot = __keel_channel_pack[T](value)
-        let status = unsafe { keel_sync_chan_send(self.raw.handle.raw(), slot) }
+        let status = unsafe { keel_sync_chan_send(self.raw.handle, slot) }
         if status != 1 {
             __keel_channel_discard[T](slot)
         }
@@ -133,7 +134,7 @@ impl [T] ChannelOf[T] {
     pub fn recv(self) -> Result[T, SyncErr] {
         let slot = unsafe { keel_vthread_slot_create() }
         defer { unsafe { keel_vthread_slot_destroy(slot) } }
-        let status = unsafe { keel_sync_chan_recv(self.raw.handle.raw(), slot) }
+        let status = unsafe { keel_sync_chan_recv(self.raw.handle, slot) }
         if status == 1 {
             return Ok(__keel_channel_unpack[T](unsafe { keel_vthread_slot_value(slot) }))
         }
@@ -143,7 +144,7 @@ impl [T] ChannelOf[T] {
     pub fn try_recv(self) -> Option[T] {
         let slot = unsafe { keel_vthread_slot_create() }
         defer { unsafe { keel_vthread_slot_destroy(slot) } }
-        if unsafe { keel_vthread_chan_try_recv(self.raw.handle.raw(), slot) } == 1 {
+        if unsafe { keel_vthread_chan_try_recv(self.raw.handle, slot) } == 1 {
             return Some(__keel_channel_unpack[T](unsafe { keel_vthread_slot_value(slot) }))
         }
         return None
@@ -158,7 +159,7 @@ impl [T] ChannelOf[T] {
             self.raw.close()
             let slot = unsafe { keel_vthread_slot_create() }
             defer { unsafe { keel_vthread_slot_destroy(slot) } }
-            while unsafe { keel_vthread_chan_try_recv(self.raw.handle.raw(), slot) } == 1 {
+            while unsafe { keel_vthread_chan_try_recv(self.raw.handle, slot) } == 1 {
                 __keel_channel_discard[T](unsafe { keel_vthread_slot_value(slot) })
             }
         }
