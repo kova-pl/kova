@@ -1236,6 +1236,207 @@ std::string bounded_read(keel_fs_t fs, std::string_view path) {
     return {reinterpret_cast<const char*>(buffer.data()), n};
 }
 
+void test_linear_io_native() {
+    FsFixture fixture;
+    auto path = fixture.root / "linear-io.bin";
+#if defined(_WIN32)
+    auto file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                            CREATE_NEW, FILE_FLAG_OVERLAPPED, nullptr);
+    require(file != INVALID_HANDLE_VALUE, "create overlapped file");
+    auto fd = reinterpret_cast<intptr_t>(file);
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    auto page_size = static_cast<size_t>(info.dwPageSize);
+#else
+    auto fd = open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+    require(fd >= 0, "create positional I/O file");
+    auto page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+#endif
+    auto* loop = keel_io_loop_create();
+    require(loop, "create native linear I/O loop");
+#if defined(_WIN32)
+    require(keel_io_loop_backend(loop) == KEEL_IO_BACKEND_IOCP, "use IOCP for overlapped file");
+#elif defined(__linux__)
+    require(keel_io_loop_backend(loop) == KEEL_IO_BACKEND_IO_URING ||
+            keel_io_loop_backend(loop) == KEEL_IO_BACKEND_EPOLL, "select io_uring or epoll fallback");
+#else
+    require(keel_io_loop_backend(loop) == KEEL_IO_BACKEND_KQUEUE, "use kqueue for positional file I/O");
+#endif
+
+    auto* buf = keel_iobuf_alloc(reactor_payload.size());
+    auto* data = keel_iobuf_data(buf);
+    require(data && reinterpret_cast<uintptr_t>(data) % page_size == 0, "allocate page-aligned DMA buffer");
+    auto* identity = buf;
+    std::memcpy(data, reactor_payload.data(), reactor_payload.size());
+
+    auto narrow = keel_cap_push_attenuated({KEEL_CAP_FS_READ});
+    require(!keel_io_submit_write(loop, fd, &buf, 4) && buf == identity,
+            "denied I/O leaves the buffer with its owner");
+    keel_cap_pop(narrow);
+    auto* write = keel_io_submit_write(loop, fd, &buf, 4);
+    require(write && !buf && keel_iobuf_state(identity) == KEEL_IOBUF_IN_FLIGHT_KERNEL &&
+            !keel_iobuf_data(identity) && !keel_iobuf_free(identity), "submission consumes exclusive buffer ownership");
+    keel_io_result_t result{};
+    require(keel_io_await_inflight(write, &result, &buf) == KEEL_IO_OK && result.error == KEEL_IO_OK &&
+            result.transferred == reactor_payload.size() && buf == identity, "await returns buffer after original write CQE");
+    require(keel_iobuf_state(buf) == KEEL_IOBUF_OWNED_USER, "completed write returns user ownership");
+    std::memset(keel_iobuf_data(buf), 0, keel_iobuf_size(buf));
+
+    auto* read = keel_io_submit_read(loop, fd, &buf, 4);
+    require(read && !buf && keel_io_await_inflight(read, &result, &buf) == KEEL_IO_OK &&
+            result.error == KEEL_IO_OK && result.transferred == reactor_payload.size() && buf == identity &&
+            std::memcmp(keel_iobuf_data(buf), reactor_payload.data(), result.transferred) == 0,
+            "read completion returns bytes from the requested offset");
+
+    read = keel_io_submit_read(loop, fd, &buf, 1024);
+    require(read && keel_io_await_inflight(read, &result, &buf) == KEEL_IO_OK &&
+            result.error == KEEL_IO_EOF && !result.transferred && buf == identity,
+            "EOF completion also returns its buffer");
+    read = keel_io_submit_read(loop, fd, &buf, 4);
+    require(read && !buf, "submit read before releasing caller descriptor");
+#if defined(_WIN32)
+    CloseHandle(file);
+#else
+    close(fd);
+#endif
+    keel_io_cancel_inflight(read);
+    require(keel_io_loop_destroy(loop) && !keel_iobuf_live_count(), "native shutdown drains canceled file I/O");
+}
+
+void test_linear_io_simulated() {
+    auto* loop = keel_io_loop_create_simulated();
+    require(loop, "create simulated completion loop");
+    auto* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    require(arena, "create arena for invalid buffer submission");
+    auto ref = keel_chunk_mgr_alloc(arena, 64);
+    require(ref.ptr, "allocate island pointer");
+    auto* forged = static_cast<keel_iobuf_t*>(ref.ptr);
+    require(!keel_io_submit_read(loop, -1, &forged, 0) && forged == ref.ptr && !keel_iobuf_free(forged),
+            "reject an island pointer without consuming it as IoBuf");
+    keel_chunk_mgr_dispose(arena);
+
+    auto* buf = keel_iobuf_alloc(64);
+    auto* observed = buf;
+    auto* bytes = static_cast<uint8_t*>(keel_iobuf_data(buf));
+    require(bytes, "allocate delayed completion buffer");
+    bytes[0] = 42;
+    auto* read = keel_io_submit_read(loop, -1, &buf, 0);
+    auto id = keel_io_inflight_id(read);
+    require(read && !buf && !keel_io_loop_destroy(loop), "loop refuses shutdown while user owns an operation");
+    keel_io_cancel_inflight(read);
+    require(keel_iobuf_state(observed) == KEEL_IOBUF_ORPHANED_AWAITING_CQE &&
+            keel_io_orphan_count(loop) == 1 && keel_iobuf_live_count() == 1 &&
+            bytes[0] == 42 && !keel_iobuf_data(observed) && !keel_iobuf_free(observed),
+            "orphan retains its buffer with no user access until original CQE");
+    require(!keel_io_sim_post_cqe(loop, 0, {0, KEEL_IO_OK}) && !keel_io_reap_orphans(loop) &&
+            !keel_io_loop_destroy(loop), "cancel acknowledgment cannot retire the original operation");
+
+    struct TrapIo {
+        keel_io_loop_t* loop;
+        uint64_t id;
+    } trap_io{loop, 0};
+    keel_trap_info_t trap{};
+    auto* mark = keel_cleanup_top();
+    require(!keel_rt_isolate_call(+[](void* arg) -> int64_t {
+        auto& s = *static_cast<TrapIo*>(arg);
+        auto* buf = keel_iobuf_alloc(64);
+        auto* io = keel_io_submit_write(s.loop, -1, &buf, 0);
+        require(io && !buf && keel_cleanup_top()->kind == KEEL_CLEANUP_KIND_USING, "arm I/O using cleanup");
+        s.id = keel_io_inflight_id(io);
+        keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "trap while I/O is pending");
+        return 0;
+    }, &trap_io, nullptr, nullptr, nullptr, &trap) && trap.kind == KEEL_TRAP_KIND_EXPLICIT_PANIC &&
+            keel_cleanup_top() == mark && keel_io_orphan_count(loop) == 2 && keel_iobuf_live_count() == 2,
+            "trap moves the operation to the orphan table and restores cleanup_top");
+    require(keel_io_sim_post_cqe(loop, trap_io.id, {0, KEEL_IO_CANCELED}) &&
+            !keel_io_sim_post_cqe(loop, trap_io.id, {0, KEEL_IO_CANCELED}) && keel_io_reap_orphans(loop) == 1 &&
+            keel_io_orphan_count(loop) == 1 && keel_iobuf_live_count() == 1 && bytes[0] == 42,
+            "an out-of-order CQE only retires its matching orphan");
+    require(keel_io_sim_post_cqe(loop, id, {1, KEEL_IO_OK}) && keel_iobuf_live_count() == 1 &&
+            keel_io_reap_orphans(loop) == 1 && !keel_iobuf_live_count(),
+            "a successful original completion also retires a canceled operation");
+
+    buf = keel_iobuf_alloc(64);
+    read = keel_io_submit_read(loop, -1, &buf, 0);
+    auto later = keel_io_inflight_id(read);
+    require(read && !keel_io_sim_post_cqe(loop, id, {0, KEEL_IO_CANCELED}) &&
+            keel_io_sim_post_cqe(loop, later, {1, KEEL_IO_OK}) && !keel_io_reap_orphans(loop),
+            "a recycled table slot ignores the former operation's CQE");
+    keel_io_cancel_inflight(read);
+    require(keel_io_reap_orphans(loop) == 1 && !keel_iobuf_live_count() && keel_io_loop_destroy(loop),
+            "cancel after the original CQE retires immediately");
+}
+
+void test_linear_io_await_cancellation() {
+    struct AwaitIo {
+        keel_io_loop_t* loop;
+        keel_exec_rec_t* exec = nullptr;
+        uint64_t id = 0;
+        std::binary_semaphore parking{0};
+    } state{keel_io_loop_create_simulated()};
+    auto* scheduler = keel_ws_sched_create(1, 4);
+    require(state.loop && scheduler, "create canceled await test domain");
+    require(keel_ws_sched_spawn(scheduler, +[](void* arg) {
+        auto& state = *static_cast<AwaitIo*>(arg);
+        state.exec = keel_task_current_exec();
+        auto* buf = keel_iobuf_alloc(64);
+        auto* read = keel_io_submit_read(state.loop, -1, &buf, 0);
+        require(read && !buf, "submit delayed read");
+        state.id = keel_io_inflight_id(read);
+        keel_carrier_set_switch_observer(before_park, &state.parking);
+        keel_io_result_t result{};
+        require(keel_io_await_inflight(read, &result, &buf) == KEEL_IO_CANCELED && !buf,
+                "sticky task cancellation interrupts await without returning the buffer");
+        keel_carrier_set_switch_observer(nullptr, nullptr);
+        buf = keel_iobuf_alloc(64);
+        require(buf && !keel_io_submit_read(state.loop, -1, &buf, 0) && keel_iobuf_free(buf),
+                "canceled task cannot submit another operation");
+    }, &state) == KEEL_SPAWN_OK, "spawn awaiter");
+    require(state.parking.try_acquire_for(4s), "await parks the carrier");
+    keel_task_cancel_exec(state.exec);
+    require(keel_ws_sched_wait_idle(scheduler, keel_monotonic_now_ns() + 4 * second_ns) &&
+            keel_io_orphan_count(state.loop) == 1 && keel_iobuf_live_count() == 1,
+            "canceled await leaves the original operation in the orphan table");
+    require(keel_io_sim_post_cqe(state.loop, state.id, {0, KEEL_IO_CANCELED}) &&
+            keel_io_reap_orphans(state.loop) == 1 && !keel_iobuf_live_count() && keel_io_loop_destroy(state.loop),
+            "canceled await reaps the buffer on the original CQE");
+    keel_ws_sched_destroy(scheduler);
+}
+
+void test_linear_io_backpressure() {
+    auto* loop = keel_io_loop_create_simulated();
+    require(loop, "create completion loop for admission test");
+    std::array<uint64_t, 128> orphans{};
+    size_t admitted = 0;
+    for (; admitted < orphans.size(); ++admitted) {
+        auto* buf = keel_iobuf_alloc(64);
+        require(buf, "allocate buffer for admission test");
+        auto* read = keel_io_submit_read(loop, -1, &buf, 0);
+        if (!read) {
+            require(buf && keel_iobuf_free(buf), "backpressure leaves rejected buffer with caller");
+            break;
+        }
+        require(!buf, "successful admission consumes buffer");
+        orphans[admitted] = keel_io_inflight_id(read);
+        keel_io_cancel_inflight(read);
+    }
+    require(admitted && admitted < orphans.size() && keel_io_orphan_count(loop) == admitted &&
+            keel_iobuf_live_count() == admitted, "orphans retain their admission credits until original CQEs");
+    for (size_t i = 0; i < admitted; ++i) {
+        require(keel_io_sim_post_cqe(loop, orphans[i], {0, KEEL_IO_CANCELED}), "post matching completion at capacity");
+    }
+    require(keel_io_reap_orphans(loop) == admitted && !keel_iobuf_live_count(), "reap every slot at capacity");
+    auto* buf = keel_iobuf_alloc(64);
+    auto* read = keel_io_submit_read(loop, -1, &buf, 0);
+    require(read && keel_io_sim_post_cqe(loop, keel_io_inflight_id(read), {0, KEEL_IO_OTHER}) &&
+            keel_io_reap_orphans(loop) == 0, "reclaimed slots can admit a new request");
+    keel_io_result_t result{};
+    require(keel_io_await_inflight(read, &result, &buf) == KEEL_IO_OK && result.error == KEEL_IO_OTHER &&
+            buf && keel_iobuf_free(buf) && !keel_iobuf_live_count() && keel_io_loop_destroy(loop),
+            "an I/O error completion returns buffer ownership");
+}
+
 void test_fs_attenuation() {
     FsFixture fixture;
     const auto path = path_view("file");
@@ -1624,6 +1825,10 @@ void test_osfs_failed_write_cleans_up() {
 int main() {
     test_attenuation_cap();
     test_hierarchical_budget();
+    test_linear_io_native();
+    test_linear_io_simulated();
+    test_linear_io_await_cancellation();
+    test_linear_io_backpressure();
 #if !defined(_WIN32)
     test_osfs_temp_entry_identity();
     test_osfs_failed_write_cleans_up();

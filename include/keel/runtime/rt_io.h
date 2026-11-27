@@ -24,6 +24,72 @@ typedef enum {
     KEEL_IO_OTHER = 10,
 } keel_io_err_t;
 
+typedef struct keel_iobuf keel_iobuf_t;
+typedef struct keel_inflight_io keel_inflight_io_t;
+typedef struct keel_io_loop keel_io_loop_t;
+
+typedef enum {
+    KEEL_IOBUF_OWNED_USER,
+    KEEL_IOBUF_IN_FLIGHT_KERNEL,
+    KEEL_IOBUF_ORPHANED_AWAITING_CQE,
+    KEEL_IOBUF_FREED,
+} keel_iobuf_state_t;
+
+typedef struct {
+    size_t transferred;
+    keel_io_err_t error;
+} keel_io_result_t;
+
+typedef enum {
+    KEEL_IO_BACKEND_EPOLL,
+    KEEL_IO_BACKEND_IO_URING,
+    KEEL_IO_BACKEND_KQUEUE,
+    KEEL_IO_BACKEND_IOCP,
+    KEEL_IO_BACKEND_SIMULATED,
+} keel_io_backend_t;
+
+/* Only runtime-allocated buffers can be submitted. A data borrow ends at
+ * submission or free. The state accessor is intended for diagnostics. */
+keel_iobuf_t* keel_iobuf_alloc(size_t size);
+bool keel_iobuf_free(keel_iobuf_t* buf);
+void* keel_iobuf_data(keel_iobuf_t* buf);
+size_t keel_iobuf_size(const keel_iobuf_t* buf);
+keel_iobuf_state_t keel_iobuf_state(const keel_iobuf_t* buf);
+size_t keel_iobuf_live_count(void);
+
+keel_io_loop_t* keel_io_loop_create(void);
+keel_io_backend_t keel_io_loop_backend(const keel_io_loop_t* loop);
+/* Call after consuming all user-owned in-flight handles and excluding new
+ * API calls. Waits for orphan completions. Returns false if user handles or
+ * uncompleted simulated requests still exist. */
+bool keel_io_loop_destroy(keel_io_loop_t* loop);
+
+/* Positional I/O on a regular file. On Windows, fd is an overlapped HANDLE
+ * with ordinary IOCP notification, used exclusively with this completion
+ * port. The loop retains its own reference to the descriptor. Null return
+ * leaves *buf owned by the caller. Success moves *buf and sets it to NULL.
+ * The resulting handle belongs to this execution's cleanup chain. */
+keel_inflight_io_t* keel_io_submit_read(keel_io_loop_t* loop, intptr_t fd, keel_iobuf_t** buf, uint64_t offset);
+keel_inflight_io_t* keel_io_submit_write(keel_io_loop_t* loop, intptr_t fd, keel_iobuf_t** buf, uint64_t offset);
+
+/* Await and cancel consume the handle on its owning execution. A successful
+ * wait returns the operation's result (including I/O errors) and the buffer.
+ * An interrupted wait cancels and returns no buffer. A submitted write may
+ * still take effect after cancellation. Outputs are required. */
+keel_io_err_t keel_io_await_inflight(keel_inflight_io_t* io, keel_io_result_t* out_res, keel_iobuf_t** out_iobuf);
+void keel_io_cancel_inflight(keel_inflight_io_t* io);
+
+size_t keel_io_orphan_count(keel_io_loop_t* loop);
+/* Dispatches any queued simulated completions and reports the orphans reaped
+ * since the last call. Native loops also dispatch on their driver threads. */
+size_t keel_io_reap_orphans(keel_io_loop_t* loop);
+
+/* Deterministic completion source for runtime tests and simulation. It does
+ * not use fd. Posting a CQE does not dispatch it until the next reap. */
+keel_io_loop_t* keel_io_loop_create_simulated(void);
+uint64_t keel_io_inflight_id(const keel_inflight_io_t* io);
+bool keel_io_sim_post_cqe(keel_io_loop_t* loop, uint64_t id, keel_io_result_t result);
+
 // Partial-transfer progress error (std.io.TransferErr)
 typedef struct {
     size_t transferred;
