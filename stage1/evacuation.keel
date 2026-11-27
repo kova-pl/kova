@@ -85,7 +85,14 @@ fn evacuation_copy(st: CompilerState, pos: i64, ty: i64, value: String) -> Strin
             " (if (bin == (var " ++ copied ++ ") (int 0)) (block (expr (call keel_trap (str \"byte evacuation failed\")))))" ++
             " (tail (struct " ++ name ++ " handle=(var " ++ copied ++ ")))))"
     }
-    if frontend_hir_kind(st, ty) == HIR_TY_VEC {
+    let hir_kind = frontend_hir_kind(st, ty)
+    if hir_kind == HIR_TY_VEC {
+        let name = aggregate_base_name(st, ty)
+        // The heaps store their entries in Vec fields. Copy those fields to
+        // preserve their ordering and the priority queue's direction flag.
+        if str_eq(name, "PriorityQueue") || str_eq(name, "MinHeap") || str_eq(name, "MaxHeap") {
+            return evacuate_record(st, pos, ty, value)
+        }
         return evacuate_collection(st, pos, ty, value)
     }
     let kind = aggregate_kind(st, ty)
@@ -93,7 +100,7 @@ fn evacuation_copy(st: CompilerState, pos: i64, ty: i64, value: String) -> Strin
         return evacuate_wrapper(st, pos, ty, value)
     }
     if kind == AGG_ENUM { return evacuate_enum(st, pos, ty, value) }
-    if frontend_hir_kind(st, ty) == HIR_TY_STRUCT {
+    if hir_kind == HIR_TY_STRUCT {
         return evacuate_record(st, pos, ty, value)
     }
     report_error_at(st, pos, "E0905", "evacuation lacks a copy operation for " ++ type_name(st, ty))
@@ -189,10 +196,13 @@ fn evacuate_collection(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     let result = ty_to_kir(st, ty)
     let args = aggregate_arguments(st, ty)
     let elem = ivec_get(args, 0)
-    let map = declaration_in_package(st, ty, "std.collections", "HashMap")
+    let name = aggregate_base_name(st, ty)
+    let map = str_eq(name, "HashMap")
+    let bounded = str_eq(name, "BoundedVec")
     let mut operation = "insert"
-    if declaration_in_package(st, ty, "std.collections", "Vec") { operation = "push" }
-    if declaration_in_package(st, ty, "std.collections", "Deque") { operation = "push_back" }
+    if str_eq(name, "Vec") { operation = "push" }
+    if str_eq(name, "Deque") { operation = "push_back" }
+    if bounded { operation = "try_push" }
     let create = container_method(st, pos, input, ty, "with_capacity")
     let length = container_method(st, pos, input, ty, "iter_len")
     let get = container_method(st, pos, input, ty, "iter_get")
@@ -202,6 +212,9 @@ fn evacuate_collection(st: CompilerState, pos: i64, ty: i64, value: String) -> S
         return value
     }
     let size = container_call(st, length, input, "")
+    let capacity = if bounded {
+        "(field " ++ input ++ " max_len " ++ i64_text(lookup_member(st, ty, "max_len")) ++ ")"
+    } else { size }
     let item = container_call(st, get, input, " " ++ index)
     let mut loop = ""
     let mut copied = ""
@@ -217,7 +230,7 @@ fn evacuate_collection(st: CompilerState, pos: i64, ty: i64, value: String) -> S
         copied = " " ++ evacuation_copy(st, pos, elem, item)
     }
     return "(with_expr " ++ result ++ " (mem none) (block (let " ++ source ++ " " ++ result ++ " " ++ value ++ ")" ++
-        " (let " ++ target ++ " " ++ result ++ " (call " ++ svec_get(st.fn_names, create) ++ " " ++ size ++ "))" ++
+        " (let " ++ target ++ " " ++ result ++ " (call " ++ svec_get(st.fn_names, create) ++ " " ++ capacity ++ "))" ++
         " (let " ++ cursor ++ " i64 (int 0)) (while (bin < " ++ index ++ " " ++ size ++ ") (block" ++ loop ++
         " (expr " ++ container_call(st, push, output, copied) ++ ") (update += " ++ index ++ " (int 1))))" ++
         " (tail " ++ output ++ ")))"

@@ -110,12 +110,39 @@ primary_diagnostic() {
     ' "$1"
 }
 
+verify_marked_diagnostics() {
+    local source=$1 stderr=$2 code=$3
+    awk -v name="${source##*/}" -v code="$code" '
+        FNR == NR {
+            if ($0 ~ ("// expect " code "$")) expected[FNR] = 1
+            next
+        }
+        /^error\[E[0-9]+\]:/ { active = index($0, "error[" code "]:") == 1 }
+        /^  --> / || /: error\[E[0-9]+\]:/ {
+            if (!match($0, /[^ \/:]+\.keel:[0-9]+:[0-9]+/)) next
+            split(substr($0, RSTART, RLENGTH), span, ":")
+            if (span[1] == name &&
+                ((/^  --> / && active) || index($0, ": error[" code "]:") != 0)) {
+                delete expected[span[2]]
+            }
+        }
+        END {
+            for (line in expected) {
+                printf "  %s missing %s at %s:%d\n", FILENAME, code, name, line
+                failed = 1
+            }
+            exit failed
+        }
+    ' "$source" "$stderr" >&2
+}
+
 total=0
 failures=0
 verify() {
     local command=$1 source=$2 expected=$3 code=${4:-}
     local label="${source#"$root_dir"/}" status0=0 status1=0 failed=0 stderr primary0 primary1
     local expected_stdout=${5:-} diagnostic_text=${6:-}
+    local marked_diagnostics=${7:-false}
     if [[ -z $expected_stdout && -f ${source%.keel}.stdout ]]; then
         expected_stdout="${source%.keel}.stdout"
     fi
@@ -167,6 +194,12 @@ verify() {
             { ! $stage0_only && ! grep -Fq -- "$diagnostic_text" stage1.stderr; }; then
             printf '  Expected diagnostic text: %s\n' "$diagnostic_text" >&2
             failed=1
+        fi
+    fi
+    if $marked_diagnostics; then
+        verify_marked_diagnostics "$source" stage0.stderr "$code" || failed=1
+        if ! $stage0_only; then
+            verify_marked_diagnostics "$source" stage1.stderr "$code" || failed=1
         fi
     fi
 
@@ -1086,6 +1119,15 @@ verify_v1() {
         "$root_dir/tests/fixtures/v1_spring_aop_replacement.keel"; do
         name=${source##*/}
         case "$name" in
+            v1_hardening_s1_bounded_containers.keel)
+                verify run "$source" 0
+                continue
+                ;;
+            v1_hardening_s1_bounded_containers*_e[0-9][0-9][0-9][0-9].keel)
+                code=${name%.keel}
+                verify check "$source" 1 "E${code##*_e}" '' '' true
+                continue
+                ;;
             v1_hardening_s1_effects_bmeta.keel)
                 ((total += 1))
                 if emit_bmeta "$source" v1-effects.bmeta &&
