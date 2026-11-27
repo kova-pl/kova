@@ -176,11 +176,13 @@ void test_static_css_and_ssg() {
     inner.style_idx = 1;
     inner.boundary_flags = BOUNDARY_REPAINT_LAYER;
     auto text = node(5, PrimitiveKind::Text);
-    rx(text, Text, {literal("你好 & <world>")});
+    rx(text, Text, {literal("你好 & "), literal("<world>"), {ExprOp::Concat, {}, 0}});
     auto image = node(6, PrimitiveKind::Image);
     image.props = {prop(Text, literal("A \"photo\""))};
     auto scroll = node(7, PrimitiveKind::Scroll);
     scroll.boundary_flags = BOUNDARY_REPAINT_LAYER | BOUNDARY_RELAYOUT_RIGID;
+    rx(scroll, Gap, {literal(F32, std::bit_cast<uint32_t>(6.0f)),
+                     literal(F32, std::bit_cast<uint32_t>(6.0f)), {ExprOp::Add, {}, 0}});
     auto input = node(8, PrimitiveKind::Input);
     input.props = {prop(Text, literal("a'b"))};
     hir.templates = {{50, {column, row, container, inner, text, image, scroll, input}}};
@@ -200,7 +202,8 @@ void test_static_css_and_ssg() {
         SsrAttributeBinding{{50, 5}, SsrWebAttribute::Href, {literal("/article?a=1&b=2")}},
         SsrAttributeBinding{{50, 5}, SsrWebAttribute::Rel, {literal("nofollow")}},
         SsrAttributeBinding{{50, 5}, SsrWebAttribute::AriaLabel, {literal("\"Open\"")}},
-        SsrAttributeBinding{{50, 5}, SsrWebAttribute::DataTestId, {literal("entry")}},
+        SsrAttributeBinding{{50, 5}, SsrWebAttribute::DataTestId,
+                            {literal("en"), literal("try"), {ExprOp::Concat, {}, 0}}},
         SsrAttributeBinding{{50, 6}, SsrWebAttribute::Src, {literal("https://example.test/photo.png")}}
     };
     std::array variants{
@@ -430,8 +433,7 @@ void test_expression_contracts_and_ssg() {
     ViewHirUnit pure;
     pure.templates = {{30, {root}}, {40, {constant_text}}};
     const auto ssg = render_ssg(compile_view_hir_to_ssr(pure));
-    check(ssg && ssg->html.find("<!--k:19--><span data-keel-node=\"7\"><!--k:7-->static build<!--/k:7--></span>"
-                                "<!--/k:19-->") != ssg->html.npos);
+    check(ssg && ssg->html.find("<!--k:19--><span>static build</span><!--/k:19-->") != ssg->html.npos);
 
     pure.templates[0].nodes[0].children[0].index = 30;
     rejects([&] { (void)compile_view_hir_to_ssr(pure); });

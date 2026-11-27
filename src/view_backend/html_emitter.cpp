@@ -424,9 +424,13 @@ SlotKey slot_key(SsrSlot slot) { return {slot.template_id, slot.structural_slot_
 
 using Expression = std::vector<ExprInstruction>;
 
-bool is_literal(const Expression& expression) {
-    return expression.size() == 1 && expression.front().op == ExprOp::Literal;
+bool is_constant(const Expression& expression) {
+    return std::ranges::none_of(expression, [](const auto& op) {
+        return op.op == ExprOp::ReadField || op.op == ExprOp::ReadSignal || op.op == ExprOp::DispatchThunk;
+    });
 }
+
+Literal fold_expression(const detail::HtmlExpression& expression);
 
 class HtmlBuilder {
 public:
@@ -531,9 +535,9 @@ private:
         auto compiled = compile_expression(unit_, options_.host_registry, expression);
         require(context != HoleContext::Url || compiled.result == CodecId::GermanString24,
                 "SSR URL attributes require strings");
-        if (is_literal(expression)) {
-            const auto& literal = compiled.code.front();
-            write_html_value(context, {literal.codec, literal.bits, literal.text}, append_to(builder.html));
+        if (is_constant(expression)) {
+            const auto literal = fold_expression(compiled);
+            write_html_value(context, {literal.codec_id, literal.bits, literal.text}, append_to(builder.html));
         } else {
             builder.emit({HtmlInstruction::VALUE, {}, add_expression(std::move(compiled)), context});
         }
@@ -670,6 +674,7 @@ private:
 
         const Expression* text_binding = nullptr;
         std::map<PropertyId, const Expression*> reactive_styles;
+        std::map<PropertyId, Literal> folded_styles;
         for (const auto& binding : node.rx_bindings) {
             const auto id = binding.property_id;
             require(property_schema(id), "unknown SSR reactive property");
@@ -679,10 +684,14 @@ private:
             } else if (!css_property(id).name.empty()) {
                 require(reactive_styles.emplace(id, &binding.expression).second,
                         "duplicate SSR reactive CSS binding");
-                if (is_literal(binding.expression)) properties[id] = &binding.expression.front().value;
+                if (is_constant(binding.expression)) {
+                    auto folded = fold_expression(compile_expression(unit_, options_.host_registry,
+                                                                      binding.expression));
+                    properties[id] = &folded_styles.emplace(id, std::move(folded)).first->second;
+                }
             }
         }
-        std::erase_if(reactive_styles, [](const auto& entry) { return is_literal(*entry.second); });
+        for (const auto& folded : folded_styles) reactive_styles.erase(folded.first);
 
         const auto explicit_attrs = attributes_.extract(slot);
         std::map<SsrWebAttribute, const Expression*> attrs;
@@ -707,14 +716,14 @@ private:
         const bool void_element = tag == "img" || tag == "input";
         require(!void_element || node.children.empty(), "SSR void element has children");
 
-        const bool dynamic_text = text_binding && !is_literal(*text_binding);
+        const bool dynamic_text = text_binding && !is_constant(*text_binding);
         const auto event_metadata = events_.find(slot);
         const bool dynamic_capture = event_metadata != events_.end() &&
             std::ranges::any_of(event_metadata->second, [](const auto* event) {
-                return !event->capture.empty() && !is_literal(event->capture);
+                return !is_constant(event->capture);
             });
         const bool anchor_node = (void_element && dynamic_text) || dynamic_capture || !reactive_styles.empty() ||
-            std::ranges::any_of(attrs, [](const auto& entry) { return !is_literal(*entry.second); });
+            std::ranges::any_of(attrs, [](const auto& entry) { return !is_constant(*entry.second); });
         auto& html = builder.html;
         if (anchor_node) html += anchor(node.structural_slot_id);
         html += '<';
@@ -966,6 +975,10 @@ public:
     SsrRenderResult render() noexcept {
         if (render_template(0, nullptr)) return SsrRenderResult::Ok;
         return result_;
+    }
+
+    SsrRenderResult evaluate_constant(const detail::HtmlExpression& expression, SsrValue& value) noexcept {
+        return evaluate(expression, nullptr, value) ? SsrRenderResult::Ok : result_;
     }
 
 private:
@@ -1271,6 +1284,28 @@ private:
         return true;
     }
 };
+
+Literal fold_expression(const detail::HtmlExpression& expression) {
+    if (expression.code.size() == 1) {
+        const auto& literal = expression.code.front();
+        return {literal.codec, literal.bits, literal.text};
+    }
+    const HtmlProgram program;
+    const SsrDataSource source;
+    SsrBuffer unused(std::span<char>{});
+    char local_scratch[256];
+    std::span<char> scratch(local_scratch);
+    std::vector<char> overflow;
+    for (;;) {
+        SsrValue value;
+        const auto result = HtmlRenderer(program, source, unused, scratch).evaluate_constant(expression, value);
+        if (result == SsrRenderResult::Ok) return {value.codec, value.bits, std::string(value.text)};
+        require(result == SsrRenderResult::ScratchExhausted, "invalid constant SSR expression");
+        require(scratch.size() <= overflow.max_size() / 2, "SSR constant scratch allocation failed");
+        overflow.resize(scratch.size() * 2);
+        scratch = overflow;
+    }
+}
 
 #undef KEEL_HTML_NOINLINE
 
