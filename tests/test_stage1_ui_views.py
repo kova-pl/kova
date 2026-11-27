@@ -152,7 +152,7 @@ def check_color_tokens(temp):
 
 def check_diagnostics():
     cases = {
-        "effect_alias": ("E_UI_EFFECT_COMPUTE_WRITE", 8, 9, "`create_effect` compute closure cannot write a signal"),
+        "effect_alias": ("E_UI_EFFECT_COMPUTE_WRITE", 11, 23, "`create_effect` compute closure cannot write a signal"),
         "effect_compute": ("E_UI_EFFECT_COMPUTE_WRITE", 16, 16, "`create_effect` compute closure cannot write a signal"),
         "effect_polymorphism": ("E0802", 1, 8, "`@view` requires unconditional `@no_suspend`"),
         "extern": ("E_UI_VIEW_SUBSET", 4, 5, "`@view` function cannot contain a call to extern C function `foreign`"),
@@ -169,6 +169,8 @@ def check_diagnostics():
         ))["diagnostics"]
         actual = [(d["code"], d["line"], d["col"], d["message"]) for d in diagnostics]
         assert actual == [expected], (name, actual)
+
+    compile_source("check", FIXTURES / "ui_view_pure_setter.keel")
 
     for name in ("core_i5_pos_view_local", "ui_view_tracked"):
         fixture = FIXTURES / f"{name}.keel"
