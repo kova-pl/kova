@@ -4,17 +4,10 @@ package std.text
 
 import std.internal.rt
 
-extern "c" fn strstr(address: i64, needle: String) -> i64
 extern "c" fn calloc(count: i64, size: i64) -> i64
 extern "c" fn free(address: i64) -> void
-extern "c" fn keel_atomic_i64_load(address: i64, order: i32) -> i64
-extern "c" fn keel_atomic_i64_store(address: i64, value: i64, order: i32) -> void
 pub fn byte_len(s: String) -> i64 {
     return unsafe { keel_str_byte_len(s) }
-}
-
-fn text_address(s: String, size: i64) -> i64 {
-    return unsafe { strchr(s, 0) } - size
 }
 
 fn slice_from(base: i64, start: i64, end: i64) -> String {
@@ -37,7 +30,7 @@ pub fn byte_slice(s: String, start: i64, end: i64) -> String {
     if start < 0 || end > size || start >= end {
         return ""
     }
-    return slice_from(text_address(s, size), start, end)
+    return slice_from(string_base(s), start, end)
 }
 
 pub fn starts_with(s: String, prefix: String) -> bool {
@@ -55,13 +48,26 @@ pub fn ends_with(s: String, suffix: String) -> bool {
 
 // Search at or after a byte offset, including the end for an empty needle.
 pub fn find_byte_offset(s: String, needle: String, start: i64) -> Option[i64] {
-    let size = byte_len(s)
-    if start < 0 || start > size {
+    return find_bytes(TextBytes.open(s), TextBytes.open(needle), start)
+}
+
+fn find_bytes(haystack: TextBytes, needle: TextBytes, start: i64) -> Option[i64] {
+    let last = haystack.size - needle.size
+    if start < 0 || start > last {
         return None
     }
-    let address = text_address(s, size)
-    let found = unsafe { strstr(address + start, needle) }
-    return if found == 0 { None } else { Some(found - address) }
+    let mut offset = start
+    while offset <= last {
+        let mut index = 0
+        while index < needle.size && haystack.byte(offset + index) == needle.byte(index) {
+            index += 1
+        }
+        if index == needle.size {
+            return Some(offset)
+        }
+        offset += 1
+    }
+    return None
 }
 
 pub fn contains(s: String, needle: String) -> bool {
@@ -72,7 +78,7 @@ pub fn contains(s: String, needle: String) -> bool {
 }
 
 // Scratch words have one owner. No reference escapes the operation that
-// allocated them. The bootstrap runtime provides aligned, relaxed word access.
+// allocated them.
 struct TextWords {
     address: i64,
 }
@@ -85,11 +91,11 @@ impl TextWords {
     }
 
     fn load(self, index: i64) -> i64 {
-        return unsafe { keel_atomic_i64_load(self.address + index * 8, 0) }
+        return unsafe { ptr_load[i64](self.address, index) }
     }
 
     fn store(self, index: i64, value: i64) -> void {
-        unsafe { keel_atomic_i64_store(self.address + index * 8, value, 0) }
+        unsafe { ptr_store[i64](self.address, index, value) }
     }
 
     fn close(self) -> void {
@@ -107,7 +113,7 @@ struct TextBytes {
 impl TextBytes {
     fn open(s: String) -> TextBytes {
         let size = byte_len(s)
-        return TextBytes { address: text_address(s, size), size: size }
+        return TextBytes { address: string_base(s), size: size }
     }
 
     fn byte(self, index: i64) -> i64 {

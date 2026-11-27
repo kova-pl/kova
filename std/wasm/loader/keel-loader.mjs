@@ -10,10 +10,10 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
     baseURL ??= response.url || source
     source = await response.json()
   }
-  const {imports, preload} = source
+  const {imports, preload, integrity} = source
   const memory = new wasm.Memory({initial: 1}), table = new wasm.Table({element: "anyfunc", initial: 1})
   const stack = new wasm.Global({value: "i32", mutable: true}, page)
-  const live = Object.create(null), compiling = new Map()
+  const live = Object.create(null), rtEnv = Object.create(null), compiling = new Map()
   let next = page, limit = page, runtime
 
   const host = bindHost(memory, stack, live, loadChunk, () => runtime)
@@ -31,12 +31,13 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
     next = base + size
     const slot = align(table.length, ta)
     table.grow(slot + slots - table.length)
-    const ex = new wasm.Instance(module, {...live, ...host.imports(module), env: {...runtime, ...env, memory,
+    const ex = new wasm.Instance(module, {...live, ...host.imports(module), env: {...rtEnv, ...env, memory,
       __indirect_function_table: table, __stack_pointer: stack,
       __memory_base: base, __table_base: slot}}).exports
     ex.__wasm_apply_data_relocs?.()
     ex.__wasm_call_ctors?.()
     live[id] = ex
+    if (id.startsWith("keel:keel_rt_")) Object.assign(rtEnv, ex)
     if (id.startsWith("keel:keel_rt_core@")) runtime = ex
   }
 
@@ -44,7 +45,7 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
     if (!compiling.has(id)) {
       const url = imports[id]
       if (!url) throw Error("unknown chunk " + id)
-      compiling.set(id, wasm.compileStreaming(fetch(baseURL ? new URL(url, baseURL) : url)))
+      compiling.set(id, wasm.compileStreaming(fetch(baseURL ? new URL(url, baseURL) : url, {integrity: integrity?.[id]})))
     }
     const promise = compiling.get(id)
     return promise.catch(error => {
