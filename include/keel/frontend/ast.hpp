@@ -289,7 +289,7 @@ struct ExprNode {
         StructLitExpr, ArrayLitExpr, ClosureExpr, CatchExpr, BlockExpr, IfExpr,
         MatchExpr, SelectExpr, WithExpr, ComptimeExpr, ConstantExpr, BranchHintExpr, TemplateExpr, InvariantExpr, ErrorExpr>
         kind;
-    size_t import_scope = 0;  // One-based source import index, when lazy imports are present.
+    size_t import_scope = 0;  // One-based source import index.
 };
 
 // ---------------- Statements ----------------

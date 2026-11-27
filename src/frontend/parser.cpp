@@ -319,16 +319,14 @@ FileAst Parser::parse_file() {
         skip_semis();
     }
     ctx_.source_imports.push_back({src_.path(), file.package_path, file.imports});
-    const bool has_lazy = std::ranges::any_of(file.imports, &ImportDecl::is_lazy);
-    if (has_lazy || !import_aliases.empty()) {
-        for (auto i = first_expression; i < ctx_.exprs.size(); ++i) {
-            auto& expression = ctx_.exprs.get(static_cast<uint32_t>(i));
-            if (has_lazy) expression.import_scope = ctx_.source_imports.size();
-            auto* name = std::get_if<IdentExpr>(&expression.kind);
-            if (!name || name->path.empty()) continue;
-            if (const auto alias = import_aliases.find(name->path.front()); alias != import_aliases.end())
-                name->imported_path = alias->second;
-        }
+    for (auto i = first_expression; i < ctx_.exprs.size(); ++i) {
+        auto& expression = ctx_.exprs.get(static_cast<uint32_t>(i));
+        expression.import_scope = ctx_.source_imports.size();
+        if (import_aliases.empty()) continue;
+        auto* name = std::get_if<IdentExpr>(&expression.kind);
+        if (!name || name->path.empty()) continue;
+        if (const auto alias = import_aliases.find(name->path.front()); alias != import_aliases.end())
+            name->imported_path = alias->second;
     }
     return file;
 }
