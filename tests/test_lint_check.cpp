@@ -326,6 +326,31 @@ void test_split_stdlib_import_usage(const std::string& compiler) {
     require(result.code == 0, "split stdlib lint must succeed: " + result.err);
     require(!warning_rules(result.out).contains("unused_imports"),
             "a member re-exported from a split stdlib module must count as a used import: " + result.out);
+
+    auto root = fs::path(compiler).parent_path();
+    while (!fs::is_directory(root / "tests/fixtures") && root.has_parent_path()) root = root.parent_path();
+    require(fs::is_directory(root / "tests/fixtures"), "could not locate repository fixtures from " + compiler);
+    for (const std::string_view name : {"std_http_sse_test_demo.keel", "std_sync_col_demo.keel",
+                                        "std_ux_core_demo.keel"}) {
+        const auto fixture = root / "tests/fixtures" / name;
+        const auto demo = run_lint(compiler, {fixture.string(), "--format=json"});
+        require(demo.code == 0, "split stdlib demo lint must succeed for " + std::string(name) + ": " + demo.err);
+        require(!warning_rules(demo.out).contains("unused_imports"),
+                "split stdlib imports in " + std::string(name) + " must not be reported as unused: " + demo.out);
+    }
+
+    // This fixture imports `Channel` but never references it. Only that genuine
+    // unused member may survive; its package-root path must not poison the rest.
+    const auto backend = run_lint(
+        compiler, {(root / "tests/fixtures/std_ux_backend_demo.keel").string(), "--format=json"});
+    require(backend.code == 0, "split stdlib backend demo lint must succeed: " + backend.err);
+    const auto backend_document = JsonReader(backend.out).read();
+    for (const auto& warning : backend_document.at("warnings").items()) {
+        if (warning.at("rule").text() == "unused_imports") {
+            require(warning.at("message").text() == "unused import `std.sync`",
+                    "backend demo must not report used split imports as unused: " + backend.out);
+        }
+    }
 }
 
 void test_lint_fix(const std::string& compiler) {
