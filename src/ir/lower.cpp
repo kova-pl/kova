@@ -648,10 +648,18 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                         if (!target.empty()) {
                             std::vector<IrExprPtr> args;
                             const auto* sym = sema_.symbols.lookup_fn(target);
+                            size_t offset = 0;
                             if (sym && !sym->param_names.empty() && sym->param_names.front() == "self") {
                                 args.push_back(lower_expr(fe->base));
+                                offset = 1;
                             }
-                            for (auto a : e.args) args.push_back(lower_expr(a));
+                            for (size_t i = 0; i < e.args.size(); ++i) {
+                                auto arg = lower_expr(e.args[i]);
+                                if (sym && i + offset < sym->param_types.size()) {
+                                    arg = maybe_coerce_dyn(std::move(arg), sym->param_types[i + offset]);
+                                }
+                                args.push_back(std::move(arg));
+                            }
                             return std::make_unique<IrExpr>(IrExpr{ty, IrCall{std::move(target), std::move(args)}});
                         }
                     }
