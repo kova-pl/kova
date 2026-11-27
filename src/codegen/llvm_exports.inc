@@ -8,6 +8,7 @@
         std::vector<CAbiPiece> native;
         bool indirect = false;
         bool by_value = false;
+        bool c_string = false;
         llvm::Attribute::AttrKind extend = llvm::Attribute::None;
     };
 
@@ -72,7 +73,8 @@
         if (keel_type->isVoidTy()) return argument;
         const auto effective = transparent_field(id);
         if (!aggregate_abi(tp_, effective)) {
-            auto* physical = llvm_type(effective);
+            argument.c_string = effective == tp_.string_type();
+            auto* physical = argument.c_string ? ptr_ty() : llvm_type(effective);
             argument.native.push_back({physical});
             if (physical->isIntegerTy() && physical->getIntegerBitWidth() < 32 &&
                 ((arm && platform.isOSDarwin()) || sysv || (windows && id == tp_.bool_type()))) {
@@ -179,6 +181,14 @@
     template<typename Iterator>
     llvm::Value* c_abi_unpack_argument(const CAbiArgument& layout, Iterator& current) {
         if (layout.native.empty()) return llvm::Constant::getNullValue(layout.keel_type);
+        if (layout.c_string) {
+            auto* value = string_from_c(&*current++);
+            if (layout.keel_type == german_text_type()) return value;
+            auto* slot = create_entry_alloca(layout.keel_type, "abi.text.argument");
+            builder_.CreateStore(llvm::Constant::getNullValue(layout.keel_type), slot);
+            builder_.CreateAlignedStore(value, slot, llvm::Align(1));
+            return builder_.CreateLoad(layout.keel_type, slot);
+        }
         if (layout.indirect)
             return builder_.CreateAlignedLoad(layout.keel_type, &*current++, llvm::Align(1));
         if (layout.native.size() == 1 && layout.native.front().type == layout.keel_type)
@@ -192,6 +202,14 @@
     }
 
     llvm::Value* c_abi_pack_result(const CAbiArgument& layout, llvm::Type* return_type, llvm::Value* value) {
+        if (layout.c_string) {
+            if (layout.keel_type != german_text_type()) {
+                auto* slot = create_entry_alloca(layout.keel_type, "abi.text.return");
+                builder_.CreateStore(value, slot);
+                value = builder_.CreateAlignedLoad(german_text_type(), slot, llvm::Align(1));
+            }
+            return string_address(value);
+        }
         if (return_type == layout.keel_type) return value;
         uint64_t size = layout_size(layout.keel_type);
         for (const auto& piece : layout.native) size = std::max(size, piece.offset + layout_size(piece.type));
@@ -272,4 +290,23 @@
         } else {
             builder_.CreateRet(c_abi_pack_result(result, ret, value));
         }
+    }
+
+    // The host and the self-hosted compiler link these two entry points
+    // directly. Their published signatures use C strings.
+    void emit_stage1_host_text_entry(const ir::IrFunction& fn, llvm::Function* implementation,
+                                     llvm::StringRef symbol) {
+        std::vector<llvm::Type*> params;
+        for (const auto& parameter : fn.params)
+            params.push_back(german_text(parameter.type) ? ptr_ty() : llvm_type(parameter.type));
+        auto* signature = llvm::FunctionType::get(ptr_ty(), params, false);
+        auto* wrapper = llvm::Function::Create(signature, llvm::Function::ExternalLinkage, symbol, llvm_mod_.get());
+        llvm::IRBuilderBase::InsertPointGuard saved(builder_);
+        builder_.SetInsertPoint(llvm::BasicBlock::Create(ctx_, "entry", wrapper));
+        auto* saved_function = std::exchange(cur_llvm_fn_, wrapper);
+        std::vector<llvm::Value*> args;
+        for (auto& arg : wrapper->args())
+            args.push_back(german_text(fn.params[arg.getArgNo()].type) ? string_from_c(&arg) : &arg);
+        builder_.CreateRet(string_address(builder_.CreateCall(implementation, args)));
+        cur_llvm_fn_ = saved_function;
     }

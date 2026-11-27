@@ -66,6 +66,20 @@ bool keel_str_is_sso(keel_str_t s);
 bool keel_str_is_static(keel_str_t s);
 bool keel_str_is_island(keel_str_t s);
 
+/* Compiler entry points use explicit addresses on every target. */
+void keel_str_value_concat(keel_str_t* out, const keel_str_t* a, const keel_str_t* b);
+void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing);
+void keel_str_value_evacuate(keel_str_t* out, const keel_str_t* s);
+void keel_str_value_slice_bytes(keel_str_t* out, const keel_str_t* s, int64_t start, int64_t end);
+bool keel_str_value_eq(const keel_str_t* a, const keel_str_t* b);
+/* Borrow a C result for the lifetime promised by its FFI function. A null
+ * owner distinguishes this view from storage allocated in a Keel island. */
+void keel_str_value_borrow_cstr(keel_str_t* out, const char* s);
+/* The scratch buffer must outlive the foreign call. */
+const char* keel_str_value_cstr(const keel_str_t* s, char scratch[24]);
+/* Address-taking FFI can hold the pointer beyond a single call. */
+const char* keel_str_value_address(const keel_str_t* s);
+
 /* Arbitrary bytes. An invalid span or allocation failure traps. */
 keel_german_bytes_t keel_gbytes_from(const uint8_t* data, size_t len);
 keel_german_bytes_t keel_gbytes_evacuate(keel_german_bytes_t b, keel_chunk_mgr_t* dst_island);
@@ -97,6 +111,8 @@ int64_t keel_cold_err_live_count(void);
 int64_t keel_buf_new(void);
 void keel_buf_push_byte(int64_t h, int64_t ch);
 void keel_buf_push_str(int64_t h, const char* s);
+void keel_buf_push_span(int64_t h, const uint8_t* s, size_t n);
+size_t keel_buf_byte_len(int64_t h);
 void keel_buf_push_i64(int64_t h, int64_t v);
 /* Status-returning bootstrap variants return -1 on an injected failure. */
 int64_t keel_buf_push_byte_r(int64_t h, int64_t ch);

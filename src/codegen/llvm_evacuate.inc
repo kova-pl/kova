@@ -161,10 +161,7 @@
     }
 
     llvm::Value* evacuate_layout(llvm::Value* value, sema::SemTypeId type) {
-        if (type == tp_.string_type() || type == tp_.bytes_type()) {
-            // Stage-0 String uses the NUL-terminated runtime ABI.
-            return builder_.CreateCall(fn_map_.at("keel_str_concat"), {value, builder_.CreateGlobalString("")});
-        }
+        if (german_text(type)) return evacuate_text(value);
         const auto& kind = tp_.get(type).kind;
         if (const auto* structure = std::get_if<sema::StructTypeSem>(&kind)) {
             if (structure->defining_pkg == "std.bytes" && structure->name == "Bytes") {

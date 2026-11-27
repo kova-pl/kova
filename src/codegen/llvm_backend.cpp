@@ -18,6 +18,7 @@
 #include "keel/ir/templates.hpp"
 #include "keel/frontend/literals.hpp"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_types.h"
 
 #include <llvm/ADT/APFloat.h>
 #include <llvm/Analysis/AssumptionCache.h>
@@ -164,6 +165,7 @@ constexpr uint32_t kFirstSurrogate = 0xD800;
 constexpr uint32_t kLastSurrogate = 0xDFFF;
 
 TargetDescriptor describe_target(const llvm::Triple& triple, const llvm::DataLayout& layout) {
+    constexpr uint32_t german_text_abi_version = 2;
     auto abi = triple.getEnvironmentName().str();
     if (triple.isMacOSX()) abi = triple.isAArch64() ? "darwin-aapcs64" : "darwin";
     if (triple.isOSLinux() && triple.isAArch64()) abi = "aapcs64-" + abi;
@@ -171,7 +173,7 @@ TargetDescriptor describe_target(const llvm::Triple& triple, const llvm::DataLay
     return {llvm::Triple::normalize(triple.str()), triple.isMacOSX() ? "macos" : triple.getOSName().str(),
             llvm::Triple::getArchTypeName(triple.getArch()).str(), std::move(abi),
             static_cast<uint16_t>(layout.getPointerSizeInBits()),
-            layout.isLittleEndian() ? Endian::Little : Endian::Big};
+            layout.isLittleEndian() ? Endian::Little : Endian::Big, german_text_abi_version};
 }
 
 void ensure_targets_initialized() {
@@ -370,6 +372,8 @@ private:
     std::unordered_map<llvm::Function*, llvm::Function*> closure_entries_;
     std::unordered_map<std::string, llvm::GlobalVariable*> vtable_map_;
     llvm::StructType* dyn_trait_ty_ = nullptr;
+    llvm::StructType* german_text_ty_ = nullptr;
+    std::unordered_set<llvm::Type*> native_trap_layouts_;
     ir::ContextDevirtSummary devirt_;
     ir::TirLastUses last_uses_;
     std::unordered_set<const llvm::Value*> borrowed_array_slots_;
@@ -381,6 +385,7 @@ private:
         llvm::Value* cleanup;
     };
     std::vector<Evidence> evidence_;
+    std::vector<Evidence> legacy_error_evidence_;
     std::unordered_map<std::string, llvm::Value*> cleanup_nodes_;
     std::unordered_map<std::string, std::vector<llvm::Function*>> vtable_thunks_;
 
@@ -407,6 +412,158 @@ private:
     llvm::ConstantInt* intptr(uint64_t value) { return llvm::ConstantInt::get(intptr_ty(), value); }
     llvm::Type* f64_ty() { return llvm::Type::getDoubleTy(ctx_); }
     llvm::Type* void_ty() { return llvm::Type::getVoidTy(ctx_); }
+
+    llvm::StructType* german_text_type() {
+        if (german_text_ty_) return german_text_ty_;
+        std::vector<llvm::Type*> fields;
+        for (unsigned i = 0; i < 2; ++i) {
+            fields.push_back(ptr_ty());
+            if (intptr_ty()->isIntegerTy(32)) fields.push_back(i32_ty());
+        }
+        fields.push_back(i32_ty());
+        fields.push_back(llvm::ArrayType::get(i8_ty(), 4));
+        fields.push_back(llvm::ArrayType::get(i64_ty(), 0));
+        german_text_ty_ = llvm::StructType::get(ctx_, fields);
+        assert(layout_size(german_text_ty_) == sizeof(keel_str_t));
+        return german_text_ty_;
+    }
+
+    bool german_text(sema::SemTypeId type) {
+        return type == tp_.string_type() || type == tp_.bytes_type();
+    }
+
+    llvm::Constant* string_literal(std::string_view text) {
+        auto* layout = german_text_type();
+        if (text.empty()) return llvm::Constant::getNullValue(layout);
+        assert(text.size() <= UINT32_MAX);
+        llvm::SmallVector<llvm::Constant*> fields;
+        fields.push_back(builder_.CreateGlobalString(text, ".str", 0, llvm_mod_.get()));
+        for (unsigned i = 1; i < layout->getNumElements(); ++i)
+            fields.push_back(llvm::Constant::getNullValue(layout->getElementType(i)));
+        fields[fields.size() - 3] = builder_.getInt32(static_cast<uint32_t>(text.size()));
+        fields[fields.size() - 2] = llvm::ConstantDataArray::get(ctx_,
+            llvm::ArrayRef<uint8_t>({0, 0, 0, KEEL_STR_TAG_STATIC}));
+        return llvm::ConstantStruct::get(layout, fields);
+    }
+
+    llvm::Value* string_slot(llvm::Value* value) {
+        auto* slot = create_entry_alloca(german_text_type(), "str.value");
+        builder_.CreateStore(value, slot);
+        return slot;
+    }
+
+    llvm::Value* string_result(llvm::StringRef helper, llvm::ArrayRef<llvm::Value*> args) {
+        auto* out = create_entry_alloca(german_text_type(), "str.result");
+        llvm::SmallVector<llvm::Value*> operands{out};
+        operands.append(args.begin(), args.end());
+        island_runtime(helper, void_ty(), operands);
+        return builder_.CreateLoad(german_text_type(), out);
+    }
+
+    llvm::Value* string_from_c(llvm::Value* value) {
+        return string_result("keel_str_value_borrow_cstr", {value});
+    }
+
+    llvm::Value* string_to_c(llvm::Value* value, llvm::Value** scratch_used = nullptr) {
+        if (auto* literal = llvm::dyn_cast<llvm::Constant>(value)) {
+            auto* pointer = literal->getAggregateElement(0u);
+            if (pointer && !pointer->isNullValue()) return pointer;
+        }
+        auto* slot = string_slot(value);
+        auto* scratch = create_entry_alloca(llvm::ArrayType::get(i8_ty(), sizeof(keel_str_t)), "str.cstr");
+        if (scratch_used) *scratch_used = scratch;
+        return island_runtime("keel_str_value_cstr", ptr_ty(), {slot, scratch});
+    }
+
+    llvm::Value* string_address(llvm::Value* value) {
+        return island_runtime("keel_str_value_address", ptr_ty(), {string_slot(value)});
+    }
+
+    llvm::Value* concat_strings(llvm::Value* a, llvm::Value* b) {
+        return string_result("keel_str_value_concat", {string_slot(a), string_slot(b)});
+    }
+
+    llvm::Value* equal_strings(llvm::Value* a, llvm::Value* b) {
+        return island_runtime("keel_str_value_eq", i1_ty(), {string_slot(a), string_slot(b)});
+    }
+
+    llvm::Value* copy_string_segment(llvm::Value* data, llvm::Value* length, bool require_backing = false) {
+        return string_result("keel_str_value_copy", {
+            data, builder_.CreateZExtOrTrunc(length, intptr_ty()), builder_.getInt32(require_backing)});
+    }
+
+    llvm::Value* string_meta(llvm::Value* value) {
+        const unsigned metadata = german_text_type()->getNumElements() - 2;
+        return builder_.CreateExtractValue(value, {metadata, 3});
+    }
+
+    llvm::Value* string_is_inline(llvm::Value* value) {
+        return builder_.CreateICmpULT(string_meta(value), builder_.getInt8(KEEL_STR_TAG_STATIC));
+    }
+
+    llvm::Value* string_length(llvm::Value* value) {
+        const unsigned metadata = german_text_type()->getNumElements() - 2;
+        auto* length = builder_.CreateSelect(string_is_inline(value),
+            builder_.CreateZExt(string_meta(value), i32_ty()),
+            builder_.CreateExtractValue(value, metadata - 1));
+        return builder_.CreateZExt(length, i64_ty());
+    }
+
+    llvm::Value* string_data(llvm::Value* value) {
+        auto* external = builder_.CreateExtractValue(value, 0);
+        auto* inlined = string_is_inline(value);
+        if (auto* constant = llvm::dyn_cast<llvm::ConstantInt>(inlined); constant && constant->isZero())
+            return external;
+        return builder_.CreateSelect(inlined, string_slot(value), external);
+    }
+
+    llvm::Value* evacuate_text(llvm::Value* value) {
+        auto* tag = builder_.CreateAnd(string_meta(value), builder_.getInt8(KEEL_STR_TAG_MASK));
+        auto* island = builder_.CreateICmpEQ(tag, builder_.getInt8(KEEL_STR_TAG_ISLAND));
+        if (auto* known = llvm::dyn_cast<llvm::ConstantInt>(island)) {
+            if (known->isZero()) return value;
+            return string_result("keel_str_value_evacuate", {string_slot(value)});
+        }
+        auto* direct = builder_.GetInsertBlock();
+        auto* copy = llvm::BasicBlock::Create(ctx_, "str.evacuate", cur_llvm_fn_);
+        auto* end = llvm::BasicBlock::Create(ctx_, "str.evacuated", cur_llvm_fn_);
+        builder_.CreateCondBr(island, copy, end);
+        builder_.SetInsertPoint(copy);
+        auto* owned = string_result("keel_str_value_evacuate", {string_slot(value)});
+        builder_.CreateBr(end);
+        builder_.SetInsertPoint(end);
+        auto* result = builder_.CreatePHI(german_text_type(), 2);
+        result->addIncoming(value, direct);
+        result->addIncoming(owned, copy);
+        return result;
+    }
+
+    llvm::Value* import_string_result(llvm::Value* pointer, llvm::ArrayRef<llvm::Value*> scratch) {
+        auto* value = string_from_c(pointer);
+        if (scratch.empty()) return value;
+
+        // A foreign function such as strchr can return a pointer into an
+        // argument. Such a view must be copied before the adapter returns.
+        auto* address = builder_.CreatePtrToInt(pointer, intptr_ty());
+        llvm::Value* aliases_argument = builder_.getFalse();
+        for (auto* buffer : scratch) {
+            auto* offset = builder_.CreateSub(address, builder_.CreatePtrToInt(buffer, intptr_ty()));
+            aliases_argument = builder_.CreateOr(aliases_argument,
+                builder_.CreateICmpULT(offset, intptr(sizeof(keel_str_t))));
+        }
+        auto* foreign = builder_.GetInsertBlock();
+        auto* copy = llvm::BasicBlock::Create(ctx_, "str.copy", cur_llvm_fn_);
+        auto* end = llvm::BasicBlock::Create(ctx_, "str.return", cur_llvm_fn_);
+        builder_.CreateCondBr(aliases_argument, copy, end);
+        builder_.SetInsertPoint(copy);
+        auto* owned = copy_string_segment(pointer, string_length(value));
+        builder_.CreateBr(end);
+        builder_.SetInsertPoint(end);
+        auto* result = builder_.CreatePHI(german_text_type(), 2);
+        result->addIncoming(value, foreign);
+        result->addIncoming(owned, copy);
+        return result;
+    }
 
     // Debug builds carry DWARF 5 with one compile unit per LLVM module/CGU.
     // Source paths are virtualized to workspace-relative names so cached CGU
@@ -599,11 +756,19 @@ private:
 
     void define_struct_layout(llvm::StructType* type, const sema::StructTypeSem& st) {
         const auto& layout = llvm_mod_->getDataLayout();
+        // These two records mirror the runtime's keel_trap_info_t.
+        const bool native_trap = st.is_repr_c && (st.name == "$isolate.native_trap" ||
+            (st.name == "NativeTrapInfo" && st.defining_pkg == "std.err"));
+        if (native_trap) native_trap_layouts_.insert(type);
+        const auto field_layout = [&](const sema::StructFieldSem& field) -> llvm::Type* {
+            if (native_trap && field.name == "message") return ptr_ty();
+            return llvm_type(field.type);
+        };
         const bool field_alignment = std::ranges::any_of(st.fields, [](const auto& field) { return field.alignment > 1; });
         std::vector<llvm::Type*> physical;
         if (!field_alignment && !(st.packed && st.alignment > 1)) {
             for (const auto& field : st.fields) {
-                auto* underlying = llvm_type(field.type);
+                auto* underlying = field_layout(field);
                 physical.push_back(underlying->isVoidTy() ? llvm::ArrayType::get(i8_ty(), 0) : underlying);
             }
             if (!st.packed) append_alignment(physical, st.alignment);
@@ -616,7 +781,7 @@ private:
         llvm::Align aggregate(std::max(1u, st.alignment));
         uint64_t offset = 0;
         for (const auto& field : st.fields) {
-            auto* underlying = llvm_type(field.type);
+            auto* underlying = field_layout(field);
             if (underlying->isVoidTy()) underlying = llvm::ArrayType::get(i8_ty(), 0);
             const auto natural = st.packed ? llvm::Align(1) : layout.getABITypeAlign(underlying);
             const auto required = std::max(natural, llvm::Align(std::max(1u, field.alignment)));
@@ -641,8 +806,9 @@ private:
 
     llvm::Value* extract_field(llvm::Value* aggregate, unsigned index, llvm::StringRef name = {}) {
         const auto custom = field_paths_.find(aggregate->getType());
-        if (custom == field_paths_.end()) return builder_.CreateExtractValue(aggregate, index, name);
-        return builder_.CreateExtractValue(aggregate, custom->second.at(index), name);
+        auto* value = custom == field_paths_.end() ? builder_.CreateExtractValue(aggregate, index, name)
+            : builder_.CreateExtractValue(aggregate, custom->second.at(index), name);
+        return index == 1 && native_trap_layouts_.contains(aggregate->getType()) ? string_from_c(value) : value;
     }
 
     llvm::Value* field_address(llvm::Type* type, llvm::Value* aggregate, unsigned index, llvm::StringRef name = {}) {
@@ -710,7 +876,7 @@ private:
                         case sema::PrimType::Kind::F32: return llvm::Type::getFloatTy(ctx_);
                         case sema::PrimType::Kind::F64: return f64_ty();
                         case sema::PrimType::Kind::String:
-                        case sema::PrimType::Kind::Bytes: return ptr_ty();
+                        case sema::PrimType::Kind::Bytes: return german_text_type();
                         case sema::PrimType::Kind::ArenaMgr: return ptr_ty();
                         default: return i64_ty();
                     }
@@ -811,8 +977,6 @@ private:
         decl("keel_print_f64", void_ty(), {f64_ty()});
         decl("keel_print_bool", void_ty(), {i1_ty()});
         decl("keel_assert_eq", void_ty(), {i64_ty(), i64_ty()});
-        decl("keel_str_concat", ptr_ty(), {ptr_ty(), ptr_ty()});
-        decl("keel_str_eq_cstr", i64_ty(), {ptr_ty(), ptr_ty()});
         decl("keel_arena_create", ptr_ty(), {i64_ty()});
         decl("keel_arena_destroy", void_ty(), {ptr_ty()});
         decl("keel_arena_used", i64_ty(), {ptr_ty()});
@@ -1060,10 +1224,10 @@ private:
             llvm::Value* value = nullptr;
             if (field.name == "kind") value = trap_kind(load(0), field.type);
             else if (field.name == "message") {
-                value = load(1);
+                value = string_from_c(load(1));
                 if (copy_message) {
                     // The runtime reuses its message buffer on the next trap.
-                    value = builder_.CreateCall(fn_map_.at("keel_str_concat"), {value, builder_.CreateGlobalString("")});
+                    value = copy_string_segment(string_data(value), string_length(value));
                 }
             } else if (field.name == "pcs") value = load(2);
             else if (field.name == "pc_count") value = builder_.CreateZExtOrTrunc(load(3), llvm_type(field.type));
@@ -1091,10 +1255,11 @@ private:
         llvm::IRBuilderBase::InsertPointGuard saved(builder_);
         builder_.SetInsertPoint(llvm::BasicBlock::Create(ctx_, "entry", thunk));
         builder_.SetCurrentDebugLocation({});
+        auto* saved_function = std::exchange(cur_llvm_fn_, thunk);
         auto* receiver = builder_.CreateLoad(llvm_type(policy.value->type), thunk->getArg(0));
         auto* raw = thunk->getArg(1);
         const auto load_message = [&] {
-            return builder_.CreateLoad(ptr_ty(), builder_.CreateStructGEP(trap_info_layout(), raw, 1));
+            return string_from_c(builder_.CreateLoad(ptr_ty(), builder_.CreateStructGEP(trap_info_layout(), raw, 1)));
         };
         llvm::CallInst* action;
         if (policy.trap_info == sema::kInvalidType) {
@@ -1118,6 +1283,7 @@ private:
             }
         }
         builder_.CreateRet(decision);
+        cur_llvm_fn_ = saved_function;
         return thunk;
     }
 
@@ -1129,6 +1295,39 @@ private:
         builder_.CreateStore(trap_decider(policy), builder_.CreateStructGEP(layout, manager, 0));
         builder_.CreateStore(state, builder_.CreateStructGEP(layout, manager, 1));
         return manager;
+    }
+
+    void push_legacy_error_evidence(llvm::Function* handler, llvm::Value* context) {
+        // The Stage-1 compatibility callback uses the message and ignores the
+        // legacy kind string. Keep the policy on cleanup_top while the runtime
+        // enters its stack-based isolation boundary.
+        auto* signature = llvm::FunctionType::get(i32_ty(), {ptr_ty(), ptr_ty(), i1_ty()}, false);
+        auto* decide = llvm::Function::Create(signature, llvm::Function::InternalLinkage,
+                                              handler->getName() + ".decide", llvm_mod_.get());
+        decide->addFnAttr(llvm::Attribute::NoUnwind);
+        decide->addParamAttr(2, llvm::Attribute::ZExt);
+        {
+            llvm::IRBuilderBase::InsertPointGuard saved(builder_);
+            builder_.SetInsertPoint(llvm::BasicBlock::Create(ctx_, "entry", decide));
+            builder_.SetCurrentDebugLocation({});
+            auto* raw = decide->getArg(1);
+            auto* message = builder_.CreateLoad(ptr_ty(), builder_.CreateStructGEP(trap_info_layout(), raw, 1));
+            auto* saved_function = std::exchange(cur_llvm_fn_, decide);
+            auto* action = builder_.CreateCall(handler, {
+                builder_.CreatePtrToInt(decide->getArg(0), i64_ty()),
+                string_literal(""), string_from_c(message),
+                builder_.CreateZExt(decide->getArg(2), i64_ty())});
+            cur_llvm_fn_ = saved_function;
+            builder_.CreateRet(builder_.CreateSelect(
+                builder_.CreateICmpEQ(action, builder_.getInt64(KEEL_TRAP_ISOLATE_TASK)),
+                builder_.getInt32(KEEL_TRAP_DECISION_ISOLATE_TASK),
+                builder_.getInt32(KEEL_TRAP_DECISION_POISON_AND_ABORT)));
+        }
+        auto* layout = llvm::StructType::get(ctx_, {ptr_ty(), ptr_ty()});
+        auto* manager = create_entry_alloca(layout, "err.manager");
+        builder_.CreateStore(decide, builder_.CreateStructGEP(layout, manager, 0));
+        builder_.CreateStore(builder_.CreateIntToPtr(context, ptr_ty()), builder_.CreateStructGEP(layout, manager, 1));
+        legacy_error_evidence_.push_back(push_evidence(0, "err", manager));
     }
 
     llvm::Value* emit_isolate(const ir::IrIsolate& isolate, sema::SemTypeId type) {
@@ -1236,8 +1435,16 @@ private:
 
 #include "llvm_exports.inc"
 
-    llvm::Function* wasm_abi_adapter(const ir::IrFunction& fn, llvm::FunctionType* kir_type) {
-        if (!fn.is_extern || fn.from_metadata || !llvm_mod_->getTargetTriple().isWasm()) return nullptr;
+    llvm::Function* foreign_abi_adapter(const ir::IrFunction& fn, llvm::FunctionType* kir_type) {
+        if (!fn.is_extern || fn.from_metadata) return nullptr;
+        const bool wasm = llvm_mod_->getTargetTriple().isWasm();
+        const bool text_result = german_text(fn.ret_type);
+        const bool text_param = std::ranges::any_of(fn.params, [&](const auto& param) {
+            return german_text(param.type) && !param.borrowed;
+        });
+        const bool path_view = fn.name == "keel_osfs_read_at" && fn.params.size() == 6 &&
+            std::holds_alternative<sema::StructTypeSem>(tp_.get(fn.params[1].type).kind);
+        if (!wasm && !text_result && !text_param && !path_view) return nullptr;
         auto* word = intptr_ty();
         auto* ptr = ptr_ty();
         llvm::FunctionType* c_type = nullptr;
@@ -1251,7 +1458,7 @@ private:
         else if (fn.name == "memset") c_type = llvm::FunctionType::get(ptr, {ptr, i32_ty(), word}, false);
         else if (fn.name == "memcmp") c_type = llvm::FunctionType::get(i32_ty(), {ptr, ptr, word}, false);
         else if (fn.name == "strlen") c_type = llvm::FunctionType::get(word, {ptr}, false);
-        else if (word->isIntegerTy(32)) {
+        else if (wasm && word->isIntegerTy(32)) {
             if (fn.name == "keel_cleanup_top") c_type = llvm::FunctionType::get(ptr, {}, false);
             else if (fn.name == "keel_cleanup_disarm") c_type = llvm::FunctionType::get(void_ty(), {ptr}, false);
             else if (fn.name == "keel_cleanup_unwind_to")
@@ -1262,33 +1469,89 @@ private:
                 c_type = llvm::FunctionType::get(void_ty(), {ptr, i32_ty(), ptr, i64_ty()}, false);
             }
         }
+        if (!c_type && (text_param || text_result || path_view)) {
+            std::vector<llvm::Type*> params(kir_type->params().begin(), kir_type->params().end());
+            for (auto*& param : params)
+                if (param == german_text_type()) param = ptr;
+            if (path_view) params[1] = llvm::StructType::get(ctx_, {ptr, word});
+            c_type = llvm::FunctionType::get(text_result ? ptr : kir_type->getReturnType(), params, false);
+        }
         if (!c_type || c_type->getNumParams() != kir_type->getNumParams()) return nullptr;
 
-        const auto convertible = [](llvm::Type* src, llvm::Type* dst) {
+        const auto convertible = [&](llvm::Type* src, llvm::Type* dst) {
             return src == dst || ((src->isIntegerTy() || src->isPointerTy()) &&
-                                  (dst->isIntegerTy() || dst->isPointerTy()));
+                                  (dst->isIntegerTy() || dst->isPointerTy())) ||
+                                  (src == german_text_type() && dst->isPointerTy()) ||
+                                  (src->isPointerTy() && dst == german_text_type());
         };
         if (!convertible(c_type->getReturnType(), kir_type->getReturnType())) return nullptr;
         for (unsigned i = 0; i < c_type->getNumParams(); ++i) {
+            if (path_view && i == 1) continue;
             if (!convertible(kir_type->getParamType(i), c_type->getParamType(i))) return nullptr;
         }
 
         auto callee = llvm_mod_->getOrInsertFunction(symbol, c_type);
+        if (fn.name == "keel_str_byte_len" && c_type->getNumParams() == 1 &&
+            c_type->getParamType(0)->isPointerTy() && c_type->getReturnType()->isIntegerTy(64)) {
+            // The raw foreign symbol scans a C string. Keel callers with a
+            // String obtain the length directly from the value's metadata.
+            if (auto* length = llvm::dyn_cast<llvm::Function>(callee.getCallee())) {
+                length->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
+                length->addFnAttr(llvm::Attribute::NoUnwind);
+                length->addFnAttr(llvm::Attribute::WillReturn);
+            }
+        }
         if (kir_type == c_type) return llvm::cast<llvm::Function>(callee.getCallee());
         auto* adapter = llvm::Function::Create(kir_type, llvm::GlobalValue::InternalLinkage,
-                                               "keel.wasm.abi." + fn.name, llvm_mod_.get());
-        llvm::IRBuilder<> entry(llvm::BasicBlock::Create(ctx_, "entry", adapter));
+                                               "keel.foreign.abi." + fn.name, llvm_mod_.get());
+        adapter->addFnAttr(llvm::Attribute::NoUnwind);
+        llvm::IRBuilderBase::InsertPointGuard saved(builder_);
+        builder_.SetInsertPoint(llvm::BasicBlock::Create(ctx_, "entry", adapter));
+        auto* saved_function = std::exchange(cur_llvm_fn_, adapter);
         const auto cast = [&](llvm::Value* value, llvm::Type* type, bool signed_integer = false) {
             if (value->getType() == type) return value;
-            if (type->isPointerTy()) return entry.CreateIntToPtr(value, type);
-            if (value->getType()->isPointerTy()) return entry.CreatePtrToInt(value, type);
-            return entry.CreateIntCast(value, type, signed_integer);
+            if (value->getType() == german_text_type()) return string_to_c(value);
+            if (type == german_text_type()) return string_from_c(value);
+            if (type->isPointerTy()) return builder_.CreateIntToPtr(value, type);
+            if (value->getType()->isPointerTy()) return builder_.CreatePtrToInt(value, type);
+            return builder_.CreateIntCast(value, type, signed_integer);
         };
-        llvm::SmallVector<llvm::Value*> args;
-        for (auto& arg : adapter->args()) args.push_back(cast(&arg, c_type->getParamType(arg.getArgNo())));
-        auto* result = entry.CreateCall(callee, args);
-        if (kir_type->getReturnType()->isVoidTy()) entry.CreateRetVoid();
-        else entry.CreateRet(cast(result, kir_type->getReturnType(), fn.name == "memcmp"));
+        if (fn.name == "keel_str_address" && text_param) {
+            builder_.CreateRet(builder_.CreatePtrToInt(string_address(adapter->getArg(0)), i64_ty()));
+        } else if (fn.name == "keel_str_byte_len" && text_param) {
+            builder_.CreateRet(string_length(adapter->getArg(0)));
+        } else if (fn.name == "keel_str_byte_at" && text_param) {
+            auto* text = adapter->getArg(0);
+            auto* index = adapter->getArg(1);
+            builder_.CreateRet(island_runtime("keel_str_byte_at_known", i64_ty(),
+                                              {string_data(text), string_length(text), index}));
+        } else if (fn.name == "keel_str_slice_cstr" && text_param) {
+            builder_.CreateRet(string_result("keel_str_value_slice_bytes",
+                {string_slot(adapter->getArg(0)), adapter->getArg(1), adapter->getArg(2)}));
+        } else if (fn.name == "keel_str_eq_cstr" && text_param) {
+            builder_.CreateRet(builder_.CreateZExt(equal_strings(adapter->getArg(0), adapter->getArg(1)), i64_ty()));
+        } else {
+            llvm::SmallVector<llvm::Value*> args, scratch;
+            for (auto& arg : adapter->args()) {
+                auto* param = c_type->getParamType(arg.getArgNo());
+                if (path_view && arg.getArgNo() == 1) {
+                    // keel_path_view_t borrows a byte span for the duration of
+                    // the read. FsPathView's Keel field is a full String.
+                    args.push_back(slice_pair(param, string_data(extract_field(&arg, 0)), extract_field(&arg, 1)));
+                } else if (text_result && arg.getType() == german_text_type()) {
+                    llvm::Value* buffer = nullptr;
+                    args.push_back(string_to_c(&arg, &buffer));
+                    if (buffer) scratch.push_back(buffer);
+                } else {
+                    args.push_back(cast(&arg, param));
+                }
+            }
+            auto* result = builder_.CreateCall(callee, args);
+            if (kir_type->getReturnType()->isVoidTy()) builder_.CreateRetVoid();
+            else if (text_result) builder_.CreateRet(import_string_result(result, scratch));
+            else builder_.CreateRet(cast(result, kir_type->getReturnType(), fn.name == "memcmp"));
+        }
+        cur_llvm_fn_ = saved_function;
         return adapter;
     }
 
@@ -1305,11 +1568,11 @@ private:
                     params.push_back(llvm_type(p.type));
                 }
             }
-            if (fn.is_extern && (arena_ffi_name(fn.name) || fn.name == "keel_str_eq_cstr")) continue;
+            if (fn.is_extern && arena_ffi_name(fn.name)) continue;
             if (fn.is_extern && !fn.from_metadata && fn.name.starts_with("keel_abi_select_") &&
                 fn_map_.contains(fn.name)) continue;
             auto* ft = llvm::FunctionType::get(llvm_type(fn.ret_type), params, false);
-            if (auto* adapter = wasm_abi_adapter(fn, ft)) {
+            if (auto* adapter = foreign_abi_adapter(fn, ft)) {
                 fn_map_[fn.name] = adapter;
                 continue;
             }
@@ -1328,10 +1591,11 @@ private:
             const bool internal = internalize_ && !external && !chunk_export &&
                 ((shared_library_ && shard_count_ <= 1 && !shared_runtime_entry) ||
                  (!shared_library_ && fn.export_symbol.empty() && shard_count_ <= 1 && !host_entry));
+            const bool host_text = host_entry && (fn.name == "stage1_analyze_snapshot" || fn.name == "stage1_format_source");
             auto* lfn = llvm::Function::Create(ft,
                                                internal ? llvm::GlobalValue::InternalLinkage
                                                         : llvm::GlobalValue::ExternalLinkage,
-                                               sym_name, llvm_mod_.get());
+                                               host_text ? sym_name + ".value" : sym_name, llvm_mod_.get());
             lfn->addFnAttr(llvm::Attribute::NoUnwind);
             for (size_t i = 0; i < fn.params.size(); ++i) {
                 if (tp_.is_heap_ref(fn.params[i].type))
@@ -1356,6 +1620,7 @@ private:
             }
             fn_map_[fn.name] = lfn;
             if (!fn.export_symbol.empty() && !external) emit_c_export(fn, lfn);
+            if (host_text && !external) emit_stage1_host_text_entry(fn, lfn, sym_name);
         }
     }
 
@@ -1647,8 +1912,11 @@ private:
                               llvm::MDBuilder(ctx_).createBranchWeights(1, 1024));
 
         builder_.SetInsertPoint(trap_bb);
-        if (kind == KEEL_TRAP_KIND_RUNTIME) builder_.CreateCall(fn_map_.at("keel_trap"), {msg});
-        else builder_.CreateCall(fn_map_.at("keel_trap_with_kind"), {builder_.getInt32(kind), msg});
+        if (msg->getType() == german_text_type()) msg = string_to_c(msg);
+        if (kind == KEEL_TRAP_KIND_RUNTIME)
+            builder_.CreateCall(platform_function("keel_trap", void_ty(), {ptr_ty()}), {msg});
+        else builder_.CreateCall(platform_function("keel_trap_with_kind", void_ty(), {i32_ty(), ptr_ty()}),
+                                 {builder_.getInt32(kind), msg});
         builder_.CreateUnreachable();
 
         builder_.SetInsertPoint(ok_bb);
@@ -1986,9 +2254,8 @@ private:
     }
 
     llvm::Value* emit_equal(llvm::Value* lhs, llvm::Value* rhs, sema::SemTypeId type) {
-        if (type == tp_.string_type()) {
-            auto* equivalent = builder_.CreateCall(fn_map_.at("keel_str_eq_cstr"), {lhs, rhs});
-            return builder_.CreateICmpNE(equivalent, llvm::ConstantInt::get(i64_ty(), 0));
+        if (german_text(type)) {
+            return equal_strings(lhs, rhs);
         }
         if (const auto* structure = std::get_if<sema::StructTypeSem>(&tp_.get(type).kind)) {
             llvm::Value* equal = builder_.getTrue();
@@ -2103,7 +2370,7 @@ private:
                 auto* divisor = builder_.CreateSelect(is_neg1, llvm::ConstantInt::get(operand_ty, 1), r);
                 return builder_.CreateSRem(l, divisor);
             }
-            case TokenKind::PlusPlus:  return builder_.CreateCall(fn_map_["keel_str_concat"], {l, r});
+            case TokenKind::PlusPlus:  return concat_strings(l, r);
             case TokenKind::Amp:
             case TokenKind::AmpEq:     return builder_.CreateAnd(l, r);
             case TokenKind::Pipe:
@@ -2379,21 +2646,12 @@ private:
             auto* first = builder_.CreateGEP(slice_element(result), data, start);
             return slice_pair(llvm_type(result), first, length);
         }
-        auto* limit = slice_value(data, result).length;
-        auto* length = checked_slice_length(start, end, limit);
-        require_utf8_boundary(data, start, limit);
-        require_utf8_boundary(data, end, limit);
-        if (intptr_ty() != i64_ty()) {
-            emit_trap_branch(builder_.CreateICmpUGE(length, builder_.getInt64(intptr_ty()->getBitMask())),
-                             "String slice is too large for target memory");
-            length = builder_.CreateTrunc(length, intptr_ty());
-        }
-        auto* dest = builder_.CreateCall(platform_function("keel_rt_alloc_cstr", ptr_ty(), {intptr_ty()}), {length});
-        emit_trap_branch(builder_.CreateIsNull(dest), "out of memory slicing String");
-        auto* first = builder_.CreateGEP(i8_ty(), data, start);
-        builder_.CreateMemCpy(dest, llvm::Align(1), first, llvm::Align(1), length);
-        builder_.CreateStore(builder_.getInt8(0), builder_.CreateGEP(i8_ty(), dest, length));
-        return dest;
+        const auto text = slice_value(data, result);
+        auto* length = checked_slice_length(start, end, text.length);
+        require_utf8_boundary(text.data, start, text.length);
+        require_utf8_boundary(text.data, end, text.length);
+        // Range expressions produce an owned copy in the current scope.
+        return copy_string_segment(builder_.CreateGEP(i8_ty(), text.data, start), length, true);
     }
 
     llvm::Align natural_alignment(llvm::Type* type) const {
@@ -2879,7 +3137,8 @@ private:
         auto* done = llvm::BasicBlock::Create(ctx_, "select.done", cur_llvm_fn_);
         auto* dispatch = builder_.CreateSwitch(winner, failure, select.arms.size());
         builder_.SetInsertPoint(failure);
-        call("keel_trap", {builder_.CreateGlobalString("select completed without a matching arm")});
+        builder_.CreateCall(platform_function("keel_trap", void_ty(), {ptr_ty()}),
+                            {builder_.CreateGlobalString("select completed without a matching arm")});
         builder_.CreateUnreachable();
         for (size_t i = 0; i < select.arms.size(); ++i) {
             const auto& arm = select.arms[i];
@@ -2964,7 +3223,8 @@ private:
         auto* dispatch = builder_.CreateSwitch(winner, failure, select.arms.size());
         builder_.SetInsertPoint(failure);
         call("keel_abi_select_destroy", {selection});
-        call("keel_trap", {builder_.CreateGlobalString("select completed without a matching arm")});
+        builder_.CreateCall(platform_function("keel_trap", void_ty(), {ptr_ty()}),
+                            {builder_.CreateGlobalString("select completed without a matching arm")});
         builder_.CreateUnreachable();
         for (size_t i = 0; i < select.arms.size(); ++i) {
             const auto& arm = select.arms[i];
@@ -3060,7 +3320,7 @@ private:
                     llvm::Type* ft = llvm_type(expr.type);
                     return llvm::ConstantFP::get(ft->isFloatingPointTy() ? ft : f64_ty(), e.value);
                 } else if constexpr (std::is_same_v<T, ir::IrStringLit>) {
-                    return builder_.CreateGlobalString(e.value);
+                    return string_literal(e.value);
                 } else if constexpr (std::is_same_v<T, ir::IrBoolLit>) {
                     return llvm::ConstantInt::get(i1_ty(), e.value ? 1 : 0);
                 } else if constexpr (std::is_same_v<T, ir::IrVoidLit>) {
@@ -3216,6 +3476,18 @@ private:
                             {condition, builder_.getInt1(e.callee == "__keel_likely")});
                     }
                     const auto target = runtime_symbol(e.callee);
+                    if (target == "keel_str_concat") {
+                        auto* a = emit_expr(*e.args[0]);
+                        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                        auto* b = emit_expr(*e.args[1]);
+                        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                        return concat_strings(a, b);
+                    }
+                    if (target == "$kir.string.evacuate") {
+                        auto* value = emit_expr(*e.args[0]);
+                        if (builder_.GetInsertBlock()->hasTerminator()) return nullptr;
+                        return evacuate_text(value);
+                    }
                     llvm::Function* callee = fn_map_[target];
                     if (!callee && (target == "keel_island_freeze" || target == "keel_island_import_frozen" ||
                                     target == "keel_island_adopt")) {
@@ -3265,8 +3537,24 @@ private:
                             callee->getArg(i)->getType() == i64_ty()) {
                             av = builder_.CreatePtrToInt(av, i64_ty());
                         }
+                        if (av && av->getType() == german_text_type() && callee->getArg(i)->getType()->isPointerTy())
+                            av = string_to_c(av);
                         args.push_back(av);
                     }
+                    if (target == "keel_err_mgr_push") {
+                        auto* handler = llvm::dyn_cast<llvm::Function>(args.front());
+                        if (handler && handler->getName().starts_with("keel_fn_$evidence.legacy.decide.")) {
+                            push_legacy_error_evidence(handler, args[1]);
+                            return nullptr;
+                        }
+                    }
+                    if (target == "keel_err_mgr_pop" && !legacy_error_evidence_.empty()) {
+                        pop_evidence(legacy_error_evidence_.back());
+                        legacy_error_evidence_.pop_back();
+                        return nullptr;
+                    }
+                    if (target == "keel_rt_trap_try_call" && !legacy_error_evidence_.empty())
+                        args[2] = llvm::ConstantPointerNull::get(ptr_ty());
                     if (const auto* chunk = wasm_chunk(); chunk && chunk->lazy_modules) {
                         const auto it = chunk->lazy_modules->find(target);
                         // Stage-1 KIR supplies the package graph instead of per-call lazy markers.
@@ -4456,17 +4744,6 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     if (timings) timings->llvm_lower_us = elapsed_us(lower_start);
     if (!module) return nullptr;
     if (opts.wasm_trace) prepare_wasm_trace(*module, *opts.wasm_trace);
-    // String indexing and explicit byte-length calls share this runtime
-    // symbol. LLVM can reuse the length until a possible write to the string.
-    if (auto* length = module->getFunction("keel_str_byte_len");
-        length && length->isDeclaration() && !length->isVarArg() &&
-        length->getReturnType()->isIntegerTy(64) && length->arg_size() == 1 &&
-        length->getArg(0)->getType()->isPointerTy()) {
-        length->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
-        length->addFnAttr(llvm::Attribute::NoUnwind);
-        length->addFnAttr(llvm::Attribute::WillReturn);
-    }
-
     llvm::LoopAnalysisManager lam;
     llvm::FunctionAnalysisManager fam;
     llvm::CGSCCAnalysisManager cgam;
@@ -6255,6 +6532,7 @@ private:
         add("arena_used", n, {m});
         add("arena_live", n, {m});
         functions_.emplace("keel_str_concat", Signature{s, {s, s}, true});
+        functions_.emplace("$kir.string.evacuate", Signature{s, {s}, true});
         declare_select_abi(n, v, n, [&](const char* name, Type ret, std::vector<Type> arguments) {
             functions_.emplace(name, Signature{ret, std::move(arguments), true});
         });
@@ -8238,7 +8516,7 @@ std::vector<CguShard> partition_ir_module(const ir::IrModule& module, const KirM
 
 std::string cgu_key_material(const CguShard& shard, bool has_locations,
                              const CodegenOptions& opts) {
-    std::string material = "keel-cgu-v6\n";
+    std::string material = "keel-cgu-v10\n";
     material += "compiler=keelc-0.1\n";
     material += std::string("llvm=") + LLVM_VERSION_STRING + "\n";
     material += "triple=" + normalized_target(opts.target_triple).str() + "\n";

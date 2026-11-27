@@ -1,0 +1,92 @@
+import std.err.{ErrorManager, TrapAction}
+import std.internal.rt.{byte_slice_raw}
+import std.mem.{ArenaMgr}
+
+@no_alloc
+extern "c" fn keel_rt_audit_alloc_total() -> i64
+extern "c" fn strlen(text: String) -> usize
+extern "c" fn strchr(text: String, byte: i32) -> String
+
+struct Policy {}
+
+impl ErrorManager for Policy {
+    fn on_trap(self, message: String) -> TrapAction {
+        return TrapAction.IsolateTask
+    }
+
+    fn trap_count(self) -> i64 { return 0 }
+
+    fn last_trap(self) -> String { return "" }
+}
+
+@no_alloc
+fn scoped() {
+    with (err: Policy {}) {}
+}
+
+fn check_error_scope() {
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    scoped()
+    assert_eq(unsafe { keel_rt_audit_alloc_total() } - before, 0)
+}
+
+fn join(a: String, b: String) -> String { return a ++ b }
+
+fn check_strings() {
+    assert_eq(sizeof[String](), 24)
+    let parent = ArenaMgr.create(65536)
+    defer parent.destroy()
+    with (mem: parent) {
+        let before = unsafe { keel_rt_audit_alloc_total() }
+        let used = parent.used()
+        let short = join("abcdefghijklmnopqrst", "uvw")
+        assert_eq(unsafe { keel_rt_audit_alloc_total() } - before, 0)
+        assert_eq(parent.used(), used)
+        assert_eq(short.len, 23)
+        assert_eq(unsafe { strlen(short) } as i64, 23)
+        assert_msg(short == "abcdefghijklmnopqrstuvw", "inline text contents")
+        assert_eq(short[22] as i64, 119)
+        assert_msg(byte_slice_raw(short, 20, 23) == "uvw", "inline text slice")
+
+        let scratch = ArenaMgr.create(65536)
+        let evacuated = with (mem: scratch) {
+            let long = join(short, "xyz")
+            assert_msg(scratch.used() > 0, "long concat uses the scratch arena")
+            scratch.evacuate(long)
+        }
+        scratch.destroy()
+        assert_msg(parent.used() > used, "evacuation uses the parent arena")
+        assert_msg(evacuated == "abcdefghijklmnopqrstuvwxyz", "evacuated text survives scratch destroy")
+        assert_eq(unsafe { strlen(evacuated) } as i64, 26)
+    }
+}
+
+fn check_native() {
+    check_strings()
+    check_error_scope()
+    let inline = join("abc", "def")
+    let suffix = unsafe { strchr(inline, 100 as i32) }
+    assert_msg(suffix == "def", "C result can alias its inline String argument")
+    println("German String ABI and stack error evidence ok")
+}
+
+@cfg(target_os: "macos")
+fn main() { check_native() }
+
+@cfg(target_os: "linux")
+fn main() { check_native() }
+
+@cfg(target_os: "windows")
+fn main() { check_native() }
+
+@cfg(target_arch: "wasm32")
+fn main() -> i64 {
+    check_strings()
+    return 0
+}
+
+@cfg(target_arch: "wasm64")
+fn main() -> i64 {
+    check_strings()
+    return 0
+}
