@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <functional>
 #include <semaphore>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -1962,6 +1963,139 @@ void test_sim_chaos_replay() {
     require(keel_coro_set_slab_stack_size(0), "could not restore stack configuration");
 }
 
+constexpr uint64_t shrink_invariant = 71, shrink_site = 902, shrink_task = 7;
+
+struct ShrinkReplay {
+    size_t calls = 0;
+    size_t invalid = 0;
+    size_t wrong_site = 0;
+};
+
+bool replay_shrink_workload(const keel_sim_decision_log_t* log, void* ctx, keel_sim_replay_outcome_t* outcome) {
+    auto& stats = *static_cast<ShrinkReplay*>(ctx);
+    ++stats.calls;
+    require(log->transcript_hash == keel_sim_decision_log_hash(log), "every replay sees a consistent transcript hash");
+    keel_sim_universe_t universe;
+    keel_sim_universe_init(&universe, 71, 0);
+    keel_sim_spawn_node(&universe, nullptr);
+    const auto peer = keel_sim_spawn_node(&universe, nullptr).node_id;
+    uint64_t steps = 0, lock = 0, quota = 0;
+    bool cancelled = false, trigger = false, legal = true;
+    for (size_t i = 0; i < log->count; ++i) {
+        const auto& d = log->decisions[i];
+        switch (d.kind) {
+        case KEEL_SIM_STEP_TASK: steps += d.value; break;
+        case KEEL_SIM_INJECT_LOCK_CONTEND: lock = d.value; break;
+        case KEEL_SIM_INJECT_QUOTA_TRAP:
+            legal &= lock >= 2;
+            quota = d.value;
+            break;
+        case KEEL_SIM_INJECT_CANCEL: cancelled = true; break;
+        case KEEL_SIM_NODE_CRASH: keel_sim_crash_node(&universe, peer); break;
+        case KEEL_SIM_NODE_REBOOT: legal &= keel_sim_reboot_node(&universe, peer); break;
+        case KEEL_SIM_PAYLOAD_BYTES:
+            trigger = std::find(d.payload, d.payload + d.payload_len, 0xa5) != d.payload + d.payload_len;
+            break;
+        case KEEL_SIM_YIELD_JITTER:
+        case KEEL_SIM_CLOCK_ADVANCE:
+            break;
+        default: legal = false; break;
+        }
+    }
+    if (steps >= 4 && quota >= 3 && trigger) {
+        *outcome = {true, shrink_invariant, cancelled ? shrink_site : shrink_site + 1};
+        if (legal && !cancelled) ++stats.wrong_site;
+    }
+    if (!legal) ++stats.invalid;
+    return legal;
+}
+
+void test_decision_log_shrinking() {
+    keel_sim_decision_log_t initial;
+    keel_sim_decision_log_init(&initial);
+    auto push = [&](uint32_t kind, uint64_t subject, uint64_t value) {
+        require(keel_sim_decision_log_push(&initial, {kind, 0, subject, value, {}}), "append chaos decision");
+    };
+    for (uint64_t i = 1; i <= 90; ++i) {
+        push(KEEL_SIM_STEP_TASK, shrink_task, 1);
+        push(KEEL_SIM_YIELD_JITTER, shrink_task, i);
+    }
+    for (uint64_t i = 1; i <= 14; ++i) push(KEEL_SIM_CLOCK_ADVANCE, 0, i * 100);
+    push(KEEL_SIM_INJECT_LOCK_CONTEND, shrink_task, 200);
+    push(KEEL_SIM_INJECT_QUOTA_TRAP, shrink_task, 150);
+    push(KEEL_SIM_INJECT_CANCEL, shrink_task, 0);
+    push(KEEL_SIM_NODE_CRASH, 1, 0);
+    push(KEEL_SIM_NODE_REBOOT, 1, 0);
+    require(keel_sim_decision_log_push(&initial, {KEEL_SIM_PAYLOAD_BYTES, 8, shrink_task, 0,
+                                               {1, 2, 3, 4, 5, 0xa5, 6, 7}}) &&
+                initial.count == 200, "construct a 200-step counterexample");
+    require(!keel_sim_decision_log_push(&initial, {KEEL_SIM_STEP_TASK, 0, shrink_task, 0, {}}) &&
+                !keel_sim_decision_log_push(&initial, {KEEL_SIM_PAYLOAD_BYTES, 17, shrink_task, 0, {}}),
+            "reject malformed decisions");
+    const auto initial_hash = initial.transcript_hash;
+    keel_sim_shrink_result_t result{};
+    ShrinkReplay stats;
+    require(keel_sim_shrink_decisions(&initial, replay_shrink_workload, &stats, shrink_invariant, shrink_site, &result) &&
+                result.replay_verified && result.original_steps == 200 && result.shrunk_steps == 5 &&
+                result.candidates_tested + 2 == stats.calls && stats.invalid && stats.wrong_site,
+            "shrink the chaos log while rejecting illegal schedules and other failure sites");
+    const auto& log = result.log;
+    require(initial.count == 200 && initial.transcript_hash == initial_hash &&
+                result.transcript_hash == log.transcript_hash &&
+                log.decisions[0].kind == KEEL_SIM_STEP_TASK && log.decisions[0].value == 4 &&
+                log.decisions[1].kind == KEEL_SIM_INJECT_LOCK_CONTEND && log.decisions[1].value == 2 &&
+                log.decisions[2].kind == KEEL_SIM_INJECT_QUOTA_TRAP && log.decisions[2].value == 3 &&
+                log.decisions[3].kind == KEEL_SIM_INJECT_CANCEL &&
+                log.decisions[4].kind == KEEL_SIM_PAYLOAD_BYTES && log.decisions[4].payload_len == 1 &&
+                log.decisions[4].payload[0] == 0xa5, "minimize quanta, fault magnitudes, and the triggering payload");
+
+    for (size_t i = 0; i < 100; ++i) {
+        keel_sim_replay_outcome_t outcome{};
+        require(replay_shrink_workload(&log, &stats, &outcome) && outcome.failed &&
+                    outcome.invariant_id == shrink_invariant && outcome.fail_site == shrink_site,
+                "every fresh replay reproduces the exact original failure");
+    }
+    keel_sim_shrink_result_t repeated{};
+    require(keel_sim_shrink_decisions(&initial, replay_shrink_workload, &stats, shrink_invariant, shrink_site, &repeated) &&
+                repeated.transcript_hash == result.transcript_hash && repeated.candidates_tested == result.candidates_tested,
+            "shrink order and transcript hash are deterministic");
+    auto len = keel_sim_decision_log_format_json(&log, nullptr, 0);
+    std::string json(len + 1, '\0');
+    require(keel_sim_decision_log_format_json(&log, json.data(), json.size()) == len &&
+                json.contains("\"schema_version\":1") && json.contains("\"build_id\":") &&
+                json.contains("\"hash_verified\":true") && json.contains("\"payload_hex\":\"a5\""),
+            "JSON carries a complete and verified payload transcript");
+    std::printf("DST: %zu -> %zu steps, %zu candidates, hash=%016llx, exact replay=100/100\n",
+                result.original_steps, result.shrunk_steps, result.candidates_tested,
+                static_cast<unsigned long long>(result.transcript_hash));
+
+    auto tampered = initial;
+    tampered.decisions[0].value = 2;
+    auto calls = stats.calls;
+    require(!keel_sim_shrink_decisions(&tampered, replay_shrink_workload, &stats, shrink_invariant, shrink_site, &repeated) &&
+                stats.calls == calls, "reject a modified transcript before replay");
+    for (auto i = tampered.count; i < KEEL_SIM_DECISION_LOG_CAP; ++i)
+        require(keel_sim_decision_log_push(&tampered, {KEEL_SIM_CLOCK_ADVANCE, 0, 0, 1, {}}), "fill the bounded log");
+    require(!keel_sim_decision_log_push(&tampered, {KEEL_SIM_CLOCK_ADVANCE, 0, 0, 1, {}}) &&
+                tampered.count == KEEL_SIM_DECISION_LOG_CAP && tampered.dropped_count == 1,
+            "retaining a bounded log records overflow");
+    tampered.transcript_hash = keel_sim_decision_log_hash(&tampered);
+    require(!keel_sim_shrink_decisions(&tampered, replay_shrink_workload, &stats, shrink_invariant, shrink_site, &repeated) &&
+                stats.calls == calls, "reject a truncated transcript with a valid prefix hash");
+    require(!keel_sim_shrink_decisions(&initial, replay_shrink_workload, &stats, shrink_invariant + 1, shrink_site, &repeated) &&
+                stats.calls == calls + 1 && !repeated.replay_verified, "reject an incorrect invariant at baseline");
+
+    keel_sim_decision_log_init(&tampered);
+    size_t unstable_calls = 0;
+    auto unstable = [](const keel_sim_decision_log_t*, void* ctx, keel_sim_replay_outcome_t* outcome) {
+        auto& calls = *static_cast<size_t*>(ctx);
+        *outcome = {true, shrink_invariant, shrink_site + calls++};
+        return true;
+    };
+    require(!keel_sim_shrink_decisions(&tampered, unstable, &unstable_calls, shrink_invariant, shrink_site, &repeated) &&
+                unstable_calls == 2 && !repeated.replay_verified, "final verification detects replay drift");
+}
+
 } // namespace
 
 int main() {
@@ -1969,6 +2103,7 @@ int main() {
     test_slab_stack_scale();
     test_systemstack();
     test_sim_chaos_replay();
+    test_decision_log_shrinking();
     test_raw_carrier_smoke();
     test_wait_arbitration();
     test_scheduler_deadlines();

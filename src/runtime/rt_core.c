@@ -1264,3 +1264,262 @@ uint64_t keel_sim_trace_hash(const keel_sim_universe_t* u) {
     }
     return hash;
 }
+
+#if !defined(KEEL_WASM_MINIMAL)
+static const char* const sim_decision_names[] = {
+    "STEP_TASK", "YIELD_JITTER", "INJECT_CANCEL", "INJECT_QUOTA_TRAP", "INJECT_LOCK_CONTEND",
+    "NET_DELIVER", "NET_DROP", "NET_PARTITION", "NODE_CRASH", "NODE_REBOOT", "CLOCK_ADVANCE", "PAYLOAD_BYTES",
+};
+
+static bool sim_decision_valid(const keel_sim_decision_t* d) {
+    return d->kind >= KEEL_SIM_STEP_TASK && d->kind <= KEEL_SIM_PAYLOAD_BYTES &&
+           (d->kind != KEEL_SIM_STEP_TASK || d->value > 0) &&
+           d->payload_len <= (d->kind == KEEL_SIM_PAYLOAD_BYTES ? KEEL_SIM_DECISION_PAYLOAD_CAP : 0);
+}
+
+static void sim_decision_hash(uint64_t* hash, const keel_sim_decision_t* d) {
+    sim_hash_u64(hash, d->kind);
+    sim_hash_u64(hash, d->subject);
+    sim_hash_u64(hash, d->value);
+    sim_hash_u64(hash, d->payload_len);
+    sim_hash_bytes(hash, d->payload, d->payload_len);
+}
+
+void keel_sim_decision_log_init(keel_sim_decision_log_t* log) {
+    if (!log) return;
+    memset(log, 0, sizeof(*log));
+    log->transcript_hash = SIM_HASH_OFFSET;
+}
+
+bool keel_sim_decision_log_push(keel_sim_decision_log_t* log, keel_sim_decision_t decision) {
+    if (!log || !sim_decision_valid(&decision)) return false;
+    if (log->count >= KEEL_SIM_DECISION_LOG_CAP) {
+        if (log->dropped_count < UINT32_MAX) ++log->dropped_count;
+        return false;
+    }
+    memset(decision.payload + decision.payload_len, 0, sizeof(decision.payload) - decision.payload_len);
+    log->decisions[log->count++] = decision;
+    sim_decision_hash(&log->transcript_hash, &decision);
+    return true;
+}
+
+uint64_t keel_sim_decision_log_hash(const keel_sim_decision_log_t* log) {
+    if (!log || log->count > KEEL_SIM_DECISION_LOG_CAP) return 0;
+    uint64_t hash = SIM_HASH_OFFSET;
+    for (size_t i = 0; i < log->count; ++i) {
+        const keel_sim_decision_t* d = &log->decisions[i];
+        if (!sim_decision_valid(d)) return 0;
+        sim_decision_hash(&hash, d);
+    }
+    return hash;
+}
+
+size_t keel_sim_decision_log_format_json(const keel_sim_decision_log_t* log, char* out, size_t cap) {
+    rt_json_writer_t w = {out, cap, 0};
+    char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE];
+    rt_json_build_id(build_id);
+    uint64_t hash = keel_sim_decision_log_hash(log);
+    bool valid = log && hash && hash == log->transcript_hash;
+    uint32_t count = hash ? log->count : 0;
+    uint32_t dropped = log ? log->dropped_count : 0;
+    rt_json_envelope(&w, build_id, !log ? "unavailable" : (!*build_id || !valid || dropped) ? "partial" : "ok");
+    rt_json_append(&w, "\"window\":{\"start_step\":0,\"end_step\":%" PRIu32
+                       "},\"shard_epochs\":[],\"dropped\":%" PRIu32 ",\"missing\":[", count, dropped);
+    const char* separator = "";
+    const char* missing[] = {!*build_id ? "build_id" : NULL, !valid ? "valid_transcript" : NULL,
+                            dropped ? "dropped_decisions" : NULL};
+    for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); ++i) {
+        if (!missing[i]) continue;
+        rt_json_append(&w, "%s\"%s\"", separator, missing[i]);
+        separator = ",";
+    }
+    rt_json_append(&w, "]},\"data\":{\"transcript_hash\":\"%016" PRIx64
+                       "\",\"hash_verified\":%s,\"decisions\":[", log ? log->transcript_hash : 0,
+                   valid ? "true" : "false");
+    for (size_t i = 0; i < count; ++i) {
+        const keel_sim_decision_t* d = &log->decisions[i];
+        rt_json_append(&w, "%s{\"kind\":\"%s\",\"subject\":%" PRIu64 ",\"value\":%" PRIu64,
+                       i ? "," : "", sim_decision_names[d->kind - KEEL_SIM_STEP_TASK], d->subject, d->value);
+        if (d->kind == KEEL_SIM_PAYLOAD_BYTES) {
+            rt_json_append(&w, ",\"payload_hex\":\"");
+            for (size_t j = 0; j < d->payload_len; ++j) rt_json_append(&w, "%02x", (unsigned)d->payload[j]);
+            rt_json_append(&w, "\"");
+        }
+        rt_json_append(&w, "}");
+    }
+    rt_json_append(&w, "]}}");
+    return w.len;
+}
+
+typedef struct {
+    keel_sim_replay_fn replay;
+    void* ctx;
+    uint64_t invariant_id, fail_site;
+    keel_sim_shrink_result_t* result;
+    keel_sim_decision_log_t candidate;
+} sim_shrink_t;
+
+static bool sim_shrink_reproduces(const sim_shrink_t* s, const keel_sim_decision_log_t* log) {
+    keel_sim_replay_outcome_t outcome = {0};
+    return s->replay(log, s->ctx, &outcome) && outcome.failed &&
+           outcome.invariant_id == s->invariant_id && outcome.fail_site == s->fail_site;
+}
+
+static bool sim_shrink_try(sim_shrink_t* s) {
+    s->candidate.transcript_hash = keel_sim_decision_log_hash(&s->candidate);
+    if (!s->candidate.transcript_hash) return false;
+    ++s->result->candidates_tested;
+    if (!sim_shrink_reproduces(s, &s->candidate)) return false;
+    s->result->log = s->candidate;
+    return true;
+}
+
+static bool sim_decision_removable(uint32_t kind) {
+    switch (kind) {
+    case KEEL_SIM_YIELD_JITTER:
+    case KEEL_SIM_INJECT_CANCEL:
+    case KEEL_SIM_INJECT_QUOTA_TRAP:
+    case KEEL_SIM_INJECT_LOCK_CONTEND:
+    case KEEL_SIM_NET_DROP:
+    case KEEL_SIM_NET_PARTITION:
+    case KEEL_SIM_NODE_CRASH:
+    case KEEL_SIM_NODE_REBOOT:
+    case KEEL_SIM_CLOCK_ADVANCE:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void sim_shrink_faults(sim_shrink_t* s) {
+    const keel_sim_decision_log_t* log = &s->result->log;
+    size_t granularity = 1;
+    for (;;) {
+        size_t eligible = 0;
+        for (size_t i = 0; i < log->count; ++i) eligible += sim_decision_removable(log->decisions[i].kind);
+        if (!eligible) return;
+        if (granularity > eligible) granularity = eligible;
+        size_t width = (eligible + granularity - 1) / granularity;
+        bool accepted = false;
+        for (size_t first = 0; first < eligible; first += width) {
+            size_t ordinal = 0;
+            s->candidate.count = 0;
+            for (size_t i = 0; i < log->count; ++i) {
+                const keel_sim_decision_t* d = &log->decisions[i];
+                if (sim_decision_removable(d->kind)) {
+                    size_t pos = ordinal++;
+                    if (pos >= first && pos - first < width) continue;
+                }
+                s->candidate.decisions[s->candidate.count++] = *d;
+            }
+            if (sim_shrink_try(s)) {
+                accepted = true;
+                break;
+            }
+        }
+        if (accepted) {
+            if (granularity > 1) --granularity;
+        } else {
+            if (granularity == eligible) return;  /* The single-decision pass finished. */
+            granularity *= 2;
+        }
+    }
+}
+
+static bool sim_shrink_join_steps(sim_shrink_t* s, size_t first, size_t end, uint64_t steps) {
+    s->candidate = s->result->log;
+    s->candidate.decisions[first].value = steps;
+    memmove(s->candidate.decisions + first + 1, s->candidate.decisions + end,
+            (s->candidate.count - end) * sizeof(s->candidate.decisions[0]));
+    s->candidate.count -= (uint32_t)(end - first - 1);
+    return sim_shrink_try(s);
+}
+
+static void sim_shrink_steps(sim_shrink_t* s) {
+    const keel_sim_decision_log_t* log = &s->result->log;
+    for (size_t first = 0; first + 1 < log->count;) {
+        const keel_sim_decision_t* d = &log->decisions[first];
+        size_t end = first + 1;
+        uint64_t steps = d->value;
+        while (d->kind == KEEL_SIM_STEP_TASK && end < log->count) {
+            const keel_sim_decision_t* next = &log->decisions[end];
+            if (next->kind != d->kind || next->subject != d->subject || UINT64_MAX - steps < next->value) break;
+            steps += next->value;
+            ++end;
+        }
+        if (end > first + 1 && sim_shrink_join_steps(s, first, end, steps)) continue;
+        if (end > first + 2 &&
+            sim_shrink_join_steps(s, first, first + 2, d->value + log->decisions[first + 1].value)) continue;
+        ++first;
+    }
+}
+
+static void sim_shrink_payload(sim_shrink_t* s, size_t index) {
+    const keel_sim_decision_t* d = &s->result->log.decisions[index];
+    for (size_t width = d->payload_len; width; width = (width == 1 ? 0 : (width + 1) / 2)) {
+        for (size_t first = 0; first + width <= d->payload_len;) {
+            s->candidate = s->result->log;
+            keel_sim_decision_t* reduced = &s->candidate.decisions[index];
+            reduced->payload_len -= (uint32_t)width;
+            memmove(reduced->payload + first, reduced->payload + first + width,
+                    reduced->payload_len - first);
+            memset(reduced->payload + reduced->payload_len, 0, width);
+            if (!sim_shrink_try(s)) ++first;
+        }
+    }
+}
+
+static bool sim_shrink_magnitude(uint32_t kind) {
+    return kind == KEEL_SIM_STEP_TASK || kind == KEEL_SIM_YIELD_JITTER ||
+           kind == KEEL_SIM_INJECT_QUOTA_TRAP || kind == KEEL_SIM_INJECT_LOCK_CONTEND ||
+           kind == KEEL_SIM_CLOCK_ADVANCE;
+}
+
+static void sim_shrink_values(sim_shrink_t* s) {
+    const keel_sim_decision_log_t* log = &s->result->log;
+    for (size_t i = 0; i < log->count; ++i) {
+        const keel_sim_decision_t* d = &log->decisions[i];
+        if (d->kind == KEEL_SIM_PAYLOAD_BYTES) sim_shrink_payload(s, i);
+        if (!sim_shrink_magnitude(d->kind)) continue;
+        uint64_t low = d->kind == KEEL_SIM_STEP_TASK ? 1 : 0;
+        uint64_t high = d->value;
+        /* Probe the smallest value first, then narrow toward the known reproducer. */
+        uint64_t probe = low;
+        while (low < high) {
+            s->candidate = *log;
+            s->candidate.decisions[i].value = probe;
+            if (sim_shrink_try(s)) high = probe;
+            else low = probe + 1;
+            probe = low + (high - low) / 2;
+        }
+    }
+}
+
+bool keel_sim_shrink_decisions(const keel_sim_decision_log_t* initial, keel_sim_replay_fn replay,
+                               void* ctx, uint64_t target_invariant_id, uint64_t target_fail_site,
+                               keel_sim_shrink_result_t* out) {
+    if (!out) return false;
+    sim_shrink_t s = {.replay = replay, .ctx = ctx, .invariant_id = target_invariant_id,
+                      .fail_site = target_fail_site, .result = out};
+    /* Support a caller feeding the previous result back in as the input. */
+    if (initial) s.candidate = *initial;
+    *out = (keel_sim_shrink_result_t){0};
+    uint64_t hash = keel_sim_decision_log_hash(&s.candidate);
+    if (!initial || !replay || s.candidate.dropped_count || !hash || hash != s.candidate.transcript_hash) return false;
+    out->log = s.candidate;
+    out->original_steps = out->shrunk_steps = s.candidate.count;
+    out->transcript_hash = hash;
+    if (!sim_shrink_reproduces(&s, &out->log)) return false;
+    size_t before;
+    do {
+        before = out->log.count;
+        sim_shrink_faults(&s);
+        sim_shrink_steps(&s);
+        sim_shrink_values(&s);
+    } while (out->log.count < before);
+    out->shrunk_steps = out->log.count;
+    out->transcript_hash = out->log.transcript_hash;
+    out->replay_verified = sim_shrink_reproduces(&s, &out->log);
+    return out->replay_verified;
+}
+#endif

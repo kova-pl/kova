@@ -164,6 +164,77 @@ typedef enum {
 void keel_sim_chaos_observe(keel_sim_chaos_t* chaos, keel_sim_chaos_observation_t event,
                            uint64_t subject, uint64_t detail);
 
+#if !defined(KEEL_WASM_MINIMAL)
+#define KEEL_SIM_DECISION_LOG_CAP 256
+#define KEEL_SIM_DECISION_PAYLOAD_CAP 16
+
+typedef enum {
+    KEEL_SIM_STEP_TASK = 1,
+    KEEL_SIM_YIELD_JITTER,
+    KEEL_SIM_INJECT_CANCEL,
+    KEEL_SIM_INJECT_QUOTA_TRAP,
+    KEEL_SIM_INJECT_LOCK_CONTEND,
+    KEEL_SIM_NET_DELIVER,
+    KEEL_SIM_NET_DROP,
+    KEEL_SIM_NET_PARTITION,
+    KEEL_SIM_NODE_CRASH,
+    KEEL_SIM_NODE_REBOOT,
+    KEEL_SIM_CLOCK_ADVANCE,
+    KEEL_SIM_PAYLOAD_BYTES,
+} keel_sim_decision_kind_t;
+
+typedef struct {
+    uint32_t kind;
+    uint32_t payload_len;
+    uint64_t subject;
+    uint64_t value;
+    uint8_t payload[KEEL_SIM_DECISION_PAYLOAD_CAP];
+} keel_sim_decision_t;
+
+/* subject is a stable workload ID. value is the positive quantum count for
+ * STEP_TASK, a magnitude for timing/quota/lock decisions, or workload data
+ * for other kinds. Only PAYLOAD_BYTES carries raw bytes. */
+typedef struct {
+    uint32_t count;
+    uint32_t dropped_count;
+    uint64_t transcript_hash;
+    keel_sim_decision_t decisions[KEEL_SIM_DECISION_LOG_CAP];
+} keel_sim_decision_log_t;
+
+void keel_sim_decision_log_init(keel_sim_decision_log_t* log);
+bool keel_sim_decision_log_push(keel_sim_decision_log_t* log, keel_sim_decision_t decision);
+/* Recompute the hash over canonical fields. Zero indicates invalid shape. */
+uint64_t keel_sim_decision_log_hash(const keel_sim_decision_log_t* log);
+/* Returns the required length excluding the NUL. */
+size_t keel_sim_decision_log_format_json(const keel_sim_decision_log_t* log, char* out, size_t cap);
+
+typedef struct {
+    bool failed;
+    uint64_t invariant_id;
+    uint64_t fail_site;
+} keel_sim_replay_outcome_t;
+
+/* Replay from fresh state. Return true only after legally consuming the
+ * entire candidate. Report the observed invariant failure, if any. */
+typedef bool (*keel_sim_replay_fn)(const keel_sim_decision_log_t* candidate, void* ctx,
+                                   keel_sim_replay_outcome_t* outcome);
+
+typedef struct {
+    keel_sim_decision_log_t log;
+    size_t original_steps;
+    size_t shrunk_steps;
+    size_t candidates_tested;  /* Excludes initial and final verification. */
+    uint64_t transcript_hash;
+    bool replay_verified;
+} keel_sim_shrink_result_t;
+
+/* Returns true when the initial transcript is complete and valid, and the
+ * final replay legally reproduces the specified invariant and failure site. */
+bool keel_sim_shrink_decisions(const keel_sim_decision_log_t* initial, keel_sim_replay_fn replay,
+                               void* ctx, uint64_t target_invariant_id, uint64_t target_fail_site,
+                               keel_sim_shrink_result_t* out);
+#endif
+
 #ifdef __cplusplus
 }
 #endif
