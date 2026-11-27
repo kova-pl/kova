@@ -288,6 +288,17 @@ fn hir_cfg_failure(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id
     return resume
 }
 
+fn hir_cfg_argument_use(hir: HirModule, expr: HirExpr, index: i64) -> i64 {
+    if expr.callee.slot >= 0 {
+        let callee = hir.functions.index_get(expr.callee.slot)
+        let id = hir_parameter_at(callee, index)
+        if id.slot >= 0 && callee.bindings.index_get(id.slot).is_borrowed {
+            return HIR_USE_READ
+        }
+    }
+    return HIR_USE_VALUE
+}
+
 fn hir_cfg_expr(b: HirCfgBuilder, ctx: HirCfgContext, first: HirBlockId, id: HirExprId, use_kind: i64) -> HirBlockId {
     if id.slot < 0 {
         return first
@@ -304,6 +315,8 @@ fn hir_cfg_expr(b: HirCfgBuilder, ctx: HirCfgContext, first: HirBlockId, id: Hir
         operand_use = HIR_USE_READ
     } else if expr.kind == HIR_EXPR_FREEZE || expr.kind == HIR_EXPR_NEW {
         operand_use = HIR_USE_VALUE
+    } else if expr.kind == HIR_EXPR_METHOD_CALL && expr.callee.slot >= 0 {
+        operand_use = hir_cfg_argument_use(b.hir, expr, 0)
     }
     let mut current = hir_cfg_expr(b, ctx, first, expr.operand, operand_use)
     if expr.kind == HIR_EXPR_BINARY && (expr.text == "&&" || expr.text == "||") {
@@ -321,9 +334,11 @@ fn hir_cfg_expr(b: HirCfgBuilder, ctx: HirCfgContext, first: HirBlockId, id: Hir
         let right_use = if expr.kind == HIR_EXPR_ADOPT || expr.kind == HIR_EXPR_EVACUATE { HIR_USE_VALUE } else { HIR_USE_READ }
         current = hir_cfg_expr(b, ctx, current, expr.right, right_use)
     }
+    let receiver_count = if expr.kind == HIR_EXPR_METHOD_CALL && expr.operand.slot >= 0 { 1 } else { 0 }
     let mut i = 0
     while i < expr.args.len() {
-        current = hir_cfg_expr(b, ctx, current, expr.args.index_get(i), HIR_USE_VALUE)
+        let arg_use = hir_cfg_argument_use(b.hir, expr, i + receiver_count)
+        current = hir_cfg_expr(b, ctx, current, expr.args.index_get(i), arg_use)
         i += 1
     }
     hir_cfg_op(b.cfg, current, HirCfgOp { kind: HIR_CFG_EVAL, pos: expr.span_pos, expr: id, use_kind: use_kind })
