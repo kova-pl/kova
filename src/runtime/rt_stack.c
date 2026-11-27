@@ -420,11 +420,12 @@ size_t keel_stack_reclaim_below_sp(keel_stack_t* stack, void* current_sp) {
     uintptr_t sp = (uintptr_t)current_sp;
     if (sp <= low) return 0;
     if (sp > top) sp = top;
-    /* Floor to the OS page boundary. The page containing SP is always kept
-     * because it may hold live locals addressed below the saved frame. */
-    uintptr_t sp_page = sp & ~(uintptr_t)(stack->guard - 1);
-    if (sp_page <= low) return 0;
-    size_t bytes = (size_t)(sp_page - low);
+    /* The switch saves the unadjusted RSP/SP. Preserve the SysV x86-64
+     * and Darwin arm64 red zone, using the same margin on other arm64. */
+    const uintptr_t redzone = 128;
+    if (sp - low <= redzone) return 0;
+    uintptr_t reclaim_end = (sp - redzone) & ~(uintptr_t)(stack->guard - 1);
+    size_t bytes = (size_t)(reclaim_end - low);
     size_t pages = bytes / stack->guard;
     if (!pages) return 0;
 #ifdef MADV_FREE

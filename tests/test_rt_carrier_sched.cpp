@@ -1158,6 +1158,33 @@ void test_run_next_fairness() {
 }
 
 #if !defined(_WIN32)
+void test_below_sp_redzone_boundary() {
+    if (!freeze_supported) return;
+    auto* stack = keel_stack_acquire(nullptr);
+    require(stack, "could not allocate redzone test stack");
+    const auto page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    auto* low = static_cast<char*>(keel_stack_usable_low(stack));
+    auto* page_start = low + 2 * page;
+    volatile char* redzone_byte = page_start - 1;
+    *redzone_byte = 42;
+    for (size_t offset : {0, 16, 112, 127}) {
+        keel_machine_ctx_t saved{};
+#if defined(__aarch64__) || defined(__arm64__)
+        saved.coro.ctx.sp = page_start + offset;
+#else
+        saved.coro.ctx.rsp = page_start + offset;
+#endif
+        require(keel_stack_reclaim_below_sp(stack, keel_stack_sp(&saved)) == 1,
+                "reclaimed the page containing the saved SP redzone");
+        require(*redzone_byte == 42, "modified the saved SP redzone");
+    }
+    require(keel_stack_reclaim_below_sp(stack, low + 1) == 0,
+            "redzone crossed the stack's usable low bound");
+    require(keel_stack_reclaim_below_sp(stack, page_start + 128) == 2,
+            "retained a full page below the saved SP redzone");
+    keel_stack_release(nullptr, stack);
+}
+
 struct ReclaimProbe {
     uint64_t magic = UINT64_C(0x9e3779b97f4a7c15);
     size_t reclaimed = 0;
@@ -2141,6 +2168,7 @@ int main() {
     test_wake_vs_destroy();
     test_run_next_fairness();
 #if !defined(_WIN32)
+    test_below_sp_redzone_boundary();
     test_below_sp_reclaim();
 #endif
     if (freeze_supported) {
