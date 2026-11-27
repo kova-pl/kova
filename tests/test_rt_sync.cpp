@@ -1,5 +1,6 @@
 #include "keel/runtime/rt_conc.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_keel_abi.h"
 
 #include <array>
@@ -2106,6 +2107,92 @@ static void test_mpmc_arm_rendezvous_retire() {
     keel_mpmc_chan_destroy(channel);
 }
 
+struct StickyCancelTest {
+    keel_mpmc_chan_t* channel;
+    int64_t reactor;
+    keel_exec_rec_t* exec{};
+    keel_completion_t parking{};
+};
+
+static int64_t trap_in_shield(void*) {
+    keel_cancel_shield_enter(second);
+    check(!keel_task_is_canceled(), "shield did not hide sticky cancellation");
+    keel_trap("trap in cancellation shield");
+    return 0;
+}
+
+static void sticky_cancel_task(void* arg) {
+    auto& test = *static_cast<StickyCancelTest*>(arg);
+    test.exec = keel_task_current_exec();
+    check(test.exec && !keel_task_is_canceled(), "new task began canceled");
+    keel_carrier_set_switch_observer(announce_park, &test.parking);
+    int64_t value = -1;
+    check(keel_mpmc_chan_recv_wait(test.channel, &value, nullptr, 0) == KEEL_SYNC_WAIT_CANCELED &&
+          value == -1, "external task cancel did not interrupt the parked channel");
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+    keel_task_cancel_current();
+    check(keel_task_is_canceled(), "redundant cancellation cleared the sticky bit");
+
+    check(keel_mpmc_chan_try_send(test.channel, 41), "could not seed ready channel");
+    check(keel_mpmc_chan_recv_wait(test.channel, &value, nullptr, 0) == KEEL_SYNC_WAIT_CANCELED,
+          "canceled task consumed a ready channel");
+    keel_abi_select_arm_t arm{KEEL_SELECT_RECV, reinterpret_cast<int64_t>(test.channel), 0};
+    int64_t status = -1;
+    check(keel_abi_select_wait_inline_ex(&arm, 1, &value, &status) == -1 &&
+          status == KEEL_SYNC_WAIT_CANCELED && value == -1,
+          "canceled select ran its ready-channel fast path");
+    auto waker = keel_coro_arm_waker();
+    check(waker.target && !keel_coro_park_interruptible(waker, 0), "canceled park blocked");
+    keel_coro_disarm_waker(waker);
+    keel_waker_release(waker);
+    check(keel_io_reactor_sleep_ns(test.reactor, second) == KEEL_IO_CANCELED,
+          "canceled sleep did not short-circuit");
+
+    uint64_t outer = keel_cancel_shield_enter(second);
+    check(!keel_task_is_canceled() &&
+          keel_mpmc_chan_recv_wait(test.channel, &value, nullptr, 0) == KEEL_WAIT_OK && value == 41 &&
+          keel_io_reactor_sleep_ns(test.reactor, 1'000'000) == KEEL_IO_OK,
+          "shield did not allow cleanup channel and timer work");
+    uint64_t nested = keel_cancel_shield_enter(3'000'000);
+    check(keel_mpmc_chan_recv_wait(test.channel, &value, nullptr, 0) == KEEL_SYNC_WAIT_TIMED_OUT &&
+          keel_io_reactor_sleep_ns(test.reactor, second) == KEEL_IO_WOULD_BLOCK,
+          "nested shield did not bound channel and reactor waits");
+    keel_cancel_shield_leave(nested);
+    check(!keel_task_is_canceled(), "leaving nested shield restored cancellation too early");
+    keel_cancel_shield_leave(outer);
+    check(keel_task_is_canceled(), "leaving outer shield lost sticky cancellation");
+
+    check(!keel_rt_isolate_call(trap_in_shield, nullptr, nullptr, nullptr, nullptr, nullptr) &&
+          keel_task_is_canceled(), "trap left an abandoned cancellation shield active");
+}
+
+static void cancel_parked_sleep(void* arg) {
+    auto& test = *static_cast<StickyCancelTest*>(arg);
+    test.exec = keel_task_current_exec();
+    keel_carrier_set_switch_observer(announce_park, &test.parking);
+    check(keel_io_reactor_sleep_ns(test.reactor, 10 * second) == KEEL_IO_CANCELED,
+          "sticky cancellation did not retire the parked reactor timer");
+    keel_carrier_set_switch_observer(nullptr, nullptr);
+}
+
+static void test_sticky_cancel_and_shields() {
+    auto* scheduler = keel_ws_sched_create(2, 0);
+    StickyCancelTest test{keel_mpmc_chan_create(1), keel_io_reactor_create()};
+    check(scheduler && test.channel && test.reactor, "could not create task cancellation resources");
+    for (auto task : {sticky_cancel_task, cancel_parked_sleep}) {
+        keel_completion_init(&test.parking);
+        check(keel_ws_sched_spawn(scheduler, task, &test) == KEEL_SPAWN_OK,
+              "could not spawn a task to cancel");
+        check(keel_completion_wait(&test.parking, nullptr, after(5 * second)) == KEEL_WAIT_OK,
+              "cancelable task did not park");
+        keel_task_cancel_exec(test.exec);
+        check(keel_ws_sched_wait_idle(scheduler, after(5 * second)), "canceled task did not finish");
+    }
+    keel_ws_sched_destroy(scheduler);
+    keel_io_reactor_destroy(test.reactor);
+    keel_mpmc_chan_destroy(test.channel);
+}
+
 #if !defined(_WIN32)
 struct PoisonScene {
     keel_mutex_t mutex;
@@ -2184,6 +2271,7 @@ int main() {
     test_shared_lock_auto_poisoning();
 #endif
     test_cancel_subscriptions();
+    test_sticky_cancel_and_shields();
     test_mpmc_cross_carrier();
     test_mpmc_vyukov_stress();
     test_mpmc_exact_capacity();

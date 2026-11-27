@@ -452,13 +452,13 @@ static void unshare_sync_handle(int64_t handle, int64_t kind) {
 
 int64_t keel_sync_chan_send(int64_t channel, int64_t value) {
     if (!channel) return KEEL_SYNC_WAIT_INIT_FAILED;
-    return keel_mpmc_chan_send_wait((keel_mpmc_chan_t*)(intptr_t)channel, value, keel_cancel_current(), 0);
+    return keel_mpmc_chan_send_wait((keel_mpmc_chan_t*)(intptr_t)channel, value, keel_task_ambient_cancel(), 0);
 }
 
 int64_t keel_sync_chan_recv(int64_t channel, int64_t slot) {
     if (!channel || !slot) return KEEL_SYNC_WAIT_INIT_FAILED;
     return keel_mpmc_chan_recv_wait((keel_mpmc_chan_t*)(intptr_t)channel, (int64_t*)(intptr_t)slot,
-                                   keel_cancel_current(), 0);
+                                   keel_task_ambient_cancel(), 0);
 }
 
 void keel_sync_chan_destroy(int64_t channel) {
@@ -539,7 +539,7 @@ int64_t keel_abi_select_wait(int64_t sel) {
     keel_select_arm_t* arms = count <= sizeof(local) / sizeof(local[0])
         ? local : malloc(count * sizeof(*arms));
     if (!arms) return -1;
-    keel_cancel_state_t* cancel = keel_cancel_current();
+    keel_cancel_state_t* cancel = keel_task_ambient_cancel();
     int64_t origin = abi_select_origin(has_deadline, cancel);
     /* The ordered marker preserves source precedence. An active scope
      * deadline also needs an entry timestamp even without a tick arm. */
@@ -600,7 +600,7 @@ int64_t keel_abi_select_wait_inline(keel_select_arm_t* arms, int64_t arm_count,
 
     keel_select_arm_t local[17];
     int64_t value = 0;
-    keel_cancel_state_t* cancel = keel_cancel_current();
+    keel_cancel_state_t* cancel = keel_task_ambient_cancel();
     int64_t origin = abi_select_origin(has_deadline, cancel);
     local[0] = (keel_select_arm_t){.kind = KEEL_SELECT_ABI_ORDERED, .as.deadline_ns = origin};
     const size_t offset = 1;
@@ -648,8 +648,8 @@ int64_t keel_abi_select_wait_inline_ex(keel_abi_select_arm_t* arms, int64_t arm_
         }
     }
 
-    keel_cancel_state_t* cancel = keel_cancel_current();
-    if (channels_only && !cancel) {
+    keel_cancel_state_t* cancel = keel_task_ambient_cancel();
+    if (channels_only && !cancel && !keel_task_is_canceled() && !keel_task_shield_state().depth) {
         for (size_t i = 0; i < source_count; ++i) {
             int64_t value = 0;
             keel_wait_status_t status = KEEL_WAIT_PENDING;
@@ -753,7 +753,7 @@ void keel_sync_completion_complete(int64_t completion) {
 
 int64_t keel_sync_completion_wait(int64_t completion) {
     if (!completion) return KEEL_SYNC_WAIT_INIT_FAILED;
-    return keel_completion_wait((keel_completion_t*)(intptr_t)completion, keel_cancel_current(), 0);
+    return keel_completion_wait((keel_completion_t*)(intptr_t)completion, keel_task_ambient_cancel(), 0);
 }
 
 void keel_sync_completion_destroy(int64_t completion) {
@@ -767,6 +767,7 @@ int64_t keel_io_reactor_create(void) {
 
 int64_t keel_io_reactor_sleep_ns(int64_t reactor, int64_t ns) {
     if (ns < 0) return KEEL_IO_OTHER;
+    if (keel_task_is_canceled()) return KEEL_IO_CANCELED;
     return keel_reactor_sleep_ns((keel_reactor_t*)(intptr_t)reactor, (uint64_t)ns, keel_cancel_current());
 }
 

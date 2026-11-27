@@ -131,6 +131,25 @@ void keel_waker_retain(keel_carrier_waker_t waker);
 void keel_waker_release(keel_carrier_waker_t waker);
 void keel_waker_wake(keel_carrier_waker_t waker);
 
+typedef struct keel_exec_rec keel_exec_rec_t;
+
+/* The borrowed current execution is NULL on a raw OS thread. Callers that
+ * cancel from another thread must keep the execution alive until the call
+ * returns. Cancellation is permanent and wakes interruptible waits. */
+keel_exec_rec_t* keel_task_current_exec(void);
+bool keel_task_is_canceled(void);
+void keel_task_cancel_current(void);
+void keel_task_cancel_exec(keel_exec_rec_t* exec);
+
+/* The timeout is relative. Nested shields can only shorten the deadline.
+ * Leave in LIFO order using the value returned by enter. */
+uint64_t keel_cancel_shield_enter(uint64_t timeout_ns);
+void keel_cancel_shield_leave(uint64_t prev_deadline_ns);
+
+/* The caller must retire its wait registration before releasing its storage
+ * after a false return. Use the transport park for mandatory drains. */
+bool keel_coro_park_interruptible(keel_carrier_waker_t waker, uint64_t deadline_ns);
+
 typedef struct {
     uint64_t total_allocated;   /* Cumulative mappings or Fiber handles created. */
     uint64_t pool_reused;

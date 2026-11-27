@@ -118,6 +118,7 @@ typedef struct keel_isolation_frame {
     struct keel_isolation_frame* prev;
     keel_cleanup_node_t cleanup_mark;
     keel_chunk_mgr_t* mem_mgr;
+    keel_cancel_shield_state_t shield;
     keel_trap_handler_fn on_trap;
     keel_trap_decide_fn decide;
     void* handler_ctx;
@@ -175,6 +176,7 @@ static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn le
     keel_isolation_frame_t frame;
     frame.prev = state->isolation_top;
     frame.mem_mgr = keel_current_frame()->mem_mgr;
+    frame.shield = keel_task_shield_state();
     frame.on_trap = legacy;
     frame.decide = decide;
     frame.handler_ctx = ctx;
@@ -299,6 +301,7 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
         state->isolation_top = target->prev;
         keel_cleanup_pop(&target->cleanup_mark);
         keel_current_frame()->mem_mgr = target->mem_mgr;
+        keel_task_restore_shield(target->shield);
         if (target->trap_out) *target->trap_out = info;
 #if defined(_WIN32)
         target->recovering = true;

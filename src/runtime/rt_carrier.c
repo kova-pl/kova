@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_conc.h"
 
 #include <errno.h>
 #include <stdatomic.h>
@@ -193,6 +194,12 @@ struct keel_exec_rec {
     keel_carrier_phase_t phase;
     bool coroutine;
     bool pending_wake;
+    bool interruptible_park;
+    _Atomic uint32_t canceled;
+    uint32_t cancel_shield_depth;
+    uint64_t cancel_shield_deadline;
+    keel_cancel_state_t task_cancel;
+    keel_cancel_state_t shield_cancel;
     uint64_t episode_id;
     uint64_t deadline_ns;
     keel_wake_target_t* episode;
@@ -254,6 +261,8 @@ static keel_exec_rec_t* exec_alloc(bool coroutine) {
         return NULL;
     }
     atomic_init(&rec->refs, 1);
+    atomic_init(&rec->canceled, 0);
+    rec->shield_cancel.shielded = true;
     atomic_init(&rec->park_target.available, true);
     rec->coroutine = coroutine;
     rec->phase = coroutine ? KEEL_CARRIER_READY : KEEL_CARRIER_RUNNING;
@@ -310,6 +319,84 @@ static void notify_target(keel_wake_target_t* target, bool timeout) {
     }
     keel_os_mutex_unlock(&rec->gate);
     if (enqueue) rec->scheduler_ops->ready(rec->owner, rec);
+}
+
+keel_exec_rec_t* keel_task_current_exec(void) { return bound_rec; }
+
+keel_exec_rec_t* keel_task_interruptible_exec(void) {
+    keel_exec_rec_t* rec = bound_rec;
+    return rec && !rec->cancel_shield_depth ? rec : NULL;
+}
+
+bool keel_task_exec_canceled(const keel_exec_rec_t* rec) {
+    return rec && atomic_load_explicit(&rec->canceled, memory_order_acquire) != 0;
+}
+
+bool keel_task_is_canceled(void) {
+    return keel_task_exec_canceled(keel_task_interruptible_exec());
+}
+
+void keel_task_cancel_exec(keel_exec_rec_t* rec) {
+    if (!rec || atomic_exchange_explicit(&rec->canceled, 1, memory_order_acq_rel)) return;
+
+    keel_os_mutex_lock(&rec->gate);
+    keel_wake_target_t* target = rec->interruptible_park ? rec->episode : NULL;
+    if (target) target_retain(target);
+    keel_os_mutex_unlock(&rec->gate);
+    if (target) {
+        notify_target(target, false);
+        target_release(target);
+    }
+    /* Raw I/O park resumes only after the resource-specific callback retires
+     * its registration. The task token also notifies waits on explicit tokens. */
+    keel_cancel_trigger(&rec->task_cancel);
+}
+
+void keel_task_cancel_current(void) { keel_task_cancel_exec(bound_rec); }
+
+keel_cancel_shield_state_t keel_task_shield_state(void) {
+    keel_exec_rec_t* rec = bound_rec;
+    return rec ? (keel_cancel_shield_state_t){rec->cancel_shield_deadline, rec->cancel_shield_depth}
+               : (keel_cancel_shield_state_t){0};
+}
+
+void keel_task_restore_shield(keel_cancel_shield_state_t state) {
+    keel_exec_rec_t* rec = bound_rec;
+    if (!rec) return;
+    rec->cancel_shield_depth = state.depth;
+    rec->cancel_shield_deadline = state.deadline_ns;
+    rec->shield_cancel.deadline_ns = state.deadline_ns > INT64_MAX ? INT64_MAX : (int64_t)state.deadline_ns;
+}
+
+uint64_t keel_cancel_shield_enter(uint64_t timeout_ns) {
+    keel_cancel_shield_state_t state = keel_task_shield_state();
+    if (!bound_rec) return 0;
+    if (state.depth == UINT32_MAX) keel_rt_fatal_trap("cancel shield nesting overflow");
+    uint64_t previous = state.deadline_ns;
+    uint64_t now = keel_monotonic_now_ns();
+    uint64_t deadline = timeout_ns > UINT64_MAX - now ? UINT64_MAX : now + timeout_ns;
+    if (!previous || deadline < previous) state.deadline_ns = deadline ? deadline : 1;
+    ++state.depth;
+    keel_task_restore_shield(state);
+    return previous;
+}
+
+void keel_cancel_shield_leave(uint64_t prev_deadline_ns) {
+    keel_cancel_shield_state_t state = keel_task_shield_state();
+    if (!bound_rec) return;
+    if (!state.depth) keel_rt_fatal_trap("cancel shield leave without enter");
+    keel_task_restore_shield((keel_cancel_shield_state_t){prev_deadline_ns, state.depth - 1});
+}
+
+keel_cancel_state_t* keel_task_ambient_cancel(void) {
+    return bound_rec && bound_rec->cancel_shield_depth ? NULL : keel_current_frame()->cancel_state;
+}
+
+keel_cancel_state_t* keel_task_io_cancel(void) {
+    keel_exec_rec_t* rec = bound_rec;
+    if (rec && rec->cancel_shield_depth) return &rec->shield_cancel;
+    keel_cancel_state_t* inherited = keel_current_frame()->cancel_state;
+    return inherited ? inherited : rec ? &rec->task_cancel : NULL;
 }
 
 static void target_wake(keel_wake_target_t* target) { notify_target(target, false); }
@@ -409,13 +496,26 @@ static keel_carrier_waker_t carrier_arm(keel_exec_rec_t* rec) {
     return (keel_carrier_waker_t){target, &episode_ops};
 }
 
-static bool carrier_park(keel_exec_rec_t* rec, keel_carrier_waker_t waker, uint64_t deadline_ns) {
+static bool carrier_park_mode(keel_exec_rec_t* rec, keel_carrier_waker_t waker,
+                               uint64_t deadline_ns, bool interruptible) {
     if (waker.ops != &episode_ops || waker.target->carrier != rec) return false;
     if (keel_trap_policy_active()) keel_rt_fatal_trap("ErrorManager.decide cannot suspend");
     keel_os_mutex_lock(&rec->gate);
     if (!episode_matches(rec, waker.target) || rec->phase != KEEL_CARRIER_PARKING) {
         keel_os_mutex_unlock(&rec->gate);
         return false;
+    }
+    if (interruptible) {
+        if (!rec->cancel_shield_depth && keel_task_exec_canceled(rec)) {
+            rec->phase = KEEL_CARRIER_RUNNING;
+            keel_os_mutex_unlock(&rec->gate);
+            return false;
+        }
+        uint64_t shield_deadline = rec->cancel_shield_deadline;
+        if (shield_deadline && (!deadline_ns || shield_deadline < deadline_ns)) {
+            deadline_ns = shield_deadline;
+        }
+        rec->interruptible_park = !rec->cancel_shield_depth;
     }
     if (!rec->pending_wake && (!deadline_ns || keel_monotonic_now_ns() < deadline_ns)) {
         rec->deadline_ns = deadline_ns;
@@ -434,9 +534,14 @@ static bool carrier_park(keel_exec_rec_t* rec, keel_carrier_waker_t waker, uint6
         }
     }
     bool notified = rec->pending_wake;
+    rec->interruptible_park = false;
     rec->phase = KEEL_CARRIER_RUNNING;
     keel_os_mutex_unlock(&rec->gate);
     return notified;
+}
+
+static bool carrier_park(keel_exec_rec_t* rec, keel_carrier_waker_t waker, uint64_t deadline_ns) {
+    return carrier_park_mode(rec, waker, deadline_ns, false);
 }
 
 static void carrier_disarm(keel_exec_rec_t* rec, keel_carrier_waker_t waker) {
@@ -543,6 +648,13 @@ bool keel_coro_park_with_waker(keel_carrier_waker_t waker, uint64_t deadline_ns)
     return current.hooks->park(current.carrier, waker, deadline_ns);
 }
 
+bool keel_coro_park_interruptible(keel_carrier_waker_t waker, uint64_t deadline_ns) {
+    if (!waker.target) return false;
+    keel_current_carrier_t current = keel_current_carrier();
+    bool notified = carrier_park_mode(current.carrier, waker, deadline_ns, true);
+    return notified && !keel_task_is_canceled();
+}
+
 void keel_coro_disarm_waker(keel_carrier_waker_t waker) {
     if (!waker.target) return;
     keel_current_carrier_t current = keel_current_carrier();
@@ -567,7 +679,8 @@ void keel_wait_op_destroy(keel_wait_op_t* op) {
     keel_wait_gate_destroy(&op->gate);
 }
 
-keel_wait_outcome_t keel_wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns) {
+static keel_wait_outcome_t wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns,
+                                        bool interruptible) {
     bool pending;
     if (keel_wait_gate_trylock(&op->gate)) {
         pending = op->outcome == KEEL_WAIT_PENDING;
@@ -577,12 +690,24 @@ keel_wait_outcome_t keel_wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns) 
         pending = op->outcome == KEEL_WAIT_PENDING;
         keel_wait_gate_unlock(&op->gate);
     }
-    bool timed_out = pending && !keel_coro_park_with_waker(op->waker, deadline_ns);
+    bool notified = pending && (interruptible
+        ? keel_coro_park_interruptible(op->waker, deadline_ns)
+        : keel_coro_park_with_waker(op->waker, deadline_ns));
     keel_wait_gate_lock(&op->gate);
-    if (timed_out && op->outcome == KEEL_WAIT_PENDING) op->outcome = KEEL_WAIT_TIMED_OUT;
+    if (pending && op->outcome == KEEL_WAIT_PENDING && !notified) {
+        op->outcome = interruptible && keel_task_is_canceled() ? KEEL_WAIT_CANCELED : KEEL_WAIT_TIMED_OUT;
+    }
     keel_wait_outcome_t outcome = op->outcome;
     keel_wait_gate_unlock(&op->gate);
     return outcome;
+}
+
+keel_wait_outcome_t keel_wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns) {
+    return wait_op_park(op, deadline_ns, true);
+}
+
+keel_wait_outcome_t keel_wait_op_park_uninterruptible(keel_wait_op_t* op) {
+    return wait_op_park(op, 0, false);
 }
 
 keel_carrier_waker_t keel_wait_op_claim_locked(keel_wait_op_t* op, keel_wait_outcome_t outcome,

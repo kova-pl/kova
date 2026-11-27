@@ -67,6 +67,7 @@ struct keel_cancel_subscription {
     keel_cancel_subscription_t* prev;
     keel_cancel_subscription_t* next;
     keel_cancel_state_t* state;
+    keel_exec_rec_t* task;
     keel_cancel_notify_fn notify;
     void* arg;
     bool linked;
@@ -136,12 +137,12 @@ static void cancel_unlink_locked(keel_cancel_subscription_t* sub) {
 }
 
 static bool cancel_attach(keel_cancel_subscription_t* sub, keel_cancel_state_t* state,
-                          keel_cancel_notify_fn notify, void* arg) {
-    *sub = (keel_cancel_subscription_t){.state = state, .notify = notify, .arg = arg};
+                          keel_exec_rec_t* task, keel_cancel_notify_fn notify, void* arg) {
+    *sub = (keel_cancel_subscription_t){.state = state, .task = task, .notify = notify, .arg = arg};
     if (!state) return false;
     sync_ensure_init();
     keel_os_mutex_lock(&cancel_gate);
-    bool canceled = cancel_is_set_locked(state);
+    bool canceled = cancel_is_set_locked(state) || keel_task_exec_canceled(task);
     if (!canceled) {
         sub->next = subscriptions;
         if (subscriptions) subscriptions->prev = sub;
@@ -190,7 +191,7 @@ void keel_cancel_trigger(keel_cancel_state_t* cs) {
     keel_cancel_subscription_t* pending = NULL;
     for (keel_cancel_subscription_t* sub = subscriptions; sub;) {
         keel_cancel_subscription_t* next = sub->next;
-        if (cancel_is_set_locked(sub->state)) {
+        if (cancel_is_set_locked(sub->state) || keel_task_exec_canceled(sub->task)) {
             cancel_unlink_locked(sub);
             sub->firing = true;
             sub->next = pending;
@@ -226,7 +227,7 @@ keel_cancel_subscription_t* keel_cancel_subscribe(keel_cancel_state_t* cs,
     if (!cs || !notify) return NULL;
     keel_cancel_subscription_t* sub = malloc(sizeof(*sub));
     if (!sub) abort();
-    if (cancel_attach(sub, cs, notify, arg)) return sub;
+    if (cancel_attach(sub, cs, keel_task_interruptible_exec(), notify, arg)) return sub;
     free(sub);
     return NULL;
 }
@@ -253,6 +254,8 @@ typedef struct {
     size_t deadline_arm;
     keel_cancel_state_t* cancel;
     size_t cancel_arm;
+    keel_exec_rec_t* task;
+    bool uninterruptible;
     const keel_select_arm_t* arms;
     size_t count;
 } sync_limits_t;
@@ -307,7 +310,7 @@ static void sync_subscribe(sync_cancellation_t* reg, sync_request_t* request,
                            size_t arm, keel_cancel_state_t* cancel) {
     reg->request = request;
     reg->arm = arm;
-    cancel_attach(&reg->subscription, cancel, sync_cancel, reg);
+    cancel_attach(&reg->subscription, cancel, NULL, sync_cancel, reg);
 }
 
 static void sync_unsubscribe(sync_cancellation_t* reg) {
@@ -324,7 +327,11 @@ static void sync_add_deadline(sync_limits_t* limits, int64_t deadline, size_t ar
 static sync_limits_t sync_limits(keel_cancel_state_t* cancel, int64_t deadline) {
     sync_limits_t limits = {
         .deadline_arm = KEEL_WAIT_NO_ARM, .cancel = cancel, .cancel_arm = KEEL_WAIT_NO_ARM,
+        .task = keel_task_interruptible_exec(),
     };
+    uint64_t shield_deadline = keel_task_shield_state().deadline_ns;
+    sync_add_deadline(&limits, shield_deadline > INT64_MAX ? INT64_MAX : (int64_t)shield_deadline,
+                       KEEL_WAIT_NO_ARM);
     sync_add_deadline(&limits, deadline, KEEL_WAIT_NO_ARM);
     if (cancel) sync_add_deadline(&limits, cancel->deadline_ns, KEEL_WAIT_NO_ARM);
     return limits;
@@ -336,7 +343,7 @@ static bool sync_has_cancel(const sync_limits_t* limits) {
 
 static keel_wait_outcome_t sync_interrupted_locked(const sync_limits_t* limits, size_t* arm) {
     if (!limits) return KEEL_WAIT_PENDING;
-    if (cancel_is_set_locked(limits->cancel)) {
+    if (keel_task_exec_canceled(limits->task) || cancel_is_set_locked(limits->cancel)) {
         *arm = limits->cancel_arm;
         return KEEL_WAIT_CANCELED;
     }
@@ -543,7 +550,9 @@ static keel_wait_status_t sync_wait_blocking(sync_waiter_t* waiter, sync_limits_
         sync_cancellation_t registration;
         sync_subscribe(&registration, &request, KEEL_WAIT_NO_ARM, limits.cancel);
         register_waiter(waiter);
-        keel_wait_outcome_t outcome = keel_wait_op_park(request.op, limits.deadline);
+        keel_wait_outcome_t outcome = limits.uninterruptible
+            ? keel_wait_op_park_uninterruptible(request.op)
+            : keel_wait_op_park(request.op, limits.deadline);
         sync_unregister(waiter);
         sync_unsubscribe(&registration);
         keel_wait_op_destroy(request.op);
@@ -581,7 +590,9 @@ static keel_wait_status_t sync_wait_blocking(sync_waiter_t* waiter, sync_limits_
         sync_cancellation_t registration;
         sync_subscribe(&registration, &frame->request, KEEL_WAIT_NO_ARM, limits.cancel);
         register_waiter(&frame->waiter);
-        keel_wait_outcome_t outcome = keel_wait_op_park(frame->request.op, limits.deadline);
+        keel_wait_outcome_t outcome = limits.uninterruptible
+            ? keel_wait_op_park_uninterruptible(frame->request.op)
+            : keel_wait_op_park(frame->request.op, limits.deadline);
         sync_unregister(&frame->waiter);
         sync_unsubscribe(&registration);
         if (outcome == KEEL_WAIT_COMPLETED && frame->has_transfer &&
@@ -599,6 +610,7 @@ static keel_wait_status_t sync_wait_blocking(sync_waiter_t* waiter, sync_limits_
 static keel_wait_status_t sync_wait(sync_source_t* source, const void* owner,
                                     sync_apply_fn apply, void* data,
                                     keel_cancel_state_t* cancel, int64_t deadline) {
+    if (keel_task_is_canceled()) return KEEL_SYNC_WAIT_CANCELED;
     sync_waiter_t waiter = {
         .source = source, .owner = owner, .apply = apply, .data = data,
         .arm = KEEL_WAIT_NO_ARM,
@@ -611,6 +623,7 @@ static keel_wait_status_t sync_wait(sync_source_t* source, const void* owner,
 static keel_wait_status_t sync_wait_fast(sync_source_t* source, const void* owner,
                                          sync_apply_fn apply, keel_cancel_state_t* cancel,
                                          int64_t deadline) {
+    if (keel_task_is_canceled()) return KEEL_SYNC_WAIT_CANCELED;
     sync_waiter_t waiter = {
         .source = source, .owner = owner, .apply = apply, .arm = KEEL_WAIT_NO_ARM,
     };
@@ -1113,6 +1126,7 @@ bool keel_mpmc_chan_try_recv(keel_mpmc_chan_t* ch, int64_t* out) {
 
 static keel_wait_status_t channel_wait(keel_mpmc_chan_t* ch, channel_transfer_t* transfer,
                                        keel_cancel_state_t* cancel, int64_t deadline) {
+    if (keel_task_is_canceled()) return KEEL_SYNC_WAIT_CANCELED;
     sync_waiter_t waiter;
     channel_waiter(&waiter, ch, transfer, KEEL_WAIT_NO_ARM);
     sync_limits_t limits = sync_limits(cancel, deadline);
@@ -1495,6 +1509,12 @@ static keel_wait_outcome_t select_probe(const keel_select_arm_t* arm, size_t ind
 static keel_wait_outcome_t select_ordered_probe(const keel_select_arm_t* arms, size_t count,
                                                   int64_t origin, int64_t deadline_ns, const sync_limits_t* limits,
                                                   size_t* winner) {
+    if (keel_task_exec_canceled(limits->task)) {
+        *winner = limits->cancel_arm;
+        return KEEL_WAIT_CANCELED;
+    }
+    uint64_t shield_deadline = keel_task_shield_state().deadline_ns;
+    if (shield_deadline && keel_monotonic_now_ns() >= shield_deadline) return KEEL_WAIT_TIMED_OUT;
     bool canceled = keel_cancel_is_canceled(limits->cancel);
     int64_t deadline = limits->cancel ? limits->cancel->deadline_ns : 0;
     keel_wait_outcome_t interruption = canceled ? KEEL_WAIT_CANCELED
@@ -1598,7 +1618,7 @@ keel_wait_status_t keel_select_wait(const keel_select_arm_t* arms, size_t count,
     if (count > SIZE_MAX / sizeof(select_registration_t)) return KEEL_SYNC_WAIT_CLOSED;
 
     sync_limits_t limits = sync_limits(cancel, deadline_ns);
-    if (ordered) limits.deadline = 0;
+    if (ordered) limits.deadline = keel_task_shield_state().deadline_ns;
     for (size_t i = 0; i < count; ++i) {
         if (arms[i].kind == KEEL_SELECT_DEADLINE) {
             sync_add_deadline(&limits, arms[i].as.deadline_ns, i);
@@ -1696,8 +1716,9 @@ keel_wait_status_t keel_select_wait(const keel_select_arm_t* arms, size_t count,
     sync_unsubscribe(&whole_select);
     if (winner) {
         *winner = request.op->winning_arm;
-        if (outcome == KEEL_WAIT_TIMED_OUT && *winner == KEEL_WAIT_NO_ARM) {
-            *winner = limits.deadline_arm;
+        if (*winner == KEEL_WAIT_NO_ARM) {
+            if (outcome == KEEL_WAIT_TIMED_OUT) *winner = limits.deadline_arm;
+            if (outcome == KEEL_WAIT_CANCELED) *winner = limits.cancel_arm;
         }
     }
     keel_wait_op_destroy(request.op);
@@ -1856,6 +1877,7 @@ static bool rw_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
 
 static keel_wait_status_t rw_wait(keel_upgradable_rwlock_t* rw, rw_acquire_t mode,
                                   keel_cancel_state_t* cancel, int64_t deadline_ns) {
+    if (keel_task_is_canceled()) return KEEL_SYNC_WAIT_CANCELED;
     sync_source_t* source = source_for(rw);
     keel_wait_status_t status = sync_wait(source, rw, rw_apply, &mode, cancel, deadline_ns);
     if (status != KEEL_WAIT_OK && (mode == RW_WRITE || mode == RW_UPGRADE)) {
@@ -2079,6 +2101,7 @@ keel_wait_status_t keel_once_map_get_wait(keel_once_map_t* map, int64_t key, kee
                                         int64_t deadline_ns) {
     uint64_t hash = (uint64_t)key;
     size_t bucket = (hash ^ (hash >> 32)) % ONCE_MAP_BUCKETS;
+    if (keel_task_is_canceled()) return KEEL_SYNC_WAIT_CANCELED;
     keel_os_mutex_lock(&map->gate);
     once_map_entry_t* entry = map->buckets[bucket];
     while (entry && entry->key != key) entry = entry->next;
@@ -2213,7 +2236,7 @@ static bool task_group_init(task_group_t* group, keel_ws_sched_t* ws, keel_local
 }
 
 keel_cancel_state_t* keel_cancel_current(void) {
-    return keel_current_frame()->cancel_state;
+    return keel_task_io_cancel();
 }
 
 static void task_group_release(task_group_t* group) {
@@ -2305,16 +2328,20 @@ static void task_group_close(task_group_t* group) {
 }
 
 static void task_group_wait(task_group_t* group) {
-    if (sync_wait(&group->drain, group, task_group_drained, NULL, NULL, 0) != KEEL_WAIT_OK) {
-        abort();
-    }
+    sync_waiter_t waiter = {
+        .source = &group->drain, .owner = group, .apply = task_group_drained,
+        .arm = KEEL_WAIT_NO_ARM,
+    };
+    waiter.node = &waiter.embedded;
+    sync_limits_t limits = {.uninterruptible = true};
+    if (sync_wait_blocking(&waiter, limits, sync_register, false, NULL) != KEEL_WAIT_OK) abort();
 }
 
 static keel_vscope_t* vscope_create(keel_ws_sched_t* ws, keel_local_sched_t* local,
                                    keel_cancel_state_t* parent, int64_t deadline_ns) {
     keel_vscope_t* scope = calloc(1, sizeof(*scope));
     if (!scope) return NULL;
-    if (!parent) parent = keel_cancel_current();
+    if (!parent) parent = keel_task_ambient_cancel();
     if (task_group_init(&scope->group, ws, local, parent, deadline_ns)) return scope;
     free(scope);
     return NULL;
@@ -2344,7 +2371,7 @@ int keel_vscope_join(keel_vscope_t* scope) {
     task_group_close(group);
     int64_t deadline = group->cancel.deadline_ns;
     keel_wait_status_t status = sync_wait(&group->drain, group, task_group_drained, NULL, NULL, deadline);
-    if (status == KEEL_SYNC_WAIT_TIMED_OUT) {
+    if (status == KEEL_SYNC_WAIT_TIMED_OUT || status == KEEL_SYNC_WAIT_CANCELED) {
         keel_cancel_trigger(&group->cancel);
         task_group_wait(group);
     } else if (status != KEEL_WAIT_OK) {
@@ -2456,6 +2483,7 @@ static bool shared_exclusive_acquire(_Atomic int32_t* state, int32_t held,
             (void)shared_lock_poisoned(poisoned, trap_on_poison);
             return false;
         }
+        if (keel_task_is_canceled()) return false;
         if (keel_carrier_is_coroutine()) keel_coro_yield();
         else keel_wait_spin_yield();
     }
@@ -2526,6 +2554,7 @@ bool keel_rwlock_read_lock(keel_rwlock_t* rw) {
             (void)shared_lock_poisoned(&rw->poisoned, &rw->trap_on_poison);
             return false;
         }
+        if (keel_task_is_canceled()) return false;
         if (keel_carrier_is_coroutine()) keel_coro_yield();
         else keel_wait_spin_yield();
     }

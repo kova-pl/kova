@@ -176,7 +176,6 @@ uint64_t keel_monotonic_now_ns(void);
 bool keel_osfs_same_file_entry(int file, int parent, const char* name);
 #endif
 
-typedef struct keel_exec_rec keel_exec_rec_t;
 struct keel_cancel_state;
 
 typedef struct keel_context_frame {
@@ -267,6 +266,18 @@ keel_context_frame_t* keel_current_frame(void);
 
 /* Returns NULL on an unbound OS thread without initializing its carrier. */
 keel_exec_rec_t* keel_carrier_bound(void);
+typedef struct {
+    uint64_t deadline_ns;
+    uint32_t depth;
+} keel_cancel_shield_state_t;
+
+keel_cancel_shield_state_t keel_task_shield_state(void);
+void keel_task_restore_shield(keel_cancel_shield_state_t state);
+bool keel_task_exec_canceled(const keel_exec_rec_t* rec);
+keel_exec_rec_t* keel_task_interruptible_exec(void);
+struct keel_cancel_state* keel_task_io_cancel(void);
+struct keel_cancel_state* keel_task_ambient_cancel(void);
+
 keel_cleanup_node_t** keel_carrier_cleanup_slot(keel_exec_rec_t* rec);
 
 #if defined(_WIN32)
@@ -371,6 +382,7 @@ struct keel_carrier_wait_queue {
 bool keel_wait_op_init(keel_wait_op_t* op);
 void keel_wait_op_destroy(keel_wait_op_t* op);
 keel_wait_outcome_t keel_wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns);
+keel_wait_outcome_t keel_wait_op_park_uninterruptible(keel_wait_op_t* op);
 /* Called with op->gate held. On success the caller owns the returned
  * notification and must wake and release it after dropping its locks. */
 keel_carrier_waker_t keel_wait_op_claim_locked(keel_wait_op_t* op, keel_wait_outcome_t outcome,
