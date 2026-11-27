@@ -35,6 +35,17 @@ struct UiPrograms {
     bodies: i64,
 }
 
+struct UiChildLayout {
+    row: bool = false,
+    flex_main: bool = false,
+    stretch_cross: bool = false,
+}
+
+struct UiLayout {
+    flags: i64,
+    children: UiChildLayout,
+}
+
 struct UiLowering {
     programs: UiPrograms,
     bindings: Vec[UiBinding],
@@ -392,15 +403,29 @@ fn ui_style(st: CompilerState, ctx: UiLowering, props: UiTerm, builder: String, 
     return ui_add_style(ctx, "{\"props\":[" ++ bmeta_join(writes, ",") ++ "]}")
 }
 
-fn ui_boundary(st: CompilerState, ctx: UiLowering, props: UiTerm, primitive: i64) -> i64 {
-    let style = ui_field(st, ctx, props, "style", 0)
-    let layer = primitive == 3 || primitive == 4
-    let rigid = layer || primitive == 7 || ui_number(st, ctx, ui_field(st, ctx, style, "flex", 0)) > 0.0 ||
-        (ui_number(st, ctx, ui_field(st, ctx, style, "width", 0)) >= 0.0 &&
-         ui_number(st, ctx, ui_field(st, ctx, style, "height", 0)) >= 0.0) ||
+fn ui_layout(st: CompilerState, ctx: UiLowering, style: UiTerm, builder: String,
+             primitive: i64, parent: UiChildLayout) -> UiLayout {
+    let scroll = primitive == 3 || primitive == 4
+    // Intrinsic sizing can affect an ancestor even when layout stretches the
+    // node later. Count the parent's offers only on its definite axes.
+    let flex = parent.flex_main && ui_number(st, ctx, ui_field(st, ctx, style, "flex", 0)) > 0.0
+    let width = ui_number(st, ctx, ui_field(st, ctx, style, "width", 0)) >= 0.0 ||
+        (if parent.row { flex } else { parent.stretch_cross })
+    let height = ui_number(st, ctx, ui_field(st, ctx, style, "height", 0)) >= 0.0 ||
+        (if parent.row { parent.stretch_cross } else { flex })
+    let rigid = scroll || primitive == 7 || (width && height) ||
         ui_number(st, ctx, ui_field(st, ctx, style, "sized_by_parent", 0)) == 1.0
-    let repaint = layer || ui_number(st, ctx, ui_field(st, ctx, style, "repaint_boundary", 0)) == 1.0
-    return (if rigid { 1 } else { 0 }) + (if repaint { 2 } else { 0 })
+    let repaint = scroll || ui_number(st, ctx, ui_field(st, ctx, style, "repaint_boundary", 0)) == 1.0
+
+    let direction = ui_resolve(st, ctx, ui_field(st, ctx, style, "direction", 0), 0)
+    let row = str_eq(builder, "Row") || (!str_eq(builder, "Column") && str_eq(ui_token(direction, 3), "Row"))
+    let align = ui_resolve(st, ctx, ui_field(st, ctx, style, "align", 0), 0)
+    let children = UiChildLayout {
+        row: row,
+        flex_main: !scroll && (if row { width } else { height }),
+        stretch_cross: str_eq(ui_token(align, 3), "Stretch") && (if row { height } else { width }),
+    }
+    return UiLayout { flags: (if rigid { 1 } else { 0 }) + (if repaint { 2 } else { 0 }), children: children }
 }
 
 fn ui_span(st: CompilerState, pos: i64, end: i64) -> String {
@@ -483,7 +508,7 @@ fn ui_expr_literal(literal: String) -> String {
 fn ui_template(st: CompilerState, ctx: UiLowering, root: UiTerm, depth: i64) -> i64 {
     let id = svec_push(ctx.templates, "")
     let nodes = svec_new()
-    let _root = ui_node(st, ctx, nodes, root, depth)
+    let _root = ui_node(st, ctx, nodes, root, depth, UiChildLayout {})
     svec_set(ctx.templates, id, "{\"template_id\":" ++ i64_text(id) ++
         ",\"nodes\":[" ++ bmeta_join(nodes, ",") ++ "]}")
     return id
@@ -727,7 +752,8 @@ fn ui_invocation(st: CompilerState, ctx: UiLowering, call: UiTerm, callee: i64, 
     return ui_child(3, child, UI_NO_INDEX, ui_slot(ctx), "")
 }
 
-fn ui_node_child(st: CompilerState, ctx: UiLowering, nodes: i64, term: UiTerm, depth: i64) -> String {
+fn ui_node_child(st: CompilerState, ctx: UiLowering, nodes: i64, term: UiTerm,
+                 depth: i64, parent: UiChildLayout) -> String {
     let call = ui_resolve(st, ctx, term, 0)
     if str_eq(ui_head(call), "call") {
         let callee = lookup_fn(st, ui_token(call, 2))
@@ -738,10 +764,11 @@ fn ui_node_child(st: CompilerState, ctx: UiLowering, nodes: i64, term: UiTerm, d
         if str_eq(builder, "When") { return ui_when(st, ctx, ui_operand(call, 1), pos, depth) }
         if str_eq(builder, "Each") { return ui_each(st, ctx, ui_operand(call, 1), pos, false, depth) }
     }
-    return ui_child(0, ui_node(st, ctx, nodes, term, depth), UI_NO_INDEX, 0, "")
+    return ui_child(0, ui_node(st, ctx, nodes, term, depth, parent), UI_NO_INDEX, 0, "")
 }
 
-fn ui_node(st: CompilerState, ctx: UiLowering, nodes: i64, root: UiTerm, depth: i64) -> i64 {
+fn ui_node(st: CompilerState, ctx: UiLowering, nodes: i64, root: UiTerm,
+           depth: i64, parent: UiChildLayout) -> i64 {
     if depth >= 1024 {
         ui_fail(st, ctx.pos, "view nesting deeper than 1024")
         return -1
@@ -777,7 +804,9 @@ fn ui_node(st: CompilerState, ctx: UiLowering, nodes: i64, root: UiTerm, depth: 
             ui_fail(st, pos, "dynamic primitive props")
         }
         style = ui_style(st, ctx, props, builder, pos)
-        boundary = ui_boundary(st, ctx, props, primitive)
+        let layout = ui_layout(st, ctx, ui_field(st, ctx, props, "style", 0),
+            builder, primitive, parent)
+        boundary = layout.flags
         bags = ui_platform(st, ctx, props, pos)
         let role = ui_resolve(st, ctx, ui_field(st, ctx, props, "role", 0), 0)
         if role.at >= 0 && !(str_eq(ui_head(role), "enum") && str_eq(ui_token(role, 4), "0")) {
@@ -804,7 +833,7 @@ fn ui_node(st: CompilerState, ctx: UiLowering, nodes: i64, root: UiTerm, depth: 
                 let mut i = 1
                 let mut child = ui_operand(list, i)
                 while child.at >= 0 {
-                    let edge = ui_node_child(st, ctx, nodes, child, depth + 1)
+                    let edge = ui_node_child(st, ctx, nodes, child, depth + 1, layout.children)
                     let _edge = svec_push(children, edge)
                     if !str_starts_with(edge, "{\"kind\":0,") { tier = 3 }
                     i += 1

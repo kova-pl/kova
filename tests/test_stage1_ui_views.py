@@ -77,6 +77,51 @@ def check_basic(temp):
         assert label == text
 
 
+def check_flex_boundaries(temp):
+    source = temp / "flex_boundaries.keel"
+    source.write_text("""import std.ui
+
+@view fn centered_row() -> UiNode {
+    return Row(RowProps { style: Style { width: 160, height: 80, align: Align.Center }, children: [
+        Text(TextProps { text: Rx.const("auto"), style: Style { flex: 1.0 } }),
+        Container(ContainerProps { style: Style { flex: 1.0 }, children: [
+            Text(TextProps { text: Rx.const("nested") }),
+        ] }),
+        Text(TextProps { text: Rx.const("fixed"), style: Style { flex: 1.0, height: 20 } }),
+    ] })
+}
+
+@view fn centered_column() -> UiNode {
+    return Column(ColumnProps { style: Style { width: 160, height: 80, align: Align.Center }, children: [
+        Text(TextProps { text: Rx.const("auto"), style: Style { flex: 1.0 } }),
+        Text(TextProps { text: Rx.const("fixed"), style: Style { flex: 1.0, width: 20 } }),
+    ] })
+}
+
+@view fn stretched_row() -> UiNode {
+    return Row(RowProps { style: Style { width: 160, height: 80 }, children: [
+        Text(TextProps { text: Rx.const("stretched"), style: Style { flex: 1.0 } }),
+    ] })
+}
+
+@view fn intrinsic_row() -> UiNode {
+    return Row(RowProps { style: Style { width: 160 }, children: [
+        Text(TextProps { text: Rx.const("auto"), style: Style { flex: 1.0 } }),
+    ] })
+}
+""")
+    units = emit_view(source, temp / "flex_boundaries.jsonl")
+    assert {
+        unit["fn_name"]: [node["boundary_flags"] for node in unit["templates"][0]["nodes"]]
+        for unit in units
+    } == {
+        "centered_row": [1, 0, 0, 0, 1],
+        "centered_column": [1, 0, 1],
+        "stretched_row": [1, 1],
+        "intrinsic_row": [0, 0],
+    }
+
+
 def check_diagnostics():
     cases = {
         "effect_alias": ("E_UI_EFFECT_COMPUTE_WRITE", 8, 9, "`create_effect` compute closure cannot write a signal"),
@@ -239,6 +284,7 @@ def check_unrepresentable(temp):
 with TemporaryDirectory(prefix="keel-ui-views-") as work:
     temp = Path(work)
     check_basic(temp)
+    check_flex_boundaries(temp)
     check_diagnostics()
     check_child_contract(temp)
     check_reactive_fields(temp)
