@@ -518,7 +518,11 @@ fn parse_constructor(st: CompilerState, pos: i64, name: String) -> String {
     set_last_ty(st, ty)
     if crossing { write_state_cell(st.evacuated_from, frame) }
     let wrapped = "(wrap " ++ tag ++ " " ++ ty_to_kir(st, ty) ++ " " ++ payload ++ ")"
-    remember_island_value(st, wrapped, island_value_origin(st, ty, wrapped))
+    if crossing {
+        record_island_value(st, wrapped, ivec_get(frame, 0))
+    } else {
+        remember_island_value(st, wrapped, island_value_origin(st, ty, wrapped))
+    }
     return wrapped
 }
 
@@ -1751,9 +1755,11 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     write_state_cell(st.receiver_loans, 0)
     let old_arena = read_state_cell(st.arena_context)
     let old_island_memory = read_state_cell(st.island_memory)
+    let old_evacuation = read_state_cell(st.arena_evacuation_frame)
     write_state_cell(st.island_return, 0)
     write_state_cell(st.arena_context, 0)
     write_state_cell(st.island_memory, 0)
+    write_state_cell(st.arena_evacuation_frame, 0)
     let old_placed: i64 = read_state_cell(st.placed_refs)
     let old_depths: i64 = read_state_cell(st.placement_depths)
     let old_parameters: i64 = read_state_cell(st.parameter_count)
@@ -1833,6 +1839,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     write_state_cell(st.receiver_loans, old_loans)
     write_state_cell(st.arena_context, old_arena)
     write_state_cell(st.island_memory, old_island_memory)
+    write_state_cell(st.arena_evacuation_frame, old_evacuation)
     write_state_cell(st.loop_depth, old_loop)
     write_state_cell(st.ambient_manager_depth, old_ambient)
     set_block_exit(st, old_exit)
@@ -2040,8 +2047,8 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
         }
         args = emit_arguments(st, operands)
     }
-    if has_receiver(st, id) {
-        check_island_collection_arguments(st, pos, owner, operands)
+    if owner >= 0 {
+        check_island_method_storage(st, pos, owner, operands, has_receiver(st, id))
     }
     if owner >= 0 {
         let expressions: i64 = ivec_get(operands, 0)
@@ -2611,7 +2618,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands, effect_parameter_index(st, id))
     write_state_cell(st.receiver_loans, previous)
     if instance {
-        check_island_collection_arguments(st, pos, owner, operands)
+        check_island_method_storage(st, pos, owner, operands, has_receiver(st, id))
         let receiver_depth: i64 = expression_arena_depth(st, receiver)
         let expressions: i64 = ivec_get(operands, 0)
         let types: i64 = ivec_get(operands, 2)
@@ -3421,7 +3428,10 @@ fn merge_island_origins(left: i64, right: i64) -> i64 {
 }
 
 fn remember_island_value(st: CompilerState, value: String, origin: i64) {
-    if origin == 0 { return }
+    if origin != 0 { record_island_value(st, value, origin) }
+}
+
+fn record_island_value(st: CompilerState, value: String, origin: i64) {
     let _value = svec_push(st.island_values, value)
     let _origin = ivec_push(st.island_origins, origin)
 }
@@ -3459,9 +3469,6 @@ fn island_value_origin(st: CompilerState, ty: i64, value: String) -> i64 {
         origin = merge_island_origins(origin, memory)
     }
     if origin != 0 || closure { return origin }
-    if (facts & HIR_MODAL_BUFFER) != 0 && read_state_cell(st.evacuated_from) == frame {
-        return ivec_get(frame, 0)
-    }
     return frame
 }
 
@@ -3471,14 +3478,23 @@ fn check_island_store(st: CompilerState, pos: i64, source: i64, destination: i64
     }
 }
 
-fn check_island_collection_arguments(st: CompilerState, pos: i64, owner: i64, operands: i64) {
-    if read_state_cell(st.island_frame) == 0 || !frontend_collection_type(st, owner) { return }
+fn check_island_method_storage(st: CompilerState, pos: i64, owner: i64, operands: i64, receiver: bool) {
+    if read_state_cell(st.island_frame) == 0 { return }
     let name = token_text(st, pos)
-    if !str_eq(name, "push") && !str_eq(name, "insert") && !str_eq(name, "push_back") &&
-        !str_eq(name, "push_front") && !str_eq(name, "set") && !str_eq(name, "extend") &&
-        !str_eq(name, "index_set") { return }
     let values = ivec_get(operands, 0)
     let types = ivec_get(operands, 2)
+    if !receiver && str_eq(name, "create") && declaration_in_package(st, owner, "std.mem", "MutIsland") &&
+        svec_len(values) == 2 {
+        let source = island_value_origin(st, ivec_get(types, 1), svec_get(values, 1))
+        check_island_store(st, pos, source, 0)
+        return
+    }
+    if !receiver { return }
+    let cell = str_eq(name, "set") && declaration_in_package(st, owner, "std.mem", "UnsafeCell")
+    let collection = frontend_collection_type(st, owner) &&
+        (str_eq(name, "push") || str_eq(name, "insert") || str_eq(name, "push_back") ||
+         str_eq(name, "push_front") || str_eq(name, "set") || str_eq(name, "extend") || str_eq(name, "index_set"))
+    if !cell && !collection { return }
     let destination = island_value_origin(st, owner, svec_get(values, 0))
     let mut i = 1
     while i < svec_len(values) {
@@ -8754,6 +8770,7 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     let old_mode = read_state_cell(st.inline_mode)
     let old_arena = read_state_cell(st.arena_context)
     let old_memory = read_state_cell(st.island_memory)
+    let old_evacuation = read_state_cell(st.arena_evacuation_frame)
     let result_slot = new_temporary(st)
     let result_storage = if result_ty == TY_VOID { "" } else { ty_to_kir(st, option_type(st, pos, result_ty)) }
     let names = svec_new()
@@ -8772,6 +8789,7 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     if writable {
         write_state_cell(st.arena_context, 1)
         write_state_cell(st.island_memory, frame)
+        write_state_cell(st.arena_evacuation_frame, 0)
     }
     write_state_cell(st.island_return, state)
     write_state_cell(st.expected_expr_ty, result_ty)
@@ -8789,6 +8807,7 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     write_state_cell(st.island_frame, prior_frame)
     write_state_cell(st.arena_context, old_arena)
     write_state_cell(st.island_memory, old_memory)
+    write_state_cell(st.arena_evacuation_frame, old_evacuation)
     write_state_cell(st.island_return, prior_return)
     write_state_cell(st.loop_depth, prior_loop)
     write_state_cell(st.expected_expr_ty, old_expected)
