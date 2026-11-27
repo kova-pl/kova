@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #else
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -146,49 +147,137 @@ bool audit(const ObsdConfig& config, std::string_view peer, std::string_view ins
 #endif
 }
 
-bool trusted_directory(const fs::path& path) {
-#ifdef _WIN32
-    (void)path;
-    return false;
-#else
-    struct stat info{};
-    return ::lstat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode) &&
-           (info.st_uid == ::geteuid() || info.st_uid == 0) && (info.st_mode & 0022) == 0;
-#endif
-}
-
 struct SocketIdentity {
     std::uintmax_t device;
     std::uintmax_t inode;
+    std::uintmax_t owner;
     bool operator==(const SocketIdentity&) const = default;
 };
 
-std::optional<SocketIdentity> private_socket(const fs::path& path) {
-#ifdef _WIN32
-    (void)path;
-    return std::nullopt;
+#ifndef _WIN32
+bool trusted_directory(const struct stat& info, bool leaf) {
+    return S_ISDIR(info.st_mode) && (info.st_uid == ::geteuid() || info.st_uid == 0) &&
+           ((info.st_mode & 0022) == 0 || (!leaf && (info.st_mode & S_ISVTX)));
+}
+
+struct DirectoryFd {
+    int fd = -1;
+    DirectoryFd() = default;
+    DirectoryFd(const DirectoryFd&) = delete;
+    DirectoryFd& operator=(const DirectoryFd&) = delete;
+    ~DirectoryFd() { if (fd >= 0) ::close(fd); }
+
+    void reset(int value) {
+        if (fd >= 0) ::close(fd);
+        fd = value;
+    }
+};
+
+bool peer_matches(int fd, std::uintmax_t owner) {
+#if defined(__linux__)
+    struct ucred peer{};
+    socklen_t size = sizeof(peer);
+    return ::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0 &&
+           size == sizeof(peer) && peer.uid == owner;
 #else
-    struct stat info{};
-    if (::lstat(path.c_str(), &info) != 0 || !S_ISSOCK(info.st_mode) ||
-        (info.st_mode & 07777) != 0600) return std::nullopt;
-    return SocketIdentity{static_cast<std::uintmax_t>(info.st_dev), static_cast<std::uintmax_t>(info.st_ino)};
+    uid_t uid;
+    gid_t gid;
+    return ::getpeereid(fd, &uid, &gid) == 0 && uid == owner;
 #endif
 }
+#endif
+
+struct PinnedDirectory {
+    fs::path path;
+#ifndef _WIN32
+    DirectoryFd directory;
+    struct stat identity{};
+#endif
+
+    explicit PinnedDirectory(const fs::path& configured) {
+#ifndef _WIN32
+        constexpr int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+        path = fs::absolute(configured);
+
+        // Validate the supplied ancestors as well as the resolved path. This
+        // allows system aliases such as /tmp on macOS.
+        struct stat info{};
+        if (::lstat(path.c_str(), &info) == 0 && trusted_directory(info, true)) {
+            for (auto parent = path.parent_path(); parent != parent.root_path(); parent = parent.parent_path()) {
+                if (::stat(parent.c_str(), &info) != 0 || !trusted_directory(info, false)) {
+                    throw std::runtime_error("keel-obsd needs trusted UDS ancestors");
+                }
+            }
+            const auto resolved = fs::canonical(path);
+            directory.reset(::open(resolved.root_path().c_str(), flags));
+            const auto relative = resolved.relative_path();
+            if (directory.fd >= 0 && (::fstat(directory.fd, &info) != 0 ||
+                                      !trusted_directory(info, relative.empty()))) {
+                directory.reset(-1);
+            }
+            for (auto part = relative.begin(); directory.fd >= 0 && part != relative.end(); ++part) {
+                directory.reset(::openat(directory.fd, part->c_str(), flags));
+                if (directory.fd < 0 || ::fstat(directory.fd, &info) != 0 ||
+                    !trusted_directory(info, std::next(part) == relative.end())) {
+                    directory.reset(-1);
+                }
+            }
+            if (directory.fd >= 0 && ::fstat(directory.fd, &identity) == 0 && current()) return;
+        }
+#else
+        (void)configured;
+#endif
+        throw std::runtime_error("keel-obsd needs a deployment-owned UDS directory");
+    }
+
+    bool current() const {
+#ifndef _WIN32
+        struct stat info{};
+        return ::lstat(path.c_str(), &info) == 0 && trusted_directory(info, true) &&
+               info.st_dev == identity.st_dev && info.st_ino == identity.st_ino;
+#else
+        return false;
+#endif
+    }
+
+    std::optional<SocketIdentity> socket(const std::string& name) const {
+#ifndef _WIN32
+        struct stat info{};
+        if (::fstatat(directory.fd, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISSOCK(info.st_mode) && (info.st_mode & 07777) == 0600) {
+            return SocketIdentity{static_cast<std::uintmax_t>(info.st_dev),
+                                  static_cast<std::uintmax_t>(info.st_ino), info.st_uid};
+        }
+#else
+        (void)name;
+#endif
+        return std::nullopt;
+    }
+};
 
 bool valid_instance(std::string_view name) {
     return !name.empty() && name.size() <= 255 && name != "." && name != ".." &&
            name.find_first_of("/\\") == name.npos && name.find('\0') == name.npos;
 }
 
-std::optional<Frame> unix_exchange(const fs::path& path, std::chrono::milliseconds timeout,
+std::optional<Frame> unix_exchange(const PinnedDirectory& directory, const std::string& name,
+                                   const SocketIdentity& identity, std::chrono::milliseconds timeout,
                                    const Frame& request, Buffer response) {
+#ifdef _WIN32
+    (void)directory; (void)name; (void)identity; (void)timeout; (void)request; (void)response;
+    return std::nullopt;
+#else
+    const auto unchanged = [&] { return directory.current() && directory.socket(name) == identity; };
+    if (!unchanged()) return std::nullopt;
+
     std::array<std::byte, max_frame> tx;
     const auto size = encode_frame(request, tx);
     if (!size) return std::nullopt;
 
-    UnixTransport transport(path.string(), timeout);
+    UnixTransport transport(name, timeout, directory.directory.fd,
+                            [&](int fd) { return peer_matches(fd, identity.owner) && unchanged(); });
     const auto count = transport.exchange(Bytes(tx).first(*size), response);
-    if (!count) return std::nullopt;
+    if (!count || !unchanged()) return std::nullopt;
     auto reply = decode_frame(response.first(*count));
     if (!reply || reply->opcode != request.opcode ||
         reply->request_id != request.request_id) return std::nullopt;
@@ -199,6 +288,7 @@ std::optional<Frame> unix_exchange(const fs::path& path, std::chrono::millisecon
         return std::nullopt;
     }
     return reply;
+#endif
 }
 
 bool valid_manifest(const std::optional<Frame>& reply) {
@@ -258,7 +348,7 @@ ObsdConfig checked_config(ObsdConfig config) {
 #ifdef _WIN32
     throw std::runtime_error("the Keel observability UDS stub requires POSIX");
 #else
-    if (config.uds_dir.empty() || !trusted_directory(config.uds_dir)) {
+    if (config.uds_dir.empty()) {
         throw std::runtime_error("keel-obsd needs a deployment-owned UDS directory");
     }
     return config;
@@ -269,10 +359,12 @@ ObsdConfig checked_config(ObsdConfig config) {
 
 struct ObsdServer::Impl {
     ObsdConfig config;
+    PinnedDirectory directory;
     MtlsServerListener listener;
 
     explicit Impl(ObsdConfig options)
-        : config(checked_config(std::move(options))), listener(config.listen, config.tls) {}
+        : config(checked_config(std::move(options))), directory(config.uds_dir),
+          listener(config.listen, config.tls) {}
 
     std::optional<std::size_t> catalog(std::string_view peer, const Frame& request, Buffer response) {
         auto finish = [&](Status status, const std::string& json = {}) {
@@ -292,10 +384,10 @@ struct ObsdServer::Impl {
         std::set<std::string> names;
         bool limited = false;
         std::error_code error;
-        if (trusted_directory(config.uds_dir)) {
-            for (fs::directory_iterator it(config.uds_dir, error), end; !error && it != end; it.increment(error)) {
+        if (directory.current()) {
+            for (fs::directory_iterator it(directory.path, error), end; !error && it != end; it.increment(error)) {
                 auto name = it->path().filename().string();
-                if (!valid_instance(name) || !private_socket(it->path())) continue;
+                if (!valid_instance(name) || !directory.socket(name)) continue;
                 names.insert(std::move(name));
                 if (names.size() > config.max_instances) {
                     names.erase(std::prev(names.end()));
@@ -312,14 +404,13 @@ struct ObsdServer::Impl {
         const auto deadline = Clock::now() + std::chrono::seconds(1);
         std::array<std::byte, max_frame> local;
         for (const auto& name : names) {
-            const auto path = config.uds_dir / name;
-            const auto identity = private_socket(path);
+            const auto identity = directory.socket(name);
             const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
             const auto reply = identity && remaining.count() > 0
-                ? unix_exchange(path, std::min(remaining, config.uds_timeout),
+                ? unix_exchange(directory, name, *identity, std::min(remaining, config.uds_timeout),
                                 {Opcode::get_manifest, 0, request.request_id, Status::ok, {}}, local)
                 : std::nullopt;
-            const bool available = valid_manifest(reply) && private_socket(path) == identity;
+            const bool available = valid_manifest(reply);
             missing_target |= !available;
 
             const auto row = "{\"instance_id\":" + quote(name) + ",\"build_id\":" +
@@ -374,14 +465,14 @@ struct ObsdServer::Impl {
             return finish(Status::bad_request);
         }
 
-        const auto path = config.uds_dir / std::string(instance);
-        const auto identity = trusted_directory(config.uds_dir) ? private_socket(path) : std::nullopt;
+        const std::string name(instance);
+        const auto identity = directory.socket(name);
         if (!identity) return finish(Status::unavailable);
 
         std::array<std::byte, max_frame> local;
-        const auto manifest_reply = unix_exchange(path, config.uds_timeout,
+        const auto manifest_reply = unix_exchange(directory, name, *identity, config.uds_timeout,
             {Opcode::get_manifest, 0, request.request_id, Status::ok, {}}, local);
-        if (!valid_manifest(manifest_reply) || private_socket(path) != identity) return finish(Status::unavailable);
+        if (!valid_manifest(manifest_reply)) return finish(Status::unavailable);
         if (manifest) return finish(Status::ok, manifest_reply->payload);
         if (!std::ranges::equal(manifest_reply->payload.first(KEEL_OBS_BUILD_ID_BYTES),
                                 payload.first(KEEL_OBS_BUILD_ID_BYTES))) return finish(Status::denied);
@@ -390,10 +481,10 @@ struct ObsdServer::Impl {
         if (open && !audit(config, peer, instance, request, "pending")) {
             return encode_frame({request.opcode, 0, request.request_id, Status::denied, {}}, response);
         }
-        const auto reply = unix_exchange(path, config.uds_timeout,
+        const auto reply = unix_exchange(directory, name, *identity, config.uds_timeout,
             {request.opcode, open ? KEEL_OBS_WIRE_LEASE_ADMISSION : 0,
              request.request_id, Status::ok, payload}, local);
-        if (!reply || private_socket(path) != identity) return finish(Status::unavailable);
+        if (!reply) return finish(Status::unavailable);
 
         if (request.opcode == Opcode::overview || request.opcode == Opcode::drill_down ||
             request.opcode == Opcode::causal_slice) {
@@ -409,11 +500,11 @@ struct ObsdServer::Impl {
         if (!audit(config, peer, instance, request, status_name(status))) {
             // Revoke a successful admission when the result cannot be
             // recorded. The stub still owns expiry if the target goes away.
-            if (opened && reply->flags == KEEL_OBS_WIRE_LEASE_FRESH && private_socket(path) == identity) {
+            if (opened && reply->flags == KEEL_OBS_WIRE_LEASE_FRESH) {
                 std::array<std::byte, sizeof(keel_obs_close_req_t)> close;
                 std::copy_n(payload.begin(), sizeof(keel_obs_auth_t), close.begin());
                 std::copy_n(reply->payload.begin(), sizeof(std::uint64_t), close.begin() + sizeof(keel_obs_auth_t));
-                unix_exchange(path, config.uds_timeout,
+                unix_exchange(directory, name, *identity, config.uds_timeout,
                               {Opcode::close_lease, 0, request.request_id, Status::ok, close}, local);
             }
             return encode_frame({request.opcode, 0, request.request_id, Status::denied, {}}, response);

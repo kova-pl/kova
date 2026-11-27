@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -56,11 +57,18 @@ class UnixTransport final : public Transport {
 public:
     explicit UnixTransport(std::string path,
                            std::chrono::milliseconds timeout = std::chrono::seconds(2));
+    // The directory fd is borrowed. The validator runs on the connected
+    // socket before any frame bytes are sent.
+    UnixTransport(std::string basename, std::chrono::milliseconds timeout,
+                  int directory_fd, std::function<bool(int)> validate_peer);
+
     std::optional<std::size_t> exchange(std::span<const std::byte> request,
                                         std::span<std::byte> response) override;
 private:
     std::string path_;
     std::chrono::milliseconds timeout_;
+    int directory_fd_ = -1;
+    std::function<bool(int)> validate_peer_;
 };
 
 // Semantic event kinds use a reserved range. The runtime's ordinary anchor

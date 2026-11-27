@@ -16,6 +16,9 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -332,6 +335,74 @@ void verify_expired_translated_replay(ObsdConfig config, const Certs& certs, con
     CHECK(client.close_lease(lease.lease_id).status == Status::ok);
 }
 
+struct TestSocket {
+    int fd;
+    ~TestSocket() { if (fd >= 0) ::close(fd); }
+};
+
+void verify_pinned_socket_directory(ObsdConfig config, const Certs& certs) {
+    const auto parent = certs.dir / "ancestor";
+    config.uds_dir = parent / "uds";
+    CHECK(fs::create_directories(config.uds_dir));
+    CHECK(::chmod(parent.c_str(), 0777) == 0);
+    bool rejected_ancestor = false;
+    try {
+        const ObsdServer unsafe(config);
+    } catch (const std::runtime_error& error) {
+        rejected_ancestor = std::string_view(error.what()).contains("trusted UDS ancestors");
+    }
+    CHECK(rejected_ancestor);
+
+    CHECK(::chmod(parent.c_str(), 01777) == 0);
+    const Target original(config.uds_dir / "alpha.sock", 0x33, true);
+    const auto replacement = parent / "replacement";
+    CHECK(fs::create_directory(replacement));
+    const auto replacement_path = (replacement / "alpha.sock").string();
+    const TestSocket impostor{::socket(AF_UNIX, SOCK_STREAM, 0)};
+    CHECK(impostor.fd >= 0);
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    CHECK(replacement_path.size() < sizeof(address.sun_path));
+    std::memcpy(address.sun_path, replacement_path.c_str(), replacement_path.size() + 1);
+#ifdef __APPLE__
+    address.sun_len = sizeof(address);
+#endif
+    CHECK(::bind(impostor.fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
+    CHECK(::chmod(replacement_path.c_str(), 0600) == 0);
+    CHECK(::listen(impostor.fd, 1) == 0);
+
+    config.audit_log = certs.dir / "directory-swap.jsonl";
+    std::atomic<bool> swapped = false;
+    config.audit_write = [&](int fd, std::string_view line) -> std::ptrdiff_t {
+        if (line.contains("\"status\":\"pending\"")) {
+            std::error_code error;
+            fs::rename(config.uds_dir, parent / "original", error);
+            if (error) return -1;
+            fs::rename(replacement, config.uds_dir, error);
+            if (error) return -1;
+            swapped = true;
+        }
+        return ::write(fd, line.data(), line.size());
+    };
+    const Daemon daemon(config);
+    MtlsClientTransport tls(daemon.endpoint, certs.credentials("trusted"), "alpha.sock");
+    Client client(tls, original.credentials, certs.dir / "directory-swap-client.jsonl");
+    const std::array<std::byte, 16> key{std::byte{1}};
+    CHECK(client.open_lease(plan, 4000, key).status == Status::unavailable);
+    CHECK(swapped);
+    CHECK(original.emit(17) == KEEL_OBS_EMIT_INACTIVE);
+
+    pollfd descriptor{impostor.fd, POLLIN, 0};
+    const auto ready = ::poll(&descriptor, 1, 0);
+    CHECK(ready >= 0);
+    if (ready > 0) {
+        const TestSocket peer{::accept(impostor.fd, nullptr, nullptr)};
+        CHECK(peer.fd >= 0);
+        std::byte received;
+        CHECK(::recv(peer.fd, &received, sizeof(received), MSG_DONTWAIT) == 0);
+    }
+}
+
 void run_suite() {
     const TempDir temp;
     const Certs certs(temp.path);
@@ -419,6 +490,7 @@ void run_suite() {
 
     verify_retry_after_audit_failure(config, certs, alpha);
     verify_expired_translated_replay(config, certs, alpha);
+    verify_pinned_socket_directory(config, certs);
 
     config.audit_log = temp.path / "unwritable";
     CHECK(fs::create_directory(config.audit_log));

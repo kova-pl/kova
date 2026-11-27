@@ -21,6 +21,9 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#if !defined(__linux__)
+#include <sys/wait.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -71,6 +74,33 @@ struct Socket {
     int fd;
     ~Socket() { if (fd >= 0) ::close(fd); }
 };
+
+#if !defined(__linux__)
+int connect_relative(int socket, int directory, const sockaddr* address, socklen_t length) {
+    // These systems have no /proc directory-fd paths. The child shares the
+    // socket with the parent and changes only its own working directory.
+    const auto child = ::fork();
+    if (child < 0) return -1;
+    if (child == 0) {
+        if (::fchdir(directory) < 0) ::_exit(2);
+        if (::connect(socket, address, length) == 0) ::_exit(0);
+        ::_exit(errno == EINPROGRESS ? 1 : 2);
+    }
+
+    int status{};
+    pid_t result;
+    do {
+        result = ::waitpid(child, &status, 0);
+    } while (result < 0 && errno == EINTR);
+    if (result == child && WIFEXITED(status)) {
+        if (WEXITSTATUS(status) == 0) return 0;
+        errno = WEXITSTATUS(status) == 1 ? EINPROGRESS : ECONNREFUSED;
+    } else {
+        errno = EIO;
+    }
+    return -1;
+}
+#endif
 
 bool wait_socket(int fd, short events, Clock::time_point deadline) {
     for (;;) {
@@ -137,19 +167,32 @@ std::optional<Frame> decode_frame(Bytes input) {
 UnixTransport::UnixTransport(std::string path, std::chrono::milliseconds timeout)
     : path_(std::move(path)), timeout_(timeout) {}
 
+UnixTransport::UnixTransport(std::string basename, std::chrono::milliseconds timeout,
+                             int directory_fd, std::function<bool(int)> validate_peer)
+    : path_(std::move(basename)), timeout_(timeout), directory_fd_(directory_fd),
+      validate_peer_(std::move(validate_peer)) {}
+
 std::optional<std::size_t> UnixTransport::exchange(Bytes request, MutableBytes response) {
 #ifdef _WIN32
     (void)request;
     (void)response;
     return std::nullopt;
 #else
-    sockaddr_un address{};
-    if (path_.empty() || path_.size() >= sizeof(address.sun_path) ||
-        path_.find('\0') != std::string::npos || response.size() < header_size ||
+    if (path_.empty() || path_.find('\0') != std::string::npos || response.size() < header_size ||
         timeout_ <= std::chrono::milliseconds::zero()) return std::nullopt;
+    if (directory_fd_ >= 0 && (path_.find('/') != path_.npos || path_ == "." || path_ == "..")) {
+        return std::nullopt;
+    }
+#if defined(__linux__)
+    const auto path = directory_fd_ < 0 ? path_ : "/proc/self/fd/" + std::to_string(directory_fd_) + '/' + path_;
+#else
+    const auto& path = path_;
+#endif
+    sockaddr_un address{};
+    if (path.size() >= sizeof(address.sun_path)) return std::nullopt;
     address.sun_family = AF_UNIX;
-    std::memcpy(address.sun_path, path_.c_str(), path_.size() + 1);
-    const auto length = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path_.size() + 1);
+    std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+    const auto length = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size() + 1);
 #ifdef __APPLE__
     address.sun_len = static_cast<unsigned char>(length);
 #endif
@@ -163,7 +206,14 @@ std::optional<std::size_t> UnixTransport::exchange(Bytes request, MutableBytes r
     }
 #endif
     const auto deadline = Clock::now() + std::min(timeout_, std::chrono::milliseconds(INT_MAX));
-    if (::connect(socket.fd, reinterpret_cast<const sockaddr*>(&address), length) < 0) {
+    const auto* endpoint = reinterpret_cast<const sockaddr*>(&address);
+#if defined(__linux__)
+    const auto connected = ::connect(socket.fd, endpoint, length);
+#else
+    const auto connected = directory_fd_ < 0 ? ::connect(socket.fd, endpoint, length) :
+        connect_relative(socket.fd, directory_fd_, endpoint, length);
+#endif
+    if (connected < 0) {
         if (errno != EINPROGRESS || !wait_socket(socket.fd, POLLOUT, deadline)) return std::nullopt;
         int error = 0;
         socklen_t error_size = sizeof(error);
@@ -171,6 +221,7 @@ std::optional<std::size_t> UnixTransport::exchange(Bytes request, MutableBytes r
             return std::nullopt;
         }
     }
+    if (validate_peer_ && !validate_peer_(socket.fd)) return std::nullopt;
     auto send = [](int fd, const std::byte* data, std::size_t size) {
 #ifdef MSG_NOSIGNAL
         return ::send(fd, data, size, MSG_NOSIGNAL);
