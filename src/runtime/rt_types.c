@@ -8,13 +8,26 @@
 
 _Static_assert(sizeof(keel_str_t) == 24, "keel_str_t must be exactly 24 bytes");
 
-typedef struct {
-    _Atomic uint64_t refcount;
-    size_t len;
-    uint8_t bytes[];
-} keel_arc_buf_t;
+_Static_assert(offsetof(keel_str_t, u.sso.meta) == 23, "SSO tag must be at byte 23");
+_Static_assert(offsetof(keel_str_t, u.view.meta) == 23, "view tag must be at byte 23");
+
+static _Atomic(keel_chunk_mgr_t*) process_text_arena;
+
+static keel_chunk_mgr_t* text_root_arena(void) {
+    keel_chunk_mgr_t* arena = atomic_load_explicit(&process_text_arena, memory_order_acquire);
+    if (arena) return arena;
+    keel_chunk_mgr_t* created = keel_chunk_mgr_create(INT64_MAX);
+    if (!created) return NULL;
+    if (atomic_compare_exchange_strong_explicit(&process_text_arena, &arena, created,
+                                                memory_order_acq_rel, memory_order_acquire)) {
+        return created;
+    }
+    keel_chunk_mgr_dispose(created);
+    return arena;
+}
 
 bool keel_utf8_validate(const uint8_t* s, size_t len) {
+    if (!s && len) return false;
     size_t i = 0;
     while (i < len) {
         uint8_t c = s[i];
@@ -25,10 +38,12 @@ bool keel_utf8_validate(const uint8_t* s, size_t len) {
             i += 2;
         } else if ((c & 0xF0) == 0xE0) {
             if (i + 2 >= len || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80) return false;
+            if ((c == 0xE0 && s[i + 1] < 0xA0) || (c == 0xED && s[i + 1] >= 0xA0)) return false;
             i += 3;
         } else if ((c & 0xF8) == 0xF0) {
             if (i + 3 >= len || c > 0xF4 || (s[i + 1] & 0xC0) != 0x80 ||
                 (s[i + 2] & 0xC0) != 0x80 || (s[i + 3] & 0xC0) != 0x80) return false;
+            if ((c == 0xF0 && s[i + 1] < 0x90) || (c == 0xF4 && s[i + 1] >= 0x90)) return false;
             i += 4;
         } else {
             return false;
@@ -43,55 +58,84 @@ static bool is_utf8_boundary(const uint8_t* data, size_t len, size_t idx) {
     return (data[idx] & 0xC0) != 0x80;
 }
 
-keel_str_t keel_str_from_utf8(const uint8_t* data, size_t len, bool* ok) {
-    keel_str_t out;
-    memset(&out, 0, sizeof(out));
-    if (!keel_utf8_validate(data, len)) {
-        if (ok) *ok = false;
-        return out;
-    }
-    if (ok) *ok = true;
-    if (len <= 22) {
-        if (len > 0) memcpy(out.u.sso.buf, data, len);
-        out.u.sso.meta = (uint8_t)len;
-        return out;
-    }
-    keel_arc_buf_t* arc = (keel_arc_buf_t*)malloc(sizeof(keel_arc_buf_t) + len + 1);
-    if (!arc) { if (ok) *ok = false; return out; }
-    atomic_init(&arc->refcount, 1);
-    arc->len = len;
-    memcpy(arc->bytes, data, len);
-    arc->bytes[len] = '\0';
-    out.u.arc.ptr = arc->bytes;
-    out.u.arc.arc_owner = arc;
-    out.u.arc.len = (uint32_t)len;
-    out.u.arc.meta = 0x80;
+static keel_str_t inline_text(const uint8_t* data, size_t len) {
+    keel_str_t out = {0};
+    if (len) memcpy(out.u.sso.buf, data, len);
+    out.u.sso.meta = (uint8_t)len;
     return out;
 }
 
-keel_str_t keel_str_retain(keel_str_t s) {
-    if (s.u.sso.meta & 0x80) {
-        keel_arc_buf_t* arc = (keel_arc_buf_t*)s.u.arc.arc_owner;
-        if (arc) atomic_fetch_add_explicit(&arc->refcount, 1, memory_order_relaxed);
-    }
-    return s;
+static keel_str_t text_view(const uint8_t* data, uint32_t len,
+                            keel_chunk_mgr_t* owner, uint8_t tag) {
+    keel_str_t out = {0};
+    out.u.view.ptr = data;
+    out.u.view.len = len;
+    out.u.view.owner_island = owner;
+    out.u.view.meta = tag;
+    return out;
 }
 
-void keel_str_release(keel_str_t s) {
-    if (s.u.sso.meta & 0x80) {
-        keel_arc_buf_t* arc = (keel_arc_buf_t*)s.u.arc.arc_owner;
-        if (arc && atomic_fetch_sub_explicit(&arc->refcount, 1, memory_order_acq_rel) == 1) {
-            free(arc);
-        }
+static keel_str_t copy_text(const uint8_t* data, size_t len, keel_chunk_mgr_t* arena, bool* ok) {
+    if (ok) *ok = false;
+    if (len > UINT32_MAX || (!data && len)) return (keel_str_t){0};
+    if (len <= KEEL_STR_INLINE_CAP) {
+        if (ok) *ok = true;
+        return inline_text(data, len);
     }
+    if (!arena) arena = text_root_arena();
+    uint8_t* copy = arena ? keel_mem_scoped_alloc(arena, len + 1, 16) : NULL;
+    if (!copy) return (keel_str_t){0};
+    memcpy(copy, data, len);
+    copy[len] = 0;
+    if (ok) *ok = true;
+    return text_view(copy, (uint32_t)len, arena, KEEL_STR_TAG_ISLAND);
+}
+
+keel_str_t keel_str_from_utf8(const uint8_t* data, size_t len, bool* ok) {
+    if (len > UINT32_MAX || !keel_utf8_validate(data, len)) {
+        if (ok) *ok = false;
+        return (keel_str_t){0};
+    }
+    return copy_text(data, len, keel_mem_scoped_arena(), ok);
+}
+
+keel_str_t keel_str_from_static(const char* lit, size_t len) {
+    if (!lit || len > UINT32_MAX) {
+        keel_trap("invalid static string");
+        return (keel_str_t){0};
+    }
+    return text_view((const uint8_t*)lit, (uint32_t)len, NULL, KEEL_STR_TAG_STATIC);
+}
+
+keel_str_t keel_str_evacuate(keel_str_t s, keel_chunk_mgr_t* dst_island) {
+    if (!keel_str_is_island(s)) return s;
+    bool ok;
+    keel_str_t copy = copy_text(s.u.view.ptr, s.u.view.len, dst_island, &ok);
+    if (!ok) keel_trap("string evacuation allocation failed");
+    return copy;
+}
+
+keel_str_t keel_str_retain(keel_str_t s) { return s; }
+void keel_str_release(keel_str_t s) { (void)s; }
+
+bool keel_str_is_sso(keel_str_t s) {
+    return (s.u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_SSO;
+}
+
+bool keel_str_is_static(keel_str_t s) {
+    return (s.u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_STATIC;
+}
+
+bool keel_str_is_island(keel_str_t s) {
+    return (s.u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_ISLAND;
 }
 
 size_t keel_str_len(keel_str_t s) {
-    return (s.u.sso.meta & 0x80) ? (size_t)s.u.arc.len : (size_t)(s.u.sso.meta & 0x7F);
+    return keel_str_is_sso(s) ? (size_t)(s.u.sso.meta & 0x3f) : s.u.view.len;
 }
 
 const uint8_t* keel_str_data(const keel_str_t* s) {
-    return (s->u.sso.meta & 0x80) ? s->u.arc.ptr : s->u.sso.buf;
+    return (s->u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_SSO ? s->u.sso.buf : s->u.view.ptr;
 }
 
 keel_str_t keel_str_slice(keel_str_t s, size_t start, size_t end, bool* ok) {
@@ -99,27 +143,34 @@ keel_str_t keel_str_slice(keel_str_t s, size_t start, size_t end, bool* ok) {
     const uint8_t* ptr = keel_str_data(&s);
     if (start > end || end > len || !is_utf8_boundary(ptr, len, start) || !is_utf8_boundary(ptr, len, end)) {
         if (ok) *ok = false;
-        keel_str_t empty;
-        memset(&empty, 0, sizeof(empty));
-        return empty;
+        return (keel_str_t){0};
     }
     if (ok) *ok = true;
     size_t sub_len = end - start;
-    if (!(s.u.sso.meta & 0x80) || sub_len <= 22) {
-        return keel_str_from_utf8(ptr + start, sub_len, ok);
-    }
-    // O(1) zero-copy ARC slice
-    keel_str_t out = keel_str_retain(s);
-    out.u.arc.ptr = ptr + start;
-    out.u.arc.len = (uint32_t)sub_len;
-    return out;
+    if (sub_len <= KEEL_STR_INLINE_CAP) return inline_text(ptr + start, sub_len);
+    s.u.view.ptr = ptr + start;
+    s.u.view.len = (uint32_t)sub_len;
+    return s;
 }
 
 bool keel_str_eq(keel_str_t a, keel_str_t b) {
-    size_t la = keel_str_len(a), lb = keel_str_len(b);
-    if (la != lb) return false;
-    return la == 0 || memcmp(keel_str_data(&a), keel_str_data(&b), la) == 0;
+    size_t len = keel_str_len(a);
+    return len == keel_str_len(b) && (!len || memcmp(keel_str_data(&a), keel_str_data(&b), len) == 0);
 }
+
+keel_german_bytes_t keel_gbytes_from(const uint8_t* data, size_t len) {
+    bool ok;
+    keel_german_bytes_t out = copy_text(data, len, keel_mem_scoped_arena(), &ok);
+    if (!ok) keel_trap("byte value allocation failed");
+    return out;
+}
+
+keel_german_bytes_t keel_gbytes_evacuate(keel_german_bytes_t b, keel_chunk_mgr_t* dst_island) {
+    return keel_str_evacuate(b, dst_island);
+}
+
+size_t keel_gbytes_len(keel_german_bytes_t b) { return keel_str_len(b); }
+const uint8_t* keel_gbytes_data(const keel_german_bytes_t* b) { return keel_str_data(b); }
 
 void keel_vec_i64_init(keel_vec_i64_t* v) { memset(v, 0, sizeof(*v)); }
 void keel_vec_i64_free(keel_vec_i64_t* v) { free(v->data); memset(v, 0, sizeof(*v)); }
@@ -146,31 +197,6 @@ bool keel_vec_i64_push(keel_vec_i64_t* v, int64_t val) {
 
 void keel_vec_i64_iter_begin(keel_vec_i64_t* v) { ++v->iter_borrows; }
 void keel_vec_i64_iter_end(keel_vec_i64_t* v) { if (v->iter_borrows > 0) --v->iter_borrows; }
-
-#if defined(_MSC_VER) && !defined(__clang__)
-#define KEEL_THREAD_LOCAL __declspec(thread)
-#else
-#define KEEL_THREAD_LOCAL _Thread_local
-#endif
-
-#define KEEL_COPY_MAX_VISITED 256
-static KEEL_THREAD_LOCAL const void* g_copy_visited[KEEL_COPY_MAX_VISITED];
-static KEEL_THREAD_LOCAL size_t g_copy_depth = 0;
-
-bool keel_copy_visit_enter(const void* ptr) {
-    for (size_t i = 0; i < g_copy_depth; ++i) {
-        if (g_copy_visited[i] == ptr) return false;  // Cycle detected!
-    }
-    if (g_copy_depth >= KEEL_COPY_MAX_VISITED) return false;
-    g_copy_visited[g_copy_depth++] = ptr;
-    return true;
-}
-
-void keel_copy_visit_leave(const void* ptr) {
-    if (g_copy_depth > 0 && g_copy_visited[g_copy_depth - 1] == ptr) {
-        --g_copy_depth;
-    }
-}
 
 static uint64_t keel_hash_i64(int64_t key, uint64_t seed) {
     uint64_t x = (uint64_t)key ^ seed;
@@ -336,8 +362,6 @@ typedef struct {
     size_t cap;
     void* arena;
 } keel_c_strbuf_t;
-
-extern void keel_trap(const char* msg);
 
 int64_t keel_buf_new(void) {
     void* arena = keel_mem_has_scoped_arena() ? keel_mem_current() : NULL;

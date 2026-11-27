@@ -97,26 +97,65 @@ void test_issue15_stackful_coro_and_task_mgr() {
     keel_chan_i64_free(&ch);
 }
 
-void test_issue14_sso_arc_utf8_vec_and_cycle() {
-    // 1. SSO + ARC String with UTF-8 validation and mid-codepoint slice rejection
+void test_german_text_and_vec() {
+    static_assert(sizeof(keel_str_t) == 24);
+    static_assert(sizeof(keel_german_bytes_t) == 24);
     bool ok = false;
-    const uint8_t bad_utf8[] = {0xFF, 0xFE};
-    (void)keel_str_from_utf8(bad_utf8, 2, &ok);
-    check(!ok, "invalid UTF-8 must be rejected");
+    const uint8_t invalid[][4] = {{0xff}, {0xe0, 0x80, 0x80}, {0xed, 0xa0, 0x80},
+                                  {0xf4, 0x90, 0x80, 0x80}};
+    for (const auto& data : invalid) {
+        (void)keel_str_from_utf8(data, sizeof(data), &ok);
+        check(!ok, "reject invalid UTF-8, surrogates and out-of-range code points");
+    }
 
-    const char* cn = "龙骨Keel语言高性能后端运行时测试长字符串超过22字节触发ARC";
-    keel_str_t s = keel_str_from_utf8(reinterpret_cast<const uint8_t*>(cn), std::char_traits<char>::length(cn), &ok);
-    check(ok && (s.u.sso.meta & 0x80) != 0, "long UTF-8 string should use ARC storage");
+    static const char text[] = "龙骨 Keel runtime string and immutable bytes";
+    const auto* data = reinterpret_cast<const uint8_t*>(text);
+    auto literal = keel_str_from_static(text, sizeof(text) - 1);
+    check(keel_str_is_static(literal) && keel_str_data(&literal) == data,
+          "static text borrows literal storage");
+    auto dst = keel_chunk_mgr_create(65536);
+    auto scratch = keel_chunk_mgr_create(65536);
+    keel_mem_push(scratch);
+    auto short_text = keel_str_from_utf8(data, 23, &ok);
+    check(ok && keel_str_is_sso(short_text) && keel_str_len(short_text) == 23 &&
+              std::memcmp(keel_str_data(&short_text), data, 23) == 0,
+          "23 bytes fit inline");
+    auto full_text = keel_str_from_utf8(data, sizeof(text) - 1, &ok);
+    check(ok && keel_str_is_island(full_text) && full_text.u.view.owner_island == scratch &&
+              keel_str_eq(full_text, literal), "long UTF-8 bytes belong to the active island");
+    (void)keel_str_slice(full_text, 1, 6, &ok);
+    check(!ok, "reject slices that split code points");
+    auto short_slice = keel_str_slice(full_text, 0, 6, &ok);
+    check(ok && keel_str_is_sso(short_slice) && keel_str_len(short_slice) == 6, "inline short slices");
+    auto view = keel_str_slice(full_text, 3, sizeof(text) - 1, &ok);
+    check(ok && keel_str_is_island(view) && keel_str_data(&view) == keel_str_data(&full_text) + 3,
+          "long island slices are views");
+    auto literal_view = keel_str_slice(literal, 3, sizeof(text) - 1, &ok);
+    check(ok && keel_str_is_static(literal_view) && keel_str_data(&literal_view) == data + 3,
+          "long static slices are views");
+    auto retained = keel_str_retain(view);
+    keel_str_release(view);
+    check(keel_str_data(&retained) == keel_str_data(&view), "retain and release leave storage untouched");
+    uint8_t binary[24] = {0xff, 0, 0xfe};
+    auto bytes = keel_gbytes_from(binary, sizeof(binary));
+    auto evacuated_bytes = keel_gbytes_evacuate(bytes, dst);
+    auto evacuated_text = keel_str_evacuate(view, dst);
+    auto root_text = keel_str_evacuate(full_text, nullptr);
+    check(keel_str_data(&evacuated_text) != keel_str_data(&view) &&
+              evacuated_text.u.view.owner_island == dst, "evacuation detaches an island view");
+    keel_mem_pop();
+    keel_chunk_mgr_dispose(scratch);
 
-    // Mid-codepoint slice (byte 1 inside 3-byte UTF-8 '龙') must fail!
-    (void)keel_str_slice(s, 1, 6, &ok);
-    check(!ok, "mid-codepoint UTF-8 slice must be rejected");
-
-    // Valid codepoint boundary O(1) slice
-    keel_str_t sl = keel_str_slice(s, 0, 6, &ok);
-    check(ok && keel_str_len(sl) == 6, "valid UTF-8 slice should succeed");
-    keel_str_release(sl);
-    keel_str_release(s);
+    check(keel_str_eq(evacuated_text, literal_view) && keel_str_eq(root_text, literal),
+          "evacuated text survives source destruction");
+    check(keel_gbytes_len(evacuated_bytes) == sizeof(binary) &&
+              std::memcmp(keel_gbytes_data(&evacuated_bytes), binary, sizeof(binary)) == 0,
+          "evacuated bytes preserve binary data");
+    auto evacuated_literal = keel_str_evacuate(literal, dst);
+    check(keel_str_data(&evacuated_literal) == data &&
+              keel_str_eq(keel_str_evacuate(short_text, dst), short_text),
+          "literal and inline evacuation are value copies");
+    keel_chunk_mgr_dispose(dst);
 
     // 2. Managed Vec iterator borrow guard
     keel_vec_i64_t vec;
@@ -128,11 +167,7 @@ void test_issue14_sso_arc_utf8_vec_and_cycle() {
     check(keel_vec_i64_push(&vec, 30) && vec.len == 3, "vec push after iteration should succeed");
     keel_vec_i64_free(&vec);
 
-    // 3. @derive(copy_from) cycle detection
-    int dummy = 0;
-    check(keel_copy_visit_enter(&dummy), "first visit should enter");
-    check(!keel_copy_visit_enter(&dummy), "second visit to same node must detect cycle");
-    keel_copy_visit_leave(&dummy);
+
 }
 
 void test_issue13_chunk_abi_and_borrow_guard() {
@@ -721,7 +756,7 @@ static void test_stage1_path_realpath_and_temp_dir() {
 int main() {
     test_issue12_runtime_core();
     test_issue13_chunk_abi_and_borrow_guard();
-    test_issue14_sso_arc_utf8_vec_and_cycle();
+    test_german_text_and_vec();
     test_issue15_stackful_coro_and_task_mgr();
 
     test_rt_map_set_fixed_vec();

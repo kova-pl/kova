@@ -278,6 +278,8 @@ keel_isolation_state_t* keel_carrier_isolation(keel_exec_rec_t* rec);
 void* keel_mem_scoped_alloc(void* arena, size_t size, size_t align);
 void* keel_chunk_mgr_alloc_aligned(keel_chunk_mgr_t* mgr, size_t size, size_t align);
 
+void keel_trap(const char* msg);
+
 /* Terminal runtime faults that must bypass user trap handlers. */
 void keel_rt_fatal_trap(const char* msg);
 

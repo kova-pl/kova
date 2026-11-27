@@ -4,6 +4,7 @@
 
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_mem.h"
+#include "keel/runtime/rt_types.h"
 #include "keel/runtime/rt_coro.h"
 #include "keel/runtime/rt_internal.h"
 
@@ -114,6 +115,12 @@ int64_t keel_bytes_from_str(const char* text) {
     return text ? bytes_copy(text, strlen(text)) : 0;
 }
 
+/* Keep the mutable buffer ABI while copying into the destination scope. */
+int64_t keel_bytes_evacuate(int64_t handle) {
+    const bytes_t* source = bytes(handle);
+    return bytes_copy(source->ptr, source->len);
+}
+
 int32_t keel_bytes_push(int64_t handle, int64_t byte) {
     bytes_t* buffer = bytes(handle);
     if (byte < 0 || byte > UINT8_MAX || !bytes_reserve(buffer, 1)) return 0;
@@ -193,34 +200,9 @@ int64_t keel_bytes_index_of_byte(int64_t handle, int64_t byte, int64_t start) {
 
 int32_t keel_bytes_valid_text(int64_t handle) {
     const bytes_t* buffer = bytes(handle);
-    const unsigned char* data = (const unsigned char*)buffer->ptr;
-    for (size_t i = 0; i < buffer->len;) {
-        unsigned char lead = data[i++];
-        if (lead == 0) return 0;
-        if (lead < 0x80) continue;
-        size_t tail;
-        unsigned char low = 0x80;
-        unsigned char high = 0xbf;
-        if (lead >= 0xc2 && lead <= 0xdf) {
-            tail = 1;
-        } else if (lead >= 0xe0 && lead <= 0xef) {
-            tail = 2;
-            if (lead == 0xe0) low = 0xa0;  /* Exclude overlong encodings. */
-            if (lead == 0xed) high = 0x9f; /* Exclude surrogates. */
-        } else if (lead >= 0xf0 && lead <= 0xf4) {
-            tail = 3;
-            if (lead == 0xf0) low = 0x90;
-            if (lead == 0xf4) high = 0x8f; /* Stop at U+10FFFF. */
-        } else {
-            return 0;
-        }
-        if (tail > buffer->len - i || data[i] < low || data[i] > high) return 0;
-        ++i;
-        while (--tail) {
-            if ((data[i++] & 0xc0) != 0x80) return 0;
-        }
-    }
-    return 1;
+    return !buffer->len ||
+           (!memchr(buffer->ptr, 0, buffer->len) &&
+            keel_utf8_validate((const uint8_t*)buffer->ptr, buffer->len));
 }
 
 const char* keel_bytes_to_str(int64_t handle) {

@@ -4,38 +4,60 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "keel/runtime/rt_mem.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// 24-byte SSO + ARC immutable String / Bytes
+enum {
+    KEEL_STR_TAG_SSO = 0x00,
+    KEEL_STR_TAG_STATIC = 0x40,
+    KEEL_STR_TAG_ISLAND = 0x80,
+    KEEL_STR_TAG_MASK = 0xc0,
+    KEEL_STR_INLINE_CAP = 23,
+};
+
 typedef struct {
     union {
         struct {
-            uint8_t buf[23];
-            uint8_t meta;  // bit 7 = 0 (SSO), bits 0..6 = len (<=22)
+            uint8_t buf[KEEL_STR_INLINE_CAP];
+            uint8_t meta;
         } sso;
         struct {
-            const uint8_t* ptr;   // points into ARC buffer (supports O(1) slice)
-            void* arc_owner;      // atomic refcount header
+            const uint8_t* ptr;
+            keel_chunk_mgr_t* owner_island;
             uint32_t len;
             uint8_t pad[3];
-            uint8_t meta;         // bit 7 = 1 (ARC)
-        } arc;
+            uint8_t meta;
+        } view;
     } u;
 } keel_str_t;
 
+typedef keel_str_t keel_german_bytes_t;
+
 bool keel_utf8_validate(const uint8_t* data, size_t len);
 keel_str_t keel_str_from_utf8(const uint8_t* data, size_t len, bool* ok);
-/* Retain and slice require a live caller-owned or borrowed reference. Retained
- * strings and slices own independent references to immutable bytes and may be
- * passed to another execution through a synchronized handoff. */
+/* lit must name valid UTF-8 with static lifetime. */
+keel_str_t keel_str_from_static(const char* lit, size_t len);
+/* NULL selects the process arena. Exhaustion traps. */
+keel_str_t keel_str_evacuate(keel_str_t s, keel_chunk_mgr_t* dst_island);
+/* ABI compatibility. Island values and slices borrow their storage. */
 keel_str_t keel_str_retain(keel_str_t s);
 void keel_str_release(keel_str_t s);
 size_t keel_str_len(keel_str_t s);
 const uint8_t* keel_str_data(const keel_str_t* s);
 keel_str_t keel_str_slice(keel_str_t s, size_t start, size_t end, bool* ok);
 bool keel_str_eq(keel_str_t a, keel_str_t b);
+bool keel_str_is_sso(keel_str_t s);
+bool keel_str_is_static(keel_str_t s);
+bool keel_str_is_island(keel_str_t s);
+
+/* Arbitrary bytes. An invalid span or allocation failure traps. */
+keel_german_bytes_t keel_gbytes_from(const uint8_t* data, size_t len);
+keel_german_bytes_t keel_gbytes_evacuate(keel_german_bytes_t b, keel_chunk_mgr_t* dst_island);
+size_t keel_gbytes_len(keel_german_bytes_t b);
+const uint8_t* keel_gbytes_data(const keel_german_bytes_t* b);
 
 /* A scoped buffer and its string storage belong to the arena active at
  * creation. Outside a scope, release the buffer with keel_buf_free.
@@ -68,11 +90,6 @@ bool keel_vec_i64_try_reserve(keel_vec_i64_t* v, size_t extra);
 bool keel_vec_i64_push(keel_vec_i64_t* v, int64_t val);
 void keel_vec_i64_iter_begin(keel_vec_i64_t* v);
 void keel_vec_i64_iter_end(keel_vec_i64_t* v);
-
-// @derive(copy_from) cycle detection helper
-bool keel_copy_visit_enter(const void* ptr);
-void keel_copy_visit_leave(const void* ptr);
-
 
 // Open-addressing Map[i64, i64] with per-domain RNG hash seed (anti-HashDoS & deterministic replay)
 typedef struct {
