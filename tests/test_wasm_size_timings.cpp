@@ -1,12 +1,14 @@
 // Standalone use from the repository root after building keelc and keel_build:
-//   lane="$PWD/build/wave-sprint-c-timings-size-demo"
+//   lane="$PWD/build/wave-wfix-sprint-c"
 //   run="$lane/size-timings-tests"
 //   mkdir -p "$run/project" "$run/tmp"
 //   cp -R examples/wasm_split_demo/keel.mod examples/wasm_split_demo/src "$run/project/"
 //   (cd "$run/project" && export TMPDIR="$run/tmp" KEEL_GLOBAL_CACHE_DIR="$run/cas" KEEL_LOCAL_CACHE_DIR="$run/local" &&
 //     "$lane/keelc" build src/main.keel --target=wasm32-unknown-unknown -Oz --wasm-trace --wasm-debug -o "$run/trace.wasm" &&
 //     "$lane/keelc" build src/main.keel --target=wasm32-unknown-unknown -Oz --wasm-chunks=layered -o "$run/layered")
-//   c++ -std=c++23 -Iinclude tests/test_wasm_size_timings.cpp -o "$run/test_wasm_size_timings"
+//   c++ -std=c++23 -Iinclude tests/test_wasm_size_timings.cpp \
+//     "$lane/libkeel_build.a" "$lane/libkeel_frontend.a" "$lane/libkeel_common.a" -o "$run/test_wasm_size_timings"
+//   "$run/test_wasm_size_timings"
 //   "$run/test_wasm_size_timings" "$run/trace.wasm" "$run/layered"
 
 #include "keel/build/build_timings.hpp"
@@ -23,6 +25,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <random>
 #include <source_location>
 #include <sstream>
 #include <stdexcept>
@@ -37,6 +40,8 @@ using keel::sema::Json;
 using keel::sema::JsonReader;
 namespace fs = std::filesystem;
 
+constexpr std::string_view empty_wasm{"\0asm\x01\0\0\0", 8};
+
 void check(bool condition, std::string_view message,
            std::source_location where = std::source_location::current()) {
     if (!condition) throw std::runtime_error("line " + std::to_string(where.line()) + ": " + std::string(message));
@@ -50,6 +55,30 @@ void throws(Operation run) {
         return;
     }
     throw std::runtime_error("expected exception");
+}
+
+class TempDir {
+public:
+    TempDir() {
+        std::random_device random;
+        do {
+            path = fs::temp_directory_path() / ("keel-wasm-size-test-" + std::to_string(random()));
+        } while (!fs::create_directory(path));
+    }
+
+    ~TempDir() {
+        std::error_code ignored;
+        fs::remove_all(path, ignored);
+    }
+
+    fs::path path;
+};
+
+void write_file(const fs::path& path, std::string_view bytes) {
+    std::ofstream file(path, std::ios::binary);
+    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    file.close();
+    check(bool(file), "cannot write " + path.string());
 }
 
 std::string read_file(const fs::path& path) {
@@ -108,6 +137,111 @@ void check_real_code(std::string_view bytes, const WasmBinarySizes& module) {
     check(position == code->offset + code->raw_bytes, "bodies should cover the code payload");
 }
 
+void reject_stale_sidecar(const fs::path& source) {
+    const TempDir temp;
+    const auto copy = temp.path / source.filename();
+    const auto sidecar = fs::path(copy.string() + ".symbols.json");
+    fs::copy_file(source, copy);
+    fs::copy_file(source.string() + ".symbols.json", sidecar);
+
+    // Custom section with a one-byte payload containing an empty name.
+    std::ofstream artifact(copy, std::ios::binary | std::ios::app);
+    artifact.write("\x00\x01\x00", 3);
+    artifact.close();
+    check(bool(artifact), "cannot append empty custom section");
+
+    for (const auto& symbols : {std::optional<fs::path>{}, std::optional{sidecar}}) {
+        WasmSizeOptions options;
+        options.trace_symbols = symbols;
+        bool rejected = false;
+        try {
+            (void)analyze_wasm_size(copy, options);
+        } catch (const std::runtime_error& error) {
+            check(std::string_view(error.what()).contains("WASM trace sidecar build_id mismatch"), error.what());
+            rejected = true;
+        }
+        check(rejected, "accepted a stale WASM trace sidecar");
+    }
+}
+
+void stale_trace_sidecar() {
+    constexpr char module[] = "\0asm\x01\0\0\0"
+                              "\x01\x04\x01\x60\0\0"        // () -> () type
+                              "\x03\x02\x01\0"              // One function
+                              "\x07\x10\x01\x0c" "keel_fn_main\0\0"
+                              "\x0a\x04\x01\x02\0\x0b";   // Empty function body
+    const std::string_view bytes(module, sizeof(module) - 1);
+    const TempDir temp;
+    const auto wasm = temp.path / "trace.wasm";
+    write_file(wasm, bytes);
+    WasmTraceSymbols metadata;
+    metadata.entry = "app";
+    auto& function = metadata.functions.emplace_back();
+    function.name = "main";
+    function.package = "helper";
+    metadata.build_id = metadata.fingerprint(blake3_hex(bytes));
+    write_file(wasm.string() + ".symbols.json", metadata.json());
+
+    const auto report = analyze_wasm_size(wasm);
+    check(report.chunks.front().package == "app" && report.packages.at("helper") == 2,
+          "matching trace sidecar should attribute the chunk and function body");
+    reject_stale_sidecar(wasm);
+}
+
+void mapped_chunk_layers() {
+    const TempDir temp;
+    write_file(temp.path / "entry.0123456789abcdef.wasm", empty_wasm);
+    write_file(temp.path / "chunk_helpers.0123456789abcdef.wasm", empty_wasm);
+    write_file(temp.path / "chunk_tools_preview.0123456789abcdef.wasm", empty_wasm);
+    write_file(temp.path / "importmap.json", R"({
+        "entry": "keel:app@1",
+        "imports": {
+            "keel:app@1": "entry.0123456789abcdef.wasm",
+            "keel:chunk_helpers@2": "chunk_helpers.0123456789abcdef.wasm",
+            "keel:tools.preview@3": "chunk_tools_preview.0123456789abcdef.wasm"
+        },
+        "preload": {"keel:app@1": ["keel:chunk_helpers@2"]}
+    })");
+
+    const auto report = analyze_wasm_size(temp.path);
+    const auto expect = [&](std::string_view package, WasmLayer layer, bool initial) {
+        const auto chunk = std::ranges::find(report.chunks, package, &WasmSizeChunk::package);
+        check(chunk != report.chunks.end(), "missing chunk for " + std::string(package));
+        check(chunk->layer == layer && chunk->initial == initial, "wrong layer or startup status for " + std::string(package));
+    };
+    expect("app", WasmLayer::L2, true);
+    expect("chunk_helpers", WasmLayer::L1, true);
+    expect("tools.preview", WasmLayer::L2, false);
+}
+
+void external_chunk_urls() {
+    const TempDir temp;
+    write_file(temp.path / "entry.wasm", empty_wasm);
+    const auto import_map = temp.path / "importmap.json";
+    for (const auto url : {"/assets/base/runtime.wasm", "../assets/base/runtime.wasm",
+                           "nested/../../assets/base/runtime.wasm", "//example.org/runtime.wasm",
+                           "https://example.org/runtime.wasm", "git+ssh://example.org/runtime.wasm",
+                           "data:application/wasm;base64,AGFzbQEAAAA="}) {
+        write_file(import_map, std::string(R"({
+            "entry": "keel:app@1",
+            "imports": {
+                "keel:app@1": "nested/../entry.wasm",
+                "keel:keel_rt_core@2": ")") + url + R"("
+            },
+            "preload": {"keel:app@1": ["keel:keel_rt_core@2"]}
+        })");
+        WasmSizeOptions options;
+        options.measure_gzip = [](std::span<const uint8_t> bytes) { return bytes.size() + 23; };
+        const auto report = analyze_wasm_size(temp.path, options);
+        check(report.external_urls == std::vector<std::string>{url}, "expected an external chunk for " + std::string(url));
+        check(report.chunks.size() == 1 && report.chunks.front().logical_id == "keel:app@1" &&
+              report.raw_bytes == empty_wasm.size() && report.initial_raw_bytes == empty_wasm.size(),
+              "should measure the local entry for " + std::string(url));
+        check(!report.gzip_bytes && report.chunks.front().gzip_bytes == empty_wasm.size() + 23,
+              "should retain local gzip and omit its aggregate for " + std::string(url));
+    }
+}
+
 void real_trace_module(const fs::path& wasm_path) {
     const auto bytes = read_file(wasm_path);
     const auto module = parse_wasm_binary_sizes(bytes);
@@ -161,6 +295,7 @@ void real_trace_module(const fs::path& wasm_path) {
     options.top_n = 0;
     options.trace_symbols = wasm_path.string() + ".symbols.json";
     check(analyze_wasm_size(wasm_path, options).largest_functions.empty(), "top_n zero should omit functions");
+    reject_stale_sidecar(wasm_path);
 }
 
 void real_layered_modules(const fs::path& directory) {
@@ -350,8 +485,8 @@ void timings_formats() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        std::cerr << "Usage: test_wasm_size_timings <trace.wasm> <layered-directory>\n";
+    if (argc != 1 && argc != 3) {
+        std::cerr << "Usage: test_wasm_size_timings [<trace.wasm> <layered-directory>]\n";
         return 2;
     }
     unsigned passed = 0, count = 0;
@@ -365,10 +500,15 @@ int main(int argc, char** argv) {
             std::cerr << "FAIL " << name << ": " << error.what() << '\n';
         }
     };
-    run("real traced WebAssembly and size reports", [&] { real_trace_module(argv[1]); });
-    run("real layered WebAssembly and import map", [&] { real_layered_modules(argv[2]); });
     run("section framing, name fallback, and malformed input", section_edge_cases);
     run("build timings JSON, table, and Chrome trace round-trip", timings_formats);
+    run("matching and stale WASM trace sidecars", stale_trace_sidecar);
+    run("mapped eager and lazy WASM chunk layers", mapped_chunk_layers);
+    run("external WASM chunk URLs and local size totals", external_chunk_urls);
+    if (argc == 3) {
+        run("real traced WebAssembly and size reports", [&] { real_trace_module(argv[1]); });
+        run("real layered WebAssembly and import map", [&] { real_layered_modules(argv[2]); });
+    }
     std::cout << passed << '/' << count << " passed\n";
     return passed == count ? 0 : 1;
 }
