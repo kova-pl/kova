@@ -228,6 +228,11 @@ add_library(keel_rt_sys_objects OBJECT
     src/runtime/rt_debug.c
     src/runtime/rt_sql.c
 )
+# Release executables can select these entry objects ahead of keel_rt.
+# The full runtime remains available to diagnostics clients and embedders.
+add_library(keel_rt_compact_objects OBJECT src/runtime/keel_rt.c src/runtime/rt_debug.c)
+target_compile_definitions(keel_rt_compact_objects PRIVATE KEEL_RT_COMPACT=1)
+add_library(keel_rt_compact STATIC $<TARGET_OBJECTS:keel_rt_compact_objects>)
 add_library(keel_rt_core STATIC $<TARGET_OBJECTS:keel_rt_core_objects>)
 add_library(keel_rt_sys STATIC $<TARGET_OBJECTS:keel_rt_sys_objects>)
 add_library(keel_rt STATIC
@@ -237,7 +242,7 @@ add_library(keel_rt STATIC
 foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt)
     target_include_directories(${runtime_archive} PUBLIC include)
 endforeach()
-foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects)
+foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects)
     target_include_directories(${runtime_objects} PRIVATE include)
     set_target_properties(${runtime_objects} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     if(MSVC)
@@ -272,6 +277,7 @@ else()
     set(_keel_rt_system_libraries Threads::Threads ${CMAKE_DL_LIBS})
     target_link_libraries(keel_rt_sys_objects PRIVATE Threads::Threads)
     target_link_libraries(keel_rt_core_objects PRIVATE Threads::Threads)
+    target_link_libraries(keel_rt_compact_objects PRIVATE Threads::Threads)
 endif()
 target_link_libraries(keel_rt_sys PUBLIC ${_keel_rt_system_libraries})
 target_link_libraries(keel_rt PUBLIC ${_keel_rt_system_libraries})
@@ -320,6 +326,7 @@ target_compile_definitions(keel_codegen PRIVATE
     KEEL_HAS_LLD_WASM=1
     KEEL_LLVM_TOOLS_DIR="${LLVM_TOOLS_BINARY_DIR}"
     KEEL_RT_LIB_PATH="$<TARGET_FILE:keel_rt>"
+    KEEL_RT_COMPACT_LIB_PATH="$<TARGET_FILE:keel_rt_compact>"
 )
 
 if(APPLE)
@@ -426,7 +433,7 @@ if(UNIX AND NOT APPLE)
         target_compile_definitions(keel_codegen PRIVATE KEEL_LINK_LIBDL)
     endif()
 endif()
-add_dependencies(keel_codegen keel_rt)
+add_dependencies(keel_codegen keel_rt keel_rt_compact)
 add_dependencies(keel_codegen keel_rt_wasm)
 keel_enable_warnings(keel_codegen)
 
@@ -519,6 +526,7 @@ add_custom_target(keelc ALL
 )
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
 install(FILES "$<TARGET_FILE:keel_rt>" DESTINATION lib RENAME libkeel_rt.a)
+install(FILES "$<TARGET_FILE:keel_rt_compact>" DESTINATION lib RENAME libkeel_rt_compact.a)
 if(_keel_wasm_archives)
     install(FILES ${_keel_wasm_archives} DESTINATION lib)
 endif()

@@ -41,7 +41,6 @@ extern char** environ;
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
-#include <mach-o/ldsyms.h>
 #include <mach-o/loader.h>
 #elif defined(__linux__)
 #include <link.h>
@@ -237,7 +236,7 @@ bool keel_debug_register_image(const char* name, uint64_t base_addr, uint64_t si
     return publish_image(name, base_addr, size, 0, build_id, 0) != 0;
 }
 
-#if !defined(KEEL_WASM_MINIMAL) && (defined(__APPLE__) || defined(__linux__))
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT) && (defined(__APPLE__) || defined(__linux__))
 static const char* discovery_image_name(const char* path) {
     /* Keep a usable symbol-store name even if a long worktree path does
      * not fit in the frozen record. */
@@ -292,7 +291,7 @@ static void scan_macho_image(const struct mach_header* header, const char* path,
     const uint64_t slide = text_vmaddr < runtime_base ? runtime_base - text_vmaddr : 0;
     const uint64_t size = high > text_vmaddr ? high - text_vmaddr : 0;
     const char* name = path && *path ? path : "<image>";
-#if !defined(KEEL_WASM_MINIMAL)
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
     name = discovery_image_name(name);
 #endif
     (void)publish_image(name, runtime_base, size, slide, build_id, flags);
@@ -354,7 +353,7 @@ static int discover_phdr(struct dl_phdr_info* info, size_t info_size, void* data
         }
     }
     if (low == UINT64_MAX || high <= low) return 0;
-#if !defined(KEEL_WASM_MINIMAL)
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
     char path[PATH_MAX] = {0};
 #else
     char path[KEEL_DEBUG_IMAGE_NAME_SIZE] = {0};
@@ -366,7 +365,7 @@ static int discover_phdr(struct dl_phdr_info* info, size_t info_size, void* data
         name = path;
     }
     name = name && *name ? name : "<main>";
-#if !defined(KEEL_WASM_MINIMAL)
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
     name = discovery_image_name(name);
 #endif
     (void)publish_image(name, low, high - low, info->dlpi_addr, build_id,
@@ -430,7 +429,17 @@ static uint64_t thread_id(void) {
 
 static uint64_t executable_base(void) {
 #if defined(__APPLE__)
-    return (uintptr_t)&_mh_execute_header;
+    /* The runtime can also be embedded in a dylib, where the executable's
+     * header symbol is unavailable. Discovery publishes the main image in
+     * normal context before either crash track can run. */
+    uint32_t count = atomic_load_explicit(&image_published, memory_order_acquire);
+    if (count > KEEL_CRASH_MAX_IMAGES) count = KEEL_CRASH_MAX_IMAGES;
+    for (uint32_t i = 0; i < count; ++i) {
+        keel_debug_image_record_t image;
+        if (copy_image_record(&image, &image_slots[i]) && (image.flags & KEEL_DEBUG_IMAGE_MAIN))
+            return image.base_addr;
+    }
+    return 0;
 #elif defined(__linux__)
     return (uintptr_t)__ehdr_start;
 #elif defined(_WIN32)

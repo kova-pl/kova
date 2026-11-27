@@ -157,6 +157,8 @@ public:
     [[nodiscard]] static std::string executable_directory();
     [[nodiscard]] static int run_executable(const std::string& path, std::string& error_out);
 
+    // Optimized executables link automatic crash capture when line tables
+    // are selected or KEEL_CRASH_OUT is set during linking.
     [[nodiscard]] static bool link_executable(const std::string& obj_path,
                                               const std::string& exe_path,
                                               std::string& error_out,

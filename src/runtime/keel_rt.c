@@ -3,7 +3,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
 
-#if !defined(KEEL_WASM_MINIMAL)
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
 #include "rt_stackless_internal.h"
 bool keel_debug_crash_output_requested(void);
 void keel_debug_dump_fatal_trap(const keel_fatal_packet_t* fatal,
@@ -42,7 +42,7 @@ static void keel_lock_default_domain(void) {
 void keel_rt_domain_boot(void) {
     keel_lock_default_domain();
     if (!atomic_load_explicit(&g_default_domain_booted, memory_order_relaxed)) {
-#if !defined(KEEL_WASM_MINIMAL)
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
         (void)keel_debug_install_crash_handlers(NULL);
 #endif
         keel_domain_boot(&g_default_domain, 1, 64LL * 1024LL * 1024LL, 0x9e3779b97f4a7c15ULL);
@@ -236,7 +236,7 @@ static uint64_t default_domain_id(void) {
     return atomic_load_explicit(&g_default_domain_booted, memory_order_acquire) ? 1 : 0;
 }
 
-#if !defined(KEEL_WASM_MINIMAL)
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
 static void capture_trap_summary(keel_fatal_trap_summary_t* out, keel_trap_kind_t kind,
                                  bool holding_shared_lock) {
     const keel_cleanup_node_t* node = keel_cleanup_top();
@@ -265,7 +265,7 @@ static _Noreturn void fatal_trap(const char* kind, const char* text, const keel_
         keel_trap_write(prefix, sizeof(prefix) - 1);
         keel_trap_write(packet->message, strlen(packet->message));
         keel_trap_write("\n", 1);
-#if !defined(KEEL_WASM_MINIMAL)
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
         if (keel_debug_crash_output_requested()) {
             keel_fatal_trap_summary_t current;
             if (!summary) {
@@ -335,7 +335,7 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
     keel_isolation_state_t* state = current_isolation_state();
     keel_fatal_trap_summary_t summary = {0};
     if (state->in_trap_handler || state->unwinding_trap) {
-#if !defined(KEEL_WASM_MINIMAL)
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
         if (keel_debug_crash_output_requested())
             capture_trap_summary(&summary, kind, keel_current_frame()->shared_write_lock_depth > 0);
 #endif
@@ -358,7 +358,7 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
     keel_trap_decision_t decision = decide_trap(state, &info);
     keel_isolation_frame_t* target = state->isolation_top;
     bool recover = target && decision == KEEL_TRAP_DECISION_ISOLATE_TASK;
-#if !defined(KEEL_WASM_MINIMAL)
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
     if (!recover && keel_debug_crash_output_requested())
         capture_trap_summary(&summary, kind, info.holding_shared_lock);
 #endif

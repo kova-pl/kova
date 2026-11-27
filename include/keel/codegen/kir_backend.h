@@ -29,8 +29,10 @@ enum keel_release_symbols {
     KEEL_RELEASE_SYMBOLS_LINE_TABLES = 1,
 };
 
-// Opt-in line tables for native -O2/-O3 executables. Emits a .dSYM bundle on
-// macOS or a .debug sidecar on Linux. KIR @file/@loc comments supply locations.
+// Opt-in line tables and automatic crash capture for native -O2/-O3 executables.
+// Emits a .dSYM bundle on macOS or a .debug sidecar on Linux. KIR @file/@loc
+// comments supply locations. Setting KEEL_CRASH_OUT during link also enables
+// automatic capture with KEEL_RELEASE_SYMBOLS_NONE.
 int64_t keel_backend_link_kir_with_symbols(const char* kir_text, const char* out_exe_path,
                                           const char* keep_obj_path, int64_t opt_level,
                                           int64_t link_self_backend, const char* link_libraries,

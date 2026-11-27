@@ -186,6 +186,24 @@ std::string test_release_metadata(const fs::path& root, const fs::path& object) 
 }
 
 #if !defined(_WIN32)
+struct CrashOutputEnvironment {
+    std::optional<std::string> previous;
+
+    CrashOutputEnvironment() {
+        if (const char* value = std::getenv("KEEL_CRASH_OUT")) previous = value;
+    }
+
+    ~CrashOutputEnvironment() {
+        if (previous) setenv("KEEL_CRASH_OUT", previous->c_str(), 1);
+        else unsetenv("KEEL_CRASH_OUT");
+    }
+
+    void set(const fs::path& path) const {
+        require(setenv("KEEL_CRASH_OUT", path.string().c_str(), 1) == 0,
+                "could not configure trap packet output");
+    }
+};
+
 fs::path release_sidecar_path(const fs::path& executable) {
 #if defined(__APPLE__)
     return fs::path(executable.string() + ".dSYM") / "Contents" / "Resources" / "DWARF" /
@@ -226,15 +244,11 @@ fs::path test_release_sidecar(const fs::path& directory, const fs::path& object)
 void test_symbolization(const fs::path& executable) {
     const auto directory = executable.parent_path();
     const auto packet_path = directory / "controlled-trap.kcp";
-    const char* inherited = std::getenv("KEEL_CRASH_OUT");
-    const std::optional<std::string> saved = inherited ? std::optional<std::string>(inherited)
-                                                       : std::nullopt;
-    require(setenv("KEEL_CRASH_OUT", packet_path.string().c_str(), 1) == 0,
-            "could not configure trap packet output");
+    const CrashOutputEnvironment environment;
+    environment.set(packet_path);
     std::string error;
-    const int exit_code = LlvmBackend::run_executable(executable.string(), error);
-    const int restore = saved ? setenv("KEEL_CRASH_OUT", saved->c_str(), 1) : unsetenv("KEEL_CRASH_OUT");
-    require(restore == 0 && exit_code == 101, "stripped executable failed to run its trap: " + error);
+    require(LlvmBackend::run_executable(executable.string(), error) == 101,
+            "stripped executable failed to run its trap: " + error);
 
     auto bytes = llvm::MemoryBuffer::getFile(packet_path.string());
     require(static_cast<bool>(bytes), "optimized executable did not write its fatal trap packet");
@@ -323,6 +337,30 @@ void test_release_c_bridge(const fs::path& directory) {
             fs::is_regular_file(release_sidecar_path(output)),
             "C bridge did not publish the -O2 release sidecar");
 }
+
+void test_release_capture_selection(const fs::path& directory) {
+    const CrashOutputEnvironment environment;
+    require(unsetenv("KEEL_CRASH_OUT") == 0, "could not clear crash output selection");
+    const auto packet = directory / "capture-selection.kcp";
+    const auto kir = nested_kir(directory / "checkout");
+    const auto build = [&](const fs::path& path) {
+        require(keel_backend_link_kir_ex(kir.c_str(), path.string().c_str(), nullptr, 3, 0,
+                                        nullptr, 1, 0) == 0, "could not link optimized fixture");
+        require(!fs::exists(release_sidecar_path(path)), "default release unexpectedly emitted a sidecar");
+    };
+    const auto compact = directory / "compact";
+    build(compact);
+    environment.set(packet);
+    std::string error;
+    require(LlvmBackend::run_executable(compact.string(), error) == 101 && !fs::exists(packet),
+            "default release did not select the compact runtime");
+
+    const auto capture = directory / "capture";
+    build(capture);
+    require(LlvmBackend::run_executable(capture.string(), error) == 101 &&
+            fs::file_size(packet) == KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE,
+            "release crash capture without line tables did not write a trap packet");
+}
 #endif
 }  // namespace
 
@@ -339,6 +377,7 @@ int main() {
         const auto executable = test_release_sidecar(work.path, object);
         test_symbolization(executable);
         test_release_c_bridge(work.path);
+        test_release_capture_selection(work.path);
 #endif
         std::cout << "Crash decoding, release line tables and sidecar tests passed\n";
     } catch (const std::exception& error) {

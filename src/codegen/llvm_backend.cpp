@@ -4587,17 +4587,21 @@ bool LlvmBackend::link_wasm(const std::vector<std::string>& obj_paths,
     return result.retCode == 0;
 }
 
-static std::string runtime_library() {
+static std::string native_runtime_archive(const char* built_path, const char* installed_name) {
     namespace fs = std::filesystem;
     const auto executable = LlvmBackend::executable_directory();
     if (!executable.empty()) {
         std::error_code error;
-        const auto installed = fs::path(executable).parent_path() / "lib" / "libkeel_rt.a";
+        const auto installed = fs::path(executable).parent_path() / "lib" / installed_name;
         if (fs::is_regular_file(installed, error)) return installed.string();
-        const auto adjacent = fs::path(executable) / fs::path(KEEL_RT_LIB_PATH).filename();
+        const auto adjacent = fs::path(executable) / fs::path(built_path).filename();
         if (fs::is_regular_file(adjacent, error)) return adjacent.string();
     }
-    return KEEL_RT_LIB_PATH;
+    return built_path;
+}
+
+static std::string runtime_library() {
+    return native_runtime_archive(KEEL_RT_LIB_PATH, "libkeel_rt.a");
 }
 
 static std::string find_wasm_archive(std::string_view name) {
@@ -4764,6 +4768,14 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         return false;
     }
     const bool release_sidecar = use_release_line_tables(opts);
+    const bool optimized = opts.opt_level < 0 ? opts.release_opt : opts.opt_level > 0;
+    std::string compact_runtime;
+    if (optimized && !release_sidecar) {
+        const char* crash_output = std::getenv("KEEL_CRASH_OUT");
+        if (!crash_output || !*crash_output) {
+            compact_runtime = native_runtime_archive(KEEL_RT_COMPACT_LIB_PATH, "libkeel_rt_compact.a");
+        }
+    }
 #if defined(__APPLE__)
     const std::string sdk_path = find_first_existing({
 #ifdef KEEL_MACOS_SDK_PATH
@@ -4793,6 +4805,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     arg_storage.push_back("-o");
     arg_storage.push_back(exe_path);
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
+    if (!compact_runtime.empty()) arg_storage.push_back(compact_runtime);
     for (const auto& lib : extra_libs) {
         if (lib.rfind("-Wl,-rpath,", 0) == 0) {
             arg_storage.push_back("-rpath");
@@ -4842,6 +4855,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         }
     }
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
+    if (!compact_runtime.empty()) arg_storage.push_back(compact_runtime);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
     arg_storage.push_back(runtime_library());
 #if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
@@ -4917,6 +4931,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     if (!scrt1.empty()) arg_storage.push_back(scrt1);
     if (!crti.empty()) arg_storage.push_back(crti);
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
+    if (!compact_runtime.empty()) arg_storage.push_back(compact_runtime);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
     arg_storage.push_back(runtime_library());
     if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
