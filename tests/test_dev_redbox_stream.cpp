@@ -13,6 +13,14 @@
 #include <thread>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <cerrno>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 using namespace keel::dev;
 using namespace keel::view_backend;
 
@@ -198,6 +206,49 @@ void test_failed_path_b_rollback() {
           "rollback JSONL reason");
 }
 
+#if !defined(_WIN32)
+void test_broken_pipe_preserves_sigpipe_state() {
+    const pid_t child = fork();
+    check(child >= 0, "fork broken-pipe test child");
+    if (child == 0) {
+        struct sigaction action{};
+        action.sa_handler = SIG_DFL;
+        sigemptyset(&action.sa_mask);
+        sigset_t sigpipe;
+        sigemptyset(&sigpipe);
+        sigaddset(&sigpipe, SIGPIPE);
+        int fds[2];
+        if (sigaction(SIGPIPE, &action, nullptr) != 0 ||
+            pthread_sigmask(SIG_UNBLOCK, &sigpipe, nullptr) != 0 ||
+            pipe(fds) != 0 || close(fds[0]) != 0) _exit(1);
+
+        AgentStreamSink sink(fds[1]);
+        sigset_t mask;
+        if (sink.emit("probe") || errno != EPIPE) _exit(2);
+        if (pthread_sigmask(SIG_BLOCK, nullptr, &mask) != 0 ||
+            sigismember(&mask, SIGPIPE) != 0) _exit(3);
+
+        sigset_t pending;
+        if (pthread_sigmask(SIG_BLOCK, &sigpipe, nullptr) != 0 ||
+            pthread_kill(pthread_self(), SIGPIPE) != 0 ||
+            sigpending(&pending) != 0 || sigismember(&pending, SIGPIPE) != 1) _exit(4);
+        if (sink.emit("probe") || errno != EPIPE) _exit(5);
+        if (pthread_sigmask(SIG_BLOCK, nullptr, &mask) != 0 ||
+            sigismember(&mask, SIGPIPE) != 1 ||
+            sigpending(&pending) != 0 || sigismember(&pending, SIGPIPE) != 1) _exit(6);
+        _exit(0);
+    }
+
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    check(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "broken-pipe child must return EPIPE and preserve SIGPIPE state");
+}
+#endif
+
 void test_concurrent_jsonl_integrity_and_escaping() {
     constexpr size_t thread_count = 4;
     constexpr size_t events_per_thread = 50;
@@ -250,6 +301,9 @@ int main() {
     test_smap_resolution();
     test_trap_redbox_recovery_cycle();
     test_failed_path_b_rollback();
+#if !defined(_WIN32)
+    test_broken_pipe_preserves_sigpipe_state();
+#endif
     test_concurrent_jsonl_integrity_and_escaping();
     std::cout << "PASS: all Redbox source-map and agent-stream tests\n";
 }

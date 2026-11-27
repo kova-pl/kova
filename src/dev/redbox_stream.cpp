@@ -8,6 +8,8 @@
 #if defined(_WIN32)
 #include <io.h>
 #else
+#include <pthread.h>
+#include <signal.h>
 #include <unistd.h>
 #endif
 
@@ -84,6 +86,30 @@ void append_escaped_utf8(std::string& out, std::string_view text) {
 }
 
 bool write_all(int fd, std::string_view bytes) noexcept {
+#if !defined(_WIN32)
+    sigset_t sigpipe;
+    sigemptyset(&sigpipe);
+    sigaddset(&sigpipe, SIGPIPE);
+    struct RestoreSignalMask {
+        sigset_t previous;
+
+        ~RestoreSignalMask() {
+            const int saved_errno = errno;
+            pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+            errno = saved_errno;
+        }
+    };
+    sigset_t previous;
+    if (const int error = pthread_sigmask(SIG_BLOCK, &sigpipe, &previous)) {
+        errno = error;
+        return false;
+    }
+    const RestoreSignalMask restore{previous};
+    sigset_t pending;
+    if (sigpending(&pending) != 0) return false;
+    const bool sigpipe_was_pending = sigismember(&pending, SIGPIPE) == 1;
+#endif
+
     size_t offset = 0;
     while (offset < bytes.size()) {
 #if defined(_WIN32)
@@ -94,6 +120,19 @@ bool write_all(int fd, std::string_view bytes) noexcept {
         do {
             written = ::write(fd, bytes.data() + offset, bytes.size() - offset);
         } while (written < 0 && errno == EINTR);
+        if (written < 0 && errno == EPIPE && !sigpipe_was_pending) {
+#if defined(__APPLE__)
+            // Darwin only provides sigwait. Check first in case SIGPIPE is ignored.
+            if (sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1) {
+                int signal = 0;
+                (void)sigwait(&sigpipe, &signal);
+            }
+#else
+            const timespec timeout{};
+            while (sigtimedwait(&sigpipe, nullptr, &timeout) < 0 && errno == EINTR) {}
+#endif
+            errno = EPIPE;
+        }
 #endif
         if (written <= 0) return false;
         offset += static_cast<size_t>(written);
