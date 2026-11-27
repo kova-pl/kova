@@ -14,6 +14,7 @@
 
 #include "keel/codegen/llvm_backend.hpp"
 #include "keel/build/tidy.hpp"
+#include "keel/build/build_timings.hpp"
 #include "keel/common/diag.hpp"
 #include "keel/common/target.hpp"
 #include "keel/build/fetch.hpp"
@@ -4830,6 +4831,49 @@ extern "C" int64_t keel_host_dispatch_tool(int argc, char** argv) {
 
 extern "C" int64_t keel_host_valid_test_seed(const char* seed) {
     return seed && build::parse_cli_uint(seed).has_value();
+}
+
+namespace {
+thread_local std::optional<build::BuildTimingsReport> build_timings;
+}
+
+extern "C" void keel_host_begin_build_timings() {
+    build_timings.emplace();
+}
+
+extern "C" void keel_host_build_timing_span(int64_t phase, int64_t start_ns, int64_t elapsed_ns) {
+    if (!build_timings) return;
+    const auto start = static_cast<uint64_t>(start_ns / 1000);
+    const auto elapsed = static_cast<uint64_t>(elapsed_ns / 1000);
+    using build::BuildPhase;
+    switch (phase) {
+    case 1: build_timings->record_activity("project", "resolve", start, elapsed); break;
+    case 2: build_timings->record_span(BuildPhase::Parse, "load and lex", start, elapsed); break;
+    case 3: build_timings->record_span(BuildPhase::Parse, "parse and collect", start, elapsed); break;
+    case 4: build_timings->record_span(BuildPhase::Sema, "comptime", start, elapsed); break;
+    case 5: build_timings->record_span(BuildPhase::Sema, "sema and KIR emission", start, elapsed); break;
+    case 6: build_timings->record_activity("backend", "compile and link", start, elapsed); break;
+    }
+}
+
+extern "C" int64_t keel_host_finish_build_timings(const char* chrome, int64_t format, int64_t wall,
+    int64_t deserialize, int64_t lower, int64_t codegen, int64_t link, int64_t hits, int64_t misses) {
+    auto report = std::move(*build_timings);
+    build_timings.reset();
+    using build::BuildPhase;
+    report.record_phase(BuildPhase::KirDeserialize, deserialize);
+    report.record_phase(BuildPhase::LlvmLower, lower);
+    report.record_phase(BuildPhase::LlvmCodegen, codegen);
+    report.record_phase(BuildPhase::LldLink, link);
+    report.record_cgus(hits, misses);
+    report.finish_at(wall);
+    if (format == 1) std::cerr << report.to_human();
+    if (format == 2) std::cout << report.to_json();
+    if (*chrome && !write_atomic(chrome, report.to_chrome_trace_json())) {
+        std::cerr << "error: cannot write build timings trace `" << chrome << "`\n";
+        return 1;
+    }
+    return 0;
 }
 
 extern "C" int64_t keel_host_link_release_kir(const char* kir, const char* output, const char* object,
