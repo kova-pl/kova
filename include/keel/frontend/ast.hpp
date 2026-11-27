@@ -225,6 +225,7 @@ struct StructLitExpr {
 };
 struct ArrayLitExpr {
     std::vector<ExprId> elems;
+    bool reflected_fields = false;
 };
 struct ClosureExpr {
     std::vector<std::string> params;

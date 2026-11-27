@@ -112,6 +112,7 @@ struct SemaResult {
     std::unordered_map<std::string, std::unordered_map<uint32_t, IslandCall>> island_calls;
     std::unordered_map<std::string, std::unordered_map<uint32_t, IsolateInfo>> isolates;
     std::unordered_map<std::string, std::unordered_map<uint32_t, LambdaInfo>> lambdas;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, std::vector<std::string>>> reflected_fields;
     [[nodiscard]] const IsolateInfo* isolate(ExprId id, const std::string& function) const {
         auto instance = isolates.find(function);
         if (instance == isolates.end()) instance = isolates.find("");
@@ -413,6 +414,8 @@ private:
     SemTypeId adapt_field_type(SemTypeId field, RefCap receiver);
     bool check_reference_write(RefCap cap, Span span);
     std::unordered_map<std::string, std::string> struct_owners_;
+    std::unordered_set<std::string> private_records_;
+    SemTypeId check_field_reflection(ExprId id, const CallExpr& call);
     std::unordered_map<std::string, const EnumDecl*> generic_enums_;
     std::unordered_map<const EnumDecl*, std::string> enum_owners_;
     std::unordered_map<std::string, SemTypeId> mono_enum_cache_;

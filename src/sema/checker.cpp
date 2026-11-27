@@ -1,4 +1,5 @@
 #include "keel/sema/checker.hpp"
+#include "keel/comptime/reflection.hpp"
 #include "keel/sema/ffi_syntax.hpp"
 #include "keel/sema/annotation.hpp"
 #include "patterns.hpp"
@@ -735,6 +736,7 @@ std::string Checker::instantiate_generic_impl_method(SemTypeId self_type, const 
 #include "const_generics.inc"
 #include "generic_definitions.inc"
 #include "effects.inc"
+#include "reflection.inc"
 #include "dynamic_traits.inc"
 
 SemTypeId Checker::resolve_type(TypeId id) {
@@ -1354,6 +1356,7 @@ void Checker::collect_decls(const FileAst& file) {
                 (s->name == "Box" && legacy_fixture(d, "struct_field_defaults_generic.keel")))
                 legacy_storage_.insert(s);
             struct_owners_[s->name] = d.package_name;
+            if (!s->is_pub) private_records_.insert(canonical_name(s->name));
             if (!s->type_params.empty()) {
                 if (representation(ast_, s->annotations) == "c")
                     diag_.error("E0225", d.span, "`@repr(.c)` requires a concrete struct");
@@ -2425,6 +2428,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     if (e.elems.size() != *length) diag_.error("E0202", node.span, "fixed array literal length mismatch");
                     return expected;
                 }
+                if (e.reflected_fields) return res_.types.make_fixed_array(res_.types.string_type(), e.elems.size());
                 if (requires_effect(NoAlloc)) diag_.error("E0219", node.span, "@no_alloc function cannot construct an owned slice");
                 return res_.types.make_slice(element, is_mut);
             } else if constexpr (std::is_same_v<T, IndexExpr>) {
@@ -2778,6 +2782,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
             } else if constexpr (std::is_same_v<T, CallExpr>) {
                 const auto& callee_node = ast_.exprs.get(e.callee.index);
                 if (match_isolate(e.callee)) return check_isolate(id, e, expected);
+                if (comptime::is_fields_call(ast_, e.callee)) return check_field_reflection(id, e);
                 if (const auto* inferred = std::get_if<InferredVariantExpr>(&callee_node.kind)) {
                     const auto found = infer_variant(inferred->name);
                     if (found.owner == kInvalidType) return res_.types.error_type();
@@ -3330,6 +3335,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     }
                 }
                 return tid;
+            } else if constexpr (std::is_same_v<T, ComptimeExpr>) {
+                return check_expr(e.operand, expected);
             } else if constexpr (std::is_same_v<T, ClosureExpr>) {
                 return check_lambda(id, e, expected);
             } else if constexpr (std::is_same_v<T, CatchExpr>) {

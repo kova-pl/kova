@@ -1,6 +1,7 @@
 #pragma once
 
 #include "keel/frontend/literals.hpp"
+#include "keel/comptime/reflection.hpp"
 #include "keel/sema/annotation.hpp"
 
 #include <bit>
@@ -480,6 +481,12 @@ private:
             } else if constexpr (std::is_same_v<T, WithExpr>) {
                 for (const auto& binding : e.bindings) visit(binding.value);
                 visit(e.body);
+            } else if constexpr (std::is_same_v<T, CallExpr>) {
+                visit(e.callee);
+                // The explicit comptime marker on a reflection target is type
+                // syntax. The VM and checker validate it with their type tables.
+                for (size_t i = is_fields_call(ast_, e.callee) ? 1 : 0; i < e.args.size(); ++i)
+                    visit(e.args[i]);
             } else if constexpr (std::is_same_v<T, StructLitExpr>) {
                 visit(e.spread_base);
                 for (const auto& field : e.fields) visit(field.value);

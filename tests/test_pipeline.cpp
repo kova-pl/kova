@@ -3417,6 +3417,43 @@ void test_p1_effect_forwarding() {
     )");
 }
 
+void test_p1_field_reflection() {
+    const auto directory = std::filesystem::path(KEELC_FIXTURE_DIR) / "stage1_conformance";
+    int status = -1;
+    const auto output = compile_and_run_keel((directory / "v1_p1_s0_reflection.keel").string(), "p1_reflection", status);
+    std::ifstream expected(directory / "v1_p1_s0_reflection.stdout");
+    check(status == 0 && output == std::string(std::istreambuf_iterator<char>(expected), {}),
+          "field reflection preserves declaration order and filters the cross-package list");
+
+    expect_compile_error("E0915", R"(
+        struct Settings { pub value: i64 }
+        fn f() -> i64 { std.meta.fields(Settings).len() }
+    )");
+    expect_compile_error("E0915", R"(
+        struct Settings { pub value: i64 }
+        fn f(runtime: Settings) -> i64 { fields_of(comptime runtime).len() }
+    )");
+    expect_compile_error("E0915", R"(
+        struct Settings { pub value: i64 }
+        fn f() -> i64 { comptime { std.meta.fields(Settings).len() } }
+    )");
+
+    keel::DiagEngine diagnostics;
+    keel::driver::LoadedProgram program;
+    const auto path = (directory / "v1_p1_s0_neg_reflection.keel").string();
+    check(keel::driver::ModuleLoader(diagnostics).load(path, program), "reflection diagnostic fixture loads");
+    const auto invalid = [&](const keel::Diagnostic& item) {
+        return item.code == "E0915" && item.message.find("private field") != std::string::npos;
+    };
+    (void)keel::sema::Checker(program.ast, diagnostics).check(program.merged_file);
+    check(std::ranges::any_of(diagnostics.diagnostics(), invalid),
+          "the checker rejects private cross-package reflection");
+    keel::DiagEngine comptime_diagnostics;
+    keel::comptime::ComptimeEngine(program.ast, comptime_diagnostics).run_annotation_pipeline(program.merged_file);
+    check(std::ranges::any_of(comptime_diagnostics.diagnostics(), invalid),
+          "the comptime VM rejects the same private field");
+}
+
 void test_p1_stack_evidence() {
     TestSources sources("p1_stack_evidence");
     const auto path = sources.put("evidence.keel", R"(
@@ -4242,6 +4279,7 @@ int main() {
     test_p1_isolation();
     test_p1_definition_bounds();
     test_p1_effect_forwarding();
+    test_p1_field_reflection();
     test_kir_v2_wave1_reference_extensions();
 
     test_issue3_scalars_and_canonical_error_unions();

@@ -673,6 +673,18 @@ IrExprPtr Lowerer::lower_expr(ExprId id) {
                     return lower_island_call(id, *island, ty);
                 if (const auto* isolate = sema_.isolate(id, current_mono_fn_))
                     return lower_isolate(*isolate, ty);
+                if (const auto reflection = sema_.reflected_fields.find(current_mono_fn_);
+                    reflection != sema_.reflected_fields.end()) {
+                    if (const auto fields = reflection->second.find(id.index); fields != reflection->second.end()) {
+                        const auto string = sema_.types.string_type();
+                        if (ty == string)
+                            return std::make_unique<IrExpr>(IrExpr{ty, IrStringLit{fields->second.front()}});
+                        IrSliceLit list;
+                        for (const auto& name : fields->second)
+                            list.elements.push_back(std::make_unique<IrExpr>(IrExpr{string, IrStringLit{name}}));
+                        return std::make_unique<IrExpr>(IrExpr{ty, std::move(list)});
+                    }
+                }
                 if (const auto* spawn = sema_.spawn_closure(id, current_mono_fn_)) {
                     const auto& field = std::get<FieldExpr>(ast_.exprs.get(e.callee.index).kind);
                     return lower_spawn(field.base, *spawn, ty);

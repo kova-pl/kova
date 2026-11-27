@@ -1,5 +1,7 @@
 #pragma once
 
+#include "keel/comptime/reflection.hpp"
+
 #include <bit>
 #include <cmath>
 #include <limits>
@@ -20,6 +22,13 @@ public:
             const auto& package = decl.package_name;
             if (const auto* fn = std::get_if<FnDecl>(&decl.kind)) {
                 functions_.emplace(qualified(package, fn->name), Function{fn, package});
+            } else if (const auto* record = std::get_if<StructDecl>(&decl.kind)) {
+                records_.emplace(qualified(package, record->name), Record{record, package});
+                types_.emplace(qualified(package, record->name), record->type_params.size());
+            } else if (const auto* enumeration = std::get_if<EnumDecl>(&decl.kind)) {
+                types_.emplace(qualified(package, enumeration->name), enumeration->type_params.size());
+            } else if (const auto* alias = std::get_if<TypeAliasDecl>(&decl.kind)) {
+                types_.emplace(qualified(package, alias->name), alias->type_params.size());
             } else if (const auto* global = std::get_if<GlobalDecl>(&decl.kind); global && global->is_const && global->binding.init.valid() && !is_context_key(*global)) {
                 constants_.emplace(qualified(package, global->binding.name), Constant{global->binding.init, package});
             } else if (const auto* impl = std::get_if<ImplDecl>(&decl.kind); impl && !impl->trait_type.valid()) {
@@ -75,7 +84,7 @@ public:
             Frame frame{package};
             const auto result = evaluate(id, frame);
             const auto& value = frame.flow == Flow::Return ? frame.result : result;
-            if (!value.failed) output = value.value;
+            if (!value.failed && !value.fields) output = value.value;
         } catch (const Failure&) {
         }
         evaluating_annotation_ = previous;
@@ -98,6 +107,7 @@ public:
             for (const auto& arg : arguments) values.push_back({arg});
             const auto result = call({}, name, values, {});
             if (result.failed) fail("E0814", {}, "comptime returned Err: " + display(result.value));
+            if (result.fields) fail("E0811", {}, "comptime host evaluation requires a scalar result");
             return result.value;
         } catch (const Failure&) {
             return {};
@@ -109,6 +119,11 @@ private:
     struct Value {
         ConstantValue value;
         bool failed = false;
+        std::optional<std::vector<std::string>> fields{};
+    };
+    struct Record {
+        const StructDecl* decl;
+        std::string package;
     };
     struct Function {
         const FnDecl* decl;
@@ -152,6 +167,8 @@ private:
     unsigned depth_ = 0;
     std::map<std::string, Function> functions_;
     std::map<std::string, Constant> constants_;
+    std::map<std::string, Record> records_;
+    std::map<std::string, size_t> types_;
 
     [[noreturn]] void fail(std::string code, Span span, std::string message) {
         // Invalid annotation constructions report the schema diagnostic at the application.
@@ -180,9 +197,17 @@ private:
     }
 
     void materialize(AstContext& ast, ExprId id, const Value& value) {
-        auto& expr = ast.exprs.get(id.index);
-        if (value.failed) fail("E0814", expr.span, "comptime returned Err: " + display(value.value));
-        expr.kind = ConstantExpr{value.value};
+        const auto span = ast.exprs.get(id.index).span;
+        if (value.failed) fail("E0814", span, "comptime returned Err: " + display(value.value));
+        if (value.fields) {
+            ArrayLitExpr names;
+            names.reflected_fields = true;
+            for (const auto& field : *value.fields)
+                names.elems.push_back(ast.add_expr({span, ConstantExpr{field}}));
+            ast.exprs.get(id.index).kind = std::move(names);
+        } else {
+            ast.exprs.get(id.index).kind = ConstantExpr{value.value};
+        }
     }
 
     Value constant(Constant& entry, Span span) {
@@ -256,9 +281,107 @@ private:
         return {};
     }
 
+    bool reflection_type_argument(TypeId id, Frame& frame) {
+        if (!id.valid()) return true;
+        const auto valid = [&](TypeId type) { return reflection_type_argument(type, frame); };
+        return std::visit([&](const auto& type) {
+            using T = std::decay_t<decltype(type)>;
+            if constexpr (std::is_same_v<T, NamedType>) {
+                std::string name;
+                for (const auto& part : type.path) name = qualified(name, part);
+                if (name.empty() || frame.find(name)) return false;
+                constexpr std::string_view builtins[] = {"bool", "i8", "i16", "i32", "i64", "i128", "isize",
+                    "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "char", "String", "Bytes"};
+                auto known = types_.find(qualified(frame.package, name));
+                if (known == types_.end()) known = types_.find(name);
+                if (known == types_.end() && !name.contains('.')) {
+                    const auto suffix = "." + name;
+                    for (auto it = types_.begin(); it != types_.end(); ++it) {
+                        if (!it->first.ends_with(suffix)) continue;
+                        if (known != types_.end()) return false;
+                        known = it;
+                    }
+                }
+                const auto count = type.type_args.size();
+                const bool matches = known != types_.end() ? count == known->second :
+                    count == 0 ? std::ranges::find(builtins, name) != std::end(builtins) :
+                    name == "Result" ? count == 2 : count == 1 && (name == "Option" || name == "Key");
+                return matches && std::ranges::all_of(type.type_args, valid);
+            } else if constexpr (std::is_same_v<T, RefType>) return valid(type.inner);
+            else if constexpr (std::is_same_v<T, SliceType>) return valid(type.elem);
+            else if constexpr (std::is_same_v<T, FixedArrayType>) {
+                const auto length = evaluate(type.length, frame);
+                return !length.failed && std::holds_alternative<int64_t>(length.value) &&
+                    std::get<int64_t>(length.value) >= 0 && valid(type.element);
+            } else if constexpr (std::is_same_v<T, FnType>)
+                return valid(type.ret) && std::ranges::all_of(type.params, valid);
+            else if constexpr (std::is_same_v<T, UnionType>)
+                return std::ranges::all_of(type.members, valid);
+            else return std::is_same_v<T, VoidType> || std::is_same_v<T, ConstArgumentType>;
+        }, ast_.types.get(id.index).kind);
+    }
+
+    Value reflection(const CallExpr& call, Frame& frame, Span span) {
+        if (call.args.empty() || call.args.size() > 2)
+            fail("E0915", span, "field reflection requires `comptime T` and an optional field name");
+        const auto target_span = ast_.exprs.get(call.args.front().index).span;
+        const auto target = reflection_target(ast_, call.args.front());
+        if (!target || frame.find(target->name))
+            fail("E0915", target_span, "field reflection requires an explicit `comptime T` type");
+
+        auto record = records_.find(qualified(frame.package, target->name));
+        if (record == records_.end()) record = records_.find(target->name);
+        if (record == records_.end() && !target->name.contains('.')) {
+            const auto suffix = "." + target->name;
+            for (auto item = records_.begin(); item != records_.end(); ++item) {
+                if (!item->first.ends_with(suffix) || !item->second.decl->is_pub) continue;
+                if (record != records_.end()) fail("E0915", target_span, "ambiguous reflection type");
+                record = item;
+            }
+        }
+        if (record == records_.end() || record->second.decl->type_params.size() != target->type_arguments.size())
+            fail("E0915", target_span, "field reflection requires a concrete record type");
+        for (size_t i = 0; i < target->type_arguments.size(); ++i) {
+            const auto argument = target->type_arguments[i];
+            const auto& syntax = ast_.types.get(argument.index);
+            const bool scalar = record->second.decl->type_params[i].const_type.valid();
+            if (scalar != std::holds_alternative<ConstArgumentType>(syntax.kind) ||
+                !reflection_type_argument(argument, frame)) {
+                fail("E0915", syntax.span, "invalid comptime reflection type argument");
+            }
+        }
+        const bool same_package = record->second.package == frame.package;
+        if (!same_package && !record->second.decl->is_pub)
+            fail("E0915", target_span, "cannot reflect a private record across packages");
+
+        std::optional<std::string_view> requested;
+        Value selector;
+        if (call.args.size() == 2) {
+            selector = evaluate(call.args[1], frame);
+            const auto* name = std::get_if<std::string>(&selector.value);
+            if (!name || selector.failed)
+                fail("E0915", ast_.exprs.get(call.args[1].index).span, "field name must be a comptime String");
+            requested = *name;
+        }
+        auto reflected = reflect_fields(record->second.decl->fields, same_package, requested);
+        if (reflected.status != ReflectedFields::Status::Visible) {
+            const auto where = ast_.exprs.get(call.args[1].index).span;
+            if (reflected.status == ReflectedFields::Status::Private)
+                fail("E0915", where, "cannot reflect private field `" + std::string(*requested) + "` across packages");
+            fail("E0201", where, "unknown reflected field `" + std::string(*requested) + "`");
+        }
+        if (requested) return {std::move(reflected.names.front())};
+        return {{}, false, std::move(reflected.names)};
+    }
+
     Value binary(TokenKind op, const Value& lhs, const Value& rhs, Span span) {
         if (lhs.failed) return lhs;
         if (rhs.failed) return rhs;
+        if (lhs.fields || rhs.fields) {
+            if (op == TokenKind::EqEq) return {lhs.fields == rhs.fields};
+            if (op == TokenKind::BangEq) return {lhs.fields != rhs.fields};
+            fail("E0811", span, "unsupported operator on reflected fields");
+        }
         if (op == TokenKind::EqEq) return {lhs.value == rhs.value};
         if (op == TokenKind::BangEq) return {lhs.value != rhs.value};
         if (const auto* a = std::get_if<std::string>(&lhs.value)) {
@@ -387,6 +510,16 @@ private:
                     return {boolean(rhs, expr.span)};
                 return binary(e.op, lhs, rhs, expr.span);
             } else if constexpr (std::is_same_v<T, CallExpr>) {
+                if (is_fields_call(ast_, e.callee)) return reflection(e, frame, expr.span);
+                if (const auto* method = std::get_if<FieldExpr>(&ast_.exprs.get(e.callee.index).kind);
+                    method && method->field == "len" && e.args.empty()) {
+                    const auto& receiver = ast_.exprs.get(method->base.index).kind;
+                    const auto* ident = std::get_if<IdentExpr>(&receiver);
+                    if (!ident || (ident->path.size() == 1 && frame.find(ident->path.front()))) {
+                        const auto sequence = evaluate(method->base, frame);
+                        if (sequence.fields) return {static_cast<int64_t>(sequence.fields->size())};
+                    }
+                }
                 const auto target = callable(ast_, e.callee);
                 std::vector<Value> args;
                 for (auto arg : e.args) args.push_back(evaluate(arg, frame));
@@ -395,11 +528,22 @@ private:
                     return args[0];
                 }
                 return call(frame.package, target, args, expr.span);
+            } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
+                if (e.reflected_fields) {
+                    std::vector<std::string> names;
+                    for (auto item : e.elems) names.push_back(std::get<std::string>(evaluate(item, frame).value));
+                    return {{}, false, std::move(names)};
+                }
             } else if constexpr (std::is_same_v<T, IndexExpr>) {
                 const auto base = evaluate(e.base, frame);
                 const auto index = evaluate(e.index, frame);
                 const auto* text = std::get_if<std::string>(&base.value);
                 const auto* offset = std::get_if<int64_t>(&index.value);
+                if (base.fields) {
+                    if (!offset || *offset < 0 || static_cast<uint64_t>(*offset) >= base.fields->size())
+                        fail("E0813", expr.span, "comptime index out of bounds");
+                    return {(*base.fields)[*offset]};
+                }
                 if (!text || !offset || *offset < 0 || static_cast<uint64_t>(*offset) >= text->size())
                     fail("E0813", expr.span, "comptime index out of bounds");
                 return {static_cast<int64_t>(static_cast<unsigned char>((*text)[*offset]))};
