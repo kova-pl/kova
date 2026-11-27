@@ -3241,6 +3241,13 @@ void test_modal_reference_storage() {
     expect_compile_error("E0901", "struct Box[T] { value: Option[T] }; fn f(box: Box[ref i64]) {}");
     expect_compile_error("E0906", "struct Window { elements: []i64 }");
     expect_compile_error("E0906", "struct Window { elements: Option[[]mut i64] }");
+    expect_compile_error("E0901", "struct Node { v: i64 }; enum Holder { Hold(ref Node), Empty }");
+    expect_compile_error("E0906", "enum Holder { Hold([]i64), Empty }");
+    expect_compile_error("E0901", "enum Holder[T] { Hold(T) }; fn f(x: Holder[ref i64]) {}");
+    expect_compile_error("E0906", "enum Holder[T] { Hold(T) }; fn f(x: Holder[[]i64]) {}");
+    expect_hardening_error("collection_layout", "E0901");
+    expect_hardening_error("collection_layout", "E0906");
+    expect_hardening_error("arena_errors", "E0907");
     expect_compile_error("E0902", R"(
 struct Node { n: i64 }
 fn bad(source: ref frozen Node) {

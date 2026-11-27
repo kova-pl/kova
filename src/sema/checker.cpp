@@ -417,6 +417,12 @@ SemTypeId Checker::instantiate_struct(const StructDecl* decl, const std::vector<
     if (is_unique && is_view) diag_.error("E0213", span, "a struct cannot be both `@unique` and `@view`");
     SemTypeId tid = res_.types.add(SemType{StructTypeSem{
         mangled, is_unique, is_view, {}, struct_owners_.at(decl->name), annotated("repr"), decl->name, targs}});
+    if (res_.types.heap_collection(tid)) {
+        if (res_.types.contains_universal_ref(tid))
+            diag_.error("E0901", span, "collections cannot store a read-only universal reference");
+        if (res_.types.contains_slice(tid))
+            diag_.error("E0906", span, "collections cannot store a raw slice");
+    }
     set_layout(ast_, decl->annotations, std::get<StructTypeSem>(res_.types.get(tid).kind));
     type_lifecycle_[tid] = lifecycle_annotations(ast_, decl->annotations);
     mono_struct_cache_[mangled] = tid;
@@ -458,6 +464,19 @@ void Checker::populate_enum(const EnumDecl& decl, SemTypeId type) {
     }
 }
 
+void Checker::check_enum_storage(const EnumDecl& declaration, SemTypeId type) {
+    const auto& layout = std::get<EnumTypeSem>(res_.types.get(type).kind);
+    for (size_t i = 0; i < layout.variants.size(); ++i) {
+        for (const auto payload : layout.variants[i].payload_types) {
+            if (res_.types.contains_universal_ref(payload))
+                diag_.error("E0901", declaration.variants[i].span,
+                            "enum payload cannot store a read-only universal reference");
+            if (res_.types.contains_slice(payload))
+                diag_.error("E0906", declaration.variants[i].span, "enum payload cannot store a raw slice");
+        }
+    }
+}
+
 SemTypeId Checker::instantiate_enum(const EnumDecl& decl, const std::vector<SemTypeId>& args, Span span) {
     if (args.size() != decl.type_params.size()) {
         diag_.error("E0202", span, "incorrect number of type arguments for enum `" + decl.name + "`");
@@ -484,6 +503,7 @@ SemTypeId Checker::instantiate_enum(const EnumDecl& decl, const std::vector<SemT
     const auto saved_pkg = std::exchange(current_pkg_, enum_owners_.at(&decl));
     for (size_t i = 0; i < args.size(); ++i) active_type_subst_[decl.type_params[i].name] = args[i];
     populate_enum(decl, type);
+    check_enum_storage(decl, type);
     current_pkg_ = saved_pkg;
     active_type_subst_ = saved;
     if (res_.types.contains_view(type)) diag_.error("E0712", span, "an enum cannot store an `@view` payload");
@@ -1514,6 +1534,7 @@ void Checker::collect_decls(const FileAst& file) {
             if (!e->type_params.empty()) continue;
             const auto type = lookup_type(e->name).value();
             const auto& layout = std::get<EnumTypeSem>(res_.types.get(type).kind);
+            check_enum_storage(*e, type);
             if (layout.tag_width < 64 && layout.variants.size() > (uint64_t{1} << layout.tag_width))
                 diag_.error("E0815", d.span, "enum discriminant does not fit the declared width");
             if (res_.types.contains_view(type)) {
@@ -3724,6 +3745,10 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
     const auto carries_buffer = activations_.empty() && memory_scopes_.empty() ? res_.types.contains_string(out) :
         res_.types.contains_island_buffer(out);
     const auto* call = std::get_if<CallExpr>(&node.kind);
+    if (!memory_scopes_.empty() && res_.types.heap_collection(out) && res_.types.contains_any_error(out) &&
+        (call || std::holds_alternative<StructLitExpr>(node.kind))) {
+        diag_.error("E0907", node.span, "AnyError cannot be stored in an arena-backed collection");
+    }
     const auto* callee = call ? std::get_if<IdentExpr>(&ast_.exprs.get(call->callee.index).kind) : nullptr;
     const bool wraps_payload = callee && call->args.size() == 1 &&
         (callee->path.back() == "Some" || callee->path.back() == "Ok" || callee->path.back() == "Err");

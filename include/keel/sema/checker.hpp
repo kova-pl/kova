@@ -412,6 +412,7 @@ private:
     bool legacy_ref_write_ = false;
     bool legacy_island_snapshot_ = false;
     void check_field_storage(const StructDecl& declaration, const StructTypeSem& layout);
+    void check_enum_storage(const EnumDecl& declaration, SemTypeId type);
     std::optional<RefCap> reference_access(ExprId place) const;
     SemTypeId adapt_field_type(SemTypeId field, RefCap receiver);
     bool check_reference_write(RefCap cap, Span span);
