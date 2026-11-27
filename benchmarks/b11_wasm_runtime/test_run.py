@@ -217,7 +217,7 @@ class ProvenanceTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 RUN.verify_sync(directory)
 
-    def test_verify_sync_rejects_single_timing_cell_edit(self):
+    def test_cli_verify_sync_rejects_single_timing_cell_edit(self):
         report = sample_report()
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -230,6 +230,8 @@ class ProvenanceTest(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 RUN.verify_sync(directory)
+            with self.assertRaises(ValueError):
+                RUN.main(["--verify-sync", "--out-dir", str(directory)])
 
     def test_verify_sync_requires_both_reports(self):
         with tempfile.TemporaryDirectory() as temporary:
