@@ -563,6 +563,7 @@ enable_testing()
 
 option(KEEL_ENABLE_VIEW_BACKEND "Build the modular view backend and its tests" OFF)
 option(KEEL_ENABLE_UI_SIM "Build the retained UI pipeline and headless simulator" OFF)
+option(KEEL_ENABLE_GTK4_NATIVE "Link ui.host_gtk4 against the system GTK 4 and Pango" OFF)
 if(KEEL_ENABLE_VIEW_BACKEND OR KEEL_ENABLE_UI_SIM)
     add_library(keel_view_backend STATIC
         src/view_backend/view_hir.cpp
@@ -592,6 +593,16 @@ if(KEEL_ENABLE_UI_SIM)
     add_library(keel_ui STATIC src/ui/layout_pipeline.cpp src/ui/sim_window.cpp)
     target_link_libraries(keel_ui PUBLIC keel_view_backend)
     keel_enable_warnings(keel_ui)
+
+    add_library(keel_ui_host_gtk4 STATIC src/ui_host/gtk4/gtk4_host.cpp)
+    target_link_libraries(keel_ui_host_gtk4 PUBLIC keel_ui)
+    keel_enable_warnings(keel_ui_host_gtk4)
+    if(KEEL_ENABLE_GTK4_NATIVE)
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(KEEL_GTK4 REQUIRED IMPORTED_TARGET gtk4)
+        target_link_libraries(keel_ui_host_gtk4 PUBLIC PkgConfig::KEEL_GTK4)
+        target_compile_definitions(keel_ui_host_gtk4 PUBLIC KEEL_HAVE_GTK4=1)
+    endif()
 
     add_executable(keel_ui_sim src/ui/sim_main.cpp)
     target_link_libraries(keel_ui_sim PRIVATE keel_ui)
