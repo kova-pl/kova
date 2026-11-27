@@ -1,5 +1,6 @@
 #pragma once
 
+#include "keel/build/global_cache.hpp"
 #include "keel/build/wasm_chunks.hpp"
 #include "keel/frontend/formatter.hpp"
 #include "keel/frontend/lexer.hpp"
@@ -12,6 +13,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <tuple>
@@ -1036,10 +1038,25 @@ using WasmSplitSourceVerifier = std::function<std::string(const WasmSplitSources
     };
     std::error_code root_error;
     const auto root = fs::canonical(project_root, root_error);
+    std::optional<SingleflightLock> lock;
+    try {
+        if (root_error) invalid("cannot resolve project root");
+        if (!dry_run) {
+            // Every writer for this project uses the same lock, including
+            // writers with different cache overrides.
+            const GlobalCacheLayout cache(root / ".keel-cache");
+            const auto key = blake3_hex("wasm-split-apply\n" + root.generic_string());
+            lock.emplace(cache.lock_path(key));
+            if (!lock->owns_lock()) invalid("cannot acquire WASM split application lock");
+        }
+    } catch (const std::exception& error) {
+        for (const auto& rewrite : plan.rewrite_imports)
+            blocked(rewrite.file, rewrite.target_package, error.what());
+        return result;
+    }
     for (const auto& [file, targets] : requests) {
         const auto first_edit = result.edits.size();
         try {
-            if (root_error) invalid("cannot resolve project root");
             auto path = resolve_source(root, file);
             auto text = read_source(path);
             if (text.size() > UINT32_MAX) invalid("project source exceeds the parser's offset range");

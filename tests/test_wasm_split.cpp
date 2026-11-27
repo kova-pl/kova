@@ -1,5 +1,7 @@
 #include "keel/build/wasm_split.hpp"
 
+#include <chrono>
+#include <future>
 #include <iostream>
 #include <source_location>
 
@@ -252,6 +254,7 @@ void test_apply() {
     const auto symbols = symbols_fixture();
     auto plan = baseline(symbols);
     const auto verified = [](const WasmSplitSources&) { return std::string{}; };
+    project.write(".keel-cache", "unavailable lock directory");
     const auto preview = apply_wasm_split_plan(plan, symbols, project.root, true, verified);
     check(preview.ok && preview.dry_run && preview.edits.size() == 3, preview.json());
     round_trip(preview);
@@ -261,6 +264,10 @@ void test_apply() {
     check(preview.edits[1].line == 5 && preview.edits[1].after == "lazy import charts as ch", "wrong alias diff");
     check(preview.edits[2].line == 6 && preview.edits[2].after ==
           "lazy import pdf.{\n    Export, // Keep this item comment.\n}", "wrong selective import diff");
+    const auto unlocked = apply_wasm_split_plan(plan, symbols, project.root, false, verified);
+    check(!unlocked.ok && project.read("main.keel") == source &&
+          std::ranges::none_of(unlocked.edits, &WasmPlanEdit::applied), "lock failure allowed a source write");
+    fs::remove(project.root / ".keel-cache");
 
     const auto blocked = apply_wasm_split_plan(guarded_cut(plan), symbols, project.root, false, verified);
     check(!blocked.ok && project.read("main.keel") == source, "invalid plan touched source");
@@ -305,12 +312,60 @@ void test_apply() {
     check(undo.ok && undo.edits.size() == 1 && undo.edits.front().after == "import route", undo.json());
 }
 
+void test_concurrent_apply() {
+    using namespace std::chrono_literals;
+    const Project project;
+    project.write("main.keel", source);
+    const auto symbols = symbols_fixture();
+    auto route = baseline(symbols);
+    auto tools = route;
+    std::erase(route.lazy_packages, "charts");
+    std::erase(route.lazy_packages, "pdf");
+    std::erase_if(route.rewrite_imports, [](const auto& rewrite) { return rewrite.target_package != "route"; });
+    std::erase(tools.lazy_packages, "route");
+    std::erase_if(tools.rewrite_imports, [](const auto& rewrite) { return rewrite.target_package == "route"; });
+
+    std::promise<void> verifying_route, release_route, starting_tools;
+    auto entered = verifying_route.get_future();
+    auto release = release_route.get_future();
+    auto started = starting_tools.get_future();
+    auto first = std::async(std::launch::async, [&] {
+        return apply_wasm_split_plan(route, symbols, project.root, false, [&](const WasmSplitSources&) {
+            verifying_route.set_value();
+            release.wait();
+            return std::string{};
+        });
+    });
+    if (entered.wait_for(5s) != std::future_status::ready) {
+        release_route.set_value();
+        check(false, first.get().json());
+    }
+    auto second = std::async(std::launch::async, [&] {
+        starting_tools.set_value();
+        return apply_wasm_split_plan(tools, symbols, project.root / ".", false,
+            [](const WasmSplitSources&) { return std::string{}; });
+    });
+    started.wait();
+    const auto waiting = second.wait_for(100ms);
+    release_route.set_value();
+
+    const auto winner = first.get();
+    const auto loser = second.get();
+    check(waiting == std::future_status::timeout, "second apply did not wait for source verification");
+    check(winner.ok && winner.edits.size() == 1 && winner.edits.front().applied, winner.json());
+    check(!loser.ok && std::ranges::none_of(loser.edits, &WasmPlanEdit::applied), loser.json());
+    auto expected = std::string(source);
+    expected.insert(expected.find("\nimport route") + 1, "lazy ");
+    check(project.read("main.keel") == expected, "expected only the winning rewrite");
+}
+
 }  // namespace
 
 int main() {
     try {
         for (const auto& [name, run] : {std::pair{"JSON codecs", &test_json}, std::pair{"analysis", &test_analysis},
-                std::pair{"validation", &test_validation}, std::pair{"source application", &test_apply}}) {
+                std::pair{"validation", &test_validation}, std::pair{"source application", &test_apply},
+                std::pair{"concurrent application", &test_concurrent_apply}}) {
             run();
             std::cout << "PASS " << name << '\n';
         }
