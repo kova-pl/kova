@@ -810,6 +810,32 @@ verify_cross_wave() {
     verify_stage1 run "$fixtures/std_flat_submodule_import.keel" 0
 }
 
+verify_extension_imports() {
+    local project="$work_dir/extension-imports"
+    local source="$project/x/probe/probe.keel"
+    mkdir -p "$project/src" "$project/x/probe"
+    cat > "$source" <<'KEEL'
+package x.probe
+pub struct ExtensionProbe { pub value: i64 }
+KEEL
+    cat > "$project/src/main.keel" <<'KEEL'
+package app
+import x.probe.{ExtensionProbe}
+pub fn read_probe(probe: ExtensionProbe) -> i64 { return probe.value }
+KEEL
+    # A nested source takes precedence over a flat source in the same root.
+    printf 'package x.probe\n' > "$project/x/probe.keel"
+    verify check "$project/src/main.keel" 0
+    mv "$source" "$project/x/probe.keel"
+    verify check "$project/src/main.keel" 0
+    # Keep the exported type available when only nested metadata is present.
+    "$stage0" check "$project/x/probe.keel" --emit-bmeta > "${source%.keel}.bmeta"
+    mv "$project/x/probe.keel" "$project/probe-source.keel"
+    verify check "$project/src/main.keel" 0
+    mv "${source%.keel}.bmeta" "$project/x/probe.bmeta"
+    verify check "$project/src/main.keel" 0
+}
+
 verify_core() {
     verify_issue3
     verify_issue4
@@ -824,6 +850,7 @@ verify_core() {
     verify_select
     verify_fmt
     verify_runtime
+    verify_extension_imports
     verify_stdlib_batteries
 }
 

@@ -124,11 +124,15 @@ for library in "$tmp/$name"/lib/*; do
     [ -e "$library" ] || continue
     cp -R "$library" "$prefix/lib/"
 done
-rm -rf "$prefix/std"
-cp -R "$tmp/$name/std" "$prefix/std"
+for packages in std x; do
+    [ -d "$tmp/$name/$packages" ] || continue
+    rm -rf "$prefix/$packages"
+    cp -R "$tmp/$name/$packages" "$prefix/$packages"
+    echo "Installed $packages/ into $prefix"
+done
 
 echo "Installed keelc $version_number into $prefix/bin/keelc"
-echo "Installed lib/ and std/ into $prefix"
+echo "Installed lib/ into $prefix"
 case ":$PATH:" in
     *":$prefix/bin:"*) ;;
     *) echo "Add the compiler to PATH:"; echo "  export PATH=\"$prefix/bin:\$PATH\"" ;;

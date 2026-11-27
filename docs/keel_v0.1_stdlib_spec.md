@@ -43,7 +43,7 @@ Keel 继承 [Go 标准库](https://pkg.go.dev/std) 的覆盖广度与简洁直�
   3. **高频通用编码、现代密码学与压缩归档**：[JSON（RFC 8259）](https://www.rfc-editor.org/info/rfc8259/)、TOML、CSV、URL、Base64、Hex、二进制字节序/Varint、[UUIDv4/v7（RFC 9562）](https://www.rfc-editor.org/info/rfc9562/)、SHA-2/SHA-3/BLAKE3、AES-GCM/ChaCha20-Poly1305、Ed25519/ECDSA/X25519/X.509、Gzip/Deflate/Zstd、Tar/Zip。
   4. **研发全生命周期支撑库**：容器与算法、正则与文本处理、CLI 参数解析、子进程与信号、结构化可观测性（对齐 [OpenTelemetry 规范](https://opentelemetry.io/docs/specs/otel/)）、在线诊断端点、单测/Fuzz/基准/DST 仿真器及 `std.build` 构建图 API。
 * **明确不纳入 `std.*` 的内容（Non-Goals）**：
-  1. **具体第三方数据库或中间件私有线协议实现**：`std.sql` 提供生产级连接池、事务状态机与行解码契约，但具体 PostgreSQL（如主规范 `build.keel` 示例中的 `pg_wire`）、MySQL 或 Redis 协议驱动作为独立模块演进，避免标准库与数据库服务端版本强绑定。
+  1. **具体第三方数据库或中间件私有线协议实现**：`std.sql` 提供生产级连接池、事务状态机与行解码契约，但PostgreSQL（`x.pg`）、Redis（`x.redis`）和未来的 MySQL 协议驱动作为独立模块演进，避免标准库与数据库服务端版本强绑定。
   2. **重型业务框架与云厂商 SDK**：不内置重型 ORM 查询器、HTML 模板渲染引擎（摒弃 Go `html/template` 在纯后端服务中的维护负担）、桌面 GUI 或位图图像编解码（摒弃 Go `image/*` 历史包）。
   3. **已被淘汰的不安全密码学原语**：不在 `std.crypto` 主命名空间提供 MD5、SHA-1、DES、RC4 等弱算法，防止人类或 AI 编码误用；遗留协议互操作通过显式隔离兼容包承担。
 

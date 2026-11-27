@@ -2,6 +2,7 @@
 
 #include "semantic_tooling.hpp"
 
+#include "keel/codegen/kir_backend.h"
 #include "keel/driver/query_session.hpp"
 #include "keel/driver/stage1_bridge.hpp"
 #include "keel/frontend/formatter.hpp"
@@ -316,10 +317,14 @@ private:
         return fs::path(entry_text).parent_path().generic_string();
     }
 
-    static bool is_std_path(std::string_view path) {
+    static bool is_bundled_path(std::string_view path) {
         std::string text(path);
         std::ranges::replace(text, '\\', '/');
-        return text.find("/std/") != std::string::npos || text.ends_with("/std");
+        if (text.find("/std/") != std::string::npos || text.ends_with("/std")) return true;
+        static const auto extensions = fs::weakly_canonical(
+            fs::path(keel_backend_source_root()) / "x");
+        const auto relative = fs::path(text).lexically_relative(extensions);
+        return !relative.empty() && *relative.begin() != "..";
     }
 
     static std::optional<std::string> text_file(const std::string& path) {
@@ -1471,7 +1476,7 @@ private:
         if (occurrence->target_file.empty() || occurrence->target_name.empty()) return std::nullopt;
         if (occurrence->target_kind == "impl") return std::nullopt;
         if (occurrence->target_name == "self" || occurrence->target_name == "Self") return std::nullopt;
-        if (is_std_path(occurrence->target_file)) return std::nullopt;
+        if (is_bundled_path(occurrence->target_file)) return std::nullopt;
         const auto target_text = text_for(occurrence->target_file);
         if (!target_text) return std::nullopt;
         if (occurrence->target_offset < 0 ||
@@ -1607,7 +1612,7 @@ private:
     static TokenInfo token_for_symbol(const Stage1Symbol& symbol) {
         TokenInfo info;
         info.modifiers |= 1;
-        if (is_std_path(symbol.file)) info.modifiers |= 4;
+        if (is_bundled_path(symbol.file)) info.modifiers |= 4;
         if (!symbol.deprecated.empty()) info.modifiers |= 8;
         if (symbol.kind == "struct") info.type = 2;
         else if (symbol.kind == "enum") info.type = 3;
@@ -1634,7 +1639,7 @@ private:
             info.modifiers &= ~1;
             return info;
         }
-        if (is_std_path(reference.target_file)) info.modifiers |= 4;
+        if (is_bundled_path(reference.target_file)) info.modifiers |= 4;
         if (reference.target_kind == "struct") info.type = 2;
         else if (reference.target_kind == "enum") info.type = 3;
         else if (reference.target_kind == "trait") info.type = 4;

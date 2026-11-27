@@ -374,6 +374,7 @@ add_custom_target(keelc ALL
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
 install(FILES "$<TARGET_FILE:keel_rt>" DESTINATION lib RENAME libkeel_rt.a)
 install(DIRECTORY std/ DESTINATION std)
+install(DIRECTORY x/ DESTINATION x)
 
 # Tests
 enable_testing()

@@ -39,7 +39,7 @@ try {
     }
     # The compiler's relocatable runtime lookup uses this name on every platform.
     Copy-Item -LiteralPath $runtime -Destination (Join-Path $lib 'libkeel_rt.a')
-    foreach ($asset in @('std', 'include', 'README.md')) {
+    foreach ($asset in @('std', 'x', 'include', 'README.md')) {
         Copy-Item -LiteralPath (Join-Path $root $asset) -Destination $package -Recurse
     }
 
@@ -68,6 +68,8 @@ try {
         @'
 package smoke
 import std.sync
+import x.pg
+import x.redis
 
 pub fn main() -> i64 {
     let channel = Channel.create(1)
@@ -81,9 +83,13 @@ pub fn main() -> i64 {
             if ($LASTEXITCODE -ne 0) { throw "Package smoke $command failed ($LASTEXITCODE)." }
         }
         $snapshot = & $compiler check smoke --emit-sema-json | ConvertFrom-Json
-        if ($LASTEXITCODE -ne 0 -or $snapshot.schema_version -ne 1 -or $snapshot.diagnostics.Count -ne 0 -or
-            -not ($snapshot.files | Where-Object { $_.path -like '*/unpacked/*/std/sync/sync.keel' })) {
-            throw 'Package smoke expected the bundled std.sync in the semantic snapshot.'
+        if ($LASTEXITCODE -ne 0 -or $snapshot.schema_version -ne 1 -or $snapshot.diagnostics.Count -ne 0) {
+            throw 'Package smoke semantic check failed.'
+        }
+        foreach ($path in @('/std/sync/sync.keel', '/x/pg/pg.keel', '/x/redis/redis.keel')) {
+            if (-not ($snapshot.files | Where-Object { $_.path -like "*/unpacked/*$path" })) {
+                throw "Package smoke expected bundled $path in the semantic snapshot."
+            }
         }
         & node (Join-Path $root 'editors/vscode/test_lsp_stdio.mjs') $compiler
         if ($LASTEXITCODE -ne 0) { throw "Package smoke LSP failed ($LASTEXITCODE)." }

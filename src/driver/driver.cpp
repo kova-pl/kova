@@ -1420,14 +1420,11 @@ std::vector<FrontendSourceFile> collect_frontend_sources(const std::filesystem::
     return files;
 }
 
-// Bundled stdlib modules are read from the compiler's installed or source root
-// at build time; they are data files, not part of the compiler binary. They sit
-// outside the project tree, so `collect_frontend_sources` never sees them and
-// editing `std/*.keel` would otherwise reuse a stale cache entry. Labels for
-// the primary root are relative to it so two worktrees share the same cache
-// key; project-ancestor and CWD overrides are labelled by root index.
-std::vector<FrontendSourceFile> collect_stdlib_sources(
-    const std::filesystem::path& project_root) {
+// Bundled packages are read at build time and can live outside the project
+// tree. Labels are relative to each root so two worktrees can share a cache
+// key. Project-ancestor and CWD overrides are labelled by root index.
+std::vector<FrontendSourceFile> collect_bundled_sources(
+    const std::filesystem::path& project_root, const char* directory, std::string_view label) {
     std::vector<FrontendSourceFile> files;
     std::vector<std::filesystem::path> roots;
     const auto add_root = [&](const std::filesystem::path& candidate) {
@@ -1443,29 +1440,29 @@ std::vector<FrontendSourceFile> collect_stdlib_sources(
     };
     std::string installed = keel_backend_installed_root();
     if (installed.empty()) installed = keel_backend_source_root();
-    if (!installed.empty()) add_root(std::filesystem::path(installed) / "std");
+    if (!installed.empty()) add_root(std::filesystem::path(installed) / directory);
     const std::string source_root = keel_backend_source_root();
-    if (!source_root.empty()) add_root(std::filesystem::path(source_root) / "std");
+    if (!source_root.empty()) add_root(std::filesystem::path(source_root) / directory);
     std::error_code error;
     auto ancestor = std::filesystem::weakly_canonical(project_root, error);
     if (error) ancestor = project_root;
     while (!ancestor.empty()) {
-        add_root(ancestor / "std");
+        add_root(ancestor / directory);
         const auto parent = ancestor.parent_path();
         if (parent.empty() || parent == ancestor) break;
         ancestor = parent;
     }
     auto working = std::filesystem::current_path(error);
-    if (!error) add_root(working / "std");
+    if (!error) add_root(working / directory);
 
     for (size_t root_index = 0; root_index < roots.size(); ++root_index) {
-        const auto& std_root = roots[root_index];
-        const auto label_prefix = root_index == 0
-            ? std::string("@stdlib/")
-            : "@stdlib-" + std::to_string(root_index) + "/";
+        const auto& root = roots[root_index];
+        auto label_prefix = std::string(label);
+        if (root_index != 0) label_prefix += "-" + std::to_string(root_index);
+        label_prefix += "/";
         error.clear();
         std::filesystem::recursive_directory_iterator iterator(
-            std_root, std::filesystem::directory_options::skip_permission_denied, error);
+            root, std::filesystem::directory_options::skip_permission_denied, error);
         const std::filesystem::recursive_directory_iterator end;
         while (!error && iterator != end) {
             const auto path = iterator->path();
@@ -1476,7 +1473,7 @@ std::vector<FrontendSourceFile> collect_stdlib_sources(
                 const auto extension = path.extension().string();
                 if (extension == ".keel" || extension == ".bmeta") {
                     auto relative =
-                        std::filesystem::relative(path, std_root, error).generic_string();
+                        std::filesystem::relative(path, root, error).generic_string();
                     if (!error) files.push_back({label_prefix + relative, path});
                 }
             }
@@ -1488,15 +1485,17 @@ std::vector<FrontendSourceFile> collect_stdlib_sources(
 }
 
 // Digests every frontend input that lives outside `project_root`: bundled
-// stdlib modules and the sources mounted by `dependency_overlay` for path
+// bundled packages and the sources mounted by `dependency_overlay` for path
 // dependencies. Both are content-addressed so a change forces a full rebuild
 // instead of patching a stale base entry.
 std::string frontend_dependency_fingerprint(HostProject& project, std::string& error) {
     std::vector<std::pair<std::string, std::string>> entries;
-    for (const auto& source : collect_stdlib_sources(project.root)) {
-        const auto digest = hash_file_contents(source.absolute, error);
-        if (!digest) return {};
-        entries.emplace_back(source.relative, *digest);
+    for (const auto& [directory, label] : {std::pair{"std", "@stdlib"}, std::pair{"x", "@x"}}) {
+        for (const auto& source : collect_bundled_sources(project.root, directory, label)) {
+            const auto digest = hash_file_contents(source.absolute, error);
+            if (!digest) return {};
+            entries.emplace_back(source.relative, *digest);
+        }
     }
     for (const auto& [path, content] : project.overlay) {
         std::error_code relative_error;
@@ -2132,7 +2131,7 @@ bool begin_frontend_cache(int64_t handle, std::string_view options_key) {
         session->files.emplace_back(source.relative, *digest);
         session->absolute_files.push_back(source.absolute);
     }
-    // Stdlib and mounted dependency sources live outside the project root.
+    // Bundled packages and mounted dependency sources can live outside the project root.
     // Fold their digests into the options key so both the entry key and the
     // local patch anchor change when any of them changes.
     const auto dependency = frontend_dependency_fingerprint(*project, error);

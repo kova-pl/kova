@@ -120,21 +120,34 @@ std::string ModuleLoader::resolve_import_path(const std::string& current_file,
     const auto exists = [&](const fs::path& candidate) {
         return fs::is_regular_file(candidate) || (overlay_ && overlay_->contains(canonical(candidate)));
     };
-    if (import_path.front() == "std") {
+    const bool extension_package = import_path.front() == "x";
+    if (import_path.front() == "std" || extension_package) {
         const fs::path source_root = keel_backend_source_root();
         const fs::path executable_dir = codegen::LlvmBackend::executable_directory();
-        for (const auto* extension : {".keel", ".bmeta"}) {
-            const auto nested = rel / (import_path.back() + extension);
+        const fs::path installed_root = extension_package ? keel_backend_installed_root() : "";
+        const auto resolve = [&](const fs::path& suffix) -> std::string {
+            if (!installed_root.empty() && exists(installed_root / suffix))
+                return canonical(installed_root / suffix);
             for (auto dir = fs::path(current_file).parent_path(); !dir.empty(); dir = dir.parent_path()) {
-                const auto candidate = dir / nested;
+                const auto candidate = dir / suffix;
                 if (exists(candidate)) return canonical(candidate);
                 if (dir == dir.parent_path()) break;
             }
-            if (exists(nested)) return canonical(nested);
-            const auto installed = executable_dir.parent_path() / nested;
-            if (!executable_dir.empty() && exists(installed)) return canonical(installed);
-            const auto bundled = source_root / nested;
+            if (exists(suffix)) return canonical(suffix);
+            const auto installed = executable_dir.parent_path() / suffix;
+            if (!extension_package && !executable_dir.empty() && exists(installed))
+                return canonical(installed);
+            const auto bundled = source_root / suffix;
             if (exists(bundled)) return canonical(bundled);
+            return {};
+        };
+        for (const auto* extension : {".keel", ".bmeta"}) {
+            if (auto path = resolve(rel / (import_path.back() + extension)); !path.empty())
+                return path;
+            if (extension_package) {
+                if (auto path = resolve(rel.string() + extension); !path.empty())
+                    return path;
+            }
         }
         return {};
     }

@@ -18,7 +18,8 @@
 - **AI 时代渐进式质量闭环**：`keelc inspect ai-context --json` 输出机器可读的模块与上下文契约、`keelc lint --ack` 支持逐条确认收敛基线、`keel.baseline.json` 记录历史债务、`@allow(rule, reason)` 强制附带豁免理由、`--ai-hints` 输出结构化优化与架构提示。
 - **原生调试与离线符号化**：发射 DWARF 5 调试信息，支持 macOS `N_OSO` / Split DWARF 调试侧车与 crash packet v2 故障现场。
 - **全局 CAS 缓存与并行 CGU `-O0`**：共享用户级内容寻址缓存（`~/.cache/keel`）与 16-CGU 并行代码生成；**500 包（162.5K LOC）单体仓库叶包改动 `777.2 ms`（< 1s），第二 Git Worktree 冷编译 `586.4 ms`（< 1s，16/16 CGU 命中）**。
-- **39 包、23,399 LOC Go/Rust 级标准库**：涵盖 `std.testing`、`std.rand`、`std.uuid`（v4/v7 + ULID）、`std.regex`（线性时间 Thompson NFA）、`std.url`、`std.signal`、`std.process`、`std.alloc`、可组合 `std.io`（`Reader`/`Writer`/`BufReader`/`BufWriter`）、`std.err.AnyError`、`std.obs`（绑定 Logger/Span）、`std.json`（格式化与路径查询）、`std.cli.CliApp`（子命令）、`std.sync`（`Mutex[T]`/`SingleFlight`/`Watch`/`Oneshot`/`WaitGroup`/`Once`）、`std.collections`（`Deque`/`PriorityQueue`/`SlotMap`/`BoundedVec`/`HashSet`）、`std.resilience.RetryPolicy`、`std.http`（SSE/WebSocket/`HttpTestClient`），以及 `std.os`、`std.fs`、`std.time`、`std.text`、`std.math`、`std.pg`、`std.redis`、`std.sql`。
+- **Go/Rust 级标准库**：涵盖 `std.testing`、`std.rand`、`std.uuid`（v4/v7 + ULID）、`std.regex`（线性时间 Thompson NFA）、`std.url`、`std.signal`、`std.process`、`std.alloc`、可组合 `std.io`（`Reader`/`Writer`/`BufReader`/`BufWriter`）、`std.err.AnyError`、`std.obs`（绑定 Logger/Span）、`std.json`（格式化与路径查询）、`std.cli.CliApp`（子命令）、`std.sync`（`Mutex[T]`/`SingleFlight`/`Watch`/`Oneshot`/`WaitGroup`/`Once`）、`std.collections`（`Deque`/`PriorityQueue`/`SlotMap`/`BoundedVec`/`HashSet`）、`std.resilience.RetryPolicy`、`std.http`（SSE/WebSocket/`HttpTestClient`），以及 `std.os`、`std.fs`、`std.time`、`std.text`、`std.math`、`std.sql`。
+- **随工具链发布的驱动**：使用 `import x.pg` 连接 PostgreSQL，使用 `import x.redis` 连接 Redis。
 
 ## 语言教程与官方文档 (`docs/`)
 

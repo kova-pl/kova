@@ -549,30 +549,28 @@ def run_build_option(keelc: str, workspace: Path, output: Path, cache_dir: Path)
     return run_build(keelc, workspace, output, cache_dir, extra_args=["-O2"])
 
 
-def stdlib_invalidation_test(keelc: str, packages: int = 4) -> list[str]:
-    """Prove bundled stdlib changes invalidate the frontend cache.
+def bundled_invalidation_test(keelc: str, packages: int = 4) -> list[str]:
+    """Prove bundled package changes invalidate the frontend cache.
 
-    The compiler resolves ``std/*`` from its installed (or source) root, which
-    is outside the project tree, so the project scan cannot see those files.
-    Run a relocated copy of keelc from a synthetic install prefix and edit the
-    ``std`` directory it serves.
+    Run a relocated copy of keelc and edit packages outside the project tree
+    in the synthetic install prefix.
     """
     prefix = Path(tempfile.mkdtemp(prefix="keel-cache-prefix-"))
-    workspace = Path(tempfile.mkdtemp(prefix="keel-cache-stdlib-"))
-    cache = Path(tempfile.mkdtemp(prefix="keel-cache-stdlib-shared-"))
+    workspace = Path(tempfile.mkdtemp(prefix="keel-cache-bundled-"))
+    cache = Path(tempfile.mkdtemp(prefix="keel-cache-bundled-shared-"))
     notes: list[str] = []
     try:
         binary = prefix / "bin" / Path(keelc).name
         binary.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(keelc, binary)
         binary.chmod(binary.stat().st_mode | 0o111)
-        std = prefix / "std"
-        std.mkdir()
-        placeholder = std / "dummy.keel"
-        placeholder.write_text("// bundled stdlib placeholder\n", encoding="utf-8")
+        namespaces = ("std", "x")
+        for namespace in namespaces:
+            (prefix / namespace).mkdir()
+            (prefix / namespace / "dummy.keel").write_text("// bundled placeholder\n", encoding="utf-8")
         probe = subprocess.run([str(binary), "--version"], capture_output=True, text=True)
         if probe.returncode != 0 or not probe.stdout.startswith("keelc "):
-            return ["stdlib edit: skipped (relocated compiler copy cannot run here)"]
+            return ["bundled edit: skipped (relocated compiler copy cannot run here)"]
 
         write_workspace(workspace, packages)
         output = workspace / "bin" / "app"
@@ -586,15 +584,17 @@ def stdlib_invalidation_test(keelc: str, packages: int = 4) -> list[str]:
         unchanged = build()
         if unchanged["frontend_whole_hits"] != 1:
             raise SystemExit(
-                "stdlib edit: unchanged sources did not hit the whole-program cache"
+                "bundled edit: unchanged sources did not hit the whole-program cache"
             )
-        placeholder.write_text("// bundled stdlib placeholder, edited\n", encoding="utf-8")
-        edited = build()
-        if edited["frontend_whole_hits"] != 0 or edited["frontend_patch_hits"] != 0:
-            raise SystemExit("stdlib edit: editing std/* reused a stale frontend entry")
-        if build()["frontend_whole_hits"] != 1:
-            raise SystemExit("stdlib edit: the rebuilt entry was not reusable")
-        notes.append("stdlib edit: std/*.keel changes invalidate the frontend cache")
+        for namespace in namespaces:
+            placeholder = prefix / namespace / "dummy.keel"
+            placeholder.write_text("// bundled placeholder, edited\n", encoding="utf-8")
+            edited = build()
+            if edited["frontend_whole_hits"] != 0 or edited["frontend_patch_hits"] != 0:
+                raise SystemExit(f"bundled edit: editing {namespace}/* reused a stale frontend entry")
+            if build()["frontend_whole_hits"] != 1:
+                raise SystemExit(f"bundled edit: the rebuilt entry for {namespace} was not reusable")
+            notes.append(f"bundled edit: {namespace}/*.keel changes invalidate the frontend cache")
         return notes
     finally:
         for directory in (prefix, workspace, cache):
@@ -754,7 +754,7 @@ def main() -> int:
         if args.verify_cache:
             print()
             notes = cache_self_test(keelc)
-            notes += stdlib_invalidation_test(keelc)
+            notes += bundled_invalidation_test(keelc)
             for note in notes:
                 print(f"[cache-self-test] {note}")
             print("[cache-self-test] all scenarios passed")

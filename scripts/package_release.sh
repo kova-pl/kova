@@ -37,7 +37,7 @@ install -m 755 "$build/keelc$suffix" "$package/bin/keelc$suffix"
 runtime="$build/libkeel_rt.a"
 if [[ "$os" == windows && ! -f "$runtime" ]]; then runtime="$build/keel_rt.lib"; fi
 install -m 644 "$runtime" "$package/lib/libkeel_rt.a"
-cp -R "$root/std" "$root/include" "$root/README.md" "$package/"
+cp -R "$root/std" "$root/x" "$root/include" "$root/README.md" "$package/"
 
 # A shared LLVM/LLD build must carry its non-system Mach-O dependencies.
 bundle_macho() {
@@ -99,6 +99,8 @@ tar -xzf "$work/$archive" -C "$work/unpacked"
     cat > smoke/src/main.keel <<'KEEL'
 package smoke
 import std.sync
+import x.pg
+import x.redis
 
 pub fn main() -> i64 {
     let channel = Channel.create(1)
@@ -113,8 +115,9 @@ KEEL
 import json, sys
 snapshot = json.load(sys.stdin)
 assert snapshot["schema_version"] == 1 and not snapshot["diagnostics"]
-assert any("/unpacked/" in file["path"] and file["path"].endswith("/std/sync/sync.keel")
-           for file in snapshot["files"]), "expected the bundled std.sync"
+for path in ("/std/sync/sync.keel", "/x/pg/pg.keel", "/x/redis/redis.keel"):
+    assert any("/unpacked/" in file["path"] and file["path"].endswith(path)
+               for file in snapshot["files"]), f"expected bundled {path}"
 '
     node "$root/editors/vscode/test_lsp_stdio.mjs" "$compiler"
 )
