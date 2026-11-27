@@ -497,18 +497,60 @@ static bool read_frame(debug_frame_t* out, uintptr_t frame, uintptr_t low, uintp
     return true;
 }
 
-static void walk_frames(keel_crash_packet_t* packet, uintptr_t frame, uintptr_t low, uintptr_t high) {
+static size_t walk_frames(uint64_t* pcs, size_t capacity, uintptr_t frame, uintptr_t low, uintptr_t high) {
+    size_t count = 0;
     debug_frame_t record;
-    if (!read_frame(&record, frame, low, high)) return;
-    while (packet->frame_count < KEEL_CRASH_MAX_FRAMES) {
+    if (!capacity || !read_frame(&record, frame, low, high)) return 0;
+    while (count < capacity) {
         if (record.previous <= frame || record.previous - frame > KEEL_CORO_STACK_SIZE ||
             record.previous % _Alignof(debug_frame_t) != 0) break;
         frame = record.previous;
         if (!read_frame(&record, frame, low, high)) break;
         uint64_t pc = raw_pc(record.return_pc);
         if (!pc) break;
-        packet->frames[packet->frame_count++] = pc;
+        pcs[count++] = pc;
     }
+    return count;
+}
+
+static bool frame_stack_bounds(uintptr_t frame, uintptr_t* low, uintptr_t* high) {
+    keel_machine_ctx_t stack;
+    stack.stack_bytes = 0;
+#if defined(__APPLE__)
+    pthread_t self = pthread_self();
+    *high = (uintptr_t)pthread_get_stackaddr_np(self);
+    *low = *high - pthread_get_stacksize_np(self);
+    /* The original pthread stack stays the same when a virtual stack runs.
+     * Avoid even touching runtime TLS on a cold native thread. */
+    if (!in_stack(frame, *low, *high)) keel_carrier_copy_stack_bounds(&stack);
+#elif defined(__linux__)
+    /* The statically linked Linux runtime has loader-initialized TLS. */
+    keel_carrier_copy_stack_bounds(&stack);
+#endif
+    (void)frame;
+    if (!stack.stack_bytes) return false;
+    *low = (uintptr_t)stack.stack_bottom;
+    *high = *low + stack.stack_bytes;
+    return true;
+}
+#endif
+
+#if !defined(KEEL_WASM_MINIMAL) && !defined(_WIN32)
+size_t keel_debug_capture_pcs(uint64_t* pcs, size_t capacity) {
+#if defined(__GNUC__)
+    if (!pcs || !capacity) return 0;
+    uintptr_t frame = (uintptr_t)__builtin_frame_address(0);
+    uintptr_t low = 0, high = 0;
+    frame_stack_bounds(frame, &low, &high);
+    uint64_t caller = raw_pc((uintptr_t)__builtin_return_address(0));
+    size_t count = 0;
+    if (caller) pcs[count++] = caller;
+    return count + walk_frames(pcs + count, capacity - count, frame, low, high);
+#else
+    (void)pcs;
+    (void)capacity;
+    return 0;
+#endif
 }
 #endif
 
@@ -527,27 +569,11 @@ void keel_debug_capture_packet(keel_crash_packet_t* out, const char* kind, const
 #if defined(__GNUC__) && !defined(_WIN32)
     uintptr_t frame = (uintptr_t)__builtin_frame_address(0);
     uintptr_t low = 0, high = 0;
-    keel_machine_ctx_t stack;
-    stack.stack_bytes = 0;
-#if defined(__APPLE__)
-    pthread_t self = pthread_self();
-    high = (uintptr_t)pthread_get_stackaddr_np(self);
-    low = high - pthread_get_stacksize_np(self);
-    /* The original pthread stack stays the same when a virtual stack runs.
-     * Avoid even touching runtime TLS on a cold native thread. */
-    if (!in_stack(frame, low, high)) keel_carrier_copy_stack_bounds(&stack);
-#elif defined(__linux__)
-    /* The statically linked Linux runtime has loader-initialized TLS. */
-    keel_carrier_copy_stack_bounds(&stack);
-#endif
-    if (stack.stack_bytes) {
-        low = (uintptr_t)stack.stack_bottom;
-        high = low + stack.stack_bytes;
-        runtime_bound = true;
-    }
+    runtime_bound |= frame_stack_bounds(frame, &low, &high);
     uint64_t caller = raw_pc((uintptr_t)__builtin_return_address(0));
     if (caller) out->frames[out->frame_count++] = caller;
-    walk_frames(out, frame, low, high);
+    out->frame_count += (uint32_t)walk_frames(out->frames + out->frame_count,
+                                             KEEL_CRASH_MAX_FRAMES - out->frame_count, frame, low, high);
 #elif defined(_WIN32)
     /* The bound-carrier probe writes its fields for Windows Fibers as well,
      * even though the runtime leaves their OS-managed stack bounds at zero. */

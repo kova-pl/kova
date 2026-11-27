@@ -16,8 +16,6 @@
 #include <stdarg.h>
 #if defined(_WIN32)
 #include <windows.h>
-#elif defined(__GNUC__)
-#include <unwind.h>
 #endif
 #endif
 
@@ -602,26 +600,6 @@ static void alloc_track_remove(size_t hole) {
     if (--alloc_track_live == 0) alloc_track_publish(mask);
 }
 
-#if defined(__GNUC__) && !defined(_WIN32)
-typedef struct {
-    uintptr_t* pcs;
-    unsigned skip;
-    unsigned count;
-} alloc_track_unwind_t;
-
-static _Unwind_Reason_Code alloc_track_unwind(struct _Unwind_Context* frame, void* arg) {
-    alloc_track_unwind_t* trace = arg;
-    if (trace->skip) {
-        --trace->skip;
-        return _URC_NO_REASON;
-    }
-    uintptr_t pc = _Unwind_GetIP(frame);
-    if (!pc) return _URC_END_OF_STACK;
-    trace->pcs[trace->count++] = pc;
-    return trace->count == KEEL_ALLOC_TRACK_MAX_PCS ? _URC_END_OF_STACK : _URC_NO_REASON;
-}
-#endif
-
 static void alloc_track_insert(size_t index, uint64_t id, uint32_t generation, uint32_t category,
                                size_t bytes, uint64_t owner, const keel_test_domain_t* domain) {
     if (index == KEEL_ALLOC_TRACK_CAP) {
@@ -635,10 +613,10 @@ static void alloc_track_insert(size_t index, uint64_t id, uint32_t generation, u
     void* pcs[KEEL_ALLOC_TRACK_MAX_PCS];
     unsigned count = CaptureStackBackTrace(1, KEEL_ALLOC_TRACK_MAX_PCS, pcs, NULL);
     for (unsigned i = 0; i < count; ++i) slot->entry.create_site_pcs[i] = (uintptr_t)pcs[i];
-#elif defined(__GNUC__)
-    /* The first unwind frame is in the tracker. Walk the current stack only. */
-    alloc_track_unwind_t trace = {slot->entry.create_site_pcs, 1, 0};
-    _Unwind_Backtrace(alloc_track_unwind, &trace);
+#else
+    uint64_t pcs[KEEL_ALLOC_TRACK_MAX_PCS];
+    size_t count = keel_debug_capture_pcs(pcs, KEEL_ALLOC_TRACK_MAX_PCS);
+    for (size_t i = 0; i < count; ++i) slot->entry.create_site_pcs[i] = (uintptr_t)pcs[i];
 #endif
     if (++alloc_track_live == 1) alloc_track_publish(alloc_track_flags() & KEEL_ALLOC_TRACK_ALL);
 }

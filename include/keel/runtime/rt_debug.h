@@ -127,6 +127,10 @@ bool keel_debug_install_crash_handlers(const char* out_path);
 /* Prepare the calling thread's alternate stack when capture is configured.
  * Safe to repeat. Leaves carrier bindings alone and has no effect on Windows. */
 void keel_debug_prepare_thread_stack(void);
+#if !defined(_WIN32)
+/* Captures up to capacity PCs on the calling stack without allocating. */
+size_t keel_debug_capture_pcs(uint64_t* pcs, size_t capacity);
+#endif
 #endif
 
 #define KEEL_FATAL_TRAP_MAGIC UINT32_C(0x50415254) /* TRAP on the wire */
