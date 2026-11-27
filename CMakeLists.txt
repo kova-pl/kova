@@ -129,7 +129,7 @@ find_program(KEEL_WASM_AR NAMES llvm-ar llvm-ar-23 HINTS "${LLVM_TOOLS_BINARY_DI
 set(_keel_wasm_archives "")
 
 function(keel_compile_wasm_objects result triple directory)
-    cmake_parse_arguments(PARSE_ARGV 3 pack "" "" "SOURCES;FLAGS")
+    cmake_parse_arguments(PARSE_ARGV 3 pack "" "" "SOURCES;FLAGS;EXTRA_DEPENDS")
     set(objects "")
     foreach(source IN LISTS pack_SOURCES)
         get_filename_component(stem "${source}" NAME_WE)
@@ -142,7 +142,7 @@ function(keel_compile_wasm_objects result triple directory)
                 -mbulk-memory -msign-ext -mnontrapping-fptoint ${pack_FLAGS}
                 "-I${CMAKE_CURRENT_SOURCE_DIR}/include" -c "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
                 -o "${object}"
-            DEPENDS "${source}" ${_keel_runtime_headers} VERBATIM)
+            DEPENDS "${source}" ${_keel_runtime_headers} ${pack_EXTRA_DEPENDS} VERBATIM)
         list(APPEND objects "${object}")
     endforeach()
     set(${result} "${objects}" PARENT_SCOPE)
@@ -181,7 +181,8 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         set(KEEL_HAS_RUNTIME_${arch} TRUE)
         set(directory "${CMAKE_CURRENT_BINARY_DIR}/${arch}")
         if(arch STREQUAL "wasip2")
-            keel_compile_wasm_objects(objects "${triple}" "${directory}" SOURCES src/runtime/rt_wasip2.c)
+            keel_compile_wasm_objects(objects "${triple}" "${directory}"
+                SOURCES src/runtime/rt_wasip2.c EXTRA_DEPENDS src/runtime/rt_wasm_math.c)
             keel_add_wasm_archive(wasip2 ${objects})
             continue()
         endif()
@@ -204,6 +205,13 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                 list(APPEND compat_objects ${objects})
             endif()
         endforeach()
+        keel_compile_wasm_objects(math_objects "${triple}" "${directory}/standalone"
+            SOURCES src/runtime/rt_wasm_math.c)
+        keel_add_wasm_archive("math_${arch}" ${math_objects})
+        keel_compile_wasm_objects(math_pic_objects "${triple}" "${directory}/pic"
+            SOURCES src/runtime/rt_wasm_math.c FLAGS ${pic_flags})
+        keel_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
+
         # Let the linker pull SQLite stubs into only the chunks that call them.
         keel_compile_wasm_objects(sqlite_objects "${triple}" "${directory}/pic"
             SOURCES src/runtime/rt_sqlite_dyn.c FLAGS ${pic_flags})
@@ -706,6 +714,9 @@ if(KEEL_NODE_EXECUTABLE)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_ai_split_e2e.mjs" ${_keel_wasm_test_compilers})
             if(KEEL_HAS_RUNTIME_wasip2)
                 keel_add_wasm_node_test(keelc_wasip2_node_tests wasm32-wasip2)
+                add_test(NAME keelc_wasm_stdlib_tier2 COMMAND "${KEEL_NODE_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_stdlib_tier2.mjs"
+                    "${CMAKE_CURRENT_BINARY_DIR}")
             endif()
         endif()
         if(KEEL_HAS_RUNTIME_wasm64)
@@ -737,6 +748,11 @@ add_executable(keelc_build_system_tests tests/test_build_system.cpp)
 target_link_libraries(keelc_build_system_tests PRIVATE keel_build)
 keel_enable_warnings(keelc_build_system_tests)
 add_test(NAME keelc_build_system_tests COMMAND keelc_build_system_tests)
+
+add_executable(keelc_wasm_size_timings_tests tests/test_wasm_size_timings.cpp)
+target_link_libraries(keelc_wasm_size_timings_tests PRIVATE keel_build)
+keel_enable_warnings(keelc_wasm_size_timings_tests)
+add_test(NAME keelc_wasm_size_timings_tests COMMAND keelc_wasm_size_timings_tests)
 
 add_executable(keelc_governance_cli_tests tests/test_governance_cli.cpp)
 target_link_libraries(keelc_governance_cli_tests PRIVATE keel_driver)
