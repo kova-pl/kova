@@ -57,7 +57,7 @@ struct CodegenOptions {
     // non-exported definition from the dynamic symbol table.
     bool shared_library = false;
     // An empty triple selects the native program target.
-    std::string target_triple;
+    std::string target_triple{};
     const KirModuleContracts* contracts = nullptr;
 };
 
