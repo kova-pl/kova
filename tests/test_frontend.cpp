@@ -211,6 +211,47 @@ void test_formatter_colon_colon_spacing() {
     check(file.decls.size() == 2, "qualified static calls stay inside their functions");
 }
 
+void test_template_hole_qualified_static_calls() {
+    const std::string code =
+        "struct User { id: i64 }\n"
+        "impl User {\n"
+        "    fn make() -> i64 { return 7 }\n"
+        "}\n"
+        "trait FromJson { fn from_json(raw: String) -> Self }\n"
+        "impl FromJson for i64 {\n"
+        "    fn from_json(raw: String) -> Self { return 15 }\n"
+        "}\n"
+        "fn render[T: FromJson](raw: String) -> String {\n"
+        "    return f\"{User::make():x}|{T::from_json(raw):X}\"\n"
+        "}\n"
+        "fn main() {\n"
+        "    println(render[i64](\"255\"))\n"
+        "}\n";
+    keel::SourceFile src("template_qualified.keel", code);
+    keel::DiagEngine diag;
+    const auto tokens = keel::Lexer(src, diag).tokenize();
+    check(!diag.has_errors(), "`::` inside a template hole lexes without E0832");
+    check(std::ranges::count_if(tokens, [](const keel::Token& token) {
+              return token.kind == keel::TokenKind::ColonColon;
+          }) == 2,
+          "template holes preserve both `::` tokens");
+    check(std::ranges::count_if(tokens, [](const keel::Token& token) {
+              return token.kind == keel::TokenKind::TemplateSpec;
+          }) == 2,
+          "a trailing format spec after a qualified static call is still recognized");
+
+    keel::AstContext ctx;
+    const auto file = keel::Parser(src, tokens, ctx, diag).parse_file();
+    check(!diag.has_errors(), "qualified static calls inside template holes parse");
+    check(file.decls.size() == 6, "template interpolation stays inside its function");
+
+    const auto formatted = format_source(src);
+    check(formatted.find(R"(f"{User::make():x}|{T::from_json(raw):X}")") != std::string::npos,
+          "formatter preserves `::` and the trailing format spec in one hole");
+    check(format_source({src.path(), formatted}) == formatted,
+          "qualified template interpolation formats idempotently");
+}
+
 void test_formatter_corpus_and_asi() {
     const keel::SourceFile source("formatter.keel", R"KEEL(//! module documentation
 /// declaration documentation
@@ -697,6 +738,7 @@ int main() {
     test_wave1_syntax();
     test_formatter_token_spacing_and_comments();
     test_formatter_colon_colon_spacing();
+    test_template_hole_qualified_static_calls();
     test_formatter_corpus_and_asi();
     test_formatter_milestone_syntax();
     test_formatter_multiline_import_sort();

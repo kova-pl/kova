@@ -580,7 +580,7 @@ bool Lexer::lex_template_hole(std::vector<Token>& out, uint32_t start) {
     bool expression = false;
     while (!at_end()) {
         const char next = peek();
-        if (closes.empty() && (next == '}' || next == ':')) {
+        if (closes.empty() && (next == '}' || (next == ':' && peek(1) != ':'))) {
             if (!expression) diag_.error("E0831", {start, pos_ - start}, "empty template hole");
             if (next == ':') {
                 advance();
