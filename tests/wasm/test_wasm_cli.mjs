@@ -500,8 +500,10 @@ fn main() -> i64 {
     env: {keel_async_test_first_run: () => Number(calls++ === 0)},
     fetch: name => Promise.resolve(new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}})),
   })
+  await loader.loadChunk(bundle.map.entry)
   const [first, second] = await Promise.allSettled([loader.run(), loader.run()])
-  assert.equal(first.status, "rejected")
+  assert.equal(calls, 2)
+  assert.equal(first.status, "rejected", `first=${first.status}, second=${second.status}`)
   assert.ok(first.reason instanceof WebAssembly.RuntimeError, first.reason)
   assert.deepEqual(second, {status: "fulfilled", value: 42n})
   const rt = loader.ensureLoaded(logicalId(bundle, "keel_rt_core"))

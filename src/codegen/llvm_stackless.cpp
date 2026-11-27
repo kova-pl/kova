@@ -393,13 +393,18 @@ void rewrite_primitive(CallInst* call, CloneContext& ctx) {
     IRBuilder<> builder(try_block);
 
     if (name == kWasmRequireChunk) {
+        // Resume at the load check so evaluating the call arguments and
+        // other effects before the suspension point happens only once.
+        auto* retry = BasicBlock::Create(ctx_llvm, "sl.chunk.retry", ctx.clone, cont_block);
+        builder.CreateBr(retry);
+        builder.SetInsertPoint(retry);
         const auto request = sink.module.getOrInsertFunction("keel_wasm_request_chunk", sink.i32_ty, sink.ptr_ty);
         auto* pending = builder.CreateCall(request, {call->getArgOperand(0)});
         auto* wait = BasicBlock::Create(ctx_llvm, "sl.chunk.wait", ctx.clone);
         builder.CreateCondBr(builder.CreateIsNull(pending), cont_block, wait);
         IRBuilder<> suspend(wait);
         suspend.CreateCall(sink.set_point, {ctx.header, suspend.getInt32(ctx.next_point())});
-        emit_suspend_switch(suspend, sink.coro_suspend, ctx.suspend, ctx.cleanup, try_block);
+        emit_suspend_switch(suspend, sink.coro_suspend, ctx.suspend, ctx.cleanup, retry);
         call->eraseFromParent();
         return;
     }
