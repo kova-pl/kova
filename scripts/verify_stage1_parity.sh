@@ -588,9 +588,57 @@ verify_struct_field_defaults_bmeta() {
     fi
 }
 
+verify_struct_field_defaults_bmeta_forms() {
+    local fixture_dir="$fixtures/struct_field_defaults_bmeta_forms"
+    local package_dir=struct-defaults-bmeta-forms
+    local producer fingerprint0 fingerprint1
+    mkdir -- "$package_dir"
+    cp -- "$fixture_dir/lib.keel" "$fixture_dir/main.keel" "$package_dir/"
+
+    ((total += 1))
+    if "$stage0" check "$package_dir/lib.keel" --emit-bmeta > "$package_dir/lib.stage0.bmeta" &&
+        "$stage1" check "$package_dir/lib.keel" --emit-bmeta > "$package_dir/lib.stage1.bmeta" &&
+        cmp -s "$package_dir/lib.stage0.bmeta" "$package_dir/lib.stage1.bmeta" &&
+        grep -Fq '"name":"port","type":"i64","default":"5432"' "$package_dir/lib.stage0.bmeta" &&
+        grep -Fq '"name":"internal","type":"i64","default":"6543"' "$package_dir/lib.stage0.bmeta" &&
+        grep -Fq '"name":"mode","type":"Mode","default":"Mode.Fast"' "$package_dir/lib.stage0.bmeta" &&
+        grep -Fq '"name":"alt","type":"Mode","default":".Slow"' "$package_dir/lib.stage0.bmeta" &&
+        grep -Fq '"name":"mask","type":"u32","default":"0xF as u32"' "$package_dir/lib.stage0.bmeta" &&
+        grep -Fq '"name":"tag","type":"Option[i64]","default":"Some(42)"' "$package_dir/lib.stage0.bmeta" &&
+        grep -Fq '"name":"none","type":"Option[i64]","default":"None"' "$package_dir/lib.stage0.bmeta"; then
+        printf 'PASS check --emit-bmeta %s (const/enum/layout/cast/Option defaults)\n' \
+            "${fixture_dir#"$root_dir"/}/lib.keel"
+    else
+        printf 'FAIL check --emit-bmeta %s (default metadata mismatch)\n' \
+            "${fixture_dir#"$root_dir"/}/lib.keel" >&2
+        ((failures += 1))
+        return
+    fi
+
+    fingerprint0=$(bmeta_fingerprint "$package_dir/lib.stage0.bmeta") || fingerprint0=
+    fingerprint1=$(bmeta_fingerprint "$package_dir/lib.stage1.bmeta") || fingerprint1=
+    ((total += 1))
+    if [[ $fingerprint0 =~ ^[[:xdigit:]]{16}$ && $fingerprint0 == "$fingerprint1" ]]; then
+        printf 'PASS check --emit-bmeta %s (Stage-0/Stage-1 fingerprint parity)\n' \
+            "${fixture_dir#"$root_dir"/}/lib.keel"
+    else
+        printf 'FAIL check --emit-bmeta %s (fingerprint parity)\n' \
+            "${fixture_dir#"$root_dir"/}/lib.keel" >&2
+        ((failures += 1))
+    fi
+
+    for producer in stage0 stage1; do
+        mkdir -- "$package_dir/$producer"
+        cp -- "$package_dir/main.keel" "$package_dir/$producer/main.keel"
+        cp -- "$package_dir/lib.$producer.bmeta" "$package_dir/$producer/lib.bmeta"
+        verify run "$package_dir/$producer/main.keel" 0 '' "$fixture_dir/main.stdout"
+    done
+}
+
 verify_struct_field_defaults() {
     verify run "$fixtures/struct_field_defaults.keel" 0
     verify run "$fixtures/struct_field_defaults_generic.keel" 0
+    verify run "$fixtures/struct_field_defaults_forward_const.keel" 0
     verify run "$fixtures/struct_field_defaults_wrapped.keel" 0
     verify check "$fixtures/struct_field_defaults_result.keel" 0
     verify run "$fixtures/struct_field_defaults_nested.keel" 0
@@ -608,6 +656,7 @@ verify_struct_field_defaults() {
     verify run "$fixture_dir/main.keel" 0
     verify check "$fixture_dir/neg_private.keel" 1 E0212
     verify_struct_field_defaults_bmeta
+    verify_struct_field_defaults_bmeta_forms
     verify run "$fixtures/struct_field_defaults_scope_cross_pkg/main.keel" 0
 
     if $stage0_only; then

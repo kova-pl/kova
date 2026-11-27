@@ -415,6 +415,19 @@ std::string render(const BmetaTrait& trait) {
         (trait.type_params.empty() ? "" : ",\"type_params\":" + strings(trait.type_params)) + "}";
 }
 
+std::string default_source(const SemaResult& sema, const AstContext& ast, const FieldDecl& field) {
+    if (field.default_source.empty() || !field.default_value.valid()) return field.default_source;
+    const auto& expression = ast.exprs.get(field.default_value.index).kind;
+    const auto* ident = std::get_if<IdentExpr>(&expression);
+    if (!ident || ident->path.size() != 1) return field.default_source;
+    const auto constant = sema.constant_uses.find(field.default_value.index);
+    if (constant == sema.constant_uses.end()) return field.default_source;
+    if (const auto* number = std::get_if<int64_t>(&constant->second)) return std::to_string(*number);
+    if (const auto* boolean = std::get_if<bool>(&constant->second)) return *boolean ? "true" : "false";
+    if (const auto* text = std::get_if<std::string>(&constant->second)) return quote(*text);
+    return field.default_source;
+}
+
 std::vector<std::string> string_array(const Json& json) {
     std::vector<std::string> values;
     for (const auto& item : json.items()) {
@@ -637,13 +650,14 @@ BmetaSummary BmetaEmitter::emit(const FileAst& file, const AstContext& ast, cons
                                            : source_type(ast, field.type);
                 layout.push_back(field_type);
                 const auto alignment = explicit_alignment(ast, field.annotations);
+                const auto field_default = default_source(sema, ast, field);
                 if (type.annotation_schema) {
-                    type.annotation_schema->fields.push_back({field.name, field_type, field.is_pub, field.default_source, alignment});
+                    type.annotation_schema->fields.push_back({field.name, field_type, field.is_pub, field_default, alignment});
                 } else if (emit_layout) {
                     type.layout.push_back({field.is_pub ? field.name : "", field_type, field.is_pub,
-                                           field.is_pub ? field.default_source : std::string{}, alignment});
+                                           field.is_pub ? field_default : std::string{}, alignment});
                 }
-                if (field.is_pub) type.fields.push_back({field.name, std::move(field_type), true, field.default_source, 0});
+                if (field.is_pub) type.fields.push_back({field.name, std::move(field_type), true, field_default, 0});
                 else type.has_private_fields = true;
             }
             type.layout_fingerprint = hex64(fingerprint(strings(layout)));
