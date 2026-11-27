@@ -91,15 +91,23 @@ function(keel_enable_warnings target)
     endif()
 endfunction()
 
-# 0. runtime: Static native runtime linked into compiled Keel executables
-add_library(keel_rt STATIC
-    src/runtime/keel_rt.c
-    src/runtime/rt_core.c
+# 0. runtime: Build the core and system objects once, and preserve the
+# self-contained native archive consumed by generated programs.
+add_library(keel_rt_core_objects OBJECT
     src/runtime/rt_mem.c
     src/runtime/rt_types.c
+    src/runtime/rt_collections.c
+    src/runtime/rt_stackless.c
+)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm(32|64)$" AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/rt_wasm_core.c")
+    target_sources(keel_rt_core_objects PRIVATE src/runtime/rt_wasm_core.c)
+endif()
+add_library(keel_rt_sys_objects OBJECT
+    src/runtime/keel_rt.c
+    src/runtime/rt_core.c
     src/runtime/rt_coro.c
     src/runtime/rt_carrier.c
-    src/runtime/rt_stackless.c
     src/runtime/rt_stack.c
     src/runtime/rt_sched.c
     src/runtime/rt_sync.c
@@ -109,42 +117,58 @@ add_library(keel_rt STATIC
     src/runtime/rt_net_public.c
     src/runtime/rt_tls_dyn.c
     src/runtime/rt_http_tls.c
-    src/runtime/rt_collections.c
     src/runtime/rt_fs.c
     src/runtime/rt_os_crypto.c
     src/runtime/rt_debug.c
     src/runtime/rt_sql.c
 )
-target_include_directories(keel_rt PUBLIC include)
-set_target_properties(keel_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
-if(MSVC)
-    target_compile_options(keel_rt PRIVATE /Gy)
-else()
-    # Dynamic-library builds embed this archive. Runtime internals must never
-    # become part of the shared library's exported symbol set.
-    target_compile_options(keel_rt PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden)
-endif()
-if(APPLE)
-    # The runtime ships inside generated programs, whose deployment target can
-    # be older than the compiler host and its LLVM and LLD dependencies.
-    if(CMAKE_OSX_DEPLOYMENT_TARGET)
-        set(_keel_macos_program_min_version "${CMAKE_OSX_DEPLOYMENT_TARGET}")
-    else()
-        set(_keel_macos_program_min_version "14.0")
-        target_compile_options(keel_rt PRIVATE "-mmacosx-version-min=${_keel_macos_program_min_version}")
-    endif()
-endif()
-if(WIN32)
-    target_link_libraries(keel_rt PUBLIC ws2_32)
-    target_compile_definitions(keel_rt PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+add_library(keel_rt_core STATIC $<TARGET_OBJECTS:keel_rt_core_objects>)
+add_library(keel_rt_sys STATIC $<TARGET_OBJECTS:keel_rt_sys_objects>)
+add_library(keel_rt STATIC
+    $<TARGET_OBJECTS:keel_rt_core_objects>
+    $<TARGET_OBJECTS:keel_rt_sys_objects>
+)
+foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt)
+    target_include_directories(${runtime_archive} PUBLIC include)
+endforeach()
+foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects)
+    target_include_directories(${runtime_objects} PRIVATE include)
+    set_target_properties(${runtime_objects} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     if(MSVC)
-        target_compile_options(keel_rt PRIVATE /utf-8 /experimental:c11atomics)
-        target_compile_definitions(keel_rt PRIVATE _CRT_SECURE_NO_WARNINGS)
+        target_compile_options(${runtime_objects} PRIVATE /Gy)
+    else()
+        # Dynamic-library builds embed this archive. Runtime internals must never
+        # become part of the shared library's exported symbol set.
+        target_compile_options(${runtime_objects} PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden)
     endif()
+    if(APPLE)
+        # The runtime ships inside generated programs, whose deployment target can
+        # be older than the compiler host and its LLVM and LLD dependencies.
+        if(CMAKE_OSX_DEPLOYMENT_TARGET)
+            set(_keel_macos_program_min_version "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+        else()
+            set(_keel_macos_program_min_version "14.0")
+            target_compile_options(${runtime_objects} PRIVATE "-mmacosx-version-min=${_keel_macos_program_min_version}")
+        endif()
+    endif()
+    if(WIN32)
+        target_compile_definitions(${runtime_objects} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+        if(MSVC)
+            target_compile_options(${runtime_objects} PRIVATE /utf-8 /experimental:c11atomics)
+            target_compile_definitions(${runtime_objects} PRIVATE _CRT_SECURE_NO_WARNINGS)
+        endif()
+    endif()
+endforeach()
+if(WIN32)
+    set(_keel_rt_system_libraries ws2_32)
 else()
     find_package(Threads REQUIRED)
-    target_link_libraries(keel_rt PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+    set(_keel_rt_system_libraries Threads::Threads ${CMAKE_DL_LIBS})
+    target_link_libraries(keel_rt_sys_objects PRIVATE Threads::Threads)
+    target_link_libraries(keel_rt_core_objects PRIVATE Threads::Threads)
 endif()
+target_link_libraries(keel_rt_sys PUBLIC ${_keel_rt_system_libraries})
+target_link_libraries(keel_rt PUBLIC ${_keel_rt_system_libraries})
 
 # 1. common: Source, Span, DiagEngine, Arena
 add_library(keel_common STATIC src/common/diag.cpp)
@@ -175,13 +199,14 @@ add_library(keel_ir STATIC src/ir/lower.cpp src/ir/analysis.cpp)
 target_link_libraries(keel_ir PUBLIC keel_sema)
 keel_enable_warnings(keel_ir)
 
-# 5. codegen: LLVM 23 + Embedded LLD 23 Native Backend (ELF / Mach-O / COFF)
+# 5. codegen: LLVM 23 + Embedded LLD 23 Backend (ELF / Mach-O / COFF / Wasm)
 add_library(keel_codegen STATIC src/codegen/llvm_backend.cpp src/codegen/llvm_stackless.cpp)
 target_link_libraries(keel_codegen PUBLIC keel_ir)
 target_include_directories(keel_codegen SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
 separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
 target_compile_definitions(keel_codegen PRIVATE
     ${LLVM_DEFINITIONS_LIST}
+    KEEL_HAS_LLD_WASM=1
     KEEL_RT_LIB_PATH="$<TARGET_FILE:keel_rt>"
 )
 
@@ -226,6 +251,7 @@ if(_keel_lld_is_shared)
     endif()
     target_link_libraries(keel_codegen PRIVATE
         ${_keel_lld_driver_target}
+        lldWasm
         lldCommon
         ${_keel_llvm_link_libs}
     )
@@ -250,23 +276,28 @@ else()
 
     find_library(KEEL_LLD_DRIVER_STATIC NAMES ${_keel_lld_driver_static} PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH)
     find_library(KEEL_LLD_COMMON_STATIC NAMES liblldCommon.a lldCommon.lib PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH)
-    if(KEEL_LLD_DRIVER_STATIC AND KEEL_LLD_COMMON_STATIC)
+    find_library(KEEL_LLD_WASM_STATIC NAMES liblldWasm.a lldWasm.lib PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH)
+    if(KEEL_LLD_DRIVER_STATIC AND KEEL_LLD_COMMON_STATIC AND KEEL_LLD_WASM_STATIC)
         target_link_libraries(keel_codegen PRIVATE
             ${KEEL_LLD_DRIVER_STATIC}
+            ${KEEL_LLD_WASM_STATIC}
             ${KEEL_LLD_COMMON_STATIC}
             ${keel_llvm_libs}
         )
-    elseif(TARGET ${_keel_lld_driver_target} AND TARGET lldCommon)
+    elseif(TARGET ${_keel_lld_driver_target} AND TARGET lldCommon AND TARGET lldWasm)
         target_link_libraries(keel_codegen PRIVATE
             ${_keel_lld_driver_target}
+            lldWasm
             lldCommon
             ${keel_llvm_libs}
         )
     else()
         find_library(KEEL_LLD_DRIVER_FALLBACK NAMES ${_keel_lld_driver_static} ${_keel_lld_driver_target} PATHS ${LLVM_LIBRARY_DIRS} REQUIRED)
+        find_library(KEEL_LLD_WASM_FALLBACK NAMES lldWasm PATHS ${LLVM_LIBRARY_DIRS} REQUIRED)
         find_library(KEEL_LLD_COMMON_FALLBACK NAMES liblldCommon.a lldCommon PATHS ${LLVM_LIBRARY_DIRS} REQUIRED)
         target_link_libraries(keel_codegen PRIVATE
             ${KEEL_LLD_DRIVER_FALLBACK}
+            ${KEEL_LLD_WASM_FALLBACK}
             ${KEEL_LLD_COMMON_FALLBACK}
             ${keel_llvm_libs}
         )

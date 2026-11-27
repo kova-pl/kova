@@ -4,6 +4,7 @@
 #include "keel/build/registry.hpp"
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/target_abi.hpp"
+#include "keel/common/target.hpp"
 #include "../driver/c_interop.hpp"
 #include <filesystem>
 #include <fstream>
@@ -77,6 +78,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#if KEEL_HAS_LLD_WASM
+LLD_HAS_DRIVER(wasm)
+#endif
 
 #if defined(__APPLE__)
 LLD_HAS_DRIVER(macho)
@@ -157,24 +162,39 @@ TargetDescriptor describe_target(const llvm::Triple& triple, const llvm::DataLay
             layout.isLittleEndian() ? Endian::Little : Endian::Big};
 }
 
-void ensure_native_target_initialized() {
+void ensure_targets_initialized() {
     static const bool init = [] {
         llvm::InitializeNativeTarget();
         llvm::InitializeNativeTargetAsmPrinter();
         llvm::InitializeNativeTargetAsmParser();
+        LLVMInitializeWebAssemblyTargetInfo();
+        LLVMInitializeWebAssemblyTarget();
+        LLVMInitializeWebAssemblyTargetMC();
+        LLVMInitializeWebAssemblyAsmPrinter();
+        LLVMInitializeWebAssemblyAsmParser();
         return true;
     }();
     (void)init;
 }
 
-std::unique_ptr<llvm::TargetMachine> create_native_target_machine(llvm::OptimizationLevel level,
-                                                                  std::string& error_out,
-                                                                  std::string split_dwarf_file = {}) {
-    ensure_native_target_initialized();
-    llvm::Triple triple(llvm::sys::getDefaultTargetTriple());
+llvm::Triple normalized_target(std::string_view target_triple) {
+    if (target_triple == wasip2_target_triple)
+        target_triple = "wasm32-unknown-wasip2";
+    if (!target_triple.empty()) return llvm::Triple(llvm::Triple::normalize(target_triple));
+
+    llvm::Triple triple(llvm::Triple::normalize(llvm::sys::getDefaultTargetTriple()));
 #if defined(__APPLE__)
     triple.setOSName("macosx" KEEL_MACOS_PROGRAM_MIN_VERSION);
 #endif
+    return triple;
+}
+
+std::unique_ptr<llvm::TargetMachine> create_target_machine(std::string_view target_triple,
+                                                           llvm::OptimizationLevel level,
+                                                           std::string& error_out,
+                                                           std::string split_dwarf_file = {}) {
+    ensure_targets_initialized();
+    auto triple = normalized_target(target_triple);
     std::string target_err;
     const auto* target = llvm::TargetRegistry::lookupTarget(triple, target_err);
     if (!target) {
@@ -255,7 +275,7 @@ public:
             if (!fn.is_extern) emit_function(fn);
         }
 
-        if (has_main && !shared_library_) {
+        if (has_main && !shared_library_ && !llvm_mod_->getTargetTriple().isWasm()) {
             emit_c_main_wrapper(main_ret);
         }
         promote_read_only_arrays();
@@ -4207,7 +4227,7 @@ bool LlvmBackend::emit_llvm_ir(const ir::IrModule& mod,
                                const KirSourceLocationTable* locations) {
     const auto level = optimization_level(opts, error_out);
     if (!level) return false;
-    const auto tm = create_native_target_machine(*level, error_out);
+    const auto tm = create_target_machine(opts.target_triple, *level, error_out);
     if (!tm) return false;
 
     llvm::LLVMContext ctx;
@@ -4242,11 +4262,12 @@ bool LlvmBackend::compile_object_shard(const ir::IrModule& mod,
 #if defined(__linux__)
     // Split DWARF is ELF-only. The sidecar must survive the link, so cached
     // shards name it after the published object rather than the temp file.
-    if (split.empty() && *level == llvm::OptimizationLevel::O0) split = obj_path + ".dwo";
+    if (split.empty() && *level == llvm::OptimizationLevel::O0 &&
+        !normalized_target(opts.target_triple).isWasm()) split = obj_path + ".dwo";
 #else
     (void)split_dwarf_file;
 #endif
-    const auto tm = create_native_target_machine(*level, error_out, split);
+    const auto tm = create_target_machine(opts.target_triple, *level, error_out, split);
     if (!tm) return false;
 
     llvm::LLVMContext ctx;
@@ -4283,6 +4304,33 @@ std::string LlvmBackend::executable_directory() {
 
 int LlvmBackend::run_executable(const std::string& path, std::string& error_out) {
     return llvm::sys::ExecuteAndWait(path, {path}, std::nullopt, {}, 0, 0, &error_out);
+}
+
+bool LlvmBackend::link_wasm(const std::vector<std::string>& obj_paths,
+                            const std::string& out_path, std::string& error_out,
+                            const CodegenOptions& opts,
+                            const std::vector<std::string>& extra_libs) {
+    const auto triple = normalized_target(opts.target_triple);
+    if (!triple.isWasm() || obj_paths.empty()) {
+        error_out = "Wasm linking requires a WebAssembly target and at least one object";
+        return false;
+    }
+
+    std::vector<const char*> args{"wasm-ld", "-m", triple.isArch64Bit() ? "wasm64" : "wasm32"};
+    if (opts.shared_library) {
+        args.insert(args.end(), {"-experimental-pic", "-shared", "--allow-undefined"});
+    } else {
+        args.insert(args.end(), {"--no-entry", "--export-dynamic"});
+    }
+    args.insert(args.end(), {"-o", out_path.c_str()});
+    for (const auto& object : obj_paths) args.push_back(object.c_str());
+    for (const auto& library : extra_libs) args.push_back(library.c_str());
+
+    std::string output;
+    llvm::raw_string_ostream out(output), errors(error_out);
+    error_out.clear();
+    const auto result = lld::lldMain(args, out, errors, {{lld::Wasm, &lld::wasm::link}});
+    return result.retCode == 0;
 }
 
 static std::string runtime_library() {
@@ -7538,19 +7586,15 @@ std::vector<CguShard> partition_ir_module(const ir::IrModule& module, const KirM
     return shards;
 }
 
-std::string cgu_key_material(const CguShard& shard, int opt_level, bool has_locations,
-                             CoroMode coro_mode, bool shared_library) {
-    std::string target = llvm::sys::getDefaultTargetTriple();
-#if defined(__APPLE__)
-    target += ";macosx-min=" KEEL_MACOS_PROGRAM_MIN_VERSION;
-#endif
-    std::string material = "keel-cgu-v3\n";
+std::string cgu_key_material(const CguShard& shard, bool has_locations,
+                             const CodegenOptions& opts) {
+    std::string material = "keel-cgu-v4\n";
     material += "compiler=keelc-0.1\n";
     material += std::string("llvm=") + LLVM_VERSION_STRING + "\n";
-    material += "triple=" + target + "\n";
-    material += "opt=" + std::to_string(opt_level) + "\n";
-    material += std::string("coro=") + std::string(coro_mode_name(coro_mode)) + "\n";
-    material += std::string("shared=") + (shared_library ? "1" : "0") + "\n";
+    material += "triple=" + normalized_target(opts.target_triple).str() + "\n";
+    material += "opt=" + std::to_string(std::max(opts.opt_level, 0)) + "\n";
+    material += std::string("coro=") + std::string(coro_mode_name(effective_coro_mode(opts.coro_mode))) + "\n";
+    material += std::string("shared=") + (opts.shared_library ? "1" : "0") + "\n";
     material += "debug=1\n";
     material += std::string("locs=") + (has_locations ? "1" : "0") + "\n";
     material += shard.key_source;
@@ -7735,7 +7779,8 @@ bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
     CguObjectCache cache(opts.enable_cgu_cache);
 #if defined(__linux__)
     const bool debug_build = opts.opt_level < 0 ? !opts.release_opt : opts.opt_level == 0;
-    const bool split_dwarf = cache.enabled() && debug_build;
+    const bool split_dwarf = cache.enabled() && debug_build &&
+                             !normalized_target(opts.target_triple).isWasm();
 #else
     const bool split_dwarf = false;
 #endif
@@ -7743,9 +7788,7 @@ bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
     std::vector<bool> misses(shards.size(), false);
     for (size_t index = 0; index < shards.size(); ++index) {
         shards[index].key = keel::build::blake3_hex(
-            cgu_key_material(shards[index], opts.opt_level >= 0 ? opts.opt_level : 0,
-                             !source.locations.functions.empty(), effective_coro_mode(opts.coro_mode),
-                             opts.shared_library));
+            cgu_key_material(shards[index], !source.locations.functions.empty(), opts));
         keys[index] = shards[index].key;
         if (const auto hit = cache.lookup(keys[index], split_dwarf)) {
             result.objects[index] = *hit;
@@ -7761,7 +7804,7 @@ bool build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
         return true;
     }
 
-    ensure_native_target_initialized();
+    ensure_targets_initialized();
     std::atomic<size_t> next{0};
     std::atomic<double> lower_sum{0.0};
     std::mutex error_mutex;
@@ -7928,7 +7971,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
                              const char* keep_obj_path, int64_t opt_level,
                              int64_t link_self_backend, const char* link_libraries,
                              int64_t verify_llvm, int64_t retain_debug_obj,
-                             bool shared_library) {
+                             bool shared_library, std::string_view target_triple = {}) {
     if (!kir_text || !out_exe_path || (opt_level != 0 && opt_level != 2 && opt_level != 3)) return 1;
     g_last_kir_link_timings = {};
     sema::TypePool tp;
@@ -7960,6 +8003,14 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     opts.opt_level = static_cast<int>(opt_level);
     opts.verify_llvm = verify_llvm != 0;
     opts.shared_library = shared_library;
+    opts.target_triple = target_triple;
+    const bool wasm = normalized_target(target_triple).isWasm();
+    const auto link = [&](const std::vector<std::string>& objects) {
+        if (wasm) return LlvmBackend::link_wasm(objects, out_exe_path, err, opts, extra_libs);
+        return shared_library
+            ? LlvmBackend::link_shared_library(objects, out_exe_path, err, extra_libs)
+            : LlvmBackend::link_executable(objects, out_exe_path, err, extra_libs);
+    };
     int requested_cgu = 0;
     bool cgu_explicitly_disabled = false;
     if (const char* value = std::getenv("KEEL_CGU_COUNT")) {
@@ -8017,9 +8068,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
         objects.reserve(cgu.objects.size());
         for (const auto& path : cgu.objects) objects.push_back(path.string());
         const int64_t link_start = monotonic_now_ns();
-        const bool ok = shared_library
-            ? LlvmBackend::link_shared_library(objects, out_exe_path, err, extra_libs)
-            : LlvmBackend::link_executable(objects, out_exe_path, err, extra_libs);
+        const bool ok = link(objects);
         g_last_kir_link_timings.lld_link_us = round_us(elapsed_us(link_start));
         for (const auto& path : cgu.scratch) {
             // Mach-O debug maps (and ELF split-DWARF sidecars) reference these
@@ -8069,9 +8118,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     g_last_kir_link_timings.llvm_codegen_us = round_us(backend.last_timings().llvm_codegen_us);
 
     const int64_t link_start = monotonic_now_ns();
-    const bool ok = shared_library
-        ? LlvmBackend::link_shared_library(obj_path, out_exe_path, err, extra_libs)
-        : LlvmBackend::link_executable(obj_path, out_exe_path, err, extra_libs);
+    const bool ok = link({obj_path});
     g_last_kir_link_timings.lld_link_us = round_us(elapsed_us(link_start));
     remove_scratch();
     if (!ok) {
@@ -8088,6 +8135,16 @@ extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* ou
                                            int64_t verify_llvm, int64_t retain_debug_obj) {
     return link_kir_impl(kir_text, out_exe_path, keep_obj_path, opt_level, link_self_backend,
                          link_libraries, verify_llvm, retain_debug_obj, false);
+}
+
+extern "C" int64_t keel_backend_link_wasm_kir(const char* kir_text, const char* out_wasm_path,
+                                              const char* keep_obj_path, int64_t opt_level,
+                                              const char* target_triple, int wasm_chunk_mode,
+                                              const char* link_libraries) {
+    if (!target_triple || !normalized_target(target_triple).isWasm() ||
+        (wasm_chunk_mode != 0 && wasm_chunk_mode != 1)) return 1;
+    return link_kir_impl(kir_text, out_wasm_path, keep_obj_path, opt_level, 0,
+                         link_libraries, 1, 0, wasm_chunk_mode == 1, target_triple);
 }
 
 extern "C" int64_t keel_backend_link_shared_kir_ex(const char* kir_text, const char* out_lib_path,

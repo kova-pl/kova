@@ -48,6 +48,8 @@ struct CodegenOptions {
     // Shared-library objects never emit the C `main` trampoline and hide every
     // non-exported definition from the dynamic symbol table.
     bool shared_library = false;
+    // An empty triple selects the native program target.
+    std::string target_triple;
 };
 
 struct CodegenTimings {
@@ -128,6 +130,11 @@ public:
                                                   const std::string& lib_path,
                                                   std::string& error_out,
                                                   const std::vector<std::string>& extra_libs = {});
+
+    [[nodiscard]] static bool link_wasm(const std::vector<std::string>& obj_paths,
+                                        const std::string& out_path, std::string& error_out,
+                                        const CodegenOptions& opts,
+                                        const std::vector<std::string>& extra_libs = {});
 
     [[nodiscard]] const CodegenTimings& last_timings() const noexcept { return timings_; }
 

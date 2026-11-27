@@ -1,5 +1,6 @@
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/llvm_backend.hpp"
+#include "keel/common/target.hpp"
 #include "keel/frontend/lexer.hpp"
 #include "keel/frontend/parser.hpp"
 #include "keel/ir/lower.hpp"
@@ -25,14 +26,6 @@
 #define KEEL_GETPID getpid
 #endif
 
-extern "C" int64_t keel_backend_link_kir_ex(const char* kir_text, const char* out_exe_path,
-                                            const char* keep_obj_path, int64_t opt_level,
-                                            int64_t link_self_backend, const char* link_libraries,
-                                            int64_t verify_llvm, int64_t retain_debug_obj);
-extern "C" int64_t keel_backend_link_shared_kir_ex(const char* kir_text, const char* out_lib_path,
-                                                   const char* keep_obj_path, int64_t opt_level,
-                                                   int64_t link_self_backend, const char* link_libraries,
-                                                   int64_t verify_llvm, int64_t retain_debug_obj);
 extern "C" const char* keel_backend_last_timings_json(void);
 
 namespace {
@@ -341,6 +334,32 @@ bool has_global_symbol(const std::filesystem::path& object, std::string_view suf
     return false;
 }
 
+void test_wasm_cgu_cache(const std::filesystem::path& work) {
+    std::string kir = "KIR 2\nFN main i64\nRET (call part0)\nENDFN\n";
+    for (int i = 0; i < 16; ++i)
+        kir += "FN part" + std::to_string(i) + " i64\nRET (int 42)\nENDFN\n";
+    const auto native = build_kir(kir, work / "target-native", nullptr);
+    check(native.code == 0 && native.total >= 2 && native.misses == native.total,
+          "native CGUs populate the target-specific cache");
+    for (const auto triple : {keel::wasm32_target_triple, keel::wasm64_target_triple}) {
+        const auto path = (work / (std::string(triple) + ".wasm")).string();
+        const auto build = [&] {
+            return keel_backend_link_wasm_kir(kir.c_str(), path.c_str(), nullptr, 0,
+                                              triple.data(), 0, nullptr);
+        };
+        const auto cold = build();
+        const std::string cold_stats = keel_backend_last_timings_json();
+        check(cold == 0 && json_integer(cold_stats, "cgu_total") == native.total &&
+              json_integer(cold_stats, "cgu_misses") == native.total,
+              std::string(triple) + " links with zero cross-target hits");
+        const auto warm = build();
+        const std::string warm_stats = keel_backend_last_timings_json();
+        check(warm == 0 && json_integer(warm_stats, "cgu_hits") == native.total &&
+              read_text(path).starts_with(std::string_view("\0asm", 4)),
+              std::string(triple) + " links again from its own cached objects");
+    }
+}
+
 void test_kir_source_locations(const std::filesystem::path& work) {
     constexpr std::string_view kir = R"(KIR 2
 ; ordinary comments are ignored
@@ -483,6 +502,7 @@ int main() {
     test_kir_source_locations(work);
     test_host_entry_symbols(work);
     test_cgu_locations_key(work);
+    test_wasm_cgu_cache(work);
 
     const auto original = build_synthetic_kir(false);
     const auto mutated = build_synthetic_kir(true);
