@@ -1,6 +1,10 @@
 import assert from "node:assert/strict"
-import {readFileSync} from "node:fs"
+import {execFileSync} from "node:child_process"
+import {mkdtempSync, readFileSync, rmSync} from "node:fs"
+import {tmpdir} from "node:os"
+import {join} from "node:path"
 import test from "node:test"
+import {fileURLToPath} from "node:url"
 import {gzipSync} from "node:zlib"
 import {
   DIRTY_COMPOSITE, DIRTY_LAYOUT, DIRTY_PAINT, DIRTY_TREE,
@@ -78,14 +82,14 @@ class DOMNode {
     return child
   }
 
-  addEventListener(type, listener) {
-    ;(this.listeners[type] ??= []).push(listener)
+  addEventListener(type, listener, capture = false) {
+    ;(this.listeners[type] ??= []).push({listener, capture})
   }
 
-  removeEventListener(type, listener) {
+  removeEventListener(type, listener, capture = false) {
     const list = this.listeners[type]
     if (!list) return
-    const at = list.indexOf(listener)
+    const at = list.findIndex(entry => entry.listener === listener && entry.capture === capture)
     if (at >= 0) list.splice(at, 1)
   }
 
@@ -93,11 +97,17 @@ class DOMNode {
     event.target ??= this
     const path = []
     for (let node = this; node; node = node.parentNode) path.push(node)
-    for (const node of path) {
-      event.currentTarget = node
-      for (const listener of [...(node.listeners[event.type] ?? [])]) listener.call(node, event)
-      if (event.stopped) break
+    const notify = (nodes, capture) => {
+      for (const node of nodes) {
+        event.currentTarget = node
+        for (const entry of [...(node.listeners[event.type] ?? [])]) {
+          if (entry.capture === capture) entry.listener.call(node, event)
+        }
+        if (event.stopped) break
+      }
     }
+    notify([...path].reverse(), true)
+    if (!event.stopped) notify(event.bubbles ? path : [this], false)
     return !event.defaultPrevented
   }
 }
@@ -175,6 +185,10 @@ class DOMElement extends DOMNode {
   getAttribute(name) {
     name = String(name)
     return this.attributes.has(name) ? this.attributes.get(name) : null
+  }
+
+  getAttributeNames() {
+    return [...this.attributes.keys()]
   }
 
   hasAttribute(name) {
@@ -275,7 +289,7 @@ test("resume indexes SSR anchors and nodes without recreating the DOM", () => {
   assert.deepEqual(allNodes(root), before)
   assert.equal(state.rootRemounts, 0)
   assert.equal(state.mountOps, 0)
-  assert.equal(root.listeners.click.length, 1)
+  assert.deepEqual(Object.keys(root.listeners), [])
 })
 
 const rowStart = key => `<!--keel-row:${Buffer.from(key).toString("hex")}-->`
@@ -424,6 +438,83 @@ test("first event lazily loads one chunk and invokes the resolved callback once 
   assert.deepEqual(calls.at(-1), {structured: "payload"})
   assert.equal(state.rootRemounts, 0)
   assert.equal(structuredState.rootRemounts, 0)
+})
+
+test("exact events decode percent captures and register event types introduced by patches", async () => {
+  const root = parseHTML(`<main><!--k:1--><button data-keel-node="events"
+    data-keel-msg="legacy:go" data-keel-on-click="named:click:%7B%22name%22%3A%22caf%C3%A9%22%7D"
+    data-keel-on-input="named:input:42" data-keel-on-blur="named:blur:YWJj"
+    data-keel-on-focus="named:focus:%E0%A4%A">Go</button><!--/k:1--></main>`)
+  const calls = []
+  const loads = []
+  const state = resumeKeelRoot(root, {
+    loadChunk(chunk) {
+      loads.push(chunk)
+      return Object.fromEntries(["click", "input", "blur", "focus", "paint-ready"].map(type =>
+        [type, capture => calls.push([type, capture])]))
+    },
+  })
+  const button = state.nodes.get("events")
+  for (const type of ["click", "input", "blur", "focus"])
+    button.dispatchEvent(new KeelEvent(type, {bubbles: false}))
+  await settle()
+  assert.deepEqual(loads, ["named"])
+  assert.deepEqual(calls, [["click", {name: "café"}], ["input", 42], ["blur", "YWJj"]])
+
+  const inserted = parseHTML('<i data-keel-on-paint-ready="named:paint-ready:true"></i>')
+  applyMountBatch(state, [{op: OP_INSERT_NODE, slot: 1, node: inserted}])
+  inserted.dispatchEvent(new KeelEvent("paint-ready", {bubbles: false}))
+  await settle()
+  assert.deepEqual(calls.at(-1), ["paint-ready", true])
+})
+
+function emittedResumeFixture() {
+  const binary = process.env.KEEL_SSR_TEST_BINARY
+  if (binary) return execFileSync(binary, ["--emit-resume-fixture"], {encoding: "utf8"})
+  const work = mkdtempSync(join(tmpdir(), "keel-resume-"))
+  try {
+    const fixture = join(work, "view-ssr")
+    const cwd = fileURLToPath(new URL("../..", import.meta.url))
+    execFileSync(process.env.CXX ?? "c++", [
+      "-std=c++23", "-Iinclude", "src/view_backend/html_emitter.cpp",
+      "src/view_backend/view_hir.cpp", "tests/test_view_ssr_html.cpp", "-o", fixture,
+    ], {cwd})
+    return execFileSync(fixture, ["--emit-resume-fixture"], {encoding: "utf8"})
+  } finally {
+    rmSync(work, {recursive: true, force: true})
+  }
+}
+
+test("C++ SSR output resumes scoped rows, text, and exact event callbacks", async () => {
+  const root = parseHTML(emittedResumeFixture())
+  const calls = []
+  const state = resumeKeelRoot(root, {
+    loadChunk(chunk) {
+      return {
+        4294967296: (capture, event) => calls.push([chunk, event.type, capture]),
+        4294967297: (capture, event) => calls.push([chunk, event.type, capture]),
+      }
+    },
+  })
+  const listScope = ["74001"]
+  const firstKey = "id:42--!>"
+  const rowScope = key => [...listScope, "74002", [key], "84321"]
+  const first = state.nodes.get(84321, rowScope(firstKey))
+  const second = state.nodes.get(84321, rowScope("id:99"))
+  assert.deepEqual(Object.keys(root.listeners), ["click", "input"])
+  first.click()
+  first.dispatchEvent(new KeelEvent("input"))
+  await settle()
+  assert.deepEqual(calls, [["31", "click", "\"<>&':--!>"], ["32", "input", "static: café"]])
+
+  applyMountBatch(state, [
+    {op: OP_SET_TEXT, nodeId: 84321, scope: rowScope(firstKey), value: "patched"},
+    {op: OP_MOVE_NODE, slot: 74002, scope: listScope, key: firstKey, index: 1},
+  ])
+  assert.equal(first.textContent, "patched")
+  assert.equal(second.textContent, "other")
+  assert.deepEqual(first.parentNode.childNodes.filter(node => node.nodeType === 1), [second, first])
+  assert.equal(state.rootRemounts, 0)
 })
 
 test("all dirty tiers patch in place with exact counters and zero root remounts", () => {

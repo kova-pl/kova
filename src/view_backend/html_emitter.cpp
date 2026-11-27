@@ -621,17 +621,24 @@ private:
             require(events.emplace(event.event_id, &callback).second, "duplicate SSR event ID");
         }
         auto& html = builder.html;
+        std::set<std::string_view> names;
         for (const auto& [id, callback] : events) {
             const auto metadata = descriptors.extract(id);
-            const auto* descriptor = metadata.empty() ? nullptr : metadata.mapped();
-            if (id == events.begin()->first) {
-                html += " data-keel-event=\"" + number(id) + "\" data-keel-msg";
-            } else {
-                html += " data-keel-msg-" + number(id);
-            }
-            html += "=\"" + number(descriptor ? descriptor->chunk : 0) + ':' +
-                    number(callback->callback_id) + ':';
-            if (descriptor && !descriptor->capture.empty())
+            if (metadata.empty())
+                throw std::runtime_error("missing SSR DOM event name for event " + number(id));
+            const auto* descriptor = metadata.mapped();
+            const auto name = descriptor->event_name;
+            const auto is_letter = [](char ch) { return ch >= 'a' && ch <= 'z'; };
+            if (name.empty() || !is_letter(name.front()) ||
+                !std::ranges::all_of(name, [&](char ch) {
+                    return is_letter(ch) || (ch >= '0' && ch <= '9') || ch == '-';
+                }))
+                throw std::runtime_error("invalid SSR DOM event name for event " + number(id));
+            require(names.insert(name).second, "duplicate SSR DOM event name");
+            html += " data-keel-on-";
+            html += name;
+            html += "=\"" + number(descriptor->chunk) + ':' + number(callback->callback_id) + ':';
+            if (!descriptor->capture.empty())
                 emit_value(builder, HoleContext::Capture, descriptor->capture);
             html += '"';
         }

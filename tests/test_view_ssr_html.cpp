@@ -541,7 +541,7 @@ void test_css_string_safety() {
     rejects([&] { (void)compile_view_hir_to_ssr(hir, {.inline_critical_css = true}); });
 }
 
-void test_resumability() {
+void test_resumability(bool emit_fixture = false) {
     struct Item {
         keel_str_t key;
         keel_str_t label;
@@ -562,7 +562,8 @@ void test_resumability() {
         {55, 3, GermanString24, 8, offsetof(Item, key), 24},
         {55, 4, GermanString24, 8, offsetof(Item, label), 24}
     };
-    hir.callback_imports = {{UINT64_C(0x100000000), 450, CallbackRole::EventVoid, false, "open"}};
+    hir.callback_imports = {{UINT64_C(0x100000000), 450, CallbackRole::EventVoid, false, "open"},
+                            {UINT64_C(0x100000001), 451, CallbackRole::EventVoid, false, "change"}};
     hir.child_imports = {{700, 99, "package::child"}};
 
     auto root = node(10);
@@ -574,11 +575,11 @@ void test_resumability() {
     hidden.props = {prop(Text, literal("hidden"))};
     auto row = node(84321, PrimitiveKind::Text);
     rx(row, Text, {field(3)});
-    row.event_bindings = {{19, 0}, {20, 0}};
+    row.event_bindings = {{19, 0}, {20, 1}};
     hir.templates = {{500, {root}}, {501, {shown}}, {502, {hidden}}, {503, {row}}};
     const SsrEachKeyBinding key{{501, 74002}, {field(2)}};
-    const std::array messages{SsrEventBinding{{503, 84321}, 19, 31, {field(3)}},
-                              SsrEventBinding{{503, 84321}, 20, 32, {literal("static: capture")}}};
+    const std::array messages{SsrEventBinding{{503, 84321}, 19, 31, "click", {field(3)}},
+                              SsrEventBinding{{503, 84321}, 20, 32, "input", {literal("static: café")}}};
     const auto compiled = compile_view_hir_to_ssr(hir, {.each_keys = std::span(&key, 1), .events = messages});
     const SsrDataSource source{
         .read_field = [](void* context, const FieldImport& field, const SsrRowScope* row) noexcept
@@ -599,6 +600,10 @@ void test_resumability() {
     auto rows = source;
     rows.context = &context;
     auto html = render(compiled, rows);
+    if (emit_fixture) {
+        std::cout << html;
+        return;
+    }
     for (const auto id : {"74001", "74002", "74003", "84321"}) {
         const auto expected = id == "84321"sv ? 4u : 1u;
         check(occurrences(html, "<!--k:" + std::string(id) + "-->") == expected);
@@ -606,10 +611,11 @@ void test_resumability() {
     }
     const auto first_key = "<!--keel-row:69643a34322d2d213e-->"sv;
     const auto other_key = "<!--keel-row:69643a3939-->"sv;
-    const auto record = "data-keel-node=\"84321\" data-keel-event=\"19\" data-keel-msg=\"31:4294967296:%22%3c%3e%26%27%3a--%21%3e\""sv;
+    const auto record = "data-keel-node=\"84321\" data-keel-on-click=\"31:4294967296:%22%3c%3e%26%27%3a--%21%3e\""sv;
     check(html.find(first_key) < html.find(other_key));
     check(html.find(record) != html.npos);
-    check(html.find("data-keel-msg-20=\"32:4294967296:static%3a%20capture\"") != html.npos);
+    check(html.find("data-keel-on-input=\"32:4294967297:static%3a%20caf%c3%a9\"") != html.npos);
+    check(html.find("data-keel-msg") == html.npos);
     check(html.find("<!--k:74003--><em>linked child</em><!--/k:74003-->") != html.npos);
     check(html.find("--!>") == html.npos);
     std::swap(items[0], items[1]);
@@ -628,9 +634,12 @@ void test_resumability() {
     state.count = 0;
     html = render(compiled, rows);
     check(html.find("<!--k:74002--><!--/k:74002-->") != html.npos);
-    const auto default_event = compile_view_hir_to_ssr(hir);
-    state.count = 1;
-    check(render(default_event, rows).find("data-keel-msg=\"0:4294967296:\"") != html.npos);
+    rejects([&] { (void)compile_view_hir_to_ssr(hir, {.each_keys = std::span(&key, 1)}); });
+    for (const auto name : {""sv, "Input"sv, "input\" onclick=\"bad"sv, "click"sv}) {
+        auto invalid = messages;
+        invalid[1].event_name = name;
+        rejects([&] { (void)compile_view_hir_to_ssr(hir, {.events = invalid}); });
+    }
 }
 
 void test_streaming_budget() {
@@ -709,7 +718,11 @@ void test_streaming_budget() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--emit-resume-fixture") {
+        test_resumability(true);
+        return 0;
+    }
     test_static_css_and_ssg();
     test_atomic_class_collision();
     test_xss();

@@ -6,6 +6,7 @@ export const OP_SET_COMPOSITE = 0, OP_SET_PAINT = 1, OP_SET_TEXT = 2, OP_SET_ATT
 export const OP_REPLACE_SLOT = 4, OP_INSERT_NODE = 5, OP_MOVE_NODE = 6, OP_REMOVE_NODE = 7
 
 const unsafe = /^(?:__proto__|constructor|prototype)$/
+const eventPrefix = "data-keel-on-"
 const element = node => node?.nodeType === 1
 const children = node => Array.from(node.childNodes)
 const attr = (node, name) => node.getAttribute(name)
@@ -18,21 +19,19 @@ const count = (state, tier) => {
 }
 
 function parseCapture(text) {
-  const value = JSON.parse(text, (key, value) => {
+  return JSON.parse(text, (key, value) => {
     if (unsafe.test(key)) throw new Error()
     return value
   })
-  return value
 }
 
 function captureValue(text) {
   try {
-    JSON.parse(text)
-  } catch {
-    if (/^\s*[{[]/.test(text)) throw new Error()
+    return parseCapture(text)
+  } catch (error) {
+    if (!(error instanceof SyntaxError) || /^\s*[{[]/.test(text)) throw error
     return text
   }
-  return parseCapture(text)
 }
 
 function legacyCapture(text) {
@@ -47,11 +46,11 @@ function legacyCapture(text) {
   return captureValue(decoded)
 }
 
-async function dispatch(state, record, target, event) {
+async function dispatch(state, record, target, event, exact) {
   const [, chunk, callback, capture] =
     /^((?:keel:)?[^:\s\x00-\x1f]+):([\w$][\w$.\-]*)(?::([\s\S]*))?$/.exec(record.trim()) ?? []
   if (!chunk || unsafe.test(callback)) return
-  const value = capture ? legacyCapture(capture) : undefined
+  const value = capture ? (exact ? captureValue(decodeURIComponent(capture)) : legacyCapture(capture)) : undefined
   let pending = state.loading.get(chunk)
   if (!pending) {
     pending = Promise.resolve().then(() => state.options.loadChunk(chunk))
@@ -69,20 +68,21 @@ function listen(state, type) {
   const listener = event => {
     for (let node = event.target; node; node = node.parentNode) {
       if (element(node)) {
-        const record = attr(node, "data-keel-on-" + type) ?? attr(node, "data-keel-msg")
-        if (record) return dispatch(state, record, node, event).catch(() => {})
+        const exact = attr(node, eventPrefix + type)
+        const record = exact ?? attr(node, "data-keel-msg")
+        if (record !== null) return dispatch(state, record, node, event, exact !== null).catch(() => {})
       }
       if (node === state.root) break
     }
   }
-  state.root.addEventListener(type, listener)
+  state.root.addEventListener(type, listener, true)
   state.listeners.set(type, listener)
 }
 
 export function dispose(state) {
   if (!state || state.disposed) return
   state.disposed = true
-  for (const [type, listener] of state.listeners) state.root.removeEventListener(type, listener)
+  for (const [type, listener] of state.listeners) state.root.removeEventListener(type, listener, true)
   state.listeners.clear()
   state.loading.clear()
 }
@@ -170,6 +170,14 @@ function indexSubtree(state, nodes, scope) {
     if (element(node)) {
       const id = localId(node)
       if (id) state.entries.set(node, state.nodes.add(id, scope, node))
+      for (const name of node.getAttributeNames()) {
+        if (name === "data-keel-msg") {
+          for (const type of ["click", "input", "change", "submit", "keydown"]) listen(state, type)
+        } else if (name.startsWith(eventPrefix)) {
+          const type = name.slice(eventPrefix.length)
+          if (/^[a-z][a-z0-9-]*$/.test(type)) listen(state, type)
+        }
+      }
       indexSubtree(state, children(node), scope)
     }
   }
@@ -191,7 +199,6 @@ export function resumeKeelRoot(root, options = {}) {
   }
   state.dispose = () => dispose(state)
   indexSubtree(state, [root], [])
-  for (const type of ["click", "input", "change", "submit", "keydown"]) listen(state, type)
   return state
 }
 

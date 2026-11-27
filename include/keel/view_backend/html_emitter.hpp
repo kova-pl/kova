@@ -66,14 +66,15 @@ struct SsrEventBinding {
     SsrSlot node;
     uint32_t event_id = 0;
     uint32_t chunk = 0;
+    // Lowercase DOM event name, beginning with a letter.
+    std::string_view event_name;
     // A value serialized as UTF-8 or a canonical scalar, then percent-encoded.
     // An empty expression denotes an empty capture.
     std::vector<ExprInstruction> capture;
 };
 
-// Web-only metadata keyed by the slots in ViewHIR v1. Events without metadata
-// use chunk 0 and an empty capture. The lowest event ID uses data-keel-msg and
-// data-keel-event. Additional IDs use data-keel-msg-<event_id>.
+// Web-only metadata keyed by the slots in ViewHIR v1. Each event needs a DOM
+// name and is emitted as data-keel-on-<event_name>.
 struct SsrCompileOptions {
     std::span<const SsrAttributeBinding> web_attributes = {};
     std::span<const SsrStyleVariantBinding> style_variants = {};
