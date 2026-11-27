@@ -645,16 +645,6 @@ fn coerce_operand(st: CompilerState, list: i64, index: i64, pos: i64, expected: 
     set_last_ty(st, ivec_get(types, index))
     let site: String = "argument " ++ i64_text(index + 1) ++ " of `" ++ name ++ "`"
     let original: String = svec_get(values, index)
-    if get_last_ty(st) == -1 && str_eq(original, "(wrap none opt:i64)") {
-        if aggregate_kind(st, expected) != AGG_OPTION {
-            report_error_at(st, pos, "E0202", site ++ " requires an Option payload type for None")
-            return
-        }
-        svec_set(values, index, "(wrap none " ++ ty_to_kir(st, expected) ++ ")")
-        ivec_set(types, index, expected)
-        set_last_ty(st, expected)
-        return
-    }
     let resolved: String = resolve_numeric(st, original, expected)
     let value: String = coerce_value(st, pos, expected, resolved, site)
     if !str_eq(value, original) {
@@ -2923,6 +2913,15 @@ fn capture_borrowed_argument(st: CompilerState, pos: i64, operands: i64, expecte
         report_error_at(st, pos, "E0203", "`mut` argument requires a mutable binding or field place")
         return
     }
+    let binding = ivec_get(place, 0)
+    let qualifier = managed_ref_kind(st, var_type(st, binding))
+    if ivec_len(place) > 1 && qualifier != HIR_REF_NONE && qualifier != HIR_REF_MUT {
+        report_error_at(st, pos, modal_view_error(qualifier), "cannot borrow a field through a read-only reference")
+        return
+    }
+    if expected >= 0 && expected != get_last_ty(st) {
+        report_error_at(st, pos, "E0902", "a mutable borrow requires the exact parameter type")
+    }
     if read_state_cell(st.guard_depth) != 0 {
         report_error_at(st, pos, "E0845", "match guard cannot borrow a mutable argument")
     }
@@ -2980,7 +2979,7 @@ fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, arg
         let value = svec_get(values, index)
         let kir = ty_to_kir(st, ivec_get(types, index))
         let slot = new_temporary(st)
-        let is_receiver_place = index == 0 && str_ends_with(target, ".$place")
+        let is_receiver_place = index == 0 && source_has_extension(target, ".$place")
         if is_receiver_place {
             argument_values = argument_values ++ " " ++ value
         } else {
@@ -4485,11 +4484,13 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let id: i64 = lookup_var(st, name)
     flow_capture_assignment(st, id)
     record_closure_capture(st, id)
-    if id >= 0 && read_state_cell(st.closure_base) != 0 && id < read_state_cell(st.closure_base) {
+    let whole_binding: bool = peek_kind(st) != 46 && peek_kind(st) != 91
+    let modal_projection = id >= 0 && !whole_binding && modal_binding_downgraded(st, id) &&
+        modal_contains_writable(st, var_type(st, id))
+    if id >= 0 && !modal_projection && read_state_cell(st.closure_base) != 0 && id < read_state_cell(st.closure_base) {
         report_error_at(st, pos, "E0203", "cannot mutate `" ++ name ++
             "` inside a closure: captured variables are read-only snapshots unless owned or shared through an explicit cell or handle")
     }
-    let whole_binding: bool = peek_kind(st) != 46 && peek_kind(st) != 91
     if !whole_binding || op != 61 {
         flow_binding_event(st, id, 1, pos)
     }
