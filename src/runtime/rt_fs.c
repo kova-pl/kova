@@ -374,10 +374,15 @@ static void osfs_close(osfs_handle_t handle) {
     CloseHandle(handle);
 }
 
+static void osfs_load_proc(HMODULE module, const char* name, void* destination) {
+    FARPROC symbol = GetProcAddress(module, name);
+    memcpy(destination, &symbol, sizeof(symbol));
+}
+
 static wchar_t* osfs_canonical_path(osfs_handle_t handle) {
     DWORD capacity = GetFinalPathNameByHandleW(handle, NULL, 0, FILE_NAME_NORMALIZED);
-    if (!capacity || capacity > SIZE_MAX / sizeof(wchar_t)) return NULL;
-    wchar_t* path = malloc((size_t)capacity * sizeof(*path));
+    if (!capacity) return NULL;
+    wchar_t* path = calloc(capacity, sizeof(*path));
     if (!path) return NULL;
     DWORD len = GetFinalPathNameByHandleW(handle, path, capacity, FILE_NAME_NORMALIZED);
     if (len && len < capacity) return path;
@@ -398,9 +403,9 @@ static keel_io_err_t osfs_checked_type(osfs_handle_t handle, bool* is_dir) {
 static keel_io_err_t osfs_configure_root(keel_osfs_root_t* root, const char* path) {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     if (!ntdll) return KEEL_IO_OTHER;
-    root->create = (osfs_nt_create_t)GetProcAddress(ntdll, "NtCreateFile");
-    root->set_info = (osfs_nt_set_info_t)GetProcAddress(ntdll, "NtSetInformationFile");
-    root->error = (osfs_nt_error_t)GetProcAddress(ntdll, "RtlNtStatusToDosError");
+    osfs_load_proc(ntdll, "NtCreateFile", &root->create);
+    osfs_load_proc(ntdll, "NtSetInformationFile", &root->set_info);
+    osfs_load_proc(ntdll, "RtlNtStatusToDosError", &root->error);
     if (!root->create || !root->set_info || !root->error) return KEEL_IO_OTHER;
 
     int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
@@ -625,7 +630,8 @@ static bool osfs_entropy(uint64_t* value) {
     typedef BOOLEAN (WINAPI *osfs_random_fn_t)(PVOID, ULONG);
     HMODULE module = LoadLibraryExW(L"advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!module) return false;
-    osfs_random_fn_t random = (osfs_random_fn_t)GetProcAddress(module, "SystemFunction036");
+    osfs_random_fn_t random;
+    osfs_load_proc(module, "SystemFunction036", &random);
     bool ok = random && random(value, sizeof(*value));
     FreeLibrary(module);
     return ok;
