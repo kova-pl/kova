@@ -1,0 +1,251 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+import kinds
+import annotations
+import bmeta
+import comptime_vm
+import ui_view
+import std.collections.{Vec}
+
+// A catalog describes types. The host binds leaves to concrete InstanceKeys
+// when it expands a root into keel::dev::StateSchema.
+struct UiStateCatalog {
+    schemas: String,
+    fingerprint: String,
+}
+
+struct UiStateLayout {
+    width: i64,
+    align: i64,
+    fingerprint: String,
+    schema: String,
+}
+
+struct UiStateLayouts {
+    indices: i64,
+    entries: Vec[UiStateLayout],
+}
+
+fn ui_state_empty_catalog() -> UiStateCatalog {
+    return UiStateCatalog { schemas: "", fingerprint: "0" }
+}
+
+fn ui_state_round_up(offset: i64, align: i64) -> i64 {
+    return (offset + align - 1) / align * align
+}
+
+fn ui_state_enum_width(st: CompilerState, ty: i64) -> i64 {
+    let entry = aggregate_entry(st, ty)
+    let pos = ivec_get(entry, 0) - 1
+    if annotation_named(st, pos, "align") != 0 { return 0 }
+    let variants = member_types(st, ty)
+    let mut i = 0
+    while i < ivec_len(variants) {
+        if ivec_len(ivec_get(variants, i)) != 0 { return 0 }
+        i += 1
+    }
+    let repr = annotation_named(st, pos, "repr")
+    // The native default enum layout reserves 32 bytes after its i32 tag.
+    if repr == 0 { return 36 }
+    let mode = annotation_mode(st, repr)
+    if str_eq(mode, "u8") { return 1 }
+    if str_eq(mode, "u16") { return 2 }
+    if str_eq(mode, "u64") { return 0 }
+    return 4
+}
+
+fn ui_state_codec(st: CompilerState, ty: i64) -> i64 {
+    if aggregate_kind(st, ty) == AGG_ENUM && ui_state_enum_width(st, ty) > 0 { return 10 }
+    return ui_field_codec(st, ty)
+}
+
+fn ui_state_integer_bytes(bits: u64, width: i64) -> String {
+    let out = buf_new()
+    buf_push_byte(out, 91)
+    let mut i = 0
+    while i < width {
+        if i > 0 { buf_push_byte(out, 44) }
+        buf_push_str(out, i64_text(((bits >> ((8 * i) as u64)) & (255 as u64)) as i64))
+        i += 1
+    }
+    buf_push_byte(out, 93)
+    return buf_as_str(out)
+}
+
+fn ui_state_string_bytes(value: String) -> String {
+    let out = buf_new()
+    buf_push_byte(out, 91)
+    let mut i = 0
+    while i < str_len(value) {
+        if i > 0 { buf_push_byte(out, 44) }
+        buf_push_str(out, i64_text(str_at(value, i)))
+        i += 1
+    }
+    buf_push_byte(out, 93)
+    return buf_as_str(out)
+}
+
+fn ui_state_f64_bits(value: ComptimeValue) -> u64 {
+    let number = comptime_float_operand(value)
+    let sign = if str_starts_with(value.text, "-") { (1 as u64) << 63 } else { 0 as u64 }
+    let magnitude = if number < 0.0 { -number } else { number }
+    if magnitude == 0.0 { return sign }
+    let exponent = unsafe { ilogb(magnitude) }
+    if exponent < -1022 { return sign | (unsafe { scalbn(magnitude, 1074) } as u64) }
+    let significand = unsafe { scalbn(magnitude, 52 - exponent) } as u64
+    return sign | (((exponent + 1023) as u64) << 52) | (significand - 4503599627370496)
+}
+
+fn ui_state_is_nested(st: CompilerState, ty: i64) -> bool {
+    return is_struct_type(st, ty) && has_decl_flag(ivec_get(aggregate_entry(st, ty), 7), DECL_UI_STATE)
+}
+
+// Scalars use canonical little-endian bytes, strings use owned UTF-8, and
+// nested defaults override leaf defaults by field name. Signal handles are
+// runtime slot references, so a literal handle cannot provide a signal value.
+fn ui_state_default_bytes(st: CompilerState, pos: i64, value: ComptimeValue) -> String {
+    let codec = ui_state_codec(st, value.ty)
+    if codec == 8 { return ui_state_string_bytes(value.text) }
+    if codec == 6 { return ui_state_integer_bytes(ui_f32_bits(value.text) as u64, 4) }
+    if codec == 7 { return ui_state_integer_bytes(ui_state_f64_bits(value), 8) }
+    if codec > 0 && codec != 9 {
+        return ui_state_integer_bytes(value.bits as u64, ui_codec_width(codec))
+    }
+    if ui_state_is_nested(st, value.ty) && value.node >= 0 {
+        let names = member_names(st, value.ty)
+        let defaults = svec_new()
+        let mut i = 0
+        while i < svec_len(names) {
+            let bytes = ui_state_default_bytes(st, pos, comptime_elem_get(st, value.node, i))
+            let _field = svec_push(defaults, bmeta_quote(svec_get(names, i)) ++ ":" ++ bytes)
+            i += 1
+        }
+        return "{" ++ bmeta_join(defaults, ",") ++ "}"
+    }
+    report_error_at(st, pos, "E_UI_STATE_DEFAULT", "state default cannot be encoded as snapshot bytes")
+    return "null"
+}
+
+fn ui_state_field_default(st: CompilerState, ty: i64, info: i64) -> String {
+    let start = ivec_get(info, 1)
+    if start < 0 { return "null" }
+    let saved = cur_pos(st)
+    set_pos(st, start)
+    let vm = comptime_vm(st)
+    let pos = ivec_get(info, 0)
+    let value = comptime_expression(vm, comptime_frame(), 1, true, 0)
+    let coerced = comptime_coerce(vm, pos, ty, value)
+    set_pos(st, saved)
+    if read_state_cell(vm.failed) != 0 { return "null" }
+    return ui_state_default_bytes(st, pos, coerced)
+}
+
+fn ui_state_layout(st: CompilerState, layouts: UiStateLayouts, ty: i64) -> UiStateLayout {
+    let name = bmeta_qualified_type(st, ty)
+    let known = sym_index_find(layouts.indices, name)
+    if known >= 0 { return layouts.entries[known] }
+
+    let entry = aggregate_entry(st, ty)
+    let pos = ivec_get(entry, 0)
+    if bmeta_has_target_layout(st, entry) {
+        report_error_at(st, pos, "E_UI_STATE_LAYOUT", "`@state` requires a plain struct layout")
+        return UiStateLayout { width: 0, align: 1, fingerprint: "0", schema: "" }
+    }
+    let identity = bmeta_quote(name)
+    let layout = buf_new()
+    buf_push_str(layout, "keel.state_layout.v1:" ++ identity)
+    let fields = svec_new()
+    let types = member_types(st, ty)
+    let names = member_names(st, ty)
+    let infos = ivec_get(entry, 12)
+    let mut offset = 0
+    let mut struct_align = 1
+    let mut i = 0
+    while i < ivec_len(types) {
+        let member = ivec_get(types, i)
+        let info = ivec_get(infos, i)
+        let field_name = bmeta_quote(svec_get(names, i))
+        let codec = ui_state_codec(st, member)
+        let mut reference = ""
+        let mut dependency = ""
+        let mut width = ui_codec_width(codec)
+        let mut align = if codec == 9 { 4 } else if width > 8 { 8 } else { width }
+        let mut codec_json = i64_text(codec)
+        if codec == 10 {
+            width = ui_state_enum_width(st, member)
+            align = if width > 4 { 4 } else { width }
+        } else if codec == 0 {
+            if !ui_state_is_nested(st, member) {
+                report_error_at(st, ivec_get(info, 0), "E_UI_STATE_LAYOUT",
+                    "state field " ++ field_name ++ " has no snapshot codec for " ++ bmeta_type(st, member))
+                return UiStateLayout { width: 0, align: 1, fingerprint: "0", schema: "" }
+            }
+            let child = ui_state_layout(st, layouts, member)
+            if str_eq(child.schema, "") { return child }
+            reference = ",\"nested_type\":" ++ bmeta_quote(bmeta_qualified_type(st, member))
+            dependency = ",\"nested_fingerprint\":" ++ child.fingerprint
+            codec_json = "null"
+            width = child.width
+            align = child.align
+        }
+
+        offset = ui_state_round_up(offset, align)
+        let descriptor = "{\"declaring_type\":" ++ identity ++ ",\"field_name\":" ++ field_name ++
+            ",\"codec_id\":" ++ codec_json ++ ",\"offset\":" ++ i64_text(offset) ++
+            ",\"width\":" ++ i64_text(width) ++ ",\"align\":" ++ i64_text(align) ++ reference
+        buf_push_str(layout, descriptor ++ dependency ++ "}")
+        let _field = svec_push(fields, descriptor ++ ",\"is_signal\":" ++ bmeta_bool(codec == 9) ++
+            ",\"required\":true,\"has_default\":" ++ bmeta_bool(ivec_get(info, 1) >= 0) ++
+            ",\"default_value\":" ++ ui_state_field_default(st, member, info) ++ "}")
+        offset += width
+        if align > struct_align { struct_align = align }
+        i += 1
+    }
+
+    let width = ui_state_round_up(offset, struct_align)
+    let fingerprint = ui_hex_u64(bmeta_fingerprint(buf_as_str(layout)))
+    let schema = "{\"declaring_type\":" ++ identity ++ ",\"state_layout_fingerprint\":" ++ fingerprint ++
+        ",\"width\":" ++ i64_text(width) ++ ",\"align\":" ++ i64_text(struct_align) ++
+        ",\"fields\":[" ++ bmeta_join(fields, ",") ++ "]}"
+    let result = UiStateLayout { width: width, align: struct_align, fingerprint: fingerprint, schema: schema }
+    let index = layouts.entries.len()
+    layouts.entries.push(result)
+    sym_index_insert(layouts.indices, name, index)
+    return result
+}
+
+fn ui_state_catalog(st: CompilerState) -> UiStateCatalog {
+    let types = read_state_cell(st.ui_state_types)
+    if types == 0 || error_count(st) != 0 { return ui_state_empty_catalog() }
+    let layouts = UiStateLayouts { indices: sym_index_new(), entries: Vec[UiStateLayout].new() }
+    let names = svec_new()
+    let mut i = 0
+    while i < ivec_len(types) {
+        let ty = ivec_get(types, i)
+        let _layout = ui_state_layout(st, layouts, ty)
+        bmeta_insert(names, bmeta_qualified_type(st, ty))
+        i += 1
+    }
+    if error_count(st) != 0 { return ui_state_empty_catalog() }
+
+    let schemas = svec_new()
+    let hashes = svec_new()
+    i = 0
+    while i < svec_len(names) {
+        let index = sym_index_find(layouts.indices, svec_get(names, i))
+        let layout = layouts.entries[index]
+        let _schema = svec_push(schemas, layout.schema)
+        let _hash = svec_push(hashes, layout.fingerprint)
+        i += 1
+    }
+    let abi = 65536 + configured_pointer_width(st) / 8
+    let fingerprint = bmeta_fingerprint("keel.state_catalog.v1:" ++ i64_text(abi) ++ ":" ++ bmeta_join(hashes, ","))
+    return UiStateCatalog { schemas: "[" ++ bmeta_join(schemas, ",") ++ "]", fingerprint: ui_hex_u64(fingerprint) }
+}
+
+fn ui_state_metadata(catalog: UiStateCatalog) -> String {
+    if str_eq(catalog.schemas, "") { return "" }
+    return ",\"state_layout_fingerprint\":" ++ catalog.fingerprint ++ ",\"ui_state_schemas\":" ++ catalog.schemas
+}
