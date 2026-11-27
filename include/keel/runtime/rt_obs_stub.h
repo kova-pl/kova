@@ -231,6 +231,12 @@ typedef struct {
     uint16_t shards, entities, events, build_id_bytes;
 } keel_obs_evidence_header_t;
 
+enum {
+    KEEL_OBS_SHARD_IN_SYSTEMSTACK = 1u,
+    KEEL_OBS_SHARD_STALE = 2u,
+    KEEL_OBS_SHARD_MISSED_SLOTS = 4u,
+};
+
 typedef struct {
     uint32_t worker_id, epoch;
     uint64_t running_since_mono_ns;

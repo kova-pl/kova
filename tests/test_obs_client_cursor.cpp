@@ -20,7 +20,39 @@
 #ifndef _WIN32
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
+#endif
+
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#elif defined(KEEL_TEST_WRAP_CALLOC)
+extern "C" void* __real_calloc(std::size_t count, std::size_t size);
+#endif
+
+#if defined(__APPLE__) || defined(KEEL_TEST_WRAP_CALLOC)
+static thread_local bool record_calloc_size = false;
+static thread_local std::size_t last_calloc_size = 0;
+static thread_local std::size_t fail_calloc_size = 0;
+static thread_local bool calloc_failed = false;
+
+#ifdef __APPLE__
+extern "C" void* calloc(std::size_t count, std::size_t size) {
+#else
+extern "C" void* __wrap_calloc(std::size_t count, std::size_t size) {
+#endif
+    if (record_calloc_size) last_calloc_size = count * size;
+    if (fail_calloc_size && count * size == fail_calloc_size) {
+        fail_calloc_size = 0;
+        calloc_failed = true;
+        return nullptr;
+    }
+#ifdef __APPLE__
+    return malloc_zone_calloc(malloc_default_zone(), count, size);
+#else
+    return __real_calloc(count, size);
+#endif
+}
 #endif
 
 namespace {
@@ -311,6 +343,16 @@ Credentials fixture_credentials() {
     return credentials;
 }
 
+std::uint64_t monotonic_ns() {
+#ifdef _WIN32
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+#else
+    timespec ts{};
+    check(::clock_gettime(CLOCK_MONOTONIC, &ts) == 0, "cannot read monotonic clock");
+    return std::uint64_t(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+#endif
+}
+
 Event event(std::uint64_t time, std::uint64_t entity, std::uint64_t request,
             EventKind kind, std::uint64_t peer, std::uint64_t gen, std::uint64_t interval = 0) {
     return {time, entity, request, 1, 4, 0, static_cast<std::uint16_t>(kind), 0, {peer, gen, interval}};
@@ -362,9 +404,15 @@ public:
     Evidence evidence;
     std::size_t calls = 0;
     std::size_t opens = 0;
+    std::size_t closes = 0;
+    std::optional<std::uint64_t> lease_deadline;
+    bool expire_on_reply = false;
     bool raw_stub = false;
+    keel_ws_sched_t* snapshot_scheduler = nullptr;
     bool wrong_request_id = false;
     std::uint32_t poll_count = 0;
+    std::uint32_t fail_poll_at = 0;
+    std::uint32_t corrupt_poll_at = 0;
 
     std::optional<std::size_t> exchange(Bytes request, std::span<std::byte> reply) override {
         ++calls;
@@ -381,6 +429,14 @@ public:
         switch (frame->opcode) {
             case Opcode::overview:
                 check(args.size() == 64, "bad overview request size");
+                if (snapshot_scheduler) {
+                    std::uint32_t length = 0;
+                    status = static_cast<Status>(keel_ws_sched_obs_snapshot(snapshot_scheduler, KEEL_OBS_OP_OVERVIEW,
+                        0, 0, reinterpret_cast<const std::uint8_t*>(credentials.build_id.data()),
+                        reinterpret_cast<std::uint8_t*>(payload.data()), &length));
+                    size = length;
+                    break;
+                }
                 if (raw_stub) {
                     put(std::span(payload), 20, std::uint32_t(1));
                     size = 24;
@@ -407,7 +463,8 @@ public:
                       le<std::uint32_t>(args, 92) == 2 && args[96] == std::byte{2} &&
                       args[112] == std::byte{13}, "OpenLease payload disagrees with stub");
                 put(std::span(payload), 0, lease_id);
-                put(std::span(payload), 8, std::uint64_t(100'000'000'000));
+                if (!lease_deadline) lease_deadline = monotonic_ns() + le<std::uint64_t>(args, 80);
+                put(std::span(payload), 8, expire_on_reply ? monotonic_ns() : *lease_deadline);
                 size = 16;
                 break;
             }
@@ -438,19 +495,26 @@ public:
                       le<std::uint32_t>(args, 72) == 0 && le<std::uint32_t>(args, 76) == 16,
                       "bad runtime ring poll");
                 ++poll_count;
+                if (poll_count == fail_poll_at) return std::nullopt;
                 put(std::span(payload), 4, std::uint32_t(3));
                 size = 8;
                 status = Status::partial;
-                if (poll_count == 1) {
-                    put(std::span(payload), 0, std::uint32_t(1));
+                if (poll_count == 1 || poll_count == corrupt_poll_at) {
+                    put(std::span(payload), 0, std::uint32_t(2));
                     put(std::span(payload), 8, std::uint64_t(100));
                     put(std::span(payload), 16, std::uint64_t(202));
                     put(std::span(payload), 24, tag);
                     put(std::span(payload), 32, std::uint32_t(1));
-                    size += 64;
+                    put(std::span(payload), 72, std::uint64_t(101));
+                    put(std::span(payload), 80, std::uint64_t(203));
+                    put(std::span(payload), 88, tag + 1);
+                    put(std::span(payload), 96, std::uint32_t(1));
+                    if (poll_count == corrupt_poll_at) put(std::span(payload), 104, std::uint32_t(1));
+                    size += 2 * 64;
                 }
                 break;
             case Opcode::close_lease:
+                ++closes;
                 check(args.size() == 72 && le<std::uint64_t>(args, 64) == lease_id,
                       "bad CloseLease payload");
                 break;
@@ -463,6 +527,72 @@ public:
 private:
     std::filesystem::path audit_;
 };
+
+#if defined(__APPLE__) || defined(KEEL_TEST_WRAP_CALLOC)
+void test_missed_observation_slot() {
+    auto* calibration = keel_ws_sched_create(1, 1);
+    check(calibration != nullptr, "scheduler calibration setup failed");
+    // The first registry block is the last allocation on this spawn path.
+    record_calloc_size = true;
+    const auto baseline = keel_ws_sched_spawn(calibration, [](void*) {}, nullptr);
+    record_calloc_size = false;
+    keel_ws_sched_destroy(calibration);
+    check(baseline == KEEL_SPAWN_OK && last_calloc_size > 0, "could not identify the registry allocation");
+
+    TempDirectory temp;
+    const auto audit = temp.path / "audit.jsonl";
+    Peer peer(audit);
+    Client client(peer, fixture_credentials(), audit);
+    auto* scheduler = keel_ws_sched_create(1, 2);
+    check(scheduler != nullptr, "scheduler setup failed");
+    auto* worker = keel_ws_sched_obs_worker(scheduler, 0);
+    std::atomic<unsigned> entered = 0;
+    Parked untracked{.site = 123, .entered = &entered};
+    Parked tracked{.site = 456, .entered = &entered};
+    fail_calloc_size = last_calloc_size;
+    const auto admission = keel_ws_sched_spawn(scheduler, park_task, &untracked);
+    check(calloc_failed && admission == KEEL_SPAWN_OK &&
+          keel_sched_obs_summary(worker, 0, 0, 0).missed_slots == 1,
+          "registry allocation failure rejected admission or was not counted");
+    check(keel_ws_sched_spawn(scheduler, park_task, &tracked) == KEEL_SPAWN_OK,
+          "scheduler did not recover registry allocation for a later admission");
+    wait_for([&] {
+        keel_ws_worker_stats_t stats{};
+        return entered.load(std::memory_order_acquire) == 2 &&
+               keel_ws_sched_worker_stats(scheduler, 0, &stats) && stats.sleeping;
+    }, "tasks did not park after registry allocation failure");
+
+    peer.snapshot_scheduler = scheduler;
+    const auto overview = client.overview(2048);
+    const auto json = inspect(overview, 2048);
+    const auto& missing = json.at("coverage").at("missing").items();
+    const auto& candidates = json.at("data").at("candidates").items();
+    check(overview.status == Status::partial && missing.size() == 1 &&
+          missing.front().text() == "scheduler_snapshot" && candidates.size() == 1 &&
+          candidates.front().at("last_site_id").number<unsigned>() == tracked.site,
+          "snapshot did not report the missed task or lost the tracked task");
+    keel_waker_wake(untracked.waker);
+    keel_waker_wake(tracked.waker);
+    keel_ws_sched_destroy(scheduler);
+    keel_waker_release(untracked.waker);
+    keel_waker_release(tracked.waker);
+
+    auto* local = keel_local_sched_create(1);
+    check(local != nullptr, "local scheduler setup failed");
+    bool ran = false;
+    calloc_failed = false;
+    fail_calloc_size = last_calloc_size;
+    const auto local_admission = keel_local_sched_spawn(local, [](void* arg) {
+        keel_coro_yield();
+        *static_cast<bool*>(arg) = true;
+    }, &ran);
+    check(calloc_failed && local_admission == KEEL_SPAWN_OK &&
+          keel_sched_obs_summary(keel_local_sched_obs_worker(local), 0, 0, 0).missed_slots == 1,
+          "local scheduler rejected or failed to report the untracked task");
+    check(keel_local_sched_wait_idle(local, 0) && ran, "untracked local task did not resume after yielding");
+    keel_local_sched_destroy(local);
+}
+#endif
 
 void test_funnel() {
     TempDirectory temp;
@@ -557,6 +687,10 @@ void test_budget() {
     std::size_t samples = inspect(page, budget).at("data").at("correlated").items().size();
     while (!page.cursor.empty()) {
         page = client.causal_slice(lease_id, tag, budget * 100, page.cursor);
+        if (page.status == Status::denied) {
+            check(page.json.empty(), "exhausted cumulative budget emitted a continuation");
+            break;
+        }
         const auto json = inspect(page, budget - total);
         check(json.at("coverage").at("window").at("start_mono_ns").number<unsigned>() == 100 &&
               json.at("coverage").at("window").at("end_mono_ns").number<unsigned>() == 10'000,
@@ -573,6 +707,44 @@ void test_budget() {
           "replayed cursor or restarted slice reset the original budget");
 }
 
+void test_smaller_continuation_cap() {
+    TempDirectory temp;
+    const auto audit = temp.path / "audit.jsonl";
+    Peer peer(audit);
+    peer.evidence.shards.clear();
+    peer.evidence.dropped = 0;
+    peer.evidence.events = {event(100, 999, tag, static_cast<EventKind>(10), 0, 0)};
+    for (unsigned index = 0; index < 35; ++index) {
+        peer.evidence.events.push_back(event(101 + index, 900 + index, tag + 1,
+                                             static_cast<EventKind>(10), 0, 0));
+    }
+    Client client(peer, fixture_credentials(), audit);
+    check(client.open_lease({10, instructions}, 20'000, key).status == Status::ok, "lease setup failed");
+    constexpr std::size_t budget = 10'000;
+    const auto first = client.causal_slice(lease_id, tag, budget);
+    const auto first_json = inspect(first, budget);
+    const auto& rows = first_json.at("data").at("correlated");
+    check(rows.items().size() == 32 && !first.cursor.empty(), "fixture did not leave three rows pending");
+    const auto row_size = rows.items().front().source.size();
+    // Match a two-row terminal response but leave too little room for its cursor.
+    const auto two_row_cap = first.tokens_used - 30 * (row_size + 1) - 7;
+    const auto second = client.causal_slice(lease_id, tag, two_row_cap, first.cursor);
+    const auto second_json = inspect(second, two_row_cap);
+    const auto& resumed = second_json.at("data").at("correlated").items();
+    check(resumed.size() == 1 && resumed.front().at("entity_id").number<unsigned>() == 932 &&
+          !second.cursor.empty(), "smaller continuation cap discarded pending evidence");
+
+    const auto blocked = client.causal_slice(lease_id, tag, two_row_cap - row_size - 1, second.cursor);
+    check(blocked.status == Status::denied && blocked.json.empty(), "terminal truncation consumed the cursor");
+    const auto last = client.causal_slice(lease_id, tag, budget, second.cursor);
+    const auto last_json = inspect(last, budget - first.tokens_used - second.tokens_used);
+    const auto& remaining = last_json.at("data").at("correlated").items();
+    check(last.cursor.empty() && remaining.size() == 2 &&
+          remaining[0].at("entity_id").number<unsigned>() == 933 &&
+          remaining[1].at("entity_id").number<unsigned>() == 934,
+          "retry lost or repeated rows after an undersized continuation");
+}
+
 void test_audit_denial() {
     TempDirectory temp;
     Peer peer(temp.path);
@@ -580,6 +752,25 @@ void test_audit_denial() {
     const auto denied = client.open_lease({10, instructions}, 1000, key);
     check(denied.status == Status::denied && peer.opens == 0 && peer.calls == 0 &&
           denied.json.find("audit_log") != std::string::npos, "unwritable audit sink issued a lease");
+}
+
+void test_expired_lease_reply() {
+    TempDirectory temp;
+    const auto audit = temp.path / "audit.jsonl";
+    Peer peer(audit);
+    Client client(peer, fixture_credentials(), audit);
+    check(client.open_lease({10, instructions}, 20'000, key).status == Status::ok, "lease setup failed");
+    peer.lease_deadline = monotonic_ns() + 2'000'000'000;
+    const auto replay = client.open_lease({10, instructions}, 20'000, key);
+    check(replay.status == Status::ok &&
+          inspect(replay, 2048).at("guardrails").at("ttl_remaining_ms").number<unsigned>() <= 2000,
+          "idempotent replay ignored the returned deadline");
+    peer.expire_on_reply = true;
+    check(client.open_lease({10, instructions}, 20'000, key).status == Status::expired && peer.closes == 1,
+          "expired lease reply did not trigger a close");
+    const auto calls = peer.calls;
+    check(client.causal_slice(lease_id, tag, 2048).status == Status::expired && peer.calls == calls,
+          "expired lease reply left the lease usable");
 }
 
 void test_stub_ring_fallback() {
@@ -604,7 +795,83 @@ void test_stub_ring_fallback() {
           "client accepted an unrelated response");
 }
 
+void test_stub_ring_poll_failure() {
+    for (const bool malformed : {false, true}) {
+        TempDirectory temp;
+        const auto audit = temp.path / "audit.jsonl";
+        Peer peer(audit);
+        peer.raw_stub = true;
+        if (malformed) peer.corrupt_poll_at = 2;
+        else peer.fail_poll_at = 2;
+        Client client(peer, fixture_credentials(), audit);
+        check(client.open_lease({10, instructions}, 20'000, key).status == Status::ok, "stub lease failed");
+        const auto slice = client.causal_slice(lease_id, tag, 2048);
+        const auto json = inspect(slice, 2048);
+        const auto& coverage = json.at("coverage");
+        const auto& samples = json.at("data").at("correlated").items();
+        check(slice.status == Status::partial && peer.poll_count == 2 &&
+              coverage.at("missing").items().front().text() == "event_history" &&
+              coverage.at("dropped").number<unsigned>() == 3 &&
+              coverage.at("window").at("start_mono_ns").number<unsigned>() == 100 &&
+              coverage.at("window").at("end_mono_ns").number<unsigned>() == 101 &&
+              samples.size() == 1 && samples.front().at("entity_id").number<unsigned>() == 203,
+              "ring poll failure lost a validated page or exposed corrupt evidence");
+    }
+}
+
 #ifndef _WIN32
+void test_half_open_lease() {
+    TempDirectory temp;
+    const auto socket = temp.path / "obs.sock";
+    const auto credentials = fixture_credentials();
+    constexpr auto probe_window = 500ms;
+    keel_obs_config_t config{};
+    std::memcpy(config.auth.build_id, credentials.build_id.data(), credentials.build_id.size());
+    std::memcpy(config.auth.token, credentials.token.data(), credentials.token.size());
+    config.worker_count = 1;
+    config.ring_capacity = 16;
+    config.attempts_per_worker = 32;
+    config.page_units_per_worker = 64;
+    config.probe_units = 8;
+    config.soft_pressure = 2;
+    config.hard_pressure = 4;
+    config.max_ttl_ns = 15'000'000'000;
+    config.budget_window_ns = 1'000'000;
+    config.cooldown_ns = 1'000'000;
+    config.probe_window_ns = std::chrono::nanoseconds(probe_window).count();
+    std::unique_ptr<keel_obs_stub_t, decltype(&keel_obs_destroy)> stub(keel_obs_init(&config), keel_obs_destroy);
+    check(stub && keel_obs_listen(stub.get(), socket.c_str()) >= 0, "half-open UDS setup failed");
+    check(keel_obs_health(stub.get(), config.hard_pressure) == KEEL_OBS_OPEN, "breaker did not open");
+    wait_for([&] { return keel_obs_health(stub.get(), 0) == KEEL_OBS_HALF_OPEN; }, "breaker did not enter half-open");
+    std::jthread server([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            if (keel_obs_serve_once(stub.get()) != 0) std::this_thread::sleep_for(1ms);
+        }
+    });
+
+    UnixTransport transport(socket.string());
+    Client client(transport, credentials, temp.path / "audit.jsonl");
+    const auto lease = client.open_lease({KEEL_OBS_TASK_PARK, instructions}, 10'000, key);
+    const auto ttl = inspect(lease, 2048).at("guardrails").at("ttl_remaining_ms").number<unsigned>();
+    check(lease.status == Status::ok && ttl > 0 && ttl <= probe_window.count(),
+          "client ignored the real stub's half-open deadline");
+    const auto expires_by = Clock::now() + probe_window;
+    keel_obs_event_rec_t sample{};
+    sample.site_id = KEEL_OBS_TASK_PARK;
+    sample.generation = 1;
+    sample.entity_id = 123;
+    sample.request_tag = tag;
+    check(keel_obs_emit(stub.get(), 0, sample) == KEEL_OBS_EMIT_RECORDED, "probe did not record an event");
+    const auto slice = client.causal_slice(lease.lease_id, tag, 2048);
+    const auto json = inspect(slice, 2048);
+    check(slice.status == Status::partial &&
+          json.at("coverage").at("window").at("start_mono_ns").number<std::uint64_t>() > 0,
+          "half-open lease did not populate the ring cache");
+    std::this_thread::sleep_until(expires_by);
+    check(client.causal_slice(lease.lease_id, tag + 1, 2048).status == Status::expired,
+          "cached ring evidence escaped the half-open deadline");
+}
+
 void test_uds() {
     TempDirectory temp;
     auto path = (temp.path / "obs.sock").string();
@@ -735,11 +1002,18 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
         {"wire framing", test_wire},
         {"scheduler cursor and generation reuse", test_cursor},
         {"stalled worker summary", test_stale_worker},
+#if defined(__APPLE__) || defined(KEEL_TEST_WRAP_CALLOC)
+        {"scheduler admission with observation allocation failure", test_missed_observation_slot},
+#endif
         {"progressive disclosure and causal edges", test_funnel},
         {"complete and cumulative token budget", test_budget},
+        {"smaller continuation token cap", test_smaller_continuation_cap},
         {"fail-closed audit", test_audit_denial},
+        {"expired lease reply and replay", test_expired_lease_reply},
         {"runtime ring poll fallback", test_stub_ring_fallback},
+        {"runtime ring poll failure preserves evidence", test_stub_ring_poll_failure},
 #ifndef _WIN32
+        {"half-open lease deadline over UDS", test_half_open_lease},
         {"local UDS framing", test_uds},
 #endif
     };

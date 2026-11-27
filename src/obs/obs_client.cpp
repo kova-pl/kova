@@ -21,6 +21,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -193,7 +194,22 @@ std::optional<std::size_t> UnixTransport::exchange(Bytes request, MutableBytes r
 
 namespace {
 
-using MonoClock = std::chrono::steady_clock;
+struct MonoClock {
+    using time_point = std::chrono::time_point<MonoClock, std::chrono::nanoseconds>;
+
+    static time_point now() {
+#ifdef _WIN32
+        return time_point(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()));
+#else
+        // AF_UNIX peers share the stub's CLOCK_MONOTONIC epoch. In particular,
+        // steady_clock can use CLOCK_MONOTONIC_RAW on Darwin.
+        timespec ts{};
+        if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return time_point::max();
+        return time_point(std::chrono::seconds(ts.tv_sec) + std::chrono::nanoseconds(ts.tv_nsec));
+#endif
+    }
+};
 constexpr std::size_t evidence_header_size = 32;
 constexpr std::size_t shard_size = 24;
 constexpr std::size_t entity_size = KEEL_OBS_ENTITY_WIRE_BYTES;
@@ -273,9 +289,12 @@ std::optional<Evidence> decode_evidence(Bytes bytes) {
         shard.running_since_mono_ns = in.get<std::uint64_t>();
         shard.last_site_id = in.get<std::uint32_t>();
         const auto flags = in.get<std::uint32_t>();
-        if (flags > 3) return std::nullopt;
-        shard.in_systemstack = (flags & 1) != 0;
-        shard.stale = (flags & 2) != 0;
+        constexpr std::uint32_t valid_shard_flags = KEEL_OBS_SHARD_IN_SYSTEMSTACK |
+            KEEL_OBS_SHARD_STALE | KEEL_OBS_SHARD_MISSED_SLOTS;
+        if (flags & ~valid_shard_flags) return std::nullopt;
+        shard.in_systemstack = (flags & KEEL_OBS_SHARD_IN_SYSTEMSTACK) != 0;
+        shard.stale = (flags & KEEL_OBS_SHARD_STALE) != 0;
+        shard.missed_slots = (flags & KEEL_OBS_SHARD_MISSED_SLOTS) != 0;
         result.shards.push_back(shard);
     }
     for (std::size_t i = 0; i < entities; ++i) {
@@ -374,6 +393,9 @@ Response render(const Envelope& envelope, std::string_view data, std::string_vie
                              ",\"last_site\":" + std::to_string(shard.last_site_id) +
                              ",\"in_systemstack\":" + (shard.in_systemstack ? "true}" : "false}"));
             if (shard.stale) missing.push_back(quote("worker:" + std::to_string(shard.worker_id)));
+        }
+        if (std::ranges::any_of(evidence->shards, &Shard::missed_slots)) {
+            missing.emplace_back("\"scheduler_snapshot\"");
         }
         if (evidence->dropped) missing.emplace_back("\"ring_history\"");
     }
@@ -493,7 +515,10 @@ std::optional<std::size_t> encode_evidence(const Evidence& evidence, MutableByte
         writer.put(shard.epoch);
         writer.put(shard.running_since_mono_ns);
         writer.put(shard.last_site_id);
-        writer.put(static_cast<std::uint32_t>((shard.in_systemstack ? 1 : 0) | (shard.stale ? 2 : 0)));
+        writer.put(static_cast<std::uint32_t>(
+            (shard.in_systemstack ? KEEL_OBS_SHARD_IN_SYSTEMSTACK : 0u) |
+            (shard.stale ? KEEL_OBS_SHARD_STALE : 0u) |
+            (shard.missed_slots ? KEEL_OBS_SHARD_MISSED_SLOTS : 0u)));
     }
     for (const auto& entity : evidence.entities) {
         writer.put(entity.entity_id);
@@ -776,7 +801,7 @@ struct Client::Impl {
     std::uint32_t remaining_ms(const Lease* lease) const {
         if (!lease || lease->expires == MonoClock::time_point::max()) return 0;
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(lease->expires - MonoClock::now());
-        return static_cast<std::uint32_t>(std::max<std::int64_t>(remaining.count(), 0));
+        return static_cast<std::uint32_t>(std::clamp<std::int64_t>(remaining.count(), 0, UINT32_MAX));
     }
 
     Response page(Slice& slice, std::uint64_t lease_id, std::uint32_t ttl,
@@ -878,7 +903,6 @@ Response Client::open_lease(LeasePlan plan, std::uint32_t ttl_ms,
     if (!ttl_ms || !plan.site_id || plan.instructions.empty() || plan.instructions.size() > 32) {
         return self.failure(Status::bad_request, lease_reply_budget, "lease_plan");
     }
-    const auto started = MonoClock::now();
     const auto ts = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     const auto record = "{\"schema_version\":1,\"action\":\"open_lease\",\"unix_ms\":" +
@@ -904,6 +928,7 @@ Response Client::open_lease(LeasePlan plan, std::uint32_t ttl_ms,
         writer.put(insn.field_idx);
         writer.put(std::bit_cast<std::uint64_t>(insn.imm));
     }
+    const auto sent = MonoClock::now();
     const auto remote = self.call(Opcode::open_lease, Bytes(args).first(writer.offset));
     if (remote.status != Status::ok || remote.payload.size() != 16 ||
         !load_le<std::uint64_t>(remote.payload, 0)) {
@@ -911,14 +936,21 @@ Response Client::open_lease(LeasePlan plan, std::uint32_t ttl_ms,
                             lease_reply_budget, "lease");
     }
     const auto id = load_le<std::uint64_t>(remote.payload, 0);
-    auto [lease, created] = self.leases.try_emplace(id);
-    if (created || lease->second.expires == MonoClock::time_point::max()) {
-        lease->second.expires = started + std::chrono::milliseconds(ttl_ms);
-    }
-    if (expired(&lease->second)) {
+    const auto server_expires = load_le<std::uint64_t>(remote.payload, 8);
+    auto& lease = self.leases.try_emplace(id).first->second;
+    constexpr auto max_deadline_ns = MonoClock::time_point::max().time_since_epoch().count() - 1;
+    lease.expires = MonoClock::time_point(std::chrono::nanoseconds(
+        std::min<std::uint64_t>(server_expires, max_deadline_ns)));
+    if (lease.expires <= sent || expired(&lease)) {
+        std::array<std::byte, auth_size + 8> close_args;
+        self.authenticated(close_args).put(id);
+        self.call(Opcode::close_lease, close_args);
+        lease.closed = true;
+        lease.slices.clear();
+        lease.ring_capture.reset();
         return self.failure(Status::expired, lease_reply_budget, "lease");
     }
-    return render({self.build_id, Status::ok, nullptr, {}, self.remaining_ms(&lease->second),
+    return render({self.build_id, Status::ok, nullptr, {}, self.remaining_ms(&lease),
                    "unknown", id}, "{\"lease_id\":" + std::to_string(id) + "}");
 }
 
@@ -996,33 +1028,53 @@ std::optional<Slice> Client::Impl::ring_slice(std::uint64_t lease_id, Status& st
     slice.status = Status::partial;
     slice.missing = "scheduler_snapshot";
     std::uint32_t pages = 0;
+    bool accepted_page = false;
     for (std::uint32_t worker = 0; worker < worker_count && pages < max_ring_pages; ++worker) {
         store_le(MutableBytes(args), auth_size + 8, worker);
         store_le(MutableBytes(args), auth_size + 12, ring_page_limit);
         std::uint32_t dropped = 0;
+        std::optional<Status> poll_error;
         do {
             ++pages;
             auto reply = call(Opcode::poll_ring, args);
             if (reply.status != Status::ok && reply.status != Status::partial) {
-                status = reply.status;
-                return std::nullopt;
+                poll_error = reply.status;
+                break;
             }
             if (reply.payload.empty() && reply.status == Status::partial) break;
-            if (reply.payload.size() < 8) return std::nullopt;
+            if (reply.payload.size() < 8) {
+                poll_error = Status::unavailable;
+                break;
+            }
             Reader reader{reply.payload};
             const auto count = reader.get<std::uint32_t>();
-            dropped = std::max(dropped, reader.get<std::uint32_t>());
+            const auto page_dropped = reader.get<std::uint32_t>();
             if (count > ring_page_limit || reply.payload.size() != 8 + count * event_size) {
-                return std::nullopt;
+                poll_error = Status::unavailable;
+                break;
             }
-            for (std::uint32_t i = 0; i < count; ++i) {
-                const auto event = read_event(reader);
-                if (event.worker_id != worker) return std::nullopt;
-                slice.evidence.events.push_back(event);
+            std::array<Event, ring_page_limit> records;
+            auto page = std::span(records).first(count);
+            for (auto& event : page) event = read_event(reader);
+            if (std::any_of(page.begin(), page.end(), [worker](const auto& event) { return event.worker_id != worker; })) {
+                poll_error = Status::unavailable;
+                break;
             }
+            slice.evidence.events.insert(slice.evidence.events.end(), page.begin(), page.end());
+            dropped = std::max(dropped, page_dropped);
+            accepted_page = true;
             if (reply.status == Status::ok || !count) break;
         } while (pages < max_ring_pages);
         slice.evidence.dropped += dropped;
+        if (poll_error) {
+            if (!accepted_page) {
+                status = *poll_error;
+                return std::nullopt;
+            }
+            // Validated pages have already advanced the runtime ring tail.
+            slice.missing = "event_history";
+            break;
+        }
     }
     const auto [first, last] = std::minmax_element(
         slice.evidence.events.begin(), slice.evidence.events.end(),
@@ -1042,6 +1094,8 @@ Response Client::Impl::page(Slice& slice, std::uint64_t lease_id, std::uint32_t 
     const Envelope envelope{build_id, slice.status, &slice.evidence, slice.missing, ttl,
                             "unknown", lease_id};
     std::string cursor;
+    std::optional<Response> terminal;
+    std::size_t terminal_count = 0;
     for (auto count = std::min(rows_per_page, pending);; --count) {
         const auto data = slice_json(slice, slice.offset, count);
         if (ttl && count && count < pending) {
@@ -1056,17 +1110,21 @@ Response Client::Impl::page(Slice& slice, std::uint64_t lease_id, std::uint32_t 
                 return paged;
             }
         }
-        auto result = render(envelope, data, {}, count < pending);
-        if (result.tokens_used <= limit) {
-            // A small continuation cap cannot consume the cursor without making
-            // progress. A first page may legitimately have room only for coverage.
-            if (!count && pending && !slice.cursor.empty()) break;
-            slice.offset = total;
-            slice.remaining -= result.tokens_used;
-            slice.cursor.clear();
-            return result;
+        if (!terminal && (count == pending || slice.cursor.empty())) {
+            auto result = render(envelope, data, {}, count < pending);
+            if (result.tokens_used <= limit) {
+                terminal = std::move(result);
+                terminal_count = count;
+                if (count == pending) break;
+            }
         }
         if (!count) break;
+    }
+    if (terminal) {
+        slice.offset += terminal_count;
+        slice.remaining -= terminal->tokens_used;
+        slice.cursor.clear();
+        return std::move(*terminal);
     }
     // A valid continuation that cannot fit emits zero bytes and leaves the
     // cursor usable with the original remaining balance.

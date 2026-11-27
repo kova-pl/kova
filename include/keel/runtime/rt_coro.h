@@ -221,6 +221,7 @@ typedef struct {
     uint32_t ack_epoch;
     bool in_systemstack;
     bool stale;
+    uint64_t missed_slots; /* Cumulative task registrations missed on this shard. */
 } keel_sched_obs_summary_t;
 
 typedef struct {

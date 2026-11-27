@@ -67,6 +67,7 @@ struct keel_sched_obs_worker {
     _Atomic uint32_t last_site_id;
     _Atomic bool in_systemstack;
     _Atomic uint32_t ack_epoch;
+    _Atomic uint64_t missed_slots;
     /* A single-producer, single-consumer mailbox. A full page pauses the
      * scan; only the reader releases its storage back to the worker. */
     _Atomic bool page_ready;
@@ -200,6 +201,7 @@ static bool obs_init(keel_sched_obs_worker_t* worker, ready_sched_t* sched, uint
     atomic_init(&worker->last_site_id, 0);
     atomic_init(&worker->in_systemstack, false);
     atomic_init(&worker->ack_epoch, 0);
+    atomic_init(&worker->missed_slots, 0);
     atomic_init(&worker->page_ready, false);
     return keel_os_mutex_init(&worker->gate);
 }
@@ -214,7 +216,7 @@ static void obs_destroy(keel_sched_obs_worker_t* worker) {
     keel_os_mutex_destroy(&worker->gate);
 }
 
-static bool obs_register(keel_sched_obs_worker_t* worker, ready_task_t* task) {
+static void obs_register(keel_sched_obs_worker_t* worker, ready_task_t* task) {
     static _Atomic uint64_t next_entity_id = 1;
     keel_os_mutex_lock(&worker->gate);
     obs_slot_t* slot = worker->free;
@@ -225,8 +227,10 @@ static bool obs_register(keel_sched_obs_worker_t* worker, ready_task_t* task) {
         if (!index) {
             obs_slots_t* block = calloc(1, sizeof(*block));
             if (!block) {
+                /* Leave both observation pointers null and admit the task. */
+                atomic_fetch_add_explicit(&worker->missed_slots, 1, memory_order_relaxed);
                 keel_os_mutex_unlock(&worker->gate);
-                return false;
+                return;
             }
             if (worker->last) worker->last->next = block;
             else worker->first = block;
@@ -250,7 +254,6 @@ static bool obs_register(keel_sched_obs_worker_t* worker, ready_task_t* task) {
         .worker_id = worker->worker_id,
     };
     keel_os_mutex_unlock(&worker->gate);
-    return true;
 }
 
 static uint32_t obs_epoch(const keel_sched_obs_worker_t* worker) {
@@ -332,6 +335,7 @@ keel_sched_obs_summary_t keel_sched_obs_summary(const keel_sched_obs_worker_t* w
     summary.last_site_id = atomic_load_explicit(&worker->last_site_id, memory_order_relaxed);
     summary.in_systemstack = atomic_load_explicit(&worker->in_systemstack, memory_order_relaxed);
     summary.stale = epoch && summary.ack_epoch < epoch && deadline_ns && now_ns >= deadline_ns;
+    summary.missed_slots = atomic_load_explicit(&worker->missed_slots, memory_order_relaxed);
     return summary;
 }
 
@@ -340,13 +344,15 @@ void keel_sched_obs_note_wait(uint16_t wait_kind, uint64_t wait_target_id,
                               uint64_t request_tag, const keel_async_frame_hdr_t* frame) {
     ready_task_t* task = obs_task;
     if (!task || keel_task_current_exec() != task->rec) return;
+    atomic_store_explicit(&obs_running->last_site_id, last_site_id, memory_order_relaxed);
+    keel_sched_obs_worker_t* owner = task->obs_owner;
+    if (!owner) return;
     uint32_t sites[KEEL_OBS_ASYNC_SITES] = {0};
     uint32_t depth = 0;
     while (frame && depth < KEEL_OBS_ASYNC_SITES) {
         sites[depth++] = frame->suspend_point;
         frame = frame->parent;
     }
-    keel_sched_obs_worker_t* owner = task->obs_owner;
     keel_os_mutex_lock(&owner->gate);
     task->request_tag = request_tag;
     task->progress.wait_kind = wait_kind >= KEEL_OBS_WAIT_PARKED ? wait_kind : KEEL_OBS_WAIT_PARKED;
@@ -356,7 +362,6 @@ void keel_sched_obs_note_wait(uint16_t wait_kind, uint64_t wait_target_id,
     task->progress.async_depth = depth;
     memcpy(task->progress.async_sites, sites, sizeof(sites));
     keel_os_mutex_unlock(&owner->gate);
-    atomic_store_explicit(&obs_running->last_site_id, last_site_id, memory_order_relaxed);
 }
 
 typedef struct {
@@ -697,8 +702,11 @@ keel_obs_status_t keel_ws_sched_obs_snapshot(void* ctx, uint16_t opcode, uint64_
         }
         if (!complete && !(drill && header.entities)) partial = true;
         const keel_sched_obs_summary_t summary = keel_sched_obs_summary(worker, epoch, deadline, keel_monotonic_now_ns());
+        if (summary.missed_slots) partial = true;
         const keel_obs_shard_wire_t shard = {index, summary.ack_epoch, summary.running_since_mono_ns,
-            summary.last_site_id, (summary.in_systemstack ? 1u : 0u) | (summary.stale ? 2u : 0u)};
+            summary.last_site_id, (summary.in_systemstack ? KEEL_OBS_SHARD_IN_SYSTEMSTACK : 0u) |
+                (summary.stale ? KEEL_OBS_SHARD_STALE : 0u) |
+                (summary.missed_slots ? KEEL_OBS_SHARD_MISSED_SLOTS : 0u)};
         memcpy(shards + index * sizeof(shard), &shard, sizeof(shard));
     }
     header.end_mono_ns = keel_monotonic_now_ns();
@@ -731,10 +739,12 @@ static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
      * active==0 while the callback still has a pointer to sched. */
     atomic_fetch_add_explicit(&sched->in_flight_wakes, 1, memory_order_acq_rel);
     keel_sched_obs_worker_t* obs = task->obs_owner;
-    keel_os_mutex_lock(&obs->gate);
-    task->obs_slot->phase = KEEL_OBS_WAIT_READY;
-    task->progress.since_mono_ns = keel_monotonic_now_ns();
-    keel_os_mutex_unlock(&obs->gate);
+    if (obs) {
+        keel_os_mutex_lock(&obs->gate);
+        task->obs_slot->phase = KEEL_OBS_WAIT_READY;
+        task->progress.since_mono_ns = keel_monotonic_now_ns();
+        keel_os_mutex_unlock(&obs->gate);
+    }
     if (task->sim_id) keel_sim_chaos_trace(sched->chaos, KEEL_CHAOS_READY, task->sim_id, 0);
     void* home = keel_exec_home(rec);
     if (home) {
@@ -803,9 +813,10 @@ static keel_spawn_err_t ready_sched_spawn(ready_sched_t* sched, keel_coro_fn_t f
                 ? keel_exec_create_deferred(fn, arg, &sched->stacks)
                 : keel_exec_create(fn, arg, &sched->stacks);
         }
-        keel_sched_obs_worker_t* obs = sched->local_obs;
-        if (!obs) obs = &sched->workers[admission->stats.spawned_total % sched->num_workers].obs;
-        if (task && task->rec && obs_register(obs, task)) {
+        if (task && task->rec) {
+            keel_sched_obs_worker_t* obs = sched->local_obs;
+            if (!obs) obs = &sched->workers[admission->stats.spawned_total % sched->num_workers].obs;
+            obs_register(obs, task);
             task->sched = sched;
             keel_exec_attach(task->rec, task, &ready_ops);
             admission_accept(admission);
@@ -816,7 +827,6 @@ static keel_spawn_err_t ready_sched_spawn(ready_sched_t* sched, keel_coro_fn_t f
             }
             publish_task_locked(sched, task, false);
         } else {
-            if (task && task->rec) keel_exec_dispose(task->rec);
             free(task);
             status = KEEL_SPAWN_OVERLOADED;
         }
@@ -891,19 +901,23 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
     keel_sched_obs_worker_t* owner = task->obs_owner;
     obs_slot_t* slot = task->obs_slot;
     keel_sched_obs_worker_t* running = worker ? &worker->obs : sched->local_obs;
-    keel_os_mutex_lock(&owner->gate);
-    const uint64_t dispatch = ++slot->dispatch;
-    slot->phase = KEEL_OBS_WAIT_RUNNING;
     const uint64_t now = keel_monotonic_now_ns();
-    task->progress.since_mono_ns = now;
-    task->progress.worker_id = running->worker_id;
-    task->progress.wait_kind = KEEL_OBS_WAIT_PARKED;
-    task->progress.wait_target_id = 0;
-    task->progress.wait_target_gen = 0;
-    task->progress.async_depth = 0;
-    memset(task->progress.async_sites, 0, sizeof(task->progress.async_sites));
-    uint32_t site = task->progress.last_site_id;
-    keel_os_mutex_unlock(&owner->gate);
+    uint64_t dispatch = 0;
+    uint32_t site = 0;
+    if (owner) {
+        keel_os_mutex_lock(&owner->gate);
+        dispatch = ++slot->dispatch;
+        slot->phase = KEEL_OBS_WAIT_RUNNING;
+        task->progress.since_mono_ns = now;
+        task->progress.worker_id = running->worker_id;
+        task->progress.wait_kind = KEEL_OBS_WAIT_PARKED;
+        task->progress.wait_target_id = 0;
+        task->progress.wait_target_gen = 0;
+        task->progress.async_depth = 0;
+        memset(task->progress.async_sites, 0, sizeof(task->progress.async_sites));
+        site = task->progress.last_site_id;
+        keel_os_mutex_unlock(&owner->gate);
+    }
     ready_task_t* previous_obs_task = obs_task;
     keel_sched_obs_worker_t* previous_obs_running = obs_running;
     obs_task = task;
@@ -914,21 +928,23 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
     atomic_store_explicit(&running->running_since_mono_ns, 0, memory_order_release);
     obs_task = previous_obs_task;
     obs_running = previous_obs_running;
-    keel_os_mutex_lock(&owner->gate);
-    if (finished) {
-        slot->task = NULL;
-        if (slot->generation != UINT32_MAX) {
-            slot->next_free = owner->free;
-            owner->free = slot;
+    if (owner) {
+        keel_os_mutex_lock(&owner->gate);
+        if (finished) {
+            slot->task = NULL;
+            if (slot->generation != UINT32_MAX) {
+                slot->next_free = owner->free;
+                owner->free = slot;
+            }
+        } else if (slot->dispatch == dispatch && slot->phase == KEEL_OBS_WAIT_RUNNING) {
+            /* READY publication may let another worker run or even finish the
+             * task before dispatch returns. Access the task only if our dispatch
+             * still owns the slot and no wake has changed the phase. */
+            slot->phase = KEEL_OBS_WAIT_PARKED;
+            slot->task->progress.since_mono_ns = keel_monotonic_now_ns();
         }
-    } else if (slot->dispatch == dispatch && slot->phase == KEEL_OBS_WAIT_RUNNING) {
-        /* READY publication may let another worker run or even finish the
-         * task before dispatch returns. Access the task only if our dispatch
-         * still owns the slot and no wake has changed the phase. */
-        slot->phase = KEEL_OBS_WAIT_PARKED;
-        slot->task->progress.since_mono_ns = keel_monotonic_now_ns();
+        keel_os_mutex_unlock(&owner->gate);
     }
-    keel_os_mutex_unlock(&owner->gate);
     dispatching_rec = previous_dispatch;
     chaos_task = previous_chaos_task;
     if (chaos) {

@@ -91,6 +91,7 @@ struct Shard {
     std::uint32_t last_site_id;
     bool in_systemstack;
     bool stale;
+    bool missed_slots = false;
 };
 
 struct Evidence {
@@ -144,6 +145,8 @@ class Client {
 public:
     // Transport must outlive the client. Evidence must identify the expected
     // build using the lowercase hex encoding of all 32 credential bytes.
+    // Lease deadlines must be in the client's monotonic clock domain
+    // (CLOCK_MONOTONIC on Unix, shared by both AF_UNIX endpoints).
     Client(Transport& transport, Credentials credentials, std::filesystem::path audit_path);
     ~Client();
     Client(const Client&) = delete;
