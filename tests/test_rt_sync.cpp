@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <semaphore>
 #include <thread>
 #include <vector>
 
@@ -2000,6 +2001,104 @@ static void test_wait_gate_contention() {
     keel_wait_gate_destroy(&gate);
 }
 
+static void test_mpmc_arm_rendezvous_retire() {
+    constexpr unsigned rounds = 1000;
+    auto* channel = keel_mpmc_chan_create(0);
+    check(channel != nullptr, "create armed rendezvous retire channel");
+    for (unsigned round = 0; round < rounds; ++round) {
+        keel_wait_op_t recv_op;
+        keel_wait_op_t send_op;
+        keel_carrier_wait_node_t recv_node{};
+        keel_carrier_wait_node_t send_node{};
+        int64_t value = -1;
+        keel_wait_status_t recv_status = KEEL_SYNC_WAIT_CLOSED;
+        keel_wait_status_t send_status = KEEL_SYNC_WAIT_CLOSED;
+        std::binary_semaphore receiver_armed{0};
+        std::binary_semaphore sender_go{0};
+        std::thread receiver([&] {
+            check(keel_wait_op_init(&recv_op), "initialize receiver rendezvous wait op");
+            check(!keel_mpmc_chan_wait_op_arm_recv(channel, &recv_op, &recv_node, &value,
+                                                   &recv_status),
+                  "receiver arm completed before rendezvous");
+            receiver_armed.release();
+            check(keel_wait_op_park(&recv_op, static_cast<uint64_t>(after(5 * second))) ==
+                      KEEL_WAIT_COMPLETED,
+                  "receiver arm did not complete");
+            keel_mpmc_chan_wait_op_cancel_recv(channel, &recv_op, &recv_node);
+            keel_wait_op_destroy(&recv_op);
+        });
+        std::thread sender([&] {
+            sender_go.acquire();
+            check(keel_wait_op_init(&send_op), "initialize sender rendezvous wait op");
+            /* A queued receiver makes the sender's initial probe an immediate
+             * rendezvous. Either path must still complete exactly once. */
+            bool completed = keel_mpmc_chan_wait_op_arm_send(
+                channel, static_cast<int64_t>(round + 1), &send_op, &send_node, &send_status);
+            if (!completed) {
+                check(keel_wait_op_park(&send_op, static_cast<uint64_t>(after(5 * second))) ==
+                          KEEL_WAIT_COMPLETED,
+                      "sender arm did not complete");
+            }
+            keel_mpmc_chan_wait_op_cancel_send(channel, &send_op, &send_node);
+            keel_wait_op_destroy(&send_op);
+        });
+        receiver_armed.acquire();
+        sender_go.release();
+        receiver.join();
+        sender.join();
+        check(value == static_cast<int64_t>(round + 1),
+              "armed rendezvous lost the transferred value");
+        check(recv_status == KEEL_WAIT_PENDING, "receiver arm unexpectedly completed inline");
+    }
+    /* Simultaneous arming exercises the narrower path where one probe misses
+     * and the waiter is resolved inside channel_register(), retiring the
+     * armed actor rather than a queued peer. */
+    constexpr unsigned races = 2000;
+    for (unsigned round = 0; round < races; ++round) {
+        keel_wait_op_t recv_op;
+        keel_wait_op_t send_op;
+        keel_carrier_wait_node_t recv_node{};
+        keel_carrier_wait_node_t send_node{};
+        int64_t value = -1;
+        keel_wait_status_t recv_status = KEEL_SYNC_WAIT_CLOSED;
+        keel_wait_status_t send_status = KEEL_SYNC_WAIT_CLOSED;
+        std::counting_semaphore<2> start{0};
+        std::thread receiver([&] {
+            check(keel_wait_op_init(&recv_op), "initialize racing receiver wait op");
+            start.acquire();
+            bool completed = keel_mpmc_chan_wait_op_arm_recv(channel, &recv_op, &recv_node,
+                                                             &value, &recv_status);
+            if (!completed) {
+                check(keel_wait_op_park(&recv_op, static_cast<uint64_t>(after(5 * second))) ==
+                          KEEL_WAIT_COMPLETED,
+                      "racing receiver arm did not complete");
+            }
+            check(value == static_cast<int64_t>(round + 1),
+                  "racing receiver lost the rendezvous value");
+            keel_mpmc_chan_wait_op_cancel_recv(channel, &recv_op, &recv_node);
+            keel_wait_op_destroy(&recv_op);
+        });
+        std::thread sender([&] {
+            check(keel_wait_op_init(&send_op), "initialize racing sender wait op");
+            start.acquire();
+            bool completed = keel_mpmc_chan_wait_op_arm_send(
+                channel, static_cast<int64_t>(round + 1), &send_op, &send_node, &send_status);
+            if (!completed) {
+                check(keel_wait_op_park(&send_op, static_cast<uint64_t>(after(5 * second))) ==
+                          KEEL_WAIT_COMPLETED,
+                      "racing sender arm did not complete");
+            }
+            keel_mpmc_chan_wait_op_cancel_send(channel, &send_op, &send_node);
+            keel_wait_op_destroy(&send_op);
+        });
+        start.release();
+        start.release();
+        receiver.join();
+        sender.join();
+    }
+    keel_mpmc_chan_destroy(channel);
+}
+
 int main() {
     test_cancel_subscriptions();
     test_mpmc_cross_carrier();
@@ -2036,6 +2135,7 @@ int main() {
     test_scope_exit_races();
     test_supervisor_drain();
     test_mpmc_wait_op_arm();
+    test_mpmc_arm_rendezvous_retire();
     test_buffered_direct_handoff_fifo();
     test_abi_select_channel_hammer();
     test_wait_gate_contention();
