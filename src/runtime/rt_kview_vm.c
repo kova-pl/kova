@@ -742,29 +742,64 @@ static KeelKviewStatus assign_scope(Vm* vm, KeelKviewScopeKind kind, uint64_t ke
     return KEEL_KVIEW_OK;
 }
 
-static KeelKviewStatus each_iteration(Vm* vm) {
-    Activation* active = vm->active;
-    KeelKviewStatus status = charge(vm, 1);
-    if (status != KEEL_KVIEW_OK) return status;
-
-    uint64_t key = active->ordinal;
-    if (!active->keys) return assign_scope(vm, KEEL_KVIEW_EACH_SCOPE, key, &active->scope);
-
-    const KeelKviewLocation each = {active->parent->scope, active->slot};
-    if (!vm->host->each_key(vm->host->context, each, active->ordinal, &key))
-        return KEEL_KVIEW_BINDING_ERROR;
-
+static KeelKviewStatus key_slot(Vm* vm, const KeelKviewScope** keys, size_t mask,
+                                uint64_t key, size_t* out) {
     /* Mix both halves of the key before masking, then probe linearly. */
     uint64_t hash = key;
     hash = (hash ^ (hash >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
     hash = (hash ^ (hash >> 27)) * UINT64_C(0x94d049bb133111eb);
-    size_t i = (size_t)(hash ^ (hash >> 31)) & active->key_mask;
-    while (active->keys[i]) {
-        status = charge(vm, 1);
+    size_t i = (size_t)(hash ^ (hash >> 31)) & mask;
+    while (keys[i]) {
+        const KeelKviewStatus status = charge(vm, 1);
         if (status != KEEL_KVIEW_OK) return status;
-        if (active->keys[i]->key == key) return KEEL_KVIEW_DUPLICATE_KEY;
-        i = (i + 1) & active->key_mask;
+        if (keys[i]->key == key) return KEEL_KVIEW_DUPLICATE_KEY;
+        i = (i + 1) & mask;
     }
+    *out = i;
+    return KEEL_KVIEW_OK;
+}
+
+static KeelKviewStatus grow_keys(Vm* vm, Activation* active, size_t old_capacity) {
+    if (old_capacity > SIZE_MAX / 2 / sizeof(*active->keys)) return KEEL_KVIEW_ARENA_FULL;
+    const size_t capacity = old_capacity ? old_capacity * 2 : 2;
+    KeelKviewStatus status = charge(vm, old_capacity);
+    if (status != KEEL_KVIEW_OK) return status;
+    const KeelKviewScope** keys = arena_alloc(vm, capacity * sizeof(*keys),
+                                              _Alignof(const KeelKviewScope*));
+    if (!keys) return KEEL_KVIEW_ARENA_FULL;
+    for (size_t i = 0; i < capacity; ++i) keys[i] = NULL;
+    for (size_t i = 0; i < old_capacity; ++i) {
+        const KeelKviewScope* scope = active->keys[i];
+        if (!scope) continue;
+        size_t slot;
+        status = key_slot(vm, keys, capacity - 1, scope->key, &slot);
+        if (status != KEEL_KVIEW_OK) return status;
+        keys[slot] = scope;
+    }
+    active->keys = keys;
+    active->key_mask = capacity - 1;
+    return KEEL_KVIEW_OK;
+}
+
+static KeelKviewStatus each_iteration(Vm* vm) {
+    Activation* active = vm->active;
+    KeelKviewStatus status = charge(vm, 1);
+    if (status != KEEL_KVIEW_OK) return status;
+    uint64_t key = active->ordinal;
+    if (!vm->host->each_key)
+        return assign_scope(vm, KEEL_KVIEW_EACH_SCOPE, key, &active->scope);
+
+    const KeelKviewLocation each = {active->parent->scope, active->slot};
+    if (!vm->host->each_key(vm->host->context, each, active->ordinal, &key))
+        return KEEL_KVIEW_BINDING_ERROR;
+    const size_t capacity = active->keys ? active->key_mask + 1 : 0;
+    if (active->ordinal >= capacity / 2) {
+        status = grow_keys(vm, active, capacity);
+        if (status != KEEL_KVIEW_OK) return status;
+    }
+    size_t i;
+    status = key_slot(vm, active->keys, active->key_mask, key, &i);
+    if (status != KEEL_KVIEW_OK) return status;
     status = assign_scope(vm, KEEL_KVIEW_EACH_SCOPE, key, &active->scope);
     if (status == KEEL_KVIEW_OK) active->keys[i] = active->scope;
     return status;
@@ -791,22 +826,6 @@ static KeelKviewStatus push_call(Vm* vm, KeelKviewBinding binding, Program progr
     ++vm->call_depth;
     if (kind != KEEL_KVIEW_EACH_SCOPE) return assign_scope(vm, kind, key, &active->scope);
 
-    if (vm->host->each_key) {
-        /* Every item costs at least one step, even for an empty template. */
-        if (vm->budget && count > vm->budget->max_event_steps - vm->budget->event_steps_used)
-            return KEEL_KVIEW_STEP_LIMIT;
-        size_t capacity = 2;
-        while (count > capacity / 2) {
-            if (capacity > SIZE_MAX / 2) return KEEL_KVIEW_ARENA_FULL;
-            capacity *= 2;
-        }
-        if (capacity > SIZE_MAX / sizeof(*active->keys)) return KEEL_KVIEW_ARENA_FULL;
-        active->keys = arena_alloc(vm, capacity * sizeof(*active->keys),
-                                   _Alignof(const KeelKviewScope*));
-        if (!active->keys) return KEEL_KVIEW_ARENA_FULL;
-        for (size_t i = 0; i < capacity; ++i) active->keys[i] = NULL;
-        active->key_mask = capacity - 1;
-    }
     return each_iteration(vm);
 }
 

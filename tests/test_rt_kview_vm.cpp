@@ -723,6 +723,21 @@ void test_sandbox_limits() {
     check_failure(empty_loop.module, KEEL_KVIEW_STEP_LIMIT);
     check(frame.stats.nodes_emitted == 1, "empty Each is still subject to steps");
 
+    root.children = {{ChildKind::Each, 2, kNoIndex, 3, {scalar(U32, 20000)}}};
+    hir.templates = {{1, {root}}, {2, {node(4, Text)}}};
+    const SignedModule oversized_list(signer, hir, verifier_for(hir));
+    unsigned keys_read = 0;
+    host.context = &keys_read;
+    host.each_key = [](void* context, KeelKviewLocation, uint32_t ordinal, uint64_t* key) {
+        ++*static_cast<unsigned*>(context);
+        *key = ordinal;
+        return true;
+    };
+    check_failure(oversized_list.module, KEEL_KVIEW_NODE_LIMIT);
+    check(frame.stats.nodes_emitted == 2 && keys_read == 2,
+          "large keyed Each meters visited items before reserving unvisited keys");
+    host = {};
+
     root.children = {{ChildKind::View, 0, kNoIndex, 3, {}}};
     hir.templates = {{1, {root}}};
     hir.child_imports = {{52, 93, "recursive_child"}};
