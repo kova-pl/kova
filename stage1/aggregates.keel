@@ -951,6 +951,57 @@ fn parse_aggregate_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
     return parse_struct_body(st, entry, concrete)
 }
 
+fn struct_default_type_ok(st: CompilerState, expected: i64, actual: i64) -> bool {
+    if expected < 0 || actual < 0 { return true }
+    if assignable(st, expected, actual) { return true }
+    return is_numeric_type(expected) && is_numeric_type(actual)
+}
+
+fn struct_field_default_value(st: CompilerState, pos: i64, field_ty: i64, start: i64) -> String {
+    if start < 0 { return "(void)" }
+    let saved = cur_pos(st)
+    set_pos(st, start)
+    let vm = comptime_vm(st)
+    let value = comptime_expression(vm, comptime_frame(), 1, true, 0)
+    if read_state_cell(vm.failed) == 0 {
+        let coerced = comptime_coerce(vm, pos, field_ty, value)
+        if read_state_cell(vm.failed) == 0 {
+            let text = comptime_kir_value(st, pos, field_ty, coerced, 0)
+            set_pos(st, saved)
+            set_last_ty(st, field_ty)
+            return text
+        }
+    }
+    set_pos(st, saved)
+    set_last_ty(st, -1)
+    return "(void)"
+}
+
+fn validate_struct_field_default(st: CompilerState, pos: i64, field_ty: i64,
+                                 start: i64, end: i64) -> bool {
+    if start < 0 { return true }
+    let saved = cur_pos(st)
+    set_pos(st, start)
+    let vm = comptime_vm(st)
+    let value = comptime_expression(vm, comptime_frame(), 1, true, 0)
+    let mut valid = read_state_cell(vm.failed) == 0
+    if valid && cur_pos(st) != end {
+        report_error_at(st, pos, "E0804", "struct field default must be a single pure compile-time constant")
+        valid = false
+    }
+    if valid && !struct_default_type_ok(st, field_ty, value.ty) {
+        report_error_at(st, pos, "E0202", "struct field default type mismatch: expected " ++
+            type_name(st, field_ty) ++ ", found " ++ type_name(st, value.ty))
+        valid = false
+    }
+    if valid {
+        let _coerced = comptime_coerce(vm, pos, field_ty, value)
+        valid = read_state_cell(vm.failed) == 0
+    }
+    set_pos(st, saved)
+    return valid
+}
+
 fn parse_struct_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
     let name = svec_get(ivec_get(entry, 4), 0)
     let decl = buf_new()
@@ -987,6 +1038,7 @@ fn parse_struct_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
         if consume_kind(st, TOK_EQ) {
             default_start = cur_pos(st)
             default_end = comptime_expression_end(st, true)
+            let _valid_default = validate_struct_field_default(st, field_pos, field_ty, default_start, default_end)
         }
         let _start = ivec_push(info, default_start)
         let _end = ivec_push(info, default_end)

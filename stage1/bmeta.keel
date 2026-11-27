@@ -200,6 +200,28 @@ fn bmeta_type_tokens(st: CompilerState, start: i64, end: i64) -> String {
     return buf_as_str(out)
 }
 
+fn bmeta_expr_tokens(st: CompilerState, start: i64, end: i64) -> String {
+    let out = buf_new()
+    let mut i = start
+    let mut previous = 0
+    while i < end {
+        let kind = ivec_get(st.tok_kinds, i)
+        if previous == TOK_IDENT && kind == TOK_IDENT {
+            buf_push_byte(out, BYTE_SPACE)
+        }
+        if kind == TOK_STR {
+            buf_push_str(out, "\"" ++ token_text(st, i) ++ "\"")
+        } else if kind == TOK_CHAR {
+            buf_push_str(out, source_char(const_decimal_bits(token_text(st, i))))
+        } else {
+            buf_push_str(out, token_text(st, i))
+        }
+        previous = kind
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
 fn bmeta_type_or_tokens(st: CompilerState, ty: i64, start: i64, end: i64) -> String {
     if ty >= 0 {
         return bmeta_quote(bmeta_type(st, ty))
@@ -255,6 +277,7 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
     let types = ivec_get(entry, 3)
     let field_flags = ivec_get(entry, 8)
     let spans = ivec_get(entry, 9)
+    let field_infos = ivec_get(entry, 12)
     let fields = svec_new()
     let field_types = svec_new()
     let mut has_private = false
@@ -264,7 +287,14 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
         let _type = svec_push(field_types, field_type)
         let public = has_decl_flag(ivec_get(field_flags, i), 16)
         if public {
-            let record = "{\"name\":" ++ bmeta_quote(svec_get(names, i)) ++ ",\"type\":" ++ field_type ++ "}"
+            let info = ivec_get(field_infos, i)
+            let mut default_source = ""
+            if info != 0 && ivec_get(info, 1) >= 0 {
+                default_source = ",\"default\":" ++
+                    bmeta_quote(bmeta_expr_tokens(st, ivec_get(info, 1), ivec_get(info, 2)))
+            }
+            let record = "{\"name\":" ++ bmeta_quote(svec_get(names, i)) ++
+                ",\"type\":" ++ field_type ++ default_source ++ "}"
             let _field = svec_push(fields, record)
         } else {
             has_private = true
@@ -1574,7 +1604,7 @@ fn bmeta_read_struct(meta: CompilerState, out: i64, node: i64) {
                 if visibility == 0 || bmeta_flag(meta, visibility) { buf_push_str(out, "pub ") }
                 buf_push_str(out, field_name ++ ": " ++ ty)
                 let value = bmeta_field(meta, field, "default")
-                if schema != 0 && value != 0 {
+                if value != 0 {
                     let default_value = bmeta_decoded(meta, value)
                     buf_push_str(out, " = " ++ default_value)
                 }
