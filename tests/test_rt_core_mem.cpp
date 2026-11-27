@@ -1738,6 +1738,15 @@ static void test_modal_islands() {
         check(trapped == 1 && std::strcmp(keel_rt_last_trap_message(), message) == 0, message);
     };
 
+    struct RootUpdate { keel_island_t* island; void* root; } foreign{
+        source, keel_chunk_mgr_alloc(child->chunk_mgr, sizeof(int)).ptr,
+    };
+    check_trap([](void* arg) -> int64_t {
+        const auto* update = static_cast<const RootUpdate*>(arg);
+        keel_island_set_root(update->island, update->root);
+        return 0;
+    }, &foreign, "island root must belong to its island");
+
     keel_island_pin_mut(source, 17);
     keel_island_pin_mut(source, 17);
     auto root = keel_chunk_mgr_alloc(source->chunk_mgr, 60 * 1024);

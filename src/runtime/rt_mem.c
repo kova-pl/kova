@@ -1202,11 +1202,19 @@ void* keel_island_get_root(const keel_island_t* island) { return island ? island
 void keel_island_set_root(keel_island_t* island, void* root) {
     if (!island_require_mut(island)) return;
     if (root) {
+        arena_mgr_t* mgr = (arena_mgr_t*)island->chunk_mgr;
         lock_chunks();
         chunk_record_t* entry = find_chunk(keel_chunk_from_ptr(root));
-        arena_mgr_t* mgr = (arena_mgr_t*)island->chunk_mgr;
-        bool valid = entry && entry->arena == &mgr->lease && arena_contains(entry->base, root);
+        enum arena_state state;
+        bool admitted = entry && is_arena_chunk(entry) && admit_arena_ref(entry, root, NULL, false, &state);
+        bool valid = admitted && entry->arena == &mgr->lease;
+        if (admitted) leave_arena(entry->arena, state);
         unlock_chunks();
+
+        /* An over-aligned root can start past the first page of a large chunk. */
+        for (entry = mgr->lease.oversized.first; !valid && entry; entry = entry->arena_next) {
+            valid = arena_contains(entry->base, root);
+        }
         if (!valid) {
             keel_trap("island root must belong to its island");
             return;
