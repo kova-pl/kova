@@ -100,7 +100,7 @@ struct SsrRowScope {
     std::optional<std::string_view> key;
 };
 
-enum class SsrRenderResult { Ok, OutputRejected, InvalidData, ScratchExhausted };
+enum class SsrRenderResult { Ok, OutputRejected, InvalidData, ScratchExhausted, ArithmeticError };
 
 struct SsrDataSource {
     // Default field reads use the HIR byte offset in this native-layout state.

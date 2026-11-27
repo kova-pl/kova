@@ -474,10 +474,12 @@ SlotKey slot_key(SsrSlot slot) { return {slot.template_id, slot.structural_slot_
 
 using Expression = std::vector<ExprInstruction>;
 
+bool reads_data(ExprOp op) {
+    return op == ExprOp::ReadField || op == ExprOp::ReadSignal || op == ExprOp::DispatchThunk;
+}
+
 bool is_constant(const Expression& expression) {
-    return std::ranges::none_of(expression, [](const auto& op) {
-        return op.op == ExprOp::ReadField || op.op == ExprOp::ReadSignal || op.op == ExprOp::DispatchThunk;
-    });
+    return std::ranges::none_of(expression, reads_data, &ExprInstruction::op);
 }
 
 Literal fold_expression(const detail::HtmlExpression& expression);
@@ -577,6 +579,13 @@ private:
     };
 
     uint32_t add_expression(detail::HtmlExpression expression) {
+        if (expression.code.size() > 1 &&
+            std::ranges::none_of(expression.code, reads_data, &detail::ExpressionOp::op)) {
+            auto literal = fold_expression(expression);
+            expression.code.clear();
+            expression.code.push_back({ExprOp::Literal, literal.codec_id, 0, literal.bits,
+                                       std::move(literal.text)});
+        }
         require(program_->expressions.size() < kNoIndex, "too many SSR expressions");
         const auto index = static_cast<uint32_t>(program_->expressions.size());
         program_->expressions.push_back(std::move(expression));
@@ -967,40 +976,57 @@ bool read_field(const FieldImport& field, const SsrDataSource& data, const SsrRo
 template<class T>
 bool binary_numeric(ExprOp op, uint64_t& lhs_bits, uint64_t rhs_bits) noexcept {
     using Bits = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
-    auto a = static_cast<Bits>(lhs_bits);
-    const auto b = static_cast<Bits>(rhs_bits);
-    const T lhs = std::bit_cast<T>(a);
-    const T rhs = std::bit_cast<T>(b);
+    const T lhs = std::bit_cast<T>(static_cast<Bits>(lhs_bits));
+    const T rhs = std::bit_cast<T>(static_cast<Bits>(rhs_bits));
     using enum ExprOp;
     switch (op) {
         case Equal: lhs_bits = lhs == rhs; return true;
         case Less: lhs_bits = lhs < rhs; return true;
         default: break;
     }
+    T result;
     if constexpr (std::is_integral_v<T>) {
-        // Keel integer arithmetic uses the low bits of the result.
+        constexpr T min = std::numeric_limits<T>::min();
+        constexpr T max = std::numeric_limits<T>::max();
         switch (op) {
-            case Add: a += b; break;
-            case Subtract: a -= b; break;
-            case Multiply: a *= b; break;
+            case Add:
+                if constexpr (std::is_signed_v<T>) {
+                    if (rhs > 0 ? lhs > max - rhs : lhs < min - rhs) return false;
+                } else if (lhs > max - rhs) return false;
+                result = lhs + rhs;
+                break;
+            case Subtract:
+                if constexpr (std::is_signed_v<T>) {
+                    if (rhs > 0 ? lhs < min + rhs : lhs > max + rhs) return false;
+                } else if (lhs < rhs) return false;
+                result = lhs - rhs;
+                break;
+            case Multiply:
+                if constexpr (std::is_signed_v<T>) {
+                    if (lhs > 0 ? (rhs > max / lhs || rhs < min / lhs) :
+                        lhs < 0 && (rhs > 0 ? lhs < min / rhs : rhs < max / lhs))
+                        return false;
+                } else if (rhs && lhs > max / rhs) return false;
+                result = lhs * rhs;
+                break;
             case Divide:
                 if (rhs == 0) return false;
                 if constexpr (std::is_signed_v<T>)
                     if (lhs == std::numeric_limits<T>::min() && rhs == -1) return false;
-                a = std::bit_cast<Bits>(static_cast<T>(lhs / rhs));
+                result = lhs / rhs;
                 break;
             default: return false;
         }
     } else {
         switch (op) {
-            case Add: a = std::bit_cast<Bits>(lhs + rhs); break;
-            case Subtract: a = std::bit_cast<Bits>(lhs - rhs); break;
-            case Multiply: a = std::bit_cast<Bits>(lhs * rhs); break;
-            case Divide: a = std::bit_cast<Bits>(lhs / rhs); break;
+            case Add: result = lhs + rhs; break;
+            case Subtract: result = lhs - rhs; break;
+            case Multiply: result = lhs * rhs; break;
+            case Divide: result = lhs / rhs; break;
             default: return false;
         }
     }
-    lhs_bits = a;
+    lhs_bits = std::bit_cast<Bits>(result);
     return true;
 }
 
@@ -1187,7 +1213,10 @@ private:
                 }
                 case Add: case Subtract: case Multiply: case Divide: case Equal: case Less:
                     --size;
-                    if (!binary_value(op.op, op.codec, stack[size - 1], stack[size])) return false;
+                    if (!binary_value(op.op, op.codec, stack[size - 1], stack[size])) {
+                        result_ = SsrRenderResult::ArithmeticError;
+                        return false;
+                    }
                     break;
                 case Not:
                     stack[size - 1].bits = !stack[size - 1].bits;
@@ -1360,6 +1389,7 @@ Literal fold_expression(const detail::HtmlExpression& expression) {
         SsrValue value;
         const auto result = HtmlRenderer(program, source, unused, scratch).evaluate_constant(expression, value);
         if (result == SsrRenderResult::Ok) return {value.codec, value.bits, std::string(value.text)};
+        require(result != SsrRenderResult::ArithmeticError, "constant SSR arithmetic error");
         require(result == SsrRenderResult::ScratchExhausted, "invalid constant SSR expression");
         require(scratch.size() <= overflow.max_size() / 2, "SSR constant scratch allocation failed");
         overflow.resize(scratch.size() * 2);
@@ -1429,6 +1459,7 @@ std::optional<SsgAssets> render_ssg(const SsrCompiledView& view) {
         switch (render_ssr_stream(view, source, out)) {
             case SsrRenderResult::Ok: return assets;
             case SsrRenderResult::InvalidData: throw std::runtime_error("invalid SSG expression");
+            case SsrRenderResult::ArithmeticError: throw std::runtime_error("SSG arithmetic error");
             case SsrRenderResult::OutputRejected: throw std::runtime_error("SSG output allocation failed");
             case SsrRenderResult::ScratchExhausted:
                 require(scratch.size() <= scratch.max_size() / 2, "SSG scratch allocation failed");

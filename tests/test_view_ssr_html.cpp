@@ -464,6 +464,59 @@ void test_expression_contracts_and_ssg() {
     rejects([&] { (void)compile_view_hir_to_ssr(pure); });
 }
 
+void test_checked_arithmetic_parity() {
+    struct Case {
+        CodecId codec;
+        ExprOp op;
+        uint64_t lhs, rhs;
+        uint64_t safe_lhs;
+        std::string_view safe_result;
+    };
+    const std::array cases{
+        Case{I64, ExprOp::Add, INT64_MAX, 1, INT64_MAX - 1, "9223372036854775807"},
+        Case{I32, ExprOp::Subtract, uint32_t(INT32_MIN), 1, uint32_t(INT32_MIN + 1), "-2147483648"},
+        Case{U32, ExprOp::Multiply, UINT32_MAX, 2, UINT32_MAX / 2, "4294967294"},
+        Case{U64, ExprOp::Subtract, 0, 1, 1, "0"},
+        Case{I64, ExprOp::Multiply, uint64_t(INT64_MIN), uint64_t(-1), uint64_t(-3), "3"},
+        Case{I32, ExprOp::Divide, uint32_t(INT32_MIN), uint32_t(-1), uint32_t(-1), "1"},
+    };
+    for (const auto& [codec, op, lhs, rhs, safe_lhs, safe_result] : cases) {
+        ViewHirUnit hir;
+        const auto width = codec_width(codec);
+        hir.field_imports = {{1, 1, codec, static_cast<uint16_t>(width), 0, width}};
+        auto text = node(1, PrimitiveKind::Text);
+        rx(text, Text, {literal(codec, lhs), literal(codec, rhs), {op, {}, 0}});
+        hir.templates = {{0, {text}}};
+        rejects([&] { (void)compile_view_hir_to_ssr(hir); });
+
+        hir.templates[0].nodes[0].rx_bindings[0].expression[0] = field(0);
+        const auto compiled = compile_view_hir_to_ssr(hir);
+        const auto render_field = [&](uint64_t bits, SsrBuffer& out) {
+            const auto narrow = static_cast<uint32_t>(bits);
+            return render_ssr_stream(compiled, {.state = width == 4 ? bytes(narrow) : bytes(bits)}, out);
+        };
+        std::array<char, 256> buffer;
+        SsrBuffer out(buffer);
+        check(render_field(lhs, out) == SsrRenderResult::ArithmeticError);
+        check(out.written().ends_with("<!--k:1-->"));
+        out.reset();
+        check(render_field(safe_lhs, out) == SsrRenderResult::Ok);
+        check(out.written().find("<!--k:1-->" + std::string(safe_result) + "<!--/k:1-->") != out.written().npos);
+    }
+
+    ViewHirUnit hir;
+    auto root = node(1);
+    root.children = {{ChildKind::Each, 2, kNoIndex, 3,
+                      {literal(U32, UINT32_MAX), literal(U32, 1), {ExprOp::Add, {}, 0}}}};
+    hir.templates = {{0, {root}}, {2, {node(4)}}};
+    rejects([&] { (void)compile_view_hir_to_ssr(hir); });
+
+    auto text = node(1, PrimitiveKind::Text);
+    rx(text, Text, {literal(F64, std::bit_cast<uint64_t>(1.0)), literal(F64, 0), {ExprOp::Divide, {}, 0}});
+    hir.templates = {{0, {text}}};
+    check(render(compile_view_hir_to_ssr(hir)) == "<span>inf</span>");
+}
+
 void test_css_string_safety() {
     ViewHirUnit hir;
     auto text = node(11, PrimitiveKind::Text);
@@ -662,6 +715,7 @@ int main() {
     test_xss();
     test_scalar_codecs_and_output();
     test_expression_contracts_and_ssg();
+    test_checked_arithmetic_parity();
     test_css_string_safety();
     test_resumability();
     test_streaming_budget();
