@@ -6,7 +6,7 @@ import types
 import wire
 
 import std.bytes.{ByteBuffer}
-import std.internal.rt.{keel_bytes_data, keel_bytes_commit}
+import std.internal.rt.{keel_bytes_data, keel_bytes_commit, keel_str_address}
 
 extern "c" fn dlopen(name: String, mode: i32) -> i64
 extern "c" fn dlsym(module: i64, name: String) -> i64
@@ -389,13 +389,16 @@ fn gzip_run(module: i64, input: ByteBuffer, out: ByteBuffer, read: bool) -> Resu
     unsafe { *stream = initial }
     let step = try symbol(module, if read { "inflate" } else { "deflate" })
     let finish = try symbol(module, if read { "inflateEnd" } else { "deflateEnd" })
+    // zlib checks the major version and the native z_stream size. A resolved
+    // function pointer takes a C string address, regardless of Keel's String ABI.
+    let version = unsafe { keel_str_address("1") }
     let status = if read {
         let init = try symbol(module, "inflateInit2_")
-        foreign4[ZStreamPointer, i32, String, i32, i32](init, slot, stream, 31, "1", sizeof[ZStream]() as i32)
+        foreign4[ZStreamPointer, i32, i64, i32, i32](init, slot, stream, 31, version, sizeof[ZStream]() as i32)
     } else {
         let init = try symbol(module, "deflateInit2_")
-        foreign8[ZStreamPointer, i32, i32, i32, i32, i32, String, i32, i32](
-            init, slot, stream, -1, 8, 31, 8, 0, "1", sizeof[ZStream]() as i32)
+        foreign8[ZStreamPointer, i32, i32, i32, i32, i32, i64, i32, i32](
+            init, slot, stream, -1, 8, 31, 8, 0, version, sizeof[ZStream]() as i32)
     }
     if status == -4 { return Err(memory()) }
     if status != 0 { return Err(protocol("zlib initialization failed")) }
