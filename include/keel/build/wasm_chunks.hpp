@@ -46,12 +46,31 @@ struct WasmChunkPlan {
     // The dependency order is part of the loader protocol. All requests can
     // start together, while imports must be instantiated before their callers.
     [[nodiscard]] std::string importmap_json() const {
-        std::string json = "{\"entry\":\"" + chunks.at(entry).logical_id + "\",\"imports\":{";
+        std::string json = "{\"entry\":";
+        const auto quote = [&](std::string_view text) {
+            json += '"';
+            for (unsigned char byte : text) {
+                if (byte < 0x20) {
+                    constexpr std::string_view hex = "0123456789abcdef";
+                    json += "\\u00";
+                    json += hex[byte >> 4];
+                    json += hex[byte & 0xf];
+                } else {
+                    if (byte == '"' || byte == '\\') json += '\\';
+                    json += static_cast<char>(byte);
+                }
+            }
+            json += '"';
+        };
+        quote(chunks.at(entry).logical_id);
+        json += ",\"imports\":{";
         bool comma = false;
         for (const auto& [name, chunk] : chunks) {
             if (comma) json += ',';
             comma = true;
-            json += '"' + chunk.logical_id + "\":\"" + chunk.url + '"';
+            quote(chunk.logical_id);
+            json += ':';
+            quote(chunk.url);
         }
         json += "},\"preload\":{";
         comma = false;
@@ -59,10 +78,11 @@ struct WasmChunkPlan {
             if (chunk.preload.empty()) continue;
             if (comma) json += ',';
             comma = true;
-            json += '"' + chunk.logical_id + "\":[";
+            quote(chunk.logical_id);
+            json += ":[";
             for (size_t i = 0; i < chunk.preload.size(); ++i) {
                 if (i) json += ',';
-                json += '"' + chunk.preload[i] + '"';
+                quote(chunk.preload[i]);
             }
             json += ']';
         }

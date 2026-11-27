@@ -1899,6 +1899,17 @@ void test_wasm_chunks() {
           "entry chunk leaves lazy routes out of its eager closure");
     check(first.order.front() == "keel_rt_core" && first.order[1] == "std_core", "L0 builds first");
 
+    auto escaped = first;
+    auto& escaped_entry = escaped.chunks.at(escaped.entry);
+    escaped_entry.logical_id = "keel:\"\\";
+    escaped_entry.url = "path\nfile";
+    escaped_entry.preload = {"keel:\t\x01"};
+    const auto json = escaped.importmap_json();
+    check(json.starts_with(R"({"entry":"keel:\"\\","imports":{"keel:\"\\":"path\u000afile")") &&
+          json.find(R"("keel:\"\\":["keel:\u0009\u0001"])") != std::string::npos,
+          "WASM import map escapes entry, keys, URLs and preload IDs");
+
+
     ActionCache writer(shared_cache.path, project_a.path);
     ActionCache reader(shared_cache.path, project_b.path);
     int compiles = 0;
