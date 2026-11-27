@@ -1,0 +1,53 @@
+import std.err.{ErrorManagerV1, ServiceErrMgr, StrictErrMgr, TrapDecision, TrapKind, isolate}
+
+extern "c" fn keel_trap_with_kind(kind: i32, message: String) -> void
+
+fn fail() -> i64 {
+    unsafe { keel_trap_with_kind(1, "request quota") }
+    return 0
+}
+
+struct Response {
+    code: i64,
+    text: String,
+}
+
+fn succeed() -> Response { return Response { code: 42, text: "created" } }
+fn nothing() -> void {}
+
+fn main() -> i64 {
+    let service = ServiceErrMgr.create()
+    defer service.destroy()
+    let strict = StrictErrMgr.create()
+    defer strict.destroy()
+    let first = isolate[i64](fail)
+    match first {
+        Ok(_) => assert_msg(false, "trap should be isolated"),
+        Err(info) => {
+            assert_msg(info.kind == TrapKind.QuotaExceeded, "trap kind must survive the C boundary")
+            assert_msg(info.message == "request quota", "trap message")
+            assert_msg(info.pc_count <= 8 && !info.holding_shared_lock, "trap metadata")
+            assert_msg(service.decide(info, false) == TrapDecision.IsolateTask, "service policy")
+            assert_msg(strict.decide(info, false) == TrapDecision.AbortProcess, "strict policy")
+            assert_msg(service.decide(info, true) == TrapDecision.PoisonAndAbort, "shared lock policy")
+            match isolate[i64](fail) {
+                Ok(_) => assert_msg(false, "second trap should be caught"),
+                Err(_) => {},
+            }
+            assert_msg(info.message == "request quota", "the first snapshot survives a later trap")
+        },
+    }
+    match isolate[Response](succeed) {
+        Ok(result) => {
+            assert_eq(result.code, 42)
+            assert_msg(result.text == "created", "aggregate result")
+        },
+        Err(_) => assert_msg(false, "success should return a value"),
+    }
+    match isolate[void](nothing) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "void body should succeed"),
+    }
+    println("trap isolation PASS")
+    return 0
+}
