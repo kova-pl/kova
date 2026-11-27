@@ -1,5 +1,10 @@
 //! Single-engine-thread reactive storage. Create the graph in the UI's
-//! long-lived memory scope and keep it in that MutIsland's root.
+//! long-lived memory scope and keep it in that MutIsland's root. Run graph
+//! mutations in its mutable activation and destroy the graph before the island.
+//!
+//! Handles are graph-local. Pass named callbacks and an explicit context that
+//! stays valid until the callback's owner is disposed. Flush once at the end
+//! of a frame, or use a batch to commit at the outermost end_batch.
 
 package std.ui
 
@@ -430,7 +435,12 @@ impl ReactiveGraph {
         return key
     }
 
-    @no_suspend fn create_signal_value[T](self, slab: SlotMap[T], value_type: ValueType, value: T) -> SignalHandle {
+    @no_suspend fn create_signal_value[T](
+        self,
+        slab: SlotMap[T],
+        value_type: ValueType,
+        value: T,
+    ) -> SignalHandle {
         assert_msg(!self.is_in_compute_phase(), "cannot create a signal during compute")
         let slot = slab.insert(value)
         let key = self.insert_node(NodeHeader {
@@ -442,7 +452,12 @@ impl ReactiveGraph {
         return SignalHandle { idx: key.index as u32, generation: key.generation as u32 }
     }
 
-    @no_suspend fn read_signal[T](self, handle: SignalHandle, slab: SlotMap[T], value_type: ValueType) -> Option[T] {
+    @no_suspend fn read_signal[T](
+        self,
+        handle: SignalHandle,
+        slab: SlotMap[T],
+        value_type: ValueType,
+    ) -> Option[T] {
         let node = self.nodes.get(graph_slot(handle.idx, handle.generation)) orelse { return None }
         if node.kind != NODE_SIGNAL || node.value_type != value_type { return None }
         self.track_read(handle.idx as i32, node)
@@ -520,7 +535,12 @@ impl ReactiveGraph {
     @no_suspend fn node_at(self, index: i32) -> NodeHeader {
         return self.nodes.get(linked_slot(self.nodes, index)) orelse {
             assert_msg(false, "missing reactive node")
-            NodeHeader { kind: NODE_SIGNAL, value_type: ValueType.Int, value_slot: 0, value_generation: 0 }
+            NodeHeader {
+                kind: NODE_SIGNAL,
+                value_type: ValueType.Int,
+                value_slot: 0,
+                value_generation: 0,
+            }
         }
     }
 
@@ -771,7 +791,10 @@ impl ReactiveGraph {
         self, kind: u8, slab: SlotMap[T], value_type: ValueType, initial: T,
         computations: SlotMap[Computation[T]], op: Computation[T],
     ) -> SlotKey {
-        assert_msg(!self.is_in_compute_phase(), "cannot register a reactive consumer during compute")
+        assert_msg(
+            !self.is_in_compute_phase(),
+            "cannot register a reactive consumer during compute",
+        )
         let slot = slab.insert(initial)
         return self.insert_node(NodeHeader {
             kind: kind,
@@ -784,7 +807,12 @@ impl ReactiveGraph {
         })
     }
 
-    @no_suspend fn read_memo[T](self, handle: MemoHandle, slab: SlotMap[T], value_type: ValueType) -> Option[T] {
+    @no_suspend fn read_memo[T](
+        self,
+        handle: MemoHandle,
+        slab: SlotMap[T],
+        value_type: ValueType,
+    ) -> Option[T] {
         let key = graph_slot(handle.idx, handle.generation)
         let node = self.nodes.get(key) orelse { return None }
         if node.kind != NODE_MEMO || node.value_type != value_type { return None }
@@ -795,7 +823,6 @@ impl ReactiveGraph {
         return slab.get(node.value_key())
     }
 }
-
 
 // Use named compute functions with explicit context to keep the update path
 // free of closure allocation. Reads of signals and memos track automatically.
@@ -997,7 +1024,12 @@ impl ReactiveGraph {
         }
     }
 
-    @no_suspend fn copy_binding_value[T: ReactiveEq](self, dst: NodeHeader, src: NodeHeader, slab: SlotMap[T]) -> bool {
+    @no_suspend fn copy_binding_value[T: ReactiveEq](
+        self,
+        dst: NodeHeader,
+        src: NodeHeader,
+        slab: SlotMap[T],
+    ) -> bool {
         let value = slab.get(src.value_key()) orelse { return false }
         let old = slab.get(dst.value_key()) orelse { return false }
         if dst.version != 0 && old.reactive_equal(value) { return false }
@@ -1036,7 +1068,12 @@ impl ReactiveGraph {
         }
     }
 
-    fn apply_value[T](self, node: NodeHeader, slab: SlotMap[T], computations: SlotMap[Computation[T]]) -> void {
+    fn apply_value[T](
+        self,
+        node: NodeHeader,
+        slab: SlotMap[T],
+        computations: SlotMap[Computation[T]],
+    ) -> void {
         let op = computations.get(node.computation) orelse { return }
         let value = slab.get(node.value_key()) orelse { return }
         if node.kind == NODE_EFFECT {
@@ -1194,10 +1231,11 @@ impl ReactiveGraph {
         let mut node = self.nodes.get(key) orelse { return None }
         if node.kind != NODE_SIGNAL || node.owner_idx == NO_OWNER { return None }
         let owner = self.owner_at(node.owner_idx as i32)
+        let generation = node.request_generation.checked_add(1) orelse { return None }
 
         self.cancel_completion(node)
         node.pending_completion = SlotKey { index: -1, generation: 0 }
-        node.request_generation += 1
+        node.request_generation = generation
         node.request_open = true
         let _ = self.nodes.set(key, node)
         return Some(AsyncSignal {
@@ -1208,12 +1246,18 @@ impl ReactiveGraph {
     }
 
     @no_suspend fn open_request(self, request: AsyncSignal) -> Option[NodeHeader] {
-        let node = self.nodes.get(graph_slot(request.signal.idx, request.signal.generation)) orelse { return None }
+        let node = self.nodes.get(graph_slot(
+            request.signal.idx,
+            request.signal.generation,
+        )) orelse { return None }
         if node.kind != NODE_SIGNAL || !node.request_open || node.request_generation != request.generation {
             return None
         }
         if node.owner_idx != request.owner.idx { return None }
-        if !self.owners.contains_key(graph_slot(request.owner.idx, request.owner.generation)) { return None }
+        if !self.owners.contains_key(graph_slot(
+            request.owner.idx,
+            request.owner.generation,
+        )) { return None }
         return Some(node)
     }
 
