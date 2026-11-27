@@ -1,6 +1,9 @@
 """Build and verify the pinned macOS arm64 cross-language baseline."""
 
 import argparse
+from contextlib import contextmanager
+import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -13,6 +16,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 
@@ -20,7 +24,6 @@ SUITE = Path(__file__).resolve().parent
 ROOT = SUITE.parent.parent
 WORK = ROOT / "build/wave-prod-bench"
 KEEL = ROOT / "build/macos-arm64-release/keelc"
-RUNTIME = KEEL.with_name("libkeel_rt.a")
 BASE_STDLIB = "b30d50693d7bbc4113b3f8dc5d0576cb340fa377"
 DARWIN_TIME = "/usr/bin/time"
 
@@ -101,16 +104,24 @@ def sha256(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def runtime_archive():
+    compiler_dir = KEEL.resolve().parent
+    installed = compiler_dir.parent / "lib/libkeel_rt.a"
+    return installed if installed.is_file() else compiler_dir / "libkeel_rt.a"
+
+
 def artifact_identity():
-    return {"keelc_sha256": sha256(KEEL), "libkeel_rt_sha256": sha256(RUNTIME)}
+    return {"keelc_sha256": sha256(KEEL), "libkeel_rt_sha256": sha256(runtime_archive())}
 
 
 def toolchain():
     require(platform.system() == "Darwin" and platform.machine() == "arm64",
             "this baseline requires native macOS arm64")
-    require(os.access(KEEL, os.X_OK) and RUNTIME.is_file(),
+    runtime = runtime_archive()
+    require(os.access(KEEL, os.X_OK) and runtime.is_file(),
             f"expected the read-only compiler and runtime under {KEEL.parent}")
     git_revision = value("git", "-C", ROOT, "rev-parse", "HEAD")
+    git_dirty = bool(value("git", "-C", ROOT, "status", "--porcelain", "--untracked-files=normal"))
     go = value("env", "GOTOOLCHAIN=local", "GOENV=off", "go", "version")
     rust = value("rustc", "--version")
     clang = value("clang", "--version")
@@ -120,7 +131,7 @@ def toolchain():
             "expected a native arm64 Rust toolchain")
     require(clang.splitlines()[0] == "Apple clang version 21.0.0 (clang-2100.1.1.101)"
             and "Target: arm64-apple-darwin" in clang, f"expected pinned Apple Clang 21, got {clang}")
-    symbols = value("nm", "-gU", RUNTIME)
+    symbols = value("nm", "-gU", runtime)
     native_http = re.search(r" T _keel_tcp_recv_http$", symbols, re.M) is not None
     revision = git_revision if native_http else BASE_STDLIB
     archive, _ = command(["git", "-C", ROOT, "archive", revision, "std"])
@@ -155,6 +166,8 @@ def toolchain():
             "load_average_start": list(os.getloadavg()),
         },
         "repo_revision_at_start": git_revision,
+        "git_dirty": git_dirty,
+        "stdlib_tree_sha": value("git", "-C", ROOT, "rev-parse", f"{git_revision}:std"),
     }
 
 
@@ -378,7 +391,7 @@ def record(results, workload, profile, round_index, measure, width=None):
         results[workload].append(data)
 
 
-def runtime_workloads(results, meta, env, rounds):
+def runtime_workloads(results, meta, env, rounds, warmup, b3_conns):
     adapter = meta["keel"]["http_adapter"]
     loadgen = WORK / "loadgen"
     command(["go", "build", "-trimpath", "-o", loadgen, SUITE / "loadgen.go"], env=env)
@@ -389,9 +402,9 @@ def runtime_workloads(results, meta, env, rounds):
             output = WORK / f"{workload}-{profile}"
             command(compile_spec(workload, profile, adapter, output), env=env)
             binaries[profile] = output
-        widths = HTTP_WIDTHS if workload == B3 else (None,)
+        widths = b3_conns if workload == B3 else (None,)
         for width in widths:
-            for index in range(-1, rounds):
+            for index in range(-warmup, rounds):
                 for profile in rotated(profiles, max(index, 0)):
                     binary = binaries[profile]
 
@@ -405,14 +418,14 @@ def runtime_workloads(results, meta, env, rounds):
                     record(results, workload, profile, index, measure, width)
 
 
-def build_workload(results, meta, env, rounds):
+def build_workload(results, meta, env, rounds, warmup):
     adapter = meta["keel"]["http_adapter"]
     profiles = BUILD_PROFILES
     cold_cache = WORK / "go-cold-cache"
     binaries = {profile: WORK / f"b6-{profile}" for profile in profiles}
     specs = {profile: compile_spec(B6, profile, adapter, binaries[profile]) for profile in profiles}
     src_counts = {profile: sloc(source_files(B6, profile_extension(profile), adapter)) for profile in profiles}
-    for index in range(-1, rounds):
+    for index in range(-warmup, rounds):
         for profile in rotated(profiles, max(index, 0)):
             binary = binaries[profile]
 
@@ -439,7 +452,96 @@ def build_workload(results, meta, env, rounds):
         require(rss >= LIVE_GRAPH_BYTES, f"B6 {profile} combined program did not retain the live graph")
 
 
-def report_markdown(report):
+WASM_FIXTURE = ROOT / "tests/wasm/fixtures/layered"
+WASM_PROBE = """
+import assert from "node:assert/strict";
+import {readFile} from "node:fs/promises";
+import {join} from "node:path";
+import {pathToFileURL} from "node:url";
+
+const [single, layered] = process.argv.slice(1);
+const {instance} = await WebAssembly.instantiate(await readFile(single));
+assert.equal(instance.exports.keel_fn_main(), 42n);
+const {createLoader} = await import(pathToFileURL(join(layered, "keel-loader.mjs")));
+const fetched = new Set();
+const loader = await createLoader("https://keel.test/importmap.json", {
+    async fetch(url) {
+        const name = new URL(url).pathname.slice(1);
+        assert.match(name, /^[\\w.-]+$/);
+        fetched.add(name);
+        return new Response(await readFile(join(layered, name)), {
+            headers: {"Content-Type": name.endsWith(".wasm") ? "application/wasm" : "application/json"},
+        });
+    },
+});
+assert.equal(await loader.run(), 42n);
+console.log(JSON.stringify([...fetched].sort()));
+"""
+
+
+def wasm_closure(env):
+    node = shutil.which("node")
+    require(node, "--wasm-closure requires Node.js")
+    source = WORK / "pure.keel"
+    source.write_text("fn main() -> i64 { return 42 }\n")
+    single = WORK / "standalone.wasm"
+    app = shutil.copytree(WASM_FIXTURE, WORK / "wasm-fixture")
+    layered = WORK / "wasm-layered"
+    flags = ["--target=wasm32-unknown-unknown", "-Oz"]
+    command([KEEL, "build", source, *flags, "--wasm-chunks=single", "-o", single], env=env)
+    command([KEEL, "build", app, *flags, "--wasm-chunks=layered", "-o", layered], env=env)
+    fetched, _ = command([node, "--input-type=module", "-e", WASM_PROBE, single, layered], env=env)
+    imports = json.loads((layered / "importmap.json").read_text())["imports"]
+
+    def chunk(package):
+        matches = [name for key, name in imports.items() if key.startswith(f"keel:{package}@")]
+        require(len(matches) == 1, f"expected one WASM chunk for {package}")
+        return layered / matches[0]
+
+    runtime = chunk("keel_rt_core")
+    std_core = chunk("std_core")
+    scripts = [layered / "keel-loader.mjs", layered / "keel-wasm-host.mjs"]
+    startup = scripts + [layered / name for name in json.loads(fetched)]
+    groups = {
+        "Standalone -Oz (return 42)": [single],
+        "keel_rt_core": [runtime],
+        "keel_rt_core + std_core (L0)": [runtime, std_core],
+        "L0 + loader + host JS": [runtime, std_core, *scripts],
+        "Layered app cold run (including manifest and fetched chunks)": startup,
+    }
+    rows = {}
+    for label, paths in groups.items():
+        files = {}
+        for path in dict.fromkeys(paths):
+            data = path.read_bytes()
+            files[path.name] = {"raw_bytes": len(data), "gzip_bytes": len(gzip.compress(data, mtime=0))}
+        rows[label] = {key: sum(file[key] for file in files.values()) for key in ("raw_bytes", "gzip_bytes")}
+        rows[label]["files"] = files
+    return rows
+
+
+def summarize_rounds(results):
+    summary = {}
+    for workload, samples in results.items():
+        groups = {}
+        for sample in samples:
+            group = groups.setdefault((sample["profile"], sample.get("workers") if workload == B3 else None), {})
+            for key, value in sample.items():
+                if type(value) in (int, float) and key != "round":
+                    group.setdefault(key, []).append(value)
+                elif key == "phase_ns":
+                    for phase, duration in value.items():
+                        group.setdefault(f"phase_ns.{phase}", []).append(duration)
+        summary[workload] = [
+            {"profile": profile, **({"connections": width} if width is not None else {}),
+             "metrics": {key: {"median": statistics.median(values), "min": min(values), "max": max(values)}
+                         for key, values in series.items()}}
+            for (profile, width), series in groups.items()
+        ]
+    return summary
+
+
+def report_markdown(report, json_sha256):
     meta = report["toolchain"]
     keel = meta["keel"]
     host = meta["host"]
@@ -448,13 +550,14 @@ def report_markdown(report):
         "# Keel cross-language benchmark",
         "",
         f"{host['cpu']} · {host['logical_cpus']} logical CPUs · {host['memory_bytes'] // 1024**3} GiB RAM · macOS {host['macos']} ({host['os_build']})",
-        f"One warmup and {report['measured_rounds']} measured rounds per row. Tables show medians of per-round measurements.",
+        f"{report['warmup_rounds']} warmup and {report['measured_rounds']} measured rounds per row. Tables show medians of per-round measurements.",
         "",
-        f"- Keel compiler SHA-256 `{keel['keelc_sha256']}`",
-        f"- Keel runtime archive SHA-256 `{keel['libkeel_rt_sha256']}`",
         f"- Keel std snapshot `{keel['stdlib_revision']}` · HTTP adapter `{keel['http_adapter']}`",
         f"- {meta['go']} · {meta['rustc']} · {meta['clang'].splitlines()[0]}",
         "",
+        "## Provenance", "", "```json",
+        json.dumps(report["provenance"], indent=2),
+        "```", "", f"Report JSON SHA-256 `{json_sha256}`", "",
     ]
 
     def table(title, columns):
@@ -486,7 +589,7 @@ def report_markdown(report):
             f"{median(logs, 'go_gc_cycles'):g}" if profile == "go" else "—")
     lines.append("")
     table("B3 · HTTP/1.1 keep-alive", ["Profile", "Connections", "QPS", "P50 µs", "P99 µs", "P99.9 µs", "Errors", "Server RSS MiB"])
-    for width in HTTP_WIDTHS:
+    for width in report["b3_conns"]:
         for profile in LANGUAGES:
             logs = samples(B3, profile, width)
             row(LABELS[profile], width, f"{median(logs, 'qps'):,.0f}",
@@ -511,62 +614,190 @@ def report_markdown(report):
         logs = samples(B6, profile)
         row(LABELS[profile], f"{median(logs, 'compile_ns', 1e6):,.2f}",
             f"{median(logs, 'stripped_bytes', 1024):,.2f}", logs[0]["sloc"])
-    lines.extend(["", "All measured rounds and warmups passed the workload checks. "
-                  "The JSON report contains individual rounds and the exact toolchain and host metadata.", ""])
+    if "wasm_closure" in report:
+        lines.append("")
+        table("WASM first-load bytes", ["Artifacts", "Raw bytes", "Gzip bytes"])
+        for label, size in report["wasm_closure"].items():
+            row(label, size["raw_bytes"], size["gzip_bytes"])
+        lines.extend(["", "Gzip totals sum independently compressed files. The layered cold run "
+                      "uses the compiler's layered test fixture and includes the files read by its loader."])
+    lines.extend(["", "## Per-round measurements", ""])
+    for workload, groups in report["summary"].items():
+        lines.extend(["<details>", f"<summary>{workload}</summary>", ""])
+        for group in groups:
+            width = group.get("connections")
+            label = LABELS[group["profile"]] + (f" · {width} connections" if width else "")
+            logs = samples(workload, group["profile"], width)
+            lines.extend([f"**{label}**", "",
+                          "| Metric | Median | Min | Max | " + " | ".join(f"Round {r['round']}" for r in logs) + " |",
+                          "| --- |" + " ---: |" * (3 + len(logs))])
+            for key, stats in group["metrics"].items():
+                if key.startswith("phase_ns."):
+                    values = [r["phase_ns"][key.split(".", 1)[1]] for r in logs]
+                else:
+                    values = [r[key] for r in logs]
+                row(key, stats["median"], stats["min"], stats["max"], *values)
+            lines.append("")
+        lines.extend(["</details>", ""])
     return "\n".join(lines)
 
 
-def suite_digest():
+def suite_digest(include_wasm):
     digest = hashlib.sha256()
-    for path in sorted(SUITE.rglob("*")):
-        if path.is_file() and path.name not in {"results.json", "results.md"}:
-            digest.update(path.relative_to(SUITE).as_posix().encode() + b"\0")
-            digest.update(bytes.fromhex(sha256(path)))
+    roots = (SUITE, WASM_FIXTURE) if include_wasm else (SUITE,)
+    for root in roots:
+        for path in sorted(root.rglob("*")):
+            parts = path.relative_to(root).parts
+            if path.name in {"results.json", "results.md"} or any(
+                part.startswith(".") or part == "__pycache__" for part in parts
+            ):
+                continue
+            if path.is_file():
+                digest.update(path.relative_to(ROOT).as_posix().encode() + b"\0")
+                digest.update(bytes.fromhex(sha256(path)))
     return digest.hexdigest()
 
 
-def run(rounds):
-    WORK.mkdir(parents=False)
+@contextmanager
+def report_lock(directory, mode):
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, mode)
+        yield
+    finally:
+        os.close(fd)
+
+
+def publish_reports(report, directory):
+    json_data = (json.dumps(report, indent=2, allow_nan=False) + "\n").encode()
+    markdown = report_markdown(report, hashlib.sha256(json_data).hexdigest())
+    json_path = directory / "results.json"
+    md_path = directory / "results.md"
+    # Stage both files on the destination filesystem. Writers and the sync
+    # verifier take the same lock across the two renames.
+    with report_lock(directory, fcntl.LOCK_EX), tempfile.TemporaryDirectory(
+        dir=directory, prefix=".benchmark-"
+    ) as staging:
+        staged_json = Path(staging) / json_path.name
+        staged_md = Path(staging) / md_path.name
+        for path, data in ((staged_json, json_data), (staged_md, markdown.encode())):
+            with path.open("wb") as file:
+                file.write(data)
+                file.flush()
+                os.fsync(file.fileno())
+        backup = Path(staging) / "previous.json"
+        if json_path.exists():
+            os.link(json_path, backup)
+        staged_json.replace(json_path)
+        try:
+            staged_md.replace(md_path)
+        except OSError:
+            if backup.exists():
+                backup.replace(json_path)
+            else:
+                json_path.unlink()
+            raise
+    return markdown
+
+
+def verify_sync(directory):
+    with report_lock(directory, fcntl.LOCK_SH):
+        json_data = (directory / "results.json").read_bytes()
+        markdown = (directory / "results.md").read_text(encoding="utf-8")
+    report = json.loads(json_data)
+    require(isinstance(report, dict), "invalid JSON report")
+    meta = report.get("provenance")
+    match = re.search(r"^## Provenance\n\n```json\n(.*?)\n```\n\nReport JSON SHA-256 `([0-9a-f]{64})`$",
+                      markdown, re.M | re.S)
+    require(isinstance(meta, dict) and match, "reports lack shared provenance metadata")
+    md_meta = json.loads(match[1])
+    require(isinstance(md_meta, dict), "invalid Markdown provenance metadata")
+    for key in ("git_head_sha", "keelc_sha256"):
+        require(isinstance(meta.get(key), str) and meta[key] and meta[key] == md_meta.get(key),
+                f"reports disagree on {key}")
+    require(match[2] == hashlib.sha256(json_data).hexdigest(),
+            "reports come from different measurement runs")
+    require(meta == md_meta, "reports disagree on provenance")
+
+
+def run(rounds, warmup, b3_conns, include_wasm):
+    WORK.mkdir(parents=True)
     try:
         env = environment()
-        os.environ["TMPDIR"] = str(WORK)
         meta = toolchain()
-        source_digest = suite_digest()
+        source_digest = suite_digest(include_wasm)
         print(json.dumps(meta, indent=2), file=sys.stderr, flush=True)
         results = {name: [] for name in WORKLOADS}
-        runtime_workloads(results, meta, env, rounds)
-        build_workload(results, meta, env, rounds)
+        runtime_workloads(results, meta, env, rounds, warmup, b3_conns)
+        build_workload(results, meta, env, rounds, warmup)
+        wasm = wasm_closure(env) if include_wasm else None
         require(all(meta["keel"][name] == digest for name, digest in artifact_identity().items()),
                 "read-only Keel artifact changed during benchmarking")
-        require(suite_digest() == source_digest, "benchmark sources changed during benchmarking")
+        require(suite_digest(include_wasm) == source_digest, "benchmark sources changed during benchmarking")
+        require(value("git", "-C", ROOT, "rev-parse", "HEAD") == meta["repo_revision_at_start"],
+                "HEAD changed during benchmarking")
         meta["host"]["load_average_end"] = list(os.getloadavg())
+        timestamp = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         report = {
-            "schema_version": 1,
-            "finished_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "schema_version": 2,
+            "provenance": {
+                "git_head_sha": meta["repo_revision_at_start"],
+                "git_dirty": meta["git_dirty"],
+                "stdlib_tree_sha": meta["stdlib_tree_sha"],
+                "keelc_sha256": meta["keel"]["keelc_sha256"],
+                "libkeel_rt_sha256": meta["keel"]["libkeel_rt_sha256"],
+                "platform": platform.platform(),
+                "cpu": meta["host"]["cpu"],
+                "rounds": rounds,
+                "warmup": warmup,
+                "timestamp_utc": timestamp,
+            },
+            "finished_at_utc": timestamp,
             "suite_sha256": source_digest,
             "measured_rounds": rounds,
-            "warmup_rounds": 1,
+            "warmup_rounds": warmup,
             "toolchain": meta,
+            "b3_conns": b3_conns,
             "benchmarks": results,
+            "summary": summarize_rounds(results),
         }
-        markdown = report_markdown(report)
-        (WORK / "results.json").write_text(json.dumps(report, indent=2) + "\n")
-        (WORK / "results.md").write_text(markdown)
-        for name in ("results.json", "results.md"):
-            (WORK / name).replace(SUITE / name)
-        print(markdown)
+        if wasm is not None:
+            report["wasm_closure"] = wasm
+        print(publish_reports(report, SUITE))
     finally:
         shutil.rmtree(WORK)
 
 
-def main():
+def http_widths(text):
+    try:
+        widths = tuple(int(part) for part in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a comma-separated list of integers") from None
+    if len(set(widths)) != len(widths) or any(not 1 <= width <= 256 for width in widths):
+        raise argparse.ArgumentTypeError("expected distinct B3 connection counts in the load generator range 1–256")
+    return widths
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=3, help="measured rounds per profile (default: 3)")
-    args = parser.parse_args()
+    parser.add_argument("--warmup", type=int, default=1, help="unmeasured rounds per profile (default: 1)")
+    parser.add_argument("--b3-conns", type=http_widths, default=HTTP_WIDTHS,
+                        help="B3 connection counts (default: 32,64)")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--verify-sync", action="store_true", help="verify the published JSON and Markdown without running benchmarks")
+    modes.add_argument("--wasm-closure", action="store_true", help="measure and validate WASM first-load bytes with Node.js")
+    args = parser.parse_args(argv)
     if args.rounds < 1:
         parser.error("--rounds must be positive")
+    if args.warmup < 0:
+        parser.error("--warmup must be non-negative")
     try:
-        run(args.rounds)
+        if args.verify_sync:
+            verify_sync(SUITE)
+            print("Benchmark JSON and Markdown are in sync.")
+        else:
+            run(args.rounds, args.warmup, args.b3_conns, args.wasm_closure)
     except (ValueError, subprocess.SubprocessError, OSError) as err:
         print(f"benchmark failed: {err}", file=sys.stderr)
         return 1

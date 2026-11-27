@@ -138,6 +138,11 @@ verify_marked_diagnostics() {
 
 total=0
 failures=0
+passed_dual_verify=0
+passed_stage0_verify=0
+passed_stage1=0
+passed_fmt=0
+passed_metadata=0
 verify() {
     local command=$1 source=$2 expected=$3 code=${4:-}
     local label="${source#"$root_dir"/}" status0=0 status1=0 failed=0 stderr primary0 primary1
@@ -213,6 +218,11 @@ verify() {
         done
         ((failures += 1))
     else
+        if $stage0_only; then
+            ((passed_stage0_verify += 1))
+        else
+            ((passed_dual_verify += 1))
+        fi
         printf 'PASS %s %s\n' "$command" "$label"
     fi
 }
@@ -261,6 +271,7 @@ verify_stage1() {
         fi
         ((failures += 1))
     else
+        ((passed_stage1 += 1))
         printf 'PASS Stage-1 %s %s\n' "$command" "$label"
     fi
 }
@@ -336,6 +347,7 @@ verify_issue4() {
     local fixture="$fixtures/core_i4_pos_bmeta.keel"
     ((total += 1))
     if verify_bmeta "$fixture"; then
+        ((passed_metadata += 1))
         printf 'PASS check --emit-bmeta %s\n' "${fixture#"$root_dir"/}"
     else
         printf 'FAIL check --emit-bmeta %s\n' "${fixture#"$root_dir"/}" >&2
@@ -385,6 +397,7 @@ verify_issue6_bmeta() {
 
     ((total += 1))
     if emit_bmeta "$fixture_dir/api.keel" "$package_dir/api.bmeta"; then
+        ((passed_metadata += 1))
         printf 'PASS check --emit-bmeta %s\n' "$label"
     else
         printf 'FAIL check --emit-bmeta %s\n' "$label" >&2
@@ -583,6 +596,7 @@ verify_fmt() {
         ((total += 1))
         if ! "$compiler" fmt --check "$retired" >fmt.stdout 2>fmt.stderr &&
             grep -Fq 'use `Result[T, E]`' fmt.stderr; then
+            ((passed_fmt += 1))
             printf 'PASS fmt retired error-union syntax (%s)\n' "${compiler##*/}"
         else
             printf 'FAIL fmt retired error-union syntax (%s)\n' "${compiler##*/}" >&2
@@ -601,6 +615,7 @@ verify_fmt() {
         ((total += 1))
         # Each fmt invocation parses both its input and the formatted output.
         if verify_format_roundtrip "$source"; then
+            ((passed_fmt += 1))
             printf 'PASS fmt %s\n' "$label"
         else
             printf 'FAIL fmt %s\n' "$label" >&2
@@ -620,6 +635,7 @@ verify_struct_field_defaults_bmeta() {
     if emit_bmeta "$package_dir/lib.keel" "$package_dir/lib.bmeta" &&
         grep -Fq '"name":"port","type":"i64","default":"5432"' "$package_dir/lib.bmeta" &&
         grep -Fq '"name":"tls","type":"bool","default":"false"' "$package_dir/lib.bmeta"; then
+        ((passed_metadata += 1))
         printf 'PASS check --emit-bmeta %s\n' "${fixture_dir#"$root_dir"/}/lib.keel"
     else
         printf 'FAIL check --emit-bmeta %s (default metadata missing)\n' "${fixture_dir#"$root_dir"/}/lib.keel" >&2
@@ -652,6 +668,7 @@ verify_struct_field_defaults_bmeta() {
         printf 'FAIL check --emit-bmeta %s (default edit kept fingerprint %s)\n' "${fixture_dir#"$root_dir"/}/lib.keel" "$baseline" >&2
         ((failures += 1))
     else
+        ((passed_metadata += 1))
         printf 'PASS check --emit-bmeta %s (default edit changed fingerprint)\n' "${fixture_dir#"$root_dir"/}/lib.keel"
     fi
 }
@@ -678,6 +695,7 @@ verify_struct_field_defaults_bmeta_forms() {
         grep -Fq '"name":"mask","type":"u32","default":"0xF as u32"' "$package_dir/lib.stage0.bmeta" &&
         grep -Fq '"name":"tag","type":"Option[i64]","default":"Some(42)"' "$package_dir/lib.stage0.bmeta" &&
         grep -Fq '"name":"none","type":"Option[i64]","default":"None"' "$package_dir/lib.stage0.bmeta"; then
+        ((passed_metadata += 1))
         printf 'PASS check --emit-bmeta %s (const/enum/layout/cast/Option defaults)\n' \
             "${fixture_dir#"$root_dir"/}/lib.keel"
     else
@@ -691,6 +709,7 @@ verify_struct_field_defaults_bmeta_forms() {
     fingerprint1=$(bmeta_fingerprint "$package_dir/lib.stage1.bmeta") || fingerprint1=
     ((total += 1))
     if [[ $fingerprint0 =~ ^[[:xdigit:]]{16}$ && $fingerprint0 == "$fingerprint1" ]]; then
+        ((passed_metadata += 1))
         printf 'PASS check --emit-bmeta %s (Stage-0/Stage-1 fingerprint parity)\n' \
             "${fixture_dir#"$root_dir"/}/lib.keel"
     else
@@ -743,6 +762,7 @@ verify_struct_field_defaults() {
 
     ((total += 1))
     if "$stage1" fmt --check "$fixtures/struct_field_defaults.keel" >fmt.stdout 2>fmt.stderr; then
+        ((passed_fmt += 1))
         printf 'PASS fmt --check %s\n' "${fixtures#"$root_dir"/}/struct_field_defaults.keel"
     else
         printf 'FAIL fmt --check %s\n' "${fixtures#"$root_dir"/}/struct_field_defaults.keel" >&2
@@ -933,6 +953,7 @@ verify_stage1_v02_case() {
         cat -- v02.stderr >&2
         ((failures += 1))
     else
+        ((passed_stage1 += 1))
         printf 'PASS Stage-1 %s %s\n' "$command" "$2"
     fi
 }
@@ -1015,6 +1036,7 @@ verify_s1_sound_ergo_demo() {
         cat -- demo.stderr >&2
         ((failures += 1))
     else
+        ((passed_stage1 += 1))
         printf 'PASS Stage-1 run tests/fixtures/s1_sound_ergo_demo.keel\n'
     fi
 }
@@ -1101,6 +1123,7 @@ verify_stage1_v02() {
 
     ((total += 1))
     if verify_wa55_bmeta_closure; then
+        ((passed_metadata += 1))
         printf 'PASS Stage-1 wa55_bmeta_closure\n'
     else
         printf 'FAIL Stage-1 wa55_bmeta_closure\n' >&2
@@ -1115,6 +1138,7 @@ verify_stage1_v02() {
     fi
     ((total += 1))
     if verify_wb56_bmeta_composites; then
+        ((passed_metadata += 1))
         printf 'PASS Stage-1 wb56_bmeta_composites\n'
     else
         printf 'FAIL Stage-1 wb56_bmeta_composites\n' >&2
@@ -1220,6 +1244,7 @@ verify_v1() {
                 ((total += 1))
                 if emit_bmeta "$source" v1-effects.bmeta &&
                     grep -Fq '"effect_mask":7' v1-effects.bmeta; then
+                    ((passed_metadata += 1))
                     printf 'PASS Stage-0/Stage-1 conditional effects metadata\n'
                 else
                     printf 'FAIL Stage-0/Stage-1 conditional effects metadata\n' >&2
@@ -1263,7 +1288,14 @@ verify_v1() {
 }
 
 report_summary() {
-    printf '%d/%d cases passed\n' "$((total - failures))" "$total"
+    local passed=$((total - failures))
+    printf '%d/%d cases passed\n' "$passed" "$total"
+    if [[ $gate == all ]]; then
+        # Includes separately run optimizer, diagnostic, and codegen checks.
+        local specialized=$((passed - passed_dual_verify - passed_stage0_verify - passed_stage1 - passed_fmt - passed_metadata))
+        printf 'Breakdown (passed) | dual-compiler verify=%d | Stage-0-only verify=%d | Stage-1-only=%d | fmt=%d | metadata=%d | specialized=%d | total=%d\n' \
+            "$passed_dual_verify" "$passed_stage0_verify" "$passed_stage1" "$passed_fmt" "$passed_metadata" "$specialized" "$passed"
+    fi
     ((failures == 0))
 }
 
