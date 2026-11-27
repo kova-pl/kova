@@ -107,8 +107,8 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm(32|64)$" AND
 endif()
 
 # Use a target-capable Clang independently of the host C/C++ compiler.
-find_program(KEEL_WASM_CLANG NAMES clang HINTS "${LLVM_TOOLS_BINARY_DIR}")
-find_program(KEEL_WASM_AR NAMES llvm-ar HINTS "${LLVM_TOOLS_BINARY_DIR}")
+find_program(KEEL_WASM_CLANG NAMES clang clang-23 HINTS "${LLVM_TOOLS_BINARY_DIR}")
+find_program(KEEL_WASM_AR NAMES llvm-ar llvm-ar-23 HINTS "${LLVM_TOOLS_BINARY_DIR}")
 set(_keel_wasm_archives "")
 if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
     file(GLOB _keel_runtime_headers CONFIGURE_DEPENDS

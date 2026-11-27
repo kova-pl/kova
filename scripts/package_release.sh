@@ -37,6 +37,11 @@ install -m 755 "$build/keelc$suffix" "$package/bin/keelc$suffix"
 runtime="$build/libkeel_rt.a"
 if [[ "$os" == windows && ! -f "$runtime" ]]; then runtime="$build/keel_rt.lib"; fi
 install -m 644 "$runtime" "$package/lib/libkeel_rt.a"
+for wasm_archive in libkeel_rt_core_wasm32.a libkeel_rt_core_wasm64.a libkeel_rt_wasip2.a; do
+    if [[ -f "$build/$wasm_archive" ]]; then
+        install -m 644 "$build/$wasm_archive" "$package/lib/$wasm_archive"
+    fi
+done
 cp -R "$root/std" "$root/x" "$root/include" "$root/README.md" "$package/"
 
 # A shared LLVM/LLD build must carry its non-system Mach-O dependencies.
