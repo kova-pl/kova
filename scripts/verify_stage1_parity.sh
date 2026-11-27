@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|stage1-v02|s1-sound-ergo|we57|wf|mgr|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|generators|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|stage1-core|stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|generators|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -21,7 +21,7 @@ gate=step12
 stage0_only=false
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=we57|--gate=wf|--gate=mgr|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=generators|--gate=fmt|--gate=stdlib-batteries)
+        --gate=step12|--gate=all|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=generators|--gate=fmt|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
         --stage0-only) stage0_only=true ;;
@@ -60,7 +60,7 @@ require_compiler() {
 
 case "$gate" in
     fmt) require_compiler "$formatter" ;;
-    stage1-v02|s1-sound-ergo|we57|wf|mgr|stdlib-batteries)
+    stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|stdlib-batteries)
         if $stage0_only; then
             printf '%s requires Stage-1 and cannot be combined with --stage0-only\n' "--gate=$gate" >&2
             exit 2
@@ -177,8 +177,8 @@ verify() {
 }
 
 verify_stage1() {
-    local command=$1 source=$2 expected=$3 expected_stdout=${4:-}
-    local label="${source#"$root_dir"/}" status=0 failed=0
+    local command=$1 source=$2 expected=$3 expected_stdout=${4:-} expected_code=${5:-}
+    local label="${source#"$root_dir"/}" status=0 failed=0 primary
     if [[ -z $expected_stdout && -f ${source%.keel}.stdout ]]; then
         expected_stdout="${source%.keel}.stdout"
     fi
@@ -194,6 +194,12 @@ verify_stage1() {
     if ((status != expected)); then
         printf '  Stage-1 exit %d, expected %d\n' "$status" "$expected" >&2
         failed=1
+    elif ((expected != 0)) && [[ -n $expected_code ]]; then
+        primary=$(primary_diagnostic stage1.stderr)
+        if [[ $primary != "$expected_code" ]]; then
+            printf '  Stage-1 primary diagnostic %s, expected %s\n' "${primary:-missing}" "$expected_code" >&2
+            failed=1
+        fi
     elif [[ $command == run && -n $expected_stdout ]] && ! cmp -s "$expected_stdout" stage1.stdout; then
         printf '  Stage-1 stdout differs from the fixture\n' >&2
         diff -u -L Expected -L Stage-1 "$expected_stdout" stage1.stdout >&2 || true
@@ -477,6 +483,7 @@ verify_fmt() {
         "$fixtures/core_i7_pos_annotations_comptime.keel" \
         "$fixtures/core_i38_pos_templates.keel" \
         "$fixtures/core_i41_pos_patterns_guards.keel" \
+        "$fixtures/generic_static_trait_call.keel" \
         "$examples/backend_service/main.keel"; do
         label="${source#"$root_dir"/}"
         ((total += 1))
@@ -542,6 +549,14 @@ verify_stdlib_batteries() {
     verify_stage1 run "$root_dir/tests/fixtures/std_sync_col_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_http_sse_test_demo.keel" 0
     verify_stage1 run "$root_dir/std/std_test.keel" 0
+}
+
+verify_cross_wave() {
+    verify_stage1 run "$root_dir/tests/fixtures/coro_stackless_demo.keel" 0
+    verify_stage1 check "$fixtures/coro_neg_with_err_suspend.keel" 1 E0220
+    verify_stage1 run "$fixtures/generic_static_trait_call.keel" 0
+    verify_stage1 check "$fixtures/generic_static_trait_neg.keel" 1 E0201
+    verify_stage1 run "$fixtures/std_flat_submodule_import.keel" 0
 }
 
 verify_core() {
@@ -863,6 +878,7 @@ case "$gate" in
     stdlib-batteries) verify_stdlib_batteries ;;
     stage1-v02) verify_stage1_v02 ;;
     s1-sound-ergo) verify_s1_sound_ergo ;;
+    cross-wave) verify_cross_wave ;;
     we57) verify_we57 ;;
     wf) verify_wf ;;
     mgr) verify_mgr ;;
@@ -910,6 +926,7 @@ if [[ $gate == all ]]; then
         verify_core
         verify_stage1_v02
         verify_s1_sound_ergo
+        verify_cross_wave
         verify_we57
         verify_wf
         verify_mgr
