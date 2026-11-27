@@ -147,6 +147,91 @@ void test_trap_info() {
 #endif
 }
 
+struct EvidenceBinding {
+    keel_evidence_frame_t frame;
+    keel_cleanup_node_t cleanup;
+};
+
+struct EvidenceProbe {
+    TrapPolicyProbe inner;
+    int inner_value = 2;
+    int outer_value = 1;
+};
+
+int64_t trap_with_evidence(void* arg) {
+    auto& probe = *static_cast<EvidenceProbe*>(arg);
+    EvidenceBinding mem, err, task, ctx;
+    keel_error_manager_t manager{inspect_trap, &probe.inner};
+    keel_ctx_evidence_t entry{7, &probe.inner_value};
+    keel_evidence_mem_push(&mem.frame, &mem.cleanup, &probe.inner_value);
+    keel_evidence_err_push(&err.frame, &err.cleanup, &manager);
+    keel_evidence_task_push(&task.frame, &task.cleanup, &probe.inner_value);
+    keel_evidence_ctx_push(&ctx.frame, &ctx.cleanup, &entry);
+    keel_ctx_push(8, &probe.inner_value);
+    keel_mem_push(nullptr);
+    require(!keel_mem_current() && keel_evidence_task_current() == &probe.inner_value &&
+            keel_ctx_get(7) == &probe.inner_value && keel_ctx_get(8) == &probe.inner_value,
+            "inner evidence did not shadow the outer scope");
+    return trap_from_local_message(nullptr);
+}
+
+void test_evidence_frames() {
+    constexpr unsigned depth = 192;
+    static_assert(sizeof(keel_evidence_frame_t) == 16);
+    EvidenceBinding mem[depth], err[depth], task[depth], ctx[depth];
+    keel_ctx_evidence_t entries[depth];
+    unsigned value = 1;
+    EvidenceProbe probe;
+    auto* original = keel_cleanup_top();
+#if defined(__APPLE__) || defined(__GLIBC__)
+    AllocationWatch watch;
+#endif
+    for (unsigned repeat = 0; repeat < 3; ++repeat) {
+        for (unsigned i = 0; i < depth; ++i) {
+            entries[i] = {i, &value};
+            keel_evidence_mem_push(&mem[i].frame, &mem[i].cleanup, &value);
+            keel_evidence_err_push(&err[i].frame, &err[i].cleanup, nullptr);
+            keel_evidence_task_push(&task[i].frame, &task[i].cleanup, &value);
+            keel_evidence_ctx_push(&ctx[i].frame, &ctx[i].cleanup, &entries[i]);
+        }
+        require(keel_mem_current() == &value && keel_ctx_get(0) == &value &&
+                keel_evidence_task_current() == &value, "deep stack evidence lookup failed");
+        for (unsigned i = depth; i-- > 0;) {
+            keel_evidence_ctx_pop(&ctx[i].frame, &ctx[i].cleanup);
+            keel_evidence_task_pop(&task[i].frame, &task[i].cleanup);
+            keel_evidence_err_pop(&err[i].frame, &err[i].cleanup);
+            keel_evidence_mem_pop(&mem[i].frame, &mem[i].cleanup);
+        }
+        for (unsigned i = 0; i < 128; ++i) keel_mem_push(&value);
+        for (unsigned i = 0; i < 256; ++i) keel_ctx_push(i, &value);
+        for (unsigned i = 0; i < 32; ++i) keel_err_mgr_push(nullptr, nullptr);
+        require(keel_mem_current() == &value && keel_ctx_get(0) == &value, "legacy evidence lookup failed");
+        for (unsigned i = 0; i < 32; ++i) keel_err_mgr_pop();
+        for (unsigned i = 256; i-- > 0;) keel_ctx_pop(i);
+        for (unsigned i = 0; i < 128; ++i) keel_mem_pop();
+    }
+
+    keel_mem_push(&probe.outer_value);
+    keel_ctx_push(7, &probe.outer_value);
+    keel_evidence_task_push(&task[0].frame, &task[0].cleanup, &probe.outer_value);
+    auto* outer = keel_cleanup_top();
+    TrapPolicyProbe boundary{};
+    keel_trap_info_t info{};
+    require(!keel_rt_isolate_call(trap_with_evidence, &probe, inspect_trap, &boundary, nullptr, &info) &&
+            probe.inner.calls == 1 && boundary.calls == 0, "scoped ErrorManager did not decide");
+    require(keel_cleanup_top() == outer && keel_mem_current() == &probe.outer_value &&
+            keel_ctx_get(7) == &probe.outer_value && !keel_ctx_get(8) &&
+            keel_evidence_task_current() == &probe.outer_value,
+            "trap did not restore all outer evidence slots");
+    keel_evidence_task_pop(&task[0].frame, &task[0].cleanup);
+    keel_ctx_pop(7);
+    keel_mem_pop();
+    require(keel_cleanup_top() == original, "evidence left stale cleanup nodes");
+#if defined(__APPLE__) || defined(__GLIBC__)
+    require(allocations.load(std::memory_order_relaxed) == 0, "evidence hot path allocated memory");
+#endif
+}
+
 void check_packet(const keel_crash_packet_t& packet, keel_crash_carrier_kind_t carrier) {
     require(packet.magic == KEEL_CRASH_PACKET_MAGIC &&
             packet.version == KEEL_CRASH_PACKET_VERSION, "wrong packet header");
@@ -398,6 +483,7 @@ int main(int argc, char** argv) {
 
     require(keel_debug_prepare_thread(), "could not prepare native thread");
     test_trap_info();
+    test_evidence_frames();
     keel_domain_t domain{};
     keel_domain_boot(&domain, 42, 1 << 20, 1);
     auto* frame = keel_current_frame();

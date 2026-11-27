@@ -265,7 +265,6 @@ static void exec_release(keel_exec_rec_t* rec) {
     if (atomic_fetch_sub_explicit(&rec->refs, 1, memory_order_acq_rel) != 1) return;
     if (!rec->coroutine) keel_os_cond_destroy(&rec->thread_cond);
     keel_os_mutex_destroy(&rec->gate);
-    keel_scope_stacks_release(&rec->scopes);
     free(rec);
 }
 
@@ -412,7 +411,7 @@ static keel_carrier_waker_t carrier_arm(keel_exec_rec_t* rec) {
 
 static bool carrier_park(keel_exec_rec_t* rec, keel_carrier_waker_t waker, uint64_t deadline_ns) {
     if (waker.ops != &episode_ops || waker.target->carrier != rec) return false;
-    if (rec->isolation.in_trap_handler) keel_rt_fatal_trap("ErrorManager.decide cannot suspend");
+    if (keel_trap_policy_active()) keel_rt_fatal_trap("ErrorManager.decide cannot suspend");
     keel_os_mutex_lock(&rec->gate);
     if (!episode_matches(rec, waker.target) || rec->phase != KEEL_CARRIER_PARKING) {
         keel_os_mutex_unlock(&rec->gate);
@@ -868,7 +867,7 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
 void keel_carrier_yield(void) {
     keel_exec_rec_t* rec = bound_rec;
     if (!rec || !rec->coroutine) return;
-    if (rec->isolation.in_trap_handler) keel_rt_fatal_trap("ErrorManager.decide cannot suspend");
+    if (keel_trap_policy_active()) keel_rt_fatal_trap("ErrorManager.decide cannot suspend");
     keel_os_mutex_lock(&rec->gate);
     bool running = rec->phase == KEEL_CARRIER_RUNNING;
     keel_os_mutex_unlock(&rec->gate);
@@ -882,8 +881,7 @@ void keel_carrier_set_switch_observer(keel_switch_observer_t observer, void* arg
 }
 
 bool keel_carrier_is_coroutine(void) {
-    keel_current_carrier_t current = keel_current_carrier();
-    return current.hooks->is_coro;
+    return bound_rec && bound_rec->coroutine;
 }
 
 bool keel_carrier_may_freeze(void) {

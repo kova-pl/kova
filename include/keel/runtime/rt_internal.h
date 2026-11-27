@@ -187,47 +187,46 @@ typedef struct keel_context_frame {
     uint64_t deadline_ns;
 } keel_context_frame_t;
 
-/* Scoped `with (mem: ...)` / `with (ctx: ...)` stacks live directly in a
- * coroutine's execution record. The inline tiers cover ordinary nesting with
- * no allocation; deeper scopes spill into a single heap array that is freed
- * with the record. */
-#define KEEL_SCOPE_MEM_INLINE 8
-#define KEEL_SCOPE_CTX_INLINE 16
+/* The old push ABI has no caller-provided storage. Reserve its original
+ * capacities with the execution, and use stack nodes for the new ABI. */
 #define KEEL_SCOPE_MEM_MAX 128
 #define KEEL_SCOPE_CTX_MAX 256
-
-typedef struct {
-    uint64_t type_id;
-    const void* ptr;
-} keel_ctx_entry_t;
-
-typedef struct {
-    keel_chunk_mgr_t* mem_inline[KEEL_SCOPE_MEM_INLINE];
-    keel_ctx_entry_t ctx_inline[KEEL_SCOPE_CTX_INLINE];
-    keel_chunk_mgr_t** mem_spill;
-    keel_ctx_entry_t* ctx_spill;
-    size_t mem_depth;
-    size_t ctx_depth;
-    size_t mem_capacity;
-    size_t ctx_capacity;
-} keel_scope_stacks_t;
-
-/* Trap isolation is execution-local. A coroutine carries its own boundary and
- * ErrorManager stack so another task on the same worker cannot observe or
- * unwind it. Raw OS threads fall back to the runtime's thread-local state. */
 #define KEEL_ERR_MGR_MAX 32
 
 typedef struct {
-    keel_trap_handler_fn on_trap;
+    keel_evidence_frame_t frame;
+    keel_cleanup_node_t cleanup;
+} keel_evidence_binding_t;
+
+typedef struct {
+    keel_evidence_binding_t binding;
+    keel_ctx_evidence_t entry;
+} keel_legacy_ctx_evidence_t;
+
+typedef struct {
+    keel_evidence_binding_t binding;
+    keel_error_manager_t manager;
+    keel_trap_handler_fn handler;
     void* ctx;
-} keel_err_mgr_entry_t;
+} keel_legacy_err_evidence_t;
+
+typedef struct {
+    keel_evidence_frame_t* mem_top;
+    keel_evidence_frame_t* ctx_top;
+    keel_evidence_frame_t* err_top;
+    keel_evidence_frame_t* task_top;
+    size_t mem_depth;
+    size_t ctx_depth;
+    size_t err_depth;
+    keel_evidence_binding_t legacy_mem[KEEL_SCOPE_MEM_MAX];
+    keel_legacy_ctx_evidence_t legacy_ctx[KEEL_SCOPE_CTX_MAX];
+    keel_legacy_err_evidence_t legacy_err[KEEL_ERR_MGR_MAX];
+} keel_scope_stacks_t;
 
 struct keel_isolation_frame;
 
 typedef struct {
     struct keel_isolation_frame* isolation_top;
-    keel_err_mgr_entry_t err_mgrs[KEEL_ERR_MGR_MAX];
-    size_t err_depth;
     char last_trap[256];
     bool in_trap_handler;
     bool unwinding_trap;
@@ -301,7 +300,9 @@ void keel_trap_capture_pcs(keel_trap_info_t* info, uintptr_t fp, uintptr_t pc);
 /* The scope stacks are embedded in the execution record, so this is an O(1)
  * pointer derivation with no registry lookup or lock. */
 keel_scope_stacks_t* keel_carrier_scopes(keel_exec_rec_t* rec);
-void keel_scope_stacks_release(keel_scope_stacks_t* stacks);
+/* Manual releases can detach a live entry below another scope kind. */
+void keel_cleanup_remove(keel_cleanup_node_t* node);
+bool keel_trap_policy_active(void);
 keel_isolation_state_t* keel_carrier_isolation(keel_exec_rec_t* rec);
 
 /* Scoped allocations shared by byte buffers and typed buffers. `arena` is

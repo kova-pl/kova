@@ -116,20 +116,30 @@ void keel_cleanup_unwind_to(keel_cleanup_node_t* target_top, keel_cleanup_reason
 
 typedef struct keel_isolation_frame {
     struct keel_isolation_frame* prev;
-    keel_cleanup_node_t* cleanup_mark;
+    keel_cleanup_node_t cleanup_mark;
+    keel_chunk_mgr_t* mem_mgr;
     keel_trap_handler_fn on_trap;
     keel_trap_decide_fn decide;
     void* handler_ctx;
     keel_trap_info_t* trap_out;
-    keel_chunk_mgr_t* mem_mgr;
-    size_t mem_depth;
-    size_t ctx_depth;
-    size_t err_depth;
     keel_trap_regs_t regs;
 #if defined(_WIN32)
     volatile bool recovering;
 #endif
 } keel_isolation_frame_t;
+
+void keel_cleanup_remove(keel_cleanup_node_t* node) {
+    keel_cleanup_node_t** link = cleanup_slot();
+    while (*link && *link != node) link = &(*link)->prev;
+    if (!*link) keel_rt_fatal_trap("cleanup node is outside the current chain");
+    *link = node->prev;
+    node->armed = 0;
+}
+
+static keel_scope_stacks_t* current_scopes(void) {
+    keel_exec_rec_t* exec = keel_carrier_bound();
+    return exec ? keel_carrier_scopes(exec) : &g_tls_scopes;
+}
 
 static keel_isolation_state_t* current_isolation_state(void) {
     keel_exec_rec_t* exec = keel_carrier_bound();
@@ -147,42 +157,7 @@ static void remember_trap_message(keel_isolation_state_t* state, const char* msg
     state->last_trap[size] = '\0';
 }
 
-static void capture_isolation_scopes(keel_isolation_frame_t* frame) {
-    keel_exec_rec_t* exec = keel_carrier_bound();
-    keel_scope_stacks_t* stacks = exec ? keel_carrier_scopes(exec) : &g_tls_scopes;
-    frame->mem_depth = stacks->mem_depth;
-    frame->ctx_depth = stacks->ctx_depth;
-    frame->err_depth = current_isolation_state()->err_depth;
-    frame->mem_mgr = keel_current_frame()->mem_mgr;
-}
-
-static void restore_isolation_scopes(const keel_isolation_frame_t* frame) {
-    keel_exec_rec_t* exec = keel_carrier_bound();
-    keel_scope_stacks_t* stacks = exec ? keel_carrier_scopes(exec) : &g_tls_scopes;
-    stacks->mem_depth = frame->mem_depth;
-    stacks->ctx_depth = frame->ctx_depth;
-    keel_current_frame()->mem_mgr = frame->mem_mgr;
-    keel_isolation_state_t* state = current_isolation_state();
-    if (state->err_depth > frame->err_depth) {
-        memset(&state->err_mgrs[frame->err_depth], 0,
-               (state->err_depth - frame->err_depth) * sizeof(state->err_mgrs[0]));
-    }
-    state->err_depth = frame->err_depth;
-    state->in_trap_handler = 0;
-}
-
-void keel_err_mgr_push(keel_trap_handler_fn on_trap, void* ctx) {
-    keel_isolation_state_t* state = current_isolation_state();
-    if (state->err_depth >= KEEL_ERR_MGR_MAX) keel_trap("ErrorManager stack overflow");
-    state->err_mgrs[state->err_depth++] = (keel_err_mgr_entry_t){on_trap, ctx};
-}
-
-void keel_err_mgr_pop(void) {
-    keel_isolation_state_t* state = current_isolation_state();
-    if (state->err_depth) {
-        state->err_mgrs[--state->err_depth] = (keel_err_mgr_entry_t){0};
-    }
-}
+bool keel_trap_policy_active(void) { return current_isolation_state()->in_trap_handler; }
 
 static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn legacy,
                          keel_trap_decide_fn decide, void* ctx, int64_t* result_out,
@@ -193,12 +168,11 @@ static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn le
     keel_isolation_state_t* state = current_isolation_state();
     keel_isolation_frame_t frame;
     frame.prev = state->isolation_top;
-    frame.cleanup_mark = keel_cleanup_top();
+    frame.mem_mgr = keel_current_frame()->mem_mgr;
     frame.on_trap = legacy;
     frame.decide = decide;
     frame.handler_ctx = ctx;
     frame.trap_out = trap_out;
-    capture_isolation_scopes(&frame);
 #if defined(_WIN32)
     frame.recovering = false;
     keel_trap_save_regs(&frame.regs);
@@ -206,9 +180,11 @@ static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn le
 #else
     if (keel_trap_save_regs(&frame.regs)) return false;
 #endif
+    keel_cleanup_push(&frame.cleanup_mark, KEEL_CLEANUP_KIND_DEFER, NULL, NULL);
     state->isolation_top = &frame;
     int64_t result = fn(arg);
     state->isolation_top = frame.prev;
+    keel_cleanup_remove(&frame.cleanup_mark);
     if (result_out) *result_out = result;
     return true;
 }
@@ -269,11 +245,12 @@ static keel_trap_decision_t decide_trap(keel_isolation_state_t* state,
     keel_trap_handler_fn legacy = target ? target->on_trap : NULL;
     keel_trap_decide_fn decide = target ? target->decide : NULL;
     void* ctx = target ? target->handler_ctx : NULL;
-    if (state->err_depth) {
-        keel_err_mgr_entry_t* entry = &state->err_mgrs[state->err_depth - 1];
-        legacy = entry->on_trap;
-        decide = NULL;
-        ctx = entry->ctx;
+    keel_evidence_frame_t* evidence = current_scopes()->err_top;
+    if (evidence) {
+        keel_error_manager_t* manager = evidence->payload;
+        legacy = NULL;
+        decide = manager ? manager->decide : NULL;
+        ctx = manager ? manager->ctx : NULL;
     }
     keel_trap_decision_t decision = KEEL_TRAP_DECISION_ISOLATE_TASK;
     state->in_trap_handler = true;
@@ -310,11 +287,12 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
     info.message = state->last_trap;
 
     state->unwinding_trap = true;
-    keel_cleanup_unwind_to(recover ? target->cleanup_mark : NULL, KEEL_CLEANUP_TRAP);
+    keel_cleanup_unwind_to(recover ? &target->cleanup_mark : NULL, KEEL_CLEANUP_TRAP);
     state->unwinding_trap = false;
     if (recover) {
         state->isolation_top = target->prev;
-        restore_isolation_scopes(target);
+        keel_cleanup_pop(&target->cleanup_mark);
+        keel_current_frame()->mem_mgr = target->mem_mgr;
         if (target->trap_out) *target->trap_out = info;
 #if defined(_WIN32)
         target->recovering = true;
@@ -510,98 +488,130 @@ static void* custom_mem_alloc(keel_custom_mem_mgr_t* mgr, int64_t size) {
     return custom_mem_alloc_aligned(mgr, size, 16);
 }
 
-static size_t mem_capacity(const keel_scope_stacks_t* stacks) {
-    return stacks->mem_capacity ? stacks->mem_capacity : KEEL_SCOPE_MEM_INLINE;
+static void evidence_push(keel_evidence_frame_t** slot, keel_evidence_frame_t* frame,
+                           keel_cleanup_node_t* cleanup, void* payload, keel_cleanup_fn_t restore) {
+    *frame = (keel_evidence_frame_t){*slot, payload};
+    keel_cleanup_push(cleanup, KEEL_CLEANUP_KIND_EVIDENCE, restore, frame);
+    *slot = frame;
 }
 
-static size_t ctx_capacity(const keel_scope_stacks_t* stacks) {
-    return stacks->ctx_capacity ? stacks->ctx_capacity : KEEL_SCOPE_CTX_INLINE;
+static void evidence_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) {
+    if (cleanup->ctx != frame) keel_rt_fatal_trap("evidence frame and cleanup do not match");
+    keel_cleanup_remove(cleanup);
+    cleanup->fn(frame, KEEL_CLEANUP_NORMAL);
 }
 
-static bool grow_mem(keel_scope_stacks_t* stacks) {
-    size_t capacity = mem_capacity(stacks);
-    if (capacity >= KEEL_SCOPE_MEM_MAX) return false;
-    size_t next_capacity = capacity * 2;
-    if (next_capacity > KEEL_SCOPE_MEM_MAX) next_capacity = KEEL_SCOPE_MEM_MAX;
-    keel_chunk_mgr_t** next = malloc(next_capacity * sizeof(*next));
-    if (!next) return false;
-    keel_chunk_mgr_t* const* current =
-        capacity > KEEL_SCOPE_MEM_INLINE ? stacks->mem_spill : stacks->mem_inline;
-    if (stacks->mem_depth) memcpy(next, current, stacks->mem_depth * sizeof(*next));
-    if (capacity > KEEL_SCOPE_MEM_INLINE) free(stacks->mem_spill);
-    stacks->mem_spill = next;
-    stacks->mem_capacity = next_capacity;
-    return true;
+static void evidence_restore(keel_evidence_frame_t** slot, keel_evidence_frame_t* frame) {
+    if (*slot != frame) keel_rt_fatal_trap("evidence pop out of order");
+    *slot = frame->prev;
 }
 
-static bool grow_ctx(keel_scope_stacks_t* stacks) {
-    size_t capacity = ctx_capacity(stacks);
-    if (capacity >= KEEL_SCOPE_CTX_MAX) return false;
-    size_t next_capacity = capacity * 2;
-    if (next_capacity > KEEL_SCOPE_CTX_MAX) next_capacity = KEEL_SCOPE_CTX_MAX;
-    keel_ctx_entry_t* next = malloc(next_capacity * sizeof(*next));
-    if (!next) return false;
-    const keel_ctx_entry_t* current =
-        capacity > KEEL_SCOPE_CTX_INLINE ? stacks->ctx_spill : stacks->ctx_inline;
-    if (stacks->ctx_depth) memcpy(next, current, stacks->ctx_depth * sizeof(*next));
-    if (capacity > KEEL_SCOPE_CTX_INLINE) free(stacks->ctx_spill);
-    stacks->ctx_spill = next;
-    stacks->ctx_capacity = next_capacity;
-    return true;
+static void restore_mem(void* ctx, keel_cleanup_reason_t reason) {
+    (void)reason;
+    keel_evidence_frame_t* frame = ctx;
+    evidence_restore(&current_scopes()->mem_top, frame);
+    keel_current_frame()->mem_mgr = frame->payload;
 }
 
-static void scope_push_mem(keel_scope_stacks_t* stacks, keel_chunk_mgr_t* mgr) {
-    if (stacks->mem_depth == KEEL_SCOPE_MEM_MAX) keel_trap("context.mem stack overflow");
-    if (stacks->mem_depth >= mem_capacity(stacks) && !grow_mem(stacks)) {
-        keel_trap("out of memory extending context.mem stack");
-    }
-    if (mem_capacity(stacks) > KEEL_SCOPE_MEM_INLINE) stacks->mem_spill[stacks->mem_depth] = mgr;
-    else stacks->mem_inline[stacks->mem_depth] = mgr;
-    ++stacks->mem_depth;
+static void restore_ctx(void* ctx, keel_cleanup_reason_t reason) {
+    (void)reason;
+    evidence_restore(&current_scopes()->ctx_top, ctx);
 }
 
-static keel_chunk_mgr_t* scope_pop_mem(keel_scope_stacks_t* stacks) {
-    if (!stacks->mem_depth) return NULL;
-    --stacks->mem_depth;
-    return mem_capacity(stacks) > KEEL_SCOPE_MEM_INLINE
-        ? stacks->mem_spill[stacks->mem_depth]
-        : stacks->mem_inline[stacks->mem_depth];
+static void restore_err(void* ctx, keel_cleanup_reason_t reason) {
+    (void)reason;
+    evidence_restore(&current_scopes()->err_top, ctx);
 }
 
-static void scope_push_ctx(keel_scope_stacks_t* stacks, uint64_t type_id, const void* ptr) {
-    if (stacks->ctx_depth == KEEL_SCOPE_CTX_MAX) keel_trap("context stack overflow");
-    if (stacks->ctx_depth >= ctx_capacity(stacks) && !grow_ctx(stacks)) {
-        keel_trap("out of memory extending context stack");
-    }
-    keel_ctx_entry_t entry = {type_id, ptr};
-    if (ctx_capacity(stacks) > KEEL_SCOPE_CTX_INLINE) stacks->ctx_spill[stacks->ctx_depth] = entry;
-    else stacks->ctx_inline[stacks->ctx_depth] = entry;
-    ++stacks->ctx_depth;
+static void restore_task(void* ctx, keel_cleanup_reason_t reason) {
+    (void)reason;
+    evidence_restore(&current_scopes()->task_top, ctx);
 }
 
-static bool scope_pop_ctx(keel_scope_stacks_t* stacks, uint64_t type_id) {
-    if (!stacks->ctx_depth) return false;
-    size_t top = stacks->ctx_depth - 1;
-    keel_ctx_entry_t entry = ctx_capacity(stacks) > KEEL_SCOPE_CTX_INLINE
-        ? stacks->ctx_spill[top] : stacks->ctx_inline[top];
-    if (entry.type_id != type_id) return false;
-    stacks->ctx_depth = top;
-    return true;
+static void push_mem(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup, void* mgr,
+                     keel_cleanup_fn_t restore) {
+    keel_context_frame_t* context = keel_current_frame();
+    evidence_push(&current_scopes()->mem_top, frame, cleanup, context->mem_mgr, restore);
+    context->mem_mgr = mgr;
 }
 
-static const void* scope_find_ctx(const keel_scope_stacks_t* stacks, uint64_t type_id) {
-    bool spilled = ctx_capacity(stacks) > KEEL_SCOPE_CTX_INLINE;
-    for (size_t i = stacks->ctx_depth; i > 0; --i) {
-        keel_ctx_entry_t entry = spilled ? stacks->ctx_spill[i - 1] : stacks->ctx_inline[i - 1];
-        if (entry.type_id == type_id) return entry.ptr;
-    }
-    return NULL;
+void keel_evidence_mem_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup, void* mgr) {
+    push_mem(frame, cleanup, mgr, restore_mem);
 }
 
-void keel_scope_stacks_release(keel_scope_stacks_t* stacks) {
-    free(stacks->mem_spill);
-    free(stacks->ctx_spill);
-    *stacks = (keel_scope_stacks_t){0};
+void keel_evidence_mem_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) {
+    evidence_pop(frame, cleanup);
+}
+
+void keel_evidence_ctx_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup,
+                            keel_ctx_evidence_t* entry) {
+    evidence_push(&current_scopes()->ctx_top, frame, cleanup, entry, restore_ctx);
+}
+
+void keel_evidence_ctx_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) {
+    evidence_pop(frame, cleanup);
+}
+
+void keel_evidence_err_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup,
+                            keel_error_manager_t* mgr) {
+    evidence_push(&current_scopes()->err_top, frame, cleanup, mgr, restore_err);
+}
+
+void keel_evidence_err_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) {
+    evidence_pop(frame, cleanup);
+}
+
+void keel_evidence_task_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup, void* mgr) {
+    evidence_push(&current_scopes()->task_top, frame, cleanup, mgr, restore_task);
+}
+
+void keel_evidence_task_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) {
+    evidence_pop(frame, cleanup);
+}
+
+void* keel_evidence_task_current(void) {
+    keel_evidence_frame_t* frame = current_scopes()->task_top;
+    return frame ? frame->payload : NULL;
+}
+
+static void restore_legacy_mem(void* ctx, keel_cleanup_reason_t reason) {
+    restore_mem(ctx, reason);
+    --current_scopes()->mem_depth;
+}
+
+static void restore_legacy_ctx(void* ctx, keel_cleanup_reason_t reason) {
+    restore_ctx(ctx, reason);
+    --current_scopes()->ctx_depth;
+}
+
+static void restore_legacy_err(void* ctx, keel_cleanup_reason_t reason) {
+    restore_err(ctx, reason);
+    --current_scopes()->err_depth;
+}
+
+static keel_trap_decision_t legacy_err_decide(void* ctx, const keel_trap_info_t* info, bool locked) {
+    keel_legacy_err_evidence_t* entry = ctx;
+    return entry->handler(entry->ctx, trap_kind_name(info->kind), info->message, locked) ==
+                   KEEL_TRAP_ISOLATE_TASK
+        ? KEEL_TRAP_DECISION_ISOLATE_TASK : KEEL_TRAP_DECISION_POISON_AND_ABORT;
+}
+
+void keel_err_mgr_push(keel_trap_handler_fn on_trap, void* ctx) {
+    keel_scope_stacks_t* scopes = current_scopes();
+    if (scopes->err_depth == KEEL_ERR_MGR_MAX) keel_trap("ErrorManager stack overflow");
+    keel_legacy_err_evidence_t* entry = &scopes->legacy_err[scopes->err_depth++];
+    entry->handler = on_trap;
+    entry->ctx = ctx;
+    entry->manager = (keel_error_manager_t){on_trap ? legacy_err_decide : NULL, entry};
+    evidence_push(&scopes->err_top, &entry->binding.frame, &entry->binding.cleanup,
+                  &entry->manager, restore_legacy_err);
+}
+
+void keel_err_mgr_pop(void) {
+    keel_scope_stacks_t* scopes = current_scopes();
+    if (!scopes->err_depth) return;
+    keel_evidence_binding_t* binding = &scopes->legacy_err[scopes->err_depth - 1].binding;
+    if (scopes->err_top == &binding->frame) evidence_pop(&binding->frame, &binding->cleanup);
 }
 
 #if defined(_WIN32)
@@ -688,33 +698,23 @@ int64_t keel_arena_live(void* mgr) {
 }
 
 void* keel_mem_current(void) {
-    keel_current_carrier_t carrier = keel_current_carrier();
-    keel_context_frame_t** slot = carrier.hooks->current_frame_slot(carrier.carrier);
-    if (carrier.hooks->is_coro) {
-        keel_scope_stacks_t* stacks = keel_carrier_scopes(carrier.carrier);
-        if ((*slot)->mem_mgr || stacks->mem_depth) return (*slot)->mem_mgr;
-        return virtual_root_arena();
-    }
-    if ((*slot)->mem_mgr || g_tls_scopes.mem_depth) return (*slot)->mem_mgr;
-    return thread_root_arena();
+    keel_chunk_mgr_t* mgr = keel_current_frame()->mem_mgr;
+    if (mgr || current_scopes()->mem_top) return mgr;
+    return keel_carrier_is_coroutine() ? virtual_root_arena() : thread_root_arena();
 }
 
 void keel_mem_push(void* mgr) {
-    keel_current_carrier_t carrier = keel_current_carrier();
-    keel_context_frame_t** slot = carrier.hooks->current_frame_slot(carrier.carrier);
-    keel_scope_stacks_t* stacks = carrier.hooks->is_coro
-        ? keel_carrier_scopes(carrier.carrier) : &g_tls_scopes;
-    scope_push_mem(stacks, (*slot)->mem_mgr);
-    (*slot)->mem_mgr = mgr;
+    keel_scope_stacks_t* scopes = current_scopes();
+    if (scopes->mem_depth == KEEL_SCOPE_MEM_MAX) keel_trap("context.mem stack overflow");
+    keel_evidence_binding_t* binding = &scopes->legacy_mem[scopes->mem_depth++];
+    push_mem(&binding->frame, &binding->cleanup, mgr, restore_legacy_mem);
 }
 
 void keel_mem_pop(void) {
-    keel_current_carrier_t carrier = keel_current_carrier();
-    keel_context_frame_t** slot = carrier.hooks->current_frame_slot(carrier.carrier);
-    keel_scope_stacks_t* stacks = carrier.hooks->is_coro
-        ? keel_carrier_scopes(carrier.carrier) : &g_tls_scopes;
-    if (!stacks->mem_depth) return;
-    (*slot)->mem_mgr = scope_pop_mem(stacks);
+    keel_scope_stacks_t* scopes = current_scopes();
+    if (!scopes->mem_depth) return;
+    keel_evidence_binding_t* binding = &scopes->legacy_mem[scopes->mem_depth - 1];
+    if (scopes->mem_top == &binding->frame) evidence_pop(&binding->frame, &binding->cleanup);
 }
 
 void* keel_arena_alloc(void* mgr, int64_t size) {
@@ -768,9 +768,8 @@ void* keel_mem_scoped_alloc(void* arena, size_t size, size_t align) {
 }
 
 keel_chunk_mgr_t* keel_mem_scoped_arena(void) {
-    keel_current_carrier_t carrier = keel_current_carrier();
-    if (!carrier.hooks->is_coro && !g_tls_scopes.mem_depth) return NULL;
-    return (*carrier.hooks->current_frame_slot(carrier.carrier))->mem_mgr;
+    if (!current_scopes()->mem_top && !keel_carrier_is_coroutine()) return NULL;
+    return keel_current_frame()->mem_mgr;
 }
 
 bool keel_mem_has_scoped_arena(void) {
@@ -802,24 +801,29 @@ const char* keel_str_concat(const char* a, const char* b) {
 }
 
 void keel_ctx_push(uint64_t type_id, const void* ptr) {
-    keel_current_carrier_t carrier = keel_current_carrier();
-    keel_scope_stacks_t* stacks = carrier.hooks->is_coro
-        ? keel_carrier_scopes(carrier.carrier) : &g_tls_scopes;
-    scope_push_ctx(stacks, type_id, ptr);
+    keel_scope_stacks_t* scopes = current_scopes();
+    if (scopes->ctx_depth == KEEL_SCOPE_CTX_MAX) keel_trap("context stack overflow");
+    keel_legacy_ctx_evidence_t* entry = &scopes->legacy_ctx[scopes->ctx_depth++];
+    entry->entry = (keel_ctx_evidence_t){type_id, ptr};
+    evidence_push(&scopes->ctx_top, &entry->binding.frame, &entry->binding.cleanup,
+                  &entry->entry, restore_legacy_ctx);
 }
 
 void keel_ctx_pop(uint64_t type_id) {
-    keel_current_carrier_t carrier = keel_current_carrier();
-    keel_scope_stacks_t* stacks = carrier.hooks->is_coro
-        ? keel_carrier_scopes(carrier.carrier) : &g_tls_scopes;
-    (void)scope_pop_ctx(stacks, type_id);
+    keel_scope_stacks_t* scopes = current_scopes();
+    if (!scopes->ctx_depth) return;
+    keel_legacy_ctx_evidence_t* entry = &scopes->legacy_ctx[scopes->ctx_depth - 1];
+    if (scopes->ctx_top == &entry->binding.frame && entry->entry.type_id == type_id) {
+        evidence_pop(&entry->binding.frame, &entry->binding.cleanup);
+    }
 }
 
 const void* keel_ctx_get(uint64_t type_id) {
-    keel_current_carrier_t carrier = keel_current_carrier();
-    const keel_scope_stacks_t* stacks = carrier.hooks->is_coro
-        ? keel_carrier_scopes(carrier.carrier) : &g_tls_scopes;
-    return scope_find_ctx(stacks, type_id);
+    for (keel_evidence_frame_t* frame = current_scopes()->ctx_top; frame; frame = frame->prev) {
+        const keel_ctx_evidence_t* entry = frame->payload;
+        if (entry->type_id == type_id) return entry->value;
+    }
+    return NULL;
 }
 
 /* ============================================================

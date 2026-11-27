@@ -79,6 +79,41 @@ typedef enum {
 typedef keel_trap_decision_t (*keel_trap_decide_fn)(void* ctx, const keel_trap_info_t* info,
                                                    bool holding_shared_lock);
 
+typedef struct keel_evidence_frame {
+    struct keel_evidence_frame* prev;
+    void* payload;
+} keel_evidence_frame_t;
+
+#if defined(__cplusplus)
+static_assert(sizeof(keel_evidence_frame_t) == 16, "evidence frame ABI");
+#else
+_Static_assert(sizeof(keel_evidence_frame_t) == 16, "evidence frame ABI");
+#endif
+
+typedef struct {
+    keel_trap_decide_fn decide;
+    void* ctx;
+} keel_error_manager_t;
+
+typedef struct {
+    uint64_t type_id;
+    const void* value;
+} keel_ctx_evidence_t;
+
+/* The frame, cleanup node, and any referenced payload must outlive the
+ * binding. Pop or unwind the frame before leaving its stack scope. */
+void keel_evidence_mem_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup, void* mgr);
+void keel_evidence_mem_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup);
+void keel_evidence_err_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup,
+                            keel_error_manager_t* mgr);
+void keel_evidence_err_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup);
+void keel_evidence_task_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup, void* mgr);
+void keel_evidence_task_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup);
+void* keel_evidence_task_current(void);
+void keel_evidence_ctx_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup,
+                            keel_ctx_evidence_t* entry);
+void keel_evidence_ctx_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup);
+
 typedef enum {
     KEEL_SHUTDOWN_CLOSE_ADMISSION = 1,
     KEEL_SHUTDOWN_CANCEL_DRAIN,
