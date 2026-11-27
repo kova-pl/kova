@@ -81,6 +81,7 @@ _Static_assert(offsetof(keel_obs_entity_snap_t, async_sites) == 52, "KeelObsWire
 
 typedef struct {
     keel_os_mutex_t gate;
+    atomic_bool has_tasks;
     ready_task_t* head;
     ready_task_t* tail;
 } ready_queue_t;
@@ -481,8 +482,14 @@ static keel_task_stats_t admission_stats(admission_t* admission) {
     return result;
 }
 
+static bool ready_queue_init(ready_queue_t* queue) {
+    atomic_init(&queue->has_tasks, false);
+    return keel_os_mutex_init(&queue->gate);
+}
+
 static void ready_push(ready_queue_t* queue, ready_task_t* task, bool at_head) {
     keel_os_mutex_lock(&queue->gate);
+    bool was_empty = !queue->head;
     if (at_head) {
         task->prev = NULL;
         task->next = queue->head;
@@ -496,10 +503,15 @@ static void ready_push(ready_queue_t* queue, ready_task_t* task, bool at_head) {
         else queue->head = task;
         queue->tail = task;
     }
+    if (was_empty) atomic_store_explicit(&queue->has_tasks, true, memory_order_relaxed);
     keel_os_mutex_unlock(&queue->gate);
 }
 
 static ready_task_t* ready_pop(ready_queue_t* queue, bool at_head) {
+    /* Empty victims are common when readiness wakes go to the injection
+     * queue. Skip locking empty queues, while keeping all link accesses
+     * under the gate. A push sets the flag before publishing its work epoch. */
+    if (!atomic_load_explicit(&queue->has_tasks, memory_order_relaxed)) return NULL;
     keel_os_mutex_lock(&queue->gate);
     ready_task_t* task = at_head ? queue->head : queue->tail;
     if (task) {
@@ -508,6 +520,7 @@ static ready_task_t* ready_pop(ready_queue_t* queue, bool at_head) {
         if (task->next) task->next->prev = task->prev;
         else queue->tail = task->prev;
         task->prev = task->next = NULL;
+        if (!queue->head) atomic_store_explicit(&queue->has_tasks, false, memory_order_relaxed);
     }
     keel_os_mutex_unlock(&queue->gate);
     return task;
@@ -531,9 +544,9 @@ static void ready_sched_configure_freeze(ready_sched_t* sched, bool enabled) {
 static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     if (!admission_init(&sched->admission, max_tasks)) return false;
     if (!keel_os_cond_init(&sched->work_changed)) goto fail_admission;
-    if (!keel_os_mutex_init(&sched->injection.gate)) goto fail_work;
-    if (!keel_os_mutex_init(&sched->local_frozen.gate)) goto fail_injection;
-    if (!keel_os_mutex_init(&sched->local_waiting.gate)) goto fail_local_frozen;
+    if (!ready_queue_init(&sched->injection)) goto fail_work;
+    if (!ready_queue_init(&sched->local_frozen)) goto fail_injection;
+    if (!ready_queue_init(&sched->local_waiting)) goto fail_local_frozen;
     atomic_init(&sched->work_epoch, 0);
     atomic_init(&sched->sleeping_workers, 0);
     atomic_init(&sched->in_flight_wakes, 0);
@@ -1030,6 +1043,11 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
     }
 }
 
+static ready_task_t* worker_take_run_next(ws_worker_t* worker) {
+    if (!atomic_load_explicit(&worker->run_next, memory_order_relaxed)) return NULL;
+    return atomic_exchange_explicit(&worker->run_next, NULL, memory_order_acq_rel);
+}
+
 static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen) {
     ready_sched_t* sched = worker->sched;
     ++worker->pops;
@@ -1038,8 +1056,7 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen) {
     bool fair = worker->run_next_streak >= 15;
     if (fair) worker->run_next_streak = 0;
     if (!fair) {
-        ready_task_t* direct = atomic_exchange_explicit(&worker->run_next, NULL,
-                                                        memory_order_acq_rel);
+        ready_task_t* direct = worker_take_run_next(worker);
         if (direct) {
             ++worker->run_next_streak;
             return direct;
@@ -1056,7 +1073,7 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen) {
     if (!task) task = ready_pop(&sched->injection, true);
     if (task) return task;
     /* The fair turn skipped the direct slot above; drain it before sleep. */
-    task = atomic_exchange_explicit(&worker->run_next, NULL, memory_order_acq_rel);
+    task = worker_take_run_next(worker);
     if (task) return task;
 
     size_t victim = worker->index;
@@ -1064,9 +1081,7 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen) {
         if (++victim == sched->num_workers) victim = 0;
         ws_worker_t* target = &sched->workers[victim];
         task = ready_pop(&target->deque, true);
-        if (!task) {
-            task = atomic_exchange_explicit(&target->run_next, NULL, memory_order_acq_rel);
-        }
+        if (!task) task = worker_take_run_next(target);
         if (task) {
             *stolen = true;
             return task;
@@ -1105,9 +1120,9 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker, keel_wake_target_
         uint64_t deadline = keel_deadline_next(&sched->deadlines);
         worker->stats.sleeping = true;
         atomic_fetch_add_explicit(&sched->sleeping_workers, 1, memory_order_seq_cst);
-        /* A publisher that observed zero sleepers publishes without taking
-         * the admission gate. Recheck after announcing the sleep so such a
-         * task is never lost. */
+        /* The epoch acquire observes work published before the sleeper
+         * announcement, including the queue's nonempty flag. A concurrent
+         * publication changes the epoch or signals this sleeper. */
         task = worker_take(worker, &stolen);
         if (task) {
             atomic_fetch_sub_explicit(&sched->sleeping_workers, 1, memory_order_seq_cst);
@@ -1209,12 +1224,12 @@ keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks) {
         worker->sched = sched;
         worker->index = initialized;
         atomic_init(&worker->run_next, NULL);
-        if (!keel_os_mutex_init(&worker->deque.gate)) goto fail;
-        if (!keel_os_mutex_init(&worker->frozen_ready.gate)) {
+        if (!ready_queue_init(&worker->deque)) goto fail;
+        if (!ready_queue_init(&worker->frozen_ready)) {
             keel_os_mutex_destroy(&worker->deque.gate);
             goto fail;
         }
-        if (!keel_os_mutex_init(&worker->waiting.gate)) {
+        if (!ready_queue_init(&worker->waiting)) {
             keel_os_mutex_destroy(&worker->frozen_ready.gate);
             keel_os_mutex_destroy(&worker->deque.gate);
             goto fail;
