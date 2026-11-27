@@ -1,0 +1,209 @@
+//! Option/argument fallbacks, relations, and help/completion exits.
+
+package std.cli
+
+import std.collections.{Vec}
+import types
+import matches
+
+fn finalize_opt_list(list: Option[ref OptNode], mut entries: Option[ref MatchNode],
+                     env: fn(String) -> Option[String],
+                     usage: String) -> Result[Option[ref MatchNode], CommandError] {
+    let mut cursor = list
+    while true {
+        match cursor {
+            Some(node) => {
+                let opt = node.item
+                if !has_entry(entries, opt.long, false) {
+                    match opt.env {
+                        Some(key) => {
+                            match env(key) {
+                                Some(raw) => {
+                                    let value = if raw == "" && opt.kind == OptKind.BoolNegatable { "true" } else { raw }
+                                    entries = try apply_value(entries, opt, value, ValueSource.Env, usage)
+                                },
+                                None => {},
+                            }
+                        },
+                        None => {},
+                    }
+                }
+                if !has_entry(entries, opt.long, false) {
+                    match opt.default {
+                        Some(raw) => { entries = try apply_value(entries, opt, raw, ValueSource.Default, usage) },
+                        None => {},
+                    }
+                }
+                if opt.required && !has_entry(entries, opt.long, false) {
+                    let mut error = command_error(CommandErrKind.MissingRequiredOpt,
+                        "missing required option '--" ++ opt.long ++ "'", "--" ++ opt.long)
+                    error.usage = usage
+                    return Err(error)
+                }
+                cursor = node.next
+            },
+            None => { return Ok(entries) },
+        }
+    }
+    return Ok(entries)
+}
+
+fn finalize_opts(cmd: Command, entries0: Option[ref MatchNode],
+                 env: fn(String) -> Option[String],
+                 usage: String) -> Result[Option[ref MatchNode], CommandError] {
+    let entries = try finalize_opt_list(cmd.opts, entries0, env, usage)
+    let finalized = try finalize_opt_list(cmd.globals, entries, env, usage)
+    return Ok(finalized)
+}
+
+fn finalize_args(cmd: Command, mut values: Option[ref ArgValueNode],
+                 usage: String) -> Result[Option[ref ArgValueNode], CommandError] {
+    let mut cursor = cmd.args
+    while true {
+        match cursor {
+            Some(node) => {
+                let spec = node.item
+                if arg_count(values, spec.name) == 0 {
+                    if spec.required {
+                        return Err(usage_error(CommandErrKind.MissingRequiredArg,
+                            "missing required argument '<" ++ spec.name ++ ">'", spec.name, usage))
+                    }
+                    match spec.default {
+                        Some(raw) => {
+                            values = arg_value_push(ArgValue {
+                                name: spec.name, value: raw, source: ValueSource.Default,
+                            }, values)
+                        },
+                        None => {},
+                    }
+                }
+                cursor = node.next
+            },
+            None => { return Ok(values) },
+        }
+    }
+    return Ok(values)
+}
+
+fn check_relations(cmd: Command, entries: Option[ref MatchNode],
+                   usage: String) -> Result[void, CommandError] {
+    let mut conflicts = cmd.conflicts
+    while true {
+        match conflicts {
+            Some(node) => {
+                if has_entry(entries, node.first, true) && has_entry(entries, node.second, true) {
+                    return Err(usage_error(CommandErrKind.Conflict,
+                        "'--" ++ node.first ++ "' cannot be used with '--" ++ node.second ++ "'",
+                        node.first, usage))
+                }
+                conflicts = node.next
+            },
+            None => { break },
+        }
+    }
+    let mut requires = cmd.requires
+    while true {
+        match requires {
+            Some(node) => {
+                if has_entry(entries, node.first, false) && !has_entry(entries, node.second, false) {
+                    return Err(usage_error(CommandErrKind.MissingRequirement,
+                        "'--" ++ node.first ++ "' requires '--" ++ node.second ++ "'", node.first, usage))
+                }
+                requires = node.next
+            },
+            None => { return Ok(void) },
+        }
+    }
+    return Ok(void)
+}
+
+fn help_target(cmd: Command, args: Vec[String], start: i64) -> Result[Command, CommandError] {
+    let mut target = cmd
+    let mut index = start
+    while index < args.len() {
+        let token = args.get(index) orelse ""
+        let found = match find_sub(target, token) {
+            Some(command) => command,
+            None => { return Err(unknown_sub_error(target, token, target.usage_line())) },
+        }
+        target = found
+        index += 1
+    }
+    return Ok(target)
+}
+
+fn completion_shell(name: String) -> Option[Shell] {
+    if name == "bash" {
+        return Some(Shell.Bash)
+    }
+    if name == "zsh" {
+        return Some(Shell.Zsh)
+    }
+    if name == "fish" {
+        return Some(Shell.Fish)
+    }
+    if name == "pwsh" || name == "powershell" {
+        return Some(Shell.PowerShell)
+    }
+    return None
+}
+
+fn completion_outcome(root: Command, args: Vec[String], start: i64,
+                      usage: String) -> Result[ParseResult, CommandError] {
+    if start < args.len() {
+        let first = args.get(start) orelse ""
+        if first == "--help" || first == "-h" {
+            let command = match find_sub(root, "completion") {
+                Some(value) => value,
+                None => Command.completion_cmd(),
+            }
+            return Ok(ParseResult.ExitText(command.render_help()))
+        }
+    }
+    if start >= args.len() {
+        return Err(usage_error(CommandErrKind.MissingRequiredArg,
+            "missing required argument '<shell>'", "shell", usage))
+    }
+    let name = args.get(start) orelse ""
+    let shell = match completion_shell(name) {
+        Some(value) => value,
+        None => {
+            return Err(usage_error(CommandErrKind.InvalidChoice,
+                "invalid shell '" ++ name ++ "' (possible values: bash, zsh, fish, pwsh)", name, usage))
+        },
+    }
+    if start + 1 < args.len() {
+        let extra = args.get(start + 1) orelse ""
+        return Err(usage_error(CommandErrKind.UnexpectedArg,
+            "unexpected argument '" ++ extra ++ "'", extra, usage))
+    }
+    return Ok(ParseResult.ExitText(root.completion_script(shell)))
+}
+
+fn locate_opt(cmd: Command, inherited: Option[ref OptNode], name: String) -> Option[Opt] {
+    return match find_opt(cmd.opts, name) {
+        Some(value) => Some(value),
+        None => match find_opt(cmd.globals, name) {
+            Some(value) => Some(value),
+            None => find_opt(inherited, name),
+        },
+    }
+}
+
+fn locate_short(cmd: Command, inherited: Option[ref OptNode], ch: i64) -> Option[Opt] {
+    return match find_short(cmd.opts, ch) {
+        Some(value) => Some(value),
+        None => match find_short(cmd.globals, ch) {
+            Some(value) => Some(value),
+            None => find_short(inherited, ch),
+        },
+    }
+}
+
+fn has_subcommands(cmd: Command) -> bool {
+    return match cmd.subs {
+        Some(_) => true,
+        None => false,
+    }
+}
+

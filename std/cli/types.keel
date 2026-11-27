@@ -1,0 +1,480 @@
+//! Typed command, option, argument, and result types.
+
+package std.cli
+
+import std.collections.{Vec}
+import std.text
+
+pub enum OptKind {
+    Flag,
+    BoolNegatable,
+    Count,
+    Str,
+    Int,
+    Float,
+    Choice,
+    MultiStr,
+    MultiInt,
+}
+
+pub enum ValueSource {
+    Cli,
+    Env,
+    Default,
+}
+
+pub enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+    PowerShell,
+}
+
+pub enum CommandErrKind {
+    UnknownFlag,
+    UnknownSubcommand,
+    MissingValue,
+    MissingRequiredOpt,
+    MissingRequiredArg,
+    UnexpectedArg,
+    UnexpectedValue,
+    InvalidInt,
+    InvalidFloat,
+    InvalidBool,
+    InvalidChoice,
+    OutOfRange,
+    DuplicateOption,
+    Conflict,
+    MissingRequirement,
+    CustomParse,
+}
+
+pub struct CommandError {
+    pub kind: CommandErrKind,
+    pub message: String,
+    pub arg: String,
+    pub suggestion: Option[String],
+    pub usage: String,
+}
+
+impl CommandError {
+    pub fn render_pretty(self) -> String {
+        let mut out = "error: " ++ self.message ++ "\n"
+        match self.suggestion {
+            Some(guess) => { out = out ++ "  tip: did you mean '" ++ guess ++ "'?\n" },
+            None => {},
+        }
+        if self.usage != "" {
+            out = out ++ "Usage: " ++ self.usage ++ "\n"
+        }
+        return out
+    }
+
+    pub fn exit_code(self) -> i64 {
+        return 2
+    }
+}
+
+fn command_error(kind: CommandErrKind, message: String, arg: String) -> CommandError {
+    return CommandError { kind: kind, message: message, arg: arg, suggestion: None, usage: "" }
+}
+
+pub trait FromCliValue {
+    fn from_cli_value(raw: String) -> Result[Self, String]
+}
+
+pub fn cli_parse_bool(raw: String) -> Option[bool] {
+    let text = to_lower(trim(raw))
+    if text == "true" || text == "1" || text == "yes" || text == "y" {
+        return Some(true)
+    }
+    if text == "false" || text == "0" || text == "no" || text == "n" {
+        return Some(false)
+    }
+    return None
+}
+
+pub fn cli_parse_f64(raw: String) -> Option[f64] {
+    let len = unsafe { keel_str_byte_len(raw) }
+    if len == 0 {
+        return None
+    }
+    let mut index = 0
+    let first = unsafe { keel_str_byte_at(raw, 0) }
+    let mut negative = false
+    if first == 45 {
+        negative = true
+        index = 1
+    } else if first == 43 {
+        index = 1
+    }
+    let mut value = 0.0
+    let mut digits = 0
+    while index < len {
+        let ch = unsafe { keel_str_byte_at(raw, index) }
+        if ch < 48 || ch > 57 {
+            break
+        }
+        value = value * 10.0 + (ch - 48) as f64
+        digits += 1
+        index += 1
+    }
+    if index < len && unsafe { keel_str_byte_at(raw, index) } == 46 {
+        index += 1
+        let mut scale = 0.1
+        while index < len {
+            let ch = unsafe { keel_str_byte_at(raw, index) }
+            if ch < 48 || ch > 57 {
+                break
+            }
+            value = value + (ch - 48) as f64 * scale
+            scale = scale * 0.1
+            digits += 1
+            index += 1
+        }
+    }
+    if digits == 0 {
+        return None
+    }
+    if index < len {
+        let marker = unsafe { keel_str_byte_at(raw, index) }
+        if marker == 101 || marker == 69 {
+            index += 1
+            let mut exp_negative = false
+            if index < len {
+                let sign = unsafe { keel_str_byte_at(raw, index) }
+                if sign == 45 {
+                    exp_negative = true
+                    index += 1
+                } else if sign == 43 {
+                    index += 1
+                }
+            }
+            let mut exponent = 0
+            let mut exp_digits = 0
+            while index < len {
+                let ch = unsafe { keel_str_byte_at(raw, index) }
+                if ch < 48 || ch > 57 {
+                    break
+                }
+                exponent = exponent * 10 + ch - 48
+                exp_digits += 1
+                index += 1
+            }
+            if exp_digits == 0 || exponent > 308 {
+                return None
+            }
+            while exponent > 0 {
+                value = if exp_negative { value / 10.0 } else { value * 10.0 }
+                exponent -= 1
+            }
+        }
+    }
+    if index != len {
+        return None
+    }
+    return Some(if negative { -value } else { value })
+}
+
+impl FromCliValue for String {
+    fn from_cli_value(raw: String) -> Result[String, String] {
+        return Ok(raw)
+    }
+}
+impl FromCliValue for i64 {
+    fn from_cli_value(raw: String) -> Result[i64, String] {
+        return match parse_i64(raw) {
+            Some(value) => Ok(value),
+            None => Err("expected an integer"),
+        }
+    }
+}
+impl FromCliValue for f64 {
+    fn from_cli_value(raw: String) -> Result[f64, String] {
+        return match cli_parse_f64(raw) {
+            Some(value) => Ok(value),
+            None => Err("expected a number"),
+        }
+    }
+}
+impl FromCliValue for bool {
+    fn from_cli_value(raw: String) -> Result[bool, String] {
+        return match cli_parse_bool(raw) {
+            Some(value) => Ok(value),
+            None => Err("expected true or false"),
+        }
+    }
+}
+pub struct Opt {
+    long: String,
+    short: String,
+    kind: OptKind,
+    help: String,
+    default: Option[String],
+    env: Option[String],
+    required: bool,
+    hidden: bool,
+    deprecated: Option[String],
+    value_name: String,
+    delimiter: Option[String],
+    range_min: i64,
+    range_max: i64,
+    has_range: bool,
+    choices: Vec[String],
+}
+
+impl Opt {
+    fn base(long: String, kind: OptKind) -> Opt {
+        return Opt {
+            long: long, short: "", kind: kind, help: "", default: None, env: None,
+            required: false, hidden: false, deprecated: None, value_name: "",
+            delimiter: None, range_min: 0, range_max: 0, has_range: false,
+            choices: Vec[String].create(),
+        }
+    }
+
+    pub fn flag(long: String) -> Opt { return Opt.base(long, OptKind.Flag) }
+    pub fn bool_negatable(long: String) -> Opt { return Opt.base(long, OptKind.BoolNegatable) }
+    pub fn count(long: String) -> Opt { return Opt.base(long, OptKind.Count) }
+    pub fn str(long: String) -> Opt { return Opt.base(long, OptKind.Str) }
+    pub fn int(long: String) -> Opt { return Opt.base(long, OptKind.Int) }
+    pub fn float(long: String) -> Opt { return Opt.base(long, OptKind.Float) }
+    pub fn multi_str(long: String) -> Opt { return Opt.base(long, OptKind.MultiStr) }
+    pub fn multi_int(long: String) -> Opt { return Opt.base(long, OptKind.MultiInt) }
+    pub fn choice(long: String, choices: []String) -> Opt {
+        let mut opt = Opt.base(long, OptKind.Choice)
+        let mut index = 0
+        while index < choices.len {
+            opt.choices.push(choices[index])
+            index += 1
+        }
+        return opt
+    }
+    pub fn short(mut self, value: String) -> Opt { self.short = value; return self }
+    pub fn help(mut self, value: String) -> Opt { self.help = value; return self }
+    pub fn default_val(mut self, value: String) -> Opt { self.default = Some(value); return self }
+    pub fn env(mut self, value: String) -> Opt { self.env = Some(value); return self }
+    pub fn required(mut self) -> Opt { self.required = true; return self }
+    pub fn hidden(mut self) -> Opt { self.hidden = true; return self }
+    pub fn deprecated(mut self, value: String) -> Opt { self.deprecated = Some(value); return self }
+    pub fn value_name(mut self, value: String) -> Opt { self.value_name = value; return self }
+    pub fn delimiter(mut self, value: String) -> Opt { self.delimiter = Some(value); return self }
+    pub fn range(mut self, min: i64, max: i64) -> Opt {
+        self.range_min = min
+        self.range_max = max
+        self.has_range = true
+        return self
+    }
+}
+pub struct Arg {
+    name: String,
+    required: bool,
+    variadic: bool,
+    help: String,
+    default: Option[String],
+}
+
+impl Arg {
+    fn base(name: String) -> Arg {
+        return Arg { name: name, required: false, variadic: false, help: "", default: None }
+    }
+    pub fn required(name: String) -> Arg {
+        let mut arg = Arg.base(name)
+        arg.required = true
+        return arg
+    }
+    pub fn optional(name: String) -> Arg { return Arg.base(name) }
+    pub fn variadic(name: String) -> Arg {
+        let mut arg = Arg.base(name)
+        arg.variadic = true
+        return arg
+    }
+
+    pub fn required_variadic(name: String) -> Arg {
+        let mut arg = Arg.base(name)
+        arg.required = true
+        arg.variadic = true
+        return arg
+    }
+
+    pub fn help(mut self, value: String) -> Arg { self.help = value; return self }
+    pub fn default_val(mut self, value: String) -> Arg { self.default = Some(value); return self }
+}
+
+struct OptNode {
+    item: Opt,
+    next: Option[ref OptNode],
+}
+
+struct ArgNode {
+    item: Arg,
+    next: Option[ref ArgNode],
+}
+
+struct CmdNode {
+    item: Command,
+    next: Option[ref CmdNode],
+}
+
+struct PairNode {
+    first: String,
+    second: String,
+    next: Option[ref PairNode],
+}
+
+struct StringNode {
+    item: String,
+    next: Option[ref StringNode],
+}
+
+fn opt_push(item: Opt, next: Option[ref OptNode]) -> Option[ref OptNode] {
+    return Some(new OptNode { item: item, next: next })
+}
+
+fn opt_append_all(mut base: Option[ref OptNode], extra: Option[ref OptNode]) -> Option[ref OptNode] {
+    let mut cursor = extra
+    while true {
+        match cursor {
+            Some(node) => { base = opt_push(node.item, base); cursor = node.next },
+            None => { return base },
+        }
+    }
+    return base
+}
+
+fn arg_push(item: Arg, next: Option[ref ArgNode]) -> Option[ref ArgNode] {
+    return Some(new ArgNode { item: item, next: next })
+}
+
+fn cmd_push(item: Command, next: Option[ref CmdNode]) -> Option[ref CmdNode] {
+    return Some(new CmdNode { item: item, next: next })
+}
+
+fn pair_push(first: String, second: String, next: Option[ref PairNode]) -> Option[ref PairNode] {
+    return Some(new PairNode { first: first, second: second, next: next })
+}
+
+fn string_push(item: String, next: Option[ref StringNode]) -> Option[ref StringNode] {
+    return Some(new StringNode { item: item, next: next })
+}
+
+pub struct Command {
+    name: String,
+    about: String,
+    version: Option[String],
+    aliases: Option[ref StringNode],
+    opts: Option[ref OptNode],
+    globals: Option[ref OptNode],
+    args: Option[ref ArgNode],
+    subs: Option[ref CmdNode],
+    conflicts: Option[ref PairNode],
+    requires: Option[ref PairNode],
+    examples: Option[ref StringNode],
+    inherited: Option[ref OptNode],
+}
+
+fn with_inherited(command: Command, inherited: Option[ref OptNode]) -> Command {
+    let combined = inherited
+    let child_inherited = opt_append_all(combined, command.globals)
+    let mut subs: Option[ref CmdNode] = None
+    let mut cursor = command.subs
+    while true {
+        match cursor {
+            Some(node) => {
+                subs = cmd_push(with_inherited(node.item, child_inherited), subs)
+                cursor = node.next
+            },
+            None => { break },
+        }
+    }
+    return Command {
+        name: command.name, about: command.about, version: command.version,
+        aliases: command.aliases, opts: command.opts, globals: command.globals,
+        args: command.args, subs: subs, conflicts: command.conflicts,
+        requires: command.requires, examples: command.examples, inherited: combined,
+    }
+}
+
+fn rebuild_subs(subs: Option[ref CmdNode], inherited: Option[ref OptNode]) -> Option[ref CmdNode] {
+    let mut rebuilt: Option[ref CmdNode] = None
+    let mut cursor = subs
+    while true {
+        match cursor {
+            Some(node) => {
+                rebuilt = cmd_push(with_inherited(node.item, inherited), rebuilt)
+                cursor = node.next
+            },
+            None => { return rebuilt },
+        }
+    }
+    return rebuilt
+}
+
+impl Command {
+    pub fn new(name: String) -> Command {
+        return Command {
+            name: name, about: "", version: None, aliases: None, opts: None,
+            globals: None, args: None, subs: None, conflicts: None, requires: None,
+            examples: None, inherited: None,
+        }
+    }
+
+    pub fn create(name: String) -> Command { return Command.new(name) }
+
+    pub fn about(mut self, value: String) -> Command { self.about = value; return self }
+    pub fn version(mut self, value: String) -> Command { self.version = Some(value); return self }
+
+    pub fn alias(mut self, value: String) -> Command {
+        self.aliases = string_push(value, self.aliases)
+        return self
+    }
+
+    pub fn opt(mut self, value: Opt) -> Command {
+        self.opts = opt_push(value, self.opts)
+        return self
+    }
+
+    pub fn global_opt(mut self, value: Opt) -> Command {
+        self.globals = opt_push(value, self.globals)
+        let inherited = opt_append_all(self.inherited, self.globals)
+        self.subs = rebuild_subs(self.subs, inherited)
+        return self
+    }
+
+    pub fn arg(mut self, value: Arg) -> Command {
+        self.args = arg_push(value, self.args)
+        return self
+    }
+
+    pub fn subcommand(mut self, value: Command) -> Command {
+        let inherited = opt_append_all(self.inherited, self.globals)
+        self.subs = cmd_push(with_inherited(value, inherited), self.subs)
+        return self
+    }
+
+    pub fn conflicts(mut self, a: String, b: String) -> Command {
+        self.conflicts = pair_push(a, b, self.conflicts)
+        return self
+    }
+
+    pub fn requires(mut self, a: String, b: String) -> Command {
+        self.requires = pair_push(a, b, self.requires)
+        return self
+    }
+
+    pub fn example(mut self, value: String) -> Command {
+        self.examples = string_push(value, self.examples)
+        return self
+    }
+
+    pub fn completion_cmd() -> Command {
+        return Command.new("completion")
+            .about("Generate shell completion scripts")
+            .arg(Arg.required("shell").help("bash, zsh, fish, or pwsh"))
+    }
+}
+
+pub enum ParseResult {
+    Matched(Matches),
+    ExitText(String),
+}

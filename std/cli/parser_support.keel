@@ -1,0 +1,427 @@
+//! Token helpers, value application, and suggestion support for the parser.
+
+package std.cli
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.text
+import types
+import matches
+import env
+
+fn cli_env_lookup(key: String) -> Option[String] {
+    return cli_env_get(key)
+}
+
+fn vec_from(args: Vec[String], start: i64) -> Vec[String] {
+    let values = Vec[String].create()
+    let mut index = start
+    while index < args.len() {
+        values.push(args.get(index) orelse "")
+        index += 1
+    }
+    return values
+}
+
+fn is_option(arg: String) -> bool {
+    return arg != "-" && unsafe { keel_str_byte_at(arg, 0) } == 45
+}
+
+fn cli_can_take_value(arg: String, kind: OptKind) -> bool {
+    if arg == "--" {
+        return false
+    }
+    if arg == "-" {
+        return true
+    }
+    if unsafe { keel_str_byte_at(arg, 0) } != 45 {
+        return true
+    }
+    let second = unsafe { keel_str_byte_at(arg, 1) }
+    if kind == OptKind.Int || kind == OptKind.MultiInt {
+        return second >= 48 && second <= 57
+    }
+    if kind == OptKind.Float {
+        return (second >= 48 && second <= 57) || second == 46
+    }
+    return false
+}
+
+struct LongSplit {
+    name: String,
+    attached: Option[String],
+}
+
+fn split_long(arg: String) -> LongSplit {
+    let len = unsafe { keel_str_byte_len(arg) }
+    let mut index = 2
+    while index < len {
+        if unsafe { keel_str_byte_at(arg, index) } == 61 {
+            return LongSplit {
+                name: unsafe { keel_str_slice_cstr(arg, 2, index) },
+                attached: Some(unsafe { keel_str_slice_cstr(arg, index + 1, len) }),
+            }
+        }
+        index += 1
+    }
+    return LongSplit { name: unsafe { keel_str_slice_cstr(arg, 2, len) }, attached: None }
+}
+
+fn is_scalar(kind: OptKind) -> bool {
+    return kind == OptKind.Str || kind == OptKind.Int || kind == OptKind.Float || kind == OptKind.Choice
+}
+
+fn find_opt(list: Option[ref OptNode], long: String) -> Option[Opt] {
+    let mut cursor = list
+    while true {
+        match cursor {
+            Some(node) => {
+                if node.item.long == long {
+                    return Some(node.item)
+                }
+                cursor = node.next
+            },
+            None => { return None },
+        }
+    }
+    return None
+}
+
+fn find_short(list: Option[ref OptNode], ch: i64) -> Option[Opt] {
+    let mut cursor = list
+    while true {
+        match cursor {
+            Some(node) => {
+                let short = node.item.short
+                if short != "" && unsafe { keel_str_byte_at(short, 0) } == ch {
+                    return Some(node.item)
+                }
+                cursor = node.next
+            },
+            None => { return None },
+        }
+    }
+    return None
+}
+
+fn find_sub(command: Command, token: String) -> Option[Command] {
+    let mut cursor = command.subs
+    while true {
+        match cursor {
+            Some(node) => {
+                if node.item.name == token {
+                    return Some(node.item)
+                }
+                let mut alias = node.item.aliases
+                while true {
+                    match alias {
+                        Some(link) => {
+                            if link.item == token {
+                                return Some(node.item)
+                            }
+                            alias = link.next
+                        },
+                        None => { break },
+                    }
+                }
+                cursor = node.next
+            },
+            None => { return None },
+        }
+    }
+    return None
+}
+
+fn arg_spec_at(list: Option[ref ArgNode], ordinal: i64) -> Option[Arg] {
+    let mut cursor = list
+    let mut index = 0
+    while true {
+        match cursor {
+            Some(node) => {
+                if node.item.variadic || index == ordinal {
+                    return Some(node.item)
+                }
+                index += 1
+                cursor = node.next
+            },
+            None => { return None },
+        }
+    }
+    return None
+}
+
+fn arg_count(cursor0: Option[ref ArgValueNode], name: String) -> i64 {
+    let mut count = 0
+    let mut cursor = cursor0
+    while true {
+        match cursor {
+            Some(node) => {
+                if node.item.name == name {
+                    count += 1
+                }
+                cursor = node.next
+            },
+            None => { return count },
+        }
+    }
+    return count
+}
+
+fn has_entry(cursor0: Option[ref MatchNode], name: String, cli_only: bool) -> bool {
+    let mut cursor = cursor0
+    while true {
+        match cursor {
+            Some(node) => {
+                if node.item.name == name && (!cli_only || node.item.source == ValueSource.Cli) {
+                    return true
+                }
+                cursor = node.next
+            },
+            None => { return false },
+        }
+    }
+    return false
+}
+
+fn merge_entries(base0: Option[ref MatchNode], extra0: Option[ref MatchNode]) -> Option[ref MatchNode] {
+    let mut base = base0
+    let mut extra = extra0
+    while true {
+        match extra {
+            Some(node) => {
+                base = match_push(node.item, base)
+                extra = node.next
+            },
+            None => { return base },
+        }
+    }
+    return base
+}
+
+fn choice_has(choices: Vec[String], raw: String) -> bool {
+    let mut index = 0
+    while index < choices.len() {
+        if (choices.get(index) orelse "") == raw {
+            return true
+        }
+        index += 1
+    }
+    return false
+}
+
+fn truthy(raw: String) -> bool {
+    return raw == "" || (cli_parse_bool(raw) orelse true)
+}
+
+fn usage_error(kind: CommandErrKind, message: String, arg: String, usage: String) -> CommandError {
+    let mut error = command_error(kind, message, arg)
+    error.usage = usage
+    return error
+}
+
+fn apply_one(mut entries: Option[ref MatchNode], opt: Opt, raw: String, source: ValueSource,
+             usage: String) -> Result[Option[ref MatchNode], CommandError] {
+    let name = "--" ++ opt.long
+    if opt.kind == OptKind.Flag {
+        if raw != "" && !truthy(raw) {
+            return Ok(entries)
+        }
+        return Ok(match_push(MatchEntry { name: opt.long, value: MatchValue.Flag, source: source }, entries))
+    }
+    if opt.kind == OptKind.Count {
+        let mut times = 1
+        if raw != "" {
+            times = parse_i64(raw) orelse 1
+        }
+        let mut index = 0
+        while index < times {
+            entries = match_push(MatchEntry { name: opt.long, value: MatchValue.Flag, source: source }, entries)
+            index += 1
+        }
+        return Ok(entries)
+    }
+    if opt.kind == OptKind.BoolNegatable {
+        let value = cli_parse_bool(raw) orelse {
+            return Err(usage_error(CommandErrKind.InvalidBool,
+                "invalid boolean '" ++ raw ++ "' for '" ++ name ++ "'", name, usage))
+        }
+        return Ok(match_push(MatchEntry {
+            name: opt.long, value: MatchValue.Value(if value { "true" } else { "false" }), source: source,
+        }, entries))
+    }
+    if opt.kind == OptKind.Choice && !choice_has(opt.choices, raw) {
+        let allowed = join(opt.choices, ", ")
+        return Err(usage_error(CommandErrKind.InvalidChoice,
+            "invalid value '" ++ raw ++ "' for '" ++ name ++ "' (possible values: " ++ allowed ++ ")",
+            name, usage))
+    }
+    if opt.kind == OptKind.Int || opt.kind == OptKind.MultiInt {
+        let number = parse_i64(raw) orelse {
+            return Err(usage_error(CommandErrKind.InvalidInt,
+                "invalid integer '" ++ raw ++ "' for '" ++ name ++ "'", name, usage))
+        }
+        if opt.has_range && (number < opt.range_min || number > opt.range_max) {
+            return Err(usage_error(CommandErrKind.OutOfRange,
+                "value " ++ raw ++ " for '" ++ name ++ "' must be between " ++
+                    fmt_i64(opt.range_min) ++ " and " ++ fmt_i64(opt.range_max), name, usage))
+        }
+    }
+    if opt.kind == OptKind.Float {
+        match cli_parse_f64(raw) {
+            Some(_) => {},
+            None => {
+                return Err(usage_error(CommandErrKind.InvalidFloat,
+                    "invalid number '" ++ raw ++ "' for '" ++ name ++ "'", name, usage))
+            },
+        }
+    }
+    return Ok(match_push(MatchEntry { name: opt.long, value: MatchValue.Value(raw), source: source }, entries))
+}
+
+fn apply_value(mut entries: Option[ref MatchNode], opt: Opt, raw: String, source: ValueSource,
+               usage: String) -> Result[Option[ref MatchNode], CommandError] {
+    if (opt.kind == OptKind.MultiStr || opt.kind == OptKind.MultiInt) && opt.delimiter != None {
+        let delimiter = opt.delimiter orelse ","
+        let parts = split_vec(raw, delimiter)
+        let mut index = 0
+        while index < parts.len() {
+            entries = try apply_one(entries, opt, parts.get(index) orelse "", source, usage)
+            index += 1
+        }
+        return Ok(entries)
+    }
+    return apply_one(entries, opt, raw, source, usage)
+}
+
+fn edit_distance(a: String, b: String) -> i64 {
+    let left = unsafe { keel_str_byte_len(a) }
+    let right = unsafe { keel_str_byte_len(b) }
+    let mut prev = Vec[i64].create()
+    let mut column = 0
+    while column <= right {
+        prev.push(column)
+        column += 1
+    }
+    let mut row = 1
+    while row <= left {
+        let current = Vec[i64].create()
+        current.push(row)
+        let left_byte = unsafe { keel_str_byte_at(a, row - 1) }
+        column = 1
+        while column <= right {
+            let right_byte = unsafe { keel_str_byte_at(b, column - 1) }
+            let cost = if left_byte == right_byte { 0 } else { 1 }
+            let mut best = (prev.get(column) orelse 0) + 1
+            let insert = (current.get(column - 1) orelse 0) + 1
+            let replace = (prev.get(column - 1) orelse 0) + cost
+            if insert < best {
+                best = insert
+            }
+            if replace < best {
+                best = replace
+            }
+            current.push(best)
+            column += 1
+        }
+        prev.destroy()
+        prev = current
+        row += 1
+    }
+    let distance = prev.get(right) orelse 0
+    prev.destroy()
+    return distance
+}
+
+fn suggest(candidates: Vec[String], input: String) -> Option[String] {
+    let mut best = ""
+    let mut best_distance = 3
+    let mut index = 0
+    while index < candidates.len() {
+        let candidate = candidates.get(index) orelse ""
+        let distance = edit_distance(input, candidate)
+        if distance < best_distance {
+            best_distance = distance
+            best = candidate
+        }
+        index += 1
+    }
+    if best_distance <= 2 && best != "" {
+        return Some(best)
+    }
+    return None
+}
+
+fn flag_candidates(cmd: Command, inherited: Option[ref OptNode]) -> Vec[String] {
+    let values = Vec[String].create()
+    let mut lists = Vec[Option[ref OptNode]].create()
+    lists.push(cmd.opts)
+    lists.push(cmd.globals)
+    lists.push(inherited)
+    let mut list_index = 0
+    while list_index < lists.len() {
+        let mut cursor = lists.get(list_index) orelse None
+        while true {
+            match cursor {
+                Some(node) => {
+                    values.push("--" ++ node.item.long)
+                    if node.item.short != "" {
+                        values.push("-" ++ node.item.short)
+                    }
+                    cursor = node.next
+                },
+                None => { break },
+            }
+        }
+        list_index += 1
+    }
+    lists.destroy()
+    return values
+}
+
+fn sub_candidates(cmd: Command) -> Vec[String] {
+    let values = Vec[String].create()
+    let mut cursor = cmd.subs
+    while true {
+        match cursor {
+            Some(node) => {
+                values.push(node.item.name)
+                let mut alias = node.item.aliases
+                while true {
+                    match alias {
+                        Some(link) => { values.push(link.item); alias = link.next },
+                        None => { break },
+                    }
+                }
+                cursor = node.next
+            },
+            None => { return values },
+        }
+    }
+    return values
+}
+
+fn unknown_flag_error(cmd: Command, inherited: Option[ref OptNode], shown: String,
+                      usage: String) -> CommandError {
+    let guess = suggest(flag_candidates(cmd, inherited), shown)
+    let mut error = command_error(CommandErrKind.UnknownFlag, "unknown option '" ++ shown ++ "'", shown)
+    error.suggestion = guess
+    error.usage = usage
+    return error
+}
+
+fn unknown_sub_error(cmd: Command, token: String, usage: String) -> CommandError {
+    let guess = suggest(sub_candidates(cmd), token)
+    let mut error = command_error(CommandErrKind.UnknownSubcommand, "unknown subcommand '" ++ token ++ "'", token)
+    error.suggestion = guess
+    error.usage = usage
+    return error
+}
+
+fn ensure_not_duplicate(entries: Option[ref MatchNode], opt: Opt, usage: String) -> Result[void, CommandError] {
+    if is_scalar(opt.kind) && has_entry(entries, opt.long, false) {
+        return Err(usage_error(CommandErrKind.DuplicateOption,
+            "option '--" ++ opt.long ++ "' may only be provided once", "--" ++ opt.long, usage))
+    }
+    return Ok(void)
+}
+

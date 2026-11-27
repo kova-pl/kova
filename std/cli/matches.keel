@@ -1,0 +1,336 @@
+//! Typed match results and accessors.
+
+package std.cli
+
+import std.collections.{Vec}
+import std.text
+
+enum MatchValue {
+    Flag,
+    Value(String),
+}
+
+struct MatchEntry {
+    name: String,
+    value: MatchValue,
+    source: ValueSource,
+}
+
+struct MatchNode {
+    item: MatchEntry,
+    next: Option[ref MatchNode],
+}
+
+struct ArgValue {
+    name: String,
+    value: String,
+    source: ValueSource,
+}
+
+struct ArgValueNode {
+    item: ArgValue,
+    next: Option[ref ArgValueNode],
+}
+
+struct SubMatchNode {
+    value: Matches,
+}
+
+pub struct Matches {
+    entries: Option[ref MatchNode],
+    args: Option[ref ArgValueNode],
+    positionals: Vec[String],
+    trailing_values: Vec[String],
+    sub_name: String,
+    sub_path: String,
+    sub: Option[ref SubMatchNode],
+    cmd_name: String,
+}
+
+fn match_push(item: MatchEntry, next: Option[ref MatchNode]) -> Option[ref MatchNode] {
+    return Some(new MatchNode { item: item, next: next })
+}
+
+fn arg_value_push(item: ArgValue, next: Option[ref ArgValueNode]) -> Option[ref ArgValueNode] {
+    return Some(new ArgValueNode { item: item, next: next })
+}
+
+fn match_at(cursor0: Option[ref MatchNode], name: String, mut index: i64) -> Option[MatchEntry] {
+    let mut cursor = cursor0
+    while true {
+        match cursor {
+            Some(node) => {
+                if node.item.name == name {
+                    if index == 0 {
+                        return Some(node.item)
+                    }
+                    index -= 1
+                }
+                cursor = node.next
+            },
+            None => { return None },
+        }
+    }
+    return None
+}
+
+fn match_first(cursor: Option[ref MatchNode], name: String) -> Option[MatchEntry] {
+    let mut current = cursor
+    while true {
+        match current {
+            Some(node) => {
+                if node.item.name == name {
+                    return Some(node.item)
+                }
+                current = node.next
+            },
+            None => { return None },
+        }
+    }
+    return None
+}
+
+fn match_count(cursor0: Option[ref MatchNode], name: String) -> i64 {
+    let mut count = 0
+    let mut cursor = cursor0
+    while true {
+        match cursor {
+            Some(node) => {
+                if node.item.name == name {
+                    count += 1
+                }
+                cursor = node.next
+            },
+            None => { return count },
+        }
+    }
+    return count
+}
+
+fn match_raw(cursor: Option[ref MatchNode], name: String) -> Option[String] {
+    return match match_first(cursor, name) {
+        Some(entry) => match entry.value {
+            MatchValue.Value(raw) => Some(raw),
+            MatchValue.Flag => None,
+        },
+        None => None,
+    }
+}
+
+fn arg_at(cursor0: Option[ref ArgValueNode], name: String, mut index: i64) -> Option[ArgValue] {
+    let mut cursor = cursor0
+    while true {
+        match cursor {
+            Some(node) => {
+                if node.item.name == name {
+                    if index == 0 {
+                        return Some(node.item)
+                    }
+                    index -= 1
+                }
+                cursor = node.next
+            },
+            None => { return None },
+        }
+    }
+    return None
+}
+
+fn arg_first(cursor: Option[ref ArgValueNode], name: String) -> Option[ArgValue] {
+    let mut current = cursor
+    while true {
+        match current {
+            Some(node) => {
+                if node.item.name == name {
+                    return Some(node.item)
+                }
+                current = node.next
+            },
+            None => { return None },
+        }
+    }
+    return None
+}
+
+impl Matches {
+    pub fn has_flag(self, name: String) -> bool {
+        if self.get_count(name) > 0 {
+            return true
+        }
+        return match match_first(self.entries, name) {
+            Some(entry) => match entry.value {
+                MatchValue.Value(raw) => raw == "true",
+                MatchValue.Flag => true,
+            },
+            None => false,
+        }
+    }
+
+    pub fn get_bool(self, name: String) -> Option[bool] {
+        return match match_first(self.entries, name) {
+            Some(entry) => match entry.value {
+                MatchValue.Flag => Some(true),
+                MatchValue.Value(raw) => cli_parse_bool(raw),
+            },
+            None => None,
+        }
+    }
+
+    pub fn get_bool_or(self, name: String, fallback: bool) -> bool {
+        return self.get_bool(name) orelse fallback
+    }
+
+    pub fn get_count(self, name: String) -> i64 {
+        return match_count(self.entries, name)
+    }
+
+    pub fn get_str(self, name: String) -> Option[String] {
+        return match_raw(self.entries, name)
+    }
+
+    pub fn get_str_or(self, name: String, fallback: String) -> String {
+        return self.get_str(name) orelse fallback
+    }
+
+    pub fn get_i64(self, name: String) -> Option[i64] {
+        return match match_raw(self.entries, name) {
+            Some(raw) => parse_i64(raw),
+            None => None,
+        }
+    }
+
+    pub fn get_i64_or(self, name: String, fallback: i64) -> i64 {
+        return self.get_i64(name) orelse fallback
+    }
+
+    pub fn get_f64(self, name: String) -> Option[f64] {
+        return match match_raw(self.entries, name) {
+            Some(raw) => cli_parse_f64(raw),
+            None => None,
+        }
+    }
+
+    pub fn get_f64_or(self, name: String, fallback: f64) -> f64 {
+        return self.get_f64(name) orelse fallback
+    }
+
+    pub fn get_all_str(self, name: String) -> Vec[String] {
+        let values = Vec[String].create()
+        let mut cursor = self.entries
+        while true {
+            match cursor {
+                Some(node) => {
+                    if node.item.name == name {
+                        match node.item.value {
+                            MatchValue.Value(raw) => { values.push(raw) },
+                            MatchValue.Flag => {},
+                        }
+                    }
+                    cursor = node.next
+                },
+                None => { break },
+            }
+        }
+        values.reverse()
+        return values
+    }
+
+    pub fn get_all_i64(self, name: String) -> Vec[i64] {
+        let values = Vec[i64].create()
+        let mut cursor = self.entries
+        while true {
+            match cursor {
+                Some(node) => {
+                    if node.item.name == name {
+                        match node.item.value {
+                            MatchValue.Value(raw) => {
+                                match parse_i64(raw) {
+                                    Some(number) => { values.push(number) },
+                                    None => {},
+                                }
+                            },
+                            MatchValue.Flag => {},
+                        }
+                    }
+                    cursor = node.next
+                },
+                None => { break },
+            }
+        }
+        values.reverse()
+        return values
+    }
+
+    pub fn get_arg(self, name: String) -> Option[String] {
+        return match arg_first(self.args, name) {
+            Some(entry) => Some(entry.value),
+            None => None,
+        }
+    }
+
+    pub fn get_arg_or(self, name: String, fallback: String) -> String {
+        return self.get_arg(name) orelse fallback
+    }
+
+    pub fn get_arg_all(self, name: String) -> Vec[String] {
+        let values = Vec[String].create()
+        let mut cursor = self.args
+        while true {
+            match cursor {
+                Some(node) => {
+                    if node.item.name == name {
+                        values.push(node.item.value)
+                    }
+                    cursor = node.next
+                },
+                None => { break },
+            }
+        }
+        values.reverse()
+        return values
+    }
+
+    pub fn get_as[T: FromCliValue](self, name: String) -> Result[Option[T], CommandError] {
+        let raw = match match_raw(self.entries, name) {
+            Some(value) => value,
+            None => { return Ok(None) },
+        }
+        return match T::from_cli_value(raw) {
+            Ok(value) => Ok(Some(value)),
+            Err(message) => Err(command_error(CommandErrKind.CustomParse, "invalid value for '" ++ name ++ "': " ++ message, name)),
+        }
+    }
+
+    pub fn value_source(self, name: String) -> Option[ValueSource] {
+        return match match_first(self.entries, name) {
+            Some(entry) => Some(entry.source),
+            None => match arg_first(self.args, name) {
+                Some(entry) => Some(entry.source),
+                None => None,
+            },
+        }
+    }
+
+    pub fn subcommand_name(self) -> String {
+        return self.sub_name
+    }
+
+    pub fn subcommand_path(self) -> String {
+        return self.sub_path
+    }
+
+    pub fn subcommand_matches(self) -> Option[Matches] {
+        return match self.sub {
+            Some(node) => Some(node.value),
+            None => None,
+        }
+    }
+
+    pub fn positionals(self) -> Vec[String] {
+        return self.positionals.clone()
+    }
+
+    pub fn trailing(self) -> Vec[String] {
+        return self.trailing_values.clone()
+    }
+}

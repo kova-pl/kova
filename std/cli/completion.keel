@@ -1,0 +1,228 @@
+//! Shell completion script generation from a command tree.
+
+package std.cli
+
+import std.collections.{Vec}
+import std.text
+import types
+import help
+
+fn completion_quote(value: String) -> String {
+    return replace_all(value, "'", "\"")
+}
+
+fn completion_ident(name: String) -> String {
+    return replace_all(name, "-", "_")
+}
+
+fn completion_add_words(cmd: Command, values: Vec[String]) -> void {
+    let subs = help_collect_subs(cmd.subs)
+    let mut index = 0
+    while index < subs.len() {
+        let sub = subs.get(index) orelse Command.new("")
+        values.push(sub.name)
+        let aliases = help_collect_strings(sub.aliases)
+        let mut alias_index = 0
+        while alias_index < aliases.len() {
+            values.push(aliases.get(alias_index) orelse "")
+            alias_index += 1
+        }
+        completion_add_words(sub, values)
+        index += 1
+    }
+    let options = help_collect_opts(cmd.opts)
+    index = 0
+    while index < options.len() {
+        let opt = options.get(index) orelse Opt.flag("")
+        values.push("--" ++ opt.long)
+        if opt.short != "" {
+            values.push("-" ++ opt.short)
+        }
+        let mut choice_index = 0
+        while choice_index < opt.choices.len() {
+            values.push(opt.choices.get(choice_index) orelse "")
+            choice_index += 1
+        }
+        index += 1
+    }
+}
+
+fn completion_words(cmd: Command) -> Vec[String] {
+    let values = Vec[String].create()
+    completion_add_words(cmd, values)
+    return values
+}
+
+fn completion_paths(cmd: Command, prefix: String) -> String {
+    let mut out = ""
+    let subs = help_collect_subs(cmd.subs)
+    let mut index = 0
+    while index < subs.len() {
+        let sub = subs.get(index) orelse Command.new("")
+        let path = if prefix == "" { sub.name } else { prefix ++ " " ++ sub.name }
+        let words = completion_words(sub)
+        out = out ++ "# " ++ path ++ ": " ++ join(words, " ") ++ "\n"
+        out = out ++ completion_paths(sub, path)
+        index += 1
+    }
+    return out
+}
+
+fn bash_script(root: Command) -> String {
+    let ident = completion_ident(root.name)
+    let words = join(completion_words(root), " ")
+    let mut out = "# bash completion for " ++ root.name ++ "\n"
+    out = out ++ "_" ++ ident ++ "_completions() {\n"
+    out = out ++ "  local cur\n"
+    out = out ++ "  cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
+    out = out ++ "  local words='" ++ completion_quote(words) ++ "'\n"
+    out = out ++ "  COMPREPLY=( $(compgen -W \"$words\" -- \"$cur\") )\n"
+    out = out ++ "}\n"
+    out = out ++ "complete -F _" ++ ident ++ "_completions " ++ root.name ++ "\n"
+    out = out ++ completion_paths(root, root.name)
+    return out
+}
+
+fn zsh_entries(cmd: Command) -> String {
+    let mut out = ""
+    let subs = help_collect_subs(cmd.subs)
+    let mut index = 0
+    while index < subs.len() {
+        let sub = subs.get(index) orelse Command.new("")
+        out = out ++ "    '" ++ sub.name ++ ":" ++ completion_quote(sub.about) ++ "'\n"
+        let aliases = help_collect_strings(sub.aliases)
+        let mut alias_index = 0
+        while alias_index < aliases.len() {
+            out = out ++ "    '" ++ (aliases.get(alias_index) orelse "") ++ ":" ++ completion_quote(sub.about) ++ "'\n"
+            alias_index += 1
+        }
+        index += 1
+    }
+    return out
+}
+
+fn zsh_options(cmd: Command) -> String {
+    let mut out = ""
+    let options = help_collect_opts(cmd.opts)
+    let mut index = 0
+    while index < options.len() {
+        let opt = options.get(index) orelse Opt.flag("")
+        out = out ++ "    '--" ++ opt.long ++ "[" ++ completion_quote(opt.help) ++ "]"
+        if opt.kind == OptKind.Choice {
+            out = out ++ ":" ++ join(opt.choices, ",")
+        }
+        out = out ++ "'\n"
+        if opt.short != "" {
+            out = out ++ "    '-" ++ opt.short ++ "[" ++ completion_quote(opt.help) ++ "]'\n"
+        }
+        index += 1
+    }
+    return out
+}
+
+fn zsh_script(root: Command) -> String {
+    let ident = completion_ident(root.name)
+    let mut out = "#compdef " ++ root.name ++ "\n"
+    out = out ++ "_" ++ ident ++ "() {\n"
+    out = out ++ "  local -a commands options\n"
+    out = out ++ "  commands=(\n" ++ zsh_entries(root) ++ "  )\n"
+    out = out ++ "  options=(\n" ++ zsh_options(root) ++ "  )\n"
+    out = out ++ "  _describe 'command' commands\n"
+    out = out ++ "  _arguments $options\n"
+    out = out ++ "}\n"
+    out = out ++ "compdef _" ++ ident ++ " " ++ root.name ++ "\n"
+    out = out ++ completion_paths(root, root.name)
+    return out
+}
+
+fn fish_condition(cmd: Command) -> String {
+    let names = Vec[String].create()
+    names.push(cmd.name)
+    let aliases = help_collect_strings(cmd.aliases)
+    let mut index = 0
+    while index < aliases.len() {
+        names.push(aliases.get(index) orelse "")
+        index += 1
+    }
+    return "__fish_seen_subcommand_from " ++ join(names, " ")
+}
+
+fn fish_script_for(root: Command, cmd: Command, condition: String, depth: i64) -> String {
+    let mut out = ""
+    let subs = help_collect_subs(cmd.subs)
+    let mut index = 0
+    while index < subs.len() {
+        let sub = subs.get(index) orelse Command.new("")
+        out = out ++ "complete -c " ++ root.name ++ " -n '" ++ condition ++ "' -a '" ++ sub.name
+        out = out ++ "' -d '" ++ completion_quote(sub.about) ++ "'\n"
+        let aliases = help_collect_strings(sub.aliases)
+        let mut alias_index = 0
+        while alias_index < aliases.len() {
+            out = out ++ "complete -c " ++ root.name ++ " -n '" ++ condition ++ "' -a '"
+            out = out ++ (aliases.get(alias_index) orelse "") ++ "' -d '" ++ completion_quote(sub.about) ++ "'\n"
+            alias_index += 1
+        }
+        out = out ++ fish_script_for(root, sub, fish_condition(sub), depth + 1)
+        index += 1
+    }
+    let options = help_collect_opts(cmd.opts)
+    index = 0
+    while index < options.len() {
+        let opt = options.get(index) orelse Opt.flag("")
+        out = out ++ "complete -c " ++ root.name ++ " -n '" ++ condition ++ "' -l " ++ opt.long
+        if opt.short != "" {
+            out = out ++ " -s " ++ opt.short
+        }
+        if opt.kind == OptKind.Choice {
+            out = out ++ " -a '" ++ join(opt.choices, " ") ++ "'"
+        } else if help_option_value(opt) != "" {
+            out = out ++ " -r"
+        }
+        out = out ++ " -d '" ++ completion_quote(opt.help) ++ "'\n"
+        index += 1
+    }
+    return out
+}
+
+fn fish_script(root: Command) -> String {
+    let mut out = "# fish completion for " ++ root.name ++ "\n"
+    out = out ++ fish_script_for(root, root, "true", 0)
+    return out
+}
+
+fn pwsh_script(root: Command) -> String {
+    let words = completion_words(root)
+    let mut out = "Register-ArgumentCompleter -Native -CommandName '" ++ root.name ++ "' -ScriptBlock {\n"
+    out = out ++ "  param($wordToComplete, $commandAst, $cursorPosition)\n"
+    out = out ++ "  $words = @("
+    let mut index = 0
+    while index < words.len() {
+        if index > 0 {
+            out = out ++ ", "
+        }
+        out = out ++ "'" ++ completion_quote(words.get(index) orelse "") ++ "'"
+        index += 1
+    }
+    out = out ++ ")\n"
+    out = out ++ "  $words | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object {\n"
+    out = out ++ "    [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n"
+    out = out ++ "  }\n"
+    out = out ++ "}\n"
+    out = out ++ completion_paths(root, root.name)
+    return out
+}
+
+impl Command {
+    pub fn completion_script(self, shell: Shell) -> String {
+        if shell == Shell.Bash {
+            return bash_script(self)
+        }
+        if shell == Shell.Zsh {
+            return zsh_script(self)
+        }
+        if shell == Shell.Fish {
+            return fish_script(self)
+        }
+        return pwsh_script(self)
+    }
+}

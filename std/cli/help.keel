@@ -1,0 +1,279 @@
+//! Auto-aligned help rendering for typed commands.
+
+package std.cli
+
+import std.collections.{Vec}
+import std.text
+import types
+
+fn help_collect_args(list: Option[ref ArgNode]) -> Vec[Arg] {
+    let values = Vec[Arg].create()
+    let mut cursor = list
+    while true {
+        match cursor {
+            Some(node) => { values.push(node.item); cursor = node.next },
+            None => { break },
+        }
+    }
+    values.reverse()
+    return values
+}
+
+fn help_collect_subs(list: Option[ref CmdNode]) -> Vec[Command] {
+    let values = Vec[Command].create()
+    let mut cursor = list
+    while true {
+        match cursor {
+            Some(node) => { values.push(node.item); cursor = node.next },
+            None => { break },
+        }
+    }
+    values.reverse()
+    return values
+}
+
+fn help_collect_opts(list: Option[ref OptNode]) -> Vec[Opt] {
+    let values = Vec[Opt].create()
+    let mut cursor = list
+    while true {
+        match cursor {
+            Some(node) => { values.push(node.item); cursor = node.next },
+            None => { break },
+        }
+    }
+    values.reverse()
+    return values
+}
+
+fn help_collect_strings(list: Option[ref StringNode]) -> Vec[String] {
+    let values = Vec[String].create()
+    let mut cursor = list
+    while true {
+        match cursor {
+            Some(node) => { values.push(node.item); cursor = node.next },
+            None => { break },
+        }
+    }
+    values.reverse()
+    return values
+}
+
+fn help_pad(value: String, width: i64) -> String {
+    let mut out = value
+    let mut remaining = width - unsafe { keel_str_byte_len(value) }
+    while remaining > 0 {
+        out = out ++ " "
+        remaining -= 1
+    }
+    return out
+}
+
+fn help_arg_label(arg: Arg) -> String {
+    if arg.variadic {
+        if arg.required {
+            return "<" ++ arg.name ++ ">..."
+        }
+        return "[" ++ arg.name ++ "...]"
+    }
+    if arg.required {
+        return "<" ++ arg.name ++ ">"
+    }
+    return "[" ++ arg.name ++ "]"
+}
+
+fn help_option_value(opt: Opt) -> String {
+    if opt.kind == OptKind.Flag || opt.kind == OptKind.Count || opt.kind == OptKind.BoolNegatable {
+        return ""
+    }
+    if opt.value_name != "" {
+        return " <" ++ opt.value_name ++ ">"
+    }
+    if opt.kind == OptKind.Int || opt.kind == OptKind.MultiInt {
+        return " <INT>"
+    }
+    if opt.kind == OptKind.Float {
+        return " <FLOAT>"
+    }
+    return " <VALUE>"
+}
+
+fn help_option_sig(opt: Opt) -> String {
+    let short = if opt.short == "" { "    " } else { "-" ++ opt.short ++ ", " }
+    return short ++ "--" ++ opt.long ++ help_option_value(opt)
+}
+
+fn help_option_desc(opt: Opt) -> String {
+    let mut out = opt.help
+    if opt.required {
+        out = out ++ " (required)"
+    }
+    if opt.deprecated != None {
+        out = out ++ " [deprecated: " ++ (opt.deprecated orelse "") ++ "]"
+    }
+    if opt.choices.len() > 0 {
+        out = out ++ " [possible values: " ++ join(opt.choices, ", ") ++ "]"
+    }
+    if opt.env != None {
+        out = out ++ " [env: " ++ (opt.env orelse "") ++ "]"
+    }
+    if opt.default != None {
+        out = out ++ " [default: " ++ (opt.default orelse "") ++ "]"
+    }
+    return out
+}
+
+fn help_max_opt_width(options: Vec[Opt]) -> i64 {
+    let mut width = 0
+    let mut index = 0
+    while index < options.len() {
+        let opt = options.get(index) orelse Opt.flag("")
+        if !opt.hidden {
+            let size = unsafe { keel_str_byte_len(help_option_sig(opt)) }
+            if size > width {
+                width = size
+            }
+        }
+        index += 1
+    }
+    return width
+}
+
+fn help_render_options(title: String, options: Vec[Opt]) -> String {
+    let width = help_max_opt_width(options)
+    let mut out = "\n" ++ title ++ ":\n"
+    let mut index = 0
+    while index < options.len() {
+        let opt = options.get(index) orelse Opt.flag("")
+        if !opt.hidden {
+            out = out ++ "  " ++ help_pad(help_option_sig(opt), width) ++ "  " ++ help_option_desc(opt) ++ "\n"
+        }
+        index += 1
+    }
+    return out
+}
+
+fn help_has_options(cmd: Command) -> bool {
+    if cmd.version != None {
+        return true
+    }
+    if cmd.opts != None || cmd.globals != None || cmd.inherited != None {
+        return true
+    }
+    return false
+}
+
+fn help_has_subs(cmd: Command) -> bool {
+    return match cmd.subs {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+impl Command {
+    pub fn usage_line(self) -> String {
+        let mut out = self.name
+        if help_has_options(self) {
+            out = out ++ " [OPTIONS]"
+        }
+        let args = help_collect_args(self.args)
+        let mut index = 0
+        while index < args.len() {
+            out = out ++ " " ++ help_arg_label(args.get(index) orelse Arg.optional(""))
+            index += 1
+        }
+        if help_has_subs(self) {
+            out = out ++ " <COMMAND>"
+        }
+        return out
+    }
+
+    pub fn render_help(self) -> String {
+        let mut out = self.name
+        match self.version {
+            Some(value) => { out = out ++ " " ++ value },
+            None => {},
+        }
+        out = out ++ "\n"
+        if self.about != "" {
+            out = out ++ self.about ++ "\n"
+        }
+        out = out ++ "\nUsage: " ++ self.usage_line() ++ "\n"
+
+        let args = help_collect_args(self.args)
+        if args.len() > 0 {
+            let mut width = 0
+            let mut index = 0
+            while index < args.len() {
+                let label = help_arg_label(args.get(index) orelse Arg.optional(""))
+                let size = unsafe { keel_str_byte_len(label) }
+                if size > width {
+                    width = size
+                }
+                index += 1
+            }
+            out = out ++ "\nArguments:\n"
+            index = 0
+            while index < args.len() {
+                let arg = args.get(index) orelse Arg.optional("")
+                out = out ++ "  " ++ help_pad(help_arg_label(arg), width) ++ "  " ++ arg.help ++ "\n"
+                index += 1
+            }
+        }
+
+        let subs = help_collect_subs(self.subs)
+        if subs.len() > 0 {
+            let mut width = 0
+            let mut index = 0
+            while index < subs.len() {
+                let sub = subs.get(index) orelse Command.new("")
+                let mut label = sub.name
+                let aliases = help_collect_strings(sub.aliases)
+                if aliases.len() > 0 {
+                    label = label ++ " (aliases: " ++ join(aliases, ", ") ++ ")"
+                }
+                let size = unsafe { keel_str_byte_len(label) }
+                if size > width {
+                    width = size
+                }
+                index += 1
+            }
+            out = out ++ "\nCommands:\n"
+            index = 0
+            while index < subs.len() {
+                let sub = subs.get(index) orelse Command.new("")
+                let mut label = sub.name
+                let aliases = help_collect_strings(sub.aliases)
+                if aliases.len() > 0 {
+                    label = label ++ " (aliases: " ++ join(aliases, ", ") ++ ")"
+                }
+                out = out ++ "  " ++ help_pad(label, width) ++ "  " ++ sub.about ++ "\n"
+                index += 1
+            }
+        }
+
+        let mut options = help_collect_opts(self.opts)
+        options.push(Opt.flag("help").short("h").help("Show this help"))
+        if self.version != None {
+            options.push(Opt.flag("version").short("V").help("Show version"))
+        }
+        out = out ++ help_render_options("Options", options)
+
+        let mut globals = help_collect_opts(self.globals)
+        let inherited = help_collect_opts(self.inherited)
+        globals.extend(inherited)
+        if globals.len() > 0 {
+            out = out ++ help_render_options("Global Options", globals)
+        }
+
+        let examples = help_collect_strings(self.examples)
+        if examples.len() > 0 {
+            out = out ++ "\nExamples:\n"
+            let mut index = 0
+            while index < examples.len() {
+                out = out ++ "  " ++ self.name ++ " " ++ (examples.get(index) orelse "") ++ "\n"
+                index += 1
+            }
+        }
+        return out
+    }
+}

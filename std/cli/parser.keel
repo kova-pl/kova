@@ -1,0 +1,294 @@
+//! Command-tree parse loop and public parse entry points.
+
+package std.cli
+
+import std.collections.{Vec}
+import std.text
+import std.internal.rt
+import types
+import matches
+import help
+import parser_support
+import parser_validate
+import env
+
+fn parse_level(cmd: Command, args: Vec[String], inherited: Option[ref OptNode],
+               env: fn(String) -> Option[String], root: Command) -> Result[ParseResult, CommandError] {
+    let usage = cmd.usage_line()
+    let mut entries: Option[ref MatchNode] = None
+    let mut arg_values: Option[ref ArgValueNode] = None
+    let mut positionals = Vec[String].create()
+    let mut trailing = Vec[String].create()
+    let mut ordinal: i64 = 0
+    let mut options_enabled = true
+    let mut sub_name = ""
+    let mut sub_path = ""
+    let mut sub_matches: Option[ref SubMatchNode] = None
+    let mut index = 0
+    while index < args.len() {
+        let arg = args.get(index) orelse ""
+        if options_enabled && arg == "--" {
+            options_enabled = false
+            index += 1
+            while index < args.len() {
+                trailing.push(args.get(index) orelse "")
+                index += 1
+            }
+            break
+        }
+        if options_enabled && is_option(arg) {
+            if arg == "--help" {
+                return Ok(ParseResult.ExitText(cmd.render_help()))
+            }
+            if unsafe { keel_str_byte_at(arg, 1) } == 45 {
+                let split = split_long(arg)
+                if split.name == "help" {
+                    return Ok(ParseResult.ExitText(cmd.render_help()))
+                }
+                if split.name == "version" {
+                    match cmd.version {
+                        Some(value) => { return Ok(ParseResult.ExitText(cmd.name ++ " " ++ value ++ "\n")) },
+                        None => { return Err(unknown_flag_error(cmd, inherited, "--version", usage)) },
+                    }
+                }
+                let mut opt = locate_opt(cmd, inherited, split.name)
+                let mut negated = false
+                match opt {
+                    Some(_) => {},
+                    None => {
+                        if starts_with(split.name, "no-") {
+                            let size = unsafe { keel_str_byte_len(split.name) }
+                            let base = unsafe { keel_str_slice_cstr(split.name, 3, size) }
+                            match locate_opt(cmd, inherited, base) {
+                                Some(candidate) => {
+                                    if candidate.kind == OptKind.BoolNegatable {
+                                        opt = Some(candidate)
+                                        negated = true
+                                    }
+                                },
+                                None => {},
+                            }
+                        }
+                    },
+                }
+                let option = match opt {
+                    Some(value) => value,
+                    None => {
+                        return Err(unknown_flag_error(cmd, inherited, "--" ++ split.name, usage))
+                    },
+                }
+                if option.kind == OptKind.Flag || option.kind == OptKind.Count {
+                    match split.attached {
+                        Some(_) => {
+                            let mut error = command_error(CommandErrKind.UnexpectedValue,
+                                "option '--" ++ option.long ++ "' does not take a value", "--" ++ option.long)
+                            error.usage = usage
+                            return Err(error)
+                        },
+                        None => {},
+                    }
+                    try ensure_not_duplicate(entries, option, usage)
+                    entries = try apply_value(entries, option, if negated { "false" } else { "" },
+                        ValueSource.Cli, usage)
+                    index += 1
+                    continue
+                }
+                if option.kind == OptKind.BoolNegatable {
+                    let raw = if negated {
+                        "false"
+                    } else {
+                        match split.attached {
+                            Some(value) => value,
+                            None => "true",
+                        }
+                    }
+                    entries = try apply_value(entries, option, raw, ValueSource.Cli, usage)
+                    index += 1
+                    continue
+                }
+                try ensure_not_duplicate(entries, option, usage)
+                let mut raw = ""
+                let mut attached = false
+                match split.attached {
+                    Some(value) => {
+                        raw = value
+                        attached = true
+                    },
+                    None => {},
+                }
+                if !attached {
+                    if index + 1 >= args.len() {
+                        let mut error = command_error(CommandErrKind.MissingValue,
+                            "option '--" ++ option.long ++ "' requires a value", "--" ++ option.long)
+                        error.usage = usage
+                        return Err(error)
+                    }
+                    let next = args.get(index + 1) orelse ""
+                    if !cli_can_take_value(next, option.kind) {
+                        let mut error = command_error(CommandErrKind.MissingValue,
+                            "option '--" ++ option.long ++ "' requires a value", "--" ++ option.long)
+                        error.usage = usage
+                        return Err(error)
+                    }
+                    raw = next
+                    index += 1
+                }
+                entries = try apply_value(entries, option, raw, ValueSource.Cli, usage)
+                index += 1
+                continue
+            }
+            let body = unsafe { keel_str_slice_cstr(arg, 1, unsafe { keel_str_byte_len(arg) }) }
+            let body_len = unsafe { keel_str_byte_len(body) }
+            let mut pos = 0
+            let mut consumed = 1
+            while pos < body_len {
+                let ch = unsafe { keel_str_byte_at(body, pos) }
+                if ch == 104 {
+                    return Ok(ParseResult.ExitText(cmd.render_help()))
+                }
+                if ch == 86 {
+                    match cmd.version {
+                        Some(value) => { return Ok(ParseResult.ExitText(cmd.name ++ " " ++ value ++ "\n")) },
+                        None => { return Err(unknown_flag_error(cmd, inherited, "-V", usage)) },
+                    }
+                }
+                let option = match locate_short(cmd, inherited, ch) {
+                    Some(value) => value,
+                    None => {
+                        let shown = "-" ++ unsafe { keel_str_slice_cstr(body, pos, pos + 1) }
+                        return Err(unknown_flag_error(cmd, inherited, shown, usage))
+                    },
+                }
+                if option.kind == OptKind.Flag || option.kind == OptKind.Count {
+                    try ensure_not_duplicate(entries, option, usage)
+                    entries = try apply_value(entries, option, "", ValueSource.Cli, usage)
+                    pos += 1
+                    continue
+                }
+                if option.kind == OptKind.BoolNegatable {
+                    entries = try apply_value(entries, option, "true", ValueSource.Cli, usage)
+                    pos += 1
+                    continue
+                }
+                try ensure_not_duplicate(entries, option, usage)
+                if pos + 1 < body_len {
+                    let mut raw = unsafe { keel_str_slice_cstr(body, pos + 1, body_len) }
+                    if unsafe { keel_str_byte_len(raw) } > 0 && unsafe { keel_str_byte_at(raw, 0) } == 61 {
+                        raw = unsafe { keel_str_slice_cstr(raw, 1, unsafe { keel_str_byte_len(raw) }) }
+                    }
+                    entries = try apply_value(entries, option, raw, ValueSource.Cli, usage)
+                } else {
+                    if index + 1 >= args.len() {
+                        let mut error = command_error(CommandErrKind.MissingValue,
+                            "option '-" ++ option.short ++ "' requires a value", "-" ++ option.short)
+                        error.usage = usage
+                        return Err(error)
+                    }
+                    let next = args.get(index + 1) orelse ""
+                    if !cli_can_take_value(next, option.kind) {
+                        let mut error = command_error(CommandErrKind.MissingValue,
+                            "option '-" ++ option.short ++ "' requires a value", "-" ++ option.short)
+                        error.usage = usage
+                        return Err(error)
+                    }
+                    entries = try apply_value(entries, option, next, ValueSource.Cli, usage)
+                    consumed = 2
+                }
+                pos = body_len
+            }
+            index += consumed
+            continue
+        }
+        if options_enabled && arg == "help" && has_subcommands(cmd) {
+            let target = try help_target(cmd, args, index + 1)
+            return Ok(ParseResult.ExitText(target.render_help()))
+        }
+        if options_enabled && arg == "completion" && cmd.name == root.name {
+            return completion_outcome(root, args, index + 1, usage)
+        }
+        match find_sub(cmd, arg) {
+            Some(sub) => {
+                if sub.name == "completion" {
+                    return completion_outcome(root, args, index + 1, usage)
+                }
+                let rest = vec_from(args, index + 1)
+                let child_inherited = opt_append_all(inherited, cmd.globals)
+                let child_result = try parse_level(sub, rest, child_inherited, env, root)
+                let child = match child_result {
+                    ParseResult.Matched(value) => value,
+                    ParseResult.ExitText(value) => { return Ok(ParseResult.ExitText(value)) },
+                }
+                entries = merge_entries(entries, child.entries)
+                sub_name = sub.name
+                sub_path = if child.sub_path == "" {
+                    sub.name
+                } else {
+                    sub.name ++ " " ++ child.sub_path
+                }
+                sub_matches = Some(new SubMatchNode { value: child })
+                index = args.len()
+                break
+            },
+            None => {},
+        }
+        let spec = match arg_spec_at(cmd.args, ordinal) {
+            Some(value) => value,
+            None => {
+                if has_subcommands(cmd) {
+                    return Err(unknown_sub_error(cmd, arg, usage))
+                }
+                let mut error = command_error(CommandErrKind.UnexpectedArg,
+                    "unexpected argument '" ++ arg ++ "'", arg)
+                error.usage = usage
+                return Err(error)
+            },
+        }
+        arg_values = arg_value_push(ArgValue { name: spec.name, value: arg, source: ValueSource.Cli }, arg_values)
+        positionals.push(arg)
+        ordinal += 1
+        index += 1
+    }
+    let finalized = try finalize_opts(cmd, entries, env, usage)
+    let finalized_args = try finalize_args(cmd, arg_values, usage)
+    try check_relations(cmd, finalized, usage)
+    let matches = Matches {
+        entries: finalized, args: finalized_args, positionals: positionals,
+        trailing_values: trailing, sub_name: sub_name, sub_path: sub_path,
+        sub: sub_matches, cmd_name: cmd.name,
+    }
+    return Ok(ParseResult.Matched(matches))
+}
+
+impl Command {
+    pub fn parse(self, args: Vec[String]) -> Result[ParseResult, CommandError] {
+        let root = self
+        return parse_level(self, args, None, cli_env_lookup, root)
+    }
+
+    pub fn parse_slice(self, args: []String) -> Result[ParseResult, CommandError] {
+        let values = Vec[String].create()
+        let mut index = 0
+        while index < args.len {
+            values.push(args[index])
+            index += 1
+        }
+        return self.parse(values)
+    }
+
+    pub fn parse_argv(self) -> Result[ParseResult, CommandError] {
+        let values = Vec[String].create()
+        let count = unsafe { keel_argc() }
+        let mut index = 1
+        while index < count {
+            values.push(unsafe { keel_argv(index) })
+            index += 1
+        }
+        return self.parse(values)
+    }
+
+    pub fn parse_with_env(self, args: Vec[String],
+                          env_lookup: fn(String) -> Option[String]) -> Result[ParseResult, CommandError] {
+        let root = self
+        return parse_level(self, args, None, env_lookup, root)
+    }
+}

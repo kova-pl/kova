@@ -1,0 +1,191 @@
+//! ANSI styling, prompts, progress bars, and spinners.
+
+package std.cli
+
+import std.bytes.{ByteBuffer}
+import std.fmt
+import std.internal.rt
+import std.text
+import env
+
+extern "c" fn read(fd: i32, buffer: *mut u8, count: usize) -> i64
+
+fn ansi_escape() -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    unsafe { keel_buf_push_byte(buffer, 27) }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+pub struct Ansi {}
+
+impl Ansi {
+    pub fn enabled() -> bool {
+        return match cli_env_get("NO_COLOR") {
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    pub fn styled(text: String, code: String, force_color: bool) -> String {
+        if !force_color && !Ansi.enabled() {
+            return text
+        }
+        return ansi_escape() ++ "[" ++ code ++ "m" ++ text ++ ansi_escape() ++ "[0m"
+    }
+
+    pub fn bold(text: String) -> String { return Ansi.styled(text, "1", false) }
+    pub fn dim(text: String) -> String { return Ansi.styled(text, "2", false) }
+    pub fn red(text: String) -> String { return Ansi.styled(text, "31", false) }
+    pub fn green(text: String) -> String { return Ansi.styled(text, "32", false) }
+    pub fn yellow(text: String) -> String { return Ansi.styled(text, "33", false) }
+    pub fn blue(text: String) -> String { return Ansi.styled(text, "34", false) }
+    pub fn cyan(text: String) -> String { return Ansi.styled(text, "36", false) }
+}
+
+fn prompt_stdin_line() -> String {
+    let buffer = ByteBuffer.with_capacity(1024) catch |_| { return "" }
+    let handle = buffer.runtime_handle()
+    let data = unsafe { keel_bytes_data(handle) }
+    let count = unsafe { read(0, data, 1024) }
+    if count <= 0 {
+        buffer.destroy()
+        return ""
+    }
+    let mut end = count
+    let mut index = 0
+    while index < count {
+        if unsafe { keel_bytes_at(handle, index) } == 10 {
+            end = index
+            break
+        }
+        index += 1
+    }
+    unsafe { keel_bytes_commit(handle, end) }
+    let raw = buffer.to_str() catch |_| { "" }
+    buffer.destroy()
+    return trim(raw)
+}
+
+pub struct Prompt {}
+
+impl Prompt {
+    pub fn parse_confirm_answer(line: String, default_yes: bool) -> bool {
+        let answer = to_lower(trim(line))
+        if answer == "" {
+            return default_yes
+        }
+        if answer == "y" || answer == "yes" || answer == "true" || answer == "1" {
+            return true
+        }
+        if answer == "n" || answer == "no" || answer == "false" || answer == "0" {
+            return false
+        }
+        return default_yes
+    }
+
+    pub fn parse_select_answer(line: String, count: i64) -> Option[i64] {
+        let answer = trim(line)
+        let number = parse_i64(answer) orelse { return None }
+        if number < 1 || number > count {
+            return None
+        }
+        return Some(number - 1)
+    }
+
+    pub fn confirm(question: String, default_yes: bool) -> bool {
+        println(question)
+        return Prompt.parse_confirm_answer(prompt_stdin_line(), default_yes)
+    }
+
+    pub fn input(question: String, default_val: String) -> String {
+        println(question)
+        let line = prompt_stdin_line()
+        if line == "" {
+            return default_val
+        }
+        return line
+    }
+
+    pub fn select_one(question: String, items: []String) -> Option[String] {
+        if items.len == 0 {
+            return None
+        }
+        println(question)
+        let mut index = 0
+        while index < items.len {
+            println("  " ++ fmt_i64(index + 1) ++ ". " ++ items[index])
+            index += 1
+        }
+        let answer = Prompt.parse_select_answer(prompt_stdin_line(), items.len)
+        return match answer {
+            Some(choice) => Some(items[choice]),
+            None => None,
+        }
+    }
+}
+
+pub struct ProgressBar {}
+
+impl ProgressBar {
+    pub fn render(current: i64, total: i64, width: i64) -> String {
+        let size = if width < 1 { 1 } else { width }
+        let mut filled = 0
+        if total > 0 {
+            filled = current * size / total
+            if filled < 0 {
+                filled = 0
+            }
+            if filled > size {
+                filled = size
+            }
+        }
+        let mut bar = ""
+        let mut index = 0
+        while index < size {
+            if index < filled {
+                bar = bar ++ "#"
+            } else {
+                bar = bar ++ "-"
+            }
+            index += 1
+        }
+        let mut percent = if total > 0 { current * 100 / total } else { 0 }
+        if percent < 0 {
+            percent = 0
+        }
+        if percent > 100 {
+            percent = 100
+        }
+        return "[" ++ bar ++ "] " ++ fmt_i64(percent) ++ "%"
+    }
+
+    pub fn print_update(current: i64, total: i64, width: i64) -> void {
+        println(ProgressBar.render(current, total, width))
+    }
+}
+
+pub struct Spinner {}
+
+impl Spinner {
+    pub fn frame(tick: i64) -> String {
+        let mut index = tick % 4
+        if index < 0 {
+            index += 4
+        }
+        if index == 0 {
+            return "|"
+        }
+        if index == 1 {
+            return "/"
+        }
+        if index == 2 {
+            return "-"
+        }
+        return "\\"
+    }
+
+    pub fn print_update(tick: i64) -> void {
+        println(Spinner.frame(tick))
+    }
+}
