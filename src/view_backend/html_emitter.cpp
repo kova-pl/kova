@@ -16,6 +16,12 @@
 #include <type_traits>
 #include <utility>
 
+#if defined(_MSC_VER)
+#define KEEL_HTML_NOINLINE __declspec(noinline)
+#else
+#define KEEL_HTML_NOINLINE [[gnu::noinline]]
+#endif
+
 namespace keel::view_backend {
 namespace detail {
 
@@ -992,21 +998,42 @@ private:
         return result;
     }
 
+    template<class Entry>
     std::span<char> key_table(uint32_t count) noexcept {
         const size_t space = scratch_.size() - used_;
-        if (count > space / sizeof(KeyEntry) / 2) {
+        if (count > space / sizeof(Entry) / 2) {
             result_ = SsrRenderResult::ScratchExhausted;
             return {};
         }
         const size_t entries = std::bit_ceil(size_t{count} * 2);
-        if (entries > space / sizeof(KeyEntry)) {
+        if (entries > space / sizeof(Entry)) {
             result_ = SsrRenderResult::ScratchExhausted;
             return {};
         }
-        const size_t size = entries * sizeof(KeyEntry);
+        const size_t size = entries * sizeof(Entry);
         auto* table = allocate(size);
         std::memset(table, 0, size);
         return {table, size};
+    }
+
+    static bool remember_integer_key(std::span<char> table, uint64_t key, bool& seen_zero) noexcept {
+        if (key == 0) return !std::exchange(seen_zero, true);
+        const auto mask = table.size() / sizeof(key) - 1;
+        // Mix the upper bits into the bucket index as keys can use the full
+        // 64-bit range, including IDs whose low bits are identical.
+        auto hash = (key ^ (key >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+        hash = (hash ^ (hash >> 27)) * UINT64_C(0x94d049bb133111eb);
+        auto index = static_cast<size_t>(hash ^ (hash >> 31)) & mask;
+        for (;;) {
+            auto* cell = table.data() + index * sizeof(key);
+            const auto entry = load<uint64_t>(reinterpret_cast<const std::byte*>(cell));
+            if (entry == key) return false;
+            if (!entry) {
+                std::memcpy(cell, &key, sizeof(key));
+                return true;
+            }
+            index = (index + 1) & mask;
+        }
     }
 
     bool remember_key(std::span<char> table, std::string_view key, SsrRowScope& row) noexcept {
@@ -1066,6 +1093,11 @@ private:
                   SsrValue& result) noexcept {
         if (expression.code.size() == 1 && expression.code.front().op != ExprOp::DispatchThunk)
             return evaluate_leaf(expression.code.front(), row, result);
+        return evaluate_program(expression, row, result);
+    }
+
+    KEEL_HTML_NOINLINE bool evaluate_program(const detail::HtmlExpression& expression,
+                                             const SsrRowScope* row, SsrValue& result) noexcept {
         std::array<SsrValue, kMaxViewDepth> stack;
         size_t size = 0;
         using enum ExprOp;
@@ -1120,10 +1152,7 @@ private:
         return true;
     }
 
-    bool render_value(const HtmlInstruction& instruction, SsrValue value) noexcept {
-        auto sink = [this](std::string_view bytes) { return write(bytes); };
-        if (instruction.kind == HtmlInstruction::VALUE)
-            return write_html_value(instruction.context, value, sink);
+    KEEL_HTML_NOINLINE bool render_css(const HtmlInstruction& instruction, SsrValue value) noexcept {
         const auto css = css_property(instruction.property);
         bool began = false;
         const bool valid_or_written = write_css_value(css, value.bits, value.text, [&](std::string_view part) {
@@ -1137,35 +1166,69 @@ private:
         return !began || (valid_or_written && write(";"));
     }
 
-    bool render_each(const detail::HtmlChild& child, uint32_t count, const SsrRowScope* parent) noexcept {
-        if (!count) return true;
-        SsrRowScope row{parent, child.slot, 0, std::nullopt};
-        if (child.key == kNoIndex) {
-            if (program_.templates[child.target].empty()) return true;
-            for (; row.index < count; ++row.index)
-                if (!render_template(child.target, &row)) return false;
-            return true;
+    bool write_row_start(std::string_view key) noexcept {
+        constexpr auto prefix = "<!--keel-row:"sv;
+        constexpr auto suffix = "-->"sv;
+        if (key.size() > 32) {
+            auto sink = [this](std::string_view bytes) { return write(bytes); };
+            return write(prefix) && encode_bytes<false>(key, sink) && write(suffix);
         }
+        constexpr char hex[] = "0123456789abcdef";
+        char buffer[prefix.size() + 64 + suffix.size()];
+        std::memcpy(buffer, prefix.data(), prefix.size());
+        char* next = buffer + prefix.size();
+        for (const unsigned char ch : key) {
+            *next++ = hex[ch >> 4];
+            *next++ = hex[ch & 15];
+        }
+        std::memcpy(next, suffix.data(), suffix.size());
+        return write({buffer, static_cast<size_t>(next - buffer) + suffix.size()});
+    }
 
-        auto keys = key_table(count);
+    template<bool StringKeys>
+    bool render_keyed_each(const detail::HtmlChild& child, const detail::HtmlExpression& expression,
+                           uint32_t count, SsrRowScope& row) noexcept {
+        using Key = std::conditional_t<StringKeys, KeyEntry, uint64_t>;
+        auto keys = key_table<Key>(count);
         if (keys.empty()) return false;
+        bool seen_zero = false;
         for (; row.index < count; ++row.index) {
             row.key.reset();
             SsrValue key;
             const auto mark = used_;
-            if (!evaluate(program_.expressions[child.key], &row, key)) return false;
-            char buffer[64];
-            const auto text = key.codec == CodecId::GermanString24 ? key.text : format_scalar(buffer, key);
+            if (!evaluate(expression, &row, key)) return false;
             used_ = mark;
-            if (!remember_key(keys, text, row)) return false;
-            auto sink = [this](std::string_view bytes) { return write(bytes); };
-            if (!write("<!--keel-row:") || !encode_bytes<false>(*row.key, sink) || !write("-->") ||
+            char buffer[64];
+            if constexpr (StringKeys) {
+                if (!remember_key(keys, key.text, row)) return false;
+            } else {
+                if (key.codec == CodecId::I32 || key.codec == CodecId::U32)
+                    key.bits = static_cast<uint32_t>(key.bits);
+                if (!remember_integer_key(keys, key.bits, seen_zero)) return false;
+                row.key = format_scalar(buffer, key);
+            }
+            if (!write_row_start(*row.key) ||
                 !render_template(child.target, &row) || !write("<!--/keel-row-->")) return false;
         }
         return true;
     }
 
-    bool render_child(const detail::HtmlChild& child, const SsrRowScope* row) noexcept {
+    bool render_each(const detail::HtmlChild& child, uint32_t count, const SsrRowScope* parent) noexcept {
+        if (!count) return true;
+        SsrRowScope row{parent, child.slot, 0, std::nullopt};
+        if (child.key != kNoIndex) {
+            const auto& expression = program_.expressions[child.key];
+            if (expression.result == CodecId::GermanString24)
+                return render_keyed_each<true>(child, expression, count, row);
+            return render_keyed_each<false>(child, expression, count, row);
+        }
+        if (program_.templates[child.target].empty()) return true;
+        for (; row.index < count; ++row.index)
+            if (!render_template(child.target, &row)) return false;
+        return true;
+    }
+
+    KEEL_HTML_NOINLINE bool render_child(const detail::HtmlChild& child, const SsrRowScope* row) noexcept {
         if (child.kind == ChildKind::View) {
             if (!data_.render_child) return false;
             const auto result = data_.render_child(data_.context, program_.child_imports[child.target], row, out_);
@@ -1195,8 +1258,13 @@ private:
                 if (!render_child(program_.children[instruction.operand], row)) return false;
             } else {
                 SsrValue value;
-                if (!evaluate(program_.expressions[instruction.operand], row, value) ||
-                    !render_value(instruction, value)) return false;
+                if (!evaluate(program_.expressions[instruction.operand], row, value)) return false;
+                if (instruction.kind == HtmlInstruction::CSS_VALUE) {
+                    if (!render_css(instruction, value)) return false;
+                } else {
+                    auto sink = [this](std::string_view bytes) { return write(bytes); };
+                    if (!write_html_value(instruction.context, value, sink)) return false;
+                }
             }
             used_ = mark;
         }
@@ -1204,13 +1272,15 @@ private:
     }
 };
 
+#undef KEEL_HTML_NOINLINE
+
 } // namespace
 
 bool SsrBuffer::write(std::string_view bytes) noexcept {
     if (bytes.empty()) return true;
-    if (bytes.size() > std::numeric_limits<size_t>::max() - size_) return false;
     if (callback_) {
-        if (!callback_(context_, bytes)) return false;
+        if (bytes.size() > std::numeric_limits<size_t>::max() - size_ || !callback_(context_, bytes))
+            return false;
     } else {
         if (bytes.size() > storage_.size() - size_) return false;
         std::memcpy(storage_.data() + size_, bytes.data(), bytes.size());

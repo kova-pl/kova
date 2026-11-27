@@ -618,6 +618,12 @@ void test_streaming_budget() {
     };
     measure(unkeyed, false);
     measure(keyed, true);
+    list.length = 2;
+    list.rows[0] = list.rows[1] = 0;
+    check(do_render(keyed) == SsrRenderResult::InvalidData, "duplicate integer key zero");
+    list.rows[1] = 1;
+    check(do_render(keyed) == SsrRenderResult::Ok);
+    check(out.written().find("<!--keel-row:30-->") != out.written().npos);
 }
 
 } // namespace
