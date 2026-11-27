@@ -24,6 +24,7 @@ int64_t keel_rt_audit_oom_hits(void);
  * Borrowed spans are valid until mutation or storage reclamation. The owner
  * must exclude those operations during span I/O. */
 int64_t keel_bytes_create(int64_t capacity);
+int64_t keel_bytes_create_owned(int64_t capacity);
 int64_t keel_bytes_from_str(const char* text);
 void keel_bytes_destroy(int64_t handle);
 int64_t keel_bytes_len(int64_t handle);

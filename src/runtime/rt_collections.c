@@ -97,9 +97,8 @@ static void* scoped_arena(void) {
     return keel_mem_has_scoped_arena() ? keel_mem_current() : NULL;
 }
 
-int64_t keel_bytes_create(int64_t capacity) {
+static int64_t bytes_create(int64_t capacity, void* arena) {
     if (capacity < 0 || (uint64_t)capacity > byte_limit()) return 0;
-    void* arena = scoped_arena();
     bytes_t* buffer = arena ? keel_mem_scoped_alloc(arena, sizeof(*buffer), 16)
                             : keel_rt_audit_malloc(sizeof(*buffer));
     if (!buffer) return 0;
@@ -115,6 +114,14 @@ int64_t keel_bytes_create(int64_t capacity) {
     }
     if (!arena) keel_rt_audit_change_handles(1);
     return (int64_t)(intptr_t)buffer;
+}
+
+int64_t keel_bytes_create(int64_t capacity) {
+    return bytes_create(capacity, scoped_arena());
+}
+
+int64_t keel_bytes_create_owned(int64_t capacity) {
+    return bytes_create(capacity, NULL);
 }
 
 void keel_bytes_destroy(int64_t handle) {
