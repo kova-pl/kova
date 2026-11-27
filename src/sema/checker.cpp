@@ -3045,6 +3045,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                         }
                         if (mangled.empty()) mangled = instantiate_generic_impl_method(method_self, fe->field);
                         if (mangled.empty()) {
+                            if (checking_generic_definition_ && res_.types.is_symbolic(method_self))
+                                specialize_trait_impls(method_self);
                             if (auto found = trait_method_targets_.find(res_.types.nominal_name(method_self) + "." + fe->field);
                                 found != trait_method_targets_.end()) {
                                 if (found->second.size() > 1) {

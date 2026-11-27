@@ -3468,6 +3468,22 @@ impl[T: A] Box[T] {
     fn bad_impl(self) -> i64 { return self.val.missing() }
 }
 )");
+    const TestSources generic_impl("generic_impl_bounds");
+    const auto valid_impl = generic_impl.put("main.keel", R"(
+trait A { fn ok(self) -> i64 }
+trait B { fn read(self) -> i64 }
+struct Box[T] { val: T }
+impl[T: A] B for Box[T] {
+    fn read(self) -> i64 { self.val.ok() }
+}
+impl[T: A] Box[T] {
+    fn forward(self) -> i64 { self.read() }
+}
+fn main() {}
+)");
+    int valid_status = -1;
+    (void)compile_and_run_keel(valid_impl, "generic_impl_bounds", valid_status);
+    check(valid_status == 0, "bounded definitions can call trait methods on symbolic receivers");
     expect_compile_error("E0913", R"(
 trait Readable { fn read(self) -> i64 }
 trait Writable { fn write(self) -> i64 }
