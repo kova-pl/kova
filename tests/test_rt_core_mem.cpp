@@ -1250,6 +1250,44 @@ static std::string allocation_audit_json(const keel_test_domain_t& td) {
     return json;
 }
 
+static void set_track_alloc_env(const char* category) {
+#if defined(_WIN32)
+    check(_putenv_s("KEEL_TRACK_ALLOC", category ? category : "") == 0, "set allocation tracking environment");
+#else
+    check((category ? setenv("KEEL_TRACK_ALLOC", category, 1) : unsetenv("KEEL_TRACK_ALLOC")) == 0,
+          "set allocation tracking environment");
+#endif
+}
+
+static void test_allocation_tracking_environment() {
+    const char* original = std::getenv("KEEL_TRACK_ALLOC");
+    const bool was_set = original != nullptr;
+    const std::string saved = original ? original : "";
+    keel_test_domain_t td{};
+    set_track_alloc_env("heap");
+    keel_test_domain_init(&td, 19);
+    auto allocator = keel_test_domain_allocator(&td);
+    void* ptr = allocator.alloc(allocator.ctx, {16, 8}, nullptr);
+    check(ptr && allocation_audit_json(td).contains("\"category\":\"heap\",\"bytes\":16"),
+          "TestDomain enables the allocation category selected by the environment");
+    allocator.free(allocator.ctx, ptr, 16, 8);
+    keel_domain_shutdown(&td.domain);
+
+    set_track_alloc_env("iobuf");
+    keel_test_domain_init(&td, 19);
+    auto json = allocation_audit_json(td);
+    check(json.contains("\"status\":\"partial\"") && json.contains("\"uninstrumented_iobuf\"") &&
+              !json.contains("\"uninstrumented_pin\""), "audit identifies the requested uninstrumented category");
+    check(keel_alloc_track_enable("all"), "select all tracking categories");
+    keel_alloc_track_disable();
+    json = allocation_audit_json(td);
+    check(json.contains("\"status\":\"partial\"") && json.contains("\"uninstrumented_iobuf\"") &&
+              json.contains("\"uninstrumented_pin\""), "audit retains missing coverage from the capture window");
+    keel_domain_shutdown(&td.domain);
+    keel_alloc_track_reset();
+    set_track_alloc_env(was_set ? saved.c_str() : nullptr);
+}
+
 static void test_allocation_sites_and_audit_json() {
     keel_alloc_track_disable();
     keel_alloc_track_reset();
@@ -2386,6 +2424,7 @@ int main() {
     test_shared_root_string();
     test_manual_clock_and_audit();
     test_allocation_sites_and_audit_json();
+    test_allocation_tracking_environment();
     test_deterministic_sim_replay();
     test_trap_isolation();
     test_nested_trap_isolation();

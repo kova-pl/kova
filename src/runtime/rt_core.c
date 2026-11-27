@@ -475,6 +475,9 @@ size_t keel_manual_clock_advance(keel_manual_clock_t* clk, int64_t delta_ns) {
 }
 
 void keel_test_domain_init(keel_test_domain_t* td, uint64_t seed) {
+#if !defined(KEEL_WASM_MINIMAL)
+    keel_alloc_track_start_from_env();
+#endif
     memset(td, 0, sizeof(*td));
     td->seed = seed;
     td->rng_state = seed ? seed : 0x9e3779b97f4a7c15ULL;
@@ -498,6 +501,7 @@ static const char* const alloc_track_categories[] = {
 
 #define ALLOC_TRACK_HAS_LIVE (UINT32_C(1) << 31)
 #define ALLOC_TRACK_INDEX_MASK (KEEL_ALLOC_TRACK_CAP - 1)
+#define ALLOC_TRACK_INSTRUMENTED KEEL_ALLOC_TRACK_HEAP
 
 typedef struct {
     keel_alloc_track_entry_t entry;
@@ -511,6 +515,7 @@ static size_t alloc_track_live;
 static uint64_t alloc_track_unattributed;
 static uint64_t alloc_track_start_ns;
 static uint32_t alloc_track_generation;
+static uint32_t alloc_track_missing;
 
 static uint32_t alloc_track_flags(void) {
     return atomic_load_explicit(&alloc_track_mask, memory_order_relaxed);
@@ -541,9 +546,15 @@ bool keel_alloc_track_enable(const char* category) {
     if (!mask) return false;
     lock_gate(&alloc_track_gate);
     if (!alloc_track_start_ns) alloc_track_start_ns = keel_monotonic_now_ns();
+    alloc_track_missing |= mask & ~ALLOC_TRACK_INSTRUMENTED;
     alloc_track_publish(mask);
     unlock_gate(&alloc_track_gate);
     return true;
+}
+
+void keel_alloc_track_start_from_env(void) {
+    const char* category = getenv("KEEL_TRACK_ALLOC");
+    if (category && *category) (void)keel_alloc_track_enable(category);
 }
 
 void keel_alloc_track_disable(void) {
@@ -558,6 +569,7 @@ void keel_alloc_track_reset(void) {
     alloc_track_live = 0;
     alloc_track_unattributed = 0;
     uint32_t mask = alloc_track_flags() & KEEL_ALLOC_TRACK_ALL;
+    alloc_track_missing = mask & ~ALLOC_TRACK_INSTRUMENTED;
     alloc_track_start_ns = mask ? keel_monotonic_now_ns() : 0;
     alloc_track_publish(mask);
     unlock_gate(&alloc_track_gate);
@@ -885,7 +897,7 @@ size_t keel_test_domain_audit_json(const keel_test_domain_t* td, char* out, size
         if (!slot->entry.create_site_pcs[0]) missing_pcs = true;
     }
     bool missing_sites = m.live_allocations > attributed;
-    bool partial = !*build_id || missing_sites || missing_pcs || alloc_track_unattributed;
+    bool partial = !*build_id || missing_sites || missing_pcs || alloc_track_unattributed || alloc_track_missing;
     rt_json_envelope(&w, build_id, !td ? "unavailable" : partial ? "partial" : "ok");
     rt_json_append(&w, "\"window\":{\"start_mono_ns\":%" PRIu64 ",\"end_mono_ns\":%" PRIu64
                        "},\"shard_epochs\":[],\"dropped\":%" PRIu64 ",\"missing\":[",
@@ -897,6 +909,11 @@ size_t keel_test_domain_audit_json(const keel_test_domain_t* td, char* out, size
     for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); ++i) {
         if (!missing[i]) continue;
         rt_json_append(&w, "%s\"%s\"", separator, missing[i]);
+        separator = ",";
+    }
+    for (size_t i = 0; i < sizeof(alloc_track_categories) / sizeof(alloc_track_categories[0]); ++i) {
+        if (!(alloc_track_missing & (1u << i))) continue;
+        rt_json_append(&w, "%s\"uninstrumented_%s\"", separator, alloc_track_categories[i]);
         separator = ",";
     }
     rt_json_append(&w, "]},\"data\":{\"clean\":%s,\"metrics\":{"
@@ -966,11 +983,7 @@ void keel_rt_ephemeral_probe_hit(const int64_t* values, uint32_t count, uint32_t
 
 int64_t keel_std_test_domain_create(uint64_t seed) {
     keel_test_domain_t* td = malloc(sizeof(*td));
-    if (td) {
-        keel_test_domain_init(td, test_seed_from_environment(seed));
-        const char* category = getenv("KEEL_TRACK_ALLOC");
-        if (category && *category) (void)keel_alloc_track_enable(category);
-    }
+    if (td) keel_test_domain_init(td, test_seed_from_environment(seed));
     return (int64_t)(intptr_t)td;
 }
 

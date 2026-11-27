@@ -108,6 +108,7 @@ typedef struct {
  * Disable stops new captures. Existing entries still follow release/transfer.
  * Reset discards all entries and dropped records, retaining the category mask. */
 bool keel_alloc_track_enable(const char* category);
+void keel_alloc_track_start_from_env(void);
 void keel_alloc_track_disable(void);
 void keel_alloc_track_reset(void);
 void keel_alloc_track_record(uint64_t resource_id, uint32_t generation, uint32_t category,
