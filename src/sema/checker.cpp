@@ -2206,6 +2206,12 @@ void Checker::check_stmt(StmtId id) {
                 SemTypeId init_t = check_expr(s.init, declared);
                 check_viewpoint_value(s.init, init_t, node.span);
                 SemTypeId final_t = (declared != kInvalidType) ? declared : init_t;
+                if (declared == kInvalidType && res_.types.is_option(final_t) &&
+                    res_.types.is_unknown(std::get<OptionTypeSem>(res_.types.get(final_t).kind).inner)) {
+                    diag_.error("E0202", node.span, "cannot infer Option element type for None",
+                                "provide an Option type annotation for this binding");
+                    final_t = res_.types.error_type();
+                }
                 if (res_.types.contains_temp_ref(init_t) &&
                     res_.types.compatible(final_t, init_t)) final_t = init_t;
                 if (res_.types.key(init_t) && s.name != "_") {

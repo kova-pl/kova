@@ -3241,6 +3241,7 @@ void test_modal_activations() {
 }
 
 void test_modal_reference_storage() {
+    expect_compile_error("E0202", "fn f() { let x = None }");
     expect_compile_error("E0901", "struct Node { next: Option[ref Node] }");
     expect_compile_error("E0901", "struct Node { next: [2]ref Node }");
     expect_compile_error("E0901", "struct Box[T] { value: Option[T] }; fn f(box: Box[ref i64]) {}");
