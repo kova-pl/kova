@@ -100,7 +100,7 @@ func run(port, workers, requests, warmup int) (result, error) {
 		fixtures[i] = makeSample(i)
 	}
 	latencies := make([]int64, requests)
-	var warmed, finished sync.WaitGroup
+	var warmed, finished, cleaned sync.WaitGroup
 	var errorCount atomic.Int64
 	firstError := make(chan error, 1)
 	recordError := func(err error) {
@@ -111,13 +111,19 @@ func run(port, workers, requests, warmup int) (result, error) {
 		}
 	}
 	warmed.Add(workers)
+	finished.Add(workers)
+	cleaned.Add(workers)
 	startRound := make(chan struct{})
+	teardown := make(chan struct{})
 	for worker := 0; worker < workers; worker++ {
-		finished.Add(1)
 		go func(worker int) {
-			defer finished.Done()
+			defer cleaned.Done()
 			client, transport := makeClient(&dials)
-			defer transport.CloseIdleConnections()
+			defer func() {
+				<-teardown
+				transport.CloseIdleConnections()
+			}()
+			defer finished.Done()
 			for i := 0; i < warmup; i++ {
 				data := fixtures[(i*workers+worker)%requests]
 				if err := request(client, url, data.body, data.expected, 201); err != nil {
@@ -148,6 +154,8 @@ func run(port, workers, requests, warmup int) (result, error) {
 	close(startRound)
 	finished.Wait()
 	elapsed := time.Since(start)
+	close(teardown)
+	cleaned.Wait()
 	out := result{
 		Requests: requests, Workers: workers, ElapsedNS: elapsed.Nanoseconds(),
 		Errors: errorCount.Load(), NewConnections: dials.Load() - before,

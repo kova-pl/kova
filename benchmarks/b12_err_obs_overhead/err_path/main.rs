@@ -7,6 +7,7 @@ enum ErrCode {
     Expected,
 }
 
+#[inline(never)]
 fn leaf(index: i64, fail: bool) -> Result<i64, ErrCode> {
     if fail {
         return Err(ErrCode::Expected);
@@ -14,11 +15,13 @@ fn leaf(index: i64, fail: bool) -> Result<i64, ErrCode> {
     Ok(index * 3 + 7)
 }
 
+#[inline(never)]
 fn middle(index: i64, fail: bool) -> Result<i64, ErrCode> {
     let value = leaf(index, fail)?;
     Ok(value)
 }
 
+#[inline(never)]
 fn root(index: i64, fail: bool) -> Result<i64, ErrCode> {
     let value = middle(index, fail)?;
     Ok(value)

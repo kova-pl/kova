@@ -190,8 +190,12 @@ def default_keelc():
     )
 
 
-def adjacent_artifact(keelc, names):
-    directories = (keelc.parent, keelc.parent.parent / "lib")
+def adjacent_artifact(keelc, names, *, installed_first=False):
+    adjacent = keelc.parent
+    installed = keelc.parent.parent / "lib"
+    directories = (
+        (installed, adjacent) if installed_first else (adjacent, installed)
+    )
     for directory in directories:
         for name in names:
             candidate = directory / name
@@ -201,7 +205,7 @@ def adjacent_artifact(keelc, names):
 
 
 def runtime_archive(keelc):
-    return adjacent_artifact(keelc, ("libkeel_rt.a",))
+    return adjacent_artifact(keelc, ("libkeel_rt.a",), installed_first=True)
 
 
 def obs_runtime_archive(keelc):
@@ -625,19 +629,6 @@ def recv_frame(sock):
     return WireFrame(opcode, flags, request_id, status, payload)
 
 
-def unix_request(path, opcode, payload=b"", *, flags=0, request_id=1, timeout=5):
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(timeout)
-        connection.connect(str(path))
-        connection.sendall(encode_frame(
-            opcode, payload, flags=flags, request_id=request_id
-        ))
-        reply = recv_frame(connection)
-    require(reply.opcode == opcode and reply.request_id == request_id,
-            "observability reply does not match its request")
-    return reply
-
-
 def tls_request(port, context, data, *, timeout=5):
     with socket.create_connection(("127.0.0.1", port), timeout=timeout) as raw:
         with context.wrap_socket(raw, server_hostname="127.0.0.1") as secure:
@@ -775,20 +766,30 @@ def cluster_overview(obsd, request_id):
         raise ValueError("keel-obsd overview returned invalid JSON") from error
 
 
-def routed_open_request(obsd, instance, payload, request_id):
+def routed_instance_request(obsd, instance, opcode, payload, request_id, *, timeout=5):
     encoded_name = instance.encode()
     require(encoded_name and len(encoded_name) <= 255,
             "invalid observability instance basename")
     routed = bytes([len(encoded_name)]) + encoded_name + payload
-    return tls_request(
+    reply = tls_request(
         obsd.port,
         obsd.context,
         encode_frame(
-            OBS_OP_OPEN_LEASE,
+            opcode,
             routed,
             flags=OBS_INSTANCE_ROUTE,
             request_id=request_id,
         ),
+        timeout=timeout,
+    )
+    require(reply.opcode == opcode and reply.request_id == request_id,
+            "observability reply does not match its request")
+    return reply
+
+
+def routed_open_request(obsd, instance, payload, request_id):
+    return routed_instance_request(
+        obsd, instance, OBS_OP_OPEN_LEASE, payload, request_id
     )
 
 
@@ -816,29 +817,11 @@ def lease_from_reply(reply):
     return lease
 
 
-def direct_open(path, build, token, request_id):
-    payload = (
-        build + token + secrets.token_bytes(16)
-        + struct.pack("<QII", OBS_LEASE_TTL_NS, OBS_IO_COMPLETE_SITE, 2)
-        + OBS_INSTRUCTION.pack(OBS_PRED_CONST_I64, 0, 0, 0, 0, 1)
-        + OBS_INSTRUCTION.pack(OBS_PRED_RET, 0, 0, 0, 0, 0)
-    )
-    return lease_from_reply(
-        unix_request(path, OBS_OP_OPEN_LEASE, payload, request_id=request_id)
-    )
-
-
-def direct_manifest(path, request_id):
-    reply = unix_request(path, OBS_OP_MANIFEST, request_id=request_id)
-    require(reply.status == OBS_STATUS_OK and len(reply.payload) >= OBS_BUILD_BYTES,
-            f"observability manifest probe failed with status {reply.status}")
-    return reply.payload[:OBS_BUILD_BYTES]
-
-
-def poll_ring(path, build, token, lease, worker, request_id, limit=OBS_PAGE_MAX):
+def poll_ring(obsd, instance, build, token, lease, worker, request_id,
+              limit=OBS_PAGE_MAX):
     payload = build + token + struct.pack("<QII", lease, worker, limit)
-    reply = unix_request(
-        path, OBS_OP_POLL_RING, payload, request_id=request_id, timeout=3
+    reply = routed_instance_request(
+        obsd, instance, OBS_OP_POLL_RING, payload, request_id, timeout=3
     )
     require(reply.status in (OBS_STATUS_OK, OBS_STATUS_PARTIAL),
             f"observability ring poll failed with status {reply.status}")
@@ -850,9 +833,10 @@ def poll_ring(path, build, token, lease, worker, request_id, limit=OBS_PAGE_MAX)
     return reply.status, count, dropped
 
 
-def close_lease(path, build, token, lease, request_id):
-    reply = unix_request(
-        path,
+def close_lease(obsd, instance, build, token, lease, request_id):
+    reply = routed_instance_request(
+        obsd,
+        instance,
         OBS_OP_CLOSE_LEASE,
         build + token + struct.pack("<Q", lease),
         request_id=request_id,
@@ -861,8 +845,9 @@ def close_lease(path, build, token, lease, request_id):
 
 
 class RingPoller:
-    def __init__(self, path, build, token, lease, workers):
-        self.path = Path(path)
+    def __init__(self, obsd, instance, build, token, lease, workers):
+        self.obsd = obsd
+        self.instance = instance
         self.build = build
         self.token = token
         self.lease = lease
@@ -876,6 +861,7 @@ class RingPoller:
         self.dropped = 0
         self.request_id = 10_000
         self.error = None
+        self.started = False
 
     def _next_request(self):
         with self.lock:
@@ -892,7 +878,8 @@ class RingPoller:
     def _poll(self, worker):
         request_id = self._next_request()
         status, count, dropped = poll_ring(
-            self.path, self.build, self.token, self.lease, worker, request_id
+            self.obsd, self.instance, self.build, self.token, self.lease,
+            worker, request_id,
         )
         self._record(count, dropped)
         if dropped:
@@ -901,6 +888,8 @@ class RingPoller:
 
     def _sweep(self):
         for worker in range(self.workers):
+            if self.stop.is_set():
+                return
             self._poll(worker)
 
     def _run(self):
@@ -912,18 +901,28 @@ class RingPoller:
             self.stop.set()
 
     def start(self):
-        self.thread.start()
+        self.started = True
+        try:
+            self.thread.start()
+        except BaseException:
+            self.started = False
+            raise
 
     def __enter__(self):
         self.start()
         return self
 
-    def finish(self):
+    def stop_and_join(self):
         self.stop.set()
+        if not self.started:
+            return
         self.thread.join(timeout=10)
         require(not self.thread.is_alive(), "observability ring poller did not stop")
         if self.error is not None:
             raise ValueError(f"observability ring poller failed: {self.error}") from self.error
+
+    def finish(self):
+        self.stop_and_join()
         for worker in range(self.workers):
             for _ in range(4096):
                 status, count = self._poll(worker)
@@ -933,8 +932,6 @@ class RingPoller:
                         f"observability ring stalled on worker {worker}")
             else:
                 raise ValueError(f"observability ring did not drain worker {worker}")
-        if self.error is not None:
-            raise ValueError(f"observability ring poller failed: {self.error}") from self.error
         require(self.dropped == 0, f"observability ring dropped {self.dropped} events")
         return {
             "observed_events": self.records,
@@ -943,10 +940,17 @@ class RingPoller:
         }
 
     def __exit__(self, exc_type, exc, traceback):
-        if exc_type is None:
-            return False
-        self.stop.set()
-        self.thread.join(timeout=10)
+        try:
+            self.stop_and_join()
+        except BaseException as cleanup_error:
+            if exc_type is None:
+                raise
+            print(
+                f"warning: observability ring poller cleanup failed after "
+                f"{exc_type.__name__}: {cleanup_error}",
+                file=sys.stderr,
+                flush=True,
+            )
         return False
 
 
@@ -1030,12 +1034,13 @@ def measure_http_row(profile, binaries, base_env, obsd, requests, tag):
     control_mode = "disabled" if profile == "off" else "stub_inactive"
     observed_events = 0
     poll_requests = 0
-    fallback = None
     with running_http_server(binaries[profile], env, tag) as server:
         build = bytes.fromhex(build_id)
         secret = bytes.fromhex(token)
         lease = None
         if profile == "live_obsd":
+            require(obsd is not None and socket_path is not None,
+                    "live observability requires keel-obsd")
             build, secret, open_payload = open_lease_payload(build_id, token)
             try:
                 wait_for_instance(obsd, socket_path.name, build_id)
@@ -1045,24 +1050,18 @@ def measure_http_row(profile, binaries, base_env, obsd, requests, tag):
                 lease = lease_from_reply(reply)
                 control_mode = "mtls"
             except Exception as error:
-                fallback = str(error)[:1000]
-                print(
-                    f"live observability mTLS fallback: {fallback}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                manifest = direct_manifest(socket_path, request_id=502)
-                require(manifest == build,
-                        "Unix-socket manifest probe returned the wrong build ID")
-                lease = direct_open(socket_path, build, secret, request_id=503)
-                control_mode = "uds_manifest_fallback"
+                raise ValueError(
+                    f"live observability mTLS control failed: {error}"
+                ) from error
 
         poller = None
-        if lease is not None:
-            poller = RingPoller(
-                socket_path, build, secret, lease, HTTP_CONNECTIONS
-            ).__enter__()
         try:
+            if lease is not None:
+                poller = RingPoller(
+                    obsd, socket_path.name, build, secret, lease,
+                    HTTP_CONNECTIONS,
+                )
+                poller.start()
             data = run_loadgen(binaries["loadgen"], server.port, requests, env)
             require(server.process.poll() is None, "HTTP server exited during measurement")
             if poller is not None:
@@ -1076,11 +1075,30 @@ def measure_http_row(profile, binaries, base_env, obsd, requests, tag):
                     f"expected {expected_events}",
                 )
         finally:
-            if poller is not None:
-                poller.__exit__(None, None, None)
+            active = sys.exc_info()
+            cleanup_errors = []
+            try:
+                if poller is not None:
+                    poller.__exit__(*active)
+            except BaseException as error:
+                cleanup_errors.append(error)
+            try:
                 if lease is not None:
                     close_lease(
-                        socket_path, build, secret, lease, request_id=504
+                        obsd, socket_path.name, build, secret, lease,
+                        request_id=504,
+                    )
+            except BaseException as error:
+                cleanup_errors.append(error)
+            if cleanup_errors:
+                if active[1] is None:
+                    raise cleanup_errors[0]
+                for error in cleanup_errors:
+                    print(
+                        f"warning: live observability cleanup failed after "
+                        f"{active[0].__name__}: {error}",
+                        file=sys.stderr,
+                        flush=True,
                     )
         require(server.process.poll() is None, "HTTP server exited during measurement")
     sample = http_sample(profile, 0, data, requests, server.peak_rss_bytes)
@@ -1089,8 +1107,6 @@ def measure_http_row(profile, binaries, base_env, obsd, requests, tag):
         poll_requests=poll_requests,
         control_mode=control_mode,
     )
-    if fallback is not None:
-        sample["fallback_reason"] = fallback
     return sample
 
 
@@ -1166,9 +1182,6 @@ def aggregate_http_samples(samples):
             "errors": sum(row["errors"] for row in rows),
             "new_connections": sum(row["new_connections"] for row in rows),
         }
-        fallbacks = [row.get("fallback_reason") for row in rows if row.get("fallback_reason")]
-        if fallbacks:
-            profiles[profile]["fallback_reasons"] = fallbacks
     return profiles
 
 
@@ -1321,8 +1334,9 @@ def report_markdown(report, json_sha256):
             f"{configuration['http_warmup_requests_per_connection']} warmup requests "
             "per connection. `stub_idle` initializes `rt_obs_stub` and executes the "
             "event call without a lease. `live_obsd` runs `keel-obsd`, discovers the "
-            "target over mTLS when available, opens an active `KEEL_OBS_IO_COMPLETE` "
-            "lease, and keeps a ring poller active while the load runs."
+            "target over mTLS, opens an active `KEEL_OBS_IO_COMPLETE` lease through "
+            "the daemon, and polls and drains the ring through that same route while "
+            "the load runs."
         ),
         "",
     ])
@@ -1403,6 +1417,19 @@ def report_lock(directory, mode):
         os.close(descriptor)
 
 
+def restore_previous(destination, backup):
+    if backup.exists():
+        if destination.exists():
+            try:
+                if os.path.samestat(destination.stat(), backup.stat()):
+                    return
+            except OSError:
+                pass
+        os.replace(backup, destination)
+    else:
+        destination.unlink(missing_ok=True)
+
+
 def publish_reports(report, directory):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -1422,17 +1449,29 @@ def publish_reports(report, directory):
                 file.write(data)
                 file.flush()
                 os.fsync(file.fileno())
-        backup = Path(staging) / "previous.json"
-        if json_path.exists():
-            os.link(json_path, backup)
-        staged_json.replace(json_path)
+        backups = (
+            (json_path, Path(staging) / "previous.json"),
+            (md_path, Path(staging) / "previous.md"),
+        )
+        for destination, backup in backups:
+            if destination.exists():
+                os.link(destination, backup)
         try:
+            staged_json.replace(json_path)
             staged_md.replace(md_path)
-        except OSError:
-            if backup.exists():
-                backup.replace(json_path)
-            else:
-                json_path.unlink(missing_ok=True)
+        except BaseException:
+            rollback_errors = []
+            for destination, backup in reversed(backups):
+                try:
+                    restore_previous(destination, backup)
+                except BaseException as error:
+                    rollback_errors.append(error)
+            for error in rollback_errors:
+                print(
+                    f"warning: could not restore previous report: {error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             raise
     return markdown
 
@@ -1441,7 +1480,11 @@ def verify_sync(directory):
     directory = Path(directory)
     with report_lock(directory, fcntl.LOCK_SH):
         json_data = (directory / "results.json").read_bytes()
-        markdown = (directory / "results.md").read_text(encoding="utf-8")
+        markdown_bytes = (directory / "results.md").read_bytes()
+    try:
+        markdown = markdown_bytes.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError("results.md is not valid UTF-8") from error
     report = json.loads(json_data)
     require(isinstance(report, dict), "invalid JSON report")
     require(report.get("schema_version") == "1.0", "unexpected results schema")
@@ -1461,6 +1504,11 @@ def verify_sync(directory):
     require(markdown_provenance == provenance, "reports disagree on provenance")
     require(match[2] == hashlib.sha256(json_data).hexdigest(),
             "reports come from different measurement runs")
+    expected = report_markdown(
+        report, hashlib.sha256(json_data).hexdigest()
+    ).encode("utf-8")
+    require(markdown_bytes == expected,
+            "results.md is not the deterministic rendering of results.json")
 
 
 def make_report(meta, configuration, error_samples, http_samples):

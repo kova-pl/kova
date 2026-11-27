@@ -11,17 +11,20 @@ enum class ErrCode {
     expected,
 };
 
+[[clang::not_tail_called]] __attribute__((noinline))
 std::expected<std::int64_t, ErrCode> leaf(std::int64_t index, bool fail) {
     if (fail) return std::unexpected(ErrCode::expected);
     return index * 3 + 7;
 }
 
+[[clang::not_tail_called]] __attribute__((noinline))
 std::expected<std::int64_t, ErrCode> middle(std::int64_t index, bool fail) {
     const auto value = leaf(index, fail);
     if (!value) return std::unexpected(value.error());
     return *value;
 }
 
+[[clang::not_tail_called]] __attribute__((noinline))
 std::expected<std::int64_t, ErrCode> root(std::int64_t index, bool fail) {
     const auto value = middle(index, fail);
     if (!value) return std::unexpected(value.error());
