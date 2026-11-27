@@ -8,7 +8,9 @@ bash benchmarks/cross_lang/run_all.sh
 
 The runner needs Python 3.11 or later, Xcode command-line tools, the Git history containing the pinned standard library, and the existing read-only `build/macos-arm64-release/{keelc,libkeel_rt.a}` artifacts. It checks for Go 1.27.3, Rust 1.96.1, and Apple Clang 21.0.0 build `clang-2100.1.1.101`. It fingerprints the exact Keel compiler, runtime archive, benchmark sources, and standard library snapshot. The supplied compiler predates `keelc --version`, so its SHA-256 identifies the executable.
 
-The runner creates and removes `build/wave-prod-bench/`. A successful run writes [results.md](results.md) and [results.json](results.json). Use `--rounds N` to set the number of measured rounds. The default is one warmup plus three measured rounds for each profile. Runs use fresh processes and rotate language order. Failures exit immediately and leave the last complete report available.
+The runner creates and removes `build/wave-prod-bench/`. A successful run stages [results.md](results.md) and [results.json](results.json) together and publishes each file by atomic rename. Both reports contain the same provenance, per-round measurements, and median, minimum, and maximum values. Run `python3 benchmarks/cross_lang/run_all.py --verify-sync` to check whether the reports came from the same run without measuring again.
+
+Use `--rounds N` and `--warmup N` to set the round counts. The defaults are three measured rounds and one warmup per profile. Runs use fresh processes and rotate language order. Use `--b3-conns 32,64,128` to add a connection level to the default 32 and 64. Use `--wasm-closure` with a WASM-capable compiler and Node.js to include standalone and layered startup size measurements. The report sums gzip sizes per file and lists the manifest and chunks fetched by the layered app on its first run.
 
 ## Workloads and validation
 
@@ -21,7 +23,7 @@ The runner creates and removes `build/wave-prod-bench/`. A successful run writes
 | B5 | Advance the same recurrence through 5,000,000 iterations in each phase. Compare virtual calls with concrete or generic calls, then generator-style traversal with a plain loop. Keel also measures `Key[i64]` context lookup and runs both optimization levels. Go uses a range function, Rust an `Iterator`, and C an explicit iterator state. | An input byte selects one of two implementations. Verify the independent recurrence checksum after every phase. |
 | B6 | Cold compile the same combined B4+B2 binary. Compare Keel at `-O0` and `-O3`, Rust dev and release profiles, Go defaults, and C at `-O3`. | Run the final stripped executable of each profile and verify both workloads again. |
 
-When the Keel runtime exports the HTTP framing ABI, the runner builds the native adapter against the committed standard library at HEAD using `HttpServer.accept_conn()`, `next_request()`, and `respond()`. The pre-hardening runtime uses its pinned standard library commit and the compatibility adapter, which frames sequential requests on blocking loopback sockets and uses `std.http` for parsing and formatting. The legacy runtime requires one carrier per active connection and its HTTP parser allocates temporary heap strings. The report records which adapter was measured.
+When the Keel runtime exports the HTTP framing ABI, the runner builds the native adapter against the committed standard library at HEAD using `HttpServer.accept_conn()`, `next_request()`, and `respond()`. The pre-hardening runtime uses its pinned standard library commit and the compatibility adapter, which frames sequential requests on blocking loopback sockets and uses `std.http` for parsing and formatting. The legacy runtime requires one carrier per active connection and its HTTP parser allocates temporary heap strings. The report records the adapter and its standard library tree alongside the provenance tree at HEAD.
 
 ## Measurement boundaries
 
