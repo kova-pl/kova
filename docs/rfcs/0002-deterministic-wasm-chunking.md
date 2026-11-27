@@ -106,7 +106,7 @@ pub fn on_navigate_analytics(state: ref mut AppState) -> Result[void, WasmLoadEr
 }
 ```
 
-- **编译期防 UI 撕裂硬约束**：凡经 `lazy import` 引入的跨包调用，编译器静态赋予 `may_suspend` 效应并包裹加载错误通道（或通过 `try wasm.ensure_loaded(analytics)` 显式前置检出）。由于 UI 渲染函数 `view()` 强制标注 `@no_suspend`（见 RFC-0004），AI Agent 若误在渲染中途直接调用未加载的懒分块，**编译器直接报效应违规错误**，从根源消除 React `<Suspense>` 渲染半截挂起导致的界面闪烁与状态撕裂。
+- **编译期防 UI 撕裂硬约束**：凡经 `lazy import` 引入的跨包调用，编译器静态赋予 `may_suspend` 效应并包裹加载错误通道（或通过 `try wasm.ensure_loaded(analytics)` 显式前置检出）。由于 UI 视图函数（`@view`）强制静态禁止挂起（`@no_suspend`，见 [RFC-0003](0003-explicit-ui-model-and-agent-lints.md) / [RFC-0004](0004-agent-first-ui-architecture.md)），AI Agent 若误在渲染中途直接调用未加载的懒分块，**编译器直接报效应违规错误**，从根源消除 React `<Suspense>` 渲染半截挂起导致的界面闪烁与状态撕裂。
 - **零瀑布流微加载器（`< 3 KB` JS）**：编译器生成的 `importmap.json` 为每个懒分块预展开其传递依赖的 `L1` 分块集合；微加载器在挂起点一次性发起 `Promise.all(chunks.map(url => WebAssembly.compileStreaming(fetch(url))))`，并行下载、流式编译、按 `dylink.0` 追加静态数据段与 `__indirect_function_table` 槽位后立即唤醒 Keel 协程。
 - **内存孤岛干净卸载**：每个懒加载页面的动态状态封装在独立 `MutIsland[PageState]` 中；用户离开重型页面时，销毁该 `MutIsland` 即可将全部 64KB 块 $O(1)$ 退回共享 `ChunkPool` 供后续页面复用（代码段保留于浏览器引擎 JIT 页缓存中）。
 
