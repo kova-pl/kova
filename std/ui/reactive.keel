@@ -1,0 +1,359 @@
+//! Single-engine-thread reactive storage. Create the graph in the UI's
+//! long-lived memory scope and keep it in that MutIsland's root.
+
+package std.ui
+
+import std.collections.{SlotKey, SlotMap, Vec}
+
+const NO_LINK: i32 = -1
+const NO_OWNER: u32 = 4294967295
+
+const NODE_SIGNAL: u8 = 0
+const CLEAN: u8 = 0
+
+enum ValueType {
+    Int,
+    Float,
+    Bool,
+    Str,
+}
+
+struct NodeHeader {
+    kind: u8,
+    state: u8 = CLEAN,
+    dirty_tier: u8 = 0,
+    owner_idx: u32 = NO_OWNER,
+    version: u64 = 1,
+    value_slot: u32,
+    generation: u32 = 0,
+    first_sub_edge: i32 = NO_LINK,
+    first_dep_edge: i32 = NO_LINK,
+    next_owned: i32 = NO_LINK,
+    value_type: ValueType,
+    value_generation: u32,
+}
+
+struct OwnerScope {
+    parent: i32 = NO_LINK,
+    generation: u32 = 0,
+    first_child: i32 = NO_LINK,
+    next_sibling: i32 = NO_LINK,
+    first_node: i32 = NO_LINK,
+    disposed: bool = false,
+    prev_sibling: i32 = NO_LINK,
+}
+
+struct GraphState {
+    owner: i32 = NO_LINK,
+    tracking: i32 = NO_LINK,
+}
+
+trait ReactiveEq {
+    @no_suspend fn reactive_equal(self, other: Self) -> bool
+}
+
+impl ReactiveEq for i64 {
+    @no_suspend fn reactive_equal(self, other: i64) -> bool { return self == other }
+}
+
+impl ReactiveEq for f64 {
+    @no_suspend fn reactive_equal(self, other: f64) -> bool { return self == other }
+}
+
+impl ReactiveEq for bool {
+    @no_suspend fn reactive_equal(self, other: bool) -> bool { return self == other }
+}
+
+impl ReactiveEq for String {
+    @no_suspend fn reactive_equal(self, other: String) -> bool { return self == other }
+}
+
+@no_suspend fn graph_slot(index: u32, generation: u32) -> SlotKey {
+    return SlotKey { index: index as i64, generation: generation as u64 }
+}
+
+@no_suspend fn linked_slot[T](pool: SlotMap[T], index: i32) -> SlotKey {
+    return pool.key_at(index as i64) orelse {
+        assert_msg(false, "broken reactive pool link")
+        SlotKey { index: -1, generation: 0 }
+    }
+}
+
+@no_suspend fn link_index(key: SlotKey) -> i32 {
+    assert_msg(key.index <= 2147483647, "reactive graph exhausted its link indices")
+    return key.index as i32
+}
+
+impl NodeHeader {
+    @no_suspend fn value_key(self) -> SlotKey {
+        return graph_slot(self.value_slot, self.value_generation)
+    }
+}
+
+// Values occupy native typed slots. In particular, the String slab preserves
+// inline String storage and borrows long payloads from the UI's memory scope.
+pub struct ReactiveGraph {
+    nodes: SlotMap[NodeHeader],
+    owners: SlotMap[OwnerScope],
+    i64_slab: SlotMap[i64],
+    f64_slab: SlotMap[f64],
+    bool_slab: SlotMap[bool],
+    str_slab: SlotMap[String],
+    state: Vec[GraphState],
+}
+
+impl ReactiveGraph {
+    pub fn create() -> ReactiveGraph {
+        let state = Vec[GraphState].with_capacity(1)
+        state.push(GraphState {})
+        return ReactiveGraph {
+            nodes: SlotMap[NodeHeader].create(),
+            owners: SlotMap[OwnerScope].create(),
+            i64_slab: SlotMap[i64].create(),
+            f64_slab: SlotMap[f64].create(),
+            bool_slab: SlotMap[bool].create(),
+            str_slab: SlotMap[String].create(),
+            state: state,
+        }
+    }
+
+    // Destroy once, before releasing the containing memory scope.
+    pub fn destroy(self) -> void {
+        assert_msg(!self.is_in_compute_phase(), "cannot destroy a graph during compute")
+        let ReactiveGraph {
+            nodes: nodes, owners: owners, i64_slab: i64_slab, f64_slab: f64_slab,
+            bool_slab: bool_slab, str_slab: str_slab, state: state,
+        } = self
+        nodes.destroy()
+        owners.destroy()
+        i64_slab.destroy()
+        f64_slab.destroy()
+        bool_slab.destroy()
+        str_slab.destroy()
+        state.destroy()
+    }
+
+    @no_suspend pub fn active_nodes(self) -> i64 { return self.nodes.len() }
+    @no_suspend pub fn active_owners(self) -> i64 { return self.owners.len() }
+    @no_suspend pub fn is_in_compute_phase(self) -> bool {
+        return self.state.index_get(0).tracking != NO_LINK
+    }
+
+    @no_suspend fn owner_at(self, index: i32) -> OwnerScope {
+        return self.owners.get(linked_slot(self.owners, index)) orelse {
+            assert_msg(false, "missing reactive owner")
+            OwnerScope {}
+        }
+    }
+
+    @no_suspend fn save_owner(self, index: i32, owner: OwnerScope) -> void {
+        let _ = self.owners.set(linked_slot(self.owners, index), owner)
+    }
+
+    @no_suspend pub fn push_owner(self) -> OwnerHandle {
+        assert_msg(!self.is_in_compute_phase(), "cannot push an owner during compute")
+        let mut state = self.state.index_get(0)
+        let mut owner = OwnerScope { parent: state.owner }
+        if state.owner != NO_LINK {
+            owner.next_sibling = self.owner_at(state.owner).first_child
+        }
+        let key = self.owners.insert(owner)
+        let index = link_index(key)
+        owner.generation = key.generation as u32
+        let _ = self.owners.set(key, owner)
+        if owner.next_sibling != NO_LINK {
+            let mut sibling = self.owner_at(owner.next_sibling)
+            sibling.prev_sibling = index
+            self.save_owner(owner.next_sibling, sibling)
+        }
+        if owner.parent != NO_LINK {
+            let mut parent = self.owner_at(owner.parent)
+            parent.first_child = index
+            self.save_owner(owner.parent, parent)
+        }
+        state.owner = index
+        let _ = self.state.set(0, state)
+        return OwnerHandle { idx: index as u32, generation: owner.generation }
+    }
+
+    @no_suspend pub fn pop_owner(self) -> void {
+        if self.is_in_compute_phase() { return }
+        let mut state = self.state.index_get(0)
+        if state.owner == NO_LINK { return }
+        state.owner = self.owner_at(state.owner).parent
+        let _ = self.state.set(0, state)
+    }
+
+    @no_suspend fn unlink_owner(self, owner: OwnerScope) -> void {
+        if owner.prev_sibling != NO_LINK {
+            let mut prev = self.owner_at(owner.prev_sibling)
+            prev.next_sibling = owner.next_sibling
+            self.save_owner(owner.prev_sibling, prev)
+        } else if owner.parent != NO_LINK {
+            let mut parent = self.owner_at(owner.parent)
+            parent.first_child = owner.next_sibling
+            self.save_owner(owner.parent, parent)
+        }
+        if owner.next_sibling != NO_LINK {
+            let mut next = self.owner_at(owner.next_sibling)
+            next.prev_sibling = owner.prev_sibling
+            self.save_owner(owner.next_sibling, next)
+        }
+    }
+
+    @no_suspend pub fn dispose_owner(self, handle: OwnerHandle) -> bool {
+        if self.is_in_compute_phase() { return false }
+        let key = graph_slot(handle.idx, handle.generation)
+        if !self.owners.contains_key(key) { return false }
+        let root = link_index(key)
+        let mut index = root
+        let mut state = self.state.index_get(0)
+        // Postorder using the tree's own links for the traversal stack.
+        while true {
+            let mut owner = self.owner_at(index)
+            if owner.first_child != NO_LINK {
+                index = owner.first_child
+                continue
+            }
+            let mut node_index = owner.first_node
+            while node_index != NO_LINK {
+                node_index = self.dispose_node(node_index)
+            }
+            if state.owner == index { state.owner = owner.parent }
+            self.unlink_owner(owner)
+            owner.disposed = true
+            self.save_owner(index, owner)
+            let _ = self.owners.remove(graph_slot(index as u32, owner.generation))
+            if index == root { break }
+            index = owner.parent
+        }
+        let _ = self.state.set(0, state)
+        return true
+    }
+
+    @no_suspend fn release_value(self, node: NodeHeader) -> void {
+        let key = node.value_key()
+        match node.value_type {
+            .Int => { let _ = self.i64_slab.remove(key) },
+            .Float => { let _ = self.f64_slab.remove(key) },
+            .Bool => { let _ = self.bool_slab.remove(key) },
+            .Str => {
+                let _ = self.str_slab.set(key, "")
+                let _ = self.str_slab.remove(key)
+            },
+        }
+    }
+
+    @no_suspend fn dispose_node(self, index: i32) -> i32 {
+        let key = linked_slot(self.nodes, index)
+        let node = self.nodes.get(key) orelse {
+            assert_msg(false, "missing owned reactive node")
+            return NO_LINK
+        }
+        self.release_value(node)
+        let _ = self.nodes.remove(key)
+        return node.next_owned
+    }
+
+    @no_suspend fn insert_node(self, mut node: NodeHeader) -> SlotKey {
+        let index = self.state.index_get(0).owner
+        if index != NO_LINK {
+            let owner = self.owner_at(index)
+            node.owner_idx = index as u32
+            node.next_owned = owner.first_node
+        }
+        let key = self.nodes.insert(node)
+        let linked = link_index(key)
+        node.generation = key.generation as u32
+        let _ = self.nodes.set(key, node)
+        if index != NO_LINK {
+            let mut owner = self.owner_at(index)
+            owner.first_node = linked
+            self.save_owner(index, owner)
+        }
+        return key
+    }
+
+    @no_suspend fn create_signal_value[T](self, slab: SlotMap[T], value_type: ValueType, value: T) -> SignalHandle {
+        assert_msg(!self.is_in_compute_phase(), "cannot create a signal during compute")
+        let slot = slab.insert(value)
+        let key = self.insert_node(NodeHeader {
+            kind: NODE_SIGNAL,
+            value_type: value_type,
+            value_slot: slot.index as u32,
+            value_generation: slot.generation as u32,
+        })
+        return SignalHandle { idx: key.index as u32, generation: key.generation as u32 }
+    }
+
+    @no_suspend fn read_signal[T](self, handle: SignalHandle, slab: SlotMap[T], value_type: ValueType) -> Option[T] {
+        let node = self.nodes.get(graph_slot(handle.idx, handle.generation)) orelse { return None }
+        if node.kind != NODE_SIGNAL || node.value_type != value_type { return None }
+        return slab.get(node.value_key())
+    }
+
+    // True means a live signal changed. Equal, stale, wrong-type and
+    // compute-phase writes leave both storage and version untouched.
+    @no_suspend fn write_signal[T: ReactiveEq](
+        self, handle: SignalHandle, slab: SlotMap[T], value_type: ValueType, value: T,
+    ) -> bool {
+        if self.is_in_compute_phase() { return false }
+        let key = graph_slot(handle.idx, handle.generation)
+        let mut node = self.nodes.get(key) orelse { return false }
+        if node.kind != NODE_SIGNAL || node.value_type != value_type { return false }
+        let old = slab.get(node.value_key()) orelse { return false }
+        if old.reactive_equal(value) { return false }
+        let _ = slab.set(node.value_key(), value)
+        node.version += 1
+        let _ = self.nodes.set(key, node)
+        return true
+    }
+
+    @no_suspend pub fn create_i64(self, value: i64) -> SignalHandle {
+        return self.create_signal_value(self.i64_slab, ValueType.Int, value)
+    }
+
+    @no_suspend pub fn create_f64(self, value: f64) -> SignalHandle {
+        return self.create_signal_value(self.f64_slab, ValueType.Float, value)
+    }
+
+    @no_suspend pub fn create_bool(self, value: bool) -> SignalHandle {
+        return self.create_signal_value(self.bool_slab, ValueType.Bool, value)
+    }
+
+    @no_suspend pub fn create_str(self, value: String) -> SignalHandle {
+        return self.create_signal_value(self.str_slab, ValueType.Str, value)
+    }
+
+    @no_suspend pub fn get_i64(self, handle: SignalHandle) -> Option[i64] {
+        return self.read_signal(handle, self.i64_slab, ValueType.Int)
+    }
+
+    @no_suspend pub fn get_f64(self, handle: SignalHandle) -> Option[f64] {
+        return self.read_signal(handle, self.f64_slab, ValueType.Float)
+    }
+
+    @no_suspend pub fn get_bool(self, handle: SignalHandle) -> Option[bool] {
+        return self.read_signal(handle, self.bool_slab, ValueType.Bool)
+    }
+
+    @no_suspend pub fn get_str(self, handle: SignalHandle) -> Option[String] {
+        return self.read_signal(handle, self.str_slab, ValueType.Str)
+    }
+
+    @no_suspend pub fn set_i64(self, handle: SignalHandle, value: i64) -> bool {
+        return self.write_signal(handle, self.i64_slab, ValueType.Int, value)
+    }
+
+    @no_suspend pub fn set_f64(self, handle: SignalHandle, value: f64) -> bool {
+        return self.write_signal(handle, self.f64_slab, ValueType.Float, value)
+    }
+
+    @no_suspend pub fn set_bool(self, handle: SignalHandle, value: bool) -> bool {
+        return self.write_signal(handle, self.bool_slab, ValueType.Bool, value)
+    }
+
+    @no_suspend pub fn set_str(self, handle: SignalHandle, value: String) -> bool {
+        return self.write_signal(handle, self.str_slab, ValueType.Str, value)
+    }
+}
