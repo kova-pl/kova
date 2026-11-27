@@ -109,6 +109,16 @@ int64_t trap_from_local_message(void*) {
     return -1;
 }
 
+void test_legacy_trap_out_parameter() {
+    int64_t trapped = -1;
+    auto body = +[](void* ctx) -> int64_t {
+        require(*static_cast<int64_t*>(ctx) == 0, "legacy trap flag was uninitialized in the body");
+        return 41;
+    };
+    require(keel_rt_trap_try_call(body, &trapped, nullptr, nullptr, &trapped) == 41 && trapped == 0,
+            "legacy try-call did not return its body's value");
+}
+
 void test_typed_fatal_packet(const keel_trap_info_t& info) {
     require(keel_rt_record_fatal_trap("QuotaExceeded", &info, 17, 23),
             "could not publish typed fatal packet");
@@ -498,6 +508,7 @@ int main(int argc, char** argv) {
 
     require(keel_debug_prepare_thread(), "could not prepare native thread");
     test_trap_info();
+    test_legacy_trap_out_parameter();
     test_evidence_frames();
     keel_domain_t domain{};
     keel_domain_boot(&domain, 42, 1 << 20, 1);

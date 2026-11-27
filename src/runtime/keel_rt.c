@@ -206,9 +206,10 @@ bool keel_rt_isolate_call(keel_isolated_fn fn, void* arg,
 int64_t keel_rt_trap_try_call(keel_isolated_fn fn, void* arg,
                              keel_trap_handler_fn on_trap, void* handler_ctx,
                              int64_t* trapped_out) {
+    if (trapped_out) *trapped_out = 0;
     int64_t result;
     bool ok = isolate_call(fn, arg, on_trap, NULL, handler_ctx, &result, NULL);
-    if (trapped_out) *trapped_out = !ok;
+    if (!ok && trapped_out) *trapped_out = 1;
     return result;
 }
 
