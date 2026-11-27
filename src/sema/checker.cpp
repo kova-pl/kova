@@ -204,6 +204,27 @@ void Checker::check_call_effects(uint8_t callee, std::string_view name, Span spa
     requirement(Pure, "E0209", "pure");
 }
 
+void Checker::check_import_call_effects(ExprId call, uint8_t effects, std::string_view package,
+                                        std::string_view name) {
+    const auto& expression = ast_.exprs.get(call.index);
+    if (expression.import_scope && package != current_pkg_) {
+        const auto& scope = ast_.source_imports[expression.import_scope - 1];
+        const bool lazy = std::ranges::any_of(scope.imports, [&](const auto& import) {
+            return import.is_lazy && join_path(import.path) == package &&
+                (import.items.empty() || std::ranges::find(import.items, name) != import.items.end());
+        });
+        if (lazy) {
+            res_.lazy_calls.insert(call.index);
+            effects &= ~NoSuspend;
+            if (requires_effect(NoSuspend)) {
+                diag_.error("E0920", expression.span, "cannot call lazy-imported module inside @no_suspend function");
+                return;
+            }
+        }
+    }
+    check_call_effects(effects, name, expression.span);
+}
+
 bool Checker::value_compatible(SemTypeId expected, SemTypeId actual, Span span) {
     if (!res_.types.compatible(expected, actual)) {
         auto destination = expected;
@@ -3291,7 +3312,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             record_call_target(id, mangled);
                             const auto* sym = res_.symbols.lookup_fn(mangled);
                             if (sym) {
-                                check_call_effects(sym->effects, name, node.span);
+                                check_import_call_effects(id, sym->effects, sym->defining_pkg, name);
                                 check_call_args(e, sym->param_types, 0, name, node.span, sym->effect_parameters);
                             }
                             return sym ? sym->ret_type : res_.types.void_type();
@@ -3306,7 +3327,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             auto effects = fn->effects;
                             const auto qualified = fn->defining_pkg.empty() ? name : fn->defining_pkg + "." + name;
                             if (auto ext = external_effects_.find(qualified); ext != external_effects_.end()) effects = ext->second;
-                            check_call_effects(effects, name, node.span);
+                            check_import_call_effects(id, effects, fn->defining_pkg, name);
                             if (!fn->is_builtin && !fn->is_pub && !fn->defining_pkg.empty() &&
                                 !current_pkg_.empty() && fn->defining_pkg != current_pkg_) {
                                 diag_.error("E0211", node.span,

@@ -1,6 +1,8 @@
 #include "keel/frontend/parser.hpp"
 #include "keel/frontend/literals.hpp"
 
+#include <algorithm>
+#include <ranges>
 #include <sstream>
 
 namespace keel {
@@ -246,9 +248,11 @@ FileAst Parser::parse_file() {
         skip_semis();
     }
 
-    while (at(TokenKind::KwImport)) {
-        const uint32_t start = advance().offset;
+    while (at(TokenKind::KwImport) || at(TokenKind::KwLazy)) {
+        const uint32_t start = cur().offset;
         ImportDecl imp;
+        imp.is_lazy = match(TokenKind::KwLazy);
+        expect(TokenKind::KwImport, "`import`");
         if (at(TokenKind::Ident)) {
             imp.path.emplace_back(text_of(advance()));
             while (match(TokenKind::Dot)) {
@@ -283,6 +287,8 @@ FileAst Parser::parse_file() {
         }
         imp.span = Span{start, cur().offset - start};
         if (!imp.alias.empty()) import_aliases[imp.alias] = imp.path;
+        else if (imp.is_lazy && imp.items.empty() && !imp.path.empty())
+            import_aliases[imp.path.back()] = imp.path;
         for (const auto& [item, alias] : imp.item_aliases) {
             auto& path = import_aliases[alias];
             path = imp.path;
@@ -312,9 +318,13 @@ FileAst Parser::parse_file() {
         }
         skip_semis();
     }
-    if (!import_aliases.empty()) {
+    ctx_.source_imports.push_back({src_.path(), file.package_path, file.imports});
+    const bool has_lazy = std::ranges::any_of(file.imports, &ImportDecl::is_lazy);
+    if (has_lazy || !import_aliases.empty()) {
         for (auto i = first_expression; i < ctx_.exprs.size(); ++i) {
-            auto* name = std::get_if<IdentExpr>(&ctx_.exprs.get(static_cast<uint32_t>(i)).kind);
+            auto& expression = ctx_.exprs.get(static_cast<uint32_t>(i));
+            if (has_lazy) expression.import_scope = ctx_.source_imports.size();
+            auto* name = std::get_if<IdentExpr>(&expression.kind);
             if (!name || name->path.empty()) continue;
             if (const auto alias = import_aliases.find(name->path.front()); alias != import_aliases.end())
                 name->imported_path = alias->second;

@@ -597,11 +597,13 @@ bool is_comment_line(std::string_view line) {
 }
 
 bool is_import_line(std::string_view line) {
-    return is_top_level(line) && trim_left(line).starts_with("import ");
+    return is_top_level(line) &&
+        (line.starts_with("import ") || line.starts_with("lazy import "));
 }
 
 std::string import_spec(std::string_view line) {
     auto trimmed = trim_left(line);
+    if (trimmed.starts_with("lazy ")) trimmed.remove_prefix(5);
     trimmed.remove_prefix(std::string_view("import ").size());
     const auto end = trimmed.find_first_of(" \t");
     return std::string(end == std::string_view::npos ? trimmed : trimmed.substr(0, end));
@@ -769,8 +771,12 @@ TokenSummary summarize(const SourceFile& src, const std::vector<Token>& tokens,
         const auto& token = tokens[i];
         if (token.kind == Kind::Eof) break;
         if (token.kind == Kind::Newline || token.kind == Kind::DocComment) continue;
-        if (brace == 0 && token.kind == Kind::KwImport) {
+        if (brace == 0 && (token.kind == Kind::KwImport || token.kind == Kind::KwLazy)) {
             std::string spec;
+            if (token.kind == Kind::KwLazy) {
+                spec = "lazy ";
+                ++i;  // import
+            }
             while (++i < tokens.size() && tokens[i].kind != Kind::Eof &&
                    tokens[i].kind != Kind::Semi) {
                 if (tokens[i].kind != Kind::DocComment && tokens[i].kind != Kind::Newline) {

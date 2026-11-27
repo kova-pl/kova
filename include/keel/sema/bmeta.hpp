@@ -38,6 +38,9 @@ struct BmetaFnContract {
     std::string comptime_body{};
     std::vector<std::string> param_names{};
     std::string extern_abi{};
+
+    // The chunk emitter supplies the lowered body size and layout visibility.
+    [[nodiscard]] bool can_inline_accessor(size_t kir_ops, bool public_layout_only) const;
 };
 
 struct BmetaField {
@@ -133,6 +136,7 @@ struct BmetaSummary {
     std::vector<TraitImplHead> impls;
     std::vector<BmetaKey> keys;
     std::vector<BmetaConstant> constants;
+    std::vector<std::string> lazy_imports;
     std::string canonical_json;
     std::vector<std::string> required_features{};
     bool invalid_features = false;

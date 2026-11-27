@@ -1230,6 +1230,24 @@ fn canonical_bmeta_all(st: CompilerState, owner: i64, implementation: bool,
     if implementation { bmeta_collect_private_entries(st, owner, private_fns, private_consts) }
 }
 
+fn bmeta_lazy_imports(st: CompilerState, owner: String) -> String {
+    if st.lazy_imports.len() == 0 { return "" }
+    let paths = svec_new()
+    let mut i = 0
+    while i < st.lazy_imports.len() {
+        let record = st.lazy_imports.index_get(i)
+        let path = bmeta_quote(record.path)
+        if str_eq(svec_get(st.module_packages, record.module), owner) {
+            let mut j = 0
+            while j < svec_len(paths) && !str_eq(svec_get(paths, j), path) { j += 1 }
+            if j == svec_len(paths) { bmeta_insert(paths, path) }
+        }
+        i += 1
+    }
+    if svec_len(paths) == 0 { return "" }
+    return ",\"lazy_imports\":[" ++ bmeta_join(paths, ",") ++ "]"
+}
+
 fn canonical_bmeta_with(st: CompilerState, owner: i64, extensions: i64, implementation: bool) -> String {
     let aliases = svec_new()
     let structs = svec_new()
@@ -1244,9 +1262,9 @@ fn canonical_bmeta_with(st: CompilerState, owner: i64, extensions: i64, implemen
     let private_consts = svec_new()
     canonical_bmeta_all(st, owner, implementation, aliases, structs, enums, traits, functions,
                         methods, keys, consts, impls, private_fns, private_consts)
-    let mut extra: String = ""
+    let mut extra: String = bmeta_lazy_imports(st, svec_get(st.module_packages, owner))
     if extensions != 0 {
-        extra = bmeta_target_extension(st, owner)
+        extra = extra ++ bmeta_target_extension(st, owner)
     }
     let body = bmeta_body(svec_get(st.module_packages, owner), aliases, structs, enums,
         traits, methods, functions, impls, keys, consts, private_fns, private_consts, extra)
@@ -1493,7 +1511,7 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
         let name = svec_get(names, i)
         let body = bmeta_body(name, ivec_get(aliases, i), ivec_get(structs, i),
             ivec_get(enums, i), ivec_get(traits, i), ivec_get(methods, i), ivec_get(functions, i),
-            ivec_get(impls, i), ivec_get(keys, i), ivec_get(consts, i), 0, 0, "")
+            ivec_get(impls, i), ivec_get(keys, i), ivec_get(consts, i), 0, 0, bmeta_lazy_imports(st, name))
         let mut is_main = 0
         if main_bucket == i { is_main = 1 }
         let stored = unsafe {
@@ -1790,6 +1808,25 @@ fn bmeta_read_signature(meta: CompilerState, out: i64, node: i64, name: String, 
         return
     }
     bmeta_write_annotations(out, bmeta_read_effects(meta, node))
+    let annotations = bmeta_array(bmeta_field(meta, node, "annotations"))
+    let mut index = 0
+    while index < ivec_len(annotations) {
+        let annotation = ivec_get(annotations, index)
+        if str_eq(bmeta_string(meta, bmeta_field(meta, annotation, "name")), "inline") {
+            let args = bmeta_array(bmeta_field(meta, annotation, "args"))
+            if ivec_len(args) == 0 {
+                buf_push_str(out, "@inline ")
+            } else if ivec_len(args) == 1 ||
+                (ivec_len(args) == 2 && str_eq(bmeta_string(meta, ivec_get(args, 0)), ".")) {
+                let mode = bmeta_string(meta, ivec_get(args, ivec_len(args) - 1))
+                if str_eq(mode, "always") || str_eq(mode, "never") || str_eq(mode, "hint") {
+                    let prefix = if ivec_len(args) == 2 { "." } else { "" }
+                    buf_push_str(out, "@inline(" ++ prefix ++ mode ++ ") ")
+                }
+            }
+        }
+        index += 1
+    }
     bmeta_read_new_policies(meta, out, node)
     let forwarded = bmeta_array(bmeta_field(meta, node, "effects_of"))
     let mut effect = 0

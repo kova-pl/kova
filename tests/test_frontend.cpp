@@ -4,6 +4,7 @@
 #include "keel/frontend/parser.hpp"
 #include "keel/frontend/formatter.hpp"
 #include "keel/common/source.hpp"
+#include "keel/driver/query_session.hpp"
 #include "../src/driver/fmt_tool.hpp"
 
 #include <algorithm>
@@ -844,7 +845,75 @@ fn cleanup() {
     check(format_source({source.path(), formatted}) == formatted, "cleanup formatting is idempotent");
 }
 
-int main() {
+void test_lazy_imports(const std::filesystem::path& compiler_directory) {
+    const auto fixtures = std::filesystem::path(KEELC_FIXTURE_DIR) / "stage1_conformance";
+    const auto positive = (fixtures / "rfc2_pos_lazy.keel").string();
+    const auto negative = (fixtures / "rfc2_neg_lazy.keel").string();
+    const keel::SourceFile source(positive, read_file(positive));
+    keel::AstContext ast;
+    keel::DiagEngine diagnostics;
+    keel::Lexer lexer(source, diagnostics);
+    const auto tokens = lexer.tokenize();
+    keel::Parser parser(source, tokens, ast, diagnostics);
+    const auto parsed = parser.parse_file();
+    check(!diagnostics.has_errors() && parsed.imports.size() == 2 &&
+              parsed.imports[0].is_lazy && parsed.imports[1].is_lazy &&
+              parsed.imports[1].items == std::vector<std::string>{"route_value"},
+          "parse package and selected lazy imports");
+    const auto formatted = format_source({positive, "lazy\t import rfc2_routes.{ route_value as mount }\n"});
+    check(formatted == "lazy import rfc2_routes.{route_value as mount}\n", "format lazy import");
+
+    keel::driver::SemanticQuerySession compiler;
+    const auto [positive_snapshot, allowed] = compiler.analyze(positive);
+    check(positive_snapshot && allowed && allowed->semantics && !allowed->diagnostics.has_errors() &&
+              allowed->semantics->lazy_calls.size() == 2,
+          "suspendable functions can call lazy imports and retain the suspension effect");
+    const auto [negative_snapshot, forbidden] = compiler.analyze(negative);
+    check(negative_snapshot && forbidden && std::ranges::count_if(forbidden->diagnostics.diagnostics(),
+              [](const auto& diagnostic) {
+                  return diagnostic.code == "E0920" &&
+                      diagnostic.message == "cannot call lazy-imported module inside @no_suspend function";
+              }) == 2, "Stage-0 rejects qualified and selected lazy calls in @no_suspend");
+
+    const auto* metadata = allowed ? allowed->bmeta() : nullptr;
+    check(metadata && metadata->lazy_imports == std::vector<std::string>{"rfc2_routes"},
+          "metadata contains sorted unique lazy package names");
+    if (!metadata) return;
+    keel::sema::BmetaSummary decoded;
+    std::string error;
+    const bool decoded_ok = keel::sema::BmetaReader::parse(metadata->canonical_json, decoded, error);
+    check(decoded_ok && decoded.lazy_imports == metadata->lazy_imports && decoded.pub_fns.size() == 1 &&
+              decoded.pub_fns[0].can_inline_accessor(16, true) &&
+              !decoded.pub_fns[0].can_inline_accessor(17, true) &&
+              !decoded.pub_fns[0].can_inline_accessor(1, false),
+          "metadata preserves the inline marker with a 16-op public-layout budget");
+
+    TempDirectory directory("keelc_lazy_import");
+#if defined(_WIN32)
+    const auto stage1 = (compiler_directory / "keelc-stage1.exe").string();
+#else
+    const auto stage1 = (compiler_directory / "keelc-stage1").string();
+#endif
+    const auto output = (directory.path / "compiler.txt").string();
+    const auto run_stage1 = [&](const std::string& arguments) {
+        auto command = "\"" + stage1 + "\" " + arguments + " > \"" + output + "\" 2>&1";
+#if defined(_WIN32)
+        command = "\"" + command + "\"";
+#endif
+        return std::system(command.c_str());
+    };
+    check(run_stage1("check \"" + positive + "\" --emit-bmeta") == 0 &&
+              read_file(output) == metadata->canonical_json,
+          "Stage-0 and Stage-1 produce byte-identical lazy and inline metadata");
+    const auto rejected = run_stage1("check \"" + negative + "\"");
+    const auto messages = read_file(output);
+    const auto first = messages.find("E0920");
+    check(rejected != 0 && first != std::string::npos && messages.find("E0920", first + 5) != std::string::npos,
+          "Stage-1 rejects both forms of lazy calls in @no_suspend");
+}
+
+int main(int argc, char** argv) {
+    if (argc > 0) test_lazy_imports(std::filesystem::absolute(argv[0]).parent_path());
     test_cleanup_syntax();
     test_modal_reference_syntax();
     test_lexer_asi_and_comments();

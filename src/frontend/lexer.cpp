@@ -111,6 +111,7 @@ std::string_view token_kind_name(TokenKind kind) noexcept {
         case TokenKind::TemplateEnd: return "end of template";
         case TokenKind::KwPackage: return "package";
         case TokenKind::KwImport: return "import";
+        case TokenKind::KwLazy: return "lazy";
         case TokenKind::KwPub: return "pub";
         case TokenKind::KwStruct: return "struct";
         case TokenKind::KwEnum: return "enum";
@@ -317,6 +318,17 @@ Token Lexer::lex_ident_or_keyword() {
             ? "`gen fn` was removed in the v1.0 kernel"
             : "`yield` was removed in the v1.0 kernel");
         return Token{TokenKind::Invalid, 0, start, pos_ - start};
+    }
+    if (text == "lazy") {
+        auto next = pos_;
+        while (next < src_.text().size() && (src_.text()[next] == ' ' || src_.text()[next] == '\t')) ++next;
+        const auto following = std::string_view(src_.text()).substr(next);
+        constexpr std::string_view keyword = "import";
+        if (following.starts_with(keyword) &&
+            (following.size() == keyword.size() ||
+             (!std::isalnum(static_cast<unsigned char>(following[keyword.size()])) &&
+              following[keyword.size()] != '_')))
+            return Token{TokenKind::KwLazy, 0, start, pos_ - start};
     }
     return Token{lookup_keyword(text), 0, start, pos_ - start};
 }
