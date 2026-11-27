@@ -1,0 +1,642 @@
+package keelc_stage1
+
+// Compile in a source directory containing the HIR modules and runtime_abi.
+// Both compiler stages resolve local imports relative to the entry file.
+import hir_kir
+import runtime_abi
+
+struct HirFixture {
+    hir: HirModule,
+    unit: HirTypeId,
+    integer: HirTypeId,
+    boolean: HirTypeId,
+    string: HirTypeId,
+}
+
+fn hir_fixture() -> HirFixture {
+    let hir = hir_module("selfcheck")
+    return HirFixture {
+        hir: hir,
+        unit: hir_add_type(hir.types, hir_type(HIR_TY_VOID, "void")),
+        integer: hir_add_type(hir.types, hir_type(HIR_TY_I64, "i64")),
+        boolean: hir_add_type(hir.types, hir_type(HIR_TY_BOOL, "bool")),
+        string: hir_add_type(hir.types, hir_type(HIR_TY_STRING, "String")),
+    }
+}
+
+fn fixture_function(f: HirFixture, name: String, ty: HirTypeId) -> HirFn {
+    let id = hir_add_fn(f.hir, name, ty)
+    return f.hir.functions.index_get(id.slot)
+}
+
+fn fixture_generic(f: HirFixture, kind: i64, name: String, element: HirTypeId) -> HirTypeId {
+    let mut ty = hir_type(kind, name)
+    ty.element = element
+    return hir_add_type(f.hir.types, ty)
+}
+
+fn fixture_world(hir: HirModule, parent: HirIslandId, mode: i64, pos: i64) -> HirIslandId {
+    return hir_add_island(hir, HirIsland { parent: parent, mode: mode, span_pos: pos })
+}
+
+fn fixture_var(hir: HirModule, func: HirFn, name: String, ty: HirTypeId, world: HirIslandId, pos: i64, param: bool) -> HirExprId {
+    let local = hir_add_binding(func, HirBinding {
+        name: name, type_id: ty, island_id: world, span_pos: pos, is_param: param,
+    })
+    return hir_var(hir, func, local, pos)
+}
+
+fn fixture_binding(hir: HirModule, var_id: HirExprId) -> HirBindingId {
+    return hir.exprs.index_get(var_id.slot).binding
+}
+
+fn fixture_literal(hir: HirModule, ty: HirTypeId, number: i64, pos: i64) -> HirExprId {
+    let mut expr = hir_expr(HIR_EXPR_INT, ty, pos)
+    expr.number = number
+    return hir_add_expr(hir, expr)
+}
+
+fn fixture_operand(hir: HirModule, kind: i64, ty: HirTypeId, operand: HirExprId, pos: i64) -> HirExprId {
+    let mut expr = hir_expr(kind, ty, pos)
+    expr.operand = operand
+    return hir_add_expr(hir, expr)
+}
+
+fn fixture_field(hir: HirModule, ty: HirTypeId, base: HirExprId, name: String, projection: i64, pos: i64) -> HirExprId {
+    let mut expr = hir_expr(HIR_EXPR_FIELD, ty, pos)
+    expr.operand = base
+    expr.text = name
+    expr.projection = projection
+    return hir_add_expr(hir, expr)
+}
+
+fn fixture_call(hir: HirModule, ty: HirTypeId, symbol: String, world: HirIslandId, pos: i64) -> HirExprId {
+    let mut expr = hir_expr(HIR_EXPR_CALL, ty, pos)
+    expr.text = symbol
+    expr.island_id = world
+    return hir_add_expr(hir, expr)
+}
+
+fn fixture_use(hir: HirModule, body: HirBodyId, kind: i64, value: HirExprId, pos: i64) {
+    let mut stmt = hir_stmt(kind, pos)
+    stmt.value = value
+    let _stmt = hir_add_stmt(hir, body, stmt)
+}
+
+fn fixture_let(hir: HirModule, body: HirBodyId, local: HirExprId, value: HirExprId, hook: String, pos: i64) {
+    let kind = if hook == "" { HIR_STMT_LET } else { HIR_STMT_USING }
+    let mut stmt = hir_stmt(kind, pos)
+    stmt.binding = fixture_binding(hir, local)
+    stmt.value = value
+    stmt.hook = hook
+    let _stmt = hir_add_stmt(hir, body, stmt)
+}
+
+fn fixture_assign(hir: HirModule, body: HirBodyId, kind: i64, target: HirExprId, value: HirExprId, pos: i64) {
+    let mut stmt = hir_stmt(kind, pos)
+    stmt.target = target
+    stmt.value = value
+    let _stmt = hir_add_stmt(hir, body, stmt)
+}
+
+fn fixture_scope(f: HirFixture, body: HirBodyId, kind: i64, world: HirIslandId, handle: HirExprId, root: HirExprId, ty: HirTypeId, pos: i64) -> HirBodyId {
+    let mut stmt = hir_stmt(kind, pos)
+    stmt.body = hir_add_body(f.hir)
+    stmt.value = handle
+    stmt.island_id = world
+    stmt.return_type = ty
+    if root.slot >= 0 {
+        stmt.binding = fixture_binding(f.hir, root)
+    }
+    let _stmt = hir_add_stmt(f.hir, body, stmt)
+    return stmt.body
+}
+
+fn fixture_destroy(f: HirFixture, body: HirBodyId, value: HirExprId, symbol: String, pos: i64) {
+    let mut expr = hir_expr(HIR_EXPR_METHOD_CALL, f.unit, pos)
+    expr.text = symbol
+    expr.operand = value
+    expr.intrinsic = HIR_INTRINSIC_DESTROY
+    fixture_use(f.hir, body, HIR_STMT_EXPR, hir_add_expr(f.hir, expr), pos)
+}
+
+fn fixture_validate(hir: HirModule, func: HirFn) -> Vec[HirDiagnostic] {
+    let out = Vec[HirDiagnostic].new()
+    hir_verify_modal_types(hir, out)
+    let cfg = hir_build_cfg(hir, func, out)
+    let reachable = hir_verify_cfg(hir, func, cfg, out)
+    hir_verify_modal(hir, func, cfg, reachable, out)
+    return out
+}
+
+fn print_diagnostic(issue: HirDiagnostic) {
+    unsafe { keel_eprintln(issue.code ++ " at " ++ i64_text(issue.pos) ++ " " ++ issue.message ++ " " ++ issue.causal_trace) }
+}
+
+fn require_valid(out: Vec[HirDiagnostic]) {
+    let mut i = 0
+    while i < out.len() {
+        print_diagnostic(out.index_get(i))
+        i += 1
+    }
+    assert_eq(out.len(), 0)
+}
+
+fn require_diagnostic(out: Vec[HirDiagnostic], index: i64, code: String, pos: i64) {
+    let issue = out.index_get(index)
+    assert_msg(str_eq(issue.code, code), "unexpected diagnostic code")
+    assert_eq(issue.pos, pos)
+    assert_msg(issue.message != "", "missing diagnostic message")
+}
+
+fn require_only(out: Vec[HirDiagnostic], code: String, pos: i64) {
+    let mut i = 0
+    while i < out.len() && (out.len() != 1 || out.index_get(i).code != code || out.index_get(i).pos != pos) {
+        let issue = out.index_get(i)
+        print_diagnostic(issue)
+        i += 1
+    }
+    assert_eq(out.len(), 1)
+    require_diagnostic(out, 0, code, pos)
+    println(code)
+}
+
+fn check_lifecycle() {
+    let f = hir_fixture()
+    let hir = f.hir
+    let none = HirIslandId { slot: -1 }
+    let local = fixture_world(hir, none, HIR_WORLD_LOCAL_MUT, 10)
+    let frozen = fixture_world(hir, none, HIR_WORLD_FROZEN_RO, 11)
+    let destination = fixture_world(hir, none, HIR_WORLD_LOCAL_MUT, 12)
+    let node = hir_add_type(hir.types, hir_type(HIR_TY_STRUCT, "Node"))
+    let mutable = hir_ref_type(hir.types, node, HIR_REF_MUT)
+    let immutable = hir_ref_type(hir.types, node, HIR_REF_FROZEN)
+    let readonly = hir_ref_type(hir.types, node, HIR_REF_ANY)
+    hir_add_field(hir.types, node, HirField { name: "next", type_id: mutable, span_pos: 13 })
+    hir_add_field(hir.types, node, HirField { name: "number", type_id: f.integer, span_pos: 14 })
+    let holder_node = hir_add_type(hir.types, hir_type(HIR_TY_STRUCT, "Holder"))
+    hir_add_field(hir.types, holder_node, HirField { name: "saved", type_id: immutable, span_pos: 15 })
+    let holder_ref = hir_ref_type(hir.types, holder_node, HIR_REF_MUT)
+    let holder_ty = fixture_generic(f, HIR_TY_MUT_ISLAND, "MutIsland", holder_node)
+    let mut_ty = fixture_generic(f, HIR_TY_MUT_ISLAND, "MutIsland", node)
+    let frozen_ty = fixture_generic(f, HIR_TY_FROZEN_ISLAND, "FrozenIsland", node)
+    let func = fixture_function(f, "lifecycle", f.unit)
+    let manager = fixture_var(hir, func, "m", mut_ty, local, 20, false)
+    let root = fixture_var(hir, func, "root", mutable, local, 21, false)
+    fixture_let(hir, func.body, manager, fixture_call(hir, mut_ty, "create", local, 20), "destroy", 20)
+    let mut_body = fixture_scope(f, func.body, HIR_STMT_WITH_MUT, local, manager, root, f.unit, 22)
+    let field = fixture_field(hir, f.integer, root, "number", HIR_PROJECTION_NONE, 23)
+    fixture_assign(hir, mut_body, HIR_STMT_FIELD_ASSIGN, field, fixture_literal(hir, f.integer, 7, 24), 23)
+
+    let taken = fixture_operand(hir, HIR_EXPR_MOVE, mut_ty, manager, 25)
+    let mut freeze_expr = hir_expr(HIR_EXPR_FREEZE, frozen_ty, 26)
+    freeze_expr.operand = taken
+    freeze_expr.island_id = frozen
+    let handle = fixture_var(hir, func, "frozen", frozen_ty, frozen, 27, false)
+    fixture_let(hir, func.body, handle, hir_add_expr(hir, freeze_expr), "release", 27)
+    let holder = fixture_var(hir, func, "holder", holder_ty, destination, 28, false)
+    fixture_let(hir, func.body, holder, fixture_call(hir, holder_ty, "create_holder", destination, 28), "destroy", 28)
+
+    let mut import_expr = hir_expr(HIR_EXPR_IMPORT_FROZEN, immutable, 29)
+    import_expr.operand = holder
+    import_expr.right = handle
+    let imported = hir_add_expr(hir, import_expr)
+    let save_root = fixture_var(hir, func, "holder_root", holder_ref, destination, 30, false)
+    let save = fixture_scope(f, func.body, HIR_STMT_WITH_MUT, destination, holder, save_root, f.unit, 31)
+    let save_place = fixture_field(hir, immutable, save_root, "saved", HIR_PROJECTION_NONE, 32)
+    fixture_assign(hir, save, HIR_STMT_FIELD_ASSIGN, save_place, imported, 32)
+
+    let ref_root = fixture_var(hir, func, "read_root", readonly, frozen, 33, false)
+    let ref_body = fixture_scope(f, func.body, HIR_STMT_WITH_REF, frozen, handle, ref_root, f.unit, 34)
+    let deep = fixture_field(hir, immutable, imported, "next", HIR_PROJECTION_NONE, 35)
+    let deep_read = fixture_field(hir, readonly, ref_root, "next", HIR_PROJECTION_NONE, 36)
+    let mut read_call = hir_expr(HIR_EXPR_CALL, f.unit, 37)
+    read_call.args.push(deep)
+    read_call.args.push(deep_read)
+    read_call.param_types.push(immutable)
+    read_call.param_types.push(readonly)
+    fixture_use(hir, ref_body, HIR_STMT_EXPR, hir_add_expr(hir, read_call), 37)
+    require_valid(fixture_validate(hir, func))
+    assert_msg(hir_ref_subtype(HIR_REF_MUT, HIR_REF_ANY), "mutable subtype")
+    assert_msg(hir_ref_subtype(HIR_REF_FROZEN, HIR_REF_ANY), "frozen subtype")
+    assert_eq(hir_adapt_ref(HIR_REF_FROZEN, HIR_REF_MUT), HIR_REF_FROZEN)
+    assert_eq(hir_adapt_ref(HIR_REF_ANY, HIR_REF_MUT), HIR_REF_ANY)
+    assert_eq(hir_adapt_ref(HIR_REF_TEMP_RO, HIR_REF_MUT), HIR_REF_TEMP_RO)
+    println("lifecycle and viewpoint adaptation")
+}
+
+fn check_scratch(evacuate: bool) {
+    let f = hir_fixture()
+    let hir = f.hir
+    let parent = fixture_world(hir, HirIslandId { slot: -1 }, HIR_WORLD_LOCAL_MUT, 40)
+    let scratch = fixture_world(hir, parent, HIR_WORLD_LOCAL_MUT, 41)
+    let root = hir_add_type(hir.types, hir_type(HIR_TY_STRUCT, "Root"))
+    let mut dto = hir_type(HIR_TY_STRUCT, "Dto")
+    dto.is_evacuable = true
+    let dto_ty = hir_add_type(hir.types, dto)
+    hir_add_field(hir.types, dto_ty, HirField { name: "label", type_id: f.string, span_pos: 42 })
+    let manager_ty = fixture_generic(f, HIR_TY_MUT_ISLAND, "MutIsland", root)
+    let func = fixture_function(f, "scratch", f.unit)
+    let handle = fixture_var(hir, func, "short", manager_ty, scratch, 43, false)
+    fixture_let(hir, func.body, handle, fixture_call(hir, manager_ty, "create", scratch, 43), "destroy", 43)
+    let body = fixture_scope(f, func.body, HIR_STMT_WITH_MUT, scratch, handle, HirExprId { slot: -1 }, dto_ty, 44)
+    let value = fixture_call(hir, dto_ty, "build_dto", scratch, 45)
+    let mut output = value
+    if evacuate {
+        let mut expr = hir_expr(HIR_EXPR_EVACUATE, dto_ty, 46)
+        expr.operand = handle
+        expr.right = value
+        output = hir_add_expr(hir, expr)
+    }
+    fixture_use(hir, body, HIR_STMT_RETURN, output, 47)
+    let issues = fixture_validate(hir, func)
+    if evacuate {
+        require_valid(issues)
+        println("scratch evacuation")
+    } else {
+        require_only(issues, "E0905", 47)
+        assert_msg(issues.index_get(0).causal_trace != "", "missing escape trace")
+    }
+}
+
+fn check_field_contracts() {
+    let f = hir_fixture()
+    let hir = f.hir
+    let mut arena = hir_type(HIR_TY_STRUCT, "ArenaFields")
+    arena.is_arena_allocated = true
+    let owner = hir_add_type(hir.types, arena)
+    let readonly = hir_ref_type(hir.types, f.integer, HIR_REF_ANY)
+    let slice = fixture_generic(f, HIR_TY_SLICE, "Slice", f.integer)
+    let cold = hir_add_type(hir.types, hir_type(HIR_TY_ANY_ERROR, "AnyError"))
+    hir_add_field(hir.types, owner, HirField { name: "borrow", type_id: readonly, span_pos: 50 })
+    hir_add_field(hir.types, owner, HirField { name: "slice", type_id: slice, span_pos: 51 })
+    hir_add_field(hir.types, owner, HirField { name: "error", type_id: cold, span_pos: 52 })
+    let out = Vec[HirDiagnostic].new()
+    hir_verify_modal_types(hir, out)
+    assert_eq(out.len(), 3)
+    require_diagnostic(out, 0, "E0901", 50)
+    require_diagnostic(out, 1, "E0906", 51)
+    require_diagnostic(out, 2, "E0907", 52)
+    println("E0901 E0906 E0907")
+}
+
+fn check_downgrade(pinned: bool) {
+    let f = hir_fixture()
+    let hir = f.hir
+    let outer = fixture_world(hir, HirIslandId { slot: -1 }, HIR_WORLD_LOCAL_MUT, 60)
+    let inner = fixture_world(hir, outer, HIR_WORLD_LOCAL_MUT, 61)
+    let node = hir_add_type(hir.types, hir_type(HIR_TY_STRUCT, "Node"))
+    hir_add_field(hir.types, node, HirField { name: "value", type_id: f.integer, span_pos: 62 })
+    let mut_ref = hir_ref_type(hir.types, node, HIR_REF_MUT)
+    let mut_ty = fixture_generic(f, HIR_TY_MUT_ISLAND, "MutIsland", node)
+    let frozen_ty = fixture_generic(f, HIR_TY_FROZEN_ISLAND, "FrozenIsland", node)
+    let func = fixture_function(f, "nested", f.unit)
+    let m = fixture_var(hir, func, "outer", mut_ty, outer, 63, false)
+    fixture_let(hir, func.body, m, fixture_call(hir, mut_ty, "create", outer, 63), "destroy", 63)
+    let root = fixture_var(hir, func, "outer_root", mut_ref, outer, 64, false)
+    let outer_body = fixture_scope(f, func.body, HIR_STMT_WITH_MUT, outer, m, root, f.unit, 65)
+    if pinned {
+        let result = fixture_var(hir, func, "frozen", frozen_ty, outer, 66, false)
+        let take = fixture_operand(hir, HIR_EXPR_MOVE, mut_ty, m, 67)
+        let freeze_expr = fixture_operand(hir, HIR_EXPR_FREEZE, frozen_ty, take, 68)
+        fixture_let(hir, outer_body, result, freeze_expr, "release", 68)
+        let issues = fixture_validate(hir, func)
+        require_only(issues, "E0904", 67)
+        assert_msg(str_eq(issues.index_get(0).causal_trace, "island pinned by activation at 65"), "unexpected pin trace")
+    } else {
+        let child = fixture_var(hir, func, "inner", mut_ty, inner, 69, false)
+        fixture_let(hir, outer_body, child, fixture_call(hir, mut_ty, "create", inner, 69), "destroy", 69)
+        let body = fixture_scope(f, outer_body, HIR_STMT_WITH_MUT, inner, child, HirExprId { slot: -1 }, f.unit, 70)
+        let place = fixture_field(hir, f.integer, root, "value", HIR_PROJECTION_NONE, 71)
+        fixture_assign(hir, body, HIR_STMT_FIELD_ASSIGN, place, fixture_literal(hir, f.integer, 1, 72), 71)
+        let issues = fixture_validate(hir, func)
+        require_only(issues, "E0903", 71)
+        assert_msg(str_eq(issues.index_get(0).causal_trace, "outer reference downgraded on entry at 70"), "unexpected downgrade trace")
+    }
+}
+
+fn check_projection(overlap: bool) {
+    let f = hir_fixture()
+    let hir = f.hir
+    let ty = hir_add_type(hir.types, hir_type(HIR_TY_STRUCT, "Pair"))
+    let nested = hir_add_type(hir.types, hir_type(HIR_TY_STRUCT, "Part"))
+    hir_add_field(hir.types, ty, HirField { name: "a", type_id: nested, span_pos: 80 })
+    hir_add_field(hir.types, ty, HirField { name: "b", type_id: f.integer, span_pos: 81 })
+    hir_add_field(hir.types, nested, HirField { name: "x", type_id: f.integer, span_pos: 82 })
+    let func = fixture_function(f, "projection", f.unit)
+    let receiver = hir_add_binding(func, HirBinding {
+        name: "self", type_id: ty, span_pos: 83, is_param: true, is_mut_self: true,
+    })
+    let place = hir_var(hir, func, receiver, 84)
+    let left = fixture_field(hir, nested, place, "a", HIR_PROJECTION_MUT, 85)
+    let nested_base = fixture_field(hir, nested, place, "a", HIR_PROJECTION_NONE, 86)
+    let right = if overlap {
+        fixture_field(hir, f.integer, nested_base, "x", HIR_PROJECTION_MUT, 87)
+    } else {
+        fixture_field(hir, f.integer, place, "b", HIR_PROJECTION_READ, 87)
+    }
+    let mut call_expr = hir_expr(HIR_EXPR_CALL, f.unit, 88)
+    call_expr.args.push(left)
+    call_expr.args.push(right)
+    fixture_use(hir, func.body, HIR_STMT_EXPR, hir_add_expr(hir, call_expr), 88)
+    let issues = fixture_validate(hir, func)
+    if overlap {
+        require_only(issues, "E0909", 87)
+    } else {
+        require_valid(issues)
+        println("disjoint mut self projections")
+    }
+}
+
+fn check_capability_and_world() {
+    let f = hir_fixture()
+    let hir = f.hir
+    let none = HirIslandId { slot: -1 }
+    let first = fixture_world(hir, none, HIR_WORLD_LOCAL_MUT, 90)
+    let second = fixture_world(hir, none, HIR_WORLD_LOCAL_MUT, 91)
+    let node = hir_add_type(hir.types, hir_type(HIR_TY_STRUCT, "Node"))
+    let mutable = hir_ref_type(hir.types, node, HIR_REF_MUT)
+    let immutable = hir_ref_type(hir.types, node, HIR_REF_FROZEN)
+    hir_add_field(hir.types, node, HirField { name: "edge", type_id: mutable, span_pos: 92 })
+    let func = fixture_function(f, "cross_world", f.unit)
+    let a = fixture_var(hir, func, "a", mutable, first, 93, true)
+    let b = fixture_var(hir, func, "b", mutable, second, 94, true)
+    let c = fixture_var(hir, func, "c", immutable, none, 95, true)
+    let dest = fixture_var(hir, func, "dest", mutable, none, 96, false)
+    fixture_let(hir, func.body, dest, c, "", 96)
+    let edge = fixture_field(hir, mutable, a, "edge", HIR_PROJECTION_NONE, 97)
+    fixture_assign(hir, func.body, HIR_STMT_FIELD_ASSIGN, edge, b, 97)
+    let out = fixture_validate(hir, func)
+    assert_eq(out.len(), 2)
+    require_diagnostic(out, 0, "E0902", 96)
+    require_diagnostic(out, 1, "E0908", 97)
+    println("E0902 E0908")
+}
+
+fn check_linear(leak: bool) {
+    let f = hir_fixture()
+    let hir = f.hir
+    let none = HirIslandId { slot: -1 }
+    let token = hir_add_type(hir.types, hir_type(HIR_TY_UNIQUE, "Token"))
+    let func = fixture_function(f, "linear", f.unit)
+    let choice = fixture_var(hir, func, "choice", f.boolean, none, 100, true)
+    let resource = fixture_var(hir, func, "resource", token, none, 105, false)
+    let hook = if leak { "" } else { "destroy" }
+    fixture_let(hir, func.body, resource, fixture_call(hir, token, "create", none, 105), hook, 105)
+    let mut conditional = hir_stmt(HIR_STMT_IF, 106)
+    conditional.value = choice
+    conditional.body = hir_add_body(hir)
+    fixture_destroy(f, conditional.body, resource, "destroy", 107)
+    let _if = hir_add_stmt(hir, func.body, conditional)
+    if !leak {
+        let used = hir_var(hir, func, fixture_binding(hir, resource), 108)
+        let mut call_expr = hir_expr(HIR_EXPR_CALL, f.unit, 108)
+        call_expr.operand = used
+        fixture_use(hir, func.body, HIR_STMT_EXPR, hir_add_expr(hir, call_expr), 108)
+    }
+    let issues = fixture_validate(hir, func)
+    if leak {
+        require_only(issues, "E0709", 106)
+    } else {
+        require_only(issues, "E0208", 108)
+    }
+}
+
+fn fixture_result(f: HirFixture) -> HirTypeId {
+    let mut result = hir_type(HIR_TY_RESULT, "Result")
+    result.element = f.integer
+    result.second = f.integer
+    return hir_add_type(f.hir.types, result)
+}
+
+fn check_unwind() {
+    let f = hir_fixture()
+    let hir = f.hir
+    let none = HirIslandId { slot: -1 }
+    let token = hir_add_type(hir.types, hir_type(HIR_TY_UNIQUE, "Token"))
+    let result = fixture_result(f)
+    let func = fixture_function(f, "unwind", result)
+    let resource = fixture_var(hir, func, "resource", token, none, 110, false)
+    fixture_let(hir, func.body, resource, fixture_call(hir, token, "create", none, 110), "", 110)
+    let mut errdefer = hir_stmt(HIR_STMT_ERRDEFER, 111)
+    errdefer.body = hir_add_body(hir)
+    fixture_destroy(f, errdefer.body, resource, "destroy", 112)
+    let cleanup = hir_add_stmt(hir, func.body, errdefer)
+    let mut fallible = hir_expr(HIR_EXPR_CALL, result, 113)
+    fallible.may_trap = true
+    fallible.may_cancel = true
+    let attempt = fixture_operand(hir, HIR_EXPR_TRY, f.integer, hir_add_expr(hir, fallible), 114)
+    fixture_use(hir, func.body, HIR_STMT_EXPR, attempt, 114)
+    fixture_destroy(f, func.body, resource, "destroy", 115)
+    let ok = hir_expr(HIR_EXPR_ENUM, result, 116)
+    ok.args.push(fixture_literal(hir, f.integer, 0, 116))
+    fixture_use(hir, func.body, HIR_STMT_RETURN, hir_add_expr(hir, ok), 116)
+    let issues = Vec[HirDiagnostic].new()
+    let cfg = hir_build_cfg(hir, func, issues)
+    let reachable = hir_verify_cfg(hir, func, cfg, issues)
+    hir_verify_modal(hir, func, cfg, reachable, issues)
+    assert_eq(issues.len(), 0)
+    let mut reasons = 0
+    let mut i = 0
+    while i < cfg.blocks.len() {
+        if ivec_get(reachable, i) != 0 {
+            let block = cfg.blocks.index_get(i)
+            let mut j = 0
+            while j < block.ops.len() {
+                let op = block.ops.index_get(j)
+                if op.kind == HIR_CFG_CLEANUP && op.stmt.slot == cleanup.slot {
+                    reasons = reasons | (1 << op.reason)
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    assert_eq(reasons, (1 << HIR_EXIT_ERROR) | (1 << HIR_EXIT_TRAP) | (1 << HIR_EXIT_CANCEL))
+    let buf = buf_new()
+    hir_emit_fn_kir(hir, func, cfg, reachable, issues, buf)
+    assert_msg(str_eq(buf_as_str(buf), ""), "unsupported KIR must be empty")
+    assert_eq(issues.len(), 3)
+    require_diagnostic(issues, 0, "E0912", 111)
+    require_diagnostic(issues, 1, "E0912", 111)
+    require_diagnostic(issues, 2, "E0912", 111)
+    println("errdefer error trap cancel")
+}
+
+fn check_discard() {
+    let f = hir_fixture()
+    let func = fixture_function(f, "discard", f.unit)
+    let result = fixture_result(f)
+    let value = fixture_call(f.hir, result, "try_resource", HirIslandId { slot: -1 }, 120)
+    fixture_use(f.hir, func.body, HIR_STMT_EXPR, value, 121)
+    require_only(fixture_validate(f.hir, func), "E0711", 121)
+}
+
+fn check_transfer() {
+    let f = hir_fixture()
+    let hir = f.hir
+    let parent = fixture_world(hir, HirIslandId { slot: -1 }, HIR_WORLD_LOCAL_MUT, 130)
+    let child = fixture_world(hir, parent, HIR_WORLD_LOCAL_MUT, 131)
+    let root = hir_add_type(hir.types, hir_type(HIR_TY_STRUCT, "Root"))
+    let ref_ty = hir_ref_type(hir.types, root, HIR_REF_MUT)
+    let island = fixture_generic(f, HIR_TY_MUT_ISLAND, "MutIsland", root)
+    let func = fixture_function(f, "transfer", f.unit)
+    let a = fixture_var(hir, func, "parent", island, parent, 132, false)
+    let b = fixture_var(hir, func, "child", island, child, 133, false)
+    fixture_let(hir, func.body, a, fixture_call(hir, island, "create", parent, 132), "destroy", 132)
+    fixture_let(hir, func.body, b, fixture_call(hir, island, "create", child, 133), "destroy", 133)
+    let body = fixture_scope(f, func.body, HIR_STMT_WITH_MUT, parent, a, HirExprId { slot: -1 }, f.unit, 134)
+    let mut adopt_expr = hir_expr(HIR_EXPR_ADOPT, ref_ty, 136)
+    adopt_expr.operand = a
+    adopt_expr.right = fixture_operand(hir, HIR_EXPR_MOVE, island, b, 135)
+    adopt_expr.island_id = parent
+    fixture_use(hir, body, HIR_STMT_EXPR, hir_add_expr(hir, adopt_expr), 136)
+    let spawn_expr = hir_expr(HIR_EXPR_CALL, f.unit, 138)
+    spawn_expr.args.push(fixture_operand(hir, HIR_EXPR_MOVE, island, a, 137))
+    fixture_use(hir, func.body, HIR_STMT_EXPR, hir_add_expr(hir, spawn_expr), 138)
+    require_valid(fixture_validate(hir, func))
+    println("adopt and spawn disarm")
+}
+
+fn fixture_binary(f: HirFixture, ty: HirTypeId, op: String, left: HirExprId, right: HirExprId, pos: i64) -> HirExprId {
+    let mut expr = hir_expr(HIR_EXPR_BINARY, ty, pos)
+    expr.operand = left
+    expr.right = right
+    expr.text = op
+    return hir_add_expr(f.hir, expr)
+}
+
+fn fixture_emit_call(f: HirFixture, body: HirBodyId, symbol: String, arg: HirExprId, pos: i64) {
+    let mut expr = hir_expr(HIR_EXPR_CALL, f.unit, pos)
+    expr.text = symbol
+    expr.args.push(arg)
+    fixture_use(f.hir, body, HIR_STMT_EXPR, hir_add_expr(f.hir, expr), pos)
+}
+
+fn fixture_using_kir(f: HirFixture) {
+    let hir = f.hir
+    let none = HirIslandId { slot: -1 }
+    let mut token_ty = hir_type(HIR_TY_UNIQUE, "Token")
+    token_ty.abi_type = f.integer
+    let token = hir_add_type(hir.types, token_ty)
+    let drop = fixture_function(f, "drop", f.unit)
+    let owned = fixture_var(hir, drop, "owned", token, none, 140, true)
+    let take = fixture_operand(hir, HIR_EXPR_MOVE, token, owned, 141)
+    fixture_emit_call(f, drop.body, "print_i64", take, 142)
+
+    let func = fixture_function(f, "guard", f.unit)
+    let early = fixture_var(hir, func, "early", f.boolean, none, 143, true)
+    let resource = fixture_var(hir, func, "resource", token, none, 144, false)
+    let code = fixture_literal(hir, f.integer, 9, 144)
+    let handle = fixture_operand(hir, HIR_EXPR_CAST, token, code, 144)
+    fixture_let(hir, func.body, resource, handle, "drop", 144)
+    let mut conditional = hir_stmt(HIR_STMT_IF, 145)
+    conditional.value = early
+    conditional.body = hir_add_body(hir)
+    fixture_destroy(f, conditional.body, resource, "drop", 146)
+    let _if = hir_add_stmt(hir, func.body, conditional)
+}
+
+fn fixture_match_kir(f: HirFixture, func: HirFn, copy: bool) {
+    let hir = f.hir
+    let none = HirIslandId { slot: -1 }
+    let pair_ty = hir_add_type(hir.types, hir_type(HIR_TY_STRUCT, "Pair"))
+    hir_add_field(hir.types, pair_ty, HirField { name: "value", type_id: f.integer, span_pos: 150 })
+    let pair = fixture_var(hir, func, "pair", pair_ty, none, 151, false)
+    let pair_expr = hir_expr(HIR_EXPR_STRUCT, pair_ty, 151)
+    pair_expr.args.push(fixture_literal(hir, f.integer, 42, 151))
+    fixture_let(hir, func.body, pair, hir_add_expr(hir, pair_expr), "", 151)
+
+    let sum = hir_type(HIR_TY_ENUM, "Total")
+    sum.variants.push(HirVariant { name: "Zero", fields: Vec[HirField].new() })
+    let fields = Vec[HirField].new()
+    fields.push(HirField { name: "number", type_id: f.integer, span_pos: 152 })
+    sum.variants.push(HirVariant { name: "Value", fields: fields })
+    let sum_ty = hir_add_type(hir.types, sum)
+    let sum_ref = hir_ref_type(hir.types, sum_ty, HIR_REF_MUT)
+    let mut value = hir_expr(HIR_EXPR_ENUM, sum_ty, 153)
+    value.number = 1
+    value.args.push(fixture_field(hir, f.integer, pair, "value", HIR_PROJECTION_NONE, 153))
+    let subject = fixture_var(hir, func, "total", sum_ref, none, 154, false)
+    let allocation = fixture_operand(hir, HIR_EXPR_NEW, sum_ref, hir_add_expr(hir, value), 154)
+    fixture_let(hir, func.body, subject, allocation, "", 154)
+
+    let mut switch_stmt = hir_stmt(HIR_STMT_MATCH, 155)
+    switch_stmt.value = subject
+    switch_stmt.copy_to_stack = copy
+    switch_stmt.arms.push(HirMatchArm { tag: 0, body: hir_add_body(hir) })
+    let payload = fixture_var(hir, func, "payload", f.integer, none, 156, false)
+    let arm = hir_add_body(hir)
+    switch_stmt.arms.push(HirMatchArm { tag: 1, body: arm, payload: fixture_binding(hir, payload) })
+    fixture_emit_call(f, arm, "print_i64", payload, 157)
+    let _switch = hir_add_stmt(hir, func.body, switch_stmt)
+}
+
+fn check_kir() {
+    let f = hir_fixture()
+    let hir = f.hir
+    let none = HirIslandId { slot: -1 }
+    fixture_using_kir(f)
+    let func = fixture_function(f, "main", f.integer)
+    let counter = fixture_var(hir, func, "counter", f.integer, none, 160, false)
+    fixture_let(hir, func.body, counter, fixture_literal(hir, f.integer, 0, 160), "", 160)
+    let mut loop_stmt = hir_stmt(HIR_STMT_WHILE, 161)
+    loop_stmt.body = hir_add_body(hir)
+    loop_stmt.value = fixture_binary(f, f.boolean, "<", counter, fixture_literal(hir, f.integer, 2, 161), 161)
+    let next = fixture_binary(f, f.integer, "+", counter, fixture_literal(hir, f.integer, 1, 162), 162)
+    fixture_assign(hir, loop_stmt.body, HIR_STMT_ASSIGN, counter, next, 162)
+    let _loop = hir_add_stmt(hir, func.body, loop_stmt)
+
+    let mut yes = hir_expr(HIR_EXPR_BOOL, f.boolean, 163)
+    yes.number = 1
+    fixture_emit_call(f, func.body, "guard", hir_add_expr(hir, yes), 163)
+    fixture_emit_call(f, func.body, "guard", hir_add_expr(hir, hir_expr(HIR_EXPR_BOOL, f.boolean, 164)), 164)
+    fixture_match_kir(f, func, true)
+    fixture_use(hir, func.body, HIR_STMT_RETURN, fixture_literal(hir, f.integer, 0, 165), 165)
+    let issues = Vec[HirDiagnostic].new()
+    let kir = hir_emit_module_kir_checked(hir, issues)
+    let mut i = 0
+    while i < issues.len() {
+        let issue = issues.index_get(i)
+        print_diagnostic(issue)
+        i += 1
+    }
+    assert_eq(issues.len(), 0)
+    assert_msg(str_eq(kir, hir_emit_module_kir(hir)), "KIR must be deterministic")
+    assert_msg(str_starts_with(kir, "KIR 2\nSTRUCT Pair value:i64\nENUM Total Zero Value((i64))\n"), "unexpected KIR declarations")
+    print_str(kir)
+}
+
+fn check_dead_and_match() {
+    let f = hir_fixture()
+    let func = fixture_function(f, "bad_match", f.unit)
+    fixture_match_kir(f, func, false)
+    fixture_use(f.hir, func.body, HIR_STMT_RETURN, HirExprId { slot: -1 }, 170)
+    let call_expr = fixture_call(f.hir, f.unit, "dead", HirIslandId { slot: -1 }, 171)
+    fixture_use(f.hir, func.body, HIR_STMT_EXPR, call_expr, 171)
+    let out = fixture_validate(f.hir, func)
+    assert_eq(out.len(), 2)
+    require_diagnostic(out, 0, "E0910", 171)
+    require_diagnostic(out, 1, "E0911", 154)
+    println("E0910 E0911")
+}
+
+fn main() -> i64 {
+    check_lifecycle()
+    check_scratch(true)
+    check_projection(false)
+    check_transfer()
+    check_scratch(false)
+    check_field_contracts()
+    check_downgrade(false)
+    check_downgrade(true)
+    check_capability_and_world()
+    check_projection(true)
+    check_linear(false)
+    check_linear(true)
+    check_discard()
+    check_dead_and_match()
+    check_unwind()
+    check_kir()
+    return 0
+}
