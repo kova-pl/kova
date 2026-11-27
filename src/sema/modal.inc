@@ -340,22 +340,43 @@ bool Checker::trap_info_compatible(SemTypeId type) const {
     });
 }
 
-bool Checker::match_isolate(ExprId callee) const {
+std::optional<Checker::FunctionReference> Checker::function_reference(ExprId callee) const {
     const auto& target = ast_.exprs.get(callee.index).kind;
-    if (const auto* name = std::get_if<IdentExpr>(&target)) {
-        if (name->path != std::vector<std::string>{"isolate"} || !name->type_args.empty() ||
-            res_.symbols.lookup_var("isolate")) return false;
-        if (const auto* fn = res_.symbols.lookup_fn("isolate")) return fn->defining_pkg == "std.err";
-        if (const auto generic = generic_fns_.find("isolate"); generic != generic_fns_.end())
-            return fn_owners_.at(generic->second) == "std.err";
-        return true;
+    const std::vector<TypeId>* type_args = nullptr;
+    if (const auto* suffix = std::get_if<IndexExpr>(&target); suffix && !suffix->type_args.empty()) {
+        type_args = &suffix->type_args;
+        callee = suffix->base;
     }
-    const auto* method = std::get_if<FieldExpr>(&target);
-    if (!method || method->field != "isolate" || !method->type_args.empty()) return false;
-    const auto* package = std::get_if<FieldExpr>(&ast_.exprs.get(method->base.index).kind);
-    if (!package || package->field != "err") return false;
-    const auto* root = std::get_if<IdentExpr>(&ast_.exprs.get(package->base.index).kind);
-    return root && root->path == std::vector<std::string>{"std"} && !res_.symbols.lookup_var("std");
+    std::vector<std::string> fields;
+    while (const auto* field = std::get_if<FieldExpr>(&ast_.exprs.get(callee.index).kind)) {
+        if (fields.empty() && !type_args) type_args = &field->type_args;
+        else if (!field->type_args.empty()) return {};
+        fields.push_back(field->field);
+        callee = field->base;
+    }
+    const auto* root = std::get_if<IdentExpr>(&ast_.exprs.get(callee.index).kind);
+    if (!root || root->path.empty() || lookup_variable(root->path.front())) return {};
+    if ((!fields.empty() || !root->imported_path.empty()) &&
+        (lookup_type(root->path.front()) || active_type_subst_.contains(root->path.front()))) return {};
+    if (!fields.empty() && !root->type_args.empty()) return {};
+    if (!type_args) type_args = &root->type_args;
+    auto path = root->imported_path.empty() ? root->path : root->imported_path;
+    if (!root->imported_path.empty()) path.insert(path.end(), root->path.begin() + 1, root->path.end());
+    path.insert(path.end(), fields.rbegin(), fields.rend());
+    auto name = std::move(path.back());
+    path.pop_back();
+    return FunctionReference{join_path(path), std::move(name), *type_args};
+}
+
+bool Checker::match_isolate(const FunctionReference& reference) const {
+    if (reference.name != "isolate") return false;
+    if (!reference.package.empty())
+        return reference.package == "std.err" && qualified_functions_.contains("std.err.isolate");
+    if (const auto* fn = res_.symbols.lookup_fn(reference.name)) return fn->defining_pkg == "std.err";
+    if (const auto generic = generic_fns_.find(reference.name); generic != generic_fns_.end())
+        return fn_owners_.at(generic->second) == "std.err";
+    // The unqualified intrinsic is available without importing std.err.
+    return true;
 }
 
 void Checker::record_isolate_capture(const VarSymbol& var, Span use) {
@@ -370,7 +391,8 @@ void Checker::record_isolate_capture(const VarSymbol& var, Span use) {
     }
 }
 
-SemTypeId Checker::check_isolate(ExprId id, const CallExpr& call, SemTypeId expected) {
+SemTypeId Checker::check_isolate(ExprId id, const CallExpr& call,
+                               const std::vector<TypeId>& type_args, SemTypeId expected) {
     const auto span = ast_.exprs.get(id.index).span;
     const auto* closure = call.args.size() == 1
         ? std::get_if<ClosureExpr>(&ast_.exprs.get(call.args.front().index).kind) : nullptr;
@@ -390,6 +412,20 @@ SemTypeId Checker::check_isolate(ExprId id, const CallExpr& call, SemTypeId expe
         local_ref_scopes_[id.index] = ambient_manager_scope_;
     }
     auto declared = closure->ret.valid() ? resolve_type(closure->ret) : kInvalidType;
+    if (!type_args.empty()) {
+        if (type_args.size() != 1) {
+            diag_.error("E0202", span, "`isolate` expects a single result type argument");
+            return res_.types.error_type();
+        }
+        const auto explicit_type = resolve_type(type_args.front());
+        if (!mode_crossing(explicit_type)) {
+            diag_.error("E0911", span, "`isolate` result type must satisfy ModeCrossing");
+            return res_.types.error_type();
+        }
+        if (declared != kInvalidType && !value_compatible(explicit_type, declared, span))
+            diag_.error("E0202", span, "closure return annotation does not match the explicit isolate result type");
+        declared = explicit_type;
+    }
     if (declared == kInvalidType && res_.types.is_result(expected))
         declared = std::get<ResultTypeSem>(res_.types.get(expected).kind).ok;
     const auto saved_ret = std::exchange(current_fn_ret_, declared);

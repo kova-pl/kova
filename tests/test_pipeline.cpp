@@ -3453,6 +3453,14 @@ void test_p1_isolation() {
     std::ifstream expected(directory / "v1_p1_s0_isolate.stdout");
     check(status == 0 && output == std::string(std::istreambuf_iterator<char>(expected), {}),
           "isolate unwinds all armed cleanups in LIFO order and returns aggregate payloads");
+    expect_hardening_error("isolate_explicit", "E0911");
+    expect_hardening_error("isolate_alias", "E0903");
+    expect_hardening_error("isolate_alias", "E0911");
+    const auto calls = directory / "v1_hardening_s0_isolate_calls";
+    const auto resolved = compile_and_run_keel(calls.string() + ".keel", "isolate_call_resolution", status);
+    std::ifstream expected_calls(calls.string() + ".stdout");
+    check(status == 0 && resolved == std::string(std::istreambuf_iterator<char>(expected_calls), {}),
+          "aliased and qualified isolate calls use explicit types and respect local shadowing");
     expect_compile_error("E0911", R"(
 fn f() {
     let mut stack = 1

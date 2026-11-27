@@ -1458,6 +1458,7 @@ void Checker::collect_decls(const FileAst& file) {
             if (legacy_fixture(d, "core_i37_neg_ref_write.keel")) legacy_ref_writes_.insert(fn);
             if (legacy_fixture(d, "v1_p0_rt_modal_island.keel")) legacy_island_snapshots_.insert(fn);
             fn_owners_[fn] = d.package_name;
+            if (!d.package_name.empty()) qualified_functions_.try_emplace(canonical_name(fn->name), fn);
             if (!fn->type_params.empty()) {
                 generic_fns_[fn->name] = fn;
             }
@@ -2407,6 +2408,11 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
     reference_views_.erase(id.index);
     local_ref_scopes_.erase(id.index);
     const auto& node = ast_.exprs.get(id.index);
+    if (const auto reference = function_reference(id); reference && match_isolate(*reference)) {
+        diag_.error("E0911", node.span, "`isolate` requires a direct call with an inline closure");
+        record_expr_type(id, res_.types.error_type());
+        return res_.types.error_type();
+    }
     const auto check_integer = [&](const IntExpr& literal, Span span, bool negative) {
         const auto type = res_.types.is_int(expected) ? expected : res_.types.i64_type();
         const auto literal_value = parse_integer_magnitude(literal.text);
@@ -2861,7 +2867,19 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 return target;
             } else if constexpr (std::is_same_v<T, CallExpr>) {
                 const auto& callee_node = ast_.exprs.get(e.callee.index);
-                if (match_isolate(e.callee)) return check_isolate(id, e, expected);
+                const auto reference = function_reference(e.callee);
+                if (reference && match_isolate(*reference)) return check_isolate(id, e, reference->type_args, expected);
+                const FnDecl* qualified = nullptr;
+                if (reference && !reference->package.empty()) {
+                    const auto found = qualified_functions_.find(reference->package + "." + reference->name);
+                    if (found != qualified_functions_.end()) {
+                        qualified = found->second;
+                        if (!qualified->is_pub && reference->package != current_pkg_) {
+                            diag_.error("E0211", node.span, "cannot call private function `" + reference->name + "`");
+                            return res_.types.error_type();
+                        }
+                    }
+                }
                 if (comptime::is_fields_call(ast_, e.callee)) return check_field_reflection(id, e);
                 if (const auto* inferred = std::get_if<InferredVariantExpr>(&callee_node.kind)) {
                     const auto found = infer_variant(inferred->name);
@@ -2871,7 +2889,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                     for (auto arg : e.args) inherit_ref_scope(id, arg);
                     return found.owner;
                 }
-                if (auto* fe = std::get_if<FieldExpr>(&callee_node.kind)) {
+                if (auto* fe = std::get_if<FieldExpr>(&callee_node.kind); fe && !qualified) {
                     if (std::holds_alternative<ContextExpr>(ast_.exprs.get(fe->base.index).kind) &&
                         fe->field == "get") {
                         if (requires_effect(Pure)) {
@@ -3081,7 +3099,10 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                 }
                 auto* id_e = std::get_if<IdentExpr>(&callee_node.kind);
                 std::optional<IdentExpr> specialized;
-                if (const auto* suffix = std::get_if<IndexExpr>(&callee_node.kind)) {
+                if (qualified) {
+                    specialized = IdentExpr{{qualified->name}, reference->type_args};
+                    id_e = &*specialized;
+                } else if (const auto* suffix = std::get_if<IndexExpr>(&callee_node.kind)) {
                     const auto* base = generic_bracket_base(*suffix, callee_node.span);
                     if (base && (generic_fns_.contains(base->path.front()) || base->path.front() == "sizeof" ||
                                  (current_pkg_ == "std.sync" && base->path.front().starts_with("__keel_channel_")))) {
@@ -3181,7 +3202,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             res_.sizeof_types[current_mono_fn_][id.index] = subject;
                             return res_.types.i64_type();
                         }
-                        if (const auto* local = lookup_variable(name)) {
+                        if (const auto* local = qualified ? nullptr : lookup_variable(name)) {
                             const auto callee = check_expr(e.callee);
                             if (const auto* signature = res_.types.function(callee)) return check_indirect_call(id, e, *signature, node.span);
                             diag_.error("E0202", node.span, "called value `" + local->name + "` is not a function");
@@ -3225,8 +3246,10 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                 return res_.types.make_option(in_exp);
                             return res_.types.make_option(vt);
                         }
-                        if (auto gf = generic_fns_.find(name); gf != generic_fns_.end()) {
-                            const FnDecl* gdecl = gf->second;
+                        const auto generic = generic_fns_.find(name);
+                        const auto* gdecl = qualified ? (qualified->type_params.empty() ? nullptr : qualified) :
+                            (generic == generic_fns_.end() ? nullptr : generic->second);
+                        if (gdecl) {
                             std::vector<SemTypeId> targs;
                             if (!id_e->type_args.empty()) {
                                 targs = resolve_generic_arguments(gdecl->type_params, id_e->type_args);
@@ -3261,7 +3284,8 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                             }
                             return sym ? sym->ret_type : res_.types.void_type();
                         }
-                        if (const auto* fn = res_.symbols.lookup_fn(name)) {
+                        if (const auto* fn = res_.symbols.lookup_fn(name);
+                            fn && (!qualified || fn->defining_pkg == reference->package)) {
                             if (fn->is_extern && fn->extern_abi == "c" && !in_unsafe_) {
                                 diag_.error("E0224", node.span,
                                             "calling `extern \"" + fn->extern_abi + "\"` function `" + name +

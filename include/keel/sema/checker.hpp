@@ -344,8 +344,14 @@ private:
     std::unordered_set<std::string> error_decisions_;
     void register_trap_types();
     bool trap_info_compatible(SemTypeId type) const;
-    bool match_isolate(ExprId callee) const;
-    SemTypeId check_isolate(ExprId id, const CallExpr& call, SemTypeId expected);
+    struct FunctionReference {
+        std::string package;
+        std::string name;
+        std::vector<TypeId> type_args;
+    };
+    std::optional<FunctionReference> function_reference(ExprId callee) const;
+    bool match_isolate(const FunctionReference& reference) const;
+    SemTypeId check_isolate(ExprId id, const CallExpr& call, const std::vector<TypeId>& type_args, SemTypeId expected);
     void record_isolate_capture(const VarSymbol& var, Span use);
     WithSlot check_error_evidence(SemTypeId receiver, Span span);
     void record_spawn_capture(const VarSymbol& var, Span use);
@@ -423,6 +429,7 @@ private:
     std::unordered_map<const EnumDecl*, std::string> enum_owners_;
     std::unordered_map<std::string, SemTypeId> mono_enum_cache_;
     std::unordered_map<std::string, const FnDecl*> generic_fns_;
+    std::unordered_map<std::string, const FnDecl*> qualified_functions_;
     std::unordered_map<std::string, std::vector<const ImplDecl*>> generic_impls_;
     std::unordered_map<std::string, std::unordered_map<std::string, const FnDecl*>> impl_methods_;
     std::unordered_map<std::string, std::unordered_set<std::string>> trait_impls_;

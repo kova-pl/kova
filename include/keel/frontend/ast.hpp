@@ -180,6 +180,7 @@ struct InferredVariantExpr { std::string name; };
 struct IdentExpr {
     std::vector<std::string> path;
     std::vector<TypeId> type_args;
+    std::vector<std::string> imported_path{};
 };
 struct UnaryExpr {
     TokenKind op = TokenKind::Invalid;
@@ -452,6 +453,7 @@ struct ImportDecl {
     std::vector<std::string> path;
     std::string alias;
     std::vector<std::string> items;
+    std::map<std::string, std::string> item_aliases{};
 };
 
 struct AstContext {

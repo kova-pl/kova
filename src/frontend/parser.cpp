@@ -207,6 +207,8 @@ ExprId Parser::parse_expression_fragment() {
 
 FileAst Parser::parse_file() {
     FileAst file;
+    const auto first_expression = ctx_.exprs.size();
+    std::map<std::string, std::vector<std::string>> import_aliases;
     skip_semis();
     while (at(TokenKind::DocComment)) {
         auto txt = text_of(cur());
@@ -252,7 +254,13 @@ FileAst Parser::parse_file() {
             while (match(TokenKind::Dot)) {
                 if (match(TokenKind::LBrace)) {
                     while (!at_end() && !at(TokenKind::RBrace)) {
-                        if (at(TokenKind::Ident)) imp.items.emplace_back(text_of(advance()));
+                        if (!at(TokenKind::Ident)) break;
+                        const auto item = std::string(text_of(advance()));
+                        imp.items.push_back(item);
+                        if (match(TokenKind::KwAs)) {
+                            if (at(TokenKind::Ident)) imp.item_aliases.emplace(item, text_of(advance()));
+                            else expect(TokenKind::Ident, "import alias");
+                        }
                         if (!match(TokenKind::Comma)) break;
                     }
                     expect(TokenKind::RBrace, "`}`");
@@ -274,6 +282,12 @@ FileAst Parser::parse_file() {
             }
         }
         imp.span = Span{start, cur().offset - start};
+        if (!imp.alias.empty()) import_aliases[imp.alias] = imp.path;
+        for (const auto& [item, alias] : imp.item_aliases) {
+            auto& path = import_aliases[alias];
+            path = imp.path;
+            path.push_back(item);
+        }
         file.imports.push_back(std::move(imp));
         skip_semis();
     }
@@ -297,6 +311,14 @@ FileAst Parser::parse_file() {
             advance();
         }
         skip_semis();
+    }
+    if (!import_aliases.empty()) {
+        for (auto i = first_expression; i < ctx_.exprs.size(); ++i) {
+            auto* name = std::get_if<IdentExpr>(&ctx_.exprs.get(static_cast<uint32_t>(i)).kind);
+            if (!name || name->path.empty()) continue;
+            if (const auto alias = import_aliases.find(name->path.front()); alias != import_aliases.end())
+                name->imported_path = alias->second;
+        }
     }
     return file;
 }
