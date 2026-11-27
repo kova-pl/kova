@@ -223,6 +223,12 @@ struct Gtk4NativeHost::Impl {
         std::array<Spring, 9> springs;
         bool has_composite = false;
         TextMeasurement native_text_measurement;
+
+        [[nodiscard]] Composite presented_composite() const {
+            std::array<float, 9> fields{};
+            for (size_t i = 0; i < fields.size(); ++i) fields[i] = springs[i].value;
+            return composite_from_fields(fields);
+        }
     };
 
     explicit Impl(Viewport initial) : view_size(initial) {
@@ -248,10 +254,14 @@ struct Gtk4NativeHost::Impl {
     void advance_clock(int64_t elapsed_ns) {
         if (elapsed_ns < 0) throw std::invalid_argument("negative GTK4 frame interval");
         pending_frame_ns += elapsed_ns;
+        if (pending_frame_ns < kFrameNanoseconds) return;
         while (pending_frame_ns >= kFrameNanoseconds) {
             pending_frame_ns -= kFrameNanoseconds;
             step_all_springs();
         }
+#if defined(KEEL_HAVE_GTK4)
+        native_sync_composites();
+#endif
     }
 
     [[nodiscard]] NodeState& require(NodeId id) {
@@ -739,7 +749,6 @@ struct Gtk4NativeHost::Impl {
         const int64_t elapsed = std::max<int64_t>(0, now - self.last_tick_microseconds);
         self.last_tick_microseconds = now;
         self.advance_clock(elapsed * 1000);
-        self.native_sync_composites();
         return G_SOURCE_CONTINUE;
     }
 
@@ -872,6 +881,30 @@ struct Gtk4NativeHost::Impl {
         return gtk_snapshot_free_to_node(snapshot);
     }
 
+    void native_apply_presented_composite(NodeId id, const Composite& composite) {
+        GtkWidget* widget = native_nodes.at(id).widget;
+        gtk_widget_set_opacity(widget, std::clamp(static_cast<double>(composite.opacity), 0.0, 1.0));
+
+        auto* parent = GTK_FIXED(gtk_widget_get_parent(widget));
+        const auto& bounds = require(id).node.bounds;
+        // GtkFixed stores layout placement and the child transform in the same
+        // slot. Compose both around the child's local origin.
+        const float x = bounds.x + composite.tx;
+        const float y = bounds.y + composite.ty;
+        if (composite.a == 1 && composite.b == 0 && composite.c == 0 && composite.d == 1) {
+            if (x == 0 && y == 0) gtk_fixed_set_child_transform(parent, widget, nullptr);
+            else gtk_fixed_move(parent, widget, x, y);
+            return;
+        }
+
+        graphene_matrix_t matrix;
+        graphene_matrix_init_from_2d(&matrix, composite.a, composite.b, composite.c,
+                                     composite.d, x, y);
+        GskTransform* transform = gsk_transform_matrix(nullptr, &matrix);
+        gtk_fixed_set_child_transform(parent, widget, transform);
+        gsk_transform_unref(transform);
+    }
+
     void native_sync_node(NodeId id) {
         auto& state = require(id);
         const auto found = native_nodes.find(id);
@@ -888,8 +921,6 @@ struct Gtk4NativeHost::Impl {
         }
         if (bounds_dirty.contains(id)) {
             const auto& bounds = state.node.bounds;
-            auto* parent = gtk_widget_get_parent(widget);
-            gtk_fixed_move(GTK_FIXED(parent), widget, bounds.x, bounds.y);
             gtk_widget_set_size_request(widget, pixel_extent(bounds.w), pixel_extent(bounds.h));
         }
         if (paint_dirty.contains(id)) gtk_widget_queue_draw(widget);
@@ -900,13 +931,9 @@ struct Gtk4NativeHost::Impl {
                 state.native_text_measurement = native_measure(widget, state.node);
             }
         }
-        if (!composite_dirty.contains(id)) return;
-        const auto presented = composite_from_fields({
-            state.springs[0].value, state.springs[1].value, state.springs[2].value,
-            state.springs[3].value, state.springs[4].value, state.springs[5].value,
-            state.springs[6].value, state.springs[7].value, state.springs[8].value,
-        });
-        gtk_widget_set_opacity(widget, std::clamp(static_cast<double>(presented.opacity), 0.0, 1.0));
+        if (!composite_dirty.contains(id) && !bounds_dirty.contains(id)) return;
+        const auto presented = state.presented_composite();
+        native_apply_presented_composite(id, presented);
         if (state.node.primitive == PrimitiveKind::Scroll ||
             state.node.primitive == PrimitiveKind::VirtualList) {
             gtk_adjustment_set_value(gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(widget)),
@@ -918,20 +945,10 @@ struct Gtk4NativeHost::Impl {
 
     void native_sync_composites() {
         if (!native_initialized) return;
-        for (const auto& [id, state] : nodes) {
-            (void)state;
-            const auto found = native_nodes.find(id);
-            if (found == native_nodes.end() || !found->second.widget) continue;
-            const auto& node_state = require(id);
-            const auto composite = composite_from_fields({
-                node_state.springs[0].value, node_state.springs[1].value, node_state.springs[2].value,
-                node_state.springs[3].value, node_state.springs[4].value, node_state.springs[5].value,
-                node_state.springs[6].value, node_state.springs[7].value, node_state.springs[8].value,
-            });
-            gtk_widget_set_opacity(
-                found->second.widget, std::clamp(static_cast<double>(composite.opacity), 0.0, 1.0));
+        for (const auto& [id, native] : native_nodes) {
+            (void)native;
+            native_apply_presented_composite(id, require(id).presented_composite());
         }
-        gtk_widget_queue_draw(native_root_widget);
     }
 
     void native_sync_layers() {
@@ -1159,13 +1176,15 @@ void Gtk4NativeHost::advance_frame_clock(std::chrono::nanoseconds elapsed) {
     impl_->advance_clock(elapsed.count());
 }
 
-void Gtk4NativeHost::step_frame_clock() { impl_->step_all_springs(); }
+void Gtk4NativeHost::step_frame_clock() {
+    impl_->step_all_springs();
+#if defined(KEEL_HAVE_GTK4)
+    impl_->native_sync_composites();
+#endif
+}
 
 Composite Gtk4NativeHost::presented_composite(NodeId id) const {
-    const auto& state = impl_->require(id);
-    std::array<float, 9> fields{};
-    for (size_t i = 0; i < fields.size(); ++i) fields[i] = state.springs[i].value;
-    return composite_from_fields(fields);
+    return impl_->require(id).presented_composite();
 }
 
 bool Gtk4NativeHost::springs_animating() const noexcept {

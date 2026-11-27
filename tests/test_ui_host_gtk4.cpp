@@ -290,6 +290,55 @@ void test_all_primitives_and_parity() {
         host.apply(text_batch.seal());
         check(std::string_view(gtk_editable_get_text(entry)) == "from model",
               "SetText did not update the GtkEntry");
+        const auto update_composite = [&](NodeId id, const Composite& composite) {
+            FrameArena batch(1024);
+            KeelMountOp op{};
+            op.opcode = KEEL_MOUNT_SET_COMPOSITE;
+            op.node_id = id;
+            op.payload.composite = composite;
+            batch.push(op);
+            host.apply(batch.seal());
+        };
+
+        auto* widget = GTK_WIDGET(entry);
+        const auto check_transform = [&](const Composite& expected) {
+            graphene_matrix_t matrix;
+            auto* transform = gtk_fixed_get_child_transform(parent, widget);
+            gsk_transform_to_matrix(transform, &matrix);
+            double a = 0, b = 0, c = 0, d = 0, tx = 0, ty = 0;
+            check(graphene_matrix_to_2d(&matrix, &a, &b, &c, &d, &tx, &ty),
+                  "GtkEntry child transform was not affine");
+            check(close(a, expected.a) && close(b, expected.b) &&
+                      close(c, expected.c) && close(d, expected.d) &&
+                      close(tx, 12 + expected.tx) && close(ty, 26 + expected.ty),
+                  "GtkEntry child transform did not match the presented composite");
+        };
+        const auto initial = host.presented_composite(input);
+        check_transform(initial);
+        const Composite target{1.5f, 0.25f, -0.5f, 0.75f, 30, 15, 1, 0, 0};
+        update_composite(input, target);
+        check_transform(host.presented_composite(input));
+        host.advance_frame_clock(std::chrono::milliseconds(100));
+        const auto animated = host.presented_composite(input);
+        check(animated.tx > initial.tx && animated.tx < target.tx,
+              "GtkEntry translation spring did not advance");
+        check_transform(animated);
+        host.step_frame_clock();
+        check_transform(host.presented_composite(input));
+
+        const Composite identity{1, 0, 0, 1, 0, 0, 1, 0, 0};
+        update_composite(input, identity);
+        host.advance_frame_clock(std::chrono::seconds(3));
+        check_transform(identity);
+        widget = host.native_widget(root);
+        update_composite(root, target);
+        host.advance_frame_clock(std::chrono::seconds(3));
+        check(gtk_fixed_get_child_transform(GTK_FIXED(host.native_root()), widget) != nullptr,
+              "root transform was not applied");
+        update_composite(root, identity);
+        host.advance_frame_clock(std::chrono::seconds(3));
+        check(gtk_fixed_get_child_transform(GTK_FIXED(host.native_root()), widget) == nullptr,
+              "identity transform was not cleared");
         host.shutdown_native();
     } else {
         std::cout << "GTK4 native widgets skipped: " << native_error << '\n';
