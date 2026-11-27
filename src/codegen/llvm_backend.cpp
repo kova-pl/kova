@@ -258,7 +258,7 @@ public:
         : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx), release_opt_(release_opt),
           internalize_(internalize), shared_library_(shared_library), verify_llvm_(verify_llvm),
           shard_index_(shard_index),
-          shard_count_(shard_count), locations_(locations) {
+          shard_count_(shard_count), locations_(locations), contracts_(contracts) {
         if (release_opt) {
             const std::unordered_set<std::string> no_private_traits;
             devirt_ = ir::analyze_context_devirt(mod_, shared_library_,
@@ -318,6 +318,7 @@ private:
     int shard_index_;
     int shard_count_;
     const KirSourceLocationTable* locations_ = nullptr;
+    const KirModuleContracts* contracts_;
     std::unique_ptr<llvm::Module> llvm_mod_;
     std::unique_ptr<llvm::DIBuilder> dib_;
     llvm::DICompileUnit* di_cu_ = nullptr;
@@ -1270,6 +1271,12 @@ private:
             if (std::ranges::any_of(borrowed, [](auto type) { return type != sema::kInvalidType; }))
                 borrowed_functions_.emplace(lfn, std::move(borrowed));
             function_annotations(*lfn, fn);
+            if (contracts_) {
+                if (const auto effect = contracts_->may_suspend.find(fn.name); effect != contracts_->may_suspend.end()) {
+                    if (effect->second) lfn->addFnAttr(kMaySuspend, fn.name);
+                    else lfn->addFnAttr(kNoSuspend);
+                }
+            }
             fn_map_[fn.name] = lfn;
             if (!fn.export_symbol.empty()) emit_c_export(fn, lfn);
         }
@@ -4235,11 +4242,15 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     pb.registerFunctionAnalyses(fam);
     pb.registerLoopAnalyses(lam);
     pb.crossRegisterProxies(lam, fam, cgam, mam);
-    if (coro_mode_enables_stackless(coro_mode, opt_level, release_opt) &&
-        !run_stackless_coro_lowering(*module, error_out)) {
+    const bool legacy_stackless = coro_mode_enables_stackless(coro_mode, opt_level, release_opt);
+    const bool has_effect_contracts = contracts && !contracts->may_suspend.empty();
+    if (has_effect_contracts && effective_coro_mode(coro_mode) == CoroMode::Stackful &&
+        std::ranges::any_of(contracts->may_suspend, [](const auto& entry) { return entry.second; })) {
+        error_out = "KIR may_suspend contracts require stackless lowering";
         return nullptr;
     }
-    if (coro_mode_enables_stackless(coro_mode, opt_level, release_opt)) {
+    if (legacy_stackless || has_effect_contracts) {
+        if (!run_stackless_coro_lowering(*module, legacy_stackless, error_out)) return nullptr;
         run_coroutine_passes(*module, mam);
     }
     auto pipeline = optimized ? pb.buildPerModuleDefaultPipeline(level) : pb.buildO0DefaultPipeline(level);
@@ -5054,6 +5065,12 @@ public:
             line.word();
             apply_attribute(line);
         }
+        for (const auto& fn : mod_.functions) {
+            const auto effect = suspension_contracts_.find(fn.name);
+            if (effect != suspension_contracts_.end() && effect->second && !fn.export_symbol.empty())
+                throw KirError{"may_suspend function " + fn.name + " already has a stackless export"};
+        }
+        if (source_) source_->contracts.may_suspend = std::move(suspension_contracts_);
         validate_aggregate_layouts();
         for (const auto i : vtables) {
             auto line = line_at(i);
@@ -5237,6 +5254,7 @@ private:
     std::unordered_map<uint64_t, Type> context_types_;
     std::unordered_map<std::string, uint64_t> context_aliases_;
     std::unordered_map<std::string, bool> trait_visibility_;
+    std::unordered_map<std::string, bool> suspension_contracts_;
     bool has_package_ = false;
     std::unordered_map<Type, sema::FixedArraySem> c_arrays_;
     bool legacy_ = false;
@@ -5580,6 +5598,9 @@ private:
                 if (fn.hot || fn.cold) line.fail("conflicting temperature attributes");
                 fn.hot = attribute == "hot";
                 fn.cold = !fn.hot;
+            } else if (attribute == "may_suspend" || attribute == "no_suspend") {
+                if (!suspension_contracts_.emplace(name, attribute == "may_suspend").second)
+                    line.fail("duplicate suspension contract " + name);
             } else if (attribute == "borrow_mut_self") {
                 if (fn.is_extern || fn.borrow_mut_self || !fn.export_symbol.empty() || fn.params.empty() ||
                     !as<sema::StructTypeSem>(fn.params[0].type)) line.fail("invalid borrowed receiver ABI");
@@ -7707,7 +7728,7 @@ std::vector<CguShard> partition_ir_module(const ir::IrModule& module, const KirM
 
 std::string cgu_key_material(const CguShard& shard, bool has_locations,
                              const CodegenOptions& opts) {
-    std::string material = "keel-cgu-v5\n";
+    std::string material = "keel-cgu-v6\n";
     material += "compiler=keelc-0.1\n";
     material += std::string("llvm=") + LLVM_VERSION_STRING + "\n";
     material += "triple=" + normalized_target(opts.target_triple).str() + "\n";
@@ -8148,10 +8169,8 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
         const std::string_view mode(value);
         opts.enable_cgu_cache = mode != "0" && mode != "false" && mode != "off";
     }
-    // Stackless lowering is a whole-program analysis: spawn roots and their
-    // suspendable helper subgraphs must be visible in the same module. Shards
-    // would split a trampoline from its helpers and silently leave the spawn on
-    // the stackful path, so disable sharding whenever stackless is enabled.
+    // Legacy spawn discovery still needs its unannotated call graph. KIR
+    // suspension contracts can lower across shards at O0.
     const bool stackless_enabled =
         coro_mode_enables_stackless(opts.coro_mode, opts.opt_level, opts.release_opt);
 

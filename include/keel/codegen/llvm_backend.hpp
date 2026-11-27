@@ -34,6 +34,8 @@ enum class CoroMode { Auto, Stackful, Stackless };
 // Contracts supplied by separately compiled KIR packages.
 struct KirModuleContracts {
     std::unordered_set<std::string> private_traits;
+    // KIR uses ATTR fn <name> may_suspend or no_suspend for both definitions and imports.
+    std::unordered_map<std::string, bool> may_suspend;
 };
 
 struct CodegenOptions {

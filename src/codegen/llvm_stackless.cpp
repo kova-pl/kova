@@ -155,6 +155,7 @@ struct Sink {
     Module& module;
     LLVMContext& ctx;
     PointerType* ptr_ty;
+    IntegerType* word_ty;
     IntegerType* i64_ty;
     IntegerType* i32_ty;
     IntegerType* i8_ty;
@@ -167,6 +168,8 @@ struct Sink {
     Function* coro_end = nullptr;
     FunctionCallee frame_alloc;
     FunctionCallee frame_free;
+    FunctionCallee slab_alloc;
+    FunctionCallee slab_free;
     FunctionCallee frame_push;
     FunctionCallee frame_pop;
     FunctionCallee set_point;
@@ -188,19 +191,23 @@ struct Sink {
         : module(mod),
           ctx(mod.getContext()),
           ptr_ty(PointerType::get(mod.getContext(), 0)),
+          word_ty(mod.getDataLayout().getIntPtrType(mod.getContext())),
           i64_ty(Type::getInt64Ty(mod.getContext())),
           i32_ty(Type::getInt32Ty(mod.getContext())),
           i8_ty(Type::getInt8Ty(mod.getContext())),
           token_ty(Type::getTokenTy(mod.getContext())),
           header_ty(StructType::get(mod.getContext(), {ptr_ty, ptr_ty, i32_ty, i32_ty})) {
         coro_id = Intrinsic::getOrInsertDeclaration(&module, Intrinsic::coro_id);
-        coro_size = Intrinsic::getOrInsertDeclaration(&module, Intrinsic::coro_size, {i64_ty});
+        coro_size = Intrinsic::getOrInsertDeclaration(&module, Intrinsic::coro_size, {word_ty});
         coro_begin = Intrinsic::getOrInsertDeclaration(&module, Intrinsic::coro_begin);
         coro_suspend = Intrinsic::getOrInsertDeclaration(&module, Intrinsic::coro_suspend);
         coro_end = Intrinsic::getOrInsertDeclaration(&module, Intrinsic::coro_end);
-        frame_alloc = module.getOrInsertFunction("keel_async_frame_alloc", ptr_ty, i64_ty);
+        frame_alloc = module.getOrInsertFunction("keel_async_frame_alloc", ptr_ty, word_ty);
         frame_free = module.getOrInsertFunction("keel_async_frame_free", Type::getVoidTy(ctx),
-                                                ptr_ty, i64_ty);
+                                                ptr_ty, word_ty);
+        slab_alloc = module.getOrInsertFunction("keel_async_slab_alloc", ptr_ty, ptr_ty, word_ty);
+        slab_free = module.getOrInsertFunction("keel_async_slab_free", Type::getVoidTy(ctx),
+                                               ptr_ty, ptr_ty, word_ty);
         frame_push = module.getOrInsertFunction("keel_async_frame_push", Type::getVoidTy(ctx),
                                                 ptr_ty, ptr_ty, i32_ty);
         frame_pop = module.getOrInsertFunction("keel_async_frame_pop", Type::getVoidTy(ctx), ptr_ty);
@@ -241,11 +248,16 @@ struct Sink {
 
 struct Analysis {
     DenseSet<Function*> may_suspend;
+    DenseSet<Function*> requires_poll;
     DenseMap<Function*, SmallVector<Function*, 16>> direct_callees;
 };
 
 void analyze_module(Module& module, Analysis& analysis) {
     for (Function& fn : module) {
+        if (fn.hasFnAttribute(kMaySuspend)) {
+            analysis.may_suspend.insert(&fn);
+            analysis.requires_poll.insert(&fn);
+        }
         if (fn.isDeclaration()) continue;
         for (Instruction& inst : instructions(fn)) {
             auto* call = dyn_cast<CallBase>(&inst);
@@ -259,13 +271,12 @@ void analyze_module(Module& module, Analysis& analysis) {
     while (changed) {
         changed = false;
         for (Function& fn : module) {
-            if (fn.isDeclaration() || analysis.may_suspend.contains(&fn)) continue;
+            if (fn.isDeclaration()) continue;
             for (Function* callee : analysis.direct_callees.lookup(&fn)) {
-                if (is_primitive_name(callee->getName()) || analysis.may_suspend.contains(callee)) {
-                    analysis.may_suspend.insert(&fn);
-                    changed = true;
-                    break;
-                }
+                if (is_primitive_name(callee->getName()) || analysis.may_suspend.contains(callee))
+                    changed |= analysis.may_suspend.insert(&fn).second;
+                if (analysis.requires_poll.contains(callee))
+                    changed |= analysis.requires_poll.insert(&fn).second;
             }
         }
     }
@@ -312,7 +323,8 @@ bool collect_root_subgraph(Function* root, const Analysis& analysis,
                 reason = "blocking callee `" + callee->getName().str() + "` requires stackful fallback";
                 return false;
             }
-            if (callee->isDeclaration() && !is_allowed_external(callee->getName())) {
+            if (callee->isDeclaration() && !callee->hasFnAttribute(kMaySuspend) &&
+                !callee->hasFnAttribute(kNoSuspend) && !is_allowed_external(callee->getName())) {
                 reason = "external callee `" + callee->getName().str() +
                          "` has no proven non-blocking contract";
                 return false;
@@ -346,6 +358,8 @@ struct CloneContext {
     Sink& sink;
     Function* original;
     Function* clone;
+    Value* slab;
+    Value* context_frame;
     Value* handle;
     Value* memory;
     Value* size;
@@ -431,7 +445,7 @@ void rewrite_primitive(CallInst* call, CloneContext& ctx) {
 }
 
 void rewrite_nested_call(CallInst* call, Function* original_callee, Function* child,
-                         CloneContext& ctx) {
+                         bool child_has_slab, CloneContext& ctx) {
     Sink& sink = ctx.sink;
     LLVMContext& ctx_llvm = sink.ctx;
     const std::string prefix = "sl.await." + original_callee->getName().str();
@@ -448,7 +462,8 @@ void rewrite_nested_call(CallInst* call, Function* original_callee, Function* ch
 
     IRBuilder<> builder(try_block);
     SmallVector<Value*, 8> args;
-    for (unsigned i = 0; i < call->arg_size(); ++i) args.push_back(call->getArgOperand(i));
+    if (child_has_slab) args.append({ctx.slab, ctx.context_frame});
+    args.append(call->arg_begin(), call->arg_end());
     if (return_slot) args.push_back(return_slot);
     Value* child_handle = builder.CreateCall(child, args);
     builder.CreateStore(child_handle, child_slot);
@@ -483,10 +498,11 @@ void rewrite_nested_call(CallInst* call, Function* original_callee, Function* ch
     call->eraseFromParent();
 }
 
-CloneContext create_clone(Function* original, Sink& sink) {
+CloneContext create_clone(Function* original, Sink& sink, bool explicit_slab) {
     LLVMContext& ctx = sink.ctx;
-    SmallVector<Type*, 8> params(original->getFunctionType()->params().begin(),
-                                 original->getFunctionType()->params().end());
+    SmallVector<Type*, 8> params;
+    if (explicit_slab) params.append({sink.ptr_ty, sink.ptr_ty});
+    params.append(original->getFunctionType()->params().begin(), original->getFunctionType()->params().end());
     const bool has_out = !original->getReturnType()->isVoidTy();
     if (has_out) params.push_back(sink.ptr_ty);
     FunctionType* type = FunctionType::get(sink.ptr_ty, params, false);
@@ -496,7 +512,8 @@ CloneContext create_clone(Function* original, Sink& sink) {
     clone->setCallingConv(original->getCallingConv());
 
     ValueToValueMapTy vmap;
-    for (unsigned i = 0; i < original->arg_size(); ++i) vmap[original->getArg(i)] = clone->getArg(i);
+    for (unsigned i = 0; i < original->arg_size(); ++i)
+        vmap[original->getArg(i)] = clone->getArg(i + (explicit_slab ? 2 : 0));
     SmallVector<ReturnInst*, 8> returns;
     CloneFunctionInto(clone, original, vmap, CloneFunctionChangeType::LocalChangesOnly, returns);
     // CloneFunctionInto re-applies the source attributes, linkage and
@@ -507,6 +524,13 @@ CloneContext create_clone(Function* original, Sink& sink) {
     clone->setVisibility(GlobalValue::DefaultVisibility);
     clone->removeFnAttr(Attribute::OptimizeNone);
     clone->removeFnAttr(Attribute::NoInline);
+    if (explicit_slab) {
+        const auto attributes = original->getAttributes();
+        SmallVector<AttributeSet, 8> params(clone->arg_size());
+        for (unsigned i = 0; i < original->arg_size(); ++i) params[i + 2] = attributes.getParamAttrs(i);
+        clone->setAttributes(AttributeList::get(ctx, attributes.getFnAttrs(), {}, params));
+    }
+    clone->removeFnAttr(kMaySuspend);
     clone->addFnAttr(Attribute::PresplitCoroutine);
     stripDebugInfo(*clone);
 
@@ -533,11 +557,31 @@ CloneContext create_clone(Function* original, Sink& sink) {
     AllocaInst* header = builder.CreateAlloca(sink.header_ty, nullptr, "sl.hdr");
     Value* id = builder.CreateCall(sink.coro_id, {builder.getInt32(0), null_ptr, null_ptr, null_ptr});
     Value* size = builder.CreateCall(sink.coro_size, {});
-    Value* memory = builder.CreateCall(sink.frame_alloc, {size});
+    Value* slab = explicit_slab ? static_cast<Value*>(clone->getArg(0)) : null_ptr;
+    Value* context_frame = explicit_slab ? static_cast<Value*>(clone->getArg(1)) : null_ptr;
+    Value* memory = nullptr;
+    if (explicit_slab) {
+        auto* implicit = BasicBlock::Create(ctx, "sl.alloc.current", clone);
+        auto* supplied = BasicBlock::Create(ctx, "sl.alloc.slab", clone);
+        auto* merge = BasicBlock::Create(ctx, "sl.alloc.done", clone);
+        builder.CreateCondBr(builder.CreateIsNull(slab), implicit, supplied);
+        IRBuilder<> implicit_builder(implicit), supplied_builder(supplied);
+        auto* a = implicit_builder.CreateCall(sink.frame_alloc, {size});
+        implicit_builder.CreateBr(merge);
+        auto* b = supplied_builder.CreateCall(sink.slab_alloc, {slab, size});
+        supplied_builder.CreateBr(merge);
+        builder.SetInsertPoint(merge);
+        auto* selected = builder.CreatePHI(sink.ptr_ty, 2);
+        selected->addIncoming(a, implicit);
+        selected->addIncoming(b, supplied);
+        memory = selected;
+    } else {
+        memory = builder.CreateCall(sink.frame_alloc, {size});
+    }
     Value* handle = builder.CreateCall(sink.coro_begin, {id, memory});
     GlobalVariable* name_global = sink.function_name(original->getName());
     builder.CreateCall(sink.frame_push,
-                       {header, name_global, builder.CreateTrunc(size, sink.i32_ty)});
+                       {header, name_global, builder.CreateZExtOrTrunc(size, sink.i32_ty)});
     Value* initial = builder.CreateCall(
         sink.coro_suspend, {ConstantTokenNone::get(ctx), builder.getFalse()});
     // The ramp function branches on `-1` for the initial suspend; that path
@@ -548,8 +592,20 @@ CloneContext create_clone(Function* original, Sink& sink) {
 
     IRBuilder<> cleanup_builder(cleanup);
     cleanup_builder.CreateCall(sink.frame_pop, {header});
-    cleanup_builder.CreateCall(sink.frame_free, {memory, size});
-    cleanup_builder.CreateBr(suspend);
+    if (explicit_slab) {
+        auto* implicit = BasicBlock::Create(ctx, "sl.free.current", clone);
+        auto* supplied = BasicBlock::Create(ctx, "sl.free.slab", clone);
+        cleanup_builder.CreateCondBr(cleanup_builder.CreateIsNull(slab), implicit, supplied);
+        cleanup_builder.SetInsertPoint(implicit);
+        cleanup_builder.CreateCall(sink.frame_free, {memory, size});
+        cleanup_builder.CreateBr(suspend);
+        cleanup_builder.SetInsertPoint(supplied);
+        cleanup_builder.CreateCall(sink.slab_free, {slab, memory, size});
+        cleanup_builder.CreateBr(suspend);
+    } else {
+        cleanup_builder.CreateCall(sink.frame_free, {memory, size});
+        cleanup_builder.CreateBr(suspend);
+    }
 
     IRBuilder<> suspend_builder(suspend);
     suspend_builder.CreateCall(sink.coro_end,
@@ -578,8 +634,106 @@ CloneContext create_clone(Function* original, Sink& sink) {
     dead_builder.CreateUnreachable();
 
     auto* prologue = cast<Instruction>(id);
-    return CloneContext{sink, original, clone, handle, memory, size, header, prologue, body,
+    return CloneContext{sink, original, clone, slab, context_frame, handle, memory, size, header, prologue, body,
                         cleanup, suspend, 0, has_out, out_arg};
+}
+
+StructType* poll_slot_type(Function& original, Sink& sink) {
+    SmallVector<Type*, 2> fields{sink.ptr_ty};
+    if (!original.getReturnType()->isVoidTy()) fields.push_back(original.getReturnType());
+    return StructType::get(sink.ctx, fields);
+}
+
+Function* declare_poll(Function& original, Sink& sink, std::string& error_out) {
+    SmallVector<Type*, 8> params{sink.ptr_ty, sink.ptr_ty};
+    params.append(original.getFunctionType()->params().begin(), original.getFunctionType()->params().end());
+    params.push_back(sink.ptr_ty);
+    auto* signature = FunctionType::get(sink.i32_ty, params, false);
+    const auto name = "keel_sl_fn_" + original.getFnAttribute(kMaySuspend).getValueAsString().str();
+    if (sink.module.getNamedValue(name)) {
+        error_out = "duplicate stackless poll symbol " + name;
+        return nullptr;
+    }
+    auto* poll = Function::Create(signature, GlobalValue::ExternalLinkage, name, &sink.module);
+    poll->addFnAttr(Attribute::NoUnwind);
+    return poll;
+}
+
+void define_poll(Function& poll, CloneContext& lowered) {
+    auto& sink = lowered.sink;
+    auto* slot_type = poll_slot_type(*lowered.original, sink);
+    auto* slot = poll.getArg(poll.arg_size() - 1);
+    auto* start = BasicBlock::Create(sink.ctx, "entry", &poll);
+    auto* create = BasicBlock::Create(sink.ctx, "start", &poll);
+    auto* step = BasicBlock::Create(sink.ctx, "step", &poll);
+    auto* ready = BasicBlock::Create(sink.ctx, "ready", &poll);
+    auto* pending = BasicBlock::Create(sink.ctx, "pending", &poll);
+    IRBuilder<> builder(start);
+    auto* state = builder.CreateStructGEP(slot_type, slot, 0);
+    auto* existing = builder.CreateLoad(sink.ptr_ty, state);
+    builder.CreateCondBr(builder.CreateIsNull(existing), create, step);
+
+    builder.SetInsertPoint(create);
+    SmallVector<Value*, 8> args;
+    for (auto& arg : poll.args()) {
+        if (&arg != slot) args.push_back(&arg);
+    }
+    if (lowered.has_out) args.push_back(builder.CreateStructGEP(slot_type, slot, 1));
+    auto* fresh = builder.CreateCall(lowered.clone, args);
+    builder.CreateStore(fresh, state);
+    builder.CreateBr(step);
+
+    builder.SetInsertPoint(step);
+    auto* handle = builder.CreatePHI(sink.ptr_ty, 2);
+    handle->addIncoming(existing, start);
+    handle->addIncoming(fresh, create);
+    auto* status = builder.CreateCall(sink.coro_step, {handle});
+    builder.CreateCondBr(builder.CreateIsNull(status), ready, pending);
+
+    builder.SetInsertPoint(ready);
+    builder.CreateCall(sink.coro_destroy, {handle});
+    builder.CreateStore(ConstantPointerNull::get(sink.ptr_ty), state);
+    builder.CreateRet(builder.getInt32(0));
+    builder.SetInsertPoint(pending);
+    builder.CreateRet(builder.getInt32(1));
+}
+
+void rewrite_poll_call(CallInst* call, Function& original, Function* poll, CloneContext& ctx) {
+    auto& sink = ctx.sink;
+    const auto prefix = "sl.poll." + original.getName().str();
+    auto [start, cont] = split_around_call(call, prefix);
+    auto* layout = poll_slot_type(original, sink);
+    IRBuilder<> allocas(ctx.prologue->getParent(), ctx.prologue->getIterator());
+    auto* slot = allocas.CreateAlloca(layout, nullptr, "sl.call");
+    auto* step = BasicBlock::Create(sink.ctx, prefix + ".step", ctx.clone);
+    auto* pending = BasicBlock::Create(sink.ctx, prefix + ".pending", ctx.clone);
+    auto* cancel = BasicBlock::Create(sink.ctx, prefix + ".cancel", ctx.clone);
+    IRBuilder<> builder(start);
+    auto* state = builder.CreateStructGEP(layout, slot, 0);
+    builder.CreateStore(ConstantPointerNull::get(sink.ptr_ty), state);
+    builder.CreateBr(step);
+
+    builder.SetInsertPoint(step);
+    SmallVector<Value*, 8> args{ctx.slab, ctx.context_frame};
+    args.append(call->arg_begin(), call->arg_end());
+    args.push_back(slot);
+    auto* status = builder.CreateCall(poll, args);
+    builder.CreateCondBr(builder.CreateIsNull(status), cont, pending);
+
+    builder.SetInsertPoint(cancel);
+    builder.CreateCall(sink.coro_destroy, {builder.CreateLoad(sink.ptr_ty, state)});
+    builder.CreateBr(ctx.cleanup);
+
+    builder.SetInsertPoint(pending);
+    builder.CreateCall(sink.set_point, {ctx.header, builder.getInt32(ctx.next_point())});
+    emit_suspend_switch(builder, sink.coro_suspend, ctx.suspend, cancel, step);
+
+    if (!call->getType()->isVoidTy()) {
+        builder.SetInsertPoint(call);
+        auto* result = builder.CreateLoad(call->getType(), builder.CreateStructGEP(layout, slot, 1));
+        call->replaceAllUsesWith(result);
+    }
+    call->eraseFromParent();
 }
 
 void rewrite_spawn_calls(Module& module, const DenseMap<Function*, Function*>& clones, Sink& sink) {
@@ -602,9 +756,12 @@ void rewrite_spawn_calls(Module& module, const DenseMap<Function*, Function*>& c
         auto replacement = clones.find(function);
         if (replacement == clones.end()) continue;
         IRBuilder<> builder(call);
+        auto* entry = replacement->second;
+        // A spawn trampoline always retains the legacy one-argument ramp.
+        if (entry->arg_size() != 1) continue;
         Value* rewritten = builder.CreateCall(
             sink.spawn_stackless,
-            {call->getArgOperand(0), replacement->second, call->getArgOperand(2)});
+            {call->getArgOperand(0), entry, call->getArgOperand(2)});
         call->replaceAllUsesWith(rewritten);
         call->eraseFromParent();
     }
@@ -612,42 +769,61 @@ void rewrite_spawn_calls(Module& module, const DenseMap<Function*, Function*>& c
 
 }  // namespace
 
-bool run_stackless_coro_lowering(Module& module, std::string& error_out) {
+bool run_stackless_coro_lowering(llvm::Module& module, bool legacy_spawn, std::string& error_out) {
     Analysis analysis;
     analyze_module(module, analysis);
-
-    SmallVector<Function*, 16> spawn_roots;
-    DenseSet<Function*> planned;
+    SmallVector<Function*, 16> annotated, spawn_roots;
+    DenseSet<Function*> seen_spawn;
     for (Function& fn : module) {
-        if (fn.isDeclaration()) continue;
+        if (fn.hasFnAttribute(kMaySuspend)) annotated.push_back(&fn);
+        if (fn.hasFnAttribute(kNoSuspend) && analysis.may_suspend.contains(&fn)) {
+            error_out = "no_suspend function " + fn.getName().str() + " can suspend";
+            return false;
+        }
+        if (!legacy_spawn || fn.isDeclaration()) continue;
         for (Instruction& inst : instructions(fn)) {
             auto* call = dyn_cast<CallInst>(&inst);
             if (!call) continue;
             Function* callee = direct_callee(call);
             if (!callee || callee->getName() != kSpawnNative || call->arg_size() != 3) continue;
-            Value* trampoline = call->getArgOperand(1)->stripPointerCasts();
-            auto* root = dyn_cast<Function>(trampoline);
-            if (root && planned.insert(root).second) spawn_roots.push_back(root);
+            auto* root = dyn_cast<Function>(call->getArgOperand(1)->stripPointerCasts());
+            if (root && seen_spawn.insert(root).second) spawn_roots.push_back(root);
         }
     }
-    if (spawn_roots.empty()) return true;
+    if (annotated.empty() && spawn_roots.empty()) return true;
 
     Sink sink(module);
-    DenseMap<Function*, Function*> clones;
+    DenseMap<Function*, Function*> polls, clones;
+    DenseSet<Function*> explicit_slab;
     SmallVector<Function*, 32> ordered;
-    for (Function* root : spawn_roots) {
+    const auto plan = [&](Function* root, bool required) {
         SmallPtrSet<Function*, 32> reachable;
         std::string reason;
         if (!collect_root_subgraph(root, analysis, reachable, reason)) {
-            continue;
+            if (required) error_out = "cannot lower " + root->getName().str() + " to stackless ABI: " + reason;
+            return !required;
         }
-        for (Function* fn : reachable) {
-            if (fn == root || analysis.may_suspend.contains(fn)) {
-                if (clones.find(fn) == clones.end()) {
-                    clones[fn] = nullptr;
-                    ordered.push_back(fn);
-                }
-            }
+        // Use module order to keep generated symbols deterministic.
+        for (Function& fn : module) {
+            if (!reachable.contains(&fn) || (&fn != root && !analysis.may_suspend.contains(&fn))) continue;
+            if (required) explicit_slab.insert(&fn);
+            if (clones.try_emplace(&fn, nullptr).second) ordered.push_back(&fn);
+        }
+        return true;
+    };
+    for (Function* fn : annotated) {
+        auto* poll = declare_poll(*fn, sink, error_out);
+        if (!poll) return false;
+        polls[fn] = poll;
+        if (!fn->isDeclaration() && !plan(fn, true)) return false;
+    }
+    for (Function* root : spawn_roots) {
+        if (!plan(root, false)) return false;
+    }
+    for (Function& fn : module) {
+        if (analysis.requires_poll.contains(&fn) && !fn.isDeclaration() && !clones.contains(&fn)) {
+            error_out = "stackless call in " + fn.getName().str() + " requires a may_suspend contract";
+            return false;
         }
     }
     if (ordered.empty()) return true;
@@ -655,7 +831,7 @@ bool run_stackless_coro_lowering(Module& module, std::string& error_out) {
     std::vector<CloneContext> contexts;
     contexts.reserve(ordered.size());
     for (Function* original : ordered) {
-        CloneContext context = create_clone(original, sink);
+        CloneContext context = create_clone(original, sink, explicit_slab.contains(original));
         clones[original] = context.clone;
         contexts.push_back(context);
     }
@@ -668,18 +844,32 @@ bool run_stackless_coro_lowering(Module& module, std::string& error_out) {
         for (CallInst* call : calls) {
             Function* callee = direct_callee(call);
             if (!callee) continue;
-            if (is_primitive_name(callee->getName())) {
+            if (const auto poll = polls.find(callee); poll != polls.end()) {
+                rewrite_poll_call(call, *callee, poll->second, context);
+            } else if (is_primitive_name(callee->getName())) {
                 rewrite_primitive(call, context);
-                continue;
-            }
-            auto child = clones.find(callee);
-            if (child != clones.end() && child->second) {
-                rewrite_nested_call(call, callee, child->second, context);
+            } else if (const auto child = clones.find(callee); child != clones.end()) {
+                rewrite_nested_call(call, callee, child->second, explicit_slab.contains(callee), context);
             }
         }
+        if (const auto poll = polls.find(context.original); poll != polls.end())
+            define_poll(*poll->second, context);
     }
 
     rewrite_spawn_calls(module, clones, sink);
+    // Remove the synchronous drafts after all cross-boundary calls and legacy
+    // spawns have been redirected. Reject address-taking through the old ABI.
+    for (Function* fn : analysis.requires_poll) {
+        if (!fn->isDeclaration()) fn->deleteBody();
+    }
+    for (Function* fn : analysis.requires_poll) {
+        fn->removeDeadConstantUsers();
+        if (!fn->use_empty()) {
+            error_out = "synchronous reference to suspendable function " + fn->getName().str();
+            return false;
+        }
+        fn->eraseFromParent();
+    }
 
     std::string diagnostics;
     raw_string_ostream stream(diagnostics);
