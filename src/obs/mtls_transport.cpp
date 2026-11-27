@@ -8,6 +8,9 @@
 #include <utility>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -42,8 +45,8 @@ using AddressSize = int;
 using PollSocket = WSAPOLLFD;
 constexpr auto invalid_socket = INVALID_SOCKET;
 using Module = HMODULE;
-auto load_module(const std::string& path) {
-    return ::LoadLibraryExA(path.c_str(), nullptr,
+auto load_module(std::filesystem::path path) {
+    return ::LoadLibraryExW(path.make_preferred().c_str(), nullptr,
                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 }
 void unload_module(Module module) { ::FreeLibrary(module); }
@@ -58,7 +61,7 @@ using AddressSize = socklen_t;
 using PollSocket = pollfd;
 constexpr auto invalid_socket = -1;
 using Module = void*;
-auto load_module(const std::string& path) { return ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL); }
+auto load_module(const std::filesystem::path& path) { return ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL); }
 void unload_module(Module module) { ::dlclose(module); }
 auto symbol(Module module, const char* name) { return ::dlsym(module, name); }
 int socket_error() { return errno; }
@@ -322,9 +325,9 @@ bool load_function(Module module, const char* name, Function& function) {
 
 OpenSsl load_pair(const std::filesystem::path& dir, const char* crypto, const char* ssl) {
     using Library = std::unique_ptr<std::remove_pointer_t<Module>, decltype(&unload_module)>;
-    Library crypto_lib(load_module((dir / crypto).string()), unload_module);
+    Library crypto_lib(load_module(dir / crypto), unload_module);
     if (!crypto_lib) return {};
-    Library ssl_lib(load_module((dir / ssl).string()), unload_module);
+    Library ssl_lib(load_module(dir / ssl), unload_module);
     if (!ssl_lib) return {};
 
     OpenSsl api;
@@ -360,7 +363,11 @@ const OpenSsl& tls() {
         const auto size = ::GetModuleFileNameW(nullptr, executable, MAX_PATH);
         const auto app = size && size < MAX_PATH ?
             std::filesystem::path(executable).parent_path() : std::filesystem::path{};
-        const std::filesystem::path dirs[] = {app, "C:/Program Files/OpenSSL-Win64/bin",
+        wchar_t system_directory[MAX_PATH]{};
+        const auto system_size = ::GetSystemDirectoryW(system_directory, MAX_PATH);
+        const auto system = system_size && system_size < MAX_PATH ?
+            std::filesystem::path(system_directory) : std::filesystem::path{};
+        const std::filesystem::path dirs[] = {app, system, "C:/Program Files/OpenSSL-Win64/bin",
                                              "C:/Program Files/OpenSSL-Win32/bin"};
 #if defined(_M_ARM64) || defined(__aarch64__)
         constexpr auto crypto = "libcrypto-3-arm64.dll";
