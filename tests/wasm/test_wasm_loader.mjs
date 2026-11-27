@@ -94,10 +94,13 @@ function streamingServer(files, importmap) {
 
 test("loader source and gzip fit the byte budgets", async () => {
   const source = await readFile(new URL("../../std/wasm/loader/keel-loader.mjs", import.meta.url))
+  const host = await readFile(new URL("../../std/wasm/loader/keel-wasm-host.mjs", import.meta.url))
   const gzip = gzipSync(source).length
+  const combined = gzip + gzipSync(host).length
   assert.ok(source.length < 3000, `loader source is ${source.length} bytes`)
   assert.ok(gzip < 1500, `loader gzip is ${gzip} bytes`)
-  console.log(`loader: ${source.length} bytes raw, ${gzip} bytes gzip`)
+  assert.ok(combined < 3000, `loader and host gzip total is ${combined} bytes`)
+  console.log(`loader: ${source.length} bytes raw, ${gzip} bytes gzip, ${combined} bytes gzip with host`)
 })
 
 test("one streaming batch links a route and three transitive dependencies in shared memory", async () => {

@@ -46,7 +46,11 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
       if (!url) throw Error("unknown chunk " + id)
       compiling.set(id, wasm.compileStreaming(fetch(baseURL ? new URL(url, baseURL) : url)))
     }
-    return compiling.get(id).catch(e => { compiling.delete(id); throw e })
+    const promise = compiling.get(id)
+    return promise.catch(error => {
+      if (compiling.get(id) === promise) compiling.delete(id)
+      throw error
+    })
   }
 
   async function loadChunk(id, wakerId) {

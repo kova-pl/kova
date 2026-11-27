@@ -57,7 +57,7 @@ int64_t keel_bytes_create(int64_t capacity) {
         }
         buffer->cap = (size_t)capacity;
     }
-    return (int64_t)(intptr_t)buffer;
+    return (int64_t)(uintptr_t)buffer;
 }
 
 void keel_bytes_destroy(int64_t handle) {
@@ -279,7 +279,7 @@ int64_t keel_typed_buf_create(int64_t elem_size, int64_t elem_align, int64_t ini
     if (!buffer) return 0;
     *buffer = (typed_buf_t){.elem_size = (size_t)elem_size, .elem_align = (size_t)elem_align,
                             .owner_arena = arena};
-    int64_t handle = (int64_t)(intptr_t)buffer;
+    int64_t handle = (int64_t)(uintptr_t)buffer;
     if (!keel_typed_buf_reserve(handle, initial_cap)) {
         keel_typed_buf_destroy(handle);
         return 0;
@@ -288,7 +288,7 @@ int64_t keel_typed_buf_create(int64_t elem_size, int64_t elem_align, int64_t ini
 }
 
 int64_t keel_typed_buf_data(int64_t handle) {
-    return handle ? (int64_t)(intptr_t)typed_buf(handle)->ptr : 0;
+    return handle ? (int64_t)(uintptr_t)typed_buf(handle)->ptr : 0;
 }
 
 int64_t keel_typed_buf_len(int64_t handle) {
@@ -368,7 +368,7 @@ int32_t keel_typed_buf_is_arena_backed(int64_t handle) {
 
 int64_t keel_collection_words_create(int64_t count) {
     if (count < 0 || (uint64_t)count > SIZE_MAX / sizeof(collection_word_t)) return 0;
-    return (int64_t)(intptr_t)calloc((size_t)count, sizeof(collection_word_t));
+    return (int64_t)(uintptr_t)calloc((size_t)count, sizeof(collection_word_t));
 }
 
 void keel_collection_words_destroy(int64_t address) {
@@ -395,7 +395,7 @@ void keel_collection_word_store(int64_t address, int64_t index, int64_t value) {
 
 int64_t keel_map_control_create(int64_t capacity) {
     if (capacity <= 0 || (uint64_t)capacity > SIZE_MAX) return 0;
-    return (int64_t)(intptr_t)calloc((size_t)capacity, sizeof(uint8_t));
+    return (int64_t)(uintptr_t)calloc((size_t)capacity, sizeof(uint8_t));
 }
 
 void keel_map_control_destroy(int64_t control) {

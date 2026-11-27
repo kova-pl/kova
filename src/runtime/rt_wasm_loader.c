@@ -37,9 +37,10 @@ static void resume_call(void* raw) {
     wasm_call_t* call = raw;
     void* slot = call->slot;
     call->waiting = NULL;
+    wasm_call_t* prev_call = active_call;
     active_call = call;
     const uint32_t status = call->poll(NULL, NULL, slot);
-    active_call = NULL;
+    active_call = prev_call;
     if (status == 0) {
         keel_cleanup_pop(&call->cleanup);
         destroy_call(call, KEEL_CLEANUP_NORMAL);

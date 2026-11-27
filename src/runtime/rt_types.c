@@ -376,7 +376,7 @@ keel_cold_err_t keel_cold_err_from_report(const char* code, const char* msg, con
     }
     cold_err_copy_pair(text, code, msg, &packet->root.frame.code, &packet->root.frame.message);
     keel_rt_atomic_add(&cold_err_live, 1, memory_order_relaxed);
-    return (keel_cold_err_t)(intptr_t)&packet->root;
+    return (keel_cold_err_t)(uintptr_t)&packet->root;
 }
 
 keel_cold_err_t keel_cold_err_new(const char* code, const char* msg) {
@@ -399,7 +399,7 @@ keel_cold_err_t keel_cold_err_context(keel_cold_err_t h, const char* code, const
     *view = (cold_err_view_t){.packet = prior->packet, .depth = prior->depth + 1};
     view->frame.next = &prior->frame;
     cold_err_copy_pair((char*)(view + 1), code, msg, &view->frame.code, &view->frame.message);
-    return (keel_cold_err_t)(intptr_t)view;
+    return (keel_cold_err_t)(uintptr_t)view;
 }
 
 keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const char* key, const char* val, bool opaque) {
@@ -420,7 +420,7 @@ keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const char* key, con
     record->field = (cold_err_field_t){.next = prior->frame.fields, .opaque = opaque};
     cold_err_copy_pair((char*)(record + 1), key, val, &record->field.key, &record->field.value);
     record->view.frame.fields = &record->field;
-    return (keel_cold_err_t)(intptr_t)&record->view;
+    return (keel_cold_err_t)(uintptr_t)&record->view;
 }
 
 const char* keel_cold_err_code(keel_cold_err_t h) {
@@ -794,7 +794,7 @@ int64_t keel_buf_new(void) {
         if (!b->data) { free(b); return 0; }
     }
     b->data[0] = '\0';
-    return (int64_t)(intptr_t)b;
+    return (int64_t)(uintptr_t)b;
 }
 
 static bool keel_buf_ensure(keel_c_strbuf_t* b, size_t extra) {

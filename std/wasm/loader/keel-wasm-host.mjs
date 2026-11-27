@@ -25,7 +25,10 @@ export function bindHost(memory, stack, live, loadChunk, runtime) {
   const pending = new Map(), decoder = new TextDecoder()
   const idAt = address => {
     const bytes = new Uint8Array(memory.buffer)
-    return decoder.decode(bytes.subarray(address, bytes.indexOf(0, address)))
+    address >>>= 0
+    const end = bytes.indexOf(0, address)
+    if (end === -1) throw Error("invalid chunk ID address")
+    return decoder.decode(bytes.subarray(address, end))
   }
 
   function enter(call) {
@@ -37,16 +40,16 @@ export function bindHost(memory, stack, live, loadChunk, runtime) {
   const host = {
     chunk_ready(address) { return Number(Boolean(live[idAt(address)])) },
     chunk_wait(address, waker, slot) {
-      const task = pending.get(slot)
+      const task = pending.get(slot >>> 0)
       loadChunk(idAt(address)).then(() => enter(() => {
         runtime().keel_wasm_wake(waker)
         runtime().keel_wasm_step()
       }), error => {
         enter(() => runtime().keel_wasm_cancel(waker))
         throw error
-      }).catch(task.reject)
+      }).catch(error => task?.reject(error))
     },
-    call_done(slot) { pending.get(slot).resolve(new DataView(memory.buffer).getBigInt64(slot + 8, true)) },
+    call_done(slot) { slot >>>= 0; pending.get(slot).resolve(new DataView(memory.buffer).getBigInt64(slot + 8, true)) },
   }
 
   return {
@@ -64,7 +67,7 @@ export function bindHost(memory, stack, live, loadChunk, runtime) {
     async run(id) {
       const entry = await loadChunk(id)
       if (!entry.keel_wasm_start) return enter(entry.keel_fn_main)
-      const slot = runtime().keel_wasm_alloc_bytes(16)
+      const slot = runtime().keel_wasm_alloc_bytes(16) >>> 0
       if (!slot) throw Error("Wasm call slot allocation failed")
       new Uint8Array(memory.buffer, slot, 16).fill(0)
       try {
