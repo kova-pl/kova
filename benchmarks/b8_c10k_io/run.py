@@ -36,6 +36,14 @@ HTTP_MEASURES = (
     "p50_us", "p99_us", "p999_us", "max_us", "heartbeats", "missed_heartbeat_ticks",
 )
 SPAWN_MEASURES = ("wall_ms", "peak_rss_bytes")
+ACTIVE_PROCESS_GROUPS = {}
+TERMINATION_REQUESTED = False
+SPAWN_SCHEDULING = {
+    "keel-o3": "{tasks:,} fibers / 4-worker TaskMgr; caller reduction",
+    "go": "{tasks:,} goroutines / GOMAXPROCS=4; caller reduction",
+    "rust-release": "{tasks:,} queued tasks / 4 threads; caller reduction",
+    "clang-o3": "{tasks:,} queued tasks / 4 threads; caller reduction",
+}
 
 
 def positive_rounds(value):
@@ -63,24 +71,76 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def kill_group(proc):
+def kill_group(proc, sig=signal.SIGKILL):
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(proc.pid, sig)
     except ProcessLookupError:
         pass
 
 
-def command(args, *, cwd=None, env=None, timeout=120):
-    with subprocess.Popen(
-        args, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        start_new_session=True, text=True, errors="replace",
-    ) as proc:
+def restore_sigmask(mask):
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def spawn_process(args, **kwargs):
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        proc = subprocess.Popen(
+            args, start_new_session=True, preexec_fn=lambda: restore_sigmask(previous), **kwargs,
+        )
+        ACTIVE_PROCESS_GROUPS[proc.pid] = proc
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+    return proc
+
+
+def unregister_process(proc):
+    ACTIVE_PROCESS_GROUPS.pop(proc.pid, None)
+
+
+def terminate_process_group(proc, timeout=3):
+    if proc.poll() is None:
+        kill_group(proc, signal.SIGTERM)
         try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except BaseException:
-            kill_group(proc)
-            proc.communicate()
-            raise
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_group(proc, signal.SIGKILL)
+            proc.wait()
+    kill_group(proc, signal.SIGKILL)
+    unregister_process(proc)
+
+
+def terminate_process_groups():
+    for proc in list(ACTIVE_PROCESS_GROUPS.values()):
+        try:
+            terminate_process_group(proc)
+        except OSError:
+            unregister_process(proc)
+
+
+def handle_sigterm(signum, _frame):
+    global TERMINATION_REQUESTED
+    if TERMINATION_REQUESTED:
+        return
+    TERMINATION_REQUESTED = True
+    raise SystemExit(128 + signum)
+
+
+def command(args, *, cwd=None, env=None, timeout=120):
+    proc = spawn_process(
+        args, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, errors="replace",
+    )
+    try:
+        with proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except BaseException:
+                terminate_process_group(proc)
+                proc.communicate()
+                raise
+    finally:
+        unregister_process(proc)
     require(proc.returncode == 0,
             f"{args[0]} exited {proc.returncode}\n{stdout[-2000:]}{stderr[-4000:]}")
     return stdout, stderr
@@ -95,6 +155,20 @@ def sha256(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def tree_sha256(directory):
+    digest = hashlib.sha256()
+    for path in sorted(directory.rglob("*"), key=lambda item: item.relative_to(directory).as_posix()):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(directory).as_posix().encode()
+        data = path.read_bytes()
+        digest.update(len(relative).to_bytes(8, "big"))
+        digest.update(relative)
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return digest.hexdigest()
+
+
 def compiler_artifacts(explicit):
     candidates = [explicit] if explicit is not None else [
         ROOT / "build/keelc",
@@ -106,8 +180,35 @@ def compiler_artifacts(explicit):
             compiler = candidate.resolve()
             for runtime in (compiler.parent.parent / "lib/libkeel_rt.a", compiler.parent / "libkeel_rt.a"):
                 if runtime.is_file():
-                    return compiler, runtime
+                    compact = next((
+                        archive for archive in (
+                            compiler.parent.parent / "lib/libkeel_rt_compact.a",
+                            compiler.parent / "libkeel_rt_compact.a",
+                        ) if archive.is_file()
+                    ), None)
+                    return compiler, runtime.resolve(), compact.resolve() if compact else None
     raise ValueError("a prebuilt keelc and libkeel_rt.a are required (set --keelc to select a compiler)")
+
+
+def isolate_toolchain(work, compiler, runtime, compact):
+    root = work / "toolchain"
+    binary = root / "bin/keelc"
+    runtime_copy = root / "lib" / runtime.name
+    compact_copy = root / "lib" / compact.name if compact else None
+    binary.parent.mkdir(parents=True)
+    runtime_copy.parent.mkdir(parents=True)
+    shutil.copy2(compiler, binary)
+    shutil.copy2(runtime, runtime_copy)
+    if compact:
+        shutil.copy2(compact, compact_copy)
+    return root, binary, runtime_copy, compact_copy
+
+
+def extract_stdlib(work, env, head, toolchain):
+    archive = work / "stdlib.tar"
+    command(["git", "-C", ROOT, "archive", "-o", archive, head, "std"], cwd=work, env=env)
+    command(["/usr/bin/tar", "-xf", archive, "-C", toolchain], cwd=work, env=env)
+    require((toolchain / "std").is_dir(), f"{head}:std did not extract into the isolated toolchain")
 
 
 def descriptor_budget():
@@ -154,21 +255,37 @@ def environment(work, cores):
         "GOMEMLIMIT": "off",
         "GOMAXPROCS": str(cores),
         "GODEBUG": "",
+        "KEEL_BENCH_BUILD": "",
+        "KEEL_CRASH_OUT": "",
     }
 
 
-def provenance(args, compiler, runtime, cores, work, env):
+def provenance(args, source_compiler, source_runtime, source_compact, compiler, runtime, compact,
+               toolchain, cores, work, env):
     # Older compilers identify themselves through the binary digest.
     keel_version = subprocess.run(
         [compiler, "--version"], cwd=work, env=env, capture_output=True, text=True, timeout=10,
     )
     head = value("git", "-C", ROOT, "rev-parse", "HEAD")
+    repo_stdlib_tree = value("git", "-C", ROOT, "rev-parse", f"{head}:std")
+    stdlib = toolchain / "std"
+    installed_stdlib = source_compiler.parent.parent / "std"
     return {
         "git_head_sha": head,
         "git_dirty": bool(value("git", "-C", ROOT, "status", "--porcelain")),
         "keelc_sha256": sha256(compiler),
         "libkeel_rt_sha256": sha256(runtime),
-        "stdlib_tree_sha": value("git", "-C", ROOT, "rev-parse", f"{head}:std"),
+        "libkeel_rt_compact_sha256": sha256(compact) if compact else None,
+        "stdlib": {
+            "resolved_path": str(stdlib),
+            "tree_sha256": tree_sha256(stdlib),
+            "git_tree_sha1": repo_stdlib_tree,
+            "source": f"git archive {head}:std",
+            "compiler_install_path": str(installed_stdlib) if installed_stdlib.is_dir() else None,
+            "compiler_install_tree_sha256": (
+                tree_sha256(installed_stdlib) if installed_stdlib.is_dir() else None
+            ),
+        },
         "platform": platform.platform(),
         "cpu": value("sysctl", "-n", "machdep.cpu.brand_string"),
         "logical_cpus": cores,
@@ -180,7 +297,12 @@ def provenance(args, compiler, runtime, cores, work, env):
         "load_average_start": list(os.getloadavg()),
         "toolchains": {
             "keelc": {
-                "path": str(compiler), "runtime_archive": str(runtime),
+                "path": str(source_compiler),
+                "executed_path": str(compiler),
+                "runtime_archive": str(source_runtime),
+                "executed_runtime_archive": str(runtime),
+                "compact_runtime_archive": str(source_compact) if source_compact else None,
+                "executed_compact_runtime_archive": str(compact) if compact else None,
                 "version": keel_version.stdout.strip() if keel_version.returncode == 0 else None,
             },
             "go": value("go", "version", cwd=work, env=env),
@@ -191,10 +313,7 @@ def provenance(args, compiler, runtime, cores, work, env):
     }
 
 
-def build(work, env, compiler, head):
-    archive = work / "stdlib.tar"
-    command(["git", "-C", ROOT, "archive", "-o", archive, head, "std"], cwd=work, env=env)
-    command(["/usr/bin/tar", "-xf", archive], cwd=work, env=env)
+def build(work, env, compiler):
     loadgen = work / "loadgen"
     command(["go", "build", "-trimpath", "-o", loadgen, SUITE / "loadgen.go"], cwd=work, env=env)
 
@@ -233,14 +352,17 @@ def rss_bytes(stderr):
 
 
 def stop_server(timer, pidfile):
-    if timer.poll() is not None:
-        return
     try:
+        if timer.poll() is not None:
+            return
         os.kill(int(pidfile.read_text()), signal.SIGTERM)
         timer.wait(timeout=5)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         kill_group(timer)
         timer.wait()
+    except BaseException:
+        terminate_process_group(timer)
+        raise
 
 
 def http_checksum(active):
@@ -258,27 +380,31 @@ def measure_connections(binary, loadgen, width, work, env):
         DARWIN_TIME, "-l", "/bin/sh", "-c",
         'printf "%s\\n" "$$" > "$1"; shift; exec "$@"', "b8-server", pidfile, binary,
     ]
-    with trace.open("w", encoding="utf-8") as stderr, subprocess.Popen(
-        cmd, cwd=work, env=env, stdout=subprocess.PIPE, stderr=stderr,
-        start_new_session=True, text=True,
-    ) as timer:
+    with trace.open("w", encoding="utf-8") as stderr:
+        timer = spawn_process(
+            cmd, cwd=work, env=env, stdout=subprocess.PIPE, stderr=stderr, text=True,
+        )
         try:
-            with selectors.DefaultSelector() as ready:
-                ready.register(timer.stdout, selectors.EVENT_READ)
-                require(ready.select(timeout=15), "server readiness timed out")
-                line = timer.stdout.readline()
-            match = re.fullmatch(r"ready (\d+)\n", line)
-            require(match and 1 <= int(match[1]) <= 65535, f"invalid server readiness {line!r}")
-            output, _ = command([
-                loadgen, "-port", match[1], "-connections", str(width),
-                "-requests-per-active", str(REQUESTS_PER_ACTIVE),
-            ], cwd=work, env=env)
-            require(timer.poll() is None, "server exited during the load")
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            stop_server(timer, pidfile)
-            raise ValueError(f"{exc}\n{trace.read_text(errors='replace')[-4000:]}") from exc
+            try:
+                with selectors.DefaultSelector() as ready:
+                    ready.register(timer.stdout, selectors.EVENT_READ)
+                    require(ready.select(timeout=15), "server readiness timed out")
+                    line = timer.stdout.readline()
+                match = re.fullmatch(r"ready (\d+)\n", line)
+                require(match and 1 <= int(match[1]) <= 65535, f"invalid server readiness {line!r}")
+                output, _ = command([
+                    loadgen, "-port", match[1], "-connections", str(width),
+                    "-requests-per-active", str(REQUESTS_PER_ACTIVE),
+                ], cwd=work, env=env)
+                require(timer.poll() is None, "server exited during the load")
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                stop_server(timer, pidfile)
+                raise ValueError(f"{exc}\n{trace.read_text(errors='replace')[-4000:]}") from exc
+            finally:
+                stop_server(timer, pidfile)
         finally:
-            stop_server(timer, pidfile)
+            timer.stdout.close()
+            unregister_process(timer)
     require(timer.returncode == -signal.SIGTERM, f"unexpected server exit {timer.returncode}")
 
     active = (width + 4) // 5
@@ -385,13 +511,14 @@ def render_markdown(report, digest):
         "",
         "## Task spawn, barrier and teardown",
         "",
-        "| Profile | Tasks | Wall (ms) | Peak RSS (bytes) | Sum |",
-        "| --- | ---: | ---: | ---: | ---: |",
+        "| Profile | Scheduling Model | Tasks | Wall (ms) | Peak RSS (bytes) | Sum |",
+        "| --- | --- | ---: | ---: | ---: | ---: |",
     ])
     for profile, data in spawn.items():
         m, first = data["median"], data["rounds"][0]
+        scheduling = SPAWN_SCHEDULING[profile].format(tasks=first["tasks"])
         lines.append(
-            f"| {profile} | {first['tasks']:,} | {m['wall_ms']:.3f} | "
+            f"| {profile} | {scheduling} | {first['tasks']:,} | {m['wall_ms']:.3f} | "
             f"{m['peak_rss_bytes']:,.0f} | {first['checksum']} |"
         )
     lines.extend([
@@ -424,18 +551,25 @@ def publish_reports(report, directory):
                 file.write(data)
                 file.flush()
                 os.fsync(file.fileno())
-        json_path = directory / "results.json"
-        backup = stage / "previous.json"
-        if json_path.exists():
-            os.link(json_path, backup)
-        os.replace(stage / json_path.name, json_path)
-        try:
-            os.replace(stage / "results.md", directory / "results.md")
-        except OSError:
-            if backup.exists():
-                os.replace(backup, json_path)
+        backups = {}
+        for name in ("results.json", "results.md"):
+            target = directory / name
+            backup = stage / f"previous-{name}"
+            if target.exists():
+                os.link(target, backup)
+                backups[name] = backup
             else:
-                json_path.unlink()
+                backups[name] = None
+        try:
+            os.replace(stage / "results.json", directory / "results.json")
+            os.replace(stage / "results.md", directory / "results.md")
+        except BaseException:
+            for name, backup in backups.items():
+                target = directory / name
+                if backup is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    os.replace(backup, target)
             raise
 
 
@@ -455,7 +589,7 @@ def verify_sync(directory):
 def run(args):
     require(platform.system() == "Darwin" and platform.machine() == "arm64",
             "measurements require native macOS arm64")
-    compiler, runtime = compiler_artifacts(args.keelc)
+    source_compiler, source_runtime, source_compact = compiler_artifacts(args.keelc)
     nofile = descriptor_budget()
     requested = SMOKE_WIDTHS if args.smoke else WIDTHS
     widths = [width for width in requested if width <= nofile["max_supported_connections"]]
@@ -469,8 +603,16 @@ def run(args):
     with tempfile.TemporaryDirectory(prefix="b8-c10k-") as temp:
         work = Path(temp)
         env = environment(work, cores)
-        meta = provenance(args, compiler, runtime, cores, work, env)
-        binaries, loadgen = build(work, env, compiler, meta["git_head_sha"])
+        toolchain, compiler, runtime, compact = isolate_toolchain(
+            work, source_compiler, source_runtime, source_compact,
+        )
+        head = value("git", "-C", ROOT, "rev-parse", "HEAD")
+        extract_stdlib(work, env, head, toolchain)
+        meta = provenance(
+            args, source_compiler, source_runtime, source_compact,
+            compiler, runtime, compact, toolchain, cores, work, env,
+        )
+        binaries, loadgen = build(work, env, compiler)
         metrics = measure_rounds(args.rounds, widths, tasks, binaries, loadgen, work, env)
     report = {
         "schema_version": "1.0", "suite": SUITE.name,
@@ -492,18 +634,23 @@ def run(args):
 
 
 def main(argv=None):
-    args = parse_args(argv)
+    previous_sigterm = signal.signal(signal.SIGTERM, handle_sigterm)
     try:
-        if args.verify_sync:
-            verify_sync(args.out_dir)
-            print(f"Reports in {args.out_dir} are in sync")
-        else:
-            run(args)
-            print(f"Verified all measured rounds and wrote reports to {args.out_dir}")
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        print(f"{SUITE.name}: {exc}", file=sys.stderr)
-        return 1
-    return 0
+        args = parse_args(argv)
+        try:
+            if args.verify_sync:
+                verify_sync(args.out_dir)
+                print(f"Reports in {args.out_dir} are in sync")
+            else:
+                run(args)
+                print(f"Verified all measured rounds and wrote reports to {args.out_dir}")
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            print(f"{SUITE.name}: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    finally:
+        terminate_process_groups()
+        signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 if __name__ == "__main__":
