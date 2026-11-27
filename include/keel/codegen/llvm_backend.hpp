@@ -10,6 +10,8 @@
 #include <unordered_set>
 #include <vector>
 
+namespace keel::build { class PathVirtualizer; }
+
 namespace keel::codegen {
 
 #if defined(KEEL_VERIFY_LLVM_IR)
@@ -50,6 +52,8 @@ struct KirModuleContracts {
 };
 
 struct CodegenOptions {
+    enum class ReleaseSymbols { None, LineTables };
+
     bool release_opt = false;  // Default track: fast debug O0 or release AOT O3.
     int opt_level = -1;        // Explicit O0, O2, O3, Os or Oz, or -1 to select the track above.
     // Debug-only CGU sharding. 0 selects the deterministic automatic count;
@@ -71,6 +75,10 @@ struct CodegenOptions {
     std::string target_triple{};
     bool wasm_debug = false;
     const KirModuleContracts* contracts = nullptr;
+    ReleaseSymbols release_symbols = ReleaseSymbols::None;
+    // Optional workspace and package mappings for line-table source paths.
+    // Unmapped absolute sources are named by their basename.
+    const build::PathVirtualizer* path_virtualizer = nullptr;
 };
 
 struct CodegenTimings {
@@ -149,14 +157,18 @@ public:
     [[nodiscard]] static std::string executable_directory();
     [[nodiscard]] static int run_executable(const std::string& path, std::string& error_out);
 
+    // Optimized executables link automatic crash capture when line tables
+    // are selected or KEEL_CRASH_OUT is set during linking.
     [[nodiscard]] static bool link_executable(const std::string& obj_path,
                                               const std::string& exe_path,
                                               std::string& error_out,
-                                              const std::vector<std::string>& extra_libs = {});
+                                              const std::vector<std::string>& extra_libs = {},
+                                              const CodegenOptions& opts = {});
     [[nodiscard]] static bool link_executable(const std::vector<std::string>& obj_paths,
                                               const std::string& exe_path,
                                               std::string& error_out,
-                                              const std::vector<std::string>& extra_libs = {});
+                                              const std::vector<std::string>& extra_libs = {},
+                                              const CodegenOptions& opts = {});
     [[nodiscard]] static bool link_shared_library(const std::string& obj_path,
                                                   const std::string& lib_path,
                                                   std::string& error_out,

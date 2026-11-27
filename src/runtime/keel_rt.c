@@ -1,6 +1,14 @@
 #include "keel/runtime/rt_core.h"
+#include "keel/runtime/rt_debug.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
+
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+#include "rt_stackless_internal.h"
+bool keel_debug_crash_output_requested(void);
+void keel_debug_dump_fatal_trap(const keel_fatal_packet_t* fatal,
+                               const keel_fatal_trap_summary_t* summary);
+#endif
 
 #include <stdbool.h>
 #include <stdatomic.h>
@@ -34,6 +42,9 @@ static void keel_lock_default_domain(void) {
 void keel_rt_domain_boot(void) {
     keel_lock_default_domain();
     if (!atomic_load_explicit(&g_default_domain_booted, memory_order_relaxed)) {
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+        (void)keel_debug_install_crash_handlers(NULL);
+#endif
         keel_domain_boot(&g_default_domain, 1, 64LL * 1024LL * 1024LL, 0x9e3779b97f4a7c15ULL);
         if (!keel_domain_on_shutdown(&g_default_domain, KEEL_SHUTDOWN_DESTROY_ROOT_MEM,
                                      destroy_runtime_roots, NULL)) abort();
@@ -225,8 +236,26 @@ static uint64_t default_domain_id(void) {
     return atomic_load_explicit(&g_default_domain_booted, memory_order_acquire) ? 1 : 0;
 }
 
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+static void capture_trap_summary(keel_fatal_trap_summary_t* out, keel_trap_kind_t kind,
+                                 bool holding_shared_lock) {
+    const keel_cleanup_node_t* node = keel_cleanup_top();
+    *out = (keel_fatal_trap_summary_t){
+        .trap_kind = kind,
+        .holding_shared_lock = holding_shared_lock,
+        .cleanup_top_kind = node ? node->kind : KEEL_FATAL_TRAP_NO_CLEANUP,
+    };
+    /* This runs on the controlled path before unwinding the live chain. */
+    for (; node && out->cleanup_depth < KEEL_FATAL_TRAP_MAX_CLEANUP_DEPTH; node = node->prev)
+        ++out->cleanup_depth;
+    keel_async_frame_hdr_t** head = keel_async_frame_slot();
+    if (head && *head) out->async_site_id = (*head)->suspend_point;
+}
+#endif
+
 static _Noreturn void fatal_trap(const char* kind, const char* text, const keel_trap_info_t* info,
-                                 uint64_t domain_id, uint64_t task_id) {
+                                 uint64_t domain_id, uint64_t task_id,
+                                 const keel_fatal_trap_summary_t* summary) {
     bool recorded = info
         ? keel_rt_record_fatal_trap(kind, info, domain_id, task_id)
         : keel_rt_record_fatal_packet(kind, text, domain_id, task_id);
@@ -236,6 +265,19 @@ static _Noreturn void fatal_trap(const char* kind, const char* text, const keel_
         keel_trap_write(prefix, sizeof(prefix) - 1);
         keel_trap_write(packet->message, strlen(packet->message));
         keel_trap_write("\n", 1);
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+        if (keel_debug_crash_output_requested()) {
+            keel_fatal_trap_summary_t current;
+            if (!summary) {
+                capture_trap_summary(&current, packet->trap_kind,
+                                     keel_current_frame()->shared_write_lock_depth > 0);
+                summary = &current;
+            }
+            keel_debug_dump_fatal_trap(packet, summary);
+        }
+#else
+        (void)summary;
+#endif
         keel_rt_mark_fatal_emitted();
     } else {
         keel_rt_wait_fatal_emitted();
@@ -244,7 +286,7 @@ static _Noreturn void fatal_trap(const char* kind, const char* text, const keel_
 }
 
 void keel_rt_fatal_trap(const char* msg) {
-    fatal_trap("RuntimeTrap", msg ? msg : "unknown trap", NULL, default_domain_id(), 0);
+    fatal_trap("RuntimeTrap", msg ? msg : "unknown trap", NULL, default_domain_id(), 0, NULL);
 }
 
 static const char* trap_kind_name(keel_trap_kind_t kind) {
@@ -291,8 +333,13 @@ static keel_trap_decision_t decide_trap(keel_isolation_state_t* state,
 void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
     const char* text = msg ? msg : "unknown trap";
     keel_isolation_state_t* state = current_isolation_state();
+    keel_fatal_trap_summary_t summary = {0};
     if (state->in_trap_handler || state->unwinding_trap) {
-        fatal_trap(trap_kind_name(kind), text, NULL, default_domain_id(), 0);
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+        if (keel_debug_crash_output_requested())
+            capture_trap_summary(&summary, kind, keel_current_frame()->shared_write_lock_depth > 0);
+#endif
+        fatal_trap(trap_kind_name(kind), text, NULL, default_domain_id(), 0, &summary);
     }
 
     const keel_context_frame_t* context = keel_current_frame();
@@ -311,6 +358,10 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
     keel_trap_decision_t decision = decide_trap(state, &info);
     keel_isolation_frame_t* target = state->isolation_top;
     bool recover = target && decision == KEEL_TRAP_DECISION_ISOLATE_TASK;
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+    if (!recover && keel_debug_crash_output_requested())
+        capture_trap_summary(&summary, kind, info.holding_shared_lock);
+#endif
     remember_trap_message(state, text);
     info.message = state->last_trap;
 
@@ -328,7 +379,7 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
 #endif
         keel_trap_restore_regs(&target->regs);
     }
-    fatal_trap(trap_kind_name(kind), info.message, &info, domain_id, task_id);
+    fatal_trap(trap_kind_name(kind), info.message, &info, domain_id, task_id, &summary);
 }
 
 void keel_trap(const char* msg) { keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, msg); }

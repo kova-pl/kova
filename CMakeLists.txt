@@ -228,6 +228,11 @@ add_library(keel_rt_sys_objects OBJECT
     src/runtime/rt_debug.c
     src/runtime/rt_sql.c
 )
+# Release executables can select these entry objects ahead of keel_rt.
+# The full runtime remains available to diagnostics clients and embedders.
+add_library(keel_rt_compact_objects OBJECT src/runtime/keel_rt.c src/runtime/rt_debug.c)
+target_compile_definitions(keel_rt_compact_objects PRIVATE KEEL_RT_COMPACT=1)
+add_library(keel_rt_compact STATIC $<TARGET_OBJECTS:keel_rt_compact_objects>)
 add_library(keel_rt_core STATIC $<TARGET_OBJECTS:keel_rt_core_objects>)
 add_library(keel_rt_sys STATIC $<TARGET_OBJECTS:keel_rt_sys_objects>)
 add_library(keel_rt STATIC
@@ -237,7 +242,7 @@ add_library(keel_rt STATIC
 foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt)
     target_include_directories(${runtime_archive} PUBLIC include)
 endforeach()
-foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects)
+foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects)
     target_include_directories(${runtime_objects} PRIVATE include)
     set_target_properties(${runtime_objects} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     if(MSVC)
@@ -272,6 +277,7 @@ else()
     set(_keel_rt_system_libraries Threads::Threads ${CMAKE_DL_LIBS})
     target_link_libraries(keel_rt_sys_objects PRIVATE Threads::Threads)
     target_link_libraries(keel_rt_core_objects PRIVATE Threads::Threads)
+    target_link_libraries(keel_rt_compact_objects PRIVATE Threads::Threads)
 endif()
 target_link_libraries(keel_rt_sys PUBLIC ${_keel_rt_system_libraries})
 target_link_libraries(keel_rt PUBLIC ${_keel_rt_system_libraries})
@@ -306,14 +312,21 @@ target_link_libraries(keel_ir PUBLIC keel_sema)
 keel_enable_warnings(keel_ir)
 
 # 5. codegen: LLVM 23 + Embedded LLD 23 Backend (ELF / Mach-O / COFF / Wasm)
-add_library(keel_codegen STATIC src/codegen/llvm_backend.cpp src/codegen/llvm_stackless.cpp)
+add_library(keel_codegen STATIC
+    src/codegen/llvm_backend.cpp
+    src/codegen/llvm_stackless.cpp
+    src/codegen/debug_decode.cpp
+)
 target_link_libraries(keel_codegen PUBLIC keel_ir)
+target_link_libraries(keel_codegen PRIVATE keel_rt)
 target_include_directories(keel_codegen SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
 separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
 target_compile_definitions(keel_codegen PRIVATE
     ${LLVM_DEFINITIONS_LIST}
     KEEL_HAS_LLD_WASM=1
+    KEEL_LLVM_TOOLS_DIR="${LLVM_TOOLS_BINARY_DIR}"
     KEEL_RT_LIB_PATH="$<TARGET_FILE:keel_rt>"
+    KEEL_RT_COMPACT_LIB_PATH="$<TARGET_FILE:keel_rt_compact>"
 )
 
 if(APPLE)
@@ -373,7 +386,7 @@ if(_keel_lld_is_shared)
 else()
     set(_keel_llvm_components
         core ${LLVM_TARGETS_TO_BUILD} support target targetparser mc object bitwriter
-        lto demangle option debuginfodwarf binaryformat remarks passes
+        lto demangle option debuginfodwarf binaryformat remarks passes symbolize
     )
     if("LLVMDTLTO" IN_LIST LLVM_AVAILABLE_LIBS OR "dtlto" IN_LIST LLVM_AVAILABLE_LIBS)
         list(APPEND _keel_llvm_components dtlto)
@@ -420,7 +433,7 @@ if(UNIX AND NOT APPLE)
         target_compile_definitions(keel_codegen PRIVATE KEEL_LINK_LIBDL)
     endif()
 endif()
-add_dependencies(keel_codegen keel_rt)
+add_dependencies(keel_codegen keel_rt keel_rt_compact)
 add_dependencies(keel_codegen keel_rt_wasm)
 keel_enable_warnings(keel_codegen)
 
@@ -513,6 +526,7 @@ add_custom_target(keelc ALL
 )
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
 install(FILES "$<TARGET_FILE:keel_rt>" DESTINATION lib RENAME libkeel_rt.a)
+install(FILES "$<TARGET_FILE:keel_rt_compact>" DESTINATION lib RENAME libkeel_rt_compact.a)
 if(_keel_wasm_archives)
     install(FILES ${_keel_wasm_archives} DESTINATION lib)
 endif()
@@ -658,6 +672,13 @@ target_compile_definitions(keelc_dwarf_debug_tests PRIVATE KEEL_VERIFY_LLVM_IR=1
 keel_enable_warnings(keelc_dwarf_debug_tests)
 keel_apply_rpath(keelc_dwarf_debug_tests)
 add_test(NAME keelc_dwarf_debug_tests COMMAND keelc_dwarf_debug_tests)
+
+add_executable(keelc_debug_decode_tests tests/test_debug_decode.cpp)
+target_link_libraries(keelc_debug_decode_tests PRIVATE keel_codegen)
+target_include_directories(keelc_debug_decode_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+keel_enable_warnings(keelc_debug_decode_tests)
+keel_apply_rpath(keelc_debug_decode_tests)
+add_test(NAME keelc_debug_decode_tests COMMAND keelc_debug_decode_tests)
 
 add_executable(keelc_llvm_perf_tests tests/test_llvm_perf.cpp)
 target_link_libraries(keelc_llvm_perf_tests PRIVATE keel_driver)

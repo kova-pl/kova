@@ -24,6 +24,21 @@ int64_t keel_backend_link_kir_ex(const char* kir_text, const char* out_exe_path,
                                  int64_t link_self_backend, const char* link_libraries,
                                  int64_t verify_llvm, int64_t retain_debug_obj);
 
+enum keel_release_symbols {
+    KEEL_RELEASE_SYMBOLS_NONE = 0,
+    KEEL_RELEASE_SYMBOLS_LINE_TABLES = 1,
+};
+
+// Opt-in line tables and automatic crash capture for native -O2/-O3 executables.
+// Emits a .dSYM bundle on macOS or a .debug sidecar on Linux. KIR @file/@loc
+// comments supply locations. Setting KEEL_CRASH_OUT during link also enables
+// automatic capture with KEEL_RELEASE_SYMBOLS_NONE.
+int64_t keel_backend_link_kir_with_symbols(const char* kir_text, const char* out_exe_path,
+                                          const char* keep_obj_path, int64_t opt_level,
+                                          int64_t link_self_backend, const char* link_libraries,
+                                          int64_t verify_llvm, int64_t retain_debug_obj,
+                                          int64_t release_symbols);
+
 // KIR may_suspend functions publish uint32_t keel_sl_fn_<name>(slab, ctx,
 // params..., call_slot). The caller supplies an aligned record
 // { void* continuation; Ret result; } with a null continuation on first call.
@@ -60,6 +75,9 @@ int64_t keel_backend_inspect_kir_target(const char* kir_text, int64_t opt_level,
                                        const char* graph_format, const char* header_path, int64_t dump_ir,
                                        const char* target_triple, int64_t wasm_debug);
 int64_t keel_backend_run(const char* executable, const char* const* args, int64_t argc);
+
+// The JSON result is valid until the next decode call on the same thread.
+const char* keel_debug_decode_packet_json(const char* packet_path, const char* symbols_dir);
 
 int64_t keel_host_dispatch_tool(int argc, char** argv);
 int64_t keel_host_dispatch_current_tool(int64_t argc);
