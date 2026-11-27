@@ -1,5 +1,7 @@
 #include "keel/ui_host/gtk4_host.hpp"
 
+#include "keel/ui/paint_color.hpp"
+
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -686,12 +688,10 @@ struct Gtk4NativeHost::Impl {
         return static_cast<int>(std::min<long>(rounded, INT_MAX));
     }
 
-    static GdkRGBA argb_color(uint32_t argb) {
-        const auto alpha = static_cast<float>((argb >> 24) & 0xff) / 255.0f;
-        const auto red = static_cast<float>((argb >> 16) & 0xff) / 255.0f;
-        const auto green = static_cast<float>((argb >> 8) & 0xff) / 255.0f;
-        const auto blue = static_cast<float>(argb & 0xff) / 255.0f;
-        return {red, green, blue, alpha};
+    static GdkRGBA gdk_color(uint32_t bits) noexcept {
+        const auto rgba = ui::rgba8_from_rrggbbaa(bits);
+        constexpr float byte = 1.0f / 255.0f;
+        return {rgba.r * byte, rgba.g * byte, rgba.b * byte, rgba.a * byte};
     }
 
     static void draw_canvas(GtkDrawingArea*, cairo_t*, int, int, gpointer) {}
@@ -835,7 +835,7 @@ struct Gtk4NativeHost::Impl {
         GtkSnapshot* snapshot = gtk_snapshot_new();
         const graphene_rect_t bounds = GRAPHENE_RECT_INIT(
             0.0f, 0.0f, std::max(1.0f, node.bounds.w), std::max(1.0f, node.bounds.h));
-        auto color = argb_color(node.paint.bg);
+        auto color = gdk_color(node.paint.bg);
         if (color.alpha == 0) color.alpha = 0.001f;
         gtk_snapshot_append_color(snapshot, &color, &bounds);
         return gtk_snapshot_free_to_node(snapshot);

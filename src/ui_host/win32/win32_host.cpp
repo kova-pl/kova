@@ -1,5 +1,7 @@
 #include "keel/ui_host/win32_host.hpp"
 
+#include "keel/ui/paint_color.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -788,12 +790,10 @@ struct Win32NativeHost::Impl {
         (void)composition_device->Commit();
     }
 
-    static D2D1_COLOR_F d2d_color(uint32_t argb) noexcept {
-        const float alpha = static_cast<float>((argb >> 24) & 0xff) / 255.0f;
-        const float red = static_cast<float>((argb >> 16) & 0xff) / 255.0f;
-        const float green = static_cast<float>((argb >> 8) & 0xff) / 255.0f;
-        const float blue = static_cast<float>(argb & 0xff) / 255.0f;
-        return {red, green, blue, alpha};
+    static D2D1_COLOR_F d2d_color(uint32_t bits) noexcept {
+        const auto rgba = ui::rgba8_from_rrggbbaa(bits);
+        constexpr float byte = 1.0f / 255.0f;
+        return {rgba.r * byte, rgba.g * byte, rgba.b * byte, rgba.a * byte};
     }
 
     bool ensure_render_target() noexcept {
@@ -862,7 +862,7 @@ struct Win32NativeHost::Impl {
             static_cast<UINT32>(node.text_utf16.size()), format,
             node.world_bounds.w, node.world_bounds.h, &layout);
         if (SUCCEEDED(result) && layout != nullptr && ensure_brush()) {
-            const uint32_t color = node.paint.color == 0 ? 0xfff5f5f5 : node.paint.color;
+            const uint32_t color = node.paint.color == 0 ? 0xf5f5f5ff : node.paint.color;
             (void)brush->SetColor(d2d_color(color));
             const D2D1_POINT_2F origin{node.world_bounds.x, node.world_bounds.y};
             render_target->DrawTextLayout(
@@ -880,7 +880,7 @@ struct Win32NativeHost::Impl {
                                bounds.y + bounds.h};
         const float maximum_radius = std::min(bounds.w, bounds.h) / 2;
         const float radius = std::clamp(node.paint.radius, 0.0f, maximum_radius);
-        if ((node.paint.bg >> 24) != 0) {
+        if (ui::rgba8_from_rrggbbaa(node.paint.bg).a != 0) {
             (void)brush->SetColor(d2d_color(node.paint.bg));
             if (radius > 0) {
                 const D2D1_ROUNDED_RECT rounded{rect, radius, radius};
@@ -889,7 +889,7 @@ struct Win32NativeHost::Impl {
                 render_target->FillRectangle(rect, brush);
             }
         }
-        if (node.border_width > 0 && (node.paint.border_color >> 24) != 0) {
+        if (node.border_width > 0 && ui::rgba8_from_rrggbbaa(node.paint.border_color).a != 0) {
             (void)brush->SetColor(d2d_color(node.paint.border_color));
             if (radius > 0) {
                 const D2D1_ROUNDED_RECT rounded{rect, radius, radius};

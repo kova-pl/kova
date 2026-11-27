@@ -1,3 +1,4 @@
+#include "keel/ui/paint_color.hpp"
 #include "keel/ui/sim_window.hpp"
 #include "keel/ui_host/win32_host.hpp"
 
@@ -580,6 +581,9 @@ void test_empty_frames() {
 } // namespace
 
 int main() {
+    constexpr auto color = keel::ui::rgba8_from_rrggbbaa(0x1258b980);
+    static_assert(color.r == 0x12 && color.g == 0x58 &&
+                  color.b == 0xb9 && color.a == 0x80);
     test_role_and_primitive_mapping();
     test_utf8_to_utf16();
     test_dispatch_all_ops_and_owned_text();

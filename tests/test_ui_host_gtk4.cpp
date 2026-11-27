@@ -1,3 +1,4 @@
+#include "keel/ui/paint_color.hpp"
 #include "keel/ui/sim_window.hpp"
 #include "keel/ui_host/gtk4_host.hpp"
 
@@ -563,6 +564,9 @@ void test_invalid_operations() {
 } // namespace
 
 int main() {
+    constexpr auto color = keel::ui::rgba8_from_rrggbbaa(0x1258b980);
+    static_assert(color.r == 0x12 && color.g == 0x58 &&
+                  color.b == 0xb9 && color.a == 0x80);
     constexpr size_t test_count = 6;
     test_all_primitives_and_parity();
     test_owned_batch_memory();
