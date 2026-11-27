@@ -699,7 +699,7 @@ static void test_select_races(bool sending) {
     auto* left = keel_mpmc_chan_create(1);
     auto* right = keel_mpmc_chan_create(1);
     check(left && right, "create select race channels");
-    for (int i = 0; i < 500; ++i) {
+    for (int i = 0; i < 2'000; ++i) {
         SelectRace race{{left, right}, {}, {}};
         race.sending = sending;
         if (sending) {
@@ -1837,6 +1837,144 @@ static void test_mpmc_wait_op_arm() {
     keel_mpmc_chan_destroy(channel);
 }
 
+static void test_buffered_direct_handoff_fifo() {
+    auto* channel = keel_mpmc_chan_create(4);
+    check(channel, "create direct-handoff channel");
+
+    struct Receiver {
+        keel_mpmc_chan_t* channel;
+        keel_completion_t parked;
+        int64_t value = -1;
+        keel_wait_status_t status = 0;
+    };
+    auto receive = [](void* arg) {
+        auto& receiver = *static_cast<Receiver*>(arg);
+        keel_carrier_set_switch_observer(announce_park, &receiver.parked);
+        receiver.status = keel_mpmc_chan_recv_wait(receiver.channel, &receiver.value, nullptr,
+                                                   after(5 * second));
+        keel_carrier_set_switch_observer(nullptr, nullptr);
+    };
+
+    Receiver first{channel, {}, -1, 0};
+    Receiver second_receiver{channel, {}, -1, 0};
+    keel_completion_init(&first.parked);
+    keel_completion_init(&second_receiver.parked);
+    std::thread first_thread(receive, &first);
+    check(keel_completion_wait(&first.parked, nullptr, after(second)) == KEEL_WAIT_OK,
+          "first receiver parks on an empty buffered channel");
+    std::thread second_thread(receive, &second_receiver);
+    check(keel_completion_wait(&second_receiver.parked, nullptr, after(second)) == KEEL_WAIT_OK,
+          "second receiver parks in FIFO order");
+    check(keel_mpmc_chan_try_send(channel, 10), "direct-handoff send succeeds");
+    check(keel_mpmc_chan_try_send(channel, 20), "second direct-handoff send succeeds");
+    first_thread.join();
+    second_thread.join();
+    check(first.status == KEEL_WAIT_OK && first.value == 10 &&
+              second_receiver.status == KEEL_WAIT_OK && second_receiver.value == 20,
+          "parked receivers receive directly handed-off values in FIFO order");
+
+    keel_wait_op_t canceled_op;
+    keel_wait_status_t status = KEEL_SYNC_WAIT_CLOSED;
+    check(keel_wait_op_init(&canceled_op), "initialize canceled receiver");
+    keel_carrier_wait_node_t canceled_node{};
+    int64_t canceled_value = -1;
+    check(!keel_mpmc_chan_wait_op_arm_recv(channel, &canceled_op, &canceled_node, &canceled_value,
+                                           &status),
+          "canceled receiver is still queued");
+    check(keel_wait_op_try_complete(&canceled_op, KEEL_WAIT_CANCELED, KEEL_WAIT_NO_ARM, 0),
+          "cancel the queued receiver");
+
+    check(keel_mpmc_chan_try_send(channel, 30) && keel_mpmc_chan_try_send(channel, 31),
+          "a canceled waiter cannot consume; both values enter the ring");
+    check(canceled_node.done.load(std::memory_order_acquire) == 1,
+          "an unlinked canceled arm publishes its done marker");
+    int64_t value = -1;
+    check(keel_mpmc_chan_try_recv(channel, &value) && value == 30 &&
+              keel_mpmc_chan_try_recv(channel, &value) && value == 31,
+          "ring values retain FIFO order before any later direct handoff");
+    keel_mpmc_chan_wait_op_cancel_recv(channel, &canceled_op, &canceled_node);
+    keel_wait_op_destroy(&canceled_op);
+
+    keel_wait_op_t third;
+    check(keel_wait_op_init(&third), "initialize empty-ring receiver");
+    keel_carrier_wait_node_t third_node{};
+    int64_t third_value = -1;
+    check(!keel_mpmc_chan_wait_op_arm_recv(channel, &third, &third_node, &third_value, &status),
+          "receiver parks again on the drained ring");
+    check(keel_mpmc_chan_try_send(channel, 40), "empty-ring send completes directly");
+    check(keel_wait_op_park(&third, static_cast<uint64_t>(after(second))) == KEEL_WAIT_COMPLETED &&
+              third_value == 40,
+          "an empty ring delivers directly without a stale ring item");
+    check(third_node.done.load(std::memory_order_acquire) == 1,
+          "a direct-handoff winner publishes its done marker");
+
+    keel_mpmc_chan_wait_op_cancel_recv(channel, &third, &third_node);
+    keel_wait_op_destroy(&third);
+    keel_mpmc_chan_destroy(channel);
+}
+
+static void test_abi_select_channel_hammer() {
+    constexpr int producers = 2;
+    constexpr int consumers = 2;
+    constexpr int per_worker = 50'000;
+    constexpr int items = producers * per_worker;
+    struct Hammer {
+        keel_mpmc_chan_t* channels[2];
+        std::array<std::atomic<unsigned>, items> seen{};
+        std::atomic<int> received{0};
+        std::atomic<int64_t> checksum{0};
+        int64_t deadline = after(30 * second);
+    } hammer{};
+    hammer.channels[0] = keel_mpmc_chan_create(64);
+    hammer.channels[1] = keel_mpmc_chan_create(64);
+    check(hammer.channels[0] && hammer.channels[1], "create select hammer channels");
+
+    std::vector<std::thread> workers;
+    for (int producer = 0; producer < producers; ++producer) {
+        workers.emplace_back([&, producer] {
+            for (int i = 0; i < per_worker; ++i) {
+                const int64_t value = int64_t{producer} * per_worker + i;
+                keel_abi_select_arm_t arms[]{
+                    {KEEL_SELECT_SEND,
+                     reinterpret_cast<intptr_t>(hammer.channels[i & 1]), value},
+                    {KEEL_SELECT_SEND,
+                     reinterpret_cast<intptr_t>(hammer.channels[(i + 1) & 1]), value},
+                };
+                int64_t status = 0;
+                check(keel_abi_select_wait_inline_ex(arms, 2, nullptr, &status) >= 0 &&
+                          status == KEEL_WAIT_OK,
+                      "select hammer send completes");
+            }
+        });
+    }
+    for (int consumer = 0; consumer < consumers; ++consumer) {
+        workers.emplace_back([&] {
+            for (int i = 0; i < per_worker; ++i) {
+                keel_abi_select_arm_t arms[]{
+                    {KEEL_SELECT_RECV, reinterpret_cast<intptr_t>(hammer.channels[0]), 0},
+                    {KEEL_SELECT_RECV, reinterpret_cast<intptr_t>(hammer.channels[1]), 0},
+                };
+                int64_t value = -1;
+                int64_t status = 0;
+                check(keel_abi_select_wait_inline_ex(arms, 2, &value, &status) >= 0 &&
+                          status == KEEL_WAIT_OK && value >= 0 && value < items,
+                      "select hammer receive completes");
+                check(hammer.seen[value].fetch_add(1) == 0, "select hammer receives unique values");
+                ++hammer.received;
+                hammer.checksum += value;
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    check(hammer.received == items &&
+              hammer.checksum == int64_t{items} * (items - 1) / 2,
+          "select hammer transfers every item exactly once");
+    for (const auto& count : hammer.seen) {
+        check(count.load() == 1, "select hammer has no duplicate or missing values");
+    }
+    for (auto* channel : hammer.channels) keel_mpmc_chan_destroy(channel);
+}
+
 static void test_wait_gate_contention() {
     keel_wait_gate_t gate;
     keel_wait_gate_init(&gate);
@@ -1898,6 +2036,8 @@ int main() {
     test_scope_exit_races();
     test_supervisor_drain();
     test_mpmc_wait_op_arm();
+    test_buffered_direct_handoff_fifo();
+    test_abi_select_channel_hammer();
     test_wait_gate_contention();
     return 0;
 }
