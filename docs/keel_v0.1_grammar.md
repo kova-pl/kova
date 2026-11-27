@@ -1,6 +1,6 @@
-# Keel v0.1 冻结文法规范（EBNF 与 C++ 前端解析契约）
+# Keel 冻结文法规范（v0.1 基准 · v1.0 模态内核对齐）
 
-本文档定义 **Keel（龙骨）v0.1** 的完整词法、EBNF 语法、Pratt 运算符优先级表及消歧规则。文法专为 **现代 C++ Stage-0 宿主编译器（`keelc`）** 与 **Stage-1 纯 Keel 自举前端** 的单遍、零回溯、多文件并行解析设计。
+本文档定义 **Keel（龙骨）** 的完整词法、EBNF 语法、Pratt 运算符优先级表及消歧规则。文法专为 **Stage-1 纯 Keel 自举前端（权威演进）** 与冻结的 C++ Stage-0 引导种子的单遍、零回溯、多文件并行解析设计，并已同步对齐 **[v1.0 世界分级模态内核最终规范](design/v1-modal-kernel.md)**。
 
 ## 1. 编译器友好设计硬约束
 
@@ -8,25 +8,28 @@
 
 2. **上下文无关解析（零符号表依赖）**：采用方括号泛型 `[T]`（含受限常量泛型 `[T, const N: usize]`）与预导入 `Result[T, E]` / `Option[T]`（可失败结果类型仅写作 `Result[T, E]`，**`E!T` 与 `T ! E` 均非受支持表层语法**；亦摒弃 C++ 尖括号泛型），Parse 阶段完全不依赖类型或符号表，所有 `.keel` 源文件可 100% 并行词法与语法分析。
 
-3. **统一 `@annotation` 前置位**：所有编译期修饰（`@unique`、`@view`、`@borrow`、`@pure`、`@no_alloc`、`@no_suspend`、`@derive`、`@mgr_policy`、`@mgr_accepts`、`@cfg`、`@preview`、`@must_use`、`@allow`、`@test`、`@doctest`、`@additive`、`@json`、`@orm`；方案 A 下已移除 `@value`，类别 B 已将 `@may_suspend` 翻转为 `@no_suspend` 并以 `Key[T]` 替代 `@context_value`）均采用小写蛇形 `@name(...)` 语法且只附着在声明、字段、语句或类型头部，不污染关键字表。
+3. **统一 `@annotation` 前置位**：所有编译期修饰（`@unique`、`@view`、`@borrow`、`@pure`、`@no_alloc`、`@no_suspend`、`@effects_of`、`@derive`、`@mgr_policy`、`@mgr_accepts`、`@cfg`、`@preview`、`@must_use`、`@allow`、`@test`、`@doctest`、`@additive`、`@json`、`@orm`；已移除 `@value`、`@may_suspend` 与 `@context_value`）均采用小写蛇形 `@name(...)` 语法且只附着在声明、字段、语句或类型头部，不污染关键字表。
 
 4. **声明与表达式严格分层**：顶层声明、语句与类型使用递归下降（LL(1)），表达式使用 Pratt Parsing（单遍绑定力表）。
 
 ## 2. 词法与关键字表
 
-### 2.1 保留关键字（43 个）
+### 2.1 保留关键字（44 个，v1.0 收敛版）
 
 ```
 package   import    pub       struct    enum      trait     impl
-fn        gen       yield     type      const     comptime  let
-mut       move      new       return    if        else      match
-for       in        while     break     continue  defer     with
+fn        type      const     comptime  let       mut       move
+new       return    if        else      match     for       in
+while     break     continue  defer     errdefer  using     with
 select    try       catch     orelse    context   extern    unsafe
-true      false     void      dyn       own       as
-test      fuzz      bench
+true      false     void      dyn       own       as        ref
+frozen    test      fuzz      bench
 ```
 
-说明：`unique`、`view`、`borrow`、`pure`、`no_alloc`、`no_suspend`、`derive`、`cfg`、`preview`、`allow`、`must_use`、`deprecated`、`mgr_policy`、`mgr_accepts`、`additive` 等均为 `@annotation` 名称，**不占用保留关键字**（方案 A 已移除 `@value`，类别 B 已将 `@may_suspend` 翻转为 `@no_suspend` 并以 `Key[T]` 替代 `@context_value`）。
+说明：
+* **v1.0 新增/显式收敛**：新增 `using`（移动撤防线性资源槽位）与 `errdefer`（仅在错误/取消/`trap` 路径触发的回滚块），并将模态引用三点格中的 `ref` 与 `frozen`（`ref mut T` / `ref frozen T` / `ref T`）纳入规范类型前缀。
+* **v1.0 移除**：正式移除早期草案中的 `gen` 与 `yield`（无栈生成器砍除，统一由 MVS `Iterator` 与有栈协程通道承担，参见 [v1.0 最终架构规范](design/v1-modal-kernel.md)）。
+* `unique`、`view`、`borrow`、`pure`、`no_alloc`、`no_suspend`、`effects_of`、`derive`、`cfg`、`preview`、`allow`、`must_use`、`deprecated`、`mgr_policy`、`mgr_accepts`、`additive` 等均为 `@annotation` 名称，**不占用保留关键字**。
 
 ### 2.2 词法单元与自动换行终止（ASI）
 
@@ -123,13 +126,13 @@ ImplMember   ::= Annotation* Visibility?
                  ( AssocTypeBind | FnDecl ) ;
 AssocTypeBind::= 'type' Ident '=' Type ;
 
-(* 函数与栈绑定生成器声明：统一强制显式 `-> T` / `-> void` 返回类型，支持 @borrow(...) 借用源声明 *)
-(* 注：自举迁移期间遗留无箭头声明语法仅作临时过渡，规范表层语法统一为 `fn f(...) -> T`。 *)
+(* 函数声明：统一强制显式 `-> T` / `-> void` 返回类型，支持 @borrow(...) 与 @effects_of(f) *)
+(* 注：v1.0 已移除早期草案的 `gen fn` / `yield` 语法。 *)
 FnDecl       ::= FnSig Block ;
 ExternFnDecl ::= 'extern' StringLit? FnSig ;
-FnSig        ::= 'comptime'? 'gen'? 'fn' Ident GenericParams?
+FnSig        ::= 'comptime'? 'fn' Ident GenericParams?
                  '(' ParamList? ')' ReturnType ;
-ReturnType   ::= Annotation* '->' ( 'yield' Type | Type ) ;
+ReturnType   ::= Annotation* '->' Type ;
 ParamList    ::= Param ( ',' Param )* ','? ;
 Param        ::= ParamMode? Ident ( ':' Type )? ;     (* `self` / `mut self` / `move self` 可省略 `: Type` *)
 ParamMode    ::= 'mut' | 'move' ;
@@ -165,9 +168,9 @@ PrimaryType  ::= 'void'
                | TupleType
                | NamedType ;
 
-(* 切片 `[]T` / `[]mut T`、定长值数组 `[N]T` 与方案 A 显式受管堆引用 `ref T`（见语言规范 §3.7） *)
+(* 切片 `[]T` / `[]mut T`、定长值数组 `[N]T` 与 v1.0 三点模态引用格 `ref mut T` / `ref frozen T` / `ref T` *)
 SliceOrArrayType ::= '[' ( IntLit | ModulePath )? ']' 'mut'? PrimaryType ;
-RefType          ::= 'ref' PrimaryType ;
+RefType          ::= 'ref' ( 'mut' | 'frozen' )? PrimaryType ;
 PtrType          ::= '*' ( 'const' | 'mut' )? PrimaryType ;
 ImplTraitType    ::= 'impl' TraitBoundList ;
 DynTraitType     ::= 'own'? 'dyn' TraitBoundList ;
@@ -186,10 +189,11 @@ TypeOrConstArg   ::= IntLit | CharLit | 'true' | 'false' | Type ;
 Block        ::= '{' Stmt* Expr? '}' ;
 
 Stmt         ::= LetStmt
+               | UsingStmt
                | DeferStmt
+               | ErrDeferStmt
                | WithStmt
                | ReturnStmt
-               | YieldStmt
                | BreakStmt
                | ContinueStmt
                | IfStmt
@@ -199,13 +203,16 @@ Stmt         ::= LetStmt
                | ExprOrAssignStmt ;
 
 LetStmt      ::= 'let' 'mut'? Pattern ( ':' Type )? '=' Expr ;
+(* 移动撤防的线性资源槽位：正常出块或异常退出自动清理；一旦 `move` 转出即自动撤防，杜绝 defer 与 move 冲突 *)
+UsingStmt    ::= 'using' 'mut'? Pattern ( ':' Type )? '=' Expr ;
 DeferStmt    ::= 'defer' ( Block | Expr ) ;
+(* 仅当所在作用域经由 Err / 取消 / 受控 trap 非正常退出时按 LIFO 逆序执行 *)
+ErrDeferStmt ::= 'errdefer' ( Block | Expr ) ;
 WithStmt     ::= 'with' '(' WithBindingList ')' Block ;
 WithBindingList ::= WithBinding ( ',' WithBinding )* ','? ;
 WithBinding  ::= ( Ident ':' )? Expr ;
 
 ReturnStmt   ::= 'return' Expr? ;
-YieldStmt    ::= 'yield' Expr ;
 BreakStmt    ::= 'break' Expr? ;
 ContinueStmt ::= 'continue' ;
 

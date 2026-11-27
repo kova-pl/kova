@@ -1,8 +1,9 @@
 # Keel 4-Tier Coroutine & Connection Memory Architecture
 
-> **Status**: Architecture Specification
+> **Status**: Architecture Specification (Aligned with [Keel v1.0 Modal Kernel Spec](v1-modal-kernel.md))
 > **Scope**: Runtime (`src/runtime/`), Standard Library HTTP (`std/http/http.keel`), Compiler Lowering (`LlvmStacklessPass`)
 > **Target**: Scale Keel from ~75 KiB / parked connection down to sub-KiB per-task resident memory without sacrificing colorless ergonomics, C FFI safety, or `< 1s` incremental Debug builds.
+> **v1.0 Alignment Note**: On Linux at 100k+ connections, individual `mmap` + `mprotect` guard pages per coroutine risk hitting `vm.max_map_count` (`65530`); Tier 3/4 and slab-backed 16–32 KiB stack pools paired with C FFI `systemstack` switching directly mitigate VMA exhaustion. See §5.6 for the v1.0 `cleanup_top` update replacing the transitional v0.2 `siglongjmp` / `E0220` restriction.
 
 ---
 
@@ -132,7 +133,7 @@ Tier 3 reuses `keel_carrier_phase_t` (`src/runtime/rt_carrier.c`) to guarantee r
 Certain operations cannot safely freeze onto a shared stack:
 - **`select` across multiple waitables** where stack-local state or multi-arm registration is active.
 - **Active C FFI callbacks** (where C code may have stashed a pointer to a stack local in a global/heap structure).
-- **Trap isolation boundaries** (`rec->isolation.isolation_top != NULL`, which `carrier_park` already guards).
+- **Transitional v0.2 `siglongjmp` trap boundaries** (`rec->isolation.isolation_top != NULL`, which v0.2 `carrier_park` guards until migrated to v1.0 fiber-level intrusive `cleanup_top` + userland register restore; see §5.6).
 
 For these cases, Tier 3 supports **zero-copy mid-flight `pin_freeze` promotion**:
 - Instead of copying $S_w$ out, `rec` **takes ownership of $S_w$** as its own pinned private stack (zero `memcpy`), and worker $w$ immediately grabs a fresh `shared_stack` $S'_w$ from the stack pool.
@@ -170,9 +171,12 @@ Because stackless frames live in `keel_async_slab_t` rather than a contiguous OS
 - When a stackless function $A$ calls another `may_suspend` function $B$ (including mutually or directly recursive calls), $A$ allocates $B$'s frame from `keel_async_slab_t` and suspends waiting on $B$'s completion.
 - On I/O readiness, the scheduler resumes the leaf frame directly (or bubbles completion up the `parent` chain via tail-resumption), avoiding $O(\text{depth})$ trampolining on every wake.
 
-### 5.6 Unified `with (err: ...)` `@no_suspend` Compile-Time Rule (`E0220`)
-- Scoped error/trap handlers (`with (err: ...)` / isolation boundaries) cannot remain active across a suspension point (matching the runtime invariant in `carrier_park`).
-- The compiler enforces `@no_suspend` statically: any `may_suspend` call inside a `with (err: ...)` block is rejected at compile time with diagnostic **`E0220`**, unifying stackful and stackless safety rules.
+### 5.6 Trap Isolation & Suspension: From v0.2 `E0220` to v1.0 Fiber-Level `cleanup_top`
+- **v0.2 Transitional Implementation (`siglongjmp` + `E0220`)**: In the v0.2 C runtime, trap isolation temporarily relies on OS-stack-anchored `siglongjmp` (`rec->isolation.isolation_top != NULL`), which cannot survive coroutine suspension or carrier migration and previously forced a compile-time `@no_suspend` restriction (`E0220`) on `with (err: ...)` blocks.
+- **v1.0 Target Contract ([`v1-modal-kernel.md`](v1-modal-kernel.md) R1, R6 & R7)**:
+  - `siglongjmp` is **replaced** by a **fiber-level intrusive stack cleanup chain (`cleanup_top`) + userland register restore**, keeping LLVM functions `NoUnwind` (zero DWARF landing-pad overhead, preserving `< 1s` incremental Debug builds) while executing all `defer` / `errdefer` / `using` / `TaskScope.join()` cleanups deterministically.
+  - Because `cleanup_top` and `LocalMut` island pins live on the **logical fiber** (`keel_exec_rec_t`) rather than a pinned OS thread stack, **ordinary coroutine I/O suspension and carrier migration are fully allowed** inside both `m.with_mut(...)` and `std.err.isolate(...)` (only `ErrorManager.decide` itself remains `@no_suspend`).
+  - Under Tier 4 auto-stackless lowering, `cleanup_top` links seamlessly with `keel_async_frame_hdr_t` frames, removing the legacy `E0220` restriction once the v1.0 runtime migration completes.
 
 ### 5.7 Hybrid Stackful Fallback & CI Dual-Mode Parity
 Not all calls can be lowered to stackless state machines:

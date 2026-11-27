@@ -1,7 +1,8 @@
-# Keel 语言架构与工程设计规范（v0.1 草案）
+# Keel 语言架构与工程设计规范（v0.1 草案 · v1.0 模态内核对齐）
 
 代号释义：Keel（龙骨）取船体底部承重龙骨之意，面向高并发、多租户服务端应用与云基础设施。设计目标是可检查的安全语义、高效开发、可控资源成本与较低尾延迟；这些目标需要以明确的语言规则、运行时协议及基准验证。
-本次修订：2026-11-25。已确定方向包括全局 Manager、受管理的 Request 对象，以及面向 AI coding 的整门语言设计；本次同时审阅新增的构建、文档、检查器与测试体系。宿主编译器采用现代 C++（规划自举），取消独立运行期 Program VM，统一采用极速 Debug 原生编译轨道与 Release AOT 优化轨道（仅保留极简编译期 comptime 求值器）；候选 API、实现策略和待决语义明确标注，示例不代表语法与 ABI 已冻结。
+
+> **v1.0 最终架构定稿（2026-11-27 权威收敛）**：本文档中的早期 v0.1 草案现已统一收敛至 **[Keel v1.0 世界分级模态 `MemManager` 内核最终架构规范 (`docs/design/v1-modal-kernel.md`)](design/v1-modal-kernel.md)**。核心定稿包括：确立 **AI Agent 为默认第一代码作者**、**R1–R7 七条黄金法则**（封装孤岛激活 `with_mut`/`with_ref`、三点引用格 `ref mut`/`ref frozen`/`ref`、0%-RC 24B German `String`/`Bytes` + 冷 Slab `AnyError` + 显式 `evacuate`、移除正常 8B `ref` 运行期代际检查与 `RefCell`、复用池统一 `SlotMap[Tag, T]`、可选静默单岛微 GC `LocalGcMgr`、`using` + `errdefer` + 纤程 `cleanup_top` 用户态恢复、`io_uring` `@unique IoBuf`、`@effects_of`、`ErrorManager.decide` + 崩溃净洁 `std.err.isolate`、粘滞电平取消与 `DomainSlot`/`ScopedSlot`）、**砍除清单**（默认 VWT 共享泛型字典、`gen fn`、`ErrorManager.on_err`、假 `@derive(copy_from)` 等）、**三层透明替代 Spring AOP** 以及 **Stage-1 Typed HIR P0 优先底座**。正文相关章节及 §14.1 已同步对齐。
 
 ## 1. 核心定位与跨语言坐标系
 
@@ -15,7 +16,7 @@ Keel 希望同时改善开发反馈速度、安全约束与资源可控性。下
 | 抽象与元编程 | 接口、泛型与外部代码生成 | Trait、ADT 与过程宏 | 模板、Concepts 与反射演进 | comptime 与显式类型元编程 | 接口、泛型与运行时工具 | Trait、受控 comptime 与可查询契约 |
 | 并发模型 | Goroutine；任务生命周期由应用组织 | async 生态与所有权规则组合 | 协程与并发库共同提供运行模型 | 显式 I/O 与调度接口 | 线程、虚拟线程与并发库 | 有栈协程、结构化任务与明确取消协议 |
 | 尾延迟关注点 | GC、分配、调度与阻塞路径 | 释放成本、分配、锁与调度 | 分配、释放、异常与同步路径 | 分配器、I/O 与资源释放策略 | GC、JIT、调度与阻塞路径 | 管理器预算、回收积压、取消与清理成本 |
-| 构建与产物策略 | 包编译与构建缓存 | 单态化、优化及增量缓存 | 头文件/模块、模板与链接 | 编译期求值、后端与增量构建 | 字节码构建与运行时编译 | 共享泛型、语义依赖图与有界 CAS |
+| 构建与产物策略 | 包编译与构建缓存 | 单态化、优化及增量缓存 | 头文件/模块、模板与链接 | 编译期求值、后端与增量构建 | 字节码构建与运行时编译 | 定义点受检单态化、`.bmeta` 头部契约与有界 CAS |
 
 ### 1.2 明确的设计非目标（Non-Goals）
 
@@ -47,23 +48,23 @@ package order.service
 import std.time.Duration
 import infra.http.{HttpRequest, HttpResponse}
 
-@value struct OrderItem: Json {
+struct OrderItem: Json {
     sku: String,
     qty: u32,
     note: Option[String] = None,
 }
 
-@value enum PayStatus {
+enum PayStatus {
     Pending,
     Paid(tx_id: u64, at: i64),
     Failed(reason: String),
 }
 
-@pure fn with_extra_qty(item: OrderItem, delta: u32) OrderItem {
+@pure fn with_extra_qty(item: OrderItem, delta: u32) -> OrderItem {
     return OrderItem { qty: item.qty + delta, ..item }
 }
 
-@pure fn summarize(item: OrderItem, status: PayStatus) String {
+@pure fn summarize(item: OrderItem, status: PayStatus) -> String {
     let tag = match status {
         .Pending => "waiting",
         .Paid(tx_id, _) => "ok:" ++ tx_id.to_str(),
@@ -88,7 +89,7 @@ v0.1 源语言最小词法与控制流基线：采用类 Go 换行自动语句�
 
 Keel 严格践行**“栈上皆局部值（let），堆上皆归 Manager（mgr）”**的统一内存铁律：语言不存在游离于 Manager 之外的裸堆指针或孤立堆所有权容器，也不再人为割裂“全局魔法 Manager”与“子 Manager”——**所有管理器均为实现标准 Manager Trait 的普通 struct**，且不引入冗余的 group 概念（不同生命周期批次直接由不同 Manager 实例表达）。
 
-1. **正交可组合的 Manager Trait 家族**：所有管理器均为普通 struct，不引入冗余的 group 概念或孤立的 Supervisor 特例。管理器按需实现一个或多个正交的标准能力 Trait：（1）**MemManager（内存托管能力）**：类型化对象分配（支持 `@mgr_accepts(...)` 准入约束）、`destroy(mut self)`、`stats(self) MgrStats` 与 `@pure fn validate(...) bool`（默认恒返回 true，去虚化或已知具体类型时由编译器常量折叠消除至物理零开销；Arena/租期型 Manager 可按需重写以结合代际/Epoch 拦截悬垂访问；跨 Manager 复制能力由数据类型的 `CopyFrom` Trait 承担）；（2）**TaskManager（协程托管能力）**：池化有栈协程 spawn、并发配额背压（`Result[void, SpawnErr]`）、并发契约模式（.local 单核亲和、.isolated 跨核独立子池、.shared\_sync 同步共享）与优雅关停（原孤立的 Supervisor 直接统一为实现 TaskManager + ErrorManager 的标准 struct）。语言核心仅定义 TaskManager Trait 及其并发安全契约（.local / .isolated / .shared\_sync，供编译器据此执行对应的静态并发写检查）；具体默认并发模式属于标准库实现选择（如标准库默认 DefaultTaskMgr 采用 .isolated 跨核均衡，同时提供 .local 核亲和实现），第三方框架与用户代码均可自由实现 TaskManager Trait 并声明自身并发模式；（3）**ErrorManager（错误与故障接管能力）**：`on_err`（集中映射协程顶层冒泡的代数错误类型 ADT）与 `on_trap`（接管越界/除零/子池超配额等非预期故障，实现单任务熔断隔离或升级销毁 Worker）。一个 struct 既可只实现单一 Trait（如 ArenaMgr 仅实现 MemManager），也可同时实现多个 Trait（如 HttpMgr 同时实现 MemManager + TaskManager + ErrorManager，达成协程池、每请求专属 Arena 与错误/故障兜底的一体化托管）。通过 with (http\_mgr) { ... } 挂入 context 时，编译器静态展开绑定对应独立槽位（context.mem、context.task、context.err），.bmeta 仍按实际触碰的独立槽位记录精确依赖。上述核心标准 Trait（MemManager、TaskManager、ErrorManager 及跨 mgr 复制门控 CopyFrom）的 v0.1 候选精确签名见附录 A.9。
+1. **正交可组合的 Manager Trait 家族（对齐 v1.0 R1–R7）**：所有管理器均为普通 struct，不引入冗余的 group 概念或孤立的 Supervisor 特例。管理器按需实现一个或多个正交的标准能力 Trait：（1）**MemManager（世界分级模态内存孤岛能力）**：负责 `ArenaMgr`/`MutIsland`、`FrozenIsland` 与可选静默单岛微 GC `LocalGcMgr` 的类型化分配（支持 `@mgr_accepts(...)` 准入约束）、`destroy(mut self)` 与 `stats(self) -> MgrStats`；v1.0 **废除 `MemManager.validate`** 与正常 8B `ref` 上的运行期 64KB 代际检查（安全性由 R1 封装激活 `with_mut`/`with_ref` 与静默关闭数学证明，跨孤岛深拷由显式 `Evacuable` / `scratch.evacuate(dto)` 承担，复用对象池统一使用 `SlotMap[Tag, T]` + 8B `Handle[Tag]`）；（2）**TaskManager（协程托管能力）**：池化有栈协程 spawn、并发配额背压（`Result[void, SpawnErr]`）、并发契约模式（`.local` 单核亲和、`.isolated` 跨核独立子池、`.shared_sync` 同步共享）与优雅关停（Supervisor 统一为实现 `TaskManager` + `ErrorManager` 的标准 struct）；（3）**ErrorManager（受控故障决策能力）**：v1.0 **砍除 `on_err`**（预期业务错误统一由对称 `Result[T, E]` + `try` 显式流转），仅保留 `@no_suspend fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> TrapDecision`，与崩溃净洁单任务隔离原语 `std.err.isolate[T: ModeCrossing]` 配合使用。通过 `with (http_mgr) { ... }` 挂入 `context` 时，编译器静态展开绑定对应独立槽位（`context.mem`、`context.task`、`context.err`），且 `with` 仅压入 16 字节零堆栈上证据帧。上述核心标准 Trait 的 v1.0 精确签名见附录 A.9。
 2. **“本体在堆、守卫在栈”与跨协程 move 移交**：Manager 的内存池与元数据驻留于堆上，创建时在当前协程栈帧返回不可复制的轻量栈守卫（Owner Guard），栈帧退出时自动触发 `destroy()`（`main` 栈帧持有的守卫自然覆盖进程全生命周期，请求函数栈帧持有的守卫自然覆盖单次请求）。若需提前初始化长连接 `conn_mgr` 并交给连接协程长期存活，在挂入 `with` 借用前直接将 8 字节栈守卫显式 `move` 入目标协程栈帧即可安全转移销毁责任（处于 with 活跃借用期内静态禁止 move）。每个协程的 context 必定持有有效的默认内存托管槽位 context.mem（运行域入口经 with (...) 装配域级根默认 mem / task / err 管理器，局部经 with (mem: sub\_mgr) 或 with (sub\_mgr) 派生切换当前默认分配目标，子 Manager 配额记入父级/域级预算账本）。运行域装配前由运行时受信任引导分配器按声明顺序构造根管理器及 io / clock / rng 基础设施，任一组件初始化失败则按逆序销毁已构造组件；进程或运行域正常退出时严格按‘停止接纳新任务 → 取消并排空 TaskManager 协程及在途 I/O → 刷写 trace → 销毁 io / clock / rng → 销毁根 MemManager’的逆序依赖收尾。main 返回未捕获业务错误或发生根级未恢复 trap 时，在完成运行域逆序收尾与诊断输出后映射为非零进程退出码；配合第 12.1 节禁止未受控模块级可变全局变量规则，模块顶层仅允许编译期 const / comptime 常量求值，不提供绕过 context 执行副作用的运行期包级 init() 初始化函数。
 
 ### 3.2 可变值语义与访问契约
@@ -98,10 +99,10 @@ Keel 严格践行**“栈上皆局部值（let），堆上皆归 Manager（mgr�
    * 只读借用（fn read(u: User)）：沿用当前草案的默认参数方向，在借用有效期间限制会破坏该视图的写入或回收。按值还是按地址传递属于 ABI 决策，不以固定的“两机器字”阈值定义语言语义。
    * 独占可变借用（fn update(mut u: User)）：声明端与调用端标记 mut，检查器验证冲突访问不能同时发生。受管对象、容器元素与内部可变类型也须定义一致的访问或同步契约，不能通过全局 Manager 绕过别名约束。
    * 所有权转移（fn consume(move u: User)）：显式转移相应责任并使源绑定不可继续使用；转移值本身不会自动延长其可达存储的有效期。移动后重新初始化、析构与错误路径的规则需一并定义。
-5. **纯值聚合类型（`struct` / `enum`）与显式受管堆引用（`ref T`）（方案 A，与泛型 `[T]` 正交）**：
-   * **纯值语义（Pure MVS）**：所有 `struct` / `enum` 默认皆为纯值（`let` 绑定不可重赋值，`let mut` 为无别名独占可变值），**不再使用 `@value` 注解**。纯数据性质（`Copy`、`Send + Share`、无浮点时的结构 `Eq`/`Hash`）由字段结构自动推导；包含任意 `@unique` 字段时自动传播不可复制 `move` 语义；包含 `ref T` 时复制仅保留同一受管引用身份而不授予额外写权限。`String` / `Bytes` 采用短串内联（SSO）+ 长串原子引用计数不可变切片（分配计入当前 `context.budget`），`String` 强制维持合法 UTF-8 编码不变量。对于递归不可变数据结构，标准库远期可提供受控盒装抽象（`Frozen[T]` 公共语义与表示尚待最终定型，当前以内部不可变 RC 缓冲支撑核心类型）。
-   * **显式受管引用（`ref T`）与 `@view` 栈视图**：由 `new T { ... }` 或 `new(mgr) T { ... }` 分配的堆对象具有显式受管引用类型 `ref T`（目标为 8 字节受管句柄 + `MemManager` 代际守卫，条件成立时 `Option[ref T]` 享全零空位压缩；显式身份比较使用 `ref_eq(a, b)`；注：当前 Stage-0 C 桥接层句柄含指针与代际，返回桥接仍会丢弃代际，紧凑 8 字节代表需经独立跨产物验证后方可封板）。**`ref T` 默认采用共享只读语义（Shared-Read by Default）**：普通读取无需全局隐式 `RefCell` 运行期借用守卫 `trap`，写入必须通过静态证明的独占路径或显式同步原语（如 `Mutex[T]` / `Atomic[T]`）完成。普通 `struct` 静态禁止直接内嵌裸局部借用切片 `[]T` / `[]mut T`；底层 `@no_alloc` 零拷贝解析确需借用视图时使用 `@view struct`（仅允许驻留栈帧，禁止逃逸出借用源作用域；跨函数返回 `@view` 或 `[]T` 默认绑定全部可借用输入参数，多源子集使用 `@borrow(param1, ...)` 显式标注并写入 `.bmeta`）。
-   * **最小化 `move` 与最后使用点优化**：显式 `move` 仅强制用于 `@unique` 独占资源/守卫或显式消费参数（`fn consume(move x: T)`）；普通纯值 `struct` 赋值与传参无需到处书写 `move`，编译器通过最后使用点分析自动将末次使用降级为零拷贝移动或原位复用。长 `String` / `Bytes` / `AnyError` 共享内部不可变引用计数（RC）缓冲，**公开 `Frozen[T]` / `Arc[T]` 延后至后 v0.1**。
+5. **纯值聚合类型（`struct` / `enum`）与世界分级模态引用（`ref mut T` / `ref frozen T` / `ref T`）（v1.0 R1–R4 定稿）**：
+   * **纯值语义（Pure MVS）**：所有 `struct` / `enum` 默认皆为纯值（`let` 绑定不可重赋值，`let mut` 为无别名独占可变值），**彻底移除 `@value` 注解**。纯数据性质（`Copy`、`Send + Share`、`ModeCrossing`、无浮点时的结构 `Eq`/`Hash`）由字段结构自动推导；包含任意 `@unique` 字段时自动传播不可复制 `move` 语义。**`String` / `Bytes` 采用 0%-RC 24 字节 German 布局**（`SSO <= 23B` | `STATIC_LITERAL` | `ISLAND_PTR` 归属当前 `context.mem` 孤岛，全链路零原子引用计数，保护 `ArenaMgr.destroy()` 纯 O(1) 复位与 `freeze()` O(1) 深度冻结），`String` 强制维持合法 UTF-8 编码不变量。边界错误容器 `AnyError` 采用分离式不可变移动专用（Move-Only）冷 Slab 数据包（`ModeCrossing`，禁止嵌入 `ArenaMgr` 结构体，跨临时池通过 `try` 零悬垂传播）。
+   * **三点模态引用格与纯 8 字节指针（零运行期代际/RefCell）**：由 `new T { ... }` 分配的受管堆引用遵循三点能力格 **`ref mut T <: ref T`** 与 **`ref frozen T <: ref T`**（普通 `ref T` 为通用只读超类型且**静态禁止存入堆字段**，一个函数体通吃所有模态，彻底免写 `<'a>`）。物理表示上统一为**纯 8 字节非空指针**（`Option[ref T]` 享全零空位压缩；**彻底移除正常路径的 64KB Chunk 代际校验与隐式 `RefCell`**，调试诊断由 `--sanitize=mem` 承担）。原始 `ref mut T` / `ref T` 仅存在于词法 `m.with_mut(|root: ref mut Root| -> R)` 或 `m.with_ref(...)` 块内（`R: ModeCrossing`），退出 `}` 即静态静默证明 0 条外部裸 `ref` 存活；块内原生允许协程 I/O 挂起与跨核迁移（`LocalMut: Send + !Sync`）。持久跨岛不可变边通过 `m.import(&frozen_cfg)` 持有岛级 `Arc[FrozenIsland]`（严格无环 DAG，0 单对象 RC）。
+   * **显式 `evacuate`、`SlotMap` 与 `@view` 栈视图**：需要把含 `String`/`Bytes`/`Vec`（`Evacuable`）的 DTO 从临时 `scratch` 孤岛带出到外层池时，显式调用 `scratch.evacuate(dto)`（绝无隐式静默深拷贝）。复用型对象池与带环可变图统一使用标准库 `SlotMap[Tag, T]` + 8 字节代际索引 `Handle[Tag]`。普通 `struct` 静态禁止直接内嵌裸局部借用切片 `[]T` / `[]mut T`；`@view struct` 与 `@borrow` 严格收窄至底层 `@no_alloc` 零拷贝栈解析路径；显式 `move` 仅强制用于 `@unique` 资源/守卫（配合 `using` 移动撤防槽位）与消费参数。
 6. **零 null 的代数可选类型 `Option[T]`、`Option[ref T]` 与 `Handle[T]`**：源语言不提供 `null` / `nil` 字面量，可选值统一使用预导入的 `Option[T]`（`Some(T)` 与 `None`）。`Option[T]` 表示是否存在一个 `T` 值；`Option[ref T]` 可通过空位压缩表示受管引用身份的缺失；而标准库 `SlotMap[V]` 中的 8 字节代际索引句柄 `Handle[T] { index: u32, non_zero_gen: NonZeroU32 }` 属于绑定显式 `SlotMap` 表的纯值键，即使查询失败返回 `None`，`Some(h)` 本身仍代表一个存在的 `Handle[T]` 值（不可自动折叠为 `None`）。`match` 与 `if let Some(v)` 默认只读借用载荷，`if let Some(mut v)` 为独占可变借用；外部 `@unique` 资源句柄采用幂等 `close(mut self)` 配合置 `None` 释放。
 
 ### 3.3 栈构造（`let`）与显式堆创建（`new` / `new(mgr)`）
@@ -110,7 +111,7 @@ Keel 严格践行**“栈上皆局部值（let），堆上皆归 Manager（mgr�
 
 8. **纯栈局部构造（`let` 字面量）**：`let item = OrderItem { ... }` 永远在当前栈帧或寄存器中构造，随词法作用域进出确定性销毁，零堆分配介入。
 9. **显式 `new` 放置（无隐式自动领养）**：`new T { ... }` **始终**在当前 `context.mem` 中分配并产出 `ref T`（将嵌套 `new T { ... }` 提取为独立 `let x = new T { ... }` 绑定绝不会静默改变归属 `MemManager`）。若需在特定目标管理器中分配，必须显式使用 `with (mem: target_mgr) { ... }` 或 `new(target_mgr) T { ... }`。
-10. **跨 `MemManager` 独立副本与动态容器**：堆对象终生归属创建它的 `MemManager`；若需脱离原管理器生命周期构造独立副本，类型须实现 `CopyFrom`（或 `@derive(copy_from)`）并通过 `with (mem: target_mgr) { T.copy_from(src) }` 显式创建。标准动态容器（`Vec[T]`、`Map[K, V]`）底层缓冲区自动向创建时 `context.mem` 申请；`@no_alloc` 路径统一使用纯栈定长容器 `FixedVec[T, N]`。
+10. **跨临时孤岛显式撤离（`evacuate`）与动态容器**：堆对象终生归属创建它的孤岛；若需将包含 `String` / `Bytes` / `Vec`（`Evacuable`）的 DTO 脱离临时 `scratch` 孤岛带回外层池，显式调用 `scratch.evacuate(dto)` 完成深拷撤离（v1.0 已移除假 `@derive(copy_from)`，绝无隐式自动深拷贝）。标准动态容器（`Vec[T]`、`Map[K, V]`）底层缓冲区自动向创建时 `context.mem` 申请；`@no_alloc` 路径统一使用纯栈定长容器 `FixedVec[T, N]`。
 
 ```
 struct Profile {
@@ -131,17 +132,18 @@ fn on_checkout(mut sess: ref UserSession, stack_prof: Profile, mut conn_mgr: Are
 }
 ```
 
-### 3.4 跨 Manager 持有图静态分析与可插拔生命周期配置
+### 3.4 封装孤岛静默不变量、可变安全护栏与跨 Manager 拓扑分析（v1.0 R1–R5）
 
-由于跨 Manager 的堆对象引用传递（如 cache\_sess.ord \= req\_ord）在日常编码中默认放行，Keel 提供“运行期安全底线 + 编译期静态拓扑透视 + 可选生命周期门禁”三层渐进式保障：
+Keel v1.0 彻底放弃早期草案中“靠 8 字节原始指针查 64KB Chunk 页头代际拦截悬垂”的脆弱假设（原始 8B 指针数学上无法检测 Chunk 复用 ABA），改由**编译期封装孤岛不变量 + 容器级轻量护栏 + 可选单岛静默微 GC** 构成严密的内存安全内核（完整形式化规则见 [`docs/design/v1-modal-kernel.md`](design/v1-modal-kernel.md) R1–R5）：
 
-* **运行期代际/有效性守卫（内存安全底线）**：受管引用（源类型直接写 T）结合稳定槽位身份与代际校验（非挂起短读临界区可结合 Epoch/RCU 读侧保护，参考\[8\]；严禁将 Epoch/RCU 读锁跨越协程 I/O 挂起点以防慢请求阻塞回收积压，跨挂起保活统一采用槽位借用计数或代际校验），跨协程挂起与跨核迁移期间维持活跃借用保护。在 64 位目标 ABI 下，8 字节受管引用采用‘对象虚拟地址指针 + 运行时固定对齐 Chunk/Slab 页头元数据旁表’表示（\`None\` 编码为全零空指针）：\`MemManager.destroy\` 推进 Chunk 页头代际并归还至运行时受管页池复用而不直接向操作系统 \`munmap\` 制造悬垂野页，使去虚化常规路径享受零间接查表开销，动态校验路径可通过地址位掩码 O(1) 定位所属 Chunk 页头核验 \`MemManager\` 身份、代际号与借用计数。长命对象后续通过普通字段或方法语法解引用该已失效受管引用时，确定性触发受控失效 trap（不向普通字段访问注入隐式错误返回通道；显式有效性探测走专用查询接口），绝不退化为未定义野指针内存踩踏。MemManager.destroy 严格遵循‘禁止新访问 → 推进代际或标记失效 → 等待活跃借用与在途 I/O 释放 → 物理回收或槽位复用’的关闭次序，消除校验与保护建立之间的竞态窗口。
-* **编译器跨 Manager 对象持有图导出（keel inspect mgr-graph）**：编译器在 TIR 数据流上追踪每个受管对象的所属 Manager 来源标签（Provenance Analysis），无需污染业务结构体签名即可静态分析并输出全项目的**跨 Manager 对象持有拓扑图**（支持人类架构评审用的 Mermaid / DOT 视图，以及供 AI Agent 自动检索的 JSON 边集与赋值调用链）。\`mgr-graph\` 节点表示编译期静态 Manager 来源/角色标签（Provenance Role），边区分静态保守持有边（\`may-hold\`，穿过字段、闭包、返回值、泛型与 \`.bmeta\` 摘要传播）与未知边界（\`unknown\`，如未标注契约的 FFI 或动态加载模块）。
-* **可插拔生命周期拓扑策略（@mgr_policy）**：团队可在 keel.mod 或架构策略声明中按需附加 Manager 角色间的存活偏序与隔离边界（例如声明 lifetime AppCache \> ConnPool \> Request 禁止长生命周期 Manager 持有短生命周期 Manager 的对象引用，或声明多租户 isolate 隔离）。一旦附加该配置，keel check 立即利用静态持有图将违规跨 mgr 引用拦截为编译期错误，并给出精确赋值链路与 target\_mgr.copy\_from(...) 修复建议。该策略统一采用编译期注解 @mgr_policy(...)（可附着于包/模块/声明或置于 keel.mod 策略配置中）。启用严格 \`@mgr_policy\` 时，违规持有边与未受契约约束的 \`unknown\` 边均作为编译期错误拒绝，且 \`@mgr_policy\` 配置纳入检查与缓存指纹（同角色不同运行期实例间的多租户动态隔离由运行期 \`validate\` 与 Domain 边界保障）。
+* **编译期封装激活与单活跃 `LocalMut`（R1–R2）**：每个 `MutIsland` 仅通过 `m.with_mut(|root: ref mut Root| -> R)` 激活（`R: ModeCrossing`）。嵌套进入 `inner.with_mut` 时，外层活跃 `ref mut` / `ref frozen` 自动降级为不可存入堆字段的临时只读 `TempRo`（`ref T`），因此任意同作用域 `fn link(a: ref mut Node, b: ref mut Node)` 天然同属当前唯一活跃孤岛，零 `keeps(a, b)` 注解即可保证无跨岛悬垂边；退出 `}` 静态证明 0 条外部裸 `ref` 存活。
+* **纯 8B `ref` 边界、容器护栏与 `SlotMap` 拆分（R4）**：纯 8B 非空指针 `ref` 仅用于单调增长的 `ArenaMgr` 与静默期单岛微 GC `LocalGcMgr`；复用槽位对象池（连接槽、缓存槽、图节点）必须使用 `SlotMap[Tag, T]` + 8 字节代际索引 `Handle[Tag] = { idx: u32, gen: u32 }`。在 `LocalMut` 内部：`enum` `match` 采用按值拷贝析出（绝不产出内部联合指针）；`Vec` / `Map` 禁止返回裸内部指针，迭代采用 32 位 `version` 校验，词法 `.update` 采用 32 位 `iter_pin` 守卫；需要跨岛或内部可变的标准库底层原语使用 `UnsafeCell[T]` 与 `mut self` 字段投影。调试构建可通过 `--sanitize=mem` 开启额外内存诊断。
+* **可选单岛静默微 GC（`LocalGcMgr`，R5）**：针对带环长驻对象图，`LocalGcMgr` 仅在退出 `with_mut` 后的静默点从 `island.root` 执行精确非移动分箱标记-清除（使用静态 `TypeTraceInfo` + `chunk->mgr_id` 过滤），零 LLVM 栈图、零写屏障、零安全点，与 `ArenaMgr` 共享完全相同的无开销 `NoUnwind` 机器码。
+* **跨 Manager 对象持有图与 `@mgr_policy`**：编译器继续基于 Stage-1 Typed HIR 提供 `keel inspect mgr-graph`（输出至 `.sema.json` / Mermaid / JSON）及 `@mgr_policy(...)` 静态架构拓扑门禁，辅助大型团队与 AI Agent 审计模块级孤岛依赖方向。
 
-### 3.5 结构化并发跨任务交接
+### 3.5 结构化并发跨任务交接（v1.0 R5）
 
-在 task.scope 内，子任务若共享父任务的 context.mem（或满足访问约束只读借用父栈帧变量），结果引用可在同一 Manager 内零拷贝返回给父任务；若子任务闭包内部自建了寿命仅限该子任务栈帧的局部临时 sub\_mgr（其栈守卫在子任务返回前即触发 destroy()），直接向父任务返回指向该局部 sub\_mgr 的受管引用属于确定的悬垂逃逸，编译器在 keel check 阶段无条件静态拒绝（不依赖可选 @mgr_policy 是否开启），调用方须显式通过父级 MemManager 执行 copy\_from 构造独立副本（不可复制外部系统句柄须原本即由外层存活管理器持有或显式移交栈守卫）；当 task.scope 中某个子任务失败触发 Fail-Fast 时，已完成子任务返回的结果按逆序正常清理，绝不泄漏。
+在 `task.scope` 并发块中，父任务的活跃 `req_island` 在子任务内自动降级为只读视图 **`TempRo`（`ref P`）**，子任务零拷贝读取父数据而绝不能产生数据竞争；需要堆分配的子任务使用各自私有的 **`MutIsland[C]`**（完全零锁竞争）。`task.scope` 取消或退出协议强制等待全部子任务完全退出并恢复静默后，方可解除父岛的只读钉驻；若子任务产出的 `ArenaIsland[C]` 需要并入父请求孤岛，调用 `parent_arena.adopt(move child_arena) -> ref mut C` 在 **$O(\text{chunks})$** 时间内直接拼接 Chunk 链完成零对象拷贝归并（v1.0 `adopt` 严格限定为 `ArenaIsland`），彻底消除跨任务深拷贝与悬垂逃逸。
 
 ### 3.6 配额预算与双轨 OOM 策略（参考 Rust 与 C++ 实践）
 
@@ -165,8 +167,17 @@ fn on_checkout(mut sess: ref UserSession, stack_prof: Profile, mut conn_mgr: Are
 3. **最小化 `move` 与借用表面**：
    * 显式 `move` **仅**强制用于 **`@unique` 独占资源/守卫**（如 `MemManager` 栈守卫、`TcpStream`、`File`、`LockGuard`）或显式消费参数（`fn consume(move x: T)`）；普通数据 `struct` 不再强制随处书写 `let b = move a`（编译器通过最后使用点分析自动将末次使用降级为零拷贝移动）。
    * 函数参数统一保留三档干净模式：`x: T`（默认只读借用）、`mut x: T`（独占可变借用）、`move x: T`（所有权转移）。
-   * `@view` 与 `@borrow` 严格收窄至底层 `@no_alloc` 零拷贝解析场景；日常字符串与字节切片统一使用 `O(1)` 引用计数的 `String` / `Bytes`。
+   * `@view` 与 `@borrow` 严格收窄至底层 `@no_alloc` 零拷贝解析场景；日常字符串与字节切片在 v1.0 中演进为 0%-RC 24 字节 German 布局（见 §3.8）。
    * **废除临时全局 `arena_*` 内建函数**：从用户可见全局命名空间中移除 Stage-0 临时 C 风格内建函数（`arena_create`、`arena_destroy`、`arena_used`、`arena_live`）；业务代码统一使用 `std.mem.ArenaMgr`（`let req_mgr = ArenaMgr.create(...)`、`@unique` 栈守卫出块自动销毁、`with (mem: req_mgr) { ... }` 或 `new(req_mgr) T { ... }` 以及 `req_mgr.stats()`），底层 `keel_arena_*` 符号仅作为 `std/mem/` 内部私有 `extern "c"` 运行时原语保留。
+
+### 3.8 v1.0 世界分级模态 `MemManager` 内核最终定稿（2026-11-27 锁定）
+
+在方案 A 基础上，v1.0 正式将 `MemManager` 升级为 **世界分级模态内存孤岛（World-Graded Modal Islands）** 并锁定七条黄金法则 **R1–R7**（完整权威规范见 **[`docs/design/v1-modal-kernel.md`](design/v1-modal-kernel.md)**）：
+1. **R1 封装激活与静默关闭**：原始 `ref` 仅在 `m.with_mut` / `m.with_ref` 词法块内存在，返回类型约束为 `R: ModeCrossing`，退出即数学证明 0 条外部裸引用；块内原生允许协程 I/O 挂起与跨核迁移（`LocalMut: Send + !Sync`）。
+2. **R2 三点引用格与单活跃 `LocalMut`**：`ref mut T <: ref T`、`ref frozen T <: ref T`，普通 `ref T` 不可存入堆字段；嵌套 `inner.with_mut` 将外层降级为 `TempRo`，持久跨岛共享边走 `m.import(&frozen_cfg)`（无环 DAG 岛级 `Arc[FrozenIsland]`）。
+3. **R3 0%-RC 24B `String`/`Bytes` + 冷 Slab `AnyError` + 显式 `evacuate`**：零原子 RC，保护 `ArenaMgr` O(1) 复位与 `freeze` O(1) 不可变冻结；跨临时池带出 DTO 显式调用 `scratch.evacuate(dto)`。
+4. **R4 纯 8B `ref` 与 `SlotMap` 拆分**：彻底删除正常路径的 64KB Chunk 代际校验与隐式 `RefCell`（调试走 `--sanitize=mem`）；复用对象池统一使用 `SlotMap[Tag, T]` + 8B `Handle[Tag]`；容器禁裸内部指针并使用 32 位 `version` + `iter_pin`。
+5. **R5 可选静默单岛微 GC `LocalGcMgr` 与 `task.scope` `adopt`**：`LocalGcMgr` 仅在静默点从 `island.root` 非移动精确回收（0 栈图/0 写屏障/0 安全点）；`task.scope` 父岛为 `TempRo`，子 `ArenaIsland` 通过 `adopt(move child)` O(chunks) 归并。
 
 ## 4. 并发与运行时底盘：无染色结构化并发
 
@@ -186,7 +197,7 @@ Keel 优先探索无 async/await 语法分裂的有栈协程，以维持统一�
 * **强制结构化作用域**：并发分支必须挂载于 task.scope 或应用根 Supervisor。作用域退出前，运行时须确保子任务终止并完成必要的资源交接与清理；未单独 \`join\` 的子任务失败默认采用 **Fail-Fast** 协议：任一子任务返回未处理错误时自动向同组其余子任务发出取消请求，等待全部子任务终止并完成资源清理后，由 \`task.scope\` 向上返回首个非取消业务错误（附带其余并发错误摘要），绝不静默丢弃；允许部分失败的场景须在子任务内显式处理预期错误或显式 \`join\` 收集。这是退出协议，不是编译器证明任意任务都能在有限时间内结束。子任务产生未处理错误时由运行时立即异步向同组其余子任务发出取消请求（无需等待父协程顺序调用到对应 \`.join()\`）；当某次 \`try p.join()\` 提前短路退出时，同组其余尚未调用 \`.join()\` 的 \`TaskHandle\` 由 \`task.scope\` 退出协议自动等待终止并统一接管错误汇总，不触发局部未消费 \`Result\` 硬错误。
 * **Supervisor 接管**：Supervisor 不再作为孤立语言特例，而是标准库中同时实现 TaskManager + ErrorManager 的常规 struct（在 main 栈上创建并经 with 挂入根上下文）。脱离请求作用域的任务可不再使用该请求的 deadline 与预算，但必须由具备接纳权限的 Supervisor 接管，受其自身任务期限/预算、域级总额度、错误上报及关闭协议约束。不能靠 spawn\_detached 获得无额度记账的后台执行，也不能继续借用即将失效的请求数据；跨任务保留与记账责任须显式交接。后台任务剥离请求 TaskFrame 后，其默认 context.mem 绑定至该 Supervisor（TaskManager）自身托管池或域级根 MemManager，绝不意外继承外层即将关闭的局部请求 req\_mgr。\`Supervisor.spawn\_detached(...)\` 返回 **\`Result[void, SpawnErr]\`**（如队列满 \`SpawnErr.Overloaded\` 或优雅停机 \`SpawnErr.ShuttingDown\`），强制调用方显式处理背压与降级；闭包静态禁止捕获请求栈帧局部借用，仅允许捕获 \`@value\` 值或已处于长生命周期 \`mgr\` 的对象。
   * 父数据借用：满足访问与跨任务约束的子任务可借用父作用域数据；父作用域不得在这些借用仍可能使用时结束。只读访问的线程安全性还取决于类型及其内部可变规则。
-  * 取消协议：子任务失败或 deadline 到达时，请求取消同组任务。取消请求不等于任务停止；须等待退出，并处理在途 I/O 对缓冲区的访问。CPU 安全点、阻塞 FFI 与不可取消操作需单独规定，不能因超时就回收存储。
+  * **取消协议与 `io_uring` DMA 安全接管（v1.0 R6–R7）**：子任务失败或 `deadline` 到达时，向同组任务广播**粘滞电平触发（Sticky Level-Triggered）`canceled` 状态位**——一旦置位，所有后续可挂起 I/O 操作 0ns 立即短路返回 `CancelErr`，从根源杜绝 AI Agent 重试循环在取消风暴中反复打爆下游；清理路径须显式进入 `with_cancel_shield(timeout: ...)`。针对完成式异步内核 I/O（Linux `io_uring` / RDMA DMA），编译器**静态禁止向内核 SQE 传递任何孤岛 `ref` 或栈切片引用**，改为强制 `move` 移交 **`@unique IoBuf`** 获得 **`@unique InFlightIo`** 句柄，正常完成归还缓冲区，若任务被取消或触发 `trap`，`InFlightIo` 清理器将缓冲区登记至当前载体的**孤儿 CQE 回收表（Orphan-CQE Reap Table）**，直至内核完成事件真实返回后再安全释放物理页，彻底根治取消瞬间 DMA 写坏已回收栈/Arena 的致命隐患。
 * 核亲和调度：优先尝试本地队列与分片分配，工作窃取是候选优化。跨核迁移必须满足 Send/同步及回收保护契约；长任务公平性、背压和取消响应应纳入测量，不能仅优化缓存局部性。
 
 **真实多核内存可见性与同步原语基线（Happens-Before）**：在安全子集中，未同步的跨协程并发冲突读写由 MVS 独占借用、Send/Share 约束及 TaskManager 并发模式静态阻断；运行期跨线程同步由明确的原语建立 Happens-Before 可见性边（包括：spawn 先于子协程启动、子协程终止先于 join 返回、锁释放先于后续加锁、Channel 发送先于对应接收）；底层无锁并发通过标准库 Atomic[T] 显式声明内存序（v0.1 支持 Relaxed、Acquire、Release、AcqRel 与 SeqCst），编译器与 AOT 后端优化严格遵守该可见性边界。Atomic[T] 仅允许实例化于 1/2/4/8 字节无锁标量（bool、i8–i64、u8–u64、isize/usize）、无载荷枚举及裸指针类型，并在 test.sim 确定性仿真模式下自动接入调度器交错探索钩子；在安全子集中编译器自动按字段结构推导 Send（允许跨核/跨脱离任务转移所有权）与 Share（允许跨核共享只读引用），仅限标准库与底层并发容器（如无锁队列、自定义同步原语）可在显式声明 keel.mod capabilities: \[.unsafe\] 的前提下通过 unsafe impl Send for T / unsafe impl Share for T 建立人工验证的并发安全边界，该承诺如实记入 .bmeta 并纳入供应链能力审计。
@@ -243,10 +254,10 @@ fn fetch_dashboard(uid: u64) Result[Dashboard, RpcErr | CancelErr] {
 * **统一双层帧与公共摘要**：逻辑上 `ContextFrame` 由域级环境指针与任务级派生帧组成（`(domain_ptr, task_ptr)`），具体寄存器或隐藏首参约定属于 ABI 决策。函数实际触碰的 `context` 槽位及可能挂起等效果必须进入 `.bmeta` 公共语义摘要与模块依赖图，绝不因源码签名省略而跳过重检；编译器在 TIR → Release AOT 阶段对所有 `context` 槽位执行统一的去虚化与内联优化 Pass，不针对特定标准库做特判（与第 7.2 节呼应）。
 * **两档注入作用域（严防半途串台）**：
   * **域级锁定槽位（DomainScope：根默认 mem / task / err、io、fs、net、clock、rng）**：仅允许在运行域根边界（main 启动、test 用例入口、doctest 沙箱实例、sim.spawn\_node 虚拟节点）一次性装配；锁定运行域根基础设施（io、fs、net、clock、rng 及默认根全局 manager）。明确将 context.io 收敛为运行域底层异步调度驱动（IoEngine，承载 io\_uring / epoll / kqueue / 阻塞卸载线程池 / SimIo），业务代码不直接操作 context.io，而高层文件系统能力与网络能力分别通过独立的 context.fs（Fs Trait）与 context.net（Net Trait：生产注入 OsNet、仿真注入 SimNet、TestDomain 默认注入拒绝外连的 DeniedNet）暴露，使 .bmeta 与 keel.mod 的 fs / net 能力白名单精确隔离。域级基础设施内部持久资源固定使用域装配时的根 MemManager。普通业务调用链中途禁止局部替换，以保持域级服务稳定。已有资源的域归属、访问权限与跨域使用须另外按第 3.1 节验证；锁定槽位不等于所有传入句柄都属于当前 Manager。
-  * **任务级派生槽位（TaskScope：deadline、trace、budget、局部 mem / task / err 及 @context_value 扩展）**：每个 context 必须持有一个有效的 manager（默认继承根全局 manager），允许在请求或长连接边界通过 with (mem: sub\_mgr) 或 with (sub\_mgr) 派生子上下文的默认托管器，跨 Manager 对象引用的安全性由第 3.4 节运行期代际守卫、静态 mgr-graph 拓扑工具与可选 @mgr_policy 共同保障。允许在请求入口或 task.scope 通过结构化 with 子句派生任务上下文，deadline 与预算约束仅允许收紧。deadline 以同一时钟域中的绝对截止时刻比较；附录中 deadline: 250.ms 是候选相对时长简写，在进入块时一次性换算为“当前单调时钟 + 时长”，并与父截止取较早者，不能每次读取或重试时重新顺延。预算须区分父级总额度与单次/单任务上限，并分别定义计量单位、存活量或累计量口径及继承规则。同时，fs 支持与 deadline/budget 对称的单调收窄（Monotonic Attenuation），允许通过 with (fs: sub\_dir) 或 with (fs: dir.read\_only()) 局部缩窄目录范围或降级为只读视图，但禁止中途更换底层 Fs 引擎类型（如禁止从 SimFs 切至 OsFs）。
-  * **上下文存活期**：逻辑上下文是任务执行状态的一部分，挂起、恢复及跨核迁移时须正确保存和恢复。上下文值及所引用服务必须覆盖闭包、回调、在途 I/O 和清理记录的完整使用期；只有证明不逃逸或采用等价的安全保留方式后，才可使用栈上表示。取消或 deadline 到达不立即使上下文失效。域关闭须按协议停止新工作，并在相关任务、I/O 与清理不再需要服务后销毁服务；清理操作遵守下文已选的取消/trap 模式，收尾预算及升级细则见第 14.1 节。
-* **框架强类型可扩展槽位（`Key[T]`）与业务边界最佳实践**：context 除内置基础设施槽位（mem、task、err、io、fs、net、clock、rng、deadline、budget、trace）外，允许框架与用户通过**声明具名强类型 `Key[T]`** 注入自定义只读扩展数据（彻底取代早期 `@context_value` 注解，允许同一载荷类型声明多个不同 `Key[T]`、支持内层帧遮蔽、同帧禁止重复绑定同一 `Key[T]`，下游通过 `context.get(AUTH_KEY)` 默认返回 `Option[T]` 强类型读取，且读取依赖同样进入 `.bmeta` 公共语义摘要）。对于直接影响数据一致性的写状态句柄（如数据库事务 DbTx）与核心领域仓库服务，规范仍强烈建议通过显式函数参数或构造器传递（并可由 lint 规则约束），避免隐式可变状态耦合。
-* **读写语法与跨机制交互规则（v0.1 基线）**：context 在业务代码中是只读关键字视图，禁止原地赋值；明确取消 using 关键字，根装配与局部派生统一使用 with (...) { ... }，出块恢复调用方视图；`@pure fn` 静态禁止读取任何可观察外部环境或自定义扩展 `Key[T]`（`io`、`fs`、`net`、`clock`、`rng`、`deadline`、`trace` 等），且 `@pure` 自动蕴含 `@no_suspend`；非 `@no_alloc` 的 `@pure` 函数构造不可变值（如字符串拼接）所产生的隐式分配与配额 `trap` 效果仍如实记入 `.bmeta` 公共摘要。
+  * **任务级派生槽位（`ScopedSlot`：`deadline`、`trace`、`budget`、`fs`、`net.allow_egress`、局部 `mem` / `task` / `err` 及强类型 `Key[T]` 扩展）**：v1.0 将所有上下文槽位统一抽象为 **`DomainSlot`**（域入口一次性装配的只读基础设施）与 **`ScopedSlot`**（词法遮蔽型或单调收紧型），每次 `with (...)` 仅在调用栈压入 16 字节零堆证据帧（`0 malloc`，天然兼容 `@no_alloc`）。单调收紧槽位包括：（a）`deadline` 取 `min(parent, now + d)`；（b）`fs` 仅允许 `with (fs: sub_dir)` 或 `read_only()` 收窄目录/权限；（c）**`net.allow_egress`** 允许按 CIDR / 主机白名单单调收窄外连目标（禁止中途扩大）；（d）**`budget`** 采用原子分层 **`BudgetLedger`**，父子共享总额度并支持子任务配额上限。**逃逸闭包**在跨作用域/后台任务逃逸时自动捕获 8 字节 **`AttenuationCap`** 衰减能力快照，防止逃逸回调绕过创建点施加的 `fs`/`net`/`budget` 收窄限制。
+  * **上下文存活期**：逻辑上下文是任务执行状态的一部分，挂起、恢复及跨核迁移时须正确保存和恢复。上下文值及所引用服务必须覆盖闭包、回调、在途 I/O 和清理记录的完整使用期。取消或 deadline 到达不立即使上下文失效。域关闭须按协议停止新工作，并在相关任务、I/O 与清理不再需要服务后销毁服务。
+* **框架强类型可扩展槽位（`Key[T]`）与业务边界最佳实践**：context 除内置基础设施槽位（mem、task、err、io、fs、net、clock、rng、deadline、budget、trace）外，允许框架与用户通过**声明具名强类型 `Key[T]`** 注入自定义只读扩展数据（彻底取代早期 `@context_value` 注解，允许同一载荷类型声明多个不同 `Key[T]`、支持内层帧遮蔽、同帧禁止重复绑定同一 `Key[T]`，下游通过 `context.get(AUTH_KEY)` 默认返回 `Option[T]` 强类型读取，实际体推导的隐式读取写入 `.sema.json` 遥测而不污染 `.bmeta` Early Cutoff）。对于直接影响数据一致性的写状态句柄（如数据库事务 `DbTx`）与核心领域仓库服务，必须通过显式函数参数或显式高阶组合子（如 `try db.in_tx(|mut tx| ...)`）传递，避免隐式可变状态耦合。
+* **读写语法与跨机制交互规则（v1.0 对齐）**：`context` 在业务代码中是只读关键字视图，禁止原地赋值；根装配与局部派生统一使用 `with (...) { ... }`，出块恢复调用方视图；**`using` 关键字在 v1.0 专门赋予“移动撤防（Move-Disarming）线性资源槽位”语义**（详见下文清理契约，与 `with` 正交不冲突）；`@pure fn` 静态禁止读取任何可观察外部环境或自定义扩展 `Key[T]`，且 `@pure` 自动蕴含 `@no_suspend`。
 * **闭包按调用点传递、三档调用契约与 16 字节 ABI**：不隐式捕获创建点 TaskScope，普通调用接收调用方当前 ContextFrame；task.scope、Supervisor 和 sim.spawn\_node 等入口先建立各自的任务/域上下文再调用闭包。高阶函数与闭包类型统一采用 `->` 返回语法并区分三档调用权限：`fn(A) -> B <: fn mut(A) -> B <: fn move(A) -> B`；物理表示上统一为 16 字节胖指针 `{ env_ptr, code_ptr }`（零捕获闭包 `env_ptr = null`，`Option` 享 `code_ptr == 0` 空位压缩），跨 C ABI 回调则使用 `@extern(abi: .c) fn(A) -> B`（8 字节裸指针，静态拒绝非空捕获闭包）。所有函数类型均可正交前置 `@no_suspend`、`@pure`、`@no_alloc` 效果修饰。
 * **并发继承与接管**：task.scope 子任务共享 DomainScope，deadline 取同一时钟域内较早截止，trace 分叉子 Span，总额度遵守上文合计约束。根 Supervisor 的后台任务不继承请求 deadline、budget 或 TaskFrame，改由 Supervisor 自身的接纳、预算、错误和关停协议管理（第 4.2 节）。
 * **取消与清理边界、结构化取消树（CancelState）与同步原语 context 联动**：超时或取消在可取消挂起点通过标准 Result[T, E] 返回；可取消接口须规定相应错误集合及传播边界，不能向未声明错误通道的函数任意注入另一返回类型。
@@ -254,7 +265,7 @@ fn fetch_dashboard(uid: u64) Result[Dashboard, RpcErr | CancelErr] {
   * **显式屏蔽取消与外部触发取消**：在 \`defer\` 清理帧、日志刷盘或 \`SingleFlight\` 后台合并回源等确需脱离父取消约束的场景下，必须通过 \`with (cancel: .shielded(timeout: 5.sec))\` 显式派生隔离子作用域；对于由外部 HTTP/RPC 连接关停或管理员信号触发的异步取消，系统提供显式 \`CancelSource\` 对象并通过 \`with (cancel: src.token()) { ... }\` 挂入词法树，保持 \`context\` 在业务侧只读的铁律，\*\*静态禁止下游代码反向取消父级 \`context\`\*\*。
   * **可观测性与锁中毒联动**：同步原语在竞争挂起时，自动在 \`WaitNode\` 中关联当前 \`context.trace\` 的 \`span\_id\` 与剩余 \`deadline\`；\`MutexGuard\` 在当前 \`TaskScope\` / TCB 中维护非原子 \`shared\_write\_lock\_depth\` 计数，当挂起或计算期间触发受控 \`trap\` 时，运行时能精准填充 \`TrapInfo.holding\_shared\_lock \= true\` 并安全路由至 \`context.err.on\_trap\` 执行锁中毒标记。
   * **明确不纳入 context 的边界**：\*\*严禁将具体锁守卫（\`MutexGuard\`）或业务同步对象（\`Channel\`、\`DbTx\`）隐式塞入 \`context\`\*\*，确保锁的加解锁顺序与数据一致性边界在函数参数与词法作用域中保持 100% 显式可见。
-* **已定案的 defer 清理契约**：Keel 仅保留**块级作用域 defer**（离开当前 { ... } 时按声明逆序 LIFO 执行），不引入 errdefer 关键字（事务回滚等仅失败场景优先使用幂等 defer tx.abort\_if\_uncommitted() 或作用域闭包）。defer 在声明行不提前锁死 mut 借用，仅静态禁止在退出前将捕获变量 move 走，实际借用在作用域退出点建立；defer 块内禁止未处理的 Result[T, E] 与 try 提前跳出（清理失败须在块内显式 catch \|\_\| {} 处理，不得静默覆盖主错误或跳过后续 defer；若回滚失败导致事务或连接协议状态不明，须将底层连接标记作废而不归还连接池）；清理期若再次触发 trap，须记录二次故障诊断，尽量继续执行不依赖该故障对象的剩余 defer 或升级隔离边界，绝不吞掉原始故障。取消触发的 defer 默认仍处于已取消态；关闭/回滚帧使用显式受控收尾预算，不能自动恢复全部业务权限。trap 清理期只允许故障诊断、资源归还或作废，不发起新业务分配，也不挂起等待外部网络 I/O。File.close()、Dir.close()、TcpStream.close() 及 AtomicFile.abort\_if\_uncommitted() 等资源关闭与清理原语在取消态 defer 中向 IoEngine 提交时，默认走受控收尾预算（等价 .shielded），确保父任务超时或取消后仍能可靠释放系统句柄与临时文件。
+* **v1.0 确定性清理三件套：`using` + `defer` + `errdefer`（R6）**：为彻底消除“局部线性资源既想注册 `defer` 清理、又想在成功路径 `move` 返回”的工程冲突，并显著降低 AI Agent 编写事务/多步初始化回滚代码的出错率，v1.0 正式确立三原语协同：（1）**`using x = expr`**（移动撤防线性槽位）：绑定 `@unique` 资源，离开作用域（正常/`Err`/取消/`trap`）自动触发关闭清理，**一旦通过 `move x` 成功移交所有权，编译器自动撤防该清理槽位（零分支漏关、零重复释放）**；（2）**`defer { ... }`**（无条件块级 LIFO 清理）：离开当前词法块时必然按逆序执行；（3）**`errdefer { ... }`**（仅异常/失败路径 LIFO 回滚）：仅当所在作用域经由 `Err`、取消或受控 `trap` 非正常退出时执行，彻底取代易遗漏状态标志的手写回滚样板。`defer` / `errdefer` 块内静态禁止未处理的 `Result[T, E]` 与 `try` 提前跳出（须显式 `catch |_| {}` 处理）；取消态下的关闭原语须在受控 `with_cancel_shield` 收尾预算内执行；底层统一挂接至纤程级侵入式栈清理链 `cleanup_top`，无需 LLVM DWARF 展开表即可在受控 `trap` 时完整执行全部清理。
 * **显式关闭与受控栈守卫边界（不开放用户隐式 Drop）**：Keel 不向普通业务类型开放自定义隐式 RAII Drop Trait——仅编译器与标准库内建栈守卫（如 MemManager 的 OwnerGuard、锁的 LockGuard）具备出栈自动释放语义且静态禁止 new 分配至堆 MemManager；所有业务与外部系统资源统一采用 @must_use + 显式幂等 close(mut self) + 块级 defer，从而保证 ArenaMgr.destroy() 纯批量 O(1) 复位无需遍历调用用户析构函数。with (trace: context.trace.span(...)) 产生的 Span 归为与 OwnerGuard/LockGuard 同级的编译器内建作用域守卫，离开 with 词法块（含正常返回、try 早退或 trap）时由编译器自动插桩调用 span.end(err\_opt) 记录耗时与错误状态，无需向用户开放自定义 Drop。
 * **闭包捕获、调用模式与来源约束（Capture, Invocation & Provenance）**：
   * **整绑定捕获粒度（v0.1 保守基线）**：v0.1 按词法绑定整体追踪闭包捕获（读取 `p.left` 即视为对 `p` 建立只读捕获，与另一活跃绑定修改 `p.right` 冲突；数组下标与解引用同理）。诊断信息须保留具体投影路径（如“shared capture of `p` through `p.left` conflicts with mutation of `p.right`”），以便后续演进与开发者排障。
@@ -270,14 +281,16 @@ fn fetch_dashboard(uid: u64) Result[Dashboard, RpcErr | CancelErr] {
 
 可预期失败通过返回值表达；不引入通用业务 throw/catch。非预期缺陷进入专门的 trap 路径，其清理与恢复范围必须由运行时契约限定。
 
-1. 1\. **可预期错误（Result[T, E] 与错误集合拓宽）**：`Result[T, E]` 为预导入一等代数类型（与 `Option[T]` 完全对称，不再提供 `E!T` 前缀语法糖），支持 `Result[Resp, DbErr | AuthErr | RedisErr]` 错误联合并在 `try` 处无损子集拓宽。错误联合满足无序幂等集合等价（\`A \| B\`、\`B \| A\` 与 \`A \| A\` 规范化为同一类型身份写入 \`.bmeta\`）；当联合内多个错误枚举存在同名变体（如 \`.Timeout\`）时，无前缀简写静态报错并要求显式限定（如 \`OrderErr.Timeout\`）消歧；入口层可收口为具有明确有效期和保留策略的 AnyError。错误联合底层表示、双层 match 与 AnyError 跨池安全归属：（a）确定性判别式 ABI：规范化错误联合 E1 \| E2 \| ... 按各成员类型的完整包限定身份（(pkg\_name, fingerprint, major, type\_path)）字典序排序去重，在已知封闭集合内使用紧凑 16 位局部序号判别式 + 最大成员对齐载荷槽位（try 拓宽仅执行编译期静态序号映射表转换，零堆分配；共享泛型与动态装载边界通过各错误类型的 64 位稳定 TypeId 见证表对齐）；（b）双层穷尽 match：对错误联合值 err 执行 match 时，既支持按成员错误类型分支提取（如 DbErr(e) \=\> ...、OrderErr(e) \=\> ...），也支持对联合内无重名的变体直接简写匹配（存在同名变体时强制写 OrderErr.Timeout 消歧）；（c）AnyError 与 .ctx(...) 跨请求 Arena 安全生命周期：应用边界收口类型 AnyError（及附加冷路径排障上下文的 .ctx(...) 链）内部采用与 String / Bytes 一致的“小错误 SSO 内联 + 大上下文链不可变 ARC 引用计数缓冲（计入创建点 context.budget，生命周期独立于局部短命请求 ArenaMgr）”表示，静态禁止直接挂载普通可变受管 struct 引用，从而物理保证当子作用域或单请求 ArenaMgr.destroy() 退出并向上层 ErrorManager.on\_err 返回错误时绝不发生悬垂内存访问。
-   * **不可降级的错误消费硬规则**：未处理的 Result[T, E] 不得静默丢弃，违反者属于编译器与 keel check 均须拒绝、不能通过 lint 属性压制的语言错误。let \_ \= fallible() 或仅改为一个未读取的具名绑定均不能绕过检查。
-   * **结果责任随值流转移（v0.1 禁止未观测前隐式复制）**：每条未观测 `Result[T, E]` 均携带**唯一且可转移的处理义务**；`move`、返回、闭包捕获、聚合体插入或 `try` 传播会将该义务转移给接收方，观测消费则解除义务。v0.1 **静态禁止在观测前隐式复制未处理的 `Result`**（即使其载荷 `T` 可按值复制），杜绝重复消费或静默解除原义务。已确认成功的 `T` 不再承担错误消费义务，仍遵守自身资源规则。
-   * **有意忽略必须显式表达**：Keel 不再额外引入 `discard_err(...)` 原语；对 `Result[void, E]`，可用 `fallible() catch |_| {}` 显式确认忽略失败；对带非 `void` 载荷的 `Result[T, E]`，继续执行的 `catch` 处理器必须返回兼容类型的 `T` 值，或改用 `match` 分支消费各情形并履行资源清理义务（检查器与 Agent 自动修复不得为消除诊断而自动插入吞错操作）。
-   * **错误语法与恢复结合性**：可失败结果类型仅写作 `Result[T, E]`（`E!T`、`T ! E` 与后缀 `?` 均非受支持表层语法）。`try` 向上传播 `Result`，`catch` 处理 `Result`，`orelse` 为 `Option` 提供回退，仅执行选中的回退分支；`try f() catch h` 按低优先级左结合分组为 `(try f()) catch h`，外层 `catch` 仍要求左侧为 `Result`。
-2. 2\. **非预期缺陷（受控 trap 与升级边界）**：
-   * **v0.1 致命 `trap` 策略（Fatal Trap）**：在 v0.1 中，任何受控 `trap`（如越界、除零、显式 `panic`）确定性采集一个预分配的最小定长致命故障包（参见 [ABI 规范 §3](keel_v0.1_compiler_abi_spec.md#3-%E5%8E%9F%E5%A7%8B%E6%95%85%E9%9A%9C%E8%AE%B0%E5%BD%95%E4%B8%8E%E7%A6%BB%E7%BA%BF%E8%B0%83%E8%AF%95%E7%AC%A6%E5%8F%B7%E5%8C%96)）并终止进程；可恢复的单任务 `trap` 隔离（`IsolateTask`）延后至 **v0.2**。该机制不等于对任意内存破坏或不可信原生代码提供沙箱隔离，FFI 与运行时边界须明确。
-   * 运行时可用显式清理记录处理 trap，而不依赖通用异常展开。故障任务中的清理代码遵守第 5.1 节的模式限制，可登记取消、逻辑作废与责任交接，不挂起等待外部网络 I/O；在途操作的终止确认及迟到回调仍由受控运行时收尾机制负责，并受独立资源上限和升级协议约束。交给 Supervisor 的仅是既有退出义务，不恢复失败的业务流程。部分修改的共享状态、事务或协议状态不明的连接不能仅靠丢弃内存恢复；需规定清理顺序、再次失败及升级到 Worker/进程隔离的条件。恢复延迟按限定负载测量，不承诺任意故障都在数微秒内恢复。从整体异常流视角，Keel 采用“业务内部显式 ADT（Result[T, E] + try）+ 协程/管理器边界由 ErrorManager（on\_err / on\_trap）统一接管”的分层模型，兼顾局部可读性与顶层受控兜底。普通受控 trap（如越界、除零、单请求子 Arena 超配额）默认仅熔断并回收当前单协程，交由 ErrorManager.on\_trap 兜底而不影响同进程其他协程；仅当 trap 发生在持有跨协程共享写锁期间（可能破坏共享状态，触发锁中毒 Lock Poisoning）或清理期发生不可恢复二次故障时，才按策略升级为标记锁中毒或优雅重启当前 Worker。
+1. **可预期错误（`Result[T, E]`、错误集合拓宽与冷 Slab `AnyError`）**：`Result[T, E]` 为预导入一等代数类型（与 `Option[T]` 完全对称，不支持 `E!T` 或 `T ! E`），支持 `Result[Resp, DbErr | AuthErr | RedisErr]` 无序幂等错误联合并在 `try` 处无损子集拓宽。底层采用确定性字典序 16 位局部序号判别式 + 最大成员对齐载荷槽位，支持按成员错误类型与无重名变体双层穷尽 `match`。**v1.0 `AnyError` 契约（R3）**：应用边界收口类型 `AnyError`（及 `.ctx(...)` 链）不再使用原子引用计数（ARC），而是实现为**分离式、不可变、移动专用（Move-Only）的冷 Slab 数据包**——天然满足 `ModeCrossing`、禁止嵌入 `ArenaMgr` 结构体，当临时请求孤岛销毁退出并向上传播错误时零拷贝、零 RC、零悬垂。
+   * **不可降级的错误消费硬规则**：未处理的 `Result[T, E]` 不得静默丢弃，违反者属于编译器与 `keel check` 均须拒绝、不能通过 lint 属性压制的语言错误。`let _ = fallible()` 或仅改为一个未读取的具名绑定均不能绕过检查。
+   * **结果责任随值流转移（禁止未观测前隐式复制）**：每条未观测 `Result[T, E]` 均携带**唯一且可转移的处理义务**；`move`、返回、闭包捕获、聚合体插入或 `try` 传播会将该义务转移给接收方，观测消费则解除义务。
+   * **有意忽略必须显式表达**：对 `Result[void, E]`，可用 `fallible() catch |_| {}` 显式确认忽略失败；对带非 `void` 载荷的 `Result[T, E]`，继续执行的 `catch` 处理器必须返回兼容类型的 `T` 值，或改用 `match` 分支消费各情形并履行资源清理义务。
+   * **错误语法与恢复结合性**：可失败结果类型仅写作 `Result[T, E]`（`E!T` 与 `T ! E` 均非受支持表层语法）。`try` 向上传播 `Result`，`catch` 处理 `Result`，`orelse` 为 `Option` 提供回退，仅执行选中的回退分支；`try f() catch h` 按低优先级左结合分组为 `(try f()) catch h`，外层 `catch` 仍要求左侧为 `Result`。
+2. **非预期缺陷（强类型 `TrapKind`、`ErrorManager.decide` 与崩溃净洁 `std.err.isolate`，v1.0 R6–R7）**：
+   * **砍除 `ErrorManager.on_err`**：预期业务错误统一由 `Result[T, E]` 显式流转，`ErrorManager` 仅聚焦非预期受控 `trap` 故障决策，接口收敛为单一 `@no_suspend fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> TrapDecision`。
+   * **强类型 `TrapKind` 与 `[8]usize` PC 快照**：`TrapInfo` 携带强类型 `TrapKind`（明确区分外部边界限额 `QuotaExceeded`（映射 413/429）与内部逻辑缺陷 `BoundsCheck` / `Overflow` / `DivByZero` / `ExplicitPanic` / `PoisonedLock`（映射 500））以及无堆分配的 `[8]usize` 指令指针快照。
+   * **类型透明 `with (err: mgr)` + 崩溃净洁 `std.err.isolate`**：`with (err: mgr)` 仅替换策略决策器且保持外层返回类型 100% 透明；需要捕获单任务/单请求故障并安全微重启（Microreboot）的边界显式调用 **`std.err.isolate[T: ModeCrossing](body: fn() -> T) -> Result[T, TrapInfo]`**。编译器对 `isolate` 闭包静态施加两道崩溃净洁铁律：（a）禁止捕获任何外层栈 `mut` 变量；（b）所有外层活跃 `MutIsland` 自动降级为只读 `TempRo`（因此故障绝不会把半写脏状态污染回外层孤岛，彻底免除 Rust `UnwindSafe` 心智噩梦；写锁内发生 `trap` 自动标记锁中毒，半写连接自动标为 `Tainted`）。
+   * **纤程级 `cleanup_top` 用户态恢复（替代 `siglongjmp`）**：v1.0 以纤程级侵入式栈清理链 `cleanup_top` + 用户态寄存器恢复替代过渡期 `siglongjmp`（不发射 LLVM DWARF 展开表，维持 `NoUnwind` 与 `< 1s` 编译），确保故障恢复路径完整执行所有 `defer` / `errdefer` / `using` / `TaskScope.join()` 且允许在 `isolate` 内正常执行协程 I/O 挂起与跨核迁移。
 3. **模式匹配语义、守卫借用提交与覆盖度检查（Pattern Testing, Binding Commitment & Coverage）**：
    * **结构、切片与或模式契约**：配合 [文法规范 §3.6](keel_v0.1_grammar.md#36-%E6%8E%A7%E5%88%B6%E6%B5%81%E6%A8%A1%E5%BC%8F%E5%8C%B9%E9%85%8D%E4%B8%8E%E8%A1%A8%E8%BE%BE%E5%BC%8Fpratt-%E8%A7%A3%E6%9E%90) 的具名字段模式（`Point { x: a, y: b }`，要求全字段或显式 `..`）、切片模式（`[]`、`[head, ..]`、`[first, .., last]`，v0.1 至多一个未命名 `..` 剩余段且不分配新切片）与或模式（`p | q`）：或模式各分支必须绑定完全相同的变量名集合、归一化类型与访问模式（如 `[] | [x, ..]` 静态报错）；静态禁止重叠 `move`、穿透借用存储的 `move` 及破坏所有者状态机规则的解构提取。
    * **守卫（Guard）临时只读借用与延后提交**：匹配分支先测试模式形状并建立**临时只读借用**，再对首个命中的分支求值一次 `if` 守卫表达式；守卫内禁止挂起、修改被匹配存储或消费临时绑定。若守卫失败，立即释放临时借用并继续尝试下一分支（绝不留下部分移动的被匹配值）；仅当守卫成功时，才正式提交分支体所需的 `move` 与独占 `mut` 绑定。
@@ -314,20 +327,21 @@ fn settle_order(mut tx: DbTx, order_id: u64) Result[Receipt, OrderErr | DbErr] {
 
 设计要求：正常失败、取消与 trap 使用不同路径，但共享明确的资源清理责任。事务提交/回滚、I/O 取消确认和对象保留必须形成可检查协议；自然语言说明、日志和超时设置均不能替代这些义务。
 
-## 6. 抽象体系与编译期元编程：Trait、共享泛型与 comptime
+## 6. 抽象体系与编译期元编程：Trait、定义点受检单态化泛型与受控 comptime
 
-### 6.1 统一泛型语义与多态调用
+### 6.1 统一泛型语义、单态化 CAS 与 `@effects_of`
 
-以 Trait 表达能力契约，以类型元数据及 Witness Table 支持共享泛型。Debug 原生轨道与 Release AOT 采用相同语义，优化模式只改变实现策略，不能改变所有权、错误、效果与清理行为。
+以 Trait 表达能力契约。**v1.0 正式放弃默认共享泛型运行期 VWT 字典 ABI**，改为**定义点受检 `[T: Trait]` + Stage-1 Typed HIR 单态化 + 按特化键全局 CAS 复用**（并彻底消灭早期原型中静默退化为 `i64` 的实现缺陷）：在热循环与底层容器中实现零字典、零间接跳转的 C/Rust 级性能，同时靠 `(bmeta_hash, fn_id, concrete_type_args)` 细粒度全局缓存守住 `< 1s` Debug 增量编译；确需异构集合或减少代码体积时，显式使用 16 字节 `dyn Trait` / `own dyn Trait`。Debug 原生轨道与 Release AOT 采用完全相同的语义。
+高阶组合子的效应多态采用头部注解 **`@effects_of(f)`**（R6），直接将高阶函数（如 `map`、`filter`、`db.in_tx`）的 `@pure`/`@no_alloc`/`@no_suspend` 绑定为传入闭包 `f` 的效果并集，彻底避免效应行多态（Row Polymorphism）签名爆炸。
 泛型参数与关联类型：多种输入关系可用 trait From[T]，由输入决定的输出可用关联类型，例如 Service[Req] 中的 Resp 与 Err。需要定义实现一致性、重叠实现、约束解析及公共契约变化规则，避免 Agent 依赖模糊的候选选择。v0.1 Trait 实现一致性（孤儿规则）：仅 trait 定义所在包或目标类型定义所在包有权声明对应的 impl Trait for T；静态禁止存在歧义的重叠实现与隐式特化择优，实现归属及关联类型约束统一写入 .bmeta 摘要，并在第 7.4 节运行时动态模块装载阶段执行同一冲突拒绝检查，确保任意导入顺序、链接顺序与 Debug 原生轨道与 Release AOT 分派结果唯一确定。
-常量泛型（Const Generics）与定长值数组（\[N\]T）：支持在类型、Trait 与函数中声明编译期常量泛型参数（语法如 struct FixedVec[T, const N: usize] 或 fn zeros[const N: usize]() \[N\]u8），常量参数类型严格限定为基础整数（usize、u8–u64、i8–i64）、bool 与 char（禁止浮点与堆分配类型）。为保持 LL(1) 无回溯解析、可判定类型合一及共享泛型兼容，v0.1 类型实参位置仅允许字面量、具名 const 常量或外层单个 const 泛型标识符，不在类型签名中引入任意算术表达式（如 \[N + 1\]T 依赖类型求解，复杂静态容量计算统一在 comptime 函数内完成）。在 ABI 上，const N 直接作为标量值写入共享泛型 TypeMetadata 描述符（普通动态索引代码可共享同一份机器码，仅在需要精确栈帧内联尺寸的 \[N\]T / FixedVec[T, N] 布局处按 N 实例化尺寸）；当 T 为 @value 时，定长数组 \[N\]T 自动具备 @value、Eq/Hash（无浮点时）与 CopyFrom 性质。
+常量泛型（Const Generics）与定长值数组（`[N]T`）：支持在类型、Trait 与函数中声明编译期常量泛型参数（语法如 `struct FixedVec[T, const N: usize]` 或 `fn zeros[const N: usize]() -> [N]u8`），常量参数类型严格限定为基础整数（`usize`、`u8`–`u64`、`i8`–`i64`）、`bool` 与 `char`（禁止浮点与堆分配类型）。为保持 LL(1) 无回溯解析与可判定类型合一，类型实参位置仅允许字面量、具名 `const` 常量或外层单个 `const` 泛型标识符，不在类型签名中引入任意算术表达式（如 `[N + 1]T` 依赖类型求解，复杂静态容量计算统一在 `comptime` 函数内完成）。在 ABI 上，`const N` 随 Typed HIR 单态化直接折叠为精确栈帧内联尺寸并纳入特化键 CAS 复用；当 `T` 为纯值类型时，定长数组 `[N]T` 自动继承纯值、无浮点时的 `Eq`/`Hash` 与 `ModeCrossing` 性质。
 * **受限常量实参身份、替换与推导（Const Value Identity, Substitution & Inference）**：
   * 每个通过形参类型校验的常量实参获得规范身份 **`(declared_scalar_type, canonical_scalar_value)`**：同一声明标量类型下不同合法拼写（如 `0x10`、`16` 或值为 `16` 的具名 `const`）特化为同一身份；不同标量类型保持区分。非常量标识符、越界值、负数数组长度及 `N + 1` 类表达式一律在代码生成前静态拒绝，非法数组尺寸/布局亦在分配或代码生成前报错。
   * 常量实参沿嵌套声明与 `[N]T` 替换；仅当存在精确结构证据（如实参 `[4]T` 匹配形参 `[N]T` 且所有出现位置一致）时才推导省略的常量参数，缺失证据须显式传参，v0.1 不执行代数方程求解。
   * **跨包特化键**：由定义声明的稳定身份与接口修订号、有序规范类型/常量实参及目标 ABI 档案共同构成（参见 [ABI 规范 §1](keel_v0.1_compiler_abi_spec.md#1-%E7%9B%AE%E6%A0%87%E6%8F%8F%E8%BF%B0%E7%AC%A6%E8%A7%84%E8%8C%83%E7%BC%96%E7%A0%81%E4%B8%8E%E5%85%BC%E5%AE%B9%E6%80%A7%E6%8C%87%E7%BA%B9)）；局部符号序号、源码拼写与并发工作线程顺序均不得进入特化键。公开签名所需的常量参数类型、值及其依赖项须写入 `.bmeta`。表达式后缀位置的括号消歧边界见 [文法规范 §5.1](keel_v0.1_grammar.md#51-%E5%85%AD%E5%A4%A7%E9%9B%B6%E6%AD%A7%E4%B9%89%E6%8A%A4%E6%A0%8F)。
 受控运算符 Trait 与三层显式类型转换协议：（1）封闭运算符重载：Keel 仅允许通过实现 std.ops 预定义标准 Trait 重载固定算术、位运算与下标操作符——包括值运算 Add / Sub / Mul / Div / Rem / Neg、BitAnd / BitOr / BitXor / Not / Shl / Shr（面向 Decimal、Money、向量/矩阵等数值领域类型，强制保持与基础算术一致的绑定优先级，静态禁止用户发明自定义操作符符号；字符串与字节切片拼接专用 ++ 运算符以杜绝 + 的数值/文本歧义，相等与全序比较统一复用第 6.1 节 @pure 的 Eq 与 Ord Trait），以及容器下标访问 Index[Idx]（fn index(self, idx: Idx) Self.Output）与 IndexMut[Idx]（fn index\_mut(mut self, idx: Idx) mut Self.Output，越界在全模式统一触发受控 trap，并在借用返回元素期间冻结容器自身的结构性扩容/删除；明确不引入 Rust 式隐式 Deref 自动解引用强制转换链，确保方法解析对人类与 AI Agent 100% 局部透明）；（2）三层显式转换契约：禁止任何隐式数值宽窄或符号转换；关键字 as 严格收窄为底层标量截断/位扩展/浮点-整数强转（如 x as u32）及 unsafe 块内的裸指针转换；跨业务类型或小位宽向大位宽的编译期保证无损转换统一实现 @pure trait From[T]（自动获得对称 .into[U]() 辅助方法，如 i64.from(qty)）；可能越界或解析失败的窄化/跨格式转换统一实现 trait TryFrom[T]（type Err; fn try\_from(v: T) Result[Self, Self.Err]）。
-**共享 ABI 基线与默认效果极性（无染色可挂起 + `@no_suspend`）**：除方法入口外，共享泛型还传递类型身份、大小、对齐、参数/结果约定及编译器内建移动/引用计数释放操作（TypeMetadata 与 ValueOps，参考\[5\]）。在效果极性上，普通 Trait 方法、dyn Trait 与函数类型 `fn(A) -> B` **默认允许挂起（无染色并发）**，编译器与 `.bmeta` 沿调用图自动推导并记录 `may_suspend: bool`（`dyn Trait` 保守视为 `may_suspend` 除非显式标注 `@no_suspend`）；临界区、C FFI 回调及 `@pure` 函数（`@pure` 自动蕴含 `@no_suspend`）通过显式标注 `@no_suspend` 由编译器静态验证。标准库基础值契约 Eq、Hash、Ord 与 Display 的核心方法统一强制 `@pure` 契约。
-impl Trait：普通泛型默认采用共享函数体与字典传参。已知具体类型且性能收益合理时可特化；运行时可链接模块应保留支持未知类型的共享入口。封闭世界 AOT 只有在证明入口不可达时才可删除，Release 不保证消除所有间接调用，Debug 也并非绝不生成类型专用代码。
+**效应极性与 `dyn Trait` 基线（无染色可挂起 + `@no_suspend`）**：普通 Trait 方法、`dyn Trait` 与函数类型 `fn(A) -> B` **默认允许挂起（无染色并发）**，函数体推导的 `may_suspend: bool` 写入独立 `.sema.json`（不污染跨包 `.bmeta` Early Cutoff）；临界区、C FFI 回调、`ErrorManager.decide` 及 `@pure` 函数通过显式标注 `@no_suspend` 由编译器静态验证。标准库基础值契约 `Eq`、`Hash`、`Ord` 与 `Display` 的核心方法统一强制 `@pure` 契约。
+`impl Trait` / 泛型 `[T: Trait]`：v1.0 统一采用定义点受检 + Typed HIR 单态化 + 按特化键全局 CAS 复用（无需隐式 VWT 字典传参）。
 dyn Trait：借用态动态多态可采用数据指针与见证表引用表示，但借用有效期、关联类型绑定及动态可调用方法集合必须先有语义规则；具体宽度与表示属于 ABI。dyn Trait 与 own dyn Trait 统一采用 16 字节胖指针 ABI { data\_ptr, vtable\_ptr }，因 vtable\_ptr 恒非零，Option[dyn Trait] 与 Option[own dyn Trait] 均享空位压缩（None 编码为 vtable\_ptr \== 0，保持 16 字节）。
 own dyn Trait：表示持有态动态多态及相应清理责任，可用于异构容器。持有不等于“分配在当前请求 Arena”；存储选择、移动、析构和长期保留必须符合第 3 章协议。own dyn Trait 内存终生归属创建它的 MemManager（vtable 携带 TypeMetadata 与 Layout），在 GlobalSlabMgr/PoolMgr 中移除时走 free\_raw，在 ArenaMgr 中保持 O(1) 批量复位；凡携带 @must_use 外部资源清理义务的类型，静态禁止隐式装箱进未继承 Closer 的 own dyn Trait，须由 Trait 继承 Closer 并由容器显式循环关闭。
 * **dyn 转换与动态可调用方法集（Dyn Conversion & Callable Method Set）**：
@@ -336,18 +350,18 @@ own dyn Trait：表示持有态动态多态及相应清理责任，可用于异�
   * **诊断区分**：编译器诊断必须明确区分实现不合规、缺失关联类型绑定、被排除方法不可动态调用、接收者权限冲突（如经由只读借用调用 `mut self` 方法）及 `@no_suspend` 效果违例。
 泛型辅助方法：仅当辅助方法不可被单独重写且只依赖可擦除的核心接口时，才可静态编译为调用 dyn 核心的扩展函数。涉及 Self、泛型要求、关联类型或特殊返回布局的方法需单独规定动态调用方式；不支持的形式应明确报错，不能概括为自动消除所有对象安全限制。
 
-### 6.2 类型化注解与受控 comptime 反射
+### 6.2 类型化注解、受控 comptime 反射与拒绝 Spring 式隐式 AOP
 
-元编程优先采用类型化注解与结构化反射，生成结果继续进入普通语义检查。派生器应能查询类型结构，但不获得任意修改解析器或绕过安全规则的能力。
-类型化注解：@json(rename: "user\_id") 中的 json 由有类型的声明定义，参数与字段名由编译器验证。注解是否需要运行期保留由显式元数据策略决定，不笼统承诺全部注解零存储。Keel 将编译器内建注解（@value、@pure、@no_alloc、@mgr_policy、@cfg、@preview、@must_use、@deprecated、@allow、@test、@doctest）与用户自定义 comptime 注解（如 @json、@orm）统一在同一套小写蛇形 @name(...) 语法之下，全部面向编译期检查与派生，无运行期动态代理魔法。已启用声明上的未知注解名或非法注解参数一律作为编译期错误拒绝；编译器内建注解名受保留保护，用户自定义 comptime 派生不得绕过编译器验证自行授予 @value、@pure、@no_alloc 等安全属性保证。
-**统一注解处理管线次序**：同一声明上的多枚注解严格按固定阶段处理：（1）@cfg(...) 条件裁剪先行求值，未命中目标配置的声明仅完成基础语法解析以供格式化工具处理，直接跳过后续注解展开与平台符号检查（区别于第 8.2 节两侧均做类型检查的业务 if build\_cfg 分支）；（2）@preview(...) 特性门禁校验，须由当前包 keel.mod 与工具链显式开启并记入 .bmeta 与构建身份，依赖包启用预览特性不会隐式向未开启该开关的调用方开放实验语义；（3）登记编译器内建属性，随后按声明顺序执行用户 comptime 派生展开，并对展开后的代码重新执行完整的类型、借用与 @value/@pure/@no_alloc 语义核验。
-声明处派生：具体类型可在声明所在包生成可复用函数，下游按符号链接。依赖未知泛型 T 的字段、布局或常量时，必须在共享算法、实例化派生与特化之间明确选择；不能承诺所有反射只展开一次。 依赖未知类型实参的 comptime，不能仅凭普通共享入口承诺支持任意后加载类型。类型专用部分须由提供类型的模块预生成并经派生函数或见证入口提供，否则声明构建期实例化要求并限制调用范围；不把运行时编译作为隐式前提。
-反射构造示意（meta.builder、init 与 finish 均为候选 API）：
+元编程优先采用类型化注解与结构化反射，生成结果继续进入普通语义检查。**v1.0 明确两项硬边界**：（1）`std.meta.fields[T]()` 严格限定于显式 `comptime T` 且**仅可反射 `pub` 字段**（修改私有字段绝不破坏跨包 `.bmeta` Early Cutoff）；（2）**严格拒绝 Java Spring 式的隐式 AOP 切点织入、运行期动态代理（CGLIB/ByteBuddy）与原地改写函数体装饰器**——横切关注点统一通过 **「`with (...)` 模态上下文 + Tier 3 `@annotation`（如 `@post`/`@auth`/`@rate_limit`）`comptime` 外层路由包装合成 + `@effects_of` 显式高阶组合子（如 `try db.in_tx(|mut tx| ...)`）」** 三层透明范式表达（详规见 [`docs/design/v1-modal-kernel.md`](design/v1-modal-kernel.md) §5）。
+类型化注解：`@json(rename: "user_id")` 中的 `json` 由有类型的普通纯值 `struct` 定义，参数与字段名由编译器验证。Keel 将编译器内建注解（`@unique`、`@view`、`@pure`、`@no_alloc`、`@no_suspend`、`@effects_of`、`@mgr_policy`、`@cfg`、`@preview`、`@must_use`、`@deprecated`、`@allow`、`@test`、`@doctest`）与用户自定义 `comptime` 注解（如 `@json`、`@orm`、`@post`、`@auth`）统一在同一套小写蛇形 `@name(...)` 语法之下，全部面向编译期检查与外层代码合成，无运行期动态代理魔法。已启用声明上的未知注解名或非法注解参数一律作为编译期错误拒绝；编译器内建注解名受保留保护，用户自定义 `comptime` 派生不得绕过编译器验证自行授予 `@pure`、`@no_alloc`、`@no_suspend` 等安全属性保证。
+**统一注解处理管线次序**：同一声明上的多枚注解严格按固定阶段处理：（1）`@cfg(...)` 条件裁剪先行求值，未命中目标配置的声明仅完成基础语法解析以供格式化工具处理，直接跳过后续注解展开与平台符号检查（区别于第 8.2 节两侧均做类型检查的业务 `if build_cfg` 分支）；（2）`@preview(...)` 特性门禁校验，须由当前包 `keel.mod` 与工具链显式开启并记入 `.bmeta` 与构建身份；（3）登记编译器内建属性，随后按声明顺序执行用户 `comptime` 派生展开，并对展开后的代码重新执行完整的类型、模态借用与 `@pure`/`@no_alloc`/`@no_suspend` 语义核验。
+反射构造示意（`meta.builder`、`init` 与 `finish` 均为候选 API）：
 
-```
-@value struct orm {
-    col: Option[String] = None,
-    pk: bool = false,
+```keel
+@annotation(targets: {.field})
+pub struct orm {
+    pub col: Option[String] = None,
+    pub pk: bool = false,
 }
 
 trait TableRow {
@@ -385,7 +399,7 @@ trait TableRow {
 ### 7.1 模块、契约元数据与可复现构建
 
 * **包隔离边界、默认私有可见性与名称解析**：每个目录构成独立包（子目录属于独立包，不隐式共享父目录私有声明访问权），包依赖保持有向无环图（DAG），循环业务关系通过明确的接口边界表达。包内顶层声明及 pub struct 的结构体字段**默认均为包内私有（private）**：凡含任意私有字段的 pub struct 在包外静态禁止通过结构体字面量直接构造或执行 ..base 展开更新（外部调用方须通过包公开构造函数创建实例以维护业务不变量；纯数据载体 DTO 显式将字段标为 pub）。静态禁止源码直接引用未在当前包 keel.mod 显式声明的传递性间接依赖；局部绑定遮蔽外层同名符号在语法层允许，但由 keel lint 默认提示。
-* **.bmeta 公共摘要**：包含导出签名、规范化类型身份与布局依赖、参数访问方式、返回值来源、错误集合、效果/能力及资源协议。可缓存传递类型闭包以减少重复读取，但复制 C 的布局到 B 并未消除 B 对 C 的真实依赖；相关改变仍须正确失效。文档注释、结构化示例与面向 Agent 的符号说明存入随包分发的独立伴生文件 .bdoc，绑定包版本、目标配置、工具链版本与 .bmeta 的规范化语义指纹。语义指纹排除纯文档文字及非语义源码位置；物理拆文件本身不保证所有元数据字节不变。文档、源码映射、调试信息与 doctest 依赖分别跟踪，具体失效规则见第 9.1 节。
+* **`.bmeta` 公共头部契约 vs `.sema.json` 函数体分析遥测（v1.0 Early Cutoff 物理分离）**：`.bmeta` 仅哈希显式声明的公开签名、规范化类型身份与 `pub` 字段布局、参数访问方式、错误联合、显式效应注解（`@pure`/`@no_alloc`/`@no_suspend`/`@effects_of`）与包级能力清单；函数体推导出的 `may_suspend`、隐式读取的 `context` 槽位、`mgr-graph` 边集与 AI 内省提示全部写入独立伴生文件 **`.sema.json`**，不触发跨包 Level-1 重编，确保修改函数实现体时下游包 100% 命中 Early Cutoff。文档注释与示例存入独立 `.bdoc`。
 * **依赖决议、keel.lock 与多主版本并存**：采用最小版本选择（MinVer），与内存章节的可变值语义分开称呼。keel.mod 声明直接依赖的同主版本最低兼容版本及包级能力白名单（Capability Manifest），工具链配对生成 keel.lock 记录精确解析版本与内容哈希（常规构建与 CI 默认严格按 keel.lock 执行可复现构建，依赖升级须显式运行 keel mod update）。不同主版本（如 v1 与 v2）具备独立包身份与符号命名空间，允许在同一依赖 DAG 中安全并存；同一主版本内由 MinVer 收敛至唯一版本。build.keel 按第 8 章声明构建图；图构造与步骤执行分别约束宿主访问，源码、工具链、目标、选项、派生器及显式输入统一进入可复现构建指纹。
 
 ### 7.2 编译流水线与开发 / 生产策略
@@ -397,7 +411,7 @@ trait TableRow {
 
 | 编译维度 | 开发轨道（极速 Debug 原生编译） | 生产轨道（AOT / 优化构建） |
 | :---- | :---- | :---- |
-| 泛型处理策略 | 以共享泛型为基线，按需要生成专用实现 | 按类型信息与收益预算特化，保留必要共享入口 |
+| 泛型处理策略 | 定义点受检 `[T: Trait]` + Typed HIR 单态化 + 按特化键全局 CAS 复用（免 VWT 字典开销） | 全量单态化 + 跨模块内联优化，显式 `dyn Trait` 走 16B 虚表 |
 | 机器码后端 | 单遍线性低开销原生代码生成（或 LLVM -O0）+ 快速增量链接，省去独立运行期 VM 维护成本 | 按测量接入 LLVM / ThinLTO 等优化管线 |
 | 别名与内存优化 | 优先快速反馈、来源映射与易诊断的降低过程 | 仅在已证明的别名/访问契约下发射 noalias、readonly |
 | 调试符号与链接 | 符号与契约可查询；增量链接与热替换分别验证 | 按目标平台链接与裁剪，报告实际体积及依赖 |
@@ -419,13 +433,13 @@ trait TableRow {
 2. 正确的 Early Cutoff：区分“契约未变”“实现未变”和“下游没有消费变化部分”。只在依赖验证后跳过工作；跨包内联、comptime 与反射均可能使函数体变化传递到下游。持久化查询图应与最终产物一致。（依赖验证参考\[6\]。）
 3. 开发服务：常驻编译器与语言服务可复用语法、语义和缓存状态。增量链接、重启 Worker、运行时加载及运行中代码替换是不同能力；热替换还需处理活跃帧、旧对象、函数引用与版本并存，首版可先支持重启与显式加载。
 
-验证原则：首先保证失效正确，再测量解析、检查、comptime、代码生成、链接与启动的耗时。共享泛型、并行查询及缓存是可评估的策略，不预设某类编译架构违背物理规律，也不将绝对 50ms 作为未限定工作负载的保证。LLVM 属性的准确含义以官方语义为准，不能由 MVS 标签直接推出\[9\]。
+验证原则：首先保证失效正确，再测量解析、检查、comptime、代码生成、链接与启动的耗时。Typed HIR 单态化按特化键 CAS 复用、并行查询及缓存是核心策略，不将绝对 50ms 作为未限定工作负载的保证。LLVM 属性的准确含义以官方语义为准，不能由 MVS 标签直接推出\[9\]。
 
 ### 7.4 极速 Debug 原生轨道、运行时链接与 Release AOT
 
 取消独立运行期 Program VM（仅保留受限编译期 comptime 求值器），开发态通过极速 Debug 原生轨道直接生成机器码，与 Release AOT 共享同一套 TIR、类型布局、调用约定与数值/错误处理语义，彻底消除 VM↔AOT 混合调用桥接开销。
 Debug 原生轨道与 Release AOT 必须对齐类型身份、数值及溢出规则、布局、调用约定、所有权交接、错误、取消与清理语义。调试信息、动态分派与闭包表示需保持一致，优化模式仅改变生成指令的效率，不改变源码语义。
-运行时装载模块前验证格式、版本、目标 ABI、依赖身份、能力需求与公共契约。导出接口含共享泛型入口及必要见证信息，使调用方不必预知所有具体类型。实际符号解析和重定位机制按目标平台设计。
+运行时装载模块前验证格式、版本、目标 ABI、依赖身份、能力需求与公共契约。跨模块动态多态接口统一经显式 16 字节 `dyn Trait` 虚表契约交换。实际符号解析和重定位机制按目标平台设计。
 首版建议采用只增加模块、不重定义已绑定符号、类型身份或 Trait 实现的链接规则，冲突时拒绝装载。允许后加载实现的开放边界不能把当前已知实现集合当成全部实现；保留通用分派，已知具体类型仍可局部特化。ABI 校验本身不证明任意原生机器码安全，可信编译或隔离边界需显式声明。
 模块卸载需要确认活跃帧、闭包、函数指针、对象的析构/见证表和其他代码引用均已释放。v0.1 可暂不支持卸载与在途热替换；不能把重新启动 Worker 当作已经实现这些能力。
 **extern "c" FFI 与 unsafe 最小互操作契约**：v0.1 原生互操作聚焦目标平台标准 C ABI（extern "c"）与显式布局标量/@repr(c) 结构体，切片与字符串跨边界传递须显式拆分指针与字节长度并在调用期间维持活跃借用保活；可能阻塞内核线程的遗留 C FFI 调用须通过专用阻塞卸载线程池（如 ffi.offload\_blocking 或 @extern(abi: .c, blocking: true)）脱离协程调度器工作线程并在原生系统栈上执行；非阻塞常规 C FFI 调用默认经安全跳板切换至当前 Worker 原生系统栈以防撑爆协程栈；C 侧分配的内存须通过配对的外部释放函数封装于受管资源句柄的 close/defer 中归还，严禁混入 Keel MemManager 内存池直接回收；严禁 Keel trap 或外部异常跨越 extern "c" ABI 边界栈展开（边界处捕获异常直接转为受控故障隔离或进程中止）；外部原生线程未显式挂接运行域前不得直接访问协程 context；unsafe 块仅局部放行裸指针解引用、extern "c" 关联调用与底层布局原语，不关闭块外类型、初始化与借用检查，动态装载模块同样禁止隐式运行期全局构造函数。
@@ -710,7 +724,7 @@ test.sim "idempotent settlement under packet loss and clock skew" (mut u: sim.Un
 1. 阶段一：核心语义、检查与最小工具闭环
    以现代 C++（直连 LLVM C++ API 与 Arena 内存池）构建 Stage-0 宿主编译器 keelc，冻结 LL(1) 零回溯 EBNF 文法，跑通前端容错解析、keel check 静态检查与极速 Debug 原生代码生成闭环。先确定赋值、借用、错误及基本数值规则，建立接受/拒绝的最小例子。实现解析、类型检查、公共摘要、结构化诊断、Debug 原生生成器与 test 原型；同步提供最小 inspect/doc 输出和符号链接验证。comptime 先验证预算、依赖与来源，不同时追求复杂优化。
 2. 阶段二：全局 Manager、结构化并发与受控测试
-   实现对象访问/关闭/回收、任务取消、join 交接与在途 I/O 清理。确定测试资源归属和隔离边界，尽早加入可控调度、时钟、随机与 I/O 仿真原型；上线小规模、事实链明确的 lint。建立最小共享泛型/模块 ABI，并覆盖请求、长连接及后台任务。
+   实现对象访问/关闭/回收、任务取消、join 交接与在途 I/O 清理。确定测试资源归属和隔离边界，尽早加入可控调度、时钟、随机与 I/O 仿真原型；上线小规模、事实链明确的 lint。建立定义点受检单态化与模块 ABI，并覆盖请求、长连接及后台任务。
 3. 阶段三：单平台 AOT、构建图与工程工具
    接入现成后端，验证 Debug 原生↔AOT、模块装载和 ABI；实现 build.keel 的受限图构造、可验证的 Step 执行和完整缓存键。以真实依赖失效为基础引入 CAS、语言服务复用、文档测试、机器文档与保守的增量测试选择。暂不同时承诺双 ISA 自研后端、卸载与在途热替换。
 4. 阶段四：性能、验证范围与生态验收
@@ -788,6 +802,7 @@ comptime 与派生代码保留来源映射：原始类型、字段、注解、�
 * **底层内存分配器、密码学底座、零反射 JSON/SQL 与云原生可观测性基线（2026-11-25 确认）**：（21）(a) 确立 std.alloc 底层字节/页分配器（Allocator 支持 try\_resize 原地扩缩容，64KB 对齐 ChunkPool 支持 MADV\_FREE 水位懒回收与收尾超时 freeze\_chunk 页冻结）与上层 std.mem 正交分层，默认静态内嵌 mimalloc（mi\_heap\_t 隔离堆）并提供 FaultInjectAllocator 支撑 OOM 恢复单测（[Issue \#29](https://github.com/jihuayu/keel/issues/29)）；(b) std.encoding.json 明确摒弃 serde 通用 Visitor 与 Content 堆缓冲树，采用具体 JsonReader/JsonWriter + mark/rewind 零缓冲两遍扫描、强类型 @json(...)、内置三态 Patch[T] 与挂靠请求 ArenaMgr 的 O(1) 销毁 JsonValue（[Issue \#30](https://github.com/jihuayu/keel/issues/30)）；(c) std.net 引入独立 context.net 槽位（OsNet/SimNet/DeniedNet）、TcpStream.split 栈借用双工拆分与纯 Keel 异步 DNS / TLS 1.3 状态机，底层密码学算子与 X.509 静态内嵌 FIPS 140-3 认证的 AWS-LC 与轻量 BLAKE3，配防泄漏清零护栏 SecretBytes（[Issue \#31](https://github.com/jihuayu/keel/issues/31)、[\#34](https://github.com/jihuayu/keel/issues/34)）；(d) std.sql 采用零堆 @view SqlTemplate 防注入模板、基于 std.meta 的 FromRow 编译期派生、栈绑定 gen fn 流式游标 query\_stream 及取消/异常协议帧不明时的 Tainted 物理连接销毁逐出（[Issue \#32](https://github.com/jihuayu/keel/issues/32)）；(e) std.obs 统一 context.trace、编译器内建 with (trace: span) 作用域守卫（出块自动插桩 span.end）、零装箱短路 log"..."、每核分片 OpenMetrics 与常驻环形飞行记录仪 jfr（[Issue \#35](https://github.com/jihuayu/keel/issues/35)）。
 * **语言内核类型系统与借用/ABI 闭环补全基线（2026-11-25 确认）**：（23）(a) 确立跨函数返回 @view struct / \[\]T 的零生命周期参数规则（默认绑定全部可借用输入参数，多源子集使用 @borrow(param) 显式标注并写入 .bmeta）；(b) 确立高阶函数类型三档调用契约 fn(A) B \<: fn mut(A) B \<: fn move(A) B 与统一 16 字节胖指针 ABI（Option 享 code\_ptr \== 0 空位压缩，C 回调专用 8 字节 @extern(abi: .c) fn）；(c) 确立受限常量泛型 \[T, const N: usize\] 与定长数组 \[N\]T（标量常量参数、禁类型级算术依赖表达式、融入共享泛型 TypeMetadata）；(d) 确立封闭标准运算符 Trait（std.ops 算术/位运算与 Index/IndexMut，禁自定义符号与隐式 Deref）及 as / From / TryFrom 三层显式转换分工；(e) 引入 std.core.Frozen[T: @value]（8 字节非空 ARC 盒装，计入创建点 context.budget 且独立于局部 ArenaMgr）完备支持递归不可变 ADT；(f) 冻结错误联合字典序紧凑判别式 ABI、类型/变体双层穷尽 match 以及 AnyError 的 SSO/ARC 跨请求池安全存储；(g) 明确 Atomic[T] 1–8 字节标量约束、unsafe impl Send / Share 绑定 .unsafe 能力审计，以及 Handle[T] 作为库级 8 字节非零代际索引值类型的边界。
 * **编译器渐进式自举切分基线（2026-11-25 确认）**：（22）确立以确定性序列化 Keel IR（.kir / C ABI）作为首版自举切分边界：Stage-1 用纯 Keel 重写前端、Sema 与 Keel IR Lowering，静态链接复用 C++ libkeel\_backend.a（TirAnalyzer + LLVM 23 + 内嵌 lldELF）与 C 运行时，执行 Stage-2 \== Stage-3 双重固定点门禁（[Issue \#33](https://github.com/jihuayu/keel/issues/33)）。
+* **v1.0 世界分级模态内核最终架构收敛基线（2026-11-27 锁定，完整权威规范见 [`docs/design/v1-modal-kernel.md`](design/v1-modal-kernel.md)）**：（24）确立 **AI Coding Agent 为默认第一代码作者** 并冻结七条黄金法则 **R1–R7** 与砍除清单：(a) **R1–R2 封装孤岛与三点引用格**：原始 `ref` 仅存于词法 `m.with_mut` / `m.with_ref` 内（返回 `R: ModeCrossing`），块内允许协程 I/O 挂起与跨核迁移（`LocalMut: Send + !Sync`）；`ref mut T <: ref T`、`ref frozen T <: ref T`，普通 `ref T` 禁止存入堆字段；嵌套 `inner.with_mut` 将外层降级为 `TempRo`，持久跨岛边走 `m.import(&frozen_cfg)` 无环 DAG 岛级 `Arc[FrozenIsland]`；(b) **R3 0%-RC 字符串与冷 Slab `AnyError`**：`String`/`Bytes` 统一为 24B German 布局（SSO `<= 23B` | `STATIC_LITERAL` | `ISLAND_PTR`，0% RC）；`AnyError` 为分离式不可变移动专用冷 Slab 包（`ModeCrossing`）；跨临时池带出 DTO 显式调用 `scratch.evacuate(dto)`；(c) **R4 纯 8B `ref` 与 `SlotMap` 拆分**：彻底删除正常路径的 64KB Chunk 代际检查与隐式 `RefCell`（调试走 `--sanitize=mem`）；复用池强制走 `SlotMap[Tag, T]` + 8B `Handle[Tag]`；`enum` `match` 拷贝析出、`Vec`/`Map` 禁裸内部指针并配 32 位 `version` + `iter_pin`、标准库底层提供 `UnsafeCell[T]`；(d) **R5 静默期可选单岛微 GC 与 `task.scope` `adopt`**：`LocalGcMgr` 仅在静默点从 `island.root` 精确非移动清扫（0 栈图/0 写屏障/0 安全点）；`task.scope` 父岛为 `TempRo`，子 `ArenaIsland` 通过 `adopt(move child)` O(chunks) 拼接归并；(e) **R6 `using` / `errdefer`、`cleanup_top`、`io_uring` 与 `@effects_of`**：引入移动撤防 `using` 与失败回滚 `errdefer`；以纤程侵入式栈链 `cleanup_top` + 用户态寄存器恢复替代 `siglongjmp`（保留 `NoUnwind` 与 `< 1s` 构建）；`with` 采用 16B 栈上证据帧；`io_uring` 强制 `move` `@unique IoBuf` -> `@unique InFlightIo` + 孤儿 CQE 回收表；高阶效应多态采用头部 `@effects_of(f)`；(f) **R7 崩溃净洁 `isolate`、粘滞取消与统一 `Context` 槽位**：砍除 `ErrorManager.on_err`，收敛为 `@no_suspend fn decide` + 强类型 `TrapKind` + `[8]usize` PC 快照 + 类型透明 `with (err)` + 崩溃净洁 `std.err.isolate[T: ModeCrossing]`；粘滞电平触发取消 + `with_cancel_shield`；统一 `DomainSlot` / `ScopedSlot`（含 `BudgetLedger`、`net.allow_egress` 与逃逸闭包 `AttenuationCap`）；(g) **砍除清单、Spring AOP 替代与 P0 底座**：正式砍除默认 VWT 共享泛型字典（改为定义点受检 `[T: Trait]` + Typed HIR 单态化 + CAS）、`gen fn`/`yield`、假 `@derive(copy_from)`、核心层 `@unroll`/`@simd`/`@prefetch`/`@multiversion`；拆分 `.bmeta`（纯头部契约）与 `.sema.json`（体推导遥测），限定 `std.meta.fields` 仅反射 `pub` 字段；明确拒绝 Spring 式隐式 AOP 与运行期代理，采用「`with` + Tier 3 `@annotation` 外层路由包装 + `@effects_of` 显式组合子」三层替代；**P0 首要工程任务为在 `stage1/` 建立真正 Typed HIR 与语义 CFG**。
 
 下列资料用于说明设计来源与核查具体机制；Keel 的语义、API 和实现路线仍以本文的明确约束与待决项为准，不能把其他系统的保证直接移植为本语言的保证。
 \[1\] [Vercel UI SDK：原语定义与契约检查](https://ui-sdk.dev/docs/core/kernel/define-a-primitive)。借鉴声明约束和行为组合的组织方式。
@@ -932,30 +947,30 @@ fn demo_mvs() void {
 }
 ```
 
-### A.3 结构化错误联合（Result\[T, E\]）、消费硬规则与 defer
+### A.3 结构化错误联合（`Result[T, E]`）、消费硬规则与 `using` / `defer` / `errdefer`
 
-```
+```keel
 enum OrderErr { Expired, InsufficientBalance }
 enum DbErr { Timeout, Deadlock }
 
-// 多错误联合 + try 无损子集拓宽；仅保留块级 defer（不引入 errdefer），在作用域退出点建立借用
-pub fn settle_order(mut tx: DbTx, order_id: u64) Result[Receipt, OrderErr | DbErr] {
-    // 块级 defer 逆序执行；清理失败须在块内显式 catch |_| {} 处理，在取消态下使用受控收尾预算
-    defer {
+// 多错误联合 + try 无损子集拓宽；v1.0 采用 using（移动撤防）+ errdefer（失败路径回滚）+ defer
+pub fn settle_order(mut tx: DbTx, order_id: u64) -> Result[Receipt, OrderErr | DbErr] {
+    // errdefer 仅在返回 Err / 取消 / trap 时按 LIFO 逆序执行，彻底免除提交状态标志样板
+    errdefer {
         tx.abort_if_uncommitted() catch |_| {}
     }
 
-    // 本例提取不借用 tx 的标量快照，结束只读视图后再修改和提交事务。
+    // 提取标量快照，结束只读借用后再修改和提交事务
     let (saved_id, user_id, amount, expire_at) = {
         let order = try tx.get_order(order_id)
         (order.id, order.user_id, order.amount, order.expire_at)
     }
     if context.clock.now() > expire_at {
-        return OrderErr.Expired
+        return Err(OrderErr.Expired)
     }
     try tx.deduct_balance(user_id, amount)
     try tx.commit()
-    return Receipt { order_id: saved_id, paid: amount }
+    return Ok(Receipt { order_id: saved_id, paid: amount })
 }
 
 // 不可降级的错误消费硬规则（属于 keel check 硬错误，不可 @allow）
@@ -1010,14 +1025,16 @@ fn handle_request(req: HttpRequest) Result[HttpResponse, HttpErr] {
     }
 }
 
-@context_value pub struct AuthContext {
+pub struct AuthContext {
     pub tenant_id: u64,
     pub user_id: u64,
 }
 
-fn handle_auth(req: HttpRequest) Result[HttpResponse, HttpErr] {
-    with (AuthContext { tenant_id: 100, user_id: 42 }) {
-        let auth = context.get[AuthContext]() orelse return HttpErr.Unauthorized
+pub const AUTH_KEY: Key[AuthContext] = Key.new("auth.context")
+
+fn handle_auth(req: HttpRequest) -> Result[HttpResponse, HttpErr] {
+    with (AUTH_KEY: AuthContext { tenant_id: 100, user_id: 42 }) {
+        let auth = context.get(AUTH_KEY) orelse return Err(HttpErr.Unauthorized)
         return try process_user_request(auth.user_id)
     }
 }
@@ -1109,7 +1126,7 @@ pub trait TableRow {
 @orm(pk: true)
 struct UserRecord { id: u64 }
 
-fn write_static(w: impl Writer, data: []u8) Result[void, IoErr] { ... }       // 共享泛型，AOT 可特化
+fn write_static(w: impl Writer, data: []u8) -> Result[void, IoErr] { ... }    // 定义点受检单态化 + CAS 复用
 fn write_borrowed(w: dyn Writer, data: []u8) Result[void, IoErr] { ... }      // 借用态动态多态
 fn register_chain(mut chain: List[own dyn Middleware], move m: own dyn Middleware) void { ... }
 ```
@@ -1239,10 +1256,10 @@ test.sim "idempotent settlement under packet loss" (mut u: sim.Universe) {
 }
 ```
 
-### A.9 核心管理与复制标准 Trait 契约（v0.1 候选签名）
+### A.9 核心管理与撤离标准 Trait 契约（v1.0 对齐签名）
 
-```
-// 1. 内存托管核心契约：ArenaMgr 仅需实现 alloc_raw / destroy / stats，其余自带零开销默认实现
+```keel
+// 1. 内存托管核心契约（R1–R5）：v1.0 已移除 MemManager.validate，正常 8B ref 零运行期代际检查
 pub struct Layout { pub size: usize, pub align: usize }
 
 pub struct MgrStats {
@@ -1254,93 +1271,88 @@ pub struct MgrStats {
 
 pub trait MemManager {
     // 编译期类型准入钩子（默认全部接纳；也可由 @mgr_accepts(...) 注解自动生成）
-    comptime fn accepts[T]() bool { return true }
+    comptime fn accepts[T]() -> bool { return true }
 
-    // 对象安全的核心分配原语；`new T { ... }` 与 `Vec` 扩容均映射至此
-    fn alloc_raw(mut self, layout: Layout, meta: TypeMetadata) Result[SlotPtr, AllocErr]
+    // 对象安全的核心分配原语；`new T { ... }` 与容器扩容均映射至此
+    fn alloc_raw(mut self, layout: Layout, meta: TypeMetadata) -> Result[SlotPtr, AllocErr]
 
-    // 可选单对象释放钩子（ArenaMgr 默认空实现；Pool / RC / LRU 管理器按需重写）
-    fn free_raw(mut self, ptr: SlotPtr, layout: Layout) void {}
+    // 可选单对象释放钩子（ArenaMgr 默认空实现；LocalGcMgr 仅在静默点批量扫除）
+    fn free_raw(mut self, ptr: SlotPtr, layout: Layout) -> void {}
 
-    // 引用有效性守卫（默认恒返回 true，去虚化时常量折叠为零开销；Arena/池化管理器可查 Chunk 页头代际旁表 O(1) 核验）
-    @pure fn validate(self, ptr: SlotPtr) bool { return true }
-
-    // 栈守卫离开作用域时自动触发的销毁回调
-    fn destroy(mut self) void
+    // 栈守卫离开作用域时自动触发的销毁回调（ArenaMgr 为纯 O(1) 整块归还）
+    fn destroy(mut self) -> void
 
     // 可观测性与单测资源审计快照
-    fn stats(self) MgrStats
+    fn stats(self) -> MgrStats
 }
 
 // 2. 协程与任务托管核心契约：支持载体无关 Waker 与挂起底座
 pub enum ConcurrencyMode {
-    Local,       // 单核亲和事件循环：同 mgr 协程免 move、免锁
-    Isolated,    // 跨核工作窃取：每协程独立子池，无并发写冲突免 move
+    Local,       // 单核亲和事件循环
+    Isolated,    // 跨核工作窃取：每子任务私有 MutIsland[C]，父岛降级为 TempRo
     SharedSync,  // 管理器自身提供同步 / Actor 保证
 }
 
 pub enum SpawnErr { Overloaded, ShuttingDown, BudgetExceeded }
 
-// 载体无关唤醒句柄 (Waker) 与当前执行载体钩子 (CarrierHooks)
 pub struct Waker {
     ptr: rawptr,
-    vtable: &WakerVtable,
+    vtable: *const WakerVtable,
 }
 
 pub struct CarrierHooks {
-    pub current_waker: fn() Waker,
-    pub park: fn(timeout: Option[Duration]) void,
-    pub sleep_until: fn(deadline: Instant) void,
+    pub current_waker: fn() -> Waker,
+    pub park: fn(timeout: Option[Duration]) -> void,
+    pub sleep_until: fn(deadline: Instant) -> void,
 }
 
 pub trait TaskManager {
-    comptime fn concurrency_mode() ConcurrencyMode
+    comptime fn concurrency_mode() -> ConcurrencyMode
 
-    // 结构化派生入口：返回绑定作用域的 TaskHandle[T]（脱离任务准入与擦除原语 spawn_raw 另行定义）
-    fn spawn[T](mut self, f: fn move() T) Result[TaskHandle[T], SpawnErr]
+    fn spawn[T: ModeCrossing](mut self, f: fn move() -> T) -> Result[TaskHandle[T], SpawnErr]
 
-    // 优雅停机：拒绝新任务、发出取消信号并等待在途协程收尾
-    fn shutdown(mut self, timeout: Duration) void
+    fn shutdown(mut self, timeout: Duration) -> void
 
-    fn task_stats(self) TaskStats
+    fn task_stats(self) -> TaskStats
 }
 
-// 3. 错误与故障接管契约：业务内部显式 ADT（Result[T, E] + try），边界由 ErrorManager 统一兜底
-// 注：当前已审计运行时对未处理 trap 记录日志并以状态码 101 退出；IsolateTask 单任务恢复属目标设计架构，尚待独立验收。
-pub enum TrapAction {
-    IsolateTask,     // 目标设计：仅熔断回收当前单协程
-    PoisonAndAbort,  // 持共享写锁期间发生 trap：标锁中毒或升级重启当前 Worker
+// 3. 故障决策与崩溃净洁隔离契约（R7）：已砍除 on_err，业务错误统一走 Result[T, E]
+pub enum TrapKind {
+    QuotaExceeded,   // 外部边界/租户配额超限（典型映射 413 / 429）
+    BoundsCheck,     // 切片/数组越界（内部缺陷，典型映射 500）
+    Overflow,        // 整数溢出
+    DivByZero,       // 除零
+    PoisonedLock,    // 触碰已中毒共享写锁
+    ExplicitPanic,   // 显式 panic
+    StackOverflow,   // 协程栈溢出
+}
+
+pub enum TrapDecision {
+    IsolateTask,     // 经纤程 cleanup_top 完整清理并在 std.err.isolate 边界返回 Err(TrapInfo)
+    PoisonAndAbort,  // 持共享写锁期间 trap：标记锁中毒或升级重启 Worker
+    AbortProcess,    // 致命故障立即输出预分配故障包并中止进程
 }
 
 pub struct TrapInfo {
     pub kind: TrapKind,
     pub holding_shared_lock: bool,
-    pub trace: StackTrace,
+    pub pcs: [8]usize,   // 无堆分配指令指针快照，供离线 DWARF 5 符号化
 }
 
 pub trait ErrorManager {
-    type TopErr = AnyError
-
-    // 接管冒泡到协程顶层的可预期业务错误（ADT）
-    fn on_err(mut self, err: Self.TopErr) void
-
-    // 接管非预期受控 trap，默认按锁中毒红线决策
-    fn on_trap(mut self, info: TrapInfo) TrapAction {
-        if info.holding_shared_lock { return .PoisonAndAbort }
+    // 唯一核心决策钩子：必须 @no_suspend，避免故障决策期重入调度
+    @no_suspend fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> TrapDecision {
+        if holding_shared_lock { return .PoisonAndAbort }
         return .IsolateTask
     }
 }
 
-// 4. 跨 MemManager 复制门控契约：无需显式传入 mgr，自动在当前 context.mem 中构造独立副本
-pub trait CopyFrom {
-    // 纯值 struct / enum 默认可按字段推导；含 ref T 等自定义迁移类型须显式 impl 或 @derive(copy_from)
-    fn copy_from(src: Self) Self
-}
+// 崩溃净洁隔离原语：静态禁捕获外层栈 mut、外层 MutIsland 降级为 TempRo
+// pub fn std.err.isolate[T: ModeCrossing](body: fn() -> T) -> Result[T, TrapInfo]
 
-// 标准库扩展方法示意：跨 mgr 独立深拷贝统一借由 `with (mem: target)` 完成
-pub fn copy_into[M: MemManager, T: CopyFrom](mut target: M, src: T) T {
-    with (mem: target) {
-        return T.copy_from(src)
-    }
+// 4. 显式跨临时孤岛撤离契约（R3）：替代假 @derive(copy_from) 与隐式深拷贝
+pub trait Evacuable {
+    // 将含 0%-RC String / Bytes / Vec 的 DTO 显式深拷撤离至目标外层孤岛
+    fn evacuate_into[M: MemManager](self, mut dst: M) -> Self
 }
 ```

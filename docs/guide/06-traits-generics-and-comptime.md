@@ -1,8 +1,8 @@
 # 第 6 章：Trait 多态、泛型、闭包与受控 comptime
 
-Keel 在抽象机制上融合了 [Rust Trait](https://doc.rust-lang.org/book/) 的静态表达力、Swift 的共享泛型字典传参 ABI，以及 Zig 的编译期求值 `comptime`——**零运行期字节码动态代理，零外部词法过程宏（Proc-Macro）编译税**。
+Keel 在抽象机制上融合了 [Rust Trait](https://doc.rust-lang.org/book/) 的静态表达力、**定义点受检 `[T: Trait]` + Typed HIR 单态化 + 全局 CAS 特化复用**的零开销编译架构，以及 Zig 的受控编译期求值 `comptime`——**零运行期字节码动态代理（拒绝隐式 Spring AOP），零外部词法过程宏（Proc-Macro）编译税**。
 
-## 6.1 Trait 声明、孤儿规则与默认非挂起极性
+## 6.1 Trait 声明、孤儿规则与默认可挂起极性
 
 ### Trait 与关联类型
 
@@ -61,14 +61,14 @@ pub fn run_polymorphism_demo() -> i64 {
 }
 ```
 
-## 6.3 共享泛型、常量泛型 `[T, const N: usize]` 与封闭运算符重载
+## 6.3 定义点受检单态化泛型、常量泛型 `[T, const N: usize]` 与封闭运算符重载
 
-### 方括号泛型与共享泛型 ABI
+### 方括号泛型与单态化 CAS 策略（v1.0 锁定）
 
-Keel 使用方括号 `[T]` 表达泛型，彻底消除 C++/Rust `<T>` 与小于号 `<` 的解析歧义。在编译策略上：
+Keel 使用方括号 `[T]` 表达泛型，彻底消除 C++/Rust `<T>` 与小于号 `<` 的解析歧义。在 v1.0 中，Keel 放弃了默认运行期 VWT 共享泛型字典开销，采用**两全其美的编译策略**：
 
-- **开发轨道（极速 Debug 原生）**：默认通过 `TypeMetadata + ValueOps` 见证字典共享同一份泛型机器码，避免 C++/Rust 全量单态化导致的编译时间与二进制体积爆炸。
-- **生产轨道（Release AOT）**：编译器按收益预算对高频热点自动特化内联，两者语义 100% 一致。
+- **定义点受检（Definition-Checked `[T: Trait]`）**：泛型函数体在定义处仅依赖声明的 Trait 约束完成语义检查，报错在定义点即拦截，彻底告别 C++ 模板实例化时的百行天书错误，也避免早期原型中的静默类型退化。
+- **Typed HIR 单态化 + 按特化键全局 CAS 复用**：无论 Debug 还是 Release 轨道，泛型均在 Stage-1 Typed HIR 层单态化以获得零字典、零间接跳转的 C/Rust 级热循环性能，并以 `(bmeta_hash, fn_id, concrete_type_args)` 为粒度缓存至 `~/.cache/keel` 全局只读 CAS（跨包、跨 Git Worktree 100% 复用），稳稳守住 `< 1s` 增量编译红线；当业务确实需要异构集合或压缩代码体积时，显式选用 16 字节 `dyn Trait` 即可。
 
 ### 受限常量泛型
 
@@ -98,68 +98,71 @@ Keel 无需像 Rust 那样用大写的 `Fn` / `FnMut` / `FnOnce` 三套 Trait �
 | `fn move(A) -> B` | **单次消费所有权**：允许在执行时移交消费独占句柄或栈守卫，最多调用一次 | `task.scope` / `Supervisor.spawn_detached` |
 | `@extern(abi: .c) fn(A) -> B` | **8 字节裸 C 函数指针**：静态拒绝传入任何带非空环境捕获的闭包 | C 库回调注册（如 `qsort` / SQLite 钩子） |
 
-### 闭包全量静态逃逸分析（免写 `own fn`）
+### 闭包逃逸分析、`AttenuationCap` 与高阶效应多态 `@effects_of(f)`（v1.0 R6–R7）
 
 普通闭包类型统一采用 **16 字节胖指针 `{ env_ptr, code_ptr }`**（`Option` 以 `code_ptr == 0` 空位压缩；顶层函数自动以 `env_ptr = null` 零分配转换）：
 
 - **不逃逸闭包**（如传给 `items.sort_by(...)` 或 `task.scope`）：捕获环境 100% 驻留调用方栈帧，**物理零堆分配**。
-- **逃逸闭包**（作为函数返回值、存入 `Router` 路由表或传给 `Supervisor.spawn_detached`）：编译器在 TIR 阶段静态识别逃逸并自动将闭包环境分配至目标 `MemManager`（遵守第 4 章赋值矩阵与 `@mgr_policy` 检查，静态禁止把局部栈变量借用带出栈帧）。
+- **逃逸闭包**（作为函数返回值、存入 `Router` 路由表或传给 `Supervisor.spawn_detached`）：编译器静态识别逃逸并将环境分配至目标 `MemManager`，同时自动携带 **8 字节 `AttenuationCap` 衰减能力快照**，防止逃逸回调绕过创建点已收紧的 `fs` / `net.allow_egress` / `budget` 限制。
+- **头部高阶效应多态 `@effects_of(f)`**：为了解决 `map`、`filter`、`db.in_tx` 等高阶组合子在 `@pure` / `@no_alloc` / `@no_suspend` 代码中无法复用的“效应多态爆炸”难题，v1.0 提供零心智负担的头部注解 `@effects_of(f)`（无需效应行多态泛型参数）：
 
 ```keel
+// 当调用方传入 @pure @no_alloc 闭包时，transform_in_place 自动继承 @pure @no_alloc @no_suspend！
+@effects_of(f)
+pub fn transform_in_place[T](mut xs: []mut T, f: fn(T) -> T) -> void {
+    for i in 0..xs.len {
+        xs[i] = f(xs[i])
+    }
+}
+
 pub fn make_tax_adder(base_tax: i64) -> @pure fn(i64) -> i64 {
-    // 编译器静态识别闭包作为返回值逃逸：base_tax 为纯值，自动安全打包返回
     return move |price| { price + base_tax }
 }
 ```
 
-## 6.5 无染色栈绑定生成器：`gen fn` 与 `yield`
+## 6.5 MVS 迭代器与有栈协程流（v1.0 移除 `gen fn`）
 
-在分页扫描数据库或流式解析大文件时，用回调闭包很难顺畅混用 `try` 早退和 `defer` 清理；而引入 `AsyncIterator` 又会分裂同步与异步两套标准库。Keel 直接提供**无染色的栈绑定生成器**：
+Keel 早期草案曾试验无栈生成器 `gen fn` / `yield`，但在 v1.0 架构收敛中已**正式砍除 `gen fn` / `yield`**，避免无栈状态机与有栈协程模型双轨维护带来的编译器复杂度和行为割裂。流式数据遍历统一由两种成熟零惊喜的原语承担：
+
+1. **同步/可失败拉取流 —— MVS `Iterator` Trait**（配合 `for` / `for try`）：状态显式封装在普通 `struct` 迭代器中（如数据库游标 `RowStream[T]`、切片迭代器），零隐式协程帧、零堆分配。
+2. **异步推拉背压流 —— 无染色有栈协程 + 有界 `Channel[T]`**：需要跨 I/O 挂起、复杂递归遍历或多路 `select` 合并的流式生产者，直接在 `task.scope` 中启动轻量有栈协程写入 `Channel[T]` 即可，无需发明第二套 `AsyncIterator` 生态！
 
 ```keel
 pub enum ScanErr { InvalidId }
 
-fn validate_id(id: i64) -> Result[void, ScanErr] {
-    if id <= 0 { return Err(ScanErr.InvalidId) }
-    return Ok(void)
+pub struct OrderIdScanner {
+    ids: [4]i64,
+    idx: usize,
 }
 
-pub gen fn scan_order_ids(ids: [4]i64) -> Result[yield i64, ScanErr] {
-    for index in 0..4 {
-        let id = ids[index]
-        try validate_id(id)
-        yield id
+impl OrderIdScanner {
+    pub fn next(mut self) -> Result[Option[i64], ScanErr] {
+        if self.idx >= 4 { return Ok(None) }
+        let id = self.ids[self.idx]
+        self.idx += 1
+        if id <= 0 { return Err(ScanErr.InvalidId) }
+        return Ok(Some(id))
     }
-}
-
-pub fn count_order_ids(ids: [4]i64) -> Result[i64, ScanErr] {
-    let mut count = 0
-    for _id in try scan_order_ids(ids) {
-        count += 1
-    }
-    return Ok(count)
 }
 ```
 
-生成器用 `yield` 逐项产出。遍历可失败的生成器时，`for ... in try ...` 会把生成器的错误传给调用方。
+## 6.6 大一统 `@annotation`、`std.meta`（`pub` 字段限定）与替代 Spring AOP 的三层透明范式
 
-## 6.6 大一统 `@annotation` 体系与受控 `comptime` 结构化反射
+Keel 将所有语义修饰（`@pure`、`@no_alloc`、`@no_suspend`、`@effects_of`）、布局与 FFI 指令（`@repr(.c)`、`@align(64)`、`@must_tail`）、诊断治理（`@must_use`、`@allow(rule, reason: "...")`）以及业务元数据（`@json`、`@orm`、`@post`、`@auth`、`@rate_limit`）统一为**小写蛇形 `@name(...)` 语法**。
 
-Keel 将所有语义修饰（`@pure`、`@no_alloc`、`@no_suspend`）、布局与 FFI 指令（`@repr(.c)`、`@align(64)`、`@must_tail`）、诊断治理（`@must_use`、`@allow(rule, reason: "...")`）以及业务元数据（`@json`、`@orm`、`@validate`、`@cli`）统一为**小写蛇形 `@name(...)` 语法**。
-
-用户定义新注解无需写编译器插件——任何附加了 `@annotation` 的 `struct` 就是强类型编译期注解（拼错参数名立即报结构体字段错误！），随后由 `std.meta` 在密封有预算的 `comptime` 求值器中读取并生成普通受检代码：
+用户定义新注解无需写编译器插件——任何附加了 `@annotation` 的普通 `struct` 就是强类型编译期注解（拼错参数名立即报结构体字段错误！）。为了同时保护跨包 `.bmeta` Early Cutoff 与代码局部真实性，v1.0 明确两条硬铁律：
+1. **`std.meta.fields[T]()` 仅反射显式 `comptime T` 的 `pub` 字段**：修改结构体私有字段绝不会导致跨包下游重新编译；
+2. **严禁篡改目标函数体、严禁隐式切点织入（Pointcut）与运行期动态代理**：你在源码里看到的业务函数体永远是 100% 真实的控制流！
 
 ```keel
 package orm.demo
 
-// 1. 定义强类型编译期注解：本质就是普通不可变结构体！
-@annotation
+@annotation(targets: {.field})
 pub struct col {
     pub name: Option[String] = None,
     pub primary_key: bool = false,
 }
 
-// 2. 利用 comptime 反射在编译期拼接静态 SQL，运行期零反射开销！
 pub trait TableModel {
     comptime fn table_name() -> String
 
@@ -188,9 +191,34 @@ pub struct UserRecord {
 
     pub created_at: i64,
 }
+```
 
-impl TableModel for UserRecord {
-    comptime fn table_name() -> String { return "users" }
+### 6.7 告别黑盒魔法：Java Spring AOP 在 Keel 中的三层透明替代范式
+
+Java Spring 生态常用 `@Transactional`、`@PreAuthorize`、`@Cacheable`、`@Aspect` 等注解靠运行期动态代理（CGLIB/ByteBuddy）拦截方法调用——这种做法不仅拖慢启动、带来“同类自调用失效 / 异常不回滚”等经典暗坑，更会让 **AI Coding Agent** 在只读目标函数源码时完全看不到隐藏在外部切面里的数据库事务或权限拦截逻辑。
+
+Keel 用**三层 100% 显式、零运行期代理开销**的机制干净覆盖 Spring AOP 的全部高频刚需（详见 [v1.0 规范 §5](../design/v1-modal-kernel.md)）：
+
+| Spring AOP 典型场景 | Keel 三层透明替代方案 | 核心优势 |
+| :--- | :--- | :--- |
+| 日志 MDC / TraceID / 超时 / 租户隔离 | **第 1 层：模态 `with (...)` 上下文**（`trace`、`deadline`、`budget`、`Key[T]`） | 零首参污染、16B 栈帧零堆、单调收紧 |
+| `@PostMapping` / `@PreAuthorize` / `@RateLimit` | **第 2 层：Tier 3 `@annotation` + `comptime` 外层路由包装合成** | 注解仅声明静态元数据，由路由器在编译期生成外层调用链；业务函数本身保持纯函数可直调单测，**绝不改写原函数体** |
+| `@Transactional` / `@Cacheable` / `@Retryable` | **第 3 层：带 `@effects_of` 的显式高阶组合子**（`try db.in_tx(\|mut tx\| ...)`） | 事务与缓存边界在源码中 100% 可见，零自调用代理失效，AI Agent 局部即可推理正确性 |
+
+```keel
+// 第 2 层：Tier 3 编译期声明式路由与权限/限流元数据（供 comptime Router 合成外层包装器）
+@post("/v1/orders")
+@auth(.order_write)
+@rate_limit(qps: 500)
+pub fn create_order(req: CreateOrderReq, db: DbPool, cache: OrderCache) -> Result[OrderResp, OrderErr | DbErr] {
+    // 第 3 层：事务边界用显式高阶组合子表达（内部自动 errdefer 回滚、Ok 提交，源码所见即所得）
+    let receipt = try db.in_tx(|mut tx| -> Result[Receipt, OrderErr | DbErr] {
+        try tx.reserve_stock(req.sku, req.qty)
+        return try tx.insert_order(req)
+    })
+
+    // 第 3 层：缓存读取同样走显式高阶组合子，告别隐藏在代理里的 @Cacheable
+    let summary = try cache.get_or_load(receipt.order_id, || build_summary(receipt))
+    return Ok(OrderResp { receipt: receipt, summary: summary })
 }
-// 编译期常量求值结果："SELECT uid, email_addr, created_at FROM users WHERE uid = $1"
 ```

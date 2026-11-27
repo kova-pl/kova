@@ -2,9 +2,9 @@
 
 在许多系统语言或服务端框架里，内存分配器、协程池、Supervisor 和顶层错误拦截器往往是彼此割裂的四套概念。Keel 用一条统一的设计把它们收束到同一个模型里：**所有管理器都是实现标准 Manager Trait 的普通 `struct`**——没有语言特例化的「全局魔法管理器」，不引入多余的 `group` 概念，原孤立的 `Supervisor` 也统一为同时实现 `TaskManager + ErrorManager` 的标准结构体。
 
-### 实现状态边界一览（v0.2 已实装可运行）
+### 实现状态边界一览（v0.2 已实装可运行 vs v1.0 演进路线）
 
-以下机制均已在 `keelc 0.2.0` 中**完整实装并通过端到端运行验证**（**354/354 Stage-1 门禁 + 5/5 自举固定点验证**，完整可运行证明见 [`tests/fixtures/custom_managers_demo.keel`](../../tests/fixtures/custom_managers_demo.keel)）：
+以下表格与 7.1–7.4 节的全部代码示例均已在 `keelc 0.2.0` 中**完整实装并通过端到端运行验证**（**354/354 Stage-1 门禁 + 5/5 自举固定点验证**，完整可运行证明见 [`tests/fixtures/custom_managers_demo.keel`](../../tests/fixtures/custom_managers_demo.keel)）；关于已锁定的 **v1.0 世界分级模态内核升级契约**（`MutIsland`/`LocalGcMgr`/`SlotMap`/`ErrorManager.decide` + `std.err.isolate` / 16B 栈上证据帧），请参见文末 [§7.5 v1.0 最终目标架构演进对照](#75-v10-最终目标架构演进对照对齐-v1-modal-kernelmd)。
 
 | 机制 | 当前状态 | 对应实现与源码位置 |
 | :--- | :--- | :--- |
@@ -311,4 +311,15 @@ pub fn demo_composite_http_mgr() -> void {
 }
 ```
 
-延伸阅读：[隐式 `context` 与作用域依赖注入](06-context.md) · [可变值语义（MVS）与统一 Manager 内存模型](04-memory-mvs-and-managers.md) · [隐式 Context 依赖注入与无染色结构化并发](07-concurrency-and-context.md)。
+## 7.5 v1.0 最终目标架构演进对照（对齐 `v1-modal-kernel.md`）
+
+为保持文档诚实，上文 7.1–7.4 节如实展示 **v0.2 当前可直接编译运行**的真实 API；而在已定稿的 **[Keel v1.0 世界分级模态内核最终规范](../design/v1-modal-kernel.md)** 中，三大 Manager 契约将在 Stage-1 Typed HIR 落地后按以下清晰路径升级（不破坏统一多 Trait `with (mgr)` 组合哲学）：
+
+| 维度 | v0.2 当前已实装基线 | v1.0 已锁定最终架构契约 |
+| :--- | :--- | :--- |
+| **`MemManager` 与孤岛模态** | `with (mem: arena)` + `QuotaArenaMgr` / `PoolMgr` + `E0707` 检查 | 升级为封装孤岛 `m.with_mut` / `m.with_ref` + 三点引用格（`ref mut`/`ref frozen`/`ref`，纯 8B 零代际校验）+ 0%-RC 24B `String` + 显式 `evacuate` + 可选静默单岛微 GC **`LocalGcMgr`**；复用池由裸指针 `PoolMgr` 迁移为 **`SlotMap[Tag, T]` + 8B `Handle[Tag]`**；底层标准库用 `UnsafeCell[T]` 替代 `handle: i64` 胶水句柄 |
+| **`ErrorManager` 与故障隔离** | `on_trap(message: String) -> TrapAction` + `siglongjmp` 过渡实现（受限于 `E0220` 不可挂起） | 正式砍除历史 `on_err`，收敛为 **`@no_suspend fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> TrapDecision`**（强类型 `TrapKind` 区分 `QuotaExceeded` 413/429 与内部缺陷 500 + `[8]usize` PC 快照）；`with (err: mgr)` 保持类型透明，捕获边界显式调用崩溃净洁的 **`std.err.isolate[T: ModeCrossing]`**，底层切换至纤程级 `cleanup_top` 用户态恢复（完整执行 `defer`/`errdefer`/`using`/`TaskScope.join()` 且解除挂起限制） |
+| **`TaskManager` 与并发内存** | `TaskMgr` / `LimitMgr` + `TaskScope` | `task.scope` 父岛降级为 `TempRo`，子任务持有私有 `MutIsland[C]` 并支持 `ArenaIsland.adopt(move child)` O(chunks) 归并；粘滞电平触发取消 + `io_uring` `@unique IoBuf` 孤儿 CQE 回收 |
+| **`with (...)` 运行时与扩展策略** | 动态槽位表 | 统一 `DomainSlot` / `ScopedSlot` + 16 字节零堆栈上证据帧（兼容 `@no_alloc`）+ 逃逸闭包 `AttenuationCap`；软水位监控、熔断器、重试/重启策略保持在用户态 `std` 结构体，不塞进核心 Trait |
+
+延伸阅读：[Keel v1.0 世界分级模态内核最终规范](../design/v1-modal-kernel.md) · [隐式 `context` 与作用域依赖注入](06-context.md) · [可变值语义（MVS）与世界分级模态内存模型](04-memory-mvs-and-managers.md) · [隐式 Context 依赖注入与无染色结构化并发](07-concurrency-and-context.md)。

@@ -2,11 +2,11 @@
 
 **Keel（龙骨）** 是一门面向高吞吐后端服务与 AI 协同开发时代的静态编译型系统编程语言。对外 `keelc` 已是**自举后的 Stage-1 纯 Keel 编译器**（链接 LLVM 23 并内嵌 `lld` 支持 ELF / Mach-O / COFF 多目标链接，零外部 `cc`/`ld` 依赖；C++ `keelc-bootstrap` 冻结为只读源码自举种子）。
 
-> **[Keel（龙骨）设计总纲 (`docs/DESIGN_GOALS.md`)](docs/DESIGN_GOALS.md)** —— 所有语言、标准库、运行时、缓存构建与工具链演进的最高准则：
-> 1. **无 GC（或可选 GC）**：确保高负载高吞吐后端不出现预期外尾延迟抖动；
-> 2. **Go 级体验与亚秒级开发循环**：好上手、Debug 编译快、低磁盘占用、用户级全局缓存（`~/.cache/keel`）与**多 Git Worktree 极高复用**；
-> 3. **面向 AI 时代**：注解驱动的渐进式 `tidy` / `lint` / `inspect` + **开发者逐条确认闭环**，为 AI Agent 提供结构化性能与模块构建线索；
-> 4. **库作者高上限 + 业务开发者低犯错率**：底层开放零开销系统控制力，上层默认安全难犯错。
+> **[Keel（龙骨）设计总纲 (`docs/DESIGN_GOALS.md`)](docs/DESIGN_GOALS.md)** & **[Keel v1.0 最终架构规范 (`docs/design/v1-modal-kernel.md`)](docs/design/v1-modal-kernel.md)** —— 所有语言、标准库、运行时、缓存构建与工具链演进的最高准则与定稿契约：
+> 1. **无 GC（或可选单岛静默微 GC `LocalGcMgr`）**：基于世界分级模态 `MemManager` 孤岛（`MutIsland`/`FrozenIsland`/`SlotMap` + 0%-RC 24B `String`），确保高负载高吞吐后端无预期外尾延迟抖动；
+> 2. **Go 级体验与亚秒级开发循环**：免 `<'a>` 无染色并发、定义点受检单态化泛型、`.bmeta` Early Cutoff、用户级全局缓存（`~/.cache/keel`）与**多 Git Worktree 极高复用**；
+> 3. **面向 AI 时代**：以 **AI Agent 为默认第一代码作者**，提供基于 Stage-1 Typed HIR 的渐进式 `tidy` / `lint` / `inspect` + **开发者逐条确认闭环**，拒绝隐式黑盒魔法（如隐式 AOP 织入）；
+> 4. **库作者高上限 + 业务开发者低犯错率**：底层开放零开销系统控制力（`unsafe`/`UnsafeCell`/`@unique IoBuf`），上层提供 `using`/`errdefer`、崩溃净洁 `isolate` 与透明声明式组合。
 
 ## v0.2 已交付核心能力
 
@@ -23,6 +23,7 @@
 ## 语言教程与官方文档 (`docs/`)
 
 - **[Keel（龙骨）设计总纲 (`docs/DESIGN_GOALS.md`)](docs/DESIGN_GOALS.md)** — 语言与工具链最高设计原则与演进铁律
+- **[Keel v1.0 世界分级模态 `MemManager` 内核最终架构规范 (`docs/design/v1-modal-kernel.md`)](docs/design/v1-modal-kernel.md)** — 已锁定的 v1.0 最终目标架构（R1–R7 七条黄金法则、砍除清单、Spring AOP 三层透明替代与 Stage-1 Typed HIR 演进路线）
 - **[Keel 中文官方文档中心 (`docs/README.md`)](docs/README.md)** — 学习路径导航（涵盖《Keel 编程语言指南》、专题深潜与 Effective Keel 最佳实践）
 - **在线网页版文档（`gh-pages` 分支 / GitHub Pages）** — 独立发布于 `gh-pages` 分支根目录（`index.html`），包含章节目录树、全文即时检索、明/暗/护眼主题切换、Keel 语法高亮与交互式“实例学 Keel”视图
 - **分章阅读指南 (`docs/guide/`)**：
@@ -42,7 +43,9 @@
 
 ## 底层架构设计规范 (`docs/`)
 
-- [`docs/keel_v0.1_language_spec.md`](docs/keel_v0.1_language_spec.md) — Keel 语言架构与工程设计规范（v0.1 草案）
+- **[`docs/design/v1-modal-kernel.md`](docs/design/v1-modal-kernel.md)** — **Keel v1.0 世界分级模态 `MemManager` 内核最终架构规范（权威定稿）**
+- [`docs/design/coro-memory-tiers.md`](docs/design/coro-memory-tiers.md) — Keel 四层协程与连接内存架构规范（含 Tier 1–4 演进与 v1.0 `cleanup_top` 对齐）
+- [`docs/keel_v0.1_language_spec.md`](docs/keel_v0.1_language_spec.md) — Keel 语言架构与工程设计规范（含 v1.0 收敛基线修订）
 - [`docs/keel_v0.1_stdlib_spec.md`](docs/keel_v0.1_stdlib_spec.md) — Keel 标准库架构与模块全景设计规范（v0.1 草案）
 - [`docs/keel_v0.1_build_spec.md`](docs/keel_v0.1_build_spec.md) — Keel 构建系统与包管理器架构设计规范（v0.1 草案）
 - [`docs/keel_v0.1_annotations_spec.md`](docs/keel_v0.1_annotations_spec.md) — Keel 编译期注解体系与编译器提示生效机制深度规范（v0.1 草案）

@@ -4,7 +4,7 @@
 
 **定位概述**：本文档定义 Keel 语言标准库（`std.*`）的边界取舍、分层依赖拓扑、核心协议契约与演进路线。Keel 标准库采用类似 [Go 标准库（`std`）](https://pkg.go.dev/std) 的**“高覆盖度、开箱即用（Batteries-Included）”**方案：在不引入第三方框架的前提下，仅凭 `std.*` 即可完成高并发网络服务、HTTP/1.1 与 HTTP/2 网关、TLS 1.3 安全传输、JSON/二进制数据编解码、SQL 连接池与显式事务、现代密码学、压缩归档、云原生可观测性、CLI 工具、可复现构建及多节点确定性仿真测试（DST）。
 
-**版本说明**：2026-11-24 修订草案。所有模块路径、Trait 签名与代码示例均严格对齐主规范已确认的 v0.1 基线（统一 `Manager` 家族、可变值语义 MVS、`@value` / `@view` 双轨结构体、无 `Ref[T]` 受管引用、`Result[T, E]` 结构化错误联合（取消 E\!T 前缀语法）、双层隐式 `context`、池化有栈协程与块级 `defer`），候选接口在实现阶段仍可按基准测试调整。2026-11-25 修订同步 `std.fs` / `std.path` 完整接口契约，将错误返回统一对齐主规范的 `Result[T, E]` 与 `@may_suspend`，并明确 `context.fs` 与 `context.io` 分层解耦（关联 GitHub Issue [\#26](https://github.com/jihuayu/keel/issues/26)–[\#32](https://github.com/jihuayu/keel/issues/32)、[\#34](https://github.com/jihuayu/keel/issues/34)–[\#35](https://github.com/jihuayu/keel/issues/35)）。
+**版本说明**：2026-11-27 对齐 **[Keel v1.0 世界分级模态内核最终规范](design/v1-modal-kernel.md)**（R1–R7 七条黄金法则）：`String`/`Bytes` 升级为 0%-RC 24B German 布局（SSO `<= 23B` | 静态字面量 | `context.mem` 孤岛），`AnyError` 为分离式冷 Slab 移动专用包；`std.mem` 收敛为世界分级模态孤岛（`MutIsland`/`ArenaMgr`、`FrozenIsland`、可选静默微 GC `LocalGcMgr`、`UnsafeCell[T]`），复用池统一使用 `SlotMap[Tag, T]` + 8B `Handle[Tag]`；`std.err` 砍除 `on_err` 并确立 `ErrorManager.decide` + `TrapKind` + 崩溃净洁 `std.err.isolate`；`std.io` 补充 `io_uring` `@unique IoBuf` DMA 所有权；`std.net` 补充 `net.allow_egress` 单调收紧；正式移除 `gen fn` / `@value` / `@context_value` / `@may_suspend` 历史遗留。
 
 ## 1. 设计哲学："Go 级全覆盖"与 Keel 语言内核的正交融合
 
@@ -28,7 +28,7 @@ Keel 继承 [Go 标准库](https://pkg.go.dev/std) 的覆盖广度与简洁直�
 | **流式 I/O 切片逃逸与 EOF 歧义** | [Go `io.Reader`](https://pkg.go.dev/io) 传入 `[]byte` 经接口动态分派时常触发编译器保守堆逃逸；`io.EOF` 作为错误值返回易被调用方误判为异常 | `std.io.Reader` 接收局部可变借用切片 `[]mut u8`，MVS 借用规则静态保证栈缓冲区不逃逸；正常流结束返回 `Ok(0)`，传输故障走结构化 `IoErr` |
 | **网络地址表示** | 早期 `net.IP` 采用可变堆切片 `[]byte`，不可比较、不可作 Map 键，后补建 [`net/netip`](https://pkg.go.dev/net/netip) | `std.net` 首版直接将 `IpAddr`、`AddrPort`、`IpPrefix` 定义为 16–24 字节纯值结构/枚举，零堆分配、不可变、天然支持相等比较与哈希键 |
 | **JSON 编解码与运行期反射** | 早期 `encoding/json` 依赖重度运行期反射、默认静默忽略未知字段且存在 `any` 指针陷阱，后演进至 [`encoding/json/v2`](https://pkg.go.dev/encoding/json/v2) | `std.encoding.json` 基于 `std.meta` 受控 `comptime` 结构化反射与类型化 `@json(...)` 注解在编译期生成专用编解码代码，无运行期动态反射开销，默认提供未知字段严格门禁与流式 Token 读写 |
-| **上下文传参与无类型键值** | `context.Context` 需在全调用链手动作为首参透传，`WithValue(any, any)` 缺乏编译期类型与依赖可见性 | 语言内置只读 `context` 视图，函数签名免手写首参且真实槽位依赖写入 `.bmeta`；扩展数据采用 `@value @context_value` 强类型槽位 `context.get[T]()` |
+| **上下文传参与无类型键值** | `context.Context` 需在全调用链手动作为首参透传，`WithValue(any, any)` 缺乏编译期类型与依赖可见性 | 语言内置只读双层 `DomainSlot`/`ScopedSlot`，免手写首参、支持单调收紧（`deadline`/`budget`/`fs`/`net.allow_egress`）与逃逸闭包 `AttenuationCap`；自定义扩展采用强类型 `Key[T]` 与 `context.get(KEY)` |
 | **并发泄漏与裸锁风险** | `go fn()` 默认无父子生命周期约束；`sync.Mutex` 与受保护数据分离，持锁阻塞易造成尾延迟毛刺 | 并发分支强制收口于 `task.scope`（默认 Fail-Fast）或带背压 `Result[void, SpawnErr]` 的 `Supervisor`；`std.sync.Mutex[T]` 包裹受保护状态，配合 `lint.tail_latency` 静态拦截持锁挂起与写锁 trap 中毒隔离 |
 | **内存预算与不可信输入 OOM** | 标准容器与 `io.ReadAll` 缺乏租户级内存上限，恶意超大报文易拖垮整进程或拉高 GC 尾延迟 | 容器与缓冲区默认挂靠 `context.mem`（支持单请求 `ArenaMgr` 软配额熔断）；网络/解压/文件入口强制提供 `LimitReader` 与 `try_with_capacity` 可失败预分配 |
 | **并发与分布式仿真测试** | 长期依赖真实 `time.Sleep` 与端口监听导致单测脆弱缓慢，直至后期才补充 [`testing/synctest`](https://pkg.go.dev/testing/synctest) 协程气泡 | 首版内置对标 [FoundationDB](https://apple.github.io/foundationdb/engineering.html) 与 [TigerBeetle VOPR](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/internals/vopr.md) 的 `std.testing.sim`，原生覆盖多节点虚拟网络故障、时钟漂移与存储掉电恢复边界 |
@@ -71,18 +71,18 @@ Keel 继承 [Go 标准库](https://pkg.go.dev/std) 的覆盖广度与简洁直�
 
 | 层级 | Keel 模块路径 | 核心职责与代表类型 / Trait | 对标 [Go std](https://pkg.go.dev/std) 参考包 | 触碰 context / 能力边界 |
 | :---- | :---- | :---- | :---- | :---- |
-| **L0** | `std.core` (Prelude) | `Option[T]`、`Result[T, E]`、`String`、`Bytes`、`Eq`/`Ord`/`Hash`/`Display`/`CopyFrom`、`MemManager`/`TaskManager`/`ErrorManager`；新增 `std.err`（结构化 `@error` 派生，对标 [thiserror](https://github.com/dtolnay/thiserror) / [anyhow](https://github.com/dtolnay/anyhow)）与 `std.iter`（富组合子惰性迭代器与 `gen fn`，对标 [itertools](https://github.com/rust-itertools/itertools)） | `builtin`, `cmp`, `errors` | 纯核心契约（字符串拼接计入 `context.mem`） |
-| **L0** | `std.meta` | 受控编译期反射：`fields[T]()`、`variants[T]()`、`attrs[T, A]()`、安全部分初始化 `Builder[T]` | `reflect`（由编译期静态替代） | 仅 `comptime` 求值预算，零运行期副作用 |
+| **L0** | `std.core` (Prelude) | `Option[T]`、`Result[T, E]`、0%-RC 24B `String`/`Bytes`、`Eq`/`Ord`/`Hash`/`Display`/`Evacuable`、`MemManager`/`TaskManager`/`ErrorManager`；`std.err`（`@error` 派生、冷 Slab `AnyError`、`TrapKind`、`isolate`）与 `std.iter`（MVS 惰性迭代器组合子，已移除 `gen fn`） | `builtin`, `cmp`, `errors` | 纯核心契约（长串归属当前 `context.mem` 孤岛，零 RC） |
+| **L0** | `std.meta` | 受控编译期反射（仅限显式 `comptime T` 的 `pub` 字段）：`fields[T]()`、`variants[T]()`、`attrs[T, A]()`、安全部分初始化 `Builder[T]` | `reflect`（由编译期静态替代） | 仅 `comptime` 求值预算，零运行期副作用，不破坏 `.bmeta` Early Cutoff |
 | **L1** | `std.alloc` | `Allocator`（`alloc`/`try_resize`/`realloc`/`free`）、`PageAllocator`/`ChunkPool`（64KB 对齐页与 `MADV_FREE`/`freeze_chunk`）；内置 `MimallocAllocator`（默认静态内嵌 `mimalloc`）、`OsPageAllocator`、`SystemAllocator`、`FixedBufferAllocator`、`FaultInjectAllocator` | 无直接对应（对标 Rust `std::alloc` / Zig `std.mem.Allocator`） | 不进入 `context`；属 `unsafe` 底层字节/页原语，100% 显式返回 `Result[..., AllocErr]`，由根域引导注入 `std.mem` 与运行时 |
-| **L1** | `std.mem` | `GlobalSlabMgr`、`ArenaMgr`、`PoolMgr[T]`、`LimitMgr`、字节单位字面量扩展（`64.kb`、`16.mb`） | `runtime` 分配器 + 自定义 Arena | 读写 `context.mem` / `context.budget` |
-| **L1** | `std.collections` / `std.cache` | `Vec[T]`、`Map[K, V]`、`LruCache`、`SlotMap`；新增 `std.cache`（基于 W-TinyLFU 准入淘汰的高命中率并发内存缓存与异步刷新，对标 [Caffeine](https://github.com/ben-manes/caffeine)） | `slices`, `maps`, `container/heap` | 动态容器与缓存容量挂靠 `context.mem`；跨 `mgr` 写入受 `CopyFrom` 门控 |
+| **L1** | `std.mem` | 世界分级模态孤岛家族：`MutIsland` / `ArenaMgr`、`FrozenIsland`（$O(1)$ 深度冻结）、静默期可选单岛微 GC `LocalGcMgr`、`GlobalSlabMgr`、`LimitMgr`、`UnsafeCell[T]`、字节单位字面量（`64.kb`、`16.mb`） | `runtime` 分配器 + 模态孤岛 | 读写 `context.mem` / 原子分层 `BudgetLedger` |
+| **L1** | `std.collections` / `std.cache` | `Vec[T]`、`Map[K, V]`（32 位 `version`/`iter_pin`，禁裸内部指针）、`SlotMap[Tag, T]` + 8B `Handle[Tag]`（替代裸引用复用池）、`LruCache`；`std.cache`（W-TinyLFU 并发缓存，对标 [Caffeine](https://github.com/ben-manes/caffeine)） | `slices`, `maps`, `container/heap` | 动态容器挂靠 `context.mem`；跨孤岛带出显式走 `evacuate` |
 | **L1** | `std.bytes` / `std.str` | `ByteBuf`、`StringBuf`、`@view struct BytesCursor`、零拷贝分割/前缀匹配/大小写与搜索 | `bytes`, `strings` | 只读操作 `@pure @no_alloc`；缓冲扩容走 `context.mem` |
 | **L1** | `std.unicode` / `std.fmt` | UTF-8 校验与码点迭代、零分配数值解析与格式化、`FormatWriter` | `unicode/utf8`, `strconv`, `fmt` | 写入外部 `Writer` 时继承其错误与分配契约 |
 | **L1** | `std.math` / `regex` / `semver` | IEEE 754 数学函数、128 位定点数 `Decimal`（对标 [BigDecimal](https://docs.oracle.com/javase/8/docs/api/java/math/BigDecimal.html)）、线性时间保证 `Regex`；新增 `std.semver`（语义化版本解析与约束求解，对标 [semver](https://github.com/dtolnay/semver)） | `math`, `math/big`, `regexp` | `@pure`（编译正则与版本解析分配计入 `context.mem`） |
 | **L2** | `std.io` | `Reader`、`Writer`、`Closer`、`Seeker`、`BufReader`、`BufWriter`、`LimitReader`、`Pipe`、`copy`；补充零拷贝背压帧管道 `std.io.pipe`（对标 [System.IO.Pipelines](https://learn.microsoft.com/en-us/dotnet/standard/io/pipelines)） | [`io`](https://pkg.go.dev/io), `bufio` | 协议本身中立；底层流按实现记录 `may_suspend` |
 | **L2** | `std.time` | 单调 `Instant`、`Duration`、墙上 `Timestamp`/`DateTime`、时区；补充完整时区与日历跨度 `ZonedDateTime` / `Span`（对标 `java.time` 与 [jiff](https://github.com/burntsushi/jiff)）、`Timer`、`Ticker`、`sleep` | `time` | `now` 读 `context.clock`；`sleep` 挂靠 `context.io` + `deadline` |
 | **L2** | `std.rand` | 密码学安全 `Csprng`（绑 `context.rng`）、确定性高速 `Pcg64`/`WyRand`、分布采样与洗牌 | `crypto/rand`, `math/rand/v2` | 默认读取 `context.rng`（DST 自动注入确定性源） |
-| **L2** | `std.sync` | 包裹状态 `Mutex[T]`、`RwLock[T]`、`UpgradableRwLock[T]`、`CoMutex[T]`、`ShardedMap[K, V]`、按语义收敛的 4 种通道（有界 `Channel[T]`、`oneshot[T]`、`watch[T]`、`broadcast[T]`）、`atomic`、`Once[T]`、`OnceMap[K, V]`、`Semaphore`、`SingleFlight[K, V]`、`Completion[T]`、`Shutdown` | `sync`, `sync/atomic`, `x/sync/singleflight` | 经 CurrentCarrier Park/Waker 挂起，自动订阅 `context` 取消与 `deadline`（记 `@may_suspend`） |
+| **L2** | `std.sync` | 包裹状态 `Mutex[T]`、`RwLock[T]`、`UpgradableRwLock[T]`、`CoMutex[T]`、`ShardedMap[K, V]`、按语义收敛的 4 种通道（有界 `Channel[T]`、`oneshot[T]`、`watch[T]`、`broadcast[T]`）、`atomic`、`Once[T]`、`OnceMap[K, V]`、`Semaphore`、`SingleFlight[K, V]`、`Completion[T]`、`Shutdown` | `sync`, `sync/atomic`, `x/sync/singleflight` | 经 CurrentCarrier Park/Waker 挂起，自动订阅 `context` 粘滞取消与 `deadline`（默认可挂起） |
 | **L2** | `std.task` / `std.runtime` | `task.scope`、`OsThreadTaskMgr`、`WorkStealingTaskMgr`、`LocalTaskMgr`、`SimTaskMgr`、`CancelSource`、`Supervisor`；轻量有界邮箱状态机 `std.actor`、`Runtime.boot` 引导装配 | `runtime`, `errgroup` | 管理 `context.task` / `context.err` / `DomainScope`，区分 `context.task`（Spawner）与 Current Carrier |
 | **L3** | `std.encoding.*` / `validate` / `schema` | `json`、`toml`、`csv`、`binary`、`base64`、`hex`、`url`、`std.uuid`；新增 `std.validate` 与 `std.schema`（编译期声明式校验与 [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12) 导出，对标 [Jakarta Bean Validation](https://beanvalidation.org/)） | [`encoding/json/v2`](https://pkg.go.dev/encoding/json/v2), `encoding/binary`, `encoding/csv`, `net/url` | 编译期派生编解码与校验，无外部环境依赖 |
 | **L3** | `std.crypto.*` | `sha2`、`sha3`、`blake3`、`hmac`、`hkdf`、`aes_gcm`、`chacha20_poly1305`、`ed25519`、`ecdsa`、`x25519`、`x509`、`SecretBytes` | `crypto/*`, `crypto/x509` | 密钥生成读 `context.rng`；`SecretBytes` 受安全 lint 保护 |
@@ -116,10 +116,10 @@ Keel 继承 [Go 标准库](https://pkg.go.dev/std) 的覆盖广度与简洁直�
 预导入（Prelude）严格控制在高频代数类型与基础能力契约内，避免污染业务命名空间：
 
 * **无锁原子类型**：标准库底层提供 `Atomic[T]`，支持 `Relaxed` / `Acquire` / `Release` / `AcqRel` / `SeqCst` 内存序。
-* **值与容器基础**：基础标量（支持 [Rust 风格显式溢出控制方法族](https://doc.rust-lang.org/book/ch03-02-data-types.html)`.checked_*`、`.wrapping_*`、`.saturating_*`、`.overflowing_*` 与浮点 `.total_cmp`）、`String`、`Bytes`、`Option[T]`（`Some` / `None`）、`Result[T, E]`（支持 `E1 | E2` 无序幂等错误联合，取消 `E!T` 语法糖）、`Vec[T]`、`Map[K, V]`。长 `String` / `Bytes` 与边界 `AnyError` 共享内部不可变引用计数（RC）缓冲；**公开 `Frozen[T]` / `Arc[T]` 延后至后 v0.1**。
-* **核心契约 Trait**：`Eq`、`Ord`（返回 `Ordering`）、`Hash`（向抽象 `Hasher` 喂入字节，解耦具体哈希算法与随机种子）、`Display`（人类可读文本）、`Debug`（诊断结构化输出）、`CopyFrom`（跨 `MemManager` 独立深拷贝门控，见主规范附录 A.9）、三层显式转换契约 `@pure trait From[T]`（自动提供 `.into[U]()`）与可失败窄化/解析契约 `trait TryFrom[T]`（`type Err; fn try_from(v: T) Result[Self, Self.Err]`），以及 `std.ops` 封闭标准运算符 Trait 家族（`Add`/`Sub`/`Mul`/`Div`/`Rem`/`Neg`、`BitAnd`/`BitOr`/`BitXor`/`Not`/`Shl`/`Shr`、`Index[Idx]`/`IndexMut[Idx]`，明确不提供隐式 `Deref` 强制解引用链），及 `MemManager` / `TaskManager` / `ErrorManager`。
-* **通用基础错误**：`AllocErr`、`CancelErr`、`TimeoutErr` 与边界收敛容器 `AnyError`（保留错误码链、源位置与结构化上下文字段，有效期受所属 `MemManager` 约束）。
-* **`std.meta` 结构化反射**：提供仅在 `comptime` 求值期可用的类型内省接口（`meta.type_name[T]()`、`meta.fields[T]()`、`meta.variants[T]()`、`meta.Builder[T]`）。`Builder[T]` 在运行时逐字段解码构造复合对象时维护已完成字段位图，一旦中途遭遇 `try` 错误早退、任务取消或受控 `trap`，自动逆序清理已初始化的句柄或受管成员，绝不暴露未初始化内存。
+* **值与容器基础**：基础标量（支持 [Rust 风格显式溢出控制方法族](https://doc.rust-lang.org/book/ch03-02-data-types.html)`.checked_*`、`.wrapping_*`、`.saturating_*`、`.overflowing_*` 与浮点 `.total_cmp`）、**0%-RC 24 字节 German `String` / `Bytes`**（`SSO <= 23B` 内联 | 静态字面量 | `context.mem` 孤岛堆指针，全链路零原子引用计数）、`Option[T]`（`Some` / `None`）、`Result[T, E]`（支持 `E1 | E2` 无序幂等错误联合）、`Vec[T]`、`Map[K, V]`、`SlotMap[Tag, T]`。
+* **核心契约 Trait**：`Eq`、`Ord`（返回 `Ordering`）、`Hash`（向抽象 `Hasher` 喂入字节）、`Display`、`Debug`、`Evacuable`（跨临时孤岛显式 `scratch.evacuate(dto)` 深拷贝契约，替代早期假 `@derive(copy_from)`）、三层显式转换契约 `@pure trait From[T]` / `TryFrom[T]`、`std.ops` 封闭运算符 Trait（禁隐式 `Deref`），以及 `MemManager` / `TaskManager` / `ErrorManager`。
+* **通用基础错误**：`AllocErr`、`CancelErr`、`TimeoutErr`、`TrapKind`、`TrapInfo`、`std.err.isolate` 与边界收敛容器 **`AnyError`**（v1.0 实现为分离式不可变移动专用冷 Slab 数据包，天然 `ModeCrossing`、0% RC、禁止嵌入 `ArenaMgr` 结构体，可安全跨临时池销毁经 `try` 向上传播）。
+* **`std.meta` 结构化反射**：提供仅在 `comptime` 求值期对显式 `comptime T` 可用的**`pub` 字段限定**内省接口（`meta.type_name[T]()`、`meta.fields[T]()`、`meta.variants[T]()`、`meta.Builder[T]`），修改私有字段不破坏跨包 `.bmeta` Early Cutoff。`Builder[T]` 维护已完成字段位图，中途 `try`/取消/`trap` 时自动逆序清理已初始化字段。
 * **`std.fmt` 格式说明与写入器契约**：
   * **格式说明子集**：`f"..."`（及底层 `formatTo(writer, ...)`）在 v0.1 支持 `{expr}`（`Display`）、`{expr:?}`（`Debug`）、`{expr:x}` / `{expr:X}`（整数十六进制）与 `{expr:.Nf}`（定点小数输出，字面量 `N ∈ 0..18`）；宽度、对齐、Locale、动态精度与隐式格式转换延后。格式化器在插值空洞处静态分派。
   * **数值格式确定性**：内置数值输出与宿主 Locale 无关，舍入采用四舍五入至偶数（ties-to-even），保留 `-0.0`；常规浮点 `Display` 输出对应位宽的最短往返（shortest round-tripping）表示；非有限值拼写固定为 `nan`、`inf` 与 `-inf`。
@@ -135,25 +135,26 @@ Keel 继承 [Go 标准库](https://pkg.go.dev/std) 的覆盖广度与简洁直�
 
 主规范第 3.1 节确立"栈上皆局部值（`let`），堆上皆归 Manager（mgr）"，语言核心仅定义 MemManager Trait，而由 std.mem 提供覆盖全场景的标准管理器结构体，使业务团队无需自行编写底层分配器：
 
-4. **`GlobalSlabMgr`（默认生产根内存管理器）**：采用核本地无锁小对象缓存（Thread/Core-Local Magazine）配合全局大小分级页池，服务进程常驻配置、路由表与长生命周期共享结构，实时导出 `MgrStats`（已用字节、存活对象、待回收积压）。
-5. **`ArenaMgr`（请求与批处理线性分配器）**：`O(1)` 指针递增分配，`free_raw` 为空操作，栈守卫退出作用域触发 `destroy()` 时一次性推进代际号（Epoch/Generation）并批量归还或复用底层内存块。特别适合挂载于 HTTP/RPC 单次请求上下文，彻底消除高并发短命对象引起的碎块回收尾延迟。
-6. **`PoolMgr[T]`（定长槽位复用池）**：面向 WebSocket 会话、数据库连接包装体等尺寸固定、生命周期跨请求但频繁创建销毁的有状态 `struct`。每个槽位内建 32 位代际计数器，实现 `validate(slot, gen)` 精确拦截旧连接悬垂引用。
-7. **`LimitMgr[M: MemManager]`（多租户配额装饰器）**：包装任意父级 `MemManager` 并施加硬性字节配额（如单租户插件或单次查询上限 `16.mb`），配额扣减原子同步至父账本；超限时对常规 `new` 触发当前单协程 `BudgetExceeded` 隔离熔断，对显式 `try_new` / `try_reserve` 无损返回 `AllocErr.BudgetExceeded`。
+4. **`GlobalSlabMgr`（默认生产根内存管理器）**：采用核本地无锁小对象缓存配合全局大小分级页池，服务进程常驻配置、路由表与长生命周期共享结构，实时导出 `MgrStats`。
+5. **`ArenaMgr` / `ArenaIsland`（请求与批处理线性模态孤岛）**：`O(1)` 指针递增分配，`free_raw` 为空操作；支持 `m.with_mut(|root| ...)` 封装激活、退出后 `O(1)` 整块复位、`freeze(move m) -> FrozenIsland[Root]` $O(1)$ 深度冻结为跨核共享只读孤岛，以及 `parent.adopt(move child)` $O(\text{chunks})$ 拼接归并子任务孤岛。
+6. **`LocalGcMgr`（v1.0 可选单岛静默微 GC）**：面向带环长驻对象图（AST、工作流图、有状态会话树）的显式可选单岛托管器；**仅在退出 `with_mut` 后的静态静默点**从 `island.root` 执行精确非移动分箱标记-清除（使用静态 `TypeTraceInfo` + `chunk->mgr_id` 过滤），零 LLVM 栈图、零写屏障、零安全点，与 `ArenaMgr` 共享完全相同的无开销机器码。
+7. **`LimitMgr[M: MemManager]`（多租户原子分层配额装饰器）**：包装任意父级 `MemManager` 并接入原子分层 `BudgetLedger`；超限时对常规 `new` 触发强类型 `TrapKind.QuotaExceeded`（由 `std.err.isolate` 隔离并映射 413/429），对显式 `try_new` / `try_reserve` 无损返回 `AllocErr.BudgetExceeded`。
+8. **`UnsafeCell[T]` 与复用池分工**：`std.mem.UnsafeCell[T]` 供标准库同步原语/底层容器在局部 `unsafe` 内封装内部可变状态（配合 MVS `mut self` 字段投影，彻底告别 `handle: i64` 胶水模式）。对于需要高频单对象创建/销毁复用的有状态连接/会话池，**v1.0 禁止产出裸 8B `ref` 指针（取消早期裸引用 `PoolMgr` 及 64KB 代际检查），统一使用 `std.collections.SlotMap[Tag, T]` + 8 字节代际句柄 `Handle[Tag]`**。
 
 ### 3.3 `std.collections`：托管感知动态容器、定长容器与代际图容器
 
 Keel 容器设计同时兼顾日常业务人体工学、防 HashDoS 安全与 `@no_alloc` 硬实时路径：
 
 * **托管感知动态容器（`Vec[T]`、`VecDeque[T]`、`Map[K, V]`、`Set[T]`、`BTreeMap[K, V]`、`BinaryHeap[T]`）**：
-  * 容器头可驻留栈帧（`let mut v = Vec[OrderItem].new()`）或受管堆对象字段，动态缓冲区自动向当前 `context.mem`（或经编译器目标归属推断确定的 `target_mgr`）申请。
-  * 双轨 API 对称设计：每个可能触发扩容的写操作均成对提供常规无错方法与边界可失败方法（例如 `push(val)` 与 `try_push(val) Result[void, AllocErr]`、`reserve(n)` 与 `try_reserve(n) Result[void, AllocErr]`）。
-  * **确定性可切换哈希种子**：`Map[K, V]`（基于 SIMD 加速开放寻址表）创建时默认从 `context.rng` 获取随机种子抵御公网 HashDoS 碰撞攻击；在 `test.sim` 仿真域中因 `context.rng` 由唯一种子驱动，迭代顺序与扩容行为实现 100% 跨运行确定性重放。
-* **跨 Manager 安全缓存容器（`LruCache[K: @value, V]` / `ShardedCache[K: @value, V]`）**：
-  * 服务端最易踩中的生命周期陷阱是将请求级 `ArenaMgr` 中的短命对象误存入全局缓存。`LruCache.put_copied` 在类型签名上约束 `V: CopyFrom`，内部自动切换至缓存自身持有的长命 `MemManager` 执行深拷贝落盘，从 API 层物理阻断短命引用污染全局缓存。
+  * 容器头可驻留栈帧或孤岛字段，动态缓冲区自动向当前 `context.mem` 申请；**禁止对外暴露裸内部元素指针**（消除扩容重分配悬垂），迭代采用 32 位 `version` 校验防迭代期结构修改，词法 `.update(key, |mut v| ...)` 采用 32 位 `iter_pin` 守卫防重入改结构。
+  * 双轨 API 对称设计：每个可能触发扩容的写操作均成对提供常规无错方法与边界可失败方法（例如 `push(val)` 与 `try_push(val) -> Result[void, AllocErr]`、`reserve(n)` 与 `try_reserve(n) -> Result[void, AllocErr]`）。
+  * **确定性可切换哈希种子**：`Map[K, V]` 创建时默认从 `context.rng` 获取随机种子抵御 HashDoS；在 `test.sim` 仿真域中 100% 确定性重放。
+* **跨孤岛安全缓存容器（`LruCache[K, V]` / `ShardedCache[K, V]`）**：
+  * 键类型为纯值不可变类型；`LruCache.put_evacuated` 在类型签名上约束 `V: Evacuable`，显式将 DTO 从短命请求孤岛撤离至缓存专属孤岛，物理阻断短命引用污染长命缓存。
 * **`@no_alloc` 纯栈定长容器（`struct FixedVec[T, const N: usize]`、`FixedMap[K, V, const N: usize]`、`RingBuf[T, const N: usize]`）**：
   * 底层存储完全内联于结构体自身，零堆分配，满容写入显式返回 `Result[void, CapErr]`，专供协议帧头组装、热路径指标聚合与 `@no_alloc` 函数使用。
-* **代际句柄图容器（`SlotMap[V]` 与 `Handle[T]`）**：
-  * 针对主规范第 1.2 节与第 12.1 节指出的双向链表、定时器时间轮、连接拓扑图等带环可变结构，提供基于 8 字节 `@value struct Handle[T] { index: u32, non_zero_gen: NonZeroU32 }` 的稳定代际索引句柄（`Option[Handle[T]]` 享受非零代际号空位压缩，区别于语言级直接写 `ref T` 的 8 字节受管堆指针），无需裸指针或跨结构体生命周期标注即可安全表达任意图结构，节点移除后旧 `Handle[T]` 访问确定性返回 `None`。
+* **一等复用池与代际句柄图容器（`SlotMap[Tag, T]` 与 `Handle[Tag]`，R4）**：
+  * 针对复用对象池（连接槽、会话槽）及双向链表、定时器时间轮、图结构等带环可变结构，提供基于 8 字节纯值结构 `Handle[Tag] { idx: u32, gen: u32 }`（类型参数 `Tag` 防止跨表错用下标，`Option[Handle[Tag]]` 享非零代际空位压缩）的 `SlotMap[Tag, T]`，彻底取代裸指针复用池，节点移除后旧 `Handle[Tag]` 查询确定性返回 `None`。
 * **双端队列与优先队列（`VecDeque[T]` 与 `BinaryHeap[T]`）**：
   * v0.1 首批扩展容器交付 `VecDeque[T]`（两端可失败入队、可选出队/窥视、头至尾顺序迭代）与最大堆 `BinaryHeap[T]`（显式且确定性的全序比较、可失败入队、窥视与出队；v0.1 不公开底层数组迭代器）。
   * 相同全序比较器与操作历史在所有支持平台上必须产生完全一致的出队序列（同优先级元素不保证 FIFO，需 FIFO 的调用方应在排序键中附带单调序号；静态/运行期拒绝含未处理无序 `NaN` 的比较）。两类容器在扩容与环形回绕时均保留创建时的 `MemManager`，扩容失败保证原有元素、顺序与清理义务完好无损；存在存活迭代器或元素借用期间静态/运行期禁止结构性修改。
@@ -231,12 +232,12 @@ pub trait Closer {
 
 1. **防炸弹限流读取器 `LimitReader` 与有界 `read_to_bytes`**：`std.io` **不提供无上限的裸 `read_all(r)`**，而是提供强制显式传入 `max_bytes: usize` 的 `io.read_all_bounded(mut r, max_bytes: 4.mb)`（超限立即停止读取并返回 `IoErr.LimitExceeded`），从源头杜绝类似 `ioutil.ReadAll` 在公网服务中被大包打爆内存的事故。`read_exact` / `write_all` 半途遭遇错误或取消时返回携带已完成字节进度的 `TransferErr { transferred: usize, cause: IoErr | CancelErr }`，且通用连接池 `ConnPool[C]` 遇到半写中断或超时取消致帧边界不明时自动将租约连接标为 `Tainted` 销毁逐出。
 2. **零拷贝窥视缓冲 `BufReader`**：除标准缓冲读外，提供返回栈受限视图或只读切片的 `fill_buf` / `consume`，使 HTTP Header 行解析与 JSON 流式词法分析无需逐字节拷贝。
-3. **内核零拷贝通道优化 `io.copy`**：当源与目标经类型元数据识别为支持底层文件描述符/套接字直传且未包裹用户态加密转换时，运行域 `IoEngine` 自动下沉至 `sendfile` 或 `splice`；在 `SimIo` 仿真模式下则无缝退化为确定性分块字节流复制。
+3. **内核零拷贝通道与 `io_uring` `@unique IoBuf` DMA 所有权（R6）**：当源与目标支持内核直传且未包裹加密转换时，`IoEngine` 下沉至 `sendfile`/`splice`。在 Linux `io_uring` 完成式异步路径上，严禁提交孤岛 `ref` 或栈切片给内核 SQE，标准库提供 `std.io.IoBuf`（`@unique` 堆/注册页缓冲）与 `InFlightIo`（`move` 移交缓冲区给内核，完成时归还，取消或 `trap` 时转交当前载体孤儿 CQE 回收表直至内核 CQE 到达后物理释放）。
 
 ### 4.2 `std.fs` 与 `std.os`：虚拟文件系统、编译期内嵌与宿主流控
 
 **（一）`context.fs` 与 `context.io` 分层交互契约**
-`context.io` 收敛为运行域底层异步调度驱动（`IoEngine`），`context.fs` 作为独立 `Fs` Trait 能力槽位纳入 `DomainScope`，并在 `TaskScope` 允许 `with (fs: sub_dir)` 或先解包 `let ro = try dir.read_only(); with (fs: ro) { ... }` 进行单调收窄（禁换底层引擎）；句柄绑定创建域 `IoEngine`，每次 `@may_suspend` 操作动态读取调用点 `CurrentCarrier` 与 `TaskScope`（`deadline`、`CancelState`、`trace`、`budget`）；`Fs` 内部元数据归属域级内存池，返回业务的 `Bytes` 与目录项从调用点 `context.mem` 分配。受益于编译器通用的 Context 槽位去虚化与内联优化 Pass，封闭世界 Release AOT 下单态 `context.fs`（含静态组合 VFS 装饰器如 `MetricsFs[OsDir]`）可完全内联为直接调用。
+`context.io` 收敛为运行域底层异步调度驱动（`IoEngine`），`context.fs` 作为独立 `Fs` Trait 能力槽位纳入 `DomainScope`，并在 `ScopedSlot` 允许 `with (fs: sub_dir)` 或先解包 `let ro = try dir.read_only(); with (fs: ro) { ... }` 进行单调收窄（禁换底层引擎）；句柄绑定创建域 `IoEngine`，每次可挂起操作动态读取调用点 `CurrentCarrier` 与 `ScopedSlot`（`deadline`、`CancelState`、`trace`、`budget`）；`Fs` 内部元数据归属域级内存池，返回业务的 `Bytes` 与目录项从调用点 `context.mem` 分配。受益于编译器通用的 Context 槽位去虚化与内联优化 Pass，封闭世界 Release AOT 下单态 `context.fs`（含静态组合 VFS 装饰器如 `MetricsFs[OsDir]`）可完全内联为直接调用。
 
 **（二）对象安全的 `Fs` Trait 最小原语集（参考 Rust `std::fs` + `cap-std`）**
 
@@ -261,20 +262,20 @@ pub trait Fs {
 `Dir` 实现 `Fs` + `Closer`；`OsFs` 根目录与子目录统一复用具体类型 `OsDir`（底层基于 `openat2(RESOLVE_BENEATH)` 的扁平 `dirfd`，防 `..` 与符号链接越界，且嵌套 `with (fs: sub_dir)` 零包装层叠加）；只读后端（`EmbedFs` / `read_only()`）实现同一 `Fs` Trait，写操作统一返回 `IoErr.ReadOnly`；顶层便捷函数（`std.fs.read_bounded(path, max_bytes)`、`std.fs.write_atomic(path, data)`）透传 `context.fs` 且强制有界。
 
 **（三）具体句柄与无 `Drop` 清理契约**
-`@value pub struct OpenOptions`：采用带默认值字段的声明式构造（`read`/`write`/`append`/`create`/`create_new`/`truncate`/`mode`），无需 Rust 式可变 Builder 链。
-`@must_use pub struct File`：实现 `Reader`/`Writer`/`Seeker`/`Closer`，直接内置跨平台无状态随机定位读写 `read_at(self, offset: u64, buf: []mut u8)` / `write_at(self, offset: u64, buf: []u8)`（只读借用 `self`，允许并发共享句柄）及 `sync_data`/`sync_all`/`set_len`/`metadata`。
-`@must_use pub struct ReadDir`：具体流式目录迭代器句柄（`next(mut self) Result[Option[DirEntry], IoErr]` + 幂等 `close(mut self)`），在 `SimFs` 下由确定性种子控制遍历顺序。
-`@must_use pub struct AtomicFile` 与 `TempDir`：遵循与 `DbTx` 一致的无 `Drop` 惯用法——`AtomicFile` 提供 `commit(mut self)`（按序执行 `sync_data -> close -> rename -> dir.sync`）与幂等 `defer { af.abort_if_uncommitted() catch |_| {} }`；`File.close()`、`Dir.close()`、`ReadDir.close()` 及 `abort_if_uncommitted()` 在取消态 `defer` 中向 `IoEngine` 提交时默认走受控收尾豁免（等价 `.shielded`），确保超时取消后不漏关 fd 或残留临时文件。
+`pub struct OpenOptions`：采用带默认值字段的声明式纯值构造（`read`/`write`/`append`/`create`/`create_new`/`truncate`/`mode`），无需 Rust 式可变 Builder 链。
+`@unique @must_use pub struct File`：实现 `Reader`/`Writer`/`Seeker`/`Closer`，直接内置跨平台无状态随机定位读写 `read_at(self, offset: u64, buf: []mut u8)` / `write_at(self, offset: u64, buf: []u8)`（只读借用 `self`，允许并发共享句柄）及 `sync_data`/`sync_all`/`set_len`/`metadata`。
+`@unique @must_use pub struct ReadDir`：具体流式目录迭代器句柄（`next(mut self) -> Result[Option[DirEntry], IoErr]` + 幂等 `close(mut self)`），在 `SimFs` 下由确定性种子控制遍历顺序。
+`@unique @must_use pub struct AtomicFile` 与 `TempDir`：配合 `using` / `errdefer` 确定性清理——`AtomicFile` 提供 `commit(mut self)`（按序执行 `sync_data -> close -> rename -> dir.sync`）与幂等 `errdefer { af.abort_if_uncommitted() catch |_| {} }`；`File.close()`、`Dir.close()`、`ReadDir.close()` 及 `abort_if_uncommitted()` 在取消态清理中向 `IoEngine` 提交时默认走 `with_cancel_shield` 受控收尾预算，确保超时取消后不漏关 fd 或残留临时文件。
 
 **（四）UTF-8 优先的路径类型（`std.path`）**
 `@view pub struct PathView`（栈专用零拷贝合法 UTF-8 路径视图，提供 `@pure @no_alloc` 的 `file_name`/`extension`/`parent`/`strip_prefix`/`components`，逻辑分隔符统一 `/`，拒绝含 NUL 字节路径返回 `IoErr.InvalidPath`）；
-`@value pub struct PathBuf`（不可变 `String` 强类型包装，天然 `Send + Share` 可作 `Map` 键，与 `String` 无损互转无需 `Option`）；
-宿主机非 UTF-8 文件名逃生舱：`DirEntry` 同时提供 `name() Result[String, Utf8Err]` 与 `raw_name() Bytes`。
+`pub struct PathBuf`（不可变 `String` 纯值强类型包装，天然 `Send + Share` 可作 `Map` 键，与 `String` 无损互转无需 `Option`）；
+宿主机非 UTF-8 文件名逃生舱：`DirEntry` 同时提供 `name() -> Result[String, Utf8Err]` 与 `raw_name() -> Bytes`。
 
 **（五）四套同构后端与 VFS 组合**
-保留并细化 `OsFs`（Linux `io_uring` + Page Cache 命中 `RWF_NOWAIT` 无挂起快路径 + 非 `io_uring` 平台阻塞卸载线程池回退 + 取消时在途缓冲区保活 + `io.copy` 同属 OS 句柄下沉 `sendfile`/`copy_file_range`）、`EmbedFs`、`MemFs`、`SimFs`（4KB 原子页写 + `File.sync_data()` 与 `Dir.sync()` 分离掉电模型），并补充 VFS 支持：泛型装饰器（如 `MetricsFs[F: Fs]`）可全链路静态内联；动态挂载表 `MountFs` 在 `open`/`open_dir` 解析挂载点后直接返回绑定底层真实后端句柄的 `File`/`Dir`，使高频读写热路径完全绕过挂载表。
+保留并细化 `OsFs`（Linux `io_uring` + `@unique IoBuf` DMA 所有权 + Page Cache 命中 `RWF_NOWAIT` 无挂起快路径 + 非 `io_uring` 平台阻塞卸载线程池回退 + `io.copy` 同属 OS 句柄下沉 `sendfile`/`copy_file_range`）、`EmbedFs`、`MemFs`、`SimFs`（4KB 原子页写 + `File.sync_data()` 与 `Dir.sync()` 分离掉电模型），并补充 VFS 支持：泛型装饰器（如 `MetricsFs[F: Fs]`）可全链路静态内联；动态挂载表 `MountFs` 在 `open`/`open_dir` 解析挂载点后直接返回绑定底层真实后端句柄的 `File`/`Dir`，使高频读写热路径完全绕过挂载表。
 
-* `std.cli` 利用 `@value struct` 与受控 `comptime` 反射自动生成命令行参数解析、`--help` 帮助文本与 Shell 补全脚本，无需手写字符串解析。
+* `std.cli` 利用纯值 `struct` 与受控 `comptime` 反射（限定 `pub` 字段）自动生成命令行参数解析与 `--help` 帮助文本。
   * `std.os.signal` 将 `SIGTERM` / `SIGINT` 抽象为可订阅通道并直接提供 `Supervisor.GracefulShutdown` 挂钩，自动串联主规范第 3.1 节规定的逆序停机协议。
 
 **（六）进程与环境变量（`std.os.env` 与 `std.os.process`）**
@@ -308,9 +309,9 @@ pub trait Fs {
   * `std.sync` 所有同步原语统一采用“无竞争用户态原子 CAS 快路径 + 竞争时栈上侵入式 `WaitNode` 与自描述 2 字 `Waker` 挂起慢路径”。通过 Current Carrier 机制实现 OS 线程（带超时 `futex` / `ulock` / `WaitOnAddress`）、有栈协程（切栈 + 时间轮）与 `std.testing.sim` 仿真器之间的无缝切换，原生支持 OS 线程与协程安全混用同一把锁或同一个 `Channel`。
   * 所有阻塞等待自动订阅 `TaskScope` 内置的 `CancelState` 与 `context.deadline`，挂起时自动关联 `context.trace` 并由 `MutexGuard` 维护协程局部 `shared_write_lock_depth` 计数以支撑锁中毒决策。
 * **状态绑定锁家族（`Mutex[T]`、`CoMutex[T]`、`RwLock[T]`、`UpgradableRwLock[T]`、`ShardedMap[K, V]`）**：
-  * 受保护数据物理内嵌于锁容器内部，仅通过 `lock(mut self)` 获取带 `@must_use` 标记的栈守卫 `MutexGuard[T]` 取得可变视图。`Mutex[T]` 采用短自旋结合载体感知慢路径，编译期禁止持锁期间调用 `@may_suspend` 函数；确需跨挂起点的场景显式使用 `CoMutex[T]`。此外提供 `RwLock[T]` 以及支持原子读升级为写锁的 `UpgradableRwLock[T]`（消除先释放读锁再抢写锁的中间竞态）。
+  * 受保护数据物理内嵌于锁容器内部（底层依托 `UnsafeCell[T]`），仅通过 `lock(mut self)` 获取带 `@unique @must_use` 标记的栈守卫 `MutexGuard[T]` 取得可变视图。`Mutex[T]` 采用短自旋结合载体感知慢路径，编译期禁止持锁期间调用可挂起函数（要求临界区 `@no_suspend`）；确需跨挂起点的场景显式使用 `CoMutex[T]`。此外提供 `RwLock[T]` 以及支持原子读升级为写锁的 `UpgradableRwLock[T]`（消除先释放读锁再抢写锁的中间竞态）。
 * **按语义收敛的 4 种通道（不拆 `mpsc`/`spmc`/`mpmc`）**：
-  * 为降低选型与 AI Coding 心智负担，点对点竞争消费统一收口为默认有界的 `Channel[T].bounded(cap)`。另按正交语义提供 3 种专用通道：（1）`oneshot[T]`（一对一单次交付，适配 `std.actor` 请求-响应）；（2）`watch[T: @value]`（最新深层不可变状态观察，读端自动合并中间更新）；（3）`broadcast[T]`（有界全量多播，适配事件总线与 SSE 扇出）。原生 `select` 统一支持多通道、定时器与 `canceled` 分支。
+  * 为降低选型与 AI Coding 心智负担，点对点竞争消费统一收口为默认有界的 `Channel[T].bounded(cap)`。另按正交语义提供 3 种专用通道：（1）`oneshot[T]`（一对一单次交付，适配 `std.actor` 请求-响应）；（2）`watch[T: ModeCrossing]`（最新不可变状态观察，读端自动合并中间更新）；（3）`broadcast[T]`（有界全量多播，适配事件总线与 SSE 扇出）。原生 `select` 统一支持多通道、定时器与粘滞电平 `canceled` 分支。
 * **协调与工作合并套件（吸收自 [Apache Asyncband](https://github.com/apache/asyncband)）**：
   * 在现有的 `SingleFlight[K, V]`、`Semaphore` 与 `Once[T]` 基础上，补充：`Completion[T]`（单次发布结果供任意数量当前/未来观察者读取）、`Shutdown`（广播停机并等待所有完成守卫释放，支撑 `Supervisor.shutdown` 逆序停机）与 `OnceMap[K, V]`（按 Key 合并并发初始化并持久保留，补齐 `Once` 与 `SingleFlight` 之间的空白）。
 * **并发不变式与刻意排除项**：
@@ -333,7 +334,7 @@ pub trait Fs {
 * **`std.encoding.json`（遵循 [RFC 8259](https://www.rfc-editor.org/info/rfc8259/)，融合 [Go `encoding/json/v2`](https://pkg.go.dev/encoding/json/v2) 语义教训，关联 GitHub Issue [\#30](https://github.com/jihuayu/keel/issues/30)）**：
   * **类型化编译期注解与语法重写**：定义 `pub struct json { rename: Option[String] = None, omit_none: bool = true, flatten: bool = false, string_num: bool = false, tag: Option[String] = None, content: Option[String] = None, untagged: bool = false, rename_all: Option[RenameRule] = None }`。拼写错误如 `@json(renam: "id")` 或 `tag` 与变体字段名冲突，直接由 `std.meta` 在编译期静态拦截报错，彻底告别 Go 结构体字符串 Tag 拼错仅在运行期静默失效的顽疾。
   * **共享元数据与放弃通用 Visitor（反 Serde 架构设计）**：明确不采用 Rust `serde` 的通用 `Serializer/Deserializer` Visitor 模型，避免 `M × N` 单态化膨胀与固定 29 类型最小公分母限制。`JsonEncode` 与 `JsonDecode` 直接面向具体 `@view struct JsonReader` 与 `JsonWriter`，原生保留原始数字字节切片供 `Decimal` / `i128` 解析，冷路径内置包含精确字段路径与偏移量的错误信息 `JsonErr { path: String, offset: usize, kind: JsonErrorKind }`。
-  * **效果极性解耦**：`JsonEncode` 与 `JsonDecode` 默认面向内存切片/缓冲区且不标 `@may_suspend`，保持纯计算过程，不污染业务 DTO 签名；网络入口 `json.read_from[T](mut stream, max_bytes)` 有界读入请求 `ArenaMgr` 后执行解码；GB 级大流与 NDJSON 批处理另行提供显式 `@may_suspend` 的 `JsonSeqReader[R: Reader]`。
+  * **效果极性解耦**：`JsonEncode` 与 `JsonDecode` 默认面向内存切片/缓冲区并标 `@no_suspend`，保持纯同步计算过程；网络入口 `json.read_from[T](mut stream, max_bytes)` 有界读入请求 `ArenaMgr` 后执行解码；GB 级大流与 NDJSON 批处理另行提供默认可挂起的流式 `JsonSeqReader[R: Reader]`。
   * **mark / rewind 零缓冲两遍扫描**：针对多态 enum 变体定位，`JsonReader` 在有界内存缓冲区上通过 `mark()` 与 `rewind()` 执行两遍轻量扫描先识别 `tag` 字段再精准反序列化，彻底消除 Rust `serde` 的 `Content` 堆缓冲树与精度丢失问题，且完全不破坏 `@view` 零拷贝 DTO 视图。
   * **Patch[T] 与 Arena DOM 节点**：内置 `enum Patch[T] { Absent, Null, Value(T) }`，从类型层面消除 REST `PATCH` 请求中“字段未传递”与“显式传 null”的语义歧义；默认启用 `reject_duplicate_keys: true` 防范 JSON 走私攻击；半结构化 `JsonValue` DOM 节点完全挂靠当前请求的 `ArenaMgr`，请求结束时执行 `O(1)` 整块复位归还（含 `@unique` 资源的复合体除外）。
   * **安全默认选项**：默认开启最大嵌套深度限制（`max_depth: 64`）、拒绝非有限浮点数（`NaN`/`Inf` 返回 `JsonErr.Semantic`），并提供 `strict_unknown_fields: bool` 选项（对外网关入参校验可设为 `true` 返回精确字段路径错误，下游兼容读取可设为 `false`）。
@@ -342,7 +343,7 @@ pub trait Fs {
   * **二进制与字节编解码（`std.encoding.binary` / `hex` / `base64` / `url`）**：提供显式大小端定长整数读写器、规范无符号 varint 与具名 zigzag 有符号变体（拒绝截断、超长非最小编码及溢出；标量读取失败保持游标位置不变）；校验和同时支持硬件加速 **`CRC32C` / `CRC64`** 与通用线协议 **`CRC-32/ISO-HDLC`**（用于 `gzip`/`ZIP` 校验）的显式档案。`hex` 仅接受成对 ASCII 十六进制字符并输出小写；分别命名标准填充 `base64` 与无填充 `base64url` 档案，拒绝混用字母表、空白、非法填充与非零未使用比特。URI **组件**编码（`url`）保留非保留字符、输出大写百分号十六进制、拒绝畸形转义并将 `+` 视为字面量（除非调用方要求受检 UTF-8 否则返回字节；完整 URL 与表单解析延后）。
   * **有界 UTF-8 CSV 流式编解码（`std.encoding.csv`）**：支持逗号分隔、双引号转义、带引号换行、CRLF 输出与 CRLF/LF 输入，保留空字段，拒绝畸形引号，并暴露有限的字段数、记录数、列数与总字节配额。
   * **受限 TOML 子集（`std.encoding.toml`）**：仅面向合法 UTF-8 的简单键/表、字符串、布尔值、受检整数及同构标量数组，强制字节、键数、嵌套深度与数组长度上限；拒绝重复或冲突键，对日期、浮点、内联表及表数组等已识别省略特性返回 `UnsupportedFeature`（不自动替换包清单解析器）。
-  * `std.uuid`：原生内置遵循 [RFC 9562](https://www.rfc-editor.org/info/rfc9562/) 的 16 字节 `@value struct Uuid`（UUID v4/v7 的熵源、时间戳与单调性细则随后续专项推进）。
+  * `std.uuid`：原生内置遵循 [RFC 9562](https://www.rfc-editor.org/info/rfc9562/) 的 16 字节纯值 `struct Uuid`（UUID v4/v7 的熵源、时间戳与单调性细则随后续专项推进）。
 
 ### 6.2 `std.crypto.*`：静态内嵌 AWS-LC 抗侧信道底座、BLAKE3 与 SecretBytes 护栏
 
@@ -361,7 +362,7 @@ pub trait Fs {
 ### 7.1 `std.net`、`std.net.dns` 与 `std.net.tls`
 
 * **纯值网络原语**：`enum IpAddr`（`IpAddr.V4([4]u8)` / `IpAddr.V6([16]u8, zone_id: u32)`）、`AddrPort`、`IpPrefix`（CIDR 子网匹配 `@pure @no_alloc`），对标 [Go `net/netip`](https://pkg.go.dev/net/netip)。
-* **独立 context.net 能力槽位（关联 GitHub Issue [\#31](https://github.com/jihuayu/keel/issues/31)）**：对称于 `context.fs`，将对象安全的 `Net` Trait（`tcp_connect` / `tcp_listen` / `udp_bind` / `resolve` 默认允许挂起，`.bmeta` 自动推导 `may_suspend: true`）作为独立槽位挂入 `DomainScope`，精确对应 `keel.mod` 的 `net` 权限（生产注入委托 `context.io` 的 `OsNet`，`SimDomain` 注入 `SimNet`，`TestDomain` 默认注入拒绝外连的 `DeniedNet`），并享受编译器通用 Context 去虚化与内联优化 Pass。
+* **独立 `context.net` 能力槽位与 `net.allow_egress` 单调收紧（R7）**：对称于 `context.fs`，将对象安全的 `Net` Trait（`tcp_connect` / `tcp_listen` / `udp_bind` / `resolve` 默认允许挂起）作为独立槽位挂入 `DomainScope`，精确对应 `keel.mod` 的 `net` 权限（生产注入 `OsNet`，`SimDomain` 注入 `SimNet`，`TestDomain` 默认注入 `DeniedNet`）；同时在 `ScopedSlot` 支持 `with (net.allow_egress: ["10.0.0.0/8", "api.stripe.com:443"])` 对外连白名单做单调收窄（并由逃逸闭包 `AttenuationCap` 携带），防止第三方库或 SSRF 越权访问内网元数据端点。
 * **套接字与平台异步引擎解耦及全双工 TcpStream 拆分**：`TcpListener` / `TcpStream`（遵循 [RFC 9293](https://www.rfc-editor.org/rfc/rfc9293.html)）、`UdpSocket`（遵循 [RFC 768](https://www.rfc-editor.org/rfc/rfc768.html)）与 `UnixStream` 统一调用 `context.io` 槽位。为了在 MVS 独占借用规则下支持全双工并发读写，`TcpStream` 提供栈借用拆分 `stream.split(mut self) -> (TcpReadHalf, TcpWriteHalf)`（返回两个 `@view` 结构体，仅在结构化作用域内有效且跨挂起保活规则见主规范 §5.1）与所有权拆分 `into_split(move self) -> (OwnedReadHalf, OwnedWriteHalf)`（通过内部原子引用计数管理 fd 的释放），并显式提供半关闭方法 `shutdown_write(mut self)`。Linux 生产环境默认自适应 `io_uring` 或 `epoll`，macOS 采用 `kqueue`，Windows 采用 `IOCP`；业务代码保持直观同步写法。
 * **纯 Keel 异步 DNS 与 TLS 1.3**：
   * `std.net.dns` 默认提供纯 Keel UDP/TCP DNS 解析器（解析 `/etc/resolv.conf` 与 `/etc/hosts`，支持 Happy Eyeballs 双栈并发拨号与 `context.deadline` 即时取消），彻底避免调用 C 库 `getaddrinfo` 占满系统线程或逃逸出 `SimRuntime`。
@@ -373,22 +374,21 @@ pub trait Fs {
 
 1. **双协议透明支撑与流式原语**：服务端与客户端统一支持 [HTTP 语义（RFC 9110）](https://www.rfc-editor.org/info/rfc9110/)、[HTTP/1.1（RFC 9112）](https://www.rfc-editor.org/info/rfc9112/) 与 [HTTP/2 多路复用（RFC 9113）](https://www.rfc-editor.org/rfc/rfc9113.html)（含 [RFC 9111 缓存头解析辅助](https://www.rfc-editor.org/info/rfc9111/)），原生内置 `SseWriter`（Server-Sent Events，开箱支撑 AI 大模型流式网关输出）与协议 `Upgrade` 通道交接。
 2. **强类型 HTTP 原语与非泛型 `HttpBody` 契约**：
-   * 定义 `@value enum Method`（`Get` / `Post` / `Put` / `Delete` / `Patch` / `Head` / `Options`）、`@value struct Status(u16)`（内置 `Status.Ok`、`Status.NotFound` 等常量）、`@value enum Version { Http11, Http2 }` 以及挂靠单请求 `ArenaMgr` 的小写 ASCII 规范化多值 `Headers`。首部解析热路径直接基于切片引用 `BytesPool` 的 64KB 页块，无字符串分配。
-   * `@must_use pub struct HttpBody` 直接实现 `std.io.Reader` + `Closer`，绝无 Rust `hyper` 式的复杂泛型传染。提供强制有界读取 `body.bytes(max_bytes: 4.mb)` 与 `body.decode_json[T](max_bytes: 64.kb)`，并天然支持 `io.copy` 流式转发。响应侧统一提供 `HttpResponse.json`、`bytes` 及流式 `HttpResponse.stream(status, |mut w| ...)`（在回调中可直接调用 `w.sse_event(ev)` 发送 SSE 事件，或调用 `w.set_trailer(key, val)` 写入尾部首部，彻底摒弃 Go 式 `http.Flusher` 运行期类型断言）。客户端在 `defer { resp.close() catch |_| {} }` 中时，若未读余量 `≤` 16KB 则自动排空并归还 Keep-Alive 连接池，若超 16KB 或已被取消则直接标记物理连接为 `Tainted` 并销毁底座 socket。
+   * 定义纯值 `enum Method`（`Get` / `Post` / `Put` / `Delete` / `Patch` / `Head` / `Options`）、`struct Status(u16)`（内置 `Status.Ok`、`Status.NotFound` 等常量）、`enum Version { Http11, Http2 }` 以及挂靠单请求 `ArenaMgr` 的小写 ASCII 规范化多值 `Headers`。首部解析热路径直接基于切片引用 `BytesPool` 的 64KB 页块，无字符串分配。
+   * `@unique @must_use pub struct HttpBody` 直接实现 `std.io.Reader` + `Closer`，绝无 Rust `hyper` 式的复杂泛型传染。提供强制有界读取 `body.bytes(max_bytes: 4.mb)` 与 `body.decode_json[T](max_bytes: 64.kb)`，并天然支持 `io.copy` 流式转发。响应侧统一提供 `HttpResponse.json`、`bytes` 及流式 `HttpResponse.stream(status, |mut w| ...)`（在回调中可直接调用 `w.sse_event(ev)` 发送 SSE 事件，或调用 `w.set_trailer(key, val)` 写入尾部首部，彻底摒弃 Go 式 `http.Flusher` 运行期类型断言）。客户端在 `using resp = ...` / `defer { resp.close() catch |_| {} }` 中时，若未读余量 `≤` 16KB 则自动排空并归还 Keep-Alive 连接池，若超 16KB 或已被取消则直接标记物理连接为 `Tainted` 并销毁底座 socket。
 3. **HTTPS 开箱即用集成与安全客户端**：
-   * 服务端 `TlsServerConfig` 默认设置 `alpn: ["h2", "http/1.1"]` 自动完成 TLS 握手与 HTTP 版本协商。证书支持静态 PEM 加载、无锁原子热更新以及基于 SNI 动态选择证书的 `CertResolver` Trait；支持 mTLS 客户端证书验证，握手成功后提取的证书链自动通过 `with (PeerCert { ... })` 注入 `TaskScope` 供下游 Handler 通过 `context.get[PeerCert]()` 读取。
+   * 服务端 `TlsServerConfig` 默认设置 `alpn: ["h2", "http/1.1"]` 自动完成 TLS 握手与 HTTP 版本协商。证书支持静态 PEM 加载、无锁原子热更新以及基于 SNI 动态选择证书的 `CertResolver` Trait；支持 mTLS 客户端证书验证，握手成功后提取的证书链自动通过具名强类型 `Key[PeerCert]`（`with (PEER_CERT_KEY: cert)`）注入 `ScopedSlot` 供下游 Handler 通过 `context.get(PEER_CERT_KEY)` 读取。
    * 防御型 `HttpClient` 默认加载宿主系统信任根（Linux `/etc/ssl/certs`、macOS Keychain），并支持 `root_cas: .custom(pem)` 适配企业内网 CA 与 `test.sim` 仿真证书；内置合理的默认超时（`connect: 5.sec`、`tls_handshake: 5.sec`、`response_header: 15.sec`、`max_redirects: 10`），且在跨域重定向时自动剥离敏感的 `Authorization` 与 `Cookie` 首部。
 4. **HTTP/2 多路复用与 CancelState 端到端取消联动**：
    * 单条物理 TLS/TCP 连接内部采用 `TcpStream.split()` 拆分为独立读协程（负责二进制帧解码、HPACK 状态机维护与 Window Update 接收）与写协程（接收多 Stream 帧写入有界队列并高效合批写出）。
-   * 每个 HTTP/2 Stream 独立从池中分配 `HttpMgr` 请求级 `ArenaMgr` 与 `CancelSource`，并派生 Handler 协程。当连接收到客户端发来的 `RST_STREAM` 或对端 TCP 断开时，读协程立即触发该 Stream 的 `CancelSource.cancel()`，使业务 Handler 内部所有阻塞在 `std.sql` / `std.rpc` 的底层 I/O 收到取消信号并立即终止早退。
+   * 每个 HTTP/2 Stream 独立从池中分配 `HttpMgr` 请求级 `ArenaMgr` 与 `CancelSource`，并派生 Handler 协程。当连接收到客户端发来的 `RST_STREAM` 或对端 TCP 断开时，读协程立即置位粘滞电平取消标志 `CancelSource.cancel()`，使业务 Handler 内部所有阻塞在 `std.sql` / `std.rpc` 的底层 I/O 0ns 短路返回 `CancelErr` 并立即终止早退。
    * 单个 Stream 流量控制窗口耗尽仅挂起该 Stream 的写操作，不阻塞同一连接上的其余 Stream。默认配置强制施加 `max_concurrent_streams: 100`、`max_header_list_size: 64.kb` 与 `RST_STREAM` 速率限制，防止 CVE-2023-44487（Rapid Reset DoS）攻击。
    * `HttpServer` 接入请求后，默认从池中分配轻量单请求 `ArenaMgr`（如默认软预算 `512.kb`，可按路由覆盖）挂入 `context.mem`，将 `ReadHeaderTimeout` / `HandlerTimeout` 注入 `context.deadline`，并自动解析入站 [`traceparent` / `tracestate`（W3C Trace Context）](https://www.w3.org/TR/trace-context/) 派生子 Span 挂入 `context.trace`。
-   * 首部解析热路径采用 `@view struct RawHeaderView` 在连接读缓冲区上零拷贝切片扫描；进入业务 Handler 的 `HttpRequest` 则提供安全受管视图与按需解码方法（如 `req.json[CreateOrderReq](max_bytes: 64.kb)`）。若单个异常请求触发越界或配额超限 `trap`，`HttpMgr` 的 `ErrorManager.on_trap` 自动拦截隔离该协程、记录堆栈诊断并安全返回 `500 Internal Server Error`（若响应头尚未刷出），同进程其余万级并发连接毫发无损。
-5. **基数树 `Router` 与 6 个内置通用中间件**：
-   * 高性能基数树（Radix Tree）路由原生支持静态路径、命名路径参数提取（`/v1/orders/{id}`）、尾部通配匹配（`/files/{path...}`）与路由分组（`router.group("/v1")`）。存在重叠歧义的冲突路由在应用启动服务装配期直接静态报错，杜绝运行期隐式覆盖危险。
-   * 统一基于只读 `self` 的 `Service[HttpRequest]` 组合中间件。开箱提供 6 个生产级内置中间件：（1）`Timeout`（收紧 `context.deadline`）；（2）`ConcurrencyLimit`（过载保护）；（3）`Cors`（跨域预检与头处理）；（4）`Compress`（按 `Accept-Encoding` 自动启用 zstd / gzip 压缩）；（5）`AccessLog`（记录状态码、耗时与字节数）；（6）`Recovery`（联动 `HttpMgr.on_trap` 隔离单协程崩溃并输出诊断）。
-   * 原生支持方法绑定、路径参数提取与路由分组（如 `router.post("/v1/orders/{id}", update_order)`），无需为写 REST API 引入第三方路由框架。
-   * 统一基于 `Service[HttpRequest]` Trait 组合超时、限流、CORS、压缩、访问日志与认证中间件（认证中间件通过 `with (AuthContext { ... })` 向业务层传递强类型身份，绝无字符串键字典强转）。
+   * 首部解析热路径采用 `@view struct RawHeaderView` 在连接读缓冲区上零拷贝切片扫描；进入业务 Handler 的 `HttpRequest` 则提供安全受管视图与按需解码方法（如 `req.json[CreateOrderReq](max_bytes: 64.kb)`）。请求入口使用崩溃净洁的 **`std.err.isolate`** 包裹单次 Handler 执行，并与 `HttpMgr` 的 `ErrorManager.decide` 联动：外部配额超限 `TrapKind.QuotaExceeded` 映射 `413` / `429`，内部缺陷映射 `500 Internal Server Error` 并输出 `[8]usize` PC 诊断，同进程其余万级并发连接毫发无损。
+5. **基数树 `Router`、Tier 3 编译期声明路由与 6 个内置通用中间件**：
+   * 高性能基数树（Radix Tree）路由原生支持静态路径、命名路径参数提取（`/v1/orders/{id}`）、尾部通配匹配（`/files/{path...}`）与路由分组（`router.group("/v1")`），同时支持基于 Tier 3 `@annotation`（`@post` / `@auth` / `@rate_limit`）的 `comptime` 外层路由包装合成（绝不篡改目标业务函数体，作为 Spring MVC/AOP 注解的透明零代理替代）。存在重叠歧义的冲突路由在装配期静态报错。
+   * 统一基于只读 `self` 的 `Service[HttpRequest]` 组合中间件。开箱提供 6 个生产级内置中间件：（1）`Timeout`（收紧 `context.deadline`）；（2）`ConcurrencyLimit`（过载保护）；（3）`Cors`（跨域预检与头处理）；（4）`Compress`（按 `Accept-Encoding` 自动启用 zstd / gzip 压缩）；（5）`AccessLog`（记录状态码、耗时与字节数）；（6）`Recovery`（基于 `std.err.isolate` + `HttpMgr.decide` 隔离单协程崩溃并输出诊断）。
+   * 认证中间件通过强类型 `with (AUTH_KEY: AuthContext { ... })` 向业务层传递只读身份，绝无字符串键字典强转。
 6. **默认防御型 `HttpClient`**：
    * 构造 `HttpClient` 时自带合理默认连接超时、TLS 握手超时与单响应头最大字节上限；连接池自动管理按 Origin 分桶的 HTTP/1.1 Keep-Alive 与 HTTP/2 多路复用流，且 `HttpResponse` 标记 `@must_use`，配合 `defer resp.close() catch |_| {}` 自动完成受限残余字节排空与连接归还。
 7. **极简内置 `HttpServer`、`file_server` 与 `TestServer`（参考 Go [`net/http`](https://pkg.go.dev/net/http) / [`httptest`](https://pkg.go.dev/net/http/httptest)，零全局单例）**：
@@ -400,17 +400,16 @@ pub trait Fs {
 
 为避免每个 RPC 框架各自重复定义超时透传、负载均衡、重试与拦截器接口，`std.rpc` 在标准库层确立最小公共底座：
 
-* **统一服务契约与只读 self 借用**：定义 `pub trait Service[Req] { type Resp; type Err; @may_suspend fn call(self, req: Req) Result[Self.Resp, Self.Err] }`。契约统一采用只读 `self` 借用，完全剥离 Rust `tower` 的 `poll_ready` 复杂状态机样板，支持万级并发请求直接共享同一路由实例与中间件链。
+* **统一服务契约与只读 self 借用**：定义 `pub trait Service[Req] { type Resp; type Err; fn call(self, req: Req) -> Result[Self.Resp, Self.Err] }`（默认允许挂起，无需 `@may_suspend` 染色）。契约统一采用只读 `self` 借用，完全剥离 Rust `tower` 的 `poll_ready` 复杂状态机样板，支持万级并发请求直接共享同一路由实例与中间件链。
 * **治理中间件积木**：内置指数退避抖动重试器（结合 `context.rng` 与幂等错误分类契约）、滑动窗口熔断器、并发自适应限流器、客户端轮询/最少活跃负载均衡接口及二进制帧定界编解码器，使 `proto-gen` 等代码生成器只需生成纯数据结构与方法桩即可直接获得全套生产治理与 `test.sim` 仿真支持。
 
 ### 7.4 `std.sql`：安全连接池、显式事务协议与驱动 SPI
 
 借鉴 [Go `database/sql`](https://pkg.go.dev/database)"标准库管连接池与生命周期、外部包实现具体数据库线协议驱动"的成功分工，同时补齐类型安全与防注入短板（关联 GitHub Issue [\#32](https://github.com/jihuayu/keel/issues/32)）：
 
-* **驱动 SPI（`std.sql.driver`）与游标/污染状态闭环**：定义纯 Keel 二进制参数绑定、基于 `std.meta` 派生 `FromRow` 的栈绑定 `gen fn` 流式游标 `query_stream[T: FromRow]`、连接健康探活与取消中断接口。任何实现该 SPI 的驱动（如 PostgreSQL、MySQL、SQLite 驱动）自动共享 `std.sql.Pool` 的最小空闲预热、最大连接排队（受 `context.deadline` 控制）、最大存活轮换与连接泄漏审计能力。在查询或回滚中途遭遇 `context.deadline` 取消或传输故障 `TransferErr` 时，驱动立即标记物理连接为 `Tainted`，`defer` 中的 `abort_if_uncommitted()` 自动跳过发往服务端的 `ROLLBACK` 命令直接关闭底座 socket 由服务端超时回滚，`Pool` 收到归还后直接销毁该连接绝不放回池中复用。
-* **显式 `DbTx` 与异常连接隔离铁律**：
-  * 遵循主规范第 5.1 节规范，事务对象 `DbTx` 不塞入隐式 `context`，强制通过 `mut tx: DbTx` 显式传参以清晰暴露写一致性边界。
-  * `DbTx` 提供幂等 `abort_if_uncommitted(mut self) Result[void, DbErr]` 专供块首 `defer` 调用；一旦底层回滚遇到网络断连或超时导致服务端事务状态不明，`std.sql.Pool` 强制将该物理连接标记为 `Tainted` 销毁重建，绝不放回空闲池污染下一笔业务请求。
+* **驱动 SPI（`std.sql.driver`）与游标/污染状态闭环**：定义纯 Keel 二进制参数绑定、基于 `std.meta` 派生 `FromRow` 的 MVS 迭代器流式游标 `RowStream[T: FromRow]`（`next(mut self) -> Result[Option[T], DbErr]`，v1.0 已移除 `gen fn`）、连接健康探活与取消中断接口。任何实现该 SPI 的驱动（如 PostgreSQL、MySQL、SQLite 驱动）自动共享 `std.sql.Pool` 的最小空闲预热、最大连接排队（受 `context.deadline` 控制）、最大存活轮换与连接泄漏审计能力。在查询或回滚中途遭遇 `context.deadline` 取消或传输故障 `TransferErr` 时，驱动立即标记物理连接为 `Tainted`，`errdefer` / `defer` 中的 `abort_if_uncommitted()` 自动跳过发往服务端的 `ROLLBACK` 命令直接关闭底座 socket 由服务端超时回滚，`Pool` 收到归还后直接销毁该连接绝不放回池中复用。
+* **显式 `DbTx` 与高阶事务组合子（替代 Spring `@Transactional` AOP）**：
+  * 遵循主规范第 5.1 节与 [v1.0 规范 §5](design/v1-modal-kernel.md)，事务对象 `DbTx` 不塞入隐式 `context`，强制通过 `mut tx: DbTx` 显式传参，并推荐使用带 `@effects_of(body)` 的显式事务组合子 **`try pool.in_tx(|mut tx| ...)`**（内部配合 `errdefer` 自动回滚、`Ok` 自动提交，回滚异常将底层连接标为 `Tainted` 销毁重建），源码中清晰可见事务起止边界，彻底告别 Spring `@Transactional` 代理失效与隐式回滚陷阱。
 * **零堆 `@view struct SqlTemplate` 与方言自动重写**：`sql"..."` 编译期解糖为静态常量切片数组 `parts` + 栈上强类型参数元组，驱动层根据具体数据库方言（`$1` / `?` / `?1`）自动重写并按静态地址缓存 Prepared Statement。参数直接依次序列化写入连接发送缓冲，全程零 `Vec[SqlValue]` 堆装箱分配，与第 10.2 节 `lint.security` 形成双重编译期防 SQL 注入闭环。
 
 ## 8. 云原生可观测性、在线诊断与验证工具链（Layer 3 & Layer 5）
@@ -583,14 +582,14 @@ pub fn main() Result[void, ExitErr] {
 标准库建设严格对齐[主规范第 12.2 节](https://docs.google.com/document/d/1rfz3STur27hhL6app6clck6Ar0FFs2_U8Obciaxg0y4/edit)的四阶段验收门槛，拒绝脱离编译器能力空转堆砌 API：
 
 * **阶段一（核心语义与最小自洽底座）**：交付 `std.core`（`Option`、`Result[T, E]`、溢出检查标量、`String`/`Bytes` 原型）、`std.err`（`@error` 基础派生）、`std.meta` 基础字段反射、`std.collections`（`Vec`、`Map`、`FixedVec`、`VecDeque`、`BinaryHeap` 见 §3.3）、`std.fmt`（§3.1）、`f"..."` 字符串插值、切片模式匹配与最小 `std.testing`（`expect_eq`），跑通极速 Debug 原生编译轨道上的单测闭环与 `.bdoc` 符号检索。
-* **阶段二（Manager 家族、流式 I/O、并发与确定性仿真原型）**：交付 `std.mem`（`GlobalSlabMgr`、`ArenaMgr`、`LimitMgr`）、`std.io` 全套流协议、`std.io.pipe`（`BytesBuf`）、`std.iter`（含局部 `gen fn`）、`std.time`（§5.1）、`std.rand`（§2.2.2 `ChaCha8` 仿真引擎）、`std.sync`（`Mutex[T]`、有界 `Channel[T]`）、`select` 多路并发语句、`std.task`（`task.scope`、`Supervisor`）、`std.semver`、纯 Keel `std.encoding.json` / `binary` / `csv` / `toml`（§6.1）及首版 `std.testing.sim`（虚拟网络、虚拟时钟与 `SimFs` 原型），验证单请求 Arena 回收、取消清理与多节点故障仿真重放。
+* **阶段二（Manager 家族、流式 I/O、并发与确定性仿真原型）**：交付 `std.mem`（`GlobalSlabMgr`、`ArenaMgr`、`LimitMgr`）、`std.io` 全套流协议、`std.io.pipe`（`BytesBuf`）、`std.iter`（MVS 迭代器）、`std.time`（§5.1）、`std.rand`（§2.2.2 `ChaCha8` 仿真引擎）、`std.sync`（`Mutex[T]`、有界 `Channel[T]`）、`select` 多路并发语句、`std.task`（`task.scope`、`Supervisor`）、`std.semver`、纯 Keel `std.encoding.json` / `binary` / `csv` / `toml`（§6.1）及首版 `std.testing.sim`（虚拟网络、虚拟时钟与 `SimFs` 原型），验证单请求 Arena 回收、取消清理与多节点故障仿真重放。
 * **阶段三（全栈网络、安全传输、构建系统与可观测闭环）**：交付生产级 `std.fs`（含 `EmbedFs`、`AtomicFile` 与 `TempDir`）、`std.os.*`（§4.2）、`std.cli`（§4.2.3）、`std.config`、`std.validate` / `std.schema`、`tag"..."` 安全模板（`sql"..."` / `cmd"..."` / `log"..."`）、`std.math.decimal`（§2.2.2）、`std.time.tz`（§5.1）、`std.unicode` / `std.regex`（§2.2.1）、`std.crypto.*`（含 `blake3`、AEAD、X.509 与 `SecretBytes`）、`std.net` / `std.net.dns` / `std.net.tls`（TLS 1.3）、`std.net.http`（HTTP/1.1 + HTTP/2 + `HttpMgr` + `Router`）、`std.obs`（结构化日志 + W3C Trace + OpenMetrics）与 `std.build`（`Build` / `LazyPath`），支撑真实微服务单二进制 AOT 编译部署。
 * **阶段四（数据生态完备、性能特化与 AI Coding 基准验收）**：交付 `std.sql` 连接池与驱动 SPI、`std.rpc` 治理中间件、`std.resilience`（限流/熔断/对冲请求）、`std.actor`、`std.cache`（W-TinyLFU）、`std.compress.*`（与 `#36` 对齐 `gzip`/`zstd`） / `std.archive.*`（§6.3）、`std.debug` 在线 `pprof`/Manager 诊断页、`std.obs.jfr` 常驻飞行记录仪、`SingleFlight` / `SlotMap` / `LruCache`；对热点路径执行 SIMD 与 AOT 特化优化，并用独立后端任务集（主规范第 13.9 节）实测仅靠 `std.*` 时的 AI Coding 首次编译与测试通过率、P999 尾延迟及多租户配额隔离表现。
 * **v0.1 目标平台分级**：Tier-1 生产一等目标 Linux `x86_64`/`aarch64`、Tier-2 开发机一等目标 macOS `aarch64`、Tier-3 Windows `x86_64` 延后至 v0.2（v0.1 仅保持标准库接口跨平台中立）。
 
 ### 10.3 待决设计事项（Open Questions）
 
-1. **零拷贝网络缓冲与 `Bytes` 池化交接协议（已收敛，2026-11-25）**：连接读缓冲采用分配自 `std.alloc.ChunkPool` 的 64KB 原子引用计数页块（`BytesChunk`），`BytesBuf.split_to(n)` `O(1)` 零拷贝切出不可变 `Bytes`；跨请求晋升至长命缓存时同步扣减 `context.budget` 晋升配额，且当引用切片长度低于页块 1/8 时由 `bytes.compact()` 紧凑拷贝释放 64KB 原页以防大页滞留。
+1. **零拷贝网络缓冲与 `Bytes` 孤岛交接协议（v1.0 R3 对齐）**：连接读缓冲采用 `std.alloc.ChunkPool` 的 64KB 页块与 `@unique IoBuf`（配合 `io_uring` 孤儿 CQE 回收表）；业务侧 `Bytes` 遵循 0%-RC 24B German 布局（SSO `<= 23B` | `STATIC_LITERAL` | `ISLAND_PTR` 归属请求孤岛），跨临时孤岛晋升至长命缓存时通过 `scratch.evacuate(dto)` 显式紧凑深拷并扣减 `BudgetLedger`，彻底杜绝大页滞留与单对象 RC 开销。
 2. **`std.sql` 编译期查询校验深度**：首版 `std.sql` 仅在编译期强制 SQL 模板为不可拼接常量并由运行期/单测校验列类型，还是在 `std.meta` 中预留可选离线 Schema 快照校验钩子（供 `build.keel` 生成强类型查询行绑定）。
 3. **HTTP/3（QUIC）纳入时机**：鉴于 QUIC 传输状态机与拥塞控制复杂度较高，建议首版 `std.net.http` 聚焦高成熟度的 HTTP/1.1、HTTP/2 与 SSE，在 `HttpClient` / `HttpServer` 配置层预留传输抽象接口，待阶段四后以 `@preview("std_http3")` 引入。
 4. **正则引擎与 Unicode 表体积裁剪**：`std.unicode` 与 `std.regex` 完整的 Unicode 16.0.0 属性表可能带来数百 KB 静态数据体积，需在各支持目标上实测并记录按需链接（切分/规范化表与正则字符类）的静态体积增量门禁。

@@ -91,11 +91,11 @@ pub fn map_error_to_http_status(err: OrderErr | DbErr) -> u16 {
 
 如果联合内的两个枚举恰好都有同名变体 `.Timeout`（例如 `RpcErr.Timeout | DbErr.Timeout`），写无前缀 `.Timeout` 会被编译器静态拦截，强制写成 `RpcErr.Timeout` 与 `DbErr.Timeout` 消除歧义。
 
-## 5.4 应用边界错误链：`@error`、`AnyError` 与 `.ctx(...)`
+## 5.4 应用边界错误链：`@error`、零 RC 冷 Slab `AnyError` 与 `.ctx(...)`
 
 - **库层精确，入口层收口**：底层库与领域模块始终返回精确的代数错误联合（零堆分配、可静态穷尽匹配）；而在 CLI `main`、HTTP Handler 顶层或后台任务入口，可收口至标准库 `AnyError`（对标 Rust `thiserror` + `anyhow` 的黄金分工，但无需过程宏）。
 - **冷路径零成本上下文附加 `.ctx(...)`**：正常成功路径零开销，仅在返回 `Err` 的冷路径通过惰性闭包附加业务排障线索。
-- **跨请求 `ArenaMgr` 零悬垂保证**：`AnyError` 与 `.ctx(...)` 内部采用 **SSO 小对象内联 + 不可变 ARC 引用计数缓冲**（静态禁止直接包裹可变受管对象引用）。因此即使单次请求的局部 `ArenaMgr` 在出块时已被 O(1) 销毁，冒泡到外层 `HttpMgr` / `ErrorManager.on_err` 的 `AnyError` 诊断链依然 100% 安全可读！
+- **跨请求 `ArenaMgr` 零悬垂且 0% RC（v1.0 R3）**：`AnyError` 与 `.ctx(...)` 链不再依赖原子引用计数（ARC），而是采用**分离式、不可变、移动专用（Move-Only）的冷 Slab 数据包**——天然满足 `ModeCrossing`，静态禁止嵌入 `ArenaMgr` 结构体或持有孤岛引用。因此即使单次请求的局部 `ArenaMgr` 在出块时已被 O(1) 销毁，`try` 向上冒泡的 `AnyError` 诊断链依然零拷贝、零 RC、100% 安全可读！
 
 ```keel
 @error("库存服务节点 {node} 响应超时（耗时 {cost_ms}ms）")
@@ -112,10 +112,31 @@ pub fn load_tenant_config(tenant_id: u64) -> Result[Bytes, AnyError] {
 }
 ```
 
-## 5.5 受控 `trap`、锁中毒与 `ErrorManager` 隔离边界
+## 5.5 受控 `trap`、`ErrorManager.decide` 与崩溃净洁 `std.err.isolate`（v1.0 R6–R7）
 
-当发生切片越界、整数溢出、除零或单租户 `ArenaMgr` 超出内存预算时，程序进入非预期的受控 **`trap`** 通道：
+当发生切片越界、整数溢出、除零或单租户 `ArenaMgr` 超出内存预算时，程序进入非预期的受控 **`trap`** 通道。v1.0 正式**砍除 `ErrorManager.on_err`**（可预期业务错误统一由 `Result[T, E]` 显式处理），将故障隔离收敛为干净、数学安全的四步协议：
 
-1. **受限清理阶段**：运行时按 LIFO 逆序执行当前协程栈上的清理守卫与 `defer`（此阶段仅允许记录诊断、关闭或将事务连接标为 `Tainted` 作废，禁止发起新业务内存分配或等待外部网络 I/O）。
-2. **默认单协程熔断（`TrapAction.IsolateTask`）**：清理完毕后交由当前上下文绑定的 `ErrorManager.on_trap(info)` 处理。例如在 `HttpServer` 中，单个请求发生数组越界 `trap` 只会销毁该请求协程并返回 `500 Internal Server Error`，同进程的其余数万条并发连接不受丝毫影响！
-3. **写锁中毒升级红线（`TrapAction.PoisonAndAbort`）**：如果协程在**持有跨协程共享可变写锁（`MutexGuard` / `RwLockWriteGuard`）期间**发生 `trap`，共享数据结构可能处于改了一半的损坏状态。运行时通过协程控制块中的 `holding_shared_lock` 计数精准识别该情形，立即将该锁标记为**已中毒（Poisoned）**，并按 `ErrorManager` 策略阻断脏数据扩散或优雅轮换重启当前 Worker。
+1. **强类型 `TrapKind` 与 `[8]usize` PC 快照**：运行时无堆分配构造 `TrapInfo`，明确区分外部边界限额 **`TrapKind.QuotaExceeded`**（HTTP 网关可优雅映射 `413` / `429`）与内部逻辑缺陷（`BoundsCheck` / `Overflow` / `DivByZero` / `PoisonedLock` / `ExplicitPanic`，映射 `500`），并采集定长 `[8]usize` PC 快照供离线 DWARF 5 符号化。
+2. **纤程级 `cleanup_top` 用户态清理（替代 `siglongjmp`）**：运行时沿当前纤程的侵入式栈清理链 `cleanup_top` 按 LIFO 逆序完整执行所有 `defer` / `errdefer` / `using` 与 `TaskScope.join()`（此阶段允许记录诊断、关闭或将半写连接标为 `Tainted` 作废，不发射 LLVM DWARF 展开表，保住 `NoUnwind` 与 `< 1s` 编译，且允许隔离边界内自由执行协程 I/O 挂起与跨核迁移）。
+3. **单一 `@no_suspend` 策略钩子 `ErrorManager.decide`**：`with (err: mgr)` 仅替换策略决策器且保持外层返回类型 100% 透明；触发 `trap` 时调用 `mgr.decide(info, holding_shared_lock) -> TrapDecision`（`IsolateTask` | `PoisonAndAbort` | `AbortProcess`）。若在持有跨协程共享可变写锁期间触发 `trap`，运行时自动将该锁标记为**已中毒（Poisoned）**并默认决策 `PoisonAndAbort` 阻断脏数据扩散。
+4. **崩溃净洁隔离原语 `std.err.isolate[T: ModeCrossing]`**：需要在单请求、单插件或单任务边界捕获故障实现安全微重启（Microreboot）时，显式调用 `std.err.isolate`：
+
+```keel
+import std.err.{isolate, TrapKind}
+
+pub fn handle_http_request(req: HttpRequest) -> HttpResponse {
+    // 编译器静态强制两道崩溃净洁铁律：
+    // (1) 禁止闭包捕获任何外层栈 `mut` 变量；
+    // (2) 所有外层活跃 MutIsland 自动降级为只读 TempRo（故障绝不污染外层共享数据，免去 Rust UnwindSafe 负担）
+    return match isolate(|| dispatch_handler(req)) {
+        Ok(resp) => resp,
+        Err(trap) => match trap.kind {
+            .QuotaExceeded => HttpResponse.status(413, "request memory quota exceeded"),
+            _ => {
+                context.trace.error("request isolated after trap", (kind: trap.kind))
+                HttpResponse.status(500, "internal server error")
+            },
+        },
+    }
+}
+```

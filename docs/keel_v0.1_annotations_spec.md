@@ -7,7 +7,7 @@
 
 **定位概述**：本文档专项剖析 Keel 语言大一统小写蛇形编译期注解（`@annotation`）的内部架构，重点回答两个核心编译器工程问题：（1）**系统语义内建注解、编译器优化/布局提示（Compiler Hints）与标准库/用户态 `comptime` 注解如何分层隔离又共享同一套前端语法**；（2）**每一类注解在"解析 → 条件裁剪 → 布局求解 → `comptime` 派生 → TIR 验证 → `.bmeta` 增量缓存 → 极速 Debug 原生轨道与 Release AOT 双轨后端发射"八个阶段究竟如何生效、如何验证、如何映射为底层机器指令与元数据**。
 
-**版本说明**：2026-11-25 修订草案（同步取消独立运行期 Program VM、统一 `Result[T, E]` 错误语法、标准 `-> T` 返回语法、无染色默认可挂起 + `@no_suspend` 门禁，以及 `Key[T]` 替代 `@context_value`）。涵盖 Tier 0–Tier 3 完整注解分类、编译器流水线状态转换、MVS 别名到 LLVM IR 属性的防未定义行为（UB）发射准则，以及有栈协程与 C FFI 交互提示机制。
+**版本说明**：2026-11-27 对齐 **[Keel v1.0 世界分级模态内核最终规范](design/v1-modal-kernel.md)**（新增 Tier 0 `@effects_of(f)` 头部高阶效应多态、明确 `.bmeta` 头部契约与 `.sema.json` 体推导遥测物理分离、精简 Tier 1B 重型向量化提示至后 v1.0、补充 Tier 3 `@annotation` 替代 Spring AOP 的三层透明声明式范式，并全面清理已移除的 `@value`/`@context_value`/`@derive(copy_from)` 历史遗留）。涵盖 Tier 0–Tier 3 完整注解分类、编译器流水线状态转换、MVS 别名到 LLVM IR 属性的防未定义行为（UB）发射准则，以及有栈协程与 C FFI 交互提示机制。
 
 ## 1. 设计总纲：语法大一统与底层四层特权隔离
 
@@ -47,11 +47,11 @@ AnnotArg       := ( Ident ':' )? ComptimeConstExpr
 
 | 特权层级 | 类别名称 | 代表注解 | 核心职责与权限边界 | 是否改变 .bmeta 公共契约指纹 |
 | :---- | :---- | :---- | :---- | :---- |
-| **Tier 0** | **语言语义与安全契约内建注解**（Semantic Intrinsics） | `@unique`, `@view`, `@borrow`, `@pure`, `@no_alloc`, `@no_suspend`, `@derive`, `@mgr_accepts`, `@mgr_policy`, `@cfg`, `@preview`, `@test`, `@doctest` | 直接决定类型身份、允许的操作集合、MVS 借用规则、副作用边界与编译图裁剪；名字受编译器保留保护，禁止用户重定义或由 `comptime` 派生伪造 | **是**（除仅作用于私有测试块的 `@test` 外，导出符号的 Tier 0 契约全部进入 `.bmeta`；`may_suspend: bool` 由编译器沿调用图自动推导写入 `.bmeta`） |
+| **Tier 0** | **语言语义与安全契约内建注解**（Semantic Intrinsics） | `@unique`, `@view`, `@borrow`, `@pure`, `@no_alloc`, `@no_suspend`, `@effects_of`, `@derive`, `@mgr_accepts`, `@mgr_policy`, `@cfg`, `@preview`, `@test`, `@doctest` | 直接决定类型身份、允许的操作集合、MVS/模态借用规则、副作用边界（含高阶效应多态 `@effects_of(f)`）与编译图裁剪；名字受编译器保留保护，禁止用户重定义或由 `comptime` 派生伪造 | **是**（导出符号显式声明的 Tier 0 头部契约全部进入 `.bmeta`；函数体推导的 `may_suspend` 与隐式 `context` 槽位写入独立 `.sema.json`，不破坏跨包 Early Cutoff） |
 | **Tier 1A** | **物理布局、ABI 与原生链接注解**（Layout & ABI Directives） | `@repr`, `@align`, `@export`, `@extern`, `@link_section`, `@used` | 改变内存字段排列、对齐字节数、符号修饰名、调用约定（ABI）与有栈协程切栈跳板；极速 Debug 原生轨道与 Release AOT 必须严格遵循同一物理表示 | **是**（布局尺寸、对齐、空位编码与外部 ABI 契约全部写入 `.bmeta`） |
-| **Tier 1B** | **后端优化与启发式提示注解**（Compiler Optimization Hints） | `@inline`, `@cold`, `@hot`, `@unlikely`, `@likely`, `@unroll`, `@simd`, `@prefetch`, `@multiversion`, `@must_tail` | 引导 AOT 后端执行内联决策、基本块冷热重排、分支权重标注、循环向量化与尾调用栈帧复用；遵守**可观察语义不变铁律**（`@must_tail` 除外，属编译期可验证栈空间契约） | **否**（纯机器码提示不改变公共类型契约；但 `@inline(.always)` 会触发函数体 TIR 随包导出并纳入下游"内联实现指纹"） |
+| **Tier 1B** | **后端优化与启发式提示注解**（Compiler Optimization Hints） | `@inline`, `@cold`, `@hot`, `@unlikely`, `@likely`, `@must_tail`（`@unroll`/`@simd`/`@prefetch`/`@multiversion` 已从 v1.0 核心精简延后） | 引导 AOT 后端执行内联决策、基本块冷热重排、分支权重标注与尾调用栈帧复用；遵守**可观察语义不变铁律**（`@must_tail` 除外，属编译期可验证栈空间契约） | **否**（纯机器码提示不改变公共类型契约；但 `@inline(.always)` 会触发函数体 TIR 随包导出并纳入下游"内联实现指纹"） |
 | **Tier 2** | **静态诊断、审计与重构治理注解**（Diagnostics & Governance） | `@must_use`, `@deprecated`, `@allow`, `@warn`, `@deny`, `@forbid` | 控制 `keel check`（如未消费值检查）、`keel lint` 策略等级与 `keel doc` 弃用提示；**绝对无权降级语言硬错误**（如未处理 `Result[T, E]`、借用冲突或类型不匹配） | **部分**（导出声明的 `@must_use` 与 `@deprecated` 进入 `.bmeta`/`.bdoc`；函数体内部局部 `@allow` 仅影响本包） |
-| **Tier 3** | **标准库与用户态 `comptime` 注解**（Metadata & Derive Structs） | `@annotation`, `@additive`, `@json`, `@orm`, `@validate`, `@invariant`, `@config`, `@cli`, `@arg`, `@error` | 本质是附着在符号元数据表上的编译期 `@value struct` 不可变常量实例，供 `std.meta` 在 `comptime` 阶段只读查询并生成普通业务代码；无任何编译器特权 | **间接**（注解本身仅在声明为公开元数据时保留；其派生出的公开 Trait 实现与方法签名正常进入 `.bmeta`） |
+| **Tier 3** | **标准库与用户态 `comptime` 注解**（Metadata & Derive Structs） | `@annotation`, `@additive`, `@json`, `@orm`, `@validate`, `@post`, `@auth`, `@rate_limit`, `@error` | 本质是附着在符号元数据表上的编译期不可变纯值 `struct` 常量实例，供 `std.meta`（限定 `pub` 字段与显式 `comptime T`）在 `comptime` 阶段只读查询，用于派生 Trait 或外层路由包装器；无任何编译器特权，禁止篡改目标函数体 | **间接**（注解本身仅在声明为公开元数据时保留；其派生出的公开 Trait 实现与方法签名正常进入 `.bmeta`） |
 
 ## 2. 编译器八阶段生效流水线：从源码到机器码的全链路时序
 
@@ -62,7 +62,7 @@ AnnotArg       := ( Ident ':' )? ComptimeConstExpr
 2. **阶段二：声明级条件裁剪与预览特性门禁（`@cfg` Pruning & `@preview` Gate）**
    在建立包级符号表之前，编译器优先求值模块与顶层声明上的 `@cfg(...)`（仅允许引用目标三元组固定集合：`target_os`、`target_arch`、`target_abi`、`target_endian`、`pointer_width`，刻意不允许在此处引用随意环境变量以保障构建确定性）。条件为假的平台专属底层声明在此阶段从当前目标符号图中剥离（关于普通业务开关使用 `if build_cfg.xxx` 做双分支全检的分工见第 3.3 节）。同时核查所有触碰 `@preview("feature_x")` 符号的导入与调用是否在当前包的 `keel.mod` 显式开启该预览门禁。
 3. **阶段三：注解实参类型求解与常量实例化（Typed Annotation Evaluation）**
-   对所有保留下来的注解，编译器在名称解析表中查找对应的注解声明（Tier 0–2 映射到内置 `std.core.intrinsics` 原型，Tier 3 映射到用户导入的 `@annotation @value struct`）。编译器将 `@validate(min: 1, max: 100)` **直接当作一次结构体字面量构造并在编译期 VM 中求值为不可变常量值**。拼错字段名（如 `maximun: 100`）、传入非常量表达式或类型不匹配在此阶段直接按普通结构体构造错误精准报错，IDE 也因此天然具备注解括号内的参数补全与悬浮文档能力。
+   对所有保留下来的注解，编译器在名称解析表中查找对应的注解声明（Tier 0–2 映射到内置 `std.core.intrinsics` 原型，Tier 3 映射到用户导入的 `@annotation` 纯值 `struct`）。编译器将 `@validate(min: 1, max: 100)` **直接当作一次结构体字面量构造并在编译期 VM 中求值为不可变常量值**。拼错字段名（如 `maximun: 100`）、传入非常量表达式或类型不匹配在此阶段直接按普通结构体构造错误精准报错，IDE 也因此天然具备注解括号内的参数补全与悬浮文档能力。
 4. **阶段四：类型性质不动点求解与物理内存布局冻结（Type Properties & Layout Freezing）**
    在包内类型依赖图上按强连通分量（Tarjan SCC）自底向上计算：
    * 验证 `@value` 的传递深层不可变性，计算类型的 `IS_DEEP_VALUE`、`CONTAINS_INTERIOR_MUT`（是否含内部可变同步原语）与 `IS_SEND_SHARE` 标志位。
@@ -77,8 +77,8 @@ AnnotArg       := ( Ident ':' )? ComptimeConstExpr
    * 执行对象来源分析（Provenance Analysis），结合 `@mgr_accepts` 校验 `new` 类型准入，结合 `@mgr_policy` 拦截违规跨 `MemManager` 持有边。
    * 核查 `@must_tail` 调用点位于精确尾位置且无待执行 `defer` 或栈守卫析构。
    * 核查 `@must_use` 返回值与不可降级 `Result[T, E]` 消费义务，并按作用域应用 `@allow` / `@deny` 策略过滤可配置 lint。
-7. **阶段七：多粒度指纹计算与内容寻址缓存截断（`.bmeta` / `.bdoc` & CAS Early Cutoff）**
-   借鉴 [Rust 编译器增量查询验证机制](https://rustc-dev-guide.rust-lang.org/queries/incremental-compilation-in-detail.html)，编译器分别计算三类独立哈希指纹：（a）**`.bmeta` 公共契约指纹**（包含导出签名、Tier 0 效果契约、Tier 1A 物理布局）；（b）**跨包内联/编译期实现指纹**（包含标记了 `@inline(.always)` 或被下游 `comptime` 实际求值的函数体 TIR）；（c）**`.bdoc` 文档指纹**。若开发者仅在普通函数内部增删 `@cold` 或 `@unroll(4)`，`.bmeta` 指纹保持不变，下游依赖包完全跳过重检与重编！
+7. **阶段七：多粒度指纹计算与内容寻址缓存截断（`.bmeta` vs `.sema.json` / `.bdoc` & CAS Early Cutoff）**
+   借鉴 [Rust 编译器增量查询验证机制](https://rustc-dev-guide.rust-lang.org/queries/incremental-compilation-in-detail.html)，编译器严格隔离四类独立产物与指纹：（a）**`.bmeta` 公共头部契约指纹**（仅包含导出签名、显式 Tier 0 效果契约、Tier 1A `pub` 物理布局与能力清单，守住跨包 Level-1 Early Cutoff）；（b）**`.sema.json` 函数体分析遥测**（承载函数体推导的 `may_suspend`、隐式 `context` 槽位、`mgr-graph` 边集与 AI 内省视图，不参与跨包头重编判定）；（c）**跨包内联/编译期实现指纹**（仅涵盖 `@inline(.always)` 或被下游 `comptime` 实际求值的函数体 HIR）；（d）**`.bdoc` 文档指纹**。若开发者仅修改普通函数内部实现或增删 `@cold`，`.bmeta` 指纹严格保持不变，下游依赖包完全跳过重检与重编！
 8. **阶段八：双轨原生后端语义对齐降级（Debug Native -O0 & Release AOT Lowering）**
    * **开发轨道（极速 Debug 原生编译，LLVM -O0 + 增量链接）**：严格执行与 Release AOT 100% 一致的 Tier 0 与 Tier 1A 物理布局、对齐、全模式算术溢出/除零 trap、借用守卫及 `@must_tail` 尾帧复用，产出完整 DWARF 调试符号；对 `@cold`、`@unroll`、`@prefetch` 等纯启发式重优化 Pass 直接跳过以保障极速编译反馈（仅保留极简编译期 comptime 求值器，无运行期字节码 VM）。
    * **生产轨道（LLVM / 原生 AOT）**：将已证明的 MVS 访问契约、Tier 1A 布局与 Tier 1B 优化提示精准翻译为 LLVM IR 函数属性、参数属性、循环元数据、节区（Section）指令及 C FFI 协程切栈跳板（详见第 4 章映射表）。
@@ -101,10 +101,10 @@ AnnotArg       := ( Ident ':' )? ComptimeConstExpr
 
 ## 2. `@view`（纯栈零拷贝借用视图）
 
-* **设计初衷**：主规范第 3.2 节规定普通 `struct` 与 `@value struct` 均禁止内嵌局部切片 `[]T` / `[]mut T`，从而让 99% 业务代码彻底摆脱类似 Rust `<'a>` 跨结构体生命周期参数传染；但在编写 HTTP Header 解析器、二进制帧解码器或拉模式 JSON 词法游标时，又确实需要零堆分配返回多个切片组成的复合视图。
+* **设计初衷**：主规范第 3.2 节规定普通 `struct` 均禁止内嵌局部切片 `[]T` / `[]mut T`，从而让 99% 业务代码彻底摆脱类似 Rust `<'a>` 跨结构体生命周期参数传染；但在编写 HTTP Header 解析器、二进制帧解码器或拉模式 JSON 词法游标时，又确实需要零堆分配返回多个切片组成的复合视图。
 * **编译器封锁机制**：标记 `@view` 的结构体允许包含 `[]T` 或其他 `@view` 类型，但编译器对其施加四道静态铁锁：
   1. **禁止堆化**：任何 `new ViewType { ... }`、存入 `Vec[ViewType]` 动态堆缓冲或作为 `MemManager` 分配目标的操作一律编译报错。
-  2. **禁止嵌入堆类型**：禁止作为普通 `struct` 或 `@value struct` 的字段。
+  2. **禁止嵌入堆类型**：禁止作为普通 `struct` 的字段。
   3. **借用源集合绑定（Origin Tie）**：编译器在过程内数据流中追踪构造 `@view` 实例时喂入的借用源（如入参 `buf: []u8`），在 `@view` 存活期间冻结源缓冲区的可变写入与销毁，并禁止 `@view` 作为返回值逃逸出局部栈缓冲区作用域。跨函数返回 `@view` 或 `[]T` / `[]mut T` 时，未加标注默认绑定全部可携带借用源的输入参数（标量与 `@value` 参数自动排除）；多源函数仅返回部分参数借用时通过返回类型前置 `@borrow(param1, ...)`（或静态切片 `@borrow(static)`）显式声明精确借用源，由阶段六验证返回路径并写入 `.bmeta` 公共摘要。
   4. **禁止跨脱离协程捕获**：静态禁止被 `Supervisor.spawn_detached` 闭包捕获。
 
@@ -127,7 +127,14 @@ AnnotArg       := ( Ident ':' )? ComptimeConstExpr
 | 读取 `context.clock` / `rng` / `io` / `deadline` / `trace` / `Key[T]` | 允许 | **编译报错**（破坏确定性纯度） | **允许（如读取单调钟或向预分配缓冲写套接字）** | **编译报错** |
 | 调用未标注对应契约的 `dyn Trait` 方法或外部 C `@extern` 函数 | 允许 | **编译报错**（除非 Trait 方法自身声明 `@pure`） | **编译报错（除非声明 @no_alloc）** | **编译报错** |
 
-**`@no_suspend`**（禁止挂起效果门禁，关联 [Issue #6](https://github.com/jihuayu/keel/issues/6) 与 [Issue #15](https://github.com/jihuayu/keel/issues/15)）：Keel 采用**真正无染色的默认可挂起并发**——普通函数、Trait 方法与闭包默认允许挂起，无需满屏标注 `@may_suspend`；而对于持锁临界区、C FFI 回调、`@pure` 函数（`@pure` 自动蕴含 `@no_suspend`）及实时路径，必须显式标注 **`@no_suspend`**，由编译器静态验证其调用闭包内绝不触碰任何挂起操作。同时，编译器与 `.bmeta` 仍沿调用图**自动推导并记录 `may_suspend: bool`**（`dyn Trait` 方法保守视为 `may_suspend` 除非显式标注 `@no_suspend`），供栈检查消除、`@no_suspend`/`@view` 校验与未来无栈载体优化使用。
+**`@no_suspend`**（禁止挂起效果门禁，关联 [Issue #6](https://github.com/jihuayu/keel/issues/6) 与 [Issue #15](https://github.com/jihuayu/keel/issues/15)）：Keel 采用**真正无染色的默认可挂起并发**——普通函数、Trait 方法与闭包默认允许挂起，无需满屏标注 `@may_suspend`；而对于持锁临界区、C FFI 回调、`@pure` 函数（`@pure` 自动蕴含 `@no_suspend`）、`ErrorManager.decide` 及实时路径，必须显式标注 **`@no_suspend`**，由编译器静态验证其调用闭包内绝不触碰任何挂起操作。编译器沿调用图推导的 `may_suspend: bool` 写入 `.sema.json` 遥测摘要（供栈检查消除、LSP 提示与 AI 内省使用，不污染跨包 `.bmeta` Early Cutoff）。
+
+**`@effects_of(f)`（v1.0 新增：头部高阶效应多态，解决效应多态爆炸）**：高阶组合子（如 `slice.map`、`iter.filter`、`db.in_tx`）自身并不引入额外副作用，其纯度、零分配与非挂起属性完全取决于传入闭包 `f`。Keel 不引入晦涩的效应行多态（Row Polymorphism）类型变量，而是提供零心智负担的头部内建注解 **`@effects_of(f)`**（或 `@effects_of(f, g)` 表示并集）：
+```keel
+@effects_of(f)
+pub fn map[T, U](xs: []T, out: []mut U, f: fn(T) -> U) -> void { ... }
+```
+调用点传入 `@pure @no_alloc` 闭包时，该次调用自动继承 `@pure @no_alloc` 与 `@no_suspend`，使 `@no_alloc` / `@pure` 热路径可以直接复用标准库全部高阶组合子与事务封装器，同时仅依赖函数头部签名即可静态核验，完美维持 `.bmeta` 隔离与 AI 局部自足性。
 **关键边界说明**：正常协程栈帧在函数入口压栈（或有栈协程初始栈空间内的常规调用）不属于 `@no_alloc` 禁止的堆分配；但为了保证硬实时与信号/清理热路径的可预测性，开启严格模式 `lint.restriction.strict_no_stack_grow` 时，编译器会进一步校验 `@no_alloc` 调用图无非受控递归，确保不会在热路径触发分段栈/虚拟栈动态扩容。
 
 ### 3.3 条件编译与门禁组：`@cfg`（对比 `build_cfg`）、`@preview`、`@test`、`@doctest`
@@ -154,7 +161,7 @@ AnnotArg       := ( Ident ':' )? ComptimeConstExpr
    * 用于二进制网络报文头或磁盘页头直接映射，强制将字段最大对齐降至 `1`（或 `N`），消除中间填充字节。
    * **防硬件未对齐 Trap 与防 LLVM UB 关键机制**：在 x86 SIMD 或严格对齐架构（部分 ARM/RISC-V 指令）下，对未对齐地址解引用指针会触发硬件异常，且在 LLVM IR 中向默认对齐指针传入未对齐地址属于立即引发错误优化的未定义行为（UB）。因此，**Keel 编译器静态禁止对 `@repr(.packed)` 结构体的非字节对齐字段建立借用引用或可变传递**；直接字段读写（如 `let v = hdr.seq_num`）由后端自动降级发射带 `align 1` 标记的 `load` / `store` 指令，安全且零心智负担。
 4. **单字段透明包装布局（`@repr(.transparent)`）**：
-   * 仅允许附着在恰好包含**唯一一个非零大小字段**（允许附带零大小幻影类型标记）的 `@value struct` 或普通 `struct` 上（如 `@value @repr(.transparent) pub struct TenantId { raw: u64 }`）。
+   * 仅允许附着在恰好包含**唯一一个非零大小字段**（允许附带零大小幻影类型标记）的普通 `struct` 上（如 `@repr(.transparent) pub struct TenantId { raw: u64 }`）。
    * 编译器保证 `TenantId` 在内存布局、对齐、空位编码及**函数调用寄存器传参 ABI** 上与底层 `u64` 100% 物理等价，实现强类型领域建模（Newtype Pattern）的绝对零运行期开销。
 5. **显式枚举判别式宽度（`@repr(.u8 | .u16 | .u32 | .u64 | .i32 ...)`）**：
    * 作用于 `enum`，固定其底层 Tag 整数宽度与内存表示，支撑二进制协议状态码直接编解码。
@@ -244,33 +251,37 @@ fn c_kerberos_auth(token: *u8, len: usize) i32
 3. **`@allow(rule, reason: "...")` 的强制审计机制**：
    * 仅作用于主规范第 10.2 节定义的可配置工程策略 lint（如 `lint.tail_latency.large_copy`）。**语法层强制要求提供非空字符串常量 `reason`**，缺失 `reason` 直接报编译错误；若项目根 `keel.mod` 或上层包已对某规则声明 `@forbid(lint.security.*)`，子模块内的任何 `@allow` 将被编译器拒绝并指出上游 `@forbid` 策略位置。
 
-### 5.2 自定义注解定义协议（`@annotation`）与四道防滥用安全红线
+### 5.2 自定义注解定义协议（`@annotation`）、四道防火墙与 Spring AOP 替代范式
 
-标准库（如 `@json`、`@validate`、`@config`、`@cli`、`@error`）与第三方库定义新注解时，没有任何特殊黑魔法——只需在普通 `@value struct` 上附加内置元注解 `@annotation(...)`：
+标准库（如 `@json`、`@validate`、`@post`、`@auth`、`@rate_limit`、`@error`）与第三方库定义新注解时，没有任何特殊黑魔法——只需在普通不可变纯值 `struct` 上附加内置元注解 `@annotation(...)`：
 
-```
+```keel
 package std.encoding.json
 
 import std.meta.AnnotTarget
 
-// 用普通 @value struct 定义强类型注解 Schema！
+// 用普通纯值 struct 定义强类型注解 Schema！
 @annotation(
     targets: {.struct_decl, .enum_decl, .field, .variant},
     repeatable: false,
-    retain_runtime: false,   // 默认 false：仅存在于编译期 AST/TIR 表，二进制产物零字节开销！
+    retain_runtime: false,   // 默认 false：仅存在于编译期 AST/HIR 表，二进制产物零字节开销！
 )
-@value pub struct json {
-    rename: Option[String] = None,
-    omit_none: bool = true,
-    flatten: bool = false,
-    string_num: bool = false,
+pub struct json {
+    pub rename: Option[String] = None,
+    pub omit_none: bool = true,
+    pub flatten: bool = false,
+    pub string_num: bool = false,
 }
 ```
 
-为防止自定义注解重蹈过程宏"拖慢编译、破坏 IDE、报错天书、暗藏后门"的覆辙，Keel 编译器对所有 Tier 3 注解与 `comptime` 派生器强制执行**四道防火墙**：
+为防止自定义注解重蹈过程宏或 Java Spring AOP "拖慢编译、破坏 IDE、报错天书、隐式改写控制流、暗藏后门"的覆辙，Keel 编译器对所有 Tier 3 注解与 `comptime` 派生器强制执行**四道防火墙**：
 
-1. **禁止篡改词法与宿主签名**：注解与 `comptime` 派生只能**新增**关联方法或 Trait 实现，绝对无权原地篡改原结构体的已有字段类型、可见性或改写函数体已有语句——人类和 AI 在源码里看到的字段定义永远是 100% 真实的物理真相。
-2. **禁止特权提升**：派生代码不允许自动发射 `unsafe` 块、不允许伪造授予 `@value` / `@pure` / `@no_alloc` 内建验证结果，所有生成代码必须老老实实重新走完阶段六 TIR 检查。
+1. **禁止篡改词法、宿主签名与函数体（显式拒绝 Spring 式隐式切面织入）**：注解与 `comptime` 只能**读取公开声明元数据（`std.meta.fields` 仅限 `pub` 字段与显式 `comptime T`）**并新增 Trait 实现或**外层路由/包装器函数**，绝对无权原地篡改原结构体的已有字段、改写函数体已有语句，也绝不提供基于包路径/通配符的隐式 Pointcut 切面或运行期 CGLIB/动态代理——人类和 AI 在源码里看到的控制流永远是 100% 真实的物理真相。
+   * **Spring AOP 在 Keel 中的三层透明替代范式**（详见 [v1.0 最终架构规范 §5](design/v1-modal-kernel.md)）：
+     1. **环境/追踪/超时/预算**：使用内置模态 `with (trace: ..., deadline: ..., budget: ...)` 作用域注入；
+     2. **路由/鉴权/限流元数据**：使用 Tier 3 `@annotation`（如 `@post("/orders")`、`@auth(.admin)`、`@rate_limit(qps: 500)`）标注端点函数，由框架 `comptime` 路由器读取注解并生成**外层包装调用链**（业务函数本身保持 100% 纯净可直调单测）；
+     3. **事务/缓存/重试/审计边界**：使用带 `@effects_of` 的**显式高阶组合子**（如 `try db.in_tx(|mut tx| ...)`、`try cache.get_or_load(key, || ...)`），告别 `@Transactional` 自调用失效、异常回滚暗坑与 AI 不可见控制流。
+2. **禁止特权提升**：派生代码不允许自动发射 `unsafe` 块、不允许伪造授予 `@pure` / `@no_alloc` / `@no_suspend` 内建验证结果，所有生成代码必须老老实实重新走完阶段六 HIR/TIR 检查。
 3. **沙箱与配额预算**：阶段三与阶段五的 `comptime` 求值运行在完全无网络、无宿主流文件系统、无真实时钟与随机源的隔离编译期 VM 中，且受单次求值指令步数上限（如默认 `10_000_000` 步）与内存上限保护，死循环派生直接报超时诊断而不会卡死 IDE 语言服务。
 4. **全链路 `Provenance` 溯源**：当派生出的解码代码因某字段未实现 `Json` Trait 而在阶段六报错时，编译器通过 `ProvenanceChain` 自动将主错误位置锚定回用户源码中该结构体字段声明行，并在附注（Note）中展示展开后的派生代码片段。
 
@@ -286,8 +297,9 @@ import std.meta.AnnotTarget
 | **`@borrow`** | T0 | `函数返回类型` | 声明返回 `@view` 或 `[]T`/`[]mut T` 精确绑定的输入参数子集（或 `static`），校验无未声明参数借用混入 | 调用点冻结对应实参写权限与销毁 | 零运行期开销，编译期静态擦除 | 写入函数返回借用源契约摘要 |
 | **`@pure`** | T0 | `fn, 函数类型` | 禁读外部 `context` 槽位与可变全局状态；蕴含 `@no_suspend` 并校验被调纯度闭包 | 记录纯度摘要 | 满足零分配时发射 `memory(argmem: read)` | 写入公共效果摘要 |
 | **`@no_alloc`** | T0 | `fn, 函数类型` | 沿调用图静态拦截 `new`、动态扩容、长串分配与装箱 | 运行期零分配核验 | 消除分配器慢路径分支 | 写入公共效果摘要 |
-| **`@no_suspend`** | T0 | `trait 方法, fn, 函数类型` | 静态禁止挂起/阻塞当前执行载体；拦截临界区/C 回调/`@pure` 内调用可挂起路径 | 与 Release 保持一致的非挂起检查 | 可消除冗余栈检查元数据 | 写入 `@no_suspend` 约束（`.bmeta` 另自动推导记录 `may_suspend: bool`） |
-| **`@derive`** | T0 | `struct, enum` | 触发编译器内建安全契约合成（如 `@derive(copy_from)` 递归跨池深拷贝 + 运行期引用环检测 `trap`） | 编译期展开并执行完整 TIR 校验 | 内联或共享生成方法 | 派生的公开 Trait 实现进入 `.bmeta` |
+| **`@no_suspend`** | T0 | `trait 方法, fn, 函数类型` | 静态禁止挂起/阻塞当前执行载体；拦截临界区/C 回调/`@pure`/`ErrorManager.decide` 内调用可挂起路径 | 与 Release 保持一致的非挂起检查 | 可消除冗余栈检查元数据 | 写入显式 `@no_suspend` 契约（体推导 `may_suspend` 写入独立 `.sema.json`） |
+| **`@effects_of`** | T0 | `fn`（高阶组合子） | v1.0 新增：将本函数的 `@pure`/`@no_alloc`/`@no_suspend` 效果绑定为参数闭包的效果并集，消除行多态语法爆炸 | 静态按调用实参闭包校验 | 零运行期开销 | 写入头部契约摘要 |
+| **`@derive`** | T0 | `struct, enum` | 触发结构化派生（如 `@derive(Json, Eq, Debug)`；v1.0 已移除假 `@derive(copy_from)`，跨孤岛深拷统一走显式 `Evacuable` / `evacuate`） | 编译期展开并执行完整 HIR/TIR 校验 | 单态化内联或特化 CAS 复用 | 派生的公开 Trait 实现进入 `.bmeta` |
 | **`@mgr_accepts`** | T0 | `MemManager struct` | 生成编译期 `accepts[T]()` 类型白名单校验 | 无额外运行期开销 | 编译期静态消除 | 写入管理器准入契约 |
 | **`@mgr_policy`** | T0 | `package, keel.mod` | 在 TIR 对象持有图上拦截违规跨 `MemManager` 引用边 | 无运行期开销 | 编译期静态消除 | 纳入包检查缓存键 |
 | **`@context_value`**（已移除） | — | — | 类别 B 已移除 `@context_value`，自定义上下文扩展统一使用强类型 `Key[T]`（见 [主语言规范 §5.1](keel_v0.1_language_spec.md)） | — | — | — |
@@ -301,8 +313,8 @@ import std.meta.AnnotTarget
 | **`@cold` / `@hot`** | T1B | `fn, 分支块` | 无语义副作用检查 | 忽略 | 发射 cold/hot 属性、放入 .text.unlikely、优化寄存器保存 | 不影响 .bmeta |
 | **`@likely` / `@unlikely`** | T1B | 条件表达式, 分支 | 校验布尔或模式条件上下文 | 忽略 | 发射 llvm.expect 与 \!prof 分支权重 | 不影响 .bmeta |
 | **`@must_tail`** | T1B\* | `return call(...)` | **硬校验**：尾位置、无待执行 `defer`/栈守卫清理、无借用局部栈帧、ABI 兼容 | 与 Release 同源执行尾调用校验并复用当前原生栈帧 | 发射 `musttail call` 保证零栈增长 | 不影响外部签名 |
-| **`@unroll` / `@simd`** | T1B | `for, while 循环` | `@simd(.require)` 验证循环无跨迭代依赖且可向量化 | 忽略 | 发射 llvm.loop.unroll / vectorize 元数据 | 不影响 .bmeta |
-| **`@multiversion`** | T1B | `@pure fn` | 校验目标 ISA 特性字符串合法性且各克隆体语义一致 | 执行 default 通用实现 | 编译多份 SIMD 克隆并在启动时按 CPUID 绑定 | 不影响外部签名 |
+| **`@unroll` / `@simd`**（后 v1.0 延后） | T1B | `for, while 循环` | 已从 v1.0 核心精简延后，避免过早引入跨架构向量化约束维护面 | — | — | — |
+| **`@multiversion`**（后 v1.0 延后） | T1B | `@pure fn` | 已从 v1.0 核心精简延后，按需由库作者显式分派或后续版本引入 | — | — | — |
 | **`@must_use`** | T2 | `struct, enum, fn` | 针对非 `Result` 普通返回值的可配置诊断提醒（区别于 `Result[T, E]` 不可压制的语言硬规则） | 无运行期开销 | 无运行期开销 | 写入公共诊断契约 |
 | **`@deprecated`** | T2 | 任意公开声明 | 发射弃用警告；验证等价性后驱动 `keel fix` 补丁 | 无运行期开销 | 无运行期开销 | 写入 .bmeta 与 .bdoc |
 | **`@allow` / `@deny` / `@forbid`** | T2 | 模块, 声明, 块 | 强制核查 `@allow` 附带非空 `reason`；禁止突破上游 `@forbid` 或压制语言硬错误 | 无运行期开销 | 无运行期开销 | `@forbid 可作用于包树` |
@@ -311,32 +323,32 @@ import std.meta.AnnotTarget
 
 ### 6.2 综合实战剖析：多类注解在同一高性能网络解析模块中的协同
 
-以下完整示例展示 Tier 0（`@value`、`@view`、`@pure`、`@no_alloc`）、Tier 1A（@repr、@align、@extern）、Tier 1B（@inline、@cold、@unlikely、@must_tail）与 Tier 2/3（@must_use、@allow、@error）如何在真实系统底层代码中各司其职：
+以下完整示例展示 Tier 0（`@view`、`@pure`、`@no_alloc`）、Tier 1A（`@repr`、`@align`、`@extern`）、Tier 1B（`@inline`、`@cold`、`@unlikely`、`@must_tail`）与 Tier 2/3（`@must_use`、`@allow`、`@error`）如何在真实系统底层代码中各司其职：
 
-```
+```keel
 @mgr_policy(lifetime: ConnPool > FrameScratch)
 package infra.wire
 
 import std.err.error
 
-// [Tier 1A + Tier 0] 紧凑二进制报文头：消除填充对齐，同时保持深层不可变值语义；编译器自动将字段读取降级为 align 1
-@value @repr(.packed)
+// [Tier 1A] 紧凑二进制报文头：普通 struct 默认纯值语义；消除填充对齐，编译器自动将字段读取降级为 align 1
+@repr(.packed)
 pub struct WireFrameHdr {
-    magic: u32,
-    version: u8,
-    flags: u8,
-    payload_len: u32,
+    pub magic: u32,
+    pub version: u8,
+    pub flags: u8,
+    pub payload_len: u32,
 }
 
 // [Tier 0] 零拷贝栈专用视图：携带底层读缓冲区切片，编译器静态禁止被 new 到堆或跨脱离协程逃逸
 @view pub struct BorrowedFrame {
-    hdr: WireFrameHdr,
-    payload: []u8,
-    crc_ok: bool,
+    pub hdr: WireFrameHdr,
+    pub payload: []u8,
+    pub crc_ok: bool,
 }
 
 // [Tier 3] 编译期结构化错误派生：零运行期反射，自动生成 Display 实现
-@value pub enum WireErr: Display {
+pub enum WireErr: Display {
     @error("invalid wire magic: {got:#x}")
     BadMagic(got: u32),
     @error("payload length {len} exceeds max frame limit {max}")
@@ -347,11 +359,11 @@ pub struct WireFrameHdr {
 
 // [Tier 1A + Tier 0] 极短硬件 CRC32C C 内建调用：声明 fast_leaf + @pure @no_alloc，红区检查后协程栈直调零切栈开销
 @extern(abi: .c, fast_leaf: true, max_stack: 64, symbol: "keel_crc32c_hw")
-@pure @no_alloc fn crc32c_hw(seed: u32, ptr: *u8, len: usize) u32
+@pure @no_alloc fn crc32c_hw(seed: u32, ptr: *u8, len: usize) -> u32
 
 // [Tier 1B] 慢速错误诊断构造拆出独立冷函数：标记 @cold + @inline(.never) 放入 .text.unlikely，保护热解析函数 I-Cache
 @cold @inline(.never)
-@pure fn report_bad_magic(raw_magic: u32) WireErr {
+@pure fn report_bad_magic(raw_magic: u32) -> WireErr {
     return WireErr.BadMagic(got: raw_magic)
 }
 
@@ -359,7 +371,7 @@ pub struct WireFrameHdr {
 @pure @no_alloc
 @inline(.always)
 @must_use("parsed frame view must be consumed before advancing socket buffer")
-pub fn parse_next_frame(buf: []u8, expected_crc: u32, max_len: u32) Result[Option[BorrowedFrame], WireErr] {
+pub fn parse_next_frame(buf: []u8, expected_crc: u32, max_len: u32) -> Result[Option[BorrowedFrame], WireErr] {
     if buf.len < 10 { return Ok(None) }
 
     let hdr = WireFrameHdr.read_unaligned(buf[0..10])
@@ -384,7 +396,7 @@ pub fn parse_next_frame(buf: []u8, expected_crc: u32, max_len: u32) Result[Optio
 }
 
 // [Tier 1B 硬契约] 状态机尾调用分发：编译器静态验证当前作用域无待执行 defer 或栈守卫清理，强制发射 musttail 保证 O(1) 栈深
-fn dispatch_step(mut conn: ConnState, step: StepKind) Result[void, IoErr] {
+fn dispatch_step(mut conn: ConnState, step: StepKind) -> Result[void, IoErr] {
     match step {
         .ReadHeader => {
             let next = try conn.poll_header()

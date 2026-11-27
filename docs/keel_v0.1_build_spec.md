@@ -47,10 +47,10 @@ Keel 工具链将"静态包身份/权限元数据""确定性版本锁""可编程
 
 | 文件名称 | 是否必需 | 语法形态 | 核心职责边界 | 执行与安全约束 |
 | :---- | :---- | :---- | :---- | :---- |
-| `keel.mod` | 必需（包根标志） | Keel 纯 `@value` 结构体字面量子集（类 [build.zig.zon](https://github.com/ziglang/zig/blob/master/doc/build.zig.zon.md)） | 声明包名、64 位 `fingerprint`、语义版本、最低 Keel 版本、打包 `paths` 白名单、系统能力清单 `capabilities` 及直接依赖（`deps` / `dev_deps` / `build_deps`） | 纯语法解析（AST 字面量提取），零代码执行，毫秒级供索引器与安全审计工具读取 |
+| `keel.mod` | 必需（包根标志） | Keel 纯值结构体字面量子集（类 [build.zig.zon](https://github.com/ziglang/zig/blob/master/doc/build.zig.zon.md)） | 声明包名、64 位 `fingerprint`、语义版本、最低 Keel 版本、打包 `paths` 白名单、系统能力清单 `capabilities` 及直接依赖（`deps` / `dev_deps` / `build_deps`） | 纯语法解析（AST 字面量提取），零代码执行，毫秒级供索引器与安全审计工具读取 |
 | `keel.lock` | 自动生成并提交（应用与工作区必交，纯库推荐提交） | 规范化有序 Keel 数据记录 | 锁定整棵依赖 DAG 的精确解析版本、BLAKE3 目录树内容哈希、来源镜像提示及各依赖包的能力清单快照 | 常规构建与 CI 默认启用 `--locked` 严格校验；内容哈希是包内容的唯一真源 |
-| `build.keel` | 可选（复杂构建按需添加） | 标准 Keel 源码（入口 `pub fn build(mut b: Build) void`） | 声明强类型构建选项 `b.option[T]`、组装多产物（二进制/静态库/动态库）、编排 `b.host` 代码生成器、C/FFI 编译链接与自定义自动化 Step | 图构造运行于无网络、无外部进程的 `BuildEvalDomain`；生成的 Step DAG 交由独立隔离执行器并发调度 |
-| `keel.work` | 可选（Monorepo 根标志） | Keel 纯 `@value` 结构体字面量子集 | 聚合本地多个子包 `members`、统一全仓 `MinVer` 依赖决议、配置本地覆盖 `overrides`、企业私有注册表镜像与共享远程缓存策略 | 纯数据解析；工作区内所有子包共享同一份 `keel.lock` 与 `.keel-cache` 内容寻址存储 |
+| `build.keel` | 可选（复杂构建按需添加） | 标准 Keel 源码（入口 `pub fn build(mut b: Build) -> void`） | 声明强类型构建选项 `b.option[T]`、组装多产物（二进制/静态库/动态库）、编排 `b.host` 代码生成器、C/FFI 编译链接与自定义自动化 Step | 图构造运行于无网络、无外部进程的 `BuildEvalDomain`；生成的 Step DAG 交由独立隔离执行器并发调度 |
+| `keel.work` | 可选（Monorepo 根标志） | Keel 纯值结构体字面量子集 | 聚合本地多个子包 `members`、统一全仓 `MinVer` 依赖决议、配置本地覆盖 `overrides`、企业私有注册表镜像与共享远程缓存策略 | 纯数据解析；工作区内所有子包共享同一份 `keel.lock` 与 `.keel-cache` 内容寻址存储 |
 
 ### 2.2 图构造期（Graph Eval）与步骤执行期（Step Run）两阶段隔离
 
@@ -90,7 +90,7 @@ order-gateway/
 
 ### 3.1 核心构建图 API 与 Step 类型体系
 
-`std.build` 标准库以纯值类型与受管构建节点提供清晰、正交、IDE 友好的构建原语，完全遵循主规范的 `@value`、无 `null` `Option[T]`（配合 `orelse`）与显式可变借用 `mut` 语义：
+`std.build` 标准库以纯值类型与受管构建节点提供清晰、正交、IDE 友好的构建原语，完全遵循主规范的默认纯值 `struct`、无 `null` `Option[T]`（配合 `orelse`）与显式可变借用 `mut` 语义：
 
 1. **编译产物节点（`CompileStep`）**：
    * `b.add_exe(...)`：编译可执行二进制。
@@ -131,7 +131,7 @@ let generated_keel: LazyPath = gen_step.add_output_file("order_v1.pb.keel")
 srv.add_generated_module("order_pb", generated_keel)
 ```
 
-* **不可伪造性**：`LazyPath` 是内部字段私有的 `@value struct`，只能由 `b.path(...)`（工作区只读源码）、`dep.path(...)`（上游依赖包内只读资源）、`run_step.add_output_file(...)`、`write_files.add(...)` 或 `exe.emitted_bin()` 产生。
+* **不可伪造性**：`LazyPath` 是内部字段私有的不可变纯值 `struct`，只能由 `b.path(...)`（工作区只读源码）、`dep.path(...)`（上游依赖包内只读资源）、`run_step.add_output_file(...)`、`write_files.add(...)` 或 `exe.emitted_bin()` 产生。
 * **源码树只读铁律**：常规构建全过程严格保持 `src/` 等源码目录只读。确需将低频变动的生成代码写回版本库时，必须使用专门的 `b.add_update_source_files()` 并挂载至独立命名步骤（如 `keel build update-proto`），编译器静态禁止默认 `install` 或 `test` 步骤依赖任何修改源码树的节点（防止并发与缓存污染，对齐 [Zig Mutating Source Files in Place 约束](https://ziglang.org/learn/build-system/)）。
 
 ### 3.3 强类型构建选项（`b.option[T]` → `build_cfg`）与双分支全检
@@ -165,7 +165,7 @@ let max_conns = b.option[u32]("max_conns", "Max connections per worker") orelse 
 
 ### 4.1 同构数据清单 `keel.mod` 与 64 位防劫持 `fingerprint`
 
-借鉴 [Zig `build.zig.zon` 清单设计](https://github.com/ziglang/zig/blob/master/doc/build.zig.zon.md)，`keel.mod` 不发明外部配置文件语法，直接使用 Keel 语言的顶层匿名 `@value` 结构体字面量子集（编译器前端复用同一套词法与 AST 解析器，天然支持注释、尾随逗号与 `keel fmt` 自动格式化）：
+借鉴 [Zig `build.zig.zon` 清单设计](https://github.com/ziglang/zig/blob/master/doc/build.zig.zon.md)，`keel.mod` 不发明外部配置文件语法，直接使用 Keel 语言的顶层匿名纯值结构体字面量子集（编译器前端复用同一套词法与 AST 解析器，天然支持注释、尾随逗号与 `keel fmt` 自动格式化）：
 
 ```
 // keel.mod —— 纯声明式数据字面量（零图灵完备控制流、零函数调用）
@@ -300,8 +300,10 @@ Keel 融合 [Cargo Sparse Registry](https://doc.rust-lang.org/cargo/reference/re
 
 构建系统与主规范第 7.2–7.4 节编译器管线深度咬合，最大化缩短"改一行代码 → 跑通单测/重启服务"的反馈回路（参考 [Rust 增量编译查询验证模型](https://rustc-dev-guide.rust-lang.org/queries/incremental-compilation-in-detail.html)）：
 
-1. **包级两阶段产物拆分（`.bmeta` 先行发射 + 机器码并行后端）**：编译包 `A` 时，前端完成类型、借用与效果检查后立即在数毫秒内产出紧凑的 **`A.bmeta` 公共契约摘要**，无须等待 `A` 的机器码生成完毕，下游依赖包 `B` 和 `C` 即可立即并发启动前端检查与机器码生成，将多包构建图的并行度拉满！（注：当前引导期内，Stage-0 与 Stage-1 仍使用各自局部指纹算法且 Stage-0 可在 TIR 错误前发射 `.bmeta`；正式发布门禁要求所有语义/TIR 检查通过后方可原子发布可消费的 `.bmeta`。包内细粒度增量查询、依赖追踪与每订阅者取消契约见 [编译器查询引擎规范](keel_v0.1_compiler_query_spec.md)。）
-2. **精准 Early Cutoff（契约未变截断重编）**：当开发者修改包 `A` 内部某个函数的私有实现逻辑（未改变公开函数签名、错误联合集合、触碰的 `context` 槽位、`may_suspend` 极性及被下游消费的 `comptime` 函数体）时，新产出的 `A.bmeta` 语义指纹保持不变——下游数十个依赖包的 Action Key 分毫不差，**零重新检查、零重新编译**，仅在最终极速增量链接阶段重新拼装 `A.o` 即可！
+1. **包级两阶段产物拆分（`.bmeta` 纯头部契约 vs `.sema.json` 体推导遥测）**：编译包 `A` 时，前端完成类型、模态借用与效果检查后立即在数毫秒内产出两类物理分离的元数据：（a）**`A.bmeta` 公共头部契约摘要**——仅哈希显式声明的公开签名、错误联合、显式效应注解（`@pure`/`@no_alloc`/`@no_suspend`/`@effects_of`）、`pub` 字段布局与 `keel.mod` 能力清单；（b）**`A.sema.json` 函数体分析遥测**——承载函数体推导的 `may_suspend`、隐式触碰的 `context` 槽位、`mgr-graph` 边集与 AI Agent 内省数据，**绝不纳入跨包 Level-1 重编触发键**（参见 [v1.0 最终架构规范](design/v1-modal-kernel.md)）。下游依赖包 `B` 和 `C` 无需等待 `A` 的机器码生成完毕即可并行启动前端检查与代码生成！
+2. **精准 Early Cutoff（契约未变截断重编）与单态化特化 CAS 复用**：
+   * 当开发者修改包 `A` 内部某个函数的私有实现逻辑（未改变 `A.bmeta` 中的显式头部签名、布局与声明效应；私有字段变更不影响仅限于 `pub` 字段的 `std.meta.fields` 反射结果）时，`A.bmeta` 语义指纹严格保持不变——下游数十个依赖包的 Action Key 分毫不差，**零重新检查、零重新编译**，仅在极速增量链接阶段重新拼装 `A.o` 即可！
+   * 针对 v1.0 **定义点受检 `[T: Trait]` + Typed HIR 单态化**生成的泛型特化体，编译器以 `(package_bmeta_hash, fn_id, canonical_concrete_type_args)` 为粒度存入全局只读 CAS（`~/.cache/keel`），确保相同特化跨包、跨 Git Worktree 100% 复用，兼顾 C/Rust 级零字典开销与 `< 1s` 增量编译。
 3. **定向 C 绑定输入与 C 头文件输出（`keel bindgen` & `--emit-c-header`）**：
    * **导入绑定生成（`keel bindgen`）**：显式接收头文件列表、include 闭包、宏定义、C 语言模式、目标三元组（§3.4）及固定版本的 Clang/sysroot 身份作为确定性输入，输出按声明依赖拓扑排序且可跨工作树复现的 Keel `@extern(abi: .c)` 绑定文件。首版支持固定参数 C 函数、`void`、目标解析后的标量整数/浮点、指针（含不透明句柄）、简单 `typedef` 与可由 Clang 及类型系统验证字段布局的完整 C 结构体（按目标解析 `char`/`long`/`size_t` 与指针限定）；静态拒绝可变参数函数、将宏当作 API、位域、柔性数组、联合体（`union`）、不支持的调用约定、C++ 声明以及跨越公开 C 边界的 Keel 受管/`@view`/`dyn` 类型，必须在精确位置报错，**严禁静默替换为裸指针或发射残缺的绑定文件**。
    * **导出头文件发射（`keel build --emit-c-header`）**：直接消费经 [注解规范 §4.5](keel_v0.1_annotations_spec.md#45-%E5%8E%9F%E7%94%9F-c-ffi-%E4%B8%8E%E6%9C%89%E6%A0%88%E5%8D%8F%E7%A8%8B%E5%AE%89%E5%85%A8%E4%BA%A4%E4%BA%92%E6%B3%A8%E8%A7%A3extern-%E4%B8%8E-export) 校验的 `@export` 符号表，生成带目标平台宏守卫且可直接被 C 翻译单元 `#include` 编译链接的完整头文件，仅在全量校验通过后原子写出。

@@ -1,16 +1,19 @@
-# 第 3 章：三轨复合类型、代数枚举与模式匹配
+# 第 3 章：复合类型、模态引用、代数枚举与模式匹配
 
 在许多语言中，开发者要么像 Java/Go 一样面对无处不在的指针别名与意外修改，要么像 Rust 一样一旦在结构体里放个切片 `&'a [u8]` 就让 `<'a>` 传染整棵代码树。
 
-Keel 通过编译期注解把结构体清晰划分为**职责正交的三条轨道**，并配合零 `null` 的代数枚举（ADT）与穷尽模式匹配，让数据建模既安全又直观。
+Keel 将复合类型收敛为**四个正交、无生命周期标注的概念**（纯值 `struct` / `@unique` 线性资源 / 三点模态堆引用 `ref` / 纯栈零拷贝视图 `@view struct`），并配合零 `null` 的代数枚举（ADT）与穷尽模式匹配，让数据建模对人类与 AI Agent 都清晰透明。
 
-## 3.1 三轨结构体全景对比
+## 3.1 复合类型与模态引用全景对比
 
-| 结构体种类 | 声明方式 | 驻留位置与复制语义 | 能否含局部借用切片 `[]T` | 典型后端场景 |
+| 类型种类 | 声明方式 | 驻留位置与复制/共享语义 | 能否含局部借用切片 `[]T` | 典型后端场景 |
 | :---- | :---- | :---- | :---- | :---- |
-| **深层不可变值类型** | `struct` | 逻辑按值自由复制（免 `move`），内联平铺存储，自动 `Send + Share` | 禁止（用不可变 `String` 或 `Bytes`） | DTO、金额、配置快照、主键、事件消息、Map 键 |
-| **受管引用** | `ref T` | `new T { ... }` 受管堆分配，引用可共享读取 | 禁止（防止跨堆结构生命周期传染） | 会话状态、聚合根、连接池、同步容器、`TcpStream` |
+| **纯值结构体（默认）** | `struct` | 默认纯栈值语义（`let` 深层不可变 / `let mut` 独占可变），`Copy` / `Send + Share` / `ModeCrossing` 由字段自动推导 | 禁止（用 0%-RC `String` 或 `Bytes`） | DTO、金额、配置快照、主键、事件消息、Map 键 |
+| **线性独占资源** | `@unique struct` | 禁止隐式复制，必须显式 `move` 转移，配合 `using` 移动撤防槽位防漏关/防 double-free | 禁止 | `File`、`TcpStream`、`DbTx`、`ArenaMgr` 守卫、`@unique IoBuf` |
+| **三点模态堆引用（v1.0 R2）** | `ref mut T` / `ref frozen T` / `ref T` | 纯 8 字节非空指针（零运行期代际/RefCell）；`ref mut T <: ref T`、`ref frozen T <: ref T`；普通 `ref T` 禁止存入堆字段，仅存于 `with_mut`/`with_ref` 词法块内 | 禁止（防止跨堆结构生命周期传染） | 请求级 `ArenaMgr` AST/DOM 图、冻结配置树、`LocalGcMgr` 带环图 |
 | **纯栈零拷贝视图** | `@view struct` | **仅限驻留栈帧**，静态禁止 `new` 入堆或装入 `Vec`，追踪借用源有效期 | **允许**（专为零拷贝切片解析而生） | HTTP Header 切片、JSON 词法游标、`PathView`、`SqlTemplate` |
+
+> **复用对象池与带环可变图**：需要高频单独分配/删除并复用槽位的连接池、缓存节点或双向链表，统一使用标准库 **`SlotMap[Tag, T]` + 8 字节代际句柄 `Handle[Tag]`**（`struct Handle[Tag] { idx: u32, gen: u32 }`），`Tag` 幻影类型在编译期杜绝跨表错用下标，且不会引入裸指针悬垂风险。
 
 ### 轨道一：`struct` 与展开更新 `..base`
 
@@ -114,18 +117,19 @@ pub fn strip_prefix(haystack: []u8, prefix: []u8) -> []u8 {
 }
 ```
 
-## 3.2 递归数据结构：`ref T` 与定长数组 `[N]T`
+## 3.2 递归数据结构：三点模态 `ref`、`SlotMap` 与定长数组 `[N]T`
 
-### 用 `ref T` 表达递归数据
+### 用模态 `ref` 表达树与图结构（一个只读函数通吃可变与冻结态）
 
-枚举载荷按值内联。用 `ref T` 链接子节点，可以让递归结构具有固定大小：
+枚举载荷按值内联。在 `ArenaMgr` 或 `LocalGcMgr` 孤岛内部用 `ref mut T` / `ref frozen T` 链接节点，可以让递归树/图具有固定 8 字节指针宽度；同时，任何接收普通只读 `ref FilterNode` 的函数**无需泛型、无需 `<'a>`**，即可直接接收 `ref mut FilterNode`（来自活跃可变岛）或 `ref frozen FilterNode`（来自已冻结只读岛）：
 
 ```keel
 pub struct FilterNode {
     pub enabled: bool,
-    pub next: Option[ref FilterNode],
+    pub next: Option[ref mut FilterNode], // 在 MutIsland 内可链式拼接；freeze 后视点自动适配为 ref frozen FilterNode！
 }
 
+// 通用只读超类型 `ref FilterNode`：静态禁止存入堆字段，但既接受 ref mut 又接受 ref frozen
 pub fn all_enabled(head: ref FilterNode) -> bool {
     if !head.enabled { return false }
     return match head.next {
@@ -135,7 +139,7 @@ pub fn all_enabled(head: ref FilterNode) -> bool {
 }
 ```
 
-节点引用的有效期受分配它的管理器约束。使用请求级 `ArenaMgr` 时，整张节点图应在销毁 Arena 前访问。
+节点引用的有效期由所属孤岛的词法块 `m.with_mut` / `m.with_ref` 在编译期静态封闭，退出即零悬垂；如果节点需要跨请求高频单独删改并复用槽位，请直接改用 `SlotMap[FilterTag, FilterNode]` + `Option[Handle[FilterTag]]`。
 
 ### 定长值数组 `[N]T` 与 `FixedVec[T, const N: usize]`
 
@@ -191,9 +195,9 @@ pub fn resolve_display_name(nick: Option[String], email: Option[String]) -> Resu
 }
 ```
 
-### 穷尽 `match`、枚举前缀简写与条件守卫
+### 穷尽 `match`、拷贝析出与条件守卫
 
-`match` 在编译期强制执行**穷尽性检查（Exhaustiveness Check）**——只要日后给 `PaymentState` 新增一个变体，所有漏处理该分支的 `match` 都会立即给出编译错误。当目标枚举类型已知时，分支模式可直接用 `.Variant` 前缀简写，并可附加 `if` 守卫：
+`match` 在编译期强制执行**穷尽性检查（Exhaustiveness Check）**——只要日后给 `PaymentState` 新增一个变体，所有漏处理该分支的 `match` 都会立即给出编译错误。在 `LocalMut` 孤岛内部，针对可变的 `enum` 执行 `match` 统一采用**按值拷贝析出到栈槽**（绝不产生指向联合体内部的裸指针，从根源杜绝因重赋其他枚举变体导致的指针类型混淆，详见 [v1.0 规范 R4](../design/v1-modal-kernel.md)）。当目标枚举类型已知时，分支模式可直接用 `.Variant` 前缀简写，并可附加 `if` 守卫：
 
 ```keel
 @pure

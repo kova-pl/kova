@@ -121,7 +121,7 @@ pub fn parse_port_number(raw: i64) -> Result[u16, NumConvertErr] {
 
 ## 2.5 字符串 `String`、字节 `Bytes` 与受控标签模板
 
-- **`String` 与 `Bytes` 均为不可变值类型**：底层采用“**24 字节短串内联（SSO，≤ 23 字节零堆分配）+ 长串原子引用计数（ARC）不可变缓冲**”。这意味着对大报文做子串切片 `payload[10..128]` 是纯 **O(1) 零拷贝**操作，且跨协程、跨 `MemManager` 共享完全无锁内存安全。
+- **`String` 与 `Bytes` 均为 0%-RC 不可变值类型（v1.0 R3）**：底层采用 **24 字节 German 布局**——短串内联（`SSO <= 23B` 零堆分配）| 只读段静态字面量（`STATIC_LITERAL`）| 归属当前 `context.mem` 孤岛的不可变缓冲指针（`ISLAND_PTR`），**全链路零原子引用计数（0% RC）**。这样既保住了 `ArenaMgr.destroy()` 纯 O(1) 复位与 `freeze(move island)` O(1) 深度冻结，又彻底消除了多线程 RC 缓存行乒乓。若要把临时 `scratch` 孤岛中构造的含字符串 DTO 带到外层池，显式调用 `scratch.evacuate(dto)` 即可。
 - **`String` 强制维持 UTF-8 编码不变量**：`Bytes` 转 `String` 必须经过显式校验 `String.from_utf8(bytes)`（返回 `Result[String, Utf8Err]`）；若切片下标落在多字节 UTF-8 字符中间，确定性触发 `trap`。
 - **字符串插值 `f"..."` 与受控安全模板 `tag"..."`**：
 
@@ -165,7 +165,7 @@ pub fn compute_tier_rate(vip_level: u8, amount_cents: i64) -> i64 {
 
 ### 循环：`for` 与 `while`
 
-`for` 循环基于标准 `Iterator` Trait 统一驱动区间、切片、容器与生成器流，并支持 `for try` 处理流式 I/O 元素错误：
+`for` 循环基于标准 `Iterator` Trait 统一驱动区间、切片与容器（带 `version` 守卫防止边遍历边改结构），并支持 `for try` 处理流式 I/O 元素错误（复杂异步生产-消费流由无染色有栈协程 + `Channel[T]` 直接表达，v1.0 已移除 `gen fn`）：
 
 ```keel
 pub fn sum_even_squares(limit: i64) -> i64 {
@@ -181,20 +181,23 @@ pub fn sum_even_squares(limit: i64) -> i64 {
 }
 ```
 
-### 块级 LIFO `defer`（修正 Go 函数级 `defer` 痛点）
+### 确定性清理三件套：块级 `defer`、`errdefer` 与移动撤防 `using`
 
 Go 语言的 `defer` 绑定在**外层函数退出点**——如果在 `for` 循环中打开了 1000 个文件并在循环内写 `defer f.close()`，这 1000 个句柄会一直堆积到整个函数返回才关闭！
 
-Keel 明确将 `defer` 设计为**词法块级作用域（Block-Scoped LIFO）**：任何通过正常块尾、`return`、`break`、`continue`、`try` 早退或 `trap` 离开当前 `{ ... }` 的路径，都会严格按**后进先出（LIFO）**逆序执行当前块已注册的 `defer`：
+Keel 明确将清理机制设计为**词法块级 LIFO**，并在 v1.0（R6）提供正交协同的三件套（v0.2 当前已实装块级 `defer`，`using` 与 `errdefer` 属 v1.0 锁定语法）：
+
+1. **`defer { ... }`**（无条件退出清理）：任何通过正常块尾、`return`、`break`、`continue`、`try` 早退或 `trap` 离开当前 `{ ... }` 的路径，均按 LIFO 逆序执行。
+2. **`errdefer { ... }`**（仅异常/失败路径回滚）：仅当作用域经由 `Err`、任务取消或受控 `trap` 非正常退出时执行，彻底消灭事务与多步初始化中易漏写的状态标志样板。
+3. **`using x = expr`**（移动撤防线性槽位）：绑定 `@unique` 句柄资源（如文件、连接、临时 `ArenaMgr`）；若控制流在作用域结束前未移走 `x`，出块自动调用清理；**一旦执行 `move x`（如返回新打开的连接），编译器自动撤防该清理槽位**，零分支漏关、零 double-free！
 
 ```keel
 pub fn process_batches(paths: []String) -> Result[usize, IoErr] {
     let mut total_bytes: usize = 0
 
     for path in paths {
-        // 每轮循环结束离开 for 块体时，立即执行此处的 defer 关闭文件，绝不跨轮堆积句柄！
-        let mut file = try std.fs.open(path)
-        defer { file.close() catch |_| {} }
+        // 每轮循环结束离开 for 块体时，立即执行清理关闭文件，绝不跨轮堆积句柄！
+        using mut file = try std.fs.open(path) // v0.2 等价写法：let mut file = ...; defer { file.close() catch |_| {} }
 
         let data = try std.io.read_all_bounded(mut file, max_bytes: 1.mb)
         total_bytes += data.len()
@@ -202,11 +205,19 @@ pub fn process_batches(paths: []String) -> Result[usize, IoErr] {
 
     return Ok(total_bytes)
 }
+
+pub fn open_and_handshake(addr: String) -> Result[TcpStream, IoErr] {
+    using mut conn = try TcpStream.connect(addr)
+    // 若 handshake 失败返回 Err，`using` 自动关闭 conn；
+    try perform_handshake(mut conn)
+    // 若成功执行到此处，`move conn` 自动撤防 `using` 槽位，完好移交所有权给调用方！
+    return Ok(move conn)
+}
 ```
 
-**`defer` 的四条黄金安全契约**（编译器静态强校验）：
+**清理机制的四条黄金安全契约**（编译器静态强校验，底层挂接至纤程级 `cleanup_top` 用户态清理链）：
 
-1. **退出点延迟借用**：声明 `defer { tx.abort_if_uncommitted() catch |_| {} }` 那一行**不会**提前锁死 `tx` 的可变借用——你在后续业务代码中依然可以正常调用 `tx.exec(...)` 和 `tx.commit()`，仅静态禁止在退出块前把 `tx` 彻底 `move` 走。
-2. **禁止在 `defer` 内 `try` 跳出或吞掉未处理 `Result`**：清理失败必须在 `defer` 块内显式 `catch |_| {}` 处理，防止掩盖主业务错误或跳过排在后面的其他 `defer`。
-3. **不引入冗余 `errdefer`**：事务回滚或临时文件清理统一采用幂等状态机方法（如 `tx.abort_if_uncommitted()`：若已 `commit()` 则空操作返回，未提交则执行回滚）。
-4. **取消态收尾保护**：当父任务因 `deadline` 超时取消触发 `defer` 时，`File.close()`、`TcpStream.close()` 等系统资源释放原语自动走运行时受控收尾预算（等价 `.shielded`），确保超时后依然可靠归还操作系统句柄。
+1. **退出点延迟借用**：声明 `defer` / `errdefer` 那一行**不会**提前锁死变量的 `mut` 借用——后续业务代码可正常修改该变量。
+2. **禁止在 `defer` / `errdefer` 内 `try` 跳出或吞掉未处理 `Result`**：清理失败必须在块内显式 `catch |_| {}` 处理，防止掩盖主业务错误或跳过排在后面的其他清理器。
+3. **`using` 消除 `defer` 与 `move` 冲突**：凡“半路失败要释放、最后成功要 `move` 返回”的 `@unique` 资源，首选 `using` 或 `errdefer`。
+4. **取消态收尾保护**：当父任务因 `deadline` 超时触发粘滞取消时，`File.close()`、`TcpStream.close()` 等关闭原语通过 `with_cancel_shield` 受控收尾预算可靠归还系统句柄。
