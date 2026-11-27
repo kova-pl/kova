@@ -143,8 +143,31 @@ public:
     [[nodiscard]] uint64_t generation() const;
 
 private:
+    friend class DevPreviewServer;
     struct Impl;
     std::shared_ptr<Impl> impl_;
+};
+
+struct DevPreviewOptions {
+    // Defaults to the lowest cached view ID. Set this for a specific entry view.
+    std::optional<uint64_t> root_view_id;
+    // Resolve this from the toolchain's std directory when running outside the repo.
+    std::filesystem::path resume_module = "std/wasm/loader/keel-ui-resume.mjs";
+};
+
+class DevPreviewServer {
+public:
+    explicit DevPreviewServer(DevPatchEngine& engine, DevPreviewOptions options = {});
+    ~DevPreviewServer();
+
+    // Listen on 127.0.0.1. Port 0 lets the OS pick an available port.
+    uint16_t start(uint16_t port = 0);
+    void stop() noexcept;
+    [[nodiscard]] uint16_t port() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace keel::dev

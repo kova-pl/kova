@@ -1,10 +1,29 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "Ws2_32.lib")
+#endif
+#else
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #include "keel/dev/dev_daemon.hpp"
 #include "keel/common/sha256.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -12,6 +31,7 @@
 #include <set>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace keel::dev {
@@ -532,6 +552,25 @@ bool layout_matches(const ViewHirUnit& before, const ViewHirUnit& after) {
            before.state_layout_fingerprint == after.state_layout_fingerprint;
 }
 
+constexpr size_t preview_event_history = 32;
+
+std::shared_ptr<const std::string> preview_event(uint64_t generation, const DevHotPatch* patch) {
+    auto fields = JsonValue::Object{{"generation", JsonValue::integer(generation)}};
+    std::string_view name = "preview_reset";
+    if (patch) {
+        name = "fast_refresh_path0";
+        JsonValue::Array ids;
+        for (const auto& view : patch->dirty_views)
+            ids.push_back(JsonValue::string(std::to_string(view.view_id)));
+        fields.emplace_back("dirty_views", JsonValue::array(std::move(ids)));
+        fields.emplace_back("kview_url", JsonValue::string("/patch.kview"));
+    }
+    std::string message = "id: " + std::to_string(generation) + "\nevent: ";
+    message += name;
+    message += "\ndata: " + JsonValue::object(std::move(fields)).serialize() + "\n\n";
+    return std::make_shared<const std::string>(std::move(message));
+}
+
 uint32_t telemetry_ms(double elapsed) {
     return static_cast<uint32_t>(std::min(elapsed, double{std::numeric_limits<uint32_t>::max()}));
 }
@@ -554,6 +593,8 @@ struct DevPatchEngine::Impl {
 
     // One writer runs poll/compile and readers borrow published outputs.
     mutable std::mutex publication;
+    std::condition_variable publication_changed;
+    std::array<std::shared_ptr<const std::string>, preview_event_history> events;
     ViewCache views;
     uint64_t generation = 0;
     std::shared_ptr<const DevHotPatch> latest_patch;
@@ -663,17 +704,21 @@ DevRefreshResult DevPatchEngine::refresh() {
     }
 
     auto patch = std::make_shared<DevHotPatch>();
+    patch->generation = state.generation + 1;
     patch->dirty_views.reserve(changed.size());
     for (const auto& [id, entry] : changed) patch->dirty_views.push_back({id, entry.output});
+    auto event = preview_event(patch->generation, patch.get());
     {
         const std::lock_guard lock(state.publication);
         for (auto& [id, entry] : changed) state.views.find(id)->second = std::move(entry);
         if (artifacts) state.artifacts.swap(*artifacts);
         state.watcher.accept();
-        patch->generation = ++state.generation;
+        state.generation = patch->generation;
+        state.events[state.generation % preview_event_history] = std::move(event);
         patch->elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         state.latest_patch = patch;
     }
+    state.publication_changed.notify_all();
 
     if (state.options.isolation)
         state.options.isolation->on_generation_published(patch->generation, FastRefreshPath::Path0,
@@ -690,17 +735,20 @@ void DevPatchEngine::complete_compiled_refresh(std::span<const DevViewInput> hos
     Candidates candidates;
     for (const auto& input : host_views) add_candidate(candidates, input, input.unit.module);
     auto views = build_views(candidates, {}, state.options);
-    uint64_t generation;
+    const auto generation = state.generation + 1;
+    auto event = preview_event(generation, nullptr);
     {
         const std::lock_guard lock(state.publication);
         state.views.swap(views);
         if (state.planned_artifacts) state.artifacts.swap(*state.planned_artifacts);
         state.watcher.accept();
         state.latest_patch.reset();
-        generation = ++state.generation;
+        state.generation = generation;
+        state.events[generation % preview_event_history] = std::move(event);
         state.compiled_path.reset();
         state.planned_artifacts.reset();
     }
+    state.publication_changed.notify_all();
     if (state.options.isolation) {
         const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - state.compiled_start).count();
         state.options.isolation->on_generation_published(generation,
@@ -721,5 +769,540 @@ uint64_t DevPatchEngine::generation() const {
     const std::lock_guard lock(state.publication);
     return state.generation;
 }
+
+namespace {
+
+#ifdef _WIN32
+using SocketHandle = SOCKET;
+using SocketLength = int;
+constexpr SocketHandle invalid_socket = INVALID_SOCKET;
+
+class SocketRuntime {
+public:
+    SocketRuntime() {
+        WSADATA data{};
+        const int error = WSAStartup(MAKEWORD(2, 2), &data);
+        if (error) throw std::system_error(error, std::system_category(), "WSAStartup");
+    }
+    ~SocketRuntime() { WSACleanup(); }
+};
+
+int socket_error() { return WSAGetLastError(); }
+bool retryable_socket_error(int error) { return error == WSAEWOULDBLOCK || error == WSAEINTR; }
+void close_socket(SocketHandle handle) { closesocket(handle); }
+bool set_nonblocking(SocketHandle handle) {
+    unsigned long enabled = 1;
+    return ioctlsocket(handle, FIONBIO, &enabled) == 0;
+}
+#else
+using SocketHandle = int;
+using SocketLength = socklen_t;
+constexpr SocketHandle invalid_socket = -1;
+
+int socket_error() { return errno; }
+bool retryable_socket_error(int error) {
+    return error == EAGAIN || error == EWOULDBLOCK || error == EINTR;
+}
+void close_socket(SocketHandle handle) { close(handle); }
+bool set_nonblocking(SocketHandle handle) {
+    const int flags = fcntl(handle, F_GETFL);
+    if (flags == -1 || fcntl(handle, F_SETFL, flags | O_NONBLOCK) == -1) return false;
+#ifdef SO_NOSIGPIPE
+    const int enabled = 1;
+    if (setsockopt(handle, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) == -1) return false;
+#endif
+    return fcntl(handle, F_SETFD, FD_CLOEXEC) != -1;
+}
+#endif
+
+[[noreturn]] void throw_socket_error(const char* operation) {
+    throw std::system_error(socket_error(), std::system_category(), operation);
+}
+
+class Socket {
+public:
+    explicit Socket(SocketHandle handle = invalid_socket) : handle_(handle) {}
+    Socket(Socket&& other) noexcept : handle_(std::exchange(other.handle_, invalid_socket)) {}
+    Socket& operator=(Socket&& other) noexcept {
+        reset();
+        handle_ = std::exchange(other.handle_, invalid_socket);
+        return *this;
+    }
+    ~Socket() { reset(); }
+
+    void reset() noexcept {
+        if (handle_ != invalid_socket) close_socket(std::exchange(handle_, invalid_socket));
+    }
+
+    [[nodiscard]] SocketHandle get() const noexcept { return handle_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return handle_ != invalid_socket; }
+
+private:
+    SocketHandle handle_;
+};
+
+bool wait_socket(SocketHandle handle, short event) {
+#ifdef _WIN32
+    WSAPOLLFD descriptor{handle, event, 0};
+    const int ready = WSAPoll(&descriptor, 1, 50);
+#else
+    pollfd descriptor{handle, event, 0};
+    const int ready = poll(&descriptor, 1, 50);
+#endif
+    if (ready < 0 && !retryable_socket_error(socket_error())) throw_socket_error("poll preview socket");
+    return ready > 0;
+}
+
+bool send_all(SocketHandle client, std::string_view bytes, const std::atomic<bool>& stopping) {
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+#ifdef MSG_NOSIGNAL
+    constexpr int flags = MSG_NOSIGNAL;
+#else
+    constexpr int flags = 0;
+#endif
+    while (!bytes.empty() && !stopping && Clock::now() < deadline) {
+        const int size = static_cast<int>(std::min<size_t>(bytes.size(), 64 * 1024));
+        const auto sent = send(client, bytes.data(), size, flags);
+        if (sent > 0) {
+            bytes.remove_prefix(static_cast<size_t>(sent));
+            continue;
+        }
+        if (sent == 0 || !retryable_socket_error(socket_error())) return false;
+        (void)wait_socket(client, POLLOUT);
+    }
+    return bytes.empty();
+}
+
+std::string read_request(SocketHandle client, const std::atomic<bool>& stopping) {
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    constexpr size_t header_limit = 8192;
+    std::string request;
+    char buffer[1024];
+    while (!stopping && Clock::now() < deadline && request.size() < header_limit) {
+        if (!wait_socket(client, POLLIN)) continue;
+        const auto received = recv(client, buffer, sizeof(buffer), 0);
+        if (received < 0 && retryable_socket_error(socket_error())) continue;
+        if (received <= 0) break;
+        request.append(buffer, static_cast<size_t>(received));
+        const auto end = request.find("\r\n\r\n");
+        if (end != std::string::npos && end + 4 <= header_limit) {
+            request.resize(end + 4);
+            return request;
+        }
+    }
+    return {};
+}
+
+std::string_view take_line(std::string_view& text) {
+    const auto end = text.find("\r\n");
+    const auto line = text.substr(0, end);
+    text.remove_prefix(end == text.npos ? text.size() : end + 2);
+    return line;
+}
+
+bool header_is(std::string_view header, std::string_view lowercase) {
+    return std::ranges::equal(header, lowercase, [](char c, char expected) {
+        return (c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c) == expected;
+    });
+}
+
+std::optional<uint64_t> parse_decimal(std::string_view text) {
+    if (text.empty()) return std::nullopt;
+    uint64_t value = 0;
+    const auto* end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) return std::nullopt;
+    return value;
+}
+
+struct Request {
+    std::string_view path;
+    std::string_view query;
+    std::optional<uint64_t> last_event;
+};
+
+std::optional<Request> parse_request(std::string_view text, uint16_t port) {
+    auto line = take_line(text);
+    if (!line.starts_with("GET ")) return std::nullopt;
+    line.remove_prefix(4);
+    const auto space = line.find(' ');
+    if (space == line.npos) return std::nullopt;
+    const auto version = line.substr(space + 1);
+    if (version != "HTTP/1.1" && version != "HTTP/1.0") return std::nullopt;
+    const auto target = line.substr(0, space);
+    if (!target.starts_with('/')) return std::nullopt;
+    const auto query = target.find('?');
+    Request request{target.substr(0, query), query == target.npos ? std::string_view{} : target.substr(query + 1),
+                    std::nullopt};
+    bool has_host = false;
+    while (!(line = take_line(text)).empty()) {
+        const auto colon = line.find(':');
+        if (colon == line.npos) return std::nullopt;
+        const auto name = line.substr(0, colon);
+        auto value = line.substr(colon + 1);
+        const auto start = value.find_first_not_of(" \t");
+        if (start != value.npos) value = value.substr(start, value.find_last_not_of(" \t") - start + 1);
+        if (header_is(name, "host")) {
+            if (has_host || (value != "127.0.0.1" && value != "localhost" &&
+                value != "127.0.0.1:" + std::to_string(port) &&
+                value != "localhost:" + std::to_string(port))) return std::nullopt;
+            has_host = true;
+        } else if (header_is(name, "last-event-id")) {
+            if (request.last_event) return std::nullopt;
+            request.last_event = parse_decimal(value);
+            if (!request.last_event) return std::nullopt;
+        }
+    }
+    if (version == "HTTP/1.1" && !has_host) return std::nullopt;
+    return request;
+}
+
+void respond(SocketHandle client, std::string_view status, std::string_view type, std::string_view body,
+             const std::atomic<bool>& stopping, std::optional<uint64_t> generation = std::nullopt) {
+    std::string header = "HTTP/1.1 ";
+    header += status;
+    header += "\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Type: ";
+    header += type;
+    header += "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+    if (generation) header += "X-Keel-Generation: " + std::to_string(*generation) + "\r\n";
+    header += "\r\n";
+    if (send_all(client, header, stopping)) (void)send_all(client, body, stopping);
+}
+
+using PreviewViews = std::map<uint64_t, std::shared_ptr<const DevCachedView>>;
+
+void append_preview_html(std::string& page, const PreviewViews& views, uint64_t id,
+                         std::set<uint64_t>& ancestors) {
+    const auto view = views.find(id);
+    if (view == views.end() || ancestors.size() >= kMaxViewDepth || !ancestors.insert(id).second) return;
+    std::string_view html = view->second->ssr_html;
+    for (auto marker = html.find(child_marker); marker != html.npos; marker = html.find(child_marker)) {
+        const auto end = html.find("-->", marker + child_marker.size());
+        if (end == html.npos) break;
+        const auto start = marker + child_marker.size();
+        const auto child_id = parse_decimal(html.substr(start, end - start));
+        if (!child_id) break;
+        page += html.substr(0, marker);
+        append_preview_html(page, views, *child_id, ancestors);
+        html.remove_prefix(end + 3);
+    }
+    page += html;
+    ancestors.erase(id);
+}
+
+constexpr std::string_view browser_hook = R"JS(
+<script type="module">
+import { dispose, resumeKeelRoot } from '/keel-ui-resume.mjs';
+const root = document.getElementById('keel-dev-root');
+const css = document.getElementById('keel-dev-css');
+let resumed = resumeKeelRoot(root);
+const events = new EventSource('/events?generation=' + root.dataset.generation);
+let pending;
+let refreshing = false;
+
+function sameKind(a, b) {
+    return a.nodeType === b.nodeType && a.localName === b.localName &&
+        a.getAttribute?.('data-keel-node') === b.getAttribute?.('data-keel-node');
+}
+
+function sync(current, incoming) {
+    if (current.isEqualNode(incoming)) return;
+    if (current.nodeType !== Node.ELEMENT_NODE) {
+        current.nodeValue = incoming.nodeValue;
+        return;
+    }
+    for (const {name} of Array.from(current.attributes)) {
+        if (!incoming.hasAttribute(name)) current.removeAttribute(name);
+    }
+    for (const {name, value} of incoming.attributes) {
+        if (current.getAttribute(name) !== value) current.setAttribute(name, value);
+    }
+
+    let child = current.firstChild;
+    for (const next of incoming.childNodes) {
+        if (child && sameKind(child, next)) {
+            sync(child, next);
+            child = child.nextSibling;
+        } else {
+            let match = child?.nextSibling;
+            while (match && !match.isEqualNode(next) &&
+                !(next.hasAttribute?.('data-keel-node') && sameKind(match, next))) match = match.nextSibling;
+            current.insertBefore(match ?? next.cloneNode(true), child);
+            if (match) sync(match, next);
+        }
+    }
+    while (child) {
+        const after = child.nextSibling;
+        child.remove();
+        child = after;
+    }
+}
+
+async function refresh(event) {
+    pending = JSON.parse(event.data);
+    if (refreshing) return;
+    refreshing = true;
+    try {
+        while (pending) {
+            const detail = pending;
+            pending = undefined;
+            const response = await fetch('/');
+            if (!response.ok) throw new Error('preview HTTP ' + response.status);
+            const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+            const updated = page.getElementById(root.id);
+            if (updated.dataset.generation !== root.dataset.generation) {
+                const focused = document.activeElement;
+                const selection = focused?.selectionStart != null
+                    ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
+                css.textContent = page.getElementById(css.id).textContent;
+                sync(root, updated);
+                if (root.contains(focused)) {
+                    if (document.activeElement !== focused) focused.focus({preventScroll: true});
+                    if (selection && focused.selectionStart != null) focused.setSelectionRange(...selection);
+                }
+                dispose(resumed);
+                resumed = resumeKeelRoot(root);
+            }
+            root.dispatchEvent(new CustomEvent('keel:hot-patch', {detail}));
+        }
+    } catch (error) {
+        console.error(error);
+    } finally {
+        refreshing = false;
+    }
+}
+events.addEventListener('fast_refresh_path0', refresh);
+events.addEventListener('preview_reset', refresh);
+</script>
+)JS";
+
+} // namespace
+
+struct DevPreviewServer::Impl {
+    Impl(std::shared_ptr<DevPatchEngine::Impl> engine, DevPreviewOptions options)
+        : engine(std::move(engine)), options(std::move(options)) {}
+
+    struct Client {
+        std::atomic<bool> done = false;
+        std::jthread thread;
+    };
+
+#ifdef _WIN32
+    SocketRuntime socket_runtime;
+#endif
+    std::shared_ptr<DevPatchEngine::Impl> engine;
+    DevPreviewOptions options;
+    std::string resume_module;
+    Socket listener;
+    std::atomic<bool> stopping = false;
+    std::jthread acceptor;
+    std::vector<std::unique_ptr<Client>> clients;
+    uint16_t port = 0;
+
+    void serve_events(SocketHandle socket, std::optional<uint64_t> since) {
+        auto& state = *engine;
+        std::unique_lock lock(state.publication);
+        auto seen = since.value_or(state.generation);
+        lock.unlock();
+        if (!send_all(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                              "Cache-Control: no-store\r\nConnection: close\r\n\r\n: connected\n\n",
+                      stopping)) return;
+        lock.lock();
+
+        while (!stopping) {
+            const auto updated = state.publication_changed.wait_for(lock, std::chrono::seconds(15), [&] {
+                return stopping || seen != state.generation;
+            });
+            if (stopping) return;
+            std::shared_ptr<const std::string> event;
+            if (updated) {
+                if (seen > state.generation || state.generation - seen > preview_event_history) {
+                    seen = state.generation;
+                    event = preview_event(seen, nullptr);
+                } else {
+                    event = state.events[++seen % preview_event_history];
+                    if (!event) {
+                        seen = state.generation;
+                        event = preview_event(seen, nullptr);
+                    }
+                }
+            }
+            lock.unlock();
+            if (!send_all(socket, event ? std::string_view(*event) : ": heartbeat\n\n", stopping)) return;
+            lock.lock();
+        }
+    }
+
+    void serve(SocketHandle socket) {
+        const auto bytes = read_request(socket, stopping);
+        if (bytes.empty()) return;
+        const auto request = parse_request(bytes, port);
+        constexpr auto plain = "text/plain; charset=utf-8";
+        if (!request) {
+            respond(socket, "400 Bad Request", plain, "Invalid preview request\n", stopping);
+            return;
+        }
+        const auto& [path, query, last_event] = *request;
+        if (path == "/events") {
+            auto since = last_event;
+            if (!query.empty()) {
+                const auto generation = query.starts_with("generation=") ? parse_decimal(query.substr(11)) : std::nullopt;
+                if (!generation) {
+                    respond(socket, "400 Bad Request", plain, "Invalid preview generation\n", stopping);
+                    return;
+                }
+                if (!since) since = generation;
+            }
+            serve_events(socket, since);
+            return;
+        }
+        if (path == "/keel-ui-resume.mjs" && query.empty()) {
+            respond(socket, "200 OK", "text/javascript; charset=utf-8", resume_module, stopping);
+            return;
+        }
+        if (path == "/patch.kview") {
+            std::optional<uint64_t> id;
+            if (!query.empty()) {
+                if (query.starts_with("view_id=")) id = parse_decimal(query.substr(8));
+                if (!id) {
+                    respond(socket, "400 Bad Request", plain, "Invalid view ID\n", stopping);
+                    return;
+                }
+            }
+            uint64_t generation;
+            std::shared_ptr<const DevCachedView> output;
+            {
+                const std::lock_guard lock(engine->publication);
+                generation = engine->generation;
+                if (!id && engine->latest_patch) id = engine->latest_patch->dirty_views.front().view_id;
+                if (!id) id = options.root_view_id;
+                if (!id && !engine->views.empty()) id = engine->views.begin()->first;
+                if (id) {
+                    const auto view = engine->views.find(*id);
+                    if (view != engine->views.end()) output = view->second.output;
+                }
+            }
+            if (!output) {
+                respond(socket, "404 Not Found", plain, "View unavailable\n", stopping);
+                return;
+            }
+            const auto& wire = output->kview_bytes;
+            respond(socket, "200 OK", "application/octet-stream",
+                    {reinterpret_cast<const char*>(wire.data()), wire.size()}, stopping, generation);
+            return;
+        }
+        if ((path == "/" || path == "/app.css") && query.empty()) {
+            PreviewViews views;
+            uint64_t generation;
+            {
+                const std::lock_guard lock(engine->publication);
+                generation = engine->generation;
+                for (const auto& [id, entry] : engine->views) views.emplace(id, entry.output);
+            }
+            std::string css;
+            for (const auto& [id, output] : views) css += output->atomic_css;
+            if (path == "/app.css") {
+                respond(socket, "200 OK", "text/css; charset=utf-8", css, stopping, generation);
+                return;
+            }
+
+            std::string page = "<!doctype html><html><head><meta charset=\"utf-8\">"
+                               "<title>Keel Preview</title><style id=\"keel-dev-css\">";
+            page += css;
+            page += "</style></head><body><div id=\"keel-dev-root\" data-generation=\"";
+            page += std::to_string(generation) + "\">";
+            std::set<uint64_t> ancestors;
+            if (!views.empty())
+                append_preview_html(page, views, options.root_view_id.value_or(views.begin()->first), ancestors);
+            page += "</div>";
+            page += browser_hook;
+            page += "</body></html>";
+            respond(socket, "200 OK", "text/html; charset=utf-8", page, stopping, generation);
+            return;
+        }
+        respond(socket, "404 Not Found", plain, "Preview route not found\n", stopping);
+    }
+
+    void accept_connections() {
+        constexpr size_t client_limit = 32;
+        while (!stopping) {
+            std::erase_if(clients, [](const auto& client) { return client->done.load(); });
+            if (!wait_socket(listener.get(), POLLIN) || stopping) continue;
+            Socket socket(accept(listener.get(), nullptr, nullptr));
+            if (!socket || clients.size() == client_limit || !set_nonblocking(socket.get())) continue;
+            auto client = std::make_unique<Client>();
+            auto* status = client.get();
+            clients.push_back(std::move(client));
+            try {
+                status->thread = std::jthread([this, status, socket = std::move(socket)] {
+                    try {
+                        serve(socket.get());
+                    } catch (const std::exception&) {
+                        // A failed client request ends only its connection.
+                    }
+                    status->done = true;
+                });
+            } catch (const std::system_error&) {
+                clients.pop_back();
+            }
+        }
+    }
+};
+
+DevPreviewServer::DevPreviewServer(DevPatchEngine& engine, DevPreviewOptions options)
+    : impl_(std::make_unique<Impl>(engine.impl_, std::move(options))) {}
+
+DevPreviewServer::~DevPreviewServer() { stop(); }
+
+uint16_t DevPreviewServer::start(uint16_t port) {
+    auto& server = *impl_;
+    if (server.listener) throw std::logic_error("dev preview is already running");
+    server.resume_module = read_file(server.options.resume_module, fs::file_size(server.options.resume_module));
+    Socket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    if (!listener || !set_nonblocking(listener.get())) throw_socket_error("open preview socket");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    if (bind(listener.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        listen(listener.get(), SOMAXCONN) != 0) throw_socket_error("listen on 127.0.0.1");
+    SocketLength length = sizeof(addr);
+    if (getsockname(listener.get(), reinterpret_cast<sockaddr*>(&addr), &length) != 0)
+        throw_socket_error("query preview listen port");
+
+    server.port = ntohs(addr.sin_port);
+    server.stopping = false;
+    server.listener = std::move(listener);
+    try {
+        server.acceptor = std::jthread([&server] {
+            try {
+                server.accept_connections();
+            } catch (const std::exception&) {
+                const std::lock_guard lock(server.engine->publication);
+                server.stopping = true;
+                server.engine->publication_changed.notify_all();
+            }
+        });
+    } catch (...) {
+        stop();
+        throw;
+    }
+    return server.port;
+}
+
+void DevPreviewServer::stop() noexcept {
+    auto& server = *impl_;
+    {
+        const std::lock_guard lock(server.engine->publication);
+        server.stopping = true;
+    }
+    server.engine->publication_changed.notify_all();
+    if (server.acceptor.joinable()) server.acceptor.join();
+    server.clients.clear();
+    server.listener.reset();
+    server.port = 0;
+}
+
+uint16_t DevPreviewServer::port() const noexcept { return impl_->port; }
 
 } // namespace keel::dev

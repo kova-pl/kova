@@ -1,10 +1,24 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <io.h>
+#else
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #include "keel/dev/dev_daemon.hpp"
+#include "keel/sema/json.hpp"
 #include "keel/view_backend/kview_verifier.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <charconv>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
@@ -409,6 +423,229 @@ void test_reactive_ssr_and_atomic_publication() {
     check(result.patch->generation == 1);
 }
 
+class PreviewClient {
+public:
+    explicit PreviewClient(uint16_t port) : port_(port) {
+        socket_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#ifdef _WIN32
+        check(socket_ != INVALID_SOCKET);
+        const DWORD timeout = 2500;
+        check(setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout),
+                         sizeof(timeout)) == 0);
+#else
+        check(socket_ >= 0);
+        const timeval timeout{2, 500000};
+        check(setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+#endif
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(port);
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        check(connect(socket_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
+    }
+
+    ~PreviewClient() {
+#ifdef _WIN32
+        closesocket(socket_);
+#else
+        close(socket_);
+#endif
+    }
+
+    void get(std::string_view path, std::string_view headers = {}, std::string_view host = {}) {
+        std::string request = "GET " + std::string(path) + " HTTP/1.1\r\nHost: ";
+        request += host.empty() ? "127.0.0.1:" + std::to_string(port_) : std::string(host);
+        request += "\r\n";
+        request += headers;
+        request += "\r\n";
+        std::string_view pending = request;
+        while (!pending.empty()) {
+            const auto sent = send(socket_, pending.data(), static_cast<int>(pending.size()), 0);
+            check(sent > 0, "sending preview request failed");
+            pending.remove_prefix(static_cast<size_t>(sent));
+        }
+    }
+
+    std::string through(std::string_view delimiter) {
+        for (;;) {
+            const auto end = buffered_.find(delimiter);
+            if (end != buffered_.npos) return take(end + delimiter.size());
+            receive();
+        }
+    }
+
+    std::string body(size_t size) {
+        while (buffered_.size() < size) receive();
+        return take(size);
+    }
+
+    void expect_eof() {
+        char byte;
+        check(buffered_.empty() && recv(socket_, &byte, 1, 0) == 0, "preview socket remained open");
+    }
+
+private:
+#ifdef _WIN32
+    SOCKET socket_;
+#else
+    int socket_;
+#endif
+    uint16_t port_;
+    std::string buffered_;
+
+    void receive() {
+        char block[4096];
+        const auto received = recv(socket_, block, sizeof(block), 0);
+        check(received > 0, "timed out or disconnected while reading preview response");
+        buffered_.append(block, static_cast<size_t>(received));
+    }
+
+    std::string take(size_t count) {
+        auto taken = buffered_.substr(0, count);
+        buffered_.erase(0, count);
+        return taken;
+    }
+};
+
+struct HttpResponse {
+    std::string header;
+    std::string body;
+};
+
+HttpResponse get(uint16_t port, std::string_view path, std::string_view host = {}) {
+    PreviewClient client(port);
+    client.get(path, {}, host);
+    auto header = client.through("\r\n\r\n");
+    auto body = client.body(read_number(after(header, "Content-Length: "), 10));
+    return {std::move(header), std::move(body)};
+}
+
+void expect_event(std::string_view message, uint64_t generation, uint64_t view) {
+    check(message.starts_with("id: " + std::to_string(generation) + "\n"
+                              "event: fast_refresh_path0\n"));
+    const auto data = after(message, "data: ");
+    const auto payload = keel::sema::JsonReader(data).read();
+    check(payload.at("generation").number<uint64_t>() == generation);
+    const auto& ids = payload.at("dirty_views").items();
+    check(ids.size() == 1 && ids.front().text() == std::to_string(view));
+    check(payload.at("kview_url").text() == "/patch.kview");
+}
+
+void test_loopback_preview_and_agent_stream() {
+    TempWorkspace workspace;
+    constexpr uint64_t root_id = 1;
+    constexpr uint64_t leaf_id = (uint64_t{1} << 60) + 23;
+    const auto leaf = make_view(leaf_id, "card", 8, 0x123456ff, "initial card");
+    auto root = make_view(root_id, "shell", 4, 0x654321ff, "workspace shell");
+    root.templates.front().nodes.front().primitive = PrimitiveKind::View;
+    import_child(root, leaf, 7);
+    const fs::path leaf_path = "card/card.view_hir.json";
+    workspace.write("shell/shell.view_hir.json", serialize_view_hir_json(root));
+    workspace.write(leaf_path, serialize_view_hir_json(leaf));
+
+    const auto agent_log = workspace.root / "agent.jsonl";
+    const auto close_stream = [](std::FILE* stream) { std::fclose(stream); };
+#ifdef _WIN32
+    std::unique_ptr<std::FILE, decltype(close_stream)> stream(_wfopen(agent_log.c_str(), L"w+b"), close_stream);
+#else
+    std::unique_ptr<std::FILE, decltype(close_stream)> stream(std::fopen(agent_log.c_str(), "w+b"), close_stream);
+#endif
+    check(bool(stream), "opening the agent stream output failed");
+#ifdef _WIN32
+    AgentStreamSink agent(_fileno(stream.get()));
+#else
+    AgentStreamSink agent(fileno(stream.get()));
+#endif
+    DevIsolationController isolation(7, agent);
+    DevPatchOptions options;
+    options.isolation = &isolation;
+    DevPatchEngine engine(WorkspaceWatcher(workspace.root, {
+        {"card", {"card", "card.cgu"}}, {"shell", {"shell", "shell.cgu"}},
+    }), std::move(options));
+    engine.initialize();
+
+    DevPreviewServer server(engine);
+    const auto port = server.start(0);
+    check(port != 0 && port == server.port());
+    const auto initial = get(port, "/");
+    check(initial.header.starts_with("HTTP/1.1 200 OK\r\n"));
+    check(initial.header.find("X-Keel-Generation: 7\r\n") != initial.header.npos);
+    check(initial.body.find("workspace shell") != initial.body.npos);
+    check(initial.body.find("initial card") != initial.body.npos);
+    check(initial.body.find("<style id=\"keel-dev-css\">") != initial.body.npos);
+    check(initial.body.find("padding:8px") != initial.body.npos);
+    check(initial.body.find("from '/keel-ui-resume.mjs'") != initial.body.npos);
+    const auto module = get(port, "/keel-ui-resume.mjs");
+    check(module.header.find("Content-Type: text/javascript") != module.header.npos);
+    check(module.body.find("export function resumeKeelRoot") != module.body.npos);
+    const auto root_wire = get(port, "/patch.kview");
+    check(root_wire.body.starts_with("KVW1"));
+    const auto root_output = engine.cached_view(root_id);
+    check(std::ranges::equal(root_wire.body, root_output->kview_bytes, [](char byte, uint8_t expected) {
+        return static_cast<uint8_t>(byte) == expected;
+    }));
+    check(get(port, "/", "preview.example").header.starts_with("HTTP/1.1 400 Bad Request"));
+
+    PreviewClient first(port);
+    first.get("/events?generation=7");
+    const auto sse_header = first.through("\r\n\r\n");
+    check(sse_header.find("Content-Type: text/event-stream\r\n") != sse_header.npos);
+    check(first.through("\n\n") == ": connected\n\n");
+    PreviewClient second(port);
+    second.get("/events");
+    check(second.through("\r\n\r\n").starts_with("HTTP/1.1 200 OK"));
+    check(second.through("\n\n") == ": connected\n\n");
+
+    auto edited = make_view(leaf_id, "card", 24, 0xccddeeff, "live <card>");
+    workspace.write(leaf_path, serialize_view_hir_json(edited));
+    const auto refresh = engine.refresh();
+    check(refresh.path == DevRefreshPath::Path0 && refresh.patch->generation == 8);
+    expect_event(first.through("\n\n"), 8, leaf_id);
+    expect_event(second.through("\n\n"), 8, leaf_id);
+
+    PreviewClient reconnect(port);
+    reconnect.get("/events?generation=0", "Last-Event-ID: 7\r\n");
+    check(reconnect.through("\r\n\r\n").starts_with("HTTP/1.1 200 OK"));
+    check(reconnect.through("\n\n") == ": connected\n\n");
+    expect_event(reconnect.through("\n\n"), 8, leaf_id);
+    const auto updated = get(port, "/");
+    check(updated.body.find("live &lt;card&gt;") != updated.body.npos);
+    check(updated.body.find("workspace shell") != updated.body.npos);
+    check(updated.body.find("initial card") == updated.body.npos);
+    check(engine.cached_view(root_id) == root_output);
+    const auto css = get(port, "/app.css");
+    check(css.header.find("Content-Type: text/css") != css.header.npos);
+    check(css.body.find("color:#ccddeeff") != css.body.npos && css.body.find("padding:24px") != css.body.npos);
+    check(css.body.find("padding:8px") == css.body.npos);
+
+    const auto leaf_wire = get(port, "/patch.kview");
+    check(leaf_wire.header.find("X-Keel-Generation: 8\r\n") != leaf_wire.header.npos);
+    const auto span = std::span(reinterpret_cast<const uint8_t*>(leaf_wire.body.data()), leaf_wire.body.size());
+    const auto& patch = refresh.patch->dirty_views.front();
+    check(patch.view_id == leaf_id && std::ranges::equal(span, patch.kview_bytes()));
+    verify_wire(*patch.output, edited);
+    check(get(port, "/patch.kview?view_id=" + std::to_string(leaf_id)).body == leaf_wire.body);
+    check(get(port, "/patch.kview?view_id=1").body == root_wire.body);
+    check(get(port, "/patch.kview?view_id=999").header.starts_with("HTTP/1.1 404 Not Found"));
+
+    std::rewind(stream.get());
+    char jsonl_buffer[4096];
+    const auto length = std::fread(jsonl_buffer, 1, sizeof(jsonl_buffer), stream.get());
+    check(std::feof(stream.get()) && !std::ferror(stream.get()));
+    const std::string_view agent_jsonl(jsonl_buffer, length);
+    check(agent_jsonl.ends_with('\n') && agent_jsonl.find('\n') == agent_jsonl.size() - 1);
+    const auto event = keel::sema::JsonReader(agent_jsonl).read();
+    check(event.at("event").text() == "fast_refresh_path0");
+    check(event.at("path").text() == "path0");
+    check(event.at("generation").number<uint64_t>() == 8 && isolation.active_generation() == 8);
+
+    server.stop();
+    check(server.port() == 0);
+    first.expect_eof();
+    second.expect_eof();
+    reconnect.expect_eof();
+}
+
 } // namespace
 
 int main() {
@@ -416,4 +653,5 @@ int main() {
     test_fifty_package_path0_latency();
     test_refresh_routing_and_retry();
     test_reactive_ssr_and_atomic_publication();
+    test_loopback_preview_and_agent_stream();
 }
