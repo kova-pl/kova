@@ -771,6 +771,8 @@ verify_stage1_v02() {
     verify_stage1_v02_case check v02_neg_method_push_closure_escape.keel E0707
     verify_stage1_v02_case run v02_pos_closure_arena_placement.keel
     verify_stage1_v02_case run lang2_derive_macros.keel
+    verify_stage1_v02_case run derive_cli_demo.keel
+    verify_stage1_v02_case check derive_cli_neg.keel E0827
     verify_stage1_v02_case check v02_neg_derive_display_trait.keel E0827
     verify_stage1_v02_case check v02_neg_derive_json_field.keel E0827
     verify_stage1_v02_case check v02_neg_derive_generic.keel E0827

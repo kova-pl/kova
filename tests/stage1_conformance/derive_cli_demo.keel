@@ -1,0 +1,128 @@
+import std.cli
+import std.collections.{Vec}
+import std.text.{contains}
+
+@derive(Cli)
+@cli(name: "myapp", version: "0.2.0", about: "Production API server")
+struct ServerArgs {
+    @cli(short: "H", default_val: "127.0.0.1", env: "APP_HOST", help: "Bind address")
+    host: String,
+
+    @cli(short: "p", default_val: "8080", env: "PORT", help: "Listen port")
+    port: i64,
+
+    @cli(short: "v", count: true, help: "Increase verbosity (-v, -vv, -vvv)")
+    verbose: i64,
+
+    @cli(negatable: true, default_val: "true", help: "Enable ANSI colors (--no-color)")
+    color: bool,
+
+    @cli(default_val: "info", help: "Log level")
+    log_level: String,
+
+    @cli(short: "q", help: "Quiet mode")
+    quiet: bool,
+
+    @cli(help: "Optional timeout in seconds")
+    timeout: Option[f64],
+
+    @cli(short: "e", delimiter: ",", help: "Extra tags")
+    tags: Vec[String],
+
+    @cli(positional: true, help: "Path to config file")
+    config: String,
+}
+
+fn main() {
+    let help = ServerArgs::cli_help()
+    assert_msg(contains(help, "Usage: myapp [OPTIONS] <config>"), help)
+    assert_msg(contains(help, "--log-level"), help)
+    assert_msg(contains(help, "[env: APP_HOST]"), help)
+    assert_msg(contains(help, "[default: 8080]"), help)
+    assert_msg(contains(help, "[default: true]"), help)
+    println("help ok")
+
+    let parsed = ServerArgs::parse_cli_slice([
+        "--port", "9000", "-vvv", "--no-color", "-q", "--timeout", "2.5",
+        "-e", "a,b", "--log-level", "debug", "app.toml",
+    ]) catch |error| {
+        assert_msg(false, error.message)
+        return
+    }
+    match parsed {
+        Some(args) => {
+            assert(args.host == "127.0.0.1")
+            assert(args.port == 9000)
+            assert(args.verbose == 3)
+            assert(!args.color && args.quiet)
+            assert(args.log_level == "debug")
+            match args.timeout {
+                Some(value) => { assert(value > 2.4 && value < 2.6) },
+                None => { assert(false) },
+            }
+            assert(args.tags.len() == 2 && args.tags[0] == "a" && args.tags[1] == "b")
+            assert(args.config == "app.toml")
+            println(f"parsed port={args.port} verbose={args.verbose} color={args.color} tags={args.tags.len()} config={args.config}")
+        },
+        None => { assert(false) },
+    }
+
+    let defaults = ServerArgs::parse_cli_slice(["default.toml"]) catch |error| {
+        assert_msg(false, error.message)
+        return
+    }
+    match defaults {
+        Some(args) => {
+            assert(args.host == "127.0.0.1" && args.port == 8080)
+            assert(args.color && !args.quiet && args.verbose == 0)
+            assert(args.log_level == "info" && args.tags.len() == 0)
+            match args.timeout {
+                Some(_) => { assert(false) },
+                None => {},
+            }
+            println("defaults ok")
+        },
+        None => { assert(false) },
+    }
+
+    match ServerArgs::parse_cli_with_text(["--help"]) {
+        Ok(pair) => {
+            match pair.0 {
+                Some(_) => { assert(false) },
+                None => {},
+            }
+            assert(contains(pair.1, "myapp 0.2.0"))
+            println("help text ok")
+        },
+        _ => { assert(false) },
+    }
+    match ServerArgs::parse_cli_with_text(["--version"]) {
+        Ok(pair) => {
+            match pair.0 {
+                Some(_) => { assert(false) },
+                None => {},
+            }
+            assert(pair.1 == "myapp 0.2.0\n")
+            println("version ok")
+        },
+        _ => { assert(false) },
+    }
+    match ServerArgs::parse_cli_slice(["--version"]) {
+        Ok(None) => { println("slice version exit ok") },
+        _ => { assert(false) },
+    }
+
+    let script = ServerArgs::cli_command().completion_script(Shell.Bash)
+    assert(contains(script, "myapp"))
+    println("completion ok")
+
+    match ServerArgs::parse_cli_slice(["--prt", "9000", "app.toml"]) {
+        Ok(_) => { assert(false) },
+        Err(error) => {
+            assert(error.kind == CommandErrKind.UnknownFlag)
+            assert(error.suggestion == Some("--port"))
+            println(error.message)
+            println("suggestion: " ++ (error.suggestion orelse "none"))
+        },
+    }
+}
