@@ -1246,14 +1246,37 @@ fn snapshot_evacuate_sites(st: CompilerState) -> String {
     return "[" ++ bmeta_join(output, ",") ++ "]"
 }
 
+fn hir_modal_std_err_name(st: CompilerState, ty: i64) -> String {
+    let declaration = ivec_get(aggregate_entry(st, ty), 0)
+    if !str_eq(package_name(st, declaration), "std.err") { return "" }
+    return token_text(st, declaration)
+}
+
+fn hir_modal_resolved_variant(st: CompilerState, pos: i64, ty: i64) -> bool {
+    let file = svec_get(st.tok_files, pos)
+    let offset = token_offset(st, pos)
+    let mut i = 0
+    while i < ivec_len(st.snapshot_references) {
+        let texts = i / 8 * 5
+        if ivec_get(st.snapshot_references, i) == offset &&
+            ivec_get(st.snapshot_references, i + 7) == ty &&
+            str_eq(svec_get(st.snapshot_reference_strings, texts + 1), file) &&
+            str_eq(svec_get(st.snapshot_reference_strings, texts + 4), "variant") { return true }
+        i += 8
+    }
+    return false
+}
+
 fn hir_modal_check_trap_decide(st: CompilerState, pos: i64, sig: i64) {
     if !str_eq(token_text(st, pos), "decide") { return }
     let params = ivec_get(sig, 0)
     let result = ivec_get(sig, 6)
-    if ivec_len(params) == 3 && ivec_get(params, 2) == TY_BOOL &&
-        aggregate_kind(st, result) == AGG_ENUM && str_eq(aggregate_base_name(st, result), "TrapDecision") &&
-        hir_modal_unconditional_recovery(st.tok_kinds, st.tok_texts, ivec_get(sig, 7)) {
-        report_error_at(st, pos, "E1902", "ErrorManager.decide cannot unconditionally Continue or Recover while holding a shared lock")
+    if ivec_len(params) == 3 && ivec_get(params, 2) == TY_BOOL && aggregate_kind(st, result) == AGG_ENUM &&
+        str_eq(hir_modal_std_err_name(st, result), "TrapDecision") {
+        let variant = hir_modal_unconditional_recovery(st.tok_kinds, st.tok_texts, ivec_get(sig, 7))
+        if variant >= 0 && hir_modal_resolved_variant(st, variant, result) {
+            report_error_at(st, pos, "E1902", "ErrorManager.decide cannot unconditionally return IsolateTask while holding a shared lock")
+        }
     }
 }
 
@@ -1261,8 +1284,10 @@ fn hir_modal_check_trap_decisions(st: CompilerState) {
     let mut i = 0
     while i < ivec_len(st.trait_implementations) {
         let impl_entry = ivec_get(st.trait_implementations, i)
-        let name = aggregate_base_name(st, ivec_get(impl_entry, 1))
-        if ivec_get(impl_entry, 8) == 0 && (str_eq(name, "ErrorManager") || str_eq(name, "ErrorManagerV1")) {
+        let trait_ty = ivec_get(impl_entry, 1)
+        let name = hir_modal_std_err_name(st, trait_ty)
+        if ivec_get(impl_entry, 8) == 0 && aggregate_kind(st, trait_ty) == AGG_TRAIT &&
+            (str_eq(name, "ErrorManager") || str_eq(name, "ErrorManagerV1")) {
             let methods = ivec_get(impl_entry, 3)
             let mut j = 0
             while j < ivec_len(methods) {

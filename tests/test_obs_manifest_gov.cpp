@@ -165,7 +165,7 @@ void test_governance() {
         GovArtifactChange{"keel.perf-lock.json", perf, relaxed_perf},
         GovArtifactChange{"app.bmeta", bmeta, relaxed_bmeta},
     };
-    std::array trap_paths{TrapHandlerPath{"decide", "Continue", true, {"kind", "message", "pcs"}}};
+    std::array trap_paths{TrapHandlerPath{"decide", "IsolateTask", true, {"kind", "message", "pcs"}}};
     const auto fixture = [](std::string_view output, int timeouts, bool cancelled, bool clean) {
         return "{\"semantic_output_sha256\":\"" + keel::sema::content_hash(output) +
             "\",\"expected_error_buckets\":{\"timeout\":" + std::to_string(timeouts) +
@@ -213,9 +213,15 @@ void test_governance() {
     acks[3].scope = "app.bmeta:app::hot";
     check(count("E1901") == 0 && count("E1904") == 0);
     check(count("E1902") == 3 && count("E1903") == 1);
-    trap_paths[0] = {"decide", "Recover", std::nullopt,
+    trap_paths[0] = {"decide", "IsolateTask", std::nullopt,
                      {"kind", "message", "pcs", "pc_count", "holding_shared_lock"}};
     check(count("E1902") == 1);
+    for (const auto decision : {"AbortProcess", "PoisonAndAbort"}) {
+        trap_paths[0].decision = decision;
+        trap_paths[0].holding_shared_lock = true;
+        check(count("E1902") == 0);
+    }
+    trap_paths[0].decision = "IsolateTask";
     trap_paths[0].holding_shared_lock = false;
     for (const auto& changed : {fixture("other", 3, true, true), fixture("complete", 0, true, true),
                                 fixture("complete", 3, false, true), fixture("complete", 3, true, false)}) {
@@ -238,7 +244,7 @@ void test_governance() {
     check(count("E1901") == 2 && count("E1904") == 2);
 }
 
-void test_profile_cli(const std::filesystem::path& compiler, const std::filesystem::path& coro_fixture) {
+void test_cli(const std::filesystem::path& compiler, const std::filesystem::path& coro_fixture) {
     namespace fs = std::filesystem;
     namespace driver = keel::driver::detail;
     using keel::sema::JsonReader;
@@ -260,6 +266,43 @@ void test_profile_cli(const std::filesystem::path& compiler, const std::filesyst
         output.close();
         check(static_cast<bool>(output));
     };
+    write("local_trap.keel", R"(package local_trap
+enum TrapDecision { Continue }
+trait ErrorManagerV1 {
+    @no_suspend
+    fn decide(self, info: i64, holding_shared_lock: bool) -> TrapDecision
+}
+struct Policy {}
+impl ErrorManagerV1 for Policy {
+    @no_suspend
+    fn decide(self, info: i64, holding_shared_lock: bool) -> TrapDecision { TrapDecision.Continue }
+}
+)");
+    constexpr std::string_view standard_trap = R"(package standard_trap
+import std.err.{ErrorManagerV1, TrapDecision, TrapInfo}
+type Decision = TrapDecision
+struct Policy {}
+impl ErrorManagerV1 for Policy {
+    @no_suspend
+    pub fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> Decision {
+)";
+    write("unsafe_trap.keel", std::string(standard_trap) + "        return TrapDecision.IsolateTask\n    }\n}\n");
+    write("alias_trap.keel", std::string(standard_trap) + "        Decision.IsolateTask\n    }\n}\n");
+    write("guarded_trap.keel", std::string(standard_trap) +
+        "        if holding_shared_lock { return .PoisonAndAbort }\n        return .IsolateTask\n    }\n}\n");
+    for (const auto flag : {"--emit-sema-json", "--json"}) {
+        for (const auto& [file, unsafe] : {std::pair{"local_trap.keel", false}, {"guarded_trap.keel", false},
+                                          {"unsafe_trap.keel", true}, {"alias_trap.keel", true}}) {
+            const auto result = driver::run_process(compiler.string(), {"check", file, flag}, root.string());
+            if (result.status != int(unsafe)) std::cerr << result.out << result.err;
+            check(result.status == int(unsafe));
+            const auto doc = JsonReader(result.out).read();
+            check(std::ranges::count_if(doc.at("diagnostics").items(), [](const auto& diagnostic) {
+                return diagnostic.at("code").text() == "E1902";
+            }) == int(unsafe));
+        }
+    }
+
     write("keel.mod", ".{name: \"app\"}\n");
     write("src/main.keel", R"(package app.main
 
@@ -383,5 +426,5 @@ int main(int argc, char** argv) {
     test_manifest();
     test_perf_lock();
     test_governance();
-    test_profile_cli(std::filesystem::absolute(argv[1]), argv[2]);
+    test_cli(std::filesystem::absolute(argv[1]), argv[2]);
 }
