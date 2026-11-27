@@ -1243,8 +1243,8 @@ int64_t keel_fs_os_rename(int64_t fs, const char* from, const char* to) {
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               OSFS_NT_OPEN, OSFS_NT_OPEN_REPARSE, &file, &is_dir);
         if (result == KEEL_IO_OK) {
-            result = osfs_replace(source_walk.root, file, target_walk.parent, target_walk.leaf,
-                                  NULL, NULL);
+            result = osfs_replace(source_walk.root, file, target_walk.parent, NULL, NULL,
+                                  target_walk.leaf);
             osfs_close(file);
         }
 #else

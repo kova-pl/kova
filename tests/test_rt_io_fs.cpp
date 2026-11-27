@@ -1485,16 +1485,16 @@ void test_fs_os_scalars_and_scoped_strings() {
     require(keel_fs_os_exists(fs, "missing") == 0 && keel_fs_os_is_file(fs, "missing") == 0,
             "missing entries are absent");
     require(keel_fs_os_mkdir_all(fs, "nested") == KEEL_IO_OK &&
-                keel_fs_os_write_atomic(fs, "nested/a.txt", "hello") == KEEL_IO_OK,
+                keel_fs_os_write_atomic(fs, "a.txt", "hello") == KEEL_IO_OK &&
+                keel_fs_os_write_atomic(fs, "nested/b.txt", "old") == KEEL_IO_OK,
             "create scalar filesystem entries");
     require(keel_fs_os_exists(fs, "nested") == 1 && keel_fs_os_is_dir(fs, "nested") == 1 &&
-                keel_fs_os_exists(fs, "nested/a.txt") == 1 &&
-                keel_fs_os_is_file(fs, "nested/a.txt") == 1 &&
-                keel_fs_os_is_dir(fs, "nested/a.txt") == 0,
+                keel_fs_os_exists(fs, "a.txt") == 1 && keel_fs_os_is_file(fs, "a.txt") == 1 &&
+                keel_fs_os_is_dir(fs, "a.txt") == 0,
             "scalar existence and type probes agree");
-    require(keel_fs_os_rename(fs, "nested/a.txt", "nested/b.txt") == KEEL_IO_OK &&
-                !keel_fs_os_exists(fs, "nested/a.txt") && keel_fs_os_is_file(fs, "nested/b.txt"),
-            "scalar rename moves the entry");
+    require(keel_fs_os_rename(fs, "a.txt", "nested/b.txt") == KEEL_IO_OK &&
+                !keel_fs_os_exists(fs, "a.txt") && keel_fs_os_is_file(fs, "nested/b.txt"),
+            "scalar rename replaces the named destination in another directory");
 
     auto* arena = static_cast<keel_chunk_mgr_t*>(keel_arena_create(KEEL_CHUNK_SIZE));
     keel_mem_push(arena);
