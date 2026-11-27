@@ -389,12 +389,15 @@ const fs = require("node:fs");
         assert.equal(poll(), 1);
         assert.equal(word(slot), continuation);
         assert.equal(poll(), 0);
-        assert.equal(word(slot), 0);
+        assert.equal(word(slot), 1);
+        assert.equal(word(slot + 4), 42);
+        assert.equal(poll(), 0);
         assert.equal(word(slot + 4), 42);
         assert.equal(allocations, 2);
         assert.equal(frees, 2);
         assert.equal(wakes, 2);
 
+        memory().setUint32(slot, 0, true);
         assert.equal(poll(), 1);
         env.keel_sl_coro_destroy(word(slot));
         memory().setUint32(slot, 0, true);
