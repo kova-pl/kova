@@ -3203,7 +3203,8 @@ void test_modal_activations() {
 
     for (const auto& [fixture, code] : std::vector<std::pair<std::string, std::string>>{
              {"e0901", "E0901"}, {"e0902", "E0902"}, {"e0903", "E0903"},
-             {"e0904", "E0904"}, {"e0905", "E0905"}, {"e0905_evacuate", "E0905"}, {"e0906", "E0906"},
+             {"e0904", "E0904"}, {"e0905", "E0905"}, {"e0905_evacuate", "E0905"},
+             {"e0905_spawn", "E0905"}, {"e0906", "E0906"},
              {"e0907", "E0907"}, {"e0908_pool", "E0908"}, {"e0908_transfer", "E0908"},
              {"e0908_cell", "E0908"}, {"e0909", "E0909"}}) {
         keel::DiagEngine diagnostics;

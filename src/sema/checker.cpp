@@ -914,7 +914,9 @@ bool Checker::match_impl_receiver(SemTypeId pattern, SemTypeId receiver,
                     if (!match(expected.type_arguments[i], type->type_arguments[i])) return false;
                 }
                 return true;
-            } else if constexpr (std::is_same_v<T, OptionTypeSem> || std::is_same_v<T, HeapRefSem>) {
+            } else if constexpr (std::is_same_v<T, HeapRefSem>) {
+                return expected.cap == type->cap && match(expected.inner, type->inner);
+            } else if constexpr (std::is_same_v<T, OptionTypeSem>) {
                 return match(expected.inner, type->inner);
             } else if constexpr (std::is_same_v<T, KeyTypeSem>) {
                 return match(expected.payload, type->payload);
@@ -1868,8 +1870,9 @@ SemTypeId Checker::check_spawn_closure(ExprId id, const CallExpr& call, bool sco
         res_.symbols.push_scope();
         for (const auto& name : closure->params) define_local({name, res_.types.unknown_type(), false, span});
         const auto type = check_expr(closure->body, ret);
-        if (!mode_crossing(type))
-            diag_.error("E0905", span, "value cannot cross the spawn boundary");
+        if (!mode_crossing(type) || local_ref_scopes_[closure->body.index])
+            diag_.error("E0905", span, "value cannot cross the spawn boundary",
+                        "the result must satisfy ModeCrossing and any island-bound buffers need evacuation");
         if (const auto* block = std::get_if<BlockExpr>(&ast_.exprs.get(closure->body.index).kind)) {
             if (block->tail.valid()) check_discard(block->tail, type, ast_.exprs.get(block->tail.index).span);
         } else {
@@ -2143,6 +2146,12 @@ void Checker::check_stmt(StmtId id) {
                         diag_.error("E0819", annotation->span,
                             "must_tail requires a direct return call with a matching ABI and no pending cleanups");
                     }
+                }
+                if (activations_.empty() && !spawn_captures_.empty() &&
+                    (!mode_crossing(val_t) || (s.value.valid() && local_ref_scopes_[s.value.index]))) {
+                    diag_.error("E0905", node.span, "value cannot cross the spawn boundary",
+                                "the result must satisfy ModeCrossing and any island-bound buffers need evacuation");
+                    return;
                 }
                 if (activations_.empty()) {
                     check_ref_return(s.value, node.span);
