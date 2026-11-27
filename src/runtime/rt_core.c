@@ -1489,6 +1489,7 @@ typedef struct {
     uint64_t invariant_id, fail_site;
     keel_sim_shrink_result_t* result;
     keel_sim_decision_log_t candidate;
+    bool changed;
 } sim_shrink_t;
 
 static bool sim_shrink_reproduces(const sim_shrink_t* s, const keel_sim_decision_log_t* log) {
@@ -1503,6 +1504,7 @@ static bool sim_shrink_try(sim_shrink_t* s) {
     ++s->result->candidates_tested;
     if (!sim_shrink_reproduces(s, &s->candidate)) return false;
     s->result->log = s->candidate;
+    s->changed = true;
     return true;
 }
 
@@ -1642,13 +1644,12 @@ bool keel_sim_shrink_decisions(const keel_sim_decision_log_t* initial, keel_sim_
     out->original_steps = out->shrunk_steps = s.candidate.count;
     out->transcript_hash = hash;
     if (!sim_shrink_reproduces(&s, &out->log)) return false;
-    size_t before;
     do {
-        before = out->log.count;
+        s.changed = false;
         sim_shrink_faults(&s);
         sim_shrink_steps(&s);
         sim_shrink_values(&s);
-    } while (out->log.count < before);
+    } while (s.changed);
     out->shrunk_steps = out->log.count;
     out->transcript_hash = out->log.transcript_hash;
     out->replay_verified = sim_shrink_reproduces(&s, &out->log);

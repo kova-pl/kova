@@ -2096,6 +2096,27 @@ void test_decision_log_shrinking() {
                 unstable_calls == 2 && !repeated.replay_verified, "final verification detects replay drift");
 }
 
+void test_shrink_revisits_faults_after_reducing_steps() {
+    keel_sim_decision_log_t initial{};
+    keel_sim_decision_log_init(&initial);
+    require(keel_sim_decision_log_push(&initial, {KEEL_SIM_INJECT_CANCEL, 0, shrink_task, 0, {}}) &&
+                keel_sim_decision_log_push(&initial, {KEEL_SIM_STEP_TASK, 0, shrink_task, 2, {}}),
+            "log a cancel followed by a two-quanta step");
+    auto replay = +[](const keel_sim_decision_log_t* log, void*, keel_sim_replay_outcome_t* outcome) {
+        if (!log->count || log->count > 2) return false;
+        const auto& step = log->decisions[log->count - 1];
+        if (step.kind != KEEL_SIM_STEP_TASK || step.subject != shrink_task) return false;
+        const bool cancelled = log->count == 2 && log->decisions[0].kind == KEEL_SIM_INJECT_CANCEL;
+        *outcome = {cancelled || step.value == 1, shrink_invariant, shrink_site};
+        return true;
+    };
+    keel_sim_shrink_result_t result{};
+    require(keel_sim_shrink_decisions(&initial, replay, nullptr, shrink_invariant, shrink_site, &result) &&
+                result.replay_verified && result.log.count == 1 &&
+                result.log.decisions[0].kind == KEEL_SIM_STEP_TASK && result.log.decisions[0].value == 1,
+            "reducing a step to one quantum makes the earlier cancel removable");
+}
+
 } // namespace
 
 int main() {
@@ -2104,6 +2125,7 @@ int main() {
     test_systemstack();
     test_sim_chaos_replay();
     test_decision_log_shrinking();
+    test_shrink_revisits_faults_after_reducing_steps();
     test_raw_carrier_smoke();
     test_wait_arbitration();
     test_scheduler_deadlines();
