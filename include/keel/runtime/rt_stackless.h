@@ -101,10 +101,6 @@ void keel_sl_coro_destroy(void* handle);
 keel_sl_stats_t keel_sl_global_stats(void);
 void keel_sl_record_stackful_fallback(void);
 
-/* Channel lifecycle notifications keep stackless waiters from missing close. */
-void keel_sl_notify_channel_closed(int64_t channel);
-void keel_sl_forget_channel(int64_t channel);
-
 #ifdef __cplusplus
 }
 #endif

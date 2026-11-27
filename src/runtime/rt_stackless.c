@@ -2,6 +2,7 @@
 
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_sync.h"
 
 #include <stdatomic.h>
@@ -25,6 +26,11 @@
 #define KEEL_SL_HEAP_NONE ((size_t)-1)
 
 typedef struct keel_sl_task keel_sl_task_t;
+typedef struct sl_wait_target sl_wait_target_t;
+
+struct sl_wait_target {
+    keel_sl_task_t* task;
+};
 
 struct keel_sl_sched {
 #if defined(_WIN32)
@@ -62,10 +68,18 @@ struct keel_sl_task {
     keel_async_frame_hdr_t* frame_head;
     int64_t sleep_deadline;
     int64_t wake_ns;
+    int64_t last_status;
     size_t heap_index;
     int32_t state;
     int rearm_ready;
     int parked;
+    int wait_armed;
+    int wait_is_send;
+    int destroying;
+    int64_t wait_channel;
+    keel_wait_op_t wait_op;
+    keel_carrier_wait_node_t wait_node;
+    sl_wait_target_t wait_target;
     keel_sl_task_t* next_ready;
 };
 
@@ -97,6 +111,11 @@ static int64_t sl_now_ns(void) {
     return (int64_t)ts.tv_sec * INT64_C(1000000000) + (int64_t)ts.tv_nsec;
 #endif
 }
+
+static void sl_lock(keel_sl_sched_t* sched);
+static void sl_unlock(keel_sl_sched_t* sched);
+static void sl_signal(keel_sl_sched_t* sched);
+static void ready_push(keel_sl_sched_t* sched, keel_sl_task_t* task);
 
 static void sl_global_frame_add(size_t bytes) {
     int64_t live = atomic_fetch_add_explicit(&g_frame_live, (int64_t)bytes, memory_order_acq_rel) +
@@ -301,8 +320,11 @@ static void sl_wait_until(keel_sl_sched_t* sched, int64_t deadline_ns) {
     DWORD timeout = INFINITE;
     if (deadline_ns > 0) {
         int64_t delta = deadline_ns - sl_now_ns();
-        if (delta <= 0) delta = 0;
-        uint64_t ms = (uint64_t)(delta / 1000000);
+        uint64_t ms = 0;
+        if (delta > 0) {
+            ms = ((uint64_t)delta + 999999ULL) / 1000000ULL;
+            if (ms == 0) ms = 1;
+        }
         if (ms > 0x7fffffffULL) ms = 0x7fffffffULL;
         timeout = (DWORD)ms;
     }
@@ -409,6 +431,47 @@ static keel_sl_task_t* ready_pop(keel_sl_sched_t* sched) {
     return task;
 }
 
+static void sl_wait_retain(keel_wake_target_t* target) { (void)target; }
+
+static void sl_wait_release(keel_wake_target_t* target) { (void)target; }
+
+static void sl_wait_wake(keel_wake_target_t* target) {
+    sl_wait_target_t* wait_target = (sl_wait_target_t*)target;
+    keel_sl_task_t* task = wait_target->task;
+    if (!task) return;
+    keel_wait_gate_lock(&task->wait_op.gate);
+    keel_wait_outcome_t outcome = task->wait_op.outcome;
+    keel_wait_gate_unlock(&task->wait_op.gate);
+    if (outcome != KEEL_WAIT_PENDING) task->last_status = (int64_t)outcome;
+
+    keel_sl_sched_t* sched = task->sched;
+    sl_lock(sched);
+    task->wait_armed = 0;
+    if (!task->destroying) {
+        if (task->state == KEEL_SL_RUNNING) {
+            task->rearm_ready = 1;
+        } else if (task->state == KEEL_SL_PARKED) {
+            ready_push(sched, task);
+            sl_signal(sched);
+        }
+    }
+    sl_unlock(sched);
+}
+
+static const keel_wake_ops_t sl_wait_ops = {sl_wait_retain, sl_wait_release, sl_wait_wake};
+
+static void sl_wait_op_reset(keel_sl_task_t* task) {
+    keel_wait_op_t* op = &task->wait_op;
+    keel_wait_gate_init(&op->gate);
+    op->outcome = KEEL_WAIT_PENDING;
+    op->winning_arm = KEEL_WAIT_NO_ARM;
+    op->result = 0;
+    op->user = NULL;
+    op->waker = (keel_carrier_waker_t){(keel_wake_target_t*)&task->wait_target, &sl_wait_ops};
+    task->wait_node = (keel_carrier_wait_node_t){0};
+    task->wait_target.task = task;
+}
+
 static void move_due_timers(keel_sl_sched_t* sched, int64_t now) {
     while (sched->timer_len > 0 && sched->timers[0]->wake_ns <= now) {
         keel_sl_task_t* task = timer_pop(sched);
@@ -436,6 +499,7 @@ static void task_complete(keel_sl_task_t* task) {
 static void task_run(keel_sl_task_t* task) {
     keel_sl_sched_t* sched = task->sched;
     sl_current_task = task;
+    sl_last_status = task->last_status;
     task->state = KEEL_SL_RUNNING;
 
     bool done = false;
@@ -459,6 +523,8 @@ static void task_run(keel_sl_task_t* task) {
     if (task->rearm_ready) {
         task->rearm_ready = 0;
         ready_push(sched, task);
+    } else if (task->wait_armed) {
+        task->state = KEEL_SL_PARKED;
     } else if (task->parked) {
         task->parked = 0;
         task->state = KEEL_SL_PARKED;
@@ -578,6 +644,21 @@ keel_sl_sched_t* keel_sl_sched_create_local(size_t max_tasks) {
 
 static void task_destroy_idle(keel_sl_task_t* task) {
     if (!task) return;
+    keel_sl_sched_t* sched = task->sched;
+    sl_lock(sched);
+    task->destroying = 1;
+    int wait_armed = task->wait_armed;
+    sl_unlock(sched);
+    if (wait_armed) {
+        if (task->wait_is_send) {
+            keel_mpmc_chan_wait_op_cancel_send((keel_mpmc_chan_t*)(intptr_t)task->wait_channel,
+                                               &task->wait_op, &task->wait_node);
+        } else {
+            keel_mpmc_chan_wait_op_cancel_recv((keel_mpmc_chan_t*)(intptr_t)task->wait_channel,
+                                               &task->wait_op, &task->wait_node);
+        }
+        task->wait_armed = 0;
+    }
     sl_current_task = task;
     if (task->handle) {
         keel_sl_coro_destroy(task->handle);
@@ -585,6 +666,7 @@ static void task_destroy_idle(keel_sl_task_t* task) {
     }
     sl_current_task = NULL;
     keel_async_slab_destroy(&task->slab);
+    atomic_fetch_sub_explicit(&g_sl_active, 1, memory_order_acq_rel);
     free(task);
 }
 
@@ -742,11 +824,23 @@ int32_t keel_sl_yield_arm(void) {
 }
 
 int32_t keel_sl_sleep_try(int64_t ns) {
-    if (ns <= 0) return 0;
     keel_sl_task_t* task = sl_current_task;
+    if (ns < 0) {
+        sl_last_status = KEEL_IO_OTHER;
+        if (task) task->last_status = KEEL_IO_OTHER;
+        return KEEL_IO_OTHER;
+    }
+    if (ns == 0) {
+        if (task) task->sleep_deadline = 0;
+        sl_last_status = KEEL_IO_OK;
+        if (task) task->last_status = KEEL_IO_OK;
+        return 0;
+    }
     if (!task) return 0;
     if (task->sleep_deadline != 0 && sl_now_ns() >= task->sleep_deadline) {
         task->sleep_deadline = 0;
+        sl_last_status = KEEL_IO_OK;
+        task->last_status = KEEL_IO_OK;
         return 0;
     }
     return KEEL_SL_PENDING;
@@ -754,129 +848,96 @@ int32_t keel_sl_sleep_try(int64_t ns) {
 
 int32_t keel_sl_sleep_arm(int64_t ns) {
     keel_sl_task_t* task = sl_current_task;
+    if (ns < 0) {
+        sl_last_status = KEEL_IO_OTHER;
+        if (task) task->last_status = KEEL_IO_OTHER;
+        return KEEL_IO_OTHER;
+    }
     if (!task) return 0;
-    task->sleep_deadline = sl_now_ns() + (ns > 0 ? ns : 0);
+    if (ns == 0) {
+        task->sleep_deadline = 0;
+        return 0;
+    }
+    if (task->sleep_deadline == 0) task->sleep_deadline = sl_now_ns() + ns;
     task->wake_ns = task->sleep_deadline;
     task->parked = 1;
     atomic_fetch_add_explicit(&g_sl_suspends, 1, memory_order_relaxed);
     return 0;
 }
 
-/* ── channel-close registry ─────────────────────────────────────────────── */
-
-typedef struct sl_closed_channel {
-    struct sl_closed_channel* next;
-    int64_t channel;
-} sl_closed_channel_t;
-
-static atomic_flag sl_closed_gate = ATOMIC_FLAG_INIT;
-static sl_closed_channel_t* sl_closed_channels;
-
-static void sl_closed_lock(void) {
-    while (atomic_flag_test_and_set_explicit(&sl_closed_gate, memory_order_acquire)) {
-    }
-}
-
-static void sl_closed_unlock(void) {
-    atomic_flag_clear_explicit(&sl_closed_gate, memory_order_release);
-}
-
-void keel_sl_notify_channel_closed(int64_t channel) {
-    if (!channel) return;
-    sl_closed_lock();
-    for (sl_closed_channel_t* entry = sl_closed_channels; entry; entry = entry->next) {
-        if (entry->channel == channel) {
-            sl_closed_unlock();
-            return;
-        }
-    }
-    sl_closed_channel_t* entry = (sl_closed_channel_t*)malloc(sizeof(*entry));
-    if (entry) {
-        entry->channel = channel;
-        entry->next = sl_closed_channels;
-        sl_closed_channels = entry;
-    }
-    sl_closed_unlock();
-}
-
-void keel_sl_forget_channel(int64_t channel) {
-    if (!channel) return;
-    sl_closed_lock();
-    sl_closed_channel_t** link = &sl_closed_channels;
-    while (*link && (*link)->channel != channel) link = &(*link)->next;
-    sl_closed_channel_t* entry = *link;
-    if (entry) *link = entry->next;
-    sl_closed_unlock();
-    free(entry);
-}
-
-static bool sl_channel_closed(int64_t channel) {
-    bool closed = false;
-    sl_closed_lock();
-    for (sl_closed_channel_t* entry = sl_closed_channels; entry; entry = entry->next) {
-        if (entry->channel == channel) {
-            closed = true;
-            break;
-        }
-    }
-    sl_closed_unlock();
-    return closed;
-}
-
 int32_t keel_sl_chan_recv_try(int64_t channel, int64_t slot) {
     if (!channel || !slot) {
         sl_last_status = KEEL_SYNC_WAIT_INIT_FAILED;
+        if (sl_current_task) sl_current_task->last_status = KEEL_SYNC_WAIT_INIT_FAILED;
         return 4;
     }
-    if (keel_vthread_chan_try_recv(channel, slot) == 1) {
-        sl_last_status = KEEL_WAIT_OK;
+    keel_wait_status_t status = KEEL_WAIT_PENDING;
+    if (keel_mpmc_chan_try_recv_status((keel_mpmc_chan_t*)(intptr_t)channel,
+                                       (int64_t*)(intptr_t)slot, &status)) {
+        sl_last_status = status;
+        if (sl_current_task) sl_current_task->last_status = status;
         return 0;
     }
-    if (sl_channel_closed(channel)) {
-        sl_last_status = KEEL_SYNC_WAIT_CLOSED;
-        return 4;
-    }
     sl_last_status = 0;
+    if (sl_current_task) sl_current_task->last_status = 0;
+    return KEEL_SL_PENDING;
+}
+
+static int32_t sl_wait_channel(int64_t channel, int64_t argument, bool send) {
+    keel_sl_task_t* task = sl_current_task;
+    if (!task) return 0;
+    if (!channel || (!send && !argument)) {
+        sl_last_status = KEEL_SYNC_WAIT_INIT_FAILED;
+        task->last_status = KEEL_SYNC_WAIT_INIT_FAILED;
+        return KEEL_SYNC_WAIT_INIT_FAILED;
+    }
+
+    sl_wait_op_reset(task);
+    task->wait_channel = channel;
+    task->wait_is_send = send ? 1 : 0;
+    task->wait_armed = 1;
+    task->last_status = KEEL_WAIT_PENDING;
+
+    keel_wait_status_t status = KEEL_SYNC_WAIT_CLOSED;
+    bool immediate =
+        send ? keel_mpmc_chan_wait_op_arm_send((keel_mpmc_chan_t*)(intptr_t)channel, argument,
+                                               &task->wait_op, &task->wait_node, &status)
+             : keel_mpmc_chan_wait_op_arm_recv((keel_mpmc_chan_t*)(intptr_t)channel,
+                                               &task->wait_op, &task->wait_node,
+                                               (int64_t*)(intptr_t)argument, &status);
+    if (immediate) {
+        sl_last_status = status;
+        task->last_status = status;
+        task->wait_armed = 0;
+        return 0;
+    }
+    atomic_fetch_add_explicit(&g_sl_suspends, 1, memory_order_relaxed);
     return KEEL_SL_PENDING;
 }
 
 int32_t keel_sl_chan_recv_arm(int64_t channel, int64_t slot) {
-    (void)channel;
-    (void)slot;
-    keel_sl_task_t* task = sl_current_task;
-    if (!task) return 0;
-    task->wake_ns = sl_now_ns() + INT64_C(100000);
-    task->parked = 1;
-    atomic_fetch_add_explicit(&g_sl_suspends, 1, memory_order_relaxed);
-    return 0;
+    return sl_wait_channel(channel, slot, false);
 }
 
 int32_t keel_sl_chan_send_try(int64_t channel, int64_t value) {
     if (!channel) {
         sl_last_status = KEEL_SYNC_WAIT_INIT_FAILED;
+        if (sl_current_task) sl_current_task->last_status = KEEL_SYNC_WAIT_INIT_FAILED;
         return 4;
     }
-    if (keel_mpmc_chan_try_send((keel_mpmc_chan_t*)(intptr_t)channel, value)) {
-        sl_last_status = KEEL_WAIT_OK;
+    keel_wait_status_t status = KEEL_WAIT_PENDING;
+    if (keel_mpmc_chan_try_send_status((keel_mpmc_chan_t*)(intptr_t)channel, value, &status)) {
+        sl_last_status = status;
+        if (sl_current_task) sl_current_task->last_status = status;
         return 0;
     }
-    if (sl_channel_closed(channel)) {
-        sl_last_status = KEEL_SYNC_WAIT_CLOSED;
-        return 4;
-    }
     sl_last_status = 0;
+    if (sl_current_task) sl_current_task->last_status = 0;
     return KEEL_SL_PENDING;
 }
 
 int32_t keel_sl_chan_send_arm(int64_t channel, int64_t value) {
-    (void)channel;
-    (void)value;
-    keel_sl_task_t* task = sl_current_task;
-    if (!task) return 0;
-    task->wake_ns = sl_now_ns() + INT64_C(100000);
-    task->parked = 1;
-    atomic_fetch_add_explicit(&g_sl_suspends, 1, memory_order_relaxed);
-    return 0;
+    return sl_wait_channel(channel, value, true);
 }
 
 int64_t keel_sl_last_status(void) {

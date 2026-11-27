@@ -282,11 +282,9 @@ int64_t keel_vthread_chan_create(int64_t capacity) {
 
 void keel_vthread_chan_close(int64_t channel) {
     if (channel) keel_mpmc_chan_close((keel_mpmc_chan_t*)(intptr_t)channel);
-    if (channel) keel_sl_notify_channel_closed(channel);
 }
 
 void keel_vthread_chan_destroy(int64_t channel) {
-    if (channel) keel_sl_forget_channel(channel);
     keel_mpmc_chan_destroy((keel_mpmc_chan_t*)(intptr_t)channel);
 }
 

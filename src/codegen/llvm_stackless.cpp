@@ -379,6 +379,9 @@ void rewrite_primitive(CallInst* call, CloneContext& ctx) {
     if (name == "keel_io_reactor_sleep_ns") {
         Value* ns = call->getArgOperand(1);
         Value* status = builder.CreateCall(sink.sleep_try, {ns});
+        IRBuilder<> slot_builder(ctx.prologue->getParent(), ctx.prologue->getIterator());
+        AllocaInst* status_slot = slot_builder.CreateAlloca(sink.i64_ty, nullptr, "sl.sleep.status");
+        builder.CreateStore(builder.CreateSExt(status, sink.i64_ty), status_slot);
         Value* pending = builder.CreateICmpEQ(status, builder.getInt32(1));
         auto* arm_block = BasicBlock::Create(ctx_llvm, prefix + ".arm", ctx.clone);
         builder.CreateCondBr(pending, arm_block, cont_block);
@@ -387,7 +390,10 @@ void rewrite_primitive(CallInst* call, CloneContext& ctx) {
         arm.CreateCall(sink.sleep_arm, {ns});
         arm.CreateCall(sink.set_point, {ctx.header, arm.getInt32(ctx.next_point())});
         emit_suspend_switch(arm, sink.coro_suspend, ctx.suspend, ctx.cleanup, try_block);
-        call->replaceAllUsesWith(builder.getInt64(0));
+
+        IRBuilder<> cont(&*cont_block->getFirstInsertionPt());
+        Value* result = cont.CreateLoad(sink.i64_ty, status_slot, "sl.sleep.result");
+        call->replaceAllUsesWith(result);
         call->eraseFromParent();
         return;
     }
@@ -404,9 +410,16 @@ void rewrite_primitive(CallInst* call, CloneContext& ctx) {
     builder.CreateCondBr(pending, arm_block, cont_block);
 
     IRBuilder<> arm(arm_block);
-    arm.CreateCall(arm_fn, {channel, slot_or_value});
-    arm.CreateCall(sink.set_point, {ctx.header, arm.getInt32(ctx.next_point())});
-    emit_suspend_switch(arm, sink.coro_suspend, ctx.suspend, ctx.cleanup, try_block);
+    Value* arm_status = arm.CreateCall(arm_fn, {channel, slot_or_value});
+    Value* armed_pending = arm.CreateICmpEQ(arm_status, arm.getInt32(1));
+    auto* arm_suspend = BasicBlock::Create(ctx_llvm, prefix + ".suspend", ctx.clone);
+    arm.CreateCondBr(armed_pending, arm_suspend, cont_block);
+
+    IRBuilder<> arm_suspend_builder(arm_suspend);
+    arm_suspend_builder.CreateCall(sink.set_point,
+                                   {ctx.header, arm_suspend_builder.getInt32(ctx.next_point())});
+    emit_suspend_switch(arm_suspend_builder, sink.coro_suspend, ctx.suspend, ctx.cleanup,
+                        cont_block);
 
     IRBuilder<> cont(&*cont_block->getFirstInsertionPt());
     Value* final_status = cont.CreateCall(sink.last_status, {});
