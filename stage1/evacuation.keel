@@ -1,0 +1,185 @@
+package keelc_stage1
+
+import state
+import aggregates
+import hir_frontend
+import hir_kir
+import move_flow
+import runtime_abi
+import kinds
+
+fn island_arena_operand(st: CompilerState, manager: String) -> String {
+    let arena = aggregate_name(st, lookup_aggregate(st, "ArenaMgr"))
+    return "(field (struct " ++ arena ++ " handle=" ++ manager ++ ") handle 0)"
+}
+
+fn parse_island_evacuation(st: CompilerState, pos: i64, receiver: String) -> String {
+    let frame = active_mutable_frame(st)
+    let owner = operand_binding(st, receiver, false)
+    let argument_pos = cur_pos(st)
+    let operand = parse_expected(st, -1)
+    let ty = get_last_ty(st)
+    let _close = expect_kind(st, TOK_RPAREN, "`)` after the evacuation value")
+    if ty < 0 {
+        return "(void)"
+    }
+    if owner < 0 || frame == 0 || ivec_get(st.var_positions, owner) != ivec_get(frame, 1) {
+        report_error_at(st, pos, "E0905", "evacuate requires the active source island")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let facts = frontend_hir_type_facts(st, ty)
+    if !hir_modal_type_can_cross(facts) {
+        report_error_at(st, argument_pos, "E0905", "value is not Evacuable because it contains a reference, view, or opaque storage")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    flow_value_use(st, argument_pos, operand, ty, 8)
+    if (facts & HIR_MODAL_BUFFER) == 0 {
+        return operand
+    }
+    check_no_alloc(st, pos, "copy island buffers during evacuation")
+    let source = new_temporary(st)
+    let result = ty_to_kir(st, ty)
+    let copied = evacuation_copy(st, pos, ty, "(var " ++ source ++ ")")
+    let destination = "(var " ++ svec_get(ivec_get(frame, 5), 0) ++ ")"
+    ivec_set(frame, 6, 1)
+    write_state_cell(st.island_evacuation_used, 1)
+    set_last_ty(st, ty)
+    write_state_cell(st.evacuated_from, frame)
+    return "(with_expr " ++ result ++ " (mem none) (block (let " ++ source ++ " " ++ result ++ " " ++ operand ++ ")" ++
+        " (tail (with_expr " ++ result ++ " (mem " ++ island_arena_operand(st, destination) ++ ")" ++
+        " (block (tail " ++ copied ++ "))))))"
+}
+
+fn evacuation_copy(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
+    if (frontend_hir_type_facts(st, ty) & HIR_MODAL_BUFFER) == 0 { return value }
+    if ty == TY_STRING { return "(call keel_str_concat " ++ value ++ " (str \"\"))" }
+    if declaration_in_package(st, ty, "std.bytes", "Bytes") {
+        let name = aggregate_name(st, ty)
+        let copied = new_temporary(st)
+        let member = lookup_member(st, ty, "handle")
+        return "(with_expr " ++ ty_to_kir(st, ty) ++ " (mem none) (block (let " ++ copied ++
+            " i64 (call keel_bytes_evacuate (field " ++ value ++ " handle " ++ i64_text(member) ++ ")))" ++
+            " (if (bin == (var " ++ copied ++ ") (int 0)) (block (expr (call keel_trap (str \"byte evacuation failed\")))))" ++
+            " (tail (struct " ++ name ++ " handle=(var " ++ copied ++ ")))))"
+    }
+    if declaration_in_package(st, ty, "std.collections", "Vec") {
+        return evacuate_vec(st, pos, ty, value)
+    }
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_OPTION || kind == AGG_RESULT {
+        return evacuate_wrapper(st, pos, ty, value)
+    }
+    if kind == AGG_ENUM { return evacuate_enum(st, pos, ty, value) }
+    if frontend_hir_kind(st, ty) == HIR_TY_STRUCT {
+        return evacuate_record(st, pos, ty, value)
+    }
+    report_error_at(st, pos, "E0905", "evacuation lacks a copy operation for " ++ type_name(st, ty))
+    return value
+}
+
+fn evacuate_record(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
+    let kind = aggregate_kind(st, ty)
+    let fields = member_types(st, ty)
+    let source = new_temporary(st)
+    let result = ty_to_kir(st, ty)
+    if kind == AGG_ARRAY {
+        let length = type_component(st, ty, 1)
+        let element = type_component(st, ty, 0)
+        let target = new_temporary(st)
+        let cursor = new_temporary(st)
+        let at = "(var " ++ cursor ++ ")"
+        let old = "(ARRAY_GET (var " ++ source ++ ") " ++ at ++ ")"
+        let copied = evacuation_copy(st, pos, element, old)
+        return "(with_expr " ++ result ++ " (mem none) (block (let " ++ source ++ " " ++ result ++ " " ++ value ++ ")" ++
+            " (let " ++ target ++ " " ++ result ++ " (var " ++ source ++ ")) (let " ++ cursor ++ " i64 (int 0))" ++
+            " (while (bin < " ++ at ++ " (int " ++ i64_text(length) ++ ")) (block (ARRAY_SET (var " ++ target ++ ")" ++
+            " " ++ at ++ " " ++ copied ++ ") (update += " ++ at ++ " (int 1)))) (tail (var " ++ target ++ "))))"
+    }
+    let name = if kind == AGG_TUPLE { tuple_name(st, ty) } else { aggregate_name(st, ty) }
+    let out = buf_new()
+    buf_push_str(out, "(with_expr " ++ result ++ " (mem none) (block (let " ++ source ++ " " ++ result ++ " " ++ value ++ ")" ++
+        " (tail (struct " ++ name)
+    let mut i = 0
+    while i < ivec_len(fields) {
+        let field = if kind == AGG_TUPLE { "_" ++ i64_text(i) } else { svec_get(member_names(st, ty), i) }
+        let prior = "(field (var " ++ source ++ ") " ++ field ++ " " ++ i64_text(i) ++ ")"
+        buf_push_str(out, " " ++ field ++ "=" ++ evacuation_copy(st, pos, ivec_get(fields, i), prior))
+        i += 1
+    }
+    buf_push_str(out, "))))")
+    return buf_as_str(out)
+}
+
+fn evacuate_wrapper_arm(st: CompilerState, pos: i64, wrapped: String, variant: String, payload: i64) -> String {
+    let binder = if payload == TY_VOID { "_" } else { new_temporary(st) }
+    let value = if payload == TY_VOID { "(void)" } else { "(var " ++ binder ++ ")" }
+    return " (arm " ++ variant ++ ":" ++ binder ++ ":" ++ ty_to_kir(st, payload) ++
+        " (wrap " ++ variant ++ " " ++ wrapped ++ " " ++ evacuation_copy(st, pos, payload, value) ++ "))"
+}
+
+fn evacuate_wrapper(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
+    let result = ty_to_kir(st, ty)
+    let head = "(match_expr " ++ result ++ " " ++ value
+    let payload = type_component(st, ty, 0)
+    if aggregate_kind(st, ty) == AGG_OPTION {
+        return head ++ " (arm none (wrap none " ++ result ++ "))" ++ evacuate_wrapper_arm(st, pos, result, "some", payload) ++ ")"
+    }
+    return head ++ evacuate_wrapper_arm(st, pos, result, "ok", payload) ++
+        evacuate_wrapper_arm(st, pos, result, "err", type_component(st, ty, 1)) ++ ")"
+}
+
+fn evacuate_enum(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
+    let name = aggregate_name(st, ty)
+    let variants = member_types(st, ty)
+    let out = buf_new()
+    buf_push_str(out, "(match_expr " ++ ty_to_kir(st, ty) ++ " " ++ value)
+    let mut variant = 0
+    while variant < ivec_len(variants) {
+        let payloads = ivec_get(variants, variant)
+        let tag = i64_text(variant)
+        let mut pattern = "variant:" ++ name ++ ":" ++ tag
+        let body = buf_new()
+        buf_push_str(body, "(enum " ++ name ++ " " ++ svec_get(member_names(st, ty), variant) ++ " " ++ tag)
+        let mut index = 0
+        while index < ivec_len(payloads) {
+            let payload = ivec_get(payloads, index)
+            let binder = new_temporary(st)
+            let separator = if index == 0 { ":" } else { "," }
+            pattern = pattern ++ separator ++ binder ++ ":" ++ ty_to_kir(st, payload)
+            buf_push_str(body, " " ++ evacuation_copy(st, pos, payload, "(var " ++ binder ++ ")"))
+            index += 1
+        }
+        buf_push_str(out, " (arm " ++ pattern ++ " " ++ buf_as_str(body) ++ "))")
+        variant += 1
+    }
+    buf_push_byte(out, TOK_RPAREN)
+    return buf_as_str(out)
+}
+
+fn evacuate_vec(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
+    let source = new_temporary(st)
+    let target = new_temporary(st)
+    let cursor = new_temporary(st)
+    let input = "(var " ++ source ++ ")"
+    let output = "(var " ++ target ++ ")"
+    let index = "(var " ++ cursor ++ ")"
+    let result = ty_to_kir(st, ty)
+    let elem = ivec_get(aggregate_arguments(st, ty), 0)
+    let create = container_method(st, pos, input, ty, "with_capacity")
+    let length = container_method(st, pos, input, ty, "len")
+    let get = container_method(st, pos, input, ty, "index_get")
+    let push = container_method(st, pos, output, ty, "push")
+    if create < 0 || length < 0 || get < 0 || push < 0 {
+        report_error_at(st, pos, "E0905", "could not resolve the Vec evacuation operations")
+        return value
+    }
+    let size = container_call(st, length, input, "")
+    let item = evacuation_copy(st, pos, elem, container_call(st, get, input, " " ++ index))
+    return "(with_expr " ++ result ++ " (mem none) (block (let " ++ source ++ " " ++ result ++ " " ++ value ++ ")" ++
+        " (let " ++ target ++ " " ++ result ++ " (call " ++ svec_get(st.fn_names, create) ++ " " ++ size ++ "))" ++
+        " (let " ++ cursor ++ " i64 (int 0)) (while (bin < " ++ index ++ " " ++ size ++ ") (block" ++
+        " (expr " ++ container_call(st, push, output, " " ++ item) ++ ") (update += " ++ index ++ " (int 1))))" ++
+        " (tail " ++ output ++ ")))"
+}

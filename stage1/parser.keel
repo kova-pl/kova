@@ -11,6 +11,7 @@ import value_equality
 import move_flow
 import hir_frontend
 import hir_kir
+import evacuation
 import patterns
 import templates
 import comptime_vm
@@ -416,6 +417,8 @@ fn parse_primary(st: CompilerState) -> String {
         flow_binding_event(st, var_id, 1, pos)
         record_reference(st, pos, name, ivec_get(st.var_positions, var_id), name, "local", var_type(st, var_id))
         set_last_ty(st, modal_var_type(st, pos, var_id))
+        let evacuation = ivec_get(st.var_evacuation, var_id)
+        if evacuation != 0 && !var_mutable(st, var_id) { write_state_cell(st.evacuated_from, evacuation) }
         if str_eq(name, "self") && var_mutable(st, var_id) && is_struct_type(st, get_last_ty(st)) {
             let place = ivec_new()
             let _root = ivec_push(place, var_id)
@@ -2364,6 +2367,9 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
             if str_eq(name, "with_mut") || str_eq(name, "with_ref") {
                 return parse_island_activation(st, pos, receiver_ty, receiver, mut_island, str_eq(name, "with_mut"))
             }
+            if mut_island && str_eq(name, "evacuate") {
+                return parse_island_evacuation(st, pos, receiver)
+            }
             if str_eq(name, "import") || (str_eq(name, "adopt") && modal_package(st, pos)) {
                 return parse_island_transfer(st, pos, receiver_ty, receiver, str_eq(name, "adopt"))
             }
@@ -3294,7 +3300,6 @@ fn parse_binary_tail(st: CompilerState, min_prec: i64, initial: String) -> Strin
         }
         left_ty = get_last_ty(st)
     }
-    set_last_ty(st, left_ty)
     return lhs
 }
 
@@ -3936,6 +3941,7 @@ fn parse_let(st: CompilerState) {
     }
     let init_pos: i64 = cur_pos(st)
     let mut init: String = parse_expected(st, ty)
+    let evacuation = read_state_cell(st.evacuated_from)
     if !annotated {
         ty = get_last_ty(st)
         type_parameter = receiver_type_parameter(st, init)
@@ -3981,6 +3987,7 @@ fn parse_let(st: CompilerState) {
     record_local(st, name_pos, ty, is_mut, snapshot_owner(st))
     flow_value_use(st, init_pos, init, get_last_ty(st), 8)
     let name: String = flow_reg_var(st, name_pos, ty, is_mut)
+    ivec_set(st.var_evacuation, var_count(st) - 1, evacuation)
     let manager_depth: i64 = placement_depth(st, ty, init)
     ivec_set(st.var_managers, var_count(st) - 1, manager_depth)
     let ambient_depth: i64 = read_state_cell(st.ambient_manager_depth)
@@ -8176,7 +8183,10 @@ fn parse_activation_return(st: CompilerState, state: i64, pos: i64) {
 fn check_activation_result(st: CompilerState, pos: i64, ty: i64) {
     if ty < 0 { return }
     let facts = frontend_hir_type_facts(st, ty)
-    if !hir_modal_type_can_cross(facts) || ((facts & HIR_MODAL_BUFFER) != 0 && ivec_get(st.tok_kinds, pos) != TOK_STR) {
+    let evacuated = read_state_cell(st.evacuated_from) != 0 &&
+        read_state_cell(st.evacuated_from) == read_state_cell(st.island_frame)
+    if !hir_modal_type_can_cross(facts) ||
+        ((facts & HIR_MODAL_BUFFER) != 0 && ivec_get(st.tok_kinds, pos) != TOK_STR && !evacuated) {
         report_error_at(st, pos, "E0905", "activation result must be ModeCrossing; evacuate island-owned buffers")
     }
 }
@@ -8219,6 +8229,11 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     let _base = ivec_push(frame, base)
     let _position = ivec_push(frame, pos)
     let _writable = ivec_push(frame, if writable { 1 } else { 0 })
+    let manager_names = svec_new()
+    let destination_name = new_temporary(st)
+    let _destination_name = svec_push(manager_names, destination_name)
+    let _names = ivec_push(frame, manager_names)
+    let _evacuation = ivec_push(frame, 0)
     let root = flow_reg_var(st, root_pos, root_ty, 0)
     let handle = new_temporary(st)
     let ticket = new_temporary(st)
@@ -8226,8 +8241,7 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     if writable {
         write_state_cell(st.island_header_used, 1)
         let header = hir_kir_reinterpret_pointer(new_temporary(st), new_temporary(st), "(var " ++ handle ++ ")", "ref:struct:$island.header")
-        let arena = aggregate_name(st, lookup_aggregate(st, "ArenaMgr"))
-        manager = "(field (struct " ++ arena ++ " handle=(field " ++ header ++ " manager 2)) handle 0)"
+        manager = island_arena_operand(st, "(field " ++ header ++ " manager 2)")
     }
     let prior_loop = read_state_cell(st.loop_depth)
     let prior_return = read_state_cell(st.island_return)
@@ -8241,7 +8255,7 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     let state = ivec_new()
     let _frame = ivec_push(state, frame)
     let _type = ivec_push(state, result_ty)
-    let _names = ivec_push(state, names)
+    let _return_names = ivec_push(state, names)
     let join = flow_label(st)
     let _join = ivec_push(state, join)
     let _loop = ivec_push(state, prior_loop)
@@ -8293,9 +8307,15 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
         body = kir_block(before ++ " (while (bool 1) " ++ kir_block(captured ++ after ++ " (break)", "") ++ ")", final_value)
     }
     set_last_ty(st, result_ty)
+    let mut destination_capture = ""
+    if ivec_get(frame, 6) != 0 {
+        let current = hir_kir_reinterpret_pointer(new_temporary(st), new_temporary(st), "(call keel_mem_current)", "i64")
+        destination_capture = " (let " ++ destination_name ++ " i64 " ++ current ++ ")"
+    }
     let root_id = activation.function.bindings.index_get(activation.scope.binding.slot).type_id
     return hir_kir_activation(activation.hir, activation.scope, activation.diagnostics, root, root_id,
-        handle, ticket, receiver, lookup_member(st, receiver_ty, "handle"), mutable_island && !already_pinned, manager, body)
+        handle, ticket, receiver, lookup_member(st, receiver_ty, "handle"),
+        mutable_island && !already_pinned, destination_capture, manager, body)
 }
 
 fn parse_island_freeze(st: CompilerState, pos: i64) -> String {
