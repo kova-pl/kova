@@ -379,6 +379,28 @@ void test_stage1_private_static_type_access(const std::string& compiler) {
             "both a private struct method and a private enum variant must be rejected: " + diagnostics);
 }
 
+void test_stage1_generic_type_parameter_escapes(const std::string& compiler) {
+    const auto source = repository_root(compiler) /
+        "tests/stage1_conformance/wfix_stage1_generic_type_parameter_escape.keel";
+    const auto result = run_check(compiler, {source.string()});
+    const auto diagnostics = result.err + result.out;
+    require(result.code == 1, "generic type parameters must not escape through concrete expression syntax");
+    std::size_t qualified_calls = 0;
+    std::size_t offset = 0;
+    const std::string qualified = "`T::method(...)`";
+    while ((offset = diagnostics.find(qualified, offset)) != std::string::npos) {
+        ++qualified_calls;
+        offset += qualified.size();
+    }
+    require(qualified_calls >= 3,
+            "T.inherent(), T.Red and T.secret() must each require a bounded static call: " + diagnostics);
+    require(diagnostics.find("cannot be constructed with a struct literal") != std::string::npos,
+            "T { ... } must be rejected for a generic type parameter: " + diagnostics);
+    require(diagnostics.find("E0101") == std::string::npos &&
+            diagnostics.find("E0831") == std::string::npos,
+            "type-parameter escapes must not produce secondary parse errors: " + diagnostics);
+}
+
 void test_lint_fix(const std::string& compiler) {
     FixtureDirectory fixture;
     write_lint_project(fixture);
@@ -1309,6 +1331,7 @@ int main(int argc, char** argv) {
         test_split_stdlib_import_usage(compiler);
         test_stage1_cross_package_generic_static(compiler);
         test_stage1_private_static_type_access(compiler);
+        test_stage1_generic_type_parameter_escapes(compiler);
         test_lint_fix(compiler);
         test_finding_ids_and_inline_allow(compiler);
         test_baseline_ack_workflow(compiler);
