@@ -46,12 +46,13 @@ void Checker::register_builtins() {
     res_.symbols.define_type("SqlQuery", res_.template_types.sql_query);
     res_.symbols.define_type("CmdSpec", res_.template_types.command);
 
-    const auto builtin = [&](std::string name, std::vector<SemTypeId> types) {
+    const auto builtin = [&](std::string name, std::vector<SemTypeId> types, uint8_t effects = 0) {
         FnSymbol symbol;
         symbol.name = std::move(name);
         symbol.param_types = std::move(types);
         symbol.ret_type = res_.types.void_type();
         symbol.is_builtin = true;
+        symbol.effects = effects;
         res_.symbols.define_fn(std::move(symbol));
     };
     builtin("println", {res_.types.string_type()});
@@ -59,7 +60,7 @@ void Checker::register_builtins() {
     builtin("print_i64", {res_.types.i64_type()});
     builtin("print_f64", {res_.types.f64_type()});
     builtin("print_bool", {res_.types.bool_type()});
-    builtin("assert_eq", {res_.types.i64_type(), res_.types.i64_type()});
+    builtin("assert_eq", {res_.types.i64_type(), res_.types.i64_type()}, NoSuspend);
 }
 
 namespace {
@@ -3212,7 +3213,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                             "`ptr_load` requires one non-void type argument");
                                 return res_.types.error_type();
                             }
-                            check_call_effects(0, name, node.span);
+                            check_call_effects(NoSuspend | NoAlloc, name, node.span);
                             if (!in_unsafe_) {
                                 diag_.error("E0223", node.span,
                                             "`ptr_load` requires an `unsafe { ... }` block");
@@ -3233,7 +3234,7 @@ SemTypeId Checker::check_expr(ExprId id, SemTypeId expected) {
                                             "`ptr_store` requires one non-void type argument");
                                 return res_.types.error_type();
                             }
-                            check_call_effects(0, name, node.span);
+                            check_call_effects(NoSuspend | NoAlloc, name, node.span);
                             if (!in_unsafe_) {
                                 diag_.error("E0223", node.span,
                                             "`ptr_store` requires an `unsafe { ... }` block");
