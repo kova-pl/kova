@@ -1360,6 +1360,45 @@ static void test_domain_resource_tracking() {
     keel_domain_shutdown(&other.domain);
 }
 
+static void test_public_test_domain_frame_binding() {
+    const char* original = std::getenv("KEEL_TRACK_ALLOC");
+    const bool was_set = original != nullptr;
+    const std::string saved = original ? original : "";
+    keel_alloc_track_disable();
+    keel_alloc_track_reset();
+    set_track_alloc_env("island");
+    auto* frame = keel_current_frame();
+    auto* previous_domain = frame->domain;
+
+    const int64_t outer = keel_std_test_domain_create(31);
+    auto* outer_td = reinterpret_cast<keel_test_domain_t*>(static_cast<intptr_t>(outer));
+    check(outer && frame->domain == &outer_td->domain,
+          "public TestDomain.create binds the current frame domain");
+
+    auto* island = keel_island_create(4 * KEEL_CHUNK_SIZE);
+    check(island, "allocate a mutable island through the bound frame domain");
+    const auto island_site = "\"resource_id\":" +
+        std::to_string(reinterpret_cast<uintptr_t>(island)) + ",";
+    const std::string json(keel_std_test_domain_audit_json(outer));
+    check(json.contains("\"clean\":false") && json.contains(island_site) &&
+              json.contains("\"category\":\"island\"") && !json.contains("\"uninstrumented_island\""),
+          "public TestDomain attributes MutIsland allocations without manual frame wiring");
+
+    const int64_t inner = keel_std_test_domain_create(32);
+    auto* inner_td = reinterpret_cast<keel_test_domain_t*>(static_cast<intptr_t>(inner));
+    check(inner && frame->domain == &inner_td->domain, "nested create binds the inner domain");
+    keel_std_test_domain_destroy(inner);
+    check(frame->domain == &outer_td->domain, "nested destroy restores the outer domain");
+
+    keel_island_destroy(island);
+    keel_std_test_domain_destroy(outer);
+    check(frame->domain == previous_domain, "outer destroy restores the previous frame domain");
+
+    keel_alloc_track_disable();
+    keel_alloc_track_reset();
+    set_track_alloc_env(was_set ? saved.c_str() : nullptr);
+}
+
 static void test_allocation_sites_and_audit_json() {
     keel_alloc_track_disable();
     keel_alloc_track_reset();
@@ -2498,6 +2537,7 @@ int main() {
     test_allocation_sites_and_audit_json();
     test_allocation_tracking_environment();
     test_domain_resource_tracking();
+    test_public_test_domain_frame_binding();
     test_deterministic_sim_replay();
     test_trap_isolation();
     test_nested_trap_isolation();

@@ -62,6 +62,8 @@ typedef struct {
     size_t live_allocations;
     size_t allocated_bytes;
     keel_ws_sched_t* scheduler;
+    /* Frame domain bound by keel_std_test_domain_create, restored on destroy. */
+    keel_domain_t* prev_domain;
 } keel_test_domain_t;
 
 void keel_test_domain_init(keel_test_domain_t* td, uint64_t seed);

@@ -623,6 +623,13 @@ target_link_libraries(keelc_build_system_tests PRIVATE keel_build)
 keel_enable_warnings(keelc_build_system_tests)
 add_test(NAME keelc_build_system_tests COMMAND keelc_build_system_tests)
 
+add_executable(keelc_governance_cli_tests tests/test_governance_cli.cpp)
+target_link_libraries(keelc_governance_cli_tests PRIVATE keel_driver)
+keel_enable_warnings(keelc_governance_cli_tests)
+keel_apply_rpath(keelc_governance_cli_tests)
+add_dependencies(keelc_governance_cli_tests keelc)
+add_test(NAME keelc_governance_cli_tests COMMAND keelc_governance_cli_tests "${_keel_public_exe}")
+
 foreach(suite IN ITEMS wasm_split obs_manifest_gov ephemeral_probe obs_client_cursor)
     set(target keelc_${suite}_tests)
     add_executable(${target} tests/test_${suite}.cpp)
