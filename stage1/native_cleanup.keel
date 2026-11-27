@@ -5,11 +5,9 @@ import hir_cfg
 import runtime_abi
 import state
 
-// Storage follows keel_cleanup_node_t (32 bytes on the supported 64-bit
-// targets). The remaining words hold the resource snapshot and occupancy.
-const CLEANUP_RESOURCE_WORD: i64 = 4
-const CLEANUP_ARMED_WORD: i64 = 5
-const CLEANUP_RECORD_BYTES: i64 = 48
+// keel_cleanup_node_t occupies four machine words on the runtime ABI.
+const CLEANUP_PAYLOAD_WORD: i64 = 4
+const CLEANUP_ARMED_U32: i64 = 7
 
 fn emit_cleanup_runtime(st: CompilerState) {
     if read_state_cell(st.error_cleanup_used) != 0 && lookup_fn(st, "keel_task_is_canceled") < 0 {
@@ -19,9 +17,7 @@ fn emit_cleanup_runtime(st: CompilerState) {
     if lookup_fn(st, "keel_cleanup_top") < 0 { emit_line(st, "EXT keel_cleanup_top i64") }
     emit_line(st, "EXT keel_cleanup_push void i64 i32 (fnptr:((i64),(i32)):(void)) i64")
     emit_line(st, "EXT keel_cleanup_unwind_to void i64 i32")
-    if lookup_fn(st, "malloc") < 0 && read_state_cell(st.isolate_trap_ty) < 0 {
-        emit_line(st, "EXT malloc i64 i64")
-    }
+    emit_line(st, "EXT keel_cleanup_disarm void i64")
 }
 
 fn cleanup_field(word: i64) -> String {
@@ -34,15 +30,18 @@ fn using_record(st: CompilerState, binding: i64) -> String {
 
 fn using_set_armed(st: CompilerState, record: String, armed: bool) {
     if str_eq(record, "") { return }
-    let value = if armed { "1" } else { "0" }
-    emit_stmt(st, "EXPR", "expr", " (PTR_STORE i64 (var " ++ record ++ ")" ++
-        cleanup_field(CLEANUP_ARMED_WORD) ++ " (int " ++ value ++ "))")
+    if armed {
+        emit_stmt(st, "EXPR", "expr", " (PTR_STORE u32 (var " ++ record ++ ")" ++
+            cleanup_field(CLEANUP_ARMED_U32) ++ " (scalar u32 1))")
+    } else {
+        emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_disarm (var " ++ record ++ "))")
+    }
 }
 
 fn using_update_snapshot(st: CompilerState, binding: i64) {
     let record = using_record(st, binding)
     let ty = ty_to_kir(st, var_type(st, binding))
-    let snapshot = "(PTR_LOAD i64 (var " ++ record ++ ")" ++ cleanup_field(CLEANUP_RESOURCE_WORD) ++ ")"
+    let snapshot = "(PTR_LOAD i64 (var " ++ record ++ ")" ++ cleanup_field(CLEANUP_PAYLOAD_WORD) ++ ")"
     emit_stmt(st, "EXPR", "expr", " (PTR_STORE " ++ ty ++ " " ++ snapshot ++ " (int 0) (var " ++
         var_kir_name(st, binding) ++ "))")
 }
@@ -64,7 +63,6 @@ fn emit_using_cleanup(st: CompilerState, pos: i64, binding: i64) {
     let ty = var_type(st, binding)
     let id = using_destructor(st, pos, ty, value)
     if id < 0 { return }
-    check_no_alloc(st, pos, "allocate a using cleanup record")
     write_state_cell(st.cleanup_runtime, 1)
     let kir = ty_to_kir(st, ty)
     let callback = "$using.cleanup." ++ new_temporary(st)
@@ -72,26 +70,14 @@ fn emit_using_cleanup(st: CompilerState, pos: i64, binding: i64) {
     let record = new_temporary(st)
     let snapshot = new_temporary(st)
     let _callback = svec_push(st.closure_functions, "FN " ++ callback ++ " void $record:i64 $reason:i32\n" ++
-        "LET $snapshot i64 (PTR_LOAD i64 (var $record)" ++ cleanup_field(CLEANUP_RESOURCE_WORD) ++ ")\n" ++
-        "IF (bin != (PTR_LOAD i64 (var $record)" ++ cleanup_field(CLEANUP_ARMED_WORD) ++ ") (int 0))\n" ++
-        "LET $resource " ++ kir ++ " (BOX_LOAD " ++ kir ++ " (var $snapshot))\n" ++
-        "EXPR (BOX_FREE (var $snapshot))\nEXPR (BOX_FREE (var $record))\n" ++
-        "EXPR " ++ container_call(st, id, "(var $resource)", "") ++ "\nELSE\n" ++
-        "EXPR (BOX_FREE (var $snapshot))\nEXPR (BOX_FREE (var $record))\nENDIF\nENDFN")
+        "LET $snapshot i64 (PTR_LOAD i64 (var $record)" ++ cleanup_field(CLEANUP_PAYLOAD_WORD) ++ ")\n" ++
+        "LET $resource " ++ kir ++ " (PTR_LOAD " ++ kir ++ " (var $snapshot) (int 0))\n" ++
+        "EXPR " ++ container_call(st, id, "(var $resource)", "") ++ "\nENDFN")
     emit_stmt(st, "LET", "let", " " ++ mark ++ " i64 (call keel_cleanup_top)")
-    emit_stmt(st, "LET", "let", " " ++ record ++ " i64 (call malloc (int " ++ i64_text(CLEANUP_RECORD_BYTES) ++ "))")
-    emit_stmt(st, "LET", "let", " " ++ snapshot ++ " i64 (BOX_ALLOC " ++ value ++ ")")
-    let missing = "(bin || (bin == (var " ++ record ++ ") (int 0))" ++
-        " (bin == (var " ++ snapshot ++ ") (int 0)))"
-    emit_control(st, "IF " ++ missing, " (if " ++ missing ++ " (block")
-    emit_stmt(st, "EXPR", "expr", " (BOX_FREE (var " ++ record ++ "))")
-    emit_stmt(st, "EXPR", "expr", " (BOX_FREE (var " ++ snapshot ++ "))")
-    emit_stmt(st, "EXPR", "expr", " " ++ container_call(st, id, value, ""))
-    emit_stmt(st, "EXPR", "expr", " (call keel_trap (str \"cannot allocate using cleanup record\"))")
-    emit_control(st, "ENDIF", "))")
-    emit_stmt(st, "EXPR", "expr", " (PTR_STORE i64 (var " ++ record ++ ")" ++ cleanup_field(CLEANUP_RESOURCE_WORD) ++
+    emit_stmt(st, "LET", "let", " " ++ record ++ " i64 " ++ stack_words(st, pos, "using_node", 5))
+    emit_stmt(st, "LET", "let", " " ++ snapshot ++ " i64 " ++ stack_slot(st, pos, "using_payload:" ++ kir, value))
+    emit_stmt(st, "EXPR", "expr", " (PTR_STORE i64 (var " ++ record ++ ")" ++ cleanup_field(CLEANUP_PAYLOAD_WORD) ++
         " (var " ++ snapshot ++ "))")
-    using_set_armed(st, record, true)
     emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_push (var " ++ record ++ ") (scalar i32 2)" ++
         " (FN_ADDR (fnptr:((i64),(i32)):(void)) " ++ callback ++ ") (var " ++ record ++ "))")
     emit_control(st, "DEFER", " (defer (block")
@@ -159,7 +145,7 @@ fn cleanup_capture_bindings(st: CompilerState, cleanup: i64) -> i64 {
     return bindings
 }
 
-fn emit_defer_callback(st: CompilerState, captures: i64, body: String, on_error: bool) -> String {
+fn emit_defer_callback(st: CompilerState, pos: i64, captures: i64, body: String, on_error: bool) -> String {
     let callback = "$unwind.cleanup." ++ new_temporary(st)
     let env = "$unwind.env." ++ new_temporary(st)
     let env_kir = "struct:" ++ env
@@ -178,51 +164,36 @@ fn emit_defer_callback(st: CompilerState, captures: i64, body: String, on_error:
         i += 1
     }
     let mut entry = "FN " ++ callback ++ " void $record:i64 $reason:i32\n"
-    let mut snapshot = "(int 0)"
+    let mut payload = "(int 0)"
     if ivec_len(captures) > 0 {
         let _layout = svec_push(st.closure_structs, "STRUCT " ++ env ++ buf_as_str(fields))
-        snapshot = "(BOX_ALLOC (struct " ++ env ++ buf_as_str(initializers) ++ "))"
-        entry = entry ++ "LET $snapshot i64 (PTR_LOAD i64 (var $record)" ++ cleanup_field(CLEANUP_RESOURCE_WORD) ++ ")\n" ++
-            "LET $env " ++ env_kir ++ " (BOX_LOAD " ++ env_kir ++ " (var $snapshot))\n"
+        payload = stack_slot(st, pos, "defer_payload:" ++ env, "(struct " ++ env ++ buf_as_str(initializers) ++ ")")
+        entry = entry ++ "LET $snapshot i64 (PTR_LOAD i64 (var $record)" ++ cleanup_field(CLEANUP_PAYLOAD_WORD) ++ ")\n" ++
+            "LET $env " ++ env_kir ++ " (PTR_LOAD " ++ env_kir ++ " (var $snapshot) (int 0))\n" ++ buf_as_str(locals)
     }
-    entry = entry ++ "EXPR (BOX_FREE (var $record))\n"
-    if ivec_len(captures) > 0 {
-        entry = entry ++ "EXPR (BOX_FREE (var $snapshot))\n" ++ buf_as_str(locals)
-    }
-    if on_error { entry = entry ++ "IF (bin != (var $reason) (scalar i32 0))\n" }
-    entry = entry ++ "EXPR (with_expr void none " ++ kir_block(body, "") ++ ")\n"
-    if on_error { entry = entry ++ "ENDIF\n" }
-    let _callback = svec_push(st.closure_functions, entry ++ "ENDFN")
+    let _callback = svec_push(st.closure_functions, entry ++ "EXPR (with_expr void none " ++ kir_block(body, "") ++ ")\nENDFN")
 
     write_state_cell(st.cleanup_runtime, 1)
     let mark = new_temporary(st)
     let record = new_temporary(st)
-    let data = new_temporary(st)
+    let kind = if on_error { "1" } else { "0" }
     emit_stmt(st, "LET", "let", " " ++ mark ++ " i64 (call keel_cleanup_top)")
-    emit_stmt(st, "LET", "let", " " ++ record ++ " i64 (call malloc (int " ++ i64_text(CLEANUP_RECORD_BYTES) ++ "))")
-    emit_stmt(st, "LET", "let", " " ++ data ++ " i64 " ++ snapshot)
-    let missing_data = if ivec_len(captures) > 0 { " (bin == (var " ++ data ++ ") (int 0))" } else { " (bool 0)" }
-    let missing = "(bin || (bin == (var " ++ record ++ ") (int 0))" ++ missing_data ++ ")"
-    emit_control(st, "IF " ++ missing, " (if " ++ missing ++ " (block")
-    emit_stmt(st, "EXPR", "expr", " (BOX_FREE (var " ++ record ++ "))")
-    emit_stmt(st, "EXPR", "expr", " (BOX_FREE (var " ++ data ++ "))")
-    emit_stmt(st, "EXPR", "expr", " (call keel_trap (str \"cannot allocate defer cleanup record\"))")
-    emit_control(st, "ENDIF", "))")
-    emit_stmt(st, "EXPR", "expr", " (PTR_STORE i64 (var " ++ record ++ ")" ++ cleanup_field(CLEANUP_RESOURCE_WORD) ++
-        " (var " ++ data ++ "))")
-    // The callback owns the record, including when its error-only body is
-    // skipped. Register it as a defer and test the reason inside the callback.
-    emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_push (var " ++ record ++ ") (scalar i32 0)" ++
+    emit_stmt(st, "LET", "let", " " ++ record ++ " i64 " ++ stack_words(st, pos, "defer_node", 5))
+    if ivec_len(captures) > 0 {
+        emit_stmt(st, "EXPR", "expr", " (PTR_STORE i64 (var " ++ record ++ ")" ++ cleanup_field(CLEANUP_PAYLOAD_WORD) ++
+            " " ++ payload ++ ")")
+    }
+    emit_stmt(st, "EXPR", "expr", " (call keel_cleanup_push (var " ++ record ++ ") (scalar i32 " ++ kind ++ ")" ++
         " (FN_ADDR (fnptr:((i64),(i32)):(void)) " ++ callback ++ ") (var " ++ record ++ "))")
     return mark
 }
 
-fn emit_captured_defer(st: CompilerState, cleanup: i64, body: String, on_error: bool) {
+fn emit_captured_defer(st: CompilerState, pos: i64, cleanup: i64, body: String, on_error: bool) {
     let flag = cleanup_error_name(cleanup)
     if on_error { emit_stmt(st, "LET", "let", " " ++ flag ++ " bool (bool 0)") }
     let captures = cleanup_capture_bindings(st, cleanup)
-    let mark = if captures != 0 && !has_decl_flag(read_state_cell(st.current_fn_flags), 64) {
-        emit_defer_callback(st, captures, body, on_error)
+    let mark = if captures != 0 {
+        emit_defer_callback(st, pos, captures, body, on_error)
     } else {
         ""
     }
