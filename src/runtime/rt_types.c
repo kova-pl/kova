@@ -7,7 +7,11 @@
 #include <string.h>
 
 _Static_assert(sizeof(keel_str_t) == 24, "keel_str_t must be exactly 24 bytes");
-
+_Static_assert(sizeof(keel_german_bytes_t) == 24, "German bytes must be exactly 24 bytes");
+_Static_assert(_Alignof(keel_str_t) == 8, "German values must be 8-byte aligned");
+_Static_assert(offsetof(keel_str_t, u.view.ptr) == 0, "data slot must start at byte 0");
+_Static_assert(offsetof(keel_str_t, u.view.owner_island) == 8, "owner slot must start at byte 8");
+_Static_assert(offsetof(keel_str_t, u.view.len) == 16, "view length must be at byte 16");
 _Static_assert(offsetof(keel_str_t, u.sso.meta) == 23, "SSO tag must be at byte 23");
 _Static_assert(offsetof(keel_str_t, u.view.meta) == 23, "view tag must be at byte 23");
 
@@ -67,17 +71,12 @@ static keel_str_t inline_text(const uint8_t* data, size_t len) {
 
 static keel_str_t text_view(const uint8_t* data, uint32_t len,
                             keel_chunk_mgr_t* owner, uint8_t tag) {
-    keel_str_t out = {0};
-    out.u.view.ptr = data;
-    out.u.view.len = len;
-    out.u.view.owner_island = owner;
-    out.u.view.meta = tag;
-    return out;
+    return (keel_str_t){.u.view = {.ptr = data, .owner_island = owner, .len = len, .meta = tag}};
 }
 
 static keel_str_t copy_text(const uint8_t* data, size_t len, keel_chunk_mgr_t* arena, bool* ok) {
     if (ok) *ok = false;
-    if (len > UINT32_MAX || (!data && len)) return (keel_str_t){0};
+    if (len == SIZE_MAX || len > UINT32_MAX || (!data && len)) return (keel_str_t){0};
     if (len <= KEEL_STR_INLINE_CAP) {
         if (ok) *ok = true;
         return inline_text(data, len);
