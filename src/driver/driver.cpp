@@ -2558,6 +2558,16 @@ extern "C" const char* keel_host_executable_suffix() {
 #endif
 }
 
+// Legacy Stage-1 layout helpers lack a CompilerState parameter. Bind their
+// pointer width for the current compiler invocation on this thread.
+static thread_local int64_t stage1_pointer_width = 64;
+
+extern "C" int64_t keel_host_pointer_width() { return stage1_pointer_width; }
+
+extern "C" int64_t keel_host_set_pointer_width(int64_t width) {
+    return std::exchange(stage1_pointer_width, width);
+}
+
 extern "C" const char* keel_host_os() {
 #if defined(_WIN32)
     return "windows";
